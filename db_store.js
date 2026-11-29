@@ -62,15 +62,130 @@ export class GraphStorage {
         });
     }
 
+    async saveGraphWithUid(chatId, uid, graphData) {
+        if (!chatId || !uid) return false;
+        const now = Date.now();
+        const uidRec = { chatId: 'uid:' + uid, ownerChatId: chatId, updatedAt: now, graph: graphData };
+        const aliasRec = { chatId: 'alias:' + chatId, targetUid: uid, updatedAt: now };
+        const db = await this.init();
+        if (!db) {
+            this.memoryFallback.set(uidRec.chatId, uidRec);
+            this.memoryFallback.set(aliasRec.chatId, aliasRec);
+            return true;
+        }
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE_NAME, 'readwrite');
+            const store = tx.objectStore(STORE_NAME);
+            store.put(uidRec);
+            store.put(aliasRec);
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = (e) => reject(e.target.error);
+        });
+    }
+
+    async loadGraphByMeta(chatId, { uid = null, mainChatId = null } = {}) {
+        if (!chatId) return null;
+
+        if (uid) {
+            const rec = await this.loadGraph('uid:' + uid);
+            if (rec?.graph) {
+                if (mainChatId && rec.ownerChatId && rec.ownerChatId !== chatId) {
+                    return {
+                        graph: rec.graph,
+                        uid: null,
+                        branchedFromUid: uid,
+                        needsBranchClone: true
+                    };
+                }
+                return {
+                    graph: rec.graph,
+                    uid,
+                    renamedFrom: rec.ownerChatId && rec.ownerChatId !== chatId ? rec.ownerChatId : null
+                };
+            }
+        }
+
+        if (mainChatId) {
+            let parentGraph = null;
+            const parentAlias = await this.loadGraph('alias:' + mainChatId);
+            if (parentAlias?.targetUid) {
+                const parentUidRec = await this.loadGraph('uid:' + parentAlias.targetUid);
+                parentGraph = parentUidRec?.graph || null;
+            }
+            if (!parentGraph) {
+                const parentLegacy = await this.loadGraph(mainChatId);
+                if (parentLegacy) {
+                    parentGraph = parentLegacy.graph ?? parentLegacy;
+                }
+            }
+            if (parentGraph) {
+                return {
+                    graph: parentGraph,
+                    uid: null,
+                    branchedFromChatId: mainChatId,
+                    needsBranchClone: true
+                };
+            }
+        }
+
+        const aliasRec = await this.loadGraph('alias:' + chatId);
+        if (aliasRec?.targetUid) {
+            const uidRec = await this.loadGraph('uid:' + aliasRec.targetUid);
+            if (uidRec?.graph) {
+                return {
+                    graph: uidRec.graph,
+                    uid: aliasRec.targetUid,
+                    renamedFrom: uidRec.ownerChatId && uidRec.ownerChatId !== chatId ? uidRec.ownerChatId : null
+                };
+            }
+        }
+
+        const legacyRec = await this.loadGraph(chatId);
+        if (legacyRec) {
+            return {
+                graph: legacyRec.graph ?? legacyRec,
+                uid: null,
+                legacyKey: true
+            };
+        }
+
+        return null;
+    }
+
     async deleteGraph(chatId) {
         if (!chatId) return false;
         const db = await this.init();
         if (!db) {
-            return this.memoryFallback.delete(chatId);
+            const aliasRec = this.memoryFallback.get('alias:' + chatId);
+            if (aliasRec?.targetUid) {
+                const uidRec = this.memoryFallback.get('uid:' + aliasRec.targetUid);
+                if (uidRec?.ownerChatId === chatId) {
+                    this.memoryFallback.delete('uid:' + aliasRec.targetUid);
+                }
+            }
+            const delAlias = this.memoryFallback.delete('alias:' + chatId);
+            const delBare = this.memoryFallback.delete(chatId);
+            return delAlias || delBare;
         }
         return new Promise((resolve, reject) => {
             const tx = db.transaction(STORE_NAME, 'readwrite');
-            tx.objectStore(STORE_NAME).delete(chatId);
+            const store = tx.objectStore(STORE_NAME);
+            const aliasKey = 'alias:' + chatId;
+            const aliasReq = store.get(aliasKey);
+            aliasReq.onsuccess = () => {
+                const aliasRec = aliasReq.result;
+                if (aliasRec?.targetUid) {
+                    const uidKey = 'uid:' + aliasRec.targetUid;
+                    const uidReq = store.get(uidKey);
+                    uidReq.onsuccess = () => {
+                        if (uidReq.result?.ownerChatId === chatId) {
+                            store.delete(uidKey);
+                        }
+                    };
+                }
+                store.delete(aliasKey);
+                store.delete(chatId);
+            };
             tx.oncomplete = () => resolve(true);
             tx.onerror = (e) => reject(e.target.error);
         });

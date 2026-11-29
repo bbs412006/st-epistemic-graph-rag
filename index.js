@@ -10,7 +10,20 @@ import { GraphStorage } from './db_store.js';
 import { EmbeddingService } from './embedding_service.js';
 import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
 import { importGraphJson as importGraphJsonImpl, exportGraphJson as exportGraphJsonImpl } from './graph_io.js';
-import { summaryBook, planSources, nextBatch, decodeBatch, updateCoverage, extractionRules, filterConvertedArchive } from './backfill.js';
+import {
+    summaryBook,
+    planSources,
+    nextBatch,
+    decodeBatch,
+    updateCoverage,
+    extractionRules,
+    filterConvertedArchive,
+    extractJsonPayload,
+    extractLastJsonPayload,
+    floorStamp,
+    NARRATIVE_STRIP_RE,
+    QUERY_NOISE_TAG_RE
+} from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel } from './memory_panel.js';
 import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
 
@@ -30,6 +43,10 @@ const defaultSettings = {
     recentWindowSize: 16,
     topK: 8,
     maskAbsentHistory: true,
+    isolationMode: 'strict',
+    steppedWindow: true,
+    maxPromptChars: 3200,
+    hideUnresolvedLedger: false,
     autoSeed: false,
     debugLog: false,
     backfillMode: 'gap',
@@ -42,9 +59,65 @@ const embedder = new EmbeddingService({ getConfig: () => getSettings().vectorApi
 export const graph = new LongTermEpistemicGraph(embedder);
 let activeGraphChatId = '';
 let generationEpoch = 0;
-let receiveQueue = Promise.resolve();
+let writeQueue = Promise.resolve();
 let backfillJob = null;
 let memoryProgress = '可开始或继续当前聊天的回填';
+let lastProbeStatus = 'idle';
+const probedChatIds = new Set();
+const floorSwipeMap = new Map();
+let lastChatFloorStamps = [];
+
+function currentChatId() {
+    return getContext()?.chatId || '';
+}
+
+function generateGraphUid() {
+    if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+    return 'eg_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+}
+
+function initFloorSwipeMap(chat) {
+    floorSwipeMap.clear();
+    lastChatFloorStamps = Array.isArray(chat) ? chat.map(m => (m ? floorStamp(m) : '')) : [];
+    if (!Array.isArray(chat)) return;
+    for (let i = 0; i < chat.length; i++) {
+        if (chat[i]) floorSwipeMap.set(i, chat[i]?.swipe_id ?? 0);
+    }
+}
+
+function enqueueGraphWrite(expectedChatId, taskFn) {
+    const run = async () => {
+        if (!expectedChatId || expectedChatId !== currentChatId() || activeGraphChatId !== expectedChatId) {
+            return false;
+        }
+        return await taskFn();
+    };
+    const next = writeQueue.then(run, run);
+    writeQueue = next.catch(err => {
+        console.error(MODULE, '图谱写入队列异常:', err);
+    });
+    return next;
+}
+
+async function waitForWriteQueue(timeoutMs = 2500) {
+    let timer;
+    try {
+        await Promise.race([
+            writeQueue,
+            new Promise(resolve => {
+                if (typeof setTimeout === 'function') {
+                    timer = setTimeout(resolve, timeoutMs);
+                } else {
+                    resolve();
+                }
+            })
+        ]);
+    } finally {
+        if (timer !== undefined && typeof clearTimeout === 'function') {
+            clearTimeout(timer);
+        }
+    }
+}
 
 function setMemoryProgress(text) {
     memoryProgress = text;
@@ -132,21 +205,64 @@ export async function importGraphJson(text, targetGraph = graph) {
     return importGraphJsonImpl(text, targetGraph);
 }
 
-function exportGraphJson() {
-    return exportGraphJsonImpl(graph);
+function exportGraphJson(options = {}) {
+    return exportGraphJsonImpl(graph, options);
 }
 
 /* ---------------------------- 增量建图 ---------------------------- */
-export async function parseAndApplyGraphMarkup(messageText, messageId, targetGraph = graph) {
+export async function parseAndApplyGraphMarkup(messageText, messageId, targetGraph = graph, options = {}) {
     if (!messageText || typeof messageText !== 'string') return false;
     let updated = false;
 
-    const deltaRegex = /<ta_graph_delta>([\s\S]*?)<\/ta_graph_delta>/g;
+    const cleanedText = messageText.replace(/<(thinking|think|thought|ta_plan)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+    const deltaRegex = /<ta_graph_delta\b[^>]*>([\s\S]*?)<\/ta_graph_delta\s*>/gi;
+    let lastDeltaMatch = null;
     let match;
-    while ((match = deltaRegex.exec(messageText)) !== null) {
+    while ((match = deltaRegex.exec(cleanedText)) !== null) {
+        lastDeltaMatch = match;
+    }
+
+    const idMap = new Map();
+
+    if (lastDeltaMatch) {
         try {
-            const payload = JSON.parse(match[1].trim());
+            const payload = extractLastJsonPayload(lastDeltaMatch[1]);
             const eventId = payload.eventId || `evt_msg_${messageId}`;
+            const rawFacts = Array.isArray(payload.facts) ? payload.facts : [];
+            let seq = 0;
+            const normalizedFacts = rawFacts.map(f => {
+                if (!f || typeof f !== 'object') return f;
+                const rawId = typeof f.id === 'string' ? f.id.trim() : '';
+                seq++;
+                const hasUniquePrefix = /^(?:fact_turn_|turn_|eg-backfill:)/.test(rawId);
+                let finalId = rawId;
+                if (!finalId || !hasUniquePrefix || targetGraph.facts.has(finalId) || [...idMap.values()].includes(finalId)) {
+                    const safeBase = (rawId || `f${seq}`).replace(/[^A-Za-z0-9_-]/g, '_');
+                    finalId = `turn_${messageId}_${seq}_${safeBase}`;
+                    while (targetGraph.facts.has(finalId) || [...idMap.values()].includes(finalId)) {
+                        finalId += '_x';
+                    }
+                }
+                if (rawId) idMap.set(rawId, finalId);
+                return {
+                    ...f,
+                    id: finalId,
+                    supersedesFactId: f.supersedesFactId
+                        ? (idMap.get(f.supersedesFactId) ?? f.supersedesFactId)
+                        : f.supersedesFactId
+                };
+            });
+
+            const rawGrants = Array.isArray(payload.grants) ? payload.grants : [];
+            const normalizedGrants = rawGrants.map(g => ({
+                ...g,
+                factId: idMap.get(g.factId) ?? g.factId,
+                ...(Array.isArray(g.basisFactIds) && {
+                    basisFactIds: g.basisFactIds.map(bid => idMap.get(bid) ?? bid)
+                }),
+                learnedAtMsg: messageId
+            }));
+
             const refused = await targetGraph.ingestEvent({
                 event: {
                     id: eventId,
@@ -154,44 +270,51 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                     timestamp: payload.timestamp || `第${messageId}楼`,
                     location: payload.location || '',
                     participants: payload.present || payload.participants || [],
-                    summary: payload.summary || ''
+                    summary: payload.summary || '',
+                    floorStamp: options.stamp ?? null,
+                    userMsgPresent: payload.userPresent || payload.userMsgPresent || null
                 },
-                facts: payload.facts || [],
-                epistemicGrants: (payload.grants || []).map(g => ({
-                    ...g,
-                    learnedAtMsg: messageId
-                }))
+                facts: normalizedFacts,
+                epistemicGrants: normalizedGrants
             });
             updated = true;
             if (refused.length) log('能力或证据不足，跳过授权', refused.map(g => [g.npcId, g.factId]));
-            log('建图成功', eventId, '事实=', (payload.facts || []).length);
+            log('建图成功', eventId, '事实=', normalizedFacts.length);
         } catch (err) {
             console.error(MODULE, '解析 <ta_graph_delta> 失败:', err);
         }
     }
 
-    const opRegex = /<graph_op>([\s\S]*?)<\/graph_op>/g;
-    while ((match = opRegex.exec(messageText)) !== null) {
+    const opRegex = /<graph_op\b[^>]*>([\s\S]*?)<\/graph_op\s*>/gi;
+    while ((match = opRegex.exec(cleanedText)) !== null) {
         try {
-            const op = JSON.parse(match[1].trim());
+            const op = extractJsonPayload(match[1]);
             if (op.type === 'TELL') {
+                const resolvedFactId = idMap.get(op.factId) || op.factId;
                 const granted = targetGraph.propagateFact({
                     fromNpcId: op.from,
                     toNpcId: op.to,
-                    factId: op.factId,
+                    factId: resolvedFactId,
                     learnedAtMsg: messageId,
                     confidence: op.confidence ?? 0.85,
                     partialOrDistortedText: op.text || null,
-                    isFalseRumor: Boolean(op.isFalseRumor)
+                    isFalseRumor: Boolean(op.isFalseRumor),
+                    requireCoPresence: true,
+                    currentMsgId: messageId,
+                    remote: Boolean(op.remote)
                 });
                 if (granted) {
                     updated = true;
-                    log('事实传播', op.from, '->', op.to, op.factId);
+                    log('事实传播', op.from, '->', op.to, resolvedFactId);
                 }
             }
         } catch (err) {
             console.error(MODULE, '解析 <graph_op> 失败:', err);
         }
+    }
+
+    if (updated && targetGraph.embedder?.enabled && typeof targetGraph.ensureDistortedEmbeddings === 'function') {
+        await targetGraph.ensureDistortedEmbeddings();
     }
 
     return updated;
@@ -201,6 +324,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
 function resolveActiveNpc() {
     const context = getContext();
     const settings = getSettings();
+    if (settings.speakerMode === 'scene') return '';
     if (settings.speakerMode === 'manual' && settings.activeSpeaker) return settings.activeSpeaker.trim();
     if (context?.name2) return context.name2;
     return context?.characters?.[context.characterId]?.name || '';
@@ -210,7 +334,7 @@ function resolveActiveNpc() {
 function narrativeText(message) {
     const text = message?.mes;
     if (typeof text !== 'string' || message.is_user || message.is_system) return text;
-    return text.replace(/<(ta_graph_delta|graph_op)>[\s\S]*?(?:<\/\1>|$)/g, '');
+    return text.replace(NARRATIVE_STRIP_RE, '');
 }
 
 function isKnownAbsent(npc, floor) {
@@ -218,94 +342,180 @@ function isKnownAbsent(npc, floor) {
     return present?.size > 0 && !present.has(npc);
 }
 
-function recentSceneQuery(chat, floors, npc) {
+function buildCleanQuery(chat, floors, npc, isSceneMode = false) {
     const lines = [];
     for (let i = chat.length - 1; i >= 0 && lines.length < 2; i--) {
-        if (chat[i]?.is_system || isKnownAbsent(npc, floors[i])) continue;
-        const text = narrativeText(chat[i]);
-        if (typeof text === 'string' && text.trim()) lines.unshift(text);
+        if (chat[i]?.is_system) continue;
+        if (!isSceneMode && npc && isKnownAbsent(npc, floors[i])) continue;
+        const raw = typeof chat[i]?.mes === 'string' ? chat[i].mes : '';
+        const cleaned = raw.replace(QUERY_NOISE_TAG_RE, '').trim();
+        if (cleaned) lines.unshift(cleaned);
     }
-    return lines.join('\n');
+    const joined = lines.join('\n');
+    return joined.length > 1500 ? joined.slice(-1500) : joined;
+}
+
+function recentSceneQuery(chat, floors, npc) {
+    return buildCleanQuery(chat, floors, npc, false);
+}
+
+function resolveSceneNpcs(rawChat) {
+    const picked = new Set();
+    for (let i = rawChat.length - 1; i >= 0 && picked.size < 4; i--) {
+        const pres = graph.messagePresence.get(i);
+        if (pres?.size) {
+            for (const p of pres) {
+                picked.add(p);
+                if (picked.size >= 4) break;
+            }
+        }
+    }
+    if (!picked.size) {
+        for (const id of graph.npcs.keys()) {
+            picked.add(id);
+            if (picked.size >= 4) break;
+        }
+    }
+    return [...picked];
 }
 
 globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort, type) {
     clearGenerationPrompts();
-    const epoch = ++generationEpoch;
-    const settings = getSettings();
-    if (!settings.enabled || !ASSISTANT_GENERATION_TYPES.has(type) || !Array.isArray(chat) || chat.length === 0) return;
+    const myEpoch = ++generationEpoch;
+    const s = getSettings();
+    if (!s.enabled || !ASSISTANT_GENERATION_TYPES.has(type) || !Array.isArray(chat) || chat.length === 0) return;
 
-    // The host passes a generation copy. Keep stored graph markup for MESSAGE_RECEIVED.
+    await waitForWriteQueue(2500);
+    if (myEpoch !== generationEpoch) return;
+
+    const context = getContext();
+    const startChatId = context?.chatId;
+    if (!startChatId || activeGraphChatId !== startChatId) return;
+
+    const rawChat = Array.isArray(context.chat) ? context.chat : [];
+    const precomputedFloors = graph.sourceFloors(chat, rawChat);
+
+    const activeNpc = resolveActiveNpc();
+    const resolvedNpc = activeNpc ? graph.resolveNpcId(activeNpc) : '';
+    const isSceneMode = s.speakerMode === 'scene' || (
+        s.speakerMode === 'follow' &&
+        !context.groupId &&
+        graph.npcs.size > 0 &&
+        !graph.npcs.has(resolvedNpc)
+    );
+    if (!isSceneMode && !activeNpc) return;
+
+    if (event_types.CHAT_COMPLETION_SETTINGS_READY) {
+        eventSource.makeLast?.(event_types.CHAT_COMPLETION_SETTINGS_READY, filterOutgoingArchive);
+    }
+
+    const totalMessages = chat.length;
+    const lastRealIdx = rawChat.findLastIndex(m => !m?.is_system);
+    const tailIsAssistant = lastRealIdx >= 0 && !rawChat[lastRealIdx]?.is_user;
+    const targetFloor = ((type === 'swipe' || type === 'regenerate') && tailIsAssistant)
+        ? lastRealIdx
+        : (rawChat.length || totalMessages);
+    const retrievalMsgId = type === 'continue' ? targetFloor : Math.max(0, targetFloor - 1);
+
+    const queryText = buildCleanQuery(chat, precomputedFloors, resolvedNpc, isSceneMode);
+    const topK = Number(s.topK) || 8;
+    const maxPromptChars = Number(s.maxPromptChars) || 3200;
+
+    let scenePrompt = '';
+    let activeFacts = [];
+    let historicalFacts = [];
+
+    if (isSceneMode) {
+        const sceneNpcs = resolveSceneNpcs(rawChat);
+        scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, { topK, maxPromptChars });
+    } else {
+        const res = await graph.retrieveContextForNpc({
+            npcId: resolvedNpc,
+            queryText,
+            currentMsgId: retrievalMsgId,
+            topK
+        });
+        activeFacts = res.activeFacts;
+        historicalFacts = res.historicalFacts;
+    }
+
+    // Retrieval is asynchronous; never apply a result after the user switched chats or speakers.
+    if (myEpoch !== generationEpoch || !getSettings().enabled || getContext()?.chatId !== startChatId || activeGraphChatId !== startChatId) return;
+    if (!isSceneMode && resolveActiveNpc() !== activeNpc) return;
+
+    // Strip graph markup from outbound generation copy only after async checks pass.
     for (let i = 0; i < chat.length; i++) {
         const mes = narrativeText(chat[i]);
         if (mes !== chat[i]?.mes) chat[i] = { ...chat[i], mes };
     }
 
-    const context = getContext();
-    const chatId = context?.chatId;
-    if (!chatId || activeGraphChatId !== chatId) return;
+    const recentWindow = Math.max(4, Number(s.recentWindowSize) || 16);
+    const rawCutoff = Math.max(0, totalMessages - recentWindow);
+    const cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
+    const isolationMode = s.isolationMode === 'cache_friendly' ? 'cache_friendly' : 'strict';
 
-    const npc = resolveActiveNpc();
-    if (!npc) return;
-
-    if (event_types.CHAT_COMPLETION_SETTINGS_READY) eventSource.makeLast?.(event_types.CHAT_COMPLETION_SETTINGS_READY, filterOutgoingArchive);
-    const floors = graph.sourceFloors(chat, context.chat);
-    const totalMessages = chat.length;
-    const originalFloorCount = context.chat?.length || totalMessages;
-    graph.restrictSceneDetails(chat, npc, context.chat, floors);
-    if (settings.maskAbsentHistory) {
-        for (let i = 0; i < chat.length; i++) {
-            if (i === chat.length - 1 && chat[i]?.is_user) continue;
-            const floor = floors[i];
-            if (isKnownAbsent(npc, floor)) {
-                chat[i] = { ...chat[i], mes: `[第${floor}楼历史隔离：该事件发生时 ${npc} 不在场，无现场记忆]` };
+    if (!isSceneMode) {
+        graph.restrictSceneDetails(chat, resolvedNpc, {
+            originalChat: rawChat,
+            floors: precomputedFloors,
+            recentWindowSize: recentWindow,
+            isolationMode,
+            steppedWindow: Boolean(s.steppedWindow),
+            windowStart: cutoff
+        });
+        if (s.maskAbsentHistory) {
+            for (let i = 0; i < chat.length; i++) {
+                if (i === chat.length - 1 && chat[i]?.is_user) continue;
+                if (isolationMode === 'cache_friendly' && i >= cutoff) continue;
+                const floor = precomputedFloors[i];
+                const present = graph.effectivePresenceForFloor(floor, chat, precomputedFloors, i);
+                if (present?.size && !present.has(resolvedNpc)) {
+                    chat[i] = { ...chat[i], mes: `[第${floor}楼历史隔离：该事件发生时 ${resolvedNpc} 不在场，无现场记忆]` };
+                }
             }
         }
+        setExtensionPrompt(PERSPECTIVE_TAG, graph.perspectiveFor(resolvedNpc), extension_prompt_types.IN_CHAT, 1);
     }
-    const queryText = recentSceneQuery(chat, floors, npc);
-    const { activeFacts, historicalFacts } = await graph.retrieveContextForNpc({
-        npcId: npc,
-        queryText,
-        currentMsgId: originalFloorCount,
-        topK: Number(settings.topK) || 8
-    });
-
-    // Retrieval is asynchronous; never apply a result after the user switched chats or speakers.
-    if (epoch !== generationEpoch || !getSettings().enabled || getContext()?.chatId !== chatId || resolveActiveNpc() !== npc || activeGraphChatId !== chatId) return;
-
-    setExtensionPrompt(PERSPECTIVE_TAG, graph.perspectiveFor(npc), extension_prompt_types.IN_CHAT, 1);
 
     if (type !== 'continue') {
-        const npcIdSlug = Array.from(npc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
-        setExtensionPrompt(BUILD_PROMPT_TAG, `${GRAPH_RULES_TEXT}\n\nAdditional constraints:\n- Prefix every fact ID with this assistant turn's stable identifier: turn_${originalFloorCount}_${npcIdSlug}; add a per-turn sequence number. Reuse the same stable NPC name already present in this graph; do not create alternate names for the same person.\n- Grant each fact only to named characters who directly experienced it or learned it through an explicit in-story source. A card or world name is not itself evidence that everyone knows its contents.\n- Keep fact visibility scoped to each NPC's actual knowledge; do not grant world-level facts to all characters by default.`, extension_prompt_types.IN_CHAT, 1);
+        const turnTag = isSceneMode ? 'scene' : Array.from(activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
+        setExtensionPrompt(BUILD_PROMPT_TAG, `${GRAPH_RULES_TEXT}\n\nAdditional constraints:\n- Prefix every fact ID with this assistant turn's stable identifier: turn_${targetFloor}_${turnTag}; add a per-turn sequence number. Reuse the same stable NPC name already present in this graph; do not create alternate names for the same person.\n- Grant each fact only to named characters who directly experienced it or learned it through an explicit in-story source. A card or world name is not itself evidence that everyone knows its contents.\n- Keep fact visibility scoped to each NPC's actual knowledge; do not grant world-level facts to all characters by default.`, extension_prompt_types.IN_CHAT, 1);
     }
 
-    if (!activeFacts.length && !historicalFacts.length) {
-        log(`拦截器：${npc} 无可召回的图谱记忆`);
-        return;
-    }
-
-    const prompt = graph.buildEpistemicPrompt({ npcId: npc, activeFacts, historicalFacts });
-    setExtensionPrompt(PROMPT_TAG, prompt, extension_prompt_types.IN_CHAT, 1);
-
-    const recentWindow = Math.max(4, Number(settings.recentWindowSize) || 16);
-    const cutoff = Math.max(0, totalMessages - recentWindow);
-    if (cutoff > 0) {
-        const sourceChat = getContext()?.chat || [];
-        for (let i = Math.min(cutoff, chat.length) - 1; i >= 0; i--) {
-            const msg = chat[i];
-            const floor = floors[i];
-            if (graph.isCoveredFloor(floor, msg, sourceChat)) chat.splice(i, 1);
+    if (isSceneMode) {
+        if (scenePrompt) {
+            setExtensionPrompt(PROMPT_TAG, scenePrompt, extension_prompt_types.IN_CHAT, 1);
+        }
+    } else if (!activeFacts.length && !historicalFacts.length) {
+        log(`拦截器：${resolvedNpc} 无可召回的图谱记忆`);
+    } else {
+        const prompt = graph.buildEpistemicPrompt({
+            npcId: resolvedNpc,
+            activeFacts,
+            historicalFacts,
+            maxPromptChars
+        });
+        setExtensionPrompt(PROMPT_TAG, prompt, extension_prompt_types.IN_CHAT, 1);
+        if (s.debugLog) {
+            console.log(MODULE, `注入 | 角色=${resolvedNpc} | 召回=${activeFacts.length} | 楼层=${totalMessages} | 裁剪=${cutoff}\n` + prompt);
         }
     }
 
-    if (settings.debugLog) {
-        console.log(MODULE, `注入 | 角色=${npc} | 召回=${activeFacts.length} | 楼层=${totalMessages} | 裁剪=${cutoff}\n` + prompt);
+    if (cutoff > 0) {
+        for (let i = Math.min(cutoff, chat.length) - 1; i >= 0; i--) {
+            if (graph.isCoveredFloor(precomputedFloors[i], chat[i], rawChat)) {
+                chat.splice(i, 1);
+            }
+        }
     }
 };
 
 async function filterOutgoingArchive(data) {
     const ctx = getContext();
-    if (getSettings().enabled && activeGraphChatId && activeGraphChatId === ctx?.chatId && resolveActiveNpc()) await filterConvertedArchive(data, ctx, graph);
+    const s = getSettings();
+    if (s.enabled && activeGraphChatId && activeGraphChatId === ctx?.chatId && (resolveActiveNpc() || s.speakerMode === 'scene')) {
+        await filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger: Boolean(s.hideUnresolvedLedger) });
+    }
 }
 
 async function startBackfill(mode = 'gap') {
@@ -316,8 +526,9 @@ async function startBackfill(mode = 'gap') {
     }
     const bookName = summaryBook(ctx);
     const onlyBook = mode === 'book';
-    getSettings().backfillMode = onlyBook ? 'book' : 'gap';
-    jQuery('#eg_backfill_mode').val(getSettings().backfillMode);
+    const s = getSettings();
+    s.backfillMode = onlyBook ? 'book' : 'gap';
+    jQuery('#eg_backfill_mode').val(s.backfillMode);
     persistSettings();
     const job = backfillJob = { stop: false, chatId };
     setMemoryProgress('正在核对当前聊天的来源');
@@ -331,7 +542,8 @@ async function startBackfill(mode = 'gap') {
         const book = bookName ? await live.loadWorldInfo(bookName) : null;
         if (bookName && !book) throw Error('无法读取当前聊天的总结书');
         if (!active() || summaryBook(getContext()) !== bookName) throw Error('聊天或总结书已切换');
-        return planSources(getContext(), bookName, book, onlyBook);
+        const tailReserve = onlyBook ? 0 : (Number(getSettings().recentWindowSize) || 16);
+        return planSources(getContext(), bookName, book, onlyBook, { tailReserve });
     }
     let completed = 0;
     try {
@@ -353,12 +565,18 @@ async function startBackfill(mode = 'gap') {
                 const prompt = batch.map((s, i) => 'SOURCE ' + i + '\n' + s.text).join('\n\n');
                 const raw = await generateSummary(getSettings().summaryApi, { systemPrompt: extractionRules, prompt, responseLength: 4096 }, ctx);
                 if (!active()) break;
-                decoded = decodeBatch(raw, batch);
+                decoded = decodeBatch(raw, batch, {
+                    hasKnownFact: (npc, id) => {
+                        const resolvedNpc = graph.resolveNpcId(npc);
+                        const fact = graph.resolveFactRef(id);
+                        return Boolean(fact && graph.knowledgeEdges.get(resolvedNpc)?.has(fact.id));
+                    }
+                });
             }
-            const saveBatch = receiveQueue.then(async () => {
+            await enqueueGraphWrite(chatId, async () => {
                 if (!active()) return;
                 const staged = new LongTermEpistemicGraph(embedder);
-                staged.deserialize(graph.serialize());
+                staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
                 const replace = new Set([...obsolete, ...batch.map(s => s.key)]);
                 for (const [id, fact] of staged.facts) {
                     if (!replace.has(fact.eventId)) continue;
@@ -371,19 +589,20 @@ async function startBackfill(mode = 'gap') {
                     item.event.backfill.usable = item.facts.length > 0;
                     await staged.ingestEvent(item);
                 }
+                if (embedder.enabled && typeof staged.ensureDistortedEmbeddings === 'function') {
+                    await staged.ensureDistortedEmbeddings();
+                }
                 if (!active()) return;
                 const verified = await readSources();
                 const stamps = new Map(verified.map(s => [s.key, s.stamp]));
                 if (batch.some(s => stamps.get(s.key) !== s.stamp) || obsolete.some(id => stamps.has(id))) throw Error('来源已变化，请重新回填');
                 updateCoverage(staged, verified);
-                const data = staged.serialize();
-                await storage.saveGraph(chatId, data);
+                const data = staged.serialize({ binaryEmbeddings: true });
+                await persistSerializedData(chatId, data);
                 if (getContext()?.chatId === chatId && activeGraphChatId === chatId) graph.deserialize(data);
                 completed += batch.length;
                 if (mounted) updateStatus();
             });
-            receiveQueue = saveBatch.catch(err => console.error(MODULE, '回填批次未保存', err));
-            await saveBatch;
         }
         setProgress(job.stop ? '已停止；已保存 ' + completed + ' 个来源，可恢复' : '回填完成；处理 ' + completed + ' 个来源');
     } catch (e) {
@@ -408,32 +627,38 @@ async function reindexVectors() {
     try {
         for (let start = 0; start < pending.length && active(); start += 12) {
             const batch = pending.slice(start, start + 12);
-            const vectors = new Map();
-            for (const fact of batch) {
-                if (!active()) break;
-                setMemoryProgress(`补向量 · 已保存 ${done}/${pending.length}，正在处理第 ${start + vectors.size + 1} 条`);
-                vectors.set(fact.id, await embedder.embedText(fact.content, { strict: true }));
-            }
+            setMemoryProgress(`补向量 · 已保存 ${done}/${pending.length}，正在批量处理 ${start + 1}-${start + batch.length}/${pending.length}`);
+            const batchVectors = await embedder.embedTexts(batch.map(f => f.content), { strict: true, batchSize: 12 });
             if (!active()) break;
-            const save = receiveQueue.then(async () => {
+            const vectors = new Map();
+            for (let i = 0; i < batch.length; i++) {
+                if (batchVectors[i]) vectors.set(batch[i].id, batchVectors[i]);
+            }
+            await enqueueGraphWrite(chatId, async () => {
                 if (!active()) return;
-                const data = graph.serialize();
+                const data = graph.serialize({ binaryEmbeddings: true });
                 const facts = new Map(data.facts);
                 let added = 0;
                 for (const f of batch) {
                     const record = facts.get(f.id);
                     if (!record || record.content !== f.content) continue;
-                    record.embedding = Array.from(vectors.get(f.id));
+                    record.embedding = vectors.get(f.id);
                     record.embeddingSpace = space;
                     added++;
                 }
                 if (!added) return;
-                await storage.saveGraph(chatId, data);
+                await persistSerializedData(chatId, data);
                 if (activeGraphChatId === chatId && getContext()?.chatId === chatId) graph.deserialize(data);
                 done += added;
             });
-            receiveQueue = save.catch(err => console.error(MODULE, '保存向量失败', err));
-            await save;
+        }
+        if (backfillJob === job && embedder.enabled) {
+            await enqueueGraphWrite(chatId, async () => {
+                if (typeof graph.ensureDistortedEmbeddings === 'function') {
+                    const distAdded = await graph.ensureDistortedEmbeddings();
+                    if (distAdded > 0) await persistCurrentGraph(chatId);
+                }
+            });
         }
         if (backfillJob === job) setMemoryProgress(`${job.stop ? '已停止' : '补向量完成'} · 已保存 ${done} 条`);
     } catch (err) {
@@ -445,44 +670,128 @@ async function reindexVectors() {
 }
 
 /* ---------------------------- 聊天同步 ---------------------------- */
+async function persistSerializedData(chatId, serialized) {
+    if (!chatId) return false;
+    const ctx = getContext();
+    if (ctx?.chatMetadata && ctx.chatId === chatId && typeof storage.saveGraphWithUid === 'function') {
+        let uid = ctx.chatMetadata.epistemic_graph_uid;
+        if (!uid) {
+            uid = generateGraphUid();
+            ctx.chatMetadata.epistemic_graph_uid = uid;
+            try { ctx.saveMetadataDebounced?.(); } catch { /* ignore */ }
+        }
+        await storage.saveGraphWithUid(chatId, uid, serialized);
+    } else {
+        await storage.saveGraph(chatId, serialized);
+    }
+    return true;
+}
+
+async function persistCurrentGraph(targetChatId = currentChatId()) {
+    return persistSerializedData(targetChatId, graph.serialize({ binaryEmbeddings: true }));
+}
+
+function scheduleLegacyProbeIfNeeded(chatId) {
+    if (!chatId || !embedder.enabled || probedChatIds.has(chatId)) return;
+    const legacy = graph.getLegacyUnboundVectors();
+    if (!legacy.length) return;
+    probedChatIds.add(chatId);
+    (async () => {
+        try {
+            lastProbeStatus = 'probing';
+            const samples = legacy.slice(0, 3).map(v => ({ text: v.content, embedding: v.embedding }));
+            const res = await embedder.probeLegacySpace(samples);
+            if (res?.status === 'matched' && res.spaceId) {
+                await enqueueGraphWrite(chatId, async () => {
+                    const bound = graph.bindLegacyEmbeddingSpace(res.spaceId);
+                    if (bound > 0) await persistCurrentGraph(chatId);
+                    lastProbeStatus = `matched (${bound})`;
+                    if (mounted && currentChatId() === chatId) updateStatus();
+                });
+            } else {
+                lastProbeStatus = res?.status ? `${res.status}${res.reason ? ':' + res.reason : ''}` : 'skipped';
+                refreshMemoryPanel();
+            }
+        } catch (err) {
+            lastProbeStatus = 'error';
+            log('旧向量探针失败:', err);
+        }
+    })();
+}
+
 async function syncCurrentChatGraph() {
     const context = getContext();
     const chatId = context?.chatId;
     if (!chatId) { updateStatus('未打开聊天'); return; }
 
-    const saved = await storage.loadGraph(chatId);
-    if (getContext()?.chatId !== chatId) return;
-    if (saved) {
-        graph.deserialize(saved);
+    let loadedGraphData = null;
+    let needsSave = false;
+
+    if (context.chatMetadata && typeof storage.loadGraphByMeta === 'function') {
+        const uid = context.chatMetadata.epistemic_graph_uid || null;
+        const mainChatId = context.chatMetadata.main_chat || null;
+        const metaRes = await storage.loadGraphByMeta(chatId, { uid, mainChatId });
+        if (getContext()?.chatId !== chatId) return;
+        if (metaRes?.graph) {
+            loadedGraphData = metaRes.graph;
+            if (metaRes.needsBranchClone) {
+                graph.deserialize(loadedGraphData);
+                graph.truncateFromFloor(context.chat?.length || 0);
+                const newUid = generateGraphUid();
+                context.chatMetadata.epistemic_graph_uid = newUid;
+                try { context.saveMetadataDebounced?.(); } catch { /* ignore */ }
+                if (typeof storage.saveGraphWithUid === 'function') {
+                    await storage.saveGraphWithUid(chatId, newUid, graph.serialize({ binaryEmbeddings: true }));
+                } else {
+                    await storage.saveGraph(chatId, graph.serialize({ binaryEmbeddings: true }));
+                }
+                activeGraphChatId = chatId;
+                initFloorSwipeMap(context.chat);
+                updateStatus();
+                scheduleLegacyProbeIfNeeded(chatId);
+                return;
+            }
+            if (!uid && metaRes.uid) {
+                context.chatMetadata.epistemic_graph_uid = metaRes.uid;
+                try { context.saveMetadataDebounced?.(); } catch { /* ignore */ }
+            }
+            if (metaRes.renamedFrom || metaRes.legacyKey) needsSave = true;
+        }
+    } else {
+        loadedGraphData = await storage.loadGraph(chatId);
+        if (getContext()?.chatId !== chatId) return;
+    }
+
+    if (loadedGraphData) {
+        graph.deserialize(loadedGraphData);
         log('载入图谱', chatId, 'Facts=', graph.facts.size);
+        if (needsSave) await persistCurrentGraph(chatId);
     } else {
         graph.deserialize({});
         if (getSettings().autoSeed) {
             await seedMvpWarehouseScenario(graph);
-            await storage.saveGraph(chatId, graph.serialize());
+            await persistCurrentGraph(chatId);
         }
     }
     activeGraphChatId = chatId;
+    initFloorSwipeMap(context.chat);
     updateStatus();
-}
-
-async function persistGraph() {
-    const chatId = getContext()?.chatId;
-    if (!chatId) return false;
-    await storage.saveGraph(chatId, graph.serialize());
-    return true;
+    scheduleLegacyProbeIfNeeded(chatId);
 }
 
 /* ---------------------------- 建图规则 ---------------------------- */
 const GRAPH_RULES_TEXT = `[EPISTEMIC GRAPH DELTA]
 After the narrative prose, append exactly one machine-readable block. Emit it verbatim; it is stripped from display and consumed by the memory plugin.
+Write fact content, entities, and keywords in the story's primary language.
 
 <ta_graph_delta>
 {"present":["<characters physically present in this scene>"],
+ "userPresent":["<characters who directly heard the user's preceding message, optional>"],
  "location":"<place>",
  "facts":[{"id":"fact_<n>","content":"<one concrete sentence of what objectively happened>",
            "entities":["<character|object|place>"],"keywords":["<retrieval keywords>"],
-           "isSecret":<true|false>,"supersedesFactId":"<id of the fact this new one replaces, or null>"}],
+           "isSecret":<true|false>,"anchor":"<3-6 char exact phrase from prose, optional for sensitive facts>",
+           "supersedesFactId":"<id or shortId (e.g. f1) of the fact this new one replaces, or null>"}],
  "grants":[{"npcId":"<character>","factId":"fact_<n>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE",
             "sourceNpc":"<who told them, null if direct>","confidence":<0-1>}]}
 </ta_graph_delta>
@@ -491,14 +800,31 @@ Rules:
 1. facts = only events that actually happened this turn. Never invent them.
 2. grants = only characters who could actually know that fact. An absent character gets no grant.
 3. Partial disclosure: if A tells B only part of the truth, grant B the fact with "distortedContent" set to exactly what B heard.
-4. A fact that replaces an earlier state (item moved, person killed, promise broken) must set supersedesFactId.
-5. Off-screen knowledge propagation:
-<graph_op>{"type":"TELL","from":"<speaker>","to":"<listener>","factId":"<fact id>","text":"<what was actually said>","isFalseRumor":<true|false>}</graph_op>
+4. A fact that replaces an earlier state (item moved, person killed, promise broken) must set supersedesFactId (you may reference existing facts by shortId like "f1").
+5. Off-screen knowledge propagation (supports shortId like "f1"):
+<graph_op>{"type":"TELL","from":"<speaker>","to":"<listener>","factId":"<fact id or shortId>","text":"<what was actually said>","isFalseRumor":<true|false>}</graph_op>
 6. For any setting, split a plainly perceptible cue from its interpretation. On a fact, mark easy-to-miss cues with "subtle":true and set "requiresAbilities" to the exact established ability names needed to perceive or interpret it. Ordinary observations need no ability. Names are story-specific. Never invent a skill or grant everyone a detail just because they share a scene.
-7. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
+7. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs (or shortIds like "f1") of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
 8. If nothing graph-worthy happened, still emit the block with empty arrays.`;
 
 /* ---------------------------- 面板 -------------------------------- */
+function buildInspectorState() {
+    return {
+        chatId: currentChatId(),
+        activeSpeaker: resolveActiveNpc(),
+        npcs: Array.from(graph.npcs.values()).map(n => ({
+            id: n.id,
+            name: n.name,
+            aliases: n.aliases || [],
+            abilities: n.abilities || []
+        })),
+        factCount: graph.facts.size,
+        eventCount: graph.events.size,
+        legacyVectorCount: graph.getLegacyUnboundVectors().length,
+        probeStatus: lastProbeStatus
+    };
+}
+
 const wandActions = {
     getState() {
         const ctx = getContext();
@@ -515,6 +841,169 @@ const wandActions = {
             factCount: hasChat ? graph.facts.size : 0,
             vectorCount: hasChat && space ? [...graph.facts.values()].filter(f => f.embedding?.length && f.embeddingSpace === space).length : 0,
             summaryApi: { ...s.summaryApi }, vectorApi: { ...s.vectorApi },
+            settings: { ...s },
+            summaryKey: s.summaryApi?.mode || 'tavern',
+            vectorKey: s.vectorApi?.mode || 'disabled',
+            inspector: hasChat ? buildInspectorState() : {
+                chatId: '', activeSpeaker: '', npcs: [], factCount: 0, eventCount: 0, legacyVectorCount: 0, probeStatus: lastProbeStatus
+            }
+        };
+    },
+    saveConfig(patch = {}) {
+        const s = getSettings();
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger'];
+        for (const key of allowed) {
+            if (patch[key] !== undefined) s[key] = patch[key];
+        }
+        persistSettings();
+        if (typeof jQuery !== 'undefined' && jQuery('#eg_panel_root')?.length) {
+            jQuery('#eg_enabled').prop('checked', Boolean(s.enabled));
+            jQuery('#eg_mask').prop('checked', Boolean(s.maskAbsentHistory));
+            jQuery('#eg_debug').prop('checked', Boolean(s.debugLog));
+            jQuery('#eg_speaker_mode').val(s.speakerMode);
+            jQuery('#eg_speaker').val(s.activeSpeaker);
+            jQuery('#eg_window').val(s.recentWindowSize);
+            jQuery('#eg_topk').val(s.topK);
+        }
+        updateStatus();
+        return { ...s };
+    },
+    inspectNpc(npcId) {
+        const target = npcId || resolveActiveNpc() || graph.npcs.keys().next().value || '';
+        if (!target) return { npcId: '', name: '', aliases: [], abilities: [], items: [], unauthorizedSecretCount: 0 };
+        const resolved = graph.resolveNpcId(target);
+        const npcObj = graph.npcs.get(resolved);
+        const edges = graph.knowledgeEdges.get(resolved) || new Map();
+        const items = [];
+        for (const [fid, edge] of edges) {
+            const fact = graph.facts.get(fid);
+            if (!fact) continue;
+            items.push({
+                factId: fact.id,
+                shortId: fact.shortId || fact.id,
+                messageId: fact.messageId,
+                content: fact.content,
+                distortedContent: edge.distortedContent || null,
+                isSecret: Boolean(fact.isSecret),
+                sourceType: edge.sourceType,
+                sourceNpc: edge.sourceNpc || null,
+                learnedAtMsg: edge.learnedAtMsg,
+                conflictRumor: edge.conflictRumor || null
+            });
+        }
+        items.sort((a, b) => (b.messageId - a.messageId) || (b.learnedAtMsg - a.learnedAtMsg));
+        let unauthorizedSecretCount = 0;
+        for (const fact of graph.facts.values()) {
+            if (!fact.isSecret) continue;
+            const edge = edges.get(fact.id);
+            if (!edge || edge.distortedContent || edge.learnedAtMsg > fact.messageId) unauthorizedSecretCount++;
+        }
+        return {
+            npcId: resolved,
+            name: npcObj?.name || resolved,
+            aliases: npcObj?.aliases || [],
+            abilities: npcObj?.abilities || [],
+            items,
+            unauthorizedSecretCount
+        };
+    },
+    async saveNpcMeta(npcId, { aliases = [], abilities = [] } = {}) {
+        const chatId = currentChatId();
+        if (!npcId || !chatId || chatId !== activeGraphChatId || backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const resolved = graph.registerNpc(npcId, npcId, []);
+            const npcObj = graph.npcs.get(resolved);
+            if (npcObj) {
+                npcObj.aliases = Array.isArray(aliases) ? [...new Set(aliases.map(a => String(a).trim()).filter(Boolean))] : [];
+            }
+            graph.setAbilities(resolved, Array.isArray(abilities) ? abilities : []);
+            await persistCurrentGraph(chatId);
+            updateStatus();
+            return true;
+        });
+    },
+    async deleteFact(factId) {
+        const chatId = currentChatId();
+        if (!factId || !chatId || chatId !== activeGraphChatId || backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.removeFact(factId);
+            if (ok) await persistCurrentGraph(chatId);
+            updateStatus();
+            return ok;
+        });
+    },
+    async revokeNpcFact(npcId, factId) {
+        const chatId = currentChatId();
+        if (!npcId || !factId || !chatId || chatId !== activeGraphChatId || backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.revokeKnowledge(npcId, factId);
+            if (ok) await persistCurrentGraph(chatId);
+            updateStatus();
+            return ok;
+        });
+    },
+    async bindLegacyVectors({ force = false } = {}) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) {
+            return { status: 'skipped', ok: false, noticeKind: 'muted', message: '当前状态无需认领旧向量。' };
+        }
+        if (!embedder.enabled) throw Error('请先配置并保存向量 API');
+        if (force) {
+            return enqueueGraphWrite(chatId, async () => {
+                const bound = graph.bindLegacyEmbeddingSpace(embedder.spaceId);
+                if (bound > 0) await persistCurrentGraph(chatId);
+                lastProbeStatus = `forced (${bound})`;
+                updateStatus();
+                return {
+                    status: 'matched',
+                    ok: true,
+                    noticeKind: 'ok',
+                    bound,
+                    message: bound > 0 ? `已强制沿用当前向量空间（认领 ${bound} 条）。` : '当前没有需要认领的旧向量。'
+                };
+            });
+        }
+        const legacy = graph.getLegacyUnboundVectors();
+        if (!legacy.length) {
+            return { status: 'skipped', ok: false, noticeKind: 'muted', message: '当前没有未绑定空间的旧向量。' };
+        }
+        const samples = legacy.slice(0, 3).map(v => ({ text: v.content, embedding: v.embedding }));
+        const res = await embedder.probeLegacySpace(samples);
+        if (res?.status === 'matched' && res.spaceId) {
+            let bound = 0;
+            await enqueueGraphWrite(chatId, async () => {
+                bound = graph.bindLegacyEmbeddingSpace(res.spaceId);
+                if (bound > 0) await persistCurrentGraph(chatId);
+                lastProbeStatus = `matched (${bound})`;
+                updateStatus();
+            });
+            return { ...res, ok: true, noticeKind: 'ok', bound, message: `探针匹配成功，已认领 ${bound} 条旧向量。` };
+        }
+        lastProbeStatus = res?.status ? `${res.status}${res.reason ? ':' + res.reason : ''}` : 'skipped';
+        refreshMemoryPanel();
+        if (res?.status === 'mismatch') {
+            return {
+                ...res,
+                ok: false,
+                noticeKind: 'warn',
+                message: `旧向量与当前向量空间不匹配（${res.reason || '相似度不足'}），请点击「补向量」重新生成。`
+            };
+        }
+        if (res?.status === 'error') {
+            return {
+                ...res,
+                ok: false,
+                noticeKind: 'error',
+                message: `旧向量探针校验失败：${res.reason || '请求异常'}`
+            };
+        }
+        return { ...(res || { status: 'skipped' }), ok: false, noticeKind: 'muted', message: '未执行旧向量认领。' };
+    },
+    exportGraphFile({ includeEmbeddings = false } = {}) {
+        const chatId = currentChatId() || 'epistemic-graph';
+        return {
+            filename: `${chatId.replace(/[^A-Za-z0-9_.-]/g, '_')}.json`,
+            json: exportGraphJson({ includeEmbeddings })
         };
     },
     async saveApis({ summary, vector }) {
@@ -524,7 +1013,6 @@ const wandActions = {
         const settings = getSettings();
         const previous = { summaryApi: settings.summaryApi, vectorApi: settings.vectorApi };
         Object.assign(settings, { summaryApi, vectorApi });
-        // The host catches save errors itself and emits SETTINGS_UPDATED only on success.
         let confirmed = false;
         const onSaved = () => { confirmed = true; };
         eventSource.on(event_types.SETTINGS_UPDATED, onSaved);
@@ -538,7 +1026,7 @@ const wandActions = {
             eventSource.removeListener(event_types.SETTINGS_UPDATED, onSaved);
         }
         for (const [kind, config, draft] of [['summary', summaryApi, summary], ['vector', vectorApi, vector]]) {
-            if (config.mode === 'openai-compatible' && (draft.apiKey || draft.apiKey === null)) {
+            if (config.mode === 'openai-compatible') {
                 setSessionApiKey(kind, config, draft.apiKey);
             }
         }
@@ -547,6 +1035,12 @@ const wandActions = {
     testApi(kind, draft) {
         const config = normalizeProviderConfig(kind, draft);
         return testProviderApi(kind, config, getContext(), draft.apiKey);
+    },
+    testSummary(draft) {
+        return wandActions.testApi('summary', draft);
+    },
+    testVector(draft) {
+        return wandActions.testApi('vector', draft);
     },
     start: startBackfill, stop: stopMemoryJob, reindex: reindexVectors,
 };
@@ -580,6 +1074,7 @@ function panelHtml() {
         <label>当前发言角色</label>
         <select id="eg_speaker_mode" class="text_pole">
           <option value="follow">跟随当前角色卡（name2）</option>
+          <option value="scene">同台群像视角（scene）</option>
           <option value="manual">手动指定</option>
         </select>
         <input id="eg_speaker" class="text_pole" type="text" placeholder="手动指定角色名" />
@@ -642,19 +1137,14 @@ function bindPanel() {
     $('#eg_backfill_mode').val(s.backfillMode);
     $('#eg_backfill_start').on('click', () => startBackfill(String($('#eg_backfill_mode').val() || 'gap')));
     $('#eg_backfill_stop').on('click', stopMemoryJob);
-    $('#eg_abilities').on('click', async () => {
-        if (backfillJob) { toast('回填期间不能修改图谱', 'warning'); return; }
-        const npc = resolveActiveNpc();
-        const chatId = getContext()?.chatId;
-        if (!npc || !chatId || chatId !== activeGraphChatId) { toast('请先打开聊天并选择角色', 'warning'); return; }
-        const before = graph.npcs.get(npc)?.abilities || [];
-        const value = window.prompt(`${npc} 在这个故事里已确立的专长（用逗号分隔，留空可清除）`, before.join('，'));
-        if (value === null) return;
-        try {
-            graph.setAbilities(npc, value.split(/[,，、\n]/).map(v => v.trim()).filter(Boolean));
-            await persistGraph();
-            updateStatus();
-        } catch (e) { toast('保存角色能力失败：' + e.message, 'error'); }
+    $('#eg_abilities').on('click', () => {
+        const wandEntry = document.getElementById('eg-memory-wand-entry');
+        if (wandEntry) {
+            wandEntry.click();
+            toast('请在魔杖工作台「可解释记忆与角色能力」中编辑角色别名与专长');
+        } else {
+            toast('请通过扩展魔杖菜单打开「记忆回填与工作台」编辑角色能力', 'info');
+        }
     });
     $('#eg_clearlog').on('click', () => $('#eg_output').text(''));
 
@@ -673,9 +1163,15 @@ function bindPanel() {
         if (backfillJob) { toast('回填期间不能导入图谱', 'warning'); return; }
         const text = String($('#eg_import').val() || '').trim();
         if (!text) { $('#eg_output').text('导入框是空的。'); return; }
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId) { toast('请先打开聊天', 'warning'); return; }
         try {
-            const r = await importGraphJson(text, graph);
-            await persistGraph();
+            const r = await enqueueGraphWrite(chatId, async () => {
+                const res = await importGraphJson(text, graph);
+                await persistCurrentGraph(chatId);
+                return res;
+            });
+            if (!r) return;
             updateStatus();
             $('#eg_output').text(
                 `导入成功：NPC ${r.npcs} / 事件 ${r.events} / 事实 ${r.facts} / 认知边 ${r.edges}` +
@@ -690,8 +1186,12 @@ function bindPanel() {
 
     $('#eg_seed').on('click', async () => {
         if (backfillJob) { toast('回填期间不能修改图谱', 'warning'); return; }
-        await seedMvpWarehouseScenario(graph);
-        await persistGraph();
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId) { toast('请先打开聊天', 'warning'); return; }
+        await enqueueGraphWrite(chatId, async () => {
+            await seedMvpWarehouseScenario(graph);
+            await persistCurrentGraph(chatId);
+        });
         updateStatus();
         $('#eg_output').text('测试图谱已载入。把发言角色依次设为 小王 / 小李 / 小张 点「预览本次注入」对比。');
         toast('已载入测试图谱');
@@ -699,32 +1199,63 @@ function bindPanel() {
 
     $('#eg_clear').on('click', async () => {
         if (backfillJob) { toast('回填期间不能清空图谱', 'warning'); return; }
-        graph.deserialize({});
-        await persistGraph();
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId) { toast('请先打开聊天', 'warning'); return; }
+        await enqueueGraphWrite(chatId, async () => {
+            graph.deserialize({});
+            await persistCurrentGraph(chatId);
+        });
         updateStatus();
         $('#eg_output').text('当前聊天的图谱已清空。');
         toast('图谱已清空');
     });
 
     $('#eg_preview').on('click', async () => {
-        const npc = resolveActiveNpc();
-        if (!npc) { $('#eg_output').text('无法确定发言角色：打开一个角色聊天，或改为手动指定。'); return; }
         const ctx = getContext();
         const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+        const npc = resolveActiveNpc();
+        const resolvedNpc = npc ? graph.resolveNpcId(npc) : '';
+        const isSceneMode = s.speakerMode === 'scene' || (
+            s.speakerMode === 'follow' &&
+            !ctx?.groupId &&
+            graph.npcs.size > 0 &&
+            !graph.npcs.has(resolvedNpc)
+        );
+        if (!isSceneMode && !npc) { $('#eg_output').text('无法确定发言角色：打开一个角色聊天，或改为手动指定。'); return; }
         const history = chat.slice();
         const floors = graph.sourceFloors(history, chat);
-        graph.restrictSceneDetails(history, npc, chat, floors);
-        const query = recentSceneQuery(history, floors, npc);
-        const res = await graph.retrieveContextForNpc({
-            npcId: npc, queryText: query, currentMsgId: chat.length, topK: Number(s.topK) || 8
-        });
-        if (!res.activeFacts.length && !res.historicalFacts.length) {
-            $('#eg_output').text(graph.perspectiveFor(npc) + '\n当前没有可召回的事实。');
+        if (isSceneMode) {
+            const sceneNpcs = resolveSceneNpcs(chat);
+            const query = buildCleanQuery(history, floors, '', true);
+            const scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, chat.length, query, {
+                topK: Number(s.topK) || 8,
+                maxPromptChars: Number(s.maxPromptChars) || 3200
+            });
+            $('#eg_output').text(
+                scenePrompt
+                    ? `【同台群像视角 (${sceneNpcs.join('、') || '自动'})】\n──────────────\n${scenePrompt}`
+                    : '【同台群像视角】\n当前没有可召回的事实。'
+            );
             return;
         }
-        const prompt = graph.buildEpistemicPrompt({ npcId: npc, activeFacts: res.activeFacts, historicalFacts: res.historicalFacts });
+        graph.restrictSceneDetails(history, resolvedNpc, {
+            originalChat: chat,
+            floors,
+            recentWindowSize: Number(s.recentWindowSize) || 16,
+            isolationMode: s.isolationMode || 'strict',
+            steppedWindow: Boolean(s.steppedWindow)
+        });
+        const query = recentSceneQuery(history, floors, resolvedNpc);
+        const res = await graph.retrieveContextForNpc({
+            npcId: resolvedNpc, queryText: query, currentMsgId: chat.length, topK: Number(s.topK) || 8
+        });
+        if (!res.activeFacts.length && !res.historicalFacts.length) {
+            $('#eg_output').text(graph.perspectiveFor(resolvedNpc) + '\n当前没有可召回的事实。');
+            return;
+        }
+        const prompt = graph.buildEpistemicPrompt({ npcId: resolvedNpc, activeFacts: res.activeFacts, historicalFacts: res.historicalFacts, maxPromptChars: Number(s.maxPromptChars) || 3200 });
         $('#eg_output').text(
-            `${graph.perspectiveFor(npc)}\n【召回】${res.activeFacts.length} 条有效 / ${res.historicalFacts.length} 条旧状态\n──────────────\n${prompt}`
+            `${graph.perspectiveFor(resolvedNpc)}\n【召回】${res.activeFacts.length} 条有效 / ${res.historicalFacts.length} 条旧状态\n──────────────\n${prompt}`
         );
     });
 
@@ -737,11 +1268,12 @@ function updateStatus(extra) {
     if (typeof $ === 'undefined' || !$('#eg_status')?.length) return;
     const ctx = getContext();
     const npc = resolveActiveNpc();
+    const resolvedNpc = npc ? graph.resolveNpcId(npc) : '';
     const edges = Array.from(graph.knowledgeEdges.values()).reduce((a, m) => a + m.size, 0);
     const lines = [
         `聊天：${ctx?.chatId || '（未打开）'}`,
-        `发言：${npc || '（未识别）'}`,
-        `已登记专长：${graph.npcs.get(npc)?.abilities?.join('、') || '暂无'}`,
+        `发言：${npc || '（群像/未识别）'}`,
+        `已登记专长：${graph.npcs.get(resolvedNpc)?.abilities?.join('、') || '暂无'}`,
         `NPC ${graph.npcs.size}　事件 ${graph.events.size}　事实 ${graph.facts.size}　认知边 ${edges}`
     ];
     if (extra) lines.push(extra);
@@ -777,34 +1309,126 @@ jQuery(async () => {
         await syncCurrentChatGraph();
         tryMount();
 
-        eventSource.on(event_types.CHAT_CHANGED, async () => {
-            generationEpoch++;
-            if (backfillJob) {
-                backfillJob.stop = true;
-                backfillJob = null;
-            }
-            activeGraphChatId = '';
-            setMemoryProgress('可开始或继续当前聊天的回填');
-            clearGenerationPrompts();
-            await receiveQueue;
-            await syncCurrentChatGraph();
-        });
+        if (event_types.CHAT_COMPLETION_SETTINGS_READY) {
+            eventSource.on(event_types.CHAT_COMPLETION_SETTINGS_READY, filterOutgoingArchive);
+        }
 
-        eventSource.on(event_types.MESSAGE_RECEIVED, async (messageIndex) => {
-            const ctx = getContext();
-            const msg = ctx?.chat?.[messageIndex];
-            const chatId = ctx?.chatId;
-            const graphChatId = activeGraphChatId;
-            const messageText = msg?.mes;
-            if (!messageText || !chatId || graphChatId !== chatId) return;
-            receiveQueue = receiveQueue.then(async () => {
-                const changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph);
-                if (changed) await storage.saveGraph(chatId, graph.serialize());
-                if (mounted && getContext()?.chatId === chatId) updateStatus();
-            }).catch(err => console.error(MODULE, '保存收到的图谱数据失败:', err));
-            await receiveQueue;
-        });
+        if (event_types.CHAT_CHANGED) {
+            eventSource.on(event_types.CHAT_CHANGED, async () => {
+                generationEpoch++;
+                if (backfillJob) {
+                    backfillJob.stop = true;
+                    backfillJob = null;
+                }
+                activeGraphChatId = '';
+                lastProbeStatus = 'idle';
+                floorSwipeMap.clear();
+                lastChatFloorStamps = [];
+                setMemoryProgress('可开始或继续当前聊天的回填');
+                clearGenerationPrompts();
+                await writeQueue;
+                await syncCurrentChatGraph();
+            });
+        }
 
+        if (event_types.MESSAGE_RECEIVED) {
+            eventSource.on(event_types.MESSAGE_RECEIVED, async (messageIndex) => {
+                const ctx = getContext();
+                const msg = ctx?.chat?.[messageIndex];
+                const chatId = ctx?.chatId;
+                const messageText = msg?.extra?.transam_history_window?.original || msg?.mes;
+                if (!messageText || !chatId || activeGraphChatId !== chatId) return;
+                initFloorSwipeMap(ctx.chat);
+                await enqueueGraphWrite(chatId, async () => {
+                    const changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, { stamp: floorStamp(msg) });
+                    if (changed) await persistCurrentGraph(chatId);
+                    if (mounted && currentChatId() === chatId) updateStatus();
+                });
+            });
+        }
+
+        if (event_types.MESSAGE_SWIPED) {
+            eventSource.on(event_types.MESSAGE_SWIPED, async (messageIndex) => {
+                const ctx = getContext();
+                const chatId = ctx?.chatId;
+                const msg = ctx?.chat?.[messageIndex];
+                if (!chatId || activeGraphChatId !== chatId || !msg) return;
+                const prevSwipeId = floorSwipeMap.get(messageIndex) ?? 0;
+                const nextSwipeId = msg?.swipe_id ?? 0;
+                initFloorSwipeMap(ctx.chat);
+                await enqueueGraphWrite(chatId, async () => {
+                    const restored = graph.switchSwipeBranch(messageIndex, prevSwipeId, nextSwipeId);
+                    if (!restored) {
+                        const rawText = msg.swipe_info?.[nextSwipeId]?.transam_history_window?.original || msg.extra?.transam_history_window?.original || msg.mes;
+                        if (rawText) {
+                            await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg) });
+                        }
+                    }
+                    await persistCurrentGraph(chatId);
+                    if (mounted && currentChatId() === chatId) updateStatus();
+                });
+            });
+        }
+
+        if (event_types.MESSAGE_EDITED) {
+            eventSource.on(event_types.MESSAGE_EDITED, async (messageIndex) => {
+                const ctx = getContext();
+                const chatId = ctx?.chatId;
+                const msg = ctx?.chat?.[messageIndex];
+                if (!chatId || activeGraphChatId !== chatId || !msg) return;
+                initFloorSwipeMap(ctx.chat);
+                await enqueueGraphWrite(chatId, async () => {
+                    graph.rollbackFloor(messageIndex);
+                    const rawText = msg.extra?.transam_history_window?.original || msg.mes;
+                    if (rawText) {
+                        await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg) });
+                    }
+                    await persistCurrentGraph(chatId);
+                    if (mounted && currentChatId() === chatId) updateStatus();
+                });
+            });
+        }
+
+        if (event_types.MESSAGE_DELETED) {
+            eventSource.on(event_types.MESSAGE_DELETED, async (arg) => {
+                const ctx = getContext();
+                const chatId = ctx?.chatId;
+                if (!chatId || activeGraphChatId !== chatId || !Array.isArray(ctx.chat)) return;
+                const prevStamps = lastChatFloorStamps.slice();
+                const newStamps = ctx.chat.map(m => (m ? floorStamp(m) : ''));
+                const prevLen = prevStamps.length;
+                const newLen = newStamps.length;
+                let firstDiffIdx = 0;
+                while (firstDiffIdx < newLen && firstDiffIdx < prevLen && prevStamps[firstDiffIdx] === newStamps[firstDiffIdx]) {
+                    firstDiffIdx++;
+                }
+                initFloorSwipeMap(ctx.chat);
+                await enqueueGraphWrite(chatId, async () => {
+                    const diff = prevLen - newLen;
+                    if (diff === 1 && prevLen > 0) {
+                        graph.shiftFloorsAfterDelete(firstDiffIdx);
+                    } else if (diff > 1 && firstDiffIdx < newLen &&
+                        prevStamps.slice(firstDiffIdx + diff).every((s, idx) => s === newStamps[firstDiffIdx + idx])) {
+                        for (let k = 0; k < diff; k++) {
+                            graph.shiftFloorsAfterDelete(firstDiffIdx);
+                        }
+                    } else if (prevLen > 0 && firstDiffIdx <= newLen) {
+                        graph.truncateFromFloor(firstDiffIdx);
+                    } else {
+                        graph.truncateFromFloor(Number.isInteger(arg) && arg >= 0 ? Math.min(arg, newLen) : newLen);
+                    }
+                    await persistCurrentGraph(chatId);
+                    if (mounted && currentChatId() === chatId) updateStatus();
+                });
+            });
+        }
+
+        if (event_types.CHAT_DELETED) {
+            eventSource.on(event_types.CHAT_DELETED, async (deletedChatId) => {
+                const targetId = deletedChatId || currentChatId();
+                if (targetId) await storage.deleteGraph(targetId);
+            });
+        }
 
         console.log(MODULE, '初始化完成');
     } catch (err) {

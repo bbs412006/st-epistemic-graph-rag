@@ -70,23 +70,63 @@
 .egm-mode label { display: flex; align-items: center; gap: 7px; }
 .egm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .egm-actions .menu_button, .egm-footer .menu_button { width: auto !important; min-width: 0; flex: 0 0 auto; padding-inline: .75rem; white-space: nowrap; }
-.egm-job-actions { margin-bottom: 18px; }
+.egm-job-actions { margin-bottom: 14px; }
+.egm-legacy-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; padding: 10px 12px; border: 1px solid var(--SmartThemeQuoteColor, rgba(255, 209, 102, 0.45)); border-radius: 8px; background: var(--SmartThemeBlurTintColor, rgba(255, 209, 102, 0.08)); font-size: .9em; }
+.egm-legacy-bar[hidden] { display: none !important; }
+.egm-legacy-info { min-width: 0; overflow-wrap: anywhere; }
 .egm-apis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .egm-api { min-width: 0; padding: 12px; border: 1px solid var(--SmartThemeBorderColor, rgba(255,255,255,.2)); border-radius: 9px; }
 .egm-api h3 { margin: 0 0 10px; }
 .egm-api label { display: grid; gap: 5px; margin: 9px 0; font-size: .9em; }
 .egm-api .text_pole { width: 100%; min-width: 0; }
+.egm-checkbox-inline { display: flex !important; align-items: center; gap: 6px; font-size: .88em; cursor: pointer; }
+.egm-hint { margin: -4px 0 8px; font-size: .8em; opacity: .72; line-height: 1.35; }
 .egm-result { min-height: 1.5em; margin-top: 6px; overflow-wrap: anywhere; font-size: .9em; }
 .egm-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
 .egm-footer [data-kind="error"] { color: var(--SmartThemeQuoteColor, #ff7777); }
-.egm-footer [data-kind="ok"] { opacity: .8; }
-.egm-unsaved { margin: -8px 0 16px; color: var(--SmartThemeQuoteColor, #ffd166); font-size: .9em; }
+.egm-footer [data-kind="warn"] { color: #f0ad4e; }
+.egm-footer [data-kind="muted"] { opacity: .65; }
+.egm-footer [data-kind="ok"] { color: var(--SmartThemeEmColor, #7cd992); opacity: .95; }
+.egm-unsaved { margin: -4px 0 14px; color: var(--SmartThemeQuoteColor, #ffd166); font-size: .9em; }
 .egm-api [hidden] { display: none !important; }
-.egm-clear-key { display: flex !important; align-items: center; }
+.egm-clear-key { display: flex !important; align-items: center; gap: 6px; }
+
+.egm-advanced { margin-top: 16px; padding: 12px; border: 1px solid var(--SmartThemeBorderColor, rgba(255,255,255,.2)); border-radius: 9px; background: var(--SmartThemeBlurTintColor, rgba(0,0,0,.12)); }
+.egm-advanced-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.egm-advanced-head h3 { margin: 0; font-size: 1em; }
+.egm-advanced-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
+.egm-advanced-grid label { display: grid; gap: 5px; font-size: .9em; min-width: 0; }
+.egm-advanced-grid .text_pole { width: 100%; min-width: 0; }
+.egm-advanced-check { align-self: end; padding-bottom: 6px; }
+
+.egm-workbench { margin-top: 16px; padding: 10px 12px; border: 1px solid var(--SmartThemeBorderColor, rgba(255,255,255,.2)); border-radius: 9px; background: var(--SmartThemeBlurTintColor, rgba(0,0,0,.14)); }
+.egm-workbench summary { cursor: pointer; font-weight: 600; user-select: none; }
+.egm-workbench-body { margin-top: 12px; display: grid; gap: 12px; }
+.egm-wb-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; align-items: end; }
+.egm-wb-controls label { display: grid; gap: 5px; font-size: .9em; min-width: 0; }
+.egm-wb-controls .text_pole { width: 100%; min-width: 0; }
+.egm-wb-meta-actions { justify-content: flex-start; }
+.egm-memory-list { display: grid; gap: 8px; max-height: 300px; overflow-y: auto; padding-right: 2px; }
+.egm-empty { padding: 12px; text-align: center; opacity: .72; font-size: .9em; border: 1px dashed var(--SmartThemeBorderColor, rgba(255,255,255,.18)); border-radius: 8px; }
+.egm-memory-card { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 10px 12px; border: 1px solid var(--SmartThemeBorderColor, rgba(255,255,255,.18)); border-radius: 8px; background: var(--SmartThemeBlurTintColor, rgba(0,0,0,.18)); }
+.egm-memory-main { min-width: 0; flex: 1 1 auto; display: grid; gap: 5px; }
+.egm-memory-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: .82em; }
+.egm-badge { display: inline-flex; align-items: center; gap: 3px; padding: 2px 6px; border-radius: 5px; border: 1px solid var(--SmartThemeBorderColor, rgba(255,255,255,.2)); background: rgba(255,255,255,.06); }
+.egm-badge-secret { border-color: rgba(255, 193, 7, 0.45); color: var(--SmartThemeQuoteColor, #ffd166); }
+.egm-badge-distorted { border-color: rgba(255, 119, 119, 0.5); background: rgba(255, 119, 119, 0.14); color: #ff9e9e; }
+.egm-badge-conflict { border-color: rgba(255, 165, 0, 0.5); background: rgba(255, 165, 0, 0.14); color: #ffc875; }
+.egm-memory-text { font-size: .92em; line-height: 1.45; overflow-wrap: anywhere; }
+.egm-conflict-rumor { font-size: .86em; line-height: 1.4; padding: 6px 8px; border-left: 2px solid rgba(255, 165, 0, 0.6); background: rgba(255, 165, 0, 0.08); border-radius: 0 5px 5px 0; overflow-wrap: anywhere; }
+.egm-memory-actions { display: flex; flex-direction: column; gap: 5px; flex: 0 0 auto; }
+.egm-btn-sm { padding: 3px 8px !important; font-size: .82em !important; white-space: nowrap; width: auto !important; }
+.egm-btn-danger { border-color: rgba(255, 100, 100, 0.45) !important; }
+.egm-wb-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+
 @media (max-width: 620px) {
     .popup:has(#eg-memory-panel).large_dialogue_popup { width: 94vw; max-width: 94vw !important; }
     .eg-memory-panel { width: 100%; max-height: 86vh; padding: 14px; }
-    .egm-apis { grid-template-columns: 1fr; }
-    .egm-state { grid-template-columns: 1fr; }
+    .egm-apis, .egm-state, .egm-advanced-grid, .egm-wb-controls { grid-template-columns: 1fr; }
     .egm-job-actions > button { flex: 1 1 42%; }
+    .egm-memory-card { flex-direction: column; }
+    .egm-memory-actions { flex-direction: row; width: 100%; justify-content: flex-end; }
 }

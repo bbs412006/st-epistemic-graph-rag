@@ -119,7 +119,8 @@ assert.match(prompts.get('epistemic_graph_rag'), /brass key is in the archive dr
 context.name2 = 'Unknown NPC';
 const unknownChat = [{ mes_id: 1, is_user: true, mes: 'hello' }];
 await interceptor(unknownChat, 8192, () => {}, 'normal');
-assert.equal(prompts.get('epistemic_graph_rag'), '', 'unknown speaker must clear previous memory injection');
+assert.equal(graphInstance.npcs.has('Unknown NPC'), false, 'unknown card name must not be registered into graph.npcs');
+assert.match(prompts.get('epistemic_graph_rag'), /scene_npcs="Known NPC"/, 'unknown card name with populated graph should auto-switch to scene mode');
 assert.doesNotMatch(prompts.get('epistemic_graph_perspective'), /辨音/);
 assert.match(prompts.get('epistemic_graph_rag_build'), /<ta_graph_delta>/, 'unknown card name still gets turn build instructions');
 assert.equal(unknownChat.length, 1, 'unknown speaker must preserve outbound history');
@@ -194,6 +195,7 @@ graphInstance.messagePresence.get(2).add('Known NPC');
 await interceptor(context.chat.map(row => ({ ...row })), 8192, () => {}, 'normal');
 assert.match(prompts.get('epistemic_graph_rag'), /\n1\. [^\n]*violet whistle/, 'hearing the tower scene makes it a valid cue');
 
+graphInstance.ensureNpc('New arrival');
 context.name2 = 'New arrival';
 const lastAssistant = context.chat[1];
 const noMemories = [lastAssistant];

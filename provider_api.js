@@ -19,21 +19,64 @@ export function normalizeProviderConfig(kind, config = {}) {
         out.model = String(config.model || '').trim();
         if (!out.model) throw new Error('请填写模型名称');
     }
+    if (config.rememberSession === true) out.rememberSession = true;
     return out;
 }
 
 function keyId(kind, config) { const normalized = normalizeProviderConfig(kind, config); return kind + ':' + (normalized.baseUrl || ''); }
+function sessionStorageKey(id) { return 'eg_session_key_' + id; }
+
+function readSessionKey(id, config) {
+    const mem = sessionKeys.get(id);
+    if (mem) return mem;
+    if (config?.rememberSession === true && typeof sessionStorage !== 'undefined') {
+        try {
+            const stored = sessionStorage.getItem(sessionStorageKey(id));
+            if (typeof stored === 'string' && stored.trim()) {
+                const trimmed = stored.trim();
+                sessionKeys.set(id, trimmed);
+                return trimmed;
+            }
+        } catch { /* ignore storage access errors */ }
+    }
+    return undefined;
+}
 
 export function setSessionApiKey(kind, config, key) {
     const id = keyId(kind, config);
-    if (typeof key !== 'string' || !key.trim()) return sessionKeys.delete(id);
-    sessionKeys.set(id, key.trim());
+    if (key === undefined) {
+        if (typeof sessionStorage !== 'undefined') {
+            try {
+                if (config?.rememberSession === true) {
+                    const mem = sessionKeys.get(id);
+                    if (mem) sessionStorage.setItem(sessionStorageKey(id), mem);
+                } else {
+                    sessionStorage.removeItem(sessionStorageKey(id));
+                }
+            } catch { /* ignore */ }
+        }
+        return sessionKeys.has(id);
+    }
+    const trimmed = typeof key === 'string' ? key.trim() : '';
+    if (!trimmed) {
+        if (typeof sessionStorage !== 'undefined') {
+            try { sessionStorage.removeItem(sessionStorageKey(id)); } catch { /* ignore */ }
+        }
+        return sessionKeys.delete(id);
+    }
+    sessionKeys.set(id, trimmed);
+    if (typeof sessionStorage !== 'undefined') {
+        try {
+            if (config?.rememberSession === true) sessionStorage.setItem(sessionStorageKey(id), trimmed);
+            else sessionStorage.removeItem(sessionStorageKey(id));
+        } catch { /* ignore */ }
+    }
     return true;
 }
 
 async function compatibleRequest(kind, config, payload, keyOverride) {
     const id = keyId(kind, config);
-    const key = keyOverride === undefined ? sessionKeys.get(id) : (typeof keyOverride === 'string' && keyOverride.trim() ? keyOverride.trim() : null);
+    const key = keyOverride === undefined ? readSessionKey(id, config) : (typeof keyOverride === 'string' && keyOverride.trim() ? keyOverride.trim() : null);
     const prefix = new URL(config.baseUrl).pathname === '/' ? '/v1' : '';
     const url = config.baseUrl + prefix + (kind === 'summary' ? '/chat/completions' : '/embeddings');
     const response = await fetch(url, {
@@ -69,13 +112,23 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
     return text;
 }
 
-export async function embedText(config, text, keyOverride) {
+export async function embedTexts(config, inputs, keyOverride) {
     const normalized = normalizeProviderConfig('vector', config);
     if (normalized.mode !== 'openai-compatible') return null;
-    const data = await compatibleRequest('vector', normalized, { model: normalized.model, input: text }, keyOverride);
-    const vector = data.data?.[0]?.embedding;
-    if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) throw new Error('API 未返回有效向量');
-    return new Float32Array(vector);
+    if (!Array.isArray(inputs) || !inputs.length) return [];
+    const data = await compatibleRequest('vector', normalized, { model: normalized.model, input: inputs }, keyOverride);
+    const rows = Array.isArray(data?.data) ? [...data.data].sort((a, b) => (a?.index ?? 0) - (b?.index ?? 0)) : [];
+    if (rows.length !== inputs.length) throw new Error('API 未返回有效向量');
+    return rows.map(row => {
+        const vector = row?.embedding;
+        if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) throw new Error('API 未返回有效向量');
+        return new Float32Array(vector);
+    });
+}
+
+export async function embedText(config, text, keyOverride) {
+    const vectors = await embedTexts(config, [text], keyOverride);
+    return vectors ? vectors[0] : null;
 }
 
 export async function testProviderApi(kind, config, ctx = {}, keyOverride) {

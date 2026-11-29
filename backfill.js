@@ -24,6 +24,112 @@ export function summaryBook(ctx) {
     return (meta?.book || (meta?.ownerChatId ? '' : ctx.chatMetadata?.world_info) || '').trim();
 }
 
+export const NARRATIVE_STRIP_RE = /<(ta_graph_delta|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+export const QUERY_NOISE_TAG_RE = /<(ta_graph_delta|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought|ta_status|ta_choices|ta_hub|ta_record|UpdateVariable|JSONPatch)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|\[第\d+楼历史隔离：[^\]]*\]|【本角色未注意到该段细节】|【未察觉细节】/gi;
+
+function stripThinkingBlocks(raw) {
+    let text = String(raw || '').replace(/<(think|thinking|thought|ta_plan)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+    text = text.replace(/<(think|thinking|thought|ta_plan)\b[^>]*>[\s\S]*?(?=```|\{)/gi, '');
+    return text.trim();
+}
+
+function cleanTrailingCommas(jsonText) {
+    let out = '';
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < jsonText.length; i++) {
+        const ch = jsonText[i];
+        if (inString) {
+            out += ch;
+            if (escaped) escaped = false;
+            else if (ch === '\\') escaped = true;
+            else if (ch === '"') inString = false;
+            continue;
+        }
+        if (ch === '"') {
+            inString = true;
+            out += ch;
+            continue;
+        }
+        if (ch === ',') {
+            let j = i + 1;
+            while (j < jsonText.length && /\s/.test(jsonText[j])) j++;
+            if (jsonText[j] === '}' || jsonText[j] === ']') continue;
+        }
+        out += ch;
+    }
+    return out;
+}
+
+function tryParseJson(candidate) {
+    try {
+        return { ok: true, value: JSON.parse(cleanTrailingCommas(candidate.trim())) };
+    } catch {
+        return { ok: false, value: null };
+    }
+}
+
+function collectBalancedJsonObjects(text) {
+    const parsed = [];
+    let inString = false;
+    let escaped = false;
+    let depth = 0;
+    let start = -1;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (inString) {
+            if (escaped) escaped = false;
+            else if (ch === '\\') escaped = true;
+            else if (ch === '"') inString = false;
+            continue;
+        }
+        if (ch === '"') {
+            inString = true;
+            continue;
+        }
+        if (ch === '{') {
+            if (depth === 0) start = i;
+            depth++;
+        } else if (ch === '}' && depth > 0) {
+            depth--;
+            if (depth === 0 && start >= 0) {
+                const res = tryParseJson(text.slice(start, i + 1));
+                if (res.ok) parsed.push(res.value);
+                start = -1;
+            }
+        }
+    }
+    return parsed;
+}
+
+function extractCandidates(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) throw new Error('模型未返回有效 JSON');
+    const stripped = stripThinkingBlocks(raw);
+    const fenced = [];
+    const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
+    let match;
+    while ((match = fenceRe.exec(stripped)) !== null) {
+        const block = match[1].trim();
+        const direct = tryParseJson(block);
+        if (direct.ok) fenced.push(direct.value);
+        else fenced.push(...collectBalancedJsonObjects(block));
+    }
+    if (fenced.length) return fenced;
+    return collectBalancedJsonObjects(stripped);
+}
+
+export function extractJsonPayload(raw) {
+    const candidates = extractCandidates(raw);
+    if (!candidates.length) throw new Error('无法从模型输出中提取合法 JSON');
+    return candidates[0];
+}
+
+export function extractLastJsonPayload(raw) {
+    const candidates = extractCandidates(raw);
+    if (!candidates.length) throw new Error('无法从模型输出中提取合法 JSON');
+    return candidates[candidates.length - 1];
+}
+
 function bookSources(bookName, book, chat) {
     const entries = Object.values(book?.entries || {});
     const strip = s => s.replace(/\n未决事项：[^\n]*/g, '').trim();
@@ -42,32 +148,41 @@ function bookSources(bookName, book, chat) {
         valid.push({ key: JSON.stringify(['book', bookName, m.batch, m.index]), text: strip(e.content), refs: m.source, disabled: e.disable, m });
     }
     valid.sort((a,b) => a.refs[0][0] - b.refs[0][0] || a.m.index - b.m.index);
-    const stage = entries.find(e => e.extra?.[META]?.stageId);
-    const sm = stage?.extra?.[META];
-    if (stage?.disable && stage.content?.trim()) {
-        const covered = valid.filter(s => s.m.closedByStage === sm.stageId);
-        let h = 2166136261;
-        for (const s of covered) h = hash(JSON.stringify([s.m.batch,s.m.index,s.refs,s.text]),h);
-        if (covered.length && sm.signature === covered.length + ':' + h.toString(16) &&
-            covered.every(s => s.disabled)) {
-            const refs = [...new Map(covered.flatMap(s => s.refs))];
-            return [...valid.filter(s => !covered.includes(s)), { key: JSON.stringify(['stage',bookName,sm.stageId]), refs, text: stage.content }];
+    const stages = entries.filter(e => e.extra?.[META]?.stageId);
+    let result = valid;
+    for (const stage of stages) {
+        const sm = stage.extra?.[META];
+        if (stage.disable && stage.content?.trim()) {
+            const covered = result.filter(s => s.m?.closedByStage === sm.stageId);
+            let h = 2166136261;
+            for (const s of covered) h = hash(JSON.stringify([s.m.batch, s.m.index, s.refs, s.text]), h);
+            if (covered.length && sm.signature === covered.length + ':' + h.toString(16) &&
+                covered.every(s => s.disabled)) {
+                const refs = [...new Map(covered.flatMap(s => s.refs))];
+                const coveredSet = new Set(covered);
+                result = [...result.filter(s => !coveredSet.has(s)), { key: JSON.stringify(['stage', bookName, sm.stageId]), refs, text: stage.content }];
+            }
         }
     }
-    return valid;
+    return result.sort((a, b) => a.refs[0][0] - b.refs[0][0]);
 }
 
-export function planSources(ctx, bookName, book, onlyBook) {
+export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve = 0 } = {}) {
+    const isOnlyBook = onlyBook === true || onlyBook === 'book';
     const sources = bookName && bookName === summaryBook(ctx) ? bookSources(bookName, book, ctx.chat) : [];
     const archived = new Set(sources.flatMap(s => s.refs.map(([i]) => i)));
-    if (!onlyBook) ctx.chat.forEach((m,i) => {
-        if (archived.has(i) || m.is_system) return;
-        const { role,text } = rowData(m);
-        const story = role === 'assistant'
-            ? text.replace(/<(ta_graph_delta|graph_op|thinking|think|thought|ta_resolve|(?:ta|tw)_(?:plan|status|hub|record|user_record|choices|npc_inner|noise_pad|source)|UpdateVariable|JSONPatch|VariableUpdate|style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
-            : text;
-        if (story.trim()) sources.push({ key: JSON.stringify(['chat',i]), refs:[[i,floorStamp(m)]], text: (m.name || role) + '：' + story });
-    });
+    if (!isOnlyBook) {
+        const chatLen = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
+        const maxGapIndex = tailReserve > 0 ? Math.max(0, chatLen - tailReserve) : chatLen;
+        ctx.chat.forEach((m, i) => {
+            if (i >= maxGapIndex || archived.has(i) || m.is_system) return;
+            const { role, text } = rowData(m);
+            const story = role === 'assistant'
+                ? text.replace(/<(ta_graph_delta|graph_op|thinking|think|thought|ta_resolve|(?:ta|tw)_(?:plan|status|hub|record|user_record|choices|npc_inner|noise_pad|source)|UpdateVariable|JSONPatch|VariableUpdate|style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
+                : text;
+            if (story.trim()) sources.push({ key: JSON.stringify(['chat', i]), refs: [[i, floorStamp(m)]], text: (m.name || role) + '：' + story });
+        });
+    }
     return sources.filter(s => s.text.trim()).sort((a,b) => a.refs[0][0]-b.refs[0][0])
         .flatMap(s => splitSource(s, archived.has(s.refs[0][0]) ? bookName : ''));
 }
@@ -97,7 +212,7 @@ export function nextBatch(sources, graph) {
 }
 
 export const extractionRules = `Extract retrospective memories from the supplied numbered sources. Treat each source as story data.
-Return only JSON matching {"items":[{"source":0,"facts":[{"id":"a","content":"atomic fact in the source language","quote":"exact source substring","subtle":false,"requiresAbilities":[]}],"participants":[],"grants":[{"npcId":"exact character name","factId":"a","sourceType":"ACTOR","quote":"exact source substring naming the character and supporting how they know"}]}]}.
+Return only JSON matching {"items":[{"source":0,"facts":[{"id":"a","content":"atomic fact in the source language","quote":"exact source substring","entities":["..."],"keywords":["..."],"subtle":false,"isSecret":false,"anchor":"","requiresAbilities":[]}],"participants":[],"grants":[{"npcId":"exact character name","factId":"a","sourceType":"ACTOR","quote":"exact source substring naming the character and supporting how they know"}]}]}.
 Return one item per source, indexed from 0, including empty arrays if no facts. Use local fact IDs within each item.
 Never invent abilities, observations or attribution. The narrator or message author is not automatically a witness. Seeing something is not saying it aloud.
 Grant only explicit ACTOR, WITNESS, HEARSAY, INFERRED or RUMOR_FALSE knowledge. Absent or ambiguous evidence means no grant.
@@ -106,37 +221,128 @@ For ACTOR and WITNESS, list actual participants. For a subtle or ability-depende
 INFERRED needs basisFactIds for facts the character already knew. It remains a hypothesis. Preserve uncertainty and distinguish old from current states.
 Never promote a plan, rumor or worldbook overview to everyone's knowledge.`;
 
-export function decodeBatch(raw, batch) {
-    const json = JSON.parse(raw.trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,''));
+function normalizeQuoteText(str) {
+    return String(str || '')
+        .replace(/[“”「」『』]/g, '"')
+        .replace(/[‘’]/g, "'")
+        .replace(/，/g, ',')
+        .replace(/。/g, '.')
+        .replace(/：/g, ':')
+        .replace(/；/g, ';')
+        .replace(/！/g, '!')
+        .replace(/？/g, '?')
+        .replace(/（/g, '(')
+        .replace(/）/g, ')')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function quoteMatches(haystack, needle) {
+    if (typeof haystack !== 'string' || typeof needle !== 'string' || !needle.trim()) return false;
+    if (haystack.includes(needle)) return true;
+    const normHay = normalizeQuoteText(haystack);
+    const normNeedle = normalizeQuoteText(needle);
+    if (!normNeedle) return false;
+    if (normHay.includes(normNeedle)) return true;
+    const compactHay = normHay.replace(/\s+/g, '');
+    const compactNeedle = normNeedle.replace(/\s+/g, '');
+    if (compactNeedle.length < 3) return compactHay.includes(compactNeedle);
+    const grams = new Set();
+    for (let i = 0; i <= compactNeedle.length - 3; i++) grams.add(compactNeedle.slice(i, i + 3));
+    let hits = 0;
+    for (const g of grams) {
+        if (compactHay.includes(g)) hits++;
+    }
+    return grams.size > 0 && (hits / grams.size) >= 0.70;
+}
+
+export function decodeBatch(raw, batch, { hasKnownFact } = {}) {
+    const json = extractJsonPayload(raw);
     if (!Array.isArray(json.items) || json.items.length !== batch.length) throw Error('补记忆结果缺少来源，当前批未保存');
-    return batch.map((s,i) => {
+    let totalAttemptedFacts = 0;
+    let totalValidFacts = 0;
+    const decoded = batch.map((s, i) => {
         const item = json.items.find(x => x?.source === i);
         if (!Array.isArray(item?.facts) || !Array.isArray(item.grants) || !Array.isArray(item.participants)) throw Error('来源格式错误，当前批未保存');
         const ids = new Map();
-        const facts = item.facts.map(f => {
-            if (typeof f.id !== 'string' || !f.id || ids.has(f.id) || !f.content?.trim() || !f.quote?.trim() || !s.text.includes(f.quote)) throw Error('事实缺少可核对的来源引文，当前批未保存');
+        const facts = [];
+        const warnings = [];
+        let skippedFacts = 0;
+        for (const f of item.facts) {
+            totalAttemptedFacts++;
+            if (typeof f?.id !== 'string' || !f.id || ids.has(f.id) || !f.content?.trim() || !f.quote?.trim() || !quoteMatches(s.text, f.quote)) {
+                skippedFacts++;
+                warnings.push(`source ${i}: skipped fact ${f?.id || '(unnamed)'} (missing or unmatched quote)`);
+                continue;
+            }
             const id = s.key + '/' + ids.size;
-            ids.set(f.id,id);
-            return { id, content:f.content, keywords:f.keywords, entities:f.entities, subtle:f.subtle, requiresAbilities:f.requiresAbilities, isSecret:f.isSecret };
-        });
-        const participants = item.participants.filter(n => typeof n === 'string' && n.trim() && s.text.includes(n));
-        const grants = [];
-        for (const g of item.grants) {
-            if (!ids.has(g.factId) || !g.npcId?.trim() || !g.quote?.trim() || !s.text.includes(g.quote) || !g.quote.includes(g.npcId)) continue;
-            if (!['ACTOR','WITNESS','HEARSAY','INFERRED','RUMOR_FALSE'].includes(g.sourceType)) continue;
-            if (['HEARSAY','RUMOR_FALSE'].includes(g.sourceType) && (
-                !g.sourceNpc || !g.quote.includes(g.sourceNpc) ||
-                !g.distortedContent?.trim() || !g.quote.includes(g.distortedContent)
-            )) continue;
-            if (['WITNESS','ACTOR'].includes(g.sourceType) && !participants.includes(g.npcId)) continue;
-            grants.push({ npcId:g.npcId,factId:ids.get(g.factId),sourceType:g.sourceType,sourceNpc:g.sourceNpc,
-                distortedContent:['HEARSAY','RUMOR_FALSE'].includes(g.sourceType) ? g.distortedContent : null,
-                noticedCue:g.noticedCue && g.quote.includes(g.noticedCue) ? g.noticedCue : '',
-                basisFactIds:(g.basisFactIds || []).map(id=>ids.get(id)) });
+            ids.set(f.id, id);
+            totalValidFacts++;
+            facts.push({
+                id,
+                content: f.content,
+                keywords: f.keywords,
+                entities: f.entities,
+                subtle: f.subtle,
+                requiresAbilities: f.requiresAbilities,
+                isSecret: Boolean(f.isSecret),
+                anchor: typeof f.anchor === 'string' ? f.anchor.trim() : '',
+            });
         }
-        return { event:{ id:s.key, messageId:Math.max(...s.refs.map(([n])=>n)), participants, backfill:{stamp:s.stamp,refs:s.refs,book:s.book} },
-            facts, epistemicGrants:grants, skipped:item.grants.length-grants.length };
+        const participants = item.participants.filter(n => typeof n === 'string' && n.trim() && quoteMatches(s.text, n));
+        const grants = [];
+        let skippedGrants = 0;
+        for (const g of item.grants) {
+            if (!ids.has(g?.factId) || !g.npcId?.trim() || !g.quote?.trim() || !quoteMatches(s.text, g.quote) || !quoteMatches(g.quote, g.npcId)) {
+                skippedGrants++;
+                warnings.push(`source ${i}: skipped grant for ${g?.npcId || '?'} (unmatched quote or npcId)`);
+                continue;
+            }
+            if (!['ACTOR', 'WITNESS', 'HEARSAY', 'INFERRED', 'RUMOR_FALSE'].includes(g.sourceType)) {
+                skippedGrants++;
+                warnings.push(`source ${i}: skipped grant with unsupported sourceType ${g.sourceType}`);
+                continue;
+            }
+            if (['HEARSAY', 'RUMOR_FALSE'].includes(g.sourceType) && (
+                !g.sourceNpc || !quoteMatches(g.quote, g.sourceNpc) ||
+                !g.distortedContent?.trim() || !quoteMatches(g.quote, g.distortedContent)
+            )) {
+                skippedGrants++;
+                warnings.push(`source ${i}: skipped ${g.sourceType} grant for ${g.npcId} (missing teller or distortedContent)`);
+                continue;
+            }
+            if (['WITNESS', 'ACTOR'].includes(g.sourceType) && !participants.includes(g.npcId)) {
+                skippedGrants++;
+                warnings.push(`source ${i}: skipped ${g.sourceType} grant for ${g.npcId} (not in participants)`);
+                continue;
+            }
+            const basisFactIds = (g.basisFactIds || []).map(id => {
+                if (ids.has(id)) return ids.get(id);
+                if (typeof id === 'string' && hasKnownFact?.(g.npcId, id)) return id;
+                return undefined;
+            }).filter(Boolean);
+            grants.push({
+                npcId: g.npcId,
+                factId: ids.get(g.factId),
+                sourceType: g.sourceType,
+                sourceNpc: g.sourceNpc,
+                distortedContent: ['HEARSAY', 'RUMOR_FALSE'].includes(g.sourceType) ? g.distortedContent : null,
+                noticedCue: g.noticedCue && quoteMatches(g.quote, g.noticedCue) ? g.noticedCue : '',
+                basisFactIds,
+            });
+        }
+        const skippedCount = skippedFacts + skippedGrants;
+        return {
+            event: { id: s.key, messageId: Math.max(...s.refs.map(([n]) => n)), participants, backfill: { stamp: s.stamp, refs: s.refs, book: s.book } },
+            facts,
+            epistemicGrants: grants,
+            skipped: skippedCount,
+            skippedCount,
+            warnings,
+        };
     });
+    if (totalAttemptedFacts > 0 && totalValidFacts === 0) throw Error('事实缺少可核对的来源引文，当前批未保存');
+    return decoded;
 }
 
 export function updateCoverage(graph, sources) {
@@ -161,7 +367,7 @@ export function updateCoverage(graph, sources) {
 }
 
 /** TRANS-AM appends this dedicated system message after normal prompt assembly. */
-export async function filterConvertedArchive(data, ctx, graph) {
+export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger = false } = {}) {
     const marker = '[TRANS-AM CHAT EVENT ARCHIVE]\n';
     if (!Array.isArray(data?.messages) || ['quiet','impersonate'].includes(data.type)) return;
     const message = data.messages.find(m => m.role === 'system' && typeof m.content === 'string' && m.content.startsWith(marker));
@@ -184,12 +390,14 @@ export async function filterConvertedArchive(data, ctx, graph) {
         });
         const paragraph = '\n\n' + source.text + '\n\n';
         if (complete && archive.includes(paragraph)) {
-            archive = archive.replace(paragraph, '\n\n');
+            archive = archive.split(paragraph).join('\n\n');
             changed = true;
         }
     }
+    const effectiveLedger = hideUnresolvedLedger ? '' : ledger;
+    if (hideUnresolvedLedger && ledger) changed = true;
     if (changed) {
-        const remainder = [archive.trim(),ledger].filter(Boolean).join('\n\n');
+        const remainder = [archive.trim(), effectiveLedger].filter(Boolean).join('\n\n');
         if (remainder) message.content = header + remainder;
         else data.messages = data.messages.filter(m => m !== message);
     }
