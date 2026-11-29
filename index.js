@@ -24,7 +24,7 @@ import {
     NARRATIVE_STRIP_RE,
     QUERY_NOISE_TAG_RE
 } from './backfill.js';
-import { mountMemoryWand, refreshMemoryPanel } from './memory_panel.js';
+import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter } from './memory_panel.js';
 import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
 
 const MODULE = '[EpistemicGraphRAG]';
@@ -849,19 +849,27 @@ const wandActions = {
             }
         };
     },
-    saveConfig(patch = {}) {
+    async saveConfig(patch = {}) {
         const s = getSettings();
         const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger'];
         for (const key of allowed) {
             if (patch[key] !== undefined) s[key] = patch[key];
         }
-        persistSettings();
+        if (typeof saveSettings === 'function') {
+            try {
+                await saveSettings();
+            } catch {
+                persistSettings();
+            }
+        } else {
+            persistSettings();
+        }
         if (typeof jQuery !== 'undefined' && jQuery('#eg_panel_root')?.length) {
             jQuery('#eg_enabled').prop('checked', Boolean(s.enabled));
             jQuery('#eg_mask').prop('checked', Boolean(s.maskAbsentHistory));
             jQuery('#eg_debug').prop('checked', Boolean(s.debugLog));
             jQuery('#eg_speaker_mode').val(s.speakerMode);
-            jQuery('#eg_speaker').val(s.activeSpeaker);
+            jQuery('#eg_speaker').val(s.activeSpeaker).prop('hidden', s.speakerMode !== 'manual');
             jQuery('#eg_window').val(s.recentWindowSize);
             jQuery('#eg_topk').val(s.topK);
         }
@@ -986,7 +994,7 @@ const wandActions = {
                 ...res,
                 ok: false,
                 noticeKind: 'warn',
-                message: `旧向量与当前向量空间不匹配（${res.reason || '相似度不足'}），请点击「补向量」重新生成。`
+                message: `旧向量与当前向量空间不匹配（${res.reason || '相似度不足'}），请点击「为旧记忆补齐向量」重新生成。`
             };
         }
         if (res?.status === 'error') {
@@ -1005,6 +1013,32 @@ const wandActions = {
             filename: `${chatId.replace(/[^A-Za-z0-9_.-]/g, '_')}.json`,
             json: exportGraphJson({ includeEmbeddings })
         };
+    },
+    async importGraphFile(jsonText) {
+        if (backfillJob) throw Error('回填期间不能导入图谱');
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId) throw Error('请先打开聊天');
+        const text = String(jsonText || '').trim();
+        if (!text) throw Error('导入内容为空');
+        const res = await enqueueGraphWrite(chatId, async () => {
+            const imported = await importGraphJson(text, graph);
+            await persistCurrentGraph(chatId);
+            return imported;
+        });
+        if (!res) throw Error('当前聊天已切换，导入已取消');
+        updateStatus();
+        return res;
+    },
+    async clearGraph() {
+        if (backfillJob) throw Error('回填期间不能清空图谱');
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId) throw Error('请先打开聊天');
+        await enqueueGraphWrite(chatId, async () => {
+            graph.deserialize({});
+            await persistCurrentGraph(chatId);
+        });
+        updateStatus();
+        return true;
     },
     async saveApis({ summary, vector }) {
         if (backfillJob) throw Error('请在当前记忆任务结束后保存连接');
@@ -1047,6 +1081,7 @@ const wandActions = {
 
 function panelHtml() {
     const s = getSettings();
+    const isManual = s.speakerMode === 'manual';
     return `
 <div id="eg_panel_root" class="epistemic-graph-settings">
   <div class="inline-drawer">
@@ -1055,67 +1090,84 @@ function panelHtml() {
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
-      <div class="eg-status" id="eg_status">加载中…</div>
+      <div class="eg-card">
+        <div class="eg-card-row eg-header-row">
+          <label class="checkbox_label eg-switch-label">
+            <input id="eg_enabled" type="checkbox" ${s.enabled ? 'checked' : ''} />
+            <span>启用角色记忆与防串戏</span>
+          </label>
+          <span class="eg-status-pill" id="eg_status">加载中…</span>
+        </div>
 
-      <label class="checkbox_label">
-        <input id="eg_enabled" type="checkbox" ${s.enabled ? 'checked' : ''} />
-        <span>启用知情边界拦截与图谱检索</span>
-      </label>
-      <label class="checkbox_label">
-        <input id="eg_mask" type="checkbox" ${s.maskAbsentHistory ? 'checked' : ''} />
-        <span>遮蔽当前角色不在场的历史楼层</span>
-      </label>
-      <label class="checkbox_label">
-        <input id="eg_debug" type="checkbox" ${s.debugLog ? 'checked' : ''} />
-        <span>控制台输出注入内容（调试）</span>
-      </label>
+        <div class="eg-card-row eg-perspective-row">
+          <label for="eg_speaker_mode">视角</label>
+          <select id="eg_speaker_mode" class="text_pole">
+            <option value="follow">自动跟随（智能识别群像）</option>
+            <option value="scene">群像同台</option>
+            <option value="manual">锁定单角色</option>
+          </select>
+          <input id="eg_speaker" class="text_pole" type="text" placeholder="输入要锁定的角色名" ${isManual ? '' : 'hidden'} />
+        </div>
 
-      <div class="eg-row">
-        <label>当前发言角色</label>
-        <select id="eg_speaker_mode" class="text_pole">
-          <option value="follow">跟随当前角色卡（name2）</option>
-          <option value="scene">同台群像视角（scene）</option>
-          <option value="manual">手动指定</option>
-        </select>
-        <input id="eg_speaker" class="text_pole" type="text" placeholder="手动指定角色名" />
-      </div>
-
-      <div class="eg-row">
-        <label>短期原文窗口（楼）</label>
-        <input id="eg_window" class="text_pole" type="number" min="4" max="64" value="${s.recentWindowSize}" />
-      </div>
-      <div class="eg-row">
-        <label>召回条数 Top-K</label>
-        <input id="eg_topk" class="text_pole" type="number" min="1" max="24" value="${s.topK}" />
+        <div class="eg-card-row">
+          <button id="eg_open_center" class="menu_button eg-primary-btn" type="button">打开记忆中心</button>
+        </div>
       </div>
 
-      <div class="eg-actions">
-        <button id="eg_preview" class="menu_button" type="button">预览本次注入</button>
-        <button id="eg_abilities" class="menu_button" type="button">编辑当前角色能力</button>
-        <button id="eg_stats" class="menu_button" type="button">刷新状态</button>
-        <button id="eg_rules" class="menu_button" type="button">复制建图规则</button>
-        <button id="eg_clearlog" class="menu_button" type="button">清空输出</button>
-      </div>
+      <details class="eg-dev-drawer">
+        <summary>高级调试</summary>
+        <div class="eg-dev-body">
+          <label class="checkbox_label">
+            <input id="eg_mask" type="checkbox" ${s.maskAbsentHistory ? 'checked' : ''} />
+            <span>遮蔽当前角色不在场的历史楼层</span>
+          </label>
+          <label class="checkbox_label">
+            <input id="eg_debug" type="checkbox" ${s.debugLog ? 'checked' : ''} />
+            <span>控制台输出注入内容（调试）</span>
+          </label>
 
-      <div class="eg-row">
-        <label>长聊天回填</label>
-        <select id="eg_backfill_mode" class="text_pole"><option value="gap">世界书优先补缺（默认）</option><option value="book">仅世界书</option></select>
-        <button id="eg_backfill_start" class="menu_button" type="button">回填记忆</button>
-        <button id="eg_backfill_stop" class="menu_button" type="button">停止回填</button>
-      </div>
-      <div id="eg_backfill_progress" class="eg-status">可恢复；每批单独保存。</div>
+          <div class="eg-dev-grid">
+            <div class="eg-row">
+              <label for="eg_window">短期原文窗口（楼）</label>
+              <input id="eg_window" class="text_pole" type="number" min="4" max="64" value="${s.recentWindowSize}" />
+            </div>
+            <div class="eg-row">
+              <label for="eg_topk">召回条数 Top-K</label>
+              <input id="eg_topk" class="text_pole" type="number" min="1" max="24" value="${s.topK}" />
+            </div>
+          </div>
 
-      <div class="eg-row">
-        <label>自定义图谱导入（JSON，合并进当前聊天的图谱；messageId = 聊天数组序号，从 0 开始）</label>
-        <textarea id="eg_import" class="text_pole eg-textarea" placeholder='{"npcs":["角色A","角色B"],"events":[{"id":"evt_1","messageId":12,"participants":["角色A"],"facts":[{"id":"f1","content":"...","entities":["角色A"],"keywords":["..."]}],"grants":[{"npcId":"角色A","factId":"f1","sourceType":"ACTOR"}]}]}'></textarea>
-      </div>
-      <div class="eg-actions">
-        <button id="eg_do_import" class="menu_button" type="button">导入 JSON</button>
-        <button id="eg_do_export" class="menu_button" type="button">导出到导入框</button>
-        <button id="eg_seed" class="menu_button" type="button">载入测试图谱</button>
-        <button id="eg_clear" class="menu_button" type="button">清空图谱</button>
-      </div>
-      <pre id="eg_output" class="eg-inspector">勾选“控制台输出注入内容”，正常发消息即可看到实际注入。</pre>
+          <div class="eg-actions">
+            <button id="eg_preview" class="menu_button" type="button">预览本次注入</button>
+            <button id="eg_abilities" class="menu_button" type="button">编辑当前角色能力</button>
+            <button id="eg_stats" class="menu_button" type="button">刷新状态</button>
+            <button id="eg_rules" class="menu_button" type="button">复制建图规则</button>
+            <button id="eg_clearlog" class="menu_button" type="button">清空输出</button>
+          </div>
+
+          <div class="eg-row">
+            <label for="eg_backfill_mode">长聊天回填（快捷调试）</label>
+            <div class="eg-actions">
+              <select id="eg_backfill_mode" class="text_pole"><option value="gap">世界书优先补缺（默认）</option><option value="book">仅世界书</option></select>
+              <button id="eg_backfill_start" class="menu_button" type="button">回填记忆</button>
+              <button id="eg_backfill_stop" class="menu_button" type="button">停止回填</button>
+            </div>
+          </div>
+          <div id="eg_backfill_progress" class="eg-status">可恢复；每批单独保存。</div>
+
+          <div class="eg-row">
+            <label for="eg_import">自定义图谱导入（JSON，合并进当前聊天的图谱；messageId = 聊天数组序号，从 0 开始）</label>
+            <textarea id="eg_import" class="text_pole eg-textarea" placeholder='{"npcs":["角色A","角色B"],"events":[{"id":"evt_1","messageId":12,"participants":["角色A"],"facts":[{"id":"f1","content":"...","entities":["角色A"],"keywords":["..."]}],"grants":[{"npcId":"角色A","factId":"f1","sourceType":"ACTOR"}]}]}'></textarea>
+          </div>
+          <div class="eg-actions">
+            <button id="eg_do_import" class="menu_button" type="button">导入 JSON</button>
+            <button id="eg_do_export" class="menu_button" type="button">导出到导入框</button>
+            <button id="eg_seed" class="menu_button" type="button" hidden>载入测试图谱</button>
+            <button id="eg_clear" class="menu_button" type="button">清空图谱</button>
+          </div>
+          <pre id="eg_output" class="eg-inspector">勾选“控制台输出注入内容”，正常发消息即可看到实际注入。</pre>
+        </div>
+      </details>
     </div>
   </div>
 </div>`;
@@ -1124,28 +1176,41 @@ function panelHtml() {
 function bindPanel() {
     const $ = jQuery;
     const s = getSettings();
+    const syncSpeakerVisibility = mode => {
+        $('#eg_speaker').prop('hidden', mode !== 'manual');
+    };
 
-    $('#eg_enabled').on('change', function () { s.enabled = Boolean($(this).prop('checked')); persistSettings(); });
-    $('#eg_mask').on('change', function () { s.maskAbsentHistory = Boolean($(this).prop('checked')); persistSettings(); });
-    $('#eg_debug').on('change', function () { s.debugLog = Boolean($(this).prop('checked')); persistSettings(); });
-    $('#eg_speaker_mode').val(s.speakerMode).on('change', function () { s.speakerMode = String($(this).val()); persistSettings(); });
-    $('#eg_speaker').val(s.activeSpeaker).on('input', function () { s.activeSpeaker = String($(this).val()); persistSettings(); });
-    $('#eg_window').on('change', function () { s.recentWindowSize = Number($(this).val()) || 16; persistSettings(); });
-    $('#eg_topk').on('change', function () { s.topK = Number($(this).val()) || 8; persistSettings(); });
+    $('#eg_enabled').on('change', function () { s.enabled = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
+    $('#eg_mask').on('change', function () { s.maskAbsentHistory = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
+    $('#eg_debug').on('change', function () { s.debugLog = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
+    $('#eg_speaker_mode').val(s.speakerMode).on('change', function () {
+        const mode = String($(this).val());
+        s.speakerMode = mode;
+        syncSpeakerVisibility(mode);
+        persistSettings();
+        refreshMemoryPanel();
+    });
+    syncSpeakerVisibility(s.speakerMode);
+    $('#eg_speaker').val(s.activeSpeaker).on('input', function () { s.activeSpeaker = String($(this).val()); persistSettings(); refreshMemoryPanel(); });
+    $('#eg_window').on('change', function () { s.recentWindowSize = Number($(this).val()) || 16; persistSettings(); refreshMemoryPanel(); });
+    $('#eg_topk').on('change', function () { s.topK = Number($(this).val()) || 8; persistSettings(); refreshMemoryPanel(); });
+
+    const launchCenter = (tab = 'memories') => {
+        if (typeof openMemoryCenter === 'function') {
+            openMemoryCenter(tab);
+        } else {
+            const wandEntry = document.getElementById('eg-memory-wand-entry');
+            if (wandEntry) wandEntry.click();
+            else toast('请通过扩展魔杖菜单打开「记忆中心」', 'info');
+        }
+    };
+    $('#eg_open_center').on('click', () => launchCenter('memories'));
+    $('#eg_abilities').on('click', () => launchCenter('memories'));
 
     $('#eg_stats').on('click', () => updateStatus());
     $('#eg_backfill_mode').val(s.backfillMode);
     $('#eg_backfill_start').on('click', () => startBackfill(String($('#eg_backfill_mode').val() || 'gap')));
     $('#eg_backfill_stop').on('click', stopMemoryJob);
-    $('#eg_abilities').on('click', () => {
-        const wandEntry = document.getElementById('eg-memory-wand-entry');
-        if (wandEntry) {
-            wandEntry.click();
-            toast('请在魔杖工作台「可解释记忆与角色能力」中编辑角色别名与专长');
-        } else {
-            toast('请通过扩展魔杖菜单打开「记忆回填与工作台」编辑角色能力', 'info');
-        }
-    });
     $('#eg_clearlog').on('click', () => $('#eg_output').text(''));
 
     $('#eg_rules').on('click', async () => {
@@ -1270,14 +1335,20 @@ function updateStatus(extra) {
     const npc = resolveActiveNpc();
     const resolvedNpc = npc ? graph.resolveNpcId(npc) : '';
     const edges = Array.from(graph.knowledgeEdges.values()).reduce((a, m) => a + m.size, 0);
-    const lines = [
+    const hasChat = Boolean(ctx?.chatId);
+    const pillText = hasChat
+        ? `${graph.npcs.size} 位角色 · ${graph.facts.size} 条记忆`
+        : '未打开聊天';
+    const detailLines = [
         `聊天：${ctx?.chatId || '（未打开）'}`,
         `发言：${npc || '（群像/未识别）'}`,
         `已登记专长：${graph.npcs.get(resolvedNpc)?.abilities?.join('、') || '暂无'}`,
         `NPC ${graph.npcs.size}　事件 ${graph.events.size}　事实 ${graph.facts.size}　认知边 ${edges}`
     ];
-    if (extra) lines.push(extra);
-    $('#eg_status').text(lines.join('　|　'));
+    if (extra) detailLines.push(extra);
+    $('#eg_status')
+        .text(extra ? `${pillText} · ${extra}` : pillText)
+        .attr('title', detailLines.join(' | '));
 }
 
 function mountPanel() {
