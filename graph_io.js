@@ -1,35 +1,5 @@
 /**
  * 图谱导入 / 导出（与 SillyTavern 无关的纯逻辑，便于离线测试）
- *
- * 导入格式：
- * {
- *   "npcs": ["角色A", "角色B"],
- *   "events": [{
- *     "id": "evt_1",
- *     "messageId": 12,
- *     "timestamp": "第12楼 深夜",
- *     "location": "地点",
- *     "participants": ["角色A"],
- *     "summary": "一句话概述",
- *     "facts": [{
- *       "id": "fact_1",
- *       "content": "客观发生的具体事实",
- *       "entities": ["角色A", "物品", "地点"],
- *       "keywords": ["检索关键词"],
- *       "isSecret": true,
- *       "supersedesFactId": "被取代的旧事实id"
- *     }],
- *     "grants": [{
- *       "npcId": "角色A",
- *       "factId": "fact_1",
- *       "sourceType": "ACTOR | WITNESS | HEARSAY | INFERRED | RUMOR_FALSE",
- *       "sourceNpc": "角色B",
- *       "learnedAtMsg": 12,
- *       "confidence": 1.0,
- *       "distortedContent": "该角色实际听到的版本"
- *     }]
- *   }]
- * }
  */
 
 export async function importGraphJson(text, targetGraph) {
@@ -48,9 +18,18 @@ export async function importGraphJson(text, targetGraph) {
     for (const n of npcs) {
         const name = typeof n === 'string' ? n : (n?.name || n?.id);
         if (name) {
-            targetGraph.ensureNpc(name, name);
+            const aliases = Array.isArray(n?.aliases) ? n.aliases : [];
+            if (typeof targetGraph.registerNpc === 'function') {
+                targetGraph.registerNpc(name, name, aliases);
+            } else {
+                targetGraph.ensureNpc(name, name, aliases);
+            }
             if (n?.abilities !== undefined) targetGraph.setAbilities(name, n.abilities);
         }
+    }
+
+    if (typeof payload.factSeq === 'number' && Number.isFinite(payload.factSeq)) {
+        targetGraph.factSeq = Math.max(targetGraph.factSeq || 0, payload.factSeq);
     }
 
     let factCount = 0;
@@ -59,19 +38,29 @@ export async function importGraphJson(text, targetGraph) {
 
     for (const ev of events) {
         const participants = Array.isArray(ev.participants) ? ev.participants : [];
-        for (const p of participants) targetGraph.ensureNpc(p, p);
+        for (const p of participants) {
+            const resolved = typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(p) : p;
+            targetGraph.ensureNpc(resolved, resolved);
+        }
 
-        const facts = Array.isArray(ev.facts) ? ev.facts : [];
-        for (const f of facts) {
-            if (!f.id || !f.content) {
+        const rawFacts = Array.isArray(ev.facts) ? ev.facts : [];
+        const cleanFacts = [];
+        for (const f of rawFacts) {
+            if (!f || typeof f.id !== 'string' || !f.id.trim() || typeof f.content !== 'string' || !f.content.trim()) {
                 warnings.push(`事件 ${ev.id || '?'} 中有一条事实缺少 id 或 content，已跳过`);
+                continue;
             }
+            cleanFacts.push({
+                ...f,
+                ...(typeof f.anchor === 'string' && f.anchor.trim() ? { anchor: f.anchor.trim() } : {}),
+                ...(typeof f.supersedesFactId === 'string' && f.supersedesFactId.trim() ? { supersedesFactId: f.supersedesFactId.trim() } : {})
+            });
         }
 
         const grants = Array.isArray(ev.grants) ? ev.grants : [];
-        const validFacts = new Set(facts.map(f => f.id).filter(Boolean));
+        const validFacts = new Set(cleanFacts.map(f => f.id));
         const validGrants = grants.filter(g => {
-            if (!g.npcId || !g.factId) {
+            if (!g || !g.npcId || !g.factId) {
                 warnings.push(`事件 ${ev.id || '?'} 中有一条 grants 缺少 npcId/factId，已跳过`);
                 return false;
             }
@@ -89,17 +78,29 @@ export async function importGraphJson(text, targetGraph) {
                 timestamp: ev.timestamp || '',
                 location: ev.location || '',
                 participants,
-                summary: ev.summary || ''
+                summary: ev.summary || '',
+                ...(ev.floorStamp !== undefined && { floorStamp: ev.floorStamp }),
+                ...(Array.isArray(ev.userMsgPresent) && { userMsgPresent: [...ev.userMsgPresent] }),
+                ...(ev.backfill && { backfill: ev.backfill })
             },
-            facts
+            facts: cleanFacts
         });
 
-        factCount += facts.length;
+        factCount += cleanFacts.length;
         grantsToApply.push(...validGrants.map(g => ({ learnedAtMsg: Number(ev.messageId ?? 0), ...g })));
     }
 
     const refused = targetGraph.applyGrants(grantsToApply);
     for (const g of refused) warnings.push(`${g.npcId} → ${g.factId}：获知依据或能力条件不足，已跳过`);
+
+    if (Array.isArray(payload.coveredFloors) && targetGraph.coveredFloors) {
+        for (const [floor, stamp] of payload.coveredFloors) {
+            if (Number.isInteger(Number(floor))) {
+                targetGraph.coveredFloors.set(Number(floor), stamp);
+            }
+        }
+    }
+
     return {
         npcs: npcs.length,
         events: events.length,
@@ -109,8 +110,8 @@ export async function importGraphJson(text, targetGraph) {
     };
 }
 
-export function exportGraphJson(targetGraph) {
-    const data = targetGraph.serialize();
+export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {}) {
+    const data = targetGraph.serialize({ binaryEmbeddings: false });
     const factsByEvent = new Map();
     for (const [fid, f] of data.facts) {
         if (!factsByEvent.has(f.eventId)) factsByEvent.set(f.eventId, []);
@@ -118,7 +119,17 @@ export function exportGraphJson(targetGraph) {
     }
 
     return JSON.stringify({
-        npcs: data.npcs.map(([id, v]) => v?.abilities?.length ? { name: id, abilities: v.abilities } : id),
+        factSeq: data.factSeq ?? 0,
+        npcs: data.npcs.map(([id, v]) => {
+            const hasAbilities = Boolean(v?.abilities?.length);
+            const hasAliases = Boolean(v?.aliases?.length);
+            if (!hasAbilities && !hasAliases) return id;
+            return {
+                name: id,
+                ...(hasAliases && { aliases: v.aliases }),
+                ...(hasAbilities && { abilities: v.abilities })
+            };
+        }),
         events: data.events.map(([, ev]) => ({
             id: ev.id,
             messageId: ev.messageId,
@@ -126,15 +137,25 @@ export function exportGraphJson(targetGraph) {
             location: ev.location,
             participants: ev.participants,
             summary: ev.summary,
+            ...(ev.floorStamp != null && { floorStamp: ev.floorStamp }),
+            ...(Array.isArray(ev.userMsgPresent) && { userMsgPresent: ev.userMsgPresent }),
+            ...(ev.backfill && { backfill: ev.backfill }),
             facts: (factsByEvent.get(ev.id) || []).map(([, f]) => ({
                 id: f.id,
+                ...(f.shortId && { shortId: f.shortId }),
                 content: f.content,
                 entities: f.entities,
                 keywords: f.keywords,
                 isSecret: f.isSecret,
+                ...(f.anchor && { anchor: f.anchor }),
+                ...(f.supersedesFactId && { supersedesFactId: f.supersedesFactId }),
                 ...(f.subtle && { subtle: true }),
                 ...(f.inferenceTarget && { inferenceTarget: true }),
-                ...(f.requiresAbilities?.length && { requiresAbilities: f.requiresAbilities })
+                ...(f.requiresAbilities?.length && { requiresAbilities: f.requiresAbilities }),
+                ...(includeEmbeddings && f.embedding && {
+                    embedding: f.embedding,
+                    embeddingSpace: f.embeddingSpace || null
+                })
             })),
             grants: data.knowledgeEdges.flatMap(([npcId, edges]) =>
                 edges
@@ -148,9 +169,11 @@ export function exportGraphJson(targetGraph) {
                         confidence: e.confidence,
                         distortedContent: e.distortedContent,
                         ...(e.noticedCue && { noticedCue: e.noticedCue }),
-                        ...(e.basisFactIds && { basisFactIds: e.basisFactIds })
+                        ...(e.basisFactIds && { basisFactIds: e.basisFactIds }),
+                        ...(e.conflictRumor && { conflictRumor: e.conflictRumor })
                     }))
             )
-        }))
+        })),
+        ...(data.coveredFloors?.length && { coveredFloors: data.coveredFloors })
     }, null, 2);
 }

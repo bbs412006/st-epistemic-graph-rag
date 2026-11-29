@@ -5,10 +5,49 @@
 import { floorStamp } from './backfill.js';
 
 const wordSegmenter = new Intl.Segmenter('zh', { granularity: 'word' });
-function words(text) {
+
+const SINGLE_CHAR_STOPWORDS = new Set([
+    '的', '了', '把', '在', '是', '和', '与', '就', '都', '而', '及', '着', '过',
+    '被', '给', '让', '向', '往', '从', '到', '于', '呢', '吗', '吧', '啊', '呀', '哦', '嘛'
+]);
+
+const ENGLISH_STOPWORDS = new Set([
+    'the', 'a', 'an', 'in', 'on', 'at', 'to', 'of', 'for', 'is', 'are', 'was', 'were',
+    'be', 'been', 'and', 'or', 'but', 'with', 'by', 'from', 'as', 'it', 'its', 'this',
+    'that', 'has', 'have', 'had', 'not', 'no', 'do', 'does', 'did'
+]);
+
+const GROUP_TERMS = new Set(['众人', '大家', '全员', '所有人', '在场所有人', '*', 'all']);
+
+const EDGE_PRIORITY = {
+    ACTOR: 5,
+    WITNESS: 4,
+    INFERRED: 3,
+    HEARSAY: 2,
+    RUMOR_FALSE: 1
+};
+
+function words(text, extraDictTerms = []) {
     const terms = new Set();
-    for (const part of wordSegmenter.segment(text.toLowerCase())) {
-        if (part.isWordLike) terms.add(part.segment);
+    if (typeof text !== 'string' || !text) return terms;
+    const lower = text.toLowerCase();
+    for (const part of wordSegmenter.segment(lower)) {
+        if (!part.isWordLike) continue;
+        const seg = part.segment;
+        if (seg.length === 1 && SINGLE_CHAR_STOPWORDS.has(seg)) continue;
+        if (ENGLISH_STOPWORDS.has(seg)) continue;
+        terms.add(seg);
+    }
+    if (Array.isArray(extraDictTerms) && extraDictTerms.length) {
+        const sorted = [...new Set(extraDictTerms
+            .filter(t => typeof t === 'string' && t.trim().length >= 2)
+            .map(t => t.trim().toLowerCase()))]
+            .sort((a, b) => b.length - a.length);
+        for (const dictTerm of sorted) {
+            if (lower.includes(dictTerm)) {
+                terms.add(dictTerm);
+            }
+        }
     }
     return terms;
 }
@@ -20,84 +59,267 @@ function abilityNames(values) {
     return [...new Set(values.map(v => v.trim()))];
 }
 
+function normalizeFactAbilities(values) {
+    if (values == null) return [];
+    if (!Array.isArray(values) || values.some(v => typeof v !== 'string')) {
+        throw new Error('能力请填写为非空名称的数组');
+    }
+    return [...new Set(values.map(v => v.trim()).filter(Boolean))];
+}
+
+function escapeXmlCloseTags(text) {
+    if (typeof text !== 'string') return '';
+    return text.replace(/<\/(epistemic_long_term_memory|private_memory)\b/gi, '&lt;/$1');
+}
+
+function splitBalancedSentences(text) {
+    if (typeof text !== 'string' || !text) return [];
+    const sentences = [];
+    let current = '';
+    let curlyDouble = 0;
+    let curlySingle = 0;
+    let corner = 0;
+    let doubleCorner = 0;
+    let straightDouble = false;
+
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        current += ch;
+        if (ch === '“') curlyDouble++;
+        else if (ch === '”') curlyDouble = Math.max(0, curlyDouble - 1);
+        else if (ch === '‘') curlySingle++;
+        else if (ch === '’') curlySingle = Math.max(0, curlySingle - 1);
+        else if (ch === '「') corner++;
+        else if (ch === '」') corner = Math.max(0, corner - 1);
+        else if (ch === '『') doubleCorner++;
+        else if (ch === '』') doubleCorner = Math.max(0, doubleCorner - 1);
+        else if (ch === '"') straightDouble = !straightDouble;
+
+        const balanced = curlyDouble === 0 && curlySingle === 0 && corner === 0 && doubleCorner === 0 && !straightDouble;
+        if (balanced && (ch === '。' || ch === '！' || ch === '？' || ch === '!' || ch === '?' || ch === '\n')) {
+            sentences.push(current);
+            current = '';
+        }
+    }
+    if (current) sentences.push(current);
+    return sentences;
+}
+
 export class LongTermEpistemicGraph {
     constructor(embeddingService) {
         this.embedder = embeddingService;
-        this.npcs = new Map();             // npcId -> { id, name, aliases }
+        this.npcs = new Map();             // npcId -> { id, name, aliases, abilities? }
         this.entities = new Map();         // entityName -> Set<factId>
-        this.events = new Map();           // eventId -> { id, messageId, timestamp, location, participants, summary }
-        this.facts = new Map();            // factId -> { id, eventId, messageId, timestamp, content, entities[], keywords[], supersededBy, isSecret, embedding }
-        this.chapters = new Map();         // chapterId -> { id, startMsg, endMsg, summary, participants[], embedding }
-        this.knowledgeEdges = new Map();   // npcId -> Map<factId, { factId, sourceType, sourceNpc, learnedAtMsg, confidence, distortedContent }>
+        this.events = new Map();           // eventId -> { id, messageId, timestamp, location, participants, summary, floorStamp, userMsgPresent, backfill? }
+        this.facts = new Map();            // factId -> { id, shortId, eventId, messageId, timestamp, content, anchor, entities[], keywords[], supersededBy, supersedesFactId, isSecret, subtle, inferenceTarget, requiresAbilities, embedding, embeddingSpace }
+        this.knowledgeEdges = new Map();   // npcId -> Map<factId, { factId, sourceType, sourceNpc, learnedAtMsg, confidence, distortedContent, distortedEmbedding?, distortedEmbeddingSpace?, conflictRumor?, basisFactIds?, noticedCue? }>
         this.messagePresence = new Map();  // messageId -> Set<npcId>
         this.coveredFloors = new Map();    // source floor -> verified archive stamp
+        this.factSeq = 0;                  // 单调递增短编号序列
+        this.swipeBranches = new Map();    // Map<floorIndex, Map<swipeId, Snapshot>> (最多保留最近 3 个楼层)
+    }
+
+    nextShortId() {
+        return 'f' + (++this.factSeq);
+    }
+
+    resolveNpcId(nameOrAlias) {
+        if (typeof nameOrAlias !== 'string') return nameOrAlias;
+        const trimmed = nameOrAlias.trim();
+        if (!trimmed) return trimmed;
+        if (this.npcs.has(trimmed)) return trimmed;
+        for (const npc of this.npcs.values()) {
+            if (npc.name === trimmed || (Array.isArray(npc.aliases) && npc.aliases.includes(trimmed))) {
+                return npc.id;
+            }
+        }
+        const lower = trimmed.toLowerCase();
+        for (const npc of this.npcs.values()) {
+            if (npc.id.toLowerCase() === lower || npc.name?.toLowerCase() === lower ||
+                (Array.isArray(npc.aliases) && npc.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lower))) {
+                return npc.id;
+            }
+        }
+        return trimmed;
+    }
+
+    resolveFactRef(ref) {
+        if (typeof ref !== 'string' || !ref.trim()) return null;
+        const key = ref.trim();
+        if (this.facts.has(key)) return this.facts.get(key);
+        for (const fact of this.facts.values()) {
+            if (fact.shortId === key) return fact;
+        }
+        return null;
+    }
+
+    expandParticipants(participants, sceneFallback = null) {
+        if (!Array.isArray(participants)) return [];
+        const result = new Set();
+        const fallbackList = Array.isArray(sceneFallback) || sceneFallback instanceof Set
+            ? [...sceneFallback]
+            : [...this.npcs.keys()];
+        for (const raw of participants) {
+            if (typeof raw !== 'string' || !raw.trim()) continue;
+            const trimmed = raw.trim();
+            if (GROUP_TERMS.has(trimmed.toLowerCase())) {
+                for (const id of fallbackList) {
+                    const resolved = this.resolveNpcId(id);
+                    if (resolved) result.add(resolved);
+                }
+            } else {
+                result.add(this.resolveNpcId(trimmed));
+            }
+        }
+        return [...result];
+    }
+
+    registerNpc(npcId, name = npcId, aliases = []) {
+        const resolved = this.resolveNpcId(npcId);
+        const cleanAliases = Array.isArray(aliases)
+            ? [...new Set(aliases.filter(a => typeof a === 'string' && a.trim()).map(a => a.trim()))]
+            : [];
+        if (!this.npcs.has(resolved)) {
+            this.npcs.set(resolved, { id: resolved, name: name || resolved, aliases: cleanAliases });
+            this.knowledgeEdges.set(resolved, new Map());
+        } else {
+            const npc = this.npcs.get(resolved);
+            if (name && name !== resolved) npc.name = name;
+            if (cleanAliases.length) {
+                npc.aliases = [...new Set([...(npc.aliases || []), ...cleanAliases])];
+            }
+        }
+        return resolved;
     }
 
     ensureNpc(npcId, name = npcId, aliases = []) {
-        if (!this.npcs.has(npcId)) {
-            this.npcs.set(npcId, { id: npcId, name, aliases });
-            this.knowledgeEdges.set(npcId, new Map());
-        }
+        return this.registerNpc(npcId, name, aliases);
     }
 
     setAbilities(npcId, values) {
         const abilities = abilityNames(values);
-        this.ensureNpc(npcId);
-        this.npcs.get(npcId).abilities = abilities;
+        const resolved = this.ensureNpc(npcId);
+        this.npcs.get(resolved).abilities = abilities;
     }
 
     perspectiveFor(npcId) {
-        const abilities = this.npcs.get(npcId)?.abilities || [];
+        const resolved = this.resolveNpcId(npcId);
+        const abilities = this.npcs.get(resolved)?.abilities || [];
         return [
-            `当前发言角色：${npcId}。已登记的专长：${abilities.join('、') || '暂无'}。`,
-            '从本人的位置、感官、注意方向和实际接触过的信息描写。日常观察和常识推断照常；细微信号需要当时确实能察觉的具体机会，专业解读还需要相应专长。',
-            '分别写清看见了什么、听谁说了什么、据此怀疑什么。线索能支持几种解释时保留歧义。熟练者也会错过线索；角色卡、旁白、玩家提问和其他人的内心不能充当本人证据。'
+            `当前发言角色：${resolved}。已登记的专长：${abilities.join('、') || '暂无'}。`,
+            '从本人的位置、感官、注意方向和实际接触过的信息描写。日常观察、自身公开背景与常识推断照常；细微信号需要当时确实能察觉的具体机会，专业解读还需要相应专长。',
+            '角色卡或世界书中关于他人未公开的私事不能充当本人证据。仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。'
         ].join('\n');
     }
 
     /**
-     * 录入客观事件与拆解后的原子事实切片
+     * 录入客观事件与拆解后的原子事实切片（原子预校验 + 批量向量化）
      */
-    async ingestEvent({ event, facts = [], epistemicGrants = [] }) {
-        this.events.set(event.id, event);
-        if (typeof event.messageId === 'number' && Array.isArray(event.participants)) {
-            // A retrospective summary can omit people who were present.
-            if (!event.backfill) this.messagePresence.set(event.messageId, new Set(event.participants));
-            for (const p of event.participants) {
+    async ingestEvent({ event, facts = [], epistemicGrants = [] }, options = {}) {
+        const validFacts = [];
+        for (const f of facts) {
+            if (!f || typeof f.id !== 'string' || !f.id.trim() || typeof f.content !== 'string' || !f.content.trim()) {
+                console.warn('[EpistemicGraph] 跳过畸形事实（缺少非空 id 或 content）:', f);
+                continue;
+            }
+            const reqAbilities = normalizeFactAbilities(f.requiresAbilities);
+            validFacts.push({ raw: f, reqAbilities });
+        }
+
+        const embedderActive = Boolean(this.embedder && this.embedder.enabled !== false && !options.skipEmbedding);
+        const pendingTexts = [];
+        const pendingIndices = [];
+        if (embedderActive) {
+            for (let i = 0; i < validFacts.length; i++) {
+                if (!validFacts[i].raw.embedding) {
+                    pendingTexts.push(validFacts[i].raw.content);
+                    pendingIndices.push(i);
+                }
+            }
+        }
+
+        const computedVectors = new Map();
+        if (pendingTexts.length > 0) {
+            if (typeof this.embedder.embedTexts === 'function') {
+                const vecs = await this.embedder.embedTexts(pendingTexts);
+                for (let j = 0; j < pendingIndices.length; j++) {
+                    computedVectors.set(pendingIndices[j], vecs?.[j] || null);
+                }
+            } else if (typeof this.embedder.embedText === 'function') {
+                for (let j = 0; j < pendingIndices.length; j++) {
+                    const vec = await this.embedder.embedText(pendingTexts[j]);
+                    computedVectors.set(pendingIndices[j], vec || null);
+                }
+            }
+        }
+
+        const expandedParticipants = Array.isArray(event.participants)
+            ? this.expandParticipants(event.participants)
+            : event.participants;
+
+        const eventRecord = {
+            ...event,
+            participants: expandedParticipants,
+            floorStamp: event.floorStamp ?? null,
+            userMsgPresent: Array.isArray(event.userMsgPresent)
+                ? this.expandParticipants(event.userMsgPresent, expandedParticipants)
+                : null
+        };
+
+        this.events.set(eventRecord.id, eventRecord);
+        if (typeof eventRecord.messageId === 'number' && Array.isArray(eventRecord.participants)) {
+            if (!eventRecord.backfill) {
+                this.messagePresence.set(eventRecord.messageId, new Set(eventRecord.participants));
+            }
+            for (const p of eventRecord.participants) {
                 this.ensureNpc(p);
             }
         }
 
-        for (const f of facts) {
-            const embeddingSpace = f.embedding ? f.embeddingSpace : this.embedder?.spaceId;
-            const vec = f.embedding
-                ? new Float32Array(f.embedding)
-                : (this.embedder ? await this.embedder.embedText(f.content) : null);
+        for (let i = 0; i < validFacts.length; i++) {
+            const { raw: f, reqAbilities } = validFacts[i];
+            const embeddingSpace = f.embedding ? (f.embeddingSpace ?? null) : (this.embedder?.spaceId ?? null);
+            const rawVec = f.embedding || computedVectors.get(i) || null;
+            const vec = rawVec ? new Float32Array(rawVec) : null;
+
+            let shortId = typeof f.shortId === 'string' && /^f\d+$/.test(f.shortId)
+                ? f.shortId
+                : (/^f\d+$/.test(f.id) ? f.id : this.nextShortId());
+            const numMatch = /^f(\d+)$/.exec(shortId);
+            if (numMatch) {
+                const n = Number(numMatch[1]);
+                if (n > this.factSeq) this.factSeq = n;
+            }
+
+            const supersedesFactId = f.supersedesFactId
+                ? (this.resolveFactRef(f.supersedesFactId)?.id || f.supersedesFactId)
+                : null;
 
             const factRecord = {
                 id: f.id,
-                eventId: event.id,
-                messageId: f.messageId ?? event.messageId ?? 0,
-                timestamp: f.timestamp || event.timestamp || `第${event.messageId ?? 0}楼`,
+                shortId,
+                eventId: eventRecord.id,
+                messageId: f.messageId ?? eventRecord.messageId ?? 0,
+                timestamp: f.timestamp || eventRecord.timestamp || `第${eventRecord.messageId ?? 0}楼`,
                 content: f.content,
+                anchor: typeof f.anchor === 'string' ? f.anchor.trim() : '',
                 entities: Array.isArray(f.entities) ? f.entities : [],
                 keywords: Array.isArray(f.keywords) ? f.keywords : [],
                 supersededBy: f.supersededBy || null,
+                supersedesFactId,
                 isSecret: Boolean(f.isSecret),
                 subtle: f.subtle === true,
                 inferenceTarget: f.inferenceTarget === true,
-                requiresAbilities: abilityNames(f.requiresAbilities ?? []),
+                requiresAbilities: reqAbilities,
                 embedding: vec,
                 embeddingSpace: vec ? embeddingSpace : null
             };
             this.facts.set(f.id, factRecord);
 
-            // 时序状态覆盖链：若本条事实取代了旧事实（如物品位置转移），更新旧事实的 supersededBy 指针
-            if (f.supersedesFactId && this.facts.has(f.supersedesFactId)) {
-                this.facts.get(f.supersedesFactId).supersededBy = f.id;
+            if (supersedesFactId && this.facts.has(supersedesFactId)) {
+                this.facts.get(supersedesFactId).supersededBy = f.id;
             }
 
-            // 建立实体倒排与图谱邻接表（用于 1-Hop 子图扩散）
             for (const ent of factRecord.entities) {
                 if (!this.entities.has(ent)) {
                     this.entities.set(ent, new Set());
@@ -106,11 +328,10 @@ export class LongTermEpistemicGraph {
             }
         }
 
-        return this.applyGrants(epistemicGrants.map(g => ({ learnedAtMsg: event.messageId, ...g })));
+        return this.applyGrants(epistemicGrants.map(g => ({ learnedAtMsg: eventRecord.messageId, ...g })));
     }
 
     applyGrants(grants) {
-        // A clue or its speaker's grant may appear later in the same delta/import.
         let pending = grants;
         while (pending.length) {
             const unresolved = pending.filter(grant => !this.grantKnowledge(grant));
@@ -121,7 +342,7 @@ export class LongTermEpistemicGraph {
     }
 
     /**
-     * 授予某个 NPC 对某条原子事实的认知边
+     * 授予某个 NPC 对某条原子事实的认知边（含 ACTOR 豁免、防穿透拆层门控与单调边优先级）
      */
     grantKnowledge({
         npcId,
@@ -132,37 +353,118 @@ export class LongTermEpistemicGraph {
         confidence = 1.0,
         distortedContent = null,
         noticedCue = '',
-        basisFactIds = []
+        basisFactIds = [],
+        conflictRumor = null
     }) {
-        const fact = this.facts.get(factId);
+        const resolvedNpc = this.resolveNpcId(npcId);
+        const resolvedSourceNpc = sourceNpc ? this.resolveNpcId(sourceNpc) : null;
+        const fact = this.resolveFactRef(factId);
+        const resolvedFactId = fact?.id;
         learnedAtMsg ??= fact?.messageId;
-        if (!fact || !npcId || !Number.isFinite(learnedAtMsg) || fact.messageId > learnedAtMsg) return false;
-        this.ensureNpc(npcId);
-        const indirect = sourceType === 'HEARSAY' || sourceType === 'RUMOR_FALSE';
+
+        if (!fact || !resolvedNpc || !Number.isFinite(learnedAtMsg) || fact.messageId > learnedAtMsg) return false;
+        this.ensureNpc(resolvedNpc);
+
         const required = fact.requiresAbilities || [];
-        const sensitive = fact.subtle || required.length > 0;
-        if (sourceType === 'INFERRED') fact.inferenceTarget = true;
-        if (!indirect && !required.every(a => this.npcs.get(npcId).abilities?.includes(a))) return false;
-        if (sourceType === 'INFERRED') {
-            const known = this.knowledgeEdges.get(npcId);
-            if (!Array.isArray(basisFactIds) || !basisFactIds.length ||
-                !basisFactIds.every(id => id !== factId && known.get(id)?.learnedAtMsg <= learnedAtMsg)) return false;
-        } else if (indirect) {
-            if (sensitive && (sourceNpc === npcId ||
-                !(this.knowledgeEdges.get(sourceNpc)?.get(factId)?.learnedAtMsg <= learnedAtMsg))) return false;
+        const needsCue = Boolean(fact.subtle) || required.length > 0;
+        const needsPresenceOrSource = needsCue || Boolean(fact.isSecret);
+        const ev = this.events.get(fact.eventId);
+        const isBackfill = Boolean(ev?.backfill);
+        const resolvedBasisIds = Array.isArray(basisFactIds)
+            ? basisFactIds.map(id => this.resolveFactRef(id)?.id ?? id)
+            : [];
+
+        if (sourceType === 'ACTOR') {
+            if (!isBackfill) {
+                if (!ev?.participants?.includes(resolvedNpc) || learnedAtMsg !== fact.messageId) return false;
+            }
+            if (fact.inferenceTarget && !required.every(a => this.npcs.get(resolvedNpc).abilities?.includes(a))) {
+                return false;
+            }
+        } else if (sourceType === 'WITNESS') {
+            if (!required.every(a => this.npcs.get(resolvedNpc).abilities?.includes(a))) return false;
+            if (needsPresenceOrSource && !isBackfill) {
+                if (learnedAtMsg === fact.messageId) {
+                    if (!ev?.participants?.includes(resolvedNpc)) return false;
+                } else {
+                    const floorEv = Array.from(this.events.values()).find(
+                        e => e.messageId === learnedAtMsg && e.participants?.includes(resolvedNpc)
+                    );
+                    if (!floorEv || typeof noticedCue !== 'string' || !noticedCue.trim()) return false;
+                }
+            }
+            if (needsCue && (typeof noticedCue !== 'string' || !noticedCue.trim())) return false;
+        } else if (sourceType === 'HEARSAY' || sourceType === 'RUMOR_FALSE') {
+            if (needsPresenceOrSource) {
+                if (!resolvedSourceNpc || resolvedSourceNpc === resolvedNpc) return false;
+                const srcEdge = this.knowledgeEdges.get(resolvedSourceNpc)?.get(resolvedFactId);
+                const srcHasFact = srcEdge && (srcEdge.learnedAtMsg ?? fact.messageId) <= learnedAtMsg;
+                if (!srcHasFact) {
+                    if (sourceType === 'RUMOR_FALSE') {
+                        let hasOriginalHolder = false;
+                        for (const edges of this.knowledgeEdges.values()) {
+                            const e = edges.get(resolvedFactId);
+                            if (e && ['ACTOR', 'WITNESS', 'INFERRED'].includes(e.sourceType)) {
+                                hasOriginalHolder = true;
+                                break;
+                            }
+                        }
+                        const srcPresent = this.messagePresence.get(learnedAtMsg)?.has(resolvedSourceNpc) ||
+                            Array.from(this.events.values()).some(
+                                e => e.messageId === learnedAtMsg && e.participants?.includes(resolvedSourceNpc)
+                            );
+                        if (hasOriginalHolder || !srcPresent) return false;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+        } else if (sourceType === 'INFERRED') {
+            if (!required.every(a => this.npcs.get(resolvedNpc).abilities?.includes(a))) return false;
+            const known = this.knowledgeEdges.get(resolvedNpc);
+            if (!resolvedBasisIds.length ||
+                !resolvedBasisIds.every(id => id !== resolvedFactId && known.get(id)?.learnedAtMsg <= learnedAtMsg)) {
+                return false;
+            }
+            fact.inferenceTarget = true;
         } else {
-            if (!['ACTOR', 'WITNESS'].includes(sourceType)) return false;
-            if (sensitive && (!this.events.get(fact.eventId)?.participants?.includes(npcId) ||
-                typeof noticedCue !== 'string' || !noticedCue.trim())) return false;
+            return false;
         }
-        this.knowledgeEdges.get(npcId).set(factId, {
-            factId,
-            sourceType,       // 'ACTOR' | 'WITNESS' | 'HEARSAY' | 'INFERRED' | 'RUMOR_FALSE'
-            sourceNpc,
+
+        const npcEdges = this.knowledgeEdges.get(resolvedNpc);
+        const existing = npcEdges.get(resolvedFactId);
+        const newPriority = EDGE_PRIORITY[sourceType] || 0;
+        const oldPriority = existing ? (EDGE_PRIORITY[existing.sourceType] || 0) : 0;
+
+        if (existing) {
+            if (oldPriority >= 4 && (sourceType === 'RUMOR_FALSE' || (sourceType === 'HEARSAY' && distortedContent))) {
+                existing.conflictRumor = {
+                    sourceType,
+                    sourceNpc: resolvedSourceNpc,
+                    learnedAtMsg,
+                    distortedContent: distortedContent || ''
+                };
+                return true;
+            }
+            if (newPriority < oldPriority) {
+                return true;
+            }
+        }
+
+        const keepDistortedVec = existing && existing.distortedContent === distortedContent && existing.distortedEmbedding;
+        npcEdges.set(resolvedFactId, {
+            factId: resolvedFactId,
+            sourceType,
+            sourceNpc: resolvedSourceNpc,
             learnedAtMsg,
             confidence,
             distortedContent,
-            ...(sourceType === 'INFERRED' && { basisFactIds: [...basisFactIds] }),
+            ...(keepDistortedVec ? {
+                distortedEmbedding: existing.distortedEmbedding,
+                distortedEmbeddingSpace: existing.distortedEmbeddingSpace
+            } : {}),
+            ...(conflictRumor && { conflictRumor }),
+            ...(sourceType === 'INFERRED' && { basisFactIds: [...resolvedBasisIds] }),
             ...(noticedCue && { noticedCue })
         });
         return true;
@@ -178,49 +480,157 @@ export class LongTermEpistemicGraph {
         learnedAtMsg,
         confidence = 0.8,
         partialOrDistortedText = null,
-        isFalseRumor = false
+        isFalseRumor = false,
+        requireCoPresence = false,
+        currentMsgId = null,
+        remote = false
     }) {
-        const senderEdges = this.knowledgeEdges.get(fromNpcId);
-        if (!senderEdges || !senderEdges.has(factId)) {
-            throw new Error(`违规传递：角色 [${fromNpcId}] 自身并不知道事实 [${factId}]，无法向 [${toNpcId}] 传递`);
+        const from = this.resolveNpcId(fromNpcId);
+        const to = this.resolveNpcId(toNpcId);
+        const fact = this.resolveFactRef(factId);
+        const resolvedFactId = fact?.id ?? factId;
+
+        const senderEdges = this.knowledgeEdges.get(from);
+        if (!senderEdges || !senderEdges.has(resolvedFactId)) {
+            throw new Error(`违规传递：角色 [${from}] 自身并不知道事实 [${resolvedFactId}]，无法向 [${to}] 传递`);
         }
+
+        if (requireCoPresence && !remote) {
+            const msgId = currentMsgId ?? learnedAtMsg;
+            const present = this.messagePresence.get(msgId);
+            if (!present || !present.has(from) || !present.has(to)) {
+                return false;
+            }
+        }
+
         return this.grantKnowledge({
-            npcId: toNpcId,
-            factId,
+            npcId: to,
+            factId: resolvedFactId,
             sourceType: isFalseRumor ? 'RUMOR_FALSE' : 'HEARSAY',
-            sourceNpc: fromNpcId,
-            learnedAtMsg: learnedAtMsg ?? senderEdges.get(factId).learnedAtMsg,
+            sourceNpc: from,
+            learnedAtMsg: learnedAtMsg ?? senderEdges.get(resolvedFactId).learnedAtMsg,
             confidence,
-            distortedContent: partialOrDistortedText || senderEdges.get(factId).distortedContent
+            distortedContent: partialOrDistortedText || senderEdges.get(resolvedFactId).distortedContent
         });
     }
 
+    tell({
+        fromNpcId,
+        fromNpc,
+        toNpcId,
+        toNpc,
+        factId,
+        learnedAtMsg,
+        confidence = 0.8,
+        partialOrDistortedText = null,
+        distortedContent = null,
+        isFalseRumor = false,
+        requireCoPresence = false,
+        currentMsgId = null,
+        remote = false
+    }) {
+        return this.propagateFact({
+            fromNpcId: fromNpcId ?? fromNpc,
+            toNpcId: toNpcId ?? toNpc,
+            factId,
+            learnedAtMsg,
+            confidence,
+            partialOrDistortedText: partialOrDistortedText ?? distortedContent,
+            isFalseRumor,
+            requireCoPresence,
+            currentMsgId,
+            remote
+        });
+    }
+
+    async ensureDistortedEmbeddings() {
+        const embedderActive = Boolean(this.embedder && this.embedder.enabled !== false);
+        const space = this.embedder?.spaceId;
+        if (!embedderActive || !space) return 0;
+
+        const targets = [];
+        for (const npcEdges of this.knowledgeEdges.values()) {
+            for (const edge of npcEdges.values()) {
+                if (edge.distortedContent && (!edge.distortedEmbedding || edge.distortedEmbeddingSpace !== space)) {
+                    targets.push(edge);
+                }
+            }
+        }
+        if (!targets.length) return 0;
+
+        const texts = targets.map(e => e.distortedContent);
+        let vectors = [];
+        if (typeof this.embedder.embedTexts === 'function') {
+            vectors = (await this.embedder.embedTexts(texts)) || [];
+        } else if (typeof this.embedder.embedText === 'function') {
+            for (const t of texts) {
+                vectors.push(await this.embedder.embedText(t));
+            }
+        }
+
+        let updated = 0;
+        for (let i = 0; i < targets.length; i++) {
+            if (vectors[i]) {
+                targets[i].distortedEmbedding = new Float32Array(vectors[i]);
+                targets[i].distortedEmbeddingSpace = space;
+                updated++;
+            }
+        }
+        return updated;
+    }
+
     /**
-     * 核心：受角色知情边界严格限制的混合 GraphRAG 检索
-     * 流程：
-     *   1. 知情边白名单硬过滤（物理隔绝未知秘密）
-     *   2. 认知时间差判定（若事实在全局已过期，但该 NPC 不知晓新事实，则仍作为该 NPC 的当前信念保留）
-     *   3. 向量相似度 + 实体/关键词命中 + 楼层时间衰减混合打分
-     *   4. 在该 NPC 已知子图内做 1-Hop 实体扩散，捞出多跳关联事实
+     * 核心：受角色知情边界严格限制的混合 GraphRAG 检索（含 2-Hop 与失真边向量）
      */
     async retrieveContextForNpc({ npcId, queryText = '', currentMsgId, topK = 8 }) {
-        this.ensureNpc(npcId);
-        const npcEdges = this.knowledgeEdges.get(npcId);
+        const resolvedNpc = this.resolveNpcId(npcId);
+        this.ensureNpc(resolvedNpc);
+        const npcEdges = this.knowledgeEdges.get(resolvedNpc);
         if (!npcEdges || npcEdges.size === 0) {
             return { activeFacts: [], historicalFacts: [] };
         }
 
-        // Index this speaker's version first. Even the frequency of a clue must
-        // be independent of facts (or parts of facts) the speaker has not learned.
         const visible = new Map();
         const byTerm = new Map();
         const query = queryText.toLowerCase();
-        const queryTerms = words(query);
+
+        // 仅收集当前角色可见词典，防止未获知实体的词频/分词影响已知子图排序
+        const visibleDictTerms = [];
+        for (const npc of this.npcs.values()) {
+            if (npc.id) visibleDictTerms.push(npc.id);
+            if (npc.name) visibleDictTerms.push(npc.name);
+            if (Array.isArray(npc.aliases)) visibleDictTerms.push(...npc.aliases);
+        }
+        for (const [factId, edge] of npcEdges) {
+            const fact = this.facts.get(factId);
+            if (!fact || (edge.learnedAtMsg ?? fact.messageId) > (currentMsgId ?? Infinity)) continue;
+            if (!edge.distortedContent) {
+                if (Array.isArray(fact.entities)) visibleDictTerms.push(...fact.entities);
+                if (Array.isArray(fact.keywords)) visibleDictTerms.push(...fact.keywords);
+            }
+        }
+
+        const queryTerms = words(query, visibleDictTerms);
+
         for (const [factId, edge] of npcEdges) {
             const fact = this.facts.get(factId);
             if (!fact || (edge.learnedAtMsg ?? fact.messageId) > (currentMsgId ?? Infinity)) continue;
             const text = edge.distortedContent || fact.content;
-            const terms = words(text);
+            const cacheHolder = edge.distortedContent ? edge : fact;
+            let terms;
+            if (cacheHolder._termsCache && cacheHolder._termsCache.key === text) {
+                terms = new Set(cacheHolder._termsCache.terms);
+            } else {
+                terms = words(text, visibleDictTerms);
+                cacheHolder._termsCache = { key: text, terms: new Set(terms) };
+            }
+
+            if (edge.conflictRumor?.distortedContent) {
+                for (const ct of words(edge.conflictRumor.distortedContent, visibleDictTerms)) {
+                    terms.add(ct);
+                }
+            }
+
             const entities = [];
             if (!edge.distortedContent) {
                 const literal = text.toLowerCase();
@@ -240,22 +650,25 @@ export class LongTermEpistemicGraph {
                 byTerm.get(term).push(factId);
             }
         }
+
         const space = this.embedder?.spaceId;
         const canRankByVector = space && Array.from(visible.values()).some(({ fact, edge }) =>
-            !edge.distortedContent && fact.embedding && fact.embeddingSpace === space);
+            edge.distortedContent
+                ? (edge.distortedEmbedding && edge.distortedEmbeddingSpace === space)
+                : (fact.embedding && fact.embeddingSpace === space)
+        );
         const queryVec = canRankByVector ? await this.embedder.embedText(queryText) : null;
         const candidateMap = new Map();
 
-        const rarity = term => Math.log((1 + visible.size) / byTerm.get(term).length);
+        const rarity = term => Math.log((1 + visible.size) / (byTerm.get(term)?.length || 1));
         for (const [factId, { fact, edge, text, terms, entities }] of visible) {
-
-            // 判断在该 NPC 的主观认知里，这条事实是否已经被他所知晓的后续事实覆盖
             let isSupersededInNpcMind = false;
             let curr = fact;
             const visited = new Set([fact.id]);
             while (curr && curr.supersededBy && !visited.has(curr.supersededBy)) {
                 visited.add(curr.supersededBy);
-                if (visible.has(curr.supersededBy)) {
+                const nextVisible = visible.get(curr.supersededBy);
+                if (nextVisible && nextVisible.edge.sourceType !== 'RUMOR_FALSE') {
                     isSupersededInNpcMind = true;
                     break;
                 }
@@ -267,8 +680,16 @@ export class LongTermEpistemicGraph {
                 if (queryTerms.has(term)) overlap += rarity(term);
             }
             const lexicalScore = overlap / (1 + overlap);
-            const similarity = queryVec && !edge.distortedContent && fact.embeddingSpace === space && fact.embedding?.length === queryVec.length
-                ? this.embedder.cosineSimilarity(queryVec, fact.embedding) : lexicalScore;
+
+            let similarity = lexicalScore;
+            if (queryVec) {
+                if (edge.distortedContent && edge.distortedEmbeddingSpace === space && edge.distortedEmbedding?.length === queryVec.length) {
+                    similarity = this.embedder.cosineSimilarity(queryVec, edge.distortedEmbedding);
+                } else if (!edge.distortedContent && fact.embeddingSpace === space && fact.embedding?.length === queryVec.length) {
+                    similarity = this.embedder.cosineSimilarity(queryVec, fact.embedding);
+                }
+            }
+
             const age = Math.max(0, (currentMsgId ?? 0) - (edge.learnedAtMsg || 0));
             const recencyScore = 1 / (1 + 0.004 * age);
 
@@ -281,6 +702,7 @@ export class LongTermEpistemicGraph {
 
             candidateMap.set(factId, {
                 factId,
+                shortId: fact.shortId || factId,
                 effectiveText: text,
                 entities,
                 timestamp: edge.distortedContent ? `第${edge.learnedAtMsg}楼获知` : fact.timestamp,
@@ -288,6 +710,7 @@ export class LongTermEpistemicGraph {
                 sourceType: edge.sourceType,
                 sourceNpc: edge.sourceNpc,
                 confidence: edge.confidence,
+                ...(edge.conflictRumor && { conflictRumor: edge.conflictRumor }),
                 isSupersededInNpcMind,
                 globallyOutdatedButNpcUnaware: Boolean(fact.supersededBy && !isSupersededInNpcMind),
                 isHopExpanded: false,
@@ -304,8 +727,9 @@ export class LongTermEpistemicGraph {
         const selectedIds = new Set(sortedSeeds.map(s => s.factId));
         const activeFacts = [...sortedSeeds];
 
-        // Follow a named entity or a current clue through visible text on both ends.
+        // 1-Hop 实体扩散（修复小图死锁：visible.size >= 6 才过滤高频词）
         const neighbors = new Map();
+        const npcLower = resolvedNpc.toLowerCase();
         for (const seed of sortedSeeds.slice(0, 3)) {
             const anchors = new Set(seed.entities.map(name => name.trim().toLowerCase()));
             for (const term of visible.get(seed.factId).terms) {
@@ -313,18 +737,43 @@ export class LongTermEpistemicGraph {
             }
             for (const term of anchors) {
                 const linked = byTerm.get(term);
-                if (linked.length < 2 || linked.length * 2 > visible.size || term === npcId.toLowerCase()) continue;
+                if (!linked || linked.length < 2 || (visible.size >= 6 && linked.length * 2 > visible.size) || term === npcLower) continue;
                 for (const id of linked) {
                     const neighbor = candidateMap.get(id);
                     if (selectedIds.has(id) || neighbor.isSupersededInNpcMind) continue;
-                    if (!neighbors.has(id)) neighbors.set(id, new Set());
-                    neighbors.get(id).add(term);
+                    if (!neighbors.has(id)) neighbors.set(id, { terms: new Set(), hop: 1 });
+                    neighbors.get(id).terms.add(term);
                 }
             }
         }
-        const links = Array.from(neighbors, ([id, terms]) => {
-            const clues = [...terms].sort((a, b) => rarity(b) - rarity(a));
-            return { fact: candidateMap.get(id), via: clues[0], weight: clues.reduce((sum, t) => sum + rarity(t), 0) };
+
+        // 受限 2-Hop 扩散：仅沿 rarity >= 1.1 的专有实体继续扩散
+        const hop1Ids = [...neighbors.keys()];
+        for (const h1Id of hop1Ids.slice(0, 4)) {
+            const h1Entry = visible.get(h1Id);
+            if (!h1Entry) continue;
+            const h1Entities = new Set(h1Entry.entities.map(e => e.trim().toLowerCase()));
+            for (const ent of h1Entities) {
+                if (!ent || ent === npcLower || rarity(ent) < 1.1) continue;
+                const linked = byTerm.get(ent);
+                if (!linked) continue;
+                for (const id2 of linked) {
+                    const neighbor2 = candidateMap.get(id2);
+                    if (selectedIds.has(id2) || neighbors.has(id2) || !neighbor2 || neighbor2.isSupersededInNpcMind) continue;
+                    neighbors.set(id2, { terms: new Set([ent]), hop: 2 });
+                }
+            }
+        }
+
+        const links = Array.from(neighbors, ([id, info]) => {
+            const clues = [...info.terms].sort((a, b) => rarity(b) - rarity(a));
+            const baseFact = candidateMap.get(id);
+            const hopMult = info.hop === 1 ? 0.75 : 0.45;
+            return {
+                fact: { ...baseFact, score: baseFact.score * hopMult },
+                via: clues[0],
+                weight: clues.reduce((sum, t) => sum + rarity(t), 0) * hopMult
+            };
         });
         links.sort((a, b) => b.weight - a.weight || b.fact.score - a.fact.score);
         for (const link of links.slice(0, 4)) {
@@ -340,34 +789,184 @@ export class LongTermEpistemicGraph {
     }
 
     /**
-     * 对发往 LLM 的聊天历史执行物理级遮蔽与百楼滑动窗口裁剪
+     * 保序单调游标对齐楼层下标（免疫 TRANS-AM is_system 归档偏移与同分钟 send_date 冲突）
      */
     sourceFloors(chat, original = []) {
-        const dates = new Map();
-        for (const [i, row] of original.entries()) {
-            if (row?.send_date != null) dates.set(row.send_date, dates.has(row.send_date) ? undefined : i);
+        if (!Array.isArray(chat)) return [];
+        const chatHasSystem = chat.some(r => r?.is_system);
+        const candidates = [];
+        for (let idx = 0; idx < original.length; idx++) {
+            const orig = original[idx];
+            if (!orig) continue;
+            if (!chatHasSystem && orig.is_system) continue;
+            candidates.push({ orig, origIdx: idx, used: false });
         }
+
+        const dateQueues = new Map();
+        for (let k = 0; k < candidates.length; k++) {
+            const cand = candidates[k];
+            const sd = cand.orig?.send_date;
+            if (sd != null) {
+                if (!dateQueues.has(sd)) dateQueues.set(sd, []);
+                dateQueues.get(sd).push({ cand, candIdx: k });
+            }
+        }
+
+        let cursor = 0;
         return chat.map((row, i) => {
             if (!row) return undefined;
-            if (Number.isInteger(row.mes_id)) return row.mes_id;
-            if (row.send_date != null && dates.has(row.send_date)) return dates.get(row.send_date);
-            const index = Number.isInteger(row.index) ? row.index : i;
-            if (!original.length || row === original[index]) return index;
-            if (original[index] && floorStamp(row) === floorStamp(original[index])) return index;
-            return undefined;
+            if (Number.isInteger(row.mes_id)) {
+                const pos = candidates.findIndex((c, k) => k >= cursor && c.origIdx === row.mes_id);
+                if (pos >= 0) {
+                    candidates[pos].used = true;
+                    cursor = pos + 1;
+                }
+                return row.mes_id;
+            }
+            if (!original.length) {
+                return Number.isInteger(row.index) ? row.index : i;
+            }
+
+            // 1. 直接引用或 .extra 嵌套引用匹配
+            for (let k = cursor; k < candidates.length; k++) {
+                const cand = candidates[k];
+                if (cand.used) continue;
+                const refMatch = row === cand.orig;
+                const extraMatch = Boolean(row.extra && cand.orig.extra && row.extra === cand.orig.extra &&
+                    Boolean(row.is_user) === Boolean(cand.orig.is_user));
+                if (refMatch || extraMatch) {
+                    cand.used = true;
+                    cursor = k + 1;
+                    return cand.origIdx;
+                }
+            }
+
+            // 2. 同分钟 send_date 队列匹配
+            if (row.send_date != null && dateQueues.has(row.send_date)) {
+                const q = dateQueues.get(row.send_date);
+                const matchItem = q.find(item =>
+                    !item.cand.used &&
+                    item.candIdx >= cursor &&
+                    Boolean(item.cand.orig.is_user) === Boolean(row.is_user) &&
+                    (!row.name || !item.cand.orig.name || item.cand.orig.name === row.name)
+                ) || q.find(item =>
+                    !item.cand.used &&
+                    Boolean(item.cand.orig.is_user) === Boolean(row.is_user) &&
+                    (!row.name || !item.cand.orig.name || item.cand.orig.name === row.name)
+                );
+                if (matchItem) {
+                    matchItem.cand.used = true;
+                    if (matchItem.candIdx >= cursor) cursor = matchItem.candIdx + 1;
+                    return matchItem.cand.origIdx;
+                }
+            }
+
+            // 3. 从 cursor 向后找 (is_user, name) + floorStamp 匹配
+            for (let k = cursor; k < candidates.length; k++) {
+                const cand = candidates[k];
+                if (cand.used) continue;
+                if (Boolean(cand.orig.is_user) === Boolean(row.is_user) &&
+                    (!row.name || !cand.orig.name || cand.orig.name === row.name) &&
+                    floorStamp(row) === floorStamp(cand.orig)) {
+                    cand.used = true;
+                    cursor = k + 1;
+                    return cand.origIdx;
+                }
+            }
+            for (let k = cursor; k < candidates.length; k++) {
+                const cand = candidates[k];
+                if (cand.used) continue;
+                if (Boolean(cand.orig.is_user) === Boolean(row.is_user) &&
+                    (!row.name || !cand.orig.name || cand.orig.name === row.name)) {
+                    cand.used = true;
+                    cursor = k + 1;
+                    return cand.origIdx;
+                }
+            }
+
+            // 4. 保序对应位置兜底
+            if (cursor < candidates.length) {
+                const cand = candidates[cursor++];
+                cand.used = true;
+                return cand.origIdx;
+            }
+            return Number.isInteger(row.index) ? row.index : i;
         });
     }
 
-    restrictSceneDetails(chat, npcId, originalChat = [], floors = this.sourceFloors(chat, originalChat)) {
-        const edges = this.knowledgeEdges.get(npcId);
+    effectivePresenceForFloor(floorIdx, chat = [], floors = [], chatPos = -1) {
+        if (Number.isInteger(floorIdx)) {
+            const direct = this.messagePresence.get(floorIdx);
+            if (direct?.size) return direct;
+        }
+        const idx = chatPos >= 0 ? chatPos : floors.indexOf(floorIdx);
+        if (idx >= 0 && chat[idx]?.is_user) {
+            if (idx === chat.length - 1) return null;
+            for (let j = idx + 1; j < chat.length; j++) {
+                if (chat[j]?.is_system || chat[j]?.is_user) continue;
+                const nextFloor = floors[j];
+                if (!Number.isInteger(nextFloor)) continue;
+                for (const ev of this.events.values()) {
+                    if (ev.messageId === nextFloor && Array.isArray(ev.userMsgPresent) && ev.userMsgPresent.length) {
+                        return new Set(ev.userMsgPresent.map(p => this.resolveNpcId(p)));
+                    }
+                }
+                const nextPres = this.messagePresence.get(nextFloor);
+                if (nextPres?.size) return nextPres;
+                break;
+            }
+            for (let j = idx - 1; j >= 0; j--) {
+                if (chat[j]?.is_system || chat[j]?.is_user) continue;
+                const prevFloor = floors[j];
+                if (!Number.isInteger(prevFloor)) continue;
+                const prevPres = this.messagePresence.get(prevFloor);
+                if (prevPres?.size) return prevPres;
+                break;
+            }
+        }
+        return null;
+    }
+
+    restrictSceneDetails(chat, npcId, optionsOrOriginal = [], floorsArg) {
+        let originalChat = [];
+        let floors;
+        let recentWindowSize = 0;
+        let isolationMode = 'strict';
+        let steppedWindow = false;
+        let windowStartOverride = null;
+        if (Array.isArray(optionsOrOriginal)) {
+            originalChat = optionsOrOriginal;
+            floors = floorsArg ?? this.sourceFloors(chat, originalChat);
+        } else if (optionsOrOriginal && typeof optionsOrOriginal === 'object') {
+            originalChat = optionsOrOriginal.originalChat || [];
+            recentWindowSize = optionsOrOriginal.recentWindowSize ?? 0;
+            isolationMode = optionsOrOriginal.isolationMode || 'strict';
+            steppedWindow = Boolean(optionsOrOriginal.steppedWindow);
+            if (Number.isInteger(optionsOrOriginal.windowStart) && optionsOrOriginal.windowStart >= 0) {
+                windowStartOverride = optionsOrOriginal.windowStart;
+            }
+            floors = optionsOrOriginal.floors ?? floorsArg ?? this.sourceFloors(chat, originalChat);
+        } else {
+            floors = floorsArg ?? this.sourceFloors(chat, originalChat);
+        }
+
+        const resolvedNpc = this.resolveNpcId(npcId);
+        const edges = this.knowledgeEdges.get(resolvedNpc);
         const restricted = new Set();
+        const unauthorizedByFloor = new Map();
+
         for (const fact of this.facts.values()) {
             const edge = edges?.get(fact.id);
             if (!fact.isSecret && !fact.subtle && !fact.requiresAbilities?.length && !fact.inferenceTarget && !edge?.distortedContent) continue;
             if (!edge || edge.learnedAtMsg > fact.messageId || edge.distortedContent ||
-                !['ACTOR', 'WITNESS'].includes(edge.sourceType)) restricted.add(fact.messageId);
+                !['ACTOR', 'WITNESS'].includes(edge.sourceType)) {
+                restricted.add(fact.messageId);
+                if (!unauthorizedByFloor.has(fact.messageId)) unauthorizedByFloor.set(fact.messageId, []);
+                unauthorizedByFloor.get(fact.messageId).push(fact);
+            }
         }
         if (!restricted.size && !this.coveredFloors.size) return;
+
         const visible = new Map();
         for (const fact of this.facts.values()) {
             const edge = edges?.get(fact.id);
@@ -378,11 +977,57 @@ export class LongTermEpistemicGraph {
             lines.push(source + '：' + (edge.distortedContent || fact.content));
             visible.set(fact.messageId, lines);
         }
+
+        const rawWindowStart = recentWindowSize > 0 ? Math.max(0, chat.length - recentWindowSize) : 0;
+        const windowStart = windowStartOverride !== null
+            ? windowStartOverride
+            : (steppedWindow ? Math.floor(rawWindowStart / 6) * 6 : rawWindowStart);
+
         for (const [i, m] of chat.entries()) {
             if (!m || m.is_system || (m.is_user && i === chat.length - 1)) continue;
+            if (isolationMode === 'cache_friendly' && recentWindowSize > 0 && i >= windowStart) continue;
+
             const floor = floors[i];
             const covered = this.isCoveredFloor(floor, m, originalChat);
-            if (covered || (!m.is_user && restricted.has(floor))) {
+            const hasRestricted = !m.is_user && restricted.has(floor);
+
+            if (covered && recentWindowSize > 0 && i >= windowStart && !hasRestricted && visible.has(floor)) {
+                continue;
+            }
+
+            if (covered || hasRestricted) {
+                const unauthFacts = unauthorizedByFloor.get(floor) || [];
+                if (hasRestricted && !covered && unauthFacts.length && typeof m.mes === 'string') {
+                    const sentences = splitBalancedSentences(m.mes);
+                    let anyMatched = false;
+                    const maskedSentences = sentences.map(sent => {
+                        let hit = false;
+                        for (const uf of unauthFacts) {
+                            if (uf.anchor && sent.includes(uf.anchor)) {
+                                hit = true;
+                                break;
+                            }
+                            const terms = [...(uf.entities || []), ...(uf.keywords || [])];
+                            for (const t of terms) {
+                                if (typeof t === 'string' && t.trim().length >= 2 && t.trim() !== resolvedNpc && sent.includes(t.trim())) {
+                                    hit = true;
+                                    break;
+                                }
+                            }
+                            if (hit) break;
+                        }
+                        if (hit) {
+                            anyMatched = true;
+                            return '【未察觉细节】';
+                        }
+                        return sent;
+                    });
+
+                    if (anyMatched) {
+                        chat[i] = { ...m, mes: maskedSentences.join('') };
+                        continue;
+                    }
+                }
                 chat[i] = { ...m, mes: (visible.get(floor) || ['【本角色未注意到该段细节】']).join('\n') };
             }
         }
@@ -394,27 +1039,258 @@ export class LongTermEpistemicGraph {
         return !!source && floorStamp(source) === this.coveredFloors.get(floor);
     }
 
-    sanitizeChatHistoryForNpc(chatArray, activeNpc, recentWindowSize = 16) {
+    sanitizeChatHistoryForNpc(chatArray, activeNpc, recentWindowSize = 16, options = {}) {
         if (!Array.isArray(chatArray)) return [];
+        const resolvedNpc = this.resolveNpcId(activeNpc);
+        const {
+            originalChat = chatArray,
+            steppedWindow = false,
+            isolationMode = 'strict'
+        } = options;
         const projected = chatArray.slice();
-        const floors = this.sourceFloors(chatArray, chatArray);
-        this.restrictSceneDetails(projected, activeNpc, chatArray, floors);
-        const cutoff = Math.max(0, projected.length - recentWindowSize);
+        const floors = this.sourceFloors(chatArray, originalChat);
+        this.restrictSceneDetails(projected, resolvedNpc, {
+            originalChat,
+            floors,
+            recentWindowSize,
+            isolationMode,
+            steppedWindow
+        });
+        const rawCutoff = Math.max(0, projected.length - recentWindowSize);
+        const cutoff = steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
         return projected.flatMap((msg, i) => {
             const floor = floors[i];
-            if (this.isCoveredFloor(floor, msg, chatArray)) return i < cutoff ? [] : [msg];
-            const present = this.messagePresence.get(floor);
-            if (present?.size && !present.has(activeNpc) && !(msg.is_user && i === projected.length - 1)) {
-                return [{ ...msg, mes: `[第${floor}楼历史隔离：该事件发生时 ${activeNpc} 不在场，无现场记忆]` }];
+            if (this.isCoveredFloor(floor, msg, originalChat)) return i < cutoff ? [] : [msg];
+            if (isolationMode === 'cache_friendly' && i >= cutoff) return [msg];
+            const present = this.effectivePresenceForFloor(floor, chatArray, floors, i);
+            if (present?.size && !present.has(resolvedNpc) && !(msg.is_user && i === projected.length - 1)) {
+                return [{ ...msg, mes: `[第${floor}楼历史隔离：该事件发生时 ${resolvedNpc} 不在场，无现场记忆]` }];
             }
             return [msg];
         });
     }
 
+    rebuildDerivedIndexes() {
+        this.entities = new Map();
+        for (const fact of this.facts.values()) {
+            if (fact.supersededBy && !this.facts.has(fact.supersededBy)) {
+                fact.supersededBy = null;
+            }
+            for (const ent of fact.entities || []) {
+                if (!this.entities.has(ent)) this.entities.set(ent, new Set());
+                this.entities.get(ent).add(fact.id);
+            }
+        }
+        for (const fact of this.facts.values()) {
+            if (fact.supersedesFactId && this.facts.has(fact.supersedesFactId)) {
+                this.facts.get(fact.supersedesFactId).supersededBy = fact.id;
+            }
+        }
+    }
+
+    rollbackFloor(floorIndex) {
+        const removedEventIds = new Set();
+        for (const [evId, ev] of this.events) {
+            if (!ev.backfill && ev.messageId === floorIndex) {
+                removedEventIds.add(evId);
+                this.events.delete(evId);
+            }
+        }
+        const removedFactIds = new Set();
+        for (const [fId, fact] of this.facts) {
+            const ev = this.events.get(fact.eventId);
+            if (removedEventIds.has(fact.eventId) || (!ev?.backfill && fact.messageId === floorIndex)) {
+                removedFactIds.add(fId);
+                this.facts.delete(fId);
+            }
+        }
+        for (const npcEdges of this.knowledgeEdges.values()) {
+            for (const [fId, edge] of npcEdges) {
+                if (removedFactIds.has(fId) || edge.learnedAtMsg === floorIndex) {
+                    npcEdges.delete(fId);
+                }
+            }
+        }
+        this.messagePresence.delete(floorIndex);
+        this.coveredFloors.delete(floorIndex);
+        this.rebuildDerivedIndexes();
+    }
+
+    switchSwipeBranch(floorIndex, oldSwipeId, newSwipeId) {
+        const oldKey = String(oldSwipeId ?? 0);
+        const newKey = String(newSwipeId ?? 0);
+
+        const snapEvents = [];
+        const snapEventIds = new Set();
+        for (const [evId, ev] of this.events) {
+            if (!ev.backfill && ev.messageId === floorIndex) {
+                snapEventIds.add(evId);
+                snapEvents.push([evId, { ...ev, participants: Array.isArray(ev.participants) ? [...ev.participants] : ev.participants }]);
+            }
+        }
+        const snapFacts = [];
+        const snapFactIds = new Set();
+        for (const [fId, fact] of this.facts) {
+            if (snapEventIds.has(fact.eventId) || (!this.events.get(fact.eventId)?.backfill && fact.messageId === floorIndex)) {
+                snapFactIds.add(fId);
+                snapFacts.push([fId, { ...fact }]);
+            }
+        }
+        const snapEdges = [];
+        for (const [npcId, npcEdges] of this.knowledgeEdges) {
+            for (const [fId, edge] of npcEdges) {
+                if (snapFactIds.has(fId) || edge.learnedAtMsg === floorIndex) {
+                    snapEdges.push([npcId, fId, { ...edge }]);
+                }
+            }
+        }
+        const snapPresence = this.messagePresence.has(floorIndex) ? new Set(this.messagePresence.get(floorIndex)) : null;
+        const snapCovered = this.coveredFloors.has(floorIndex) ? this.coveredFloors.get(floorIndex) : undefined;
+
+        if (!this.swipeBranches.has(floorIndex)) {
+            this.swipeBranches.set(floorIndex, new Map());
+        }
+        this.swipeBranches.get(floorIndex).set(oldKey, {
+            events: snapEvents,
+            facts: snapFacts,
+            edges: snapEdges,
+            presence: snapPresence,
+            covered: snapCovered
+        });
+        while (this.swipeBranches.size > 3) {
+            const oldestFloor = this.swipeBranches.keys().next().value;
+            this.swipeBranches.delete(oldestFloor);
+        }
+
+        this.rollbackFloor(floorIndex);
+
+        const targetSnap = this.swipeBranches.get(floorIndex)?.get(newKey);
+        if (!targetSnap) return false;
+
+        for (const [evId, ev] of targetSnap.events) {
+            this.events.set(evId, { ...ev });
+        }
+        for (const [fId, fact] of targetSnap.facts) {
+            this.facts.set(fId, { ...fact });
+        }
+        for (const [npcId, fId, edge] of targetSnap.edges) {
+            this.ensureNpc(npcId);
+            this.knowledgeEdges.get(npcId).set(fId, { ...edge });
+        }
+        if (targetSnap.presence) {
+            this.messagePresence.set(floorIndex, new Set(targetSnap.presence));
+        }
+        if (targetSnap.covered !== undefined) {
+            this.coveredFloors.set(floorIndex, targetSnap.covered);
+        }
+        this.rebuildDerivedIndexes();
+        return true;
+    }
+
+    shiftFloorsAfterDelete(deletedIndex) {
+        this.rollbackFloor(deletedIndex);
+        this.swipeBranches.delete(deletedIndex);
+
+        for (const ev of this.events.values()) {
+            if (typeof ev.messageId === 'number' && ev.messageId > deletedIndex) {
+                ev.messageId -= 1;
+            }
+            if (Array.isArray(ev.backfill?.refs)) {
+                ev.backfill.refs = ev.backfill.refs
+                    .filter(([idx]) => idx !== deletedIndex)
+                    .map(([idx, stamp]) => [idx > deletedIndex ? idx - 1 : idx, stamp]);
+            }
+        }
+        for (const fact of this.facts.values()) {
+            if (typeof fact.messageId === 'number' && fact.messageId > deletedIndex) {
+                fact.messageId -= 1;
+            }
+        }
+        for (const npcEdges of this.knowledgeEdges.values()) {
+            for (const edge of npcEdges.values()) {
+                if (typeof edge.learnedAtMsg === 'number' && edge.learnedAtMsg > deletedIndex) {
+                    edge.learnedAtMsg -= 1;
+                }
+            }
+        }
+
+        const shiftMapKeys = (map) => {
+            const next = new Map();
+            for (const [k, v] of map) {
+                if (k === deletedIndex) continue;
+                next.set(k > deletedIndex ? k - 1 : k, v);
+            }
+            return next;
+        };
+        this.messagePresence = shiftMapKeys(this.messagePresence);
+        this.coveredFloors = shiftMapKeys(this.coveredFloors);
+        this.swipeBranches = shiftMapKeys(this.swipeBranches);
+        this.rebuildDerivedIndexes();
+    }
+
+    truncateFromFloor(minFloor) {
+        const removedEventIds = new Set();
+        for (const [evId, ev] of this.events) {
+            if (ev.backfill && Array.isArray(ev.backfill.refs)) {
+                ev.backfill.refs = ev.backfill.refs.filter(([idx]) => idx < minFloor);
+                if (!ev.backfill.refs.length || ev.messageId >= minFloor) {
+                    removedEventIds.add(evId);
+                    this.events.delete(evId);
+                }
+            } else if (ev.messageId >= minFloor) {
+                removedEventIds.add(evId);
+                this.events.delete(evId);
+            }
+        }
+        const removedFactIds = new Set();
+        for (const [fId, fact] of this.facts) {
+            if (removedEventIds.has(fact.eventId) || fact.messageId >= minFloor) {
+                removedFactIds.add(fId);
+                this.facts.delete(fId);
+            }
+        }
+        for (const npcEdges of this.knowledgeEdges.values()) {
+            for (const [fId, edge] of npcEdges) {
+                if (removedFactIds.has(fId) || edge.learnedAtMsg >= minFloor) {
+                    npcEdges.delete(fId);
+                }
+            }
+        }
+        for (const k of [...this.messagePresence.keys()]) {
+            if (k >= minFloor) this.messagePresence.delete(k);
+        }
+        for (const k of [...this.coveredFloors.keys()]) {
+            if (k >= minFloor) this.coveredFloors.delete(k);
+        }
+        for (const k of [...this.swipeBranches.keys()]) {
+            if (k >= minFloor) this.swipeBranches.delete(k);
+        }
+        this.rebuildDerivedIndexes();
+    }
+
+    removeFact(factId) {
+        const fact = this.resolveFactRef(factId);
+        if (!fact) return false;
+        this.facts.delete(fact.id);
+        for (const npcEdges of this.knowledgeEdges.values()) {
+            npcEdges.delete(fact.id);
+        }
+        this.rebuildDerivedIndexes();
+        return true;
+    }
+
+    revokeKnowledge(npcId, factId) {
+        const resolvedNpc = this.resolveNpcId(npcId);
+        const fact = this.resolveFactRef(factId);
+        const targetId = fact?.id ?? factId;
+        return this.knowledgeEdges.get(resolvedNpc)?.delete(targetId) ?? false;
+    }
+
     /**
-     * 将检索结果格式化为注入模型的强边界 XML 提示词块
+     * 将检索结果格式化为注入模型的双界认知边界 XML 提示词块
      */
-    buildEpistemicPrompt({ npcId, activeFacts, historicalFacts = [] }) {
+    buildEpistemicPrompt({ npcId, activeFacts = [], historicalFacts = [], maxPromptChars = 3200 }) {
+        const resolvedNpc = this.resolveNpcId(npcId);
         const formatSource = (f) => {
             if (f.sourceType === 'ACTOR') return '亲身经历';
             if (f.sourceType === 'WITNESS') return '亲眼目击';
@@ -423,50 +1299,217 @@ export class LongTermEpistemicGraph {
             return `听【${f.sourceNpc || '他人'}】转述(可信度${Math.round((f.confidence ?? 0.8) * 100)}%)`;
         };
 
-        const activeLines = activeFacts.length > 0
-            ? activeFacts.map((f, i) => {
-                const hopTag = f.isHopExpanded ? ' [关联记忆]' : '';
-                return `${i + 1}. [${f.timestamp} | ${formatSource(f)}${hopTag} | id=${f.factId}] ${f.effectiveText}`;
-            }).join('\n')
-            : '（暂无与当前话题相关的已知事实）';
+        const formatLine = (f, i) => {
+            const hopTag = f.isHopExpanded ? ' [关联记忆]' : '';
+            const shortId = f.shortId || this.facts.get(f.factId)?.shortId || f.factId;
+            const conflictNote = f.conflictRumor
+                ? `（注：后续曾听闻来自 ${f.conflictRumor.sourceNpc || '他人'} 的冲突传言：“${f.conflictRumor.distortedContent}”，与本人亲历不符/真伪存疑）`
+                : '';
+            return escapeXmlCloseTags(`${i + 1}. [${f.timestamp} | ${formatSource(f)}${hopTag} | id=${shortId}] ${f.effectiveText}${conflictNote}`);
+        };
 
-        const historyLines = historicalFacts.length > 0
-            ? '\n【该角色已知晓的过往旧状态（已被新事实取代）】：\n' +
-              historicalFacts.map((f, i) => `${i + 1}. [旧记忆@${f.timestamp}] ${f.effectiveText}`).join('\n')
-            : '';
+        const header = [
+            `<epistemic_long_term_memory character="${escapeXmlCloseTags(resolvedNpc)}">`,
+            `【当前发言角色】：${escapeXmlCloseTags(resolvedNpc)}`,
+            `【${escapeXmlCloseTags(resolvedNpc)} 的当前有效认知子图（GraphRAG 检索结果）】：`
+        ].join('\n');
 
-        return [
-            `<epistemic_long_term_memory character="${npcId}">`,
-            `【当前发言角色】：${npcId}`,
-            `【${npcId} 的当前有效认知子图（GraphRAG 检索结果）】：`,
-            activeLines,
-            historyLines,
-            `【角色知情边界铁律】：`,
-            `1. 你只能基于上述【当前有效认知子图】与你在场的对话进行回答、行动与推理。`,
-            `2. 凡是未出现在【当前有效认知子图】中的隐秘事件、物品位置或他人私密对话，${npcId} 一律不知情；被追问时必须表现出真实的茫然、反问或仅凭既有传闻猜测，严禁跨视角全知泄密。`,
-            `3. 在本人得到新证据前，按最后获知的状态行动。`,
+        const footer = [
+            `【双界认知边界铁律】：`,
+            `1. 自身公开设定、常识与日常交谈可自然延续，未进入本轮检索的日常细节不必强演失忆。`,
+            `2. 凡未出现在上述认知子图及本人亲历上下文中的他人私密行动、暗格口令或不在场事件，${escapeXmlCloseTags(resolvedNpc)} 一律不知情；严禁凭世界书或他人视角脑补泄密。`,
+            `3. 在本人得到新证据前，按最后获知的状态行动；仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。`,
             `</epistemic_long_term_memory>`
-        ].filter(Boolean).join('\n');
+        ].join('\n');
+
+        const selectedActive = [];
+        const selectedHist = [];
+        const budget = Math.max(400, maxPromptChars - header.length - footer.length - 40);
+        let used = 0;
+
+        for (let i = 0; i < activeFacts.length; i++) {
+            const line = formatLine(activeFacts[i], i);
+            if (used + line.length + 1 <= budget || selectedActive.length === 0) {
+                selectedActive.push(line);
+                used += line.length + 1;
+            } else {
+                break;
+            }
+        }
+
+        const histTitle = '\n【该角色已知晓的过往旧状态（已被新事实取代）】：';
+        if (historicalFacts.length > 0 && used + histTitle.length < budget) {
+            used += histTitle.length;
+            for (let i = 0; i < historicalFacts.length; i++) {
+                const line = escapeXmlCloseTags(`${i + 1}. [旧记忆@${historicalFacts[i].timestamp}] ${historicalFacts[i].effectiveText}`);
+                if (used + line.length + 1 <= budget) {
+                    selectedHist.push(line);
+                    used += line.length + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        const activeBlock = selectedActive.length ? selectedActive.join('\n') : '（暂无与当前话题相关的已知事实）';
+        const historyBlock = selectedHist.length ? `${histTitle}\n${selectedHist.join('\n')}` : '';
+
+        return [header, activeBlock, historyBlock, footer].filter(Boolean).join('\n');
     }
 
-    serialize() {
+    async buildSceneEpistemicPrompt(sceneNpcs = [], currentMsgId, queryText = '', options = {}) {
+        const { topK = 8, maxPromptChars = 3600 } = options;
+        const npcs = [...new Set(sceneNpcs.map(n => this.resolveNpcId(n)).filter(Boolean))];
+        if (!npcs.length) return '';
+
+        const factHolders = new Map(); // factId -> { holders: Set<npc>, items: Map<npc, item> }
+        for (const npc of npcs) {
+            const res = await this.retrieveContextForNpc({ npcId: npc, queryText, currentMsgId, topK });
+            for (const item of res.activeFacts) {
+                if (!factHolders.has(item.factId)) {
+                    factHolders.set(item.factId, { holders: new Set(), items: new Map() });
+                }
+                const entry = factHolders.get(item.factId);
+                entry.holders.add(npc);
+                entry.items.set(npc, item);
+            }
+        }
+
+        const sharedLines = [];
+        const privateByNpc = new Map();
+        for (const [factId, { holders, items }] of factHolders) {
+            if (holders.size >= 2) {
+                const sample = items.values().next().value;
+                const shortId = sample.shortId || this.facts.get(factId)?.shortId || factId;
+                sharedLines.push(escapeXmlCloseTags(`- [${[...holders].join('、')} 共知 | id=${shortId}] ${sample.effectiveText}`));
+            } else {
+                const onlyNpc = [...holders][0];
+                const item = items.get(onlyNpc);
+                if (!privateByNpc.has(onlyNpc)) privateByNpc.set(onlyNpc, []);
+                const shortId = item.shortId || this.facts.get(factId)?.shortId || factId;
+                privateByNpc.get(onlyNpc).push(escapeXmlCloseTags(`- [id=${shortId}] ${item.effectiveText}`));
+            }
+        }
+
+        if (!sharedLines.length && !privateByNpc.size) return '';
+
+        const header = `<epistemic_long_term_memory scene_npcs="${escapeXmlCloseTags(npcs.join(','))}">`;
+        const footer = [
+            `【多角色群像知情边界】：`,
+            `1. 仅上方标注的共知事实可由同场知情角色自然呼应；<private_memory> 内事实仅限对应角色本人知晓，其余角色严禁借用。`,
+            `2. 仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。`,
+            `</epistemic_long_term_memory>`
+        ].join('\n');
+
+        const bodyParts = [];
+        let budget = Math.max(400, maxPromptChars - header.length - footer.length - 40);
+
+        if (sharedLines.length) {
+            const block = ['【同场角色共有事实】：', ...sharedLines].join('\n');
+            if (block.length <= budget) {
+                bodyParts.push(block);
+                budget -= block.length + 1;
+            } else {
+                const kept = ['【同场角色共有事实】：'];
+                for (const l of sharedLines) {
+                    if (kept.join('\n').length + l.length + 1 <= budget) kept.push(l);
+                }
+                const s = kept.join('\n');
+                bodyParts.push(s);
+                budget -= s.length + 1;
+            }
+        }
+
+        for (const [npc, lines] of privateByNpc) {
+            const tagOpen = `<private_memory of="${escapeXmlCloseTags(npc)}">`;
+            const tagClose = `</private_memory>`;
+            const inner = [];
+            let used = tagOpen.length + tagClose.length + 2;
+            for (const l of lines) {
+                if (used + l.length + 1 <= budget) {
+                    inner.push(l);
+                    used += l.length + 1;
+                }
+            }
+            if (inner.length) {
+                const block = `${tagOpen}\n${inner.join('\n')}\n${tagClose}`;
+                bodyParts.push(block);
+                budget -= block.length + 1;
+            }
+        }
+
+        return [header, ...bodyParts, footer].filter(Boolean).join('\n');
+    }
+
+    getLegacyUnboundVectors(expectedDim) {
+        const list = [];
+        for (const fact of this.facts.values()) {
+            if (fact.embedding && !fact.embeddingSpace && fact.content?.trim().length >= 8) {
+                if (!expectedDim || fact.embedding.length === expectedDim) {
+                    list.push({
+                        id: fact.id,
+                        content: fact.content,
+                        embedding: fact.embedding,
+                        embeddingSpace: fact.embeddingSpace
+                    });
+                }
+            }
+        }
+        return list;
+    }
+
+    bindLegacyEmbeddingSpace(spaceId, expectedDim) {
+        if (!spaceId) return 0;
+        let bound = 0;
+        for (const fact of this.facts.values()) {
+            if (fact.embedding && !fact.embeddingSpace && (!expectedDim || fact.embedding.length === expectedDim)) {
+                fact.embeddingSpace = spaceId;
+                bound++;
+            }
+        }
+        return bound;
+    }
+
+    serialize({ binaryEmbeddings = false } = {}) {
+        const exportVec = vec => (!vec ? null : (binaryEmbeddings ? vec : Array.from(vec)));
+        const serializeEdge = e => ({
+            ...e,
+            ...(e.distortedEmbedding && { distortedEmbedding: exportVec(e.distortedEmbedding) })
+        });
         return {
+            factSeq: this.factSeq,
             npcs: Array.from(this.npcs.entries()),
             entities: Array.from(this.entities.entries()).map(([k, set]) => [k, Array.from(set)]),
             events: Array.from(this.events.entries()),
-            facts: Array.from(this.facts.entries()).map(([k, v]) => [
-                k,
-                { ...v, embedding: v.embedding ? Array.from(v.embedding) : null }
-            ]),
+            facts: Array.from(this.facts.entries()).map(([k, v]) => {
+                const { _termsCache, ...rest } = v;
+                return [k, { ...rest, embedding: exportVec(v.embedding) }];
+            }),
             knowledgeEdges: Array.from(this.knowledgeEdges.entries()).map(([npcId, edgeMap]) => [
                 npcId,
-                Array.from(edgeMap.entries())
+                Array.from(edgeMap.entries()).map(([fid, e]) => {
+                    const { _termsCache, ...rest } = e;
+                    return [fid, serializeEdge(rest)];
+                })
             ]),
             messagePresence: Array.from(this.messagePresence.entries()).map(([msgId, set]) => [
                 msgId,
                 Array.from(set)
             ]),
-            coveredFloors: Array.from(this.coveredFloors.entries())
+            coveredFloors: Array.from(this.coveredFloors.entries()),
+            swipeBranches: Array.from(this.swipeBranches.entries()).map(([floor, branchMap]) => [
+                floor,
+                Array.from(branchMap.entries()).map(([swipeId, snap]) => [
+                    swipeId,
+                    {
+                        events: snap.events,
+                        facts: snap.facts.map(([fid, f]) => [fid, { ...f, embedding: exportVec(f.embedding) }]),
+                        edges: snap.edges.map(([nid, fid, e]) => [nid, fid, serializeEdge(e)]),
+                        presence: snap.presence ? Array.from(snap.presence) : null,
+                        covered: snap.covered
+                    }
+                ])
+            ])
         };
     }
 
@@ -475,18 +1518,60 @@ export class LongTermEpistemicGraph {
         this.npcs = new Map(data.npcs || []);
         this.entities = new Map((data.entities || []).map(([k, arr]) => [k, new Set(arr)]));
         this.events = new Map(data.events || []);
-        this.facts = new Map((data.facts || []).map(([k, v]) => [
-            k,
-            { ...v, embedding: v.embedding ? new Float32Array(v.embedding) : null }
-        ]));
+        let maxSeq = Number.isFinite(data.factSeq) ? data.factSeq : 0;
+        this.facts = new Map((data.facts || []).map(([k, v]) => {
+            const shortId = v.shortId || (/^f\d+$/.test(v.id) ? v.id : null);
+            if (shortId) {
+                const m = /^f(\d+)$/.exec(shortId);
+                if (m) maxSeq = Math.max(maxSeq, Number(m[1]));
+            }
+            return [
+                k,
+                {
+                    ...v,
+                    ...(shortId && { shortId }),
+                    embedding: v.embedding ? new Float32Array(v.embedding) : null
+                }
+            ];
+        }));
+        this.factSeq = maxSeq;
         this.knowledgeEdges = new Map((data.knowledgeEdges || []).map(([npcId, arr]) => [
             npcId,
-            new Map(arr)
+            new Map(arr.map(([fid, e]) => [
+                fid,
+                {
+                    ...e,
+                    ...(e.distortedEmbedding && { distortedEmbedding: new Float32Array(e.distortedEmbedding) })
+                }
+            ]))
         ]));
         this.messagePresence = new Map((data.messagePresence || []).map(([msgId, arr]) => [
             Number(msgId),
             new Set(arr)
         ]));
         this.coveredFloors = new Map(data.coveredFloors || []);
+        this.swipeBranches = new Map((data.swipeBranches || []).map(([floor, branches]) => [
+            Number(floor),
+            new Map((branches || []).map(([swipeId, snap]) => [
+                String(swipeId),
+                {
+                    events: snap.events || [],
+                    facts: (snap.facts || []).map(([fid, f]) => [
+                        fid,
+                        { ...f, embedding: f.embedding ? new Float32Array(f.embedding) : null }
+                    ]),
+                    edges: (snap.edges || []).map(([nid, fid, e]) => [
+                        nid,
+                        fid,
+                        {
+                            ...e,
+                            ...(e.distortedEmbedding && { distortedEmbedding: new Float32Array(e.distortedEmbedding) })
+                        }
+                    ]),
+                    presence: snap.presence ? new Set(snap.presence) : null,
+                    covered: snap.covered
+                }
+            ]))
+        ]));
     }
 }
