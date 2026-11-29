@@ -30,6 +30,7 @@ const sandbox = {
     ...backfill,
     mountMemoryWand: () => true,
     refreshMemoryPanel: () => {},
+    openMemoryCenter: () => true,
     console,
     URL,
     Map,

@@ -56,12 +56,14 @@ function jquery(arg) {
 }
 
 let probeMode = 'mismatch';
+let saveSettingsCalls = 0;
 let capturedWandActions;
 const sandbox = {
     ...backfill,
     ...providerApi,
     mountMemoryWand: (actions) => { capturedWandActions = actions; return true; },
     refreshMemoryPanel: () => {},
+    openMemoryCenter: () => true,
     console,
     URL,
     Map,
@@ -97,6 +99,7 @@ const sandbox = {
     setExtensionPrompt: (key, value) => prompts.set(key, value),
     getRequestHeaders: () => ({}),
     saveSettings: async () => {
+        saveSettingsCalls += 1;
         const fn = handlers.get('settings_updated');
         if (fn) await fn();
     },
@@ -269,5 +272,13 @@ const matchedRes = await wandActions.bindLegacyVectors({ force: false });
 assert.equal(matchedRes.ok, true, 'P2-3: matched must return ok=true');
 assert.equal(matchedRes.noticeKind, 'ok', 'P2-3: matched must use ok noticeKind');
 assert.match(matchedRes.message, /已认领/, 'P2-3: matched must include clear Chinese message');
+
+const callsBeforeSaveConfig = saveSettingsCalls;
+const savedCfg = await capturedWandActions.saveConfig({ topK: 9, recentWindowSize: 20 });
+assert.equal(settings['st-epistemic-graph-rag'].topK, 9, 'saveConfig must persist topK immediately');
+assert.equal(settings['st-epistemic-graph-rag'].recentWindowSize, 20, 'saveConfig must persist recentWindowSize immediately');
+assert.equal(savedCfg.topK, 9, 'saveConfig return value must reflect updated topK');
+assert.equal(savedCfg.recentWindowSize, 20, 'saveConfig return value must reflect updated recentWindowSize');
+assert.equal(saveSettingsCalls, callsBeforeSaveConfig + 1, 'saveConfig must invoke saveSettings immediately');
 
 console.log('[PASS] verify_entry_lifecycle: P0-1, P1-2, P1-3, P2-1, P2-3, P2-4 全部通过');
