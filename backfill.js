@@ -199,12 +199,12 @@ function splitSource(s, book) {
     return units;
 }
 
-export function nextBatch(sources, graph) {
+export function nextBatch(sources, graph, maxCount = 2, maxChars = 3600) {
     const batch = [];
     let chars = 0;
     for (const s of sources) {
         if (graph.events.get(s.key)?.backfill?.stamp === s.stamp) continue;
-        if (batch.length && (batch.length >= 5 || chars + s.text.length > 9000)) break;
+        if (batch.length && (batch.length >= maxCount || chars + s.text.length > maxChars)) break;
         batch.push(s);
         chars += s.text.length;
     }
@@ -225,7 +225,7 @@ function normalizeQuoteText(str) {
     return String(str || '')
         .replace(/[“”「」『』]/g, '"')
         .replace(/[‘’]/g, "'")
-        .replace(/，/g, ',')
+        .replace(/[，、]/g, ',')
         .replace(/。/g, '.')
         .replace(/：/g, ':')
         .replace(/；/g, ';')
@@ -233,6 +233,8 @@ function normalizeQuoteText(str) {
         .replace(/？/g, '?')
         .replace(/（/g, '(')
         .replace(/）/g, ')')
+        .replace(/[—–]/g, '-')
+        .replace(/…/g, '...')
         .replace(/\s+/g, ' ')
         .trim();
 }
@@ -256,13 +258,49 @@ function quoteMatches(haystack, needle) {
     return grams.size > 0 && (hits / grams.size) >= 0.70;
 }
 
+function parseItemSourceIndex(item) {
+    const rawIdx = item?.source ?? item?.sourceIndex;
+    if (typeof rawIdx === 'number' && Number.isInteger(rawIdx)) return rawIdx;
+    if (typeof rawIdx === 'string' && /^\s*\d+\s*$/.test(rawIdx)) return Number(rawIdx.trim());
+    return null;
+}
+
 export function decodeBatch(raw, batch, { hasKnownFact } = {}) {
-    const json = extractJsonPayload(raw);
-    if (!Array.isArray(json.items) || json.items.length !== batch.length) throw Error('补记忆结果缺少来源，当前批未保存');
+    let json = extractJsonPayload(raw);
+    if (!Array.isArray(json?.items) && batch.length === 1 && json && typeof json === 'object' &&
+        (Array.isArray(json.facts) || Array.isArray(json.grants) || Array.isArray(json.participants))) {
+        json = { items: [json] };
+    }
+    if (!Array.isArray(json?.items) || json.items.length === 0) throw Error('补记忆结果缺少来源，当前批未保存');
+
+    const indexedItems = new Map();
+    let hasExplicitIndex = false;
+    for (const item of json.items) {
+        const idx = parseItemSourceIndex(item);
+        if (idx !== null) {
+            hasExplicitIndex = true;
+            if (idx >= 0 && idx < batch.length && !indexedItems.has(idx)) {
+                indexedItems.set(idx, item);
+            }
+        }
+    }
+
+    const targets = [];
+    if (hasExplicitIndex) {
+        for (let i = 0; i < batch.length; i++) {
+            if (indexedItems.has(i)) targets.push([batch[i], i, indexedItems.get(i)]);
+        }
+        if (targets.length === 0) throw Error('补记忆结果缺少来源，当前批未保存');
+    } else {
+        if (json.items.length !== batch.length) throw Error('补记忆结果缺少来源，当前批未保存');
+        for (let i = 0; i < batch.length; i++) {
+            targets.push([batch[i], i, json.items[i]]);
+        }
+    }
+
     let totalAttemptedFacts = 0;
     let totalValidFacts = 0;
-    const decoded = batch.map((s, i) => {
-        const item = json.items.find(x => x?.source === i);
+    const decoded = targets.map(([s, i, item]) => {
         if (!Array.isArray(item?.facts) || !Array.isArray(item.grants) || !Array.isArray(item.participants)) throw Error('来源格式错误，当前批未保存');
         const ids = new Map();
         const facts = [];

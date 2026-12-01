@@ -735,7 +735,8 @@ async function handleClick(event) {
             setNotice('✓ 已清空本聊记忆', 'ok');
         }
     } catch (error) {
-        setNotice(error?.message || String(error), 'error', 0);
+        const msg = error?.message || String(error);
+        setNotice(action === 'start' ? `记忆提取失败：${msg}` : msg, 'error', 0);
     }
     refreshMemoryPanel();
 }

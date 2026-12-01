@@ -128,6 +128,7 @@ function setMemoryProgress(text) {
 function stopMemoryJob() {
     if (!backfillJob) return;
     backfillJob.stop = true;
+    try { backfillJob.controller?.abort(); } catch { /* ignore */ }
     setMemoryProgress('正在停止；当前操作返回后即可继续');
 }
 
@@ -530,26 +531,32 @@ async function startBackfill(mode = 'gap') {
     s.backfillMode = onlyBook ? 'book' : 'gap';
     jQuery('#eg_backfill_mode').val(s.backfillMode);
     persistSettings();
-    const job = backfillJob = { stop: false, chatId };
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const job = backfillJob = { stop: false, chatId, controller };
     setMemoryProgress('正在核对当前聊天的来源');
     const setProgress = text => {
         if (backfillJob === job && getContext()?.chatId === chatId) setMemoryProgress(text);
     };
     const active = () => !job.stop && backfillJob === job && activeGraphChatId === chatId && getContext()?.chatId === chatId;
+    const abortErr = () => Object.assign(new Error('已停止生成'), { name: 'AbortError' });
     async function readSources() {
         const live = getContext();
+        if (job.stop) throw abortErr();
         if (!active() || summaryBook(live) !== bookName) throw Error('聊天或总结书已切换');
         const book = bookName ? await live.loadWorldInfo(bookName) : null;
+        if (job.stop) throw abortErr();
         if (bookName && !book) throw Error('无法读取当前聊天的总结书');
         if (!active() || summaryBook(getContext()) !== bookName) throw Error('聊天或总结书已切换');
         const tailReserve = onlyBook ? 0 : (Number(getSettings().recentWindowSize) || 16);
         return planSources(getContext(), bookName, book, onlyBook, { tailReserve });
     }
     let completed = 0;
+    let lastHeadKey = '';
+    let stagnantHeadCount = 0;
     try {
         while (active()) {
             const sources = await readSources();
-            const batch = nextBatch(sources, graph);
+            const batch = nextBatch(sources, graph, 2, 3600);
             const keys = new Set(sources.map(s => s.key));
             const obsolete = [...graph.events.values()].filter(e => e.backfill && !keys.has(e.id) && (!onlyBook || e.backfill.book)).map(e => e.id);
             if (!batch.length && !obsolete.length) {
@@ -561,9 +568,15 @@ async function startBackfill(mode = 'gap') {
             }
             let decoded = [];
             if (batch.length) {
-                setProgress('生成中：已保存 ' + completed + ' 个来源；本批 ' + batch.length + ' 个');
+                const savedCount = sources.filter(s => graph.events.get(s.key)?.backfill?.stamp === s.stamp).length;
+                setProgress('提取中：已保存 ' + savedCount + '/' + sources.length + ' 个来源；正在处理本批 ' + batch.length + ' 个…');
                 const prompt = batch.map((s, i) => 'SOURCE ' + i + '\n' + s.text).join('\n\n');
-                const raw = await generateSummary(getSettings().summaryApi, { systemPrompt: extractionRules, prompt, responseLength: 4096 }, ctx);
+                const raw = await generateSummary(getSettings().summaryApi, {
+                    systemPrompt: extractionRules,
+                    prompt,
+                    signal: controller?.signal,
+                    timeoutMs: 300000
+                }, ctx);
                 if (!active()) break;
                 decoded = decodeBatch(raw, batch, {
                     hasKnownFact: (npc, id) => {
@@ -572,12 +585,23 @@ async function startBackfill(mode = 'gap') {
                         return Boolean(fact && graph.knowledgeEdges.get(resolvedNpc)?.has(fact.id));
                     }
                 });
+                const decodedKeys = new Set(decoded.map(item => item.event.id));
+                if (!decodedKeys.has(batch[0].key)) {
+                    stagnantHeadCount = lastHeadKey === batch[0].key ? stagnantHeadCount + 1 : 1;
+                    lastHeadKey = batch[0].key;
+                    if (stagnantHeadCount >= 2) {
+                        throw Error('同一来源连续 2 次未能解码任何有效记忆，已停止以避免死循环');
+                    }
+                } else {
+                    lastHeadKey = '';
+                    stagnantHeadCount = 0;
+                }
             }
             await enqueueGraphWrite(chatId, async () => {
                 if (!active()) return;
                 const staged = new LongTermEpistemicGraph(embedder);
                 staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
-                const replace = new Set([...obsolete, ...batch.map(s => s.key)]);
+                const replace = new Set([...obsolete, ...decoded.map(item => item.event.id)]);
                 for (const [id, fact] of staged.facts) {
                     if (!replace.has(fact.eventId)) continue;
                     staged.facts.delete(id);
@@ -595,19 +619,32 @@ async function startBackfill(mode = 'gap') {
                 if (!active()) return;
                 const verified = await readSources();
                 const stamps = new Map(verified.map(s => [s.key, s.stamp]));
-                if (batch.some(s => stamps.get(s.key) !== s.stamp) || obsolete.some(id => stamps.has(id))) throw Error('来源已变化，请重新回填');
+                if (decoded.some(item => stamps.get(item.event.id) !== item.event.backfill.stamp) || obsolete.some(id => stamps.has(id))) throw Error('来源已变化，请重新回填');
                 updateCoverage(staged, verified);
                 const data = staged.serialize({ binaryEmbeddings: true });
                 await persistSerializedData(chatId, data);
                 if (getContext()?.chatId === chatId && activeGraphChatId === chatId) graph.deserialize(data);
-                completed += batch.length;
+                completed += decoded.length;
                 if (mounted) updateStatus();
             });
         }
-        setProgress(job.stop ? '已停止；已保存 ' + completed + ' 个来源，可恢复' : '回填完成；处理 ' + completed + ' 个来源');
+        if (job.stop) {
+            setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');
+            toast('已停止提取；已保存 ' + completed + ' 个来源，可恢复', 'info');
+        } else {
+            setProgress('回填完成；处理 ' + completed + ' 个来源');
+        }
     } catch (e) {
-        setProgress('回填暂停：' + e.message);
+        if (job.stop && e?.name === 'AbortError') {
+            setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');
+            toast('已停止提取；已保存 ' + completed + ' 个来源，可恢复', 'info');
+            return;
+        }
+        const msg = e?.message || String(e);
+        setProgress('回填暂停：' + msg);
+        toast('记忆提取失败：' + msg, 'error');
         console.error(MODULE, '长聊天回填失败:', e);
+        throw e;
     } finally {
         if (backfillJob === job) backfillJob = null;
         refreshMemoryPanel();
@@ -1209,7 +1246,7 @@ function bindPanel() {
 
     $('#eg_stats').on('click', () => updateStatus());
     $('#eg_backfill_mode').val(s.backfillMode);
-    $('#eg_backfill_start').on('click', () => startBackfill(String($('#eg_backfill_mode').val() || 'gap')));
+    $('#eg_backfill_start').on('click', () => { Promise.resolve(startBackfill(String($('#eg_backfill_mode').val() || 'gap'))).catch(() => {}); });
     $('#eg_backfill_stop').on('click', stopMemoryJob);
     $('#eg_clearlog').on('click', () => $('#eg_output').text(''));
 
@@ -1389,6 +1426,7 @@ jQuery(async () => {
                 generationEpoch++;
                 if (backfillJob) {
                     backfillJob.stop = true;
+                    try { backfillJob.controller?.abort(); } catch { /* ignore */ }
                     backfillJob = null;
                 }
                 activeGraphChatId = '';
