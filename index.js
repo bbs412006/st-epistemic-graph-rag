@@ -26,6 +26,7 @@ import {
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter } from './memory_panel.js';
 import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
+import { ensureDisplayHideRegex } from './display_regex.js';
 
 const MODULE = '[EpistemicGraphRAG]';
 const EXTENSION_NAME = 'st-epistemic-graph-rag';
@@ -1414,6 +1415,7 @@ function tryMount(times = 0) {
 jQuery(async () => {
     try {
         console.log(MODULE, 'jQuery ready，开始初始化');
+        try { ensureDisplayHideRegex(getContext()); } catch (err) { log('自动注册显示正则失败:', err); }
         await syncCurrentChatGraph();
         tryMount();
 
