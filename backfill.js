@@ -1,4 +1,5 @@
 // TRANS-AM uses this fingerprint to bind an archive entry to the selected chat swipe.
+import { GHOST_HIDE_META_KEY } from './ghost_hide.js';
 const META = 'ta_big_summary_v1';
 function hash(text, value = 2166136261) {
     for (let i = 0; i < text.length; i++) value = Math.imul(value ^ text.charCodeAt(i), 16777619);
@@ -175,7 +176,7 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
         const chatLen = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
         const maxGapIndex = tailReserve > 0 ? Math.max(0, chatLen - tailReserve) : chatLen;
         ctx.chat.forEach((m, i) => {
-            if (i >= maxGapIndex || archived.has(i) || m.is_system) return;
+            if (i >= maxGapIndex || archived.has(i) || (m.is_system && m.extra?.[GHOST_HIDE_META_KEY] !== true)) return;
             const { role, text } = rowData(m);
             const story = role === 'assistant'
                 ? text.replace(/<(ta_graph_delta|graph_op|thinking|think|thought|ta_resolve|(?:ta|tw)_(?:plan|status|hub|record|user_record|choices|npc_inner|noise_pad|source)|UpdateVariable|JSONPatch|VariableUpdate|style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
@@ -385,8 +386,24 @@ export function decodeBatch(raw, batch, { hasKnownFact } = {}) {
 
 export function updateCoverage(graph, sources) {
     const retained = new Set();
+    const realtimeCovered = new Set();
     for (const event of graph.events.values()) {
-        if (event.backfill?.usable) for (const [i] of event.backfill.refs || []) retained.add(i);
+        if (event.backfill?.usable) {
+            for (const [i] of event.backfill.refs || []) retained.add(i);
+        } else if (!event.backfill) {
+            if (Number.isInteger(event.messageId) && event.messageId >= 0) {
+                retained.add(event.messageId);
+                realtimeCovered.add(event.messageId);
+            }
+            if (Array.isArray(event.coveredPairFloors)) {
+                for (const idx of event.coveredPairFloors) {
+                    if (Number.isInteger(idx) && idx >= 0) {
+                        retained.add(idx);
+                        realtimeCovered.add(idx);
+                    }
+                }
+            }
+        }
     }
     for (const i of graph.coveredFloors.keys()) {
         if (!retained.has(i)) graph.coveredFloors.delete(i);
@@ -401,7 +418,7 @@ export function updateCoverage(graph, sources) {
     }
     for (const i of incomplete) covered.delete(i);
     for (const [i,stamp] of covered) graph.coveredFloors.set(i,stamp);
-    for (const i of incomplete) graph.coveredFloors.delete(i);
+    for (const i of incomplete) if (!realtimeCovered.has(i)) graph.coveredFloors.delete(i);
 }
 
 /** TRANS-AM appends this dedicated system message after normal prompt assembly. */

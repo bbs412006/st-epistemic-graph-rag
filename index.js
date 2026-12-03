@@ -27,6 +27,14 @@ import {
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter } from './memory_panel.js';
 import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
+import {
+    GHOST_HIDE_META_KEY,
+    computeSteppedHideTargets,
+    applyGhostHideToFloors,
+    restoreGhostHiddenFloors,
+    countGhostHiddenFloors,
+    findRealtimeCoveredFloors
+} from './ghost_hide.js';
 
 const MODULE = '[EpistemicGraphRAG]';
 const EXTENSION_NAME = 'st-epistemic-graph-rag';
@@ -51,6 +59,7 @@ const defaultSettings = {
     autoSeed: false,
     debugLog: false,
     backfillMode: 'gap',
+    autoHideCoveredFloors: true,
     summaryApi: { mode: 'tavern' },
     vectorApi: { mode: 'disabled' }
 };
@@ -265,6 +274,9 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                 learnedAtMsg: messageId
             }));
 
+            const rawChat = Array.isArray(options.rawChat) ? options.rawChat : null;
+            const coveredPairFloors = rawChat ? findRealtimeCoveredFloors(rawChat, messageId) : [];
+
             const refused = await targetGraph.ingestEvent({
                 event: {
                     id: eventId,
@@ -274,11 +286,18 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                     participants: payload.present || payload.participants || [],
                     summary: payload.summary || '',
                     floorStamp: options.stamp ?? null,
-                    userMsgPresent: payload.userPresent || payload.userMsgPresent || null
+                    userMsgPresent: payload.userPresent || payload.userMsgPresent || null,
+                    ...(coveredPairFloors.length ? { coveredPairFloors } : {})
                 },
                 facts: normalizedFacts,
                 epistemicGrants: normalizedGrants
             });
+            if (rawChat) {
+                for (const idx of coveredPairFloors) {
+                    const m = rawChat[idx];
+                    if (m) targetGraph.coveredFloors.set(idx, floorStamp(m));
+                }
+            }
             updated = true;
             if (refused.length) log('能力或证据不足，跳过授权', refused.map(g => [g.npcId, g.factId]));
             log('建图成功', eventId, '事实=', normalizedFacts.length);
@@ -503,6 +522,18 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         }
     }
 
+    if (s.autoHideCoveredFloors && Array.isArray(rawChat) && context?.chatId === activeGraphChatId) {
+        const targets = computeSteppedHideTargets(rawChat, graph, {
+            recentWindow: s.recentWindowSize,
+            steppedWindow: Boolean(s.steppedWindow),
+            stepSize: 6
+        });
+        const applied = applyGhostHideToFloors(rawChat, targets, { updateDom: setDomMessageGhost });
+        if (applied.length && typeof context.saveChat === 'function') {
+            Promise.resolve(context.saveChat()).catch(err => log('拦截器异步保存小幽灵失败:', err));
+        }
+    }
+
     if (cutoff > 0) {
         for (let i = Math.min(cutoff, chat.length) - 1; i >= 0; i--) {
             if (graph.isCoveredFloor(precomputedFloors[i], chat[i], rawChat)) {
@@ -628,6 +659,7 @@ async function startBackfill(mode = 'gap') {
                 completed += decoded.length;
                 if (mounted) updateStatus();
             });
+            await syncGhostHiddenFloors(getContext());
         }
         if (job.stop) {
             setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');
@@ -845,8 +877,91 @@ Rules:
 7. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs (or shortIds like "f1") of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
 8. If nothing graph-worthy happened, still emit the block with empty arrays.`;
 
+function setDomMessageGhost(floor, hidden) {
+    if (typeof jQuery === 'undefined') return;
+    const $mes = jQuery(`.mes[mesid="${floor}"]`);
+    if ($mes?.length) {
+        $mes.attr('is_system', String(Boolean(hidden)));
+    }
+}
+
+async function syncGhostHiddenFloors(ctx = getContext(), { save = true } = {}) {
+    const s = getSettings();
+    if (!s.enabled || !s.autoHideCoveredFloors) return [];
+    if (!ctx?.chatId || ctx.chatId !== activeGraphChatId || !Array.isArray(ctx.chat)) return [];
+    const targets = computeSteppedHideTargets(ctx.chat, graph, {
+        recentWindow: s.recentWindowSize,
+        steppedWindow: Boolean(s.steppedWindow),
+        stepSize: 6
+    });
+    const applied = applyGhostHideToFloors(ctx.chat, targets, { updateDom: setDomMessageGhost });
+    if (applied.length) {
+        if (save && typeof ctx.saveChat === 'function') {
+            try { await ctx.saveChat(); } catch (err) { log('保存小幽灵隐藏状态失败:', err); }
+        }
+        if (mounted && currentChatId() === ctx.chatId) updateStatus();
+    }
+    return applied;
+}
+
+async function restoreUncoveredGhostFloors(ctx, candidateFloors = null) {
+    if (!Array.isArray(ctx?.chat)) return [];
+    const toRestore = [];
+    if (Array.isArray(candidateFloors)) {
+        for (const idx of candidateFloors) {
+            const msg = ctx.chat[idx];
+            if (msg?.extra?.[GHOST_HIDE_META_KEY] === true && !graph.isCoveredFloor(idx, msg, ctx.chat)) {
+                toRestore.push(idx);
+            }
+        }
+    } else {
+        for (let i = 0; i < ctx.chat.length; i++) {
+            const msg = ctx.chat[i];
+            if (msg?.extra?.[GHOST_HIDE_META_KEY] === true && !graph.isCoveredFloor(i, msg, ctx.chat)) {
+                toRestore.push(i);
+            }
+        }
+    }
+    if (!toRestore.length) return [];
+    const restored = restoreGhostHiddenFloors(ctx.chat, { floorIndices: toRestore, updateDom: setDomMessageGhost });
+    if (restored.length && typeof ctx.saveChat === 'function') {
+        try { await ctx.saveChat(); } catch (err) { log('保存恢复小幽灵状态失败:', err); }
+    }
+    return restored;
+}
+
+async function restorePluginHiddenFloors() {
+    const ctx = getContext();
+    if (!ctx?.chatId || !Array.isArray(ctx.chat)) {
+        return { restoredCount: 0, restored: [], autoHideCoveredFloors: Boolean(getSettings().autoHideCoveredFloors), message: '请先打开聊天' };
+    }
+    const restored = restoreGhostHiddenFloors(ctx.chat, { updateDom: setDomMessageGhost });
+    const s = getSettings();
+    s.autoHideCoveredFloors = false;
+    if (typeof saveSettings === 'function') {
+        try { await saveSettings(); } catch { persistSettings(); }
+    } else {
+        persistSettings();
+    }
+    if (restored.length && typeof ctx.saveChat === 'function') {
+        try { await ctx.saveChat(); } catch (err) { log('保存恢复楼层失败:', err); }
+    }
+    if (typeof jQuery !== 'undefined' && jQuery('#eg_auto_hide')?.length) {
+        jQuery('#eg_auto_hide').prop('checked', false);
+    }
+    if (mounted && currentChatId() === ctx.chatId) updateStatus();
+    else refreshMemoryPanel();
+    const message = restored.length
+        ? `已恢复 ${restored.length} 楼为可见，并已暂停自动隐藏（随时可在设置中重新开启）`
+        : '当前没有由本插件隐藏的楼层，已暂停自动隐藏（随时可在设置中重新开启）';
+    toast(message, 'info');
+    return { restoredCount: restored.length, restored, autoHideCoveredFloors: false, message };
+}
+
 /* ---------------------------- 面板 -------------------------------- */
 function buildInspectorState() {
+    const rawChat = getContext()?.chat;
+    const { pluginHidden, totalHidden } = countGhostHiddenFloors(rawChat);
     return {
         chatId: currentChatId(),
         activeSpeaker: resolveActiveNpc(),
@@ -859,6 +974,10 @@ function buildInspectorState() {
         factCount: graph.facts.size,
         eventCount: graph.events.size,
         legacyVectorCount: graph.getLegacyUnboundVectors().length,
+        coveredFloorCount: graph.coveredFloors.size,
+        pluginHiddenCount: pluginHidden,
+        totalHiddenCount: totalHidden,
+        autoHideCoveredFloors: Boolean(getSettings().autoHideCoveredFloors),
         probeStatus: lastProbeStatus
     };
 }
@@ -883,13 +1002,16 @@ const wandActions = {
             summaryKey: s.summaryApi?.mode || 'tavern',
             vectorKey: s.vectorApi?.mode || 'disabled',
             inspector: hasChat ? buildInspectorState() : {
-                chatId: '', activeSpeaker: '', npcs: [], factCount: 0, eventCount: 0, legacyVectorCount: 0, probeStatus: lastProbeStatus
+                chatId: '', activeSpeaker: '', npcs: [], factCount: 0, eventCount: 0, legacyVectorCount: 0,
+                coveredFloorCount: 0, pluginHiddenCount: 0, totalHiddenCount: 0,
+                autoHideCoveredFloors: Boolean(s.autoHideCoveredFloors), probeStatus: lastProbeStatus
             }
         };
     },
     async saveConfig(patch = {}) {
         const s = getSettings();
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger'];
+        const wasAutoHide = Boolean(s.autoHideCoveredFloors);
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'autoHideCoveredFloors'];
         for (const key of allowed) {
             if (patch[key] !== undefined) s[key] = patch[key];
         }
@@ -905,11 +1027,15 @@ const wandActions = {
         if (typeof jQuery !== 'undefined' && jQuery('#eg_panel_root')?.length) {
             jQuery('#eg_enabled').prop('checked', Boolean(s.enabled));
             jQuery('#eg_mask').prop('checked', Boolean(s.maskAbsentHistory));
+            jQuery('#eg_auto_hide').prop('checked', Boolean(s.autoHideCoveredFloors));
             jQuery('#eg_debug').prop('checked', Boolean(s.debugLog));
             jQuery('#eg_speaker_mode').val(s.speakerMode);
             jQuery('#eg_speaker').val(s.activeSpeaker).prop('hidden', s.speakerMode !== 'manual');
             jQuery('#eg_window').val(s.recentWindowSize);
             jQuery('#eg_topk').val(s.topK);
+        }
+        if (!wasAutoHide && s.autoHideCoveredFloors) {
+            await syncGhostHiddenFloors(getContext());
         }
         updateStatus();
         return { ...s };
@@ -1074,10 +1200,18 @@ const wandActions = {
         await enqueueGraphWrite(chatId, async () => {
             graph.deserialize({});
             await persistCurrentGraph(chatId);
+            const ctx = getContext();
+            if (Array.isArray(ctx?.chat)) {
+                const restored = restoreGhostHiddenFloors(ctx.chat, { updateDom: setDomMessageGhost });
+                if (restored.length && typeof ctx.saveChat === 'function') {
+                    try { await ctx.saveChat(); } catch (err) { log('清空图谱后保存恢复楼层失败:', err); }
+                }
+            }
         });
         updateStatus();
         return true;
     },
+    unhidePluginFloors: restorePluginHiddenFloors,
     async saveApis({ summary, vector }) {
         if (backfillJob) throw Error('请在当前记忆任务结束后保存连接');
         const summaryApi = normalizeProviderConfig('summary', summary);
@@ -1160,6 +1294,10 @@ function panelHtml() {
             <span>遮蔽当前角色不在场的历史楼层</span>
           </label>
           <label class="checkbox_label">
+            <input id="eg_auto_hide" type="checkbox" ${s.autoHideCoveredFloors ? 'checked' : ''} />
+            <span>自动隐藏已入库旧楼（显示小幽灵）</span>
+          </label>
+          <label class="checkbox_label">
             <input id="eg_debug" type="checkbox" ${s.debugLog ? 'checked' : ''} />
             <span>控制台输出注入内容（调试）</span>
           </label>
@@ -1178,6 +1316,7 @@ function panelHtml() {
           <div class="eg-actions">
             <button id="eg_preview" class="menu_button" type="button">预览本次注入</button>
             <button id="eg_abilities" class="menu_button" type="button">编辑当前角色能力</button>
+            <button id="eg_unhide_floors" class="menu_button" type="button">恢复插件隐藏的楼层</button>
             <button id="eg_stats" class="menu_button" type="button">刷新状态</button>
             <button id="eg_rules" class="menu_button" type="button">复制建图规则</button>
             <button id="eg_clearlog" class="menu_button" type="button">清空输出</button>
@@ -1220,6 +1359,14 @@ function bindPanel() {
 
     $('#eg_enabled').on('change', function () { s.enabled = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
     $('#eg_mask').on('change', function () { s.maskAbsentHistory = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
+    $('#eg_auto_hide').on('change', async function () {
+        s.autoHideCoveredFloors = Boolean($(this).prop('checked'));
+        persistSettings();
+        if (s.autoHideCoveredFloors) {
+            await syncGhostHiddenFloors(getContext());
+        }
+        updateStatus();
+    });
     $('#eg_debug').on('change', function () { s.debugLog = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
     $('#eg_speaker_mode').val(s.speakerMode).on('change', function () {
         const mode = String($(this).val());
@@ -1244,6 +1391,7 @@ function bindPanel() {
     };
     $('#eg_open_center').on('click', () => launchCenter('memories'));
     $('#eg_abilities').on('click', () => launchCenter('memories'));
+    $('#eg_unhide_floors').on('click', () => { Promise.resolve(restorePluginHiddenFloors()).catch(() => {}); });
 
     $('#eg_stats').on('click', () => updateStatus());
     $('#eg_backfill_mode').val(s.backfillMode);
@@ -1301,16 +1449,13 @@ function bindPanel() {
     });
 
     $('#eg_clear').on('click', async () => {
-        if (backfillJob) { toast('回填期间不能清空图谱', 'warning'); return; }
-        const chatId = currentChatId();
-        if (!chatId || chatId !== activeGraphChatId) { toast('请先打开聊天', 'warning'); return; }
-        await enqueueGraphWrite(chatId, async () => {
-            graph.deserialize({});
-            await persistCurrentGraph(chatId);
-        });
-        updateStatus();
-        $('#eg_output').text('当前聊天的图谱已清空。');
-        toast('图谱已清空');
+        try {
+            await wandActions.clearGraph();
+            $('#eg_output').text('当前聊天的图谱已清空。');
+            toast('图谱已清空');
+        } catch (err) {
+            toast(err?.message || '清空图谱失败', 'warning');
+        }
     });
 
     $('#eg_preview').on('click', async () => {
@@ -1373,15 +1518,16 @@ function updateStatus(extra) {
     const npc = resolveActiveNpc();
     const resolvedNpc = npc ? graph.resolveNpcId(npc) : '';
     const edges = Array.from(graph.knowledgeEdges.values()).reduce((a, m) => a + m.size, 0);
+    const { pluginHidden } = countGhostHiddenFloors(ctx?.chat);
     const hasChat = Boolean(ctx?.chatId);
     const pillText = hasChat
-        ? `${graph.npcs.size} 位角色 · ${graph.facts.size} 条记忆`
+        ? `${graph.npcs.size} 位角色 · ${graph.facts.size} 条记忆 · 已覆盖 ${graph.coveredFloors.size} 楼 · 小幽灵隐藏 ${pluginHidden} 楼`
         : '未打开聊天';
     const detailLines = [
         `聊天：${ctx?.chatId || '（未打开）'}`,
         `发言：${npc || '（群像/未识别）'}`,
         `已登记专长：${graph.npcs.get(resolvedNpc)?.abilities?.join('、') || '暂无'}`,
-        `NPC ${graph.npcs.size}　事件 ${graph.events.size}　事实 ${graph.facts.size}　认知边 ${edges}`
+        `NPC ${graph.npcs.size}　事件 ${graph.events.size}　事实 ${graph.facts.size}　认知边 ${edges}　已覆盖 ${graph.coveredFloors.size} 楼　小幽灵隐藏 ${pluginHidden} 楼`
     ];
     if (extra) detailLines.push(extra);
     $('#eg_status')
@@ -1451,8 +1597,11 @@ jQuery(async () => {
                 if (!messageText || !chatId || activeGraphChatId !== chatId) return;
                 initFloorSwipeMap(ctx.chat);
                 await enqueueGraphWrite(chatId, async () => {
-                    const changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, { stamp: floorStamp(msg) });
-                    if (changed) await persistCurrentGraph(chatId);
+                    const changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat });
+                    if (changed) {
+                        await persistCurrentGraph(chatId);
+                        await syncGhostHiddenFloors(getContext());
+                    }
                     if (mounted && currentChatId() === chatId) updateStatus();
                 });
             });
@@ -1468,13 +1617,20 @@ jQuery(async () => {
                 const nextSwipeId = msg?.swipe_id ?? 0;
                 initFloorSwipeMap(ctx.chat);
                 await enqueueGraphWrite(chatId, async () => {
+                    const affectedFloors = new Set([messageIndex]);
+                    for (const ev of graph.events.values()) {
+                        if (!ev.backfill && ev.messageId === messageIndex && Array.isArray(ev.coveredPairFloors)) {
+                            for (const pIdx of ev.coveredPairFloors) affectedFloors.add(pIdx);
+                        }
+                    }
                     const restored = graph.switchSwipeBranch(messageIndex, prevSwipeId, nextSwipeId);
                     if (!restored) {
                         const rawText = msg.swipe_info?.[nextSwipeId]?.transam_history_window?.original || msg.extra?.transam_history_window?.original || msg.mes;
                         if (rawText) {
-                            await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg) });
+                            await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat });
                         }
                     }
+                    await restoreUncoveredGhostFloors(ctx, [...affectedFloors]);
                     await persistCurrentGraph(chatId);
                     if (mounted && currentChatId() === chatId) updateStatus();
                 });
@@ -1489,11 +1645,18 @@ jQuery(async () => {
                 if (!chatId || activeGraphChatId !== chatId || !msg) return;
                 initFloorSwipeMap(ctx.chat);
                 await enqueueGraphWrite(chatId, async () => {
+                    const affectedFloors = new Set([messageIndex]);
+                    for (const ev of graph.events.values()) {
+                        if (!ev.backfill && ev.messageId === messageIndex && Array.isArray(ev.coveredPairFloors)) {
+                            for (const pIdx of ev.coveredPairFloors) affectedFloors.add(pIdx);
+                        }
+                    }
                     graph.rollbackFloor(messageIndex);
                     const rawText = msg.extra?.transam_history_window?.original || msg.mes;
                     if (rawText) {
-                        await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg) });
+                        await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat });
                     }
+                    await restoreUncoveredGhostFloors(ctx, [...affectedFloors]);
                     await persistCurrentGraph(chatId);
                     if (mounted && currentChatId() === chatId) updateStatus();
                 });
@@ -1528,6 +1691,7 @@ jQuery(async () => {
                     } else {
                         graph.truncateFromFloor(Number.isInteger(arg) && arg >= 0 ? Math.min(arg, newLen) : newLen);
                     }
+                    await restoreUncoveredGhostFloors(ctx);
                     await persistCurrentGraph(chatId);
                     if (mounted && currentChatId() === chatId) updateStatus();
                 });
