@@ -257,13 +257,17 @@ export class LongTermEpistemicGraph {
             ? this.expandParticipants(event.participants)
             : event.participants;
 
+        const coveredPairFloors = Array.isArray(event.coveredPairFloors)
+            ? [...new Set(event.coveredPairFloors.filter(idx => Number.isInteger(idx) && idx >= 0))].sort((a, b) => a - b)
+            : null;
         const eventRecord = {
             ...event,
             participants: expandedParticipants,
             floorStamp: event.floorStamp ?? null,
             userMsgPresent: Array.isArray(event.userMsgPresent)
                 ? this.expandParticipants(event.userMsgPresent, expandedParticipants)
-                : null
+                : null,
+            ...(coveredPairFloors ? { coveredPairFloors } : {})
         };
 
         this.events.set(eventRecord.id, eventRecord);
@@ -1090,10 +1094,18 @@ export class LongTermEpistemicGraph {
 
     rollbackFloor(floorIndex) {
         const removedEventIds = new Set();
+        const pairedFloorsToClear = new Set();
         for (const [evId, ev] of this.events) {
             if (!ev.backfill && ev.messageId === floorIndex) {
                 removedEventIds.add(evId);
+                if (Array.isArray(ev.coveredPairFloors)) {
+                    for (const pIdx of ev.coveredPairFloors) {
+                        if (Number.isInteger(pIdx)) pairedFloorsToClear.add(pIdx);
+                    }
+                }
                 this.events.delete(evId);
+            } else if (!ev.backfill && Array.isArray(ev.coveredPairFloors) && ev.coveredPairFloors.includes(floorIndex)) {
+                ev.coveredPairFloors = ev.coveredPairFloors.filter(idx => idx !== floorIndex);
             }
         }
         const removedFactIds = new Set();
@@ -1113,6 +1125,9 @@ export class LongTermEpistemicGraph {
         }
         this.messagePresence.delete(floorIndex);
         this.coveredFloors.delete(floorIndex);
+        for (const pIdx of pairedFloorsToClear) {
+            this.coveredFloors.delete(pIdx);
+        }
         this.rebuildDerivedIndexes();
     }
 
@@ -1122,10 +1137,27 @@ export class LongTermEpistemicGraph {
 
         const snapEvents = [];
         const snapEventIds = new Set();
+        const snapCoveredPairs = [];
+        const seenPairFloors = new Set();
         for (const [evId, ev] of this.events) {
             if (!ev.backfill && ev.messageId === floorIndex) {
                 snapEventIds.add(evId);
-                snapEvents.push([evId, { ...ev, participants: Array.isArray(ev.participants) ? [...ev.participants] : ev.participants }]);
+                snapEvents.push([
+                    evId,
+                    {
+                        ...ev,
+                        participants: Array.isArray(ev.participants) ? [...ev.participants] : ev.participants,
+                        ...(Array.isArray(ev.coveredPairFloors) ? { coveredPairFloors: [...ev.coveredPairFloors] } : {})
+                    }
+                ]);
+                if (Array.isArray(ev.coveredPairFloors)) {
+                    for (const pIdx of ev.coveredPairFloors) {
+                        if (pIdx !== floorIndex && !seenPairFloors.has(pIdx) && this.coveredFloors.has(pIdx)) {
+                            seenPairFloors.add(pIdx);
+                            snapCoveredPairs.push([pIdx, this.coveredFloors.get(pIdx)]);
+                        }
+                    }
+                }
             }
         }
         const snapFacts = [];
@@ -1155,7 +1187,8 @@ export class LongTermEpistemicGraph {
             facts: snapFacts,
             edges: snapEdges,
             presence: snapPresence,
-            covered: snapCovered
+            covered: snapCovered,
+            ...(snapCoveredPairs.length ? { coveredPairs: snapCoveredPairs } : {})
         });
         while (this.swipeBranches.size > 3) {
             const oldestFloor = this.swipeBranches.keys().next().value;
@@ -1183,6 +1216,13 @@ export class LongTermEpistemicGraph {
         if (targetSnap.covered !== undefined) {
             this.coveredFloors.set(floorIndex, targetSnap.covered);
         }
+        if (Array.isArray(targetSnap.coveredPairs)) {
+            for (const [pIdx, pStamp] of targetSnap.coveredPairs) {
+                if (Number.isInteger(pIdx)) {
+                    this.coveredFloors.set(pIdx, pStamp);
+                }
+            }
+        }
         this.rebuildDerivedIndexes();
         return true;
     }
@@ -1199,6 +1239,11 @@ export class LongTermEpistemicGraph {
                 ev.backfill.refs = ev.backfill.refs
                     .filter(([idx]) => idx !== deletedIndex)
                     .map(([idx, stamp]) => [idx > deletedIndex ? idx - 1 : idx, stamp]);
+            }
+            if (Array.isArray(ev.coveredPairFloors)) {
+                ev.coveredPairFloors = ev.coveredPairFloors
+                    .filter(idx => idx !== deletedIndex)
+                    .map(idx => (idx > deletedIndex ? idx - 1 : idx));
             }
         }
         for (const fact of this.facts.values()) {
@@ -1230,6 +1275,7 @@ export class LongTermEpistemicGraph {
 
     truncateFromFloor(minFloor) {
         const removedEventIds = new Set();
+        const pairedFloorsToClear = new Set();
         for (const [evId, ev] of this.events) {
             if (ev.backfill && Array.isArray(ev.backfill.refs)) {
                 ev.backfill.refs = ev.backfill.refs.filter(([idx]) => idx < minFloor);
@@ -1239,7 +1285,14 @@ export class LongTermEpistemicGraph {
                 }
             } else if (ev.messageId >= minFloor) {
                 removedEventIds.add(evId);
+                if (Array.isArray(ev.coveredPairFloors)) {
+                    for (const pIdx of ev.coveredPairFloors) {
+                        if (Number.isInteger(pIdx)) pairedFloorsToClear.add(pIdx);
+                    }
+                }
                 this.events.delete(evId);
+            } else if (Array.isArray(ev.coveredPairFloors)) {
+                ev.coveredPairFloors = ev.coveredPairFloors.filter(idx => idx < minFloor);
             }
         }
         const removedFactIds = new Set();
@@ -1260,7 +1313,7 @@ export class LongTermEpistemicGraph {
             if (k >= minFloor) this.messagePresence.delete(k);
         }
         for (const k of [...this.coveredFloors.keys()]) {
-            if (k >= minFloor) this.coveredFloors.delete(k);
+            if (k >= minFloor || pairedFloorsToClear.has(k)) this.coveredFloors.delete(k);
         }
         for (const k of [...this.swipeBranches.keys()]) {
             if (k >= minFloor) this.swipeBranches.delete(k);
@@ -1506,7 +1559,8 @@ export class LongTermEpistemicGraph {
                         facts: snap.facts.map(([fid, f]) => [fid, { ...f, embedding: exportVec(f.embedding) }]),
                         edges: snap.edges.map(([nid, fid, e]) => [nid, fid, serializeEdge(e)]),
                         presence: snap.presence ? Array.from(snap.presence) : null,
-                        covered: snap.covered
+                        covered: snap.covered,
+                        ...(Array.isArray(snap.coveredPairs) ? { coveredPairs: snap.coveredPairs } : {})
                     }
                 ])
             ])

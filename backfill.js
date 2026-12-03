@@ -1,4 +1,5 @@
 // TRANS-AM uses this fingerprint to bind an archive entry to the selected chat swipe.
+import { GHOST_HIDE_META_KEY } from './ghost_hide.js';
 const META = 'ta_big_summary_v1';
 function hash(text, value = 2166136261) {
     for (let i = 0; i < text.length; i++) value = Math.imul(value ^ text.charCodeAt(i), 16777619);
@@ -175,7 +176,7 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
         const chatLen = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
         const maxGapIndex = tailReserve > 0 ? Math.max(0, chatLen - tailReserve) : chatLen;
         ctx.chat.forEach((m, i) => {
-            if (i >= maxGapIndex || archived.has(i) || m.is_system) return;
+            if (i >= maxGapIndex || archived.has(i) || (m.is_system && m.extra?.[GHOST_HIDE_META_KEY] !== true)) return;
             const { role, text } = rowData(m);
             const story = role === 'assistant'
                 ? text.replace(/<(ta_graph_delta|graph_op|thinking|think|thought|ta_resolve|(?:ta|tw)_(?:plan|status|hub|record|user_record|choices|npc_inner|noise_pad|source)|UpdateVariable|JSONPatch|VariableUpdate|style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
@@ -199,12 +200,12 @@ function splitSource(s, book) {
     return units;
 }
 
-export function nextBatch(sources, graph) {
+export function nextBatch(sources, graph, maxCount = 2, maxChars = 3600) {
     const batch = [];
     let chars = 0;
     for (const s of sources) {
         if (graph.events.get(s.key)?.backfill?.stamp === s.stamp) continue;
-        if (batch.length && (batch.length >= 5 || chars + s.text.length > 9000)) break;
+        if (batch.length && (batch.length >= maxCount || chars + s.text.length > maxChars)) break;
         batch.push(s);
         chars += s.text.length;
     }
@@ -225,7 +226,7 @@ function normalizeQuoteText(str) {
     return String(str || '')
         .replace(/[“”「」『』]/g, '"')
         .replace(/[‘’]/g, "'")
-        .replace(/，/g, ',')
+        .replace(/[，、]/g, ',')
         .replace(/。/g, '.')
         .replace(/：/g, ':')
         .replace(/；/g, ';')
@@ -233,6 +234,8 @@ function normalizeQuoteText(str) {
         .replace(/？/g, '?')
         .replace(/（/g, '(')
         .replace(/）/g, ')')
+        .replace(/[—–]/g, '-')
+        .replace(/…/g, '...')
         .replace(/\s+/g, ' ')
         .trim();
 }
@@ -256,13 +259,49 @@ function quoteMatches(haystack, needle) {
     return grams.size > 0 && (hits / grams.size) >= 0.70;
 }
 
+function parseItemSourceIndex(item) {
+    const rawIdx = item?.source ?? item?.sourceIndex;
+    if (typeof rawIdx === 'number' && Number.isInteger(rawIdx)) return rawIdx;
+    if (typeof rawIdx === 'string' && /^\s*\d+\s*$/.test(rawIdx)) return Number(rawIdx.trim());
+    return null;
+}
+
 export function decodeBatch(raw, batch, { hasKnownFact } = {}) {
-    const json = extractJsonPayload(raw);
-    if (!Array.isArray(json.items) || json.items.length !== batch.length) throw Error('补记忆结果缺少来源，当前批未保存');
+    let json = extractJsonPayload(raw);
+    if (!Array.isArray(json?.items) && batch.length === 1 && json && typeof json === 'object' &&
+        (Array.isArray(json.facts) || Array.isArray(json.grants) || Array.isArray(json.participants))) {
+        json = { items: [json] };
+    }
+    if (!Array.isArray(json?.items) || json.items.length === 0) throw Error('补记忆结果缺少来源，当前批未保存');
+
+    const indexedItems = new Map();
+    let hasExplicitIndex = false;
+    for (const item of json.items) {
+        const idx = parseItemSourceIndex(item);
+        if (idx !== null) {
+            hasExplicitIndex = true;
+            if (idx >= 0 && idx < batch.length && !indexedItems.has(idx)) {
+                indexedItems.set(idx, item);
+            }
+        }
+    }
+
+    const targets = [];
+    if (hasExplicitIndex) {
+        for (let i = 0; i < batch.length; i++) {
+            if (indexedItems.has(i)) targets.push([batch[i], i, indexedItems.get(i)]);
+        }
+        if (targets.length === 0) throw Error('补记忆结果缺少来源，当前批未保存');
+    } else {
+        if (json.items.length !== batch.length) throw Error('补记忆结果缺少来源，当前批未保存');
+        for (let i = 0; i < batch.length; i++) {
+            targets.push([batch[i], i, json.items[i]]);
+        }
+    }
+
     let totalAttemptedFacts = 0;
     let totalValidFacts = 0;
-    const decoded = batch.map((s, i) => {
-        const item = json.items.find(x => x?.source === i);
+    const decoded = targets.map(([s, i, item]) => {
         if (!Array.isArray(item?.facts) || !Array.isArray(item.grants) || !Array.isArray(item.participants)) throw Error('来源格式错误，当前批未保存');
         const ids = new Map();
         const facts = [];
@@ -347,8 +386,24 @@ export function decodeBatch(raw, batch, { hasKnownFact } = {}) {
 
 export function updateCoverage(graph, sources) {
     const retained = new Set();
+    const realtimeCovered = new Set();
     for (const event of graph.events.values()) {
-        if (event.backfill?.usable) for (const [i] of event.backfill.refs || []) retained.add(i);
+        if (event.backfill?.usable) {
+            for (const [i] of event.backfill.refs || []) retained.add(i);
+        } else if (!event.backfill) {
+            if (Number.isInteger(event.messageId) && event.messageId >= 0) {
+                retained.add(event.messageId);
+                realtimeCovered.add(event.messageId);
+            }
+            if (Array.isArray(event.coveredPairFloors)) {
+                for (const idx of event.coveredPairFloors) {
+                    if (Number.isInteger(idx) && idx >= 0) {
+                        retained.add(idx);
+                        realtimeCovered.add(idx);
+                    }
+                }
+            }
+        }
     }
     for (const i of graph.coveredFloors.keys()) {
         if (!retained.has(i)) graph.coveredFloors.delete(i);
@@ -363,7 +418,7 @@ export function updateCoverage(graph, sources) {
     }
     for (const i of incomplete) covered.delete(i);
     for (const [i,stamp] of covered) graph.coveredFloors.set(i,stamp);
-    for (const i of incomplete) graph.coveredFloors.delete(i);
+    for (const i of incomplete) if (!realtimeCovered.has(i)) graph.coveredFloors.delete(i);
 }
 
 /** TRANS-AM appends this dedicated system message after normal prompt assembly. */

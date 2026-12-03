@@ -99,4 +99,53 @@ const outbound = boundaryGraph.sanitizeChatHistoryForNpc([coveredFloor, { mes_id
 assert.doesNotMatch(outbound[0].mes, /Cy hid the brass key/, 'verified covered nearby source with no knowledge grant is masked');
 assert.equal(outbound.at(-1).mes, playerFloor.mes, 'last player input remains intact');
 
+// Regression checks for smaller default batches, decodeBatch resilience, and Chinese punctuation matching
+const c = { key: 'c', stamp: 'c1', refs: [[3, 's3']], text: 'source c' };
+assert.deepEqual(nextBatch([a, b, c], makeGraph()), [a, b], 'default nextBatch caps at 2 sources');
+const big1 = { key: 'big1', stamp: 'b1', refs: [[4, 's4']], text: 'x'.repeat(2000) };
+const big2 = { key: 'big2', stamp: 'b2', refs: [[5, 's5']], text: 'y'.repeat(2000) };
+assert.deepEqual(nextBatch([big1, big2], makeGraph()), [big1], 'default nextBatch caps at 3600 chars');
+const oversized = { key: 'huge', stamp: 'h1', refs: [[6, 's6']], text: 'z'.repeat(4500) };
+assert.deepEqual(nextBatch([oversized], makeGraph()), [oversized], 'single source > 3600 chars still returns 1 item without stalling');
+
+const singleBatch = [{ key: 's0', stamp: 'st0', refs: [[10, 'f10']], text: '林东说道：「钥匙在东厢房，别告诉别人。」', book: 'B' }];
+const singleObjRaw = JSON.stringify({
+    facts: [{ id: 'k1', content: '钥匙在东厢房', quote: '钥匙在东厢房, 别告诉别人.' }],
+    participants: ['林东'],
+    grants: [{ npcId: '林东', factId: 'k1', sourceType: 'ACTOR', quote: '林东说道:"钥匙在东厢房,别告诉别人."' }]
+});
+const singleDecoded = decodeBatch(singleObjRaw, singleBatch);
+assert.equal(singleDecoded.length, 1, 'unwraps single object without items array when batch.length === 1');
+assert.equal(singleDecoded[0].facts.length, 1, 'Chinese/English punctuation differences match in quoteMatches');
+
+const twoBatch = [
+    { key: 's1', stamp: 'st1', refs: [[11, 'f11']], text: '小王走进仓库。', book: 'B' },
+    { key: 's2', stamp: 'st2', refs: [[12, 'f12']], text: '小李锁上了大门。', book: 'B' },
+];
+const partialStrIdxRaw = JSON.stringify({
+    items: [{
+        sourceIndex: '1',
+        facts: [{ id: 'f1', content: '小李锁上了大门', quote: '小李锁上了大门。' }],
+        participants: ['小李'],
+        grants: [{ npcId: '小李', factId: 'f1', sourceType: 'ACTOR', quote: '小李锁上了大门。' }]
+    }]
+});
+const partialDecoded = decodeBatch(partialStrIdxRaw, twoBatch);
+assert.equal(partialDecoded.length, 1, 'partial sourceIndex response returns matched item instead of failing whole batch');
+assert.equal(partialDecoded[0].event.id, 's2', 'string sourceIndex "1" maps to batch[1]');
+
+const dupAndOobRaw = JSON.stringify({
+    items: [
+        { sourceIndex: 0, facts: [{ id: 'f0', content: '小王走进仓库', quote: '小王走进仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进仓库。' }] },
+        { sourceIndex: 0, facts: [{ id: 'f0b', content: '重复项', quote: '小王走进仓库。' }], participants: ['小王'], grants: [] },
+        { sourceIndex: 99, facts: [{ id: 'f99', content: '越界项', quote: '小王走进仓库。' }], participants: [], grants: [] },
+    ]
+});
+const dupDecoded = decodeBatch(dupAndOobRaw, twoBatch);
+assert.equal(dupDecoded.length, 1, 'duplicate sourceIndex takes first and out-of-bounds sourceIndex is ignored');
+assert.equal(dupDecoded[0].facts[0].content, '小王走进仓库', 'first duplicate sourceIndex entry is kept');
+assert.throws(() => decodeBatch(JSON.stringify({
+    items: [{ sourceIndex: 99, facts: [], participants: [], grants: [] }]
+}), twoBatch), /缺少来源/, 'all out-of-bounds sourceIndex throws');
+
 console.log('[PASS] worldbook-first backfill: provenance, gaps, resume, quote validation, and coverage');

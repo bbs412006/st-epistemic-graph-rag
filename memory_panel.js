@@ -216,6 +216,8 @@ function backfillTabHtml(state = {}) {
     const inspector = state.inspector || {};
     const recentWindow = Number(state.settings?.recentWindowSize) || 16;
     const vectorEnabled = (state.vectorApi?.mode || 'disabled') !== 'disabled';
+    const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
+    const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     return `<section class="egm-tabpanel" data-tabpanel="backfill" role="tabpanel" hidden>
       <div class="egm-progress-card">
         <div class="egm-progress-head">
@@ -225,6 +227,7 @@ function backfillTabHtml(state = {}) {
         <div class="egm-progress-track" data-state="progressTrack">
           <div class="egm-progress-bar"></div>
         </div>
+        <div class="egm-coverage-summary" data-state="coverageCounts" style="margin-top:8px;font-size:12px;opacity:.85;">已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼</div>
       </div>
 
       <div class="egm-radio-cards" role="radiogroup" aria-label="提取方式">
@@ -268,6 +271,8 @@ function settingsTabHtml(state = {}) {
     const maxPromptChars = Number(s.maxPromptChars) || 3200;
     const maskAbsentHistory = s.maskAbsentHistory !== false;
     const hideUnresolvedLedger = Boolean(s.hideUnresolvedLedger);
+    const autoHideCoveredFloors = s.autoHideCoveredFloors !== false;
+    const pluginHiddenCount = Number(state.inspector?.pluginHiddenCount) || 0;
 
     return `<section class="egm-tabpanel" data-tabpanel="settings" role="tabpanel" hidden>
       <section class="egm-settings-card">
@@ -319,6 +324,13 @@ function settingsTabHtml(state = {}) {
             <input type="checkbox" data-config-field="hideUnresolvedLedger" ${hideUnresolvedLedger ? 'checked' : ''}>
             归档隐藏【当前未决定事项】
           </label>
+          <label class="egm-checkbox-inline">
+            <input type="checkbox" data-config-field="autoHideCoveredFloors" ${autoHideCoveredFloors ? 'checked' : ''}>
+            自动隐藏已入库旧楼（显示小幽灵）
+          </label>
+        </div>
+        <div class="egm-hint-text" style="margin-top:6px;font-size:12px;opacity:.78;">
+          保留最近 16 楼可见，超窗后按 6 楼一档给已入库旧楼打上小幽灵，兼顾省 Token 与前缀缓存；不碰手动 /hide。
         </div>
       </section>
 
@@ -336,6 +348,7 @@ function settingsTabHtml(state = {}) {
           <div class="egm-actions">
             <button class="menu_button" type="button" data-action="exportCompact">导出记忆备份 (.json)</button>
             <button class="menu_button" type="button" data-action="importFile">导入记忆备份 (.json)</button>
+            <button class="menu_button" type="button" data-action="unhidePluginFloors" ${!state.hasChat || pluginHiddenCount === 0 ? 'disabled' : ''}>恢复插件隐藏的楼层</button>
             <input type="file" accept=".json" data-wb="importFileInput" hidden>
           </div>
           <button class="menu_button egm-btn-danger" type="button" data-action="clearChat">清空本聊记忆</button>
@@ -348,6 +361,8 @@ function panelHtml(state = {}) {
     const inspector = state.inspector || {};
     const factCount = Number(inspector.factCount ?? state.factCount) || 0;
     const npcCount = Array.isArray(inspector.npcs) ? inspector.npcs.length : 0;
+    const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
+    const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
     return `<div id="${ROOT_ID}" class="eg-memory-panel">
       <header class="egm-header">
@@ -356,7 +371,7 @@ function panelHtml(state = {}) {
           <div class="egm-subtitle">
             <span data-state="chat" title="${escapeHtml(chatLabel)}">${escapeHtml(chatLabel)}</span>
             <span class="egm-dot" aria-hidden="true">·</span>
-            <span class="egm-count-pill" data-state="counts">${npcCount} 位角色 · ${factCount} 条记忆</span>
+            <span class="egm-count-pill" data-state="counts">${npcCount} 位角色 · ${factCount} 条记忆 · 已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼</span>
           </div>
         </div>
         <div class="egm-header-right">
@@ -586,6 +601,7 @@ async function saveSettingsFromPanel() {
     if (activeSpeakerField) activeSpeakerField.hidden = speakerMode !== 'manual';
     const maskAbsentHistory = Boolean(panel.querySelector('[data-config-field="maskAbsentHistory"]')?.checked);
     const hideUnresolvedLedger = Boolean(panel.querySelector('[data-config-field="hideUnresolvedLedger"]')?.checked);
+    const autoHideCoveredFloors = Boolean(panel.querySelector('[data-config-field="autoHideCoveredFloors"]')?.checked);
     await actions.saveConfig({
         speakerMode,
         activeSpeaker,
@@ -594,7 +610,8 @@ async function saveSettingsFromPanel() {
         topK,
         maxPromptChars,
         maskAbsentHistory,
-        hideUnresolvedLedger
+        hideUnresolvedLedger,
+        autoHideCoveredFloors
     });
     setNotice('✓ 已自动保存', 'ok');
 }
@@ -720,6 +737,10 @@ async function handleClick(event) {
         } else if (action === 'importFile') {
             root()?.querySelector('[data-wb="importFileInput"]')?.click();
             return;
+        } else if (action === 'unhidePluginFloors') {
+            if (!actions?.unhidePluginFloors) throw new Error('当前版本暂不支持恢复插件隐藏楼层');
+            const res = await actions.unhidePluginFloors();
+            setNotice(res?.message || '✓ 已恢复插件隐藏的楼层', 'ok');
         } else if (action === 'clearChat') {
             if (!clearConfirmArmed) {
                 clearConfirmArmed = true;
@@ -735,7 +756,8 @@ async function handleClick(event) {
             setNotice('✓ 已清空本聊记忆', 'ok');
         }
     } catch (error) {
-        setNotice(error?.message || String(error), 'error', 0);
+        const msg = error?.message || String(error);
+        setNotice(action === 'start' ? `记忆提取失败：${msg}` : msg, 'error', 0);
     }
     refreshMemoryPanel();
 }
@@ -872,6 +894,8 @@ export function refreshMemoryPanel() {
     const inspector = state.inspector || {};
     const factCount = Number(inspector.factCount ?? state.factCount) || 0;
     const npcCount = Array.isArray(inspector.npcs) ? inspector.npcs.length : 0;
+    const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
+    const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
 
     const chatNode = panel.querySelector('[data-state="chat"]');
@@ -880,7 +904,9 @@ export function refreshMemoryPanel() {
         chatNode.title = chatLabel;
     }
     const countsNode = panel.querySelector('[data-state="counts"]');
-    if (countsNode) countsNode.textContent = `${npcCount} 位角色 · ${factCount} 条记忆`;
+    if (countsNode) countsNode.textContent = `${npcCount} 位角色 · ${factCount} 条记忆 · 已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼`;
+    const coverageNode = panel.querySelector('[data-state="coverageCounts"]');
+    if (coverageNode) coverageNode.textContent = `已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼`;
 
     const s = state.settings || {};
     const recentWindowNode = panel.querySelector('[data-state="recentWindow"]');
@@ -903,6 +929,10 @@ export function refreshMemoryPanel() {
     syncField('maxPromptChars', Number(s.maxPromptChars) || 3200);
     syncField('maskAbsentHistory', s.maskAbsentHistory !== false, true);
     syncField('hideUnresolvedLedger', Boolean(s.hideUnresolvedLedger), true);
+    syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);
+
+    const unhideBtn = panel.querySelector('[data-action="unhidePluginFloors"]');
+    if (unhideBtn) unhideBtn.disabled = !state.hasChat || pluginHiddenCount === 0;
 
     const progressNode = panel.querySelector('[data-state="progress"]');
     if (progressNode) progressNode.textContent = state.progress || (state.running ? '正在提取…' : '可开始提取');
