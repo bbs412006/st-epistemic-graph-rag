@@ -339,9 +339,11 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
 function splitSource(s, book) {
     const units = [];
     for (let start = 0; start < s.text.length; start += 6000) {
+        const partIndex = units.length;
         const text = s.text.slice(start, start + 6000);
         units.push({
-            key: 'eg-backfill:' + s.key + ':' + units.length,
+            key: 'eg-backfill:' + s.key + ':' + partIndex,
+            partIndex,
             text, refs: s.refs, stamp: hash(JSON.stringify([text, s.refs])).toString(16), book,
         });
     }
@@ -365,7 +367,7 @@ ARCHIVE TASK SCOPE: This offline task indexes fictional story continuity and cha
 For mature, dark, or conflict-heavy fictional events, record facts in "content" using concise, objective, non-graphic archival phrasing, and pick the shortest clean identifying substring from the source for "quote" (no need to copy explicit prose).
 Output ONLY a single valid JSON object matching {"items":[{"source":0,"facts":[{"id":"a","content":"atomic fact in the source language","quote":"exact source substring","entities":["..."],"keywords":["..."],"subtle":false,"isSecret":false,"anchor":"","requiresAbilities":[]}],"participants":[],"grants":[{"npcId":"exact character name","factId":"a","sourceType":"ACTOR","quote":"exact source substring naming the character and supporting how they know"}]}]}.
 Do NOT output apologies, preambles, explanations, or markdown commentary. Inside JSON strings, NEVER use raw unescaped line breaks (use \\n) and avoid unescaped English double quotes (use 「」/“” or \\" for inner quotes).
-Return one item per source, indexed from 0, including empty arrays if no facts. Use local fact IDs within each item.
+Return one item per source, indexed from 0, including empty arrays if no facts. Use local fact IDs within each item. Order facts within each source strictly chronologically from earliest to latest event occurrence.
 Never invent abilities, observations or attribution. The narrator or message author is not automatically a witness. Seeing something is not saying it aloud.
 Grant only explicit ACTOR, WITNESS, HEARSAY, INFERRED or RUMOR_FALSE knowledge. Absent or ambiguous evidence means no grant.
 For HEARSAY and RUMOR_FALSE, quote the passage naming both the teller and recipient. Set sourceNpc to the teller and copy only the words conveyed from that quote verbatim into distortedContent.
@@ -468,11 +470,14 @@ export function decodeBatch(raw, batch, { hasKnownFact } = {}) {
                 warnings.push(`source ${i}: skipped fact ${f?.id || '(unnamed)'} (missing or unmatched quote)`);
                 continue;
             }
+            const orderBase = (Number.isInteger(s.partIndex) ? s.partIndex : 0) * 1000;
             const id = s.key + '/' + ids.size;
+            const orderIndex = orderBase + ids.size;
             ids.set(f.id, id);
             totalValidFacts++;
             facts.push({
                 id,
+                orderIndex,
                 content: f.content,
                 keywords: f.keywords,
                 entities: f.entities,

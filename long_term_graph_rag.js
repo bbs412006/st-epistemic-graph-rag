@@ -105,6 +105,52 @@ function splitBalancedSentences(text) {
     return sentences;
 }
 
+export function compareFactsChronologically(a, b) {
+    const aFact = a?.fact || a || {};
+    const bFact = b?.fact || b || {};
+    const aEdge = a?.edge || a || {};
+    const bEdge = b?.edge || b || {};
+
+    const msgA = Number.isFinite(aFact.messageId) ? aFact.messageId : (Number.isFinite(aEdge.learnedAtMsg) ? aEdge.learnedAtMsg : 0);
+    const msgB = Number.isFinite(bFact.messageId) ? bFact.messageId : (Number.isFinite(bEdge.learnedAtMsg) ? bEdge.learnedAtMsg : 0);
+    if (msgA !== msgB) return msgA - msgB;
+
+    const orderA = Number.isFinite(aFact.orderIndex) ? aFact.orderIndex : 0;
+    const orderB = Number.isFinite(bFact.orderIndex) ? bFact.orderIndex : 0;
+    if (orderA !== orderB) return orderA - orderB;
+
+    const learnedA = Number.isFinite(aEdge.learnedAtMsg) ? aEdge.learnedAtMsg : msgA;
+    const learnedB = Number.isFinite(bEdge.learnedAtMsg) ? bEdge.learnedAtMsg : msgB;
+    if (learnedA !== learnedB) return learnedA - learnedB;
+
+    return String(aFact.id ?? aFact.factId ?? '').localeCompare(String(bFact.id ?? bFact.factId ?? ''));
+}
+
+export function formatChronologicalLabel(fact, edge) {
+    const msgId = Number.isInteger(fact?.messageId)
+        ? fact.messageId
+        : (Number.isInteger(edge?.learnedAtMsg) ? edge.learnedAtMsg : null);
+    const learnedAt = Number.isInteger(edge?.learnedAtMsg) ? edge.learnedAtMsg : null;
+    const floorLabel = msgId !== null ? `第${msgId}楼` : '';
+    const rawTs = typeof fact?.timestamp === 'string' ? fact.timestamp.trim() : '';
+
+    if (learnedAt !== null && msgId !== null && learnedAt > msgId) {
+        const delayedLabel = `第${msgId}楼事件·第${learnedAt}楼获知`;
+        if (rawTs && rawTs !== floorLabel && rawTs !== `第${learnedAt}楼获知`) {
+            return `${delayedLabel} (${rawTs})`;
+        }
+        return delayedLabel;
+    }
+
+    if (rawTs) {
+        if (floorLabel && !rawTs.includes(floorLabel) && !/^第\d+楼/.test(rawTs)) {
+            return `${floorLabel} · ${rawTs}`;
+        }
+        return rawTs;
+    }
+    return floorLabel || '未知时间';
+}
+
 export class LongTermEpistemicGraph {
     constructor(embeddingService) {
         this.embedder = embeddingService;
@@ -304,6 +350,7 @@ export class LongTermEpistemicGraph {
                 shortId,
                 eventId: eventRecord.id,
                 messageId: f.messageId ?? eventRecord.messageId ?? 0,
+                orderIndex: Number.isInteger(f.orderIndex) ? f.orderIndex : i,
                 timestamp: f.timestamp || eventRecord.timestamp || `第${eventRecord.messageId ?? 0}楼`,
                 content: f.content,
                 anchor: typeof f.anchor === 'string' ? f.anchor.trim() : '',
@@ -707,6 +754,8 @@ export class LongTermEpistemicGraph {
             candidateMap.set(factId, {
                 factId,
                 shortId: fact.shortId || factId,
+                messageId: fact.messageId,
+                orderIndex: Number.isInteger(fact.orderIndex) ? fact.orderIndex : 0,
                 effectiveText: text,
                 entities,
                 timestamp: edge.distortedContent ? `第${edge.learnedAtMsg}楼获知` : fact.timestamp,
@@ -1344,6 +1393,25 @@ export class LongTermEpistemicGraph {
      */
     buildEpistemicPrompt({ npcId, activeFacts = [], historicalFacts = [], maxPromptChars = 3200 }) {
         const resolvedNpc = this.resolveNpcId(npcId);
+        const npcEdges = this.knowledgeEdges.get(resolvedNpc);
+        const enrichForSort = (item) => {
+            const fact = this.facts.get(item.factId);
+            const edge = npcEdges?.get(item.factId);
+            return {
+                item,
+                fact: fact || {
+                    id: item.factId,
+                    messageId: item.messageId,
+                    orderIndex: item.orderIndex ?? 0,
+                    timestamp: item.timestamp
+                },
+                edge: edge || { learnedAtMsg: item.learnedAtMsg }
+            };
+        };
+
+        const sortedActive = activeFacts.map(enrichForSort).sort(compareFactsChronologically);
+        const sortedHist = historicalFacts.map(enrichForSort).sort(compareFactsChronologically);
+
         const formatSource = (f) => {
             if (f.sourceType === 'ACTOR') return '亲身经历';
             if (f.sourceType === 'WITNESS') return '亲眼目击';
@@ -1352,19 +1420,20 @@ export class LongTermEpistemicGraph {
             return `听【${f.sourceNpc || '他人'}】转述(可信度${Math.round((f.confidence ?? 0.8) * 100)}%)`;
         };
 
-        const formatLine = (f, i) => {
+        const formatLine = ({ item: f, fact, edge }, i) => {
             const hopTag = f.isHopExpanded ? ' [关联记忆]' : '';
-            const shortId = f.shortId || this.facts.get(f.factId)?.shortId || f.factId;
+            const shortId = f.shortId || fact?.shortId || f.factId;
+            const timeLabel = formatChronologicalLabel(fact, edge);
             const conflictNote = f.conflictRumor
                 ? `（注：后续曾听闻来自 ${f.conflictRumor.sourceNpc || '他人'} 的冲突传言：“${f.conflictRumor.distortedContent}”，与本人亲历不符/真伪存疑）`
                 : '';
-            return escapeXmlCloseTags(`${i + 1}. [${f.timestamp} | ${formatSource(f)}${hopTag} | id=${shortId}] ${f.effectiveText}${conflictNote}`);
+            return escapeXmlCloseTags(`${i + 1}. [${timeLabel} | ${formatSource(f)}${hopTag} | id=${shortId}] ${f.effectiveText}${conflictNote}`);
         };
 
         const header = [
             `<epistemic_long_term_memory character="${escapeXmlCloseTags(resolvedNpc)}">`,
             `【当前发言角色】：${escapeXmlCloseTags(resolvedNpc)}`,
-            `【${escapeXmlCloseTags(resolvedNpc)} 的当前有效认知子图（GraphRAG 检索结果）】：`
+            `【${escapeXmlCloseTags(resolvedNpc)} 的当前有效认知子图（按事件发生先后从早到晚排列，越靠后越新）】：`
         ].join('\n');
 
         const footer = [
@@ -1380,8 +1449,8 @@ export class LongTermEpistemicGraph {
         const budget = Math.max(400, maxPromptChars - header.length - footer.length - 40);
         let used = 0;
 
-        for (let i = 0; i < activeFacts.length; i++) {
-            const line = formatLine(activeFacts[i], i);
+        for (let i = 0; i < sortedActive.length; i++) {
+            const line = formatLine(sortedActive[i], i);
             if (used + line.length + 1 <= budget || selectedActive.length === 0) {
                 selectedActive.push(line);
                 used += line.length + 1;
@@ -1390,11 +1459,13 @@ export class LongTermEpistemicGraph {
             }
         }
 
-        const histTitle = '\n【该角色已知晓的过往旧状态（已被新事实取代）】：';
-        if (historicalFacts.length > 0 && used + histTitle.length < budget) {
+        const histTitle = '\n【该角色已知晓的过往旧状态（按发生先后从早到晚排列，已被新事实取代）】：';
+        if (sortedHist.length > 0 && used + histTitle.length < budget) {
             used += histTitle.length;
-            for (let i = 0; i < historicalFacts.length; i++) {
-                const line = escapeXmlCloseTags(`${i + 1}. [旧记忆@${historicalFacts[i].timestamp}] ${historicalFacts[i].effectiveText}`);
+            for (let i = 0; i < sortedHist.length; i++) {
+                const { item, fact, edge } = sortedHist[i];
+                const timeLabel = formatChronologicalLabel(fact, edge);
+                const line = escapeXmlCloseTags(`${i + 1}. [旧记忆@${timeLabel}] ${item.effectiveText}`);
                 if (used + line.length + 1 <= budget) {
                     selectedHist.push(line);
                     used += line.length + 1;
@@ -1428,20 +1499,48 @@ export class LongTermEpistemicGraph {
             }
         }
 
-        const sharedLines = [];
-        const privateByNpc = new Map();
+        const sharedEntries = [];
+        const privateEntriesByNpc = new Map();
         for (const [factId, { holders, items }] of factHolders) {
+            const fact = this.facts.get(factId);
             if (holders.size >= 2) {
                 const sample = items.values().next().value;
-                const shortId = sample.shortId || this.facts.get(factId)?.shortId || factId;
-                sharedLines.push(escapeXmlCloseTags(`- [${[...holders].join('、')} 共知 | id=${shortId}] ${sample.effectiveText}`));
+                sharedEntries.push({
+                    factId,
+                    holders,
+                    sample,
+                    fact: fact || { id: factId, messageId: sample.messageId, orderIndex: sample.orderIndex ?? 0, timestamp: sample.timestamp },
+                    edge: null
+                });
             } else {
                 const onlyNpc = [...holders][0];
                 const item = items.get(onlyNpc);
-                if (!privateByNpc.has(onlyNpc)) privateByNpc.set(onlyNpc, []);
-                const shortId = item.shortId || this.facts.get(factId)?.shortId || factId;
-                privateByNpc.get(onlyNpc).push(escapeXmlCloseTags(`- [id=${shortId}] ${item.effectiveText}`));
+                const edge = this.knowledgeEdges.get(onlyNpc)?.get(factId) || { learnedAtMsg: item.learnedAtMsg };
+                if (!privateEntriesByNpc.has(onlyNpc)) privateEntriesByNpc.set(onlyNpc, []);
+                privateEntriesByNpc.get(onlyNpc).push({
+                    factId,
+                    item,
+                    fact: fact || { id: factId, messageId: item.messageId, orderIndex: item.orderIndex ?? 0, timestamp: item.timestamp },
+                    edge
+                });
             }
+        }
+
+        sharedEntries.sort(compareFactsChronologically);
+        const sharedLines = sharedEntries.map(({ factId, holders, sample, fact, edge }) => {
+            const shortId = sample.shortId || fact?.shortId || factId;
+            const timeLabel = formatChronologicalLabel(fact, edge);
+            return escapeXmlCloseTags(`- [${timeLabel} | ${[...holders].join('、')} 共知 | id=${shortId}] ${sample.effectiveText}`);
+        });
+
+        const privateByNpc = new Map();
+        for (const [onlyNpc, entries] of privateEntriesByNpc) {
+            entries.sort(compareFactsChronologically);
+            privateByNpc.set(onlyNpc, entries.map(({ factId, item, fact, edge }) => {
+                const shortId = item.shortId || fact?.shortId || factId;
+                const timeLabel = formatChronologicalLabel(fact, edge);
+                return escapeXmlCloseTags(`- [${timeLabel} | id=${shortId}] ${item.effectiveText}`);
+            }));
         }
 
         if (!sharedLines.length && !privateByNpc.size) return '';
@@ -1450,7 +1549,7 @@ export class LongTermEpistemicGraph {
         const footer = [
             `【多角色群像知情边界】：`,
             `1. 仅上方标注的共知事实可由同场知情角色自然呼应；<private_memory> 内事实仅限对应角色本人知晓，其余角色严禁借用。`,
-            `2. 仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。`,
+            `2. 所有记忆均已按事件发生先后从早到晚排列（越靠后越新）；仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。`,
             `</epistemic_long_term_memory>`
         ].join('\n');
 
@@ -1458,12 +1557,12 @@ export class LongTermEpistemicGraph {
         let budget = Math.max(400, maxPromptChars - header.length - footer.length - 40);
 
         if (sharedLines.length) {
-            const block = ['【同场角色共有事实】：', ...sharedLines].join('\n');
+            const block = ['【同场角色共有事实（按发生先后从早到晚排列）】：', ...sharedLines].join('\n');
             if (block.length <= budget) {
                 bodyParts.push(block);
                 budget -= block.length + 1;
             } else {
-                const kept = ['【同场角色共有事实】：'];
+                const kept = ['【同场角色共有事实（按发生先后从早到晚排列）】：'];
                 for (const l of sharedLines) {
                     if (kept.join('\n').length + l.length + 1 <= budget) kept.push(l);
                 }
@@ -1591,6 +1690,7 @@ export class LongTermEpistemicGraph {
                 k,
                 {
                     ...v,
+                    orderIndex: Number.isInteger(v.orderIndex) ? v.orderIndex : 0,
                     ...(shortId && { shortId }),
                     embedding: v.embedding ? new Float32Array(v.embedding) : null
                 }

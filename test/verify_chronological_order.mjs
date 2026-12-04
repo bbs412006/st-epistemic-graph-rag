@@ -1,0 +1,232 @@
+import assert from 'node:assert/strict';
+import {
+    LongTermEpistemicGraph,
+    compareFactsChronologically,
+    formatChronologicalLabel
+} from '../long_term_graph_rag.js';
+import { planSources, decodeBatch } from '../backfill.js';
+import { stripEmbeddingsFromSerialized } from '../backend_sync.js';
+
+// 1. 单角色 buildEpistemicPrompt：第 10 楼高分 + 第 50 楼低分 + 第 25 楼 1-Hop 扩散 -> 严格 10 -> 25 -> 50
+{
+    const g = new LongTermEpistemicGraph(null);
+    await g.ingestEvent({
+        event: { id: 'e10', messageId: 10, timestamp: '第10楼', participants: ['甲'] },
+        facts: [{
+            id: 'f10',
+            content: '甲在钟楼发现了黄铜钥匙',
+            entities: ['甲', '钟楼', '黄铜钥匙'],
+            keywords: ['钟楼', '黄铜钥匙']
+        }],
+        epistemicGrants: [{ npcId: '甲', factId: 'f10', sourceType: 'ACTOR' }]
+    });
+    await g.ingestEvent({
+        event: { id: 'e25', messageId: 25, timestamp: '第25楼', participants: ['甲'] },
+        facts: [{
+            id: 'f25',
+            content: '黄铜钥匙其实对应地下室铁门',
+            entities: ['黄铜钥匙', '地下室'],
+            keywords: ['地下室']
+        }],
+        epistemicGrants: [{ npcId: '甲', factId: 'f25', sourceType: 'ACTOR' }]
+    });
+    await g.ingestEvent({
+        event: { id: 'e50', messageId: 50, timestamp: '第50楼', participants: ['甲'] },
+        facts: [{
+            id: 'f50',
+            content: '甲在钟楼把行李搬进值班室',
+            entities: ['甲', '钟楼'],
+            keywords: ['行李', '值班室']
+        }],
+        epistemicGrants: [{ npcId: '甲', factId: 'f50', sourceType: 'ACTOR' }]
+    });
+
+    // 手动传入乱序 activeFacts（模拟高分 50 在前、低分 10 在中、1-Hop 25 在后）
+    const activeFacts = [
+        { factId: 'f50', shortId: 'f3', effectiveText: '甲在钟楼把行李搬进值班室', sourceType: 'ACTOR', score: 0.95, timestamp: '第50楼', learnedAtMsg: 50 },
+        { factId: 'f10', shortId: 'f1', effectiveText: '甲在钟楼发现了黄铜钥匙', sourceType: 'ACTOR', score: 0.80, timestamp: '第10楼', learnedAtMsg: 10 },
+        { factId: 'f25', shortId: 'f2', effectiveText: '黄铜钥匙其实对应地下室铁门', sourceType: 'ACTOR', score: 0.40, isHopExpanded: true, timestamp: '第25楼', learnedAtMsg: 25 }
+    ];
+    const prompt = g.buildEpistemicPrompt({ npcId: '甲', activeFacts, maxPromptChars: 3200 });
+    const i10 = prompt.indexOf('甲在钟楼发现了黄铜钥匙');
+    const i25 = prompt.indexOf('黄铜钥匙其实对应地下室铁门');
+    const i50 = prompt.indexOf('甲在钟楼把行李搬进值班室');
+    assert.ok(i10 > 0 && i25 > i10 && i50 > i25, `单角色提示词未按 10->25->50 升序排列:\n${prompt}`);
+}
+
+// 2. 多角色 buildSceneEpistemicPrompt：sharedLines 与 privateByNpc 均按楼层+orderIndex 升序且带时间锚点
+{
+    const g = new LongTermEpistemicGraph(null);
+    await g.ingestEvent({
+        event: { id: 's30', messageId: 30, timestamp: '第30楼', participants: ['甲', '乙'] },
+        facts: [{ id: 'sf30', content: '三十楼两人核对港务账本', entities: ['甲', '乙', '账本'], keywords: ['账本'] }],
+        epistemicGrants: [
+            { npcId: '甲', factId: 'sf30', sourceType: 'ACTOR' },
+            { npcId: '乙', factId: 'sf30', sourceType: 'ACTOR' }
+        ]
+    });
+    await g.ingestEvent({
+        event: { id: 's5', messageId: 5, timestamp: '第5楼', participants: ['甲', '乙'] },
+        facts: [
+            { id: 'sf5_a', orderIndex: 0, content: '五楼先签下港务借条', entities: ['甲', '乙', '借条'], keywords: ['账本', '借条'] },
+            { id: 'sf5_b', orderIndex: 1, content: '五楼随后把借条锁入铁盒', entities: ['甲', '乙', '铁盒'], keywords: ['账本', '铁盒'] }
+        ],
+        epistemicGrants: [
+            { npcId: '甲', factId: 'sf5_a', sourceType: 'ACTOR' },
+            { npcId: '乙', factId: 'sf5_a', sourceType: 'ACTOR' },
+            { npcId: '甲', factId: 'sf5_b', sourceType: 'ACTOR' },
+            { npcId: '乙', factId: 'sf5_b', sourceType: 'ACTOR' }
+        ]
+    });
+    await g.ingestEvent({
+        event: { id: 'p20', messageId: 20, timestamp: '第20楼', participants: ['甲'] },
+        facts: [{ id: 'pf20', content: '甲二十楼独自检查港务印章', entities: ['甲', '印章'], keywords: ['账本', '印章'] }],
+        epistemicGrants: [{ npcId: '甲', factId: 'pf20', sourceType: 'ACTOR' }]
+    });
+    await g.ingestEvent({
+        event: { id: 'p8', messageId: 8, timestamp: '第8楼', participants: ['甲'] },
+        facts: [{ id: 'pf8', content: '甲八楼偷偷抄录港务备份码', entities: ['甲', '备份码'], keywords: ['账本', '备份码'] }],
+        epistemicGrants: [{ npcId: '甲', factId: 'pf8', sourceType: 'ACTOR' }]
+    });
+
+    const scenePrompt = await g.buildSceneEpistemicPrompt(['甲', '乙'], 40, '港务 账本');
+    const iSf5a = scenePrompt.indexOf('五楼先签下港务借条');
+    const iSf5b = scenePrompt.indexOf('五楼随后把借条锁入铁盒');
+    const iSf30 = scenePrompt.indexOf('三十楼两人核对港务账本');
+    assert.ok(iSf5a > 0 && iSf5b > iSf5a && iSf30 > iSf5b, `sharedLines 未按 5(0)->5(1)->30 升序:\n${scenePrompt}`);
+    assert.ok(scenePrompt.includes('[第5楼 | 甲、乙 共知'), 'sharedLines 缺少第5楼时间锚点');
+    assert.ok(scenePrompt.includes('[第30楼 | 甲、乙 共知'), 'sharedLines 缺少第30楼时间锚点');
+
+    const iPf8 = scenePrompt.indexOf('甲八楼偷偷抄录港务备份码');
+    const iPf20 = scenePrompt.indexOf('甲二十楼独自检查港务印章');
+    assert.ok(iPf8 > 0 && iPf20 > iPf8, `privateByNpc 未按 8->20 升序:\n${scenePrompt}`);
+    assert.ok(scenePrompt.includes('[第8楼 | id='), 'privateByNpc 缺少第8楼时间锚点');
+    assert.ok(scenePrompt.includes('[第20楼 | id='), 'privateByNpc 缺少第20楼时间锚点');
+}
+
+// 3. 同源多切片回填（decodeBatch + partIndex）：0,1,2,1000,1001 经 serialize -> stripEmbeddings -> deserialize -> prompt 保持严格升序
+{
+    const longStory = '甲在广场点亮第一盏灯。'.repeat(550) + '甲在广场开启第二道门。'.repeat(200);
+    const sources = planSources({ chat: [{ is_user: false, name: '旁白', mes: longStory, send_date: 't0' }] }, '', null);
+    assert.equal(sources.length, 2, '超6000字单楼层应拆分为2个切片');
+    assert.equal(sources[0].partIndex, 0);
+    assert.equal(sources[1].partIndex, 1);
+
+    const raw0 = JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['甲'],
+            facts: [
+                { id: 'a', content: '切片零第一件事：点亮提灯', quote: '甲在广场点亮第一盏灯', entities: ['甲', '广场'], keywords: ['广场'] },
+                { id: 'b', content: '切片零第二件事：检查石阶', quote: '甲在广场点亮第一盏灯', entities: ['甲', '广场'], keywords: ['广场'] },
+                { id: 'c', content: '切片零第三件事：吹灭余烬', quote: '甲在广场点亮第一盏灯', entities: ['甲', '广场'], keywords: ['广场'] }
+            ],
+            grants: [
+                { npcId: '甲', factId: 'a', sourceType: 'ACTOR', quote: '甲在广场点亮第一盏灯' },
+                { npcId: '甲', factId: 'b', sourceType: 'ACTOR', quote: '甲在广场点亮第一盏灯' },
+                { npcId: '甲', factId: 'c', sourceType: 'ACTOR', quote: '甲在广场点亮第一盏灯' }
+            ]
+        }]
+    });
+    const raw1 = JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['甲'],
+            facts: [
+                { id: 'd', content: '切片一第一件事：转动铜环', quote: '甲在广场开启第二道门', entities: ['甲', '广场'], keywords: ['广场'] },
+                { id: 'e', content: '切片一第二件事：推开第二道门', quote: '甲在广场开启第二道门', entities: ['甲', '广场'], keywords: ['广场'] }
+            ],
+            grants: [
+                { npcId: '甲', factId: 'd', sourceType: 'ACTOR', quote: '甲在广场开启第二道门' },
+                { npcId: '甲', factId: 'e', sourceType: 'ACTOR', quote: '甲在广场开启第二道门' }
+            ]
+        }]
+    });
+
+    const d0 = decodeBatch(raw0, [sources[0]]);
+    const d1 = decodeBatch(raw1, [sources[1]]);
+    assert.deepEqual(d0[0].facts.map(f => f.orderIndex), [0, 1, 2]);
+    assert.deepEqual(d1[0].facts.map(f => f.orderIndex), [1000, 1001]);
+
+    const g1 = new LongTermEpistemicGraph(null);
+    // 故意先入库切片1，再入库切片0
+    await g1.ingestEvent(d1[0]);
+    await g1.ingestEvent(d0[0]);
+
+    const stripped = stripEmbeddingsFromSerialized(g1.serialize({ includeEmbeddings: true }));
+    const g2 = new LongTermEpistemicGraph(null);
+    g2.deserialize(stripped);
+
+    const ret = await g2.retrieveContextForNpc({ npcId: '甲', queryText: '广场', currentMsgId: 5 });
+    const prompt = g2.buildEpistemicPrompt({ npcId: '甲', activeFacts: ret.activeFacts });
+    const idxList = [
+        '切片零第一件事：点亮提灯',
+        '切片零第二件事：检查石阶',
+        '切片零第三件事：吹灭余烬',
+        '切片一第一件事：转动铜环',
+        '切片一第二件事：推开第二道门'
+    ].map(s => prompt.indexOf(s));
+    for (let i = 1; i < idxList.length; i++) {
+        assert.ok(idxList[i - 1] > 0 && idxList[i] > idxList[i - 1], `切片顺序错乱: ${JSON.stringify(idxList)}\n${prompt}`);
+    }
+}
+
+// 4. 倒序入库（先实时入库 20~30 楼，再回填 0~19 楼）：注入提示词仍严格 0~19 在 20~30 之前
+{
+    const g = new LongTermEpistemicGraph(null);
+    await g.ingestEvent({
+        event: { id: 'rt25', messageId: 25, timestamp: '第25楼', participants: ['甲'] },
+        facts: [{ id: 'f25', content: '二十五楼甲在码头登船', entities: ['甲', '码头'], keywords: ['码头'] }],
+        epistemicGrants: [{ npcId: '甲', factId: 'f25', sourceType: 'ACTOR' }]
+    });
+    await g.ingestEvent({
+        event: { id: 'bf10', messageId: 10, timestamp: '第10楼', participants: ['甲'] },
+        facts: [{ id: 'f10', content: '十楼甲在码头购票', entities: ['甲', '码头'], keywords: ['码头'] }],
+        epistemicGrants: [{ npcId: '甲', factId: 'f10', sourceType: 'ACTOR' }]
+    });
+    const ret = await g.retrieveContextForNpc({ npcId: '甲', queryText: '码头', currentMsgId: 30 });
+    const prompt = g.buildEpistemicPrompt({ npcId: '甲', activeFacts: ret.activeFacts });
+    assert.ok(prompt.indexOf('十楼甲在码头购票') < prompt.indexOf('二十五楼甲在码头登船'), '倒序入库后提示词仍应 10 楼在前 25 楼在后');
+}
+
+// 5. 延迟获知传闻（第 12 楼事件在第 40 楼听说 vs 第 30 楼亲历事件）：按事件发生先后（12 在 30 前）排列，并明确标注 第12楼事件·第40楼获知
+{
+    const g = new LongTermEpistemicGraph(null);
+    await g.ingestEvent({
+        event: { id: 'e12', messageId: 12, timestamp: '第12楼', participants: ['乙'] },
+        facts: [{ id: 'f12', content: '仓库北门暗锁已经生锈', entities: ['仓库', '暗锁'], keywords: ['仓库'] }],
+        epistemicGrants: [{ npcId: '乙', factId: 'f12', sourceType: 'ACTOR' }]
+    });
+    g.applyGrants([{
+        npcId: '甲',
+        factId: 'f12',
+        sourceType: 'HEARSAY',
+        sourceNpc: '乙',
+        learnedAtMsg: 40,
+        distortedContent: '乙转告甲仓库北门暗锁早在十二楼前就生锈了'
+    }]);
+    await g.ingestEvent({
+        event: { id: 'e30', messageId: 30, timestamp: '第30楼', participants: ['甲'] },
+        facts: [{ id: 'f30', content: '甲在仓库南门换了新锁', entities: ['甲', '仓库'], keywords: ['仓库'] }],
+        epistemicGrants: [{ npcId: '甲', factId: 'f30', sourceType: 'ACTOR' }]
+    });
+
+    const label = formatChronologicalLabel(g.facts.get('f12'), g.knowledgeEdges.get('甲').get('f12'));
+    assert.equal(label, '第12楼事件·第40楼获知');
+
+    const ret = await g.retrieveContextForNpc({ npcId: '甲', queryText: '仓库', currentMsgId: 45 });
+    const prompt = g.buildEpistemicPrompt({ npcId: '甲', activeFacts: ret.activeFacts });
+    assert.ok(prompt.includes('第12楼事件·第40楼获知'), `缺少延迟获知标注:\n${prompt}`);
+    assert.ok(
+        prompt.indexOf('乙转告甲仓库北门暗锁') < prompt.indexOf('甲在仓库南门换了新锁'),
+        `第12楼事件(第40楼获知)应在第30楼亲历事件之前:\n${prompt}`
+    );
+    assert.ok(compareFactsChronologically(g.facts.get('f12'), g.facts.get('f30')) < 0);
+
+    // 6. 群像场景共知行：后获知的 甲(第40楼听说) 排在先目击的 乙(第12楼) 之前时，共知行仍按事件本身第12楼标注，不借用个人第40楼获知
+    const sceneDelayed = await g.buildSceneEpistemicPrompt(['甲', '乙'], 45, '仓库');
+    assert.ok(sceneDelayed.includes('[第12楼 | 甲、乙 共知'), `共知行应标注第12楼:\n${sceneDelayed}`);
+    assert.ok(!sceneDelayed.includes('第12楼事件·第40楼获知 | 甲、乙 共知'), `共知行不应误标单人第40楼获知:\n${sceneDelayed}`);
+}
+
+console.log('verify_chronological_order: ALL PASSED');

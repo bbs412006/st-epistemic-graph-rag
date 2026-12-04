@@ -1246,6 +1246,7 @@ const wandActions = {
                 factId: fact.id,
                 shortId: fact.shortId || fact.id,
                 messageId: fact.messageId,
+                orderIndex: Number.isInteger(fact.orderIndex) ? fact.orderIndex : 0,
                 content: fact.content,
                 distortedContent: edge.distortedContent || null,
                 isSecret: Boolean(fact.isSecret),
@@ -1255,7 +1256,7 @@ const wandActions = {
                 conflictRumor: edge.conflictRumor || null
             });
         }
-        items.sort((a, b) => (b.messageId - a.messageId) || (b.learnedAtMsg - a.learnedAtMsg));
+        items.sort((a, b) => (b.messageId - a.messageId) || ((b.orderIndex ?? 0) - (a.orderIndex ?? 0)) || (b.learnedAtMsg - a.learnedAtMsg));
         let unauthorizedSecretCount = 0;
         for (const fact of graph.facts.values()) {
             if (!fact.isSecret) continue;
