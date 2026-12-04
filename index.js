@@ -20,12 +20,13 @@ import {
     filterConvertedArchive,
     extractJsonPayload,
     extractLastJsonPayload,
+    buildEscapedBackfillPrompt,
     floorStamp,
     NARRATIVE_STRIP_RE,
     QUERY_NOISE_TAG_RE
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
-import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
+import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi, detectTransAmKernel, buildBackfillSystemPrompt } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
 import {
@@ -68,6 +69,7 @@ const defaultSettings = {
     backfillMode: 'gap',
     autoHideCoveredFloors: true,
     showHaroFab: true,
+    skipRefusedSources: false,
     summaryApi: { mode: 'tavern' },
     vectorApi: { mode: 'disabled' }
 };
@@ -168,8 +170,11 @@ function log(...args) {
 
 function toast(msg, level = 'info') {
     try {
-        if (typeof toastr !== 'undefined' && toastr[level]) toastr[level](msg, 'Epistemic GraphRAG', { timeOut: 4000 });
-        else console.log(MODULE, msg);
+        if (typeof toastr !== 'undefined' && toastr[level]) {
+            toastr[level](msg, '哈罗记忆库', { timeOut: level === 'error' ? 7000 : 4000 });
+        } else {
+            console.log(MODULE, msg);
+        }
     } catch { /* ignore */ }
 }
 
@@ -599,10 +604,49 @@ async function startBackfill(mode = 'gap') {
     let completed = 0;
     let lastHeadKey = '';
     let stagnantHeadCount = 0;
+    const skippedKeys = new Set();
+    let skippedRefusedCount = 0;
+    const decodeWithKnown = (rawOut, targetBatch) => decodeBatch(rawOut, targetBatch, {
+        hasKnownFact: (npc, id) => {
+            const resolvedNpc = graph.resolveNpcId(npc);
+            const fact = graph.resolveFactRef(id);
+            return Boolean(fact && graph.knowledgeEdges.get(resolvedNpc)?.has(fact.id));
+        }
+    });
+    const runSingleAttempt = async (targetBatch, { escaped = false } = {}) => {
+        const apiCfg = getSettings().summaryApi || { mode: 'tavern' };
+        const transAmActive = detectTransAmKernel() && (apiCfg.mode === 'tavern' || apiCfg.mode === 'profile');
+        const useInternalEscape = escaped && !transAmActive;
+        const baseSys = buildBackfillSystemPrompt(extractionRules, {
+            mode: apiCfg.mode,
+            customSystemPrefix: apiCfg.customSystemPrefix
+        });
+        const attemptSysPrompt = escaped
+            ? `${baseSys}\n\nRETRY NOTE: Previous attempt was refused or malformed. Use strictly neutral, concise, non-graphic archival summaries in "content" and shortest clean anchor substrings in "quote". Output ONLY valid JSON.`
+            : baseSys;
+        const prompt = useInternalEscape
+            ? buildEscapedBackfillPrompt(targetBatch)
+            : targetBatch.map((s, i) => 'SOURCE ' + i + '\n' + s.text).join('\n\n');
+        const raw = await generateSummary(apiCfg, {
+            systemPrompt: attemptSysPrompt,
+            prompt,
+            signal: controller?.signal,
+            timeoutMs: 300000
+        }, ctx);
+        if (!active()) return { aborted: true, decoded: [] };
+        try {
+            return { aborted: false, decoded: decodeWithKnown(raw, targetBatch) };
+        } catch (decodeErr) {
+            console.error(MODULE, '回填模型原始输出:', raw);
+            throw decodeErr;
+        }
+    };
+    const isRecoverableDecodeError = err => ['MODEL_REFUSAL', 'INVALID_JSON', 'EMPTY_OUTPUT'].includes(err?.code);
     try {
         while (active()) {
             const sources = await readSources();
-            const batch = nextBatch(sources, graph, 2, 3600);
+            const eligibleSources = skippedKeys.size ? sources.filter(s => !skippedKeys.has(s.key)) : sources;
+            const batch = nextBatch(eligibleSources, graph, 2, 3600);
             const keys = new Set(sources.map(s => s.key));
             const obsolete = [...graph.events.values()].filter(e => e.backfill && !keys.has(e.id) && (!onlyBook || e.backfill.book)).map(e => e.id);
             if (!batch.length && !obsolete.length) {
@@ -616,25 +660,61 @@ async function startBackfill(mode = 'gap') {
             if (batch.length) {
                 const savedCount = sources.filter(s => graph.events.get(s.key)?.backfill?.stamp === s.stamp).length;
                 setProgress('提取中：已保存 ' + savedCount + '/' + sources.length + ' 个来源；正在处理本批 ' + batch.length + ' 个…');
-                const prompt = batch.map((s, i) => 'SOURCE ' + i + '\n' + s.text).join('\n\n');
-                const raw = await generateSummary(getSettings().summaryApi, {
-                    systemPrompt: extractionRules,
-                    prompt,
-                    signal: controller?.signal,
-                    timeoutMs: 300000
-                }, ctx);
-                if (!active()) break;
-                decoded = decodeBatch(raw, batch, {
-                    hasKnownFact: (npc, id) => {
-                        const resolvedNpc = graph.resolveNpcId(npc);
-                        const fact = graph.resolveFactRef(id);
-                        return Boolean(fact && graph.knowledgeEdges.get(resolvedNpc)?.has(fact.id));
+                let activeBatch = batch;
+                let attemptRes = null;
+                let lastErr = null;
+                try {
+                    attemptRes = await runSingleAttempt(activeBatch, { escaped: false });
+                } catch (err) {
+                    lastErr = err;
+                    if (!active() || err?.name === 'AbortError') throw err;
+                    if (isRecoverableDecodeError(err)) {
+                        setProgress('检测到模型拒答/格式异常，正在切换编码防拒答模式重试…');
+                        try {
+                            attemptRes = await runSingleAttempt(activeBatch, { escaped: true });
+                            lastErr = null;
+                        } catch (escErr) {
+                            lastErr = escErr;
+                            if (!active() || escErr?.name === 'AbortError') throw escErr;
+                        }
                     }
-                });
+                    if (!attemptRes && activeBatch.length > 1) {
+                        activeBatch = [batch[0]];
+                        setProgress('本批拆分为单条来源继续尝试…');
+                        try {
+                            attemptRes = await runSingleAttempt(activeBatch, { escaped: false });
+                            lastErr = null;
+                        } catch (singleErr) {
+                            lastErr = singleErr;
+                            if (!active() || singleErr?.name === 'AbortError') throw singleErr;
+                            if (isRecoverableDecodeError(singleErr)) {
+                                setProgress('单条来源切换编码防拒答模式重试…');
+                                try {
+                                    attemptRes = await runSingleAttempt(activeBatch, { escaped: true });
+                                    lastErr = null;
+                                } catch (singleEscErr) {
+                                    lastErr = singleEscErr;
+                                    if (!active() || singleEscErr?.name === 'AbortError') throw singleEscErr;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (lastErr) {
+                    if (lastErr?.code === 'MODEL_REFUSAL' && getSettings().skipRefusedSources === true) {
+                        for (const item of activeBatch) skippedKeys.add(item.key);
+                        skippedRefusedCount += activeBatch.length;
+                        setProgress(`已跳过 ${skippedRefusedCount} 条模型拒答来源，继续提取…`);
+                        continue;
+                    }
+                    throw lastErr;
+                }
+                if (attemptRes?.aborted || !active()) break;
+                decoded = attemptRes.decoded;
                 const decodedKeys = new Set(decoded.map(item => item.event.id));
-                if (!decodedKeys.has(batch[0].key)) {
-                    stagnantHeadCount = lastHeadKey === batch[0].key ? stagnantHeadCount + 1 : 1;
-                    lastHeadKey = batch[0].key;
+                if (!decodedKeys.has(activeBatch[0].key)) {
+                    stagnantHeadCount = lastHeadKey === activeBatch[0].key ? stagnantHeadCount + 1 : 1;
+                    lastHeadKey = activeBatch[0].key;
                     if (stagnantHeadCount >= 2) {
                         throw Error('同一来源连续 2 次未能解码任何有效记忆，已停止以避免死循环');
                     }
@@ -678,6 +758,8 @@ async function startBackfill(mode = 'gap') {
         if (job.stop) {
             setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');
             toast('已停止提取；已保存 ' + completed + ' 个来源，可恢复', 'info');
+        } else if (skippedRefusedCount > 0) {
+            setProgress(`回填完成；处理 ${completed} 个来源（已跳过 ${skippedRefusedCount} 条拒答来源）`);
         } else {
             setProgress('回填完成；处理 ' + completed + ' 个来源');
         }
@@ -1120,7 +1202,7 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab'];
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources'];
         for (const key of allowed) {
             if (patch[key] !== undefined) s[key] = patch[key];
         }

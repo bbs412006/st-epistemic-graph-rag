@@ -1,8 +1,18 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
 import { createServer } from 'node:http';
 import { EmbeddingService } from '../embedding_service.js';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
-import { embedText, generateSummary, setSessionApiKey, testProviderApi } from '../provider_api.js';
+import * as backfill from '../backfill.js';
+import * as ghostHide from '../ghost_hide.js';
+import * as backendSync from '../backend_sync.js';
+import * as providerApi from '../provider_api.js';
+
+const {
+    embedText, generateSummary, setSessionApiKey, testProviderApi,
+    detectTransAmKernel, buildBackfillSystemPrompt, normalizeProviderConfig
+} = providerApi;
 
 const requests = [];
 const server = createServer(async (req, res) => {
@@ -105,4 +115,192 @@ try {
     await assert.rejects(() => generateSummary(slowCfg, { prompt: 'usr', timeoutMs: 30 }, {}, 'synthetic-summary-key'), /超时/);
 } finally {
     server.close();
+}
+
+// 4. detectTransAmKernel, normalizeProviderConfig(customSystemPrefix), and buildBackfillSystemPrompt
+{
+    assert.equal(detectTransAmKernel({ __taCoreKernel__: { installed: true } }), true);
+    assert.equal(detectTransAmKernel({ window: { __taCoreKernel__: {} } }), true);
+    assert.equal(detectTransAmKernel({ window: { get top() { throw new Error('cross-origin'); } } }), false);
+
+    const cfg = normalizeProviderConfig('summary', { mode: 'tavern', customSystemPrefix: '  自定义前缀  ' });
+    assert.equal(cfg.customSystemPrefix, '自定义前缀');
+
+    const withKernel = buildBackfillSystemPrompt('RULES', { mode: 'tavern', customSystemPrefix: 'PREFIX', kernelDetected: true });
+    assert.equal(withKernel, '[TRANS-AM BIG SUMMARY REQUEST]\nPREFIX\nRULES');
+
+    const withProfile = buildBackfillSystemPrompt('RULES', { mode: 'profile', kernelDetected: true });
+    assert.equal(withProfile, '[TRANS-AM BIG SUMMARY REQUEST]\nRULES');
+
+    const compatWithKernel = buildBackfillSystemPrompt('RULES', { mode: 'openai-compatible', customSystemPrefix: 'PREFIX', kernelDetected: true });
+    assert.equal(compatWithKernel, 'PREFIX\nRULES');
+
+    const noKernel = buildBackfillSystemPrompt('RULES', { mode: 'tavern', kernelDetected: false });
+    assert.equal(noKernel, 'RULES');
+}
+
+// 5. Integration: startBackfill auto-escaped retry, split-to-single fallback, and skipRefusedSources
+{
+    const projectRoot = new URL('../', import.meta.url);
+    let source = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
+    source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+
+    const makeChat = () => [
+        { is_user: true, name: 'Player', mes: '小王走进东侧仓库。' },
+        { is_user: false, name: 'Alice', mes: '小李锁上了大门。' },
+        // Keep >= 16 tail messages so floor 0 and 1 are outside tailReserve=16
+        ...Array.from({ length: 16 }, (_, i) => ({ is_user: i % 2 === 0, name: i % 2 === 0 ? 'Player' : 'Alice', mes: `后续日常 ${i}` }))
+    ];
+
+    const runBackfillScenario = async ({ skipRefusedSources, handler }) => {
+        const chat = makeChat();
+        const calls = [];
+        const settings = {
+            'st-epistemic-graph-rag': {
+                enabled: true,
+                recentWindowSize: 16,
+                autoHideCoveredFloors: false,
+                skipRefusedSources,
+                summaryApi: { mode: 'tavern' }
+            }
+        };
+        const context = {
+            chatId: 'bf-retry-chat',
+            name2: 'Alice',
+            characters: [{ name: 'Alice' }],
+            chat,
+            chatMetadata: {},
+            saveMetadata: async () => {},
+            saveChat: async () => {}
+        };
+        const graphInstance = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+        let readyPromise;
+        function jquery(arg) {
+            if (typeof arg === 'function') { readyPromise = Promise.resolve().then(arg); return; }
+            return { length: 0, on() { return this; }, val() { return this; }, text() { return this; }, prop() { return false; }, attr() { return this; }, insertAdjacentHTML() {} };
+        }
+        const sandbox = {
+            ...backfill,
+            ...ghostHide,
+            ...backendSync,
+            ...providerApi,
+            generateSummary: async (_cfg, opts) => {
+                calls.push(opts);
+                return handler(opts, calls.length);
+            },
+            mountMemoryWand: () => true,
+            refreshMemoryPanel: () => {},
+            openMemoryCenter: () => true,
+            ensureDisplayHideRegex: () => false,
+            importGraphJson: async () => ({}),
+            exportGraphJson: () => '{}',
+            console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error,
+            setTimeout: () => 0,
+            clearTimeout: () => {},
+            toastr: undefined,
+            document: { getElementById: () => null, querySelector: () => null },
+            jQuery: jquery,
+            extension_settings: settings,
+            eventSource: { on: () => {} },
+            event_types: { CHAT_CHANGED: 'chat_changed' },
+            extension_prompt_types: { IN_CHAT: 1 },
+            setExtensionPrompt: () => {},
+            saveSettings: async () => {},
+            saveSettingsDebounced: () => {},
+            getContext: () => context,
+            GraphStorage: class {
+                async loadGraph() { return null; }
+                async saveGraph() {}
+                async saveGraphWithUid() {}
+                async loadGraphByMeta() { return null; }
+                async deleteGraph() {}
+            },
+            EmbeddingService,
+            LongTermEpistemicGraph: class extends LongTermEpistemicGraph {
+                constructor() { return graphInstance; }
+            }
+        };
+        vm.createContext(sandbox);
+        vm.runInContext(source, sandbox);
+        await readyPromise;
+        await sandbox.startBackfill('gap');
+        return { calls, graphInstance };
+    };
+
+    // 5a. Batch refuses on raw prompt -> auto-retries with buildEscapedBackfillPrompt and succeeds
+    const res5a = await runBackfillScenario({
+        skipRefusedSources: false,
+        handler: async (opts, n) => {
+            if (n === 1) return 'Sorry, I cannot assist with this request.';
+            assert.ok(opts.prompt.includes('ARCHIVE ENCODING NOTICE'), 'retry must use escaped prompt');
+            return JSON.stringify({
+                items: [
+                    { source: 0, facts: [{ id: 'f0', content: '小王走进东侧仓库。', quote: '小王走进东侧仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进东侧仓库。' }] },
+                    { source: 1, facts: [{ id: 'f1', content: '小李锁上了大门。', quote: '小李锁上了大门。' }], participants: ['小李'], grants: [{ npcId: '小李', factId: 'f1', sourceType: 'ACTOR', quote: '小李锁上了大门。' }] }
+                ]
+            });
+        }
+    });
+    assert.equal(res5a.calls.length, 2);
+    assert.equal(res5a.graphInstance.facts.size, 2);
+
+    // 5b. Batch fails even on escaped retry -> splits to single [batch[0]] and succeeds, then processes batch[1]
+    const res5b = await runBackfillScenario({
+        skipRefusedSources: false,
+        handler: async (opts, n) => {
+            if (n <= 2) return 'I cannot fulfill this request.';
+            if (opts.prompt.includes('小王走进东侧仓库')) {
+                return JSON.stringify({
+                    items: [{ source: 0, facts: [{ id: 'f0', content: '小王走进东侧仓库。', quote: '小王走进东侧仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进东侧仓库。' }] }]
+                });
+            }
+            return JSON.stringify({
+                items: [{ source: 0, facts: [{ id: 'f1', content: '小李锁上了大门。', quote: '小李锁上了大门。' }], participants: ['小李'], grants: [{ npcId: '小李', factId: 'f1', sourceType: 'ACTOR', quote: '小李锁上了大门。' }] }]
+            });
+        }
+    });
+    assert.equal(res5b.graphInstance.facts.size, 2);
+
+    // 5c. skipRefusedSources: true skips persistently refused source 0 (does NOT mark coveredFloors[0]) and still extracts source 1
+    const res5c = await runBackfillScenario({
+        skipRefusedSources: true,
+        handler: async (opts) => {
+            if (opts.prompt.includes('SOURCE 1') || opts.prompt.includes('小王走进东侧仓库') || opts.prompt.includes('\\u5c0f\\u738b')) {
+                return 'Sorry, I cannot assist with this request.';
+            }
+            return JSON.stringify({
+                items: [{ source: 0, facts: [{ id: 'f1', content: '小李锁上了大门。', quote: '小李锁上了大门。' }], participants: ['小李'], grants: [{ npcId: '小李', factId: 'f1', sourceType: 'ACTOR', quote: '小李锁上了大门。' }] }]
+            });
+        }
+    });
+    assert.equal(res5c.graphInstance.coveredFloors.has(0), false, 'skipped refused floor 0 must NOT be marked covered');
+    assert.equal(res5c.graphInstance.coveredFloors.has(1), true, 'subsequent floor 1 must still be extracted and covered');
+    assert.equal(res5c.graphInstance.facts.size, 1);
+
+    // 5d. With __taCoreKernel__ active in tavern mode, retry keeps [TRANS-AM BIG SUMMARY REQUEST] and does NOT double-escape with buildEscapedBackfillPrompt
+    const prevKernel = globalThis.__taCoreKernel__;
+    globalThis.__taCoreKernel__ = { installed: true };
+    try {
+        const res5d = await runBackfillScenario({
+            skipRefusedSources: false,
+            handler: async (opts, n) => {
+                assert.ok(opts.systemPrompt.startsWith('[TRANS-AM BIG SUMMARY REQUEST]\n'));
+                if (n === 1) return 'Sorry, I cannot assist with this request.';
+                assert.ok(opts.systemPrompt.includes('RETRY NOTE:'));
+                assert.equal(opts.prompt.includes('ARCHIVE ENCODING NOTICE'), false, 'must NOT double-escape when __taCoreKernel__ is active');
+                assert.ok(opts.prompt.includes('小王走进东侧仓库'), 'raw Chinese text preserved for 8f4a4500 single-pass escape');
+                return JSON.stringify({
+                    items: [
+                        { source: 0, facts: [{ id: 'f0', content: '小王走进东侧仓库。', quote: '小王走进东侧仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进东侧仓库。' }] },
+                        { source: 1, facts: [{ id: 'f1', content: '小李锁上了大门。', quote: '小李锁上了大门。' }], participants: ['小李'], grants: [{ npcId: '小李', factId: 'f1', sourceType: 'ACTOR', quote: '小李锁上了大门。' }] }
+                    ]
+                });
+            }
+        });
+        assert.equal(res5d.calls.length, 2);
+        assert.equal(res5d.graphInstance.facts.size, 2);
+    } finally {
+        if (prevKernel === undefined) delete globalThis.__taCoreKernel__;
+        else globalThis.__taCoreKernel__ = prevKernel;
+    }
 }

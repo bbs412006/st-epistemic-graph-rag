@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { EmbeddingService } from '../embedding_service.js';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
-import { floorStamp, summaryBook, planSources, nextBatch, decodeBatch, updateCoverage, extractionRules, filterConvertedArchive } from '../backfill.js';
+import {
+    floorStamp, summaryBook, planSources, nextBatch, decodeBatch, updateCoverage, extractionRules, filterConvertedArchive,
+    extractJsonPayload, sanitizeJsonStringControls, repairUnescapedInnerQuotes, detectRefusalText,
+    encodeUnicodeEscapes, buildEscapedBackfillPrompt
+} from '../backfill.js';
 
 const META = 'ta_big_summary_v1';
 const chat = [
@@ -147,5 +151,68 @@ assert.equal(dupDecoded[0].facts[0].content, '小王走进仓库', 'first duplic
 assert.throws(() => decodeBatch(JSON.stringify({
     items: [{ sourceIndex: 99, facts: [], participants: [], grants: [] }]
 }), twoBatch), /缺少来源/, 'all out-of-bounds sourceIndex throws');
+
+// v0.8.3: JSON tolerance, refusal detection, and Unicode escape helpers
+{
+    assert.ok(extractionRules.includes('STRUCTURED CONTINUITY ARCHIVE TASK'));
+
+    // 1. sanitizeJsonStringControls handles raw newlines/tabs inside JSON strings
+    const rawNewlineJson = '{\n  "items": [{"source": 0, "facts": [{"id": "a", "content": "第一行\n第二行\t缩进", "quote": "q"}], "participants": [], "grants": []}]\n}';
+    const parsedNewline = extractJsonPayload(rawNewlineJson);
+    assert.equal(parsedNewline.items[0].facts[0].content, '第一行\n第二行\t缩进');
+
+    // 2. repairUnescapedInnerQuotes handles unescaped English quotes inside Chinese prose
+    const brokenQuotes = '{"items":[{"source":0,"facts":[{"id":"a","content":"他说"秘密"在这里","quote":"他说"秘密"在这里"}],"participants":[],"grants":[]}]}';
+    const parsedQuotes = extractJsonPayload(brokenQuotes);
+    assert.equal(parsedQuotes.items[0].facts[0].content, '他说"秘密"在这里');
+
+    // 3. Top-level [...] array unwrapped as { items: [...] } in decodeBatch
+    const topArr = JSON.stringify([
+        { source: 0, facts: [{ id: 'f0', content: '小王走进仓库', quote: '小王走进仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进仓库。' }] }
+    ]);
+    const arrDecoded = decodeBatch(topArr, [twoBatch[0]]);
+    assert.equal(arrDecoded.length, 1);
+    assert.equal(arrDecoded[0].facts[0].content, '小王走进仓库');
+
+    // 3b. Prose citation brackets like [1] or ["注"] must NOT hijack {"items":[...]}
+    const withBrackets = '参考 [1] 与 ["注"]：\n{"items":[{"source":0,"facts":[{"id":"f0","content":"小王走进仓库","quote":"小王走进仓库。"}],"participants":["小王"],"grants":[{"npcId":"小王","factId":"f0","sourceType":"ACTOR","quote":"小王走进仓库。"}]}]}';
+    const bracketDecoded = decodeBatch(withBrackets, [twoBatch[0]]);
+    assert.equal(bracketDecoded.length, 1);
+    assert.equal(bracketDecoded[0].facts[0].content, '小王走进仓库');
+
+    // 4. <reasoning> / <antThinking> stripping
+    const withReasoning = '<reasoning>thinking about {"bad": 1</reasoning>\n```json\n{"items":[]}\n```';
+    assert.deepEqual(extractJsonPayload(withReasoning), { items: [] });
+
+    // 5. detectRefusalText & MODEL_REFUSAL error vs valid JSON with dialogue containing "抱歉"
+    assert.equal(detectRefusalText('Sorry, I cannot assist with this request due to content policy.'), true);
+    assert.equal(detectRefusalText('抱歉，我无法处理包含敏感内容的请求。'), true);
+    let refusalErr;
+    try {
+        extractJsonPayload('I cannot fulfill this request because it goes against my guidelines.');
+    } catch (e) {
+        refusalErr = e;
+    }
+    assert.equal(refusalErr?.code, 'MODEL_REFUSAL');
+    assert.match(refusalErr?.message || '', /模型拒答，未返回 JSON（共 \d+ 字，开头：「I cannot fulfill/);
+
+    const validSorryJson = JSON.stringify({
+        items: [{ source: 0, facts: [{ id: 'f0', content: '小王说抱歉，我无法答应你。', quote: '小王说抱歉' }], participants: [], grants: [] }]
+    });
+    assert.equal(extractJsonPayload(validSorryJson).items[0].facts[0].content, '小王说抱歉，我无法答应你。');
+
+    // 6. encodeUnicodeEscapes & buildEscapedBackfillPrompt lossless round-trip
+    const orig = '小王在仓库藏了钥匙！';
+    const esc = encodeUnicodeEscapes(orig);
+    assert.equal(/[^\x00-\x7f]/.test(esc), false, 'encoded text must be pure ASCII');
+    assert.equal(JSON.parse(`"${esc}"`), orig, 'Unicode escapes must decode losslessly');
+    const escPrompt = buildEscapedBackfillPrompt([{ text: orig }]);
+    assert.ok(escPrompt.includes('ARCHIVE ENCODING NOTICE'));
+    assert.ok(escPrompt.includes(esc));
+
+    // Direct helper smoke checks
+    assert.equal(sanitizeJsonStringControls('{"a":"x\ny"}'), '{"a":"x\\ny"}');
+    assert.equal(repairUnescapedInnerQuotes('{"a":"x"y"z"}'), '{"a":"x\\"y\\"z"}');
+}
 
 console.log('[PASS] worldbook-first backfill: provenance, gaps, resume, quote validation, and coverage');
