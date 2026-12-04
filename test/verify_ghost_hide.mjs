@@ -11,6 +11,7 @@ import {
 } from '../ghost_hide.js';
 import * as backfill from '../backfill.js';
 import * as ghostHide from '../ghost_hide.js';
+import * as backendSync from '../backend_sync.js';
 import { EmbeddingService } from '../embedding_service.js';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 
@@ -332,6 +333,7 @@ function makeCoveredGraph(rawChat, skipFloors = new Set()) {
     const sandbox = {
         ...backfill,
         ...ghostHide,
+        ...backendSync,
         mountMemoryWand: () => true,
         refreshMemoryPanel: () => {},
         openMemoryCenter: () => true,

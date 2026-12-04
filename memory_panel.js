@@ -261,6 +261,17 @@ function backfillTabHtml(state = {}) {
     </section>`;
 }
 
+function formatBackendSyncText(inspector = {}) {
+    const status = inspector.backendSyncStatus || 'idle';
+    const bytes = Number(inspector.backendSyncBytes) || 0;
+    const kb = Math.max(1, Math.round(bytes / 1024));
+    if (status === 'synced') return `已自动同步到酒馆后端（${kb} KB）`;
+    if (status === 'pending') return '正在同步到酒馆后端…';
+    if (status === 'too_large') return `后端快照超限（${kb} KB，仅保留本地 IndexedDB）`;
+    if (status === 'error') return `后端同步失败（${inspector.backendSyncError || '仅保留本地 IndexedDB'}）`;
+    return '待同步（有新记忆更新时自动同步到酒馆后端）';
+}
+
 function settingsTabHtml(state = {}) {
     const s = state.settings || {};
     const speakerMode = s.speakerMode || 'follow';
@@ -344,6 +355,12 @@ function settingsTabHtml(state = {}) {
 
       <section class="egm-settings-card egm-backup-card">
         <h3 class="egm-section-title">数据备份与重置</h3>
+        <div class="egm-hint-text" data-state="backendSync" style="margin-bottom:6px;font-size:12px;opacity:.88;">
+          酒馆后端同步状态：${escapeHtml(formatBackendSyncText(state.inspector))}
+        </div>
+        <div class="egm-hint-text" style="margin-bottom:10px;font-size:12px;opacity:.75;">
+          每次记忆更新都会自动同步轻量正文到酒馆后端聊天存档，换设备/清浏览器不会丢；导出 .json 可额外保留完整向量。
+        </div>
         <div class="egm-backup-bar">
           <div class="egm-actions">
             <button class="menu_button" type="button" data-action="exportCompact">导出记忆备份 (.json)</button>
@@ -907,6 +924,8 @@ export function refreshMemoryPanel() {
     if (countsNode) countsNode.textContent = `${npcCount} 位角色 · ${factCount} 条记忆 · 已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼`;
     const coverageNode = panel.querySelector('[data-state="coverageCounts"]');
     if (coverageNode) coverageNode.textContent = `已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼`;
+    const backendSyncNode = panel.querySelector('[data-state="backendSync"]');
+    if (backendSyncNode) backendSyncNode.textContent = `酒馆后端同步状态：${formatBackendSyncText(inspector)}`;
 
     const s = state.settings || {};
     const recentWindowNode = panel.querySelector('[data-state="recentWindow"]');
