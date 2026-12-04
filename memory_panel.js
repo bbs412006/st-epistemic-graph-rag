@@ -496,12 +496,42 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         return;
     }
 
+    const inspectedCache = new Map();
+    const getInspectedNpc = (id) => {
+        if (!inspectedCache.has(id)) {
+            inspectedCache.set(id, actions?.inspectNpc?.(id));
+        }
+        return inspectedCache.get(id);
+    };
+
     if (!selectedNpcId || !npcs.some(n => n.id === selectedNpcId)) {
-        const active = inspector.activeSpeaker;
-        selectedNpcId = (active && npcs.some(n => n.id === active)) ? active : npcs[0].id;
+        const active = String(inspector.activeSpeaker || '').trim();
+        const activeLower = active.toLowerCase();
+        const matchedActive = active ? npcs.find(n =>
+            n.id === active ||
+            n.name === active ||
+            (Array.isArray(n.aliases) && n.aliases.includes(active)) ||
+            n.id.toLowerCase() === activeLower ||
+            String(n.name || '').toLowerCase() === activeLower ||
+            (Array.isArray(n.aliases) && n.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === activeLower))
+        ) : null;
+        if (matchedActive) {
+            selectedNpcId = matchedActive.id;
+        } else {
+            let bestId = npcs[0].id;
+            let bestCount = -1;
+            for (const n of npcs) {
+                const count = Array.isArray(getInspectedNpc(n.id)?.items) ? getInspectedNpc(n.id).items.length : 0;
+                if (count > bestCount) {
+                    bestCount = count;
+                    bestId = n.id;
+                }
+            }
+            selectedNpcId = bestId;
+        }
     }
 
-    const inspected = actions?.inspectNpc?.(selectedNpcId);
+    const inspected = getInspectedNpc(selectedNpcId);
 
     if (!listOnly) {
         npcSelect.innerHTML = npcs
@@ -510,7 +540,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
 
         if (pillsNode) {
             pillsNode.innerHTML = npcs.map(n => {
-                const inspectedNpc = n.id === selectedNpcId ? inspected : actions?.inspectNpc?.(n.id);
+                const inspectedNpc = getInspectedNpc(n.id);
                 const count = Array.isArray(inspectedNpc?.items) ? inspectedNpc.items.length : 0;
                 const isActive = n.id === selectedNpcId;
                 return `<button type="button" class="egm-npc-pill ${isActive ? 'is-active' : ''}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}">${escapeHtml(n.name || n.id)} <span class="egm-pill-count">${count}</span></button>`;

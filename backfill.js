@@ -135,8 +135,39 @@ function cleanTrailingCommas(jsonText) {
     return out;
 }
 
-function tryParseJson(candidate) {
-    const cleaned = cleanTrailingCommas(sanitizeJsonStringControls(candidate.trim()));
+export function stripJsonComments(text) {
+    let out = '';
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (inString) {
+            out += ch;
+            if (escaped) escaped = false;
+            else if (ch === '\\') escaped = true;
+            else if (ch === '"') inString = false;
+            continue;
+        }
+        if (ch === '"') {
+            inString = true;
+            out += ch;
+            continue;
+        }
+        if (ch === '/' && text[i + 1] === '/') {
+            i += 2;
+            while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++;
+            if (i < text.length) out += text[i];
+            continue;
+        }
+        out += ch;
+    }
+    return out;
+}
+
+export function tryParseJson(candidate) {
+    if (typeof candidate !== 'string') return { ok: false, value: null };
+    const withoutComments = stripJsonComments(candidate.trim());
+    const cleaned = cleanTrailingCommas(sanitizeJsonStringControls(withoutComments));
     try {
         return { ok: true, value: JSON.parse(cleaned) };
     } catch {
@@ -261,11 +292,36 @@ function extractCandidates(raw) {
     while ((match = fenceRe.exec(stripped)) !== null) {
         const block = match[1].trim();
         const direct = tryParseJson(block);
-        if (direct.ok) fenced.push(direct.value);
-        else fenced.push(...collectBalancedJsonObjects(block));
+        if (direct.ok) {
+            fenced.push(direct.value);
+        } else {
+            const firstBrace = block.indexOf('{');
+            const lastBrace = block.lastIndexOf('}');
+            if (firstBrace >= 0 && lastBrace > firstBrace) {
+                const subRes = tryParseJson(block.slice(firstBrace, lastBrace + 1));
+                if (subRes.ok) fenced.push(subRes.value);
+                else fenced.push(...collectBalancedJsonObjects(block));
+            } else {
+                fenced.push(...collectBalancedJsonObjects(block));
+            }
+        }
     }
     if (fenced.length) return fenced;
-    return collectBalancedJsonObjects(stripped);
+
+    const direct = tryParseJson(stripped.trim());
+    if (direct.ok) return [direct.value];
+
+    const firstBrace = stripped.indexOf('{');
+    const lastBrace = stripped.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+        const subRes = tryParseJson(stripped.slice(firstBrace, lastBrace + 1));
+        if (subRes.ok) return [subRes.value];
+    }
+
+    const balanced = collectBalancedJsonObjects(stripped);
+    if (balanced.length) return balanced;
+
+    return [];
 }
 
 export function extractJsonPayload(raw) {

@@ -642,7 +642,7 @@ export class LongTermEpistemicGraph {
         timedItems.sort((a, b) => (a.messageId - b.messageId) || (a.orderIndex - b.orderIndex));
 
         if (this.timeAnchor.autoCreated === true) {
-            const earlyReal = timedItems.find(item => item.messageId <= 1 && item.label !== '第1天·初始');
+            const earlyReal = timedItems.find(item => item.messageId <= 2 && item.label !== '第1天·初始');
             if (earlyReal) {
                 this.timeAnchor.baseLabel = earlyReal.label;
                 this.timeAnchor.baseFloor = earlyReal.messageId;
@@ -914,7 +914,9 @@ export class LongTermEpistemicGraph {
      */
     async retrieveContextForNpc({ npcId, queryText = '', currentMsgId, topK = 8 }) {
         const resolvedNpc = this.resolveNpcId(npcId);
-        this.ensureNpc(resolvedNpc);
+        if (!resolvedNpc) {
+            return { activeFacts: [], historicalFacts: [] };
+        }
         const npcEdges = this.knowledgeEdges.get(resolvedNpc);
         if (!npcEdges || npcEdges.size === 0) {
             return { activeFacts: [], historicalFacts: [] };
