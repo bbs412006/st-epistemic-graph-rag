@@ -5,7 +5,9 @@ import {
     formatChronologicalLabel,
     isGenericFloorLabel,
     normalizeStoryTime,
-    extractTimeAnchorFromOpeningText
+    extractTimeAnchorFromOpeningText,
+    parseStoryDayKey,
+    formatRelativeTimeOffset
 } from '../long_term_graph_rag.js';
 import { planSources, decodeBatch } from '../backfill.js';
 import { stripEmbeddingsFromSerialized } from '../backend_sync.js';
@@ -350,12 +352,12 @@ import { stripEmbeddingsFromSerialized } from '../backend_sync.js';
 
     const ret = await gRestored.retrieveContextForNpc({ npcId: '甲', queryText: '钟楼 雨夜', currentMsgId: 25 });
     const singlePrompt = gRestored.buildEpistemicPrompt({ npcId: '甲', activeFacts: ret.activeFacts });
-    assert.ok(singlePrompt.includes('[剧情时间轴] 起始锚点：第1天·雨夜 | 最新时间：第3天·清晨'), `单角色缺少时间轴头:\n${singlePrompt}`);
-    assert.ok(singlePrompt.includes('[第12楼 · 第2天·上午 |'), `单角色缺少具体剧情时间:\n${singlePrompt}`);
+    assert.ok(singlePrompt.includes('[剧情时间轴] 当前时间（今天）：第3天·清晨 | 起始锚点：第1天·雨夜'), `单角色缺少时间轴头:\n${singlePrompt}`);
+    assert.ok(singlePrompt.includes('[第12楼 · 昨天（第2天·上午） |'), `单角色缺少相对+具体剧情时间:\n${singlePrompt}`);
 
     const scenePrompt = await gRestored.buildSceneEpistemicPrompt(['甲', '乙'], 25, '钟楼 雨夜');
-    assert.ok(scenePrompt.includes('[剧情时间轴] 起始锚点：第1天·雨夜 | 最新时间：第3天·清晨'), `群像缺少时间轴头:\n${scenePrompt}`);
-    assert.ok(scenePrompt.includes('[第20楼 · 第3天·清晨 | 甲、乙 共知'), `群像共知行缺少具体剧情时间:\n${scenePrompt}`);
+    assert.ok(scenePrompt.includes('[剧情时间轴] 当前时间（今天）：第3天·清晨 | 起始锚点：第1天·雨夜'), `群像缺少时间轴头:\n${scenePrompt}`);
+    assert.ok(scenePrompt.includes('[第20楼 · 今天（第3天·清晨） | 甲、乙 共知'), `群像共知行缺少相对+具体剧情时间:\n${scenePrompt}`);
 
     // rollbackFloor / truncateFromFloor 回退 currentLabel，不残留未来时间
     gRestored.rollbackFloor(20);
@@ -363,6 +365,72 @@ import { stripEmbeddingsFromSerialized } from '../backend_sync.js';
     gRestored.truncateFromFloor(2);
     assert.equal(gRestored.timeAnchor.currentLabel, '第1天·雨夜');
     assert.equal(gRestored.timeAnchor.currentFloor, 1);
+}
+
+// 9. 确定性相对时间换算（今天/今天稍早/昨天/前天/几天前/明天/几天后、中文数字、跨月、非法日期与不可比时间）
+{
+    assert.equal(formatRelativeTimeOffset('第4天·傍晚', '第4天·傍晚'), '今天');
+    assert.equal(formatRelativeTimeOffset('第4天·清晨', '第4天·傍晚'), '今天稍早');
+    assert.equal(formatRelativeTimeOffset('第4天·深夜', '第4天·傍晚'), '今天稍后');
+    assert.equal(formatRelativeTimeOffset('第4天', '第4天', { factFloor: 5, currentFloor: 8 }), '今天稍早');
+    assert.equal(formatRelativeTimeOffset('第3天·上午', '第4天·傍晚'), '昨天');
+    assert.equal(formatRelativeTimeOffset('第2天·夜里', '第4天·傍晚'), '前天');
+    assert.equal(formatRelativeTimeOffset('第一天·雨夜', '第四天·傍晚'), '3天前');
+    assert.equal(formatRelativeTimeOffset('第5天·清晨', '第4天·傍晚'), '明天');
+    assert.equal(formatRelativeTimeOffset('第7天·正午', '第4天·傍晚'), '3天后');
+
+    assert.equal(formatRelativeTimeOffset('2026年4月30日·夜', '2026年5月1日·清晨'), '昨天');
+    assert.equal(formatRelativeTimeOffset('5月3日·雨夜', '2026年5月6日·傍晚'), '3天前');
+    assert.equal(formatRelativeTimeOffset('12月31日', '2026年1月2日'), '前天');
+    assert.equal(formatRelativeTimeOffset('2025年12月31日·夜', '1月2日·清晨'), '前天');
+    assert.equal(formatRelativeTimeOffset('2026年5月3日·夜', '5月6日·傍晚'), '3天前');
+    assert.equal(parseStoryDayKey('2026年2月30日'), null);
+    assert.equal(formatRelativeTimeOffset('雨夜', '第4天·傍晚'), '');
+
+    const gRel = new LongTermEpistemicGraph(null);
+    gRel.ensureBaselineTimeAnchor([{ mes: '2026年5月3日 雨夜，码头起雾。' }]);
+    await gRel.ingestEvent({
+        event: { id: 'r1', messageId: 12, timestamp: '2026年5月3日·雨夜', participants: ['乙'] },
+        facts: [{ id: 'rf1', content: '乙发现旧账本', entities: ['乙', '账本'], keywords: ['账本'] }],
+        epistemicGrants: [{ npcId: '乙', factId: 'rf1', sourceType: 'ACTOR' }]
+    });
+    await gRel.ingestEvent({
+        event: { id: 'r2', messageId: 30, timestamp: '2026年5月5日·清晨', participants: ['甲', '乙'] },
+        facts: [{ id: 'rf2', content: '两人清点账本', entities: ['甲', '乙', '账本'], keywords: ['账本'] }],
+        epistemicGrants: [
+            { npcId: '甲', factId: 'rf2', sourceType: 'ACTOR' },
+            { npcId: '乙', factId: 'rf2', sourceType: 'ACTOR' }
+        ]
+    });
+    await gRel.ingestEvent({
+        event: { id: 'r3', messageId: 40, timestamp: '2026年5月6日·傍晚', participants: ['甲', '乙'] },
+        facts: [{ id: 'rf3', content: '两人封存账本', entities: ['甲', '乙', '账本'], keywords: ['账本'] }],
+        epistemicGrants: [
+            { npcId: '甲', factId: 'rf3', sourceType: 'ACTOR' },
+            { npcId: '乙', factId: 'rf3', sourceType: 'ACTOR' }
+        ]
+    });
+    gRel.applyGrants([{
+        npcId: '甲',
+        factId: 'rf1',
+        sourceType: 'HEARSAY',
+        sourceNpc: '乙',
+        learnedAtMsg: 40,
+        distortedContent: '乙转告甲三天前雨夜发现了旧账本'
+    }]);
+
+    const retJia = await gRel.retrieveContextForNpc({ npcId: '甲', queryText: '账本', currentMsgId: 45 });
+    const pSingle = gRel.buildEpistemicPrompt({ npcId: '甲', activeFacts: retJia.activeFacts });
+    assert.ok(pSingle.includes('[剧情时间轴] 当前时间（今天）：2026年5月6日·傍晚 | 起始锚点：2026年5月3日 雨夜'), pSingle);
+    assert.ok(pSingle.includes('第12楼事件·第40楼获知（3天前，2026年5月3日·雨夜）'), pSingle);
+    assert.ok(pSingle.includes('[第30楼 · 昨天（2026年5月5日·清晨） |'), pSingle);
+    assert.ok(pSingle.includes('[第40楼 · 今天（2026年5月6日·傍晚） |'), pSingle);
+
+    const pScene = await gRel.buildSceneEpistemicPrompt(['甲', '乙'], 45, '账本');
+    assert.ok(pScene.includes('[剧情时间轴] 当前时间（今天）：2026年5月6日·傍晚'), pScene);
+    assert.ok(pScene.includes('[第12楼 · 3天前（2026年5月3日·雨夜） | 甲、乙 共知'), pScene);
+    assert.ok(pScene.includes('[第30楼 · 昨天（2026年5月5日·清晨） | 甲、乙 共知'), pScene);
+    assert.ok(pScene.includes('[第40楼 · 今天（2026年5月6日·傍晚） | 甲、乙 共知'), pScene);
 }
 
 console.log('verify_chronological_order: ALL PASSED');
