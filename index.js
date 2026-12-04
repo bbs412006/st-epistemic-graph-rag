@@ -1369,7 +1369,7 @@ function panelHtml() {
 <div id="eg_panel_root" class="epistemic-graph-settings">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>Epistemic GraphRAG · 知情边界与长期记忆</b>
+      <b>哈罗记忆库 (Epistemic GraphRAG) · 知情边界与长期记忆</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
@@ -1653,10 +1653,10 @@ function syncHaroFab() {
     const { pluginHidden } = countGhostHiddenFloors(ctx?.chat);
     const syncText = backendSyncStatus === 'synced' ? '已同步后端' : (backendSyncStatus === 'error' ? '后端同步失败' : '待同步');
     const tooltip = s.enabled === false
-        ? '记忆中心：已暂停（点击打开 / 拖拽贴边）'
+        ? '哈罗记忆库：已暂停（点击打开 / 拖拽贴边）'
         : (backfillJob
-            ? `记忆中心：${memoryProgress || '正在提取/同步…'}`
-            : `记忆中心：${graph.facts.size} 条记忆 · 已覆盖 ${graph.coveredFloors.size} 楼 · 小幽灵 ${pluginHidden} 楼 · ${syncText}`);
+            ? `哈罗记忆库：${memoryProgress || '正在提取/同步…'}`
+            : `哈罗记忆库：${graph.facts.size} 条记忆 · 已覆盖 ${graph.coveredFloors.size} 楼 · 小幽灵 ${pluginHidden} 楼 · ${syncText}`);
     haroFab.setVisible(s.showHaroFab !== false);
     haroFab.sync({
         enabled: s.enabled !== false,

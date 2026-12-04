@@ -395,7 +395,7 @@ function panelHtml(state = {}) {
             <img class="eg-haro-open" alt="" src="${HARO_OPEN_DATA_URL}">
           </div>
           <div class="egm-title-group">
-            <strong class="egm-title">记忆中心</strong>
+            <strong class="egm-title">哈罗记忆库 <span style="font-size:12px;font-weight:500;opacity:.7;">Epistemic GraphRAG</span></strong>
             <div class="egm-subtitle">
               <span data-state="chat" title="${escapeHtml(chatLabel)}">${escapeHtml(chatLabel)}</span>
               <span class="egm-dot" aria-hidden="true">·</span>
@@ -1065,7 +1065,7 @@ export function mountMemoryWand(nextActions) {
         button.id = 'eg-memory-wand-button';
         button.className = 'fa-fw fa-solid fa-book-open extensionsMenuExtensionButton';
         const label = document.createElement('span');
-        label.textContent = '记忆中心';
+        label.textContent = '哈罗记忆库';
         const open = () => openMemoryCenter('memories');
         entry.addEventListener('click', event => { event.preventDefault(); open(); });
         entry.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); } });

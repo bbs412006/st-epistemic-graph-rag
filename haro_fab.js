@@ -96,7 +96,7 @@ export function createHaroFab({
     let currentTop = 0;
     let dragInfo = null;
     let lastInput = { enabled: true, running: false, panelOpen: false };
-    let lastTooltip = '记忆中心（点击开关 / 拖拽贴边吸附）';
+    let lastTooltip = '哈罗记忆库（点击开关 / 拖拽贴边吸附）';
 
     function readDockState() {
         try {
@@ -300,7 +300,7 @@ export function createHaroFab({
         button.id = 'eg-haro-fab';
         button.type = 'button';
         button.className = 'eg-haro-fab';
-        button.setAttribute('aria-label', '打开记忆中心');
+        button.setAttribute('aria-label', '打开哈罗记忆库');
         button.innerHTML =
             `<img class="eg-haro-img eg-haro-closed" alt="" src="${HARO_CLOSED_DATA_URL}">` +
             `<img class="eg-haro-img eg-haro-open" alt="" src="${HARO_OPEN_DATA_URL}">` +
