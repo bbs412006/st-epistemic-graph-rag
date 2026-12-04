@@ -258,6 +258,12 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
         try {
             const payload = extractLastJsonPayload(lastDeltaMatch[1]);
             const eventId = payload.eventId || `evt_msg_${messageId}`;
+            const rawChat = Array.isArray(options.rawChat) ? options.rawChat : null;
+            let eventStoryTime = targetGraph.normalizeStoryTime(payload.storyTime || payload.timestamp || payload.time);
+            if (!eventStoryTime) {
+                const anchor = targetGraph.ensureBaselineTimeAnchor(rawChat || []);
+                eventStoryTime = anchor?.currentLabel || anchor?.baseLabel || '';
+            }
             const rawFacts = Array.isArray(payload.facts) ? payload.facts : [];
             let seq = 0;
             const normalizedFacts = rawFacts.map(f => {
@@ -274,9 +280,11 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                     }
                 }
                 if (rawId) idMap.set(rawId, finalId);
+                const factStoryTime = targetGraph.normalizeStoryTime(f.storyTime || f.timestamp || f.time) || eventStoryTime;
                 return {
                     ...f,
                     id: finalId,
+                    ...(factStoryTime ? { timestamp: factStoryTime } : {}),
                     supersedesFactId: f.supersedesFactId
                         ? (idMap.get(f.supersedesFactId) ?? f.supersedesFactId)
                         : f.supersedesFactId
@@ -293,14 +301,13 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                 learnedAtMsg: messageId
             }));
 
-            const rawChat = Array.isArray(options.rawChat) ? options.rawChat : null;
             const coveredPairFloors = rawChat ? findRealtimeCoveredFloors(rawChat, messageId) : [];
 
             const refused = await targetGraph.ingestEvent({
                 event: {
                     id: eventId,
                     messageId,
-                    timestamp: payload.timestamp || `第${messageId}楼`,
+                    timestamp: eventStoryTime || `第${messageId}楼`,
                     location: payload.location || '',
                     participants: payload.present || payload.participants || [],
                     summary: payload.summary || '',
@@ -519,7 +526,9 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     if (type !== 'continue') {
         const turnTag = isSceneMode ? 'scene' : Array.from(activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
-        setExtensionPrompt(BUILD_PROMPT_TAG, `${GRAPH_RULES_TEXT}\n\nAdditional constraints:\n- Prefix every fact ID with this assistant turn's stable identifier: turn_${targetFloor}_${turnTag}; add a per-turn sequence number. Reuse the same stable NPC name already present in this graph; do not create alternate names for the same person.\n- Grant each fact only to named characters who directly experienced it or learned it through an explicit in-story source. A card or world name is not itself evidence that everyone knows its contents.\n- Keep fact visibility scoped to each NPC's actual knowledge; do not grant world-level facts to all characters by default.`, extension_prompt_types.IN_CHAT, 1);
+        const anchor = graph.ensureBaselineTimeAnchor(rawChat);
+        const timelineConstraint = `[当前剧情时间基准] 起始锚点：${anchor.baseLabel} | 最新已知时间：${anchor.currentLabel}（第${anchor.currentFloor}楼）。请延续该时间线在 storyTime 中写出本回合事件发生的具体时间。`;
+        setExtensionPrompt(BUILD_PROMPT_TAG, `${GRAPH_RULES_TEXT}\n\n${timelineConstraint}\n\nAdditional constraints:\n- Prefix every fact ID with this assistant turn's stable identifier: turn_${targetFloor}_${turnTag}; add a per-turn sequence number. Reuse the same stable NPC name already present in this graph; do not create alternate names for the same person.\n- Grant each fact only to named characters who directly experienced it or learned it through an explicit in-story source. A card or world name is not itself evidence that everyone knows its contents.\n- Keep fact visibility scoped to each NPC's actual knowledge; do not grant world-level facts to all characters by default.`, extension_prompt_types.IN_CHAT, 1);
     }
 
     if (isSceneMode) {
@@ -606,13 +615,18 @@ async function startBackfill(mode = 'gap') {
     let stagnantHeadCount = 0;
     const skippedKeys = new Set();
     let skippedRefusedCount = 0;
-    const decodeWithKnown = (rawOut, targetBatch) => decodeBatch(rawOut, targetBatch, {
-        hasKnownFact: (npc, id) => {
-            const resolvedNpc = graph.resolveNpcId(npc);
-            const fact = graph.resolveFactRef(id);
-            return Boolean(fact && graph.knowledgeEdges.get(resolvedNpc)?.has(fact.id));
-        }
-    });
+    const timeAnchor = graph.ensureBaselineTimeAnchor(getContext()?.chat || []);
+    const decodeWithKnown = (rawOut, targetBatch) => {
+        const liveAnchor = graph.timeAnchor || timeAnchor;
+        return decodeBatch(rawOut, targetBatch, {
+            fallbackStoryTime: liveAnchor?.currentLabel || liveAnchor?.baseLabel || '',
+            hasKnownFact: (npc, id) => {
+                const resolvedNpc = graph.resolveNpcId(npc);
+                const fact = graph.resolveFactRef(id);
+                return Boolean(fact && graph.knowledgeEdges.get(resolvedNpc)?.has(fact.id));
+            }
+        });
+    };
     const runSingleAttempt = async (targetBatch, { escaped = false } = {}) => {
         const apiCfg = getSettings().summaryApi || { mode: 'tavern' };
         const transAmActive = detectTransAmKernel() && (apiCfg.mode === 'tavern' || apiCfg.mode === 'profile');
@@ -624,9 +638,12 @@ async function startBackfill(mode = 'gap') {
         const attemptSysPrompt = escaped
             ? `${baseSys}\n\nRETRY NOTE: Previous attempt was refused or malformed. Use strictly neutral, concise, non-graphic archival summaries in "content" and shortest clean anchor substrings in "quote". Output ONLY valid JSON.`
             : baseSys;
-        const prompt = useInternalEscape
+        const rawPrompt = useInternalEscape
             ? buildEscapedBackfillPrompt(targetBatch)
             : targetBatch.map((s, i) => 'SOURCE ' + i + '\n' + s.text).join('\n\n');
+        const liveAnchor = graph.timeAnchor || timeAnchor;
+        const anchorHeader = `TIMELINE ANCHOR: baseline="${liveAnchor.baseLabel}", latest="${liveAnchor.currentLabel}"`;
+        const prompt = `${anchorHeader}\n\n${rawPrompt}`;
         const raw = await generateSummary(apiCfg, {
             systemPrompt: attemptSysPrompt,
             prompt,
@@ -1043,8 +1060,9 @@ Write fact content, entities, and keywords in the story's primary language.
 <ta_graph_delta>
 {"present":["<characters physically present in this scene>"],
  "userPresent":["<characters who directly heard the user's preceding message, optional>"],
+ "storyTime":"<concrete story time (e.g. 第1天·夜晚 / 2026年5月3日 21:30)>",
  "location":"<place>",
- "facts":[{"id":"fact_<n>","content":"<one concrete sentence of what objectively happened>",
+ "facts":[{"id":"fact_<n>","storyTime":"<optional per-fact story time if flashback/time-skip>","content":"<one concrete sentence of what objectively happened>",
            "entities":["<character|object|place>"],"keywords":["<retrieval keywords>"],
            "isSecret":<true|false>,"anchor":"<3-6 char exact phrase from prose, optional for sensitive facts>",
            "supersedesFactId":"<id or shortId (e.g. f1) of the fact this new one replaces, or null>"}],
@@ -1053,7 +1071,7 @@ Write fact content, entities, and keywords in the story's primary language.
 </ta_graph_delta>
 
 Rules:
-1. facts = only events that actually happened this turn. Never invent them.
+1. facts = only events that actually happened this turn. Never invent them. Always fill concrete "storyTime" (never just "第X楼"); if the opening turn did not specify a date or time of day, establish a clear baseline anchor on turn 1 (e.g. 第1天·开场 or 第1天·雨夜) and advance it chronologically without going backwards (unless an explicit flashback).
 2. grants = only characters who could actually know that fact. An absent character gets no grant.
 3. Partial disclosure: if A tells B only part of the truth, grant B the fact with "distortedContent" set to exactly what B heard.
 4. A fact that replaces an earlier state (item moved, person killed, promise broken) must set supersedesFactId (you may reference existing facts by shortId like "f1").
@@ -1167,7 +1185,8 @@ function buildInspectorState() {
         backendSyncStatus,
         backendSyncBytes,
         backendSyncError,
-        probeStatus: lastProbeStatus
+        probeStatus: lastProbeStatus,
+        timeAnchor: graph.timeAnchor ? { ...graph.timeAnchor } : null
     };
 }
 
@@ -1247,6 +1266,7 @@ const wandActions = {
                 shortId: fact.shortId || fact.id,
                 messageId: fact.messageId,
                 orderIndex: Number.isInteger(fact.orderIndex) ? fact.orderIndex : 0,
+                storyTime: graph.normalizeStoryTime(fact.timestamp),
                 content: fact.content,
                 distortedContent: edge.distortedContent || null,
                 isSecret: Boolean(fact.isSecret),

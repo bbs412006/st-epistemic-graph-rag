@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import {
     LongTermEpistemicGraph,
     compareFactsChronologically,
-    formatChronologicalLabel
+    formatChronologicalLabel,
+    isGenericFloorLabel,
+    normalizeStoryTime,
+    extractTimeAnchorFromOpeningText
 } from '../long_term_graph_rag.js';
 import { planSources, decodeBatch } from '../backfill.js';
 import { stripEmbeddingsFromSerialized } from '../backend_sync.js';
@@ -227,6 +230,139 @@ import { stripEmbeddingsFromSerialized } from '../backend_sync.js';
     const sceneDelayed = await g.buildSceneEpistemicPrompt(['甲', '乙'], 45, '仓库');
     assert.ok(sceneDelayed.includes('[第12楼 | 甲、乙 共知'), `共知行应标注第12楼:\n${sceneDelayed}`);
     assert.ok(!sceneDelayed.includes('第12楼事件·第40楼获知 | 甲、乙 共知'), `共知行不应误标单人第40楼获知:\n${sceneDelayed}`);
+}
+
+// 7. 时间锚点工具函数与开场自动建锚（无时间 -> 第1天·初始；有时间 -> 提取基准）
+{
+    assert.equal(isGenericFloorLabel('第12楼'), true);
+    assert.equal(isGenericFloorLabel('Floor 3'), true);
+    assert.equal(isGenericFloorLabel('第1天·雨夜'), false);
+    assert.equal(normalizeStoryTime('【第12楼】'), '');
+    assert.equal(normalizeStoryTime('（ 2026年5月3日  21:30 ）'), '2026年5月3日 21:30');
+    assert.equal(extractTimeAnchorFromOpeningText('雾港钟表行的黄铜台灯亮着。'), '');
+    assert.equal(extractTimeAnchorFromOpeningText('2026年5月3日 雨夜，雾港码头起雾。'), '2026年5月3日 雨夜');
+
+    const gNoTime = new LongTermEpistemicGraph(null);
+    const a1 = gNoTime.ensureBaselineTimeAnchor([{ mes: '雾港钟表行的黄铜台灯亮着。' }]);
+    assert.deepEqual(a1, {
+        baseLabel: '第1天·初始',
+        baseFloor: 0,
+        currentLabel: '第1天·初始',
+        currentFloor: 0,
+        autoCreated: true
+    });
+
+    const gWithTime = new LongTermEpistemicGraph(null);
+    const a2 = gWithTime.ensureBaselineTimeAnchor([{ mes: '九月十四日 傍晚，钟表行打烊。' }]);
+    assert.equal(a2.autoCreated, false);
+    assert.equal(a2.baseLabel, '九月十四日 傍晚');
+
+    // 带长 <style> CSS 注释日期与 <!-- 第9天 --> 注释的开场白：只剥块体后提取正文真实时间，不被样式/注释污染
+    const longCss = '/* 2024-08-15 build */\n' + '.card { color: #333; }\n'.repeat(80);
+    const htmlOpening = `<style>${longCss}</style><!-- 第9天模板 --><div>2026年5月3日 雨夜，雾港码头。</div>`;
+    assert.equal(extractTimeAnchorFromOpeningText(htmlOpening), '2026年5月3日 雨夜');
+
+    const htmlNoRealTime = `<style>${longCss}</style><!-- 第9天模板 --><div>雾港钟表行的黄铜台灯亮着。</div>`;
+    assert.equal(extractTimeAnchorFromOpeningText(htmlNoRealTime), '');
+    const gHtmlNoTime = new LongTermEpistemicGraph(null);
+    assert.equal(gHtmlNoTime.ensureBaselineTimeAnchor([{ mes: htmlNoRealTime }]).baseLabel, '第1天·初始');
+}
+
+// 8. 自动占位锚点升级 + 漏填回退 + 回填 storyTime 持久化 + 单/群像时间轴头 + rollback/truncate 回退
+{
+    const g = new LongTermEpistemicGraph(null);
+    g.ensureBaselineTimeAnchor([{ mes: '没有写明任何时间的开场。' }]);
+    assert.equal(g.timeAnchor.autoCreated, true);
+
+    // 第1楼传入模型提取出的真实开场时间 -> 自动升级 baseLabel 且 autoCreated=false
+    await g.ingestEvent({
+        event: { id: 'e1', messageId: 1, timestamp: '第1天·雨夜', participants: ['甲', '乙'] },
+        facts: [{ id: 'f1', content: '雨夜两人碰头', entities: ['甲', '乙'], keywords: ['雨夜'] }],
+        epistemicGrants: [
+            { npcId: '甲', factId: 'f1', sourceType: 'ACTOR' },
+            { npcId: '乙', factId: 'f1', sourceType: 'ACTOR' }
+        ]
+    });
+    assert.equal(g.timeAnchor.autoCreated, false);
+    assert.equal(g.timeAnchor.baseLabel, '第1天·雨夜');
+    assert.equal(g.timeAnchor.currentLabel, '第1天·雨夜');
+
+    // 回填 decodeBatch 提取 item 级与 fact 级 storyTime，以及 fallbackStoryTime 兜底
+    const batch = [
+        { key: 'bf12', stamp: 's12', refs: [[12, 'bf']], book: false, text: '甲在钟楼交出钥匙。甲顺便提到昨天上午的旧事。' },
+        { key: 'bf15', stamp: 's15', refs: [[15, 'bf']], book: false, text: '乙在码头清点木箱。' }
+    ];
+    const decoded = decodeBatch(JSON.stringify({
+        items: [
+            {
+                source: 0,
+                storyTime: '第2天·上午',
+                participants: ['甲'],
+                facts: [
+                    { id: 'a', content: '甲在钟楼交出钥匙', quote: '甲在钟楼交出钥匙', entities: ['甲', '钟楼'], keywords: ['钟楼'] },
+                    { id: 'b', storyTime: '第1天·上午', content: '甲回顾昨天上午旧事', quote: '甲顺便提到昨天上午的旧事', entities: ['甲', '旧事'], keywords: ['旧事'] }
+                ],
+                grants: [
+                    { npcId: '甲', factId: 'a', sourceType: 'ACTOR', quote: '甲在钟楼交出钥匙' },
+                    { npcId: '甲', factId: 'b', sourceType: 'ACTOR', quote: '甲顺便提到昨天上午的旧事' }
+                ]
+            },
+            {
+                source: 1,
+                // 故意省略 storyTime 测试 fallbackStoryTime
+                participants: ['乙'],
+                facts: [
+                    { id: 'c', content: '乙在码头清点木箱', quote: '乙在码头清点木箱', entities: ['乙', '码头'], keywords: ['码头'] }
+                ],
+                grants: [
+                    { npcId: '乙', factId: 'c', sourceType: 'ACTOR', quote: '乙在码头清点木箱' }
+                ]
+            }
+        ]
+    }), batch, { fallbackStoryTime: g.timeAnchor.currentLabel });
+
+    assert.equal(decoded[0].event.timestamp, '第2天·上午');
+    assert.equal(decoded[0].facts[0].timestamp, '第2天·上午');
+    assert.equal(decoded[0].facts[1].timestamp, '第1天·上午');
+    assert.equal(decoded[1].event.timestamp, '第1天·雨夜');
+
+    await g.ingestEvent(decoded[0]);
+    await g.ingestEvent(decoded[1]);
+    assert.equal(g.timeAnchor.currentLabel, '第1天·雨夜');
+    assert.equal(g.timeAnchor.currentFloor, 15);
+
+    // 实时第20楼推进到 第3天·清晨
+    await g.ingestEvent({
+        event: { id: 'e20', messageId: 20, timestamp: '第3天·清晨', participants: ['甲', '乙'] },
+        facts: [{ id: 'f20', content: '第三天清晨甲乙启程', entities: ['甲', '乙', '钟楼'], keywords: ['钟楼'] }],
+        epistemicGrants: [
+            { npcId: '甲', factId: 'f20', sourceType: 'ACTOR' },
+            { npcId: '乙', factId: 'f20', sourceType: 'ACTOR' }
+        ]
+    });
+    assert.equal(g.timeAnchor.currentLabel, '第3天·清晨');
+
+    // serialize -> stripEmbeddingsFromSerialized -> deserialize 保留 timeAnchor
+    const stripped = stripEmbeddingsFromSerialized(g.serialize({ includeEmbeddings: true }));
+    const gRestored = new LongTermEpistemicGraph(null);
+    gRestored.deserialize(stripped);
+    assert.deepEqual(gRestored.timeAnchor, g.timeAnchor);
+
+    const ret = await gRestored.retrieveContextForNpc({ npcId: '甲', queryText: '钟楼 雨夜', currentMsgId: 25 });
+    const singlePrompt = gRestored.buildEpistemicPrompt({ npcId: '甲', activeFacts: ret.activeFacts });
+    assert.ok(singlePrompt.includes('[剧情时间轴] 起始锚点：第1天·雨夜 | 最新时间：第3天·清晨'), `单角色缺少时间轴头:\n${singlePrompt}`);
+    assert.ok(singlePrompt.includes('[第12楼 · 第2天·上午 |'), `单角色缺少具体剧情时间:\n${singlePrompt}`);
+
+    const scenePrompt = await gRestored.buildSceneEpistemicPrompt(['甲', '乙'], 25, '钟楼 雨夜');
+    assert.ok(scenePrompt.includes('[剧情时间轴] 起始锚点：第1天·雨夜 | 最新时间：第3天·清晨'), `群像缺少时间轴头:\n${scenePrompt}`);
+    assert.ok(scenePrompt.includes('[第20楼 · 第3天·清晨 | 甲、乙 共知'), `群像共知行缺少具体剧情时间:\n${scenePrompt}`);
+
+    // rollbackFloor / truncateFromFloor 回退 currentLabel，不残留未来时间
+    gRestored.rollbackFloor(20);
+    assert.equal(gRestored.timeAnchor.currentLabel, '第1天·雨夜');
+    gRestored.truncateFromFloor(2);
+    assert.equal(gRestored.timeAnchor.currentLabel, '第1天·雨夜');
+    assert.equal(gRestored.timeAnchor.currentFloor, 1);
 }
 
 console.log('verify_chronological_order: ALL PASSED');

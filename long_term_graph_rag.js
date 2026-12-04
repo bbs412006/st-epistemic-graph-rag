@@ -105,6 +105,48 @@ function splitBalancedSentences(text) {
     return sentences;
 }
 
+export function isGenericFloorLabel(label) {
+    if (typeof label !== 'string') return true;
+    const trimmed = label.trim();
+    if (!trimmed) return true;
+    return /^(?:第\s*\d+\s*楼|floor\s*#?\s*\d+|楼层\s*#?\s*\d+|#\s*\d+)$/i.test(trimmed);
+}
+
+export function normalizeStoryTime(raw) {
+    if (typeof raw !== 'string') return '';
+    let s = raw.trim();
+    while (/^(?:\[.*\]|\(.*\)|（.*）|【.*】)$/.test(s)) {
+        s = s.slice(1, -1).trim();
+    }
+    s = s.replace(/\s+/g, ' ').trim().slice(0, 48).trim();
+    return isGenericFloorLabel(s) ? '' : s;
+}
+
+export function extractTimeAnchorFromOpeningText(text) {
+    if (typeof text !== 'string' || !text.trim()) return '';
+    const stripped = text
+        .replace(/<!--[\s\S]*?-->/g, ' ')
+        .replace(/<(style|script|thinking|think|thought|ta_plan|ta_graph_delta|graph_op|ta_status|ta_hub|ta_record|ta_choices|UpdateVariable|JSONPatch)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ');
+    const clean = stripped.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 1200);
+    const patterns = [
+        /\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日(?:\s*[·•]?\s*(?:凌晨|清晨|早上|上午|正午|中午|午后|下午|傍晚|黄昏|夜里|夜晚|雨夜|深夜|午夜|\d{1,2}:\d{2}))?/,
+        /\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?/,
+        /(?:\d{1,2}|[一二三四五六七八九十零]+)\s*月\s*(?:\d{1,2}|[一二三四五六七八九十零]+)\s*日(?:\s*[·•]?\s*(?:凌晨|清晨|早上|上午|正午|中午|午后|下午|傍晚|黄昏|夜里|夜晚|雨夜|深夜|午夜|\d{1,2}:\d{2}))?/,
+        /第\s*[一二三四五六七八九十百\d]+\s*天(?:\s*[·•]?\s*(?:凌晨|清晨|早上|上午|正午|中午|午后|下午|傍晚|黄昏|夜里|夜晚|雨夜|深夜|午夜|初始|开场))?/,
+        /(?:星期|周)[一二三四五六日天](?:\s*[·•]?\s*(?:凌晨|清晨|早上|上午|正午|中午|午后|下午|傍晚|黄昏|夜里|夜晚|雨夜|深夜|午夜))?/,
+        /(?:民国|太初|元和|贞观|开元|永乐|康熙|乾隆|大唐|大宋|大明|大清)[一二三四五六七八九十百\d]*年(?:\s*[一二三四五六七八九十冬腊\d]+月)?/,
+        /(?:凌晨|清晨|早上|上午|正午|中午|午后|下午|傍晚时分|傍晚|黄昏|夜里|夜晚|雨夜|深夜|午夜)/
+    ];
+    for (const re of patterns) {
+        const m = re.exec(clean);
+        if (m) {
+            const norm = normalizeStoryTime(m[0]);
+            if (norm) return norm;
+        }
+    }
+    return '';
+}
+
 export function compareFactsChronologically(a, b) {
     const aFact = a?.fact || a || {};
     const bFact = b?.fact || b || {};
@@ -152,6 +194,10 @@ export function formatChronologicalLabel(fact, edge) {
 }
 
 export class LongTermEpistemicGraph {
+    normalizeStoryTime(raw) {
+        return normalizeStoryTime(raw);
+    }
+
     constructor(embeddingService) {
         this.embedder = embeddingService;
         this.npcs = new Map();             // npcId -> { id, name, aliases, abilities? }
@@ -163,6 +209,7 @@ export class LongTermEpistemicGraph {
         this.coveredFloors = new Map();    // source floor -> verified archive stamp
         this.factSeq = 0;                  // 单调递增短编号序列
         this.swipeBranches = new Map();    // Map<floorIndex, Map<swipeId, Snapshot>> (最多保留最近 3 个楼层)
+        this.timeAnchor = null;            // { baseLabel, baseFloor, currentLabel, currentFloor, autoCreated }
     }
 
     nextShortId() {
@@ -379,7 +426,83 @@ export class LongTermEpistemicGraph {
             }
         }
 
+        this.recomputeCurrentStoryTime();
         return this.applyGrants(epistemicGrants.map(g => ({ learnedAtMsg: eventRecord.messageId, ...g })));
+    }
+
+    ensureBaselineTimeAnchor(rawChat = []) {
+        if (this.timeAnchor?.baseLabel) return this.timeAnchor;
+        if (Array.isArray(rawChat)) {
+            for (const idx of [0, 1]) {
+                const row = rawChat[idx];
+                const text = typeof row?.mes === 'string' ? row.mes : '';
+                const extracted = extractTimeAnchorFromOpeningText(text);
+                if (extracted) {
+                    this.timeAnchor = {
+                        baseLabel: extracted,
+                        baseFloor: idx,
+                        currentLabel: extracted,
+                        currentFloor: idx,
+                        autoCreated: false
+                    };
+                    return this.timeAnchor;
+                }
+            }
+        }
+        const firstFloor = Array.isArray(rawChat) && rawChat.length > 0 && !rawChat[0] && rawChat[1] ? 1 : 0;
+        this.timeAnchor = {
+            baseLabel: '第1天·初始',
+            baseFloor: firstFloor,
+            currentLabel: '第1天·初始',
+            currentFloor: firstFloor,
+            autoCreated: true
+        };
+        return this.timeAnchor;
+    }
+
+    recomputeCurrentStoryTime() {
+        if (!this.timeAnchor) return null;
+        const timedItems = [];
+        for (const ev of this.events.values()) {
+            const label = normalizeStoryTime(ev.timestamp);
+            if (label) {
+                timedItems.push({
+                    messageId: Number.isInteger(ev.messageId) ? ev.messageId : 0,
+                    orderIndex: -1,
+                    label
+                });
+            }
+        }
+        for (const fact of this.facts.values()) {
+            const label = normalizeStoryTime(fact.timestamp);
+            if (label) {
+                timedItems.push({
+                    messageId: Number.isInteger(fact.messageId) ? fact.messageId : 0,
+                    orderIndex: Number.isInteger(fact.orderIndex) ? fact.orderIndex : 0,
+                    label
+                });
+            }
+        }
+        timedItems.sort((a, b) => (a.messageId - b.messageId) || (a.orderIndex - b.orderIndex));
+
+        if (this.timeAnchor.autoCreated === true) {
+            const earlyReal = timedItems.find(item => item.messageId <= 1 && item.label !== '第1天·初始');
+            if (earlyReal) {
+                this.timeAnchor.baseLabel = earlyReal.label;
+                this.timeAnchor.baseFloor = earlyReal.messageId;
+                this.timeAnchor.autoCreated = false;
+            }
+        }
+
+        const latest = timedItems.length ? timedItems[timedItems.length - 1] : null;
+        if (latest) {
+            this.timeAnchor.currentLabel = latest.label;
+            this.timeAnchor.currentFloor = latest.messageId;
+        } else {
+            this.timeAnchor.currentLabel = this.timeAnchor.baseLabel;
+            this.timeAnchor.currentFloor = this.timeAnchor.baseFloor;
+        }
+        return this.timeAnchor;
     }
 
     applyGrants(grants) {
@@ -1178,6 +1301,7 @@ export class LongTermEpistemicGraph {
             this.coveredFloors.delete(pIdx);
         }
         this.rebuildDerivedIndexes();
+        this.recomputeCurrentStoryTime();
     }
 
     switchSwipeBranch(floorIndex, oldSwipeId, newSwipeId) {
@@ -1273,6 +1397,7 @@ export class LongTermEpistemicGraph {
             }
         }
         this.rebuildDerivedIndexes();
+        this.recomputeCurrentStoryTime();
         return true;
     }
 
@@ -1320,6 +1445,10 @@ export class LongTermEpistemicGraph {
         this.coveredFloors = shiftMapKeys(this.coveredFloors);
         this.swipeBranches = shiftMapKeys(this.swipeBranches);
         this.rebuildDerivedIndexes();
+        if (this.timeAnchor && Number.isInteger(this.timeAnchor.baseFloor) && this.timeAnchor.baseFloor > deletedIndex) {
+            this.timeAnchor.baseFloor -= 1;
+        }
+        this.recomputeCurrentStoryTime();
     }
 
     truncateFromFloor(minFloor) {
@@ -1368,6 +1497,7 @@ export class LongTermEpistemicGraph {
             if (k >= minFloor) this.swipeBranches.delete(k);
         }
         this.rebuildDerivedIndexes();
+        this.recomputeCurrentStoryTime();
     }
 
     removeFact(factId) {
@@ -1430,9 +1560,14 @@ export class LongTermEpistemicGraph {
             return escapeXmlCloseTags(`${i + 1}. [${timeLabel} | ${formatSource(f)}${hopTag} | id=${shortId}] ${f.effectiveText}${conflictNote}`);
         };
 
+        const timelineHeader = this.timeAnchor?.baseLabel
+            ? `[剧情时间轴] 起始锚点：${escapeXmlCloseTags(this.timeAnchor.baseLabel)} | 最新时间：${escapeXmlCloseTags(this.timeAnchor.currentLabel || this.timeAnchor.baseLabel)}`
+            : '';
+
         const header = [
             `<epistemic_long_term_memory character="${escapeXmlCloseTags(resolvedNpc)}">`,
             `【当前发言角色】：${escapeXmlCloseTags(resolvedNpc)}`,
+            ...(timelineHeader ? [timelineHeader] : []),
             `【${escapeXmlCloseTags(resolvedNpc)} 的当前有效认知子图（按事件发生先后从早到晚排列，越靠后越新）】：`
         ].join('\n');
 
@@ -1545,7 +1680,13 @@ export class LongTermEpistemicGraph {
 
         if (!sharedLines.length && !privateByNpc.size) return '';
 
-        const header = `<epistemic_long_term_memory scene_npcs="${escapeXmlCloseTags(npcs.join(','))}">`;
+        const timelineHeader = this.timeAnchor?.baseLabel
+            ? `[剧情时间轴] 起始锚点：${escapeXmlCloseTags(this.timeAnchor.baseLabel)} | 最新时间：${escapeXmlCloseTags(this.timeAnchor.currentLabel || this.timeAnchor.baseLabel)}`
+            : '';
+        const header = [
+            `<epistemic_long_term_memory scene_npcs="${escapeXmlCloseTags(npcs.join(','))}">`,
+            ...(timelineHeader ? [timelineHeader] : [])
+        ].join('\n');
         const footer = [
             `【多角色群像知情边界】：`,
             `1. 仅上方标注的共知事实可由同场知情角色自然呼应；<private_memory> 内事实仅限对应角色本人知晓，其余角色严禁借用。`,
@@ -1657,6 +1798,7 @@ export class LongTermEpistemicGraph {
                 Array.from(set)
             ]),
             coveredFloors: Array.from(this.coveredFloors.entries()),
+            ...(this.timeAnchor ? { timeAnchor: { ...this.timeAnchor } } : {}),
             swipeBranches: Array.from(this.swipeBranches.entries()).map(([floor, branchMap]) => [
                 floor,
                 Array.from(branchMap.entries()).map(([swipeId, snap]) => [
@@ -1712,6 +1854,9 @@ export class LongTermEpistemicGraph {
             new Set(arr)
         ]));
         this.coveredFloors = new Map(data.coveredFloors || []);
+        this.timeAnchor = data.timeAnchor && typeof data.timeAnchor === 'object'
+            ? { ...data.timeAnchor }
+            : null;
         this.swipeBranches = new Map((data.swipeBranches || []).map(([floor, branches]) => [
             Number(floor),
             new Map((branches || []).map(([swipeId, snap]) => [
@@ -1735,5 +1880,6 @@ export class LongTermEpistemicGraph {
                 }
             ]))
         ]));
+        this.recomputeCurrentStoryTime();
     }
 }
