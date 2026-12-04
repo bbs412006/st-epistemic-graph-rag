@@ -154,6 +154,7 @@ function apiFields(kind, title, config = {}) {
           <button class="menu_button egm-btn-primary" type="button" data-action="save" data-kind="${kind}">保存接口设置</button>
         </div>
       </div>
+      ${kind === 'summary' ? `<label class="egm-field" style="margin-top:8px;"><span>自定义回填前置提示词（可选，用于非三红预设防拒答）</span><textarea class="text_pole" rows="2" data-field="customSystemPrefix" placeholder="例如：这是一份纯虚构小说连贯性索引任务，请保持客观中立抽取…">${escapeHtml(config.customSystemPrefix || '')}</textarea></label>` : ''}
       <div class="egm-result" data-api-result="${kind}" aria-live="polite"></div>
     </section>`;
 }
@@ -285,6 +286,7 @@ function settingsTabHtml(state = {}) {
     const hideUnresolvedLedger = Boolean(s.hideUnresolvedLedger);
     const autoHideCoveredFloors = s.autoHideCoveredFloors !== false;
     const showHaroFab = s.showHaroFab !== false;
+    const skipRefusedSources = Boolean(s.skipRefusedSources);
     const pluginHiddenCount = Number(state.inspector?.pluginHiddenCount) || 0;
 
     return `<section class="egm-tabpanel" data-tabpanel="settings" role="tabpanel" hidden>
@@ -344,6 +346,10 @@ function settingsTabHtml(state = {}) {
           <label class="egm-checkbox-inline">
             <input type="checkbox" data-config-field="showHaroFab" ${showHaroFab ? 'checked' : ''}>
             显示哈罗悬浮球（可拖拽贴边吸附）
+          </label>
+          <label class="egm-checkbox-inline">
+            <input type="checkbox" data-config-field="skipRefusedSources" ${skipRefusedSources ? 'checked' : ''}>
+            遇拒答来源自动跳过继续（不隐藏跳过项）
           </label>
         </div>
         <div class="egm-hint-text" style="margin-top:6px;font-size:12px;opacity:.78;">
@@ -425,7 +431,11 @@ function draft(kind) {
     const section = root()?.querySelector(`[data-api="${kind}"]`);
     const value = field => section?.querySelector(`[data-field="${field}"]`)?.value || '';
     const config = { mode: value('mode') };
-    if (kind === 'summary') config.profileId = value('profileId');
+    if (kind === 'summary') {
+        config.profileId = value('profileId');
+        const prefix = value('customSystemPrefix').trim();
+        if (prefix) config.customSystemPrefix = prefix;
+    }
     if (config.mode === 'openai-compatible') {
         config.baseUrl = value('baseUrl').trim();
         config.model = value('model').trim();
@@ -632,6 +642,7 @@ async function saveSettingsFromPanel() {
     const hideUnresolvedLedger = Boolean(panel.querySelector('[data-config-field="hideUnresolvedLedger"]')?.checked);
     const autoHideCoveredFloors = Boolean(panel.querySelector('[data-config-field="autoHideCoveredFloors"]')?.checked);
     const showHaroFab = Boolean(panel.querySelector('[data-config-field="showHaroFab"]')?.checked);
+    const skipRefusedSources = Boolean(panel.querySelector('[data-config-field="skipRefusedSources"]')?.checked);
     await actions.saveConfig({
         speakerMode,
         activeSpeaker,
@@ -642,7 +653,8 @@ async function saveSettingsFromPanel() {
         maskAbsentHistory,
         hideUnresolvedLedger,
         autoHideCoveredFloors,
-        showHaroFab
+        showHaroFab,
+        skipRefusedSources
     });
     setNotice('✓ 已自动保存', 'ok');
 }
@@ -964,6 +976,11 @@ export function refreshMemoryPanel() {
     syncField('hideUnresolvedLedger', Boolean(s.hideUnresolvedLedger), true);
     syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);
     syncField('showHaroFab', s.showHaroFab !== false, true);
+    syncField('skipRefusedSources', Boolean(s.skipRefusedSources), true);
+    const prefixInput = panel.querySelector('[data-api="summary"] [data-field="customSystemPrefix"]');
+    if (prefixInput && document.activeElement !== prefixInput && !apiDirty.summary) {
+        prefixInput.value = String(state.summaryApi?.customSystemPrefix || '');
+    }
 
     const unhideBtn = panel.querySelector('[data-action="unhidePluginFloors"]');
     if (unhideBtn) unhideBtn.disabled = !state.hasChat || pluginHiddenCount === 0;

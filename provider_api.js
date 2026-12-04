@@ -20,7 +20,37 @@ export function normalizeProviderConfig(kind, config = {}) {
         if (!out.model) throw new Error('请填写模型名称');
     }
     if (config.rememberSession === true) out.rememberSession = true;
+    if (kind === 'summary' && typeof config.customSystemPrefix === 'string' && config.customSystemPrefix.trim()) {
+        out.customSystemPrefix = config.customSystemPrefix.trim();
+    }
     return out;
+}
+
+export function detectTransAmKernel(env = globalThis) {
+    try {
+        if (env?.__taCoreKernel__) return true;
+    } catch { /* ignore */ }
+    try {
+        if (env?.window?.__taCoreKernel__) return true;
+    } catch { /* ignore */ }
+    try {
+        if (env?.window?.top?.__taCoreKernel__) return true;
+    } catch { /* ignore cross-origin */ }
+    return false;
+}
+
+export function buildBackfillSystemPrompt(
+    baseRules,
+    { mode = 'tavern', customSystemPrefix = '', useTransAmBridge = true, kernelDetected = detectTransAmKernel() } = {}
+) {
+    const parts = [];
+    if (useTransAmBridge !== false && kernelDetected && (mode === 'tavern' || mode === 'profile')) {
+        parts.push('[TRANS-AM BIG SUMMARY REQUEST]');
+    }
+    const prefix = typeof customSystemPrefix === 'string' ? customSystemPrefix.trim() : '';
+    if (prefix) parts.push(prefix);
+    parts.push(String(baseRules || ''));
+    return parts.join('\n');
 }
 
 function keyId(kind, config) { const normalized = normalizeProviderConfig(kind, config); return kind + ':' + (normalized.baseUrl || ''); }
