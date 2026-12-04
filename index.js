@@ -24,9 +24,10 @@ import {
     NARRATIVE_STRIP_RE,
     QUERY_NOISE_TAG_RE
 } from './backfill.js';
-import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter } from './memory_panel.js';
+import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
 import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
+import { createHaroFab } from './haro_fab.js';
 import {
     GHOST_HIDE_META_KEY,
     computeSteppedHideTargets,
@@ -66,6 +67,7 @@ const defaultSettings = {
     debugLog: false,
     backfillMode: 'gap',
     autoHideCoveredFloors: true,
+    showHaroFab: true,
     summaryApi: { mode: 'tavern' },
     vectorApi: { mode: 'disabled' }
 };
@@ -144,6 +146,7 @@ function setMemoryProgress(text) {
     memoryProgress = text;
     jQuery('#eg_backfill_progress').text(text);
     refreshMemoryPanel();
+    syncHaroFab();
 }
 
 function stopMemoryJob() {
@@ -1117,7 +1120,7 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'autoHideCoveredFloors'];
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab'];
         for (const key of allowed) {
             if (patch[key] !== undefined) s[key] = patch[key];
         }
@@ -1134,6 +1137,7 @@ const wandActions = {
             jQuery('#eg_enabled').prop('checked', Boolean(s.enabled));
             jQuery('#eg_mask').prop('checked', Boolean(s.maskAbsentHistory));
             jQuery('#eg_auto_hide').prop('checked', Boolean(s.autoHideCoveredFloors));
+            jQuery('#eg_show_haro').prop('checked', s.showHaroFab !== false);
             jQuery('#eg_debug').prop('checked', Boolean(s.debugLog));
             jQuery('#eg_speaker_mode').val(s.speakerMode);
             jQuery('#eg_speaker').val(s.activeSpeaker).prop('hidden', s.speakerMode !== 'manual');
@@ -1318,6 +1322,7 @@ const wandActions = {
         return true;
     },
     unhidePluginFloors: restorePluginHiddenFloors,
+    onPanelStateChange: () => syncHaroFab(),
     async saveApis({ summary, vector }) {
         if (backfillJob) throw Error('请在当前记忆任务结束后保存连接');
         const summaryApi = normalizeProviderConfig('summary', summary);
@@ -1404,6 +1409,10 @@ function panelHtml() {
             <span>自动隐藏已入库旧楼（显示小幽灵）</span>
           </label>
           <label class="checkbox_label">
+            <input id="eg_show_haro" type="checkbox" ${s.showHaroFab !== false ? 'checked' : ''} />
+            <span>显示哈罗悬浮球（可拖拽贴边吸附）</span>
+          </label>
+          <label class="checkbox_label">
             <input id="eg_debug" type="checkbox" ${s.debugLog ? 'checked' : ''} />
             <span>控制台输出注入内容（调试）</span>
           </label>
@@ -1463,7 +1472,7 @@ function bindPanel() {
         $('#eg_speaker').prop('hidden', mode !== 'manual');
     };
 
-    $('#eg_enabled').on('change', function () { s.enabled = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
+    $('#eg_enabled').on('change', function () { s.enabled = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); syncHaroFab(); });
     $('#eg_mask').on('change', function () { s.maskAbsentHistory = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
     $('#eg_auto_hide').on('change', async function () {
         s.autoHideCoveredFloors = Boolean($(this).prop('checked'));
@@ -1472,6 +1481,12 @@ function bindPanel() {
             await syncGhostHiddenFloors(getContext());
         }
         updateStatus();
+    });
+    $('#eg_show_haro').on('change', function () {
+        s.showHaroFab = Boolean($(this).prop('checked'));
+        persistSettings();
+        syncHaroFab();
+        refreshMemoryPanel();
     });
     $('#eg_debug').on('change', function () { s.debugLog = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
     $('#eg_speaker_mode').val(s.speakerMode).on('change', function () {
@@ -1616,8 +1631,43 @@ function bindPanel() {
     updateStatus();
 }
 
+const haroFab = typeof createHaroFab === 'function'
+    ? createHaroFab({
+        onToggle: () => {
+            if (typeof toggleMemoryCenter === 'function') toggleMemoryCenter('memories');
+            else openMemoryCenter?.('memories');
+            syncHaroFab();
+        },
+        getVisualInput: () => ({
+            enabled: getSettings().enabled !== false,
+            running: Boolean(backfillJob),
+            panelOpen: typeof isMemoryCenterOpen === 'function' ? isMemoryCenterOpen() : false
+        })
+    })
+    : null;
+
+function syncHaroFab() {
+    if (!haroFab) return;
+    const s = getSettings();
+    const ctx = getContext();
+    const { pluginHidden } = countGhostHiddenFloors(ctx?.chat);
+    const syncText = backendSyncStatus === 'synced' ? '已同步后端' : (backendSyncStatus === 'error' ? '后端同步失败' : '待同步');
+    const tooltip = s.enabled === false
+        ? '记忆中心：已暂停（点击打开 / 拖拽贴边）'
+        : (backfillJob
+            ? `记忆中心：${memoryProgress || '正在提取/同步…'}`
+            : `记忆中心：${graph.facts.size} 条记忆 · 已覆盖 ${graph.coveredFloors.size} 楼 · 小幽灵 ${pluginHidden} 楼 · ${syncText}`);
+    haroFab.setVisible(s.showHaroFab !== false);
+    haroFab.sync({
+        enabled: s.enabled !== false,
+        running: Boolean(backfillJob),
+        panelOpen: typeof isMemoryCenterOpen === 'function' ? isMemoryCenterOpen() : false
+    }, tooltip);
+}
+
 function updateStatus(extra) {
     refreshMemoryPanel();
+    syncHaroFab();
     const $ = jQuery;
     if (typeof $ === 'undefined' || !$('#eg_status')?.length) return;
     const ctx = getContext();
@@ -1665,6 +1715,10 @@ function mountPanel() {
 let mounted = false;
 function tryMount(times = 0) {
     const wandReady = mountMemoryWand(wandActions);
+    if (haroFab) {
+        haroFab.mount();
+        syncHaroFab();
+    }
     if (mountPanel() && wandReady) { mounted = true; return; }
     if (times > 120) {
         console.error(MODULE, '设置面板挂载失败：未找到 #extensions_settings2 / #extensions_settings');

@@ -1,4 +1,5 @@
 import { Popup, POPUP_TYPE } from '../../../popup.js';
+import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from './haro_assets.js';
 
 const MENU_ID = 'eg-memory-wand-entry';
 const ROOT_ID = 'eg-memory-panel';
@@ -283,6 +284,7 @@ function settingsTabHtml(state = {}) {
     const maskAbsentHistory = s.maskAbsentHistory !== false;
     const hideUnresolvedLedger = Boolean(s.hideUnresolvedLedger);
     const autoHideCoveredFloors = s.autoHideCoveredFloors !== false;
+    const showHaroFab = s.showHaroFab !== false;
     const pluginHiddenCount = Number(state.inspector?.pluginHiddenCount) || 0;
 
     return `<section class="egm-tabpanel" data-tabpanel="settings" role="tabpanel" hidden>
@@ -339,6 +341,10 @@ function settingsTabHtml(state = {}) {
             <input type="checkbox" data-config-field="autoHideCoveredFloors" ${autoHideCoveredFloors ? 'checked' : ''}>
             自动隐藏已入库旧楼（显示小幽灵）
           </label>
+          <label class="egm-checkbox-inline">
+            <input type="checkbox" data-config-field="showHaroFab" ${showHaroFab ? 'checked' : ''}>
+            显示哈罗悬浮球（可拖拽贴边吸附）
+          </label>
         </div>
         <div class="egm-hint-text" style="margin-top:6px;font-size:12px;opacity:.78;">
           保留最近 16 楼可见，超窗后按 6 楼一档给已入库旧楼打上小幽灵，兼顾省 Token 与前缀缓存；不碰手动 /hide。
@@ -383,12 +389,18 @@ function panelHtml(state = {}) {
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
     return `<div id="${ROOT_ID}" class="eg-memory-panel">
       <header class="egm-header">
-        <div class="egm-title-group">
-          <strong class="egm-title">记忆中心</strong>
-          <div class="egm-subtitle">
-            <span data-state="chat" title="${escapeHtml(chatLabel)}">${escapeHtml(chatLabel)}</span>
-            <span class="egm-dot" aria-hidden="true">·</span>
-            <span class="egm-count-pill" data-state="counts">${npcCount} 位角色 · ${factCount} 条记忆 · 已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼</span>
+        <div class="egm-header-left">
+          <div class="egm-head-haro" aria-hidden="true">
+            <img class="eg-haro-closed" alt="" src="${HARO_CLOSED_DATA_URL}">
+            <img class="eg-haro-open" alt="" src="${HARO_OPEN_DATA_URL}">
+          </div>
+          <div class="egm-title-group">
+            <strong class="egm-title">记忆中心</strong>
+            <div class="egm-subtitle">
+              <span data-state="chat" title="${escapeHtml(chatLabel)}">${escapeHtml(chatLabel)}</span>
+              <span class="egm-dot" aria-hidden="true">·</span>
+              <span class="egm-count-pill" data-state="counts">${npcCount} 位角色 · ${factCount} 条记忆 · 已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼</span>
+            </div>
           </div>
         </div>
         <div class="egm-header-right">
@@ -619,6 +631,7 @@ async function saveSettingsFromPanel() {
     const maskAbsentHistory = Boolean(panel.querySelector('[data-config-field="maskAbsentHistory"]')?.checked);
     const hideUnresolvedLedger = Boolean(panel.querySelector('[data-config-field="hideUnresolvedLedger"]')?.checked);
     const autoHideCoveredFloors = Boolean(panel.querySelector('[data-config-field="autoHideCoveredFloors"]')?.checked);
+    const showHaroFab = Boolean(panel.querySelector('[data-config-field="showHaroFab"]')?.checked);
     await actions.saveConfig({
         speakerMode,
         activeSpeaker,
@@ -628,7 +641,8 @@ async function saveSettingsFromPanel() {
         maxPromptChars,
         maskAbsentHistory,
         hideUnresolvedLedger,
-        autoHideCoveredFloors
+        autoHideCoveredFloors,
+        showHaroFab
     });
     setNotice('✓ 已自动保存', 'ok');
 }
@@ -949,6 +963,7 @@ export function refreshMemoryPanel() {
     syncField('maskAbsentHistory', s.maskAbsentHistory !== false, true);
     syncField('hideUnresolvedLedger', Boolean(s.hideUnresolvedLedger), true);
     syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);
+    syncField('showHaroFab', s.showHaroFab !== false, true);
 
     const unhideBtn = panel.querySelector('[data-action="unhidePluginFloors"]');
     if (unhideBtn) unhideBtn.disabled = !state.hasChat || pluginHiddenCount === 0;
@@ -992,12 +1007,25 @@ export function refreshMemoryPanel() {
     switchTab(activeTab);
 }
 
+export function isOpen() {
+    return Boolean(popup && root());
+}
+
+export function toggleMemoryCenter(initialTab = 'memories') {
+    if (isOpen()) {
+        try { popup.completeCancelled(); } catch { root()?.remove(); popup = null; }
+        return false;
+    }
+    return openMemoryCenter(initialTab);
+}
+
 export function openMemoryCenter(initialTab = 'memories') {
     if (!actions?.getState) return false;
     activeTab = VALID_TABS.has(initialTab) ? initialTab : 'memories';
     if (popup && root()) {
         switchTab(activeTab);
         refreshMemoryPanel();
+        actions?.onPanelStateChange?.(true);
         return true;
     }
     apiDirty = { summary: false, vector: false };
@@ -1007,10 +1035,14 @@ export function openMemoryCenter(initialTab = 'memories') {
     popup = new Popup(panelHtml(actions.getState()), POPUP_TYPE.DISPLAY, '', {
         large: true,
         allowVerticalScrolling: true,
-        onOpen: bindPanel,
+        onOpen: () => {
+            bindPanel();
+            actions?.onPanelStateChange?.(true);
+        },
         onClose: () => {
             resetClearConfirm();
             popup = null;
+            actions?.onPanelStateChange?.(false);
         }
     });
     popup.show();
