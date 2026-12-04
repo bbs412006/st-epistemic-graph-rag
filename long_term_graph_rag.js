@@ -1523,27 +1523,35 @@ export class LongTermEpistemicGraph {
         return bound;
     }
 
-    serialize({ binaryEmbeddings = false } = {}) {
-        const exportVec = vec => (!vec ? null : (binaryEmbeddings ? vec : Array.from(vec)));
-        const serializeEdge = e => ({
-            ...e,
-            ...(e.distortedEmbedding && { distortedEmbedding: exportVec(e.distortedEmbedding) })
-        });
+    serialize({ binaryEmbeddings = false, includeEmbeddings = true } = {}) {
+        const exportVec = vec => (!includeEmbeddings || !vec ? null : (binaryEmbeddings ? vec : Array.from(vec)));
+        const serializeFact = (v) => {
+            const { _termsCache, embedding, embeddingSpace, ...rest } = v;
+            if (!includeEmbeddings) return rest;
+            return {
+                ...rest,
+                ...(embeddingSpace !== undefined && { embeddingSpace }),
+                embedding: exportVec(embedding)
+            };
+        };
+        const serializeEdge = (e) => {
+            const { _termsCache, distortedEmbedding, distortedEmbeddingSpace, ...rest } = e;
+            if (!includeEmbeddings) return rest;
+            return {
+                ...rest,
+                ...(distortedEmbeddingSpace !== undefined && { distortedEmbeddingSpace }),
+                ...(distortedEmbedding && { distortedEmbedding: exportVec(distortedEmbedding) })
+            };
+        };
         return {
             factSeq: this.factSeq,
             npcs: Array.from(this.npcs.entries()),
             entities: Array.from(this.entities.entries()).map(([k, set]) => [k, Array.from(set)]),
             events: Array.from(this.events.entries()),
-            facts: Array.from(this.facts.entries()).map(([k, v]) => {
-                const { _termsCache, ...rest } = v;
-                return [k, { ...rest, embedding: exportVec(v.embedding) }];
-            }),
+            facts: Array.from(this.facts.entries()).map(([k, v]) => [k, serializeFact(v)]),
             knowledgeEdges: Array.from(this.knowledgeEdges.entries()).map(([npcId, edgeMap]) => [
                 npcId,
-                Array.from(edgeMap.entries()).map(([fid, e]) => {
-                    const { _termsCache, ...rest } = e;
-                    return [fid, serializeEdge(rest)];
-                })
+                Array.from(edgeMap.entries()).map(([fid, e]) => [fid, serializeEdge(e)])
             ]),
             messagePresence: Array.from(this.messagePresence.entries()).map(([msgId, set]) => [
                 msgId,
@@ -1556,7 +1564,7 @@ export class LongTermEpistemicGraph {
                     swipeId,
                     {
                         events: snap.events,
-                        facts: snap.facts.map(([fid, f]) => [fid, { ...f, embedding: exportVec(f.embedding) }]),
+                        facts: snap.facts.map(([fid, f]) => [fid, serializeFact(f)]),
                         edges: snap.edges.map(([nid, fid, e]) => [nid, fid, serializeEdge(e)]),
                         presence: snap.presence ? Array.from(snap.presence) : null,
                         covered: snap.covered,

@@ -6,6 +6,7 @@ import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 import * as backfill from '../backfill.js';
 import * as providerApi from '../provider_api.js';
 import * as ghostHide from '../ghost_hide.js';
+import * as backendSync from '../backend_sync.js';
 
 const projectRoot = new URL('../', import.meta.url);
 let source = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
@@ -63,6 +64,7 @@ const sandbox = {
     ...backfill,
     ...providerApi,
     ...ghostHide,
+    ...backendSync,
     mountMemoryWand: (actions) => { capturedWandActions = actions; return true; },
     refreshMemoryPanel: () => {},
     openMemoryCenter: () => true,

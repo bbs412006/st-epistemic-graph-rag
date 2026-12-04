@@ -24,9 +24,10 @@ import {
     NARRATIVE_STRIP_RE,
     QUERY_NOISE_TAG_RE
 } from './backfill.js';
-import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter } from './memory_panel.js';
+import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
 import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
+import { createHaroFab } from './haro_fab.js';
 import {
     GHOST_HIDE_META_KEY,
     computeSteppedHideTargets,
@@ -35,6 +36,12 @@ import {
     countGhostHiddenFloors,
     findRealtimeCoveredFloors
 } from './ghost_hide.js';
+import {
+    BACKEND_BACKUP_KEY,
+    buildBackendBackupEnvelope,
+    resolveBestGraphSnapshot,
+    utf8ByteLength
+} from './backend_sync.js';
 
 const MODULE = '[EpistemicGraphRAG]';
 const EXTENSION_NAME = 'st-epistemic-graph-rag';
@@ -60,6 +67,7 @@ const defaultSettings = {
     debugLog: false,
     backfillMode: 'gap',
     autoHideCoveredFloors: true,
+    showHaroFab: true,
     summaryApi: { mode: 'tavern' },
     vectorApi: { mode: 'disabled' }
 };
@@ -68,6 +76,11 @@ const storage = new GraphStorage();
 const embedder = new EmbeddingService({ getConfig: () => getSettings().vectorApi });
 export const graph = new LongTermEpistemicGraph(embedder);
 let activeGraphChatId = '';
+let activeGraphRevision = 0;
+let activeGraphUpdatedAt = 0;
+let backendSyncStatus = 'idle';
+let backendSyncBytes = 0;
+let backendSyncError = '';
 let generationEpoch = 0;
 let writeQueue = Promise.resolve();
 let backfillJob = null;
@@ -133,6 +146,7 @@ function setMemoryProgress(text) {
     memoryProgress = text;
     jQuery('#eg_backfill_progress').text(text);
     refreshMemoryPanel();
+    syncHaroFab();
 }
 
 function stopMemoryJob() {
@@ -717,7 +731,7 @@ async function reindexVectors() {
                     added++;
                 }
                 if (!added) return;
-                await persistSerializedData(chatId, data);
+                await persistSerializedData(chatId, data, { syncBackend: false });
                 if (activeGraphChatId === chatId && getContext()?.chatId === chatId) graph.deserialize(data);
                 done += added;
             });
@@ -726,7 +740,7 @@ async function reindexVectors() {
             await enqueueGraphWrite(chatId, async () => {
                 if (typeof graph.ensureDistortedEmbeddings === 'function') {
                     const distAdded = await graph.ensureDistortedEmbeddings();
-                    if (distAdded > 0) await persistCurrentGraph(chatId);
+                    if (distAdded > 0) await persistCurrentGraph(chatId, { syncBackend: false });
                 }
             });
         }
@@ -740,25 +754,90 @@ async function reindexVectors() {
 }
 
 /* ---------------------------- 聊天同步 ---------------------------- */
-async function persistSerializedData(chatId, serialized) {
+async function persistSerializedData(chatId, serialized, { syncBackend = true, preserveMeta = false } = {}) {
     if (!chatId) return false;
     const ctx = getContext();
-    if (ctx?.chatMetadata && ctx.chatId === chatId && typeof storage.saveGraphWithUid === 'function') {
-        let uid = ctx.chatMetadata.epistemic_graph_uid;
+    const hasMetaContext = Boolean(ctx?.chatMetadata && ctx.chatId === chatId);
+
+    if (syncBackend && !preserveMeta) {
+        activeGraphRevision = Math.max(activeGraphRevision, 0) + 1;
+        activeGraphUpdatedAt = Date.now();
+    }
+    const revision = activeGraphRevision || 0;
+    const updatedAt = activeGraphUpdatedAt || 0;
+
+    let uid = '';
+    let uidCreated = false;
+    if (hasMetaContext) {
+        uid = ctx.chatMetadata.epistemic_graph_uid || '';
         if (!uid) {
             uid = generateGraphUid();
             ctx.chatMetadata.epistemic_graph_uid = uid;
-            try { ctx.saveMetadataDebounced?.(); } catch { /* ignore */ }
+            uidCreated = true;
         }
-        await storage.saveGraphWithUid(chatId, uid, serialized);
-    } else {
-        await storage.saveGraph(chatId, serialized);
     }
+
+    const localPayload = {
+        ...serialized,
+        _syncMeta: { uid, revision, updatedAt }
+    };
+
+    if (hasMetaContext && typeof storage.saveGraphWithUid === 'function') {
+        await storage.saveGraphWithUid(chatId, uid, localPayload);
+    } else {
+        await storage.saveGraph(chatId, localPayload);
+    }
+
+    const liveCtx = getContext();
+    const isSameLiveChat = Boolean(liveCtx?.chatId === chatId && liveCtx?.chatMetadata);
+    if (syncBackend && isSameLiveChat) {
+        const built = buildBackendBackupEnvelope(serialized, { uid, ownerChatId: chatId, revision, updatedAt });
+        if (!built.ok) {
+            if (getContext()?.chatId === chatId) {
+                backendSyncStatus = 'too_large';
+                backendSyncBytes = built.bytes || 0;
+                backendSyncError = `超过后端快照上限 (${Math.round((built.bytes || 0) / 1024)} KB)`;
+            }
+            console.warn(MODULE, '轻量图谱备份超过 4MB 上限，已跳过后端同步，仅保留本地 IndexedDB:', built);
+            if (uidCreated) {
+                try { liveCtx.saveMetadataDebounced?.(); } catch { /* ignore */ }
+            }
+        } else {
+            liveCtx.chatMetadata[BACKEND_BACKUP_KEY] = built.envelope;
+            if (getContext()?.chatId === chatId) {
+                backendSyncBytes = built.bytes;
+                backendSyncStatus = 'pending';
+                backendSyncError = '';
+            }
+            try {
+                if (typeof liveCtx.saveMetadata === 'function') {
+                    await liveCtx.saveMetadata();
+                } else if (typeof liveCtx.saveChat === 'function') {
+                    await liveCtx.saveChat();
+                } else if (typeof liveCtx.saveMetadataDebounced === 'function') {
+                    liveCtx.saveMetadataDebounced();
+                }
+                if (getContext()?.chatId === chatId) {
+                    backendSyncStatus = 'synced';
+                    backendSyncError = '';
+                }
+            } catch (err) {
+                if (getContext()?.chatId === chatId) {
+                    backendSyncStatus = 'error';
+                    backendSyncError = err?.message || String(err);
+                }
+                console.warn(MODULE, '同步图谱到酒馆后端失败（已保留本地 IndexedDB）:', err);
+            }
+        }
+    } else if (uidCreated && isSameLiveChat) {
+        try { liveCtx.saveMetadataDebounced?.(); } catch { /* ignore */ }
+    }
+
     return true;
 }
 
-async function persistCurrentGraph(targetChatId = currentChatId()) {
-    return persistSerializedData(targetChatId, graph.serialize({ binaryEmbeddings: true }));
+async function persistCurrentGraph(targetChatId = currentChatId(), options = {}) {
+    return persistSerializedData(targetChatId, graph.serialize({ binaryEmbeddings: true }), options);
 }
 
 function scheduleLegacyProbeIfNeeded(chatId) {
@@ -774,7 +853,7 @@ function scheduleLegacyProbeIfNeeded(chatId) {
             if (res?.status === 'matched' && res.spaceId) {
                 await enqueueGraphWrite(chatId, async () => {
                     const bound = graph.bindLegacyEmbeddingSpace(res.spaceId);
-                    if (bound > 0) await persistCurrentGraph(chatId);
+                    if (bound > 0) await persistCurrentGraph(chatId, { syncBackend: false });
                     lastProbeStatus = `matched (${bound})`;
                     if (mounted && currentChatId() === chatId) updateStatus();
                 });
@@ -794,50 +873,75 @@ async function syncCurrentChatGraph() {
     const chatId = context?.chatId;
     if (!chatId) { updateStatus('未打开聊天'); return; }
 
-    let loadedGraphData = null;
-    let needsSave = false;
+    let metaRes = null;
+    let legacyData = null;
 
     if (context.chatMetadata && typeof storage.loadGraphByMeta === 'function') {
         const uid = context.chatMetadata.epistemic_graph_uid || null;
         const mainChatId = context.chatMetadata.main_chat || null;
-        const metaRes = await storage.loadGraphByMeta(chatId, { uid, mainChatId });
+        metaRes = await storage.loadGraphByMeta(chatId, { uid, mainChatId });
         if (getContext()?.chatId !== chatId) return;
-        if (metaRes?.graph) {
-            loadedGraphData = metaRes.graph;
-            if (metaRes.needsBranchClone) {
-                graph.deserialize(loadedGraphData);
-                graph.truncateFromFloor(context.chat?.length || 0);
-                const newUid = generateGraphUid();
-                context.chatMetadata.epistemic_graph_uid = newUid;
-                try { context.saveMetadataDebounced?.(); } catch { /* ignore */ }
-                if (typeof storage.saveGraphWithUid === 'function') {
-                    await storage.saveGraphWithUid(chatId, newUid, graph.serialize({ binaryEmbeddings: true }));
-                } else {
-                    await storage.saveGraph(chatId, graph.serialize({ binaryEmbeddings: true }));
-                }
-                activeGraphChatId = chatId;
-                initFloorSwipeMap(context.chat);
-                updateStatus();
-                scheduleLegacyProbeIfNeeded(chatId);
-                return;
-            }
-            if (!uid && metaRes.uid) {
-                context.chatMetadata.epistemic_graph_uid = metaRes.uid;
-                try { context.saveMetadataDebounced?.(); } catch { /* ignore */ }
-            }
-            if (metaRes.renamedFrom || metaRes.legacyKey) needsSave = true;
-        }
     } else {
-        loadedGraphData = await storage.loadGraph(chatId);
+        legacyData = await storage.loadGraph(chatId);
         if (getContext()?.chatId !== chatId) return;
     }
 
-    if (loadedGraphData) {
-        graph.deserialize(loadedGraphData);
-        log('载入图谱', chatId, 'Facts=', graph.facts.size);
-        if (needsSave) await persistCurrentGraph(chatId);
+    const backendEnvelope = context.chatMetadata?.[BACKEND_BACKUP_KEY] || null;
+    const localRecord = metaRes || (legacyData ? { graph: legacyData } : null);
+    const isBackendBranch = Boolean(
+        context.chatMetadata?.main_chat &&
+        backendEnvelope?.schema === 1 &&
+        !metaRes &&
+        (!backendEnvelope.ownerChatId || backendEnvelope.ownerChatId !== chatId)
+    );
+
+    if (metaRes?.needsBranchClone || isBackendBranch) {
+        const resolvedBranch = resolveBestGraphSnapshot(metaRes, backendEnvelope);
+        graph.deserialize(resolvedBranch.data || metaRes?.graph);
+        graph.truncateFromFloor(context.chat?.length || 0);
+        const newUid = generateGraphUid();
+        context.chatMetadata.epistemic_graph_uid = newUid;
+        activeGraphRevision = Math.max(resolvedBranch.revision || 0, 0) + 1;
+        activeGraphUpdatedAt = Date.now();
+        await persistCurrentGraph(chatId, { syncBackend: true, preserveMeta: true });
+        activeGraphChatId = chatId;
+        initFloorSwipeMap(context.chat);
+        updateStatus();
+        scheduleLegacyProbeIfNeeded(chatId);
+        return;
+    }
+
+    const resolved = resolveBestGraphSnapshot(localRecord, backendEnvelope);
+    if (resolved.source !== 'none' && resolved.data) {
+        graph.deserialize(resolved.data);
+        activeGraphRevision = resolved.revision || 0;
+        activeGraphUpdatedAt = resolved.updatedAt || 0;
+        if (context.chatMetadata && !context.chatMetadata.epistemic_graph_uid && metaRes?.uid) {
+            context.chatMetadata.epistemic_graph_uid = metaRes.uid;
+        }
+        log('载入图谱', chatId, 'source=', resolved.source, 'rev=', activeGraphRevision, 'Facts=', graph.facts.size);
+
+        if (resolved.needBackendSave || metaRes?.renamedFrom || metaRes?.legacyKey) {
+            await persistCurrentGraph(chatId, { syncBackend: true, preserveMeta: activeGraphRevision > 0 });
+        } else if (resolved.needLocalSave) {
+            await persistCurrentGraph(chatId, { syncBackend: false, preserveMeta: true });
+            if (backendEnvelope?.schema === 1) {
+                backendSyncStatus = 'synced';
+                backendSyncBytes = utf8ByteLength(JSON.stringify(backendEnvelope));
+                backendSyncError = '';
+            }
+        } else if (backendEnvelope?.schema === 1) {
+            backendSyncStatus = 'synced';
+            backendSyncBytes = utf8ByteLength(JSON.stringify(backendEnvelope));
+            backendSyncError = '';
+        }
     } else {
         graph.deserialize({});
+        activeGraphRevision = 0;
+        activeGraphUpdatedAt = 0;
+        backendSyncStatus = 'idle';
+        backendSyncBytes = 0;
+        backendSyncError = '';
         if (getSettings().autoSeed) {
             await seedMvpWarehouseScenario(graph);
             await persistCurrentGraph(chatId);
@@ -978,6 +1082,9 @@ function buildInspectorState() {
         pluginHiddenCount: pluginHidden,
         totalHiddenCount: totalHidden,
         autoHideCoveredFloors: Boolean(getSettings().autoHideCoveredFloors),
+        backendSyncStatus,
+        backendSyncBytes,
+        backendSyncError,
         probeStatus: lastProbeStatus
     };
 }
@@ -1004,14 +1111,16 @@ const wandActions = {
             inspector: hasChat ? buildInspectorState() : {
                 chatId: '', activeSpeaker: '', npcs: [], factCount: 0, eventCount: 0, legacyVectorCount: 0,
                 coveredFloorCount: 0, pluginHiddenCount: 0, totalHiddenCount: 0,
-                autoHideCoveredFloors: Boolean(s.autoHideCoveredFloors), probeStatus: lastProbeStatus
+                autoHideCoveredFloors: Boolean(s.autoHideCoveredFloors),
+                backendSyncStatus: 'idle', backendSyncBytes: 0, backendSyncError: '',
+                probeStatus: lastProbeStatus
             }
         };
     },
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'autoHideCoveredFloors'];
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab'];
         for (const key of allowed) {
             if (patch[key] !== undefined) s[key] = patch[key];
         }
@@ -1028,6 +1137,7 @@ const wandActions = {
             jQuery('#eg_enabled').prop('checked', Boolean(s.enabled));
             jQuery('#eg_mask').prop('checked', Boolean(s.maskAbsentHistory));
             jQuery('#eg_auto_hide').prop('checked', Boolean(s.autoHideCoveredFloors));
+            jQuery('#eg_show_haro').prop('checked', s.showHaroFab !== false);
             jQuery('#eg_debug').prop('checked', Boolean(s.debugLog));
             jQuery('#eg_speaker_mode').val(s.speakerMode);
             jQuery('#eg_speaker').val(s.activeSpeaker).prop('hidden', s.speakerMode !== 'manual');
@@ -1123,7 +1233,7 @@ const wandActions = {
         if (force) {
             return enqueueGraphWrite(chatId, async () => {
                 const bound = graph.bindLegacyEmbeddingSpace(embedder.spaceId);
-                if (bound > 0) await persistCurrentGraph(chatId);
+                if (bound > 0) await persistCurrentGraph(chatId, { syncBackend: false });
                 lastProbeStatus = `forced (${bound})`;
                 updateStatus();
                 return {
@@ -1145,7 +1255,7 @@ const wandActions = {
             let bound = 0;
             await enqueueGraphWrite(chatId, async () => {
                 bound = graph.bindLegacyEmbeddingSpace(res.spaceId);
-                if (bound > 0) await persistCurrentGraph(chatId);
+                if (bound > 0) await persistCurrentGraph(chatId, { syncBackend: false });
                 lastProbeStatus = `matched (${bound})`;
                 updateStatus();
             });
@@ -1212,6 +1322,7 @@ const wandActions = {
         return true;
     },
     unhidePluginFloors: restorePluginHiddenFloors,
+    onPanelStateChange: () => syncHaroFab(),
     async saveApis({ summary, vector }) {
         if (backfillJob) throw Error('请在当前记忆任务结束后保存连接');
         const summaryApi = normalizeProviderConfig('summary', summary);
@@ -1258,7 +1369,7 @@ function panelHtml() {
 <div id="eg_panel_root" class="epistemic-graph-settings">
   <div class="inline-drawer">
     <div class="inline-drawer-toggle inline-drawer-header">
-      <b>Epistemic GraphRAG · 知情边界与长期记忆</b>
+      <b>哈罗记忆库 (Epistemic GraphRAG) · 知情边界与长期记忆</b>
       <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
     </div>
     <div class="inline-drawer-content">
@@ -1296,6 +1407,10 @@ function panelHtml() {
           <label class="checkbox_label">
             <input id="eg_auto_hide" type="checkbox" ${s.autoHideCoveredFloors ? 'checked' : ''} />
             <span>自动隐藏已入库旧楼（显示小幽灵）</span>
+          </label>
+          <label class="checkbox_label">
+            <input id="eg_show_haro" type="checkbox" ${s.showHaroFab !== false ? 'checked' : ''} />
+            <span>显示哈罗悬浮球（可拖拽贴边吸附）</span>
           </label>
           <label class="checkbox_label">
             <input id="eg_debug" type="checkbox" ${s.debugLog ? 'checked' : ''} />
@@ -1357,7 +1472,7 @@ function bindPanel() {
         $('#eg_speaker').prop('hidden', mode !== 'manual');
     };
 
-    $('#eg_enabled').on('change', function () { s.enabled = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
+    $('#eg_enabled').on('change', function () { s.enabled = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); syncHaroFab(); });
     $('#eg_mask').on('change', function () { s.maskAbsentHistory = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
     $('#eg_auto_hide').on('change', async function () {
         s.autoHideCoveredFloors = Boolean($(this).prop('checked'));
@@ -1366,6 +1481,12 @@ function bindPanel() {
             await syncGhostHiddenFloors(getContext());
         }
         updateStatus();
+    });
+    $('#eg_show_haro').on('change', function () {
+        s.showHaroFab = Boolean($(this).prop('checked'));
+        persistSettings();
+        syncHaroFab();
+        refreshMemoryPanel();
     });
     $('#eg_debug').on('change', function () { s.debugLog = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
     $('#eg_speaker_mode').val(s.speakerMode).on('change', function () {
@@ -1510,8 +1631,43 @@ function bindPanel() {
     updateStatus();
 }
 
+const haroFab = typeof createHaroFab === 'function'
+    ? createHaroFab({
+        onToggle: () => {
+            if (typeof toggleMemoryCenter === 'function') toggleMemoryCenter('memories');
+            else openMemoryCenter?.('memories');
+            syncHaroFab();
+        },
+        getVisualInput: () => ({
+            enabled: getSettings().enabled !== false,
+            running: Boolean(backfillJob),
+            panelOpen: typeof isMemoryCenterOpen === 'function' ? isMemoryCenterOpen() : false
+        })
+    })
+    : null;
+
+function syncHaroFab() {
+    if (!haroFab) return;
+    const s = getSettings();
+    const ctx = getContext();
+    const { pluginHidden } = countGhostHiddenFloors(ctx?.chat);
+    const syncText = backendSyncStatus === 'synced' ? '已同步后端' : (backendSyncStatus === 'error' ? '后端同步失败' : '待同步');
+    const tooltip = s.enabled === false
+        ? '哈罗记忆库：已暂停（点击打开 / 拖拽贴边）'
+        : (backfillJob
+            ? `哈罗记忆库：${memoryProgress || '正在提取/同步…'}`
+            : `哈罗记忆库：${graph.facts.size} 条记忆 · 已覆盖 ${graph.coveredFloors.size} 楼 · 小幽灵 ${pluginHidden} 楼 · ${syncText}`);
+    haroFab.setVisible(s.showHaroFab !== false);
+    haroFab.sync({
+        enabled: s.enabled !== false,
+        running: Boolean(backfillJob),
+        panelOpen: typeof isMemoryCenterOpen === 'function' ? isMemoryCenterOpen() : false
+    }, tooltip);
+}
+
 function updateStatus(extra) {
     refreshMemoryPanel();
+    syncHaroFab();
     const $ = jQuery;
     if (typeof $ === 'undefined' || !$('#eg_status')?.length) return;
     const ctx = getContext();
@@ -1523,11 +1679,20 @@ function updateStatus(extra) {
     const pillText = hasChat
         ? `${graph.npcs.size} 位角色 · ${graph.facts.size} 条记忆 · 已覆盖 ${graph.coveredFloors.size} 楼 · 小幽灵隐藏 ${pluginHidden} 楼`
         : '未打开聊天';
+    const syncLabel = backendSyncStatus === 'synced'
+        ? `已同步后端(${Math.max(1, Math.round(backendSyncBytes / 1024))}KB)`
+        : backendSyncStatus === 'too_large'
+            ? '后端同步超限(仅本地)'
+            : backendSyncStatus === 'error'
+                ? '后端同步失败(仅本地)'
+                : backendSyncStatus === 'pending'
+                    ? '正在同步后端'
+                    : '未同步';
     const detailLines = [
         `聊天：${ctx?.chatId || '（未打开）'}`,
         `发言：${npc || '（群像/未识别）'}`,
         `已登记专长：${graph.npcs.get(resolvedNpc)?.abilities?.join('、') || '暂无'}`,
-        `NPC ${graph.npcs.size}　事件 ${graph.events.size}　事实 ${graph.facts.size}　认知边 ${edges}　已覆盖 ${graph.coveredFloors.size} 楼　小幽灵隐藏 ${pluginHidden} 楼`
+        `NPC ${graph.npcs.size}　事件 ${graph.events.size}　事实 ${graph.facts.size}　认知边 ${edges}　已覆盖 ${graph.coveredFloors.size} 楼　小幽灵隐藏 ${pluginHidden} 楼　后端：${syncLabel}`
     ];
     if (extra) detailLines.push(extra);
     $('#eg_status')
@@ -1550,6 +1715,10 @@ function mountPanel() {
 let mounted = false;
 function tryMount(times = 0) {
     const wandReady = mountMemoryWand(wandActions);
+    if (haroFab) {
+        haroFab.mount();
+        syncHaroFab();
+    }
     if (mountPanel() && wandReady) { mounted = true; return; }
     if (times > 120) {
         console.error(MODULE, '设置面板挂载失败：未找到 #extensions_settings2 / #extensions_settings');
@@ -1578,6 +1747,11 @@ jQuery(async () => {
                     backfillJob = null;
                 }
                 activeGraphChatId = '';
+                activeGraphRevision = 0;
+                activeGraphUpdatedAt = 0;
+                backendSyncStatus = 'idle';
+                backendSyncBytes = 0;
+                backendSyncError = '';
                 lastProbeStatus = 'idle';
                 floorSwipeMap.clear();
                 lastChatFloorStamps = [];

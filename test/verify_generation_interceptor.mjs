@@ -5,6 +5,7 @@ import { EmbeddingService } from '../embedding_service.js';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 import * as backfill from '../backfill.js';
 import * as ghostHide from '../ghost_hide.js';
+import * as backendSync from '../backend_sync.js';
 
 const projectRoot = new URL('../', import.meta.url);
 let source = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
@@ -30,6 +31,7 @@ function jquery(arg) {
 const sandbox = {
     ...backfill,
     ...ghostHide,
+    ...backendSync,
     mountMemoryWand: () => true,
     refreshMemoryPanel: () => {},
     openMemoryCenter: () => true,
