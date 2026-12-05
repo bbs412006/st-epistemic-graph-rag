@@ -23,7 +23,9 @@ import {
     buildEscapedBackfillPrompt,
     floorStamp,
     NARRATIVE_STRIP_RE,
-    QUERY_NOISE_TAG_RE
+    QUERY_NOISE_TAG_RE,
+    previewBackfillFloor,
+    formatBackfillSkipSummary
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
 import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi, detectTransAmKernel, buildBackfillSystemPrompt } from './provider_api.js';
@@ -70,6 +72,10 @@ const defaultSettings = {
     autoHideCoveredFloors: true,
     showHaroFab: true,
     skipRefusedSources: false,
+    includeTags: '',
+    includeRegex: '',
+    excludeTags: '',
+    excludeRegex: '',
     summaryApi: { mode: 'tavern' },
     vectorApi: { mode: 'disabled' }
 };
@@ -86,6 +92,7 @@ let backendSyncError = '';
 let generationEpoch = 0;
 let writeQueue = Promise.resolve();
 let backfillJob = null;
+let lastBackfillDiagnostics = null;
 let memoryProgress = '可开始或继续当前聊天的回填';
 let lastProbeStatus = 'idle';
 const probedChatIds = new Set();
@@ -685,8 +692,18 @@ async function startBackfill(mode = 'gap') {
         if (job.stop) throw abortErr();
         if (bookName && !book) throw Error('无法读取当前聊天的总结书');
         if (!active() || summaryBook(getContext()) !== bookName) throw Error('聊天或总结书已切换');
-        const tailReserve = onlyBook ? 0 : (Number(getSettings().recentWindowSize) || 16);
-        return planSources(getContext(), bookName, book, onlyBook, { tailReserve });
+        const s = getSettings();
+        const tailReserve = onlyBook ? 0 : (Number(s.recentWindowSize) || 16);
+        const storyFilter = {
+            includeTags: s.includeTags || '',
+            includeRegex: s.includeRegex || '',
+            excludeTags: s.excludeTags || '',
+            excludeRegex: s.excludeRegex || '',
+        };
+        const diagnostics = {};
+        const planned = planSources(getContext(), bookName, book, onlyBook, { tailReserve, storyFilter, diagnostics });
+        lastBackfillDiagnostics = diagnostics;
+        return planned;
     }
     let completed = 0;
     let lastHeadKey = '';
@@ -754,7 +771,9 @@ async function startBackfill(mode = 'gap') {
             let decoded = [];
             if (batch.length) {
                 const savedCount = sources.filter(s => graph.events.get(s.key)?.backfill?.stamp === s.stamp).length;
-                setProgress('提取中：已保存 ' + savedCount + '/' + sources.length + ' 个来源；正在处理本批 ' + batch.length + ' 个…');
+                const skipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
+                const skipSuffix = skipSummary ? ` · 已跳过: ${skipSummary}` : '';
+                setProgress('提取中：已保存 ' + savedCount + '/' + sources.length + ' 个来源；正在处理本批 ' + batch.length + ' 个…' + skipSuffix);
                 let activeBatch = batch;
                 let attemptRes = null;
                 let lastErr = null;
@@ -850,13 +869,15 @@ async function startBackfill(mode = 'gap') {
             });
             await syncGhostHiddenFloors(getContext());
         }
+        const finalSkipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
+        const finalSkipSuffix = finalSkipSummary ? `（跳过：${finalSkipSummary}）` : '';
         if (job.stop) {
-            setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');
+            setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复' + (finalSkipSummary ? ` · ${finalSkipSummary}` : ''));
             toast('已停止提取；已保存 ' + completed + ' 个来源，可恢复', 'info');
         } else if (skippedRefusedCount > 0) {
-            setProgress(`回填完成；处理 ${completed} 个来源（已跳过 ${skippedRefusedCount} 条拒答来源）`);
+            setProgress(`回填完成；处理 ${completed} 个来源（已跳过 ${skippedRefusedCount} 条拒答来源${finalSkipSummary ? `，${finalSkipSummary}` : ''}）`);
         } else {
-            setProgress('回填完成；处理 ' + completed + ' 个来源');
+            setProgress('回填完成；处理 ' + completed + ' 个来源' + finalSkipSuffix);
         }
     } catch (e) {
         if (job.stop && e?.name === 'AbortError') {
@@ -1335,6 +1356,7 @@ const wandActions = {
             !ctx.extensionSettings.disabledExtensions?.includes('connection-manager')
             ? manager.getSupportedProfiles().map(({ id, name }) => ({ id, name })) : [];
         const space = embedder.spaceId;
+        const skipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
         return {
             chatName: ctx?.chatId || '', hasChat, progress: memoryProgress,
             running: !!backfillJob, mode: s.backfillMode, profiles,
@@ -1342,21 +1364,24 @@ const wandActions = {
             vectorCount: hasChat && space ? [...graph.facts.values()].filter(f => f.embedding?.length && f.embeddingSpace === space).length : 0,
             summaryApi: { ...s.summaryApi }, vectorApi: { ...s.vectorApi },
             settings: { ...s },
+            skipSummary,
+            diagnostics: lastBackfillDiagnostics || null,
             summaryKey: s.summaryApi?.mode || 'tavern',
             vectorKey: s.vectorApi?.mode || 'disabled',
-            inspector: hasChat ? buildInspectorState() : {
+            inspector: hasChat ? Object.assign(buildInspectorState(), { skipSummary }) : {
                 chatId: '', activeSpeaker: '', npcs: [], factCount: 0, eventCount: 0, legacyVectorCount: 0,
                 coveredFloorCount: 0, pluginHiddenCount: 0, totalHiddenCount: 0,
                 autoHideCoveredFloors: Boolean(s.autoHideCoveredFloors),
                 backendSyncStatus: 'idle', backendSyncBytes: 0, backendSyncError: '',
-                probeStatus: lastProbeStatus
+                probeStatus: lastProbeStatus,
+                skipSummary
             }
         };
     },
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources'];
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
         for (const key of allowed) {
             if (patch[key] !== undefined) s[key] = patch[key];
         }
@@ -1597,6 +1622,33 @@ const wandActions = {
     testVector(draft) {
         return wandActions.testApi('vector', draft);
     },
+    previewFloor(floorIndex, storyFilter = null) {
+        const ctx = getContext();
+        const chat = ctx?.chat;
+        const idx = Number(floorIndex);
+        if (!Array.isArray(chat) || idx < 0 || idx >= chat.length) {
+            return {
+                raw: '',
+                text: '',
+                reason: `楼层 ${idx} 不存在（当前聊天共有 ${Array.isArray(chat) ? chat.length : 0} 楼）`,
+                ok: false,
+                status: 'missing_floor',
+                role: null,
+                errors: [],
+            };
+        }
+        const message = chat[idx];
+        const s = getSettings();
+        const filter = storyFilter || {
+            includeTags: s.includeTags || '',
+            includeRegex: s.includeRegex || '',
+            excludeTags: s.excludeTags || '',
+            excludeRegex: s.excludeRegex || '',
+        };
+        return previewBackfillFloor(message, filter);
+    },
+    previewBackfillFloor,
+    formatBackfillSkipSummary,
     start: startBackfill, stop: stopMemoryJob, reindex: reindexVectors,
 };
 

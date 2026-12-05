@@ -216,10 +216,12 @@ function memoriesTabHtml() {
 function backfillTabHtml(state = {}) {
     const mode = state.mode === 'book' ? 'book' : 'gap';
     const inspector = state.inspector || {};
-    const recentWindow = Number(state.settings?.recentWindowSize) || 16;
+    const s = state.settings || {};
+    const recentWindow = Number(s.recentWindowSize) || 16;
     const vectorEnabled = (state.vectorApi?.mode || 'disabled') !== 'disabled';
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
+    const skipSummary = state.skipSummary || inspector.skipSummary || '';
     return `<section class="egm-tabpanel" data-tabpanel="backfill" role="tabpanel" hidden>
       <div class="egm-progress-card">
         <div class="egm-progress-head">
@@ -230,6 +232,7 @@ function backfillTabHtml(state = {}) {
           <div class="egm-progress-bar"></div>
         </div>
         <div class="egm-coverage-summary" data-state="coverageCounts" style="margin-top:8px;font-size:12px;opacity:.85;">已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼</div>
+        <div class="egm-skip-summary" data-state="skipSummary" style="margin-top:6px;font-size:12px;color:var(--egm-warn, #d98218);${skipSummary ? '' : 'display:none;'}">${escapeHtml(skipSummary ? `跳过提示：${skipSummary}` : '')}</div>
       </div>
 
       <div class="egm-radio-cards" role="radiogroup" aria-label="提取方式">
@@ -253,6 +256,59 @@ function backfillTabHtml(state = {}) {
         <button class="menu_button egm-btn-primary egm-btn-lg" data-action="start" type="button" ${!state.hasChat || state.running ? 'hidden' : ''}>开始提取旧记忆</button>
         <button class="menu_button egm-btn-stop egm-btn-lg" data-action="stop" type="button" ${state.running ? '' : 'hidden'}>停止提取</button>
       </div>
+
+      <section class="egm-settings-card" style="margin-top:14px;">
+        <h3 class="egm-section-title" style="margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;">
+          <span>正文提取规则（可选）</span>
+          <span style="font-size:11px;opacity:.7;font-weight:normal;">仅对助手(assistant)楼层生效，防 prompt/思考内容入库</span>
+        </h3>
+        <div class="egm-settings-grid">
+          <label class="egm-field">
+            <span>正文包含标签 (includeTags)</span>
+            <input class="text_pole" type="text" data-config-field="includeTags" value="${escapeHtml(s.includeTags || '')}" placeholder="如：story, 正文（逗号分隔）">
+          </label>
+          <label class="egm-field">
+            <span>排除标签 (excludeTags)</span>
+            <input class="text_pole" type="text" data-config-field="excludeTags" value="${escapeHtml(s.excludeTags || '')}" placeholder="如：ta_plan, ta_status（逗号分隔）">
+          </label>
+        </div>
+        <div class="egm-settings-grid" style="margin-top:8px;">
+          <label class="egm-field">
+            <span>正文提取正则 (includeRegex)</span>
+            <textarea class="text_pole" rows="2" data-config-field="includeRegex" placeholder="每行一条正则，如 /&lt;story&gt;([\\s\\S]*?)&lt;\\/story&gt;/gi">${escapeHtml(s.includeRegex || '')}</textarea>
+          </label>
+          <label class="egm-field">
+            <span>删除正则 (excludeRegex)</span>
+            <textarea class="text_pole" rows="2" data-config-field="excludeRegex" placeholder="每行一条正则，如 /\\[第\\d+楼.*?\\]/g">${escapeHtml(s.excludeRegex || '')}</textarea>
+          </label>
+        </div>
+      </section>
+
+      <section class="egm-settings-card" style="margin-top:14px;">
+        <h3 class="egm-section-title" style="margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;">
+          <span>选楼预览（调试）</span>
+          <span style="font-size:11px;opacity:.7;font-weight:normal;">调试指定楼层的原文与实际输入效果</span>
+        </h3>
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
+            <span>楼层编号：</span>
+            <input class="text_pole" type="number" min="0" data-preview-field="floor" value="0" style="width:72px;padding:4px 8px;">
+          </label>
+          <button class="menu_button egm-btn-sm" type="button" data-action="previewFloor">预览此楼</button>
+          <span class="egm-badge" data-preview="statusBadge" style="display:none;"></span>
+        </div>
+        <div class="egm-preview-reason" data-preview="reasonBox" style="display:none;margin-bottom:10px;padding:8px 12px;border-radius:4px;font-size:12px;line-height:1.4;"></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <div>
+            <div style="font-size:12px;font-weight:600;margin-bottom:4px;opacity:.85;">原始文本 (raw)</div>
+            <textarea class="text_pole" data-preview="raw" rows="6" readonly style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px;resize:vertical;" placeholder="点击「预览此楼」查看该楼原始消息"></textarea>
+          </div>
+          <div>
+            <div style="font-size:12px;font-weight:600;margin-bottom:4px;opacity:.85;">实际输入 (text)</div>
+            <textarea class="text_pole" data-preview="text" rows="6" readonly style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px;resize:vertical;" placeholder="经过规则提取过滤后将送入记忆抽取的文本"></textarea>
+          </div>
+        </div>
+      </section>
 
       ${legacyVectorBarHtml(inspector)}
 
@@ -674,7 +730,8 @@ async function saveSettingsFromPanel() {
     const autoHideCoveredFloors = Boolean(panel.querySelector('[data-config-field="autoHideCoveredFloors"]')?.checked);
     const showHaroFab = Boolean(panel.querySelector('[data-config-field="showHaroFab"]')?.checked);
     const skipRefusedSources = Boolean(panel.querySelector('[data-config-field="skipRefusedSources"]')?.checked);
-    await actions.saveConfig({
+
+    const patch = {
         speakerMode,
         activeSpeaker,
         isolationMode,
@@ -686,8 +743,70 @@ async function saveSettingsFromPanel() {
         autoHideCoveredFloors,
         showHaroFab,
         skipRefusedSources
-    });
+    };
+    const includeTagsEl = panel.querySelector('[data-config-field="includeTags"]');
+    if (includeTagsEl) patch.includeTags = String(includeTagsEl.value || '');
+    const includeRegexEl = panel.querySelector('[data-config-field="includeRegex"]');
+    if (includeRegexEl) patch.includeRegex = String(includeRegexEl.value || '');
+    const excludeTagsEl = panel.querySelector('[data-config-field="excludeTags"]');
+    if (excludeTagsEl) patch.excludeTags = String(excludeTagsEl.value || '');
+    const excludeRegexEl = panel.querySelector('[data-config-field="excludeRegex"]');
+    if (excludeRegexEl) patch.excludeRegex = String(excludeRegexEl.value || '');
+
+    await actions.saveConfig(patch);
     setNotice('✓ 已自动保存', 'ok');
+}
+
+function updateFloorPreviewDom(panel, res = {}) {
+    if (!panel) return;
+    const rawEl = panel.querySelector('[data-preview="raw"]');
+    const textEl = panel.querySelector('[data-preview="text"]');
+    const reasonEl = panel.querySelector('[data-preview="reasonBox"]');
+    const badgeEl = panel.querySelector('[data-preview="statusBadge"]');
+
+    if (rawEl) rawEl.value = res.raw ?? '';
+    if (textEl) textEl.value = res.text ?? '';
+
+    if (badgeEl) {
+        badgeEl.style.display = '';
+        if (!res.ok || res.status === 'invalid_rule' || res.status === 'missing_floor') {
+            badgeEl.className = 'egm-badge egm-badge-distorted';
+            badgeEl.textContent = res.status === 'missing_floor' ? '楼层不存在' : '规则错误';
+        } else if (res.status === 'include_miss' || res.status === 'excluded_empty' || res.status === 'include_empty' || res.status === 'empty_after_default_strip') {
+            badgeEl.className = 'egm-badge egm-badge-conflict';
+            badgeEl.textContent = '本楼将跳过';
+        } else if (res.status === 'matched') {
+            badgeEl.className = 'egm-badge egm-badge-secret';
+            badgeEl.textContent = '已匹配提取';
+        } else if (res.status === 'user_preserved') {
+            badgeEl.className = 'egm-badge';
+            badgeEl.textContent = '玩家输入保留';
+        } else {
+            badgeEl.className = 'egm-badge';
+            badgeEl.textContent = '系统/默认保留';
+        }
+    }
+
+    if (reasonEl) {
+        reasonEl.style.display = '';
+        const reasonText = res.reason || (res.ok ? '处理成功' : '处理失败');
+        const errorSuffix = Array.isArray(res.errors) && res.errors.length ? `\n${res.errors.join('\n')}` : '';
+        reasonEl.textContent = reasonText + errorSuffix;
+
+        if (!res.ok || res.status === 'invalid_rule' || res.status === 'missing_floor') {
+            reasonEl.style.background = 'rgba(217, 63, 63, 0.18)';
+            reasonEl.style.color = 'var(--egm-danger, #d93f3f)';
+            reasonEl.style.border = '1px solid rgba(217, 63, 63, 0.35)';
+        } else if (res.status === 'include_miss' || res.status === 'excluded_empty' || res.status === 'include_empty' || res.status === 'empty_after_default_strip') {
+            reasonEl.style.background = 'rgba(217, 130, 24, 0.18)';
+            reasonEl.style.color = 'var(--egm-warn, #d98218)';
+            reasonEl.style.border = '1px solid rgba(217, 130, 24, 0.35)';
+        } else {
+            reasonEl.style.background = 'rgba(46, 159, 82, 0.15)';
+            reasonEl.style.color = 'var(--egm-ok, #2e9f52)';
+            reasonEl.style.border = '1px solid rgba(46, 159, 82, 0.35)';
+        }
+    }
 }
 
 async function saveApisFromPanel(noticeText = '✓ 接口设置已保存', onlyKind = null) {
@@ -802,6 +921,30 @@ async function handleClick(event) {
             if (!factId || !actions?.deleteFact) return;
             await actions.deleteFact(factId);
             setNotice('✓ 已删除该条记忆', 'ok');
+        } else if (action === 'previewFloor') {
+            const panelNode = root();
+            const floorInput = panelNode?.querySelector('[data-preview-field="floor"]');
+            const floorNum = Number(floorInput?.value) || 0;
+            const currentFilter = {
+                includeTags: panelNode?.querySelector('[data-config-field="includeTags"]')?.value || '',
+                includeRegex: panelNode?.querySelector('[data-config-field="includeRegex"]')?.value || '',
+                excludeTags: panelNode?.querySelector('[data-config-field="excludeTags"]')?.value || '',
+                excludeRegex: panelNode?.querySelector('[data-config-field="excludeRegex"]')?.value || '',
+            };
+            if (actions?.previewFloor) {
+                button.disabled = true;
+                const prevLabel = button.textContent;
+                button.textContent = '预览中…';
+                try {
+                    const res = await actions.previewFloor(floorNum, currentFilter);
+                    updateFloorPreviewDom(panelNode, res);
+                } finally {
+                    if (button.isConnected) {
+                        button.disabled = false;
+                        button.textContent = prevLabel;
+                    }
+                }
+            }
         } else if (action === 'exportCompact') {
             if (!actions?.exportGraphFile) throw new Error('当前版本暂不支持导出备份');
             const res = await actions.exportGraphFile({ includeEmbeddings: false });
@@ -899,6 +1042,11 @@ function bindPanel() {
                 const radio = card.querySelector('input[type="radio"]');
                 card.classList.toggle('is-selected', Boolean(radio?.checked));
             });
+            return;
+        }
+        if (target.matches('[data-preview-field="floor"]')) {
+            const previewBtn = panel.querySelector('[data-action="previewFloor"]');
+            if (previewBtn) previewBtn.click();
             return;
         }
         if (target.matches('[data-config-field]')) {
@@ -1009,6 +1157,10 @@ export function refreshMemoryPanel() {
     syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);
     syncField('showHaroFab', s.showHaroFab !== false, true);
     syncField('skipRefusedSources', Boolean(s.skipRefusedSources), true);
+    syncField('includeTags', s.includeTags || '');
+    syncField('includeRegex', s.includeRegex || '');
+    syncField('excludeTags', s.excludeTags || '');
+    syncField('excludeRegex', s.excludeRegex || '');
     const prefixInput = panel.querySelector('[data-api="summary"] [data-field="customSystemPrefix"]');
     if (prefixInput && document.activeElement !== prefixInput && !apiDirty.summary) {
         prefixInput.value = String(state.summaryApi?.customSystemPrefix || '');
@@ -1021,6 +1173,18 @@ export function refreshMemoryPanel() {
     if (progressNode) progressNode.textContent = state.progress || (state.running ? '正在提取…' : '可开始提取');
     const track = panel.querySelector('[data-state="progressTrack"]');
     if (track) track.classList.toggle('is-running', Boolean(state.running));
+
+    const skipSummaryNode = panel.querySelector('[data-state="skipSummary"]');
+    if (skipSummaryNode) {
+        const summary = state.skipSummary || inspector.skipSummary || '';
+        if (summary) {
+            skipSummaryNode.textContent = `跳过提示：${summary}`;
+            skipSummaryNode.style.display = '';
+        } else {
+            skipSummaryNode.textContent = '';
+            skipSummaryNode.style.display = 'none';
+        }
+    }
 
     const dirty = isApiDirty();
     const startBtn = panel.querySelector('[data-action="start"]');
