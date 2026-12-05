@@ -283,7 +283,7 @@ function backfillTabHtml(state = {}) {
       <section class="egm-settings-card" style="margin-top:14px;">
         <h3 class="egm-section-title" style="margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;">
           <span>正文提取规则（可选）</span>
-          <span style="font-size:11px;opacity:.7;font-weight:normal;">仅对助手(assistant)楼层生效，防 prompt/思考内容入库</span>
+          <span style="font-size:11px;opacity:.7;font-weight:normal;">同时用于实时建图与下一轮查询：仅助手楼层过滤，玩家输入原样保留</span>
         </h3>
         <div class="egm-settings-grid">
           <label class="egm-field">
@@ -310,7 +310,7 @@ function backfillTabHtml(state = {}) {
       <section class="egm-settings-card" style="margin-top:14px;">
         <h3 class="egm-section-title" style="margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;">
           <span>选楼预览（调试）</span>
-          <span style="font-size:11px;opacity:.7;font-weight:normal;">调试指定楼层的原文与实际输入效果</span>
+          <span style="font-size:11px;opacity:.7;font-weight:normal;">核对指定楼层在实时建图与检索查询中的实际正文（助手过滤、玩家原样）</span>
         </h3>
         <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">
           <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
@@ -328,7 +328,7 @@ function backfillTabHtml(state = {}) {
           </div>
           <div>
             <div style="font-size:12px;font-weight:600;margin-bottom:4px;opacity:.85;">实际输入 (text)</div>
-            <textarea class="text_pole" data-preview="text" rows="6" readonly style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px;resize:vertical;" placeholder="经过规则提取过滤后将送入记忆抽取的文本"></textarea>
+            <textarea class="text_pole" data-preview="text" rows="6" readonly style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px;resize:vertical;" placeholder="经过规则过滤后，作为实时建图证据与下一轮查询使用的正文（玩家原样）"></textarea>
           </div>
         </div>
       </section>
