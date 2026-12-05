@@ -29,6 +29,416 @@ export function summaryBook(ctx) {
 export const NARRATIVE_STRIP_RE = /<(ta_graph_delta|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
 export const QUERY_NOISE_TAG_RE = /<(ta_graph_delta|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought|ta_status|ta_choices|ta_hub|ta_record|UpdateVariable|JSONPatch)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|\[第\d+楼历史隔离：[^\]]*\]|【本角色未注意到该段细节】|【未察觉细节】/gi;
 
+export const DEFAULT_BACKFILL_STORY_FILTER = Object.freeze({
+    includeTags: '',
+    includeRegex: '',
+    excludeTags: '',
+    excludeRegex: '',
+});
+
+export const DEFAULT_ASSISTANT_NOISE_TAGS = Object.freeze([
+    'ta_graph_delta', 'graph_op', 'thinking', 'think', 'thought', 'ta_resolve',
+    'ta_plan', 'ta_status', 'ta_hub', 'ta_record', 'ta_user_record', 'ta_choices', 'ta_npc_inner', 'ta_noise_pad', 'ta_source',
+    'tw_plan', 'tw_status', 'tw_hub', 'tw_record', 'tw_user_record', 'tw_choices', 'tw_npc_inner', 'tw_noise_pad', 'tw_source',
+    'UpdateVariable', 'JSONPatch', 'VariableUpdate', 'style', 'script',
+]);
+
+const DEFAULT_ASSISTANT_STRIP_RE = /<(ta_graph_delta|graph_op|thinking|think|thought|ta_resolve|(?:ta|tw)_(?:plan|status|hub|record|user_record|choices|npc_inner|noise_pad|source)|UpdateVariable|JSONPatch|VariableUpdate|style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+
+const VALID_TAG_NAME_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_:.-]*$/u;
+const ALLOWED_REGEX_FLAGS_RE = /^[gimsu]*$/;
+
+function escapeRegExpLiteral(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeRuleField(value, joiner) {
+    if (Array.isArray(value)) {
+        return value.map(v => String(v ?? '').trim()).filter(Boolean).join(joiner);
+    }
+    return typeof value === 'string' ? value : '';
+}
+
+export function normalizeBackfillStoryFilter(raw = null) {
+    if (!raw || typeof raw !== 'object') {
+        return { ...DEFAULT_BACKFILL_STORY_FILTER };
+    }
+    return {
+        includeTags: normalizeRuleField(raw.includeTags, ', '),
+        includeRegex: normalizeRuleField(raw.includeRegex, '\n'),
+        excludeTags: normalizeRuleField(raw.excludeTags, ', '),
+        excludeRegex: normalizeRuleField(raw.excludeRegex, '\n'),
+    };
+}
+
+function parseTagRuleList(rawText, fieldLabel, errors) {
+    const text = String(rawText || '').trim();
+    if (!text) return [];
+    const tokens = text.split(/[,，、;；\r\n]+/).map(t => t.trim()).filter(Boolean);
+    const result = [];
+    const seen = new Set();
+    for (const rawToken of tokens) {
+        let name = rawToken;
+        if (name.startsWith('<') && name.endsWith('>')) {
+            name = name.slice(1, -1).trim();
+            if (name.startsWith('/')) name = name.slice(1).trim();
+            if (name.endsWith('/')) name = name.slice(0, -1).trim();
+        }
+        if (!name || !VALID_TAG_NAME_RE.test(name)) {
+            errors.push(`${fieldLabel}格式无效：「${rawToken}」，请仅填写标签名并用逗号或换行分隔（如 story, 正文）`);
+            continue;
+        }
+        const key = name.toLowerCase();
+        if (!seen.has(key)) {
+            seen.add(key);
+            result.push(name);
+        }
+    }
+    return result;
+}
+
+function parseRegexRuleList(rawText, fieldLabel, errors) {
+    const lines = String(rawText || '').split(/\r?\n/);
+    const result = [];
+    for (let idx = 0; idx < lines.length; idx++) {
+        const line = lines[idx].trim();
+        if (!line) continue;
+        const lineNo = idx + 1;
+        let body = line;
+        let flags = 'g';
+        if (line.startsWith('/')) {
+            const lastSlash = line.lastIndexOf('/');
+            if (lastSlash <= 0) {
+                errors.push(`${fieldLabel}第 ${lineNo} 行正则格式无效：「${line}」（以 / 开头时请成对闭合，如 /模式/gi）`);
+                continue;
+            }
+            body = line.slice(1, lastSlash);
+            const rawFlags = line.slice(lastSlash + 1);
+            if (!body) {
+                errors.push(`${fieldLabel}第 ${lineNo} 行正则内容不能为空`);
+                continue;
+            }
+            if (!ALLOWED_REGEX_FLAGS_RE.test(rawFlags)) {
+                errors.push(`${fieldLabel}第 ${lineNo} 行正则标志无效：「${rawFlags}」（仅支持 g/i/m/s/u）`);
+                continue;
+            }
+            const uniqueFlags = new Set(rawFlags.split(''));
+            if (uniqueFlags.size !== rawFlags.length) {
+                errors.push(`${fieldLabel}第 ${lineNo} 行正则标志存在重复：「${rawFlags}」`);
+                continue;
+            }
+            uniqueFlags.add('g');
+            flags = [...uniqueFlags].sort().join('');
+        }
+        try {
+            const regex = new RegExp(body, flags);
+            result.push({ raw: line, source: regex.source, flags, regex });
+        } catch (err) {
+            errors.push(`${fieldLabel}第 ${lineNo} 行正则语法错误（${line}）：${err?.message || String(err)}`);
+        }
+    }
+    return result;
+}
+
+export function compileBackfillStoryFilter(rawFilter = null) {
+    if (rawFilter && typeof rawFilter === 'object' && rawFilter.__compiledBackfillStoryFilter === true) {
+        return rawFilter;
+    }
+    const normalized = normalizeBackfillStoryFilter(rawFilter);
+    const errors = [];
+    const includeTags = parseTagRuleList(normalized.includeTags, '正文标签', errors);
+    const includeRegexes = parseRegexRuleList(normalized.includeRegex, '提取正则', errors);
+    const excludeTags = parseTagRuleList(normalized.excludeTags, '排除标签', errors);
+    const excludeRegexes = parseRegexRuleList(normalized.excludeRegex, '删除正则', errors);
+
+    const hasInclude = includeTags.length > 0 || includeRegexes.length > 0;
+    const hasExclude = excludeTags.length > 0 || excludeRegexes.length > 0;
+    const configured = hasInclude || hasExclude || errors.length > 0;
+    const valid = errors.length === 0;
+    const signature = !valid
+        ? 'invalid'
+        : (!configured
+            ? 'default'
+            : 'v1:' + hash(JSON.stringify([
+                includeTags.map(t => t.toLowerCase()),
+                includeRegexes.map(r => [r.source, r.flags]),
+                excludeTags.map(t => t.toLowerCase()),
+                excludeRegexes.map(r => [r.source, r.flags]),
+            ])).toString(16));
+
+    return {
+        __compiledBackfillStoryFilter: true,
+        valid,
+        errors,
+        configured,
+        hasInclude,
+        hasExclude,
+        includeTags,
+        includeRegexes,
+        excludeTags,
+        excludeRegexes,
+        signature,
+        normalized,
+    };
+}
+
+function findTagMatches(text, tagNames, { includeUnclosed = false } = {}) {
+    if (!text || !Array.isArray(tagNames) || !tagNames.length) return [];
+    const sortedNames = [...new Set(tagNames.map(t => String(t || '').trim()).filter(Boolean))]
+        .sort((a, b) => b.length - a.length);
+    if (!sortedNames.length) return [];
+    const alt = sortedNames.map(escapeRegExpLiteral).join('|');
+    const tokenRe = new RegExp(`<(\\/)?(${alt})(?=[\\s>\\/]|$)([^>]*)>`, 'gi');
+    const matches = [];
+    let active = null;
+    let m;
+    while ((m = tokenRe.exec(text)) !== null) {
+        const isClosing = Boolean(m[1]);
+        const tag = m[2];
+        const tagLower = tag.toLowerCase();
+        const attrs = m[3] || '';
+        const isSelfClosing = !isClosing && /\/\s*$/.test(attrs);
+        const start = m.index;
+        const end = tokenRe.lastIndex;
+
+        if (!active) {
+            if (isClosing) continue;
+            if (isSelfClosing) {
+                matches.push({ start, end, inner: '', closed: true, selfClosing: true, tag });
+                continue;
+            }
+            active = { tag, tagLower, openStart: start, innerStart: end, depth: 1 };
+        } else if (tagLower === active.tagLower) {
+            if (isClosing) {
+                active.depth--;
+                if (active.depth === 0) {
+                    matches.push({
+                        start: active.openStart,
+                        end,
+                        inner: text.slice(active.innerStart, start),
+                        closed: true,
+                        selfClosing: false,
+                        tag: active.tag,
+                    });
+                    active = null;
+                }
+            } else if (!isSelfClosing) {
+                active.depth++;
+            }
+        }
+    }
+    if (active && includeUnclosed) {
+        matches.push({
+            start: active.openStart,
+            end: text.length,
+            inner: text.slice(active.innerStart),
+            closed: false,
+            selfClosing: false,
+            tag: active.tag,
+        });
+    }
+    return matches;
+}
+
+function stripTagBlocks(text, tagNames, { includeUnclosed = true } = {}) {
+    const matches = findTagMatches(text, tagNames, { includeUnclosed });
+    if (!matches.length) return text;
+    let out = '';
+    let cursor = 0;
+    for (const m of matches) {
+        if (m.start > cursor) out += text.slice(cursor, m.start);
+        cursor = Math.max(cursor, m.end);
+    }
+    if (cursor < text.length) out += text.slice(cursor);
+    return out;
+}
+
+function applyExcludeRegexes(text, excludeRegexes) {
+    let out = text;
+    for (const rule of excludeRegexes) {
+        const re = new RegExp(rule.source, rule.flags);
+        out = out.replace(re, '');
+    }
+    return out;
+}
+
+export function extractAssistantStoryText(rawText, filterOrCompiled = null) {
+    const compiled = compileBackfillStoryFilter(filterOrCompiled);
+    if (!compiled.valid) {
+        return {
+            ok: false,
+            error: compiled.errors[0],
+            errors: compiled.errors,
+            text: '',
+            status: 'invalid_rule',
+            reason: compiled.errors[0],
+            segmentCount: 0,
+            matchedInclude: false,
+            filterSignature: compiled.signature,
+        };
+    }
+
+    const input = String(rawText ?? '');
+
+    if (!compiled.configured) {
+        const legacy = input.replace(DEFAULT_ASSISTANT_STRIP_RE, '');
+        if (!legacy.trim()) {
+            return {
+                ok: true,
+                text: '',
+                status: 'empty_after_default_strip',
+                reason: '去除内置非正文标签后内容为空，本楼将跳过',
+                segmentCount: 0,
+                matchedInclude: false,
+                filterSignature: compiled.signature,
+            };
+        }
+        return {
+            ok: true,
+            text: legacy,
+            status: 'legacy',
+            reason: '未配置自定义正文规则，沿用默认正文处理',
+            segmentCount: 1,
+            matchedInclude: false,
+            filterSignature: compiled.signature,
+        };
+    }
+
+    if (!compiled.hasInclude) {
+        const allExcludeTags = [...new Set([...DEFAULT_ASSISTANT_NOISE_TAGS, ...compiled.excludeTags])];
+        let cleaned = stripTagBlocks(input, allExcludeTags, { includeUnclosed: true });
+        if (compiled.excludeRegexes.length) {
+            cleaned = applyExcludeRegexes(cleaned, compiled.excludeRegexes);
+        }
+        const trimmed = cleaned.trim();
+        if (!trimmed) {
+            return {
+                ok: true,
+                text: '',
+                status: 'excluded_empty',
+                reason: '应用排除规则后正文为空，本楼将跳过',
+                segmentCount: 0,
+                matchedInclude: false,
+                filterSignature: compiled.signature,
+            };
+        }
+        return {
+            ok: true,
+            text: trimmed,
+            status: 'excluded',
+            reason: '已应用排除规则（未配置正文包含规则，保留其余文本）',
+            segmentCount: 1,
+            matchedInclude: false,
+            filterSignature: compiled.signature,
+        };
+    }
+
+    const includeTagLowerSet = new Set(compiled.includeTags.map(t => t.toLowerCase()));
+    const noiseTagsForPreAndPost = DEFAULT_ASSISTANT_NOISE_TAGS.filter(t => !includeTagLowerSet.has(t.toLowerCase()));
+    const preStripTags = [...new Set([...noiseTagsForPreAndPost, ...compiled.excludeTags])];
+    const working = preStripTags.length
+        ? stripTagBlocks(input, preStripTags, { includeUnclosed: false })
+        : input;
+
+    const spans = [];
+    if (compiled.includeTags.length) {
+        for (const m of findTagMatches(working, compiled.includeTags, { includeUnclosed: true })) {
+            if (!m.selfClosing) {
+                spans.push({ start: m.start, end: m.end, text: m.inner });
+            }
+        }
+    }
+    for (const rule of compiled.includeRegexes) {
+        const re = new RegExp(rule.source, rule.flags);
+        let m;
+        while ((m = re.exec(working)) !== null) {
+            if (m[0].length === 0) {
+                if (re.lastIndex >= working.length) break;
+                re.lastIndex++;
+                continue;
+            }
+            let extracted = m[0];
+            if (m.length > 1) {
+                const captures = m.slice(1).filter(g => typeof g === 'string');
+                if (captures.length > 0) extracted = captures.join('');
+            }
+            spans.push({ start: m.index, end: m.index + m[0].length, text: extracted });
+        }
+    }
+
+    if (!spans.length) {
+        return {
+            ok: true,
+            text: '',
+            status: 'include_miss',
+            reason: '未命中正文包含规则，本楼将跳过',
+            segmentCount: 0,
+            matchedInclude: false,
+            filterSignature: compiled.signature,
+        };
+    }
+
+    spans.sort((a, b) => (a.start - b.start) || ((b.end - b.start) - (a.end - a.start)));
+    const ordered = [];
+    let lastEnd = -1;
+    for (const sp of spans) {
+        if (sp.start < lastEnd) continue;
+        ordered.push(sp);
+        lastEnd = sp.end;
+    }
+
+    const postExcludeTags = [...new Set([...noiseTagsForPreAndPost, ...compiled.excludeTags])];
+    const keptSegments = [];
+    for (const sp of ordered) {
+        let seg = postExcludeTags.length
+            ? stripTagBlocks(sp.text, postExcludeTags, { includeUnclosed: true })
+            : sp.text;
+        if (compiled.excludeRegexes.length) {
+            seg = applyExcludeRegexes(seg, compiled.excludeRegexes);
+        }
+        seg = seg.trim();
+        if (seg) keptSegments.push(seg);
+    }
+
+    if (!keptSegments.length) {
+        const wasRawEmpty = ordered.every(sp => !String(sp.text || '').trim());
+        return {
+            ok: true,
+            text: '',
+            status: wasRawEmpty ? 'include_empty' : 'excluded_empty',
+            reason: wasRawEmpty
+                ? '命中正文包含规则但提取内容为空，本楼将跳过'
+                : '命中正文包含规则，但应用排除规则后正文为空，本楼将跳过',
+            segmentCount: 0,
+            matchedInclude: true,
+            filterSignature: compiled.signature,
+        };
+    }
+
+    const joined = keptSegments.join('\n\n');
+    return {
+        ok: true,
+        text: joined,
+        status: 'matched',
+        reason: keptSegments.length > 1
+            ? `已按顺序提取并拼接 ${keptSegments.length} 段正文`
+            : '已按规则提取 1 段正文',
+        segmentCount: keptSegments.length,
+        matchedInclude: true,
+        filterSignature: compiled.signature,
+    };
+}
+
+export function formatBackfillSkipSummary(diagnostics) {
+    if (!diagnostics || !Array.isArray(diagnostics.skippedFloors) || !diagnostics.skippedFloors.length) return '';
+    const parts = [];
+    if (diagnostics.includeMissCount > 0) parts.push(`${diagnostics.includeMissCount} 楼未命中正文包含规则`);
+    if (diagnostics.excludedEmptyCount > 0) parts.push(`${diagnostics.excludedEmptyCount} 楼排除后为空`);
+    if (diagnostics.defaultEmptyCount > 0) parts.push(`${diagnostics.defaultEmptyCount} 楼清理后为空`);
+    if (!parts.length) return `${diagnostics.skippedFloors.length} 楼内容为空`;
+    return parts.join('、');
+}
+
 function stripThinkingBlocks(raw) {
     let text = String(raw || '').replace(/<(think|thinking|thought|reasoning|antThinking|ta_plan|scratchpad)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
     text = text.replace(/<(think|thinking|thought|reasoning|antThinking|ta_plan|scratchpad)\b[^>]*>[\s\S]*?(?=```|\{|\[)/gi, '');
@@ -373,24 +783,122 @@ function bookSources(bookName, book, chat) {
     return result.sort((a, b) => a.refs[0][0] - b.refs[0][0]);
 }
 
-export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve = 0 } = {}) {
+function recordBackfillSkip(diagnostics, index, result, message, role) {
+    if (!diagnostics || typeof diagnostics !== 'object') return;
+    if (!Array.isArray(diagnostics.skippedFloors)) diagnostics.skippedFloors = [];
+    const status = result?.status || 'unknown';
+    diagnostics.skippedFloors.push({
+        index,
+        floor: index,
+        name: message?.name || '',
+        role,
+        status,
+        reason: result?.reason || '',
+    });
+    if (status === 'include_miss' || status === 'include_empty') {
+        diagnostics.includeMissCount = (Number(diagnostics.includeMissCount) || 0) + 1;
+    } else if (status === 'exclude_empty' || status === 'excluded_empty') {
+        diagnostics.excludedEmptyCount = (Number(diagnostics.excludedEmptyCount) || 0) + 1;
+    } else if (status === 'empty_after_default_strip') {
+        diagnostics.defaultEmptyCount = (Number(diagnostics.defaultEmptyCount) || 0) + 1;
+    }
+    diagnostics.summary = formatBackfillSkipSummary(diagnostics);
+}
+
+function invalidStoryFilterError(result) {
+    const reason = result?.reason || result?.error || '正文提取规则无效';
+    return Object.assign(new Error(`正文提取规则无效：${reason}`), {
+        code: 'INVALID_STORY_FILTER',
+        errors: Array.isArray(result?.errors) ? result.errors : [reason],
+        filterSignature: result?.filterSignature || 'invalid',
+    });
+}
+
+export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve = 0, storyFilter = null, diagnostics = null } = {}) {
     const isOnlyBook = onlyBook === true || onlyBook === 'book';
     const sources = bookName && bookName === summaryBook(ctx) ? bookSources(bookName, book, ctx.chat) : [];
     const archived = new Set(sources.flatMap(s => s.refs.map(([i]) => i)));
+    const compiledFilter = compileBackfillStoryFilter(storyFilter);
+    const diag = diagnostics && typeof diagnostics === 'object' ? diagnostics : null;
+    if (diag) {
+        diag.storyFilterSignature = compiledFilter.signature;
+        diag.storyFilterConfigured = compiledFilter.configured;
+        diag.storyFilterErrors = [...compiledFilter.errors];
+        if (!Array.isArray(diag.skippedFloors)) diag.skippedFloors = [];
+        for (const key of ['includeMissCount', 'excludedEmptyCount', 'defaultEmptyCount']) {
+            if (!Number.isFinite(diag[key])) diag[key] = 0;
+        }
+        diag.summary = formatBackfillSkipSummary(diag);
+    }
     if (!isOnlyBook) {
+        if (!compiledFilter.valid) throw invalidStoryFilterError(compiledFilter);
         const chatLen = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
         const maxGapIndex = tailReserve > 0 ? Math.max(0, chatLen - tailReserve) : chatLen;
         ctx.chat.forEach((m, i) => {
             if (i >= maxGapIndex || archived.has(i) || (m.is_system && m.extra?.[GHOST_HIDE_META_KEY] !== true)) return;
             const { role, text } = rowData(m);
-            const story = role === 'assistant'
-                ? text.replace(/<(ta_graph_delta|graph_op|thinking|think|thought|ta_resolve|(?:ta|tw)_(?:plan|status|hub|record|user_record|choices|npc_inner|noise_pad|source)|UpdateVariable|JSONPatch|VariableUpdate|style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
-                : text;
-            if (story.trim()) sources.push({ key: JSON.stringify(['chat', i]), refs: [[i, floorStamp(m)]], text: (m.name || role) + '：' + story });
+            if (role !== 'assistant') {
+                if (text.trim()) sources.push({ key: JSON.stringify(['chat', i]), refs: [[i, floorStamp(m)]], text: (m.name || role) + '：' + text });
+                return;
+            }
+            const extracted = extractAssistantStoryText(text, compiledFilter);
+            if (!extracted.ok) throw invalidStoryFilterError(extracted);
+            if (!extracted.text.trim()) {
+                recordBackfillSkip(diag, i, extracted, m, role);
+                return;
+            }
+            sources.push({ key: JSON.stringify(['chat', i]), refs: [[i, floorStamp(m)]], text: (m.name || role) + '：' + extracted.text });
         });
     }
+    if (diag) diag.summary = formatBackfillSkipSummary(diag);
     return sources.filter(s => s.text.trim()).sort((a,b) => a.refs[0][0]-b.refs[0][0])
         .flatMap(s => splitSource(s, archived.has(s.refs[0][0]) ? bookName : ''));
+}
+
+export function previewBackfillFloor(message, storyFilter = null) {
+    if (!message || typeof message !== 'object') {
+        return {
+            raw: '',
+            text: '',
+            reason: '楼层不存在或为空，无内容可预览',
+            ok: false,
+            status: 'missing_message',
+            role: null,
+            errors: [],
+            filterSignature: 'default',
+        };
+    }
+    const { role, text } = rowData(message);
+    const compiled = compileBackfillStoryFilter(storyFilter);
+    if (role === 'assistant') {
+        const result = extractAssistantStoryText(text, compiled);
+        return {
+            raw: text,
+            text: result.text,
+            reason: result.reason,
+            ok: result.ok,
+            status: result.status,
+            role,
+            errors: Array.isArray(result.errors) ? result.errors : [],
+            segmentCount: result.segmentCount,
+            matchedInclude: result.matchedInclude,
+            filterSignature: result.filterSignature,
+        };
+    }
+    return {
+        raw: text,
+        text,
+        reason: role === 'user'
+            ? '玩家输入始终保留，不应用正文提取规则'
+            : '系统/旁白楼层保持原样，不应用正文提取规则',
+        ok: true,
+        status: role === 'user' ? 'user_preserved' : 'preserved',
+        role,
+        errors: Array.isArray(compiled.errors) ? compiled.errors : [],
+        segmentCount: text.trim() ? 1 : 0,
+        matchedInclude: false,
+        filterSignature: compiled.signature,
+    };
 }
 
 function splitSource(s, book) {
