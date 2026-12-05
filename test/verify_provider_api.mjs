@@ -10,8 +10,9 @@ import * as backendSync from '../backend_sync.js';
 import * as providerApi from '../provider_api.js';
 
 const {
-    embedText, generateSummary, setSessionApiKey, testProviderApi,
-    detectTransAmKernel, buildBackfillSystemPrompt, normalizeProviderConfig
+    embedText, embedTexts, generateSummary, setSessionApiKey, testProviderApi,
+    detectTransAmKernel, buildBackfillSystemPrompt, normalizeProviderConfig,
+    resolveProviderApiFormat, stripGoogleModelPrefix, buildApiRootUrl, fetchProviderModels
 } = providerApi;
 
 const requests = [];
@@ -304,3 +305,481 @@ try {
         else globalThis.__taCoreKernel__ = prevKernel;
     }
 }
+
+// 6. Google Native format detection, URL normalization, suffix rejection & stripGoogleModelPrefix
+{
+    assert.equal(resolveProviderApiFormat({ baseUrl: 'https://generativelanguage.googleapis.com' }), 'google');
+    assert.equal(resolveProviderApiFormat({ baseUrl: 'https://generativelanguage.googleapis.com/v1beta' }), 'google');
+    assert.equal(resolveProviderApiFormat({ baseUrl: 'https://generativelanguage.googleapis.com/v1' }), 'google');
+    assert.equal(resolveProviderApiFormat({ baseUrl: 'https://sub.generativelanguage.googleapis.com/v1' }), 'google');
+    assert.equal(resolveProviderApiFormat({ baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' }), 'openai', 'Google OpenAI-compat endpoint MUST stay openai');
+    assert.equal(resolveProviderApiFormat({ baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/' }), 'openai');
+    assert.equal(resolveProviderApiFormat({ baseUrl: 'https://proxy.test/v1beta' }), 'google');
+    assert.equal(resolveProviderApiFormat({ baseUrl: 'https://proxy.test/gemini/v1alpha' }), 'google');
+    assert.equal(resolveProviderApiFormat({ baseUrl: 'https://proxy.test/v1' }), 'openai');
+    assert.equal(resolveProviderApiFormat({ baseUrl: 'https://proxy.test/gemini', apiFormat: 'google' }), 'google');
+    assert.equal(resolveProviderApiFormat({ baseUrl: 'https://generativelanguage.googleapis.com/v1beta', apiFormat: 'openai' }), 'openai');
+
+    assert.equal(buildApiRootUrl('https://generativelanguage.googleapis.com', 'google'), 'https://generativelanguage.googleapis.com/v1beta');
+    assert.equal(buildApiRootUrl('https://generativelanguage.googleapis.com/v1beta', 'google'), 'https://generativelanguage.googleapis.com/v1beta');
+    assert.equal(buildApiRootUrl('https://generativelanguage.googleapis.com/v1', 'google'), 'https://generativelanguage.googleapis.com/v1');
+    assert.equal(buildApiRootUrl('https://generativelanguage.googleapis.com/v1alpha', 'google'), 'https://generativelanguage.googleapis.com/v1alpha');
+    assert.equal(buildApiRootUrl('https://proxy.test/gemini', 'google'), 'https://proxy.test/gemini/v1beta');
+    assert.equal(buildApiRootUrl('https://generativelanguage.googleapis.com/v1beta/openai', 'openai'), 'https://generativelanguage.googleapis.com/v1beta/openai');
+    assert.equal(buildApiRootUrl('https://api.example.com', 'openai'), 'https://api.example.com/v1');
+
+    assert.equal(stripGoogleModelPrefix('models/gemini-2.5-flash'), 'gemini-2.5-flash');
+    assert.equal(stripGoogleModelPrefix('MODELS/text-embedding-004'), 'text-embedding-004');
+    assert.equal(stripGoogleModelPrefix('models/models/gemini-2.5-pro'), 'gemini-2.5-pro');
+    assert.equal(stripGoogleModelPrefix('  gemini-2.5-flash  '), 'gemini-2.5-flash');
+
+    // Suffix rejections
+    for (const badUrl of [
+        'https://api.example.com/v1/chat/completions',
+        'https://api.example.com/v1/embeddings',
+        'https://api.example.com/v1/models',
+        'https://generativelanguage.googleapis.com/v1beta/models',
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent',
+        'https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:embedContent',
+        'https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:batchEmbedContents'
+    ]) {
+        assert.throws(() => normalizeProviderConfig('summary', { mode: 'openai-compatible', baseUrl: badUrl, model: 'm' }), /base URL/i, `must reject suffix: ${badUrl}`);
+    }
+
+    // allowEmptyModel option
+    assert.throws(() => normalizeProviderConfig('summary', { mode: 'openai-compatible', baseUrl: 'https://proxy.test/v1beta', model: '' }), /模型名称/);
+    const emptyModelOk = normalizeProviderConfig('summary', { mode: 'openai-compatible', baseUrl: 'https://proxy.test/v1beta/', apiFormat: 'google', model: '' }, { allowEmptyModel: true });
+    assert.equal(emptyModelOk.baseUrl, 'https://proxy.test/v1beta');
+    assert.equal(emptyModelOk.apiFormat, 'google');
+    assert.equal(emptyModelOk.model, '');
+}
+
+// 7. Google Native & OpenAI mock HTTP server tests: fetchProviderModels, generateSummary, embedTexts, testProviderApi, EmbeddingService
+{
+    const gRequests = [];
+    const gServer = createServer(async (req, res) => {
+        let rawBody = '';
+        for await (const chunk of req) rawBody += chunk;
+        const parsedUrl = new URL(req.url, 'http://127.0.0.1');
+        gRequests.push({
+            method: req.method,
+            url: req.url,
+            pathname: parsedUrl.pathname,
+            searchParams: Object.fromEntries(parsedUrl.searchParams.entries()),
+            headers: { ...req.headers },
+            body: rawBody ? JSON.parse(rawBody) : null
+        });
+        res.setHeader('Content-Type', 'application/json');
+
+        // OpenAI /v1/models
+        if (req.method === 'GET' && parsedUrl.pathname === '/oai/v1/models') {
+            if (req.headers.authorization !== 'Bearer oai-test-key') {
+                res.statusCode = 401;
+                res.end(JSON.stringify({ error: { status: 'UNAUTHENTICATED', message: 'secret-leak-oai' } }));
+                return;
+            }
+            res.end(JSON.stringify({
+                data: [
+                    { id: 'pg/gemini-4-hydrogen' },
+                    { id: 'models/custom-oai-id' },
+                    { id: 'pg/gemini-4-hydrogen' }
+                ]
+            }));
+            return;
+        }
+
+        // Google GET /v1beta/models (2 pages)
+        if (req.method === 'GET' && parsedUrl.pathname === '/v1beta/models') {
+            if (req.headers['x-goog-api-key'] !== 'goog-test-key') {
+                res.statusCode = 403;
+                res.end(JSON.stringify({ error: { code: 403, status: 'PERMISSION_DENIED', message: 'do-not-leak-goog-secret' } }));
+                return;
+            }
+            const token = parsedUrl.searchParams.get('pageToken');
+            if (!token) {
+                res.end(JSON.stringify({
+                    models: [
+                        { name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', supportedGenerationMethods: ['generateContent', 'countTokens'] },
+                        { name: 'models/text-embedding-004', displayName: 'Text Embedding 004', supportedGenerationMethods: ['embedContent', 'batchEmbedContents'] }
+                    ],
+                    nextPageToken: 'page-2-token'
+                }));
+            } else if (token === 'page-2-token') {
+                res.end(JSON.stringify({
+                    models: [
+                        { name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', supportedGenerationMethods: ['generateContent'] },
+                        { name: 'models/proxy-unlabeled-model' }
+                    ]
+                }));
+            } else {
+                res.end(JSON.stringify({ models: [] }));
+            }
+            return;
+        }
+
+        // Google generateContent: normal with thought + text
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1beta/models/gemini-2.5-flash:generateContent') {
+            if (req.headers['x-goog-api-key'] !== 'goog-test-key') {
+                res.statusCode = 401;
+                res.end(JSON.stringify({ error: { status: 'UNAUTHENTICATED', message: 'bad key' } }));
+                return;
+            }
+            res.end(JSON.stringify({
+                candidates: [{
+                    finishReason: 'STOP',
+                    content: {
+                        role: 'model',
+                        parts: [
+                            { thought: true, text: 'internal hidden reasoning' },
+                            { text: '{"ok":true}' }
+                        ]
+                    }
+                }]
+            }));
+            return;
+        }
+
+        // Google generateContent: thinking only
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1beta/models/gemini-thought-only:generateContent') {
+            res.end(JSON.stringify({
+                candidates: [{
+                    finishReason: 'MAX_TOKENS',
+                    content: {
+                        role: 'model',
+                        parts: [{ thought: true, text: 'only thoughts here' }]
+                    }
+                }]
+            }));
+            return;
+        }
+
+        // Google generateContent: promptFeedback blockReason SAFETY
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1beta/models/gemini-prompt-block:generateContent') {
+            res.end(JSON.stringify({
+                promptFeedback: { blockReason: 'SAFETY' }
+            }));
+            return;
+        }
+
+        // Google generateContent: finishReason SAFETY
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1beta/models/gemini-finish-safety:generateContent') {
+            res.end(JSON.stringify({
+                candidates: [{
+                    finishReason: 'SAFETY',
+                    content: { role: 'model', parts: [] }
+                }]
+            }));
+            return;
+        }
+
+        // Google generateContent: finishReason MAX_TOKENS with empty parts
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1beta/models/gemini-max-tokens:generateContent') {
+            res.end(JSON.stringify({
+                candidates: [{
+                    finishReason: 'MAX_TOKENS',
+                    content: { role: 'model', parts: [] }
+                }]
+            }));
+            return;
+        }
+
+        // Google generateContent: HTTP 500 with private body
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1beta/models/gemini-fail-500:generateContent') {
+            res.statusCode = 500;
+            res.end(JSON.stringify({ error: { status: 'INTERNAL', message: 'private-google-upstream-body-xyz' } }));
+            return;
+        }
+
+        // Google batchEmbedContents
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1beta/models/text-embedding-004:batchEmbedContents') {
+            if (req.headers['x-goog-api-key'] !== 'goog-test-key') {
+                res.statusCode = 401;
+                res.end('{}');
+                return;
+            }
+            const parsed = JSON.parse(rawBody);
+            res.end(JSON.stringify({
+                embeddings: parsed.requests.map((_, idx) => ({ values: [idx + 1, 0.5, 0.25] }))
+            }));
+            return;
+        }
+
+        // Google single-embedding fallback proxy
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1beta/models/proxy-single-embed:batchEmbedContents') {
+            res.end(JSON.stringify({
+                embedding: { values: [0.9, 0.1] }
+            }));
+            return;
+        }
+
+        // Google backfill refusal -> escaped retry success
+        if (req.method === 'POST' && parsedUrl.pathname === '/v1beta/models/gemini-bf-retry:generateContent') {
+            const parsed = JSON.parse(rawBody);
+            const userText = parsed?.contents?.[0]?.parts?.[0]?.text || '';
+            if (!userText.includes('ARCHIVE ENCODING NOTICE')) {
+                res.end(JSON.stringify({ promptFeedback: { blockReason: 'SAFETY' } }));
+                return;
+            }
+            res.end(JSON.stringify({
+                candidates: [{
+                    finishReason: 'STOP',
+                    content: {
+                        role: 'model',
+                        parts: [{
+                            text: JSON.stringify({
+                                items: [
+                                    { source: 0, facts: [{ id: 'f0', content: '小王走进东侧仓库。', quote: '小王走进东侧仓库。' }], participants: ['小王'], grants: [{ npcId: '小王', factId: 'f0', sourceType: 'ACTOR', quote: '小王走进东侧仓库。' }] },
+                                    { source: 1, facts: [{ id: 'f1', content: '小李锁上了大门。', quote: '小李锁上了大门。' }], participants: ['小李'], grants: [{ npcId: '小李', factId: 'f1', sourceType: 'ACTOR', quote: '小李锁上了大门。' }] }
+                                ]
+                            })
+                        }]
+                    }
+                }]
+            }));
+            return;
+        }
+
+        res.statusCode = 404;
+        res.end('{}');
+    });
+
+    await new Promise(resolve => gServer.listen(0, '127.0.0.1', resolve));
+    try {
+        const gBase = `http://127.0.0.1:${gServer.address().port}`;
+        const gBaseV1Beta = `${gBase}/v1beta`;
+
+        // 7a. fetchProviderModels Google Native (summary & vector) with empty model, pagination, header check
+        const sumModels = await fetchProviderModels('summary', { mode: 'openai-compatible', baseUrl: gBaseV1Beta, apiFormat: 'auto', model: '' }, 'goog-test-key');
+        assert.equal(sumModels.format, 'google');
+        assert.deepEqual(sumModels.ids, ['gemini-2.5-flash', 'gemini-2.5-pro', 'proxy-unlabeled-model'], 'summary must include generateContent + unlabeled proxy models, exclude embed-only');
+        const listReqs = gRequests.filter(r => r.pathname === '/v1beta/models');
+        assert.equal(listReqs.length, 2, 'must paginate across 2 pages');
+        for (const req of listReqs) {
+            assert.equal(req.headers['x-goog-api-key'], 'goog-test-key');
+            assert.equal(req.headers.authorization, undefined, 'Google native must NOT send Authorization header');
+            assert.equal('key' in req.searchParams, false, 'Google native must NOT put key in URL query');
+        }
+
+        const vecModels = await fetchProviderModels('vector', { mode: 'openai-compatible', baseUrl: gBase, apiFormat: 'google', model: '' }, 'goog-test-key');
+        assert.equal(vecModels.format, 'google');
+        assert.deepEqual(vecModels.ids, ['proxy-unlabeled-model', 'text-embedding-004'], 'vector must include embedContent/batchEmbedContents + unlabeled proxy models');
+
+        // 7b. fetchProviderModels Google Native HTTP error does not leak upstream secret message
+        await assert.rejects(
+            () => fetchProviderModels('summary', { mode: 'openai-compatible', baseUrl: gBaseV1Beta, model: '' }, 'wrong-key'),
+            err => err.message.includes('HTTP 403 PERMISSION_DENIED') && !err.message.includes('do-not-leak-goog-secret')
+        );
+
+        // 7c. fetchProviderModels OpenAI Compatible preserves exact model IDs verbatim
+        const oaiModels = await fetchProviderModels('summary', { mode: 'openai-compatible', baseUrl: `${gBase}/oai/v1`, apiFormat: 'openai', model: '' }, 'oai-test-key');
+        assert.equal(oaiModels.format, 'openai');
+        assert.deepEqual(oaiModels.ids, ['models/custom-oai-id', 'pg/gemini-4-hydrogen']);
+
+        // Non-custom mode throws clear Chinese error
+        await assert.rejects(() => fetchProviderModels('summary', { mode: 'tavern' }), /仅自定义副 API/);
+
+        // 7d. generateSummary Google Native: models/ prefix stripping, headers, payload, skipping thought parts
+        const beforeGen = gRequests.length;
+        const gSumOut = await generateSummary(
+            { mode: 'openai-compatible', baseUrl: gBaseV1Beta, apiFormat: 'auto', model: 'models/gemini-2.5-flash' },
+            { systemPrompt: 'SYSTEM_RULES', prompt: 'USER_PROMPT', responseLength: 2048 },
+            {},
+            'goog-test-key'
+        );
+        assert.equal(gSumOut, '{"ok":true}');
+        const genReq = gRequests[beforeGen];
+        assert.equal(genReq.pathname, '/v1beta/models/gemini-2.5-flash:generateContent');
+        assert.equal(genReq.headers['x-goog-api-key'], 'goog-test-key');
+        assert.equal(genReq.headers.authorization, undefined);
+        assert.equal('key' in genReq.searchParams, false);
+        assert.deepEqual(genReq.body.systemInstruction, { parts: [{ text: 'SYSTEM_RULES' }] });
+        assert.deepEqual(genReq.body.contents, [{ role: 'user', parts: [{ text: 'USER_PROMPT' }] }]);
+        assert.equal(genReq.body.generationConfig.maxOutputTokens, 2048);
+        assert.equal(genReq.body.safetySettings.length, 5);
+        assert.ok(genReq.body.safetySettings.every(s => s.threshold === 'BLOCK_NONE'));
+
+        // Without responseLength -> maxOutputTokens omitted
+        const beforeNoLen = gRequests.length;
+        await generateSummary(
+            { mode: 'openai-compatible', baseUrl: gBase, apiFormat: 'google', model: 'gemini-2.5-flash' },
+            { systemPrompt: '', prompt: 'USER_ONLY' },
+            {},
+            'goog-test-key'
+        );
+        assert.equal('maxOutputTokens' in gRequests[beforeNoLen].body.generationConfig, false);
+        assert.equal('systemInstruction' in gRequests[beforeNoLen].body, false);
+
+        // Thinking-only diagnostic
+        await assert.rejects(
+            () => generateSummary({ mode: 'openai-compatible', baseUrl: gBaseV1Beta, model: 'gemini-thought-only' }, { prompt: 'x' }, {}, 'goog-test-key'),
+            /仅返回思考过程/
+        );
+
+        // promptFeedback.blockReason SAFETY -> MODEL_REFUSAL
+        await assert.rejects(
+            () => generateSummary({ mode: 'openai-compatible', baseUrl: gBaseV1Beta, model: 'gemini-prompt-block' }, { prompt: 'x' }, {}, 'goog-test-key'),
+            err => err.code === 'MODEL_REFUSAL' && /SAFETY/.test(err.message)
+        );
+
+        // finishReason SAFETY -> MODEL_REFUSAL
+        await assert.rejects(
+            () => generateSummary({ mode: 'openai-compatible', baseUrl: gBaseV1Beta, model: 'gemini-finish-safety' }, { prompt: 'x' }, {}, 'goog-test-key'),
+            err => err.code === 'MODEL_REFUSAL' && /SAFETY/.test(err.message)
+        );
+
+        // finishReason MAX_TOKENS -> truncation message
+        await assert.rejects(
+            () => generateSummary({ mode: 'openai-compatible', baseUrl: gBaseV1Beta, model: 'gemini-max-tokens' }, { prompt: 'x' }, {}, 'goog-test-key'),
+            /达到上限被截断/
+        );
+
+        // HTTP 500 does not leak raw upstream error message
+        await assert.rejects(
+            () => generateSummary({ mode: 'openai-compatible', baseUrl: gBaseV1Beta, model: 'gemini-fail-500' }, { prompt: 'x' }, {}, 'goog-test-key'),
+            err => err.message.includes('HTTP 500 INTERNAL') && !err.message.includes('private-google-upstream-body-xyz')
+        );
+
+        // 7e. embedTexts & testProviderApi in Google Native mode
+        const beforeEmbed = gRequests.length;
+        const vecs = await embedTexts(
+            { mode: 'openai-compatible', baseUrl: gBaseV1Beta, apiFormat: 'google', model: 'models/text-embedding-004' },
+            ['hello', 'world'],
+            'goog-test-key'
+        );
+        assert.equal(vecs.length, 2);
+        assert.deepEqual([...vecs[0]], [1, 0.5, 0.25]);
+        assert.deepEqual([...vecs[1]], [2, 0.5, 0.25]);
+        const embedReq = gRequests[beforeEmbed];
+        assert.equal(embedReq.pathname, '/v1beta/models/text-embedding-004:batchEmbedContents');
+        assert.equal(embedReq.headers['x-goog-api-key'], 'goog-test-key');
+        assert.equal(embedReq.headers.authorization, undefined);
+        assert.deepEqual(embedReq.body, {
+            requests: [
+                { model: 'models/text-embedding-004', content: { parts: [{ text: 'hello' }] } },
+                { model: 'models/text-embedding-004', content: { parts: [{ text: 'world' }] } }
+            ]
+        });
+
+        // Single-embedding proxy fallback
+        const singleVec = await embedText(
+            { mode: 'openai-compatible', baseUrl: gBaseV1Beta, apiFormat: 'google', model: 'proxy-single-embed' },
+            'one',
+            'goog-test-key'
+        );
+        assert.equal(singleVec.length, 2);
+
+        // testProviderApi summary & vector in Google Native mode
+        assert.equal(
+            await testProviderApi('summary', { mode: 'openai-compatible', baseUrl: gBaseV1Beta, model: 'gemini-2.5-flash' }, {}, 'goog-test-key'),
+            '连接成功'
+        );
+        assert.equal(
+            await testProviderApi('vector', { mode: 'openai-compatible', baseUrl: gBaseV1Beta, model: 'text-embedding-004' }, {}, 'goog-test-key'),
+            '连接成功（向量维数 3）'
+        );
+
+        // 7f. EmbeddingService spaceId compatibility & Google key redaction
+        const oaiEmbedSvc = new EmbeddingService({
+            getConfig: () => ({ mode: 'openai-compatible', baseUrl: 'https://api.example.com', apiFormat: 'auto', model: 'text-embedding-3-small' })
+        });
+        assert.equal(oaiEmbedSvc.spaceId, '["openai-compatible","https://api.example.com","text-embedding-3-small"]', 'OpenAI spaceId must remain 100% backward compatible');
+
+        const googEmbedSvc = new EmbeddingService({
+            getConfig: () => ({ mode: 'openai-compatible', baseUrl: gBaseV1Beta, apiFormat: 'auto', model: 'text-embedding-004' })
+        });
+        assert.equal(googEmbedSvc.spaceId, JSON.stringify(['openai-compatible', gBaseV1Beta, 'text-embedding-004', 'google']));
+
+        const redactedErr = googEmbedSvc._formatError(new Error('fail Bearer sk-abc x-goog-api-key: AIzaSecret123 https://x?key=AIzaQuery999&a=1'));
+        assert.equal(redactedErr.message.includes('sk-abc'), false);
+        assert.equal(redactedErr.message.includes('AIzaSecret123'), false);
+        assert.equal(redactedErr.message.includes('AIzaQuery999'), false);
+
+        // 7g. Integration: startBackfill with real Google Native HTTP refusal (promptFeedback.blockReason=SAFETY) triggers escaped retry & succeeds
+        {
+            const projectRoot = new URL('../', import.meta.url);
+            let source = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
+            source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+            const gBackfillCfg = { mode: 'openai-compatible', baseUrl: gBaseV1Beta, apiFormat: 'google', model: 'gemini-bf-retry' };
+            setSessionApiKey('summary', gBackfillCfg, 'goog-test-key');
+            const chat = [
+                { is_user: true, name: 'Player', mes: '小王走进东侧仓库。' },
+                { is_user: false, name: 'Alice', mes: '小李锁上了大门。' },
+                ...Array.from({ length: 16 }, (_, i) => ({ is_user: i % 2 === 0, name: i % 2 === 0 ? 'Player' : 'Alice', mes: `后续日常 ${i}` }))
+            ];
+            const context = {
+                chatId: 'bf-google-refusal-chat',
+                name2: 'Alice',
+                characters: [{ name: 'Alice' }],
+                chat,
+                chatMetadata: {},
+                saveMetadata: async () => {},
+                saveChat: async () => {}
+            };
+            const graphInstance = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+            let readyPromise;
+            function jquery(arg) {
+                if (typeof arg === 'function') { readyPromise = Promise.resolve().then(arg); return; }
+                return { length: 0, on() { return this; }, val() { return this; }, text() { return this; }, prop() { return false; }, attr() { return this; }, insertAdjacentHTML() {} };
+            }
+            const sandbox = {
+                ...backfill,
+                ...ghostHide,
+                ...backendSync,
+                ...providerApi,
+                mountMemoryWand: () => true,
+                refreshMemoryPanel: () => {},
+                openMemoryCenter: () => true,
+                ensureDisplayHideRegex: () => false,
+                importGraphJson: async () => ({}),
+                exportGraphJson: () => '{}',
+                console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error,
+                setTimeout: () => 0,
+                clearTimeout: () => {},
+                toastr: undefined,
+                document: { getElementById: () => null, querySelector: () => null },
+                jQuery: jquery,
+                extension_settings: {
+                    'st-epistemic-graph-rag': {
+                        enabled: true,
+                        recentWindowSize: 16,
+                        autoHideCoveredFloors: false,
+                        skipRefusedSources: false,
+                        summaryApi: gBackfillCfg
+                    }
+                },
+                eventSource: { on: () => {} },
+                event_types: { CHAT_CHANGED: 'chat_changed' },
+                extension_prompt_types: { IN_CHAT: 1 },
+                setExtensionPrompt: () => {},
+                saveSettings: async () => {},
+                saveSettingsDebounced: () => {},
+                getContext: () => context,
+                GraphStorage: class {
+                    async loadGraph() { return null; }
+                    async saveGraph() {}
+                    async saveGraphWithUid() {}
+                    async loadGraphByMeta() { return null; }
+                    async deleteGraph() {}
+                },
+                EmbeddingService,
+                LongTermEpistemicGraph: class extends LongTermEpistemicGraph {
+                    constructor() { return graphInstance; }
+                }
+            };
+            vm.createContext(sandbox);
+            vm.runInContext(source, sandbox);
+            await readyPromise;
+            const beforeBfReqs = gRequests.length;
+            await sandbox.startBackfill('gap');
+            const bfReqs = gRequests.slice(beforeBfReqs).filter(r => r.pathname === '/v1beta/models/gemini-bf-retry:generateContent');
+            assert.equal(bfReqs.length, 2, 'Google Native SAFETY block must trigger auto-escaped retry and succeed on attempt 2');
+            assert.equal(graphInstance.facts.size, 2);
+            setSessionApiKey('summary', gBackfillCfg, null);
+        }
+    } finally {
+        gServer.close();
+    }
+}
+
+console.log('[PASS] verify_provider_api: OpenAI + Google Native + model list + refusal retry all passed');
