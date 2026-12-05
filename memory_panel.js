@@ -116,9 +116,16 @@ function switchTab(tab) {
     });
 }
 
+function baseUrlPlaceholder(apiFormat) {
+    if (apiFormat === 'google') return 'https://generativelanguage.googleapis.com/v1beta';
+    if (apiFormat === 'openai') return 'https://api.example.com/v1';
+    return 'https://api.example.com/v1 或 https://generativelanguage.googleapis.com/v1beta';
+}
+
 function apiFields(kind, title, config = {}) {
     const vector = kind === 'vector';
     const mode = config.mode || (vector ? 'disabled' : 'tavern');
+    const apiFormat = ['auto', 'openai', 'google'].includes(config.apiFormat) ? config.apiFormat : 'auto';
     const profiles = kind === 'summary' ? (actions?.getState?.().profiles || []) : [];
     const rememberSession = config.rememberSession === true;
     return `<section class="egm-api" data-api="${kind}">
@@ -128,7 +135,7 @@ function apiFields(kind, title, config = {}) {
           ${vector
               ? `<option value="disabled" ${mode === 'disabled' ? 'selected' : ''}>关闭（默认免配置）</option>`
               : `<option value="tavern" ${mode === 'tavern' ? 'selected' : ''}>直接用当前酒馆模型（免配置）</option><option value="profile" ${mode === 'profile' ? 'selected' : ''}>使用酒馆已保存连接档</option>`}
-          <option value="openai-compatible" ${mode === 'openai-compatible' ? 'selected' : ''}>${vector ? '开启自定义向量接口' : '自定义兼容接口'}</option>
+          <option value="openai-compatible" ${mode === 'openai-compatible' ? 'selected' : ''}>自定义副 API（OpenAI / Google 原生）</option>
         </select>
       </div>
       ${!vector ? `<p class="egm-ok-hint" data-config="tavern-hint">✓ 已复用当前聊天模型，无需额外配置</p>` : ''}
@@ -141,8 +148,24 @@ function apiFields(kind, title, config = {}) {
       </div>` : ''}
       <div class="egm-api-custom" data-config="custom">
         <div class="egm-api-grid">
-          <label class="egm-field"><span>接口地址</span><input class="text_pole" data-field="baseUrl" type="url" value="${escapeHtml(config.baseUrl)}" placeholder="https://example.org/v1"></label>
-          <label class="egm-field"><span>模型名</span><input class="text_pole" data-field="model" type="text" value="${escapeHtml(config.model)}" placeholder="模型名称"></label>
+          <label class="egm-field">
+            <span>接口协议</span>
+            <select class="text_pole" data-field="apiFormat">
+              <option value="auto" ${apiFormat === 'auto' ? 'selected' : ''}>自动识别（推荐）</option>
+              <option value="openai" ${apiFormat === 'openai' ? 'selected' : ''}>OpenAI 兼容 (/v1)</option>
+              <option value="google" ${apiFormat === 'google' ? 'selected' : ''}>Google Gemini 原生 (/v1beta)</option>
+            </select>
+          </label>
+          <label class="egm-field"><span>接口地址</span><input class="text_pole" data-field="baseUrl" type="url" value="${escapeHtml(config.baseUrl)}" placeholder="${escapeHtml(baseUrlPlaceholder(apiFormat))}"></label>
+        </div>
+        <div class="egm-field">
+          <span>模型名</span>
+          <div class="egm-model-row">
+            <input class="text_pole" data-field="model" type="text" value="${escapeHtml(config.model)}" placeholder="模型名称（可手动输入或点击右侧拉取）">
+            <button class="menu_button egm-btn-sm egm-fetch-models-btn" type="button" data-action="fetch-models" data-kind="${kind}">拉取模型</button>
+          </div>
+          <select class="text_pole egm-fetched-models" data-field="fetchedModel" aria-label="选择已拉取的模型" hidden></select>
+          <div class="egm-models-status" data-state="models-status" aria-live="polite"></div>
         </div>
         <label class="egm-field"><span>API Key</span><input class="text_pole" data-field="apiKey" type="password" value="" autocomplete="new-password" placeholder="留空则保留此地址已保存的密钥"></label>
         <div class="egm-api-checks">
@@ -438,6 +461,7 @@ function draft(kind) {
         if (prefix) config.customSystemPrefix = prefix;
     }
     if (config.mode === 'openai-compatible') {
+        config.apiFormat = value('apiFormat') || 'auto';
         config.baseUrl = value('baseUrl').trim();
         config.model = value('model').trim();
         config.rememberSession = Boolean(section.querySelector('[data-field="rememberSession"]')?.checked);
@@ -456,6 +480,9 @@ function updateApiVisibility(section) {
     if (custom) custom.hidden = mode !== 'openai-compatible';
     if (profile) profile.hidden = mode !== 'profile';
     if (tavernHint) tavernHint.hidden = mode !== 'tavern';
+    const apiFormat = section.querySelector('[data-field="apiFormat"]')?.value || 'auto';
+    const baseUrlInput = section.querySelector('[data-field="baseUrl"]');
+    if (baseUrlInput) baseUrlInput.placeholder = baseUrlPlaceholder(apiFormat);
     const test = section.querySelector('[data-action="test"]');
     if (test) test.disabled = mode === 'disabled';
 }
@@ -761,6 +788,56 @@ async function handleClick(event) {
                     button.textContent = prevLabel;
                 }
             }
+        } else if (action === 'fetch-models') {
+            const kind = button.dataset.kind;
+            const section = root()?.querySelector(`[data-api="${kind}"]`);
+            const statusNode = section?.querySelector('[data-state="models-status"]');
+            const selectNode = section?.querySelector('[data-field="fetchedModel"]');
+            const modelInput = section?.querySelector('[data-field="model"]');
+            if (!actions?.fetchModels) throw new Error('当前版本暂不支持拉取模型列表');
+            button.disabled = true;
+            const prevLabel = button.textContent;
+            button.textContent = '拉取中…';
+            if (statusNode) {
+                statusNode.textContent = '正在拉取模型列表…';
+                statusNode.dataset.kind = 'muted';
+            }
+            try {
+                const res = await actions.fetchModels(kind, draft(kind));
+                const models = Array.isArray(res?.models)
+                    ? res.models
+                    : (Array.isArray(res?.ids) ? res.ids.map(id => ({ id, label: id })) : []);
+                const fmtLabel = res?.format === 'google' ? 'Google 原生' : 'OpenAI 兼容';
+                if (selectNode?.isConnected) {
+                    if (models.length) {
+                        const currentVal = String(modelInput?.value || '').trim();
+                        const placeholderOpt = `<option value="">选择已拉取的模型（共 ${models.length} 个）…</option>`;
+                        const opts = models.map(m => `<option value="${escapeHtml(m.id)}" ${m.id === currentVal ? 'selected' : ''}>${escapeHtml(m.label || m.id)}</option>`).join('');
+                        selectNode.innerHTML = placeholderOpt + opts;
+                        selectNode.hidden = false;
+                    } else {
+                        selectNode.innerHTML = '';
+                        selectNode.hidden = true;
+                    }
+                }
+                if (statusNode?.isConnected) {
+                    statusNode.textContent = models.length
+                        ? `✓ 已拉取 ${models.length} 个模型（${fmtLabel}）`
+                        : `未返回可用模型（${fmtLabel}），请手动填写模型名`;
+                    statusNode.dataset.kind = models.length ? 'ok' : 'warn';
+                }
+            } catch (error) {
+                if (statusNode?.isConnected) {
+                    statusNode.textContent = error?.message || String(error);
+                    statusNode.dataset.kind = 'error';
+                }
+            } finally {
+                if (button.isConnected) {
+                    button.disabled = false;
+                    button.textContent = prevLabel;
+                }
+            }
+            return;
         } else if (action === 'test') {
             const kind = button.dataset.kind;
             const resultNode = root()?.querySelector(`[data-api-result="${kind}"]`);
@@ -916,11 +993,23 @@ function bindPanel() {
         }
         const api = target.closest('.egm-api');
         if (api) {
+            const kind = api.dataset.api;
+            if (target.matches('[data-field="fetchedModel"]')) {
+                const selectedModel = String(target.value || '').trim();
+                if (selectedModel) {
+                    const modelInput = api.querySelector('[data-field="model"]');
+                    if (modelInput) modelInput.value = selectedModel;
+                    if (kind === 'summary' || kind === 'vector') apiDirty[kind] = true;
+                    const resNode = api.querySelector('[data-api-result]');
+                    if (resNode) resNode.textContent = '';
+                    refreshMemoryPanel();
+                }
+                return;
+            }
             updateApiVisibility(api);
             const resNode = api.querySelector('[data-api-result]');
             if (resNode) resNode.textContent = '';
             const mode = api.querySelector('[data-field="mode"]')?.value;
-            const kind = api.dataset.api;
             const profileId = kind === 'summary' ? (api.querySelector('[data-field="profileId"]')?.value || '') : '';
             const autoSaveMode = (kind === 'summary' && (mode === 'tavern' || (mode === 'profile' && Boolean(profileId))))
                 || (kind === 'vector' && mode === 'disabled');
@@ -1012,6 +1101,19 @@ export function refreshMemoryPanel() {
     const prefixInput = panel.querySelector('[data-api="summary"] [data-field="customSystemPrefix"]');
     if (prefixInput && document.activeElement !== prefixInput && !apiDirty.summary) {
         prefixInput.value = String(state.summaryApi?.customSystemPrefix || '');
+    }
+    for (const kind of ['summary', 'vector']) {
+        if (apiDirty[kind]) continue;
+        const apiCfg = kind === 'summary' ? state.summaryApi : state.vectorApi;
+        const section = panel.querySelector(`[data-api="${kind}"]`);
+        const fmtSelect = section?.querySelector('[data-field="apiFormat"]');
+        if (fmtSelect && document.activeElement !== fmtSelect) {
+            const nextFmt = ['auto', 'openai', 'google'].includes(apiCfg?.apiFormat) ? apiCfg.apiFormat : 'auto';
+            if (fmtSelect.value !== nextFmt) {
+                fmtSelect.value = nextFmt;
+                updateApiVisibility(section);
+            }
+        }
     }
 
     const unhideBtn = panel.querySelector('[data-action="unhidePluginFloors"]');

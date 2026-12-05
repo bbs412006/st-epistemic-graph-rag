@@ -26,7 +26,7 @@ import {
     QUERY_NOISE_TAG_RE
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
-import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi, detectTransAmKernel, buildBackfillSystemPrompt } from './provider_api.js';
+import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, buildBackfillSystemPrompt } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
 import {
@@ -685,7 +685,7 @@ async function startBackfill(mode = 'gap') {
         if (job.stop) throw abortErr();
         if (bookName && !book) throw Error('无法读取当前聊天的总结书');
         if (!active() || summaryBook(getContext()) !== bookName) throw Error('聊天或总结书已切换');
-        const tailReserve = onlyBook ? 0 : (Number(getSettings().recentWindowSize) || 16);
+        const tailReserve = onlyBook ? 0 : (getSettings().recentWindowSize !== undefined ? Number(getSettings().recentWindowSize) : 16);
         return planSources(getContext(), bookName, book, onlyBook, { tailReserve });
     }
     let completed = 0;
@@ -1590,6 +1590,13 @@ const wandActions = {
     testApi(kind, draft) {
         const config = normalizeProviderConfig(kind, draft);
         return testProviderApi(kind, config, getContext(), draft.apiKey);
+    },
+    fetchModels(kind, draft) {
+        const config = normalizeProviderConfig(kind, draft, { allowEmptyModel: true });
+        const key = typeof draft?.apiKey === 'string' && draft.apiKey.trim()
+            ? draft.apiKey.trim()
+            : (draft?.apiKey === null ? null : undefined);
+        return fetchProviderModels(kind, config, key);
     },
     testSummary(draft) {
         return wandActions.testApi('summary', draft);

@@ -1,6 +1,60 @@
 const sessionKeys = new Map();
 
-export function normalizeProviderConfig(kind, config = {}) {
+const VALID_API_FORMATS = new Set(['auto', 'openai', 'google']);
+const GOOGLE_SAFETY_SETTINGS = [
+    { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
+    { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
+    { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
+    { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
+    { category: 'HARM_CATEGORY_CIVIC_INTEGRITY', threshold: 'BLOCK_NONE' },
+];
+const GOOGLE_REFUSAL_REASONS = new Set([
+    'SAFETY',
+    'PROHIBITED_CONTENT',
+    'BLOCKLIST',
+    'SPII',
+    'RECITATION',
+    'IMAGE_SAFETY',
+]);
+
+export function stripGoogleModelPrefix(model) {
+    return String(model || '').trim().replace(/^(?:models\/)+/i, '').trim();
+}
+
+export function resolveProviderApiFormat(config = {}) {
+    const rawFormat = typeof config?.apiFormat === 'string' ? config.apiFormat.trim().toLowerCase() : 'auto';
+    if (rawFormat === 'google') return 'google';
+    if (rawFormat === 'openai') return 'openai';
+    const rawUrl = String(config?.baseUrl || '').trim();
+    if (!rawUrl) return 'openai';
+    let url;
+    try {
+        url = new URL(rawUrl);
+    } catch {
+        return 'openai';
+    }
+    const pathname = url.pathname.replace(/\/+$/, '');
+    if (/(?:^|\/)openai(?:\/|$)/i.test(pathname)) return 'openai';
+    const host = url.hostname.toLowerCase();
+    if (host === 'generativelanguage.googleapis.com' || host.endsWith('.generativelanguage.googleapis.com')) {
+        return 'google';
+    }
+    if (/(?:^|\/)v1(?:beta|alpha)(?:\/|$)/i.test(pathname)) return 'google';
+    return 'openai';
+}
+
+export function buildApiRootUrl(baseUrl, format = 'openai') {
+    const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
+    const url = new URL(clean);
+    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+    if (format === 'google') {
+        if (/\/v1(?:beta|alpha)?$/i.test(pathname)) return clean;
+        return clean + '/v1beta';
+    }
+    return pathname === '/' ? clean + '/v1' : clean;
+}
+
+export function normalizeProviderConfig(kind, config = {}, options = {}) {
     const modes = kind === 'summary' ? ['tavern', 'profile', 'openai-compatible'] : ['disabled', 'openai-compatible'];
     const mode = config.mode ?? modes[0];
     if (!modes.includes(mode)) throw new Error('请选择有效的 API 连接方式');
@@ -14,10 +68,23 @@ export function normalizeProviderConfig(kind, config = {}) {
         try { url = new URL(String(config.baseUrl || '').trim()); } catch { throw new Error('API 地址无效'); }
         if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('API 地址必须为无凭证、无查询参数的 HTTP(S) 地址');
         url.pathname = url.pathname.replace(/\/+$/, '');
-        if (/\/(embeddings|chat\/completions)$/.test(url.pathname)) throw new Error('API 地址填写 base URL，请移除 /embeddings 或 /chat/completions');
+        if (/\/(embeddings|chat\/completions)$/i.test(url.pathname)) {
+            throw new Error('API 地址填写 base URL，请移除 /embeddings 或 /chat/completions');
+        }
+        if (/\/models$/i.test(url.pathname)) {
+            throw new Error('API 地址填写 base URL，请移除末尾的 /models');
+        }
+        if (/:(?:generateContent|streamGenerateContent|embedContent|batchEmbedContents)$/i.test(url.pathname)) {
+            throw new Error('API 地址填写 base URL，请移除 /models/...:generateContent 等接口动作后缀');
+        }
         out.baseUrl = url.toString().replace(/\/$/, '');
+        const rawFormat = config.apiFormat === undefined || config.apiFormat === ''
+            ? 'auto'
+            : String(config.apiFormat).trim().toLowerCase();
+        if (!VALID_API_FORMATS.has(rawFormat)) throw new Error('请选择有效的接口协议格式');
+        out.apiFormat = rawFormat;
         out.model = String(config.model || '').trim();
-        if (!out.model) throw new Error('请填写模型名称');
+        if (!out.model && !options?.allowEmptyModel) throw new Error('请填写模型名称');
     }
     if (config.rememberSession === true) out.rememberSession = true;
     if (kind === 'summary' && typeof config.customSystemPrefix === 'string' && config.customSystemPrefix.trim()) {
@@ -53,7 +120,10 @@ export function buildBackfillSystemPrompt(
     return parts.join('\n');
 }
 
-function keyId(kind, config) { const normalized = normalizeProviderConfig(kind, config); return kind + ':' + (normalized.baseUrl || ''); }
+function keyId(kind, config) {
+    const normalized = normalizeProviderConfig(kind, config, { allowEmptyModel: true });
+    return kind + ':' + (normalized.baseUrl || '');
+}
 function sessionStorageKey(id) { return 'eg_session_key_' + id; }
 
 function readSessionKey(id, config) {
@@ -70,6 +140,12 @@ function readSessionKey(id, config) {
         } catch { /* ignore storage access errors */ }
     }
     return undefined;
+}
+
+function resolveApiKey(kind, config, keyOverride) {
+    if (keyOverride === null) return null;
+    if (typeof keyOverride === 'string' && keyOverride.trim()) return keyOverride.trim();
+    return readSessionKey(keyId(kind, config), config) || null;
 }
 
 export function setSessionApiKey(kind, config, key) {
@@ -188,6 +264,24 @@ async function runWithAbortAndTimeout(fn, { signal, timeoutMs, timeoutMessage })
     }
 }
 
+async function extractSafeErrorStatus(response) {
+    try {
+        const text = await response.text();
+        if (!text || text.length > 16384) return '';
+        const parsed = JSON.parse(text);
+        const status = parsed?.error?.status ?? parsed?.error?.code;
+        if (typeof status === 'string' && /^[A-Z][A-Z0-9_]{1,40}$/.test(status)) {
+            return status;
+        }
+    } catch { /* ignore non-JSON or read errors */ }
+    return '';
+}
+
+async function buildHttpError(prefix, response) {
+    const tag = await extractSafeErrorStatus(response);
+    return new Error(`${prefix} (HTTP ${response.status}${tag ? ' ' + tag : ''})`);
+}
+
 function extractTextFromParts(content) {
     if (typeof content === 'string') return content;
     if (!Array.isArray(content)) return '';
@@ -224,20 +318,173 @@ function extractChoiceText(data) {
     return '';
 }
 
+function extractGoogleText(data) {
+    const candidate = Array.isArray(data?.candidates) ? data.candidates[0] : null;
+    const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+    let thoughtCount = 0;
+    const textParts = [];
+    for (const part of parts) {
+        if (!part || typeof part !== 'object') continue;
+        if (part.thought === true) {
+            thoughtCount++;
+            continue;
+        }
+        if (typeof part.text === 'string' && part.text) {
+            textParts.push(part.text);
+        }
+    }
+    const text = textParts.join('').trim();
+    if (text) return text;
+
+    const blockReason = data?.promptFeedback?.blockReason;
+    if (blockReason && blockReason !== 'BLOCK_REASON_UNSPECIFIED') {
+        const err = new Error(`Google 原生接口拦截了输入 (${blockReason})`);
+        err.code = 'MODEL_REFUSAL';
+        throw err;
+    }
+
+    if (thoughtCount > 0) {
+        throw new Error('模型仅返回思考过程，未输出正文 JSON，请提高单次最大输出长度或切换为非思考模型后重试');
+    }
+
+    const finishReason = candidate?.finishReason;
+    if (typeof finishReason === 'string' && GOOGLE_REFUSAL_REASONS.has(finishReason)) {
+        const err = new Error(`Google 原生接口安全拦截 (${finishReason})`);
+        err.code = 'MODEL_REFUSAL';
+        throw err;
+    }
+
+    if (finishReason === 'MAX_TOKENS') {
+        throw new Error('模型输出达到上限被截断，未返回有效正文，请提高最大输出长度或缩小批次后重试');
+    }
+
+    throw new Error('API 未返回文本');
+}
+
 async function compatibleRequest(kind, config, payload, keyOverride, signal) {
-    const id = keyId(kind, config);
-    const key = keyOverride === undefined ? readSessionKey(id, config) : (typeof keyOverride === 'string' && keyOverride.trim() ? keyOverride.trim() : null);
-    const prefix = new URL(config.baseUrl).pathname === '/' ? '/v1' : '';
-    const url = config.baseUrl + prefix + (kind === 'summary' ? '/chat/completions' : '/embeddings');
+    const key = resolveApiKey(kind, config, keyOverride);
+    const apiRoot = buildApiRootUrl(config.baseUrl, 'openai');
+    const url = apiRoot + (kind === 'summary' ? '/chat/completions' : '/embeddings');
     const response = await fetch(url, {
         method: 'POST', credentials: 'omit', redirect: 'error',
         ...(signal ? { signal } : {}),
         headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) },
         body: JSON.stringify(payload)
     });
-    if (!response.ok) throw new Error('API 请求失败 (HTTP ' + response.status + ')');
+    if (!response.ok) throw await buildHttpError('API 请求失败', response);
     try { return await response.json(); }
     catch { throw new Error('API 返回了无效 JSON，请核对基础地址'); }
+}
+
+async function googleRequest(kind, config, endpointPath, payload, keyOverride, signal) {
+    const key = resolveApiKey(kind, config, keyOverride);
+    const apiRoot = buildApiRootUrl(config.baseUrl, 'google');
+    const url = apiRoot + endpointPath;
+    const response = await fetch(url, {
+        method: 'POST', credentials: 'omit', redirect: 'error',
+        ...(signal ? { signal } : {}),
+        headers: { 'Content-Type': 'application/json', ...(key ? { 'x-goog-api-key': key } : {}) },
+        body: JSON.stringify(payload)
+    });
+    if (!response.ok) throw await buildHttpError('API 请求失败', response);
+    try { return await response.json(); }
+    catch { throw new Error('API 返回了无效 JSON，请核对基础地址'); }
+}
+
+export async function fetchProviderModels(kind, config, keyOverride, signal) {
+    const normalized = normalizeProviderConfig(kind, config, { allowEmptyModel: true });
+    if (normalized.mode !== 'openai-compatible') {
+        throw new Error('仅自定义副 API 支持拉取模型列表');
+    }
+    const format = resolveProviderApiFormat(normalized);
+    const apiRoot = buildApiRootUrl(normalized.baseUrl, format);
+    const key = resolveApiKey(kind, normalized, keyOverride);
+    const isOpts = signal && typeof signal === 'object' && !('aborted' in signal);
+    const effSignal = isOpts ? signal.signal : signal;
+    const timeoutMs = isOpts && typeof signal.timeoutMs === 'number' ? signal.timeoutMs : 30000;
+    const timeoutSec = Math.max(1, Math.round((Number(timeoutMs) || 30000) / 1000));
+
+    return await runWithAbortAndTimeout(async activeSignal => {
+        const seen = new Map();
+        if (format === 'google') {
+            const seenTokens = new Set();
+            let pageToken = '';
+            for (let page = 0; page < 5; page++) {
+                const query = pageToken
+                    ? `?pageSize=200&pageToken=${encodeURIComponent(pageToken)}`
+                    : '?pageSize=200';
+                const response = await fetch(`${apiRoot}/models${query}`, {
+                    method: 'GET',
+                    credentials: 'omit',
+                    redirect: 'error',
+                    ...(activeSignal ? { signal: activeSignal } : {}),
+                    headers: key ? { 'x-goog-api-key': key } : {}
+                });
+                if (!response.ok) throw await buildHttpError('模型列表拉取失败', response);
+                let data;
+                try { data = await response.json(); }
+                catch { throw new Error('API 返回了无效 JSON，请核对基础地址'); }
+                const rows = Array.isArray(data?.models) ? data.models : [];
+                for (const item of rows) {
+                    const rawName = typeof item?.name === 'string' && item.name.trim()
+                        ? item.name.trim()
+                        : (typeof item?.id === 'string' ? item.id.trim() : '');
+                    const id = stripGoogleModelPrefix(rawName);
+                    if (!id) continue;
+                    const methods = item?.supportedGenerationMethods;
+                    if (Array.isArray(methods) && methods.length > 0) {
+                        if (kind === 'summary' && !methods.includes('generateContent')) continue;
+                        if (kind === 'vector' && !methods.includes('embedContent') && !methods.includes('batchEmbedContents')) continue;
+                    }
+                    if (!seen.has(id)) {
+                        const displayName = typeof item?.displayName === 'string' ? item.displayName.trim() : '';
+                        const label = displayName && displayName !== id ? `${id} (${displayName})` : id;
+                        seen.set(id, { id, label });
+                    }
+                }
+                const nextToken = typeof data?.nextPageToken === 'string' ? data.nextPageToken.trim() : '';
+                if (!nextToken || seenTokens.has(nextToken)) break;
+                seenTokens.add(nextToken);
+                pageToken = nextToken;
+            }
+        } else {
+            const response = await fetch(`${apiRoot}/models`, {
+                method: 'GET',
+                credentials: 'omit',
+                redirect: 'error',
+                ...(activeSignal ? { signal: activeSignal } : {}),
+                headers: key ? { Authorization: 'Bearer ' + key } : {}
+            });
+            if (!response.ok) throw await buildHttpError('模型列表拉取失败', response);
+            let data;
+            try { data = await response.json(); }
+            catch { throw new Error('API 返回了无效 JSON，请核对基础地址'); }
+            const rows = Array.isArray(data?.data)
+                ? data.data
+                : (Array.isArray(data?.models) ? data.models : (Array.isArray(data) ? data : []));
+            for (const item of rows) {
+                let id = '';
+                let displayName = '';
+                if (typeof item === 'string') {
+                    id = item.trim();
+                } else if (item && typeof item === 'object') {
+                    id = typeof item.id === 'string'
+                        ? item.id.trim()
+                        : (typeof item.name === 'string' ? item.name.trim() : '');
+                    displayName = typeof item.displayName === 'string' ? item.displayName.trim() : '';
+                }
+                if (!id || seen.has(id)) continue;
+                const label = displayName && displayName !== id ? `${id} (${displayName})` : id;
+                seen.set(id, { id, label });
+            }
+        }
+        const models = [...seen.values()].sort((a, b) => a.id.localeCompare(b.id));
+        return { format, models, ids: models.map(m => m.id) };
+    }, {
+        signal: effSignal,
+        timeoutMs,
+        timeoutMessage: `拉取模型列表超时（已超过 ${timeoutSec} 秒），请检查接口地址或网络连通性`
+    });
 }
 
 export async function generateSummary(config, { systemPrompt = '', prompt = '', responseLength = undefined, signal = undefined, timeoutMs = 300000 } = {}, ctx = {}, keyOverride) {
@@ -278,6 +525,26 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         return content;
     }
 
+    const format = resolveProviderApiFormat(normalized);
+    if (format === 'google') {
+        const cleanModel = stripGoogleModelPrefix(normalized.model);
+        if (!cleanModel) throw new Error('请填写模型名称');
+        const payload = {
+            ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            generationConfig: {
+                ...(hasExplicitLength ? { maxOutputTokens: responseLength } : {}),
+            },
+            safetySettings: GOOGLE_SAFETY_SETTINGS,
+        };
+        const endpointPath = `/models/${encodeURIComponent(cleanModel)}:generateContent`;
+        const data = await runWithAbortAndTimeout(
+            effectiveSignal => googleRequest('summary', normalized, endpointPath, payload, keyOverride, effectiveSignal),
+            { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
+        );
+        return extractGoogleText(data);
+    }
+
     const payload = {
         model: normalized.model,
         messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
@@ -293,11 +560,41 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
     return text;
 }
 
-export async function embedTexts(config, inputs, keyOverride) {
+export async function embedTexts(config, inputs, keyOverride, signal) {
     const normalized = normalizeProviderConfig('vector', config);
     if (normalized.mode !== 'openai-compatible') return null;
     if (!Array.isArray(inputs) || !inputs.length) return [];
-    const data = await compatibleRequest('vector', normalized, { model: normalized.model, input: inputs }, keyOverride);
+
+    const format = resolveProviderApiFormat(normalized);
+    if (format === 'google') {
+        const cleanModel = stripGoogleModelPrefix(normalized.model);
+        if (!cleanModel) throw new Error('请填写模型名称');
+        const payload = {
+            requests: inputs.map(text => ({
+                model: `models/${cleanModel}`,
+                content: { parts: [{ text: String(text) }] },
+            })),
+        };
+        const endpointPath = `/models/${encodeURIComponent(cleanModel)}:batchEmbedContents`;
+        const data = await googleRequest('vector', normalized, endpointPath, payload, keyOverride, signal);
+        let vectors = null;
+        if (Array.isArray(data?.embeddings)) {
+            vectors = data.embeddings.map(item => item?.values);
+        } else if (inputs.length === 1 && Array.isArray(data?.embedding?.values)) {
+            vectors = [data.embedding.values];
+        }
+        if (!Array.isArray(vectors) || vectors.length !== inputs.length) {
+            throw new Error('API 未返回有效向量');
+        }
+        return vectors.map(vector => {
+            if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) {
+                throw new Error('API 未返回有效向量');
+            }
+            return new Float32Array(vector);
+        });
+    }
+
+    const data = await compatibleRequest('vector', normalized, { model: normalized.model, input: inputs }, keyOverride, signal);
     const rows = Array.isArray(data?.data) ? [...data.data].sort((a, b) => (a?.index ?? 0) - (b?.index ?? 0)) : [];
     if (rows.length !== inputs.length) throw new Error('API 未返回有效向量');
     return rows.map(row => {
@@ -307,8 +604,8 @@ export async function embedTexts(config, inputs, keyOverride) {
     });
 }
 
-export async function embedText(config, text, keyOverride) {
-    const vectors = await embedTexts(config, [text], keyOverride);
+export async function embedText(config, text, keyOverride, signal) {
+    const vectors = await embedTexts(config, [text], keyOverride, signal);
     return vectors ? vectors[0] : null;
 }
 

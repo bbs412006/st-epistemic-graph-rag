@@ -342,6 +342,7 @@ function makeCoveredGraph(rawChat, skipFloors = new Set()) {
         normalizeProviderConfig: (_k, v) => v,
         setSessionApiKey: () => {},
         testProviderApi: async () => ({ ok: true }),
+        fetchProviderModels: async () => ({ format: 'openai', models: [], ids: [] }),
         importGraphJson: async () => ({}),
         exportGraphJson: () => '{}',
         console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error,
