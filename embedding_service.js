@@ -1,4 +1,11 @@
-import { embedTexts as requestEmbeddings, normalizeProviderConfig } from './provider_api.js';
+import { embedTexts as requestEmbeddings, normalizeProviderConfig, resolveProviderApiFormat } from './provider_api.js';
+
+function redactAuth(raw) {
+    return String(raw || '未知错误')
+        .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+        .replace(/(x-goog-api-key\s*[:=]\s*)\S+/gi, '$1[redacted]')
+        .replace(/([?&]key=)[^&\s]+/gi, '$1[redacted]');
+}
 
 export class EmbeddingService {
     constructor(options = {}) {
@@ -11,7 +18,11 @@ export class EmbeddingService {
     get spaceId() {
         try {
             const config = normalizeProviderConfig('vector', this.getConfig());
-            return config.mode === 'openai-compatible' ? JSON.stringify([config.mode, config.baseUrl, config.model]) : '';
+            if (config.mode !== 'openai-compatible') return '';
+            const format = resolveProviderApiFormat(config);
+            return format === 'google'
+                ? JSON.stringify([config.mode, config.baseUrl, config.model, 'google'])
+                : JSON.stringify([config.mode, config.baseUrl, config.model]);
         } catch {
             return '';
         }
@@ -43,12 +54,12 @@ export class EmbeddingService {
         const now = Date.now();
         if (now - this._lastWarnAt < 60000) return;
         this._lastWarnAt = now;
-        const msg = String(err?.message || '未知错误').replace(/Bearer\s+\S+/gi, 'Bearer [redacted]');
+        const msg = redactAuth(err?.message);
         console.warn('[EpistemicGraphRAG] 向量请求失败，已降级词频检索:', msg);
     }
 
     _formatError(error) {
-        return new Error('向量请求失败：' + String(error?.message || '未知错误').replace(/Bearer\s+\S+/gi, 'Bearer [redacted]'));
+        return new Error('向量请求失败：' + redactAuth(error?.message));
     }
 
     async embedTexts(texts, { strict = false, batchSize = 16 } = {}) {
