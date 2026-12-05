@@ -182,6 +182,124 @@ export function compileBackfillStoryFilter(rawFilter = null) {
     };
 }
 
+/**
+ * Resolve one chat row into the text used to build the next-turn retrieval query.
+ * Assistant rows reuse the configured story-body filter (the same rules as
+ * backfill, floor preview and live graph building). Player rows always remain
+ * verbatim, even when they contain tag-like text of their own.
+ */
+export function extractQueryFloorText(message, filterOrCompiled = null) {
+    const base = {
+        text: '',
+        role: null,
+        status: 'missing_message',
+        preserved: false,
+        filterSignature: 'default',
+    };
+    if (!message || typeof message !== 'object') return base;
+
+    const { role, text } = rowData(message);
+    const raw = typeof text === 'string' ? text : '';
+    const compiled = compileBackfillStoryFilter(filterOrCompiled);
+
+    if (role !== 'assistant') {
+        const cleaned = role === 'user'
+            ? raw.trim()
+            : raw.replace(QUERY_NOISE_TAG_RE, '').trim();
+        return {
+            text: cleaned,
+            role,
+            status: role === 'user' ? 'user_preserved' : 'preserved',
+            preserved: true,
+            filterSignature: compiled.signature,
+        };
+    }
+
+    const legacy = () => ({
+        text: raw.replace(QUERY_NOISE_TAG_RE, '').trim(),
+        role,
+        status: 'legacy',
+        preserved: false,
+        filterSignature: compiled.signature,
+        errors: [],
+    });
+
+    // A broken custom rule must never break normal generation; fail open to the
+    // legacy query text and leave the panel/preview to report the exact error.
+    if (!compiled.valid) {
+        return {
+            ...legacy(),
+            status: 'invalid_rule_fallback',
+            errors: Array.isArray(compiled.errors) ? compiled.errors : [],
+        };
+    }
+
+    const extracted = extractAssistantStoryText(raw, compiled);
+    if (!extracted.ok) {
+        return {
+            ...legacy(),
+            status: 'invalid_rule_fallback',
+            errors: Array.isArray(extracted.errors) ? extracted.errors : [],
+        };
+    }
+    return {
+        text: extracted.text.replace(QUERY_NOISE_TAG_RE, '').trim(),
+        role,
+        status: extracted.status,
+        preserved: false,
+        filterSignature: extracted.filterSignature,
+        errors: [],
+    };
+}
+
+/**
+ * Describe the configured assistant story-body range in the same English as
+ * the model-facing build rules. Used by the live graph-build instruction, the
+ * reusable "copy rules" action and regression tests.
+ */
+export function describeAssistantStoryBody(filterOrCompiled = null) {
+    const compiled = compileBackfillStoryFilter(filterOrCompiled);
+    const evidenceRules = [
+        'Only events explicitly narrated as actually happening inside that story body are evidence for facts and grants.',
+        'Choice or option menus, suggested actions, plans, intentions, hypotheticals, dreams, rumors, summaries, status panels, records, inner thoughts, scripts, and mere mentions of a person/place/object are context only; none of them proves that something happened.',
+        'If the body only offers "go to the hospital" as an option, or mentions the dock or station in passing, nobody actually went there; do not create a visit/arrival fact or grant anyone sight of it.',
+        'Keep the original single-pass contract: emit exactly one <ta_graph_delta> block in the same reply and do not request or perform a separate extraction call.',
+    ];
+
+    if (!compiled.valid) {
+        return [
+            'STORY BODY RANGE: the custom assistant story-body filter is INVALID (' + (compiled.errors[0] || 'unknown rule error') + ').',
+            'For this turn, fall back to the default assistant narrative (all assistant text after built-in non-story blocks are removed).',
+            ...evidenceRules,
+        ].join('\n');
+    }
+
+    if (!compiled.configured) {
+        return [
+            'STORY BODY RANGE: default (no custom filter configured). The evidence range is the assistant narrative with built-in non-story blocks removed (graph delta, graph ops, thinking, plans, status, hub/records, choices, inner thoughts, scripts and similar metadata).',
+            ...evidenceRules,
+        ].join('\n');
+    }
+
+    const includeTags = compiled.includeTags.length ? compiled.includeTags.join(', ') : '(none)';
+    const excludeTags = compiled.excludeTags.length ? compiled.excludeTags.join(', ') : '(none)';
+    const includeRegex = compiled.includeRegexes.length
+        ? compiled.includeRegexes.map(rule => `/${rule.source}/${rule.flags}`).join(' ; ')
+        : '(none)';
+    const excludeRegex = compiled.excludeRegexes.length
+        ? compiled.excludeRegexes.map(rule => `/${rule.source}/${rule.flags}`).join(' ; ')
+        : '(none)';
+    return [
+        'STORY BODY RANGE (configured; rules signature: ' + compiled.signature + '):',
+        '- include tags: ' + includeTags,
+        '- include regex: ' + includeRegex,
+        '- exclude tags: ' + excludeTags,
+        '- exclude regex: ' + excludeRegex,
+        'The model-facing prose may contain more text, but only the configured assistant story body is the evidence range for this turn.',
+        ...evidenceRules,
+    ].join('\n');
+}
+
 function findTagMatches(text, tagNames, { includeUnclosed = false } = {}) {
     if (!text || !Array.isArray(tagNames) || !tagNames.length) return [];
     const sortedNames = [...new Set(tagNames.map(t => String(t || '').trim()).filter(Boolean))]

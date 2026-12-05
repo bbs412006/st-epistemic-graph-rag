@@ -17,13 +17,14 @@ import {
     decodeBatch,
     updateCoverage,
     extractionRules,
+    extractQueryFloorText,
+    describeAssistantStoryBody,
     filterConvertedArchive,
     extractJsonPayload,
     extractLastJsonPayload,
     buildEscapedBackfillPrompt,
     floorStamp,
     NARRATIVE_STRIP_RE,
-    QUERY_NOISE_TAG_RE,
     previewBackfillFloor,
     formatBackfillSkipSummary
 } from './backfill.js';
@@ -197,6 +198,15 @@ function getSettings() {
 
 function persistSettings() {
     try { saveSettingsDebounced?.(); } catch { /* ignore */ }
+}
+
+function currentStoryFilter(settings = getSettings()) {
+    return {
+        includeTags: settings.includeTags || '',
+        includeRegex: settings.includeRegex || '',
+        excludeTags: settings.excludeTags || '',
+        excludeRegex: settings.excludeRegex || '',
+    };
 }
 
 /* ---------------------------- 测试场景 ---------------------------- */
@@ -444,21 +454,18 @@ function isKnownAbsent(npc, floor) {
     return present?.size > 0 && !present.has(npc);
 }
 
-function buildCleanQuery(chat, floors, npc, isSceneMode = false) {
+function buildCleanQuery(chat, floors, npc, isSceneMode = false, storyFilter = null) {
     const lines = [];
+    const filter = storyFilter || currentStoryFilter();
     for (let i = chat.length - 1; i >= 0 && lines.length < 2; i--) {
         if (chat[i]?.is_system) continue;
         if (!isSceneMode && npc && isKnownAbsent(npc, floors[i])) continue;
-        const raw = typeof chat[i]?.mes === 'string' ? chat[i].mes : '';
-        const cleaned = raw.replace(QUERY_NOISE_TAG_RE, '').trim();
+        const resolved = extractQueryFloorText(chat[i], filter);
+        const cleaned = resolved.text;
         if (cleaned) lines.unshift(cleaned);
     }
     const joined = lines.join('\n');
     return joined.length > 1500 ? joined.slice(-1500) : joined;
-}
-
-function recentSceneQuery(chat, floors, npc) {
-    return buildCleanQuery(chat, floors, npc, false);
 }
 
 function resolveSceneNpcs(rawChat) {
@@ -526,7 +533,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         : (rawChat.length || totalMessages);
     const retrievalMsgId = type === 'continue' ? targetFloor : Math.max(0, targetFloor - 1);
 
-    const queryText = buildCleanQuery(chat, precomputedFloors, resolvedNpc, isSceneMode);
+    const queryText = buildCleanQuery(chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter(s));
     const topK = Number(s.topK) || 8;
     const maxPromptChars = Number(s.maxPromptChars) || 3200;
 
@@ -608,7 +615,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             `- Grant each fact only to named characters who directly experienced it or learned it through an explicit in-story source. A card or world name is not itself evidence that everyone knows its contents.`,
             `- Keep fact visibility scoped to each NPC's actual knowledge; do not grant world-level facts to all characters by default.`
         );
-        setExtensionPrompt(BUILD_PROMPT_TAG, `${GRAPH_RULES_TEXT}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}`, extension_prompt_types.IN_CHAT, 1);
+        setExtensionPrompt(BUILD_PROMPT_TAG, `${buildGraphRulesText(s)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}`, extension_prompt_types.IN_CHAT, 1);
     }
 
     if (isSceneMode) {
@@ -694,12 +701,7 @@ async function startBackfill(mode = 'gap') {
         if (!active() || summaryBook(getContext()) !== bookName) throw Error('聊天或总结书已切换');
         const s = getSettings();
         const tailReserve = onlyBook ? 0 : (Number(s.recentWindowSize) || 16);
-        const storyFilter = {
-            includeTags: s.includeTags || '',
-            includeRegex: s.includeRegex || '',
-            excludeTags: s.excludeTags || '',
-            excludeRegex: s.excludeRegex || '',
-        };
+        const storyFilter = currentStoryFilter(s);
         const diagnostics = {};
         const planned = planSources(getContext(), bookName, book, onlyBook, { tailReserve, storyFilter, diagnostics });
         lastBackfillDiagnostics = diagnostics;
@@ -1233,6 +1235,10 @@ Rules:
 6. For any setting, split a plainly perceptible cue from its interpretation. On a fact, mark easy-to-miss cues with "subtle":true and set "requiresAbilities" to the exact established ability names needed to perceive or interpret it. Ordinary observations need no ability. Names are story-specific. Never invent a skill or grant everyone a detail just because they share a scene.
 7. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs (or shortIds like "f1") of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
 8. If nothing graph-worthy happened, still emit the block with empty arrays.`;
+
+function buildGraphRulesText(settings = getSettings()) {
+    return `${GRAPH_RULES_TEXT}\n\n${describeAssistantStoryBody(currentStoryFilter(settings))}`;
+}
 
 function setDomMessageGhost(floor, hidden) {
     if (typeof jQuery === 'undefined') return;
@@ -1811,8 +1817,9 @@ function bindPanel() {
     $('#eg_clearlog').on('click', () => $('#eg_output').text(''));
 
     $('#eg_rules').on('click', async () => {
-        $('#eg_output').text(GRAPH_RULES_TEXT);
-        try { await navigator.clipboard.writeText(GRAPH_RULES_TEXT); toast('建图规则已复制'); }
+        const rulesText = buildGraphRulesText(s);
+        $('#eg_output').text(rulesText);
+        try { await navigator.clipboard.writeText(rulesText); toast('建图规则已复制'); }
         catch { toast('已显示在下方，手动复制', 'warning'); }
     });
 
@@ -1885,7 +1892,7 @@ function bindPanel() {
         const floors = graph.sourceFloors(history, chat);
         if (isSceneMode) {
             const sceneNpcs = resolveSceneNpcs(chat);
-            const query = buildCleanQuery(history, floors, '', true);
+            const query = buildCleanQuery(history, floors, '', true, currentStoryFilter(s));
             const scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, chat.length, query, {
                 topK: Number(s.topK) || 8,
                 maxPromptChars: Number(s.maxPromptChars) || 3200
@@ -1897,6 +1904,7 @@ function bindPanel() {
             );
             return;
         }
+        const query = buildCleanQuery(history, floors, resolvedNpc, false, currentStoryFilter(s));
         graph.restrictSceneDetails(history, resolvedNpc, {
             originalChat: chat,
             floors,
@@ -1904,7 +1912,6 @@ function bindPanel() {
             isolationMode: s.isolationMode || 'strict',
             steppedWindow: Boolean(s.steppedWindow)
         });
-        const query = recentSceneQuery(history, floors, resolvedNpc);
         const res = await graph.retrieveContextForNpc({
             npcId: resolvedNpc, queryText: query, currentMsgId: chat.length, topK: Number(s.topK) || 8
         });
