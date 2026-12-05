@@ -4,7 +4,8 @@ import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 import {
     floorStamp, summaryBook, planSources, nextBatch, decodeBatch, updateCoverage, extractionRules, filterConvertedArchive,
     extractJsonPayload, sanitizeJsonStringControls, repairUnescapedInnerQuotes, detectRefusalText,
-    encodeUnicodeEscapes, buildEscapedBackfillPrompt
+    encodeUnicodeEscapes, buildEscapedBackfillPrompt, previewBackfillFloor, formatBackfillSkipSummary,
+    compileBackfillStoryFilter
 } from '../backfill.js';
 
 const META = 'ta_big_summary_v1';
@@ -215,4 +216,113 @@ assert.throws(() => decodeBatch(JSON.stringify({
     assert.equal(repairUnescapedInnerQuotes('{"a":"x"y"z"}'), '{"a":"x\\"y\\"z"}');
 }
 
-console.log('[PASS] worldbook-first backfill: provenance, gaps, resume, quote validation, and coverage');
+// v0.8.5: story-only extraction rules, skip diagnostics, floor preview, and boundary handling
+{
+    const storyChat = [
+        { is_user: true, name: '玩家', mes: '我在医院门口等林护士。' },
+        { name: '旁白', mes: '<story>医院三楼走廊的灯管一闪一闪，林护士推开了 307 病房的门。</story><ta_status>{"hp":80}</ta_status>' },
+        { name: '旁白', mes: '<story>码头的雨越下越大，老周把货箱踢进水里。</story><ta_npc_inner>他其实很害怕。</ta_npc_inner>' },
+        { name: '旁白', mes: '车站广播响起：开往北城的列车即将进站。' },
+        { is_user: true, name: '玩家', mes: '压缩占位', extra: { transam_history_window: { compact: '压缩占位', original: '那我先去码头找老周。' } } },
+        { name: '旁白', mes: '<ta_status>{"hp":80}</ta_status>' },
+    ];
+    const storyCtx = { chatId: 'chat-story', getCurrentChatId: () => 'chat-story', chatMetadata: { world_info: '' }, chat: storyChat };
+    const storyFilter = {
+        includeTags: 'story',
+        includeRegex: '车站广播[^\\n]*',
+        excludeTags: 'ta_status, ta_npc_inner',
+    };
+    const compiled = compileBackfillStoryFilter(storyFilter);
+    assert.equal(compiled.valid, true, 'tag and regex rules compile');
+    assert.equal(compiled.configured, true, 'configured rules are detected');
+
+    const diag = {};
+    const storyPlanned = planSources(storyCtx, '', null, false, { storyFilter, diagnostics: diag });
+    const storyText = key => storyPlanned.find(s => s.key.includes(JSON.stringify(['chat', key])))?.text || '';
+
+    assert.equal(storyText(0), '玩家：我在医院门口等林护士。', 'player input is preserved verbatim');
+    assert.match(storyText(1), /医院三楼走廊的灯管一闪一闪/, 'hospital scene extracted from include tag');
+    assert.doesNotMatch(storyText(1), /ta_status|hp/, 'status payload is excluded from hospital scene');
+    assert.match(storyText(2), /码头的雨越下越大/, 'dock scene extracted from include tag');
+    assert.doesNotMatch(storyText(2), /他其实很害怕|ta_npc_inner/, 'npc inner payload is excluded from dock scene');
+    assert.equal(storyText(3), '旁白：车站广播响起：开往北城的列车即将进站。', 'station scene extracted by include regex');
+    assert.equal(storyText(4), '玩家：那我先去码头找老周。', 'player history-window backup text is reused via rowData');
+    assert.equal(storyText(5), '', 'assistant floor without any include match is skipped');
+    assert.equal(diag.skippedFloors.length, 1, 'skipped floor is recorded for diagnostics');
+    assert.equal(diag.skippedFloors[0].index, 5, 'diagnostics record the exact floor index');
+    assert.equal(diag.skippedFloors[0].status, 'include_miss', 'diagnostics record the skip status');
+    assert.equal(diag.includeMissCount, 1, 'include-miss counter is incremented');
+    assert.equal(diag.storyFilterSignature, compiled.signature, 'diagnostics expose the compiled rule signature');
+    assert.equal(storyPlanned.every(s => s.text.trim()), true, 'every planned source still has content');
+
+    assert.equal(diag.summary, formatBackfillSkipSummary(diag), 'diagnostics summary delegates to formatBackfillSkipSummary');
+    assert.match(diag.summary, /1 楼未命中正文包含规则/, 'summary reports the include-miss floor');
+
+    // Excluded-to-empty and default-strip-to-empty diagnostics
+    const excludedDiag = {};
+    planSources({ chatId: 'c1', chat: [{ name: '旁白', mes: '<story>仅正文</story>' }] }, '', null, false, {
+        storyFilter: { includeTags: 'story', excludeRegex: '仅正文' }, diagnostics: excludedDiag,
+    });
+    assert.equal(excludedDiag.excludedEmptyCount, 1, 'exclude-empty floor is counted');
+    assert.match(excludedDiag.summary, /1 楼排除后为空/, 'exclude-empty floor appears in summary');
+
+    const defaultDiag = {};
+    planSources({ chatId: 'c2', chat: [{ name: '旁白', mes: '<ta_status>{"hp":80}</ta_status>' }] }, '', null, false, { diagnostics: defaultDiag });
+    assert.equal(defaultDiag.defaultEmptyCount, 1, 'default strip to empty is counted');
+    assert.match(defaultDiag.summary, /1 楼清理后为空/, 'default-empty floor appears in summary');
+
+    // Preview: player/system pass through, assistant obeys rules, history backups reused
+    const playerPreview = previewBackfillFloor(storyChat[0], storyFilter);
+    assert.equal(playerPreview.raw, storyChat[0].mes, 'preview raw is the original player text');
+    assert.equal(playerPreview.text, storyChat[0].mes, 'preview keeps player text unchanged');
+    assert.equal(playerPreview.status, 'user_preserved', 'preview marks player floors as preserved');
+    assert.match(playerPreview.reason, /玩家输入始终保留/, 'preview explains player preservation');
+
+    const backupPreview = previewBackfillFloor(storyChat[4], storyFilter);
+    assert.equal(backupPreview.raw, '那我先去码头找老周。', 'preview resolves history-window backup via rowData');
+
+    const hospitalPreview = previewBackfillFloor(storyChat[1], storyFilter);
+    assert.equal(hospitalPreview.ok, true, 'preview succeeds for hospital floor');
+    assert.equal(hospitalPreview.text, '医院三楼走廊的灯管一闪一闪，林护士推开了 307 病房的门。', 'preview returns hospital story only');
+    assert.equal(hospitalPreview.status, 'matched', 'preview reports the extraction status');
+    assert.match(hospitalPreview.reason, /提取/, 'preview explains extraction outcome');
+
+    const legacyPreview = previewBackfillFloor({ name: '旁白', mes: '<thinking>草稿</thinking>车站的钟敲了七下。' });
+    assert.equal(legacyPreview.status, 'legacy', 'unconfigured rules keep legacy behavior');
+    assert.equal(legacyPreview.text, '车站的钟敲了七下。', 'legacy preview strips built-in noise tags');
+    assert.match(legacyPreview.reason, /沿用默认正文处理/, 'legacy preview explains the default path');
+
+    // Breakpoint: unclosed include tag still yields the trailing story segment
+    const unclosedPreview = previewBackfillFloor({ name: '旁白', mes: '<story>码头尽头的仓库没有开灯。' }, { includeTags: 'story' });
+    assert.equal(unclosedPreview.text, '码头尽头的仓库没有开灯。', 'unclosed include tag is handled at the tail');
+    assert.equal(unclosedPreview.status, 'matched', 'unclosed include tag still counts as matched');
+
+    // Invalid rules fail closed instead of silently writing unfiltered text
+    const badRegexPreview = previewBackfillFloor(storyChat[1], { includeRegex: '/(/' });
+    assert.equal(badRegexPreview.ok, false, 'invalid regex preview fails');
+    assert.equal(badRegexPreview.text, '', 'invalid regex preview returns no text');
+    assert.equal(badRegexPreview.status, 'invalid_rule', 'invalid regex is labelled');
+    assert.match(badRegexPreview.reason, /正则语法错误/, 'invalid regex reason is actionable');
+
+    const badTagPreview = previewBackfillFloor(storyChat[1], { includeTags: '<bad tag>' });
+    assert.equal(badTagPreview.ok, false, 'invalid tag preview fails');
+    assert.match(badTagPreview.reason, /正文标签格式无效/, 'invalid tag reason is actionable');
+
+    assert.throws(
+        () => planSources(storyCtx, '', null, false, { storyFilter: { includeRegex: '/(/' } }),
+        err => err?.code === 'INVALID_STORY_FILTER' && /正文提取规则无效/.test(err.message),
+        'planSources refuses to plan with invalid rules'
+    );
+    assert.doesNotThrow(
+        () => planSources(storyCtx, '', null, true, { storyFilter: { includeRegex: '/(/' } }),
+        'book-only planning does not depend on story rules'
+    );
+
+    // Unconfigured planning remains byte-identical to the legacy strip path
+    const legacyCtx = { chatId: 'legacy', chat: [{ is_user: true, name: '玩家', mes: '去车站。' }, { name: '旁白', mes: '车站的钟敲了七下。<ta_graph_delta>{}</ta_graph_delta>' }] };
+    const legacyPlanned = planSources(legacyCtx, '', null, false);
+    assert.equal(legacyPlanned.find(s => s.key.includes(JSON.stringify(['chat', 0])))?.text, '玩家：去车站。', 'legacy player input is unchanged');
+    assert.equal(legacyPlanned.find(s => s.key.includes(JSON.stringify(['chat', 1])))?.text, '旁白：车站的钟敲了七下。', 'legacy assistant strip is unchanged');
+}
+
+console.log('[PASS] worldbook-first backfill: provenance, gaps, resume, quote validation, coverage, and story-only rules');
