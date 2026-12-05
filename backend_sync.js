@@ -44,6 +44,7 @@ export function stripEmbeddingsFromSerialized(serialized) {
             ? serialized.messagePresence.map(([msgId, arr]) => [msgId, Array.isArray(arr) ? [...arr] : []])
             : [],
         coveredFloors: Array.isArray(serialized.coveredFloors) ? serialized.coveredFloors.map(([k, v]) => [k, v]) : [],
+        ...(serialized.timeAnchor && typeof serialized.timeAnchor === 'object' ? { timeAnchor: { ...serialized.timeAnchor } } : {}),
         swipeBranches: Array.isArray(serialized.swipeBranches)
             ? serialized.swipeBranches.map(([floor, branches]) => [
                 floor,

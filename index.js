@@ -240,6 +240,20 @@ function exportGraphJson(options = {}) {
 }
 
 /* ---------------------------- 增量建图 ---------------------------- */
+export function looksLikeCardTitleLabel(name) {
+    if (typeof name !== 'string') return false;
+    const s = name.trim();
+    if (!s) return false;
+    return /(?:[·•|｜/／]\s*(?:单人|多人|群像|双人|完整|正式|测试|精简|汉化|中文|英文|终极|重制|重置|典藏)?版|(?:单人版|多人版|群像版|完整版|正式版|测试版|总卡|世界卡|群像卡|剧情卡|合集|模组|剧本包|角色包)\s*$|\b(?:pack|edition|bundle|collection|scenario|world\s*card)\b)/i.test(s);
+}
+
+function activeCardTitleForFilter(ctx = getContext()) {
+    const s = getSettings();
+    if (s.speakerMode !== 'follow' || ctx?.groupId) return '';
+    const candidate = typeof ctx?.name2 === 'string' ? ctx.name2.trim() : '';
+    return looksLikeCardTitleLabel(candidate) ? candidate : '';
+}
+
 export async function parseAndApplyGraphMarkup(messageText, messageId, targetGraph = graph, options = {}) {
     if (!messageText || typeof messageText !== 'string') return false;
     let updated = false;
@@ -257,12 +271,23 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
     if (lastDeltaMatch) {
         try {
             const payload = extractLastJsonPayload(lastDeltaMatch[1]);
+            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+                throw new Error('delta payload is not a JSON object');
+            }
             const eventId = payload.eventId || `evt_msg_${messageId}`;
+            const rawChat = Array.isArray(options.rawChat) ? options.rawChat : null;
+            const anchor = targetGraph.ensureBaselineTimeAnchor(rawChat || []);
+            let eventStoryTime = targetGraph.normalizeStoryTime(payload.storyTime || payload.timestamp || payload.time);
+            if (!eventStoryTime) {
+                eventStoryTime = anchor?.currentLabel || anchor?.baseLabel || '';
+            }
             const rawFacts = Array.isArray(payload.facts) ? payload.facts : [];
             let seq = 0;
             const normalizedFacts = rawFacts.map(f => {
                 if (!f || typeof f !== 'object') return f;
-                const rawId = typeof f.id === 'string' ? f.id.trim() : '';
+                const rawId = typeof f.id === 'string'
+                    ? f.id.trim()
+                    : (typeof f.id === 'number' && Number.isFinite(f.id) ? String(f.id) : '');
                 seq++;
                 const hasUniquePrefix = /^(?:fact_turn_|turn_|eg-backfill:)/.test(rawId);
                 let finalId = rawId;
@@ -274,9 +299,11 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                     }
                 }
                 if (rawId) idMap.set(rawId, finalId);
+                const factStoryTime = targetGraph.normalizeStoryTime(f.storyTime || f.timestamp || f.time) || eventStoryTime;
                 return {
                     ...f,
                     id: finalId,
+                    ...(factStoryTime ? { timestamp: factStoryTime } : {}),
                     supersedesFactId: f.supersedesFactId
                         ? (idMap.get(f.supersedesFactId) ?? f.supersedesFactId)
                         : f.supersedesFactId
@@ -284,32 +311,60 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
             });
 
             const rawGrants = Array.isArray(payload.grants) ? payload.grants : [];
-            const normalizedGrants = rawGrants.map(g => ({
-                ...g,
-                factId: idMap.get(g.factId) ?? g.factId,
-                ...(Array.isArray(g.basisFactIds) && {
-                    basisFactIds: g.basisFactIds.map(bid => idMap.get(bid) ?? bid)
-                }),
-                learnedAtMsg: messageId
-            }));
+            const normalizedGrants = rawGrants
+                .filter(g => g && typeof g === 'object')
+                .map(g => {
+                    const rawGrantFactId = typeof g.factId === 'string'
+                        ? g.factId.trim()
+                        : (typeof g.factId === 'number' && Number.isFinite(g.factId) ? String(g.factId) : g.factId);
+                    return {
+                        ...g,
+                        factId: idMap.get(rawGrantFactId) ?? rawGrantFactId,
+                        ...(Array.isArray(g.basisFactIds) && {
+                            basisFactIds: g.basisFactIds.map(bid => idMap.get(bid) ?? bid)
+                        }),
+                        learnedAtMsg: messageId
+                    };
+                });
 
-            const rawChat = Array.isArray(options.rawChat) ? options.rawChat : null;
             const coveredPairFloors = rawChat ? findRealtimeCoveredFloors(rawChat, messageId) : [];
+
+            const filterCardTitle = typeof options.cardTitle === 'string' && looksLikeCardTitleLabel(options.cardTitle)
+                ? options.cardTitle.trim()
+                : '';
+            const isFilteredCardTitle = (name) => Boolean(filterCardTitle && typeof name === 'string' && name.trim().toLowerCase() === filterCardTitle.toLowerCase());
+            const rawParticipants = Array.isArray(payload.present || payload.participants)
+                ? (payload.present || payload.participants)
+                : [];
+            const rawUserPresent = Array.isArray(payload.userPresent || payload.userMsgPresent)
+                ? (payload.userPresent || payload.userMsgPresent)
+                : null;
+            const hasRealOtherNpc = rawParticipants.some(p => typeof p === 'string' && p.trim() && !isFilteredCardTitle(p))
+                || normalizedGrants.some(g => typeof g?.npcId === 'string' && g.npcId.trim() && !isFilteredCardTitle(g.npcId));
+            const cleanedParticipants = (filterCardTitle && hasRealOtherNpc)
+                ? rawParticipants.filter(p => !isFilteredCardTitle(p))
+                : rawParticipants;
+            const cleanedUserPresent = (rawUserPresent && filterCardTitle && hasRealOtherNpc)
+                ? rawUserPresent.filter(p => !isFilteredCardTitle(p))
+                : rawUserPresent;
+            const cleanedGrants = (filterCardTitle && hasRealOtherNpc)
+                ? normalizedGrants.filter(g => !isFilteredCardTitle(g?.npcId))
+                : normalizedGrants;
 
             const refused = await targetGraph.ingestEvent({
                 event: {
                     id: eventId,
                     messageId,
-                    timestamp: payload.timestamp || `第${messageId}楼`,
+                    timestamp: eventStoryTime || `第${messageId}楼`,
                     location: payload.location || '',
-                    participants: payload.present || payload.participants || [],
+                    participants: cleanedParticipants,
                     summary: payload.summary || '',
                     floorStamp: options.stamp ?? null,
-                    userMsgPresent: payload.userPresent || payload.userMsgPresent || null,
+                    userMsgPresent: cleanedUserPresent,
                     ...(coveredPairFloors.length ? { coveredPairFloors } : {})
                 },
                 facts: normalizedFacts,
-                epistemicGrants: normalizedGrants
+                epistemicGrants: cleanedGrants
             });
             if (rawChat) {
                 for (const idx of coveredPairFloors) {
@@ -428,9 +483,16 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     await waitForWriteQueue(2500);
     if (myEpoch !== generationEpoch) return;
 
+    const initialChatId = getContext()?.chatId;
+    if (!initialChatId) return;
+    if (activeGraphChatId !== initialChatId) {
+        const synced = await ensureChatGraphSynced(initialChatId);
+        if (!synced || myEpoch !== generationEpoch) return;
+    }
+
     const context = getContext();
     const startChatId = context?.chatId;
-    if (!startChatId || activeGraphChatId !== startChatId) return;
+    if (!startChatId || startChatId !== initialChatId || activeGraphChatId !== startChatId) return;
 
     const rawChat = Array.isArray(context.chat) ? context.chat : [];
     const precomputedFloors = graph.sourceFloors(chat, rawChat);
@@ -514,12 +576,32 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
                 }
             }
         }
-        setExtensionPrompt(PERSPECTIVE_TAG, graph.perspectiveFor(resolvedNpc), extension_prompt_types.IN_CHAT, 1);
+        const shouldInjectPerspective = s.speakerMode === 'manual' || Boolean(context.groupId) || graph.npcs.has(resolvedNpc);
+        if (shouldInjectPerspective) {
+            setExtensionPrompt(PERSPECTIVE_TAG, graph.perspectiveFor(resolvedNpc), extension_prompt_types.IN_CHAT, 1);
+        }
     }
 
     if (type !== 'continue') {
-        const turnTag = isSceneMode ? 'scene' : Array.from(activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
-        setExtensionPrompt(BUILD_PROMPT_TAG, `${GRAPH_RULES_TEXT}\n\nAdditional constraints:\n- Prefix every fact ID with this assistant turn's stable identifier: turn_${targetFloor}_${turnTag}; add a per-turn sequence number. Reuse the same stable NPC name already present in this graph; do not create alternate names for the same person.\n- Grant each fact only to named characters who directly experienced it or learned it through an explicit in-story source. A card or world name is not itself evidence that everyone knows its contents.\n- Keep fact visibility scoped to each NPC's actual knowledge; do not grant world-level facts to all characters by default.`, extension_prompt_types.IN_CHAT, 1);
+        const useSceneTurnTag = isSceneMode || !graph.npcs.has(resolvedNpc) || looksLikeCardTitleLabel(activeNpc);
+        const turnTag = useSceneTurnTag ? 'scene' : Array.from(activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
+        const anchor = graph.ensureBaselineTimeAnchor(rawChat);
+        const timelineConstraint = `[当前剧情时间基准] 起始锚点：${anchor.baseLabel} | 最新已知时间：${anchor.currentLabel}（第${anchor.currentFloor}楼）。请延续该时间线在 storyTime 中写出本回合事件发生的具体时间。`;
+        const extraConstraints = [
+            `- Prefix every fact ID with this assistant turn's stable identifier: turn_${targetFloor}_${turnTag}; add a per-turn sequence number. Use actual in-story character names as npcId/present (never a card pack/title label). Reuse the same stable NPC name already present in this graph; do not create alternate names for the same person.`
+        ];
+        if (activeNpc && !context.groupId && s.speakerMode === 'follow' && looksLikeCardTitleLabel(activeNpc)) {
+            extraConstraints.push(`- Note: "${activeNpc}" is a card/edition title, NOT a character name. NEVER output "${activeNpc}" in "present", "userPresent", or "grants[].npcId"; always use each character's actual in-story name.`);
+        }
+        if (graph.npcs.size > 0) {
+            const knownNames = [...graph.npcs.keys()].slice(0, 20).join(', ');
+            extraConstraints.push(`- Known NPCs already in this graph: ${knownNames}. Reuse these exact names for returning characters instead of inventing aliases or using card titles.`);
+        }
+        extraConstraints.push(
+            `- Grant each fact only to named characters who directly experienced it or learned it through an explicit in-story source. A card or world name is not itself evidence that everyone knows its contents.`,
+            `- Keep fact visibility scoped to each NPC's actual knowledge; do not grant world-level facts to all characters by default.`
+        );
+        setExtensionPrompt(BUILD_PROMPT_TAG, `${GRAPH_RULES_TEXT}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}`, extension_prompt_types.IN_CHAT, 1);
     }
 
     if (isSceneMode) {
@@ -572,8 +654,13 @@ async function filterOutgoingArchive(data) {
 
 async function startBackfill(mode = 'gap') {
     if (backfillJob) return;
+    const initialChatId = getContext()?.chatId;
+    if (initialChatId && activeGraphChatId !== initialChatId) {
+        await ensureChatGraphSynced(initialChatId);
+    }
     const ctx = getContext(), chatId = ctx?.chatId;
     if (!ctx || !chatId || chatId !== activeGraphChatId || !Array.isArray(ctx.chat)) {
+        setMemoryProgress('回填暂停：当前环境不支持回填或尚未载入聊天');
         toast('当前环境不支持回填或尚未载入聊天', 'warning'); return;
     }
     const bookName = summaryBook(ctx);
@@ -606,13 +693,18 @@ async function startBackfill(mode = 'gap') {
     let stagnantHeadCount = 0;
     const skippedKeys = new Set();
     let skippedRefusedCount = 0;
-    const decodeWithKnown = (rawOut, targetBatch) => decodeBatch(rawOut, targetBatch, {
-        hasKnownFact: (npc, id) => {
-            const resolvedNpc = graph.resolveNpcId(npc);
-            const fact = graph.resolveFactRef(id);
-            return Boolean(fact && graph.knowledgeEdges.get(resolvedNpc)?.has(fact.id));
-        }
-    });
+    const timeAnchor = graph.ensureBaselineTimeAnchor(getContext()?.chat || []);
+    const decodeWithKnown = (rawOut, targetBatch) => {
+        const liveAnchor = graph.timeAnchor || timeAnchor;
+        return decodeBatch(rawOut, targetBatch, {
+            fallbackStoryTime: liveAnchor?.currentLabel || liveAnchor?.baseLabel || '',
+            hasKnownFact: (npc, id) => {
+                const resolvedNpc = graph.resolveNpcId(npc);
+                const fact = graph.resolveFactRef(id);
+                return Boolean(fact && graph.knowledgeEdges.get(resolvedNpc)?.has(fact.id));
+            }
+        });
+    };
     const runSingleAttempt = async (targetBatch, { escaped = false } = {}) => {
         const apiCfg = getSettings().summaryApi || { mode: 'tavern' };
         const transAmActive = detectTransAmKernel() && (apiCfg.mode === 'tavern' || apiCfg.mode === 'profile');
@@ -624,9 +716,12 @@ async function startBackfill(mode = 'gap') {
         const attemptSysPrompt = escaped
             ? `${baseSys}\n\nRETRY NOTE: Previous attempt was refused or malformed. Use strictly neutral, concise, non-graphic archival summaries in "content" and shortest clean anchor substrings in "quote". Output ONLY valid JSON.`
             : baseSys;
-        const prompt = useInternalEscape
+        const rawPrompt = useInternalEscape
             ? buildEscapedBackfillPrompt(targetBatch)
             : targetBatch.map((s, i) => 'SOURCE ' + i + '\n' + s.text).join('\n\n');
+        const liveAnchor = graph.timeAnchor || timeAnchor;
+        const anchorHeader = `TIMELINE ANCHOR: baseline="${liveAnchor.baseLabel}", latest="${liveAnchor.currentLabel}"`;
+        const prompt = `${anchorHeader}\n\n${rawPrompt}`;
         const raw = await generateSummary(apiCfg, {
             systemPrompt: attemptSysPrompt,
             prompt,
@@ -777,6 +872,7 @@ async function startBackfill(mode = 'gap') {
     } finally {
         if (backfillJob === job) backfillJob = null;
         refreshMemoryPanel();
+        syncHaroFab();
     }
 }
 
@@ -832,6 +928,7 @@ async function reindexVectors() {
     } finally {
         if (backfillJob === job) backfillJob = null;
         refreshMemoryPanel();
+        syncHaroFab();
     }
 }
 
@@ -950,10 +1047,11 @@ function scheduleLegacyProbeIfNeeded(chatId) {
     })();
 }
 
-async function syncCurrentChatGraph() {
+let syncInFlight = null;
+
+async function syncCurrentChatGraphImpl(chatId) {
     const context = getContext();
-    const chatId = context?.chatId;
-    if (!chatId) { updateStatus('未打开聊天'); return; }
+    if (!context || context.chatId !== chatId) return false;
 
     let metaRes = null;
     let legacyData = null;
@@ -962,16 +1060,19 @@ async function syncCurrentChatGraph() {
         const uid = context.chatMetadata.epistemic_graph_uid || null;
         const mainChatId = context.chatMetadata.main_chat || null;
         metaRes = await storage.loadGraphByMeta(chatId, { uid, mainChatId });
-        if (getContext()?.chatId !== chatId) return;
+        if (getContext()?.chatId !== chatId) return false;
     } else {
         legacyData = await storage.loadGraph(chatId);
-        if (getContext()?.chatId !== chatId) return;
+        if (getContext()?.chatId !== chatId) return false;
     }
 
-    const backendEnvelope = context.chatMetadata?.[BACKEND_BACKUP_KEY] || null;
+    const liveContext = getContext();
+    if (!liveContext || liveContext.chatId !== chatId) return false;
+
+    const backendEnvelope = liveContext.chatMetadata?.[BACKEND_BACKUP_KEY] || null;
     const localRecord = metaRes || (legacyData ? { graph: legacyData } : null);
     const isBackendBranch = Boolean(
-        context.chatMetadata?.main_chat &&
+        liveContext.chatMetadata?.main_chat &&
         backendEnvelope?.schema === 1 &&
         !metaRes &&
         (!backendEnvelope.ownerChatId || backendEnvelope.ownerChatId !== chatId)
@@ -980,17 +1081,20 @@ async function syncCurrentChatGraph() {
     if (metaRes?.needsBranchClone || isBackendBranch) {
         const resolvedBranch = resolveBestGraphSnapshot(metaRes, backendEnvelope);
         graph.deserialize(resolvedBranch.data || metaRes?.graph);
-        graph.truncateFromFloor(context.chat?.length || 0);
+        graph.truncateFromFloor(liveContext.chat?.length || 0);
+        if (Array.isArray(liveContext.chat) && liveContext.chat.length > 0) {
+            graph.ensureBaselineTimeAnchor(liveContext.chat);
+        }
         const newUid = generateGraphUid();
-        context.chatMetadata.epistemic_graph_uid = newUid;
+        liveContext.chatMetadata.epistemic_graph_uid = newUid;
         activeGraphRevision = Math.max(resolvedBranch.revision || 0, 0) + 1;
         activeGraphUpdatedAt = Date.now();
         await persistCurrentGraph(chatId, { syncBackend: true, preserveMeta: true });
         activeGraphChatId = chatId;
-        initFloorSwipeMap(context.chat);
+        initFloorSwipeMap(liveContext.chat);
         updateStatus();
         scheduleLegacyProbeIfNeeded(chatId);
-        return;
+        return true;
     }
 
     const resolved = resolveBestGraphSnapshot(localRecord, backendEnvelope);
@@ -998,8 +1102,11 @@ async function syncCurrentChatGraph() {
         graph.deserialize(resolved.data);
         activeGraphRevision = resolved.revision || 0;
         activeGraphUpdatedAt = resolved.updatedAt || 0;
-        if (context.chatMetadata && !context.chatMetadata.epistemic_graph_uid && metaRes?.uid) {
-            context.chatMetadata.epistemic_graph_uid = metaRes.uid;
+        if (liveContext.chatMetadata && !liveContext.chatMetadata.epistemic_graph_uid && metaRes?.uid) {
+            liveContext.chatMetadata.epistemic_graph_uid = metaRes.uid;
+        }
+        if (Array.isArray(liveContext.chat) && liveContext.chat.length > 0) {
+            graph.ensureBaselineTimeAnchor(liveContext.chat);
         }
         log('载入图谱', chatId, 'source=', resolved.source, 'rev=', activeGraphRevision, 'Facts=', graph.facts.size);
 
@@ -1024,15 +1131,57 @@ async function syncCurrentChatGraph() {
         backendSyncStatus = 'idle';
         backendSyncBytes = 0;
         backendSyncError = '';
+        if (Array.isArray(liveContext.chat) && liveContext.chat.length > 0) {
+            graph.ensureBaselineTimeAnchor(liveContext.chat);
+        }
         if (getSettings().autoSeed) {
             await seedMvpWarehouseScenario(graph);
             await persistCurrentGraph(chatId);
         }
     }
     activeGraphChatId = chatId;
-    initFloorSwipeMap(context.chat);
+    initFloorSwipeMap(liveContext.chat);
     updateStatus();
     scheduleLegacyProbeIfNeeded(chatId);
+    return true;
+}
+
+async function syncCurrentChatGraph() {
+    const context = getContext();
+    const chatId = context?.chatId;
+    if (!chatId) { updateStatus('未打开聊天'); return false; }
+
+    if (syncInFlight && syncInFlight.chatId === chatId) {
+        return syncInFlight.promise;
+    }
+
+    const prev = syncInFlight?.promise;
+    const task = (async () => {
+        if (prev) {
+            try { await prev; } catch { /* ignore */ }
+            if (getContext()?.chatId !== chatId) return false;
+        }
+        return await syncCurrentChatGraphImpl(chatId);
+    })();
+
+    const entry = { chatId, promise: task };
+    syncInFlight = entry;
+    try {
+        return await task;
+    } finally {
+        if (syncInFlight === entry) syncInFlight = null;
+    }
+}
+
+async function ensureChatGraphSynced(expectedChatId = currentChatId()) {
+    if (!expectedChatId) return false;
+    if (activeGraphChatId === expectedChatId && currentChatId() === expectedChatId) return true;
+    await writeQueue;
+    if (currentChatId() !== expectedChatId) return false;
+    if (activeGraphChatId !== expectedChatId) {
+        await syncCurrentChatGraph();
+    }
+    return currentChatId() === expectedChatId && activeGraphChatId === expectedChatId;
 }
 
 /* ---------------------------- 建图规则 ---------------------------- */
@@ -1043,8 +1192,9 @@ Write fact content, entities, and keywords in the story's primary language.
 <ta_graph_delta>
 {"present":["<characters physically present in this scene>"],
  "userPresent":["<characters who directly heard the user's preceding message, optional>"],
+ "storyTime":"<concrete story time (e.g. 第1天·夜晚 / 2026年5月3日 21:30)>",
  "location":"<place>",
- "facts":[{"id":"fact_<n>","content":"<one concrete sentence of what objectively happened>",
+ "facts":[{"id":"fact_<n>","storyTime":"<optional per-fact story time if flashback/time-skip>","content":"<one concrete sentence of what objectively happened>",
            "entities":["<character|object|place>"],"keywords":["<retrieval keywords>"],
            "isSecret":<true|false>,"anchor":"<3-6 char exact phrase from prose, optional for sensitive facts>",
            "supersedesFactId":"<id or shortId (e.g. f1) of the fact this new one replaces, or null>"}],
@@ -1053,7 +1203,7 @@ Write fact content, entities, and keywords in the story's primary language.
 </ta_graph_delta>
 
 Rules:
-1. facts = only events that actually happened this turn. Never invent them.
+1. facts = only events that actually happened this turn. Never invent them. Always fill concrete "storyTime" with an explicit day count or date (e.g. "第1天·雨夜" -> "第2天·清晨" or "2026年5月3日·夜", never just "晚上" or "第X楼"); if the opening turn did not specify a date or time of day, establish a clear baseline anchor on turn 1 (e.g. 第1天·开场 or 第1天·雨夜) and advance it chronologically without going backwards (unless an explicit flashback).
 2. grants = only characters who could actually know that fact. An absent character gets no grant.
 3. Partial disclosure: if A tells B only part of the truth, grant B the fact with "distortedContent" set to exactly what B heard.
 4. A fact that replaces an earlier state (item moved, person killed, promise broken) must set supersedesFactId (you may reference existing facts by shortId like "f1").
@@ -1167,7 +1317,8 @@ function buildInspectorState() {
         backendSyncStatus,
         backendSyncBytes,
         backendSyncError,
-        probeStatus: lastProbeStatus
+        probeStatus: lastProbeStatus,
+        timeAnchor: graph.timeAnchor ? { ...graph.timeAnchor } : null
     };
 }
 
@@ -1175,6 +1326,9 @@ const wandActions = {
     getState() {
         const ctx = getContext();
         const s = getSettings();
+        if (ctx?.chatId && activeGraphChatId !== ctx.chatId && !syncInFlight) {
+            void ensureChatGraphSynced(ctx.chatId);
+        }
         const hasChat = !!ctx?.chatId && ctx.chatId === activeGraphChatId;
         const manager = ctx?.ConnectionManagerRequestService;
         const profiles = manager && ctx.extensionSettings?.connectionManager?.profiles &&
@@ -1246,6 +1400,8 @@ const wandActions = {
                 factId: fact.id,
                 shortId: fact.shortId || fact.id,
                 messageId: fact.messageId,
+                orderIndex: Number.isInteger(fact.orderIndex) ? fact.orderIndex : 0,
+                storyTime: graph.normalizeStoryTime(fact.timestamp),
                 content: fact.content,
                 distortedContent: edge.distortedContent || null,
                 isSecret: Boolean(fact.isSecret),
@@ -1255,7 +1411,7 @@ const wandActions = {
                 conflictRumor: edge.conflictRumor || null
             });
         }
-        items.sort((a, b) => (b.messageId - a.messageId) || (b.learnedAtMsg - a.learnedAtMsg));
+        items.sort((a, b) => (b.messageId - a.messageId) || ((b.orderIndex ?? 0) - (a.orderIndex ?? 0)) || (b.learnedAtMsg - a.learnedAtMsg));
         let unauthorizedSecretCount = 0;
         for (const fact of graph.facts.values()) {
             if (!fact.isSecret) continue;
@@ -1813,8 +1969,6 @@ jQuery(async () => {
     try {
         console.log(MODULE, 'jQuery ready，开始初始化');
         try { ensureDisplayHideRegex(getContext()); } catch (err) { log('自动注册显示正则失败:', err); }
-        await syncCurrentChatGraph();
-        tryMount();
 
         if (event_types.CHAT_COMPLETION_SETTINGS_READY) {
             eventSource.on(event_types.CHAT_COMPLETION_SETTINGS_READY, filterOutgoingArchive);
@@ -1846,14 +2000,20 @@ jQuery(async () => {
 
         if (event_types.MESSAGE_RECEIVED) {
             eventSource.on(event_types.MESSAGE_RECEIVED, async (messageIndex) => {
+                const initCtx = getContext();
+                const chatId = initCtx?.chatId;
+                if (!chatId) return;
+                if (activeGraphChatId !== chatId) {
+                    const synced = await ensureChatGraphSynced(chatId);
+                    if (!synced) return;
+                }
                 const ctx = getContext();
                 const msg = ctx?.chat?.[messageIndex];
-                const chatId = ctx?.chatId;
                 const messageText = msg?.extra?.transam_history_window?.original || msg?.mes;
-                if (!messageText || !chatId || activeGraphChatId !== chatId) return;
+                if (!messageText || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
                 initFloorSwipeMap(ctx.chat);
                 await enqueueGraphWrite(chatId, async () => {
-                    const changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat });
+                    const changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
                     if (changed) {
                         await persistCurrentGraph(chatId);
                         await syncGhostHiddenFloors(getContext());
@@ -1865,10 +2025,16 @@ jQuery(async () => {
 
         if (event_types.MESSAGE_SWIPED) {
             eventSource.on(event_types.MESSAGE_SWIPED, async (messageIndex) => {
+                const initCtx = getContext();
+                const chatId = initCtx?.chatId;
+                if (!chatId) return;
+                if (activeGraphChatId !== chatId) {
+                    const synced = await ensureChatGraphSynced(chatId);
+                    if (!synced) return;
+                }
                 const ctx = getContext();
-                const chatId = ctx?.chatId;
                 const msg = ctx?.chat?.[messageIndex];
-                if (!chatId || activeGraphChatId !== chatId || !msg) return;
+                if (!msg || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
                 const prevSwipeId = floorSwipeMap.get(messageIndex) ?? 0;
                 const nextSwipeId = msg?.swipe_id ?? 0;
                 initFloorSwipeMap(ctx.chat);
@@ -1883,7 +2049,7 @@ jQuery(async () => {
                     if (!restored) {
                         const rawText = msg.swipe_info?.[nextSwipeId]?.transam_history_window?.original || msg.extra?.transam_history_window?.original || msg.mes;
                         if (rawText) {
-                            await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat });
+                            await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
                         }
                     }
                     await restoreUncoveredGhostFloors(ctx, [...affectedFloors]);
@@ -1895,10 +2061,16 @@ jQuery(async () => {
 
         if (event_types.MESSAGE_EDITED) {
             eventSource.on(event_types.MESSAGE_EDITED, async (messageIndex) => {
+                const initCtx = getContext();
+                const chatId = initCtx?.chatId;
+                if (!chatId) return;
+                if (activeGraphChatId !== chatId) {
+                    const synced = await ensureChatGraphSynced(chatId);
+                    if (!synced) return;
+                }
                 const ctx = getContext();
-                const chatId = ctx?.chatId;
                 const msg = ctx?.chat?.[messageIndex];
-                if (!chatId || activeGraphChatId !== chatId || !msg) return;
+                if (!msg || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
                 initFloorSwipeMap(ctx.chat);
                 await enqueueGraphWrite(chatId, async () => {
                     const affectedFloors = new Set([messageIndex]);
@@ -1910,7 +2082,7 @@ jQuery(async () => {
                     graph.rollbackFloor(messageIndex);
                     const rawText = msg.extra?.transam_history_window?.original || msg.mes;
                     if (rawText) {
-                        await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat });
+                        await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
                     }
                     await restoreUncoveredGhostFloors(ctx, [...affectedFloors]);
                     await persistCurrentGraph(chatId);
@@ -1921,9 +2093,15 @@ jQuery(async () => {
 
         if (event_types.MESSAGE_DELETED) {
             eventSource.on(event_types.MESSAGE_DELETED, async (arg) => {
+                const initCtx = getContext();
+                const chatId = initCtx?.chatId;
+                if (!chatId) return;
+                if (activeGraphChatId !== chatId) {
+                    const synced = await ensureChatGraphSynced(chatId);
+                    if (!synced) return;
+                }
                 const ctx = getContext();
-                const chatId = ctx?.chatId;
-                if (!chatId || activeGraphChatId !== chatId || !Array.isArray(ctx.chat)) return;
+                if (!ctx || ctx.chatId !== chatId || activeGraphChatId !== chatId || !Array.isArray(ctx.chat)) return;
                 const prevStamps = lastChatFloorStamps.slice();
                 const newStamps = ctx.chat.map(m => (m ? floorStamp(m) : ''));
                 const prevLen = prevStamps.length;
@@ -1960,6 +2138,9 @@ jQuery(async () => {
                 if (targetId) await storage.deleteGraph(targetId);
             });
         }
+
+        await syncCurrentChatGraph();
+        tryMount();
 
         console.log(MODULE, '初始化完成');
     } catch (err) {

@@ -392,6 +392,7 @@ function panelHtml(state = {}) {
     const npcCount = Array.isArray(inspector.npcs) ? inspector.npcs.length : 0;
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
+    const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
     return `<div id="${ROOT_ID}" class="eg-memory-panel">
       <header class="egm-header">
@@ -405,7 +406,7 @@ function panelHtml(state = {}) {
             <div class="egm-subtitle">
               <span data-state="chat" title="${escapeHtml(chatLabel)}">${escapeHtml(chatLabel)}</span>
               <span class="egm-dot" aria-hidden="true">·</span>
-              <span class="egm-count-pill" data-state="counts">${npcCount} 位角色 · ${factCount} 条记忆 · 已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼</span>
+              <span class="egm-count-pill" data-state="counts">${npcCount} 位角色 · ${factCount} 条记忆 · 已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼${timelineLabel}</span>
             </div>
           </div>
         </div>
@@ -495,12 +496,42 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         return;
     }
 
+    const inspectedCache = new Map();
+    const getInspectedNpc = (id) => {
+        if (!inspectedCache.has(id)) {
+            inspectedCache.set(id, actions?.inspectNpc?.(id));
+        }
+        return inspectedCache.get(id);
+    };
+
     if (!selectedNpcId || !npcs.some(n => n.id === selectedNpcId)) {
-        const active = inspector.activeSpeaker;
-        selectedNpcId = (active && npcs.some(n => n.id === active)) ? active : npcs[0].id;
+        const active = String(inspector.activeSpeaker || '').trim();
+        const activeLower = active.toLowerCase();
+        const matchedActive = active ? npcs.find(n =>
+            n.id === active ||
+            n.name === active ||
+            (Array.isArray(n.aliases) && n.aliases.includes(active)) ||
+            n.id.toLowerCase() === activeLower ||
+            String(n.name || '').toLowerCase() === activeLower ||
+            (Array.isArray(n.aliases) && n.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === activeLower))
+        ) : null;
+        if (matchedActive) {
+            selectedNpcId = matchedActive.id;
+        } else {
+            let bestId = npcs[0].id;
+            let bestCount = -1;
+            for (const n of npcs) {
+                const count = Array.isArray(getInspectedNpc(n.id)?.items) ? getInspectedNpc(n.id).items.length : 0;
+                if (count > bestCount) {
+                    bestCount = count;
+                    bestId = n.id;
+                }
+            }
+            selectedNpcId = bestId;
+        }
     }
 
-    const inspected = actions?.inspectNpc?.(selectedNpcId);
+    const inspected = getInspectedNpc(selectedNpcId);
 
     if (!listOnly) {
         npcSelect.innerHTML = npcs
@@ -509,7 +540,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
 
         if (pillsNode) {
             pillsNode.innerHTML = npcs.map(n => {
-                const inspectedNpc = n.id === selectedNpcId ? inspected : actions?.inspectNpc?.(n.id);
+                const inspectedNpc = getInspectedNpc(n.id);
                 const count = Array.isArray(inspectedNpc?.items) ? inspectedNpc.items.length : 0;
                 const isActive = n.id === selectedNpcId;
                 return `<button type="button" class="egm-npc-pill ${isActive ? 'is-active' : ''}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}">${escapeHtml(n.name || n.id)} <span class="egm-pill-count">${count}</span></button>`;
@@ -569,7 +600,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             ${isDistorted ? `<div class="egm-rumor-box"><span class="egm-badge egm-badge-distorted">失真传闻</span> 该角色记住的是局部或失真版本</div>` : ''}
             ${conflict ? `<div class="egm-rumor-box egm-conflict-rumor"><span class="egm-badge egm-badge-conflict">冲突传言存疑</span> 来自 ${escapeHtml(conflict.sourceNpc || '他人')}：${escapeHtml(conflict.distortedContent || '')}</div>` : ''}
             <div class="egm-memory-meta">
-              <span>第 ${floorNum} 楼 · ${escapeHtml(srcLabel)} · ${escapeHtml(shortId)}</span>
+              <span>第 ${floorNum} 楼${item.storyTime ? ` · ${escapeHtml(item.storyTime)}` : ''} · ${escapeHtml(srcLabel)} · ${escapeHtml(shortId)}</span>
               ${item.isSecret ? '<span class="egm-badge egm-badge-secret" title="秘密事实">🔒 秘密</span>' : ''}
             </div>
           </div>
@@ -947,7 +978,8 @@ export function refreshMemoryPanel() {
         chatNode.title = chatLabel;
     }
     const countsNode = panel.querySelector('[data-state="counts"]');
-    if (countsNode) countsNode.textContent = `${npcCount} 位角色 · ${factCount} 条记忆 · 已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼`;
+    const timelineSuffix = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${inspector.timeAnchor.currentLabel}` : '';
+    if (countsNode) countsNode.textContent = `${npcCount} 位角色 · ${factCount} 条记忆 · 已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼${timelineSuffix}`;
     const coverageNode = panel.querySelector('[data-state="coverageCounts"]');
     if (coverageNode) coverageNode.textContent = `已覆盖 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼`;
     const backendSyncNode = panel.querySelector('[data-state="backendSync"]');

@@ -285,4 +285,88 @@ assert.equal(savedCfg.topK, 9, 'saveConfig return value must reflect updated top
 assert.equal(savedCfg.recentWindowSize, 20, 'saveConfig return value must reflect updated recentWindowSize');
 assert.equal(saveSettingsCalls, callsBeforeSaveConfig + 1, 'saveConfig must invoke saveSettings immediately');
 
+// 6. parseAndApplyGraphMarkup 容错解析（未转义换行、尾逗号、//注释、未转义引号、代码块包裹）+ timeAnchor 必建 + coveredFloors
+{
+    graphInstance.deserialize({});
+    assert.equal(graphInstance.timeAnchor, null);
+    const chatForParse = [
+        { is_user: false, name: '旁白', mes: '雾港傍晚起雾。' },
+        { is_user: true, name: 'User', mes: '我把黄铜钥匙 K-19 放在桌角。' },
+        { is_user: false, name: '沈星', mes: '沈星收下了钥匙。' }
+    ];
+    const noisyDelta = `正文结束。
+<ta_graph_delta>
+\`\`\`json
+{
+  // 注释行
+  "present": ["沈星", "User"],
+  "storyTime": "第1天·傍晚",
+  "location": "客厅",
+  "facts": [
+    {
+      "id": "fact_1",
+      "content": "User 把编号 "K-19" 的黄铜钥匙放在桌角，
+沈星收好了它。",
+      "entities": ["沈星", "K-19", "黄铜钥匙"],
+      "keywords": ["K-19", "钥匙",],
+    },
+  ],
+  "grants": [
+    { "npcId": "沈星", "factId": "fact_1", "sourceType": "ACTOR", },
+  ],
+}
+\`\`\`
+</ta_graph_delta>`;
+    chatForParse[2].mes = noisyDelta;
+    const ok = await parseAndApplyGraphMarkup(noisyDelta, 2, graphInstance, {
+        stamp: backfill.floorStamp(chatForParse[2]),
+        rawChat: chatForParse
+    });
+    assert.equal(ok, true, 'tolerant parseAndApplyGraphMarkup must succeed on fenced/commented/multiline/quoted/trailing-comma delta');
+    assert.ok(graphInstance.timeAnchor, 'parseAndApplyGraphMarkup must initialize timeAnchor even when storyTime is provided');
+    assert.equal(graphInstance.timeAnchor.currentLabel, '第1天·傍晚');
+    assert.equal(graphInstance.facts.size, 1);
+    assert.ok(graphInstance.coveredFloors.has(2), 'coveredFloors must include floor 2');
+    assert.ok(graphInstance.coveredFloors.has(1), 'coveredFloors must include paired user floor 1');
+}
+
+// 7. activeGraphChatId 滞后时 epistemicGraphInterceptor 与 MESSAGE_RECEIVED 自动 syncCurrentChatGraph，不丢第1轮规则与入库落盘
+{
+    let saveMetaCalls = 0;
+    context.chatId = 'brand-new-unsynced-chat';
+    context.chatMetadata = {};
+    context.saveMetadata = async () => { saveMetaCalls++; };
+    context.name2 = '沈星';
+    context.chat = [
+        { mes_id: 0, is_user: false, name: '沈星', mes: '2026年5月3日 傍晚，客厅亮起暖灯。' },
+        { mes_id: 1, is_user: true, name: 'User', mes: '我把钥匙 K-19 交给你。' }
+    ];
+    prompts.clear();
+    // 故意不触发 chat_changed，模拟 activeGraphChatId 仍停留在旧 chatId
+    const outbound = context.chat.map(m => ({ ...m }));
+    await interceptor(outbound, 8192, () => {}, 'normal');
+    assert.match(prompts.get('epistemic_graph_rag_build') || '', /<ta_graph_delta>/, 'lagging chatId must auto-sync and inject BUILD_PROMPT_TAG on Turn 1');
+    assert.match(prompts.get('epistemic_graph_rag_build') || '', /\[当前剧情时间基准\][\s\S]*2026年5月3日 傍晚/, 'Turn 1 BUILD_PROMPT_TAG must include baseline time anchor');
+
+    // 再切一个未同步的新 chatId，直接触发 MESSAGE_RECEIVED，确认不静默 return 且写入 chatMetadata.epistemic_graph_backup_v1
+    context.chatId = 'another-unsynced-chat';
+    context.chatMetadata = {};
+    context.chat = [
+        { mes_id: 0, is_user: false, name: '沈星', mes: '客厅里很安静。' },
+        { mes_id: 1, is_user: true, name: 'User', mes: '记住 K-19。' },
+        {
+            mes_id: 2,
+            is_user: false,
+            name: '沈星',
+            mes: '好。<ta_graph_delta>{"present":["沈星"],"storyTime":"第1天·傍晚","facts":[{"id":"f1","content":"沈星收下 K-19 钥匙","entities":["沈星","K-19"],"keywords":["K-19","钥匙"]}],"grants":[{"npcId":"沈星","factId":"f1","sourceType":"ACTOR"}]}</ta_graph_delta>'
+        }
+    ];
+    await handlers.get('message_received')(2);
+    assert.equal(graphInstance.facts.size, 1, 'MESSAGE_RECEIVED on lagging chatId must auto-sync and ingest delta');
+    const backup = context.chatMetadata?.epistemic_graph_backup_v1;
+    assert.equal(backup?.schema, 1, 'MESSAGE_RECEIVED must persist backend backup envelope to chatMetadata');
+    assert.equal(backup?.graph?.timeAnchor?.currentLabel, '第1天·傍晚', 'backend backup must retain updated timeAnchor');
+    assert.ok(saveMetaCalls >= 1, 'saveMetadata must be invoked when persisting backend backup');
+}
+
 console.log('[PASS] verify_entry_lifecycle: P0-1, P1-2, P1-3, P2-1, P2-3, P2-4 全部通过');

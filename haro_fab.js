@@ -97,6 +97,8 @@ export function createHaroFab({
     let dragInfo = null;
     let lastInput = { enabled: true, running: false, panelOpen: false };
     let lastTooltip = '哈罗记忆库（点击开关 / 拖拽贴边吸附）';
+    let lastPointerToggleAt = 0;
+    let lastDragEndAt = 0;
 
     function readDockState() {
         try {
@@ -237,6 +239,7 @@ export function createHaroFab({
         dragging = false;
 
         if (wasMoved) {
+            lastDragEndAt = Date.now();
             const { vw, vh } = viewportSize();
             const snapped = computeSnapState(currentLeft, currentTop, vw, vh, HARO_FAB_SIZE, HARO_EDGE_MARGIN);
             applyPosition(snapped.left, snapped.top);
@@ -245,6 +248,7 @@ export function createHaroFab({
             return;
         }
 
+        lastPointerToggleAt = Date.now();
         wakeAndSync();
         onToggle?.();
     }
@@ -258,6 +262,15 @@ export function createHaroFab({
         const restored = resolveCoordsFromDockState(dockState, vw, vh, HARO_FAB_SIZE, HARO_EDGE_MARGIN);
         applyPosition(restored.left, restored.top);
         wakeAndSync();
+    }
+
+    function onClick(ev) {
+        const now = Date.now();
+        if (now - lastPointerToggleAt < 400 || now - lastDragEndAt < 400) {
+            return;
+        }
+        wakeAndSync();
+        onToggle?.();
     }
 
     function onKeyDown(ev) {
@@ -314,6 +327,7 @@ export function createHaroFab({
         button.addEventListener('pointermove', onPointerMove);
         button.addEventListener('pointerup', onPointerUp);
         button.addEventListener('pointercancel', onPointerCancel);
+        button.addEventListener('click', onClick);
         button.addEventListener('keydown', onKeyDown);
         button.addEventListener('mouseenter', onMouseEnter);
         button.addEventListener('mouseleave', onMouseLeave);
@@ -333,6 +347,7 @@ export function createHaroFab({
             button.removeEventListener('pointermove', onPointerMove);
             button.removeEventListener('pointerup', onPointerUp);
             button.removeEventListener('pointercancel', onPointerCancel);
+            button.removeEventListener('click', onClick);
             button.removeEventListener('keydown', onKeyDown);
             button.removeEventListener('mouseenter', onMouseEnter);
             button.removeEventListener('mouseleave', onMouseLeave);

@@ -216,4 +216,74 @@ const unknownAudience = [lastAssistant];
 await interceptor(unknownAudience, 8192, () => {}, 'normal');
 assert.equal(unknownAudience[0].mes, lastAssistant.mes, 'unspecified attendance keeps legacy text intact');
 
+// Regression (Issue A): fresh empty chat with a pack/title card name2 must NOT register a phantom NPC on Turn 1,
+// and must auto-switch to scene mode on Turn 2/3 while preserving epistemic isolation.
+{
+    const freshGraph = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+    const r = await freshGraph.retrieveContextForNpc({ npcId: 'CardPack · 单人版', queryText: 'K-19', currentMsgId: 1 });
+    assert.deepEqual(r, { activeFacts: [], historicalFacts: [] });
+    assert.equal(freshGraph.npcs.has('CardPack · 单人版'), false, 'read-only retrieveContextForNpc must never register phantom NPCs');
+    assert.equal(freshGraph.knowledgeEdges.has('CardPack · 单人版'), false, 'read-only retrieveContextForNpc must never create empty edge maps');
+
+    graphInstance.deserialize({});
+    settings['st-epistemic-graph-rag'].speakerMode = 'follow';
+    settings['st-epistemic-graph-rag'].topK = 8;
+    context.chatId = 'fresh-pack-title-chat';
+    context.groupId = null;
+    context.name2 = 'CardPack · 单人版';
+    context.chat = [
+        { mes_id: 0, is_user: false, name: 'CardPack · 单人版', mes: '开场白。' },
+        { mes_id: 1, is_user: true, name: 'User', mes: '【第1天·傍晚】我把 K-19 钥匙放在桌角。' },
+    ];
+    await handlers.get('chat_changed')();
+
+    // Turn 1 interceptor on empty graph
+    prompts.clear();
+    await interceptor(context.chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
+    assert.equal(graphInstance.npcs.size, 0, 'Turn 1 interceptor on empty graph must NOT pollute graph.npcs with card pack name2');
+    assert.equal(prompts.get('epistemic_graph_perspective'), '', 'Turn 1 on unregistered follow-mode card title must not inject misleading perspective prompt');
+    assert.match(prompts.get('epistemic_graph_rag_build'), /<ta_graph_delta>/, 'Turn 1 must still inject build prompt');
+    assert.match(prompts.get('epistemic_graph_rag_build'), /turn_2_scene/, 'Turn 1 with card pack title must use scene turnTag instead of encoding card title');
+    assert.match(prompts.get('epistemic_graph_rag_build'), /NEVER output "CardPack · 单人版"/, 'Turn 1 build prompt must explicitly warn against outputting card pack title as npcId/present');
+
+    // Turn 1 reply arrives with real in-story characters (沈星 + User) AND LLM mistakenly also emits card title in present/grants
+    context.chat.push({
+        mes_id: 2,
+        is_user: false,
+        name: 'CardPack · 单人版',
+        mes: '沈星收下钥匙。<ta_graph_delta>{"present":["沈星","User","CardPack · 单人版"],"storyTime":"第1天·傍晚","facts":[{"id":"f1","content":"User 把 K-19 钥匙交给沈星","entities":["沈星","User","K-19"],"keywords":["K-19","钥匙"]},{"id":"f2","content":"沈星暗中记下了暗格密码 9912","entities":["沈星","暗格密码"],"keywords":["暗格密码","9912"],"isSecret":true}],"grants":[{"npcId":"沈星","factId":"f1","sourceType":"ACTOR"},{"npcId":"User","factId":"f1","sourceType":"ACTOR"},{"npcId":"CardPack · 单人版","factId":"f1","sourceType":"WITNESS"},{"npcId":"沈星","factId":"f2","sourceType":"ACTOR"}]}</ta_graph_delta>'
+    });
+    await handlers.get('message_received')(2);
+    assert.equal(graphInstance.npcs.has('CardPack · 单人版'), false, 'phantom card pack name2 must be filtered out when real in-story characters exist');
+    assert.equal(graphInstance.npcs.size, 2, 'only real in-story characters should exist in graph.npcs');
+
+    // Verify normal personal name with middle dot is NOT mistaken for a card pack title
+    assert.equal(sandbox.looksLikeCardTitleLabel('卡尔·马克思'), false, 'foreign personal name with middle dot must not match card title filter');
+    assert.equal(sandbox.looksLikeCardTitleLabel('Arctic Frost · 单人版'), true, 'edition card pack title must match card title filter');
+
+    // Turn 2 user + assistant reply (Day 2 morning)
+    context.chat.push({ mes_id: 3, is_user: true, name: 'User', mes: '【第2天·上午】我把 4850 纸条锁进抽屉。' });
+    context.chat.push({
+        mes_id: 4,
+        is_user: false,
+        name: 'CardPack · 单人版',
+        mes: '沈星看见抽屉被锁上。<ta_graph_delta>{"present":["沈星","User"],"storyTime":"第2天·上午","facts":[{"id":"f3","content":"User 把 4850 纸条锁进书桌抽屉","entities":["沈星","User","4850","抽屉"],"keywords":["4850","纸条","抽屉"]}],"grants":[{"npcId":"沈星","factId":"f3","sourceType":"WITNESS"},{"npcId":"User","factId":"f3","sourceType":"ACTOR"}]}</ta_graph_delta>'
+    });
+    await handlers.get('message_received')(4);
+
+    // Turn 3 interceptor must auto-switch to scene mode and inject chronological memories with relative labels
+    context.chat.push({ mes_id: 5, is_user: true, name: 'User', mes: '【第5天·傍晚】回忆 K-19 钥匙和 4850 纸条。' });
+    prompts.clear();
+    await interceptor(context.chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
+    const turn3Mem = prompts.get('epistemic_graph_rag') || '';
+    assert.ok(turn3Mem.length > 0, 'Turn 3 must inject non-empty memory prompt via scene mode fallback');
+    assert.match(turn3Mem, /\[剧情时间轴\]/, 'Turn 3 memory prompt must include timeline header');
+    assert.match(turn3Mem, /昨天（第1天·傍晚）/, 'Turn 3 memory prompt must compute relative day label for Day 1 relative to latest Day 2');
+    assert.match(turn3Mem, /今天（第2天·上午）/, 'Turn 3 memory prompt must compute relative day label for Day 2');
+    const idxK19 = turn3Mem.indexOf('K-19');
+    const idx4850 = turn3Mem.indexOf('4850');
+    assert.ok(idxK19 >= 0 && idx4850 > idxK19, 'Day 1 K-19 fact must appear chronologically before Day 2 4850 fact');
+    assert.match(turn3Mem, /<private_memory of="沈星">[\s\S]*9912[\s\S]*<\/private_memory>/, 'secret fact known only to 沈星 must remain isolated inside private_memory');
+}
+
 console.log('[PASS] generation interceptor: legacy history, automatic build prompt, receive ingestion, retrieval trim, stale clearing, and auxiliary exclusion');

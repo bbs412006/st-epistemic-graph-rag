@@ -7,7 +7,8 @@ import {
     clampFabCoords,
     computeSnapState,
     resolveCoordsFromDockState,
-    resolveHaroVisualState
+    resolveHaroVisualState,
+    createHaroFab
 } from '../haro_fab.js';
 
 // 1. Both Haro assets are valid non-empty PNG data URLs and distinct
@@ -104,6 +105,95 @@ import {
         resolveHaroVisualState({ enabled: true, running: false, panelOpen: false, hovered: false, dragging: false, idleDocked: true, side: 'left' }),
         { state: 'on', ears: 'closed', docked: 'left' }
     );
+}
+
+// 5. createHaroFab click compatibility, double-toggle guard, drag-click guard, and unmount cleanup
+{
+    const listeners = new Map();
+    const removed = [];
+    const fakeButton = {
+        id: '',
+        type: '',
+        className: '',
+        style: {},
+        dataset: {},
+        hidden: false,
+        title: '',
+        innerHTML: '',
+        isConnected: true,
+        setAttribute() {},
+        setPointerCapture() {},
+        releasePointerCapture() {},
+        addEventListener(type, fn) {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type).add(fn);
+        },
+        removeEventListener(type, fn) {
+            removed.push(type);
+            listeners.get(type)?.delete(fn);
+        },
+        remove() { this.isConnected = false; },
+        dispatch(type, ev = {}) {
+            for (const fn of [...(listeners.get(type) || [])]) fn(ev);
+        }
+    };
+    const origDocument = globalThis.document;
+    const origWindow = globalThis.window;
+    const origLocalStorage = globalThis.localStorage;
+    const store = new Map();
+    globalThis.localStorage = {
+        getItem: k => store.has(k) ? store.get(k) : null,
+        setItem: (k, v) => store.set(k, String(v)),
+        removeItem: k => store.delete(k)
+    };
+    globalThis.window = {
+        innerWidth: 1280,
+        innerHeight: 800,
+        addEventListener() {},
+        removeEventListener() {}
+    };
+    globalThis.document = {
+        body: { appendChild() {} },
+        documentElement: { clientWidth: 1280, clientHeight: 800 },
+        getElementById: () => null,
+        createElement: () => fakeButton
+    };
+
+    try {
+        let toggles = 0;
+        const fab = createHaroFab({
+            onToggle: () => { toggles++; },
+            idleDelayMs: 60000
+        });
+        assert.equal(fab.mount(), true);
+
+        // 5a. Programmatic .click() triggers onToggle exactly once
+        fakeButton.dispatch('click', {});
+        assert.equal(toggles, 1, 'programmatic click must trigger onToggle once');
+
+        // 5b. Real pointerdown + pointerup + synthetic click triggers onToggle exactly once (not twice!)
+        fakeButton.dispatch('pointerdown', { pointerType: 'mouse', button: 0, pointerId: 1, clientX: 500, clientY: 500 });
+        fakeButton.dispatch('pointerup', { pointerId: 1, clientX: 501, clientY: 501 });
+        fakeButton.dispatch('click', {});
+        assert.equal(toggles, 2, 'pointerdown+pointerup+click must trigger onToggle only once');
+
+        // 5c. Drag (pointerdown + pointermove > threshold + pointerup) + synthetic click triggers onToggle 0 times
+        fakeButton.dispatch('pointerdown', { pointerType: 'mouse', button: 0, pointerId: 2, clientX: 500, clientY: 500 });
+        fakeButton.dispatch('pointermove', { pointerId: 2, clientX: 200, clientY: 300, cancelable: true, preventDefault() {} });
+        fakeButton.dispatch('pointerup', { pointerId: 2, clientX: 200, clientY: 300 });
+        fakeButton.dispatch('click', {});
+        assert.equal(toggles, 2, 'drag release followed by synthetic click must trigger onToggle 0 times');
+
+        // 5d. unmount() removes click listener (and subsequent click does nothing)
+        fab.unmount();
+        assert.ok(removed.includes('click'), 'unmount must remove click listener');
+        fakeButton.dispatch('click', {});
+        assert.equal(toggles, 2, 'click after unmount must not trigger onToggle');
+    } finally {
+        globalThis.document = origDocument;
+        globalThis.window = origWindow;
+        globalThis.localStorage = origLocalStorage;
+    }
 }
 
 console.log('verify_haro_fab: ok');
