@@ -24,5 +24,15 @@ jobs:
           node-version: ${{ matrix.node }}
       - name: Syntax checks
         run: find . -not -path './.git/*' -type f \( -name '*.js' -o -name '*.mjs' \) -print0 | xargs -0 -n 1 node --check
-      - name: Regression tests
-        run: npm test
+      - name: Regression tests (run every suite)
+        run: |
+          status=0
+          for test in test/verify_*.mjs; do
+            echo "::group::$test"
+            node "$test" || status=1
+            echo '::endgroup::'
+          done
+          exit "$status"
+      - name: Long-story stress test
+        if: always()
+        run: npm run test:stress

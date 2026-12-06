@@ -96,6 +96,7 @@ let backendSyncBytes = 0;
 let backendSyncError = '';
 let generationEpoch = 0;
 let writeQueue = Promise.resolve();
+let activeWriteContext = null;
 let backfillJob = null;
 let lastBackfillDiagnostics = null;
 let memoryProgress = '可开始或继续当前聊天的回填';
@@ -127,7 +128,11 @@ function enqueueGraphWrite(expectedChatId, taskFn) {
         if (!expectedChatId || expectedChatId !== currentChatId() || activeGraphChatId !== expectedChatId) {
             return false;
         }
-        return await taskFn();
+        const ctx = getContext();
+        const write = { chatId: expectedChatId, uid: ctx?.chatMetadata?.epistemic_graph_uid || '', revision: activeGraphRevision, updatedAt: activeGraphUpdatedAt };
+        activeWriteContext = write;
+        try { return await taskFn(); }
+        finally { if (activeWriteContext === write) activeWriteContext = null; }
     };
     const next = writeQueue.then(run, run);
     writeQueue = next.catch(err => {
@@ -967,17 +972,17 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
     const ctx = getContext();
     const hasMetaContext = Boolean(ctx?.chatMetadata && ctx.chatId === chatId);
 
-    if (syncBackend && !preserveMeta) {
-        activeGraphRevision = Math.max(activeGraphRevision, 0) + 1;
-        activeGraphUpdatedAt = Date.now();
-    }
-    const revision = activeGraphRevision || 0;
-    const updatedAt = activeGraphUpdatedAt || 0;
+    const write = activeWriteContext?.chatId === chatId ? activeWriteContext : null;
+    let revision = write?.revision ?? activeGraphRevision ?? 0;
+    let updatedAt = write?.updatedAt ?? activeGraphUpdatedAt ?? 0;
+    if (syncBackend && !preserveMeta) { revision = Math.max(revision, 0) + 1; updatedAt = Date.now(); }
+    if (write) Object.assign(write, { revision, updatedAt });
+    if (ctx?.chatId === chatId) { activeGraphRevision = revision; activeGraphUpdatedAt = updatedAt; }
 
-    let uid = '';
+    let uid = write?.uid || '';
     let uidCreated = false;
     if (hasMetaContext) {
-        uid = ctx.chatMetadata.epistemic_graph_uid || '';
+        uid = ctx.chatMetadata.epistemic_graph_uid || uid;
         if (!uid) {
             uid = generateGraphUid();
             ctx.chatMetadata.epistemic_graph_uid = uid;
@@ -985,12 +990,13 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
         }
     }
 
+    if (write) write.uid = uid;
     const localPayload = {
         ...serialized,
         _syncMeta: { uid, revision, updatedAt }
     };
 
-    if (hasMetaContext && typeof storage.saveGraphWithUid === 'function') {
+    if (uid && typeof storage.saveGraphWithUid === 'function') {
         await storage.saveGraphWithUid(chatId, uid, localPayload);
     } else {
         await storage.saveGraph(chatId, localPayload);
@@ -1048,7 +1054,9 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
 }
 
 async function persistCurrentGraph(targetChatId = currentChatId(), options = {}) {
-    if (!targetChatId || currentChatId() !== targetChatId) return false;
+    // An already-running source-chat write may finish after a chat switch;
+    // CHAT_CHANGED waits for the queue before loading the next graph.
+    if (!targetChatId || (currentChatId() !== targetChatId && activeWriteContext?.chatId !== targetChatId)) return false;
     return persistSerializedData(targetChatId, graph.serialize({ binaryEmbeddings: true }), options);
 }
 
@@ -1279,7 +1287,7 @@ async function syncGhostHiddenFloors(ctx = getContext(), { save = true } = {}) {
 }
 
 async function restoreUncoveredGhostFloors(ctx, candidateFloors = null) {
-    if (!Array.isArray(ctx?.chat)) return [];
+    if (!Array.isArray(ctx?.chat) || (ctx.chatId && currentChatId() !== ctx.chatId)) return [];
     const toRestore = [];
     if (Array.isArray(candidateFloors)) {
         for (const idx of candidateFloors) {
@@ -1563,7 +1571,10 @@ const wandActions = {
         }
         return { ...(res || { status: 'skipped' }), ok: false, noticeKind: 'muted', message: '未执行旧向量认领。' };
     },
-    auditMemory() { return auditMemory(graph); },
+    auditMemory() {
+        if (!currentChatId() || currentChatId() !== activeGraphChatId) throw Error('当前聊天图谱尚未载入');
+        return auditMemory(graph);
+    },
     exportGraphFile({ includeEmbeddings = false } = {}) {
         const chatId = currentChatId() || 'epistemic-graph';
         return {

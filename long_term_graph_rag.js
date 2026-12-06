@@ -27,7 +27,24 @@ const EDGE_PRIORITY = {
     RUMOR_FALSE: 1
 };
 
-function words(text, extraDictTerms = []) {
+function compileDictionary(extraDictTerms) {
+    const root = {next:new Map()};
+    for (const raw of extraDictTerms) {
+        if (typeof raw !== 'string') continue;
+        const term = raw.trim().toLowerCase();
+        if (term.length < 2) continue;
+        let node = root;
+        for (let i=0;i<term.length;i++) {
+            const c=term[i];
+            if (!node.next.has(c)) node.next.set(c,{next:new Map()});
+            node=node.next.get(c);
+        }
+        node.term=term;
+    }
+    return root;
+}
+
+function words(text, dictionary) {
     const terms = new Set();
     if (typeof text !== 'string' || !text) return terms;
     const lower = text.toLowerCase();
@@ -38,14 +55,15 @@ function words(text, extraDictTerms = []) {
         if (ENGLISH_STOPWORDS.has(seg)) continue;
         terms.add(seg);
     }
-    if (Array.isArray(extraDictTerms) && extraDictTerms.length) {
-        const sorted = [...new Set(extraDictTerms
-            .filter(t => typeof t === 'string' && t.trim().length >= 2)
-            .map(t => t.trim().toLowerCase()))]
-            .sort((a, b) => b.length - a.length);
-        for (const dictTerm of sorted) {
-            if (lower.includes(dictTerm)) {
-                terms.add(dictTerm);
+    if (dictionary) {
+        // One per-role trie per retrieval, not one sorted global dictionary
+        // per fact. All overlapping exact dictionary matches are preserved.
+        for (let i=0;i<lower.length;i++) {
+            let node=dictionary;
+            for(let j=i;j<lower.length;j++) {
+                node=node.next.get(lower[j]);
+                if(!node) break;
+                if(node.term) terms.add(node.term);
             }
         }
     }
@@ -956,7 +974,8 @@ export class LongTermEpistemicGraph {
             }
         }
 
-        const queryTerms = words(query, visibleDictTerms);
+        const dictionary = compileDictionary(visibleDictTerms);
+        const queryTerms = words(query, dictionary);
 
         for (const [factId, edge] of npcEdges) {
             const fact = this.facts.get(factId);
@@ -964,10 +983,10 @@ export class LongTermEpistemicGraph {
             const text = edge.distortedContent || fact.content;
             // Tokenization depends on the NPC's visible dictionary. Never reuse
             // a global fact cache populated under another NPC's knowledge.
-            const terms = words(text, visibleDictTerms);
+            const terms = words(text, dictionary);
 
             if (edge.conflictRumor?.distortedContent) {
-                for (const ct of words(edge.conflictRumor.distortedContent, visibleDictTerms)) {
+                for (const ct of words(edge.conflictRumor.distortedContent, dictionary)) {
                     terms.add(ct);
                 }
             }

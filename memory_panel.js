@@ -860,12 +860,14 @@ async function saveApisFromPanel(noticeText = '✓ 接口设置已保存', onlyK
     if (onlyKind === 'summary' || onlyKind === 'vector') {
         apiDirty[onlyKind] = false;
         const section = root()?.querySelector(`[data-api="${onlyKind}"]`);
-        section?.querySelectorAll('[data-field="apiKey"], [data-field="vaultPassphrase"]').forEach(input => { input.value = ''; });
+        section?.querySelectorAll('[data-field="apiKey"]').forEach(input => { input.value = ''; });
+        section?.querySelectorAll('[data-field="vaultPassphrase"]').forEach(input => { input.value = ''; });
         section?.querySelectorAll('[data-field="clearKey"]').forEach(input => { input.checked = false; });
     } else {
         apiDirty.summary = false;
         apiDirty.vector = false;
-        root()?.querySelectorAll('[data-field="apiKey"], [data-field="vaultPassphrase"]').forEach(input => { input.value = ''; });
+        root()?.querySelectorAll('[data-field="apiKey"]').forEach(input => { input.value = ''; });
+        root()?.querySelectorAll('[data-field="vaultPassphrase"]').forEach(input => { input.value = ''; });
         root()?.querySelectorAll('[data-field="clearKey"]').forEach(input => { input.checked = false; });
     }
     setNotice(noticeText, 'ok');
