@@ -1416,7 +1416,7 @@ const wandActions = {
             vectorCount: hasChat && space ? [...graph.facts.values()].filter(f => f.embedding?.length && f.embeddingSpace === space).length : 0,
             summaryApi: { ...s.summaryApi }, vectorApi: { ...s.vectorApi },
             providerProfiles: (Array.isArray(s.providerProfiles) ? s.providerProfiles : []).map(({name,kind})=>({name,kind})),
-            keyStatus: Object.fromEntries(['summary','vector'].map(kind=>{ const c=s[kind+'Api']; return [kind,c?.mode==='openai-compatible' ? (getSessionApiKey(kind,c) ? '已解锁（当前会话）' : (validVault(c.vault) ? '已加密保存，需解锁' : '未保存会话密钥')) : '由酒馆管理或未启用']; })),
+            keyStatus: Object.fromEntries(['summary','vector'].map(kind=>{ const c=s[kind+'Api']; return [kind,c?.mode==='openai-compatible' ? (c.savedApiKey ? '已永久保存（无需密码）' : (getSessionApiKey(kind,c) ? '已保存（当前会话）' : (validVault(c.vault) ? '旧加密密钥，需解锁或重新输入' : '未保存密钥'))) : '由酒馆管理或未启用']; })),
             settings: { ...s },
             skipSummary,
             diagnostics: lastBackfillDiagnostics || null,
@@ -1666,7 +1666,16 @@ const wandActions = {
             for (const [kind, config, draft] of drafts) {
                 if (config.mode !== 'openai-compatible') continue;
                 const previous = settings[kind + 'Api'];
-                if (draft.rememberVault && draft.apiKey !== null) {
+                if (draft.rememberDirect === true && draft.apiKey !== null) {
+                    const supplied = typeof draft.apiKey === 'string' ? draft.apiKey.trim() : '';
+                    const key = supplied || (sameVaultBinding(previous, config) ? getSessionApiKey(kind, previous) : null);
+                    if (key) config.savedApiKey = key;
+                    else if (sameVaultBinding(previous, config) && validVault(previous.vault)) {
+                        // Do not silently lose or decrypt a legacy vault when no new key was supplied.
+                        config.vault = previous.vault;
+                    }
+                    delete config.rememberSession;
+                } else if (draft.rememberVault && draft.apiKey !== null) {
                     if (draft.apiKey || draft.vaultPassphrase) {
                         const key = draft.apiKey || (sameVaultBinding(previous, config) && getSessionApiKey(kind, previous));
                         config.vault = await encryptProviderKey(kind, config, key, draft.vaultPassphrase);
@@ -1737,13 +1746,21 @@ const wandActions = {
     },
     testApi(kind, draft) {
         const config = normalizeProviderConfig(kind, draft);
-        return testProviderApi(kind, config, getContext(), draft.apiKey);
+        const saved = getSettings()[kind+'Api'];
+        let key = draft.apiKey;
+        if (key === undefined && sameVaultBinding(saved, config)) {
+            key = getSessionApiKey(kind, saved) || undefined;
+            if (key === undefined && validVault(saved.vault)) throw Error('旧加密密钥尚未解锁：请重新填写 API Key 后测试，或先解锁旧密钥');
+        }
+        return testProviderApi(kind, config, getContext(), key);
     },
     fetchModels(kind, draft) {
         const config = normalizeProviderConfig(kind, draft, { allowEmptyModel: true });
+        const saved = getSettings()[kind+'Api'];
         const key = typeof draft?.apiKey === 'string' && draft.apiKey.trim()
             ? draft.apiKey.trim()
-            : (draft?.apiKey === null ? null : undefined);
+            : (draft?.apiKey === null ? null : (sameVaultBinding(saved, config) ? getSessionApiKey(kind,saved) || undefined : undefined));
+        if (key === undefined && sameVaultBinding(saved,config) && validVault(saved.vault)) throw Error('旧加密密钥尚未解锁，请先填写 API Key 或解锁旧密钥');
         return fetchProviderModels(kind, config, key);
     },
     testSummary(draft) {

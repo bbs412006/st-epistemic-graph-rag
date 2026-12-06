@@ -85,6 +85,8 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
         out.apiFormat = rawFormat;
         out.model = String(config.model || '').trim();
         if (!out.model && !options?.allowEmptyModel) throw new Error('请填写模型名称');
+        // Explicit user opt-in: persisted credential belongs to this exact provider config.
+        if (typeof config.savedApiKey === 'string' && config.savedApiKey.trim()) out.savedApiKey = config.savedApiKey.trim();
     }
     if (config.rememberSession === true) out.rememberSession = true;
     if (kind === 'summary' && typeof config.customSystemPrefix === 'string' && config.customSystemPrefix.trim()) {
@@ -145,12 +147,12 @@ function readSessionKey(id, config) {
 function resolveApiKey(kind, config, keyOverride) {
     if (keyOverride === null) return null;
     if (typeof keyOverride === 'string' && keyOverride.trim()) return keyOverride.trim();
-    return readSessionKey(keyId(kind, config), config) || null;
+    return (typeof config.savedApiKey === 'string' && config.savedApiKey.trim()) || readSessionKey(keyId(kind, config), config) || null;
 }
 
 export function getSessionApiKey(kind, config) {
     if (config?.mode !== 'openai-compatible') return undefined;
-    return readSessionKey(keyId(kind, config), config);
+    return resolveApiKey(kind, config);
 }
 
 export function setSessionApiKey(kind, config, key) {
@@ -615,10 +617,27 @@ export async function embedText(config, text, keyOverride, signal) {
 }
 
 export async function testProviderApi(kind, config, ctx = {}, keyOverride) {
+    try { return await runProviderTest(kind, config, ctx, keyOverride); }
+    catch (error) {
+        const msg = String(error?.message || '未知连接错误');
+        if (error instanceof TypeError && /fetch|network|load failed/i.test(msg)) {
+            throw new Error('浏览器未收到 API 响应：可能是 CORS 跨域限制、HTTPS 混合内容、代理/DNS 或网络错误。若酒馆主接口正常，请尝试使用酒馆已保存连接档。');
+        }
+        if (/HTTP 401\b/.test(msg)) throw new Error(msg+'：请核对 API Key 是否正确、已保存或已解锁');
+        if (/HTTP 403\b/.test(msg)) throw new Error(msg+'：请核对模型权限、服务商地区限制或网关鉴权');
+        if (/HTTP 404\b/.test(msg)) throw new Error(msg+'：请核对基础地址、接口协议及模型 ID');
+        if (/HTTP 429\b/.test(msg)) throw new Error(msg+'：请检查账户额度、限流及余额');
+        if (/HTTP 400\b/.test(msg)) throw new Error(msg+'：请核对模型及接口协议、服务商请求参数要求');
+        if (/仅返回思考|输出达到上限|未返回文本|返回为空/.test(msg)) throw new Error('API 已响应，但模型未生成有效正文：'+msg);
+        throw error;
+    }
+}
+
+async function runProviderTest(kind, config, ctx = {}, keyOverride) {
     const normalized = normalizeProviderConfig(kind, config);
-    if (kind === 'summary') await generateSummary(normalized, { systemPrompt: 'Return only the supplied token.', prompt: 'SYNTHETIC_LOCAL_TEST', responseLength: 32, timeoutMs: 30000 }, ctx, keyOverride);
+    if (kind === 'summary') await generateSummary(normalized, { systemPrompt: 'Return only the supplied token.', prompt: 'SYNTHETIC_LOCAL_TEST', responseLength: 1024, timeoutMs: 90000 }, ctx, keyOverride);
     else {
-        const vector = await embedText(normalized, 'SYNTHETIC_LOCAL_TEST', keyOverride);
+        const vector = await runWithAbortAndTimeout(signal => embedText(normalized, 'SYNTHETIC_LOCAL_TEST', keyOverride, signal), {timeoutMs: 90000, timeoutMessage: '向量接口测试超时（90 秒）'});
         if (!vector) throw new Error('向量 API 未启用');
         return '连接成功（向量维数 ' + vector.length + '）';
     }

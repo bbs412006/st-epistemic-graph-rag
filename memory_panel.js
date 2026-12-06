@@ -173,15 +173,15 @@ function apiFields(kind, title, config = {}) {
           <select class="text_pole egm-fetched-models" data-field="fetchedModel" aria-label="选择已拉取的模型" hidden></select>
           <div class="egm-models-status" data-state="models-status" aria-live="polite"></div>
         </div>
-        <label class="egm-field"><span>API Key</span><input class="text_pole" data-field="apiKey" type="password" value="" autocomplete="new-password" placeholder="留空保留当前会话密钥（不会永久保存）"></label>
+        <label class="egm-field"><span>API Key</span><input class="text_pole" data-field="apiKey" type="password" value="" autocomplete="new-password" placeholder="已保存时留空即可；更换密钥请重新输入"></label>
         <div class="egm-api-checks">
-          <label class="egm-checkbox-inline"><input type="checkbox" data-field="rememberSession" ${rememberSession ? 'checked' : ''}> 仅当前标签页记住 Key（关页即焚）</label>
+          <label class="egm-checkbox-inline"><input type="checkbox" data-field="rememberDirect" ${config.savedApiKey ? 'checked' : ''}> 永久保存 API Key（无需密码；明文存于个人酒馆设置及其备份）</label>
+          <label class="egm-checkbox-inline"><input type="checkbox" data-field="rememberSession" ${rememberSession ? 'checked' : ''}> 未永久保存时，仅当前标签页记住 Key</label>
           <label class="egm-checkbox-inline"><input type="checkbox" data-field="clearKey"> 清除已保存密钥</label>
-          <label class="egm-checkbox-inline"><input type="checkbox" data-field="rememberVault" ${config.vault ? 'checked' : ''}> 加密持久化保存 Key（刷新后用密码解锁）</label>
         </div>
-        <label class="egm-field"><span>保险库密码（至少 12 字符，不会保存）</span><input class="text_pole" data-field="vaultPassphrase" type="password" autocomplete="new-password" value=""></label>
-        <div class="egm-actions"><button class="menu_button" type="button" data-action="vault-unlock" data-kind="${kind}">解锁密钥</button><span data-state="keyStatus">${escapeHtml(actions?.getState?.().keyStatus?.[kind] || '')}</span>
-        </div>
+        <p class="egm-hint-text">勾选永久保存后刷新或换设备无需重新输入。不要公开共享酒馆设置备份。自定义接口由浏览器直连，若遇 CORS 跨域限制，总结接口可改用酒馆已保存连接档。</p>
+        <div class="egm-actions" data-state="legacyVault" ${config.vault ? '' : 'hidden'}><label class="egm-field"><span>旧加密密钥密码（仅用于迁移）</span><input class="text_pole" data-field="vaultPassphrase" type="password" autocomplete="new-password" value=""></label><button class="menu_button" type="button" data-action="vault-unlock" data-kind="${kind}">解锁旧密钥</button></div>
+        <div class="egm-actions"><span data-state="keyStatus">${escapeHtml(actions?.getState?.().keyStatus?.[kind] || '')}</span></div>
         <div class="egm-actions egm-api-actions">
           <button class="menu_button" type="button" data-action="test" data-kind="${kind}">测试连接</button>
           <button class="menu_button egm-btn-primary" type="button" data-action="save" data-kind="${kind}">保存接口设置</button>
@@ -535,8 +535,7 @@ function draft(kind) {
         config.rememberSession = Boolean(section.querySelector('[data-field="rememberSession"]')?.checked);
         const key = value('apiKey');
         config.apiKey = section.querySelector('[data-field="clearKey"]')?.checked ? null : (key || undefined);
-        config.rememberVault = Boolean(section.querySelector('[data-field="rememberVault"]')?.checked);
-        if (config.rememberVault) config.vaultPassphrase = value('vaultPassphrase');
+        config.rememberDirect = Boolean(section.querySelector('[data-field="rememberDirect"]')?.checked);
     }
     return config;
 }
@@ -906,7 +905,7 @@ async function handleClick(event) {
                     if(op==='load') {
                         const cfg=state[kind+'Api'];
                         for(const key of ['mode','baseUrl','model','apiFormat','customSystemPrefix']) if(field(key)) field(key).value=cfg[key] || (key==='apiFormat'?'auto':'');
-                        for(const [key,val] of [['rememberSession',cfg.rememberSession],['rememberVault',cfg.vault],['clearKey',false]]) if(field(key)) field(key).checked=Boolean(val);
+                        for(const [key,val] of [['rememberSession',cfg.rememberSession],['rememberDirect',cfg.savedApiKey],['clearKey',false]]) if(field(key)) field(key).checked=Boolean(val);
                         if(field('apiKey')) field('apiKey').value='';
                         updateApiVisibility(section);
                     }
@@ -1311,6 +1310,8 @@ export function refreshMemoryPanel() {
     for (const kind of ['summary', 'vector']) {
         const status = panel.querySelector(`[data-api="${kind}"] [data-state="keyStatus"]`);
         if(status) status.textContent = state.keyStatus?.[kind] || '';
+        const legacy = panel.querySelector(`[data-api="${kind}"] [data-state="legacyVault"]`);
+        if (legacy) legacy.hidden = !state[kind+'Api']?.vault;
         if (apiDirty[kind]) continue;
         const apiCfg = kind === 'summary' ? state.summaryApi : state.vectorApi;
         const section = panel.querySelector(`[data-api="${kind}"]`);

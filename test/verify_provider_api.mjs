@@ -783,3 +783,26 @@ try {
 }
 
 console.log('[PASS] verify_provider_api: OpenAI + Google Native + model list + refusal retry all passed');
+
+
+// Persistent keys survive a new browser session; explicit overrides and clears win.
+{
+ const cfg={mode:'openai-compatible',baseUrl:'https://persist.example/v1',model:'model',savedApiKey:'synthetic-persistent'};
+ const {getSessionApiKey}=await import('../provider_api.js');
+ assert.equal(getSessionApiKey('summary',normalizeProviderConfig('summary',cfg)),'synthetic-persistent');
+ assert.equal(getSessionApiKey('vector',{...cfg,savedApiKey:undefined}),null);
+ const previousFetch=globalThis.fetch;
+ let captured;
+ try {
+   globalThis.fetch=async(url,opts)=>{captured=opts;return {ok:true,json:async()=>({choices:[{message:{content:'OK'}}]})};};
+   assert.equal(await testProviderApi('summary',cfg),'连接成功');
+   assert.equal(captured.headers.Authorization,'Bearer synthetic-persistent');
+   assert.equal(JSON.parse(captured.body).max_tokens,1024);
+   await testProviderApi('summary',cfg,{},'override');
+   assert.equal(captured.headers.Authorization,'Bearer override');
+   await testProviderApi('summary',cfg,{},null);
+   assert.equal(captured.headers.Authorization,undefined);
+   globalThis.fetch=async()=>{throw new TypeError('Failed to fetch');};
+   await assert.rejects(testProviderApi('summary',cfg),/CORS/);
+ }finally{globalThis.fetch=previousFetch;}
+}

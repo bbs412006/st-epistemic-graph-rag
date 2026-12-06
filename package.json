@@ -1,7 +1,7 @@
 {
   "private": true,
   "type": "module",
-  "version": "0.8.6",
+  "version": "0.8.7",
   "scripts": {
     "test": "node test/verify_ability_boundaries.mjs && node test/verify_backfill.mjs && node test/verify_memory_panel_backfill.mjs && node test/verify_realtime_story_scope.mjs && node test/verify_custom_import.mjs && node test/verify_generation_interceptor.mjs && node test/verify_mvp_and_500floors.mjs && node test/verify_provider_api.mjs && node test/verify_provider_ui.mjs && node test/verify_visible_retrieval.mjs && node test/verify_roundtable_core.mjs && node test/verify_entry_lifecycle.mjs && node test/verify_display_regex.mjs && node test/verify_ghost_hide.mjs && node test/verify_backend_sync.mjs && node test/verify_haro_fab.mjs && node test/verify_chronological_order.mjs && node test/verify_provider_settings_save.mjs && node test/verify_scene_privacy.mjs && node test/verify_memory_audit.mjs && node test/verify_provider_vault.mjs && node test/verify_compressed_backup.mjs",
     "test:stress": "node test/benchmark_long_story.mjs"

@@ -374,3 +374,10 @@ assert.equal(saveSettingsCalls, callsBeforeSaveConfig + 1, 'saveConfig must invo
 }
 
 console.log('[PASS] verify_entry_lifecycle: P0-1, P1-2, P1-3, P2-1, P2-3, P2-4 全部通过');
+
+await wandActions.saveApis({onlyKind:'summary',summary:{mode:'openai-compatible',baseUrl:'https://direct.example/v1',model:'m',rememberDirect:true,apiKey:'synthetic-direct'}});
+assert.equal(settings['st-epistemic-graph-rag'].summaryApi.savedApiKey,'synthetic-direct');
+await wandActions.saveApis({onlyKind:'summary',summary:{mode:'openai-compatible',baseUrl:'https://direct.example/v1',model:'m2',rememberDirect:true}});
+assert.equal(settings['st-epistemic-graph-rag'].summaryApi.savedApiKey,'synthetic-direct');
+await wandActions.saveApis({onlyKind:'summary',summary:{mode:'openai-compatible',baseUrl:'https://direct.example/v1',model:'m2',rememberDirect:true,apiKey:null}});
+assert.equal(settings['st-epistemic-graph-rag'].summaryApi.savedApiKey,undefined);
