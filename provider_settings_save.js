@@ -6,20 +6,21 @@ export function enqueueProviderSave(task) {
     queue = next.catch(() => {});
     return next;
 }
-export async function confirmProviderSettingsSave({ save, subscribe, timeoutMs = 4000, retries = 1 }) {
+export async function confirmProviderSettingsSave({ save, subscribe, verify, timeoutMs = 4000, retries = 1 }) {
     let confirmed = false;
     let wake;
     const unsubscribe = subscribe(() => { confirmed = true; wake?.(); });
     try {
         for (let attempt = 0; attempt <= retries; attempt++) {
             await save();
-            if (confirmed) return;
+            if (verify ? await verify() : confirmed) return;
             await new Promise(resolve => {
                 const timer = setTimeout(() => { wake = undefined; resolve(); }, timeoutMs);
                 wake = () => { clearTimeout(timer); wake = undefined; resolve(); };
                 if (confirmed) wake();
             });
-            if (confirmed) return;
+            if (verify ? await verify() : confirmed) return;
+            confirmed = false;
         }
         throw new Error('酒馆尚未确认持久化；新配置仍保留在内存，请勿刷新页面，稍后重试保存。');
     } finally {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {LongTermEpistemicGraph} from '../long_term_graph_rag.js';
+import {buildBackendBackupEnvelopeAsync,decodeBackendBackupEnvelope} from '../backend_sync.js';
 const graph=new LongTermEpistemicGraph();
 const total=10000, chunk=100, started=performance.now();
 for(let offset=0;offset<total;offset+=chunk){
@@ -25,4 +26,7 @@ const restoreStarted=performance.now();
 const restored=new LongTermEpistemicGraph();restored.deserialize(JSON.parse(snapshot));
 assert.equal(restored.facts.size,total);
 const restoreMs=performance.now()-restoreStarted;
-console.log('[BENCHMARK] '+JSON.stringify({facts:total,characters:graph.npcs.size,ingestionMs:Math.round(ingestionMs),retrievalMs:Math.round(retrievalMs),restoreMs:Math.round(restoreMs),snapshotBytes:Buffer.byteLength(snapshot),rssMiB:Math.round(process.memoryUsage().rss/1048576)}));
+const packed=await buildBackendBackupEnvelopeAsync(graph.serialize({includeEmbeddings:false}),{uid:'stress',revision:1});
+assert.ok(packed.ok,'10k facts must fit compressed metadata limit');
+assert.equal((await decodeBackendBackupEnvelope(packed.envelope)).graph.facts.length,total);
+console.log('[BENCHMARK] '+JSON.stringify({facts:total,characters:graph.npcs.size,ingestionMs:Math.round(ingestionMs),retrievalMs:Math.round(retrievalMs),restoreMs:Math.round(restoreMs),snapshotBytes:Buffer.byteLength(snapshot),backendBytes:packed.bytes,rssMiB:Math.round(process.memoryUsage().rss/1048576)}));

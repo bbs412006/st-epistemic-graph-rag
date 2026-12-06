@@ -4,7 +4,7 @@ import {
     event_types,
     setExtensionPrompt,
     extension_prompt_types,
-    saveSettings, saveSettingsDebounced
+    saveSettings, saveSettingsDebounced, getRequestHeaders
 } from '../../../../script.js';
 import { GraphStorage } from './db_store.js';
 import { auditMemory } from './memory_audit.js';
@@ -46,6 +46,8 @@ import {
 import {
     BACKEND_BACKUP_KEY,
     buildBackendBackupEnvelope,
+    buildBackendBackupEnvelopeAsync,
+    decodeBackendBackupEnvelope,
     resolveBestGraphSnapshot,
     utf8ByteLength
 } from './backend_sync.js';
@@ -203,6 +205,23 @@ function getSettings() {
         }
     }
     return extension_settings[EXTENSION_NAME];
+}
+
+function providerSettingsVerifier(expected) {
+    if (typeof window === 'undefined' || typeof fetch !== 'function') return undefined;
+    const canonical = v => Array.isArray(v) ? v.map(canonical) : (v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])) : v);
+    const wanted = JSON.stringify(canonical(expected));
+    return async () => {
+        try {
+            const response=await fetch('/api/settings/get',{method:'POST',headers:getRequestHeaders(),body:'{}',cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(5000)});
+            if(!response.ok) return false;
+            const payload=await response.json();
+            const settings=typeof payload.settings==='string'?JSON.parse(payload.settings):payload.settings;
+            const saved=settings?.extension_settings?.[EXTENSION_NAME];
+            if(!saved) return false;
+            return JSON.stringify(canonical(Object.fromEntries(Object.keys(expected).map(key=>[key,saved[key]]))))===wanted;
+        } catch { return false; }
+    };
 }
 
 function persistSettings() {
@@ -1005,7 +1024,8 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
     const liveCtx = getContext();
     const isSameLiveChat = Boolean(liveCtx?.chatId === chatId && liveCtx?.chatMetadata);
     if (syncBackend && isSameLiveChat) {
-        const built = buildBackendBackupEnvelope(serialized, { uid, ownerChatId: chatId, revision, updatedAt });
+        const built = await buildBackendBackupEnvelopeAsync(serialized, { uid, ownerChatId: chatId, revision, updatedAt });
+        if (currentChatId() !== chatId) return true;
         if (!built.ok) {
             if (getContext()?.chatId === chatId) {
                 backendSyncStatus = 'too_large';
@@ -1110,7 +1130,14 @@ async function syncCurrentChatGraphImpl(chatId) {
     const liveContext = getContext();
     if (!liveContext || liveContext.chatId !== chatId) return false;
 
-    const backendEnvelope = liveContext.chatMetadata?.[BACKEND_BACKUP_KEY] || null;
+    const storedBackendEnvelope = liveContext.chatMetadata?.[BACKEND_BACKUP_KEY] || null;
+    let backendEnvelope;
+    try { backendEnvelope = await decodeBackendBackupEnvelope(storedBackendEnvelope); }
+    catch (err) {
+        if (currentChatId() === chatId) { backendSyncStatus = 'error'; backendSyncError = '后端快照读取失败：'+(err?.message||String(err)); toast(backendSyncError, 'error'); }
+        return false; // Never overwrite an unreadable newer backup with stale/empty data.
+    }
+    if (currentChatId() !== chatId) return false;
     const localRecord = metaRes || (legacyData ? { graph: legacyData } : null);
     const isBackendBranch = Boolean(
         liveContext.chatMetadata?.main_chat &&
@@ -1157,12 +1184,12 @@ async function syncCurrentChatGraphImpl(chatId) {
             await persistCurrentGraph(chatId, { syncBackend: false, preserveMeta: true });
             if (backendEnvelope?.schema === 1) {
                 backendSyncStatus = 'synced';
-                backendSyncBytes = utf8ByteLength(JSON.stringify(backendEnvelope));
+                backendSyncBytes = utf8ByteLength(JSON.stringify(storedBackendEnvelope));
                 backendSyncError = '';
             }
         } else if (backendEnvelope?.schema === 1) {
             backendSyncStatus = 'synced';
-            backendSyncBytes = utf8ByteLength(JSON.stringify(backendEnvelope));
+            backendSyncBytes = utf8ByteLength(JSON.stringify(storedBackendEnvelope));
             backendSyncError = '';
         }
     } else {
@@ -1652,6 +1679,7 @@ const wandActions = {
             Object.assign(settings, updates);
             await confirmProviderSettingsSave({
                 save: () => saveSettings(),
+                verify: providerSettingsVerifier(updates),
                 subscribe: handler => {
                     eventSource.on(event_types.SETTINGS_UPDATED, handler);
                     return () => eventSource.removeListener(event_types.SETTINGS_UPDATED, handler);
@@ -1700,7 +1728,7 @@ const wandActions = {
                     s[kind+'Api']=config;
                 }
             }
-            await confirmProviderSettingsSave({save:()=>saveSettings(),subscribe:handler=>{
+            await confirmProviderSettingsSave({save:()=>saveSettings(),verify:providerSettingsVerifier({providerProfiles:s.providerProfiles,...(action==='load'?{[kind+'Api']:s[kind+'Api']}: {})}),subscribe:handler=>{
                 eventSource.on(event_types.SETTINGS_UPDATED,handler);
                 return ()=>eventSource.removeListener(event_types.SETTINGS_UPDATED,handler);
             }});

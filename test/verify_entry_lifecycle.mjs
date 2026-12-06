@@ -5,6 +5,8 @@ import { EmbeddingService } from '../embedding_service.js';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 import * as backfill from '../backfill.js';
 import * as providerApi from '../provider_api.js';
+import * as providerSave from '../provider_settings_save.js';
+import * as providerVault from '../provider_vault.js';
 import * as ghostHide from '../ghost_hide.js';
 import * as backendSync from '../backend_sync.js';
 
@@ -63,6 +65,8 @@ let capturedWandActions;
 const sandbox = {
     ...backfill,
     ...providerApi,
+    ...providerSave,
+    ...providerVault,
     ...ghostHide,
     ...backendSync,
     mountMemoryWand: (actions) => { capturedWandActions = actions; return true; },

@@ -17,3 +17,6 @@ await assert.rejects(enqueueProviderSave(async () => { throw Error('fail'); }));
 await enqueueProviderSave(async () => order.push(3));
 assert.deepEqual(order, [1, 2, 3]);
 console.log('[PASS] provider save acknowledgement and queue');
+
+await confirmProviderSettingsSave({save:async()=>{},subscribe,verify:async()=>true,timeoutMs:5});
+await assert.rejects(confirmProviderSettingsSave({save:async()=>listener(),subscribe,verify:async()=>false,timeoutMs:5,retries:0}),/尚未确认/);

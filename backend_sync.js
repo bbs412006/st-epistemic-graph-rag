@@ -289,3 +289,64 @@ export function resolveBestGraphSnapshot(localRecord, backendEnvelope) {
         needBackendSave: false
     };
 }
+
+
+// Schema 2 is used only when the legacy uncompressed envelope would exceed
+// the metadata limit. Bounded streaming decompression protects against bombs.
+const MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
+function toBase64(bytes) {
+    let binary = '';
+    for (let i=0;i<bytes.length;i+=16384) binary+=String.fromCharCode(...bytes.subarray(i,i+16384));
+    return btoa(binary);
+}
+async function readBounded(stream, limit) {
+    const reader=stream.getReader(), chunks=[];
+    let total=0;
+    try {
+        for(;;){
+            const {done,value}=await reader.read();
+            if(done) break;
+            total+=value.byteLength;
+            if(total>limit) { await reader.cancel(); throw Error('图谱快照超出解压安全上限'); }
+            chunks.push(value);
+        }
+    } finally { reader.releaseLock(); }
+    const bytes=new Uint8Array(total);
+    let offset=0;
+    for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}
+    return bytes;
+}
+export async function buildBackendBackupEnvelopeAsync(serialized, opts={}) {
+    const plain=buildBackendBackupEnvelope(serialized,opts);
+    if(plain.ok || typeof CompressionStream!=='function' || typeof btoa!=='function') return plain;
+    if(plain.bytes>MAX_UNCOMPRESSED_BYTES) return plain;
+    const graph=stripEmbeddingsFromSerialized(serialized);
+    const raw=new TextEncoder().encode(JSON.stringify(graph));
+    const maxBytes=opts.maxBytes??BACKEND_BACKUP_MAX_BYTES;
+    if(raw.length>MAX_UNCOMPRESSED_BYTES) return plain;
+    try{
+        const stream=new Blob([raw]).stream().pipeThrough(new CompressionStream('gzip'));
+        const compressed=await readBounded(stream,maxBytes);
+        const envelope={schema:2,encoding:'gzip-base64',uid:String(opts.uid||''),
+            ...(opts.ownerChatId?{ownerChatId:String(opts.ownerChatId)}:{}),
+            revision:Number(opts.revision??1),updatedAt:Number(opts.updatedAt??Date.now()),
+            uncompressedBytes:raw.length,graphGzip:toBase64(compressed)};
+        const bytes=utf8ByteLength(JSON.stringify(envelope));
+        return bytes<=maxBytes?{ok:true,envelope,bytes,compressed:true}:plain;
+    }catch{return plain;}
+}
+export async function decodeBackendBackupEnvelope(envelope) {
+    if(!envelope || envelope.schema!==2) return envelope;
+    if(envelope.encoding!=='gzip-base64' || typeof envelope.graphGzip!=='string' ||
+        envelope.graphGzip.length>BACKEND_BACKUP_MAX_BYTES ||
+        !Number.isSafeInteger(envelope.uncompressedBytes)||envelope.uncompressedBytes<0||
+        envelope.uncompressedBytes>MAX_UNCOMPRESSED_BYTES) throw Error('压缩图谱快照格式无效');
+    if(typeof DecompressionStream!=='function') throw Error('浏览器不支持图谱解压，请使用较新浏览器');
+    const input=Uint8Array.from(atob(envelope.graphGzip),c=>c.charCodeAt(0));
+    const raw=await readBounded(new Blob([input]).stream().pipeThrough(new DecompressionStream('gzip')),envelope.uncompressedBytes);
+    if(raw.length!==envelope.uncompressedBytes) throw Error('图谱快照长度不匹配');
+    const graph=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw));
+    if(!graph||!Array.isArray(graph.facts)||!Array.isArray(graph.events)||!Array.isArray(graph.knowledgeEdges)) throw Error('压缩图谱缺少必要字段');
+    const {graphGzip,encoding,uncompressedBytes,...meta}=envelope;
+    return {...meta,schema:1,graph};
+}
