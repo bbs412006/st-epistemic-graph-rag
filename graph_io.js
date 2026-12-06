@@ -13,7 +13,8 @@ export async function importGraphJson(text, targetGraph) {
 
     const npcs = Array.isArray(payload.npcs) ? payload.npcs : [];
     const events = Array.isArray(payload.events) ? payload.events : [];
-    if (!npcs.length && !events.length) throw new Error('JSON 里没有 npcs 或 events');
+    if (!npcs.length && !events.length && !payload.excludedNpcs?.length) throw new Error('JSON 里没有 npcs 或 events');
+    for (const record of Array.isArray(payload.excludedNpcs) ? payload.excludedNpcs : []) targetGraph.excludeNpcRecord?.(record);
 
     for (const n of npcs) {
         const name = typeof n === 'string' ? n : (n?.name || n?.id);
@@ -38,7 +39,7 @@ export async function importGraphJson(text, targetGraph) {
 
     for (const ev of events) {
         const participants = Array.isArray(ev.participants) ? ev.participants : [];
-        for (const p of participants) {
+        for (const p of Array.isArray(ev.trackedNpcs) ? ev.trackedNpcs : participants) {
             const resolved = typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(p) : p;
             targetGraph.ensureNpc(resolved, resolved);
         }
@@ -78,6 +79,7 @@ export async function importGraphJson(text, targetGraph) {
                 timestamp: ev.timestamp || '',
                 location: ev.location || '',
                 participants,
+                ...(Array.isArray(ev.trackedNpcs) && {trackedNpcs:ev.trackedNpcs}),
                 summary: ev.summary || '',
                 ...(ev.floorStamp !== undefined && { floorStamp: ev.floorStamp }),
                 ...(Array.isArray(ev.userMsgPresent) && { userMsgPresent: [...ev.userMsgPresent] }),
@@ -120,6 +122,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
 
     return JSON.stringify({
         factSeq: data.factSeq ?? 0,
+        ...(data.excludedNpcs?.length && {excludedNpcs:data.excludedNpcs}),
         npcs: data.npcs.map(([id, v]) => {
             const hasAbilities = Boolean(v?.abilities?.length);
             const hasAliases = Boolean(v?.aliases?.length);
@@ -136,6 +139,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
             timestamp: ev.timestamp,
             location: ev.location,
             participants: ev.participants,
+            ...(Array.isArray(ev.trackedNpcs) && {trackedNpcs:ev.trackedNpcs}),
             summary: ev.summary,
             ...(ev.floorStamp != null && { floorStamp: ev.floorStamp }),
             ...(Array.isArray(ev.userMsgPresent) && { userMsgPresent: ev.userMsgPresent }),

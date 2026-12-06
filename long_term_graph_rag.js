@@ -387,6 +387,7 @@ export class LongTermEpistemicGraph {
 
     constructor(embeddingService) {
         this.embedder = embeddingService;
+        this.excludedNpcs = new Map(); // author exclusions, persisted per chat
         this.npcs = new Map();             // npcId -> { id, name, aliases, abilities? }
         this.entities = new Map();         // entityName -> Set<factId>
         this.events = new Map();           // eventId -> { id, messageId, timestamp, location, participants, summary, floorStamp, userMsgPresent, backfill? }
@@ -454,8 +455,50 @@ export class LongTermEpistemicGraph {
         return [...result];
     }
 
+    findExcludedNpc(name) {
+        const key = typeof name === 'string' ? name.trim().toLowerCase() : '';
+        if (!key) return null;
+        return [...this.excludedNpcs.values()].find(n => [n.id,n.name,...(n.aliases||[])].some(v => typeof v === 'string' && v.trim().toLowerCase() === key)) || null;
+    }
+
+    excludeNpcRecord(record) {
+        if (!record || typeof record.id !== 'string' || !record.id.trim()) return false;
+        const id = record.id.trim();
+        const clean = {id, name: typeof record.name === 'string' && record.name.trim() ? record.name.trim() : id,
+            aliases: Array.isArray(record.aliases) ? [...new Set(record.aliases.filter(v=>typeof v==='string'&&v.trim()).map(v=>v.trim()))] : []};
+        this.excludedNpcs.set(id,clean);
+        // Keep objective facts, historical presence and other people's testimony intact.
+        // Only the excluded character's personal knowledge is deleted.
+        const blocked = name => Boolean(this.findExcludedNpc(name));
+        for (const [npcId, npc] of this.npcs) {
+            if (blocked(npcId) || blocked(npc.name)) { this.npcs.delete(npcId); this.knowledgeEdges.delete(npcId); }
+        }
+        for (const npcId of this.knowledgeEdges.keys()) if (blocked(npcId)) this.knowledgeEdges.delete(npcId);
+        for (const branches of this.swipeBranches.values()) for (const snap of branches.values()) {
+            snap.edges = snap.edges.filter(([npcId]) => !blocked(npcId));
+        }
+        return true;
+    }
+
+    removeNpc(npcId) {
+        const id = this.resolveNpcId(npcId), npc = this.npcs.get(id);
+        if (!npc) return false;
+        return this.excludeNpcRecord(npc);
+    }
+
+    addTrackedNpc(name) {
+        if (typeof name !== 'string' || !name.trim() || name.trim().length > 120 || GROUP_TERMS.has(name.trim().toLowerCase())) throw Error('请输入明确的角色名称（1–120 字符）');
+        const excluded = this.findExcludedNpc(name);
+        if (excluded) {
+            this.excludedNpcs.delete(excluded.id);
+            return this.registerNpc(excluded.id,excluded.name,excluded.aliases);
+        }
+        return this.registerNpc(name.trim());
+    }
+
     registerNpc(npcId, name = npcId, aliases = []) {
         const resolved = this.resolveNpcId(npcId);
+        if (typeof resolved !== 'string' || !resolved || this.findExcludedNpc(npcId) || this.findExcludedNpc(resolved)) return null;
         const cleanAliases = Array.isArray(aliases)
             ? [...new Set(aliases.filter(a => typeof a === 'string' && a.trim()).map(a => a.trim()))]
             : [];
@@ -479,7 +522,7 @@ export class LongTermEpistemicGraph {
     setAbilities(npcId, values) {
         const abilities = abilityNames(values);
         const resolved = this.ensureNpc(npcId);
-        this.npcs.get(resolved).abilities = abilities;
+        if (resolved) this.npcs.get(resolved).abilities = abilities;
     }
 
     perspectiveFor(npcId) {
@@ -550,13 +593,19 @@ export class LongTermEpistemicGraph {
             ...(coveredPairFloors ? { coveredPairFloors } : {})
         };
 
+        const explicitTracking = Array.isArray(event.trackedNpcs);
+        const tracked = explicitTracking ? new Set(event.trackedNpcs.filter(n=>typeof n==='string'&&n.trim()&&!GROUP_TERMS.has(n.trim().toLowerCase())).map(n=>this.resolveNpcId(n))) : null;
+        if (tracked) {
+            eventRecord.trackedNpcs = [...tracked];
+            for (const id of tracked) this.ensureNpc(id);
+        }
         this.events.set(eventRecord.id, eventRecord);
         if (typeof eventRecord.messageId === 'number' && Array.isArray(eventRecord.participants)) {
             if (!eventRecord.backfill) {
                 this.messagePresence.set(eventRecord.messageId, new Set(eventRecord.participants));
             }
             for (const p of eventRecord.participants) {
-                this.ensureNpc(p);
+                if (!explicitTracking || tracked.has(p) || this.npcs.has(p)) this.ensureNpc(p);
             }
         }
 
@@ -615,7 +664,9 @@ export class LongTermEpistemicGraph {
         }
 
         this.recomputeCurrentStoryTime();
-        return this.applyGrants(epistemicGrants.map(g => ({ learnedAtMsg: eventRecord.messageId, ...g })));
+        // An explicit tracked roster separates scene extras from memory owners.
+        const grants = epistemicGrants.filter(g => g && !this.findExcludedNpc(g.npcId) && (!explicitTracking || this.npcs.has(this.resolveNpcId(g.npcId))));
+        return this.applyGrants(grants.map(g => ({ learnedAtMsg: eventRecord.messageId, ...g })));
     }
 
     ensureBaselineTimeAnchor(rawChat = []) {
@@ -725,7 +776,7 @@ export class LongTermEpistemicGraph {
         learnedAtMsg ??= fact?.messageId;
 
         if (!fact || !resolvedNpc || !Number.isFinite(learnedAtMsg) || fact.messageId > learnedAtMsg) return false;
-        this.ensureNpc(resolvedNpc);
+        if (!this.ensureNpc(resolvedNpc)) return false;
 
         const required = fact.requiresAbilities || [];
         const needsCue = Boolean(fact.subtle) || required.length > 0;
@@ -1574,7 +1625,7 @@ export class LongTermEpistemicGraph {
             this.facts.set(fId, { ...fact });
         }
         for (const [npcId, fId, edge] of targetSnap.edges) {
-            this.ensureNpc(npcId);
+            if (!this.ensureNpc(npcId)) continue;
             this.knowledgeEdges.get(npcId).set(fId, { ...edge });
         }
         if (targetSnap.presence) {
@@ -1815,7 +1866,7 @@ export class LongTermEpistemicGraph {
 
     async buildSceneEpistemicPrompt(sceneNpcs = [], currentMsgId, queryText = '', options = {}) {
         const { topK = 8, maxPromptChars = 3600 } = options;
-        const npcs = [...new Set(sceneNpcs.map(n => this.resolveNpcId(n)).filter(Boolean))];
+        const npcs = [...new Set(sceneNpcs.map(n => this.resolveNpcId(n)).filter(n=>n&&!this.findExcludedNpc(n)))];
         if (!npcs.length) return '';
 
         const factHolders = new Map(); // factId -> { holders: Set<npc>, items: Map<npc, item> }
@@ -1991,6 +2042,7 @@ export class LongTermEpistemicGraph {
         };
         return {
             factSeq: this.factSeq,
+            ...(this.excludedNpcs.size ? {excludedNpcs:[...this.excludedNpcs.values()].map(n=>({...n,aliases:[...n.aliases]}))} : {}),
             npcs: Array.from(this.npcs.entries()),
             entities: Array.from(this.entities.entries()).map(([k, set]) => [k, Array.from(set)]),
             events: Array.from(this.events.entries()),
@@ -2024,6 +2076,7 @@ export class LongTermEpistemicGraph {
 
     deserialize(data) {
         if (!data) return;
+        this.excludedNpcs = new Map();
         this.npcs = new Map(data.npcs || []);
         this.entities = new Map((data.entities || []).map(([k, arr]) => [k, new Set(arr)]));
         this.events = new Map(data.events || []);
@@ -2086,6 +2139,7 @@ export class LongTermEpistemicGraph {
                 }
             ]))
         ]));
+        for (const record of Array.isArray(data.excludedNpcs) ? data.excludedNpcs : []) this.excludeNpcRecord(record);
         this.recomputeCurrentStoryTime();
     }
 }

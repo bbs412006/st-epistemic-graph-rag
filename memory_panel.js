@@ -210,6 +210,10 @@ function legacyVectorBarHtml(inspector = {}) {
 
 function memoriesTabHtml() {
     return `<section class="egm-tabpanel" data-tabpanel="memories" role="tabpanel">
+      <div class="egm-settings-card" data-wb="npcManagement">
+        <div class="egm-actions"><input class="text_pole" type="text" maxlength="120" data-wb="newNpcName" placeholder="输入重要角色名（可重新登记已删除角色）"><button type="button" class="menu_button" data-action="addNpc">添加人物</button></div>
+        <div class="egm-hint-text" data-wb="excludedNpcList"></div>
+      </div>
       <div class="egm-empty-hero" data-wb="emptyState" hidden>
         <div class="egm-empty-icon" aria-hidden="true">✦</div>
         <p class="egm-empty-title">当前聊天还没有角色记忆</p>
@@ -230,6 +234,7 @@ function memoriesTabHtml() {
             <input class="text_pole" type="text" data-wb="abilities" placeholder="逗号分隔，如：辨音, 开锁">
           </label>
           <button class="menu_button egm-btn-sm egm-meta-save" type="button" data-action="saveNpcMeta" title="保存角色信息">保存</button>
+          <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteNpc" title="删除当前角色及个人记忆，保留其他角色记忆">删除人物</button>
         </div>
 
         <div class="egm-filter-bar">
@@ -571,6 +576,15 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const inspector = state.inspector || {};
     const npcs = Array.isArray(inspector.npcs) ? inspector.npcs : [];
     const totalFacts = Number(inspector.factCount ?? state.factCount) || 0;
+    const excludedList = panel.querySelector('[data-wb="excludedNpcList"]');
+    if(excludedList) {
+        const names=(inspector.excludedNpcs||[]).map(n=>n.name||n.id);
+        excludedList.textContent=names.length?'已排除自动登记：'+names.join('、')+'。手动添加同名角色可重新登记（旧个人记忆不恢复）。':'删除人物后不会自动重新登记；不会删除其他角色的记忆。';
+    }
+    const management=panel.querySelector('[data-wb="npcManagement"]');
+    if(management) management.hidden=!state.hasChat;
+    const deleteBtn=panel.querySelector('[data-action="deleteNpc"]');
+    if(deleteBtn) deleteBtn.disabled=!npcs.length||!state.hasChat||Boolean(state.running);
 
     if (totalFacts === 0 && !npcs.length) {
         selectedNpcId = '';
@@ -925,6 +939,24 @@ async function handleClick(event) {
         if (action === 'gotoBackfill') {
             switchTab('backfill');
             return;
+        }
+        if(action==='addNpc') {
+            const input=root()?.querySelector('[data-wb="newNpcName"]');
+            const id=await actions.addNpc(input?.value||'');
+            if(!id) throw Error('添加失败，聊天可能已经切换');
+            selectedNpcId=id;
+            if(input) input.value='';
+            setNotice('✓ 已登记人物「'+id+'」','ok');
+            refreshMemoryPanel(); return;
+        }
+        if(action==='deleteNpc') {
+            const id=selectedNpcId;
+            if(!id) return;
+            if(!globalThis.confirm('删除人物「'+id+'」及其个人记忆？其他角色记忆和剧情事实保留，后续不会自动重新登记。此操作不会恢复旧个人记忆。')) return;
+            if(!await actions.deleteNpc(id)) throw Error('删除失败，聊天可能已经切换');
+            selectedNpcId='';
+            setNotice('✓ 已删除人物「'+id+'」并阻止自动重新登记','ok');
+            refreshMemoryPanel(); return;
         }
         if (action === 'selectNpc') {
             selectedNpcId = button.dataset.npcId || '';

@@ -405,6 +405,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                     timestamp: eventStoryTime || `第${messageId}楼`,
                     location: payload.location || '',
                     participants: cleanedParticipants,
+                    ...(Array.isArray(payload.trackedNpcs) && {trackedNpcs:payload.trackedNpcs.filter(n=>typeof n==='string' && !isFilteredCardTitle(n))}),
                     summary: payload.summary || '',
                     floorStamp: options.stamp ?? null,
                     userMsgPresent: cleanedUserPresent,
@@ -504,6 +505,7 @@ function resolveSceneNpcs(rawChat) {
         const pres = graph.messagePresence.get(i);
         if (pres?.size) {
             for (const p of pres) {
+                if (!graph.npcs.has(p)) continue;
                 picked.add(p);
                 if (picked.size >= 4) break;
             }
@@ -641,6 +643,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             const knownNames = [...graph.npcs.keys()].slice(0, 20).join(', ');
             extraConstraints.push(`- Known NPCs already in this graph: ${knownNames}. Reuse these exact names for returning characters instead of inventing aliases or using card titles.`);
         }
+        const excludedNames = [...graph.excludedNpcs.values()].map(n=>n.name).slice(0,50);
+        if (excludedNames.length) extraConstraints.push(`- Author excluded these memory owners: ${JSON.stringify(excludedNames)}. Do not register or grant them memory. Their narrative actions and physical presence may still be recorded.`);
         extraConstraints.push(
             `- Grant each fact only to named characters who directly experienced it or learned it through an explicit in-story source. A card or world name is not itself evidence that everyone knows its contents.`,
             `- Keep fact visibility scoped to each NPC's actual knowledge; do not grant world-level facts to all characters by default.`
@@ -770,7 +774,9 @@ async function startBackfill(mode = 'gap') {
             : targetBatch.map((s, i) => 'SOURCE ' + i + '\n' + s.text).join('\n\n');
         const liveAnchor = graph.timeAnchor || timeAnchor;
         const anchorHeader = `TIMELINE ANCHOR: baseline="${liveAnchor.baseLabel}", latest="${liveAnchor.currentLabel}"`;
-        const prompt = `${anchorHeader}\n\n${rawPrompt}`;
+        const roster = [...graph.npcs.keys()].slice(0,50);
+        const excluded = [...graph.excludedNpcs.values()].map(n=>n.name).slice(0,50);
+        const prompt = `${anchorHeader}\nKnown memory owners (reuse names, do not invent knowledge): ${JSON.stringify(roster)}\nAuthor-excluded memory owners (do not register or grant): ${JSON.stringify(excluded)}\n\n${rawPrompt}`;
         const raw = await generateSummary(apiCfg, {
             systemPrompt: attemptSysPrompt,
             prompt,
@@ -1259,6 +1265,7 @@ Write fact content, entities, and keywords in the story's primary language.
 
 <ta_graph_delta>
 {"present":["<characters physically present in this scene>"],
+ "trackedNpcs":["<significant named or recurring identifiable characters newly appearing or mentioned this turn; not incidental extras>"],
  "userPresent":["<characters who directly heard the user's preceding message, optional>"],
  "storyTime":"<concrete story time (e.g. 第1天·夜晚 / 2026年5月3日 21:30)>",
  "location":"<place>",
@@ -1272,7 +1279,7 @@ Write fact content, entities, and keywords in the story's primary language.
 
 Rules:
 1. facts = only events that actually happened this turn. Never invent them. Always fill concrete "storyTime" with an explicit day count or date (e.g. "第1天·雨夜" -> "第2天·清晨" or "2026年5月3日·夜", never just "晚上" or "第X楼"); if the opening turn did not specify a date or time of day, establish a clear baseline anchor on turn 1 (e.g. 第1天·开场 or 第1天·雨夜) and advance it chronologically without going backwards (unless an explicit flashback).
-2. grants = only characters who could actually know that fact. An absent character gets no grant.
+2. grants = only characters who could actually know that fact. An absent character gets no grant. Keep physical presence separate from memory registration: trackedNpcs includes plot-relevant named/recurring characters even if they gain no facts this turn, including important off-screen mentions. Incidental unnamed passersby, generic guards, waiters and crowds may be in present or facts but should not become memory owners or receive grants unless individually significant and consistently identifiable. Never invent a name; use an established unique title for a genuinely important unnamed character.
 3. Partial disclosure: if A tells B only part of the truth, grant B the fact with "distortedContent" set to exactly what B heard.
 4. A fact that replaces an earlier state (item moved, person killed, promise broken) must set supersedesFactId (you may reference existing facts by shortId like "f1").
 5. Off-screen knowledge propagation (supports shortId like "f1"):
@@ -1374,6 +1381,7 @@ function buildInspectorState() {
     return {
         chatId: currentChatId(),
         activeSpeaker: resolveActiveNpc(),
+        excludedNpcs: [...graph.excludedNpcs.values()].map(n=>({id:n.id,name:n.name})),
         npcs: Array.from(graph.npcs.values()).map(n => ({
             id: n.id,
             name: n.name,
@@ -1506,11 +1514,33 @@ const wandActions = {
             unauthorizedSecretCount
         };
     },
+    async addNpc(name) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) throw Error('请先打开聊天并结束记忆任务');
+        return enqueueGraphWrite(chatId, async()=>{
+            const id=graph.addTrackedNpc(name);
+            if (!id) throw Error('角色添加失败');
+            await persistCurrentGraph(chatId);
+            updateStatus();
+            return id;
+        });
+    },
+    async deleteNpc(npcId) {
+        const chatId=currentChatId();
+        if (!chatId || chatId!==activeGraphChatId || backfillJob) throw Error('请先打开聊天并结束记忆任务');
+        return enqueueGraphWrite(chatId, async()=>{
+            const ok=graph.removeNpc(npcId);
+            if(ok) await persistCurrentGraph(chatId);
+            updateStatus();
+            return ok;
+        });
+    },
     async saveNpcMeta(npcId, { aliases = [], abilities = [] } = {}) {
         const chatId = currentChatId();
         if (!npcId || !chatId || chatId !== activeGraphChatId || backfillJob) return false;
         return enqueueGraphWrite(chatId, async () => {
             const resolved = graph.registerNpc(npcId, npcId, []);
+            if (!resolved) return false;
             const npcObj = graph.npcs.get(resolved);
             if (npcObj) {
                 npcObj.aliases = Array.isArray(aliases) ? [...new Set(aliases.map(a => String(a).trim()).filter(Boolean))] : [];
