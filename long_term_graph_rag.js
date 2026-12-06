@@ -803,7 +803,7 @@ export class LongTermEpistemicGraph {
                     if (!ev?.participants?.includes(resolvedNpc)) return false;
                 } else {
                     const floorEv = Array.from(this.events.values()).find(
-                        e => e.messageId === learnedAtMsg && e.participants?.includes(resolvedNpc)
+                        e => !e.npcRepair && e.messageId === learnedAtMsg && e.participants?.includes(resolvedNpc)
                     );
                     if (!floorEv || typeof noticedCue !== 'string' || !noticedCue.trim()) return false;
                 }
@@ -826,7 +826,7 @@ export class LongTermEpistemicGraph {
                         }
                         const srcPresent = this.messagePresence.get(learnedAtMsg)?.has(resolvedSourceNpc) ||
                             Array.from(this.events.values()).some(
-                                e => e.messageId === learnedAtMsg && e.participants?.includes(resolvedSourceNpc)
+                                e => !e.npcRepair && e.messageId === learnedAtMsg && e.participants?.includes(resolvedSourceNpc)
                             );
                         if (hasOriginalHolder || !srcPresent) return false;
                     } else {

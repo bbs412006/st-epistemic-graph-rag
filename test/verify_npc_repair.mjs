@@ -29,3 +29,7 @@ const onlyRepair=new LongTermEpistemicGraph();onlyRepair.registerNpc('甲');awai
 saved.rollbackFloor(2);assert.equal(saved.knowledgeEdges.get('甲').size,0);
 assert.throws(()=>decodeNpcRepair('{"items":[]}',[sources[2]],g.npcs.get('甲')),/来源/);
 console.log('[PASS] per-NPC repair: candidate scope, evidence, isolation, dedup, recall, archive and rollback');
+
+// A personal repair event must never fabricate physical presence for later grants.
+await onlyRepair.ingestEvent({event:{id:'older',messageId:0,participants:['乙']},facts:[{id:'secret-before',content:'旧秘密',isSecret:true}]});
+assert.equal(onlyRepair.grantKnowledge({npcId:'甲',factId:'secret-before',sourceType:'WITNESS',learnedAtMsg:2,noticedCue:'看到'}),false);
