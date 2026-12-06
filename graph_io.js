@@ -83,7 +83,8 @@ export async function importGraphJson(text, targetGraph) {
                 summary: ev.summary || '',
                 ...(ev.floorStamp !== undefined && { floorStamp: ev.floorStamp }),
                 ...(Array.isArray(ev.userMsgPresent) && { userMsgPresent: [...ev.userMsgPresent] }),
-                ...(ev.backfill && { backfill: ev.backfill })
+                ...(ev.backfill && { backfill: ev.backfill }),
+                ...(ev.npcRepair && {npcRepair:ev.npcRepair})
             },
             facts: cleanFacts
         });
@@ -144,6 +145,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
             ...(ev.floorStamp != null && { floorStamp: ev.floorStamp }),
             ...(Array.isArray(ev.userMsgPresent) && { userMsgPresent: ev.userMsgPresent }),
             ...(ev.backfill && { backfill: ev.backfill }),
+            ...(ev.npcRepair && {npcRepair:ev.npcRepair}),
             facts: (factsByEvent.get(ev.id) || []).map(([, f]) => ({
                 id: f.id,
                 ...(f.shortId && { shortId: f.shortId }),

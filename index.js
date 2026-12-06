@@ -8,6 +8,7 @@ import {
 } from '../../../../script.js';
 import { GraphStorage } from './db_store.js';
 import { auditMemory } from './memory_audit.js';
+import { chooseNpcRepairSources, buildNpcRepairPrompt, decodeNpcRepair, applyNpcRepair, npcRepairRules } from './npc_repair.js';
 import { encryptProviderKey, decryptProviderKey, sameVaultBinding, validVault } from './provider_vault.js';
 import { confirmProviderSettingsSave, enqueueProviderSave } from './provider_settings_save.js';
 import { EmbeddingService } from './embedding_service.js';
@@ -935,6 +936,81 @@ async function startBackfill(mode = 'gap') {
     }
 }
 
+async function startNpcRepair(npcId, mode='smart') {
+    if (backfillJob) throw Error('请先结束当前记忆任务');
+    const ctx=getContext(), chatId=ctx?.chatId;
+    const target=graph.resolveNpcId(npcId);
+    if(!chatId||chatId!==activeGraphChatId||!Array.isArray(ctx.chat)||!graph.npcs.has(target)) throw Error('请先打开聊天并选择人物');
+    if(!['smart','full'].includes(mode)) throw Error('无效补缺范围');
+    const controller=typeof AbortController==='function'?new AbortController():null;
+    const job=backfillJob={chatId,stop:false,controller,npcId:target,kind:'npcRepair'};
+    const bookName=summaryBook(ctx), settings=getSettings(), filter=currentStoryFilter(settings);
+    const config={...settings.summaryApi};
+    const active=()=>backfillJob===job&&!job.stop&&currentChatId()===chatId&&activeGraphChatId===chatId;
+    const progress=message=>{if(backfillJob===job&&currentChatId()===chatId)setMemoryProgress(message);};
+    const total={added:0,reused:0,duplicates:0,rejected:0,scanned:0,sources:0};
+    async function readSources() {
+        const live=getContext();
+        if(!active()||summaryBook(live)!==bookName) throw Error('聊天或总结书已切换');
+        const book=bookName?await live.loadWorldInfo(bookName):null;
+        if(!active()) throw Error('补缺已停止或聊天已切换');
+        if(bookName&&!book)throw Error('无法读取当前聊天总结书');
+        return planSources(getContext(),bookName,book,false,{tailReserve:0,storyFilter:filter});
+    }
+    try {
+        progress('正在寻找「'+target+'」的历史记忆来源…');
+        const all=await readSources();
+        const sources=chooseNpcRepairSources(all,graph,target,mode);
+        total.sources=sources.length;
+        if(!sources.length) {
+            progress('「'+target+'」未找到候选来源；可尝试完整扫描或补充人物别名');
+            return total;
+        }
+        for(let offset=0;offset<sources.length&&active();) {
+            const batch=[sources[offset++]];
+            if(offset<sources.length&&batch[0].text.length+sources[offset].text.length<=7000)batch.push(sources[offset++]);
+            progress('「'+target+'」智能补缺 '+total.scanned+'/'+sources.length+' · 新增 '+total.added+' · 补授 '+total.reused);
+            const sys=buildBackfillSystemPrompt(npcRepairRules,{mode:config.mode,customSystemPrefix:config.customSystemPrefix});
+            const raw=await generateSummary(config,{systemPrompt:sys,prompt:buildNpcRepairPrompt(graph,target,batch),signal:controller?.signal,timeoutMs:300000},ctx);
+            if(!active())break;
+            const decoded=decodeNpcRepair(raw,batch,graph.npcs.get(target));
+            const applied=await enqueueGraphWrite(chatId,async()=>{
+                if(!active())return false;
+                const latest=await readSources();
+                const stamps=new Map(latest.map(s=>[s.key,s.stamp]));
+                if(batch.some(s=>stamps.get(s.key)!==s.stamp))throw Error('剧情来源已编辑或换页，请重新补缺');
+                if(!active())return false;
+                const staged=new LongTermEpistemicGraph(embedder);
+                staged.deserialize(graph.serialize({binaryEmbeddings:true}));
+                const res=await applyNpcRepair(staged,target,decoded);
+                if(!active())return false;
+                if(res.added||res.reused){
+                    const data=staged.serialize({binaryEmbeddings:true});
+                    if(!await persistSerializedData(chatId,data))throw Error('补缺保存失败');
+                    if(currentChatId()===chatId&&activeGraphChatId===chatId)graph.deserialize(data);
+                }
+                return res;
+            });
+            if(!applied)break;
+            for(const key of ['added','reused','duplicates','rejected'])total[key]+=applied[key];
+            total.scanned+=batch.length;
+            if(active()&&mounted)updateStatus();
+        }
+        progress('「'+target+'」'+(job.stop?'已停止':'补缺完成')+' · 扫描 '+total.scanned+'/'+total.sources+' · 新增 '+total.added+' · 补授 '+total.reused+' · 跳过重复 '+total.duplicates+' · 依据不足 '+total.rejected);
+        return total;
+    }catch(err){
+        if(job.stop||!active()) {
+            progress('「'+target+'」补缺已停止 · 已保存 '+(total.added+total.reused)+' 条');
+            return total;
+        }
+        progress('「'+target+'」补缺暂停：'+(err?.message||String(err))+' · 已保存 '+(total.added+total.reused)+' 条');
+        throw err;
+    }finally{
+        if(backfillJob===job)backfillJob=null;
+        refreshMemoryPanel();syncHaroFab();
+    }
+}
+
 async function reindexVectors() {
     const chatId = getContext()?.chatId;
     if (!chatId || chatId !== activeGraphChatId || backfillJob) return;
@@ -1419,7 +1495,7 @@ const wandActions = {
         const skipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
         return {
             chatName: ctx?.chatId || '', hasChat, progress: memoryProgress,
-            running: !!backfillJob, mode: s.backfillMode, profiles,
+            running: !!backfillJob, npcRepairTarget:backfillJob?.kind==='npcRepair'?backfillJob.npcId:'', mode: s.backfillMode, profiles,
             factCount: hasChat ? graph.facts.size : 0,
             vectorCount: hasChat && space ? [...graph.facts.values()].filter(f => f.embedding?.length && f.embeddingSpace === space).length : 0,
             summaryApi: { ...s.summaryApi }, vectorApi: { ...s.vectorApi },
@@ -1826,7 +1902,7 @@ const wandActions = {
     },
     previewBackfillFloor,
     formatBackfillSkipSummary,
-    start: startBackfill, stop: stopMemoryJob, reindex: reindexVectors,
+    start: startBackfill, stop: stopMemoryJob, reindex: reindexVectors, repairNpc:startNpcRepair,
 };
 
 function panelHtml() {

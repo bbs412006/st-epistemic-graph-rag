@@ -601,7 +601,7 @@ export class LongTermEpistemicGraph {
         }
         this.events.set(eventRecord.id, eventRecord);
         if (typeof eventRecord.messageId === 'number' && Array.isArray(eventRecord.participants)) {
-            if (!eventRecord.backfill) {
+            if (!eventRecord.backfill && !eventRecord.npcRepair) {
                 this.messagePresence.set(eventRecord.messageId, new Set(eventRecord.participants));
             }
             for (const p of eventRecord.participants) {
@@ -703,6 +703,7 @@ export class LongTermEpistemicGraph {
         if (!this.timeAnchor) return null;
         const timedItems = [];
         for (const ev of this.events.values()) {
+            if (ev.npcRepair) continue;
             const label = normalizeStoryTime(ev.timestamp);
             if (label) {
                 timedItems.push({
@@ -713,6 +714,7 @@ export class LongTermEpistemicGraph {
             }
         }
         for (const fact of this.facts.values()) {
+            if (this.events.get(fact.eventId)?.npcRepair) continue;
             const label = normalizeStoryTime(fact.timestamp);
             if (label) {
                 timedItems.push({
@@ -1377,6 +1379,7 @@ export class LongTermEpistemicGraph {
         const unauthorizedByFloor = new Map();
 
         for (const fact of this.facts.values()) {
+            if (this.events.get(fact.eventId)?.npcRepair) continue; // personal repair must not change global masking
             const edge = edges?.get(fact.id);
             if (!fact.isSecret && !fact.subtle && !fact.requiresAbilities?.length && !fact.inferenceTarget && !edge?.distortedContent) continue;
             if (!edge || edge.learnedAtMsg > fact.messageId || edge.distortedContent ||
@@ -1513,7 +1516,7 @@ export class LongTermEpistemicGraph {
         const removedEventIds = new Set();
         const pairedFloorsToClear = new Set();
         for (const [evId, ev] of this.events) {
-            if (!ev.backfill && ev.messageId === floorIndex) {
+            if (!ev.backfill && (ev.messageId === floorIndex || ev.npcRepair?.refs?.some(([i])=>i===floorIndex))) {
                 removedEventIds.add(evId);
                 if (Array.isArray(ev.coveredPairFloors)) {
                     for (const pIdx of ev.coveredPairFloors) {
@@ -1558,7 +1561,7 @@ export class LongTermEpistemicGraph {
         const snapCoveredPairs = [];
         const seenPairFloors = new Set();
         for (const [evId, ev] of this.events) {
-            if (!ev.backfill && ev.messageId === floorIndex) {
+            if (!ev.backfill && !ev.npcRepair && ev.messageId === floorIndex) {
                 snapEventIds.add(evId);
                 snapEvents.push([
                     evId,
@@ -1581,6 +1584,7 @@ export class LongTermEpistemicGraph {
         const snapFacts = [];
         const snapFactIds = new Set();
         for (const [fId, fact] of this.facts) {
+            if (this.events.get(fact.eventId)?.npcRepair) continue; // re-review edited/swiped sources, never restore stale repair
             if (snapEventIds.has(fact.eventId) || (!this.events.get(fact.eventId)?.backfill && fact.messageId === floorIndex)) {
                 snapFactIds.add(fId);
                 snapFacts.push([fId, { ...fact }]);
@@ -1589,6 +1593,7 @@ export class LongTermEpistemicGraph {
         const snapEdges = [];
         for (const [npcId, npcEdges] of this.knowledgeEdges) {
             for (const [fId, edge] of npcEdges) {
+                if (this.events.get(this.facts.get(fId)?.eventId)?.npcRepair) continue;
                 if (snapFactIds.has(fId) || edge.learnedAtMsg === floorIndex) {
                     snapEdges.push([npcId, fId, { ...edge }]);
                 }
@@ -1653,6 +1658,9 @@ export class LongTermEpistemicGraph {
         for (const ev of this.events.values()) {
             if (typeof ev.messageId === 'number' && ev.messageId > deletedIndex) {
                 ev.messageId -= 1;
+            }
+            if (Array.isArray(ev.npcRepair?.refs)) {
+                ev.npcRepair.refs = ev.npcRepair.refs.map(([idx,stamp])=>[idx>deletedIndex?idx-1:idx,stamp]);
             }
             if (Array.isArray(ev.backfill?.refs)) {
                 ev.backfill.refs = ev.backfill.refs

@@ -1244,6 +1244,7 @@ export function updateCoverage(graph, sources) {
     const retained = new Set();
     const realtimeCovered = new Set();
     for (const event of graph.events.values()) {
+        if (event.npcRepair) continue; // per-character review is not global coverage
         if (event.backfill?.usable) {
             for (const [i] of event.backfill.refs || []) retained.add(i);
         } else if (!event.backfill) {

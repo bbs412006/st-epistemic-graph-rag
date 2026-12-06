@@ -237,6 +237,11 @@ function memoriesTabHtml() {
           <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteNpc" title="删除当前角色及个人记忆，保留其他角色记忆">删除人物</button>
         </div>
 
+        <div class="egm-settings-card" data-wb="npcRepair">
+          <div class="egm-actions"><select class="text_pole" data-wb="npcRepairMode" aria-label="人物补缺范围"><option value="smart">智能筛选（推荐）</option><option value="full">完整扫描（更耗 API）</option></select><button class="menu_button egm-btn-primary" type="button" data-action="repairNpc">当前人物智能补缺</button><button class="menu_button" type="button" data-action="stopNpcRepair" hidden>停止补缺</button></div>
+          <p class="egm-hint-text">只补当前人物缺失的记忆；复用总结接口，可能消耗 API 额度。已知事实不覆盖，其他人物不补写。</p>
+          <div data-wb="npcRepairProgress" aria-live="polite"></div>
+        </div>
         <div class="egm-filter-bar">
           <input class="text_pole egm-search-input" type="search" data-wb="search" value="${escapeHtml(memorySearchQuery)}" placeholder="搜索当前角色记忆关键词…">
           <div class="egm-filter-pills" role="group" aria-label="筛选记忆类型">
@@ -585,6 +590,12 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     if(management) management.hidden=!state.hasChat;
     const deleteBtn=panel.querySelector('[data-action="deleteNpc"]');
     if(deleteBtn) deleteBtn.disabled=!npcs.length||!state.hasChat||Boolean(state.running);
+    const repairBtn=panel.querySelector('[data-action="repairNpc"]');
+    if(repairBtn) repairBtn.disabled=!npcs.length||!state.hasChat||Boolean(state.running)||isApiDirty();
+    const stopRepair=panel.querySelector('[data-action="stopNpcRepair"]');
+    if(stopRepair) stopRepair.hidden=!state.npcRepairTarget;
+    const repairProgress=panel.querySelector('[data-wb="npcRepairProgress"]');
+    if(repairProgress) repairProgress.textContent=(state.npcRepairTarget||String(state.progress||'').includes('补缺'))?state.progress||'':'';
 
     if (totalFacts === 0 && !npcs.length) {
         selectedNpcId = '';
@@ -968,11 +979,19 @@ async function handleClick(event) {
             renderWorkbench(actions?.getState?.(), { listOnly: true });
             return;
         }
-        if ((action === 'start' || action === 'reindex') && isApiDirty()) {
+        if ((action === 'start' || action === 'reindex' || action==='repairNpc') && isApiDirty()) {
             setNotice('请先保存自定义接口设置再运行', 'error', 0);
             return;
         }
-        if (action === 'start') {
+        if (action==='repairNpc') {
+            const id=selectedNpcId;
+            if(!id)throw Error('请选择要补缺的人物');
+            const mode=root()?.querySelector('[data-wb="npcRepairMode"]')?.value||'smart';
+            if(!globalThis.confirm('为「'+id+'」进行'+(mode==='full'?'完整扫描':'智能筛选')+'补缺？将调用总结模型，可能产生 API 费用。已保存记忆不会覆盖。'))return;
+            await actions.repairNpc(id,mode);
+        } else if(action==='stopNpcRepair') {
+            await actions.stop();
+        } else if (action === 'start') {
             await actions.start(root().querySelector('[name="egm-mode"]:checked')?.value || 'gap');
         } else if (action === 'stop') {
             await actions.stop();
