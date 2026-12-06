@@ -24,6 +24,7 @@ import {
     extractQueryFloorText,
     describeAssistantStoryBody,
     filterConvertedArchive,
+    inspectTransamArchive,
     extractJsonPayload,
     extractLastJsonPayload,
     buildEscapedBackfillPrompt,
@@ -73,6 +74,8 @@ const defaultSettings = {
     steppedWindow: true,
     maxPromptChars: 3200,
     hideUnresolvedLedger: false,
+    transamWindowOwner: 'auto',
+    transamArchivePolicy: 'compatible',
     autoSeed: false,
     debugLog: false,
     backfillMode: 'gap',
@@ -102,6 +105,7 @@ let writeQueue = Promise.resolve();
 let activeWriteContext = null;
 let backfillJob = null;
 let lastBackfillDiagnostics = null;
+let transamReport = null;
 let memoryProgress = '可开始或继续当前聊天的回填';
 let lastProbeStatus = 'idle';
 const probedChatIds = new Set();
@@ -521,6 +525,10 @@ function resolveSceneNpcs(rawChat) {
     return [...picked];
 }
 
+function transamWindowCoordinated(ctx, settings = getSettings()) {
+    return settings.transamWindowOwner !== 'haro' && (detectTransAmKernel() || Boolean(ctx?.chatMetadata?.ta_big_summary_v1) || ctx?.chat?.some(m=>m?.extra?.transam_summary_hidden===true || m?.extra?.transam_history_window));
+}
+
 globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort, type) {
     clearGenerationPrompts();
     const myEpoch = ++generationEpoch;
@@ -672,7 +680,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         }
     }
 
-    if (s.autoHideCoveredFloors && Array.isArray(rawChat) && context?.chatId === activeGraphChatId) {
+    if (!transamWindowCoordinated(context,s) && s.autoHideCoveredFloors && Array.isArray(rawChat) && context?.chatId === activeGraphChatId) {
         const targets = computeSteppedHideTargets(rawChat, graph, {
             recentWindow: s.recentWindowSize,
             steppedWindow: Boolean(s.steppedWindow),
@@ -684,7 +692,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         }
     }
 
-    if (cutoff > 0) {
+    if (cutoff > 0 && !transamWindowCoordinated(context,s)) {
         for (let i = Math.min(cutoff, chat.length) - 1; i >= 0; i--) {
             if (graph.isCoveredFloor(precomputedFloors[i], chat[i], rawChat)) {
                 chat.splice(i, 1);
@@ -697,7 +705,8 @@ async function filterOutgoingArchive(data) {
     const ctx = getContext();
     const s = getSettings();
     if (s.enabled && activeGraphChatId && activeGraphChatId === ctx?.chatId && (resolveActiveNpc() || s.speakerMode === 'scene')) {
-        await filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger: Boolean(s.hideUnresolvedLedger) });
+        const report=await filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger: Boolean(s.hideUnresolvedLedger), strictArchive:s.transamArchivePolicy==='strict', requireKnowledge:true });
+        if(report && currentChatId()===ctx.chatId) { transamReport={...report,chatId:ctx.chatId}; refreshMemoryPanel(); }
     }
 }
 
@@ -890,6 +899,7 @@ async function startBackfill(mode = 'gap') {
                 for (const id of replace) staged.events.delete(id);
                 for (const item of decoded) {
                     item.event.backfill.usable = item.facts.length > 0;
+                    item.event.backfill.archiveComplete = item.facts.length>0 && item.skippedCount===0;
                     await staged.ingestEvent(item);
                 }
                 if (embedder.enabled && typeof staged.ensureDistortedEmbeddings === 'function') {
@@ -955,7 +965,7 @@ async function startNpcRepair(npcId, mode='smart') {
         const book=bookName?await live.loadWorldInfo(bookName):null;
         if(!active()) throw Error('补缺已停止或聊天已切换');
         if(bookName&&!book)throw Error('无法读取当前聊天总结书');
-        return planSources(getContext(),bookName,book,false,{tailReserve:0,storyFilter:filter});
+        return planSources(getContext(),bookName,book,false,{tailReserve:0,storyFilter:filter,rawFirst:true});
     }
     try {
         progress('正在寻找「'+target+'」的历史记忆来源…');
@@ -1379,7 +1389,7 @@ function setDomMessageGhost(floor, hidden) {
 
 async function syncGhostHiddenFloors(ctx = getContext(), { save = true } = {}) {
     const s = getSettings();
-    if (!s.enabled || !s.autoHideCoveredFloors) return [];
+    if (!s.enabled || !s.autoHideCoveredFloors || transamWindowCoordinated(ctx,s)) return [];
     if (!ctx?.chatId || ctx.chatId !== activeGraphChatId || !Array.isArray(ctx.chat)) return [];
     const targets = computeSteppedHideTargets(ctx.chat, graph, {
         recentWindow: s.recentWindowSize,
@@ -1471,6 +1481,7 @@ function buildInspectorState() {
         pluginHiddenCount: pluginHidden,
         totalHiddenCount: totalHidden,
         autoHideCoveredFloors: Boolean(getSettings().autoHideCoveredFloors),
+        transam: {detected:detectTransAmKernel(),book:summaryBook(getContext()||{}),coordinated:transamWindowCoordinated(getContext()),report:transamReport?.chatId===currentChatId()?transamReport:null},
         backendSyncStatus,
         backendSyncBytes,
         backendSyncError,
@@ -1519,9 +1530,13 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
         for (const key of allowed) {
-            if (patch[key] !== undefined) s[key] = patch[key];
+            if (patch[key] !== undefined) {
+                if(key==='transamWindowOwner'&&!['auto','haro'].includes(patch[key]))continue;
+                if(key==='transamArchivePolicy'&&!['compatible','strict'].includes(patch[key]))continue;
+                s[key] = patch[key];
+            }
         }
         if (typeof saveSettings === 'function') {
             try {
@@ -1549,6 +1564,20 @@ const wandActions = {
         updateStatus();
         return { ...s };
     },
+    async inspectTransam() {
+        const ctx=getContext(), id=ctx?.chatId, name=summaryBook(ctx||{});
+        if(!id||id!==activeGraphChatId)throw Error('当前聊天尚未载入');
+        if(!name)throw Error('未发现当前聊天绑定的三红总结书');
+        const book=await ctx.loadWorldInfo(name);
+        if(!book||currentChatId()!==id||summaryBook(getContext()||{})!==name)throw Error('总结书不可用或聊天已切换');
+        const report=inspectTransamArchive(ctx,name,book,graph);
+        transamReport={...report,chatId:id}; refreshMemoryPanel(); return report;
+    },
+    async syncTransam() {
+        if(!summaryBook(getContext()||{}))throw Error('未发现三红总结书');
+        await startBackfill('book');
+        return wandActions.inspectTransam();
+    },
     inspectNpc(npcId) {
         const target = npcId || resolveActiveNpc() || graph.npcs.keys().next().value || '';
         if (!target) return { npcId: '', name: '', aliases: [], abilities: [], items: [], unauthorizedSecretCount: 0 };
@@ -1565,6 +1594,7 @@ const wandActions = {
                 messageId: fact.messageId,
                 orderIndex: Number.isInteger(fact.orderIndex) ? fact.orderIndex : 0,
                 storyTime: graph.normalizeStoryTime(fact.timestamp),
+                repairSource: graph.events.get(fact.eventId)?.npcRepair || null,
                 content: fact.content,
                 distortedContent: edge.distortedContent || null,
                 isSecret: Boolean(fact.isSecret),
@@ -2295,6 +2325,7 @@ jQuery(async () => {
                 backendSyncBytes = 0;
                 backendSyncError = '';
                 lastProbeStatus = 'idle';
+                transamReport=null;
                 floorSwipeMap.clear();
                 lastChatFloorStamps = [];
                 setMemoryProgress('可开始或继续当前聊天的回填');

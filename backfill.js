@@ -932,10 +932,12 @@ function invalidStoryFilterError(result) {
     });
 }
 
-export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve = 0, storyFilter = null, diagnostics = null } = {}) {
+export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve = 0, storyFilter = null, diagnostics = null, rawFirst = false } = {}) {
     const isOnlyBook = onlyBook === true || onlyBook === 'book';
     const sources = bookName && bookName === summaryBook(ctx) ? bookSources(bookName, book, ctx.chat) : [];
     const archived = new Set(sources.flatMap(s => s.refs.map(([i]) => i)));
+    const archiveSources = sources.slice();
+    const rawFloors = new Set();
     const compiledFilter = compileBackfillStoryFilter(storyFilter);
     const diag = diagnostics && typeof diagnostics === 'object' ? diagnostics : null;
     if (diag) {
@@ -953,10 +955,14 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
         const chatLen = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
         const maxGapIndex = tailReserve > 0 ? Math.max(0, chatLen - tailReserve) : chatLen;
         ctx.chat.forEach((m, i) => {
-            if (i >= maxGapIndex || archived.has(i) || (m.is_system && m.extra?.[GHOST_HIDE_META_KEY] !== true)) return;
+            if (i >= maxGapIndex || (!rawFirst && archived.has(i)) || (m.is_system && m.extra?.[GHOST_HIDE_META_KEY] !== true && !(rawFirst && archived.has(i)))) return;
+            // Verified archive references allow reading hidden original story without unhiding it.
+            // A compacted row without original text must not pretend to be exact evidence.
+            const backup = {...m.extra,...m.swipe_info?.[m.swipe_id??0]}.transam_history_window;
+            if(rawFirst && m.mes===backup?.compact && typeof backup?.original!=='string') return;
             const { role, text } = rowData(m);
             if (role !== 'assistant') {
-                if (text.trim()) sources.push({ key: JSON.stringify(['chat', i]), refs: [[i, floorStamp(m)]], text: (m.name || role) + '：' + text });
+                if (text.trim()) { sources.push({ key: JSON.stringify(['chat', i]), refs: [[i, floorStamp(m)]], text: (m.name || role) + '：' + text }); rawFloors.add(i); }
                 return;
             }
             const extracted = extractAssistantStoryText(text, compiledFilter);
@@ -965,12 +971,13 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
                 recordBackfillSkip(diag, i, extracted, m, role);
                 return;
             }
-            sources.push({ key: JSON.stringify(['chat', i]), refs: [[i, floorStamp(m)]], text: (m.name || role) + '：' + extracted.text });
+            sources.push({ key: JSON.stringify(['chat', i]), refs: [[i, floorStamp(m)]], text: (m.name || role) + '：' + extracted.text }); rawFloors.add(i);
         });
     }
     if (diag) diag.summary = formatBackfillSkipSummary(diag);
-    return sources.filter(s => s.text.trim()).sort((a,b) => a.refs[0][0]-b.refs[0][0])
-        .flatMap(s => splitSource(s, archived.has(s.refs[0][0]) ? bookName : ''));
+    const selected = rawFirst && !isOnlyBook ? sources.filter(s => !archiveSources.includes(s) || s.refs.some(([i])=>!rawFloors.has(i))) : sources;
+    return selected.filter(s => s.text.trim()).sort((a,b) => a.refs[0][0]-b.refs[0][0])
+        .flatMap(s => splitSource(s, archiveSources.includes(s) ? bookName : ''));
 }
 
 export function previewBackfillFloor(message, storyFilter = null) {
@@ -1279,12 +1286,28 @@ export function updateCoverage(graph, sources) {
 }
 
 /** TRANS-AM appends this dedicated system message after normal prompt assembly. */
-export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger = false } = {}) {
+export function inspectTransamArchive(ctx,name,book,graph) {
+    const valid=bookSources(name,book,ctx.chat);
+    const units=valid.flatMap(s=>splitSource(s,name));
+    const keys=new Map(units.map(s=>[s.key,s.stamp]));
+    const receipts=units.filter(s=>graph.events.get(s.key)?.backfill?.stamp===s.stamp&&graph.events.get(s.key)?.backfill?.usable);
+    const stale=[...graph.events.values()].filter(e=>e.backfill?.book===name&&keys.get(e.id)!==e.backfill.stamp);
+    const entries=Object.values(book?.entries||{});
+    const ledger=entries.filter(e=>e.extra?.[META]?.isPending&&typeof e.content==='string').map(e=>e.content.slice(0,2000)).slice(0,20);
+    const threads=[...(graph.facts?.values()||[])].filter(f=>f.narrative?.status==='open'&&!f.supersededBy).map(f=>({key:f.narrative.key,content:f.content,floor:f.messageId})).slice(0,50);
+    const latest=new Map(); for(const fact of graph.facts?.values()||[]) if(fact.narrative){const key=fact.narrative.key,old=latest.get(key);if(!old||fact.messageId>old.messageId||(fact.messageId===old.messageId&&(fact.orderIndex||0)>=(old.orderIndex||0)))latest.set(key,fact);}
+    const pending=threads.filter(t=>latest.get(t.key)?.narrative.status==='open');
+    const norm=s=>String(s||'').replace(/\\s+/g,'').toLowerCase();
+    const overlaps=pending.filter(t=>ledger.some(line=>norm(line).includes(norm(t.key))||norm(line).includes(norm(t.content)))).map(t=>t.key);
+    return {book:name,validSources:valid.length,units:units.length,converted:receipts.length,pending:units.length-receipts.length,stale:stale.length,partial:receipts.filter(s=>graph.events.get(s.key)?.backfill?.archiveComplete===false).length,ledger,openThreads:pending,possibleOverlap:overlaps,note:'作者视角诊断，未注入角色提示；伏笔匹配仅为字面线索，不自动改写三红数据。'};
+}
+
+export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger = false, strictArchive=false, requireKnowledge=false } = {}) {
     const marker = '[TRANS-AM CHAT EVENT ARCHIVE]\n';
     if (!Array.isArray(data?.messages) || ['quiet','impersonate'].includes(data.type)) return;
     const message = data.messages.find(m => m.role === 'system' && typeof m.content === 'string' && m.content.startsWith(marker));
     const name = summaryBook(ctx);
-    if (!message || !name || !Array.from(graph.events.values()).some(e => e.backfill?.book === name)) return;
+    if (!message || !name || (!strictArchive && !Array.from(graph.events.values()).some(e => e.backfill?.book === name))) return;
     const book = await ctx.loadWorldInfo(name);
     if (!book || (ctx.getCurrentChatId?.() || ctx.chatId) !== ctx.chatId || summaryBook(ctx) !== name) return;
     const headerEnd = message.content.indexOf('\n', marker.length);
@@ -1294,16 +1317,19 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
     const ledgerIndex = body.indexOf('\n\n【当前未决定事项');
     const ledger = ledgerIndex < 0 ? '' : body.slice(ledgerIndex+2);
     let archive = '\n\n' + (ledgerIndex < 0 ? body : body.slice(0,ledgerIndex)) + '\n\n';
-    let changed = false;
+    let changed = false, removed=0, withheld=0;
+    const usableEvents=new Set();
+    if(requireKnowledge)for(const edges of graph.knowledgeEdges?.values()||[])for(const id of edges.keys()){const fact=graph.facts?.get(id);if(fact)usableEvents.add(fact.eventId);}
     for (const source of bookSources(name, book, ctx.chat)) {
         const complete = splitSource(source, name).every(s => {
             const r = graph.events.get(s.key)?.backfill;
-            return r?.stamp === s.stamp && r.usable;
+            return r?.stamp === s.stamp && r.usable && r.archiveComplete!==false && (!requireKnowledge || usableEvents.has(s.key));
         });
         const paragraph = '\n\n' + source.text + '\n\n';
-        if (complete && archive.includes(paragraph)) {
+        if ((complete || strictArchive) && archive.includes(paragraph)) {
             archive = archive.split(paragraph).join('\n\n');
             changed = true;
+            if(complete)removed++;else withheld++;
         }
     }
     const effectiveLedger = hideUnresolvedLedger ? '' : ledger;
@@ -1313,5 +1339,6 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
         if (remainder) message.content = header + remainder;
         else data.messages = data.messages.filter(m => m !== message);
     }
+    return {...inspectTransamArchive(ctx,name,book,graph),removed,withheld,policy:strictArchive?'strict':'compatible'};
 }
 

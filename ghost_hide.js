@@ -81,9 +81,10 @@ export function restoreGhostHiddenFloors(rawChat, { floorIndices = null, updateD
         if (filterSet && !filterSet.has(i)) continue;
         const msg = rawChat[i];
         if (!msg || msg.extra?.[GHOST_HIDE_META_KEY] !== true) continue;
-        msg.is_system = false;
+        // If TRANS-AM subsequently took ownership, release only our own marker.
+        if(msg.extra.transam_summary_hidden!==true) msg.is_system = false;
         delete msg.extra[GHOST_HIDE_META_KEY];
-        updateDom?.(i, false);
+        updateDom?.(i, Boolean(msg.is_system));
         restored.push(i);
     }
     return restored;

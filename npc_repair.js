@@ -4,6 +4,7 @@ const canonical = value => String(value??'').normalize('NFKC').toLowerCase().rep
 const namesFor = npc => [...new Set([npc.id,npc.name,...(npc.aliases||[])].filter(n=>typeof n==='string'&&n.trim()).map(n=>n.trim()))];
 const hasName = (text,names) => names.some(name=>String(text).toLowerCase().includes(name.toLowerCase()));
 const floorOf = source => Math.max(...source.refs.map(([floor])=>floor));
+const floorRange = source => [Math.min(...source.refs.map(([floor])=>floor)),floorOf(source)];
 const isDirect = type => type==='ACTOR'||type==='WITNESS';
 
 export const npcRepairRules = `TARGETED CHARACTER MEMORY GAP REVIEW
@@ -117,9 +118,9 @@ export async function applyNpcRepair(graph,npcId,decoded) {
             }
             let id;
             do{id=eventId+':'+(++seq);}while(graph.facts.has(id));
-            const event={id:eventId,messageId:floor,participants:[npcId],trackedNpcs:[npcId],npcRepair:{owner:npcId,sourceKey:source.key,stamp:source.stamp,refs:source.refs.map(r=>[...r])}};
+            const event={id:eventId,messageId:floor,participants:[npcId],trackedNpcs:[npcId],npcRepair:{owner:npcId,sourceKey:source.key,stamp:source.stamp,refs:source.refs.map(r=>[...r]),sourceKind:source.book?'summary':'original',floorRange:floorRange(source),approximate:source.refs.length>1}};
             const fact={id,content:m.content,entities:[npcId],keywords:[],anchor:m.quote,subtle:m.sourceType==='HEARSAY'?false:m.subtle,requiresAbilities:m.sourceType==='HEARSAY'?[]:m.requiresAbilities,isSecret:m.sourceType==='HEARSAY'?false:m.isSecret};
-            const grant={npcId,factId:id,sourceType:m.sourceType,sourceNpc:m.sourceNpc,distortedContent:m.heard,learnedAtMsg:floor,noticedCue:m.noticedCue,confidence:m.sourceType==='HEARSAY'?0.65:1};
+            const grant={npcId,factId:id,sourceType:m.sourceType,sourceNpc:m.sourceNpc,distortedContent:m.heard,learnedAtMsg:floor,noticedCue:m.noticedCue,confidence:m.sourceType==='HEARSAY'?0.65:(source.refs.length>1?0.75:1)};
             const refused=await graph.ingestEvent({event,facts:[fact],epistemicGrants:[grant]},{skipEmbedding:true});
             if(refused.length||!known.has(id)) {
                 graph.removeFact(id);

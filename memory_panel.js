@@ -238,7 +238,7 @@ function memoriesTabHtml() {
         </div>
 
         <div class="egm-settings-card" data-wb="npcRepair">
-          <div class="egm-actions"><select class="text_pole" data-wb="npcRepairMode" aria-label="人物补缺范围"><option value="smart">智能筛选（推荐）</option><option value="full">完整扫描（更耗 API）</option></select><button class="menu_button egm-btn-primary" type="button" data-action="repairNpc">当前人物智能补缺</button><button class="menu_button" type="button" data-action="stopNpcRepair" hidden>停止补缺</button></div>
+          <div class="egm-actions"><select class="text_pole" data-wb="npcRepairMode" aria-label="人物补缺范围"><option value="smart">智能筛选（原文优先）</option><option value="full">完整扫描（更耗 API）</option></select><button class="menu_button egm-btn-primary" type="button" data-action="repairNpc">当前人物智能补缺</button><button class="menu_button" type="button" data-action="stopNpcRepair" hidden>停止补缺</button></div>
           <p class="egm-hint-text">只补当前人物缺失的记忆；复用总结接口，可能消耗 API 额度。已知事实不覆盖，其他人物不补写。</p>
           <div data-wb="npcRepairProgress" aria-live="polite"></div>
         </div>
@@ -429,6 +429,10 @@ function settingsTabHtml(state = {}) {
           </label>
         </div>
 
+        <div class="egm-settings-card"><h4>三红 TRANS-AM 联动</h4><div data-state="transamStatus"></div>
+          <label class="egm-field"><span>历史窗口管理</span><select class="text_pole" data-config-field="transamWindowOwner"><option value="auto" ${s.transamWindowOwner!=='haro'?'selected':''}>自动识别三红并让其管理历史窗口</option><option value="haro" ${s.transamWindowOwner==='haro'?'selected':''}>哈罗自行裁剪</option></select></label>
+          <label class="egm-field"><span>总结注入策略</span><select class="text_pole" data-config-field="transamArchivePolicy"><option value="compatible" ${s.transamArchivePolicy!=='strict'?'selected':''}>兼容（保留未完整转化的总结）</option><option value="strict" ${s.transamArchivePolicy==='strict'?'selected':''}>严格（隐藏已识别但未转化的总结，可能遗忘剧情）</option></select></label>
+          <div class="egm-actions"><button class="menu_button" type="button" data-action="inspectTransam">检查联动状态</button><button class="menu_button" type="button" data-action="syncTransam">同步三红大总结</button></div><pre data-state="transamReport" hidden style="white-space:pre-wrap;max-height:300px;overflow:auto"></pre><p class="egm-hint-text">同步仅写哈罗图谱，可能调用总结 API；不会修改三红世界书。兼容模式保留未转化总结，可能泄露全局信息。</p></div>
         <div class="egm-settings-toggles">
           <label class="egm-checkbox-inline">
             <input type="checkbox" data-config-field="maskAbsentHistory" ${maskAbsentHistory ? 'checked' : ''}>
@@ -805,6 +809,8 @@ async function saveSettingsFromPanel() {
         maxPromptChars,
         maskAbsentHistory,
         hideUnresolvedLedger,
+        transamWindowOwner:panel.querySelector('[data-config-field="transamWindowOwner"]')?.value||'auto',
+        transamArchivePolicy:panel.querySelector('[data-config-field="transamArchivePolicy"]')?.value||'compatible',
         autoHideCoveredFloors,
         showHaroFab,
         skipRefusedSources
@@ -939,6 +945,13 @@ async function handleClick(event) {
             } finally { if(field('vaultPassphrase')) field('vaultPassphrase').value=''; button.disabled=false; }
             refreshMemoryPanel();
             return;
+        }
+        if(action==='inspectTransam'||action==='syncTransam') {
+            if(action==='syncTransam'&&(isApiDirty()||!globalThis.confirm('同步三红大总结至哈罗？将调用总结 API 处理新增和变化的来源。')))return;
+            const report=await (action==='inspectTransam'?actions.inspectTransam():actions.syncTransam());
+            const output=root()?.querySelector('[data-state="transamReport"]');
+            if(output){output.hidden=false;output.textContent=JSON.stringify(report,null,2);}
+            setNotice('✓ 三红联动检查完成','ok');return;
         }
         if (action === 'auditMemory') {
             const report = actions.auditMemory();
@@ -1347,6 +1360,14 @@ export function refreshMemoryPanel() {
     syncField('maxPromptChars', Number(s.maxPromptChars) || 3200);
     syncField('maskAbsentHistory', s.maskAbsentHistory !== false, true);
     syncField('hideUnresolvedLedger', Boolean(s.hideUnresolvedLedger), true);
+    syncField('transamWindowOwner',s.transamWindowOwner||'auto');
+    syncField('transamArchivePolicy',s.transamArchivePolicy||'compatible');
+    const ta=inspector.transam;
+    const taStatus=panel.querySelector('[data-state="transamStatus"]');
+    if(taStatus)taStatus.textContent=ta?('核心：'+(ta.detected?'已检测':'未检测')+' · 总结书：'+(ta.book||'未绑定')+' · 窗口：'+(ta.coordinated?'三红协调':'哈罗')+(ta.report?' · 已转换 '+ta.report.converted+'/'+ta.report.units+' · 待同步 '+ta.report.pending+' · 过期 '+ta.report.stale:'')):'未打开聊天';
+    const taReport=panel.querySelector('[data-state="transamReport"]');if(taReport){taReport.hidden=!ta?.report;taReport.textContent=ta?.report?JSON.stringify(ta.report,null,2):'';}
+    const taSync=panel.querySelector('[data-action="syncTransam"]');if(taSync)taSync.disabled=!ta?.book||Boolean(state.running)||isApiDirty();
+    const taInspect=panel.querySelector('[data-action="inspectTransam"]');if(taInspect)taInspect.disabled=!ta?.book||Boolean(state.running);
     syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);
     syncField('showHaroFab', s.showHaroFab !== false, true);
     syncField('skipRefusedSources', Boolean(s.skipRefusedSources), true);
