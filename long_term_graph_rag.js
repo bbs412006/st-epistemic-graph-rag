@@ -948,14 +948,9 @@ export class LongTermEpistemicGraph {
             const fact = this.facts.get(factId);
             if (!fact || (edge.learnedAtMsg ?? fact.messageId) > (currentMsgId ?? Infinity)) continue;
             const text = edge.distortedContent || fact.content;
-            const cacheHolder = edge.distortedContent ? edge : fact;
-            let terms;
-            if (cacheHolder._termsCache && cacheHolder._termsCache.key === text) {
-                terms = new Set(cacheHolder._termsCache.terms);
-            } else {
-                terms = words(text, visibleDictTerms);
-                cacheHolder._termsCache = { key: text, terms: new Set(terms) };
-            }
+            // Tokenization depends on the NPC's visible dictionary. Never reuse
+            // a global fact cache populated under another NPC's knowledge.
+            const terms = words(text, visibleDictTerms);
 
             if (edge.conflictRumor?.distortedContent) {
                 for (const ct of words(edge.conflictRumor.distortedContent, visibleDictTerms)) {
@@ -1061,55 +1056,62 @@ export class LongTermEpistemicGraph {
         const selectedIds = new Set(sortedSeeds.map(s => s.factId));
         const activeFacts = [...sortedSeeds];
 
-        // 1-Hop 实体扩散（修复小图死锁：visible.size >= 6 才过滤高频词）
+        // Rank paths before expanding them; aggregate independent evidence and
+        // never traverse superseded or invisible facts.
         const neighbors = new Map();
         const npcLower = resolvedNpc.toLowerCase();
+        const addPath = (id, term, hop, weight, origin) => {
+            const candidate = candidateMap.get(id);
+            if (!candidate || selectedIds.has(id) || candidate.isSupersededInNpcMind || weight <= 0) return;
+            if (!neighbors.has(id)) neighbors.set(id, { paths: new Map(), hop });
+            const entry = neighbors.get(id);
+            entry.hop = Math.min(entry.hop, hop);
+            const key = JSON.stringify([origin, term, hop]);
+            const old = entry.paths.get(key);
+            if (!old || old.weight < weight) entry.paths.set(key, { term, weight });
+        };
+        const allowedTerm = term => {
+            const linked = byTerm.get(term);
+            return term && term !== npcLower && linked?.length >= 2 &&
+                !(visible.size >= 6 && linked.length * 2 > visible.size);
+        };
         for (const seed of sortedSeeds.slice(0, 3)) {
             const anchors = new Set(seed.entities.map(name => name.trim().toLowerCase()));
             for (const term of visible.get(seed.factId).terms) {
                 if (queryTerms.has(term) && term.length > 1) anchors.add(term);
             }
             for (const term of anchors) {
-                const linked = byTerm.get(term);
-                if (!linked || linked.length < 2 || (visible.size >= 6 && linked.length * 2 > visible.size) || term === npcLower) continue;
-                for (const id of linked) {
-                    const neighbor = candidateMap.get(id);
-                    if (selectedIds.has(id) || neighbor.isSupersededInNpcMind) continue;
-                    if (!neighbors.has(id)) neighbors.set(id, { terms: new Set(), hop: 1 });
-                    neighbors.get(id).terms.add(term);
+                if (!allowedTerm(term)) continue;
+                for (const id of byTerm.get(term)) {
+                    addPath(id, term, 1, rarity(term) * Math.max(0, seed.score) * 0.75, seed.factId);
                 }
             }
         }
-
-        // 受限 2-Hop 扩散：仅沿 rarity >= 1.1 的专有实体继续扩散
-        const hop1Ids = [...neighbors.keys()];
-        for (const h1Id of hop1Ids.slice(0, 4)) {
+        const pathWeight = entry => [...entry.paths.values()].reduce((sum, path) => sum + path.weight, 0);
+        const rankedHop1 = [...neighbors.entries()].sort((a, b) =>
+            pathWeight(b[1]) - pathWeight(a[1]) ||
+            candidateMap.get(b[0]).score - candidateMap.get(a[0]).score ||
+            a[0].localeCompare(b[0])).slice(0, 4);
+        for (const [h1Id, info] of rankedHop1) {
             const h1Entry = visible.get(h1Id);
             if (!h1Entry) continue;
-            const h1Entities = new Set(h1Entry.entities.map(e => e.trim().toLowerCase()));
-            for (const ent of h1Entities) {
-                if (!ent || ent === npcLower || rarity(ent) < 1.1) continue;
-                const linked = byTerm.get(ent);
-                if (!linked) continue;
-                for (const id2 of linked) {
-                    const neighbor2 = candidateMap.get(id2);
-                    if (selectedIds.has(id2) || neighbors.has(id2) || !neighbor2 || neighbor2.isSupersededInNpcMind) continue;
-                    neighbors.set(id2, { terms: new Set([ent]), hop: 2 });
+            for (const ent of new Set(h1Entry.entities.map(e => e.trim().toLowerCase()))) {
+                if (!allowedTerm(ent) || rarity(ent) < 1.1) continue;
+                for (const id of byTerm.get(ent)) {
+                    if (id === h1Id) continue;
+                    addPath(id, ent, 2, Math.min(1, pathWeight(info)) * rarity(ent) * 0.45, h1Id);
                 }
             }
         }
-
-        const links = Array.from(neighbors, ([id, info]) => {
-            const clues = [...info.terms].sort((a, b) => rarity(b) - rarity(a));
+        const links = [...neighbors.entries()].map(([id, info]) => {
             const baseFact = candidateMap.get(id);
-            const hopMult = info.hop === 1 ? 0.75 : 0.45;
-            return {
-                fact: { ...baseFact, score: baseFact.score * hopMult },
-                via: clues[0],
-                weight: clues.reduce((sum, t) => sum + rarity(t), 0) * hopMult
-            };
+            const strongest = [...info.paths.values()].sort((a, b) => b.weight - a.weight)[0];
+            const weight = pathWeight(info);
+            return { fact: { ...baseFact, score: baseFact.score * (info.hop === 1 ? 0.75 : 0.45) },
+                via: strongest.term, weight };
         });
-        links.sort((a, b) => b.weight - a.weight || b.fact.score - a.fact.score);
+        links.sort((a, b) => b.weight - a.weight || b.fact.score - a.fact.score ||
+            a.fact.factId.localeCompare(b.fact.factId));
         for (const link of links.slice(0, 4)) {
             activeFacts.push({ ...link.fact, isHopExpanded: true, viaEntity: link.via });
         }
