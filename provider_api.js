@@ -148,6 +148,11 @@ function resolveApiKey(kind, config, keyOverride) {
     return readSessionKey(keyId(kind, config), config) || null;
 }
 
+export function getSessionApiKey(kind, config) {
+    if (config?.mode !== 'openai-compatible') return undefined;
+    return readSessionKey(keyId(kind, config), config);
+}
+
 export function setSessionApiKey(kind, config, key) {
     const id = keyId(kind, config);
     if (key === undefined) {

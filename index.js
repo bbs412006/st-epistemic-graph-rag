@@ -8,6 +8,7 @@ import {
 } from '../../../../script.js';
 import { GraphStorage } from './db_store.js';
 import { auditMemory } from './memory_audit.js';
+import { encryptProviderKey, decryptProviderKey, sameVaultBinding, validVault } from './provider_vault.js';
 import { confirmProviderSettingsSave, enqueueProviderSave } from './provider_settings_save.js';
 import { EmbeddingService } from './embedding_service.js';
 import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
@@ -31,7 +32,7 @@ import {
     formatBackfillSkipSummary
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
-import { generateSummary, normalizeProviderConfig, setSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, buildBackfillSystemPrompt } from './provider_api.js';
+import { generateSummary, normalizeProviderConfig, setSessionApiKey, getSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, buildBackfillSystemPrompt } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
 import {
@@ -80,7 +81,8 @@ const defaultSettings = {
     excludeTags: '',
     excludeRegex: '',
     summaryApi: { mode: 'tavern' },
-    vectorApi: { mode: 'disabled' }
+    vectorApi: { mode: 'disabled' },
+    providerProfiles: []
 };
 
 const storage = new GraphStorage();
@@ -1378,6 +1380,8 @@ const wandActions = {
             factCount: hasChat ? graph.facts.size : 0,
             vectorCount: hasChat && space ? [...graph.facts.values()].filter(f => f.embedding?.length && f.embeddingSpace === space).length : 0,
             summaryApi: { ...s.summaryApi }, vectorApi: { ...s.vectorApi },
+            providerProfiles: (Array.isArray(s.providerProfiles) ? s.providerProfiles : []).map(({name,kind})=>({name,kind})),
+            keyStatus: Object.fromEntries(['summary','vector'].map(kind=>{ const c=s[kind+'Api']; return [kind,c?.mode==='openai-compatible' ? (getSessionApiKey(kind,c) ? '已解锁（当前会话）' : (validVault(c.vault) ? '已加密保存，需解锁' : '未保存会话密钥')) : '由酒馆管理或未启用']; })),
             settings: { ...s },
             skipSummary,
             diagnostics: lastBackfillDiagnostics || null,
@@ -1621,6 +1625,19 @@ const wandActions = {
         // Serialize API saves; a delayed host save must not roll back a newer edit.
         await enqueueProviderSave(async () => {
             const settings = getSettings();
+            for (const [kind, config, draft] of drafts) {
+                if (config.mode !== 'openai-compatible') continue;
+                const previous = settings[kind + 'Api'];
+                if (draft.rememberVault && draft.apiKey !== null) {
+                    if (draft.apiKey || draft.vaultPassphrase) {
+                        const key = draft.apiKey || (sameVaultBinding(previous, config) && getSessionApiKey(kind, previous));
+                        config.vault = await encryptProviderKey(kind, config, key, draft.vaultPassphrase);
+                    } else if (sameVaultBinding(previous, config) && validVault(previous.vault)) {
+                        config.vault = previous.vault;
+                    } else { throw Error('首次加密保存需要填写 API Key 和保险库密码'); }
+                    delete config.rememberSession;
+                }
+            }
             Object.assign(settings, updates);
             await confirmProviderSettingsSave({
                 save: () => saveSettings(),
@@ -1636,6 +1653,48 @@ const wandActions = {
             }
         });
         refreshMemoryPanel();
+    },
+    async unlockProviderKey(kind, passphrase) {
+        if (!['summary','vector'].includes(kind)) throw Error('无效接口类型');
+        const c = getSettings()[kind+'Api'];
+        if (c?.mode !== 'openai-compatible') throw Error('请先保存自定义接口');
+        const key = await decryptProviderKey(kind,c,c.vault,passphrase);
+        setSessionApiKey(kind,c,key);
+        refreshMemoryPanel();
+    },
+    async manageProviderProfile(kind, action, name) {
+        if (!['summary','vector'].includes(kind) || !['save','load','delete'].includes(action)) throw Error('无效配置操作');
+        if (backfillJob) throw Error('记忆任务运行中，无法切换配置');
+        name = String(name || '').trim().slice(0,80);
+        if (!name) throw Error('请输入或选择配置名称');
+        await enqueueProviderSave(async()=>{
+            const s=getSettings();
+            const list=Array.isArray(s.providerProfiles)?s.providerProfiles:[];
+            const existing=list.find(p=>p.kind===kind&&p.name===name);
+            if(action==='save') {
+                const current=s[kind+'Api'];
+                const config=normalizeProviderConfig(kind,current);
+                if (config.mode !== 'openai-compatible') throw Error('仅自定义接口支持本地配置档');
+                if(validVault(current.vault)) config.vault=current.vault;
+                const rest=list.filter(p=>p.kind!==kind||p.name!==name);
+                if(rest.length>=40) throw Error('最多保存 40 个配置档');
+                s.providerProfiles=[...rest,{kind,name,config}];
+            } else {
+                if(!existing) throw Error('配置档不存在');
+                if(action==='delete') s.providerProfiles=list.filter(p=>p!==existing);
+                else {
+                    const config=normalizeProviderConfig(kind,existing.config);
+                    if(validVault(existing.config.vault)) config.vault=existing.config.vault;
+                    setSessionApiKey(kind,config,null);
+                    s[kind+'Api']=config;
+                }
+            }
+            await confirmProviderSettingsSave({save:()=>saveSettings(),subscribe:handler=>{
+                eventSource.on(event_types.SETTINGS_UPDATED,handler);
+                return ()=>eventSource.removeListener(event_types.SETTINGS_UPDATED,handler);
+            }});
+        });
+        return wandActions.getState();
     },
     testApi(kind, draft) {
         const config = normalizeProviderConfig(kind, draft);

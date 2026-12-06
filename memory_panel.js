@@ -128,6 +128,7 @@ function apiFields(kind, title, config = {}) {
     const apiFormat = ['auto', 'openai', 'google'].includes(config.apiFormat) ? config.apiFormat : 'auto';
     const profiles = kind === 'summary' ? (actions?.getState?.().profiles || []) : [];
     const rememberSession = config.rememberSession === true;
+    const savedProfiles = (actions?.getState?.().providerProfiles || []).filter(p=>p.kind===kind);
     return `<section class="egm-api" data-api="${kind}">
       <div class="egm-api-head">
         <h4>${title}</h4>
@@ -147,6 +148,11 @@ function apiFields(kind, title, config = {}) {
         </div>
       </div>` : ''}
       <div class="egm-api-custom" data-config="custom">
+        <div class="egm-field"><span>自定义连接档（先保存接口，再保存配置档）</span>
+          <select class="text_pole" data-field="savedProvider"><option value="">选择配置档</option>${savedProfiles.map(p=>`<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)}</option>`).join('')}</select>
+          <input class="text_pole" data-field="providerName" placeholder="配置档名称" maxlength="80">
+          <div class="egm-actions"><button class="menu_button" type="button" data-action="provider-save" data-kind="${kind}">存为配置档</button><button class="menu_button" type="button" data-action="provider-load" data-kind="${kind}">加载</button><button class="menu_button" type="button" data-action="provider-delete" data-kind="${kind}">删除配置档</button></div>
+        </div>
         <div class="egm-api-grid">
           <label class="egm-field">
             <span>接口协议</span>
@@ -171,6 +177,10 @@ function apiFields(kind, title, config = {}) {
         <div class="egm-api-checks">
           <label class="egm-checkbox-inline"><input type="checkbox" data-field="rememberSession" ${rememberSession ? 'checked' : ''}> 仅当前标签页记住 Key（关页即焚）</label>
           <label class="egm-checkbox-inline"><input type="checkbox" data-field="clearKey"> 清除已保存密钥</label>
+          <label class="egm-checkbox-inline"><input type="checkbox" data-field="rememberVault" ${config.vault ? 'checked' : ''}> 加密持久化保存 Key（刷新后用密码解锁）</label>
+        </div>
+        <label class="egm-field"><span>保险库密码（至少 12 字符，不会保存）</span><input class="text_pole" data-field="vaultPassphrase" type="password" autocomplete="new-password" value=""></label>
+        <div class="egm-actions"><button class="menu_button" type="button" data-action="vault-unlock" data-kind="${kind}">解锁密钥</button><span data-state="keyStatus">${escapeHtml(actions?.getState?.().keyStatus?.[kind] || '')}</span>
         </div>
         <div class="egm-actions egm-api-actions">
           <button class="menu_button" type="button" data-action="test" data-kind="${kind}">测试连接</button>
@@ -524,7 +534,9 @@ function draft(kind) {
         config.model = value('model').trim();
         config.rememberSession = Boolean(section.querySelector('[data-field="rememberSession"]')?.checked);
         const key = value('apiKey');
-        config.apiKey = key || (section.querySelector('[data-field="clearKey"]')?.checked ? null : undefined);
+        config.apiKey = section.querySelector('[data-field="clearKey"]')?.checked ? null : (key || undefined);
+        config.rememberVault = Boolean(section.querySelector('[data-field="rememberVault"]')?.checked);
+        if (config.rememberVault) config.vaultPassphrase = value('vaultPassphrase');
     }
     return config;
 }
@@ -848,12 +860,12 @@ async function saveApisFromPanel(noticeText = '✓ 接口设置已保存', onlyK
     if (onlyKind === 'summary' || onlyKind === 'vector') {
         apiDirty[onlyKind] = false;
         const section = root()?.querySelector(`[data-api="${onlyKind}"]`);
-        section?.querySelectorAll('[data-field="apiKey"]').forEach(input => { input.value = ''; });
+        section?.querySelectorAll('[data-field="apiKey"], [data-field="vaultPassphrase"]').forEach(input => { input.value = ''; });
         section?.querySelectorAll('[data-field="clearKey"]').forEach(input => { input.checked = false; });
     } else {
         apiDirty.summary = false;
         apiDirty.vector = false;
-        root()?.querySelectorAll('[data-field="apiKey"]').forEach(input => { input.value = ''; });
+        root()?.querySelectorAll('[data-field="apiKey"], [data-field="vaultPassphrase"]').forEach(input => { input.value = ''; });
         root()?.querySelectorAll('[data-field="clearKey"]').forEach(input => { input.checked = false; });
     }
     setNotice(noticeText, 'ok');
@@ -873,6 +885,35 @@ async function handleClick(event) {
     }
     const action = button.dataset.action;
     try {
+        if (action === 'vault-unlock' || action.startsWith('provider-')) {
+            const kind=button.dataset.kind, section=root()?.querySelector(`[data-api="${kind}"]`);
+            if(!section) return;
+            const field=k=>section.querySelector(`[data-field="${k}"]`);
+            if(apiDirty[kind]) throw Error('请先保存当前接口设置');
+            button.disabled=true;
+            try {
+                if(action==='vault-unlock') {
+                    await actions.unlockProviderKey(kind,field('vaultPassphrase')?.value || '');
+                    setNotice('✓ 密钥已解锁','ok');
+                } else {
+                    const op=action.slice('provider-'.length);
+                    const name=op==='save' ? (field('providerName')?.value || '') : (field('savedProvider')?.value || '');
+                    const state=await actions.manageProviderProfile(kind,op,name);
+                    const select=field('savedProvider');
+                    if(select) select.innerHTML='<option value="">选择配置档</option>'+state.providerProfiles.filter(p=>p.kind===kind).map(p=>`<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)}</option>`).join('');
+                    if(op==='load') {
+                        const cfg=state[kind+'Api'];
+                        for(const key of ['mode','baseUrl','model','apiFormat','customSystemPrefix']) if(field(key)) field(key).value=cfg[key] || (key==='apiFormat'?'auto':'');
+                        for(const [key,val] of [['rememberSession',cfg.rememberSession],['rememberVault',cfg.vault],['clearKey',false]]) if(field(key)) field(key).checked=Boolean(val);
+                        if(field('apiKey')) field('apiKey').value='';
+                        updateApiVisibility(section);
+                    }
+                    setNotice('✓ 配置档操作成功','ok');
+                }
+            } finally { if(field('vaultPassphrase')) field('vaultPassphrase').value=''; button.disabled=false; }
+            refreshMemoryPanel();
+            return;
+        }
         if (action === 'auditMemory') {
             const report = actions.auditMemory();
             const panel = root();
@@ -1148,6 +1189,7 @@ function bindPanel() {
             }
             return;
         }
+        if(target.matches('[data-field="savedProvider"], [data-field="providerName"], [data-field="vaultPassphrase"]')) return;
         const api = target.closest('.egm-api');
         if (api) {
             const kind = api.dataset.api;
@@ -1194,6 +1236,7 @@ function bindPanel() {
             renderWorkbench(actions?.getState?.(), { listOnly: true });
             return;
         }
+        if(target.matches('[data-field="savedProvider"], [data-field="providerName"], [data-field="vaultPassphrase"]')) return;
         const api = target.closest('.egm-api');
         if (!api) return;
         const kind = api.dataset.api;
@@ -1264,6 +1307,8 @@ export function refreshMemoryPanel() {
         prefixInput.value = String(state.summaryApi?.customSystemPrefix || '');
     }
     for (const kind of ['summary', 'vector']) {
+        const status = panel.querySelector(`[data-api="${kind}"] [data-state="keyStatus"]`);
+        if(status) status.textContent = state.keyStatus?.[kind] || '';
         if (apiDirty[kind]) continue;
         const apiCfg = kind === 'summary' ? state.summaryApi : state.vectorApi;
         const section = panel.querySelector(`[data-api="${kind}"]`);
