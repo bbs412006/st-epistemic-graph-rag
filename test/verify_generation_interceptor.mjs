@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { EmbeddingService } from '../embedding_service.js';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 import * as backfill from '../backfill.js';
+import {detectTransAmKernel} from '../provider_api.js';
 import * as ghostHide from '../ghost_hide.js';
 import * as backendSync from '../backend_sync.js';
 
@@ -30,6 +31,7 @@ function jquery(arg) {
 
 const sandbox = {
     ...backfill,
+    detectTransAmKernel,
     ...ghostHide,
     ...backendSync,
     mountMemoryWand: () => true,

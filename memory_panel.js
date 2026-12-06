@@ -431,7 +431,7 @@ function settingsTabHtml(state = {}) {
 
         <div class="egm-settings-card"><h4>三红 TRANS-AM 联动</h4><div data-state="transamStatus"></div>
           <label class="egm-field"><span>历史窗口管理</span><select class="text_pole" data-config-field="transamWindowOwner"><option value="auto" ${s.transamWindowOwner!=='haro'?'selected':''}>自动识别三红并让其管理历史窗口</option><option value="haro" ${s.transamWindowOwner==='haro'?'selected':''}>哈罗自行裁剪</option></select></label>
-          <label class="egm-field"><span>总结注入策略</span><select class="text_pole" data-config-field="transamArchivePolicy"><option value="compatible" ${s.transamArchivePolicy!=='strict'?'selected':''}>兼容（保留未完整转化的总结）</option><option value="strict" ${s.transamArchivePolicy==='strict'?'selected':''}>严格（隐藏已识别但未转化的总结，可能遗忘剧情）</option></select></label>
+          <label class="egm-field"><span>总结注入策略</span><select class="text_pole" data-config-field="transamArchivePolicy"><option value="compatible" ${s.transamArchivePolicy!=='strict'?'selected':''}>兼容（保留未完整转化的总结）</option><option value="strict" ${s.transamArchivePolicy==='strict'?'selected':''}>严格（隐藏全部归档正文，可能遗忘剧情）</option></select></label>
           <div class="egm-actions"><button class="menu_button" type="button" data-action="inspectTransam">检查联动状态</button><button class="menu_button" type="button" data-action="syncTransam">同步三红大总结</button></div><pre data-state="transamReport" hidden style="white-space:pre-wrap;max-height:300px;overflow:auto"></pre><p class="egm-hint-text">同步仅写哈罗图谱，可能调用总结 API；不会修改三红世界书。兼容模式保留未转化总结，可能泄露全局信息。</p></div>
         <div class="egm-settings-toggles">
           <label class="egm-checkbox-inline">
@@ -716,6 +716,9 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         const shortId = item.shortId || item.factId;
         const floorNum = Number(item.messageId ?? 0);
         const srcLabel = sourceTypeLabel(item.sourceType, item.sourceNpc);
+        const repair=item.repairSource;
+        const range=repair?.floorRange;
+        const repairLabel=repair?(repair.approximate&&Array.isArray(range)?'总结补缺 · 来源第 '+range[0]+'–'+range[1]+' 楼（获知时间为保守估计）':repair.sourceKind==='summary'?'总结补缺':'原文补缺'):'';
         const isDistorted = Boolean(item.distortedContent);
         const displayText = item.distortedContent || item.content || '';
         const conflict = item.conflictRumor;
@@ -726,6 +729,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             ${conflict ? `<div class="egm-rumor-box egm-conflict-rumor"><span class="egm-badge egm-badge-conflict">冲突传言存疑</span> 来自 ${escapeHtml(conflict.sourceNpc || '他人')}：${escapeHtml(conflict.distortedContent || '')}</div>` : ''}
             <div class="egm-memory-meta">
               <span>第 ${floorNum} 楼${item.storyTime ? ` · ${escapeHtml(item.storyTime)}` : ''} · ${escapeHtml(srcLabel)} · ${escapeHtml(shortId)}</span>
+              ${repairLabel?`<span>${escapeHtml(repairLabel)}</span>`:''}
               ${item.isSecret ? '<span class="egm-badge egm-badge-secret" title="秘密事实">🔒 秘密</span>' : ''}
             </div>
           </div>

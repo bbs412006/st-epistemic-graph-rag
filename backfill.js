@@ -968,6 +968,7 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
             const extracted = extractAssistantStoryText(text, compiledFilter);
             if (!extracted.ok) throw invalidStoryFilterError(extracted);
             if (!extracted.text.trim()) {
+                if(rawFirst)rawFloors.add(i); // an intentional story filter exclusion is not missing original text
                 recordBackfillSkip(diag, i, extracted, m, role);
                 return;
             }
@@ -1292,14 +1293,15 @@ export function inspectTransamArchive(ctx,name,book,graph) {
     const keys=new Map(units.map(s=>[s.key,s.stamp]));
     const receipts=units.filter(s=>graph.events.get(s.key)?.backfill?.stamp===s.stamp&&graph.events.get(s.key)?.backfill?.usable);
     const stale=[...graph.events.values()].filter(e=>e.backfill?.book===name&&keys.get(e.id)!==e.backfill.stamp);
+    const staleRepair=[...graph.events.values()].filter(e=>e.npcRepair?.sourceKind==='summary'&&keys.get(e.npcRepair.sourceKey)!==e.npcRepair.stamp);
     const entries=Object.values(book?.entries||{});
     const ledger=entries.filter(e=>e.extra?.[META]?.isPending&&typeof e.content==='string').map(e=>e.content.slice(0,2000)).slice(0,20);
     const threads=[...(graph.facts?.values()||[])].filter(f=>f.narrative?.status==='open'&&!f.supersededBy).map(f=>({key:f.narrative.key,content:f.content,floor:f.messageId})).slice(0,50);
     const latest=new Map(); for(const fact of graph.facts?.values()||[]) if(fact.narrative){const key=fact.narrative.key,old=latest.get(key);if(!old||fact.messageId>old.messageId||(fact.messageId===old.messageId&&(fact.orderIndex||0)>=(old.orderIndex||0)))latest.set(key,fact);}
     const pending=threads.filter(t=>latest.get(t.key)?.narrative.status==='open');
-    const norm=s=>String(s||'').replace(/\\s+/g,'').toLowerCase();
+    const norm=s=>String(s||'').replace(/\s+/g,'').toLowerCase();
     const overlaps=pending.filter(t=>ledger.some(line=>norm(line).includes(norm(t.key))||norm(line).includes(norm(t.content)))).map(t=>t.key);
-    return {book:name,validSources:valid.length,units:units.length,converted:receipts.length,pending:units.length-receipts.length,stale:stale.length,partial:receipts.filter(s=>graph.events.get(s.key)?.backfill?.archiveComplete===false).length,ledger,openThreads:pending,possibleOverlap:overlaps,note:'作者视角诊断，未注入角色提示；伏笔匹配仅为字面线索，不自动改写三红数据。'};
+    return {book:name,validSources:valid.length,units:units.length,converted:receipts.length,pending:units.length-receipts.length,stale:stale.length,stalePersonalRepair:staleRepair.length,partial:receipts.filter(s=>graph.events.get(s.key)?.backfill?.archiveComplete===false).length,ledger,openThreads:pending,possibleOverlap:overlaps,note:'作者视角诊断，未注入角色提示；伏笔匹配仅为字面线索，不自动改写三红数据。'};
 }
 
 export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger = false, strictArchive=false, requireKnowledge=false } = {}) {
@@ -1307,9 +1309,10 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
     if (!Array.isArray(data?.messages) || ['quiet','impersonate'].includes(data.type)) return;
     const message = data.messages.find(m => m.role === 'system' && typeof m.content === 'string' && m.content.startsWith(marker));
     const name = summaryBook(ctx);
-    if (!message || !name || (!strictArchive && !Array.from(graph.events.values()).some(e => e.backfill?.book === name))) return;
+    if (!message || !name || typeof ctx.loadWorldInfo!=='function') return;
+    const chatId=ctx.chatId;
     const book = await ctx.loadWorldInfo(name);
-    if (!book || (ctx.getCurrentChatId?.() || ctx.chatId) !== ctx.chatId || summaryBook(ctx) !== name) return;
+    if (!book || (ctx.getCurrentChatId?.() || ctx.chatId) !== chatId || summaryBook(ctx) !== name) return;
     const headerEnd = message.content.indexOf('\n', marker.length);
     if (headerEnd < 0) return;
     const header = message.content.slice(0,headerEnd+1);
@@ -1332,6 +1335,10 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
             if(complete)removed++;else withheld++;
         }
     }
+    // An unrecognized paragraph can still expose global knowledge. In strict mode
+    // suppress the remaining archive body too; the separately controlled pending ledger survives.
+    const unknownArchive=archive.trim().length>0;
+    if(strictArchive&&unknownArchive){archive='';changed=true;}
     const effectiveLedger = hideUnresolvedLedger ? '' : ledger;
     if (hideUnresolvedLedger && ledger) changed = true;
     if (changed) {
@@ -1339,6 +1346,6 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
         if (remainder) message.content = header + remainder;
         else data.messages = data.messages.filter(m => m !== message);
     }
-    return {...inspectTransamArchive(ctx,name,book,graph),removed,withheld,policy:strictArchive?'strict':'compatible'};
+    return {...inspectTransamArchive(ctx,name,book,graph),removed,withheld,unknownArchive,policy:strictArchive?'strict':'compatible'};
 }
 

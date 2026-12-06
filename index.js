@@ -526,7 +526,7 @@ function resolveSceneNpcs(rawChat) {
 }
 
 function transamWindowCoordinated(ctx, settings = getSettings()) {
-    return settings.transamWindowOwner !== 'haro' && (detectTransAmKernel() || Boolean(ctx?.chatMetadata?.ta_big_summary_v1) || ctx?.chat?.some(m=>m?.extra?.transam_summary_hidden===true || m?.extra?.transam_history_window));
+    return settings.transamWindowOwner !== 'haro' && Boolean(detectTransAmKernel() || ctx?.chatMetadata?.ta_big_summary_v1 || (Array.isArray(ctx?.chat)&&ctx.chat.some(m=>m?.extra?.transam_summary_hidden===true || m?.extra?.transam_history_window)));
 }
 
 globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort, type) {
@@ -704,9 +704,10 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 async function filterOutgoingArchive(data) {
     const ctx = getContext();
     const s = getSettings();
-    if (s.enabled && activeGraphChatId && activeGraphChatId === ctx?.chatId && (resolveActiveNpc() || s.speakerMode === 'scene')) {
+    const chatId=ctx?.chatId;
+    if (s.enabled && activeGraphChatId && activeGraphChatId === chatId && (resolveActiveNpc() || s.speakerMode === 'scene')) {
         const report=await filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger: Boolean(s.hideUnresolvedLedger), strictArchive:s.transamArchivePolicy==='strict', requireKnowledge:true });
-        if(report && currentChatId()===ctx.chatId) { transamReport={...report,chatId:ctx.chatId}; refreshMemoryPanel(); }
+        if(report && currentChatId()===chatId && activeGraphChatId===chatId) { transamReport={...report,chatId}; refreshMemoryPanel(); }
     }
 }
 
@@ -1571,9 +1572,12 @@ const wandActions = {
         const book=await ctx.loadWorldInfo(name);
         if(!book||currentChatId()!==id||summaryBook(getContext()||{})!==name)throw Error('总结书不可用或聊天已切换');
         const report=inspectTransamArchive(ctx,name,book,graph);
+        const audit=auditMemory(graph);
+        report.graphAudit={totals:audit.totals,conflicts:audit.conflicts,duplicates:audit.duplicates};
         transamReport={...report,chatId:id}; refreshMemoryPanel(); return report;
     },
     async syncTransam() {
+        if(backfillJob)throw Error('请先停止当前记忆任务');
         if(!summaryBook(getContext()||{}))throw Error('未发现三红总结书');
         await startBackfill('book');
         return wandActions.inspectTransam();

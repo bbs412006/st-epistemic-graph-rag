@@ -16,10 +16,14 @@ assert.equal((await applyNpcRepair(g,'沈星',decoded)).added,1);
 const event=[...g.events.values()][0];assert.equal(event.messageId,0);assert.equal(event.npcRepair.approximate,false);assert.equal(event.npcRepair.sourceKind,'original');
 const report=inspectTransamArchive(ctx,name,book,g);assert.equal(report.pending,1);assert.equal(report.converted,0);
 const message=()=>({role:'system',content:'[TRANS-AM CHAT EVENT ARCHIVE]\nTRANS-AM\n\n沈星约好三日后见面。\n\n【当前未决定事项】\n约定见面'});
-let data={type:'normal',messages:[message()]};await filterConvertedArchive(data,ctx,g,{requireKnowledge:true});assert.ok(data.messages[0].content.includes('三日后'));
+let data={type:'normal',messages:[message()]};const beforeReport=await filterConvertedArchive(data,ctx,g,{requireKnowledge:true});assert.equal(beforeReport.pending,1);assert.ok(data.messages[0].content.includes('三日后'));
 data={type:'normal',messages:[message()]};const strict=await filterConvertedArchive(data,ctx,g,{strictArchive:true,requireKnowledge:true});assert.equal(strict.withheld,1);assert.ok(!data.messages[0].content.includes('三日后'));assert.ok(data.messages[0].content.includes('当前未决定事项'));
 await g.ingestEvent({event:{id:normal[0].key,messageId:1,participants:['沈星'],backfill:{book:name,stamp:normal[0].stamp,usable:true,archiveComplete:true}},facts:[{id:'f1',content:'沈星约好三日后见面。'}],epistemicGrants:[{npcId:'沈星',factId:'f1',sourceType:'ACTOR'}]});
 data={type:'normal',messages:[message()]};const converted=await filterConvertedArchive(data,ctx,g,{requireKnowledge:true});assert.equal(converted.removed,1);assert.equal(converted.converted,1);
 book.entries[0].content='更新后的总结';assert.equal(inspectTransamArchive(ctx,name,book,g).stale,1);
 const both=[{is_system:true,extra:{epistemic_graph_hidden:true,transam_summary_hidden:true}}];restoreGhostHiddenFloors(both);assert.equal(both[0].is_system,true);assert.equal(both[0].extra.epistemic_graph_hidden,undefined);
 console.log('[PASS] TRANS-AM original-first repair, exact floor, archive diagnostics, strict/compatible and shared hiding');
+
+const unknown={type:'normal',messages:[{role:'system',content:'[TRANS-AM CHAT EVENT ARCHIVE]\nTRANS-AM\n\n未识别的全局总结秘密。\n\n【当前未决定事项】\n后续安排'}]};
+const unknownReport=await filterConvertedArchive(unknown,ctx,g,{strictArchive:true,requireKnowledge:true});assert.equal(unknownReport.unknownArchive,true);assert.ok(!unknown.messages[0].content.includes('全局总结秘密'));assert.ok(unknown.messages[0].content.includes('后续安排'));
+const fallback=planSources(ctx,name,book,false,{rawFirst:true,storyFilter:{includeTags:'story'}});assert.equal(fallback.length,0,'explicit story filter exclusion does not reintroduce summary');

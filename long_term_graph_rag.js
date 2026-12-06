@@ -1661,6 +1661,7 @@ export class LongTermEpistemicGraph {
             }
             if (Array.isArray(ev.npcRepair?.refs)) {
                 ev.npcRepair.refs = ev.npcRepair.refs.map(([idx,stamp])=>[idx>deletedIndex?idx-1:idx,stamp]);
+                if(ev.npcRepair.refs.length) {const floors=ev.npcRepair.refs.map(([idx])=>idx);ev.npcRepair.floorRange=[Math.min(...floors),Math.max(...floors)];}
             }
             if (Array.isArray(ev.backfill?.refs)) {
                 ev.backfill.refs = ev.backfill.refs

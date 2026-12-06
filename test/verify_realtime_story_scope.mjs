@@ -9,6 +9,7 @@ import {
     previewBackfillFloor,
 } from '../backfill.js';
 import * as backfill from '../backfill.js';
+import {detectTransAmKernel} from '../provider_api.js';
 import * as ghostHide from '../ghost_hide.js';
 import * as backendSync from '../backend_sync.js';
 
@@ -135,6 +136,7 @@ function jquery(arg) {
 
 const sandbox = {
     ...backfill,
+    detectTransAmKernel,
     ...ghostHide,
     ...backendSync,
     mountMemoryWand: () => true,
