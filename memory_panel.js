@@ -167,7 +167,7 @@ function apiFields(kind, title, config = {}) {
           <select class="text_pole egm-fetched-models" data-field="fetchedModel" aria-label="选择已拉取的模型" hidden></select>
           <div class="egm-models-status" data-state="models-status" aria-live="polite"></div>
         </div>
-        <label class="egm-field"><span>API Key</span><input class="text_pole" data-field="apiKey" type="password" value="" autocomplete="new-password" placeholder="留空则保留此地址已保存的密钥"></label>
+        <label class="egm-field"><span>API Key</span><input class="text_pole" data-field="apiKey" type="password" value="" autocomplete="new-password" placeholder="留空保留当前会话密钥（不会永久保存）"></label>
         <div class="egm-api-checks">
           <label class="egm-checkbox-inline"><input type="checkbox" data-field="rememberSession" ${rememberSession ? 'checked' : ''}> 仅当前标签页记住 Key（关页即焚）</label>
           <label class="egm-checkbox-inline"><input type="checkbox" data-field="clearKey"> 清除已保存密钥</label>
@@ -842,7 +842,7 @@ async function saveApisFromPanel(noticeText = '✓ 接口设置已保存', onlyK
         summary: onlyKind === 'vector' ? (state.summaryApi || { mode: 'tavern' }) : draft('summary'),
         vector: onlyKind === 'summary' ? (state.vectorApi || { mode: 'disabled' }) : draft('vector')
     };
-    await actions.saveApis(payload);
+    await actions.saveApis({ ...payload, onlyKind });
     if (onlyKind === 'summary' || onlyKind === 'vector') {
         apiDirty[onlyKind] = false;
         const section = root()?.querySelector(`[data-api="${onlyKind}"]`);

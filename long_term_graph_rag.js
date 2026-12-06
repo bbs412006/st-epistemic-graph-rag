@@ -1799,26 +1799,32 @@ export class LongTermEpistemicGraph {
         const privateEntriesByNpc = new Map();
         for (const [factId, { holders, items }] of factHolders) {
             const fact = this.facts.get(factId);
-            if (holders.size >= 2) {
-                const sample = items.values().next().value;
-                sharedEntries.push({
-                    factId,
-                    holders,
-                    sample,
-                    fact: fact || { id: factId, messageId: sample.messageId, orderIndex: sample.orderIndex ?? 0, timestamp: sample.timestamp },
-                    edge: null
-                });
-            } else {
-                const onlyNpc = [...holders][0];
-                const item = items.get(onlyNpc);
-                const edge = this.knowledgeEdges.get(onlyNpc)?.get(factId) || { learnedAtMsg: item.learnedAtMsg };
-                if (!privateEntriesByNpc.has(onlyNpc)) privateEntriesByNpc.set(onlyNpc, []);
-                privateEntriesByNpc.get(onlyNpc).push({
-                    factId,
-                    item,
-                    fact: fact || { id: factId, messageId: item.messageId, orderIndex: item.orderIndex ?? 0, timestamp: item.timestamp },
-                    edge
-                });
+            // Only identical visible propositions may be shared. A distorted
+            // account is never promoted to the objective fact or another NPC's account.
+            const groups = new Map();
+            for (const npc of holders) {
+                const item = items.get(npc);
+                const edge = this.knowledgeEdges.get(npc)?.get(factId);
+                const key = JSON.stringify([item.effectiveText, Boolean(edge?.distortedContent),
+                    item.sourceType, item.sourceNpc ?? null, item.confidence ?? null,
+                    item.conflictRumor ?? null, Boolean(item.globallyOutdatedButNpcUnaware)]);
+                if (!groups.has(key)) groups.set(key, []);
+                groups.get(key).push(npc);
+            }
+            for (const group of groups.values()) {
+                const sample = items.get(group[0]);
+                const chronologicalFact = fact || { id: factId, messageId: sample.messageId,
+                    orderIndex: sample.orderIndex ?? 0, timestamp: sample.timestamp };
+                if (group.length >= 2 && !group.some(npc => this.knowledgeEdges.get(npc)?.get(factId)?.distortedContent)) {
+                    sharedEntries.push({ factId, holders: new Set(group), sample, fact: chronologicalFact, edge: null });
+                    continue;
+                }
+                for (const npc of group) {
+                    const item = items.get(npc);
+                    const edge = this.knowledgeEdges.get(npc)?.get(factId) || { learnedAtMsg: item.learnedAtMsg };
+                    if (!privateEntriesByNpc.has(npc)) privateEntriesByNpc.set(npc, []);
+                    privateEntriesByNpc.get(npc).push({ factId, item, fact: chronologicalFact, edge });
+                }
             }
         }
 

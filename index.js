@@ -7,6 +7,7 @@ import {
     saveSettings, saveSettingsDebounced
 } from '../../../../script.js';
 import { GraphStorage } from './db_store.js';
+import { confirmProviderSettingsSave, enqueueProviderSave } from './provider_settings_save.js';
 import { EmbeddingService } from './embedding_service.js';
 import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
 import { importGraphJson as importGraphJsonImpl, exportGraphJson as exportGraphJsonImpl } from './graph_io.js';
@@ -1592,30 +1593,33 @@ const wandActions = {
     },
     unhidePluginFloors: restorePluginHiddenFloors,
     onPanelStateChange: () => syncHaroFab(),
-    async saveApis({ summary, vector }) {
+    async saveApis({ summary, vector, onlyKind = null }) {
         if (backfillJob) throw Error('请在当前记忆任务结束后保存连接');
-        const summaryApi = normalizeProviderConfig('summary', summary);
-        const vectorApi = normalizeProviderConfig('vector', vector);
-        const settings = getSettings();
-        const previous = { summaryApi: settings.summaryApi, vectorApi: settings.vectorApi };
-        Object.assign(settings, { summaryApi, vectorApi });
-        let confirmed = false;
-        const onSaved = () => { confirmed = true; };
-        eventSource.on(event_types.SETTINGS_UPDATED, onSaved);
-        try {
-            await saveSettings();
-            if (!confirmed) throw Error('酒馆尚未确认保存，请稍后重试');
-        } catch (error) {
-            Object.assign(settings, previous);
-            throw error;
-        } finally {
-            eventSource.removeListener(event_types.SETTINGS_UPDATED, onSaved);
+        const updates = {};
+        const drafts = [];
+        for (const [kind, draft] of [['summary', summary], ['vector', vector]]) {
+            if (onlyKind && onlyKind !== kind) continue;
+            const config = normalizeProviderConfig(kind, draft);
+            updates[kind + 'Api'] = config;
+            drafts.push([kind, config, draft]);
         }
-        for (const [kind, config, draft] of [['summary', summaryApi, summary], ['vector', vectorApi, vector]]) {
-            if (config.mode === 'openai-compatible') {
-                setSessionApiKey(kind, config, draft.apiKey);
+        // Serialize API saves; a delayed host save must not roll back a newer edit.
+        await enqueueProviderSave(async () => {
+            const settings = getSettings();
+            Object.assign(settings, updates);
+            await confirmProviderSettingsSave({
+                save: () => saveSettings(),
+                subscribe: handler => {
+                    eventSource.on(event_types.SETTINGS_UPDATED, handler);
+                    return () => eventSource.removeListener(event_types.SETTINGS_UPDATED, handler);
+                }
+            });
+            for (const [kind, config, draft] of drafts) {
+                if (config.mode === 'openai-compatible') {
+                    setSessionApiKey(kind, config, draft.apiKey);
+                }
             }
-        }
+        });
         refreshMemoryPanel();
     },
     testApi(kind, draft) {

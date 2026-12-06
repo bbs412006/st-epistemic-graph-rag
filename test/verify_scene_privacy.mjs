@@ -1,0 +1,10 @@
+import assert from 'node:assert/strict';
+import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
+const g = new LongTermEpistemicGraph();
+for (const npc of ['甲','乙','丙']) g.registerNpc(npc,npc);
+g.retrieveContextForNpc = async ({npcId}) => ({activeFacts: [{factId:'f', effectiveText:npcId==='乙'?'客栈':'山洞', sourceType:'ACTOR', confidence:1, messageId:1, learnedAtMsg:1}]});
+const p = await g.buildSceneEpistemicPrompt(['甲','乙','丙'], 10, '秘籍');
+assert.ok(p.includes('甲、丙 共知'));
+assert.ok(!p.includes('甲、乙') && !p.includes('乙、丙'));
+assert.match(p, /<private_memory of="乙">[\s\S]*?客栈[\s\S]*?<\/private_memory>/);
+console.log('[PASS] scene privacy');
