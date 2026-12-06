@@ -349,6 +349,19 @@ export function formatChronologicalLabel(fact, edge, currentStoryTime = '', curr
     return floorLabel || '未知时间';
 }
 
+function normalizeNarrativeFields(f) {
+    const out = {};
+    const n = f.narrative;
+    if (n && typeof n.key === 'string' && n.key.trim() && ['open', 'resolved'].includes(n.status)) {
+        out.narrative = { key: n.key.trim().slice(0, 120), status: n.status, importance: Math.max(1, Math.min(3, Number(n.importance) || 1)) };
+    }
+    const s = f.state;
+    if (s && ['entity', 'field', 'value'].every(k => typeof s[k] === 'string' && s[k].trim())) {
+        out.state = { entity: s.entity.trim().slice(0, 120), field: s.field.trim().slice(0, 120), value: s.value.trim().slice(0, 500) };
+    }
+    return out;
+}
+
 export class LongTermEpistemicGraph {
     normalizeStoryTime(raw) {
         return normalizeStoryTime(raw);
@@ -565,6 +578,7 @@ export class LongTermEpistemicGraph {
                 subtle: f.subtle === true,
                 inferenceTarget: f.inferenceTarget === true,
                 requiresAbilities: reqAbilities,
+                ...normalizeNarrativeFields(f),
                 embedding: vec,
                 embeddingSpace: vec ? embeddingSpace : null
             };
@@ -1021,11 +1035,12 @@ export class LongTermEpistemicGraph {
             const recencyScore = 1 / (1 + 0.004 * age);
 
             const statusMultiplier = isSupersededInNpcMind ? 0.35 : 1.0;
+            const priority = !edge.distortedContent && fact.narrative?.status === 'open' ? 0.05 * fact.narrative.importance : 0;
             const finalScore = (
                 0.55 * similarity +
                 0.30 * lexicalScore +
                 0.15 * recencyScore
-            ) * statusMultiplier;
+            ) * statusMultiplier + priority * statusMultiplier;
 
             candidateMap.set(factId, {
                 factId,
@@ -1744,12 +1759,12 @@ export class LongTermEpistemicGraph {
 
         const selectedActive = [];
         const selectedHist = [];
-        const budget = Math.max(400, maxPromptChars - header.length - footer.length - 40);
+        const budget = Math.max(0, maxPromptChars - header.length - footer.length - 40);
         let used = 0;
 
         for (let i = 0; i < sortedActive.length; i++) {
             const line = formatLine(sortedActive[i], i);
-            if (used + line.length + 1 <= budget || selectedActive.length === 0) {
+            if (used + line.length + 1 <= budget) {
                 selectedActive.push(line);
                 used += line.length + 1;
             } else {
@@ -1867,7 +1882,7 @@ export class LongTermEpistemicGraph {
         ].join('\n');
 
         const bodyParts = [];
-        let budget = Math.max(400, maxPromptChars - header.length - footer.length - 40);
+        let budget = Math.max(0, maxPromptChars - header.length - footer.length - 40);
 
         if (sharedLines.length) {
             const block = ['【同场角色共有事实（按发生先后从早到晚排列）】：', ...sharedLines].join('\n');

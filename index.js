@@ -7,6 +7,7 @@ import {
     saveSettings, saveSettingsDebounced
 } from '../../../../script.js';
 import { GraphStorage } from './db_store.js';
+import { auditMemory } from './memory_audit.js';
 import { confirmProviderSettingsSave, enqueueProviderSave } from './provider_settings_save.js';
 import { EmbeddingService } from './embedding_service.js';
 import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
@@ -292,7 +293,9 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
             if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
                 throw new Error('delta payload is not a JSON object');
             }
-            const eventId = payload.eventId || `evt_msg_${messageId}`;
+            const requestedEventId = typeof payload.eventId === 'string' ? payload.eventId.trim() : '';
+            const priorEvent = requestedEventId && targetGraph.events.get(requestedEventId);
+            const eventId = requestedEventId && (!priorEvent || priorEvent.messageId === messageId) ? requestedEventId : `evt_msg_${messageId}`;
             const rawChat = Array.isArray(options.rawChat) ? options.rawChat : null;
             const anchor = targetGraph.ensureBaselineTimeAnchor(rawChat || []);
             let eventStoryTime = targetGraph.normalizeStoryTime(payload.storyTime || payload.timestamp || payload.time);
@@ -1019,6 +1022,9 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
                     await liveCtx.saveChat();
                 } else if (typeof liveCtx.saveMetadataDebounced === 'function') {
                     liveCtx.saveMetadataDebounced();
+                    return true; // queued, not a confirmed disk write
+                } else {
+                    throw new Error('宿主未提供可用的聊天元数据保存方法');
                 }
                 if (getContext()?.chatId === chatId) {
                     backendSyncStatus = 'synced';
@@ -1040,6 +1046,7 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
 }
 
 async function persistCurrentGraph(targetChatId = currentChatId(), options = {}) {
+    if (!targetChatId || currentChatId() !== targetChatId) return false;
     return persistSerializedData(targetChatId, graph.serialize({ binaryEmbeddings: true }), options);
 }
 
@@ -1235,7 +1242,8 @@ Rules:
 <graph_op>{"type":"TELL","from":"<speaker>","to":"<listener>","factId":"<fact id or shortId>","text":"<what was actually said>","isFalseRumor":<true|false>}</graph_op>
 6. For any setting, split a plainly perceptible cue from its interpretation. On a fact, mark easy-to-miss cues with "subtle":true and set "requiresAbilities" to the exact established ability names needed to perceive or interpret it. Ordinary observations need no ability. Names are story-specific. Never invent a skill or grant everyone a detail just because they share a scene.
 7. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs (or shortIds like "f1") of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
-8. If nothing graph-worthy happened, still emit the block with empty arrays.`;
+8. If nothing graph-worthy happened, still emit the block with empty arrays.
+9. Optional fact metadata: narrative={"key":"stable plot thread identifier","status":"open|resolved","importance":1} only for an actually established unresolved clue/promise or its actual resolution; state={"entity":"name","field":"location|condition|relationship|other","value":"explicit current value"} only for established changes. Use supersedesFactId for replaced states; never add hypothetical future outcomes.`;
 
 function buildGraphRulesText(settings = getSettings()) {
     return `${GRAPH_RULES_TEXT}\n\n${describeAssistantStoryBody(currentStoryFilter(settings))}`;
@@ -1551,6 +1559,7 @@ const wandActions = {
         }
         return { ...(res || { status: 'skipped' }), ok: false, noticeKind: 'muted', message: '未执行旧向量认领。' };
     },
+    auditMemory() { return auditMemory(graph); },
     exportGraphFile({ includeEmbeddings = false } = {}) {
         const chatId = currentChatId() || 'epistemic-graph';
         return {
@@ -1565,9 +1574,15 @@ const wandActions = {
         const text = String(jsonText || '').trim();
         if (!text) throw Error('导入内容为空');
         const res = await enqueueGraphWrite(chatId, async () => {
-            const imported = await importGraphJson(text, graph);
-            await persistCurrentGraph(chatId);
-            return imported;
+            const before = JSON.parse(JSON.stringify(graph.serialize()));
+            try {
+                const imported = await importGraphJson(text, graph);
+                if (!await persistCurrentGraph(chatId)) throw Error('当前聊天已切换，导入未保存');
+                return imported;
+            } catch (err) {
+                graph.deserialize(before);
+                throw err;
+            }
         });
         if (!res) throw Error('当前聊天已切换，导入已取消');
         updateStatus();

@@ -452,8 +452,10 @@ function settingsTabHtml(state = {}) {
         <div class="egm-hint-text" style="margin-bottom:10px;font-size:12px;opacity:.75;">
           每次记忆更新都会自动同步轻量正文到酒馆后端聊天存档，换设备/清浏览器不会丢；导出 .json 可额外保留完整向量。
         </div>
+        <pre data-state="auditReport" hidden style="white-space:pre-wrap;max-height:300px;overflow:auto;"></pre>
         <div class="egm-backup-bar">
           <div class="egm-actions">
+            <button class="menu_button" type="button" data-action="auditMemory">记忆体检 / 伏笔与状态</button>
             <button class="menu_button" type="button" data-action="exportCompact">导出记忆备份 (.json)</button>
             <button class="menu_button" type="button" data-action="importFile">导入记忆备份 (.json)</button>
             <button class="menu_button" type="button" data-action="unhidePluginFloors" ${!state.hasChat || pluginHiddenCount === 0 ? 'disabled' : ''}>恢复插件隐藏的楼层</button>
@@ -871,6 +873,13 @@ async function handleClick(event) {
     }
     const action = button.dataset.action;
     try {
+        if (action === 'auditMemory') {
+            const report = actions.auditMemory();
+            const panel = root();
+            const output = panel.querySelector('[data-state="auditReport"]');
+            if (output) { output.hidden = false; output.textContent = JSON.stringify(report, null, 2); }
+            return;
+        }
         if (action === 'gotoBackfill') {
             switchTab('backfill');
             return;

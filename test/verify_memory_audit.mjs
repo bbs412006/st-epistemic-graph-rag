@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';
+import {auditMemory} from '../memory_audit.js';
+import {LongTermEpistemicGraph} from '../long_term_graph_rag.js';
+const g = new LongTermEpistemicGraph();
+await g.ingestEvent({event:{id:'e',messageId:1,participants:['甲']},facts:[{id:'a',content:'发现线索',narrative:{key:'clue',status:'open',importance:3},state:{entity:'甲',field:'location',value:'山洞'}}],epistemicGrants:[{npcId:'甲',factId:'a',sourceType:'ACTOR'}]});
+assert.equal(auditMemory(g).totals.openThreads,1);
+await g.ingestEvent({event:{id:'e2',messageId:2,participants:['甲']},facts:[{id:'b',content:'线索揭晓',narrative:{key:'clue',status:'resolved',importance:3},state:{entity:'甲',field:'location',value:'客栈'},supersedesFactId:'a'}]});
+assert.equal(auditMemory(g).totals.openThreads,0);
+assert.equal(auditMemory(g).totals.conflicts,0);
+g.rollbackFloor(2);
+assert.equal(auditMemory(g).totals.openThreads,1);
+const copy=new LongTermEpistemicGraph();copy.deserialize(g.serialize());assert.equal(auditMemory(copy).totals.openThreads,1);
+console.log('[PASS] memory audit, plot thread, state and rollback');

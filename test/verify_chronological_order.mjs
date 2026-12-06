@@ -430,7 +430,8 @@ import { stripEmbeddingsFromSerialized } from '../backend_sync.js';
 
     const pScene = await gRel.buildSceneEpistemicPrompt(['甲', '乙'], 45, '账本');
     assert.ok(pScene.includes('[剧情时间轴] 当前时间（今天）：2026年5月6日·傍晚'), pScene);
-    assert.ok(pScene.includes('[第12楼 · 3天前（2026年5月3日·雨夜） | 甲、乙 共知'), pScene);
+    assert.ok(!pScene.includes('[第12楼 · 3天前（2026年5月3日·雨夜） | 甲、乙 共知'), pScene);
+    assert.ok(pScene.includes('乙转告甲三天前雨夜发现了旧账本'), pScene);
     assert.ok(pScene.includes('[第30楼 · 昨天（2026年5月5日·清晨） | 甲、乙 共知'), pScene);
     assert.ok(pScene.includes('[第40楼 · 今天（2026年5月6日·傍晚） | 甲、乙 共知'), pScene);
 }

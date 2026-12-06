@@ -45,6 +45,7 @@ export class GraphStorage {
             });
             tx.oncomplete = () => resolve(true);
             tx.onerror = (e) => reject(e.target.error);
+            tx.onabort = () => reject(tx.error || new Error('IndexedDB 事务已中止'));
         });
     }
 
@@ -80,6 +81,7 @@ export class GraphStorage {
             store.put(aliasRec);
             tx.oncomplete = () => resolve(true);
             tx.onerror = (e) => reject(e.target.error);
+            tx.onabort = () => reject(tx.error || new Error('IndexedDB 事务已中止'));
         });
     }
 
@@ -188,6 +190,7 @@ export class GraphStorage {
             };
             tx.oncomplete = () => resolve(true);
             tx.onerror = (e) => reject(e.target.error);
+            tx.onabort = () => reject(tx.error || new Error('IndexedDB 事务已中止'));
         });
     }
 }
