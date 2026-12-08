@@ -390,6 +390,7 @@ export class LongTermEpistemicGraph {
         this.excludedNpcs = new Map(); // author exclusions, persisted per chat
         this.npcs = new Map();             // npcId -> { id, name, aliases, abilities? }
         this.entities = new Map();         // entityName -> Set<factId>
+        this.factsByFloor = new Map();     // floorIndex -> Set<factId>
         this.events = new Map();           // eventId -> { id, messageId, timestamp, location, participants, summary, floorStamp, userMsgPresent, backfill? }
         this.facts = new Map();            // factId -> { id, shortId, eventId, messageId, timestamp, content, anchor, entities[], keywords[], supersededBy, supersedesFactId, isSecret, subtle, inferenceTarget, requiresAbilities, embedding, embeddingSpace }
         this.knowledgeEdges = new Map();   // npcId -> Map<factId, { factId, sourceType, sourceNpc, learnedAtMsg, confidence, distortedContent, distortedEmbedding?, distortedEmbeddingSpace?, conflictRumor?, basisFactIds?, noticedCue? }>
@@ -529,10 +530,82 @@ export class LongTermEpistemicGraph {
         const resolved = this.resolveNpcId(npcId);
         const abilities = this.npcs.get(resolved)?.abilities || [];
         return [
+            `[HARO CHARACTER KNOWLEDGE · 视角边界]`,
             `当前发言角色：${resolved}。已登记的专长：${abilities.join('、') || '暂无'}。`,
-            '从本人的位置、感官、注意方向和实际接触过的信息描写。日常观察、自身公开背景与常识推断照常；细微信号需要当时确实能察觉的具体机会，专业解读还需要相应专长。',
-            '角色卡或世界书中关于他人未公开的私事不能充当本人证据。仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。'
+            '为人物连续性（ta_rule_character_continuity）提供本角色的已知事实边界：从本人的位置、感官、注意方向和实际接触过的信息描写。日常观察、自身公开背景与常识推断照常；细微信号需要当时确实能察觉的具体机会，专业解读还需要相应专长。',
+            '角色卡、世界书或全局归档中关于他人未公开的私事不能充当本人证据；若全局概要与 [HARO CHARACTER KNOWLEDGE] 冲突，一律以本角色所知为准。仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。'
         ].join('\n');
+    }
+
+    /**
+     * 查询某楼层对指定角色的受限/可见信息（供出站三红附属块收口与楼层徽标使用，O(本楼事实数)）。
+     */
+    getFloorVisibilityForNpc(floor, npcId) {
+        const resolved = this.resolveNpcId(npcId);
+        const edges = this.knowledgeEdges.get(resolved);
+        const present = this.messagePresence.get(floor);
+        const isAbsent = Boolean(present?.size && !present.has(resolved));
+        let isRestricted = false;
+        const visibleLines = [];
+        const floorFactIds = this.factsByFloor?.get(floor);
+        if (floorFactIds && floorFactIds.size) {
+            for (const fid of floorFactIds) {
+                const fact = this.facts.get(fid);
+                if (!fact || fact.messageId !== floor) continue;
+                if (this.events.get(fact.eventId)?.npcRepair) continue;
+                const edge = edges?.get(fact.id);
+                const sensitive = Boolean(fact.isSecret || fact.subtle || fact.requiresAbilities?.length || fact.inferenceTarget || edge?.distortedContent);
+                if (!edge || edge.learnedAtMsg > floor || edge.distortedContent || !['ACTOR', 'WITNESS'].includes(edge.sourceType)) {
+                    if (sensitive || !edge) isRestricted = true;
+                }
+                if (edge && edge.learnedAtMsg <= floor) {
+                    const source = { INFERRED: '推测', HEARSAY: '听说', RUMOR_FALSE: '传闻' }[edge.sourceType] || '当时所见所做';
+                    visibleLines.push(`${source}：${edge.distortedContent || fact.content}`);
+                }
+            }
+        }
+        const npc = this.npcs.get(resolved);
+        const npcNames = npc ? [npc.id, npc.name, ...(npc.aliases || [])].filter(Boolean) : [resolved].filter(Boolean);
+        return { resolvedNpc: resolved, npcNames, isAbsent, isRestricted, visibleLines };
+    }
+
+    /**
+     * D5 / #10：三红某大总结批次因删楼失效后，保留已转换记忆（含阶段总结及其衍生补缺）但标记 sourceDeleted，
+     * 并释放恢复楼层的覆盖标记。
+     */
+    markTransamBatchInvalidated(batchId, restoredFloors = []) {
+        let markedEvents = 0;
+        const needle = batchId ? JSON.stringify(String(batchId)) : '';
+        const restoredSet = new Set((Array.isArray(restoredFloors) ? restoredFloors : []).filter(Number.isInteger));
+        const hasOverlap = (refs) => restoredSet.size > 0 && Array.isArray(refs) && refs.some(([f]) => restoredSet.has(f));
+        for (const ev of this.events.values()) {
+            if (ev.backfill) {
+                const hitBatch = (batchId && (
+                    ev.backfill.batch === batchId ||
+                    (Array.isArray(ev.backfill.contributingBatches) && ev.backfill.contributingBatches.includes(batchId)) ||
+                    (needle && String(ev.id).includes(needle))
+                )) || hasOverlap(ev.backfill.refs);
+                if (hitBatch) {
+                    ev.backfill.sourceDeleted = true;
+                    markedEvents++;
+                }
+            }
+            if (ev.npcRepair?.sourceKind === 'summary') {
+                const hitRepair = (batchId && (
+                    (Array.isArray(ev.npcRepair.contributingBatches) && ev.npcRepair.contributingBatches.includes(batchId)) ||
+                    (needle && String(ev.npcRepair.sourceKey || '').includes(needle))
+                )) || hasOverlap(ev.npcRepair.refs);
+                if (hitRepair) {
+                    ev.npcRepair.sourceDeleted = true;
+                    markedEvents++;
+                }
+            }
+        }
+        let releasedCoverage = 0;
+        for (const f of restoredSet) {
+            if (this.coveredFloors.delete(f)) releasedCoverage++;
+        }
+        return { markedEvents, releasedCoverage };
     }
 
     /**
@@ -650,6 +723,10 @@ export class LongTermEpistemicGraph {
                 embeddingSpace: vec ? embeddingSpace : null
             };
             this.facts.set(f.id, factRecord);
+            if (!this.factsByFloor.has(factRecord.messageId)) {
+                this.factsByFloor.set(factRecord.messageId, new Set());
+            }
+            this.factsByFloor.get(factRecord.messageId).add(f.id);
 
             if (supersedesFactId && this.facts.has(supersedesFactId)) {
                 this.facts.get(supersedesFactId).supersededBy = f.id;
@@ -1496,10 +1573,13 @@ export class LongTermEpistemicGraph {
 
     rebuildDerivedIndexes() {
         this.entities = new Map();
+        this.factsByFloor = new Map();
         for (const fact of this.facts.values()) {
             if (fact.supersededBy && !this.facts.has(fact.supersededBy)) {
                 fact.supersededBy = null;
             }
+            if (!this.factsByFloor.has(fact.messageId)) this.factsByFloor.set(fact.messageId, new Set());
+            this.factsByFloor.get(fact.messageId).add(fact.id);
             for (const ent of fact.entities || []) {
                 if (!this.entities.has(ent)) this.entities.set(ent, new Set());
                 this.entities.get(ent).add(fact.id);
@@ -1655,18 +1735,39 @@ export class LongTermEpistemicGraph {
         this.rollbackFloor(deletedIndex);
         this.swipeBranches.delete(deletedIndex);
 
-        for (const ev of this.events.values()) {
+        const orphanedEventIds = new Set();
+        for (const [evId, ev] of this.events) {
             if (typeof ev.messageId === 'number' && ev.messageId > deletedIndex) {
                 ev.messageId -= 1;
             }
             if (Array.isArray(ev.npcRepair?.refs)) {
-                ev.npcRepair.refs = ev.npcRepair.refs.map(([idx,stamp])=>[idx>deletedIndex?idx-1:idx,stamp]);
-                if(ev.npcRepair.refs.length) {const floors=ev.npcRepair.refs.map(([idx])=>idx);ev.npcRepair.floorRange=[Math.min(...floors),Math.max(...floors)];}
+                const hadRefs = ev.npcRepair.refs.length > 0;
+                ev.npcRepair.refs = ev.npcRepair.refs
+                    .filter(([idx]) => idx !== deletedIndex)
+                    .map(([idx, stamp]) => [idx > deletedIndex ? idx - 1 : idx, stamp]);
+                if (ev.npcRepair.refs.length) {
+                    const floors = ev.npcRepair.refs.map(([idx]) => idx);
+                    ev.npcRepair.floorRange = [Math.min(...floors), Math.max(...floors)];
+                } else if (hadRefs) {
+                    orphanedEventIds.add(evId);
+                    this.events.delete(evId);
+                    continue;
+                }
             }
             if (Array.isArray(ev.backfill?.refs)) {
+                const hadRefs = ev.backfill.refs.length > 0;
                 ev.backfill.refs = ev.backfill.refs
                     .filter(([idx]) => idx !== deletedIndex)
                     .map(([idx, stamp]) => [idx > deletedIndex ? idx - 1 : idx, stamp]);
+                // #5: 若某回填事件的所有来源楼层都被删空（例如整段删尾），同步清理该事件与事实，避免残留孤儿事实
+                if (hadRefs && ev.backfill.refs.length === 0) {
+                    orphanedEventIds.add(evId);
+                    this.events.delete(evId);
+                    continue;
+                }
+                if (ev.backfill.refs.length > 0 && ev.messageId === deletedIndex) {
+                    ev.messageId = Math.max(...ev.backfill.refs.map(([idx]) => idx));
+                }
             }
             if (Array.isArray(ev.coveredPairFloors)) {
                 ev.coveredPairFloors = ev.coveredPairFloors
@@ -1674,13 +1775,29 @@ export class LongTermEpistemicGraph {
                     .map(idx => (idx > deletedIndex ? idx - 1 : idx));
             }
         }
-        for (const fact of this.facts.values()) {
+
+        const removedFactIds = new Set();
+        for (const [fId, fact] of this.facts) {
+            if (orphanedEventIds.has(fact.eventId)) {
+                removedFactIds.add(fId);
+                this.facts.delete(fId);
+                continue;
+            }
             if (typeof fact.messageId === 'number' && fact.messageId > deletedIndex) {
                 fact.messageId -= 1;
+            } else if (typeof fact.messageId === 'number' && fact.messageId === deletedIndex) {
+                const ev = this.events.get(fact.eventId);
+                if (ev?.backfill?.refs?.length) {
+                    fact.messageId = Math.max(...ev.backfill.refs.map(([idx]) => idx));
+                }
             }
         }
         for (const npcEdges of this.knowledgeEdges.values()) {
-            for (const edge of npcEdges.values()) {
+            for (const [fId, edge] of npcEdges) {
+                if (removedFactIds.has(fId)) {
+                    npcEdges.delete(fId);
+                    continue;
+                }
                 if (typeof edge.learnedAtMsg === 'number' && edge.learnedAtMsg > deletedIndex) {
                     edge.learnedAtMsg -= 1;
                 }
@@ -1822,6 +1939,7 @@ export class LongTermEpistemicGraph {
             : '';
 
         const header = [
+            `[HARO CHARACTER KNOWLEDGE]`,
             `<epistemic_long_term_memory character="${escapeXmlCloseTags(resolvedNpc)}">`,
             `【当前发言角色】：${escapeXmlCloseTags(resolvedNpc)}`,
             ...(timelineHeader ? [timelineHeader] : []),
@@ -1831,7 +1949,7 @@ export class LongTermEpistemicGraph {
         const footer = [
             `【双界认知边界铁律】：`,
             `1. 自身公开设定、常识与日常交谈可自然延续，未进入本轮检索的日常细节不必强演失忆。`,
-            `2. 凡未出现在上述认知子图及本人亲历上下文中的他人私密行动、暗格口令或不在场事件，${escapeXmlCloseTags(resolvedNpc)} 一律不知情；严禁凭世界书或他人视角脑补泄密。`,
+            `2. 凡未出现在上述认知子图及本人亲历上下文中的他人私密行动、暗格口令或不在场事件，${escapeXmlCloseTags(resolvedNpc)} 一律不知情；严禁凭世界书、全局归档或他人视角脑补泄密；若全局概要与本块冲突，以本块为准。`,
             `3. 在本人得到新证据前，按最后获知的状态行动；仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。`,
             `</epistemic_long_term_memory>`
         ].join('\n');
@@ -1950,6 +2068,7 @@ export class LongTermEpistemicGraph {
             ? `[剧情时间轴] 当前时间（今天）：${escapeXmlCloseTags(currentStoryTime)} | 起始锚点：${escapeXmlCloseTags(this.timeAnchor.baseLabel)}（以下记忆均已自动换算今天/昨天/几天前，按发生先后从早到晚排列）`
             : '';
         const header = [
+            `[HARO CHARACTER KNOWLEDGE]`,
             `<epistemic_long_term_memory scene_npcs="${escapeXmlCloseTags(npcs.join(','))}">`,
             ...(timelineHeader ? [timelineHeader] : [])
         ].join('\n');
@@ -2107,6 +2226,11 @@ export class LongTermEpistemicGraph {
             ];
         }));
         this.factSeq = maxSeq;
+        this.factsByFloor = new Map();
+        for (const fact of this.facts.values()) {
+            if (!this.factsByFloor.has(fact.messageId)) this.factsByFloor.set(fact.messageId, new Set());
+            this.factsByFloor.get(fact.messageId).add(fact.id);
+        }
         this.knowledgeEdges = new Map((data.knowledgeEdges || []).map(([npcId, arr]) => [
             npcId,
             new Map(arr.map(([fid, e]) => [

@@ -29,6 +29,7 @@ import {
     extractLastJsonPayload,
     buildEscapedBackfillPrompt,
     floorStamp,
+    rowData,
     NARRATIVE_STRIP_RE,
     previewBackfillFloor,
     formatBackfillSkipSummary
@@ -43,8 +44,21 @@ import {
     applyGhostHideToFloors,
     restoreGhostHiddenFloors,
     countGhostHiddenFloors,
-    findRealtimeCoveredFloors
+    findRealtimeCoveredFloors,
+    findHaroHiddenBlockingTransAm
 } from './ghost_hide.js';
+import {
+    HARO_MEMORY_MARKER,
+    detectTransAmPresence,
+    publishHaroBridge,
+    dispatchBridgeEvent,
+    subscribeTransAmEvents,
+    computeDeletedFloorIndices,
+    extractTransAmTimeFromText,
+    mergeConsecutiveAbsentPlaceholders,
+    sanitizeTransAmBlocksForNpc,
+    estimateTokens
+} from './transam_bridge.js';
 import {
     BACKEND_BACKUP_KEY,
     buildBackendBackupEnvelope,
@@ -76,6 +90,8 @@ const defaultSettings = {
     hideUnresolvedLedger: false,
     transamWindowOwner: 'auto',
     transamArchivePolicy: 'compatible',
+    mergeAbsentPlaceholders: true,
+    autoHideFabWithTransam: true,
     autoSeed: false,
     debugLog: false,
     backfillMode: 'gap',
@@ -106,6 +122,10 @@ let activeWriteContext = null;
 let backfillJob = null;
 let lastBackfillDiagnostics = null;
 let transamReport = null;
+let pendingTransamSync = null;
+let invalidatedTransamBatches = [];
+let lastTokenBreakdown = null;
+let lastInterceptorSnapshot = null;
 let memoryProgress = '可开始或继续当前聊天的回填';
 let lastProbeStatus = 'idle';
 const probedChatIds = new Set();
@@ -121,9 +141,23 @@ function generateGraphUid() {
     return 'eg_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
 }
 
+function floorIdentity(m) {
+    if (!m) return '';
+    const base = floorStamp(m);
+    const meta = m.extra?.ta_big_summary_v1;
+    const stable = [
+        m.send_date ?? '',
+        m.gen_started ?? '',
+        m.gen_finished ?? '',
+        meta?.batch ?? '',
+        Number.isInteger(meta?.floor) ? meta.floor : ''
+    ].join('|');
+    return stable === '||||' ? base : `${base}#${stable}`;
+}
+
 function initFloorSwipeMap(chat) {
     floorSwipeMap.clear();
-    lastChatFloorStamps = Array.isArray(chat) ? chat.map(m => (m ? floorStamp(m) : '')) : [];
+    lastChatFloorStamps = Array.isArray(chat) ? chat.map(m => floorIdentity(m)) : [];
     if (!Array.isArray(chat)) return;
     for (let i = 0; i < chat.length; i++) {
         if (chat[i]) floorSwipeMap.set(i, chat[i]?.swipe_id ?? 0);
@@ -315,21 +349,53 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
     while ((match = deltaRegex.exec(cleanedText)) !== null) {
         lastDeltaMatch = match;
     }
+    // H9 / #7 容错：若流式或续写导致结尾标签未闭合但 JSON 对象已完整，仅在下一个标签（如 <graph_op>）之前提取首个完整增量对象并校验结构
+    let fromUnclosedDelta = false;
+    if (!lastDeltaMatch) {
+        const openIdx = cleanedText.toLowerCase().lastIndexOf('<ta_graph_delta');
+        if (openIdx >= 0) {
+            const gtIdx = cleanedText.indexOf('>', openIdx);
+            if (gtIdx >= 0) {
+                const rawTail = cleanedText.slice(gtIdx + 1);
+                const nextTagIdx = rawTail.search(/<(?:graph_op|ta_resolve|ta_choices|ta_record|UpdateVariable|\/)/i);
+                const boundedTail = nextTagIdx >= 0 ? rawTail.slice(0, nextTagIdx) : rawTail;
+                if (boundedTail.includes('{') && boundedTail.includes('}')) {
+                    lastDeltaMatch = [cleanedText.slice(openIdx, nextTagIdx >= 0 ? gtIdx + 1 + nextTagIdx : undefined), boundedTail];
+                    fromUnclosedDelta = true;
+                }
+            }
+        }
+    }
 
     const idMap = new Map();
 
     if (lastDeltaMatch) {
         try {
-            const payload = extractLastJsonPayload(lastDeltaMatch[1]);
+            const payload = fromUnclosedDelta
+                ? extractJsonPayload(lastDeltaMatch[1])
+                : extractLastJsonPayload(lastDeltaMatch[1]);
             if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
                 throw new Error('delta payload is not a JSON object');
+            }
+            if (fromUnclosedDelta) {
+                const hasDeltaField = Array.isArray(payload.facts) ||
+                    Array.isArray(payload.present) ||
+                    Array.isArray(payload.participants) ||
+                    Array.isArray(payload.grants) ||
+                    Array.isArray(payload.trackedNpcs);
+                if (!hasDeltaField || typeof payload.type === 'string') {
+                    throw new Error('unclosed delta payload failed structure validation');
+                }
             }
             const requestedEventId = typeof payload.eventId === 'string' ? payload.eventId.trim() : '';
             const priorEvent = requestedEventId && targetGraph.events.get(requestedEventId);
             const eventId = requestedEventId && (!priorEvent || priorEvent.messageId === messageId) ? requestedEventId : `evt_msg_${messageId}`;
             const rawChat = Array.isArray(options.rawChat) ? options.rawChat : null;
             const anchor = targetGraph.ensureBaselineTimeAnchor(rawChat || []);
-            let eventStoryTime = targetGraph.normalizeStoryTime(payload.storyTime || payload.timestamp || payload.time);
+            // K6: 优先使用 payload.storyTime，缺省时从三红 <ta_time>/<ta_record> 读取故事时钟
+            let eventStoryTime = targetGraph.normalizeStoryTime(
+                payload.storyTime || payload.timestamp || payload.time || extractTransAmTimeFromText(messageText)
+            );
             if (!eventStoryTime) {
                 eventStoryTime = anchor?.currentLabel || anchor?.baseLabel || '';
             }
@@ -526,7 +592,8 @@ function resolveSceneNpcs(rawChat) {
 }
 
 function transamWindowCoordinated(ctx, settings = getSettings()) {
-    return settings.transamWindowOwner !== 'haro' && Boolean(detectTransAmKernel() || ctx?.chatMetadata?.ta_big_summary_v1 || (Array.isArray(ctx?.chat)&&ctx.chat.some(m=>m?.extra?.transam_summary_hidden===true || m?.extra?.transam_history_window)));
+    if (settings.transamWindowOwner === 'haro') return false;
+    return detectTransAmPresence(ctx, globalThis).detected;
 }
 
 globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort, type) {
@@ -606,10 +673,23 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         if (mes !== chat[i]?.mes) chat[i] = { ...chat[i], mes };
     }
 
-    const recentWindow = Math.max(4, Number(s.recentWindowSize) || 16);
+    const taPresence = detectTransAmPresence(context, globalThis);
+    const coordinated = transamWindowCoordinated(context, s);
+    // K7: 协调模式下采用三红历史窗口楼层数作为遮蔽/缓存参考边界
+    const effectiveWindow = (coordinated && Number.isInteger(taPresence.historyFloors) && taPresence.historyFloors > 0)
+        ? taPresence.historyFloors
+        : Math.max(4, Number(s.recentWindowSize) || 16);
+    const recentWindow = effectiveWindow;
     const rawCutoff = Math.max(0, totalMessages - recentWindow);
     const cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
     const isolationMode = s.isolationMode === 'cache_friendly' ? 'cache_friendly' : 'strict';
+    const preMaskChars = chat.reduce((sum, m) => sum + (typeof m?.mes === 'string' ? m.mes.length : 0), 0);
+    // #11: 记录拦截器确认位于近期窗口内的真实源楼层集合，供出站 cache_friendly 精准复用
+    const windowFloors = new Set();
+    for (let i = cutoff; i < chat.length; i++) {
+        const fl = precomputedFloors[i];
+        if (Number.isInteger(fl)) windowFloors.add(fl);
+    }
 
     if (!isSceneMode) {
         graph.restrictSceneDetails(chat, resolvedNpc, {
@@ -637,32 +717,71 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         }
     }
 
+    let injectedBuildText = '';
+    let injectedMemoryText = '';
+
     if (type !== 'continue') {
         const useSceneTurnTag = isSceneMode || !graph.npcs.has(resolvedNpc) || looksLikeCardTitleLabel(activeNpc);
         const turnTag = useSceneTurnTag ? 'scene' : Array.from(activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
         const anchor = graph.ensureBaselineTimeAnchor(rawChat);
-        const timelineConstraint = `[当前剧情时间基准] 起始锚点：${anchor.baseLabel} | 最新已知时间：${anchor.currentLabel}（第${anchor.currentFloor}楼）。请延续该时间线在 storyTime 中写出本回合事件发生的具体时间。`;
-        const extraConstraints = [
-            `- Prefix every fact ID with this assistant turn's stable identifier: turn_${targetFloor}_${turnTag}; add a per-turn sequence number. Use actual in-story character names as npcId/present (never a card pack/title label). Reuse the same stable NPC name already present in this graph; do not create alternate names for the same person.`
-        ];
-        if (activeNpc && !context.groupId && s.speakerMode === 'follow' && looksLikeCardTitleLabel(activeNpc)) {
-            extraConstraints.push(`- Note: "${activeNpc}" is a card/edition title, NOT a character name. NEVER output "${activeNpc}" in "present", "userPresent", or "grants[].npcId"; always use each character's actual in-story name.`);
+        const knownNames = [...graph.npcs.keys()].slice(0, 20).join(', ');
+        const excludedNames = [...graph.excludedNpcs.values()].map(n => n.name).slice(0, 50);
+        const ROLE_USER = 1;
+
+        if (taPresence.patched && taPresence.haroRuleEnabled) {
+            // H3: 固定建图规则已在三红 ta-haro-memory（depth 4 system）缓存，本轮仅注入轻量动态约束（<100 token，user role depth 1 位于执行锁后）
+            const compactLines = [
+                `[HARO TURN CONSTRAINTS]`,
+                `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；输出位置：第⑦尾部 UpdateVariable/tableEdit 之后、<ta_resolve> 之前。`,
+                taPresence.timelineEnabled
+                    ? `- storyTime：照抄本轮 <ta_time>（若省略将自动读取 <ta_time>）。`
+                    : `- storyTime 基准：起始 ${anchor.baseLabel} / 最新 ${anchor.currentLabel}（第${anchor.currentFloor}楼）。`
+            ];
+            if (activeNpc && !context.groupId && s.speakerMode === 'follow' && looksLikeCardTitleLabel(activeNpc)) {
+                compactLines.push(`- "${activeNpc}" 是卡名，禁止写入 present/grants。`);
+            }
+            if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}`);
+            if (excludedNames.length) compactLines.push(`- 排除记录名单（勿建档/授权）：${excludedNames.join('、')}`);
+            if (taPresence.pendingLedgerEnabled) compactLines.push(`- 未决事项已由三红追踪，本轮可省略 narrative 字段。`);
+            const filter = currentStoryFilter(s);
+            if (filter && (filter.includeTags || filter.includeRegex || filter.excludeTags || filter.excludeRegex)) {
+                compactLines.push(`- 正文范围：${describeAssistantStoryBody(filter)}`);
+            }
+            injectedBuildText = compactLines.join('\n');
+            setExtensionPrompt(BUILD_PROMPT_TAG, injectedBuildText, extension_prompt_types.IN_CHAT, 1, false, ROLE_USER);
+        } else {
+            const timelineConstraint = `[当前剧情时间基准] 起始锚点：${anchor.baseLabel} | 最新已知时间：${anchor.currentLabel}（第${anchor.currentFloor}楼）。请延续该时间线在 storyTime 中写出本回合事件发生的具体时间。`;
+            const extraConstraints = [
+                `- Prefix every fact ID with this assistant turn's stable identifier: turn_${targetFloor}_${turnTag}; add a per-turn sequence number. Use actual in-story character names as npcId/present (never a card pack/title label). Reuse the same stable NPC name already present in this graph; do not create alternate names for the same person.`
+            ];
+            if (activeNpc && !context.groupId && s.speakerMode === 'follow' && looksLikeCardTitleLabel(activeNpc)) {
+                extraConstraints.push(`- Note: "${activeNpc}" is a card/edition title, NOT a character name. NEVER output "${activeNpc}" in "present", "userPresent", or "grants[].npcId"; always use each character's actual in-story name.`);
+            }
+            if (knownNames) {
+                extraConstraints.push(`- Known NPCs already in this graph: ${knownNames}. Reuse these exact names for returning characters instead of inventing aliases or using card titles.`);
+            }
+            if (excludedNames.length) extraConstraints.push(`- Author excluded these memory owners: ${JSON.stringify(excludedNames)}. Do not register or grant them memory. Their narrative actions and physical presence may still be recorded.`);
+            extraConstraints.push(
+                `- Grant each fact only to named characters who directly experienced it or learned it through an explicit in-story source. A card or world name is not itself evidence that everyone knows its contents.`,
+                `- Keep fact visibility scoped to each NPC's actual knowledge; do not grant world-level facts to all characters by default.`
+            );
+            if (taPresence.detected) {
+                extraConstraints.push(
+                    `- TRANS-AM TAIL ⑦+: Place the single closed <ta_graph_delta>...</ta_graph_delta> block at tail ⑦ AFTER </ta_record>/</ta_choices>/<UpdateVariable>/<!-- <tableEdit> --> and BEFORE <ta_resolve>. Inner monologue (<ta_npc_inner>/<ta_inner>) may ONLY be granted to its own thinker.`
+                );
+            }
+            injectedBuildText = `${buildGraphRulesText(s)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}`;
+            if (taPresence.detected) {
+                setExtensionPrompt(BUILD_PROMPT_TAG, injectedBuildText, extension_prompt_types.IN_CHAT, 1, false, ROLE_USER);
+            } else {
+                setExtensionPrompt(BUILD_PROMPT_TAG, injectedBuildText, extension_prompt_types.IN_CHAT, 1);
+            }
         }
-        if (graph.npcs.size > 0) {
-            const knownNames = [...graph.npcs.keys()].slice(0, 20).join(', ');
-            extraConstraints.push(`- Known NPCs already in this graph: ${knownNames}. Reuse these exact names for returning characters instead of inventing aliases or using card titles.`);
-        }
-        const excludedNames = [...graph.excludedNpcs.values()].map(n=>n.name).slice(0,50);
-        if (excludedNames.length) extraConstraints.push(`- Author excluded these memory owners: ${JSON.stringify(excludedNames)}. Do not register or grant them memory. Their narrative actions and physical presence may still be recorded.`);
-        extraConstraints.push(
-            `- Grant each fact only to named characters who directly experienced it or learned it through an explicit in-story source. A card or world name is not itself evidence that everyone knows its contents.`,
-            `- Keep fact visibility scoped to each NPC's actual knowledge; do not grant world-level facts to all characters by default.`
-        );
-        setExtensionPrompt(BUILD_PROMPT_TAG, `${buildGraphRulesText(s)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}`, extension_prompt_types.IN_CHAT, 1);
     }
 
     if (isSceneMode) {
         if (scenePrompt) {
+            injectedMemoryText = scenePrompt;
             setExtensionPrompt(PROMPT_TAG, scenePrompt, extension_prompt_types.IN_CHAT, 1);
         }
     } else if (!activeFacts.length && !historicalFacts.length) {
@@ -674,13 +793,14 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             historicalFacts,
             maxPromptChars
         });
+        injectedMemoryText = prompt;
         setExtensionPrompt(PROMPT_TAG, prompt, extension_prompt_types.IN_CHAT, 1);
         if (s.debugLog) {
             console.log(MODULE, `注入 | 角色=${resolvedNpc} | 召回=${activeFacts.length} | 楼层=${totalMessages} | 裁剪=${cutoff}\n` + prompt);
         }
     }
 
-    if (!transamWindowCoordinated(context,s) && s.autoHideCoveredFloors && Array.isArray(rawChat) && context?.chatId === activeGraphChatId) {
+    if (!coordinated && s.autoHideCoveredFloors && Array.isArray(rawChat) && context?.chatId === activeGraphChatId) {
         const targets = computeSteppedHideTargets(rawChat, graph, {
             recentWindow: s.recentWindowSize,
             steppedWindow: Boolean(s.steppedWindow),
@@ -692,22 +812,181 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         }
     }
 
-    if (cutoff > 0 && !transamWindowCoordinated(context,s)) {
+    // #3: 必须先按原始 precomputedFloors 完成已覆盖旧楼裁剪，再合并连续不在场占位，防止下标错位误删未覆盖楼层
+    if (cutoff > 0 && !coordinated) {
         for (let i = Math.min(cutoff, chat.length) - 1; i >= 0; i--) {
             if (graph.isCoveredFloor(precomputedFloors[i], chat[i], rawChat)) {
                 chat.splice(i, 1);
             }
         }
     }
+
+    if (!isSceneMode && s.maskAbsentHistory && s.mergeAbsentPlaceholders !== false) {
+        mergeConsecutiveAbsentPlaceholders(chat, resolvedNpc);
+    }
+
+    const postMaskChars = chat.reduce((sum, m) => sum + (typeof m?.mes === 'string' ? m.mes.length : 0), 0);
+    const maskedSavedChars = Math.max(0, preMaskChars - postMaskChars);
+    lastInterceptorSnapshot = {
+        chatId: startChatId,
+        activeNpc: isSceneMode ? '群像同台' : resolvedNpc,
+        isSceneMode,
+        isolationMode,
+        cutoff,
+        windowFloors,
+        maskedSavedChars,
+        memoryTokens: estimateTokens(injectedMemoryText),
+        buildRulesTokens: estimateTokens(injectedBuildText),
+        updatedAt: Date.now()
+    };
 };
 
 async function filterOutgoingArchive(data) {
+    if (!Array.isArray(data?.messages)) return;
     const ctx = getContext();
     const s = getSettings();
-    const chatId=ctx?.chatId;
-    if (s.enabled && activeGraphChatId && activeGraphChatId === chatId && (resolveActiveNpc() || s.speakerMode === 'scene')) {
-        const report=await filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger: Boolean(s.hideUnresolvedLedger), strictArchive:s.transamArchivePolicy==='strict', requireKnowledge:true });
-        if(report && currentChatId()===chatId && activeGraphChatId===chatId) { transamReport={...report,chatId}; refreshMemoryPanel(); }
+    const chatId = ctx?.chatId;
+    // 第二轮#14: 先检查哈罗是否启用，暂停时不改写发给模型的助手历史
+    if (!s.enabled) return;
+
+    // F1 兜底：对所有出站请求（含 quiet/大总结）剥离历史助手消息中残留的建图块，避免污染外部总结或其它插件
+    const graphTagStripRe = /\s*(?:<ta_graph_delta\b[^>]*>[\s\S]*?(?:<\/ta_graph_delta\s*>|$)|<graph_op\b[^>]*>[\s\S]*?(?:<\/graph_op\s*>|$))/gi;
+    for (const msg of data.messages) {
+        if (!msg || msg.role !== 'assistant' || typeof msg.content !== 'string') continue;
+        if (!msg.content.includes('<ta_graph_delta') && !msg.content.includes('<graph_op')) continue;
+        msg.content = msg.content.replace(graphTagStripRe, '').trimEnd();
+    }
+
+    if (!activeGraphChatId || activeGraphChatId !== chatId) return;
+    const activeNpc = resolveActiveNpc();
+    const resolvedNpc = activeNpc ? graph.resolveNpcId(activeNpc) : '';
+    const isSceneMode = s.speakerMode === 'scene' || (
+        s.speakerMode === 'follow' && !ctx?.groupId && graph.npcs.size > 0 && !graph.npcs.has(resolvedNpc)
+    );
+    if (!isSceneMode && !activeNpc) return;
+    const startEpoch = generationEpoch;
+
+    // K4 + F8: 过滤所有 [TRANS-AM CHAT EVENT ARCHIVE] 归档与独立待决提醒，支持兼容/标注/严格三档
+    const report = await filterConvertedArchive(data, ctx, graph, {
+        hideUnresolvedLedger: Boolean(s.hideUnresolvedLedger),
+        strictArchive: s.transamArchivePolicy === 'strict',
+        annotateArchive: s.transamArchivePolicy === 'annotated',
+        requireKnowledge: true,
+        activeNpc: isSceneMode ? '' : resolvedNpc
+    });
+
+    // #1: 异步等待世界书后必须重新校验当前聊天、图谱、代际与发言角色，杜绝跨聊天事实泄露
+    const liveCtx = getContext();
+    const liveSettings = getSettings();
+    if (!liveSettings.enabled || liveCtx?.chatId !== chatId || activeGraphChatId !== chatId || startEpoch !== generationEpoch) return;
+    if (!isSceneMode && resolveActiveNpc() !== activeNpc) return;
+
+    // K5 + H5 + 第二轮#8/#9/#10: 出站隐私收口——优先精确匹配楼层、压缩摘要不豁免、尊重 maskAbsentHistory
+    if (!isSceneMode && resolvedNpc && !['quiet', 'impersonate'].includes(data.type)) {
+        const rawChat = Array.isArray(liveCtx?.chat) ? liveCtx.chat : [];
+        const isolationMode = liveSettings.isolationMode === 'cache_friendly' ? 'cache_friendly' : 'strict';
+        const allowAbsentMask = liveSettings.maskAbsentHistory !== false;
+        const snap = lastInterceptorSnapshot?.chatId === chatId ? lastInterceptorSnapshot : null;
+        const snapWindowFloors = snap?.windowFloors instanceof Set ? snap.windowFloors : null;
+        let lastUserIdx = -1;
+        for (let i = data.messages.length - 1; i >= 0; i--) {
+            if (data.messages[i]?.role === 'user') { lastUserIdx = i; break; }
+        }
+        for (let i = 0; i < data.messages.length; i++) {
+            const msg = data.messages[i];
+            if (!msg || msg.role !== 'assistant' || typeof msg.content !== 'string') continue;
+            if (i === lastUserIdx) continue;
+            const hasTaBlock = /<(?:ta|tw)_(?:record|npc_inner|inner)\b/i.test(msg.content);
+            if (!hasTaBlock) continue;
+
+            let floor = Number.isInteger(msg.__taFloor) ? msg.__taFloor : null;
+            if (floor === null && rawChat.length) {
+                // 第二轮#8: 优先收集唯一精确匹配，避免更早的前缀相同楼层抢占真实楼层
+                const exactMatches = [];
+                for (let rIdx = 0; rIdx < rawChat.length; rIdx++) {
+                    const r = rawChat[rIdx];
+                    if (!r || r.is_user) continue;
+                    if (r.mes === msg.content || r.extra?.transam_history_window?.compact === msg.content) {
+                        exactMatches.push(rIdx);
+                    }
+                }
+                if (exactMatches.length === 1) {
+                    floor = exactMatches[0];
+                } else if (exactMatches.length === 0) {
+                    const needle = msg.content.slice(0, 120);
+                    if (needle.length >= 24) {
+                        const prefixMatches = [];
+                        for (let rIdx = 0; rIdx < rawChat.length; rIdx++) {
+                            const r = rawChat[rIdx];
+                            if (r && !r.is_user && typeof r.mes === 'string' && r.mes.includes(needle)) {
+                                prefixMatches.push(rIdx);
+                            }
+                        }
+                        if (prefixMatches.length === 1) floor = prefixMatches[0];
+                    }
+                }
+            }
+            if (floor !== null) {
+                // 第二轮#9: 已被三红压缩的摘要（__taHistoryCompacted）即使落在哈罗估算窗口内也不豁免脱敏
+                const inWindow = isolationMode === 'cache_friendly' && msg.__taHistoryCompacted !== true && Boolean(snapWindowFloors?.has(floor));
+                if (!inWindow) {
+                    const vis = graph.getFloorVisibilityForNpc(floor, resolvedNpc);
+                    // 第二轮#10: 不在场改写受 maskAbsentHistory 控制，受限事实与他方内心过滤不受影响
+                    const effectiveAbsent = allowAbsentMask && vis.isAbsent;
+                    if (effectiveAbsent || vis.isRestricted || /<(?:ta|tw)_(?:npc_inner|inner)\b/i.test(msg.content)) {
+                        msg.content = sanitizeTransAmBlocksForNpc(msg.content, {
+                            npcId: vis.resolvedNpc,
+                            npcNames: vis.npcNames,
+                            visibleLines: vis.visibleLines,
+                            isAbsent: effectiveAbsent,
+                            isRestricted: vis.isRestricted,
+                            floor
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // F10 + 第二轮#21: 估算本轮出站各部分 token 占比（含三红静态 <ta_rule_haro_memory> 规则）
+    if (!['quiet', 'impersonate'].includes(data.type)) {
+        let transamArchiveTokens = 0;
+        let haroMemoryTokens = 0;
+        let haroBuildRulesTokens = 0;
+        let historyTokens = 0;
+        for (const msg of data.messages) {
+            const text = typeof msg?.content === 'string' ? msg.content : '';
+            if (!text) continue;
+            if (msg.role === 'system' && text.startsWith('[TRANS-AM CHAT EVENT ARCHIVE]')) {
+                transamArchiveTokens += estimateTokens(text);
+            } else if (text.includes(HARO_MEMORY_MARKER) || text.includes('<epistemic_long_term_memory')) {
+                haroMemoryTokens += estimateTokens(text);
+            } else if (
+                text.includes('[EPISTEMIC GRAPH DELTA]') ||
+                text.includes('[HARO TURN CONSTRAINTS]') ||
+                text.includes('<ta_rule_haro_memory>')
+            ) {
+                haroBuildRulesTokens += estimateTokens(text);
+            } else if (msg.role === 'user' || msg.role === 'assistant') {
+                historyTokens += estimateTokens(text);
+            }
+        }
+        const snap = lastInterceptorSnapshot?.chatId === chatId ? lastInterceptorSnapshot : null;
+        lastTokenBreakdown = {
+            chatId,
+            activeNpc: isSceneMode ? '群像同台' : resolvedNpc,
+            transamArchiveTokens,
+            haroMemoryTokens: haroMemoryTokens || snap?.memoryTokens || 0,
+            haroBuildRulesTokens: haroBuildRulesTokens || snap?.buildRulesTokens || 0,
+            historyTokens,
+            maskedSavedTokens: snap ? Math.ceil((snap.maskedSavedChars || 0) * 0.65) : 0,
+            updatedAt: Date.now()
+        };
+    }
+
+    if (report && currentChatId() === chatId && activeGraphChatId === chatId) {
+        transamReport = { ...report, chatId };
+        refreshMemoryPanel();
     }
 }
 
@@ -722,6 +1001,11 @@ async function startBackfill(mode = 'gap') {
         setMemoryProgress('回填暂停：当前环境不支持回填或尚未载入聊天');
         toast('当前环境不支持回填或尚未载入聊天', 'warning'); return;
     }
+    if (detectTransAmPresence(ctx, globalThis).busy) {
+        setMemoryProgress('三红大总结正在运行，请等待其完成后再回填');
+        toast('三红大总结正在运行，请稍后再启动哈罗回填', 'warning');
+        return { succeeded: false, skippedBusy: true, completed: 0 };
+    }
     const bookName = summaryBook(ctx);
     const onlyBook = mode === 'book';
     const s = getSettings();
@@ -730,6 +1014,7 @@ async function startBackfill(mode = 'gap') {
     persistSettings();
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     const job = backfillJob = { stop: false, chatId, controller };
+    syncHaroBridgeState();
     setMemoryProgress('正在核对当前聊天的来源');
     const setProgress = text => {
         if (backfillJob === job && getContext()?.chatId === chatId) setMemoryProgress(text);
@@ -908,8 +1193,14 @@ async function startBackfill(mode = 'gap') {
                 }
                 if (!active()) return;
                 const verified = await readSources();
-                const stamps = new Map(verified.map(s => [s.key, s.stamp]));
-                if (decoded.some(item => stamps.get(item.event.id) !== item.event.backfill.stamp) || obsolete.some(id => stamps.has(id))) throw Error('来源已变化，请重新回填');
+                const verifiedByKey = new Map(verified.map(s => [s.key, s]));
+                // #4: 不仅校验 stamp，同时校验当前楼层 refs 未因在途删楼而偏移
+                const refMismatch = decoded.some(item => {
+                    const cur = verifiedByKey.get(item.event.id);
+                    return !cur || cur.stamp !== item.event.backfill.stamp || JSON.stringify(cur.refs) !== JSON.stringify(item.event.backfill.refs);
+                });
+                if (refMismatch || obsolete.some(id => verifiedByKey.has(id))) throw Error('来源已变化，请重新回填');
+                staged.rebuildDerivedIndexes();
                 updateCoverage(staged, verified);
                 const data = staged.serialize({ binaryEmbeddings: true });
                 await persistSerializedData(chatId, data);
@@ -924,16 +1215,20 @@ async function startBackfill(mode = 'gap') {
         if (job.stop) {
             setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复' + (finalSkipSummary ? ` · ${finalSkipSummary}` : ''));
             toast('已停止提取；已保存 ' + completed + ' 个来源，可恢复', 'info');
+            return { succeeded: false, aborted: true, completed };
         } else if (skippedRefusedCount > 0) {
             setProgress(`回填完成；处理 ${completed} 个来源（已跳过 ${skippedRefusedCount} 条拒答来源${finalSkipSummary ? `，${finalSkipSummary}` : ''}）`);
         } else {
             setProgress('回填完成；处理 ' + completed + ' 个来源' + finalSkipSuffix);
         }
+        // #14: 仅在完整跑完归档同步且未中途停止/报错时清除待同步提醒
+        if (pendingTransamSync?.chatId === chatId) pendingTransamSync = null;
+        return { succeeded: true, aborted: false, completed };
     } catch (e) {
         if (job.stop && e?.name === 'AbortError') {
             setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');
             toast('已停止提取；已保存 ' + completed + ' 个来源，可恢复', 'info');
-            return;
+            return { succeeded: false, aborted: true, completed };
         }
         const msg = e?.message || String(e);
         setProgress('回填暂停：' + msg);
@@ -942,6 +1237,7 @@ async function startBackfill(mode = 'gap') {
         throw e;
     } finally {
         if (backfillJob === job) backfillJob = null;
+        syncHaroBridgeState();
         refreshMemoryPanel();
         syncHaroFab();
     }
@@ -953,8 +1249,10 @@ async function startNpcRepair(npcId, mode='smart') {
     const target=graph.resolveNpcId(npcId);
     if(!chatId||chatId!==activeGraphChatId||!Array.isArray(ctx.chat)||!graph.npcs.has(target)) throw Error('请先打开聊天并选择人物');
     if(!['smart','full'].includes(mode)) throw Error('无效补缺范围');
+    if (detectTransAmPresence(ctx, globalThis).busy) throw Error('三红大总结正在运行，请稍后再执行单人物补缺');
     const controller=typeof AbortController==='function'?new AbortController():null;
     const job=backfillJob={chatId,stop:false,controller,npcId:target,kind:'npcRepair'};
+    syncHaroBridgeState();
     const bookName=summaryBook(ctx), settings=getSettings(), filter=currentStoryFilter(settings);
     const config={...settings.summaryApi};
     const active=()=>backfillJob===job&&!job.stop&&currentChatId()===chatId&&activeGraphChatId===chatId;
@@ -981,15 +1279,18 @@ async function startNpcRepair(npcId, mode='smart') {
             const batch=[sources[offset++]];
             if(offset<sources.length&&batch[0].text.length+sources[offset].text.length<=7000)batch.push(sources[offset++]);
             progress('「'+target+'」智能补缺 '+total.scanned+'/'+sources.length+' · 新增 '+total.added+' · 补授 '+total.reused);
+            const taInfo = detectTransAmPresence(ctx, globalThis);
             const sys=buildBackfillSystemPrompt(npcRepairRules,{mode:config.mode,customSystemPrefix:config.customSystemPrefix});
-            const raw=await generateSummary(config,{systemPrompt:sys,prompt:buildNpcRepairPrompt(graph,target,batch),signal:controller?.signal,timeoutMs:300000},ctx);
+            const legacyKernelHeader = taInfo.kernelDetected && !taInfo.patched && (config.mode === 'tavern' || config.mode === 'profile');
+            const raw=await generateSummary(config,{systemPrompt:sys,prompt:buildNpcRepairPrompt(graph,target,batch,{legacyKernelHeader}),signal:controller?.signal,timeoutMs:300000},ctx);
             if(!active())break;
             const decoded=decodeNpcRepair(raw,batch,graph.npcs.get(target));
             const applied=await enqueueGraphWrite(chatId,async()=>{
                 if(!active())return false;
                 const latest=await readSources();
-                const stamps=new Map(latest.map(s=>[s.key,s.stamp]));
-                if(batch.some(s=>stamps.get(s.key)!==s.stamp))throw Error('剧情来源已编辑或换页，请重新补缺');
+                const latestByKey=new Map(latest.map(s=>[s.key,s]));
+                // #4: 补缺同样校验 stamp 与当前楼层 refs 一致
+                if(batch.some(s=>{const cur=latestByKey.get(s.key);return !cur||cur.stamp!==s.stamp||JSON.stringify(cur.refs)!==JSON.stringify(s.refs);}))throw Error('剧情来源已编辑、删楼或换页，请重新补缺');
                 if(!active())return false;
                 const staged=new LongTermEpistemicGraph(embedder);
                 staged.deserialize(graph.serialize({binaryEmbeddings:true}));
@@ -1018,6 +1319,7 @@ async function startNpcRepair(npcId, mode='smart') {
         throw err;
     }finally{
         if(backfillJob===job)backfillJob=null;
+        syncHaroBridgeState();
         refreshMemoryPanel();syncHaroFab();
     }
 }
@@ -1073,6 +1375,7 @@ async function reindexVectors() {
         if (backfillJob === job) setMemoryProgress('补向量暂停 · ' + err.message);
     } finally {
         if (backfillJob === job) backfillJob = null;
+        syncHaroBridgeState();
         refreshMemoryPanel();
         syncHaroFab();
     }
@@ -1461,12 +1764,49 @@ async function restorePluginHiddenFloors() {
     return { restoredCount: restored.length, restored, autoHideCoveredFloors: false, message };
 }
 
+function syncHaroBridgeState() {
+    const ctx = getContext() || {};
+    const s = getSettings();
+    const taPresenceForBridge = detectTransAmPresence(ctx, globalThis);
+    const status = {
+        enabled: s.enabled !== false,
+        busy: Boolean(backfillJob),
+        chatId: currentChatId(),
+        activeNpc: resolveActiveNpc(),
+        factCount: graph.facts.size,
+        npcCount: graph.npcs.size,
+        coveredFloorCount: graph.coveredFloors.size,
+        pendingSync: pendingTransamSync?.chatId === currentChatId() ? pendingTransamSync : null,
+        // 第二轮#20: 仅在检测到三红时统计阻塞楼层
+        blockingHiddenCount: taPresenceForBridge.detected ? findHaroHiddenBlockingTransAm(ctx.chat).length : 0,
+        invalidatedCount: invalidatedTransamBatches.filter(b => b.chatId === currentChatId()).length
+    };
+    publishHaroBridge({
+        ...status,
+        status: () => ({ ...status }),
+        openCenter: (tab) => {
+            try { openMemoryCenter?.(tab); } catch { /* ignore */ }
+        },
+        syncTransam: () => wandActions.syncTransam(),
+        inspectTransam: () => wandActions.inspectTransam()
+    }, globalThis);
+    dispatchBridgeEvent('haro:status', status, globalThis);
+    return status;
+}
+
 /* ---------------------------- 面板 -------------------------------- */
 function buildInspectorState() {
-    const rawChat = getContext()?.chat;
+    const ctx = getContext() || {};
+    const rawChat = ctx.chat;
     const { pluginHidden, totalHidden } = countGhostHiddenFloors(rawChat);
+    const taPresence = detectTransAmPresence(ctx, globalThis);
+    const blockingHiddenFloors = taPresence.detected ? findHaroHiddenBlockingTransAm(rawChat) : [];
+    const cid = currentChatId();
+    const curPendingSync = pendingTransamSync?.chatId === cid ? pendingTransamSync : null;
+    const curInvalidated = invalidatedTransamBatches.filter(b => b.chatId === cid);
+    const curTokenBreakdown = lastTokenBreakdown?.chatId === cid ? lastTokenBreakdown : null;
     return {
-        chatId: currentChatId(),
+        chatId: cid,
         activeSpeaker: resolveActiveNpc(),
         excludedNpcs: [...graph.excludedNpcs.values()].map(n=>({id:n.id,name:n.name})),
         npcs: Array.from(graph.npcs.values()).map(n => ({
@@ -1482,7 +1822,24 @@ function buildInspectorState() {
         pluginHiddenCount: pluginHidden,
         totalHiddenCount: totalHidden,
         autoHideCoveredFloors: Boolean(getSettings().autoHideCoveredFloors),
-        transam: {detected:detectTransAmKernel(),book:summaryBook(getContext()||{}),coordinated:transamWindowCoordinated(getContext()),report:transamReport?.chatId===currentChatId()?transamReport:null},
+        transam: {
+            detected: taPresence.detected,
+            patched: taPresence.patched,
+            kernelDetected: taPresence.kernelDetected,
+            presetVersion: taPresence.presetVersion,
+            activeTier: taPresence.activeTier,
+            tierColor: taPresence.tierColor,
+            historyFloors: taPresence.historyFloors,
+            modules: taPresence.modules,
+            busy: taPresence.busy,
+            book: summaryBook(ctx),
+            coordinated: transamWindowCoordinated(ctx),
+            blockingHiddenFloors,
+            pendingSync: curPendingSync,
+            invalidatedBatches: curInvalidated,
+            report: transamReport?.chatId === cid ? transamReport : null
+        },
+        tokenBreakdown: curTokenBreakdown,
         backendSyncStatus,
         backendSyncBytes,
         backendSyncError,
@@ -1531,11 +1888,11 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
         for (const key of allowed) {
             if (patch[key] !== undefined) {
                 if(key==='transamWindowOwner'&&!['auto','haro'].includes(patch[key]))continue;
-                if(key==='transamArchivePolicy'&&!['compatible','strict'].includes(patch[key]))continue;
+                if(key==='transamArchivePolicy'&&!['compatible','annotated','strict'].includes(patch[key]))continue;
                 s[key] = patch[key];
             }
         }
@@ -1579,8 +1936,75 @@ const wandActions = {
     async syncTransam() {
         if(backfillJob)throw Error('请先停止当前记忆任务');
         if(!summaryBook(getContext()||{}))throw Error('未发现三红总结书');
-        await startBackfill('book');
-        return wandActions.inspectTransam();
+        const res = await startBackfill('book');
+        if (res?.succeeded && pendingTransamSync?.chatId === currentChatId()) pendingTransamSync = null;
+        const report = await wandActions.inspectTransam();
+        // 第二轮#15: 把真实回填执行结果透传给面板，区分完成、跳过（正忙）与已停止
+        const syncOutcome = res?.succeeded ? 'synced' : (res?.skippedBusy ? 'busy' : (res?.aborted ? 'aborted' : 'noop'));
+        return { ...report, syncOutcome, syncCompleted: Number(res?.completed) || 0 };
+    },
+    dismissPendingSync() {
+        pendingTransamSync = null;
+        syncHaroBridgeState();
+        refreshMemoryPanel();
+        syncHaroFab();
+        return true;
+    },
+    dismissInvalidatedBatches() {
+        const cid = currentChatId();
+        invalidatedTransamBatches = invalidatedTransamBatches.filter(b => b.chatId !== cid);
+        syncHaroBridgeState();
+        refreshMemoryPanel();
+        return true;
+    },
+    async releaseBlockingHaroHiddenFloors() {
+        const ctx = getContext();
+        const rawChat = ctx?.chat;
+        const floors = findHaroHiddenBlockingTransAm(rawChat);
+        if (!floors.length) return { releasedCount: 0, message: '没有阻塞三红大总结的哈罗隐藏楼层。' };
+        const released = restoreGhostHiddenFloors(rawChat, { floorIndices: floors, updateDom: setDomMessageGhost });
+        if (released.length && typeof ctx?.saveChat === 'function') {
+            await ctx.saveChat();
+        }
+        syncHaroBridgeState();
+        updateStatus();
+        return { releasedCount: released.length, floors: released, message: `已释放 ${released.length} 个阻塞三红大总结的哈罗隐藏楼层。` };
+    },
+    inspectMatrix(limit = 40, { onlySecret = false } = {}) {
+        const npcs = Array.from(graph.npcs.values()).map(n => ({ id: n.id, name: n.name || n.id }));
+        // 第二轮#18: 先按 onlySecret 过滤再截断条数，避免被较新的公开事实挤掉旧秘密
+        const allFacts = Array.from(graph.facts.values())
+            .filter(f => !onlySecret || Boolean(f.isSecret))
+            .sort((a, b) => (b.messageId - a.messageId) || ((b.orderIndex ?? 0) - (a.orderIndex ?? 0)));
+        const facts = allFacts
+            .slice(0, Math.max(10, Number(limit) || 40))
+            .map(f => {
+                const ev = graph.events.get(f.eventId);
+                const cells = {};
+                for (const n of npcs) {
+                    const edge = graph.knowledgeEdges.get(n.id)?.get(f.id);
+                    if (edge) {
+                        cells[n.id] = {
+                            sourceType: edge.sourceType,
+                            sourceNpc: edge.sourceNpc || null,
+                            distorted: Boolean(edge.distortedContent),
+                            distortedContent: edge.distortedContent || null,
+                            learnedAtMsg: edge.learnedAtMsg
+                        };
+                    }
+                }
+                return {
+                    factId: f.id,
+                    shortId: f.shortId || f.id,
+                    messageId: f.messageId,
+                    storyTime: graph.normalizeStoryTime(f.timestamp),
+                    content: f.content,
+                    isSecret: Boolean(f.isSecret),
+                    sourceDeleted: Boolean(ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted),
+                    cells
+                };
+            });
+        return { chatId: currentChatId(), npcs, facts, totalFacts: allFacts.length };
     },
     inspectNpc(npcId) {
         const target = npcId || resolveActiveNpc() || graph.npcs.keys().next().value || '';
@@ -2224,28 +2648,98 @@ const haroFab = typeof createHaroFab === 'function'
     })
     : null;
 
+function refreshFloorBadges() {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    const ctx = getContext();
+    const rawChat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+    const s = getSettings();
+    const activeNpc = resolveActiveNpc();
+    const resolvedNpc = activeNpc ? graph.resolveNpcId(activeNpc) : '';
+    const isSceneMode = s.speakerMode === 'scene' || (
+        s.speakerMode === 'follow' && !ctx?.groupId && graph.npcs.size > 0 && !graph.npcs.has(resolvedNpc)
+    );
+    const nodes = document.querySelectorAll('.mes[mesid]');
+    for (const el of nodes) {
+        const floor = Number(el.getAttribute('mesid'));
+        if (!Number.isInteger(floor) || floor < 0 || floor >= rawChat.length) continue;
+        const msg = rawChat[floor];
+        const badges = [];
+        if (msg?.extra?.[GHOST_HIDE_META_KEY] === true) {
+            badges.push({ icon: '👻', cls: 'eg-badge-ghost', title: '已由哈罗自动隐藏（小幽灵）' });
+        }
+        if (msg?.extra?.ta_big_summary_v1?.batch) {
+            badges.push({ icon: '📦', cls: 'eg-badge-ta', title: `已被三红大总结归档（批次 ${msg.extra.ta_big_summary_v1.batch}）` });
+        }
+        if (s.enabled && !isSceneMode && resolvedNpc) {
+            const vis = graph.getFloorVisibilityForNpc(floor, resolvedNpc);
+            if (vis.isAbsent) {
+                badges.push({ icon: '🔒', cls: 'eg-badge-lock', title: `对当前角色「${resolvedNpc}」历史隔离（不在场）` });
+            } else if (vis.isRestricted) {
+                badges.push({ icon: '🔒', cls: 'eg-badge-lock', title: `本楼含「${resolvedNpc}」未获知的私密/细节事实，出站将局部遮蔽` });
+            }
+        }
+        let host = el.querySelector('.eg-floor-badges');
+        if (!badges.length) {
+            if (host) host.remove();
+            continue;
+        }
+        const header = el.querySelector('.mes_block .ch_name') || el.querySelector('.ch_name') || el.querySelector('.mes_header');
+        if (!header) continue;
+        if (!host) {
+            host = document.createElement('span');
+            host.className = 'eg-floor-badges';
+            header.appendChild(host);
+        }
+        const sig = badges.map(b => b.icon + b.title).join('|');
+        if (host.dataset.sig !== sig) {
+            host.dataset.sig = sig;
+            host.innerHTML = '';
+            for (const b of badges) {
+                const chip = document.createElement('span');
+                chip.className = `eg-floor-badge ${b.cls}`;
+                chip.textContent = b.icon;
+                chip.title = b.title;
+                host.appendChild(chip);
+            }
+        }
+    }
+}
+
 function syncHaroFab() {
     if (!haroFab) return;
     const s = getSettings();
     const ctx = getContext();
     const { pluginHidden } = countGhostHiddenFloors(ctx?.chat);
+    const taPresence = detectTransAmPresence(ctx, globalThis);
+    const cid = currentChatId();
+    const alertCount =
+        (pendingTransamSync?.chatId === cid ? 1 : 0) +
+        (taPresence.detected ? findHaroHiddenBlockingTransAm(ctx?.chat).length : 0) +
+        invalidatedTransamBatches.filter(b => b.chatId === cid).length;
     const syncText = backendSyncStatus === 'synced' ? '已同步后端' : (backendSyncStatus === 'error' ? '后端同步失败' : '待同步');
+    const taSuffix = taPresence.detected ? ` · 三红${taPresence.activeTier || ''}${taPresence.patched ? '联动' : '协调'}` : '';
     const tooltip = s.enabled === false
         ? '哈罗记忆库：已暂停（点击打开 / 拖拽贴边）'
         : (backfillJob
             ? `哈罗记忆库：${memoryProgress || '正在提取/同步…'}`
-            : `哈罗记忆库：${graph.facts.size} 条记忆 · 已覆盖 ${graph.coveredFloors.size} 楼 · 小幽灵 ${pluginHidden} 楼 · ${syncText}`);
-    haroFab.setVisible(s.showHaroFab !== false);
+            : `哈罗记忆库：${graph.facts.size} 条记忆 · 已覆盖 ${graph.coveredFloors.size} 楼 · 小幽灵 ${pluginHidden} 楼 · ${syncText}${taSuffix}`);
+    // U1: 补丁版三红在线且勾选收纳时，哈罗悬浮球默认收纳进三红控制台卡片/魔杖，避免多球重叠
+    const hiddenByTransam = Boolean(taPresence.patched && s.autoHideFabWithTransam !== false);
+    haroFab.setVisible(s.showHaroFab !== false && !hiddenByTransam);
     haroFab.sync({
         enabled: s.enabled !== false,
         running: Boolean(backfillJob),
-        panelOpen: typeof isMemoryCenterOpen === 'function' ? isMemoryCenterOpen() : false
+        panelOpen: typeof isMemoryCenterOpen === 'function' ? isMemoryCenterOpen() : false,
+        transamActive: taPresence.detected && transamWindowCoordinated(ctx, s),
+        badgeCount: alertCount
     }, tooltip);
 }
 
 function updateStatus(extra) {
+    syncHaroBridgeState();
     refreshMemoryPanel();
     syncHaroFab();
+    try { refreshFloorBadges(); } catch { /* ignore */ }
     const $ = jQuery;
     if (typeof $ === 'undefined' || !$('#eg_status')?.length) return;
     const ctx = getContext();
@@ -2309,6 +2803,61 @@ jQuery(async () => {
     try {
         console.log(MODULE, 'jQuery ready，开始初始化');
         try { ensureDisplayHideRegex(getContext()); } catch (err) { log('自动注册显示正则失败:', err); }
+        syncHaroBridgeState();
+        subscribeTransAmEvents({
+            'transam:big-summary-batch': (detail) => {
+                const cid = currentChatId();
+                if (!cid || cid !== activeGraphChatId) return;
+                if (detail?.chatId && detail.chatId !== cid) return;
+                const floors = Array.isArray(detail?.floors) ? detail.floors : [];
+                pendingTransamSync = {
+                    chatId: cid,
+                    batch: detail?.batch || '',
+                    count: floors.length || Number(detail?.count) || 1,
+                    floors,
+                    at: Date.now()
+                };
+                syncHaroBridgeState();
+                refreshMemoryPanel();
+                syncHaroFab();
+                toast(`三红新增归档（${pendingTransamSync.count} 楼），可在哈罗记忆中心一键同步`, 'info');
+            },
+            'transam:summary-invalidated': async (detail) => {
+                const cid = currentChatId();
+                if (!cid || cid !== activeGraphChatId) return;
+                // 第二轮#2: 强绑定源聊天 ID，杜绝切聊竞态下把聊天 A 的失效楼层应用到聊天 B
+                if (detail?.chatId && detail.chatId !== cid) return;
+                const batch = detail?.batch || '';
+                const restoredFloors = Array.isArray(detail?.restoredFloors) ? detail.restoredFloors : [];
+                await enqueueGraphWrite(cid, async () => {
+                    if (currentChatId() !== cid || activeGraphChatId !== cid) return;
+                    const res = graph.markTransamBatchInvalidated(batch, restoredFloors);
+                    if (res.markedEvents > 0 || res.releasedCoverage > 0) {
+                        await persistCurrentGraph(cid);
+                    }
+                    invalidatedTransamBatches.push({
+                        chatId: cid,
+                        batch,
+                        restoredFloors,
+                        markedEvents: res.markedEvents,
+                        at: Date.now()
+                    });
+                    if (invalidatedTransamBatches.length > 20) invalidatedTransamBatches = invalidatedTransamBatches.slice(-20);
+                    syncHaroBridgeState();
+                    updateStatus();
+                    toast(`三红第 ${batch || '?'} 批归档因删楼失效，已恢复 ${restoredFloors.length} 楼原文；哈罗已标记对应记忆来源失效`, 'warning');
+                });
+            },
+            'transam:tier-change': () => {
+                syncHaroBridgeState();
+                refreshMemoryPanel();
+                syncHaroFab();
+            },
+            'transam:busy-change': () => {
+                syncHaroBridgeState();
+                refreshMemoryPanel();
+            }
+        }, globalThis);
 
         if (event_types.CHAT_COMPLETION_SETTINGS_READY) {
             eventSource.on(event_types.CHAT_COMPLETION_SETTINGS_READY, filterOutgoingArchive);
@@ -2330,6 +2879,9 @@ jQuery(async () => {
                 backendSyncError = '';
                 lastProbeStatus = 'idle';
                 transamReport=null;
+                pendingTransamSync = null;
+                lastTokenBreakdown = null;
+                lastInterceptorSnapshot = null;
                 floorSwipeMap.clear();
                 lastChatFloorStamps = [];
                 setMemoryProgress('可开始或继续当前聊天的回填');
@@ -2444,31 +2996,51 @@ jQuery(async () => {
                 const ctx = getContext();
                 if (!ctx || ctx.chatId !== chatId || activeGraphChatId !== chatId || !Array.isArray(ctx.chat)) return;
                 const prevStamps = lastChatFloorStamps.slice();
-                const newStamps = ctx.chat.map(m => (m ? floorStamp(m) : ''));
-                const prevLen = prevStamps.length;
-                const newLen = newStamps.length;
-                let firstDiffIdx = 0;
-                while (firstDiffIdx < newLen && firstDiffIdx < prevLen && prevStamps[firstDiffIdx] === newStamps[firstDiffIdx]) {
-                    firstDiffIdx++;
-                }
+                const newStamps = ctx.chat.map(m => floorIdentity(m));
+                const deletionPlan = computeDeletedFloorIndices(prevStamps, newStamps);
                 initFloorSwipeMap(ctx.chat);
                 await enqueueGraphWrite(chatId, async () => {
-                    const diff = prevLen - newLen;
-                    if (diff === 1 && prevLen > 0) {
-                        graph.shiftFloorsAfterDelete(firstDiffIdx);
-                    } else if (diff > 1 && firstDiffIdx < newLen &&
-                        prevStamps.slice(firstDiffIdx + diff).every((s, idx) => s === newStamps[firstDiffIdx + idx])) {
-                        for (let k = 0; k < diff; k++) {
-                            graph.shiftFloorsAfterDelete(firstDiffIdx);
+                    const factsBefore = graph.facts.size;
+                    let rebuiltFloors = 0;
+                    if (deletionPlan.exact && deletionPlan.deleted.length > 0) {
+                        for (let k = deletionPlan.deleted.length - 1; k >= 0; k--) {
+                            graph.shiftFloorsAfterDelete(deletionPlan.deleted[k]);
                         }
-                    } else if (prevLen > 0 && firstDiffIdx <= newLen) {
-                        graph.truncateFromFloor(firstDiffIdx);
-                    } else {
-                        graph.truncateFromFloor(Number.isInteger(arg) && arg >= 0 ? Math.min(arg, newLen) : newLen);
+                    } else if (!deletionPlan.exact) {
+                        const truncateAt = prevStamps.length > 0 && deletionPlan.firstDiffIdx <= newStamps.length
+                            ? deletionPlan.firstDiffIdx
+                            : (Number.isInteger(arg) && arg >= 0 ? Math.min(arg, newStamps.length) : newStamps.length);
+                        graph.truncateFromFloor(truncateAt);
+                        // D3 / #6: 截断后从剩余楼层自动重建实时 <ta_graph_delta>，严格复用 rowData 校验选中 swipe 与 compact 匹配
+                        const cardTitle = activeCardTitleForFilter(ctx);
+                        for (let i = truncateAt; i < ctx.chat.length; i++) {
+                            const msg = ctx.chat[i];
+                            if (!msg || msg.is_user) continue;
+                            const rawText = rowData(msg).text;
+                            if (typeof rawText === 'string' && (rawText.includes('<ta_graph_delta') || rawText.includes('<graph_op'))) {
+                                const applied = await parseAndApplyGraphMarkup(rawText, i, graph, {
+                                    stamp: floorStamp(msg),
+                                    rawChat: ctx.chat,
+                                    cardTitle
+                                });
+                                if (applied) rebuiltFloors++;
+                            }
+                        }
                     }
+                    const factsRemoved = Math.max(0, factsBefore - graph.facts.size);
                     await restoreUncoveredGhostFloors(ctx);
                     await persistCurrentGraph(chatId);
                     if (mounted && currentChatId() === chatId) updateStatus();
+                    if (typeof toastr !== 'undefined' && (deletionPlan.deleted.length > 0 || rebuiltFloors > 0)) {
+                        const taPresence = detectTransAmPresence(ctx, globalThis);
+                        const delSummary = deletionPlan.exact && deletionPlan.deleted.length
+                            ? `删除第 ${deletionPlan.deleted.map(i => i + 1).join('、')} 楼`
+                            : '检测到楼层结构变动';
+                        const parts = [`哈罗撤回 ${factsRemoved} 条记忆`];
+                        if (rebuiltFloors > 0) parts.push(`重建 ${rebuiltFloors} 楼实时图谱`);
+                        if (taPresence.detected && !taPresence.patched) parts.push('已按三红原始标记校验归档');
+                        log(`删楼联动 | ${delSummary}：${parts.join('；')}`);
+                    }
                 });
             });
         }

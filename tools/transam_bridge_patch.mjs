@@ -1,0 +1,840 @@
+#!/usr/bin/env node
+/**
+ * 三红 TRANS-AM 预设 × 哈罗记忆库 联调补丁脚本（haro-bridge v1）
+ *
+ * 用法：
+ *   node tools/transam_bridge_patch.mjs <输入三红预设.json> [输出预设.json]
+ *
+ * 特性：
+ * - 完全幂等：对已打补丁的预设重复执行结果保持一致。
+ * - 显式锚点校验：任意一处锚点缺失都会报错并指出具体项，绝不静默半残输出。
+ * - 内置 JS 语法检查：使用 vm.Script 对修改后的历史窗口、控制台、通信内核脚本逐一做语法验证。
+ * - 绝不修改原始输入文件。
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+export const HARO_BRIDGE_VERSION = 1;
+export const HARO_ENTRY_ID = 'ta-haro-memory';
+const PATCH_TAG = 'haro-bridge v1';
+
+const HARO_STATIC_RULE_CONTENT = `<ta_rule_haro_memory>
+<!-- ${PATCH_TAG} -->
+【哈罗记忆库联调建图规则（固定静态部分，仅在 ta-haro-memory 启用时生效）】
+1. 位置与次数：在正文及已启用的三红尾部块（</ta_record>、</ta_choices>、</UpdateVariable>、<!-- <tableEdit> -->）之后、</ta_resolve> 之前，输出且仅输出一次闭合的 <ta_graph_delta>{...}</ta_graph_delta>（绝不放在代码块围栏内，不复述规则）。
+2. JSON 结构：
+{"present":["本场实际在场人物"],"trackedNpcs":["本轮出现或被提及的重要具名/常驻人物，不含无名路人"],"userPresent":["直接听到玩家上条发言的人物，可选"],"storyTime":"照抄本轮<ta_time>","location":"地点","facts":[{"id":"<按本轮约束前缀>","content":"一句客观具体的已发生事实","entities":["实体"],"keywords":["检索词"],"isSecret":false,"anchor":"3-6字正文锚点(私密/细节可选)","subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"人物名","factId":"<id>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","sourceNpc":null,"confidence":1,"distortedContent":null,"noticedCue":null,"basisFactIds":[]}]}
+3. 证据边界：facts 仅记录本轮正文中「实际发生」的客观事件。选项菜单、计划、假设、内心独白、传闻内容或单纯提及某人某地均不算「已发生」。
+4. 严格知情授权：只给本轮亲历、目击或经明确转述获知的具名人物授出 grants；不在场者不授权；<ta_npc_inner>/<ta_inner> 内心戏仅授权给思考者本人；部分告知务必在 distortedContent 写清实际听到的版本。
+5. 状态演进与无事处理：物品转移、关系破裂、誓言违背等覆盖旧状态时必须填写 supersedesFactId（支持短ID如 f1）；本轮无新事实时输出空数组 {"present":[],"facts":[],"grants":[]}。
+6. 离线转述（可选）：可另附 <graph_op>{"type":"TELL","from":"告知者","to":"听者","factId":"f1","text":"实际转述内容","isFalseRumor":false}</graph_op>。
+</ta_rule_haro_memory>`;
+
+function appendBeforeClosingTag(text, closingTag, marker, addition, label) {
+    if (typeof text !== 'string') throw new Error(`[${label}] 内容不是字符串`);
+    if (text.includes(marker)) return { text, changed: false };
+    const idx = text.lastIndexOf(closingTag);
+    if (idx < 0) throw new Error(`[${label}] 未找到闭合标签 ${closingTag}`);
+    const next = text.slice(0, idx).replace(/\s*$/, '') + '\n' + addition + '\n' + text.slice(idx);
+    return { text: next, changed: true };
+}
+
+function replaceOnce(source, anchor, replacement, marker, label) {
+    if (source.includes(marker)) return { text: source, changed: false };
+    const idx = source.indexOf(anchor);
+    if (idx < 0) throw new Error(`[${label}] 未找到锚点：${anchor.slice(0, 90)}`);
+    if (source.indexOf(anchor, idx + anchor.length) >= 0) {
+        throw new Error(`[${label}] 锚点不唯一：${anchor.slice(0, 90)}`);
+    }
+    return {
+        text: source.slice(0, idx) + replacement + source.slice(idx + anchor.length),
+        changed: true
+    };
+}
+
+function verifyScriptSyntax(code, filename) {
+    try {
+        new vm.Script(code, { filename });
+    } catch (err) {
+        throw new Error(`[语法校验失败: ${filename}] ${err.message}`);
+    }
+}
+
+export function patchTransAmPreset(rawPreset) {
+    const preset = structuredClone(rawPreset);
+    const report = { applied: [], skipped: [] };
+    const mark = (name, changed) => (changed ? report.applied : report.skipped).push(name);
+
+    if (!Array.isArray(preset.prompts) || !Array.isArray(preset.prompt_order)) {
+        throw new Error('输入不是有效的 SillyTavern 预设 JSON（缺少 prompts 或 prompt_order）');
+    }
+    const ext = preset.extensions || {};
+    const thScripts = ext?.tavern_helper?.scripts;
+    const tc = ext?.transam_console;
+    if (!Array.isArray(thScripts) || !tc) {
+        throw new Error('输入不是有效的三红 TRANS-AM 预设（缺少 tavern_helper.scripts 或 transam_console）');
+    }
+
+    const byId = new Map(preset.prompts.map(p => [p.identifier, p]));
+    const tp = tc.tierPacks || {};
+
+    // ---------- P1: 新增 ta-haro-memory 条目（不进 tierPacks，默认关，检测到 __haroMemory__ 自动开） ----------
+    let haroEntry = byId.get(HARO_ENTRY_ID);
+    let p1Changed = false;
+    if (!haroEntry) {
+        haroEntry = {
+            identifier: HARO_ENTRY_ID,
+            name: '🧠丨哈罗记忆联动（联调自动管理）',
+            system_prompt: false,
+            enabled: false,
+            marker: false,
+            role: 'system',
+            content: HARO_STATIC_RULE_CONTENT,
+            injection_position: 1,
+            injection_depth: 4,
+            injection_order: 100,
+            forbid_overrides: false
+        };
+        preset.prompts.push(haroEntry);
+        byId.set(HARO_ENTRY_ID, haroEntry);
+        p1Changed = true;
+    } else {
+        if (haroEntry.content !== HARO_STATIC_RULE_CONTENT) {
+            haroEntry.content = HARO_STATIC_RULE_CONTENT;
+            p1Changed = true;
+        }
+        // 第二轮#17: SillyTavern 中 1 为按深度绝对注入，保证静态规则真正落在深度 4
+        if (haroEntry.injection_position !== 1) {
+            haroEntry.injection_position = 1;
+            p1Changed = true;
+        }
+        if (haroEntry.injection_depth !== 4) {
+            haroEntry.injection_depth = 4;
+            p1Changed = true;
+        }
+    }
+    for (const ordObj of preset.prompt_order) {
+        if (!Array.isArray(ordObj.order)) continue;
+        if (!ordObj.order.some(x => x.identifier === HARO_ENTRY_ID)) {
+            const contractIdx = ordObj.order.findIndex(x => x.identifier === 'ta-output-contract');
+            const insertAt = contractIdx >= 0 ? contractIdx + 1 : ordObj.order.length;
+            ordObj.order.splice(insertAt, 0, { identifier: HARO_ENTRY_ID, enabled: false });
+            p1Changed = true;
+        }
+    }
+    mark('P1:ta-haro-memory', p1Changed);
+
+    // ---------- P2: ta-output-contract（生效条目 + 3 档位包） ----------
+    const p2Marker = 'HARO TAIL ⑦+';
+    const p2Add = 'HARO TAIL ⑦+: When ta-haro-memory is ON, append one closed <ta_graph_delta>...</ta_graph_delta> block at tail ⑦ AFTER </ta_record>/</ta_choices>/<UpdateVariable>/<!-- <tableEdit> --> and BEFORE <ta_resolve>; </ta_graph_delta> is an authorized tail closer.';
+    {
+        const p = byId.get('ta-output-contract');
+        if (!p) throw new Error('[P2] 缺少 ta-output-contract');
+        let ch = false;
+        const r0 = appendBeforeClosingTag(p.content, '</ta_rule_output_contract>', p2Marker, p2Add, 'P2:main');
+        p.content = r0.text; ch ||= r0.changed;
+        for (const packName of ['common4H4N', 'common4A4C', 'override4A']) {
+            if (typeof tp[packName]?.['ta-output-contract'] === 'string') {
+                const rp = appendBeforeClosingTag(tp[packName]['ta-output-contract'], '</ta_rule_output_contract>', p2Marker, p2Add, `P2:${packName}`);
+                tp[packName]['ta-output-contract'] = rp.text; ch ||= rp.changed;
+            }
+        }
+        mark('P2:ta-output-contract+tierPacks', ch);
+    }
+
+    // ---------- P3: ta-4h-deep-execution（生效条目 + common4H4N） ----------
+    const p3Marker = 'HARO DELTA MARGIN:';
+    const p3Add = 'HARO DELTA MARGIN: When ta-haro-memory is ON, <ta_graph_delta> is an authorized tail ⑦ tag (before <ta_resolve>); reserve tail margin so </ta_graph_delta> closes cleanly.';
+    {
+        const p = byId.get('ta-4h-deep-execution');
+        if (!p) throw new Error('[P3] 缺少 ta-4h-deep-execution');
+        let ch = false;
+        const r0 = appendBeforeClosingTag(p.content, '</ta_rule_4h_execution>', p3Marker, p3Add, 'P3:main');
+        p.content = r0.text; ch ||= r0.changed;
+        if (typeof tp.common4H4N?.['ta-4h-deep-execution'] === 'string') {
+            const rp = appendBeforeClosingTag(tp.common4H4N['ta-4h-deep-execution'], '</ta_rule_4h_execution>', p3Marker, p3Add, 'P3:common4H4N');
+            tp.common4H4N['ta-4h-deep-execution'] = rp.text; ch ||= rp.changed;
+        }
+        mark('P3:ta-4h-deep-execution+tierPacks', ch);
+    }
+
+    // ---------- P4: ta-output-integrity（生效条目 + 3 档位包，防止切档覆盖续写规则） ----------
+    const p4Marker = 'HARO CONTINUE:';
+    const p4Add = 'HARO CONTINUE: On continue, if <ta_graph_delta> was cut open, close it cleanly; never duplicate an already-closed <ta_graph_delta>.';
+    {
+        const p = byId.get('ta-output-integrity');
+        if (!p) throw new Error('[P4] 缺少 ta-output-integrity');
+        let ch = false;
+        const r0 = appendBeforeClosingTag(p.content, '</ta_rule_output_integrity>', p4Marker, p4Add, 'P4:main');
+        p.content = r0.text; ch ||= r0.changed;
+        for (const packName of ['common4H4N', 'common4A4C', 'override4A']) {
+            if (typeof tp[packName]?.['ta-output-integrity'] === 'string') {
+                const rp = appendBeforeClosingTag(tp[packName]['ta-output-integrity'], '</ta_rule_output_integrity>', p4Marker, p4Add, `P4:${packName}`);
+                tp[packName]['ta-output-integrity'] = rp.text; ch ||= rp.changed;
+            }
+        }
+        mark('P4:ta-output-integrity+tierPacks', ch);
+    }
+
+    // ---------- P5: ta-character-continuity（生效条目 + 3 档位包） ----------
+    const p5Marker = '[HARO CHARACTER KNOWLEDGE]';
+    const p5Add = 'HARO KNOWLEDGE AUTHORITY: When [HARO CHARACTER KNOWLEDGE] is present in context, each character\'s known facts are strictly governed by it; omit unlisted private facts even if mentioned in global summaries.';
+    {
+        const p = byId.get('ta-character-continuity');
+        if (!p) throw new Error('[P5] 缺少 ta-character-continuity');
+        let ch = false;
+        const r0 = appendBeforeClosingTag(p.content, '</ta_rule_character_continuity>', p5Marker, p5Add, 'P5:main');
+        p.content = r0.text; ch ||= r0.changed;
+        for (const packName of ['common4H4N', 'common4A4C', 'override4A']) {
+            if (typeof tp[packName]?.['ta-character-continuity'] === 'string') {
+                const rp = appendBeforeClosingTag(tp[packName]['ta-character-continuity'], '</ta_rule_character_continuity>', p5Marker, p5Add, `P5:${packName}`);
+                tp[packName]['ta-character-continuity'] = rp.text; ch ||= rp.changed;
+            }
+        }
+        mark('P5:ta-character-continuity+tierPacks', ch);
+    }
+
+    // ---------- 定位三个脚本：历史窗口、控制台、通信内核 ----------
+    const historyScript = thScripts.find(s => typeof s?.content === 'string' && s.content.includes('compactPromptMessages'));
+    const consoleScript = thScripts.find(s => typeof s?.content === 'string' && s.content.includes('bigSummaryAllEligible'));
+    const kernelScript = thScripts.find(s => typeof s?.content === 'string' && s.content.includes('isTransAmGraphRagMemoryRequest'));
+    if (!historyScript) throw new Error('未找到三红历史摘要窗口脚本');
+    if (!consoleScript) throw new Error('未找到三红控制台脚本');
+    if (!kernelScript) throw new Error('未找到三红通信内核脚本');
+
+    // ---------- P9: 0_history.js 标注 __taFloor（压缩旧楼 + 窗口内近楼） ----------
+    {
+        let h = historyScript.content;
+        const r9a = replaceOnce(
+            h,
+            `        msg.__taHistoryCompacted = true;\n        if (wasTransformed) msg.__taContextTransformed = true;\n        cursor = mIdx + 1;`,
+            `        msg.__taHistoryCompacted = true;\n        msg.__taFloor = row.message_id; /* ${PATCH_TAG} P9-compacted */\n        if (wasTransformed) msg.__taContextTransformed = true;\n        cursor = mIdx + 1;`,
+            `${PATCH_TAG} P9-compacted`,
+            'P9:history-compacted'
+        );
+        h = r9a.text;
+
+        const r9b = replaceOnce(
+            h,
+            `    if (!foldFloorsOn && firstMatchedRowIdx < 0) {`,
+            `    /* ${PATCH_TAG} P9-window-floors */\n    { let winCursor = cursor; for (let wi = cutoff; wi < activeRows.length; wi++) { const wRow = activeRows[wi]; if (!wRow || wRow.is_hidden || wRow.is_system) continue; const wSrc = original(wRow); const wForms = buildMatchForms(wRow, wSrc, '', activeRows, wi); const wIdx = findMatchingMsgIndex(data.messages, winCursor, wRow, wForms, ''); if (wIdx >= 0) { data.messages[wIdx].__taFloor = wRow.message_id; winCursor = wIdx + 1; } } }\n    if (!foldFloorsOn && firstMatchedRowIdx < 0) {`,
+            `${PATCH_TAG} P9-window-floors`,
+            'P9:history-window-floors'
+        );
+        h = r9b.text;
+
+        verifyScriptSyntax(h, 'TRANS-AM-history-patched.js');
+        historyScript.content = h;
+        mark('P9:history-__taFloor', r9a.changed || r9b.changed);
+    }
+
+    // ---------- P10: 5_kernel.js 优先识别 [TRANS-AM GRAPH RAG MEMORY REQUEST] 并先于大总结分类 ----------
+    {
+        let k = kernelScript.content;
+        const r10a = replaceOnce(
+            k,
+            `    function isTransAmGraphRagMemoryRequest(body) {\n        if (!body || typeof body !== 'object' || !Array.isArray(body.messages) || !body.messages.length) return false;\n        if (isTinyProbeRequest(body)) return false;`,
+            `    function isTransAmGraphRagMemoryRequest(body) {\n        if (!body || typeof body !== 'object' || !Array.isArray(body.messages) || !body.messages.length) return false;\n        if (isTinyProbeRequest(body)) return false;\n        /* ${PATCH_TAG} P10-marker */\n        if (body.messages.some(m => normalizedMessageRole(m) === 'system' && getMsgText(m).trimStart().startsWith('[TRANS-AM GRAPH RAG MEMORY REQUEST]'))) {\n            if (!body.messages.some(m => getMsgText(m).includes('SYNTHETIC_LOCAL_TEST'))) return true;\n        }`,
+            `${PATCH_TAG} P10-marker`,
+            'P10:kernel-marker'
+        );
+        k = r10a.text;
+
+        const r10b = replaceOnce(
+            k,
+            `        const isTaBigSummaryReq = !isGoogleNative && isTransAmBigSummaryRequest(body);\n        const isTaGraphRagReq = !isGoogleNative && !isTaBigSummaryReq && isTransAmGraphRagMemoryRequest(body);`,
+            `        /* ${PATCH_TAG} P10-order */\n        const isTaGraphRagReq = !isGoogleNative && isTransAmGraphRagMemoryRequest(body);\n        const isTaBigSummaryReq = !isGoogleNative && !isTaGraphRagReq && isTransAmBigSummaryRequest(body);`,
+            `${PATCH_TAG} P10-order`,
+            'P10:kernel-order'
+        );
+        k = r10b.text;
+
+        const r10c = replaceOnce(
+            k,
+            `        const isTaBigSummary = cached?.isTaBigSummary !== undefined\n            ? Boolean(cached.isTaBigSummary)\n            : isTransAmBigSummaryRequest(body);\n        const isTaGraphRag = cached?.isTaGraphRag !== undefined\n            ? Boolean(cached.isTaGraphRag)\n            : (!isTaBigSummary && isTransAmGraphRagMemoryRequest(body));`,
+            `        /* ${PATCH_TAG} P10-synth */\n        const isTaGraphRag = cached?.isTaGraphRag !== undefined\n            ? Boolean(cached.isTaGraphRag)\n            : isTransAmGraphRagMemoryRequest(body);\n        const isTaBigSummary = cached?.isTaBigSummary !== undefined\n            ? Boolean(cached.isTaBigSummary)\n            : (!isTaGraphRag && isTransAmBigSummaryRequest(body));`,
+            `${PATCH_TAG} P10-synth`,
+            'P10:kernel-synth'
+        );
+        k = r10c.text;
+
+        const r10d = replaceOnce(
+            k,
+            `        if (isTransAmBigSummaryRequest(body)) return 'baibai_memory';`,
+            `        /* ${PATCH_TAG} P10-baibai */\n        if (isTransAmGraphRagMemoryRequest(body)) return '';\n        if (isTransAmBigSummaryRequest(body)) return 'baibai_memory';`,
+            `${PATCH_TAG} P10-baibai`,
+            'P10:kernel-baibai'
+        );
+        k = r10d.text;
+
+        verifyScriptSyntax(k, 'TRANS-AM-kernel-patched.js');
+        kernelScript.content = k;
+        mark('P10:kernel-graphrag-priority', r10a.changed || r10b.changed || r10c.changed || r10d.changed);
+    }
+
+    // ---------- P6 + P7 + P8 + P11 + D4 + D6: 4_console.js ----------
+    {
+        let c = consoleScript.content;
+        let consoleChanged = false;
+
+        // P6 / #2: 归档引言在哈罗在线时引用 [HARO CHARACTER KNOWLEDGE]（拼在同一头部行尾，绝不另起一行污染第一段正文）
+        const r6 = replaceOnce(
+            c,
+            `    data.messages.splice(firstStory < 0 ? data.messages.length : firstStory, 0, {\n      role: 'system',\n      content: continuityHeader + '\\n' + archive,\n    });`,
+            `    /* ${PATCH_TAG} P6-archive-precedence */\n    const haroPrecedenceNote = host.__haroMemory__?.enabled ? ' HARO EPISTEMIC PRECEDENCE: This archive is an author-view global continuity record; each character\\'s actual knowledge is strictly governed by [HARO CHARACTER KNOWLEDGE] whenever present.' : '';\n    data.messages.splice(firstStory < 0 ? data.messages.length : firstStory, 0, {\n      role: 'system',\n      content: continuityHeader + haroPrecedenceNote + '\\n' + archive,\n    });`,
+            `${PATCH_TAG} P6-archive-precedence`,
+            'P6:console-archive-header'
+        );
+        c = r6.text; consoleChanged ||= r6.changed;
+
+        // P7a: bigSummaryAllEligible 兜底纳入带 epistemic_graph_hidden 且尚未归档的楼层
+        const r7a = replaceOnce(
+            c,
+            `  const visible = rows.filter(row => !row.is_hidden && Boolean(bigSummaryText(row)));`,
+            `  /* ${PATCH_TAG} P7-eligible */\n  const visible = rows.filter(row => (!row.is_hidden || (row.extra?.epistemic_graph_hidden === true && !row.extra?.[bigSummaryKey]?.batch)) && Boolean(bigSummaryText(row)));`,
+            `${PATCH_TAG} P7-eligible`,
+            'P7:console-eligible'
+        );
+        c = r7a.text; consoleChanged ||= r7a.changed;
+
+        // 第二轮#1 (P7c): ensureUnchanged 使用与选层一致的隐藏归属校验，避免已选中的哈罗隐藏楼层在大总结写入前被拒
+        const r7c = replaceOnce(
+            c,
+            `      if (!currentRow || currentRow.is_hidden || bigSummaryFingerprint(currentRow) !== fingerprints.get(row.message_id)) {\n        throw Error('总结期间目标楼层已变化，未隐藏楼层。');\n      }`,
+            `      /* ${PATCH_TAG} P7-ensure-unchanged */\n      if (!currentRow || (currentRow.is_hidden && !(currentRow.extra?.epistemic_graph_hidden === true && !currentRow.extra?.[bigSummaryKey]?.batch)) || bigSummaryFingerprint(currentRow) !== fingerprints.get(row.message_id)) {\n        throw Error('总结期间目标楼层已变化，未隐藏楼层。');\n      }`,
+            `${PATCH_TAG} P7-ensure-unchanged`,
+            'P7:console-ensure-unchanged'
+        );
+        c = r7c.text; consoleChanged ||= r7c.changed;
+
+        // 第二轮#1 (P7d): 大总结写入隐藏标记时同步清理 epistemic_graph_hidden，完成隐藏所有权交接
+        const r7d = replaceOnce(
+            c,
+            `  if (_thSetMsgsBatch) await _thSetMsgsBatch(latest.map(row => ({\n    // The helper selects its current-swipe update path only when message or data is present.\n    message_id: row.message_id, is_hidden: true, message: row.message,\n    extra: { ...row.extra, [bigSummaryKey]: { batch, floor: row.message_id } },\n  })), { refresh: 'affected' });`,
+            `  /* ${PATCH_TAG} P7-hide-handoff */\n  if (_thSetMsgsBatch) await _thSetMsgsBatch(latest.map(row => {\n    // The helper selects its current-swipe update path only when message or data is present.\n    const nextExtra = { ...row.extra, [bigSummaryKey]: { batch, floor: row.message_id } };\n    delete nextExtra.epistemic_graph_hidden;\n    return { message_id: row.message_id, is_hidden: true, message: row.message, extra: nextExtra };\n  }), { refresh: 'affected' });`,
+            `${PATCH_TAG} P7-hide-handoff`,
+            'P7:console-hide-handoff'
+        );
+        c = r7d.text; consoleChanged ||= r7d.changed;
+
+        // P7b + 第二轮#2: 大总结单批完成后派发带 chatId 的 transam:big-summary-batch 事件
+        const r7b = replaceOnce(
+            c,
+            `  if (hidden.length !== latest.length) throw Error('总结已写入，但仅确认隐藏 ' + hidden.length + ' 楼，请检查楼层状态。');\n  return {`,
+            `  if (hidden.length !== latest.length) throw Error('总结已写入，但仅确认隐藏 ' + hidden.length + ' 楼，请检查楼层状态。');\n  /* ${PATCH_TAG} P7-batch-event */\n  try { emitTaBridgeEvent('transam:big-summary-batch', { chatId, batch, floors: targets.map(r => r.message_id), count: targets.length, bookName }); } catch {}\n  return {`,
+            `${PATCH_TAG} P7-batch-event`,
+            'P7:console-batch-event'
+        );
+        c = r7b.text; consoleChanged ||= r7b.changed;
+
+        // D6a: removeResolvedPending 记录可回滚历史 resolvedHistory
+        const rD6a = replaceOnce(
+            c,
+            `function removeResolvedPending(book, resolved, matchedOut = null) {\n  return book.map(entry => {\n    if (entry.name !== bigSummaryPendingName && entry.extra?.[bigSummaryKey]?.isPending !== true) return entry;\n    const before = extractPendingLines(entry.content);\n    const matched = findResolvedLedgerMatches(before, resolved);\n    if (matchedOut) {\n      for (const item of matched) matchedOut.add(item);\n    }\n    const remaining = before.filter(item => !matched.has(item));\n    return remaining.length === before.length ? entry : {\n      ...entry, content: formatPendingEntryContent(remaining), enabled: remaining.length > 0,\n    };\n  });\n}`,
+            `function removeResolvedPending(book, resolved, matchedOut = null, sourceMeta = null) {\n  /* ${PATCH_TAG} D6-pending-history */\n  return book.map(entry => {\n    if (entry.name !== bigSummaryPendingName && entry.extra?.[bigSummaryKey]?.isPending !== true) return entry;\n    const before = extractPendingLines(entry.content);\n    const matched = findResolvedLedgerMatches(before, resolved);\n    if (matchedOut) {\n      for (const item of matched) matchedOut.add(item);\n    }\n    const remaining = before.filter(item => !matched.has(item));\n    if (remaining.length === before.length) return entry;\n    const prevMeta = entry.extra?.[bigSummaryKey] || { isPending: true };\n    const prevHist = Array.isArray(prevMeta.resolvedHistory) ? prevMeta.resolvedHistory : [];\n    const addedHist = sourceMeta ? [...matched].map(item => ({ item, floor: sourceMeta.floor, stamp: sourceMeta.stamp, resolvedAt: Date.now() })) : [];\n    const nextHist = [...prevHist, ...addedHist].slice(-50);\n    return {\n      ...entry,\n      content: formatPendingEntryContent(remaining),\n      enabled: remaining.length > 0,\n      extra: { ...(entry.extra || {}), [bigSummaryKey]: { ...prevMeta, isPending: true, resolvedHistory: nextHist, updatedAt: Date.now() } }\n    };\n  });\n}`,
+            `${PATCH_TAG} D6-pending-history`,
+            'D6:console-pending-history'
+        );
+        c = rD6a.text; consoleChanged ||= rD6a.changed;
+
+        // D6b: syncUnresolvedItems 传入当前回复的 floor 和 fingerprint
+        const rD6b = replaceOnce(
+            c,
+            `      matchedOriginals = new Set();\n      return removeResolvedPending(entries, resolved, matchedOriginals);`,
+            `      /* ${PATCH_TAG} D6-pass-source */\n      matchedOriginals = new Set();\n      const latestIdx = Math.max(0, (bigSummaryContext()?.chat?.length || 1) - 1);\n      const latestRow = bigSummaryRows(bigSummaryContext()?.chat || [])[latestIdx];\n      const srcMeta = latestRow ? { floor: latestRow.message_id, stamp: bigSummaryFingerprint(latestRow) } : null;\n      return removeResolvedPending(entries, resolved, matchedOriginals, srcMeta);`,
+            `${PATCH_TAG} D6-pass-source`,
+            'D6:console-pass-source'
+        );
+        c = rD6b.text; consoleChanged ||= rD6b.changed;
+
+        // #8: writeSummaryWorldbook 重建待决条目时保留之前的 resolvedHistory，防止新总结写入后失去回滚能力
+        const rD6c = replaceOnce(
+            c,
+            `      const cleaned = [];\n      for (const entry of list) {\n        if (entry.name === bigSummaryPendingName || entry.extra?.[bigSummaryKey]?.isPending === true) continue;`,
+            `      /* ${PATCH_TAG} D6-preserve-history */\n      const cleaned = [];\n      const carriedHist = [];\n      for (const entry of list) {\n        if (entry.name === bigSummaryPendingName || entry.extra?.[bigSummaryKey]?.isPending === true) {\n          const oldHist = entry.extra?.[bigSummaryKey]?.resolvedHistory;\n          if (Array.isArray(oldHist) && oldHist.length) carriedHist.push(...oldHist);\n          continue;\n        }`,
+            `${PATCH_TAG} D6-preserve-history`,
+            'D6:console-preserve-history'
+        );
+        c = rD6c.text; consoleChanged ||= rD6c.changed;
+
+        const rD6d = replaceOnce(
+            c,
+            `      return [pendingEntry, ...cleaned, ...newEventEntries];`,
+            `      /* ${PATCH_TAG} D6-attach-history */\n      const finalPending = carriedHist.length ? { ...pendingEntry, extra: { ...(pendingEntry.extra || {}), [bigSummaryKey]: { ...(pendingEntry.extra?.[bigSummaryKey] || { isPending: true }), resolvedHistory: carriedHist.slice(-50) } } } : pendingEntry;\n      return [finalPending, ...cleaned, ...newEventEntries];`,
+            `${PATCH_TAG} D6-attach-history`,
+            'D6:console-attach-history'
+        );
+        c = rD6d.text; consoleChanged ||= rD6d.changed;
+
+        // D4 + D6c: 在 MESSAGE_DELETED / MESSAGE_SWIPED / MESSAGE_EDITED 监听时立即恢复孤儿归档楼层、派发 transam:summary-invalidated、回滚失效待决事项
+        const rD4 = replaceOnce(
+            c,
+            `  ...['MESSAGE_RECEIVED', 'MESSAGE_SENT', 'MESSAGE_DELETED', 'MESSAGE_UPDATED', 'WORLDINFO_UPDATED'].map(key => [ctx.eventTypes[key], () => { void refreshSummaryProgress(); }]),`,
+            `  /* ${PATCH_TAG} D4-D6-listeners */\n  ...['MESSAGE_RECEIVED', 'MESSAGE_SENT', 'MESSAGE_UPDATED', 'WORLDINFO_UPDATED'].map(key => [ctx.eventTypes[key], () => { void refreshSummaryProgress(); }]),\n  [ctx.eventTypes.MESSAGE_DELETED, () => { void refreshSummaryProgress(); void reconcileOnMessageMutation('deleted'); }],\n  [ctx.eventTypes.MESSAGE_SWIPED, () => { void reconcileOnMessageMutation('swiped'); }],\n  [ctx.eventTypes.MESSAGE_EDITED, () => { void reconcileOnMessageMutation('edited'); }],`,
+            `${PATCH_TAG} D4-D6-listeners`,
+            'D4/D6:console-delete-listeners'
+        );
+        c = rD4.text; consoleChanged ||= rD4.changed;
+
+        // P8/D7 + 第二轮#5: renderSummaryRunState 同步 busy 状态并在空闲后补跑排队中的协调任务
+        const rBusy = replaceOnce(
+            c,
+            `function renderSummaryRunState(skipProgress = false) {\n  if (!skipProgress) void refreshSummaryProgress();`,
+            `function renderSummaryRunState(skipProgress = false) {\n  /* ${PATCH_TAG} D7-busy-sync */\n  try { syncTaBridgeState({ emitBusy: true }); drainTaReconcileIfReady(); } catch {}\n  if (!skipProgress) void refreshSummaryProgress();`,
+            `${PATCH_TAG} D7-busy-sync`,
+            'D7:console-busy-sync'
+        );
+        c = rBusy.text; consoleChanged ||= rBusy.changed;
+
+        // P8: switchTierImmediately 完成后派发 transam:tier-change
+        const rTier = replaceOnce(
+            c,
+            `      showBanner('<strong>⚡ 已立即切换至 ' + tierLabel(nextTier) + '</strong> 并写入预设 (' + ms + 'ms) · 通用偏好已保留');`,
+            `      showBanner('<strong>⚡ 已立即切换至 ' + tierLabel(nextTier) + '</strong> 并写入预设 (' + ms + 'ms) · 通用偏好已保留');\n      /* ${PATCH_TAG} P8-tier-event */\n      try { syncTaBridgeState(); emitTaBridgeEvent('transam:tier-change', { tier: nextTier }); } catch {}`,
+            `${PATCH_TAG} P8-tier-event`,
+            'P8:console-tier-event'
+        );
+        c = rTier.text; consoleChanged ||= rTier.changed;
+
+        // P8: 迷你悬浮窗底部操作栏加「🧠 记忆」入口
+        const rMini = replaceOnce(
+            c,
+            `<div class="ta-mini-actions"><button type="button" data-ta-mini-continue>⏯ 续写</button><button type="button" data-ta-mini-logs>📜 日志</button><button type="button" class="is-primary" data-ta-mini-open>⚙️ 控制台</button></div>`,
+            `<div class="ta-mini-actions"><button type="button" data-ta-mini-continue>⏯ 续写</button><button type="button" data-ta-mini-logs>📜 日志</button><button type="button" data-ta-mini-haro hidden title="打开哈罗记忆中心">🧠 记忆</button><button type="button" class="is-primary" data-ta-mini-open>⚙️ 控制台</button></div>`,
+            `data-ta-mini-haro`,
+            'P8:console-mini-hud'
+        );
+        c = rMini.text; consoleChanged ||= rMini.changed;
+
+        // P8 + P11 + D4/D6 核心桥接实现块（挂载到控制台结尾与 dispose 清理）
+        const bridgeBlock = `
+/* ${PATCH_TAG} P8-P11-D4-D6-bridge-core */
+const taBridgeListeners = new Map();
+const taBridgeInstanceId = 'ta_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+const taNotifiedInvalidatedBatches = new Set();
+let taBridgeLastBusy = false;
+let taReconcileInFlight = false;
+let taReconcilePendingReason = '';
+let taBridgeEvtSeq = 0;
+function emitTaBridgeEvent(name, detail) {
+  const payload = {
+    ...(detail && typeof detail === 'object' ? detail : {}),
+    _taBridgeInstanceId: taBridgeInstanceId,
+    _taBridgeEvtId: ++taBridgeEvtSeq
+  };
+  const bucket = taBridgeListeners.get(name);
+  if (bucket) { for (const fn of [...bucket]) { try { fn(payload); } catch {} } }
+  try { host.dispatchEvent(new host.CustomEvent(name, { detail: payload })); } catch {}
+}
+function queueTaReconcile(reason) {
+  taReconcilePendingReason = (taReconcilePendingReason === 'deleted' || reason === 'deleted')
+    ? 'deleted'
+    : (taReconcilePendingReason || reason || 'edited');
+}
+function drainTaReconcileIfReady() {
+  if (quickDisposed || bigSummaryBusy || pendingWriteBusy || taReconcileInFlight || !taReconcilePendingReason) return;
+  const nextReason = taReconcilePendingReason;
+  taReconcilePendingReason = '';
+  void reconcileOnMessageMutation(nextReason);
+}
+function readTaTierColor(tier) {
+  return ({ '4H': '#e07c9c', '4N': '#f59e0b', '4C': '#38bdf8', '4A': '#a78bfa' })[tier] || '#e07c9c';
+}
+function readTaBridgeSnapshot() {
+  let preset = null;
+  try { preset = quickApi.get(); } catch {}
+  const tier = preset ? resolveActiveTier(preset) : '4H';
+  const isOn = id => Boolean(preset?.prompts?.some(p => (p.id ?? p.identifier) === id && p.enabled));
+  const version = preset?.extensions?.transam_console?.presetVersion || '1.4.0.0';
+  const floors = preset ? readHistoryFloors(preset) : 5;
+  return {
+    v: 1,
+    presetVersion: version,
+    activeTier: tier,
+    tierColor: readTaTierColor(tier),
+    historyFloors: floors,
+    busy: Boolean(bigSummaryBusy),
+    modules: {
+      timeline: isOn('ta-timeline'),
+      historyWindow: isOn('ta-history-window'),
+      bigSummary: Boolean(bigSummaryContext()?.chatMetadata?.[bigSummaryKey]?.book),
+      epistemicGate: isOn('ta-4a-epistemic-gate'),
+      haroMemory: isOn('${HARO_ENTRY_ID}'),
+      pendingLedger: Boolean(bigSummaryContext()?.chatMetadata?.[bigSummaryKey]?.book)
+    },
+    capabilities: {
+      graphRagRequestMarker: true,
+      floorAnnotation: true,
+      deleteInvalidation: true,
+      pendingRollback: true
+    }
+  };
+}
+function syncTaBridgeState({ emitBusy = false } = {}) {
+  const snap = readTaBridgeSnapshot();
+  const prevBusy = taBridgeLastBusy;
+  taBridgeLastBusy = snap.busy;
+  const bridgeObj = {
+    ...snap,
+    getSnapshot: readTaBridgeSnapshot,
+    on(evt, fn) {
+      if (!evt || typeof fn !== 'function') return () => {};
+      if (!taBridgeListeners.has(evt)) taBridgeListeners.set(evt, new Set());
+      taBridgeListeners.get(evt).add(fn);
+      return () => { taBridgeListeners.get(evt)?.delete(fn); };
+    }
+  };
+  for (const w of collectSameOriginWindows()) { try { w.__taBridge__ = bridgeObj; } catch {} }
+  if (emitBusy && prevBusy !== snap.busy) {
+    emitTaBridgeEvent('transam:busy-change', { busy: snap.busy });
+  }
+  try { refreshHaroBridgeCard(); } catch {}
+  return bridgeObj;
+}
+
+async function reconcileOnMessageMutation(reason) {
+  if (quickDisposed) return;
+  // 第二轮#5: 并发变更到达时排队等待，保留是否发生过删楼，避免直接丢弃
+  if (bigSummaryBusy || pendingWriteBusy || taReconcileInFlight) {
+    queueTaReconcile(reason);
+    return;
+  }
+  const current = bigSummaryContext();
+  const chat = current?.chat;
+  const chatId = current?.getCurrentChatId?.();
+  if (!chatId || !Array.isArray(chat)) return;
+  const { bookName, lostRecorded } = resolveActiveSummaryBookName(current);
+  if (!bookName || !isOwnedSummaryBook(current, bookName)) return;
+  const _thGetWbRec = resolveThFn('getWorldbook');
+  const _thUpdWbRec = resolveThFn('updateWorldbookWith');
+  if (!_thGetWbRec) return;
+  const isSameActiveChat = () => !quickDisposed && bigSummaryContext()?.getCurrentChatId?.() === chatId && bigSummaryContext()?.chat === chat;
+  taReconcileInFlight = true;
+  try {
+    const book = await _thGetWbRec(bookName);
+    if (!isSameActiveChat()) return;
+    const rows = bigSummaryRows(chat);
+    // D4 + 第二轮#4: 按批次校验所有来源引用，避免单楼条目被删时漏掉同批其余隐藏楼层
+    if (reason === 'deleted') {
+      const archived = new Map();
+      for (const row of rows) {
+        const mark = row.extra?.[bigSummaryKey];
+        if (mark?.batch) archived.set(JSON.stringify([mark.batch, mark.floor]), row);
+      }
+      const seenBatches = new Set();
+      const brokenBatches = new Set();
+      for (const entry of bigSummaryEntries(book)) {
+        const meta = entry.extra?.[bigSummaryKey];
+        if (!meta?.batch || !Array.isArray(meta.source) || !meta.source.length) continue;
+        seenBatches.add(meta.batch);
+        const valid = meta.source.every(([floor, fingerprint]) => {
+          const row = archived.get(JSON.stringify([meta.batch, floor]));
+          return row && bigSummaryFingerprint(row) === fingerprint;
+        });
+        if (!valid) brokenBatches.add(meta.batch);
+      }
+      for (const b of seenBatches) {
+        if (!brokenBatches.has(b)) taNotifiedInvalidatedBatches.delete(chatId + '::' + bookName + '::' + b);
+      }
+      const orphaned = orphanedSummaryFloors(rows, book, lostRecorded);
+      for (const r of orphaned) {
+        const b = r.extra?.[bigSummaryKey]?.batch;
+        if (b) brokenBatches.add(b);
+      }
+      const toRestoreMap = new Map();
+      for (const r of orphaned) toRestoreMap.set(r.message_id, r);
+      for (const r of rows) {
+        const b = r.extra?.[bigSummaryKey]?.batch;
+        if (b && brokenBatches.has(b)) toRestoreMap.set(r.message_id, r);
+      }
+      const toRestore = [...toRestoreMap.values()];
+      const byBatch = new Map();
+      for (const r of toRestore) {
+        const b = r.extra?.[bigSummaryKey]?.batch || 'unknown';
+        if (!byBatch.has(b)) byBatch.set(b, []);
+        byBatch.get(b).push(r.message_id);
+      }
+      for (const b of brokenBatches) {
+        const notifyKey = chatId + '::' + bookName + '::' + b;
+        if (!byBatch.has(b) && !taNotifiedInvalidatedBatches.has(notifyKey)) {
+          byBatch.set(b, []);
+        }
+      }
+      // 第二轮#2: 每次异步等待后复核当前活动聊天，且事件中强绑定 chatId
+      if (toRestore.length) {
+        const _thSetMsgsRec = resolveThFn('setChatMessages');
+        if (_thSetMsgsRec) {
+          await _thSetMsgsRec(toRestore.map(row => {
+            const nextExtra = { ...row.extra };
+            delete nextExtra[bigSummaryKey];
+            return { message_id: row.message_id, is_hidden: false, message: row.message, extra: nextExtra };
+          }), { refresh: 'affected' });
+          if (!isSameActiveChat()) return;
+          await current.saveChat?.();
+          if (!isSameActiveChat()) return;
+          for (const [batch, restoredFloors] of byBatch) {
+            taNotifiedInvalidatedBatches.add(chatId + '::' + bookName + '::' + batch);
+            emitTaBridgeEvent('transam:summary-invalidated', { chatId, batch, restoredFloors, bookName });
+          }
+        }
+      } else if (byBatch.size) {
+        if (!isSameActiveChat()) return;
+        for (const [batch, restoredFloors] of byBatch) {
+          taNotifiedInvalidatedBatches.add(chatId + '::' + bookName + '::' + batch);
+          emitTaBridgeEvent('transam:summary-invalidated', { chatId, batch, restoredFloors, bookName });
+        }
+      }
+    }
+    // D6 / #9: 按稳定内容指纹匹配解决消息（删掉更早无关楼层导致楼层号平移时不再误重开）
+    const pendingEntry = bigSummaryPendingEntry(book);
+    const hist = pendingEntry?.extra?.[bigSummaryKey]?.resolvedHistory;
+    if (Array.isArray(hist) && hist.length && _thUpdWbRec) {
+      const stampToFloor = new Map();
+      for (const r of rows) {
+        const fp = bigSummaryFingerprint(r);
+        if (!stampToFloor.has(fp)) stampToFloor.set(fp, r.message_id);
+      }
+      const toRestore = [];
+      const keptHist = [];
+      let remapped = false;
+      for (const rec of hist) {
+        if (rec && rec.stamp && stampToFloor.has(rec.stamp)) {
+          const curFloor = stampToFloor.get(rec.stamp);
+          if (curFloor !== rec.floor) remapped = true;
+          keptHist.push({ ...rec, floor: curFloor });
+        } else if (rec?.item) {
+          toRestore.push(rec.item);
+        }
+      }
+      if ((toRestore.length || remapped) && isSameActiveChat()) {
+        const updatedBook = await _thUpdWbRec(bookName, entries => entries.map(entry => {
+          if (entry.name !== bigSummaryPendingName && entry.extra?.[bigSummaryKey]?.isPending !== true) return entry;
+          const curLines = extractPendingLines(entry.content);
+          const merged = toRestore.length ? [...new Set([...curLines, ...toRestore])] : curLines;
+          const prevMeta = entry.extra?.[bigSummaryKey] || { isPending: true };
+          return {
+            ...entry,
+            content: formatPendingEntryContent(merged),
+            enabled: merged.length > 0,
+            extra: { ...(entry.extra || {}), [bigSummaryKey]: { ...prevMeta, isPending: true, resolvedHistory: keptHist, updatedAt: Date.now() } }
+          };
+        }));
+        if (isSameActiveChat() && toRestore.length && typeof renderSummaryPendingCard === 'function' && updatedBook) renderSummaryPendingCard(updatedBook, false);
+      }
+    }
+  } catch {}
+  finally {
+    taReconcileInFlight = false;
+    drainTaReconcileIfReady();
+  }
+}
+
+// P8 + P11: 控制台「🧠 哈罗记忆库联调」卡片 + 迷你窗入口 + 自动检测开启 ta-haro-memory
+const haroAutoKey = 'ta-haro-rule-user-override:v1';
+const haroCard = doc.createElement('section');
+haroCard.className = 'ta-card ta-haro-bridge-card';
+haroCard.style.cssText = 'border:1px solid var(--ta-c-line);border-radius:12px;padding:12px;margin-bottom:12px;background:rgba(224,124,156,.06);';
+haroCard.innerHTML =
+  '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">' +
+    '<strong style="font-size:13.5px;">🧠 哈罗记忆库联调</strong>' +
+    '<span data-ta-haro-pill style="font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--ta-c-line);">检测中…</span>' +
+  '</div>' +
+  '<div data-ta-haro-meta style="font-size:12px;opacity:.85;margin-bottom:8px;">等待哈罗记忆库扩展接入…</div>' +
+  '<div data-ta-haro-gate-tip hidden style="font-size:11.5px;padding:6px 8px;border-radius:8px;margin-bottom:8px;border:1px solid rgba(251,191,36,.45);background:rgba(251,191,36,.08);color:#fbbf24;"></div>' +
+  '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+    '<button type="button" class="ta-btn" data-ta-haro-toggle-rule>切换固定建图规则</button>' +
+    '<button type="button" class="ta-btn" data-ta-haro-open>打开哈罗记忆中心</button>' +
+    '<button type="button" class="ta-btn" data-ta-haro-sync>同步大总结至哈罗</button>' +
+  '</div>';
+summaryPage.prepend(haroCard);
+
+async function setHaroPresetRuleEnabled(enabled, fromUser = false) {
+  try {
+    const presetName = quickApi.name();
+    await quickApi.update(preset => {
+      const p = preset.prompts?.find(x => (x.id ?? x.identifier) === '${HARO_ENTRY_ID}');
+      if (p) p.enabled = Boolean(enabled);
+      for (const o of preset.prompt_order || []) {
+        const entry = o.order?.find(x => x.identifier === '${HARO_ENTRY_ID}');
+        if (entry) entry.enabled = Boolean(enabled);
+      }
+      return preset;
+    }, presetName);
+    if (fromUser) { try { host.localStorage?.setItem(haroAutoKey, enabled ? 'on' : 'off'); } catch {} }
+    syncTaBridgeState();
+  } catch {}
+}
+
+function refreshHaroBridgeCard() {
+  const haro = host.__haroMemory__;
+  const snap = readTaBridgeSnapshot();
+  const pill = haroCard.querySelector('[data-ta-haro-pill]');
+  const meta = haroCard.querySelector('[data-ta-haro-meta]');
+  const gateTip = haroCard.querySelector('[data-ta-haro-gate-tip]');
+  const toggleBtn = haroCard.querySelector('[data-ta-haro-toggle-rule]');
+  const openBtn = haroCard.querySelector('[data-ta-haro-open]');
+  const syncBtn = haroCard.querySelector('[data-ta-haro-sync]');
+  const miniHaroBtn = fabPod.querySelector('[data-ta-mini-haro]');
+  const online = Boolean(haro && haro.v >= 1);
+  if (miniHaroBtn) miniHaroBtn.hidden = !online;
+  if (pill) {
+    pill.textContent = online ? (haro.enabled ? '已联调在线' : '已暂停') : '未检测到哈罗';
+    pill.style.borderColor = online && haro.enabled ? 'var(--ta-c-ok, #34d399)' : 'var(--ta-c-line)';
+    pill.style.color = online && haro.enabled ? 'var(--ta-c-ok, #34d399)' : '';
+  }
+  if (meta) {
+    if (online) {
+      const st = typeof haro.status === 'function' ? haro.status() : haro;
+      meta.textContent = '人物 ' + (st.npcCount || 0) + ' · 事实 ' + (st.factCount || 0) + ' · 规则拆分：' + (snap.modules.haroMemory ? '已启用(深度4缓存)' : '已关闭') + ' · 历史窗口：三红 ' + snap.historyFloors + ' 楼';
+    } else {
+      meta.textContent = '未安装或未启用哈罗记忆库；ta-haro-memory 保持关闭，不影响三红正常使用。';
+    }
+  }
+  if (gateTip) {
+    const showGateTip = online && haro.enabled && !snap.modules.epistemicGate;
+    gateTip.hidden = !showGateTip;
+    if (showGateTip) gateTip.textContent = '💡 提示：当前档位（' + snap.activeTier + '）未开启「🛡️ 认知门禁」。搭配哈罗记忆库使用时，建议在快捷设置里开启认知门禁，防止简报/内心块泄露。';
+  }
+  if (toggleBtn) toggleBtn.textContent = snap.modules.haroMemory ? '关闭固定建图规则' : '启用固定建图规则';
+  if (openBtn) openBtn.disabled = !online;
+  if (syncBtn) syncBtn.disabled = !online || Boolean(bigSummaryBusy) || Boolean(haro?.busy);
+}
+
+haroCard.querySelector('[data-ta-haro-toggle-rule]').onclick = () => {
+  const cur = readTaBridgeSnapshot().modules.haroMemory;
+  void setHaroPresetRuleEnabled(!cur, true);
+};
+haroCard.querySelector('[data-ta-haro-open]').onclick = () => {
+  try { host.__haroMemory__?.openCenter?.('overview'); } catch {}
+};
+haroCard.querySelector('[data-ta-haro-sync]').onclick = () => {
+  try { host.__haroMemory__?.syncTransam?.(); } catch {}
+};
+const miniHaroBtnEl = fabPod.querySelector('[data-ta-mini-haro]');
+if (miniHaroBtnEl) {
+  miniHaroBtnEl.onclick = e => {
+    e?.stopPropagation?.();
+    try { host.__haroMemory__?.openCenter?.('overview'); } catch {}
+  };
+}
+const onHaroStatusEvent = () => {
+  try {
+    const haro = host.__haroMemory__;
+    const override = host.localStorage?.getItem(haroAutoKey);
+    const ruleOn = readTaBridgeSnapshot().modules.haroMemory;
+    // #13: 无用户显式覆写时，哈罗启用则自动开启、哈罗暂停则自动关闭托管的 ta-haro-memory
+    if (override !== 'on' && override !== 'off') {
+      if (haro?.v >= 1 && haro.enabled === true && !ruleOn) {
+        void setHaroPresetRuleEnabled(true, false);
+      } else if ((!haro || haro.enabled === false) && ruleOn) {
+        void setHaroPresetRuleEnabled(false, false);
+      }
+    }
+    refreshHaroBridgeCard();
+  } catch {}
+};
+const onTaHistoryFoldChange = () => { try { syncTaBridgeState(); } catch {} };
+try { host.addEventListener('haro:status', onHaroStatusEvent); } catch {}
+try { host.addEventListener('transam:history-fold-change', onTaHistoryFoldChange); } catch {}
+try {
+  syncTaBridgeState();
+  onHaroStatusEvent();
+} catch {}
+`;
+
+        const rBridge = replaceOnce(
+            c,
+            `try { syncDecisionBridgeRows(); } catch {}\nhost[slot]={dispose,switchTier:switchTierImmediately`,
+            `try { syncDecisionBridgeRows(); } catch {}\n${bridgeBlock}\nhost[slot]={dispose,switchTier:switchTierImmediately`,
+            `${PATCH_TAG} P8-P11-D4-D6-bridge-core`,
+            'P8:console-bridge-core'
+        );
+        c = rBridge.text; consoleChanged ||= rBridge.changed;
+
+        // dispose 清理 __taBridge__ 与 haro:status 监听
+        const rDispose = replaceOnce(
+            c,
+            `safe(()=>{if(host[slot]?.dispose===dispose)delete host[slot];});};`,
+            `safe(()=>{host.removeEventListener('haro:status',onHaroStatusEvent);host.removeEventListener('transam:history-fold-change',onTaHistoryFoldChange);});safe(()=>{taBridgeListeners.clear();taNotifiedInvalidatedBatches.clear();taReconcilePendingReason='';for(const w of collectSameOriginWindows()){try{if(w.__taBridge__?.v===1)delete w.__taBridge__;}catch{}}});safe(()=>{if(host[slot]?.dispose===dispose)delete host[slot];});};`,
+            `removeEventListener('haro:status',onHaroStatusEvent)`,
+            'P8:console-dispose'
+        );
+        c = rDispose.text; consoleChanged ||= rDispose.changed;
+
+        verifyScriptSyntax(c, 'TRANS-AM-console-patched.js');
+        consoleScript.content = c;
+        mark('P6+P7+P8+P11+D4+D6:console', consoleChanged);
+    }
+
+    // 写入元数据标记
+    preset.extensions.transam_console.haroBridgeVersion = HARO_BRIDGE_VERSION;
+
+    return { preset, report };
+}
+
+/**
+ * #16 + #21: 校验预设版本号文件名安全性（限制默认输出在 dist/ 目录内），并禁止输出路径指向输入原文件。
+ */
+export function resolvePatchOutputPath(inputPath, outputArg, presetVersion, baseDistDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../dist')) {
+    const absInput = path.resolve(inputPath);
+    const distDir = path.resolve(baseDistDir);
+    let absOutput;
+    if (outputArg) {
+        absOutput = path.resolve(outputArg);
+    } else {
+        const rawVer = typeof presetVersion === 'string' ? presetVersion.trim() : '';
+        if (rawVer && (/[\\/]/.test(rawVer) || rawVer.includes('..') || !/^[A-Za-z0-9._-]+$/.test(rawVer))) {
+            throw new Error(`预设版本号不安全，拒绝推导默认输出路径：${rawVer}`);
+        }
+        const safeVersion = rawVer || 'patched';
+        absOutput = path.resolve(distDir, `TRANS-AM-v${safeVersion}-haro.json`);
+        const rel = path.relative(distDir, absOutput);
+        if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+            throw new Error(`默认输出路径越出 dist 目录：${absOutput}`);
+        }
+    }
+    const normForCompare = (p) => {
+        let resolved = path.resolve(p);
+        try { resolved = fs.realpathSync(resolved); } catch { /* output may not exist yet */ }
+        return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    };
+    if (normForCompare(absOutput) === normForCompare(absInput)) {
+        throw new Error(`输出路径不能指向原始输入预设文件（非破坏性保护）：${absOutput}`);
+    }
+    return absOutput;
+}
+
+// CLI 入口
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+    const inputPath = process.argv[2];
+    if (!inputPath) {
+        console.error('用法：node tools/transam_bridge_patch.mjs <输入三红预设.json> [输出预设.json]');
+        process.exit(1);
+    }
+    const rawText = fs.readFileSync(inputPath, 'utf8');
+    const rawJson = JSON.parse(rawText);
+    const { preset, report } = patchTransAmPreset(rawJson);
+
+    // 幂等自检：对已打补丁的结果再跑一遍，确认 0 项重复改动
+    const second = patchTransAmPreset(preset);
+    if (second.report.applied.length !== 0) {
+        console.error('幂等自检失败！第二次执行仍修改了：', second.report.applied);
+        process.exit(2);
+    }
+
+    const outputPath = resolvePatchOutputPath(
+        inputPath,
+        process.argv[3],
+        preset.extensions?.transam_console?.presetVersion
+    );
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+    fs.writeFileSync(outputPath, JSON.stringify(preset, null, 2), 'utf8');
+
+    console.log(`[OK] 已生成三红联调预设（haro-bridge v${HARO_BRIDGE_VERSION}）：${outputPath}`);
+    console.log(`     本次应用：${report.applied.join(', ') || '（无）'}`);
+    console.log(`     本次跳过：${report.skipped.join(', ') || '（无）'}`);
+    console.log(`     语法校验 & 幂等二次校验：全部通过`);
+}

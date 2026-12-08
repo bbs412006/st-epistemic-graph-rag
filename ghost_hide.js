@@ -1,3 +1,5 @@
+import { isTransAmFloorHidden } from './transam_bridge.js';
+
 export const GHOST_HIDE_META_KEY = 'epistemic_graph_hidden';
 
 /**
@@ -81,8 +83,8 @@ export function restoreGhostHiddenFloors(rawChat, { floorIndices = null, updateD
         if (filterSet && !filterSet.has(i)) continue;
         const msg = rawChat[i];
         if (!msg || msg.extra?.[GHOST_HIDE_META_KEY] !== true) continue;
-        // If TRANS-AM subsequently took ownership, release only our own marker.
-        if(msg.extra.transam_summary_hidden!==true) msg.is_system = false;
+        // If TRANS-AM subsequently took ownership (legacy flag or v1.4 ta_big_summary_v1.batch), release only our own marker.
+        if (!isTransAmFloorHidden(msg)) msg.is_system = false;
         delete msg.extra[GHOST_HIDE_META_KEY];
         updateDom?.(i, Boolean(msg.is_system));
         restored.push(i);
@@ -108,6 +110,24 @@ export function countGhostHiddenFloors(rawChat) {
         if (msg.extra?.[GHOST_HIDE_META_KEY] === true) pluginHidden++;
     }
     return { pluginHidden, totalHidden };
+}
+
+/**
+ * 找出由哈罗自动隐藏、但尚未被三红大总结接管的楼层（这些楼层会被未打补丁的三红大总结跳过）。
+ * @param {Array<object>} rawChat
+ * @returns {number[]}
+ */
+export function findHaroHiddenBlockingTransAm(rawChat) {
+    if (!Array.isArray(rawChat) || !rawChat.length) return [];
+    const floors = [];
+    for (let i = 0; i < rawChat.length; i++) {
+        const msg = rawChat[i];
+        if (!msg) continue;
+        if (msg.is_system === true && msg.extra?.[GHOST_HIDE_META_KEY] === true && !isTransAmFloorHidden(msg)) {
+            floors.push(i);
+        }
+    }
+    return floors;
 }
 
 /**

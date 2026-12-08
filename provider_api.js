@@ -1,3 +1,5 @@
+import { TRANSAM_GRAPH_RAG_MARKER, TRANSAM_BIG_SUMMARY_MARKER, getTransAmBridge } from './transam_bridge.js';
+
 const sessionKeys = new Map();
 
 const VALID_API_FORMATS = new Set(['auto', 'openai', 'google']);
@@ -95,6 +97,12 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
     return out;
 }
 
+export { TRANSAM_GRAPH_RAG_MARKER, TRANSAM_BIG_SUMMARY_MARKER };
+
+export function detectTransAmBridge(env = globalThis) {
+    return getTransAmBridge(env);
+}
+
 export function detectTransAmKernel(env = globalThis) {
     try {
         if (env?.__taCoreKernel__) return true;
@@ -110,11 +118,17 @@ export function detectTransAmKernel(env = globalThis) {
 
 export function buildBackfillSystemPrompt(
     baseRules,
-    { mode = 'tavern', customSystemPrefix = '', useTransAmBridge = true, kernelDetected = detectTransAmKernel() } = {}
+    {
+        mode = 'tavern',
+        customSystemPrefix = '',
+        useTransAmBridge = true,
+        kernelDetected = detectTransAmKernel(),
+        legacyBigSummaryMarker = false
+    } = {}
 ) {
     const parts = [];
     if (useTransAmBridge !== false && kernelDetected && (mode === 'tavern' || mode === 'profile')) {
-        parts.push('[TRANS-AM BIG SUMMARY REQUEST]');
+        parts.push(legacyBigSummaryMarker ? TRANSAM_BIG_SUMMARY_MARKER : TRANSAM_GRAPH_RAG_MARKER);
     }
     const prefix = typeof customSystemPrefix === 'string' ? customSystemPrefix.trim() : '';
     if (prefix) parts.push(prefix);

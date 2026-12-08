@@ -128,10 +128,13 @@ try {
     assert.equal(cfg.customSystemPrefix, '自定义前缀');
 
     const withKernel = buildBackfillSystemPrompt('RULES', { mode: 'tavern', customSystemPrefix: 'PREFIX', kernelDetected: true });
-    assert.equal(withKernel, '[TRANS-AM BIG SUMMARY REQUEST]\nPREFIX\nRULES');
+    assert.equal(withKernel, '[TRANS-AM GRAPH RAG MEMORY REQUEST]\nPREFIX\nRULES');
 
     const withProfile = buildBackfillSystemPrompt('RULES', { mode: 'profile', kernelDetected: true });
-    assert.equal(withProfile, '[TRANS-AM BIG SUMMARY REQUEST]\nRULES');
+    assert.equal(withProfile, '[TRANS-AM GRAPH RAG MEMORY REQUEST]\nRULES');
+
+    const legacyKernel = buildBackfillSystemPrompt('RULES', { mode: 'tavern', kernelDetected: true, legacyBigSummaryMarker: true });
+    assert.equal(legacyKernel, '[TRANS-AM BIG SUMMARY REQUEST]\nRULES');
 
     const compatWithKernel = buildBackfillSystemPrompt('RULES', { mode: 'openai-compatible', customSystemPrefix: 'PREFIX', kernelDetected: true });
     assert.equal(compatWithKernel, 'PREFIX\nRULES');
@@ -278,14 +281,14 @@ try {
     assert.equal(res5c.graphInstance.coveredFloors.has(1), true, 'subsequent floor 1 must still be extracted and covered');
     assert.equal(res5c.graphInstance.facts.size, 1);
 
-    // 5d. With __taCoreKernel__ active in tavern mode, retry keeps [TRANS-AM BIG SUMMARY REQUEST] and does NOT double-escape with buildEscapedBackfillPrompt
+    // 5d. With __taCoreKernel__ active in tavern mode, retry keeps [TRANS-AM GRAPH RAG MEMORY REQUEST] and does NOT double-escape with buildEscapedBackfillPrompt
     const prevKernel = globalThis.__taCoreKernel__;
     globalThis.__taCoreKernel__ = { installed: true };
     try {
         const res5d = await runBackfillScenario({
             skipRefusedSources: false,
             handler: async (opts, n) => {
-                assert.ok(opts.systemPrompt.startsWith('[TRANS-AM BIG SUMMARY REQUEST]\n'));
+                assert.ok(opts.systemPrompt.startsWith('[TRANS-AM GRAPH RAG MEMORY REQUEST]\n'));
                 if (n === 1) return 'Sorry, I cannot assist with this request.';
                 assert.ok(opts.systemPrompt.includes('RETRY NOTE:'));
                 assert.equal(opts.prompt.includes('ARCHIVE ENCODING NOTICE'), false, 'must NOT double-escape when __taCoreKernel__ is active');
