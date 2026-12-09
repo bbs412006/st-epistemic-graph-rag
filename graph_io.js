@@ -103,6 +103,17 @@ export async function importGraphJson(text, targetGraph) {
             }
         }
     }
+    if (Array.isArray(payload.recallLog) && typeof targetGraph.recordRecallUsage === 'function') {
+        for (const [floorRaw, npcArr] of payload.recallLog) {
+            const floor = Number(floorRaw);
+            if (!Number.isInteger(floor) || floor < 0 || !Array.isArray(npcArr)) continue;
+            for (const [nid, ids] of npcArr) {
+                if (typeof nid === 'string' && Array.isArray(ids) && ids.length) {
+                    targetGraph.recordRecallUsage(floor, nid, ids);
+                }
+            }
+        }
+    }
 
     return {
         npcs: npcs.length,
@@ -185,6 +196,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                     }))
             )
         })),
-        ...(data.coveredFloors?.length && { coveredFloors: data.coveredFloors })
+        ...(data.coveredFloors?.length && { coveredFloors: data.coveredFloors }),
+        ...(data.recallLog?.length && { recallLog: data.recallLog })
     }, null, 2);
 }

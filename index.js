@@ -102,6 +102,7 @@ const defaultSettings = {
     includeRegex: '',
     excludeTags: '',
     excludeRegex: '',
+    recallV2: {},
     summaryApi: { mode: 'tavern' },
     vectorApi: { mode: 'disabled' },
     providerProfiles: []
@@ -126,6 +127,7 @@ let pendingTransamSync = null;
 let invalidatedTransamBatches = [];
 let lastTokenBreakdown = null;
 let lastInterceptorSnapshot = null;
+let pendingRecallContext = null;
 let memoryProgress = '可开始或继续当前聊天的回填';
 let lastProbeStatus = 'idle';
 const probedChatIds = new Set();
@@ -516,6 +518,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                     remote: Boolean(op.remote)
                 });
                 if (granted) {
+                    targetGraph.recordRecallUsage?.(messageId, op.from, [resolvedFactId]);
                     updated = true;
                     log('事实传播', op.from, '->', op.to, resolvedFactId);
                 }
@@ -568,6 +571,32 @@ function buildCleanQuery(chat, floors, npc, isSceneMode = false, storyFilter = n
     return joined.length > 1500 ? joined.slice(-1500) : joined;
 }
 
+/**
+ * Codex #3 修复：获取截至 maxFloor 时最新观测到的单一场景同场人员。
+ * 一旦遇到最近一条有 messagePresence 记录的非系统楼层即停止，绝不跨越排除发言人的最新场景倒回旧场景，也不跨多楼拼凑或回退全名册。
+ */
+function resolveLatestObservedPresence(rawChat, maxFloor = Infinity) {
+    if (!Array.isArray(rawChat) || !rawChat.length) return [];
+    const start = Math.min(rawChat.length - 1, Number.isFinite(maxFloor) ? maxFloor : rawChat.length - 1);
+    let checked = 0;
+    for (let i = start; i >= 0 && checked < 2; i--) {
+        if (rawChat[i]?.is_system) continue;
+        checked++;
+        const pres = graph.messagePresence.get(i);
+        if (pres?.size) {
+            return [...pres].filter(p => graph.npcs.has(p));
+        }
+    }
+    return [];
+}
+
+function resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, maxFloor = Infinity) {
+    if (!resolvedNpc) return [];
+    const latest = resolveLatestObservedPresence(rawChat, maxFloor);
+    if (latest.includes(resolvedNpc)) return latest;
+    return [resolvedNpc];
+}
+
 function resolveSceneNpcs(rawChat) {
     const picked = new Set();
     for (let i = rawChat.length - 1; i >= 0 && picked.size < 4; i--) {
@@ -596,6 +625,7 @@ function transamWindowCoordinated(ctx, settings = getSettings()) {
 
 globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort, type) {
     clearGenerationPrompts();
+    pendingRecallContext = null;
     const myEpoch = ++generationEpoch;
     const s = getSettings();
     if (!s.enabled || !ASSISTANT_GENERATION_TYPES.has(type) || !Array.isArray(chat) || chat.length === 0) return;
@@ -647,15 +677,27 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     let activeFacts = [];
     let historicalFacts = [];
 
+    const recallOpts = s.recallV2 && typeof s.recallV2 === 'object' ? s.recallV2 : null;
+    const injectedFactsByNpc = new Map();
     if (isSceneMode) {
         const sceneNpcs = resolveSceneNpcs(rawChat);
-        scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, { topK, maxPromptChars });
+        const observedPresent = resolveLatestObservedPresence(rawChat, retrievalMsgId);
+        scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
+            topK,
+            maxPromptChars,
+            recallOptions: recallOpts,
+            presentNpcs: observedPresent,
+            outInjectedByNpc: injectedFactsByNpc
+        });
     } else {
+        const presentNpcs = resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, retrievalMsgId);
         const res = await graph.retrieveContextForNpc({
             npcId: resolvedNpc,
             queryText,
             currentMsgId: retrievalMsgId,
-            topK
+            topK,
+            queryContext: { presentNpcs },
+            recallOptions: recallOpts
         });
         activeFacts = res.activeFacts;
         historicalFacts = res.historicalFacts;
@@ -786,16 +828,22 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     } else if (!activeFacts.length && !historicalFacts.length) {
         log(`拦截器：${resolvedNpc} 无可召回的图谱记忆`);
     } else {
+        const emittedFacts = [];
         const prompt = graph.buildEpistemicPrompt({
             npcId: resolvedNpc,
             activeFacts,
             historicalFacts,
-            maxPromptChars
+            maxPromptChars,
+            recallOptions: recallOpts,
+            outEmittedFacts: emittedFacts
         });
+        if (emittedFacts.length) {
+            injectedFactsByNpc.set(resolvedNpc, emittedFacts);
+        }
         injectedMemoryText = prompt;
         setExtensionPrompt(PROMPT_TAG, prompt, extension_prompt_types.IN_CHAT, 1);
         if (s.debugLog) {
-            console.log(MODULE, `注入 | 角色=${resolvedNpc} | 召回=${activeFacts.length} | 楼层=${totalMessages} | 裁剪=${cutoff}\n` + prompt);
+            console.log(MODULE, `注入 | 角色=${resolvedNpc} | 召回=${activeFacts.length} | 实际注入=${emittedFacts.length} | 楼层=${totalMessages} | 裁剪=${cutoff}\n` + prompt);
         }
     }
 
@@ -838,6 +886,17 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         buildRulesTokens: estimateTokens(injectedBuildText),
         updatedAt: Date.now()
     };
+    // Codex #8 & #9 修复：仅在有实际进入提示词的条目时，按生成回合与预期楼层绑定待记次上下文
+    pendingRecallContext = injectedFactsByNpc.size > 0
+        ? {
+            chatId: startChatId,
+            epoch: myEpoch,
+            expectedFloor: targetFloor,
+            isSceneMode,
+            speakerNpc: isSceneMode ? '' : resolvedNpc,
+            injectedFactsByNpc
+        }
+        : null;
 };
 
 async function filterOutgoingArchive(data) {
@@ -997,6 +1056,8 @@ async function filterOutgoingArchive(data) {
         let haroMemoryTokens = 0;
         let haroBuildRulesTokens = 0;
         let historyTokens = 0;
+        let episodeHeaderTokens = 0;
+        let tomAnnotationTokens = 0;
         for (const msg of data.messages) {
             const text = typeof msg?.content === 'string' ? msg.content : '';
             if (!text) continue;
@@ -1004,6 +1065,10 @@ async function filterOutgoingArchive(data) {
                 transamArchiveTokens += estimateTokens(text);
             } else if (text.includes(HARO_MEMORY_MARKER) || text.includes('<epistemic_long_term_memory')) {
                 haroMemoryTokens += estimateTokens(text);
+                const epHeaders = text.match(/【事件段 · [^】]+】/g);
+                if (epHeaders) episodeHeaderTokens += estimateTokens(epHeaders.join('\n'));
+                const tomNotes = text.match(/（(?:[^（）\n]*也知道：|你曾向[^（）\n]*转述过)[^（）\n]+）/g);
+                if (tomNotes) tomAnnotationTokens += estimateTokens(tomNotes.join('\n'));
             } else if (
                 text.includes('[EPISTEMIC GRAPH DELTA]') ||
                 text.includes('[HARO TURN CONSTRAINTS]') ||
@@ -1021,6 +1086,8 @@ async function filterOutgoingArchive(data) {
             transamArchiveTokens,
             haroMemoryTokens: haroMemoryTokens || snap?.memoryTokens || 0,
             haroBuildRulesTokens: haroBuildRulesTokens || snap?.buildRulesTokens || 0,
+            episodeHeaderTokens,
+            tomAnnotationTokens,
             historyTokens,
             maskedSavedTokens: snap ? Math.ceil((snap.maskedSavedChars || 0) * 0.65) : 0,
             updatedAt: Date.now()
@@ -1941,11 +2008,24 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex'];
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
+        if (patch.enabled === false) {
+            pendingRecallContext = null;
+        }
         for (const key of allowed) {
             if (patch[key] !== undefined) {
                 if(key==='transamWindowOwner'&&!['auto','haro'].includes(patch[key]))continue;
                 if(key==='transamArchivePolicy'&&!['compatible','annotated','strict'].includes(patch[key]))continue;
+                if (key === 'recallV2') {
+                    if (patch.recallV2 && typeof patch.recallV2 === 'object') {
+                        const prev = s.recallV2 && typeof s.recallV2 === 'object' ? { ...s.recallV2 } : {};
+                        for (const k of ['queryExpansion', 'mmr', 'strength', 'salience', 'episodes', 'episodeHeaders', 'theoryOfMind', 'episodeLlmSummary']) {
+                            if (typeof patch.recallV2[k] === 'boolean') prev[k] = patch.recallV2[k];
+                        }
+                        s.recallV2 = prev;
+                    }
+                    continue;
+                }
                 s[key] = patch[key];
             }
         }
@@ -2529,7 +2609,7 @@ function bindPanel() {
         $('#eg_speaker').prop('hidden', mode !== 'manual');
     };
 
-    $('#eg_enabled').on('change', function () { s.enabled = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); syncHaroFab(); });
+    $('#eg_enabled').on('change', function () { s.enabled = Boolean($(this).prop('checked')); if (!s.enabled) pendingRecallContext = null; persistSettings(); refreshMemoryPanel(); syncHaroFab(); });
     $('#eg_mask').on('change', function () { s.maskAbsentHistory = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
     $('#eg_auto_hide').on('change', async function () {
         s.autoHideCoveredFloors = Boolean($(this).prop('checked'));
@@ -2651,12 +2731,16 @@ function bindPanel() {
         if (!isSceneMode && !npc) { $('#eg_output').text('无法确定发言角色：打开一个角色聊天，或改为手动指定。'); return; }
         const history = chat.slice();
         const floors = graph.sourceFloors(history, chat);
+        const recallOpts = s.recallV2 && typeof s.recallV2 === 'object' ? s.recallV2 : null;
         if (isSceneMode) {
             const sceneNpcs = resolveSceneNpcs(chat);
+            const observedPresent = resolveLatestObservedPresence(chat, chat.length);
             const query = buildCleanQuery(history, floors, '', true, currentStoryFilter(s));
             const scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, chat.length, query, {
                 topK: Number(s.topK) || 8,
-                maxPromptChars: Number(s.maxPromptChars) || 3200
+                maxPromptChars: Number(s.maxPromptChars) || 3200,
+                recallOptions: recallOpts,
+                presentNpcs: observedPresent
             });
             $('#eg_output').text(
                 scenePrompt
@@ -2673,16 +2757,32 @@ function bindPanel() {
             isolationMode: s.isolationMode || 'strict',
             steppedWindow: Boolean(s.steppedWindow)
         });
+        const presentNpcs = resolveVisiblePresentNpcsForNpc(chat, resolvedNpc, chat.length);
         const res = await graph.retrieveContextForNpc({
-            npcId: resolvedNpc, queryText: query, currentMsgId: chat.length, topK: Number(s.topK) || 8
+            npcId: resolvedNpc,
+            queryText: query,
+            currentMsgId: chat.length,
+            topK: Number(s.topK) || 8,
+            queryContext: { presentNpcs },
+            recallOptions: recallOpts
         });
         if (!res.activeFacts.length && !res.historicalFacts.length) {
             $('#eg_output').text(graph.perspectiveFor(resolvedNpc) + '\n当前没有可召回的事实。');
             return;
         }
-        const prompt = graph.buildEpistemicPrompt({ npcId: resolvedNpc, activeFacts: res.activeFacts, historicalFacts: res.historicalFacts, maxPromptChars: Number(s.maxPromptChars) || 3200 });
+        const prompt = graph.buildEpistemicPrompt({ npcId: resolvedNpc, activeFacts: res.activeFacts, historicalFacts: res.historicalFacts, maxPromptChars: Number(s.maxPromptChars) || 3200, recallOptions: recallOpts });
+        const breakdownLines = res.activeFacts.map((f, idx) => {
+            const b = f.scoreBreakdown || {};
+            const flags = [
+                b.mmrSelected ? 'MMR' : '',
+                b.fromEpisode ? `段+${b.episodeBoost}` : '',
+                f.isHopExpanded ? `关联:${f.viaEntity || ''}` : '',
+                Array.isArray(f.secondOrderAware) && f.secondOrderAware.length ? `二阶:${f.secondOrderAware.map(a => a.npcName).join(',')}` : ''
+            ].filter(Boolean).join(' | ');
+            return `  #${idx + 1} [${f.shortId || f.factId}] 总=${(f.score || 0).toFixed(3)} (向=${b.vector ?? '-'} 词=${b.lexical ?? '-'} 时=${b.recency ?? '-'} 重=${b.salience ?? '-'} 强=${b.strength ?? '-'}${flags ? ` | ${flags}` : ''})`;
+        });
         $('#eg_output').text(
-            `${graph.perspectiveFor(resolvedNpc)}\n【召回】${res.activeFacts.length} 条有效 / ${res.historicalFacts.length} 条旧状态\n──────────────\n${prompt}`
+            `${graph.perspectiveFor(resolvedNpc)}\n【召回】${res.activeFacts.length} 条有效 / ${res.historicalFacts.length} 条旧状态\n【得分构成】\n${breakdownLines.join('\n')}\n──────────────\n${prompt}`
         );
     });
 
@@ -2938,6 +3038,7 @@ jQuery(async () => {
                 pendingTransamSync = null;
                 lastTokenBreakdown = null;
                 lastInterceptorSnapshot = null;
+                pendingRecallContext = null;
                 floorSwipeMap.clear();
                 lastChatFloorStamps = [];
                 setMemoryProgress('可开始或继续当前聊天的回填');
@@ -2954,6 +3055,7 @@ jQuery(async () => {
         }
         if (event_types.GENERATION_STOPPED) {
             eventSource.on(event_types.GENERATION_STOPPED, () => {
+                pendingRecallContext = null;
                 clearGenerationPrompts();
             });
         }
@@ -2962,6 +3064,8 @@ jQuery(async () => {
             eventSource.on(event_types.MESSAGE_RECEIVED, async (messageIndex) => {
                 // 回复收尾即刻清空本轮注入的记忆/约束提示，避免 v1.4.1.2 外部 MVU 二次请求等外部插件带入残留上下文
                 clearGenerationPrompts();
+                const capturedRecall = pendingRecallContext;
+                pendingRecallContext = null;
                 const initCtx = getContext();
                 const chatId = initCtx?.chatId;
                 if (!chatId) return;
@@ -2975,7 +3079,39 @@ jQuery(async () => {
                 if (!messageText || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
                 initFloorSwipeMap(ctx.chat);
                 await enqueueGraphWrite(chatId, async () => {
-                    const changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
+                    let changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
+                    // Codex #8/#9/#10/#11 修复：仅在哈罗开启、匹配生成回合预期楼层、使用正文提取规则（排除 <ta_choices>/侧栏），且发言人明确时记录 recallLog
+                    const liveSettings = getSettings();
+                    if (liveSettings.enabled &&
+                        capturedRecall &&
+                        capturedRecall.chatId === chatId &&
+                        capturedRecall.expectedFloor === messageIndex &&
+                        capturedRecall.injectedFactsByNpc?.size) {
+                        const extracted = extractQueryFloorText({ is_user: false, mes: messageText }, currentStoryFilter(liveSettings));
+                        const prose = extracted?.text || '';
+                        if (prose && typeof graph.detectMentionedFactIds === 'function' && typeof graph.recordRecallUsage === 'function') {
+                            let targetNpc = '';
+                            if (!capturedRecall.isSceneMode) {
+                                targetNpc = capturedRecall.speakerNpc || '';
+                            } else {
+                                // 群像模式下仅当消息名明确解析为单个已注入角色（非群像卡标题）时归因，避免给旁听角色误记提及
+                                const rawName = typeof msg?.name === 'string' ? msg.name.trim() : '';
+                                if (rawName && !looksLikeCardTitleLabel(rawName)) {
+                                    const resolvedSpeaker = graph.resolveNpcId(rawName);
+                                    if (resolvedSpeaker && capturedRecall.injectedFactsByNpc.has(resolvedSpeaker)) {
+                                        targetNpc = resolvedSpeaker;
+                                    }
+                                }
+                            }
+                            if (targetNpc) {
+                                const items = capturedRecall.injectedFactsByNpc.get(targetNpc) || [];
+                                const mentioned = graph.detectMentionedFactIds(prose, items);
+                                if (mentioned.length && graph.recordRecallUsage(messageIndex, targetNpc, mentioned) > 0) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
                     if (changed) {
                         await persistCurrentGraph(chatId);
                         await syncGhostHiddenFloors(getContext());

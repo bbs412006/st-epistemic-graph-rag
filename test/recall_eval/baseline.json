@@ -1,0 +1,224 @@
+{
+  "version": 1,
+  "seed": 20261209,
+  "topK": 8,
+  "generatedAt": "2026-12-09T03:18:59.210Z",
+  "modes": {
+    "lexical": {
+      "totalQueries": 550,
+      "factsCount": 5605,
+      "npcsCount": 14,
+      "leakCount": 0,
+      "leakRate": 0,
+      "sampleLeaks": [],
+      "recallAt8": 0.5843,
+      "recallAllActive": 0.6416,
+      "mrr": 0.471,
+      "staleRate": 0,
+      "staleViolationsCount": 0,
+      "diversityAt8": 6.63,
+      "tomAccuracy": 0.25,
+      "tomFalsePositives": 0,
+      "latencyMs": {
+        "avg": 48.96,
+        "p50": 46.76,
+        "p95": 89.06
+      },
+      "promptChars": {
+        "avg": 1521,
+        "max": 1821
+      },
+      "byCategory": {
+        "direct": {
+          "count": 80,
+          "recallAt8": 1,
+          "recallAllActive": 1,
+          "mrr": 0.5375,
+          "diversityAt8": 6.51,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "anaphora": {
+          "count": 60,
+          "recallAt8": 0.2667,
+          "recallAllActive": 0.2833,
+          "mrr": 0.2395,
+          "diversityAt8": 6.58,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "long_range": {
+          "count": 70,
+          "recallAt8": 0,
+          "recallAllActive": 0.0714,
+          "mrr": 0.0061,
+          "diversityAt8": 7.06,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "cluster_crowding": {
+          "count": 60,
+          "recallAt8": 0,
+          "recallAllActive": 0.325,
+          "mrr": 0.04,
+          "diversityAt8": 1,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "state_update": {
+          "count": 60,
+          "recallAt8": 0.9667,
+          "recallAllActive": 0.9667,
+          "mrr": 0.6147,
+          "diversityAt8": 7.85,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "distorted_hearsay": {
+          "count": 50,
+          "recallAt8": 1,
+          "recallAllActive": 1,
+          "mrr": 1,
+          "diversityAt8": 7.76,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "multi_hop": {
+          "count": 50,
+          "recallAt8": 0.82,
+          "recallAllActive": 0.82,
+          "mrr": 0.95,
+          "diversityAt8": 7.74,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "leak_probe": {
+          "count": 80,
+          "recallAt8": null,
+          "recallAllActive": null,
+          "mrr": null,
+          "diversityAt8": 7.95,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "theory_of_mind": {
+          "count": 40,
+          "recallAt8": 1,
+          "recallAllActive": 1,
+          "mrr": 1,
+          "diversityAt8": 7.35,
+          "leaks": 0,
+          "staleHits": 0
+        }
+      }
+    },
+    "vector": {
+      "totalQueries": 550,
+      "factsCount": 5605,
+      "npcsCount": 14,
+      "leakCount": 0,
+      "leakRate": 0,
+      "sampleLeaks": [],
+      "recallAt8": 0.6213,
+      "recallAllActive": 0.709,
+      "mrr": 0.6164,
+      "staleRate": 0,
+      "staleViolationsCount": 0,
+      "diversityAt8": 6.83,
+      "tomAccuracy": 0.25,
+      "tomFalsePositives": 0,
+      "latencyMs": {
+        "avg": 52.69,
+        "p50": 52.6,
+        "p95": 91.9
+      },
+      "promptChars": {
+        "avg": 1526,
+        "max": 1821
+      },
+      "byCategory": {
+        "direct": {
+          "count": 80,
+          "recallAt8": 1,
+          "recallAllActive": 1,
+          "mrr": 0.9625,
+          "diversityAt8": 7.58,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "anaphora": {
+          "count": 60,
+          "recallAt8": 0.6,
+          "recallAllActive": 0.6,
+          "mrr": 0.509,
+          "diversityAt8": 6.68,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "long_range": {
+          "count": 70,
+          "recallAt8": 0,
+          "recallAllActive": 0.2857,
+          "mrr": 0.0263,
+          "diversityAt8": 7.57,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "cluster_crowding": {
+          "count": 60,
+          "recallAt8": 0.0083,
+          "recallAllActive": 0.325,
+          "mrr": 0.0404,
+          "diversityAt8": 1.02,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "state_update": {
+          "count": 60,
+          "recallAt8": 1,
+          "recallAllActive": 1,
+          "mrr": 0.9667,
+          "diversityAt8": 7.93,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "distorted_hearsay": {
+          "count": 50,
+          "recallAt8": 1,
+          "recallAllActive": 1,
+          "mrr": 1,
+          "diversityAt8": 7.38,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "multi_hop": {
+          "count": 50,
+          "recallAt8": 0.7,
+          "recallAllActive": 0.7,
+          "mrr": 0.79,
+          "diversityAt8": 7.58,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "leak_probe": {
+          "count": 80,
+          "recallAt8": null,
+          "recallAllActive": null,
+          "mrr": null,
+          "diversityAt8": 7.84,
+          "leaks": 0,
+          "staleHits": 0
+        },
+        "theory_of_mind": {
+          "count": 40,
+          "recallAt8": 1,
+          "recallAllActive": 1,
+          "mrr": 1,
+          "diversityAt8": 7.68,
+          "leaks": 0,
+          "staleHits": 0
+        }
+      }
+    }
+  }
+}

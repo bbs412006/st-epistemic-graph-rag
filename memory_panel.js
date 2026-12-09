@@ -562,6 +562,39 @@ function settingsTabHtml(state = {}) {
             遇拒答来源自动跳过继续（不隐藏跳过项）
           </label>
         </div>
+        <details class="egm-ta-raw-details" style="margin-top:8px;">
+          <summary>长篇精准召回（Recall v2）独立开关（默认全开，可逐项回退）</summary>
+          <div class="egm-settings-toggles" style="margin-top:6px;">
+            <label class="egm-checkbox-inline">
+              <input type="checkbox" data-config-field="recallV2.queryExpansion" ${s.recallV2?.queryExpansion !== false ? 'checked' : ''}>
+              ① 场景查询扩展（指代追问自动补全可见工作记忆与在场同伴）
+            </label>
+            <label class="egm-checkbox-inline">
+              <input type="checkbox" data-config-field="recallV2.mmr" ${s.recallV2?.mmr !== false ? 'checked' : ''}>
+              ② MMR 多样性去重（防止同一事件近义事实挤占全部名额）
+            </label>
+            <label class="egm-checkbox-inline">
+              <input type="checkbox" data-config-field="recallV2.strength" ${s.recallV2?.strength !== false ? 'checked' : ''}>
+              ③ 每角色记忆强度（反复提及/讲述的旧事衰减更慢）
+            </label>
+            <label class="egm-checkbox-inline">
+              <input type="checkbox" data-config-field="recallV2.salience" ${s.recallV2?.salience !== false ? 'checked' : ''}>
+              ④ 每角色派生重要度（亲历/秘密/涉及本人优先于琐碎目击）
+            </label>
+            <label class="egm-checkbox-inline">
+              <input type="checkbox" data-config-field="recallV2.episodes" ${s.recallV2?.episodes !== false ? 'checked' : ''}>
+              ⑤ 角色视角事件段分层召回（可见事实 &gt; 400 条自动启用）
+            </label>
+            <label class="egm-checkbox-inline">
+              <input type="checkbox" data-config-field="recallV2.episodeHeaders" ${s.recallV2?.episodeHeaders !== false ? 'checked' : ''}>
+              ⑤-标题 注入时按事件段展示紧凑分组标题
+            </label>
+            <label class="egm-checkbox-inline">
+              <input type="checkbox" data-config-field="recallV2.theoryOfMind" ${s.recallV2?.theoryOfMind !== false ? 'checked' : ''}>
+              ⑥ 二阶认知标注（仅对在场角色标注“你告诉过/对方告诉过/共同亲历”）
+            </label>
+          </div>
+        </details>
         <div class="egm-hint-text" style="margin-top:6px;font-size:12px;opacity:.78;">
           保留最近 16 楼可见，超窗后按 6 楼一档给已入库旧楼打上小幽灵，兼顾省 Token 与前缀缓存；不碰手动 /hide。
         </div>
@@ -953,6 +986,14 @@ async function saveSettingsFromPanel() {
     if (excludeTagsEl) patch.excludeTags = String(excludeTagsEl.value || '');
     const excludeRegexEl = panel.querySelector('[data-config-field="excludeRegex"]');
     if (excludeRegexEl) patch.excludeRegex = String(excludeRegexEl.value || '');
+    const rv2Keys = ['queryExpansion', 'mmr', 'strength', 'salience', 'episodes', 'episodeHeaders', 'theoryOfMind'];
+    const rv2Patch = {};
+    let hasRv2El = false;
+    for (const k of rv2Keys) {
+        const el = panel.querySelector(`[data-config-field="recallV2.${k}"]`);
+        if (el) { rv2Patch[k] = Boolean(el.checked); hasRv2El = true; }
+    }
+    if (hasRv2El) patch.recallV2 = rv2Patch;
 
     await actions.saveConfig(patch);
     setNotice('✓ 已自动保存', 'ok');
@@ -1663,6 +1704,7 @@ function renderOverviewTab(panel, state) {
                 <span><i class="egm-tk-dot is-mem"></i>哈罗记忆：<strong>${tb.haroMemoryTokens || 0}</strong></span>
                 <span><i class="egm-tk-dot is-rule"></i>建图规则：<strong>${tb.haroBuildRulesTokens || 0}</strong></span>
                 <span><i class="egm-tk-dot is-hist"></i>对话历史：<strong>${tb.historyTokens || 0}</strong></span>
+                ${(tb.episodeHeaderTokens || tb.tomAnnotationTokens) ? `<span>🧩 段标题/二阶标注：<strong>${tb.episodeHeaderTokens || 0}</strong> / <strong>${tb.tomAnnotationTokens || 0}</strong></span>` : ''}
                 <span class="egm-tk-saved">🛡️ 本轮遮蔽节省约：<strong>${tb.maskedSavedTokens || 0}</strong> tokens</span>
               </div>
             `;
@@ -1851,6 +1893,9 @@ export function refreshMemoryPanel() {
     syncField('includeRegex', s.includeRegex || '');
     syncField('excludeTags', s.excludeTags || '');
     syncField('excludeRegex', s.excludeRegex || '');
+    for (const k of ['queryExpansion', 'mmr', 'strength', 'salience', 'episodes', 'episodeHeaders', 'theoryOfMind']) {
+        syncField(`recallV2.${k}`, s.recallV2?.[k] !== false, true);
+    }
     const prefixInput = panel.querySelector('[data-api="summary"] [data-field="customSystemPrefix"]');
     if (prefixInput && document.activeElement !== prefixInput && !apiDirty.summary) {
         prefixInput.value = String(state.summaryApi?.customSystemPrefix || '');

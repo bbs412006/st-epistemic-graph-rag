@@ -45,6 +45,12 @@ export function stripEmbeddingsFromSerialized(serialized) {
             ? serialized.messagePresence.map(([msgId, arr]) => [msgId, Array.isArray(arr) ? [...arr] : []])
             : [],
         coveredFloors: Array.isArray(serialized.coveredFloors) ? serialized.coveredFloors.map(([k, v]) => [k, v]) : [],
+        ...(Array.isArray(serialized.recallLog) && serialized.recallLog.length ? {
+            recallLog: serialized.recallLog.map(([floor, npcArr]) => [
+                floor,
+                Array.isArray(npcArr) ? npcArr.map(([nid, ids]) => [nid, Array.isArray(ids) ? [...ids] : []]) : []
+            ])
+        } : {}),
         ...(serialized.timeAnchor && typeof serialized.timeAnchor === 'object' ? { timeAnchor: { ...serialized.timeAnchor } } : {}),
         swipeBranches: Array.isArray(serialized.swipeBranches)
             ? serialized.swipeBranches.map(([floor, branches]) => [
@@ -59,7 +65,10 @@ export function stripEmbeddingsFromSerialized(serialized) {
                                 facts: Array.isArray(snap.facts) ? snap.facts.map(([fid, f]) => [fid, stripFactEmbeddings(f)]) : [],
                                 edges: Array.isArray(snap.edges) ? snap.edges.map(([nid, fid, e]) => [nid, fid, stripEdgeEmbeddings(e)]) : [],
                                 presence: Array.isArray(snap.presence) ? [...snap.presence] : (snap.presence ?? null),
-                                ...(Array.isArray(snap.coveredPairs) ? { coveredPairs: snap.coveredPairs.map(pair => [...pair]) } : {})
+                                ...(Array.isArray(snap.coveredPairs) ? { coveredPairs: snap.coveredPairs.map(pair => [...pair]) } : {}),
+                                ...(Array.isArray(snap.recallLog) && snap.recallLog.length
+                                    ? { recallLog: snap.recallLog.map(([nid, ids]) => [nid, Array.isArray(ids) ? [...ids] : []]) }
+                                    : {})
                             }
                             : snap
                     ])
