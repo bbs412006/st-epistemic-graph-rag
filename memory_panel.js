@@ -606,10 +606,8 @@ function panelHtml(state = {}) {
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    // 第二轮#12: 聊天切换时自动清空旧聊天打开的矩阵详情面板
+    // 第二轮#12 + 第三轮#9: 构造新面板 HTML 时尚未挂载 DOM，仅重置已过期的内存会话 ID，避免访问未定义的 panel
     if (matrixDetailChatId && inspector.chatId !== matrixDetailChatId) {
-        const mxDetail = panel.querySelector('[data-state="matrixDetail"]');
-        if (mxDetail) { mxDetail.hidden = true; mxDetail.innerHTML = ''; }
         matrixDetailChatId = '';
     }
     const ta = inspector.transam || {};
@@ -1193,8 +1191,14 @@ async function handleClick(event) {
         if (action === 'auditMemory') {
             const report = actions.auditMemory();
             const panel = root();
-            const output = panel.querySelector('[data-state="auditReport"]');
+            const output = panel?.querySelector('[data-state="auditReport"]');
             if (output) { output.hidden = false; output.textContent = JSON.stringify(report, null, 2); }
+            const conflicts = Array.isArray(report?.conflicts) ? report.conflicts.length : 0;
+            const dupes = Array.isArray(report?.duplicates) ? report.duplicates.length : 0;
+            // 第三轮#11: 从总览页发起体检时自动切到设置页报告处并给出明确结果提示
+            if (activeTab !== 'settings') switchTab('settings');
+            setNotice(`✓ 体检完成：冲突 ${conflicts} 项 · 重复 ${dupes} 项`, (conflicts || dupes) ? 'warn' : 'ok');
+            try { output?.scrollIntoView?.({ block: 'nearest' }); } catch { /* ignore */ }
             return;
         }
         if (action === 'gotoBackfill') {
@@ -1733,7 +1737,7 @@ export function refreshMemoryPanel() {
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    // 第二轮#12: 聊天切换时自动清空旧聊天打开的矩阵详情面板
+    // 第二轮#12: 面板已打开时若发生聊天切换，自动隐藏并清空旧聊天的矩阵详情 DOM
     if (matrixDetailChatId && inspector.chatId !== matrixDetailChatId) {
         const mxDetail = panel.querySelector('[data-state="matrixDetail"]');
         if (mxDetail) { mxDetail.hidden = true; mxDetail.innerHTML = ''; }
@@ -1952,6 +1956,7 @@ export function openMemoryCenter(initialTab = 'memories') {
     apiDirty = { summary: false, vector: false };
     pendingMetaSave = null;
     selectedNpcId = '';
+    matrixDetailChatId = '';
     resetClearConfirm();
     popup = new Popup(panelHtml(actions.getState()), POPUP_TYPE.DISPLAY, '', {
         large: true,
@@ -1961,6 +1966,7 @@ export function openMemoryCenter(initialTab = 'memories') {
             actions?.onPanelStateChange?.(true);
         },
         onClose: () => {
+            matrixDetailChatId = '';
             resetClearConfirm();
             popup = null;
             actions?.onPanelStateChange?.(false);

@@ -465,18 +465,55 @@ export class LongTermEpistemicGraph {
     excludeNpcRecord(record) {
         if (!record || typeof record.id !== 'string' || !record.id.trim()) return false;
         const id = record.id.trim();
-        const clean = {id, name: typeof record.name === 'string' && record.name.trim() ? record.name.trim() : id,
-            aliases: Array.isArray(record.aliases) ? [...new Set(record.aliases.filter(v=>typeof v==='string'&&v.trim()).map(v=>v.trim()))] : []};
-        this.excludedNpcs.set(id,clean);
-        // Keep objective facts, historical presence and other people's testimony intact.
-        // Only the excluded character's personal knowledge is deleted.
-        const blocked = name => Boolean(this.findExcludedNpc(name));
-        for (const [npcId, npc] of this.npcs) {
-            if (blocked(npcId) || blocked(npc.name)) { this.npcs.delete(npcId); this.knowledgeEdges.delete(npcId); }
+        const idLower = id.toLowerCase();
+        // 第三轮#8: 收集其他已登记角色的主 ID、展示名与活跃别名，防止删除角色 A 时因其重叠别名误删或封锁角色 B
+        const otherProtectedKeys = new Set();
+        for (const [otherId, otherNpc] of this.npcs) {
+            if (otherId === id || otherId.trim().toLowerCase() === idLower) continue;
+            otherProtectedKeys.add(otherId.trim().toLowerCase());
+            if (typeof otherNpc?.name === 'string' && otherNpc.name.trim()) {
+                otherProtectedKeys.add(otherNpc.name.trim().toLowerCase());
+            }
+            if (Array.isArray(otherNpc?.aliases)) {
+                for (const alias of otherNpc.aliases) {
+                    if (typeof alias === 'string' && alias.trim()) {
+                        otherProtectedKeys.add(alias.trim().toLowerCase());
+                    }
+                }
+            }
         }
-        for (const npcId of this.knowledgeEdges.keys()) if (blocked(npcId)) this.knowledgeEdges.delete(npcId);
-        for (const branches of this.swipeBranches.values()) for (const snap of branches.values()) {
-            snap.edges = snap.edges.filter(([npcId]) => !blocked(npcId));
+        const rawName = typeof record.name === 'string' && record.name.trim() ? record.name.trim() : id;
+        const cleanName = otherProtectedKeys.has(rawName.toLowerCase()) ? id : rawName;
+        const cleanAliases = Array.isArray(record.aliases)
+            ? [...new Set(record.aliases.filter(v => typeof v === 'string' && v.trim()).map(v => v.trim()))]
+                .filter(a => !otherProtectedKeys.has(a.toLowerCase()))
+            : [];
+        const clean = { id, name: cleanName, aliases: cleanAliases };
+        this.excludedNpcs.set(id, clean);
+        // Keep objective facts, historical presence and other people's testimony intact.
+        // Scope purge strictly to the selected character record.
+        const targetKeys = new Set([idLower, cleanName.toLowerCase(), ...cleanAliases.map(a => a.toLowerCase())]);
+        const isSelectedNpc = (npcId, npcObj = null) => {
+            const key = typeof npcId === 'string' ? npcId.trim().toLowerCase() : '';
+            if (!key) return false;
+            if (key === idLower) return true;
+            if (otherProtectedKeys.has(key)) return false;
+            if (npcObj?.name && otherProtectedKeys.has(String(npcObj.name).trim().toLowerCase())) return false;
+            return targetKeys.has(key);
+        };
+        for (const [npcId, npc] of [...this.npcs.entries()]) {
+            if (isSelectedNpc(npcId, npc)) {
+                this.npcs.delete(npcId);
+                this.knowledgeEdges.delete(npcId);
+            }
+        }
+        for (const npcId of [...this.knowledgeEdges.keys()]) {
+            if (isSelectedNpc(npcId, null)) this.knowledgeEdges.delete(npcId);
+        }
+        for (const branches of this.swipeBranches.values()) {
+            for (const snap of branches.values()) {
+                snap.edges = snap.edges.filter(([npcId]) => !isSelectedNpc(npcId, null));
+            }
         }
         return true;
     }
@@ -1815,7 +1852,77 @@ export class LongTermEpistemicGraph {
         };
         this.messagePresence = shiftMapKeys(this.messagePresence);
         this.coveredFloors = shiftMapKeys(this.coveredFloors);
-        this.swipeBranches = shiftMapKeys(this.swipeBranches);
+        // 第三轮#2: 删楼后不仅平移 swipeBranches 键，还必须同步重算快照内部的 event/fact/edge/coveredPairs 楼层坐标
+        const shiftIdx = (idx) => (typeof idx === 'number' && idx > deletedIndex ? idx - 1 : idx);
+        const rebaseSwipeSnap = (snap) => {
+            if (!snap || typeof snap !== 'object') return snap;
+            const nextEvents = (Array.isArray(snap.events) ? snap.events : []).map(([evId, ev]) => {
+                const nextEv = { ...ev };
+                if (typeof nextEv.messageId === 'number') nextEv.messageId = shiftIdx(nextEv.messageId);
+                if (Array.isArray(nextEv.coveredPairFloors)) {
+                    nextEv.coveredPairFloors = nextEv.coveredPairFloors
+                        .filter(idx => idx !== deletedIndex)
+                        .map(shiftIdx);
+                }
+                if (Array.isArray(nextEv.backfill?.refs)) {
+                    nextEv.backfill = {
+                        ...nextEv.backfill,
+                        refs: nextEv.backfill.refs
+                            .filter(([idx]) => idx !== deletedIndex)
+                            .map(([idx, stamp]) => [shiftIdx(idx), stamp])
+                    };
+                }
+                if (Array.isArray(nextEv.npcRepair?.refs)) {
+                    const nextRefs = nextEv.npcRepair.refs
+                        .filter(([idx]) => idx !== deletedIndex)
+                        .map(([idx, stamp]) => [shiftIdx(idx), stamp]);
+                    const fls = nextRefs.map(([idx]) => idx);
+                    nextEv.npcRepair = {
+                        ...nextEv.npcRepair,
+                        refs: nextRefs,
+                        ...(fls.length ? { floorRange: [Math.min(...fls), Math.max(...fls)] } : {})
+                    };
+                }
+                return [evId, nextEv];
+            });
+            const nextFacts = (Array.isArray(snap.facts) ? snap.facts : []).map(([fId, fact]) => [
+                fId,
+                {
+                    ...fact,
+                    ...(typeof fact?.messageId === 'number' ? { messageId: shiftIdx(fact.messageId) } : {})
+                }
+            ]);
+            const nextEdges = (Array.isArray(snap.edges) ? snap.edges : []).map(([npcId, fId, edge]) => [
+                npcId,
+                fId,
+                {
+                    ...edge,
+                    ...(typeof edge?.learnedAtMsg === 'number' ? { learnedAtMsg: shiftIdx(edge.learnedAtMsg) } : {})
+                }
+            ]);
+            const nextCoveredPairs = Array.isArray(snap.coveredPairs)
+                ? snap.coveredPairs
+                    .filter(([pIdx]) => pIdx !== deletedIndex)
+                    .map(([pIdx, pStamp]) => [shiftIdx(pIdx), pStamp])
+                : undefined;
+            return {
+                ...snap,
+                events: nextEvents,
+                facts: nextFacts,
+                edges: nextEdges,
+                ...(nextCoveredPairs ? { coveredPairs: nextCoveredPairs } : {})
+            };
+        };
+        const nextSwipes = new Map();
+        for (const [k, branchMap] of this.swipeBranches) {
+            if (k === deletedIndex) continue;
+            const rebasedBranches = new Map();
+            for (const [swipeKey, snap] of branchMap) {
+                rebasedBranches.set(swipeKey, rebaseSwipeSnap(snap));
+            }
+            nextSwipes.set(k > deletedIndex ? k - 1 : k, rebasedBranches);
+        }
+        this.swipeBranches = nextSwipes;
         this.rebuildDerivedIndexes();
         if (this.timeAnchor && Number.isInteger(this.timeAnchor.baseFloor) && this.timeAnchor.baseFloor > deletedIndex) {
             this.timeAnchor.baseFloor -= 1;

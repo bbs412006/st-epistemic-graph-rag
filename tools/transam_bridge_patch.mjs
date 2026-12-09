@@ -457,11 +457,11 @@ export function patchTransAmPreset(rawPreset) {
         );
         c = rD6d.text; consoleChanged ||= rD6d.changed;
 
-        // D4 + D6c: 在 MESSAGE_DELETED / MESSAGE_SWIPED / MESSAGE_EDITED 监听时立即恢复孤儿归档楼层、派发 transam:summary-invalidated、回滚失效待决事项
+        // D4 + D6c + 第三轮#6: 删改切分支监听立即协调，并在切回源聊天（CHAT_CHANGED）时排空该聊天的待办协调
         const rD4 = replaceOnce(
             c,
             `  ...['MESSAGE_RECEIVED', 'MESSAGE_SENT', 'MESSAGE_DELETED', 'MESSAGE_UPDATED', 'WORLDINFO_UPDATED'].map(key => [ctx.eventTypes[key], () => { void refreshSummaryProgress(); }]),`,
-            `  /* ${PATCH_TAG} D4-D6-listeners */\n  ...['MESSAGE_RECEIVED', 'MESSAGE_SENT', 'MESSAGE_UPDATED', 'WORLDINFO_UPDATED'].map(key => [ctx.eventTypes[key], () => { void refreshSummaryProgress(); }]),\n  [ctx.eventTypes.MESSAGE_DELETED, () => { void refreshSummaryProgress(); void reconcileOnMessageMutation('deleted'); }],\n  [ctx.eventTypes.MESSAGE_SWIPED, () => { void reconcileOnMessageMutation('swiped'); }],\n  [ctx.eventTypes.MESSAGE_EDITED, () => { void reconcileOnMessageMutation('edited'); }],`,
+            `  /* ${PATCH_TAG} D4-D6-listeners */\n  ...['MESSAGE_RECEIVED', 'MESSAGE_SENT', 'MESSAGE_UPDATED', 'WORLDINFO_UPDATED'].map(key => [ctx.eventTypes[key], () => { void refreshSummaryProgress(); }]),\n  [ctx.eventTypes.MESSAGE_DELETED, () => { void refreshSummaryProgress(); void reconcileOnMessageMutation('deleted'); }],\n  [ctx.eventTypes.MESSAGE_SWIPED, () => { void reconcileOnMessageMutation('swiped'); }],\n  [ctx.eventTypes.MESSAGE_EDITED, () => { void reconcileOnMessageMutation('edited'); }],\n  ...(ctx.eventTypes.CHAT_CHANGED ? [[ctx.eventTypes.CHAT_CHANGED, () => { try { drainTaReconcileIfReady(); } catch {} }]] : []),`,
             `${PATCH_TAG} D4-D6-listeners`,
             'D4/D6:console-delete-listeners'
         );
@@ -505,7 +505,7 @@ const taBridgeInstanceId = 'ta_' + Date.now().toString(36) + '_' + Math.random()
 const taNotifiedInvalidatedBatches = new Set();
 let taBridgeLastBusy = false;
 let taReconcileInFlight = false;
-let taReconcilePendingReason = '';
+const taReconcilePendingByChat = new Map();
 let taBridgeEvtSeq = 0;
 function emitTaBridgeEvent(name, detail) {
   const payload = {
@@ -517,15 +517,23 @@ function emitTaBridgeEvent(name, detail) {
   if (bucket) { for (const fn of [...bucket]) { try { fn(payload); } catch {} } }
   try { host.dispatchEvent(new host.CustomEvent(name, { detail: payload })); } catch {}
 }
-function queueTaReconcile(reason) {
-  taReconcilePendingReason = (taReconcilePendingReason === 'deleted' || reason === 'deleted')
-    ? 'deleted'
-    : (taReconcilePendingReason || reason || 'edited');
+// 第三轮#6: 按源聊天 ID 分队列，切换聊天后不跨聊执行，待切回源聊天时再排空补跑
+function queueTaReconcile(chatId, reason) {
+  const cid = chatId || bigSummaryContext()?.getCurrentChatId?.() || '';
+  if (!cid) return;
+  const prev = taReconcilePendingByChat.get(cid) || '';
+  const next = (prev === 'deleted' || reason === 'deleted') ? 'deleted' : (prev || reason || 'edited');
+  taReconcilePendingByChat.set(cid, next);
+  if (taReconcilePendingByChat.size > 20) {
+    taReconcilePendingByChat.delete(taReconcilePendingByChat.keys().next().value);
+  }
 }
 function drainTaReconcileIfReady() {
-  if (quickDisposed || bigSummaryBusy || pendingWriteBusy || taReconcileInFlight || !taReconcilePendingReason) return;
-  const nextReason = taReconcilePendingReason;
-  taReconcilePendingReason = '';
+  if (quickDisposed || bigSummaryBusy || pendingWriteBusy || taReconcileInFlight || !taReconcilePendingByChat.size) return;
+  const curChatId = bigSummaryContext()?.getCurrentChatId?.() || '';
+  if (!curChatId || !taReconcilePendingByChat.has(curChatId)) return;
+  const nextReason = taReconcilePendingByChat.get(curChatId);
+  taReconcilePendingByChat.delete(curChatId);
   void reconcileOnMessageMutation(nextReason);
 }
 function readTaTierColor(tier) {
@@ -587,15 +595,15 @@ function syncTaBridgeState({ emitBusy = false } = {}) {
 
 async function reconcileOnMessageMutation(reason) {
   if (quickDisposed) return;
-  // 第二轮#5: 并发变更到达时排队等待，保留是否发生过删楼，避免直接丢弃
-  if (bigSummaryBusy || pendingWriteBusy || taReconcileInFlight) {
-    queueTaReconcile(reason);
-    return;
-  }
   const current = bigSummaryContext();
   const chat = current?.chat;
   const chatId = current?.getCurrentChatId?.();
   if (!chatId || !Array.isArray(chat)) return;
+  // 第二轮#5 + 第三轮#6: 并发变更按源 chatId 排队等待，保留 deleted 优先级且绝不跨聊天执行
+  if (bigSummaryBusy || pendingWriteBusy || taReconcileInFlight) {
+    queueTaReconcile(chatId, reason);
+    return;
+  }
   const { bookName, lostRecorded } = resolveActiveSummaryBookName(current);
   if (!bookName || !isOwnedSummaryBook(current, bookName)) return;
   const _thGetWbRec = resolveThFn('getWorldbook');
@@ -790,7 +798,11 @@ function refreshHaroBridgeCard() {
   }
   if (toggleBtn) toggleBtn.textContent = snap.modules.haroMemory ? '关闭固定建图规则' : '启用固定建图规则';
   if (openBtn) openBtn.disabled = !online;
-  if (syncBtn) syncBtn.disabled = !online || Boolean(bigSummaryBusy) || Boolean(haro?.busy);
+  if (syncBtn) {
+    const hasBook = Boolean(snap.modules.bigSummary);
+    syncBtn.disabled = !online || !hasBook || Boolean(bigSummaryBusy) || Boolean(haro?.busy);
+    syncBtn.title = !hasBook ? '当前聊天尚未绑定三红总结书' : '将三红大总结增量同步至哈罗记忆库';
+  }
 }
 
 haroCard.querySelector('[data-ta-haro-toggle-rule]').onclick = () => {
@@ -800,8 +812,26 @@ haroCard.querySelector('[data-ta-haro-toggle-rule]').onclick = () => {
 haroCard.querySelector('[data-ta-haro-open]').onclick = () => {
   try { host.__haroMemory__?.openCenter?.('overview'); } catch {}
 };
-haroCard.querySelector('[data-ta-haro-sync]').onclick = () => {
-  try { host.__haroMemory__?.syncTransam?.(); } catch {}
+// 第三轮#12: 正确 await 异步 syncTransam 并向控制台展示成功/失败反馈，避免未捕获 Promise 拒绝
+haroCard.querySelector('[data-ta-haro-sync]').onclick = async () => {
+  const btn = haroCard.querySelector('[data-ta-haro-sync]');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await host.__haroMemory__?.syncTransam?.();
+    if (typeof summaryStatus !== 'undefined' && summaryStatus) {
+      summaryStatus.textContent = res?.syncOutcome === 'synced'
+        ? '✓ 已增量同步三红大总结至哈罗记忆库。'
+        : (res?.syncOutcome === 'busy'
+            ? '三红大总结正在运行，本次未同步。'
+            : (res?.syncOutcome === 'aborted' ? '三红大总结同步已停止。' : '三红同步检查已完成。'));
+    }
+  } catch (err) {
+    const msg = '同步至哈罗失败：' + (err?.message || String(err || '未知错误'));
+    if (typeof summaryStatus !== 'undefined' && summaryStatus) summaryStatus.textContent = msg;
+    try { if (typeof showBanner === 'function') showBanner('<strong>⚠️ ' + msg + '</strong>'); } catch {}
+  } finally {
+    try { refreshHaroBridgeCard(); } catch {}
+  }
 };
 const miniHaroBtnEl = fabPod.querySelector('[data-ta-mini-haro]');
 if (miniHaroBtnEl) {
@@ -848,7 +878,7 @@ try {
         const rDispose = replaceOnce(
             c,
             `safe(()=>{if(host[slot]?.dispose===dispose)delete host[slot];});};`,
-            `safe(()=>{host.removeEventListener('haro:status',onHaroStatusEvent);host.removeEventListener('transam:history-fold-change',onTaHistoryFoldChange);});safe(()=>{taBridgeListeners.clear();taNotifiedInvalidatedBatches.clear();taReconcilePendingReason='';for(const w of collectSameOriginWindows()){try{if(w.__taBridge__?.v===1)delete w.__taBridge__;}catch{}}});safe(()=>{if(host[slot]?.dispose===dispose)delete host[slot];});};`,
+            `safe(()=>{host.removeEventListener('haro:status',onHaroStatusEvent);host.removeEventListener('transam:history-fold-change',onTaHistoryFoldChange);});safe(()=>{taBridgeListeners.clear();taNotifiedInvalidatedBatches.clear();taReconcilePendingByChat.clear();for(const w of collectSameOriginWindows()){try{if(w.__taBridge__?.v===1)delete w.__taBridge__;}catch{}}});safe(()=>{if(host[slot]?.dispose===dispose)delete host[slot];});};`,
             `removeEventListener('haro:status',onHaroStatusEvent)`,
             'P8:console-dispose'
         );

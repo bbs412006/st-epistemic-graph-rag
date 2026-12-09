@@ -1372,7 +1372,8 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
     if (name && typeof ctx.loadWorldInfo === 'function') {
         const chatId = ctx.chatId;
         book = await ctx.loadWorldInfo(name);
-        if (!book || (ctx.getCurrentChatId?.() || ctx.chatId) !== chatId || summaryBook(ctx) !== name) {
+        // 第三轮#5: 仅在聊天已切换或总结书绑定变化时中止；若世界书不可读（book 为 null），继续按无回执状态执行 strict/annotated 策略
+        if ((ctx.getCurrentChatId?.() || ctx.chatId) !== chatId || summaryBook(ctx) !== name) {
             if (toRemove.size) data.messages = data.messages.filter(m => !toRemove.has(m));
             return;
         }

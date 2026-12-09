@@ -143,16 +143,14 @@ function generateGraphUid() {
 
 function floorIdentity(m) {
     if (!m) return '';
+    // 第三轮#1 (P1): 仅用不可变的内容印记与创建时间戳标识楼层，绝不掺入三红后续动态写入的 ta_big_summary_v1.{batch,floor}
     const base = floorStamp(m);
-    const meta = m.extra?.ta_big_summary_v1;
     const stable = [
         m.send_date ?? '',
         m.gen_started ?? '',
-        m.gen_finished ?? '',
-        meta?.batch ?? '',
-        Number.isInteger(meta?.floor) ? meta.floor : ''
+        m.gen_finished ?? ''
     ].join('|');
-    return stable === '||||' ? base : `${base}#${stable}`;
+    return stable === '||' ? base : `${base}#${stable}`;
 }
 
 function initFloorSwipeMap(chat) {
@@ -851,8 +849,20 @@ async function filterOutgoingArchive(data) {
     if (!s.enabled) return;
 
     // F1 兜底：对所有出站请求（含 quiet/大总结）剥离历史助手消息中残留的建图块，避免污染外部总结或其它插件
+    // 第三轮#3: 续写（continue）时保留最后一条正在被续写的助手回复中的建图块，避免三红格式护栏误判其开闭状态
+    let activeContinueAssistantIdx = -1;
+    if (data.type === 'continue') {
+        for (let i = data.messages.length - 1; i >= 0; i--) {
+            if (data.messages[i]?.role === 'assistant') {
+                activeContinueAssistantIdx = i;
+                break;
+            }
+        }
+    }
     const graphTagStripRe = /\s*(?:<ta_graph_delta\b[^>]*>[\s\S]*?(?:<\/ta_graph_delta\s*>|$)|<graph_op\b[^>]*>[\s\S]*?(?:<\/graph_op\s*>|$))/gi;
-    for (const msg of data.messages) {
+    for (let i = 0; i < data.messages.length; i++) {
+        if (i === activeContinueAssistantIdx) continue;
+        const msg = data.messages[i];
         if (!msg || msg.role !== 'assistant' || typeof msg.content !== 'string') continue;
         if (!msg.content.includes('<ta_graph_delta') && !msg.content.includes('<graph_op')) continue;
         msg.content = msg.content.replace(graphTagStripRe, '').trimEnd();
@@ -900,9 +910,14 @@ async function filterOutgoingArchive(data) {
             const hasTaBlock = /<(?:ta|tw)_(?:record|npc_inner|inner)\b/i.test(msg.content);
             if (!hasTaBlock) continue;
 
+            const extractRecordBody = (txt) => {
+                if (typeof txt !== 'string') return '';
+                const m = txt.match(/<(?:ta|tw)_record\b[^>]*>([\s\S]*?)<\/(?:ta|tw)_record\s*>/i);
+                return m ? m[1].replace(/^\s*【历史摘要】\s*/, '').trim() : '';
+            };
             let floor = Number.isInteger(msg.__taFloor) ? msg.__taFloor : null;
             if (floor === null && rawChat.length) {
-                // 第二轮#8: 优先收集唯一精确匹配，避免更早的前缀相同楼层抢占真实楼层
+                // 第二轮#8 + 第三轮#4: 依次尝试唯一精确匹配 -> 唯一 <ta_record> 正文反查（适配未打补丁的纯提示词压缩）-> 唯一 120 字前缀匹配
                 const exactMatches = [];
                 for (let rIdx = 0; rIdx < rawChat.length; rIdx++) {
                     const r = rawChat[rIdx];
@@ -914,16 +929,29 @@ async function filterOutgoingArchive(data) {
                 if (exactMatches.length === 1) {
                     floor = exactMatches[0];
                 } else if (exactMatches.length === 0) {
-                    const needle = msg.content.slice(0, 120);
-                    if (needle.length >= 24) {
-                        const prefixMatches = [];
+                    const recBody = extractRecordBody(msg.content);
+                    if (recBody.length >= 12) {
+                        const recMatches = [];
                         for (let rIdx = 0; rIdx < rawChat.length; rIdx++) {
                             const r = rawChat[rIdx];
-                            if (r && !r.is_user && typeof r.mes === 'string' && r.mes.includes(needle)) {
-                                prefixMatches.push(rIdx);
-                            }
+                            if (!r || r.is_user) continue;
+                            const origRec = extractRecordBody(r.extra?.transam_history_window?.original || r.mes);
+                            if (origRec && origRec === recBody) recMatches.push(rIdx);
                         }
-                        if (prefixMatches.length === 1) floor = prefixMatches[0];
+                        if (recMatches.length === 1) floor = recMatches[0];
+                    }
+                    if (floor === null) {
+                        const needle = msg.content.slice(0, 120);
+                        if (needle.length >= 24) {
+                            const prefixMatches = [];
+                            for (let rIdx = 0; rIdx < rawChat.length; rIdx++) {
+                                const r = rawChat[rIdx];
+                                if (r && !r.is_user && typeof r.mes === 'string' && r.mes.includes(needle)) {
+                                    prefixMatches.push(rIdx);
+                                }
+                            }
+                            if (prefixMatches.length === 1) floor = prefixMatches[0];
+                        }
                     }
                 }
             }
@@ -946,6 +974,19 @@ async function filterOutgoingArchive(data) {
                         });
                     }
                 }
+            } else if (isolationMode === 'strict' && i !== activeContinueAssistantIdx) {
+                // 第三轮#4: 严格隔离模式下，无法核实来源楼层的未验证 <ta_record> / 内心块绝不可原样透传
+                const npcObj = graph.npcs.get(resolvedNpc);
+                const npcNames = npcObj ? [npcObj.id, npcObj.name, ...(npcObj.aliases || [])].filter(Boolean) : [resolvedNpc].filter(Boolean);
+                msg.content = sanitizeTransAmBlocksForNpc(msg.content, {
+                    npcId: resolvedNpc,
+                    npcNames,
+                    visibleLines: [],
+                    isAbsent: false,
+                    isRestricted: true,
+                    isSoloOwnFloor: false,
+                    floor: null
+                });
             }
         }
     }
@@ -1187,8 +1228,15 @@ async function startBackfill(mode = 'gap') {
                 for (const id of replace) staged.events.delete(id);
                 for (const item of decoded) {
                     item.event.backfill.usable = item.facts.length > 0;
-                    item.event.backfill.archiveComplete = item.facts.length>0 && item.skippedCount===0;
-                    await staged.ingestEvent(item);
+                    const refused = await staged.ingestEvent(item);
+                    const refusedCount = Array.isArray(refused) ? refused.length : 0;
+                    // 第三轮#10: 将 ingestEvent 拒绝的授权也计入归档不完整转换，防止兼容模式漏掉被拒知识却移除原归档
+                    const storedEvent = staged.events.get(item.event.id);
+                    if (storedEvent?.backfill) {
+                        storedEvent.backfill.usable = item.facts.length > 0;
+                        storedEvent.backfill.refusedGrantCount = refusedCount;
+                        storedEvent.backfill.archiveComplete = item.facts.length > 0 && item.skippedCount === 0 && refusedCount === 0;
+                    }
                 }
                 if (embedder.enabled && typeof staged.ensureDistortedEmbeddings === 'function') {
                     await staged.ensureDistortedEmbeddings();
@@ -2252,6 +2300,9 @@ const wandActions = {
                         config.vault = previous.vault;
                     } else { throw Error('首次加密保存需要填写 API Key 和保险库密码'); }
                     delete config.rememberSession;
+                } else if (draft.apiKey !== null && !(typeof draft.apiKey === 'string' && draft.apiKey.trim()) && sameVaultBinding(previous, config) && validVault(previous?.vault)) {
+                    // 第三轮#7: 仅修改模型等无关字段且未显式清除或替换密钥时，保留未变绑定的旧版加密保险库
+                    config.vault = previous.vault;
                 }
             }
             Object.assign(settings, updates);
