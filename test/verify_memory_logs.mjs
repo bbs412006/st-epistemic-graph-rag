@@ -576,6 +576,11 @@ let capturedWandActions = null;
 
     const initialCards = logsPanel.querySelectorAll('[data-log-card]');
     assert.ok(initialCards.length >= 6, 'logs tab should render both op cards and recall cards');
+    assert.ok(logsPanel.querySelector('.egm-filter-bar .egm-filter-pills .egm-pill-btn[data-action="setLogFilter"]'), 'logs filter buttons must reuse project .egm-pill-btn styling');
+    assert.equal(logsPanel.querySelector('.egm-filter-pill'), null, 'must not use unstyled .egm-filter-pill class');
+    assert.ok(logsPanel.querySelector('.egm-pill-btn.egm-verdict-btn[data-action="rateLogVerdict"]'), 'verdict buttons must reuse .egm-pill-btn styling');
+    assert.ok(logsPanel.querySelector('.egm-pill-btn.egm-mark-btn[data-action="markLogItem"]'), 'fact mark buttons must reuse .egm-pill-btn styling');
+    assert.ok(logsPanel.querySelector('.menu_button.egm-btn-sm[data-action="saveLogNote"]'), 'save note button must use .menu_button.egm-btn-sm');
 
     // Click filter: only recalls
     const recallFilterBtn = logsPanel.querySelector('[data-action="setLogFilter"][data-log-filter="recall"]');

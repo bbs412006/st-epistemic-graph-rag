@@ -652,15 +652,15 @@ function logsTabHtml() {
           </div>
         </div>
         <div class="egm-ta-pills egm-logs-summary" data-state="logsSummary"></div>
-        <div class="egm-logs-controls">
-          <div class="egm-filter-group" role="group" aria-label="日志筛选">
-            <button class="egm-filter-pill is-active" type="button" data-action="setLogFilter" data-log-filter="all">全部</button>
-            <button class="egm-filter-pill" type="button" data-action="setLogFilter" data-log-filter="recall">仅召回</button>
-            <button class="egm-filter-pill" type="button" data-action="setLogFilter" data-log-filter="op">仅操作</button>
-            <button class="egm-filter-pill" type="button" data-action="setLogFilter" data-log-filter="rated">已评分</button>
-            <button class="egm-filter-pill" type="button" data-action="setLogFilter" data-log-filter="low">低分待改进</button>
+        <div class="egm-filter-bar egm-logs-controls">
+          <input class="text_pole egm-search-input egm-logs-search" type="search" data-logs="search" placeholder="搜索角色、查询词、事实或评分备注…" value="">
+          <div class="egm-filter-pills" role="group" aria-label="日志筛选">
+            <button class="egm-pill-btn is-active" type="button" data-action="setLogFilter" data-log-filter="all">全部</button>
+            <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="recall">仅召回</button>
+            <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="op">仅操作</button>
+            <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="rated">已评分</button>
+            <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="low">低分待改进</button>
           </div>
-          <input class="text_pole egm-logs-search" type="search" data-logs="search" placeholder="搜索角色、查询词、事实或评分备注…" value="">
         </div>
       </section>
       <div class="egm-logs-list" data-state="logsList">
@@ -2112,7 +2112,7 @@ function renderLogsTab() {
             { id: 'good', label: '👍 准确', cls: 'is-good' },
             { id: 'ok', label: '😐 一般', cls: 'is-ok-v' },
             { id: 'bad', label: '👎 偏题/漏记', cls: 'is-bad' }
-        ].map(v => `<button type="button" class="egm-verdict-btn ${v.cls} ${verdict === v.id ? 'is-active' : ''}" data-action="rateLogVerdict" data-log-id="${escapeHtml(entry.id)}" data-verdict="${v.id}" data-current-verdict="${escapeHtml(verdict)}">${v.label}</button>`).join('');
+        ].map(v => `<button type="button" class="egm-pill-btn egm-verdict-btn ${v.cls} ${verdict === v.id ? 'is-active' : ''}" data-action="rateLogVerdict" data-log-id="${escapeHtml(entry.id)}" data-verdict="${v.id}" data-current-verdict="${escapeHtml(verdict)}">${v.label}</button>`).join('');
 
         const ratingBadgeHtml = score > 0
             ? `<span class="egm-ta-pill ${score >= 4 ? 'is-ok' : (score <= 2 ? 'is-warn' : 'is-info')}">★ ${score}/5</span>`
@@ -2142,7 +2142,7 @@ function renderLogsTab() {
                     { m: 'hit', lbl: '✓ 命中', cls: 'is-hit' },
                     { m: 'noise', lbl: '○ 冗余', cls: 'is-noise' },
                     { m: 'leak', lbl: '✕ 泄密', cls: 'is-leak' }
-                ].map(mb => `<button type="button" class="egm-mark-btn ${mb.cls} ${currentMark === mb.m ? 'is-active' : ''}" data-action="markLogItem" data-log-id="${escapeHtml(entry.id)}" data-mark-key="${escapeHtml(markKey)}" data-mark="${mb.m}" data-current-mark="${escapeHtml(currentMark)}">${mb.lbl}</button>`).join('');
+                ].map(mb => `<button type="button" class="egm-pill-btn egm-mark-btn ${mb.cls} ${currentMark === mb.m ? 'is-active' : ''}" data-action="markLogItem" data-log-id="${escapeHtml(entry.id)}" data-mark-key="${escapeHtml(markKey)}" data-mark="${mb.m}" data-current-mark="${escapeHtml(currentMark)}">${mb.lbl}</button>`).join('');
 
                 return `<div class="egm-log-fact ${it.emitted ? 'is-emitted' : 'is-dropped'} ${currentMark ? `is-marked-${currentMark}` : ''}">
                   <div class="egm-log-fact-top">

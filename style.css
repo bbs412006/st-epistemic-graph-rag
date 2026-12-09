@@ -505,21 +505,31 @@
 }
 
 .egm-pill-btn {
+    appearance: none;
+    -webkit-appearance: none;
+    box-shadow: none;
     padding: 5px 10px;
     border-radius: 8px;
     border: 1px solid var(--egm-border);
     background: var(--egm-card);
     color: inherit;
     font-size: 12px;
+    line-height: 1.3;
     cursor: pointer;
-    opacity: 0.78;
+    opacity: 0.8;
+    transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.egm-pill-btn:hover {
+    opacity: 1;
+    background: rgba(255, 255, 255, 0.08);
 }
 
 .egm-pill-btn.is-active {
     opacity: 1;
     font-weight: 600;
-    border-color: rgba(124, 156, 255, 0.5);
-    background: rgba(124, 156, 255, 0.16);
+    border-color: color-mix(in srgb, var(--egm-accent) 55%, transparent);
+    background: color-mix(in srgb, var(--egm-accent) 18%, transparent);
 }
 
 .egm-memory-list {
@@ -1543,11 +1553,7 @@
     margin-bottom: 0;
 }
 .egm-logs-controls {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
     gap: 8px;
-    flex-wrap: wrap;
 }
 .egm-logs-search {
     flex: 1 1 200px;
@@ -1658,68 +1664,63 @@
     display: inline-flex;
     align-items: center;
     gap: 2px;
+    padding: 2px 6px;
+    border-radius: 8px;
+    border: 1px solid var(--egm-border);
+    background: var(--egm-card);
 }
 .egm-star-btn {
+    appearance: none;
+    -webkit-appearance: none;
+    box-shadow: none;
     border: 0;
+    border-radius: 5px;
     background: transparent;
     color: inherit;
     opacity: 0.45;
-    font-size: 17px;
+    font-size: 15px;
     line-height: 1;
-    padding: 2px 3px;
+    padding: 3px 4px;
     cursor: pointer;
-    transition: transform 0.12s ease, opacity 0.12s ease, color 0.12s ease;
+    transition: transform 0.12s ease, opacity 0.12s ease, color 0.12s ease, background-color 0.12s ease;
 }
 .egm-star-btn:hover {
-    transform: scale(1.15);
-    opacity: 0.95;
+    transform: scale(1.12);
+    opacity: 1;
+    background: rgba(255, 255, 255, 0.08);
 }
 .egm-star-btn.is-lit {
-    color: #fbbf24;
+    color: var(--egm-warn);
     opacity: 1;
 }
 .egm-verdicts {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
     flex-wrap: wrap;
 }
 .egm-verdict-btn {
-    border: 1px solid var(--egm-border);
-    background: rgba(255, 255, 255, 0.04);
-    color: inherit;
-    border-radius: 999px;
-    padding: 2px 9px;
-    font-size: 11.5px;
-    cursor: pointer;
-    opacity: 0.82;
-    transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
-}
-.egm-verdict-btn:hover {
-    opacity: 1;
-    background: rgba(255, 255, 255, 0.09);
+    padding: 4px 9px;
+    font-size: 12px;
 }
 .egm-verdict-btn.is-good.is-active {
-    opacity: 1;
-    border-color: rgba(52, 211, 153, 0.65);
-    background: rgba(52, 211, 153, 0.18);
-    color: #34d399;
+    border-color: color-mix(in srgb, var(--egm-ok) 60%, transparent);
+    background: color-mix(in srgb, var(--egm-ok) 18%, transparent);
+    color: var(--egm-ok);
 }
 .egm-verdict-btn.is-ok-v.is-active {
-    opacity: 1;
-    border-color: rgba(96, 165, 250, 0.65);
-    background: rgba(96, 165, 250, 0.18);
-    color: #60a5fa;
+    border-color: color-mix(in srgb, var(--egm-accent) 60%, transparent);
+    background: color-mix(in srgb, var(--egm-accent) 18%, transparent);
+    color: var(--egm-accent);
 }
 .egm-verdict-btn.is-bad.is-active {
-    opacity: 1;
-    border-color: rgba(248, 113, 113, 0.65);
-    background: rgba(248, 113, 113, 0.18);
-    color: #f87171;
+    border-color: color-mix(in srgb, var(--egm-danger) 60%, transparent);
+    background: color-mix(in srgb, var(--egm-danger) 18%, transparent);
+    color: var(--egm-danger);
 }
 .egm-log-note-row {
     display: flex;
-    align-items: center;
+    align-items: stretch;
     gap: 6px;
 }
 .egm-log-note-input {
@@ -1813,35 +1814,24 @@
     gap: 4px;
 }
 .egm-mark-btn {
-    border: 1px solid var(--egm-border);
-    background: rgba(255, 255, 255, 0.04);
-    color: inherit;
-    border-radius: 5px;
-    padding: 1px 6px;
+    padding: 2px 7px;
+    border-radius: 7px;
     font-size: 11px;
-    cursor: pointer;
-    opacity: 0.78;
-}
-.egm-mark-btn:hover {
-    opacity: 1;
 }
 .egm-mark-btn.is-hit.is-active {
-    opacity: 1;
-    border-color: rgba(52, 211, 153, 0.65);
-    background: rgba(52, 211, 153, 0.22);
-    color: #34d399;
+    border-color: color-mix(in srgb, var(--egm-ok) 60%, transparent);
+    background: color-mix(in srgb, var(--egm-ok) 20%, transparent);
+    color: var(--egm-ok);
 }
 .egm-mark-btn.is-noise.is-active {
-    opacity: 1;
-    border-color: rgba(251, 191, 36, 0.65);
-    background: rgba(251, 191, 36, 0.22);
-    color: #fbbf24;
+    border-color: color-mix(in srgb, var(--egm-warn) 60%, transparent);
+    background: color-mix(in srgb, var(--egm-warn) 20%, transparent);
+    color: var(--egm-warn);
 }
 .egm-mark-btn.is-leak.is-active {
-    opacity: 1;
-    border-color: rgba(248, 113, 113, 0.65);
-    background: rgba(248, 113, 113, 0.24);
-    color: #f87171;
+    border-color: color-mix(in srgb, var(--egm-danger) 60%, transparent);
+    background: color-mix(in srgb, var(--egm-danger) 22%, transparent);
+    color: var(--egm-danger);
 }
 .egm-log-fact-text {
     font-size: 12.5px;
