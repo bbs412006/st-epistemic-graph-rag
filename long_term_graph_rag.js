@@ -689,6 +689,15 @@ export class LongTermEpistemicGraph {
         ].join('\n');
     }
 
+    isEventSourceDeleted(ev) {
+        return Boolean(ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted);
+    }
+
+    isFactSourceDeleted(fact) {
+        if (!fact) return false;
+        return this.isEventSourceDeleted(this.events.get(fact.eventId));
+    }
+
     /**
      * 查询某楼层对指定角色的受限/可见信息（供出站三红附属块收口与楼层徽标使用，O(本楼事实数)）。
      */
@@ -706,6 +715,7 @@ export class LongTermEpistemicGraph {
                 const fact = this.facts.get(fid);
                 if (!fact || fact.messageId !== floor) continue;
                 if (this.events.get(fact.eventId)?.npcRepair) continue;
+                if (this.isFactSourceDeleted(fact)) continue;
                 const edge = edges?.get(fact.id);
                 const sensitive = Boolean(fact.isSecret || fact.subtle || fact.requiresAbilities?.length || fact.inferenceTarget || edge?.distortedContent);
                 if (!edge || edge.learnedAtMsg > floor || edge.distortedContent || !['ACTOR', 'WITNESS'].includes(edge.sourceType)) {
@@ -723,11 +733,12 @@ export class LongTermEpistemicGraph {
     }
 
     /**
-     * D5 / #10：三红某大总结批次因删楼失效后，保留已转换记忆（含阶段总结及其衍生补缺）但标记 sourceDeleted，
-     * 并释放恢复楼层的覆盖标记。
+     * D5 / #10：三红某大总结批次因删楼失效后，保留已转换记忆记录供面板审计并标记 sourceDeleted（停用召回/注入），
+     * 同时释放恢复楼层的覆盖标记、清理失效事实的 recallLog 并失效事件段缓存。
      */
     markTransamBatchInvalidated(batchId, restoredFloors = []) {
         let markedEvents = 0;
+        const invalidatedEventIds = new Set();
         const needle = batchId ? JSON.stringify(String(batchId)) : '';
         const restoredSet = new Set((Array.isArray(restoredFloors) ? restoredFloors : []).filter(Number.isInteger));
         const hasOverlap = (refs) => restoredSet.size > 0 && Array.isArray(refs) && refs.some(([f]) => restoredSet.has(f));
@@ -740,6 +751,7 @@ export class LongTermEpistemicGraph {
                 )) || hasOverlap(ev.backfill.refs);
                 if (hitBatch) {
                     ev.backfill.sourceDeleted = true;
+                    invalidatedEventIds.add(ev.id);
                     markedEvents++;
                 }
             }
@@ -750,13 +762,27 @@ export class LongTermEpistemicGraph {
                 )) || hasOverlap(ev.npcRepair.refs);
                 if (hitRepair) {
                     ev.npcRepair.sourceDeleted = true;
+                    invalidatedEventIds.add(ev.id);
                     markedEvents++;
                 }
+            }
+        }
+        if (invalidatedEventIds.size > 0) {
+            const invalidatedFactIds = new Set();
+            for (const fact of this.facts.values()) {
+                if (invalidatedEventIds.has(fact.eventId)) invalidatedFactIds.add(fact.id);
+            }
+            if (invalidatedFactIds.size > 0) {
+                this.pruneRecallLog({ factIds: invalidatedFactIds });
             }
         }
         let releasedCoverage = 0;
         for (const f of restoredSet) {
             if (this.coveredFloors.delete(f)) releasedCoverage++;
+        }
+        if (markedEvents > 0 || releasedCoverage > 0) {
+            this.graphVersion++;
+            this._episodeCache?.clear?.();
         }
         return { markedEvents, releasedCoverage };
     }
@@ -1263,7 +1289,7 @@ export class LongTermEpistemicGraph {
         }
         for (const [factId, edge] of npcEdges) {
             const fact = this.facts.get(factId);
-            if (!fact || (edge.learnedAtMsg ?? fact.messageId) > (currentMsgId ?? Infinity)) continue;
+            if (!fact || this.isFactSourceDeleted(fact) || (edge.learnedAtMsg ?? fact.messageId) > (currentMsgId ?? Infinity)) continue;
             if (!edge.distortedContent) {
                 if (Array.isArray(fact.entities)) visibleDictTerms.push(...fact.entities);
                 if (Array.isArray(fact.keywords)) visibleDictTerms.push(...fact.keywords);
@@ -1275,7 +1301,7 @@ export class LongTermEpistemicGraph {
 
         for (const [factId, edge] of npcEdges) {
             const fact = this.facts.get(factId);
-            if (!fact || (edge.learnedAtMsg ?? fact.messageId) > (currentMsgId ?? Infinity)) continue;
+            if (!fact || this.isFactSourceDeleted(fact) || (edge.learnedAtMsg ?? fact.messageId) > (currentMsgId ?? Infinity)) continue;
             const text = edge.distortedContent || fact.content;
             // Tokenization depends on the NPC's visible dictionary. Never reuse
             // a global fact cache populated under another NPC's knowledge.
@@ -1779,6 +1805,7 @@ export class LongTermEpistemicGraph {
 
         for (const fact of this.facts.values()) {
             if (this.events.get(fact.eventId)?.npcRepair) continue; // personal repair must not change global masking
+            if (this.isFactSourceDeleted(fact)) continue;
             const edge = edges?.get(fact.id);
             if (!fact.isSecret && !fact.subtle && !fact.requiresAbilities?.length && !fact.inferenceTarget && !edge?.distortedContent) continue;
             if (!edge || edge.learnedAtMsg > fact.messageId || edge.distortedContent ||
@@ -1792,6 +1819,7 @@ export class LongTermEpistemicGraph {
 
         const visible = new Map();
         for (const fact of this.facts.values()) {
+            if (this.isFactSourceDeleted(fact)) continue;
             const edge = edges?.get(fact.id);
             if ((!restricted.has(fact.messageId) && !this.coveredFloors.has(fact.messageId)) ||
                 !edge || edge.learnedAtMsg > fact.messageId) continue;
@@ -2352,8 +2380,9 @@ export class LongTermEpistemicGraph {
             };
         };
 
-        const sortedActive = activeFacts.map(enrichForSort).sort(compareFactsChronologically);
-        const sortedHist = historicalFacts.map(enrichForSort).sort(compareFactsChronologically);
+        const isLiveItem = (item) => !this.isFactSourceDeleted(this.facts.get(item?.factId));
+        const sortedActive = activeFacts.filter(isLiveItem).map(enrichForSort).sort(compareFactsChronologically);
+        const sortedHist = historicalFacts.filter(isLiveItem).map(enrichForSort).sort(compareFactsChronologically);
 
         const formatSource = (f) => {
             if (f.sourceType === 'ACTOR') return '亲身经历';

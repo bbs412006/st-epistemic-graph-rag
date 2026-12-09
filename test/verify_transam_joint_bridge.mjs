@@ -2603,4 +2603,271 @@ host[slot]={dispose,switchTier:switchTierImmediately};
     }
 }
 
-console.log('[PASS] verify_transam_joint_bridge: all K1-K8, D1-D7, H1-H9, F8/F10, Round-1/Round-2 42-item fixes, v1.4.1.2 deep integration, and Round-3 12-item fixes passed');
+// 10. 三红归档失效（sourceDeleted）后，仅来自已删剧情的旧事实必须彻底退出下一轮提示词（含单角色、群像与完整拦截器链路）
+{
+    // 10.1 图谱引擎层：跨多楼批次 b_jade 被删一楼后触发失效 -> 「沈星拿到玉佩」与衍生 npcRepair 均退出召回/提示词，幸存记忆正常保留
+    {
+        const g = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+        g.registerNpc('沈星');
+        g.registerNpc('陆离');
+
+        await g.ingestEvent({
+            event: {
+                id: 'eg-backfill:["book","TA","b_jade",0]:0',
+                messageId: 3,
+                participants: ['沈星', '陆离'],
+                backfill: {
+                    book: 'TA',
+                    batch: 'b_jade',
+                    stamp: 'st_jade',
+                    refs: [[1, 'fp1'], [2, 'fp2'], [3, 'fp3']],
+                    usable: true,
+                    archiveComplete: true
+                }
+            },
+            facts: [{
+                id: 'f_jade',
+                content: '沈星在旧港口暗室拿到玉佩。',
+                entities: ['沈星', '玉佩', '旧港口'],
+                keywords: ['玉佩', '沈星']
+            }],
+            epistemicGrants: [
+                { npcId: '沈星', factId: 'f_jade', sourceType: 'ACTOR' },
+                { npcId: '陆离', factId: 'f_jade', sourceType: 'WITNESS' }
+            ]
+        }, { skipEmbedding: true });
+
+        await g.ingestEvent({
+            event: {
+                id: 'npc-repair:["沈星","book:b_jade","s1"]',
+                messageId: 3,
+                participants: ['沈星'],
+                npcRepair: {
+                    sourceKind: 'summary',
+                    sourceKey: '["book","TA","b_jade",0]',
+                    contributingBatches: ['b_jade'],
+                    refs: [[1, 'fp1'], [3, 'fp3']]
+                }
+            },
+            facts: [{
+                id: 'f_jade_repair',
+                content: '沈星把玉佩穗子收进袖袋。',
+                entities: ['沈星', '玉佩穗子'],
+                keywords: ['玉佩穗子']
+            }],
+            epistemicGrants: [{ npcId: '沈星', factId: 'f_jade_repair', sourceType: 'ACTOR' }]
+        }, { skipEmbedding: true });
+
+        // 另一批次幸存记忆（未失效）
+        await g.ingestEvent({
+            event: {
+                id: 'eg-backfill:["book","TA","b_keep",0]:0',
+                messageId: 6,
+                participants: ['沈星', '陆离'],
+                backfill: {
+                    book: 'TA',
+                    batch: 'b_keep',
+                    stamp: 'st_keep',
+                    refs: [[5, 'fp5'], [6, 'fp6']],
+                    usable: true,
+                    archiveComplete: true
+                }
+            },
+            facts: [{
+                id: 'f_keep',
+                content: '陆离修好了钟楼的青铜怀表。',
+                entities: ['陆离', '青铜怀表'],
+                keywords: ['青铜怀表']
+            }],
+            epistemicGrants: [
+                { npcId: '陆离', factId: 'f_keep', sourceType: 'ACTOR' },
+                { npcId: '沈星', factId: 'f_keep', sourceType: 'WITNESS' }
+            ]
+        }, { skipEmbedding: true });
+
+        // 失效前应能正常召回「沈星拿到玉佩」
+        const beforeRes = await g.retrieveContextForNpc({ npcId: '沈星', queryText: '玉佩在哪？', currentMsgId: 10, topK: 8 });
+        assert.ok(beforeRes.activeFacts.some(f => f.factId === 'f_jade'), '前置：批次未失效前应召回「沈星拿到玉佩」');
+
+        // 模拟删掉第 2 楼（幸存楼 1、3 仍在 refs 中，所以 shiftFloorsAfterDelete 不会删掉事件）+ 三红发送批次失效事件
+        g.recordRecallUsage(7, '沈星', ['f_jade']);
+        g.shiftFloorsAfterDelete(2);
+        const inv = g.markTransamBatchInvalidated('b_jade', [1, 2]);
+        assert.equal(inv.markedEvents, 2, '失效批次与衍生补缺均应被标为 sourceDeleted');
+        assert.equal(g.recallLog.get(6)?.get('沈星')?.has('f_jade') || false, false, '失效事实对应的 recallLog 提及必须清理');
+
+        // 单角色召回 + 提示词构建：绝不能再出现「玉佩」与衍生补缺
+        const afterRes = await g.retrieveContextForNpc({ npcId: '沈星', queryText: '玉佩和玉佩穗子以及青铜怀表在哪？', currentMsgId: 10, topK: 8 });
+        assert.ok(!afterRes.activeFacts.some(f => f.factId === 'f_jade' || f.factId === 'f_jade_repair'), 'sourceDeleted 事实绝不可进入下一轮 activeFacts');
+        assert.ok(!afterRes.historicalFacts.some(f => f.factId === 'f_jade' || f.factId === 'f_jade_repair'), 'sourceDeleted 事实绝不可进入下一轮 historicalFacts');
+        assert.ok(afterRes.activeFacts.some(f => f.factId === 'f_keep'), '未失效批次的幸存记忆必须正常召回');
+
+        const singlePrompt = g.buildEpistemicPrompt({
+            npcId: '沈星',
+            activeFacts: afterRes.activeFacts,
+            historicalFacts: afterRes.historicalFacts
+        });
+        assert.ok(!singlePrompt.includes('玉佩'), '下一轮发给模型的单角色提示词绝不可包含已失效归档的「沈星拿到玉佩」');
+        assert.ok(singlePrompt.includes('青铜怀表'), '单角色提示词应保留未失效的幸存记忆');
+
+        // 纵深防御：即使外部直接把已失效的 fact 对象塞进 buildEpistemicPrompt，也必须被过滤掉
+        const directGuardPrompt = g.buildEpistemicPrompt({
+            npcId: '沈星',
+            activeFacts: beforeRes.activeFacts,
+            historicalFacts: []
+        });
+        assert.ok(!directGuardPrompt.includes('玉佩'), 'buildEpistemicPrompt 入口必须兜底过滤 sourceDeleted 事实');
+
+        // 群像提示词同样绝不可包含已失效事实
+        const scenePrompt = await g.buildSceneEpistemicPrompt(['沈星', '陆离'], 10, '玉佩和青铜怀表', { topK: 8 });
+        assert.ok(!scenePrompt.includes('玉佩'), '下一轮群像提示词绝不可包含已失效归档的「沈星拿到玉佩」');
+        assert.ok(scenePrompt.includes('青铜怀表'), '群像提示词应保留幸存记忆');
+    }
+
+    // 10.2 端到端沙箱：transam:summary-invalidated 触发后，epistemicGraphInterceptor 实际注入给模型的提示词不再包含「沈星拿到玉佩」
+    {
+        let source = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
+        source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+        const prompts = new Map();
+        const handlers = new Map();
+        const bridgeListeners = new Map();
+        let readyPromise;
+        let mountedActions = null;
+        let graphInstance = null;
+        const settings = {
+            'st-epistemic-graph-rag': {
+                enabled: true,
+                speakerMode: 'manual',
+                activeSpeaker: '沈星',
+                recentWindowSize: 16,
+                topK: 8,
+                maskAbsentHistory: true,
+                transamWindowOwner: 'auto'
+            }
+        };
+        const context = {
+            chatId: 'jade-invalidated-e2e',
+            getCurrentChatId: () => 'jade-invalidated-e2e',
+            name2: '沈星',
+            characters: [{ name: '沈星' }],
+            chat: [
+                { is_user: true, name: '玩家', mes: '开场白' },
+                { is_user: false, name: '沈星', mes: '楼1幸存剧情' },
+                { is_user: false, name: '沈星', mes: '楼2拿玉佩剧情（将被删）' },
+                { is_user: false, name: '沈星', mes: '楼3幸存剧情' },
+                { is_user: true, name: '玩家', mes: '沈星，那块玉佩现在还在你身上吗？顺便问下青铜怀表修好了吗？' }
+            ],
+            chatMetadata: {},
+            saveChat: async () => {},
+            saveMetadata: async () => {}
+        };
+        const mockBridge = {
+            v: 1,
+            presetVersion: '1.4.1.2',
+            activeTier: '4H',
+            historyFloors: 5,
+            busy: false,
+            modules: { timeline: true, historyWindow: true, bigSummary: true, haroMemory: true },
+            on(evt, fn) {
+                if (!bridgeListeners.has(evt)) bridgeListeners.set(evt, new Set());
+                bridgeListeners.get(evt).add(fn);
+                return () => bridgeListeners.get(evt)?.delete(fn);
+            }
+        };
+        const sandbox = {
+            ...backfill,
+            ...ghostHide,
+            ...backendSync,
+            ...providerApi,
+            ...npcRepair,
+            ...transamBridge,
+            auditMemory: () => ({ totals: {}, conflicts: [], duplicates: [] }),
+            encryptProviderKey: async () => ({}),
+            decryptProviderKey: async () => '',
+            sameVaultBinding: () => true,
+            validVault: () => false,
+            confirmProviderSettingsSave: async () => ({ ok: true }),
+            enqueueProviderSave: async (fn) => fn(),
+            ensureDisplayHideRegex: () => false,
+            createHaroFab: () => ({ mount() {}, setVisible() {}, sync() {} }),
+            mountMemoryWand: (a) => { mountedActions = a; return true; },
+            refreshMemoryPanel: () => {},
+            openMemoryCenter: () => true,
+            toggleMemoryCenter: () => true,
+            isMemoryCenterOpen: () => false,
+            console,
+            URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, Date,
+            toastr: { info() {}, warning() {}, error() {}, success() {} },
+            jQuery: (arg) => {
+                if (typeof arg === 'function') { readyPromise = Promise.resolve().then(arg); return; }
+                return { length: 0, on() { return this; }, val() { return this; }, text() { return this; }, prop() { return false; }, attr() { return this; } };
+            },
+            extension_settings: settings,
+            eventSource: { on: (e, h) => handlers.set(e, h), makeLast: () => {} },
+            event_types: {
+                CHAT_CHANGED: 'chat_changed',
+                MESSAGE_DELETED: 'message_deleted',
+                CHAT_COMPLETION_SETTINGS_READY: 'chat_completion_settings_ready'
+            },
+            extension_prompt_types: { IN_CHAT: 1 },
+            setExtensionPrompt: (k, v) => prompts.set(k, v),
+            getRequestHeaders: () => ({}),
+            saveSettings: async () => {},
+            saveSettingsDebounced: () => {},
+            getContext: () => context,
+            GraphStorage: class { async loadGraph() { return null; } async saveGraph() {} async deleteGraph() {} },
+            EmbeddingService: class { async embedText() { return null; } },
+            LongTermEpistemicGraph: class { constructor() { graphInstance = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false })); return graphInstance; } },
+            importGraphJsonImpl: async () => ({}),
+            exportGraphJsonImpl: () => '{}',
+            document: { getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] },
+            navigator: { clipboard: { writeText: async () => {} } },
+            setTimeout: () => 0,
+            __taBridge__: mockBridge,
+            __taCoreKernel__: { installed: true },
+            globalThis: null
+        };
+        sandbox.globalThis = sandbox;
+        vm.runInNewContext(source, sandbox, { filename: 'index.js' });
+        await readyPromise;
+        await handlers.get('chat_changed')();
+
+        graphInstance.registerNpc('沈星');
+        await graphInstance.ingestEvent({
+            event: {
+                id: 'eg-backfill:["book","TA","b_jade_e2e",0]:0',
+                messageId: 3,
+                participants: ['沈星'],
+                backfill: { book: 'TA', batch: 'b_jade_e2e', stamp: 's_jade', refs: [[1, 'fp1'], [2, 'fp2'], [3, 'fp3']], usable: true, archiveComplete: true }
+            },
+            facts: [{ id: 'f_jade_e2e', content: '沈星拿到玉佩。', entities: ['沈星', '玉佩'], keywords: ['玉佩'] }],
+            epistemicGrants: [{ npcId: '沈星', factId: 'f_jade_e2e', sourceType: 'ACTOR' }]
+        }, { skipEmbedding: true });
+        await graphInstance.ingestEvent({
+            event: { id: 'ev_watch_e2e', messageId: 0, participants: ['沈星'] },
+            facts: [{ id: 'f_watch_e2e', content: '青铜怀表已经修好。', entities: ['青铜怀表'], keywords: ['青铜怀表'] }],
+            epistemicGrants: [{ npcId: '沈星', factId: 'f_watch_e2e', sourceType: 'ACTOR' }]
+        }, { skipEmbedding: true });
+
+        // 删除楼 2 并派发三红失效事件
+        context.chat.splice(2, 1);
+        await handlers.get('message_deleted')();
+        for (const fn of bridgeListeners.get('transam:summary-invalidated') || []) {
+            await fn({ chatId: 'jade-invalidated-e2e', batch: 'b_jade_e2e', restoredFloors: [1, 2], _taBridgeInstanceId: 'e2e', _taBridgeEvtId: 1 });
+        }
+        await new Promise(r => setTimeout(r, 20));
+
+        // 下一轮生成拦截器：实际发给模型的 epistemic_graph_rag 提示词中绝不可再出现「沈星拿到玉佩」
+        await sandbox.epistemicGraphInterceptor(context.chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
+        const injectedPrompt = prompts.get('epistemic_graph_rag') || '';
+        assert.ok(!injectedPrompt.includes('沈星拿到玉佩') && !injectedPrompt.includes('玉佩'), '端到端拦截器：三红批次失效后，「沈星拿到玉佩」必须从下一轮发给模型的提示词中彻底消失');
+        assert.ok(injectedPrompt.includes('青铜怀表已经修好'), '端到端拦截器：未失效的幸存记忆仍应正常注入');
+
+        // 知情矩阵仍保留记录并标明 sourceDeleted=true 供作者核查
+        const mx = mountedActions.inspectMatrix(40);
+        const mxJade = mx.facts.find(f => f.factId === 'f_jade_e2e');
+        assert.equal(mxJade?.sourceDeleted, true, '知情矩阵应保留失效条目并标注 sourceDeleted=true 供审计');
+    }
+}
+
+console.log('[PASS] verify_transam_joint_bridge: all K1-K8, D1-D7, H1-H9, F8/F10, Round-1/Round-2 42-item fixes, v1.4.1.2 deep integration, Round-3 12-item fixes, and sourceDeleted prompt-exclusion passed');

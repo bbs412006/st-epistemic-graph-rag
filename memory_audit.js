@@ -4,8 +4,14 @@ export function auditMemory(graph) {
     const signatures = new Map(), states = new Map(), threads = new Map();
     const facts = [...graph.facts.values()].sort((a,b) => (a.messageId-b.messageId)||(a.orderIndex-b.orderIndex)||String(a.id).localeCompare(String(b.id)));
     const add = (kind, factId, detail) => issues.push({kind,factId,detail});
+    let sourceDeletedFacts = 0;
     for (const f of facts) {
-        if (!graph.events.has(f.eventId)) add('missing_event', f.id, f.eventId);
+        const ev = graph.events.get(f.eventId);
+        if (ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted) {
+            sourceDeletedFacts++;
+            continue;
+        }
+        if (!ev) add('missing_event', f.id, f.eventId);
         if (f.supersedesFactId && !graph.facts.has(f.supersedesFactId)) add('missing_predecessor',f.id,f.supersedesFactId);
         const seen = new Set([f.id]);
         let prev = f;
@@ -29,7 +35,7 @@ export function auditMemory(graph) {
         if(edge.confidence != null && (!Number.isFinite(edge.confidence)||edge.confidence<0||edge.confidence>1)) add('invalid_confidence',fid,npc);
     }
     const open = [...threads.values()].filter(t=>t.status==='open');
-    return { totals:{facts:facts.length,issues:issues.length,duplicates:duplicates.length,conflicts:conflicts.length,openThreads:open.length,states:states.size},
+    return { totals:{facts:facts.length,sourceDeletedFacts,issues:issues.length,duplicates:duplicates.length,conflicts:conflicts.length,openThreads:open.length,states:states.size},
         issues:issues.slice(0,100),duplicates:duplicates.slice(0,100),conflicts:conflicts.slice(0,100),
         openThreads:open.sort((a,b)=>b.importance-a.importance||a.floor-b.floor).slice(0,100),currentStates:[...states.values()].slice(-100),
         note:'疑似问题仅供作者核查，未自动删除或改写原始记忆。'};

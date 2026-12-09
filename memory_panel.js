@@ -1763,7 +1763,7 @@ function renderMatrixTab() {
             const shownText = c.distortedContent || f.content;
             return `<td><button type="button" class="egm-mx-cell ${cellCls(c)}" data-action="matrixCell" data-npc-id="${escapeHtml(n.id)}" data-fact-id="${escapeHtml(f.factId)}" data-floor="${escapeHtml(String(f.messageId))}" data-source-label="${escapeHtml(lbl)}" data-fact-text="${escapeHtml(shownText)}" title="${escapeHtml(`${n.name} · ${lbl}：${shownText}`)}">${cellShort(c)}</button></td>`;
         }).join('');
-        const badges = `${f.isSecret ? '🔒 ' : ''}${f.sourceDeleted ? '🗑️ ' : ''}`;
+        const badges = `${f.isSecret ? '🔒 ' : ''}${f.sourceDeleted ? '<span title="来源归档因删楼已失效，已自动停用召回与提示词注入">🗑️ </span>' : ''}`;
         return `<tr><td class="egm-mx-fact" title="${escapeHtml(f.content)}"><span class="egm-mx-floor">#${escapeHtml(String(f.messageId))}</span> ${badges}${escapeHtml(f.content)}</td>${cells}</tr>`;
     }).join('');
     wrap.innerHTML = `<table class="egm-matrix-table"><thead><tr><th>事实（按楼层倒序，共展示 ${facts.length}/${data.totalFacts} 条）</th>${headCols}</tr></thead><tbody>${bodyRows}</tbody></table>`;

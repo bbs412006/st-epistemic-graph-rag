@@ -1334,13 +1334,14 @@ export function inspectTransamArchive(ctx,name,book,graph) {
     const valid=bookSources(name,book,ctx.chat);
     const units=valid.flatMap(s=>splitSource(s,name));
     const keys=new Map(units.map(s=>[s.key,s.stamp]));
-    const receipts=units.filter(s=>graph.events.get(s.key)?.backfill?.stamp===s.stamp&&graph.events.get(s.key)?.backfill?.usable);
-    const stale=[...graph.events.values()].filter(e=>e.backfill?.book===name&&keys.get(e.id)!==e.backfill.stamp);
-    const staleRepair=[...graph.events.values()].filter(e=>e.npcRepair?.sourceKind==='summary'&&keys.get(e.npcRepair.sourceKey)!==e.npcRepair.stamp);
+    const receipts=units.filter(s=>{const bf=graph.events.get(s.key)?.backfill;return bf?.stamp===s.stamp&&bf?.usable&&bf?.sourceDeleted!==true;});
+    const stale=[...graph.events.values()].filter(e=>e.backfill?.book===name&&(e.backfill.sourceDeleted===true||keys.get(e.id)!==e.backfill.stamp));
+    const staleRepair=[...graph.events.values()].filter(e=>e.npcRepair?.sourceKind==='summary'&&(e.npcRepair.sourceDeleted===true||keys.get(e.npcRepair.sourceKey)!==e.npcRepair.stamp));
     const entries=Object.values(book?.entries||{});
     const ledger=entries.filter(e=>e.extra?.[META]?.isPending&&typeof e.content==='string').map(e=>e.content.slice(0,2000)).slice(0,20);
-    const threads=[...(graph.facts?.values()||[])].filter(f=>f.narrative?.status==='open'&&!f.supersededBy).map(f=>({key:f.narrative.key,content:f.content,floor:f.messageId})).slice(0,50);
-    const latest=new Map(); for(const fact of graph.facts?.values()||[]) if(fact.narrative){const key=fact.narrative.key,old=latest.get(key);if(!old||fact.messageId>old.messageId||(fact.messageId===old.messageId&&(fact.orderIndex||0)>=(old.orderIndex||0)))latest.set(key,fact);}
+    const isSourceDeletedFact = f => { const ev = graph.events?.get(f?.eventId); return Boolean(ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted); };
+    const threads=[...(graph.facts?.values()||[])].filter(f=>!isSourceDeletedFact(f)&&f.narrative?.status==='open'&&!f.supersededBy).map(f=>({key:f.narrative.key,content:f.content,floor:f.messageId})).slice(0,50);
+    const latest=new Map(); for(const fact of graph.facts?.values()||[]) if(!isSourceDeletedFact(fact)&&fact.narrative){const key=fact.narrative.key,old=latest.get(key);if(!old||fact.messageId>old.messageId||(fact.messageId===old.messageId&&(fact.orderIndex||0)>=(old.orderIndex||0)))latest.set(key,fact);}
     const pending=threads.filter(t=>latest.get(t.key)?.narrative.status==='open');
     const norm=s=>String(s||'').replace(/\s+/g,'').toLowerCase();
     const overlaps=pending.filter(t=>ledger.some(line=>norm(line).includes(norm(t.key))||norm(line).includes(norm(t.content)))).map(t=>t.key);
@@ -1390,7 +1391,8 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
         for (const edges of graph.knowledgeEdges?.values() || []) {
             for (const id of edges.keys()) {
                 const fact = graph.facts?.get(id);
-                if (fact) usableEvents.add(fact.eventId);
+                const ev = fact ? graph.events?.get(fact.eventId) : null;
+                if (fact && !ev?.backfill?.sourceDeleted && !ev?.npcRepair?.sourceDeleted) usableEvents.add(fact.eventId);
             }
         }
     }
@@ -1424,7 +1426,7 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
             for (const source of validBookSources) {
                 const complete = splitSource(source, name).every(s => {
                     const r = graph.events.get(s.key)?.backfill;
-                    return r?.stamp === s.stamp && r.usable && r.archiveComplete !== false && (!requireKnowledge || usableEvents.has(s.key));
+                    return r?.stamp === s.stamp && r.usable && r.sourceDeleted !== true && r.archiveComplete !== false && (!requireKnowledge || usableEvents.has(s.key));
                 });
                 const paragraph = '\n\n' + source.text + '\n\n';
                 if ((complete || strictArchive) && archive.includes(paragraph)) {
