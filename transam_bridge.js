@@ -74,6 +74,7 @@ export function detectTransAmPresence(ctx = null, env = globalThis) {
         presetVersion: typeof live?.presetVersion === 'string' ? live.presetVersion : '',
         activeTier: typeof live?.activeTier === 'string' ? live.activeTier : '',
         tierColor: typeof live?.tierColor === 'string' ? live.tierColor : '',
+        mvuMode: typeof live?.mvuMode === 'string' ? live.mvuMode : '',
         historyFloors,
         modules,
         busy: Boolean(live?.busy),
@@ -329,7 +330,7 @@ export function mergeConsecutiveAbsentPlaceholders(chat, resolvedNpc) {
  * - 移除非当前角色的人物内心块（<ta_npc_inner> / <ta_inner>）
  * - 对受限/不在场楼层的 <ta_record> 替换为角色视角版，防止全知小结泄密
  */
-export function sanitizeTransAmBlocksForNpc(content, { npcId = '', npcNames = [], visibleLines = null, isAbsent = false, isRestricted = false, floor = null } = {}) {
+export function sanitizeTransAmBlocksForNpc(content, { npcId = '', npcNames = [], visibleLines = null, isAbsent = false, isRestricted = false, isSoloOwnFloor = false, floor = null } = {}) {
     if (typeof content !== 'string' || !content) return content;
     const ownNames = new Set(
         [npcId, ...(Array.isArray(npcNames) ? npcNames : [])]
@@ -338,8 +339,11 @@ export function sanitizeTransAmBlocksForNpc(content, { npcId = '', npcNames = []
     );
     let next = content;
 
-    // 1. 移除非本人的 <ta_npc_inner> 与 <ta_inner>（严格按标签属性或开头说话人主语判定归属，防止他人内心提及当前角色名被误放行）
-    const stripForeignInner = (full, tag, attrs, body) => {
+    // 1. 移除非本人的 <ta_npc_inner> 与 <ta_inner>：
+    //    - 有显式属性或说话人前缀时严格按归属匹配；
+    //    - 适配 v1.4.1.2 无前缀内嵌 <ta_inner>：仅在图谱明确记录该楼只有当前角色一人在场（isSoloOwnFloor && !isAbsent）时放行无前缀 <ta_inner>，
+    //      多人场、未知在场或不在场楼层一律保守剥离；<ta_npc_inner> 始终要求显式归属。
+    const makeStripForeignInner = (allowUnattributedOwn) => (full, tag, attrs, body) => {
         if (!ownNames.size) return '';
         const attrMatch = String(attrs || '').match(/\b(?:name|character|of|speaker|npc)\s*=\s*["']([^"']+)["']/i);
         if (attrMatch) {
@@ -352,10 +356,11 @@ export function sanitizeTransAmBlocksForNpc(content, { npcId = '', npcNames = []
             const owner = leadMatch[1].trim().toLowerCase();
             return ownNames.has(owner) ? full : '';
         }
-        return '';
+        return allowUnattributedOwn ? full : '';
     };
-    next = next.replace(/<((?:ta|tw)_npc_inner)\b([^>]*)>([\s\S]*?)<\/\1\s*>/gi, stripForeignInner);
-    next = next.replace(/<((?:ta|tw)_inner)\b([^>]*)>([\s\S]*?)<\/\1\s*>/gi, stripForeignInner);
+    const allowSoloInline = Boolean(isSoloOwnFloor && !isAbsent && ownNames.size > 0);
+    next = next.replace(/<((?:ta|tw)_npc_inner)\b([^>]*)>([\s\S]*?)<\/\1\s*>/gi, makeStripForeignInner(false));
+    next = next.replace(/<((?:ta|tw)_inner)\b([^>]*)>([\s\S]*?)<\/\1\s*>/gi, makeStripForeignInner(allowSoloInline));
 
     // 2. 若本楼对当前角色不在场或含受限秘密，重写 <ta_record> 为角色视角版
     if (isAbsent || isRestricted) {

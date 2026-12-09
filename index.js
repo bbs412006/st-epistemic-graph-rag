@@ -732,7 +732,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             // H3: 固定建图规则已在三红 ta-haro-memory（depth 4 system）缓存，本轮仅注入轻量动态约束（<100 token，user role depth 1 位于执行锁后）
             const compactLines = [
                 `[HARO TURN CONSTRAINTS]`,
-                `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；输出位置：第⑦尾部 UpdateVariable/tableEdit 之后、<ta_resolve> 之前。`,
+                `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；输出位置：Slot 8（正文、所有已启用三红侧栏/尾部块及 UpdateVariable/tableEdit 之后、<ta_resolve> 之前）。`,
+                `- 认知红线：玩家发言中未说出口的心理活动、动机、计划、回忆或感受对所有 NPC 0% 可见，严禁写入 facts 或授给任何在场人物。`,
                 taPresence.timelineEnabled
                     ? `- storyTime：照抄本轮 <ta_time>（若省略将自动读取 <ta_time>）。`
                     : `- storyTime 基准：起始 ${anchor.baseLabel} / 最新 ${anchor.currentLabel}（第${anchor.currentFloor}楼）。`
@@ -940,6 +941,7 @@ async function filterOutgoingArchive(data) {
                             visibleLines: vis.visibleLines,
                             isAbsent: effectiveAbsent,
                             isRestricted: vis.isRestricted,
+                            isSoloOwnFloor: vis.isSoloOwnFloor,
                             floor
                         });
                     }
@@ -1669,7 +1671,7 @@ Write fact content, entities, and keywords in the story's primary language.
 
 Rules:
 1. facts = only events that actually happened this turn. Never invent them. Always fill concrete "storyTime" with an explicit day count or date (e.g. "第1天·雨夜" -> "第2天·清晨" or "2026年5月3日·夜", never just "晚上" or "第X楼"); if the opening turn did not specify a date or time of day, establish a clear baseline anchor on turn 1 (e.g. 第1天·开场 or 第1天·雨夜) and advance it chronologically without going backwards (unless an explicit flashback).
-2. grants = only characters who could actually know that fact. An absent character gets no grant. Keep physical presence separate from memory registration: trackedNpcs includes plot-relevant named/recurring characters even if they gain no facts this turn, including important off-screen mentions. Incidental unnamed passersby, generic guards, waiters and crowds may be in present or facts but should not become memory owners or receive grants unless individually significant and consistently identifiable. Never invent a name; use an established unique title for a genuinely important unnamed character.
+2. grants = only characters who could actually know that fact. An absent character gets no grant. Unvoiced user thoughts, motives, plans, memories, or internal monologue in player messages are 0% visible to all NPCs and must NEVER be recorded as known facts or granted to any character unless explicitly spoken aloud or revealed through an established card ability. Keep physical presence separate from memory registration: trackedNpcs includes plot-relevant named/recurring characters even if they gain no facts this turn, including important off-screen mentions. Incidental unnamed passersby, generic guards, waiters and crowds may be in present or facts but should not become memory owners or receive grants unless individually significant and consistently identifiable. Never invent a name; use an established unique title for a genuinely important unnamed character.
 3. Partial disclosure: if A tells B only part of the truth, grant B the fact with "distortedContent" set to exactly what B heard.
 4. A fact that replaces an earlier state (item moved, person killed, promise broken) must set supersedesFactId (you may reference existing facts by shortId like "f1").
 5. Off-screen knowledge propagation (supports shortId like "f1"):
@@ -1778,7 +1780,7 @@ function syncHaroBridgeState() {
         coveredFloorCount: graph.coveredFloors.size,
         pendingSync: pendingTransamSync?.chatId === currentChatId() ? pendingTransamSync : null,
         // 第二轮#20: 仅在检测到三红时统计阻塞楼层
-        blockingHiddenCount: taPresenceForBridge.detected ? findHaroHiddenBlockingTransAm(ctx.chat).length : 0,
+        blockingHiddenCount: (taPresenceForBridge.detected && !taPresenceForBridge.patched) ? findHaroHiddenBlockingTransAm(ctx.chat).length : 0,
         invalidatedCount: invalidatedTransamBatches.filter(b => b.chatId === currentChatId()).length
     };
     publishHaroBridge({
@@ -1801,6 +1803,7 @@ function buildInspectorState() {
     const { pluginHidden, totalHidden } = countGhostHiddenFloors(rawChat);
     const taPresence = detectTransAmPresence(ctx, globalThis);
     const blockingHiddenFloors = taPresence.detected ? findHaroHiddenBlockingTransAm(rawChat) : [];
+    const blockingHiddenNeedsAction = Boolean(taPresence.detected && !taPresence.patched && blockingHiddenFloors.length > 0);
     const cid = currentChatId();
     const curPendingSync = pendingTransamSync?.chatId === cid ? pendingTransamSync : null;
     const curInvalidated = invalidatedTransamBatches.filter(b => b.chatId === cid);
@@ -1829,12 +1832,14 @@ function buildInspectorState() {
             presetVersion: taPresence.presetVersion,
             activeTier: taPresence.activeTier,
             tierColor: taPresence.tierColor,
+            mvuMode: taPresence.mvuMode || '',
             historyFloors: taPresence.historyFloors,
             modules: taPresence.modules,
             busy: taPresence.busy,
             book: summaryBook(ctx),
             coordinated: transamWindowCoordinated(ctx),
             blockingHiddenFloors,
+            blockingHiddenNeedsAction,
             pendingSync: curPendingSync,
             invalidatedBatches: curInvalidated,
             report: transamReport?.chatId === cid ? transamReport : null
@@ -2714,7 +2719,7 @@ function syncHaroFab() {
     const cid = currentChatId();
     const alertCount =
         (pendingTransamSync?.chatId === cid ? 1 : 0) +
-        (taPresence.detected ? findHaroHiddenBlockingTransAm(ctx?.chat).length : 0) +
+        (taPresence.detected && !taPresence.patched ? findHaroHiddenBlockingTransAm(ctx?.chat).length : 0) +
         invalidatedTransamBatches.filter(b => b.chatId === cid).length;
     const syncText = backendSyncStatus === 'synced' ? '已同步后端' : (backendSyncStatus === 'error' ? '后端同步失败' : '待同步');
     const taSuffix = taPresence.detected ? ` · 三红${taPresence.activeTier || ''}${taPresence.patched ? '联动' : '协调'}` : '';
@@ -2891,8 +2896,21 @@ jQuery(async () => {
             });
         }
 
+        if (event_types.GENERATION_ENDED) {
+            eventSource.on(event_types.GENERATION_ENDED, () => {
+                clearGenerationPrompts();
+            });
+        }
+        if (event_types.GENERATION_STOPPED) {
+            eventSource.on(event_types.GENERATION_STOPPED, () => {
+                clearGenerationPrompts();
+            });
+        }
+
         if (event_types.MESSAGE_RECEIVED) {
             eventSource.on(event_types.MESSAGE_RECEIVED, async (messageIndex) => {
+                // 回复收尾即刻清空本轮注入的记忆/约束提示，避免 v1.4.1.2 外部 MVU 二次请求等外部插件带入残留上下文
+                clearGenerationPrompts();
                 const initCtx = getContext();
                 const chatId = initCtx?.chatId;
                 if (!chatId) return;

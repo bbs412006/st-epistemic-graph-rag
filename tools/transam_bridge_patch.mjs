@@ -27,8 +27,8 @@ Slot 8: <ta_graph_delta> trailing graph block after all story/side/update blocks
 1. 位置与次数（Slot 8）：在正文及所有已启用的三红侧栏/尾部块（</ta_record>、</ta_choices>、</UpdateVariable>、<!-- <tableEdit> --> 等）之后、</ta_resolve> 之前，输出且仅输出一次闭合的 <ta_graph_delta>{...}</ta_graph_delta>（绝不放在代码块围栏内，不复述规则）。
 2. JSON 结构：
 {"present":["本场实际在场人物"],"trackedNpcs":["本轮出现或被提及的重要具名/常驻人物，不含无名路人"],"userPresent":["直接听到玩家上条发言的人物，可选"],"storyTime":"照抄本轮<ta_time>","location":"地点","facts":[{"id":"<按本轮约束前缀>","content":"一句客观具体的已发生事实","entities":["实体"],"keywords":["检索词"],"isSecret":false,"anchor":"3-6字正文锚点(私密/细节可选)","subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"人物名","factId":"<id>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","sourceNpc":null,"confidence":1,"distortedContent":null,"noticedCue":null,"basisFactIds":[]}]}
-3. 证据边界：facts 仅记录本轮正文中「实际发生」的客观事件。选项菜单、计划、假设、内心独白、传闻内容或单纯提及某人某地均不算「已发生」。
-4. 严格知情授权：只给本轮亲历、目击或经明确转述获知的具名人物授出 grants；不在场者不授权；<ta_npc_inner>/<ta_inner> 内心戏仅授权给思考者本人；部分告知务必在 distortedContent 写清实际听到的版本。
+3. 证据边界：facts 仅记录本轮正文中「实际发生」的客观事件。选项菜单、计划、假设、内心独白、传闻内容、单纯提及某人某地，以及玩家发言中未说出口的心理活动/动机/计划/回忆/感受均不算「已发生」。
+4. 严格知情授权：只给本轮亲历、目击或经明确转述获知的具名人物授出 grants；不在场者不授权；<ta_npc_inner>/<ta_inner> 内心戏仅授权给思考者本人；玩家未说出口的心声/动机/计划/回忆对所有 NPC 0% 可见，严禁写入 facts 或授给任何在场人物；部分告知务必在 distortedContent 写清实际听到的版本。
 5. 状态演进与无事处理：物品转移、关系破裂、誓言违背等覆盖旧状态时必须填写 supersedesFactId（支持短ID如 f1）；本轮无新事实时输出空数组 {"present":[],"facts":[],"grants":[]}。
 6. 离线转述（可选）：可另附 <graph_op>{"type":"TELL","from":"告知者","to":"听者","factId":"f1","text":"实际转述内容","isFalseRumor":false}</graph_op>。
 </ta_rule_haro_memory>`;
@@ -338,6 +338,29 @@ export function patchTransAmPreset(rawPreset) {
         } else {
             mark('P12:kernel-format-guard(not-present)', false);
         }
+
+        // P12e: 套话雷达（extractCleanProseForClicheRadar）排除 <ta_graph_delta> 与 <graph_op>，防止无 <ta_zh> 楼层误扫建图 JSON
+        if (k.includes('extractCleanProseForClicheRadar')) {
+            const r12e1 = replaceOnce(
+                k,
+                `.replace(/<(?:ta|tw)_(?:noise_pad|time|speech_src|plan|hub|record|user_record|choices|npc_inner|status|resolve)\\b[^>]*>[\\s\\S]*?(?:<\\/(?:ta|tw)_(?:noise_pad|time|speech_src|plan|hub|record|user_record|choices|npc_inner|status|resolve)\\s*>|$)/gi, '\\n');`,
+                `/* ${PATCH_TAG} P12e-cliche-zh */ .replace(/<(?:ta|tw)_(?:noise_pad|time|speech_src|plan|hub|record|user_record|choices|npc_inner|status|resolve|graph_delta)\\b[^>]*>[\\s\\S]*?(?:<\\/(?:ta|tw)_(?:noise_pad|time|speech_src|plan|hub|record|user_record|choices|npc_inner|status|resolve|graph_delta)\\s*>|$)/gi, '\\n').replace(/<graph_op\\b[^>]*>[\\s\\S]*?(?:<\\/graph_op\\s*>|$)/gi, '\\n');`,
+                `${PATCH_TAG} P12e-cliche-zh`,
+                'P12e:cliche-radar-zh'
+            );
+            k = r12e1.text;
+            const r12e2 = replaceOnce(
+                k,
+                `.replace(/<(?:ta|tw)_(?:plan|hub|record|user_record|choices|npc_inner|status|source|noise_pad|time|resolve|speech_src)\\b[^>]*>[\\s\\S]*?(?:<\\/(?:ta|tw)_(?:plan|hub|record|user_record|choices|npc_inner|status|source|noise_pad|time|resolve|speech_src)\\s*>|$)/gi, '\\n')`,
+                `/* ${PATCH_TAG} P12e-cliche-plain */ .replace(/<(?:ta|tw)_(?:plan|hub|record|user_record|choices|npc_inner|status|source|noise_pad|time|resolve|speech_src|graph_delta)\\b[^>]*>[\\s\\S]*?(?:<\\/(?:ta|tw)_(?:plan|hub|record|user_record|choices|npc_inner|status|source|noise_pad|time|resolve|speech_src|graph_delta)\\s*>|$)/gi, '\\n').replace(/<graph_op\\b[^>]*>[\\s\\S]*?(?:<\\/graph_op\\s*>|$)/gi, '\\n')`,
+                `${PATCH_TAG} P12e-cliche-plain`,
+                'P12e:cliche-radar-plain'
+            );
+            k = r12e2.text;
+            verifyScriptSyntax(k, 'TRANS-AM-kernel-patched.js');
+            kernelScript.content = k;
+            mark('P12e:kernel-cliche-radar', r12e1.changed || r12e2.changed);
+        }
     }
 
     // ---------- P6 + P7 + P8 + P11 + D4 + D6: 4_console.js ----------
@@ -515,11 +538,13 @@ function readTaBridgeSnapshot() {
   const isOn = id => Boolean(preset?.prompts?.some(p => (p.id ?? p.identifier) === id && p.enabled));
   const version = preset?.extensions?.transam_console?.presetVersion || '1.4.0.0';
   const floors = preset ? readHistoryFloors(preset) : 5;
+  const mvuMode = (typeof resolveEffectiveMvuMode === 'function' && preset) ? resolveEffectiveMvuMode(preset) : '';
   return {
     v: 1,
     presetVersion: version,
     activeTier: tier,
     tierColor: readTaTierColor(tier),
+    mvuMode,
     historyFloors: floors,
     busy: Boolean(bigSummaryBusy),
     modules: {

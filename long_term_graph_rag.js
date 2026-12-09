@@ -545,6 +545,7 @@ export class LongTermEpistemicGraph {
         const edges = this.knowledgeEdges.get(resolved);
         const present = this.messagePresence.get(floor);
         const isAbsent = Boolean(present?.size && !present.has(resolved));
+        const isSoloOwnFloor = Boolean(present && present.size === 1 && present.has(resolved));
         let isRestricted = false;
         const visibleLines = [];
         const floorFactIds = this.factsByFloor?.get(floor);
@@ -566,7 +567,7 @@ export class LongTermEpistemicGraph {
         }
         const npc = this.npcs.get(resolved);
         const npcNames = npc ? [npc.id, npc.name, ...(npc.aliases || [])].filter(Boolean) : [resolved].filter(Boolean);
-        return { resolvedNpc: resolved, npcNames, isAbsent, isRestricted, visibleLines };
+        return { resolvedNpc: resolved, npcNames, isAbsent, isRestricted, isSoloOwnFloor, visibleLines };
     }
 
     /**

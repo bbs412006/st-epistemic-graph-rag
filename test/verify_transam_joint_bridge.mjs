@@ -1071,6 +1071,21 @@ host[slot]={dispose,switchTier:switchTierImmediately};
             assert.ok(!plainAnchor.includes('ta_graph_delta') && !plainAnchor.includes('Haro Slot 8'), `${filename}: P12 非哈罗聊天的近场锚点不得注入哈罗条款`);
         }
 
+        // P12e: 套话雷达在无 <ta_zh> 的楼层中也必须完全剥离 <ta_graph_delta> 与 <graph_op>
+        if (kernelCode.includes('extractCleanProseForClicheRadar')) {
+            const cStart = kernelCode.indexOf('function extractCleanProseForClicheRadar(');
+            const cEnd = kernelCode.indexOf('\n    function ', cStart + 40);
+            assert.ok(cStart > 0 && cEnd > cStart);
+            const extractFn = new Function(`${kernelCode.slice(cStart, cEnd)}; return extractCleanProseForClicheRadar;`)();
+            const plainCleaned = extractFn('普通正文。<ta_graph_delta>{"facts":[{"content":"嘴角微微上扬的套话测试词"}]}</ta_graph_delta><graph_op>{"type":"TELL","text":"眼底闪过一丝暗芒"}</graph_op>', 'all');
+            assert.ok(plainCleaned.text.includes('普通正文'), `${filename}: P12e 正常正文应保留`);
+            assert.ok(!plainCleaned.text.includes('嘴角微微上扬') && !plainCleaned.text.includes('眼底闪过一丝'), `${filename}: P12e 无 <ta_zh> 楼层的套话雷达必须剔除 <ta_graph_delta> 与 <graph_op>`);
+            const zhCleaned = extractFn('<ta_zh>正常段落。<ta_graph_delta>{"facts":[{"content":"误放进正文里的建图块"}]}</ta_graph_delta></ta_zh>', 'all');
+            assert.ok(!zhCleaned.text.includes('误放进正文里的建图块'), `${filename}: P12e <ta_zh> 内误放的建图块也必须剔除`);
+        }
+
+        assert.ok(realHaro.content.includes('玩家未说出口的心声'), `${filename}: 静态规则必须声明玩家未说出口心声 0% 可见`);
+
         // R2-#1: 实际执行真实补丁控制台中的 bigSummaryAllEligible 过滤表达式与 ensureUnchanged 校验
         const consoleCode = patched.extensions.tavern_helper.scripts.find(s => s.content.includes('bigSummaryAllEligible')).content;
         const eligStart = consoleCode.indexOf('function bigSummaryAllEligible(');
@@ -1742,4 +1757,209 @@ host[slot]={dispose,switchTier:switchTierImmediately};
     }
 }
 
-console.log('[PASS] verify_transam_joint_bridge: all K1-K8, D1-D7, H1-H9, F8/F10 and Round-1/Round-2 42-item fixes passed');
+// 8. v1.4.1.2 深度联动收口测试（外部 MVU 提示词即时清理、单人场无前缀 <ta_inner>、玩家未说出口心声 0% 规则、补丁三红小幽灵降级与 mvuMode 透传）
+{
+    // 8.1 单人场放行无前缀 <ta_inner>，多人场/不在场/未知在场/他人前缀/<ta_npc_inner> 一律严格剥离
+    {
+        const inlineMsg = '<ta_zh>他抬眼看了看门口。<ta_inner>我得先把信藏好，不能露出破绽。</ta_inner><ta_inner>沈星：他好像察觉到了。</ta_inner></ta_zh><ta_npc_inner>无前缀尾块也必须剥离</ta_npc_inner>';
+        const soloOut = transamBridge.sanitizeTransAmBlocksForNpc(inlineMsg, {
+            npcId: '陆离',
+            npcNames: ['陆离'],
+            isAbsent: false,
+            isRestricted: false,
+            isSoloOwnFloor: true,
+            floor: 5
+        });
+        assert.ok(soloOut.includes('我得先把信藏好'), 'v1.4.1.2: 单人场应放行当前角色本人的无前缀 <ta_inner>');
+        assert.ok(!soloOut.includes('沈星：他好像察觉到了'), 'v1.4.1.2: 即使单人场，显式标注他人的 <ta_inner> 也必须剥离');
+        assert.ok(!soloOut.includes('无前缀尾块也必须剥离'), 'v1.4.1.2: 无前缀 <ta_npc_inner> 始终必须剥离');
+
+        const multiOut = transamBridge.sanitizeTransAmBlocksForNpc(inlineMsg, {
+            npcId: '陆离',
+            npcNames: ['陆离'],
+            isAbsent: false,
+            isRestricted: false,
+            isSoloOwnFloor: false,
+            floor: 5
+        });
+        assert.ok(!multiOut.includes('我得先把信藏好'), 'v1.4.1.2: 多人场/未知在场楼层必须保守剥离无前缀 <ta_inner>');
+
+        const absentOut = transamBridge.sanitizeTransAmBlocksForNpc(inlineMsg, {
+            npcId: '陆离',
+            npcNames: ['陆离'],
+            isAbsent: true,
+            isRestricted: false,
+            isSoloOwnFloor: true,
+            floor: 5
+        });
+        assert.ok(!absentOut.includes('我得先把信藏好'), 'v1.4.1.2: 不在场楼层绝不可放行无前缀 <ta_inner>');
+    }
+
+    // 8.2 端到端沙箱：GENERATION_ENDED / GENERATION_STOPPED / MESSAGE_RECEIVED 清提示 + 规则对齐 + 补丁版三红小幽灵红点降级 + mvuMode
+    {
+        let source = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
+        source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+        const prompts = new Map();
+        const handlers = new Map();
+        let lastFabState = null;
+        let mountedActions = null;
+        let readyPromise;
+        let graphInstance = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+        const settings = {
+            'st-epistemic-graph-rag': {
+                enabled: true,
+                speakerMode: 'manual',
+                activeSpeaker: '陆离',
+                recentWindowSize: 16,
+                topK: 8,
+                maskAbsentHistory: true,
+                transamWindowOwner: 'auto'
+            }
+        };
+        const context = {
+            chatId: 'v1412-chat',
+            name2: '陆离',
+            characters: [{ name: '陆离' }],
+            chat: [
+                { is_user: false, name: '陆离', is_system: true, mes: '历史小幽灵楼', extra: { epistemic_graph_hidden: true } },
+                { is_user: false, name: '陆离', mes: '<ta_zh>他低头看着茶杯。<ta_inner>今晚必须问清楚。</ta_inner></ta_zh>' },
+                { is_user: true, name: '玩家', mes: '（心想：其实我早就把钥匙换掉了）今晚茶不错。' }
+            ],
+            chatMetadata: {},
+            saveChat: async () => {},
+            saveMetadata: async () => {}
+        };
+        const patchedBridge = {
+            v: 1,
+            presetVersion: '1.4.1.2',
+            activeTier: '4H',
+            mvuMode: 'external',
+            historyFloors: 5,
+            busy: false,
+            modules: { timeline: true, historyWindow: true, haroMemory: true, pendingLedger: true },
+            on: () => () => {}
+        };
+        const sandbox = {
+            ...backfill,
+            ...ghostHide,
+            ...backendSync,
+            ...providerApi,
+            ...npcRepair,
+            ...transamBridge,
+            auditMemory: () => ({ totals: {}, conflicts: [], duplicates: [] }),
+            encryptProviderKey: async () => ({}),
+            decryptProviderKey: async () => '',
+            sameVaultBinding: () => true,
+            validVault: () => false,
+            confirmProviderSettingsSave: async () => ({ ok: true }),
+            enqueueProviderSave: async (_k, fn) => fn(),
+            ensureDisplayHideRegex: () => false,
+            createHaroFab: () => ({ mount() {}, setVisible() {}, sync(st) { lastFabState = st; } }),
+            mountMemoryWand: (a) => { mountedActions = a; return true; },
+            refreshMemoryPanel: () => {},
+            openMemoryCenter: () => true,
+            toggleMemoryCenter: () => true,
+            isMemoryCenterOpen: () => false,
+            console,
+            URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, Date,
+            toastr: { info() {}, warning() {}, error() {}, success() {} },
+            jQuery: (arg) => {
+                if (typeof arg === 'function') { readyPromise = Promise.resolve().then(arg); return; }
+                return { length: 0, on() { return this; }, val() { return this; }, text() { return this; }, prop() { return false; }, attr() { return this; } };
+            },
+            extension_settings: settings,
+            eventSource: { on: (e, h) => handlers.set(e, h), makeLast: () => {} },
+            event_types: {
+                CHAT_CHANGED: 'chat_changed',
+                MESSAGE_RECEIVED: 'message_received',
+                GENERATION_ENDED: 'generation_ended',
+                GENERATION_STOPPED: 'generation_stopped',
+                CHAT_COMPLETION_SETTINGS_READY: 'chat_completion_settings_ready'
+            },
+            extension_prompt_types: { IN_CHAT: 1 },
+            setExtensionPrompt: (k, v) => prompts.set(k, v),
+            getRequestHeaders: () => ({}),
+            saveSettings: async () => {},
+            saveSettingsDebounced: () => {},
+            getContext: () => context,
+            GraphStorage: class { async loadGraph() { return null; } async saveGraph() {} async deleteGraph() {} },
+            EmbeddingService: class { async embedText() { return null; } },
+            LongTermEpistemicGraph: class { constructor() { graphInstance = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false })); return graphInstance; } },
+            importGraphJsonImpl: async () => ({}),
+            exportGraphJsonImpl: () => '{}',
+            document: { getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] },
+            navigator: { clipboard: { writeText: async () => {} } },
+            setTimeout: () => 0,
+            __taBridge__: patchedBridge,
+            __taCoreKernel__: { installed: true },
+            globalThis: null
+        };
+        sandbox.globalThis = sandbox;
+        vm.runInNewContext(source, sandbox, { filename: 'index.js' });
+        await readyPromise;
+        await handlers.get('chat_changed')();
+
+        // 补丁版三红下：有历史小幽灵楼层，但不需要红点告警，且 mvuMode='external' 正确透传
+        const stPatched = mountedActions.getState().inspector.transam;
+        assert.equal(stPatched.patched, true);
+        assert.equal(stPatched.mvuMode, 'external', 'v1.4.1.2: 必须透传三红的 mvuMode');
+        assert.equal(stPatched.blockingHiddenFloors.length, 1);
+        assert.equal(stPatched.blockingHiddenNeedsAction, false, 'v1.4.1.2: 补丁版三红下小幽灵楼层不应标记为阻塞待办');
+        assert.equal(lastFabState?.badgeCount, 0, 'v1.4.1.2: 补丁版三红下历史小幽灵楼层不得点亮悬浮球红点');
+        assert.equal(sandbox.__haroMemory__?.status?.().blockingHiddenCount, 0);
+
+        // 切为未打补丁三红（仅 __taCoreKernel__，无 __taBridge__）时，小幽灵楼层恢复为需要告警
+        delete sandbox.__taBridge__;
+        await handlers.get('chat_changed')();
+        const stUnpatched = mountedActions.getState().inspector.transam;
+        assert.equal(stUnpatched.detected, true);
+        assert.equal(stUnpatched.patched, false);
+        assert.equal(stUnpatched.blockingHiddenNeedsAction, true, 'v1.4.1.2: 原版未打补丁三红仍必须告警小幽灵阻塞');
+        assert.equal(lastFabState?.badgeCount, 1, 'v1.4.1.2: 原版未打补丁三红下悬浮球红点应计入阻塞楼层');
+
+        // 切回补丁版三红，验证单人场无前缀 <ta_inner> 放行、动态约束含 Slot 8 & 玩家心声 0% 红线，以及回复收尾立刻清空提示词
+        sandbox.__taBridge__ = patchedBridge;
+        await handlers.get('chat_changed')();
+        graphInstance.registerNpc('陆离');
+        graphInstance.messagePresence.set(1, new Set(['陆离']));
+        const copy = context.chat.map(m => ({ ...m }));
+        await sandbox.epistemicGraphInterceptor(copy, 8192, () => {}, 'normal');
+        const buildPrompt = prompts.get('epistemic_graph_rag_build') || '';
+        assert.ok(buildPrompt.includes('Slot 8'), 'v1.4.1.2: [HARO TURN CONSTRAINTS] 必须使用 Slot 8 位置描述');
+        assert.ok(buildPrompt.includes('未说出口的心理活动'), 'v1.4.1.2: [HARO TURN CONSTRAINTS] 必须声明玩家未说出口心声 0% 可见');
+        assert.ok(sandbox.buildGraphRulesText().includes('Unvoiced user thoughts'), 'v1.4.1.2: 完整建图规则必须声明 Unvoiced user thoughts 0% 可见');
+
+        // 单人场出站保留无前缀 <ta_inner>
+        const outSolo = {
+            type: 'normal',
+            messages: [{ role: 'assistant', __taFloor: 1, content: '<ta_zh>他低头看着茶杯。<ta_inner>今晚必须问清楚。</ta_inner></ta_zh>' }]
+        };
+        await handlers.get('chat_completion_settings_ready')(outSolo);
+        assert.ok(outSolo.messages[0].content.includes('今晚必须问清楚'), 'v1.4.1.2: 单人场出站应保留当前角色本人的无前缀 <ta_inner>');
+
+        // MESSAGE_RECEIVED / GENERATION_ENDED / GENERATION_STOPPED 立刻清空生成期注入，防止外部 MVU 二次请求带入残留提示
+        assert.ok((prompts.get('epistemic_graph_rag_build') || '').length > 0);
+        await handlers.get('message_received')(1);
+        assert.equal(prompts.get('epistemic_graph_rag'), '', 'v1.4.1.2: MESSAGE_RECEIVED 必须同步清空残留记忆注入');
+        assert.equal(prompts.get('epistemic_graph_rag_build'), '', 'v1.4.1.2: MESSAGE_RECEIVED 必须同步清空残留建图约束');
+
+        await sandbox.epistemicGraphInterceptor(context.chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
+        assert.ok((prompts.get('epistemic_graph_rag_build') || '').length > 0);
+        handlers.get('generation_stopped')();
+        assert.equal(prompts.get('epistemic_graph_rag_build'), '', 'v1.4.1.2: GENERATION_STOPPED 必须清空残留提示词');
+
+        await sandbox.epistemicGraphInterceptor(context.chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
+        assert.ok((prompts.get('epistemic_graph_rag_build') || '').length > 0);
+        handlers.get('generation_ended')();
+        assert.equal(prompts.get('epistemic_graph_rag_build'), '', 'v1.4.1.2: GENERATION_ENDED 必须清空残留提示词');
+    }
+
+    // 8.3 核对 memory_panel.js 对补丁版三红小幽灵的温和蓝色横幅与 MVU 胶囊
+    {
+        const panelSrc = fs.readFileSync(new URL('../memory_panel.js', import.meta.url), 'utf8');
+        assert.ok(panelSrc.includes('补丁版三红大总结会自动纳入并接管隐藏归属'), 'v1.4.1.2: 补丁版三红横幅必须降级为温和说明');
+        assert.ok(panelSrc.includes('MVU：外部二次更新'), 'v1.4.1.2: 总览胶囊应展示外部 MVU 状态');
+    }
+}
+
+console.log('[PASS] verify_transam_joint_bridge: all K1-K8, D1-D7, H1-H9, F8/F10, Round-1/Round-2 42-item fixes and v1.4.1.2 deep integration passed');

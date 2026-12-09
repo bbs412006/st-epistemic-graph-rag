@@ -1573,6 +1573,8 @@ function renderTransamPillsHtml(ta) {
     pills.push(`<span class="egm-ta-pill ${ta.coordinated ? 'is-info' : ''}">窗口：${ta.coordinated ? (ta.historyFloors != null ? `三红 ${ta.historyFloors} 楼` : '三红协调') : '哈罗自管'}</span>`);
     pills.push(`<span class="egm-ta-pill ${ta.book ? 'is-ok' : ''}">总结书：${escapeHtml(ta.book || '未绑定')}</span>`);
     if (ta.modules?.haroMemory) pills.push(`<span class="egm-ta-pill is-ok">规则拆分：已启用</span>`);
+    if (ta.mvuMode === 'external') pills.push(`<span class="egm-ta-pill is-info">MVU：外部二次更新</span>`);
+    else if (ta.mvuMode === 'managed') pills.push(`<span class="egm-ta-pill is-info">MVU：内置托管</span>`);
     if (ta.busy) pills.push(`<span class="egm-ta-pill is-warn">三红大总结运行中</span>`);
     return pills.join('');
 }
@@ -1592,12 +1594,21 @@ function renderBridgeBanner(panel, inspector) {
         </div>`);
     }
     if (ta.detected && Array.isArray(ta.blockingHiddenFloors) && ta.blockingHiddenFloors.length > 0) {
-        rows.push(`<div class="egm-banner-row is-warn">
-          <span>⚠️ 检测到 ${ta.blockingHiddenFloors.length} 个哈罗小幽灵楼层，可能被三红大总结跳过，建议释放给三红统一归档。</span>
+        if (ta.patched) {
+            rows.push(`<div class="egm-banner-row is-info">
+          <span>ℹ️ 检测到 ${ta.blockingHiddenFloors.length} 个历史哈罗小幽灵楼层：补丁版三红大总结会自动纳入并接管隐藏归属，也可手动提前释放。</span>
+          <div class="egm-actions">
+            <button class="menu_button egm-btn-sm" type="button" data-action="releaseBlockingFloors">提前释放</button>
+          </div>
+        </div>`);
+        } else {
+            rows.push(`<div class="egm-banner-row is-warn">
+          <span>⚠️ 检测到 ${ta.blockingHiddenFloors.length} 个哈罗小幽灵楼层，可能被原版三红大总结跳过，建议释放给三红统一归档。</span>
           <div class="egm-actions">
             <button class="menu_button egm-btn-sm egm-btn-warn" type="button" data-action="releaseBlockingFloors">一键释放</button>
           </div>
         </div>`);
+        }
     }
     if (Array.isArray(ta.invalidatedBatches) && ta.invalidatedBatches.length > 0) {
         const latest = ta.invalidatedBatches[ta.invalidatedBatches.length - 1];
@@ -1658,7 +1669,7 @@ function renderOverviewTab(panel, state) {
     if (todosNode) {
         const todos = [];
         if (ta.pendingSync) todos.push(`<li>📦 三红大总结新增 ${ta.pendingSync.count || 0} 楼，等待手动增量同步。</li>`);
-        if (ta.detected && ta.blockingHiddenFloors?.length) todos.push(`<li>⚠️ 有 ${ta.blockingHiddenFloors.length} 个哈罗小幽灵楼阻塞三红大总结，可在设置或横幅一键释放。</li>`);
+        if (ta.detected && !ta.patched && ta.blockingHiddenFloors?.length) todos.push(`<li>⚠️ 有 ${ta.blockingHiddenFloors.length} 个哈罗小幽灵楼可能阻塞原版三红大总结，可在设置或横幅一键释放。</li>`);
         if (ta.report?.stale > 0) todos.push(`<li>🔄 有 ${ta.report.stale} 条已转换三红总结已过期，建议同步更新。</li>`);
         if (ta.report?.stalePersonalRepair > 0) todos.push(`<li>👤 有 ${ta.report.stalePersonalRepair} 条单人物总结补缺已过期，建议核对。</li>`);
         if (ta.invalidatedBatches?.length) todos.push(`<li>🗑️ 有 ${ta.invalidatedBatches.length} 个三红批次因删楼失效，相关记忆已标为来源已删。</li>`);
@@ -1812,7 +1823,9 @@ export function refreshMemoryPanel() {
     if (taConflictAlert) {
         taConflictAlert.hidden = !(ta?.detected && blockingCount > 0);
         if (ta?.detected && blockingCount > 0) {
-            taConflictAlert.textContent = `⚠️ 有 ${blockingCount} 个由哈罗隐藏的小幽灵楼层，会被三红大总结跳过，建议点击下方「一键释放阻塞楼层」。`;
+            taConflictAlert.textContent = ta.patched
+                ? `ℹ️ 有 ${blockingCount} 个历史哈罗小幽灵楼层：当前已使用补丁版三红预设，大总结会自动纳入并接管隐藏归属，也可点下方按钮手动提前释放。`
+                : `⚠️ 有 ${blockingCount} 个由哈罗隐藏的小幽灵楼层，可能被原版三红大总结跳过，建议点击下方「一键释放阻塞楼层」。`;
         }
     }
     if (releaseBtn) releaseBtn.hidden = !(ta?.detected && blockingCount > 0);
