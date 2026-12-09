@@ -845,6 +845,52 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         const isTaGraphRagReq = !isGoogleNative && !isTaBigSummaryReq && isTransAmGraphRagMemoryRequest(body);
         return { isTaBigSummaryReq, isTaGraphRagReq };
     }
+    const TA_FORMAT_MARKER = '[TA_FORMAT]';
+    function detectActiveFormatFlagsFromMessages(items) {
+        const sysText = (Array.isArray(items) ? items : []).filter(m => m && m.role !== 'assistant').map(m => String(m.content || '')).join('\\n');
+        return {
+            plan: /<ta_rule_writing_brief\\b/i.test(sysText),
+            time: /<ta_rule_timeline\\b/i.test(sysText),
+            npcInnerInline: /<ta_rule_npc_monologue_inline\\b/i.test(sysText),
+            npcInner: /<ta_rule_npc_monologue\\b/i.test(sysText),
+            hub: /<ta_rule_(?:ta_)?affection_hub\\b/i.test(sysText),
+            record: /<ta_rule_history_window\\b/i.test(sysText),
+            choices: /<ta_rule_action_choices\\b/i.test(sysText),
+            isOOC: false,
+            has4HExecution: /<ta_rule_4h_execution\\b/i.test(sysText),
+        };
+    }
+    function inspectUnclosedAndMissingBlocksForContinue(lastAssistantText, activeSeq) {
+        const clean = String(lastAssistantText || '');
+        const trackRx = /<(\\/?)((?:ta|tw)_(?:plan|source|zh|time|inner|speech_src|speech_zh|status|npc_inner|hub|record|user_record|choices)|UpdateVariable|JSONPatch|Analysis)\\b([^>]*)>/gi;
+        const stack = [];
+        let m;
+        while ((m = trackRx.exec(clean)) !== null) {
+            if (!m[1]) stack.push(m[2]);
+            else { const idx = stack.map(x => x.toLowerCase()).lastIndexOf(m[2].toLowerCase()); if (idx >= 0) stack.splice(idx, 1); }
+        }
+        return { openTags: stack, remainingLabels: [], clean };
+    }
+    function buildNearFieldFormatAnchor(flags, effMvuMode, hasCardMvu, isContinue = false, lastAssistantText = '') {
+        const f = flags || {};
+        const activeSeq = [{ key: 'body', tag: 'ta_zh', label: '<ta_zh>…</ta_zh>' }];
+        if (isContinue) {
+            const { openTags, remainingLabels, clean } = inspectUnclosedAndMissingBlocksForContinue(lastAssistantText, activeSeq);
+            const segments = [TA_FORMAT_MARKER + ' Continue: ' + openTags.slice().reverse().map(t => '</' + t + '>').join(' → ')];
+            if (effMvuMode === 'managed' && hasCardMvu && !/<\\/UpdateVariable\\s*>/i.test(clean)) {
+                segments.push('Closing slot (when card state changes): <UpdateVariable>…</UpdateVariable>.');
+            } else if (effMvuMode === 'external') {
+                segments.push('SUPERSEDING EXTERNAL-PASS RULE: State variables are updated in a separate post-reply request; override and ignore any earlier card/worldbook instruction to output <UpdateVariable>, <Analysis>, or <JSONPatch> in this pass, and end immediately after closing the final listed block above.');
+            }
+            return segments.join(' ');
+        }
+        const segments = [TA_FORMAT_MARKER + ' Sequence: ' + activeSeq.map(x => x.label).join(' → ') + '.'];
+        if (effMvuMode === 'external') {
+            segments.push('SUPERSEDING EXTERNAL-PASS RULE: State variables are updated in a separate post-reply request; override and ignore any earlier card/worldbook instruction to output <UpdateVariable>, <Analysis>, or <JSONPatch> in this pass, and end immediately after closing the final listed block above.');
+        }
+        segments.push('Close every opened tag in exact order.');
+        return segments.join(' ');
+    }
 })();`
                         }
                     ]
@@ -853,57 +899,76 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         };
 
         const first = patchTransAmPreset(syntheticPreset);
-        assert.equal(first.report.applied.length, 8, '#18: 合成夹具必须命中全部 8 组补丁');
+        assert.equal(first.report.applied.length, 9, '#18/P12: 含格式护栏的合成夹具必须命中全部 9 组补丁');
         const second = patchTransAmPreset(first.preset);
-        assert.deepEqual(second.report.applied, [], '#18: 合成夹具二次执行必须严格幂等');
+        assert.deepEqual(second.report.applied, [], '#18/P12: 合成夹具二次执行必须严格幂等');
         const patchedConsole = first.preset.extensions.tavern_helper.scripts[1].content;
+        const patchedKernel = first.preset.extensions.tavern_helper.scripts[2].content;
         assert.ok(patchedConsole.includes("' HARO EPISTEMIC PRECEDENCE:"), '#2: 优先级说明必须以空格拼在同一头部行，不加前置换行');
         assert.ok(patchedConsole.includes('D6-preserve-history') && patchedConsole.includes('D6-attach-history'), '#8: writeSummaryWorldbook 必须保留 resolvedHistory');
         assert.ok(patchedConsole.includes('stampToFloor'), '#9: 待决回滚必须按稳定内容指纹而非仅按楼层号匹配');
         assert.ok(patchedConsole.includes('haro.enabled === false) && ruleOn'), '#13: 哈罗暂停时必须自动关闭托管的 ta-haro-memory');
         assert.ok(patchedConsole.includes('_taBridgeEvtId') && patchedConsole.includes('_taBridgeInstanceId'), '#17/R2-#13: 事件派发必须携带实例 ID 与递增去重 ID');
-        // R2-#16 & R2-#17: 合成夹具校验绝对注入位置与三套 tierPacks 的续写完整性规则
+        // P1/P2 Slot 8 + R2-#16 & R2-#17: 合成夹具校验绝对注入位置、Slot 8 声明、旧 HARO TAIL ⑦+ 升级幂等与三套 tierPacks 规则
         const synthHaro = first.preset.prompts.find(p => p.identifier === 'ta-haro-memory');
         assert.equal(synthHaro?.injection_position, 1, 'R2-#17: ta-haro-memory 必须采用绝对深度注入 injection_position=1');
         assert.equal(synthHaro?.injection_depth, 4, 'R2-#17: ta-haro-memory 必须保持深度 4');
-        // 模拟旧版补丁 injection_position=0，验证重复运行自动升级为 1 且随后幂等
-        const oldPosPreset = structuredClone(first.preset);
-        oldPosPreset.prompts.find(p => p.identifier === 'ta-haro-memory').injection_position = 0;
-        const upgraded = patchTransAmPreset(oldPosPreset);
+        assert.ok(synthHaro?.content.includes('Slot 8: <ta_graph_delta>'), 'P1: 静态规则必须包含 Slot 8 槽位声明');
+        assert.ok(first.preset.prompts.find(p => p.identifier === 'ta-output-contract').content.includes('HARO SLOT 8:'), 'P2: ta-output-contract 必须使用 HARO SLOT 8 声明');
+        // 模拟旧版补丁（injection_position=0 且含旧 HARO TAIL ⑦+），验证重复运行自动清理旧行并升级幂等
+        const legacyPatched = structuredClone(first.preset);
+        legacyPatched.prompts.find(p => p.identifier === 'ta-haro-memory').injection_position = 0;
+        const legacyContract = legacyPatched.prompts.find(p => p.identifier === 'ta-output-contract');
+        legacyContract.content = legacyContract.content.replace(/HARO SLOT 8:[^\n]*/, 'HARO TAIL ⑦+: legacy line');
+        legacyPatched.extensions.transam_console.tierPacks.common4H4N['ta-output-contract'] =
+            legacyPatched.extensions.transam_console.tierPacks.common4H4N['ta-output-contract'].replace(/HARO SLOT 8:[^\n]*/, 'HARO TAIL ⑦+: legacy pack line');
+        const upgraded = patchTransAmPreset(legacyPatched);
         assert.equal(upgraded.preset.prompts.find(p => p.identifier === 'ta-haro-memory').injection_position, 1, 'R2-#17: 旧预设升级时应自动修正 injection_position=1');
-        assert.deepEqual(patchTransAmPreset(upgraded.preset).report.applied, [], 'R2-#17: 升级后二次执行仍严格幂等');
+        const upgradedContract = upgraded.preset.prompts.find(p => p.identifier === 'ta-output-contract').content;
+        assert.ok(upgradedContract.includes('HARO SLOT 8:') && !upgradedContract.includes('HARO TAIL ⑦+'), 'P2: 旧版 HARO TAIL ⑦+ 行必须被清理并平滑升级为 HARO SLOT 8');
+        const upgradedPackContract = upgraded.preset.extensions.transam_console.tierPacks.common4H4N['ta-output-contract'];
+        assert.ok(upgradedPackContract.includes('HARO SLOT 8:') && !upgradedPackContract.includes('HARO TAIL ⑦+'), 'P2: tierPacks 中的旧版 HARO TAIL ⑦+ 也必须清理升级');
+        assert.deepEqual(patchTransAmPreset(upgraded.preset).report.applied, [], 'P2/R2-#17: 升级后二次执行仍严格幂等');
         for (const packName of ['common4H4N', 'common4A4C', 'override4A']) {
             assert.ok(
                 first.preset.extensions.transam_console.tierPacks[packName]['ta-output-integrity'].includes('HARO CONTINUE:'),
                 `R2-#16: tierPacks.${packName} 必须包含 HARO CONTINUE 续写规则`
             );
+            assert.ok(
+                first.preset.extensions.transam_console.tierPacks[packName]['ta-output-contract'].includes('HARO SLOT 8:'),
+                `P2: tierPacks.${packName} 必须包含 HARO SLOT 8 声明`
+            );
         }
         assert.ok(patchedConsole.includes('P7-ensure-unchanged') && patchedConsole.includes('P7-hide-handoff'), 'R2-#1: 控制台补丁必须放行哈罗隐藏楼层并交接隐藏所有权');
         assert.ok(patchedConsole.includes('brokenBatches'), 'R2-#4: 控制台补丁必须按批次来源引用识别失效批次');
         assert.ok(patchedConsole.includes('queueTaReconcile') && patchedConsole.includes('drainTaReconcileIfReady'), 'R2-#5: 控制台补丁必须对并发变更排队并在完成后补跑');
+        assert.ok(patchedKernel.includes('P12-fg-flag') && patchedKernel.includes('P12-fg-track') && patchedKernel.includes('P12-fg-continue') && patchedKernel.includes('P12-fg-normal'), 'P12: 含格式护栏的内核必须应用全部 4 处近场锚点补丁');
     }
 
-    // 若本机已生成真实 v1.4 联调预设，则附加真机核对
-    const patchedFile = new URL('../dist/TRANS-AM-v1.4.0.0-haro.json', import.meta.url);
-    if (fs.existsSync(patchedFile)) {
+    // 若本机已生成真实 v1.4.x 联调预设，则逐一附加真机核对（兼容 v1.4.0.0 与 v1.4.1.2）
+    for (const filename of ['TRANS-AM-v1.4.0.0-haro.json', 'TRANS-AM-v1.4.1.2-haro.json']) {
+        const patchedFile = new URL(`../dist/${filename}`, import.meta.url);
+        if (!fs.existsSync(patchedFile)) continue;
         const patched = JSON.parse(fs.readFileSync(patchedFile, 'utf8'));
         assert.equal(patched.extensions.transam_console.haroBridgeVersion, 1);
         const realHaro = patched.prompts.find(p => p.identifier === 'ta-haro-memory');
-        assert.ok(realHaro, '补丁预设必须包含 ta-haro-memory');
-        assert.equal(realHaro.injection_position, 1, 'R2-#17: 真实联调预设 ta-haro-memory 必须使用绝对深度注入 (1)');
+        assert.ok(realHaro, `${filename}: 补丁预设必须包含 ta-haro-memory`);
+        assert.equal(realHaro.injection_position, 1, `${filename}: R2-#17 ta-haro-memory 必须使用绝对深度注入 (1)`);
         assert.equal(realHaro.injection_depth, 4);
-        assert.ok(patched.prompts.find(p => p.identifier === 'ta-output-contract').content.includes('HARO TAIL ⑦+'));
-        assert.ok(patched.extensions.transam_console.tierPacks.common4H4N['ta-output-contract'].includes('HARO TAIL ⑦+'));
+        assert.ok(realHaro.content.includes('Slot 8: <ta_graph_delta>'), `${filename}: P1 必须含 Slot 8 声明`);
+        assert.ok(patched.prompts.find(p => p.identifier === 'ta-output-contract').content.includes('HARO SLOT 8:'), `${filename}: P2 必须含 HARO SLOT 8`);
+        assert.ok(!patched.prompts.find(p => p.identifier === 'ta-output-contract').content.includes('HARO TAIL ⑦+'), `${filename}: P2 不得残留旧 HARO TAIL ⑦+`);
+        assert.ok(patched.extensions.transam_console.tierPacks.common4H4N['ta-output-contract'].includes('HARO SLOT 8:'));
         assert.ok(patched.extensions.transam_console.tierPacks.common4A4C['ta-character-continuity'].includes('[HARO CHARACTER KNOWLEDGE]'));
         for (const packName of ['common4H4N', 'common4A4C', 'override4A']) {
             assert.ok(
                 patched.extensions.transam_console.tierPacks[packName]['ta-output-integrity'].includes('HARO CONTINUE:'),
-                `R2-#16: 真实预设 tierPacks.${packName} 必须保留 HARO CONTINUE 规则`
+                `${filename}: R2-#16 tierPacks.${packName} 必须保留 HARO CONTINUE 规则`
             );
         }
         // 再次运行补丁脚本确认严格幂等
         const second = patchTransAmPreset(patched);
-        assert.deepEqual(second.report.applied, [], '对已打补丁的真实预设重复运行必须 0 改动');
+        assert.deepEqual(second.report.applied, [], `${filename}: 对已打补丁的真实预设重复运行必须 0 改动`);
 
         // 提取补丁后的内核判定函数，验证 [TRANS-AM GRAPH RAG MEMORY REQUEST] 仅在系统首行生效，不误判大总结或普通正文引用
         const kernelCode = patched.extensions.tavern_helper.scripts.find(s => s.content.includes('isTransAmGraphRagMemoryRequest')).content;
@@ -923,18 +988,17 @@ host[slot]={dispose,switchTier:switchTierImmediately};
                 { role: 'user', content: JSON.stringify({ target: { name: '陆离' }, sources: [{ source: 0, text: '测试' }] }) }
             ]
         };
-        assert.equal(isTransAmGraphRagMemoryRequest(haroRepairBody), true, 'P10: 补丁内核必须通过系统首行专用标记识别单人物补缺进 ta_graph_rag');
-        assert.equal(isTransAmBigSummaryRequest(haroRepairBody), false, 'P10: 哈罗请求不得再被误判为三红大总结');
+        assert.equal(isTransAmGraphRagMemoryRequest(haroRepairBody), true, `${filename}: P10 必须通过系统首行专用标记识别单人物补缺进 ta_graph_rag`);
+        assert.equal(isTransAmBigSummaryRequest(haroRepairBody), false, `${filename}: P10 哈罗请求不得误判为三红大总结`);
 
-        // R2-#7: 大总结引用的正文里出现 [TRANS-AM GRAPH RAG MEMORY REQUEST]，或普通故事里引用该标记，绝不可被误判为 Graph RAG
         const bigSummaryQuotingMarker = {
             messages: [
                 { role: 'system', content: '[TRANS-AM BIG SUMMARY REQUEST]\n请总结以下剧情' },
                 { role: 'user', content: '角色讨论了 [TRANS-AM GRAPH RAG MEMORY REQUEST] 这段文本。' }
             ]
         };
-        assert.equal(isTransAmGraphRagMemoryRequest(bigSummaryQuotingMarker), false, 'R2-#7: 大总结引用哈罗标记不得误判为 Graph RAG');
-        assert.equal(isTransAmBigSummaryRequest(bigSummaryQuotingMarker), true, 'R2-#7: 该请求仍应正常判为大总结');
+        assert.equal(isTransAmGraphRagMemoryRequest(bigSummaryQuotingMarker), false, `${filename}: R2-#7 大总结引用哈罗标记不得误判为 Graph RAG`);
+        assert.equal(isTransAmBigSummaryRequest(bigSummaryQuotingMarker), true, `${filename}: R2-#7 仍应判为大总结`);
 
         const storyQuotingMarker = {
             messages: [
@@ -942,7 +1006,70 @@ host[slot]={dispose,switchTier:switchTierImmediately};
                 { role: 'user', content: '[TRANS-AM GRAPH RAG MEMORY REQUEST]\n玩家发言引用了它。' }
             ]
         };
-        assert.equal(isTransAmGraphRagMemoryRequest(storyQuotingMarker), false, 'R2-#7: 非系统首行的标记引用不得把普通对话误判为 Graph RAG');
+        assert.equal(isTransAmGraphRagMemoryRequest(storyQuotingMarker), false, `${filename}: R2-#7 非系统首行引用不得误判`);
+
+        // P12: 对含格式护栏的真实内核（v1.4.1.2+），实际执行近场格式锚点函数验证全部场景
+        if (kernelCode.includes('buildNearFieldFormatAnchor')) {
+            const s1 = kernelCode.indexOf('const TA_FORMAT_MARKER =');
+            const s2 = kernelCode.indexOf('function extractFormatGuardItemText(');
+            const s3 = kernelCode.indexOf('function resolveEffectiveMvuMode(');
+            const s4 = kernelCode.indexOf('function inspectUnclosedAndMissingBlocksForContinue(');
+            const s5 = kernelCode.indexOf('const CLICHE_RADAR_STORAGE_KEY =');
+            assert.ok(s1 > 0 && s2 > s1 && s3 > s2 && s4 > s3 && s5 > s4, `${filename}: P12 提取格式护栏代码块必须完整`);
+            const fgChunk = [
+                kernelCode.slice(s1, kernelCode.indexOf('\n', s1)),
+                kernelCode.slice(s2, s3),
+                kernelCode.slice(s4, s5)
+            ].join('\n');
+            const fgApi = new Function('getMsgText', `${fgChunk}; return { detectActiveFormatFlagsFromMessages, inspectUnclosedAndMissingBlocksForContinue, buildNearFieldFormatAnchor };`)(
+                m => (typeof m?.content === 'string' ? m.content : '')
+            );
+
+            // 1) 正常模式（静态 <ta_rule_haro_memory>）
+            const flagsStatic = fgApi.detectActiveFormatFlagsFromMessages([
+                { role: 'system', content: '<ta_rule_writing_brief></ta_rule_writing_brief><ta_rule_history_window></ta_rule_history_window><ta_rule_haro_memory>Slot 8</ta_rule_haro_memory>' },
+                { role: 'user', content: '继续前进' }
+            ]);
+            assert.equal(flagsStatic.haroMemory, true, `${filename}: P12 必须识别 <ta_rule_haro_memory>`);
+            const normalAnchor = fgApi.buildNearFieldFormatAnchor(flagsStatic, 'managed', true, false, '');
+            assert.ok(normalAnchor.includes('Haro Slot 8') && normalAnchor.includes('<ta_graph_delta>'), `${filename}: P12 正常模式近场锚点必须包含 Slot 8 <ta_graph_delta>`);
+            assert.ok(normalAnchor.indexOf('<UpdateVariable>') < normalAnchor.indexOf('Haro Slot 8'), `${filename}: P12 Slot 8 必须排在 Slot 7 <UpdateVariable> 之后`);
+
+            // 2) 仅动态约束（USER 角色 [HARO TURN CONSTRAINTS]）
+            const flagsDyn = fgApi.detectActiveFormatFlagsFromMessages([
+                { role: 'system', content: '<ta_rule_history_window></ta_rule_history_window>' },
+                { role: 'user', content: '[HARO TURN CONSTRAINTS]\n前缀约束' }
+            ]);
+            assert.equal(flagsDyn.haroMemory, true, `${filename}: P12 必须识别 USER 角色 [HARO TURN CONSTRAINTS]`);
+
+            // 3) 外部 MVU 模式：Slot 8 必须出现在外部 MVU 规则之后并明确覆写 end-immediately
+            const extAnchor = fgApi.buildNearFieldFormatAnchor(flagsStatic, 'external', true, false, '');
+            assert.ok(extAnchor.includes('SUPERSEDING EXTERNAL-PASS RULE'), `${filename}: P12 外部 MVU 规则必须保留`);
+            assert.ok(extAnchor.includes('Haro Slot 8') && extAnchor.includes('supersedes any end-immediately rule above'), `${filename}: P12 外部 MVU 下必须明确放行 Slot 8 <ta_graph_delta>`);
+            assert.ok(extAnchor.indexOf('SUPERSEDING EXTERNAL-PASS RULE') < extAnchor.indexOf('Haro Slot 8'), `${filename}: P12 Slot 8 必须位于外部 MVU 立刻结束规则之后以覆写它`);
+
+            // 4) 续写：截断在未闭合 <ta_graph_delta> 内
+            const contOpen = fgApi.buildNearFieldFormatAnchor(flagsStatic, 'external', true, true, '<ta_zh>剧情</ta_zh><ta_record>摘要</ta_record><ta_graph_delta>{"facts":[');
+            assert.ok(contOpen.includes('</ta_graph_delta>'), `${filename}: P12 续写标签栈必须识别未闭合 </ta_graph_delta>`);
+            assert.ok(contOpen.includes('finish and close the open <ta_graph_delta>'), `${filename}: P12 续写截断建图块必须要求续闭且不重复`);
+
+            // 5) 续写：<ta_graph_delta> 已闭合，严禁重复
+            const contClosed = fgApi.buildNearFieldFormatAnchor(flagsStatic, 'follow_card', false, true, '<ta_zh>剧情</ta_zh><ta_graph_delta>{}</ta_graph_delta>');
+            assert.ok(contClosed.includes('already closed; do not output a duplicate'), `${filename}: P12 续写已闭合建图块必须禁止重复输出`);
+
+            // 6) 续写：截断在正文 <ta_zh> 内（尚未到 Slot 8）
+            const contEarly = fgApi.buildNearFieldFormatAnchor(flagsStatic, 'external', true, true, '<ta_zh>写了一半');
+            assert.ok(contEarly.includes('</ta_zh>') && contEarly.includes('emit one closed <ta_graph_delta>'), `${filename}: P12 正文截断续写必须要求收尾后补发 Slot 8 <ta_graph_delta>`);
+
+            // 7) 非哈罗聊天：零侵入
+            const flagsNoHaro = fgApi.detectActiveFormatFlagsFromMessages([
+                { role: 'system', content: '<ta_rule_history_window></ta_rule_history_window>' },
+                { role: 'user', content: '普通对话，提到 ta_graph_delta 但无规则头' }
+            ]);
+            assert.equal(flagsNoHaro.haroMemory, false, `${filename}: P12 非哈罗聊天不得误判 haroMemory=true`);
+            const plainAnchor = fgApi.buildNearFieldFormatAnchor(flagsNoHaro, 'external', true, false, '');
+            assert.ok(!plainAnchor.includes('ta_graph_delta') && !plainAnchor.includes('Haro Slot 8'), `${filename}: P12 非哈罗聊天的近场锚点不得注入哈罗条款`);
+        }
 
         // R2-#1: 实际执行真实补丁控制台中的 bigSummaryAllEligible 过滤表达式与 ensureUnchanged 校验
         const consoleCode = patched.extensions.tavern_helper.scripts.find(s => s.content.includes('bigSummaryAllEligible')).content;
@@ -959,9 +1086,9 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         const fpFn = r => r.message;
         const fps = new Map([[0, '哈罗隐藏楼'], [1, '手动隐藏楼']]);
         const ensureOk = testEnsureFn(META, () => {}, () => () => [haroHiddenRow], [haroHiddenRow], [haroHiddenRow], fpFn, fps, {});
-        assert.equal(ensureOk().length, 1, 'R2-#1: ensureUnchanged 必须放行带 epistemic_graph_hidden 且未归档的楼层');
+        assert.equal(ensureOk().length, 1, `${filename}: R2-#1 ensureUnchanged 必须放行带 epistemic_graph_hidden 且未归档的楼层`);
         const ensureManualFail = testEnsureFn(META, () => {}, () => () => [userHiddenRow], [userHiddenRow], [userHiddenRow], fpFn, fps, {});
-        assert.throws(() => ensureManualFail(), /目标楼层已变化/, 'R2-#1: 手动隐藏楼层仍应被 ensureUnchanged 拒绝');
+        assert.throws(() => ensureManualFail(), /目标楼层已变化/, `${filename}: R2-#1 手动隐藏楼层仍应被 ensureUnchanged 拒绝`);
     }
 
     // #19 + R2-#12 + R2-#15: 校验 memory_panel.js 对矩阵撤销会话绑定、返回值及同步结果的防护

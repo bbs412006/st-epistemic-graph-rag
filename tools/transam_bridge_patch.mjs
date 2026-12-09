@@ -22,8 +22,9 @@ const PATCH_TAG = 'haro-bridge v1';
 
 const HARO_STATIC_RULE_CONTENT = `<ta_rule_haro_memory>
 <!-- ${PATCH_TAG} -->
+Slot 8: <ta_graph_delta> trailing graph block after all story/side/update blocks and before <ta_resolve>.
 【哈罗记忆库联调建图规则（固定静态部分，仅在 ta-haro-memory 启用时生效）】
-1. 位置与次数：在正文及已启用的三红尾部块（</ta_record>、</ta_choices>、</UpdateVariable>、<!-- <tableEdit> -->）之后、</ta_resolve> 之前，输出且仅输出一次闭合的 <ta_graph_delta>{...}</ta_graph_delta>（绝不放在代码块围栏内，不复述规则）。
+1. 位置与次数（Slot 8）：在正文及所有已启用的三红侧栏/尾部块（</ta_record>、</ta_choices>、</UpdateVariable>、<!-- <tableEdit> --> 等）之后、</ta_resolve> 之前，输出且仅输出一次闭合的 <ta_graph_delta>{...}</ta_graph_delta>（绝不放在代码块围栏内，不复述规则）。
 2. JSON 结构：
 {"present":["本场实际在场人物"],"trackedNpcs":["本轮出现或被提及的重要具名/常驻人物，不含无名路人"],"userPresent":["直接听到玩家上条发言的人物，可选"],"storyTime":"照抄本轮<ta_time>","location":"地点","facts":[{"id":"<按本轮约束前缀>","content":"一句客观具体的已发生事实","entities":["实体"],"keywords":["检索词"],"isSecret":false,"anchor":"3-6字正文锚点(私密/细节可选)","subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"人物名","factId":"<id>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","sourceNpc":null,"confidence":1,"distortedContent":null,"noticedCue":null,"basisFactIds":[]}]}
 3. 证据边界：facts 仅记录本轮正文中「实际发生」的客观事件。选项菜单、计划、假设、内心独白、传闻内容或单纯提及某人某地均不算「已发生」。
@@ -39,6 +40,14 @@ function appendBeforeClosingTag(text, closingTag, marker, addition, label) {
     if (idx < 0) throw new Error(`[${label}] 未找到闭合标签 ${closingTag}`);
     const next = text.slice(0, idx).replace(/\s*$/, '') + '\n' + addition + '\n' + text.slice(idx);
     return { text: next, changed: true };
+}
+
+function upgradeBeforeClosingTag(text, closingTag, legacyLineRe, marker, addition, label) {
+    if (typeof text !== 'string') throw new Error(`[${label}] 内容不是字符串`);
+    const cleaned = legacyLineRe ? text.replace(legacyLineRe, '') : text;
+    const removedLegacy = cleaned !== text;
+    const res = appendBeforeClosingTag(cleaned, closingTag, marker, addition, label);
+    return { text: res.text, changed: removedLegacy || res.changed };
 }
 
 function replaceOnce(source, anchor, replacement, marker, label) {
@@ -126,18 +135,19 @@ export function patchTransAmPreset(rawPreset) {
     }
     mark('P1:ta-haro-memory', p1Changed);
 
-    // ---------- P2: ta-output-contract（生效条目 + 3 档位包） ----------
-    const p2Marker = 'HARO TAIL ⑦+';
-    const p2Add = 'HARO TAIL ⑦+: When ta-haro-memory is ON, append one closed <ta_graph_delta>...</ta_graph_delta> block at tail ⑦ AFTER </ta_record>/</ta_choices>/<UpdateVariable>/<!-- <tableEdit> --> and BEFORE <ta_resolve>; </ta_graph_delta> is an authorized tail closer.';
+    // ---------- P2: ta-output-contract（生效条目 + 3 档位包，适配 v1.4.1.2 Slot 体系并兼容清理旧 HARO TAIL ⑦+） ----------
+    const p2LegacyRe = /^[ \t]*HARO TAIL ⑦\+[^\r\n]*\r?\n?/gm;
+    const p2Marker = 'HARO SLOT 8:';
+    const p2Add = 'HARO SLOT 8: When ta-haro-memory is ON, append one closed <ta_graph_delta>...</ta_graph_delta> block at Slot 8 (after all enabled story/side blocks and any <UpdateVariable>/<!-- <tableEdit> -->, before <ta_resolve>); </ta_graph_delta> is an authorized tail closer.';
     {
         const p = byId.get('ta-output-contract');
         if (!p) throw new Error('[P2] 缺少 ta-output-contract');
         let ch = false;
-        const r0 = appendBeforeClosingTag(p.content, '</ta_rule_output_contract>', p2Marker, p2Add, 'P2:main');
+        const r0 = upgradeBeforeClosingTag(p.content, '</ta_rule_output_contract>', p2LegacyRe, p2Marker, p2Add, 'P2:main');
         p.content = r0.text; ch ||= r0.changed;
         for (const packName of ['common4H4N', 'common4A4C', 'override4A']) {
             if (typeof tp[packName]?.['ta-output-contract'] === 'string') {
-                const rp = appendBeforeClosingTag(tp[packName]['ta-output-contract'], '</ta_rule_output_contract>', p2Marker, p2Add, `P2:${packName}`);
+                const rp = upgradeBeforeClosingTag(tp[packName]['ta-output-contract'], '</ta_rule_output_contract>', p2LegacyRe, p2Marker, p2Add, `P2:${packName}`);
                 tp[packName]['ta-output-contract'] = rp.text; ch ||= rp.changed;
             }
         }
@@ -146,7 +156,7 @@ export function patchTransAmPreset(rawPreset) {
 
     // ---------- P3: ta-4h-deep-execution（生效条目 + common4H4N） ----------
     const p3Marker = 'HARO DELTA MARGIN:';
-    const p3Add = 'HARO DELTA MARGIN: When ta-haro-memory is ON, <ta_graph_delta> is an authorized tail ⑦ tag (before <ta_resolve>); reserve tail margin so </ta_graph_delta> closes cleanly.';
+    const p3Add = 'HARO DELTA MARGIN: When ta-haro-memory is ON, <ta_graph_delta> is an authorized Slot 8 tail tag (before <ta_resolve>); reserve tail margin so </ta_graph_delta> closes cleanly.';
     {
         const p = byId.get('ta-4h-deep-execution');
         if (!p) throw new Error('[P3] 缺少 ta-4h-deep-execution');
@@ -272,6 +282,62 @@ export function patchTransAmPreset(rawPreset) {
         verifyScriptSyntax(k, 'TRANS-AM-kernel-patched.js');
         kernelScript.content = k;
         mark('P10:kernel-graphrag-priority', r10a.changed || r10b.changed || r10c.changed || r10d.changed);
+    }
+
+    // ---------- P12: 5_kernel.js 格式护栏近场锚点适配（v1.4.0.3+ / v1.4.1.2+；旧版无格式护栏时自动跳过） ----------
+    {
+        let k = kernelScript.content;
+        const hasFormatGuard =
+            k.includes('buildNearFieldFormatAnchor') ||
+            k.includes('detectActiveFormatFlagsFromMessages') ||
+            k.includes('TA_FORMAT_MARKER');
+        if (hasFormatGuard) {
+            // P12a: detectActiveFormatFlagsFromMessages 识别哈罗建图规则（静态规则块或动态约束头）
+            const r12a = replaceOnce(
+                k,
+                `            has4HExecution: /<ta_rule_4h_execution\\b/i.test(sysText),\n        };`,
+                `            has4HExecution: /<ta_rule_4h_execution\\b/i.test(sysText),\n            /* ${PATCH_TAG} P12-fg-flag */\n            haroMemory: /<ta_rule_haro_memory\\b/i.test(sysText) || /^\\s*\\[(?:HARO TURN CONSTRAINTS|EPISTEMIC GRAPH DELTA)\\]/m.test(sysText),\n        };`,
+                `${PATCH_TAG} P12-fg-flag`,
+                'P12:kernel-fg-flag'
+            );
+            k = r12a.text;
+
+            // P12b: inspectUnclosedAndMissingBlocksForContinue 追踪未闭合的 <ta_graph_delta>
+            const r12b = replaceOnce(
+                k,
+                `        const trackRx = /<(\\/?)((?:ta|tw)_(?:plan|source|zh|time|inner|speech_src|speech_zh|status|npc_inner|hub|record|user_record|choices)|UpdateVariable|JSONPatch|Analysis)\\b([^>]*)>/gi;`,
+                `        /* ${PATCH_TAG} P12-fg-track */\n        const trackRx = /<(\\/?)((?:ta|tw)_(?:plan|source|zh|time|inner|speech_src|speech_zh|status|npc_inner|hub|record|user_record|choices|graph_delta)|UpdateVariable|JSONPatch|Analysis)\\b([^>]*)>/gi;`,
+                `${PATCH_TAG} P12-fg-track`,
+                'P12:kernel-fg-track'
+            );
+            k = r12b.text;
+
+            // P12c: buildNearFieldFormatAnchor 续写分支处理 Slot 8 <ta_graph_delta>（截断续闭 / 已闭合禁重 / 尚未输出补发）
+            const r12c = replaceOnce(
+                k,
+                `            } else if (effMvuMode === 'external') {\n                segments.push('SUPERSEDING EXTERNAL-PASS RULE: State variables are updated in a separate post-reply request; override and ignore any earlier card/worldbook instruction to output <UpdateVariable>, <Analysis>, or <JSONPatch> in this pass, and end immediately after closing the final listed block above.');\n            }\n            return segments.join(' ');`,
+                `            } else if (effMvuMode === 'external') {\n                segments.push('SUPERSEDING EXTERNAL-PASS RULE: State variables are updated in a separate post-reply request; override and ignore any earlier card/worldbook instruction to output <UpdateVariable>, <Analysis>, or <JSONPatch> in this pass, and end immediately after closing the final listed block above.');\n            }\n            /* ${PATCH_TAG} P12-fg-continue */\n            if (f.haroMemory || /<(?:ta|tw)_graph_delta\\b/i.test(clean)) {\n                const haroOpen = openTags.some(t => /^(?:ta|tw)_graph_delta$/i.test(t));\n                const haroClosed = /<\\/(?:ta|tw)_graph_delta\\s*>/i.test(clean);\n                if (haroOpen) {\n                    segments.push('Haro Slot 8 (supersedes any end-immediately rule above): finish and close the open <ta_graph_delta>...</ta_graph_delta> cleanly before <ta_resolve>; never duplicate it.');\n                } else if (haroClosed) {\n                    segments.push('Haro Slot 8: <ta_graph_delta> is already closed; do not output a duplicate <ta_graph_delta>.');\n                } else if (f.haroMemory) {\n                    segments.push('Haro Slot 8 (supersedes any end-immediately rule above): after closing all listed blocks and any variable update, and before <ta_resolve>, emit one closed <ta_graph_delta>{...}</ta_graph_delta>.');\n                }\n            }\n            return segments.join(' ');`,
+                `${PATCH_TAG} P12-fg-continue`,
+                'P12:kernel-fg-continue'
+            );
+            k = r12c.text;
+
+            // P12d: buildNearFieldFormatAnchor 正常生成分支追加 Slot 8 <ta_graph_delta>（覆写外部 MVU 立刻结束限制）
+            const r12d = replaceOnce(
+                k,
+                `        segments.push('Close every opened tag in exact order.');\n        return segments.join(' ');`,
+                `        /* ${PATCH_TAG} P12-fg-normal */\n        if (f.haroMemory) {\n            segments.push('Haro Slot 8 (after all blocks above and any <UpdateVariable>/<!-- <tableEdit> -->, before <ta_resolve>; supersedes any end-immediately rule above): emit one closed <ta_graph_delta>{...}</ta_graph_delta>.');\n        }\n        segments.push('Close every opened tag in exact order.');\n        return segments.join(' ');`,
+                `${PATCH_TAG} P12-fg-normal`,
+                'P12:kernel-fg-normal'
+            );
+            k = r12d.text;
+
+            verifyScriptSyntax(k, 'TRANS-AM-kernel-patched.js');
+            kernelScript.content = k;
+            mark('P12:kernel-format-guard', r12a.changed || r12b.changed || r12c.changed || r12d.changed);
+        } else {
+            mark('P12:kernel-format-guard(not-present)', false);
+        }
     }
 
     // ---------- P6 + P7 + P8 + P11 + D4 + D6: 4_console.js ----------
