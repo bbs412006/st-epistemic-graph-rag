@@ -331,7 +331,7 @@
 /* ---- Tablist ---- */
 .egm-tabs {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 4px;
     padding: 4px;
     border-radius: 10px;
@@ -1348,17 +1348,6 @@
 .egm-ta-raw-details { margin-top: 8px; font-size: 12px; }
 .egm-ta-raw-details summary { cursor: pointer; opacity: 0.78; user-select: none; }
 
-.egm-key-warn {
-    font-size: 11.5px;
-    line-height: 1.45;
-    padding: 6px 9px;
-    border-radius: 6px;
-    border: 1px solid rgba(251, 191, 36, 0.45);
-    background: rgba(251, 191, 36, 0.09);
-    color: #fbbf24;
-    margin: 2px 0 4px;
-}
-
 .egm-overview-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
@@ -1538,9 +1527,345 @@
     cursor: help;
 }
 
+/* ---- Tab: Logs & Recall Rating ---- */
+.egm-logs-toolbar-card {
+    display: grid;
+    gap: 10px;
+}
+.egm-logs-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+.egm-logs-summary {
+    margin-bottom: 0;
+}
+.egm-logs-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.egm-logs-search {
+    flex: 1 1 200px;
+    min-width: 160px;
+}
+.egm-logs-list {
+    display: grid;
+    gap: 10px;
+}
+.egm-log-card {
+    display: grid;
+    gap: 8px;
+    padding: 11px 13px;
+    border-radius: 10px;
+    border: 1px solid var(--egm-border);
+    background: var(--egm-card);
+}
+.egm-log-card.egm-log-op {
+    padding: 9px 12px;
+    gap: 5px;
+    background: rgba(255, 255, 255, 0.025);
+}
+.egm-log-card.egm-log-recall {
+    border-color: color-mix(in srgb, var(--egm-accent) 28%, var(--egm-border));
+}
+.egm-log-card.is-low-rated {
+    border-color: rgba(251, 191, 36, 0.55);
+    background: rgba(251, 191, 36, 0.04);
+}
+.egm-log-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.egm-log-head-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    min-width: 0;
+}
+.egm-log-title {
+    font-size: 13px;
+    font-weight: 600;
+}
+.egm-log-floor {
+    font-size: 11.5px;
+    font-family: ui-monospace, Consolas, monospace;
+    opacity: 0.72;
+}
+.egm-log-time {
+    font-size: 11.5px;
+    opacity: 0.65;
+    white-space: nowrap;
+}
+.egm-log-op-summary {
+    font-size: 12.5px;
+    line-height: 1.45;
+    opacity: 0.88;
+    word-break: break-word;
+}
+.egm-log-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 6px;
+    font-size: 12px;
+    opacity: 0.84;
+}
+.egm-log-query {
+    padding: 6px 9px;
+    border-radius: 7px;
+    background: rgba(0, 0, 0, 0.18);
+    border: 1px solid var(--egm-border);
+    font-size: 12.5px;
+    line-height: 1.45;
+    word-break: break-word;
+}
+.egm-log-label {
+    font-size: 12px;
+    font-weight: 600;
+    opacity: 0.8;
+}
+.egm-log-signals {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    font-size: 11.5px;
+    opacity: 0.82;
+}
+.egm-log-rating-bar {
+    display: grid;
+    gap: 7px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--egm-border);
+    background: rgba(0, 0, 0, 0.16);
+}
+.egm-log-rating-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.egm-stars {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+}
+.egm-star-btn {
+    border: 0;
+    background: transparent;
+    color: inherit;
+    opacity: 0.45;
+    font-size: 17px;
+    line-height: 1;
+    padding: 2px 3px;
+    cursor: pointer;
+    transition: transform 0.12s ease, opacity 0.12s ease, color 0.12s ease;
+}
+.egm-star-btn:hover {
+    transform: scale(1.15);
+    opacity: 0.95;
+}
+.egm-star-btn.is-lit {
+    color: #fbbf24;
+    opacity: 1;
+}
+.egm-verdicts {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+}
+.egm-verdict-btn {
+    border: 1px solid var(--egm-border);
+    background: rgba(255, 255, 255, 0.04);
+    color: inherit;
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11.5px;
+    cursor: pointer;
+    opacity: 0.82;
+    transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+.egm-verdict-btn:hover {
+    opacity: 1;
+    background: rgba(255, 255, 255, 0.09);
+}
+.egm-verdict-btn.is-good.is-active {
+    opacity: 1;
+    border-color: rgba(52, 211, 153, 0.65);
+    background: rgba(52, 211, 153, 0.18);
+    color: #34d399;
+}
+.egm-verdict-btn.is-ok-v.is-active {
+    opacity: 1;
+    border-color: rgba(96, 165, 250, 0.65);
+    background: rgba(96, 165, 250, 0.18);
+    color: #60a5fa;
+}
+.egm-verdict-btn.is-bad.is-active {
+    opacity: 1;
+    border-color: rgba(248, 113, 113, 0.65);
+    background: rgba(248, 113, 113, 0.18);
+    color: #f87171;
+}
+.egm-log-note-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+.egm-log-note-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 12px;
+}
+.egm-log-details,
+.egm-log-prompt-details {
+    font-size: 12px;
+}
+.egm-log-details summary,
+.egm-log-prompt-details summary {
+    cursor: pointer;
+    opacity: 0.82;
+    user-select: none;
+}
+.egm-log-facts {
+    display: grid;
+    gap: 6px;
+    margin-top: 7px;
+}
+.egm-log-empty-items {
+    font-size: 12px;
+    opacity: 0.72;
+    padding: 6px 8px;
+}
+.egm-log-fact {
+    display: grid;
+    gap: 4px;
+    padding: 7px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--egm-border);
+    background: rgba(0, 0, 0, 0.18);
+}
+.egm-log-fact.is-dropped {
+    opacity: 0.72;
+    border-style: dashed;
+}
+.egm-log-fact.is-marked-hit {
+    border-color: rgba(52, 211, 153, 0.55);
+    background: rgba(52, 211, 153, 0.08);
+}
+.egm-log-fact.is-marked-noise {
+    border-color: rgba(251, 191, 36, 0.55);
+    background: rgba(251, 191, 36, 0.07);
+}
+.egm-log-fact.is-marked-leak {
+    border-color: rgba(248, 113, 113, 0.65);
+    background: rgba(248, 113, 113, 0.1);
+}
+.egm-log-fact-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+.egm-log-fact-meta {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    opacity: 0.86;
+}
+.egm-log-rank,
+.egm-log-shortid,
+.egm-log-score {
+    font-family: ui-monospace, Consolas, monospace;
+}
+.egm-log-score {
+    font-weight: 600;
+    color: var(--egm-accent);
+}
+.egm-log-breakdown {
+    font-size: 11px;
+    opacity: 0.75;
+}
+.egm-badge-emitted {
+    border-color: rgba(52, 211, 153, 0.45);
+    color: #34d399;
+}
+.egm-badge-dropped {
+    border-color: rgba(251, 191, 36, 0.45);
+    color: #fbbf24;
+}
+.egm-log-fact-marks {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+.egm-mark-btn {
+    border: 1px solid var(--egm-border);
+    background: rgba(255, 255, 255, 0.04);
+    color: inherit;
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-size: 11px;
+    cursor: pointer;
+    opacity: 0.78;
+}
+.egm-mark-btn:hover {
+    opacity: 1;
+}
+.egm-mark-btn.is-hit.is-active {
+    opacity: 1;
+    border-color: rgba(52, 211, 153, 0.65);
+    background: rgba(52, 211, 153, 0.22);
+    color: #34d399;
+}
+.egm-mark-btn.is-noise.is-active {
+    opacity: 1;
+    border-color: rgba(251, 191, 36, 0.65);
+    background: rgba(251, 191, 36, 0.22);
+    color: #fbbf24;
+}
+.egm-mark-btn.is-leak.is-active {
+    opacity: 1;
+    border-color: rgba(248, 113, 113, 0.65);
+    background: rgba(248, 113, 113, 0.24);
+    color: #f87171;
+}
+.egm-log-fact-text {
+    font-size: 12.5px;
+    line-height: 1.45;
+    word-break: break-word;
+}
+.egm-log-prompt-pre {
+    margin: 6px 0 0;
+    padding: 8px 10px;
+    max-height: 240px;
+    overflow: auto;
+    border-radius: 7px;
+    border: 1px solid var(--egm-border);
+    background: rgba(0, 0, 0, 0.28);
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 11.5px;
+    line-height: 1.45;
+}
+
 /* U7 移动端单栏适配 */
 @media (max-width: 720px) {
     .eg-memory-panel .egm-tabs {
+        display: flex;
         overflow-x: auto;
         flex-wrap: nowrap;
         -webkit-overflow-scrolling: touch;

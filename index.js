@@ -67,6 +67,7 @@ import {
     resolveBestGraphSnapshot,
     utf8ByteLength
 } from './backend_sync.js';
+import { createMemoryLogStore } from './memory_logs.js';
 
 const MODULE = '[EpistemicGraphRAG]';
 const EXTENSION_NAME = 'st-epistemic-graph-rag';
@@ -74,6 +75,67 @@ const PROMPT_TAG = 'epistemic_graph_rag';
 const BUILD_PROMPT_TAG = 'epistemic_graph_rag_build';
 const PERSPECTIVE_TAG = 'epistemic_graph_perspective';
 const ASSISTANT_GENERATION_TYPES = new Set(['normal', 'continue', 'regenerate', 'swipe']);
+
+const memoryLogStore = typeof createMemoryLogStore === 'function'
+    ? createMemoryLogStore({ maxEntriesPerChat: 120 })
+    : null;
+
+function nowMs() {
+    return (typeof performance !== 'undefined' && typeof performance.now === 'function')
+        ? performance.now()
+        : Date.now();
+}
+
+function recordMemoryOp(chatId, payload) {
+    if (!memoryLogStore) return null;
+    try {
+        return memoryLogStore.appendOp(chatId || currentChatId(), payload);
+    } catch {
+        return null;
+    }
+}
+
+function recordRecallLog(chatId, payload) {
+    if (!memoryLogStore) return null;
+    try {
+        return memoryLogStore.appendRecall(chatId || currentChatId(), payload);
+    } catch {
+        return null;
+    }
+}
+
+function recordMarkupReport(chatId, floor, report, sourceLabel = '实时建图') {
+    if (!memoryLogStore || !report) return;
+    if ((report.ingestedFacts || 0) > 0 || (report.refusedGrants || 0) > 0) {
+        const parts = [`写入 ${report.ingestedFacts || 0} 条事实`];
+        if (Array.isArray(report.participants) && report.participants.length) {
+            parts.push(`在场：${report.participants.slice(0, 5).join('、')}`);
+        }
+        if (report.refusedGrants > 0) parts.push(`拒绝越权授权 ${report.refusedGrants} 条`);
+        if (Array.isArray(report.factSamples) && report.factSamples.length) {
+            parts.push(`示例：${report.factSamples[0]}`);
+        }
+        recordMemoryOp(chatId, {
+            opType: 'ingest',
+            floor,
+            title: `${sourceLabel} · 第 ${floor} 楼`,
+            summary: parts.join(' · '),
+            stats: {
+                ingestedFacts: report.ingestedFacts || 0,
+                refusedGrants: report.refusedGrants || 0
+            }
+        });
+    }
+    if (Array.isArray(report.tells) && report.tells.length > 0) {
+        recordMemoryOp(chatId, {
+            opType: 'tell',
+            floor,
+            title: `知情传递 · 第 ${floor} 楼`,
+            summary: report.tells.map(t => `${t.from} → ${t.to}${t.isFalseRumor ? '(谣言)' : ''}`).join('；'),
+            stats: { tellCount: report.tells.length }
+        });
+    }
+}
 
 console.log(MODULE, 'index.js 开始加载');
 
@@ -492,6 +554,14 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                 }
             }
             updated = true;
+            if (options.report && typeof options.report === 'object') {
+                options.report.ingestedFacts = (options.report.ingestedFacts || 0) + normalizedFacts.length;
+                options.report.refusedGrants = (options.report.refusedGrants || 0) + refused.length;
+                options.report.eventId = eventId;
+                options.report.storyTime = eventStoryTime;
+                options.report.participants = cleanedParticipants.filter(p => typeof p === 'string' && p.trim());
+                options.report.factSamples = normalizedFacts.slice(0, 3).map(f => f?.content).filter(Boolean);
+            }
             if (refused.length) log('能力或证据不足，跳过授权', refused.map(g => [g.npcId, g.factId]));
             log('建图成功', eventId, '事实=', normalizedFacts.length);
         } catch (err) {
@@ -519,6 +589,15 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                 });
                 if (granted) {
                     targetGraph.recordRecallUsage?.(messageId, op.from, [resolvedFactId]);
+                    if (options.report && typeof options.report === 'object') {
+                        if (!Array.isArray(options.report.tells)) options.report.tells = [];
+                        options.report.tells.push({
+                            from: op.from,
+                            to: op.to,
+                            factId: resolvedFactId,
+                            isFalseRumor: Boolean(op.isFalseRumor)
+                        });
+                    }
                     updated = true;
                     log('事实传播', op.from, '->', op.to, resolvedFactId);
                 }
@@ -676,32 +755,43 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     let scenePrompt = '';
     let activeFacts = [];
     let historicalFacts = [];
+    let sceneNpcs = [];
+    let usedPresentNpcs = [];
+    let singleMeta = null;
+    const sceneRecallDetails = [];
 
     const recallOpts = s.recallV2 && typeof s.recallV2 === 'object' ? s.recallV2 : null;
     const injectedFactsByNpc = new Map();
+    const recallStartMs = nowMs();
     if (isSceneMode) {
-        const sceneNpcs = resolveSceneNpcs(rawChat);
+        sceneNpcs = resolveSceneNpcs(rawChat);
         const observedPresent = resolveLatestObservedPresence(rawChat, retrievalMsgId);
+        usedPresentNpcs = observedPresent;
         scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
             topK,
             maxPromptChars,
             recallOptions: recallOpts,
             presentNpcs: observedPresent,
-            outInjectedByNpc: injectedFactsByNpc
+            outInjectedByNpc: injectedFactsByNpc,
+            outRecallDetails: sceneRecallDetails
         });
     } else {
         const presentNpcs = resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, retrievalMsgId);
+        usedPresentNpcs = presentNpcs;
+        singleMeta = {};
         const res = await graph.retrieveContextForNpc({
             npcId: resolvedNpc,
             queryText,
             currentMsgId: retrievalMsgId,
             topK,
             queryContext: { presentNpcs },
-            recallOptions: recallOpts
+            recallOptions: recallOpts,
+            outMeta: singleMeta
         });
         activeFacts = res.activeFacts;
         historicalFacts = res.historicalFacts;
     }
+    const recallElapsedMs = Math.max(0, nowMs() - recallStartMs);
 
     // Retrieval is asynchronous; never apply a result after the user switched chats or speakers.
     if (myEpoch !== generationEpoch || !getSettings().enabled || getContext()?.chatId !== startChatId || activeGraphChatId !== startChatId) return;
@@ -897,6 +987,76 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             injectedFactsByNpc
         }
         : null;
+
+    if (memoryLogStore) {
+        let logItems = [];
+        let expandedTerms = [];
+        let isAnaphora = false;
+        let usedVector = false;
+        let visibleCount = 0;
+        let historicalCount = 0;
+        let recalledCount = 0;
+        let emittedCount = 0;
+
+        if (isSceneMode) {
+            const expandedSet = new Set();
+            for (const detail of sceneRecallDetails) {
+                const emittedSet = new Set((injectedFactsByNpc.get(detail.npcId) || []).map(f => f.factId));
+                if (detail.meta) {
+                    visibleCount += Number(detail.meta.visibleCount) || 0;
+                    if (detail.meta.isAnaphora) isAnaphora = true;
+                    if (detail.meta.usedVector) usedVector = true;
+                    for (const t of detail.meta.expandedTerms || []) expandedSet.add(t);
+                }
+                historicalCount += Array.isArray(detail.historicalFacts) ? detail.historicalFacts.length : 0;
+                for (const item of detail.activeFacts || []) {
+                    recalledCount++;
+                    const emitted = emittedSet.has(item.factId);
+                    if (emitted) emittedCount++;
+                    logItems.push({ ...item, npcId: detail.npcId, emitted });
+                }
+            }
+            expandedTerms = [...expandedSet];
+            logItems.sort((a, b) => (Number(b.emitted) - Number(a.emitted)) || ((b.score || 0) - (a.score || 0)));
+        } else {
+            const emittedSet = new Set((injectedFactsByNpc.get(resolvedNpc) || []).map(f => f.factId));
+            recalledCount = activeFacts.length;
+            historicalCount = historicalFacts.length;
+            emittedCount = emittedSet.size;
+            visibleCount = Number(singleMeta?.visibleCount) || 0;
+            isAnaphora = Boolean(singleMeta?.isAnaphora);
+            expandedTerms = Array.isArray(singleMeta?.expandedTerms) ? singleMeta.expandedTerms : [];
+            usedVector = Boolean(singleMeta?.usedVector);
+            logItems = activeFacts.map(item => ({
+                ...item,
+                npcId: resolvedNpc,
+                emitted: emittedSet.has(item.factId)
+            }));
+        }
+
+        recordRecallLog(startChatId, {
+            triggerType: type,
+            floor: targetFloor,
+            retrievalMsgId,
+            isSceneMode,
+            speaker: isSceneMode ? '' : resolvedNpc,
+            sceneNpcs,
+            presentNpcs: usedPresentNpcs,
+            queryText,
+            isAnaphora,
+            expandedTerms,
+            usedVector,
+            visibleCount,
+            elapsedMs: recallElapsedMs,
+            recalledCount,
+            historicalCount,
+            emittedCount,
+            promptChars: injectedMemoryText.length,
+            promptPreview: injectedMemoryText,
+            items: logItems
+        });
+        refreshMemoryPanel();
+    }
 };
 
 async function filterOutgoingArchive(data) {
@@ -1332,11 +1492,25 @@ async function startBackfill(mode = 'gap') {
         if (job.stop) {
             setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复' + (finalSkipSummary ? ` · ${finalSkipSummary}` : ''));
             toast('已停止提取；已保存 ' + completed + ' 个来源，可恢复', 'info');
+            recordMemoryOp(chatId, {
+                opType: 'backfill',
+                title: `老存档回填已停止（${mode}）`,
+                summary: `已保存 ${completed} 个来源${skippedRefusedCount ? ` · 跳过拒答 ${skippedRefusedCount} 条` : ''}${finalSkipSuffix}`,
+                stats: { mode, completed, skippedRefusedCount, aborted: true }
+            });
             return { succeeded: false, aborted: true, completed };
         } else if (skippedRefusedCount > 0) {
             setProgress(`回填完成；处理 ${completed} 个来源（已跳过 ${skippedRefusedCount} 条拒答来源${finalSkipSummary ? `，${finalSkipSummary}` : ''}）`);
         } else {
             setProgress('回填完成；处理 ' + completed + ' 个来源' + finalSkipSuffix);
+        }
+        if (completed > 0 || skippedRefusedCount > 0) {
+            recordMemoryOp(chatId, {
+                opType: 'backfill',
+                title: `老存档回填完成（${mode}）`,
+                summary: `处理 ${completed} 个来源${skippedRefusedCount ? ` · 跳过拒答 ${skippedRefusedCount} 条` : ''}${finalSkipSuffix}`,
+                stats: { mode, completed, skippedRefusedCount, aborted: false }
+            });
         }
         // #14: 仅在完整跑完归档同步且未中途停止/报错时清除待同步提醒
         if (pendingTransamSync?.chatId === chatId) pendingTransamSync = null;
@@ -1426,6 +1600,14 @@ async function startNpcRepair(npcId, mode='smart') {
             if(active()&&mounted)updateStatus();
         }
         progress('「'+target+'」'+(job.stop?'已停止':'补缺完成')+' · 扫描 '+total.scanned+'/'+total.sources+' · 新增 '+total.added+' · 补授 '+total.reused+' · 跳过重复 '+total.duplicates+' · 依据不足 '+total.rejected);
+        if (total.scanned > 0) {
+            recordMemoryOp(chatId, {
+                opType: 'npc_repair',
+                title: `单人物补缺 · ${target}${job.stop ? '（已停止）' : ''}`,
+                summary: `扫描 ${total.scanned}/${total.sources} 来源 · 新增 ${total.added} · 补授 ${total.reused} · 跳过重复 ${total.duplicates}`,
+                stats: { ...total, target, mode }
+            });
+        }
         return total;
     }catch(err){
         if(job.stop||!active()) {
@@ -1487,7 +1669,17 @@ async function reindexVectors() {
                 }
             });
         }
-        if (backfillJob === job) setMemoryProgress(`${job.stop ? '已停止' : '补向量完成'} · 已保存 ${done} 条`);
+        if (backfillJob === job) {
+            setMemoryProgress(`${job.stop ? '已停止' : '补向量完成'} · 已保存 ${done} 条`);
+            if (done > 0) {
+                recordMemoryOp(chatId, {
+                    opType: 'reindex',
+                    title: job.stop ? '补向量已停止' : '补向量完成',
+                    summary: `已更新 ${done} 条事实的向量索引`,
+                    stats: { done, aborted: Boolean(job.stop) }
+                });
+            }
+        }
     } catch (err) {
         if (backfillJob === job) setMemoryProgress('补向量暂停 · ' + err.message);
     } finally {
@@ -1989,7 +2181,7 @@ const wandActions = {
             vectorCount: hasChat && space ? [...graph.facts.values()].filter(f => f.embedding?.length && f.embeddingSpace === space).length : 0,
             summaryApi: { ...s.summaryApi }, vectorApi: { ...s.vectorApi },
             providerProfiles: (Array.isArray(s.providerProfiles) ? s.providerProfiles : []).map(({name,kind})=>({name,kind})),
-            keyStatus: Object.fromEntries(['summary','vector'].map(kind=>{ const c=s[kind+'Api']; return [kind,c?.mode==='openai-compatible' ? (c.savedApiKey ? '已永久保存（无需密码）' : (getSessionApiKey(kind,c) ? '已保存（当前会话）' : (validVault(c.vault) ? '旧加密密钥，需解锁或重新输入' : '未保存密钥'))) : '由酒馆管理或未启用']; })),
+            keyStatus: Object.fromEntries(['summary','vector'].map(kind=>{ const c=s[kind+'Api']; return [kind,c?.mode==='openai-compatible' ? (c.savedApiKey ? '已永久保存' : (getSessionApiKey(kind,c) ? '已保存（当前会话）' : (validVault(c.vault) ? '旧加密密钥，需解锁或重新输入' : '未保存密钥'))) : '由酒馆管理或未启用']; })),
             settings: { ...s },
             skipSummary,
             diagnostics: lastBackfillDiagnostics || null,
@@ -2100,6 +2292,12 @@ const wandActions = {
             await ctx.saveChat();
         }
         syncHaroBridgeState();
+        recordMemoryOp(currentChatId(), {
+            opType: 'release_ghost',
+            title: '释放阻塞三红的隐藏楼层',
+            summary: `已释放 ${released.length} 个哈罗小幽灵楼层`,
+            stats: { releasedCount: released.length }
+        });
         updateStatus();
         return { releasedCount: released.length, floors: released, message: `已释放 ${released.length} 个阻塞三红大总结的哈罗隐藏楼层。` };
     },
@@ -2188,6 +2386,7 @@ const wandActions = {
             const id=graph.addTrackedNpc(name);
             if (!id) throw Error('角色添加失败');
             await persistCurrentGraph(chatId);
+            recordMemoryOp(chatId, { opType: 'npc_add', title: `新增跟踪角色 · ${id}`, summary: `已登记角色「${id}」` });
             updateStatus();
             return id;
         });
@@ -2197,7 +2396,10 @@ const wandActions = {
         if (!chatId || chatId!==activeGraphChatId || backfillJob) throw Error('请先打开聊天并结束记忆任务');
         return enqueueGraphWrite(chatId, async()=>{
             const ok=graph.removeNpc(npcId);
-            if(ok) await persistCurrentGraph(chatId);
+            if(ok) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, { opType: 'npc_delete', title: `删除角色 · ${npcId}`, summary: `已移除角色「${npcId}」并加入排除自动登记名单` });
+            }
             updateStatus();
             return ok;
         });
@@ -2222,8 +2424,17 @@ const wandActions = {
         const chatId = currentChatId();
         if (!factId || !chatId || chatId !== activeGraphChatId || backfillJob) return false;
         return enqueueGraphWrite(chatId, async () => {
+            const targetFact = graph.resolveFactRef(factId);
             const ok = graph.removeFact(factId);
-            if (ok) await persistCurrentGraph(chatId);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'fact_delete',
+                    floor: Number.isInteger(targetFact?.messageId) ? targetFact.messageId : null,
+                    title: `删除事实 · ${targetFact?.shortId || factId}`,
+                    summary: targetFact?.content || `已删除事实 ${factId}`
+                });
+            }
             updateStatus();
             return ok;
         });
@@ -2232,8 +2443,17 @@ const wandActions = {
         const chatId = currentChatId();
         if (!npcId || !factId || !chatId || chatId !== activeGraphChatId || backfillJob) return false;
         return enqueueGraphWrite(chatId, async () => {
+            const targetFact = graph.resolveFactRef(factId);
             const ok = graph.revokeKnowledge(npcId, factId);
-            if (ok) await persistCurrentGraph(chatId);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'fact_revoke',
+                    floor: Number.isInteger(targetFact?.messageId) ? targetFact.messageId : null,
+                    title: `角色忘却 · ${npcId}`,
+                    summary: `已撤销「${npcId}」对事实 ${targetFact?.shortId || factId} 的知情权限${targetFact?.content ? `：${targetFact.content}` : ''}`
+                });
+            }
             updateStatus();
             return ok;
         });
@@ -2324,6 +2544,12 @@ const wandActions = {
             }
         });
         if (!res) throw Error('当前聊天已切换，导入已取消');
+        recordMemoryOp(chatId, {
+            opType: 'import',
+            title: '导入记忆图谱',
+            summary: `导入 ${res.npcs || 0} 位角色 / ${res.events || 0} 个事件 / ${res.facts || 0} 条事实 / ${res.edges || 0} 条认知边`,
+            stats: { npcs: res.npcs || 0, events: res.events || 0, facts: res.facts || 0, edges: res.edges || 0 }
+        });
         updateStatus();
         return res;
     },
@@ -2331,7 +2557,9 @@ const wandActions = {
         if (backfillJob) throw Error('回填期间不能清空图谱');
         const chatId = currentChatId();
         if (!chatId || chatId !== activeGraphChatId) throw Error('请先打开聊天');
+        let clearedFacts = 0;
         await enqueueGraphWrite(chatId, async () => {
+            clearedFacts = graph.facts.size;
             graph.deserialize({});
             await persistCurrentGraph(chatId);
             const ctx = getContext();
@@ -2341,6 +2569,12 @@ const wandActions = {
                     try { await ctx.saveChat(); } catch (err) { log('清空图谱后保存恢复楼层失败:', err); }
                 }
             }
+        });
+        recordMemoryOp(chatId, {
+            opType: 'clear',
+            title: '清空当前聊天图谱',
+            summary: `已清空 ${clearedFacts} 条记忆并恢复插件隐藏楼层`,
+            stats: { clearedFacts }
         });
         updateStatus();
         return true;
@@ -2493,6 +2727,44 @@ const wandActions = {
             excludeRegex: s.excludeRegex || '',
         };
         return previewBackfillFloor(message, filter);
+    },
+    getLogs(targetChatId = null) {
+        const cid = targetChatId || currentChatId();
+        if (!cid || !memoryLogStore) {
+            return {
+                chatId: cid || '',
+                entries: [],
+                summary: {
+                    total: 0, recallCount: 0, opCount: 0, ratedCount: 0, scoredCount: 0,
+                    avgScore: null, lowScoreCount: 0, goodCount: 0, okCount: 0, badCount: 0,
+                    hitFactsCount: 0, noiseFactsCount: 0, leakFactsCount: 0
+                }
+            };
+        }
+        return {
+            chatId: cid,
+            entries: memoryLogStore.getLogs(cid),
+            summary: memoryLogStore.getSummary(cid)
+        };
+    },
+    rateRecallLog(logId, patch = {}) {
+        const cid = currentChatId();
+        if (!cid || !memoryLogStore) throw Error('当前聊天尚未载入，无法保存评分');
+        const updated = memoryLogStore.rateRecall(cid, logId, patch);
+        if (!updated) throw Error('未找到对应的召回日志条目');
+        return updated;
+    },
+    clearLogs() {
+        const cid = currentChatId();
+        if (!cid || !memoryLogStore) return false;
+        const ok = memoryLogStore.clearChat(cid);
+        refreshMemoryPanel();
+        return ok;
+    },
+    exportRecallLogs({ onlyRated = false } = {}) {
+        const cid = currentChatId();
+        if (!cid || !memoryLogStore) throw Error('当前没有可导出的聊天日志');
+        return memoryLogStore.exportRecall(cid, { onlyRated });
     },
     previewBackfillFloor,
     formatBackfillSkipSummary,
@@ -2736,12 +3008,63 @@ function bindPanel() {
             const sceneNpcs = resolveSceneNpcs(chat);
             const observedPresent = resolveLatestObservedPresence(chat, chat.length);
             const query = buildCleanQuery(history, floors, '', true, currentStoryFilter(s));
+            const previewInjected = new Map();
+            const previewDetails = [];
+            const t0 = nowMs();
             const scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, chat.length, query, {
                 topK: Number(s.topK) || 8,
                 maxPromptChars: Number(s.maxPromptChars) || 3200,
                 recallOptions: recallOpts,
-                presentNpcs: observedPresent
+                presentNpcs: observedPresent,
+                outInjectedByNpc: previewInjected,
+                outRecallDetails: previewDetails
             });
+            const elapsedMs = Math.max(0, nowMs() - t0);
+            if (memoryLogStore && ctx?.chatId) {
+                const items = [];
+                const expandedSet = new Set();
+                let isAnaphora = false;
+                let usedVector = false;
+                let visibleCount = 0;
+                let historicalCount = 0;
+                let emittedCount = 0;
+                for (const d of previewDetails) {
+                    const emittedSet = new Set((previewInjected.get(d.npcId) || []).map(f => f.factId));
+                    if (d.meta) {
+                        visibleCount += Number(d.meta.visibleCount) || 0;
+                        if (d.meta.isAnaphora) isAnaphora = true;
+                        if (d.meta.usedVector) usedVector = true;
+                        for (const t of d.meta.expandedTerms || []) expandedSet.add(t);
+                    }
+                    historicalCount += Array.isArray(d.historicalFacts) ? d.historicalFacts.length : 0;
+                    for (const it of d.activeFacts || []) {
+                        const emitted = emittedSet.has(it.factId);
+                        if (emitted) emittedCount++;
+                        items.push({ ...it, npcId: d.npcId, emitted });
+                    }
+                }
+                recordRecallLog(ctx.chatId, {
+                    triggerType: 'preview',
+                    floor: chat.length,
+                    retrievalMsgId: chat.length,
+                    isSceneMode: true,
+                    sceneNpcs,
+                    presentNpcs: observedPresent,
+                    queryText: query,
+                    isAnaphora,
+                    expandedTerms: [...expandedSet],
+                    usedVector,
+                    visibleCount,
+                    elapsedMs,
+                    recalledCount: items.length,
+                    historicalCount,
+                    emittedCount,
+                    promptChars: scenePrompt.length,
+                    promptPreview: scenePrompt,
+                    items
+                });
+                refreshMemoryPanel();
+            }
             $('#eg_output').text(
                 scenePrompt
                     ? `【同台群像视角 (${sceneNpcs.join('、') || '自动'})】\n──────────────\n${scenePrompt}`
@@ -2758,19 +3081,71 @@ function bindPanel() {
             steppedWindow: Boolean(s.steppedWindow)
         });
         const presentNpcs = resolveVisiblePresentNpcsForNpc(chat, resolvedNpc, chat.length);
+        const previewMeta = {};
+        const t0 = nowMs();
         const res = await graph.retrieveContextForNpc({
             npcId: resolvedNpc,
             queryText: query,
             currentMsgId: chat.length,
             topK: Number(s.topK) || 8,
             queryContext: { presentNpcs },
-            recallOptions: recallOpts
+            recallOptions: recallOpts,
+            outMeta: previewMeta
         });
+        const elapsedMs = Math.max(0, nowMs() - t0);
         if (!res.activeFacts.length && !res.historicalFacts.length) {
+            if (memoryLogStore && ctx?.chatId) {
+                recordRecallLog(ctx.chatId, {
+                    triggerType: 'preview',
+                    floor: chat.length,
+                    retrievalMsgId: chat.length,
+                    isSceneMode: false,
+                    speaker: resolvedNpc,
+                    presentNpcs,
+                    queryText: query,
+                    isAnaphora: Boolean(previewMeta.isAnaphora),
+                    expandedTerms: previewMeta.expandedTerms || [],
+                    usedVector: Boolean(previewMeta.usedVector),
+                    visibleCount: Number(previewMeta.visibleCount) || 0,
+                    elapsedMs,
+                    recalledCount: 0,
+                    historicalCount: 0,
+                    emittedCount: 0,
+                    promptChars: 0,
+                    promptPreview: '',
+                    items: []
+                });
+                refreshMemoryPanel();
+            }
             $('#eg_output').text(graph.perspectiveFor(resolvedNpc) + '\n当前没有可召回的事实。');
             return;
         }
-        const prompt = graph.buildEpistemicPrompt({ npcId: resolvedNpc, activeFacts: res.activeFacts, historicalFacts: res.historicalFacts, maxPromptChars: Number(s.maxPromptChars) || 3200, recallOptions: recallOpts });
+        const emittedFacts = [];
+        const prompt = graph.buildEpistemicPrompt({ npcId: resolvedNpc, activeFacts: res.activeFacts, historicalFacts: res.historicalFacts, maxPromptChars: Number(s.maxPromptChars) || 3200, recallOptions: recallOpts, outEmittedFacts: emittedFacts });
+        if (memoryLogStore && ctx?.chatId) {
+            const emittedSet = new Set(emittedFacts.map(f => f.factId));
+            recordRecallLog(ctx.chatId, {
+                triggerType: 'preview',
+                floor: chat.length,
+                retrievalMsgId: chat.length,
+                isSceneMode: false,
+                speaker: resolvedNpc,
+                presentNpcs,
+                queryText: query,
+                isAnaphora: Boolean(previewMeta.isAnaphora),
+                expandedTerms: previewMeta.expandedTerms || [],
+                usedVector: Boolean(previewMeta.usedVector),
+                visibleCount: Number(previewMeta.visibleCount) || 0,
+                elapsedMs,
+                recalledCount: res.activeFacts.length,
+                historicalCount: res.historicalFacts.length,
+                emittedCount: emittedSet.size,
+                promptChars: prompt.length,
+                promptPreview: prompt,
+                items: res.activeFacts.map(it => ({ ...it, npcId: resolvedNpc, emitted: emittedSet.has(it.factId) }))
+            });
+            refreshMemoryPanel();
+        }
         const breakdownLines = res.activeFacts.map((f, idx) => {
             const b = f.scoreBreakdown || {};
             const flags = [
@@ -2973,6 +3348,12 @@ jQuery(async () => {
                     floors,
                     at: Date.now()
                 };
+                recordMemoryOp(cid, {
+                    opType: 'transam_batch',
+                    title: `三红大总结归档 · 批次 ${pendingTransamSync.batch || '?'}`,
+                    summary: `新增 ${pendingTransamSync.count} 楼归档，等待同步到哈罗图谱`,
+                    stats: { batch: pendingTransamSync.batch, count: pendingTransamSync.count }
+                });
                 syncHaroBridgeState();
                 refreshMemoryPanel();
                 syncHaroFab();
@@ -2999,6 +3380,12 @@ jQuery(async () => {
                         at: Date.now()
                     });
                     if (invalidatedTransamBatches.length > 20) invalidatedTransamBatches = invalidatedTransamBatches.slice(-20);
+                    recordMemoryOp(cid, {
+                        opType: 'transam_invalidated',
+                        title: `三红归档失效 · 批次 ${batch || '?'}`,
+                        summary: `因删楼恢复 ${restoredFloors.length} 楼原文，标记 ${res.markedEvents} 个归档事件失效并停用召回`,
+                        stats: { batch, restoredFloors: restoredFloors.length, markedEvents: res.markedEvents }
+                    });
                     syncHaroBridgeState();
                     updateStatus();
                     toast(`三红第 ${batch || '?'} 批归档因删楼失效，已恢复 ${restoredFloors.length} 楼原文；哈罗已标记对应记忆来源失效`, 'warning');
@@ -3079,7 +3466,9 @@ jQuery(async () => {
                 if (!messageText || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
                 initFloorSwipeMap(ctx.chat);
                 await enqueueGraphWrite(chatId, async () => {
-                    let changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
+                    const markupReport = {};
+                    let changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx), report: markupReport });
+                    recordMarkupReport(chatId, messageIndex, markupReport, '实时建图');
                     // Codex #8/#9/#10/#11 修复：仅在哈罗开启、匹配生成回合预期楼层、使用正文提取规则（排除 <ta_choices>/侧栏），且发言人明确时记录 recallLog
                     const liveSettings = getSettings();
                     if (liveSettings.enabled &&
@@ -3108,6 +3497,13 @@ jQuery(async () => {
                                 const mentioned = graph.detectMentionedFactIds(prose, items);
                                 if (mentioned.length && graph.recordRecallUsage(messageIndex, targetNpc, mentioned) > 0) {
                                     changed = true;
+                                    recordMemoryOp(chatId, {
+                                        opType: 'recall_usage',
+                                        floor: messageIndex,
+                                        title: `记忆强化 · 第 ${messageIndex} 楼`,
+                                        summary: `「${targetNpc}」正文提及了 ${mentioned.length} 条已召回记忆，已增强持久权重`,
+                                        stats: { npcId: targetNpc, mentionedCount: mentioned.length }
+                                    });
                                 }
                             }
                         }
@@ -3144,12 +3540,20 @@ jQuery(async () => {
                         }
                     }
                     const restored = graph.switchSwipeBranch(messageIndex, prevSwipeId, nextSwipeId);
+                    const swipeReport = {};
                     if (!restored) {
                         const rawText = msg.swipe_info?.[nextSwipeId]?.transam_history_window?.original || msg.extra?.transam_history_window?.original || msg.mes;
                         if (rawText) {
-                            await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
+                            await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx), report: swipeReport });
                         }
                     }
+                    recordMemoryOp(chatId, {
+                        opType: 'swipe',
+                        floor: messageIndex,
+                        title: `换页切换 · 第 ${messageIndex} 楼`,
+                        summary: `分支 ${prevSwipeId} → ${nextSwipeId}（${restored ? '恢复已有快照' : `重新解析 ${swipeReport.ingestedFacts || 0} 条事实`}）`,
+                        stats: { prevSwipeId, nextSwipeId, restored: Boolean(restored), ingestedFacts: swipeReport.ingestedFacts || 0 }
+                    });
                     await restoreUncoveredGhostFloors(ctx, [...affectedFloors]);
                     await persistCurrentGraph(chatId);
                     if (mounted && currentChatId() === chatId) updateStatus();
@@ -3178,10 +3582,18 @@ jQuery(async () => {
                         }
                     }
                     graph.rollbackFloor(messageIndex);
+                    const editReport = {};
                     const rawText = msg.extra?.transam_history_window?.original || msg.mes;
                     if (rawText) {
-                        await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx) });
+                        await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx), report: editReport });
                     }
+                    recordMemoryOp(chatId, {
+                        opType: 'edit_floor',
+                        floor: messageIndex,
+                        title: `编辑楼层 · 第 ${messageIndex} 楼`,
+                        summary: `已回滚旧图谱并重新解析（写入 ${editReport.ingestedFacts || 0} 条事实）`,
+                        stats: { ingestedFacts: editReport.ingestedFacts || 0 }
+                    });
                     await restoreUncoveredGhostFloors(ctx, [...affectedFloors]);
                     await persistCurrentGraph(chatId);
                     if (mounted && currentChatId() === chatId) updateStatus();
@@ -3233,6 +3645,16 @@ jQuery(async () => {
                         }
                     }
                     const factsRemoved = Math.max(0, factsBefore - graph.facts.size);
+                    const delSummaryText = deletionPlan.exact && deletionPlan.deleted.length
+                        ? `删除第 ${deletionPlan.deleted.map(i => i + 1).join('、')} 楼`
+                        : '楼层结构变动';
+                    recordMemoryOp(chatId, {
+                        opType: 'delete_floor',
+                        floor: deletionPlan.exact && deletionPlan.deleted.length ? deletionPlan.deleted[0] : null,
+                        title: `删楼联动 · ${delSummaryText}`,
+                        summary: `撤回 ${factsRemoved} 条记忆${rebuiltFloors > 0 ? ` · 重建 ${rebuiltFloors} 楼实时图谱` : ''}`,
+                        stats: { deleted: deletionPlan.deleted, factsRemoved, rebuiltFloors }
+                    });
                     await restoreUncoveredGhostFloors(ctx);
                     await persistCurrentGraph(chatId);
                     if (mounted && currentChatId() === chatId) updateStatus();
@@ -3253,7 +3675,10 @@ jQuery(async () => {
         if (event_types.CHAT_DELETED) {
             eventSource.on(event_types.CHAT_DELETED, async (deletedChatId) => {
                 const targetId = deletedChatId || currentChatId();
-                if (targetId) await storage.deleteGraph(targetId);
+                if (targetId) {
+                    await storage.deleteGraph(targetId);
+                    memoryLogStore?.clearChat(targetId);
+                }
             });
         }
 

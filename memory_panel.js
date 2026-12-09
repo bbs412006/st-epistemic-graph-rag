@@ -3,9 +3,14 @@ import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from './haro_assets.js';
 
 const MENU_ID = 'eg-memory-wand-entry';
 const ROOT_ID = 'eg-memory-panel';
-const VALID_TABS = new Set(['overview', 'memories', 'matrix', 'backfill', 'settings']);
+const VALID_TABS = new Set(['overview', 'memories', 'matrix', 'logs', 'backfill', 'settings']);
 let matrixOnlySecret = false;
 let matrixDetailChatId = '';
+let logFilter = 'all';
+let logSearchQuery = '';
+const logDetailOpenState = new Map();
+const logPromptOpenState = new Map();
+let logsRenderedChatId = '';
 
 let actions = null;
 let popup = null;
@@ -101,7 +106,7 @@ function resetClearConfirm() {
     }
 }
 
-function switchTab(tab) {
+function switchTab(tab, { skipRender = false } = {}) {
     activeTab = VALID_TABS.has(tab) ? tab : 'memories';
     const panel = root();
     if (!panel) return;
@@ -116,7 +121,10 @@ function switchTab(tab) {
         section.hidden = !isCurrent;
         section.classList.toggle('is-active', isCurrent);
     });
-    if (activeTab === 'matrix') renderMatrixTab();
+    if (!skipRender) {
+        if (activeTab === 'matrix') renderMatrixTab();
+        if (activeTab === 'logs') renderLogsTab();
+    }
 }
 
 function baseUrlPlaceholder(apiFormat) {
@@ -130,7 +138,6 @@ function apiFields(kind, title, config = {}) {
     const mode = config.mode || (vector ? 'disabled' : 'tavern');
     const apiFormat = ['auto', 'openai', 'google'].includes(config.apiFormat) ? config.apiFormat : 'auto';
     const profiles = kind === 'summary' ? (actions?.getState?.().profiles || []) : [];
-    const rememberSession = config.rememberSession === true;
     const savedProfiles = (actions?.getState?.().providerProfiles || []).filter(p=>p.kind===kind);
     return `<section class="egm-api" data-api="${kind}">
       <div class="egm-api-head">
@@ -178,12 +185,10 @@ function apiFields(kind, title, config = {}) {
         </div>
         <label class="egm-field"><span>API Key</span><input class="text_pole" data-field="apiKey" type="password" value="" autocomplete="new-password" placeholder="已保存时留空即可；更换密钥请重新输入"></label>
         <div class="egm-api-checks">
-          <label class="egm-checkbox-inline"><input type="checkbox" data-field="rememberDirect" ${config.savedApiKey ? 'checked' : ''}> 永久保存 API Key（无需密码；明文存于个人酒馆设置及其备份）</label>
-          <div class="egm-key-warn" data-state="plainKeyWarn">⚠️ <strong>安全提示：</strong>「永久保存」将以明文写入酒馆设置文件；仅建议在个人可信且开启 HTTPS/登录认证的环境使用，<strong>推荐优先使用酒馆原生连接档</strong>，切勿公开分享设置备份。</div>
-          <label class="egm-checkbox-inline"><input type="checkbox" data-field="rememberSession" ${rememberSession ? 'checked' : ''}> 未永久保存时，仅当前标签页记住 Key</label>
+          <label class="egm-checkbox-inline"><input type="checkbox" data-field="rememberDirect" ${config.savedApiKey || !config.vault ? 'checked' : ''}> 永久保存 API Key</label>
           <label class="egm-checkbox-inline"><input type="checkbox" data-field="clearKey"> 清除已保存密钥</label>
         </div>
-        <p class="egm-hint-text">勾选永久保存后刷新或换设备无需重新输入。不要公开共享酒馆设置备份。自定义接口由浏览器直连，若遇 CORS 跨域限制，总结接口可改用酒馆已保存连接档。</p>
+        <p class="egm-hint-text">${vector ? '自定义接口由浏览器直连，需接口服务端支持 CORS 跨域访问。' : '自定义接口由浏览器直连，若遇 CORS 跨域限制，可改用酒馆已保存连接档。'}</p>
         <div class="egm-actions" data-state="legacyVault" ${config.vault ? '' : 'hidden'}><label class="egm-field"><span>旧加密密钥密码（仅用于迁移）</span><input class="text_pole" data-field="vaultPassphrase" type="password" autocomplete="new-password" value=""></label><button class="menu_button" type="button" data-action="vault-unlock" data-kind="${kind}">解锁旧密钥</button></div>
         <div class="egm-actions"><span data-state="keyStatus">${escapeHtml(actions?.getState?.().keyStatus?.[kind] || '')}</span></div>
         <div class="egm-actions egm-api-actions">
@@ -631,6 +636,39 @@ function settingsTabHtml(state = {}) {
     </section>`;
 }
 
+function logsTabHtml() {
+    return `<section class="egm-tabpanel" role="tabpanel" data-tabpanel="logs" hidden>
+      <section class="egm-settings-card egm-logs-toolbar-card">
+        <div class="egm-logs-head">
+          <div>
+            <h3 class="egm-section-title" style="margin:0;">记忆操作与召回日志</h3>
+            <div class="egm-hint-text" style="margin:2px 0 0;font-size:12px;opacity:.78;">记录最近的记忆写入/删楼/同步操作与每次召回明细；支持对召回结果打分、逐条标记并导出回放评测集。</div>
+          </div>
+          <div class="egm-actions">
+            <button class="menu_button egm-btn-sm" type="button" data-action="refreshLogs">刷新</button>
+            <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="exportRatedLogs" title="仅导出已评分/已标记的召回记录（可直接喂给 verify_recall_quality.mjs --replay-queries）">导出已评分 (.json)</button>
+            <button class="menu_button egm-btn-sm" type="button" data-action="exportAllLogs">导出全部 (.json)</button>
+            <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="clearLogs">清空日志</button>
+          </div>
+        </div>
+        <div class="egm-ta-pills egm-logs-summary" data-state="logsSummary"></div>
+        <div class="egm-logs-controls">
+          <div class="egm-filter-group" role="group" aria-label="日志筛选">
+            <button class="egm-filter-pill is-active" type="button" data-action="setLogFilter" data-log-filter="all">全部</button>
+            <button class="egm-filter-pill" type="button" data-action="setLogFilter" data-log-filter="recall">仅召回</button>
+            <button class="egm-filter-pill" type="button" data-action="setLogFilter" data-log-filter="op">仅操作</button>
+            <button class="egm-filter-pill" type="button" data-action="setLogFilter" data-log-filter="rated">已评分</button>
+            <button class="egm-filter-pill" type="button" data-action="setLogFilter" data-log-filter="low">低分待改进</button>
+          </div>
+          <input class="text_pole egm-logs-search" type="search" data-logs="search" placeholder="搜索角色、查询词、事实或评分备注…" value="">
+        </div>
+      </section>
+      <div class="egm-logs-list" data-state="logsList">
+        <div class="egm-empty">暂无日志记录。发送对话或执行记忆操作后会在此自动记录。</div>
+      </div>
+    </section>`;
+}
+
 function panelHtml(state = {}) {
     const inspector = state.inspector || {};
     const factCount = Number(inspector.factCount ?? state.factCount) || 0;
@@ -675,6 +713,7 @@ function panelHtml(state = {}) {
         <button class="egm-tab" type="button" role="tab" data-tab="overview" aria-selected="false">总览</button>
         <button class="egm-tab" type="button" role="tab" data-tab="memories" aria-selected="true">角色记忆</button>
         <button class="egm-tab" type="button" role="tab" data-tab="matrix" aria-selected="false">知情矩阵</button>
+        <button class="egm-tab" type="button" role="tab" data-tab="logs" aria-selected="false">日志</button>
         <button class="egm-tab" type="button" role="tab" data-tab="backfill" aria-selected="false">老存档回填</button>
         <button class="egm-tab" type="button" role="tab" data-tab="settings" aria-selected="false">设置与备份</button>
       </nav>
@@ -682,6 +721,7 @@ function panelHtml(state = {}) {
         ${overviewTabHtml()}
         ${memoriesTabHtml()}
         ${matrixTabHtml()}
+        ${logsTabHtml()}
         ${backfillTabHtml(state)}
         ${settingsTabHtml(state)}
       </div>
@@ -701,7 +741,6 @@ function draft(kind) {
         config.apiFormat = value('apiFormat') || 'auto';
         config.baseUrl = value('baseUrl').trim();
         config.model = value('model').trim();
-        config.rememberSession = Boolean(section.querySelector('[data-field="rememberSession"]')?.checked);
         const key = value('apiKey');
         config.apiKey = section.querySelector('[data-field="clearKey"]')?.checked ? null : (key || undefined);
         config.rememberDirect = Boolean(section.querySelector('[data-field="rememberDirect"]')?.checked);
@@ -1107,7 +1146,7 @@ async function handleClick(event) {
                     if(op==='load') {
                         const cfg=state[kind+'Api'];
                         for(const key of ['mode','baseUrl','model','apiFormat','customSystemPrefix']) if(field(key)) field(key).value=cfg[key] || (key==='apiFormat'?'auto':'');
-                        for(const [key,val] of [['rememberSession',cfg.rememberSession],['rememberDirect',cfg.savedApiKey],['clearKey',false]]) if(field(key)) field(key).checked=Boolean(val);
+                        for(const [key,val] of [['rememberDirect', Boolean(cfg.savedApiKey || !cfg.vault)],['clearKey',false]]) if(field(key)) field(key).checked=Boolean(val);
                         if(field('apiKey')) field('apiKey').value='';
                         updateApiVisibility(section);
                     }
@@ -1161,6 +1200,68 @@ async function handleClick(event) {
         if (action === 'refreshMatrix') {
             renderMatrixTab();
             setNotice('✓ 知情矩阵已刷新', 'ok');
+            return;
+        }
+        if (action === 'setLogFilter') {
+            logFilter = button.dataset.logFilter || 'all';
+            renderLogsTab();
+            return;
+        }
+        if (action === 'refreshLogs') {
+            renderLogsTab();
+            setNotice('✓ 日志已刷新', 'ok');
+            return;
+        }
+        if (action === 'clearLogs') {
+            if (!globalThis.confirm('清空当前聊天的所有记忆操作与召回评分日志？不影响图谱记忆本身。')) return;
+            actions?.clearLogs?.();
+            logDetailOpenState.clear();
+            logPromptOpenState.clear();
+            renderLogsTab();
+            setNotice('✓ 已清空当前聊天日志', 'ok');
+            return;
+        }
+        if (action === 'exportRatedLogs' || action === 'exportAllLogs') {
+            const onlyRated = action === 'exportRatedLogs';
+            if (!actions?.exportRecallLogs) throw new Error('当前版本暂不支持导出日志');
+            const exported = actions.exportRecallLogs({ onlyRated });
+            const qCount = Array.isArray(exported?.payload?.queries) ? exported.payload.queries.length : 0;
+            if (onlyRated && qCount === 0) {
+                setNotice('当前还没有已评分或已标记的召回记录', 'warn');
+                return;
+            }
+            triggerJsonDownload(exported.filename, exported.json);
+            setNotice(onlyRated ? `✓ 已导出 ${qCount} 条评分召回用例` : `✓ 已导出日志（含 ${qCount} 条召回记录）`, 'ok');
+            return;
+        }
+        if (action === 'rateLogStar' || action === 'rateLogVerdict' || action === 'markLogItem' || action === 'saveLogNote') {
+            const logId = button.dataset.logId || '';
+            if (!logId || !actions?.rateRecallLog) return;
+            syncExpandedLogDetailsFromDom();
+            const panel = root();
+            const card = button.closest('[data-log-card]');
+            const noteInput = card?.querySelector('[data-logs-note]') || panel?.querySelector(`[data-logs-note="${logId}"]`);
+            const patch = {};
+            if (noteInput) patch.note = String(noteInput.value || '').trim();
+            if (action === 'rateLogStar') {
+                const clicked = Number(button.dataset.score) || 0;
+                const current = Number(button.dataset.currentScore) || 0;
+                patch.score = clicked === current ? 0 : clicked;
+            } else if (action === 'rateLogVerdict') {
+                const clicked = button.dataset.verdict || '';
+                const current = button.dataset.currentVerdict || '';
+                patch.verdict = clicked === current ? '' : clicked;
+            } else if (action === 'markLogItem') {
+                const markKey = button.dataset.markKey || '';
+                const clicked = button.dataset.mark || '';
+                const current = button.dataset.currentMark || '';
+                if (!markKey) return;
+                patch.itemMarks = { [markKey]: clicked === current ? '' : clicked };
+                logDetailOpenState.set(logId, true);
+            }
+            actions.rateRecallLog(logId, patch);
+            renderLogsTab();
+            setNotice('✓ 已保存召回评分', 'ok');
             return;
         }
         if (action === 'matrixCell') {
@@ -1477,6 +1578,21 @@ function bindPanel() {
             saveNpcMetaFromPanel()
                 .then(() => refreshMemoryPanel())
                 .catch(err => setNotice(err?.message || String(err), 'error', 0));
+            return;
+        }
+        if (event.key === 'Enter' && event.target.matches('[data-logs-note]')) {
+            event.preventDefault();
+            const logId = event.target.getAttribute('data-logs-note') || '';
+            if (logId && actions?.rateRecallLog) {
+                try {
+                    syncExpandedLogDetailsFromDom();
+                    actions.rateRecallLog(logId, { note: String(event.target.value || '').trim() });
+                    renderLogsTab();
+                    setNotice('✓ 已保存召回备注', 'ok');
+                } catch (err) {
+                    setNotice(err?.message || String(err), 'error', 0);
+                }
+            }
         }
     });
 
@@ -1541,6 +1657,19 @@ function bindPanel() {
             renderMatrixTab();
             return;
         }
+        if (target.matches('[data-logs-note]')) {
+            const logId = target.getAttribute('data-logs-note') || '';
+            if (logId && actions?.rateRecallLog) {
+                try {
+                    syncExpandedLogDetailsFromDom();
+                    actions.rateRecallLog(logId, { note: String(target.value || '').trim() });
+                    setNotice('✓ 已保存召回备注', 'ok');
+                } catch (err) {
+                    setNotice(err?.message || String(err), 'error', 0);
+                }
+            }
+            return;
+        }
         if(target.matches('[data-field="savedProvider"], [data-field="providerName"], [data-field="vaultPassphrase"]')) return;
         const api = target.closest('.egm-api');
         if (api) {
@@ -1588,9 +1717,27 @@ function bindPanel() {
             renderWorkbench(actions?.getState?.(), { listOnly: true });
             return;
         }
+        if (target.matches('[data-logs="search"]')) {
+            logSearchQuery = target.value || '';
+            renderLogsTab();
+            return;
+        }
         if (target.matches('[data-wb="matrixOnlySecret"]')) {
             matrixOnlySecret = Boolean(target.checked);
             renderMatrixTab();
+            return;
+        }
+        if (target.matches('[data-logs-note]')) {
+            const logId = target.getAttribute('data-logs-note') || '';
+            if (logId && actions?.rateRecallLog) {
+                try {
+                    syncExpandedLogDetailsFromDom();
+                    actions.rateRecallLog(logId, { note: String(target.value || '').trim() });
+                    setNotice('✓ 已保存召回备注', 'ok');
+                } catch (err) {
+                    setNotice(err?.message || String(err), 'error', 0);
+                }
+            }
             return;
         }
         if(target.matches('[data-field="savedProvider"], [data-field="providerName"], [data-field="vaultPassphrase"]')) return;
@@ -1604,7 +1751,7 @@ function bindPanel() {
     });
 
     panel.querySelectorAll('.egm-api').forEach(updateApiVisibility);
-    switchTab(activeTab);
+    switchTab(activeTab, { skipRender: true });
 }
 
 function renderTransamPillsHtml(ta) {
@@ -1767,6 +1914,299 @@ function renderMatrixTab() {
         return `<tr><td class="egm-mx-fact" title="${escapeHtml(f.content)}"><span class="egm-mx-floor">#${escapeHtml(String(f.messageId))}</span> ${badges}${escapeHtml(f.content)}</td>${cells}</tr>`;
     }).join('');
     wrap.innerHTML = `<table class="egm-matrix-table"><thead><tr><th>事实（按楼层倒序，共展示 ${facts.length}/${data.totalFacts} 条）</th>${headCols}</tr></thead><tbody>${bodyRows}</tbody></table>`;
+}
+
+function formatLogTime(ts) {
+    if (!Number.isFinite(Number(ts)) || Number(ts) <= 0) return '';
+    try {
+        const d = new Date(Number(ts));
+        const pad = n => String(n).padStart(2, '0');
+        const now = new Date();
+        const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+        return sameDay
+            ? `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+            : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    } catch {
+        return '';
+    }
+}
+
+function opTypeMeta(opType) {
+    const map = {
+        ingest: { icon: '✍️', label: '实时建图', cls: 'is-ok' },
+        tell: { icon: '🗣️', label: '知情传递', cls: 'is-info' },
+        recall_usage: { icon: '⚡', label: '记忆强化', cls: 'is-info' },
+        delete_floor: { icon: '🗑️', label: '删楼联动', cls: 'is-warn' },
+        swipe: { icon: '🔀', label: '换页切换', cls: 'is-info' },
+        edit_floor: { icon: '✏️', label: '编辑楼层', cls: 'is-info' },
+        transam_batch: { icon: '📦', label: '三红归档', cls: 'is-accent' },
+        transam_invalidated: { icon: '⚠️', label: '归档失效', cls: 'is-warn' },
+        backfill: { icon: '⏳', label: '老存档回填', cls: 'is-ok' },
+        npc_repair: { icon: '🩹', label: '单人物补缺', cls: 'is-ok' },
+        reindex: { icon: '🧲', label: '补齐向量', cls: 'is-info' },
+        fact_delete: { icon: '🧹', label: '删除事实', cls: 'is-warn' },
+        fact_revoke: { icon: '🙈', label: '角色忘却', cls: 'is-warn' },
+        npc_add: { icon: '➕', label: '新增角色', cls: 'is-ok' },
+        npc_delete: { icon: '🚫', label: '删除角色', cls: 'is-warn' },
+        import: { icon: '📥', label: '导入图谱', cls: 'is-ok' },
+        clear: { icon: '💣', label: '清空图谱', cls: 'is-warn' },
+        release_ghost: { icon: '👻', label: '释放隐藏楼', cls: 'is-info' }
+    };
+    return map[opType] || { icon: '⚙️', label: opType || '记忆操作', cls: '' };
+}
+
+function triggerTypeLabel(triggerType) {
+    return ({
+        normal: '正常生成',
+        continue: '续写',
+        regenerate: '重新生成',
+        swipe: '换页生成',
+        preview: '手动预览'
+    })[triggerType] || triggerType || '召回';
+}
+
+function isLogRated(entry) {
+    if (!entry || entry.kind !== 'recall' || !entry.rating) return false;
+    const r = entry.rating;
+    return Boolean((r.score >= 1 && r.score <= 5) || r.verdict || r.note || (r.itemMarks && Object.keys(r.itemMarks).length > 0));
+}
+
+function isLogLowRated(entry) {
+    if (!entry || entry.kind !== 'recall' || !entry.rating) return false;
+    const r = entry.rating;
+    if (r.score >= 1 && r.score <= 3) return true;
+    if (r.verdict === 'bad') return true;
+    if (r.itemMarks && Object.values(r.itemMarks).some(v => v === 'noise' || v === 'leak')) return true;
+    return false;
+}
+
+function syncExpandedLogDetailsFromDom() {
+    const panel = root();
+    if (!panel) return;
+    panel.querySelectorAll('details[data-log-details]').forEach(el => {
+        const id = el.getAttribute('data-log-details');
+        if (!id) return;
+        logDetailOpenState.set(id, Boolean(el.open));
+    });
+    panel.querySelectorAll('details[data-log-prompt]').forEach(el => {
+        const id = el.getAttribute('data-log-prompt');
+        if (!id) return;
+        logPromptOpenState.set(id, Boolean(el.open));
+    });
+}
+
+function renderLogsTab() {
+    const panel = root();
+    if (!panel) return;
+    const summaryNode = panel.querySelector('[data-state="logsSummary"]');
+    const listNode = panel.querySelector('[data-state="logsList"]');
+    if (!listNode) return;
+
+    const data = typeof actions?.getLogs === 'function' ? actions.getLogs() : { chatId: '', entries: [], summary: {} };
+    const chatId = data?.chatId || '';
+    if (logsRenderedChatId && chatId && logsRenderedChatId !== chatId) {
+        logDetailOpenState.clear();
+        logPromptOpenState.clear();
+    }
+    if (chatId) logsRenderedChatId = chatId;
+
+    const entries = Array.isArray(data?.entries) ? data.entries : [];
+    const summary = data?.summary || {};
+
+    panel.querySelectorAll('[data-action="setLogFilter"]').forEach(btn => {
+        btn.classList.toggle('is-active', btn.dataset.logFilter === logFilter);
+    });
+    const searchInput = panel.querySelector('[data-logs="search"]');
+    if (searchInput && document.activeElement !== searchInput && searchInput.value !== logSearchQuery) {
+        searchInput.value = logSearchQuery;
+    }
+
+    if (summaryNode) {
+        const pills = [
+            `<span class="egm-ta-pill">总计：${summary.total || 0} 条（召回 ${summary.recallCount || 0} · 操作 ${summary.opCount || 0}）</span>`,
+            `<span class="egm-ta-pill ${summary.ratedCount ? 'is-ok' : ''}">已评分：${summary.ratedCount || 0}${summary.avgScore != null ? ` · 均分 ★${summary.avgScore}` : ''}</span>`
+        ];
+        if ((summary.lowScoreCount || 0) > 0) {
+            pills.push(`<span class="egm-ta-pill is-warn">低分/待改进：${summary.lowScoreCount} 条</span>`);
+        }
+        const marksTotal = (summary.hitFactsCount || 0) + (summary.noiseFactsCount || 0) + (summary.leakFactsCount || 0);
+        if (marksTotal > 0) {
+            pills.push(`<span class="egm-ta-pill is-info">事实标记：✓命中 ${summary.hitFactsCount || 0} · ○冗余 ${summary.noiseFactsCount || 0}${summary.leakFactsCount ? ` · ✕泄密 ${summary.leakFactsCount}` : ''}</span>`);
+        }
+        summaryNode.innerHTML = pills.join('');
+    }
+
+    if (!entries.length) {
+        listNode.innerHTML = '<div class="egm-empty">当前聊天暂无日志记录。发送对话、预览召回或执行记忆操作后会自动在此显示。</div>';
+        return;
+    }
+
+    const q = logSearchQuery.trim().toLowerCase();
+    const filtered = entries.filter(entry => {
+        if (!entry) return false;
+        if (logFilter === 'recall' && entry.kind !== 'recall') return false;
+        if (logFilter === 'op' && entry.kind !== 'op') return false;
+        if (logFilter === 'rated' && !isLogRated(entry)) return false;
+        if (logFilter === 'low' && !isLogLowRated(entry)) return false;
+        if (!q) return true;
+        const haystack = [
+            entry.title,
+            entry.summary,
+            entry.opType,
+            entry.speaker,
+            ...(Array.isArray(entry.sceneNpcs) ? entry.sceneNpcs : []),
+            entry.queryText,
+            ...(Array.isArray(entry.expandedTerms) ? entry.expandedTerms : []),
+            entry.rating?.note,
+            ...(Array.isArray(entry.items)
+                ? entry.items.flatMap(it => [it.shortId, it.factId, it.effectiveText, it.npcId, it.episodeTitle])
+                : [])
+        ].filter(Boolean).join(' ').toLowerCase();
+        return haystack.includes(q);
+    });
+
+    if (!filtered.length) {
+        listNode.innerHTML = '<div class="egm-empty">没有符合当前筛选或搜索条件的日志条目。</div>';
+        return;
+    }
+
+    let renderedRecalls = 0;
+    listNode.innerHTML = filtered.map(entry => {
+        const timeStr = formatLogTime(entry.ts);
+        const floorBadge = Number.isInteger(entry.floor) ? `<span class="egm-log-floor">#${entry.floor}楼</span>` : '';
+
+        if (entry.kind !== 'recall') {
+            const meta = opTypeMeta(entry.opType);
+            return `<article class="egm-log-card egm-log-op" data-log-card="${escapeHtml(entry.id)}">
+              <div class="egm-log-head">
+                <div class="egm-log-head-left">
+                  <span class="egm-ta-pill ${meta.cls}">${meta.icon} ${escapeHtml(meta.label)}</span>
+                  <strong class="egm-log-title">${escapeHtml(entry.title || meta.label)}</strong>
+                  ${floorBadge}
+                </div>
+                <span class="egm-log-time">${escapeHtml(timeStr)}</span>
+              </div>
+              ${entry.summary ? `<div class="egm-log-op-summary">${escapeHtml(entry.summary)}</div>` : ''}
+            </article>`;
+        }
+
+        renderedRecalls++;
+        const rating = entry.rating || { score: 0, verdict: '', note: '', itemMarks: {} };
+        const score = Number(rating.score) || 0;
+        const verdict = rating.verdict || '';
+        const items = Array.isArray(entry.items) ? entry.items : [];
+        const isLow = isLogLowRated(entry);
+        const defaultOpenDetails = renderedRecalls <= 2 || isLow;
+        const detailsOpen = logDetailOpenState.has(entry.id) ? Boolean(logDetailOpenState.get(entry.id)) : defaultOpenDetails;
+        const promptOpen = Boolean(logPromptOpenState.get(entry.id));
+
+        const speakerLabel = entry.isSceneMode
+            ? `群像：${(entry.sceneNpcs || []).join('、') || '自动'}`
+            : (entry.speaker || '未指定角色');
+        const starsHtml = [1, 2, 3, 4, 5].map(n => {
+            const lit = n <= score;
+            return `<button type="button" class="egm-star-btn ${lit ? 'is-lit' : ''}" data-action="rateLogStar" data-log-id="${escapeHtml(entry.id)}" data-score="${n}" data-current-score="${score}" title="评 ${n} 星（再次点击可取消）" aria-label="评 ${n} 星">${lit ? '★' : '☆'}</button>`;
+        }).join('');
+
+        const verdictButtons = [
+            { id: 'good', label: '👍 准确', cls: 'is-good' },
+            { id: 'ok', label: '😐 一般', cls: 'is-ok-v' },
+            { id: 'bad', label: '👎 偏题/漏记', cls: 'is-bad' }
+        ].map(v => `<button type="button" class="egm-verdict-btn ${v.cls} ${verdict === v.id ? 'is-active' : ''}" data-action="rateLogVerdict" data-log-id="${escapeHtml(entry.id)}" data-verdict="${v.id}" data-current-verdict="${escapeHtml(verdict)}">${v.label}</button>`).join('');
+
+        const ratingBadgeHtml = score > 0
+            ? `<span class="egm-ta-pill ${score >= 4 ? 'is-ok' : (score <= 2 ? 'is-warn' : 'is-info')}">★ ${score}/5</span>`
+            : (verdict === 'good'
+                ? '<span class="egm-ta-pill is-ok">👍 准确</span>'
+                : (verdict === 'bad' ? '<span class="egm-ta-pill is-warn">👎 待改进</span>' : ''));
+
+        const itemsHtml = items.length === 0
+            ? '<div class="egm-log-empty-items">本轮未召回活跃事实（若此处漏记了重要旧事，可打低分并在上方备注漏记内容，导出后用于改进召回）。</div>'
+            : items.map((it, idx) => {
+                const markKey = entry.isSceneMode && it.npcId ? `${it.npcId}::${it.factId}` : it.factId;
+                const currentMark = (rating.itemMarks && (rating.itemMarks[markKey] || rating.itemMarks[it.factId])) || '';
+                const b = it.scoreBreakdown || {};
+                const breakdownChips = [];
+                if (b.vector != null) breakdownChips.push(`向${b.vector}`);
+                if (b.lexical != null) breakdownChips.push(`词${b.lexical}`);
+                if (b.recency != null) breakdownChips.push(`时${b.recency}`);
+                if (b.salience != null && b.salience > 0) breakdownChips.push(`重${b.salience}`);
+                if (b.strength != null && b.strength > 0) breakdownChips.push(`强${b.strength}`);
+                if (b.fromEpisode && b.episodeBoost > 0) breakdownChips.push(`段+${b.episodeBoost}`);
+                if (b.mmrSelected) breakdownChips.push('MMR');
+                if (it.isHopExpanded) breakdownChips.push(`关联:${it.viaEntity || '多跳'}`);
+                if (Array.isArray(it.secondOrderAware) && it.secondOrderAware.length) {
+                    breakdownChips.push(`二阶:${it.secondOrderAware.join('；')}`);
+                }
+                const markBtns = [
+                    { m: 'hit', lbl: '✓ 命中', cls: 'is-hit' },
+                    { m: 'noise', lbl: '○ 冗余', cls: 'is-noise' },
+                    { m: 'leak', lbl: '✕ 泄密', cls: 'is-leak' }
+                ].map(mb => `<button type="button" class="egm-mark-btn ${mb.cls} ${currentMark === mb.m ? 'is-active' : ''}" data-action="markLogItem" data-log-id="${escapeHtml(entry.id)}" data-mark-key="${escapeHtml(markKey)}" data-mark="${mb.m}" data-current-mark="${escapeHtml(currentMark)}">${mb.lbl}</button>`).join('');
+
+                return `<div class="egm-log-fact ${it.emitted ? 'is-emitted' : 'is-dropped'} ${currentMark ? `is-marked-${currentMark}` : ''}">
+                  <div class="egm-log-fact-top">
+                    <div class="egm-log-fact-meta">
+                      <span class="egm-log-rank">#${idx + 1}</span>
+                      <span>第${it.messageId}楼</span>
+                      <span class="egm-log-shortid">${escapeHtml(it.shortId || it.factId)}</span>
+                      ${entry.isSceneMode && it.npcId ? `<span class="egm-badge">${escapeHtml(it.npcId)}</span>` : ''}
+                      <span class="egm-badge ${it.emitted ? 'egm-badge-emitted' : 'egm-badge-dropped'}">${it.emitted ? '已注入' : '超预算未发'}</span>
+                      <span class="egm-log-score">分 ${(Number(it.score) || 0).toFixed(3)}</span>
+                      ${breakdownChips.length ? `<span class="egm-log-breakdown">${escapeHtml(breakdownChips.join(' · '))}</span>` : ''}
+                    </div>
+                    <div class="egm-log-fact-marks">${markBtns}</div>
+                  </div>
+                  <div class="egm-log-fact-text">${escapeHtml(it.effectiveText || '')}</div>
+                </div>`;
+            }).join('');
+
+        return `<article class="egm-log-card egm-log-recall ${isLow ? 'is-low-rated' : ''}" data-log-card="${escapeHtml(entry.id)}">
+          <div class="egm-log-head">
+            <div class="egm-log-head-left">
+              <span class="egm-ta-pill is-accent">🔍 ${escapeHtml(triggerTypeLabel(entry.triggerType))}</span>
+              <strong class="egm-log-title">${escapeHtml(speakerLabel)}</strong>
+              ${floorBadge}
+              ${ratingBadgeHtml}
+            </div>
+            <span class="egm-log-time">${escapeHtml(timeStr)}</span>
+          </div>
+          <div class="egm-log-metrics">
+            <span>召回 <strong>${entry.recalledCount || 0}</strong> / 注入 <strong>${entry.emittedCount || 0}</strong> 条</span>
+            <span>· ${entry.promptChars || 0} 字</span>
+            <span>· ${entry.elapsedMs ?? 0} ms</span>
+            <span>· ${entry.usedVector ? '向量+词法' : '词法'}</span>
+            ${entry.visibleCount ? `<span>· 角色可见库 ${entry.visibleCount} 条</span>` : ''}
+          </div>
+          <div class="egm-log-query">
+            <span class="egm-log-label">查询：</span>${escapeHtml(entry.queryText || '（空查询）')}
+          </div>
+          ${(entry.expandedTerms?.length || entry.presentNpcs?.length) ? `<div class="egm-log-signals">
+            ${entry.isAnaphora ? '<span class="egm-badge">指代追问</span>' : ''}
+            ${entry.expandedTerms?.length ? `<span>扩展词：${escapeHtml(entry.expandedTerms.join('、'))}</span>` : ''}
+            ${entry.presentNpcs?.length ? `<span>在场：${escapeHtml(entry.presentNpcs.join('、'))}</span>` : ''}
+          </div>` : ''}
+          <div class="egm-log-rating-bar">
+            <div class="egm-log-rating-row">
+              <span class="egm-log-label">召回评分：</span>
+              <span class="egm-stars" role="group" aria-label="星级评分">${starsHtml}</span>
+              <span class="egm-verdicts">${verdictButtons}</span>
+            </div>
+            <div class="egm-log-note-row">
+              <input class="text_pole egm-log-note-input" type="text" data-logs-note="${escapeHtml(entry.id)}" placeholder="改进备注（例如：漏召回第42楼玉佩线索 / 第3条冗余）" value="${escapeHtml(rating.note || '')}" maxlength="500">
+              <button class="menu_button egm-btn-sm" type="button" data-action="saveLogNote" data-log-id="${escapeHtml(entry.id)}">保存备注</button>
+            </div>
+          </div>
+          <details class="egm-log-details" data-log-details="${escapeHtml(entry.id)}" ${detailsOpen ? 'open' : ''}>
+            <summary>召回明细（${items.length} 条，实际注入 ${entry.emittedCount || 0} 条${entry.historicalCount ? `，旧状态 ${entry.historicalCount} 条` : ''}）</summary>
+            <div class="egm-log-facts">${itemsHtml}</div>
+          </details>
+          ${entry.promptPreview ? `<details class="egm-log-prompt-details" data-log-prompt="${escapeHtml(entry.id)}" ${promptOpen ? 'open' : ''}>
+            <summary>查看实际注入提示词（${entry.promptChars || entry.promptPreview.length} 字）</summary>
+            <pre class="egm-log-prompt-pre">${escapeHtml(entry.promptPreview)}</pre>
+          </details>` : ''}
+        </article>`;
+    }).join('');
 }
 
 export function refreshMemoryPanel() {
@@ -1974,7 +2414,15 @@ export function refreshMemoryPanel() {
     const matrixRevokeBtn = panel.querySelector('[data-action="matrixRevoke"]');
     if (matrixRevokeBtn) matrixRevokeBtn.disabled = Boolean(state.running);
     if (activeTab === 'matrix') renderMatrixTab();
-    switchTab(activeTab);
+    if (activeTab === 'logs') {
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+        const editingLogInput = Boolean(activeEl && typeof activeEl.matches === 'function' && activeEl.matches('[data-logs-note], [data-logs="search"]'));
+        if (!editingLogInput) {
+            syncExpandedLogDetailsFromDom();
+            renderLogsTab();
+        }
+    }
+    switchTab(activeTab, { skipRender: true });
 }
 
 export function isOpen() {
@@ -2002,6 +2450,8 @@ export function openMemoryCenter(initialTab = 'memories') {
     pendingMetaSave = null;
     selectedNpcId = '';
     matrixDetailChatId = '';
+    logDetailOpenState.clear();
+    logPromptOpenState.clear();
     resetClearConfirm();
     popup = new Popup(panelHtml(actions.getState()), POPUP_TYPE.DISPLAY, '', {
         large: true,

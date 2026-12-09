@@ -1265,13 +1265,20 @@ export class LongTermEpistemicGraph {
     /**
      * 核心：受角色知情边界严格限制的混合 GraphRAG 检索（含 2-Hop 与失真边向量）
      */
-    async retrieveContextForNpc({ npcId, queryText = '', currentMsgId, topK = 8, queryContext = null, recallOptions = null }) {
+    async retrieveContextForNpc({ npcId, queryText = '', currentMsgId, topK = 8, queryContext = null, recallOptions = null, outMeta = null }) {
+        const presentList = Array.isArray(queryContext?.presentNpcs) ? [...queryContext.presentNpcs] : [];
         const resolvedNpc = this.resolveNpcId(npcId);
         if (!resolvedNpc) {
+            if (outMeta && typeof outMeta === 'object') {
+                Object.assign(outMeta, { npcId: '', visibleCount: 0, isAnaphora: false, expandedTerms: [], presentNpcs: presentList, usedVector: false });
+            }
             return { activeFacts: [], historicalFacts: [] };
         }
         const npcEdges = this.knowledgeEdges.get(resolvedNpc);
         if (!npcEdges || npcEdges.size === 0) {
+            if (outMeta && typeof outMeta === 'object') {
+                Object.assign(outMeta, { npcId: resolvedNpc, visibleCount: 0, isAnaphora: false, expandedTerms: [], presentNpcs: presentList, usedVector: false });
+            }
             return { activeFacts: [], historicalFacts: [] };
         }
 
@@ -1633,6 +1640,16 @@ export class LongTermEpistemicGraph {
             .sort((a, b) => b.score - a.score)
             .slice(0, 3);
 
+        if (outMeta && typeof outMeta === 'object') {
+            Object.assign(outMeta, {
+                npcId: resolvedNpc,
+                visibleCount: visible.size,
+                isAnaphora: Boolean(querySignals.isAnaphora),
+                expandedTerms: [...querySignals.expandedTerms],
+                presentNpcs: presentList,
+                usedVector: Boolean(queryVec)
+            });
+        }
         return { activeFacts, historicalFacts };
     }
 
@@ -2508,7 +2525,7 @@ export class LongTermEpistemicGraph {
     }
 
     async buildSceneEpistemicPrompt(sceneNpcs = [], currentMsgId, queryText = '', options = {}) {
-        const { topK = 8, maxPromptChars = 3600, recallOptions = null, outInjectedByNpc = null, presentNpcs = null } = options;
+        const { topK = 8, maxPromptChars = 3600, recallOptions = null, outInjectedByNpc = null, outRecallDetails = null, presentNpcs = null } = options;
         const npcs = [...new Set(sceneNpcs.map(n => this.resolveNpcId(n)).filter(n=>n&&!this.findExcludedNpc(n)))];
         if (!npcs.length) return '';
 
@@ -2520,14 +2537,24 @@ export class LongTermEpistemicGraph {
         const factHolders = new Map(); // factId -> { holders: Set<npc>, items: Map<npc, item> }
         for (const npc of npcs) {
             const npcPresentContext = observedPresent.includes(npc) ? observedPresent : [npc];
+            const npcMeta = Array.isArray(outRecallDetails) ? {} : null;
             const res = await this.retrieveContextForNpc({
                 npcId: npc,
                 queryText,
                 currentMsgId,
                 topK,
                 queryContext: { presentNpcs: npcPresentContext },
-                recallOptions
+                recallOptions,
+                outMeta: npcMeta
             });
+            if (Array.isArray(outRecallDetails)) {
+                outRecallDetails.push({
+                    npcId: npc,
+                    activeFacts: res.activeFacts,
+                    historicalFacts: res.historicalFacts,
+                    meta: npcMeta
+                });
+            }
             for (const item of res.activeFacts) {
                 if (!factHolders.has(item.factId)) {
                     factHolders.set(item.factId, { holders: new Set(), items: new Map() });
