@@ -1,0 +1,415 @@
+/**
+ * v1.0 遇人按需世界书档案对齐 + 双轨后台静默建图辅助模块
+ * 设计原则：
+ * 1. 绝不预拉世界书全量人物，仅在角色于对话中首次登场（或用户手动触发刷新）时，定向检索该角色的世界书条目；
+ * 2. 结合登场楼层的实时语境提取当前阶段的静态固有属性骨架（非事件记忆），自动过滤 MVU/COT/状态栏机制条目；
+ * 3. 后台静默建图复用同一套知情边界契约，输出可直接交给图谱引擎落库的标准增量对象。
+ */
+import { isGenericTitleAlias } from './long_term_graph_rag.js';
+
+const MECHANISM_ZH_TITLE_RE = /(?:思维链|状态栏|变量(?:表|规则|初始化)?|大总结|阶段摘要|事件｜|未决定事项|抽签池|立绘(?:展示|触发)?|插图规则|前端美化|正则规则|格式规范|输出格式|系统指令|行动选项|合理性审查)/;
+const MECHANISM_EN_TITLE_RE = /(?:^|[\s·_\/\-【\[])(?:cot|mvu|initvar|system|prompt|rule|format|schema|script|style|css|html|ui|summary)(?:$|[\s·_\/\-】\]])/i;
+const MECHANISM_BODY_RE = /(?:\[initvar\]|<UpdateVariable\b|<JSONPatch\b|<script\b|<style\b|<ta_hub\b|<Chain_of_Thought\b|<Storyboard_Blueprint\b|<thinking\b|<!DOCTYPE\s+html|\bgetvar\s*\(|\bsetvar\s*\()/i;
+
+function fnv1aHex(text) {
+    let h = 2166136261;
+    const s = String(text || '');
+    for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function normalizeEntryList(book) {
+    if (!book) return [];
+    const raw = book.entries;
+    if (Array.isArray(raw)) return raw;
+    if (raw && typeof raw === 'object') return Object.values(raw);
+    return [];
+}
+
+function getEntryKeys(entry) {
+    const out = [];
+    const pushArr = (arr) => {
+        if (!Array.isArray(arr)) return;
+        for (const item of arr) {
+            if (typeof item === 'string' && item.trim()) out.push(item.trim());
+        }
+    };
+    pushArr(entry?.key);
+    pushArr(entry?.keys);
+    pushArr(entry?.keysecondary);
+    pushArr(entry?.secondary_keys);
+    return out;
+}
+
+export function isMechanismLoreEntry(entry) {
+    if (!entry || typeof entry !== 'object') return true;
+    if (entry.disable === true || entry.enabled === false) return true;
+    if (entry.extra?.ta_big_summary_v1) return true;
+    const comment = String(entry.comment || entry.name || '').trim();
+    const content = String(entry.content || '').trim();
+    if (!content || content.length < 8) return true;
+    if (comment && (MECHANISM_ZH_TITLE_RE.test(comment) || MECHANISM_EN_TITLE_RE.test(comment))) return true;
+    if (MECHANISM_BODY_RE.test(content)) return true;
+    const tagDensity = (content.match(/<\/?[a-zA-Z][^>]*>/g) || []).length;
+    if (tagDensity >= 12 && content.replace(/<[^>]+>/g, '').trim().length < content.length * 0.35) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * 仅收集当前角色卡附带的设定世界书条目（严格排除聊天动态大总结书）。
+ */
+export async function collectCharacterLoreEntries(ctx, { excludeBooks = [] } = {}) {
+    if (!ctx || typeof ctx !== 'object') return [];
+    const excluded = new Set(
+        (Array.isArray(excludeBooks) ? excludeBooks : [])
+            .map(b => String(b || '').trim())
+            .filter(Boolean)
+    );
+    const metaSummaryBook = String(ctx.chatMetadata?.ta_big_summary_v1?.book || '').trim();
+    if (metaSummaryBook) excluded.add(metaSummaryBook);
+
+    const chid = ctx.characterId;
+    const charObj = (chid !== undefined && chid !== null && Array.isArray(ctx.characters))
+        ? ctx.characters[chid]
+        : null;
+    if (!charObj) return [];
+
+    const bookNames = new Set();
+    const primaryWorld = String(charObj?.data?.extensions?.world || '').trim();
+    if (primaryWorld && !excluded.has(primaryWorld)) bookNames.add(primaryWorld);
+
+    const charAvatar = String(charObj?.avatar || '').trim();
+    const charLoreList = ctx.world_info?.charLore || ctx.extensionSettings?.world_info?.charLore || [];
+    if (charAvatar && Array.isArray(charLoreList)) {
+        for (const item of charLoreList) {
+            if (!item || item.name !== charAvatar) continue;
+            for (const extraName of (Array.isArray(item.extraBooks) ? item.extraBooks : [])) {
+                const bn = String(extraName || '').trim();
+                if (bn && !excluded.has(bn)) bookNames.add(bn);
+            }
+        }
+    }
+
+    const collected = [];
+    const seenSig = new Set();
+    const pushEntries = (sourceBook, rawEntries) => {
+        for (const entry of rawEntries) {
+            if (isMechanismLoreEntry(entry)) continue;
+            const content = String(entry.content || '').trim();
+            const comment = String(entry.comment || entry.name || '').trim();
+            const keys = getEntryKeys(entry);
+            const sig = `${comment}|${fnv1aHex(content)}`;
+            if (seenSig.has(sig)) continue;
+            seenSig.add(sig);
+            collected.push({
+                book: sourceBook,
+                uid: entry.uid ?? entry.id ?? sig,
+                comment,
+                keys,
+                constant: Boolean(entry.constant),
+                content
+            });
+        }
+    };
+
+    if (typeof ctx.loadWorldInfo === 'function') {
+        for (const name of bookNames) {
+            try {
+                const book = await ctx.loadWorldInfo(name);
+                if (book) pushEntries(name, normalizeEntryList(book));
+            } catch {
+                /* ignore unavailable lorebook */
+            }
+        }
+    }
+
+    // V2 角色卡内嵌 character_book 兜底（当尚未导出为独立世界书或未命中时）
+    const embeddedBook = charObj?.data?.character_book;
+    if (embeddedBook) {
+        pushEntries(embeddedBook.name || '(embedded)', normalizeEntryList(embeddedBook));
+    }
+
+    return collected;
+}
+
+/**
+ * 针对单个刚登场的角色，从设定世界书中定向筛选最匹配的 1~3 条人物条目。
+ */
+export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [], { maxEntries = 3, maxChars = 3200 } = {}) {
+    const cleanName = String(npcName || '').trim();
+    if (!cleanName || !Array.isArray(entries) || !entries.length) {
+        return { matched: [], combinedText: '', hash: '' };
+    }
+    const nameLower = cleanName.toLowerCase();
+    const aliasTerms = (Array.isArray(aliases) ? aliases : [])
+        .map(a => String(a || '').trim())
+        .filter(a => a && a.length >= 2 && !isGenericTitleAlias(a))
+        .map(a => a.toLowerCase());
+
+    const scored = [];
+    for (const entry of entries) {
+        const commentLower = String(entry.comment || '').toLowerCase();
+        const keysLower = (entry.keys || []).map(k => k.toLowerCase());
+        const contentLower = String(entry.content || '').toLowerCase();
+        let score = 0;
+
+        if (commentLower === nameLower || keysLower.includes(nameLower)) score += 100;
+        else if (commentLower.includes(nameLower)) score += 70;
+        else if (keysLower.some(k => k.includes(nameLower) || (nameLower.length >= 2 && k.length >= 2 && nameLower.includes(k)))) score += 55;
+
+        for (const al of aliasTerms) {
+            if (commentLower === al || keysLower.includes(al)) { score += 50; break; }
+            if (commentLower.includes(al)) { score += 30; break; }
+        }
+
+        // 若标题和关键词均未命中，只有当正文以明确人物条目口吻高频提及该角色名才给低分兜底
+        if (score === 0 && nameLower.length >= 2) {
+            const hits = contentLower.split(nameLower).length - 1;
+            if (hits >= 3) score += Math.min(28, 12 + hits * 3);
+        }
+
+        if (score > 0) {
+            scored.push({ entry, score });
+        }
+    }
+
+    scored.sort((a, b) => (b.score - a.score) || (a.entry.content.length - b.entry.content.length));
+    const picked = [];
+    let used = 0;
+    for (const { entry } of scored) {
+        if (picked.length >= maxEntries) break;
+        const snippet = entry.content.slice(0, Math.max(300, maxChars - used));
+        if (!snippet) break;
+        picked.push({ ...entry, snippet });
+        used += snippet.length + 32;
+        if (used >= maxChars) break;
+    }
+
+    const combinedText = picked
+        .map(e => `【世界书条目：${e.comment || e.keys.slice(0, 3).join('/') || '未命名'}】\n${e.snippet}`)
+        .join('\n\n');
+    const hash = picked.length
+        ? fnv1aHex(picked.map(e => `${e.book}:${e.uid}:${e.snippet}`).join('\n---\n'))
+        : '';
+
+    return { matched: picked, combinedText, hash };
+}
+
+const STAGE_GATED_HEADING_RE = /(?:阶段\s*[2-9二三四五六七八九]|第\s*[2-9二三四五六七八九]\s*(?:阶段|章|幕|部)|后期|中后期|终局|结局|黑化|觉醒后|高好感|好感\s*[>=≥]|恋爱线|攻略后|隐藏线|分歧路线|分支|未来|成年后|变故后|真相揭晓|phase\s*[2-9]|stage\s*[2-9]|ending|bad\s*end|true\s*end|route|after\s+timeskip)/i;
+const STAGE_GATED_LINE_RE = /(?:阶段\s*[2-9二三四五六七八九]|后期|结局|黑化|高好感|好感\s*[>=≥]|条件[：:]|解锁|触发后|变故后|未来|未来会|最终会|将(?:来)?会)/i;
+
+function stripStageGatedLoreSections(rawText) {
+    const lines = String(rawText || '').split(/\r?\n/);
+    const kept = [];
+    let skippingSection = false;
+    for (const line of lines) {
+        const trimmed = line.trim();
+        const isHeading = /^(?:#{1,6}\s+|【[^】]{1,40}】|\[[^\]]{1,40}\]$|[-=]{3,})/.test(trimmed);
+        if (isHeading) {
+            if (STAGE_GATED_HEADING_RE.test(trimmed)) {
+                skippingSection = true;
+                continue;
+            }
+            // 新章节标题若不含阶段条件，则恢复读取（排除仅作分隔线的 ---）
+            if (!/^[-=]{3,}$/.test(trimmed)) {
+                skippingSection = false;
+            }
+        }
+        if (skippingSection) continue;
+        if (STAGE_GATED_LINE_RE.test(trimmed)) continue;
+        kept.push(line);
+    }
+    return kept.join('\n');
+}
+
+/**
+ * 零 API 成本本地启发式静态骨架抽取（当用户未配置副 API 时兜底提取结构化槽位）。
+ * 严格跳过带阶段/好感/结局/后期条件的区块与行，且保守省略易随剧情变动的 status，避免无副模型时误剧透未来阶段。
+ */
+export function heuristicExtractProfileFromLore(npcName, combinedText) {
+    const text = stripStageGatedLoreSections(combinedText);
+    const out = {
+        role: '',
+        appearance: '',
+        status: '',
+        publicTraits: '',
+        privateTraits: '',
+        aliases: [],
+        abilities: []
+    };
+    if (!text.trim()) return out;
+
+    const findField = (labels) => {
+        const re = new RegExp(`(?:^|[\\n\\r•\\-*·【\\[])\\s*(?:${labels})\\s*[：:】\\]]\\s*([^\\n\\r]{2,140})`, 'i');
+        const m = re.exec(text);
+        if (!m) return '';
+        const val = m[1].replace(/[*_`]/g, '').trim().slice(0, 140);
+        if (!val || STAGE_GATED_LINE_RE.test(val)) return '';
+        return val;
+    };
+
+    out.role = findField('身份|职业|定位|职务|头衔|年级|所属|Role|Occupation');
+    out.appearance = findField('外貌|外形|特征|装束|穿着|外观|Appearance');
+    // 无副模型无法结合登场语境校验阶段，保守跳过易剧透的未来现状与隐藏暗线，只抽稳定基础骨架
+    out.status = '';
+    out.publicTraits = findField('性格|表象|公开印象|人设|个性|Personality|Traits');
+    out.privateTraits = '';
+
+    const rawAliases = findField('别名|外号|小名|称呼|昵称|代号|Alias|Nickname');
+    if (rawAliases) {
+        out.aliases = rawAliases
+            .split(/[,，、/／;；\s]+/)
+            .map(s => s.replace(/^["'「『（(]+|["'」』）)]+$/g, '').trim())
+            .filter(s => s && s.length <= 20 && s.toLowerCase() !== String(npcName || '').trim().toLowerCase() && !isGenericTitleAlias(s))
+            .slice(0, 6);
+    }
+
+    const rawAbilities = findField('专长|技能|特长|能力|擅长|Abilities|Skills');
+    if (rawAbilities) {
+        out.abilities = rawAbilities
+            .split(/[,，、/／;；]+/)
+            .map(s => s.trim())
+            .filter(s => s && s.length <= 24)
+            .slice(0, 6);
+    }
+
+    return out;
+}
+
+export function buildLoreProfileMessages(npcName, aliases = [], encounterText = '', combinedLoreText = '') {
+    const sys = [
+        '你是角色固有属性骨架整理器。任务：根据角色设定世界书，结合该角色「首次登场这一楼」的实时语境，提取该角色此刻的固有静态属性档案（不是事件记忆）。',
+        '严格规则：',
+        '1. 必须以登场语境为当前阶段锚点！凡是属于未来阶段、高好感条件分支、尚未触发的黑化/结局路线或具体往事流水账，一律禁止写入。',
+        '2. 严格区分公开表征（同场他人可见）与内在底细（仅该角色本人视角可见，防泄密）。',
+        '3. aliases 仅填稳定的专属昵称/小名/代号，绝不填「大叔/老板/学姐/警官/先生」等通用泛称。',
+        '4. 每个文本字段保持精炼（<= 60 字），没明确依据的留空字符串 ""，绝不脑补。',
+        '5. 仅输出一个纯 JSON 对象，不要 Markdown 代码块或多余解释：',
+        '{"role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","aliases":[],"abilities":[]}'
+    ].join('\n');
+
+    const user = [
+        `目标角色：${npcName}${aliases.length ? `（已知别名：${aliases.join('、')}）` : ''}`,
+        encounterText ? `\n【本局首次登场楼层语境（用于对齐当前阶段）】：\n${String(encounterText).slice(0, 900)}` : '',
+        `\n【角色卡附带世界书相关条目】：\n${String(combinedLoreText).slice(0, 3200)}`
+    ].filter(Boolean).join('\n');
+
+    return [
+        { role: 'system', content: sys },
+        { role: 'user', content: user }
+    ];
+}
+
+function extractFirstJsonObject(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return null;
+    const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    const body = fenced ? fenced[1].trim() : s;
+    const start = body.indexOf('{');
+    if (start < 0) return null;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = start; i < body.length; i++) {
+        const ch = body[i];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (ch === '\\') esc = true;
+            else if (ch === '"') inStr = false;
+            continue;
+        }
+        if (ch === '"') { inStr = true; continue; }
+        if (ch === '{') depth++;
+        else if (ch === '}') {
+            depth--;
+            if (depth === 0) {
+                try { return JSON.parse(body.slice(start, i + 1)); } catch { return null; }
+            }
+        }
+    }
+    return null;
+}
+
+export function parseLoreProfileResponse(rawText, npcName = '') {
+    const parsed = extractFirstJsonObject(rawText);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const cleanStr = (v) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, 140) : '');
+    const cleanList = (arr, filterGeneric = false) => (Array.isArray(arr) ? arr : [])
+        .map(v => (typeof v === 'string' ? v.trim() : ''))
+        .filter(v => v && v.length <= 24 && v.toLowerCase() !== String(npcName || '').trim().toLowerCase() && (!filterGeneric || !isGenericTitleAlias(v)))
+        .slice(0, 8);
+    return {
+        role: cleanStr(parsed.role),
+        appearance: cleanStr(parsed.appearance),
+        status: cleanStr(parsed.status),
+        publicTraits: cleanStr(parsed.publicTraits),
+        privateTraits: cleanStr(parsed.privateTraits),
+        aliases: cleanList(parsed.aliases, true),
+        abilities: cleanList(parsed.abilities, false)
+    };
+}
+
+/**
+ * 构造双轨后台静默建图消息（零侵入主模型，产出与 <ta_graph_delta> 同构的标准 JSON）。
+ */
+export function buildSilentTurnExtractionMessages({
+    floor = 0,
+    userText = '',
+    assistantText = '',
+    knownNpcs = [],
+    excludedNpcs = [],
+    storyTimeHint = '',
+    cardTitle = '',
+    storyScopeDesc = ''
+} = {}) {
+    const sys = [
+        '你是多角色知情边界图谱抽取器（Epistemic GraphRAG）。请阅读本轮「玩家输入」与「助手剧情正文」，仅提取实际发生的持久原子事实、精确知情权限边以及角色固有属性变化。',
+        '铁律：',
+        '1. 玩家发言中未说出口的心理活动、计划、动机、感受对所有 NPC 0% 可见，严禁写入 facts 或授权给任何角色。',
+        '2. 行动选项、状态面板、思考块、单纯路过/提及不算「发生」，勿抽流水账。',
+        '3. 严禁把卡名/标题当作角色名；尽量复用已知角色名。若出现稳定专属昵称可填 aliases:{"真名":["昵称"]}（绝不填大叔/老板/先生等通用泛称）。',
+        '4. grants 只能授给确实在场或通过明确渠道获知该事实的角色：ACTOR(亲历) / WITNESS(目击) / HEARSAY(听闻，可附 distortedContent) / INFERRED(推断，必须给出该角色已知线索的 basisFactIds) / RUMOR_FALSE(谣言)。若事实标记 subtle:true 或 requiresAbilities 非空，直接目击的 grant 必须填写具体观察机会 noticedCue；替代旧状态时填写 supersedesFactId。',
+        '5. 仅当本轮发生持久改变角色身份/外貌伤势/处境/内在底细的变化时，才在可选字段 profilePatches 中填入变化槽位（勿给角色私自编造 abilities）。',
+        '6. 可选字段：若本轮出现明确的单向主观态度变化，可填 relations:[{"from":"角色A","to":"目标B或玩家","stance":"警戒/信任/敌视/暗恋","trust":"低/中/高","note":"一句话印象"}]；若产生明确的未兑现约定或兑现/作废旧约定，可填 commitments:[{"action":"add|fulfill|cancel","id":"","content":"","knowers":["必须显式列出真正知情该约定的角色名，严禁留空"],"withNpcs":["对象"],"triggerLocation":"约定地点","triggerTime":"约定时间","triggerItems":[]}]。',
+        '7. 仅输出一个严格合法的 JSON 对象，不要代码块或额外说明：',
+        '{"storyTime":"","location":"","present":[],"trackedNpcs":[],"userPresent":[],"facts":[{"id":"f1","content":"","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"","factId":"f1","sourceType":"ACTOR","sourceNpc":null,"distortedContent":null,"noticedCue":"","basisFactIds":[]}],"aliases":{},"profilePatches":[{"npc":"","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}],"relations":[],"commitments":[]}'
+    ].join('\n');
+
+    const metaLines = [
+        `当前楼层：第 ${floor} 楼`,
+        storyTimeHint ? `剧情时间基准：${storyTimeHint}` : '',
+        cardTitle ? `当前卡标题（禁止当作角色名写入 present/grants）：${cardTitle}` : '',
+        knownNpcs.length ? `已登记角色名（请优先复用）：${knownNpcs.slice(0, 24).join('、')}` : '',
+        excludedNpcs.length ? `排除记录名单（勿建档/授权）：${excludedNpcs.slice(0, 30).join('、')}` : '',
+        storyScopeDesc ? `正文提取范围：${storyScopeDesc}` : ''
+    ].filter(Boolean).join('\n');
+
+    const user = [
+        metaLines,
+        userText ? `\n【本轮玩家输入】：\n${String(userText).slice(0, 1400)}` : '',
+        `\n【本轮助手正文】：\n${String(assistantText).slice(0, 4200)}`
+    ].filter(Boolean).join('\n');
+
+    return [
+        { role: 'system', content: sys },
+        { role: 'user', content: user }
+    ];
+}
+
+export function parseSilentTurnDeltaResponse(rawText) {
+    const parsed = extractFirstJsonObject(rawText);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const hasContent = (Array.isArray(parsed.facts) && parsed.facts.length > 0)
+        || (Array.isArray(parsed.present) && parsed.present.length > 0)
+        || (Array.isArray(parsed.participants) && parsed.participants.length > 0)
+        || (Array.isArray(parsed.profilePatches) && parsed.profilePatches.length > 0)
+        || (Array.isArray(parsed.relations) && parsed.relations.length > 0)
+        || (Array.isArray(parsed.commitments) && parsed.commitments.length > 0);
+    if (!hasContent) return null;
+    return parsed;
+}

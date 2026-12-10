@@ -52,6 +52,19 @@ export function stripEmbeddingsFromSerialized(serialized) {
             ])
         } : {}),
         ...(serialized.timeAnchor && typeof serialized.timeAnchor === 'object' ? { timeAnchor: { ...serialized.timeAnchor } } : {}),
+        ...(Array.isArray(serialized.commitments) && serialized.commitments.length ? {
+            commitments: serialized.commitments.map(([cid, c]) => [
+                cid,
+                c && typeof c === 'object'
+                    ? {
+                        ...c,
+                        knowers: Array.isArray(c.knowers) ? [...c.knowers] : [],
+                        withNpcs: Array.isArray(c.withNpcs) ? [...c.withNpcs] : [],
+                        triggerItems: Array.isArray(c.triggerItems) ? [...c.triggerItems] : []
+                    }
+                    : c
+            ])
+        } : {}),
         swipeBranches: Array.isArray(serialized.swipeBranches)
             ? serialized.swipeBranches.map(([floor, branches]) => [
                 floor,
