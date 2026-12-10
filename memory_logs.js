@@ -43,7 +43,7 @@ function normalizeRecallItem(item) {
     const scoreNum = Number(item.score);
     return {
         factId,
-        shortId: clipText(item.shortId || factId, 48),
+        shortId: String(item.shortId || factId).trim(),
         npcId: clipText(item.npcId || '', 60),
         messageId: Number.isFinite(Number(item.messageId)) ? Number(item.messageId) : 0,
         effectiveText: clipText(item.effectiveText || '', 280),
@@ -92,7 +92,7 @@ function normalizeRunnerUpCandidate(item) {
     const scoreNum = Number(item.score);
     return {
         factId,
-        shortId: clipText(item.shortId || factId, 48),
+        shortId: String(item.shortId || factId).trim(),
         npcId: clipText(item.npcId || '', 60),
         messageId: Number.isFinite(Number(item.messageId)) ? Number(item.messageId) : 0,
         effectiveText: clipText(item.effectiveText || '', 220),
@@ -156,8 +156,8 @@ export function normalizeAiEval(raw = null, fallbackNow = Date.now()) {
     }
     const missedCandidates = Array.isArray(raw.missedCandidates)
         ? raw.missedCandidates.slice(0, 8).map(m => ({
-            factId: clipText(m?.factId || '', 80),
-            shortId: clipText(m?.shortId || m?.factId || '', 48),
+            factId: String(m?.factId || '').trim(),
+            shortId: String(m?.shortId || m?.factId || '').trim(),
             npcId: clipText(m?.npcId || '', 60),
             messageId: Number.isFinite(Number(m?.messageId)) ? Number(m.messageId) : 0,
             effectiveText: clipText(m?.effectiveText || '', 180),
@@ -379,7 +379,8 @@ export function buildRecallReplayExport(chatId, entries = [], { onlyRated = fals
         if (entry.isSceneMode) {
             const npcs = [...new Set([
                 ...(Array.isArray(entry.sceneNpcs) ? entry.sceneNpcs : []),
-                ...items.map(i => i.npcId).filter(Boolean)
+                ...items.map(i => i.npcId).filter(Boolean),
+                ...aiMissed.map(m => m.npcId).filter(Boolean)
             ])];
             for (const npc of npcs) {
                 const npcItems = items.filter(i => !i.npcId || i.npcId === npc);
@@ -743,6 +744,7 @@ export function createMemoryLogStore({
             };
         },
 
-        itemMarkKey
+        itemMarkKey,
+        isRecallEntryRated
     };
 }

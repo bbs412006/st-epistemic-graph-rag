@@ -18,6 +18,7 @@ import {
     summaryBook,
     planSources,
     planTransamGapSources,
+    assessFloorsRealtimeCoverage,
     nextBatch,
     decodeBatch,
     updateCoverage,
@@ -211,38 +212,48 @@ function stopRecallJudgeJob() {
     return true;
 }
 
-function findRealtimeGapFloorsSync(floors, rawChat, targetGraph) {
+function findRealtimeGapFloorsSync(floors, rawChat, targetGraph, storyFilter = null) {
+    if (typeof assessFloorsRealtimeCoverage === 'function') {
+        return assessFloorsRealtimeCoverage(floors, rawChat, targetGraph, {
+            requireKnowledge: true,
+            storyFilter: storyFilter ?? currentStoryFilter(getSettings())
+        });
+    }
     if (!Array.isArray(floors) || !floors.length || !Array.isArray(rawChat) || !targetGraph?.coveredFloors) {
         return { covered: false, gapFloors: Array.isArray(floors) ? [...floors] : [] };
     }
-    const directFactsByFloor = new Map();
-    const pairedFactsByFloor = new Map();
+    const knownFactIds = new Set();
+    for (const edges of targetGraph.knowledgeEdges?.values() || []) {
+        for (const fid of edges.keys()) knownFactIds.add(fid);
+    }
+    const directKnowledgeByFloor = new Map();
+    const pairedKnowledgeByFloor = new Map();
     const addMap = (m, k, v) => m.set(k, (m.get(k) || 0) + v);
-    const factsByEvent = new Map();
+    const knowledgeByEvent = new Map();
     for (const fact of targetGraph.facts?.values() || []) {
         const ev = targetGraph.events?.get(fact.eventId);
         if (!ev || ev.npcRepair || ev.backfill?.sourceDeleted) continue;
-        addMap(factsByEvent, fact.eventId, 1);
+        if (knownFactIds.has(fact.id)) addMap(knowledgeByEvent, fact.eventId, 1);
     }
     for (const ev of targetGraph.events?.values() || []) {
         if (!ev || ev.npcRepair || ev.backfill?.sourceDeleted) continue;
-        const cnt = factsByEvent.get(ev.id) || 0;
+        const cnt = knowledgeByEvent.get(ev.id) || 0;
         if (!ev.backfill) {
-            if (Number.isInteger(ev.messageId)) addMap(directFactsByFloor, ev.messageId, cnt);
+            if (Number.isInteger(ev.messageId)) addMap(directKnowledgeByFloor, ev.messageId, cnt);
             if (Array.isArray(ev.coveredPairFloors)) {
                 for (const pf of ev.coveredPairFloors) {
-                    if (Number.isInteger(pf) && pf !== ev.messageId) addMap(pairedFactsByFloor, pf, cnt);
+                    if (Number.isInteger(pf) && pf !== ev.messageId) addMap(pairedKnowledgeByFloor, pf, cnt);
                 }
             }
-        } else if (!ev.backfill.book && ev.backfill.usable && Array.isArray(ev.backfill.refs)) {
+        } else if (!ev.backfill.book && ev.backfill.usable && ev.backfill.archiveComplete !== false && Array.isArray(ev.backfill.refs)) {
             for (const pair of ev.backfill.refs) {
-                if (Array.isArray(pair) && Number.isInteger(pair[0])) addMap(directFactsByFloor, pair[0], cnt);
+                if (Array.isArray(pair) && Number.isInteger(pair[0])) addMap(directKnowledgeByFloor, pair[0], cnt);
             }
         }
     }
 
     const gapFloors = [];
-    let totalFacts = 0;
+    let totalKnowledge = 0;
     for (const fl of floors) {
         if (!Number.isInteger(fl) || fl < 0 || fl >= rawChat.length || !rawChat[fl]) {
             gapFloors.push(fl);
@@ -255,17 +266,33 @@ function findRealtimeGapFloorsSync(floors, rawChat, targetGraph) {
             continue;
         }
         const raw = rowData(msg);
-        const directCnt = directFactsByFloor.get(fl) || 0;
-        const pairedCnt = pairedFactsByFloor.get(fl) || 0;
-        totalFacts += directCnt + pairedCnt;
+        const directCnt = directKnowledgeByFloor.get(fl) || 0;
+        const pairedCnt = pairedKnowledgeByFloor.get(fl) || 0;
+        totalKnowledge += directCnt + pairedCnt;
         if (raw.role === 'assistant' && raw.text.replace(/<[^>]+>/g, '').trim().length >= 200 && directCnt === 0) {
             gapFloors.push(fl);
         }
     }
-    return { covered: gapFloors.length === 0 && totalFacts > 0, gapFloors };
+    return { covered: gapFloors.length === 0 && totalKnowledge > 0, gapFloors };
 }
 
-async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = false } = {}) {
+function isRecallEntryAlreadyRated(entry) {
+    if (!entry || entry.kind !== 'recall') return false;
+    if (typeof memoryLogStore?.isRecallEntryRated === 'function') {
+        return memoryLogStore.isRecallEntryRated(entry);
+    }
+    if (entry.aiEval?.status === 'done') return true;
+    const r = entry.rating;
+    if (!r) return false;
+    return Boolean(
+        (r.score >= 1 && r.score <= 5) ||
+        r.verdict ||
+        r.note ||
+        (r.itemMarks && Object.keys(r.itemMarks).length > 0)
+    );
+}
+
+async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = false, ownedJob = null } = {}) {
     if (!memoryLogStore || typeof buildRecallJudgePrompt !== 'function' || typeof parseRecallJudgeResponse !== 'function') {
         throw Error('当前环境未加载召回裁判模块');
     }
@@ -274,7 +301,8 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
     const entry = memoryLogStore.getEntry(cid, logId);
     if (!entry || entry.kind !== 'recall') throw Error('未找到对应的召回日志条目');
     const ctx = getContext();
-    if (isAuto && (backfillJob || recallJudgeJob || detectTransAmPresence(ctx, globalThis).busy || currentChatId() !== cid)) {
+    const otherJudgeRunning = Boolean(recallJudgeJob && (!ownedJob || recallJudgeJob !== ownedJob));
+    if (isAuto && (backfillJob || otherJudgeRunning || detectTransAmPresence(ctx, globalThis).busy || currentChatId() !== cid)) {
         return null;
     }
     const cfg = { ...(getSettings().summaryApi || { mode: 'tavern' }) };
@@ -322,12 +350,13 @@ function enqueueAutoRecallJudge(chatId, logId) {
     autoJudgeChain = autoJudgeChain.then(async () => {
         const s = getSettings();
         if (!s.enabled || !s.autoJudgeRecall || (s.summaryApi?.mode || 'tavern') === 'tavern') return;
-        if (currentChatId() !== chatId || backfillJob || recallJudgeJob) return;
+        const ctx = getContext();
+        if (currentChatId() !== chatId || backfillJob || recallJudgeJob || detectTransAmPresence(ctx, globalThis).busy) return;
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
         const job = recallJudgeJob = { chatId, stop: false, controller, total: 1, done: 0, currentLogId: logId, progress: '正在后台 AI 评分…', isAuto: true };
         refreshMemoryPanel();
         try {
-            await runRecallJudgeSingle(chatId, logId, { signal: controller?.signal, isAuto: true });
+            await runRecallJudgeSingle(chatId, logId, { signal: controller?.signal, isAuto: true, ownedJob: job });
         } finally {
             if (recallJudgeJob === job) recallJudgeJob = null;
             refreshMemoryPanel();
@@ -343,7 +372,7 @@ async function runRecallJudgeBatch({ limit = 10 } = {}) {
     if (detectTransAmPresence(getContext(), globalThis).busy) throw Error('三红大总结正在运行，请稍后再评分');
     const logs = memoryLogStore.getLogs(cid);
     const maxItems = Math.max(1, Math.min(30, Number(limit) || 10));
-    const targets = logs.filter(e => e.kind === 'recall' && e.aiEval?.status !== 'done').slice(0, maxItems);
+    const targets = logs.filter(e => e.kind === 'recall' && !isRecallEntryAlreadyRated(e)).slice(0, maxItems);
     if (!targets.length) return { total: 0, succeeded: 0, failed: 0, aborted: false };
 
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -368,7 +397,7 @@ async function runRecallJudgeBatch({ limit = 10 } = {}) {
             job.progress = `正在 AI 评分 ${i + 1}/${targets.length}（#${target.floor ?? '?'}楼）…`;
             refreshMemoryPanel();
             try {
-                const res = await runRecallJudgeSingle(cid, target.id, { signal: controller?.signal, isAuto: false });
+                const res = await runRecallJudgeSingle(cid, target.id, { signal: controller?.signal, isAuto: false, ownedJob: job });
                 if (res?.aiEval?.status === 'done') succeeded++;
             } catch {
                 failed++;
@@ -954,7 +983,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     const recallOpts = s.recallV2 && typeof s.recallV2 === 'object' ? s.recallV2 : null;
     const taPresence = detectTransAmPresence(context, globalThis);
-    const compactRules = Boolean(taPresence.detected);
+    // 仅当补丁版三红预设处于活跃状态且替代认知规则模块启用时才精简页脚；旧聊天残留标记不得触发精简
+    const compactRules = Boolean(taPresence.patched && (taPresence.haroRuleEnabled || taPresence.epistemicGateEnabled));
     const injectedFactsByNpc = new Map();
     const recallStartMs = nowMs();
     if (isSceneMode) {
@@ -1307,7 +1337,8 @@ async function filterOutgoingArchive(data) {
         strictArchive: s.transamArchivePolicy === 'strict',
         annotateArchive: s.transamArchivePolicy === 'annotated',
         requireKnowledge: true,
-        activeNpc: isSceneMode ? '' : resolvedNpc
+        activeNpc: isSceneMode ? '' : resolvedNpc,
+        storyFilter: currentStoryFilter(s)
     });
 
     // #1: 异步等待世界书后必须重新校验当前聊天、图谱、代际与发言角色，杜绝跨聊天事实泄露
@@ -1499,7 +1530,7 @@ async function startBackfill(mode = 'gap') {
     };
     const active = () => !job.stop && backfillJob === job && activeGraphChatId === chatId && getContext()?.chatId === chatId;
     const abortErr = () => Object.assign(new Error('已停止生成'), { name: 'AbortError' });
-    async function readSources() {
+    async function readSourcesState() {
         const live = getContext();
         if (job.stop) throw abortErr();
         if (!active() || summaryBook(live) !== bookName) throw Error('聊天或总结书已切换');
@@ -1511,13 +1542,18 @@ async function startBackfill(mode = 'gap') {
         const tailReserve = (onlyBook || isGapSync) ? 0 : (s.recentWindowSize !== undefined ? Number(s.recentWindowSize) : 16);
         const storyFilter = currentStoryFilter(s);
         const diagnostics = {};
+        const liveCtx = getContext();
         const planned = (isGapSync && typeof planTransamGapSources === 'function')
-            ? planTransamGapSources(getContext(), bookName, book, graph, { storyFilter, requireKnowledge: true, diagnostics })
-            : planSources(getContext(), bookName, book, onlyBook, { tailReserve, storyFilter, diagnostics });
+            ? planTransamGapSources(liveCtx, bookName, book, graph, { storyFilter, requireKnowledge: true, diagnostics })
+            : planSources(liveCtx, bookName, book, onlyBook, { tailReserve, storyFilter, diagnostics });
+        const liveBookStampByKey = isGapSync
+            ? new Map(planSources(liveCtx, bookName, book, true, { tailReserve: 0, storyFilter }).map(u => [u.key, u.stamp]))
+            : null;
         lastBackfillDiagnostics = diagnostics;
-        return planned;
+        return { planned, liveBookStampByKey };
     }
     let completed = 0;
+    let lastPlannedCount = 0;
     let lastHeadKey = '';
     let stagnantHeadCount = 0;
     const skippedKeys = new Set();
@@ -1570,15 +1606,20 @@ async function startBackfill(mode = 'gap') {
     const isRecoverableDecodeError = err => ['MODEL_REFUSAL', 'INVALID_JSON', 'EMPTY_OUTPUT'].includes(err?.code);
     try {
         while (active()) {
-            const sources = await readSources();
+            const { planned: sources, liveBookStampByKey } = await readSourcesState();
+            lastPlannedCount = sources.length;
             const eligibleSources = skippedKeys.size ? sources.filter(s => !skippedKeys.has(s.key)) : sources;
             const batch = nextBatch(eligibleSources, graph, 2, 3600);
             const keys = new Set(sources.map(s => s.key));
             let obsolete = [];
             if (isGapSync) {
-                const liveBookUnits = new Set(planSources(getContext(), bookName, bookName ? await getContext().loadWorldInfo(bookName) : null, true, { tailReserve: 0 }).map(s => s.key));
                 obsolete = [...graph.events.values()]
-                    .filter(e => e.backfill?.book === bookName && (e.backfill.sourceDeleted === true || !liveBookUnits.has(e.id)))
+                    .filter(e => {
+                        if (e.backfill?.book !== bookName) return false;
+                        if (e.backfill.sourceDeleted === true) return true;
+                        const liveStamp = liveBookStampByKey?.get(e.id);
+                        return !liveStamp || liveStamp !== e.backfill.stamp;
+                    })
                     .map(e => e.id);
             } else {
                 obsolete = [...graph.events.values()].filter(e => e.backfill && !keys.has(e.id) && (!onlyBook || e.backfill.book)).map(e => e.id);
@@ -1687,16 +1728,30 @@ async function startBackfill(mode = 'gap') {
                     await staged.ensureDistortedEmbeddings();
                 }
                 if (!active()) return;
-                const verified = await readSources();
+                const { planned: verified, liveBookStampByKey: verifiedBookStamps } = await readSourcesState();
                 const verifiedByKey = new Map(verified.map(s => [s.key, s]));
                 // #4: 不仅校验 stamp，同时校验当前楼层 refs 未因在途删楼而偏移
                 const refMismatch = decoded.some(item => {
                     const cur = verifiedByKey.get(item.event.id);
                     return !cur || cur.stamp !== item.event.backfill.stamp || JSON.stringify(cur.refs) !== JSON.stringify(item.event.backfill.refs);
                 });
-                if (refMismatch || obsolete.some(id => verifiedByKey.has(id))) throw Error('来源已变化，请重新回填');
+                const obsoleteResurfaced = isGapSync
+                    ? obsolete.some(id => {
+                        const prev = graph.events.get(id)?.backfill;
+                        if (!prev || prev.sourceDeleted === true) return false;
+                        const liveStamp = verifiedBookStamps?.get(id);
+                        return Boolean(liveStamp && liveStamp === prev.stamp);
+                    })
+                    : obsolete.some(id => verifiedByKey.has(id));
+                if (refMismatch || obsoleteResurfaced) throw Error('来源已变化，请重新回填');
                 staged.rebuildDerivedIndexes();
-                updateCoverage(staged, isGapSync ? decoded.map(d => verifiedByKey.get(d.event.id)).filter(Boolean) : verified);
+                if (isGapSync) {
+                    const touchedFloors = new Set(decoded.flatMap(d => (d.event.backfill?.refs || []).map(r => r[0])));
+                    const scopedVerified = verified.filter(s => s.refs.some(([fl]) => touchedFloors.has(fl)));
+                    updateCoverage(staged, scopedVerified);
+                } else {
+                    updateCoverage(staged, verified);
+                }
                 const data = staged.serialize({ binaryEmbeddings: true });
                 await persistSerializedData(chatId, data);
                 if (getContext()?.chatId === chatId && activeGraphChatId === chatId) graph.deserialize(data);
@@ -1730,9 +1785,11 @@ async function startBackfill(mode = 'gap') {
                 stats: { mode, completed, skippedRefusedCount, aborted: false }
             });
         }
-        // #14: 仅在完整跑完归档同步且未中途停止/报错时清除待同步提醒
-        if (pendingTransamSync?.chatId === chatId) pendingTransamSync = null;
-        return { succeeded: true, aborted: false, completed };
+        // #14: 仅在完整跑完归档同步且未中途停止/报错/遗留未补齐缺口时清除待同步提醒
+        if (pendingTransamSync?.chatId === chatId && skippedRefusedCount === 0 && (!isGapSync || lastPlannedCount === 0)) {
+            pendingTransamSync = null;
+        }
+        return { succeeded: true, aborted: false, completed, remainingSources: isGapSync ? lastPlannedCount : 0 };
     } catch (e) {
         if (job.stop && e?.name === 'AbortError') {
             setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');
@@ -2501,8 +2558,13 @@ const wandActions = {
             return { ...beforeReport, syncOutcome: 'already_covered', syncCompleted: 0 };
         }
         const res = await startBackfill(typeof planTransamGapSources === 'function' ? 'transam_gaps' : 'book');
-        if (res?.succeeded && pendingTransamSync?.chatId === currentChatId()) pendingTransamSync = null;
         const report = await wandActions.inspectTransam();
+        if (res?.succeeded && report.pending === 0 && report.stale === 0 && report.partial === 0 && pendingTransamSync?.chatId === currentChatId()) {
+            pendingTransamSync = null;
+            syncHaroBridgeState();
+            refreshMemoryPanel();
+            syncHaroFab();
+        }
         // 第二轮#15: 把真实回填执行结果透传给面板，区分完成、跳过（正忙）、已全覆盖与已停止
         const syncOutcome = res?.succeeded ? 'synced' : (res?.skippedBusy ? 'busy' : (res?.aborted ? 'aborted' : 'noop'));
         return { ...report, syncOutcome, syncCompleted: Number(res?.completed) || 0 };
@@ -3015,7 +3077,7 @@ const wandActions = {
         const job = recallJudgeJob = { chatId: cid, stop: false, controller, total: 1, done: 0, currentLogId: logId, progress: '正在 AI 评分…', isAuto: false };
         refreshMemoryPanel();
         try {
-            return await runRecallJudgeSingle(cid, logId, { signal: controller?.signal, isAuto: false });
+            return await runRecallJudgeSingle(cid, logId, { signal: controller?.signal, isAuto: false, ownedJob: job });
         } finally {
             if (recallJudgeJob === job) recallJudgeJob = null;
             refreshMemoryPanel();
@@ -3608,7 +3670,9 @@ jQuery(async () => {
                 const floors = Array.isArray(detail?.floors) ? detail.floors : [];
                 const count = floors.length || Number(detail?.count) || 1;
                 const batchName = detail?.batch || '';
-                const covCheck = floors.length > 0 ? findRealtimeGapFloorsSync(floors, ctx?.chat, graph) : { covered: false, gapFloors: [] };
+                const covCheck = floors.length > 0
+                    ? findRealtimeGapFloorsSync(floors, ctx?.chat, graph, currentStoryFilter(getSettings()))
+                    : { covered: false, gapFloors: [] };
                 if (covCheck.covered) {
                     recordMemoryOp(cid, {
                         opType: 'transam_batch',

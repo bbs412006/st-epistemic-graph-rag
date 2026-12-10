@@ -38,10 +38,10 @@ Output ONLY a single valid JSON object with NO markdown fences or commentary:
   "diagnosis": "一句简明中文诊断（说明召回好在哪或主要问题）",
   "suggestion": "一句可落地的中文改进建议（如词法/向量/指代/topK/去重等；表现很好时可写无需调整）",
   "itemVerdicts": [
-    { "id": "shortId或factId", "mark": "hit|noise|leak", "reason": "简短原因(<=30字)" }
+    { "id": "单人模式填shortId/factId；群像模式务必原样填写角色作用域id（如 角色名::f1）", "mark": "hit|noise|leak", "reason": "简短原因(<=30字)" }
   ],
   "missedCandidates": [
-    { "id": "仅限从落选候选池里挑选真正漏召回的shortId或factId", "reason": "为何应召回(<=40字)" }
+    { "id": "仅限从落选候选池里原样复制真正漏召回的id（群像模式含角色前缀）", "reason": "为何应召回(<=40字)" }
   ]
 }
 Rules:
@@ -73,9 +73,11 @@ export function buildRecallJudgePrompt(entry = {}) {
         lines.push('(none recalled)');
     } else {
         for (const it of items) {
+            const baseId = it.shortId || it.factId;
+            const promptId = (isScene && it.npcId) ? `${it.npcId}::${baseId}` : baseId;
             const npcTag = isScene && it.npcId ? ` | npc=${it.npcId}` : '';
             const emitTag = it.emitted ? 'emitted' : 'budget_dropped';
-            lines.push(`- id=${it.shortId || it.factId} (factId=${it.factId}${npcTag} | floor=#${it.messageId} | ${emitTag} | score=${(Number(it.score) || 0).toFixed(3)}): ${clip(it.effectiveText, 180)}`);
+            lines.push(`- id=${promptId} (factId=${it.factId}${npcTag} | floor=#${it.messageId} | ${emitTag} | score=${(Number(it.score) || 0).toFixed(3)}): ${clip(it.effectiveText, 180)}`);
         }
     }
 
@@ -84,8 +86,10 @@ export function buildRecallJudgePrompt(entry = {}) {
         lines.push('(none)');
     } else {
         for (const cand of runnerUps) {
+            const baseId = cand.shortId || cand.factId;
+            const promptId = (isScene && cand.npcId) ? `${cand.npcId}::${baseId}` : baseId;
             const npcTag = isScene && cand.npcId ? ` | npc=${cand.npcId}` : '';
-            lines.push(`- id=${cand.shortId || cand.factId} (factId=${cand.factId}${npcTag} | floor=#${cand.messageId} | score=${(Number(cand.score) || 0).toFixed(3)}): ${clip(cand.effectiveText, 160)}`);
+            lines.push(`- id=${promptId} (factId=${cand.factId}${npcTag} | floor=#${cand.messageId} | score=${(Number(cand.score) || 0).toFixed(3)}): ${clip(cand.effectiveText, 160)}`);
         }
     }
 
@@ -137,19 +141,61 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
 
     const isScene = Boolean(entry.isSceneMode);
     const items = Array.isArray(entry.items) ? entry.items : [];
-    const itemLookup = new Map();
-    const itemLookupLower = new Map();
+    const scopedItemLookup = new Map();
+    const scopedItemLookupLower = new Map();
+    const unscopedItemSets = new Map();
+    const unscopedItemSetsLower = new Map();
+    const addUnscoped = (map, mapLower, key, val) => {
+        if (!key) return;
+        if (!map.has(key)) map.set(key, new Set());
+        map.get(key).add(val);
+        const low = key.toLowerCase();
+        if (!mapLower.has(low)) mapLower.set(low, new Set());
+        mapLower.get(low).add(val);
+    };
+    const registerScoped = (map, mapLower, key, val) => {
+        if (!key) return;
+        map.set(key, val);
+        mapLower.set(key.toLowerCase(), val);
+    };
+    const lookupUnique = (map, mapLower, key) => {
+        if (!key) return null;
+        const exact = map.get(key);
+        if (exact && exact.size === 1) return exact.values().next().value;
+        const low = mapLower.get(key.toLowerCase());
+        if (low && low.size === 1) return low.values().next().value;
+        return null;
+    };
+
     for (const it of items) {
-        const markKey = isScene && it.npcId ? `${it.npcId}::${it.factId}` : String(it.factId);
-        itemLookup.set(String(it.factId), markKey);
-        itemLookupLower.set(String(it.factId).toLowerCase(), markKey);
-        if (it.shortId) {
-            itemLookup.set(String(it.shortId), markKey);
-            itemLookupLower.set(String(it.shortId).toLowerCase(), markKey);
+        const factIdStr = String(it.factId || '').trim();
+        if (!factIdStr) continue;
+        const shortIdStr = it.shortId ? String(it.shortId).trim() : '';
+        const npcIdStr = it.npcId ? String(it.npcId).trim() : '';
+        const markKey = isScene && npcIdStr ? `${npcIdStr}::${factIdStr}` : factIdStr;
+        if (isScene && npcIdStr) {
+            registerScoped(scopedItemLookup, scopedItemLookupLower, `${npcIdStr}::${factIdStr}`, markKey);
+            if (shortIdStr) registerScoped(scopedItemLookup, scopedItemLookupLower, `${npcIdStr}::${shortIdStr}`, markKey);
+        } else {
+            registerScoped(scopedItemLookup, scopedItemLookupLower, factIdStr, markKey);
+            if (shortIdStr) registerScoped(scopedItemLookup, scopedItemLookupLower, shortIdStr, markKey);
         }
-        itemLookup.set(markKey, markKey);
-        itemLookupLower.set(markKey.toLowerCase(), markKey);
+        registerScoped(scopedItemLookup, scopedItemLookupLower, markKey, markKey);
+        addUnscoped(unscopedItemSets, unscopedItemSetsLower, factIdStr, markKey);
+        if (shortIdStr) addUnscoped(unscopedItemSets, unscopedItemSetsLower, shortIdStr, markKey);
     }
+
+    const resolveItemMarkKey = (refId, rowNpcId = '') => {
+        if (!refId) return null;
+        if (isScene && rowNpcId && !refId.includes('::')) {
+            const scoped = `${rowNpcId}::${refId}`;
+            const hit = scopedItemLookup.get(scoped) || scopedItemLookupLower.get(scoped.toLowerCase());
+            if (hit) return hit;
+        }
+        const direct = scopedItemLookup.get(refId) || scopedItemLookupLower.get(refId.toLowerCase());
+        if (direct) return direct;
+        return lookupUnique(unscopedItemSets, unscopedItemSetsLower, refId);
+    };
 
     const itemVerdicts = {};
     const itemMarks = {};
@@ -162,7 +208,8 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
     for (const row of rawItemVerdicts) {
         if (!row || typeof row !== 'object') continue;
         const refId = String(row.id ?? row.factId ?? row.shortId ?? '').trim();
-        const markKey = itemLookup.get(refId) || itemLookupLower.get(refId.toLowerCase());
+        const rowNpcId = String(row.npcId ?? row.npc ?? '').trim();
+        const markKey = resolveItemMarkKey(refId, rowNpcId);
         const mark = String(row.mark ?? row.label ?? '').trim().toLowerCase();
         if (!markKey || !VALID_MARKS.has(mark)) continue;
         itemMarks[markKey] = mark;
@@ -173,17 +220,37 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
     }
 
     const runnerUps = Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates : [];
-    const runnerUpLookup = new Map();
-    const runnerUpLookupLower = new Map();
+    const scopedRunnerLookup = new Map();
+    const scopedRunnerLookupLower = new Map();
+    const unscopedRunnerSets = new Map();
+    const unscopedRunnerSetsLower = new Map();
     for (const cand of runnerUps) {
         if (!cand?.factId) continue;
-        runnerUpLookup.set(String(cand.factId), cand);
-        runnerUpLookupLower.set(String(cand.factId).toLowerCase(), cand);
-        if (cand.shortId) {
-            runnerUpLookup.set(String(cand.shortId), cand);
-            runnerUpLookupLower.set(String(cand.shortId).toLowerCase(), cand);
+        const factIdStr = String(cand.factId).trim();
+        const shortIdStr = cand.shortId ? String(cand.shortId).trim() : '';
+        const npcIdStr = cand.npcId ? String(cand.npcId).trim() : '';
+        if (isScene && npcIdStr) {
+            registerScoped(scopedRunnerLookup, scopedRunnerLookupLower, `${npcIdStr}::${factIdStr}`, cand);
+            if (shortIdStr) registerScoped(scopedRunnerLookup, scopedRunnerLookupLower, `${npcIdStr}::${shortIdStr}`, cand);
+        } else {
+            registerScoped(scopedRunnerLookup, scopedRunnerLookupLower, factIdStr, cand);
+            if (shortIdStr) registerScoped(scopedRunnerLookup, scopedRunnerLookupLower, shortIdStr, cand);
         }
+        addUnscoped(unscopedRunnerSets, unscopedRunnerSetsLower, factIdStr, cand);
+        if (shortIdStr) addUnscoped(unscopedRunnerSets, unscopedRunnerSetsLower, shortIdStr, cand);
     }
+
+    const resolveRunnerUp = (refId, rowNpcId = '') => {
+        if (!refId) return null;
+        if (isScene && rowNpcId && !refId.includes('::')) {
+            const scoped = `${rowNpcId}::${refId}`;
+            const hit = scopedRunnerLookup.get(scoped) || scopedRunnerLookupLower.get(scoped.toLowerCase());
+            if (hit) return hit;
+        }
+        const direct = scopedRunnerLookup.get(refId) || scopedRunnerLookupLower.get(refId.toLowerCase());
+        if (direct) return direct;
+        return lookupUnique(unscopedRunnerSets, unscopedRunnerSetsLower, refId);
+    };
 
     const missedCandidates = [];
     const seenMissed = new Set();
@@ -192,9 +259,11 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
         : (Array.isArray(parsed.missedIds) ? parsed.missedIds.map(id => ({ id })) : []);
     for (const row of rawMissed) {
         const refId = typeof row === 'string' ? row.trim() : String(row?.id ?? row?.factId ?? row?.shortId ?? '').trim();
-        const matched = runnerUpLookup.get(refId) || runnerUpLookupLower.get(refId.toLowerCase());
-        if (!matched || seenMissed.has(matched.factId)) continue;
-        seenMissed.add(matched.factId);
+        const rowNpcId = typeof row === 'object' ? String(row?.npcId ?? row?.npc ?? '').trim() : '';
+        const matched = resolveRunnerUp(refId, rowNpcId);
+        const dedupKey = matched ? (isScene && matched.npcId ? `${matched.npcId}::${matched.factId}` : matched.factId) : '';
+        if (!matched || seenMissed.has(dedupKey)) continue;
+        seenMissed.add(dedupKey);
         missedCandidates.push({
             factId: matched.factId,
             shortId: matched.shortId || matched.factId,

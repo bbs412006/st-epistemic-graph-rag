@@ -1198,7 +1198,8 @@ async function handleClick(event) {
             if (field('apiFormat')) field('apiFormat').value = cfg.apiFormat || 'auto';
             if (field('baseUrl')) field('baseUrl').value = cfg.baseUrl || '';
             if (field('model')) field('model').value = cfg.model || '';
-            if (field('apiKey') && cfg.apiKey) field('apiKey').value = cfg.apiKey;
+            // 无论导入配置是否带 Key，都必须覆写表单输入框，避免残留上一服务商草稿凭证
+            if (field('apiKey')) field('apiKey').value = cfg.apiKey || '';
             if (field('rememberDirect')) field('rememberDirect').checked = true;
             if (field('clearKey')) field('clearKey').checked = false;
             updateApiVisibility(section);
@@ -1270,9 +1271,13 @@ async function handleClick(event) {
             syncExpandedLogDetailsFromDom();
             button.disabled = true;
             try {
-                await actions.judgeRecallLog(logId);
+                const res = await actions.judgeRecallLog(logId);
                 renderLogsTab();
-                setNotice('✓ AI 召回评分完成', 'ok');
+                if (res?.aiEval?.status === 'done') {
+                    setNotice('✓ AI 召回评分完成', 'ok');
+                } else {
+                    setNotice('AI 召回评分已取消', 'warn');
+                }
             } catch (err) {
                 renderLogsTab();
                 setNotice('AI 评分失败：' + (err?.message || String(err)), 'error', 0);
@@ -2324,7 +2329,12 @@ function renderLogsTab() {
               ${aiEval.suggestion ? `<div class="egm-ai-eval-line"><strong>改进建议：</strong>${escapeHtml(aiEval.suggestion)}</div>` : ''}
               ${missed.length ? `<div class="egm-ai-missed-box">
                 <div class="egm-ai-missed-title">⚠️ 疑似漏召回（来自同角色落选候选池，共 ${missed.length} 条）：</div>
-                ${missed.map(m => `<div class="egm-ai-missed-item"><span>#${m.messageId} [${escapeHtml(m.shortId)}] ${escapeHtml(m.effectiveText)}</span>${m.reason ? `<span class="egm-ai-missed-reason"> — ${escapeHtml(m.reason)}</span>` : ''}</div>`).join('')}
+                ${missed.map(m => {
+                    const dispId = String(m.shortId || m.factId || '');
+                    const shortDisp = dispId.length > 36 ? dispId.slice(0, 35) + '…' : dispId;
+                    const npcPrefix = entry.isSceneMode && m.npcId ? `[${escapeHtml(m.npcId)}] ` : '';
+                    return `<div class="egm-ai-missed-item"><span>#${m.messageId} ${npcPrefix}<span title="${escapeHtml(m.factId || dispId)}">[${escapeHtml(shortDisp)}]</span> ${escapeHtml(m.effectiveText)}</span>${m.reason ? `<span class="egm-ai-missed-reason"> — ${escapeHtml(m.reason)}</span>` : ''}</div>`;
+                }).join('')}
               </div>` : ''}
             </div>`;
         } else {
@@ -2369,7 +2379,7 @@ function renderLogsTab() {
                     <div class="egm-log-fact-meta">
                       <span class="egm-log-rank">#${idx + 1}</span>
                       <span>第${it.messageId}楼</span>
-                      <span class="egm-log-shortid">${escapeHtml(it.shortId || it.factId)}</span>
+                      <span class="egm-log-shortid" title="${escapeHtml(it.factId || it.shortId || '')}">${escapeHtml((String(it.shortId || it.factId || '').length > 36 ? String(it.shortId || it.factId || '').slice(0, 35) + '…' : String(it.shortId || it.factId || '')))}</span>
                       ${entry.isSceneMode && it.npcId ? `<span class="egm-badge">${escapeHtml(it.npcId)}</span>` : ''}
                       <span class="egm-badge ${it.emitted ? 'egm-badge-emitted' : 'egm-badge-dropped'}">${it.emitted ? '已注入' : '超预算未发'}</span>
                       <span class="egm-log-score">分 ${(Number(it.score) || 0).toFixed(3)}</span>

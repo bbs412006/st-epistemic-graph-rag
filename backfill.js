@@ -1356,8 +1356,9 @@ function buildFloorCoverageIndex(graph, { requireKnowledge = false } = {}) {
         }
     }
 
-    const directByFloor = new Map();
+    const realtimeDirectByFloor = new Map();
     const pairedByFloor = new Map();
+    const rawBackfillByFloor = new Map();
     const mergeFloorRec = (map, floor, rec) => {
         const prev = map.get(floor);
         if (!prev) {
@@ -1367,6 +1368,12 @@ function buildFloorCoverageIndex(graph, { requireKnowledge = false } = {}) {
             prev.knowledgeFactCount += rec.knowledgeFactCount;
             if (!prev.floorStamp && rec.floorStamp) prev.floorStamp = rec.floorStamp;
             if (rec.isRealtime) prev.isRealtime = true;
+            if (prev.allUnitsComplete !== undefined && rec.allUnitsComplete !== undefined) {
+                prev.allUnitsComplete = prev.allUnitsComplete && rec.allUnitsComplete;
+            }
+            if (prev.unitCount !== undefined && rec.unitCount !== undefined) {
+                prev.unitCount += rec.unitCount;
+            }
         }
     };
 
@@ -1374,13 +1381,13 @@ function buildFloorCoverageIndex(graph, { requireKnowledge = false } = {}) {
         for (const ev of graph.events.values()) {
             if (!ev || ev.npcRepair) continue;
             const isRealtime = !ev.backfill;
-            const isRawFloorBackfill = Boolean(ev.backfill && !ev.backfill.book && ev.backfill.usable && ev.backfill.sourceDeleted !== true);
+            const isRawFloorBackfill = Boolean(ev.backfill && !ev.backfill.book && ev.backfill.sourceDeleted !== true);
             if (!isRealtime && !isRawFloorBackfill) continue;
             const factCount = factsByEvent.get(ev.id) || 0;
             const knowledgeFactCount = knowledgeFactsByEvent.get(ev.id) || 0;
             if (isRealtime) {
                 if (Number.isInteger(ev.messageId) && ev.messageId >= 0) {
-                    mergeFloorRec(directByFloor, ev.messageId, {
+                    mergeFloorRec(realtimeDirectByFloor, ev.messageId, {
                         isRealtime: true,
                         floorStamp: ev.floorStamp || null,
                         factCount,
@@ -1400,20 +1407,31 @@ function buildFloorCoverageIndex(graph, { requireKnowledge = false } = {}) {
                     }
                 }
             } else if (isRawFloorBackfill && Array.isArray(ev.backfill.refs)) {
+                const unitComplete = Boolean(ev.backfill.usable && ev.backfill.archiveComplete !== false);
                 for (const pair of ev.backfill.refs) {
                     if (!Array.isArray(pair) || !Number.isInteger(pair[0])) continue;
-                    mergeFloorRec(directByFloor, pair[0], {
+                    mergeFloorRec(rawBackfillByFloor, pair[0], {
                         isRealtime: false,
                         floorStamp: pair[1] || null,
                         factCount,
-                        knowledgeFactCount
+                        knowledgeFactCount,
+                        allUnitsComplete: unitComplete,
+                        unitCount: 1
                     });
                 }
             }
         }
     }
 
-    return { usableEvents, directByFloor, pairedByFloor, requireKnowledge };
+    return {
+        usableEvents,
+        factsByEvent,
+        knowledgeFactsByEvent,
+        realtimeDirectByFloor,
+        pairedByFloor,
+        rawBackfillByFloor,
+        requireKnowledge
+    };
 }
 
 function assistantProseLength(message, compiledFilter = null) {
@@ -1422,6 +1440,82 @@ function assistantProseLength(message, compiledFilter = null) {
     if (raw.role !== 'assistant' || !raw.text) return 0;
     const extracted = extractAssistantStoryText(raw.text, compiledFilter);
     return extracted.ok ? extracted.text.trim().length : raw.text.trim().length;
+}
+
+function buildRawFloorSource(floor, msg, stamp, compiledFilter = null, diagnostics = null) {
+    if (!msg) return { ok: false, reason: 'missing_msg' };
+    const backup = { ...msg.extra, ...msg.swipe_info?.[msg.swipe_id ?? 0] }.transam_history_window;
+    if (msg.mes === backup?.compact && typeof backup?.original !== 'string') {
+        return { ok: false, reason: 'compact_only' };
+    }
+    const raw = rowData(msg);
+    if (!raw.text || !raw.text.trim()) return { ok: false, reason: 'empty_raw' };
+    if (raw.role === 'assistant') {
+        const extracted = extractAssistantStoryText(raw.text, compiledFilter);
+        if (!extracted.ok) {
+            if (diagnostics !== undefined && compiledFilter && !compiledFilter.valid) {
+                throw invalidStoryFilterError(extracted);
+            }
+            return { ok: false, reason: 'invalid_filter', extracted };
+        }
+        if (!extracted.text.trim()) {
+            if (diagnostics) recordBackfillSkip(diagnostics, floor, extracted, msg, raw.role);
+            return { ok: false, reason: 'filtered_empty', extracted };
+        }
+        return {
+            ok: true,
+            source: {
+                key: JSON.stringify(['chat', floor]),
+                refs: [[floor, stamp || floorStamp(msg)]],
+                text: (msg.name || raw.role) + '：' + extracted.text
+            }
+        };
+    }
+    return {
+        ok: true,
+        source: {
+            key: JSON.stringify(['chat', floor]),
+            refs: [[floor, stamp || floorStamp(msg)]],
+            text: (msg.name || raw.role) + '：' + raw.text
+        }
+    };
+}
+
+function evaluateRawFloorBackfillCoverage(floor, msg, stamp, graph, idx, compiledFilter = null) {
+    const rawDirect = idx.rawBackfillByFloor.get(floor) || null;
+    if (!rawDirect) return { complete: false, factCount: 0, knowledgeFactCount: 0 };
+
+    if (msg) {
+        const rawRes = buildRawFloorSource(floor, msg, stamp, compiledFilter, null);
+        if (rawRes.ok) {
+            const units = splitSource(rawRes.source, '');
+            if (!units.length) return { complete: false, factCount: 0, knowledgeFactCount: 0 };
+            let factCount = 0;
+            let knowledgeFactCount = 0;
+            for (const u of units) {
+                const ev = graph?.events?.get(u.key);
+                const r = ev?.backfill;
+                if (!r || r.stamp !== u.stamp || r.sourceDeleted === true || !r.usable || r.archiveComplete === false) {
+                    return { complete: false, factCount: 0, knowledgeFactCount: 0 };
+                }
+                factCount += idx.factsByEvent.get(u.key) || 0;
+                knowledgeFactCount += idx.knowledgeFactsByEvent.get(u.key) || 0;
+            }
+            return { complete: true, factCount, knowledgeFactCount };
+        }
+    }
+
+    // Fallback when original chat row is unavailable: require coveredFloors stamp match and all saved raw units complete.
+    const coveredStamp = graph?.coveredFloors?.get(floor);
+    const stampOk = coveredStamp === stamp && (!rawDirect.floorStamp || rawDirect.floorStamp === stamp);
+    if (!stampOk || !rawDirect.allUnitsComplete) {
+        return { complete: false, factCount: 0, knowledgeFactCount: 0 };
+    }
+    return {
+        complete: true,
+        factCount: rawDirect.factCount || 0,
+        knowledgeFactCount: rawDirect.knowledgeFactCount || 0
+    };
 }
 
 export function assessTransamSourceCoverage(source, bookName, graph, chat = [], { requireKnowledge = false, index = null, storyFilter = null } = {}) {
@@ -1463,40 +1557,50 @@ export function assessTransamSourceCoverage(source, bookName, graph, chat = [], 
         if (!Array.isArray(pair) || !Number.isInteger(pair[0])) continue;
         const [floor, stamp] = pair;
         const msg = Array.isArray(chat) ? chat[floor] : null;
-        const direct = idx.directByFloor.get(floor) || null;
+        const rtDirect = idx.realtimeDirectByFloor.get(floor) || null;
         const paired = idx.pairedByFloor.get(floor) || null;
+        const rawCov = evaluateRawFloorBackfillCoverage(floor, msg, stamp, graph, idx, compiledFilter);
         const coveredStamp = graph?.coveredFloors?.get(floor);
-        const stampOk = coveredStamp === stamp || (direct?.floorStamp != null && direct.floorStamp === stamp);
 
-        const role = msg ? rowData(msg).role : (direct ? 'assistant' : (paired ? 'user' : 'unknown'));
+        const rtStampOk = Boolean(rtDirect) && (coveredStamp === stamp || (rtDirect.floorStamp != null && rtDirect.floorStamp === stamp));
+        const pairedStampOk = Boolean(paired) && coveredStamp === stamp;
+        const floorStampCovered = rtStampOk || rawCov.complete;
+
+        const role = msg ? rowData(msg).role : (rtDirect || idx.rawBackfillByFloor.has(floor) ? 'assistant' : (paired ? 'user' : 'unknown'));
         if (role === 'assistant') {
             sawAssistantFloor = true;
             const proseLen = msg ? assistantProseLength(msg, compiledFilter) : EMPTY_REALTIME_PROSE_THRESHOLD;
-            const factCount = direct?.factCount || 0;
-            const knowledgeCount = direct?.knowledgeFactCount || 0;
+            const factCount = (rtStampOk ? (rtDirect?.factCount || 0) : 0) + (rawCov.complete ? rawCov.factCount : 0);
+            const knowledgeCount = (rtStampOk ? (rtDirect?.knowledgeFactCount || 0) : 0) + (rawCov.complete ? rawCov.knowledgeFactCount : 0);
             totalFacts += factCount;
             totalKnowledgeFacts += knowledgeCount;
-            if (!stampOk) {
+            if (!floorStampCovered) {
                 missingRefs.push([floor, stamp]);
             } else if (proseLen >= EMPTY_REALTIME_PROSE_THRESHOLD && (factCount === 0 || (requireKnowledge && knowledgeCount === 0))) {
                 emptyRealtimeFloors.push(floor);
                 missingRefs.push([floor, stamp]);
             }
         } else if (role === 'user') {
-            const holder = direct || paired;
-            if (holder) {
-                totalFacts += holder.factCount || 0;
-                totalKnowledgeFacts += holder.knowledgeFactCount || 0;
-            }
-            if (!stampOk) {
+            const userCovered = floorStampCovered || pairedStampOk;
+            const factCount = (rtStampOk ? (rtDirect?.factCount || 0) : 0)
+                + (rawCov.complete ? rawCov.factCount : 0)
+                + (pairedStampOk ? (paired?.factCount || 0) : 0);
+            const knowledgeCount = (rtStampOk ? (rtDirect?.knowledgeFactCount || 0) : 0)
+                + (rawCov.complete ? rawCov.knowledgeFactCount : 0)
+                + (pairedStampOk ? (paired?.knowledgeFactCount || 0) : 0);
+            totalFacts += factCount;
+            totalKnowledgeFacts += knowledgeCount;
+            if (!userCovered) {
                 missingRefs.push([floor, stamp]);
             }
         } else {
-            if (!stampOk || !direct || direct.factCount === 0 || (requireKnowledge && direct.knowledgeFactCount === 0)) {
+            const factCount = (rtStampOk ? (rtDirect?.factCount || 0) : 0) + (rawCov.complete ? rawCov.factCount : 0);
+            const knowledgeCount = (rtStampOk ? (rtDirect?.knowledgeFactCount || 0) : 0) + (rawCov.complete ? rawCov.knowledgeFactCount : 0);
+            if (!floorStampCovered || factCount === 0 || (requireKnowledge && knowledgeCount === 0)) {
                 missingRefs.push([floor, stamp]);
             } else {
-                totalFacts += direct.factCount;
-                totalKnowledgeFacts += direct.knowledgeFactCount;
+                totalFacts += factCount;
+                totalKnowledgeFacts += knowledgeCount;
             }
         }
     }
@@ -1518,6 +1622,12 @@ export function assessTransamSourceCoverage(source, bookName, graph, chat = [], 
         };
     }
 
+    if (missingRefs.length === 0 && refs.length > 0) {
+        for (const pair of refs) {
+            if (Array.isArray(pair) && Number.isInteger(pair[0])) missingRefs.push(pair);
+        }
+    }
+
     return {
         status: backfillPartialUnits > 0 ? 'partial' : 'pending',
         complete: false,
@@ -1530,10 +1640,43 @@ export function assessTransamSourceCoverage(source, bookName, graph, chat = [], 
     };
 }
 
+export function assessFloorsRealtimeCoverage(floors, chat, graph, { requireKnowledge = true, storyFilter = null } = {}) {
+    if (!Array.isArray(floors) || !floors.length || !Array.isArray(chat) || !graph) {
+        return { covered: false, gapFloors: Array.isArray(floors) ? [...floors] : [], emptyRealtimeFloors: [] };
+    }
+    const invalidFloors = [];
+    const refs = [];
+    for (const fl of floors) {
+        if (!Number.isInteger(fl) || fl < 0 || fl >= chat.length || !chat[fl]) {
+            invalidFloors.push(fl);
+        } else {
+            refs.push([fl, floorStamp(chat[fl])]);
+        }
+    }
+    if (!refs.length) {
+        return { covered: false, gapFloors: invalidFloors, emptyRealtimeFloors: [] };
+    }
+    const cov = assessTransamSourceCoverage(
+        { key: '__realtime_batch__', refs, text: '' },
+        '',
+        graph,
+        chat,
+        { requireKnowledge, storyFilter }
+    );
+    const gapSet = new Set(invalidFloors);
+    for (const [fl] of cov.missingRefs) gapSet.add(fl);
+    return {
+        covered: invalidFloors.length === 0 && cov.complete,
+        gapFloors: [...gapSet].sort((a, b) => a - b),
+        emptyRealtimeFloors: cov.emptyRealtimeFloors || []
+    };
+}
+
 /**
  * 仅为三红总结中尚未被实时图谱/已有回填覆盖的「真实缺口」规划增量提取来源：
  * - 已实时全覆盖或已完整转换的归档来源直接跳过（零重复抽取）；
- * - 含缺口楼层的归档，优先只抽取缺口楼层的第一手原始正文；若某缺口楼层缺失完整原文（仅压缩摘要/不可读），再退回抽取对应的世界书归档单元。
+ * - 含缺口楼层的归档，优先只抽取缺口楼层的第一手原始正文；若某缺口楼层缺失完整原文（仅压缩摘要/不可读）
+ *   或全部原始分片均已尝试提取但仍未产出可用事实，则退回抽取对应的世界书归档单元。
  */
 export function planTransamGapSources(ctx, bookName, book, graph, { storyFilter = null, requireKnowledge = false, diagnostics = null } = {}) {
     if (!bookName || bookName !== summaryBook(ctx) || !book) return [];
@@ -1557,43 +1700,22 @@ export function planTransamGapSources(ctx, bookName, book, graph, { storyFilter 
 
         for (const [floor, stamp] of cov.missingRefs) {
             const msg = chat[floor];
-            if (!msg) { allGapsHaveRawOriginal = false; break; }
-            const backup = { ...msg.extra, ...msg.swipe_info?.[msg.swipe_id ?? 0] }.transam_history_window;
-            if (msg.mes === backup?.compact && typeof backup?.original !== 'string') {
+            const rawRes = buildRawFloorSource(floor, msg, stamp, compiledFilter, diagnostics);
+            if (!rawRes.ok) {
                 allGapsHaveRawOriginal = false;
                 break;
             }
-            const raw = rowData(msg);
-            if (!raw.text || !raw.text.trim()) {
+            const rawUnits = splitSource(rawRes.source, '');
+            const hasUnattemptedRawUnit = rawUnits.some(u => {
+                const r = graph?.events?.get(u.key)?.backfill;
+                return !(r && r.stamp === u.stamp && r.sourceDeleted !== true);
+            });
+            if (!hasUnattemptedRawUnit) {
+                // 全部原始分片都已按当前内容戳尝试提取过，仍未填补缺口，回退到对应大总结归档条目
                 allGapsHaveRawOriginal = false;
                 break;
             }
-            if (raw.role === 'assistant') {
-                const extracted = extractAssistantStoryText(raw.text, compiledFilter);
-                if (!extracted.ok) throw invalidStoryFilterError(extracted);
-                if (!extracted.text.trim()) {
-                    recordBackfillSkip(diagnostics, floor, extracted, msg, raw.role);
-                    allGapsHaveRawOriginal = false;
-                    break;
-                }
-                candidateRawForSource.push({
-                    floor,
-                    source: {
-                        key: JSON.stringify(['chat', floor]),
-                        refs: [[floor, stamp || floorStamp(msg)]],
-                        text: (msg.name || raw.role) + '：' + extracted.text
-                    }
-                });
-            } else {
-                candidateRawForSource.push({
-                    floor,
-                    source: {
-                        key: JSON.stringify(['chat', floor]),
-                        refs: [[floor, stamp || floorStamp(msg)]],
-                        text: (msg.name || raw.role) + '：' + raw.text
-                    }
-                });
-            }
+            candidateRawForSource.push({ floor, source: rawRes.source });
         }
 
         if (allGapsHaveRawOriginal && candidateRawForSource.length > 0) {
@@ -1677,7 +1799,7 @@ export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge
     };
 }
 
-export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger = false, strictArchive = false, annotateArchive = false, requireKnowledge = false, activeNpc = '' } = {}) {
+export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger = false, strictArchive = false, annotateArchive = false, requireKnowledge = false, activeNpc = '', storyFilter = null } = {}) {
     const marker = '[TRANS-AM CHAT EVENT ARCHIVE]\n';
     if (!Array.isArray(data?.messages) || ['quiet', 'impersonate'].includes(data.type)) return;
     const archiveMessages = data.messages.filter(m => m?.role === 'system' && typeof m.content === 'string' && m.content.startsWith(marker));
@@ -1745,7 +1867,7 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
 
         if (book) {
             for (const source of validBookSources) {
-                const cov = assessTransamSourceCoverage(source, name, graph, ctx.chat, { requireKnowledge, index: coverageIndex });
+                const cov = assessTransamSourceCoverage(source, name, graph, ctx.chat, { requireKnowledge, index: coverageIndex, storyFilter });
                 const complete = cov.complete;
                 const paragraph = '\n\n' + source.text + '\n\n';
                 if ((complete || strictArchive) && archive.includes(paragraph)) {

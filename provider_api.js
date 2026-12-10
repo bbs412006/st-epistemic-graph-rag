@@ -116,6 +116,30 @@ export function detectTransAmKernel(env = globalThis) {
     return false;
 }
 
+function normalizeImportedBaseUrl(rawUrl) {
+    const raw = String(rawUrl || '').trim();
+    if (!raw) return '';
+    try {
+        const u = new URL(raw);
+        let p = u.pathname.replace(/\/+$/, '');
+        p = p.replace(/\/chat\/completions$/i, '');
+        p = p.replace(/\/embeddings$/i, '');
+        p = p.replace(/\/models\/[^/]+:(?:generateContent|streamGenerateContent|embedContent|batchEmbedContents)$/i, '');
+        p = p.replace(/\/models$/i, '');
+        u.pathname = p || '/';
+        u.search = '';
+        u.hash = '';
+        return u.toString().replace(/\/+$/, '');
+    } catch {
+        return raw
+            .replace(/\/+$/, '')
+            .replace(/\/chat\/completions$/i, '')
+            .replace(/\/embeddings$/i, '')
+            .replace(/\/models\/[^/]+:(?:generateContent|streamGenerateContent|embedContent|batchEmbedContents)$/i, '')
+            .replace(/\/models$/i, '');
+    }
+}
+
 /**
  * 读取三红控制台大总结副 API 配置（只读，不修改三红存储）。
  * 兼容 ta_big_summary_v1:settings 与旧版 __TA_BIG_SUMMARY_V1__:settings。
@@ -148,7 +172,7 @@ export function readTransAmSummaryApiConfig(env = globalThis) {
             const profile = (connections.custom && typeof connections.custom === 'object')
                 ? connections.custom
                 : saved;
-            const baseUrl = String(profile.apiurl || profile.baseUrl || '').trim().replace(/\/+$/, '');
+            const baseUrl = normalizeImportedBaseUrl(profile.apiurl || profile.baseUrl || '');
             const model = String(profile.model || '').trim();
             const apiKey = String(profile.key || profile.apiKey || '').trim();
             if (!baseUrl && !model) continue;

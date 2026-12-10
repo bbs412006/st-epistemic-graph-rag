@@ -561,6 +561,472 @@ function makeMockStorage() {
     assert.ok(aiBox.textContent.includes('精准命中书房玉佩'));
     assert.ok(aiBox.querySelector('.egm-ai-missed-box'), 'must display missed candidates box from runner-up pool');
     assert.ok(aiBox.textContent.includes('老管家保管'));
+
+    // #3 [P1]: Keyless TRANS-AM import must clear previously typed draft API key
+    await panel.dispatch('click', panel.querySelector('[role="tab"][data-tab="settings"]'));
+    sumSec.querySelector('[data-field="apiKey"]').value = 'sk-previous-provider-secret';
+    mockLocalStorage.setItem('ta_big_summary_v1:settings', JSON.stringify({
+        mode: 'custom',
+        connections: {
+            custom: {
+                apiurl: 'http://127.0.0.1:11434/v1/chat/completions',
+                model: 'qwen2.5:14b',
+                key: '',
+                apiFormat: 'openai'
+            }
+        }
+    }));
+    await panel.dispatch('click', importBtn);
+    assert.equal(sumSec.querySelector('[data-field="baseUrl"]').value, 'http://127.0.0.1:11434/v1', '#12: UI import must strip /chat/completions');
+    assert.equal(sumSec.querySelector('[data-field="apiKey"]').value, '', '#3 [P1]: keyless import must clear previous draft API key');
+
+    // #14 [P3]: Cancelled single judgeRecallLog must show cancellation notice instead of success
+    // Close & reopen on Logs tab so apiDirty from the import draft test above is clean
+    lastPopup.complete(0);
+    const origJudgeFn = mountedActions.judgeRecallLog;
+    mountedActions.judgeRecallLog = async () => null;
+    assert.equal(uiSb.openMemoryCenter('logs'), true);
+    const panelLogs = lastPopup.dlg.querySelector('#eg-memory-panel');
+    const rejudgeBtn = panelLogs.querySelector('[data-action="judgeLog"]');
+    assert.ok(rejudgeBtn);
+    await panelLogs.dispatch('click', rejudgeBtn);
+    const noticeText = panelLogs.querySelector('[data-state="notice"]')?.textContent || '';
+    assert.ok(noticeText.includes('取消'), `#14 [P3]: cancelled judge must show cancel notice, got: ${noticeText}`);
+    assert.ok(!noticeText.includes('评分完成'), '#14 [P3]: cancelled judge must not report completion');
+    mountedActions.judgeRecallLog = origJudgeFn;
 }
 
-console.log('[PASS] verify_clean_handoff_and_judge: unified coverage ledger, gap-only sync, compact/standalone parity, TRANS-AM sub-API reuse & LLM recall judge all passed');
+// =========================================================================
+// Part 6: Codex 14-item Review Fixes Regression (#1–#14)
+// =========================================================================
+{
+    // #2 [P1] Multi-segment (>6000 chars) raw floor must require ALL segments before coverage / archive drop
+    const longBody = '沈星在藏书阁发现了第一份暗账记录。' + '甲'.repeat(6200) + '陆离在阁楼角落找到了第二份密信。';
+    const chat2 = [
+        { is_user: false, name: '沈星', mes: longBody, is_system: true, extra: { ta_big_summary_v1: { batch: 'seg1', floor: 0 } } }
+    ];
+    const st0 = backfill.floorStamp(chat2[0]);
+    const bookName2 = 'book_multi_seg';
+    const book2 = {
+        entries: {
+            0: {
+                uid: 0,
+                comment: '事件｜藏书阁暗账与密信（#0）',
+                content: '【第0楼】沈星发现暗账且陆离找到密信。',
+                disable: false,
+                extra: { ta_big_summary_v1: { batch: 'seg1', index: 0, source: [[0, st0]] } }
+            }
+        }
+    };
+    const ctx2 = { chatId: 'c_seg', chat: chat2, chatMetadata: { world_info: bookName2, ta_big_summary_v1: { book: bookName2 } }, loadWorldInfo: async () => book2 };
+    const g2 = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+
+    const rawGapUnits = backfill.planTransamGapSources(ctx2, bookName2, book2, g2, { requireKnowledge: true });
+    assert.equal(rawGapUnits.length, 2, '#2 [P1]: 6000+ char floor must split into 2 raw units');
+
+    // Save ONLY segment 0 with valid fact + grant
+    await g2.ingestEvent({
+        event: {
+            id: rawGapUnits[0].key,
+            messageId: 0,
+            participants: ['沈星'],
+            backfill: { book: '', stamp: rawGapUnits[0].stamp, refs: rawGapUnits[0].refs, usable: true, archiveComplete: true }
+        },
+        facts: [{ id: rawGapUnits[0].key + '/0', content: '沈星发现第一份暗账。', entities: ['沈星', '暗账'] }],
+        epistemicGrants: [{ npcId: '沈星', factId: rawGapUnits[0].key + '/0', sourceType: 'ACTOR' }]
+    }, { skipEmbedding: true });
+
+    const repPartial = backfill.inspectTransamArchive(ctx2, bookName2, book2, g2, { requireKnowledge: true });
+    assert.equal(repPartial.pending, 1, '#2 [P1]: single saved segment of a 2-segment floor must NOT mark archive covered');
+    const outPartial = { type: 'normal', messages: [{ role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\n[HEADER]\n\n' + book2.entries['0'].content }] };
+    const filtPartial = await backfill.filterConvertedArchive(outPartial, ctx2, g2, { requireKnowledge: true });
+    assert.equal(filtPartial.removed, 0, '#2 [P1]: outgoing archive must NOT be dropped while segment 1 is unindexed');
+    const nextPlan = backfill.planTransamGapSources(ctx2, bookName2, book2, g2, { requireKnowledge: true });
+    const nextB = backfill.nextBatch(nextPlan, g2, 2, 10000);
+    assert.equal(nextB.length, 1);
+    assert.equal(nextB[0].key, rawGapUnits[1].key, '#2 [P1]: next pass must still schedule segment 1');
+
+    // Now save segment 1 as well -> entire floor becomes covered and archive drops
+    await g2.ingestEvent({
+        event: {
+            id: rawGapUnits[1].key,
+            messageId: 0,
+            participants: ['陆离'],
+            backfill: { book: '', stamp: rawGapUnits[1].stamp, refs: rawGapUnits[1].refs, usable: true, archiveComplete: true }
+        },
+        facts: [{ id: rawGapUnits[1].key + '/0', content: '陆离找到第二份密信。', entities: ['陆离', '密信'] }],
+        epistemicGrants: [{ npcId: '陆离', factId: rawGapUnits[1].key + '/0', sourceType: 'ACTOR' }]
+    }, { skipEmbedding: true });
+    const repFull = backfill.inspectTransamArchive(ctx2, bookName2, book2, g2, { requireKnowledge: true });
+    assert.equal(repFull.pending, 0, '#2 [P1]: saving all segments must complete coverage');
+    assert.equal(repFull.realtimeCovered, 1);
+
+    // #5 [P2] Raw extraction attempted (0 usable facts receipt) -> planner must fall back to archive book entry
+    const g5 = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+    const chat5 = [{ is_user: false, name: '沈星', mes: '沈星在茶楼沉默地坐了很久。'.repeat(20), is_system: true, extra: { ta_big_summary_v1: { batch: 'b5', floor: 0 } } }];
+    const st5 = backfill.floorStamp(chat5[0]);
+    const book5 = {
+        entries: {
+            0: {
+                uid: 0,
+                comment: '事件｜茶楼暗会（#0）',
+                content: '【第0楼】沈星在茶楼秘密接过密信。',
+                disable: false,
+                extra: { ta_big_summary_v1: { batch: 'b5', index: 0, source: [[0, st5]] } }
+            }
+        }
+    };
+    const ctx5 = { chatId: 'c5', chat: chat5, chatMetadata: { world_info: 'bk5', ta_big_summary_v1: { book: 'bk5' } }, loadWorldInfo: async () => book5 };
+    const firstPlan5 = backfill.planTransamGapSources(ctx5, 'bk5', book5, g5, { requireKnowledge: true });
+    assert.equal(firstPlan5.length, 1);
+    assert.equal(firstPlan5[0].book, '', 'first pass prefers raw floor');
+    // Record attempted empty receipt for the raw floor
+    await g5.ingestEvent({
+        event: {
+            id: firstPlan5[0].key,
+            messageId: 0,
+            participants: [],
+            backfill: { book: '', stamp: firstPlan5[0].stamp, refs: firstPlan5[0].refs, usable: false, archiveComplete: false }
+        },
+        facts: [],
+        epistemicGrants: []
+    }, { skipEmbedding: true });
+    const fallbackPlan5 = backfill.planTransamGapSources(ctx5, 'bk5', book5, g5, { requireKnowledge: true });
+    assert.equal(fallbackPlan5.length, 1, '#5 [P2]: must fall back to book entry after raw attempt left gap');
+    assert.equal(fallbackPlan5[0].book, 'bk5', '#5 [P2]: fallback unit must come from archive book');
+
+    // #8 [P2] Outgoing filterConvertedArchive must honor configured storyFilter
+    const chat8 = [
+        { is_user: true, name: '玩家', mes: '进门。', is_system: true, extra: { ta_big_summary_v1: { batch: 'b8', floor: 0 } } },
+        { is_user: false, name: '沈星', mes: '沈星点头。<story>沈星进门。</story><status_panel>' + '状态栏噪音'.repeat(80) + '</status_panel>', is_system: true, extra: { ta_big_summary_v1: { batch: 'b8', floor: 1 } } }
+    ];
+    const st8a = backfill.floorStamp(chat8[0]);
+    const st8b = backfill.floorStamp(chat8[1]);
+    const book8 = {
+        entries: {
+            0: {
+                uid: 0,
+                comment: '事件｜进门（#0-#1）',
+                content: '【第0-1楼】沈星进门。',
+                disable: false,
+                extra: { ta_big_summary_v1: { batch: 'b8', index: 0, source: [[0, st8a], [1, st8b]] } }
+            }
+        }
+    };
+    const ctx8 = { chatId: 'c8', chat: chat8, chatMetadata: { world_info: 'bk8', ta_big_summary_v1: { book: 'bk8' } }, loadWorldInfo: async () => book8 };
+    const g8 = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+    // Realtime covered with fact on floor 0 (user) and empty short assistant prose on floor 1 (<200 chars inside <story>, >400 chars with <status_panel>)
+    await g8.ingestEvent({
+        event: { id: 'ev8_u', messageId: 0, participants: ['沈星'], floorStamp: st8a },
+        facts: [{ id: 'f8_u', content: '沈星进门。', entities: ['沈星'] }],
+        epistemicGrants: [{ npcId: '沈星', factId: 'f8_u', sourceType: 'ACTOR' }]
+    }, { skipEmbedding: true });
+    await g8.ingestEvent({
+        event: { id: 'ev8_a', messageId: 1, participants: ['沈星'], floorStamp: st8b },
+        facts: [],
+        epistemicGrants: []
+    }, { skipEmbedding: true });
+    g8.coveredFloors.set(0, st8a);
+    g8.coveredFloors.set(1, st8b);
+    const filter8 = { includeTags: 'story', excludeTags: 'status_panel' };
+    assert.equal(backfill.inspectTransamArchive(ctx8, 'bk8', book8, g8, { requireKnowledge: true, storyFilter: filter8 }).pending, 0);
+    const out8 = { type: 'normal', messages: [{ role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\n[HEADER]\n\n' + book8.entries['0'].content }] };
+    const filt8 = await backfill.filterConvertedArchive(out8, ctx8, g8, { requireKnowledge: true, storyFilter: filter8 });
+    assert.equal(filt8.removed, 1, '#8 [P2]: filterConvertedArchive must apply configured storyFilter');
+
+    // #12 [P2] readTransAmSummaryApiConfig strips /chat/completions and Gemini :generateContent
+    const st12 = new Map([
+        ['ta_big_summary_v1:settings', JSON.stringify({
+            mode: 'custom',
+            connections: { custom: { apiurl: 'https://proxy.example.com/v1/chat/completions/', model: 'gpt-4o-mini', key: 'sk-12', apiFormat: 'openai' } }
+        })]
+    ]);
+    const cfg12 = providerApi.readTransAmSummaryApiConfig({ localStorage: { getItem: k => st12.get(k) ?? null } });
+    assert.equal(cfg12.baseUrl, 'https://proxy.example.com/v1', '#12 [P2]: must strip /chat/completions');
+    assert.doesNotThrow(() => providerApi.normalizeProviderConfig('summary', cfg12), '#12 [P2]: normalized imported URL must pass normalizeProviderConfig');
+
+    const st12g = new Map([
+        ['ta_big_summary_v1:settings', JSON.stringify({
+            mode: 'custom',
+            connections: { custom: { apiurl: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=abc', model: 'gemini-2.5-flash', key: 'gk-12', apiFormat: 'google' } }
+        })]
+    ]);
+    const cfg12g = providerApi.readTransAmSummaryApiConfig({ localStorage: { getItem: k => st12g.get(k) ?? null } });
+    assert.equal(cfg12g.baseUrl, 'https://generativelanguage.googleapis.com/v1beta', '#12 [P2]: must strip Gemini action suffix');
+    assert.doesNotThrow(() => providerApi.normalizeProviderConfig('summary', cfg12g));
+
+    // #10 [P2] & #11 [P2] Scene mode character-scoped judge IDs + deduplication + exact long (>80 char) backfill factId
+    const longBackfillFactId = 'eg-backfill:["worldbook_super_long_novel_archive_name_沈仁县世界线收束V14.10_剧情分析","batch_2026_12_10_01"]:0/7';
+    assert.ok(longBackfillFactId.length > 90, 'test factId exceeds 80 chars');
+    const sceneEntry = {
+        id: 'log_scene_1',
+        kind: 'recall',
+        isSceneMode: true,
+        sceneNpcs: ['沈星', '陆离'],
+        presentNpcs: ['沈星', '陆离'],
+        floor: 12,
+        retrievalMsgId: 11,
+        queryText: '玉佩到底在谁手里？',
+        items: [
+            { factId: 'f_shared', shortId: 'f1', npcId: '沈星', messageId: 3, effectiveText: '沈星亲眼见玉佩在暗格。', score: 0.9, emitted: true },
+            { factId: 'f_shared', shortId: 'f1', npcId: '陆离', messageId: 3, effectiveText: '陆离听说玉佩掉进井里。', score: 0.85, emitted: true }
+        ],
+        runnerUpCandidates: [
+            { factId: longBackfillFactId, shortId: 'f9', npcId: '沈星', messageId: 2, effectiveText: '沈星记得密室开关。', score: 0.5 },
+            { factId: longBackfillFactId, shortId: 'f9', npcId: '陆离', messageId: 2, effectiveText: '陆离也知道密室开关。', score: 0.45 }
+        ]
+    };
+    const scenePrompt = recallJudge.buildRecallJudgePrompt(sceneEntry);
+    assert.ok(scenePrompt.includes('id=沈星::f1') && scenePrompt.includes('id=陆离::f1'), '#10 [P2]: scene prompt must emit character-scoped recalled IDs');
+    assert.ok(scenePrompt.includes('id=沈星::f9') && scenePrompt.includes('id=陆离::f9'), '#10 [P2]: scene prompt must emit character-scoped runner-up IDs');
+
+    const parsedScene = recallJudge.parseRecallJudgeResponse(JSON.stringify({
+        overallScore: 4,
+        verdict: 'good',
+        dimensions: { relevance: 4, completeness: 3, conciseness: 5, boundary: 4 },
+        diagnosis: '群像分视角核对完成',
+        suggestion: '补充密室线索',
+        itemVerdicts: [
+            { id: '沈星::f1', mark: 'hit', reason: '沈星准确' },
+            { id: '陆离::f1', mark: 'leak', reason: '陆离越权' },
+            { id: 'f1', mark: 'noise', reason: '歧义裸ID不得覆盖' }
+        ],
+        missedCandidates: [
+            { id: '沈星::f9', reason: '沈星漏记' },
+            { id: '陆离::f9', reason: '陆离漏记' }
+        ]
+    }), sceneEntry, { model: 'judge-scene' });
+
+    assert.equal(parsedScene.itemMarks['沈星::f_shared'], 'hit', '#10 [P2]: 沈星 verdict preserved');
+    assert.equal(parsedScene.itemMarks['陆离::f_shared'], 'leak', '#10 [P2]: 陆离 verdict preserved without overwrite');
+    assert.equal(parsedScene.missedCandidates.length, 2, '#10 [P2]: scene missedCandidates must deduplicate by (npcId, factId)');
+
+    const logStore11 = createMemoryLogStore({ storage: null });
+    const loggedScene = logStore11.appendRecall('chat_11', sceneEntry);
+    const savedScene = logStore11.saveAiEval('chat_11', loggedScene.id, parsedScene);
+    assert.equal(savedScene.aiEval.missedCandidates[0].factId, longBackfillFactId, '#11 [P2]: long factId must NOT be truncated in saved aiEval');
+    const exp11 = logStore11.exportRecall('chat_11', { onlyRated: true });
+    const qShen = exp11.payload.queries.find(q => q.npcId === '沈星');
+    const qLu = exp11.payload.queries.find(q => q.npcId === '陆离');
+    assert.deepEqual(qShen.mustRecall.sort(), [longBackfillFactId, 'f_shared'].sort(), '#10/#11: 沈星 replay export keeps exact long factId and hit');
+    assert.deepEqual(qLu.mustRecall, [longBackfillFactId], '#10/#11: 陆离 replay export keeps exact long factId');
+    assert.deepEqual(qLu.mustNotRecall, ['f_shared'], '#10: 陆离 leak attributed only to 陆离');
+
+    // #1 [P1], #4 [P1], #6 [P2], #7 [P2], #9 [P2], #13 [P2] via index.js VM harness
+    const sourceIdx = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+        .replace(/^import[\s\S]*?;\r?\n/gm, '')
+        .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+    const handlers6 = new Map();
+    const prompts6 = new Map();
+    const taEventListeners = new Map();
+    const judgeCalls6 = [];
+    let currentBook6 = null;
+    const chat6 = [
+        { is_user: true, name: '玩家', mes: '玉佩在哪？', extra: { ta_big_summary_v1: { batch: 'b6', floor: 0 } } },
+        { is_user: false, name: '沈星', mes: '沈星叹了口气，把玉佩的事交代清楚。', extra: { ta_big_summary_v1: { batch: 'b6', floor: 1 } } }
+    ];
+    const st6a = backfill.floorStamp(chat6[0]);
+    const st6b = backfill.floorStamp(chat6[1]);
+    const bookName6 = 'book_codex6';
+    const settings6 = {
+        'st-epistemic-graph-rag': {
+            enabled: true,
+            speakerMode: 'follow',
+            activeSpeaker: '',
+            topK: 1,
+            maxPromptChars: 3200,
+            recentWindowSize: 16,
+            maskAbsentHistory: true,
+            autoJudgeRecall: true,
+            transamWindowOwner: 'auto',
+            transamArchivePolicy: 'compatible',
+            summaryApi: { mode: 'openai-compatible', baseUrl: 'https://judge.test/v1', model: 'auto-judge-m' }
+        }
+    };
+    const ctx6 = {
+        chatId: 'codex6-chat',
+        name2: '沈星',
+        characters: [{ name: '沈星' }],
+        chat: chat6,
+        chatMetadata: { world_info: bookName6, ta_big_summary_v1: { book: bookName6 } },
+        loadWorldInfo: async () => currentBook6
+    };
+    const g6 = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+    let ready6;
+    let actions6 = null;
+    const sb6 = {
+        ...backfill,
+        ...ghostHide,
+        ...backendSync,
+        ...transamBridge,
+        ...providerApi,
+        ...providerVault,
+        ...providerSave,
+        ...memoryAudit,
+        ...recallJudge,
+        generateSummary: async (cfg, opts) => {
+            judgeCalls6.push({ cfg, opts });
+            return JSON.stringify({
+                overallScore: 5,
+                verdict: 'good',
+                dimensions: { relevance: 5, completeness: 5, conciseness: 5, boundary: 5 },
+                diagnosis: '后台自动评分成功',
+                suggestion: '无需调整',
+                itemVerdicts: [],
+                missedCandidates: []
+            });
+        },
+        importGraphJsonImpl: graphIo.importGraphJson,
+        exportGraphJsonImpl: graphIo.exportGraphJson,
+        createMemoryLogStore,
+        mountMemoryWand: (a) => { actions6 = a; return true; },
+        refreshMemoryPanel: () => {},
+        openMemoryCenter: () => true,
+        toggleMemoryCenter: () => true,
+        isMemoryCenterOpen: () => false,
+        ensureDisplayHideRegex: () => {},
+        createHaroFab: () => ({ mount() {}, setVisible() {}, sync() {} }),
+        chooseNpcRepairSources: () => [],
+        buildNpcRepairPrompt: () => '',
+        decodeNpcRepair: () => [],
+        applyNpcRepair: async () => ({ added: 0, reused: 0, duplicates: 0, rejected: 0 }),
+        npcRepairRules: '',
+        localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+        performance: { now: () => Date.now() },
+        console, URL, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, Date, AbortController,
+        toastr: undefined,
+        jQuery: (arg) => {
+            if (typeof arg === 'function') { ready6 = Promise.resolve().then(arg); return; }
+            return { length: 0, on() { return this; }, val() { return this; }, text() { return this; }, prop() { return false; }, attr() { return this; }, insertAdjacentHTML() {} };
+        },
+        extension_settings: settings6,
+        eventSource: { on: (e, h) => handlers6.set(e, h), removeListener: () => {} },
+        event_types: {
+            CHAT_CHANGED: 'chat_changed',
+            MESSAGE_RECEIVED: 'message_received',
+            GENERATION_ENDED: 'generation_ended',
+            GENERATION_STOPPED: 'generation_stopped',
+            SETTINGS_UPDATED: 'settings_updated',
+            CHAT_COMPLETION_SETTINGS_READY: 'chat_completion_settings_ready'
+        },
+        extension_prompt_types: { IN_CHAT: 1 },
+        setExtensionPrompt: (k, v) => prompts6.set(k, v),
+        getRequestHeaders: () => ({}),
+        saveSettings: async () => {},
+        saveSettingsDebounced: () => {},
+        getContext: () => ctx6,
+        GraphStorage: class { async loadGraph() { return null; } async saveGraph() {} async saveGraphWithUid() {} async deleteGraph() {} },
+        EmbeddingService: class { constructor() { this.enabled = false; this.spaceId = ''; } async embedText() { return null; } },
+        LongTermEpistemicGraph: class { constructor() { return g6; } },
+        document: { getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] },
+        window: {
+            addEventListener: (e, fn) => taEventListeners.set(e, fn),
+            removeEventListener: () => {},
+            dispatchEvent: () => {},
+            localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} }
+        },
+        // Notice: NO __taBridge__ and NO __taCoreKernel__ — only chatMetadata.ta_big_summary_v1 exists!
+        navigator: { clipboard: { writeText: async () => {} } },
+        setTimeout: () => 0,
+        globalThis: null
+    };
+    sb6.globalThis = sb6;
+    vm.runInNewContext(sourceIdx, sb6, { filename: 'index.js' });
+    await ready6;
+
+    // Seed realtime event WITH fact but NO knowledge grant on floor 1 -> test #7 [P2]
+    await g6.ingestEvent({
+        event: { id: 'ev6_nogrant', messageId: 1, participants: ['沈星'], coveredPairFloors: [0, 1], floorStamp: st6b },
+        facts: [{ id: 'f6_nogrant', content: '沈星提及了玉佩。', entities: ['沈星', '玉佩'] }],
+        epistemicGrants: []
+    }, { skipEmbedding: true });
+    g6.coveredFloors.set(0, st6a);
+    g6.coveredFloors.set(1, st6b);
+    taEventListeners.get('transam:big-summary-batch')({ detail: { chatId: 'codex6-chat', batch: 'b_nogrant', floors: [0, 1] } });
+    assert.ok(actions6.getState().inspector.transam.pendingSync, '#7 [P2]: fact without NPC knowledge grant must NOT suppress sync reminder');
+
+    // Now grant knowledge to 沈星
+    g6.grantKnowledge({ npcId: '沈星', factId: 'f6_nogrant', sourceType: 'ACTOR', learnedAtMsg: 1 });
+
+    // #9 [P2]: Old chat with ta_big_summary_v1 metadata but NO active TRANS-AM preset must keep FULL 3-point epistemic rules
+    await sb6.epistemicGraphInterceptor(ctx6.chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
+    assert.ok(prompts6.get('epistemic_graph_rag').includes('【双界认知边界铁律】'), '#9 [P2]: without active TRANS-AM preset, full 3-point epistemic rules must be preserved');
+
+    // #4 [P1]: Background autoJudgeRecall must NOT block itself on MESSAGE_RECEIVED
+    ctx6.chat.push({ is_user: false, name: '沈星', mes: '沈星说玉佩藏在抽屉里。' });
+    await handlers6.get('message_received')(2);
+    // Let autoJudgeChain microtasks flush
+    for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+    assert.equal(judgeCalls6.length, 1, '#4 [P1]: background autoJudgeRecall must actually call provider once');
+    const autoRatedEntry = actions6.getLogs().entries.find(e => e.kind === 'recall');
+    assert.equal(autoRatedEntry.aiEval?.status, 'done', '#4 [P1]: autoJudgeRecall must save done aiEval');
+
+    // #13 [P2]: Batch judge must follow the exact unrated filter (skip manually rated entries)
+    settings6['st-epistemic-graph-rag'].autoJudgeRecall = false;
+    await sb6.epistemicGraphInterceptor(ctx6.chat.map(m => ({ ...m })), 8192, () => {}, 'normal'); // log #2 (will stay unrated)
+    await sb6.epistemicGraphInterceptor(ctx6.chat.map(m => ({ ...m })), 8192, () => {}, 'normal'); // log #3 (newest -> manually rate it)
+    const recallEntries6 = actions6.getLogs().entries.filter(e => e.kind === 'recall');
+    const newestLog = recallEntries6[0];
+    const unratedLog = recallEntries6[1];
+    actions6.rateRecallLog(newestLog.id, { score: 5, verdict: 'good' });
+    const callsBeforeBatch = judgeCalls6.length;
+    const batchRes = await actions6.judgePendingRecalls({ limit: 1 });
+    assert.equal(batchRes.total, 1);
+    assert.equal(batchRes.succeeded, 1);
+    assert.equal(judgeCalls6.length, callsBeforeBatch + 1);
+    const afterBatch = actions6.getLogs().entries;
+    assert.equal(afterBatch.find(e => e.id === newestLog.id).aiEval, null, '#13 [P2]: manually rated entry must be skipped by batch judge');
+    assert.equal(afterBatch.find(e => e.id === unratedLog.id).aiEval?.status, 'done', '#13 [P2]: truly unrated entry must be scored');
+
+    // #1 [P1] & #6 [P2]: Gap sync aborts when loadWorldInfo returns null (keeps valid backfill) & retires edited receipt with same key
+    chat6[0].is_system = true;
+    chat6[1].is_system = true;
+    const origBook6 = {
+        entries: {
+            0: {
+                uid: 0,
+                comment: '事件｜旧版归档（#0-#1）',
+                content: '【第0-1楼】旧版内容。',
+                disable: false,
+                extra: { ta_big_summary_v1: { batch: 'b6', index: 0, source: [[0, st6a], [1, st6b]] } }
+            }
+        }
+    };
+    const origUnit6 = backfill.planSources(ctx6, bookName6, origBook6, true, { tailReserve: 0 })[0];
+    await g6.ingestEvent({
+        event: {
+            id: origUnit6.key,
+            messageId: 1,
+            participants: ['沈星'],
+            backfill: { book: bookName6, stamp: origUnit6.stamp, refs: origUnit6.refs, usable: true, archiveComplete: true }
+        },
+        facts: [{ id: origUnit6.key + '/0', content: '旧归档里的过时事实。', entities: ['沈星'] }],
+        epistemicGrants: [{ npcId: '沈星', factId: origUnit6.key + '/0', sourceType: 'ACTOR' }]
+    }, { skipEmbedding: true });
+
+    // #1 [P1]: loadWorldInfo returns null -> must abort and NOT delete valid backfill event
+    currentBook6 = null;
+    await assert.rejects(() => actions6.start('transam_gaps'), /无法读取当前聊天的总结书/, '#1 [P1]: gap sync must abort when worldbook read returns null');
+    assert.ok(g6.events.has(origUnit6.key), '#1 [P1]: valid backfill event must survive failed worldbook read');
+
+    // #6 [P2]: Editing archive entry keeps its key but changes its stamp -> realtime covers floors [0,1], so gap sync must still retire outdated receipt!
+    currentBook6 = {
+        entries: {
+            0: {
+                uid: 0,
+                comment: '事件｜新版归档（#0-#1）',
+                content: '【第0-1楼】编辑后的新版内容，改变了stamp但保持同一key。',
+                disable: false,
+                extra: { ta_big_summary_v1: { batch: 'b6', index: 0, source: [[0, st6a], [1, st6b]] } }
+            }
+        }
+    };
+    const editedUnit6 = backfill.planSources(ctx6, bookName6, currentBook6, true, { tailReserve: 0 })[0];
+    assert.equal(editedUnit6.key, origUnit6.key, 'edited entry preserves same key');
+    assert.notEqual(editedUnit6.stamp, origUnit6.stamp, 'edited entry changes stamp');
+    await actions6.start('transam_gaps');
+    assert.equal(g6.events.has(origUnit6.key), false, '#6 [P2]: outdated receipt with same key and stale stamp must be retired');
+    assert.equal(g6.facts.has(origUnit6.key + '/0'), false, '#6 [P2]: stale fact from outdated receipt must be removed from recall');
+}
+
+console.log('[PASS] verify_clean_handoff_and_judge: unified coverage ledger, gap-only sync, compact/standalone parity, TRANS-AM sub-API reuse, LLM recall judge & all 14 Codex review fixes passed');
