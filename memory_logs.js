@@ -1,5 +1,6 @@
 export const MEMORY_LOG_STORAGE_PREFIX = 'eg_memory_logs_v1:';
 export const MAX_LOGS_PER_CHAT = 120;
+export const MAX_REPLY_EXCERPT_CHARS = 6000;
 
 const VALID_VERDICTS = new Set(['', 'good', 'ok', 'bad']);
 const VALID_ITEM_MARKS = new Set(['hit', 'noise', 'leak']);
@@ -8,6 +9,15 @@ function clipText(text, maxLen) {
     const str = String(text ?? '');
     if (str.length <= maxLen) return str;
     return str.slice(0, Math.max(0, maxLen - 1)) + '…';
+}
+
+function clipHeadTail(text, maxLen) {
+    const str = String(text ?? '').trim();
+    if (str.length <= maxLen) return str;
+    const headLen = Math.floor(maxLen * 0.62);
+    const tailLen = Math.max(0, maxLen - headLen - 32);
+    const omitted = Math.max(1, str.length - headLen - tailLen);
+    return `${str.slice(0, headLen).trimEnd()}\n…[中段省略 ${omitted} 字]…\n${str.slice(str.length - tailLen).trimStart()}`;
 }
 
 function defaultStorage() {
@@ -444,7 +454,7 @@ export function createMemoryLogStore({
                     runnerUpCandidates: Array.isArray(item.runnerUpCandidates)
                         ? item.runnerUpCandidates.map(normalizeRunnerUpCandidate).filter(Boolean).slice(0, 12)
                         : [],
-                    replyExcerpt: clipText(item.replyExcerpt || '', 500),
+                    replyExcerpt: clipHeadTail(item.replyExcerpt || '', MAX_REPLY_EXCERPT_CHARS),
                     aiEval: normalizeAiEval(item.aiEval, item.ts || now())
                 });
             } else {
@@ -620,7 +630,7 @@ export function createMemoryLogStore({
                 emittedCount,
                 promptChars: Number.isFinite(Number(payload.promptChars)) ? Number(payload.promptChars) : 0,
                 promptPreview: clipText(payload.promptPreview || '', 2400),
-                replyExcerpt: clipText(payload.replyExcerpt || '', 500),
+                replyExcerpt: clipHeadTail(payload.replyExcerpt || '', MAX_REPLY_EXCERPT_CHARS),
                 title,
                 summary,
                 items,
@@ -636,7 +646,7 @@ export function createMemoryLogStore({
             const list = loadChat(cid);
             const target = list.find(e => e.id === logId && e.kind === 'recall');
             if (!target) return null;
-            const clipped = clipText(replyExcerpt || '', 500);
+            const clipped = clipHeadTail(replyExcerpt || '', MAX_REPLY_EXCERPT_CHARS);
             if (!clipped) return target;
             target.replyExcerpt = clipped;
             persistChat(cid, list);

@@ -39,13 +39,14 @@ export const DEFAULT_BACKFILL_STORY_FILTER = Object.freeze({
 });
 
 export const DEFAULT_ASSISTANT_NOISE_TAGS = Object.freeze([
-    'ta_graph_delta', 'graph_op', 'thinking', 'think', 'thought', 'ta_resolve',
-    'ta_plan', 'ta_status', 'ta_hub', 'ta_record', 'ta_user_record', 'ta_choices', 'ta_npc_inner', 'ta_noise_pad', 'ta_source',
-    'tw_plan', 'tw_status', 'tw_hub', 'tw_record', 'tw_user_record', 'tw_choices', 'tw_npc_inner', 'tw_noise_pad', 'tw_source',
+    'ta_graph_delta', 'graph_op', 'thinking', 'think', 'thought', 'cot',
+    'Chain_of_Thought', 'Storyboard_Blueprint', 'scene_card', 'scene_note', 'ta_resolve',
+    'ta_plan', 'ta_status', 'ta_hub', 'ta_record', 'ta_user_record', 'ta_choices', 'ta_npc_inner', 'ta_inner', 'ta_noise_pad', 'ta_source',
+    'tw_plan', 'tw_status', 'tw_hub', 'tw_record', 'tw_user_record', 'tw_choices', 'tw_npc_inner', 'tw_inner', 'tw_noise_pad', 'tw_source',
     'UpdateVariable', 'JSONPatch', 'VariableUpdate', 'style', 'script',
 ]);
 
-const DEFAULT_ASSISTANT_STRIP_RE = /<(ta_graph_delta|graph_op|thinking|think|thought|ta_resolve|(?:ta|tw)_(?:plan|status|hub|record|user_record|choices|npc_inner|noise_pad|source)|UpdateVariable|JSONPatch|VariableUpdate|style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+const DEFAULT_ASSISTANT_STRIP_RE = /<(ta_graph_delta|graph_op|thinking|think|thought|cot|Chain_of_Thought|Storyboard_Blueprint|scene_card|scene_note|ta_resolve|(?:ta|tw)_(?:plan|status|hub|record|user_record|choices|npc_inner|inner|noise_pad|source)|UpdateVariable|JSONPatch|VariableUpdate|style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
 
 const VALID_TAG_NAME_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_:.-]*$/u;
 const ALLOWED_REGEX_FLAGS_RE = /^[gimsu]*$/;
@@ -73,6 +74,41 @@ export function normalizeBackfillStoryFilter(raw = null) {
     };
 }
 
+function extractSmartTagName(rawToken) {
+    const token = String(rawToken || '').trim();
+    if (!token) return '';
+
+    // 兼容用户直接粘贴完整标签对或单个标签：<story></story>、<story>...</story>、<story>、[story][/story]、【正文】【/正文】
+    const anglePair = token.match(/^<\s*([^<>\/\s]+)(?:\s+[^<>]*)?\s*>[^<>]*<\s*\/\s*([^<>\/\s]+)\s*>$/);
+    if (anglePair && anglePair[1].toLowerCase() === anglePair[2].toLowerCase()) {
+        return anglePair[1].trim();
+    }
+    const angleSingle = token.match(/^<\s*\/?\s*([^<>]+?)\s*\/?>$/);
+    if (angleSingle) {
+        return angleSingle[1].trim();
+    }
+
+    const squarePair = token.match(/^\[\s*([^\[\]\/\s]+)\s*\][^\[\]]*\[\s*\/\s*([^\[\]\/\s]+)\s*\]$/);
+    if (squarePair && squarePair[1].toLowerCase() === squarePair[2].toLowerCase()) {
+        return squarePair[1].trim();
+    }
+    const squareSingle = token.match(/^\[\s*\/?\s*([^\[\]]+?)\s*\/?\]$/);
+    if (squareSingle) {
+        return squareSingle[1].trim();
+    }
+
+    const cnPair = token.match(/^【\s*([^【】\/\s]+)\s*】[^【】]*【\s*\/\s*([^【】\/\s]+)\s*】$/);
+    if (cnPair && cnPair[1].toLowerCase() === cnPair[2].toLowerCase()) {
+        return cnPair[1].trim();
+    }
+    const cnSingle = token.match(/^【\s*\/?\s*([^【】]+?)\s*\/?】$/);
+    if (cnSingle) {
+        return cnSingle[1].trim();
+    }
+
+    return token;
+}
+
 function parseTagRuleList(rawText, fieldLabel, errors) {
     const text = String(rawText || '').trim();
     if (!text) return [];
@@ -80,14 +116,9 @@ function parseTagRuleList(rawText, fieldLabel, errors) {
     const result = [];
     const seen = new Set();
     for (const rawToken of tokens) {
-        let name = rawToken;
-        if (name.startsWith('<') && name.endsWith('>')) {
-            name = name.slice(1, -1).trim();
-            if (name.startsWith('/')) name = name.slice(1).trim();
-            if (name.endsWith('/')) name = name.slice(0, -1).trim();
-        }
+        const name = extractSmartTagName(rawToken);
         if (!name || !VALID_TAG_NAME_RE.test(name)) {
-            errors.push(`${fieldLabel}格式无效：「${rawToken}」，请仅填写标签名并用逗号或换行分隔（如 story, 正文）`);
+            errors.push(`${fieldLabel}格式无效：「${rawToken}」，请填写标签名并用逗号或换行分隔（如 story, 正文，会自动匹配对应标签对）`);
             continue;
         }
         const key = name.toLowerCase();
@@ -302,6 +333,46 @@ export function describeAssistantStoryBody(filterOrCompiled = null) {
     ].join('\n');
 }
 
+function findBracketPairMatches(text, alt, openChar, closeChar, existingMatches) {
+    const tokenRe = new RegExp(`${escapeRegExpLiteral(openChar)}\\s*(\\/)?(${alt})\\s*${escapeRegExpLiteral(closeChar)}`, 'gi');
+    const found = [];
+    let active = null;
+    let m;
+    while ((m = tokenRe.exec(text)) !== null) {
+        const isClosing = Boolean(m[1]);
+        const tag = m[2];
+        const tagLower = tag.toLowerCase();
+        const start = m.index;
+        const end = tokenRe.lastIndex;
+
+        if (!active) {
+            if (isClosing) continue;
+            active = { tag, tagLower, openStart: start, innerStart: end, depth: 1 };
+        } else if (tagLower === active.tagLower) {
+            if (isClosing) {
+                active.depth--;
+                if (active.depth === 0) {
+                    const overlaps = existingMatches.some(ex => !(end <= ex.start || active.openStart >= ex.end));
+                    if (!overlaps) {
+                        found.push({
+                            start: active.openStart,
+                            end,
+                            inner: text.slice(active.innerStart, start),
+                            closed: true,
+                            selfClosing: false,
+                            tag: active.tag,
+                        });
+                    }
+                    active = null;
+                }
+            } else {
+                active.depth++;
+            }
+        }
+    }
+    return found;
+}
+
 function findTagMatches(text, tagNames, { includeUnclosed = false } = {}) {
     if (!text || !Array.isArray(tagNames) || !tagNames.length) return [];
     const sortedNames = [...new Set(tagNames.map(t => String(t || '').trim()).filter(Boolean))]
@@ -356,6 +427,19 @@ function findTagMatches(text, tagNames, { includeUnclosed = false } = {}) {
             selfClosing: false,
             tag: active.tag,
         });
+    }
+
+    // 同时自动兼容 [tag]...[/tag] 与 【tag】...【/tag】 成对标签（仅在不与 <tag> 重叠时纳入）
+    if (text.includes('[')) {
+        const sq = findBracketPairMatches(text, alt, '[', ']', matches);
+        if (sq.length) matches.push(...sq);
+    }
+    if (text.includes('【')) {
+        const cn = findBracketPairMatches(text, alt, '【', '】', matches);
+        if (cn.length) matches.push(...cn);
+    }
+    if (matches.length > 1) {
+        matches.sort((a, b) => a.start - b.start || a.end - b.end);
     }
     return matches;
 }

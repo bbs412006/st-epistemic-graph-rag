@@ -216,6 +216,9 @@ let lastInterceptorSnapshot = null;
 let pendingRecallContext = null;
 let recallJudgeJob = null;
 let autoJudgeChain = Promise.resolve();
+const deferredAutoJudgeLogs = new Map();
+const settledRecallLogIds = new Set();
+let lastAutoJudgeNote = '';
 const silentExtractJobs = new Map();
 const deferredSilentJobs = new Map();
 let silentExtractChain = Promise.resolve();
@@ -616,6 +619,133 @@ function isRecallEntryAlreadyRated(entry) {
     return entry.aiEval?.status === 'done';
 }
 
+function rememberSettledRecallLog(logId) {
+    if (!logId) return;
+    settledRecallLogIds.add(logId);
+    if (settledRecallLogIds.size > 200) {
+        const first = settledRecallLogIds.values().next().value;
+        if (first) settledRecallLogIds.delete(first);
+    }
+}
+
+function resolveLiveReplyProseForLog(ctx, entry, settings = getSettings()) {
+    const fallback = String(entry?.replyExcerpt || '').trim();
+    if (!ctx || !Array.isArray(ctx.chat) || !Number.isInteger(entry?.floor)) {
+        return fallback;
+    }
+    const msg = ctx.chat[entry.floor];
+    if (!msg || msg.is_user) return fallback;
+    const raw = msg.extra?.transam_history_window?.original || msg.mes || '';
+    if (!String(raw).trim()) return fallback;
+    const extracted = extractQueryFloorText({ is_user: false, mes: raw }, currentStoryFilter(settings));
+    const prose = String(extracted?.text || '').trim();
+    return prose || fallback;
+}
+
+function resolvePendingRecallTarget(ctx, captured, rawCandidateIdx = null, { requireChangedStamp = false } = {}) {
+    if (!captured || !ctx || captured.chatId !== ctx.chatId || !Array.isArray(ctx.chat) || ctx.chat.length === 0) {
+        return null;
+    }
+    if (captured.createdAt && (Date.now() - captured.createdAt) > 15 * 60 * 1000) {
+        return null;
+    }
+    const isValidAssistantFloor = (idx) => {
+        if (!Number.isInteger(idx) || idx < 0 || idx >= ctx.chat.length) return false;
+        const msg = ctx.chat[idx];
+        if (!msg || msg.is_user || msg.is_system) return false;
+        const raw = msg.extra?.transam_history_window?.original || msg.mes || '';
+        if (!String(raw).trim()) return false;
+        if (requireChangedStamp && captured.beforeFloorStamp && idx === captured.expectedFloor) {
+            if (floorStamp(msg) === captured.beforeFloorStamp) return false;
+        }
+        return true;
+    };
+
+    const hasExplicitCandidate = rawCandidateIdx !== null && rawCandidateIdx !== undefined && rawCandidateIdx !== '';
+    if (hasExplicitCandidate) {
+        const candIdx = Number(rawCandidateIdx);
+        if (!Number.isInteger(candIdx)) return null;
+        if (candIdx === captured.expectedFloor && isValidAssistantFloor(candIdx)) return candIdx;
+        if (Math.abs(candIdx - captured.expectedFloor) <= 1 && isValidAssistantFloor(candIdx)) {
+            const minAllowed = Number.isInteger(captured.baseChatLen) ? Math.max(0, captured.baseChatLen - 1) : 0;
+            if (candIdx >= minAllowed) return candIdx;
+        }
+        return null;
+    }
+
+    if (isValidAssistantFloor(captured.expectedFloor)) return captured.expectedFloor;
+    const lastAssistantIdx = ctx.chat.findLastIndex(m => m && !m.is_user && !m.is_system);
+    if (lastAssistantIdx >= 0 && Math.abs(lastAssistantIdx - captured.expectedFloor) <= 1 && isValidAssistantFloor(lastAssistantIdx)) {
+        const minAllowed = Number.isInteger(captured.baseChatLen) ? Math.max(0, captured.baseChatLen - 1) : 0;
+        if (lastAssistantIdx >= minAllowed) return lastAssistantIdx;
+    }
+    return null;
+}
+
+function queueDeferredAutoJudge(chatId, logId, reason = '任务占线') {
+    if (!chatId || !logId) return;
+    const key = `${chatId}:${logId}`;
+    deferredAutoJudgeLogs.set(key, { chatId, logId });
+    if (deferredAutoJudgeLogs.size > 12) {
+        const oldest = deferredAutoJudgeLogs.keys().next().value;
+        if (oldest) deferredAutoJudgeLogs.delete(oldest);
+    }
+    lastAutoJudgeNote = `${reason}，已排队等待空闲后自动 AI 评分（队列 ${deferredAutoJudgeLogs.size} 条）…`;
+    refreshMemoryPanel();
+}
+
+function drainDeferredAutoJudge() {
+    if (!deferredAutoJudgeLogs.size) return;
+    const s = getSettings();
+    if (!s.enabled || !s.autoJudgeRecall || (s.summaryApi?.mode || 'tavern') === 'tavern') {
+        deferredAutoJudgeLogs.clear();
+        return;
+    }
+    const ctx = getContext();
+    const cid = currentChatId();
+    if (!cid || backfillJob || recallJudgeJob || detectTransAmPresence(ctx, globalThis).busy) return;
+    for (const [key, item] of [...deferredAutoJudgeLogs.entries()]) {
+        if (item.chatId !== cid) {
+            deferredAutoJudgeLogs.delete(key);
+            continue;
+        }
+        deferredAutoJudgeLogs.delete(key);
+        enqueueAutoRecallJudge(item.chatId, item.logId);
+        return;
+    }
+}
+
+function settlePendingRecallFallback(sourceEvent, rawCandidateIdx = null) {
+    const captured = pendingRecallContext;
+    if (!captured || captured.replySettled) return false;
+    const s = getSettings();
+    if (!s.enabled) return false;
+    const ctx = getContext();
+    const chatId = ctx?.chatId;
+    if (!chatId || captured.chatId !== chatId) return false;
+    const matchedFloor = resolvePendingRecallTarget(ctx, captured, rawCandidateIdx, { requireChangedStamp: true });
+    if (matchedFloor === null) return false;
+
+    const msg = ctx.chat[matchedFloor];
+    const messageText = msg?.extra?.transam_history_window?.original || msg?.mes || '';
+    const extracted = extractQueryFloorText({ is_user: false, mes: messageText }, currentStoryFilter(s));
+    const prose = extracted?.text || '';
+    captured.replySettled = true;
+    if (captured.recallLogId && prose) {
+        memoryLogStore?.attachReply(chatId, captured.recallLogId, prose);
+    }
+    if (captured.recallLogId && !settledRecallLogIds.has(captured.recallLogId)) {
+        rememberSettledRecallLog(captured.recallLogId);
+        if (s.autoJudgeRecall === true) {
+            log(`回复落定兜底触发（${sourceEvent}，#${matchedFloor}楼）→ 自动 AI 评分`);
+            enqueueAutoRecallJudge(chatId, captured.recallLogId);
+        } else {
+            refreshMemoryPanel();
+        }
+    }
+    return true;
+}
+
 async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = false, ownedJob = null } = {}) {
     if (!memoryLogStore || typeof buildRecallJudgePrompt !== 'function' || typeof parseRecallJudgeResponse !== 'function') {
         throw Error('当前环境未加载召回裁判模块');
@@ -627,10 +757,21 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
     const ctx = getContext();
     const otherJudgeRunning = Boolean(recallJudgeJob && (!ownedJob || recallJudgeJob !== ownedJob));
     if (isAuto && (backfillJob || otherJudgeRunning || detectTransAmPresence(ctx, globalThis).busy || currentChatId() !== cid)) {
+        if (currentChatId() === cid) {
+            const busyReason = detectTransAmPresence(ctx, globalThis).busy ? '三红总结忙碌中' : '其他任务运行中';
+            queueDeferredAutoJudge(cid, logId, busyReason);
+        }
         return null;
     }
-    const cfg = { ...(getSettings().summaryApi || { mode: 'tavern' }) };
+    const liveSettings = getSettings();
+    const cfg = { ...(liveSettings.summaryApi || { mode: 'tavern' }) };
     const modelLbl = judgeModelLabel(cfg);
+    const liveReplyText = currentChatId() === cid
+        ? resolveLiveReplyProseForLog(ctx, entry, liveSettings)
+        : String(entry.replyExcerpt || '').trim();
+    if (liveReplyText && (!entry.replyExcerpt || liveReplyText.length > entry.replyExcerpt.length)) {
+        memoryLogStore.attachReply(cid, logId, liveReplyText);
+    }
     memoryLogStore.saveAiEval(cid, logId, { status: 'pending', model: modelLbl });
     refreshMemoryPanel();
     try {
@@ -638,7 +779,7 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
             mode: cfg.mode,
             customSystemPrefix: cfg.customSystemPrefix
         });
-        const prompt = buildRecallJudgePrompt(entry);
+        const prompt = buildRecallJudgePrompt(entry, { replyText: liveReplyText });
         const raw = await generateSummary(cfg, {
             systemPrompt: sys,
             prompt,
@@ -656,6 +797,7 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
                 log('自动应用 AI 裁判闭环反哺失败:', fbErr?.message || fbErr);
             }
         }
+        lastAutoJudgeNote = '';
         refreshMemoryPanel();
         return saved;
     } catch (err) {
@@ -669,6 +811,9 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
             error: err?.message || String(err),
             model: modelLbl
         });
+        if (isAuto) {
+            lastAutoJudgeNote = `自动 AI 评分失败：${err?.message || String(err)}`;
+        }
         refreshMemoryPanel();
         if (!isAuto) throw err;
         log('后台自动召回评分失败:', err?.message || err);
@@ -680,9 +825,27 @@ function enqueueAutoRecallJudge(chatId, logId) {
     if (!chatId || !logId) return;
     autoJudgeChain = autoJudgeChain.then(async () => {
         const s = getSettings();
-        if (!s.enabled || !s.autoJudgeRecall || (s.summaryApi?.mode || 'tavern') === 'tavern') return;
+        if (!s.enabled || !s.autoJudgeRecall) {
+            lastAutoJudgeNote = '';
+            return;
+        }
+        if ((s.summaryApi?.mode || 'tavern') === 'tavern') {
+            lastAutoJudgeNote = '自动评分未执行：当前裁判模型为酒馆主模型（仅支持手动点击，请在设置中配置独立副 API）';
+            refreshMemoryPanel();
+            return;
+        }
         const ctx = getContext();
-        if (currentChatId() !== chatId || backfillJob || recallJudgeJob || detectTransAmPresence(ctx, globalThis).busy) return;
+        if (currentChatId() !== chatId) return;
+        const existing = memoryLogStore?.getEntry?.(chatId, logId);
+        if (!existing || existing.kind !== 'recall' || isRecallEntryAlreadyRated(existing)) return;
+        const taBusy = detectTransAmPresence(ctx, globalThis).busy;
+        if (backfillJob || recallJudgeJob || taBusy) {
+            const reason = taBusy ? '三红总结忙碌中' : (backfillJob ? '记忆回填运行中' : '已有评分任务运行中');
+            queueDeferredAutoJudge(chatId, logId, reason);
+            return;
+        }
+        deferredAutoJudgeLogs.delete(`${chatId}:${logId}`);
+        lastAutoJudgeNote = '';
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
         const job = recallJudgeJob = { chatId, stop: false, controller, total: 1, done: 0, currentLogId: logId, progress: '正在后台 AI 评分…', isAuto: true };
         refreshMemoryPanel();
@@ -691,8 +854,13 @@ function enqueueAutoRecallJudge(chatId, logId) {
         } finally {
             if (recallJudgeJob === job) recallJudgeJob = null;
             refreshMemoryPanel();
+            drainDeferredAutoJudge();
         }
-    }).catch(() => {});
+    }).catch((err) => {
+        log('自动召回评分队列异常:', err?.message || err);
+        lastAutoJudgeNote = `自动 AI 评分队列异常：${err?.message || String(err)}`;
+        refreshMemoryPanel();
+    });
 }
 
 async function runRecallJudgeBatch({ limit = 10 } = {}) {
@@ -740,6 +908,7 @@ async function runRecallJudgeBatch({ limit = 10 } = {}) {
     } finally {
         if (recallJudgeJob === job) recallJudgeJob = null;
         refreshMemoryPanel();
+        drainDeferredAutoJudge();
     }
 }
 let memoryProgress = '可开始或继续当前聊天的回填';
@@ -1623,10 +1792,16 @@ function transamWindowCoordinated(ctx, settings = getSettings()) {
 
 globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort, type) {
     clearGenerationPrompts();
+    const s = getSettings();
+    if (!s.enabled) {
+        pendingRecallContext = null;
+        generationEpoch++;
+        return;
+    }
+    // 非助手生成请求（如 quiet / impersonate / 外部 MVU 更新）仅清空注入槽，绝不覆盖等待落定的 pendingRecallContext 或打断正在进行的生成轮次
+    if (!ASSISTANT_GENERATION_TYPES.has(type) || !Array.isArray(chat) || chat.length === 0) return;
     pendingRecallContext = null;
     const myEpoch = ++generationEpoch;
-    const s = getSettings();
-    if (!s.enabled || !ASSISTANT_GENERATION_TYPES.has(type) || !Array.isArray(chat) || chat.length === 0) return;
 
     await waitForWriteQueue(2500);
     if (myEpoch !== generationEpoch) return;
@@ -1662,10 +1837,13 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const totalMessages = chat.length;
     const lastRealIdx = rawChat.findLastIndex(m => !m?.is_system);
     const tailIsAssistant = lastRealIdx >= 0 && !rawChat[lastRealIdx]?.is_user;
-    const targetFloor = ((type === 'swipe' || type === 'regenerate') && tailIsAssistant)
+    const tailRawMsg = rawChat.length ? rawChat[rawChat.length - 1] : null;
+    const tailIsEmptyAssistantPlaceholder = Boolean(tailRawMsg && !tailRawMsg.is_user && !tailRawMsg.is_system && !String(tailRawMsg.mes || '').trim());
+    const targetFloor = ((type === 'swipe' || type === 'regenerate' || type === 'continue') && tailIsAssistant)
         ? lastRealIdx
-        : (rawChat.length || totalMessages);
+        : (tailIsEmptyAssistantPlaceholder ? (rawChat.length - 1) : (rawChat.length || totalMessages));
     const retrievalMsgId = type === 'continue' ? targetFloor : Math.max(0, targetFloor - 1);
+    const beforeFloorStamp = rawChat[targetFloor] ? floorStamp(rawChat[targetFloor]) : '';
 
     const queryText = buildCleanQuery(chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter(s));
     const topK = Number(s.topK) || 8;
@@ -2021,6 +2199,11 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             chatId: startChatId,
             epoch: myEpoch,
             expectedFloor: targetFloor,
+            baseChatLen: rawChat.length,
+            beforeFloorStamp,
+            triggerType: type,
+            createdAt: Date.now(),
+            replySettled: false,
             isSceneMode,
             speakerNpc: isSceneMode ? '' : resolvedNpc,
             injectedFactsByNpc,
@@ -2547,6 +2730,7 @@ async function startBackfill(mode = 'gap') {
         refreshMemoryPanel();
         syncHaroFab();
         drainDeferredSilentJobs();
+        drainDeferredAutoJudge();
     }
 }
 
@@ -2637,6 +2821,7 @@ async function startNpcRepair(npcId, mode='smart') {
         syncHaroBridgeState();
         refreshMemoryPanel();syncHaroFab();
         drainDeferredSilentJobs();
+        drainDeferredAutoJudge();
     }
 }
 
@@ -2705,6 +2890,7 @@ async function reindexVectors() {
         refreshMemoryPanel();
         syncHaroFab();
         drainDeferredSilentJobs();
+        drainDeferredAutoJudge();
     }
 }
 
@@ -3207,14 +3393,22 @@ const wandActions = {
             summaryKey: s.summaryApi?.mode || 'tavern',
             vectorKey: s.vectorApi?.mode || 'disabled',
             transamSubApi: typeof readTransAmSummaryApiConfig === 'function' ? readTransAmSummaryApiConfig(globalThis) : null,
-            recallJudge: {
-                running: Boolean(recallJudgeJob),
-                progress: recallJudgeJob?.progress || '',
-                modelLabel: judgeModelLabel(s.summaryApi || { mode: 'tavern' }),
-                isTavernMain: (s.summaryApi?.mode || 'tavern') === 'tavern',
-                autoEnabled: Boolean(s.autoJudgeRecall),
-                autoFeedbackEnabled: s.autoApplyJudgeFeedback !== false
-            },
+            recallJudge: (() => {
+                const isTavernMain = (s.summaryApi?.mode || 'tavern') === 'tavern';
+                const autoJudgeNote = isTavernMain
+                    ? (s.autoJudgeRecall ? '当前裁判模型为酒馆主模型，无法后台自动评分（请配置独立回填总结接口，或手动点击评分）' : '')
+                    : (lastAutoJudgeNote.includes('酒馆主模型') ? '' : lastAutoJudgeNote);
+                return {
+                    running: Boolean(recallJudgeJob),
+                    progress: recallJudgeJob?.progress || '',
+                    note: autoJudgeNote,
+                    deferredCount: deferredAutoJudgeLogs.size,
+                    modelLabel: judgeModelLabel(s.summaryApi || { mode: 'tavern' }),
+                    isTavernMain,
+                    autoEnabled: Boolean(s.autoJudgeRecall),
+                    autoFeedbackEnabled: s.autoApplyJudgeFeedback !== false
+                };
+            })(),
             inspector: hasChat ? Object.assign(buildInspectorState(), { skipSummary }) : {
                 chatId: '', activeSpeaker: '', npcs: [], factCount: 0, eventCount: 0, legacyVectorCount: 0,
                 coveredFloorCount: 0, pluginHiddenCount: 0, totalHiddenCount: 0,
@@ -3238,6 +3432,10 @@ const wandActions = {
         const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiLayout', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
         if (patch.enabled === false) {
             pendingRecallContext = null;
+        }
+        if (patch.autoJudgeRecall === false) {
+            deferredAutoJudgeLogs.clear();
+            lastAutoJudgeNote = '';
         }
         for (const key of allowed) {
             if (patch[key] !== undefined) {
@@ -4402,6 +4600,9 @@ const wandActions = {
         const cid = currentChatId();
         if (!cid || !memoryLogStore) return false;
         const ok = memoryLogStore.clearChat(cid);
+        deferredAutoJudgeLogs.clear();
+        settledRecallLogIds.clear();
+        lastAutoJudgeNote = '';
         refreshMemoryPanel();
         return ok;
     },
@@ -4424,6 +4625,7 @@ const wandActions = {
         } finally {
             if (recallJudgeJob === job) recallJudgeJob = null;
             refreshMemoryPanel();
+            drainDeferredAutoJudge();
         }
     },
     judgePendingRecalls(opts = {}) {
@@ -5104,6 +5306,7 @@ jQuery(async () => {
                 refreshMemoryPanel();
                 if (!detectTransAmPresence(getContext(), globalThis).busy) {
                     drainDeferredSilentJobs();
+                    drainDeferredAutoJudge();
                 }
             }
         }, globalThis);
@@ -5127,6 +5330,9 @@ jQuery(async () => {
                 }
                 abortSilentJobsForChat();
                 appliedRecallFeedbackState.clear();
+                deferredAutoJudgeLogs.clear();
+                settledRecallLogIds.clear();
+                lastAutoJudgeNote = '';
                 activeGraphChatId = '';
                 activeGraphRevision = 0;
                 activeGraphUpdatedAt = 0;
@@ -5151,6 +5357,12 @@ jQuery(async () => {
         if (event_types.GENERATION_ENDED) {
             eventSource.on(event_types.GENERATION_ENDED, () => {
                 clearGenerationPrompts();
+                settlePendingRecallFallback('generation_ended', null);
+            });
+        }
+        if (event_types.CHARACTER_MESSAGE_RENDERED) {
+            eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (messageIndex) => {
+                settlePendingRecallFallback('character_message_rendered', messageIndex);
             });
         }
         if (event_types.GENERATION_STOPPED) {
@@ -5161,14 +5373,17 @@ jQuery(async () => {
         }
 
         if (event_types.MESSAGE_RECEIVED) {
-            eventSource.on(event_types.MESSAGE_RECEIVED, async (messageIndex) => {
+            eventSource.on(event_types.MESSAGE_RECEIVED, async (rawMessageIndex) => {
                 // 回复收尾即刻清空本轮注入的记忆/约束提示，避免 v1.4.1.2 外部 MVU 二次请求等外部插件带入残留上下文
                 clearGenerationPrompts();
-                const capturedRecall = pendingRecallContext;
-                pendingRecallContext = null;
+                const messageIndex = Number(rawMessageIndex);
                 const initCtx = getContext();
                 const chatId = initCtx?.chatId;
-                if (!chatId) return;
+                if (!chatId || !Number.isInteger(messageIndex) || messageIndex < 0) return;
+                // 仅当本次收到的助手楼层确实命中当前等待中的召回快照时才消费，避免空占位/系统/无关楼层误清快照
+                const matchedRecallFloor = resolvePendingRecallTarget(initCtx, pendingRecallContext, messageIndex);
+                const capturedRecall = matchedRecallFloor !== null ? pendingRecallContext : null;
+                if (capturedRecall) pendingRecallContext = null;
                 if (activeGraphChatId !== chatId) {
                     const synced = await ensureChatGraphSynced(chatId);
                     if (!synced) return;
@@ -5200,15 +5415,17 @@ jQuery(async () => {
                     // Codex #8/#9/#10/#11 修复：仅在哈罗开启、匹配生成回合预期楼层、使用正文提取规则（排除 <ta_choices>/侧栏），且发言人明确时记录 recallLog
                     if (liveSettings.enabled &&
                         capturedRecall &&
-                        capturedRecall.chatId === chatId &&
-                        capturedRecall.expectedFloor === messageIndex) {
+                        capturedRecall.chatId === chatId) {
                         const extracted = extractQueryFloorText({ is_user: false, mes: messageText }, currentStoryFilter(liveSettings));
                         const prose = extracted?.text || '';
                         if (capturedRecall.recallLogId && prose) {
                             memoryLogStore?.attachReply(chatId, capturedRecall.recallLogId, prose);
                         }
-                        if (capturedRecall.recallLogId && liveSettings.autoJudgeRecall === true && (liveSettings.summaryApi?.mode || 'tavern') !== 'tavern') {
-                            pendingAutoJudgeLogId = capturedRecall.recallLogId;
+                        if (capturedRecall.recallLogId && !settledRecallLogIds.has(capturedRecall.recallLogId)) {
+                            rememberSettledRecallLog(capturedRecall.recallLogId);
+                            if (liveSettings.autoJudgeRecall === true) {
+                                pendingAutoJudgeLogId = capturedRecall.recallLogId;
+                            }
                         }
                         if (prose && capturedRecall.injectedFactsByNpc?.size && typeof graph.detectMentionedFactIds === 'function' && typeof graph.recordRecallUsage === 'function') {
                             let targetNpc = '';

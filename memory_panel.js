@@ -529,12 +529,12 @@ function backfillTabHtml(state = {}) {
         <div class="egm-fold-body">
           <div class="egm-settings-grid">
             <label class="egm-field">
-              <span>正文包含标签 (includeTags)</span>
-              <input class="text_pole" type="text" data-config-field="includeTags" value="${escapeHtml(s.includeTags || '')}" placeholder="如：story, 正文（逗号分隔）">
+              <span>正文提取标签 (includeTags)</span>
+              <input class="text_pole" type="text" data-config-field="includeTags" value="${escapeHtml(s.includeTags || '')}" placeholder="如：story, 正文（填标签名自动匹配标签对）">
             </label>
             <label class="egm-field">
               <span>排除标签 (excludeTags)</span>
-              <input class="text_pole" type="text" data-config-field="excludeTags" value="${escapeHtml(s.excludeTags || '')}" placeholder="如：ta_plan, ta_status（逗号分隔）">
+              <input class="text_pole" type="text" data-config-field="excludeTags" value="${escapeHtml(s.excludeTags || '')}" placeholder="如：ta_plan, ta_status（填标签名自动匹配标签对）">
             </label>
           </div>
           <div class="egm-settings-grid" style="margin-top:8px;">
@@ -771,6 +771,20 @@ function settingsTabHtml(state = {}) {
           当前正常对话的全文保留窗口由三红控制（最近 ${escapeHtml(String(state.inspector?.transam?.historyFloors ?? 5))} 楼），上方数字仅在执行「老存档回填」时用于跳过末尾楼层。
         </div>
 
+        <div class="egm-settings-grid" style="margin-top:8px;">
+          <label class="egm-field">
+            <span>正文提取标签（填标签名自动匹配标签对 · 省 Token）</span>
+            <input class="text_pole" type="text" data-config-field="includeTags" value="${escapeHtml(s.includeTags || '')}" placeholder="如：story 或 正文（逗号分隔；也兼容 &lt;story&gt;&lt;/story&gt; / 【正文】）">
+          </label>
+          <label class="egm-field">
+            <span>额外排除标签（可选）</span>
+            <input class="text_pole" type="text" data-config-field="excludeTags" value="${escapeHtml(s.excludeTags || '')}" placeholder="如：status, ooc（已默认过滤思维链/场景卡/状态栏/选项栏）">
+          </label>
+        </div>
+        <div class="egm-hint-text" style="font-size:12px;opacity:.78;margin-top:4px;">
+          只需填标签名（如 <code>story</code>），自动匹配 <code>&lt;story&gt;...&lt;/story&gt;</code>、<code>[story]...[/story]</code>、<code>【story】...【/story】</code>，同步作用于实时建图、回填、查询与 AI 评分；留空则仅按内置去噪规则滤除杂项。
+        </div>
+
         <div class="egm-settings-card egm-ta-card">
           <div class="egm-ta-head">
             <h4 style="margin:0;">三红 TRANS-AM 联动仪表盘</h4>
@@ -955,7 +969,7 @@ function logsTabHtml(state = {}) {
             评分后自动闭环反哺（学词+降噪）
           </label>
           <span class="egm-ta-pill is-info" data-state="judgeModelBadge">裁判模型：${escapeHtml(judge.modelLabel || '复用回填总结接口')}${judge.isTavernMain ? '（主模型仅支持手动点击）' : ''}</span>
-          <span class="egm-hint-text" data-state="judgeProgress" ${judge.progress ? '' : 'hidden'}>${escapeHtml(judge.progress || '')}</span>
+          <span class="egm-hint-text" data-state="judgeProgress" ${(judge.progress || judge.note) ? '' : 'hidden'}>${escapeHtml(judge.progress || judge.note || '')}</span>
         </div>
         <div class="egm-ta-pills egm-logs-summary" data-state="logsSummary"></div>
         <div class="egm-filter-bar egm-logs-controls">
@@ -1480,7 +1494,7 @@ async function saveNpcMetaFromPanel() {
     }
 }
 
-async function saveSettingsFromPanel() {
+async function saveSettingsFromPanel(sourceEl = null) {
     const panel = root();
     if (!panel || !actions?.saveConfig) return;
     const speakerMode = panel.querySelector('[data-config-field="speakerMode"]')?.value || 'follow';
@@ -1530,11 +1544,15 @@ async function saveSettingsFromPanel() {
         ...(realtimeBuildModeEl ? { realtimeBuildMode: realtimeBuildModeEl.value || 'hybrid' } : {}),
         ...(autoSeedProfileEl ? { autoSeedProfileFromLore: Boolean(autoSeedProfileEl.checked) } : {})
     };
-    const includeTagsEl = panel.querySelector('[data-config-field="includeTags"]');
+    const includeTagsEl = (sourceEl && typeof sourceEl.matches === 'function' && sourceEl.matches('[data-config-field="includeTags"]'))
+        ? sourceEl
+        : panel.querySelector('[data-config-field="includeTags"]');
     if (includeTagsEl) patch.includeTags = String(includeTagsEl.value || '');
     const includeRegexEl = panel.querySelector('[data-config-field="includeRegex"]');
     if (includeRegexEl) patch.includeRegex = String(includeRegexEl.value || '');
-    const excludeTagsEl = panel.querySelector('[data-config-field="excludeTags"]');
+    const excludeTagsEl = (sourceEl && typeof sourceEl.matches === 'function' && sourceEl.matches('[data-config-field="excludeTags"]'))
+        ? sourceEl
+        : panel.querySelector('[data-config-field="excludeTags"]');
     if (excludeTagsEl) patch.excludeTags = String(excludeTagsEl.value || '');
     const excludeRegexEl = panel.querySelector('[data-config-field="excludeRegex"]');
     if (excludeRegexEl) patch.excludeRegex = String(excludeRegexEl.value || '');
@@ -2612,9 +2630,9 @@ async function handleClick(event) {
             const floorInput = panelNode?.querySelector('[data-preview-field="floor"]');
             const floorNum = Number(floorInput?.value) || 0;
             const currentFilter = {
-                includeTags: panelNode?.querySelector('[data-config-field="includeTags"]')?.value || '',
+                includeTags: (panelNode?.querySelector('[data-tabpanel="backfill"] [data-config-field="includeTags"]') || panelNode?.querySelector('[data-config-field="includeTags"]'))?.value || '',
                 includeRegex: panelNode?.querySelector('[data-config-field="includeRegex"]')?.value || '',
-                excludeTags: panelNode?.querySelector('[data-config-field="excludeTags"]')?.value || '',
+                excludeTags: (panelNode?.querySelector('[data-tabpanel="backfill"] [data-config-field="excludeTags"]') || panelNode?.querySelector('[data-config-field="excludeTags"]'))?.value || '',
                 excludeRegex: panelNode?.querySelector('[data-config-field="excludeRegex"]')?.value || '',
             };
             if (actions?.previewFloor) {
@@ -2746,7 +2764,7 @@ function bindPanel() {
                 if (activeSpeakerField) activeSpeakerField.hidden = target.value !== 'manual';
             }
             try {
-                await saveSettingsFromPanel();
+                await saveSettingsFromPanel(target);
                 refreshMemoryPanel();
             } catch (err) {
                 setNotice(err?.message || String(err), 'error', 0);
@@ -2756,6 +2774,13 @@ function bindPanel() {
         if (target.matches('[data-wb="matrixOnlySecret"]')) {
             matrixOnlySecret = Boolean(target.checked);
             renderMatrixTab();
+            return;
+        }
+        if (target.matches('[data-config-field="includeTags"], [data-config-field="excludeTags"]')) {
+            const fieldName = target.dataset.configField;
+            panel.querySelectorAll(`[data-config-field="${fieldName}"]`).forEach(el => {
+                if (el !== target) el.value = target.value;
+            });
             return;
         }
         if(target.matches('[data-field="savedProvider"], [data-field="providerName"], [data-field="vaultPassphrase"]')) return;
@@ -2813,6 +2838,13 @@ function bindPanel() {
         if (target.matches('[data-wb="matrixOnlySecret"]')) {
             matrixOnlySecret = Boolean(target.checked);
             renderMatrixTab();
+            return;
+        }
+        if (target.matches('[data-config-field="includeTags"], [data-config-field="excludeTags"]')) {
+            const fieldName = target.dataset.configField;
+            panel.querySelectorAll(`[data-config-field="${fieldName}"]`).forEach(el => {
+                if (el !== target) el.value = target.value;
+            });
             return;
         }
         if(target.matches('[data-field="savedProvider"], [data-field="providerName"], [data-field="vaultPassphrase"]')) return;
@@ -3373,8 +3405,9 @@ function renderLogsTab() {
         judgeModelBadge.textContent = `裁判模型：${judgeState.modelLabel || '复用回填总结接口'}${judgeState.isTavernMain ? '（主模型仅支持手动点击）' : ''}`;
     }
     if (judgeProgressNode) {
-        judgeProgressNode.hidden = !judgeState.progress;
-        judgeProgressNode.textContent = judgeState.progress || '';
+        const judgeProgressText = judgeState.progress || judgeState.note || '';
+        judgeProgressNode.hidden = !judgeProgressText;
+        judgeProgressNode.textContent = judgeProgressText;
     }
 
     panel.querySelectorAll('[data-action="setLogFilter"]').forEach(btn => {
@@ -3629,7 +3662,7 @@ function renderLogsTab() {
             <div class="egm-log-facts">${itemsHtml}</div>
           </details>
           ${entry.replyExcerpt ? `<details class="egm-log-prompt-details">
-            <summary>查看本轮正文回复摘录（${entry.replyExcerpt.length} 字）</summary>
+            <summary>查看本轮正文回复（${entry.replyExcerpt.length} 字）</summary>
             <pre class="egm-log-prompt-pre">${escapeHtml(entry.replyExcerpt)}</pre>
           </details>` : ''}
           ${entry.promptPreview ? `<details class="egm-log-prompt-details" data-log-prompt="${escapeHtml(entry.id)}" ${promptOpen ? 'open' : ''}>
@@ -3735,10 +3768,13 @@ export function refreshMemoryPanel() {
     if (recentWindowNode) recentWindowNode.textContent = String(Number(s.recentWindowSize) || 16);
 
     const syncField = (name, value, isCheckbox = false) => {
-        const el = panel.querySelector(`[data-config-field="${name}"]`);
-        if (!el || document.activeElement === el) return;
-        if (isCheckbox) el.checked = Boolean(value);
-        else el.value = String(value ?? '');
+        const nodes = panel.querySelectorAll(`[data-config-field="${name}"]`);
+        if (!nodes.length) return;
+        nodes.forEach(el => {
+            if (document.activeElement === el) return;
+            if (isCheckbox) el.checked = Boolean(value);
+            else el.value = String(value ?? '');
+        });
     };
     const speakerMode = s.speakerMode || 'follow';
     syncField('speakerMode', speakerMode);
@@ -3806,6 +3842,7 @@ export function refreshMemoryPanel() {
     const importTaSubBtn = panel.querySelector('[data-state="importTransamSubApi"]');
     if (importTaSubBtn) importTaSubBtn.hidden = !state.transamSubApi;
     syncField('autoJudgeRecall', Boolean(s.autoJudgeRecall), true);
+    syncField('autoApplyJudgeFeedback', s.autoApplyJudgeFeedback !== false, true);
     const taConflictAlert = panel.querySelector('[data-state="transamConflictAlert"]');
     const blockingCount = Array.isArray(ta?.blockingHiddenFloors) ? ta.blockingHiddenFloors.length : 0;
     if (taConflictAlert) {

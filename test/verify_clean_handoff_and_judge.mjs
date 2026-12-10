@@ -252,7 +252,7 @@ function makeMockStorage() {
     const prompt = recallJudge.buildRecallJudgePrompt(sampleEntry);
     assert.ok(prompt.includes('[RUNNER_UP_CANDIDATES (1'));
     assert.ok(prompt.includes('F09'));
-    assert.ok(prompt.includes('[ASSISTANT_REPLY_EXCERPT]'));
+    assert.ok(prompt.includes('[ASSISTANT_REPLY]'));
 
     const rawJudgeJson = JSON.stringify({
         overallScore: 3,
