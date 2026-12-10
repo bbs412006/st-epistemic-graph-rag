@@ -17,6 +17,10 @@ const ALL_THEMES = [
     }
     assert.ok(css.includes('[data-ui-layout="classic"]'), 'style.css must preserve classic layout rules');
     assert.ok(css.includes('[data-ui-layout="compact"]'), 'style.css must define compact mobile-first layout rules');
+    assert.ok(css.includes('.popup:has(#eg-memory-panel) .popup-content') && css.includes('overflow: hidden !important;'), 'outer popup container must suppress secondary scrollbar');
+    assert.ok(css.includes('.popup[open]:has(#eg-memory-panel)'), 'dialog flex layout must be scoped to [open] state');
+    const panelRaw = fs.readFileSync(new URL('../memory_panel.js', import.meta.url), 'utf8');
+    assert.match(panelRaw, /allowVerticalScrolling:\s*false/, 'Popup must disable outer vertical scrolling so only .egm-body scrolls');
 }
 
 // 2. 验证 index.js 默认值与 saveConfig 白名单校验

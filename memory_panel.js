@@ -3178,7 +3178,7 @@ export function openMemoryCenter(initialTab = 'memories') {
     resetClearConfirm();
     popup = new Popup(panelHtml(actions.getState()), POPUP_TYPE.DISPLAY, '', {
         large: true,
-        allowVerticalScrolling: true,
+        allowVerticalScrolling: false,
         onOpen: () => {
             bindPanel();
             actions?.onPanelStateChange?.(true);
