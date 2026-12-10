@@ -19,6 +19,8 @@ const ALL_THEMES = [
     assert.ok(css.includes('[data-ui-layout="compact"]'), 'style.css must define compact mobile-first layout rules');
     assert.ok(css.includes('.popup:has(#eg-memory-panel) .popup-content') && css.includes('overflow: hidden !important;'), 'outer popup container must suppress secondary scrollbar');
     assert.ok(css.includes('.popup[open]:has(#eg-memory-panel)'), 'dialog flex layout must be scoped to [open] state');
+    assert.ok(css.includes('--egm-sticky-bg: var(--SmartThemeBlurTintColor'), 'auto theme sticky column must inherit host theme surface instead of hardcoded dark');
+    assert.ok(css.includes('--egm-sticky-text: #eef1f7;') && css.includes('background-color: var(--egm-panel-bg, #151822);'), 'named dark themes must explicitly bind dark surface and light text');
     const panelRaw = fs.readFileSync(new URL('../memory_panel.js', import.meta.url), 'utf8');
     assert.match(panelRaw, /allowVerticalScrolling:\s*false/, 'Popup must disable outer vertical scrolling so only .egm-body scrolls');
 }
