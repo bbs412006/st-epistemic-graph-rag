@@ -75,7 +75,10 @@ export function buildRecallJudgePrompt(entry = {}) {
         for (const it of items) {
             const baseId = it.shortId || it.factId;
             const promptId = (isScene && it.npcId) ? `${it.npcId}::${baseId}` : baseId;
-            const npcTag = isScene && it.npcId ? ` | npc=${it.npcId}` : '';
+            const sharedList = Array.isArray(it.sharedNpcs) && it.sharedNpcs.length >= 2 ? it.sharedNpcs.join('、') : '';
+            const npcTag = isScene
+                ? (sharedList ? ` | shared=${sharedList}` : (it.npcId ? ` | npc=${it.npcId}` : ''))
+                : '';
             const emitTag = it.emitted ? 'emitted' : 'budget_dropped';
             lines.push(`- id=${promptId} (factId=${it.factId}${npcTag} | floor=#${it.messageId} | ${emitTag} | score=${(Number(it.score) || 0).toFixed(3)}): ${clip(it.effectiveText, 180)}`);
         }

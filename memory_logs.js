@@ -45,6 +45,9 @@ function normalizeRecallItem(item) {
         factId,
         shortId: String(item.shortId || factId).trim(),
         npcId: clipText(item.npcId || '', 60),
+        sharedNpcs: Array.isArray(item.sharedNpcs)
+            ? [...new Set(item.sharedNpcs.map(n => clipText(n, 60)).filter(Boolean))].slice(0, 8)
+            : [],
         messageId: Number.isFinite(Number(item.messageId)) ? Number(item.messageId) : 0,
         effectiveText: clipText(item.effectiveText || '', 280),
         sourceType: clipText(item.sourceType || '', 24),
@@ -94,6 +97,9 @@ function normalizeRunnerUpCandidate(item) {
         factId,
         shortId: String(item.shortId || factId).trim(),
         npcId: clipText(item.npcId || '', 60),
+        sharedNpcs: Array.isArray(item.sharedNpcs)
+            ? [...new Set(item.sharedNpcs.map(n => clipText(n, 60)).filter(Boolean))].slice(0, 8)
+            : [],
         messageId: Number.isFinite(Number(item.messageId)) ? Number(item.messageId) : 0,
         effectiveText: clipText(item.effectiveText || '', 220),
         sourceType: clipText(item.sourceType || '', 24),
@@ -380,15 +386,20 @@ export function buildRecallReplayExport(chatId, entries = [], { onlyRated = fals
             const npcs = [...new Set([
                 ...(Array.isArray(entry.sceneNpcs) ? entry.sceneNpcs : []),
                 ...items.map(i => i.npcId).filter(Boolean),
+                ...items.flatMap(i => Array.isArray(i.sharedNpcs) ? i.sharedNpcs : []),
                 ...aiMissed.map(m => m.npcId).filter(Boolean)
             ])];
             for (const npc of npcs) {
-                const npcItems = items.filter(i => !i.npcId || i.npcId === npc);
+                const npcItems = items.filter(i =>
+                    !i.npcId ||
+                    i.npcId === npc ||
+                    (Array.isArray(i.sharedNpcs) && i.sharedNpcs.includes(npc))
+                );
                 const mustRecall = [];
                 const mustNotRecall = [];
                 const markedNoise = [];
                 for (const it of npcItems) {
-                    const mark = resolveItemMark(entry, it, true);
+                    const mark = resolveItemMark(entry, { ...it, npcId: npc }, true) || resolveItemMark(entry, it, true);
                     if (mark === 'hit') mustRecall.push(it.factId);
                     else if (mark === 'leak') mustNotRecall.push(it.factId);
                     else if (mark === 'noise') markedNoise.push(it.factId);

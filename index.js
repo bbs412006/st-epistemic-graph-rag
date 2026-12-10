@@ -897,25 +897,115 @@ function resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, maxFloor = Infini
     return [resolvedNpc];
 }
 
-function resolveSceneNpcs(rawChat) {
-    const picked = new Set();
-    for (let i = rawChat.length - 1; i >= 0 && picked.size < 4; i--) {
-        const pres = graph.messagePresence.get(i);
-        if (pres?.size) {
-            for (const p of pres) {
-                if (!graph.npcs.has(p)) continue;
-                picked.add(p);
-                if (picked.size >= 4) break;
+function extractMentionedNpcsFromText(text, targetGraph = graph) {
+    if (typeof text !== 'string' || !text.trim() || !targetGraph?.npcs?.size) return [];
+    const lower = text.toLowerCase();
+    const hits = [];
+    for (const [id, npc] of targetGraph.npcs) {
+        if (!id || targetGraph.findExcludedNpc?.(id)) continue;
+        const names = [id, npc?.name, ...(Array.isArray(npc?.aliases) ? npc.aliases : [])]
+            .filter(n => typeof n === 'string' && n.trim().length >= 2);
+        let bestIdx = Infinity;
+        for (const rawName of names) {
+            const needle = rawName.trim().toLowerCase();
+            if (!needle) continue;
+            let idx = -1;
+            if (/^[a-z0-9_-]+$/i.test(needle)) {
+                const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const m = new RegExp(`(?<![a-z0-9_])${escaped}(?![a-z0-9_])`, 'i').exec(lower);
+                idx = m ? m.index : -1;
+            } else {
+                idx = lower.indexOf(needle);
+            }
+            if (idx >= 0 && idx < bestIdx) bestIdx = idx;
+        }
+        if (bestIdx < Infinity) hits.push({ id, bestIdx });
+    }
+    hits.sort((a, b) => a.bestIdx - b.bestIdx || a.id.localeCompare(b.id));
+    return hits.map(h => h.id);
+}
+
+function getLatestUserMessageText(rawChat, maxFloor = Infinity) {
+    if (!Array.isArray(rawChat) || !rawChat.length) return '';
+    const start = Math.min(rawChat.length - 1, Number.isFinite(maxFloor) ? maxFloor : rawChat.length - 1);
+    let nonSysChecked = 0;
+    for (let i = start; i >= 0 && nonSysChecked < 3; i--) {
+        const m = rawChat[i];
+        if (!m || m.is_system) continue;
+        nonSysChecked++;
+        if (m.is_user) return typeof m.mes === 'string' ? m.mes : '';
+    }
+    return '';
+}
+
+function resolveSceneNpcs(rawChat, { maxFloor = Infinity, queryText = '', observedPresent = null } = {}) {
+    const present = Array.isArray(observedPresent)
+        ? observedPresent.filter(p => graph.npcs.has(p) && !graph.findExcludedNpc?.(p))
+        : resolveLatestObservedPresence(rawChat, maxFloor);
+    const latestUserText = getLatestUserMessageText(rawChat, maxFloor);
+    const userMentioned = extractMentionedNpcsFromText(latestUserText, graph);
+    const queryMentioned = userMentioned.length ? userMentioned : extractMentionedNpcsFromText(queryText, graph);
+
+    const ordered = [];
+    const addUnique = (id) => {
+        if (!id || !graph.npcs.has(id) || graph.findExcludedNpc?.(id)) return;
+        if (!ordered.includes(id) && ordered.length < 4) ordered.push(id);
+    };
+
+    // 1. 优先纳入本轮玩家明确点名的角色与当前场景真实在场人员；只要命中即止步，绝不向前几十楼捞已离场角色凑满 4 人
+    for (const id of userMentioned) addUnique(id);
+    for (const id of present) addUnique(id);
+
+    // 2. 若当前 1-2 楼既无在场记录也无玩家点名，先看最近两楼查询文本点名，再最多有限回看最近 6 条非系统楼的首个在场快照
+    if (!ordered.length) {
+        for (const id of queryMentioned) addUnique(id);
+    }
+    if (!ordered.length && Array.isArray(rawChat) && rawChat.length) {
+        const start = Math.min(rawChat.length - 1, Number.isFinite(maxFloor) ? maxFloor : rawChat.length - 1);
+        let checked = 0;
+        for (let i = start; i >= 0 && checked < 6; i--) {
+            if (rawChat[i]?.is_system) continue;
+            checked++;
+            const pres = graph.messagePresence.get(i);
+            if (pres?.size) {
+                for (const p of pres) addUnique(p);
+                if (ordered.length) break;
             }
         }
     }
-    if (!picked.size) {
+
+    // 3. 兼容未记录 messagePresence 的纯导入图谱
+    if (!ordered.length) {
         for (const id of graph.npcs.keys()) {
-            picked.add(id);
-            if (picked.size >= 4) break;
+            addUnique(id);
+            if (ordered.length >= 4) break;
         }
     }
-    return [...picked];
+
+    const focusNpcs = userMentioned.length
+        ? userMentioned.filter(id => ordered.includes(id))
+        : (queryMentioned.length ? queryMentioned.filter(id => ordered.includes(id)) : []);
+    return { sceneNpcs: ordered, focusNpcs };
+}
+
+function dedupSceneRunnerUps(rawRunnerUps = [], focusNpcs = []) {
+    const focusSet = new Set(Array.isArray(focusNpcs) ? focusNpcs : []);
+    const sorted = [...rawRunnerUps].sort((a, b) =>
+        (Number(focusSet.has(b?.npcId)) - Number(focusSet.has(a?.npcId))) ||
+        ((b?.score || 0) - (a?.score || 0))
+    );
+    const seen = new Set();
+    const out = [];
+    for (const rc of sorted) {
+        if (!rc?.factId) continue;
+        // 同一 factId 且相同可见正文仅保留最高分/焦点角色副本；失真不同版本保持独立
+        const key = `${rc.factId}\u0000${String(rc.effectiveText || '').trim()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(rc);
+        if (out.length >= 10) break;
+    }
+    return out;
 }
 
 function transamWindowCoordinated(ctx, settings = getSettings()) {
@@ -977,9 +1067,11 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     let activeFacts = [];
     let historicalFacts = [];
     let sceneNpcs = [];
+    let sceneFocusNpcs = [];
     let usedPresentNpcs = [];
     let singleMeta = null;
     const sceneRecallDetails = [];
+    const sceneMergedItems = [];
 
     const recallOpts = s.recallV2 && typeof s.recallV2 === 'object' ? s.recallV2 : null;
     const taPresence = detectTransAmPresence(context, globalThis);
@@ -988,16 +1080,20 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const injectedFactsByNpc = new Map();
     const recallStartMs = nowMs();
     if (isSceneMode) {
-        sceneNpcs = resolveSceneNpcs(rawChat);
         const observedPresent = resolveLatestObservedPresence(rawChat, retrievalMsgId);
+        const scenePick = resolveSceneNpcs(rawChat, { maxFloor: retrievalMsgId, queryText, observedPresent });
+        sceneNpcs = scenePick.sceneNpcs;
+        sceneFocusNpcs = scenePick.focusNpcs;
         usedPresentNpcs = observedPresent;
         scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
             topK,
             maxPromptChars,
             recallOptions: recallOpts,
             presentNpcs: observedPresent,
+            focusNpcs: sceneFocusNpcs,
             outInjectedByNpc: injectedFactsByNpc,
             outRecallDetails: sceneRecallDetails,
+            outSceneMerged: sceneMergedItems,
             compactRules
         });
     } else {
@@ -1216,27 +1312,35 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
         if (isSceneMode) {
             const expandedSet = new Set();
+            const rawRunnerUps = [];
             for (const detail of sceneRecallDetails) {
-                const emittedSet = new Set((injectedFactsByNpc.get(detail.npcId) || []).map(f => f.factId));
                 if (detail.meta) {
                     visibleCount += Number(detail.meta.visibleCount) || 0;
                     if (detail.meta.isAnaphora) isAnaphora = true;
                     if (detail.meta.usedVector) usedVector = true;
                     for (const t of detail.meta.expandedTerms || []) expandedSet.add(t);
-                    for (const rc of detail.meta.runnerUpCandidates || []) runnerUpCandidates.push(rc);
+                    for (const rc of detail.meta.runnerUpCandidates || []) rawRunnerUps.push(rc);
                 }
                 historicalCount += Array.isArray(detail.historicalFacts) ? detail.historicalFacts.length : 0;
-                for (const item of detail.activeFacts || []) {
-                    recalledCount++;
-                    const emitted = emittedSet.has(item.factId);
-                    if (emitted) emittedCount++;
-                    logItems.push({ ...item, npcId: detail.npcId, emitted });
-                }
             }
             expandedTerms = [...expandedSet];
-            logItems.sort((a, b) => (Number(b.emitted) - Number(a.emitted)) || ((b.score || 0) - (a.score || 0)));
-            runnerUpCandidates.sort((a, b) => (b.score || 0) - (a.score || 0));
-            runnerUpCandidates = runnerUpCandidates.slice(0, 10);
+            if (sceneMergedItems.length) {
+                logItems = sceneMergedItems;
+                recalledCount = sceneMergedItems.length;
+                emittedCount = sceneMergedItems.filter(it => it.emitted).length;
+            } else {
+                for (const detail of sceneRecallDetails) {
+                    const emittedSet = new Set((injectedFactsByNpc.get(detail.npcId) || []).map(f => f.factId));
+                    for (const item of detail.activeFacts || []) {
+                        recalledCount++;
+                        const emitted = emittedSet.has(item.factId);
+                        if (emitted) emittedCount++;
+                        logItems.push({ ...item, npcId: detail.npcId, emitted });
+                    }
+                }
+                logItems.sort((a, b) => (Number(b.emitted) - Number(a.emitted)) || ((b.score || 0) - (a.score || 0)));
+            }
+            runnerUpCandidates = dedupSceneRunnerUps(rawRunnerUps, sceneFocusNpcs);
         } else {
             const emittedSet = new Set((injectedFactsByNpc.get(resolvedNpc) || []).map(f => f.factId));
             recalledCount = activeFacts.length;
@@ -3331,42 +3435,51 @@ function bindPanel() {
         const floors = graph.sourceFloors(history, chat);
         const recallOpts = s.recallV2 && typeof s.recallV2 === 'object' ? s.recallV2 : null;
         if (isSceneMode) {
-            const sceneNpcs = resolveSceneNpcs(chat);
-            const observedPresent = resolveLatestObservedPresence(chat, chat.length);
             const query = buildCleanQuery(history, floors, '', true, currentStoryFilter(s));
+            const observedPresent = resolveLatestObservedPresence(chat, chat.length);
+            const { sceneNpcs, focusNpcs } = resolveSceneNpcs(chat, { maxFloor: chat.length, queryText: query, observedPresent });
             const previewInjected = new Map();
             const previewDetails = [];
+            const previewMerged = [];
             const t0 = nowMs();
             const scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, chat.length, query, {
                 topK: Number(s.topK) || 8,
                 maxPromptChars: Number(s.maxPromptChars) || 3200,
                 recallOptions: recallOpts,
                 presentNpcs: observedPresent,
+                focusNpcs,
                 outInjectedByNpc: previewInjected,
-                outRecallDetails: previewDetails
+                outRecallDetails: previewDetails,
+                outSceneMerged: previewMerged
             });
             const elapsedMs = Math.max(0, nowMs() - t0);
             if (memoryLogStore && ctx?.chatId) {
-                const items = [];
                 const expandedSet = new Set();
+                const rawRunnerUps = [];
                 let isAnaphora = false;
                 let usedVector = false;
                 let visibleCount = 0;
                 let historicalCount = 0;
-                let emittedCount = 0;
                 for (const d of previewDetails) {
-                    const emittedSet = new Set((previewInjected.get(d.npcId) || []).map(f => f.factId));
                     if (d.meta) {
                         visibleCount += Number(d.meta.visibleCount) || 0;
                         if (d.meta.isAnaphora) isAnaphora = true;
                         if (d.meta.usedVector) usedVector = true;
                         for (const t of d.meta.expandedTerms || []) expandedSet.add(t);
+                        for (const rc of d.meta.runnerUpCandidates || []) rawRunnerUps.push(rc);
                     }
                     historicalCount += Array.isArray(d.historicalFacts) ? d.historicalFacts.length : 0;
-                    for (const it of d.activeFacts || []) {
-                        const emitted = emittedSet.has(it.factId);
-                        if (emitted) emittedCount++;
-                        items.push({ ...it, npcId: d.npcId, emitted });
+                }
+                const items = previewMerged.length ? previewMerged : [];
+                let emittedCount = items.filter(it => it.emitted).length;
+                if (!items.length) {
+                    for (const d of previewDetails) {
+                        const emittedSet = new Set((previewInjected.get(d.npcId) || []).map(f => f.factId));
+                        for (const it of d.activeFacts || []) {
+                            const emitted = emittedSet.has(it.factId);
+                            if (emitted) emittedCount++;
+                            items.push({ ...it, npcId: d.npcId, emitted });
+                        }
                     }
                 }
                 recordRecallLog(ctx.chatId, {
@@ -3387,7 +3500,8 @@ function bindPanel() {
                     emittedCount,
                     promptChars: scenePrompt.length,
                     promptPreview: scenePrompt,
-                    items
+                    items,
+                    runnerUpCandidates: dedupSceneRunnerUps(rawRunnerUps, focusNpcs)
                 });
                 refreshMemoryPanel();
             }

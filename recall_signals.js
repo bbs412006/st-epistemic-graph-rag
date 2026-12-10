@@ -114,6 +114,40 @@ export function buildRecallQuerySignals({
     const rarity = (term) => Math.log((1 + visible.size) / (byTerm.get(term)?.length || 1));
     const maxMsgId = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
 
+    // 0) 聚焦交互角色实体加权：对查询文本中明确点名或当前对话聚焦的「非自指已登记角色」，
+    // 提高其在当前角色可见子图内的词项权重（含别名映射规范名），压低无关角色早期记忆的相对分数。
+    // 严格校验 byTerm.get(term)?.length > 0，绝不引入当前角色未知的实体信息。
+    const queryLower = String(queryText || '').toLowerCase();
+    const explicitFocusSet = new Set(
+        (Array.isArray(queryContext?.focusNpcs) ? queryContext.focusNpcs : [])
+            .map(n => graph?.resolveNpcId?.(n) || (typeof n === 'string' ? n.trim() : ''))
+            .filter(Boolean)
+    );
+    if (graph?.npcs?.size && (queryLower || explicitFocusSet.size)) {
+        for (const [npcId, npcObj] of graph.npcs) {
+            const idLow = String(npcId || '').trim().toLowerCase();
+            if (!idLow || selfNames.has(idLow)) continue;
+            const nameLow = typeof npcObj?.name === 'string' ? npcObj.name.trim().toLowerCase() : '';
+            if (nameLow && selfNames.has(nameLow)) continue;
+            const aliasLows = Array.isArray(npcObj?.aliases)
+                ? npcObj.aliases.map(a => String(a || '').trim().toLowerCase()).filter(a => a.length >= 2 && !selfNames.has(a))
+                : [];
+            const allForms = [...new Set([idLow, nameLow, ...aliasLows].filter(t => t && t.length >= 2 && !selfNames.has(t)))];
+            const mentionedInQuery = allForms.some(t => baseQueryTerms.has(t) || queryLower.includes(t));
+            const isExplicitFocus = explicitFocusSet.has(npcId);
+            if (!mentionedInQuery && !isExplicitFocus) continue;
+            for (const form of allForms) {
+                if (!(byTerm.get(form)?.length > 0)) continue;
+                if (weightedTerms.has(form)) {
+                    weightedTerms.set(form, Math.max(weightedTerms.get(form), mentionedInQuery ? 1.45 : 1.2));
+                } else if (mentionedInQuery) {
+                    // 查询里叫了别名（如「阿灿」），把角色在可见子图里的规范名（「阳灿」）也补充为同义聚焦词
+                    weightedTerms.set(form, 1.2);
+                }
+            }
+        }
+    }
+
     // 评估原文直接查询本身在可见子图中的锚点强度：
     // 若原文已命中高稀有度专有锚点（如特定证物/暗号/地名组合），绝不让无关的扩展词反客为主压过直接命中！
     let maxDirectRarity = 0;

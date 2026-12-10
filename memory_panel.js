@@ -2380,7 +2380,9 @@ function renderLogsTab() {
                       <span class="egm-log-rank">#${idx + 1}</span>
                       <span>第${it.messageId}楼</span>
                       <span class="egm-log-shortid" title="${escapeHtml(it.factId || it.shortId || '')}">${escapeHtml((String(it.shortId || it.factId || '').length > 36 ? String(it.shortId || it.factId || '').slice(0, 35) + '…' : String(it.shortId || it.factId || '')))}</span>
-                      ${entry.isSceneMode && it.npcId ? `<span class="egm-badge">${escapeHtml(it.npcId)}</span>` : ''}
+                      ${entry.isSceneMode && Array.isArray(it.sharedNpcs) && it.sharedNpcs.length >= 2
+                          ? `<span class="egm-badge">${escapeHtml(it.sharedNpcs.join('、'))} 共知</span>`
+                          : (entry.isSceneMode && it.npcId ? `<span class="egm-badge">${escapeHtml(it.npcId)}</span>` : '')}
                       <span class="egm-badge ${it.emitted ? 'egm-badge-emitted' : 'egm-badge-dropped'}">${it.emitted ? '已注入' : '超预算未发'}</span>
                       <span class="egm-log-score">分 ${(Number(it.score) || 0).toFixed(3)}</span>
                       ${breakdownChips.length ? `<span class="egm-log-breakdown">${escapeHtml(breakdownChips.join(' · '))}</span>` : ''}
