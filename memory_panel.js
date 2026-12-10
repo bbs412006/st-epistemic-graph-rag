@@ -4,13 +4,80 @@ import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from './haro_assets.js';
 const MENU_ID = 'eg-memory-wand-entry';
 const ROOT_ID = 'eg-memory-panel';
 const VALID_TABS = new Set(['overview', 'memories', 'matrix', 'logs', 'backfill', 'settings']);
+const UI_LAYOUTS = new Set(['compact', 'classic']);
+const UI_THEMES = [
+    { id: 'auto', name: '自动适配', swatch: 'linear-gradient(135deg,#e07c9c 50%,#7c9cff 50%)', desc: '三红联调自动玫红，独立自动星蓝' },
+    { id: 'transam', name: '三红炽玫', swatch: '#e07c9c', desc: 'TRANS-AM 玫瑰绯红' },
+    { id: 'haro-blue', name: '哈罗星蓝', swatch: '#7c9cff', desc: '经典哈罗星穹蓝' },
+    { id: 'haro-mint', name: '哈罗翠绿', swatch: '#34d399', desc: '经典高达哈罗绿' },
+    { id: 'sakura-glow', name: '樱粉柔雾', swatch: '#f472b6', desc: '柔和樱花粉调' },
+    { id: 'amber-gold', name: '琥珀暖金', swatch: '#f59e0b', desc: '深夜护眼暖金' },
+    { id: 'violet-nebula', name: '星云紫罗', swatch: '#a78bfa', desc: '静谧紫罗兰星云' },
+    { id: 'cyan-mech', name: '赛博青光', swatch: '#22d3ee', desc: '冰青机甲光感' },
+    { id: 'slate-minimal', name: '极简冷灰', swatch: '#94a3b8', desc: '低饱和纯净冷灰' },
+    { id: 'paper-light', name: '柔光浅纸', swatch: '#f3efe6', desc: '日间柔和浅纸模式' }
+];
+const VALID_UI_THEMES = new Set(UI_THEMES.map(t => t.id));
 let matrixOnlySecret = false;
+let matrixViewMode = '';
 let matrixDetailChatId = '';
 let logFilter = 'all';
 let logSearchQuery = '';
 const logDetailOpenState = new Map();
 const logPromptOpenState = new Map();
 let logsRenderedChatId = '';
+let fallbackUiLayout = 'compact';
+let fallbackUiTheme = 'auto';
+let npcManageOpen = false;
+let addNpcOpen = false;
+let logMoreOpen = false;
+let quickThemeOpen = false;
+const apiExpandedState = { summary: false, vector: false };
+
+function resolveUiLayout(state) {
+    const raw = state?.settings?.uiLayout;
+    if (UI_LAYOUTS.has(raw)) {
+        fallbackUiLayout = raw;
+        return raw;
+    }
+    return fallbackUiLayout;
+}
+
+function resolveUiTheme(state) {
+    const raw = state?.settings?.uiTheme;
+    if (VALID_UI_THEMES.has(raw)) {
+        fallbackUiTheme = raw;
+        return raw;
+    }
+    return fallbackUiTheme;
+}
+
+function getCurrentLayout() {
+    const panel = root();
+    if (panel?.dataset?.uiLayout && UI_LAYOUTS.has(panel.dataset.uiLayout)) {
+        return panel.dataset.uiLayout;
+    }
+    return resolveUiLayout(actions?.getState?.());
+}
+
+function themeLabelById(id) {
+    return UI_THEMES.find(t => t.id === id)?.name || '自动适配';
+}
+
+function apiBriefText(kind, config = {}, state = {}) {
+    const vector = kind === 'vector';
+    const mode = config?.mode || (vector ? 'disabled' : 'tavern');
+    if (mode === 'disabled') return '未启用（免配置）';
+    if (mode === 'tavern') return '复用酒馆当前主模型';
+    if (mode === 'profile') {
+        const profiles = state?.profiles || [];
+        const matched = profiles.find(p => p.id === config?.profileId);
+        return matched ? `连接档 · ${matched.name}` : '酒馆连接档（未选择）';
+    }
+    const model = String(config?.model || '').trim();
+    const fmt = config?.apiFormat === 'google' ? 'Google 原生' : (config?.apiFormat === 'openai' ? 'OpenAI 兼容' : '自定义副 API');
+    return model ? `${fmt} · ${model}` : `${fmt}（待填模型）`;
+}
 
 let actions = null;
 let popup = null;
@@ -137,10 +204,25 @@ function apiFields(kind, title, config = {}) {
     const vector = kind === 'vector';
     const mode = config.mode || (vector ? 'disabled' : 'tavern');
     const apiFormat = ['auto', 'openai', 'google'].includes(config.apiFormat) ? config.apiFormat : 'auto';
-    const profiles = kind === 'summary' ? (actions?.getState?.().profiles || []) : [];
-    const transamSubApi = kind === 'summary' ? (actions?.getState?.().transamSubApi || null) : null;
-    const savedProfiles = (actions?.getState?.().providerProfiles || []).filter(p=>p.kind===kind);
-    return `<section class="egm-api" data-api="${kind}">
+    const snap = actions?.getState?.() || {};
+    const profiles = kind === 'summary' ? (snap.profiles || []) : [];
+    const transamSubApi = kind === 'summary' ? (snap.transamSubApi || null) : null;
+    const savedProfiles = (snap.providerProfiles || []).filter(p=>p.kind===kind);
+    const expanded = Boolean(apiExpandedState[kind] || apiDirty[kind]);
+    const brief = apiBriefText(kind, config, snap);
+    const statusOk = mode !== 'disabled' && (mode !== 'openai-compatible' || Boolean(config.model || config.baseUrl));
+    return `<section class="egm-api" data-api="${kind}" data-expanded="${expanded ? 'true' : 'false'}">
+      <div class="egm-api-compact-summary">
+        <div class="egm-api-compact-meta">
+          <strong class="egm-api-compact-title">${title}</strong>
+          <span class="egm-api-compact-brief" data-state="apiBrief">${escapeHtml(brief)}</span>
+        </div>
+        <div class="egm-api-compact-right">
+          <span class="egm-ta-pill ${statusOk ? 'is-ok' : ''}" data-state="apiPill">${mode === 'disabled' ? '已关闭' : (statusOk ? '就绪' : '待配')}</span>
+          <button class="menu_button egm-btn-sm" type="button" data-action="toggleApiCard" data-kind="${kind}" data-state="apiToggleBtn">${expanded ? '收起 ▴' : '配置 ▾'}</button>
+        </div>
+      </div>
+      <div class="egm-api-body">
       <div class="egm-api-head">
         <h4>${title}</h4>
         <div class="egm-actions">
@@ -194,7 +276,7 @@ function apiFields(kind, title, config = {}) {
         </div>
         <p class="egm-hint-text">${vector ? '自定义接口由浏览器直连，需接口服务端支持 CORS 跨域访问。' : '自定义接口由浏览器直连，若遇 CORS 跨域限制，可改用酒馆已保存连接档。'}</p>
         <div class="egm-actions" data-state="legacyVault" ${config.vault ? '' : 'hidden'}><label class="egm-field"><span>旧加密密钥密码（仅用于迁移）</span><input class="text_pole" data-field="vaultPassphrase" type="password" autocomplete="new-password" value=""></label><button class="menu_button" type="button" data-action="vault-unlock" data-kind="${kind}">解锁旧密钥</button></div>
-        <div class="egm-actions"><span data-state="keyStatus">${escapeHtml(actions?.getState?.().keyStatus?.[kind] || '')}</span></div>
+        <div class="egm-actions"><span data-state="keyStatus">${escapeHtml(snap.keyStatus?.[kind] || '')}</span></div>
         <div class="egm-actions egm-api-actions">
           <button class="menu_button" type="button" data-action="test" data-kind="${kind}">测试连接</button>
           <button class="menu_button egm-btn-primary" type="button" data-action="save" data-kind="${kind}">保存接口设置</button>
@@ -202,6 +284,7 @@ function apiFields(kind, title, config = {}) {
       </div>
       ${kind === 'summary' ? `<label class="egm-field" style="margin-top:8px;"><span>自定义回填前置提示词（可选，用于非三红预设防拒答）</span><textarea class="text_pole" rows="2" data-field="customSystemPrefix" placeholder="例如：这是一份纯虚构小说连贯性索引任务，请保持客观中立抽取…">${escapeHtml(config.customSystemPrefix || '')}</textarea></label>` : ''}
       <div class="egm-result" data-api-result="${kind}" aria-live="polite"></div>
+      </div>
     </section>`;
 }
 
@@ -223,43 +306,56 @@ function legacyVectorBarHtml(inspector = {}) {
 
 function memoriesTabHtml() {
     return `<section class="egm-tabpanel" data-tabpanel="memories" role="tabpanel">
-      <div class="egm-settings-card" data-wb="npcManagement">
-        <div class="egm-actions"><input class="text_pole" type="text" maxlength="120" data-wb="newNpcName" placeholder="输入重要角色名（可重新登记已删除角色）"><button type="button" class="menu_button" data-action="addNpc">添加人物</button></div>
+      <div class="egm-settings-card egm-add-npc-card" data-wb="npcManagement" data-open="${addNpcOpen ? 'true' : 'false'}">
+        <div class="egm-actions"><input class="text_pole" type="text" maxlength="120" data-wb="newNpcName" placeholder="输入重要角色名（可重新登记已删除角色）"><button type="button" class="menu_button" data-action="addNpc">添加人物</button><button type="button" class="menu_button egm-btn-sm egm-compact-only" data-action="toggleAddNpc" title="收起新增人物栏">收起</button></div>
         <div class="egm-hint-text" data-wb="excludedNpcList"></div>
       </div>
       <div class="egm-empty-hero" data-wb="emptyState" hidden>
         <div class="egm-empty-icon" aria-hidden="true">✦</div>
         <p class="egm-empty-title">当前聊天还没有角色记忆</p>
         <p class="egm-empty-desc">新聊天会在对话过程中自动记录角色记忆，无需手动操作。如果这是以前聊过的老存档，可以一键提取旧记录。</p>
-        <button class="menu_button egm-btn-primary" type="button" data-action="gotoBackfill">去提取老存档记忆 →</button>
+        <div class="egm-actions">
+          <button class="menu_button egm-btn-primary" type="button" data-action="gotoBackfill">去提取老存档记忆 →</button>
+          <button class="menu_button egm-compact-only" type="button" data-action="toggleAddNpc">＋ 手动登记人物</button>
+        </div>
       </div>
       <div class="egm-memories-workspace" data-wb="activeState">
         <div class="egm-npc-pills" data-wb="npcPills" role="group" aria-label="切换角色"></div>
         <select class="text_pole" data-wb="npcSelect" hidden></select>
 
-        <div class="egm-npc-meta">
-          <label class="egm-meta-field">
-            <span>小名/外号</span>
-            <input class="text_pole" type="text" data-wb="aliases" placeholder="逗号分隔，如：阿明, 明哥（泛称仅作同场消歧）">
-          </label>
-          <label class="egm-meta-field">
-            <span>角色专长</span>
-            <input class="text_pole" type="text" data-wb="abilities" placeholder="逗号分隔，如：辨音, 开锁">
-          </label>
-          <button class="menu_button egm-btn-sm egm-meta-save" type="button" data-action="saveNpcMeta" title="保存角色信息">保存</button>
-          <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteNpc" title="删除当前角色及个人记忆，保留其他角色记忆">删除人物</button>
+        <div class="egm-npc-compact-bar egm-compact-only" data-wb="npcCompactBar">
+          <div class="egm-npc-compact-info">
+            <strong class="egm-npc-compact-name" data-wb="npcCompactName"></strong>
+            <span class="egm-npc-compact-sub" data-wb="npcCompactSub"></span>
+          </div>
+          <button class="menu_button egm-btn-sm" type="button" data-action="toggleNpcManage" data-wb="npcManageBtn">${npcManageOpen ? '收起 ▴' : '管理 ▾'}</button>
         </div>
         <div class="egm-alias-insights" data-wb="aliasInsights" hidden></div>
-        <div class="egm-npc-merge-row" data-wb="mergeRow" hidden>
-          <span class="egm-merge-label">将当前角色无损并入：</span>
-          <select class="text_pole egm-merge-select" data-wb="mergeTarget" aria-label="合并目标角色"></select>
-          <button class="menu_button egm-btn-sm" type="button" data-action="mergeNpc" title="把当前角色的事件、事实与认知边无损并入目标角色，非泛称原名自动收为别名">合并角色</button>
-        </div>
 
-        <div class="egm-settings-card" data-wb="npcRepair">
-          <div class="egm-actions"><select class="text_pole" data-wb="npcRepairMode" aria-label="人物补缺范围"><option value="smart">智能筛选（原文优先）</option><option value="full">完整扫描（更耗 API）</option></select><button class="menu_button egm-btn-primary" type="button" data-action="repairNpc">当前人物智能补缺</button><button class="menu_button" type="button" data-action="stopNpcRepair" hidden>停止补缺</button></div>
-          <p class="egm-hint-text">只补当前人物缺失的记忆；复用总结接口，可能消耗 API 额度。已知事实不覆盖，其他人物不补写。</p>
-          <div data-wb="npcRepairProgress" aria-live="polite"></div>
+        <div class="egm-npc-manage-drawer" data-wb="npcManageDrawer" data-open="${npcManageOpen ? 'true' : 'false'}">
+          <div class="egm-npc-meta">
+            <label class="egm-meta-field">
+              <span>小名/外号</span>
+              <input class="text_pole" type="text" data-wb="aliases" placeholder="逗号分隔，如：阿明, 明哥（泛称仅作同场消歧）">
+            </label>
+            <label class="egm-meta-field">
+              <span>角色专长</span>
+              <input class="text_pole" type="text" data-wb="abilities" placeholder="逗号分隔，如：辨音, 开锁">
+            </label>
+            <button class="menu_button egm-btn-sm egm-meta-save" type="button" data-action="saveNpcMeta" title="保存角色信息">保存</button>
+            <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteNpc" title="删除当前角色及个人记忆，保留其他角色记忆">删除人物</button>
+          </div>
+          <div class="egm-npc-merge-row" data-wb="mergeRow" hidden>
+            <span class="egm-merge-label">将当前角色无损并入：</span>
+            <select class="text_pole egm-merge-select" data-wb="mergeTarget" aria-label="合并目标角色"></select>
+            <button class="menu_button egm-btn-sm" type="button" data-action="mergeNpc" title="把当前角色的事件、事实与认知边无损并入目标角色，非泛称原名自动收为别名">合并角色</button>
+          </div>
+
+          <div class="egm-settings-card" data-wb="npcRepair">
+            <div class="egm-actions"><select class="text_pole" data-wb="npcRepairMode" aria-label="人物补缺范围"><option value="smart">智能筛选（原文优先）</option><option value="full">完整扫描（更耗 API）</option></select><button class="menu_button egm-btn-primary" type="button" data-action="repairNpc">当前人物智能补缺</button><button class="menu_button" type="button" data-action="stopNpcRepair" hidden>停止补缺</button></div>
+            <p class="egm-hint-text">只补当前人物缺失的记忆；复用总结接口，可能消耗 API 额度。已知事实不覆盖，其他人物不补写。</p>
+            <div data-wb="npcRepairProgress" aria-live="polite"></div>
+          </div>
         </div>
         <div class="egm-filter-bar">
           <input class="text_pole egm-search-input" type="search" data-wb="search" value="${escapeHtml(memorySearchQuery)}" placeholder="搜索当前角色记忆关键词…">
@@ -319,58 +415,62 @@ function backfillTabHtml(state = {}) {
         <button class="menu_button egm-btn-stop egm-btn-lg" data-action="stop" type="button" ${state.running ? '' : 'hidden'}>停止提取</button>
       </div>
 
-      <section class="egm-settings-card" style="margin-top:14px;">
-        <h3 class="egm-section-title" style="margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;">
-          <span>正文提取规则（可选）</span>
-          <span style="font-size:11px;opacity:.7;font-weight:normal;">同时用于实时建图与下一轮查询：仅助手楼层过滤，玩家输入原样保留</span>
-        </h3>
-        <div class="egm-settings-grid">
-          <label class="egm-field">
-            <span>正文包含标签 (includeTags)</span>
-            <input class="text_pole" type="text" data-config-field="includeTags" value="${escapeHtml(s.includeTags || '')}" placeholder="如：story, 正文（逗号分隔）">
-          </label>
-          <label class="egm-field">
-            <span>排除标签 (excludeTags)</span>
-            <input class="text_pole" type="text" data-config-field="excludeTags" value="${escapeHtml(s.excludeTags || '')}" placeholder="如：ta_plan, ta_status（逗号分隔）">
-          </label>
+      <details class="egm-settings-card egm-fold-card" data-fold="extractRules" ${resolveUiLayout(state) === 'classic' ? 'open' : ''}>
+        <summary class="egm-fold-summary">
+          <span class="egm-section-title">正文提取规则（可选）</span>
+          <span class="egm-fold-sub">同时用于实时建图与下一轮查询：仅助手楼层过滤，玩家输入原样保留</span>
+        </summary>
+        <div class="egm-fold-body">
+          <div class="egm-settings-grid">
+            <label class="egm-field">
+              <span>正文包含标签 (includeTags)</span>
+              <input class="text_pole" type="text" data-config-field="includeTags" value="${escapeHtml(s.includeTags || '')}" placeholder="如：story, 正文（逗号分隔）">
+            </label>
+            <label class="egm-field">
+              <span>排除标签 (excludeTags)</span>
+              <input class="text_pole" type="text" data-config-field="excludeTags" value="${escapeHtml(s.excludeTags || '')}" placeholder="如：ta_plan, ta_status（逗号分隔）">
+            </label>
+          </div>
+          <div class="egm-settings-grid" style="margin-top:8px;">
+            <label class="egm-field">
+              <span>正文提取正则 (includeRegex)</span>
+              <textarea class="text_pole" rows="2" data-config-field="includeRegex" placeholder="每行一条正则，如 /&lt;story&gt;([\\s\\S]*?)&lt;\\/story&gt;/gi">${escapeHtml(s.includeRegex || '')}</textarea>
+            </label>
+            <label class="egm-field">
+              <span>删除正则 (excludeRegex)</span>
+              <textarea class="text_pole" rows="2" data-config-field="excludeRegex" placeholder="每行一条正则，如 /\\[第\\d+楼.*?\\]/g">${escapeHtml(s.excludeRegex || '')}</textarea>
+            </label>
+          </div>
         </div>
-        <div class="egm-settings-grid" style="margin-top:8px;">
-          <label class="egm-field">
-            <span>正文提取正则 (includeRegex)</span>
-            <textarea class="text_pole" rows="2" data-config-field="includeRegex" placeholder="每行一条正则，如 /&lt;story&gt;([\\s\\S]*?)&lt;\\/story&gt;/gi">${escapeHtml(s.includeRegex || '')}</textarea>
-          </label>
-          <label class="egm-field">
-            <span>删除正则 (excludeRegex)</span>
-            <textarea class="text_pole" rows="2" data-config-field="excludeRegex" placeholder="每行一条正则，如 /\\[第\\d+楼.*?\\]/g">${escapeHtml(s.excludeRegex || '')}</textarea>
-          </label>
-        </div>
-      </section>
+      </details>
 
-      <section class="egm-settings-card" style="margin-top:14px;">
-        <h3 class="egm-section-title" style="margin-bottom:8px;display:flex;align-items:center;justify-content:space-between;">
-          <span>选楼预览（调试）</span>
-          <span style="font-size:11px;opacity:.7;font-weight:normal;">核对指定楼层在实时建图与检索查询中的实际正文（助手过滤、玩家原样）</span>
-        </h3>
-        <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">
-          <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
-            <span>楼层编号：</span>
-            <input class="text_pole" type="number" min="0" data-preview-field="floor" value="0" style="width:72px;padding:4px 8px;">
-          </label>
-          <button class="menu_button egm-btn-sm" type="button" data-action="previewFloor">预览此楼</button>
-          <span class="egm-badge" data-preview="statusBadge" style="display:none;"></span>
-        </div>
-        <div class="egm-preview-reason" data-preview="reasonBox" style="display:none;margin-bottom:10px;padding:8px 12px;border-radius:4px;font-size:12px;line-height:1.4;"></div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-          <div>
-            <div style="font-size:12px;font-weight:600;margin-bottom:4px;opacity:.85;">原始文本 (raw)</div>
-            <textarea class="text_pole" data-preview="raw" rows="6" readonly style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px;resize:vertical;" placeholder="点击「预览此楼」查看该楼原始消息"></textarea>
+      <details class="egm-settings-card egm-fold-card" data-fold="floorPreview" ${resolveUiLayout(state) === 'classic' ? 'open' : ''}>
+        <summary class="egm-fold-summary">
+          <span class="egm-section-title">选楼预览（调试）</span>
+          <span class="egm-fold-sub">核对指定楼层在实时建图与检索查询中的实际正文（助手过滤、玩家原样）</span>
+        </summary>
+        <div class="egm-fold-body">
+          <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
+              <span>楼层编号：</span>
+              <input class="text_pole" type="number" min="0" data-preview-field="floor" value="0" style="width:72px;padding:4px 8px;">
+            </label>
+            <button class="menu_button egm-btn-sm" type="button" data-action="previewFloor">预览此楼</button>
+            <span class="egm-badge" data-preview="statusBadge" style="display:none;"></span>
           </div>
-          <div>
-            <div style="font-size:12px;font-weight:600;margin-bottom:4px;opacity:.85;">实际输入 (text)</div>
-            <textarea class="text_pole" data-preview="text" rows="6" readonly style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px;resize:vertical;" placeholder="经过规则过滤后，作为实时建图证据与下一轮查询使用的正文（玩家原样）"></textarea>
+          <div class="egm-preview-reason" data-preview="reasonBox" style="display:none;margin-bottom:10px;padding:8px 12px;border-radius:4px;font-size:12px;line-height:1.4;"></div>
+          <div class="egm-preview-grid">
+            <div>
+              <div style="font-size:12px;font-weight:600;margin-bottom:4px;opacity:.85;">原始文本 (raw)</div>
+              <textarea class="text_pole" data-preview="raw" rows="5" readonly style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px;resize:vertical;" placeholder="点击「预览此楼」查看该楼原始消息"></textarea>
+            </div>
+            <div>
+              <div style="font-size:12px;font-weight:600;margin-bottom:4px;opacity:.85;">实际输入 (text)</div>
+              <textarea class="text_pole" data-preview="text" rows="5" readonly style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px;resize:vertical;" placeholder="经过规则过滤后，作为实时建图证据与下一轮查询使用的正文（玩家原样）"></textarea>
+            </div>
           </div>
         </div>
-      </section>
+      </details>
 
       ${legacyVectorBarHtml(inspector)}
 
@@ -426,13 +526,17 @@ function matrixTabHtml() {
         <div class="egm-matrix-head">
           <div>
             <h3 class="egm-section-title" style="margin:0;">知情边界矩阵（谁知道什么）</h3>
-            <div class="egm-hint-text" style="margin-top:2px;">按亲历 / 目击 / 听传 / 推测 / 谣言着色；点击任意已知格子可查看来源或一键忘却该角色的知情记录。</div>
+            <div class="egm-hint-text" style="margin-top:2px;">按亲历 / 目击 / 听传 / 推测 / 谣言着色；点击任意已知角色可查看来源或一键忘却知情记录。</div>
           </div>
-          <div class="egm-actions">
+          <div class="egm-actions egm-matrix-controls">
+            <div class="egm-mx-view-switch" role="group" aria-label="矩阵视图切换">
+              <button type="button" class="egm-pill-btn" data-action="setMatrixView" data-matrix-view="cards">按事实卡片</button>
+              <button type="button" class="egm-pill-btn" data-action="setMatrixView" data-matrix-view="table">矩阵表</button>
+            </div>
             <label class="egm-checkbox-inline">
-              <input type="checkbox" data-wb="matrixOnlySecret"> 仅显示秘密事实
+              <input type="checkbox" data-wb="matrixOnlySecret"> 仅秘密
             </label>
-            <button class="menu_button egm-btn-sm" type="button" data-action="refreshMatrix">刷新矩阵</button>
+            <button class="menu_button egm-btn-sm" type="button" data-action="refreshMatrix">刷新</button>
           </div>
         </div>
         <div class="egm-matrix-legend">
@@ -449,8 +553,14 @@ function matrixTabHtml() {
     </section>`;
 }
 
+function themeSwatchesHtml(activeTheme) {
+    return UI_THEMES.map(t => `<button type="button" class="egm-theme-chip ${activeTheme === t.id ? 'is-active' : ''}" data-action="setUiTheme" data-ui-theme="${t.id}" title="${escapeHtml(t.desc)}"><span class="egm-theme-dot" style="background:${t.swatch}"></span><span>${escapeHtml(t.name)}</span></button>`).join('');
+}
+
 function settingsTabHtml(state = {}) {
     const s = state.settings || {};
+    const uiLayout = resolveUiLayout(state);
+    const uiTheme = resolveUiTheme(state);
     const speakerMode = s.speakerMode || 'follow';
     const activeSpeaker = String(s.activeSpeaker || '');
     const isolationMode = s.isolationMode || 'strict';
@@ -467,6 +577,20 @@ function settingsTabHtml(state = {}) {
     const pluginHiddenCount = Number(state.inspector?.pluginHiddenCount) || 0;
 
     return `<section class="egm-tabpanel" data-tabpanel="settings" role="tabpanel" hidden>
+      <section class="egm-settings-card egm-appearance-card" data-state="appearanceCard">
+        <div class="egm-appearance-head">
+          <h3 class="egm-section-title" style="margin:0;">界面布局与主题外观</h3>
+          <span class="egm-ta-pill is-accent" data-state="activeThemePill">${escapeHtml(themeLabelById(uiTheme))}</span>
+        </div>
+        <div class="egm-layout-switch" role="group" aria-label="界面布局模式">
+          <button type="button" class="egm-pill-btn egm-layout-btn ${uiLayout === 'compact' ? 'is-active' : ''}" data-action="setUiLayout" data-ui-layout="compact">📱 清爽版（移动优先）</button>
+          <button type="button" class="egm-pill-btn egm-layout-btn ${uiLayout === 'classic' ? 'is-active' : ''}" data-action="setUiLayout" data-ui-layout="classic">🖥️ 经典原版（保留）</button>
+        </div>
+        <div class="egm-theme-grid" role="group" aria-label="主题配色">
+          ${themeSwatchesHtml(uiTheme)}
+        </div>
+      </section>
+
       <section class="egm-settings-card">
         <h3 class="egm-section-title">记忆与防串戏规则</h3>
         <div class="egm-settings-grid">
@@ -666,13 +790,18 @@ function logsTabHtml(state = {}) {
             <h3 class="egm-section-title" style="margin:0;">记忆与召回日志</h3>
             <div class="egm-hint-text" style="margin:2px 0 0;font-size:12px;opacity:.78;">记录最近的记忆操作与召回明细；支持调用大模型裁判对召回质量自动/一键四维评分、识别漏召回并导出回放评测集。</div>
           </div>
-          <div class="egm-actions">
+          <div class="egm-actions egm-logs-actions">
             <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="judgePendingLogs" ${judge.running ? 'hidden' : ''}>🤖 AI 评未评分</button>
             <button class="menu_button egm-btn-sm egm-btn-stop" type="button" data-action="stopJudgeLogs" ${judge.running ? '' : 'hidden'}>停止评分</button>
-            <button class="menu_button egm-btn-sm" type="button" data-action="refreshLogs">刷新</button>
-            <button class="menu_button egm-btn-sm" type="button" data-action="exportRatedLogs" title="仅导出已 AI 评分/人工标记的召回记录（可直接喂给 verify_recall_quality.mjs --replay-queries）">导出已评分 (.json)</button>
-            <button class="menu_button egm-btn-sm" type="button" data-action="exportAllLogs">导出全部 (.json)</button>
-            <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="clearLogs">清空日志</button>
+            <div class="egm-logs-more-wrap">
+              <button class="menu_button egm-btn-sm egm-compact-only" type="button" data-action="toggleLogMore">更多 ▾</button>
+              <div class="egm-logs-more-menu" data-state="logMoreMenu" data-open="${logMoreOpen ? 'true' : 'false'}">
+                <button class="menu_button egm-btn-sm" type="button" data-action="refreshLogs">刷新</button>
+                <button class="menu_button egm-btn-sm" type="button" data-action="exportRatedLogs" title="仅导出已 AI 评分/人工标记的召回记录（可直接喂给 verify_recall_quality.mjs --replay-queries）">导出已评分 (.json)</button>
+                <button class="menu_button egm-btn-sm" type="button" data-action="exportAllLogs">导出全部 (.json)</button>
+                <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="clearLogs">清空日志</button>
+              </div>
+            </div>
           </div>
         </div>
         <div class="egm-logs-judge-bar">
@@ -716,7 +845,9 @@ function panelHtml(state = {}) {
     }
     const ta = inspector.transam || {};
     const taOn = Boolean(ta.detected);
-    return `<div id="${ROOT_ID}" class="eg-memory-panel" data-transam="${taOn ? 'on' : 'off'}">
+    const uiLayout = resolveUiLayout(state);
+    const uiTheme = resolveUiTheme(state);
+    return `<div id="${ROOT_ID}" class="eg-memory-panel" data-transam="${taOn ? 'on' : 'off'}" data-ui-layout="${uiLayout}" data-ui-theme="${uiTheme}">
       <header class="egm-header">
         <div class="egm-header-left">
           <div class="egm-head-haro" aria-hidden="true">
@@ -728,7 +859,10 @@ function panelHtml(state = {}) {
               <span class="egm-kicker">HARO · MEMORY BANK</span>
               <span class="egm-ta-tier-pill" data-state="headerTaBadge" ${taOn ? '' : 'hidden'}>${taOn ? escapeHtml(`TRANS-AM ${ta.presetVersion || ''} ${ta.activeTier || ''}`.trim()) : ''}</span>
             </div>
-            <strong class="egm-title">哈罗记忆库</strong>
+            <div class="egm-title-line">
+              <strong class="egm-title">哈罗记忆库</strong>
+              <span class="egm-ta-tier-pill egm-compact-only" data-state="headerTaBadgeCompact" ${taOn ? '' : 'hidden'}>${taOn ? escapeHtml(`TRANS-AM ${ta.activeTier || ta.presetVersion || ''}`.trim()) : ''}</span>
+            </div>
             <div class="egm-subtitle">
               <span data-state="chat" title="${escapeHtml(chatLabel)}">${escapeHtml(chatLabel)}</span>
               <span class="egm-dot" aria-hidden="true">·</span>
@@ -738,17 +872,27 @@ function panelHtml(state = {}) {
         </div>
         <div class="egm-header-right">
           <span class="egm-notice" data-state="notice" aria-live="polite"></span>
-          <button class="egm-close" type="button" aria-label="关闭">×</button>
+          <div class="egm-quick-tools">
+            <div class="egm-theme-pop-wrap">
+              <button class="egm-icon-btn" type="button" data-action="toggleQuickTheme" title="快速切换主题配色" aria-label="切换主题">🎨</button>
+              <div class="egm-theme-popover" data-state="quickThemeMenu" data-open="${quickThemeOpen ? 'true' : 'false'}">
+                <div class="egm-theme-pop-title">切换主题配色</div>
+                <div class="egm-theme-pop-grid">${themeSwatchesHtml(uiTheme)}</div>
+              </div>
+            </div>
+            <button class="egm-icon-btn egm-layout-quick-btn" type="button" data-action="toggleUiLayout" data-state="quickLayoutBtn" title="${uiLayout === 'compact' ? '切换回经典原版界面' : '切换到清爽移动版界面'}">${uiLayout === 'compact' ? '原版' : '新版'}</button>
+            <button class="egm-close" type="button" aria-label="关闭">×</button>
+          </div>
         </div>
       </header>
       <div class="egm-bridge-banner" data-state="bridgeBanner" hidden></div>
       <nav class="egm-tabs" role="tablist" aria-label="记忆中心分栏">
-        <button class="egm-tab" type="button" role="tab" data-tab="overview" aria-selected="false">总览</button>
-        <button class="egm-tab" type="button" role="tab" data-tab="memories" aria-selected="true">角色记忆</button>
-        <button class="egm-tab" type="button" role="tab" data-tab="matrix" aria-selected="false">知情矩阵</button>
-        <button class="egm-tab" type="button" role="tab" data-tab="logs" aria-selected="false">日志</button>
-        <button class="egm-tab" type="button" role="tab" data-tab="backfill" aria-selected="false">老存档回填</button>
-        <button class="egm-tab" type="button" role="tab" data-tab="settings" aria-selected="false">设置与备份</button>
+        <button class="egm-tab" type="button" role="tab" data-tab="overview" aria-selected="false"><span class="egm-tab-classic">总览</span><span class="egm-tab-compact">总览</span><span class="egm-tab-badge" data-tab-dot="overview" hidden></span></button>
+        <button class="egm-tab" type="button" role="tab" data-tab="memories" aria-selected="true"><span class="egm-tab-classic">角色记忆</span><span class="egm-tab-compact">记忆</span><span class="egm-tab-badge" data-tab-dot="memories" hidden></span></button>
+        <button class="egm-tab" type="button" role="tab" data-tab="matrix" aria-selected="false"><span class="egm-tab-classic">知情矩阵</span><span class="egm-tab-compact">矩阵</span></button>
+        <button class="egm-tab" type="button" role="tab" data-tab="logs" aria-selected="false"><span class="egm-tab-classic">日志</span><span class="egm-tab-compact">日志</span><span class="egm-tab-badge is-info" data-tab-dot="logs" hidden></span></button>
+        <button class="egm-tab" type="button" role="tab" data-tab="backfill" aria-selected="false"><span class="egm-tab-classic">老存档回填</span><span class="egm-tab-compact">回填</span></button>
+        <button class="egm-tab" type="button" role="tab" data-tab="settings" aria-selected="false"><span class="egm-tab-classic">设置与备份</span><span class="egm-tab-compact">设置</span></button>
       </nav>
       <div class="egm-body">
         ${overviewTabHtml()}
@@ -818,7 +962,15 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         excludedList.textContent=names.length?'已排除自动登记：'+names.join('、')+'。手动添加同名角色可重新登记（旧个人记忆不恢复）。':'删除人物后不会自动重新登记；不会删除其他角色的记忆。';
     }
     const management=panel.querySelector('[data-wb="npcManagement"]');
-    if(management) management.hidden=!state.hasChat;
+    if(management) {
+        management.hidden=!state.hasChat;
+        management.dataset.open = addNpcOpen ? 'true' : 'false';
+    }
+    const manageDrawer = panel.querySelector('[data-wb="npcManageDrawer"]');
+    const drawerOpenNow = Boolean(npcManageOpen || state.npcRepairTarget);
+    if (manageDrawer) manageDrawer.dataset.open = drawerOpenNow ? 'true' : 'false';
+    const manageBtn = panel.querySelector('[data-wb="npcManageBtn"]');
+    if (manageBtn) manageBtn.textContent = drawerOpenNow ? '收起 ▴' : '管理 ▾';
     const deleteBtn=panel.querySelector('[data-action="deleteNpc"]');
     if(deleteBtn) deleteBtn.disabled=!npcs.length||!state.hasChat||Boolean(state.running);
     const repairBtn=panel.querySelector('[data-action="repairNpc"]');
@@ -891,17 +1043,30 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             .join('');
 
         if (pillsNode) {
-            pillsNode.innerHTML = npcs.map(n => {
+            const npcButtons = npcs.map(n => {
                 const inspectedNpc = getInspectedNpc(n.id);
                 const count = Array.isArray(inspectedNpc?.items) ? inspectedNpc.items.length : 0;
                 const isActive = n.id === selectedNpcId;
                 return `<button type="button" class="egm-npc-pill ${isActive ? 'is-active' : ''}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}">${escapeHtml(n.name || n.id)} <span class="egm-pill-count">${count}</span></button>`;
             }).join('');
+            const addPill = state.hasChat
+                ? `<button type="button" class="egm-npc-pill egm-npc-add-pill egm-compact-only" data-action="toggleAddNpc" title="手动登记新角色">＋ 新增</button>`
+                : '';
+            pillsNode.innerHTML = npcButtons + addPill;
         }
 
         const currentNpc = npcs.find(n => n.id === selectedNpcId) || {};
         const aliases = inspected?.aliases ?? currentNpc.aliases ?? [];
         const abilities = inspected?.abilities ?? currentNpc.abilities ?? [];
+        const compactName = panel.querySelector('[data-wb="npcCompactName"]');
+        if (compactName) compactName.textContent = currentNpc.name || selectedNpcId || '';
+        const compactSub = panel.querySelector('[data-wb="npcCompactSub"]');
+        if (compactSub) {
+            const pieces = [];
+            if (aliases.length) pieces.push(`别名: ${aliases.slice(0, 3).join('、')}${aliases.length > 3 ? '…' : ''}`);
+            if (abilities.length) pieces.push(`专长: ${abilities.slice(0, 2).join('、')}`);
+            compactSub.textContent = pieces.length ? pieces.join(' · ') : '暂无别名与专长，点右侧可编辑/合并/补缺';
+        }
         if (aliasesInput && document.activeElement !== aliasesInput) {
             aliasesInput.value = aliases.join(', ');
         }
@@ -1189,6 +1354,19 @@ async function saveApisFromPanel(noticeText = '✓ 接口设置已保存', onlyK
 }
 
 async function handleClick(event) {
+    const panel = root();
+    if (panel) {
+        if (quickThemeOpen && !event.target.closest('.egm-theme-pop-wrap')) {
+            quickThemeOpen = false;
+            const qm = panel.querySelector('[data-state="quickThemeMenu"]');
+            if (qm) qm.dataset.open = 'false';
+        }
+        if (logMoreOpen && !event.target.closest('.egm-logs-more-wrap')) {
+            logMoreOpen = false;
+            const lm = panel.querySelector('[data-state="logMoreMenu"]');
+            if (lm) lm.dataset.open = 'false';
+        }
+    }
     const tabBtn = event.target.closest('[role="tab"]');
     if (tabBtn) {
         switchTab(tabBtn.dataset.tab);
@@ -1202,6 +1380,87 @@ async function handleClick(event) {
     }
     const action = button.dataset.action;
     try {
+        if (action === 'toggleQuickTheme') {
+            quickThemeOpen = !quickThemeOpen;
+            const qm = panel?.querySelector('[data-state="quickThemeMenu"]');
+            if (qm) qm.dataset.open = quickThemeOpen ? 'true' : 'false';
+            return;
+        }
+        if (action === 'setUiTheme') {
+            const nextTheme = button.dataset.uiTheme || 'auto';
+            if (!VALID_UI_THEMES.has(nextTheme)) return;
+            fallbackUiTheme = nextTheme;
+            quickThemeOpen = false;
+            if (panel) {
+                panel.dataset.uiTheme = nextTheme;
+                const qm = panel.querySelector('[data-state="quickThemeMenu"]');
+                if (qm) qm.dataset.open = 'false';
+            }
+            await actions?.saveConfig?.({ uiTheme: nextTheme });
+            setNotice(`✓ 已切换主题：${themeLabelById(nextTheme)}`, 'ok');
+            refreshMemoryPanel();
+            return;
+        }
+        if (action === 'setUiLayout' || action === 'toggleUiLayout') {
+            const cur = getCurrentLayout();
+            const nextLayout = action === 'toggleUiLayout'
+                ? (cur === 'compact' ? 'classic' : 'compact')
+                : (UI_LAYOUTS.has(button.dataset.uiLayout) ? button.dataset.uiLayout : 'compact');
+            fallbackUiLayout = nextLayout;
+            matrixViewMode = '';
+            logMoreOpen = false;
+            quickThemeOpen = false;
+            if (panel) {
+                panel.dataset.uiLayout = nextLayout;
+                panel.querySelectorAll('details[data-fold]').forEach(el => {
+                    el.open = nextLayout === 'classic';
+                });
+            }
+            await actions?.saveConfig?.({ uiLayout: nextLayout });
+            setNotice(nextLayout === 'classic' ? '✓ 已切回「经典原版」界面' : '✓ 已切换为「清爽移动版」界面', 'ok');
+            refreshMemoryPanel();
+            return;
+        }
+        if (action === 'toggleAddNpc') {
+            addNpcOpen = !addNpcOpen;
+            const mgmt = panel?.querySelector('[data-wb="npcManagement"]');
+            if (mgmt) mgmt.dataset.open = addNpcOpen ? 'true' : 'false';
+            if (addNpcOpen) panel?.querySelector('[data-wb="newNpcName"]')?.focus?.();
+            return;
+        }
+        if (action === 'toggleNpcManage') {
+            npcManageOpen = !npcManageOpen;
+            const drawer = panel?.querySelector('[data-wb="npcManageDrawer"]');
+            const btn = panel?.querySelector('[data-wb="npcManageBtn"]');
+            if (drawer) drawer.dataset.open = npcManageOpen ? 'true' : 'false';
+            if (btn) btn.textContent = npcManageOpen ? '收起 ▴' : '管理 ▾';
+            return;
+        }
+        if (action === 'toggleApiCard') {
+            const kind = button.dataset.kind;
+            if (kind === 'summary' || kind === 'vector') {
+                apiExpandedState[kind] = !apiExpandedState[kind];
+                const sec = panel?.querySelector(`[data-api="${kind}"]`);
+                if (sec) {
+                    sec.dataset.expanded = apiExpandedState[kind] ? 'true' : 'false';
+                    const tbtn = sec.querySelector('[data-state="apiToggleBtn"]');
+                    if (tbtn) tbtn.textContent = apiExpandedState[kind] ? '收起 ▴' : '配置 ▾';
+                }
+            }
+            return;
+        }
+        if (action === 'setMatrixView') {
+            const nextView = button.dataset.matrixView === 'table' ? 'table' : 'cards';
+            matrixViewMode = nextView;
+            renderMatrixTab();
+            return;
+        }
+        if (action === 'toggleLogMore') {
+            logMoreOpen = !logMoreOpen;
+            const lm = panel?.querySelector('[data-state="logMoreMenu"]');
+            if (lm) lm.dataset.open = logMoreOpen ? 'true' : 'false';
+            return;
+        }
         if (action === 'vault-unlock' || action.startsWith('provider-')) {
             const kind=button.dataset.kind, section=root()?.querySelector(`[data-api="${kind}"]`);
             if(!section) return;
@@ -1249,6 +1508,8 @@ async function handleClick(event) {
             if (field('rememberDirect')) field('rememberDirect').checked = true;
             if (field('clearKey')) field('clearKey').checked = false;
             updateApiVisibility(section);
+            apiExpandedState.summary = true;
+            section.dataset.expanded = 'true';
             apiDirty.summary = true;
             setNotice(`✓ 已读取三红副 API（${cfg.model || cfg.baseUrl}），请点击「保存接口设置」生效`, 'ok', 5000);
             refreshMemoryPanel();
@@ -1359,11 +1620,13 @@ async function handleClick(event) {
             return;
         }
         if (action === 'refreshLogs') {
+            logMoreOpen = false;
             renderLogsTab();
             setNotice('✓ 日志已刷新', 'ok');
             return;
         }
         if (action === 'clearLogs') {
+            logMoreOpen = false;
             if (!globalThis.confirm('清空当前聊天的所有记忆操作与召回评分日志？不影响图谱记忆本身。')) return;
             actions?.clearLogs?.();
             logDetailOpenState.clear();
@@ -1373,6 +1636,7 @@ async function handleClick(event) {
             return;
         }
         if (action === 'exportRatedLogs' || action === 'exportAllLogs') {
+            logMoreOpen = false;
             const onlyRated = action === 'exportRatedLogs';
             if (!actions?.exportRecallLogs) throw new Error('当前版本暂不支持导出日志');
             const exported = actions.exportRecallLogs({ onlyRated });
@@ -1503,6 +1767,7 @@ async function handleClick(event) {
             const id=await actions.addNpc(input?.value||'');
             if(!id) throw Error('添加失败，聊天可能已经切换');
             selectedNpcId=id;
+            addNpcOpen=false;
             if(input) input.value='';
             setNotice('✓ 已登记人物「'+id+'」','ok');
             refreshMemoryPanel(); return;
@@ -2011,10 +2276,12 @@ function renderOverviewTab(panel, state) {
     if (statsNode) {
         const activeSpeaker = inspector.activeSpeaker || '群像 / 未锁定';
         const timeline = inspector.timeAnchor?.currentLabel || '未建立';
+        const hiddenCount = Number(inspector.pluginHiddenCount) || 0;
         statsNode.innerHTML = `
           <div class="egm-stat-box"><span class="egm-stat-k">当前发言角色</span><strong class="egm-stat-v">${escapeHtml(activeSpeaker)}</strong></div>
           <div class="egm-stat-box"><span class="egm-stat-k">已登记人物 / 事实</span><strong class="egm-stat-v">${Array.isArray(inspector.npcs) ? inspector.npcs.length : 0} / ${Number(inspector.factCount) || 0}</strong></div>
-          <div class="egm-stat-box"><span class="egm-stat-k">覆盖楼层 / 故事时钟</span><strong class="egm-stat-v">${Number(inspector.coveredFloorCount) || 0} 楼 · ${escapeHtml(timeline)}</strong></div>
+          <div class="egm-stat-box"><span class="egm-stat-k">覆盖楼层 / 时钟</span><strong class="egm-stat-v">${Number(inspector.coveredFloorCount) || 0} 楼 · ${escapeHtml(timeline)}</strong></div>
+          <div class="egm-stat-box"><span class="egm-stat-k">小幽灵隐藏</span><strong class="egm-stat-v">${hiddenCount} 楼</strong></div>
         `;
     }
     const taPillsNode = panel.querySelector('[data-state="overviewTaPills"]');
@@ -2067,6 +2334,10 @@ function renderMatrixTab() {
     if (!panel || typeof actions?.inspectMatrix !== 'function') return;
     const wrap = panel.querySelector('[data-state="matrixTable"]');
     if (!wrap) return;
+    const effectiveView = matrixViewMode || (getCurrentLayout() === 'compact' ? 'cards' : 'table');
+    panel.querySelectorAll('[data-action="setMatrixView"]').forEach(btn => {
+        btn.classList.toggle('is-active', btn.dataset.matrixView === effectiveView);
+    });
     const data = actions.inspectMatrix(40, { onlySecret: matrixOnlySecret });
     const npcs = data?.npcs || [];
     const facts = data?.facts || [];
@@ -2090,6 +2361,36 @@ function renderMatrixTab() {
         if (cell.sourceType === 'RUMOR_FALSE') return '谣';
         return cell.distorted ? '传*' : '传';
     };
+    if (effectiveView === 'cards') {
+        const cardsHtml = facts.map(f => {
+            const knownChips = [];
+            let unknownCount = 0;
+            for (const n of npcs) {
+                const c = f.cells[n.id];
+                if (!c) {
+                    unknownCount++;
+                    continue;
+                }
+                const lbl = sourceTypeLabel(c.sourceType, c.sourceNpc);
+                const shownText = c.distortedContent || f.content;
+                knownChips.push(`<button type="button" class="egm-mx-chip ${cellCls(c)}" data-action="matrixCell" data-npc-id="${escapeHtml(n.id)}" data-fact-id="${escapeHtml(f.factId)}" data-floor="${escapeHtml(String(f.messageId))}" data-source-label="${escapeHtml(lbl)}" data-fact-text="${escapeHtml(shownText)}" title="${escapeHtml(`${n.name} · ${lbl}：${shownText}`)}">${escapeHtml(n.name)} · ${cellShort(c)}</button>`);
+            }
+            if (unknownCount > 0) {
+                knownChips.push(`<span class="egm-mx-chip is-none">${unknownCount} 位未知</span>`);
+            }
+            const badges = `${f.isSecret ? '<span class="egm-badge egm-badge-secret">🔒 秘密</span>' : ''}${f.sourceDeleted ? '<span class="egm-badge egm-badge-conflict" title="来源归档因删楼已失效">🗑️ 已失效</span>' : ''}`;
+            return `<article class="egm-mx-card">
+              <div class="egm-mx-card-head">
+                <span class="egm-mx-floor">#${escapeHtml(String(f.messageId))}楼</span>
+                ${badges}
+              </div>
+              <div class="egm-mx-card-text">${escapeHtml(f.content)}</div>
+              <div class="egm-mx-card-chips">${knownChips.join('')}</div>
+            </article>`;
+        }).join('');
+        wrap.innerHTML = `<div class="egm-mx-cards">${cardsHtml}</div>`;
+        return;
+    }
     const headCols = npcs.map(n => `<th title="${escapeHtml(n.name)}">${escapeHtml(n.name)}</th>`).join('');
     const bodyRows = facts.map(f => {
         const cells = npcs.map(n => {
@@ -2352,7 +2653,7 @@ function renderLogsTab() {
         const items = Array.isArray(entry.items) ? entry.items : [];
         const runnerUpsCount = Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.length : 0;
         const isLow = isLogLowRated(entry);
-        const defaultOpenDetails = renderedRecalls <= 2 || isLow;
+        const defaultOpenDetails = getCurrentLayout() === 'compact' ? isLow : (renderedRecalls <= 2 || isLow);
         const detailsOpen = logDetailOpenState.has(entry.id) ? Boolean(logDetailOpenState.get(entry.id)) : defaultOpenDetails;
         const promptOpen = Boolean(logPromptOpenState.get(entry.id));
 
@@ -2551,7 +2852,25 @@ export function refreshMemoryPanel() {
 
     const ta = inspector.transam;
     panel.dataset.transam = ta?.detected ? 'on' : 'off';
+    const uiLayout = resolveUiLayout(state);
+    const uiTheme = resolveUiTheme(state);
+    panel.dataset.uiLayout = uiLayout;
+    panel.dataset.uiTheme = uiTheme;
+    const quickLayoutBtn = panel.querySelector('[data-state="quickLayoutBtn"]');
+    if (quickLayoutBtn) {
+        quickLayoutBtn.textContent = uiLayout === 'compact' ? '原版' : '新版';
+        quickLayoutBtn.title = uiLayout === 'compact' ? '切换回经典原版界面' : '切换到清爽移动版界面';
+    }
+    const activeThemePill = panel.querySelector('[data-state="activeThemePill"]');
+    if (activeThemePill) activeThemePill.textContent = themeLabelById(uiTheme);
+    panel.querySelectorAll('[data-action="setUiLayout"]').forEach(btn => {
+        btn.classList.toggle('is-active', btn.dataset.uiLayout === uiLayout);
+    });
+    panel.querySelectorAll('[data-action="setUiTheme"]').forEach(btn => {
+        btn.classList.toggle('is-active', btn.dataset.uiTheme === uiTheme);
+    });
     const headerTaBadge = panel.querySelector('[data-state="headerTaBadge"]');
+    const headerTaBadgeCompact = panel.querySelector('[data-state="headerTaBadgeCompact"]');
     if (headerTaBadge) {
         headerTaBadge.hidden = !ta?.detected;
         if (ta?.detected) {
@@ -2561,6 +2880,29 @@ export function refreshMemoryPanel() {
                 headerTaBadge.style.color = ta.tierColor;
             }
         }
+    }
+    if (headerTaBadgeCompact) {
+        headerTaBadgeCompact.hidden = !ta?.detected;
+        if (ta?.detected) {
+            headerTaBadgeCompact.textContent = `TRANS-AM ${ta.activeTier || ta.presetVersion || ''}`.trim();
+            if (ta.tierColor) {
+                headerTaBadgeCompact.style.borderColor = ta.tierColor;
+                headerTaBadgeCompact.style.color = ta.tierColor;
+            }
+        }
+    }
+    const logSummarySnap = typeof actions?.getLogs === 'function' ? (actions.getLogs()?.summary || {}) : {};
+    const ovDot = panel.querySelector('[data-tab-dot="overview"]');
+    if (ovDot) ovDot.hidden = !(ta?.pendingSync || (ta?.detected && !ta?.patched && ta?.blockingHiddenFloors?.length) || (ta?.report?.stale > 0));
+    const logsDot = panel.querySelector('[data-tab-dot="logs"]');
+    if (logsDot) logsDot.hidden = !((logSummarySnap.unratedRecallCount || 0) > 0);
+    const memDot = panel.querySelector('[data-tab-dot="memories"]');
+    if (memDot) {
+        const hasPendingCand = Array.isArray(inspector.npcs) && inspector.npcs.some(n => {
+            const ins = actions?.inspectNpc?.(n.id);
+            return Array.isArray(ins?.aliasCandidates) && ins.aliasCandidates.length > 0;
+        });
+        memDot.hidden = !hasPendingCand;
     }
     renderBridgeBanner(panel, inspector);
 
@@ -2704,9 +3046,24 @@ export function refreshMemoryPanel() {
         if(status) status.textContent = state.keyStatus?.[kind] || '';
         const legacy = panel.querySelector(`[data-api="${kind}"] [data-state="legacyVault"]`);
         if (legacy) legacy.hidden = !state[kind+'Api']?.vault;
-        if (apiDirty[kind]) continue;
         const apiCfg = kind === 'summary' ? state.summaryApi : state.vectorApi;
         const section = panel.querySelector(`[data-api="${kind}"]`);
+        if (section) {
+            const expanded = Boolean(apiExpandedState[kind] || apiDirty[kind]);
+            section.dataset.expanded = expanded ? 'true' : 'false';
+            const briefNode = section.querySelector('[data-state="apiBrief"]');
+            if (briefNode) briefNode.textContent = apiBriefText(kind, apiCfg, state);
+            const pillNode = section.querySelector('[data-state="apiPill"]');
+            if (pillNode) {
+                const mode = apiCfg?.mode || (kind === 'vector' ? 'disabled' : 'tavern');
+                const ok = mode !== 'disabled' && (mode !== 'openai-compatible' || Boolean(apiCfg?.model || apiCfg?.baseUrl));
+                pillNode.textContent = apiDirty[kind] ? '未保存' : (mode === 'disabled' ? '已关闭' : (ok ? '就绪' : '待配'));
+                pillNode.className = `egm-ta-pill ${apiDirty[kind] ? 'is-warn' : (ok ? 'is-ok' : '')}`;
+            }
+            const toggleBtn = section.querySelector('[data-state="apiToggleBtn"]');
+            if (toggleBtn) toggleBtn.textContent = expanded ? '收起 ▴' : '配置 ▾';
+        }
+        if (apiDirty[kind]) continue;
         const fmtSelect = section?.querySelector('[data-field="apiFormat"]');
         if (fmtSelect && document.activeElement !== fmtSelect) {
             const nextFmt = ['auto', 'openai', 'google'].includes(apiCfg?.apiFormat) ? apiCfg.apiFormat : 'auto';
@@ -2808,7 +3165,14 @@ export function openMemoryCenter(initialTab = 'memories') {
     apiDirty = { summary: false, vector: false };
     pendingMetaSave = null;
     selectedNpcId = '';
+    matrixViewMode = '';
     matrixDetailChatId = '';
+    npcManageOpen = false;
+    addNpcOpen = false;
+    logMoreOpen = false;
+    quickThemeOpen = false;
+    apiExpandedState.summary = false;
+    apiExpandedState.vector = false;
     logDetailOpenState.clear();
     logPromptOpenState.clear();
     resetClearConfirm();
