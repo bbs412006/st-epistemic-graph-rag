@@ -605,6 +605,7 @@ export class LongTermEpistemicGraph {
         this.npcs = new Map();             // npcId -> { id, name, aliases, abilities? }
         this.entities = new Map();         // entityName -> Set<factId>
         this.factsByFloor = new Map();     // floorIndex -> Set<factId>
+        this.factsByStateKey = new Map();  // normalizedStateKey -> Set<factId>
         this.events = new Map();           // eventId -> { id, messageId, timestamp, location, participants, summary, floorStamp, userMsgPresent, backfill? }
         this.facts = new Map();            // factId -> { id, shortId, eventId, messageId, timestamp, content, anchor, entities[], keywords[], supersededBy, supersedesFactId, isSecret, subtle, inferenceTarget, requiresAbilities, embedding, embeddingSpace }
         this.knowledgeEdges = new Map();   // npcId -> Map<factId, { factId, sourceType, sourceNpc, learnedAtMsg, confidence, distortedContent, distortedEmbedding?, distortedEmbeddingSpace?, conflictRumor?, basisFactIds?, noticedCue? }>
@@ -1861,14 +1862,300 @@ export class LongTermEpistemicGraph {
         return this.removeFact(drop.id);
     }
 
+    _normalizeStateKey(state) {
+        if (!state || typeof state !== 'object') return '';
+        const rawEnt = typeof state.entity === 'string' ? state.entity.trim() : '';
+        const rawField = typeof state.field === 'string' ? state.field.trim() : '';
+        if (!rawEnt || !rawField) return '';
+        const canonEnt = this.resolveNpcId(rawEnt) || rawEnt;
+        return `${canonEnt.toLowerCase()}::${rawField.toLowerCase()}`;
+    }
+
+    _indexFactState(fact) {
+        if (!fact?.id || !fact.state) return '';
+        const key = this._normalizeStateKey(fact.state);
+        if (!key) return '';
+        if (!this.factsByStateKey) this.factsByStateKey = new Map();
+        if (!this.factsByStateKey.has(key)) this.factsByStateKey.set(key, new Set());
+        this.factsByStateKey.get(key).add(fact.id);
+        return key;
+    }
+
+    _isFactSourceDeleted(fact) {
+        if (!fact) return false;
+        const ev = this.events.get(fact.eventId);
+        return Boolean(ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted);
+    }
+
+    _hasSupersessionPath(startId, targetId) {
+        if (!startId || !targetId) return false;
+        const seen = new Set();
+        let curId = startId;
+        while (curId && !seen.has(curId)) {
+            if (curId === targetId) return true;
+            seen.add(curId);
+            curId = this.facts.get(curId)?.supersedesFactId || null;
+        }
+        return false;
+    }
+
+    _factOrderCmp(a, b) {
+        return (Number(a?.messageId) - Number(b?.messageId))
+            || ((Number(a?.orderIndex) || 0) - (Number(b?.orderIndex) || 0))
+            || String(a?.id || '').localeCompare(String(b?.id || ''));
+    }
+
+    _hasExplicitFlashbackTag(fact) {
+        const ts = typeof fact?.timestamp === 'string' ? fact.timestamp.trim() : '';
+        if (!ts) return false;
+        return /(?:回忆|闪回|flashback)/i.test(ts);
+    }
+
+    _isUnnumberedFlashback(fact) {
+        const ts = typeof fact?.timestamp === 'string' ? fact.timestamp.trim() : '';
+        if (!ts) return false;
+        if (parseStoryDayKey(ts)) return false;
+        return /(?:回忆|闪回|多年前|几年前|\d+\s*年前|[一二三四五六七八九十百两]+\s*年前|昔日|往事|当初|前世|幼时|少年时|童年|flashback)/i.test(ts);
+    }
+
+    _compareStoryTimes(a, b) {
+        const tsA = typeof a?.timestamp === 'string' ? a.timestamp.trim() : '';
+        const tsB = typeof b?.timestamp === 'string' ? b.timestamp.trim() : '';
+        if (!tsA || !tsB) return null;
+        const ka = parseStoryDayKey(tsA);
+        const kb = parseStoryDayKey(tsB, ka?.kind === 'gregorian' ? ka.year : null);
+        if (!ka || !kb) return null;
+        const kaResolved = (ka.kind === 'monthday' && kb.kind === 'gregorian')
+            ? (parseStoryDayKey(tsA, kb.year) || ka)
+            : ka;
+        let dayDiff = null;
+        if (kaResolved.kind === 'day' && kb.kind === 'day') {
+            dayDiff = kaResolved.day - kb.day;
+        } else if ((kaResolved.kind === 'gregorian' || kaResolved.kind === 'monthday') && (kb.kind === 'gregorian' || kb.kind === 'monthday')) {
+            dayDiff = kaResolved.epochDays - kb.epochDays;
+        } else {
+            return null;
+        }
+        if (dayDiff !== 0) return dayDiff < 0 ? -1 : 1;
+        if (kaResolved.periodRank !== null && kb.periodRank !== null && kaResolved.periodRank !== kb.periodRank) {
+            return kaResolved.periodRank < kb.periodRank ? -1 : 1;
+        }
+        return 0;
+    }
+
+    _compareStateChronology(a, b) {
+        const stCmp = this._compareStoryTimes(a, b);
+        if (stCmp !== null && stCmp !== 0) return stCmp;
+        return this._factOrderCmp(a, b);
+    }
+
+    _collectConnectedChain(startFact) {
+        const nodes = new Map();
+        const queue = [];
+        if (startFact && this.facts.has(startFact.id)) {
+            nodes.set(startFact.id, startFact);
+            queue.push(startFact);
+        }
+        while (queue.length) {
+            const cur = queue.shift();
+            if (cur.supersedesFactId && this.facts.has(cur.supersedesFactId) && !nodes.has(cur.supersedesFactId)) {
+                const prev = this.facts.get(cur.supersedesFactId);
+                nodes.set(prev.id, prev);
+                queue.push(prev);
+            }
+            if (cur.supersededBy && this.facts.has(cur.supersededBy) && !nodes.has(cur.supersededBy)) {
+                const next = this.facts.get(cur.supersededBy);
+                nodes.set(next.id, next);
+                queue.push(next);
+            }
+        }
+        return nodes;
+    }
+
+    _linkSupersessionSafe(newer, older, { forceOrderPair = false } = {}) {
+        if (!newer || !older || newer.id === older.id) return false;
+        if (this._hasSupersessionPath(newer.id, older.id)) return false;
+        if (this._hasSupersessionPath(older.id, newer.id)) return false;
+
+        // 收集两条既有链的全部连通节点；若已属同一连通链则直接拒绝防环
+        const chainA = this._collectConnectedChain(newer);
+        if (chainA.has(older.id)) return false;
+        const chainB = this._collectConnectedChain(older);
+
+        // 保留任何指向库外缺失前驱的指针（避免静默抹掉 missing_predecessor 审计记录）
+        const externalTailById = new Map();
+        const merged = [...chainA.values(), ...chainB.values()];
+        for (const f of merged) {
+            if (f.supersedesFactId && !this.facts.has(f.supersedesFactId)) {
+                externalTailById.set(f.id, f.supersedesFactId);
+            }
+        }
+
+        // 若是显式裁决冲突（forceOrderPair），且两者同楼层或无明确时间先后，强制保证 older 排在 newer 之前
+        const sameTurnManual = forceOrderPair && (
+            (this._compareStoryTimes(older, newer) === 0 || this._compareStoryTimes(older, newer) === null) &&
+            Number(older.messageId) === Number(newer.messageId)
+        );
+        merged.sort((a, b) => {
+            if (sameTurnManual) {
+                if (a.id === older.id && b.id === newer.id) return -1;
+                if (a.id === newer.id && b.id === older.id) return 1;
+            }
+            return this._compareStateChronology(a, b);
+        });
+
+        // 若显式要求 newer 覆盖 older，但合并后时间顺序把 older 排在了 newer 之后，拒绝错误倒置
+        if (forceOrderPair) {
+            const idxOlder = merged.findIndex(f => f.id === older.id);
+            const idxNewer = merged.findIndex(f => f.id === newer.id);
+            if (idxOlder > idxNewer) return false;
+        }
+
+        // 全链双向互逆重连，彻底杜绝残留单向指针或抛弃中间前驱链
+        for (let i = 0; i < merged.length; i++) {
+            const cur = merged[i];
+            const prev = i > 0 ? merged[i - 1] : null;
+            const next = i + 1 < merged.length ? merged[i + 1] : null;
+            cur.supersedesFactId = prev ? prev.id : (externalTailById.get(cur.id) || null);
+            cur.supersededBy = next ? next.id : null;
+        }
+        return true;
+    }
+
+    _doesVisibleEdgeConveyStateSupersession(prevFact, nextVisible) {
+        if (!nextVisible || !nextVisible.edge || nextVisible.edge.sourceType === 'RUMOR_FALSE') return false;
+        const distorted = typeof nextVisible.edge.distortedContent === 'string'
+            ? nextVisible.edge.distortedContent.trim()
+            : '';
+        // 完整无失真知情：直接按新事实覆盖旧状态
+        if (!distorted) return true;
+
+        // 部分披露 / 失真转述：仅当角色可见的转述文本确实传达了对应实体与状态变化时才将旧认知退为历史
+        const dLow = distorted.toLowerCase();
+        const nextFact = nextVisible.fact;
+        const stateObj = nextFact?.state || prevFact?.state || null;
+        if (stateObj) {
+            const rawEnt = String(stateObj.entity || '').trim();
+            const canonEnt = this.resolveNpcId(rawEnt) || rawEnt;
+            const entCandidates = new Set([rawEnt, canonEnt].filter(Boolean));
+            const npcRec = canonEnt ? this.npcs.get(canonEnt) : null;
+            if (npcRec) {
+                if (npcRec.name) entCandidates.add(npcRec.name);
+                for (const al of npcRec.aliases || []) if (al) entCandidates.add(al);
+            }
+            const mentionsEntity = [...entCandidates].some(name => name && dLow.includes(String(name).toLowerCase()));
+            if (!mentionsEntity) return false;
+
+            const nextVal = String(nextFact?.state?.value || '').trim();
+            if (nextVal) {
+                const vLow = nextVal.toLowerCase();
+                if (dLow.includes(vLow)) return true;
+                const valTokens = words(nextVal, null).filter(t => t.length >= 2);
+                if (valTokens.length && valTokens.some(t => dLow.includes(t))) return true;
+                return false;
+            }
+            return true;
+        }
+        const prevEnts = Array.isArray(prevFact?.entities) ? prevFact.entities.filter(Boolean) : [];
+        if (prevEnts.length) {
+            return prevEnts.some(ent => dLow.includes(String(ent).toLowerCase()));
+        }
+        return false;
+    }
+
     resolveAuditConflict(newerFactId, olderFactId) {
         const newer = this.resolveFactRef(newerFactId);
         const older = this.resolveFactRef(olderFactId);
         if (!newer || !older || newer.id === older.id) return false;
-        newer.supersedesFactId = older.id;
-        older.supersededBy = newer.id;
+        const ok = this._linkSupersessionSafe(newer, older, { forceOrderPair: true });
+        if (!ok) return false;
+        this.invalidateChaptersByFactIds(new Set([newer.id, older.id]));
         this.rebuildDerivedIndexes();
         return true;
+    }
+
+    chainStateEvolution(factIds = []) {
+        const ids = Array.isArray(factIds) ? factIds : [];
+        if (ids.length < 2) return { changed: false, linkedCount: 0 };
+        const unique = new Map();
+        let expectedStateKey = '';
+        for (const ref of ids) {
+            const f = this.resolveFactRef(ref);
+            // 严格重验：所有缓存 ID 必须仍存在、未失效、带有 state 且属于同一个规范 (实体, 属性) 键
+            if (!f || this._isFactSourceDeleted(f) || !f.state) {
+                return { changed: false, linkedCount: 0 };
+            }
+            const stKey = this._normalizeStateKey(f.state);
+            if (!stKey) return { changed: false, linkedCount: 0 };
+            if (!expectedStateKey) expectedStateKey = stKey;
+            else if (stKey !== expectedStateKey) return { changed: false, linkedCount: 0 };
+            unique.set(f.id, f);
+        }
+        const sorted = [...unique.values()].sort((a, b) => this._compareStateChronology(a, b));
+        if (sorted.length < 2) return { changed: false, linkedCount: 0 };
+        // 必须跨至少两个不同楼层（同楼层矛盾走冲突裁决，不走演进串链）
+        const distinctFloors = new Set(sorted.map(f => f.messageId));
+        if (distinctFloors.size < 2) return { changed: false, linkedCount: 0 };
+        let linkedCount = 0;
+        const touched = new Set();
+        for (let i = 1; i < sorted.length; i++) {
+            const prev = sorted[i - 1];
+            const cur = sorted[i];
+            if (this._linkSupersessionSafe(cur, prev)) {
+                linkedCount++;
+                touched.add(prev.id);
+                touched.add(cur.id);
+            }
+        }
+        if (linkedCount > 0) {
+            this.invalidateChaptersByFactIds(touched);
+            this.rebuildDerivedIndexes();
+        }
+        return { changed: linkedCount > 0, linkedCount };
+    }
+
+    chainAllStateEvolutions(groups = []) {
+        const list = Array.isArray(groups) ? groups : [];
+        let totalLinked = 0;
+        const touched = new Set();
+        for (const group of list) {
+            const factIds = Array.isArray(group) ? group : group?.facts;
+            if (!Array.isArray(factIds) || factIds.length < 2) continue;
+            const unique = new Map();
+            let expectedStateKey = '';
+            let validGroup = true;
+            for (const ref of factIds) {
+                const f = this.resolveFactRef(ref);
+                if (!f || this._isFactSourceDeleted(f) || !f.state) {
+                    validGroup = false;
+                    break;
+                }
+                const stKey = this._normalizeStateKey(f.state);
+                if (!stKey || (expectedStateKey && stKey !== expectedStateKey)) {
+                    validGroup = false;
+                    break;
+                }
+                expectedStateKey = stKey;
+                unique.set(f.id, f);
+            }
+            if (!validGroup) continue;
+            const sorted = [...unique.values()].sort((a, b) => this._compareStateChronology(a, b));
+            if (sorted.length < 2 || new Set(sorted.map(f => f.messageId)).size < 2) continue;
+            for (let i = 1; i < sorted.length; i++) {
+                const prev = sorted[i - 1];
+                const cur = sorted[i];
+                if (this._linkSupersessionSafe(cur, prev)) {
+                    totalLinked++;
+                    touched.add(prev.id);
+                    touched.add(cur.id);
+                }
+            }
+        }
+        if (totalLinked > 0) {
+            this.invalidateChaptersByFactIds(touched);
+            this.rebuildDerivedIndexes();
+        }
+        return { changed: totalLinked > 0, linkedCount: totalLinked };
     }
 
     // ==================== v1.0 Phase 2A：非对称主观关系网（无原型字典 + 修订链重放） ====================
@@ -2667,7 +2954,42 @@ export class LongTermEpistemicGraph {
 
             if (supersedesFactId && this.facts.has(supersedesFactId)) {
                 this.facts.get(supersedesFactId).supersededBy = f.id;
+            } else if (factRecord.state && !eventRecord.backfill?.sourceDeleted && !eventRecord.npcRepair?.sourceDeleted && !this._isUnnumberedFlashback(factRecord)) {
+                // 使用按归一化状态键索引的 O(k) 桶查找，避免全图扫描；支持乱序回填插链、等值确认串链与故事时间闪回排序
+                const stKey = this._normalizeStateKey(factRecord.state);
+                const bucket = stKey ? this.factsByStateKey?.get(stKey) : null;
+                if (bucket && bucket.size > 0) {
+                    let latestEarlier = null;
+                    let earliestLater = null;
+                    for (const existingId of bucket) {
+                        if (existingId === factRecord.id) continue;
+                        const existing = this.facts.get(existingId);
+                        if (!existing || !existing.state || this._isFactSourceDeleted(existing)) continue;
+                        if (this._isUnnumberedFlashback(existing)) continue;
+                        // 同楼层绝不自动覆盖，保留给体检识别同楼层真冲突
+                        if (existing.messageId === factRecord.messageId) continue;
+                        // 若一方带显式回忆/闪回标记且双方故事时间无法直接比较，不盲目推断覆盖链
+                        const stCmp = this._compareStoryTimes(existing, factRecord);
+                        if (stCmp === null && (this._hasExplicitFlashbackTag(factRecord) || this._hasExplicitFlashbackTag(existing))) continue;
+                        const cmp = stCmp !== null && stCmp !== 0 ? stCmp : this._factOrderCmp(existing, factRecord);
+                        if (cmp < 0) {
+                            if (!latestEarlier || this._compareStateChronology(existing, latestEarlier) > 0) {
+                                latestEarlier = existing;
+                            }
+                        } else if (cmp > 0) {
+                            if (!earliestLater || this._compareStateChronology(existing, earliestLater) < 0) {
+                                earliestLater = existing;
+                            }
+                        }
+                    }
+                    if (latestEarlier) {
+                        this._linkSupersessionSafe(factRecord, latestEarlier);
+                    } else if (earliestLater) {
+                        this._linkSupersessionSafe(earliestLater, factRecord);
+                    }
+                }
             }
+            if (factRecord.state) this._indexFactState(factRecord);
 
             for (const ent of factRecord.entities) {
                 if (!this.entities.has(ent)) {
@@ -3120,6 +3442,7 @@ export class LongTermEpistemicGraph {
         }
 
         // 先判定角色视角下已被新事实覆盖的旧事实，供查询扩展与后续打分共用
+        // P1 修复：若角色对新事实仅拿到部分披露/失真转述，需验证可见文本确实传达了状态变更才退化旧认知
         const supersededIds = new Set();
         for (const [factId, { fact }] of visible) {
             let curr = fact;
@@ -3127,7 +3450,7 @@ export class LongTermEpistemicGraph {
             while (curr && curr.supersededBy && !visited.has(curr.supersededBy)) {
                 visited.add(curr.supersededBy);
                 const nextVisible = visible.get(curr.supersededBy);
-                if (nextVisible && nextVisible.edge.sourceType !== 'RUMOR_FALSE') {
+                if (nextVisible && this._doesVisibleEdgeConveyStateSupersession(fact, nextVisible)) {
                     supersededIds.add(factId);
                     break;
                 }
@@ -3757,12 +4080,14 @@ export class LongTermEpistemicGraph {
     rebuildDerivedIndexes() {
         this.entities = new Map();
         this.factsByFloor = new Map();
+        this.factsByStateKey = new Map();
         for (const fact of this.facts.values()) {
             if (fact.supersededBy && !this.facts.has(fact.supersededBy)) {
                 fact.supersededBy = null;
             }
             if (!this.factsByFloor.has(fact.messageId)) this.factsByFloor.set(fact.messageId, new Set());
             this.factsByFloor.get(fact.messageId).add(fact.id);
+            if (fact.state) this._indexFactState(fact);
             for (const ent of fact.entities || []) {
                 if (!this.entities.has(ent)) this.entities.set(ent, new Set());
                 this.entities.get(ent).add(fact.id);

@@ -21,6 +21,7 @@ const VALID_UI_THEMES = new Set(UI_THEMES.map(t => t.id));
 let matrixOnlySecret = false;
 let matrixViewMode = '';
 let matrixDetailChatId = '';
+let auditReportChatId = '';
 let logFilter = 'all';
 let logSearchQuery = '';
 const logDetailOpenState = new Map();
@@ -604,6 +605,11 @@ function overviewTabHtml() {
           <h3 class="egm-section-title">当前会话与三红联动概览</h3>
           <div class="egm-ov-stats" data-state="overviewStats"></div>
           <div class="egm-ta-pills" data-state="overviewTaPills"></div>
+          <div class="egm-ta-progress-wrap" data-state="overviewTaProgressWrap" hidden>
+            <div class="egm-ta-progress-bar" data-state="overviewTaProgressBar"></div>
+            <div class="egm-ta-progress-meta" data-state="overviewTaProgressMeta"></div>
+          </div>
+          <div class="egm-hint-text" data-state="overviewTaNote" style="margin:6px 0 0;font-size:12px;opacity:.82;" hidden></div>
           <div class="egm-actions" style="margin-top:10px;">
             <button class="menu_button egm-btn-sm" type="button" data-action="inspectTransam">刷新联动诊断</button>
             <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="syncTransam">同步三红大总结</button>
@@ -618,6 +624,17 @@ function overviewTabHtml() {
           </div>
         </section>
       </div>
+      <section class="egm-settings-card egm-ov-audit-card" data-state="overviewAuditCard" hidden>
+        <div class="egm-ta-head">
+          <h3 class="egm-section-title" style="margin:0;">快速记忆体检结果</h3>
+          <button class="menu_button egm-btn-sm" type="button" data-action="closeOverviewAudit">收起</button>
+        </div>
+        <div class="egm-audit-visual" data-state="auditVisual" hidden></div>
+        <details class="egm-ta-raw-details" data-state="overviewAuditRawWrap" hidden>
+          <summary>开发者原始体检 JSON</summary>
+          <pre data-state="overviewAuditReport" hidden style="white-space:pre-wrap;max-height:260px;overflow:auto;"></pre>
+        </details>
+      </section>
       <section class="egm-settings-card">
         <h3 class="egm-section-title">待处理联动提醒</h3>
         <div data-state="overviewTodos" class="egm-ov-todos"></div>
@@ -991,6 +1008,9 @@ function panelHtml(state = {}) {
     // 第二轮#12 + 第三轮#9: 构造新面板 HTML 时尚未挂载 DOM，仅重置已过期的内存会话 ID，避免访问未定义的 panel
     if (matrixDetailChatId && inspector.chatId !== matrixDetailChatId) {
         matrixDetailChatId = '';
+    }
+    if (auditReportChatId && inspector.chatId !== auditReportChatId) {
+        auditReportChatId = '';
     }
     const ta = inspector.transam || {};
     const taOn = Boolean(ta.detected);
@@ -2035,12 +2055,27 @@ async function handleClick(event) {
         if (action === 'inspectTransam' || action === 'syncTransam') {
             if (action === 'syncTransam' && (isApiDirty() || !globalThis.confirm('检测并补齐三红大总结中缺失的楼层？实时已全覆盖的归档会自动跳过，不重复消耗 API。'))) return;
             const report = await (action === 'inspectTransam' ? actions.inspectTransam() : actions.syncTransam());
-            const output = root()?.querySelector('[data-state="transamReport"]');
-            if (output) { output.hidden = false; output.textContent = JSON.stringify(report, null, 2); }
-            const rawWrap = root()?.querySelector('[data-state="transamRawWrap"]');
-            if (rawWrap) rawWrap.hidden = false;
+            const curPanel = root();
+            curPanel?.querySelectorAll('[data-state="transamReport"]').forEach(el => {
+                el.hidden = false;
+                el.textContent = JSON.stringify(report, null, 2);
+            });
+            curPanel?.querySelectorAll('[data-state="transamRawWrap"]').forEach(el => {
+                el.hidden = false;
+            });
             if (action === 'inspectTransam') {
-                setNotice('✓ 三红联动检查完成', 'ok');
+                if (report?.noBook) {
+                    setNotice('✓ 基础联动诊断完成（当前聊天尚未绑定三红总结书）', 'ok');
+                } else if (!Number(report?.units)) {
+                    setNotice('✓ 联动诊断完成：当前总结书中尚无有效归档单元（0 条）', 'muted');
+                } else if ((report?.pending || 0) > 0 || (report?.stale || 0) > 0 || (report?.partial || 0) > 0) {
+                    const gapTip = Array.isArray(report?.gapFloors) && report.gapFloors.length
+                        ? ` · 缺口 ${report.gapFloors.length} 楼`
+                        : '';
+                    setNotice(`✓ 联动诊断完成：已交接 ${report.converted || 0}/${report.units || 0} · 待补 ${report.pending || 0}${gapTip} · 过期 ${report.stale || 0}`, 'warn');
+                } else {
+                    setNotice(`✓ 联动诊断完成：归档已全覆盖（${report.converted || 0}/${report.units}）`, 'ok');
+                }
             } else if (report?.syncOutcome === 'already_covered') {
                 setNotice('✓ 实时图谱已全覆盖，无需重复抽取', 'ok');
             } else if (report?.syncOutcome === 'synced') {
@@ -2286,27 +2321,50 @@ async function handleClick(event) {
         }
         if (action === 'auditMemory') {
             const report = actions.auditMemory();
-            const panel = root();
-            renderAuditVisual(panel, report);
-            const output = panel?.querySelector('[data-state="auditReport"]');
-            if (output) { output.hidden = false; output.textContent = JSON.stringify(report, null, 2); }
-            const rawWrap = panel?.querySelector('[data-state="auditRawWrap"]');
-            if (rawWrap) rawWrap.hidden = false;
+            const curPanel = root();
+            auditReportChatId = actions?.getState?.()?.inspector?.chatId || '';
+            syncAuditOutputs(curPanel, report);
             const conflicts = Array.isArray(report?.conflicts) ? report.conflicts.length : 0;
+            const evolutions = Array.isArray(report?.stateEvolutions) ? report.stateEvolutions.length : 0;
             const dupes = Array.isArray(report?.duplicates) ? report.duplicates.length : 0;
-            // 第三轮#11: 从总览页发起体检时自动切到设置页报告处并给出明确结果提示
+            const issues = Array.isArray(report?.issues) ? report.issues.length : 0;
+            const noticeParts = [`冲突 ${conflicts} 项`, `重复 ${dupes} 项`];
+            if (evolutions > 0) noticeParts.push(`演进未串链 ${evolutions} 项`);
+            if (issues > 0) noticeParts.push(`结构异常 ${issues} 项`);
+            const hasWarn = Boolean(conflicts || dupes || evolutions || issues);
+            const ovCard = curPanel?.querySelector('[data-state="overviewAuditCard"]');
+            if (activeTab === 'overview' && ovCard) {
+                ovCard.hidden = false;
+                setNotice(`✓ 体检完成：${noticeParts.join(' · ')}`, hasWarn ? 'warn' : 'ok');
+                try { ovCard.scrollIntoView?.({ block: 'nearest' }); } catch { /* ignore */ }
+                return;
+            }
+            // 第三轮#11 兜底：若当前页面无原地体检容器（或从非总览页触发），切到设置页报告处并滚动可见
             if (activeTab !== 'settings') switchTab('settings');
-            setNotice(`✓ 体检完成：冲突 ${conflicts} 项 · 重复 ${dupes} 项`, (conflicts || dupes) ? 'warn' : 'ok');
-            try { (panel?.querySelector('[data-state="auditVisual"]') || output)?.scrollIntoView?.({ block: 'nearest' }); } catch { /* ignore */ }
+            setNotice(`✓ 体检完成：${noticeParts.join(' · ')}`, hasWarn ? 'warn' : 'ok');
+            const scrollTarget = curPanel?.querySelector('[data-tabpanel="settings"] [data-state="auditVisual"]')
+                || curPanel?.querySelector('[data-state="auditVisual"]')
+                || curPanel?.querySelector('[data-state="auditReport"]');
+            try { scrollTarget?.scrollIntoView?.({ block: 'nearest' }); } catch { /* ignore */ }
+            return;
+        }
+        if (action === 'closeOverviewAudit') {
+            const ovCard = root()?.querySelector('[data-state="overviewAuditCard"]');
+            if (ovCard) ovCard.hidden = true;
             return;
         }
         if (action === 'resolveAuditDup') {
             const keepId = button.dataset.keepId || '';
             const dropId = button.dataset.dropId || '';
             if (keepId && dropId && typeof actions?.resolveAuditDuplicate === 'function') {
-                await actions.resolveAuditDuplicate(keepId, dropId);
+                const ok = await actions.resolveAuditDuplicate(keepId, dropId);
+                if (!ok) {
+                    setNotice('未能执行去重：记忆任务运行中、聊天已切换或该条目已处理', 'warn');
+                    return;
+                }
+                const curPanel = root();
                 const report = actions.auditMemory?.();
-                if (report) renderAuditVisual(panel, report);
+                if (report) syncAuditOutputs(curPanel, report);
                 setNotice('✓ 已去重合并重复记忆', 'ok');
                 refreshMemoryPanel();
             }
@@ -2316,10 +2374,47 @@ async function handleClick(event) {
             const newerId = button.dataset.newerId || '';
             const olderId = button.dataset.olderId || '';
             if (newerId && olderId && typeof actions?.resolveAuditConflict === 'function') {
-                await actions.resolveAuditConflict(newerId, olderId);
+                const ok = await actions.resolveAuditConflict(newerId, olderId);
+                if (!ok) {
+                    setNotice('未能消解冲突：记忆任务运行中、聊天已切换或已存在覆盖关系', 'warn');
+                    return;
+                }
+                const curPanel = root();
                 const report = actions.auditMemory?.();
-                if (report) renderAuditVisual(panel, report);
+                if (report) syncAuditOutputs(curPanel, report);
                 setNotice('✓ 已消解状态冲突（保留较新状态覆盖旧状态）', 'ok');
+                refreshMemoryPanel();
+            }
+            return;
+        }
+        if (action === 'chainAuditEvolution') {
+            let factIds = [];
+            try { factIds = JSON.parse(button.dataset.factIds || '[]'); } catch { factIds = []; }
+            if (factIds.length >= 2 && typeof actions?.chainStateEvolution === 'function') {
+                const res = await actions.chainStateEvolution(factIds);
+                if (!res?.ok) {
+                    setNotice('未能串链：记忆任务运行中、聊天已切换或该组状态已串链', 'warn');
+                    return;
+                }
+                const curPanel = root();
+                const report = actions.auditMemory?.();
+                if (report) syncAuditOutputs(curPanel, report);
+                setNotice(`✓ 已按时间顺序串链 ${res.linkedCount} 处历史状态（各角色知情时间差保留）`, 'ok');
+                refreshMemoryPanel();
+            }
+            return;
+        }
+        if (action === 'chainAllAuditEvolutions') {
+            if (typeof actions?.chainAllStateEvolutions === 'function') {
+                const res = await actions.chainAllStateEvolutions();
+                if (!res?.ok) {
+                    setNotice('未能串链：记忆任务运行中、聊天已切换或当前无待串链演进', 'warn');
+                    return;
+                }
+                const curPanel = root();
+                const report = actions.auditMemory?.();
+                if (report) syncAuditOutputs(curPanel, report);
+                setNotice(`✓ 已一键串链 ${res.groupCount || 0} 组共 ${res.linkedCount} 处历史状态演进`, 'ok');
                 refreshMemoryPanel();
             }
             return;
@@ -2561,6 +2656,8 @@ async function handleClick(event) {
             resetClearConfirm();
             if (!actions?.clearGraph) throw new Error('当前版本暂不支持清空记忆');
             await actions.clearGraph();
+            clearAuditOutputs(root());
+            auditReportChatId = '';
             setNotice('✓ 已清空本聊记忆', 'ok');
         }
     } catch (error) {
@@ -2622,6 +2719,8 @@ function bindPanel() {
                 if (!actions?.importGraphFile) throw new Error('当前版本暂不支持导入备份');
                 const text = await file.text();
                 const res = await actions.importGraphFile(text);
+                clearAuditOutputs(root());
+                auditReportChatId = '';
                 setNotice(`✓ 已导入 ${res.npcs} 位角色 / ${res.facts} 条记忆`, 'ok');
                 refreshMemoryPanel();
             } catch (err) {
@@ -2740,6 +2839,14 @@ function renderTransamPillsHtml(ta) {
     }
     pills.push(`<span class="egm-ta-pill ${ta.coordinated ? 'is-info' : ''}">窗口：${ta.coordinated ? (ta.historyFloors != null ? `三红 ${ta.historyFloors} 楼` : '三红协调') : '哈罗自管'}</span>`);
     pills.push(`<span class="egm-ta-pill ${ta.book ? 'is-ok' : ''}">总结书：${escapeHtml(ta.book || '未绑定')}</span>`);
+    if (ta.report && Number(ta.report.units) > 0) {
+        const rep = ta.report;
+        const clean = rep.pending === 0 && rep.stale === 0 && (rep.partial || 0) === 0;
+        const extra = [];
+        if (rep.pending > 0) extra.push(`待补 ${rep.pending}`);
+        if (rep.stale > 0) extra.push(`过期 ${rep.stale}`);
+        pills.push(`<span class="egm-ta-pill ${clean ? 'is-ok' : 'is-warn'}">归档交接：${rep.converted || 0}/${rep.units}${extra.length ? ` · ${extra.join(' · ')}` : ''}</span>`);
+    }
     if (ta.modules?.haroMemory) pills.push(`<span class="egm-ta-pill is-ok">规则拆分：已启用</span>`);
     if (ta.mvuMode === 'external') pills.push(`<span class="egm-ta-pill is-info">MVU：外部二次更新</span>`);
     else if (ta.mvuMode === 'managed') pills.push(`<span class="egm-ta-pill is-info">MVU：内置托管</span>`);
@@ -2812,6 +2919,33 @@ function renderOverviewTab(panel, state) {
     }
     const taPillsNode = panel.querySelector('[data-state="overviewTaPills"]');
     if (taPillsNode) taPillsNode.innerHTML = renderTransamPillsHtml(ta);
+    const ovProgWrap = panel.querySelector('[data-state="overviewTaProgressWrap"]');
+    if (ovProgWrap) {
+        const rep = ta?.report;
+        ovProgWrap.hidden = !rep || !Number(rep.units);
+        if (rep && rep.units > 0) {
+            const convPct = Math.round((rep.converted / rep.units) * 100);
+            const bar = panel.querySelector('[data-state="overviewTaProgressBar"]');
+            const meta = panel.querySelector('[data-state="overviewTaProgressMeta"]');
+            if (bar) bar.innerHTML = `<span class="egm-ta-prog-fill" style="width:${convPct}%"></span>`;
+            const gapSuffix = Array.isArray(rep.gapFloors) && rep.gapFloors.length
+                ? `（缺口：#${rep.gapFloors.slice(0, 6).join(', #')}${rep.gapFloors.length > 6 ? '…' : ''}楼）`
+                : '';
+            if (meta) meta.textContent = `归档交接进度：${rep.converted}/${rep.units} (${convPct}%) · 实时接管 ${rep.realtimeCovered || 0} · 回填 ${rep.backfillConverted || 0} · 待补缺口 ${rep.pending || 0}${gapSuffix} · 过期 ${rep.stale || 0}`;
+        }
+    }
+    const ovTaNote = panel.querySelector('[data-state="overviewTaNote"]');
+    if (ovTaNote) {
+        const showNoBookNote = Boolean(ta?.report?.noBook);
+        const showZeroUnitsNote = Boolean(ta?.report && !ta.report.noBook && !Number(ta.report.units));
+        ovTaNote.hidden = !(showNoBookNote || showZeroUnitsNote);
+        if (showNoBookNote) {
+            const blk = Array.isArray(ta.report.blockingHiddenFloors) ? ta.report.blockingHiddenFloors.length : 0;
+            ovTaNote.textContent = `ℹ️ ${ta.report.note || '当前聊天尚未绑定三红总结书，基础联动状态已刷新。'}${blk ? `（检测到 ${blk} 个待处理小幽灵楼层）` : ''}`;
+        } else if (showZeroUnitsNote) {
+            ovTaNote.textContent = `ℹ️ 总结书「${ta.report.book || '未命名'}」中尚无通过来源校验的有效归档单元（0 条）。`;
+        }
+    }
 
     const tokenNode = panel.querySelector('[data-state="tokenBreakdown"]');
     if (tokenNode) {
@@ -2844,9 +2978,18 @@ function renderOverviewTab(panel, state) {
     if (todosNode) {
         const todos = [];
         if (ta.pendingSync) todos.push(`<li>📦 三红大总结新增 ${ta.pendingSync.count || 0} 楼，等待手动增量同步。</li>`);
+        if (ta.report && (ta.report.pending > 0 || (Array.isArray(ta.report.gapFloors) && ta.report.gapFloors.length > 0))) {
+            const gaps = Array.isArray(ta.report.gapFloors) ? ta.report.gapFloors : [];
+            const gapText = gaps.length
+                ? `（缺口 ${gaps.length} 楼：#${gaps.slice(0, 6).join(', #')}${gaps.length > 6 ? '…' : ''}）`
+                : '';
+            todos.push(`<li>📋 联动诊断发现 ${ta.report.pending || 0} 个待补三红归档单元${gapText}，可点击「同步三红大总结」一键补缺。</li>`);
+        }
+        if (ta.report?.partial > 0) todos.push(`<li>🧩 有 ${ta.report.partial} 个三红归档单元仅部分覆盖，建议同步补齐。</li>`);
         if (ta.detected && !ta.patched && ta.blockingHiddenFloors?.length) todos.push(`<li>⚠️ 有 ${ta.blockingHiddenFloors.length} 个哈罗小幽灵楼可能阻塞原版三红大总结，可在设置或横幅一键释放。</li>`);
         if (ta.report?.stale > 0) todos.push(`<li>🔄 有 ${ta.report.stale} 条已转换三红总结已过期，建议同步更新。</li>`);
         if (ta.report?.stalePersonalRepair > 0) todos.push(`<li>👤 有 ${ta.report.stalePersonalRepair} 条单人物总结补缺已过期，建议核对。</li>`);
+        if (ta.report?.graphAudit?.totals?.issues > 0) todos.push(`<li>🚨 图谱体检检测到 ${ta.report.graphAudit.totals.issues} 项结构异常，建议点击「快速记忆体检」核查。</li>`);
         if (ta.invalidatedBatches?.length) todos.push(`<li>🗑️ 有 ${ta.invalidatedBatches.length} 个三红批次因删楼失效，相关记忆已标为来源已删。</li>`);
         if (Number(inspector.legacyVectorCount) > 0) todos.push(`<li>🧲 有 ${inspector.legacyVectorCount} 条旧版未绑定向量等待认领。</li>`);
         todosNode.innerHTML = todos.length
@@ -2933,51 +3076,155 @@ function renderMatrixTab() {
     wrap.innerHTML = `<table class="egm-matrix-table"><thead><tr><th>事实（按楼层倒序，共展示 ${facts.length}/${data.totalFacts} 条）</th>${headCols}</tr></thead><tbody>${bodyRows}</tbody></table>`;
 }
 
+function formatAuditStateLabel(item) {
+    if (item?.entity && item?.field) return `${item.entity} · ${item.field}`;
+    const raw = String(item?.key || '');
+    try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length >= 2) return `${parsed[0]} · ${parsed[1]}`;
+    } catch { /* ignore */ }
+    return raw || '未知状态';
+}
+
+function auditIssueKindLabel(kind) {
+    return ({
+        missing_event: '缺失所属事件',
+        missing_predecessor: '缺失前驱记忆',
+        supersession_cycle: '覆盖链死循环',
+        dangling_knowledge: '悬空知情边',
+        invalid_confidence: '非法置信度'
+    })[kind] || kind || '结构异常';
+}
+
+function clearAuditOutputs(panel) {
+    if (!panel) return;
+    panel.querySelectorAll('[data-state="auditVisual"]').forEach(el => {
+        el.hidden = true;
+        el.innerHTML = '';
+    });
+    const ovCard = panel.querySelector('[data-state="overviewAuditCard"]');
+    if (ovCard) ovCard.hidden = true;
+    panel.querySelectorAll('[data-state="auditReport"], [data-state="overviewAuditReport"]').forEach(el => {
+        el.hidden = true;
+        el.textContent = '';
+    });
+    panel.querySelectorAll('[data-state="auditRawWrap"], [data-state="overviewAuditRawWrap"]').forEach(el => {
+        el.hidden = true;
+    });
+}
+
+function syncAuditOutputs(panel, report) {
+    if (!panel) return;
+    renderAuditVisual(panel, report);
+    const jsonText = report && typeof report === 'object' ? JSON.stringify(report, null, 2) : '';
+    const reportNodes = typeof panel.querySelectorAll === 'function'
+        ? panel.querySelectorAll('[data-state="auditReport"], [data-state="overviewAuditReport"]')
+        : [];
+    if (reportNodes.length) {
+        reportNodes.forEach(el => {
+            el.hidden = !jsonText;
+            el.textContent = jsonText;
+        });
+    } else {
+        const singleOut = panel.querySelector('[data-state="auditReport"]');
+        if (singleOut) {
+            singleOut.hidden = !jsonText;
+            singleOut.textContent = jsonText;
+        }
+    }
+    const rawWraps = typeof panel.querySelectorAll === 'function'
+        ? panel.querySelectorAll('[data-state="auditRawWrap"], [data-state="overviewAuditRawWrap"]')
+        : [];
+    if (rawWraps.length) {
+        rawWraps.forEach(el => { el.hidden = !jsonText; });
+    } else {
+        const singleWrap = panel.querySelector('[data-state="auditRawWrap"]');
+        if (singleWrap) singleWrap.hidden = !jsonText;
+    }
+}
+
 function renderAuditVisual(panel, report) {
-    const box = panel?.querySelector('[data-state="auditVisual"]');
-    if (!box) return;
+    const boxes = typeof panel?.querySelectorAll === 'function'
+        ? [...panel.querySelectorAll('[data-state="auditVisual"]')]
+        : [panel?.querySelector('[data-state="auditVisual"]')].filter(Boolean);
+    if (!boxes.length) return;
     if (!report || typeof report !== 'object') {
-        box.hidden = true;
-        box.innerHTML = '';
+        boxes.forEach(box => { box.hidden = true; box.innerHTML = ''; });
         return;
     }
     const t = report.totals || {};
     const openThreads = Array.isArray(report.openThreads) ? report.openThreads : [];
     const currentStates = Array.isArray(report.currentStates) ? report.currentStates : [];
     const duplicates = Array.isArray(report.duplicates) ? report.duplicates : [];
+    const dupDetails = Array.isArray(report.duplicateDetails) ? report.duplicateDetails : [];
     const conflicts = Array.isArray(report.conflicts) ? report.conflicts : [];
+    const stateEvolutions = Array.isArray(report.stateEvolutions) ? report.stateEvolutions : [];
+    const issues = Array.isArray(report.issues) ? report.issues : [];
+    const sourceDeletedFacts = Number(t.sourceDeletedFacts) || 0;
 
     const summaryPills = [
         `<span class="egm-ta-pill">总事实：${t.facts || 0}</span>`,
+        ...(sourceDeletedFacts > 0 ? [`<span class="egm-ta-pill">来源已删：${sourceDeletedFacts}</span>`] : []),
         `<span class="egm-ta-pill ${openThreads.length ? 'is-accent' : ''}">未收伏笔：${openThreads.length}</span>`,
         `<span class="egm-ta-pill is-info">当前状态：${currentStates.length}</span>`,
         `<span class="egm-ta-pill ${duplicates.length ? 'is-warn' : 'is-ok'}">重复：${duplicates.length}</span>`,
-        `<span class="egm-ta-pill ${conflicts.length ? 'is-warn' : 'is-ok'}">冲突：${conflicts.length}</span>`
+        `<span class="egm-ta-pill ${conflicts.length ? 'is-warn' : 'is-ok'}">冲突：${conflicts.length}</span>`,
+        ...(stateEvolutions.length ? [`<span class="egm-ta-pill is-warn">演进未串链：${stateEvolutions.length}</span>`] : []),
+        `<span class="egm-ta-pill ${issues.length ? 'is-warn' : 'is-ok'}">结构异常：${issues.length}</span>`
     ].join('');
 
     const sections = [`<div class="egm-ta-pills">${summaryPills}</div>`];
+    if (issues.length) {
+        sections.push(`<div class="egm-audit-section"><div class="egm-audit-sec-title">🚨 图谱结构异常（${issues.length}）</div>${issues.slice(0, 10).map(is => {
+            const label = auditIssueKindLabel(is.kind);
+            return `<div class="egm-audit-row"><span><span class="egm-badge egm-badge-conflict">${escapeHtml(label)}</span> <span class="font-mono">${escapeHtml(String(is.factId || ''))}</span>${is.detail ? `（${escapeHtml(String(is.detail))}）` : ''}</span></div>`;
+        }).join('')}</div>`);
+    }
     if (conflicts.length) {
-        sections.push(`<div class="egm-audit-section"><div class="egm-audit-sec-title">⚡ 状态冲突（${conflicts.length}）</div>${conflicts.slice(0, 8).map(c => {
+        sections.push(`<div class="egm-audit-section"><div class="egm-audit-sec-title">⚡ 同楼层状态冲突（${conflicts.length}）</div>${conflicts.slice(0, 8).map(c => {
             const oldId = c.facts?.[0] || '';
             const newId = c.facts?.[1] || '';
-            return `<div class="egm-audit-row"><span>${escapeHtml(String(c.key || ''))}：${escapeHtml((c.values || []).join(' → '))}</span><button type="button" class="menu_button egm-btn-sm" data-action="resolveAuditConflict" data-newer-id="${escapeHtml(newId)}" data-older-id="${escapeHtml(oldId)}">保留较新</button></div>`;
+            const label = formatAuditStateLabel(c);
+            const floorPrefix = Array.isArray(c.floors) && c.floors.length >= 2 && Number.isInteger(c.floors[0])
+                ? `#${c.floors[0]}楼 `
+                : '';
+            return `<div class="egm-audit-row"><span>${escapeHtml(floorPrefix)}<strong>${escapeHtml(label)}</strong>：${escapeHtml((c.values || []).join(' ↔ '))}</span><button type="button" class="menu_button egm-btn-sm" data-action="resolveAuditConflict" data-newer-id="${escapeHtml(newId)}" data-older-id="${escapeHtml(oldId)}">保留较新</button></div>`;
+        }).join('')}</div>`);
+    }
+    if (stateEvolutions.length) {
+        sections.push(`<div class="egm-audit-section"><div class="egm-audit-sec-head"><div class="egm-audit-sec-title">🔗 跨楼层状态演进未串链（${stateEvolutions.length} 组）</div><button type="button" class="menu_button egm-btn-sm egm-btn-primary" data-action="chainAllAuditEvolutions">一键串链全部</button></div>${stateEvolutions.slice(0, 10).map(ev => {
+            const label = formatAuditStateLabel(ev);
+            const floors = Array.isArray(ev.floors) ? ev.floors : [];
+            const vals = Array.isArray(ev.values) ? ev.values : [];
+            const hops = vals.map((v, i) => `${Number.isInteger(floors[i]) ? `#${floors[i]}` : ''}${v}`);
+            const trajectory = hops.length > 5
+                ? `${hops[0]} → ${hops[1]} → …(共 ${hops.length} 处) → ${hops[hops.length - 1]}`
+                : hops.join(' → ');
+            return `<div class="egm-audit-row"><span><strong>${escapeHtml(label)}</strong>：${escapeHtml(trajectory)}</span><button type="button" class="menu_button egm-btn-sm" data-action="chainAuditEvolution" data-fact-ids="${escapeHtml(JSON.stringify(ev.facts || []))}">按时间串链</button></div>`;
         }).join('')}</div>`);
     }
     if (duplicates.length) {
-        sections.push(`<div class="egm-audit-section"><div class="egm-audit-sec-title">⚠️ 重复记忆（${duplicates.length}）</div>${duplicates.slice(0, 8).map(pair => {
-            const keepId = pair?.[0] || '';
-            const dropId = pair?.[1] || '';
-            return `<div class="egm-audit-row"><span class="font-mono">${escapeHtml(keepId)} ≈ ${escapeHtml(dropId)}</span><button type="button" class="menu_button egm-btn-sm" data-action="resolveAuditDup" data-keep-id="${escapeHtml(keepId)}" data-drop-id="${escapeHtml(dropId)}">去重合并</button></div>`;
+        sections.push(`<div class="egm-audit-section"><div class="egm-audit-sec-title">⚠️ 重复记忆（${duplicates.length}）</div>${duplicates.slice(0, 8).map((pair, idx) => {
+            const det = dupDetails[idx] || null;
+            const keepId = det?.keepId || pair?.[0] || '';
+            const dropId = det?.dropId || pair?.[1] || '';
+            const preview = det?.content
+                ? `#${det.floor}楼 · ${det.content.length > 56 ? `${det.content.slice(0, 55)}…` : det.content}`
+                : `${keepId} ≈ ${dropId}`;
+            return `<div class="egm-audit-row"><span title="${escapeHtml(`${keepId} ≈ ${dropId}`)}">${escapeHtml(preview)}</span><button type="button" class="menu_button egm-btn-sm" data-action="resolveAuditDup" data-keep-id="${escapeHtml(keepId)}" data-drop-id="${escapeHtml(dropId)}">去重合并</button></div>`;
         }).join('')}</div>`);
     }
     if (openThreads.length) {
         sections.push(`<div class="egm-audit-section"><div class="egm-audit-sec-title">📌 未回收伏笔与线索（${openThreads.length}）</div>${openThreads.slice(0, 10).map(th => `<div class="egm-audit-row"><span>#${escapeHtml(String(th.floor ?? 0))}楼 · ${escapeHtml(th.content || th.key || '')}</span></div>`).join('')}</div>`);
     }
     if (currentStates.length) {
-        sections.push(`<div class="egm-audit-section"><div class="egm-audit-sec-title">🧭 实体当前有效状态（展示最新 ${Math.min(10, currentStates.length)}/${currentStates.length}）</div><div class="egm-audit-state-grid">${currentStates.slice(-10).map(st => `<span class="egm-ta-pill">${escapeHtml(st.entity || '')}.${escapeHtml(st.field || '')} = <strong>${escapeHtml(st.value || '')}</strong></span>`).join('')}</div></div>`);
+        sections.push(`<div class="egm-audit-section"><div class="egm-audit-sec-title">🧭 实体当前有效状态（展示最新 ${Math.min(10, currentStates.length)}/${currentStates.length}）</div><div class="egm-audit-state-grid">${currentStates.slice(-10).map(st => `<span class="egm-ta-pill">${escapeHtml(st.entity || '')} · ${escapeHtml(st.field || '')} = <strong>${escapeHtml(st.value || '')}</strong></span>`).join('')}</div></div>`);
     }
-    box.hidden = false;
-    box.innerHTML = sections.join('');
+    const html = sections.join('');
+    boxes.forEach(box => {
+        box.hidden = false;
+        box.innerHTML = html;
+    });
 }
 
 function formatLogTime(ts) {
@@ -3403,11 +3650,15 @@ export function refreshMemoryPanel() {
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    // 第二轮#12: 面板已打开时若发生聊天切换，自动隐藏并清空旧聊天的矩阵详情 DOM
+    // 第二轮#12: 面板已打开时若发生聊天切换，自动隐藏并清空旧聊天的矩阵详情与体检报告 DOM
     if (matrixDetailChatId && inspector.chatId !== matrixDetailChatId) {
         const mxDetail = panel.querySelector('[data-state="matrixDetail"]');
         if (mxDetail) { mxDetail.hidden = true; mxDetail.innerHTML = ''; }
         matrixDetailChatId = '';
+    }
+    if (auditReportChatId && inspector.chatId !== auditReportChatId) {
+        clearAuditOutputs(panel);
+        auditReportChatId = '';
     }
 
     const ta = inspector.transam;
@@ -3453,7 +3704,7 @@ export function refreshMemoryPanel() {
     }
     const logSummarySnap = typeof actions?.getLogs === 'function' ? (actions.getLogs()?.summary || {}) : {};
     const ovDot = panel.querySelector('[data-tab-dot="overview"]');
-    if (ovDot) ovDot.hidden = !(ta?.pendingSync || (ta?.detected && !ta?.patched && ta?.blockingHiddenFloors?.length) || (ta?.report?.stale > 0));
+    if (ovDot) ovDot.hidden = !(ta?.pendingSync || (ta?.detected && !ta?.patched && ta?.blockingHiddenFloors?.length) || (ta?.report?.stale > 0) || (ta?.report?.pending > 0) || (ta?.report?.partial > 0) || (ta?.report?.graphAudit?.totals?.issues > 0));
     const logsDot = panel.querySelector('[data-tab-dot="logs"]');
     if (logsDot) logsDot.hidden = !((logSummarySnap.unratedRecallCount || 0) > 0);
     const memDot = panel.querySelector('[data-tab-dot="memories"]');
@@ -3556,7 +3807,6 @@ export function refreshMemoryPanel() {
     if (importTaSubBtn) importTaSubBtn.hidden = !state.transamSubApi;
     syncField('autoJudgeRecall', Boolean(s.autoJudgeRecall), true);
     const taConflictAlert = panel.querySelector('[data-state="transamConflictAlert"]');
-    const releaseBtn = panel.querySelector('[data-action="releaseBlockingFloors"]');
     const blockingCount = Array.isArray(ta?.blockingHiddenFloors) ? ta.blockingHiddenFloors.length : 0;
     if (taConflictAlert) {
         taConflictAlert.hidden = !(ta?.detected && blockingCount > 0);
@@ -3566,26 +3816,40 @@ export function refreshMemoryPanel() {
                 : `⚠️ 有 ${blockingCount} 个由哈罗隐藏的小幽灵楼层，可能被原版三红大总结跳过，建议点击下方「一键释放阻塞楼层」。`;
         }
     }
-    if (releaseBtn) releaseBtn.hidden = !(ta?.detected && blockingCount > 0);
+    const settingsReleaseBtn = panel.querySelector('[data-tabpanel="settings"] [data-action="releaseBlockingFloors"]');
+    if (settingsReleaseBtn) settingsReleaseBtn.hidden = !(ta?.detected && blockingCount > 0);
+    panel.querySelectorAll('[data-action="releaseBlockingFloors"]').forEach(btn => {
+        btn.disabled = !state.hasChat || Boolean(state.running);
+    });
     const taStatus = panel.querySelector('[data-state="transamStatus"]');
-    if (taStatus) taStatus.textContent = ta ? ('核心：' + (ta.detected ? (ta.patched ? '已联调' : '已检测') : '未检测') + ' · 总结书：' + (ta.book || '未绑定') + ' · 窗口：' + (ta.coordinated ? '三红协调' : '哈罗') + (ta.report ? ' · 已转换 ' + ta.report.converted + '/' + ta.report.units + ' · 待同步 ' + ta.report.pending + ' · 过期 ' + ta.report.stale : '')) : '未打开聊天';
-    const taReport = panel.querySelector('[data-state="transamReport"]');
-    if (taReport) { taReport.hidden = !ta?.report; taReport.textContent = ta?.report ? JSON.stringify(ta.report, null, 2) : ''; }
-    const taRawWrap = panel.querySelector('[data-state="transamRawWrap"]');
-    if (taRawWrap) taRawWrap.hidden = !ta?.report;
-    const taSync = panel.querySelector('[data-action="syncTransam"]');
-    if (taSync) {
-        const rep = ta?.report;
-        const allCovered = Boolean(rep && rep.units > 0 && rep.pending === 0 && rep.stale === 0 && (rep.partial || 0) === 0);
-        taSync.disabled = !ta?.book || Boolean(state.running) || Boolean(ta?.busy) || isApiDirty();
-        taSync.textContent = allCovered
-            ? '✓ 实时图谱已全覆盖（无需同步）'
-            : (Array.isArray(rep?.gapFloors) && rep.gapFloors.length > 0
-                ? `补齐 ${rep.gapFloors.length} 个缺口楼层`
-                : '补齐缺口 / 同步三红');
-    }
-    const taInspect = panel.querySelector('[data-action="inspectTransam"]');
-    if (taInspect) taInspect.disabled = !ta?.book || Boolean(state.running);
+    if (taStatus) taStatus.textContent = ta ? ('核心：' + (ta.detected ? (ta.patched ? '已联调' : '已检测') : '未检测') + ' · 总结书：' + (ta.book || '未绑定') + ' · 窗口：' + (ta.coordinated ? '三红协调' : '哈罗') + (ta.report && !ta.report.noBook ? ' · 已转换 ' + ta.report.converted + '/' + ta.report.units + ' · 待同步 ' + ta.report.pending + ' · 过期 ' + ta.report.stale : '')) : '未打开聊天';
+    panel.querySelectorAll('[data-state="transamReport"]').forEach(el => {
+        el.hidden = !ta?.report;
+        el.textContent = ta?.report ? JSON.stringify(ta.report, null, 2) : '';
+    });
+    panel.querySelectorAll('[data-state="transamRawWrap"]').forEach(el => {
+        el.hidden = !ta?.report;
+    });
+    const rep = ta?.report;
+    const allCovered = Boolean(rep && rep.units > 0 && rep.pending === 0 && rep.stale === 0 && (rep.partial || 0) === 0);
+    const syncDisabled = !state.hasChat || !ta?.book || Boolean(state.running) || Boolean(ta?.busy) || isApiDirty();
+    const syncLabel = allCovered
+        ? '✓ 实时图谱已全覆盖（无需同步）'
+        : (Array.isArray(rep?.gapFloors) && rep.gapFloors.length > 0
+            ? `补齐 ${rep.gapFloors.length} 个缺口楼层`
+            : '补齐缺口 / 同步三红');
+    panel.querySelectorAll('[data-action="syncTransam"]').forEach(btn => {
+        btn.disabled = syncDisabled;
+        if (!btn.closest('.egm-bridge-banner')) {
+            btn.textContent = syncLabel;
+        }
+    });
+    panel.querySelectorAll('[data-action="inspectTransam"]').forEach(btn => {
+        btn.disabled = !state.hasChat || Boolean(state.running);
+    });
+    panel.querySelectorAll('[data-action="auditMemory"]').forEach(btn => {
+        btn.disabled = !state.hasChat;
+    });
     syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);
     syncField('showHaroFab', s.showHaroFab !== false, true);
     syncField('autoHideFabWithTransam', s.autoHideFabWithTransam !== false, true);
@@ -3729,6 +3993,7 @@ export function openMemoryCenter(initialTab = 'memories') {
     selectedNpcId = '';
     matrixViewMode = '';
     matrixDetailChatId = '';
+    auditReportChatId = '';
     npcManageOpen = false;
     addNpcOpen = false;
     addFactOpen = false;
@@ -3749,6 +4014,7 @@ export function openMemoryCenter(initialTab = 'memories') {
         },
         onClose: () => {
             matrixDetailChatId = '';
+            auditReportChatId = '';
             resetClearConfirm();
             popup = null;
             actions?.onPanelStateChange?.(false);

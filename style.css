@@ -3082,6 +3082,18 @@
     background: var(--egm-card-deep);
 }
 
+.egm-ov-audit-card {
+    margin-bottom: 12px;
+}
+
+.egm-audit-sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
 .egm-audit-sec-title {
     font-size: 12px;
     font-weight: 600;

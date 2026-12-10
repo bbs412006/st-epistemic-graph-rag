@@ -3004,7 +3004,7 @@ Rules:
 6. For any setting, split a plainly perceptible cue from its interpretation. On a fact, mark easy-to-miss cues with "subtle":true and set "requiresAbilities" to the exact established ability names needed to perceive or interpret it. Ordinary observations need no ability. Names are story-specific. Never invent a skill or grant everyone a detail just because they share a scene.
 7. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs (or shortIds like "f1") of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
 8. If nothing graph-worthy happened, still emit the block with empty arrays.
-9. Optional fact metadata: narrative={"key":"stable plot thread identifier","status":"open|resolved","importance":1} only for an actually established unresolved clue/promise or its actual resolution; state={"entity":"name","field":"location|condition|relationship|other","value":"explicit current value"} only for established changes. Use supersedesFactId for replaced states; never add hypothetical future outcomes.
+9. Optional fact metadata: narrative={"key":"stable plot thread identifier","status":"open|resolved","importance":1} only for an actually established unresolved clue/promise or its actual resolution; state={"entity":"name","field":"condition|owner|relationship|location|other","value":"explicit current value"} ONLY for durable state changes (e.g. key item relocation, injury/captivity/departure/faction shift; do NOT emit state.field="location" for casual character walks or temporary room transitions). Use supersedesFactId for replaced states; never add hypothetical future outcomes.
 10. Optional v1.0 dynamic fields (only when explicitly established this turn): profilePatches:[{"npc":"<name>","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}] (never invent abilities); relations:[{"from":"<npcA>","to":"<target>","stance":"","trust":"","note":""}]; commitments:[{"action":"add|fulfill|cancel","id":"","content":"","knowers":["<explicitly named knowers ONLY; omit commitment if unclear>"],"withNpcs":[],"triggerLocation":"","triggerTime":""}].`;
 
 function buildGraphRulesText(settings = getSettings()) {
@@ -3219,6 +3219,13 @@ const wandActions = {
                 chatId: '', activeSpeaker: '', npcs: [], factCount: 0, eventCount: 0, legacyVectorCount: 0,
                 coveredFloorCount: 0, pluginHiddenCount: 0, totalHiddenCount: 0,
                 autoHideCoveredFloors: Boolean(s.autoHideCoveredFloors),
+                transam: {
+                    detected: false, patched: false, kernelDetected: false,
+                    presetVersion: '', activeTier: '', tierColor: '', mvuMode: '',
+                    historyFloors: null, modules: {}, busy: false, book: '',
+                    coordinated: false, blockingHiddenFloors: [], blockingHiddenNeedsAction: false,
+                    pendingSync: null, invalidatedBatches: [], report: null
+                },
                 backendSyncStatus: 'idle', backendSyncBytes: 0, backendSyncError: '',
                 probeStatus: lastProbeStatus,
                 skipSummary
@@ -3279,15 +3286,82 @@ const wandActions = {
         return { ...s };
     },
     async inspectTransam() {
-        const ctx=getContext(), id=ctx?.chatId, name=summaryBook(ctx||{});
-        if(!id||id!==activeGraphChatId)throw Error('当前聊天尚未载入');
-        if(!name)throw Error('未发现当前聊天绑定的三红总结书');
-        const book=await ctx.loadWorldInfo(name);
-        if(!book||currentChatId()!==id||summaryBook(getContext()||{})!==name)throw Error('总结书不可用或聊天已切换');
-        const report=inspectTransamArchive(ctx,name,book,graph,{requireKnowledge:true,storyFilter:currentStoryFilter(getSettings())});
-        const audit=auditMemory(graph);
-        report.graphAudit={totals:audit.totals,conflicts:audit.conflicts,duplicates:audit.duplicates};
-        transamReport={...report,chatId:id}; refreshMemoryPanel(); return report;
+        const ctx = getContext(), id = ctx?.chatId, name = summaryBook(ctx || {});
+        if (!id || id !== activeGraphChatId) throw Error('当前聊天尚未载入');
+        const taPresence = detectTransAmPresence(ctx, globalThis);
+        const blockingHiddenFloors = taPresence.detected ? findHaroHiddenBlockingTransAm(ctx?.chat) : [];
+        const audit = auditMemory(graph);
+        const graphAudit = {
+            totals: audit.totals,
+            issues: audit.issues,
+            conflicts: audit.conflicts,
+            stateEvolutions: audit.stateEvolutions,
+            duplicates: audit.duplicates
+        };
+        if (!name) {
+            const baseReport = {
+                book: '',
+                noBook: true,
+                detected: taPresence.detected,
+                patched: taPresence.patched,
+                activeTier: taPresence.activeTier,
+                presetVersion: taPresence.presetVersion,
+                coordinated: transamWindowCoordinated(ctx),
+                historyFloors: taPresence.historyFloors,
+                blockingHiddenFloors,
+                validSources: 0,
+                units: 0,
+                converted: 0,
+                backfillConverted: 0,
+                realtimeCovered: 0,
+                pending: 0,
+                gapFloors: [],
+                emptyRealtimeFloors: [],
+                stale: 0,
+                stalePersonalRepair: 0,
+                partial: 0,
+                graphAudit,
+                note: '当前聊天尚未生成或绑定三红总结书，已刷新三红基础联动状态与图谱健康摘要。'
+            };
+            transamReport = { ...baseReport, chatId: id };
+            refreshMemoryPanel();
+            return baseReport;
+        }
+        if (typeof ctx.loadWorldInfo !== 'function') {
+            throw Error('当前酒馆环境不支持读取总结世界书');
+        }
+        const pendingSnapshot = pendingTransamSync?.chatId === id ? pendingTransamSync : null;
+        const book = await ctx.loadWorldInfo(name);
+        const liveCtx = getContext() || {};
+        if (!book || currentChatId() !== id || summaryBook(liveCtx) !== name) {
+            throw Error('总结书不可用或聊天已切换');
+        }
+        const report = inspectTransamArchive(liveCtx, name, book, graph, {
+            requireKnowledge: true,
+            storyFilter: currentStoryFilter(getSettings())
+        });
+        report.graphAudit = graphAudit;
+        transamReport = { ...report, chatId: id };
+        // P2 #7: 异步读完总结书后重新检查三红忙碌态，且仅在未到达更新提醒且该提醒对应批次确已被本次总结书核验时，才自动消掉提醒横幅与红点
+        const postPresence = detectTransAmPresence(liveCtx, globalThis);
+        const verifiedBatches = Array.isArray(report.verifiedBatches) ? report.verifiedBatches : [];
+        const snapshotBatchVerified = !pendingSnapshot?.batch || verifiedBatches.includes(pendingSnapshot.batch);
+        if (
+            pendingSnapshot &&
+            pendingTransamSync === pendingSnapshot &&
+            !postPresence.busy &&
+            report.units > 0 &&
+            report.pending === 0 &&
+            report.stale === 0 &&
+            (report.partial || 0) === 0 &&
+            snapshotBatchVerified
+        ) {
+            pendingTransamSync = null;
+            syncHaroBridgeState();
+            syncHaroFab();
+        }
+        refreshMemoryPanel();
+        return report;
     },
     async syncTransam() {
         if(backfillJob)throw Error('请先停止当前记忆任务');
@@ -3297,17 +3371,25 @@ const wandActions = {
             const report = await wandActions.inspectTransam();
             return { ...report, syncOutcome: 'busy', syncCompleted: 0 };
         }
+        const beforePending = pendingTransamSync?.chatId === currentChatId() ? pendingTransamSync : null;
         const beforeReport = await wandActions.inspectTransam();
         if (beforeReport.pending === 0 && beforeReport.stale === 0 && beforeReport.partial === 0 && beforeReport.units > 0) {
-            if (pendingTransamSync?.chatId === currentChatId()) pendingTransamSync = null;
+            const postPresence = detectTransAmPresence(getContext(), globalThis);
+            const verified = !beforePending?.batch || (Array.isArray(beforeReport.verifiedBatches) && beforeReport.verifiedBatches.includes(beforePending.batch));
+            if (beforePending && pendingTransamSync === beforePending && !postPresence.busy && verified) {
+                pendingTransamSync = null;
+            }
             syncHaroBridgeState();
             refreshMemoryPanel();
             syncHaroFab();
             return { ...beforeReport, syncOutcome: 'already_covered', syncCompleted: 0 };
         }
+        const syncPendingSnapshot = pendingTransamSync?.chatId === currentChatId() ? pendingTransamSync : null;
         const res = await startBackfill(typeof planTransamGapSources === 'function' ? 'transam_gaps' : 'book');
         const report = await wandActions.inspectTransam();
-        if (res?.succeeded && report.pending === 0 && report.stale === 0 && report.partial === 0 && pendingTransamSync?.chatId === currentChatId()) {
+        const afterPresence = detectTransAmPresence(getContext(), globalThis);
+        const afterVerified = !syncPendingSnapshot?.batch || (Array.isArray(report.verifiedBatches) && report.verifiedBatches.includes(syncPendingSnapshot.batch));
+        if (res?.succeeded && report.pending === 0 && report.stale === 0 && report.partial === 0 && syncPendingSnapshot && pendingTransamSync === syncPendingSnapshot && !afterPresence.busy && afterVerified) {
             pendingTransamSync = null;
             syncHaroBridgeState();
             refreshMemoryPanel();
@@ -3870,6 +3952,35 @@ const wandActions = {
                 updateStatus();
             }
             return ok;
+        });
+    },
+    async chainStateEvolution(factIds = []) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) return { ok: false, changed: false, linkedCount: 0 };
+        return enqueueGraphWrite(chatId, async () => {
+            const res = graph.chainStateEvolution(factIds);
+            if (res?.changed) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, { opType: 'fact_edit', title: '体检串链历史状态', summary: `已按楼层顺序串链 ${res.linkedCount} 处历史状态演进` });
+                updateStatus();
+            }
+            return { ok: Boolean(res?.changed), ...res };
+        });
+    },
+    async chainAllStateEvolutions() {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) return { ok: false, changed: false, linkedCount: 0 };
+        return enqueueGraphWrite(chatId, async () => {
+            // P2 #11: 使用无截断上限的全量演进分组，防止超过 100 组的老存档遗漏后续分组
+            const audit = auditMemory(graph, { maxItems: Infinity });
+            const groups = Array.isArray(audit?.stateEvolutions) ? audit.stateEvolutions : [];
+            const res = graph.chainAllStateEvolutions(groups);
+            if (res?.changed) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, { opType: 'fact_edit', title: '体检一键串链全部历史演进', summary: `已按时间顺序串链 ${groups.length} 组共 ${res.linkedCount} 处状态变更` });
+                updateStatus();
+            }
+            return { ok: Boolean(res?.changed), groupCount: groups.length, ...res };
         });
     },
     async addNpc(name) {

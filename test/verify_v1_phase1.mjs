@@ -196,7 +196,7 @@ import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from '../haro_assets.js';
     assert.equal(g.facts.has(dup.factId), false);
     assert.equal(g.knowledgeEdges.get('张警官').has(added.factId), true, 'duplicate merge must migrate knowledge edge losslessly');
 
-    // 状态冲突一键消解
+    // 跨楼层状态演进入库自动串链（不再误报冲突，同时保留知情时间差）
     await g.ingestEvent({
         event: { id: 'e_st1', messageId: 15, participants: ['阳灿'] },
         facts: [{ id: 'f_st1', content: '铜钥匙在阳灿手里', state: { entity: '铜钥匙', field: '持有者', value: '阳灿' } }],
@@ -207,11 +207,26 @@ import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from '../haro_assets.js';
         facts: [{ id: 'f_st2', content: '铜钥匙交给了玩家', state: { entity: '铜钥匙', field: '持有者', value: '玩家' } }],
         epistemicGrants: [{ npcId: '阳灿', factId: 'f_st2', sourceType: 'ACTOR', learnedAtMsg: 18 }]
     });
+    assert.equal(g.facts.get('f_st1').supersededBy, 'f_st2', 'cross-floor state update must auto-chain supersession');
+    assert.equal(auditMemory(g).conflicts.length, 0, 'cross-floor auto-chained state must not be reported as conflict');
+
+    // 同楼层互斥状态冲突一键消解
+    await g.ingestEvent({
+        event: { id: 'e_cf1', messageId: 20, participants: ['阳灿'] },
+        facts: [
+            { id: 'f_cf1', content: '铜钥匙锁在抽屉里', state: { entity: '铜钥匙', field: '存放处', value: '抽屉' } },
+            { id: 'f_cf2', content: '铜钥匙放在门垫下', state: { entity: '铜钥匙', field: '存放处', value: '门垫下' } }
+        ],
+        epistemicGrants: [
+            { npcId: '阳灿', factId: 'f_cf1', sourceType: 'ACTOR', learnedAtMsg: 20 },
+            { npcId: '阳灿', factId: 'f_cf2', sourceType: 'ACTOR', learnedAtMsg: 20 }
+        ]
+    });
     const audit2 = auditMemory(g);
     assert.equal(audit2.conflicts.length, 1);
-    assert.equal(g.resolveAuditConflict('f_st2', 'f_st1'), true);
+    assert.equal(g.resolveAuditConflict('f_cf2', 'f_cf1'), true);
     const audit3 = auditMemory(g);
-    assert.equal(audit3.conflicts.length, 0, 'resolving conflict must link supersession chain and clear conflict');
+    assert.equal(audit3.conflicts.length, 0, 'resolving same-floor conflict must link supersession chain and clear conflict');
 }
 
 // =========================================================================
