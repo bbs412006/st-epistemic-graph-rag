@@ -1674,14 +1674,6 @@
     opacity: 0.78;
     padding-left: 2px;
 }
-.egm-log-manual-details {
-    font-size: 12px;
-}
-.egm-log-manual-details summary {
-    cursor: pointer;
-    opacity: 0.72;
-    user-select: none;
-}
 .egm-logs-controls {
     gap: 8px;
 }
@@ -1776,88 +1768,6 @@
     font-size: 11.5px;
     opacity: 0.82;
 }
-.egm-log-rating-bar {
-    display: grid;
-    gap: 7px;
-    padding: 8px 10px;
-    border-radius: 8px;
-    border: 1px solid var(--egm-border);
-    background: rgba(0, 0, 0, 0.16);
-}
-.egm-log-rating-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-}
-.egm-stars {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    padding: 2px 6px;
-    border-radius: 8px;
-    border: 1px solid var(--egm-border);
-    background: var(--egm-card);
-}
-.egm-star-btn {
-    appearance: none;
-    -webkit-appearance: none;
-    box-shadow: none;
-    border: 0;
-    border-radius: 5px;
-    background: transparent;
-    color: inherit;
-    opacity: 0.45;
-    font-size: 15px;
-    line-height: 1;
-    padding: 3px 4px;
-    cursor: pointer;
-    transition: transform 0.12s ease, opacity 0.12s ease, color 0.12s ease, background-color 0.12s ease;
-}
-.egm-star-btn:hover {
-    transform: scale(1.12);
-    opacity: 1;
-    background: rgba(255, 255, 255, 0.08);
-}
-.egm-star-btn.is-lit {
-    color: var(--egm-warn);
-    opacity: 1;
-}
-.egm-verdicts {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    flex-wrap: wrap;
-}
-.egm-verdict-btn {
-    padding: 4px 9px;
-    font-size: 12px;
-}
-.egm-verdict-btn.is-good.is-active {
-    border-color: color-mix(in srgb, var(--egm-ok) 60%, transparent);
-    background: color-mix(in srgb, var(--egm-ok) 18%, transparent);
-    color: var(--egm-ok);
-}
-.egm-verdict-btn.is-ok-v.is-active {
-    border-color: color-mix(in srgb, var(--egm-accent) 60%, transparent);
-    background: color-mix(in srgb, var(--egm-accent) 18%, transparent);
-    color: var(--egm-accent);
-}
-.egm-verdict-btn.is-bad.is-active {
-    border-color: color-mix(in srgb, var(--egm-danger) 60%, transparent);
-    background: color-mix(in srgb, var(--egm-danger) 18%, transparent);
-    color: var(--egm-danger);
-}
-.egm-log-note-row {
-    display: flex;
-    align-items: stretch;
-    gap: 6px;
-}
-.egm-log-note-input {
-    flex: 1 1 auto;
-    min-width: 0;
-    font-size: 12px;
-}
 .egm-log-details,
 .egm-log-prompt-details {
     font-size: 12px;
@@ -1943,24 +1853,23 @@
     align-items: center;
     gap: 4px;
 }
-.egm-mark-btn {
-    padding: 2px 7px;
-    border-radius: 7px;
+.egm-ai-mark-badge {
     font-size: 11px;
+    font-weight: 500;
 }
-.egm-mark-btn.is-hit.is-active {
+.egm-ai-mark-badge.is-hit {
     border-color: color-mix(in srgb, var(--egm-ok) 60%, transparent);
-    background: color-mix(in srgb, var(--egm-ok) 20%, transparent);
+    background: color-mix(in srgb, var(--egm-ok) 16%, transparent);
     color: var(--egm-ok);
 }
-.egm-mark-btn.is-noise.is-active {
+.egm-ai-mark-badge.is-noise {
     border-color: color-mix(in srgb, var(--egm-warn) 60%, transparent);
-    background: color-mix(in srgb, var(--egm-warn) 20%, transparent);
+    background: color-mix(in srgb, var(--egm-warn) 16%, transparent);
     color: var(--egm-warn);
 }
-.egm-mark-btn.is-leak.is-active {
+.egm-ai-mark-badge.is-leak {
     border-color: color-mix(in srgb, var(--egm-danger) 60%, transparent);
-    background: color-mix(in srgb, var(--egm-danger) 22%, transparent);
+    background: color-mix(in srgb, var(--egm-danger) 18%, transparent);
     color: var(--egm-danger);
 }
 .egm-log-fact-text {
@@ -2283,7 +2192,6 @@
 .eg-memory-panel[data-ui-theme="paper-light"] .egm-log-query,
 .eg-memory-panel[data-ui-theme="paper-light"] .egm-log-fact,
 .eg-memory-panel[data-ui-theme="paper-light"] .egm-ai-eval-box,
-.eg-memory-panel[data-ui-theme="paper-light"] .egm-log-rating-bar,
 .eg-memory-panel[data-ui-theme="paper-light"] .egm-log-prompt-pre,
 .eg-memory-panel[data-ui-theme="paper-light"] .egm-banner-row {
     background: rgba(255, 255, 255, 0.72);
@@ -2291,6 +2199,9 @@
 .eg-memory-panel[data-ui-theme="paper-light"] .egm-badge {
     background: rgba(30, 41, 59, 0.06);
 }
+.eg-memory-panel[data-ui-theme="paper-light"] .egm-ai-mark-badge.is-hit { color: #15803d; border-color: rgba(21, 128, 61, 0.42); background: rgba(21, 128, 61, 0.12); }
+.eg-memory-panel[data-ui-theme="paper-light"] .egm-ai-mark-badge.is-noise { color: #b45309; border-color: rgba(180, 83, 9, 0.42); background: rgba(180, 83, 9, 0.12); }
+.eg-memory-panel[data-ui-theme="paper-light"] .egm-ai-mark-badge.is-leak { color: #dc2626; border-color: rgba(220, 38, 38, 0.42); background: rgba(220, 38, 38, 0.12); }
 .eg-memory-panel[data-ui-theme="paper-light"] .egm-ta-pill {
     background: rgba(255, 255, 255, 0.7);
 }

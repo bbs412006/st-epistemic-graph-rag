@@ -613,15 +613,7 @@ function isRecallEntryAlreadyRated(entry) {
     if (typeof memoryLogStore?.isRecallEntryRated === 'function') {
         return memoryLogStore.isRecallEntryRated(entry);
     }
-    if (entry.aiEval?.status === 'done') return true;
-    const r = entry.rating;
-    if (!r) return false;
-    return Boolean(
-        (r.score >= 1 && r.score <= 5) ||
-        r.verdict ||
-        r.note ||
-        (r.itemMarks && Object.keys(r.itemMarks).length > 0)
-    );
+    return entry.aiEval?.status === 'done';
 }
 
 async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = false, ownedJob = null } = {}) {
@@ -826,10 +818,9 @@ async function waitForWriteQueue(timeoutMs = 2500) {
 
 function collectRecallFeedbackPayload(entry) {
     if (!entry || entry.kind !== 'recall') return null;
-    const mergedMarks = {
-        ...(entry.aiEval?.status === 'done' && entry.aiEval.itemMarks ? entry.aiEval.itemMarks : {}),
-        ...(entry.rating?.itemMarks || {})
-    };
+    const itemMarks = entry.aiEval?.status === 'done' && entry.aiEval.itemMarks
+        ? { ...entry.aiEval.itemMarks }
+        : {};
     const missedCandidates = entry.aiEval?.status === 'done' && Array.isArray(entry.aiEval.missedCandidates)
         ? entry.aiEval.missedCandidates
         : [];
@@ -838,7 +829,7 @@ function collectRecallFeedbackPayload(entry) {
         speaker: entry.speaker || '',
         isSceneMode: Boolean(entry.isSceneMode),
         missedCandidates,
-        itemMarks: mergedMarks
+        itemMarks
     };
 }
 
@@ -4295,16 +4286,6 @@ const wandActions = {
             entries: memoryLogStore.getLogs(cid),
             summary: memoryLogStore.getSummary(cid)
         };
-    },
-    rateRecallLog(logId, patch = {}) {
-        const cid = currentChatId();
-        if (!cid || !memoryLogStore) throw Error('当前聊天尚未载入，无法保存评分');
-        const updated = memoryLogStore.rateRecall(cid, logId, patch);
-        if (!updated) throw Error('未找到对应的召回日志条目');
-        if (patch?.itemMarks && Object.keys(patch.itemMarks).length && getSettings().autoApplyJudgeFeedback !== false) {
-            void applyFeedbackFromRecallEntry(cid, updated, { source: 'manual_rating' }).catch(() => {});
-        }
-        return updated;
     },
     clearLogs() {
         const cid = currentChatId();

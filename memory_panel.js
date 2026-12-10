@@ -921,7 +921,7 @@ function logsTabHtml(state = {}) {
               <button class="menu_button egm-btn-sm egm-compact-only" type="button" data-action="toggleLogMore">更多 ▾</button>
               <div class="egm-logs-more-menu" data-state="logMoreMenu" data-open="${logMoreOpen ? 'true' : 'false'}">
                 <button class="menu_button egm-btn-sm" type="button" data-action="refreshLogs">刷新</button>
-                <button class="menu_button egm-btn-sm" type="button" data-action="exportRatedLogs" title="仅导出已 AI 评分/人工标记的召回记录（可直接喂给 verify_recall_quality.mjs --replay-queries）">导出已评分 (.json)</button>
+                <button class="menu_button egm-btn-sm" type="button" data-action="exportRatedLogs" title="仅导出已 AI 评分的召回记录（可直接喂给 verify_recall_quality.mjs --replay-queries）">导出已评分 (.json)</button>
                 <button class="menu_button egm-btn-sm" type="button" data-action="exportAllLogs">导出全部 (.json)</button>
                 <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="clearLogs">清空日志</button>
               </div>
@@ -942,7 +942,7 @@ function logsTabHtml(state = {}) {
         </div>
         <div class="egm-ta-pills egm-logs-summary" data-state="logsSummary"></div>
         <div class="egm-filter-bar egm-logs-controls">
-          <input class="text_pole egm-search-input egm-logs-search" type="search" data-logs="search" placeholder="搜索角色、查询词、事实、AI 诊断或备注…" value="">
+          <input class="text_pole egm-search-input egm-logs-search" type="search" data-logs="search" placeholder="搜索角色、查询词、事实或 AI 诊断…" value="">
           <div class="egm-filter-pills" role="group" aria-label="日志筛选">
             <button class="egm-pill-btn is-active" type="button" data-action="setLogFilter" data-log-filter="all">全部</button>
             <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="recall">仅召回</button>
@@ -2159,41 +2159,11 @@ async function handleClick(event) {
             const exported = actions.exportRecallLogs({ onlyRated });
             const qCount = Array.isArray(exported?.payload?.queries) ? exported.payload.queries.length : 0;
             if (onlyRated && qCount === 0) {
-                setNotice('当前还没有已评分或已标记的召回记录', 'warn');
+                setNotice('当前还没有已 AI 评分的召回记录', 'warn');
                 return;
             }
             triggerJsonDownload(exported.filename, exported.json);
             setNotice(onlyRated ? `✓ 已导出 ${qCount} 条评分召回用例` : `✓ 已导出日志（含 ${qCount} 条召回记录）`, 'ok');
-            return;
-        }
-        if (action === 'rateLogStar' || action === 'rateLogVerdict' || action === 'markLogItem' || action === 'saveLogNote') {
-            const logId = button.dataset.logId || '';
-            if (!logId || !actions?.rateRecallLog) return;
-            syncExpandedLogDetailsFromDom();
-            const panel = root();
-            const card = button.closest('[data-log-card]');
-            const noteInput = card?.querySelector('[data-logs-note]') || panel?.querySelector(`[data-logs-note="${logId}"]`);
-            const patch = {};
-            if (noteInput) patch.note = String(noteInput.value || '').trim();
-            if (action === 'rateLogStar') {
-                const clicked = Number(button.dataset.score) || 0;
-                const current = Number(button.dataset.currentScore) || 0;
-                patch.score = clicked === current ? 0 : clicked;
-            } else if (action === 'rateLogVerdict') {
-                const clicked = button.dataset.verdict || '';
-                const current = button.dataset.currentVerdict || '';
-                patch.verdict = clicked === current ? '' : clicked;
-            } else if (action === 'markLogItem') {
-                const markKey = button.dataset.markKey || '';
-                const clicked = button.dataset.mark || '';
-                const current = button.dataset.currentMark || '';
-                if (!markKey) return;
-                patch.itemMarks = { [markKey]: clicked === current ? '' : clicked };
-                logDetailOpenState.set(logId, true);
-            }
-            actions.rateRecallLog(logId, patch);
-            renderLogsTab();
-            setNotice('✓ 已保存召回评分', 'ok');
             return;
         }
         if (action === 'matrixCell') {
@@ -2626,20 +2596,6 @@ function bindPanel() {
                 .catch(err => setNotice(err?.message || String(err), 'error', 0));
             return;
         }
-        if (event.key === 'Enter' && event.target.matches('[data-logs-note]')) {
-            event.preventDefault();
-            const logId = event.target.getAttribute('data-logs-note') || '';
-            if (logId && actions?.rateRecallLog) {
-                try {
-                    syncExpandedLogDetailsFromDom();
-                    actions.rateRecallLog(logId, { note: String(event.target.value || '').trim() });
-                    renderLogsTab();
-                    setNotice('✓ 已保存召回备注', 'ok');
-                } catch (err) {
-                    setNotice(err?.message || String(err), 'error', 0);
-                }
-            }
-        }
     });
 
     panel.addEventListener('change', async event => {
@@ -2703,19 +2659,6 @@ function bindPanel() {
             renderMatrixTab();
             return;
         }
-        if (target.matches('[data-logs-note]')) {
-            const logId = target.getAttribute('data-logs-note') || '';
-            if (logId && actions?.rateRecallLog) {
-                try {
-                    syncExpandedLogDetailsFromDom();
-                    actions.rateRecallLog(logId, { note: String(target.value || '').trim() });
-                    setNotice('✓ 已保存召回备注', 'ok');
-                } catch (err) {
-                    setNotice(err?.message || String(err), 'error', 0);
-                }
-            }
-            return;
-        }
         if(target.matches('[data-field="savedProvider"], [data-field="providerName"], [data-field="vaultPassphrase"]')) return;
         const api = target.closest('.egm-api');
         if (api) {
@@ -2771,19 +2714,6 @@ function bindPanel() {
         if (target.matches('[data-wb="matrixOnlySecret"]')) {
             matrixOnlySecret = Boolean(target.checked);
             renderMatrixTab();
-            return;
-        }
-        if (target.matches('[data-logs-note]')) {
-            const logId = target.getAttribute('data-logs-note') || '';
-            if (logId && actions?.rateRecallLog) {
-                try {
-                    syncExpandedLogDetailsFromDom();
-                    actions.rateRecallLog(logId, { note: String(target.value || '').trim() });
-                    setNotice('✓ 已保存召回备注', 'ok');
-                } catch (err) {
-                    setNotice(err?.message || String(err), 'error', 0);
-                }
-            }
             return;
         }
         if(target.matches('[data-field="savedProvider"], [data-field="providerName"], [data-field="vaultPassphrase"]')) return;
@@ -3110,8 +3040,6 @@ function triggerTypeLabel(triggerType) {
 
 function effectiveLogScore(entry) {
     if (!entry || entry.kind !== 'recall') return 0;
-    const ms = Number(entry.rating?.score) || 0;
-    if (ms >= 1 && ms <= 5) return ms;
     if (entry.aiEval?.status === 'done' && entry.aiEval.overallScore >= 1 && entry.aiEval.overallScore <= 5) {
         return entry.aiEval.overallScore;
     }
@@ -3120,24 +3048,19 @@ function effectiveLogScore(entry) {
 
 function effectiveLogVerdict(entry) {
     if (!entry || entry.kind !== 'recall') return '';
-    if (entry.rating?.verdict) return entry.rating.verdict;
     if (entry.aiEval?.status === 'done' && entry.aiEval.verdict) return entry.aiEval.verdict;
     return '';
 }
 
 function effectiveLogItemMarks(entry) {
-    const out = {};
-    if (entry?.aiEval?.status === 'done' && entry.aiEval.itemMarks) Object.assign(out, entry.aiEval.itemMarks);
-    if (entry?.rating?.itemMarks) Object.assign(out, entry.rating.itemMarks);
-    return out;
+    if (entry?.aiEval?.status === 'done' && entry.aiEval.itemMarks) {
+        return { ...entry.aiEval.itemMarks };
+    }
+    return {};
 }
 
 function isLogRated(entry) {
-    if (!entry || entry.kind !== 'recall') return false;
-    if (entry.aiEval?.status === 'done') return true;
-    const r = entry.rating;
-    if (!r) return false;
-    return Boolean((r.score >= 1 && r.score <= 5) || r.verdict || r.note || (r.itemMarks && Object.keys(r.itemMarks).length > 0));
+    return Boolean(entry && entry.kind === 'recall' && entry.aiEval?.status === 'done');
 }
 
 function isLogLowRated(entry) {
@@ -3226,7 +3149,7 @@ function renderLogsTab() {
     if (summaryNode) {
         const pills = [
             `<span class="egm-ta-pill">总计：${summary.total || 0} 条（召回 ${summary.recallCount || 0} · 操作 ${summary.opCount || 0}）</span>`,
-            `<span class="egm-ta-pill ${summary.ratedCount ? 'is-ok' : ''}">已评分：${summary.ratedCount || 0}（AI ${summary.aiEvaluatedCount || 0}）${summary.avgScore != null ? ` · 均分 ★${summary.avgScore}` : ''}</span>`
+            `<span class="egm-ta-pill ${summary.ratedCount ? 'is-ok' : ''}">AI 已评分：${summary.ratedCount || 0}${summary.avgScore != null ? ` · 均分 ★${summary.avgScore}` : ''}</span>`
         ];
         if ((summary.lowScoreCount || 0) > 0) {
             pills.push(`<span class="egm-ta-pill is-warn">待改进：${summary.lowScoreCount} 条</span>`);
@@ -3263,7 +3186,6 @@ function renderLogsTab() {
             ...(Array.isArray(entry.sceneNpcs) ? entry.sceneNpcs : []),
             entry.queryText,
             ...(Array.isArray(entry.expandedTerms) ? entry.expandedTerms : []),
-            entry.rating?.note,
             entry.aiEval?.diagnosis,
             entry.aiEval?.suggestion,
             ...(Array.isArray(entry.aiEval?.missedCandidates)
@@ -3302,10 +3224,7 @@ function renderLogsTab() {
         }
 
         renderedRecalls++;
-        const rating = entry.rating || { score: 0, verdict: '', note: '', itemMarks: {} };
         const aiEval = entry.aiEval || null;
-        const manualScore = Number(rating.score) || 0;
-        const manualVerdict = rating.verdict || '';
         const effScore = effectiveLogScore(entry);
         const effVerdict = effectiveLogVerdict(entry);
         const effMarks = effectiveLogItemMarks(entry);
@@ -3319,23 +3238,12 @@ function renderLogsTab() {
         const speakerLabel = entry.isSceneMode
             ? `群像：${(entry.sceneNpcs || []).join('、') || '自动'}`
             : (entry.speaker || '未指定角色');
-        const starsHtml = [1, 2, 3, 4, 5].map(n => {
-            const lit = n <= manualScore;
-            return `<button type="button" class="egm-star-btn ${lit ? 'is-lit' : ''}" data-action="rateLogStar" data-log-id="${escapeHtml(entry.id)}" data-score="${n}" data-current-score="${manualScore}" title="人工覆写 ${n} 星（再次点击可取消）" aria-label="评 ${n} 星">${lit ? '★' : '☆'}</button>`;
-        }).join('');
 
-        const verdictButtons = [
-            { id: 'good', label: '👍 准确', cls: 'is-good' },
-            { id: 'ok', label: '😐 一般', cls: 'is-ok-v' },
-            { id: 'bad', label: '👎 偏题/漏记', cls: 'is-bad' }
-        ].map(v => `<button type="button" class="egm-pill-btn egm-verdict-btn ${v.cls} ${manualVerdict === v.id ? 'is-active' : ''}" data-action="rateLogVerdict" data-log-id="${escapeHtml(entry.id)}" data-verdict="${v.id}" data-current-verdict="${escapeHtml(manualVerdict)}">${v.label}</button>`).join('');
-
-        const scoreSourceIcon = manualScore > 0 ? '★' : '🤖 ★';
         const ratingBadgeHtml = effScore > 0
-            ? `<span class="egm-ta-pill ${effScore >= 4 ? 'is-ok' : (effScore <= 2 ? 'is-warn' : 'is-info')}">${scoreSourceIcon} ${effScore}/5</span>`
+            ? `<span class="egm-ta-pill ${effScore >= 4 ? 'is-ok' : (effScore <= 2 ? 'is-warn' : 'is-info')}">🤖 ★ ${effScore}/5</span>`
             : (effVerdict === 'good'
-                ? '<span class="egm-ta-pill is-ok">👍 准确</span>'
-                : (effVerdict === 'bad' ? '<span class="egm-ta-pill is-warn">👎 待改进</span>' : ''));
+                ? '<span class="egm-ta-pill is-ok">🤖 准确</span>'
+                : (effVerdict === 'bad' ? '<span class="egm-ta-pill is-warn">🤖 待改进</span>' : ''));
 
         let aiBoxHtml = '';
         if (aiEval?.status === 'pending') {
@@ -3396,7 +3304,6 @@ function renderLogsTab() {
             : items.map((it, idx) => {
                 const markKey = entry.isSceneMode && it.npcId ? `${it.npcId}::${it.factId}` : it.factId;
                 const currentMark = effMarks[markKey] || effMarks[it.factId] || '';
-                const manualMark = (rating.itemMarks && (rating.itemMarks[markKey] || rating.itemMarks[it.factId])) || '';
                 const aiItemVerdict = aiEval?.status === 'done'
                     ? (aiEval.itemVerdicts?.[markKey] || aiEval.itemVerdicts?.[it.factId] || null)
                     : null;
@@ -3415,11 +3322,14 @@ function renderLogsTab() {
                 if (Array.isArray(it.secondOrderAware) && it.secondOrderAware.length) {
                     breakdownChips.push(`二阶:${it.secondOrderAware.join('；')}`);
                 }
-                const markBtns = [
-                    { m: 'hit', lbl: '✓ 命中', cls: 'is-hit' },
-                    { m: 'noise', lbl: '○ 冗余', cls: 'is-noise' },
-                    { m: 'leak', lbl: '✕ 泄密', cls: 'is-leak' }
-                ].map(mb => `<button type="button" class="egm-pill-btn egm-mark-btn ${mb.cls} ${currentMark === mb.m ? 'is-active' : ''}" data-action="markLogItem" data-log-id="${escapeHtml(entry.id)}" data-mark-key="${escapeHtml(markKey)}" data-mark="${mb.m}" data-current-mark="${escapeHtml(manualMark)}">${mb.lbl}</button>`).join('');
+                const aiMarkMeta = currentMark === 'hit'
+                    ? { lbl: '✓ 命中', cls: 'is-hit' }
+                    : (currentMark === 'noise'
+                        ? { lbl: '○ 冗余', cls: 'is-noise' }
+                        : (currentMark === 'leak' ? { lbl: '✕ 越权', cls: 'is-leak' } : null));
+                const aiMarkHtml = aiMarkMeta
+                    ? `<div class="egm-log-fact-marks"><span class="egm-badge egm-ai-mark-badge ${aiMarkMeta.cls}" title="AI 裁判单条判定">🤖 ${aiMarkMeta.lbl}</span></div>`
+                    : '';
 
                 return `<div class="egm-log-fact ${it.emitted ? 'is-emitted' : 'is-dropped'} ${currentMark ? `is-marked-${currentMark}` : ''}">
                   <div class="egm-log-fact-top">
@@ -3434,7 +3344,7 @@ function renderLogsTab() {
                       <span class="egm-log-score">分 ${(Number(it.score) || 0).toFixed(3)}</span>
                       ${breakdownChips.length ? `<span class="egm-log-breakdown">${escapeHtml(breakdownChips.join(' · '))}</span>` : ''}
                     </div>
-                    <div class="egm-log-fact-marks">${markBtns}</div>
+                    ${aiMarkHtml}
                   </div>
                   <div class="egm-log-fact-text">${escapeHtml(it.effectiveText || '')}</div>
                   ${aiItemVerdict?.reason ? `<div class="egm-ai-item-reason">🤖 ${escapeHtml(aiItemVerdict.reason)}</div>` : ''}
@@ -3479,20 +3389,6 @@ function renderLogsTab() {
             <summary>查看实际注入提示词（${entry.promptChars || entry.promptPreview.length} 字）</summary>
             <pre class="egm-log-prompt-pre">${escapeHtml(entry.promptPreview)}</pre>
           </details>` : ''}
-          <details class="egm-log-manual-details" ${rating.note || manualScore || manualVerdict ? 'open' : ''}>
-            <summary>人工微调评分 / 备注（可选）</summary>
-            <div class="egm-log-rating-bar" style="margin-top:6px;">
-              <div class="egm-log-rating-row">
-                <span class="egm-log-label">人工覆写：</span>
-                <span class="egm-stars" role="group" aria-label="星级评分">${starsHtml}</span>
-                <span class="egm-verdicts">${verdictButtons}</span>
-              </div>
-              <div class="egm-log-note-row">
-                <input class="text_pole egm-log-note-input" type="text" data-logs-note="${escapeHtml(entry.id)}" placeholder="补充人工备注（可选）" value="${escapeHtml(rating.note || '')}" maxlength="500">
-                <button class="menu_button egm-btn-sm" type="button" data-action="saveLogNote" data-log-id="${escapeHtml(entry.id)}">保存备注</button>
-              </div>
-            </div>
-          </details>
         </article>`;
     }).join('');
 }

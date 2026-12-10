@@ -961,21 +961,24 @@ function makeMockStorage() {
     const autoRatedEntry = actions6.getLogs().entries.find(e => e.kind === 'recall');
     assert.equal(autoRatedEntry.aiEval?.status, 'done', '#4 [P1]: autoJudgeRecall must save done aiEval');
 
-    // #13 [P2]: Batch judge must follow the exact unrated filter (skip manually rated entries)
+    // #13 [P2]: Batch judge must follow the exact unrated filter (skip already AI-evaluated entries) & manual rating removed
+    assert.equal(actions6.rateRecallLog, undefined, 'manual rateRecallLog must be removed');
     settings6['st-epistemic-graph-rag'].autoJudgeRecall = false;
     await sb6.epistemicGraphInterceptor(ctx6.chat.map(m => ({ ...m })), 8192, () => {}, 'normal'); // log #2 (will stay unrated)
-    await sb6.epistemicGraphInterceptor(ctx6.chat.map(m => ({ ...m })), 8192, () => {}, 'normal'); // log #3 (newest -> manually rate it)
+    await sb6.epistemicGraphInterceptor(ctx6.chat.map(m => ({ ...m })), 8192, () => {}, 'normal'); // log #3 (newest -> AI-rate it first)
     const recallEntries6 = actions6.getLogs().entries.filter(e => e.kind === 'recall');
     const newestLog = recallEntries6[0];
     const unratedLog = recallEntries6[1];
-    actions6.rateRecallLog(newestLog.id, { score: 5, verdict: 'good' });
+    const judgedNewest = await actions6.judgeRecallLog(newestLog.id);
+    assert.equal(judgedNewest.aiEval?.status, 'done');
+    const newestEvalTs = judgedNewest.aiEval.evaluatedAt;
     const callsBeforeBatch = judgeCalls6.length;
     const batchRes = await actions6.judgePendingRecalls({ limit: 1 });
     assert.equal(batchRes.total, 1);
     assert.equal(batchRes.succeeded, 1);
     assert.equal(judgeCalls6.length, callsBeforeBatch + 1);
     const afterBatch = actions6.getLogs().entries;
-    assert.equal(afterBatch.find(e => e.id === newestLog.id).aiEval, null, '#13 [P2]: manually rated entry must be skipped by batch judge');
+    assert.equal(afterBatch.find(e => e.id === newestLog.id).aiEval?.evaluatedAt, newestEvalTs, '#13 [P2]: already AI-rated entry must be skipped by batch judge');
     assert.equal(afterBatch.find(e => e.id === unratedLog.id).aiEval?.status, 'done', '#13 [P2]: truly unrated entry must be scored');
 
     // #1 [P1] & #6 [P2]: Gap sync aborts when loadWorldInfo returns null (keeps valid backfill) & retires edited receipt with same key

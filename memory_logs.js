@@ -64,30 +64,6 @@ function normalizeRecallItem(item) {
     };
 }
 
-export function normalizeRating(raw = {}, fallbackNow = Date.now()) {
-    const scoreRaw = Number(raw?.score);
-    const score = Number.isInteger(scoreRaw) && scoreRaw >= 1 && scoreRaw <= 5 ? scoreRaw : 0;
-    const verdict = typeof raw?.verdict === 'string' && VALID_VERDICTS.has(raw.verdict) ? raw.verdict : '';
-    const note = clipText(typeof raw?.note === 'string' ? raw.note.trim() : '', 500);
-    const itemMarks = {};
-    if (raw?.itemMarks && typeof raw.itemMarks === 'object' && !Array.isArray(raw.itemMarks)) {
-        for (const [key, mark] of Object.entries(raw.itemMarks)) {
-            const cleanKey = String(key || '').trim();
-            if (cleanKey && VALID_ITEM_MARKS.has(mark)) {
-                itemMarks[cleanKey] = mark;
-            }
-        }
-    }
-    const hasAny = score > 0 || Boolean(verdict) || Boolean(note) || Object.keys(itemMarks).length > 0;
-    return {
-        score,
-        verdict,
-        note,
-        itemMarks,
-        updatedAt: hasAny ? (Number(raw?.updatedAt) || fallbackNow) : 0
-    };
-}
-
 function normalizeRunnerUpCandidate(item) {
     if (!item || typeof item !== 'object') return null;
     const factId = String(item.factId || '').trim();
@@ -187,8 +163,6 @@ export function normalizeAiEval(raw = null, fallbackNow = Date.now()) {
 
 export function getEffectiveRecallScore(entry) {
     if (!entry || entry.kind !== 'recall') return 0;
-    const manualScore = Number(entry.rating?.score) || 0;
-    if (manualScore >= 1 && manualScore <= 5) return manualScore;
     if (entry.aiEval?.status === 'done' && entry.aiEval.overallScore >= 1 && entry.aiEval.overallScore <= 5) {
         return entry.aiEval.overallScore;
     }
@@ -197,33 +171,19 @@ export function getEffectiveRecallScore(entry) {
 
 export function getEffectiveRecallVerdict(entry) {
     if (!entry || entry.kind !== 'recall') return '';
-    if (entry.rating?.verdict) return entry.rating.verdict;
     if (entry.aiEval?.status === 'done' && entry.aiEval.verdict) return entry.aiEval.verdict;
     return '';
 }
 
 export function getEffectiveItemMarks(entry) {
-    const out = {};
     if (entry?.aiEval?.status === 'done' && entry.aiEval.itemMarks) {
-        Object.assign(out, entry.aiEval.itemMarks);
+        return { ...entry.aiEval.itemMarks };
     }
-    if (entry?.rating?.itemMarks) {
-        Object.assign(out, entry.rating.itemMarks);
-    }
-    return out;
+    return {};
 }
 
 export function isRecallEntryRated(entry) {
-    if (!entry || entry.kind !== 'recall') return false;
-    if (entry.aiEval?.status === 'done') return true;
-    const r = entry.rating;
-    if (!r) return false;
-    return Boolean(
-        (r.score >= 1 && r.score <= 5) ||
-        r.verdict ||
-        r.note ||
-        (r.itemMarks && Object.keys(r.itemMarks).length > 0)
-    );
+    return Boolean(entry && entry.kind === 'recall' && entry.aiEval?.status === 'done');
 }
 
 export function isRecallEntryLowRated(entry) {
@@ -327,7 +287,6 @@ export function filterLogEntries(entries = [], { filter = 'all', query = '' } = 
             ...(Array.isArray(entry.sceneNpcs) ? entry.sceneNpcs : []),
             entry.queryText,
             ...(Array.isArray(entry.expandedTerms) ? entry.expandedTerms : []),
-            entry.rating?.note,
             entry.aiEval?.diagnosis,
             entry.aiEval?.suggestion,
             ...(Array.isArray(entry.aiEval?.missedCandidates)
@@ -358,12 +317,12 @@ export function resolveItemMark(entryOrRating, item, isSceneMode = false) {
 }
 
 function classifyReplayCategory(entry) {
+    if (entry?.aiEval?.status !== 'done') return 'logged';
     const score = getEffectiveRecallScore(entry);
     const verdict = getEffectiveRecallVerdict(entry);
-    const prefix = entry?.aiEval?.status === 'done' ? 'ai' : 'user';
-    if (verdict === 'bad' || (score >= 1 && score <= 2)) return `${prefix}_low_rated`;
-    if (verdict === 'good' || score >= 4) return `${prefix}_high_rated`;
-    if (verdict === 'ok' || score === 3) return `${prefix}_mid_rated`;
+    if (verdict === 'bad' || (score >= 1 && score <= 2)) return 'ai_low_rated';
+    if (verdict === 'good' || score >= 4) return 'ai_high_rated';
+    if (verdict === 'ok' || score === 3) return 'ai_mid_rated';
     return 'logged';
 }
 
@@ -417,7 +376,6 @@ export function buildRecallReplayExport(chatId, entries = [], { onlyRated = fals
                     mustRecall: [...new Set(mustRecall)],
                     mustNotRecall: [...new Set(mustNotRecall)],
                     markedNoise: [...new Set(markedNoise)],
-                    rating: entry.rating || null,
                     aiEval: entry.aiEval || null,
                     recalledFactIds: npcItems.map(i => i.factId),
                     emittedFactIds: npcItems.filter(i => i.emitted).map(i => i.factId)
@@ -444,7 +402,6 @@ export function buildRecallReplayExport(chatId, entries = [], { onlyRated = fals
                 mustRecall: [...new Set(mustRecall)],
                 mustNotRecall: [...new Set(mustNotRecall)],
                 markedNoise: [...new Set(markedNoise)],
-                rating: entry.rating || null,
                 aiEval: entry.aiEval || null,
                 recalledFactIds: items.map(i => i.factId),
                 emittedFactIds: items.filter(i => i.emitted).map(i => i.factId)
@@ -480,14 +437,14 @@ export function createMemoryLogStore({
         for (const item of raw) {
             if (!item || typeof item !== 'object' || !item.id) continue;
             if (item.kind === 'recall') {
+                const { rating: _legacyRating, ...rest } = item;
                 out.push({
-                    ...item,
+                    ...rest,
                     items: Array.isArray(item.items) ? item.items.map(normalizeRecallItem).filter(Boolean).slice(0, 24) : [],
                     runnerUpCandidates: Array.isArray(item.runnerUpCandidates)
                         ? item.runnerUpCandidates.map(normalizeRunnerUpCandidate).filter(Boolean).slice(0, 12)
                         : [],
                     replyExcerpt: clipText(item.replyExcerpt || '', 500),
-                    rating: normalizeRating(item.rating, item.ts || now()),
                     aiEval: normalizeAiEval(item.aiEval, item.ts || now())
                 });
             } else {
@@ -561,7 +518,6 @@ export function createMemoryLogStore({
                     ? {
                         items: Array.isArray(entry.items) ? entry.items.map(i => ({ ...i })) : [],
                         runnerUpCandidates: Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.map(c => ({ ...c })) : [],
-                        rating: entry.rating ? { ...entry.rating, itemMarks: { ...(entry.rating.itemMarks || {}) } } : normalizeRating({}, entry.ts),
                         aiEval: entry.aiEval ? {
                             ...entry.aiEval,
                             ...(entry.aiEval.dimensions ? { dimensions: { ...entry.aiEval.dimensions } } : {}),
@@ -669,7 +625,6 @@ export function createMemoryLogStore({
                 summary,
                 items,
                 runnerUpCandidates,
-                rating: normalizeRating({}, ts),
                 aiEval: null
             };
             return appendEntry(cid, entry);
@@ -697,39 +652,6 @@ export function createMemoryLogStore({
             target.aiEval = normalizeAiEval(evalPayload, now());
             persistChat(cid, list);
             return this.getEntry(cid, logId);
-        },
-
-        rateRecall(chatId, logId, patch = {}) {
-            const cid = String(chatId || '').trim();
-            if (!cid || !logId) return null;
-            const list = loadChat(cid);
-            const target = list.find(e => e.id === logId && e.kind === 'recall');
-            if (!target) return null;
-            const prev = target.rating || normalizeRating({}, target.ts);
-            const mergedItemMarks = { ...(prev.itemMarks || {}) };
-            if (patch.itemMarks && typeof patch.itemMarks === 'object') {
-                for (const [k, v] of Object.entries(patch.itemMarks)) {
-                    const cleanKey = String(k || '').trim();
-                    if (!cleanKey) continue;
-                    if (!v) delete mergedItemMarks[cleanKey];
-                    else if (VALID_ITEM_MARKS.has(v)) mergedItemMarks[cleanKey] = v;
-                }
-            }
-            const nextScore = patch.score !== undefined ? patch.score : prev.score;
-            const nextVerdict = patch.verdict !== undefined ? patch.verdict : prev.verdict;
-            const nextNote = patch.note !== undefined ? patch.note : prev.note;
-            target.rating = normalizeRating({
-                score: nextScore,
-                verdict: nextVerdict,
-                note: nextNote,
-                itemMarks: mergedItemMarks,
-                updatedAt: now()
-            }, now());
-            persistChat(cid, list);
-            return {
-                ...target,
-                rating: { ...target.rating, itemMarks: { ...target.rating.itemMarks } }
-            };
         },
 
         clearChat(chatId) {
