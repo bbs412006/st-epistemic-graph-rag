@@ -187,8 +187,21 @@
     max-height: 88vh !important;
     max-height: 88dvh !important;
     padding: 0 !important;
+    gap: 0 !important;
+    border-radius: 14px !important;
     overflow: hidden !important;
+    background-clip: padding-box;
     text-align: left;
+}
+
+.popup:has(#eg-memory-panel:not([data-ui-theme="auto"]):not([data-ui-theme="paper-light"])) {
+    background: #151822 !important;
+    border-color: rgba(255, 255, 255, 0.14) !important;
+}
+
+.popup:has(#eg-memory-panel[data-ui-theme="paper-light"]) {
+    background: #f6f2e9 !important;
+    border-color: rgba(30, 41, 59, 0.16) !important;
 }
 
 .popup[open].large_dialogue_popup:has(#eg-memory-panel),
@@ -199,16 +212,22 @@
 
 .popup:has(#eg-memory-panel) .popup-body,
 .popup:has(#eg-memory-panel) .popup-content {
-    width: 100%;
+    width: 100% !important;
+    max-width: 100% !important;
     min-width: 0;
     min-height: 0;
-    height: 100%;
-    max-height: 100%;
+    height: 100% !important;
+    max-height: 100% !important;
     flex: 1 1 auto;
     display: flex;
     flex-direction: column;
     padding: 0 !important;
     margin: 0 !important;
+    gap: 0 !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
     overflow: hidden !important;
 }
 
@@ -227,13 +246,15 @@
     --egm-danger: color-mix(in srgb, #d93f3f 75%, var(--SmartThemeBodyColor, #ffffff));
 
     box-sizing: border-box;
-    width: 100%;
-    max-width: 100%;
-    height: 100%;
-    max-height: 100%;
+    flex: 1 1 auto;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: 100% !important;
+    max-height: 100% !important;
     min-height: 0;
-    margin: 0 auto;
+    margin: 0 !important;
     padding: 16px 20px;
+    border-radius: 0 !important;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -2047,7 +2068,6 @@
     --egm-sticky-text: var(--SmartThemeBodyColor, inherit);
     --egm-glow: color-mix(in srgb, var(--egm-accent) 14%, transparent);
     background-image: radial-gradient(120% 70% at 0% 0%, var(--egm-glow), transparent 56%);
-    border-radius: 14px;
 }
 
 /* 8 套命名深色主题：独立完整的暗底 + 亮字体系，不依赖酒馆宿主明暗，杜绝黑字叠黑底 */
