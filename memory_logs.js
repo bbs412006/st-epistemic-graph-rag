@@ -85,8 +85,131 @@ export function normalizeRating(raw = {}, fallbackNow = Date.now()) {
     };
 }
 
+function normalizeRunnerUpCandidate(item) {
+    if (!item || typeof item !== 'object') return null;
+    const factId = String(item.factId || '').trim();
+    if (!factId) return null;
+    const scoreNum = Number(item.score);
+    return {
+        factId,
+        shortId: clipText(item.shortId || factId, 48),
+        npcId: clipText(item.npcId || '', 60),
+        messageId: Number.isFinite(Number(item.messageId)) ? Number(item.messageId) : 0,
+        effectiveText: clipText(item.effectiveText || '', 220),
+        sourceType: clipText(item.sourceType || '', 24),
+        score: Number.isFinite(scoreNum) ? Math.round(scoreNum * 1000) / 1000 : 0
+    };
+}
+
+export function normalizeAiEval(raw = null, fallbackNow = Date.now()) {
+    if (!raw || typeof raw !== 'object') return null;
+    const status = ['pending', 'done', 'error'].includes(raw.status) ? raw.status : (Number(raw.overallScore) >= 1 ? 'done' : null);
+    if (!status) return null;
+    if (status === 'error') {
+        return {
+            status: 'error',
+            error: clipText(raw.error || '评分失败', 240),
+            model: clipText(raw.model || '', 80),
+            evaluatedAt: Number(raw.evaluatedAt) || fallbackNow
+        };
+    }
+    if (status === 'pending') {
+        return {
+            status: 'pending',
+            model: clipText(raw.model || '', 80),
+            evaluatedAt: Number(raw.evaluatedAt) || fallbackNow
+        };
+    }
+    const clamp = (v, fb) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? Math.min(5, Math.max(1, Math.round(n))) : fb;
+    };
+    const overallScore = clamp(raw.overallScore, 3);
+    const verdict = typeof raw.verdict === 'string' && VALID_VERDICTS.has(raw.verdict)
+        ? raw.verdict
+        : (overallScore >= 4 ? 'good' : (overallScore === 3 ? 'ok' : 'bad'));
+    const dims = raw.dimensions && typeof raw.dimensions === 'object' ? raw.dimensions : {};
+    const dimensions = {
+        relevance: clamp(dims.relevance, overallScore),
+        completeness: clamp(dims.completeness, overallScore),
+        conciseness: clamp(dims.conciseness, overallScore),
+        boundary: clamp(dims.boundary, overallScore)
+    };
+    const itemMarks = {};
+    const itemVerdicts = {};
+    if (raw.itemVerdicts && typeof raw.itemVerdicts === 'object') {
+        for (const [k, v] of Object.entries(raw.itemVerdicts)) {
+            const cleanKey = String(k || '').trim();
+            const mark = typeof v === 'string' ? v : v?.mark;
+            if (!cleanKey || !VALID_ITEM_MARKS.has(mark)) continue;
+            itemMarks[cleanKey] = mark;
+            itemVerdicts[cleanKey] = { mark, reason: clipText(typeof v === 'object' ? v.reason : '', 120) };
+        }
+    }
+    if (raw.itemMarks && typeof raw.itemMarks === 'object') {
+        for (const [k, mark] of Object.entries(raw.itemMarks)) {
+            const cleanKey = String(k || '').trim();
+            if (!cleanKey || !VALID_ITEM_MARKS.has(mark)) continue;
+            itemMarks[cleanKey] = mark;
+            if (!itemVerdicts[cleanKey]) itemVerdicts[cleanKey] = { mark, reason: '' };
+        }
+    }
+    const missedCandidates = Array.isArray(raw.missedCandidates)
+        ? raw.missedCandidates.slice(0, 8).map(m => ({
+            factId: clipText(m?.factId || '', 80),
+            shortId: clipText(m?.shortId || m?.factId || '', 48),
+            npcId: clipText(m?.npcId || '', 60),
+            messageId: Number.isFinite(Number(m?.messageId)) ? Number(m.messageId) : 0,
+            effectiveText: clipText(m?.effectiveText || '', 180),
+            reason: clipText(m?.reason || '', 140)
+        })).filter(m => m.factId)
+        : [];
+    return {
+        status: 'done',
+        overallScore,
+        verdict,
+        dimensions,
+        diagnosis: clipText(raw.diagnosis || '', 260),
+        suggestion: clipText(raw.suggestion || '', 260),
+        itemMarks,
+        itemVerdicts,
+        missedCandidates,
+        model: clipText(raw.model || '', 80),
+        evaluatedAt: Number(raw.evaluatedAt) || fallbackNow
+    };
+}
+
+export function getEffectiveRecallScore(entry) {
+    if (!entry || entry.kind !== 'recall') return 0;
+    const manualScore = Number(entry.rating?.score) || 0;
+    if (manualScore >= 1 && manualScore <= 5) return manualScore;
+    if (entry.aiEval?.status === 'done' && entry.aiEval.overallScore >= 1 && entry.aiEval.overallScore <= 5) {
+        return entry.aiEval.overallScore;
+    }
+    return 0;
+}
+
+export function getEffectiveRecallVerdict(entry) {
+    if (!entry || entry.kind !== 'recall') return '';
+    if (entry.rating?.verdict) return entry.rating.verdict;
+    if (entry.aiEval?.status === 'done' && entry.aiEval.verdict) return entry.aiEval.verdict;
+    return '';
+}
+
+export function getEffectiveItemMarks(entry) {
+    const out = {};
+    if (entry?.aiEval?.status === 'done' && entry.aiEval.itemMarks) {
+        Object.assign(out, entry.aiEval.itemMarks);
+    }
+    if (entry?.rating?.itemMarks) {
+        Object.assign(out, entry.rating.itemMarks);
+    }
+    return out;
+}
+
 export function isRecallEntryRated(entry) {
     if (!entry || entry.kind !== 'recall') return false;
+    if (entry.aiEval?.status === 'done') return true;
     const r = entry.rating;
     if (!r) return false;
     return Boolean(
@@ -99,11 +222,12 @@ export function isRecallEntryRated(entry) {
 
 export function isRecallEntryLowRated(entry) {
     if (!entry || entry.kind !== 'recall') return false;
-    const r = entry.rating;
-    if (!r) return false;
-    if (r.score >= 1 && r.score <= 3) return true;
-    if (r.verdict === 'bad') return true;
-    if (r.itemMarks && Object.values(r.itemMarks).some(m => m === 'noise' || m === 'leak')) return true;
+    const score = getEffectiveRecallScore(entry);
+    if (score >= 1 && score <= 3) return true;
+    if (getEffectiveRecallVerdict(entry) === 'bad') return true;
+    const marks = getEffectiveItemMarks(entry);
+    if (Object.values(marks).some(m => m === 'noise' || m === 'leak')) return true;
+    if (entry.aiEval?.status === 'done' && Array.isArray(entry.aiEval.missedCandidates) && entry.aiEval.missedCandidates.length > 0) return true;
     return false;
 }
 
@@ -122,26 +246,36 @@ export function summarizeLogs(entries = []) {
     let noiseFactsCount = 0;
     let leakFactsCount = 0;
 
+    let aiEvaluatedCount = 0;
+    let unratedRecallCount = 0;
+    let missedFactsCount = 0;
+
     for (const entry of list) {
         if (!entry) continue;
         if (entry.kind === 'recall') {
             recallCount++;
-            if (isRecallEntryRated(entry)) ratedCount++;
+            const rated = isRecallEntryRated(entry);
+            if (rated) ratedCount++;
+            else unratedRecallCount++;
+            if (entry.aiEval?.status === 'done') {
+                aiEvaluatedCount++;
+                missedFactsCount += Array.isArray(entry.aiEval.missedCandidates) ? entry.aiEval.missedCandidates.length : 0;
+            }
             if (isRecallEntryLowRated(entry)) lowScoreCount++;
-            const r = entry.rating;
-            if (r?.score >= 1 && r.score <= 5) {
-                scoreSum += r.score;
+            const effScore = getEffectiveRecallScore(entry);
+            if (effScore >= 1 && effScore <= 5) {
+                scoreSum += effScore;
                 scoredCount++;
             }
-            if (r?.verdict === 'good') goodCount++;
-            else if (r?.verdict === 'ok') okCount++;
-            else if (r?.verdict === 'bad') badCount++;
-            if (r?.itemMarks) {
-                for (const mark of Object.values(r.itemMarks)) {
-                    if (mark === 'hit') hitFactsCount++;
-                    else if (mark === 'noise') noiseFactsCount++;
-                    else if (mark === 'leak') leakFactsCount++;
-                }
+            const effVerdict = getEffectiveRecallVerdict(entry);
+            if (effVerdict === 'good') goodCount++;
+            else if (effVerdict === 'ok') okCount++;
+            else if (effVerdict === 'bad') badCount++;
+            const marks = getEffectiveItemMarks(entry);
+            for (const mark of Object.values(marks)) {
+                if (mark === 'hit') hitFactsCount++;
+                else if (mark === 'noise') noiseFactsCount++;
+                else if (mark === 'leak') leakFactsCount++;
             }
         } else {
             opCount++;
@@ -153,6 +287,8 @@ export function summarizeLogs(entries = []) {
         recallCount,
         opCount,
         ratedCount,
+        aiEvaluatedCount,
+        unratedRecallCount,
         scoredCount,
         avgScore: scoredCount > 0 ? Math.round((scoreSum / scoredCount) * 100) / 100 : null,
         lowScoreCount,
@@ -161,7 +297,8 @@ export function summarizeLogs(entries = []) {
         badCount,
         hitFactsCount,
         noiseFactsCount,
-        leakFactsCount
+        leakFactsCount,
+        missedFactsCount
     };
 }
 
@@ -173,6 +310,7 @@ export function filterLogEntries(entries = [], { filter = 'all', query = '' } = 
         if (filter === 'recall' && entry.kind !== 'recall') return false;
         if (filter === 'op' && entry.kind !== 'op') return false;
         if (filter === 'rated' && !isRecallEntryRated(entry)) return false;
+        if (filter === 'unrated' && (entry.kind !== 'recall' || isRecallEntryRated(entry))) return false;
         if (filter === 'low' && !isRecallEntryLowRated(entry)) return false;
         if (!q) return true;
         const parts = [
@@ -184,6 +322,11 @@ export function filterLogEntries(entries = [], { filter = 'all', query = '' } = 
             entry.queryText,
             ...(Array.isArray(entry.expandedTerms) ? entry.expandedTerms : []),
             entry.rating?.note,
+            entry.aiEval?.diagnosis,
+            entry.aiEval?.suggestion,
+            ...(Array.isArray(entry.aiEval?.missedCandidates)
+                ? entry.aiEval.missedCandidates.flatMap(m => [m.shortId, m.effectiveText, m.reason])
+                : []),
             ...(Array.isArray(entry.items)
                 ? entry.items.flatMap(it => [it.shortId, it.factId, it.effectiveText, it.npcId, it.episodeTitle])
                 : [])
@@ -197,8 +340,10 @@ function itemMarkKey(item, isSceneMode) {
     return String(item?.factId || '');
 }
 
-export function resolveItemMark(rating, item, isSceneMode = false) {
-    const marks = rating?.itemMarks;
+export function resolveItemMark(entryOrRating, item, isSceneMode = false) {
+    const marks = entryOrRating?.kind === 'recall'
+        ? getEffectiveItemMarks(entryOrRating)
+        : (entryOrRating?.itemMarks || null);
     if (!marks || !item?.factId) return '';
     if (isSceneMode && item.npcId && marks[`${item.npcId}::${item.factId}`]) {
         return marks[`${item.npcId}::${item.factId}`];
@@ -206,12 +351,14 @@ export function resolveItemMark(rating, item, isSceneMode = false) {
     return marks[item.factId] || '';
 }
 
-function classifyReplayCategory(rating) {
-    if (!rating) return 'user_logged';
-    if (rating.verdict === 'bad' || (rating.score >= 1 && rating.score <= 2)) return 'user_low_rated';
-    if (rating.verdict === 'good' || rating.score >= 4) return 'user_high_rated';
-    if (rating.verdict === 'ok' || rating.score === 3) return 'user_mid_rated';
-    return 'user_logged';
+function classifyReplayCategory(entry) {
+    const score = getEffectiveRecallScore(entry);
+    const verdict = getEffectiveRecallVerdict(entry);
+    const prefix = entry?.aiEval?.status === 'done' ? 'ai' : 'user';
+    if (verdict === 'bad' || (score >= 1 && score <= 2)) return `${prefix}_low_rated`;
+    if (verdict === 'good' || score >= 4) return `${prefix}_high_rated`;
+    if (verdict === 'ok' || score === 3) return `${prefix}_mid_rated`;
+    return 'logged';
 }
 
 export function buildRecallReplayExport(chatId, entries = [], { onlyRated = false, exportedAt = new Date().toISOString() } = {}) {
@@ -224,7 +371,10 @@ export function buildRecallReplayExport(chatId, entries = [], { onlyRated = fals
         const baseMsgId = Number.isFinite(Number(entry.retrievalMsgId))
             ? Number(entry.retrievalMsgId)
             : (Number.isFinite(Number(entry.floor)) ? Number(entry.floor) : 0);
-        const category = classifyReplayCategory(entry.rating);
+        const category = classifyReplayCategory(entry);
+        const aiMissed = entry.aiEval?.status === 'done' && Array.isArray(entry.aiEval.missedCandidates)
+            ? entry.aiEval.missedCandidates
+            : [];
 
         if (entry.isSceneMode) {
             const npcs = [...new Set([
@@ -237,10 +387,13 @@ export function buildRecallReplayExport(chatId, entries = [], { onlyRated = fals
                 const mustNotRecall = [];
                 const markedNoise = [];
                 for (const it of npcItems) {
-                    const mark = resolveItemMark(entry.rating, it, true);
+                    const mark = resolveItemMark(entry, it, true);
                     if (mark === 'hit') mustRecall.push(it.factId);
                     else if (mark === 'leak') mustNotRecall.push(it.factId);
                     else if (mark === 'noise') markedNoise.push(it.factId);
+                }
+                for (const m of aiMissed) {
+                    if (!m.npcId || m.npcId === npc) mustRecall.push(m.factId);
                 }
                 queries.push({
                     id: `${entry.id}:${npc}`,
@@ -253,6 +406,7 @@ export function buildRecallReplayExport(chatId, entries = [], { onlyRated = fals
                     mustNotRecall: [...new Set(mustNotRecall)],
                     markedNoise: [...new Set(markedNoise)],
                     rating: entry.rating || null,
+                    aiEval: entry.aiEval || null,
                     recalledFactIds: npcItems.map(i => i.factId),
                     emittedFactIds: npcItems.filter(i => i.emitted).map(i => i.factId)
                 });
@@ -262,11 +416,12 @@ export function buildRecallReplayExport(chatId, entries = [], { onlyRated = fals
             const mustNotRecall = [];
             const markedNoise = [];
             for (const it of items) {
-                const mark = resolveItemMark(entry.rating, it, false);
+                const mark = resolveItemMark(entry, it, false);
                 if (mark === 'hit') mustRecall.push(it.factId);
                 else if (mark === 'leak') mustNotRecall.push(it.factId);
                 else if (mark === 'noise') markedNoise.push(it.factId);
             }
+            for (const m of aiMissed) mustRecall.push(m.factId);
             queries.push({
                 id: entry.id,
                 category,
@@ -278,6 +433,7 @@ export function buildRecallReplayExport(chatId, entries = [], { onlyRated = fals
                 mustNotRecall: [...new Set(mustNotRecall)],
                 markedNoise: [...new Set(markedNoise)],
                 rating: entry.rating || null,
+                aiEval: entry.aiEval || null,
                 recalledFactIds: items.map(i => i.factId),
                 emittedFactIds: items.filter(i => i.emitted).map(i => i.factId)
             });
@@ -315,7 +471,12 @@ export function createMemoryLogStore({
                 out.push({
                     ...item,
                     items: Array.isArray(item.items) ? item.items.map(normalizeRecallItem).filter(Boolean).slice(0, 24) : [],
-                    rating: normalizeRating(item.rating, item.ts || now())
+                    runnerUpCandidates: Array.isArray(item.runnerUpCandidates)
+                        ? item.runnerUpCandidates.map(normalizeRunnerUpCandidate).filter(Boolean).slice(0, 12)
+                        : [],
+                    replyExcerpt: clipText(item.replyExcerpt || '', 500),
+                    rating: normalizeRating(item.rating, item.ts || now()),
+                    aiEval: normalizeAiEval(item.aiEval, item.ts || now())
                 });
             } else {
                 out.push({
@@ -387,10 +548,25 @@ export function createMemoryLogStore({
                 ...(entry.kind === 'recall'
                     ? {
                         items: Array.isArray(entry.items) ? entry.items.map(i => ({ ...i })) : [],
-                        rating: entry.rating ? { ...entry.rating, itemMarks: { ...(entry.rating.itemMarks || {}) } } : normalizeRating({}, entry.ts)
+                        runnerUpCandidates: Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.map(c => ({ ...c })) : [],
+                        rating: entry.rating ? { ...entry.rating, itemMarks: { ...(entry.rating.itemMarks || {}) } } : normalizeRating({}, entry.ts),
+                        aiEval: entry.aiEval ? {
+                            ...entry.aiEval,
+                            ...(entry.aiEval.dimensions ? { dimensions: { ...entry.aiEval.dimensions } } : {}),
+                            ...(entry.aiEval.itemMarks ? { itemMarks: { ...entry.aiEval.itemMarks } } : {}),
+                            ...(entry.aiEval.itemVerdicts ? { itemVerdicts: { ...entry.aiEval.itemVerdicts } } : {}),
+                            ...(Array.isArray(entry.aiEval.missedCandidates) ? { missedCandidates: entry.aiEval.missedCandidates.map(m => ({ ...m })) } : {})
+                        } : null
                     }
                     : {})
             }));
+        },
+
+        getEntry(chatId, logId) {
+            const list = loadChat(chatId);
+            const found = list.find(e => e.id === logId);
+            if (!found) return null;
+            return this.getLogs(chatId).find(e => e.id === logId) || null;
         },
 
         getSummary(chatId) {
@@ -421,6 +597,9 @@ export function createMemoryLogStore({
             const ts = now();
             const items = Array.isArray(payload.items)
                 ? payload.items.map(normalizeRecallItem).filter(Boolean).slice(0, 24)
+                : [];
+            const runnerUpCandidates = Array.isArray(payload.runnerUpCandidates)
+                ? payload.runnerUpCandidates.map(normalizeRunnerUpCandidate).filter(Boolean).slice(0, 12)
                 : [];
             const recalledCount = Number.isFinite(Number(payload.recalledCount))
                 ? Number(payload.recalledCount)
@@ -473,12 +652,39 @@ export function createMemoryLogStore({
                 emittedCount,
                 promptChars: Number.isFinite(Number(payload.promptChars)) ? Number(payload.promptChars) : 0,
                 promptPreview: clipText(payload.promptPreview || '', 2400),
+                replyExcerpt: clipText(payload.replyExcerpt || '', 500),
                 title,
                 summary,
                 items,
-                rating: normalizeRating({}, ts)
+                runnerUpCandidates,
+                rating: normalizeRating({}, ts),
+                aiEval: null
             };
             return appendEntry(cid, entry);
+        },
+
+        attachReply(chatId, logId, replyExcerpt) {
+            const cid = String(chatId || '').trim();
+            if (!cid || !logId) return null;
+            const list = loadChat(cid);
+            const target = list.find(e => e.id === logId && e.kind === 'recall');
+            if (!target) return null;
+            const clipped = clipText(replyExcerpt || '', 500);
+            if (!clipped) return target;
+            target.replyExcerpt = clipped;
+            persistChat(cid, list);
+            return target;
+        },
+
+        saveAiEval(chatId, logId, evalPayload) {
+            const cid = String(chatId || '').trim();
+            if (!cid || !logId) return null;
+            const list = loadChat(cid);
+            const target = list.find(e => e.id === logId && e.kind === 'recall');
+            if (!target) return null;
+            target.aiEval = normalizeAiEval(evalPayload, now());
+            persistChat(cid, list);
+            return this.getEntry(cid, logId);
         },
 
         rateRecall(chatId, logId, patch = {}) {

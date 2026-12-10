@@ -116,6 +116,61 @@ export function detectTransAmKernel(env = globalThis) {
     return false;
 }
 
+/**
+ * 读取三红控制台大总结副 API 配置（只读，不修改三红存储）。
+ * 兼容 ta_big_summary_v1:settings 与旧版 __TA_BIG_SUMMARY_V1__:settings。
+ */
+export function readTransAmSummaryApiConfig(env = globalThis) {
+    const storages = [];
+    const pushStore = (candidate) => {
+        try {
+            if (candidate && typeof candidate.getItem === 'function' && !storages.includes(candidate)) {
+                storages.push(candidate);
+            }
+        } catch { /* ignore cross-origin */ }
+    };
+    try { pushStore(env?.localStorage); } catch { /* ignore */ }
+    try { pushStore(env?.window?.localStorage); } catch { /* ignore */ }
+    try { pushStore(env?.window?.top?.localStorage); } catch { /* ignore */ }
+
+    const keys = ['ta_big_summary_v1:settings', '__TA_BIG_SUMMARY_V1__:settings'];
+    for (const store of storages) {
+        for (const key of keys) {
+            let raw = null;
+            try { raw = store.getItem(key); } catch { continue; }
+            if (!raw || typeof raw !== 'string') continue;
+            let saved = null;
+            try { saved = JSON.parse(raw); } catch { continue; }
+            if (!saved || typeof saved !== 'object' || Array.isArray(saved)) continue;
+            const connections = saved.connections && typeof saved.connections === 'object' && !Array.isArray(saved.connections)
+                ? saved.connections
+                : {};
+            const profile = (connections.custom && typeof connections.custom === 'object')
+                ? connections.custom
+                : saved;
+            const baseUrl = String(profile.apiurl || profile.baseUrl || '').trim().replace(/\/+$/, '');
+            const model = String(profile.model || '').trim();
+            const apiKey = String(profile.key || profile.apiKey || '').trim();
+            if (!baseUrl && !model) continue;
+            const rawFmt = String(profile.apiFormat || '').trim().toLowerCase();
+            const apiFormat = VALID_API_FORMATS.has(rawFmt)
+                ? rawFmt
+                : (rawFmt.includes('gemini') || rawFmt.includes('google') ? 'google' : (rawFmt.includes('openai') ? 'openai' : 'auto'));
+            return {
+                available: true,
+                sourceKey: key,
+                sourceMode: saved.mode === 'custom' ? 'custom' : 'main',
+                mode: 'openai-compatible',
+                baseUrl,
+                model,
+                apiKey,
+                apiFormat
+            };
+        }
+    }
+    return null;
+}
+
 export function buildBackfillSystemPrompt(
     baseRules,
     {

@@ -1270,14 +1270,14 @@ export class LongTermEpistemicGraph {
         const resolvedNpc = this.resolveNpcId(npcId);
         if (!resolvedNpc) {
             if (outMeta && typeof outMeta === 'object') {
-                Object.assign(outMeta, { npcId: '', visibleCount: 0, isAnaphora: false, expandedTerms: [], presentNpcs: presentList, usedVector: false });
+                Object.assign(outMeta, { npcId: '', visibleCount: 0, isAnaphora: false, expandedTerms: [], presentNpcs: presentList, usedVector: false, runnerUpCandidates: [] });
             }
             return { activeFacts: [], historicalFacts: [] };
         }
         const npcEdges = this.knowledgeEdges.get(resolvedNpc);
         if (!npcEdges || npcEdges.size === 0) {
             if (outMeta && typeof outMeta === 'object') {
-                Object.assign(outMeta, { npcId: resolvedNpc, visibleCount: 0, isAnaphora: false, expandedTerms: [], presentNpcs: presentList, usedVector: false });
+                Object.assign(outMeta, { npcId: resolvedNpc, visibleCount: 0, isAnaphora: false, expandedTerms: [], presentNpcs: presentList, usedVector: false, runnerUpCandidates: [] });
             }
             return { activeFacts: [], historicalFacts: [] };
         }
@@ -1641,13 +1641,27 @@ export class LongTermEpistemicGraph {
             .slice(0, 3);
 
         if (outMeta && typeof outMeta === 'object') {
+            const finalActiveIds = new Set(activeFacts.map(f => f.factId));
+            const runnerUpCandidates = activePoolSorted
+                .filter(c => !finalActiveIds.has(c.factId))
+                .slice(0, 10)
+                .map(c => ({
+                    factId: c.factId,
+                    shortId: c.shortId || c.factId,
+                    npcId: resolvedNpc,
+                    messageId: c.messageId,
+                    effectiveText: c.effectiveText,
+                    sourceType: c.sourceType,
+                    score: Math.round((c.score || 0) * 1000) / 1000
+                }));
             Object.assign(outMeta, {
                 npcId: resolvedNpc,
                 visibleCount: visible.size,
                 isAnaphora: Boolean(querySignals.isAnaphora),
                 expandedTerms: [...querySignals.expandedTerms],
                 presentNpcs: presentList,
-                usedVector: Boolean(queryVec)
+                usedVector: Boolean(queryVec),
+                runnerUpCandidates
             });
         }
         return { activeFacts, historicalFacts };
@@ -2378,7 +2392,7 @@ export class LongTermEpistemicGraph {
     /**
      * 将检索结果格式化为注入模型的双界认知边界 XML 提示词块
      */
-    buildEpistemicPrompt({ npcId, activeFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, outEmittedFacts = null }) {
+    buildEpistemicPrompt({ npcId, activeFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, outEmittedFacts = null, compactRules = false }) {
         const rOpts = normalizeRecallV2Options(recallOptions ?? this.recallOptions);
         const resolvedNpc = this.resolveNpcId(npcId);
         const npcEdges = this.knowledgeEdges.get(resolvedNpc);
@@ -2437,13 +2451,18 @@ export class LongTermEpistemicGraph {
             `【${escapeXmlCloseTags(resolvedNpc)} 的当前有效认知子图（按事件发生先后从早到晚排列，越靠后越新）】：`
         ].join('\n');
 
-        const footer = [
-            `【双界认知边界铁律】：`,
-            `1. 自身公开设定、常识与日常交谈可自然延续，未进入本轮检索的日常细节不必强演失忆。`,
-            `2. 凡未出现在上述认知子图及本人亲历上下文中的他人私密行动、暗格口令或不在场事件，${escapeXmlCloseTags(resolvedNpc)} 一律不知情；严禁凭世界书、全局归档或他人视角脑补泄密；若全局概要与本块冲突，以本块为准。`,
-            `3. 在本人得到新证据前，按最后获知的状态行动；仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。`,
-            `</epistemic_long_term_memory>`
-        ].join('\n');
+        const footer = (compactRules
+            ? [
+                `【知情锚定】：仅上述认知子图与亲历上下文为 ${escapeXmlCloseTags(resolvedNpc)} 可见事实；若与全局概要冲突以本块为准，严禁在正文中解释知情原因。`,
+                `</epistemic_long_term_memory>`
+            ]
+            : [
+                `【双界认知边界铁律】：`,
+                `1. 自身公开设定、常识与日常交谈可自然延续，未进入本轮检索的日常细节不必强演失忆。`,
+                `2. 凡未出现在上述认知子图及本人亲历上下文中的他人私密行动、暗格口令或不在场事件，${escapeXmlCloseTags(resolvedNpc)} 一律不知情；严禁凭世界书、全局归档或他人视角脑补泄密；若全局概要与本块冲突，以本块为准。`,
+                `3. 在本人得到新证据前，按最后获知的状态行动；仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。`,
+                `</epistemic_long_term_memory>`
+            ]).join('\n');
 
         const selectedActive = [];
         const selectedHist = [];
@@ -2525,7 +2544,7 @@ export class LongTermEpistemicGraph {
     }
 
     async buildSceneEpistemicPrompt(sceneNpcs = [], currentMsgId, queryText = '', options = {}) {
-        const { topK = 8, maxPromptChars = 3600, recallOptions = null, outInjectedByNpc = null, outRecallDetails = null, presentNpcs = null } = options;
+        const { topK = 8, maxPromptChars = 3600, recallOptions = null, outInjectedByNpc = null, outRecallDetails = null, presentNpcs = null, compactRules = false } = options;
         const npcs = [...new Set(sceneNpcs.map(n => this.resolveNpcId(n)).filter(n=>n&&!this.findExcludedNpc(n)))];
         if (!npcs.length) return '';
 
@@ -2632,12 +2651,17 @@ export class LongTermEpistemicGraph {
             `<epistemic_long_term_memory scene_npcs="${escapeXmlCloseTags(npcs.join(','))}">`,
             ...(timelineHeader ? [timelineHeader] : [])
         ].join('\n');
-        const footer = [
-            `【多角色群像知情边界】：`,
-            `1. 仅上方标注的共知事实可由同场知情角色自然呼应；<private_memory> 内事实仅限对应角色本人知晓，其余角色严禁借用。`,
-            `2. 所有记忆均已按事件发生先后从早到晚排列（越靠后越新）；仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。`,
-            `</epistemic_long_term_memory>`
-        ].join('\n');
+        const footer = (compactRules
+            ? [
+                `【群像知情锚定】：共知事实可自然呼应，<private_memory> 仅限对应角色本人知晓；严禁在正文中解释知情原因。`,
+                `</epistemic_long_term_memory>`
+            ]
+            : [
+                `【多角色群像知情边界】：`,
+                `1. 仅上方标注的共知事实可由同场知情角色自然呼应；<private_memory> 内事实仅限对应角色本人知晓，其余角色严禁借用。`,
+                `2. 所有记忆均已按事件发生先后从早到晚排列（越靠后越新）；仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。`,
+                `</epistemic_long_term_memory>`
+            ]).join('\n');
 
         const bodyParts = [];
         let budget = Math.max(0, maxPromptChars - header.length - footer.length - 40);

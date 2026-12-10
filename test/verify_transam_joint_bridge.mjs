@@ -322,9 +322,12 @@ const projectRoot = new URL('../', import.meta.url);
     assert.equal(st.inspector.transam.patched, true);
     assert.equal(st.inspector.transam.activeTier, '4H');
 
-    // H7: 三红大总结完成事件 -> 产生 pendingSync 提醒（不自动调用模型）
-    emitBridge('transam:big-summary-batch', { batch: 'b9', floors: [0, 1], count: 2 });
+    // H7 + 统一覆盖账本：已由实时建图全覆盖的批次静默交接不弹待同步提醒；含缺口楼层的批次才产生 pendingSync（不自动调用模型）
+    emitBridge('transam:big-summary-batch', { batch: 'b9_covered', floors: [0, 1], count: 2 });
+    assert.equal(mountedActions.getState().inspector.transam.pendingSync, null, '实时图谱已全覆盖的批次应静默交接，不再弹待同步红点');
+    emitBridge('transam:big-summary-batch', { batch: 'b9', floors: [0, 1, 4], count: 3 });
     assert.equal(mountedActions.getState().inspector.transam.pendingSync?.batch, 'b9');
+    assert.deepEqual(Array.from(mountedActions.getState().inspector.transam.pendingSync?.gapFloors || []), [4]);
     mountedActions.dismissPendingSync();
     assert.equal(mountedActions.getState().inspector.transam.pendingSync, null);
 

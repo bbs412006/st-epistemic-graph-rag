@@ -17,6 +17,7 @@ import { importGraphJson as importGraphJsonImpl, exportGraphJson as exportGraphJ
 import {
     summaryBook,
     planSources,
+    planTransamGapSources,
     nextBatch,
     decodeBatch,
     updateCoverage,
@@ -35,7 +36,7 @@ import {
     formatBackfillSkipSummary
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
-import { generateSummary, normalizeProviderConfig, setSessionApiKey, getSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, buildBackfillSystemPrompt } from './provider_api.js';
+import { generateSummary, normalizeProviderConfig, setSessionApiKey, getSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, buildBackfillSystemPrompt, readTransAmSummaryApiConfig } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
 import {
@@ -68,6 +69,7 @@ import {
     utf8ByteLength
 } from './backend_sync.js';
 import { createMemoryLogStore } from './memory_logs.js';
+import { RECALL_JUDGE_RULES, buildRecallJudgePrompt, parseRecallJudgeResponse } from './recall_judge.js';
 
 const MODULE = '[EpistemicGraphRAG]';
 const EXTENSION_NAME = 'st-epistemic-graph-rag';
@@ -160,6 +162,7 @@ const defaultSettings = {
     autoHideCoveredFloors: true,
     showHaroFab: true,
     skipRefusedSources: false,
+    autoJudgeRecall: false,
     includeTags: '',
     includeRegex: '',
     excludeTags: '',
@@ -190,6 +193,195 @@ let invalidatedTransamBatches = [];
 let lastTokenBreakdown = null;
 let lastInterceptorSnapshot = null;
 let pendingRecallContext = null;
+let recallJudgeJob = null;
+let autoJudgeChain = Promise.resolve();
+
+function judgeModelLabel(cfg = {}) {
+    const mode = cfg?.mode || 'tavern';
+    if (mode === 'openai-compatible') return cfg.model || '自定义副 API';
+    if (mode === 'profile') return '酒馆连接档';
+    return '酒馆主模型';
+}
+
+function stopRecallJudgeJob() {
+    if (!recallJudgeJob) return false;
+    recallJudgeJob.stop = true;
+    try { recallJudgeJob.controller?.abort(); } catch { /* ignore */ }
+    refreshMemoryPanel();
+    return true;
+}
+
+function findRealtimeGapFloorsSync(floors, rawChat, targetGraph) {
+    if (!Array.isArray(floors) || !floors.length || !Array.isArray(rawChat) || !targetGraph?.coveredFloors) {
+        return { covered: false, gapFloors: Array.isArray(floors) ? [...floors] : [] };
+    }
+    const directFactsByFloor = new Map();
+    const pairedFactsByFloor = new Map();
+    const addMap = (m, k, v) => m.set(k, (m.get(k) || 0) + v);
+    const factsByEvent = new Map();
+    for (const fact of targetGraph.facts?.values() || []) {
+        const ev = targetGraph.events?.get(fact.eventId);
+        if (!ev || ev.npcRepair || ev.backfill?.sourceDeleted) continue;
+        addMap(factsByEvent, fact.eventId, 1);
+    }
+    for (const ev of targetGraph.events?.values() || []) {
+        if (!ev || ev.npcRepair || ev.backfill?.sourceDeleted) continue;
+        const cnt = factsByEvent.get(ev.id) || 0;
+        if (!ev.backfill) {
+            if (Number.isInteger(ev.messageId)) addMap(directFactsByFloor, ev.messageId, cnt);
+            if (Array.isArray(ev.coveredPairFloors)) {
+                for (const pf of ev.coveredPairFloors) {
+                    if (Number.isInteger(pf) && pf !== ev.messageId) addMap(pairedFactsByFloor, pf, cnt);
+                }
+            }
+        } else if (!ev.backfill.book && ev.backfill.usable && Array.isArray(ev.backfill.refs)) {
+            for (const pair of ev.backfill.refs) {
+                if (Array.isArray(pair) && Number.isInteger(pair[0])) addMap(directFactsByFloor, pair[0], cnt);
+            }
+        }
+    }
+
+    const gapFloors = [];
+    let totalFacts = 0;
+    for (const fl of floors) {
+        if (!Number.isInteger(fl) || fl < 0 || fl >= rawChat.length || !rawChat[fl]) {
+            gapFloors.push(fl);
+            continue;
+        }
+        const msg = rawChat[fl];
+        const stamp = floorStamp(msg);
+        if (targetGraph.coveredFloors.get(fl) !== stamp) {
+            gapFloors.push(fl);
+            continue;
+        }
+        const raw = rowData(msg);
+        const directCnt = directFactsByFloor.get(fl) || 0;
+        const pairedCnt = pairedFactsByFloor.get(fl) || 0;
+        totalFacts += directCnt + pairedCnt;
+        if (raw.role === 'assistant' && raw.text.replace(/<[^>]+>/g, '').trim().length >= 200 && directCnt === 0) {
+            gapFloors.push(fl);
+        }
+    }
+    return { covered: gapFloors.length === 0 && totalFacts > 0, gapFloors };
+}
+
+async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = false } = {}) {
+    if (!memoryLogStore || typeof buildRecallJudgePrompt !== 'function' || typeof parseRecallJudgeResponse !== 'function') {
+        throw Error('当前环境未加载召回裁判模块');
+    }
+    const cid = String(chatId || currentChatId() || '').trim();
+    if (!cid || !logId) throw Error('缺少有效的聊天或日志条目');
+    const entry = memoryLogStore.getEntry(cid, logId);
+    if (!entry || entry.kind !== 'recall') throw Error('未找到对应的召回日志条目');
+    const ctx = getContext();
+    if (isAuto && (backfillJob || recallJudgeJob || detectTransAmPresence(ctx, globalThis).busy || currentChatId() !== cid)) {
+        return null;
+    }
+    const cfg = { ...(getSettings().summaryApi || { mode: 'tavern' }) };
+    const modelLbl = judgeModelLabel(cfg);
+    memoryLogStore.saveAiEval(cid, logId, { status: 'pending', model: modelLbl });
+    refreshMemoryPanel();
+    try {
+        const sys = buildBackfillSystemPrompt(RECALL_JUDGE_RULES, {
+            mode: cfg.mode,
+            customSystemPrefix: cfg.customSystemPrefix
+        });
+        const prompt = buildRecallJudgePrompt(entry);
+        const raw = await generateSummary(cfg, {
+            systemPrompt: sys,
+            prompt,
+            responseLength: 1024,
+            signal,
+            timeoutMs: 120000
+        }, ctx);
+        if (signal?.aborted) return null;
+        const parsed = parseRecallJudgeResponse(raw, entry, { model: modelLbl });
+        const saved = memoryLogStore.saveAiEval(cid, logId, parsed);
+        refreshMemoryPanel();
+        return saved;
+    } catch (err) {
+        if (signal?.aborted || err?.name === 'AbortError') {
+            memoryLogStore.saveAiEval(cid, logId, entry.aiEval?.status === 'done' ? entry.aiEval : null);
+            refreshMemoryPanel();
+            return null;
+        }
+        memoryLogStore.saveAiEval(cid, logId, {
+            status: 'error',
+            error: err?.message || String(err),
+            model: modelLbl
+        });
+        refreshMemoryPanel();
+        if (!isAuto) throw err;
+        log('后台自动召回评分失败:', err?.message || err);
+        return null;
+    }
+}
+
+function enqueueAutoRecallJudge(chatId, logId) {
+    if (!chatId || !logId) return;
+    autoJudgeChain = autoJudgeChain.then(async () => {
+        const s = getSettings();
+        if (!s.enabled || !s.autoJudgeRecall || (s.summaryApi?.mode || 'tavern') === 'tavern') return;
+        if (currentChatId() !== chatId || backfillJob || recallJudgeJob) return;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const job = recallJudgeJob = { chatId, stop: false, controller, total: 1, done: 0, currentLogId: logId, progress: '正在后台 AI 评分…', isAuto: true };
+        refreshMemoryPanel();
+        try {
+            await runRecallJudgeSingle(chatId, logId, { signal: controller?.signal, isAuto: true });
+        } finally {
+            if (recallJudgeJob === job) recallJudgeJob = null;
+            refreshMemoryPanel();
+        }
+    }).catch(() => {});
+}
+
+async function runRecallJudgeBatch({ limit = 10 } = {}) {
+    if (backfillJob) throw Error('记忆回填任务运行中，请稍后再评分');
+    if (recallJudgeJob) throw Error('已有召回评分任务正在运行');
+    const cid = currentChatId();
+    if (!cid || !memoryLogStore) throw Error('请先打开聊天');
+    if (detectTransAmPresence(getContext(), globalThis).busy) throw Error('三红大总结正在运行，请稍后再评分');
+    const logs = memoryLogStore.getLogs(cid);
+    const maxItems = Math.max(1, Math.min(30, Number(limit) || 10));
+    const targets = logs.filter(e => e.kind === 'recall' && e.aiEval?.status !== 'done').slice(0, maxItems);
+    if (!targets.length) return { total: 0, succeeded: 0, failed: 0, aborted: false };
+
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const job = recallJudgeJob = {
+        chatId: cid,
+        stop: false,
+        controller,
+        total: targets.length,
+        done: 0,
+        currentLogId: '',
+        progress: `准备 AI 评分 0/${targets.length}…`,
+        isAuto: false
+    };
+    refreshMemoryPanel();
+    let succeeded = 0;
+    let failed = 0;
+    try {
+        for (let i = 0; i < targets.length; i++) {
+            if (job.stop || recallJudgeJob !== job || currentChatId() !== cid) break;
+            const target = targets[i];
+            job.currentLogId = target.id;
+            job.progress = `正在 AI 评分 ${i + 1}/${targets.length}（#${target.floor ?? '?'}楼）…`;
+            refreshMemoryPanel();
+            try {
+                const res = await runRecallJudgeSingle(cid, target.id, { signal: controller?.signal, isAuto: false });
+                if (res?.aiEval?.status === 'done') succeeded++;
+            } catch {
+                failed++;
+            }
+            job.done = i + 1;
+            refreshMemoryPanel();
+        }
+        return { total: targets.length, succeeded, failed, aborted: Boolean(job.stop) };
+    } finally {
+        if (recallJudgeJob === job) recallJudgeJob = null;
+        refreshMemoryPanel();
+    }
+}
 let memoryProgress = '可开始或继续当前聊天的回填';
 let lastProbeStatus = 'idle';
 const probedChatIds = new Set();
@@ -761,6 +953,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const sceneRecallDetails = [];
 
     const recallOpts = s.recallV2 && typeof s.recallV2 === 'object' ? s.recallV2 : null;
+    const taPresence = detectTransAmPresence(context, globalThis);
+    const compactRules = Boolean(taPresence.detected);
     const injectedFactsByNpc = new Map();
     const recallStartMs = nowMs();
     if (isSceneMode) {
@@ -773,7 +967,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             recallOptions: recallOpts,
             presentNpcs: observedPresent,
             outInjectedByNpc: injectedFactsByNpc,
-            outRecallDetails: sceneRecallDetails
+            outRecallDetails: sceneRecallDetails,
+            compactRules
         });
     } else {
         const presentNpcs = resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, retrievalMsgId);
@@ -803,7 +998,6 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         if (mes !== chat[i]?.mes) chat[i] = { ...chat[i], mes };
     }
 
-    const taPresence = detectTransAmPresence(context, globalThis);
     const coordinated = transamWindowCoordinated(context, s);
     // K7: 协调模式下采用三红历史窗口楼层数作为遮蔽/缓存参考边界
     const effectiveWindow = (coordinated && Number.isInteger(taPresence.historyFloors) && taPresence.historyFloors > 0)
@@ -863,6 +1057,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             const compactLines = [
                 `[HARO TURN CONSTRAINTS]`,
                 `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；输出位置：Slot 8（正文、所有已启用三红侧栏/尾部块及 UpdateVariable/tableEdit 之后、<ta_resolve> 之前）。`,
+                `- 摘要分工：氛围与对话脉络交由 <ta_record>，<ta_graph_delta> 仅记录持久原子事实与知情权限边界，勿重复流水账。`,
                 `- 认知红线：玩家发言中未说出口的心理活动、动机、计划、回忆或感受对所有 NPC 0% 可见，严禁写入 facts 或授给任何在场人物。`,
                 taPresence.timelineEnabled
                     ? `- storyTime：照抄本轮 <ta_time>（若省略将自动读取 <ta_time>）。`
@@ -925,7 +1120,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             historicalFacts,
             maxPromptChars,
             recallOptions: recallOpts,
-            outEmittedFacts: emittedFacts
+            outEmittedFacts: emittedFacts,
+            compactRules
         });
         if (emittedFacts.length) {
             injectedFactsByNpc.set(resolvedNpc, emittedFacts);
@@ -976,20 +1172,10 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         buildRulesTokens: estimateTokens(injectedBuildText),
         updatedAt: Date.now()
     };
-    // Codex #8 & #9 修复：仅在有实际进入提示词的条目时，按生成回合与预期楼层绑定待记次上下文
-    pendingRecallContext = injectedFactsByNpc.size > 0
-        ? {
-            chatId: startChatId,
-            epoch: myEpoch,
-            expectedFloor: targetFloor,
-            isSceneMode,
-            speakerNpc: isSceneMode ? '' : resolvedNpc,
-            injectedFactsByNpc
-        }
-        : null;
-
+    let recordedRecallLogId = '';
     if (memoryLogStore) {
         let logItems = [];
+        let runnerUpCandidates = [];
         let expandedTerms = [];
         let isAnaphora = false;
         let usedVector = false;
@@ -1007,6 +1193,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
                     if (detail.meta.isAnaphora) isAnaphora = true;
                     if (detail.meta.usedVector) usedVector = true;
                     for (const t of detail.meta.expandedTerms || []) expandedSet.add(t);
+                    for (const rc of detail.meta.runnerUpCandidates || []) runnerUpCandidates.push(rc);
                 }
                 historicalCount += Array.isArray(detail.historicalFacts) ? detail.historicalFacts.length : 0;
                 for (const item of detail.activeFacts || []) {
@@ -1018,6 +1205,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             }
             expandedTerms = [...expandedSet];
             logItems.sort((a, b) => (Number(b.emitted) - Number(a.emitted)) || ((b.score || 0) - (a.score || 0)));
+            runnerUpCandidates.sort((a, b) => (b.score || 0) - (a.score || 0));
+            runnerUpCandidates = runnerUpCandidates.slice(0, 10);
         } else {
             const emittedSet = new Set((injectedFactsByNpc.get(resolvedNpc) || []).map(f => f.factId));
             recalledCount = activeFacts.length;
@@ -1027,6 +1216,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             isAnaphora = Boolean(singleMeta?.isAnaphora);
             expandedTerms = Array.isArray(singleMeta?.expandedTerms) ? singleMeta.expandedTerms : [];
             usedVector = Boolean(singleMeta?.usedVector);
+            runnerUpCandidates = Array.isArray(singleMeta?.runnerUpCandidates) ? singleMeta.runnerUpCandidates : [];
             logItems = activeFacts.map(item => ({
                 ...item,
                 npcId: resolvedNpc,
@@ -1034,7 +1224,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             }));
         }
 
-        recordRecallLog(startChatId, {
+        const logged = recordRecallLog(startChatId, {
             triggerType: type,
             floor: targetFloor,
             retrievalMsgId,
@@ -1053,10 +1243,25 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             emittedCount,
             promptChars: injectedMemoryText.length,
             promptPreview: injectedMemoryText,
-            items: logItems
+            items: logItems,
+            runnerUpCandidates
         });
+        recordedRecallLogId = logged?.id || '';
         refreshMemoryPanel();
     }
+
+    // Codex #8 & #9 修复：仅在有实际进入提示词的条目或需回挂回复摘要的召回日志时，按生成回合与预期楼层绑定上下文
+    pendingRecallContext = (injectedFactsByNpc.size > 0 || recordedRecallLogId)
+        ? {
+            chatId: startChatId,
+            epoch: myEpoch,
+            expectedFloor: targetFloor,
+            isSceneMode,
+            speakerNpc: isSceneMode ? '' : resolvedNpc,
+            injectedFactsByNpc,
+            recallLogId: recordedRecallLogId
+        }
+        : null;
 };
 
 async function filterOutgoingArchive(data) {
@@ -1277,11 +1482,14 @@ async function startBackfill(mode = 'gap') {
         return { succeeded: false, skippedBusy: true, completed: 0 };
     }
     const bookName = summaryBook(ctx);
+    const isGapSync = mode === 'transam_gaps';
     const onlyBook = mode === 'book';
     const s = getSettings();
-    s.backfillMode = onlyBook ? 'book' : 'gap';
-    jQuery('#eg_backfill_mode').val(s.backfillMode);
-    persistSettings();
+    if (!isGapSync) {
+        s.backfillMode = onlyBook ? 'book' : 'gap';
+        jQuery('#eg_backfill_mode').val(s.backfillMode);
+        persistSettings();
+    }
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     const job = backfillJob = { stop: false, chatId, controller };
     syncHaroBridgeState();
@@ -1300,10 +1508,12 @@ async function startBackfill(mode = 'gap') {
         if (bookName && !book) throw Error('无法读取当前聊天的总结书');
         if (!active() || summaryBook(getContext()) !== bookName) throw Error('聊天或总结书已切换');
         const s = getSettings();
-        const tailReserve = onlyBook ? 0 : (s.recentWindowSize !== undefined ? Number(s.recentWindowSize) : 16);
+        const tailReserve = (onlyBook || isGapSync) ? 0 : (s.recentWindowSize !== undefined ? Number(s.recentWindowSize) : 16);
         const storyFilter = currentStoryFilter(s);
         const diagnostics = {};
-        const planned = planSources(getContext(), bookName, book, onlyBook, { tailReserve, storyFilter, diagnostics });
+        const planned = (isGapSync && typeof planTransamGapSources === 'function')
+            ? planTransamGapSources(getContext(), bookName, book, graph, { storyFilter, requireKnowledge: true, diagnostics })
+            : planSources(getContext(), bookName, book, onlyBook, { tailReserve, storyFilter, diagnostics });
         lastBackfillDiagnostics = diagnostics;
         return planned;
     }
@@ -1364,7 +1574,15 @@ async function startBackfill(mode = 'gap') {
             const eligibleSources = skippedKeys.size ? sources.filter(s => !skippedKeys.has(s.key)) : sources;
             const batch = nextBatch(eligibleSources, graph, 2, 3600);
             const keys = new Set(sources.map(s => s.key));
-            const obsolete = [...graph.events.values()].filter(e => e.backfill && !keys.has(e.id) && (!onlyBook || e.backfill.book)).map(e => e.id);
+            let obsolete = [];
+            if (isGapSync) {
+                const liveBookUnits = new Set(planSources(getContext(), bookName, bookName ? await getContext().loadWorldInfo(bookName) : null, true, { tailReserve: 0 }).map(s => s.key));
+                obsolete = [...graph.events.values()]
+                    .filter(e => e.backfill?.book === bookName && (e.backfill.sourceDeleted === true || !liveBookUnits.has(e.id)))
+                    .map(e => e.id);
+            } else {
+                obsolete = [...graph.events.values()].filter(e => e.backfill && !keys.has(e.id) && (!onlyBook || e.backfill.book)).map(e => e.id);
+            }
             if (!batch.length && !obsolete.length) {
                 if (onlyBook && !sources.length) {
                     setProgress(bookName ? '没有可核对来源的总结条目，可选择世界书优先补缺' : '当前聊天没有绑定大总结世界书，可选择世界书优先补缺');
@@ -1478,7 +1696,7 @@ async function startBackfill(mode = 'gap') {
                 });
                 if (refMismatch || obsolete.some(id => verifiedByKey.has(id))) throw Error('来源已变化，请重新回填');
                 staged.rebuildDerivedIndexes();
-                updateCoverage(staged, verified);
+                updateCoverage(staged, isGapSync ? decoded.map(d => verifiedByKey.get(d.event.id)).filter(Boolean) : verified);
                 const data = staged.serialize({ binaryEmbeddings: true });
                 await persistSerializedData(chatId, data);
                 if (getContext()?.chatId === chatId && activeGraphChatId === chatId) graph.deserialize(data);
@@ -2187,6 +2405,14 @@ const wandActions = {
             diagnostics: lastBackfillDiagnostics || null,
             summaryKey: s.summaryApi?.mode || 'tavern',
             vectorKey: s.vectorApi?.mode || 'disabled',
+            transamSubApi: typeof readTransAmSummaryApiConfig === 'function' ? readTransAmSummaryApiConfig(globalThis) : null,
+            recallJudge: {
+                running: Boolean(recallJudgeJob),
+                progress: recallJudgeJob?.progress || '',
+                modelLabel: judgeModelLabel(s.summaryApi || { mode: 'tavern' }),
+                isTavernMain: (s.summaryApi?.mode || 'tavern') === 'tavern',
+                autoEnabled: Boolean(s.autoJudgeRecall)
+            },
             inspector: hasChat ? Object.assign(buildInspectorState(), { skipSummary }) : {
                 chatId: '', activeSpeaker: '', npcs: [], factCount: 0, eventCount: 0, legacyVectorCount: 0,
                 coveredFloorCount: 0, pluginHiddenCount: 0, totalHiddenCount: 0,
@@ -2200,7 +2426,7 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
         if (patch.enabled === false) {
             pendingRecallContext = null;
         }
@@ -2253,18 +2479,31 @@ const wandActions = {
         if(!name)throw Error('未发现当前聊天绑定的三红总结书');
         const book=await ctx.loadWorldInfo(name);
         if(!book||currentChatId()!==id||summaryBook(getContext()||{})!==name)throw Error('总结书不可用或聊天已切换');
-        const report=inspectTransamArchive(ctx,name,book,graph);
+        const report=inspectTransamArchive(ctx,name,book,graph,{requireKnowledge:true,storyFilter:currentStoryFilter(getSettings())});
         const audit=auditMemory(graph);
         report.graphAudit={totals:audit.totals,conflicts:audit.conflicts,duplicates:audit.duplicates};
         transamReport={...report,chatId:id}; refreshMemoryPanel(); return report;
     },
     async syncTransam() {
         if(backfillJob)throw Error('请先停止当前记忆任务');
-        if(!summaryBook(getContext()||{}))throw Error('未发现三红总结书');
-        const res = await startBackfill('book');
+        const ctx = getContext();
+        if(!summaryBook(ctx||{}))throw Error('未发现三红总结书');
+        if (detectTransAmPresence(ctx, globalThis).busy) {
+            const report = await wandActions.inspectTransam();
+            return { ...report, syncOutcome: 'busy', syncCompleted: 0 };
+        }
+        const beforeReport = await wandActions.inspectTransam();
+        if (beforeReport.pending === 0 && beforeReport.stale === 0 && beforeReport.partial === 0 && beforeReport.units > 0) {
+            if (pendingTransamSync?.chatId === currentChatId()) pendingTransamSync = null;
+            syncHaroBridgeState();
+            refreshMemoryPanel();
+            syncHaroFab();
+            return { ...beforeReport, syncOutcome: 'already_covered', syncCompleted: 0 };
+        }
+        const res = await startBackfill(typeof planTransamGapSources === 'function' ? 'transam_gaps' : 'book');
         if (res?.succeeded && pendingTransamSync?.chatId === currentChatId()) pendingTransamSync = null;
         const report = await wandActions.inspectTransam();
-        // 第二轮#15: 把真实回填执行结果透传给面板，区分完成、跳过（正忙）与已停止
+        // 第二轮#15: 把真实回填执行结果透传给面板，区分完成、跳过（正忙）、已全覆盖与已停止
         const syncOutcome = res?.succeeded ? 'synced' : (res?.skippedBusy ? 'busy' : (res?.aborted ? 'aborted' : 'noop'));
         return { ...report, syncOutcome, syncCompleted: Number(res?.completed) || 0 };
     },
@@ -2765,6 +3004,31 @@ const wandActions = {
         const cid = currentChatId();
         if (!cid || !memoryLogStore) throw Error('当前没有可导出的聊天日志');
         return memoryLogStore.exportRecall(cid, { onlyRated });
+    },
+    async judgeRecallLog(logId) {
+        if (backfillJob) throw Error('记忆回填任务运行中，请稍后再评分');
+        if (recallJudgeJob) throw Error('已有召回评分任务正在运行');
+        const cid = currentChatId();
+        if (!cid) throw Error('请先打开聊天');
+        if (detectTransAmPresence(getContext(), globalThis).busy) throw Error('三红大总结正在运行，请稍后再评分');
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const job = recallJudgeJob = { chatId: cid, stop: false, controller, total: 1, done: 0, currentLogId: logId, progress: '正在 AI 评分…', isAuto: false };
+        refreshMemoryPanel();
+        try {
+            return await runRecallJudgeSingle(cid, logId, { signal: controller?.signal, isAuto: false });
+        } finally {
+            if (recallJudgeJob === job) recallJudgeJob = null;
+            refreshMemoryPanel();
+        }
+    },
+    judgePendingRecalls(opts = {}) {
+        return runRecallJudgeBatch(opts);
+    },
+    stopRecallJudge() {
+        return stopRecallJudgeJob();
+    },
+    getTransAmSummaryApi() {
+        return typeof readTransAmSummaryApiConfig === 'function' ? readTransAmSummaryApiConfig(globalThis) : null;
     },
     previewBackfillFloor,
     formatBackfillSkipSummary,
@@ -3340,24 +3604,46 @@ jQuery(async () => {
                 const cid = currentChatId();
                 if (!cid || cid !== activeGraphChatId) return;
                 if (detail?.chatId && detail.chatId !== cid) return;
+                const ctx = getContext();
                 const floors = Array.isArray(detail?.floors) ? detail.floors : [];
+                const count = floors.length || Number(detail?.count) || 1;
+                const batchName = detail?.batch || '';
+                const covCheck = floors.length > 0 ? findRealtimeGapFloorsSync(floors, ctx?.chat, graph) : { covered: false, gapFloors: [] };
+                if (covCheck.covered) {
+                    recordMemoryOp(cid, {
+                        opType: 'transam_batch',
+                        title: `三红大总结归档 · 批次 ${batchName || '?'}（已自动交接）`,
+                        summary: `新增 ${count} 楼归档，哈罗实时图谱已全覆盖，出站自动滤除，无需重复同步`,
+                        stats: { batch: batchName, count, autoCovered: true }
+                    });
+                    syncHaroBridgeState();
+                    refreshMemoryPanel();
+                    syncHaroFab();
+                    return;
+                }
                 pendingTransamSync = {
                     chatId: cid,
-                    batch: detail?.batch || '',
-                    count: floors.length || Number(detail?.count) || 1,
+                    batch: batchName,
+                    count,
                     floors,
+                    gapFloors: covCheck.gapFloors,
                     at: Date.now()
                 };
                 recordMemoryOp(cid, {
                     opType: 'transam_batch',
                     title: `三红大总结归档 · 批次 ${pendingTransamSync.batch || '?'}`,
-                    summary: `新增 ${pendingTransamSync.count} 楼归档，等待同步到哈罗图谱`,
-                    stats: { batch: pendingTransamSync.batch, count: pendingTransamSync.count }
+                    summary: `新增 ${pendingTransamSync.count} 楼归档${pendingTransamSync.gapFloors?.length ? `（检测到 ${pendingTransamSync.gapFloors.length} 楼缺口待补齐）` : '，等待同步到哈罗图谱'}`,
+                    stats: { batch: pendingTransamSync.batch, count: pendingTransamSync.count, gapCount: pendingTransamSync.gapFloors?.length || 0 }
                 });
                 syncHaroBridgeState();
                 refreshMemoryPanel();
                 syncHaroFab();
-                toast(`三红新增归档（${pendingTransamSync.count} 楼），可在哈罗记忆中心一键同步`, 'info');
+                toast(
+                    pendingTransamSync.gapFloors?.length
+                        ? `三红新增归档（${pendingTransamSync.count} 楼），检测到 ${pendingTransamSync.gapFloors.length} 楼待补齐，可在哈罗记忆中心一键补缺`
+                        : `三红新增归档（${pendingTransamSync.count} 楼），可在哈罗记忆中心一键同步`,
+                    'info'
+                );
             },
             'transam:summary-invalidated': async (detail) => {
                 const cid = currentChatId();
@@ -3414,6 +3700,11 @@ jQuery(async () => {
                     try { backfillJob.controller?.abort(); } catch { /* ignore */ }
                     backfillJob = null;
                 }
+                if (recallJudgeJob) {
+                    recallJudgeJob.stop = true;
+                    try { recallJudgeJob.controller?.abort(); } catch { /* ignore */ }
+                    recallJudgeJob = null;
+                }
                 activeGraphChatId = '';
                 activeGraphRevision = 0;
                 activeGraphUpdatedAt = 0;
@@ -3465,6 +3756,7 @@ jQuery(async () => {
                 const messageText = msg?.extra?.transam_history_window?.original || msg?.mes;
                 if (!messageText || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
                 initFloorSwipeMap(ctx.chat);
+                let pendingAutoJudgeLogId = '';
                 await enqueueGraphWrite(chatId, async () => {
                     const markupReport = {};
                     let changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, { stamp: floorStamp(msg), rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx), report: markupReport });
@@ -3474,11 +3766,16 @@ jQuery(async () => {
                     if (liveSettings.enabled &&
                         capturedRecall &&
                         capturedRecall.chatId === chatId &&
-                        capturedRecall.expectedFloor === messageIndex &&
-                        capturedRecall.injectedFactsByNpc?.size) {
+                        capturedRecall.expectedFloor === messageIndex) {
                         const extracted = extractQueryFloorText({ is_user: false, mes: messageText }, currentStoryFilter(liveSettings));
                         const prose = extracted?.text || '';
-                        if (prose && typeof graph.detectMentionedFactIds === 'function' && typeof graph.recordRecallUsage === 'function') {
+                        if (capturedRecall.recallLogId && prose) {
+                            memoryLogStore?.attachReply(chatId, capturedRecall.recallLogId, prose);
+                        }
+                        if (capturedRecall.recallLogId && liveSettings.autoJudgeRecall === true && (liveSettings.summaryApi?.mode || 'tavern') !== 'tavern') {
+                            pendingAutoJudgeLogId = capturedRecall.recallLogId;
+                        }
+                        if (prose && capturedRecall.injectedFactsByNpc?.size && typeof graph.detectMentionedFactIds === 'function' && typeof graph.recordRecallUsage === 'function') {
                             let targetNpc = '';
                             if (!capturedRecall.isSceneMode) {
                                 targetNpc = capturedRecall.speakerNpc || '';
@@ -3514,6 +3811,9 @@ jQuery(async () => {
                     }
                     if (mounted && currentChatId() === chatId) updateStatus();
                 });
+                if (pendingAutoJudgeLogId) {
+                    enqueueAutoRecallJudge(chatId, pendingAutoJudgeLogId);
+                }
             });
         }
 

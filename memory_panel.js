@@ -138,16 +138,20 @@ function apiFields(kind, title, config = {}) {
     const mode = config.mode || (vector ? 'disabled' : 'tavern');
     const apiFormat = ['auto', 'openai', 'google'].includes(config.apiFormat) ? config.apiFormat : 'auto';
     const profiles = kind === 'summary' ? (actions?.getState?.().profiles || []) : [];
+    const transamSubApi = kind === 'summary' ? (actions?.getState?.().transamSubApi || null) : null;
     const savedProfiles = (actions?.getState?.().providerProfiles || []).filter(p=>p.kind===kind);
     return `<section class="egm-api" data-api="${kind}">
       <div class="egm-api-head">
         <h4>${title}</h4>
-        <select class="text_pole egm-api-mode" data-field="mode" aria-label="${title}">
+        <div class="egm-actions">
+          ${kind === 'summary' ? `<button class="menu_button egm-btn-sm" type="button" data-action="importTransamSubApi" data-state="importTransamSubApi" ${transamSubApi ? '' : 'hidden'} title="读取三红控制台已保存的大总结副 API 地址、模型与密钥，填入后点击保存即可生效">从三红大总结读取副 API</button>` : ''}
+          <select class="text_pole egm-api-mode" data-field="mode" aria-label="${title}">
           ${vector
               ? `<option value="disabled" ${mode === 'disabled' ? 'selected' : ''}>关闭（默认免配置）</option>`
               : `<option value="tavern" ${mode === 'tavern' ? 'selected' : ''}>直接用当前酒馆模型（免配置）</option><option value="profile" ${mode === 'profile' ? 'selected' : ''}>使用酒馆已保存连接档</option>`}
           <option value="openai-compatible" ${mode === 'openai-compatible' ? 'selected' : ''}>自定义副 API（OpenAI / Google 原生）</option>
         </select>
+        </div>
       </div>
       ${!vector ? `<p class="egm-ok-hint" data-config="tavern-hint">✓ 已复用当前聊天模型，无需额外配置</p>` : ''}
       ${kind === 'summary' ? `<div class="egm-api-profile" data-config="profile">
@@ -484,7 +488,7 @@ function settingsTabHtml(state = {}) {
 
         <div class="egm-settings-grid egm-settings-nums">
           <label class="egm-field">
-            <span>保留近期原文（楼）</span>
+            <span data-state="recentWindowLabel">${state.inspector?.transam?.detected && state.inspector?.transam?.coordinated ? '老存档回填末尾保留（楼）' : '保留近期原文（楼）'}</span>
             <input class="text_pole" type="number" min="4" max="64" data-config-field="recentWindowSize" value="${escapeHtml(recentWindowSize)}">
           </label>
           <label class="egm-field">
@@ -495,6 +499,9 @@ function settingsTabHtml(state = {}) {
             <span>注入字数上限</span>
             <input class="text_pole" type="number" min="400" max="32000" step="100" data-config-field="maxPromptChars" value="${escapeHtml(maxPromptChars)}">
           </label>
+        </div>
+        <div class="egm-hint-text" data-state="windowCoordHint" style="font-size:12px;opacity:.82;" ${state.inspector?.transam?.detected && state.inspector?.transam?.coordinated ? '' : 'hidden'}>
+          当前正常对话的全文保留窗口由三红控制（最近 ${escapeHtml(String(state.inspector?.transam?.historyFloors ?? 5))} 楼），上方数字仅在执行「老存档回填」时用于跳过末尾楼层。
         </div>
 
         <div class="egm-settings-card egm-ta-card">
@@ -520,22 +527,22 @@ function settingsTabHtml(state = {}) {
             <label class="egm-field">
               <span>总结注入策略</span>
               <select class="text_pole" data-config-field="transamArchivePolicy">
-                <option value="compatible" ${(!s.transamArchivePolicy || s.transamArchivePolicy === 'compatible') ? 'selected' : ''}>兼容（保留未完整转化的总结）</option>
-                <option value="annotated" ${s.transamArchivePolicy === 'annotated' ? 'selected' : ''}>标注（保留未转化总结并加注作者视角优先级）</option>
-                <option value="strict" ${s.transamArchivePolicy === 'strict' ? 'selected' : ''}>严格（隐藏全部归档正文，防全知泄密）</option>
+                <option value="compatible" ${(!s.transamArchivePolicy || s.transamArchivePolicy === 'compatible') ? 'selected' : ''}>智能交接（实时/回填已覆盖自动滤除，缺口兜底，推荐）</option>
+                <option value="annotated" ${s.transamArchivePolicy === 'annotated' ? 'selected' : ''}>智能交接 + 缺口加注作者视角提醒</option>
+                <option value="strict" ${s.transamArchivePolicy === 'strict' ? 'selected' : ''}>严格隔离（一律隐藏全局归档正文，纯靠哈罗召回）</option>
               </select>
             </label>
           </div>
           <div class="egm-actions" style="margin-top:8px;">
             <button class="menu_button" type="button" data-action="inspectTransam">检查联动状态</button>
-            <button class="menu_button egm-btn-primary" type="button" data-action="syncTransam">同步三红大总结</button>
+            <button class="menu_button egm-btn-primary" type="button" data-action="syncTransam">补齐缺口 / 同步三红</button>
             <button class="menu_button egm-btn-warn" type="button" data-action="releaseBlockingFloors" hidden>一键释放阻塞楼层</button>
           </div>
           <details class="egm-ta-raw-details" data-state="transamRawWrap" hidden>
             <summary>开发者原始诊断 JSON</summary>
             <pre data-state="transamReport" hidden style="white-space:pre-wrap;max-height:260px;overflow:auto"></pre>
           </details>
-          <p class="egm-hint-text">同步仅写入哈罗图谱，可能调用总结 API；绝不修改三红世界书。兼容/标注模式保留未转化段落，标注模式会提醒模型优先服从角色知情边界。</p>
+          <p class="egm-hint-text">实时建图已全覆盖的归档会自动静默交接并从出站滤除（零重复抽取）；仅在检测到漏楼或老存档缺口时才优先按一手原文补齐，绝不修改三红世界书。</p>
         </div>
         <div class="egm-settings-toggles">
           <label class="egm-checkbox-inline">
@@ -546,13 +553,9 @@ function settingsTabHtml(state = {}) {
             <input type="checkbox" data-config-field="mergeAbsentPlaceholders" ${mergeAbsentPlaceholders ? 'checked' : ''}>
             合并连续不在场占位（节省 Token）
           </label>
-          <label class="egm-checkbox-inline">
-            <input type="checkbox" data-config-field="hideUnresolvedLedger" ${hideUnresolvedLedger ? 'checked' : ''}>
-            归档隐藏【当前未决定事项】与独立待决提醒
-          </label>
-          <label class="egm-checkbox-inline">
+          <label class="egm-checkbox-inline" data-state="autoHideRow">
             <input type="checkbox" data-config-field="autoHideCoveredFloors" ${autoHideCoveredFloors ? 'checked' : ''}>
-            自动隐藏已入库旧楼（显示小幽灵；三红协调开启时自动暂停）
+            <span data-state="autoHideLabel">${state.inspector?.transam?.detected && state.inspector?.transam?.coordinated ? '自动隐藏已入库旧楼（三红协调中，小幽灵已自动休眠）' : '自动隐藏已入库旧楼（显示小幽灵，脱离三红时生效）'}</span>
           </label>
           <label class="egm-checkbox-inline">
             <input type="checkbox" data-config-field="showHaroFab" ${showHaroFab ? 'checked' : ''}>
@@ -562,11 +565,20 @@ function settingsTabHtml(state = {}) {
             <input type="checkbox" data-config-field="autoHideFabWithTransam" ${autoHideFabWithTransam ? 'checked' : ''}>
             三红联调控制台在线时收纳悬浮球（改由控制台/魔杖进入）
           </label>
-          <label class="egm-checkbox-inline">
-            <input type="checkbox" data-config-field="skipRefusedSources" ${skipRefusedSources ? 'checked' : ''}>
-            遇拒答来源自动跳过继续（不隐藏跳过项）
-          </label>
         </div>
+        <details class="egm-ta-raw-details" style="margin-top:6px;">
+          <summary>高级联调与兼容选项</summary>
+          <div class="egm-settings-toggles" style="margin-top:6px;">
+            <label class="egm-checkbox-inline">
+              <input type="checkbox" data-config-field="hideUnresolvedLedger" ${hideUnresolvedLedger ? 'checked' : ''}>
+              归档隐藏【当前未决定事项】与独立待决提醒（默认交由三红追踪）
+            </label>
+            <label class="egm-checkbox-inline">
+              <input type="checkbox" data-config-field="skipRefusedSources" ${skipRefusedSources ? 'checked' : ''}>
+              回填遇拒答来源自动跳过继续（不隐藏跳过项）
+            </label>
+          </div>
+        </details>
         <details class="egm-ta-raw-details" style="margin-top:8px;">
           <summary>长篇精准召回（Recall v2）独立开关（默认全开，可逐项回退）</summary>
           <div class="egm-settings-toggles" style="margin-top:6px;">
@@ -600,8 +612,10 @@ function settingsTabHtml(state = {}) {
             </label>
           </div>
         </details>
-        <div class="egm-hint-text" style="margin-top:6px;font-size:12px;opacity:.78;">
-          保留最近 16 楼可见，超窗后按 6 楼一档给已入库旧楼打上小幽灵，兼顾省 Token 与前缀缓存；不碰手动 /hide。
+        <div class="egm-hint-text" data-state="ghostWindowHint" style="margin-top:6px;font-size:12px;opacity:.78;">
+          ${state.inspector?.transam?.detected && state.inspector?.transam?.coordinated
+            ? `当前由三红统一管理历史窗口与旧楼隐藏（哈罗小幽灵已自动休眠）；脱离三红时将自动恢复按最近 ${recentWindowSize} 楼 / 6 楼步进隐藏，不碰手动 /hide。`
+            : `保留最近 ${recentWindowSize} 楼可见，超窗后按 6 楼一档给已入库旧楼打上小幽灵，兼顾省 Token 与前缀缓存；不碰手动 /hide。`}
         </div>
       </section>
 
@@ -636,29 +650,42 @@ function settingsTabHtml(state = {}) {
     </section>`;
 }
 
-function logsTabHtml() {
+function logsTabHtml(state = {}) {
+    const s = state.settings || {};
+    const judge = state.recallJudge || {};
     return `<section class="egm-tabpanel" role="tabpanel" data-tabpanel="logs" hidden>
       <section class="egm-settings-card egm-logs-toolbar-card">
         <div class="egm-logs-head">
           <div>
-            <h3 class="egm-section-title" style="margin:0;">记忆操作与召回日志</h3>
-            <div class="egm-hint-text" style="margin:2px 0 0;font-size:12px;opacity:.78;">记录最近的记忆写入/删楼/同步操作与每次召回明细；支持对召回结果打分、逐条标记并导出回放评测集。</div>
+            <h3 class="egm-section-title" style="margin:0;">记忆与召回日志</h3>
+            <div class="egm-hint-text" style="margin:2px 0 0;font-size:12px;opacity:.78;">记录最近的记忆操作与召回明细；支持调用大模型裁判对召回质量自动/一键四维评分、识别漏召回并导出回放评测集。</div>
           </div>
           <div class="egm-actions">
+            <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="judgePendingLogs" ${judge.running ? 'hidden' : ''}>🤖 AI 评未评分</button>
+            <button class="menu_button egm-btn-sm egm-btn-stop" type="button" data-action="stopJudgeLogs" ${judge.running ? '' : 'hidden'}>停止评分</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="refreshLogs">刷新</button>
-            <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="exportRatedLogs" title="仅导出已评分/已标记的召回记录（可直接喂给 verify_recall_quality.mjs --replay-queries）">导出已评分 (.json)</button>
+            <button class="menu_button egm-btn-sm" type="button" data-action="exportRatedLogs" title="仅导出已 AI 评分/人工标记的召回记录（可直接喂给 verify_recall_quality.mjs --replay-queries）">导出已评分 (.json)</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="exportAllLogs">导出全部 (.json)</button>
             <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="clearLogs">清空日志</button>
           </div>
         </div>
+        <div class="egm-logs-judge-bar">
+          <label class="egm-checkbox-inline">
+            <input type="checkbox" data-config-field="autoJudgeRecall" ${s.autoJudgeRecall ? 'checked' : ''}>
+            回复落定后后台自动 AI 评分
+          </label>
+          <span class="egm-ta-pill is-info" data-state="judgeModelBadge">裁判模型：${escapeHtml(judge.modelLabel || '复用回填总结接口')}${judge.isTavernMain ? '（主模型仅支持手动点击）' : ''}</span>
+          <span class="egm-hint-text" data-state="judgeProgress" ${judge.progress ? '' : 'hidden'}>${escapeHtml(judge.progress || '')}</span>
+        </div>
         <div class="egm-ta-pills egm-logs-summary" data-state="logsSummary"></div>
         <div class="egm-filter-bar egm-logs-controls">
-          <input class="text_pole egm-search-input egm-logs-search" type="search" data-logs="search" placeholder="搜索角色、查询词、事实或评分备注…" value="">
+          <input class="text_pole egm-search-input egm-logs-search" type="search" data-logs="search" placeholder="搜索角色、查询词、事实、AI 诊断或备注…" value="">
           <div class="egm-filter-pills" role="group" aria-label="日志筛选">
             <button class="egm-pill-btn is-active" type="button" data-action="setLogFilter" data-log-filter="all">全部</button>
             <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="recall">仅召回</button>
             <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="op">仅操作</button>
             <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="rated">已评分</button>
+            <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="unrated">未评分</button>
             <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="low">低分待改进</button>
           </div>
         </div>
@@ -721,7 +748,7 @@ function panelHtml(state = {}) {
         ${overviewTabHtml()}
         ${memoriesTabHtml()}
         ${matrixTabHtml()}
-        ${logsTabHtml()}
+        ${logsTabHtml(state)}
         ${backfillTabHtml(state)}
         ${settingsTabHtml(state)}
       </div>
@@ -999,6 +1026,7 @@ async function saveSettingsFromPanel() {
     const showHaroFab = Boolean(panel.querySelector('[data-config-field="showHaroFab"]')?.checked);
     const autoHideFabWithTransam = Boolean(panel.querySelector('[data-config-field="autoHideFabWithTransam"]')?.checked);
     const skipRefusedSources = Boolean(panel.querySelector('[data-config-field="skipRefusedSources"]')?.checked);
+    const autoJudgeRecallEl = panel.querySelector('[data-config-field="autoJudgeRecall"]');
 
     const patch = {
         speakerMode,
@@ -1015,7 +1043,8 @@ async function saveSettingsFromPanel() {
         autoHideCoveredFloors,
         showHaroFab,
         autoHideFabWithTransam,
-        skipRefusedSources
+        skipRefusedSources,
+        ...(autoJudgeRecallEl ? { autoJudgeRecall: Boolean(autoJudgeRecallEl.checked) } : {})
     };
     const includeTagsEl = panel.querySelector('[data-config-field="includeTags"]');
     if (includeTagsEl) patch.includeTags = String(includeTagsEl.value || '');
@@ -1156,8 +1185,30 @@ async function handleClick(event) {
             refreshMemoryPanel();
             return;
         }
+        if (action === 'importTransamSubApi') {
+            const cfg = actions?.getTransAmSummaryApi?.() || actions?.getState?.()?.transamSubApi || null;
+            if (!cfg) {
+                setNotice('未检测到三红大总结副 API 配置', 'warn');
+                return;
+            }
+            const section = root()?.querySelector('[data-api="summary"]');
+            if (!section) return;
+            const field = k => section.querySelector(`[data-field="${k}"]`);
+            if (field('mode')) field('mode').value = 'openai-compatible';
+            if (field('apiFormat')) field('apiFormat').value = cfg.apiFormat || 'auto';
+            if (field('baseUrl')) field('baseUrl').value = cfg.baseUrl || '';
+            if (field('model')) field('model').value = cfg.model || '';
+            if (field('apiKey') && cfg.apiKey) field('apiKey').value = cfg.apiKey;
+            if (field('rememberDirect')) field('rememberDirect').checked = true;
+            if (field('clearKey')) field('clearKey').checked = false;
+            updateApiVisibility(section);
+            apiDirty.summary = true;
+            setNotice(`✓ 已读取三红副 API（${cfg.model || cfg.baseUrl}），请点击「保存接口设置」生效`, 'ok', 5000);
+            refreshMemoryPanel();
+            return;
+        }
         if (action === 'inspectTransam' || action === 'syncTransam') {
-            if (action === 'syncTransam' && (isApiDirty() || !globalThis.confirm('同步三红大总结至哈罗？将调用总结 API 处理新增和变化的来源。'))) return;
+            if (action === 'syncTransam' && (isApiDirty() || !globalThis.confirm('检测并补齐三红大总结中缺失的楼层？实时已全覆盖的归档会自动跳过，不重复消耗 API。'))) return;
             const report = await (action === 'inspectTransam' ? actions.inspectTransam() : actions.syncTransam());
             const output = root()?.querySelector('[data-state="transamReport"]');
             if (output) { output.hidden = false; output.textContent = JSON.stringify(report, null, 2); }
@@ -1165,8 +1216,10 @@ async function handleClick(event) {
             if (rawWrap) rawWrap.hidden = false;
             if (action === 'inspectTransam') {
                 setNotice('✓ 三红联动检查完成', 'ok');
+            } else if (report?.syncOutcome === 'already_covered') {
+                setNotice('✓ 实时图谱已全覆盖，无需重复抽取', 'ok');
             } else if (report?.syncOutcome === 'synced') {
-                setNotice('✓ 三红大总结已增量同步', 'ok');
+                setNotice('✓ 三红缺口已补齐并完成交接', 'ok');
             } else if (report?.syncOutcome === 'busy') {
                 setNotice('三红大总结正在运行，本次未同步', 'warn');
             } else if (report?.syncOutcome === 'aborted') {
@@ -1205,6 +1258,53 @@ async function handleClick(event) {
         if (action === 'setLogFilter') {
             logFilter = button.dataset.logFilter || 'all';
             renderLogsTab();
+            return;
+        }
+        if (action === 'judgeLog') {
+            const logId = button.dataset.logId || '';
+            if (!logId || typeof actions?.judgeRecallLog !== 'function') return;
+            if (isApiDirty()) {
+                setNotice('请先在设置页保存修改后的总结接口配置', 'warn');
+                return;
+            }
+            syncExpandedLogDetailsFromDom();
+            button.disabled = true;
+            try {
+                await actions.judgeRecallLog(logId);
+                renderLogsTab();
+                setNotice('✓ AI 召回评分完成', 'ok');
+            } catch (err) {
+                renderLogsTab();
+                setNotice('AI 评分失败：' + (err?.message || String(err)), 'error', 0);
+            }
+            return;
+        }
+        if (action === 'judgePendingLogs') {
+            if (typeof actions?.judgePendingRecalls !== 'function') return;
+            if (isApiDirty()) {
+                setNotice('请先在设置页保存修改后的总结接口配置', 'warn');
+                return;
+            }
+            syncExpandedLogDetailsFromDom();
+            try {
+                const res = await actions.judgePendingRecalls({ limit: 10 });
+                renderLogsTab();
+                if (!res?.total) {
+                    setNotice('当前没有待评分的召回记录', 'muted');
+                } else if (res.aborted) {
+                    setNotice(`已停止批量评分（成功 ${res.succeeded}/${res.total}）`, 'warn');
+                } else {
+                    setNotice(`✓ 批量 AI 评分完成：成功 ${res.succeeded}/${res.total}${res.failed ? `，失败 ${res.failed}` : ''}`, res.failed ? 'warn' : 'ok');
+                }
+            } catch (err) {
+                renderLogsTab();
+                setNotice('批量 AI 评分失败：' + (err?.message || String(err)), 'error', 0);
+            }
+            return;
+        }
+        if (action === 'stopJudgeLogs') {
+            actions?.stopRecallJudge?.();
+            setNotice('正在停止批量 AI 评分…', 'warn');
             return;
         }
         if (action === 'refreshLogs') {
@@ -1777,10 +1877,14 @@ function renderBridgeBanner(panel, inspector) {
     const ta = inspector?.transam || {};
     const rows = [];
     if (ta.pendingSync) {
+        const gapCount = Array.isArray(ta.pendingSync.gapFloors) ? ta.pendingSync.gapFloors.length : 0;
+        const msgText = gapCount > 0
+            ? `📦 三红归档了 ${escapeHtml(String(ta.pendingSync.count || 0))} 楼，其中检测到 ${gapCount} 楼缺少实时图谱记录，是否一键仅补缺口？`
+            : `📦 三红刚完成大总结归档（${escapeHtml(String(ta.pendingSync.count || 0))} 楼），是否检查并补齐哈罗记忆库？`;
         rows.push(`<div class="egm-banner-row is-info">
-          <span>📦 三红刚完成大总结归档（${escapeHtml(String(ta.pendingSync.count || 0))} 楼），是否立即增量同步到哈罗记忆库？</span>
+          <span>${msgText}</span>
           <div class="egm-actions">
-            <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="syncTransam">立即同步</button>
+            <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="syncTransam">${gapCount > 0 ? '一键补缺' : '检查并同步'}</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="dismissPendingSync">稍后</button>
           </div>
         </div>`);
@@ -1965,18 +2069,46 @@ function triggerTypeLabel(triggerType) {
     })[triggerType] || triggerType || '召回';
 }
 
+function effectiveLogScore(entry) {
+    if (!entry || entry.kind !== 'recall') return 0;
+    const ms = Number(entry.rating?.score) || 0;
+    if (ms >= 1 && ms <= 5) return ms;
+    if (entry.aiEval?.status === 'done' && entry.aiEval.overallScore >= 1 && entry.aiEval.overallScore <= 5) {
+        return entry.aiEval.overallScore;
+    }
+    return 0;
+}
+
+function effectiveLogVerdict(entry) {
+    if (!entry || entry.kind !== 'recall') return '';
+    if (entry.rating?.verdict) return entry.rating.verdict;
+    if (entry.aiEval?.status === 'done' && entry.aiEval.verdict) return entry.aiEval.verdict;
+    return '';
+}
+
+function effectiveLogItemMarks(entry) {
+    const out = {};
+    if (entry?.aiEval?.status === 'done' && entry.aiEval.itemMarks) Object.assign(out, entry.aiEval.itemMarks);
+    if (entry?.rating?.itemMarks) Object.assign(out, entry.rating.itemMarks);
+    return out;
+}
+
 function isLogRated(entry) {
-    if (!entry || entry.kind !== 'recall' || !entry.rating) return false;
+    if (!entry || entry.kind !== 'recall') return false;
+    if (entry.aiEval?.status === 'done') return true;
     const r = entry.rating;
+    if (!r) return false;
     return Boolean((r.score >= 1 && r.score <= 5) || r.verdict || r.note || (r.itemMarks && Object.keys(r.itemMarks).length > 0));
 }
 
 function isLogLowRated(entry) {
-    if (!entry || entry.kind !== 'recall' || !entry.rating) return false;
-    const r = entry.rating;
-    if (r.score >= 1 && r.score <= 3) return true;
-    if (r.verdict === 'bad') return true;
-    if (r.itemMarks && Object.values(r.itemMarks).some(v => v === 'noise' || v === 'leak')) return true;
+    if (!entry || entry.kind !== 'recall') return false;
+    const score = effectiveLogScore(entry);
+    if (score >= 1 && score <= 3) return true;
+    if (effectiveLogVerdict(entry) === 'bad') return true;
+    const marks = effectiveLogItemMarks(entry);
+    if (Object.values(marks).some(v => v === 'noise' || v === 'leak')) return true;
+    if (entry.aiEval?.status === 'done' && Array.isArray(entry.aiEval.missedCandidates) && entry.aiEval.missedCandidates.length > 0) return true;
     return false;
 }
 
@@ -2003,6 +2135,9 @@ function renderLogsTab() {
     if (!listNode) return;
 
     const data = typeof actions?.getLogs === 'function' ? actions.getLogs() : { chatId: '', entries: [], summary: {} };
+    const stateSnap = typeof actions?.getState === 'function' ? actions.getState() : {};
+    const judgeState = stateSnap.recallJudge || {};
+    const judgeBusy = Boolean(judgeState.running);
     const chatId = data?.chatId || '';
     if (logsRenderedChatId && chatId && logsRenderedChatId !== chatId) {
         logDetailOpenState.clear();
@@ -2012,6 +2147,26 @@ function renderLogsTab() {
 
     const entries = Array.isArray(data?.entries) ? data.entries : [];
     const summary = data?.summary || {};
+
+    const judgeBatchBtn = panel.querySelector('[data-action="judgePendingLogs"]');
+    const judgeStopBtn = panel.querySelector('[data-action="stopJudgeLogs"]');
+    const judgeModelBadge = panel.querySelector('[data-state="judgeModelBadge"]');
+    const judgeProgressNode = panel.querySelector('[data-state="judgeProgress"]');
+    if (judgeBatchBtn) {
+        judgeBatchBtn.hidden = judgeBusy;
+        judgeBatchBtn.disabled = judgeBusy || Boolean(stateSnap.running) || !(summary.unratedRecallCount > 0);
+        judgeBatchBtn.textContent = summary.unratedRecallCount > 0
+            ? `🤖 AI 评未评分 (${summary.unratedRecallCount})`
+            : '🤖 AI 评未评分';
+    }
+    if (judgeStopBtn) judgeStopBtn.hidden = !judgeBusy;
+    if (judgeModelBadge) {
+        judgeModelBadge.textContent = `裁判模型：${judgeState.modelLabel || '复用回填总结接口'}${judgeState.isTavernMain ? '（主模型仅支持手动点击）' : ''}`;
+    }
+    if (judgeProgressNode) {
+        judgeProgressNode.hidden = !judgeState.progress;
+        judgeProgressNode.textContent = judgeState.progress || '';
+    }
 
     panel.querySelectorAll('[data-action="setLogFilter"]').forEach(btn => {
         btn.classList.toggle('is-active', btn.dataset.logFilter === logFilter);
@@ -2024,14 +2179,17 @@ function renderLogsTab() {
     if (summaryNode) {
         const pills = [
             `<span class="egm-ta-pill">总计：${summary.total || 0} 条（召回 ${summary.recallCount || 0} · 操作 ${summary.opCount || 0}）</span>`,
-            `<span class="egm-ta-pill ${summary.ratedCount ? 'is-ok' : ''}">已评分：${summary.ratedCount || 0}${summary.avgScore != null ? ` · 均分 ★${summary.avgScore}` : ''}</span>`
+            `<span class="egm-ta-pill ${summary.ratedCount ? 'is-ok' : ''}">已评分：${summary.ratedCount || 0}（AI ${summary.aiEvaluatedCount || 0}）${summary.avgScore != null ? ` · 均分 ★${summary.avgScore}` : ''}</span>`
         ];
         if ((summary.lowScoreCount || 0) > 0) {
-            pills.push(`<span class="egm-ta-pill is-warn">低分/待改进：${summary.lowScoreCount} 条</span>`);
+            pills.push(`<span class="egm-ta-pill is-warn">待改进：${summary.lowScoreCount} 条</span>`);
+        }
+        if ((summary.missedFactsCount || 0) > 0) {
+            pills.push(`<span class="egm-ta-pill is-warn">疑似漏召回：${summary.missedFactsCount} 项</span>`);
         }
         const marksTotal = (summary.hitFactsCount || 0) + (summary.noiseFactsCount || 0) + (summary.leakFactsCount || 0);
         if (marksTotal > 0) {
-            pills.push(`<span class="egm-ta-pill is-info">事实标记：✓命中 ${summary.hitFactsCount || 0} · ○冗余 ${summary.noiseFactsCount || 0}${summary.leakFactsCount ? ` · ✕泄密 ${summary.leakFactsCount}` : ''}</span>`);
+            pills.push(`<span class="egm-ta-pill is-info">事实判定：✓命中 ${summary.hitFactsCount || 0} · ○冗余 ${summary.noiseFactsCount || 0}${summary.leakFactsCount ? ` · ✕越权 ${summary.leakFactsCount}` : ''}</span>`);
         }
         summaryNode.innerHTML = pills.join('');
     }
@@ -2047,6 +2205,7 @@ function renderLogsTab() {
         if (logFilter === 'recall' && entry.kind !== 'recall') return false;
         if (logFilter === 'op' && entry.kind !== 'op') return false;
         if (logFilter === 'rated' && !isLogRated(entry)) return false;
+        if (logFilter === 'unrated' && (entry.kind !== 'recall' || isLogRated(entry))) return false;
         if (logFilter === 'low' && !isLogLowRated(entry)) return false;
         if (!q) return true;
         const haystack = [
@@ -2058,6 +2217,11 @@ function renderLogsTab() {
             entry.queryText,
             ...(Array.isArray(entry.expandedTerms) ? entry.expandedTerms : []),
             entry.rating?.note,
+            entry.aiEval?.diagnosis,
+            entry.aiEval?.suggestion,
+            ...(Array.isArray(entry.aiEval?.missedCandidates)
+                ? entry.aiEval.missedCandidates.flatMap(m => [m.shortId, m.effectiveText, m.reason])
+                : []),
             ...(Array.isArray(entry.items)
                 ? entry.items.flatMap(it => [it.shortId, it.factId, it.effectiveText, it.npcId, it.episodeTitle])
                 : [])
@@ -2092,9 +2256,14 @@ function renderLogsTab() {
 
         renderedRecalls++;
         const rating = entry.rating || { score: 0, verdict: '', note: '', itemMarks: {} };
-        const score = Number(rating.score) || 0;
-        const verdict = rating.verdict || '';
+        const aiEval = entry.aiEval || null;
+        const manualScore = Number(rating.score) || 0;
+        const manualVerdict = rating.verdict || '';
+        const effScore = effectiveLogScore(entry);
+        const effVerdict = effectiveLogVerdict(entry);
+        const effMarks = effectiveLogItemMarks(entry);
         const items = Array.isArray(entry.items) ? entry.items : [];
+        const runnerUpsCount = Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.length : 0;
         const isLow = isLogLowRated(entry);
         const defaultOpenDetails = renderedRecalls <= 2 || isLow;
         const detailsOpen = logDetailOpenState.has(entry.id) ? Boolean(logDetailOpenState.get(entry.id)) : defaultOpenDetails;
@@ -2104,27 +2273,78 @@ function renderLogsTab() {
             ? `群像：${(entry.sceneNpcs || []).join('、') || '自动'}`
             : (entry.speaker || '未指定角色');
         const starsHtml = [1, 2, 3, 4, 5].map(n => {
-            const lit = n <= score;
-            return `<button type="button" class="egm-star-btn ${lit ? 'is-lit' : ''}" data-action="rateLogStar" data-log-id="${escapeHtml(entry.id)}" data-score="${n}" data-current-score="${score}" title="评 ${n} 星（再次点击可取消）" aria-label="评 ${n} 星">${lit ? '★' : '☆'}</button>`;
+            const lit = n <= manualScore;
+            return `<button type="button" class="egm-star-btn ${lit ? 'is-lit' : ''}" data-action="rateLogStar" data-log-id="${escapeHtml(entry.id)}" data-score="${n}" data-current-score="${manualScore}" title="人工覆写 ${n} 星（再次点击可取消）" aria-label="评 ${n} 星">${lit ? '★' : '☆'}</button>`;
         }).join('');
 
         const verdictButtons = [
             { id: 'good', label: '👍 准确', cls: 'is-good' },
             { id: 'ok', label: '😐 一般', cls: 'is-ok-v' },
             { id: 'bad', label: '👎 偏题/漏记', cls: 'is-bad' }
-        ].map(v => `<button type="button" class="egm-pill-btn egm-verdict-btn ${v.cls} ${verdict === v.id ? 'is-active' : ''}" data-action="rateLogVerdict" data-log-id="${escapeHtml(entry.id)}" data-verdict="${v.id}" data-current-verdict="${escapeHtml(verdict)}">${v.label}</button>`).join('');
+        ].map(v => `<button type="button" class="egm-pill-btn egm-verdict-btn ${v.cls} ${manualVerdict === v.id ? 'is-active' : ''}" data-action="rateLogVerdict" data-log-id="${escapeHtml(entry.id)}" data-verdict="${v.id}" data-current-verdict="${escapeHtml(manualVerdict)}">${v.label}</button>`).join('');
 
-        const ratingBadgeHtml = score > 0
-            ? `<span class="egm-ta-pill ${score >= 4 ? 'is-ok' : (score <= 2 ? 'is-warn' : 'is-info')}">★ ${score}/5</span>`
-            : (verdict === 'good'
+        const scoreSourceIcon = manualScore > 0 ? '★' : '🤖 ★';
+        const ratingBadgeHtml = effScore > 0
+            ? `<span class="egm-ta-pill ${effScore >= 4 ? 'is-ok' : (effScore <= 2 ? 'is-warn' : 'is-info')}">${scoreSourceIcon} ${effScore}/5</span>`
+            : (effVerdict === 'good'
                 ? '<span class="egm-ta-pill is-ok">👍 准确</span>'
-                : (verdict === 'bad' ? '<span class="egm-ta-pill is-warn">👎 待改进</span>' : ''));
+                : (effVerdict === 'bad' ? '<span class="egm-ta-pill is-warn">👎 待改进</span>' : ''));
+
+        let aiBoxHtml = '';
+        if (aiEval?.status === 'pending') {
+            aiBoxHtml = `<div class="egm-ai-eval-box is-pending">
+              <span>⏳ 正在调用 <strong>${escapeHtml(aiEval.model || '裁判模型')}</strong> 评估本次召回质量…</span>
+            </div>`;
+        } else if (aiEval?.status === 'error') {
+            aiBoxHtml = `<div class="egm-ai-eval-box is-error">
+              <div class="egm-ai-eval-head">
+                <span>⚠️ AI 评分失败：${escapeHtml(aiEval.error || '请求异常')}</span>
+                <button class="menu_button egm-btn-sm" type="button" data-action="judgeLog" data-log-id="${escapeHtml(entry.id)}" ${judgeBusy ? 'disabled' : ''}>重试 AI 评分</button>
+              </div>
+            </div>`;
+        } else if (aiEval?.status === 'done') {
+            const d = aiEval.dimensions || {};
+            const missed = Array.isArray(aiEval.missedCandidates) ? aiEval.missedCandidates : [];
+            const verdictText = aiEval.verdict === 'good' ? '👍 准确' : (aiEval.verdict === 'bad' ? '👎 偏题/漏记' : '😐 一般');
+            const verdictCls = aiEval.verdict === 'good' ? 'is-ok' : (aiEval.verdict === 'bad' ? 'is-warn' : 'is-info');
+            aiBoxHtml = `<div class="egm-ai-eval-box is-done" data-ai-eval="${escapeHtml(entry.id)}">
+              <div class="egm-ai-eval-head">
+                <div class="egm-ta-pills" style="margin:0;">
+                  <span class="egm-ta-pill ${aiEval.overallScore >= 4 ? 'is-ok' : (aiEval.overallScore <= 2 ? 'is-warn' : 'is-info')}">🤖 AI 总评 ★ ${aiEval.overallScore}/5</span>
+                  <span class="egm-ta-pill ${verdictCls}">${verdictText}</span>
+                  <span class="egm-ta-pill">相关性 ${d.relevance ?? '-'}</span>
+                  <span class="egm-ta-pill">完整性 ${d.completeness ?? '-'}</span>
+                  <span class="egm-ta-pill">精炼度 ${d.conciseness ?? '-'}</span>
+                  <span class="egm-ta-pill">边界 ${d.boundary ?? '-'}</span>
+                  ${aiEval.model ? `<span class="egm-ta-pill">${escapeHtml(aiEval.model)}</span>` : ''}
+                </div>
+                <button class="menu_button egm-btn-sm" type="button" data-action="judgeLog" data-log-id="${escapeHtml(entry.id)}" ${judgeBusy ? 'disabled' : ''}>重新评分</button>
+              </div>
+              ${aiEval.diagnosis ? `<div class="egm-ai-eval-line"><strong>诊断：</strong>${escapeHtml(aiEval.diagnosis)}</div>` : ''}
+              ${aiEval.suggestion ? `<div class="egm-ai-eval-line"><strong>改进建议：</strong>${escapeHtml(aiEval.suggestion)}</div>` : ''}
+              ${missed.length ? `<div class="egm-ai-missed-box">
+                <div class="egm-ai-missed-title">⚠️ 疑似漏召回（来自同角色落选候选池，共 ${missed.length} 条）：</div>
+                ${missed.map(m => `<div class="egm-ai-missed-item"><span>#${m.messageId} [${escapeHtml(m.shortId)}] ${escapeHtml(m.effectiveText)}</span>${m.reason ? `<span class="egm-ai-missed-reason"> — ${escapeHtml(m.reason)}</span>` : ''}</div>`).join('')}
+              </div>` : ''}
+            </div>`;
+        } else {
+            aiBoxHtml = `<div class="egm-ai-eval-box is-idle">
+              <div class="egm-ai-eval-head">
+                <span class="egm-hint-text" style="margin:0;">尚未 AI 评分${runnerUpsCount ? `（已快照 ${runnerUpsCount} 条落选候选供漏检分析）` : ''}${entry.replyExcerpt ? ' · 已附正文回复' : ''}</span>
+                <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="judgeLog" data-log-id="${escapeHtml(entry.id)}" ${judgeBusy ? 'disabled' : ''}>🤖 AI 评分</button>
+              </div>
+            </div>`;
+        }
 
         const itemsHtml = items.length === 0
-            ? '<div class="egm-log-empty-items">本轮未召回活跃事实（若此处漏记了重要旧事，可打低分并在上方备注漏记内容，导出后用于改进召回）。</div>'
+            ? '<div class="egm-log-empty-items">本轮未召回活跃事实（可点击上方「🤖 AI 评分」结合落选候选池检查是否发生漏召回）。</div>'
             : items.map((it, idx) => {
                 const markKey = entry.isSceneMode && it.npcId ? `${it.npcId}::${it.factId}` : it.factId;
-                const currentMark = (rating.itemMarks && (rating.itemMarks[markKey] || rating.itemMarks[it.factId])) || '';
+                const currentMark = effMarks[markKey] || effMarks[it.factId] || '';
+                const manualMark = (rating.itemMarks && (rating.itemMarks[markKey] || rating.itemMarks[it.factId])) || '';
+                const aiItemVerdict = aiEval?.status === 'done'
+                    ? (aiEval.itemVerdicts?.[markKey] || aiEval.itemVerdicts?.[it.factId] || null)
+                    : null;
                 const b = it.scoreBreakdown || {};
                 const breakdownChips = [];
                 if (b.vector != null) breakdownChips.push(`向${b.vector}`);
@@ -2142,7 +2362,7 @@ function renderLogsTab() {
                     { m: 'hit', lbl: '✓ 命中', cls: 'is-hit' },
                     { m: 'noise', lbl: '○ 冗余', cls: 'is-noise' },
                     { m: 'leak', lbl: '✕ 泄密', cls: 'is-leak' }
-                ].map(mb => `<button type="button" class="egm-pill-btn egm-mark-btn ${mb.cls} ${currentMark === mb.m ? 'is-active' : ''}" data-action="markLogItem" data-log-id="${escapeHtml(entry.id)}" data-mark-key="${escapeHtml(markKey)}" data-mark="${mb.m}" data-current-mark="${escapeHtml(currentMark)}">${mb.lbl}</button>`).join('');
+                ].map(mb => `<button type="button" class="egm-pill-btn egm-mark-btn ${mb.cls} ${currentMark === mb.m ? 'is-active' : ''}" data-action="markLogItem" data-log-id="${escapeHtml(entry.id)}" data-mark-key="${escapeHtml(markKey)}" data-mark="${mb.m}" data-current-mark="${escapeHtml(manualMark)}">${mb.lbl}</button>`).join('');
 
                 return `<div class="egm-log-fact ${it.emitted ? 'is-emitted' : 'is-dropped'} ${currentMark ? `is-marked-${currentMark}` : ''}">
                   <div class="egm-log-fact-top">
@@ -2158,6 +2378,7 @@ function renderLogsTab() {
                     <div class="egm-log-fact-marks">${markBtns}</div>
                   </div>
                   <div class="egm-log-fact-text">${escapeHtml(it.effectiveText || '')}</div>
+                  ${aiItemVerdict?.reason ? `<div class="egm-ai-item-reason">🤖 ${escapeHtml(aiItemVerdict.reason)}</div>` : ''}
                 </div>`;
             }).join('');
 
@@ -2186,25 +2407,33 @@ function renderLogsTab() {
             ${entry.expandedTerms?.length ? `<span>扩展词：${escapeHtml(entry.expandedTerms.join('、'))}</span>` : ''}
             ${entry.presentNpcs?.length ? `<span>在场：${escapeHtml(entry.presentNpcs.join('、'))}</span>` : ''}
           </div>` : ''}
-          <div class="egm-log-rating-bar">
-            <div class="egm-log-rating-row">
-              <span class="egm-log-label">召回评分：</span>
-              <span class="egm-stars" role="group" aria-label="星级评分">${starsHtml}</span>
-              <span class="egm-verdicts">${verdictButtons}</span>
-            </div>
-            <div class="egm-log-note-row">
-              <input class="text_pole egm-log-note-input" type="text" data-logs-note="${escapeHtml(entry.id)}" placeholder="改进备注（例如：漏召回第42楼玉佩线索 / 第3条冗余）" value="${escapeHtml(rating.note || '')}" maxlength="500">
-              <button class="menu_button egm-btn-sm" type="button" data-action="saveLogNote" data-log-id="${escapeHtml(entry.id)}">保存备注</button>
-            </div>
-          </div>
+          ${aiBoxHtml}
           <details class="egm-log-details" data-log-details="${escapeHtml(entry.id)}" ${detailsOpen ? 'open' : ''}>
             <summary>召回明细（${items.length} 条，实际注入 ${entry.emittedCount || 0} 条${entry.historicalCount ? `，旧状态 ${entry.historicalCount} 条` : ''}）</summary>
             <div class="egm-log-facts">${itemsHtml}</div>
           </details>
+          ${entry.replyExcerpt ? `<details class="egm-log-prompt-details">
+            <summary>查看本轮正文回复摘录（${entry.replyExcerpt.length} 字）</summary>
+            <pre class="egm-log-prompt-pre">${escapeHtml(entry.replyExcerpt)}</pre>
+          </details>` : ''}
           ${entry.promptPreview ? `<details class="egm-log-prompt-details" data-log-prompt="${escapeHtml(entry.id)}" ${promptOpen ? 'open' : ''}>
             <summary>查看实际注入提示词（${entry.promptChars || entry.promptPreview.length} 字）</summary>
             <pre class="egm-log-prompt-pre">${escapeHtml(entry.promptPreview)}</pre>
           </details>` : ''}
+          <details class="egm-log-manual-details" ${rating.note || manualScore || manualVerdict ? 'open' : ''}>
+            <summary>人工微调评分 / 备注（可选）</summary>
+            <div class="egm-log-rating-bar" style="margin-top:6px;">
+              <div class="egm-log-rating-row">
+                <span class="egm-log-label">人工覆写：</span>
+                <span class="egm-stars" role="group" aria-label="星级评分">${starsHtml}</span>
+                <span class="egm-verdicts">${verdictButtons}</span>
+              </div>
+              <div class="egm-log-note-row">
+                <input class="text_pole egm-log-note-input" type="text" data-logs-note="${escapeHtml(entry.id)}" placeholder="补充人工备注（可选）" value="${escapeHtml(rating.note || '')}" maxlength="500">
+                <button class="menu_button egm-btn-sm" type="button" data-action="saveLogNote" data-log-id="${escapeHtml(entry.id)}">保存备注</button>
+              </div>
+            </div>
+          </details>
         </article>`;
     }).join('');
 }
@@ -2300,9 +2529,36 @@ export function refreshMemoryPanel() {
             const bar = panel.querySelector('[data-state="transamProgressBar"]');
             const meta = panel.querySelector('[data-state="transamProgressMeta"]');
             if (bar) bar.innerHTML = `<span class="egm-ta-prog-fill" style="width:${convPct}%"></span>`;
-            if (meta) meta.textContent = `归档转换进度：${rep.converted}/${rep.units} (${convPct}%) · 待同步 ${rep.pending} · 过期 ${rep.stale} · 部分 ${rep.partial || 0}`;
+            const gapSuffix = Array.isArray(rep.gapFloors) && rep.gapFloors.length
+                ? `（缺口：#${rep.gapFloors.slice(0, 6).join(', #')}${rep.gapFloors.length > 6 ? '…' : ''}楼）`
+                : '';
+            if (meta) meta.textContent = `归档交接进度：${rep.converted}/${rep.units} (${convPct}%) · 实时接管 ${rep.realtimeCovered || 0} · 回填 ${rep.backfillConverted || 0} · 待补缺口 ${rep.pending || 0}${gapSuffix} · 过期 ${rep.stale || 0}`;
         }
     }
+    const taCoord = Boolean(ta?.detected && ta?.coordinated);
+    const rwLabel = panel.querySelector('[data-state="recentWindowLabel"]');
+    if (rwLabel) rwLabel.textContent = taCoord ? '老存档回填末尾保留（楼）' : '保留近期原文（楼）';
+    const windowCoordHint = panel.querySelector('[data-state="windowCoordHint"]');
+    if (windowCoordHint) {
+        windowCoordHint.hidden = !taCoord;
+        if (taCoord) windowCoordHint.textContent = `当前正常对话的全文保留窗口由三红控制（最近 ${ta.historyFloors ?? 5} 楼），上方数字仅在执行「老存档回填」时用于跳过末尾楼层。`;
+    }
+    const autoHideLabel = panel.querySelector('[data-state="autoHideLabel"]');
+    if (autoHideLabel) {
+        autoHideLabel.textContent = taCoord
+            ? '自动隐藏已入库旧楼（三红协调中，小幽灵已自动休眠）'
+            : '自动隐藏已入库旧楼（显示小幽灵，脱离三红时生效）';
+    }
+    const ghostWindowHint = panel.querySelector('[data-state="ghostWindowHint"]');
+    if (ghostWindowHint) {
+        const rwNum = Number(s.recentWindowSize) || 16;
+        ghostWindowHint.textContent = taCoord
+            ? `当前由三红统一管理历史窗口与旧楼隐藏（哈罗小幽灵已自动休眠）；脱离三红时将自动恢复按最近 ${rwNum} 楼 / 6 楼步进隐藏，不碰手动 /hide。`
+            : `保留最近 ${rwNum} 楼可见，超窗后按 6 楼一档给已入库旧楼打上小幽灵，兼顾省 Token 与前缀缓存；不碰手动 /hide。`;
+    }
+    const importTaSubBtn = panel.querySelector('[data-state="importTransamSubApi"]');
+    if (importTaSubBtn) importTaSubBtn.hidden = !state.transamSubApi;
+    syncField('autoJudgeRecall', Boolean(s.autoJudgeRecall), true);
     const taConflictAlert = panel.querySelector('[data-state="transamConflictAlert"]');
     const releaseBtn = panel.querySelector('[data-action="releaseBlockingFloors"]');
     const blockingCount = Array.isArray(ta?.blockingHiddenFloors) ? ta.blockingHiddenFloors.length : 0;
@@ -2322,7 +2578,16 @@ export function refreshMemoryPanel() {
     const taRawWrap = panel.querySelector('[data-state="transamRawWrap"]');
     if (taRawWrap) taRawWrap.hidden = !ta?.report;
     const taSync = panel.querySelector('[data-action="syncTransam"]');
-    if (taSync) taSync.disabled = !ta?.book || Boolean(state.running) || Boolean(ta?.busy) || isApiDirty();
+    if (taSync) {
+        const rep = ta?.report;
+        const allCovered = Boolean(rep && rep.units > 0 && rep.pending === 0 && rep.stale === 0 && (rep.partial || 0) === 0);
+        taSync.disabled = !ta?.book || Boolean(state.running) || Boolean(ta?.busy) || isApiDirty();
+        taSync.textContent = allCovered
+            ? '✓ 实时图谱已全覆盖（无需同步）'
+            : (Array.isArray(rep?.gapFloors) && rep.gapFloors.length > 0
+                ? `补齐 ${rep.gapFloors.length} 个缺口楼层`
+                : '补齐缺口 / 同步三红');
+    }
     const taInspect = panel.querySelector('[data-action="inspectTransam"]');
     if (taInspect) taInspect.disabled = !ta?.book || Boolean(state.running);
     syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);

@@ -1329,23 +1329,352 @@ export function updateCoverage(graph, sources) {
     for (const i of incomplete) if (!realtimeCovered.has(i)) graph.coveredFloors.delete(i);
 }
 
+const EMPTY_REALTIME_PROSE_THRESHOLD = 200;
+
+function buildFloorCoverageIndex(graph, { requireKnowledge = false } = {}) {
+    const usableEvents = new Set();
+    const factsByEvent = new Map();
+    const knowledgeFactsByEvent = new Map();
+    const knownFactIds = new Set();
+
+    if (graph?.knowledgeEdges) {
+        for (const edges of graph.knowledgeEdges.values()) {
+            for (const fid of edges.keys()) knownFactIds.add(fid);
+        }
+    }
+
+    if (graph?.facts) {
+        for (const fact of graph.facts.values()) {
+            if (!fact) continue;
+            const ev = graph.events?.get(fact.eventId);
+            if (ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted) continue;
+            factsByEvent.set(fact.eventId, (factsByEvent.get(fact.eventId) || 0) + 1);
+            if (knownFactIds.has(fact.id)) {
+                knowledgeFactsByEvent.set(fact.eventId, (knowledgeFactsByEvent.get(fact.eventId) || 0) + 1);
+                usableEvents.add(fact.eventId);
+            }
+        }
+    }
+
+    const directByFloor = new Map();
+    const pairedByFloor = new Map();
+    const mergeFloorRec = (map, floor, rec) => {
+        const prev = map.get(floor);
+        if (!prev) {
+            map.set(floor, { ...rec });
+        } else {
+            prev.factCount += rec.factCount;
+            prev.knowledgeFactCount += rec.knowledgeFactCount;
+            if (!prev.floorStamp && rec.floorStamp) prev.floorStamp = rec.floorStamp;
+            if (rec.isRealtime) prev.isRealtime = true;
+        }
+    };
+
+    if (graph?.events) {
+        for (const ev of graph.events.values()) {
+            if (!ev || ev.npcRepair) continue;
+            const isRealtime = !ev.backfill;
+            const isRawFloorBackfill = Boolean(ev.backfill && !ev.backfill.book && ev.backfill.usable && ev.backfill.sourceDeleted !== true);
+            if (!isRealtime && !isRawFloorBackfill) continue;
+            const factCount = factsByEvent.get(ev.id) || 0;
+            const knowledgeFactCount = knowledgeFactsByEvent.get(ev.id) || 0;
+            if (isRealtime) {
+                if (Number.isInteger(ev.messageId) && ev.messageId >= 0) {
+                    mergeFloorRec(directByFloor, ev.messageId, {
+                        isRealtime: true,
+                        floorStamp: ev.floorStamp || null,
+                        factCount,
+                        knowledgeFactCount
+                    });
+                }
+                if (Array.isArray(ev.coveredPairFloors)) {
+                    for (const pFloor of ev.coveredPairFloors) {
+                        if (Number.isInteger(pFloor) && pFloor >= 0 && pFloor !== ev.messageId) {
+                            mergeFloorRec(pairedByFloor, pFloor, {
+                                isRealtime: true,
+                                floorStamp: null,
+                                factCount,
+                                knowledgeFactCount
+                            });
+                        }
+                    }
+                }
+            } else if (isRawFloorBackfill && Array.isArray(ev.backfill.refs)) {
+                for (const pair of ev.backfill.refs) {
+                    if (!Array.isArray(pair) || !Number.isInteger(pair[0])) continue;
+                    mergeFloorRec(directByFloor, pair[0], {
+                        isRealtime: false,
+                        floorStamp: pair[1] || null,
+                        factCount,
+                        knowledgeFactCount
+                    });
+                }
+            }
+        }
+    }
+
+    return { usableEvents, directByFloor, pairedByFloor, requireKnowledge };
+}
+
+function assistantProseLength(message, compiledFilter = null) {
+    if (!message || message.is_user) return 0;
+    const raw = rowData(message);
+    if (raw.role !== 'assistant' || !raw.text) return 0;
+    const extracted = extractAssistantStoryText(raw.text, compiledFilter);
+    return extracted.ok ? extracted.text.trim().length : raw.text.trim().length;
+}
+
+export function assessTransamSourceCoverage(source, bookName, graph, chat = [], { requireKnowledge = false, index = null, storyFilter = null } = {}) {
+    const units = splitSource(source, bookName);
+    const idx = index || buildFloorCoverageIndex(graph, { requireKnowledge });
+    const compiledFilter = storyFilter ? compileBackfillStoryFilter(storyFilter) : null;
+
+    const backfillConvertedUnits = units.filter(s => {
+        const r = graph?.events?.get(s.key)?.backfill;
+        return r?.stamp === s.stamp && r.usable && r.sourceDeleted !== true && r.archiveComplete !== false &&
+            (!requireKnowledge || idx.usableEvents.has(s.key));
+    }).length;
+    const backfillPartialUnits = units.filter(s => {
+        const r = graph?.events?.get(s.key)?.backfill;
+        return r?.stamp === s.stamp && r.usable && r.sourceDeleted !== true && r.archiveComplete === false;
+    }).length;
+
+    if (units.length > 0 && backfillConvertedUnits === units.length) {
+        return {
+            status: 'backfill_converted',
+            complete: true,
+            unitsCount: units.length,
+            backfillConvertedUnits,
+            backfillPartialUnits: 0,
+            realtimeCoveredUnits: 0,
+            missingRefs: [],
+            emptyRealtimeFloors: []
+        };
+    }
+
+    const refs = Array.isArray(source?.refs) ? source.refs : [];
+    const missingRefs = [];
+    const emptyRealtimeFloors = [];
+    let totalFacts = 0;
+    let totalKnowledgeFacts = 0;
+    let sawAssistantFloor = false;
+
+    for (const pair of refs) {
+        if (!Array.isArray(pair) || !Number.isInteger(pair[0])) continue;
+        const [floor, stamp] = pair;
+        const msg = Array.isArray(chat) ? chat[floor] : null;
+        const direct = idx.directByFloor.get(floor) || null;
+        const paired = idx.pairedByFloor.get(floor) || null;
+        const coveredStamp = graph?.coveredFloors?.get(floor);
+        const stampOk = coveredStamp === stamp || (direct?.floorStamp != null && direct.floorStamp === stamp);
+
+        const role = msg ? rowData(msg).role : (direct ? 'assistant' : (paired ? 'user' : 'unknown'));
+        if (role === 'assistant') {
+            sawAssistantFloor = true;
+            const proseLen = msg ? assistantProseLength(msg, compiledFilter) : EMPTY_REALTIME_PROSE_THRESHOLD;
+            const factCount = direct?.factCount || 0;
+            const knowledgeCount = direct?.knowledgeFactCount || 0;
+            totalFacts += factCount;
+            totalKnowledgeFacts += knowledgeCount;
+            if (!stampOk) {
+                missingRefs.push([floor, stamp]);
+            } else if (proseLen >= EMPTY_REALTIME_PROSE_THRESHOLD && (factCount === 0 || (requireKnowledge && knowledgeCount === 0))) {
+                emptyRealtimeFloors.push(floor);
+                missingRefs.push([floor, stamp]);
+            }
+        } else if (role === 'user') {
+            const holder = direct || paired;
+            if (holder) {
+                totalFacts += holder.factCount || 0;
+                totalKnowledgeFacts += holder.knowledgeFactCount || 0;
+            }
+            if (!stampOk) {
+                missingRefs.push([floor, stamp]);
+            }
+        } else {
+            if (!stampOk || !direct || direct.factCount === 0 || (requireKnowledge && direct.knowledgeFactCount === 0)) {
+                missingRefs.push([floor, stamp]);
+            } else {
+                totalFacts += direct.factCount;
+                totalKnowledgeFacts += direct.knowledgeFactCount;
+            }
+        }
+    }
+
+    const hasEffectiveKnowledge = !requireKnowledge || totalKnowledgeFacts > 0;
+    const hasEffectiveFacts = !sawAssistantFloor || totalFacts > 0;
+    const realtimeComplete = refs.length > 0 && missingRefs.length === 0 && hasEffectiveFacts && hasEffectiveKnowledge;
+
+    if (realtimeComplete) {
+        return {
+            status: 'realtime_covered',
+            complete: true,
+            unitsCount: units.length,
+            backfillConvertedUnits: 0,
+            backfillPartialUnits: 0,
+            realtimeCoveredUnits: units.length,
+            missingRefs: [],
+            emptyRealtimeFloors: []
+        };
+    }
+
+    return {
+        status: backfillPartialUnits > 0 ? 'partial' : 'pending',
+        complete: false,
+        unitsCount: units.length,
+        backfillConvertedUnits,
+        backfillPartialUnits,
+        realtimeCoveredUnits: 0,
+        missingRefs,
+        emptyRealtimeFloors
+    };
+}
+
+/**
+ * 仅为三红总结中尚未被实时图谱/已有回填覆盖的「真实缺口」规划增量提取来源：
+ * - 已实时全覆盖或已完整转换的归档来源直接跳过（零重复抽取）；
+ * - 含缺口楼层的归档，优先只抽取缺口楼层的第一手原始正文；若某缺口楼层缺失完整原文（仅压缩摘要/不可读），再退回抽取对应的世界书归档单元。
+ */
+export function planTransamGapSources(ctx, bookName, book, graph, { storyFilter = null, requireKnowledge = false, diagnostics = null } = {}) {
+    if (!bookName || bookName !== summaryBook(ctx) || !book) return [];
+    const valid = bookSources(bookName, book, ctx.chat);
+    if (!valid.length) return [];
+
+    const idx = buildFloorCoverageIndex(graph, { requireKnowledge });
+    const compiledFilter = compileBackfillStoryFilter(storyFilter);
+    if (storyFilter && !compiledFilter.valid) throw invalidStoryFilterError(compiledFilter);
+
+    const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+    const gapRawFloors = new Map();
+    const fallbackBookUnits = new Map();
+
+    for (const source of valid) {
+        const cov = assessTransamSourceCoverage(source, bookName, graph, chat, { requireKnowledge, index: idx, storyFilter });
+        if (cov.complete) continue;
+
+        let allGapsHaveRawOriginal = cov.missingRefs.length > 0;
+        const candidateRawForSource = [];
+
+        for (const [floor, stamp] of cov.missingRefs) {
+            const msg = chat[floor];
+            if (!msg) { allGapsHaveRawOriginal = false; break; }
+            const backup = { ...msg.extra, ...msg.swipe_info?.[msg.swipe_id ?? 0] }.transam_history_window;
+            if (msg.mes === backup?.compact && typeof backup?.original !== 'string') {
+                allGapsHaveRawOriginal = false;
+                break;
+            }
+            const raw = rowData(msg);
+            if (!raw.text || !raw.text.trim()) {
+                allGapsHaveRawOriginal = false;
+                break;
+            }
+            if (raw.role === 'assistant') {
+                const extracted = extractAssistantStoryText(raw.text, compiledFilter);
+                if (!extracted.ok) throw invalidStoryFilterError(extracted);
+                if (!extracted.text.trim()) {
+                    recordBackfillSkip(diagnostics, floor, extracted, msg, raw.role);
+                    allGapsHaveRawOriginal = false;
+                    break;
+                }
+                candidateRawForSource.push({
+                    floor,
+                    source: {
+                        key: JSON.stringify(['chat', floor]),
+                        refs: [[floor, stamp || floorStamp(msg)]],
+                        text: (msg.name || raw.role) + '：' + extracted.text
+                    }
+                });
+            } else {
+                candidateRawForSource.push({
+                    floor,
+                    source: {
+                        key: JSON.stringify(['chat', floor]),
+                        refs: [[floor, stamp || floorStamp(msg)]],
+                        text: (msg.name || raw.role) + '：' + raw.text
+                    }
+                });
+            }
+        }
+
+        if (allGapsHaveRawOriginal && candidateRawForSource.length > 0) {
+            for (const item of candidateRawForSource) {
+                if (!gapRawFloors.has(item.floor)) gapRawFloors.set(item.floor, item.source);
+            }
+        } else {
+            for (const unit of splitSource(source, bookName)) {
+                if (!fallbackBookUnits.has(unit.key)) fallbackBookUnits.set(unit.key, unit);
+            }
+        }
+    }
+
+    const planned = [
+        ...[...gapRawFloors.entries()].sort((a, b) => a[0] - b[0]).flatMap(([, src]) => splitSource(src, '')),
+        ...fallbackBookUnits.values()
+    ];
+    return planned.filter(s => s.text.trim()).sort((a, b) => (a.refs[0]?.[0] ?? 0) - (b.refs[0]?.[0] ?? 0));
+}
+
 /** TRANS-AM appends this dedicated system message after normal prompt assembly. */
-export function inspectTransamArchive(ctx,name,book,graph) {
-    const valid=bookSources(name,book,ctx.chat);
-    const units=valid.flatMap(s=>splitSource(s,name));
-    const keys=new Map(units.map(s=>[s.key,s.stamp]));
-    const receipts=units.filter(s=>{const bf=graph.events.get(s.key)?.backfill;return bf?.stamp===s.stamp&&bf?.usable&&bf?.sourceDeleted!==true;});
-    const stale=[...graph.events.values()].filter(e=>e.backfill?.book===name&&(e.backfill.sourceDeleted===true||keys.get(e.id)!==e.backfill.stamp));
-    const staleRepair=[...graph.events.values()].filter(e=>e.npcRepair?.sourceKind==='summary'&&(e.npcRepair.sourceDeleted===true||keys.get(e.npcRepair.sourceKey)!==e.npcRepair.stamp));
-    const entries=Object.values(book?.entries||{});
-    const ledger=entries.filter(e=>e.extra?.[META]?.isPending&&typeof e.content==='string').map(e=>e.content.slice(0,2000)).slice(0,20);
+export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge = false, storyFilter = null } = {}) {
+    const valid = bookSources(name, book, ctx.chat);
+    const units = valid.flatMap(s => splitSource(s, name));
+    const keys = new Map(units.map(s => [s.key, s.stamp]));
+    const idx = buildFloorCoverageIndex(graph, { requireKnowledge });
+    const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+
+    let backfillConverted = 0;
+    let realtimeCovered = 0;
+    let partial = 0;
+    const gapFloorSet = new Set();
+    const emptyRealtimeSet = new Set();
+
+    for (const source of valid) {
+        const cov = assessTransamSourceCoverage(source, name, graph, chat, { requireKnowledge, index: idx, storyFilter });
+        if (cov.status === 'backfill_converted') {
+            backfillConverted += cov.unitsCount;
+        } else if (cov.status === 'realtime_covered') {
+            realtimeCovered += cov.unitsCount;
+        } else {
+            backfillConverted += cov.backfillConvertedUnits;
+            partial += cov.backfillPartialUnits;
+            for (const [fl] of cov.missingRefs) gapFloorSet.add(fl);
+            for (const fl of cov.emptyRealtimeFloors) emptyRealtimeSet.add(fl);
+        }
+    }
+
+    const converted = backfillConverted + realtimeCovered;
+    const pending = Math.max(0, units.length - converted - partial);
+    const gapFloors = [...gapFloorSet].sort((a, b) => a - b);
+    const emptyRealtimeFloors = [...emptyRealtimeSet].sort((a, b) => a - b);
+
+    const stale = [...graph.events.values()].filter(e => e.backfill?.book === name && (e.backfill.sourceDeleted === true || keys.get(e.id) !== e.backfill.stamp));
+    const staleRepair = [...graph.events.values()].filter(e => e.npcRepair?.sourceKind === 'summary' && (e.npcRepair.sourceDeleted === true || keys.get(e.npcRepair.sourceKey) !== e.npcRepair.stamp));
+    const entries = Object.values(book?.entries || {});
+    const ledger = entries.filter(e => e.extra?.[META]?.isPending && typeof e.content === 'string').map(e => e.content.slice(0, 2000)).slice(0, 20);
     const isSourceDeletedFact = f => { const ev = graph.events?.get(f?.eventId); return Boolean(ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted); };
-    const threads=[...(graph.facts?.values()||[])].filter(f=>!isSourceDeletedFact(f)&&f.narrative?.status==='open'&&!f.supersededBy).map(f=>({key:f.narrative.key,content:f.content,floor:f.messageId})).slice(0,50);
-    const latest=new Map(); for(const fact of graph.facts?.values()||[]) if(!isSourceDeletedFact(fact)&&fact.narrative){const key=fact.narrative.key,old=latest.get(key);if(!old||fact.messageId>old.messageId||(fact.messageId===old.messageId&&(fact.orderIndex||0)>=(old.orderIndex||0)))latest.set(key,fact);}
-    const pending=threads.filter(t=>latest.get(t.key)?.narrative.status==='open');
-    const norm=s=>String(s||'').replace(/\s+/g,'').toLowerCase();
-    const overlaps=pending.filter(t=>ledger.some(line=>norm(line).includes(norm(t.key))||norm(line).includes(norm(t.content)))).map(t=>t.key);
-    return {book:name,validSources:valid.length,units:units.length,converted:receipts.length,pending:units.length-receipts.length,stale:stale.length,stalePersonalRepair:staleRepair.length,partial:receipts.filter(s=>graph.events.get(s.key)?.backfill?.archiveComplete===false).length,ledger,openThreads:pending,possibleOverlap:overlaps,note:'作者视角诊断，未注入角色提示；伏笔匹配仅为字面线索，不自动改写三红数据。'};
+    const threads = [...(graph.facts?.values() || [])].filter(f => !isSourceDeletedFact(f) && f.narrative?.status === 'open' && !f.supersededBy).map(f => ({ key: f.narrative.key, content: f.content, floor: f.messageId })).slice(0, 50);
+    const latest = new Map(); for (const fact of graph.facts?.values() || []) if (!isSourceDeletedFact(fact) && fact.narrative) { const key = fact.narrative.key, old = latest.get(key); if (!old || fact.messageId > old.messageId || (fact.messageId === old.messageId && (fact.orderIndex || 0) >= (old.orderIndex || 0))) latest.set(key, fact); }
+    const pendingThreads = threads.filter(t => latest.get(t.key)?.narrative.status === 'open');
+    const norm = s => String(s || '').replace(/\s+/g, '').toLowerCase();
+    const overlaps = pendingThreads.filter(t => ledger.some(line => norm(line).includes(norm(t.key)) || norm(line).includes(norm(t.content)))).map(t => t.key);
+    return {
+        book: name,
+        validSources: valid.length,
+        units: units.length,
+        converted,
+        backfillConverted,
+        realtimeCovered,
+        pending,
+        gapFloors,
+        emptyRealtimeFloors,
+        stale: stale.length,
+        stalePersonalRepair: staleRepair.length,
+        partial,
+        ledger,
+        openThreads: pendingThreads,
+        possibleOverlap: overlaps,
+        note: '作者视角诊断，未注入角色提示；伏笔匹配仅为字面线索，不自动改写三红数据。'
+    };
 }
 
 export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger = false, strictArchive = false, annotateArchive = false, requireKnowledge = false, activeNpc = '' } = {}) {
@@ -1381,21 +1710,13 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
     }
 
     let removed = 0;
+    let realtimeRemoved = 0;
     let withheld = 0;
     let unknownArchive = false;
     let crossChatArchive = false;
     let annotated = 0;
 
-    const usableEvents = new Set();
-    if (requireKnowledge) {
-        for (const edges of graph.knowledgeEdges?.values() || []) {
-            for (const id of edges.keys()) {
-                const fact = graph.facts?.get(id);
-                const ev = fact ? graph.events?.get(fact.eventId) : null;
-                if (fact && !ev?.backfill?.sourceDeleted && !ev?.npcRepair?.sourceDeleted) usableEvents.add(fact.eventId);
-            }
-        }
-    }
+    const coverageIndex = buildFloorCoverageIndex(graph, { requireKnowledge });
     const validBookSources = book ? bookSources(name, book, ctx.chat) : [];
     const roleHint = activeNpc ? `当前角色「${activeNpc}」` : '当前发言角色';
     const annotationBanner = `【作者视角背景标注：以下未转换或跨聊天归档属于全局背景记录，${roleHint}未必知情；凡与 ${HARO_MEMORY_MARKER} 冲突或未列入之处，一律以角色已知为准。】`;
@@ -1424,16 +1745,18 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
 
         if (book) {
             for (const source of validBookSources) {
-                const complete = splitSource(source, name).every(s => {
-                    const r = graph.events.get(s.key)?.backfill;
-                    return r?.stamp === s.stamp && r.usable && r.sourceDeleted !== true && r.archiveComplete !== false && (!requireKnowledge || usableEvents.has(s.key));
-                });
+                const cov = assessTransamSourceCoverage(source, name, graph, ctx.chat, { requireKnowledge, index: coverageIndex });
+                const complete = cov.complete;
                 const paragraph = '\n\n' + source.text + '\n\n';
                 if ((complete || strictArchive) && archive.includes(paragraph)) {
                     archive = archive.split(paragraph).join('\n\n');
                     changed = true;
-                    if (complete) removed++;
-                    else withheld++;
+                    if (complete) {
+                        removed++;
+                        if (cov.status === 'realtime_covered') realtimeRemoved++;
+                    } else {
+                        withheld++;
+                    }
                 }
             }
         }
@@ -1468,12 +1791,16 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
         data.messages = data.messages.filter(m => !toRemove.has(m));
     }
 
-    const base = book ? inspectTransamArchive(ctx, name, book, graph) : {
+    const base = book ? inspectTransamArchive(ctx, name, book, graph, { requireKnowledge }) : {
         book: name || '',
         validSources: 0,
         units: 0,
         converted: 0,
+        backfillConverted: 0,
+        realtimeCovered: 0,
         pending: 0,
+        gapFloors: [],
+        emptyRealtimeFloors: [],
         stale: 0,
         stalePersonalRepair: 0,
         partial: 0,
@@ -1483,6 +1810,6 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
         note: '作者视角诊断，未注入角色提示。'
     };
     const policy = strictArchive ? 'strict' : (annotateArchive ? 'annotated' : 'compatible');
-    return { ...base, removed, withheld, annotated, ledgerHidden, unknownArchive, crossChatArchive, policy };
+    return { ...base, removed, realtimeRemoved, withheld, annotated, ledgerHidden, unknownArchive, crossChatArchive, policy };
 }
 
