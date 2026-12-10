@@ -1920,6 +1920,54 @@
     line-height: 1.45;
 }
 
+.egm-alias-insights {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 6px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--egm-border);
+    background: var(--egm-card);
+    font-size: 12px;
+}
+.egm-alias-insight-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+.egm-alias-cand-label {
+    opacity: 0.78;
+    font-size: 11.5px;
+}
+.egm-alias-cand-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--egm-border);
+    background: rgba(124, 156, 255, 0.08);
+}
+.egm-npc-merge-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 6px;
+    font-size: 12px;
+}
+.egm-merge-label {
+    opacity: 0.8;
+    white-space: nowrap;
+}
+.egm-merge-select {
+    flex: 1 1 180px;
+    max-width: 280px;
+    margin: 0 !important;
+}
+
 /* U7 移动端单栏适配 */
 @media (max-width: 720px) {
     .eg-memory-panel .egm-tabs {

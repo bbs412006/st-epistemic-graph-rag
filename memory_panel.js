@@ -240,7 +240,7 @@ function memoriesTabHtml() {
         <div class="egm-npc-meta">
           <label class="egm-meta-field">
             <span>小名/外号</span>
-            <input class="text_pole" type="text" data-wb="aliases" placeholder="逗号分隔，如：阿明, 明哥">
+            <input class="text_pole" type="text" data-wb="aliases" placeholder="逗号分隔，如：阿明, 明哥（泛称仅作同场消歧）">
           </label>
           <label class="egm-meta-field">
             <span>角色专长</span>
@@ -248,6 +248,12 @@ function memoriesTabHtml() {
           </label>
           <button class="menu_button egm-btn-sm egm-meta-save" type="button" data-action="saveNpcMeta" title="保存角色信息">保存</button>
           <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteNpc" title="删除当前角色及个人记忆，保留其他角色记忆">删除人物</button>
+        </div>
+        <div class="egm-alias-insights" data-wb="aliasInsights" hidden></div>
+        <div class="egm-npc-merge-row" data-wb="mergeRow" hidden>
+          <span class="egm-merge-label">将当前角色无损并入：</span>
+          <select class="text_pole egm-merge-select" data-wb="mergeTarget" aria-label="合并目标角色"></select>
+          <button class="menu_button egm-btn-sm" type="button" data-action="mergeNpc" title="把当前角色的事件、事实与认知边无损并入目标角色，非泛称原名自动收为别名">合并角色</button>
         </div>
 
         <div class="egm-settings-card" data-wb="npcRepair">
@@ -902,6 +908,46 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         if (abilitiesInput && document.activeElement !== abilitiesInput) {
             abilitiesInput.value = abilities.join(', ');
         }
+
+        const insightsNode = panel.querySelector('[data-wb="aliasInsights"]');
+        if (insightsNode) {
+            const aliasMeta = Array.isArray(inspected?.aliasMeta) ? inspected.aliasMeta : [];
+            const contextualMeta = aliasMeta.filter(m => m?.isContextual);
+            const aliasCands = Array.isArray(inspected?.aliasCandidates) ? inspected.aliasCandidates : [];
+            const parts = [];
+            if (contextualMeta.length) {
+                const pills = contextualMeta.map(m => {
+                    const reason = m.isShared
+                        ? `与 ${m.sharedWith.join('、')} 共用，仅同场消歧`
+                        : '通用称谓，仅同场消歧，不跨场景捞人';
+                    return `<span class="egm-ta-pill is-warn" title="${escapeHtml(reason)}">⚠️ ${escapeHtml(m.alias)}（语境称呼）</span>`;
+                }).join('');
+                parts.push(`<div class="egm-alias-insight-row">${pills}</div>`);
+            }
+            if (aliasCands.length) {
+                const candChips = aliasCands.map(c => {
+                    const conflictNote = c.conflicted ? ' · 有重名冲突' : '';
+                    return `<span class="egm-alias-cand-chip"><span>${escapeHtml(c.alias)}（出现 ${c.count} 次${conflictNote}）</span><button type="button" class="egm-pill-btn is-hit" data-action="acceptAliasCandidate" data-alias="${escapeHtml(c.alias)}" ${state.running ? 'disabled' : ''}>✓ 采纳</button><button type="button" class="egm-pill-btn" data-action="rejectAliasCandidate" data-alias="${escapeHtml(c.alias)}" ${state.running ? 'disabled' : ''}>✕ 忽略</button></span>`;
+                }).join('');
+                parts.push(`<div class="egm-alias-insight-row"><span class="egm-alias-cand-label">发现疑似别名（跨 2 楼无冲突自动转正）：</span>${candChips}</div>`);
+            }
+            insightsNode.hidden = parts.length === 0;
+            insightsNode.innerHTML = parts.join('');
+        }
+
+        const mergeRow = panel.querySelector('[data-wb="mergeRow"]');
+        const mergeTarget = panel.querySelector('[data-wb="mergeTarget"]');
+        const mergeBtn = panel.querySelector('[data-action="mergeNpc"]');
+        const otherNpcs = npcs.filter(n => n.id !== selectedNpcId);
+        if (mergeRow && mergeTarget) {
+            mergeRow.hidden = !state.hasChat || otherNpcs.length === 0;
+            if (!mergeRow.hidden) {
+                const prevTarget = mergeTarget.value;
+                mergeTarget.innerHTML = '<option value="">选择目标角色（如揭晓的真名）…</option>' +
+                    otherNpcs.map(n => `<option value="${escapeHtml(n.id)}" ${n.id === prevTarget ? 'selected' : ''}>${escapeHtml(n.name || n.id)}</option>`).join('');
+            }
+        }
+        if (mergeBtn) mergeBtn.disabled = !state.hasChat || Boolean(state.running) || otherNpcs.length === 0;
     }
 
     panel.querySelectorAll('[data-action="setFilter"]').forEach(btn => {
@@ -1473,6 +1519,40 @@ async function handleClick(event) {
         if (action === 'selectNpc') {
             selectedNpcId = button.dataset.npcId || '';
             renderWorkbench(actions?.getState?.());
+            return;
+        }
+        if (action === 'acceptAliasCandidate') {
+            const alias = button.dataset.alias || '';
+            if (!selectedNpcId || !alias || typeof actions?.acceptAliasCandidate !== 'function') return;
+            const ok = await actions.acceptAliasCandidate(selectedNpcId, alias);
+            if (ok) setNotice(`✓ 已将「${alias}」采纳为「${selectedNpcId}」的正式别名`, 'ok');
+            refreshMemoryPanel();
+            return;
+        }
+        if (action === 'rejectAliasCandidate') {
+            const alias = button.dataset.alias || '';
+            if (!selectedNpcId || !alias || typeof actions?.rejectAliasCandidate !== 'function') return;
+            const ok = await actions.rejectAliasCandidate(selectedNpcId, alias);
+            if (ok) setNotice(`已忽略候选别名「${alias}」`, 'muted');
+            refreshMemoryPanel();
+            return;
+        }
+        if (action === 'mergeNpc') {
+            const srcId = selectedNpcId;
+            const targetId = root()?.querySelector('[data-wb="mergeTarget"]')?.value || '';
+            if (!srcId || !targetId) {
+                setNotice('请先在下拉框中选择要并入的目标角色', 'warn');
+                return;
+            }
+            if (srcId === targetId) {
+                setNotice('源角色与目标角色不能相同', 'warn');
+                return;
+            }
+            if (!globalThis.confirm(`将「${srcId}」的所有事件、事实与认知边无损合并至「${targetId}」？（若「${srcId}」不是通用泛称，将自动收编为「${targetId}」的别名）`)) return;
+            const res = await actions.mergeNpcs(srcId, targetId, { keepSourceAsAlias: true });
+            selectedNpcId = res?.mergedInto || targetId;
+            setNotice(`✓ 已将「${srcId}」无损合并至「${selectedNpcId}」${res?.addedAlias ? `（已收编别名「${res.addedAlias}」）` : ''}`, 'ok');
+            refreshMemoryPanel();
             return;
         }
         if (action === 'setFilter') {
@@ -2057,6 +2137,8 @@ function opTypeMeta(opType) {
         fact_revoke: { icon: '🙈', label: '角色忘却', cls: 'is-warn' },
         npc_add: { icon: '➕', label: '新增角色', cls: 'is-ok' },
         npc_delete: { icon: '🚫', label: '删除角色', cls: 'is-warn' },
+        npc_alias: { icon: '🏷️', label: '别名更新', cls: 'is-info' },
+        npc_merge: { icon: '🔗', label: '合并角色', cls: 'is-accent' },
         import: { icon: '📥', label: '导入图谱', cls: 'is-ok' },
         clear: { icon: '💣', label: '清空图谱', cls: 'is-warn' },
         release_ghost: { icon: '👻', label: '释放隐藏楼', cls: 'is-info' }

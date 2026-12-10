@@ -774,6 +774,20 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                     if (m) targetGraph.coveredFloors.set(idx, floorStamp(m));
                 }
             }
+            const promotedAliases = [];
+            if (payload.aliases && typeof payload.aliases === 'object' && !Array.isArray(payload.aliases) && typeof targetGraph.recordAliasCandidate === 'function') {
+                const deltaContext = cleanedParticipants.map(p => targetGraph.resolveNpcId(p)).filter(Boolean);
+                for (const [rawNpc, rawAliasVal] of Object.entries(payload.aliases)) {
+                    const resolvedOwner = targetGraph.resolveNpcId(rawNpc, { contextNpcs: deltaContext });
+                    if (!targetGraph.npcs.has(resolvedOwner)) continue;
+                    const list = Array.isArray(rawAliasVal) ? rawAliasVal : (typeof rawAliasVal === 'string' ? [rawAliasVal] : []);
+                    for (const rawAlias of list) {
+                        if (typeof rawAlias !== 'string' || !rawAlias.trim() || isFilteredCardTitle(rawAlias)) continue;
+                        const res = targetGraph.recordAliasCandidate(resolvedOwner, rawAlias.trim(), messageId);
+                        if (res?.status === 'promoted') promotedAliases.push({ npcId: resolvedOwner, alias: res.alias });
+                    }
+                }
+            }
             updated = true;
             if (options.report && typeof options.report === 'object') {
                 options.report.ingestedFacts = (options.report.ingestedFacts || 0) + normalizedFacts.length;
@@ -782,6 +796,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                 options.report.storyTime = eventStoryTime;
                 options.report.participants = cleanedParticipants.filter(p => typeof p === 'string' && p.trim());
                 options.report.factSamples = normalizedFacts.slice(0, 3).map(f => f?.content).filter(Boolean);
+                if (promotedAliases.length) options.report.promotedAliases = promotedAliases;
             }
             if (refused.length) log('能力或证据不足，跳过授权', refused.map(g => [g.npcId, g.factId]));
             log('建图成功', eventId, '事实=', normalizedFacts.length);
@@ -897,32 +912,66 @@ function resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, maxFloor = Infini
     return [resolvedNpc];
 }
 
-function extractMentionedNpcsFromText(text, targetGraph = graph) {
+function findNameOccurrenceIndex(lowerText, needle) {
+    if (!needle) return -1;
+    if (/^[a-z0-9_-]+$/i.test(needle)) {
+        const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const m = new RegExp(`(?<![a-z0-9_])${escaped}(?![a-z0-9_])`, 'i').exec(lowerText);
+        return m ? m.index : -1;
+    }
+    return lowerText.indexOf(needle);
+}
+
+function extractMentionedNpcsFromText(text, targetGraph = graph, { presentNpcs = [] } = {}) {
     if (typeof text !== 'string' || !text.trim() || !targetGraph?.npcs?.size) return [];
     const lower = text.toLowerCase();
-    const hits = [];
+    const hits = new Map(); // npcId -> bestIdx
+    const recordHit = (id, idx) => {
+        if (idx < 0) return;
+        const prev = hits.get(id);
+        if (prev === undefined || idx < prev) hits.set(id, idx);
+    };
+
+    // 第一轮：无歧义真名、规范 ID 与唯一专属别名（可跨场景点名，例如「去找阿灿」）
     for (const [id, npc] of targetGraph.npcs) {
         if (!id || targetGraph.findExcludedNpc?.(id)) continue;
-        const names = [id, npc?.name, ...(Array.isArray(npc?.aliases) ? npc.aliases : [])]
+        const uniqueAliases = typeof targetGraph.getUniqueAliasesForNpc === 'function'
+            ? targetGraph.getUniqueAliasesForNpc(id)
+            : (Array.isArray(npc?.aliases) ? npc.aliases : []);
+        const names = [id, npc?.name, ...uniqueAliases]
             .filter(n => typeof n === 'string' && n.trim().length >= 2);
-        let bestIdx = Infinity;
         for (const rawName of names) {
-            const needle = rawName.trim().toLowerCase();
-            if (!needle) continue;
-            let idx = -1;
-            if (/^[a-z0-9_-]+$/i.test(needle)) {
-                const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                const m = new RegExp(`(?<![a-z0-9_])${escaped}(?![a-z0-9_])`, 'i').exec(lower);
-                idx = m ? m.index : -1;
-            } else {
-                idx = lower.indexOf(needle);
-            }
-            if (idx >= 0 && idx < bestIdx) bestIdx = idx;
+            recordHit(id, findNameOccurrenceIndex(lower, rawName.trim().toLowerCase()));
         }
-        if (bestIdx < Infinity) hits.push({ id, bestIdx });
     }
-    hits.sort((a, b) => a.bestIdx - b.bestIdx || a.id.localeCompare(b.id));
-    return hits.map(h => h.id);
+
+    // 第二轮：泛称/共享歧义称呼（如「大叔」「老板」「老陈」）——绝不跨场景捞人！
+    // 仅当当前在场名单 presentNpcs 中恰好唯独 1 位角色拥有该称呼时，才消歧为焦点角色。
+    const presentSet = new Set(
+        (Array.isArray(presentNpcs) ? presentNpcs : [])
+            .map(p => targetGraph.resolveNpcId?.(p) || p)
+            .filter(id => id && targetGraph.npcs.has(id) && !targetGraph.findExcludedNpc?.(id))
+    );
+    if (presentSet.size > 0 && typeof targetGraph.getContextualAliasesForNpc === 'function') {
+        const ownersByAlias = new Map(); // lowerAlias -> Set<npcId>
+        for (const pid of presentSet) {
+            for (const ca of targetGraph.getContextualAliasesForNpc(pid)) {
+                const key = ca.trim().toLowerCase();
+                if (!key) continue;
+                if (!ownersByAlias.has(key)) ownersByAlias.set(key, new Set());
+                ownersByAlias.get(key).add(pid);
+            }
+        }
+        for (const [aliasKey, owners] of ownersByAlias) {
+            if (owners.size !== 1) continue; // 同场有 2+ 人共享该称呼时绝不瞎猜
+            const idx = findNameOccurrenceIndex(lower, aliasKey);
+            if (idx >= 0) recordHit([...owners][0], idx);
+        }
+    }
+
+    return [...hits.entries()]
+        .sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0]))
+        .map(([id]) => id);
 }
 
 function getLatestUserMessageText(rawChat, maxFloor = Infinity) {
@@ -943,8 +992,8 @@ function resolveSceneNpcs(rawChat, { maxFloor = Infinity, queryText = '', observ
         ? observedPresent.filter(p => graph.npcs.has(p) && !graph.findExcludedNpc?.(p))
         : resolveLatestObservedPresence(rawChat, maxFloor);
     const latestUserText = getLatestUserMessageText(rawChat, maxFloor);
-    const userMentioned = extractMentionedNpcsFromText(latestUserText, graph);
-    const queryMentioned = userMentioned.length ? userMentioned : extractMentionedNpcsFromText(queryText, graph);
+    const userMentioned = extractMentionedNpcsFromText(latestUserText, graph, { presentNpcs: present });
+    const queryMentioned = userMentioned.length ? userMentioned : extractMentionedNpcsFromText(queryText, graph, { presentNpcs: present });
 
     const ordered = [];
     const addUnique = (id) => {
@@ -1192,7 +1241,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             if (activeNpc && !context.groupId && s.speakerMode === 'follow' && looksLikeCardTitleLabel(activeNpc)) {
                 compactLines.push(`- "${activeNpc}" 是卡名，禁止写入 present/grants。`);
             }
-            if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}`);
+            if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}（若出现稳定专属昵称/代号可在可选字段 aliases:{"真名":["昵称"]} 中记录，勿填大叔/老板/先生等通用称谓）。`);
             if (excludedNames.length) compactLines.push(`- 排除记录名单（勿建档/授权）：${excludedNames.join('、')}`);
             if (taPresence.pendingLedgerEnabled) compactLines.push(`- 未决事项已由三红追踪，本轮可省略 narrative 字段。`);
             const filter = currentStoryFilter(s);
@@ -1210,7 +1259,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
                 extraConstraints.push(`- Note: "${activeNpc}" is a card/edition title, NOT a character name. NEVER output "${activeNpc}" in "present", "userPresent", or "grants[].npcId"; always use each character's actual in-story name.`);
             }
             if (knownNames) {
-                extraConstraints.push(`- Known NPCs already in this graph: ${knownNames}. Reuse these exact names for returning characters instead of inventing aliases or using card titles.`);
+                extraConstraints.push(`- Known NPCs already in this graph: ${knownNames}. Reuse these exact names for returning characters instead of inventing aliases or using card titles. If a distinctive nickname or codename explicitly appears, optionally record it in "aliases":{"CanonicalName":["Nickname"]} (NEVER generic titles like 大叔/老板/先生/uncle/boss).`);
             }
             if (excludedNames.length) extraConstraints.push(`- Author excluded these memory owners: ${JSON.stringify(excludedNames)}. Do not register or grant them memory. Their narrative actions and physical presence may still be recorded.`);
             extraConstraints.push(
@@ -1820,6 +1869,11 @@ async function startBackfill(mode = 'gap') {
                     item.event.backfill.usable = item.facts.length > 0;
                     const refused = await staged.ingestEvent(item);
                     const refusedCount = Array.isArray(refused) ? refused.length : 0;
+                    if (Array.isArray(item.aliasSuggestions) && typeof staged.recordAliasCandidate === 'function') {
+                        for (const sug of item.aliasSuggestions) {
+                            staged.recordAliasCandidate(sug.npcId, sug.alias, item.event.messageId);
+                        }
+                    }
                     // 第三轮#10: 将 ingestEvent 拒绝的授权也计入归档不完整转换，防止兼容模式漏掉被拒知识却移除原归档
                     const storedEvent = staged.events.get(item.event.id);
                     if (storedEvent?.backfill) {
@@ -2775,10 +2829,15 @@ const wandActions = {
             const edge = edges.get(fact.id);
             if (!edge || edge.distortedContent || edge.learnedAtMsg > fact.messageId) unauthorizedSecretCount++;
         }
+        const aliasInfo = typeof graph.inspectNpcAliases === 'function'
+            ? graph.inspectNpcAliases(resolved)
+            : { aliasMeta: [], aliasCandidates: [] };
         return {
             npcId: resolved,
             name: npcObj?.name || resolved,
             aliases: npcObj?.aliases || [],
+            aliasMeta: aliasInfo.aliasMeta,
+            aliasCandidates: aliasInfo.aliasCandidates,
             abilities: npcObj?.abilities || [],
             items,
             unauthorizedSecretCount
@@ -2823,6 +2882,53 @@ const wandActions = {
             await persistCurrentGraph(chatId);
             updateStatus();
             return true;
+        });
+    },
+    async acceptAliasCandidate(npcId, alias) {
+        const chatId = currentChatId();
+        if (!npcId || !alias || !chatId || chatId !== activeGraphChatId || backfillJob) return false;
+        if (typeof graph.acceptAliasCandidate !== 'function') return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.acceptAliasCandidate(npcId, alias);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'npc_alias',
+                    title: `采纳候选别名 · ${npcId}`,
+                    summary: `已将「${alias}」采纳为角色「${npcId}」的正式别名`
+                });
+                updateStatus();
+            }
+            return ok;
+        });
+    },
+    async rejectAliasCandidate(npcId, alias) {
+        const chatId = currentChatId();
+        if (!npcId || !alias || !chatId || chatId !== activeGraphChatId || backfillJob) return false;
+        if (typeof graph.rejectAliasCandidate !== 'function') return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.rejectAliasCandidate(npcId, alias);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                updateStatus();
+            }
+            return ok;
+        });
+    },
+    async mergeNpcs(sourceNpcId, targetNpcId, { keepSourceAsAlias = true } = {}) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) throw Error('请先打开聊天并结束记忆任务');
+        if (typeof graph.mergeNpcs !== 'function') throw Error('当前版本暂不支持合并角色');
+        return enqueueGraphWrite(chatId, async () => {
+            const res = graph.mergeNpcs(sourceNpcId, targetNpcId, { keepSourceAsAlias });
+            await persistCurrentGraph(chatId);
+            recordMemoryOp(chatId, {
+                opType: 'npc_merge',
+                title: `合并角色 · ${res.mergedFrom} → ${res.mergedInto}`,
+                summary: `已合并 ${res.movedEdges} 条认知边、${res.updatedEvents} 个事件${res.addedAlias ? `，并收编别名「${res.addedAlias}」` : ''}`
+            });
+            updateStatus();
+            return res;
         });
     },
     async deleteFact(factId) {

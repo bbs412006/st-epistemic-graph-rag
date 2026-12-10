@@ -33,6 +33,39 @@ const ENGLISH_STOPWORDS = new Set([
 
 const GROUP_TERMS = new Set(['众人', '大家', '全员', '所有人', '在场所有人', '*', 'all']);
 
+export const GENERIC_TITLE_ALIASES = new Set([
+    // 中文常见泛称 / 职业 / 亲属 / 泛指称呼（禁止全局唯一绑定，仅作同场语境消歧）
+    '大叔', '叔叔', '阿姨', '大妈', '大爷', '大娘', '老爷子', '老奶奶', '老大爷',
+    '老板', '老板娘', '掌柜', '店主', '学长', '学姐', '学弟', '学妹',
+    '师兄', '师姐', '师弟', '师妹', '师父', '师傅', '老师', '教授', '校长', '班主任',
+    '医生', '大夫', '护士', '警察', '警官', '队长', '长官', '管家', '仆人', '侍女', '女仆',
+    '服务员', '店员', '伙计', '司机', '保镖', '门卫', '保安', '前辈', '后辈',
+    '同学', '同事', '朋友', '熟人', '邻居', '室友', '陌生人', '路人', '黑衣人', '蒙面人',
+    '男人', '女人', '男子', '女子', '男生', '女生', '姑娘', '小姐', '先生', '女士',
+    '公子', '少爷', '大小姐', '小伙', '小伙子', '小子', '丫头', '孩子', '小孩',
+    '老人', '老头', '老头子', '老太太', '大哥', '大姐', '小哥', '小姐姐', '小哥哥',
+    '小弟', '小妹', '哥哥', '姐姐', '弟弟', '妹妹', '爸爸', '妈妈', '父亲', '母亲',
+    '爷爷', '奶奶', '外公', '外婆', '家长', '领导', '主任', '经理', '总监', '总裁', '秘书', '助理',
+    '主角', '玩家', '用户', '自己', '那家伙', '这家伙', '笨蛋', '傻瓜',
+    // 英文常见泛称
+    'uncle', 'aunt', 'boss', 'owner', 'senior', 'junior', 'teacher', 'professor',
+    'doctor', 'nurse', 'officer', 'captain', 'butler', 'waiter', 'driver', 'guard',
+    'stranger', 'man', 'woman', 'girl', 'boy', 'guy', 'lady', 'sir', 'madam',
+    'mr', 'mrs', 'ms', 'miss', 'bro', 'sis', 'dad', 'mom', 'father', 'mother',
+    'friend', 'neighbor', 'player', 'user'
+]);
+
+const GENERIC_TITLE_PATTERN = /^(?:那位|这位|那个|这个|某位|某个|神秘|陌生|年轻|中年|老年|高大|矮小|黑衣|白衣)(?:大叔|叔叔|阿姨|老板|学长|学姐|师兄|师姐|老师|医生|警官|男人|女人|男子|女子|姑娘|小姐|先生|老人|家伙|人)$/i;
+
+export function isGenericTitleAlias(alias) {
+    if (typeof alias !== 'string') return true;
+    const trimmed = alias.trim();
+    if (!trimmed) return true;
+    const lower = trimmed.toLowerCase();
+    if (GROUP_TERMS.has(lower) || GENERIC_TITLE_ALIASES.has(lower)) return true;
+    return GENERIC_TITLE_PATTERN.test(trimmed);
+}
+
 const EDGE_PRIORITY = {
     ACTOR: 5,
     WITNESS: 4,
@@ -517,24 +550,405 @@ export class LongTermEpistemicGraph {
         return 'f' + (++this.factSeq);
     }
 
-    resolveNpcId(nameOrAlias) {
+    getAliasOwners(nameOrAlias) {
+        if (typeof nameOrAlias !== 'string') return [];
+        const trimmed = nameOrAlias.trim();
+        if (!trimmed) return [];
+        const lower = trimmed.toLowerCase();
+        const owners = [];
+        for (const npc of this.npcs.values()) {
+            if (!npc?.id) continue;
+            if (
+                npc.id === trimmed ||
+                npc.id.toLowerCase() === lower ||
+                npc.name === trimmed ||
+                (typeof npc.name === 'string' && npc.name.trim().toLowerCase() === lower) ||
+                (Array.isArray(npc.aliases) && npc.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lower))
+            ) {
+                owners.push(npc.id);
+            }
+        }
+        return owners;
+    }
+
+    isContextualAlias(alias) {
+        if (isGenericTitleAlias(alias)) return true;
+        return this.getAliasOwners(alias).length >= 2;
+    }
+
+    getUniqueAliasesForNpc(npcId) {
+        const npc = this.npcs.get(npcId);
+        if (!npc || !Array.isArray(npc.aliases)) return [];
+        return npc.aliases.filter(a => typeof a === 'string' && a.trim().length >= 2 && !this.isContextualAlias(a));
+    }
+
+    getContextualAliasesForNpc(npcId) {
+        const npc = this.npcs.get(npcId);
+        if (!npc || !Array.isArray(npc.aliases)) return [];
+        return npc.aliases.filter(a => typeof a === 'string' && a.trim().length >= 2 && this.isContextualAlias(a));
+    }
+
+    inspectNpcAliases(npcId) {
+        const resolved = this.npcs.has(npcId) ? npcId : this.resolveNpcId(npcId);
+        const npc = this.npcs.get(resolved);
+        if (!npc) return { aliasMeta: [], aliasCandidates: [] };
+        const aliases = Array.isArray(npc.aliases) ? npc.aliases : [];
+        const aliasMeta = aliases.map(raw => {
+            const alias = String(raw || '').trim();
+            const isGeneric = isGenericTitleAlias(alias);
+            const owners = this.getAliasOwners(alias).filter(id => id !== resolved);
+            const isShared = owners.length > 0;
+            return {
+                alias,
+                isGeneric,
+                isShared,
+                isContextual: isGeneric || isShared,
+                sharedWith: owners
+            };
+        });
+        const rawCands = npc.aliasCandidates && typeof npc.aliasCandidates === 'object' ? npc.aliasCandidates : {};
+        const aliasCandidates = Object.entries(rawCands)
+            .map(([alias, info]) => {
+                const floors = Array.isArray(info?.floors) ? info.floors : [];
+                const count = Math.max(Number(info?.count) || 0, floors.length);
+                const conflicted = this.hasAliasConflictForCandidate(resolved, alias);
+                return { alias, count, floors: [...floors], lastSeenMsg: Number(info?.lastSeenMsg) || 0, conflicted };
+            })
+            .filter(c => c.alias && c.count > 0)
+            .sort((a, b) => (b.count - a.count) || (b.lastSeenMsg - a.lastSeenMsg));
+        return { aliasMeta, aliasCandidates };
+    }
+
+    hasAliasConflictForCandidate(targetNpcId, rawAlias) {
+        const key = String(rawAlias || '').trim().toLowerCase();
+        if (!key) return true;
+        for (const [id, npc] of this.npcs) {
+            if (id === targetNpcId) continue;
+            if (id.toLowerCase() === key) return true;
+            if (typeof npc?.name === 'string' && npc.name.trim().toLowerCase() === key) return true;
+            if (Array.isArray(npc?.aliases) && npc.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === key)) return true;
+            if (npc?.aliasCandidates && typeof npc.aliasCandidates === 'object') {
+                for (const candKey of Object.keys(npc.aliasCandidates)) {
+                    if (candKey.trim().toLowerCase() === key) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    resolveNpcId(nameOrAlias, options = null) {
         if (typeof nameOrAlias !== 'string') return nameOrAlias;
         const trimmed = nameOrAlias.trim();
         if (!trimmed) return trimmed;
+        // 1. 精确规范 ID 永远优先
         if (this.npcs.has(trimmed)) return trimmed;
-        for (const npc of this.npcs.values()) {
-            if (npc.name === trimmed || (Array.isArray(npc.aliases) && npc.aliases.includes(trimmed))) {
-                return npc.id;
-            }
-        }
+
         const lower = trimmed.toLowerCase();
+        const rawCtx = options && typeof options === 'object' ? options.contextNpcs : null;
+        const ctxSet = rawCtx
+            ? new Set(Array.from(rawCtx).filter(x => typeof x === 'string' && x.trim()).map(x => x.trim()))
+            : null;
+        const narrowByContext = (matches) => {
+            if (!ctxSet || !ctxSet.size) return [];
+            return matches.filter(id => ctxSet.has(id));
+        };
+
+        // 2. 匹配精确展示名（区分大小写 -> 忽略大小写）
+        const exactNameMatches = [];
+        const ciNameMatches = [];
         for (const npc of this.npcs.values()) {
-            if (npc.id.toLowerCase() === lower || npc.name?.toLowerCase() === lower ||
-                (Array.isArray(npc.aliases) && npc.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lower))) {
-                return npc.id;
+            if (npc.id.toLowerCase() === lower) return npc.id;
+            if (npc.name === trimmed) exactNameMatches.push(npc.id);
+            else if (typeof npc.name === 'string' && npc.name.trim().toLowerCase() === lower) ciNameMatches.push(npc.id);
+        }
+        if (exactNameMatches.length === 1) return exactNameMatches[0];
+        if (exactNameMatches.length > 1) {
+            const narrowed = narrowByContext(exactNameMatches);
+            return narrowed.length === 1 ? narrowed[0] : trimmed;
+        }
+        if (ciNameMatches.length === 1) return ciNameMatches[0];
+        if (ciNameMatches.length > 1) {
+            const narrowed = narrowByContext(ciNameMatches);
+            return narrowed.length === 1 ? narrowed[0] : trimmed;
+        }
+
+        // 3. 匹配别名：严格区分「唯一专属别名」与「泛称/多角色共享歧义称呼」
+        const aliasOwners = [];
+        for (const npc of this.npcs.values()) {
+            if (Array.isArray(npc.aliases) && npc.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lower)) {
+                aliasOwners.push(npc.id);
             }
         }
+        if (!aliasOwners.length) return trimmed;
+
+        const generic = isGenericTitleAlias(trimmed);
+        if (aliasOwners.length === 1 && !generic) {
+            return aliasOwners[0];
+        }
+        // 泛称或冲突共享别名：仅当当前上下文在场名单恰好唯一锁定 1 人时消歧，否则绝不「先到先得」串人
+        const narrowed = narrowByContext(aliasOwners);
+        if (narrowed.length === 1) return narrowed[0];
         return trimmed;
+    }
+
+    recordAliasCandidate(npcId, rawAlias, floor = 0, { minFloorsToPromote = 2 } = {}) {
+        const resolved = this.npcs.has(npcId) ? npcId : this.resolveNpcId(npcId);
+        const npc = this.npcs.get(resolved);
+        if (!npc || typeof rawAlias !== 'string') return { status: 'ignored' };
+        const trimmed = rawAlias.trim();
+        if (trimmed.length < 2 || trimmed.length > 40) return { status: 'ignored' };
+        const lower = trimmed.toLowerCase();
+        if (lower === resolved.toLowerCase() || (typeof npc.name === 'string' && lower === npc.name.trim().toLowerCase())) {
+            return { status: 'ignored' };
+        }
+        if (isGenericTitleAlias(trimmed)) {
+            return { status: 'generic_skipped', npcId: resolved, alias: trimmed };
+        }
+        if (Array.isArray(npc.aliases) && npc.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lower)) {
+            return { status: 'already_alias', npcId: resolved, alias: trimmed };
+        }
+        if (Array.isArray(npc.rejectedAliases) && npc.rejectedAliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lower)) {
+            return { status: 'rejected_before', npcId: resolved, alias: trimmed };
+        }
+        if (!npc.aliasCandidates || typeof npc.aliasCandidates !== 'object') {
+            npc.aliasCandidates = {};
+        }
+        const existingKey = Object.keys(npc.aliasCandidates).find(k => k.trim().toLowerCase() === lower) || trimmed;
+        const prev = npc.aliasCandidates[existingKey] || { count: 0, floors: [], lastSeenMsg: 0 };
+        const floors = Array.isArray(prev.floors) ? [...prev.floors] : [];
+        const hasFloor = Number.isInteger(floor) && floor >= 0;
+        if (hasFloor) {
+            if (!floors.includes(floor)) floors.push(floor);
+        }
+        const nextCount = hasFloor ? Math.max(prev.count || 0, floors.length) : (prev.count || 0) + 1;
+        npc.aliasCandidates[existingKey] = {
+            count: nextCount,
+            floors: floors.sort((a, b) => a - b),
+            lastSeenMsg: hasFloor ? Math.max(Number(prev.lastSeenMsg) || 0, floor) : (Number(prev.lastSeenMsg) || 0)
+        };
+
+        const conflicted = this.hasAliasConflictForCandidate(resolved, existingKey);
+        if (conflicted) {
+            return { status: 'conflicted', npcId: resolved, alias: existingKey, count: nextCount };
+        }
+        if (nextCount >= minFloorsToPromote) {
+            npc.aliases = [...new Set([...(npc.aliases || []), existingKey])];
+            delete npc.aliasCandidates[existingKey];
+            if (Object.keys(npc.aliasCandidates).length === 0) delete npc.aliasCandidates;
+            this.graphVersion++;
+            this._episodeCache?.clear?.();
+            return { status: 'promoted', npcId: resolved, alias: existingKey, count: nextCount };
+        }
+        return { status: 'candidate', npcId: resolved, alias: existingKey, count: nextCount };
+    }
+
+    acceptAliasCandidate(npcId, rawAlias) {
+        const resolved = this.npcs.has(npcId) ? npcId : this.resolveNpcId(npcId);
+        const npc = this.npcs.get(resolved);
+        const trimmed = typeof rawAlias === 'string' ? rawAlias.trim() : '';
+        if (!npc || !trimmed) return false;
+        const lower = trimmed.toLowerCase();
+        if (!Array.isArray(npc.aliases)) npc.aliases = [];
+        if (!npc.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lower)) {
+            npc.aliases.push(trimmed);
+        }
+        if (npc.aliasCandidates && typeof npc.aliasCandidates === 'object') {
+            for (const k of Object.keys(npc.aliasCandidates)) {
+                if (k.trim().toLowerCase() === lower) delete npc.aliasCandidates[k];
+            }
+            if (Object.keys(npc.aliasCandidates).length === 0) delete npc.aliasCandidates;
+        }
+        if (Array.isArray(npc.rejectedAliases)) {
+            npc.rejectedAliases = npc.rejectedAliases.filter(a => typeof a === 'string' && a.trim().toLowerCase() !== lower);
+            if (!npc.rejectedAliases.length) delete npc.rejectedAliases;
+        }
+        this.graphVersion++;
+        this._episodeCache?.clear?.();
+        return true;
+    }
+
+    rejectAliasCandidate(npcId, rawAlias) {
+        const resolved = this.npcs.has(npcId) ? npcId : this.resolveNpcId(npcId);
+        const npc = this.npcs.get(resolved);
+        const trimmed = typeof rawAlias === 'string' ? rawAlias.trim() : '';
+        if (!npc || !trimmed) return false;
+        const lower = trimmed.toLowerCase();
+        if (npc.aliasCandidates && typeof npc.aliasCandidates === 'object') {
+            for (const k of Object.keys(npc.aliasCandidates)) {
+                if (k.trim().toLowerCase() === lower) delete npc.aliasCandidates[k];
+            }
+            if (Object.keys(npc.aliasCandidates).length === 0) delete npc.aliasCandidates;
+        }
+        if (!Array.isArray(npc.rejectedAliases)) npc.rejectedAliases = [];
+        if (!npc.rejectedAliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lower)) {
+            npc.rejectedAliases.push(trimmed);
+            if (npc.rejectedAliases.length > 50) npc.rejectedAliases = npc.rejectedAliases.slice(-50);
+        }
+        return true;
+    }
+
+    /**
+     * 无损合并两个角色（典型场景：前期代号「黑衣人」在后期揭晓真名为「沈星」）。
+     * 将 sourceNpc 的事件参与记录、事实实体、认知边、在场快照、召回历史全部并入 targetNpc。
+     */
+    mergeNpcs(sourceNpcId, targetNpcId, { keepSourceAsAlias = true } = {}) {
+        const srcId = this.npcs.has(sourceNpcId) ? sourceNpcId : this.resolveNpcId(sourceNpcId);
+        const dstId = this.npcs.has(targetNpcId) ? targetNpcId : this.resolveNpcId(targetNpcId);
+        if (!srcId || !dstId || srcId === dstId) throw Error('请选择两个不同的已登记角色进行合并');
+        const srcNpc = this.npcs.get(srcId);
+        const dstNpc = this.npcs.get(dstId);
+        if (!srcNpc || !dstNpc) throw Error('源角色或目标角色不存在于当前图谱中');
+
+        // 1. 合并能力、别名与候选别名
+        const mergedAbilities = [...new Set([...(dstNpc.abilities || []), ...(srcNpc.abilities || [])])];
+        if (mergedAbilities.length) dstNpc.abilities = mergedAbilities;
+
+        const dstNamesLower = new Set([dstId.toLowerCase(), String(dstNpc.name || dstId).trim().toLowerCase()]);
+        const nextAliases = [...(dstNpc.aliases || [])];
+        const addAliasIfValid = (a) => {
+            if (typeof a !== 'string') return;
+            const t = a.trim();
+            if (!t || dstNamesLower.has(t.toLowerCase())) return;
+            if (!nextAliases.some(x => x.trim().toLowerCase() === t.toLowerCase())) nextAliases.push(t);
+        };
+        for (const a of (srcNpc.aliases || [])) addAliasIfValid(a);
+        let addedAlias = '';
+        if (keepSourceAsAlias) {
+            const candidateName = String(srcNpc.name || srcId).trim();
+            if (candidateName && !isGenericTitleAlias(candidateName) && !dstNamesLower.has(candidateName.toLowerCase())) {
+                addAliasIfValid(candidateName);
+                addedAlias = candidateName;
+            }
+            if (srcId !== candidateName && !isGenericTitleAlias(srcId) && !dstNamesLower.has(srcId.toLowerCase())) {
+                addAliasIfValid(srcId);
+            }
+        }
+        dstNpc.aliases = nextAliases;
+
+        if (srcNpc.aliasCandidates && typeof srcNpc.aliasCandidates === 'object') {
+            if (!dstNpc.aliasCandidates) dstNpc.aliasCandidates = {};
+            for (const [alias, info] of Object.entries(srcNpc.aliasCandidates)) {
+                if (dstNamesLower.has(alias.trim().toLowerCase())) continue;
+                if (nextAliases.some(x => x.trim().toLowerCase() === alias.trim().toLowerCase())) continue;
+                const prev = dstNpc.aliasCandidates[alias];
+                const floors = [...new Set([...(prev?.floors || []), ...(info?.floors || [])])].sort((a, b) => a - b);
+                dstNpc.aliasCandidates[alias] = {
+                    count: Math.max(floors.length, (prev?.count || 0) + (info?.count || 0)),
+                    floors,
+                    lastSeenMsg: Math.max(Number(prev?.lastSeenMsg) || 0, Number(info?.lastSeenMsg) || 0)
+                };
+            }
+            if (Object.keys(dstNpc.aliasCandidates).length === 0) delete dstNpc.aliasCandidates;
+        }
+
+        // 2. 合并认知边（若两人对同一事实皆有认知边，优先保留高优先级且无失真的边）
+        if (!this.knowledgeEdges.has(dstId)) this.knowledgeEdges.set(dstId, new Map());
+        const dstEdges = this.knowledgeEdges.get(dstId);
+        const srcEdges = this.knowledgeEdges.get(srcId) || new Map();
+        let movedEdges = 0;
+        for (const [fid, sEdge] of srcEdges) {
+            const dEdge = dstEdges.get(fid);
+            if (!dEdge) {
+                dstEdges.set(fid, { ...sEdge, sourceNpc: sEdge.sourceNpc === srcId ? dstId : sEdge.sourceNpc });
+                movedEdges++;
+            } else {
+                const sp = (EDGE_PRIORITY[sEdge.sourceType] || 0) + (sEdge.distortedContent ? -0.5 : 0.5);
+                const dp = (EDGE_PRIORITY[dEdge.sourceType] || 0) + (dEdge.distortedContent ? -0.5 : 0.5);
+                if (sp > dp || (sp === dp && (sEdge.learnedAtMsg ?? Infinity) < (dEdge.learnedAtMsg ?? Infinity))) {
+                    dstEdges.set(fid, { ...sEdge, sourceNpc: sEdge.sourceNpc === srcId ? dstId : sEdge.sourceNpc });
+                    movedEdges++;
+                }
+            }
+        }
+        this.knowledgeEdges.delete(srcId);
+        for (const edges of this.knowledgeEdges.values()) {
+            for (const edge of edges.values()) {
+                if (edge.sourceNpc === srcId) edge.sourceNpc = dstId;
+                if (edge.conflictRumor?.sourceNpc === srcId) edge.conflictRumor = { ...edge.conflictRumor, sourceNpc: dstId };
+            }
+        }
+
+        // 3. 更新事件参与名单、事实实体、在场记录、召回历史与换页快照
+        const replaceList = (arr) => Array.isArray(arr)
+            ? [...new Set(arr.map(x => (x === srcId ? dstId : x)))]
+            : arr;
+        let updatedEvents = 0;
+        for (const ev of this.events.values()) {
+            let touched = false;
+            if (Array.isArray(ev.participants) && ev.participants.includes(srcId)) {
+                ev.participants = replaceList(ev.participants);
+                touched = true;
+            }
+            if (Array.isArray(ev.userMsgPresent) && ev.userMsgPresent.includes(srcId)) {
+                ev.userMsgPresent = replaceList(ev.userMsgPresent);
+                touched = true;
+            }
+            if (Array.isArray(ev.trackedNpcs) && ev.trackedNpcs.includes(srcId)) {
+                ev.trackedNpcs = replaceList(ev.trackedNpcs);
+                touched = true;
+            }
+            if (ev.npcRepair?.npcId === srcId) {
+                ev.npcRepair.npcId = dstId;
+                touched = true;
+            }
+            if (touched) updatedEvents++;
+        }
+
+        for (const fact of this.facts.values()) {
+            if (Array.isArray(fact.entities) && fact.entities.includes(srcId)) {
+                fact.entities = replaceList(fact.entities);
+            }
+        }
+
+        let updatedPresenceFloors = 0;
+        for (const pres of this.messagePresence.values()) {
+            if (pres?.has(srcId)) {
+                pres.delete(srcId);
+                pres.add(dstId);
+                updatedPresenceFloors++;
+            }
+        }
+
+        for (const npcMap of this.recallLog.values()) {
+            if (!npcMap?.has(srcId)) continue;
+            const srcSet = npcMap.get(srcId);
+            if (!npcMap.has(dstId)) npcMap.set(dstId, new Set());
+            const dstSet = npcMap.get(dstId);
+            for (const fid of srcSet) dstSet.add(fid);
+            npcMap.delete(srcId);
+        }
+
+        for (const branches of this.swipeBranches.values()) {
+            for (const snap of branches.values()) {
+                if (Array.isArray(snap.events)) {
+                    for (const [, ev] of snap.events) {
+                        if (Array.isArray(ev?.participants)) ev.participants = replaceList(ev.participants);
+                    }
+                }
+                if (Array.isArray(snap.edges)) {
+                    snap.edges = snap.edges.map(([nid, fid, e]) => [
+                        nid === srcId ? dstId : nid,
+                        fid,
+                        e?.sourceNpc === srcId ? { ...e, sourceNpc: dstId } : e
+                    ]);
+                }
+                if (snap.presence?.has?.(srcId)) {
+                    snap.presence.delete(srcId);
+                    snap.presence.add(dstId);
+                }
+            }
+        }
+
+        this.npcs.delete(srcId);
+        this.rebuildDerivedIndexes();
+        return {
+            mergedFrom: srcId,
+            mergedInto: dstId,
+            movedEdges,
+            updatedEvents,
+            updatedPresenceFloors,
+            addedAlias
+        };
     }
 
     resolveFactRef(ref) {
@@ -562,7 +976,10 @@ export class LongTermEpistemicGraph {
                     if (resolved) result.add(resolved);
                 }
             } else {
-                result.add(this.resolveNpcId(trimmed));
+                const ctxOpts = (Array.isArray(sceneFallback) || sceneFallback instanceof Set)
+                    ? { contextNpcs: fallbackList }
+                    : null;
+                result.add(this.resolveNpcId(trimmed, ctxOpts));
             }
         }
         return [...result];
@@ -828,8 +1245,15 @@ export class LongTermEpistemicGraph {
             }
         }
 
-        const expandedParticipants = Array.isArray(event.participants)
-            ? this.expandParticipants(event.participants)
+        const rawParticipants = Array.isArray(event.participants) ? event.participants : null;
+        // 先解析无歧义的本楼在场角色作为语境，再用语境消歧本楼里的泛称/共享别名（如「大叔」）
+        const knownContextNpcs = rawParticipants
+            ? rawParticipants
+                .map(p => (typeof p === 'string' ? this.resolveNpcId(p) : ''))
+                .filter(id => id && this.npcs.has(id))
+            : [];
+        const expandedParticipants = rawParticipants
+            ? this.expandParticipants(rawParticipants, knownContextNpcs.length ? knownContextNpcs : null)
             : event.participants;
 
         const coveredPairFloors = Array.isArray(event.coveredPairFloors)
@@ -846,7 +1270,7 @@ export class LongTermEpistemicGraph {
         };
 
         const explicitTracking = Array.isArray(event.trackedNpcs);
-        const tracked = explicitTracking ? new Set(event.trackedNpcs.filter(n=>typeof n==='string'&&n.trim()&&!GROUP_TERMS.has(n.trim().toLowerCase())).map(n=>this.resolveNpcId(n))) : null;
+        const tracked = explicitTracking ? new Set(event.trackedNpcs.filter(n=>typeof n==='string'&&n.trim()&&!GROUP_TERMS.has(n.trim().toLowerCase())).map(n=>this.resolveNpcId(n, { contextNpcs: expandedParticipants }))) : null;
         if (tracked) {
             eventRecord.trackedNpcs = [...tracked];
             for (const id of tracked) this.ensureNpc(id);
@@ -923,7 +1347,7 @@ export class LongTermEpistemicGraph {
         this._episodeCache?.clear?.();
         this.recomputeCurrentStoryTime();
         // An explicit tracked roster separates scene extras from memory owners.
-        const grants = epistemicGrants.filter(g => g && !this.findExcludedNpc(g.npcId) && (!explicitTracking || this.npcs.has(this.resolveNpcId(g.npcId))));
+        const grants = epistemicGrants.filter(g => g && !this.findExcludedNpc(g.npcId) && (!explicitTracking || this.npcs.has(this.resolveNpcId(g.npcId, { contextNpcs: expandedParticipants }))));
         return this.applyGrants(grants.map(g => ({ learnedAtMsg: eventRecord.messageId, ...g })));
     }
 
@@ -1029,19 +1453,26 @@ export class LongTermEpistemicGraph {
         basisFactIds = [],
         conflictRumor = null
     }) {
-        const resolvedNpc = this.resolveNpcId(npcId);
-        const resolvedSourceNpc = sourceNpc ? this.resolveNpcId(sourceNpc) : null;
         const fact = this.resolveFactRef(factId);
         const resolvedFactId = fact?.id;
         learnedAtMsg ??= fact?.messageId;
+        const ev = fact ? this.events.get(fact.eventId) : null;
+        const presenceAtLearn = Number.isFinite(learnedAtMsg) ? this.messagePresence.get(learnedAtMsg) : null;
+        const grantContextNpcs = [
+            ...(Array.isArray(ev?.participants) ? ev.participants : []),
+            ...(presenceAtLearn ? [...presenceAtLearn] : [])
+        ];
+        const resolvedNpc = this.resolveNpcId(npcId, { contextNpcs: grantContextNpcs });
+        const resolvedSourceNpc = sourceNpc ? this.resolveNpcId(sourceNpc, { contextNpcs: grantContextNpcs }) : null;
 
         if (!fact || !resolvedNpc || !Number.isFinite(learnedAtMsg) || fact.messageId > learnedAtMsg) return false;
+        // 泛称或多人冲突别名在当前语境下无法唯一消歧时，拒绝建出「大叔」这类幽灵角色或错授他人
+        if (!this.npcs.has(resolvedNpc) && this.isContextualAlias(resolvedNpc)) return false;
         if (!this.ensureNpc(resolvedNpc)) return false;
 
         const required = fact.requiresAbilities || [];
         const needsCue = Boolean(fact.subtle) || required.length > 0;
         const needsPresenceOrSource = needsCue || Boolean(fact.isSecret);
-        const ev = this.events.get(fact.eventId);
         const isBackfill = Boolean(ev?.backfill);
         const resolvedBasisIds = Array.isArray(basisFactIds)
             ? basisFactIds.map(id => this.resolveFactRef(id)?.id ?? id)
@@ -2032,6 +2463,20 @@ export class LongTermEpistemicGraph {
             this.coveredFloors.delete(pIdx);
         }
         this.recallLog.delete(floorIndex);
+        for (const npc of this.npcs.values()) {
+            if (!npc?.aliasCandidates || typeof npc.aliasCandidates !== 'object') continue;
+            for (const [alias, info] of Object.entries(npc.aliasCandidates)) {
+                if (!Array.isArray(info?.floors)) continue;
+                const nextFloors = info.floors.filter(fl => fl !== floorIndex);
+                if (nextFloors.length === 0) delete npc.aliasCandidates[alias];
+                else {
+                    info.floors = nextFloors;
+                    info.count = nextFloors.length;
+                    info.lastSeenMsg = nextFloors[nextFloors.length - 1];
+                }
+            }
+            if (Object.keys(npc.aliasCandidates).length === 0) delete npc.aliasCandidates;
+        }
         if (removedFactIds.size > 0 || removedPairs.size > 0) {
             this.pruneRecallLog({ factIds: removedFactIds, removedPairs });
         }
@@ -2233,6 +2678,23 @@ export class LongTermEpistemicGraph {
         this.messagePresence = shiftMapKeys(this.messagePresence);
         this.coveredFloors = shiftMapKeys(this.coveredFloors);
         this.recallLog = shiftMapKeys(this.recallLog);
+        for (const npc of this.npcs.values()) {
+            if (!npc?.aliasCandidates || typeof npc.aliasCandidates !== 'object') continue;
+            for (const [alias, info] of Object.entries(npc.aliasCandidates)) {
+                if (!Array.isArray(info?.floors)) continue;
+                const nextFloors = info.floors
+                    .filter(fl => fl !== deletedIndex)
+                    .map(fl => (fl > deletedIndex ? fl - 1 : fl));
+                if (!nextFloors.length) {
+                    delete npc.aliasCandidates[alias];
+                } else {
+                    info.floors = nextFloors;
+                    info.count = nextFloors.length;
+                    info.lastSeenMsg = nextFloors[nextFloors.length - 1];
+                }
+            }
+            if (Object.keys(npc.aliasCandidates).length === 0) delete npc.aliasCandidates;
+        }
         if (removedFactIds.size > 0) this.pruneRecallLog({ factIds: removedFactIds });
         // 第三轮#2: 删楼后不仅平移 swipeBranches 键，还必须同步重算快照内部的 event/fact/edge/coveredPairs 楼层坐标
         const shiftIdx = (idx) => (typeof idx === 'number' && idx > deletedIndex ? idx - 1 : idx);

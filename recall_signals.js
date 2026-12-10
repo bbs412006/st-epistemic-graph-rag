@@ -70,8 +70,9 @@ function buildSelfNameSet(graph, resolvedNpc) {
             selfNames.add(npcObj.name.trim().toLowerCase());
         }
         if (Array.isArray(npcObj.aliases)) {
+            const isCtx = typeof graph?.isContextualAlias === 'function' ? (a) => graph.isContextualAlias(a) : () => false;
             for (const a of npcObj.aliases) {
-                if (typeof a === 'string' && a.trim()) selfNames.add(a.trim().toLowerCase());
+                if (typeof a === 'string' && a.trim() && !isCtx(a)) selfNames.add(a.trim().toLowerCase());
             }
         }
     }
@@ -114,55 +115,6 @@ export function buildRecallQuerySignals({
     const rarity = (term) => Math.log((1 + visible.size) / (byTerm.get(term)?.length || 1));
     const maxMsgId = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
 
-    // 0) 聚焦交互角色实体加权：对查询文本中明确点名或当前对话聚焦的「非自指已登记角色」，
-    // 提高其在当前角色可见子图内的词项权重（含别名映射规范名），压低无关角色早期记忆的相对分数。
-    // 严格校验 byTerm.get(term)?.length > 0，绝不引入当前角色未知的实体信息。
-    const queryLower = String(queryText || '').toLowerCase();
-    const explicitFocusSet = new Set(
-        (Array.isArray(queryContext?.focusNpcs) ? queryContext.focusNpcs : [])
-            .map(n => graph?.resolveNpcId?.(n) || (typeof n === 'string' ? n.trim() : ''))
-            .filter(Boolean)
-    );
-    if (graph?.npcs?.size && (queryLower || explicitFocusSet.size)) {
-        for (const [npcId, npcObj] of graph.npcs) {
-            const idLow = String(npcId || '').trim().toLowerCase();
-            if (!idLow || selfNames.has(idLow)) continue;
-            const nameLow = typeof npcObj?.name === 'string' ? npcObj.name.trim().toLowerCase() : '';
-            if (nameLow && selfNames.has(nameLow)) continue;
-            const aliasLows = Array.isArray(npcObj?.aliases)
-                ? npcObj.aliases.map(a => String(a || '').trim().toLowerCase()).filter(a => a.length >= 2 && !selfNames.has(a))
-                : [];
-            const allForms = [...new Set([idLow, nameLow, ...aliasLows].filter(t => t && t.length >= 2 && !selfNames.has(t)))];
-            const mentionedInQuery = allForms.some(t => baseQueryTerms.has(t) || queryLower.includes(t));
-            const isExplicitFocus = explicitFocusSet.has(npcId);
-            if (!mentionedInQuery && !isExplicitFocus) continue;
-            for (const form of allForms) {
-                if (!(byTerm.get(form)?.length > 0)) continue;
-                if (weightedTerms.has(form)) {
-                    weightedTerms.set(form, Math.max(weightedTerms.get(form), mentionedInQuery ? 1.45 : 1.2));
-                } else if (mentionedInQuery) {
-                    // 查询里叫了别名（如「阿灿」），把角色在可见子图里的规范名（「阳灿」）也补充为同义聚焦词
-                    weightedTerms.set(form, 1.2);
-                }
-            }
-        }
-    }
-
-    // 评估原文直接查询本身在可见子图中的锚点强度：
-    // 若原文已命中高稀有度专有锚点（如特定证物/暗号/地名组合），绝不让无关的扩展词反客为主压过直接命中！
-    let maxDirectRarity = 0;
-    let directRaritySum = 0;
-    for (const t of baseQueryTerms) {
-        if (selfNames.has(t) || GENERIC_EXPANSION_STOPWORDS.has(t)) continue;
-        const df = byTerm.get(t)?.length || 0;
-        if (df === 0) continue;
-        const r = rarity(t);
-        if (r > maxDirectRarity) maxDirectRarity = r;
-        if (r >= 2.2) directRaritySum += r;
-    }
-    const hasStrongDirectAnchor = maxDirectRarity >= 5.2 || directRaritySum >= 9.0;
-    const strongExpansion = isAnaphora && !hasStrongDirectAnchor;
-
     // 1) 同场在场角色：仅当当前角色本人在当前场景中时才可见，绝不跨场景窥探他人行踪
     const presentOtherIds = new Set();
     const presentOtherTerms = new Set();
@@ -185,6 +137,82 @@ export function buildRecallQuerySignals({
             }
         }
     }
+
+    // 0) 聚焦交互角色实体加权：
+    // - 唯一真名/唯一专属别名可全局匹配并加权（含别名 -> 规范名映射）；
+    // - 泛称/冲突共享别名（如「大叔」「老板」）仅在当前同场人员 presentOtherIds 中唯一锁定 1 人时消歧，绝不给不在场角色加权！
+    const queryLower = String(queryText || '').toLowerCase();
+    const explicitFocusSet = new Set(
+        (Array.isArray(queryContext?.focusNpcs) ? queryContext.focusNpcs : [])
+            .map(n => graph?.resolveNpcId?.(n) || (typeof n === 'string' ? n.trim() : ''))
+            .filter(Boolean)
+    );
+    if (graph?.npcs?.size && (queryLower || explicitFocusSet.size)) {
+        const contextualOwnersInRoom = new Map(); // lowerAlias -> Set<npcId>
+        if (presentOtherIds.size > 0 && typeof graph.getContextualAliasesForNpc === 'function') {
+            for (const pid of presentOtherIds) {
+                for (const ca of graph.getContextualAliasesForNpc(pid)) {
+                    const key = ca.trim().toLowerCase();
+                    if (!key) continue;
+                    if (!contextualOwnersInRoom.has(key)) contextualOwnersInRoom.set(key, new Set());
+                    contextualOwnersInRoom.get(key).add(pid);
+                }
+            }
+        }
+
+        for (const [npcId, npcObj] of graph.npcs) {
+            const idLow = String(npcId || '').trim().toLowerCase();
+            if (!idLow || selfNames.has(idLow)) continue;
+            const nameLow = typeof npcObj?.name === 'string' ? npcObj.name.trim().toLowerCase() : '';
+            if (nameLow && selfNames.has(nameLow)) continue;
+            const rawUniqueAliases = typeof graph.getUniqueAliasesForNpc === 'function'
+                ? graph.getUniqueAliasesForNpc(npcId)
+                : (Array.isArray(npcObj?.aliases) ? npcObj.aliases : []);
+            const uniqueAliasLows = rawUniqueAliases
+                .map(a => String(a || '').trim().toLowerCase())
+                .filter(a => a.length >= 2 && !selfNames.has(a));
+            const uniqueForms = [...new Set([idLow, nameLow, ...uniqueAliasLows].filter(t => t && t.length >= 2 && !selfNames.has(t)))];
+            const mentionedUniquely = uniqueForms.some(t => baseQueryTerms.has(t) || queryLower.includes(t));
+
+            let mentionedContextually = false;
+            if (!mentionedUniquely && presentOtherIds.has(npcId) && typeof graph.getContextualAliasesForNpc === 'function') {
+                for (const ca of graph.getContextualAliasesForNpc(npcId)) {
+                    const key = ca.trim().toLowerCase();
+                    if (key && contextualOwnersInRoom.get(key)?.size === 1 && (baseQueryTerms.has(key) || queryLower.includes(key))) {
+                        mentionedContextually = true;
+                        break;
+                    }
+                }
+            }
+
+            const isExplicitFocus = explicitFocusSet.has(npcId);
+            if (!mentionedUniquely && !mentionedContextually && !isExplicitFocus) continue;
+            const boostWeight = mentionedUniquely ? 1.45 : (mentionedContextually ? 1.3 : 1.2);
+            for (const form of uniqueForms) {
+                if (!(byTerm.get(form)?.length > 0)) continue;
+                if (weightedTerms.has(form)) {
+                    weightedTerms.set(form, Math.max(weightedTerms.get(form), boostWeight));
+                } else if (mentionedUniquely || mentionedContextually) {
+                    weightedTerms.set(form, 1.2);
+                }
+            }
+        }
+    }
+
+    // 评估原文直接查询本身在可见子图中的锚点强度：
+    // 若原文已命中高稀有度专有锚点（如特定证物/暗号/地名组合），绝不让无关的扩展词反客为主压过直接命中！
+    let maxDirectRarity = 0;
+    let directRaritySum = 0;
+    for (const t of baseQueryTerms) {
+        if (selfNames.has(t) || GENERIC_EXPANSION_STOPWORDS.has(t)) continue;
+        const df = byTerm.get(t)?.length || 0;
+        if (df === 0) continue;
+        const r = rarity(t);
+        if (r > maxDirectRarity) maxDirectRarity = r;
+        if (r >= 2.2) directRaritySum += r;
+    }
+    const hasStrongDirectAnchor = maxDirectRarity >= 5.2 || directRaritySum >= 9.0;
+    const strongExpansion = isAnaphora && !hasStrongDirectAnchor;
 
     // 收集候选扩展词：term -> { score, weight }
     const expansionPool = new Map();
