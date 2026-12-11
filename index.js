@@ -337,8 +337,12 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
         if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
         try {
             const msgs = buildLoreProfileMessages(npc.name || resolved, npc.aliases || [], encounterText, match.combinedText);
+            const loreSys = buildBackfillSystemPrompt(msgs[0].content, {
+                mode: s.summaryApi?.mode || 'tavern',
+                customSystemPrefix: s.summaryApi?.customSystemPrefix || ''
+            });
             const raw = await generateSummary(s.summaryApi, {
-                systemPrompt: msgs[0].content,
+                systemPrompt: loreSys,
                 prompt: msgs[1].content,
                 responseLength: 512,
                 timeoutMs: 60000
@@ -472,8 +476,12 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp) {
         });
 
         try {
+            const silentSys = buildBackfillSystemPrompt(msgs[0].content, {
+                mode: s.summaryApi?.mode || 'tavern',
+                customSystemPrefix: s.summaryApi?.customSystemPrefix || ''
+            });
             const raw = await generateSummary(s.summaryApi, {
-                systemPrompt: msgs[0].content,
+                systemPrompt: silentSys,
                 prompt: msgs[1].content,
                 responseLength: 1400,
                 signal: controller?.signal,
@@ -1474,7 +1482,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
     if (!messageText || typeof messageText !== 'string') return false;
     let updated = false;
 
-    const cleanedText = messageText.replace(/<(thinking|think|thought|ta_plan)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+    const cleanedText = messageText.replace(/<(thinking|think|thought|ta_plan|tw_plan)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
     const deltaRegex = /<ta_graph_delta\b[^>]*>([\s\S]*?)<\/ta_graph_delta\s*>/gi;
     let lastDeltaMatch = null;
     let match;
@@ -1862,7 +1870,10 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const recallOpts = s.recallV2 && typeof s.recallV2 === 'object' ? s.recallV2 : null;
     const taPresence = detectTransAmPresence(context, globalThis);
     // 仅当补丁版三红预设处于活跃状态且替代认知规则模块启用时才精简页脚；旧聊天残留标记不得触发精简
-    const compactRules = Boolean(taPresence.patched && (taPresence.haroRuleEnabled || taPresence.epistemicGateEnabled));
+    const compactRules = Boolean(
+        taPresence.patched &&
+        (taPresence.haroRuleEnabled || taPresence.epistemicGateEnabled || taPresence.characterContinuityEnabled)
+    );
     const injectedFactsByNpc = new Map();
     const recallStartMs = nowMs();
     const currentSceneLocation = inferLatestSceneLocation(rawChat, retrievalMsgId);
@@ -2010,7 +2021,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             );
             if (taPresence.detected) {
                 extraConstraints.push(
-                    `- TRANS-AM TAIL ⑦+: Place the single closed <ta_graph_delta>...</ta_graph_delta> block at tail ⑦ AFTER </ta_record>/</ta_choices>/<UpdateVariable>/<!-- <tableEdit> --> and BEFORE <ta_resolve>. Inner monologue (<ta_npc_inner>/<ta_inner>) may ONLY be granted to its own thinker.`
+                    `- TRANS-AM SLOT 8: Place the single closed <ta_graph_delta>...</ta_graph_delta> block at Slot 8 AFTER </ta_record>/</ta_choices>/<UpdateVariable>/<!-- <tableEdit> --> and BEFORE <ta_resolve>. Inner monologue (<ta_npc_inner>/<ta_inner>) may ONLY be granted to its own thinker.`
                 );
             }
             injectedBuildText = `${buildGraphRulesText(s)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}`;
@@ -2279,8 +2290,8 @@ async function filterOutgoingArchive(data) {
         for (let i = 0; i < data.messages.length; i++) {
             const msg = data.messages[i];
             if (!msg || msg.role !== 'assistant' || typeof msg.content !== 'string') continue;
-            if (i === lastUserIdx) continue;
-            const hasTaBlock = /<(?:ta|tw)_(?:record|npc_inner|inner)\b/i.test(msg.content);
+            if (i === lastUserIdx || i === activeContinueAssistantIdx) continue;
+            const hasTaBlock = /<(?:ta|tw)_(?:record|npc_inner|inner|plan)\b/i.test(msg.content);
             if (!hasTaBlock) continue;
 
             const extractRecordBody = (txt) => {
@@ -3282,8 +3293,13 @@ function syncHaroBridgeState() {
     const ctx = getContext() || {};
     const s = getSettings();
     const taPresenceForBridge = detectTransAmPresence(ctx, globalThis);
+    const hasSubApiForBuild = (s.summaryApi?.mode || 'tavern') !== 'tavern';
+    const realtimeBuildMode = ['hybrid', 'background', 'inline'].includes(s.realtimeBuildMode) ? s.realtimeBuildMode : 'hybrid';
+    const inlineBuildEnabled = (s.enabled !== false) && !(realtimeBuildMode === 'background' && hasSubApiForBuild);
     const status = {
         enabled: s.enabled !== false,
+        realtimeBuildMode,
+        inlineBuildEnabled,
         busy: Boolean(backfillJob),
         chatId: currentChatId(),
         activeNpc: resolveActiveNpc(),
@@ -3760,8 +3776,12 @@ const wandActions = {
             if (canUseLlm) {
                 try {
                     const msgs = buildChapterConsolidationMessages(resolved, cand);
+                    const chapSys = buildBackfillSystemPrompt(msgs[0].content, {
+                        mode: apiCfg.mode || 'tavern',
+                        customSystemPrefix: apiCfg.customSystemPrefix || ''
+                    });
                     const raw = await generateSummary(apiCfg, {
-                        systemPrompt: msgs[0].content,
+                        systemPrompt: chapSys,
                         prompt: msgs[1].content,
                         responseLength: 512,
                         timeoutMs: 60000
@@ -4483,6 +4503,7 @@ const wandActions = {
                 }
             }
         });
+        syncHaroBridgeState();
         refreshMemoryPanel();
     },
     async unlockProviderKey(kind, passphrase) {
@@ -4525,6 +4546,7 @@ const wandActions = {
                 return ()=>eventSource.removeListener(event_types.SETTINGS_UPDATED,handler);
             }});
         });
+        syncHaroBridgeState();
         return wandActions.getState();
     },
     testApi(kind, draft) {

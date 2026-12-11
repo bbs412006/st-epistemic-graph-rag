@@ -948,8 +948,8 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         assert.ok(patchedKernel.includes('P12-fg-flag') && patchedKernel.includes('P12-fg-track') && patchedKernel.includes('P12-fg-continue') && patchedKernel.includes('P12-fg-normal'), 'P12: 含格式护栏的内核必须应用全部 4 处近场锚点补丁');
     }
 
-    // 若本机已生成真实 v1.4.x 联调预设，则逐一附加真机核对（兼容 v1.4.0.0 与 v1.4.1.2）
-    for (const filename of ['TRANS-AM-v1.4.0.0-haro.json', 'TRANS-AM-v1.4.1.2-haro.json']) {
+    // 若本机已生成真实 v1.4.x / v1.5.x 联调预设，则逐一附加真机核对（兼容 v1.4.0.0、v1.4.1.2 与 v1.5.0.1）
+    for (const filename of ['TRANS-AM-v1.4.0.0-haro.json', 'TRANS-AM-v1.4.1.2-haro.json', 'TRANS-AM-v1.5.0.1-haro.json']) {
         const patchedFile = new URL(`../dist/${filename}`, import.meta.url);
         if (!fs.existsSync(patchedFile)) continue;
         const patched = JSON.parse(fs.readFileSync(patchedFile, 'utf8'));
@@ -1088,6 +1088,13 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         }
 
         assert.ok(realHaro.content.includes('玩家未说出口的心声'), `${filename}: 静态规则必须声明玩家未说出口心声 0% 可见`);
+        assert.ok(
+            realHaro.content.includes('profilePatches') &&
+            realHaro.content.includes('relations') &&
+            realHaro.content.includes('commitments') &&
+            realHaro.content.includes('aliases'),
+            `${filename}: 静态规则必须包含哈罗 v1.0.0 动态档案、单向主观关系、约定与别名字段`
+        );
 
         // R2-#1: 实际执行真实补丁控制台中的 bigSummaryAllEligible 过滤表达式与 ensureUnchanged 校验
         const consoleCode = patched.extensions.tavern_helper.scripts.find(s => s.content.includes('bigSummaryAllEligible')).content;
@@ -2870,7 +2877,193 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         const mx = mountedActions.inspectMatrix(40);
         const mxJade = mx.facts.find(f => f.factId === 'f_jade_e2e');
         assert.equal(mxJade?.sourceDeleted, true, '知情矩阵应保留失效条目并标注 sourceDeleted=true 供审计');
+
+        // 11f) 哈罗 v1.0.0 端到端桥接状态：纯后台静默（background + 独立副 API）时 inlineBuildEnabled=false，切回 hybrid 恢复为 true
+        const prevSummaryApi = settings['st-epistemic-graph-rag'].summaryApi;
+        await mountedActions.saveConfig({ enabled: true, realtimeBuildMode: 'hybrid' });
+        assert.equal(sandbox.__haroMemory__?.inlineBuildEnabled, true, 'hybrid 模式下 inlineBuildEnabled 必须为 true');
+        settings['st-epistemic-graph-rag'].summaryApi = {
+            mode: 'openai-compatible',
+            baseUrl: 'https://api.example.com/v1',
+            model: 'gpt-4o-mini'
+        };
+        await mountedActions.saveConfig({ realtimeBuildMode: 'background' });
+        assert.equal(sandbox.__haroMemory__?.realtimeBuildMode, 'background', '__haroMemory__ 必须发布当前 realtimeBuildMode');
+        assert.equal(sandbox.__haroMemory__?.inlineBuildEnabled, false, 'background + 独立副 API 下 inlineBuildEnabled 必须为 false');
+        await mountedActions.saveConfig({ realtimeBuildMode: 'hybrid' });
+        assert.equal(sandbox.__haroMemory__?.inlineBuildEnabled, true, '切回 hybrid 后 inlineBuildEnabled 必须恢复为 true');
+        settings['st-epistemic-graph-rag'].summaryApi = prevSummaryApi;
+    }
+
+    // ---------------------------------------------------------
+    // 11. TRANS-AM v1.5.0.1 × Haro v1.0.0 专项回归（P13 缝合迁移助手 + 思维链 + 双轨静默建图联动）
+    // ---------------------------------------------------------
+    {
+        const v15File = new URL('../dist/TRANS-AM-v1.5.0.1-haro.json', import.meta.url);
+        if (fs.existsSync(v15File)) {
+            const patched15 = JSON.parse(fs.readFileSync(v15File, 'utf8'));
+            assert.equal(patched15.extensions?.transam_console?.presetVersion, '1.5.0.1');
+            assert.equal(patched15.extensions?.transam_console?.haroBridgeVersion, 1);
+
+            const console15 = patched15.extensions.tavern_helper.scripts.find(s => s.content.includes('ensurePresetUserPrefsMigrated')).content;
+            const kernel15 = patched15.extensions.tavern_helper.scripts.find(s => s.content.includes('isTransAmGraphRagMemoryRequest')).content;
+
+            // 11a) P13 缝合与设置迁移助手补丁完整性校验
+            for (const marker of [
+                'P13a-norm-conflict',
+                'P13b-snapshot-skip-haro',
+                'P13c-snapshot-trailers',
+                'P13d-migrate-skip-haro',
+                'P13e-auto-conflict-skip',
+                'P13f-auto-migrate-finalize',
+                'P13g-modal-apply-trailers',
+                'P13h-manual-conflict-skip',
+                'P13i-reset-haro-sync',
+                'P13j-import-haro-sync'
+            ]) {
+                assert.ok(console15.includes(marker), `v1.5.0.1-haro 控制台必须包含 ${marker} 迁移兼容补丁`);
+            }
+
+            // 11b) 实测 normalizePromptForConflictCheck：联调注入行不触发假冲突，用户真实手改仍能检出
+            const normStart = console15.indexOf('function normalizePromptForConflictCheck(');
+            const normEnd = console15.indexOf('const TA_STITCH_SECRET_KEY_RX', normStart);
+            assert.ok(normStart > 0 && normEnd > normStart);
+            const normFn = new Function(`${console15.slice(normStart, normEnd)}; return normalizePromptForConflictCheck;`)();
+            const unpatchedContract = '<ta_rule_output_contract>\nBASE RULE\n</ta_rule_output_contract>';
+            const patchedContract = '<ta_rule_output_contract>\nBASE RULE\nHARO SLOT 8: When ta-haro-memory is ON, append <ta_graph_delta>.\n</ta_rule_output_contract>';
+            const legacyContract = '<ta_rule_output_contract>\nBASE RULE\nHARO TAIL ⑦+: legacy line\n</ta_rule_output_contract>';
+            const userEditedContract = '<ta_rule_output_contract>\nBASE RULE + USER CUSTOM EDIT\n</ta_rule_output_contract>';
+            assert.equal(normFn('ta-output-contract', unpatchedContract), normFn('ta-output-contract', patchedContract), 'P13a: 原版与联调版的 HARO SLOT 8 差异不得判定为用户手改冲突');
+            assert.equal(normFn('ta-output-contract', unpatchedContract), normFn('ta-output-contract', legacyContract), 'P13a: 旧版 HARO TAIL ⑦+ 与新版也不得误判冲突');
+            assert.notEqual(normFn('ta-output-contract', userEditedContract), normFn('ta-output-contract', patchedContract), 'P13a: 用户真实手改必须依然能够检出');
+
+            // 11c) 实测 ensureHaroPromptTrailers：继承未打补丁旧版的用户修改后，自动补齐 4 处哈罗联调尾部规则行并清理旧 HARO TAIL ⑦+
+            const trStart = console15.indexOf('function ensureHaroPromptTrailers(');
+            const trEnd = console15.indexOf('function syncTaBridgeState(', trStart);
+            assert.ok(trStart > 0 && trEnd > trStart);
+            const ensureTrailers = new Function(`${console15.slice(trStart, trEnd)}; return ensureHaroPromptTrailers;`)();
+            const migratedMock = {
+                prompts: [
+                    { identifier: 'ta-output-contract', content: '<ta_rule_output_contract>\nUSER CUSTOM\nHARO TAIL ⑦+: old\n</ta_rule_output_contract>' },
+                    { identifier: 'ta-4h-deep-execution', content: '<ta_rule_4h_execution>\nUSER 4H\n</ta_rule_4h_execution>' },
+                    { identifier: 'ta-output-integrity', content: '<ta_rule_output_integrity>\nUSER CONT\n</ta_rule_output_integrity>' },
+                    { identifier: 'ta-character-continuity', content: '<ta_rule_character_continuity>\nUSER CHAR\n</ta_rule_character_continuity>' }
+                ],
+                extensions: {
+                    transam_console: {
+                        customPromptsByTier: {
+                            '4H': { 'ta-output-contract': '<ta_rule_output_contract>\nUSER CUSTOM\n</ta_rule_output_contract>' }
+                        }
+                    }
+                }
+            };
+            ensureTrailers(migratedMock);
+            assert.ok(migratedMock.prompts[0].content.includes('HARO SLOT 8:') && !migratedMock.prompts[0].content.includes('HARO TAIL ⑦+'), 'P13c: 迁移保留用户修改时必须升级 HARO SLOT 8');
+            assert.ok(migratedMock.prompts[1].content.includes('HARO DELTA MARGIN:'), 'P13c: 必须保留 HARO DELTA MARGIN');
+            assert.ok(migratedMock.prompts[2].content.includes('HARO CONTINUE:'), 'P13c: 必须保留 HARO CONTINUE');
+            assert.ok(migratedMock.prompts[3].content.includes('[HARO CHARACTER KNOWLEDGE]'), 'P13c: 必须保留 [HARO CHARACTER KNOWLEDGE]');
+            assert.ok(migratedMock.extensions.transam_console.customPromptsByTier['4H']['ta-output-contract'].includes('HARO SLOT 8:'), 'P13c: customPromptsByTier 缓存也必须同步补齐');
+
+            // 11d) v1.5.0.1 新增思维链 <ta_rule_cot_brief> 与 Haro Slot 8 在近场格式锚点中共存
+            const s1 = kernel15.indexOf('const TA_FORMAT_MARKER =');
+            const s2 = kernel15.indexOf('function extractFormatGuardItemText(');
+            const s3 = kernel15.indexOf('function resolveEffectiveMvuMode(');
+            const s4 = kernel15.indexOf('function inspectUnclosedAndMissingBlocksForContinue(');
+            const s5 = kernel15.indexOf('const CLICHE_RADAR_STORAGE_KEY =');
+            const fgChunk15 = [kernel15.slice(s1, kernel15.indexOf('\n', s1)), kernel15.slice(s2, s3), kernel15.slice(s4, s5)].join('\n');
+            const fgApi15 = new Function('getMsgText', `${fgChunk15}; return { detectActiveFormatFlagsFromMessages, buildNearFieldFormatAnchor };`)(
+                m => (typeof m?.content === 'string' ? m.content : '')
+            );
+            const cotFlags = fgApi15.detectActiveFormatFlagsFromMessages([
+                { role: 'system', content: '<ta_rule_cot_brief></ta_rule_cot_brief><ta_rule_haro_memory>Slot 8</ta_rule_haro_memory>' },
+                { role: 'user', content: '推进剧情' }
+            ]);
+            assert.equal(cotFlags.plan, true, 'v1.5.0.1: 格式护栏必须识别新增的 <ta_rule_cot_brief>');
+            assert.equal(cotFlags.haroMemory, true, 'v1.5.0.1: 格式护栏必须同时识别 <ta_rule_haro_memory>');
+            const cotAnchor = fgApi15.buildNearFieldFormatAnchor(cotFlags, 'external', true, false, '');
+            assert.ok(cotAnchor.includes('<ta_plan>') && cotAnchor.includes('Haro Slot 8'), 'v1.5.0.1: 思维链模式近场锚点必须同时包含 Slot 1 <ta_plan> 与 Haro Slot 8');
+
+            // 11e) 实测补丁控制台 onHaroStatusEvent 对 inlineBuildEnabled=false（纯后台静默建图）的自动关停联动
+            const evtStart = console15.indexOf('const onHaroStatusEvent = () => {');
+            const evtEnd = console15.indexOf('const onTaHistoryFoldChange =', evtStart);
+            assert.ok(evtStart > 0 && evtEnd > evtStart);
+            let ruleState = true;
+            const ruleCalls = [];
+            const mockHostForDual = {
+                __haroMemory__: { v: 1, enabled: true, inlineBuildEnabled: false },
+                localStorage: { getItem: () => null }
+            };
+            const runOnHaroStatus = new Function(
+                'host', 'haroAutoKey', 'readTaBridgeSnapshot', 'setHaroPresetRuleEnabled', 'refreshHaroBridgeCard',
+                `${console15.slice(evtStart, evtEnd)}; return onHaroStatusEvent;`
+            )(
+                mockHostForDual,
+                'ta-haro-rule-user-override:v1',
+                () => ({ modules: { haroMemory: ruleState } }),
+                (next, fromUser) => { ruleState = next; ruleCalls.push([next, fromUser]); },
+                () => {}
+            );
+            runOnHaroStatus();
+            assert.equal(ruleState, false, 'v1.0双轨建图: inlineBuildEnabled=false 时补丁控制台必须自动关闭 ta-haro-memory');
+            mockHostForDual.__haroMemory__.inlineBuildEnabled = true;
+            runOnHaroStatus();
+            assert.equal(ruleState, true, 'v1.0双轨建图: 切回 inlineBuildEnabled=true 时补丁控制台必须自动恢复开启 ta-haro-memory');
+            assert.deepEqual(ruleCalls, [[false, false], [true, false]]);
+        }
+
+        // 11g) v1.5.0.1 思维链 <ta_plan>[THINK] 出站隐私脱敏（三红 minDepth=2 保留最近1楼 <ta_plan>，对不在场/受限角色必须剥离防泄密）
+        {
+            const rawWithCot = '<ta_plan>[THINK] 沈星暗中藏了密信密码 7749，陆离此时不在场完全不知道。</ta_plan>\n<ta_zh>灯塔里一片安静。</ta_zh><ta_record>【历史摘要】\n沈星藏起密信。</ta_record>';
+            const forAbsent = transamBridge.sanitizeTransAmBlocksForNpc(rawWithCot, {
+                npcId: '陆离',
+                npcNames: ['陆离'],
+                visibleLines: [],
+                isAbsent: true,
+                isRestricted: false,
+                floor: 3
+            });
+            assert.ok(!forAbsent.includes('ta_plan') && !forAbsent.includes('7749'), 'v1.5.0.1: 不在场楼层的 <ta_plan>[THINK] 必须被彻底剥离防止全知推演泄密');
+            assert.ok(forAbsent.includes('陆离 不在场'), 'v1.5.0.1: <ta_record> 仍应改写为不在场视角');
+
+            const forRestricted = transamBridge.sanitizeTransAmBlocksForNpc(rawWithCot, {
+                npcId: '陆离',
+                npcNames: ['陆离'],
+                visibleLines: ['灯塔里很安静。'],
+                isAbsent: false,
+                isRestricted: true,
+                floor: 3
+            });
+            assert.ok(!forRestricted.includes('ta_plan') && !forRestricted.includes('7749'), 'v1.5.0.1: 涉密受限楼层的 <ta_plan>[THINK] 必须被彻底剥离防止泄密');
+
+            const forVisible = transamBridge.sanitizeTransAmBlocksForNpc(rawWithCot, {
+                npcId: '沈星',
+                npcNames: ['沈星'],
+                visibleLines: ['沈星藏起密信。'],
+                isAbsent: false,
+                isRestricted: false,
+                floor: 3
+            });
+            assert.ok(forVisible.includes('ta_plan'), 'v1.5.0.1: 非受限在场楼层不应破坏正常上下文结构');
+        }
+
+        // 11h) v1.0.0 三个副 API 任务必须通过 buildBackfillSystemPrompt 携带 [TRANS-AM GRAPH RAG MEMORY REQUEST] 与 customSystemPrefix
+        {
+            const idxSrc = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+            const loreSlice = idxSrc.slice(idxSrc.indexOf('const msgs = buildLoreProfileMessages('), idxSrc.indexOf('extracted = parseLoreProfileResponse('));
+            assert.ok(loreSlice.includes('buildBackfillSystemPrompt('), 'v1.0.0: 世界书遇人建档必须经 buildBackfillSystemPrompt 注入三红内核路由标记');
+            const silentSlice = idxSrc.slice(idxSrc.indexOf('const msgs = buildSilentTurnExtractionMessages('), idxSrc.indexOf('const parsed = parseSilentTurnDeltaResponse('));
+            assert.ok(silentSlice.includes('buildBackfillSystemPrompt('), 'v1.0.0: 后台静默建图必须经 buildBackfillSystemPrompt 注入三红内核路由标记');
+            const chapSlice = idxSrc.slice(idxSrc.indexOf('const msgs = buildChapterConsolidationMessages('), idxSrc.indexOf('chapter = parseChapterConsolidationResponse('));
+            assert.ok(chapSlice.includes('buildBackfillSystemPrompt('), 'v1.0.0: 阶段结晶必须经 buildBackfillSystemPrompt 注入三红内核路由标记');
+
+            // 验证 detectTransAmPresence 透传 characterContinuityEnabled 与 cotBriefEnabled
+            const pres = transamBridge.detectTransAmPresence(null, {
+                __taBridge__: { v: 1, presetVersion: '1.5.0.1', modules: { haroMemory: false, characterContinuity: true, cotBrief: true } }
+            });
+            assert.equal(pres.characterContinuityEnabled, true, 'detectTransAmPresence 必须上报 characterContinuityEnabled');
+            assert.equal(pres.cotBriefEnabled, true, 'detectTransAmPresence 必须上报 cotBriefEnabled');
+        }
     }
 }
 
-console.log('[PASS] verify_transam_joint_bridge: all K1-K8, D1-D7, H1-H9, F8/F10, Round-1/Round-2 42-item fixes, v1.4.1.2 deep integration, Round-3 12-item fixes, and sourceDeleted prompt-exclusion passed');
+console.log('[PASS] verify_transam_joint_bridge: all K1-K8, D1-D7, H1-H9, F8/F10, Round-1/Round-2 42-item fixes, v1.4.1.2/v1.5.0.1 deep integration, Haro v1.0.0 dual-track & schema sync, Round-3 12-item fixes, and sourceDeleted prompt-exclusion passed');

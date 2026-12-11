@@ -2861,7 +2861,7 @@ function bindPanel() {
     switchTab(activeTab, { skipRender: true });
 }
 
-function renderTransamPillsHtml(ta) {
+function renderTransamPillsHtml(ta, settings = null) {
     if (!ta) return '<span class="egm-ta-pill">未打开聊天</span>';
     const pills = [];
     pills.push(`<span class="egm-ta-pill ${ta.detected ? 'is-ok' : ''}">核心：${ta.detected ? (ta.patched ? '已联调 v1' : '已检测') : '未检测'}</span>`);
@@ -2879,7 +2879,12 @@ function renderTransamPillsHtml(ta) {
         if (rep.stale > 0) extra.push(`过期 ${rep.stale}`);
         pills.push(`<span class="egm-ta-pill ${clean ? 'is-ok' : 'is-warn'}">归档交接：${rep.converted || 0}/${rep.units}${extra.length ? ` · ${extra.join(' · ')}` : ''}</span>`);
     }
-    if (ta.modules?.haroMemory) pills.push(`<span class="egm-ta-pill is-ok">规则拆分：已启用</span>`);
+    if (ta.modules?.haroMemory) {
+        pills.push(`<span class="egm-ta-pill is-ok">规则拆分：已启用</span>`);
+    } else if (ta.patched && settings?.realtimeBuildMode === 'background' && (settings?.summaryApi?.mode || 'tavern') !== 'tavern') {
+        pills.push(`<span class="egm-ta-pill is-info">建图：纯后台副API静默</span>`);
+    }
+    if (ta.modules?.cotBrief) pills.push(`<span class="egm-ta-pill is-info">预写：思维链</span>`);
     if (ta.mvuMode === 'external') pills.push(`<span class="egm-ta-pill is-info">MVU：外部二次更新</span>`);
     else if (ta.mvuMode === 'managed') pills.push(`<span class="egm-ta-pill is-info">MVU：内置托管</span>`);
     if (ta.busy) pills.push(`<span class="egm-ta-pill is-warn">三红大总结运行中</span>`);
@@ -2950,7 +2955,7 @@ function renderOverviewTab(panel, state) {
         `;
     }
     const taPillsNode = panel.querySelector('[data-state="overviewTaPills"]');
-    if (taPillsNode) taPillsNode.innerHTML = renderTransamPillsHtml(ta);
+    if (taPillsNode) taPillsNode.innerHTML = renderTransamPillsHtml(ta, state.settings);
     const ovProgWrap = panel.querySelector('[data-state="overviewTaProgressWrap"]');
     if (ovProgWrap) {
         const rep = ta?.report;
@@ -3791,7 +3796,7 @@ export function refreshMemoryPanel() {
     syncField('transamWindowOwner', s.transamWindowOwner || 'auto');
     syncField('transamArchivePolicy', s.transamArchivePolicy || 'compatible');
     const taPills = panel.querySelector('[data-state="transamPills"]');
-    if (taPills) taPills.innerHTML = renderTransamPillsHtml(ta);
+    if (taPills) taPills.innerHTML = renderTransamPillsHtml(ta, s);
     const taTierBadge = panel.querySelector('[data-state="transamTierBadge"]');
     if (taTierBadge) {
         taTierBadge.hidden = !ta?.activeTier;

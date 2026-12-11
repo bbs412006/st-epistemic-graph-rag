@@ -26,11 +26,15 @@ Slot 8: <ta_graph_delta> trailing graph block after all story/side/update blocks
 【哈罗记忆库联调建图规则（固定静态部分，仅在 ta-haro-memory 启用时生效）】
 1. 位置与次数（Slot 8）：在正文及所有已启用的三红侧栏/尾部块（</ta_record>、</ta_choices>、</UpdateVariable>、<!-- <tableEdit> --> 等）之后、</ta_resolve> 之前，输出且仅输出一次闭合的 <ta_graph_delta>{...}</ta_graph_delta>（绝不放在代码块围栏内，不复述规则）。
 2. JSON 结构：
-{"present":["本场实际在场人物"],"trackedNpcs":["本轮出现或被提及的重要具名/常驻人物，不含无名路人"],"userPresent":["直接听到玩家上条发言的人物，可选"],"storyTime":"照抄本轮<ta_time>","location":"地点","facts":[{"id":"<按本轮约束前缀>","content":"一句客观具体的已发生事实","entities":["实体"],"keywords":["检索词"],"isSecret":false,"anchor":"3-6字正文锚点(私密/细节可选)","subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"人物名","factId":"<id>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","sourceNpc":null,"confidence":1,"distortedContent":null,"noticedCue":null,"basisFactIds":[]}]}
+{"present":["本场实际在场人物"],"trackedNpcs":["本轮出现或被提及的重要具名/常驻人物，不含无名路人"],"userPresent":["直接听到玩家上条发言的人物，可选"],"storyTime":"照抄本轮<ta_time>","location":"地点","aliases":{"真名":["本轮明确出现的专属昵称/代号，禁填大叔/老板/学长等通用称谓，可选"]},"facts":[{"id":"<按本轮约束前缀>","storyTime":"闪回/跳时可选独立时间","content":"一句客观具体的已发生事实","entities":["实体"],"keywords":["检索词"],"isSecret":false,"anchor":"3-6字正文锚点(私密/细节可选)","subtle":false,"requiresAbilities":[],"supersedesFactId":null,"state":{"entity":"实体","field":"condition|owner|relationship|location|other","value":"持久状态新值(仅关键物品易手/负伤被俘/阵营变更等填写，日常走动勿填)，可选"}}],"grants":[{"npcId":"人物名","factId":"<id>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","sourceNpc":null,"confidence":1,"distortedContent":null,"noticedCue":null,"basisFactIds":[]}]}
 3. 证据边界：facts 仅记录本轮正文中「实际发生」的客观事件。选项菜单、计划、假设、内心独白、传闻内容、单纯提及某人某地，以及玩家发言中未说出口的心理活动/动机/计划/回忆/感受均不算「已发生」。
-4. 严格知情授权：只给本轮亲历、目击或经明确转述获知的具名人物授出 grants；不在场者不授权；<ta_npc_inner>/<ta_inner> 内心戏仅授权给思考者本人；玩家未说出口的心声/动机/计划/回忆对所有 NPC 0% 可见，严禁写入 facts 或授给任何在场人物；部分告知务必在 distortedContent 写清实际听到的版本。
+4. 严格知情授权：只给本轮亲历、目击或经明确转述获知的具名人物授出 grants；不在场者不授权；<ta_npc_inner>/<ta_inner> 内心戏仅授权给思考者本人；玩家未说出口的心声/动机/计划/回忆对所有 NPC 0% 可见，严禁写入 facts 或授给任何在场人物；部分告知务必在 distortedContent 写清实际听到的版本；隐蔽细节（subtle:true）须填 noticedCue，推论（INFERRED）须在 basisFactIds 列出已知线索短ID。
 5. 状态演进与无事处理：物品转移、关系破裂、誓言违背等覆盖旧状态时必须填写 supersedesFactId（支持短ID如 f1）；本轮无新事实时输出空数组 {"present":[],"facts":[],"grants":[]}。
-6. 离线转述（可选）：可另附 <graph_op>{"type":"TELL","from":"告知者","to":"听者","factId":"f1","text":"实际转述内容","isFalseRumor":false}</graph_op>。
+6. v1.0 动态档案·主观关系·约定（可选顶层数组，仅本轮正文明确确立或变更时按需附加）：
+- profilePatches:[{"npc":"人物名","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}]（禁编造能力）
+- relations:[{"from":"人物A","to":"目标","stance":"立场","trust":"信任度","note":"单向主观印象"}]
+- commitments:[{"action":"add|fulfill|cancel","id":"","content":"约定/伏笔内容","knowers":["明确知情的具名人物(必填，不清则省略整条)"],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[]}]
+7. 离线转述（可选）：可另附 <graph_op>{"type":"TELL","from":"告知者","to":"听者","factId":"f1","text":"实际转述内容","isFalseRumor":false}</graph_op>。
 </ta_rule_haro_memory>`;
 
 function appendBeforeClosingTag(text, closingTag, marker, addition, label) {
@@ -497,6 +501,99 @@ export function patchTransAmPreset(rawPreset) {
         );
         c = rMini.text; consoleChanged ||= rMini.changed;
 
+        // P13: 适配 v1.5.0.0+ / v1.5.0.1+ 缝合与设置迁移助手（防假冲突弹窗、防覆盖托管开关、保留联调尾部规则行、首启零竞态）
+        if (c.includes('ensurePresetUserPrefsMigrated') && c.includes('normalizePromptForConflictCheck')) {
+            const r13a = replaceOnce(
+                c,
+                `  return norm.trim();\n}\n\nconst TA_STITCH_SECRET_KEY_RX`,
+                `  /* ${PATCH_TAG} P13a-norm-conflict */\n  norm = norm.replace(/^[ \\t]*(?:HARO SLOT 8:|HARO TAIL ⑦\\+|HARO DELTA MARGIN:|HARO CONTINUE:|HARO KNOWLEDGE AUTHORITY:)[^\\r\\n]*\\r?\\n?/gm, '');\n  return norm.trim();\n}\n\nconst TA_STITCH_SECRET_KEY_RX`,
+                `${PATCH_TAG} P13a-norm-conflict`,
+                'P13a:console-stitch-norm'
+            );
+            c = r13a.text; consoleChanged ||= r13a.changed;
+
+            const r13b = replaceOnce(
+                c,
+                `    if (orderList) {\n      for (const item of orderList) {\n        const id = item?.identifier;\n        if (!id) continue;\n        if (id === 'ta-use-guide') { item.enabled = false; continue; }\n        if (map[id] !== undefined) item.enabled = Boolean(map[id]);\n      }\n    }\n    for (const p of (Array.isArray(targetPreset.prompts) ? targetPreset.prompts : [])) {\n      const id = taPid(p);\n      if (!id) continue;\n      if (id === 'ta-use-guide') { p.enabled = false; continue; }\n      if (map[id] !== undefined) p.enabled = Boolean(map[id]);\n    }`,
+                `    /* ${PATCH_TAG} P13b-snapshot-skip-haro */\n    if (orderList) {\n      for (const item of orderList) {\n        const id = item?.identifier;\n        if (!id) continue;\n        if (id === 'ta-use-guide') { item.enabled = false; continue; }\n        if (id === '${HARO_ENTRY_ID}') continue;\n        if (map[id] !== undefined) item.enabled = Boolean(map[id]);\n      }\n    }\n    for (const p of (Array.isArray(targetPreset.prompts) ? targetPreset.prompts : [])) {\n      const id = taPid(p);\n      if (!id) continue;\n      if (id === 'ta-use-guide') { p.enabled = false; continue; }\n      if (id === '${HARO_ENTRY_ID}') continue;\n      if (map[id] !== undefined) p.enabled = Boolean(map[id]);\n    }`,
+                `${PATCH_TAG} P13b-snapshot-skip-haro`,
+                'P13b:console-snapshot-skip-haro'
+            );
+            c = r13b.text; consoleChanged ||= r13b.changed;
+
+            const r13c = replaceOnce(
+                c,
+                `  // 16. Ensure brief is never hidden on DOM\n  try {\n    doc?.documentElement?.removeAttribute?.('data-ta-hide-brief');\n    if (typeof root !== 'undefined' && root) root.removeAttribute?.('data-ta-hide-brief');\n  } catch {}\n\n  return targetPreset;\n}`,
+                `  // 16. Ensure brief is never hidden on DOM\n  try {\n    doc?.documentElement?.removeAttribute?.('data-ta-hide-brief');\n    if (typeof root !== 'undefined' && root) root.removeAttribute?.('data-ta-hide-brief');\n  } catch {}\n  /* ${PATCH_TAG} P13c-snapshot-trailers */\n  try { ensureHaroPromptTrailers(targetPreset); } catch {}\n\n  return targetPreset;\n}`,
+                `${PATCH_TAG} P13c-snapshot-trailers`,
+                'P13c:console-snapshot-trailers'
+            );
+            c = r13c.text; consoleChanged ||= r13c.changed;
+
+            const r13d = replaceOnce(
+                c,
+                `    if (newOrder) {\n      for (const item of newOrder) {\n        if (item.identifier === 'ta-use-guide') continue;\n        const o = oldOrder.find(x => x.identifier === item.identifier);\n        if (o && o.enabled !== undefined) {\n          item.enabled = o.enabled;\n          const tp = targetPreset.prompts.find(p => taPid(p) === item.identifier);\n          if (tp) tp.enabled = o.enabled;\n        }\n      }\n    } else {\n      for (const tp of targetPreset.prompts) {\n        const tid = taPid(tp);\n        if (tid === 'ta-use-guide') continue;\n        const o = oldOrder.find(x => x.identifier === tid);\n        if (o && o.enabled !== undefined) tp.enabled = o.enabled;\n      }\n    }`,
+                `    /* ${PATCH_TAG} P13d-migrate-skip-haro */\n    if (newOrder) {\n      for (const item of newOrder) {\n        if (item.identifier === 'ta-use-guide' || item.identifier === '${HARO_ENTRY_ID}') continue;\n        const o = oldOrder.find(x => x.identifier === item.identifier);\n        if (o && o.enabled !== undefined) {\n          item.enabled = o.enabled;\n          const tp = targetPreset.prompts.find(p => taPid(p) === item.identifier);\n          if (tp) tp.enabled = o.enabled;\n        }\n      }\n    } else {\n      for (const tp of targetPreset.prompts) {\n        const tid = taPid(tp);\n        if (tid === 'ta-use-guide' || tid === '${HARO_ENTRY_ID}') continue;\n        const o = oldOrder.find(x => x.identifier === tid);\n        if (o && o.enabled !== undefined) tp.enabled = o.enabled;\n      }\n    }`,
+                `${PATCH_TAG} P13d-migrate-skip-haro`,
+                'P13d:console-migrate-skip-haro'
+            );
+            c = r13d.text; consoleChanged ||= r13d.changed;
+
+            const r13e = replaceOnce(
+                c,
+                `    // Layer 3\n    const conflicts = [];\n    if (oldPreset) {\n      for (const tp of targetPreset.prompts) {\n        const tid = taPid(tp);\n        if (tid === 'ta-use-guide' || !tid.startsWith('ta-')) continue;`,
+                `    // Layer 3\n    const conflicts = [];\n    if (oldPreset) {\n      for (const tp of targetPreset.prompts) {\n        const tid = taPid(tp);\n        /* ${PATCH_TAG} P13e-auto-conflict-skip */\n        if (tid === 'ta-use-guide' || tid === '${HARO_ENTRY_ID}' || !tid.startsWith('ta-')) continue;`,
+                `${PATCH_TAG} P13e-auto-conflict-skip`,
+                'P13e:console-auto-conflict-skip'
+            );
+            c = r13e.text; consoleChanged ||= r13e.changed;
+
+            const r13f = replaceOnce(
+                c,
+                `    ext.userPrefsMigratedFrom = bestOld?.name || 'Local Snapshot';\n    ext.userPrefsInitialized = conflicts.length === 0;\n    \n    await quickApi.update(() => targetPreset);\n    \n    if (conflicts.length > 0) {\n      showStitchMigrateModal(conflicts, stitchedPrompts, stitchedRegex, true);\n    } else if (opts.auto) {\n      host.toastr?.success?.('TRANS-AM 预设个人配置已成功自动继承！', '升级迁移完成');\n    }\n    \n  } finally {\n    isMigratingUserPrefs = false;\n  }`,
+                `    ext.userPrefsMigratedFrom = bestOld?.name || 'Local Snapshot';\n    ext.userPrefsInitialized = conflicts.length === 0;\n    /* ${PATCH_TAG} P13f-auto-migrate-finalize */\n    try { ensureHaroPromptTrailers(targetPreset); } catch {}\n    \n    await quickApi.update(() => targetPreset);\n    \n    if (conflicts.length > 0) {\n      showStitchMigrateModal(conflicts, stitchedPrompts, stitchedRegex, true);\n    } else if (opts.auto) {\n      host.toastr?.success?.('TRANS-AM 预设个人配置已成功自动继承！', '升级迁移完成');\n    }\n    \n  } finally {\n    isMigratingUserPrefs = false;\n    try { syncTaBridgeState(); onHaroStatusEvent(); } catch {}\n  }`,
+                `${PATCH_TAG} P13f-auto-migrate-finalize`,
+                'P13f:console-auto-migrate-finalize'
+            );
+            c = r13f.text; consoleChanged ||= r13f.changed;
+
+            const r13g = replaceOnce(
+                c,
+                `          ext.userPrefsInitialized = true;\n          if (opts?.sourceName) ext.userPrefsMigratedFrom = opts.sourceName;\n          return targetPreset;\n        });`,
+                `          /* ${PATCH_TAG} P13g-modal-apply-trailers */\n          try { ensureHaroPromptTrailers(targetPreset); } catch {}\n          ext.userPrefsInitialized = true;\n          if (opts?.sourceName) ext.userPrefsMigratedFrom = opts.sourceName;\n          return targetPreset;\n        });\n        try { syncTaBridgeState(); onHaroStatusEvent(); } catch {}`,
+                `${PATCH_TAG} P13g-modal-apply-trailers`,
+                'P13g:console-modal-apply-trailers'
+            );
+            c = r13g.text; consoleChanged ||= r13g.changed;
+
+            const r13h = replaceOnce(
+                c,
+                `    const conflicts = [];\n    for (const tp of targetPreset.prompts) {\n      const tid = taPid(tp);\n      if (tid === 'ta-use-guide' || !tid.startsWith('ta-')) continue;\n      const op = bestOld.preset.prompts.find(p => taPid(p) === tid);`,
+                `    const conflicts = [];\n    for (const tp of targetPreset.prompts) {\n      const tid = taPid(tp);\n      /* ${PATCH_TAG} P13h-manual-conflict-skip */\n      if (tid === 'ta-use-guide' || tid === '${HARO_ENTRY_ID}' || !tid.startsWith('ta-')) continue;\n      const op = bestOld.preset.prompts.find(p => taPid(p) === tid);`,
+                `${PATCH_TAG} P13h-manual-conflict-skip`,
+                'P13h:console-manual-conflict-skip'
+            );
+            c = r13h.text; consoleChanged ||= r13h.changed;
+
+            const r13i = replaceOnce(
+                c,
+                `      host.toastr?.success?.('已恢复出厂默认！');`,
+                `      /* ${PATCH_TAG} P13i-reset-haro-sync */\n      try { syncTaBridgeState(); onHaroStatusEvent(); } catch {}\n      host.toastr?.success?.('已恢复出厂默认！');`,
+                `${PATCH_TAG} P13i-reset-haro-sync`,
+                'P13i:console-reset-haro-sync'
+            );
+            c = r13i.text; consoleChanged ||= r13i.changed;
+
+            const r13j = replaceOnce(
+                c,
+                `        host.toastr?.success?.('个人配置与缝合包导入并应用成功！');`,
+                `        /* ${PATCH_TAG} P13j-import-haro-sync */\n        try { syncTaBridgeState(); onHaroStatusEvent(); } catch {}\n        host.toastr?.success?.('个人配置与缝合包导入并应用成功！');`,
+                `${PATCH_TAG} P13j-import-haro-sync`,
+                'P13j:console-import-haro-sync'
+            );
+            c = r13j.text; consoleChanged ||= r13j.changed;
+        }
+
         // P8 + P11 + D4/D6 核心桥接实现块（挂载到控制台结尾与 dispose 清理）
         const bridgeBlock = `
 /* ${PATCH_TAG} P8-P11-D4-D6-bridge-core */
@@ -561,15 +658,48 @@ function readTaBridgeSnapshot() {
       bigSummary: Boolean(bigSummaryContext()?.chatMetadata?.[bigSummaryKey]?.book),
       epistemicGate: isOn('ta-4a-epistemic-gate'),
       haroMemory: isOn('${HARO_ENTRY_ID}'),
+      characterContinuity: isOn('ta-character-continuity'),
+      cotBrief: isOn('ta-cot-brief'),
       pendingLedger: Boolean(bigSummaryContext()?.chatMetadata?.[bigSummaryKey]?.book)
     },
     capabilities: {
       graphRagRequestMarker: true,
       floorAnnotation: true,
       deleteInvalidation: true,
-      pendingRollback: true
+      pendingRollback: true,
+      dualTrackBuildAware: true,
+      stitchMigrationCompat: typeof ensurePresetUserPrefsMigrated === 'function'
     }
   };
+}
+function ensureHaroPromptTrailers(presetObj) {
+  if (!presetObj || !Array.isArray(presetObj.prompts)) return;
+  const specs = [
+    ['ta-output-contract', '</ta_rule_output_contract>', 'HARO SLOT 8:', ${JSON.stringify(p2Add)}, /^[ \\t]*HARO TAIL ⑦\\+[^\\r\\n]*\\r?\\n?/gm],
+    ['ta-4h-deep-execution', '</ta_rule_4h_execution>', 'HARO DELTA MARGIN:', ${JSON.stringify(p3Add)}, null],
+    ['ta-output-integrity', '</ta_rule_output_integrity>', 'HARO CONTINUE:', ${JSON.stringify(p4Add)}, null],
+    ['ta-character-continuity', '</ta_rule_character_continuity>', '[HARO CHARACTER KNOWLEDGE]', ${JSON.stringify(p5Add)}, null]
+  ];
+  const patchText = (txt, closeTag, marker, line, legacyRe) => {
+    if (typeof txt !== 'string') return txt;
+    const cleaned = legacyRe ? txt.replace(legacyRe, '') : txt;
+    if (cleaned.includes(marker)) return cleaned;
+    const idx = cleaned.lastIndexOf(closeTag);
+    if (idx < 0) return cleaned;
+    return cleaned.slice(0, idx).replace(/\\s*$/, '') + '\\n' + line + '\\n' + cleaned.slice(idx);
+  };
+  for (const [pid, closeTag, marker, line, legacyRe] of specs) {
+    const row = presetObj.prompts.find(x => (x?.id ?? x?.identifier) === pid);
+    if (row && typeof row.content === 'string') row.content = patchText(row.content, closeTag, marker, line, legacyRe);
+    const customByTier = presetObj.extensions?.transam_console?.customPromptsByTier;
+    if (customByTier && typeof customByTier === 'object') {
+      for (const tierMap of Object.values(customByTier)) {
+        if (tierMap && typeof tierMap[pid] === 'string') {
+          tierMap[pid] = patchText(tierMap[pid], closeTag, marker, line, legacyRe);
+        }
+      }
+    }
+  }
 }
 function syncTaBridgeState({ emitBusy = false } = {}) {
   const snap = readTaBridgeSnapshot();
@@ -741,7 +871,7 @@ haroCard.innerHTML =
     '<span data-ta-haro-pill style="font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--ta-c-line);">检测中…</span>' +
   '</div>' +
   '<div data-ta-haro-meta style="font-size:12px;opacity:.85;margin-bottom:8px;">等待哈罗记忆库扩展接入…</div>' +
-  '<div data-ta-haro-gate-tip hidden style="font-size:11.5px;padding:6px 8px;border-radius:8px;margin-bottom:8px;border:1px solid rgba(251,191,36,.45);background:rgba(251,191,36,.08);color:#fbbf24;"></div>' +
+  '<div data-ta-haro-gate-tip hidden style="font-size:11.5px;padding:6px 8px;border-radius:8px;margin-bottom:8px;border:1px solid rgba(251,191,36,.45);background:rgba(251,191,36,.08);color:var(--ta-c-warn,#fbbf24);"></div>' +
   '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
     '<button type="button" class="ta-btn" data-ta-haro-toggle-rule>切换固定建图规则</button>' +
     '<button type="button" class="ta-btn" data-ta-haro-open>打开哈罗记忆中心</button>' +
@@ -786,7 +916,10 @@ function refreshHaroBridgeCard() {
   if (meta) {
     if (online) {
       const st = typeof haro.status === 'function' ? haro.status() : haro;
-      meta.textContent = '人物 ' + (st.npcCount || 0) + ' · 事实 ' + (st.factCount || 0) + ' · 规则拆分：' + (snap.modules.haroMemory ? '已启用(深度4缓存)' : '已关闭') + ' · 历史窗口：三红 ' + snap.historyFloors + ' 楼';
+      const ruleStatusText = snap.modules.haroMemory
+        ? '已启用(深度4缓存)'
+        : (haro.inlineBuildEnabled === false ? '纯后台静默建图(主模型零注入)' : '已关闭');
+      meta.textContent = '人物 ' + (st.npcCount || 0) + ' · 事实 ' + (st.factCount || 0) + ' · 规则拆分：' + ruleStatusText + ' · 历史窗口：三红 ' + snap.historyFloors + ' 楼';
     } else {
       meta.textContent = '未安装或未启用哈罗记忆库；ta-haro-memory 保持关闭，不影响三红正常使用。';
     }
@@ -845,11 +978,11 @@ const onHaroStatusEvent = () => {
     const haro = host.__haroMemory__;
     const override = host.localStorage?.getItem(haroAutoKey);
     const ruleOn = readTaBridgeSnapshot().modules.haroMemory;
-    // #13: 无用户显式覆写时，哈罗启用则自动开启、哈罗暂停则自动关闭托管的 ta-haro-memory
+    // #13 + v1.0双轨建图: 无用户显式覆写时，哈罗启用且处于内联/混合建图则自动开启；哈罗暂停或切至纯后台副API静默建图则自动关闭 ta-haro-memory
     if (override !== 'on' && override !== 'off') {
-      if (haro?.v >= 1 && haro.enabled === true && !ruleOn) {
+      if (haro?.v >= 1 && haro.enabled === true && haro.inlineBuildEnabled !== false && !ruleOn) {
         void setHaroPresetRuleEnabled(true, false);
-      } else if ((!haro || haro.enabled === false) && ruleOn) {
+      } else if (((!haro || haro.enabled === false) && ruleOn) || (haro?.inlineBuildEnabled === false && ruleOn)) {
         void setHaroPresetRuleEnabled(false, false);
       }
     }
@@ -861,7 +994,11 @@ try { host.addEventListener('haro:status', onHaroStatusEvent); } catch {}
 try { host.addEventListener('transam:history-fold-change', onTaHistoryFoldChange); } catch {}
 try {
   syncTaBridgeState();
-  onHaroStatusEvent();
+  if (typeof isUnmigratedTransAmPreset !== 'function' || !isUnmigratedTransAmPreset(quickApi.get())) {
+    onHaroStatusEvent();
+  } else {
+    refreshHaroBridgeCard();
+  }
 } catch {}
 `;
 

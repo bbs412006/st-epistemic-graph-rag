@@ -83,7 +83,9 @@ export function detectTransAmPresence(ctx = null, env = globalThis) {
         historyWindowEnabled: Boolean(modules.historyWindow),
         bigSummaryEnabled: Boolean(modules.bigSummary),
         epistemicGateEnabled: Boolean(modules.epistemicGate),
-        pendingLedgerEnabled: Boolean(modules.pendingLedger)
+        pendingLedgerEnabled: Boolean(modules.pendingLedger),
+        characterContinuityEnabled: Boolean(modules.characterContinuity),
+        cotBriefEnabled: Boolean(modules.cotBrief)
     };
 }
 
@@ -362,8 +364,11 @@ export function sanitizeTransAmBlocksForNpc(content, { npcId = '', npcNames = []
     next = next.replace(/<((?:ta|tw)_npc_inner)\b([^>]*)>([\s\S]*?)<\/\1\s*>/gi, makeStripForeignInner(false));
     next = next.replace(/<((?:ta|tw)_inner)\b([^>]*)>([\s\S]*?)<\/\1\s*>/gi, makeStripForeignInner(allowSoloInline));
 
-    // 2. 若本楼对当前角色不在场或含受限秘密，重写 <ta_record> 为角色视角版
+    // 2. 若本楼对当前角色不在场或含受限秘密：
+    //    - 剥离 <ta_plan>/<tw_plan>（适配 v1.5.0.1 思维链 [THINK] 与创作简报：三红正则 minDepth=2 会保留最近1楼 <ta_plan>，须防止全知推演泄密）
+    //    - 重写 <ta_record> 为角色视角版，防止全知小结泄密
     if (isAbsent || isRestricted) {
+        next = next.replace(/<((?:ta|tw)_plan)\b[^>]*>[\s\S]*?<\/\1\s*>[ \t]*(?:\r?\n)?/gi, '');
         const hasRecord = /<(?:ta|tw)_record\b[^>]*>[\s\S]*?<\/(?:ta|tw)_record\s*>/i.test(next);
         if (hasRecord) {
             let replacementBody;
