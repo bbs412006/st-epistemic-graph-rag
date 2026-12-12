@@ -376,7 +376,7 @@ export function patchTransAmPreset(rawPreset) {
         const r6 = replaceOnce(
             c,
             `    data.messages.splice(firstStory < 0 ? data.messages.length : firstStory, 0, {\n      role: 'system',\n      content: continuityHeader + '\\n' + archive,\n    });`,
-            `    /* ${PATCH_TAG} P6-archive-precedence */\n    const haroPrecedenceNote = host.__haroMemory__?.enabled ? ' HARO EPISTEMIC PRECEDENCE: This archive is an author-view global continuity record; each character\\'s actual knowledge is strictly governed by [HARO CHARACTER KNOWLEDGE] whenever present.' : '';\n    data.messages.splice(firstStory < 0 ? data.messages.length : firstStory, 0, {\n      role: 'system',\n      content: continuityHeader + haroPrecedenceNote + '\\n' + archive,\n    });`,
+            `    /* ${PATCH_TAG} P6-archive-precedence */\n    const haroPrecedenceNote = readHaroConsoleState()?.enabled ? ' HARO EPISTEMIC PRECEDENCE: This archive is an author-view global continuity record; each character\\'s actual knowledge is strictly governed by [HARO CHARACTER KNOWLEDGE] whenever present.' : '';\n    data.messages.splice(firstStory < 0 ? data.messages.length : firstStory, 0, {\n      role: 'system',\n      content: continuityHeader + haroPrecedenceNote + '\\n' + archive,\n    });`,
             `${PATCH_TAG} P6-archive-precedence`,
             'P6:console-archive-header'
         );
@@ -897,7 +897,7 @@ async function setHaroPresetRuleEnabled(enabled, fromUser = false) {
 }
 
 function refreshHaroBridgeCard() {
-  const haro = host.__haroMemory__;
+  const haro = readHaroConsoleState();
   const snap = readTaBridgeSnapshot();
   const pill = haroCard.querySelector('[data-ta-haro-pill]');
   const meta = haroCard.querySelector('[data-ta-haro-meta]');
@@ -916,7 +916,7 @@ function refreshHaroBridgeCard() {
   if (meta) {
     if (online) {
       const st = typeof haro.status === 'function' ? haro.status() : haro;
-      const ruleStatusText = snap.modules.haroMemory
+      const ruleStatusText = !haro.enabled ? '已暂停' : snap.modules.haroMemory
         ? '已启用(深度4缓存)'
         : (haro.inlineBuildEnabled === false ? '纯后台静默建图(主模型零注入)' : '已关闭');
       meta.textContent = '人物 ' + (st.npcCount || 0) + ' · 事实 ' + (st.factCount || 0) + ' · 规则拆分：' + ruleStatusText + ' · 历史窗口：三红 ' + snap.historyFloors + ' 楼';
@@ -966,16 +966,9 @@ haroCard.querySelector('[data-ta-haro-sync]').onclick = async () => {
     try { refreshHaroBridgeCard(); } catch {}
   }
 };
-const miniHaroBtnEl = fabPod.querySelector('[data-ta-mini-haro]');
-if (miniHaroBtnEl) {
-  miniHaroBtnEl.onclick = e => {
-    e?.stopPropagation?.();
-    try { host.__haroMemory__?.openCenter?.('overview'); } catch {}
-  };
-}
 const onHaroStatusEvent = () => {
   try {
-    const haro = host.__haroMemory__;
+    const haro = readHaroConsoleState();
     const override = host.localStorage?.getItem(haroAutoKey);
     const ruleOn = readTaBridgeSnapshot().modules.haroMemory;
     // #13 + v1.0双轨建图: 无用户显式覆写时，哈罗启用且处于内联/混合建图则自动开启；哈罗暂停或切至纯后台副API静默建图则自动关闭 ta-haro-memory
@@ -989,8 +982,28 @@ const onHaroStatusEvent = () => {
     refreshHaroBridgeCard();
   } catch {}
 };
+// v1.0.0 扩展栏开关没有立即发布 haro:status。只在旧快照过期时回读开关，保留用户手动选择。
+function readHaroConsoleState() {
+  const bridge = host.__haroMemory__;
+  if (!bridge || bridge.v !== 1 || bridge.emitsEnabledChange) return bridge;
+  const settings = host.SillyTavern?.getContext?.()?.extensionSettings?.['st-epistemic-graph-rag'];
+  if (typeof settings?.enabled !== 'boolean' || settings.enabled === bridge.enabled) return bridge;
+  const background = settings.realtimeBuildMode === 'background' && (settings.summaryApi?.mode || 'tavern') !== 'tavern';
+  return { ...bridge, enabled: settings.enabled, inlineBuildEnabled: settings.enabled && !background };
+}
+function onHaroExtensionChange(event) {
+  if (event.target?.id === 'eg_enabled' && !quickDisposed && !host.__haroMemory__?.emitsEnabledChange) onHaroStatusEvent();
+}
 const onTaHistoryFoldChange = () => { try { syncTaBridgeState(); } catch {} };
+const miniHaroBtnEl = fabPod.querySelector('[data-ta-mini-haro]');
+if (miniHaroBtnEl) {
+  miniHaroBtnEl.onclick = e => {
+    e?.stopPropagation?.();
+    try { host.__haroMemory__?.openCenter?.('overview'); } catch {}
+  };
+}
 try { host.addEventListener('haro:status', onHaroStatusEvent); } catch {}
+try { doc.addEventListener('change', onHaroExtensionChange); } catch {}
 try { host.addEventListener('transam:history-fold-change', onTaHistoryFoldChange); } catch {}
 try {
   syncTaBridgeState();
@@ -1015,7 +1028,7 @@ try {
         const rDispose = replaceOnce(
             c,
             `safe(()=>{if(host[slot]?.dispose===dispose)delete host[slot];});};`,
-            `safe(()=>{host.removeEventListener('haro:status',onHaroStatusEvent);host.removeEventListener('transam:history-fold-change',onTaHistoryFoldChange);});safe(()=>{taBridgeListeners.clear();taNotifiedInvalidatedBatches.clear();taReconcilePendingByChat.clear();for(const w of collectSameOriginWindows()){try{if(w.__taBridge__?.v===1)delete w.__taBridge__;}catch{}}});safe(()=>{if(host[slot]?.dispose===dispose)delete host[slot];});};`,
+            `safe(()=>{doc.removeEventListener('change',onHaroExtensionChange);});safe(()=>{host.removeEventListener('haro:status',onHaroStatusEvent);host.removeEventListener('transam:history-fold-change',onTaHistoryFoldChange);});safe(()=>{taBridgeListeners.clear();taNotifiedInvalidatedBatches.clear();taReconcilePendingByChat.clear();for(const w of collectSameOriginWindows()){try{if(w.__taBridge__?.v===1)delete w.__taBridge__;}catch{}}});safe(()=>{if(host[slot]?.dispose===dispose)delete host[slot];});};`,
             `removeEventListener('haro:status',onHaroStatusEvent)`,
             'P8:console-dispose'
         );

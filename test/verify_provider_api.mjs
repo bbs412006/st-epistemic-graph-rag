@@ -143,6 +143,45 @@ try {
     assert.equal(noKernel, 'RULES');
 }
 
+// 1.5.0.3 保留内核对象并不意味着内核仍在处理记忆请求。
+{
+    let mode = 'standalone';
+    let installed = true;
+    let pluginEnabled = true;
+    const kernel = {
+        version: '5.0.23.6-ta-core.1.5.0.3',
+        getCoexistenceMode: () => 'standalone', // 切换时可能尚未更新
+        getExternalCoexistence: () => ({ mode, version: '5.4.5', external: { private: true } }),
+        getStatus: () => ({ installed, settings: { pluginEnabled, private: true } })
+    };
+    const env = { window: { top: { __taCoreKernel__: kernel } } };
+    for (const [next, active] of [
+        ['standalone', true], ['yield', false], ['coexist_story_only', true],
+        ['coexist_disabled', true], ['bypass_warn', false], ['unrecognized', false]
+    ]) {
+        mode = next;
+        const info = backfill.detectTransAmPresence(null, env);
+        assert.ok(info.kernelDetected);
+        assert.equal(info.kernel.mode, mode);
+        assert.equal(info.kernel.active, active);
+        assert.equal(info.kernel.version, kernel.version);
+        assert.equal(info.kernel.externalVersion, '5.4.5');
+        assert.ok(!JSON.stringify(info.kernel).includes('private'));
+        assert.equal(detectTransAmKernel(env), active);
+    }
+    mode = 'standalone';
+    installed = false;
+    assert.equal(detectTransAmKernel(env), false);
+    installed = true;
+    pluginEnabled = false;
+    assert.equal(detectTransAmKernel(env), false);
+    pluginEnabled = true;
+    kernel.getExternalCoexistence = () => { throw Error('not ready'); };
+    assert.equal(detectTransAmKernel(env), true, '查询失败时回退到公开的模式接口');
+    kernel.getCoexistenceMode = () => 'yield';
+    assert.equal(detectTransAmKernel(env), false);
+}
+
 // 5. Integration: startBackfill auto-escaped retry, split-to-single fallback, and skipRefusedSources
 {
     const projectRoot = new URL('../', import.meta.url);
@@ -303,6 +342,16 @@ try {
         });
         assert.equal(res5d.calls.length, 2);
         assert.equal(res5d.graphInstance.facts.size, 2);
+
+        globalThis.__taCoreKernel__ = { getCoexistenceMode: () => 'yield' };
+        const yielded = await runBackfillScenario({
+            skipRefusedSources: false,
+            handler: async opts => {
+                assert.ok(!opts.systemPrompt.includes(providerApi.TRANSAM_GRAPH_RAG_MARKER));
+                return JSON.stringify({ items: [0, 1].map(source => ({ source, facts: [], participants: [], grants: [] })) });
+            }
+        });
+        assert.equal(yielded.calls.length, 1);
     } finally {
         if (prevKernel === undefined) delete globalThis.__taCoreKernel__;
         else globalThis.__taCoreKernel__ = prevKernel;

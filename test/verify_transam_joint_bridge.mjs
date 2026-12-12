@@ -13,6 +13,12 @@ import { patchTransAmPreset, resolvePatchOutputPath } from '../tools/transam_bri
 
 const META = 'ta_big_summary_v1';
 const projectRoot = new URL('../', import.meta.url);
+const realPresets = new Map();
+for (const version of ['1.4.0.0', '1.4.1.2', '1.5.0.1', '1.5.0.3']) {
+    const file = new URL(`../dist/TRANS-AM-v${version}-haro.json`, import.meta.url);
+    if (fs.existsSync(file)) realPresets.set(version, JSON.parse(fs.readFileSync(file, 'utf8')));
+}
+let syntheticConsole;
 
 // 1. 删楼场景 B（删早期楼层平移）+ bookSources 稳定印记校验（D1）
 {
@@ -165,6 +171,7 @@ const projectRoot = new URL('../', import.meta.url);
     const graphInstance = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
     let readyPromise;
     let mountedActions = null;
+    let toggleEnabled;
 
     const mockBridge = {
         v: 1,
@@ -218,6 +225,8 @@ const projectRoot = new URL('../', import.meta.url);
         toastr: { info() {}, warning() {}, error() {}, success() {} },
         jQuery: (arg) => {
             if (typeof arg === 'function') { readyPromise = Promise.resolve().then(arg); return; }
+            if (arg === '#eg_enabled') return { on(event, fn) { if (event === 'change') toggleEnabled = fn; } };
+            if (typeof arg?.checked === 'boolean') return { prop: () => arg.checked };
             return { length: 0, on() { return this; }, val() { return this; }, text() { return this; }, prop() { return false; }, attr() { return this; } };
         },
         extension_settings: settings,
@@ -261,6 +270,16 @@ const projectRoot = new URL('../', import.meta.url);
     await readyPromise;
 
     assert.equal(sandbox.__haroMemory__?.v, 1, '哈罗启动后必须发布 window.__haroMemory__');
+    sandbox.bindPanel();
+    const changes = [];
+    sandbox.CustomEvent = class { constructor(type, { detail }) { this.type = type; this.detail = detail; } };
+    sandbox.dispatchEvent = e => { if (e.type === 'haro:status') changes.push(e.detail.enabled); };
+    for (const checked of [false, true]) {
+        toggleEnabled.call({ checked });
+        assert.equal(sandbox.__haroMemory__.enabled, checked);
+        assert.equal(sandbox.__haroMemory__.inlineBuildEnabled, checked);
+    }
+    assert.deepEqual(changes, [false, true], '扩展栏开关每次只应发布一次即时状态');
 
     // 录入 5 楼剧情：第 1 楼用 <ta_time> 省略 storyTime，验证 K6；第 2 楼沈星秘密，陆离不在场
     context.chat = [
@@ -508,6 +527,37 @@ const projectRoot = new URL('../', import.meta.url);
         assert.equal(mountedActions.getState().inspector.transam.pendingSync?.batch, 'b14', '#14: 三红正忙提前返回不得清除 pendingTransamSync');
         mockBridge.busy = false;
         context.loadWorldInfo = undefined;
+    }
+
+    // 1.5.0.3 切换接管模式后，单人物补缺立即采用新路由，旧版未联调内核才需要 SOURCE 0。
+    {
+        context.chatId = 'repair-routing';
+        context.chatMetadata = {};
+        context.chat = [{ is_user: false, name: '沈星', mes: '沈星拿到青铜徽章。' }];
+        await handlers.get('chat_changed')();
+        graphInstance.registerNpc('沈星');
+        const requests = [];
+        context.generateRaw = async opts => {
+            requests.push(opts);
+            return JSON.stringify({ items: [{ source: 0, memories: [] }] });
+        };
+        for (const [mode, patched, marker, header] of [
+            ['standalone', true, true, false],
+            ['yield', true, false, false],
+            ['coexist_story_only', true, true, false],
+            ['bypass_warn', false, false, false],
+            ['legacy', false, true, true]
+        ]) {
+            sandbox.__taCoreKernel__ = mode === 'legacy' ? {} : { getCoexistenceMode: () => mode };
+            sandbox.__taBridge__ = patched ? mockBridge : null;
+            await mountedActions.repairNpc('沈星', 'full');
+            assert.equal(requests.length, 1);
+            const req = requests.pop();
+            assert.equal(req.systemPrompt.startsWith(providerApi.TRANSAM_GRAPH_RAG_MARKER), marker, mode);
+            assert.equal(req.prompt.startsWith('SOURCE 0\n'), header, mode);
+        }
+        sandbox.__taBridge__ = mockBridge;
+        context.generateRaw = undefined;
     }
 
     // #4: 在途删楼导致 refs 平移时，单人物补缺提交前必须校验 refs 拒绝按旧下标落盘
@@ -906,11 +956,31 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         const second = patchTransAmPreset(first.preset);
         assert.deepEqual(second.report.applied, [], '#18/P12: 合成夹具二次执行必须严格幂等');
         const patchedConsole = first.preset.extensions.tavern_helper.scripts[1].content;
+        syntheticConsole = patchedConsole;
         const patchedKernel = first.preset.extensions.tavern_helper.scripts[2].content;
         assert.ok(patchedConsole.includes("' HARO EPISTEMIC PRECEDENCE:"), '#2: 优先级说明必须以空格拼在同一头部行，不加前置换行');
         assert.ok(patchedConsole.includes('D6-preserve-history') && patchedConsole.includes('D6-attach-history'), '#8: writeSummaryWorldbook 必须保留 resolvedHistory');
         assert.ok(patchedConsole.includes('stampToFloor'), '#9: 待决回滚必须按稳定内容指纹而非仅按楼层号匹配');
         assert.ok(patchedConsole.includes('haro.enabled === false) && ruleOn'), '#13: 哈罗暂停时必须自动关闭托管的 ta-haro-memory');
+        // 旧插件缺少即时事件，新插件只响应 haro:status，防止同一次操作写入两次预设。
+        const statusStart = patchedConsole.indexOf('const onHaroStatusEvent =');
+        const statusEnd = patchedConsole.indexOf('const onTaHistoryFoldChange =', statusStart);
+        const live = { enabled: false };
+        const host = {
+            __haroMemory__: { v: 1, enabled: true, inlineBuildEnabled: true },
+            SillyTavern: { getContext: () => ({ extensionSettings: { 'st-epistemic-graph-rag': live } }) }
+        };
+        const writes = [];
+        const onToggle = new Function('host', 'readTaBridgeSnapshot', 'setHaroPresetRuleEnabled', 'refreshHaroBridgeCard',
+            `const quickDisposed = false; ${patchedConsole.slice(statusStart, statusEnd)}; return onHaroExtensionChange;`
+        )(host, () => ({ modules: { haroMemory: true } }), flag => writes.push(flag), () => {});
+        const event = { target: { id: 'eg_enabled' } };
+        onToggle(event);
+        assert.deepEqual(writes, [false], '旧插件关闭后立即停用固定建图规则');
+        host.__haroMemory__.emitsEnabledChange = true;
+        host.__haroMemory__.enabled = false;
+        onToggle(event);
+        assert.deepEqual(writes, [false], '新版不应通过 DOM 事件重复保存');
         assert.ok(patchedConsole.includes('_taBridgeEvtId') && patchedConsole.includes('_taBridgeInstanceId'), '#17/R2-#13: 事件派发必须携带实例 ID 与递增去重 ID');
         // P1/P2 Slot 8 + R2-#16 & R2-#17: 合成夹具校验绝对注入位置、Slot 8 声明、旧 HARO TAIL ⑦+ 升级幂等与三套 tierPacks 规则
         const synthHaro = first.preset.prompts.find(p => p.identifier === 'ta-haro-memory');
@@ -948,11 +1018,10 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         assert.ok(patchedKernel.includes('P12-fg-flag') && patchedKernel.includes('P12-fg-track') && patchedKernel.includes('P12-fg-continue') && patchedKernel.includes('P12-fg-normal'), 'P12: 含格式护栏的内核必须应用全部 4 处近场锚点补丁');
     }
 
-    // 若本机已生成真实 v1.4.x / v1.5.x 联调预设，则逐一附加真机核对（兼容 v1.4.0.0、v1.4.1.2 与 v1.5.0.1）
-    for (const filename of ['TRANS-AM-v1.4.0.0-haro.json', 'TRANS-AM-v1.4.1.2-haro.json', 'TRANS-AM-v1.5.0.1-haro.json']) {
-        const patchedFile = new URL(`../dist/${filename}`, import.meta.url);
-        if (!fs.existsSync(patchedFile)) continue;
-        const patched = JSON.parse(fs.readFileSync(patchedFile, 'utf8'));
+    // 本地真实预设只增加覆盖，干净检出时合成预设仍运行。
+    for (const [version, patched] of realPresets) {
+        const filename = `TRANS-AM-v${version}-haro.json`;
+        assert.equal(patched.extensions.transam_console.presetVersion, version);
         assert.equal(patched.extensions.transam_console.haroBridgeVersion, 1);
         const realHaro = patched.prompts.find(p => p.identifier === 'ta-haro-memory');
         assert.ok(realHaro, `${filename}: 补丁预设必须包含 ta-haro-memory`);
@@ -2328,11 +2397,12 @@ host[slot]={dispose,switchTier:switchTierImmediately};
     }
 
     // R3-#6 & R3-#12: 补丁控制台跨聊天队列（不跨聊执行 + 切回源聊自动补跑）与同步按钮禁用/异步错误反馈
-    {
-        const patchedFile = new URL('../dist/TRANS-AM-v1.4.1.2-haro.json', import.meta.url);
-        assert.ok(fs.existsSync(patchedFile), 'R3-#6/#12: dist/TRANS-AM-v1.4.1.2-haro.json 必须已重建');
-        const patched = JSON.parse(fs.readFileSync(patchedFile, 'utf8'));
-        const consoleCode = patched.extensions.tavern_helper.scripts.find(s => s.content.includes('taReconcilePendingByChat')).content;
+    const consoles = [syntheticConsole];
+    for (const [version, patched] of realPresets) {
+        if (version === '1.4.0.0') continue;
+        consoles.push(patched.extensions.tavern_helper.scripts.find(s => s.content.includes('taReconcilePendingByChat')).content);
+    }
+    for (const consoleCode of consoles) {
 
         // 核对源码关键挂载点：CHAT_CHANGED 触发补跑、dispose 清空队列
         assert.ok(consoleCode.includes('CHAT_CHANGED') && consoleCode.includes('drainTaReconcileIfReady'), 'R3-#6: 控制台必须在 CHAT_CHANGED 中触发切回源聊补跑');
@@ -2896,13 +2966,11 @@ host[slot]={dispose,switchTier:switchTierImmediately};
     }
 
     // ---------------------------------------------------------
-    // 11. TRANS-AM v1.5.0.1 × Haro v1.0.0 专项回归（P13 缝合迁移助手 + 思维链 + 双轨静默建图联动）
+    // 11. TRANS-AM v1.5.x × Haro v1.0.x 专项回归（P13 缝合迁移助手 + 思维链 + 双轨静默建图联动）
     // ---------------------------------------------------------
     {
-        const v15File = new URL('../dist/TRANS-AM-v1.5.0.1-haro.json', import.meta.url);
-        if (fs.existsSync(v15File)) {
-            const patched15 = JSON.parse(fs.readFileSync(v15File, 'utf8'));
-            assert.equal(patched15.extensions?.transam_console?.presetVersion, '1.5.0.1');
+        for (const [version, patched15] of realPresets) {
+            if (!version.startsWith('1.5.')) continue;
             assert.equal(patched15.extensions?.transam_console?.haroBridgeVersion, 1);
 
             const console15 = patched15.extensions.tavern_helper.scripts.find(s => s.content.includes('ensurePresetUserPrefsMigrated')).content;
@@ -2921,7 +2989,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
                 'P13i-reset-haro-sync',
                 'P13j-import-haro-sync'
             ]) {
-                assert.ok(console15.includes(marker), `v1.5.0.1-haro 控制台必须包含 ${marker} 迁移兼容补丁`);
+                assert.ok(console15.includes(marker), `v${version}-haro 控制台必须包含 ${marker} 迁移兼容补丁`);
             }
 
             // 11b) 实测 normalizePromptForConflictCheck：联调注入行不触发假冲突，用户真实手改仍能检出
@@ -3066,4 +3134,4 @@ host[slot]={dispose,switchTier:switchTierImmediately};
     }
 }
 
-console.log('[PASS] verify_transam_joint_bridge: all K1-K8, D1-D7, H1-H9, F8/F10, Round-1/Round-2 42-item fixes, v1.4.1.2/v1.5.0.1 deep integration, Haro v1.0.0 dual-track & schema sync, Round-3 12-item fixes, and sourceDeleted prompt-exclusion passed');
+console.log('[PASS] verify_transam_joint_bridge: synthetic preset, routing, status, migration and archive checks passed. Local presets:', [...realPresets.keys()].join(', ') || 'none');

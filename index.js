@@ -2505,6 +2505,7 @@ async function startBackfill(mode = 'gap') {
         const useInternalEscape = escaped && !transAmActive;
         const baseSys = buildBackfillSystemPrompt(extractionRules, {
             mode: apiCfg.mode,
+            kernelDetected: transAmActive,
             customSystemPrefix: apiCfg.customSystemPrefix
         });
         const attemptSysPrompt = escaped
@@ -2782,8 +2783,10 @@ async function startNpcRepair(npcId, mode='smart') {
             if(offset<sources.length&&batch[0].text.length+sources[offset].text.length<=7000)batch.push(sources[offset++]);
             progress('「'+target+'」智能补缺 '+total.scanned+'/'+sources.length+' · 新增 '+total.added+' · 补授 '+total.reused);
             const taInfo = detectTransAmPresence(ctx, globalThis);
-            const sys=buildBackfillSystemPrompt(npcRepairRules,{mode:config.mode,customSystemPrefix:config.customSystemPrefix});
-            const legacyKernelHeader = taInfo.kernelDetected && !taInfo.patched && (config.mode === 'tavern' || config.mode === 'profile');
+            const sys = buildBackfillSystemPrompt(npcRepairRules, {
+                mode: config.mode, customSystemPrefix: config.customSystemPrefix, kernelDetected: taInfo.kernel.active
+            });
+            const legacyKernelHeader = taInfo.kernel.active && !taInfo.patched && (config.mode === 'tavern' || config.mode === 'profile');
             const raw=await generateSummary(config,{systemPrompt:sys,prompt:buildNpcRepairPrompt(graph,target,batch,{legacyKernelHeader}),signal:controller?.signal,timeoutMs:300000},ctx);
             if(!active())break;
             const decoded=decodeNpcRepair(raw,batch,graph.npcs.get(target));
@@ -3313,6 +3316,7 @@ function syncHaroBridgeState() {
     };
     publishHaroBridge({
         ...status,
+        emitsEnabledChange: true,
         status: () => ({ ...status }),
         openCenter: (tab) => {
             try { openMemoryCenter?.(tab); } catch { /* ignore */ }
@@ -3357,6 +3361,7 @@ function buildInspectorState() {
             detected: taPresence.detected,
             patched: taPresence.patched,
             kernelDetected: taPresence.kernelDetected,
+            kernel: taPresence.kernel,
             presetVersion: taPresence.presetVersion,
             activeTier: taPresence.activeTier,
             tierColor: taPresence.tierColor,
@@ -3518,6 +3523,7 @@ const wandActions = {
                 noBook: true,
                 detected: taPresence.detected,
                 patched: taPresence.patched,
+                kernel: taPresence.kernel,
                 activeTier: taPresence.activeTier,
                 presetVersion: taPresence.presetVersion,
                 coordinated: transamWindowCoordinated(ctx),
@@ -3555,9 +3561,10 @@ const wandActions = {
             storyFilter: currentStoryFilter(getSettings())
         });
         report.graphAudit = graphAudit;
-        transamReport = { ...report, chatId: id };
         // P2 #7: 异步读完总结书后重新检查三红忙碌态，且仅在未到达更新提醒且该提醒对应批次确已被本次总结书核验时，才自动消掉提醒横幅与红点
         const postPresence = detectTransAmPresence(liveCtx, globalThis);
+        report.kernel = postPresence.kernel;
+        transamReport = { ...report, chatId: id };
         const verifiedBatches = Array.isArray(report.verifiedBatches) ? report.verifiedBatches : [];
         const snapshotBatchVerified = !pendingSnapshot?.batch || verifiedBatches.includes(pendingSnapshot.batch);
         if (
@@ -4774,7 +4781,12 @@ function bindPanel() {
         $('#eg_speaker').prop('hidden', mode !== 'manual');
     };
 
-    $('#eg_enabled').on('change', function () { s.enabled = Boolean($(this).prop('checked')); if (!s.enabled) pendingRecallContext = null; persistSettings(); refreshMemoryPanel(); syncHaroFab(); });
+    $('#eg_enabled').on('change', function () {
+        s.enabled = Boolean($(this).prop('checked'));
+        if (!s.enabled) pendingRecallContext = null;
+        persistSettings();
+        updateStatus();
+    });
     $('#eg_mask').on('change', function () { s.maskAbsentHistory = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
     $('#eg_auto_hide').on('change', async function () {
         s.autoHideCoveredFloors = Boolean($(this).prop('checked'));

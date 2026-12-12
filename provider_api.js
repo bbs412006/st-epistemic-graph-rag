@@ -1,4 +1,4 @@
-import { TRANSAM_GRAPH_RAG_MARKER, TRANSAM_BIG_SUMMARY_MARKER, getTransAmBridge } from './transam_bridge.js';
+import { TRANSAM_GRAPH_RAG_MARKER, TRANSAM_BIG_SUMMARY_MARKER, getTransAmBridge, readTransAmKernelState } from './transam_bridge.js';
 
 const sessionKeys = new Map();
 
@@ -104,16 +104,7 @@ export function detectTransAmBridge(env = globalThis) {
 }
 
 export function detectTransAmKernel(env = globalThis) {
-    try {
-        if (env?.__taCoreKernel__) return true;
-    } catch { /* ignore */ }
-    try {
-        if (env?.window?.__taCoreKernel__) return true;
-    } catch { /* ignore */ }
-    try {
-        if (env?.window?.top?.__taCoreKernel__) return true;
-    } catch { /* ignore cross-origin */ }
-    return false;
+    return readTransAmKernelState(env).active;
 }
 
 function normalizeImportedBaseUrl(rawUrl) {

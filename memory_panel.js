@@ -2872,6 +2872,26 @@ function renderTransamPillsHtml(ta, settings = null) {
         const style = ta.tierColor ? ` style="border-color:${escapeHtml(ta.tierColor)};color:${escapeHtml(ta.tierColor)};"` : '';
         pills.push(`<span class="egm-ta-pill is-accent"${style}>档位：${escapeHtml(ta.activeTier)}${ta.presetVersion ? ` (${escapeHtml(ta.presetVersion)})` : ''}</span>`);
     }
+    const kernel = ta.kernel;
+    if (kernel?.detected) {
+        const modes = {
+            standalone: '三红独立运行',
+            coexist_disabled: '三红接管，外置已关闭',
+            coexist_story_only: '三红管正文，外置管插件',
+            yield: '已让权给外置脚本',
+            bypass_warn: '旧版外置脚本冲突',
+            legacy: '旧版内核'
+        };
+        const mode = Object.hasOwn(modes, kernel.mode) ? modes[kernel.mode] : '接管状态未知';
+        const external = kernel.externalVersion ? ` (${escapeHtml(kernel.externalVersion)})` : '';
+        pills.push(`<span class="egm-ta-pill">内核：${escapeHtml(kernel.version || '版本未知')}</span>`);
+        pills.push(`<span class="egm-ta-pill ${kernel.mode === 'bypass_warn' ? 'is-warn' : 'is-info'}">通信：${mode}${external}</span>`);
+        const route = kernel.active ? '内核识别记忆请求'
+            : kernel.enabled === false ? '内核已关闭' : '内核未接管记忆请求';
+        pills.push(`<span class="egm-ta-pill ${kernel.active ? 'is-ok' : ''}">${route}</span>`);
+    } else if (ta.patched && kernel) {
+        pills.push('<span class="egm-ta-pill is-warn">通信内核未加载</span>');
+    }
     pills.push(`<span class="egm-ta-pill ${ta.coordinated ? 'is-info' : ''}">窗口：${ta.coordinated ? (ta.historyFloors != null ? `三红 ${ta.historyFloors} 楼` : '三红协调') : '哈罗自管'}</span>`);
     pills.push(`<span class="egm-ta-pill ${ta.book ? 'is-ok' : ''}">总结书：${escapeHtml(ta.book || '未绑定')}</span>`);
     if (ta.report && Number(ta.report.units) > 0) {

@@ -29,13 +29,54 @@ export function getTransAmBridge(env = globalThis) {
     return null;
 }
 
-export function detectTransAmKernelEnv(env = globalThis) {
+function findTransAmKernel(env) {
     for (const w of collectAccessibleWindows(env)) {
         try {
-            if (w?.__taCoreKernel__) return true;
+            const kernel = w?.__taCoreKernel__;
+            if (kernel) return kernel;
         } catch { /* ignore */ }
     }
-    return false;
+    return null;
+}
+
+export function detectTransAmKernelEnv(env = globalThis) {
+    return Boolean(findTransAmKernel(env));
+}
+
+// 1.5.0.3 让权后仍会发布 __taCoreKernel__。仅查询公开状态，不调用 syncCoexistence
+// 或改动 fetch。外置 API 和完整 settings 不应进入面板、日志或持久化状态。
+export function readTransAmKernelState(env = globalThis) {
+    const kernel = findTransAmKernel(env);
+    if (!kernel) return { detected: false, active: false, mode: 'absent' };
+    let mode, action, externalVersion, version, installed, enabled;
+    try {
+        // 热切换后 getCoexistenceMode 可能仍是上一次的缓存。
+        const live = kernel.getExternalCoexistence?.();
+        mode = live?.mode;
+        action = live?.action;
+        externalVersion = live?.version;
+    } catch { /* 回退到缓存的模式 */ }
+    try {
+        mode ||= kernel.getCoexistenceMode?.();
+        if (!mode) mode = kernel.getExternalCoexistence || kernel.getCoexistenceMode ? 'unknown' : 'legacy';
+    } catch { mode = 'unknown'; }
+    try {
+        const status = kernel.getStatus?.();
+        version = kernel.version ?? status?.version;
+        installed = status?.installed ?? kernel.installed;
+        enabled = status?.settings?.pluginEnabled;
+    } catch { /* 兼容无法读取状态的旧内核 */ }
+    // 分工模式下，内核的 isMainGenerationRequest 仍单独接收 ta_graph_rag。
+    const routesMemory = ['legacy', 'standalone', 'coexist_disabled', 'coexist_story_only'].includes(mode);
+    return {
+        detected: true,
+        active: routesMemory && installed !== false && enabled !== false && (!action || action === 'takeover'),
+        mode: typeof mode === 'string' ? mode : 'unknown',
+        version: typeof version === 'string' ? version : '',
+        externalVersion: typeof externalVersion === 'string' ? externalVersion : '',
+        installed: typeof installed === 'boolean' ? installed : null,
+        enabled: typeof enabled === 'boolean' ? enabled : null
+    };
 }
 
 export function isTransAmFloorHidden(msg) {
@@ -54,7 +95,8 @@ export function detectTransAmPresence(ctx = null, env = globalThis) {
             if (snap && typeof snap === 'object') live = snap;
         } catch { /* ignore */ }
     }
-    const kernelDetected = detectTransAmKernelEnv(env);
+    const kernel = readTransAmKernelState(env);
+    const kernelDetected = kernel.detected;
     const hasBigSummaryMeta = Boolean(ctx?.chatMetadata?.[TRANSAM_BIG_SUMMARY_KEY]);
     const hasWindowMark = Array.isArray(ctx?.chat) && ctx.chat.some(m =>
         isTransAmFloorHidden(m) || Boolean(m?.extra?.transam_history_window)
@@ -69,6 +111,7 @@ export function detectTransAmPresence(ctx = null, env = globalThis) {
         patched: Boolean(bridge),
         bridge,
         kernelDetected,
+        kernel,
         hasBigSummaryMeta,
         hasWindowMark,
         presetVersion: typeof live?.presetVersion === 'string' ? live.presetVersion : '',

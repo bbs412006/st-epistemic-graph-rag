@@ -230,7 +230,10 @@ const mockActions = {
                 { id: '伦欣桐', name: '伦欣桐', aliases: ['欣桐'], abilities: [] }
             ],
             excludedNpcs: [],
-            transam: { detected: true, patched: true, presetVersion: '1.4.1.2', activeTier: 'T2', coordinated: true, historyFloors: 5 }
+            transam: {
+                detected: true, patched: true, presetVersion: '1.5.0.3', activeTier: '4H', coordinated: true, historyFloors: 5,
+                kernel: { detected: true, version: '5.0.23.6-ta-core.1.5.0.3', mode: 'yield', active: false, externalVersion: '5.4.5' }
+            }
         }
     }),
     async saveConfig(patch) {
@@ -273,6 +276,11 @@ assert.equal(sb.mountMemoryWand(mockActions), true);
 assert.equal(sb.openMemoryCenter('memories'), true);
 
 const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
+for (const state of ['overviewTaPills', 'transamPills']) {
+    const pills = panel.querySelector(`[data-state="${state}"]`).textContent;
+    assert.ok(pills.includes('5.0.23.6-ta-core.1.5.0.3') && pills.includes('已让权给外置脚本 (5.4.5)'));
+    assert.ok(pills.includes('内核未接管记忆请求'));
+}
 assert.equal(panel.dataset.uiLayout, 'compact', '默认应为清爽移动版');
 assert.equal(panel.dataset.uiTheme, 'auto', '默认主题应为自动适配');
 assert.equal(panel.querySelector('[data-state="quickLayoutBtn"]').textContent, '原版', '清爽版右上角快捷按钮应提示一键切回原版');
