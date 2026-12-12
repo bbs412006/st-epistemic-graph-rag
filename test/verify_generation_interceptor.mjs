@@ -152,10 +152,10 @@ const originalIngestEvent = graphInstance.ingestEvent.bind(graphInstance);
 let releaseIngest;
 let ingestStarted = false;
 const ingestGate = new Promise(resolve => { releaseIngest = resolve; });
-graphInstance.ingestEvent = async eventData => {
+graphInstance.ingestEvent = async (eventData, options) => {
     ingestStarted = true;
     await ingestGate;
-    return originalIngestEvent(eventData);
+    return originalIngestEvent(eventData, options);
 };
 context.chatId = 'legacy-chat';
 context.chat = [{

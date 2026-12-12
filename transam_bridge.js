@@ -108,6 +108,7 @@ export function detectTransAmPresence(ctx = null, env = globalThis) {
     const modules = live?.modules && typeof live.modules === 'object' ? { ...live.modules } : {};
     return {
         detected,
+        live: Boolean(bridge || kernelDetected),
         patched: Boolean(bridge),
         bridge,
         kernelDetected,

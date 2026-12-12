@@ -410,6 +410,8 @@ export function parseSilentTurnDeltaResponse(rawText) {
         || (Array.isArray(parsed.profilePatches) && parsed.profilePatches.length > 0)
         || (Array.isArray(parsed.relations) && parsed.relations.length > 0)
         || (Array.isArray(parsed.commitments) && parsed.commitments.length > 0);
-    if (!hasContent) return null;
+    // 允许模型明确声明本轮无新增事实，空对象和畸形响应仍交给重试流程。
+    if (!hasContent && !(Array.isArray(parsed.facts) && !parsed.facts.length &&
+        Array.isArray(parsed.grants) && !parsed.grants.length)) return null;
     return parsed;
 }

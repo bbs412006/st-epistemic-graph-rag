@@ -239,6 +239,43 @@ export function patchTransAmPreset(rawPreset) {
         );
         h = r9b.text;
 
+        // 窗口外的补充摘要来自原始聊天，必须在合并、裁长之前按楼层核验。
+        const applyP14 = !tc.haroBridgeVersion || tc.presetVersion === '1.5.0.4';
+        if (applyP14 && (h.includes('__taHistoryBackfilled') || tc.presetVersion === '1.5.0.4')) {
+            const scoped = replaceOnce(h,
+                `        const summary = extractRowSummary(activeRows, i);\n        if (!summary) continue;\n        const floorNo`,
+                `        /* ${PATCH_TAG} P14-visible-history */
+        let summary = extractRowSummary(activeRows, i);
+        if (!summary) continue;
+        const haro = safeParentDoc()?.defaultView?.__haroMemory__;
+        if (haro?.enabled) {
+          try {
+            summary = haro.historySummary?.(context().getCurrentChatId?.(), row.message_id, summary);
+          } catch { summary = ''; }
+          if (!summary) continue;
+        }
+        const floorNo`,
+                PATCH_TAG + ' P14-visible-history', 'P14:history-visibility');
+            h = replaceOnce(scoped.text, '__taHistoryBackfilled: true,',
+                '__taHistoryBackfilled: true, __taHaroScoped: Boolean(safeParentDoc()?.defaultView?.__haroMemory__?.enabled),',
+                '__taHaroScoped:', 'P14:history-mark').text;
+            mark('P14:history-visibility', scoped.changed);
+        }
+
+        const auto = thScripts.find(s => s?.content?.includes('const inspectIncomplete = text =>'));
+        if (auto && applyP14) {
+            const fix = replaceOnce(auto.content,
+                'return { incomplete: zhIncomplete || mvuCut, mvuCut: !zhIncomplete && mvuCut, hasMvuTrace };',
+                `/* ${PATCH_TAG} P14-continue */
+    const lastGraphTag = [...cleanForMvu.matchAll(/<(\\/?)ta_graph_delta\\b[^>]*>/gi)].pop();
+    const graphCut = lastGraphTag?.[1] === '';
+    return { incomplete: zhIncomplete || mvuCut || graphCut, mvuCut: !zhIncomplete && mvuCut, hasMvuTrace };`,
+                PATCH_TAG + ' P14-continue', 'P14:auto-continue');
+            auto.content = fix.text;
+            verifyScriptSyntax(auto.content, 'TRANS-AM-continue-patched.js');
+            mark('P14:auto-continue', fix.changed);
+        }
+
         verifyScriptSyntax(h, 'TRANS-AM-history-patched.js');
         historyScript.content = h;
         mark('P9:history-__taFloor', r9a.changed || r9b.changed);
@@ -512,6 +549,23 @@ export function patchTransAmPreset(rawPreset) {
             );
             c = r13a.text; consoleChanged ||= r13a.changed;
 
+            // 执行锁不在 tierPacks 中。只有旧稿与新版相差官方新增的双语说明时才忽略冲突。
+            if (tc.presetVersion === '1.5.0.4' && !c.includes(PATCH_TAG + ' P14-lock-migration')) {
+                let applied = 0;
+                c = c.replace(/^( +)if \(!inOldPack && oldNorm !== newNorm\) \{/gm, (_, pad) => {
+                    applied++;
+                    return [
+                        `/* ${PATCH_TAG} P14-lock-migration */`,
+                        `const oldVersion = bestOld?.preset?.extensions?.transam_console?.presetVersion;`,
+                        `const factoryLock = tid === 'ta-execution-lock' && ['1.5.0.1', '1.5.0.3'].includes(oldVersion)`,
+                        `  && oldNorm === newNorm.replace('<ta_source>→<ta_zh> pairs if bilingual else <ta_zh>', '<ta_zh>');`,
+                        `if (!inOldPack && !factoryLock && oldNorm !== newNorm) {`
+                    ].map(line => pad + line).join('\n');
+                });
+                if (applied !== 2) throw Error('[P14] 未找到执行锁自动和手动迁移分支');
+                consoleChanged = true;
+            }
+
             const r13b = replaceOnce(
                 c,
                 `    if (orderList) {\n      for (const item of orderList) {\n        const id = item?.identifier;\n        if (!id) continue;\n        if (id === 'ta-use-guide') { item.enabled = false; continue; }\n        if (map[id] !== undefined) item.enabled = Boolean(map[id]);\n      }\n    }\n    for (const p of (Array.isArray(targetPreset.prompts) ? targetPreset.prompts : [])) {\n      const id = taPid(p);\n      if (!id) continue;\n      if (id === 'ta-use-guide') { p.enabled = false; continue; }\n      if (map[id] !== undefined) p.enabled = Boolean(map[id]);\n    }`,
@@ -530,14 +584,23 @@ export function patchTransAmPreset(rawPreset) {
             );
             c = r13c.text; consoleChanged ||= r13c.changed;
 
-            const r13d = replaceOnce(
-                c,
-                `    if (newOrder) {\n      for (const item of newOrder) {\n        if (item.identifier === 'ta-use-guide') continue;\n        const o = oldOrder.find(x => x.identifier === item.identifier);\n        if (o && o.enabled !== undefined) {\n          item.enabled = o.enabled;\n          const tp = targetPreset.prompts.find(p => taPid(p) === item.identifier);\n          if (tp) tp.enabled = o.enabled;\n        }\n      }\n    } else {\n      for (const tp of targetPreset.prompts) {\n        const tid = taPid(tp);\n        if (tid === 'ta-use-guide') continue;\n        const o = oldOrder.find(x => x.identifier === tid);\n        if (o && o.enabled !== undefined) tp.enabled = o.enabled;\n      }\n    }`,
-                `    /* ${PATCH_TAG} P13d-migrate-skip-haro */\n    if (newOrder) {\n      for (const item of newOrder) {\n        if (item.identifier === 'ta-use-guide' || item.identifier === '${HARO_ENTRY_ID}') continue;\n        const o = oldOrder.find(x => x.identifier === item.identifier);\n        if (o && o.enabled !== undefined) {\n          item.enabled = o.enabled;\n          const tp = targetPreset.prompts.find(p => taPid(p) === item.identifier);\n          if (tp) tp.enabled = o.enabled;\n        }\n      }\n    } else {\n      for (const tp of targetPreset.prompts) {\n        const tid = taPid(tp);\n        if (tid === 'ta-use-guide' || tid === '${HARO_ENTRY_ID}') continue;\n        const o = oldOrder.find(x => x.identifier === tid);\n        if (o && o.enabled !== undefined) tp.enabled = o.enabled;\n      }\n    }`,
-                `${PATCH_TAG} P13d-migrate-skip-haro`,
-                'P13d:console-migrate-skip-haro'
-            );
-            c = r13d.text; consoleChanged ||= r13d.changed;
+            // 1.5.0.4 还保护 settled-premise 两个条目，保留作者的整段条件。
+            if (!c.includes(PATCH_TAG + ' P13d-migrate-skip-haro')) {
+                const start = c.indexOf('    if (newOrder) {\n      for (const item of newOrder) {');
+                const end = c.indexOf('if (o && o.enabled !== undefined) tp.enabled = o.enabled;', start);
+                if (start < 0 || end < 0) throw Error('[P13d] 未找到预设开关迁移循环');
+                let guards = 0;
+                const part = c.slice(start, end).replace(
+                    /if \((item\.identifier|tid) === 'ta-use-guide'([^\n]*?)\) continue;/g,
+                    (_, key, rest) => {
+                        guards++;
+                        return `if (${key} === 'ta-use-guide' || ${key} === '${HARO_ENTRY_ID}'${rest}) continue;`;
+                    }
+                );
+                if (guards !== 2) throw Error('[P13d] 迁移开关的两处分支未同时匹配');
+                c = c.slice(0, start) + `    /* ${PATCH_TAG} P13d-migrate-skip-haro */\n` + part + c.slice(end);
+                consoleChanged = true;
+            }
 
             const r13e = replaceOnce(
                 c,
@@ -746,7 +809,7 @@ async function reconcileOnMessageMutation(reason) {
     if (!isSameActiveChat()) return;
     const rows = bigSummaryRows(chat);
     // D4 + 第二轮#4: 按批次校验所有来源引用，避免单楼条目被删时漏掉同批其余隐藏楼层
-    if (reason === 'deleted') {
+    if (['deleted', 'edited', 'swiped'].includes(reason)) {
       const archived = new Map();
       for (const row of rows) {
         const mark = row.extra?.[bigSummaryKey];
@@ -805,14 +868,14 @@ async function reconcileOnMessageMutation(reason) {
           if (!isSameActiveChat()) return;
           for (const [batch, restoredFloors] of byBatch) {
             taNotifiedInvalidatedBatches.add(chatId + '::' + bookName + '::' + batch);
-            emitTaBridgeEvent('transam:summary-invalidated', { chatId, batch, restoredFloors, bookName });
+            emitTaBridgeEvent('transam:summary-invalidated', { chatId, batch, restoredFloors, bookName, reason });
           }
         }
       } else if (byBatch.size) {
         if (!isSameActiveChat()) return;
         for (const [batch, restoredFloors] of byBatch) {
           taNotifiedInvalidatedBatches.add(chatId + '::' + bookName + '::' + batch);
-          emitTaBridgeEvent('transam:summary-invalidated', { chatId, batch, restoredFloors, bookName });
+          emitTaBridgeEvent('transam:summary-invalidated', { chatId, batch, restoredFloors, bookName, reason });
         }
       }
     }
@@ -916,9 +979,10 @@ function refreshHaroBridgeCard() {
   if (meta) {
     if (online) {
       const st = typeof haro.status === 'function' ? haro.status() : haro;
-      const ruleStatusText = !haro.enabled ? '已暂停' : snap.modules.haroMemory
+      const ruleStatusText = !haro.enabled ? '已暂停' : haro.inlineBuildEnabled === false && snap.modules.haroMemory
+        ? '后台建图已开启，固定规则仍在注入' : haro.backgroundFallback ? '未配置副接口，实际为主模型内联' : snap.modules.haroMemory
         ? '已启用(深度4缓存)'
-        : (haro.inlineBuildEnabled === false ? '纯后台静默建图(主模型零注入)' : '已关闭');
+        : (haro.inlineBuildEnabled === false ? '纯后台静默建图(主模型零注入)' : '固定规则已关闭，改用动态规则');
       meta.textContent = '人物 ' + (st.npcCount || 0) + ' · 事实 ' + (st.factCount || 0) + ' · 规则拆分：' + ruleStatusText + ' · 历史窗口：三红 ' + snap.historyFloors + ' 楼';
     } else {
       meta.textContent = '未安装或未启用哈罗记忆库；ta-haro-memory 保持关闭，不影响三红正常使用。';
@@ -952,11 +1016,14 @@ haroCard.querySelector('[data-ta-haro-sync]').onclick = async () => {
   try {
     const res = await host.__haroMemory__?.syncTransam?.();
     if (typeof summaryStatus !== 'undefined' && summaryStatus) {
-      summaryStatus.textContent = res?.syncOutcome === 'synced'
-        ? '✓ 已增量同步三红大总结至哈罗记忆库。'
-        : (res?.syncOutcome === 'busy'
-            ? '三红大总结正在运行，本次未同步。'
-            : (res?.syncOutcome === 'aborted' ? '三红大总结同步已停止。' : '三红同步检查已完成。'));
+      const outcomes = {
+        synced: '✓ 已增量同步三红大总结至哈罗记忆库。',
+        already_covered: '✓ 现有归档已全部核验，无需重复建图。',
+        busy: '三红大总结正在运行，本次未同步。',
+        aborted: '三红大总结同步已停止。',
+        unverified: res?.units ? '归档尚未全部核验，请检查过期或待补的来源。' : '总结书暂无可核验的归档，未完成交接。'
+      };
+      summaryStatus.textContent = outcomes[res?.syncOutcome] || '三红同步检查已完成。';
     }
   } catch (err) {
     const msg = '同步至哈罗失败：' + (err?.message || String(err || '未知错误'));

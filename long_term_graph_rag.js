@@ -2772,12 +2772,13 @@ export class LongTermEpistemicGraph {
      * D5 / #10：三红某大总结批次因删楼失效后，保留已转换记忆记录供面板审计并标记 sourceDeleted（停用召回/注入），
      * 同时释放恢复楼层的覆盖标记、清理失效事实的 recallLog 并失效事件段缓存。
      */
-    markTransamBatchInvalidated(batchId, restoredFloors = []) {
+    markTransamBatchInvalidated(batchId, restoredFloors = [], currentStamp = null) {
         let markedEvents = 0;
         const invalidatedEventIds = new Set();
         const needle = batchId ? JSON.stringify(String(batchId)) : '';
         const restoredSet = new Set((Array.isArray(restoredFloors) ? restoredFloors : []).filter(Number.isInteger));
-        const hasOverlap = (refs) => restoredSet.size > 0 && Array.isArray(refs) && refs.some(([f]) => restoredSet.has(f));
+        const hasOverlap = (refs) => restoredSet.size > 0 && Array.isArray(refs) &&
+            refs.some(([f, stamp]) => restoredSet.has(f) && (currentStamp === null || stamp !== currentStamp));
         for (const ev of this.events.values()) {
             if (ev.backfill) {
                 const hitBatch = (batchId && (
@@ -2815,6 +2816,7 @@ export class LongTermEpistemicGraph {
         }
         let releasedCoverage = 0;
         for (const f of restoredSet) {
+            if (currentStamp !== null && this.coveredFloors.get(f) === currentStamp) continue;
             if (this.coveredFloors.delete(f)) releasedCoverage++;
             this.invalidateChaptersAtFloor(f);
         }
@@ -2823,6 +2825,11 @@ export class LongTermEpistemicGraph {
             this._episodeCache?.clear?.();
         }
         return { markedEvents, releasedCoverage };
+    }
+
+    // 编辑和切换分支也会改变归档来源。不能等控制台异步读完世界书才停用旧记忆。
+    invalidateChangedSources(floor, stamp) {
+        return this.markTransamBatchInvalidated('', [floor], stamp);
     }
 
     /**
@@ -2866,6 +2873,8 @@ export class LongTermEpistemicGraph {
             }
         }
 
+        // 等待向量接口期间，可能已经暂停建图、换页或切聊。写入前做最后一次校验。
+        if (options.beforeCommit?.() === false) return null;
         const rawParticipants = Array.isArray(event.participants) ? event.participants : null;
         // 先解析无歧义的本楼在场角色作为语境，再用语境消歧本楼里的泛称/共享别名（如「大叔」）
         const knownContextNpcs = rawParticipants

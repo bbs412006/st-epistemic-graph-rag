@@ -14,7 +14,7 @@ import { patchTransAmPreset, resolvePatchOutputPath } from '../tools/transam_bri
 const META = 'ta_big_summary_v1';
 const projectRoot = new URL('../', import.meta.url);
 const realPresets = new Map();
-for (const version of ['1.4.0.0', '1.4.1.2', '1.5.0.1', '1.5.0.3']) {
+for (const version of ['1.4.0.0', '1.4.1.2', '1.5.0.1', '1.5.0.3', '1.5.0.4']) {
     const file = new URL(`../dist/TRANS-AM-v${version}-haro.json`, import.meta.url);
     if (fs.existsSync(file)) realPresets.set(version, JSON.parse(fs.readFileSync(file, 'utf8')));
 }
@@ -237,6 +237,8 @@ let syntheticConsole;
         event_types: {
             CHAT_CHANGED: 'chat_changed',
             MESSAGE_RECEIVED: 'message_received',
+            MESSAGE_EDITED: 'message_edited',
+            MESSAGE_SWIPED: 'message_swiped',
             MESSAGE_DELETED: 'message_deleted',
             CHAT_COMPLETION_SETTINGS_READY: 'chat_completion_settings_ready'
         },
@@ -585,6 +587,186 @@ let syntheticConsole;
         await assert.rejects(() => mountedActions.repairNpc('沈星', 'full'), /删楼|换页|编辑/, '#4: 在途删楼导致 refs 偏移时必须拒绝按旧下标落盘');
         context.generateRaw = undefined;
         context.loadWorldInfo = undefined;
+    }
+
+    // 1.5.0.4 联动回归。调用真实酒馆事件处理器，仅替换模型和世界书接口。
+    {
+        Object.assign(sandbox, await import('../lore_profile_sync.js'));
+        const cfg = settings['st-epistemic-graph-rag'];
+        Object.assign(cfg, {
+            enabled: true, speakerMode: 'manual', activeSpeaker: '沈星', autoSeedProfileFromLore: false,
+            maskAbsentHistory: true, transamArchivePolicy: 'strict', isolationMode: 'strict',
+            summaryApi: { mode: 'tavern' }, realtimeBuildMode: 'hybrid'
+        });
+        const graph = graphInstance;
+        const fresh = async id => {
+            Object.assign(context, { chatId: id, chat: [], chatMetadata: {} });
+            await handlers.get('chat_changed')();
+        };
+        const send = async (floor, row, event = 'message_received') => {
+            context.chat[floor] = row;
+            await handlers.get(event)(floor);
+        };
+        const assistant = mes => ({ name: '沈星', is_user: false, mes, extra: {} });
+        const dataFor = content => ({
+            present: ['沈星'], facts: [{ id: 'badge', content, isSecret: true }],
+            grants: [{ npcId: '沈星', factId: 'badge', sourceType: 'ACTOR' }]
+        });
+        const delta = str => '<ta_zh>' + str + '</ta_zh><ta_graph_delta>' +
+            JSON.stringify(dataFor(str)) + '</ta_graph_delta>';
+        const run = async (type = 'normal') => {
+            const rows = context.chat.map(m => ({ ...m }));
+            await sandbox.epistemicGraphInterceptor(rows, 8192, () => {}, type);
+            return rows;
+        };
+        const facts = () => [...graph.facts.values()].map(f => f.content);
+        const outgoing = async (...messages) => {
+            const data = { type: 'normal', messages };
+            await handlers.get('chat_completion_settings_ready')(data);
+            return JSON.stringify(data.messages);
+        };
+        await fresh('scope-and-continue');
+        const old = delta('沈星获得蓝徽章。');
+        await send(0, assistant(old));
+        const firstId = graph.facts.keys().next().value;
+        await send(0, assistant(old));
+        await send(0, assistant(old + '<ta_resolve>[]</ta_resolve>'));
+        assert.deepEqual([...graph.facts.keys()], [firstId], '重复接收和只追加收尾都必须保留同一事实 ID');
+        assert.equal(graph.coveredFloors.get(0), backfill.floorStamp(context.chat[0]));
+        const h = sandbox.__haroMemory__;
+        assert.match(h.historySummary(context.chatId, 0, '全知稿'), /蓝徽章/);
+        assert.equal(h.historySummary('other', 0, '全知稿'), '');
+        cfg.activeSpeaker = '陆离';
+        assert.equal(h.historySummary(context.chatId, 0, '蓝徽章'), '');
+        assert.doesNotMatch(await outgoing({ role: 'system', content: '蓝徽章', __taHistoryBackfilled: true }), /蓝徽章/);
+        cfg.activeSpeaker = '沈星';
+        for (const tail of ['<ta_graph_delta>{"facts":[', '<ta_graph_delta>{"facts":[]}</ta_graph_delta>']) {
+            context.chat.push(assistant('<ta_zh>抵达车站。</ta_zh>' + tail));
+            const continued = await run('continue');
+            assert.ok(continued.at(-1).mes.endsWith(tail));
+            assert.doesNotMatch(continued[0].mes, /graph_delta/);
+            context.chat.pop();
+        }
+        await send(0, assistant(delta('沈星拿到黄徽章。')));
+        assert.deepEqual(facts(), ['沈星拿到黄徽章。'], '同楼增量发生实质变化应替换旧事实');
+        const edited = assistant(delta('沈星获得红徽章。'));
+        edited.extra.transam_history_window = { original: old, compact: '<ta_record>旧摘要</ta_record>' };
+        await send(0, edited, 'message_edited');
+        await send(1, { ...assistant(delta('粘贴的示例')), is_user: true }, 'message_edited');
+        assert.deepEqual(facts(), ['沈星获得红徽章。']);
+        assert.equal(graph.coveredFloors.get(0), backfill.floorStamp(edited));
+        const swiped = { ...assistant('折叠稿'), swipe_id: 1, swipe_info: [null, {
+            extra: { transam_history_window: { compact: '折叠稿', original: delta('沈星获得新徽章。') } }
+        }] };
+        await send(0, swiped, 'message_swiped');
+        assert.deepEqual(facts(), ['沈星获得新徽章。']);
+
+        for (const event of ['message_edited', 'message_swiped']) {
+            await fresh('archive-' + event);
+            const original = { ...assistant('沈星获得了蓝徽章。'), is_system: true, extra: { [META]: { batch: 'b1', floor: 0 } } };
+            const refs = [[0, backfill.floorStamp(original)]];
+            context.chat = [original, assistant('沈星去了民宿。')];
+            await graph.ingestEvent({
+                event: { id: 'archive', messageId: 1, participants: ['沈星'], backfill: {
+                    refs, usable: true, archiveComplete: true, contributingBatches: ['b1']
+                } },
+                facts: dataFor(original.mes).facts, epistemicGrants: dataFor(original.mes).grants
+            });
+            graph.events.set('other', { id: 'other', backfill: { refs: [[1, 'untouched']] } });
+            const fact = graph.facts.get('badge');
+            assert.equal(graph.isFactSourceDeleted(fact), false);
+            await send(0, { ...original, mes: '没有获颁任何徽章。', swipe_id: 1 }, event);
+            assert.equal(graph.isFactSourceDeleted(fact), true, event + ' 必须在三红通知前停用过期归档');
+            assert.ok(!graph.events.get('other').backfill.sourceDeleted);
+        }
+
+        await fresh('empty-book');
+        context.chat = [assistant('沈星在门口微笑。')];
+        context.chatMetadata = { [META]: { book: 'demo' } };
+        context.loadWorldInfo = async () => ({ entries: {} });
+        emitBridge('transam:big-summary-batch', { chatId: context.chatId, batch: 'demo1', floors: [0], count: 1, bookName: 'demo' });
+        const sync = await mountedActions.syncTransam();
+        assert.equal(sync.syncOutcome, 'unverified');
+        assert.equal(sandbox.__haroMemory__.pendingSync?.batch, 'demo1');
+        const archive = content => ({ role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\nAUTHORITATIVE HISTORICAL CONTINUITY\n' + content });
+        for (const load of [async () => null, async () => ({ entries: { broken: null } }), async () => { throw Error('故障注入'); }, async () => {
+            context.chatMetadata[META].book = 'changed';
+            return { entries: {} };
+        }]) {
+            context.loadWorldInfo = load;
+            assert.doesNotMatch(await outgoing(archive('秘密')), /秘密/);
+        }
+        context.loadWorldInfo = async () => ({ entries: {} });
+        cfg.hideUnresolvedLedger = true;
+        for (const policy of ['compatible', 'annotated', 'strict']) {
+            cfg.transamArchivePolicy = policy;
+            const ledger = '【当前未决定事项】\n- 请归还印章';
+            for (const prefix of ['', '此前的剧情。\n\n']) {
+                assert.doesNotMatch(await outgoing(archive(prefix + ledger), {
+                    role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\n[ACTIVE PENDING LEDGER — READ-ONLY BOOKKEEPING]\n- 请归还印章'
+                }), /印章/);
+            }
+        }
+
+        cfg.realtimeBuildMode = 'background';
+        await fresh('silent');
+        assert.equal(sandbox.__haroMemory__.backgroundFallback, true);
+        assert.equal(sandbox.__haroMemory__.inlineBuildEnabled, true);
+        cfg.summaryApi = { mode: 'profile', profileId: 'test' };
+        mockBridge.modules.haroMemory = false;
+        const drain = () => vm.runInNewContext('silentExtractChain', sandbox);
+        const failures = () => mountedActions.getState().inspector.silentFailures;
+        let release;
+        const request = new Promise(resolve => { release = resolve; });
+        let started = false;
+        sandbox.generateSummary = () => { started = true; return request; };
+        await send(0, assistant('<ta_zh>沈星捡到车票。</ta_zh>'));
+        assert.equal(started, true);
+        toggleEnabled.call({ checked: false });
+        await send(1, assistant(old));
+        release(JSON.stringify(dataFor('沈星捡到车票。')));
+        await drain();
+        assert.equal(graph.facts.size, 0, '暂停期间的收楼与在途副接口均不得写入');
+        toggleEnabled.call({ checked: true });
+        const embedder = graph.embedder;
+        graph.embedder = { embedTexts: async () => {
+            toggleEnabled.call({ checked: false });
+            toggleEnabled.call({ checked: true });
+            return [];
+        } };
+        await send(1, assistant(old));
+        graph.embedder = embedder;
+        assert.equal(graph.facts.size, 0, '向量等待期间暂停再恢复也应取消本次提交');
+        sandbox.generateSummary = async () => '{}';
+        await send(1, assistant('<ta_zh>沈星买了茶。</ta_zh><ta_graph_delta>{}</ta_graph_delta>'));
+        await drain();
+        assert.equal(graph.coveredFloors.has(1), false);
+        assert.equal(failures()[0]?.floor, 1, '空对象不能阻止补抽，补抽失败应显示楼层');
+        sandbox.generateSummary = async () => { throw Error('模拟接口故障'); };
+        await send(2, assistant('<ta_zh>沈星离开了。</ta_zh>'));
+        await drain();
+        assert.equal(failures().length, 2);
+        context.chat[2].mes = '换成其它剧情';
+        assert.equal(failures().length, 1);
+        sandbox.generateSummary = async () => JSON.stringify(dataFor('沈星买了茶。'));
+        assert.equal(mountedActions.retrySilentFailures(), 1);
+        await drain();
+        assert.deepEqual(facts(), ['沈星买了茶。']);
+        assert.equal(failures().length, 0);
+        sandbox.generateSummary = async () => '{"facts":[],"grants":[]}';
+        await send(3, assistant('<ta_zh>无事发生。</ta_zh>'));
+        await drain();
+        assert.equal(failures().length, 0, '明确的空数组不应触发错误提醒');
+
+        cfg.summaryApi = { mode: 'tavern' };
+        cfg.realtimeBuildMode = 'hybrid';
+        delete sandbox.__taCoreKernel__;
+        delete sandbox.__taBridge__;
+        context.chatMetadata = { [META]: { book: 'old' } };
+        await run();
+        const diag = mountedActions.getState().inspector.transam;
+        assert.ok(diag.detected && !diag.live && !diag.coordinated);
+        assert.doesNotMatch(prompts.get('epistemic_graph_rag_build') || '', /TRANS-AM SLOT 8/);
     }
 }
 
@@ -951,6 +1133,44 @@ host[slot]={dispose,switchTier:switchTierImmediately};
             }
         };
 
+        // 干净检出也要执行窗口外摘要和自动续写的实际补丁逻辑。
+        const scopedInput = structuredClone(syntheticPreset);
+        const scripts = scopedInput.extensions.tavern_helper.scripts;
+        scripts[0].content += `
+function collect(activeRows) {
+    const results = [];
+    for (let i = 0; i < activeRows.length; i++) {
+        const row = activeRows[i];
+        const summary = extractRowSummary(activeRows, i);
+        if (!summary) continue;
+        const floorNo = row.message_id + 1;
+        results.push({ __taHistoryBackfilled: true, floorNo, summary });
+    }
+    return results;
+}`;
+        scripts.push({ name: 'continue', content: `
+const inspectIncomplete = text => {
+    const cleanForMvu = text, zhIncomplete = false, mvuCut = false, hasMvuTrace = false;
+    return { incomplete: zhIncomplete || mvuCut, mvuCut: !zhIncomplete && mvuCut, hasMvuTrace };
+};` });
+        const scopedPreset = patchTransAmPreset(scopedInput).preset;
+        const patchedScripts = scopedPreset.extensions.tavern_helper.scripts;
+        const haro = { enabled: true, historySummary: (chat, i) => chat === 'chat' && i === 3 ? '公开' : '' };
+        const collect = new Function('safeParentDoc', 'context', 'extractRowSummary',
+            patchedScripts[0].content + '\nreturn collect;'
+        )(() => ({ defaultView: { __haroMemory__: haro } }), () => ({ getCurrentChatId: () => 'chat' }), () => '原文秘密');
+        const rows = [{ message_id: 2 }, { message_id: 3 }];
+        assert.deepEqual(collect(rows), [{ __taHistoryBackfilled: true, __taHaroScoped: true, floorNo: 4, summary: '公开' }]);
+        delete haro.historySummary;
+        assert.deepEqual(collect(rows), [], '无法逐楼核验不能放回全知摘要');
+        haro.enabled = false;
+        assert.equal(collect(rows).length, 2);
+        const inspect = new Function(patchedScripts.at(-1).content + '\nreturn inspectIncomplete;')();
+        assert.equal(inspect('<TA_GRAPH_DELTA >{"facts":[').incomplete, true);
+        assert.equal(inspect('<ta_graph_delta>{}</ta_graph_delta>').incomplete, false);
+        assert.deepEqual(patchTransAmPreset(scopedPreset).preset, scopedPreset);
+
+
         const first = patchTransAmPreset(syntheticPreset);
         assert.equal(first.report.applied.length, 9, '#18/P12: 含格式护栏的合成夹具必须命中全部 9 组补丁');
         const second = patchTransAmPreset(first.preset);
@@ -1037,6 +1257,33 @@ host[slot]={dispose,switchTier:switchTierImmediately};
                 patched.extensions.transam_console.tierPacks[packName]['ta-output-integrity'].includes('HARO CONTINUE:'),
                 `${filename}: R2-#16 tierPacks.${packName} 必须保留 HARO CONTINUE 规则`
             );
+        }
+        if (version === '1.5.0.4') {
+            const scripts = patched.extensions.tavern_helper.scripts;
+            const consoleCode = scripts.find(s => s.content.includes('P14-lock-migration')).content;
+            assert.equal(patched.extensions.transam_console.idleGuardDefaultsByTier['4C'].idleMidSec, '400');
+            for (const id of ['ta-settled-premise-user', 'ta-settled-premise-ack']) {
+                assert.ok(patched.prompts.some(p => p.identifier === id));
+                assert.ok(consoleCode.includes("item.identifier === '" + id + "'"));
+                assert.ok(consoleCode.includes("tid === '" + id + "'"));
+            }
+            const locks = [...consoleCode.matchAll(/const oldVersion = bestOld\?\.preset[^;]+;\s+const factoryLock = [^;]+;/g)];
+            assert.equal(locks.length, 2);
+            const actualLock = patched.prompts.find(p => p.identifier === 'ta-execution-lock').content;
+            const priorLock = actualLock.replace('<ta_source>→<ta_zh> pairs if bilingual else <ta_zh>', '<ta_zh>');
+            assert.notEqual(actualLock, priorLock);
+            for (const [code] of locks) {
+                const official = new Function('bestOld', 'tid', 'newNorm', 'oldNorm', code + 'return factoryLock;');
+                const old = { preset: { extensions: { transam_console: { presetVersion: '1.5.0.3' } } } };
+                assert.ok(official(old, 'ta-execution-lock', actualLock, priorLock));
+                assert.ok(!official(old, 'ta-execution-lock', actualLock, priorLock + '手改'));
+            }
+            const auto = scripts.find(s => s.content.includes('P14-continue')).content;
+            const inspect = new Function('enabled', auto.slice(auto.indexOf('const inspectIncomplete ='), auto.indexOf('const cancel =')) +
+                '\nreturn inspectIncomplete;')(() => false);
+            assert.equal(inspect('<ta_zh>抵达。</ta_zh><ta_graph_delta>{"facts":[').incomplete, true);
+            assert.equal(inspect('<ta_zh>抵达。</ta_zh><ta_graph_delta>{}</ta_graph_delta>').incomplete, false);
+            assert.equal(inspect('<ta_zh>抵达。</ta_zh><think><ta_graph_delta></think>').incomplete, false);
         }
         // 再次运行补丁脚本确认严格幂等
         const second = patchTransAmPreset(patched);
@@ -1512,6 +1759,22 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         emittedEvents.length = 0;
         await rt.reconcileOnMessageMutation('deleted');
         assert.equal(emittedEvents.length, 0, 'R2-#4: 已通知过且无存活楼层的失效批次不得在后续无关删楼时重复派发');
+
+        for (const reason of ['edited', 'swiped']) {
+            chatRows = ['新内容', 'M1'].map((message, floor) => ({
+                message_id: floor, message, is_hidden: true, extra: { [META]: { batch: reason, floor } }
+            }));
+            bookEntries = [{ enabled: true, content: 'E', extra: {
+                [META]: { batch: reason, index: 0, source: [[0, 'fp:M0'], [1, 'fp:M1']] }
+            } }];
+            emittedEvents.length = 0;
+            await rt.reconcileOnMessageMutation(reason);
+            assert.ok(chatRows.every(row => !row.is_hidden && !row.extra[META]));
+            assert.equal(emittedEvents.length, 1);
+            assert.equal(emittedEvents[0].detail.reason, reason);
+            assert.deepEqual(emittedEvents[0].detail.restoredFloors, [0, 1]);
+        }
+
 
         // R2-#2: setChatMessages 等待期间切换聊天到 chat-B -> 绝不可在 chat-B 加载后继续发出 chat-A 的失效事件
         activeChatId = 'chat-A';

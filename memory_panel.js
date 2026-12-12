@@ -740,7 +740,7 @@ function settingsTabHtml(state = {}) {
             <span>实时建图方式（双轨）</span>
             <select class="text_pole" data-config-field="realtimeBuildMode">
               <option value="hybrid" ${(!s.realtimeBuildMode || s.realtimeBuildMode === 'hybrid') ? 'selected' : ''}>混合兜底（主模型写则直吃，漏写由副 API 后台补抽 · 推荐）</option>
-              <option value="background" ${s.realtimeBuildMode === 'background' ? 'selected' : ''}>纯后台静默（零建图规则注入主模型，由副 API 异步建图）</option>
+              <option value="background" ${s.realtimeBuildMode === 'background' ? 'selected' : ''}>纯后台静默（未配置副接口时使用主模型内联）</option>
               <option value="inline" ${s.realtimeBuildMode === 'inline' ? 'selected' : ''}>经典主模型内联（单次生成，零额外请求）</option>
             </select>
           </label>
@@ -2073,6 +2073,12 @@ async function handleClick(event) {
             refreshMemoryPanel();
             return;
         }
+        if (action === 'retrySilentFailures') {
+            if (isApiDirty()) return;
+            const count = actions.retrySilentFailures();
+            setNotice(count ? `已安排重试 ${count} 楼` : '没有可重试的原始楼层', count ? 'info' : 'warn');
+            return;
+        }
         if (action === 'inspectTransam' || action === 'syncTransam') {
             if (action === 'syncTransam' && (isApiDirty() || !globalThis.confirm('检测并补齐三红大总结中缺失的楼层？实时已全覆盖的归档会自动跳过，不重复消耗 API。'))) return;
             const report = await (action === 'inspectTransam' ? actions.inspectTransam() : actions.syncTransam());
@@ -2101,6 +2107,8 @@ async function handleClick(event) {
                 setNotice('✓ 实时图谱已全覆盖，无需重复抽取', 'ok');
             } else if (report?.syncOutcome === 'synced') {
                 setNotice('✓ 三红缺口已补齐并完成交接', 'ok');
+            } else if (report?.syncOutcome === 'unverified') {
+                setNotice(report.units ? '归档尚未全部核验，请检查待补或过期的来源' : '总结书暂无可核验的归档，未完成交接', 'warn');
             } else if (report?.syncOutcome === 'busy') {
                 setNotice('三红大总结正在运行，本次未同步', 'warn');
             } else if (report?.syncOutcome === 'aborted') {
@@ -2867,7 +2875,8 @@ function bindPanel() {
 function renderTransamPillsHtml(ta, settings = null) {
     if (!ta) return '<span class="egm-ta-pill">未打开聊天</span>';
     const pills = [];
-    pills.push(`<span class="egm-ta-pill ${ta.detected ? 'is-ok' : ''}">核心：${ta.detected ? (ta.patched ? '已联调 v1' : '已检测') : '未检测'}</span>`);
+    const historical = ta.live === false && ta.detected;
+    pills.push(`<span class="egm-ta-pill ${ta.detected && !historical ? 'is-ok' : ''}">核心：${historical ? '仅历史记录' : ta.detected ? (ta.patched ? '已联调 v1' : '已检测') : '未检测'}</span>`);
     if (ta.activeTier) {
         const style = ta.tierColor ? ` style="border-color:${escapeHtml(ta.tierColor)};color:${escapeHtml(ta.tierColor)};"` : '';
         pills.push(`<span class="egm-ta-pill is-accent"${style}>档位：${escapeHtml(ta.activeTier)}${ta.presetVersion ? ` (${escapeHtml(ta.presetVersion)})` : ''}</span>`);
@@ -2902,10 +2911,18 @@ function renderTransamPillsHtml(ta, settings = null) {
         if (rep.stale > 0) extra.push(`过期 ${rep.stale}`);
         pills.push(`<span class="egm-ta-pill ${clean ? 'is-ok' : 'is-warn'}">归档交接：${rep.converted || 0}/${rep.units}${extra.length ? ` · ${extra.join(' · ')}` : ''}</span>`);
     }
-    if (ta.modules?.haroMemory) {
+    if (settings?.enabled === false) {
+        pills.push('<span class="egm-ta-pill">建图：已暂停</span>');
+    } else if (settings?.realtimeBuildMode === 'background' && (settings?.summaryApi?.mode || 'tavern') === 'tavern') {
+        pills.push('<span class="egm-ta-pill is-warn">未配置副接口，当前使用主模型内联建图</span>');
+    } else if (ta.modules?.haroMemory && settings?.realtimeBuildMode === 'background') {
+        pills.push('<span class="egm-ta-pill is-warn">后台建图已开启，固定规则仍在注入</span>');
+    } else if (ta.modules?.haroMemory) {
         pills.push(`<span class="egm-ta-pill is-ok">规则拆分：已启用</span>`);
-    } else if (ta.patched && settings?.realtimeBuildMode === 'background' && (settings?.summaryApi?.mode || 'tavern') !== 'tavern') {
+    } else if (settings?.realtimeBuildMode === 'background') {
         pills.push(`<span class="egm-ta-pill is-info">建图：纯后台副API静默</span>`);
+    } else if (ta.patched && ta.modules?.haroMemory === false) {
+        pills.push('<span class="egm-ta-pill">固定规则已关闭，使用完整动态规则</span>');
     }
     if (ta.modules?.cotBrief) pills.push(`<span class="egm-ta-pill is-info">预写：思维链</span>`);
     if (ta.mvuMode === 'external') pills.push(`<span class="egm-ta-pill is-info">MVU：外部二次更新</span>`);
@@ -2919,6 +2936,12 @@ function renderBridgeBanner(panel, inspector) {
     if (!banner) return;
     const ta = inspector?.transam || {};
     const rows = [];
+    if (inspector?.silentFailures?.length) {
+        const failed = inspector.silentFailures;
+        const details = failed.slice(0, 4).map(f => `第 ${f.floor} 楼（${f.reason}）`).join('、');
+        rows.push(`<div class="egm-banner-row is-warn"><span>后台建图失败 ${failed.length} 楼 · ${escapeHtml(details)}</span>
+          <button class="menu_button egm-btn-sm" type="button" data-action="retrySilentFailures">重试失败楼层</button></div>`);
+    }
     if (ta.pendingSync) {
         const gapCount = Array.isArray(ta.pendingSync.gapFloors) ? ta.pendingSync.gapFloors.length : 0;
         const msgText = gapCount > 0
@@ -2952,7 +2975,7 @@ function renderBridgeBanner(panel, inspector) {
     if (Array.isArray(ta.invalidatedBatches) && ta.invalidatedBatches.length > 0) {
         const latest = ta.invalidatedBatches[ta.invalidatedBatches.length - 1];
         rows.push(`<div class="egm-banner-row is-warn">
-          <span>⚠️ 三红批次「${escapeHtml(latest.batch || '?')}」因删楼失效，已恢复 ${Array.isArray(latest.restoredFloors) ? latest.restoredFloors.length : 0} 楼原文；哈罗对应记忆已保留并标为来源失效。</span>
+          <span>⚠️ 三红批次「${escapeHtml(latest.batch || '?')}」因来源变化失效，已恢复 ${Array.isArray(latest.restoredFloors) ? latest.restoredFloors.length : 0} 楼原文；哈罗对应记忆已保留并标为来源失效。</span>
           <div class="egm-actions">
             <button class="menu_button egm-btn-sm" type="button" data-action="dismissInvalidated">知道了</button>
           </div>
@@ -3050,7 +3073,7 @@ function renderOverviewTab(panel, state) {
         if (ta.report?.stale > 0) todos.push(`<li>🔄 有 ${ta.report.stale} 条已转换三红总结已过期，建议同步更新。</li>`);
         if (ta.report?.stalePersonalRepair > 0) todos.push(`<li>👤 有 ${ta.report.stalePersonalRepair} 条单人物总结补缺已过期，建议核对。</li>`);
         if (ta.report?.graphAudit?.totals?.issues > 0) todos.push(`<li>🚨 图谱体检检测到 ${ta.report.graphAudit.totals.issues} 项结构异常，建议点击「快速记忆体检」核查。</li>`);
-        if (ta.invalidatedBatches?.length) todos.push(`<li>🗑️ 有 ${ta.invalidatedBatches.length} 个三红批次因删楼失效，相关记忆已标为来源已删。</li>`);
+        if (ta.invalidatedBatches?.length) todos.push(`<li>🗑️ 有 ${ta.invalidatedBatches.length} 个三红批次因来源变化失效，相关记忆已标为来源已删。</li>`);
         if (Number(inspector.legacyVectorCount) > 0) todos.push(`<li>🧲 有 ${inspector.legacyVectorCount} 条旧版未绑定向量等待认领。</li>`);
         todosNode.innerHTML = todos.length
             ? `<ul class="egm-todo-list">${todos.join('')}</ul>`

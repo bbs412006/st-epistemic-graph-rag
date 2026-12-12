@@ -10,7 +10,7 @@ function hash(text, value = 2166136261) {
 }
 export function rowData(m) {
     const swipe = m.swipe_info?.[m.swipe_id ?? 0];
-    const extra = { ...m.extra, ...swipe };
+    const extra = { ...m.extra, ...swipe?.extra, ...swipe };
     const backup = extra.transam_history_window;
     const text = m.mes === backup?.compact && typeof backup?.original === 'string' ? backup.original : m.mes ?? '';
     const role = m.extra?.type === 'narrator' ? (m.is_user ? 'unknown' : 'system') : (m.is_user ? 'user' : 'assistant');
@@ -1924,11 +1924,19 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
     let book = null;
     if (name && typeof ctx.loadWorldInfo === 'function') {
         const chatId = ctx.chatId;
-        book = await ctx.loadWorldInfo(name);
-        // 第三轮#5: 仅在聊天已切换或总结书绑定变化时中止；若世界书不可读（book 为 null），继续按无回执状态执行 strict/annotated 策略
+        try {
+            book = await ctx.loadWorldInfo(name);
+            if (book && (!book.entries || typeof book.entries !== 'object' ||
+                Object.values(book.entries).some(entry => !entry || typeof entry !== 'object'))) {
+                book = null;
+            }
+        } catch {
+            // 请求失败等同于没有可核验的回执，继续执行严格隔离和待决过滤。
+            book = null;
+        }
+        // 切聊或解绑时丢弃读到的数据，仍需完成原请求的过滤。
         if ((ctx.getCurrentChatId?.() || ctx.chatId) !== chatId || summaryBook(ctx) !== name) {
-            if (toRemove.size) data.messages = data.messages.filter(m => !toRemove.has(m));
-            return;
+            book = null;
         }
     }
 
@@ -1946,7 +1954,10 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
 
     for (const message of bodyMessages) {
         let headerEnd = message.content.indexOf('\n', marker.length);
-        if (headerEnd < 0) continue;
+        if (headerEnd < 0) {
+            if (strictArchive) toRemove.add(message);
+            continue;
+        }
         // #2 双保险：兼容独立占一行的 HARO EPISTEMIC PRECEDENCE 说明，将其纳入 header 不污染第一段归档正文
         let bodyStart = headerEnd + 1;
         if (message.content.slice(bodyStart).startsWith('HARO EPISTEMIC PRECEDENCE:')) {
@@ -1961,8 +1972,8 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
         const isCrossChat = header.includes('AUTHORITATIVE CROSS-CHAT CONTINUITY ARCHIVE');
         if (isCrossChat) crossChatArchive = true;
 
-        const ledgerIndex = body.indexOf('\n\n【当前未决定事项');
-        const ledger = ledgerIndex < 0 ? '' : body.slice(ledgerIndex + 2);
+        const ledgerIndex = body.search(/(?:^|\n\s*\n)【当前未决定事项/);
+        const ledger = ledgerIndex < 0 ? '' : body.slice(ledgerIndex).trimStart();
         let archive = '\n\n' + (ledgerIndex < 0 ? body : body.slice(0, ledgerIndex)) + '\n\n';
         let changed = false;
 
@@ -1986,10 +1997,7 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
 
         const hasRemainingArchive = archive.trim().length > 0;
         if (hasRemainingArchive) unknownArchive = true;
-        if (strictArchive && hasRemainingArchive && !isCrossChat) {
-            archive = '';
-            changed = true;
-        } else if (strictArchive && hasRemainingArchive && isCrossChat) {
+        if (strictArchive && hasRemainingArchive) {
             archive = '';
             changed = true;
         } else if ((annotateArchive || isCrossChat) && hasRemainingArchive && !archive.includes('【作者视角背景标注：')) {
@@ -2014,7 +2022,7 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
         data.messages = data.messages.filter(m => !toRemove.has(m));
     }
 
-    const base = book ? inspectTransamArchive(ctx, name, book, graph, { requireKnowledge }) : {
+    const base = book ? inspectTransamArchive(ctx, name, book, graph, { requireKnowledge, storyFilter }) : {
         book: name || '',
         validSources: 0,
         units: 0,
