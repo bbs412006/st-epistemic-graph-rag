@@ -1,3 +1,5 @@
+import { TRANSAM_GRAPH_RAG_MARKER, TRANSAM_BIG_SUMMARY_MARKER, getTransAmBridge, readTransAmKernelState } from './transam_bridge.js';
+
 const sessionKeys = new Map();
 
 const VALID_API_FORMATS = new Set(['auto', 'openai', 'google']);
@@ -85,6 +87,8 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
         out.apiFormat = rawFormat;
         out.model = String(config.model || '').trim();
         if (!out.model && !options?.allowEmptyModel) throw new Error('请填写模型名称');
+        // Explicit user opt-in: persisted credential belongs to this exact provider config.
+        if (typeof config.savedApiKey === 'string' && config.savedApiKey.trim()) out.savedApiKey = config.savedApiKey.trim();
     }
     if (config.rememberSession === true) out.rememberSession = true;
     if (kind === 'summary' && typeof config.customSystemPrefix === 'string' && config.customSystemPrefix.trim()) {
@@ -93,26 +97,108 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
     return out;
 }
 
+export { TRANSAM_GRAPH_RAG_MARKER, TRANSAM_BIG_SUMMARY_MARKER };
+
+export function detectTransAmBridge(env = globalThis) {
+    return getTransAmBridge(env);
+}
+
 export function detectTransAmKernel(env = globalThis) {
+    return readTransAmKernelState(env).active;
+}
+
+function normalizeImportedBaseUrl(rawUrl) {
+    const raw = String(rawUrl || '').trim();
+    if (!raw) return '';
     try {
-        if (env?.__taCoreKernel__) return true;
-    } catch { /* ignore */ }
-    try {
-        if (env?.window?.__taCoreKernel__) return true;
-    } catch { /* ignore */ }
-    try {
-        if (env?.window?.top?.__taCoreKernel__) return true;
-    } catch { /* ignore cross-origin */ }
-    return false;
+        const u = new URL(raw);
+        let p = u.pathname.replace(/\/+$/, '');
+        p = p.replace(/\/chat\/completions$/i, '');
+        p = p.replace(/\/embeddings$/i, '');
+        p = p.replace(/\/models\/[^/]+:(?:generateContent|streamGenerateContent|embedContent|batchEmbedContents)$/i, '');
+        p = p.replace(/\/models$/i, '');
+        u.pathname = p || '/';
+        u.search = '';
+        u.hash = '';
+        return u.toString().replace(/\/+$/, '');
+    } catch {
+        return raw
+            .replace(/\/+$/, '')
+            .replace(/\/chat\/completions$/i, '')
+            .replace(/\/embeddings$/i, '')
+            .replace(/\/models\/[^/]+:(?:generateContent|streamGenerateContent|embedContent|batchEmbedContents)$/i, '')
+            .replace(/\/models$/i, '');
+    }
+}
+
+/**
+ * 读取三红控制台大总结副 API 配置（只读，不修改三红存储）。
+ * 兼容 ta_big_summary_v1:settings 与旧版 __TA_BIG_SUMMARY_V1__:settings。
+ */
+export function readTransAmSummaryApiConfig(env = globalThis) {
+    const storages = [];
+    const pushStore = (candidate) => {
+        try {
+            if (candidate && typeof candidate.getItem === 'function' && !storages.includes(candidate)) {
+                storages.push(candidate);
+            }
+        } catch { /* ignore cross-origin */ }
+    };
+    try { pushStore(env?.localStorage); } catch { /* ignore */ }
+    try { pushStore(env?.window?.localStorage); } catch { /* ignore */ }
+    try { pushStore(env?.window?.top?.localStorage); } catch { /* ignore */ }
+
+    const keys = ['ta_big_summary_v1:settings', '__TA_BIG_SUMMARY_V1__:settings'];
+    for (const store of storages) {
+        for (const key of keys) {
+            let raw = null;
+            try { raw = store.getItem(key); } catch { continue; }
+            if (!raw || typeof raw !== 'string') continue;
+            let saved = null;
+            try { saved = JSON.parse(raw); } catch { continue; }
+            if (!saved || typeof saved !== 'object' || Array.isArray(saved)) continue;
+            const connections = saved.connections && typeof saved.connections === 'object' && !Array.isArray(saved.connections)
+                ? saved.connections
+                : {};
+            const profile = (connections.custom && typeof connections.custom === 'object')
+                ? connections.custom
+                : saved;
+            const baseUrl = normalizeImportedBaseUrl(profile.apiurl || profile.baseUrl || '');
+            const model = String(profile.model || '').trim();
+            const apiKey = String(profile.key || profile.apiKey || '').trim();
+            if (!baseUrl && !model) continue;
+            const rawFmt = String(profile.apiFormat || '').trim().toLowerCase();
+            const apiFormat = VALID_API_FORMATS.has(rawFmt)
+                ? rawFmt
+                : (rawFmt.includes('gemini') || rawFmt.includes('google') ? 'google' : (rawFmt.includes('openai') ? 'openai' : 'auto'));
+            return {
+                available: true,
+                sourceKey: key,
+                sourceMode: saved.mode === 'custom' ? 'custom' : 'main',
+                mode: 'openai-compatible',
+                baseUrl,
+                model,
+                apiKey,
+                apiFormat
+            };
+        }
+    }
+    return null;
 }
 
 export function buildBackfillSystemPrompt(
     baseRules,
-    { mode = 'tavern', customSystemPrefix = '', useTransAmBridge = true, kernelDetected = detectTransAmKernel() } = {}
+    {
+        mode = 'tavern',
+        customSystemPrefix = '',
+        useTransAmBridge = true,
+        kernelDetected = detectTransAmKernel(),
+        legacyBigSummaryMarker = false
+    } = {}
 ) {
     const parts = [];
     if (useTransAmBridge !== false && kernelDetected && (mode === 'tavern' || mode === 'profile')) {
-        parts.push('[TRANS-AM BIG SUMMARY REQUEST]');
+        parts.push(legacyBigSummaryMarker ? TRANSAM_BIG_SUMMARY_MARKER : TRANSAM_GRAPH_RAG_MARKER);
     }
     const prefix = typeof customSystemPrefix === 'string' ? customSystemPrefix.trim() : '';
     if (prefix) parts.push(prefix);
@@ -145,7 +231,12 @@ function readSessionKey(id, config) {
 function resolveApiKey(kind, config, keyOverride) {
     if (keyOverride === null) return null;
     if (typeof keyOverride === 'string' && keyOverride.trim()) return keyOverride.trim();
-    return readSessionKey(keyId(kind, config), config) || null;
+    return (typeof config.savedApiKey === 'string' && config.savedApiKey.trim()) || readSessionKey(keyId(kind, config), config) || null;
+}
+
+export function getSessionApiKey(kind, config) {
+    if (config?.mode !== 'openai-compatible') return undefined;
+    return resolveApiKey(kind, config);
 }
 
 export function setSessionApiKey(kind, config, key) {
@@ -610,10 +701,27 @@ export async function embedText(config, text, keyOverride, signal) {
 }
 
 export async function testProviderApi(kind, config, ctx = {}, keyOverride) {
+    try { return await runProviderTest(kind, config, ctx, keyOverride); }
+    catch (error) {
+        const msg = String(error?.message || '未知连接错误');
+        if (error instanceof TypeError && /fetch|network|load failed/i.test(msg)) {
+            throw new Error('浏览器未收到 API 响应：可能是 CORS 跨域限制、HTTPS 混合内容、代理/DNS 或网络错误。若酒馆主接口正常，请尝试使用酒馆已保存连接档。');
+        }
+        if (/HTTP 401\b/.test(msg)) throw new Error(msg+'：请核对 API Key 是否正确、已保存或已解锁');
+        if (/HTTP 403\b/.test(msg)) throw new Error(msg+'：请核对模型权限、服务商地区限制或网关鉴权');
+        if (/HTTP 404\b/.test(msg)) throw new Error(msg+'：请核对基础地址、接口协议及模型 ID');
+        if (/HTTP 429\b/.test(msg)) throw new Error(msg+'：请检查账户额度、限流及余额');
+        if (/HTTP 400\b/.test(msg)) throw new Error(msg+'：请核对模型及接口协议、服务商请求参数要求');
+        if (/仅返回思考|输出达到上限|未返回文本|返回为空/.test(msg)) throw new Error('API 已响应，但模型未生成有效正文：'+msg);
+        throw error;
+    }
+}
+
+async function runProviderTest(kind, config, ctx = {}, keyOverride) {
     const normalized = normalizeProviderConfig(kind, config);
-    if (kind === 'summary') await generateSummary(normalized, { systemPrompt: 'Return only the supplied token.', prompt: 'SYNTHETIC_LOCAL_TEST', responseLength: 32, timeoutMs: 30000 }, ctx, keyOverride);
+    if (kind === 'summary') await generateSummary(normalized, { systemPrompt: 'Return only the supplied token.', prompt: 'SYNTHETIC_LOCAL_TEST', responseLength: 1024, timeoutMs: 90000 }, ctx, keyOverride);
     else {
-        const vector = await embedText(normalized, 'SYNTHETIC_LOCAL_TEST', keyOverride);
+        const vector = await runWithAbortAndTimeout(signal => embedText(normalized, 'SYNTHETIC_LOCAL_TEST', keyOverride, signal), {timeoutMs: 90000, timeoutMessage: '向量接口测试超时（90 秒）'});
         if (!vector) throw new Error('向量 API 未启用');
         return '连接成功（向量维数 ' + vector.length + '）';
     }

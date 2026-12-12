@@ -1,0 +1,11 @@
+import assert from 'node:assert/strict';
+import {buildBackendBackupEnvelopeAsync,decodeBackendBackupEnvelope,resolveBestGraphSnapshot} from '../backend_sync.js';
+const graph={facts:Array.from({length:1000},(_,i)=>['f'+i,{id:'f'+i,content:'测试大型图谱记忆内容'.repeat(30),eventId:'e',messageId:i}]),events:[['e',{id:'e'}]],knowledgeEdges:[],npcs:[],swipeBranches:[]};
+const built=await buildBackendBackupEnvelopeAsync(graph,{uid:'u',revision:2,maxBytes:100000});
+assert.ok(built.ok);assert.equal(built.envelope.schema,2);assert.ok(built.bytes<100000);
+const decoded=await decodeBackendBackupEnvelope(built.envelope);
+assert.deepEqual(decoded.graph.facts,graph.facts);
+assert.equal(resolveBestGraphSnapshot(null,decoded).revision,2);
+await assert.rejects(decodeBackendBackupEnvelope({...built.envelope,uncompressedBytes:1}),/安全上限|长度/);
+await assert.rejects(decodeBackendBackupEnvelope({...built.envelope,graphGzip:'!!!'}));
+console.log('[PASS] gzip backup compatibility and bounds');

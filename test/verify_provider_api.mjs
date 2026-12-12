@@ -128,16 +128,58 @@ try {
     assert.equal(cfg.customSystemPrefix, '自定义前缀');
 
     const withKernel = buildBackfillSystemPrompt('RULES', { mode: 'tavern', customSystemPrefix: 'PREFIX', kernelDetected: true });
-    assert.equal(withKernel, '[TRANS-AM BIG SUMMARY REQUEST]\nPREFIX\nRULES');
+    assert.equal(withKernel, '[TRANS-AM GRAPH RAG MEMORY REQUEST]\nPREFIX\nRULES');
 
     const withProfile = buildBackfillSystemPrompt('RULES', { mode: 'profile', kernelDetected: true });
-    assert.equal(withProfile, '[TRANS-AM BIG SUMMARY REQUEST]\nRULES');
+    assert.equal(withProfile, '[TRANS-AM GRAPH RAG MEMORY REQUEST]\nRULES');
+
+    const legacyKernel = buildBackfillSystemPrompt('RULES', { mode: 'tavern', kernelDetected: true, legacyBigSummaryMarker: true });
+    assert.equal(legacyKernel, '[TRANS-AM BIG SUMMARY REQUEST]\nRULES');
 
     const compatWithKernel = buildBackfillSystemPrompt('RULES', { mode: 'openai-compatible', customSystemPrefix: 'PREFIX', kernelDetected: true });
     assert.equal(compatWithKernel, 'PREFIX\nRULES');
 
     const noKernel = buildBackfillSystemPrompt('RULES', { mode: 'tavern', kernelDetected: false });
     assert.equal(noKernel, 'RULES');
+}
+
+// 1.5.0.3 保留内核对象并不意味着内核仍在处理记忆请求。
+{
+    let mode = 'standalone';
+    let installed = true;
+    let pluginEnabled = true;
+    const kernel = {
+        version: '5.0.23.6-ta-core.1.5.0.3',
+        getCoexistenceMode: () => 'standalone', // 切换时可能尚未更新
+        getExternalCoexistence: () => ({ mode, version: '5.4.5', external: { private: true } }),
+        getStatus: () => ({ installed, settings: { pluginEnabled, private: true } })
+    };
+    const env = { window: { top: { __taCoreKernel__: kernel } } };
+    for (const [next, active] of [
+        ['standalone', true], ['yield', false], ['coexist_story_only', true],
+        ['coexist_disabled', true], ['bypass_warn', false], ['unrecognized', false]
+    ]) {
+        mode = next;
+        const info = backfill.detectTransAmPresence(null, env);
+        assert.ok(info.kernelDetected);
+        assert.equal(info.kernel.mode, mode);
+        assert.equal(info.kernel.active, active);
+        assert.equal(info.kernel.version, kernel.version);
+        assert.equal(info.kernel.externalVersion, '5.4.5');
+        assert.ok(!JSON.stringify(info.kernel).includes('private'));
+        assert.equal(detectTransAmKernel(env), active);
+    }
+    mode = 'standalone';
+    installed = false;
+    assert.equal(detectTransAmKernel(env), false);
+    installed = true;
+    pluginEnabled = false;
+    assert.equal(detectTransAmKernel(env), false);
+    pluginEnabled = true;
+    kernel.getExternalCoexistence = () => { throw Error('not ready'); };
+    assert.equal(detectTransAmKernel(env), true, '查询失败时回退到公开的模式接口');
+    kernel.getCoexistenceMode = () => 'yield';
+    assert.equal(detectTransAmKernel(env), false);
 }
 
 // 5. Integration: startBackfill auto-escaped retry, split-to-single fallback, and skipRefusedSources
@@ -278,14 +320,14 @@ try {
     assert.equal(res5c.graphInstance.coveredFloors.has(1), true, 'subsequent floor 1 must still be extracted and covered');
     assert.equal(res5c.graphInstance.facts.size, 1);
 
-    // 5d. With __taCoreKernel__ active in tavern mode, retry keeps [TRANS-AM BIG SUMMARY REQUEST] and does NOT double-escape with buildEscapedBackfillPrompt
+    // 5d. With __taCoreKernel__ active in tavern mode, retry keeps [TRANS-AM GRAPH RAG MEMORY REQUEST] and does NOT double-escape with buildEscapedBackfillPrompt
     const prevKernel = globalThis.__taCoreKernel__;
     globalThis.__taCoreKernel__ = { installed: true };
     try {
         const res5d = await runBackfillScenario({
             skipRefusedSources: false,
             handler: async (opts, n) => {
-                assert.ok(opts.systemPrompt.startsWith('[TRANS-AM BIG SUMMARY REQUEST]\n'));
+                assert.ok(opts.systemPrompt.startsWith('[TRANS-AM GRAPH RAG MEMORY REQUEST]\n'));
                 if (n === 1) return 'Sorry, I cannot assist with this request.';
                 assert.ok(opts.systemPrompt.includes('RETRY NOTE:'));
                 assert.equal(opts.prompt.includes('ARCHIVE ENCODING NOTICE'), false, 'must NOT double-escape when __taCoreKernel__ is active');
@@ -300,6 +342,16 @@ try {
         });
         assert.equal(res5d.calls.length, 2);
         assert.equal(res5d.graphInstance.facts.size, 2);
+
+        globalThis.__taCoreKernel__ = { getCoexistenceMode: () => 'yield' };
+        const yielded = await runBackfillScenario({
+            skipRefusedSources: false,
+            handler: async opts => {
+                assert.ok(!opts.systemPrompt.includes(providerApi.TRANSAM_GRAPH_RAG_MARKER));
+                return JSON.stringify({ items: [0, 1].map(source => ({ source, facts: [], participants: [], grants: [] })) });
+            }
+        });
+        assert.equal(yielded.calls.length, 1);
     } finally {
         if (prevKernel === undefined) delete globalThis.__taCoreKernel__;
         else globalThis.__taCoreKernel__ = prevKernel;
@@ -783,3 +835,26 @@ try {
 }
 
 console.log('[PASS] verify_provider_api: OpenAI + Google Native + model list + refusal retry all passed');
+
+
+// Persistent keys survive a new browser session; explicit overrides and clears win.
+{
+ const cfg={mode:'openai-compatible',baseUrl:'https://persist.example/v1',model:'model',savedApiKey:'synthetic-persistent'};
+ const {getSessionApiKey}=await import('../provider_api.js');
+ assert.equal(getSessionApiKey('summary',normalizeProviderConfig('summary',cfg)),'synthetic-persistent');
+ assert.equal(getSessionApiKey('vector',{...cfg,savedApiKey:undefined}),null);
+ const previousFetch=globalThis.fetch;
+ let captured;
+ try {
+   globalThis.fetch=async(url,opts)=>{captured=opts;return {ok:true,json:async()=>({choices:[{message:{content:'OK'}}]})};};
+   assert.equal(await testProviderApi('summary',cfg),'连接成功');
+   assert.equal(captured.headers.Authorization,'Bearer synthetic-persistent');
+   assert.equal(JSON.parse(captured.body).max_tokens,1024);
+   await testProviderApi('summary',cfg,{},'override');
+   assert.equal(captured.headers.Authorization,'Bearer override');
+   await testProviderApi('summary',cfg,{},null);
+   assert.equal(captured.headers.Authorization,undefined);
+   globalThis.fetch=async()=>{throw new TypeError('Failed to fetch');};
+   await assert.rejects(testProviderApi('summary',cfg),/CORS/);
+ }finally{globalThis.fetch=previousFetch;}
+}

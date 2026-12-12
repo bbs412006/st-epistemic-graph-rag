@@ -1,0 +1,22 @@
+import assert from 'node:assert/strict';
+import { confirmProviderSettingsSave, enqueueProviderSave } from '../provider_settings_save.js';
+let listener;
+const subscribe = fn => { listener = fn; return () => { listener = undefined; }; };
+await confirmProviderSettingsSave({ save: async () => listener(), subscribe, timeoutMs: 30 });
+assert.equal(listener, undefined);
+await confirmProviderSettingsSave({ save: async () => { setTimeout(() => listener?.(), 5); }, subscribe, timeoutMs: 100 });
+let calls = 0;
+await confirmProviderSettingsSave({ save: async () => { if (++calls === 2) listener(); }, subscribe, timeoutMs: 5 });
+assert.equal(calls, 2);
+await assert.rejects(confirmProviderSettingsSave({ save: async () => {}, subscribe, timeoutMs: 5 }), /尚未确认/);
+assert.equal(listener, undefined);
+const order = [];
+await Promise.all([enqueueProviderSave(async () => { await new Promise(r => setTimeout(r, 5)); order.push(1); }), enqueueProviderSave(async () => order.push(2))]);
+assert.deepEqual(order, [1, 2]);
+await assert.rejects(enqueueProviderSave(async () => { throw Error('fail'); }));
+await enqueueProviderSave(async () => order.push(3));
+assert.deepEqual(order, [1, 2, 3]);
+console.log('[PASS] provider save acknowledgement and queue');
+
+await confirmProviderSettingsSave({save:async()=>{},subscribe,verify:async()=>true,timeoutMs:5});
+await assert.rejects(confirmProviderSettingsSave({save:async()=>listener(),subscribe,verify:async()=>false,timeoutMs:5,retries:0}),/尚未确认/);

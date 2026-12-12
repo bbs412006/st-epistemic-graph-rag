@@ -183,6 +183,13 @@ export function createHaroFab({
         button.dataset.ears = vis.ears;
         button.dataset.docked = vis.docked;
         button.dataset.dragging = dragging ? 'true' : 'false';
+        button.dataset.transam = input.transamActive ? 'on' : 'off';
+        const countEl = typeof button.querySelector === 'function' ? button.querySelector('.eg-haro-count') : null;
+        const badgeCount = Math.max(0, Number(input.badgeCount) || 0);
+        if (countEl) {
+            countEl.hidden = badgeCount <= 0;
+            countEl.textContent = badgeCount > 99 ? '99+' : (badgeCount > 0 ? String(badgeCount) : '');
+        }
         button.hidden = !visible;
         if (lastTooltip) button.title = lastTooltip;
     }
@@ -317,7 +324,8 @@ export function createHaroFab({
         button.innerHTML =
             `<img class="eg-haro-img eg-haro-closed" alt="" src="${HARO_CLOSED_DATA_URL}">` +
             `<img class="eg-haro-img eg-haro-open" alt="" src="${HARO_OPEN_DATA_URL}">` +
-            `<span class="eg-haro-badge" aria-hidden="true"></span>`;
+            `<span class="eg-haro-badge" aria-hidden="true"></span>` +
+            `<span class="eg-haro-count" hidden aria-hidden="true"></span>`;
 
         const { vw, vh } = viewportSize();
         const initial = resolveCoordsFromDockState(dockState, vw, vh, HARO_FAB_SIZE, HARO_EDGE_MARGIN);

@@ -403,13 +403,23 @@ assert.equal(sandbox.openMemoryCenter('settings'), true);
 const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
 assert.ok(panel, 'memory panel root must render');
 
-// 1. Custom mode label updated for both summary & vector
+// 1. Custom mode label updated for both summary & vector, and simplified API key UI verified
 const sumSection = panel.querySelector('[data-api="summary"]');
 const vecSection = panel.querySelector('[data-api="vector"]');
 const sumCustomOpt = sumSection.querySelector('[data-field="mode"] option[value="openai-compatible"]');
 const vecCustomOpt = vecSection.querySelector('[data-field="mode"] option[value="openai-compatible"]');
 assert.equal(sumCustomOpt.textContent.trim(), '自定义副 API（OpenAI / Google 原生）');
 assert.equal(vecCustomOpt.textContent.trim(), '自定义副 API（OpenAI / Google 原生）');
+for (const [label, section] of [['summary', sumSection], ['vector', vecSection]]) {
+    assert.equal(section.querySelector('[data-field="rememberSession"]'), null, `${label} must not render rememberSession checkbox`);
+    assert.equal(section.querySelector('[data-state="plainKeyWarn"]'), null, `${label} must not render plainKeyWarn warning banner`);
+    const directCb = section.querySelector('[data-field="rememberDirect"]');
+    assert.ok(directCb, `${label} must keep rememberDirect checkbox`);
+    assert.equal(directCb.checked, true, `${label} rememberDirect should default checked when no legacy vault`);
+    assert.doesNotMatch(section.textContent, /无需密码|未永久保存时|安全提示/, `${label} must omit redundant password/key-save reminders`);
+}
+assert.ok(panel.querySelector('[role="tab"][data-tab="logs"]'), 'memory panel must render logs tab button');
+assert.ok(panel.querySelector('[role="tabpanel"][data-tabpanel="logs"]'), 'memory panel must render logs tabpanel');
 
 // 2. Switch summary to custom + Google Native format, verify placeholder & dirty state
 const sumMode = sumSection.querySelector('[data-field="mode"]');

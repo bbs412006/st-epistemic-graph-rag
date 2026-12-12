@@ -5,6 +5,9 @@ import { EmbeddingService } from '../embedding_service.js';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 import * as backfill from '../backfill.js';
 import * as providerApi from '../provider_api.js';
+import * as npcRepair from '../npc_repair.js';
+import * as providerSave from '../provider_settings_save.js';
+import * as providerVault from '../provider_vault.js';
 import * as ghostHide from '../ghost_hide.js';
 import * as backendSync from '../backend_sync.js';
 
@@ -63,6 +66,9 @@ let capturedWandActions;
 const sandbox = {
     ...backfill,
     ...providerApi,
+    ...npcRepair,
+    ...providerSave,
+    ...providerVault,
     ...ghostHide,
     ...backendSync,
     mountMemoryWand: (actions) => { capturedWandActions = actions; return true; },
@@ -123,7 +129,7 @@ const sandbox = {
             return { status: 'matched', spaceId: this.spaceId };
         }
     },
-    LongTermEpistemicGraph: class { constructor() { return graphInstance; } },
+    LongTermEpistemicGraph: class { constructor(embedder) { if (!this.constructor.created) { this.constructor.created=true; return graphInstance; } return new LongTermEpistemicGraph(embedder); } },
     importGraphJsonImpl: async () => ({}),
     exportGraphJsonImpl: () => '{}',
     document: { getElementById: () => null, querySelector: () => null },
@@ -370,3 +376,38 @@ assert.equal(saveSettingsCalls, callsBeforeSaveConfig + 1, 'saveConfig must invo
 }
 
 console.log('[PASS] verify_entry_lifecycle: P0-1, P1-2, P1-3, P2-1, P2-3, P2-4 全部通过');
+
+await wandActions.saveApis({onlyKind:'summary',summary:{mode:'openai-compatible',baseUrl:'https://direct.example/v1',model:'m',rememberDirect:true,apiKey:'synthetic-direct'}});
+assert.equal(settings['st-epistemic-graph-rag'].summaryApi.savedApiKey,'synthetic-direct');
+await wandActions.saveApis({onlyKind:'summary',summary:{mode:'openai-compatible',baseUrl:'https://direct.example/v1',model:'m2',rememberDirect:true}});
+assert.equal(settings['st-epistemic-graph-rag'].summaryApi.savedApiKey,'synthetic-direct');
+await wandActions.saveApis({onlyKind:'summary',summary:{mode:'openai-compatible',baseUrl:'https://direct.example/v1',model:'m2',rememberDirect:true,apiKey:null}});
+assert.equal(settings['st-epistemic-graph-rag'].summaryApi.savedApiKey,undefined);
+
+// Exercise the actual panel action, summary API, serialized write and readback.
+{
+    context.chatId='npc-repair-integration';
+    context.chatMetadata={};
+    context.chat=[{is_user:false,name:'旁白',mes:'沈星亲眼看见北门开启。'}];
+    let calls=0;
+    context.generateRaw=async opts=>{
+        calls++;
+        assert.match(opts.systemPrompt,/TARGETED CHARACTER MEMORY GAP REVIEW/);
+        const data=JSON.parse(opts.prompt);
+        assert.equal(data.target.name,'沈星');
+        return JSON.stringify({items:[{source:0,memories:[{content:'沈星看见北门开启',quote:'沈星亲眼看见北门开启',sourceType:'WITNESS'}]}]});
+    };
+    settings['st-epistemic-graph-rag'].summaryApi={mode:'tavern'};
+    await handlers.get('chat_changed')();
+    await wandActions.addNpc('沈星');
+    await wandActions.addNpc('陆离');
+    const result=await wandActions.repairNpc('沈星','full');
+    assert.equal(result.added,1);assert.equal(calls,1);
+    assert.equal(graphInstance.knowledgeEdges.get('沈星').size,1);
+    assert.equal(graphInstance.knowledgeEdges.get('陆离').size,0);
+    assert.equal(context.chatMetadata.epistemic_graph_backup_v1.graph.knowledgeEdges.find(([id])=>id==='沈星')[1].length,1);
+    assert.equal(wandActions.getState().running,false);
+    const repeated=await wandActions.repairNpc('沈星','full');
+    assert.equal(repeated.added,0);assert.equal(repeated.duplicates,1);
+    console.log('[PASS] NPC repair panel action, summary API, persistence and repeat run');
+}

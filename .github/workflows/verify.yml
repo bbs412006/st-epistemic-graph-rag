@@ -1,0 +1,38 @@
+name: Verify memory engine
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Syntax checks
+        run: find . -not -path './.git/*' -type f \( -name '*.js' -o -name '*.mjs' \) -print0 | xargs -0 -n 1 node --check
+      - name: Regression tests (run every suite)
+        run: |
+          status=0
+          for test in test/verify_*.mjs; do
+            echo "::group::$test"
+            node "$test" || status=1
+            echo '::endgroup::'
+          done
+          exit "$status"
+      - name: Long-story stress test
+        if: always()
+        run: npm run test:stress

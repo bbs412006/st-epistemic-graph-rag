@@ -13,18 +13,35 @@ export async function importGraphJson(text, targetGraph) {
 
     const npcs = Array.isArray(payload.npcs) ? payload.npcs : [];
     const events = Array.isArray(payload.events) ? payload.events : [];
-    if (!npcs.length && !events.length) throw new Error('JSON 里没有 npcs 或 events');
+    const commitments = Array.isArray(payload.commitments) ? payload.commitments : [];
+    if (!npcs.length && !events.length && !payload.excludedNpcs?.length && !commitments.length) throw new Error('JSON 里没有 npcs 或 events');
+    for (const record of Array.isArray(payload.excludedNpcs) ? payload.excludedNpcs : []) targetGraph.excludeNpcRecord?.(record);
 
     for (const n of npcs) {
         const name = typeof n === 'string' ? n : (n?.name || n?.id);
         if (name) {
             const aliases = Array.isArray(n?.aliases) ? n.aliases : [];
-            if (typeof targetGraph.registerNpc === 'function') {
-                targetGraph.registerNpc(name, name, aliases);
-            } else {
-                targetGraph.ensureNpc(name, name, aliases);
-            }
+            const resolved = typeof targetGraph.registerNpc === 'function'
+                ? targetGraph.registerNpc(name, name, aliases)
+                : targetGraph.ensureNpc(name, name, aliases);
             if (n?.abilities !== undefined) targetGraph.setAbilities(name, n.abilities);
+            if (resolved && targetGraph.npcs?.has(resolved)) {
+                const npcObj = targetGraph.npcs.get(resolved);
+                if (n?.profile && typeof n.profile === 'object') {
+                    npcObj.profile = JSON.parse(JSON.stringify(n.profile));
+                }
+                if (n?.relations && typeof n.relations === 'object' && !Array.isArray(n.relations)) {
+                    const relMap = Object.create(null);
+                    for (const [targetKey, relVal] of Object.entries(n.relations)) {
+                        if (!relVal || typeof relVal !== 'object') continue;
+                        relMap[targetKey] = JSON.parse(JSON.stringify(relVal));
+                    }
+                    npcObj.relations = relMap;
+                }
+                if (Array.isArray(n?.chapters) && n.chapters.length) {
+                    npcObj.chapters = n.chapters.map(ch => JSON.parse(JSON.stringify(ch)));
+                }
+            }
         }
     }
 
@@ -38,7 +55,7 @@ export async function importGraphJson(text, targetGraph) {
 
     for (const ev of events) {
         const participants = Array.isArray(ev.participants) ? ev.participants : [];
-        for (const p of participants) {
+        for (const p of Array.isArray(ev.trackedNpcs) ? ev.trackedNpcs : participants) {
             const resolved = typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(p) : p;
             targetGraph.ensureNpc(resolved, resolved);
         }
@@ -78,10 +95,12 @@ export async function importGraphJson(text, targetGraph) {
                 timestamp: ev.timestamp || '',
                 location: ev.location || '',
                 participants,
+                ...(Array.isArray(ev.trackedNpcs) && {trackedNpcs:ev.trackedNpcs}),
                 summary: ev.summary || '',
                 ...(ev.floorStamp !== undefined && { floorStamp: ev.floorStamp }),
                 ...(Array.isArray(ev.userMsgPresent) && { userMsgPresent: [...ev.userMsgPresent] }),
-                ...(ev.backfill && { backfill: ev.backfill })
+                ...(ev.backfill && { backfill: ev.backfill }),
+                ...(ev.npcRepair && {npcRepair:ev.npcRepair})
             },
             facts: cleanFacts
         });
@@ -90,13 +109,81 @@ export async function importGraphJson(text, targetGraph) {
         grantsToApply.push(...validGrants.map(g => ({ learnedAtMsg: Number(ev.messageId ?? 0), ...g })));
     }
 
-    const refused = targetGraph.applyGrants(grantsToApply);
+    const refusedRaw = targetGraph.applyGrants(grantsToApply);
+    const refused = [];
+    for (const g of refusedRaw) {
+        if (g.manual && typeof targetGraph.grantManualKnowledge === 'function') {
+            const ok = targetGraph.grantManualKnowledge(g.npcId, g.factId, {
+                sourceType: g.sourceType || 'WITNESS',
+                sourceNpc: g.sourceNpc || null,
+                learnedAtMsg: g.learnedAtMsg,
+                confidence: g.confidence,
+                distortedContent: g.distortedContent ?? null
+            });
+            if (ok) continue;
+        }
+        refused.push(g);
+    }
     for (const g of refused) warnings.push(`${g.npcId} → ${g.factId}：获知依据或能力条件不足，已跳过`);
+
+    // 恢复认知边上的闭环反馈权重（learnedTriggers / noiseCount / manual）
+    for (const g of grantsToApply) {
+        const resolvedNpc = typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(g.npcId) : g.npcId;
+        const fact = typeof targetGraph.resolveFactRef === 'function' ? targetGraph.resolveFactRef(g.factId) : null;
+        const edge = resolvedNpc && fact ? targetGraph.knowledgeEdges?.get(resolvedNpc)?.get(fact.id) : null;
+        if (!edge) continue;
+        if (Array.isArray(g.learnedTriggers) && g.learnedTriggers.length) {
+            edge.learnedTriggers = [...new Set(g.learnedTriggers.filter(t => typeof t === 'string' && t.trim()).map(t => t.trim()))].slice(-8);
+        }
+        if (Number.isInteger(g.noiseCount) && g.noiseCount > 0) {
+            edge.noiseCount = Math.min(5, g.noiseCount);
+        }
+        if (g.manual) edge.manual = true;
+    }
+
+    if (commitments.length && targetGraph.commitments) {
+        for (const c of commitments) {
+            if (!c || typeof c !== 'object' || !c.content) continue;
+            const knowers = (Array.isArray(c.knowers) ? c.knowers : [])
+                .map(k => (typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(k) : k))
+                .filter(k => k && !targetGraph.findExcludedNpc?.(k));
+            if (!knowers.length) continue;
+            for (const k of knowers) targetGraph.ensureNpc?.(k, k);
+            const cid = (typeof c.id === 'string' && c.id.trim()) ? c.id.trim() : `cmt_imp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+            targetGraph.commitments.set(cid, {
+                id: cid,
+                content: String(c.content),
+                knowers: [...new Set(knowers)],
+                withNpcs: Array.isArray(c.withNpcs) ? [...c.withNpcs] : [],
+                triggerLocation: typeof c.triggerLocation === 'string' ? c.triggerLocation : '',
+                triggerTime: typeof c.triggerTime === 'string' ? c.triggerTime : '',
+                triggerItems: Array.isArray(c.triggerItems) ? [...c.triggerItems] : [],
+                status: ['open', 'fulfilled', 'cancelled'].includes(c.status) ? c.status : 'open',
+                createdAtMsg: Number.isInteger(Number(c.createdAtMsg)) ? Number(c.createdAtMsg) : 0,
+                resolvedAtMsg: Number.isInteger(Number(c.resolvedAtMsg)) ? Number(c.resolvedAtMsg) : null,
+                factId: c.factId ? String(c.factId) : null
+            });
+        }
+    }
+    if (payload.timeAnchor && typeof payload.timeAnchor === 'object' && !targetGraph.timeAnchor?.baseLabel) {
+        targetGraph.timeAnchor = { ...payload.timeAnchor };
+    }
 
     if (Array.isArray(payload.coveredFloors) && targetGraph.coveredFloors) {
         for (const [floor, stamp] of payload.coveredFloors) {
             if (Number.isInteger(Number(floor))) {
                 targetGraph.coveredFloors.set(Number(floor), stamp);
+            }
+        }
+    }
+    if (Array.isArray(payload.recallLog) && typeof targetGraph.recordRecallUsage === 'function') {
+        for (const [floorRaw, npcArr] of payload.recallLog) {
+            const floor = Number(floorRaw);
+            if (!Number.isInteger(floor) || floor < 0 || !Array.isArray(npcArr)) continue;
+            for (const [nid, ids] of npcArr) {
+                if (typeof nid === 'string' && Array.isArray(ids) && ids.length) {
+                    targetGraph.recordRecallUsage(floor, nid, ids);
+                }
             }
         }
     }
@@ -120,14 +207,23 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
 
     return JSON.stringify({
         factSeq: data.factSeq ?? 0,
+        ...(data.excludedNpcs?.length && {excludedNpcs:data.excludedNpcs}),
         npcs: data.npcs.map(([id, v]) => {
             const hasAbilities = Boolean(v?.abilities?.length);
             const hasAliases = Boolean(v?.aliases?.length);
-            if (!hasAbilities && !hasAliases) return id;
+            const hasProfile = Boolean(v?.profile && typeof v.profile === 'object' && (
+                v.profile.role || v.profile.appearance || v.profile.status || v.profile.publicTraits || v.profile.privateTraits || v.profile.loreSeeded || (Array.isArray(v.profile.revisions) && v.profile.revisions.length)
+            ));
+            const hasRelations = Boolean(v?.relations && typeof v.relations === 'object' && Object.keys(v.relations).length > 0);
+            const hasChapters = Boolean(Array.isArray(v?.chapters) && v.chapters.length > 0);
+            if (!hasAbilities && !hasAliases && !hasProfile && !hasRelations && !hasChapters) return id;
             return {
                 name: id,
                 ...(hasAliases && { aliases: v.aliases }),
-                ...(hasAbilities && { abilities: v.abilities })
+                ...(hasAbilities && { abilities: v.abilities }),
+                ...(hasProfile && { profile: v.profile }),
+                ...(hasRelations && { relations: v.relations }),
+                ...(hasChapters && { chapters: v.chapters })
             };
         }),
         events: data.events.map(([, ev]) => ({
@@ -136,14 +232,21 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
             timestamp: ev.timestamp,
             location: ev.location,
             participants: ev.participants,
+            ...(Array.isArray(ev.trackedNpcs) && {trackedNpcs:ev.trackedNpcs}),
             summary: ev.summary,
             ...(ev.floorStamp != null && { floorStamp: ev.floorStamp }),
             ...(Array.isArray(ev.userMsgPresent) && { userMsgPresent: ev.userMsgPresent }),
             ...(ev.backfill && { backfill: ev.backfill }),
+            ...(ev.npcRepair && {npcRepair:ev.npcRepair}),
             facts: (factsByEvent.get(ev.id) || []).map(([, f]) => ({
                 id: f.id,
                 ...(f.shortId && { shortId: f.shortId }),
                 content: f.content,
+                messageId: f.messageId,
+                orderIndex: f.orderIndex,
+                timestamp: f.timestamp,
+                ...(f.narrative && { narrative: f.narrative }),
+                ...(f.state && { state: f.state }),
                 entities: f.entities,
                 keywords: f.keywords,
                 isSecret: f.isSecret,
@@ -159,21 +262,27 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
             })),
             grants: data.knowledgeEdges.flatMap(([npcId, edges]) =>
                 edges
-                    .filter(([, e]) => (factsByEvent.get(ev.id) || []).some(([fid]) => fid === e.factId))
-                    .map(([, e]) => ({
+                    .filter(([fid, e]) => (factsByEvent.get(ev.id) || []).some(([efid]) => efid === (e?.factId || fid)))
+                    .map(([fid, e]) => ({
                         npcId,
-                        factId: e.factId,
+                        factId: e?.factId || fid,
                         sourceType: e.sourceType,
                         sourceNpc: e.sourceNpc,
                         learnedAtMsg: e.learnedAtMsg,
                         confidence: e.confidence,
                         distortedContent: e.distortedContent,
+                        ...(e.manual && { manual: true }),
                         ...(e.noticedCue && { noticedCue: e.noticedCue }),
                         ...(e.basisFactIds && { basisFactIds: e.basisFactIds }),
-                        ...(e.conflictRumor && { conflictRumor: e.conflictRumor })
+                        ...(e.conflictRumor && { conflictRumor: e.conflictRumor }),
+                        ...(Array.isArray(e.learnedTriggers) && e.learnedTriggers.length ? { learnedTriggers: e.learnedTriggers } : {}),
+                        ...(Number.isInteger(e.noiseCount) && e.noiseCount > 0 ? { noiseCount: e.noiseCount } : {})
                     }))
             )
         })),
-        ...(data.coveredFloors?.length && { coveredFloors: data.coveredFloors })
+        ...(Array.isArray(data.commitments) && data.commitments.length ? { commitments: data.commitments.map(([, c]) => c) } : {}),
+        ...(data.timeAnchor ? { timeAnchor: data.timeAnchor } : {}),
+        ...(data.coveredFloors?.length && { coveredFloors: data.coveredFloors }),
+        ...(data.recallLog?.length && { recallLog: data.recallLog })
     }, null, 2);
 }

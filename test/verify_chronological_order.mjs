@@ -228,10 +228,12 @@ import { stripEmbeddingsFromSerialized } from '../backend_sync.js';
     );
     assert.ok(compareFactsChronologically(g.facts.get('f12'), g.facts.get('f30')) < 0);
 
-    // 6. 群像场景共知行：后获知的 甲(第40楼听说) 排在先目击的 乙(第12楼) 之前时，共知行仍按事件本身第12楼标注，不借用个人第40楼获知
+    // 不同认知内容不得合并为共知；保留各自获知时间。
     const sceneDelayed = await g.buildSceneEpistemicPrompt(['甲', '乙'], 45, '仓库');
-    assert.ok(sceneDelayed.includes('[第12楼 | 甲、乙 共知'), `共知行应标注第12楼:\n${sceneDelayed}`);
-    assert.ok(!sceneDelayed.includes('第12楼事件·第40楼获知 | 甲、乙 共知'), `共知行不应误标单人第40楼获知:\n${sceneDelayed}`);
+    assert.ok(!sceneDelayed.includes('甲、乙 共知'), sceneDelayed);
+    assert.ok(sceneDelayed.includes('第12楼事件·第40楼获知'), sceneDelayed);
+    assert.match(sceneDelayed, /<private_memory of="甲">[\s\S]*?乙转告甲仓库北门暗锁[\s\S]*?<\/private_memory>/);
+    assert.match(sceneDelayed, /<private_memory of="乙">[\s\S]*?仓库北门暗锁已经生锈[\s\S]*?<\/private_memory>/);
 }
 
 // 7. 时间锚点工具函数与开场自动建锚（无时间 -> 第1天·初始；有时间 -> 提取基准）
@@ -428,7 +430,8 @@ import { stripEmbeddingsFromSerialized } from '../backend_sync.js';
 
     const pScene = await gRel.buildSceneEpistemicPrompt(['甲', '乙'], 45, '账本');
     assert.ok(pScene.includes('[剧情时间轴] 当前时间（今天）：2026年5月6日·傍晚'), pScene);
-    assert.ok(pScene.includes('[第12楼 · 3天前（2026年5月3日·雨夜） | 甲、乙 共知'), pScene);
+    assert.ok(!pScene.includes('[第12楼 · 3天前（2026年5月3日·雨夜） | 甲、乙 共知'), pScene);
+    assert.ok(pScene.includes('乙转告甲三天前雨夜发现了旧账本'), pScene);
     assert.ok(pScene.includes('[第30楼 · 昨天（2026年5月5日·清晨） | 甲、乙 共知'), pScene);
     assert.ok(pScene.includes('[第40楼 · 今天（2026年5月6日·傍晚） | 甲、乙 共知'), pScene);
 }

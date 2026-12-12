@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';
+import {encryptProviderKey,decryptProviderKey,sameVaultBinding,validVault} from '../provider_vault.js';
+const config={mode:'openai-compatible',baseUrl:'https://api.example.test/v1',apiFormat:'openai',model:'example'};
+const key='test-key-not-real', pass='test-passphrase-123';
+const v=await encryptProviderKey('summary',config,key,pass);
+assert.ok(validVault(v));assert.ok(!JSON.stringify(v).includes(key));assert.ok(!JSON.stringify(v).includes(pass));
+assert.equal(await decryptProviderKey('summary',config,v,pass),key);
+await assert.rejects(decryptProviderKey('summary',config,v,'wrong-passphrase'),/密码错误/);
+await assert.rejects(decryptProviderKey('vector',config,v,pass),/密码错误/);
+await assert.rejects(decryptProviderKey('summary',{...config,baseUrl:'https://elsewhere.test'},v,pass),/密码错误/);
+assert.equal(sameVaultBinding(config,{...config,model:'changed'}),true);
+assert.equal(sameVaultBinding(config,{...config,apiFormat:'google'}),false);
+console.log('[PASS] encrypted provider vault');
