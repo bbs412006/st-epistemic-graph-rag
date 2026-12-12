@@ -188,6 +188,8 @@ function switchTab(tab, { skipRender = false } = {}) {
     });
     panel.querySelectorAll('[role="tabpanel"]').forEach(section => {
         const isCurrent = section.dataset.tabpanel === activeTab;
+        // 六个标签页共用滚动区，只有切到另一页时才回到顶部。
+        if (isCurrent && section.hidden) section.parentElement.scrollTop = 0;
         section.hidden = !isCurrent;
         section.classList.toggle('is-active', isCurrent);
     });
@@ -323,7 +325,10 @@ function memoriesTabHtml() {
         </div>
       </div>
       <div class="egm-memories-workspace" data-wb="activeState">
-        <div class="egm-npc-pills" data-wb="npcPills" role="group" aria-label="切换角色"></div>
+        <div class="egm-npc-picker">
+          <div class="egm-npc-pills" data-wb="npcPills" role="group" aria-label="切换角色"></div>
+          <button type="button" class="egm-npc-pill egm-npc-add-pill egm-compact-only" data-action="toggleAddNpc" title="手动登记新角色" hidden>＋ 新增</button>
+        </div>
         <select class="text_pole" data-wb="npcSelect" hidden></select>
 
         <div class="egm-npc-compact-bar egm-compact-only" data-wb="npcCompactBar">
@@ -1068,7 +1073,6 @@ function panelHtml(state = {}) {
           </div>
         </div>
       </header>
-      <div class="egm-bridge-banner" data-state="bridgeBanner" hidden></div>
       <nav class="egm-tabs" role="tablist" aria-label="记忆中心分栏">
         <button class="egm-tab" type="button" role="tab" data-tab="overview" aria-selected="false"><span class="egm-tab-classic">总览</span><span class="egm-tab-compact">总览</span><span class="egm-tab-badge" data-tab-dot="overview" hidden></span></button>
         <button class="egm-tab" type="button" role="tab" data-tab="memories" aria-selected="true"><span class="egm-tab-classic">角色记忆</span><span class="egm-tab-compact">记忆</span><span class="egm-tab-badge" data-tab-dot="memories" hidden></span></button>
@@ -1078,6 +1082,7 @@ function panelHtml(state = {}) {
         <button class="egm-tab" type="button" role="tab" data-tab="settings" aria-selected="false"><span class="egm-tab-classic">设置与备份</span><span class="egm-tab-compact">设置</span></button>
       </nav>
       <div class="egm-body">
+        <div class="egm-bridge-banner" data-state="bridgeBanner" hidden></div>
         ${overviewTabHtml()}
         ${memoriesTabHtml()}
         ${matrixTabHtml()}
@@ -1144,6 +1149,8 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         const names=(inspector.excludedNpcs||[]).map(n=>n.name||n.id);
         excludedList.textContent=names.length?'已排除自动登记：'+names.join('、')+'。手动添加同名角色可重新登记（旧个人记忆不恢复）。':'删除人物后不会自动重新登记；不会删除其他角色的记忆。';
     }
+    const addPill = panel.querySelector('.egm-npc-add-pill');
+    if (addPill) addPill.hidden = !state.hasChat;
     const management=panel.querySelector('[data-wb="npcManagement"]');
     if(management) {
         management.hidden=!state.hasChat;
@@ -1226,16 +1233,12 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             .join('');
 
         if (pillsNode) {
-            const npcButtons = npcs.map(n => {
+            pillsNode.innerHTML = npcs.map(n => {
                 const inspectedNpc = getInspectedNpc(n.id);
                 const count = Array.isArray(inspectedNpc?.items) ? inspectedNpc.items.length : 0;
                 const isActive = n.id === selectedNpcId;
                 return `<button type="button" class="egm-npc-pill ${isActive ? 'is-active' : ''}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}">${escapeHtml(n.name || n.id)} <span class="egm-pill-count">${count}</span></button>`;
             }).join('');
-            const addPill = state.hasChat
-                ? `<button type="button" class="egm-npc-pill egm-npc-add-pill egm-compact-only" data-action="toggleAddNpc" title="手动登记新角色">＋ 新增</button>`
-                : '';
-            pillsNode.innerHTML = npcButtons + addPill;
         }
 
         const currentNpc = npcs.find(n => n.id === selectedNpcId) || {};

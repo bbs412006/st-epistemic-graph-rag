@@ -1325,6 +1325,8 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+    margin-bottom: 10px;
+    overflow-wrap: anywhere;
     padding: 8px 14px;
     border-bottom: 1px solid var(--egm-border);
     background: rgba(224, 124, 156, 0.08);
@@ -2475,6 +2477,21 @@
     margin-left: 0;
 }
 
+/* 以整组工具的右缘定位，给窄屏和横屏上的配色菜单留出空间。 */
+.eg-memory-panel[data-ui-layout="compact"] .egm-quick-tools {
+    position: relative;
+}
+
+.eg-memory-panel[data-ui-layout="compact"] .egm-theme-pop-wrap {
+    position: static;
+}
+
+.eg-memory-panel[data-ui-layout="compact"] .egm-theme-popover {
+    max-height: 65vh;
+    max-height: 65dvh;
+    overflow-y: auto;
+}
+
 .eg-memory-panel[data-ui-layout="compact"] .egm-kicker-row {
     display: none;
 }
@@ -2596,9 +2613,29 @@
     min-width: 0;
 }
 
+/* 单列网格按弹窗可用宽度收缩，避免不换行的角色摘要撑宽整页。 */
+.eg-memory-panel[data-ui-layout="compact"] .egm-tabpanel,
+.eg-memory-panel[data-ui-layout="compact"] .egm-memories-workspace {
+    grid-template-columns: minmax(0, 1fr);
+    overflow-wrap: anywhere;
+}
+
 /* 记忆页：紧凑角色摘要条 + 按需展开抽屉 */
 .eg-memory-panel[data-ui-layout="compact"] .egm-add-npc-card[data-open="false"] {
     display: none;
+}
+
+.eg-memory-panel[data-ui-layout="compact"] .egm-npc-picker {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+}
+
+.eg-memory-panel[data-ui-layout="compact"] .egm-npc-pill {
+    max-width: 100%;
+    border-radius: 16px;
+    white-space: normal;
+    overflow-wrap: anywhere;
 }
 
 .egm-npc-add-pill {
@@ -2630,7 +2667,7 @@
 .egm-npc-compact-name {
     font-size: 13.5px;
     font-weight: 600;
-    white-space: nowrap;
+    max-width: 100%;
     flex: 0 0 auto;
 }
 
@@ -2986,15 +3023,6 @@
     .eg-memory-panel[data-ui-layout="compact"] .egm-logs-head > div:first-child .egm-hint-text {
         display: none;
     }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-logs-controls .egm-filter-pills {
-        flex-wrap: nowrap;
-        overflow-x: auto;
-        width: 100%;
-        padding-bottom: 2px;
-    }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-logs-controls .egm-pill-btn {
-        flex: 0 0 auto;
-    }
     .eg-memory-panel[data-ui-layout="compact"] .egm-matrix-table th:first-child,
     .eg-memory-panel[data-ui-layout="compact"] .egm-matrix-table td.egm-mx-fact {
         min-width: 155px;
@@ -3009,8 +3037,11 @@
     .eg-memory-panel[data-ui-layout="compact"] .egm-backup-bar .egm-actions .menu_button {
         padding-inline: 6px;
         font-size: 12px;
-        overflow: hidden;
-        text-overflow: ellipsis;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+    .eg-memory-panel[data-ui-layout="compact"] .egm-memory-actions {
+        flex-wrap: wrap;
     }
     .eg-memory-panel[data-ui-layout="compact"] .egm-memory-card {
         padding: 9px 11px;

@@ -279,13 +279,18 @@ assert.equal(panel.querySelector('[data-state="quickLayoutBtn"]').textContent, '
 assert.equal(panel.querySelector('[data-tab-dot="memories"]').hidden, false, '有疑似候选别名时记忆 Tab 应显示提示点');
 assert.equal(panel.querySelector('[data-tab-dot="logs"]').hidden, false, '有未评分召回时日志 Tab 应显示提示点');
 
+// 新增按钮独立于横滑的角色列表，切换角色不会把它挤到屏幕外。
+const addPill = panel.querySelector('.egm-npc-add-pill');
+assert.equal(addPill.hidden, false);
+assert.equal(addPill.closest('[data-wb="npcPills"]'), null);
+
 // 记忆页抽屉默认收起，点击后展开
 assert.equal(panel.querySelector('[data-wb="npcManagement"]').dataset.open, 'false');
 assert.equal(panel.querySelector('[data-wb="npcManageDrawer"]').dataset.open, 'false');
 assert.equal(panel.querySelector('[data-wb="npcCompactName"]').textContent, '阳灿');
 assert.ok(panel.querySelector('[data-wb="npcCompactSub"]').textContent.includes('阿灿'));
 
-await panel.dispatch('click', panel.querySelector('[data-action="toggleAddNpc"]'));
+await panel.dispatch('click', addPill);
 assert.equal(panel.querySelector('[data-wb="npcManagement"]').dataset.open, 'true');
 await panel.dispatch('click', panel.querySelector('[data-action="toggleNpcManage"]'));
 assert.equal(panel.querySelector('[data-wb="npcManageDrawer"]').dataset.open, 'true');
@@ -294,8 +299,16 @@ assert.equal(panel.querySelector('[data-wb="npcManageDrawer"]').dataset.open, 't
 assert.equal(panel.querySelector('details[data-fold="extractRules"]').open, false);
 assert.equal(panel.querySelector('details[data-fold="floorPreview"]').open, false);
 
-// 知情矩阵在清爽版默认渲染「按事实卡片」视图，并可切换为「矩阵表」
+// 多条联动提醒随正文滚动，避免挤掉横屏下的内容区。
+const scrollArea = panel.querySelector('.egm-body');
+assert.ok(scrollArea.querySelector('[data-state="bridgeBanner"]'));
+scrollArea.scrollTop = 540;
+sb.refreshMemoryPanel();
+assert.equal(scrollArea.scrollTop, 540, '刷新当前页应保留滚动位置');
 await panel.dispatch('click', panel.querySelector('[role="tab"][data-tab="matrix"]'));
+assert.equal(scrollArea.scrollTop, 0, '切换标签后应能看到新页面顶部的操作栏');
+
+// 知情矩阵在清爽版默认渲染「按事实卡片」视图，并可切换为「矩阵表」
 assert.ok(panel.querySelector('.egm-mx-cards'), '清爽版矩阵应默认渲染按事实卡片视图');
 assert.ok(panel.querySelector('.egm-mx-chip[data-npc-id="阳灿"]'), '卡片视图应展示可点击角色知情胶囊');
 await panel.dispatch('click', panel.querySelector('.egm-mx-chip[data-npc-id="阳灿"]'));
