@@ -86,7 +86,13 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
         }
         if (writing && !fact.supersededBy && clean(fact.content)) {
             const kind = fact.narrative?.status === 'open' ? 'thread' : 'fact';
-            evidence.push({ floor: i, kind, text: clean(fact.content) });
+            const text = clean(fact.content);
+            // Only expose literal terms in this already-authorized sentence.
+            // A person's name alone cannot support advice about a different prop.
+            const terms = [...new Set((fact.entities || []).filter(term =>
+                typeof term === 'string' && term.length >= 2 && text.includes(term) &&
+                !graph.npcs.has(graph.resolveNpcId(term))))];
+            evidence.push({ floor: i, kind, text, ...(terms.length ? { terms } : {}) });
         }
         if (npc) {
             const edge = graph.knowledgeEdges.get(npc)?.get(fact.id);

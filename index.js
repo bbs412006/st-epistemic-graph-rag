@@ -972,6 +972,8 @@ let lastProbeStatus = 'idle';
 const probedChatIds = new Set();
 const floorSwipeMap = new Map();
 let lastChatFloorStamps = [];
+let trackedFloors = [];
+let floorWrite = null;
 
 function currentChatId() {
     return getContext()?.chatId || '';
@@ -996,11 +998,141 @@ function floorIdentity(m) {
 
 function initFloorSwipeMap(chat) {
     floorSwipeMap.clear();
+    trackedFloors = Array.isArray(chat) ? chat.slice() : [];
     lastChatFloorStamps = Array.isArray(chat) ? chat.map(m => floorIdentity(m)) : [];
     if (!Array.isArray(chat)) return;
     for (let i = 0; i < chat.length; i++) {
         if (chat[i]) floorSwipeMap.set(i, chat[i]?.swipe_id ?? 0);
     }
+}
+
+// Some Tavern Helper operations splice chat without emitting MESSAGE_DELETED.
+// Compare identities in the live array, so equal messages and a new user turn
+// appended before the next read cannot obscure which original rows survived.
+function unreportedDeletion(chat) {
+    const prev = trackedFloors;
+    const n = prev.length;
+    if (!n || !chat.length || chat[n - 1] === prev[n - 1]) return null;
+    const previous = new Set(prev);
+    let end = chat.length;
+    while (end && !previous.has(chat[end - 1])) end--;
+    if (end && end < n) {
+        const plan = computeDeletedFloorIndices(prev, chat.slice(0, end));
+        if (plan.exact && plan.deleted.length) {
+            // A replacement of the last message (e.g. an edit or a swipe)
+            // is not itself evidence that a floor was removed.
+            const shifted = plan.deleted[0] < end;
+            if (shifted || chat.length < n || (chat[end]?.is_user && !prev[end]?.is_user)) return plan;
+        }
+    }
+    // A script may also copy the surviving objects. Never infer a destructive
+    // truncation from an unannounced, ambiguous replacement of the chat.
+    if (chat.length < n) {
+        const plan = computeDeletedFloorIndices(lastChatFloorStamps, chat.map(floorIdentity));
+        if (plan.exact && plan.deleted.length) return plan;
+    }
+    return null;
+}
+
+function reconcileFloors(ctx, reported = false, arg, restoredPlan = null) {
+    const chatId = ctx?.chatId;
+    if (!chatId || activeGraphChatId !== chatId || !Array.isArray(ctx.chat)) return null;
+    const prevStamps = lastChatFloorStamps;
+    const deletionPlan = restoredPlan || unreportedDeletion(ctx.chat) || (reported &&
+        computeDeletedFloorIndices(prevStamps, ctx.chat.map(floorIdentity)));
+    if (!deletionPlan || (deletionPlan.exact && !deletionPlan.deleted.length)) return floorWrite;
+    abortSilentJobsForChat(chatId);
+    lastInterceptorSnapshot = null;
+    pendingRecallContext = null;
+    initFloorSwipeMap(ctx.chat);
+    const newStamps = lastChatFloorStamps;
+    // Claim the transition before queueing. A DOM refresh and the native
+    // event can describe the very same deletion. Apply the shift only once.
+    const task = enqueueGraphWrite(chatId, async () => {
+        const factsBefore = graph.facts.size;
+        let rebuiltFloors = 0;
+        if (deletionPlan.exact && deletionPlan.deleted.length > 0) {
+            for (let k = deletionPlan.deleted.length - 1; k >= 0; k--) {
+                graph.shiftFloorsAfterDelete(deletionPlan.deleted[k]);
+            }
+        } else if (!deletionPlan.exact) {
+            const truncateAt = prevStamps.length > 0 && deletionPlan.firstDiffIdx <= newStamps.length
+                ? deletionPlan.firstDiffIdx
+                : (Number.isInteger(arg) && arg >= 0 ? Math.min(arg, newStamps.length) : newStamps.length);
+            graph.truncateFromFloor(truncateAt);
+            // D3 / #6: 截断后从剩余楼层自动重建实时 <ta_graph_delta>，严格复用 rowData 校验选中 swipe 与 compact 匹配
+            const cardTitle = activeCardTitleForFilter(ctx);
+            for (let i = truncateAt; i < ctx.chat.length; i++) {
+                const msg = ctx.chat[i];
+                if (!getSettings().enabled || !msg || msg.is_user || msg.extra?.type === 'narrator') continue;
+                const rawText = rowData(msg).text;
+                if (typeof rawText === 'string' && (rawText.includes('<ta_graph_delta') || rawText.includes('<graph_op'))) {
+                    const stamp = floorStamp(msg);
+                    const applied = await parseAndApplyGraphMarkup(rawText, i, graph, {
+                        stamp, canCommit: realtimeGuard(chatId, i, stamp, msg.swipe_id ?? 0),
+                        rawChat: ctx.chat,
+                        cardTitle
+                    });
+                    if (applied) rebuiltFloors++;
+                }
+            }
+        }
+        const factsRemoved = Math.max(0, factsBefore - graph.facts.size);
+        const delSummaryText = deletionPlan.exact && deletionPlan.deleted.length
+            ? `删除第 ${deletionPlan.deleted.map(i => i + 1).join('、')} 楼`
+            : '楼层结构变动';
+        recordMemoryOp(chatId, {
+            opType: 'delete_floor',
+            floor: deletionPlan.exact && deletionPlan.deleted.length ? deletionPlan.deleted[0] : null,
+            title: `删楼联动 · ${delSummaryText}`,
+            summary: `撤回 ${factsRemoved} 条记忆${rebuiltFloors > 0 ? ` · 重建 ${rebuiltFloors} 楼实时图谱` : ''}`,
+            stats: { deleted: deletionPlan.deleted, factsRemoved, rebuiltFloors }
+        });
+        await restoreUncoveredGhostFloors(ctx);
+        await persistCurrentGraph(chatId);
+        if (mounted && currentChatId() === chatId) updateStatus();
+        if (typeof toastr !== 'undefined' && (deletionPlan.deleted.length > 0 || rebuiltFloors > 0)) {
+            const taPresence = detectTransAmPresence(ctx, globalThis);
+            const delSummary = deletionPlan.exact && deletionPlan.deleted.length
+                ? `删除第 ${deletionPlan.deleted.map(i => i + 1).join('、')} 楼`
+                : '检测到楼层结构变动';
+            const parts = [`哈罗撤回 ${factsRemoved} 条记忆`];
+            if (rebuiltFloors > 0) parts.push(`重建 ${rebuiltFloors} 楼实时图谱`);
+            if (taPresence.detected && !taPresence.patched) parts.push('已按三红原始标记校验归档');
+            log(`删楼联动 | ${delSummary}：${parts.join('；')}`);
+        }
+        return true;
+    });
+    floorWrite = task;
+    const release = () => { if (floorWrite === task) floorWrite = null; };
+    task.then(release, release);
+    if (!reported) dispatchBridgeEvent('haro:floors-deleted', { chatId }, globalThis);
+    return task;
+}
+
+async function prepareAnalysis(chatId) {
+    const ctx = getContext();
+    if (!chatId || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return false;
+    const task = reconcileFloors(ctx);
+    if (task) await task;
+    return currentChatId() === chatId && activeGraphChatId === chatId && !floorWrite;
+}
+
+function observeChatRemovals() {
+    const root = typeof document !== 'undefined' && document.getElementById?.('chat');
+    if (!root || typeof MutationObserver !== 'function') return;
+    let timer;
+    new MutationObserver(records => {
+        if (!records.some(record => record.removedNodes.length)) return;
+        const ctx = getContext();
+        if (!ctx?.chatId || ctx.chatId !== activeGraphChatId || ctx.chat.length >= trackedFloors.length) return;
+        clearTimeout(timer);
+        const id = ctx.chatId;
+        timer = setTimeout(() => {
+            const live = getContext();
+            if (live?.chatId === id) reconcileFloors(live);
+        }, 100);
+    }).observe(root, { childList: true });
 }
 
 function enqueueGraphWrite(expectedChatId, taskFn) {
@@ -1983,6 +2115,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const startChatId = context?.chatId;
     if (!startChatId || startChatId !== initialChatId || activeGraphChatId !== startChatId) return;
 
+    if (!await prepareAnalysis(startChatId) || myEpoch !== generationEpoch) return;
     const rawChat = Array.isArray(context.chat) ? context.chat : [];
     const precomputedFloors = graph.sourceFloors(chat, rawChat);
 
@@ -3233,7 +3366,13 @@ async function persistCurrentGraph(targetChatId = currentChatId(), options = {})
     // An already-running source-chat write may finish after a chat switch;
     // CHAT_CHANGED waits for the queue before loading the next graph.
     if (!targetChatId || (currentChatId() !== targetChatId && activeWriteContext?.chatId !== targetChatId)) return false;
-    return persistSerializedData(targetChatId, graph.serialize({ binaryEmbeddings: true }), options);
+    const data = graph.serialize({ binaryEmbeddings: true });
+    // Save only source fingerprints, never message text. A script can save
+    // and reload the chat before any render event or generation interceptor.
+    if (targetChatId === activeGraphChatId && lastChatFloorStamps.length) {
+        data._floorStamps = lastChatFloorStamps.map(key => key.split('#', 1)[0]);
+    }
+    return persistSerializedData(targetChatId, data, options);
 }
 
 function scheduleLegacyProbeIfNeeded(chatId) {
@@ -3364,7 +3503,16 @@ async function syncCurrentChatGraphImpl(chatId) {
         }
     }
     activeGraphChatId = chatId;
-    initFloorSwipeMap(liveContext.chat);
+    const stamps = resolved.data?._floorStamps;
+    const rows = liveContext.chat;
+    const restored = Array.isArray(stamps) && rows?.length && rows.length < stamps.length
+        ? computeDeletedFloorIndices(stamps, rows.map(floorStamp)) : null;
+    if (restored?.exact) {
+        // On reload there are no object references left. Reuse the same
+        // deletion path only when the surviving fingerprints align uniquely.
+        await reconcileFloors(liveContext, false, undefined, restored);
+        if (currentChatId() !== chatId) return false;
+    } else initFloorSwipeMap(rows);
     updateStatus();
     scheduleLegacyProbeIfNeeded(chatId);
     return true;
@@ -3561,8 +3709,11 @@ function syncHaroBridgeState() {
             storyPlans.set(data, { chatId, snapshot: lastInterceptorSnapshot, resolve, report });
             return true;
         },
+        prepareAnalysis,
         getAnalysisSnapshot(request) {
             const settings = getSettings();
+            // Synchronous consumers must never receive a half-shifted graph.
+            if (request?.chatId === activeGraphChatId && reconcileFloors(getContext())) return null;
             return analysisSnapshot({
                 graph, context: getContext(), activeChat: activeGraphChatId, enabled: settings.enabled !== false,
                 busy: Boolean(backfillJob), access: settings.analysisAccess, speaker: resolveActiveNpc(),
@@ -5648,6 +5799,8 @@ jQuery(async () => {
                 pendingRecallContext = null;
                 floorSwipeMap.clear();
                 lastChatFloorStamps = [];
+                trackedFloors = [];
+                floorWrite = null;
                 setMemoryProgress('可开始或继续当前聊天的回填');
                 clearGenerationPrompts();
                 await writeQueue;
@@ -5694,6 +5847,11 @@ jQuery(async () => {
                 if (!getSettings().enabled || !msg || msg.is_user || msg.is_system) return;
                 const messageText = rowData(msg).text;
                 if (!messageText || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
+                const removal = reconcileFloors(ctx);
+                if (removal) {
+                    await removal;
+                    if (currentChatId() !== chatId || getContext()?.chat?.[messageIndex] !== msg) return;
+                }
                 initFloorSwipeMap(ctx.chat);
                 let pendingAutoJudgeLogId = '';
                 let needSilentFallback = false;
@@ -5910,65 +6068,7 @@ jQuery(async () => {
                 }
                 const ctx = getContext();
                 if (!ctx || ctx.chatId !== chatId || activeGraphChatId !== chatId || !Array.isArray(ctx.chat)) return;
-                const prevStamps = lastChatFloorStamps.slice();
-                const newStamps = ctx.chat.map(m => floorIdentity(m));
-                const deletionPlan = computeDeletedFloorIndices(prevStamps, newStamps);
-                abortSilentJobsForChat(chatId);
-                initFloorSwipeMap(ctx.chat);
-                await enqueueGraphWrite(chatId, async () => {
-                    const factsBefore = graph.facts.size;
-                    let rebuiltFloors = 0;
-                    if (deletionPlan.exact && deletionPlan.deleted.length > 0) {
-                        for (let k = deletionPlan.deleted.length - 1; k >= 0; k--) {
-                            graph.shiftFloorsAfterDelete(deletionPlan.deleted[k]);
-                        }
-                    } else if (!deletionPlan.exact) {
-                        const truncateAt = prevStamps.length > 0 && deletionPlan.firstDiffIdx <= newStamps.length
-                            ? deletionPlan.firstDiffIdx
-                            : (Number.isInteger(arg) && arg >= 0 ? Math.min(arg, newStamps.length) : newStamps.length);
-                        graph.truncateFromFloor(truncateAt);
-                        // D3 / #6: 截断后从剩余楼层自动重建实时 <ta_graph_delta>，严格复用 rowData 校验选中 swipe 与 compact 匹配
-                        const cardTitle = activeCardTitleForFilter(ctx);
-                        for (let i = truncateAt; i < ctx.chat.length; i++) {
-                            const msg = ctx.chat[i];
-                            if (!getSettings().enabled || !msg || msg.is_user || msg.extra?.type === 'narrator') continue;
-                            const rawText = rowData(msg).text;
-                            if (typeof rawText === 'string' && (rawText.includes('<ta_graph_delta') || rawText.includes('<graph_op'))) {
-                                const stamp = floorStamp(msg);
-                                const applied = await parseAndApplyGraphMarkup(rawText, i, graph, {
-                                    stamp, canCommit: realtimeGuard(chatId, i, stamp, msg.swipe_id ?? 0),
-                                    rawChat: ctx.chat,
-                                    cardTitle
-                                });
-                                if (applied) rebuiltFloors++;
-                            }
-                        }
-                    }
-                    const factsRemoved = Math.max(0, factsBefore - graph.facts.size);
-                    const delSummaryText = deletionPlan.exact && deletionPlan.deleted.length
-                        ? `删除第 ${deletionPlan.deleted.map(i => i + 1).join('、')} 楼`
-                        : '楼层结构变动';
-                    recordMemoryOp(chatId, {
-                        opType: 'delete_floor',
-                        floor: deletionPlan.exact && deletionPlan.deleted.length ? deletionPlan.deleted[0] : null,
-                        title: `删楼联动 · ${delSummaryText}`,
-                        summary: `撤回 ${factsRemoved} 条记忆${rebuiltFloors > 0 ? ` · 重建 ${rebuiltFloors} 楼实时图谱` : ''}`,
-                        stats: { deleted: deletionPlan.deleted, factsRemoved, rebuiltFloors }
-                    });
-                    await restoreUncoveredGhostFloors(ctx);
-                    await persistCurrentGraph(chatId);
-                    if (mounted && currentChatId() === chatId) updateStatus();
-                    if (typeof toastr !== 'undefined' && (deletionPlan.deleted.length > 0 || rebuiltFloors > 0)) {
-                        const taPresence = detectTransAmPresence(ctx, globalThis);
-                        const delSummary = deletionPlan.exact && deletionPlan.deleted.length
-                            ? `删除第 ${deletionPlan.deleted.map(i => i + 1).join('、')} 楼`
-                            : '检测到楼层结构变动';
-                        const parts = [`哈罗撤回 ${factsRemoved} 条记忆`];
-                        if (rebuiltFloors > 0) parts.push(`重建 ${rebuiltFloors} 楼实时图谱`);
-                        if (taPresence.detected && !taPresence.patched) parts.push('已按三红原始标记校验归档');
-                        log(`删楼联动 | ${delSummary}：${parts.join('；')}`);
-                    }
-                });
+                await reconcileFloors(ctx, true, arg);
             });
         }
 
@@ -5983,6 +6083,7 @@ jQuery(async () => {
         }
 
         await syncCurrentChatGraph();
+        observeChatRemovals();
         tryMount();
 
         console.log(MODULE, '初始化完成');

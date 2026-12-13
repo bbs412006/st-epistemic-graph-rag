@@ -120,6 +120,7 @@ function groundedItem(item, rows, graph) {
     const valid = new Map(rows.map(row => ['#' + (row.floor + 1) + ' ' + row.text, row]));
     const cited = item.sources.map(s => valid.get(s));
     if (cited.some(row => !row) || (item.key === 'threads' && !cited.some(row => ['promise', 'thread'].includes(row.kind)))) return false;
+    if (cited.some(row => row.terms?.length && !row.terms.some(term => line.includes(fold(term))))) return false;
     const texts = cited.map(row => fold(row.text));
     const numbers = new Set(texts.flatMap(text => text.match(/\d+/g) || []));
     if ((line.match(/\d+/g) || []).some(n => !numbers.has(n))) return false;

@@ -155,6 +155,24 @@ await Promise.resolve();
 assert.equal(called, 2);
 assert.match(get('preview').textContent, /更新后的约定/);
 change('every', '1');
+// Reused numeric floor and swipe ID, but a different reply object. Each
+// nextReply emits the event twice. There must be exactly one analysis per reply.
+nextReply();
+assert.equal(ticks.size, 1);
+for (const tick of ticks) { ticks.delete(tick); tick(); }
+await Promise.resolve();
+const beforeReuse = called;
+ctx.chat.pop(); // no MESSAGE_DELETED
+nextReply();
+assert.equal(ticks.size, 1);
+for (const tick of ticks) { ticks.delete(tick); tick(); }
+await Promise.resolve();
+assert.equal(called, beforeReuse+1);
+host.emit('haro:floors-deleted', { detail: { chatId: 'other' } });
+assert.match(get('preview').textContent, /更新后的约定/);
+host.emit('haro:floors-deleted', { detail: { chatId: 'a' } });
+assert.doesNotMatch(get('preview').textContent, /更新后的约定/);
+
 manualOnly = true;
 nextReply();
 assert.equal(ticks.size, 0);

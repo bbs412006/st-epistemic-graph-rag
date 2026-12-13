@@ -28,6 +28,15 @@ await add(1, f.place, f.secret, true);
 await add(2, f.place, f.recent);
 const promise = graph.addCommitment({content: f.promise, createdAtMsg: 0, knowers: f.people});
 graph.addCommitment({content: '秘密约定', createdAtMsg: 1, knowers: f.people.slice(0,1)});
+// The bridge supplies only non-character anchors literally present
+// in the verified public fact, not unrelated keywords or private labels.
+const publicFact = graph.facts.get('fact0');
+const originalEntities = publicFact.entities;
+publicFact.entities = [...f.people, f.fact.slice(-4,-1), '不可见关键词'];
+const row = snapshot().writer.rows.find(r => r.text === f.fact);
+assert.deepEqual(row.terms, [f.fact.slice(-4,-1)]);
+publicFact.entities = originalEntities;
+
 const { writer, blockedIndices } = snapshot();
 const id = text => writer.rows.find(r => r.text === text)?.id;
 assert.ok(id(f.fact) && id(f.recent) && id(f.promise));

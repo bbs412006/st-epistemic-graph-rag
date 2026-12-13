@@ -29,6 +29,7 @@ function stripEdgeEmbeddings(edge) {
 export function stripEmbeddingsFromSerialized(serialized) {
     if (!serialized || typeof serialized !== 'object') return {};
     const out = {
+        ...(Array.isArray(serialized._floorStamps) ? { _floorStamps: [...serialized._floorStamps] } : {}),
         factSeq: Number.isFinite(serialized.factSeq) ? serialized.factSeq : 0,
         ...(Array.isArray(serialized.excludedNpcs) && serialized.excludedNpcs.length ? {excludedNpcs:serialized.excludedNpcs.map(n=>({...n,aliases:[...(n.aliases||[])]}))} : {}),
         npcs: Array.isArray(serialized.npcs) ? serialized.npcs.map(([k, v]) => [k, v ? { ...v } : v]) : [],

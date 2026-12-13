@@ -14,6 +14,11 @@ import * as ghostHide from '../ghost_hide.js';
 import { EmbeddingService } from '../embedding_service.js';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 
+const stamps = ['19:ac83d02e', '20:63e30571'];
+const backedUp = backendSync.stripEmbeddingsFromSerialized({ _floorStamps: stamps });
+assert.deepEqual(backedUp._floorStamps, stamps);
+assert.notEqual(backedUp._floorStamps, stamps);
+
 // 1. graph.serialize({ includeEmbeddings: false }) strips all embeddings across facts, edges, and swipeBranches
 {
     const g = new LongTermEpistemicGraph();

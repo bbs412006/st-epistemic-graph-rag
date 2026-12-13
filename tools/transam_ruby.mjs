@@ -10,7 +10,7 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
     const removers = [];
     let ui, currentApi, currentScope, preferences, saved, pending, timer, turn;
     let audit = '';
-    let count = 0, seen = '', note = '', sent = '', generation = 0;
+    let count = 0, seen = null, note = '', sent = '', generation = 0;
     const getContext = () => host.SillyTavern.getContext();
     const api = () => {
         const w = host.__rubyHaro__?.writing;
@@ -47,7 +47,7 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         if (currentScope === id) return;
         clear();
         turn = null;
-        seen = '';
+        seen = null;
         currentScope = id;
         preferences = load();
     }
@@ -122,7 +122,8 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
             return;
         }
         cancel();
-        const job = {generation, scope: currentScope, automatic};
+        const chat = getContext().chat;
+        const job = {generation, scope: currentScope, automatic, length: chat.length, tail: chat.at(-1)};
         pending = job;
         note = '';
         refresh();
@@ -226,9 +227,10 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         const c = getContext();
         const m = c.chat[id];
         if (!m || m.is_user || m.is_system || m.extra?.ruby_agent || !m.mes?.trim() || id !== c.chat.length - 1) return;
-        const key = id + ':' + (m.swipe_id ?? 0);
-        if (seen === key) return;
-        seen = key;
+        // Deletion can reuse both the index and swipe ID. Repeated delivery
+        // of the same reply keeps the same message object in SillyTavern.
+        if (seen === m) return;
+        seen = m;
         const state = status();
         if (state.error || state.manualOnly) return;
         if (++count < preferences.every) { refresh(); return; }
@@ -357,9 +359,24 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         listen(events.CHAT_COMPLETION_SETTINGS_READY, inject);
         listen(events.MESSAGE_RECEIVED, received);
         listen(events.CHAT_CHANGED, () => { currentScope = null; bindChat(); refresh(); });
+        const invalidate = () => {
+            seen = null;
+            clear(saved || pending ? '聊天发生变化，请重新分析。' : '');
+            refresh();
+        };
         for (const event of [events.MESSAGE_EDITED, events.MESSAGE_SWIPED, events.MESSAGE_DELETED]) {
-            listen(event, () => { seen = ''; clear(saved || pending ? '聊天发生变化，请重新分析。' : ''); refresh(); });
+            listen(event, invalidate);
         }
+        const removed = ({detail}) => {
+            const c = getContext();
+            if (!detail?.chatId || detail.chatId !== c?.getCurrentChatId?.()) return;
+            // A fresh manual analysis can itself trigger Haro's preflight.
+            // Do not cancel a request started on the already shortened chat.
+            if (pending && pending.length === c.chat.length && pending.tail === c.chat.at(-1)) return;
+            invalidate();
+        };
+        host.addEventListener('haro:floors-deleted', removed);
+        removers.push(() => host.removeEventListener('haro:floors-deleted', removed));
     }
     function detach() {
         clear();

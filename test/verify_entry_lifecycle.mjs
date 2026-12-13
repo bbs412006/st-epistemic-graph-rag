@@ -277,6 +277,40 @@ assert.equal(graphInstance.facts.has('fact_17'), true, 'P1-2: floor 17 fact must
 assert.equal(graphInstance.facts.get('fact_17').messageId, 16, 'P1-2: floor 17 fact must shift to floor 16');
 assert.equal(graphInstance.events.get('evt_17').messageId, 16, 'P1-2: floor 17 event must shift to floor 16');
 
+// A script can delete and the user can send again before ST renders anything.
+{
+    const g = graphInstance;
+    const hands = ['手杖','票夹','纸鹤','挂坠','明信片'];
+    context.chat = hands.map(item => ({name: '沈星', mes: '沈星举起' + item}));
+    await handlers.get('chat_changed')();
+    for (const [i, item] of hands.entries()) {
+        await g.ingestEvent({
+            event: { id: 'row' + i, messageId: i, participants: ['沈星'], floorStamp: backfill.floorStamp(context.chat[i]) },
+            facts: [{ id: item, content: context.chat[i].mes, entities: [item] }],
+            epistemicGrants: [{ npcId: '沈星', factId: item, sourceType: 'ACTOR' }]
+        });
+    }
+    const positions = () => [...g.facts.values()].map(f => [f.id, f.messageId]);
+    context.chat.splice(3, 1);
+    context.chat.splice(1, 1);
+    context.chat.push({ is_user: true, mes: '现在呢？' });
+    await Promise.all([sandbox.prepareAnalysis(context.chatId), sandbox.prepareAnalysis(context.chatId)]);
+    assert.deepEqual(positions(), [['手杖',0],['纸鹤',1],['明信片',2]]);
+    assert.equal(g.knowledgeEdges.get('沈星').get('明信片').learnedAtMsg,2);
+    await handlers.get('message_deleted')(4);
+    assert.deepEqual(positions(), [['手杖',0],['纸鹤',1],['明信片',2]], 'late delete event cannot shift twice');
+    context.chat.splice(1, 1);
+    context.chat.push({ is_user: true, mes: '同样长的聊天' });
+    await interceptor(context.chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
+    assert.deepEqual(positions(), [['手杖',0],['明信片',1]]);
+    assert.equal(g.events.get('row4').floorStamp, backfill.floorStamp(context.chat[1]));
+    context.chat.length = 1;
+    await sandbox.prepareAnalysis(context.chatId);
+    assert.deepEqual(positions(), [['手杖',0]]);
+    assert.equal(await sandbox.prepareAnalysis('different'), false);
+    console.log('[PASS] silent multi-delete, append, interceptor, late event, tail and evidence alignment');
+}
+
 // 3. 同楼 <ta_graph_delta> + <graph_op> TELL 局部裸 factId 映射
 graphInstance.deserialize({});
 graphInstance.ensureNpc('甲');
