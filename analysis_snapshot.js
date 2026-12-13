@@ -54,6 +54,11 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
             }
         }
     }
+    // The writer only receives public, source-verified rows. IDs are local to this
+    // snapshot, never graph identifiers. A private event can invalidate a scene
+    // without exposing its location, participants or text to the caller.
+    const writing = request.writing === true && perspective === 'public';
+    const evidence = [];
     const lines = [];
     const add = (i, kind, content) => {
         if (!Number.isInteger(i) || i < fromIndex || i > toIndex) return;
@@ -79,6 +84,10 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
             for (const pair of ev?.backfill?.refs || []) block(pair?.[0]);
             continue;
         }
+        if (writing && !fact.supersededBy && clean(fact.content)) {
+            const kind = fact.narrative?.status === 'open' ? 'thread' : 'fact';
+            evidence.push({ floor: i, kind, text: clean(fact.content) });
+        }
         if (npc) {
             const edge = graph.knowledgeEdges.get(npc)?.get(fact.id);
             if (!edge || !sources.has(edge.sourceType) || !Number.isInteger(edge.learnedAtMsg) ||
@@ -102,6 +111,54 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
             add(c.createdAtMsg, '待履行约定', c.content);
         }
     }
+    let writer;
+    if (writing) {
+        const resolved = new Set();
+        for (const c of graph.commitments.values()) {
+            const i = c.createdAtMsg;
+            if (i < fromIndex || i > toIndex || !verified.has(i) || !graph.npcs.size ||
+                ![...graph.npcs.keys()].every(id => c.knowers?.includes(id))) continue;
+            const basis = c.factId && graph.resolveFactRef(c.factId);
+            if (c.factId && (!basis || !knownByAll(basis) || basis.supersededBy ||
+                !trustedEvents.get(basis.eventId)?.has(basis.messageId))) continue;
+            if (c.status !== 'open') {
+                resolved.add(clean(c.content));
+                if (basis) resolved.add(clean(basis.content));
+            } else if (clean(c.content)) {
+                evidence.push({ floor: i, kind: 'promise', text: clean(c.content) });
+            }
+        }
+        const publicRows = [];
+        let used = 0;
+        const seen = new Set();
+        for (const row of evidence.sort((a, b) => b.floor - a.floor || b.kind.localeCompare(a.kind))) {
+            if (blocked.has(row.floor) || resolved.has(row.text) || seen.has(row.text)) continue;
+            const cost = row.text.length + 32;
+            if (used + cost > limit) continue;
+            used += cost;
+            seen.add(row.text);
+            publicRows.push({ ...row, id: 'E' + (publicRows.length + 1) });
+        }
+        const scene = () => {
+            let loc = '', at = -1, cast = [], last = -1;
+            for (const event of graph.events.values()) {
+                const i = event.messageId;
+                if (event.npcRepair || !Number.isInteger(i) || i >= chat.length || graph.isEventSourceDeleted(event)) continue;
+                if (event.location?.trim?.() && i >= at) {
+                    at = i;
+                    loc = event.location.trim();
+                }
+                const people = graph.messagePresence.get(i);
+                if (people?.size && i >= last) {
+                    last = i;
+                    cast = [...people].sort();
+                }
+            }
+            return JSON.stringify([loc, cast, [...graph.npcs.keys()].sort()]);
+        };
+        const initial = scene();
+        writer = { version: 2, rows: publicRows, isSameScene: () => scene() === initial };
+    }
     lines.sort((a, b) => a.i - b.i);
     let size = 0;
     const selected = [];
@@ -113,6 +170,7 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
         size += cost;
     }
     return {
+        ...(writer ? { writer } : {}),
         version: 1, chatId, perspective, fromIndex, toIndex,
         npcId: npc ? speaker : '', revision: graph.graphVersion, text: selected.reverse().join('\n'),
         count: selected.length, truncated: selected.length < lines.length,

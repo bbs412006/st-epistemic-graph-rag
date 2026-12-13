@@ -1133,7 +1133,13 @@ try {
   rubyWriting = (${mountRubyWriting.toString()})({
     host, doc, ctx, tabList, tabButtons, scrollBody, selectTab: selectConsoleTab, activeTab: () => consoleTab,
     closePanel, scope: () => summaryChatScope(), busy: () => bigSummaryBusy || pendingWriteBusy || quickBusy,
-    skip: data => isBigSummaryRequest(data) || isCotSlotSelfCheck(data), estimate: estimateTokensBpe
+    skip: data => isBigSummaryRequest(data) || isCotSlotSelfCheck(data), estimate: estimateTokensBpe,
+    controls: () => {
+      const preset = quickApi.get();
+      const on = id => Boolean(readPromptEnabledState(preset, id));
+      return {guard: on('ta-player-guard'), auto: on('ta-player-autowrite'),
+        pace: on('ta-pace-low') ? 'low' : on('ta-pace-high') ? 'high' : 'medium'};
+    }
   });
 } catch (error) { host.console?.warn?.('[TRANS-AM] RUBY 栏未启用', error); }
 ${end}`;

@@ -6,6 +6,7 @@ import {
     extension_prompt_types,
     saveSettings, saveSettingsDebounced, getRequestHeaders
 } from '../../../../script.js';
+import { finalizeStoryContext } from './story_context.js';
 import { analysisSnapshot } from './analysis_snapshot.js';
 import { GraphStorage } from './db_store.js';
 import { auditMemory } from './memory_audit.js';
@@ -215,6 +216,8 @@ let pendingTransamSync = null;
 let invalidatedTransamBatches = [];
 let lastTokenBreakdown = null;
 let lastInterceptorSnapshot = null;
+// An optional TRANS-AM plan belongs to this exact outgoing object, never the next quiet/parallel call.
+const storyPlans = new WeakMap();
 let pendingRecallContext = null;
 let recallJudgeJob = null;
 let autoJudgeChain = Promise.resolve();
@@ -2214,6 +2217,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         cutoff,
         windowFloors,
         maskedSavedChars,
+        storyMemory: injectedMemoryText,
         memoryTokens: estimateTokens(injectedMemoryText),
         buildRulesTokens: estimateTokens(injectedBuildText),
         updatedAt: Date.now()
@@ -2482,6 +2486,21 @@ async function filterOutgoingArchive(data) {
                     isSoloOwnFloor: false,
                     floor: null
                 });
+            }
+        }
+    }
+
+    const job = storyPlans.get(data);
+    if (job) {
+        storyPlans.delete(data);
+        if (job.chatId === chatId && job.snapshot === lastInterceptorSnapshot && !backfillJob &&
+            liveSettings.analysisAccess !== 'off') {
+            try {
+                const plan = job.resolve();
+                const trace = finalizeStoryContext(data, plan, job.snapshot.storyMemory, graph);
+                if (trace) job.report(trace);
+            } catch (error) {
+                console.warn(MODULE, '三红写作协同未完成', error);
             }
         }
     }
@@ -3429,6 +3448,13 @@ function syncHaroBridgeState() {
     publishHaroBridge({
         ...status,
         emitsEnabledChange: true,
+        stageWriting(data, { chatId, resolve, report }) {
+            if (!data || typeof data !== 'object' || !chatId || chatId !== currentChatId() ||
+                chatId !== lastInterceptorSnapshot?.chatId || storyPlans.has(data) ||
+                typeof resolve !== 'function' || typeof report !== 'function') return false;
+            storyPlans.set(data, { chatId, snapshot: lastInterceptorSnapshot, resolve, report });
+            return true;
+        },
         getAnalysisSnapshot(request) {
             const settings = getSettings();
             return analysisSnapshot({

@@ -1,0 +1,44 @@
+{
+  "name": "站台上的车票与密信",
+  "place": "北站候车室",
+  "nextPlace": "海边旅馆",
+  "people": [
+    "沈星",
+    "陆离"
+  ],
+  "fact": "沈星把两张车票收进蓝色书包的外侧口袋。",
+  "secret": "沈星独自看过一封没有署名的密信。",
+  "promise": "两人约定六点在站台的钟下碰面。",
+  "recent": "广播再次响起，站务员提醒两位乘客携带好随身行李。",
+  "action": "我看了看表，把手伸向书包。",
+  "mock": {
+    "character": {
+      "text": "如果担心误车，可以下意识地摸一下外侧口袋。",
+      "confidence": 0.83,
+      "evidence": [
+        "$fact"
+      ]
+    },
+    "relationship": {
+      "text": "两人的关系一定已经升级。",
+      "confidence": 0.2,
+      "evidence": [
+        "$fact"
+      ]
+    },
+    "plot": {
+      "text": "候车室的电子屏可以更新一条检票提示。",
+      "confidence": 0.65,
+      "evidence": [
+        "$recent"
+      ]
+    },
+    "threads": {
+      "text": "若尚未离开车站，可自然呼应钟下碰面的约定。",
+      "confidence": 0.9,
+      "evidence": [
+        "$promise"
+      ]
+    }
+  }
+}

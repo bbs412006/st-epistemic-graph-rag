@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { finalizeStoryContext } from '../story_context.js';
 import { mountRubyWriting } from '../tools/transam_ruby.mjs';
 
 class Element extends EventEmitter {
@@ -34,16 +35,30 @@ Object.assign(host, {
 });
 let active = 'quick', called = 0, opened = false, valid = true, manualOnly = false, error = '';
 const api = {
-    version: 1,
+    version: 1, protocol: 2, activeOutputs: entries => entries,
     status: () => ({ chatId: ctx.chatId, manualOnly, error }),
-    async analyze({ automatic }) {
+    async analyze({ automatic, protocol }) {
+        assert.equal(protocol, 2);
+        const support = Object.fromEntries(['character','relationship','plot','threads'].map((key, idx) =>
+            [key, { evidence: ['E1'], floors: [3], confidence: key === 'threads' ? 1 : .8 - idx * .05 }]));
         called++;
-        return { chatId: ctx.chatId, through: 3, isCurrent: () => valid,
+        return { chatId: ctx.chatId, through: 3, support, rejected: [], isCurrent: () => valid,
             notes: { character: '甲'.repeat(300), relationship: '乙'.repeat(300),
                 plot: '看站台', threads: automatic ? '更新后的约定' : '旧约定' } };
     },
 };
+let policy = { auto: true, pace: 'high' };
+let delay = false, finish;
+host.__haroMemory__ = { stageWriting(data, job) {
+    finish = () => {
+        const trace = finalizeStoryContext(data, job.resolve(), '');
+        if (trace) job.report(trace);
+    };
+    if (!delay) finish();
+    return true;
+} };
 const feature = mountRubyWriting({
+    controls: () => policy,
     host, doc: { createElement: () => new Element() }, ctx, tabList, tabButtons, scrollBody,
     selectTab(value) { active = value; feature.select(value); }, activeTab: () => active, closePanel() {},
     scope: () => ctx.chatId, busy: () => false, skip: d => !!d.summary, estimate: s => s.length,
@@ -101,7 +116,11 @@ for (const type of ['normal', 'swipe', 'continue', 'regenerate']) {
     const d = request(type);
     events.emit('CHAT_COMPLETION_SETTINGS_READY', d);
     assert.equal(d.messages.length, 4);
-    const text = get('preview').textContent;
+    const text = d.messages[2].content.split('\n').slice(1,-1).join('\n');
+    assert.match(get('preview').textContent, /依据 #4/);
+    assert.match(get('trace').textContent, /上|历史|三红摘要/);
+    assert.match(d.messages[1].content, /代写范围只按三红授权/);
+    assert.ok(text.includes('旧约定') && !text.includes('乙'));
     assert.ok(text.length <= 400);
     assert.doesNotMatch(text, /看站台/);
     assert.equal(d.messages[1].role, 'system');
@@ -111,6 +130,20 @@ for (const type of ['normal', 'swipe', 'continue', 'regenerate']) {
     events.emit('GENERATION_ENDED');
 }
 assert.equal(request().messages.length, 2);
+change('budget','1200');
+policy = { guard: true, auto: true, pace: 'low' };
+change('plot', true);
+start();
+events.emit('WORLD_INFO_ACTIVATED', [{ key: '其他', text: '她的旧约定还在' }]);
+const limited = request();
+assert.match(limited.messages[1].content, /三红玩家保护/);
+assert.doesNotMatch(limited.messages[2].content, /旧约定|看站台/);
+assert.match(get('trace').textContent, /世界书/);
+assert.match(get('trace').textContent, /节奏/);
+policy = { auto: true, pace: 'medium' };
+start();
+change('budget','1200');
+assert.match(request().messages[2].content, /看站台/);
 change('every', '3');
 nextReply();
 nextReply();
@@ -130,7 +163,13 @@ nextReply();
 change('use', false);
 assert.equal(ticks.size, 0);
 change('use', true);
+delay = true;
+start();
+const delayed = request();
 valid = false;
+finish();
+assert.equal(delayed.messages.length, 2, 'permission revalidated after archive awaits');
+delay = false;
 start();
 assert.equal(request().messages.length, 2);
 valid = true;
