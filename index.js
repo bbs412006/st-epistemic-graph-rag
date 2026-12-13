@@ -5224,6 +5224,8 @@ function bindPanel() {
             const flags = [
                 b.mmrSelected ? 'MMR' : '',
                 b.fromEpisode ? `段+${b.episodeBoost}` : '',
+                b.anchorBoost ? '线索+' + b.anchorBoost : '',
+                b.pathBoost ? ({episode:'相邻事件', entity:'共享实体', chain:'多跳关联'}[b.pathKind] + '+' + b.pathBoost) : '',
                 f.isHopExpanded ? `关联:${f.viaEntity || ''}` : '',
                 Array.isArray(f.secondOrderAware) && f.secondOrderAware.length ? `二阶:${f.secondOrderAware.map(a => a.npcName).join(',')}` : ''
             ].filter(Boolean).join(' | ');

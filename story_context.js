@@ -1,5 +1,6 @@
 // This is the final pass over the already visibility-filtered TRANS-AM request.
 // The caller supplies a per-request plan. No changes to chat, graph or worldbooks.
+import { evidenceKey, allowSummaryParaphrase } from './memory_equivalence.js';
 import { estimateTokens } from './transam_bridge.js';
 
 const normalize = s => s.trim().replace(/\s+/g, ' ');
@@ -27,7 +28,8 @@ function memoryDetails(messages, expected, graph) {
         if (msg.role !== 'assistant' || msg.__taHistoryCompacted || typeof msg.content !== 'string' ||
             !Number.isInteger(msg.__taFloor)) continue;
         for (const match of msg.content.matchAll(/<ta_zh\b[^>]*>([^<>]+)<\/ta_zh>/gi)) {
-            recent.add(msg.__taFloor + '|' + normalize(match[1]));
+            recent.add(evidenceKey(msg.__taFloor, match[1], false));
+            recent.add(evidenceKey(msg.__taFloor, match[1]));
         }
     }
     const lines = expected.split('\n').map(line => {
@@ -37,7 +39,9 @@ function memoryDetails(messages, expected, graph) {
             const source = graph.resolveFactRef(fact[1]);
             if (source && !source.supersededBy && normalize(source.content) === normalize(fact[2]) &&
                 !/传闻|转述|误解|推测|过期|旧状态|历史状态|失效|推断/.test(line)) {
-                const key = source.messageId + '|' + normalize(fact[2]);
+                const structured = !/听说|传言|推理|传达/.test(line) && allowSummaryParaphrase(source, graph.knowledgeEdges);
+                const key = evidenceKey(source.messageId, fact[2], structured);
+                anchors.add(evidenceKey(source.messageId, fact[2], false));
                 anchors.add(key);
                 const reference = '见第' + (source.messageId + 1) + '楼正文';
                 if (recent.has(key) && estimateTokens(reference) < estimateTokens(fact[2])) {
@@ -86,10 +90,11 @@ function summarize(messages, anchors, limit, excess) {
     const original = rows.reduce((sum, row) => sum + estimateTokens(row.raw), 0);
     limit = Math.max(0, Math.min(limit, original - excess));
     // Preserve distinct repeated actions at different times. Only remove a summary when
-    // the graph already contains its whole text, including any outcome or qualifiers.
+    // the entire assertion (including each role and qualifier) is already present.
     for (const row of rows.reverse()) {
         const cost = estimateTokens(row.raw);
-        if (row.text.length >= 8 && anchors.has(row.floor + '|' + row.text)) {
+        if (row.text.length >= 8 && (anchors.has(evidenceKey(row.floor, row.text, false)) ||
+            anchors.has(evidenceKey(row.floor, row.text)))) {
             row.keep = false;
             duplicates++;
         } else if (history + cost > limit) {
@@ -166,7 +171,7 @@ export function finalizeStoryContext(data, plan, expectedMemory, graph) {
     const stats = summarize(messages, anchors, limit - graphOver, pressure);
     if (message) {
         stats.changes.set(message, replacement);
-        reasons.push('保留知情范围，将 ' + references + ' 条与近期正文完全一致的事实改为楼层引用');
+        reasons.push('保留知情范围，将 ' + references + ' 条与近期正文等价的记忆改为楼层引用');
     }
     let saved = 0;
     for (const [m, content] of stats.changes) saved += estimateTokens(m.content) - estimateTokens(content);

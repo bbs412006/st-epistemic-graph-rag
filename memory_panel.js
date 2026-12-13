@@ -3657,6 +3657,11 @@ function renderLogsTab() {
                 if (b.salience != null && b.salience > 0) breakdownChips.push(`重${b.salience}`);
                 if (b.strength != null && b.strength > 0) breakdownChips.push(`强${b.strength}`);
                 if (b.fromEpisode && b.episodeBoost > 0) breakdownChips.push(`段+${b.episodeBoost}`);
+                if (b.anchorBoost > 0) breakdownChips.push('线索+' + b.anchorBoost);
+                if (b.pathBoost > 0) {
+                    const via = {episode:'相邻事件', entity:'共享实体', chain:'多跳关联'}[b.pathKind];
+                    if (via) breakdownChips.push(via + '+' + b.pathBoost);
+                }
                 if (b.learnedTriggerHit) breakdownChips.push('学词+0.12');
                 if (b.noisePenalty > 0) breakdownChips.push(`降噪-${b.noisePenalty}`);
                 if (b.mmrSelected) breakdownChips.push('MMR');

@@ -2,6 +2,8 @@
  * Epistemic Hybrid GraphRAG 核心引擎
  * 解决多角色知情边界（Epistemic Boundary）与百楼级长期记忆（500+ Floors Long-Term Memory）
  */
+import { redundantEvidence } from './memory_equivalence.js';
+import { rankEvidencePaths, containsLabel, atLabelBoundary } from './recall_paths.js';
 import { floorStamp } from './backfill.js';
 import {
     DEFAULT_RECALL_V2_OPTIONS,
@@ -277,7 +279,7 @@ export function words(text, dictionary) {
             for(let j=i;j<lower.length;j++) {
                 node=node.next.get(lower[j]);
                 if(!node) break;
-                if(node.term) terms.add(node.term);
+                if (node.term && atLabelBoundary(lower, node.term, i)) terms.add(node.term);
             }
         }
     }
@@ -3429,9 +3431,9 @@ export class LongTermEpistemicGraph {
                 for (const label of new Set([...namedEntities, ...(fact.keywords || [])])) {
                     if (typeof label !== 'string') continue;
                     const term = label.trim().toLowerCase();
-                    if (!term || !literal.includes(term)) continue;
+                    if (!term || !containsLabel(literal, term)) continue;
                     terms.add(term);
-                    if (query.includes(term)) queryTerms.add(term);
+                    if (containsLabel(query, term)) queryTerms.add(term);
                     if (namedEntities.has(label)) entities.push(label);
                 }
             }
@@ -3656,9 +3658,13 @@ export class LongTermEpistemicGraph {
             }
         }
 
-        const activePoolSorted = Array.from(candidateMap.values())
+        rankEvidencePaths({ query, visible, candidateMap, selfNames, options: rOpts });
+        const ranked = Array.from(candidateMap.values())
             .filter(c => !c.isSupersededInNpcMind)
             .sort((a, b) => b.score - a.score || a.factId.localeCompare(b.factId));
+
+        const redundant = rOpts.mmr ? redundantEvidence(ranked, visible, this.knowledgeEdges) : new Set();
+        const activePoolSorted = redundant.size ? ranked.filter(c => !redundant.has(c.factId)) : ranked;
 
         // 阶段 1 - ② MMR 多样性去重选取（候选池 = Top-3 事件段内增益事实 ∪ 全局直接 Top-3K）
         const sortedSeeds = rOpts.mmr
@@ -3685,7 +3691,7 @@ export class LongTermEpistemicGraph {
         const npcLower = resolvedNpc.toLowerCase();
         const addPath = (id, term, hop, weight, origin) => {
             const candidate = candidateMap.get(id);
-            if (!candidate || selectedIds.has(id) || candidate.isSupersededInNpcMind || weight <= 0) return;
+            if (!candidate || selectedIds.has(id) || redundant.has(id) || candidate.isSupersededInNpcMind || weight <= 0) return;
             if (!neighbors.has(id)) neighbors.set(id, { paths: new Map(), hop });
             const entry = neighbors.get(id);
             entry.hop = Math.min(entry.hop, hop);
