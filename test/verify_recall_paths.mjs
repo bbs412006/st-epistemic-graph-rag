@@ -60,6 +60,21 @@ for (const vectors of [false, true]) {
         const off = await query(g, q, {recallOptions:{episodes:false, queryExpansion:false}});
         assert.ok(off.activeFacts.every(f => !f.scoreBreakdown.pathKind && !f.scoreBreakdown.anchorBoost));
     }
+    const noisy = '花房的客人和木匠孟荷刚才到过旧戏园、粮仓和芦苇渡。\n' + cases[1][0];
+    const focused = primary(await query(g, noisy));
+    assert.equal(focused.length, 8);
+    assert.deepEqual(focused.filter(f => f.scoreBreakdown.focusedPath).map(f => f.factId).sort(),
+        ['box', 'map', 'song']);
+    assert.ok(!focused.some(f => ['future', 'priv'].includes(f.factId)));
+    const traced = g.buildEpistemicPrompt({npcId, activeFacts:focused});
+    assert.match(traced, /【本轮追溯】相关记录依次为/);
+    const cut = g.buildEpistemicPrompt({npcId, activeFacts:focused.filter(f => f.factId !== 'map')});
+    assert.doesNotMatch(cut, /【本轮追溯】/);
+    const minimal = primary(await query(g, noisy, {topK: 2}));
+    assert.equal(minimal.length, 2);
+    assert.ok(minimal.every(f => !f.scoreBreakdown.focusedPath));
+    const noExpand = primary(await query(g, noisy, {recallOptions:{queryExpansion:false}}));
+    assert.ok(noExpand.every(f => !f.scoreBreakdown.focusedPath));
     const before = await query(g, cases[1][0], {currentMsgId:309});
     assert.ok(!before.activeFacts.some(f => f.factId === 'box' || f.factId === 'map'));
     console.log('[PASS] 旧事、隔楼关联、关键词导入、知情边界和召回开关', vectors ? '模拟向量' : '词法');

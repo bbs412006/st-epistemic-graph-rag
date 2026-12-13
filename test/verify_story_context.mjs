@@ -146,3 +146,14 @@ chat[2].mes = '已编辑';
 assert.ok(!snapshot().writer.rows.some(r => r.text === f.recent));
 step('10 换场景使旧建议失效，编辑原文撤回对应证据');
 if (process.argv[2]) console.log('站台用例通过\n' + log.text);
+
+// Even a legacy suggestion with a real ID must pass the last public-source check.
+const citedRow = writer.rows.find(row => row.text === f.fact);
+const cited = { key: 'character', confidence: .93, evidence:[citedRow.id],
+    sources:['#' + (citedRow.floor + 1) + ' ' + citedRow.text], floors:[citedRow.floor] };
+const guarded = value => finalizeStoryContext(make(), {
+    items:[{...cited, value}], budget:800, historyBudget:2000
+}, memory, graph, writer.rows);
+assert.doesNotMatch(guarded('若沈星想起月桂872，或许可看看车票。').text, /月桂/);
+assert.match(guarded('沈星或许可以看看车票。').text, /看看车票/);
+step('11 最终请求再次核验公开来源与无依据编号');

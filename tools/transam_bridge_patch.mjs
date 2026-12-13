@@ -95,6 +95,9 @@ export function patchTransAmPreset(rawPreset) {
     const tp = tc.tierPacks || {};
 
     // ---------- P1: 新增 ta-haro-memory 条目（不进 tierPacks，默认关，检测到 __haroMemory__ 自动开） ----------
+    const staticRules = tc.presetVersion === '1.5.0.4'
+        ? HARO_STATIC_RULE_CONTENT.replace('</ta_rule_haro_memory>', '8. 人物只知道自己亲历或被告知的内容。共知仅限列名者，传闻须保留来源与不确定性。问及无依据的具体细节时可自然说不知道，不得拿楼层号、记录编号或时间当作答案。\n</ta_rule_haro_memory>')
+        : HARO_STATIC_RULE_CONTENT;
     let haroEntry = byId.get(HARO_ENTRY_ID);
     let p1Changed = false;
     if (!haroEntry) {
@@ -105,7 +108,7 @@ export function patchTransAmPreset(rawPreset) {
             enabled: false,
             marker: false,
             role: 'system',
-            content: HARO_STATIC_RULE_CONTENT,
+            content: staticRules,
             injection_position: 1,
             injection_depth: 4,
             injection_order: 100,
@@ -115,8 +118,8 @@ export function patchTransAmPreset(rawPreset) {
         byId.set(HARO_ENTRY_ID, haroEntry);
         p1Changed = true;
     } else {
-        if (haroEntry.content !== HARO_STATIC_RULE_CONTENT) {
-            haroEntry.content = HARO_STATIC_RULE_CONTENT;
+        if (haroEntry.content !== staticRules) {
+            haroEntry.content = staticRules;
             p1Changed = true;
         }
         // 第二轮#17: SillyTavern 中 1 为按深度绝对注入，保证静态规则真正落在深度 4
@@ -261,6 +264,24 @@ export function patchTransAmPreset(rawPreset) {
                 '__taHistoryBackfilled: true, __taHaroScoped: Boolean(safeParentDoc()?.defaultView?.__haroMemory__?.enabled),',
                 '__taHaroScoped:', 'P14:history-mark').text;
             mark('P14:history-visibility', scoped.changed);
+
+            // Match against the original forms, then scope the outgoing copy.
+            // Older Haro builds and solo generation keep the original pipeline.
+            const shared = replaceOnce(h,
+                '        msg.__taHistoryCompacted = true;',
+                `        /* ${PATCH_TAG} P17-scene-history */
+        const haroScene = safeParentDoc()?.defaultView?.__haroMemory__;
+        if (haroScene?.enabled && typeof haroScene.sceneHistorySummary === 'function') {
+          let common = '';
+          try { common = haroScene.sceneHistorySummary(context().getCurrentChatId?.(), row.message_id); } catch {}
+          if (common !== undefined) {
+            msg.content = common ? '<ta_record>【历史摘要】\\n' + common + '\\n</ta_record>' : '[本段无可共享的现场记录]';
+          }
+        }
+        msg.__taHistoryCompacted = true;`,
+                PATCH_TAG + ' P17-scene-history', 'P17:scene-history');
+            h = shared.text;
+            mark('P17:scene-history', shared.changed);
         }
 
         const auto = thScripts.find(s => s?.content?.includes('const inspectIncomplete = text =>'));

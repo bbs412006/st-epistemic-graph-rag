@@ -70,7 +70,7 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
         for (const id of graph.npcs.keys()) {
             const e = graph.knowledgeEdges.get(id)?.get(fact.id);
             if (!e || !Number.isInteger(e.learnedAtMsg) || e.learnedAtMsg !== fact.messageId ||
-                !['ACTOR', 'WITNESS'].includes(e.sourceType) || e.distortedContent) return false;
+                !['ACTOR', 'WITNESS'].includes(e.sourceType) || e.distortedContent || e.conflictRumor) return false;
         }
         return true;
     };

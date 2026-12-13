@@ -171,6 +171,82 @@ assert.equal(outboundMulti[0].mes, '沈星与陆离在排练厅对词。', 'P0-1
 assert.equal(outboundMulti[1].mes, '林雾独自走进道具间。', 'P0-1: scene mode must not mask floor 1');
 assert.match(prompts.get('epistemic_graph_rag') || '', /沈星把剧本锁进了后台铁箱/, 'P0-1: scene mode should inject scene epistemic prompt');
 
+// A scene replay must never rebuild the omniscient recap after the first pass.
+{
+    const s = settings['st-epistemic-graph-rag'];
+    const saved = { ...s };
+    const g = graphInstance;
+    g.deserialize({});
+    const cast = ['沈星', '陆离'];
+    const secret = '独居者看到了墨兰972';
+    const mixed = '沈星和陆离都看见落雪。';
+    const personal = '沈星记得个人口令松柏318。';
+    const body = text => '<ta_zh>' + text + '</ta_zh><ta_record>' + text + '</ta_record>';
+    const row = (mes, mes_id) => ({ name: '剧团总卡', mes_id, mes });
+    const raw = context.chat = [row(body(secret), 0), row(body(mixed + personal), 1),
+        { is_user: true, name: 'User', mes_id: 2, mes: '沈星和陆离继续聊天。' }];
+    const before = JSON.stringify(raw);
+    const add = (i, people, facts, grants) => g.ingestEvent({
+        event: {id: 'e' + i, participants: people, messageId: i, floorStamp: backfill.floorStamp(raw[i])},
+        facts,
+        epistemicGrants: grants.map(([npcId, factId]) => ({ npcId, factId, sourceType:'WITNESS' }))
+    });
+    await add(0, ['林雾'], [{id:'outside', content:secret, isSecret:true}], [['林雾','outside']]);
+    await add(1, cast, [{id:'mixed',content:mixed}, {id:'personal',content:personal}],
+        [['沈星','mixed'], ['陆离','mixed'], ['沈星','personal']]);
+    const edited = { ...raw[1], mes: body('改写后的楼层。') };
+    assert.deepEqual(g.sceneFloorVisibility(1, cast, edited).lines, []);
+    assert.deepEqual(g.sceneFloorVisibility(1, [...cast,'林雾'], raw[1]).lines, []);
+    assert.deepEqual(g.sceneFloorVisibility(1, [], raw[1]).lines, []);
+    for (const policy of ['compatible','annotated','strict']) {
+        Object.assign(s, { speakerMode: 'follow', transamArchivePolicy: policy,
+            isolationMode: policy === 'strict' ? 'strict' : 'cache_friendly' });
+        const copy = raw.slice();
+        await interceptor(copy, 8192, () => {}, 'normal');
+        assert.equal(copy[1].mes, mixed);
+        assert.equal(copy[2].mes, raw[2].mes);
+        assert.doesNotMatch(JSON.stringify(copy), /墨兰972|松柏318/);
+        assert.equal(sandbox.historySummary(context.chatId, 0, secret), '');
+        assert.equal(sandbox.historySummary(context.chatId, 1, mixed + personal), mixed);
+        const compact = (floor, text) => ({role:'assistant', __taFloor:floor, __taHistoryCompacted:true,
+            content:'<ta_record>【历史摘要】\n' + text + '\n</ta_record>'});
+        const data = { type: 'normal', messages: [
+            compact(0, secret), compact(1, mixed + personal), compact(null, '未知出处的密信'),
+            {role:'assistant', __taFloor:1, content:raw[1].mes},
+            {role:'system', __taHistoryBackfilled:true, __taHaroScoped:true,
+                content:'【早先历史摘要补充】\n[#1 AI] '+secret+'\n[#2 AI] '+personal},
+            {role:'system', content:'[TRANS-AM CHAT EVENT ARCHIVE]\n' + secret},
+            {role:'user', content:raw[2].mes}
+        ]};
+        await sandbox.filterOutgoingArchive(data);
+        assert.doesNotMatch(JSON.stringify(data), /松柏318|墨兰972|未知出处/);
+        assert.ok(data.messages.some(m => m.__taHistoryCompacted && m.content.includes(mixed)));
+        assert.ok(data.messages.some(m => m.__taHistoryBackfilled && m.content.includes(mixed)));
+        assert.equal(data.messages.at(-1).content, raw[2].mes);
+        assert.equal(JSON.stringify(raw), before);
+
+        // TRANS-AM can compact the chat before the interceptor. Rewriting
+        // mixed text prevents its later exact match against the original.
+        const condensed = raw.slice();
+        condensed[1] = { ...raw[1], mes: compact(1, mixed + personal).content };
+        await interceptor(condensed, 8192, () => {}, 'normal');
+        const out = {type:'normal', messages:[
+            { role:'assistant', content:condensed[0].mes },
+            { role:'assistant', content:condensed[1].mes },
+            { role:'user', content:raw[2].mes }
+        ]};
+        await sandbox.filterOutgoingArchive(out);
+        assert.equal(out.messages.length, 2);
+        assert.equal(out.messages[0].__taFloor, 1);
+        assert.match(out.messages[0].content, /都看见落雪/);
+        assert.doesNotMatch(JSON.stringify(out), /松柏318|墨兰972/);
+    }
+    Object.keys(s).forEach(k => delete s[k]);
+    Object.assign(s, saved);
+    console.log('[PASS] Scene history, compacted records, backfill and archive retain only common evidence');
+}
+
+
 // 2. MESSAGE_DELETED 传入 arg = newLen（19楼删第15楼传入18）时，通过 floorStamp 精确定位第15楼并平移
 graphInstance.deserialize({});
 context.chat = Array.from({ length: 19 }, (_, i) => ({

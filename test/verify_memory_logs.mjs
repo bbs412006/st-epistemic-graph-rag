@@ -286,7 +286,7 @@ let capturedWandActions = null;
                 dimensions: { relevance: 2, completeness: 2, conciseness: 2, boundary: 4 },
                 diagnosis: '漏召回昨晚密谈',
                 suggestion: '提高事件关键词权重',
-                itemVerdicts: [{ id: 'turn_1_f1', mark: 'noise', reason: '未回应昨晚密谈' }],
+                itemVerdicts: [{ id: 'turn_1_f1', npcId: '沈星', mark: 'noise', reason: '未回应昨晚密谈' }],
                 missedCandidates: []
             });
         },
@@ -411,6 +411,8 @@ let capturedWandActions = null;
     const singleRecall = recalls.find(r => !r.isSceneMode);
     const sceneRecall = recalls.find(r => r.isSceneMode);
     assert.ok(singleRecall, 'single recall entry present');
+    assert.deepEqual(new Set(Array.from(sceneRecall.items, item => item.npcId)), new Set(['沈星', '陆离']),
+        'Direct and reported knowledge of one fact require distinct judge scopes');
     assert.equal(singleRecall.speaker, '沈星');
     assert.equal(singleRecall.emittedCount, 1);
     assert.equal(singleRecall.items[0].factId, 'turn_1_f1');

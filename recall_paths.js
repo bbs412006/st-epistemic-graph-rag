@@ -31,7 +31,9 @@ export function rankEvidencePaths({ query, visible, candidateMap, selfNames, opt
     const index = new Map(), topics = new Map(), cues = new Map();
     const focus = query.trim().split('\n').at(-1);
     const reference = /当年|当初|那时|曾经|从前|往事|早先|过去|旧事|那次|那晚|起初|当时|回忆|最初|remember|back then/i.test(query);
-    const relational = /联系|有关|关系|牵连|牵涉|牵扯|相关|来历|缘由|线索|经手|背后|下落|去向|后来|查|追溯|源头|关联|原委|related|linked|involved|connection/i.test(query);
+    const relationCue = /联系|有关|关系|牵连|牵涉|牵扯|相关|来历|缘由|线索|经手|背后|下落|去向|后来|查|追溯|源头|关联|原委|related|linked|involved|connection/i;
+    const relational = relationCue.test(query);
+    const focusedQuestion = relationCue.test(focus);
     const allow = t => t.length >= 2 && t.length <= 96 && !generic.has(t) && !selfNames.has(t) && !/^\d+$/.test(t);
 
     // The normal term index contains fragments and expansions. For links we need an
@@ -86,9 +88,13 @@ export function rankEvidencePaths({ query, visible, candidateMap, selfNames, opt
             .22 * weight * reinforced;
         cand.score += boost;
         detail.anchorBoost = round(boost);
-        if (weight >= .54 && (reference || relational || best >= .82)) anchors.push({cand, weight});
+        if (weight >= .54 && (reference || relational || best >= .82)) {
+            const focused = focusedQuestion && independent.some(h => h.weight >= .65 && containsLabel(focus, h.term));
+            anchors.push({cand, weight, focused});
+        }
     }
-    anchors.sort(order);
+    anchors.sort((a,b) => Number(b.focused) - Number(a.focused) || order(a, b));
+    let strongestChain;
     const paths = new Map();
     const remember = (anchor, cand, via, kind, weight) => {
         if (cand === anchor.cand || cand.scoreBreakdown.noisePenalty || weight <= 0) return;
@@ -100,7 +106,8 @@ export function rankEvidencePaths({ query, visible, candidateMap, selfNames, opt
         for (const term of topics.get(seed.factId)) {
             const group = index.get(term);
             if (group.length < 2) continue;
-            const unmentioned = !containsLabel(query, term);
+            const linkQuery = anchor.focused ? focus : query;
+            const unmentioned = !containsLabel(linkQuery, term);
             // A place alone is often ambiguous. Restrict incident reconstruction to
             // separate nearby events that share the explicitly anchored topic.
             if (options.episodes && (reference || weight > .8)) {
@@ -125,11 +132,16 @@ export function rankEvidencePaths({ query, visible, candidateMap, selfNames, opt
                 remember(anchor, cand, term, 'entity', link);
                 if (!relational || link < .65) continue;
                 for (const next of topics.get(cand.factId)) {
-                    if (topics.get(seed.factId).has(next) || containsLabel(query, next)) continue;
+                    if (topics.get(seed.factId).has(next) || containsLabel(linkQuery, next)) continue;
                     const others = index.get(next);
                     if (others.length < 2 || others.length > 4 || (n >= 8 && others.length * 3 > n)) continue;
                     for (const end of others) {
-                        if (end !== cand) remember(anchor, end, next, 'chain', link * .72 * Math.sqrt(2 / others.length));
+                        if (end === cand || end === seed) continue;
+                        const strength = link * Math.sqrt(2 / others.length);
+                        remember(anchor, end, next, 'chain', strength * .72);
+                        if (anchor.focused && strength >= .65 && (!strongestChain || strength > strongestChain.strength)) {
+                            strongestChain = { strength, path: [seed, cand, end] };
+                        }
                     }
                 }
             }
@@ -151,5 +163,20 @@ export function rankEvidencePaths({ query, visible, candidateMap, selfNames, opt
         if (boost <= 0) continue;
         cand.score += boost;
         Object.assign(cand.scoreBreakdown, {pathBoost: round(boost), pathKind: kind, pathTerm: via, pathOrigin: origin.factId});
+    }
+    return strongestChain?.path;
+}
+
+// One explicit, strongly connected three-fact path may use existing slots.
+// Never resurrect a deduplicated candidate, or expand the caller's budget.
+export function retainFocusedPath(seeds, pool, path) {
+    if (!path || seeds.length < path.length || !path.every(item => pool.includes(item))) return;
+    for (const item of path) {
+        if (!seeds.includes(item)) {
+            const replace = seeds.findLastIndex(seed => !path.includes(seed));
+            if (replace < 0) return;
+            seeds[replace] = item;
+        }
+        item.scoreBreakdown.focusedPath = path.indexOf(item) + 1;
     }
 }

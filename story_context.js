@@ -110,18 +110,48 @@ function summarize(messages, anchors, limit, excess) {
     return { changes, history, duplicates, pruned };
 }
 
-function assemble(items, plan, allowance, rule, reasons) {
+// Recheck the public source text on the Haro side. A real evidence ID
+// alone does not authorize the rest of a suggestion, even with older RUBY.
+function groundedItem(item, rows, graph) {
+    if (!Array.isArray(rows)) return true;
+    if (!Array.isArray(item.sources) || !item.sources.length || item.sources.length !== item.evidence.length) return false;
+    const fold = text => text.normalize('NFKC').replace(/[\s\p{Cf}]/gu, '').toLowerCase();
+    const line = fold(item.value);
+    const valid = new Map(rows.map(row => ['#' + (row.floor + 1) + ' ' + row.text, row]));
+    const cited = item.sources.map(s => valid.get(s));
+    if (cited.some(row => !row) || (item.key === 'threads' && !cited.some(row => ['promise', 'thread'].includes(row.kind)))) return false;
+    const texts = cited.map(row => fold(row.text));
+    const numbers = new Set(texts.flatMap(text => text.match(/\d+/g) || []));
+    if ((line.match(/\d+/g) || []).some(n => !numbers.has(n))) return false;
+    // Keep the private vocabulary local. Even a plausible comment with a
+    // valid public anchor must not smuggle in a different fact's identifier.
+    for (const fact of graph.facts.values()) {
+        for (const term of [...(fact.entities || []), ...(fact.keywords || [])]) {
+            if (typeof term !== 'string' || term.length < 2) continue;
+            const label = fold(term);
+            if (line.includes(label) && !texts.some(text => text.includes(label))) return false;
+        }
+    }
+    return true;
+}
+
+function assemble(items, plan, allowance, rule, reasons, graph, publicRows) {
     const kept = [], seen = new Set();
     const existing = plan.outputs || [];
     const label = key => labels[key] || key;
     let text = '';
-    const byRank = items.slice().sort((a, b) => b.confidence - a.confidence);
+    const newest = item => Math.max(-1, ...(item.floors || []));
+    const byRank = items.slice().sort((a, b) => newest(b) - newest(a) || b.confidence - a.confidence);
     for (const item of byRank) {
         const { key, value, confidence } = item;
         const skip = reason => reasons.push(label(key) + ' · ' + reason);
         if (!Object.hasOwn(labels, key) || !Number.isFinite(confidence) || confidence < .5 || confidence > 1 ||
             !item.evidence?.length || typeof value !== 'string' || !value.trim() || /[<>{}\n\r\[\]【】]/.test(value)) {
             skip('证据或格式无效');
+            continue;
+        }
+        if (!groundedItem(item, publicRows, graph)) {
+            skip('与当前公开依据不符');
             continue;
         }
         if (key === 'plot' && (plan.pace === 'low' || plan.plot === 'off')) {
@@ -149,7 +179,7 @@ function assemble(items, plan, allowance, rule, reasons) {
     return text;
 }
 
-export function finalizeStoryContext(data, plan, expectedMemory, graph) {
+export function finalizeStoryContext(data, plan, expectedMemory, graph, publicRows) {
     const messages = data?.messages;
     if (!plan || !Array.isArray(messages) || data.dryRun || !['normal','swipe','continue','regenerate'].includes(data.type || 'normal') ||
         !messages.some(m => m.role === 'system' && /<ta_rule_(output_contract|core|character_continuity|haro_memory)\b/i.test(m.content)) ||
@@ -179,7 +209,7 @@ export function finalizeStoryContext(data, plan, expectedMemory, graph) {
     const allowance = Math.min(remaining, writingLimit, sharedBudget - graphTokens - stats.history);
     if (graphOver) reasons.push('优先保留角色知识与约定，压缩可选内容');
     const rule = policy(plan);
-    const text = assemble(plan.items, plan, allowance, rule, reasons);
+    const text = assemble(plan.items, plan, allowance, rule, reasons, graph, publicRows);
     const writing = text ? estimateTokens(text + rule) : 0;
     if (plan.outputs?.length) reasons.push('检测到 ' + plan.outputs.length + ' 条 RUBY 世界书输出，已保留原文');
     if (stats.duplicates) reasons.push('去除 ' + stats.duplicates + ' 条与记忆相同的摘要');

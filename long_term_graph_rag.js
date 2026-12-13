@@ -3,7 +3,7 @@
  * 解决多角色知情边界（Epistemic Boundary）与百楼级长期记忆（500+ Floors Long-Term Memory）
  */
 import { redundantEvidence } from './memory_equivalence.js';
-import { rankEvidencePaths, containsLabel, atLabelBoundary } from './recall_paths.js';
+import { rankEvidencePaths, retainFocusedPath, containsLabel, atLabelBoundary } from './recall_paths.js';
 import { floorStamp } from './backfill.js';
 import {
     DEFAULT_RECALL_V2_OPTIONS,
@@ -553,6 +553,29 @@ export function compareFactsChronologically(a, b) {
     if (learnedA !== learnedB) return learnedA - learnedB;
 
     return String(aFact.id ?? aFact.factId ?? '').localeCompare(String(bFact.id ?? bFact.factId ?? ''));
+}
+
+// Optional reminders are cheaper to drop than the underlying evidence.
+function addMemoryReminder(prompt, reminder, maxChars) {
+    if (!reminder || prompt.length + reminder.length + 1 > maxChars) return prompt;
+    const end = prompt.lastIndexOf('</epistemic_long_term_memory>');
+    return end < 0 ? prompt : prompt.slice(0, end) + escapeXmlCloseTags(reminder) + '\n' + prompt.slice(end);
+}
+
+// Only inspect this viewpoint's effective text. Looking for a missing
+// subject in the global dictionary would itself reveal private knowledge.
+function questionGuard(query, items) {
+    const last = query?.trim().split('\n').at(-1);
+    if (!last || !/哪里|哪儿|何处|是谁|什么依据|知道吗|在哪|谁拿|谁的|记得吗/.test(last)) return '';
+    const subject = [...words(last)].filter(t => t.length > 1 &&
+        !/^(哪里|哪儿|何处|是谁|什么|依据|自己|说说|知道|现在|在哪|记得|确定|不确定|东西|位置|放在|怎么|告诉|我们|他们)$/.test(t));
+    if (!subject.length) return '';
+    const related = items.filter(({ item }) => subject.some(t => item.effectiveText?.toLowerCase().includes(t)));
+    if (!related.length) return '【本轮追问】这批记忆没有给出所问细节。若本人也未在现场获知，请直接回答“不知道”，不要猜测具体答案。';
+    if (related.every(({ item }) => ['HEARSAY','RUMOR_FALSE','INFERRED'].includes(item.sourceType))) {
+        return '【本轮追问】相关信息仅来自转述或推测。回答时请说明是听说或猜测，不能声称亲眼见过，也不能断定现状。';
+    }
+    return '';
 }
 
 export function formatChronologicalLabel(fact, edge, currentStoryTime = '', currentFloor = null) {
@@ -2723,6 +2746,7 @@ export class LongTermEpistemicGraph {
             `[HARO CHARACTER KNOWLEDGE · 视角边界]`,
             `当前发言角色：${resolved}。已登记的专长：${abilities.join('、') || '暂无'}。`,
             '为人物连续性（ta_rule_character_continuity）提供本角色的已知事实边界：从本人的位置、感官、注意方向和实际接触过的信息描写。日常观察、自身公开背景与常识推断照常；细微信号需要当时确实能察觉的具体机会，专业解读还需要相应专长。',
+            '被问到具体细节时，缺乏依据就自然表示不确定。时间、楼层和记录编号不能当作地点或答案，转述和推测不能改口说成亲眼所见。',
             '角色卡、世界书或全局归档中关于他人未公开的私事不能充当本人证据；若全局概要与 [HARO CHARACTER KNOWLEDGE] 冲突，一律以本角色所知为准。仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。'
         ].join('\n');
     }
@@ -2734,6 +2758,39 @@ export class LongTermEpistemicGraph {
     isFactSourceDeleted(fact) {
         if (!fact) return false;
         return this.isEventSourceDeleted(this.events.get(fact.eventId));
+    }
+
+    // History is a shared channel. Intersect grants on the same fact, never on
+    // the text or on the union of what the individual characters can recall.
+    sceneFloorVisibility(floor, audience, row) {
+        const members = [...new Set(audience || [])];
+        const present = this.messagePresence.get(floor);
+        const absent = present?.size && members.some(id => !present.has(id));
+        const lines = [];
+        if (!members.length || !row || !Number.isInteger(floor) || absent) return { restricted: true, lines };
+        let restricted = false, stamp;
+        for (const id of this.factsByFloor.get(floor) || []) {
+            const fact = this.facts.get(id);
+            const event = this.events.get(fact?.eventId);
+            if (!event || fact.messageId !== floor || event.npcRepair || this.isEventSourceDeleted(event) ||
+                fact.isSecret || fact.subtle || fact.inferenceTarget || fact.requiresAbilities?.length ||
+                !members.every(npc => {
+                    const edge = this.knowledgeEdges.get(npc)?.get(id);
+                    return edge && edge.learnedAtMsg <= floor && !edge.distortedContent && !edge.conflictRumor &&
+                        ['WITNESS', 'ACTOR'].includes(edge.sourceType);
+                })) {
+                restricted = true;
+                continue;
+            }
+            // Older imports with no stamp cannot authorize a regenerated summary.
+            if (!event.floorStamp || event.floorStamp !== (stamp ??= floorStamp(row))) {
+                if (event.floorStamp || event.backfill) restricted = true;
+                continue;
+            }
+            const line = fact.content.replace(/[<>\r\n]/g, ' ').trim();
+            if (line) lines.push(line);
+        }
+        return { restricted, lines: [...new Set(lines)] };
     }
 
     /**
@@ -3658,7 +3715,7 @@ export class LongTermEpistemicGraph {
             }
         }
 
-        rankEvidencePaths({ query, visible, candidateMap, selfNames, options: rOpts });
+        const focusedPath = rankEvidencePaths({ query, visible, candidateMap, selfNames, options: rOpts });
         const ranked = Array.from(candidateMap.values())
             .filter(c => !c.isSupersededInNpcMind)
             .sort((a, b) => b.score - a.score || a.factId.localeCompare(b.factId));
@@ -3675,6 +3732,7 @@ export class LongTermEpistemicGraph {
                 space
             })
             : activePoolSorted.slice(0, topK);
+        retainFocusedPath(sortedSeeds, activePoolSorted, focusedPath);
 
         if (rOpts.mmr) {
             for (const s of sortedSeeds) {
@@ -4727,7 +4785,7 @@ export class LongTermEpistemicGraph {
             if (f.sourceType === 'ACTOR') return '亲身经历';
             if (f.sourceType === 'WITNESS') return '亲眼目击';
             if (f.sourceType === 'INFERRED') return '据本人线索推测，尚待证实';
-            if (f.sourceType === 'RUMOR_FALSE') return `轻信传言(来自${f.sourceNpc || '他人'})`;
+            if (f.sourceType === 'RUMOR_FALSE') return `未证实的传言(听${f.sourceNpc || '他人'}说，非亲见)`;
             return `听【${f.sourceNpc || '他人'}】转述(可信度${Math.round((f.confidence ?? 0.8) * 100)}%)`;
         };
 
@@ -4737,14 +4795,18 @@ export class LongTermEpistemicGraph {
         const formatLine = ({ item: f, fact, edge }, i) => {
             const hopTag = f.isHopExpanded ? ' [关联记忆]' : '';
             const shortId = f.shortId || fact?.shortId || f.factId;
-            const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
+            const timeLabel = f.sourceType === 'RUMOR_FALSE' ? '未经核实' :
+                formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
             const conflictNote = f.conflictRumor
                 ? `（注：后续曾听闻来自 ${f.conflictRumor.sourceNpc || '他人'} 的冲突传言：“${f.conflictRumor.distortedContent}”，与本人亲历不符/真伪存疑）`
                 : '';
             const tomNote = (rOpts.theoryOfMind && f.injectSecondOrder && Array.isArray(f.secondOrderAware) && f.secondOrderAware.length)
                 ? `（${f.secondOrderAware.slice(0, 2).map(a => a.label).join('；')}）`
                 : '';
-            return escapeXmlCloseTags(`${i + 1}. [${timeLabel} | ${formatSource(f)}${hopTag} | id=${shortId}] ${f.effectiveText}${conflictNote}${tomNote}`);
+            const account = f.sourceType === 'RUMOR_FALSE'
+                ? `我只听${f.sourceNpc || '别人'}说过：“${f.effectiveText}”我没有亲眼见过，不能确定。`
+                : f.effectiveText;
+            return escapeXmlCloseTags(`${i + 1}. [${timeLabel} | ${formatSource(f)}${hopTag} | id=${shortId}] ${account}${conflictNote}${tomNote}`);
         };
 
         const timelineHeader = this.timeAnchor?.baseLabel
@@ -4800,9 +4862,11 @@ export class LongTermEpistemicGraph {
             rawSupplemental.push(`【${escapeXmlCloseTags(resolvedNpc)} 的主观阶段记忆结晶（仅本人视角）】：\n${escapeXmlCloseTags(chapLines)}`);
         }
 
+        const guard = questionGuard(queryContext?.queryText, sortedActive);
         const footer = (compactRules
             ? [
-                `【知情锚定】：仅上述认知子图与亲历上下文为 ${escapeXmlCloseTags(resolvedNpc)} 可见事实；若与全局概要冲突以本块为准，严禁在正文中解释知情原因。`,
+                `【知情锚定】：仅上述认知子图与亲历上下文为 ${escapeXmlCloseTags(resolvedNpc)} 可见事实；传闻和推测不能说成亲见。无依据就说不确定，勿把楼层、时间或编号当作答案。与全局概要冲突以本块为准，不解释规则。`,
+                ...(guard ? [guard] : []),
                 `</epistemic_long_term_memory>`
             ]
             : [
@@ -4810,6 +4874,7 @@ export class LongTermEpistemicGraph {
                 `1. 自身公开设定、常识与日常交谈可自然延续，未进入本轮检索的日常细节不必强演失忆。`,
                 `2. 凡未出现在上述认知子图及本人亲历上下文中的他人私密行动、暗格口令或不在场事件，${escapeXmlCloseTags(resolvedNpc)} 一律不知情；严禁凭世界书、全局归档或他人视角脑补泄密；若全局概要与本块冲突，以本块为准。`,
                 `3. 在本人得到新证据前，按最后获知的状态行动；仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。`,
+                ...(guard ? [guard] : []),
                 `</epistemic_long_term_memory>`
             ]).join('\n');
 
@@ -4924,7 +4989,13 @@ export class LongTermEpistemicGraph {
         const activeBlock = selectedActive.length ? selectedActive.join('\n') : '（暂无与当前话题相关的已知事实）';
         const historyBlock = selectedHist.length ? `${histTitle}\n${selectedHist.join('\n')}` : '';
 
-        return [header, activeBlock, historyBlock, footer].filter(Boolean).join('\n');
+        const prompt = [header, activeBlock, historyBlock, footer].filter(Boolean).join('\n');
+        const path = sortedActive.filter(({item}) => item.scoreBreakdown?.focusedPath)
+            .sort((a,b) => a.item.scoreBreakdown.focusedPath - b.item.scoreBreakdown.focusedPath)
+            .map(({item, fact}) => item.shortId || fact.shortId || item.factId);
+        if (path.length !== 3 || !path.every(id => activeBlock.includes('| id=' + id + ']'))) return prompt;
+        return addMemoryReminder(prompt, '【本轮追溯】相关记录依次为 ' + path.join(' → ') +
+            '。请结合三条线索作答，别遗漏末条的发现。', maxPromptChars);
     }
 
     async buildSceneEpistemicPrompt(sceneNpcs = [], currentMsgId, queryText = '', options = {}) {
@@ -5157,7 +5228,7 @@ export class LongTermEpistemicGraph {
         for (const [factId, { holders, items }] of factHolders) {
             const fact = this.facts.get(factId);
             // 仅将「无失真、无冲突传言、非虚假谣言/未证实推测且可见正文完全一致」的多角色合并为共有事实；
-            // ACTOR/WITNESS/非失真 HEARSAY 等同义来源统一合并去重，失真/谣言/推测仍严格留在各自 <private_memory> 中！
+            // 只合并亲历。即使转述与原文完全一致，也要保留听说者和消息来源。
             const shareableGroups = new Map();
             const strictlyPrivate = [];
             for (const npc of holders) {
@@ -5165,8 +5236,7 @@ export class LongTermEpistemicGraph {
                 const edge = this.knowledgeEdges.get(npc)?.get(factId);
                 const canShare = !edge?.distortedContent &&
                     !item.conflictRumor &&
-                    item.sourceType !== 'RUMOR_FALSE' &&
-                    item.sourceType !== 'INFERRED';
+                    ['ACTOR', 'WITNESS'].includes(item.sourceType);
                 if (!canShare) {
                     strictlyPrivate.push({ npc, item, edge });
                     continue;
@@ -5291,15 +5361,22 @@ export class LongTermEpistemicGraph {
         const formatSharedLine = ({ factId, holders, sample, fact, edge }) => {
             const shortId = sample.shortId || fact?.shortId || factId;
             const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
-            return escapeXmlCloseTags(`- [${timeLabel} | ${[...holders].join('、')} 共知 | id=${shortId}] ${sample.effectiveText}`);
+            const names = [...holders].join('、');
+            const line = escapeXmlCloseTags(`- [${timeLabel} | ${names} 共知 | id=${shortId}] ${sample.effectiveText}`);
+            const limited = holders.size < npcs.length || (Array.isArray(presentNpcs) && presentNpcs.some(id => !holders.has(id)));
+            return limited ? `<private_memory of="${escapeXmlCloseTags(names)}">\n${line}\n</private_memory>` : line;
         };
         const formatPrivateLine = ({ factId, item, fact, edge }) => {
             const shortId = item.shortId || fact?.shortId || factId;
-            const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
+            const timeLabel = item.sourceType === 'RUMOR_FALSE' ? '未经核实' :
+                formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
             const tomNote = (rOpts.theoryOfMind && item.injectSecondOrder && Array.isArray(item.secondOrderAware) && item.secondOrderAware.length)
                 ? `（${item.secondOrderAware.slice(0, 2).map(a => a.label).join('；')}）`
                 : '';
-            return escapeXmlCloseTags(`- [${timeLabel} | id=${shortId}] ${item.effectiveText}${tomNote}`);
+            const source = item.conflictRumor || edge?.distortedContent ? '未经证实的传闻' :
+                { HEARSAY: '转述', RUMOR_FALSE: '未经证实的传闻', INFERRED: '推测' }[item.sourceType];
+            const attribution = source ? ' | ' + source + (edge?.sourceNpc ? '（来自' + edge.sourceNpc + '）' : '') : '';
+            return escapeXmlCloseTags(`- [${timeLabel}${attribution} | id=${shortId}] ${item.effectiveText}${tomNote}`);
         };
 
         const timelineHeader = this.timeAnchor?.baseLabel
@@ -5307,12 +5384,12 @@ export class LongTermEpistemicGraph {
             : '';
         const footer = (compactRules
             ? [
-                `【群像知情锚定】：共知事实可自然呼应，<private_memory> 仅限对应角色本人知晓；严禁在正文中解释知情原因。`,
+                `【群像知情锚定】：每条共知仅限署名者，<private_memory> 仅限本人。传闻不等于亲见，无依据就表示不确定，别把楼层或编号当作答案。不要解释规则。`,
                 `</epistemic_long_term_memory>`
             ]
             : [
                 `【多角色群像知情边界】：`,
-                `1. 仅上方标注的共知事实可由同场知情角色自然呼应；<private_memory> 内事实仅限对应角色本人知晓，其余角色严禁借用。`,
+                `1. 仅上方标注的共知事实可由同场知情角色自然呼应；<private_memory> 内事实仅限对应角色本人知晓，其余角色严禁借用。传闻、推测不得说成亲见，缺乏证据时自然保留疑问，勿把楼层或编号当作答案。`,
                 `2. 所有记忆均已按事件发生先后从早到晚排列（越靠后越新）；仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。`,
                 `</epistemic_long_term_memory>`
             ]).join('\n');
@@ -5511,7 +5588,15 @@ export class LongTermEpistemicGraph {
         }
 
         if (!bodyParts.length && !publicProfileLines.length) return '';
-        return [header, ...bodyParts, footer].filter(Boolean).join('\n');
+        const prompt = [header, ...bodyParts, footer].filter(Boolean).join('\n');
+        if (!prompt.includes('<private_memory of=')) return prompt;
+        const sharedOnly = npcs.filter(id => !selectedPrivateByNpc.get(id)?.length &&
+            !selectedPrivateSuppByNpc.get(id)?.length && !selectedShared.some(entry =>
+                entry.holders.size < npcs.length && entry.holders.has(id)));
+        if (!sharedOnly.length) return prompt;
+        const names = sharedOnly.join('、');
+        return addMemoryReminder(prompt, '【视角提醒】' + names + '只能使用自己的亲历和署名共知，其他人的私有记忆对' +
+            names + '不可见。若被问及未获知的内容，请回答“不知道”。', maxPromptChars);
     }
 
     getLegacyUnboundVectors(expectedDim) {

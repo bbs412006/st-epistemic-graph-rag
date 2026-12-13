@@ -1880,6 +1880,62 @@ function transamWindowCoordinated(ctx, settings = getSettings()) {
     return detectTransAmPresence(ctx, globalThis).live;
 }
 
+// Use the full cast, even if only four characters fit the recall budget.
+function currentSceneAudience(ctx) {
+    const snap = lastInterceptorSnapshot;
+    if (snap?.chatId === ctx.chatId && snap.epoch === generationEpoch && snap.sceneAudience) return snap.sceneAudience;
+    const observedPresent = resolveLatestObservedPresence(ctx.chat);
+    const { sceneNpcs } = resolveSceneNpcs(ctx.chat, { observedPresent });
+    return [...new Set([...sceneNpcs, ...observedPresent])];
+}
+
+// An undefined return leaves single-character history to its existing policy.
+// An empty string is a deliberate refusal to supply a shared summary.
+function sceneHistorySummary(chatId, floor) {
+    const ctx = getContext();
+    if (!chatId || chatId !== activeGraphChatId || ctx?.chatId !== chatId || !Number.isInteger(floor) ||
+        !ctx.chat?.[floor]) return '';
+    const s = getSettings();
+    const speaker = resolveActiveNpc();
+    if (s.speakerMode !== 'scene' && !(s.speakerMode === 'follow' && !ctx.groupId &&
+        graph.npcs.size > 0 && !graph.npcs.has(speaker && graph.resolveNpcId(speaker)))) return undefined;
+    return graph.sceneFloorVisibility(floor, currentSceneAudience(ctx), ctx.chat[floor]).lines.join('；');
+}
+
+const sceneOmission = '[本段无可共享的现场记录]';
+
+function sceneHistoryText(text, floor, audience, rawChat, compacted = false) {
+    const { restricted, lines } = graph.sceneFloorVisibility(floor, audience, rawChat[floor]);
+    const summary = lines.join('；');
+    if (compacted || /^\s*<(?:ta|tw)_record\b[^>]*>\s*【历史摘要】/i.test(text)) {
+        return summary ? '<ta_record>【历史摘要】\n' + summary + '\n</ta_record>' : sceneOmission;
+    }
+    if (restricted) return summary || sceneOmission;
+    // A public narrative can coexist with an omniscient recap or inner voice.
+    return text.replace(/<((?:ta|tw)_(?:npc_inner|inner|plan|record))\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,
+        (_, tag) => summary && /_record$/i.test(tag) ? '<' + tag + '>' + summary + '</' + tag + '>' : '').trim() || sceneOmission;
+}
+
+function scopeSceneBackfill(messages, audience, rawChat) {
+    return messages.filter(msg => {
+        if (!msg?.__taHistoryBackfilled) return true;
+        if (msg.role !== 'system' || typeof msg.content !== 'string') return false;
+        const rows = [];
+        // Rebuild from the graph, never trust a scoped flag, free-form header or
+        // text that could have been cut in the middle during context trimming.
+        for (const match of msg.content.matchAll(/^\[#(\d+) (?:AI|用户)\] /gm)) {
+            const floor = Number(match[1]) - 1;
+            const row = rawChat[floor];
+            const line = graph.sceneFloorVisibility(floor, audience, row).lines.join('；');
+            if (line) rows.push('[#' + (floor + 1) + (row.is_user ? ' 用户] ' : ' AI] ') + line);
+        }
+        if (!rows.length) return false;
+        msg.content = ['【早先历史摘要补充 · 共同见闻】', ...rows].join('\n');
+        return true;
+    });
+}
+
+
 // 预设的窗口外摘要在普通历史遮蔽后才被拼接，不能直接重放全知原文。
 function historySummary(chatId, floor, summary) {
     const ctx = getContext();
@@ -1890,7 +1946,7 @@ function historySummary(chatId, floor, summary) {
     const npc = speaker && graph.resolveNpcId(speaker);
     const scene = s.speakerMode === 'scene' || (s.speakerMode === 'follow' && !ctx.groupId &&
         graph.npcs.size > 0 && !graph.npcs.has(npc));
-    if (scene) return s.transamArchivePolicy === 'strict' ? '' : summary;
+    if (scene) return sceneHistorySummary(chatId, floor) || '';
     if (!npc) return '';
     const visibility = graph.getFloorVisibilityForNpc(floor, npc);
     if (visibility.isAbsent && s.maskAbsentHistory !== false) return '';
@@ -2043,7 +2099,31 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         if (Number.isInteger(fl)) windowFloors.add(fl);
     }
 
-    if (!isSceneMode) {
+    const sceneAudience = isSceneMode ? [...new Set([...sceneNpcs, ...usedPresentNpcs])] : null;
+    const sceneHistoryFloors = new Map();
+    if (isSceneMode && graph.npcs.size) {
+        for (let i = 0; i < chat.length; i++) {
+            const row = chat[i];
+            if (!row || row.is_system || typeof row.mes !== 'string' || (i === chat.length - 1 &&
+                (row.is_user || (type === 'continue' && tailIsAssistant)))) continue;
+            const floor = precomputedFloors[i];
+            if (row.is_user) {
+                const present = graph.effectivePresenceForFloor(floor, chat, precomputedFloors, i);
+                if (present?.size && sceneAudience.some(id => !present.has(id))) {
+                    chat[i] = { ...row, mes: sceneOmission };
+                }
+                continue;
+            }
+            const mes = sceneHistoryText(row.mes, floor, sceneAudience, rawChat);
+            // After a mixed recap is reduced to common facts its original text
+            // no longer matches TRANS-AM's floor lookup. Remember unique
+            // projected copies for this generation only, then recheck grants.
+            if (mes !== sceneOmission && /<(?:ta|tw)_record\b/i.test(mes)) {
+                sceneHistoryFloors.set(mes, sceneHistoryFloors.has(mes) ? null : floor);
+            }
+            if (mes !== row.mes) chat[i] = { ...row, mes };
+        }
+    } else if (!isSceneMode) {
         graph.restrictSceneDetails(chat, resolvedNpc, {
             originalChat: rawChat,
             floors: precomputedFloors,
@@ -2212,6 +2292,9 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     lastInterceptorSnapshot = {
         chatId: startChatId,
         activeNpc: isSceneMode ? '群像同台' : resolvedNpc,
+        epoch: myEpoch,
+        sceneAudience,
+        sceneHistoryFloors,
         isSceneMode,
         isolationMode,
         cutoff,
@@ -2377,8 +2460,9 @@ async function filterOutgoingArchive(data) {
 
     // K4 + F8: 过滤所有 [TRANS-AM CHAT EVENT ARCHIVE] 归档与独立待决提醒，支持兼容/标注/严格三档
     const report = await filterConvertedArchive(data, ctx, graph, {
-        hideUnresolvedLedger: Boolean(s.hideUnresolvedLedger),
-        strictArchive: s.transamArchivePolicy === 'strict',
+        // An aggregate archive has no per-character grants.
+        hideUnresolvedLedger: isSceneMode || Boolean(s.hideUnresolvedLedger),
+        strictArchive: isSceneMode || s.transamArchivePolicy === 'strict',
         annotateArchive: s.transamArchivePolicy === 'annotated',
         requireKnowledge: true,
         activeNpc: isSceneMode ? '' : resolvedNpc,
@@ -2392,7 +2476,8 @@ async function filterOutgoingArchive(data) {
     if (!isSceneMode && resolveActiveNpc() !== activeNpc) return;
 
     // K5 + H5 + 第二轮#8/#9/#10: 出站隐私收口——优先精确匹配楼层、压缩摘要不豁免、尊重 maskAbsentHistory
-    if (!isSceneMode && resolvedNpc && !['quiet', 'impersonate'].includes(data.type)) {
+    if ((isSceneMode || resolvedNpc) && !['quiet', 'impersonate'].includes(data.type)) {
+        const audience = isSceneMode ? currentSceneAudience(liveCtx) : null;
         const rawChat = Array.isArray(liveCtx?.chat) ? liveCtx.chat : [];
         const isolationMode = liveSettings.isolationMode === 'cache_friendly' ? 'cache_friendly' : 'strict';
         const allowAbsentMask = liveSettings.maskAbsentHistory !== false;
@@ -2407,7 +2492,7 @@ async function filterOutgoingArchive(data) {
             if (!msg || msg.role !== 'assistant' || typeof msg.content !== 'string') continue;
             if (i === lastUserIdx || i === activeContinueAssistantIdx) continue;
             const hasTaBlock = /<(?:ta|tw)_(?:record|npc_inner|inner|plan)\b/i.test(msg.content);
-            if (!hasTaBlock) continue;
+            if (!hasTaBlock && !(isSceneMode && (msg.__taHistoryCompacted || Number.isInteger(msg.__taFloor)))) continue;
 
             const extractRecordBody = (txt) => {
                 if (typeof txt !== 'string') return '';
@@ -2415,6 +2500,13 @@ async function filterOutgoingArchive(data) {
                 return m ? m[1].replace(/^\s*【历史摘要】\s*/, '').trim() : '';
             };
             let floor = Number.isInteger(msg.__taFloor) ? msg.__taFloor : null;
+            if (isSceneMode && floor === null && snap?.epoch === startEpoch) {
+                floor = snap.sceneHistoryFloors?.get(msg.content) ?? null;
+                if (floor !== null && /^\s*<(?:ta|tw)_record\b[^>]*>\s*【历史摘要】/i.test(msg.content)) {
+                    msg.__taFloor = floor;
+                    msg.__taHistoryCompacted = true;
+                }
+            }
             if (floor === null && rawChat.length) {
                 // 第二轮#8 + 第三轮#4: 依次尝试唯一精确匹配 -> 唯一 <ta_record> 正文反查（适配未打补丁的纯提示词压缩）-> 唯一 120 字前缀匹配
                 const exactMatches = [];
@@ -2454,6 +2546,10 @@ async function filterOutgoingArchive(data) {
                     }
                 }
             }
+            if (isSceneMode) {
+                msg.content = sceneHistoryText(msg.content, floor, audience, rawChat, msg.__taHistoryCompacted);
+                continue;
+            }
             if (floor !== null) {
                 // 第二轮#9: 已被三红压缩的摘要（__taHistoryCompacted）即使落在哈罗估算窗口内也不豁免脱敏
                 const inWindow = isolationMode === 'cache_friendly' && msg.__taHistoryCompacted !== true && Boolean(snapWindowFloors?.has(floor));
@@ -2488,6 +2584,13 @@ async function filterOutgoingArchive(data) {
                 });
             }
         }
+        if (isSceneMode) {
+            // Placeholders keep rows aligned during both transformations.
+            // They have no evidentiary value and can exhaust a long chat's budget.
+            const history = data.messages.filter((m, i) => i === lastUserIdx || i === activeContinueAssistantIdx ||
+                m?.content !== sceneOmission || !['assistant', 'user'].includes(m.role));
+            data.messages = scopeSceneBackfill(history, audience, rawChat);
+        }
     }
 
     const job = storyPlans.get(data);
@@ -2497,7 +2600,10 @@ async function filterOutgoingArchive(data) {
             liveSettings.analysisAccess !== 'off') {
             try {
                 const plan = job.resolve();
-                const trace = finalizeStoryContext(data, plan, job.snapshot.storyMemory, graph);
+                const publicRows = plan?.items?.length ? analysisSnapshot({
+                    graph, context: liveCtx, activeChat: chatId, enabled: true, access: 'public'
+                }, { chatId, toIndex: liveCtx.chat.length - 1, perspective: 'public', writing: true, maxChars: 20000 })?.writer?.rows : null;
+                const trace = finalizeStoryContext(data, plan, job.snapshot.storyMemory, graph, publicRows || []);
                 if (trace) job.report(trace);
             } catch (error) {
                 console.warn(MODULE, '三红写作协同未完成', error);
@@ -3463,6 +3569,7 @@ function syncHaroBridgeState() {
             }, request);
         },
         historySummary,
+        sceneHistorySummary,
         status: () => ({ ...status }),
         openCenter: (tab) => {
             try { openMemoryCenter?.(tab); } catch { /* ignore */ }

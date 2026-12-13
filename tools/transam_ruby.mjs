@@ -59,7 +59,7 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
             return {error: '请打开角色聊天'};
         }
         if (api()?.protocol !== 2 || typeof host.__haroMemory__?.stageWriting !== 'function') {
-            return {error: '请更新到 RUBY haro.3 和哈啰 v1.2.0'};
+            return {error: '建议更新到 RUBY haro.4 和哈啰 v1.4.0'};
         }
         return state;
     }
@@ -136,7 +136,12 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
             note = automatic ? '已自动更新。' : '分析完成。';
             if (result.rejected?.length) note += '已过滤 ' + result.rejected.length + ' 项无效建议。';
         } catch (error) {
-            if (pending === job) note = '本次分析未生效。' + String(error?.message || '').slice(0, 150);
+            if (pending === job) {
+                saved = null;
+                sent = '';
+                audit = '';
+                note = '本次分析未生效，已清空旧建议。' + String(error?.message || '').slice(0, 150);
+            }
         } finally {
             if (pending === job) {
                 pending = null;
