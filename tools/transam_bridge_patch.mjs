@@ -12,6 +12,7 @@
  * - 绝不修改原始输入文件。
  */
 import fs from 'node:fs';
+import { mountRubyWriting } from './transam_ruby.mjs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
@@ -94,10 +95,6 @@ export function patchTransAmPreset(rawPreset) {
     const tp = tc.tierPacks || {};
 
     // ---------- P1: 新增 ta-haro-memory 条目（不进 tierPacks，默认关，检测到 __haroMemory__ 自动开） ----------
-    const haroRules = tc.presetVersion === '1.5.0.4'
-        ? HARO_STATIC_RULE_CONTENT.replace('</ta_rule_haro_memory>',
-            '8. RUBY 分析仅供写作参考。推测、导演计划、人物评语不构成已发生事件或知情授权，禁止将分析本身写入剧情摘要、建图事实、人物关系或约定。以本轮实际正文和哈啰知情边界为准。\n</ta_rule_haro_memory>')
-        : HARO_STATIC_RULE_CONTENT;
     let haroEntry = byId.get(HARO_ENTRY_ID);
     let p1Changed = false;
     if (!haroEntry) {
@@ -108,7 +105,7 @@ export function patchTransAmPreset(rawPreset) {
             enabled: false,
             marker: false,
             role: 'system',
-            content: haroRules,
+            content: HARO_STATIC_RULE_CONTENT,
             injection_position: 1,
             injection_depth: 4,
             injection_order: 100,
@@ -118,8 +115,8 @@ export function patchTransAmPreset(rawPreset) {
         byId.set(HARO_ENTRY_ID, haroEntry);
         p1Changed = true;
     } else {
-        if (haroEntry.content !== haroRules) {
-            haroEntry.content = haroRules;
+        if (haroEntry.content !== HARO_STATIC_RULE_CONTENT) {
+            haroEntry.content = HARO_STATIC_RULE_CONTENT;
             p1Changed = true;
         }
         // 第二轮#17: SillyTavern 中 1 为按深度绝对注入，保证静态规则真正落在深度 4
@@ -1105,38 +1102,50 @@ try {
         );
         c = rDispose.text; consoleChanged ||= rDispose.changed;
 
-        // 独立升级入口也适用于已经打过 P8 的 1.5.0.4-haro。
+        // P16 runs only on the 1.5.0.4 console. Keep the optional integration out of static prompts.
         if (tc.presetVersion === '1.5.0.4') {
-            const rubyUi = `
-/* P15-ruby-console */
-const rubyButton = doc.createElement('button');
-rubyButton.type = 'button';
-rubyButton.className = 'ta-btn';
-rubyButton.setAttribute('data-ta-ruby-open', '');
-rubyButton.textContent = 'RUBY 分析设置';
-rubyButton.onclick = () => host.__rubyHaro__?.openSettings?.();
-const rubyStatus = doc.createElement('div');
-rubyStatus.setAttribute('data-ta-ruby-status', '');
-rubyStatus.style.cssText = 'font-size:12px;margin:8px 0;overflow-wrap:anywhere';
-haroCard.append(rubyStatus, rubyButton);
-function refreshRubyStatus() {
-  let info;
-  try { info = host.__rubyHaro__?.status?.(); } catch {}
-  rubyButton.hidden = !info;
-  rubyStatus.textContent = !info ? '未检测到 RUBY 联动版' : !info.enabled ? 'RUBY 已安装 · 尚未启用哈啰接口'
-    : info.error ? 'RUBY 暂停 · ' + info.error : 'RUBY 已联动 · ' + info.label;
-}
-host.addEventListener('ruby:haro-status', refreshRubyStatus);
-refreshRubyStatus();`;
-            for (const [anchor, addition, marker] of [
-                ['summaryPage.prepend(haroCard);', rubyUi, 'P15-ruby-console'],
-                ['function refreshHaroBridgeCard() {', '\n  refreshRubyStatus();', 'function refreshHaroBridgeCard() {\n  refreshRubyStatus();'],
-                ["host.removeEventListener('haro:status',onHaroStatusEvent);", "host.removeEventListener('ruby:haro-status',refreshRubyStatus);", "removeEventListener('ruby:haro-status',refreshRubyStatus)"],
-            ]) {
-                const next = replaceOnce(c, anchor, anchor + addition, marker, 'P15:ruby');
-                c = next.text;
-                consoleChanged ||= next.changed;
+            const old = c;
+            if (c.includes('/* P15-ruby-console */')) {
+                const start = c.indexOf('\n/* P15-ruby-console */');
+                const end = c.indexOf('\nrefreshRubyStatus();', start);
+                if (start < 0 || end < 0) throw Error('P16: 旧版 RUBY 卡片不完整');
+                c = c.slice(0, start) + c.slice(end + '\nrefreshRubyStatus();'.length);
+                c = c.replace('function refreshHaroBridgeCard() {\n  refreshRubyStatus();', 'function refreshHaroBridgeCard() {')
+                    .replace("host.removeEventListener('ruby:haro-status',refreshRubyStatus);", '');
             }
+            const patch = (anchor, replacement, marker) => {
+                c = replaceOnce(c, anchor, replacement, marker, 'P16:ruby-console').text;
+            };
+            patch('const tabButtons = [];', 'let rubyWriting = null;\nconst tabButtons = [];', 'let rubyWriting = null;');
+            patch("if (['quick', 'frontend', 'armor', 'summary'].includes(savedTab))",
+                "if (['quick', 'frontend', 'armor', 'summary', 'ruby'].includes(savedTab))", "'ruby'].includes(savedTab)");
+            patch("const nextVal = ['quick', 'frontend', 'armor', 'summary'].includes(value) ? value : 'quick';",
+                "const nextVal = (value === 'ruby' && rubyWriting?.available()) || ['quick', 'frontend', 'armor', 'summary'].includes(value) ? value : 'quick';",
+                'rubyWriting?.available()');
+            patch("summaryPage.hidden = nextVal !== 'summary';",
+                "summaryPage.hidden = nextVal !== 'summary';\n  rubyWriting?.select(nextVal);", 'rubyWriting?.select(nextVal)');
+            patch("safe(()=>{doc.removeEventListener('change',onHaroExtensionChange);});",
+                "safe(()=>rubyWriting?.dispose());safe(()=>{doc.removeEventListener('change',onHaroExtensionChange);});",
+                'rubyWriting?.dispose()');
+            const start = '/* P16-ruby-writing */', end = '/* end P16-ruby-writing */';
+            const block = `${start}
+try {
+  rubyWriting = (${mountRubyWriting.toString()})({
+    host, doc, ctx, tabList, tabButtons, scrollBody, selectTab: selectConsoleTab, activeTab: () => consoleTab,
+    closePanel, scope: () => summaryChatScope(), busy: () => bigSummaryBusy || pendingWriteBusy || quickBusy,
+    skip: data => isBigSummaryRequest(data) || isCotSlotSelfCheck(data), estimate: estimateTokensBpe
+  });
+} catch (error) { host.console?.warn?.('[TRANS-AM] RUBY 栏未启用', error); }
+${end}`;
+            if (c.includes(start)) {
+                const i = c.indexOf(start), j = c.indexOf(end, i);
+                if (j < 0) throw Error('P16: RUBY 栏缺少结束标记');
+                c = c.slice(0, i) + block + c.slice(j + end.length);
+            } else {
+                const anchor = 'host[slot]={dispose,switchTier:switchTierImmediately';
+                patch(anchor, block + '\n' + anchor, start);
+            }
+            consoleChanged ||= c !== old;
         }
         verifyScriptSyntax(c, 'TRANS-AM-console-patched.js');
         consoleScript.content = c;

@@ -1261,6 +1261,12 @@ const inspectIncomplete = text => {
         if (version === '1.5.0.4') {
             const scripts = patched.extensions.tavern_helper.scripts;
             const consoleCode = scripts.find(s => s.content.includes('P14-lock-migration')).content;
+            assert.equal(consoleCode.split('/* P16-ruby-writing */').length, 2);
+            assert.equal(consoleCode.split('💎 RUBY 分析').length, 2);
+            assert.doesNotMatch(consoleCode, /P15-ruby-console|refreshRubyStatus/);
+            assert.ok(consoleCode.includes('rubyWriting?.dispose()'));
+            assert.ok(consoleCode.includes('rubyWriting?.select(nextVal)'));
+            assert.doesNotMatch(patched.prompts.find(p => p.identifier === 'ta-haro-memory').content, /RUBY/);
             assert.equal(patched.extensions.transam_console.idleGuardDefaultsByTier['4C'].idleMidSec, '400');
             for (const id of ['ta-settled-premise-user', 'ta-settled-premise-ack']) {
                 assert.ok(patched.prompts.some(p => p.identifier === id));
@@ -2791,10 +2797,8 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         const fakeDoc = { createElement: tag => tag === 'section' ? fakeCard : {
             style: {}, setAttribute(name) { this.selector = '[' + name + ']'; },
         } };
-        let openedRuby = false;
         const fakeHost = {
             addEventListener() {},
-            __rubyHaro__: { status: () => ({ enabled: true, label: '角色认知' }), openSettings: () => { openedRuby = true; } },
             __haroMemory__: {
                 v: 1,
                 enabled: true,
@@ -2813,14 +2817,6 @@ host[slot]={dispose,switchTier:switchTierImmediately};
             () => {}, { name: () => 'p', update: async () => {} }
         );
         refreshHaroBridgeCard();
-        if (cardChunk.includes('P15-ruby-console')) {
-            assert.match(els['[data-ta-ruby-status]'].textContent, /角色认知/);
-            els['[data-ta-ruby-open]'].onclick();
-            assert.ok(openedRuby);
-            delete fakeHost.__rubyHaro__;
-            refreshHaroBridgeCard();
-            assert.ok(els['[data-ta-ruby-open]'].hidden);
-        }
         assert.equal(els['[data-ta-haro-sync]'].disabled, true, 'R3-#12: 未绑定总结书（modules.bigSummary=false）时同步按钮必须禁用');
 
         mockHasBook = true;
