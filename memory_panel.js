@@ -811,6 +811,16 @@ function settingsTabHtml(state = {}) {
               </select>
             </label>
             <label class="egm-field">
+              <span>RUBY 等分析插件的读取权限</span>
+              <select class="text_pole" data-config-field="analysisAccess">
+                <option value="off" ${s.analysisAccess === 'off' ? 'selected' : ''}>禁止读取</option>
+                <option value="public" ${(s.analysisAccess || 'public') === 'public' ? 'selected' : ''}>仅共同记忆（默认）</option>
+                <option value="npc" ${s.analysisAccess === 'npc' ? 'selected' : ''}>共同记忆和当前发言角色的认知</option>
+                <option value="director" ${s.analysisAccess === 'director' ? 'selected' : ''}>共同记忆和全知导演（含秘密）</option>
+              </select>
+              <small>全局权限。角色或导演资料可能由分析插件发给其配置的模型。请仅授权可信插件。</small>
+            </label>
+            <label class="egm-field">
               <span>总结注入策略</span>
               <select class="text_pole" data-config-field="transamArchivePolicy">
                 <option value="compatible" ${(!s.transamArchivePolicy || s.transamArchivePolicy === 'compatible') ? 'selected' : ''}>智能交接（实时/回填已覆盖自动滤除，缺口兜底，推荐）</option>
@@ -1537,6 +1547,7 @@ async function saveSettingsFromPanel(sourceEl = null) {
         mergeAbsentPlaceholders,
         hideUnresolvedLedger,
         transamWindowOwner: panel.querySelector('[data-config-field="transamWindowOwner"]')?.value || 'auto',
+        analysisAccess: panel.querySelector('[data-config-field="analysisAccess"]')?.value || 'public',
         transamArchivePolicy: panel.querySelector('[data-config-field="transamArchivePolicy"]')?.value || 'compatible',
         autoHideCoveredFloors,
         showHaroFab,
@@ -3840,6 +3851,7 @@ export function refreshMemoryPanel() {
     syncField('mergeAbsentPlaceholders', s.mergeAbsentPlaceholders !== false, true);
     syncField('hideUnresolvedLedger', Boolean(s.hideUnresolvedLedger), true);
     syncField('transamWindowOwner', s.transamWindowOwner || 'auto');
+    syncField('analysisAccess', s.analysisAccess || 'public');
     syncField('transamArchivePolicy', s.transamArchivePolicy || 'compatible');
     const taPills = panel.querySelector('[data-state="transamPills"]');
     if (taPills) taPills.innerHTML = renderTransamPillsHtml(ta, s);

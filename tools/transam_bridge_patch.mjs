@@ -94,6 +94,10 @@ export function patchTransAmPreset(rawPreset) {
     const tp = tc.tierPacks || {};
 
     // ---------- P1: 新增 ta-haro-memory 条目（不进 tierPacks，默认关，检测到 __haroMemory__ 自动开） ----------
+    const haroRules = tc.presetVersion === '1.5.0.4'
+        ? HARO_STATIC_RULE_CONTENT.replace('</ta_rule_haro_memory>',
+            '8. RUBY 分析仅供写作参考。推测、导演计划、人物评语不构成已发生事件或知情授权，禁止将分析本身写入剧情摘要、建图事实、人物关系或约定。以本轮实际正文和哈啰知情边界为准。\n</ta_rule_haro_memory>')
+        : HARO_STATIC_RULE_CONTENT;
     let haroEntry = byId.get(HARO_ENTRY_ID);
     let p1Changed = false;
     if (!haroEntry) {
@@ -104,7 +108,7 @@ export function patchTransAmPreset(rawPreset) {
             enabled: false,
             marker: false,
             role: 'system',
-            content: HARO_STATIC_RULE_CONTENT,
+            content: haroRules,
             injection_position: 1,
             injection_depth: 4,
             injection_order: 100,
@@ -114,8 +118,8 @@ export function patchTransAmPreset(rawPreset) {
         byId.set(HARO_ENTRY_ID, haroEntry);
         p1Changed = true;
     } else {
-        if (haroEntry.content !== HARO_STATIC_RULE_CONTENT) {
-            haroEntry.content = HARO_STATIC_RULE_CONTENT;
+        if (haroEntry.content !== haroRules) {
+            haroEntry.content = haroRules;
             p1Changed = true;
         }
         // 第二轮#17: SillyTavern 中 1 为按深度绝对注入，保证静态规则真正落在深度 4
@@ -1101,6 +1105,39 @@ try {
         );
         c = rDispose.text; consoleChanged ||= rDispose.changed;
 
+        // 独立升级入口也适用于已经打过 P8 的 1.5.0.4-haro。
+        if (tc.presetVersion === '1.5.0.4') {
+            const rubyUi = `
+/* P15-ruby-console */
+const rubyButton = doc.createElement('button');
+rubyButton.type = 'button';
+rubyButton.className = 'ta-btn';
+rubyButton.setAttribute('data-ta-ruby-open', '');
+rubyButton.textContent = 'RUBY 分析设置';
+rubyButton.onclick = () => host.__rubyHaro__?.openSettings?.();
+const rubyStatus = doc.createElement('div');
+rubyStatus.setAttribute('data-ta-ruby-status', '');
+rubyStatus.style.cssText = 'font-size:12px;margin:8px 0;overflow-wrap:anywhere';
+haroCard.append(rubyStatus, rubyButton);
+function refreshRubyStatus() {
+  let info;
+  try { info = host.__rubyHaro__?.status?.(); } catch {}
+  rubyButton.hidden = !info;
+  rubyStatus.textContent = !info ? '未检测到 RUBY 联动版' : !info.enabled ? 'RUBY 已安装 · 尚未启用哈啰接口'
+    : info.error ? 'RUBY 暂停 · ' + info.error : 'RUBY 已联动 · ' + info.label;
+}
+host.addEventListener('ruby:haro-status', refreshRubyStatus);
+refreshRubyStatus();`;
+            for (const [anchor, addition, marker] of [
+                ['summaryPage.prepend(haroCard);', rubyUi, 'P15-ruby-console'],
+                ['function refreshHaroBridgeCard() {', '\n  refreshRubyStatus();', 'function refreshHaroBridgeCard() {\n  refreshRubyStatus();'],
+                ["host.removeEventListener('haro:status',onHaroStatusEvent);", "host.removeEventListener('ruby:haro-status',refreshRubyStatus);", "removeEventListener('ruby:haro-status',refreshRubyStatus)"],
+            ]) {
+                const next = replaceOnce(c, anchor, anchor + addition, marker, 'P15:ruby');
+                c = next.text;
+                consoleChanged ||= next.changed;
+            }
+        }
         verifyScriptSyntax(c, 'TRANS-AM-console-patched.js');
         consoleScript.content = c;
         mark('P6+P7+P8+P11+D4+D6:console', consoleChanged);

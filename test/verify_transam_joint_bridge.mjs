@@ -2776,6 +2776,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
             className: '',
             style: {},
             innerHTML: '',
+            append(...children) { for (const el of children) els[el.selector] = el; },
             querySelector: (sel) => els[sel] || null
         };
         const fakeSummaryStatus = { textContent: '' };
@@ -2787,8 +2788,13 @@ host[slot]={dispose,switchTier:switchTierImmediately};
             'readTaBridgeSnapshot', 'syncTaBridgeState', 'quickApi',
             `${cardChunk}\nreturn { refreshHaroBridgeCard };`
         );
-        const fakeDoc = { createElement: () => fakeCard };
+        const fakeDoc = { createElement: tag => tag === 'section' ? fakeCard : {
+            style: {}, setAttribute(name) { this.selector = '[' + name + ']'; },
+        } };
+        let openedRuby = false;
         const fakeHost = {
+            addEventListener() {},
+            __rubyHaro__: { status: () => ({ enabled: true, label: '角色认知' }), openSettings: () => { openedRuby = true; } },
             __haroMemory__: {
                 v: 1,
                 enabled: true,
@@ -2807,6 +2813,14 @@ host[slot]={dispose,switchTier:switchTierImmediately};
             () => {}, { name: () => 'p', update: async () => {} }
         );
         refreshHaroBridgeCard();
+        if (cardChunk.includes('P15-ruby-console')) {
+            assert.match(els['[data-ta-ruby-status]'].textContent, /角色认知/);
+            els['[data-ta-ruby-open]'].onclick();
+            assert.ok(openedRuby);
+            delete fakeHost.__rubyHaro__;
+            refreshHaroBridgeCard();
+            assert.ok(els['[data-ta-ruby-open]'].hidden);
+        }
         assert.equal(els['[data-ta-haro-sync]'].disabled, true, 'R3-#12: 未绑定总结书（modules.bigSummary=false）时同步按钮必须禁用');
 
         mockHasBook = true;

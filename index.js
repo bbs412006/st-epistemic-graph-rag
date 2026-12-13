@@ -6,6 +6,7 @@ import {
     extension_prompt_types,
     saveSettings, saveSettingsDebounced, getRequestHeaders
 } from '../../../../script.js';
+import { analysisSnapshot } from './analysis_snapshot.js';
 import { GraphStorage } from './db_store.js';
 import { auditMemory } from './memory_audit.js';
 import { chooseNpcRepairSources, buildNpcRepairPrompt, decodeNpcRepair, applyNpcRepair, npcRepairRules } from './npc_repair.js';
@@ -170,6 +171,7 @@ const defaultSettings = {
     hideUnresolvedLedger: false,
     transamWindowOwner: 'auto',
     transamArchivePolicy: 'compatible',
+    analysisAccess: 'public',
     mergeAbsentPlaceholders: true,
     autoHideFabWithTransam: true,
     autoSeed: false,
@@ -3415,6 +3417,7 @@ function syncHaroBridgeState() {
         busy: Boolean(backfillJob),
         chatId: currentChatId(),
         activeNpc: resolveActiveNpc(),
+        analysisAccess: s.analysisAccess,
         factCount: graph.facts.size,
         npcCount: graph.npcs.size,
         coveredFloorCount: graph.coveredFloors.size,
@@ -3426,6 +3429,13 @@ function syncHaroBridgeState() {
     publishHaroBridge({
         ...status,
         emitsEnabledChange: true,
+        getAnalysisSnapshot(request) {
+            const settings = getSettings();
+            return analysisSnapshot({
+                graph, context: getContext(), activeChat: activeGraphChatId, enabled: settings.enabled !== false,
+                busy: Boolean(backfillJob), access: settings.analysisAccess, speaker: resolveActiveNpc(),
+            }, request);
+        },
         historySummary,
         status: () => ({ ...status }),
         openCenter: (tab) => {
@@ -3563,7 +3573,7 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiLayout', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
+        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiLayout', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
         if (patch.enabled === false) pauseRealtimeBuild();
         if (patch.realtimeBuildMode === 'inline') abortSilentJobsForChat();
         if (patch.autoJudgeRecall === false) {
@@ -3573,6 +3583,7 @@ const wandActions = {
         for (const key of allowed) {
             if (patch[key] !== undefined) {
                 if(key==='transamWindowOwner'&&!['auto','haro'].includes(patch[key]))continue;
+                if (key === 'analysisAccess' && !['off', 'public', 'npc', 'director'].includes(patch[key])) continue;
                 if(key==='transamArchivePolicy'&&!['compatible','annotated','strict'].includes(patch[key]))continue;
                 if(key==='realtimeBuildMode'&&!['hybrid','background','inline'].includes(patch[key]))continue;
                 if(key==='uiLayout'&&!['compact','classic'].includes(patch[key]))continue;
