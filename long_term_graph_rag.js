@@ -2859,6 +2859,10 @@ export class LongTermEpistemicGraph {
             refs.some(([f, stamp]) => restoredSet.has(f) && (currentStamp === null || stamp !== currentStamp));
         for (const ev of this.events.values()) {
             if (ev.backfill) {
+                // Retiring a summary does not retire a direct extraction of
+                // its unchanged original. Edits still check the row stamp.
+                if (batchId && currentStamp === null && !ev.backfill.book &&
+                    String(ev.id).startsWith('eg-backfill:["chat",')) continue;
                 const hitBatch = (batchId && (
                     ev.backfill.batch === batchId ||
                     (Array.isArray(ev.backfill.contributingBatches) && ev.backfill.contributingBatches.includes(batchId)) ||

@@ -152,10 +152,12 @@ if (fs.existsSync(file) || process.argv[2]) {
     if (previous) {
         const hasUi = previous.extensions.tavern_helper.scripts.some(s => s.content.includes('P22-history-ui'));
         const hasSummaryFix = summaryScript(previous).content.includes(summaryMarker);
+        const hasRepairs = ['P24-folded-history', 'P24-history-console', 'P24-draw-feedback', 'preserve-continued-segments']
+            .every(marker => previous.extensions.tavern_helper.scripts.some(s => s.content.includes(marker)));
         const upgraded = await upgradeHistoryFile(JSON.stringify(previous));
         assert.equal(upgraded.historyUiChanged, !hasUi);
         assert.equal(upgraded.summaryChanged, !hasSummaryFix);
-        assert.equal(upgraded.historyChanged, !hasUi || !hasSummaryFix);
+        assert.equal(upgraded.historyChanged, !hasUi || !hasSummaryFix || !hasRepairs);
         assert.deepEqual(JSON.parse(upgraded.json), input, 'existing Haro file and fresh CLI build must agree');
         assert.deepEqual(patchTransAmPreset(previous).preset, input);
     }
@@ -200,6 +202,10 @@ if (fs.existsSync(file) || process.argv[2]) {
     assert.match(consoleScript, /applyHaroGateSettings\(targetPreset, cp\.epistemicGateByTier/);
     assert.match(consoleScript, /applyHaroGateSettings\(targetPreset, oldExt\.epistemicGateByTier/);
     assert.ok(scripts.some(s => s.content.includes('P20-recent-alignment')));
+    assert.ok(scripts.some(s => s.content.includes('P24-folded-history')));
+    assert.ok(scripts.some(s => s.content.includes('P24-draw-feedback')));
+    assert.ok(scripts.some(s => s.content.includes('preserve-continued-segments')));
+    assert.match(consoleScript, /P24-history-console/);
     assert.ok(scripts.some(s => s.content.includes('/* haro private decision transport */')));
     assert.ok(scripts.some(s => s.content.includes('/* haro private draw */')));
     assert.doesNotMatch(JSON.stringify(input), /registerFunctionTool|saveFunctionToolInvocations|TRANS-AM 决策抽签/);

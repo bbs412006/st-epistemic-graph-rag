@@ -24,6 +24,8 @@ import {
     buildFloorCoverageIndex,
     effectiveRealtimeFloors,
     completeBackfillUnit,
+    mergeBackfillItem,
+    shareBackfillFact,
     resolveBackfillUnit,
     backfillAttemptId,
     hasManualHideMark,
@@ -238,6 +240,60 @@ const silentExtractJobs = new Map();
 const deferredSilentJobs = new Map();
 // 仅保留本次会话的失败楼层和指纹，不记录 API 返回值、密钥或剧情正文。
 const failedSilentJobs = new Map();
+// Browser reloads retire controllers and closures. Persist only selected source hashes,
+// never any prompts, replies, provider settings or authorization data.
+let interruptedTurns = new Map();
+let staleInline = new Map();
+function stageSilentRecovery(source, settings = getSettings()) {
+    if (!source || !settings.enabled || settings.realtimeBuildMode === 'inline' ||
+        (settings.summaryApi?.mode || 'tavern') === 'tavern' ||
+        !silentFailureMatches(getContext(), source)) return false;
+    const row = getContext().chat[source.floor];
+    if (!extractQueryFloorText(row, currentStoryFilter(settings)).text.trim()) return false;
+    interruptedTurns.set(source.floor, source);
+    return true;
+}
+function forgetPendingTurn(floor) {
+    interruptedTurns.delete(floor);
+    failedSilentJobs.delete(currentChatId() + ':' + floor);
+    abortSilentJobsForChat(currentChatId(), floor);
+}
+const inlineBlocks = /<(ta_graph_delta|graph_op)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+function inlineSignature(text) {
+    const blocks = text?.match?.(inlineBlocks);
+    return blocks?.length ? floorStamp({ mes: blocks.join('') }) : '';
+}
+function proseSignature(text) {
+    return floorStamp({ mes: extractQueryFloorText({ mes: text || '' }).text });
+}
+function rejectInline(floor, msg, allSwipes = false) {
+    const hashes = staleInline.get(floor) || new Set();
+    for (const text of [rowData(msg).text, ...(allSwipes && Array.isArray(msg.swipes) ? msg.swipes : [])]) {
+        const hash = inlineSignature(text);
+        if (hash) {
+            hashes.add(hash);
+            for (const block of text.match(inlineBlocks)) hashes.add(floorStamp({ mes: block }));
+        }
+    }
+    if (allSwipes) {
+        for (const snap of graph.swipeBranches?.get(floor)?.values() || []) {
+            for (const [, ev] of snap.events || []) if (ev.inlineStamp) hashes.add(ev.inlineStamp);
+        }
+        graph.swipeBranches?.delete(floor);
+    }
+    if (hashes.size) staleInline.set(floor, hashes);
+}
+function remapRealtimeSources(plan) {
+    for (const map of [interruptedTurns, staleInline]) {
+        const entries = [...map];
+        map.clear();
+        for (const [floor, entry] of entries) {
+            if (!plan.exact ? floor >= plan.firstDiffIdx : plan.deleted.includes(floor)) continue;
+            const next = floor - plan.deleted.filter(i => i < floor).length;
+            map.set(next, map === interruptedTurns ? { ...entry, floor: next } : entry);
+        }
+    }
+}
 let silentExtractChain = Promise.resolve();
 let loreProfileChain = Promise.resolve();
 const appliedRecallFeedbackState = new Map();
@@ -517,6 +573,7 @@ function reconcileSilentJobs(ctx, plan) {
 
 let realtimeEpoch = 0;
 function pauseRealtimeBuild() {
+    interruptedTurns.clear();
     realtimeEpoch++;
     pendingRecallContext = null;
     generationEpoch++;
@@ -527,11 +584,17 @@ function pauseRealtimeBuild() {
 // 暂停再恢复或换页后拒绝过期结果。切聊时允许已进入写队列的原聊天完成自己的持久化。
 function realtimeGuard(chatId, floor, stamp, swipe) {
     const epoch = realtimeEpoch;
+    const prev = getContext()?.chat?.[floor - 1];
+    const playerStamp = prev?.is_user ? floorStamp(prev) : null;
+    const playerSwipe = prev?.swipe_id ?? 0;
     return () => {
         if (epoch !== realtimeEpoch || !getSettings().enabled) return false;
         const ctx = getContext();
         if (ctx?.chatId !== chatId) return activeWriteContext?.chatId === chatId;
         const row = ctx?.chat?.[floor];
+        const user = ctx?.chat?.[floor - 1];
+        if ((user?.is_user ? floorStamp(user) : null) !== playerStamp ||
+            (playerStamp && playerSwipe !== (user.swipe_id ?? 0))) return false;
         return canReadRealtimeReply(row, true) &&
             (row.swipe_id ?? 0) === swipe && floorStamp(row) === stamp;
     };
@@ -541,6 +604,7 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
     if (!chatId || !Number.isInteger(messageIndex) || messageIndex < 0 ||
         !silentFailureMatches(getContext(), source) || source.chatId !== chatId || source.floor !== messageIndex || source.stamp !== expectedStamp) return;
     const key = `${chatId}:${messageIndex}`;
+    interruptedTurns.set(messageIndex, source);
     failedSilentJobs.delete(key);
     abortSilentJobsForChat(chatId, messageIndex);
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -592,13 +656,18 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
                 mode: s.summaryApi?.mode || 'tavern',
                 customSystemPrefix: s.summaryApi?.customSystemPrefix || ''
             });
-            const raw = await generateSummary(s.summaryApi, {
+            const response = generateSummary(s.summaryApi, {
                 systemPrompt: silentSys,
                 prompt: msgs[1].content,
                 responseLength: 1400,
                 signal: controller?.signal,
                 timeoutMs: 90000
             }, ctx);
+            // A provider may ignore cancellation. A retired chat must not stall
+            // the serial chain or race a valid retry in the new chat.
+            const raw = controller?.signal?.addEventListener ? await Promise.race([
+                response, new Promise(resolve => controller.signal.addEventListener('abort', () => resolve(null), { once: true }))
+            ]) : await response;
             if (silentExtractJobs.get(key) !== job || controller?.signal?.aborted) return;
             const parsed = parseSilentTurnDeltaResponse(raw);
             if (!parsed || (parsed.facts !== undefined && (!Array.isArray(parsed.facts) ||
@@ -622,7 +691,11 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
                 if (prevUserFloor !== null && !userTruncated && livePrevUserOk) exactCoveredFloors.push(prevUserFloor);
 
                 const report = {};
-                const ok = await applyDeltaPayloadToGraph(parsed, messageIndex, graph, {
+                const previous = realtimeEventAt(graph, messageIndex);
+                const supplement = previous?.partialDelta && matchesTurn(previous, source);
+                const apply = supplement ? parseAndApplyGraphMarkup : applyDeltaPayloadToGraph;
+                const ok = await apply(supplement ? rawAssistant : parsed, messageIndex, graph, {
+                    supplemental: supplement ? parsed : null,
                     stamp: expectedStamp,
                     rawChat: liveCtx.chat,
                     overrideCoveredFloors: exactCoveredFloors,
@@ -635,7 +708,12 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
                         silentExtractJobs.get(key) === job && !controller?.signal?.aborted &&
                         activeGraphChatId === chatId && silentFailureMatches(getContext(), source, true)
                 });
-                if (!ok || ok === 'duplicate') return;
+                if (!ok) return;
+                interruptedTurns.delete(messageIndex);
+                if (ok === 'duplicate') {
+                    await persistCurrentGraph(chatId);
+                    return;
+                }
                 appearingUnseeded = collectUnseededParticipants(report.participants, graph);
                 refusedGrantObjects = Array.isArray(report.refusedGrantObjects) ? report.refusedGrantObjects : [];
                 recordMarkupReport(chatId, messageIndex, report, '后台静默建图');
@@ -655,7 +733,10 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
                 getSettings().enabled && silentFailureMatches(getContext(), source)) {
                 const reason = err?.code === 'SILENT_INVALID' ? '返回内容无法解析'
                     : /timeout|超时/i.test(err?.message || '') ? '请求超时' : '副接口或写入失败';
+                interruptedTurns.delete(messageIndex);
                 failedSilentJobs.set(key, { ...source, reason });
+                // Real failures need a manual retry. Never retry on every page load.
+                await enqueueGraphWrite(chatId, () => persistCurrentGraph(chatId));
                 if (failedSilentJobs.size > 100) failedSilentJobs.delete(failedSilentJobs.keys().next().value);
                 toast(`第 ${messageIndex} 楼后台建图失败（${reason}），可在记忆中心总览重试`, 'warning');
                 refreshMemoryPanel();
@@ -1055,6 +1136,59 @@ function unreportedDeletion(chat) {
     return null;
 }
 
+// Editing a player line invalidates the *pair*, even when the assistant row
+// itself was not touched. Its old embedded facts still describe the former input.
+function rollbackPairedReply(ctx, floor) {
+    const row = ctx.chat[floor];
+    if (!row || row.is_user || row.extra?.type === 'narrator') return null;
+    const source = silentSource(ctx, floor);
+    forgetPendingTurn(floor);
+    rejectInline(floor, row, true);
+    const prior = realtimeEventAt(graph, floor);
+    if (prior && prior.floorStamp === floorStamp(row)) {
+        // Only keep a turn independently evidenced by the surviving reply. The new
+        // player line must never inherit presence, coverage or a prior authorization.
+        const prose = extractQueryFloorText({ mes: rowData(row).text }).text;
+        const facts = [...graph.facts.values()].filter(f => f.eventId === prior.id);
+        if (facts.length && facts.every(f => prose.includes(f.content)) &&
+            (!prior.summary || prose.includes(prior.summary))) {
+            Object.assign(prior, pairedPlayer(ctx.chat[floor - 1]));
+            prior.userMsgPresent = null;
+            prior.independentReply = true;
+            prior.coveredPairFloors = prior.coveredPairFloors?.filter(i => i === floor) || [];
+            return null;
+        }
+    }
+    graph.rollbackFloor(floor);
+    return stageSilentRecovery(source) ? source : null;
+}
+
+async function handlePlayerRevision(ctx, floor) {
+    if (!ctx.chat[floor]?.is_user) return false;
+    const stamp = floorStamp(ctx.chat[floor]);
+    if (lastChatFloorStamps[floor]?.split('#', 1)[0] === stamp &&
+        floorSwipeMap.get(floor) === (ctx.chat[floor].swipe_id ?? 0)) return true;
+    const chatId = ctx.chatId;
+    const next = floor + 1;
+    const wasPaired = ctx.chat[next] && lastChatFloorStamps[next]?.split('#', 1)[0] === floorStamp(ctx.chat[next]) &&
+        (realtimeEventAt(graph, next)?.userStamp || interruptedTurns.get(next)?.userStamp);
+    lastInterceptorSnapshot = null;
+    pendingRecallContext = null;
+    initFloorSwipeMap(ctx.chat);
+    forgetPendingTurn(floor);
+    if (wasPaired) forgetPendingTurn(next);
+    let retry;
+    await enqueueGraphWrite(chatId, async () => {
+        graph.invalidateChangedSources(floor, stamp);
+        graph.rollbackFloor(floor);
+        if (wasPaired) retry = rollbackPairedReply(ctx, next);
+        await restoreUncoveredGhostFloors(ctx, [floor, next]);
+        await persistCurrentGraph(chatId);
+    });
+    if (retry) enqueueSilentTurnExtraction(chatId, next, retry.stamp, retry);
+    return true;
+}
+
 function reconcileFloors(ctx, reported = false, arg, restoredPlan = null) {
     const chatId = ctx?.chatId;
     if (!chatId || activeGraphChatId !== chatId || !Array.isArray(ctx.chat)) return null;
@@ -1063,6 +1197,18 @@ function reconcileFloors(ctx, reported = false, arg, restoredPlan = null) {
         computeDeletedFloorIndices(prevStamps, ctx.chat.map(floorIdentity)));
     if (!deletionPlan || (deletionPlan.exact && !deletionPlan.deleted.length)) return floorWrite;
     const pending = reconcileSilentJobs(ctx, deletionPlan);
+    const unpaired = [];
+    if (deletionPlan.exact) {
+        deletionPlan.deleted.forEach((removed, n) => {
+            if (deletionPlan.deleted.includes(removed + 1)) return;
+            const prior = realtimeEventAt(graph, removed + 1);
+            if (prior?.userStamp || interruptedTurns.get(removed + 1)?.userStamp) {
+                unpaired.push(removed - n);
+            }
+        });
+    }
+    remapRealtimeSources(deletionPlan);
+    for (const source of pending.values()) stageSilentRecovery(source);
     lastInterceptorSnapshot = null;
     pendingRecallContext = null;
     initFloorSwipeMap(ctx.chat);
@@ -1075,6 +1221,10 @@ function reconcileFloors(ctx, reported = false, arg, restoredPlan = null) {
         if (deletionPlan.exact && deletionPlan.deleted.length > 0) {
             for (let k = deletionPlan.deleted.length - 1; k >= 0; k--) {
                 graph.shiftFloorsAfterDelete(deletionPlan.deleted[k]);
+            }
+            for (const floor of unpaired) {
+                const source = rollbackPairedReply(ctx, floor);
+                if (source) pending.set(floor, source);
             }
         } else if (!deletionPlan.exact) {
             const truncateAt = prevStamps.length > 0 && deletionPlan.firstDiffIdx <= newStamps.length
@@ -1125,7 +1275,10 @@ function reconcileFloors(ctx, reported = false, arg, restoredPlan = null) {
         return true;
     });
     floorWrite = task;
-    for (const job of pending.values()) enqueueSilentTurnExtraction(chatId, job.floor, job.stamp, job);
+    task.then(ok => {
+        if (!ok) return;
+        for (const job of pending.values()) enqueueSilentTurnExtraction(chatId, job.floor, job.stamp, job);
+    }, () => {});
     const release = () => { if (floorWrite === task) floorWrite = null; };
     task.then(release, release);
     if (!reported) dispatchBridgeEvent('haro:floors-deleted', { chatId }, globalThis);
@@ -1478,6 +1631,33 @@ function realtimeEventAt(targetGraph, floor, eventId = '') {
     return null;
 }
 
+// A prose edit can leave an old hidden delta embedded verbatim. A fresh delta
+// is admissible, as is a Continue that retains the entire previous segment.
+function staleRevision(prior, msg, source, text) {
+    if (!prior || !source) return false;
+    const sameUser = prior.userStamp === undefined ||
+        (prior.userStamp === source.userStamp && prior.userSwipe === source.userSwipe);
+    if (!sameUser && prior.floorStamp === source.stamp) return true;
+    if (!prior.floorStamp || prior.floorStamp === source.stamp) return false;
+    const signature = inlineSignature(text);
+    if (!signature) return false;
+    if (prior.inlineStamp !== undefined) {
+        if (prior.inlineStamp !== signature) return false;
+        if (sameUser && prior.proseStamp === proseSignature(text)) return false;
+    } else {
+        // Pre-upgrade events carry only the hash of the normalized payload.
+        const payload = readTurnDeltas(text).parts.at(-1)?.payload;
+        const ops = text.match(/<graph_op\b[^>]*>[\s\S]*?<\/graph_op\s*>/gi) || [];
+        if (!payload || ![[], [prior.timestamp]].some(t => prior.deltaStamp === floorStamp({
+            name: String(msg.swipe_id ?? 0), mes: JSON.stringify([payload, ops, ...t])
+        }))) return false;
+    }
+    const end = text.toLowerCase().lastIndexOf('</ta_graph_delta>');
+    const before = end >= 0 ? text.slice(0, end + '</ta_graph_delta>'.length) : '';
+    return !(sameUser && before && (floorStamp({ ...msg, mes: before }) === prior.floorStamp ||
+        (prior.proseStamp && proseSignature(before) === prior.proseStamp && readTurnDeltas(text).partial)));
+}
+
 function matchesTurn(event, source) {
     return event && source && event.floorStamp === source.stamp && event.swipe === source.swipe &&
         event.userStamp === source.userStamp && event.userSwipe === source.userSwipe;
@@ -1519,10 +1699,18 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
         mes: JSON.stringify([payload, options.operations || [], ...(sceneTime ? [sceneTime] : [])])
     });
     if (existing?.deltaStamp === deltaStamp) {
-        if (options.report) options.report.hadDelta = !existing.metadataOnly || existing.silent === true;
+        if (options.partialDelta && !existing.silent) {
+            existing.partialDelta = true;
+            existing.coverageComplete = false;
+            for (const idx of existing.coveredPairFloors || []) targetGraph.coveredFloors.delete(idx);
+            existing.coveredPairFloors = [];
+        }
+        if (options.report) options.report.hadDelta = !existing.partialDelta && (!existing.metadataOnly || existing.silent === true);
         if (row && options.stamp && existing.floorStamp !== options.stamp) {
             existing.floorStamp = options.stamp;
-            if (targetGraph.coveredFloors.has(messageId)) targetGraph.coveredFloors.set(messageId, options.stamp);
+            if (existing.coverageComplete && existing.coveredPairFloors?.includes(messageId)) {
+                targetGraph.coveredFloors.set(messageId, options.stamp);
+            }
         }
         return 'duplicate';
     }
@@ -1577,7 +1765,7 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
 
     // Presence, commitments and profiles still matter on a quiet turn. They are not evidence
     // that the narrative and the preceding player input can now be omitted.
-    const complete = normalizedFacts.length > 0 && normalizedFacts.length === rawFacts.length;
+    const complete = !options.partialDelta && normalizedFacts.length > 0 && normalizedFacts.length === rawFacts.length;
     const coveredPairFloors = !complete ? [] : Array.isArray(options.overrideCoveredFloors)
         ? [...options.overrideCoveredFloors]
         : (row?.is_system && canReadRealtimeReply(row, true) ? [messageId]
@@ -1616,6 +1804,9 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
             ...(Array.isArray(payload.trackedNpcs) && {trackedNpcs:payload.trackedNpcs.filter(n=>typeof n==='string' && !isFilteredCardTitle(n))}),
             summary: payload.summary || '',
             floorStamp: options.stamp ?? null,
+            inlineStamp: inlineSignature(sourceText),
+            proseStamp: proseSignature(sourceText),
+            ...(options.partialDelta && { partialDelta: true }),
             swipe: row?.swipe_id ?? 0,
             ...pairedPlayer(rawChat?.[messageId - 1]),
             ...(options.silent && { silent: true }),
@@ -1740,7 +1931,7 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
         }
     }
     if (options.report && typeof options.report === 'object') {
-        options.report.hadDelta = normalizedFacts.length > 0;
+        options.report.hadDelta = complete;
         options.report.ingestedFacts = (options.report.ingestedFacts || 0) + normalizedFacts.length;
         options.report.refusedGrants = (options.report.refusedGrants || 0) + refused.length;
         options.report.refusedGrantObjects = refused;
@@ -1758,73 +1949,114 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
     return true;
 }
 
+// The same floor can contain several completed turns after Continue. Local fact IDs
+// commonly restart at "1"; remap each segment before combining grants and TELLs.
+function combineTurnDeltas(parts) {
+    if (parts.length === 1) return parts[0].payload;
+    const combined = { facts: [], grants: [], present: [], userPresent: [], profilePatches: [], aliases: {} };
+    const known = new Map();
+    for (const [i, part] of parts.entries()) {
+        const p = part.payload;
+        const ids = new Map();
+        part.ids = ids;
+        for (const field of ['location', 'storyTime', 'time', 'timestamp', 'summary', 'eventId']) {
+            if (p[field]) combined[field] = p[field];
+        }
+        for (const [field, values] of [['present', p.present || p.participants], ['userPresent', p.userPresent || p.userMsgPresent],
+            ['trackedNpcs', p.trackedNpcs], ['relations', p.relations], ['commitments', p.commitments]]) {
+            if (Array.isArray(values)) combined[field] = [...new Set([...(combined[field] || []), ...values])];
+        }
+        for (const [name, value] of Object.entries(p.aliases || {})) {
+            combined.aliases[name] = [combined.aliases[name], value].flat().filter(Boolean);
+        }
+        const patches = p.profilePatches || [];
+        combined.profilePatches.push(...(Array.isArray(patches) ? patches :
+            Object.entries(patches).map(([npc, patch]) => ({ npc, ...patch }))));
+        const facts = p.facts || [];
+        for (const [seq, fact] of facts.entries()) {
+            const id = String(fact?.id ?? '').trim();
+            // Identical cumulative revisions should not duplicate facts. Never merge
+            // distinct privacy scopes or import another segment's grants by local ID.
+            const key = JSON.stringify([fact?.content, fact?.isSecret, fact?.timestamp, fact?.storyTime,
+                fact?.requiresAbilities, fact?.supersedesFactId, fact?.state, fact?.subtle]);
+            const next = known.get(key) || ('seg_' + i + '_' + seq);
+            if (id) ids.set(id, next);
+            if (!known.has(key)) {
+                known.set(key, next);
+                combined.facts.push({ ...fact, id: next,
+                    supersedesFactId: ids.get(String(fact?.supersedesFactId)) ?? fact?.supersedesFactId });
+            }
+        }
+        for (const g of Array.isArray(p.grants) ? p.grants : []) {
+            if (!g) continue;
+            combined.grants.push({ ...g, factId: ids.get(String(g.factId)) ?? g.factId,
+                ...(Array.isArray(g.basisFactIds) && { basisFactIds: g.basisFactIds.map(id => ids.get(String(id)) ?? id) }) });
+        }
+    }
+    if (!parts.some(({payload:p}) => Array.isArray(p.userPresent || p.userMsgPresent))) delete combined.userPresent;
+    return combined;
+}
+
+function readTurnDeltas(cleanedText) {
+    const parts = [];
+    let partial = false;
+    const pattern = /<ta_graph_delta\b[^>]*>([\s\S]*?)(<\/ta_graph_delta\s*>|(?=<(?:ta_graph_delta|graph_op|ta_resolve|ta_choices|ta_record|UpdateVariable)\b)|$)/gi;
+    for (const match of cleanedText.matchAll(pattern)) {
+        try {
+            const payload = match[2] ? extractLastJsonPayload(match[1]) : extractJsonPayload(match[1]);
+            const valid = payload && typeof payload === 'object' && !Array.isArray(payload) &&
+                typeof payload.type !== 'string' && (payload.facts === undefined || Array.isArray(payload.facts)) &&
+                (['facts','present','participants','grants','trackedNpcs','profilePatches','relations','commitments']
+                    .some(key => Array.isArray(payload[key])) || (payload.profilePatches && typeof payload.profilePatches === 'object'));
+            if (!valid) { partial = true; continue; }
+            const end = match.index + match[0].length;
+            parts.push({ payload, end });
+        } catch { partial = true; }
+    }
+    if (parts.length) {
+        const tail = cleanedText.slice(parts.at(-1).end);
+        if (extractQueryFloorText({ mes: tail }).text.replace(/<[^>]*>/g, '').trim()) partial = true;
+        if (parts.length > 1 && parts.some(part => !part.payload.facts?.length)) partial = true;
+    }
+    return { parts, partial };
+}
+
 export async function parseAndApplyGraphMarkup(messageText, messageId, targetGraph = graph, options = {}) {
     if (!messageText || typeof messageText !== 'string' || options.rawChat?.[messageId]?.is_user) return false;
+    const rejected = targetGraph === graph && options.rawChat ? staleInline.get(messageId) : null;
+    if (rejected?.has(inlineSignature(messageText))) return false;
+    // Continue may add another valid delta after an obsolete one. Never replay
+    // a rejected block just because the combined tag fingerprint has changed.
+    const accepted = rejected ? messageText.replace(inlineBlocks, block =>
+        rejected.has(floorStamp({ mes: block })) ? '' : block) : messageText;
     let updated = false;
-
-    const cleanedText = messageText.replace(/<(thinking|think|thought|ta_plan|tw_plan)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
-    const deltaRegex = /<ta_graph_delta\b[^>]*>([\s\S]*?)<\/ta_graph_delta\s*>/gi;
-    let lastDeltaMatch = null;
-    let match;
-    while ((match = deltaRegex.exec(cleanedText)) !== null) {
-        lastDeltaMatch = match;
-    }
-    // H9 / #7 容错：若流式或续写导致结尾标签未闭合但 JSON 对象已完整，仅在下一个标签（如 <graph_op>）之前提取首个完整增量对象并校验结构
-    let fromUnclosedDelta = false;
-    if (!lastDeltaMatch) {
-        const openIdx = cleanedText.toLowerCase().lastIndexOf('<ta_graph_delta');
-        if (openIdx >= 0) {
-            const gtIdx = cleanedText.indexOf('>', openIdx);
-            if (gtIdx >= 0) {
-                const rawTail = cleanedText.slice(gtIdx + 1);
-                const nextTagIdx = rawTail.search(/<(?:graph_op|ta_resolve|ta_choices|ta_record|UpdateVariable|\/)/i);
-                const boundedTail = nextTagIdx >= 0 ? rawTail.slice(0, nextTagIdx) : rawTail;
-                if (boundedTail.includes('{') && boundedTail.includes('}')) {
-                    lastDeltaMatch = [cleanedText.slice(openIdx, nextTagIdx >= 0 ? gtIdx + 1 + nextTagIdx : undefined), boundedTail];
-                    fromUnclosedDelta = true;
-                }
-            }
-        }
-    }
-
+    const cleanedText = accepted.replace(/<(thinking|think|thought|ta_plan|tw_plan)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+    const { parts, partial } = readTurnDeltas(cleanedText);
+    if (options.supplemental?.facts?.length) parts.push({ payload: options.supplemental, end: Infinity });
     const idMap = new Map();
-
-    if (lastDeltaMatch) {
-        try {
-            const payload = fromUnclosedDelta
-                ? extractJsonPayload(lastDeltaMatch[1])
-                : extractLastJsonPayload(lastDeltaMatch[1]);
-            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-                throw new Error('delta payload is not a JSON object');
-            }
-            // 闭合与截断恢复共用结构校验。合法空数组代表本轮确实没有新增事实。
-            const hasDeltaField = ['facts', 'present', 'participants', 'grants', 'trackedNpcs',
-                'profilePatches', 'relations', 'commitments'].some(key => Array.isArray(payload[key]))
-                || (payload.profilePatches && typeof payload.profilePatches === 'object');
-            if (!hasDeltaField || typeof payload.type === 'string' ||
-                (payload.facts !== undefined && !Array.isArray(payload.facts))) {
-                throw new Error('delta payload failed structure validation');
-            }
-            const ok = await applyDeltaPayloadToGraph(payload, messageId, targetGraph, {
-                ...options,
-                idMap,
-                sourceText: messageText,
-                operations: cleanedText.match(/<graph_op\b[^>]*>[\s\S]*?<\/graph_op\s*>/gi)
-            });
-            if (ok === 'duplicate') return true;
-            if (ok) updated = true;
-        } catch (err) {
-            console.error(MODULE, '解析 <ta_graph_delta> 失败:', err);
-        }
+    if (parts.length) {
+        const payload = combineTurnDeltas(parts);
+        const ok = await applyDeltaPayloadToGraph(payload, messageId, targetGraph, {
+            ...options,
+            idMap,
+            partialDelta: (partial || accepted !== messageText) && !options.supplemental?.facts?.length,
+            sourceText: messageText,
+            operations: cleanedText.match(/<graph_op\b[^>]*>[\s\S]*?<\/graph_op\s*>/gi)
+        });
+        if (ok === 'duplicate') return true;
+        if (ok) updated = true;
     }
 
+    let match;
     if (options.canCommit && !options.canCommit()) return false;
     const opRegex = /<graph_op\b[^>]*>([\s\S]*?)<\/graph_op\s*>/gi;
     while ((match = opRegex.exec(cleanedText)) !== null) {
         try {
             const op = extractJsonPayload(match[1]);
             if (op.type === 'TELL') {
-                const resolvedFactId = idMap.get(op.factId) || op.factId;
+                const segment = parts.findLast(part => part.end <= match.index);
+                const localId = segment?.ids?.get(String(op.factId)) ?? op.factId;
+                const resolvedFactId = idMap.get(localId) || localId;
                 const granted = targetGraph.propagateFact({
                     fromNpcId: op.from,
                     toNpcId: op.to,
@@ -1874,10 +2106,70 @@ function resolveActiveNpc() {
     return context?.characters?.[context.characterId]?.name || '';
 }
 
+function writingPerspective(ctx, s = getSettings()) {
+    const activeNpc = resolveActiveNpc();
+    const resolvedNpc = activeNpc ? graph.resolveNpcId(activeNpc) : '';
+    const isSceneMode = s.speakerMode === 'scene' || (
+        s.speakerMode === 'follow' && !ctx?.groupId && graph.npcs.size > 0 && !graph.npcs.has(resolvedNpc)
+    );
+    return { activeNpc, resolvedNpc, isSceneMode };
+}
+
+function samePerspective(captured, ctx) {
+    const current = writingPerspective(ctx);
+    return current.isSceneMode === captured.isSceneMode &&
+        (current.isSceneMode || current.resolvedNpc === captured.activeNpc);
+}
+
+const perspectiveChanged = '发言角色已改变，本轮已停止。请确认当前角色后重新生成。';
+function discardStalePrompt(data, ctx, epoch) {
+    // The old perspective may already be mixed into ST's messages. Removing
+    // only our prompt slot (or throwing inside the event bus) cannot undo it.
+    if (data.messages === ctx?.chat) data.messages = [];
+    else data.messages.splice(0);
+    storyPlans.delete(data);
+    if (epoch !== generationEpoch) return;
+    clearGenerationPrompts();
+    pendingRecallContext = null;
+    ctx?.stopGeneration?.();
+    toast(perspectiveChanged, 'warning');
+}
+
 /* ---------------------------- 拦截器 ------------------------------ */
+// A reluctant match stops at the first closing tag in nested inner panels.
+// Consume the whole panel, including an unfinished tail, without changing the
+// live row. Preserve only simple, well-formed panels for the ownership check.
+function stripPrivatePanels(text, checkOwner = false) {
+    const tags = /<(\/?)((?:ta|tw)_(?:npc_inner|inner|mind|user_record))\b[^>]*>/gi;
+    const stack = [];
+    let start = 0, cursor = 0, simple = true, out = '';
+    for (const m of text.matchAll(tags)) {
+        const tag = m[2].toLowerCase();
+        if (!m[1]) {
+            if (stack.length === 0) {
+                start = m.index;
+                simple = checkOwner && tag.endsWith('_inner');
+            } else {
+                simple = false;
+            }
+            stack.push(tag);
+        } else if (stack.at(-1) === tag) {
+            stack.pop();
+            if (stack.length) continue;
+            const end = m.index + m[0].length;
+            const body = text.slice(start, end);
+            if (!simple || /\n\s*[^<>\r\n：:]{1,24}[：:]/.test(body)) {
+                out += text.slice(cursor, start);
+                cursor = end;
+            }
+        }
+    }
+    return out + text.slice(cursor, stack.length ? start : text.length);
+}
+
 function narrativeText(message, continuing = false) {
-    const text = message?.mes;
-    if (typeof text !== 'string' || message.is_user || message.is_system) return text;
+    if (typeof message?.mes !== 'string' || message.is_user || message.is_system) return message?.mes;
+    const text = stripPrivatePanels(message.mes);
     if (!continuing) return text.replace(NARRATIVE_STRIP_RE, '');
     // 三红续写护栏要区分未闭合、已闭合和尚未生成的建图块。
     return text.replace(NARRATIVE_STRIP_RE, (block, tag) =>
@@ -2171,7 +2463,7 @@ function recentNarrativeRows(chatId) {
 const recapOnly = /^\s*<(?:ta|tw)_record\b[^>]*>\s*【历史摘要】/i;
 function recentWriterText(text, continuing = false) {
     // Keep normal prose and speech. Do not reintroduce recaps or private panels into the writer window.
-    return text.replace(/<((?:ta|tw)_(?:inner|npc_inner|plan|record|user_record|hub|choices|resolve)|ta_graph_delta|graph_op|thinking|think|thought|cot)\b[^>]*>(?:[\s\S]*?<\/\1\s*>|(?:(?!<(?:ta|tw)_(?:zh|source)\b)[\s\S])*)/gi, (block, tag) => {
+    return stripPrivatePanels(text).replace(/<((?:ta|tw)_(?:plan|record|hub|choices|resolve)|ta_graph_delta|graph_op|thinking|think|thought|cot)\b[^>]*>(?:[\s\S]*?<\/\1\s*>|(?:(?!<(?:ta|tw)_(?:zh|source)\b)[\s\S])*)/gi, (block, tag) => {
         if (!continuing || !/^(?:ta_graph_delta|graph_op|(?:ta|tw)_record)$/i.test(tag)) return '';
         // P12 needs the open/closed state to resume generation. Preserve the
         // bracket/quote state of a partial JSON block without replaying facts.
@@ -2220,21 +2512,22 @@ function sceneHistoryText(text, floor, audience, rawChat, compacted = false) {
         (_, tag) => summary && /_record$/i.test(tag) ? '<' + tag + '>' + summary + '</' + tag + '>' : '').trim() || sceneOmission;
 }
 
-function scopeSceneBackfill(messages, audience, rawChat) {
+function scopeHistoryBackfill(messages, audience, rawChat, chatId) {
     return messages.filter(msg => {
         if (!msg?.__taHistoryBackfilled) return true;
         if (msg.role !== 'system' || typeof msg.content !== 'string') return false;
         const rows = [];
         // Rebuild from the graph, never trust a scoped flag, free-form header or
         // text that could have been cut in the middle during context trimming.
-        for (const match of msg.content.matchAll(/^\[#(\d+) (?:AI|用户)\] /gm)) {
+        for (const match of msg.content.matchAll(/^\[#(\d+) (?:AI|用户)\] ([^\r\n]*)/gm)) {
             const floor = Number(match[1]) - 1;
             const row = rawChat[floor];
-            const line = graph.sceneFloorVisibility(floor, audience, row).lines.join('；');
+            const line = audience ? graph.sceneFloorVisibility(floor, audience, row).lines.join('；')
+                : historySummary(chatId, floor, match[2]);
             if (line) rows.push('[#' + (floor + 1) + (row.is_user ? ' 用户] ' : ' AI] ') + line);
         }
         if (!rows.length) return false;
-        msg.content = ['【早先历史摘要补充 · 共同见闻】', ...rows].join('\n');
+        msg.content = [audience ? '【早先历史摘要补充 · 共同见闻】' : '【早先历史摘要补充 · 角色认知】', ...rows].join('\n');
         return true;
     });
 }
@@ -2246,18 +2539,24 @@ function historySummary(chatId, floor, summary) {
     if (!chatId || chatId !== activeGraphChatId || ctx?.chatId !== chatId ||
         !Number.isInteger(floor) || !ctx.chat?.[floor]) return '';
     const s = getSettings();
-    const speaker = resolveActiveNpc();
-    const npc = speaker && graph.resolveNpcId(speaker);
-    const scene = s.speakerMode === 'scene' || (s.speakerMode === 'follow' && !ctx.groupId &&
-        graph.npcs.size > 0 && !graph.npcs.has(npc));
-    if (scene) return sceneHistorySummary(chatId, floor) || '';
+    const { resolvedNpc: npc, isSceneMode } = writingPerspective(ctx, s);
+    if (isSceneMode) return sceneHistorySummary(chatId, floor) || '';
     if (!npc) return '';
     const visibility = graph.getFloorVisibilityForNpc(floor, npc);
     if (visibility.isAbsent && s.maskAbsentHistory !== false) return '';
-    if (visibility.isRestricted || s.isolationMode !== 'cache_friendly' || s.transamArchivePolicy === 'strict') {
-        return visibility.visibleLines.join('；');
+    if (visibility.visibleLines.length) return visibility.visibleLines.join('；');
+    // Presence alone cannot authorize a free-form recap, which may include
+    // thoughts copied from a private panel. With no grants, accept only a
+    // literal excerpt of the public body, never a summary of player intent.
+    const row = ctx.chat[floor];
+    const literal = typeof summary === 'string' ? summary.trim() : '';
+    if (visibility.isRestricted || row.is_user || !literal || /[<>]/.test(literal) ||
+        !graph.messagePresence.get(floor)?.has(npc)) return '';
+    const source = recentWriterText(rowData(row).text);
+    for (const block of source.matchAll(/<((?:ta|tw)_zh)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi)) {
+        if (block[2].includes(literal)) return literal;
     }
-    return summary;
+    return '';
 }
 
 globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort, type) {
@@ -2291,14 +2590,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const rawChat = Array.isArray(context.chat) ? context.chat : [];
     const precomputedFloors = graph.sourceFloors(chat, rawChat);
 
-    const activeNpc = resolveActiveNpc();
-    const resolvedNpc = activeNpc ? graph.resolveNpcId(activeNpc) : '';
-    const isSceneMode = s.speakerMode === 'scene' || (
-        s.speakerMode === 'follow' &&
-        !context.groupId &&
-        graph.npcs.size > 0 &&
-        !graph.npcs.has(resolvedNpc)
-    );
+    const { activeNpc, resolvedNpc, isSceneMode } = writingPerspective(context, s);
     // 尚未选定发言角色时仍要执行严格归档过滤和隐藏待决提醒。
     if (!isSceneMode && !activeNpc && s.transamArchivePolicy !== 'strict' && !s.hideUnresolvedLedger) return;
 
@@ -2390,7 +2682,11 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     // Retrieval is asynchronous; never apply a result after the user switched chats or speakers.
     if (myEpoch !== generationEpoch || !getSettings().enabled || getContext()?.chatId !== startChatId || activeGraphChatId !== startChatId) return;
-    if (!isSceneMode && resolveActiveNpc() !== activeNpc) return;
+    if (!samePerspective({ activeNpc: resolvedNpc, isSceneMode }, getContext())) {
+        abort?.(true);
+        toast(perspectiveChanged, 'warning');
+        return;
+    }
 
     const firstNarrative = recentNarrativeStart(detectTransAmPresence(context, globalThis), rawChat, type, s);
     const recentNarrativeFloors = new Set();
@@ -2789,6 +3085,19 @@ function arrangeNarrative(data, chatId) {
         messages.some(m => m.role === 'tool' || m.tool_calls?.length || m.tool_call_id)) return;
     const rows = recentNarrativeRows(chatId);
     const player = rows.at(-1);
+    const ctx = getContext();
+    const matchesCopy = (row, text) => {
+        if (typeof text !== 'string') return false;
+        const source = row.content.trim();
+        const value = text.trim();
+        if (source === value) return true;
+        // A group speaker name is added by ST after the Haro interceptor.
+        // Only the exact live name and entire original body are accepted.
+        const name = ctx?.groupId && ctx.chat?.[row.floor]?.name?.trim();
+        if (!name || !value.startsWith(name)) return false;
+        const rest = value.slice(name.length);
+        return /^[：:]/.test(rest) && rest.slice(1).trim() === source;
+    };
     // Migrated presets may put a standalone gate after the player's floor.
     // Never treat that instruction as player text, or move a real chat floor.
     const tail = messages.at(-1);
@@ -2797,12 +3106,12 @@ function arrangeNarrative(data, chatId) {
         /^\s*<ta_rule_epistemic_gate>[^<>]*<\/ta_rule_epistemic_gate>\s*$/.test(tail.content);
     const last = messages.at(trailingGate ? -2 : -1);
     if (player?.role !== 'user' || last?.role !== 'user' || last.__taFloor !== player.floor ||
-        typeof last.content !== 'string' || last.content.trim() !== player.content.trim()) return;
+        !matchesCopy(player, last.content)) return;
     const copies = new Map(rows.map(row => [row.floor, row]));
     const aligned = messages.filter(m => {
         const row = copies.get(m.__taFloor);
         return row && m !== last && m.role === row.role && !m.__taHistoryCompacted && !m.__taHistoryBackfilled &&
-            [m.content, m.__taRawContentBeforeTransform].some(s => typeof s === 'string' && s.trim() === row.content.trim());
+            [m.content, m.__taRawContentBeforeTransform].some(s => matchesCopy(row, s));
     });
     if (!aligned.some(m => m.role === 'assistant')) return;
     // The recent window can begin with a player action. Keep it next to the
@@ -2846,8 +3155,13 @@ async function filterOutgoingArchive(data) {
     const ctx = getContext();
     const s = getSettings();
     const chatId = ctx?.chatId;
-    // 第二轮#14: 先检查哈罗是否启用，暂停时不改写发给模型的助手历史
+    // Pausing Haro disables all of its outgoing transformations.
     if (!s.enabled) return;
+    const startEpoch = generationEpoch;
+    const writing = !data.dryRun && ASSISTANT_GENERATION_TYPES.has(data.type || 'normal');
+    const captured = lastInterceptorSnapshot;
+    if (writing && captured?.chatId === chatId && captured?.epoch === startEpoch &&
+        !samePerspective(captured, ctx)) return discardStalePrompt(data, ctx, startEpoch);
 
     // 旧预设无法逐楼核对补充摘要。新预设先调用 historySummary 再合并。
     if (data.messages.some(m => m?.__taHistoryBackfilled && !m.__taHaroScoped)) {
@@ -2881,13 +3195,8 @@ async function filterOutgoingArchive(data) {
         }
         return;
     }
-    const activeNpc = resolveActiveNpc();
-    const resolvedNpc = activeNpc ? graph.resolveNpcId(activeNpc) : '';
-    const isSceneMode = s.speakerMode === 'scene' || (
-        s.speakerMode === 'follow' && !ctx?.groupId && graph.npcs.size > 0 && !graph.npcs.has(resolvedNpc)
-    );
+    const { activeNpc, resolvedNpc, isSceneMode } = writingPerspective(ctx, s);
     if (!isSceneMode && !activeNpc) return;
-    const startEpoch = generationEpoch;
 
     // K4 + F8: 过滤所有 [TRANS-AM CHAT EVENT ARCHIVE] 归档与独立待决提醒，支持兼容/标注/严格三档
     const report = await filterConvertedArchive(data, ctx, graph, {
@@ -2903,8 +3212,11 @@ async function filterOutgoingArchive(data) {
     // #1: 异步等待世界书后必须重新校验当前聊天、图谱、代际与发言角色，杜绝跨聊天事实泄露
     const liveCtx = getContext();
     const liveSettings = getSettings();
-    if (!liveSettings.enabled || liveCtx?.chatId !== chatId || activeGraphChatId !== chatId || startEpoch !== generationEpoch) return;
-    if (!isSceneMode && resolveActiveNpc() !== activeNpc) return;
+    if (!liveSettings.enabled || liveCtx?.chatId !== chatId || activeGraphChatId !== chatId || startEpoch !== generationEpoch ||
+        !samePerspective({ activeNpc: resolvedNpc, isSceneMode }, liveCtx)) {
+        if (writing) discardStalePrompt(data, ctx, startEpoch);
+        return;
+    }
 
     // K5 + H5 + 第二轮#8/#9/#10: 出站隐私收口——优先精确匹配楼层、压缩摘要不豁免、尊重 maskAbsentHistory
     if ((isSceneMode || resolvedNpc) && !['quiet', 'impersonate'].includes(data.type)) {
@@ -2923,7 +3235,18 @@ async function filterOutgoingArchive(data) {
         }
         for (let i = 0; i < data.messages.length; i++) {
             const msg = data.messages[i];
+            if (msg?.__taHistoryCompacted && (msg.role === 'assistant' || msg.role === 'user')) {
+                // TRANS-AM replaces the raw message after our interceptor,
+                // sometimes with an encoded copy. Never rely on tag matching.
+                const summary = typeof msg.content === 'string' ? msg.content
+                    .replace(recapOnly, '').replace(/<\/(?:ta|tw)_record\s*>\s*$/i, '').trim() : '';
+                const scoped = historySummary(chatId, msg.__taFloor, summary);
+                msg.content = scoped ? '<ta_record>【历史摘要】\n' + scoped + '\n</ta_record>' : sceneOmission;
+                if (typeof msg.__taRawContentBeforeTransform === 'string') msg.__taRawContentBeforeTransform = msg.content;
+                continue;
+            }
             if (!msg || msg.role !== 'assistant' || typeof msg.content !== 'string') continue;
+            msg.content = stripPrivatePanels(msg.content, !isSceneMode && i !== activeContinueAssistantIdx);
             if (i === lastUserIdx || i === activeContinueAssistantIdx) continue;
             const hasTaBlock = /<(?:ta|tw)_(?:record|npc_inner|inner|plan)\b/i.test(msg.content);
             if (!hasTaBlock && !(isSceneMode && (msg.__taHistoryCompacted || Number.isInteger(msg.__taFloor)))) continue;
@@ -2993,25 +3316,28 @@ async function filterOutgoingArchive(data) {
             }
             if (floor !== null) {
                 // 第二轮#9: 已被三红压缩的摘要（__taHistoryCompacted）即使落在哈罗估算窗口内也不豁免脱敏
-                const inWindow = !snap?.recentNarrativeFloors?.size && isolationMode === 'cache_friendly' &&
+                const inWindow = !recapOnly.test(msg.content) && !snap?.recentNarrativeFloors?.size && isolationMode === 'cache_friendly' &&
                     !msg.__taHistoryCompacted && !msg.__taHistoryBackfilled && Boolean(snapWindowFloors?.has(floor));
                 if (!inWindow) {
                     const vis = graph.getFloorVisibilityForNpc(floor, resolvedNpc);
                     // 第二轮#10: 不在场改写受 maskAbsentHistory 控制，受限事实与他方内心过滤不受影响
                     const effectiveAbsent = allowAbsentMask && vis.isAbsent;
-                    if (effectiveAbsent || vis.isRestricted || /<(?:ta|tw)_(?:npc_inner|inner)\b/i.test(msg.content)) {
+                    const originalRecord = extractRecordBody(msg.content);
+                    const unverified = Boolean(originalRecord && (!vis.isAbsent || allowAbsentMask) &&
+                        historySummary(chatId, floor, originalRecord) !== originalRecord);
+                    if (effectiveAbsent || vis.isRestricted || unverified || /<(?:ta|tw)_(?:npc_inner|inner)\b/i.test(msg.content)) {
                         msg.content = sanitizeTransAmBlocksForNpc(msg.content, {
                             npcId: vis.resolvedNpc,
                             npcNames: vis.npcNames,
                             visibleLines: vis.visibleLines,
                             isAbsent: effectiveAbsent,
-                            isRestricted: vis.isRestricted,
+                            isRestricted: vis.isRestricted || unverified,
                             isSoloOwnFloor: vis.isSoloOwnFloor,
                             floor
                         });
                     }
                 }
-            } else if (isolationMode === 'strict' && i !== activeContinueAssistantIdx) {
+            } else if ((isolationMode === 'strict' || recapOnly.test(msg.content)) && i !== activeContinueAssistantIdx) {
                 // 第三轮#4: 严格隔离模式下，无法核实来源楼层的未验证 <ta_record> / 内心块绝不可原样透传
                 const npcObj = graph.npcs.get(resolvedNpc);
                 const npcNames = npcObj ? [npcObj.id, npcObj.name, ...(npcObj.aliases || [])].filter(Boolean) : [resolvedNpc].filter(Boolean);
@@ -3026,12 +3352,14 @@ async function filterOutgoingArchive(data) {
                 });
             }
         }
-        if (isSceneMode) {
+        if ((isSceneMode || snap?.recentNarrativeFloors?.size) && data.messages.some(m => m?.content === sceneOmission)) {
             // Placeholders keep rows aligned during both transformations.
             // They have no evidentiary value and can exhaust a long chat's budget.
-            const history = data.messages.filter((m, i) => i === lastUserIdx || i === activeContinueAssistantIdx ||
+            data.messages = data.messages.filter((m, i) => i === lastUserIdx || i === activeContinueAssistantIdx ||
                 m?.content !== sceneOmission || !['assistant', 'user'].includes(m.role));
-            data.messages = scopeSceneBackfill(history, audience, rawChat);
+        }
+        if (data.messages.some(m => m?.__taHistoryBackfilled)) {
+            data.messages = scopeHistoryBackfill(data.messages, audience, rawChat, chatId);
         }
     }
 
@@ -3116,6 +3444,12 @@ async function filterOutgoingArchive(data) {
     }
 }
 
+function changedMemorySource(source, chat) {
+    return source.refs?.some(([i, stamp]) => chat[i] && stamp && !missingFoldedOriginal(chat[i]) && (
+        floorStamp(chat[i]) !== stamp || (!source.book && source.swipe != null && source.swipe !== (chat[i].swipe_id ?? 0))
+    ));
+}
+
 // Plan against the selected chat, independently of the writer's history window.
 // Both preview and extraction call this, including the final check before commit.
 function inspectBackfillSources(ctx, bookName, book, mode, snapshot, attemptedKeys = new Set()) {
@@ -3158,14 +3492,17 @@ function inspectBackfillSources(ctx, bookName, book, mode, snapshot, attemptedKe
     const syncFloors = mode === 'transam_gaps' ? new Set(books.flatMap(s => s.refs.map(([i]) => i))) : null;
     const obsolete = new Set(), stale = new Set();
     for (const [id, event] of snapshot.events) {
+        if (!onlyBook && event.npcRepair && !event.npcRepair.sourceDeleted &&
+            (!syncFloors || event.npcRepair.refs?.some(([i]) => syncFloors.has(i))) && changedMemorySource(event.npcRepair, chat)) {
+            obsolete.add(id);
+            for (const [floor] of event.npcRepair.refs) stale.add(floor);
+        }
         const old = event.backfill;
         if (!old || old.sourceDeleted || (onlyBook && (!old.book || old.book !== bookName))) continue;
         if (syncFloors && (old.book ? old.book !== bookName : !old.refs?.some(([i]) => syncFloors.has(i)))) continue;
         // A shorter edit can remove the final parts of an otherwise verified entry.
         const changedBook = old.book && old.book === bookName && liveArchives.has(archiveKey(id)) && bookStamps.get(id) !== old.stamp;
-        const changedRow = old.refs?.some(([i, stamp]) => chat[i] && stamp && !missingFoldedOriginal(chat[i]) && (
-            floorStamp(chat[i]) !== stamp || (!old.book && old.swipe != null && old.swipe !== (chat[i].swipe_id ?? 0))
-        ));
+        const changedRow = changedMemorySource(old, chat);
         if (!changedBook && !changedRow) continue;
         obsolete.add(id);
         for (const [floor] of old.refs || []) stale.add(floor);
@@ -3417,11 +3754,13 @@ async function startBackfill(mode = 'gap') {
                     if (!source) throw Error('来源已变化，请重新回填');
                     if (!source.book) item.event.backfill.swipe = source.swipe;
                     if (!item.facts.length) { empty++; continue; }
-                    // Preserve a prior partial result if the retry also fails verification.
+                    // A retired source with the same storage key must not be
+                    // resurrected by a new response. Live partials are additive.
+                    if (staged.events.get(id)?.backfill?.sourceDeleted) retireBackfillEvents(staged, new Set([id]));
                     const previous = staged.events.has(id) ? staged.serialize({ binaryEmbeddings: true }) : null;
-                    if (previous) retireBackfillEvents(staged, new Set([id]));
                     item.event.backfill.usable = true;
-                    const refused = await staged.ingestEvent(item);
+                    const merged = mergeBackfillItem(staged, item);
+                    const refused = await staged.ingestEvent(merged);
                     const refusedCount = Array.isArray(refused) ? refused.length : 0;
                     if (Array.isArray(item.aliasSuggestions) && typeof staged.recordAliasCandidate === 'function') {
                         for (const sug of item.aliasSuggestions) {
@@ -3431,7 +3770,7 @@ async function startBackfill(mode = 'gap') {
                     const receipt = staged.events.get(id)?.backfill;
                     if (!receipt) throw Error('无法核对本批记忆的来源');
                     receipt.refusedGrantCount = refusedCount;
-                    receipt.archiveComplete = item.skippedCount === 0 && refusedCount === 0 &&
+                    receipt.archiveComplete = item.skippedCount === 0 && refusedCount === 0 && item.epistemicGrants.length > 0 &&
                         buildFloorCoverageIndex(staged).usableEvents.has(id);
                     if (receipt.archiveComplete) {
                         confirmed++;
@@ -3523,6 +3862,9 @@ async function startNpcRepair(npcId, mode='smart') {
     if(!chatId||chatId!==activeGraphChatId||!Array.isArray(ctx.chat)||!graph.npcs.has(target)) throw Error('请先打开聊天并选择人物');
     if(!['smart','full'].includes(mode)) throw Error('无效补缺范围');
     if (detectTransAmPresence(ctx, globalThis).busy) throw Error('三红大总结正在运行，请稍后再执行单人物补缺');
+    const removal = reconcileFloors(ctx);
+    if (removal) await removal;
+    if (backfillJob || chatId !== currentChatId() || chatId !== activeGraphChatId) throw Error('聊天或当前记忆任务已切换');
     const controller=typeof AbortController==='function'?new AbortController():null;
     const job=backfillJob={chatId,stop:false,controller,npcId:target,kind:'npcRepair'};
     syncHaroBridgeState();
@@ -3537,11 +3879,37 @@ async function startNpcRepair(npcId, mode='smart') {
         const book=bookName?await live.loadWorldInfo(bookName):null;
         if(!active()) throw Error('补缺已停止或聊天已切换');
         if(bookName&&!book)throw Error('无法读取当前聊天总结书');
-        return planSources(getContext(),bookName,book,false,{tailReserve:0,storyFilter:filter,rawFirst:true});
+        const current = getContext();
+        const sources = planSources(current,bookName,book,false,{tailReserve:0,storyFilter:filter,rawFirst:true});
+        for (const source of sources) {
+            if (!source.book) source.swipe = current.chat[source.refs[0][0]]?.swipe_id ?? 0;
+        }
+        return sources;
     }
     try {
         progress('正在寻找「'+target+'」的历史记忆来源…');
         const all=await readSources();
+        // Offline edits may remove a character from the text entirely.
+        // Retire invalid evidence before choosing sources or sending alreadyKnown.
+        await enqueueGraphWrite(chatId, async () => {
+            if (!active()) return;
+            const chat = getContext().chat;
+            const obsolete = new Set();
+            for (const [id, event] of graph.events) {
+                const source = event.npcRepair || event.backfill;
+                if (source && !source.sourceDeleted && changedMemorySource(source, chat)) obsolete.add(id);
+            }
+            if (!obsolete.size) return;
+            const staged = new LongTermEpistemicGraph(embedder);
+            staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
+            retireBackfillEvents(staged, obsolete);
+            staged.rebuildDerivedIndexes();
+            const data = staged.serialize({ binaryEmbeddings: true });
+            data._floorStamps = chat.map(floorStamp);
+            if (!await persistSerializedData(chatId, data)) throw Error('补缺来源核对保存失败');
+            if (currentChatId() === chatId && activeGraphChatId === chatId) graph.deserialize(data);
+        });
+        if (!active()) return total;
         const sources=chooseNpcRepairSources(all,graph,target,mode);
         total.sources=sources.length;
         if(!sources.length) {
@@ -3565,7 +3933,7 @@ async function startNpcRepair(npcId, mode='smart') {
                 const latest=await readSources();
                 const latestByKey=new Map(latest.map(s=>[s.key,s]));
                 // #4: 补缺同样校验 stamp 与当前楼层 refs 一致
-                if(batch.some(s=>{const cur=latestByKey.get(s.key);return !cur||cur.stamp!==s.stamp||JSON.stringify(cur.refs)!==JSON.stringify(s.refs);}))throw Error('剧情来源已编辑、删楼或换页，请重新补缺');
+                if(batch.some(s=>{const cur=latestByKey.get(s.key);return !cur||cur.stamp!==s.stamp||cur.swipe!==s.swipe||JSON.stringify(cur.refs)!==JSON.stringify(s.refs);}))throw Error('剧情来源已编辑、删楼或换页，请重新补缺');
                 if(!active())return false;
                 const staged=new LongTermEpistemicGraph(embedder);
                 staged.deserialize(graph.serialize({binaryEmbeddings:true}));
@@ -3573,6 +3941,7 @@ async function startNpcRepair(npcId, mode='smart') {
                 if(!active())return false;
                 if(res.added||res.reused){
                     const data=staged.serialize({binaryEmbeddings:true});
+                    data._floorStamps = getContext().chat.map(floorStamp);
                     if(!await persistSerializedData(chatId,data))throw Error('补缺保存失败');
                     if(currentChatId()===chatId&&activeGraphChatId===chatId)graph.deserialize(data);
                 }
@@ -3683,6 +4052,16 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
     if (!chatId) return false;
     const ctx = getContext();
     const hasMetaContext = Boolean(ctx?.chatMetadata && ctx.chatId === chatId);
+    if (activeGraphChatId === chatId) {
+        // Backfill can be the first observer of a silent edit. Retain its verified
+        // snapshot on the next save (e.g. a manual grant or content correction).
+        const stamps = serialized._floorStamps;
+        if (ctx?.chatId === chatId && Array.isArray(stamps) && stamps.length === ctx.chat?.length &&
+            (stamps.length !== lastChatFloorStamps.length || stamps.some((s, i) => s !== lastChatFloorStamps[i]?.split('#', 1)[0])) &&
+            stamps.every((s, i) => s === floorStamp(ctx.chat[i]))) initFloorSwipeMap(ctx.chat);
+        serialized._pendingRealtime = [...interruptedTurns.values()].filter(item => item.chatId === chatId);
+        serialized._staleInline = [...staleInline].map(([floor, hashes]) => [floor, [...hashes]]);
+    }
 
     const write = activeWriteContext?.chatId === chatId ? activeWriteContext : null;
     let revision = write?.revision ?? activeGraphRevision ?? 0;
@@ -3809,6 +4188,122 @@ function scheduleLegacyProbeIfNeeded(chatId) {
 
 let syncInFlight = null;
 
+// Match a surviving prefix even when the host appended another turn immediately
+// after deleting a middle row. Do not infer a deletion from a plain tail edit.
+function restoredDeletionPlan(stamps, current) {
+    if (!stamps.length) return null;
+    const direct = computeDeletedFloorIndices(stamps, current);
+    if (direct.exact) return direct.deleted.length ? direct : null;
+    let n = 0;
+    for (const stamp of stamps) if (n < current.length && stamp === current[n]) n++;
+    if (n && n < stamps.length) {
+        const prefix = computeDeletedFloorIndices(stamps, current.slice(0, n));
+        if (prefix.exact && prefix.deleted[0] < n) return prefix;
+    }
+    return null;
+}
+
+async function reconcileStoredTurns(ctx, data, { branch = false } = {}) {
+    const chatId = ctx.chatId;
+    const rows = ctx.chat || [];
+    const current = rows.map(floorStamp);
+    const stamps = Array.isArray(data?._floorStamps) ? data._floorStamps.slice() : [];
+    if (branch) stamps.length = Math.min(stamps.length, rows.length);
+    staleInline = new Map();
+    for (const entry of Array.isArray(data?._staleInline) ? data._staleInline : []) {
+        if (!Array.isArray(entry)) continue;
+        const [floor, hashes] = entry;
+        if (Number.isInteger(floor) && floor >= 0 && (!branch || floor < rows.length) && Array.isArray(hashes)) {
+            staleInline.set(floor, new Set(hashes));
+        }
+    }
+    interruptedTurns = new Map();
+    for (const item of !branch && Array.isArray(data?._pendingRealtime) ? data._pendingRealtime : []) {
+        if (item?.chatId === chatId && Number.isInteger(item.floor) && item.floor >= 0) interruptedTurns.set(item.floor, item);
+    }
+    // A host may expose the chat ID and metadata before its row array has loaded.
+    // Never infer a destructive clear from that transient state.
+    if (!rows.length) {
+        initFloorSwipeMap(rows);
+        return true;
+    }
+    const plan = restoredDeletionPlan(stamps, current);
+    if (plan) {
+        await reconcileFloors(ctx, false, undefined, plan);
+        if (currentChatId() !== chatId) return false;
+        for (const floor of plan.deleted.slice().reverse()) stamps.splice(floor, 1);
+    } else initFloorSwipeMap(rows);
+
+    const changed = new Set();
+    const paired = new Set();
+    for (let i = 0; i < stamps.length; i++) {
+        if (stamps[i] !== current[i]) changed.add(i);
+    }
+    for (const ev of graph.events.values()) {
+        if (!ev.deltaStamp || ev.backfill || ev.npcRepair || !Number.isInteger(ev.messageId)) continue;
+        const floor = ev.messageId;
+        if (ev.floorStamp && (ev.floorStamp !== current[floor] || (ev.swipe != null && ev.swipe !== (rows[floor]?.swipe_id ?? 0)))) {
+            changed.add(floor);
+        } else if (ev.userStamp != null && (ev.userStamp !== current[floor - 1] ||
+            ev.userSwipe !== (rows[floor - 1]?.swipe_id ?? 0))) paired.add(floor);
+    }
+    for (const [floor, source] of interruptedTurns) {
+        if (source.stamp !== current[floor] || source.swipe !== (rows[floor]?.swipe_id ?? 0)) changed.add(floor);
+        else if (source.userStamp !== null && (source.userStamp !== current[floor - 1] ||
+            source.userSwipe !== (rows[floor - 1]?.swipe_id ?? 0))) paired.add(floor);
+    }
+    // Only replay the newly appended suffix of a recorded chat when it already
+    // contains inline markup. Loading an old chat is not a bulk API extraction.
+    if (stamps.length && getSettings().enabled) {
+        for (let i = stamps.length; i < rows.length; i++) {
+            if (canReadRealtimeReply(rows[i], true) && inlineSignature(rowData(rows[i]).text)) changed.add(i);
+        }
+    }
+    const requeue = new Map();
+    if (changed.size || paired.size) {
+        await enqueueGraphWrite(chatId, async () => {
+            for (const floor of changed) {
+                const row = rows[floor];
+                const prior = realtimeEventAt(graph, floor);
+                const wasPending = interruptedTurns.has(floor);
+                const source = silentSource(ctx, floor, true);
+                const text = source && rowData(row).text;
+                if (source && staleRevision(prior, row, source, text)) rejectInline(floor, row);
+                forgetPendingTurn(floor);
+                graph.invalidateChangedSources(floor, current[floor] || null);
+                graph.rollbackFloor(floor);
+                if (row?.is_user && !changed.has(floor + 1) && rows[floor + 1] &&
+                    (realtimeEventAt(graph, floor + 1)?.userStamp || interruptedTurns.get(floor + 1)?.userStamp)) paired.add(floor + 1);
+                if (!source || !getSettings().enabled || currentChatId() !== chatId) continue;
+                const report = {};
+                if (text) await parseAndApplyGraphMarkup(text, floor, graph, {
+                    stamp: source.stamp, rawChat: rows, cardTitle: activeCardTitleForFilter(ctx), report,
+                    canCommit: realtimeGuard(chatId, floor, source.stamp, source.swipe)
+                });
+                if ((prior || wasPending) && !report.hadDelta && stageSilentRecovery(source)) requeue.set(floor, source);
+            }
+            for (const floor of paired) if (!changed.has(floor)) {
+                const source = rollbackPairedReply(ctx, floor);
+                if (source) requeue.set(floor, source);
+            }
+            await restoreUncoveredGhostFloors(ctx);
+            await persistCurrentGraph(chatId);
+        });
+        if (currentChatId() !== chatId) return false;
+    }
+    for (const [floor, source] of interruptedTurns) {
+        if (pendingSilentTurn(ctx, floor)) continue;
+        const event = realtimeEventAt(graph, floor);
+        if (!silentFailureMatches(ctx, source) || (event?.coverageComplete && matchesTurn(event, source))) {
+            interruptedTurns.delete(floor);
+            continue;
+        }
+        if (stageSilentRecovery(source)) requeue.set(floor, source);
+    }
+    for (const source of requeue.values()) enqueueSilentTurnExtraction(chatId, source.floor, source.stamp, source);
+    return true;
+}
+
 async function syncCurrentChatGraphImpl(chatId) {
     const context = getContext();
     if (!context || context.chatId !== chatId) return false;
@@ -3858,7 +4353,7 @@ async function syncCurrentChatGraphImpl(chatId) {
         activeGraphUpdatedAt = Date.now();
         await persistCurrentGraph(chatId, { syncBackend: true, preserveMeta: true });
         activeGraphChatId = chatId;
-        initFloorSwipeMap(liveContext.chat);
+        if (!await reconcileStoredTurns(liveContext, resolvedBranch.data || metaRes?.graph, { branch: true })) return false;
         updateStatus();
         scheduleLegacyProbeIfNeeded(chatId);
         return true;
@@ -3907,16 +4402,7 @@ async function syncCurrentChatGraphImpl(chatId) {
         }
     }
     activeGraphChatId = chatId;
-    const stamps = resolved.data?._floorStamps;
-    const rows = liveContext.chat;
-    const restored = Array.isArray(stamps) && rows?.length && rows.length < stamps.length
-        ? computeDeletedFloorIndices(stamps, rows.map(floorStamp)) : null;
-    if (restored?.exact) {
-        // On reload there are no object references left. Reuse the same
-        // deletion path only when the surviving fingerprints align uniquely.
-        await reconcileFloors(liveContext, false, undefined, restored);
-        if (currentChatId() !== chatId) return false;
-    } else initFloorSwipeMap(rows);
+    if (!await reconcileStoredTurns(liveContext, resolved.data)) return false;
     updateStatus();
     scheduleLegacyProbeIfNeeded(chatId);
     return true;
@@ -4940,8 +5426,11 @@ const wandActions = {
         const chatId = currentChatId();
         if (!factId || !chatId || chatId !== activeGraphChatId || backfillJob) return false;
         return enqueueGraphWrite(chatId, async () => {
+            const fact = graph.resolveFactRef(factId);
+            const original = fact?.content;
             const ok = graph.updateFact(factId, patch);
             if (ok) {
+                if (fact) fact.authorOriginalContent ??= original;
                 await persistCurrentGraph(chatId);
                 recordMemoryOp(chatId, {
                     opType: 'fact_edit',
@@ -4957,8 +5446,11 @@ const wandActions = {
         const chatId = currentChatId();
         if (!factId || !chatId || chatId !== activeGraphChatId || backfillJob) return { ok: false, changed: false };
         return enqueueGraphWrite(chatId, async () => {
+            const fact = graph.resolveFactRef(factId);
+            const original = fact?.content;
             const res = graph.editFactAndNpcEdge(factId, npcId, patch);
             if (res?.changed) {
+                if (fact) fact.authorOriginalContent ??= original;
                 await persistCurrentGraph(chatId);
                 recordMemoryOp(chatId, {
                     opType: 'fact_edit',
@@ -4994,6 +5486,8 @@ const wandActions = {
         return enqueueGraphWrite(chatId, async () => {
             const ok = graph.grantManualKnowledge(npcId, factId, opts);
             if (ok) {
+                const fact = graph.resolveFactRef(factId);
+                if (fact?.authorRevoked) fact.authorRevoked = fact.authorRevoked.filter(id => id !== graph.resolveNpcId(npcId));
                 await persistCurrentGraph(chatId);
                 recordMemoryOp(chatId, {
                     opType: 'tell',
@@ -5009,8 +5503,20 @@ const wandActions = {
         const chatId = currentChatId();
         if (!chatId || chatId !== activeGraphChatId || backfillJob) return false;
         return enqueueGraphWrite(chatId, async () => {
+            const keep = graph.resolveFactRef(keepFactId);
+            const drop = graph.resolveFactRef(dropFactId);
             const ok = graph.resolveAuditDuplicate(keepFactId, dropFactId);
             if (ok) {
+                const origin = graph.events.get(drop.eventId);
+                const owner = graph.events.get(keep.eventId);
+                if (origin?.backfill && owner?.backfill && origin !== owner &&
+                    JSON.stringify(origin.backfill.refs) === JSON.stringify(owner.backfill.refs)) {
+                    graph.events.set(origin.id, shareBackfillFact(origin, keep.id));
+                }
+                if (keep.authorRevoked?.length || drop.authorRevoked?.length) {
+                    keep.authorRevoked = [...new Set([...(keep.authorRevoked || []), ...(drop.authorRevoked || [])])];
+                    for (const id of keep.authorRevoked) graph.revokeKnowledge(id, keep.id);
+                }
                 await persistCurrentGraph(chatId);
                 recordMemoryOp(chatId, { opType: 'fact_delete', title: '体检去重合并', summary: `已合并重复记忆 ${dropFactId} → ${keepFactId}` });
                 updateStatus();
@@ -5174,6 +5680,9 @@ const wandActions = {
             const targetFact = graph.resolveFactRef(factId);
             const ok = graph.revokeKnowledge(npcId, factId);
             if (ok) {
+                // A repair may add other evidence, but must not undo an explicit
+                // revocation of this fact. A manual grant above lifts the veto.
+                if (targetFact) targetFact.authorRevoked = [...new Set([...(targetFact.authorRevoked || []), graph.resolveNpcId(npcId)])];
                 await persistCurrentGraph(chatId);
                 recordMemoryOp(chatId, {
                     opType: 'fact_revoke',
@@ -6205,6 +6714,8 @@ jQuery(async () => {
                     recallJudgeJob = null;
                 }
                 abortSilentJobsForChat();
+                interruptedTurns.clear();
+                staleInline.clear();
                 appliedRecallFeedbackState.clear();
                 deferredAutoJudgeLogs.clear();
                 settledRecallLogIds.clear();
@@ -6287,7 +6798,7 @@ jQuery(async () => {
                 if (!source) return;
                 const canCommit = realtimeGuard(chatId, messageIndex, msgStamp, msg.swipe_id ?? 0);
                 const pending = pendingSilentTurn(ctx, messageIndex);
-                if (!pending) abortSilentJobsForChat(chatId, messageIndex);
+                if (!pending) forgetPendingTurn(messageIndex);
                 failedSilentJobs.delete(`${chatId}:${messageIndex}`);
                 await enqueueGraphWrite(chatId, async () => {
                     if (!canCommit()) return;
@@ -6296,11 +6807,14 @@ jQuery(async () => {
                     // Some hosts replace the tail via MESSAGE_RECEIVED alone. Do not let a
                     // missing delta on that branch leave the discarded reply in memory.
                     let changed = false;
-                    if (pending || (prior?.silent && matchesTurn(prior, source))) {
+                    if (pending || ((prior?.silent || prior?.independentReply) && matchesTurn(prior, source))) {
                         markupReport.hadDelta = true;
                     } else {
-                        if (prior && ((prior.swipe !== undefined && prior.swipe !== source.swipe) ||
-                            (prior.floorStamp && prior.floorStamp !== source.stamp && !/<ta_graph_delta\b/i.test(messageText)))) {
+                        const stale = staleRevision(prior, msg, source, messageText);
+                        if (stale) rejectInline(messageIndex, msg);
+                        if (prior?.floorStamp && prior.floorStamp !== source.stamp) graph.invalidateChangedSources(messageIndex, source.stamp);
+                        if (prior && (stale || (prior.swipe !== undefined && prior.swipe !== source.swipe) ||
+                            (prior.floorStamp && prior.floorStamp !== source.stamp && !readTurnDeltas(messageText).parts.length))) {
                             graph.rollbackFloor(messageIndex);
                             changed = true;
                         }
@@ -6318,7 +6832,8 @@ jQuery(async () => {
                     const bMode = ['hybrid', 'background', 'inline'].includes(liveSettings.realtimeBuildMode) ? liveSettings.realtimeBuildMode : 'hybrid';
                     // 修复 #7：若回复已含合法内联 <ta_graph_delta>（如三红输出），background 模式下也不再重复触发后台静默抽取
                     if (!msg.is_system && liveSettings.enabled && hasSubApi && !markupReport.hadDelta && (bMode === 'background' || bMode === 'hybrid')) {
-                        needSilentFallback = true;
+                        needSilentFallback = stageSilentRecovery(source);
+                        changed ||= needSilentFallback;
                     }
                     // Codex #8/#9/#10/#11 修复：仅在哈罗开启、匹配生成回合预期楼层、使用正文提取规则（排除 <ta_choices>/侧栏），且发言人明确时记录 recallLog
                     if (liveSettings.enabled &&
@@ -6400,10 +6915,11 @@ jQuery(async () => {
                 const ctx = getContext();
                 const msg = ctx?.chat?.[messageIndex];
                 if (!msg || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
+                if (msg.is_user) return handlePlayerRevision(ctx, messageIndex);
                 const prevSwipeId = floorSwipeMap.get(messageIndex) ?? 0;
                 const nextSwipeId = msg?.swipe_id ?? 0;
                 if (prevSwipeId === nextSwipeId && pendingSilentTurn(ctx, messageIndex)) return;
-                abortSilentJobsForChat(chatId, messageIndex);
+                forgetPendingTurn(messageIndex);
                 initFloorSwipeMap(ctx.chat);
                 let needSilentSwipeRebuild = false;
                 const swipeMsgStamp = floorStamp(msg);
@@ -6418,8 +6934,11 @@ jQuery(async () => {
                     }
                     // Capture coverage before invalidating the old source. A swipe ID can be
                     // reused, and a cancelled or deferred extraction leaves an empty snapshot.
+                    const stale = prevSwipeId === nextSwipeId &&
+                        staleRevision(realtimeEventAt(graph, messageIndex), msg, source, rowData(msg).text);
+                    if (stale) rejectInline(messageIndex, msg);
                     const restored = graph.switchSwipeBranch(messageIndex, prevSwipeId, nextSwipeId, snap =>
-                        source && silentFailureMatches(ctx, source, true) && snap.facts.length > 0 &&
+                        !stale && source && silentFailureMatches(ctx, source, true) && snap.facts.length > 0 &&
                         snap.events.every(([, ev]) => matchesTurn(ev, source)) && snap.events.length > 0 &&
                         (snap.coveredPairs || []).every(([floor, stamp]) =>
                             ctx.chat[floor]?.is_user && floorStamp(ctx.chat[floor]) === stamp));
@@ -6434,7 +6953,7 @@ jQuery(async () => {
                         const hasSubApi = (liveSettings.summaryApi?.mode || 'tavern') !== 'tavern';
                         const bMode = ['hybrid', 'background', 'inline'].includes(liveSettings.realtimeBuildMode) ? liveSettings.realtimeBuildMode : 'hybrid';
                         if (!msg.is_user && !msg.is_system && liveSettings.enabled && hasSubApi && !swipeReport.hadDelta && (bMode === 'background' || bMode === 'hybrid')) {
-                            needSilentSwipeRebuild = true;
+                            needSilentSwipeRebuild = stageSilentRecovery(source);
                         }
                     }
                     recordMemoryOp(chatId, {
@@ -6468,11 +6987,12 @@ jQuery(async () => {
                 const ctx = getContext();
                 const msg = ctx?.chat?.[messageIndex];
                 if (!msg || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
+                if (msg.is_user) return handlePlayerRevision(ctx, messageIndex);
                 const source = silentSource(ctx, messageIndex, true);
                 // Folding/restoring the same selected original is not a content edit.
                 if (pendingSilentTurn(ctx, messageIndex) ||
                     (source && matchesTurn(realtimeEventAt(graph, messageIndex), source))) return;
-                abortSilentJobsForChat(chatId, messageIndex);
+                forgetPendingTurn(messageIndex);
                 initFloorSwipeMap(ctx.chat);
                 let needSilentEditRebuild = false;
                 const editMsgStamp = floorStamp(msg);
@@ -6484,10 +7004,11 @@ jQuery(async () => {
                             for (const pIdx of ev.coveredPairFloors) affectedFloors.add(pIdx);
                         }
                     }
+                    const rawText = rowData(msg).text;
+                    if (staleRevision(realtimeEventAt(graph, messageIndex), msg, source, rawText)) rejectInline(messageIndex, msg);
                     graph.invalidateChangedSources(messageIndex, editMsgStamp);
                     graph.rollbackFloor(messageIndex);
                     const editReport = {};
-                    const rawText = rowData(msg).text;
                     if (rawText && getSettings().enabled && canReadRealtimeReply(msg, true)) {
                         await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { canCommit, stamp: editMsgStamp, rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx), report: editReport });
                     }
@@ -6495,7 +7016,7 @@ jQuery(async () => {
                     const hasSubApi = (liveSettings.summaryApi?.mode || 'tavern') !== 'tavern';
                     const bMode = ['hybrid', 'background', 'inline'].includes(liveSettings.realtimeBuildMode) ? liveSettings.realtimeBuildMode : 'hybrid';
                     if (!msg.is_user && !msg.is_system && liveSettings.enabled && hasSubApi && !editReport.hadDelta && (bMode === 'background' || bMode === 'hybrid')) {
-                        needSilentEditRebuild = true;
+                        needSilentEditRebuild = stageSilentRecovery(source);
                     }
                     recordMemoryOp(chatId, {
                         opType: 'edit_floor',

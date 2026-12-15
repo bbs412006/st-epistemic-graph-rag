@@ -126,6 +126,20 @@ function groundedItem(item, rows, graph) {
     const texts = cited.map(row => fold(row.text));
     const numbers = new Set(texts.flatMap(text => text.match(/\d+/g) || []));
     if ((line.match(/\d+/g) || []).some(n => !numbers.has(n))) return false;
+    // Also protect clients with an older RUBY parser. Never consult private
+    // facts for outcome checks or reveal them in rejection messages.
+    const earliest = Math.min(...cited.map(row => row.floor));
+    for (const row of rows) {
+        if (row.floor < earliest || row.kind === 'promise' ||
+            (!cited.includes(row) && !row.terms?.some(term => line.includes(fold(term))))) continue;
+        if (/撕碎|撕成碎|粉碎|砸碎|摔碎|烧毁|焚毁|销毁|化为灰烬|彻底毁坏|用尽|耗尽|用完|消耗殆尽/.test(row.text)) {
+            if (/完好|无损|无缺|如初|毫发无伤|原封|依然完整|仍然完整|尚且完整|还很完整/.test(line)) return false;
+            if (/举起|拿起|握着|握住|攥紧|摩挲|递给|出示|检票|启用|继续使用|再次使用|重新使用|照常使用/.test(line) &&
+                !/碎|残|灰烬|纸屑|废墟|焦痕|修复|替换/.test(line)) return false;
+        }
+        if (/身亡|去世|已故|咽气|断了气|死亡|丧生/.test(row.text) &&
+            /还活着|依然健在|安然无恙|死而复生|复活|重新站起|当场开口/.test(line)) return false;
+    }
     // Keep the private vocabulary local. Even a plausible comment with a
     // valid public anchor must not smuggle in a different fact's identifier.
     for (const fact of graph.facts.values()) {

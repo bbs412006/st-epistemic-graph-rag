@@ -63,6 +63,30 @@ assert.ok([5, 6].every(i => read({ toIndex: 6 }).blockedIndices.includes(i)));
 env.busy = true;
 assert.equal(read(), null);
 env.busy = false;
+env.access = 'public';
+// One shared event plus an inner thought. Only the verified fact goes to
+// the writer, and the raw message and loose reminders stay quarantined.
+chat.push({ name: '旁白', mes: '两人都看到了纸屑。<ta_inner>未说出口</ta_inner>' });
+const mixed = chat.length - 1;
+await graph.ingestEvent({
+    event: {id: 'mixed', messageId: mixed, participants: ['甲','乙'], floorStamp: floorStamp(chat[mixed])},
+    facts: [{id: 'shown', content: '两人都看到了纸屑。'}, {id: 'hidden', isSecret: true, content: '未说出口'}],
+    epistemicGrants: [
+        {npcId:'甲',factId:'shown',sourceType:'ACTOR'},
+        {npcId:'乙',factId:'shown',sourceType:'WITNESS'},
+        {npcId:'甲',factId:'hidden',sourceType:'ACTOR'},
+    ],
+});
+graph.addCommitment({createdAtMsg:mixed, knowers:['甲','乙'], content:'无独立来源的提醒'});
+const write = () => read({ fromIndex: mixed, toIndex: mixed, writing: true });
+assert.deepEqual(write().blockedIndices, [mixed]);
+assert.deepEqual(write().writer.rows.map(r => r.text), ['两人都看到了纸屑。']);
+assert.doesNotMatch(JSON.stringify(write()), /未说出口|无独立来源/);
+graph.knowledgeEdges.get('乙').get('shown').sourceType = 'HEARSAY';
+assert.deepEqual(write().writer.rows, []);
+graph.knowledgeEdges.get('乙').get('shown').sourceType = 'WITNESS';
+chat[mixed].mes = '更换了正文';
+assert.deepEqual(write().writer.rows, []);
 env.access = 'off';
 assert.equal(read(), null);
 console.log('[PASS] Haro analysis snapshots · role, cutoff, permissions, stamps, edit, archive, budget');

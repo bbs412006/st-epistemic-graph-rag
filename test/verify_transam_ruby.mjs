@@ -88,6 +88,7 @@ const request = (type = 'normal', content = '<ta_rule_haro_memory>', options = {
 };
 function nextReply() {
     start();
+    request();
     const id = ctx.chat.push({ mes: '收到回信' }) - 1;
     for (let i = 0; i < 2; i++) events.emit('MESSAGE_RECEIVED', id, 'normal');
     events.emit('GENERATION_ENDED');
@@ -111,13 +112,13 @@ for (const type of ['quiet', 'impersonate']) {
     start(type);
     assert.equal(request(type).messages.length, 2);
 }
-for (const type of ['normal', 'swipe', 'continue', 'regenerate']) {
+for (const type of ['normal', 'continue']) {
     start(type);
     const d = request(type);
     events.emit('CHAT_COMPLETION_SETTINGS_READY', d);
     assert.equal(d.messages.length, 4);
     const text = d.messages[2].content.split('\n').slice(1,-1).join('\n');
-    assert.match(get('preview').textContent, /依据 #4/);
+    assert.match(get('preview').textContent, /依据 #3/);
     assert.match(get('trace').textContent, /上|历史|三红摘要/);
     assert.match(d.messages[1].content, /代写范围只按三红授权/);
     assert.ok(text.includes('旧约定') && !text.includes('乙'));
@@ -129,6 +130,16 @@ for (const type of ['normal', 'swipe', 'continue', 'regenerate']) {
     assert.equal(d.messages.at(-1).content, '玩家行动');
     events.emit('GENERATION_ENDED');
 }
+for (const type of ['swipe', 'regenerate']) {
+    get('run').onclick();
+    await Promise.resolve();
+    assert.match(get('preview').textContent, /旧约定/);
+    start(type);
+    assert.equal(request(type).messages.length, 2, 'the dismissed branch cannot guide its own replacement');
+    events.emit('GENERATION_ENDED');
+}
+get('run').onclick();
+await Promise.resolve();
 assert.equal(request().messages.length, 2);
 change('budget','1200');
 policy = { guard: true, auto: true, pace: 'low' };
@@ -145,6 +156,7 @@ start();
 change('budget','1200');
 assert.match(request().messages[2].content, /看站台/);
 change('every', '3');
+const beforeThree = called;
 nextReply();
 nextReply();
 assert.equal(ticks.size, 0);
@@ -152,7 +164,7 @@ nextReply();
 assert.equal(ticks.size, 1);
 for (const tick of ticks) { ticks.delete(tick); tick(); }
 await Promise.resolve();
-assert.equal(called, 2);
+assert.equal(called, beforeThree+1);
 assert.match(get('preview').textContent, /更新后的约定/);
 change('every', '1');
 // Reused numeric floor and swipe ID, but a different reply object. Each
@@ -190,8 +202,18 @@ const drawAndWrite = (type = 'normal') => {
     events.emit('MESSAGE_RECEIVED', id, 'normal');
     events.emit('MESSAGE_RECEIVED', id, 'normal');
 };
+change('branches', false);
 drawAndWrite('regenerate');
-assert.equal(ticks.size, 0, 'the nested normal request is still a regeneration');
+assert.equal(ticks.size, 0, 'a nested normal request obeys disabled branch refresh');
+assert.match(get('notice').textContent, /待手动分析/);
+change('branches', true);
+drawAndWrite('regenerate');
+assert.equal(ticks.size, 1, 'a nested draw schedules the selected replacement');
+drawAndWrite('swipe');
+assert.equal(ticks.size, 1, 'rapid branch changes debounce into a single request');
+for (const tick of [...ticks]) { ticks.delete(tick); tick(); }
+await Promise.resolve();
+assert.equal(called, beforeReuse+2);
 change('every', '3');
 drawAndWrite();
 drawAndWrite();
@@ -200,7 +222,7 @@ drawAndWrite();
 assert.equal(ticks.size, 1, 'three streamed replies with draws trigger exactly one analysis');
 for (const tick of ticks) { ticks.delete(tick); tick(); }
 await Promise.resolve();
-assert.equal(called, beforeReuse+2);
+assert.equal(called, beforeReuse+3);
 change('every', '1');
 start();
 request();

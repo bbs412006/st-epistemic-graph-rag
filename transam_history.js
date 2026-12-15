@@ -1,6 +1,9 @@
+import { upgradeRubyWriting } from './transam_ruby.js';
 import { patchNarrativePrompts } from './transam_prompts.js';
 import { patchHistoryUi } from './transam_history_ui.js';
 import { patchHistoryMatching } from './transam_history_match.js';
+import { patchDrawFeedback, patchFoldedHistory, patchHistoryConsole } from './transam_history_repair.js';
+import { patchContinuation, patchContinueEvents } from './transam_continuation.js';
 
 // Shared by the offline preset updater and the Node preset builder. Only edit
 // known anchors. No evaluation of imported scripts, uploads or preset activation.
@@ -97,19 +100,30 @@ export function patchHistoryHandoff(preset, sha256) {
         s.content.includes('function computeHistoryCutoff(') && s.content.includes('P9-window-floors'));
     if (histories?.length !== 1) throw new Error('未找到唯一的三红 Haro 历史脚本。请选用已联动的 Haro 版。');
     const history = histories[0];
-    const updated = patchHistoryMatching(patchHistoryScript(history.content));
-    let consoleScript;
-    let withUi;
+    let updated = patchHistoryMatching(patchHistoryScript(history.content));
+    let historyUiChanged = false, summaryChanged = false, repairChanged = false;
     if (ext.transam_console.presetVersion === '1.5.0.9') {
         const consoles = entries.filter(s => typeof s?.content === 'string' && s.content.includes('function readTaBridgeSnapshot() {'));
         if (consoles.length !== 1) throw Error('未找到唯一的三红 Haro 联动控制台。');
-        consoleScript = consoles[0];
-        withUi = patchHistoryUi(consoleScript.content);
+        const consoleScript = consoles[0];
+        const withUi = patchHistoryUi(consoleScript.content);
+        const withSummary = patchSummaryText(withUi);
+        historyUiChanged = consoleScript.content !== withUi;
+        summaryChanged = withUi !== withSummary;
+        updated = patchFoldedHistory(updated);
+        const draw = entries.find(s => s?.content?.includes('/* haro private draw */'));
+        const nextDraw = draw && patchDrawFeedback(draw.content);
+        const nextConsole = patchContinueEvents(patchHistoryConsole(upgradeRubyWriting(withSummary), nextDraw));
+        const kernels = entries.filter(s => s?.content?.includes('function taConvergeDuplicateStoryAndAuditDrafts('));
+        if (kernels.length > 1) throw Error('三红通信内核不唯一，无法更新。');
+        const kernel = kernels[0];
+        const nextKernel = kernel && patchContinuation(kernel.content);
+        repairChanged = nextConsole !== withSummary || nextDraw !== draw?.content || nextKernel !== kernel?.content;
+        if (draw) draw.content = nextDraw;
+        if (kernel) kernel.content = nextKernel;
+        consoleScript.content = nextConsole;
     }
-    const nextConsole = consoleScript ? patchSummaryText(withUi) : undefined;
-    const historyChanged = history.content !== updated;
-    const historyUiChanged = consoleScript?.content !== withUi;
-    const summaryChanged = withUi !== nextConsole;
+    const historyChanged = history.content !== updated || repairChanged;
     const rule = annotationRule(preset);
     let regex = 'preserved';
     if (rule?.findRegex === HISTORY_NOTE_REGEX) regex = 'current';
@@ -118,8 +132,7 @@ export function patchHistoryHandoff(preset, sha256) {
         regex = 'updated';
     }
     history.content = updated;
-    if (historyUiChanged || summaryChanged) consoleScript.content = nextConsole;
-    return { historyChanged, historyUiChanged, summaryChanged, regex, promptsChanged: patchNarrativePrompts(preset) };
+    return { historyChanged, historyUiChanged, summaryChanged, repairChanged, regex, promptsChanged: patchNarrativePrompts(preset) };
 }
 
 export async function upgradeHistoryFile(text) {

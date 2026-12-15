@@ -3,6 +3,28 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { upgradeHistoryFile } from '../transam_history.js';
 import { patchHistoryMatching } from '../transam_history_match.js';
+import { floorStamp, missingFoldedOriginal, rowData } from '../backfill.js';
+
+// Editing the display summary must not invalidate an archive or make the
+// original disappear between the native edit event and the preset's sync.
+{
+    const original = '<ta_zh>白船鸣笛。</ta_zh><ta_record>白船鸣笛。</ta_record>';
+    const compact = '<ta_record>【历史摘要】\n船鸣笛。\n</ta_record>';
+    const raw = { mes: original, name: '顾澄', swipe_id: 1 };
+    const edited = { ...raw, mes: compact.replace('船鸣笛。', '码头有船。'),
+        swipe_info: [{}, { extra: { transam_history_window: { compact, original, swipe: 1 } } }] };
+    assert.equal(rowData(edited).text, original);
+    assert.equal(floorStamp(edited), floorStamp(raw));
+    assert.equal(missingFoldedOriginal(edited), false);
+    for (const other of [{...edited, mes: compact + '改写正文。'}, {...edited, mes: '正文全改。'},
+        {...edited, mes: compact.replace('船鸣笛。', '<ta_zh>另一支。</ta_zh>')}]) {
+        assert.equal(rowData(other).text, other.mes);
+    }
+    assert.equal(missingFoldedOriginal({mes: compact}), true);
+    const stale = { ...edited, swipe_id: 0, extra: edited.swipe_info[1].extra };
+    assert.equal(missingFoldedOriginal(stale), true);
+    assert.equal(rowData(stale).text, stale.mes);
+}
 
 // A clean checkout need not include the upstream preset. Run the actual injected
 // matcher against the minimum P19 hooks, then against the local preset if present.

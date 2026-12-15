@@ -30,6 +30,9 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
     const verified = new Set();
     const trustedEvents = new Map();
     const blocked = new Set();
+    // Raw chat can mix a shared action and a private thought. A bad source
+    // stamp invalidates the whole record, a private fact only itself.
+    const unverified = new Set();
     const block = i => { if (i >= fromIndex && i <= toIndex) blocked.add(i); };
     for (const event of graph.events.values()) {
         const refs = event.backfill?.refs ?? [[event.messageId, event.floorStamp]];
@@ -38,6 +41,7 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
             (event.coveredPairFloors || []).every(i => valid(i, graph.coveredFloors.get(i)));
         if (!ok) {
             block(event.messageId);
+            unverified.add(event.messageId);
             continue;
         }
         const floors = new Set(refs.map(pair => pair[0]));
@@ -78,13 +82,15 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
         const i = fact.messageId;
         if (!Number.isInteger(i) || i > toIndex) continue;
         const ev = graph.events.get(fact.eventId);
-        if (!trustedEvents.get(fact.eventId)?.has(i) || (perspective === 'public' && !knownByAll(fact))) {
+        const trusted = trustedEvents.get(fact.eventId)?.has(i);
+        if (!trusted || (perspective === 'public' && !knownByAll(fact))) {
+            if (!trusted) unverified.add(i);
             block(i);
             for (const j of ev?.coveredPairFloors || []) block(j);
             for (const pair of ev?.backfill?.refs || []) block(pair?.[0]);
             continue;
         }
-        if (writing && !fact.supersededBy && clean(fact.content)) {
+        if (writing && i >= fromIndex && !fact.supersededBy && clean(fact.content)) {
             const kind = fact.narrative?.status === 'open' ? 'thread' : 'fact';
             const text = clean(fact.content);
             // Only expose literal terms in this already-authorized sentence.
@@ -137,8 +143,12 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
         const publicRows = [];
         let used = 0;
         const seen = new Set();
-        for (const row of evidence.sort((a, b) => b.floor - a.floor || b.kind.localeCompare(a.kind))) {
-            if (blocked.has(row.floor) || resolved.has(row.text) || seen.has(row.text)) continue;
+        // Prefer an observed action over a reminder when both share a floor.
+        for (const row of evidence.sort((a, b) => b.floor - a.floor || Number(a.kind === 'promise') - Number(b.kind === 'promise'))) {
+            // A commitment has free-form text outside the verified fact. Keep
+            // these off mixed floors as well as raw chat and unknown sources.
+            if (unverified.has(row.floor) || (row.kind === 'promise' && blocked.has(row.floor)) ||
+                resolved.has(row.text) || seen.has(row.text)) continue;
             const cost = row.text.length + 32;
             if (used + cost > limit) continue;
             used += cost;

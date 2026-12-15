@@ -1,6 +1,7 @@
 // TRANS-AM uses this fingerprint to bind an archive entry to the selected chat swipe.
 import { GHOST_HIDE_META_KEY } from './ghost_hide.js';
 import { normalizeStoryTime } from './long_term_graph_rag.js';
+import { foldedSummary, matchesFold } from './transam_history_repair.js';
 import { HARO_MEMORY_MARKER, isTransAmFloorHidden } from './transam_bridge.js';
 export * from './transam_bridge.js';
 const META = 'ta_big_summary_v1';
@@ -18,12 +19,13 @@ export function hasManualHideMark(msg) {
 }
 export function missingFoldedOriginal(msg) {
     const backup = selectedExtra(msg).transam_history_window;
-    return Boolean(backup && msg.mes === backup.compact && !backup.original?.trim?.());
+    const match = matchesFold(msg.mes, backup, msg.swipe_id ?? 0);
+    return match ? !backup.original?.trim?.() : foldedSummary(msg.mes) !== null;
 }
 export function rowData(m) {
     const extra = selectedExtra(m);
     const backup = extra.transam_history_window;
-    const text = m.mes === backup?.compact && typeof backup?.original === 'string' ? backup.original : m.mes ?? '';
+    const text = matchesFold(m.mes, backup, m.swipe_id ?? 0) && typeof backup.original === 'string' ? backup.original : m.mes ?? '';
     const role = m.extra?.type === 'narrator' ? (m.is_user ? 'unknown' : 'system') : (m.is_user ? 'user' : 'assistant');
     return { role, text, mark: extra[META] };
 }
@@ -1410,7 +1412,8 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             }
             if (['HEARSAY', 'RUMOR_FALSE'].includes(g.sourceType) && (
                 !g.sourceNpc || !quoteMatches(g.quote, g.sourceNpc) ||
-                !g.distortedContent?.trim() || !quoteMatches(g.quote, g.distortedContent)
+                !g.distortedContent?.trim() || !quoteMatches(g.quote, g.distortedContent) ||
+                explicitlyUnheard(g.quote, [g.npcId], g.distortedContent)
             )) {
                 skippedGrants++;
                 warnings.push(`source ${i}: skipped ${g.sourceType} grant for ${g.npcId} (missing teller or distortedContent)`);
@@ -1478,6 +1481,105 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
     return decoded;
 }
 
+// Reject a literal denial of hearing the reported words, not a negative
+// statement inside the words heard. The quoted recipient must be the subject.
+export function explicitlyUnheard(quote, names, words) {
+    const end = quote.lastIndexOf(words);
+    if (end <= 0) return false;
+    const clause = quote.slice(0, end).split(/[。！？；\n]/).pop();
+    return names.some(name => {
+        if (!name) return false;
+        const at = clause.lastIndexOf(name);
+        if (at < 0) return false;
+        const predicate = clause.slice(at + name.length).trim();
+        return /^(?:却|也|并|竟|根本|完全|始终|根本就)*(?:没(?:有)?|未(?:曾|能)?|不曾|无法|不能)(?:能|够)?听(?:到|见|清|说|闻)/.test(predicate)
+            && !/[，,、](?:.{0,12})(?:听见|听到|听清|听说|告诉|转告)/.test(predicate);
+    });
+}
+
+export function shareBackfillFact(event, factId) {
+    const source = event.backfill || event.npcRepair;
+    if (!source) return event;
+    const sharedFactIds = [...new Set([...(source.sharedFactIds || []), factId])];
+    return { ...event, [event.backfill ? 'backfill' : 'npcRepair']: { ...source, sharedFactIds } };
+}
+
+function sameBackfillOrigin(a, b, floor) {
+    if (!a.refs?.length || !b.refs?.length) return false;
+    if (a.swipe != null && b.swipe != null && a.swipe !== b.swipe) return false;
+    if (JSON.stringify(a.refs) === JSON.stringify(b.refs)) return true;
+    // A summary spans many rows, but a direct extraction can corroborate
+    // only the exact stamped row where this fact was recorded.
+    const summary = s => Boolean(s.book || s.sourceKind === 'summary');
+    if (summary(a) === summary(b)) return false;
+    const [raw, archive] = summary(a) ? [b, a] : [a, b];
+    return raw.refs.length === 1 && raw.refs[0][0] === floor && raw.refs[0][1] &&
+        archive.refs.some(([i, stamp]) => i === floor && stamp === raw.refs[0][1]);
+}
+
+// Retry IDs reflect response order, not fact identity. Reuse only an exact
+// fact on the same source/branch, and never replace previous facts or edges
+// simply because the extractor omitted them on a later pass.
+export function mergeBackfillItem(graph, item) {
+    let { event } = item;
+    const receipt = event.backfill;
+    const prior = graph.events.get(event.id);
+    if (prior) {
+        event.participants = [...new Set([...(prior.participants || []), ...event.participants])];
+        if (prior.backfill?.sharedFactIds) receipt.sharedFactIds = prior.backfill.sharedFactIds;
+    }
+    const text = s => String(s || '').trim().replace(/\s+/g, ' ');
+    const candidates = [];
+    for (const id of graph.factsByFloor.get(event.messageId) || []) {
+        const fact = graph.facts.get(id);
+        const owner = graph.events.get(fact?.eventId);
+        const source = owner?.backfill || owner?.npcRepair;
+        if (!fact || !source || source.sourceDeleted || owner.sourceDeleted || fact.sourceDeleted) continue;
+        if (!sameBackfillOrigin(source, receipt, event.messageId)) continue;
+        candidates.push(fact);
+    }
+    const remap = new Map(), facts = [], reserved = new Set();
+    for (const incoming of item.facts) {
+        const content = text(incoming.content);
+        const match = candidates.find(fact => {
+            if (text(fact.content) !== content && text(fact.authorOriginalContent) !== content) return false;
+            if (!fact.authorOriginalContent && Boolean(fact.isSecret) !== Boolean(incoming.isSecret)) return false;
+            return Boolean(fact.subtle) === Boolean(incoming.subtle) &&
+                JSON.stringify(fact.requiresAbilities || []) === JSON.stringify(incoming.requiresAbilities || []);
+        });
+        if (!match) {
+            let id = incoming.id;
+            for (let i = 1; graph.facts.has(id) || reserved.has(id); i++) id = incoming.id + '~' + i;
+            remap.set(incoming.id, id);
+            reserved.add(id);
+            facts.push({ ...incoming, id });
+            continue;
+        }
+        remap.set(incoming.id, match.id);
+        if (match.eventId === event.id) continue;
+        const owner = graph.events.get(match.eventId);
+        // Prefer direct raw evidence. Later invalidating a summary must not
+        // deactivate a fact independently extracted from the original row.
+        const promote = owner.npcRepair ? !receipt.book || owner.npcRepair.sourceKind === 'summary'
+            : owner.backfill.book && !receipt.book;
+        if (promote) {
+            graph.events.set(owner.id, shareBackfillFact(owner, match.id));
+            match.eventId = event.id;
+        } else {
+            event = shareBackfillFact(event, match.id);
+        }
+    }
+    const epistemicGrants = [];
+    for (const grant of item.epistemicGrants) {
+        const factId = remap.get(grant.factId);
+        const npcId = graph.resolveNpcId(grant.npcId);
+        const existing = graph.knowledgeEdges.get(npcId)?.get(factId);
+        if (graph.facts.get(factId)?.authorRevoked?.includes(npcId) || (existing && (existing.manual || existing.confidence !== 0))) continue;
+        epistemicGrants.push({ ...grant, factId, basisFactIds: (grant.basisFactIds || []).map(id => remap.get(id) || id) });
+    }
+    return { event, facts, epistemicGrants };
+}
+
 // A receipt proves that a source was processed. It only covers a floor when
 // the current branch still has the corresponding fact and a usable grant.
 export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {}) {
@@ -1497,6 +1599,16 @@ export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {})
     const rawFloors = new Set();
     for (const event of graph?.events?.values() || []) {
         if (!event || event.npcRepair || event.sourceDeleted || event.backfill?.sourceDeleted) continue;
+        // The same directly evidenced fact can be backed by both an archive
+        // and its original row. Keep both receipts, but store only one fact.
+        if (event.backfill?.sharedFactIds?.some(id => {
+            const fact = graph.facts.get(id);
+            if (!fact?.content?.trim() || fact.sourceDeleted || (requireKnowledge && !known.has(id))) return false;
+            const owner = graph.events.get(fact.eventId);
+            const source = owner?.backfill || owner?.npcRepair;
+            return source && !source.sourceDeleted && !owner.sourceDeleted && fact.messageId === event.messageId &&
+                sameBackfillOrigin(source, event.backfill, fact.messageId);
+        })) usableEvents.add(event.id);
         if (!event.backfill) {
             if (Number.isInteger(event.messageId) && event.messageId >= 0) realtime.push(event);
         } else if (!event.backfill.book) {
@@ -1806,8 +1918,10 @@ export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge
     const gapFloors = [...gapFloorSet].sort((a, b) => a - b);
     const emptyRealtimeFloors = [...emptyRealtimeSet].sort((a, b) => a - b);
 
-    const stale = [...graph.events.values()].filter(e => e.backfill?.book === name && (e.backfill.sourceDeleted === true || keys.get(e.id) !== e.backfill.stamp));
-    const staleRepair = [...graph.events.values()].filter(e => e.npcRepair?.sourceKind === 'summary' && (e.npcRepair.sourceDeleted === true || keys.get(e.npcRepair.sourceKey) !== e.npcRepair.stamp));
+    // Retired records remain inspectable for audit, but are not work for the
+    // present book. Otherwise an old invalidation blocks all future batches.
+    const stale = [...graph.events.values()].filter(e => e.backfill?.book === name && !e.backfill.sourceDeleted && keys.get(e.id) !== e.backfill.stamp);
+    const staleRepair = [...graph.events.values()].filter(e => e.npcRepair?.sourceKind === 'summary' && !e.npcRepair.sourceDeleted && keys.get(e.npcRepair.sourceKey) !== e.npcRepair.stamp);
     const entries = Object.values(book?.entries || {});
     const ledger = entries.filter(e => e.extra?.[META]?.isPending && typeof e.content === 'string').map(e => e.content.slice(0, 2000)).slice(0, 20);
     const isSourceDeletedFact = f => { const ev = graph.events?.get(f?.eventId); return Boolean(ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted); };

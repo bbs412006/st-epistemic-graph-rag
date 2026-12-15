@@ -171,3 +171,11 @@ const guarded = value => finalizeStoryContext(make(), {
 assert.doesNotMatch(guarded('若沈星想起月桂872，或许可看看车票。').text, /月桂/);
 assert.match(guarded('沈星或许可以看看车票。').text, /看看车票/);
 step('11 最终请求再次核验公开来源与无依据编号');
+const torn = { id: 'E1', floor: 2, kind: 'fact', text: '沈星撕碎了海蓝船票。', terms: ['海蓝船票'] };
+const checkOutcome = value => finalizeStoryContext(make(), {
+    items: [{ ...cited, value, evidence: [torn.id], floors: [2], sources: ['#3 ' + torn.text] }],
+    budget: 800, historyBudget: 2000,
+}, memory, graph, [torn]);
+assert.equal(checkOutcome('沈星可以再次出示完好无损的海蓝船票。').text, '');
+assert.match(checkOutcome('沈星可以捡起海蓝船票的碎片。').text, /碎片/);
+step('12 旧版客户端引用有效时，也拦下与明确不可逆结果相反的写作建议');

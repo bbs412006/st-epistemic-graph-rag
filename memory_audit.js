@@ -58,6 +58,25 @@ export function auditMemory(graph, { maxItems = 100 } = {}) {
         return `${canonEnt.toLowerCase()}::${rawField.toLowerCase()}`;
     };
 
+    // Older graphs may hold identical copies from several extraction paths.
+    // Prefer the direct raw receipt over its summary or single-person copy,
+    // otherwise resolving a duplicate re-opens the original floor as a gap.
+    const duplicateKey = f => {
+        const event = graph.events.get(f.eventId);
+        const source = event?.backfill || event?.npcRepair;
+        return JSON.stringify([f.messageId, String(f.content || '').trim().replace(/\s+/g, ' '),
+            Boolean(f.isSecret), Boolean(f.subtle), f.requiresAbilities || [], source?.refs, source?.swipe ?? 0]);
+    };
+    const rank = f => {
+        const event = graph.events.get(f.eventId);
+        return event?.npcRepair ? 2 : event?.backfill?.book ? 1 : 0;
+    };
+    for (const f of facts) {
+        if (isSourceDeleted(f)) continue;
+        const key = duplicateKey(f);
+        const prior = signatures.get(key);
+        if (!prior || rank(f) < rank(prior)) signatures.set(key, f);
+    }
     let sourceDeletedFacts = 0;
     for (const f of facts) {
         const ev = graph.events.get(f.eventId);
@@ -75,9 +94,8 @@ export function auditMemory(graph, { maxItems = 100 } = {}) {
             prev = graph.facts.get(prev.supersedesFactId);
         }
         const cleanContent = String(f.content || '').trim().replace(/\s+/g, ' ');
-        const sig = JSON.stringify([f.messageId, cleanContent, Boolean(f.isSecret)]);
-        if (signatures.has(sig)) {
-            const keep = signatures.get(sig);
+        const keep = signatures.get(duplicateKey(f));
+        if (keep && keep !== f) {
             duplicates.push([keep.id, f.id]);
             duplicateDetails.push({
                 keepId: keep.id,
@@ -86,8 +104,6 @@ export function auditMemory(graph, { maxItems = 100 } = {}) {
                 content: cleanContent,
                 isSecret: Boolean(f.isSecret)
             });
-        } else {
-            signatures.set(sig, f);
         }
         if (f.narrative) threads.set(f.narrative.key, { ...f.narrative, factId: f.id, floor: f.messageId, content: f.content });
         if (f.state) {

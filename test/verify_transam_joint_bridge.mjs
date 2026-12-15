@@ -420,8 +420,8 @@ let syntheticConsole;
             ]
         };
         await handlers.get('chat_completion_settings_ready')(reqFromA);
-        assert.ok(!reqFromA.messages[1].content.includes('CHAT_B_TOP_SECRET_LEAK'), '#1: 切聊天竞态下绝不能把聊天 B 的事实写入聊天 A 请求');
-        assert.ok(reqFromA.messages[1].content.includes('A楼原始小结'), '#1: 切聊天后应放弃改写旧请求');
+        assert.doesNotMatch(JSON.stringify(reqFromA.messages), /CHAT_B_TOP_SECRET_LEAK|A楼原始小结/);
+        assert.equal(reqFromA.messages.length, 0, '#1: 切聊天后应停止旧请求，不把任何一侧的内容带进另一聊天');
         context.loadWorldInfo = undefined;
     }
 
@@ -826,6 +826,50 @@ let syntheticConsole;
                 assert.equal(context.chat.length, 2);
                 assert.doesNotMatch(JSON.stringify(bridgeRows()), /已弃用/);
             }
+            await fresh('unverified-summary');
+            const secretCode = '翠鸟901';
+            const shared = '顾澄看着海面。';
+            const privateRecap = '沈星心想，瞒着顾澄的约定暗号' + secretCode + '得换一个了。';
+            const mixedText = '<ta_zh>' + shared + '</ta_zh><ta_npc_inner>沈星：<ta_npc_inner>秘密</ta_npc_inner>' +
+                secretCode + '</ta_npc_inner><ta_record>' + privateRecap + '</ta_record>';
+            const joint = { present: ['顾澄','沈星'], facts: [], grants: [] };
+            cfg.activeSpeaker = '顾澄';
+            await send(0, assistant(mixedText + '<ta_graph_delta>' + JSON.stringify(joint) + '</ta_graph_delta>'));
+            assert.doesNotMatch((await run('continue'))[0].mes, /翠鸟901|秘密/);
+            context.chat.push(player(current));
+            const recent = await history(await run());
+            assert.match(recent, /顾澄看着海面/);
+            assert.doesNotMatch(recent, /翠鸟901/);
+            for (const isolation of ['strict', 'cache_friendly']) {
+                cfg.isolationMode = isolation;
+                const compact = (body, role = 'assistant') => ({ role, __taFloor: 0, __taHistoryCompacted: true,
+                    content: '<ta_record>【历史摘要】\n' + body + '\n</ta_record>' });
+                assert.doesNotMatch(await outgoing(compact(privateRecap), compact(privateRecap, 'user'),
+                    { role: 'system', __taHistoryBackfilled: true, __taHaroScoped: true, content: '[#1 AI] ' + privateRecap }), /翠鸟901/);
+                assert.match(await outgoing(compact(shared)), /顾澄看着海面/);
+                assert.equal(sandbox.__haroMemory__.historySummary(context.chatId, 0, privateRecap), '');
+            }
+            cfg.isolationMode = 'strict';
+            await fresh('stale-speaker');
+            cfg.activeSpeaker = '沈星';
+            await send(0, assistant(delta('沈星拿到蓝徽章。')));
+            context.chat.push(player(current));
+            await run();
+            const prior = prompts.get('epistemic_graph_rag');
+            assert.match(prior, /蓝徽章/);
+            let stopped = 0;
+            context.stopGeneration = () => { stopped++; };
+            cfg.activeSpeaker = '顾澄';
+            const stale = { role: 'system', content: prior };
+            assert.equal(await outgoing(stale, { role: 'user', content: current }), '[]');
+            assert.equal(stopped, 1);
+            assert.equal(prompts.get('epistemic_graph_rag'), '');
+            await run();
+            assert.doesNotMatch(prompts.get('epistemic_graph_rag') || '', /蓝徽章/);
+            assert.match(await outgoing({ role: 'user', content: current }), /接着刚才/);
+            assert.equal(stopped, 1);
+            delete context.stopGeneration;
+            cfg.activeSpeaker = '沈星';
             await fresh('recent-boundary');
             for (let i = 0; i < 11; i++) await send(i, reply('站台编号' + i + '。', secret));
             context.chat.push(player(current));

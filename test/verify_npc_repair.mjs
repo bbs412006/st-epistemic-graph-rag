@@ -33,3 +33,14 @@ console.log('[PASS] per-NPC repair: candidate scope, evidence, isolation, dedup,
 // A personal repair event must never fabricate physical presence for later grants.
 await onlyRepair.ingestEvent({event:{id:'older',messageId:0,participants:['乙']},facts:[{id:'secret-before',content:'旧秘密',isSecret:true}]});
 assert.equal(onlyRepair.grantKnowledge({npcId:'甲',factId:'secret-before',sourceType:'WITNESS',learnedAtMsg:2,noticedCue:'看到'}),false);
+
+for (const [quote, expected] of [
+    ['甲没有听见乙说出「今晚出发」。', 0],
+    ['甲听见乙说出「今晚出发」。', 1],
+    ['甲没听见前半句，但听见乙说出「今晚出发」。', 1],
+]) {
+    const memory = { content: '今晚出发', quote, sourceType: 'HEARSAY', sourceNpc: '乙', heard: '今晚出发' };
+    const [response] = decodeNpcRepair(JSON.stringify({ items: [{ source: 0, memories: [memory] }] }),
+        [{ ...sources[2], text: quote }], g.npcs.get('甲'));
+    assert.equal(response.candidates.length, expected, quote);
+}

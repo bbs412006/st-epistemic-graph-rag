@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import * as backfill from '../backfill.js';
+import * as npc from '../npc_repair.js';
+import { auditMemory } from '../memory_audit.js';
 import * as ghost from '../ghost_hide.js';
 import * as backend from '../backend_sync.js';
 import * as provider from '../provider_api.js';
@@ -45,7 +47,7 @@ async function fixture(n, withPreset = true) {
     const empty = new Set();
     const noop = () => {};
     const sandbox = {
-        ...backfill, ...ghost, ...backend, ...provider, EmbeddingService, LongTermEpistemicGraph,
+        ...backfill, ...npc, ...ghost, ...backend, ...provider, auditMemory, EmbeddingService, LongTermEpistemicGraph,
         getContext: () => ctx, extension_settings: { 'st-epistemic-graph-rag': settings },
         structuredClone, console: { log: noop, warn: noop, error: console.error }, URL, Map, Set, JSON, Math, Number,
         Array, String, Boolean, Promise, RegExp, Object, Error, setTimeout: () => 0, clearTimeout: noop,
@@ -67,6 +69,7 @@ async function fixture(n, withPreset = true) {
         eventSource: { on: noop }, event_types: { CHAT_CHANGED: 'chat_changed' },
         extension_prompt_types: { IN_CHAT: 1 }, setExtensionPrompt: noop, saveSettings: noop, saveSettingsDebounced: noop,
         async generateSummary(_, { prompt }) {
+            if (ctx.extract) return JSON.stringify(ctx.extract(prompt));
             const sources = prompt.split(/\nSOURCE \d+\n/).slice(1);
             assert.ok(sources.length);
             return JSON.stringify({ items: sources.map((text, source) => {
@@ -93,7 +96,7 @@ async function fixture(n, withPreset = true) {
     await ready;
     const graph = vm.runInContext('graph', sandbox);
     return {
-        ctx, graph, settings, empty,
+        ctx, graph, settings, empty, actions,
         pending: vm.runInContext('silentExtractJobs', sandbox),
         reload: () => vm.runInContext('syncCurrentChatGraph()', sandbox),
         async preview(planned, covered) {
@@ -430,4 +433,123 @@ test('删除前楼后复用平移的回填，新增尾楼不覆写原来同编�
     }
     await env.preview([], [0, 1, 2, 3]);
     await env.run([]);
+});
+
+function personalResponse(prompt) {
+    const { sources } = JSON.parse(prompt.slice(prompt.indexOf('{')));
+    return { items: sources.map(({ source, text }) => {
+        const content = text.match(/阿宁在第\d+站取走信封。/)[0];
+        return { source, memories: [{ content, quote: content, sourceType: 'ACTOR' }] };
+    }) };
+}
+
+function batchResponse(stations) {
+    const facts = stations.map((i, k) => ({ id: 'f' + k, content: quote(i), quote: quote(i) }));
+    const grants = facts.map(f => ({ npcId: '阿宁', factId: f.id, quote: f.quote, sourceType: 'ACTOR' }));
+    return { items: [{ source: 0, participants: ['阿宁'], facts, grants }] };
+}
+
+test('部分成功后重试保留旧事实、精修和手动授权，回执序号不作为事实身份', async () => {
+    for (const retry of [[1], [1, 0]]) {
+        const { graph, actions, ctx, reload } = await fixture(1);
+        ctx.chat[0].mes = '<ta_zh>' + quote(0) + quote(1) + '</ta_zh>';
+        ctx.extract = () => batchResponse([0, 7]); // 第二条无原文
+        assert.equal((await actions.start('gap')).partialCount, 1);
+        const first = [...graph.facts.keys()][0];
+        assert.ok((await actions.editFactAndNpcEdge(first, '阿宁', {
+            content: '阿宁取信，留作证据。', distortedContent: '我记得信封上有印章。'
+        })).changed);
+        assert.ok(await actions.grantManualKnowledge('阿辰', first));
+        await reload();
+        ctx.extract = () => batchResponse(retry);
+        assert.equal((await actions.start('gap')).completed, 1);
+        assert.equal(graph.facts.size, 2);
+        assert.equal(graph.facts.get(first).content, '阿宁取信，留作证据。');
+        assert.ok(graph.knowledgeEdges.get('阿辰').get(first).manual);
+        assert.equal(graph.knowledgeEdges.get('阿宁').get(first).distortedContent, '我记得信封上有印章。');
+    }
+});
+
+test('撤销知情跨读档与两种补缺有效，人工恢复授权仍可用', async () => {
+    const env = await fixture(1);
+    const { actions, graph, ctx } = env;
+    await env.run([quote(0)]);
+    const [id] = graph.facts.keys();
+    assert.ok(await actions.revokeNpcFact('阿宁', id));
+    await env.reload();
+    await env.run([quote(0)]);
+    ctx.extract = personalResponse;
+    await actions.repairNpc('阿宁', 'smart');
+    assert.equal(graph.facts.size, 1);
+    assert.equal(graph.knowledgeEdges.get('阿宁').size, 0);
+    assert.ok(await actions.grantManualKnowledge('阿宁', id));
+    assert.ok(graph.knowledgeEdges.get('阿宁').has(id));
+    assert.ok(!graph.facts.get(id).authorRevoked?.length);
+});
+
+test('人物补缺后静默删中楼，读档再全局补缺只保留三个有效原文来源', async () => {
+    const env = await fixture(4);
+    const { graph, actions, ctx } = env;
+    graph.registerNpc('阿宁');
+    ctx.extract = personalResponse;
+    assert.equal((await actions.repairNpc('阿宁', 'full')).added, 4);
+    ctx.chat.splice(1, 1);
+    delete ctx.extract;
+    await env.reload();
+    await env.run([quote(0), quote(2), quote(3)]);
+    env.verify([0, 1, 2], [0, 2, 3]);
+    assert.equal(graph.knowledgeEdges.get('阿宁').size, 3);
+    assert.deepEqual(auditMemory(graph).duplicates, []);
+    await env.run([]);
+});
+
+test('归档与原文证据同句时仅授予一次，失效摘要不影响独立原文', async () => {
+    const env = await fixture(1);
+    const { ctx, graph } = env;
+    archive(ctx, [0]);
+    const book = await ctx.loadWorldInfo();
+    book.entries[1].content = quote(0);
+    await env.run([quote(0)], 'book');
+    await env.run([quote(0)]);
+    await env.run([], 'book');
+    env.verify([0]);
+    assert.deepEqual(auditMemory(graph).duplicates, []);
+    const [fact] = graph.facts.values();
+    graph.markTransamBatchInvalidated('part', [0]);
+    assert.ok(!graph.isFactSourceDeleted(fact));
+    assert.equal(backfill.inspectTransamArchive(ctx, 'summary', book, graph).stale, 0);
+    await env.run([]);
+    graph.invalidateChangedSources(0, 'changed');
+    assert.ok(graph.isFactSourceDeleted(fact), '原文本身改动后必须失效');
+});
+
+test('人物补缺忽略失效归档，原文恢复后相同事实仍可真正授予', async () => {
+    const env = await fixture(1);
+    const { ctx, graph, actions } = env;
+    archive(ctx, [0]);
+    (await ctx.loadWorldInfo()).entries[1].content = quote(0);
+    await env.run([quote(0)], 'book');
+    graph.markTransamBatchInvalidated('part', [0]);
+    ctx.chat[0].is_system = false;
+    delete ctx.chat[0].extra[meta];
+    delete ctx.chatMetadata[meta];
+    ctx.extract = prompt => {
+        assert.deepEqual(JSON.parse(prompt).alreadyKnown, []);
+        return personalResponse(prompt);
+    };
+    assert.equal((await actions.repairNpc('阿宁', 'smart')).added, 1);
+    assert.equal([...graph.facts.values()].filter(f => !graph.isFactSourceDeleted(f)).length, 1);
+});
+
+test('多楼归档末楼有同句原文时共享事实，其他楼仍逐一核验', async () => {
+    const env = await fixture(3);
+    archive(env.ctx, [0, 1, 2]);
+    const book = await env.ctx.loadWorldInfo();
+    book.entries[1].content = quote(2);
+    await env.run([quote(2)], 'book');
+    await env.preview([0, 1, 2], []);
+    await env.run([quote(0), quote(1), quote(2)]);
+    env.verify([0, 1, 2]);
+    await env.run([], 'book');
+    assert.deepEqual(auditMemory(env.graph).duplicates, []);
 });

@@ -1,0 +1,304 @@
+// The matching checks also run in the preset, before its next 1.5 s sync.
+// A replacement story, extra text outside the record or another swipe is not
+// an edit of the folded summary. Never restore an old story over those inputs.
+export function foldedSummary(text) {
+    if (typeof text !== 'string' || !text.includes('【历史摘要】')) return null;
+    const match = /^\s*<((?:ta|tw)_record)\s*>\s*【历史摘要】((?:(?!<\/?(?:ta|tw)_(?:record|zh|source)\b)[\s\S])*)<\/\1\s*>\s*$/i.exec(text);
+    return match ? match[2].trim() : null;
+}
+
+export function matchesFold(text, backup, swipe) {
+    if (!backup || typeof text !== 'string' || typeof backup.compact !== 'string') return false;
+    if (Number.isInteger(swipe) && Number.isInteger(backup.swipe) && backup.swipe !== swipe) return false;
+    return text === backup.compact ||
+        (foldedSummary(text) !== null && foldedSummary(backup.compact) !== null);
+}
+
+// Injected into the 1.5.0.9 history script. Keep a revision separate from the
+// immutable source, so toggling the view cannot invalidate archive fingerprints.
+function revisionStamp(source) {
+    let h = 2166136261;
+    for (let i = 0; i < source.length; i++) h = Math.imul(h ^ source.charCodeAt(i), 16777619);
+    return source.length + ':' + (h >>> 0).toString(16);
+}
+
+function activeBackup(row) {
+    const saved = row.extra?.[key];
+    return matchesFold(row.message, saved, context().chat?.[row.message_id]?.swipe_id ?? 0) &&
+        typeof saved.original === 'string' && saved.original.trim() ? saved : null;
+}
+
+function revisionFor(row, paired) {
+    const saved = activeBackup(row);
+    if (saved && saved.compact.trim() !== row.message.trim()) return foldedSummary(row.message);
+    const revision = row.extra?.transam_history_revision;
+    if (!revision || revision.swipe !== (context().chat?.[row.message_id]?.swipe_id ?? 0) ||
+        revision.source !== revisionStamp(original(row)) ||
+        (row.role === 'user' && revision.pair !== paired)) return null;
+    return revision.text;
+}
+
+function recordParts(source, user = false) {
+    const pattern = user
+        ? /<((?:ta|tw)_user_record)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi
+        : /<((?:ta|tw)_record)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi;
+    const parts = [];
+    for (const [, , record] of source.matchAll(pattern)) {
+        const text = user ? record : record.replace(/<(?:ta|tw)_user_record\b[^>]*>[\s\S]*?<\/(?:ta|tw)_user_record\s*>/gi, '');
+        if (text.trim()) parts.push(text.trim());
+    }
+    return parts.join('\n');
+}
+
+function pairStamp(reply) {
+    // Continuing the same reply can append a new story segment without
+    // changing its account of the player's earlier words.
+    return reply ? revisionStamp(block(original(reply), 'ta_user_record') || '') + ':' + (context().chat?.[reply.message_id]?.swipe_id ?? 0) : null;
+}
+
+function rememberPair(row, live, rows, index, edited) {
+    if (!live || row.role !== 'user' || row.is_system || row.is_hidden) return false;
+    const pair = pairStamp(findUserRecordRow(rows, index));
+    const prior = row.extra?.transam_history_pair;
+    if (!pair || prior?.pair === pair) return false;
+    // An edit can be the very first event after loading the preset. Without an
+    // earlier source we cannot vouch for the old reply's player summary.
+    const source = edited && !activeBackup(row) ? null : revisionStamp(original(row));
+    const slot = live.swipe_info?.[live.swipe_id ?? 0];
+    for (const meta of new Set([live.extra ??= {}, slot, slot?.extra, row.extra])) {
+        if (meta && typeof meta === 'object') meta.transam_history_pair = { pair, source };
+    }
+    return true;
+}
+
+function staleUserRecord(rows, i) {
+    const reply = rows[i];
+    if (reply?.role !== 'assistant' || !/<(?:ta|tw)_user_record\b/i.test(original(reply))) return false;
+    let j = i - 1;
+    while (j >= 0 && rows[j]?.role !== 'user' && isDecisionBridgeRow(rows[j])) j--;
+    const player = rows[j];
+    if (player?.role !== 'user') return false;
+    const pair = player.extra?.transam_history_pair;
+    return player.is_hidden || player.is_system ||
+        (pair?.pair === pairStamp(reply) && pair.source !== revisionStamp(original(player)));
+}
+
+function rowSummary(rows, index) {
+    const row = rows[index];
+    if (!row || row.is_hidden || row.is_system) return '';
+    const text = original(row);
+    if (foldedSummary(text) !== null) return ''; // Compact-only imports cannot be folded again.
+    if (row.role === 'assistant') return staleUserRecord(rows, index) ? '' : revisionFor(row) ?? recordParts(text);
+    if (row.role !== 'user') return '';
+    const reply = findUserRecordRow(rows, index);
+    if (!reply) return '';
+    const pair = pairStamp(reply);
+    const origin = row.extra?.transam_history_pair;
+    if (origin?.pair === pair && origin.source !== revisionStamp(text)) return '';
+    return revisionFor(row, pair) ?? recordParts(original(reply), true);
+}
+
+function rememberRevision(row, live, saved, rows, index) {
+    if (!live || !saved || row.message === saved.compact || row.message !== live.mes) return false;
+    const text = foldedSummary(row.message);
+    if (text === null) return false;
+    const revision = {
+        source: revisionStamp(saved.original), swipe: live.swipe_id ?? 0, text,
+        pair: saved.pair ?? (row.role === 'user' ? pairStamp(findUserRecordRow(rows, index)) : null),
+    };
+    const slot = live.swipe_info?.[live.swipe_id ?? 0];
+    for (const meta of new Set([live.extra, slot, slot?.extra, row.extra])) {
+        if (!meta || typeof meta !== 'object') continue;
+        if (saved.compact.trim() !== row.message.trim()) meta.transam_history_revision = revision;
+        meta[key] = { ...saved, compact: row.message };
+    }
+    return true;
+}
+
+// Recover only a positively identified, still-folded outgoing copy. Never
+// replace an independently reworded/projected message, a scene mask or a tool.
+function restoreWindowCopy(msg, rows, index, copy) {
+    const row = rows[index];
+    const saved = activeBackup(row);
+    const stale = staleUserRecord(rows, index);
+    if ((!saved || foldedSummary(row.message) === null) && !stale) return;
+    if (typeof msg.content !== 'string') return;
+    const raw = msg.__taContextTransformed && typeof msg.__taRawContentBeforeTransform === 'string'
+        ? msg.__taRawContentBeforeTransform : msg.content;
+    const prefix = matchingPrefix(raw, row);
+    const current = raw.slice(prefix.length);
+    const folded = saved && normalizeHistory(current) === normalizeHistory(row.message);
+    if (!folded && !stale) return;
+    let text = folded && copy?.role === row.role && copy.content && foldedSummary(copy.content) === null
+        ? copy.content : folded ? saved.original : current;
+    if (folded && text === saved.original && typeof formatAsTavernRegexedString === 'function') {
+        try { text = formatAsTavernRegexedString(text, row.role === 'user' ? 'user_input' : 'ai_output', 'prompt', { depth: rows.length - 1 - index }); }
+        catch { /* Fall back to the authenticated original and strip metadata below. */ }
+    }
+    if (typeof text !== 'string') return;
+    if (row.role === 'assistant') {
+        text = text.replace(/<(graph_op|(?:ta|tw)_(?:graph_delta|record|user_record|npc_inner|inner|plan|resolve|hub|status|choices|noise_pad)|think|thought|thinking|cot|UpdateVariable|JSONPatch|VariableUpdate)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '').trim();
+    }
+    if (!text && stale) text = '[原存档对应的玩家输入已变更]';
+    if (!text || foldedSummary(text) !== null) return;
+    const result = prefix && !matchingPrefix(text, row) ? prefix + text : text;
+    if (msg.__taContextTransformed) {
+        if (typeof window.__taEncodeHistoryCopy !== 'function') return;
+        msg.content = window.__taEncodeHistoryCopy(result, row.role);
+    } else msg.content = result;
+    if (typeof msg.__taRawContentBeforeTransform === 'string') msg.__taRawContentBeforeTransform = result;
+}
+
+function matchingPrefix(message, row) {
+    if (!row.name || !message.startsWith(row.name)) return '';
+    const delimiter = /^(?::[ \t]+|：[ \t]*)/.exec(message.slice(row.name.length));
+    return delimiter ? row.name + delimiter[0] : '';
+}
+
+const shared = [foldedSummary, matchesFold].join('\n');
+const historyHelpers = [shared, revisionStamp, activeBackup, revisionFor, recordParts, pairStamp, rememberPair, staleUserRecord, rowSummary,
+    rememberRevision, restoreWindowCopy, matchingPrefix].join('\n');
+
+function edits(source) {
+    let result = source.replace(/\r\n/g, '\n');
+    const index = key => {
+        const i = result.indexOf(key);
+        if (i < 0 || result.indexOf(key, i + key.length) >= 0) throw Error('三红历史更新无法唯一定位 ' + key.slice(0, 48));
+        return i;
+    };
+    return {
+        edit(start, replacement, end = null) {
+            const a = index(start), b = end ? index(end) : a + start.length;
+            if (b < a) throw Error('三红历史脚本结构已变更。');
+            result = result.slice(0, a) + replacement + result.slice(b);
+        },
+        done: () => source.includes('\r\n') ? result.replaceAll('\n', '\r\n') : result,
+    };
+}
+
+export function patchFoldedHistory(source) {
+    const marker = '/* haro-bridge v1 P24-folded-history */';
+    if (source.includes(marker)) return source;
+    const { edit, done } = edits(source);
+    edit("      if (row.role !== 'assistant') continue;\n      if (block(original(row), 'ta_user_record')) return row;",
+        "      if (row.role !== 'assistant') continue;\n" +
+        "      if (row.is_hidden || row.is_system || row.extra?.ta_big_summary_v1?.batch || context().chat?.[row.message_id]?.is_system) {\n" +
+        "        if (isDecisionBridgeRow(row)) continue;\n        return null;\n      }\n" +
+        "      if (block(original(row), 'ta_user_record')) return row;");
+    edit('  const original = row => {', marker + '\n' + historyHelpers + '\n  const original = row => activeBackup(row)?.original ?? row.message;\n', '  /**\n   * Issue #22:');
+    edit('  const extractRowSummary = (activeRows, i) => {', '  const extractRowSummary = rowSummary;\n', '  const buildMatchForms =');
+    edit('      if (matches.has(normalizeHistory(msg.content)) || matches.has(normalizeHistory(raw))) return mIdx;',
+        "      if ([msg.content, raw].some(value => matches.has(normalizeHistory(value)) ||\n" +
+        "          (matchingPrefix(value, row) && matches.has(normalizeHistory(value.slice(matchingPrefix(value, row).length)))))) return mIdx;");
+    edit('      messages[index].__taFloor = row.message_id;', '      messages[index].__taFloor = row.message_id;\n' +
+        '      restoreWindowCopy(messages[index], rows, i, copy);');
+    edit('      if (!summary) {\n        if (firstMatchedRowIdx < 0) {',
+        "      if (!summary) {\n        if (firstMatchedRowIdx < 0 || activeBackup(row) || staleUserRecord(activeRows, i)) {");
+    edit('            firstMatchedRowIdx = i;\n            firstChatMsgIdx = probeIdx;',
+        '            restoreWindowCopy(data.messages[probeIdx], activeRows, i, null);\n' +
+        '            data.messages[probeIdx].__taFloor = row.message_id;\n' +
+        '            if (firstMatchedRowIdx < 0) { firstMatchedRowIdx = i; firstChatMsgIdx = probeIdx; }');
+    edit('  const sync = async () => {\n    if (stopped) return;', '  const sync = async (edited = null) => {\n    if (stopped) return;');
+    edit('      st.eventSource.on(type, sync);\n      listeners.push(type);',
+        "      const listener = name === 'MESSAGE_EDITED' ? id => sync({ floor: Number(id) }) : () => sync();\n" +
+        "      st.eventSource.on(type, listener);\n      listeners.push([type, listener]);");
+    edit('    for (const type of listeners) st.eventSource.removeListener(type, sync);',
+        '    for (const [type, listener] of listeners) st.eventSource.removeListener(type, listener);');
+    edit('        const saved = row.extra?.[key];\n        const live = chat[row.message_id];',
+        '        const live = chat[row.message_id];\n' +
+        '        let saved = activeBackup(row);\n' +
+        '        if (promptCompactOn && rememberPair(row, live, rows, i, edited?.floor === row.message_id)) clearedStaleBackups = true;\n' +
+        '        if (rememberRevision(row, live, saved, rows, i)) { clearedStaleBackups = true; saved = activeBackup(row); }\n' +
+        '        if (!saved && foldedSummary(row.message) !== null) continue;');
+    edit('          const record = block(source, "ta_record");\n          const summary = record?.replace(',
+        '          const summary = rowSummary(rows, i);\n', '          if (summary) mvuSummaries.set');
+    edit("          if (row.role === 'assistant') summary = block(source, 'ta_record');",
+        "          summary = rowSummary(rows, i);\n        }\n", '        const next = summary ?');
+    edit('backup: summary ? { version: 1, original: source, compact: next } : undefined',
+        "backup: summary ? { version: 2, original: source, compact: next, swipe: live?.swipe_id ?? 0,\n" +
+        "            pair: row.role === 'user' ? pairStamp(findUserRecordRow(rows, i)) : null } : undefined");
+    return done();
+}
+
+// Keep transport availability distinct from a completed tool call. The private
+// bridge belongs to the current script instance, never to a previous chat.
+export function patchDrawFeedback(source) {
+    const marker = '/* haro-bridge v1 P24-draw-feedback */';
+    if (source.includes(marker)) return source;
+    const { edit, done } = edits(source);
+    edit('    active.actionCalls = (active.actionCalls || 0) + 1;',
+        "    active.actionCalls = (active.actionCalls || 0) + 1;\n    bridge.turnStatus = '本轮已调用';");
+    edit('  const listeners = [', '  ' + marker + '\n' +
+        "  const listeners = [\n" +
+        "    eventOn(tavern_events.GENERATION_STARTED, (_type, _opts, dryRun) => { if (!dryRun) bridge.turnStatus = ''; }),\n" +
+        "    ...[tavern_events.GENERATION_STOPPED, tavern_events.CHAT_CHANGED, tavern_events.MESSAGE_SWIPED,\n" +
+        "      tavern_events.MESSAGE_DELETED, tavern_events.MESSAGE_EDITED].filter(Boolean).map(type => eventOn(type, () => {\n" +
+        "        if (bridge.turnStatus) bridge.turnStatus = '上次调用已失效';\n" +
+        "      })),");
+    return done();
+}
+
+function decisionHint(host, channel, supported) {
+    const draw = host.__taPrivateDecision;
+    if (!draw || channel === '旧工具仍注册') return channel;
+    const settings = host.SillyTavern?.getContext?.()?.chatCompletionSettings;
+    if (settings?.function_calling === false) return '酒馆工具调用已关闭';
+    if (settings?.chat_completion_source && !supported.includes(settings.chat_completion_source)) return '当前渠道不支持抽签';
+    if (draw.turnStatus) return draw.turnStatus;
+    return ['外置协同抽签', '内核抽签'].includes(channel) ? channel + '可用' : channel;
+}
+
+export function patchHistoryConsole(source, drawSource) {
+    const marker = '/* haro-bridge v1 P24-history-console */';
+    if (source.includes(marker)) return source;
+    const { edit, done } = edits(source);
+    edit('function bigSummaryOriginal(row) {', marker + '\n' + shared + '\nfunction bigSummaryOriginal(row) {');
+    edit("  return row.message === backup?.compact && typeof backup?.original === 'string' ? backup.original : (row.message ?? '');",
+        "  return matchesFold(row.message, backup, row.swipe_id) && typeof backup.original === 'string' ? backup.original : (row.message ?? '');");
+
+    // Load the active tier's saved text before applying style, length, choice
+    // and conflict decisions. Otherwise switching away deletes the override.
+    edit('  if (cp.cacheFirst !== undefined) ext.cacheFirst = cp.cacheFirst;',
+        "  const importedPrompts = (cp.customPromptsByTier ?? snapshot.customPromptsByTier)?.[activeTier];\n" +
+        "  if (importedPrompts && ext.tierPacks && typeof getFactoryPackContent === 'function') {\n" +
+        "    for (const row of targetPreset.prompts || []) {\n" +
+        "      const id = taPid(row);\n" +
+        "      if (id !== 'ta-use-guide' && typeof importedPrompts[id] === 'string' &&\n" +
+        "          typeof getFactoryPackContent(ext.tierPacks, activeTier, id) === 'string') row.content = importedPrompts[id];\n" +
+        "    }\n  }\n  if (cp.cacheFirst !== undefined) ext.cacheFirst = cp.cacheFirst;");
+    edit('事件大总结另保留末尾 ', '事件大总结按可归档剧情计数，另保留末尾 ');
+    edit(' 楼剧情，不归档隐藏。', ' 楼，不归档隐藏。');
+    edit("state.historyFold ? '折叠有摘要的旧楼。'", "state.historyFold ? '折叠有摘要的旧楼。点「查看原文」可对照。保留摘要标签修改，切到后台可恢复原文并保留改动。'");
+    edit('每条消息算一楼。\' +', "按聊天总楼数计算，隐藏楼占位但不发送。' +");
+    edit(" + recent + '全文';", " + recent + '（含隐藏楼）';");
+    edit("      if (p) p.enabled = Boolean(enabled);",
+        "      if (p) p.enabled = Boolean(enabled);\n" +
+        "      if (fromUser) preset.extensions.transam_console.haroRuleOverride = enabled ? 'on' : 'off';");
+    edit("    if (fromUser) { try { host.localStorage?.setItem(haroAutoKey, enabled ? 'on' : 'off'); } catch {} }\n", '');
+    edit("      const ruleStatusText = !haro.enabled ? '已暂停' :", "      const ruleStatusText = !haro.enabled ? (snap.modules.haroMemory ? '已暂停，固定规则仍在注入' : '已暂停，固定规则关闭') :");
+    edit("      meta.textContent = '未安装或未启用哈罗记忆库；ta-haro-memory 保持关闭，不影响三红正常使用。';",
+        "      meta.textContent = snap.modules.haroMemory ? '未检测到哈啰，固定建图规则仍在注入。' : '未检测到哈啰，固定建图规则已关闭。';");
+    edit("  if (toggleBtn) toggleBtn.textContent =", "  if (toggleBtn) toggleBtn.disabled = !snap.modules.haroMemory && (!online || !haro.enabled);\n  if (toggleBtn) toggleBtn.textContent =");
+    edit('    const override = host.localStorage?.getItem(haroAutoKey);',
+        "    const ruleOn = readTaBridgeSnapshot().modules.haroMemory;\n" +
+        "    const config = typeof quickApi !== 'undefined' ? quickApi.get()?.extensions?.transam_console : null;\n" +
+        "    let override = config?.haroRuleOverride;\n" +
+        "    if (!override && config?.userPrefsInitialized) {\n" +
+        "      try { const old = host.localStorage?.getItem(haroAutoKey); if (old === (ruleOn ? 'on' : 'off')) override = old; } catch {}\n" +
+        "    }\n" +
+        "    const wanted = Boolean(haro?.v >= 1 && haro.enabled && (override === 'on' || (override !== 'off' && haro.inlineBuildEnabled !== false)));\n" +
+        "    if (wanted !== ruleOn) void setHaroPresetRuleEnabled(wanted, false);\n",
+        '    refreshHistoryRow?.();');
+    edit("  if (typeof isUnmigratedTransAmPreset !== 'function' || !isUnmigratedTransAmPreset(quickApi.get())) {",
+        "  if (typeof isUnmigratedTransAmPreset !== 'function' || !isUnmigratedTransAmPreset(quickApi.get()) || readTaBridgeSnapshot().modules.haroMemory) {");
+    // Keep the builder's original chip as the source of the transport label.
+    const supported = /const supportsTools = (\[(?:'[a-z0-9]+'(?:, )?)+\]);/.exec(drawSource ?? '')?.[1];
+    if (supported) {
+        edit('  for (const spec of chipSpecs) {',
+            '  ' + decisionHint.toString() + '\n' +
+            "  const drawSpec = chipSpecs.find(item => item.key === 'decisionTool');\n" +
+            '  if (drawSpec) drawSpec.sub = decisionHint(host, drawSpec.sub, ' + supported + ');\n' +
+            '  for (const spec of chipSpecs) {');
+    }
+    return done();
+}

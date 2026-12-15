@@ -1,4 +1,4 @@
-import {extractJsonPayload} from './backfill.js';
+import {extractJsonPayload, explicitlyUnheard} from './backfill.js';
 
 const canonical = value => String(value??'').normalize('NFKC').toLowerCase().replace(/[\s。！？；，、,.!?;:：]+/g,'');
 const namesFor = npc => [...new Set([npc.id,npc.name,...(npc.aliases||[])].filter(n=>typeof n==='string'&&n.trim()).map(n=>n.trim()))];
@@ -6,6 +6,11 @@ const hasName = (text,names) => names.some(name=>String(text).toLowerCase().incl
 const floorOf = source => Math.max(...source.refs.map(([floor])=>floor));
 const floorRange = source => [Math.min(...source.refs.map(([floor])=>floor)),floorOf(source)];
 const isDirect = type => type==='ACTOR'||type==='WITNESS';
+const retired = (graph,fact) => {
+    if (!fact || fact.sourceDeleted) return true;
+    const event = graph.events.get(fact.eventId);
+    return !event || event.sourceDeleted || event.backfill?.sourceDeleted || event.npcRepair?.sourceDeleted;
+};
 
 export const npcRepairRules = `TARGETED CHARACTER MEMORY GAP REVIEW
 Extract retrospective memories for the single specified target character from the numbered sources below.
@@ -21,14 +26,15 @@ export function chooseNpcRepairSources(sources, graph, npcId, mode='smart') {
     const names=namesFor(npc), present=new Set();
     for(const [floor,people] of graph.messagePresence) if(people.has(npcId)) present.add(floor);
     for(const event of graph.events.values()) {
-        if(!event.npcRepair&&event.participants?.includes(npcId)) {
+        if(!event.npcRepair&&!event.sourceDeleted&&!event.backfill?.sourceDeleted&&event.participants?.includes(npcId)) {
             present.add(event.messageId);
             for(const [floor] of event.backfill?.refs||[]) present.add(floor);
         }
     }
     for(const [fid,edge] of graph.knowledgeEdges.get(npcId)||[]) {
         const fact=graph.facts.get(fid);
-        if(fact) present.add(fact.messageId);
+        if(retired(graph,fact)) continue;
+        present.add(fact.messageId);
         present.add(edge.learnedAtMsg);
     }
     const picked=new Set();
@@ -47,7 +53,7 @@ export function buildNpcRepairPrompt(graph, npcId, batch, { legacyKernelHeader =
     const known=[];
     for(const [fid,edge] of graph.knowledgeEdges.get(npcId)||[]) {
         const fact=graph.facts.get(fid);
-        if(!fact||(!floors.has(fact.messageId)&&!floors.has(edge.learnedAtMsg))) continue;
+        if(retired(graph,fact)||(!floors.has(fact.messageId)&&!floors.has(edge.learnedAtMsg))) continue;
         known.push({floor:edge.learnedAtMsg,content:String(edge.distortedContent||fact.content).slice(0,360)});
     }
     const payload = JSON.stringify({target:{name:npc.name||npcId,aliases:namesFor(npc),abilities:npc.abilities||[]},alreadyKnown:known.slice(0,30),sources:batch.map((s,i)=>({source:i,floors:s.refs.map(([floor])=>floor),text:s.text}))});
@@ -75,7 +81,7 @@ export function decodeNpcRepair(raw,batch,npc) {
             if(required.some(a=>!(npc.abilities||[]).includes(a))||((m.subtle===true||required.length)&&(!cue||!quote.includes(cue)))) {rejected++;continue;}
             const teller=typeof m.sourceNpc==='string'?m.sourceNpc.trim():'';
             const heard=typeof m.heard==='string'?m.heard.trim():'';
-            if(type==='HEARSAY'&&(!teller||hasName(teller,names)||!hasName(quote,[teller])||heard.length<2||!quote.includes(heard)||heard===quote)) {rejected++;continue;}
+            if(type==='HEARSAY'&&(!teller||hasName(teller,names)||!hasName(quote,[teller])||heard.length<2||!quote.includes(heard)||heard===quote||explicitlyUnheard(quote,names,heard))) {rejected++;continue;}
             candidates.push({content:type==='HEARSAY'?heard:content,quote,sourceType:type,sourceNpc:type==='HEARSAY'?teller:null,heard:type==='HEARSAY'?heard:null,subtle:m.subtle===true,requiresAbilities:required,noticedCue:cue,isSecret:m.isSecret===true});
         }
         results.push({source,candidates,rejected:rejected+Math.max(0,item.memories.length-50)});
@@ -91,10 +97,19 @@ export async function applyNpcRepair(graph,npcId,decoded) {
     const sameFloorKnown=new Map();
     const addKnown=(floor,content)=>{if(!sameFloorKnown.has(floor))sameFloorKnown.set(floor,new Set());sameFloorKnown.get(floor).add(canonical(content));};
     for(const [id,edge] of known) {
-        const f=graph.facts.get(id);if(f)addKnown(edge.learnedAtMsg,edge.distortedContent||f.content);
+        const f=graph.facts.get(id);
+        if (retired(graph,f)) continue;
+        addKnown(edge.learnedAtMsg,edge.distortedContent||f.content);
+        if (f.authorOriginalContent) addKnown(f.messageId,f.authorOriginalContent);
     }
     const existingByFloor=new Map();
     for(const fact of graph.facts.values()) {
+        if (retired(graph,fact)) continue;
+        if (fact.authorRevoked?.includes(npcId)) {
+            addKnown(fact.messageId,fact.content);
+            if (fact.authorOriginalContent) addKnown(fact.messageId,fact.authorOriginalContent);
+            continue;
+        }
         if(graph.events.get(fact.eventId)?.npcRepair)continue;
         if(!existingByFloor.has(fact.messageId))existingByFloor.set(fact.messageId,[]);
         existingByFloor.get(fact.messageId).push(fact);
@@ -102,7 +117,11 @@ export async function applyNpcRepair(graph,npcId,decoded) {
     for(const {source,candidates,rejected} of decoded) {
         result.rejected+=rejected;
         const floor=floorOf(source), sourceFloors=source.refs.map(([i])=>i);
-        const eventId='npc-repair:'+JSON.stringify([npcId,source.key,source.stamp]);
+        const baseId='npc-repair:'+JSON.stringify([npcId,source.key,source.stamp]);
+        let eventId = baseId;
+        // Replacing a retired receipt under the same ID would re-enable
+        // every old fact still pointing to that receipt.
+        for (let i=1; graph.events.get(eventId)?.npcRepair?.sourceDeleted; i++) eventId = baseId + '~' + i;
         let seq=0;
         for(const m of candidates) {
             const sig=canonical(m.content);
@@ -120,7 +139,7 @@ export async function applyNpcRepair(graph,npcId,decoded) {
             }
             let id;
             do{id=eventId+':'+(++seq);}while(graph.facts.has(id));
-            const event={id:eventId,messageId:floor,participants:[npcId],trackedNpcs:[npcId],npcRepair:{owner:npcId,sourceKey:source.key,stamp:source.stamp,refs:source.refs.map(r=>[...r]),sourceKind:source.book?'summary':'original',floorRange:floorRange(source),approximate:source.refs.length>1,...(Array.isArray(source.contributingBatches)&&source.contributingBatches.length?{contributingBatches:[...source.contributingBatches]}:{})}};
+            const event={id:eventId,messageId:floor,participants:[npcId],trackedNpcs:[npcId],npcRepair:{owner:npcId,sourceKey:source.key,stamp:source.stamp,swipe:source.swipe,refs:source.refs.map(r=>[...r]),sourceKind:source.book?'summary':'original',floorRange:floorRange(source),approximate:source.refs.length>1,...(Array.isArray(source.contributingBatches)&&source.contributingBatches.length?{contributingBatches:[...source.contributingBatches]}:{})}};
             const fact={id,content:m.content,entities:[npcId],keywords:[],anchor:m.quote,subtle:m.sourceType==='HEARSAY'?false:m.subtle,requiresAbilities:m.sourceType==='HEARSAY'?[]:m.requiresAbilities,isSecret:m.sourceType==='HEARSAY'?false:m.isSecret};
             const grant={npcId,factId:id,sourceType:m.sourceType,sourceNpc:m.sourceNpc,distortedContent:m.heard,learnedAtMsg:floor,noticedCue:m.noticedCue,confidence:m.sourceType==='HEARSAY'?0.65:(source.refs.length>1?0.75:1)};
             const refused=await graph.ingestEvent({event,facts:[fact],epistemicGrants:[grant]},{skipEmbedding:true});

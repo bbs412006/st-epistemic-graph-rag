@@ -30,6 +30,8 @@ export function stripEmbeddingsFromSerialized(serialized) {
     if (!serialized || typeof serialized !== 'object') return {};
     const out = {
         ...(Array.isArray(serialized._floorStamps) ? { _floorStamps: [...serialized._floorStamps] } : {}),
+        ...(Array.isArray(serialized._staleInline) && serialized._staleInline.length
+            ? { _staleInline: serialized._staleInline.map(([floor, hashes]) => [floor, [...hashes]]) } : {}),
         factSeq: Number.isFinite(serialized.factSeq) ? serialized.factSeq : 0,
         ...(Array.isArray(serialized.excludedNpcs) && serialized.excludedNpcs.length ? {excludedNpcs:serialized.excludedNpcs.map(n=>({...n,aliases:[...(n.aliases||[])]}))} : {}),
         npcs: Array.isArray(serialized.npcs) ? serialized.npcs.map(([k, v]) => [k, v ? { ...v } : v]) : [],
