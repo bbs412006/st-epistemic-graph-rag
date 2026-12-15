@@ -55,7 +55,11 @@ const sandbox = {
     jQuery: jquery,
     extension_settings: settings,
     eventSource: { on: (event, handler) => handlers.set(event, handler) },
-    event_types: { CHAT_CHANGED: 'chat_changed', MESSAGE_RECEIVED: 'message_received' },
+    event_types: {
+        CHAT_CHANGED: 'chat_changed', MESSAGE_RECEIVED: 'message_received', MESSAGE_DELETED: 'message_deleted',
+        GENERATION_STARTED: 'generation_started', GENERATION_AFTER_COMMANDS: 'generation_after_commands',
+        GENERATION_ENDED: 'generation_ended',
+    },
     extension_prompt_types: { IN_CHAT: 1 },
     setExtensionPrompt: (key, value) => prompts.set(key, value),
     getRequestHeaders: () => ({}),
@@ -288,4 +292,61 @@ assert.equal(unknownAudience[0].mes, lastAssistant.mes, 'unspecified attendance 
     assert.match(turn3Mem, /<private_memory of="沈星">[\s\S]*9912[\s\S]*<\/private_memory>/, 'secret fact known only to 沈星 must remain isolated inside private_memory');
 }
 
-console.log('[PASS] generation interceptor: legacy history, automatic build prompt, receive ingestion, retrieval trim, stale clearing, and auxiliary exclusion');
+// ST 1.19.1 emits GENERATION_AFTER_COMMANDS before deleting a regenerated
+// answer. On swipe it drops that answer only from coreChat. With consecutive
+// assistant turns, the role of the surviving tail cannot distinguish the two.
+{
+    const makeRow = (mes, is_user = false) => ({ mes, is_user, is_system: false, name: is_user ? 'User' : 'Known NPC', extra: {} });
+    const kept = '<ta_zh>沈星关上箱子。</ta_zh>';
+    const discarded = '<ta_zh>旧分支里顾澄打开窗户。</ta_zh>';
+    const originalRetrieve = graphInstance.retrieveContextForNpc;
+    let recall;
+    graphInstance.retrieveContextForNpc = function (request) {
+        recall = request;
+        return originalRetrieve.call(this, request);
+    };
+    try {
+        for (const [type, native, hidden] of [
+            ['regenerate', true, false],
+            ['regenerate', true, true],
+            ['swipe', true, true],
+            ['regenerate', false, false],
+            ['swipe', false, false],
+        ]) {
+            const label = type + (native ? '-ST' : '-retained-copy') + (hidden ? '-hidden' : '');
+            context.name2 = 'Known NPC';
+            context.chatId = label;
+            context.chat = [makeRow('早先场景。'), makeRow('请继续。', true)];
+            if (hidden) context.chat.push({ ...makeRow('手动隐藏的消息。'), is_system: true });
+            context.chat.push(makeRow(kept), makeRow(discarded));
+            const target = context.chat.length - 1;
+            await handlers.get('chat_changed')();
+            await handlers.get('generation_started')?.(type, {}, false);
+            await handlers.get('generation_after_commands')(type, {}, false);
+            if (native && type === 'regenerate') {
+                context.chat.pop();
+                await handlers.get('message_deleted')(context.chat.length);
+            }
+            const liveBefore = structuredClone(context.chat);
+            const core = context.chat.filter(m => !m.is_system);
+            if (native && type === 'swipe') core.pop();
+            const request = core.map((m, index) => ({ ...m, index }));
+            recall = null;
+            prompts.clear();
+            let aborted = false;
+            await interceptor(request, 8192, () => { aborted = true; }, type);
+            assert.equal(aborted, false, label + ': safe replacement proceeds');
+            assert.deepEqual(request.map(m => m.mes), ['早先场景。', '请继续。', kept], label + ': exclude only the replaced answer');
+            assert.deepEqual(context.chat, liveBefore, label + ': interceptor leaves live branches intact');
+            assert.equal(recall?.currentMsgId, target - 1, label + ': use the actual previous floor as the recall cutoff');
+            assert.match(recall.queryText, /沈星关上箱子/, label);
+            assert.doesNotMatch(recall.queryText, /顾澄打开窗户|手动隐藏/, label);
+            assert.match(prompts.get('epistemic_graph_rag_build'), new RegExp('turn_' + target + '_'), label + ': rebuild at the replacement index');
+            await handlers.get('generation_ended')?.(context.chat.length);
+        }
+    } finally {
+        graphInstance.retrieveContextForNpc = originalRetrieve;
+    }
+}
+
+console.log('[PASS] generation interceptor: legacy history, automatic build prompt, receive ingestion, retrieval trim, stale clearing, auxiliary exclusion, and replacement boundaries');

@@ -632,7 +632,10 @@ let syntheticConsole;
             const key = Symbol.for('transam.history.window');
             const owner = () => {};
             let stepped = true;
-            const cutoff = count => stepped ? Math.floor(Math.max(0, count - 5) / 5) * 5 : Math.max(0, count - 5);
+            const cutoff = count => {
+                const first = Math.max(0, count - mockBridge.historyFloors);
+                return stepped ? Math.floor(first / 5) * 5 : first;
+            };
             owner.recentWindowStart = cutoff;
             sandbox.document[key] = owner;
             const player = mes => ({ name: '玩家', is_user: true, mes, extra: {} });
@@ -803,6 +806,43 @@ let syntheticConsole;
                 await ready(request);
                 assert.deepEqual(request.messages.map(m => m.content), before, reason);
             }
+            // The final request must still contain the selected story, even
+            // if the same sentence remains in a summary or raw backup.
+            let incomplete = 0;
+            context.stopGeneration = () => { incomplete++; };
+            for (const reason of ['budget', 'truncated', 'summary', 'older-copy', 'switched', 'quiet-overlap', 'cue-removed']) {
+                await run();
+                const request = makeOrder();
+                const latest = request.messages.find(m => m.__taFloor === 2);
+                const full = latest.content;
+                request.messages.unshift({role:'system', content:'长期记忆：' + full});
+                latest.__taRawContentBeforeTransform = full;
+                if (reason === 'quiet-overlap') await sandbox.epistemicGraphInterceptor([], 8192, () => {}, 'quiet');
+                if (reason === 'cue-removed') request.messages = request.messages.filter(m => !m.content.includes('本轮接续'));
+                if (['budget', 'quiet-overlap', 'cue-removed'].includes(reason)) request.messages.splice(request.messages.indexOf(latest), 1);
+                if (reason === 'truncated') latest.content = '<ta_zh>广播念出</ta_zh>';
+                if (reason === 'summary') latest.__taHistoryCompacted = true;
+                if (reason === 'older-copy') latest.__taFloor = 0;
+                if (reason === 'switched') context.chat[2].swipe_id = 1;
+                const count = incomplete;
+                await ready(request);
+                assert.equal(incomplete, count + 1, reason);
+                assert.equal(request.messages.length, 0, '不向不完整的请求回灌聊天原文');
+                assert.equal(prompts.get('epistemic_graph_perspective'), '');
+                context.chat[2].swipe_id = 0;
+            }
+            delete context.stopGeneration;
+            await run();
+            const withImage = makeOrder();
+            const attached = withImage.messages.find(m => m.__taFloor === 2);
+            attached.content = [{type:'text', text:'沈星：' + attached.content},
+                {type:'image_url',image_url:{url:'data:image/png,example'}}];
+            await ready(withImage);
+            assert.ok(withImage.messages.includes(attached), '带图和前缀的完整正文仍能发出');
+            const unwrapped = makeOrder();
+            unwrapped.messages.find(m => m.__taFloor === 2).content = '广播念出了七码。';
+            await ready(unwrapped);
+            assert.ok(unwrapped.messages.length, '只清理正文标签不会误拦');
             context.chat[2].swipe_id = 1;
             assert.equal(bridgeRows().length, 0);
             context.chat[2].swipe_id = 0;
@@ -826,6 +866,73 @@ let syntheticConsole;
                 assert.equal(context.chat.length, 2);
                 assert.doesNotMatch(JSON.stringify(bridgeRows()), /已弃用/);
             }
+            // 普通发送。三红从深度 2 开始移除旧简报，酒馆可在正则之后为最近的回复添加推理前缀。
+            // 简报内提及的标签不能吞掉后面的正文，也不能让真实心声进入下一轮。
+            const step = i => '沈星把木盒放上第' + i + '级台阶。';
+            for (const [size, mode] of [[5, 'manual'], [8, 'follow'], [12, 'scene']]) {
+                mockBridge.historyFloors = size;
+                cfg.speakerMode = mode;
+                await fresh('latest-action-' + size);
+                for (let i = 0; i <= 14; i += 2) {
+                    const row = reply(step(i), empty);
+                    if (i === 10 || i === 14) {
+                        const tag = i === 10 ? '<ta_npc_inner>' : '<ta_user_record>';
+                        row.mes = '<ta_plan>计划标记：稍后写' + tag + '，正文 <ta_zh> 不采用草稿动作。</ta_plan>\n' + row.mes;
+                    }
+                    if (i === 12) row.mes += '<ta_npc_inner>沈星：未闭合的私语<ta_zh>错层私语</ta_zh>';
+                    await send(i, row);
+                    context.chat.push(player(current));
+                    if (i < 10) continue;
+                    const rows = context.chat.map((m, floor) => ({
+                        ...m, mes_id: floor, mes: floor < i ? m.mes.replace(/^<ta_plan>.*?<\/ta_plan>\s*/, '') : m.mes
+                    }));
+                    if (i === 12) rows[i].mes = '<think>思考标记：<ta_zh>草稿动作</ta_zh>，使用「<ta_inner>」。</think>\n' + rows[i].mes;
+                    await sandbox.epistemicGraphInterceptor(rows, 8192, () => {}, 'normal');
+                    const sent = await outgoing(...rows.map(m => ({
+                        role: m.is_user ? 'user' : 'assistant', __taFloor: m.mes_id, content: m.mes
+                    })));
+                    const label = mode + ' 保留 ' + size + ' 楼，普通发送 #' + (i + 1);
+                    const actions = JSON.parse(sent).filter(m => m.role === 'assistant').slice(-2);
+                    const recentCopies = bridgeRows();
+                    for (const [at, floor] of [i - 2, i].entries()) {
+                        assert.ok(actions[at]?.content.includes(step(floor)), label + ' 正文缺少 #' + floor);
+                        assert.ok(recentCopies.some(m => m.floor === floor && m.content.includes(step(floor))),
+                            label + ' 近期记录缺少 #' + floor);
+                    }
+                    assert.doesNotMatch(sent + JSON.stringify(recentCopies),
+                        /计划标记|思考标记|草稿动作|隐藏心声|私语|ta_graph_delta/, label);
+                    assert.match(context.chat[i].mes, /隐藏心声/, '不修改原始聊天');
+                }
+            }
+            cfg.speakerMode = 'manual';
+            mockBridge.historyFloors = 5;
+            await fresh('writer-continued-parts');
+            const partial = '<ta_zh>交回船票。</ta_zh>';
+            const second = '<ta_zh>收起钥匙。</ta_zh>';
+            await send(0, assistant(partial + second));
+            context.chat.push(player(current));
+            const shortened = [{ ...context.chat[0], mes: partial }, { ...context.chat[1] }];
+            await sandbox.epistemicGraphInterceptor(shortened, 8192, () => {}, 'normal');
+            const pack = content => outgoing(
+                { role:'system', content:prompts.get('epistemic_graph_perspective') },
+                { role:'assistant', __taFloor:0, content },
+                { role:'user', content:current });
+            assert.equal(await pack(partial), '[]', '酒馆的副本在拦截器前已经少了一段');
+            await run();
+            assert.notEqual(await pack(partial + second), '[]');
+            context.chat[0].mes = '{{char}}收起钥匙。';
+            await run();
+            assert.notEqual(await pack('沈星收起钥匙。'), '[]', '普通文本与宏展开');
+            await run();
+            assert.equal(await pack(''), '[]', '普通文本楼同样需要保护');
+            await fresh('private-in-shared-fact');
+            const polluted = '沈星接过船票。<ta_npc_inner>沈星：鹿鸣908</ta_npc_inner>她递回凭证。';
+            await send(0, assistant(delta(polluted)));
+            context.chat.push(player(current));
+            await run();
+            assert.ok(facts().includes('沈星接过船票。她递回凭证。'));
+            assert.doesNotMatch(facts().join('') + prompts.get('epistemic_graph_rag'), /鹿鸣908/);
+            assert.match(context.chat[0].mes, /鹿鸣908/);
             await fresh('unverified-summary');
             const secretCode = '翠鸟901';
             const shared = '顾澄看着海面。';

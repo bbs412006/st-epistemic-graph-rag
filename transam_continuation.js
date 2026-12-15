@@ -4,9 +4,34 @@
 // second <ta_record>. Keep all the existing trailing-audit and tag cleanup.
 const MARK = '/* haro-bridge v1 preserve-continued-segments */';
 
+// A writing brief can mention a literal opening tag. It must not pair with
+// the end of a real panel after </ta_plan> and swallow the preceding action.
+// The console cleans assistant messages first. The kernel then applies its
+// own formatter to chat completions and Google. Keep both sets of switches.
+function boundPlanTags(source, isConsole = false) {
+    const marker = isConsole ? '/* haro-bridge v1 P25-console-plan-boundaries */' : '/* haro-bridge v1 P25-plan-boundaries */';
+    const anchor = isConsole ? 'function enforceNpcInnerOff(data) {' : 'function sanitizeAssistantTextForFormatGuard(rawText, flags, effMvuMode) {';
+    const start = source.indexOf(anchor);
+    const end = source.indexOf(isConsole ? 'function isCotSlotSelfCheck(' : 'function sanitizeExternalMvuSystemTextForFormatGuard(', start);
+    if (source.includes(marker) || start < 0 || end < 0 || start !== source.lastIndexOf(anchor)) return source;
+    const original = source.slice(start, end);
+    const lt = isConsole ? '(?:<|&lt;|&#0*60;|&#x0*3c;)' : '<';
+    const gt = isConsole ? '(?:>|&gt;|&#0*62;|&#x0*3e;)' : '>';
+    const bounded = '(?:(?!' + lt + '\\/(?:ta|tw)_plan\\s*' + gt + ')[\\s\\S])*?';
+    let patched = original;
+    for (const name of isConsole ? ['inner', 'npc_inner'] : ['time', 'inner', 'npc_inner', 'hub', 'choices']) {
+        const pattern = '/<(?:ta|tw)_' + name + '\\b[^>]*>[\\s\\S]*?' + lt + '\\/(?:ta|tw)_' + name + '\\s*' + gt + '/gi';
+        patched = patched.replace(pattern, () => pattern.replace('[\\s\\S]*?', bounded));
+    }
+    if (patched === original) return source;
+    return source.slice(0, start) + marker + (original.includes('\r\n') ? '\r\n' : '\n') +
+        (isConsole ? '' : '    ') + patched + source.slice(end);
+}
+
 export function patchContinuation(source) {
-    if (source.includes(MARK) || !source.includes('function taConvergeDuplicateStoryAndAuditDrafts(')) return source;
-    let result = source;
+    if (!source.includes('function taConvergeDuplicateStoryAndAuditDrafts(')) return source;
+    let result = boundPlanTags(source);
+    if (source.includes(MARK)) return result;
     function replaceOnce(anchor, replacement) {
         if (result.split(anchor).length !== 2) {
             throw new Error('未能唯一定位三红续写清理逻辑，请核对内核版本。');
@@ -53,7 +78,28 @@ export function mergeClosedContinuation(original, received) {
     const parts = bodies(received);
     if (!parts.length) return null;
     const norm = text => text.replace(/\s+/g, ' ').trim();
-    const prefix = prior.every((p,i) => parts[i] && norm(parts[i][1]) === norm(p[1]));
+    /* haro-bridge v1 P25-visible-prefix */
+    // ST appends to the prompt copy, where private panels may already have
+    // been removed. Compare all public prose but always keep the local source.
+    const sameBody = (before, after) => {
+        const visible = norm(after);
+        if (norm(before) === visible) return true;
+        if (!visible) return false;
+        const stack = [];
+        let start = 0, text = '';
+        for (const m of before.matchAll(/<(\/?)((?:ta|tw)_(?:npc_inner|inner|mind|user_record))\b[^>]*>/gi)) {
+            const tag = m[2].toLowerCase();
+            if (!m[1]) {
+                if (!stack.length) text += before.slice(start, m.index);
+                stack.push(tag);
+            } else {
+                if (stack.pop() !== tag) return false;
+                if (!stack.length) start = m.index + m[0].length;
+            }
+        }
+        return !stack.length && norm(text + before.slice(start)) === visible;
+    };
+    const prefix = prior.every((p,i) => parts[i] && sameBody(p[1], parts[i][1]));
     if (prefix && parts.length === prior.length) return null;
     let offset = 0;
     if (received.startsWith(original)) {
@@ -112,7 +158,21 @@ function protectClosedContinuation(id, type) {
 }
 
 export function patchContinueEvents(source) {
-    if (source.includes('function protectClosedContinuation(') || !source.includes('let planContinueRun = null;')) return source;
+    source = boundPlanTags(source, true);
+    if (source.includes('function protectClosedContinuation(')) {
+        // Only replace the unmodified 1.4.7 merger. Its event handlers and
+        // the rest of the user's console remain untouched.
+        const blocks = source.match(/^function mergeClosedContinuation\(original, received\) \{[\s\S]*?\n\}/gm);
+        if (blocks?.length !== 1) return source;
+        const old = blocks[0], lf = old.replace(/\r\n/g, '\n');
+        if (lf.length !== 2360) return source;
+        let hash = 2166136261;
+        for (let i = 0; i < lf.length; i++) hash = Math.imul(hash ^ lf.charCodeAt(i), 16777619);
+        if ((hash >>> 0) !== 0x02fa747c) return source;
+        return source.replace(old, () => mergeClosedContinuation.toString()
+            .replace(/\r?\n/g, old.includes('\r\n') ? '\r\n' : '\n'));
+    }
+    if (!source.includes('let planContinueRun = null;')) return source;
     function edit(needle, text) {
         if (source.split(needle).length !== 2) throw new Error('无法定位三红续写事件，请核对控制台版本。');
         source = source.replace(needle, () => text);

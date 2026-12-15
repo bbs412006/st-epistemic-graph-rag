@@ -228,6 +228,7 @@ let pendingTransamSync = null;
 let invalidatedTransamBatches = [];
 let lastTokenBreakdown = null;
 let lastInterceptorSnapshot = null;
+let regenerationSource = null;
 // An optional TRANS-AM plan belongs to this exact outgoing object, never the next quiet/parallel call.
 const storyPlans = new WeakMap();
 let pendingRecallContext = null;
@@ -1485,8 +1486,11 @@ function stopMemoryJob() {
     setMemoryProgress('正在停止；当前操作返回后即可继续');
 }
 
-function clearGenerationPrompts() {
-    if (lastInterceptorSnapshot) lastInterceptorSnapshot.recentRows = [];
+function clearGenerationPrompts(retireTurn = true) {
+    if (retireTurn && lastInterceptorSnapshot) {
+        lastInterceptorSnapshot.recentRows = [];
+        lastInterceptorSnapshot.latestStory = null;
+    }
     setExtensionPrompt(PERSPECTIVE_TAG, '', extension_prompt_types.IN_CHAT, 1);
     setExtensionPrompt(PROMPT_TAG, '', extension_prompt_types.IN_CHAT, 1);
     setExtensionPrompt(BUILD_PROMPT_TAG, '', extension_prompt_types.IN_CHAT, 1);
@@ -1679,7 +1683,11 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
     const taPresence = detectTransAmPresence(getContext(), globalThis);
     const presetCalendar = usesTransAmCalendar(taPresence);
     const rawFacts = Array.isArray(payload.facts) ? payload.facts : [];
-    const usableFacts = rawFacts.filter(f => typeof f?.content === 'string' && f.content.trim());
+    // A model can quote a whole paragraph (including an inner panel) as
+    // witnessed evidence. Such a panel is never part of a shared fact.
+    const usableFacts = rawFacts.filter(f => typeof f?.content === 'string')
+        .map(f => ({ ...f, content: stripPrivatePanels(f.content) }))
+        .filter(f => f.content.trim());
     // An inline presence-only event may have already applied commitments, relations and
     // profile changes. Supplement it in place so these independent updates survive.
     const supplement = options.silent && existing?.metadataOnly &&
@@ -2122,7 +2130,7 @@ function samePerspective(captured, ctx) {
 }
 
 const perspectiveChanged = '发言角色已改变，本轮已停止。请确认当前角色后重新生成。';
-function discardStalePrompt(data, ctx, epoch) {
+function discardStalePrompt(data, ctx, epoch, reason = perspectiveChanged) {
     // The old perspective may already be mixed into ST's messages. Removing
     // only our prompt slot (or throwing inside the event bus) cannot undo it.
     if (data.messages === ctx?.chat) data.messages = [];
@@ -2132,7 +2140,7 @@ function discardStalePrompt(data, ctx, epoch) {
     clearGenerationPrompts();
     pendingRecallContext = null;
     ctx?.stopGeneration?.();
-    toast(perspectiveChanged, 'warning');
+    toast(reason, 'warning');
 }
 
 /* ---------------------------- 拦截器 ------------------------------ */
@@ -2140,6 +2148,10 @@ function discardStalePrompt(data, ctx, epoch) {
 // Consume the whole panel, including an unfinished tail, without changing the
 // live row. Preserve only simple, well-formed panels for the ownership check.
 function stripPrivatePanels(text, checkOwner = false) {
+    // A brief or a reasoning prefix can mention an opening tag literally.
+    // Remove complete blocks before parsing private panels. Do not reset an
+    // unfinished private panel at a story tag: it may itself contain <ta_zh>.
+    text = text.replace(/<((?:ta|tw)_plan|thinking|think|thought|cot|\w+_cot)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
     const tags = /<(\/?)((?:ta|tw)_(?:npc_inner|inner|mind|user_record))\b[^>]*>/gi;
     const stack = [];
     let start = 0, cursor = 0, simple = true, out = '';
@@ -2402,6 +2414,10 @@ async function releaseRecentGhosts(type, options, dryRun) {
     if (dryRun || !s.enabled || !ASSISTANT_GENERATION_TYPES.has(type)) return;
     const ctx = getContext();
     if (!ctx?.chatId || !ctx.chat?.length) return;
+    // SillyTavern removes a regenerated answer from live chat before the
+    // interceptor runs. A swipe only removes it from the generation copy.
+    regenerationSource = type === 'regenerate'
+        ? { chatId: ctx.chatId, length: ctx.chat.length, previous: ctx.chat.at(-2) } : null;
     const first = recentNarrativeStart(detectTransAmPresence(ctx, globalThis), ctx.chat, type, s);
     if (first === null) return;
     const restored = restoreRecentHaroHiddenFloors(ctx, first, { updateDom: setDomMessageGhost });
@@ -2410,7 +2426,7 @@ async function releaseRecentGhosts(type, options, dryRun) {
     }
 }
 
-const finalTurnCue = '[TA_DYNAMIC] 本轮接续：从当前分支最后的动作、位置与物品归属接起。玩家已经做了什么、说了什么，与尚未表露的意图分开处理。只写各人据其所知会有的反应，遵守三红本轮输出规则。';
+const finalTurnCue = '[TA_DYNAMIC] 本轮接续：从当前分支最近一条正文结尾的动作、位置和物品归属接起，再回应玩家本轮输入。旧摘要、记忆或建议与正文冲突时，以最近正文为准，不重演已完成的动作。区分玩家言行与未表露的意图，只写各人据其所知会有的反应，遵守三红本轮输出规则。';
 function writerBoundary(rows, audience, single) {
     const lines = [
         '[哈啰 · 近期正文与角色认知] 近期全文供作者接续。记忆未摘录的亲历仍然有效，没说出口的想法只属于本人。',
@@ -2474,6 +2490,87 @@ function recentWriterText(text, continuing = false) {
         return opening + (record ? '' : body.replace(/"(?:\\[\s\S]|[^"\\])*(?:"|\\?$)|[^"{}[\],:\s]+/g, value =>
             value.startsWith('"') ? (/^"(?:\\[\s\S]|[^"\\])*"$/.test(value) ? '""' : '"') : '0'));
     });
+}
+
+// Verify the selected branch against the actual assistant content, not a
+// matching sentence in memory, a recap, or the preset's pre-transform copy.
+// Never inject a second copy from live chat: that would bypass prompt-only
+// regexes and the host's context budget.
+function storySegments(text) {
+    const normalize = s => s.replace(/[\s¦\u200b\ufeff]+/g, '');
+    const parts = Array.from(text.matchAll(/<((?:ta|tw)_zh)\b[^>]*>([\s\S]*?)(?:<\/\1\s*>|$)/gi),
+        m => normalize(m[2])).filter(Boolean);
+    // Plain replies and prompt-only regexes that unwrap the story are valid.
+    // A standalone panel, archive or graph block is never a replacement.
+    if (!parts.length && !/<\/?(?:ta_|tw_|graph_op\b)/i.test(text)) {
+        const plain = normalize(text);
+        if (plain) return [plain];
+    }
+    return parts;
+}
+
+function latestStoryForTurn(raw, start, end, chat, floors, type) {
+    if (start === null) return null;
+    for (let floor = end - 1; floor >= start; floor--) {
+        const live = raw[floor];
+        if (!live || live.is_system || live.is_user || live.extra?.tool_invocations?.length ||
+            live.extra?.type === 'narrator') continue;
+        const copy = chat[floors.lastIndexOf(floor)];
+        const text = !copy?.is_user && !copy?.is_system && typeof copy?.mes === 'string' ? copy.mes : '';
+        // Only require the visible, sanitized prose. In case the host already
+        // dropped the row, use the selected source for detection only.
+        let parts = storySegments(text);
+        const source = rowData(live).text;
+        if (typeof source !== 'string') continue;
+        if (text !== source) {
+            const original = storySegments(recentWriterText(source));
+            // An entire continued segment or the end of an action may have
+            // disappeared before the interceptor even received the copy.
+            if (original.length > parts.length || (original.length && original.length === parts.length &&
+                original.some((part, i) => part !== parts[i] && part.includes(parts[i])))) parts = original;
+        }
+        if (parts.length) return { floor, parts, type, swipe: live.swipe_id ?? 0, stamp: floorStamp(live) };
+    }
+    return null;
+}
+
+// Only compare literal portions of macros. ST can expand them between the
+// interceptor and the prompt, and evaluating them twice could change state.
+function matchesStoryPart(value, wanted) {
+    if (value === wanted) return true;
+    if (!wanted.includes('{{')) return value.includes(wanted);
+    let at = 0;
+    for (const literal of wanted.split(/\{\{[^{}]+\}\}/)) {
+        if (!literal) continue;
+        const index = value.indexOf(literal, at);
+        if (index < 0) return false;
+        at = index + literal.length;
+    }
+    return at > 0;
+}
+
+function hasLatestStory(messages, expected, raw) {
+    const row = raw[expected.floor];
+    if (!row || row.is_system || row.is_user || (row.swipe_id ?? 0) !== expected.swipe ||
+        floorStamp(row) !== expected.stamp) return false;
+    let remaining = expected.parts.length;
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i];
+        if (m.role !== 'assistant' || m.tool_calls?.length || m.tool_call_id ||
+            m.__taHistoryCompacted || m.__taHistoryBackfilled) continue;
+        const text = Array.isArray(m.content)
+            ? m.content.filter(part => part?.type === 'text').map(part => part.text).join('') : m.content;
+        if (typeof text !== 'string' || !text.trim()) continue;
+        if (Number.isInteger(m.__taFloor) && m.__taFloor !== expected.floor) return false;
+        const parts = storySegments(recentWriterText(text));
+        for (let j = parts.length - 1; j >= 0; j--) {
+            if (!matchesStoryPart(parts[j], expected.parts[remaining - 1])) continue;
+            if (--remaining === 0) return true;
+        }
+        // Unmarked provider prefills may follow the actual assistant row.
+        if (m.__taFloor === expected.floor && remaining === expected.parts.length) return false;
+    }
+    return false;
 }
 
 // Use the full cast, even if only four characters fit the recall budget.
@@ -2560,8 +2657,8 @@ function historySummary(chatId, floor, summary) {
 }
 
 globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort, type) {
-    clearGenerationPrompts();
     const s = getSettings();
+    clearGenerationPrompts(!s.enabled || ASSISTANT_GENERATION_TYPES.has(type));
     if (!s.enabled) {
         pendingRecallContext = null;
         generationEpoch++;
@@ -2571,6 +2668,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     if (!ASSISTANT_GENERATION_TYPES.has(type) || !Array.isArray(chat) || chat.length === 0) return;
     pendingRecallContext = null;
     const myEpoch = ++generationEpoch;
+    const prior = regenerationSource;
+    regenerationSource = null;
 
     await waitForWriteQueue(2500);
     if (myEpoch !== generationEpoch) return;
@@ -2600,7 +2699,12 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     const lastRealIdx = rawChat.findLastIndex(m => !m?.is_system);
     const tailIsAssistant = lastRealIdx >= 0 && !rawChat[lastRealIdx]?.is_user;
-    const replacing = type === 'swipe' || type === 'regenerate';
+    // In a run of consecutive assistant messages, removing the new tail
+    // twice would discard the last action that still belongs to this branch.
+    const alreadyRemoved = type === 'regenerate' && prior?.chatId === startChatId &&
+        prior.length === rawChat.length + 1 && prior.previous === rawChat.at(-1);
+    const historyType = alreadyRemoved ? 'normal' : type;
+    const replacing = historyType === 'swipe' || historyType === 'regenerate';
     // Some clients keep the replaced answer in the generation copy. Exclude
     // only a verified trailing copy, before it can influence the recall query.
     const lastCopy = chat.at(-1);
@@ -2612,7 +2716,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const totalMessages = chat.length;
     const tailRawMsg = rawChat.length ? rawChat[rawChat.length - 1] : null;
     const tailIsEmptyAssistantPlaceholder = Boolean(tailRawMsg && !tailRawMsg.is_user && !tailRawMsg.is_system && !String(tailRawMsg.mes || '').trim());
-    const targetFloor = ((type === 'swipe' || type === 'regenerate' || type === 'continue') && tailIsAssistant)
+    const targetFloor = ((replacing || type === 'continue') && tailIsAssistant)
         ? lastRealIdx
         : (tailIsEmptyAssistantPlaceholder ? (rawChat.length - 1) : (rawChat.length || totalMessages));
     const retrievalMsgId = type === 'continue' ? targetFloor : Math.max(0, targetFloor - 1);
@@ -2688,7 +2792,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         return;
     }
 
-    const firstNarrative = recentNarrativeStart(detectTransAmPresence(context, globalThis), rawChat, type, s);
+    const firstNarrative = recentNarrativeStart(detectTransAmPresence(context, globalThis), rawChat, historyType, s);
     const recentNarrativeFloors = new Set();
     const recentRows = [];
     // Strip graph markup from outbound generation copy only after async checks pass.
@@ -2717,6 +2821,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         if (mes !== chat[i]?.mes) chat[i] = { ...chat[i], mes };
     }
 
+    const latestStory = latestStoryForTurn(rawChat, firstNarrative,
+        replacing ? targetFloor : rawChat.length, chat, precomputedFloors, type);
     const coordinated = transamWindowCoordinated(context, s);
     // K7: 协调模式下采用三红历史窗口楼层数作为遮蔽/缓存参考边界
     const effectiveWindow = (coordinated && Number.isInteger(taPresence.historyFloors) && taPresence.historyFloors > 0)
@@ -2868,8 +2974,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     if (isSceneMode) {
         if (scenePrompt) {
-            injectedMemoryText = scenePrompt;
-            setExtensionPrompt(PROMPT_TAG, scenePrompt, extension_prompt_types.IN_CHAT, 1);
+            injectedMemoryText = stripPrivatePanels(scenePrompt);
+            setExtensionPrompt(PROMPT_TAG, injectedMemoryText, extension_prompt_types.IN_CHAT, 1);
         }
     } else if (
         !activeFacts.length &&
@@ -2907,8 +3013,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         if (emittedFacts.length) {
             injectedFactsByNpc.set(resolvedNpc, emittedFacts);
         }
-        injectedMemoryText = prompt;
-        setExtensionPrompt(PROMPT_TAG, prompt, extension_prompt_types.IN_CHAT, 1);
+        injectedMemoryText = stripPrivatePanels(prompt);
+        setExtensionPrompt(PROMPT_TAG, injectedMemoryText, extension_prompt_types.IN_CHAT, 1);
         if (s.debugLog) {
             console.log(MODULE, `注入 | 角色=${resolvedNpc} | 召回=${activeFacts.length} | 实际注入=${emittedFacts.length} | 楼层=${totalMessages} | 裁剪=${cutoff}\n` + prompt);
         }
@@ -2959,6 +3065,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         sceneHistoryFloors,
         recentNarrativeFloors,
         recentRows,
+        historyType,
+        latestStory,
         chatLength: rawChat.length,
         perspectiveText,
         isSceneMode,
@@ -3227,7 +3335,7 @@ async function filterOutgoingArchive(data) {
         const snap = lastInterceptorSnapshot?.chatId === chatId ? lastInterceptorSnapshot : null;
         const snapWindowFloors = snap?.windowFloors instanceof Set ? snap.windowFloors : null;
         const writerStart = snap?.recentNarrativeFloors?.size && snap.epoch === startEpoch
-            ? recentNarrativeStart(detectTransAmPresence(liveCtx, globalThis), rawChat, data.type, liveSettings)
+            ? recentNarrativeStart(detectTransAmPresence(liveCtx, globalThis), rawChat, snap.historyType, liveSettings)
             : null;
         let lastUserIdx = -1;
         for (let i = data.messages.length - 1; i >= 0; i--) {
@@ -3361,6 +3469,16 @@ async function filterOutgoingArchive(data) {
         if (data.messages.some(m => m?.__taHistoryBackfilled)) {
             data.messages = scopeHistoryBackfill(data.messages, audience, rawChat, chatId);
         }
+    }
+
+    const expected = captured?.latestStory;
+    if (writing && expected && captured.chatId === chatId && captured.epoch === startEpoch &&
+        expected.type === (data.type || 'normal') &&
+        data.messages.some(m => typeof m.content === 'string' && (m.content.includes(finalTurnCue) ||
+            /<ta_rule_(?:haro_memory|execution_lock|output_contract|core)\b/.test(m.content))) &&
+        (liveCtx.chat.length !== captured.chatLength || !hasLatestStory(data.messages, expected, liveCtx.chat))) {
+        return discardStalePrompt(data, ctx, startEpoch,
+            '未在本轮请求中找到完整的上一楼正文，已停止生成。请检查当前分支、上下文额度和提示词正则后重试。');
     }
 
     const recentStart = arrangeNarrative(data, chatId);
@@ -6745,6 +6863,7 @@ jQuery(async () => {
 
         if (event_types.GENERATION_ENDED) {
             eventSource.on(event_types.GENERATION_ENDED, () => {
+                regenerationSource = null;
                 clearGenerationPrompts();
                 settlePendingRecallFallback('generation_ended', null);
             });
@@ -6756,6 +6875,7 @@ jQuery(async () => {
         }
         if (event_types.GENERATION_STOPPED) {
             eventSource.on(event_types.GENERATION_STOPPED, () => {
+                regenerationSource = null;
                 pendingRecallContext = null;
                 clearGenerationPrompts();
             });

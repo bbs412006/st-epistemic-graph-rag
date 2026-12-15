@@ -51,9 +51,11 @@ async function restart(){const c=rows(ctx.chatId);c.chat=structuredClone(ctx.cha
 const put=async(row,how='rx',idx=ctx.chat.length)=>{ctx.chat[idx]=row;await runtime.fire(how,idx)};
 const erase=async idx=>{ctx.chat.splice(idx,1);await runtime.fire('del',idx)};
 async function prepare(type='normal'){
- const copy=structuredClone(ctx.chat);
+ // History projection can remove old placeholders before ST builds messages.
+ // TRANS-AM tags the original floor, never the index in that shorter copy.
+ const copy=structuredClone(ctx.chat).map((m,mes_id)=>({...m,mes_id}));
  await runtime.env.epistemicGraphInterceptor(copy,8192,()=>{},type);
- const messages=copy.map((m,floor)=>({role:m.is_user?'user':'assistant',content:m.mes,__taFloor:floor}));
+ const messages=copy.map(m=>({role:m.is_user?'user':'assistant',content:m.mes,__taFloor:m.mes_id}));
  for(const [key,content] of runtime.prompts)if(content)messages.unshift({role:'system',content,key});
  const outgoing={type,messages};await runtime.fire('out',outgoing);
  return {all:outgoing.messages.map(m=>m.content).join('\n'),memory:outgoing.messages.filter(m=>m.key==='epistemic_graph_rag').map(m=>m.content).join(''),body:outgoing.messages.filter(m=>!m.key).map(m=>m.content).join('\n')};

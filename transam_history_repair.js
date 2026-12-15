@@ -176,9 +176,69 @@ function edits(source) {
     };
 }
 
+// A title, attachment or external formatter can change the prompt copy of a
+// recent reply. If ST also trimmed its preceding turns, no earlier match may
+// bound the old-history search. In that case a shared recap proves nothing.
+function protectRecentRecaps(source) {
+    const marker = '/* haro-bridge v1 P25-recent-recaps */';
+    if (source.includes(marker)) return source;
+    const { edit, done } = edits(source);
+    edit('    const projected = new Map();',
+        '    ' + marker + '\n    const unmatchedRecaps = new Set();\n    const projected = new Map();');
+    edit('      if (index < 0) continue;\n      messages[index].__taFloor = row.message_id;',
+        `      if (index < 0) {
+        if (cutoff && row.role === 'assistant' && typeof original(row) === 'string') {
+          const recap = recordParts(original(row));
+          if (recap) unmatchedRecaps.add(normalizeHistory(recap));
+        }
+        continue;
+      }
+      messages[index].__taFloor = row.message_id;`);
+    edit('    return {end, firstRow, firstMessage};', '    return {end, firstRow, firstMessage, unmatchedRecaps};');
+    edit('      const mIdx = findMatchingMsgIndex(data.messages, cursor, row, forms, summary, recent.end);',
+        "      const fallback = recent.unmatchedRecaps.size && recent.unmatchedRecaps.has(normalizeHistory(summary)) ? '' : summary;\n" +
+        '      const mIdx = findMatchingMsgIndex(data.messages, cursor, row, forms, fallback, recent.end);');
+    return done();
+}
+
+// ST removes the old answer before assembling a regenerate request. Some
+// clients leave it in the live chat, as ST does on swipe. Never infer which
+// one happened just from the last role: two assistants can speak in a row.
+function protectRegeneratedTail(source) {
+    const marker = '/* haro-bridge v1 P25-regenerated-tail */';
+    if (source.includes(marker) || !source.includes('  const onBbsGenStarted =')) return source;
+    const { edit, done } = edits(source);
+    const compact = '  const compactPromptMessages = data => {';
+    edit(compact, '  ' + marker + `
+  let regenerationSource = null;
+  const rememberRegeneration = type => {
+    const current = context();
+    const chat = current.chat;
+    regenerationSource = type === 'regenerate' && chat?.length >= 2 && !chat.at(-1)?.is_user
+      ? { chatId: current.getCurrentChatId?.(), length: chat.length, previous: chat.at(-2) } : null;
+  };
+` + compact);
+    edit("    const replacingReply = (data.type === 'swipe' || data.type === 'regenerate') && rows.at(-1)?.role === 'assistant';",
+        `    const current = context();
+    const chat = current.chat || [];
+    const prior = regenerationSource;
+    const alreadyRemoved = data.type === 'regenerate' && prior && prior.chatId === current.getCurrentChatId?.() &&
+      chat.length === rows.length && prior.length === chat.length + 1 && prior.previous === chat.at(-1);
+    const replacingReply = (data.type === 'swipe' || (data.type === 'regenerate' && !alreadyRemoved)) &&
+      rows.at(-1)?.role === 'assistant';`);
+    edit('    const chat = context().chat || [];\n    let cursor = 0;', '    let cursor = 0;');
+    const start = "    if (stopped || dryRun || type === 'quiet' || type === 'impersonate') return;";
+    edit(start, start + '\n    rememberRegeneration(type);');
+    for (const hook of ['onBbsChatChanged', 'onBbsGenEnded']) {
+        const head = '  const ' + hook + ' = () => {';
+        edit(head, head + '\n    regenerationSource = null;');
+    }
+    return done();
+}
+
 export function patchFoldedHistory(source) {
     const marker = '/* haro-bridge v1 P24-folded-history */';
-    if (source.includes(marker)) return source;
+    if (source.includes(marker)) return protectRegeneratedTail(protectRecentRecaps(source));
     const { edit, done } = edits(source);
     edit("      if (row.role !== 'assistant') continue;\n      if (block(original(row), 'ta_user_record')) return row;",
         "      if (row.role !== 'assistant') continue;\n" +
@@ -217,7 +277,7 @@ export function patchFoldedHistory(source) {
     edit('backup: summary ? { version: 1, original: source, compact: next } : undefined',
         "backup: summary ? { version: 2, original: source, compact: next, swipe: live?.swipe_id ?? 0,\n" +
         "            pair: row.role === 'user' ? pairStamp(findUserRecordRow(rows, i)) : null } : undefined");
-    return done();
+    return protectRegeneratedTail(protectRecentRecaps(done()));
 }
 
 // Keep transport availability distinct from a completed tool call. The private

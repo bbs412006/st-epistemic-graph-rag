@@ -152,7 +152,9 @@ if (fs.existsSync(file) || process.argv[2]) {
     if (previous) {
         const hasUi = previous.extensions.tavern_helper.scripts.some(s => s.content.includes('P22-history-ui'));
         const hasSummaryFix = summaryScript(previous).content.includes(summaryMarker);
-        const hasRepairs = ['P24-folded-history', 'P24-history-console', 'P24-draw-feedback', 'preserve-continued-segments']
+        const hasRepairs = ['P24-folded-history', 'P24-history-console', 'P24-draw-feedback', 'preserve-continued-segments',
+            'P25-recent-recaps', 'P25-regenerated-tail', 'P25-plan-boundaries', 'P25-console-plan-boundaries',
+            'P25-visible-prefix']
             .every(marker => previous.extensions.tavern_helper.scripts.some(s => s.content.includes(marker)));
         const upgraded = await upgradeHistoryFile(JSON.stringify(previous));
         assert.equal(upgraded.historyUiChanged, !hasUi);
@@ -205,6 +207,11 @@ if (fs.existsSync(file) || process.argv[2]) {
     assert.ok(scripts.some(s => s.content.includes('P24-folded-history')));
     assert.ok(scripts.some(s => s.content.includes('P24-draw-feedback')));
     assert.ok(scripts.some(s => s.content.includes('preserve-continued-segments')));
+    assert.ok(scripts.some(s => s.content.includes('P25-recent-recaps')));
+    assert.ok(scripts.some(s => s.content.includes('P25-regenerated-tail')));
+    assert.ok(scripts.some(s => s.content.includes('P25-plan-boundaries')));
+    assert.match(consoleScript, /P25-console-plan-boundaries/);
+    assert.match(consoleScript, /P25-visible-prefix/);
     assert.match(consoleScript, /P24-history-console/);
     assert.ok(scripts.some(s => s.content.includes('/* haro private decision transport */')));
     assert.ok(scripts.some(s => s.content.includes('/* haro private draw */')));
