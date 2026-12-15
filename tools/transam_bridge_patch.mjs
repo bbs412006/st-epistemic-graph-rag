@@ -1282,6 +1282,7 @@ ${end}`;
             mark('P22:history-ui', changes.historyUiChanged);
             mark('P23:summary-narrative', changes.summaryChanged);
             verifyScriptSyntax(consoleScript.content, 'TRANS-AM-history-console.js');
+            verifyScriptSyntax(kernelScript.content, 'TRANS-AM-history-kernel.js');
         }
         verifyScriptSyntax(historyScript.content, 'TRANS-AM-history-handoff.js');
     }

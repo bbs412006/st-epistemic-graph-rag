@@ -4,6 +4,26 @@ export const HARO_MEMORY_MARKER = '[HARO CHARACTER KNOWLEDGE]';
 export const TRANSAM_BIG_SUMMARY_KEY = 'ta_big_summary_v1';
 export const HARO_PRESET_ENTRY_ID = 'ta-haro-memory';
 
+// One rule for the preset's prompt-only regex, offline upgrade and Haro's
+// continuity check. Do not discard ordinary parentheticals or code samples.
+const code = /(```[\s\S]*?(?:```|$)|`[^`\r\n]*`)/.source;
+const label = /[ \t]*(?:自纠|自检|自我纠正|自我纠错|草稿修正|草稿自检|文风自检|文风检查|禁词检查|禁词审查|禁词自检|字数检查|手性检查|写手注|作者注|编按|SELF[- ]?(?:CHECK|CORRECTION)|WORD[- ]?CHECK|SUBSTRING[- ]?CHECK|BANNED[- ]?(?:WORD|PHRASE)[- ]?CHECK|AVOID[- ]?LIST)[ \t]*[:：]/.source;
+const body = /[^()（）\[\]【】\r\n<>]{1,400}/.source;
+const notes = [['（', '）'], ['\\(', '\\)'], ['【', '】'], ['\\[', '\\]']]
+    .map(([start, end]) => start + label + body + end);
+const historyNotes = new RegExp([code, ...notes].join('|'), 'gi');
+export const HISTORY_NOTE_REGEX = historyNotes.toString();
+
+// Comparison only. Do not send, store, or use this text as grants. ST can
+// restore a malformed tag or hide a note before the interceptor runs, and
+// the TRANS-AM formatter can remove the time panel afterwards.
+export function normalizeTransAmStoryMarkup(text) {
+    return text
+        .replace(/(?<!\x60)(?:<|＜|&(?:amp;)*(?:lt|it|#0*60|#x0*3c);)(\/?[\p{L}_][\p{L}\d_.:-]{0,63}(?:[ \t]+[^<>\r\n]{0,512}?)?\/?)(?:>|＞|&(?:amp;)*(?:gt|#0*62|#x0*3e);)/giu, '<$1>')
+        .replace(historyNotes, '$1')
+        .replace(/<((?:ta|tw)_(?:noise_pad|time))\b[^>]*>[^<]*<\/\1\s*>/gi, '');
+}
+
 function collectAccessibleWindows(env = globalThis) {
     const wins = [];
     const seen = new Set();

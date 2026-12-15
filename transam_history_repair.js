@@ -280,6 +280,36 @@ export function patchFoldedHistory(source) {
     return protectRegeneratedTail(protectRecentRecaps(done()));
 }
 
+// ST's activateSendButtons also emits GENERATION_ENDED. An old stop or
+// timeout must not end a fast retry, including before its first network call.
+export function patchSendRecovery(source) {
+    const marker = '/* haro-bridge v1 send-recovery */';
+    const schedule = 'function scheduleSendButtonRecovery(delayMs = 1500) {';
+    const stop = 'const onStopAll = () => {';
+    if (source.includes(marker) || !source.includes(schedule) || !source.includes(stop)) return source;
+    const { edit, done } = edits(source);
+    // storyGenSeq resets on chat changes, so it alone cannot identify a turn.
+    for (const line of ['runtime.storyGenSeq = (runtime.storyGenSeq || 0) + 1;', 'runtime.storyGenSeq = 0;']) {
+        edit(line, line + '\n            ++sendRecoveryEpoch;');
+    }
+    edit(schedule, marker + '\n' +
+        '    let sendRecoveryEpoch = 0;\n' +
+        '    function canRecoverSendButtons(epoch) {\n' +
+        '        return epoch === sendRecoveryEpoch && !runtime.disposed && !runtime.externalYielded && !runtime.activeRuns.size;\n' +
+        '    }\n' +
+        '    function scheduleSendButtonRecovery(delayMs = 1500, epoch = sendRecoveryEpoch) {');
+    // The idle-timeout callback itself can run five seconds after the abort.
+    const run = 'const runId = ++runtime.runSerial;';
+    edit(run, run + '\n        const recoveryEpoch = sendRecoveryEpoch;');
+    edit('scheduleSendButtonRecovery(1500);', 'scheduleSendButtonRecovery(1500, recoveryEpoch);');
+    edit('if (runtime.disposed || runtime.activeRuns.size > 0) return;', 'if (!canRecoverSendButtons(epoch)) return;');
+    edit(stop, stop + '\n                    const recoveryEpoch = sendRecoveryEpoch;');
+    const timer = 'setTimeout(() => {\n                        try {\n                            ';
+    edit(timer + 'const doc = hostDocument();', timer + 'if (!canRecoverSendButtons(recoveryEpoch)) return;\n' +
+        '                            const doc = hostDocument();');
+    return done();
+}
+
 // Keep transport availability distinct from a completed tool call. The private
 // bridge belongs to the current script instance, never to a previous chat.
 export function patchDrawFeedback(source) {

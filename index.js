@@ -81,6 +81,7 @@ import {
 import {
     HARO_MEMORY_MARKER,
     detectTransAmPresence,
+    normalizeTransAmStoryMarkup,
     publishHaroBridge,
     dispatchBridgeEvent,
     subscribeTransAmEvents,
@@ -2497,6 +2498,7 @@ function recentWriterText(text, continuing = false) {
 // Never inject a second copy from live chat: that would bypass prompt-only
 // regexes and the host's context budget.
 function storySegments(text) {
+    text = recentWriterText(normalizeTransAmStoryMarkup(text));
     const normalize = s => s.replace(/[\s¦\u200b\ufeff]+/g, '');
     const parts = Array.from(text.matchAll(/<((?:ta|tw)_zh)\b[^>]*>([\s\S]*?)(?:<\/\1\s*>|$)/gi),
         m => normalize(m[2])).filter(Boolean);
@@ -2509,26 +2511,18 @@ function storySegments(text) {
     return parts;
 }
 
-function latestStoryForTurn(raw, start, end, chat, floors, type) {
+function latestStoryForTurn(raw, start, end, type) {
     if (start === null) return null;
     for (let floor = end - 1; floor >= start; floor--) {
         const live = raw[floor];
         if (!live || live.is_system || live.is_user || live.extra?.tool_invocations?.length ||
             live.extra?.type === 'narrator') continue;
-        const copy = chat[floors.lastIndexOf(floor)];
-        const text = !copy?.is_user && !copy?.is_system && typeof copy?.mes === 'string' ? copy.mes : '';
-        // Only require the visible, sanitized prose. In case the host already
-        // dropped the row, use the selected source for detection only.
-        let parts = storySegments(text);
+        // The selected original determines the expected action. A shorter
+        // prompt copy may merely omit an audit note, and an equally long one
+        // could already be a different swipe. Compare both in the same form.
         const source = rowData(live).text;
         if (typeof source !== 'string') continue;
-        if (text !== source) {
-            const original = storySegments(recentWriterText(source));
-            // An entire continued segment or the end of an action may have
-            // disappeared before the interceptor even received the copy.
-            if (original.length > parts.length || (original.length && original.length === parts.length &&
-                original.some((part, i) => part !== parts[i] && part.includes(parts[i])))) parts = original;
-        }
+        const parts = storySegments(source);
         if (parts.length) return { floor, parts, type, swipe: live.swipe_id ?? 0, stamp: floorStamp(live) };
     }
     return null;
@@ -2538,6 +2532,7 @@ function latestStoryForTurn(raw, start, end, chat, floors, type) {
 // interceptor and the prompt, and evaluating them twice could change state.
 function matchesStoryPart(value, wanted) {
     if (value === wanted) return true;
+    wanted = wanted.replace(/<(USER|BOT|CHAR|GROUP|CHARIFNOTGROUP)>/gi, '{{$1}}');
     if (!wanted.includes('{{')) return value.includes(wanted);
     let at = 0;
     for (const literal of wanted.split(/\{\{[^{}]+\}\}/)) {
@@ -2549,11 +2544,15 @@ function matchesStoryPart(value, wanted) {
     return at > 0;
 }
 
-function hasLatestStory(messages, expected, raw) {
+function latestStoryIssue(messages, expected, raw, length) {
+    const label = '#' + expected.floor + ' 楼';
     const row = raw[expected.floor];
-    if (!row || row.is_system || row.is_user || (row.swipe_id ?? 0) !== expected.swipe ||
-        floorStamp(row) !== expected.stamp) return false;
+    if (raw.length !== length || !row || row.is_system || row.is_user || (row.swipe_id ?? 0) !== expected.swipe ||
+        floorStamp(row) !== expected.stamp) {
+        return '生成期间聊天或 ' + label + '的选中回复发生变化，已停止生成。请确认当前分支后重试。';
+    }
     let remaining = expected.parts.length;
+    let sawBody = false;
     for (let i = messages.length - 1; i >= 0; i--) {
         const m = messages[i];
         if (m.role !== 'assistant' || m.tool_calls?.length || m.tool_call_id ||
@@ -2561,16 +2560,19 @@ function hasLatestStory(messages, expected, raw) {
         const text = Array.isArray(m.content)
             ? m.content.filter(part => part?.type === 'text').map(part => part.text).join('') : m.content;
         if (typeof text !== 'string' || !text.trim()) continue;
-        if (Number.isInteger(m.__taFloor) && m.__taFloor !== expected.floor) return false;
-        const parts = storySegments(recentWriterText(text));
+        if (Number.isInteger(m.__taFloor) && m.__taFloor !== expected.floor) break;
+        const parts = storySegments(text);
+        if (parts.length) sawBody = true;
         for (let j = parts.length - 1; j >= 0; j--) {
             if (!matchesStoryPart(parts[j], expected.parts[remaining - 1])) continue;
-            if (--remaining === 0) return true;
+            if (--remaining === 0) return '';
         }
         // Unmarked provider prefills may follow the actual assistant row.
-        if (m.__taFloor === expected.floor && remaining === expected.parts.length) return false;
+        if (m.__taFloor === expected.floor && remaining === expected.parts.length) break;
     }
-    return false;
+    return sawBody
+        ? label + '的正文与当前分支不一致或有缺段，已停止生成。请检查该楼和提示词正则。'
+        : '请求里缺少 ' + label + '的正文，已停止生成。请检查可用上下文和历史窗口。';
 }
 
 // Use the full cast, even if only four characters fit the recall budget.
@@ -2821,8 +2823,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         if (mes !== chat[i]?.mes) chat[i] = { ...chat[i], mes };
     }
 
-    const latestStory = latestStoryForTurn(rawChat, firstNarrative,
-        replacing ? targetFloor : rawChat.length, chat, precomputedFloors, type);
+    const latestStory = latestStoryForTurn(rawChat, firstNarrative, replacing ? targetFloor : rawChat.length, type);
     const coordinated = transamWindowCoordinated(context, s);
     // K7: 协调模式下采用三红历史窗口楼层数作为遮蔽/缓存参考边界
     const effectiveWindow = (coordinated && Number.isInteger(taPresence.historyFloors) && taPresence.historyFloors > 0)
@@ -3475,10 +3476,9 @@ async function filterOutgoingArchive(data) {
     if (writing && expected && captured.chatId === chatId && captured.epoch === startEpoch &&
         expected.type === (data.type || 'normal') &&
         data.messages.some(m => typeof m.content === 'string' && (m.content.includes(finalTurnCue) ||
-            /<ta_rule_(?:haro_memory|execution_lock|output_contract|core)\b/.test(m.content))) &&
-        (liveCtx.chat.length !== captured.chatLength || !hasLatestStory(data.messages, expected, liveCtx.chat))) {
-        return discardStalePrompt(data, ctx, startEpoch,
-            '未在本轮请求中找到完整的上一楼正文，已停止生成。请检查当前分支、上下文额度和提示词正则后重试。');
+            /<ta_rule_(?:haro_memory|execution_lock|output_contract|core)\b/.test(m.content)))) {
+        const issue = latestStoryIssue(data.messages, expected, liveCtx.chat, captured.chatLength);
+        if (issue) return discardStalePrompt(data, ctx, startEpoch, issue);
     }
 
     const recentStart = arrangeNarrative(data, chatId);

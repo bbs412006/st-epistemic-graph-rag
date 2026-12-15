@@ -1,8 +1,9 @@
+import { HISTORY_NOTE_REGEX } from './transam_bridge.js';
 import { upgradeRubyWriting } from './transam_ruby.js';
 import { patchNarrativePrompts } from './transam_prompts.js';
 import { patchHistoryUi } from './transam_history_ui.js';
 import { patchHistoryMatching } from './transam_history_match.js';
-import { patchDrawFeedback, patchFoldedHistory, patchHistoryConsole } from './transam_history_repair.js';
+import { patchDrawFeedback, patchFoldedHistory, patchHistoryConsole, patchSendRecovery } from './transam_history_repair.js';
 import { patchContinuation, patchContinueEvents } from './transam_continuation.js';
 
 // Shared by the offline preset updater and the Node preset builder. Only edit
@@ -11,12 +12,7 @@ const RULE_ID = 'e149c0de-4f2a-4b8d-9c11-7a6e5d4c0149';
 const STOCK_HASH = 'ab2529f526a30bff9a6f250e6eb81e415d66cc790a59c7f98d21a4ad14877de2';
 const VERSIONS = ['1.5.0.4', '1.5.0.9'];
 const marker = '/* haro-bridge v1 P19-recent-narrative */';
-const code = /(```[\s\S]*?(?:```|$)|`[^`\r\n]*`)/.source;
-const label = /[ \t]*(?:自纠|自检|自我纠正|自我纠错|草稿修正|草稿自检|文风自检|文风检查|禁词检查|禁词审查|禁词自检|字数检查|手性检查|写手注|作者注|编按|SELF[- ]?(?:CHECK|CORRECTION)|WORD[- ]?CHECK|SUBSTRING[- ]?CHECK|BANNED[- ]?(?:WORD|PHRASE)[- ]?CHECK|AVOID[- ]?LIST)[ \t]*[:：]/.source;
-const body = /[^()（）\[\]【】\r\n<>]{1,400}/.source;
-const notes = [['（', '）'], ['\\(', '\\)'], ['【', '】'], ['\\[', '\\]']]
-    .map(([start, end]) => start + label + body + end);
-export const HISTORY_NOTE_REGEX = '/' + [code, ...notes].join('|') + '/gi';
+export { HISTORY_NOTE_REGEX };
 export const SUMMARY_GRAPH_REGEX = /<((?:ta|tw)_graph_delta|graph_op)(?=\s|\/?>)[^>]*?(?:\/>|>[\s\S]*?(?:<\/\1\s*>|$))/gi;
 
 // The console embeds its own copy of the old bracket rule. Fingerprint only
@@ -117,7 +113,7 @@ export function patchHistoryHandoff(preset, sha256) {
         const kernels = entries.filter(s => s?.content?.includes('function taConvergeDuplicateStoryAndAuditDrafts('));
         if (kernels.length > 1) throw Error('三红通信内核不唯一，无法更新。');
         const kernel = kernels[0];
-        const nextKernel = kernel && patchContinuation(kernel.content);
+        const nextKernel = kernel && patchSendRecovery(patchContinuation(kernel.content));
         repairChanged = nextConsole !== withSummary || nextDraw !== draw?.content || nextKernel !== kernel?.content;
         if (draw) draw.content = nextDraw;
         if (kernel) kernel.content = nextKernel;

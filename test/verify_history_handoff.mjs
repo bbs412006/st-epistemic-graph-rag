@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { patchHistoryHandoff, HISTORY_NOTE_REGEX, upgradeHistoryFile } from '../transam_history.js';
+import { patchSendRecovery } from '../transam_history_repair.js';
 import { restoreRecentHaroHiddenFloors, GHOST_HIDE_META_KEY } from '../ghost_hide.js';
 
 // A minimal copy of the 1.5.0.4 history hooks. Do not evaluate user-supplied presets.
@@ -92,4 +93,73 @@ assert.deepEqual(restoreRecentHaroHiddenFloors({chat}, 1), []);
 for (const i of [1,7]) { original[i].is_system = false; delete original[i].extra[GHOST_HIDE_META_KEY]; }
 assert.deepEqual(chat, original);
 for (const startAt of [-1, '0', null, NaN, 1.5, Infinity]) assert.deepEqual(restoreRecentHaroHiddenFloors({chat}, startAt), []);
+
+// 1.5.0.9 内核的两个延时入口。只运行本地夹具，模拟按钮仍停在“生成中”的状态。
+const kernel = `
+    function start() {
+            runtime.storyGenSeq = (runtime.storyGenSeq || 0) + 1;
+    }
+    function changeChat() {
+            runtime.storyGenSeq = 0;
+    }
+    function scheduleSendButtonRecovery(delayMs = 1500) {
+        setTimeout(() => {
+            try {
+                if (runtime.disposed || runtime.activeRuns.size > 0) return;
+                const doc = hostDocument();
+                if (doc.stuck) resolveStContext().activateSendButtons();
+            } catch (_) {}
+        }, delayMs);
+    }
+    function createRun() {
+        const runId = ++runtime.runSerial;
+        const graceful = false, stats = { requestTier: 'story' };
+        return () => {
+                    if (!graceful && stats.requestTier === 'story') scheduleSendButtonRecovery(1500);
+        };
+    }
+                const onStopAll = () => {
+                    for (const r of Array.from(runtime.activeRuns.values())) r.abort();
+                    setTimeout(() => {
+                        try {
+                            const doc = hostDocument();
+                            if (doc.stuck) resolveStContext().activateSendButtons();
+                        } catch (_) {}
+                    }, 1200);
+                };
+`;
+const fixed = patchSendRecovery(kernel);
+assert.equal(patchSendRecovery(fixed), fixed);
+assert.equal(patchSendRecovery(template), template);
+function recovery(source, ms, scenario) {
+    const runtime = { runSerial: 0, activeRuns: new Map(), externalYielded: scenario === 'yielded' };
+    const timers = [];
+    let ended = 0;
+    const run = new Function('runtime', 'setTimeout', 'hostDocument', 'resolveStContext',
+        source + '\nreturn { start, changeChat, createRun, onStopAll };')(
+        runtime, (fn, delay) => timers.push({ fn, delay }), () => ({ stuck: true }),
+        () => ({ activateSendButtons() { ended++; } }));
+    run.start();
+    const settle = run.createRun();
+    if (scenario === 'late-settle') run.start(); // 断流请求的结算本身也会延迟 5 秒
+    if (ms === 1200) run.onStopAll();
+    else settle();
+    if (scenario === 'retry') run.start();
+    if (scenario === 'other-chat') { run.changeChat(); run.start(); } // storyGenSeq 又等于 1
+    if (scenario === 'disposed') runtime.disposed = true;
+    if (scenario === 'busy') runtime.activeRuns.set(2, {});
+    for (const timer of timers) {
+        assert.equal(timer.delay, ms);
+        timer.fn();
+    }
+    return ended;
+}
+for (const ms of [1200, 1500]) {
+    assert.equal(recovery(kernel, ms, 'retry'), 1, '原内核会错误结束刚刚开始的新一轮');
+    assert.equal(recovery(fixed, ms, 'stuck'), 1, '同一轮卡住时应恢复发送按钮');
+    for (const scenario of ['retry', 'other-chat', 'yielded', 'disposed', 'busy']) {
+        assert.equal(recovery(fixed, ms, scenario), 0, ms + ' ' + scenario);
+    }
+}
+assert.equal(recovery(fixed, 1500, 'late-settle'), 0);
 console.log('verify_history_handoff: ok');

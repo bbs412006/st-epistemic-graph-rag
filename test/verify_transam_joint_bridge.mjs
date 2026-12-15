@@ -11,6 +11,7 @@ import * as npcRepair from '../npc_repair.js';
 import * as transamBridge from '../transam_bridge.js';
 import { patchTransAmPreset, resolvePatchOutputPath } from '../tools/transam_bridge_patch.mjs';
 import { historyUiText } from '../transam_history_ui.js';
+import { HISTORY_NOTE_REGEX } from '../transam_history.js';
 
 const META = 'ta_big_summary_v1';
 const projectRoot = new URL('../', import.meta.url);
@@ -809,6 +810,9 @@ let syntheticConsole;
             // The final request must still contain the selected story, even
             // if the same sentence remains in a summary or raw backup.
             let incomplete = 0;
+            const warnings = [];
+            const warn = sandbox.toastr.warning;
+            sandbox.toastr.warning = text => warnings.push(text);
             context.stopGeneration = () => { incomplete++; };
             for (const reason of ['budget', 'truncated', 'summary', 'older-copy', 'switched', 'quiet-overlap', 'cue-removed']) {
                 await run();
@@ -828,9 +832,15 @@ let syntheticConsole;
                 await ready(request);
                 assert.equal(incomplete, count + 1, reason);
                 assert.equal(request.messages.length, 0, '不向不完整的请求回灌聊天原文');
+                const warning = warnings.pop();
+                assert.match(warning, /#2 楼/, reason);
+                if (reason === 'switched') assert.match(warning, /选中回复发生变化/);
+                if (reason === 'budget') assert.match(warning, /缺少.*正文.*上下文/);
+                if (reason === 'truncated') assert.match(warning, /不一致或有缺段/);
                 assert.equal(prompts.get('epistemic_graph_perspective'), '');
                 context.chat[2].swipe_id = 0;
             }
+            sandbox.toastr.warning = warn;
             delete context.stopGeneration;
             await run();
             const withImage = makeOrder();
@@ -865,6 +875,75 @@ let syntheticConsole;
                 assert.deepEqual(copy.map(m => m.mes), [previous]);
                 assert.equal(context.chat.length, 2);
                 assert.doesNotMatch(JSON.stringify(bridgeRows()), /已弃用/);
+            }
+            // ST 在构建 coreChat 时先跑提示词正则。反复重抽 #4，检查的始终是 #2 已选的版本。
+            const note = new RegExp(HISTORY_NOTE_REGEX.slice(1, -3), 'gi');
+            const spoken = '<ta_speech_zh>拿好。</ta_speech_zh>沈星递给你一把钥匙。';
+            const other = spoken.replace('钥匙', '铁锁');
+            const prose = text => '<ta_zh>' + text + '</ta_zh>';
+            for (const [label, source, remove] of [
+                ['开头自检', prose('【自检：已核对】' + spoken)],
+                ['结尾自纠', prose(spoken + '（自纠：检查时序）')],
+                ['末尾噪声', prose(spoken + '<ta_noise_pad>abc</ta_noise_pad>')],
+                ['全角闭合', prose(spoken).replace('</ta_zh>', '＜/ta_zh＞')],
+                ['实体闭合', prose(spoken).replace('</ta_zh>', '&lt;/ta_zh&gt;')],
+                ['带属性心声', prose(spoken + '&lt;ta_inner owner="沈星"&gt;隐藏心声&lt;/ta_inner&gt;')],
+                ['旧式角色宏', prose(spoken.replace('沈星', '<CHAR>'))],
+                ['发送前清理时间', prose('<ta_time>第六日清晨</ta_time>' + spoken)],
+                ['同长度旧分支', prose(spoken), text => text.replace(spoken, other)],
+                ['正文缺尾', prose(spoken + '她随即离开。'), text => text.replace('她随即离开。', '')],
+                ['普通括号', prose(spoken + '（只此一把）'), text => text.replace('（只此一把）', '')],
+                ['代码内原文', prose(spoken + '`（自纠：原样保留）`'), text => text.replace('`（自纠：原样保留）`', '')]
+            ]) {
+                await fresh('reroll-' + label);
+                await send(0, reply('沈星走到门前。', empty));
+                context.chat.push(player('你要给我什么？'));
+                const selected = source + '<ta_npc_inner>隐藏心声</ta_npc_inner>' +
+                    '<ta_graph_delta>' + JSON.stringify(dataFor('交付钥匙。')) + '</ta_graph_delta>';
+                const swipes = [delta('交付铁锁。').replace('交付铁锁。', other), selected];
+                const pick = swipe_id => ({ ...assistant(swipes[swipe_id]), swipes, swipe_id });
+                await send(2, pick(0));
+                for (const id of [1, 0, 1]) await send(2, pick(id), 'message_swiped');
+                assert.ok(facts().includes('交付钥匙。') && !facts().includes('交付铁锁。'), label);
+                context.chat.push(player(current));
+                await send(4, assistant(prose('待重抽的回复。')));
+                let stops = 0;
+                context.stopGeneration = () => { stops++; };
+                for (const type of ['swipe', 'regenerate']) {
+                    if (type === 'swipe') {
+                        Object.assign(context.chat[4], { swipes: [context.chat[4].mes], swipe_id: 1 });
+                        await handlers.get('message_swiped')(4);
+                    }
+                    await beforeCore(type, {}, false);
+                    if (type === 'regenerate') {
+                        context.chat.pop();
+                        await handlers.get('message_deleted')(context.chat.length);
+                    }
+                    // 换页只移除生成副本的末楼，重新生成先从聊天中删除它。
+                    const rows = context.chat.slice(0, 4).map((m, index) => ({ ...m, index }));
+                    rows[2].mes = selected.replace('＜/ta_zh＞', '</ta_zh>')
+                        .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replace(note, '$1')
+                        .replace('<ta_noise_pad>abc</ta_noise_pad>', '');
+                    if (remove) rows[2].mes = remove(rows[2].mes);
+                    const count = stops;
+                    await sandbox.epistemicGraphInterceptor(rows, 8192, () => {}, type);
+                    const messages = rows.map(m => ({ role: m.is_user ? 'user' : 'assistant',
+                        content: m.mes.replace('<ta_time>第六日清晨</ta_time>', '').replace('<CHAR>', '沈星') }));
+                    messages.unshift({ role: 'system', content: prompts.get('epistemic_graph_perspective') });
+                    const request = { type, messages };
+                    await ready(request);
+                    const description = type + ' ' + label;
+                    assert.equal(stops - count, remove ? 1 : 0, description);
+                    if (remove) assert.equal(request.messages.length, 0, description);
+                    else {
+                        const last = request.messages.findLast(m => m.role === 'assistant');
+                        assert.equal(last?.content, prose(spoken), description);
+                        assert.doesNotMatch(JSON.stringify(request.messages), /铁锁|隐藏心声|待重抽/, description);
+                        if (type === 'swipe') await send(4, assistant(prose('待重抽的第二版。')));
+                    }
+                    assert.equal(context.chat[2].mes, selected, description);
+                }
+                delete context.stopGeneration;
             }
             // 普通发送。三红从深度 2 开始移除旧简报，酒馆可在正则之后为最近的回复添加推理前缀。
             // 简报内提及的标签不能吞掉后面的正文，也不能让真实心声进入下一轮。
