@@ -1312,6 +1312,7 @@ function stopMemoryJob() {
 }
 
 function clearGenerationPrompts() {
+    if (lastInterceptorSnapshot) lastInterceptorSnapshot.recentRows = [];
     setExtensionPrompt(PERSPECTIVE_TAG, '', extension_prompt_types.IN_CHAT, 1);
     setExtensionPrompt(PROMPT_TAG, '', extension_prompt_types.IN_CHAT, 1);
     setExtensionPrompt(BUILD_PROMPT_TAG, '', extension_prompt_types.IN_CHAT, 1);
@@ -1833,8 +1834,16 @@ function buildCleanQuery(chat, floors, npc, isSceneMode = false, storyFilter = n
         const cleaned = resolved.text;
         if (cleaned) lines.unshift(cleaned);
     }
-    const joined = lines.join('\n');
-    return joined.length > 1500 ? joined.slice(-1500) : joined;
+    // Keep the premise and the unfinished action. A long player message must
+    // leave some space for the previous scene, even with a very short reply.
+    const clip = (text, limit) => {
+        if (text.length <= limit) return text;
+        const start = Math.floor(limit / 3);
+        return text.slice(0, start) + '…' + text.slice(start + 1 - limit);
+    };
+    if (lines.length < 2) return clip(lines[0] || '', 1500);
+    const latest = clip(lines[1], 1499 - Math.min(480, lines[0].length));
+    return clip(lines[0], 1499 - latest.length) + '\n' + latest;
 }
 
 /**
@@ -2044,11 +2053,70 @@ async function releaseRecentGhosts(type, options, dryRun) {
     }
 }
 
-const writerBoundary = '[哈啰 · 近期正文与角色认知] 近期正文和玩家输入供作者承接当前分支的动作、位置、对话与因果，不代表所有角色知情。按每个角色当时的在场情况、感官、亲历和哈啰列出的授权分别描写。玩家没说出口的想法、他人的私事和离场后的情节不得借用。记忆未列出某个动作不代表动作没有发生。';
+const finalTurnCue = '[TA_DYNAMIC] 本轮接续：从当前分支最后的动作、位置与物品归属接起。玩家已经做了什么、说了什么，与尚未表露的意图分开处理。只写各人据其所知会有的反应，遵守三红本轮输出规则。';
+function writerBoundary(rows, audience, single) {
+    const lines = [
+        '[哈啰 · 近期正文与角色认知] 近期全文供作者接续。记忆未摘录的亲历仍然有效，没说出口的想法只属于本人。',
+        '在场只代表有机会感知。离场后只能看到回来时的结果，转述只知道听到的版本。凭可察觉的端倪试探，别把猜测写成证实，也别为秘密补造线索。'
+    ];
+    const scope = people => {
+        if (!people?.size) return '';
+        if (single) return people.has(single) ? '在场' : '未记录在场';
+        const names = audience.filter(id => people.has(id) && !/[\r\n<>\[\]]/.test(id) && id.length <= 32);
+        return names.length ? '记录在场者有' + names.slice(0, 8).join('、') : '';
+    };
+    let n = 0;
+    for (let i = rows.length - 1; i >= 0 && n < 4; i--) {
+        const { role, floor } = rows[i];
+        if (role !== 'assistant') continue;
+        n++;
+        const scene = scope(graph.messagePresence.get(floor));
+        const previous = rows[i - 1];
+        // A deletion shifts messageId but intentionally leaves the event ID
+        // stable. Do not infer who heard the player from the later scene.
+        let heard = '';
+        if (previous?.role === 'user' && previous.floor === floor - 1) {
+            for (const event of graph.events.values()) {
+                if (event.messageId !== floor || event.backfill || event.npcRepair || !Array.isArray(event.userMsgPresent)) continue;
+                heard = scope(new Set(event.userMsgPresent));
+                break;
+            }
+        }
+        if (!scene && !heard) continue;
+        lines.push((n === 1 ? '最近一条回复' : '倒数第' + n + '条回复') + '：' +
+            [scene, heard && '该回复前的玩家发言时' + heard].filter(Boolean).join('；') + '。');
+    }
+    return [...lines, finalTurnCue].join('\n');
+}
+
+// Supply only the current generation's cleaned copies. A deleted/reused floor,
+// edited message, or selected alternate invalidates the whole alignment.
+function recentNarrativeRows(chatId) {
+    const snap = lastInterceptorSnapshot;
+    const ctx = getContext();
+    if (!chatId || !snap?.recentRows?.length || chatId !== activeGraphChatId || chatId !== ctx?.chatId ||
+        chatId !== snap.chatId || snap.epoch !== generationEpoch || !getSettings().enabled ||
+        snap.chatLength !== ctx.chat?.length) return [];
+    for (const row of snap.recentRows) {
+        const live = ctx.chat[row.floor];
+        if (!live || live.is_system || (live.swipe_id ?? 0) !== row.swipe || floorStamp(live) !== row.stamp) return [];
+    }
+    return snap.recentRows.map(({ floor, role, content }) => ({ floor, role, content }));
+}
 const recapOnly = /^\s*<(?:ta|tw)_record\b[^>]*>\s*【历史摘要】/i;
-function recentWriterText(text) {
+function recentWriterText(text, continuing = false) {
     // Keep normal prose and speech. Do not reintroduce recaps or private panels into the writer window.
-    return text.replace(/<((?:ta|tw)_(?:inner|npc_inner|plan|record|user_record|hub|choices|resolve)|ta_graph_delta|graph_op|thinking|think|thought|cot)\b[^>]*>(?:[\s\S]*?<\/\1\s*>|(?:(?!<(?:ta|tw)_(?:zh|source)\b)[\s\S])*)/gi, '');
+    return text.replace(/<((?:ta|tw)_(?:inner|npc_inner|plan|record|user_record|hub|choices|resolve)|ta_graph_delta|graph_op|thinking|think|thought|cot)\b[^>]*>(?:[\s\S]*?<\/\1\s*>|(?:(?!<(?:ta|tw)_(?:zh|source)\b)[\s\S])*)/gi, (block, tag) => {
+        if (!continuing || !/^(?:ta_graph_delta|graph_op|(?:ta|tw)_record)$/i.test(tag)) return '';
+        // P12 needs the open/closed state to resume generation. Preserve the
+        // bracket/quote state of a partial JSON block without replaying facts.
+        const opening = '<' + tag + '>';
+        const record = /_record$/i.test(tag);
+        if (/<\/\w+\s*>$/.test(block)) return opening + (record ? '' : '{}') + '</' + tag + '>';
+        const body = block.slice(block.indexOf('>') + 1);
+        return opening + (record ? '' : body.replace(/"(?:\\[\s\S]|[^"\\])*(?:"|\\?$)|[^"{}[\],:\s]+/g, value =>
+            value.startsWith('"') ? (/^"(?:\\[\s\S]|[^"\\])*"$/.test(value) ? '""' : '"') : '0'));
+    });
 }
 
 // Use the full cast, even if only four characters fit the recall budget.
@@ -2173,9 +2241,18 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         eventSource.makeLast?.(event_types.CHAT_COMPLETION_SETTINGS_READY, filterOutgoingArchive);
     }
 
-    const totalMessages = chat.length;
     const lastRealIdx = rawChat.findLastIndex(m => !m?.is_system);
     const tailIsAssistant = lastRealIdx >= 0 && !rawChat[lastRealIdx]?.is_user;
+    const replacing = type === 'swipe' || type === 'regenerate';
+    // Some clients keep the replaced answer in the generation copy. Exclude
+    // only a verified trailing copy, before it can influence the recall query.
+    const lastCopy = chat.at(-1);
+    if (replacing && tailIsAssistant && chat !== rawChat && lastCopy && !lastCopy.is_user &&
+        !lastCopy.is_system && precomputedFloors.at(-1) === lastRealIdx && lastCopy.mes === rawChat[lastRealIdx].mes) {
+        chat.pop();
+        precomputedFloors.pop();
+    }
+    const totalMessages = chat.length;
     const tailRawMsg = rawChat.length ? rawChat[rawChat.length - 1] : null;
     const tailIsEmptyAssistantPlaceholder = Boolean(tailRawMsg && !tailRawMsg.is_user && !tailRawMsg.is_system && !String(tailRawMsg.mes || '').trim());
     const targetFloor = ((type === 'swipe' || type === 'regenerate' || type === 'continue') && tailIsAssistant)
@@ -2250,20 +2327,28 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     const firstNarrative = recentNarrativeStart(detectTransAmPresence(context, globalThis), rawChat, type, s);
     const recentNarrativeFloors = new Set();
+    const recentRows = [];
     // Strip graph markup from outbound generation copy only after async checks pass.
     for (let i = 0; i < chat.length; i++) {
         const floor = precomputedFloors[i];
         const row = chat[i];
         if (firstNarrative !== null && Number.isInteger(floor) && floor >= firstNarrative &&
-            rawChat[floor] && !rawChat[floor].is_system && !row?.is_system &&
+            rawChat[floor] && !rawChat[floor].is_system && !row?.is_system && !(replacing && floor === targetFloor) &&
             typeof row?.mes === 'string' && !recapOnly.test(row.mes) && !row.__taHistoryCompacted) {
             recentNarrativeFloors.add(floor);
-            if (row.is_user) continue;
-            if (!(type === 'continue' && i === chat.length - 1 && tailIsAssistant)) {
-                const mes = recentWriterText(row.mes);
-                if (mes !== row.mes) chat[i] = { ...row, mes };
-                continue;
+            const live = rawChat[floor];
+            const continuing = type === 'continue' && i === chat.length - 1 && tailIsAssistant;
+            const mes = row.is_user ? row.mes : recentWriterText(row.mes, continuing);
+            if (mes !== row.mes) chat[i] = { ...row, mes };
+            // ST's prompt-only regexes may already have removed ta_resolve.
+            // Require a whole-body match after applying the same cleanup.
+            const source = rowData(live).text;
+            if (mes.trim() && !!row.is_user === !!live.is_user && (row.mes === live.mes || row.mes === source ||
+                (!row.is_user && typeof source === 'string' && recentWriterText(source, continuing).trim() === mes.trim()))) {
+                recentRows.push({ floor, role: row.is_user ? 'user' : 'assistant', content: mes,
+                    stamp: floorStamp(live), swipe: live.swipe_id ?? 0 });
             }
+            continue;
         }
         const mes = narrativeText(chat[i], type === 'continue' && i === chat.length - 1 && tailIsAssistant);
         if (mes !== chat[i]?.mes) chat[i] = { ...chat[i], mes };
@@ -2294,6 +2379,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     const sceneAudience = isSceneMode ? [...new Set([...sceneNpcs, ...usedPresentNpcs])] : null;
     const sceneHistoryFloors = new Map();
+    const beforeProjection = coordinated && firstNarrative !== null && s.mergeAbsentPlaceholders !== false ? chat.slice() : null;
+    let perspective = '';
     if (isSceneMode && graph.npcs.size) {
         for (let i = 0; i < chat.length; i++) {
             const row = chat[i];
@@ -2340,11 +2427,11 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             }
         }
         const shouldInjectPerspective = s.speakerMode === 'manual' || Boolean(context.groupId) || graph.npcs.has(resolvedNpc);
-        const perspective = shouldInjectPerspective ? graph.perspectiveFor(resolvedNpc) : '';
-        const hint = [perspective, recentNarrativeFloors.size ? writerBoundary : ''].filter(Boolean).join('\n');
-        if (hint) setExtensionPrompt(PERSPECTIVE_TAG, hint, extension_prompt_types.IN_CHAT, 1);
+        if (shouldInjectPerspective) perspective = graph.perspectiveFor(resolvedNpc);
     }
-    if (isSceneMode && recentNarrativeFloors.size) setExtensionPrompt(PERSPECTIVE_TAG, writerBoundary, extension_prompt_types.IN_CHAT, 1);
+    const perspectiveText = [perspective, recentNarrativeFloors.size
+        ? writerBoundary(recentRows, sceneAudience || [], isSceneMode ? '' : resolvedNpc) : ''].filter(Boolean).join('\n');
+    if (perspectiveText) setExtensionPrompt(PERSPECTIVE_TAG, perspectiveText, extension_prompt_types.IN_CHAT, 1);
 
     let injectedBuildText = '';
     let injectedMemoryText = '';
@@ -2356,7 +2443,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         const useSceneTurnTag = isSceneMode || !graph.npcs.has(resolvedNpc) || looksLikeCardTitleLabel(activeNpc);
         const turnTag = useSceneTurnTag ? 'scene' : Array.from(activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
         const anchor = graph.ensureBaselineTimeAnchor(rawChat);
-        const knownNames = [...graph.npcs.keys()].slice(0, 20).join(', ');
+        const knownNames = replacing ? '' : [...graph.npcs.keys()].slice(0, 20).join(', ');
         const excludedNames = [...graph.excludedNpcs.values()].map(n => n.name).slice(0, 50);
         const ROLE_USER = 1;
 
@@ -2481,7 +2568,16 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         }
     }
 
-    if (!isSceneMode && s.maskAbsentHistory && s.mergeAbsentPlaceholders !== false) {
+    // In coordinated mode TRANS-AM uses raw floor IDs. Drop only placeholders
+    // generated by this pass before ST charges them against the context budget.
+    if (beforeProjection) {
+        for (let i = cutoff - 1; i >= 0; i--) {
+            const row = chat[i];
+            if (!row || row === beforeProjection[i] || row.is_system || recentNarrativeFloors.has(precomputedFloors[i])) continue;
+            if (row.mes === sceneOmission || row.mes === '【本角色未注意到该段细节】' ||
+                row.mes === `[第${precomputedFloors[i]}楼历史隔离：该事件发生时 ${resolvedNpc} 不在场，无现场记忆]`) chat.splice(i, 1);
+        }
+    } else if (!isSceneMode && s.maskAbsentHistory && s.mergeAbsentPlaceholders !== false) {
         mergeConsecutiveAbsentPlaceholders(chat, resolvedNpc);
     }
 
@@ -2494,6 +2590,9 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         sceneAudience,
         sceneHistoryFloors,
         recentNarrativeFloors,
+        recentRows,
+        chatLength: rawChat.length,
+        perspectiveText,
         isSceneMode,
         isolationMode,
         cutoff,
@@ -2608,6 +2707,48 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         }
         : null;
 };
+
+// Reorder only known, unmodified blocks from this turn. ST can combine the
+// perspective and memory in one system message. Leave mixed prompts, provider
+// prefill, continuation and tool conversations in their original positions.
+function arrangeNarrative(data, chatId) {
+    const { messages } = data;
+    if (data.dryRun || !['normal', 'swipe', 'regenerate'].includes(data.type || 'normal') ||
+        messages.some(m => m.role === 'tool' || m.tool_calls?.length || m.tool_call_id)) return;
+    const rows = recentNarrativeRows(chatId);
+    const player = rows.at(-1);
+    const last = messages.at(-1);
+    if (player?.role !== 'user' || last?.role !== 'user' || last.__taFloor !== player.floor ||
+        typeof last.content !== 'string' || last.content.trim() !== player.content.trim()) return;
+    const copies = new Map(rows.map(row => [row.floor, row]));
+    const first = messages.find(m => {
+        const row = copies.get(m.__taFloor);
+        return row?.role === 'assistant' && m.role === row.role && !m.__taHistoryCompacted && !m.__taHistoryBackfilled &&
+            [m.content, m.__taRawContentBeforeTransform].some(s => typeof s === 'string' && s.trim() === row.content.trim());
+    });
+    if (!first) return;
+    const { perspectiveText, storyMemory } = lastInterceptorSnapshot;
+    if (!perspectiveText?.includes(finalTurnCue)) return;
+    const system = messages.filter(m => m.role === 'system' && !m.__taHistoryBackfilled && typeof m.content === 'string');
+    const views = system.filter(m => m.content.includes(perspectiveText));
+    const memories = storyMemory ? system.filter(m => m.content.includes(storyMemory)) : [];
+    if (views.length !== 1 || memories.length !== Number(!!storyMemory)) return;
+    const owned = [...new Set([...views, ...memories])];
+    if (owned.some(m => m.content.replace(perspectiveText, '').replace(storyMemory || '', '').trim())) return;
+    const rule = system.filter(m => /^\s*<ta_rule_haro_memory>\s*<!-- haro-bridge v1 -->[\s\S]*?<\/ta_rule_haro_memory>\s*$/.test(m.content));
+    if (rule.length === 1 && messages.indexOf(rule[0]) > messages.indexOf(first)) owned.unshift(rule[0]);
+    const ordered = messages.filter(m => !owned.includes(m));
+    ordered.splice(ordered.indexOf(first), 0, ...owned);
+    if (ordered.some(m => m.role === 'user' && !Number.isInteger(m.__taFloor) &&
+        typeof m.content === 'string' && /^\s*<ta_rule_execution_lock>/.test(m.content))) {
+        // Only the plugin's own fixed sentence moves. The player's message
+        // stays the last user message, unchanged even when it contains tags.
+        views[0].content = views[0].content.replace(perspectiveText, () => perspectiveText.replace('\n' + finalTurnCue, ''));
+        ordered.push({ role: 'system', content: finalTurnCue });
+    }
+    messages.splice(0, messages.length, ...ordered);
+    return first;
+}
 
 async function filterOutgoingArchive(data) {
     if (!Array.isArray(data?.messages)) return;
@@ -2803,6 +2944,7 @@ async function filterOutgoingArchive(data) {
         }
     }
 
+    const recentStart = arrangeNarrative(data, chatId);
     const job = storyPlans.get(data);
     if (job) {
         storyPlans.delete(data);
@@ -2814,6 +2956,18 @@ async function filterOutgoingArchive(data) {
                     graph, context: liveCtx, activeChat: chatId, enabled: true, access: 'public'
                 }, { chatId, toIndex: liveCtx.chat.length - 1, perspective: 'public', writing: true, maxChars: 20000 })?.writer?.rows : null;
                 const trace = finalizeStoryContext(data, plan, job.snapshot.storyMemory, graph, publicRows || []);
+                if (recentStart && trace?.text) {
+                    // The just-inserted pair is adjacent to the actual player.
+                    // Keep its roles and text intact, including when RUBY is optional.
+                    const messages = data.messages;
+                    const at = messages.findLastIndex(m => m.role === 'user');
+                    const start = messages.indexOf(recentStart);
+                    if (start >= 0 && at - 2 > start && messages[at - 2]?.role === 'system' &&
+                        messages[at - 2].content === trace.rule && messages[at - 1]?.role === 'user' &&
+                        messages[at - 1].content === trace.text) {
+                        messages.splice(start, 0, ...messages.splice(at - 2, 2));
+                    }
+                }
                 if (trace) job.report(trace);
             } catch (error) {
                 console.warn(MODULE, '三红写作协同未完成', error);
@@ -3655,7 +3809,7 @@ Write fact content, entities, and keywords in the story's primary language.
 Rules:
 1. facts = only events that actually happened this turn. Never invent them. Always fill concrete "storyTime" with an explicit day count or date (e.g. "第1天·雨夜" -> "第2天·清晨" or "2026年5月3日·夜", never just "晚上" or "第X楼"); if the opening turn did not specify a date or time of day, establish a clear baseline anchor on turn 1 (e.g. 第1天·开场 or 第1天·雨夜) and advance it chronologically without going backwards (unless an explicit flashback).
 2. grants = only characters who could actually know that fact. An absent character gets no grant. Unvoiced user thoughts, motives, plans, memories, or internal monologue in player messages are 0% visible to all NPCs and must NEVER be recorded as known facts or granted to any character unless explicitly spoken aloud or revealed through an established card ability. Keep physical presence separate from memory registration: trackedNpcs includes plot-relevant named/recurring characters even if they gain no facts this turn, including important off-screen mentions. Incidental unnamed passersby, generic guards, waiters and crowds may be in present or facts but should not become memory owners or receive grants unless individually significant and consistently identifiable. Never invent a name; use an established unique title for a genuinely important unnamed character.
-3. Partial disclosure: if A tells B only part of the truth, grant B the fact with "distortedContent" set to exactly what B heard.
+3. Keep present and userPresent accurate even with no new facts. Presence alone grants nothing. Separate an observable cue from its cause. For hearsay, record sourceNpc and set distortedContent to exactly what the listener heard. Mentioning a promise does not fulfill it.
 4. A fact that replaces an earlier state (item moved, person killed, promise broken) must set supersedesFactId (you may reference existing facts by shortId like "f1").
 5. Off-screen knowledge propagation (supports shortId like "f1"):
 <graph_op>{"type":"TELL","from":"<speaker>","to":"<listener>","factId":"<fact id or shortId>","text":"<what was actually said>","isFalseRumor":<true|false>}</graph_op>
@@ -3799,6 +3953,7 @@ function syncHaroBridgeState() {
         },
         historySummary,
         sceneHistorySummary,
+        recentNarrativeRows,
         status: () => ({ ...status }),
         openCenter: (tab) => {
             try { openMemoryCenter?.(tab); } catch { /* ignore */ }

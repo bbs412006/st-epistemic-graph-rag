@@ -372,6 +372,7 @@ export function buildSilentTurnExtractionMessages({
         '铁律：',
         '1. 玩家发言中未说出口的心理活动、计划、动机、感受对所有 NPC 0% 可见，严禁写入 facts 或授权给任何角色。',
         '2. 行动选项、状态面板、思考块、单纯路过/提及不算「发生」，勿抽流水账。',
+        '即使没有新增事实，仍按实填 present 和直接听到上条玩家发言的 userPresent。在场不自动知情。分开记录可见迹象与隐情，转述记 sourceNpc 和实际听到的版本 distortedContent，重提约定不算兑现。',
         '3. 严禁把卡名/标题当作角色名；尽量复用已知角色名。若出现稳定专属昵称可填 aliases:{"真名":["昵称"]}（绝不填大叔/老板/先生等通用泛称）。',
         '4. grants 只能授给确实在场或通过明确渠道获知该事实的角色：ACTOR(亲历) / WITNESS(目击) / HEARSAY(听闻，可附 distortedContent) / INFERRED(推断，必须给出该角色已知线索的 basisFactIds) / RUMOR_FALSE(谣言)。若事实标记 subtle:true 或 requiresAbilities 非空，直接目击的 grant 必须填写具体观察机会 noticedCue；替代旧状态时填写 supersedesFactId。',
         '5. 仅当本轮发生持久改变角色身份/外貌伤势/处境/内在底细的变化时，才在可选字段 profilePatches 中填入变化槽位（勿给角色私自编造 abilities）。',

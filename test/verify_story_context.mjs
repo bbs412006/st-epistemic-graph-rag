@@ -81,6 +81,7 @@ const version = graph.graphVersion;
 const data = make(), log = apply(data);
 assert.equal(log.duplicates, 1);
 assert.equal(log.references, 1);
+assert.match(data.messages[1].content, /见第2楼正文/);
 assert.equal(JSON.stringify(data).split(f.fact).length, 2);
 assert.equal(JSON.stringify(data).split(f.recent).length, 2);
 assert.ok(data.messages[1].content.includes('沈星、陆离 共知'));

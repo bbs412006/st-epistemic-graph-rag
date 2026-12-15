@@ -14,6 +14,7 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { patchHistoryHandoff } from '../transam_history.js';
+import { reviseHaroRule } from '../transam_prompts.js';
 import { mountRubyWriting } from './transam_ruby.mjs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -120,7 +121,7 @@ export function patchTransAmPreset(rawPreset) {
         byId.set(HARO_ENTRY_ID, haroEntry);
         p1Changed = true;
     } else {
-        if (haroEntry.content !== staticRules) {
+        if (haroEntry.content !== staticRules && haroEntry.content !== reviseHaroRule(staticRules)) {
             haroEntry.content = staticRules;
             p1Changed = true;
         }
@@ -1169,7 +1170,8 @@ ${end}`;
             if (c.includes(start)) {
                 const i = c.indexOf(start), j = c.indexOf(end, i);
                 if (j < 0) throw Error('P16: RUBY 栏缺少结束标记');
-                c = c.slice(0, i) + block + c.slice(j + end.length);
+                // Preserve the user's installed writing integration, including newer
+                // stream/draw support that the bundled template may not contain.
             } else {
                 const anchor = 'host[slot]={dispose,switchTier:switchTierImmediately';
                 patch(anchor, block + '\n' + anchor, start);
@@ -1185,6 +1187,7 @@ ${end}`;
         const changes = patchHistoryHandoff(preset, value => createHash('sha256').update(value).digest('hex'));
         mark('P19:history-owner', changes.historyChanged);
         mark('P19:bracket-notes', changes.regex === 'updated');
+        mark('P20:continuity-prompts', changes.promptsChanged);
         verifyScriptSyntax(historyScript.content, 'TRANS-AM-history-handoff.js');
     }
 

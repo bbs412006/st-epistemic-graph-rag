@@ -723,6 +723,80 @@ let syntheticConsole;
             assert.deepEqual(context.chat.filter(m => !m.is_system).map(m => m.mes), ['可交还']);
             assert.equal(context.chat[1].extra.epistemic_graph_hidden, undefined);
             cfg.speakerMode = 'manual';
+            await fresh('writer-window');
+            await send(0, assistant(delta('沈星收到了车票。')));
+            context.chat.push(player('号码是多少？'));
+            const heard = reply('广播念出了七码。', { eventId: 'evt_msg_23', present: ['陆离'], userPresent: ['沈星'], facts: [], grants: [] });
+            heard.mes += '<ta_resolve>[]</ta_resolve>';
+            await send(2, heard);
+            context.chat.push(player(current));
+            const copied = context.chat.map(m => ({ ...m, mes: m.mes.replace('<ta_resolve>[]</ta_resolve>', '') }));
+            await sandbox.epistemicGraphInterceptor(copied, 8192, () => {}, 'normal');
+            const bridgeRows = () => sandbox.__haroMemory__.recentNarrativeRows(context.chatId);
+            assert.equal(bridgeRows().length, 4);
+            assert.equal(bridgeRows()[2].content, '<ta_zh>广播念出了七码。</ta_zh>');
+            assert.equal(sandbox.__haroMemory__.recentNarrativeRows('another').length, 0);
+            bridgeRows()[2].content = '修改临时副本';
+            assert.match(bridgeRows()[2].content, /广播/);
+            assert.doesNotMatch(JSON.stringify(bridgeRows()), /ta_resolve|ta_graph_delta|隐藏心声|简记/);
+            const view = prompts.get('epistemic_graph_perspective');
+            const recall = prompts.get('epistemic_graph_rag');
+            assert.match(view, /最近一条回复：未记录在场；该回复前的玩家发言时在场/);
+            const makeOrder = () => {
+                const rows = bridgeRows().map(({floor, ...m}) => ({ ...m, __taFloor: floor }));
+                const player = rows.pop();
+                const rule = { role:'system', content:'<ta_rule_haro_memory>\n<!-- haro-bridge v1 -->\n</ta_rule_haro_memory>' };
+                rows.splice(1, 0, rule);
+                return {type:'normal', messages: [
+                    {role:'system',content:'<ta_rule_core>开场</ta_rule_core>'},
+                    ...rows, {role:'system',content:view + '\n\n' + recall},
+                    {role:'user',content:'<ta_rule_execution_lock>锁定</ta_rule_execution_lock>'}, player
+                ]};
+            };
+            const ready = handlers.get('chat_completion_settings_ready');
+            const ordered = makeOrder();
+            await ready(ordered);
+            const list = ordered.messages;
+            assert.match(list[1].content, /ta_rule_haro_memory/);
+            assert.match(list[2].content, /近期正文与角色认知/);
+            assert.equal(list[3].__taFloor, 0);
+            assert.equal(list.at(-2).content, current);
+            assert.equal(list.at(-1).role, 'system');
+            assert.match(list.at(-1).content, /本轮接续/);
+            assert.equal(list.filter(m => m.content.includes('本轮接续')).length, 1);
+            for (const reason of ['mixed', 'tool', 'quiet', 'continue', 'wrong-player']) {
+                const request = makeOrder();
+                if (reason === 'mixed') request.messages.at(-3).content += '\n外部系统内容';
+                else if (reason === 'tool') request.messages.unshift({role:'tool', content:'工具返回'});
+                else if (reason === 'wrong-player') request.messages.at(-1).content = '另一条输入';
+                else request.type = reason;
+                const before = request.messages.map(m => m.content);
+                await ready(request);
+                assert.deepEqual(request.messages.map(m => m.content), before, reason);
+            }
+            context.chat[2].swipe_id = 1;
+            assert.equal(bridgeRows().length, 0);
+            context.chat[2].swipe_id = 0;
+            context.chat[2].mes += '编辑';
+            assert.equal(bridgeRows().length, 0);
+            await fresh('continued-recent');
+            await send(0, reply('左手递票。', secret));
+            const closedDelta = (await run('continue'))[0].mes;
+            assert.match(closedDelta, /左手递票。.*<ta_graph_delta>\{\}<\/ta_graph_delta>/);
+            assert.doesNotMatch(closedDelta, /简记|隐藏心声|密钥是青岩/);
+            context.chat[0].mes = '<ta_zh>左手递票。</ta_zh><ta_graph_delta>{"facts":[{"content":"未写完的秘密';
+            const partialDelta = (await run('continue'))[0].mes;
+            assert.match(partialDelta, /<ta_graph_delta>\{""\:\[\{""\:"$/);
+            assert.doesNotMatch(partialDelta, /未写完的秘密|<\/ta_graph_delta>/);
+            await fresh('reroll-with-tail');
+            context.chat.push(player(previous));
+            await send(1, reply('已弃用的版本。', empty));
+            for (const operation of ['swipe', 'regenerate']) {
+                const copy = await run(operation);
+                assert.deepEqual(copy.map(m => m.mes), [previous]);
+                assert.equal(context.chat.length, 2);
+                assert.doesNotMatch(JSON.stringify(bridgeRows()), /已弃用/);
+            }
             await fresh('recent-boundary');
             for (let i = 0; i < 11; i++) await send(i, reply('站台编号' + i + '。', empty));
             context.chat.push(player(current));
@@ -1410,7 +1484,7 @@ const inspectIncomplete = text => {
         // 再次运行补丁脚本确认严格幂等
         const upgrade = patchTransAmPreset(patched);
         // Old exported files can predate the history handoff even with bridge version 1.
-        assert.ok(upgrade.report.applied.every(tag => version === '1.5.0.4' && tag.startsWith('P19:')));
+        assert.ok(upgrade.report.applied.every(tag => version === '1.5.0.4' && /^(?:P19:|P20:)/.test(tag)));
         const second = patchTransAmPreset(upgrade.preset);
         assert.deepEqual(second.report.applied, [], `${filename}: 对已打补丁的真实预设重复运行必须 0 改动`);
 

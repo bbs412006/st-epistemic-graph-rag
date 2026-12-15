@@ -1,3 +1,6 @@
+import { patchNarrativePrompts } from './transam_prompts.js';
+import { patchHistoryMatching } from './transam_history_match.js';
+
 // Shared by the offline preset updater and the Node preset builder. Only edit
 // known anchors. No evaluation of imported scripts, uploads or preset activation.
 const RULE_ID = 'e149c0de-4f2a-4b8d-9c11-7a6e5d4c0149';
@@ -71,7 +74,7 @@ export function patchHistoryHandoff(preset, sha256) {
         s.content.includes('function computeHistoryCutoff(') && s.content.includes('P9-window-floors'));
     if (histories?.length !== 1) throw new Error('未找到唯一的三红 Haro 历史脚本。请选用 1.5.0.4-haro。');
     const history = histories[0];
-    const updated = patchHistoryScript(history.content);
+    const updated = patchHistoryMatching(patchHistoryScript(history.content));
     const historyChanged = history.content !== updated;
     const rule = annotationRule(preset);
     let regex = 'preserved';
@@ -81,7 +84,7 @@ export function patchHistoryHandoff(preset, sha256) {
         regex = 'updated';
     }
     history.content = updated;
-    return { historyChanged, regex };
+    return { historyChanged, regex, promptsChanged: patchNarrativePrompts(preset) };
 }
 
 export async function upgradeHistoryFile(text) {

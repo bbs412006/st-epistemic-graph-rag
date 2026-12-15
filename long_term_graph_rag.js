@@ -571,9 +571,9 @@ function questionGuard(query, items) {
         !/^(哪里|哪儿|何处|是谁|什么|依据|自己|说说|知道|现在|在哪|记得|确定|不确定|东西|位置|放在|怎么|告诉|我们|他们)$/.test(t));
     if (!subject.length) return '';
     const related = items.filter(({ item }) => subject.some(t => item.effectiveText?.toLowerCase().includes(t)));
-    if (!related.length) return '【本轮追问】这批记忆没有给出所问细节。若本人也未在现场获知，请直接回答“不知道”，不要猜测具体答案。';
+    if (!related.length) return '【本轮追问】先看本人亲历和眼前的线索。仍无依据时可迟疑、追问或坦言不清楚，别猜出具体答案。';
     if (related.every(({ item }) => ['HEARSAY','RUMOR_FALSE','INFERRED'].includes(item.sourceType))) {
-        return '【本轮追问】相关信息仅来自转述或推测。回答时请说明是听说或猜测，不能声称亲眼见过，也不能断定现状。';
+        return '【本轮追问】相关信息仅是听说或推测。保留说话时的分寸，不当作亲历或确定的现状。';
     }
     return '';
 }
@@ -1219,6 +1219,11 @@ export class LongTermEpistemicGraph {
                         e?.sourceNpc === srcId ? { ...e, sourceNpc: dstId } : e
                     ]);
                 }
+                if (snap.rumors) {
+                    snap.rumors = snap.rumors.map(([nid, fid, r]) => [
+                        nid === srcId ? dstId : nid, fid, r.sourceNpc === srcId ? { ...r, sourceNpc: dstId } : r
+                    ]);
+                }
                 if (snap.presence?.has?.(srcId)) {
                     snap.presence.delete(srcId);
                     snap.presence.add(dstId);
@@ -1338,6 +1343,7 @@ export class LongTermEpistemicGraph {
         for (const branches of this.swipeBranches.values()) {
             for (const snap of branches.values()) {
                 snap.edges = snap.edges.filter(([npcId]) => !isSelectedNpc(npcId, null));
+                if (snap.rumors) snap.rumors = snap.rumors.filter(([nid]) => !isSelectedNpc(nid, null));
                 if (Array.isArray(snap.commitmentsCreated)) {
                     snap.commitmentsCreated = snap.commitmentsCreated
                         .map(c => ({ ...c, knowers: (Array.isArray(c?.knowers) ? c.knowers : []).filter(kn => !isSelectedNpc(kn, null)) }))
@@ -2048,7 +2054,8 @@ export class LongTermEpistemicGraph {
     }
 
     _doesVisibleEdgeConveyStateSupersession(prevFact, nextVisible) {
-        if (!nextVisible || !nextVisible.edge || nextVisible.edge.sourceType === 'RUMOR_FALSE') return false;
+        // 猜想或未经证实的传言可以与旧认知并存，不足以证明状态已改变。
+        if (!nextVisible?.edge || ['RUMOR_FALSE', 'INFERRED'].includes(nextVisible.edge.sourceType)) return false;
         const distorted = typeof nextVisible.edge.distortedContent === 'string'
             ? nextVisible.edge.distortedContent.trim()
             : '';
@@ -2075,7 +2082,7 @@ export class LongTermEpistemicGraph {
             if (nextVal) {
                 const vLow = nextVal.toLowerCase();
                 if (dLow.includes(vLow)) return true;
-                const valTokens = words(nextVal, null).filter(t => t.length >= 2);
+                const valTokens = [...words(nextVal, null)].filter(t => t.length >= 2);
                 if (valTokens.length && valTokens.some(t => dLow.includes(t))) return true;
                 return false;
             }
@@ -2455,7 +2462,15 @@ export class LongTermEpistemicGraph {
     getProactiveCommitmentsForNpc(npcId, context = {}) {
         const resolved = this.npcs.has(npcId) ? npcId : this.resolveNpcId(npcId);
         if (!resolved || !this.commitments.size) return [];
-        return matchProactiveCommitments(this.commitments, {
+        // 重新生成或查看早先的楼层时，之后才兑现的约定在当时仍待履行。
+        let atFloor = this.commitments;
+        for (const [id, c] of this.commitments) {
+            if (Number.isInteger(c.resolvedAtMsg) && c.resolvedAtMsg > context.currentMsgId) {
+                if (atFloor === this.commitments) atFloor = new Map(this.commitments);
+                atFloor.set(id, { ...c, status: 'open', resolvedAtMsg: null });
+            }
+        }
+        return matchProactiveCommitments(atFloor, {
             resolvedNpc: resolved,
             currentMsgId: context.currentMsgId ?? Infinity,
             queryText: context.queryText || '',
@@ -2745,9 +2760,9 @@ export class LongTermEpistemicGraph {
         return [
             `[HARO CHARACTER KNOWLEDGE · 视角边界]`,
             `当前发言角色：${resolved}。已登记的专长：${abilities.join('、') || '暂无'}。`,
-            '为人物连续性（ta_rule_character_continuity）提供本角色的已知事实边界：从本人的位置、感官、注意方向和实际接触过的信息描写。日常观察、自身公开背景与常识推断照常；细微信号需要当时确实能察觉的具体机会，专业解读还需要相应专长。',
-            '被问到具体细节时，缺乏依据就自然表示不确定。时间、楼层和记录编号不能当作地点或答案，转述和推测不能改口说成亲眼所见。',
-            '角色卡、世界书或全局归档中关于他人未公开的私事不能充当本人证据；若全局概要与 [HARO CHARACTER KNOWLEDGE] 冲突，一律以本角色所知为准。仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。'
+            '从本人上次接触的人和事接续。观察受位置、感官和注意方向限制，细微迹象需要察觉机会，专业判断需要相应专长。',
+            '只凭眼前端倪和已有经验推测。证据不足时可以试探、追问或暂不表态。别把转述说成亲见，也别用楼层或记录编号作答。',
+            '角色卡、世界书和全局概要里的他人私事不算本人证据。遇到冲突，按本角色最后所知行动，让记忆自然体现在言行里。'
         ].join('\n');
     }
 
@@ -3223,9 +3238,15 @@ export class LongTermEpistemicGraph {
             }
             if (needsCue && (typeof noticedCue !== 'string' || !noticedCue.trim())) return false;
         } else if (sourceType === 'HEARSAY' || sourceType === 'RUMOR_FALSE') {
+            const srcEdge = this.knowledgeEdges.get(resolvedSourceNpc)?.get(resolvedFactId);
+            // 经多次转述，默认只传说话人知道的版本。缺省或空白的 text 不能还原全知原文。
+            if (srcEdge?.learnedAtMsg > learnedAtMsg) return false;
+            if (srcEdge?.distortedContent && (typeof distortedContent !== 'string' ||
+                !distortedContent.trim() || distortedContent.trim() === fact.content.trim())) {
+                distortedContent = srcEdge.distortedContent;
+            }
             if (needsPresenceOrSource) {
                 if (!resolvedSourceNpc || resolvedSourceNpc === resolvedNpc) return false;
-                const srcEdge = this.knowledgeEdges.get(resolvedSourceNpc)?.get(resolvedFactId);
                 const srcHasFact = srcEdge && (srcEdge.learnedAtMsg ?? fact.messageId) <= learnedAtMsg;
                 if (!srcHasFact) {
                     if (sourceType === 'RUMOR_FALSE') {
@@ -3467,9 +3488,12 @@ export class LongTermEpistemicGraph {
         const dictionary = compileDictionary(visibleDictTerms);
         const queryTerms = words(query, dictionary);
 
-        for (const [factId, edge] of npcEdges) {
+        for (const [factId, originalEdge] of npcEdges) {
             const fact = this.facts.get(factId);
-            if (!fact || this.isFactSourceDeleted(fact) || (edge.learnedAtMsg ?? fact.messageId) > (currentMsgId ?? Infinity)) continue;
+            if (!fact || this.isFactSourceDeleted(fact) || (originalEdge.learnedAtMsg ?? fact.messageId) > (currentMsgId ?? Infinity)) continue;
+            // 冲突传言的获知楼层独立于亲历，既不能提前注入，也不能提前影响分词和召回。
+            const edge = originalEdge.conflictRumor?.learnedAtMsg > currentMsgId
+                ? { ...originalEdge, conflictRumor: null } : originalEdge;
             const text = edge.distortedContent || fact.content;
             // Tokenization depends on the NPC's visible dictionary. Never reuse
             // a global fact cache populated under another NPC's knowledge.
@@ -4209,6 +4233,8 @@ export class LongTermEpistemicGraph {
                         if (!removedPairs.has(npcId)) removedPairs.set(npcId, new Set());
                         removedPairs.get(npcId).add(fId);
                     }
+                } else if (edge.conflictRumor?.learnedAtMsg === floorIndex) {
+                    delete edge.conflictRumor;
                 }
             }
         }
@@ -4286,11 +4312,14 @@ export class LongTermEpistemicGraph {
             }
         }
         const snapEdges = [];
+        const snapRumors = [];
         for (const [npcId, npcEdges] of this.knowledgeEdges) {
             for (const [fId, edge] of npcEdges) {
                 if (this.events.get(this.facts.get(fId)?.eventId)?.npcRepair) continue;
                 if (snapFactIds.has(fId) || edge.learnedAtMsg === floorIndex) {
                     snapEdges.push([npcId, fId, { ...edge }]);
+                } else if (edge.conflictRumor?.learnedAtMsg === floorIndex) {
+                    snapRumors.push([npcId, fId, { ...edge.conflictRumor }]);
                 }
             }
         }
@@ -4359,6 +4388,7 @@ export class LongTermEpistemicGraph {
             events: snapEvents,
             facts: snapFacts,
             edges: snapEdges,
+            ...(snapRumors.length && { rumors: snapRumors }),
             presence: snapPresence,
             covered: snapCovered,
             ...(snapCoveredPairs.length ? { coveredPairs: snapCoveredPairs } : {}),
@@ -4387,6 +4417,11 @@ export class LongTermEpistemicGraph {
         for (const [npcId, fId, edge] of targetSnap.edges) {
             if (!this.ensureNpc(npcId)) continue;
             this.knowledgeEdges.get(npcId).set(fId, { ...edge });
+        }
+        // 只恢复换页楼上的附加传言，不能覆盖、重建或授权原有认知边。
+        for (const [npcId, fId, rumor] of targetSnap.rumors || []) {
+            const edge = this.knowledgeEdges.get(npcId)?.get(fId);
+            if (edge) edge.conflictRumor = { ...rumor };
         }
         if (targetSnap.presence) {
             this.messagePresence.set(floorIndex, new Set(targetSnap.presence));
@@ -4519,6 +4554,7 @@ export class LongTermEpistemicGraph {
                 if (typeof edge.learnedAtMsg === 'number' && edge.learnedAtMsg > deletedIndex) {
                     edge.learnedAtMsg -= 1;
                 }
+                if (edge.conflictRumor?.learnedAtMsg > deletedIndex) edge.conflictRumor.learnedAtMsg--;
             }
         }
 
@@ -4630,6 +4666,8 @@ export class LongTermEpistemicGraph {
                 events: nextEvents,
                 facts: nextFacts,
                 edges: nextEdges,
+                ...(snap.rumors && { rumors: snap.rumors.map(([npc, id, rumor]) =>
+                    [npc, id, { ...rumor, learnedAtMsg: shiftIdx(rumor.learnedAtMsg) }]) }),
                 ...(nextCoveredPairs ? { coveredPairs: nextCoveredPairs } : {}),
                 ...(nextProfileOps ? { profileOps: nextProfileOps } : {}),
                 ...(nextRelationOps ? { relationOps: nextRelationOps } : {}),
@@ -4692,6 +4730,8 @@ export class LongTermEpistemicGraph {
                         if (!removedPairs.has(npcId)) removedPairs.set(npcId, new Set());
                         removedPairs.get(npcId).add(fId);
                     }
+                } else if (edge.conflictRumor?.learnedAtMsg >= minFloor) {
+                    delete edge.conflictRumor;
                 }
             }
         }
@@ -4810,7 +4850,8 @@ export class LongTermEpistemicGraph {
             return escapeXmlCloseTags(`${i + 1}. [${timeLabel} | ${formatSource(f)}${hopTag} | id=${shortId}] ${account}${conflictNote}${tomNote}`);
         };
 
-        const timelineHeader = this.timeAnchor?.baseLabel
+        const tightBudget = maxPromptChars < 512;
+        const timelineHeader = this.timeAnchor?.baseLabel && !tightBudget
             ? `[剧情时间轴] 当前时间（今天）：${escapeXmlCloseTags(currentStoryTime)} | 起始锚点：${escapeXmlCloseTags(this.timeAnchor.baseLabel)}（以下记忆均已自动换算今天/昨天/几天前，按发生先后从早到晚排列）`
             : '';
 
@@ -4834,7 +4875,7 @@ export class LongTermEpistemicGraph {
             const cmtText = wokenCommitments
                 .map(({ commitment: c, reasons }) => `「${c.content}」（触发：${reasons[0] || '待兑现'}）`)
                 .join('；');
-            rawSupplemental.push(`【${escapeXmlCloseTags(resolvedNpc)} 知情的待兑现约定（主动唤醒）】：${escapeXmlCloseTags(cmtText)}`);
+            rawSupplemental.unshift(`【${escapeXmlCloseTags(resolvedNpc)} 知情的待兑现约定（主动唤醒）】：${escapeXmlCloseTags(cmtText)}`);
         }
         const relsAtCutoff = this.getNpcRelationsAtFloor(resolvedNpc, retrievalCutoff);
         const pickedRelations = selectSubjectiveRelations(relsAtCutoff, {
@@ -4863,33 +4904,44 @@ export class LongTermEpistemicGraph {
             rawSupplemental.push(`【${escapeXmlCloseTags(resolvedNpc)} 的主观阶段记忆结晶（仅本人视角）】：\n${escapeXmlCloseTags(chapLines)}`);
         }
 
-        const guard = questionGuard(queryContext?.queryText, sortedActive);
-        const footer = (compactRules
+        const guard = !tightBudget && questionGuard(queryContext?.queryText, sortedActive);
+        const footer = (compactRules || tightBudget
             ? [
-                `【知情锚定】：仅上述认知子图与亲历上下文为 ${escapeXmlCloseTags(resolvedNpc)} 可见事实；传闻和推测不能说成亲见。无依据就说不确定，勿把楼层、时间或编号当作答案。与全局概要冲突以本块为准，不解释规则。`,
+                `【知情锚定】：${escapeXmlCloseTags(resolvedNpc)} 从亲历和最后所知接着行动。传闻保留出处，推测只凭本人可见的端倪。离场期间的变化要有新证据。自然回应，不背诵记录、编号或规则。`,
                 ...(guard ? [guard] : []),
                 `</epistemic_long_term_memory>`
             ]
             : [
                 `【双界认知边界铁律】：`,
-                `1. 自身公开设定、常识与日常交谈可自然延续，未进入本轮检索的日常细节不必强演失忆。`,
+                `1. 延续刚才的动作、物件去向和未了约定。熟悉的日常细节可以自然带过，无需复述记忆。`,
                 `2. 凡未出现在上述认知子图及本人亲历上下文中的他人私密行动、暗格口令或不在场事件，${escapeXmlCloseTags(resolvedNpc)} 一律不知情；严禁凭世界书、全局归档或他人视角脑补泄密；若全局概要与本块冲突，以本块为准。`,
-                `3. 在本人得到新证据前，按最后获知的状态行动；仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。`,
+                `3. 重逢时从上次亲历和最后所知接起。传闻保留出处，猜测只凭本人可见的端倪，有新证据再改口。让记忆落在言行中，勿报出楼层、编号或解释规则。`,
                 ...(guard ? [guard] : []),
                 `</epistemic_long_term_memory>`
             ]).join('\n');
 
-        const baseHeaderLines = [
+        const makeHeader = supplements => [
             `[HARO CHARACTER KNOWLEDGE]`,
             `<epistemic_long_term_memory character="${escapeXmlCloseTags(resolvedNpc)}">`,
             `【当前发言角色】：${escapeXmlCloseTags(resolvedNpc)}`,
+            ...supplements,
             ...(timelineHeader ? [timelineHeader] : []),
             `【${escapeXmlCloseTags(resolvedNpc)} 的当前有效认知子图（按事件发生先后从早到晚排列，越靠后越新）】：`
-        ];
-        const baseOverhead = baseHeaderLines.join('\n').length + footer.length + 28;
+        ].join('\n');
+        const baseOverhead = makeHeader([]).length + footer.length + 28;
+        if (baseOverhead > maxPromptChars) return '';
         const totalAvail = Math.max(0, maxPromptChars - baseOverhead);
-        const suppCap = sortedActive.length > 0
-            ? Math.min(totalAvail, Math.max(220, Math.floor(totalAvail * 0.45)))
+        // 先选证据再按时间呈现。不能让第一条旧长文或人物档案挤掉整段当前线索。
+        // 将相近得分归到 0.05 一档，同档优先最近获知的楼层，同楼仍保留动作先后。
+        const rank = ({item}) => Math.round((item.score || 0) * 20);
+        const learned = ({edge, fact}) => edge?.learnedAtMsg ?? fact.messageId ?? 0;
+        const ranked = [...sortedActive].sort((a, b) =>
+            Number(Boolean(b.item.scoreBreakdown?.focusedPath)) - Number(Boolean(a.item.scoreBreakdown?.focusedPath)) ||
+            rank(b) - rank(a) || learned(b) - learned(a));
+        const lineCost = entry => formatLine(entry, ranked.length - 1).length + 1;
+        const bestFit = ranked.find(entry => lineCost(entry) <= totalAvail);
+        const suppCap = bestFit
+            ? Math.min(totalAvail - lineCost(bestFit), Math.floor(totalAvail * 0.45))
             : totalAvail;
         const profileLines = [];
         let suppUsed = 0;
@@ -4905,69 +4957,43 @@ export class LongTermEpistemicGraph {
             }
         }
 
-        const header = [
-            `[HARO CHARACTER KNOWLEDGE]`,
-            `<epistemic_long_term_memory character="${escapeXmlCloseTags(resolvedNpc)}">`,
-            `【当前发言角色】：${escapeXmlCloseTags(resolvedNpc)}`,
-            ...profileLines,
-            ...(timelineHeader ? [timelineHeader] : []),
-            `【${escapeXmlCloseTags(resolvedNpc)} 的当前有效认知子图（按事件发生先后从早到晚排列，越靠后越新）】：`
-        ].join('\n');
-
+        const header = makeHeader(profileLines);
         const selectedActive = [];
         const selectedHist = [];
         const budget = Math.max(0, maxPromptChars - header.length - footer.length - 28);
         let used = 0;
 
-        // 阶段 3 - ⑤ 可选事件段分组标题：仅当同一事件段有 >= 2 条选中事实时插入紧凑标题，且严格计入字符预算
+        const picked = [];
+        for (const entry of ranked) {
+            const cost = lineCost(entry);
+            if (used + cost > budget) continue;
+            used += cost;
+            picked.push(entry);
+        }
+        picked.sort(compareFactsChronologically);
+        // 事件段标题只用余量，并且至少两条真正入选。
         const epCounts = new Map();
         if (rOpts.episodeHeaders) {
-            for (const entry of sortedActive) {
-                const epId = entry.item?.episodeId;
-                if (epId && entry.item?.episodeTitle) {
-                    epCounts.set(epId, (epCounts.get(epId) || 0) + 1);
+            for (const {item} of picked) {
+                if (item.episodeId && item.episodeTitle) {
+                    epCounts.set(item.episodeId, (epCounts.get(item.episodeId) || 0) + 1);
                 }
             }
         }
         let lastEmittedEpId = '';
-
-        for (let i = 0; i < sortedActive.length; i++) {
-            const entry = sortedActive[i];
-            const epId = entry.item?.episodeId || '';
-            const epTitle = entry.item?.episodeTitle || '';
-            let headerLine = '';
-            if (rOpts.episodeHeaders && epId && epTitle && (epCounts.get(epId) || 0) >= 2 && epId !== lastEmittedEpId) {
-                headerLine = escapeXmlCloseTags(`【事件段 · ${epTitle}】`);
+        for (const [i, entry] of picked.entries()) {
+            const {item} = entry;
+            if (epCounts.get(item.episodeId) >= 2 && item.episodeId !== lastEmittedEpId) {
+                const heading = escapeXmlCloseTags(`【事件段 · ${item.episodeTitle}】`);
+                if (used + heading.length + 1 <= budget) {
+                    selectedActive.push(heading);
+                    used += heading.length + 1;
+                    lastEmittedEpId = item.episodeId;
+                }
             }
-            const line = formatLine(entry, i);
-            const needed = line.length + 1 + (headerLine ? headerLine.length + 1 : 0);
-            if (used + needed <= budget) {
-                if (headerLine) {
-                    selectedActive.push(headerLine);
-                    used += headerLine.length + 1;
-                    lastEmittedEpId = epId;
-                }
-                selectedActive.push(line);
-                used += line.length + 1;
-                if (Array.isArray(outEmittedFacts)) {
-                    outEmittedFacts.push({
-                        factId: entry.item.factId,
-                        entities: entry.item.entities,
-                        rareTerms: entry.item.rareTerms
-                    });
-                }
-            } else if (headerLine && used + line.length + 1 <= budget) {
-                selectedActive.push(line);
-                used += line.length + 1;
-                if (Array.isArray(outEmittedFacts)) {
-                    outEmittedFacts.push({
-                        factId: entry.item.factId,
-                        entities: entry.item.entities,
-                        rareTerms: entry.item.rareTerms
-                    });
-                }
-            } else {
-                break;
+            selectedActive.push(formatLine(entry, i));
+            if (Array.isArray(outEmittedFacts)) {
+                outEmittedFacts.push({factId: item.factId, entities: item.entities, rareTerms: item.rareTerms});
             }
         }
 
@@ -4977,7 +5003,7 @@ export class LongTermEpistemicGraph {
             for (let i = 0; i < sortedHist.length; i++) {
                 const { item, fact, edge } = sortedHist[i];
                 const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
-                const line = escapeXmlCloseTags(`${i + 1}. [旧记忆@${timeLabel}] ${item.effectiveText}`);
+                const line = escapeXmlCloseTags(`${i + 1}. [旧记忆@${timeLabel} | ${formatSource(item)}] ${item.effectiveText}`);
                 if (used + line.length + 1 <= budget) {
                     selectedHist.push(line);
                     used += line.length + 1;
@@ -4991,7 +5017,7 @@ export class LongTermEpistemicGraph {
         const historyBlock = selectedHist.length ? `${histTitle}\n${selectedHist.join('\n')}` : '';
 
         const prompt = [header, activeBlock, historyBlock, footer].filter(Boolean).join('\n');
-        const path = sortedActive.filter(({item}) => item.scoreBreakdown?.focusedPath)
+        const path = picked.filter(({item}) => item.scoreBreakdown?.focusedPath)
             .sort((a,b) => a.item.scoreBreakdown.focusedPath - b.item.scoreBreakdown.focusedPath)
             .map(({item, fact}) => item.shortId || fact.shortId || item.factId);
         if (path.length !== 3 || !path.every(id => activeBlock.includes('| id=' + id + ']'))) return prompt;
@@ -5096,6 +5122,10 @@ export class LongTermEpistemicGraph {
 
             for (const it of list) {
                 if (!it?.scoreBreakdown) {
+                    registerKept(it);
+                    continue;
+                }
+                if (it.scoreBreakdown.focusedPath) {
                     registerKept(it);
                     continue;
                 }
@@ -5364,7 +5394,8 @@ export class LongTermEpistemicGraph {
             const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
             const names = [...holders].join('、');
             const line = escapeXmlCloseTags(`- [${timeLabel} | ${names} 共知 | id=${shortId}] ${sample.effectiveText}`);
-            const limited = holders.size < npcs.length || (Array.isArray(presentNpcs) && presentNpcs.some(id => !holders.has(id)));
+            const limited = holders.size < npcs.length || observedPresent.some(id => !holders.has(id)) ||
+                fact.isSecret || fact.subtle || fact.requiresAbilities?.length || fact.inferenceTarget;
             return limited ? `<private_memory of="${escapeXmlCloseTags(names)}">\n${line}\n</private_memory>` : line;
         };
         const formatPrivateLine = ({ factId, item, fact, edge }) => {
@@ -5374,24 +5405,29 @@ export class LongTermEpistemicGraph {
             const tomNote = (rOpts.theoryOfMind && item.injectSecondOrder && Array.isArray(item.secondOrderAware) && item.secondOrderAware.length)
                 ? `（${item.secondOrderAware.slice(0, 2).map(a => a.label).join('；')}）`
                 : '';
-            const source = item.conflictRumor || edge?.distortedContent ? '未经证实的传闻' :
-                { HEARSAY: '转述', RUMOR_FALSE: '未经证实的传闻', INFERRED: '推测' }[item.sourceType];
-            const attribution = source ? ' | ' + source + (edge?.sourceNpc ? '（来自' + edge.sourceNpc + '）' : '') : '';
-            return escapeXmlCloseTags(`- [${timeLabel}${attribution} | id=${shortId}] ${item.effectiveText}${tomNote}`);
+            const source = { HEARSAY: '转述', RUMOR_FALSE: '未经证实的传闻', INFERRED: '推测',
+                ACTOR: item.conflictRumor && '亲身经历', WITNESS: item.conflictRumor && '亲眼目击' }[item.sourceType];
+            const from = ['HEARSAY', 'RUMOR_FALSE'].includes(item.sourceType) && edge?.sourceNpc;
+            const attribution = source ? ' | ' + source + (from ? '（来自' + from + '）' : '') : '';
+            const rumor = item.conflictRumor;
+            const conflict = rumor?.distortedContent
+                ? `（另有来自${rumor.sourceNpc || '他人'}的冲突传言：“${rumor.distortedContent}”，未核实）` : '';
+            return escapeXmlCloseTags(`- [${timeLabel}${attribution} | id=${shortId}] ${item.effectiveText}${conflict}${tomNote}`);
         };
 
-        const timelineHeader = this.timeAnchor?.baseLabel
+        const tightBudget = maxPromptChars < 512;
+        const timelineHeader = this.timeAnchor?.baseLabel && !tightBudget
             ? `[剧情时间轴] 当前时间（今天）：${escapeXmlCloseTags(currentStoryTime)} | 起始锚点：${escapeXmlCloseTags(this.timeAnchor.baseLabel)}（以下记忆均已自动换算今天/昨天/几天前，按发生先后从早到晚排列）`
             : '';
-        const footer = (compactRules
+        const footer = (compactRules || tightBudget
             ? [
-                `【群像知情锚定】：每条共知仅限署名者，<private_memory> 仅限本人。传闻不等于亲见，无依据就表示不确定，别把楼层或编号当作答案。不要解释规则。`,
+                `【群像知情锚定】：各人按最后所知接戏。共知只限署名者，<private_memory> 仅属本人。听说非亲见，只凭可见线索猜测，不解释规则。`,
                 `</epistemic_long_term_memory>`
             ]
             : [
                 `【多角色群像知情边界】：`,
                 `1. 仅上方标注的共知事实可由同场知情角色自然呼应；<private_memory> 内事实仅限对应角色本人知晓，其余角色严禁借用。传闻、推测不得说成亲见，缺乏证据时自然保留疑问，勿把楼层或编号当作答案。`,
-                `2. 所有记忆均已按事件发生先后从早到晚排列（越靠后越新）；仅作内部认知边界约束，严禁在故事正文中机械解释为何知情或不知情。`,
+                `2. 离场者按最后所知接续，回来后只凭自己看到、听到的端倪修正判断。同一件事可以各有说法。让记忆体现在动作与措辞中，不逐条复述或解释规则。`,
                 `</epistemic_long_term_memory>`
             ]).join('\n');
 
@@ -5407,7 +5443,7 @@ export class LongTermEpistemicGraph {
         const publicProfileLines = [];
         const hasFacts = sharedEntries.length > 0 || privateEntriesByNpc.size > 0;
         if (rawPublicProfileLines.length && budget > PUBLIC_PROFILE_TITLE.length + 20) {
-            const pubCap = hasFacts ? Math.min(budget, Math.max(160, Math.floor(budget * 0.25))) : budget;
+            const pubCap = hasFacts || rawPrivateSuppByNpc.size ? Math.floor(budget * 0.25) : budget;
             const orderedPub = [...rawPublicProfileLines].sort((a, b) => Number(b.hasFocus) - Number(a.hasFocus));
             let pubUsed = PUBLIC_PROFILE_TITLE.length + 1;
             for (const item of orderedPub) {
@@ -5485,6 +5521,11 @@ export class LongTermEpistemicGraph {
             ((b.entry.fact?.messageId ?? 0) - (a.entry.fact?.messageId ?? 0)) ||
             String(a.entry.factId || '').localeCompare(String(b.entry.factId || ''))
         );
+
+        // 人物底细和约定分值较高；至少先给本轮最相关且能完整放入的一条证据留位。
+        const anchor = budgetCandidates.findIndex(c => c.kind !== 'private_supp' &&
+            c.wrapperOverhead + c.line.length + 1 <= budget);
+        if (anchor > 0) budgetCandidates.unshift(...budgetCandidates.splice(anchor, 1));
 
         const openedSections = new Set();
         const selectedShared = [];
@@ -5593,11 +5634,11 @@ export class LongTermEpistemicGraph {
         if (!prompt.includes('<private_memory of=')) return prompt;
         const sharedOnly = npcs.filter(id => !selectedPrivateByNpc.get(id)?.length &&
             !selectedPrivateSuppByNpc.get(id)?.length && !selectedShared.some(entry =>
-                entry.holders.size < npcs.length && entry.holders.has(id)));
+                entry.line.startsWith('<private_memory ') && entry.holders.has(id)));
         if (!sharedOnly.length) return prompt;
         const names = sharedOnly.join('、');
         return addMemoryReminder(prompt, '【视角提醒】' + names + '只能使用自己的亲历和署名共知，其他人的私有记忆对' +
-            names + '不可见。若被问及未获知的内容，请回答“不知道”。', maxPromptChars);
+            names + '不可见。可以根据本人可感知的迹象试探，别猜中未公开的细节。', maxPromptChars);
     }
 
     getLegacyUnboundVectors(expectedDim) {
@@ -5681,6 +5722,7 @@ export class LongTermEpistemicGraph {
                         events: snap.events,
                         facts: snap.facts.map(([fid, f]) => [fid, serializeFact(f)]),
                         edges: snap.edges.map(([nid, fid, e]) => [nid, fid, serializeEdge(e)]),
+                        ...(snap.rumors?.length && { rumors: snap.rumors }),
                         presence: snap.presence ? Array.from(snap.presence) : null,
                         covered: snap.covered,
                         ...(Array.isArray(snap.coveredPairs) ? { coveredPairs: snap.coveredPairs } : {}),
@@ -5822,6 +5864,8 @@ export class LongTermEpistemicGraph {
                             ...(e.distortedEmbedding && { distortedEmbedding: new Float32Array(e.distortedEmbedding) })
                         }
                     ]),
+                    ...(Array.isArray(snap.rumors) && { rumors: snap.rumors.filter(row =>
+                        Array.isArray(row) && row[2]?.learnedAtMsg === Number(floor)) }),
                     presence: snap.presence ? new Set(snap.presence) : null,
                     covered: snap.covered,
                     ...(Array.isArray(snap.coveredPairs)

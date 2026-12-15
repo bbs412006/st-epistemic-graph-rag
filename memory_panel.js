@@ -2103,7 +2103,7 @@ async function handleClick(event) {
                     const { upgradeHistoryFile } = await import('./transam_history.js');
                     const result = await upgradeHistoryFile(await file.text());
                     const kept = result.regex === 'preserved';
-                    if (!result.historyChanged && result.regex !== 'updated') {
+                    if (!result.historyChanged && !result.promptsChanged && result.regex !== 'updated') {
                         setNotice(kept ? '历史脚本已经更新。正则未匹配或浏览器无法验证，已保留原设置。' : '历史脚本和正则均为新版，无需更新。', kept ? 'warn' : 'ok', 7000);
                         return;
                     }

@@ -43,7 +43,8 @@ function memoryDetails(messages, expected, graph) {
                 const key = evidenceKey(source.messageId, fact[2], structured);
                 anchors.add(evidenceKey(source.messageId, fact[2], false));
                 anchors.add(key);
-                const reference = '见第' + (source.messageId + 1) + '楼正文';
+                // Graph labels and __taFloor both use the original ST index.
+                const reference = '见第' + source.messageId + '楼正文';
                 if (recent.has(key) && estimateTokens(reference) < estimateTokens(fact[2])) {
                     line = line.slice(0, -fact[2].length) + reference;
                     result.references++;
