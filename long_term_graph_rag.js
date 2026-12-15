@@ -4306,7 +4306,7 @@ export class LongTermEpistemicGraph {
         this.recomputeCurrentStoryTime();
     }
 
-    switchSwipeBranch(floorIndex, oldSwipeId, newSwipeId) {
+    switchSwipeBranch(floorIndex, oldSwipeId, newSwipeId, canRestore = null) {
         const oldKey = String(oldSwipeId ?? 0);
         const newKey = String(newSwipeId ?? 0);
 
@@ -4439,7 +4439,7 @@ export class LongTermEpistemicGraph {
         this.rollbackFloor(floorIndex);
 
         const targetSnap = this.swipeBranches.get(floorIndex)?.get(newKey);
-        if (!targetSnap) return false;
+        if (!targetSnap || (canRestore && !canRestore(targetSnap))) return false;
 
         for (const [evId, ev] of targetSnap.events) {
             this.events.set(evId, { ...ev });

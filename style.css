@@ -780,6 +780,23 @@
     display: flex;
 }
 
+.egm-backfill-check {
+    min-width: 0;
+}
+.egm-backfill-check [data-state="backfillPlan"] {
+    max-height: 16em;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    margin-top: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--egm-border, rgba(128, 128, 128, .35));
+    border-radius: 8px;
+    line-height: 1.65;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+}
+
 .egm-btn-lg {
     width: 100%;
     padding: 10px 14px !important;

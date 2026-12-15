@@ -280,8 +280,8 @@ function makeCoveredGraph(rawChat, skipFloors = new Set()) {
             floorStamp: floorStamp(rawChat[4]),
             coveredPairFloors: [3, 4]
         },
-        facts: [],
-        epistemicGrants: []
+        facts: [{ id: 'fact_rt_4', content: 'Alice opened the door.' }],
+        epistemicGrants: [{ npcId: 'Alice', factId: 'fact_rt_4', sourceType: 'ACTOR' }]
     });
     graph.coveredFloors.set(3, floorStamp(rawChat[3]));
     graph.coveredFloors.set(4, floorStamp(rawChat[4]));
@@ -290,6 +290,9 @@ function makeCoveredGraph(rawChat, skipFloors = new Set()) {
     updateCoverage(graph, sources);
     assert.equal(graph.coveredFloors.get(3), floorStamp(rawChat[3]), 'realtime paired user floor 3 must survive updateCoverage');
     assert.equal(graph.coveredFloors.get(4), floorStamp(rawChat[4]), 'realtime AI floor 4 must survive updateCoverage');
+    graph.facts.clear();
+    updateCoverage(graph, sources, { chat: rawChat });
+    assert.equal(graph.coveredFloors.size, 0, 'presence alone cannot justify hiding either paired floor');
 }
 
 // 10. Integration: parseAndApplyGraphMarkup, epistemicGraphInterceptor order, and restoreUncoveredGhostFloors
@@ -381,12 +384,13 @@ function makeCoveredGraph(rawChat, skipFloors = new Set()) {
     vm.runInContext(source, sandbox);
     await readyPromise;
 
-    // 10a. Empty facts: [] still marks coveredFloors; missing/broken tag does NOT
+    // 10a. Empty facts can record presence but cannot justify automatic hiding.
     rawChat[2].mes = '日常水楼 <ta_graph_delta>{"location":"客厅","present":["Alice"],"summary":"闲聊","facts":[]}</ta_graph_delta>';
     const okEmpty = await sandbox.parseAndApplyGraphMarkup(rawChat[2].mes, 2, graphInstance, { stamp: floorStamp(rawChat[2]), rawChat });
     assert.equal(okEmpty, true);
-    assert.equal(graphInstance.coveredFloors.has(1), true);
-    assert.equal(graphInstance.coveredFloors.has(2), true);
+    assert.ok(graphInstance.messagePresence.get(2)?.has('Alice'));
+    assert.equal(graphInstance.coveredFloors.has(1), false);
+    assert.equal(graphInstance.coveredFloors.has(2), false);
 
     rawChat[4].mes = '没有标签的回复';
     const noTag = await sandbox.parseAndApplyGraphMarkup(rawChat[4].mes, 4, graphInstance, { stamp: floorStamp(rawChat[4]), rawChat });

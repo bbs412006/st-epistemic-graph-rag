@@ -1280,6 +1280,7 @@ ${end}`;
         mark('P20:continuity-prompts', changes.promptsChanged);
         if (modern) {
             mark('P22:history-ui', changes.historyUiChanged);
+            mark('P23:summary-narrative', changes.summaryChanged);
             verifyScriptSyntax(consoleScript.content, 'TRANS-AM-history-console.js');
         }
         verifyScriptSyntax(historyScript.content, 'TRANS-AM-history-handoff.js');

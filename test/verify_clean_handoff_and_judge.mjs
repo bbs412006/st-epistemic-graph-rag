@@ -152,7 +152,7 @@ function makeMockStorage() {
     };
     const rEdited = backfill.inspectTransamArchive(ctx, 'TA-Cov-Book', bookEdited, g, { requireKnowledge: true });
     assert.equal(rEdited.pending, 1, 'editing floor 1 must immediately invalidate realtime coverage for B1');
-    assert.deepEqual(rEdited.gapFloors, [1]);
+    assert.deepEqual(rEdited.gapFloors, [0, 1], 'an edited response cannot certify the preceding player action');
 }
 
 // =========================================================================
@@ -538,7 +538,9 @@ function makeMockStorage() {
     const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
 
     // Settings de-confusion when TRANS-AM coordinated
-    assert.equal(panel.querySelector('[data-state="recentWindowLabel"]').textContent, '回填时跳过末尾楼数');
+    assert.equal(panel.querySelector('[data-backfill-reserve]'), null);
+    assert.equal(panel.querySelector('[data-state="recentWindowLabel"]'), null);
+    assert.ok(panel.querySelector('[data-action="previewBackfill"]'));
     assert.equal(panel.querySelector('[data-state="windowCoordHint"]').hidden, false);
     const history = key => panel.querySelector(`[data-state="${key}"]`);
     const field = key => panel.querySelector(`[data-config-field="${key}"]`);
@@ -552,13 +554,14 @@ function makeMockStorage() {
         historyFold:true, modules:{historyWindow:true}, hasRows:true, scriptReady:true,
         recentNarrative:true, canOpenHistory:true
     };
-    const show = (ta, settings = {}) => uiSb.syncHistoryControls(panel, ta, settings, 'gap');
+    const show = (ta, settings = {}) => uiSb.syncHistoryControls(panel, ta, settings);
     show(liveHistory);
     assert.match(history('historyTitle').textContent, /5 楼/);
     assert.match(history('historyDetail').textContent, /折叠有摘要的旧楼/);
     assert.match(history('historyScope').textContent, /供写作模型接续/);
     assert.equal(goToPreset.hidden, false);
-    assert.equal(history('backfillReserve').hidden, false);
+    assert.equal(history('backfillReserve'), null);
+    assert.match(history('historyScope').textContent, /三红管理正文窗口.*哈啰单独标明各角色的知情范围/);
     assert.ok(history('localWindow').hidden && field('recentWindowSize').disabled);
     show({...liveHistory, historyFloors:9, historyFold:false});
     assert.match(history('historyTitle').textContent, /9 楼/);
@@ -575,7 +578,8 @@ function makeMockStorage() {
     assert.ok(history('autoHideRow').hidden && !history('localWindow').hidden);
     show({...liveHistory, coordinated:false}, {transamWindowOwner:'haro'});
     assert.ok(!history('localWindow').hidden && !field('recentWindowSize').disabled);
-    assert.ok(goToPreset.hidden && history('backfillReserve').hidden);
+    assert.ok(goToPreset.hidden);
+    assert.doesNotMatch(history('localWindow').textContent, /回填/);
     show({});
     assert.ok(!history('autoHideRow').hidden && !field('autoHideCoveredFloors').disabled);
     assert.equal(history('historyOwnerOptions').hidden, true);
@@ -732,9 +736,14 @@ function makeMockStorage() {
         facts: [],
         epistemicGrants: []
     }, { skipEmbedding: true });
-    const fallbackPlan5 = backfill.planTransamGapSources(ctx5, 'bk5', book5, g5, { requireKnowledge: true });
+    const attemptedKeys = new Set([firstPlan5[0].key]);
+    const fallbackPlan5 = backfill.planTransamGapSources(ctx5, 'bk5', book5, g5, { requireKnowledge: true, attemptedKeys });
     assert.equal(fallbackPlan5.length, 1, '#5 [P2]: must fall back to book entry after raw attempt left gap');
     assert.equal(fallbackPlan5[0].book, 'bk5', '#5 [P2]: fallback unit must come from archive book');
+    attemptedKeys.add(fallbackPlan5[0].key);
+    assert.deepEqual(backfill.planTransamGapSources(ctx5, 'bk5', book5, g5, { attemptedKeys }), []);
+    assert.deepEqual(backfill.planTransamGapSources(ctx5, 'bk5', book5, g5), firstPlan5,
+        'a failed receipt must be retried on a new run without repeatedly hitting this run');
 
     // #8 [P2] Outgoing filterConvertedArchive must honor configured storyFilter
     const chat8 = [
@@ -770,10 +779,19 @@ function makeMockStorage() {
     g8.coveredFloors.set(0, st8a);
     g8.coveredFloors.set(1, st8b);
     const filter8 = { includeTags: 'story', excludeTags: 'status_panel' };
-    assert.equal(backfill.inspectTransamArchive(ctx8, 'bk8', book8, g8, { requireKnowledge: true, storyFilter: filter8 }).pending, 0);
+    const short = backfill.inspectTransamArchive(ctx8, 'bk8', book8, g8, { requireKnowledge: true, storyFilter: filter8 });
+    assert.equal(short.pending, 1);
+    assert.deepEqual(short.gapFloors, [1]);
+    assert.deepEqual(short.emptyRealtimeFloors, [1]);
+    const missing = backfill.planTransamGapSources(ctx8, 'bk8', book8, g8, { storyFilter: filter8 });
+    assert.equal(missing.length, 1);
+    assert.equal(missing[0].text, '沈星：沈星进门。');
     const out8 = { type: 'normal', messages: [{ role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\n[HEADER]\n\n' + book8.entries['0'].content }] };
     const filt8 = await backfill.filterConvertedArchive(out8, ctx8, g8, { requireKnowledge: true, storyFilter: filter8 });
-    assert.equal(filt8.removed, 1, '#8 [P2]: filterConvertedArchive must apply configured storyFilter');
+    assert.equal(filt8.removed, 0, 'a short empty reply cannot borrow the evidence of another floor');
+    assert.ok(out8.messages[0].content.includes(book8.entries[0].content));
+    backfill.updateCoverage(g8, missing, { chat: chat8, storyFilter: filter8 });
+    assert.deepEqual([...g8.coveredFloors.keys()], [0]);
 
     // #12 [P2] readTransAmSummaryApiConfig strips /chat/completions and Gemini :generateContent
     const st12 = new Map([
@@ -892,7 +910,7 @@ function makeMockStorage() {
         chatMetadata: { world_info: bookName6, ta_big_summary_v1: { book: bookName6 } },
         loadWorldInfo: async () => currentBook6
     };
-    const g6 = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
+    let g6;
     let ready6;
     let actions6 = null;
     const sb6 = {
@@ -958,7 +976,11 @@ function makeMockStorage() {
         getContext: () => ctx6,
         GraphStorage: class { async loadGraph() { return null; } async saveGraph() {} async saveGraphWithUid() {} async deleteGraph() {} },
         EmbeddingService: class { constructor() { this.enabled = false; this.spaceId = ''; } async embedText() { return null; } },
-        LongTermEpistemicGraph: class { constructor() { return g6; } },
+        // Keep the staged transaction separate from the live graph during
+        // the final source check, just like the extension does in production.
+        LongTermEpistemicGraph: class extends LongTermEpistemicGraph {
+            constructor(embedder) { super(embedder); g6 ??= this; }
+        },
         document: { getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] },
         window: {
             addEventListener: (e, fn) => taEventListeners.set(e, fn),
@@ -1071,6 +1093,103 @@ function makeMockStorage() {
     await actions6.start('transam_gaps');
     assert.equal(g6.events.has(origUnit6.key), false, '#6 [P2]: outdated receipt with same key and stale stamp must be retired');
     assert.equal(g6.facts.has(origUnit6.key + '/0'), false, '#6 [P2]: stale fact from outdated receipt must be removed from recall');
+}
+
+// Verify each floor against its own live branch. Summary conversion and raw
+// evidence are separate, including when several floors share one short memo.
+{
+    const marker = 'ta_big_summary_v1';
+    const chat = ['我把包裹递给你。', '沈星接过包裹。', '门锁密码换成四二九零。'].map((mes, floor) => ({
+        is_system: true, is_user: floor === 0, mes, name: floor === 0 ? '玩家' : '沈星',
+        extra: { [marker]: { batch: 'F', floor } }
+    }));
+    const refs = chat.map((row, i) => [i, backfill.floorStamp(row)]);
+    const ctx = { chat, chatId: 'gap', chatMetadata: { [marker]: { book: 'B' } } };
+    const book = { entries: [{ content: '沈星接过包裹。', extra: { [marker]: { batch: 'F', source: refs, index: 0 } } }] };
+    const graph = new LongTermEpistemicGraph();
+    const gaps = () => backfill.inspectTransamArchive(ctx, 'B', book, graph).gapFloors;
+    const plan = (keys = []) => backfill.planTransamGapSources(ctx, 'B', book, graph, { attemptedKeys: new Set(keys) });
+    const covered = () => [...backfill.effectiveRealtimeFloors(graph, chat)].sort();
+    async function record(event, granted = true) {
+        const id = event.id + '/fact';
+        await graph.ingestEvent({
+            event: { ...event, participants: ['沈星'] },
+            facts: [{ id, content: '沈星接过包裹。' }],
+            epistemicGrants: granted ? [{ npcId: '沈星', factId: id, sourceType: 'ACTOR' }] : []
+        }, { skipEmbedding: true });
+    }
+    const summary = backfill.planSources(ctx, 'B', book, true)[0];
+    await record({ id: summary.key, messageId: 2,
+        backfill: { book: 'B', refs, stamp: summary.stamp, usable: true, archiveComplete: true } });
+    assert.equal(backfill.inspectTransamArchive(ctx, 'B', book, graph).backfillConverted, 1);
+    assert.deepEqual(gaps(), [0, 1, 2], 'one grant from a summary cannot certify its three raw floors');
+    assert.deepEqual(plan().map(u => u.refs[0][0]), [0, 1, 2]);
+    backfill.updateCoverage(graph, [summary], { chat });
+    assert.equal(graph.coveredFloors.size, 0);
+    await record({ id: 'first', messageId: 1, floorStamp: refs[1][1], userStamp: refs[0][1],
+        swipe: 0, userSwipe: 0, coveredPairFloors: [0, 1], coverageComplete: true });
+    await record({ id: 'stale', messageId: 2, floorStamp: 'other-branch' });
+    await record({ id: 'ungranted', messageId: 2, floorStamp: refs[2][1] }, false);
+    graph.coveredFloors = new Map(refs);
+    assert.deepEqual(gaps(), [2], 'a stale grant cannot combine with another event’s matching stamp');
+    assert.deepEqual(covered(), [0, 1]);
+    chat[1].swipe_id = 1;
+    assert.deepEqual(covered(), [], 'same text, different reply swipe');
+    chat[1].swipe_id = 0;
+    chat[0].swipe_id = 1;
+    assert.deepEqual(covered(), [], 'same text, different user swipe');
+    chat[0].swipe_id = 0;
+    graph.events.get('first').coverageComplete = false;
+    assert.deepEqual(covered(), [], 'truncated extraction does not cover an entire turn');
+    graph.events.get('first').coverageComplete = true;
+    const unit = plan()[0];
+    assert.equal(unit.refs[0][0], 2);
+    const receipt = { book: '', refs: unit.refs, swipe: 0, stamp: unit.stamp, usable: true, archiveComplete: false };
+    await record({ id: unit.key, messageId: 2, backfill: receipt });
+    const active = graph.events.get(unit.key).backfill;
+    backfill.updateCoverage(graph, [unit], { chat });
+    assert.deepEqual([...graph.coveredFloors.keys()].sort(), [0, 1]);
+    assert.equal(plan().length, 1, 'a partial receipt must be retried');
+    assert.equal(plan([unit.key]).length, 0, 'do not loop or re-read a converted summary');
+    active.archiveComplete = true;
+    assert.deepEqual(gaps(), []);
+    assert.deepEqual(covered(), [0, 1], 'a raw backfill is not a realtime event');
+    chat[2].swipe_id = 1;
+    assert.deepEqual(gaps(), [2]);
+    assert.equal(plan().length, 1);
+    chat[2].swipe_id = 0;
+    active.sourceDeleted = true;
+    assert.deepEqual(gaps(), [2]);
+    assert.equal(plan().length, 1);
+    // A failed raw unit does not force every other missing one to fall back.
+    graph.events.get('first').coverageComplete = false;
+    const planned = plan();
+    assert.deepEqual(plan([planned[0].key]).map(s => s.refs[0][0]), [1, 2]);
+    assert.equal(plan([planned[0].key]).every(u => !u.book), true);
+}
+
+// Excluded raw rows must not come back through a neighbouring compact row's
+// aggregate fallback. The matching sibling remains eligible independently.
+{
+    const marker = 'ta_big_summary_v1';
+    for (const storyFilter of [{ includeTags: 'story' }, { excludeTags: 'private' }]) {
+        const chat = ['<private>私下写的纸条。</private>', '压缩', '<story>沈星进门。</story>'].map((mes, floor) => ({
+            name: '沈星', mes, is_system: true, extra: { [marker]: { batch: 'G', floor } }
+        }));
+        chat[1].swipe_info = [{ extra: { transam_history_window: { compact: '压缩', original: ' ' } } }];
+        const source = chat.map((row, i) => [i, backfill.floorStamp(row)]);
+        const ctx = { chat, chatId: 'mixed', chatMetadata: { [marker]: { book: 'B' } } };
+        const book = { entries: [{ content: '私下写的纸条。沈星进门。', extra: { [marker]: { batch: 'G', source, index: 0 } } }] };
+        const graph = new LongTermEpistemicGraph();
+        const options = { storyFilter, diagnostics: {} };
+        const units = backfill.planTransamGapSources(ctx, 'B', book, graph, options);
+        assert.deepEqual(units.map(u => u.refs[0][0]), [2]);
+        assert.equal(units[0].book, '');
+        assert.equal(options.diagnostics.skippedFloors[0].floor, 0);
+        const attemptedKeys = new Set([backfill.backfillAttemptId(units[0])]);
+        assert.deepEqual(backfill.planTransamGapSources(ctx, 'B', book, graph, { storyFilter, attemptedKeys }), [],
+            'neither a second raw attempt nor a summary containing excluded evidence is allowed');
+    }
 }
 
 console.log('[PASS] verify_clean_handoff_and_judge: unified coverage ledger, gap-only sync, compact/standalone parity, TRANS-AM sub-API reuse, LLM recall judge & all 14 Codex review fixes passed');

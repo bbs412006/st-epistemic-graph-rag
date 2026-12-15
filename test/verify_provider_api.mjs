@@ -191,8 +191,6 @@ try {
     const makeChat = () => [
         { is_user: true, name: 'Player', mes: '小王走进东侧仓库。' },
         { is_user: false, name: 'Alice', mes: '小李锁上了大门。' },
-        // Keep >= 16 tail messages so floor 0 and 1 are outside tailReserve=16
-        ...Array.from({ length: 16 }, (_, i) => ({ is_user: i % 2 === 0, name: i % 2 === 0 ? 'Player' : 'Alice', mes: `后续日常 ${i}` }))
     ];
 
     const runBackfillScenario = async ({ skipRefusedSources, handler }) => {
@@ -216,7 +214,6 @@ try {
             saveMetadata: async () => {},
             saveChat: async () => {}
         };
-        const graphInstance = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
         let readyPromise;
         function jquery(arg) {
             if (typeof arg === 'function') { readyPromise = Promise.resolve().then(arg); return; }
@@ -259,15 +256,15 @@ try {
                 async deleteGraph() {}
             },
             EmbeddingService,
-            LongTermEpistemicGraph: class extends LongTermEpistemicGraph {
-                constructor() { return graphInstance; }
-            }
+            // Let backfill stage writes on its own instance. Reusing the live
+            // graph for staging would falsely invalidate the source recheck.
+            LongTermEpistemicGraph,
         };
         vm.createContext(sandbox);
         vm.runInContext(source, sandbox);
         await readyPromise;
         await sandbox.startBackfill('gap');
-        return { calls, graphInstance };
+        return { calls, graphInstance: vm.runInContext('graph', sandbox) };
     };
 
     // 5a. Batch refuses on raw prompt -> auto-retries with buildEscapedBackfillPrompt and succeeds
@@ -757,7 +754,6 @@ try {
             const chat = [
                 { is_user: true, name: 'Player', mes: '小王走进东侧仓库。' },
                 { is_user: false, name: 'Alice', mes: '小李锁上了大门。' },
-                ...Array.from({ length: 16 }, (_, i) => ({ is_user: i % 2 === 0, name: i % 2 === 0 ? 'Player' : 'Alice', mes: `后续日常 ${i}` }))
             ];
             const context = {
                 chatId: 'bf-google-refusal-chat',
@@ -768,7 +764,6 @@ try {
                 saveMetadata: async () => {},
                 saveChat: async () => {}
             };
-            const graphInstance = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
             let readyPromise;
             function jquery(arg) {
                 if (typeof arg === 'function') { readyPromise = Promise.resolve().then(arg); return; }
@@ -815,9 +810,7 @@ try {
                     async deleteGraph() {}
                 },
                 EmbeddingService,
-                LongTermEpistemicGraph: class extends LongTermEpistemicGraph {
-                    constructor() { return graphInstance; }
-                }
+                LongTermEpistemicGraph,
             };
             vm.createContext(sandbox);
             vm.runInContext(source, sandbox);
@@ -826,7 +819,7 @@ try {
             await sandbox.startBackfill('gap');
             const bfReqs = gRequests.slice(beforeBfReqs).filter(r => r.pathname === '/v1beta/models/gemini-bf-retry:generateContent');
             assert.equal(bfReqs.length, 2, 'Google Native SAFETY block must trigger auto-escaped retry and succeed on attempt 2');
-            assert.equal(graphInstance.facts.size, 2);
+            assert.equal(vm.runInContext('graph', sandbox).facts.size, 2);
             setSessionApiKey('summary', gBackfillCfg, null);
         }
     } finally {

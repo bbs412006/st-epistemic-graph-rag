@@ -8,9 +8,20 @@ function hash(text, value = 2166136261) {
     for (let i = 0; i < text.length; i++) value = Math.imul(value ^ text.charCodeAt(i), 16777619);
     return value >>> 0;
 }
-export function rowData(m) {
+function selectedExtra(m) {
     const swipe = m.swipe_info?.[m.swipe_id ?? 0];
-    const extra = { ...m.extra, ...swipe?.extra, ...swipe };
+    return { ...m.extra, ...swipe?.extra, ...swipe };
+}
+export function hasManualHideMark(msg) {
+    const swipe = msg?.swipe_info?.[msg.swipe_id ?? 0];
+    return [msg, msg?.extra, swipe, swipe?.extra].some(f => f?.manual_hidden || f?.hidden_by_user || f?.manually_hidden);
+}
+export function missingFoldedOriginal(msg) {
+    const backup = selectedExtra(msg).transam_history_window;
+    return Boolean(backup && msg.mes === backup.compact && !backup.original?.trim?.());
+}
+export function rowData(m) {
+    const extra = selectedExtra(m);
     const backup = extra.transam_history_window;
     const text = m.mes === backup?.compact && typeof backup?.original === 'string' ? backup.original : m.mes ?? '';
     const role = m.extra?.type === 'narrator' ? (m.is_user ? 'unknown' : 'system') : (m.is_user ? 'user' : 'assistant');
@@ -988,7 +999,7 @@ export function bookSources(bookName, book, chat) {
             const [origFloor, stamp] = pair;
             if (!Number.isInteger(origFloor)) { allMatched = false; break; }
             const hit = archivedByOrigin.get(JSON.stringify([m.batch, origFloor]));
-            if (!hit || floorStamp(hit.row) !== stamp) { allMatched = false; break; }
+            if (!hit || hasManualHideMark(hit.row) || floorStamp(hit.row) !== stamp) { allMatched = false; break; }
             if (hit.row.is_system || hit.row.is_hidden) hasHidden = true;
             mappedRefs.push([hit.curIdx, stamp]);
         }
@@ -1065,8 +1076,9 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
     const isOnlyBook = onlyBook === true || onlyBook === 'book';
     const sources = bookName && bookName === summaryBook(ctx) ? bookSources(bookName, book, ctx.chat) : [];
     const archived = new Set(sources.flatMap(s => s.refs.map(([i]) => i)));
-    const archiveSources = sources.slice();
+    const archiveSources = new Set(sources);
     const rawFloors = new Set();
+    const excludedFloors = new Set();
     const compiledFilter = compileBackfillStoryFilter(storyFilter);
     const diag = diagnostics && typeof diagnostics === 'object' ? diagnostics : null;
     if (diag) {
@@ -1084,11 +1096,14 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
         const chatLen = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
         const maxGapIndex = tailReserve > 0 ? Math.max(0, chatLen - tailReserve) : chatLen;
         ctx.chat.forEach((m, i) => {
-            if (i >= maxGapIndex || (!rawFirst && archived.has(i)) || (m.is_system && m.extra?.[GHOST_HIDE_META_KEY] !== true && !(rawFirst && archived.has(i)))) return;
+            if (!m || i >= maxGapIndex || (!rawFirst && archived.has(i))) return;
+            if (hasManualHideMark(m) || ((m.is_system || m.is_hidden) && m.extra?.[GHOST_HIDE_META_KEY] !== true && !archived.has(i))) {
+                if (diag) (diag.hiddenFloors ??= []).push(i);
+                return;
+            }
             // Verified archive references allow reading hidden original story without unhiding it.
             // A compacted row without original text must not pretend to be exact evidence.
-            const backup = {...m.extra,...m.swipe_info?.[m.swipe_id??0]}.transam_history_window;
-            if(rawFirst && m.mes===backup?.compact && typeof backup?.original!=='string') return;
+            if (rawFirst && missingFoldedOriginal(m)) return;
             const { role, text } = rowData(m);
             if (role !== 'assistant') {
                 if (text.trim()) { sources.push({ key: JSON.stringify(['chat', i]), refs: [[i, floorStamp(m)]], text: (m.name || role) + '：' + text }); rawFloors.add(i); }
@@ -1097,7 +1112,7 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
             const extracted = extractAssistantStoryText(text, compiledFilter);
             if (!extracted.ok) throw invalidStoryFilterError(extracted);
             if (!extracted.text.trim()) {
-                if(rawFirst)rawFloors.add(i); // an intentional story filter exclusion is not missing original text
+                if (rawFirst && compiledFilter.configured) excludedFloors.add(i);
                 recordBackfillSkip(diag, i, extracted, m, role);
                 return;
             }
@@ -1105,9 +1120,11 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
         });
     }
     if (diag) diag.summary = formatBackfillSkipSummary(diag);
-    const selected = rawFirst && !isOnlyBook ? sources.filter(s => !archiveSources.includes(s) || s.refs.some(([i])=>!rawFloors.has(i))) : sources;
+    // A joint summary cannot be split safely when one of its rows was excluded.
+    const selected = rawFirst && !isOnlyBook ? sources.filter(s => !archiveSources.has(s) ||
+        (s.refs.some(([i]) => !rawFloors.has(i)) && !s.refs.some(([i]) => excludedFloors.has(i)))) : sources;
     return selected.filter(s => s.text.trim()).sort((a,b) => a.refs[0][0]-b.refs[0][0])
-        .flatMap(s => splitSource(s, archiveSources.includes(s) ? bookName : ''));
+        .flatMap(s => splitSource(s, archiveSources.has(s) ? bookName : ''));
 }
 
 export function previewBackfillFloor(message, storyFilter = null) {
@@ -1174,11 +1191,55 @@ function splitSource(s, book) {
     return units;
 }
 
-export function nextBatch(sources, graph, maxCount = 2, maxChars = 3600) {
+export function backfillAttemptId(unit) {
+    return unit.book ? unit.key : JSON.stringify([unit.refs, unit.partIndex, unit.swipe, hash(unit.text)]);
+}
+
+// A deletion moves refs, but event IDs (also used by facts and grants) remain stable.
+// Match on the live floor AND its fingerprint, then reproduce the original part's
+// digest with its creation-time index. Never overwrite a different surviving row.
+export function resolveBackfillUnit(graph, source, index = {}) {
+    if (source.book || !source.key.startsWith('eg-backfill:["chat",') || source.refs?.length !== 1) return source;
+    if (!index.rawUnits) {
+        index.rawUnits = new Map();
+        for (const [key, ev] of graph.events) {
+            const receipt = ev.backfill;
+            if (!receipt || receipt.book || receipt.sourceDeleted || receipt.refs?.length !== 1) continue;
+            const match = /^eg-backfill:\["chat",(\d+)\]:(\d+)(?:@.*)?$/.exec(key);
+            if (!match) continue;
+            const [[floor, stamp]] = receipt.refs;
+            const slot = JSON.stringify([floor, stamp, +match[2]]);
+            if (!index.rawUnits.has(slot)) index.rawUnits.set(slot, []);
+            index.rawUnits.get(slot).push({ key, origin: +match[1], receipt });
+        }
+    }
+    const [[floor, stamp]] = source.refs;
+    const slot = JSON.stringify([floor, stamp, source.partIndex]);
+    for (const old of index.rawUnits.get(slot) || []) {
+        if (source.swipe != null && old.receipt.swipe != null && source.swipe !== old.receipt.swipe) continue;
+        const digest = hash(JSON.stringify([source.text, [[old.origin, stamp]]])).toString(16);
+        if (old.receipt.stamp === digest) return { ...source, key: old.key, stamp: digest };
+    }
+    const occupied = graph.events.get(source.key)?.backfill;
+    if (!occupied || occupied.sourceDeleted) return source;
+    // A verified edit/re-roll of this exact row retires the old receipt
+    // atomically. Re-use the key even if the new response is empty.
+    const ref = occupied.refs?.[0];
+    if (ref?.[0] === floor && (ref[1] !== stamp ||
+        (source.swipe != null && occupied.swipe != null && source.swipe !== occupied.swipe))) return source;
+    // A different extraction filter can legitimately select a different passage.
+    // Preserve the previous passage even if the new extraction yields nothing.
+    const base = source.key.split('@')[0] + '@' + source.stamp;
+    let key = base;
+    for (let n = 1; graph.events.has(key); n++) key = base + '-' + n;
+    return { ...source, key };
+}
+
+export function nextBatch(sources, graph, maxCount = 2, maxChars = 3600, index = buildFloorCoverageIndex(graph, { requireKnowledge: true })) {
     const batch = [];
     let chars = 0;
     for (const s of sources) {
-        if (graph.events.get(s.key)?.backfill?.stamp === s.stamp) continue;
+        if (completeBackfillUnit(graph, s, index)) continue;
         if (batch.length && (batch.length >= maxCount || chars + s.text.length > maxChars)) break;
         batch.push(s);
         chars += s.text.length;
@@ -1417,161 +1478,126 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
     return decoded;
 }
 
-export function updateCoverage(graph, sources) {
-    const retained = new Set();
-    const realtimeCovered = new Set();
-    for (const event of graph.events.values()) {
-        if (event.npcRepair) continue; // per-character review is not global coverage
-        if (event.backfill?.usable) {
-            for (const [i] of event.backfill.refs || []) retained.add(i);
-        } else if (!event.backfill) {
-            if (Number.isInteger(event.messageId) && event.messageId >= 0) {
-                retained.add(event.messageId);
-                realtimeCovered.add(event.messageId);
-            }
-            if (Array.isArray(event.coveredPairFloors)) {
-                for (const idx of event.coveredPairFloors) {
-                    if (Number.isInteger(idx) && idx >= 0) {
-                        retained.add(idx);
-                        realtimeCovered.add(idx);
-                    }
-                }
-            }
+// A receipt proves that a source was processed. It only covers a floor when
+// the current branch still has the corresponding fact and a usable grant.
+export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {}) {
+    const known = new Set();
+    for (const [npc, edges] of graph?.knowledgeEdges || []) {
+        if (!npc || graph.excludedNpcs?.has(npc)) continue;
+        for (const [id, edge] of edges) {
+            if (edge && edge.confidence !== 0 && (!edge.factId || edge.factId === id)) known.add(id);
         }
     }
-    for (const i of graph.coveredFloors.keys()) {
-        if (!retained.has(i)) graph.coveredFloors.delete(i);
-    }
-    const covered = new Map(), incomplete = new Set();
-    for (const s of sources) {
-        const receipt = graph.events.get(s.key)?.backfill;
-        for (const [i,stamp] of s.refs) {
-            if (receipt?.stamp === s.stamp && receipt.usable) covered.set(i,stamp);
-            else incomplete.add(i);
-        }
-    }
-    for (const i of incomplete) covered.delete(i);
-    for (const [i,stamp] of covered) graph.coveredFloors.set(i,stamp);
-    for (const i of incomplete) if (!realtimeCovered.has(i)) graph.coveredFloors.delete(i);
-}
-
-const EMPTY_REALTIME_PROSE_THRESHOLD = 200;
-
-function buildFloorCoverageIndex(graph, { requireKnowledge = false } = {}) {
     const usableEvents = new Set();
-    const factsByEvent = new Map();
-    const knowledgeFactsByEvent = new Map();
-    const knownFactIds = new Set();
-
-    if (graph?.knowledgeEdges) {
-        for (const edges of graph.knowledgeEdges.values()) {
-            for (const fid of edges.keys()) knownFactIds.add(fid);
+    for (const fact of graph?.facts?.values() || []) {
+        if (!fact?.id || !fact.eventId || !fact.content?.trim() || fact.sourceDeleted) continue;
+        if (!requireKnowledge || known.has(fact.id)) usableEvents.add(fact.eventId);
+    }
+    const realtime = [];
+    const rawFloors = new Set();
+    for (const event of graph?.events?.values() || []) {
+        if (!event || event.npcRepair || event.sourceDeleted || event.backfill?.sourceDeleted) continue;
+        if (!event.backfill) {
+            if (Number.isInteger(event.messageId) && event.messageId >= 0) realtime.push(event);
+        } else if (!event.backfill.book) {
+            for (const [floor] of event.backfill.refs || []) rawFloors.add(floor);
         }
     }
-
-    if (graph?.facts) {
-        for (const fact of graph.facts.values()) {
-            if (!fact) continue;
-            const ev = graph.events?.get(fact.eventId);
-            if (ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted) continue;
-            factsByEvent.set(fact.eventId, (factsByEvent.get(fact.eventId) || 0) + 1);
-            if (knownFactIds.has(fact.id)) {
-                knowledgeFactsByEvent.set(fact.eventId, (knowledgeFactsByEvent.get(fact.eventId) || 0) + 1);
-                usableEvents.add(fact.eventId);
-            }
-        }
-    }
-
-    const realtimeDirectByFloor = new Map();
-    const pairedByFloor = new Map();
-    const rawBackfillByFloor = new Map();
-    const mergeFloorRec = (map, floor, rec) => {
-        const prev = map.get(floor);
-        if (!prev) {
-            map.set(floor, { ...rec });
-        } else {
-            prev.factCount += rec.factCount;
-            prev.knowledgeFactCount += rec.knowledgeFactCount;
-            if (!prev.floorStamp && rec.floorStamp) prev.floorStamp = rec.floorStamp;
-            if (rec.isRealtime) prev.isRealtime = true;
-            if (prev.allUnitsComplete !== undefined && rec.allUnitsComplete !== undefined) {
-                prev.allUnitsComplete = prev.allUnitsComplete && rec.allUnitsComplete;
-            }
-            if (prev.unitCount !== undefined && rec.unitCount !== undefined) {
-                prev.unitCount += rec.unitCount;
-            }
-        }
-    };
-
-    if (graph?.events) {
-        for (const ev of graph.events.values()) {
-            if (!ev || ev.npcRepair) continue;
-            const isRealtime = !ev.backfill;
-            const isRawFloorBackfill = Boolean(ev.backfill && !ev.backfill.book && ev.backfill.sourceDeleted !== true);
-            if (!isRealtime && !isRawFloorBackfill) continue;
-            const factCount = factsByEvent.get(ev.id) || 0;
-            const knowledgeFactCount = knowledgeFactsByEvent.get(ev.id) || 0;
-            if (isRealtime) {
-                if (Number.isInteger(ev.messageId) && ev.messageId >= 0) {
-                    mergeFloorRec(realtimeDirectByFloor, ev.messageId, {
-                        isRealtime: true,
-                        floorStamp: ev.floorStamp || null,
-                        factCount,
-                        knowledgeFactCount
-                    });
-                }
-                if (Array.isArray(ev.coveredPairFloors)) {
-                    for (const pFloor of ev.coveredPairFloors) {
-                        if (Number.isInteger(pFloor) && pFloor >= 0 && pFloor !== ev.messageId) {
-                            mergeFloorRec(pairedByFloor, pFloor, {
-                                isRealtime: true,
-                                floorStamp: null,
-                                factCount,
-                                knowledgeFactCount
-                            });
-                        }
-                    }
-                }
-            } else if (isRawFloorBackfill && Array.isArray(ev.backfill.refs)) {
-                const unitComplete = Boolean(ev.backfill.usable && ev.backfill.archiveComplete !== false);
-                for (const pair of ev.backfill.refs) {
-                    if (!Array.isArray(pair) || !Number.isInteger(pair[0])) continue;
-                    mergeFloorRec(rawBackfillByFloor, pair[0], {
-                        isRealtime: false,
-                        floorStamp: pair[1] || null,
-                        factCount,
-                        knowledgeFactCount,
-                        allUnitsComplete: unitComplete,
-                        unitCount: 1
-                    });
-                }
-            }
-        }
-    }
-
-    return {
-        usableEvents,
-        factsByEvent,
-        knowledgeFactsByEvent,
-        realtimeDirectByFloor,
-        pairedByFloor,
-        rawBackfillByFloor,
-        requireKnowledge
-    };
+    return { usableEvents, realtime, rawFloors };
 }
 
-function assistantProseLength(message, compiledFilter = null) {
-    if (!message || message.is_user) return 0;
-    const raw = rowData(message);
-    if (raw.role !== 'assistant' || !raw.text) return 0;
-    const extracted = extractAssistantStoryText(raw.text, compiledFilter);
-    return extracted.ok ? extracted.text.trim().length : raw.text.trim().length;
+export function completeBackfillUnit(graph, unit, index = null) {
+    index ||= buildFloorCoverageIndex(graph);
+    unit = resolveBackfillUnit(graph, unit, index);
+    const event = graph?.events?.get(unit.key);
+    const receipt = event?.backfill;
+    if (!receipt?.usable || receipt.sourceDeleted || event.sourceDeleted || event.npcRepair ||
+        receipt.archiveComplete === false || receipt.refusedGrantCount > 0 ||
+        (receipt.swipe != null && unit.swipe != null && receipt.swipe !== unit.swipe) ||
+        !unit.stamp || receipt.stamp !== unit.stamp || (receipt.book || '') !== (unit.book || '')) return false;
+    // Legacy book receipts may only carry the signature over stable refs.
+    // Always check mapped refs too when present, especially after deletions.
+    if (receipt.refs || !unit.book) {
+        if (!Array.isArray(receipt.refs) || !unit.refs?.length || receipt.refs.length !== unit.refs.length ||
+            !receipt.refs.every((ref, i) => ref?.[0] === unit.refs[i][0] && ref?.[1] === unit.refs[i][1])) return false;
+    }
+    return index.usableEvents.has(unit.key);
+}
+
+// Cache branch validation for the whole inspection, including overlapping
+// archives. Never combine one event's stamp with another event's grants.
+function verifiedRealtime(graph, chat, index, compiledFilter, stamps = null) {
+    const floors = new Set(), empty = new Set();
+    const currentStamp = floor => chat ? (chat[floor] ? floorStamp(chat[floor]) : null)
+        : stamps?.get(floor) || graph.coveredFloors?.get(floor);
+    for (const event of index.realtime) {
+        const floor = event.messageId;
+        const row = chat?.[floor];
+        if (!event.floorStamp || event.floorStamp !== currentStamp(floor) ||
+            (row && event.swipe != null && (row.swipe_id ?? 0) !== event.swipe)) continue;
+        const user = chat?.[floor - 1];
+        if (event.userStamp != null && (currentStamp(floor - 1) !== event.userStamp ||
+            (chat && !user?.is_user) || (user && event.userSwipe != null && (user.swipe_id ?? 0) !== event.userSwipe))) continue;
+        if (row && !buildRawFloorSource(floor, row, event.floorStamp, compiledFilter).ok) continue;
+        const pairs = Array.isArray(event.coveredPairFloors) ? event.coveredPairFloors : [];
+        if (!index.usableEvents.has(event.id) || event.coverageComplete === false ||
+            (event.silent && !pairs.includes(floor))) {
+            if (row && !row.is_user) empty.add(floor);
+            continue;
+        }
+        floors.add(floor);
+        // Only the immediately preceding input can be verified this way.
+        // Older events store the input stamp in the ledger, not on the event.
+        if (floor < 1 || row?.is_user || (chat && !user?.is_user) || !pairs.includes(floor - 1)) continue;
+        const stamp = event.userStamp ?? graph.coveredFloors?.get(floor - 1);
+        if (stamp && stamp === currentStamp(floor - 1) && (!user || rowData(user).text.trim())) floors.add(floor - 1);
+    }
+    return { floors, empty };
+}
+
+export function effectiveRealtimeFloors(graph, chat, { storyFilter = null, index = null } = {}) {
+    if (!graph || !Array.isArray(chat)) return new Set();
+    const compiled = compileBackfillStoryFilter(storyFilter);
+    if (!compiled.valid) throw invalidStoryFilterError(compiled);
+    return verifiedRealtime(graph, chat, index || buildFloorCoverageIndex(graph), compiled).floors;
+}
+
+export function updateCoverage(graph, sources, { chat = null, storyFilter = null } = {}) {
+    const index = buildFloorCoverageIndex(graph);
+    const compiled = compileBackfillStoryFilter(storyFilter);
+    if (!compiled.valid) throw invalidStoryFilterError(compiled);
+    const stamps = new Map();
+    const complete = new Set(), incomplete = new Set();
+    for (const unit of sources) {
+        for (const [floor, stamp] of unit.refs) stamps.set(floor, stamp);
+        // An archive receipt concerns the summary, never all the raw floors.
+        if (unit.book) continue;
+        const target = completeBackfillUnit(graph, unit, index) ? complete : incomplete;
+        for (const [floor] of unit.refs) target.add(floor);
+    }
+    const { floors } = verifiedRealtime(graph, chat, index, compiled, stamps);
+    // A job may cover only one batch. Preserve valid raw evidence outside it,
+    // checking all segments against the live story when available.
+    for (const floor of index.rawFloors) {
+        if (chat) {
+            const row = chat[floor];
+            if (row && completeRawFloor(floor, row, floorStamp(row), graph, index, compiled)) floors.add(floor);
+        } else if (complete.has(floor) && !incomplete.has(floor)) {
+            floors.add(floor);
+        }
+    }
+    for (const floor of graph.coveredFloors.keys()) {
+        if (!floors.has(floor)) graph.coveredFloors.delete(floor);
+    }
+    for (const floor of floors) {
+        const stamp = chat ? floorStamp(chat[floor]) : stamps.get(floor);
+        if (stamp) graph.coveredFloors.set(floor, stamp);
+    }
 }
 
 function buildRawFloorSource(floor, msg, stamp, compiledFilter = null, diagnostics = null) {
     if (!msg) return { ok: false, reason: 'missing_msg' };
-    const backup = { ...msg.extra, ...msg.swipe_info?.[msg.swipe_id ?? 0] }.transam_history_window;
-    if (msg.mes === backup?.compact && typeof backup?.original !== 'string') {
+    if (missingFoldedOriginal(msg)) {
         return { ok: false, reason: 'compact_only' };
     }
     const raw = rowData(msg);
@@ -1607,160 +1633,56 @@ function buildRawFloorSource(floor, msg, stamp, compiledFilter = null, diagnosti
     };
 }
 
-function evaluateRawFloorBackfillCoverage(floor, msg, stamp, graph, idx, compiledFilter = null) {
-    const rawDirect = idx.rawBackfillByFloor.get(floor) || null;
-    if (!rawDirect) return { complete: false, factCount: 0, knowledgeFactCount: 0 };
-
-    if (msg) {
-        const rawRes = buildRawFloorSource(floor, msg, stamp, compiledFilter, null);
-        if (rawRes.ok) {
-            const units = splitSource(rawRes.source, '');
-            if (!units.length) return { complete: false, factCount: 0, knowledgeFactCount: 0 };
-            let factCount = 0;
-            let knowledgeFactCount = 0;
-            for (const u of units) {
-                const ev = graph?.events?.get(u.key);
-                const r = ev?.backfill;
-                if (!r || r.stamp !== u.stamp || r.sourceDeleted === true || !r.usable || r.archiveComplete === false) {
-                    return { complete: false, factCount: 0, knowledgeFactCount: 0 };
-                }
-                factCount += idx.factsByEvent.get(u.key) || 0;
-                knowledgeFactCount += idx.knowledgeFactsByEvent.get(u.key) || 0;
-            }
-            return { complete: true, factCount, knowledgeFactCount };
-        }
-    }
-
-    // Fallback when original chat row is unavailable: require coveredFloors stamp match and all saved raw units complete.
-    const coveredStamp = graph?.coveredFloors?.get(floor);
-    const stampOk = coveredStamp === stamp && (!rawDirect.floorStamp || rawDirect.floorStamp === stamp);
-    if (!stampOk || !rawDirect.allUnitsComplete) {
-        return { complete: false, factCount: 0, knowledgeFactCount: 0 };
-    }
-    return {
-        complete: true,
-        factCount: rawDirect.factCount || 0,
-        knowledgeFactCount: rawDirect.knowledgeFactCount || 0
-    };
+function completeRawFloor(floor, msg, stamp, graph, index, compiledFilter) {
+    if (!index.rawFloors.has(floor)) return false;
+    const raw = buildRawFloorSource(floor, msg, stamp, compiledFilter);
+    if (!raw.ok) return false;
+    const units = splitSource(raw.source, '');
+    return units.length > 0 && units.every(unit => completeBackfillUnit(graph, { ...unit, swipe: msg.swipe_id ?? 0 }, index));
 }
 
-export function assessTransamSourceCoverage(source, bookName, graph, chat = [], { requireKnowledge = false, index = null, storyFilter = null } = {}) {
+export function assessTransamSourceCoverage(source, bookName, graph, chat = [], { requireKnowledge = true, index = null, storyFilter = null } = {}) {
     const units = splitSource(source, bookName);
     const idx = index || buildFloorCoverageIndex(graph, { requireKnowledge });
-    const compiledFilter = storyFilter ? compileBackfillStoryFilter(storyFilter) : null;
-
-    const backfillConvertedUnits = units.filter(s => {
-        const r = graph?.events?.get(s.key)?.backfill;
-        return r?.stamp === s.stamp && r.usable && r.sourceDeleted !== true && r.archiveComplete !== false &&
-            (!requireKnowledge || idx.usableEvents.has(s.key));
-    }).length;
+    // Each index is scoped to one inspection of one snapshot. Checking all
+    // events separately for every individual book entry is quadratic.
+    if (!idx.branch || idx.branch.chat !== chat || idx.branch.storyFilter !== storyFilter) {
+        const compiled = compileBackfillStoryFilter(storyFilter);
+        idx.branch = { chat, storyFilter, compiled, ...verifiedRealtime(graph, chat, idx, compiled) };
+    }
+    const { compiled, floors, empty } = idx.branch;
+    const backfillConvertedUnits = units.filter(unit => completeBackfillUnit(graph, unit, idx)).length;
     const backfillPartialUnits = units.filter(s => {
         const r = graph?.events?.get(s.key)?.backfill;
-        return r?.stamp === s.stamp && r.usable && r.sourceDeleted !== true && r.archiveComplete === false;
+        return r?.stamp === s.stamp && r.usable && !r.sourceDeleted && r.archiveComplete === false;
     }).length;
-
-    if (units.length > 0 && backfillConvertedUnits === units.length) {
-        return {
-            status: 'backfill_converted',
-            complete: true,
-            unitsCount: units.length,
-            backfillConvertedUnits,
-            backfillPartialUnits: 0,
-            realtimeCoveredUnits: 0,
-            missingRefs: [],
-            emptyRealtimeFloors: []
-        };
-    }
-
-    const refs = Array.isArray(source?.refs) ? source.refs : [];
+    const archiveComplete = units.length > 0 && backfillConvertedUnits === units.length;
+    const refs = source?.refs || [];
     const missingRefs = [];
     const emptyRealtimeFloors = [];
-    let totalFacts = 0;
-    let totalKnowledgeFacts = 0;
-    let sawAssistantFloor = false;
-
-    for (const pair of refs) {
-        if (!Array.isArray(pair) || !Number.isInteger(pair[0])) continue;
-        const [floor, stamp] = pair;
-        const msg = Array.isArray(chat) ? chat[floor] : null;
-        const rtDirect = idx.realtimeDirectByFloor.get(floor) || null;
-        const paired = idx.pairedByFloor.get(floor) || null;
-        const rawCov = evaluateRawFloorBackfillCoverage(floor, msg, stamp, graph, idx, compiledFilter);
-        const coveredStamp = graph?.coveredFloors?.get(floor);
-
-        const rtStampOk = Boolean(rtDirect) && (coveredStamp === stamp || (rtDirect.floorStamp != null && rtDirect.floorStamp === stamp));
-        const pairedStampOk = Boolean(paired) && coveredStamp === stamp;
-        const floorStampCovered = rtStampOk || rawCov.complete;
-
-        const role = msg ? rowData(msg).role : (rtDirect || idx.rawBackfillByFloor.has(floor) ? 'assistant' : (paired ? 'user' : 'unknown'));
-        if (role === 'assistant') {
-            sawAssistantFloor = true;
-            const proseLen = msg ? assistantProseLength(msg, compiledFilter) : EMPTY_REALTIME_PROSE_THRESHOLD;
-            const factCount = (rtStampOk ? (rtDirect?.factCount || 0) : 0) + (rawCov.complete ? rawCov.factCount : 0);
-            const knowledgeCount = (rtStampOk ? (rtDirect?.knowledgeFactCount || 0) : 0) + (rawCov.complete ? rawCov.knowledgeFactCount : 0);
-            totalFacts += factCount;
-            totalKnowledgeFacts += knowledgeCount;
-            if (!floorStampCovered) {
-                missingRefs.push([floor, stamp]);
-            } else if (proseLen >= EMPTY_REALTIME_PROSE_THRESHOLD && (factCount === 0 || (requireKnowledge && knowledgeCount === 0))) {
-                emptyRealtimeFloors.push(floor);
-                missingRefs.push([floor, stamp]);
-            }
-        } else if (role === 'user') {
-            const userCovered = floorStampCovered || pairedStampOk;
-            const factCount = (rtStampOk ? (rtDirect?.factCount || 0) : 0)
-                + (rawCov.complete ? rawCov.factCount : 0)
-                + (pairedStampOk ? (paired?.factCount || 0) : 0);
-            const knowledgeCount = (rtStampOk ? (rtDirect?.knowledgeFactCount || 0) : 0)
-                + (rawCov.complete ? rawCov.knowledgeFactCount : 0)
-                + (pairedStampOk ? (paired?.knowledgeFactCount || 0) : 0);
-            totalFacts += factCount;
-            totalKnowledgeFacts += knowledgeCount;
-            if (!userCovered) {
-                missingRefs.push([floor, stamp]);
-            }
-        } else {
-            const factCount = (rtStampOk ? (rtDirect?.factCount || 0) : 0) + (rawCov.complete ? rawCov.factCount : 0);
-            const knowledgeCount = (rtStampOk ? (rtDirect?.knowledgeFactCount || 0) : 0) + (rawCov.complete ? rawCov.knowledgeFactCount : 0);
-            if (!floorStampCovered || factCount === 0 || (requireKnowledge && knowledgeCount === 0)) {
-                missingRefs.push([floor, stamp]);
-            } else {
-                totalFacts += factCount;
-                totalKnowledgeFacts += knowledgeCount;
-            }
+    for (const [floor, stamp] of refs) {
+        const msg = chat?.[floor];
+        if (!msg || stamp !== floorStamp(msg)) {
+            missingRefs.push([floor, stamp]);
+            continue;
         }
+        if (floors.has(floor) || completeRawFloor(floor, msg, stamp, graph, idx, compiled)) continue;
+        // The summary itself can be retired after it was converted, but its
+        // one fact cannot be used as proof of every available original floor.
+        if (archiveComplete && !buildRawFloorSource(floor, msg, stamp, compiled).ok) continue;
+        if (empty.has(floor)) emptyRealtimeFloors.push(floor);
+        missingRefs.push([floor, stamp]);
     }
-
-    const hasEffectiveKnowledge = !requireKnowledge || totalKnowledgeFacts > 0;
-    const hasEffectiveFacts = !sawAssistantFloor || totalFacts > 0;
-    const realtimeComplete = refs.length > 0 && missingRefs.length === 0 && hasEffectiveFacts && hasEffectiveKnowledge;
-
-    if (realtimeComplete) {
-        return {
-            status: 'realtime_covered',
-            complete: true,
-            unitsCount: units.length,
-            backfillConvertedUnits: 0,
-            backfillPartialUnits: 0,
-            realtimeCoveredUnits: units.length,
-            missingRefs: [],
-            emptyRealtimeFloors: []
-        };
-    }
-
-    if (missingRefs.length === 0 && refs.length > 0) {
-        for (const pair of refs) {
-            if (Array.isArray(pair) && Number.isInteger(pair[0])) missingRefs.push(pair);
-        }
-    }
-
+    const allFloors = refs.length > 0 && missingRefs.length === 0;
+    const realtime = allFloors && !archiveComplete;
     return {
-        status: backfillPartialUnits > 0 ? 'partial' : 'pending',
-        complete: false,
+        status: archiveComplete ? 'backfill_converted' : realtime ? 'realtime_covered' :
+            backfillPartialUnits > 0 ? 'partial' : 'pending',
+        complete: archiveComplete || realtime,
         unitsCount: units.length,
-        backfillConvertedUnits,
-        backfillPartialUnits,
-        realtimeCoveredUnits: 0,
+        backfillConvertedUnits: realtime ? 0 : backfillConvertedUnits,
+        backfillPartialUnits: realtime ? 0 : backfillPartialUnits,
+        realtimeCoveredUnits: realtime ? units.length : 0,
         missingRefs,
         emptyRealtimeFloors
     };
@@ -1799,71 +1721,60 @@ export function assessFloorsRealtimeCoverage(floors, chat, graph, { requireKnowl
 }
 
 /**
- * 仅为三红总结中尚未被实时图谱/已有回填覆盖的「真实缺口」规划增量提取来源：
- * - 已实时全覆盖或已完整转换的归档来源直接跳过（零重复抽取）；
- * - 含缺口楼层的归档，优先只抽取缺口楼层的第一手原始正文；若某缺口楼层缺失完整原文（仅压缩摘要/不可读）
- *   或全部原始分片均已尝试提取但仍未产出可用事实，则退回抽取对应的世界书归档单元。
+ * 每楼优先补原文。一个来源为空或已尝试，不应挤掉同批其他可读原文。
+ * 本轮已尝试的分片不再请求，下次同步可重试未完成或已失效的回执。
  */
-export function planTransamGapSources(ctx, bookName, book, graph, { storyFilter = null, requireKnowledge = false, diagnostics = null } = {}) {
+export function planTransamGapSources(ctx, bookName, book, graph, {
+    storyFilter = null, requireKnowledge = true, diagnostics = null, attemptedKeys = new Set(), index = null
+} = {}) {
     if (!bookName || bookName !== summaryBook(ctx) || !book) return [];
     const valid = bookSources(bookName, book, ctx.chat);
     if (!valid.length) return [];
 
-    const idx = buildFloorCoverageIndex(graph, { requireKnowledge });
+    const idx = index || buildFloorCoverageIndex(graph, { requireKnowledge });
     const compiledFilter = compileBackfillStoryFilter(storyFilter);
-    if (storyFilter && !compiledFilter.valid) throw invalidStoryFilterError(compiledFilter);
+    if (!compiledFilter.valid) throw invalidStoryFilterError(compiledFilter);
 
     const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
-    const gapRawFloors = new Map();
-    const fallbackBookUnits = new Map();
-
+    const planned = new Map();
+    const eligible = unit => !attemptedKeys.has(unit.key) && !attemptedKeys.has(backfillAttemptId(unit)) &&
+        !completeBackfillUnit(graph, unit, idx);
     for (const source of valid) {
         const cov = assessTransamSourceCoverage(source, bookName, graph, chat, { requireKnowledge, index: idx, storyFilter });
-        if (cov.complete) continue;
-
-        let allGapsHaveRawOriginal = cov.missingRefs.length > 0;
-        const candidateRawForSource = [];
-
+        if (!cov.missingRefs.length) continue;
+        let hasRaw = false;
+        let fallback = false;
+        let excluded = false;
         for (const [floor, stamp] of cov.missingRefs) {
-            const msg = chat[floor];
-            const rawRes = buildRawFloorSource(floor, msg, stamp, compiledFilter, diagnostics);
-            if (!rawRes.ok) {
-                allGapsHaveRawOriginal = false;
-                break;
+            const raw = buildRawFloorSource(floor, chat[floor], stamp, compiledFilter, diagnostics);
+            if (!raw.ok) {
+                // A summary cannot be split into verified per-floor fragments.
+                // A single intentional exclusion disallows that whole fallback.
+                if (raw.reason === 'filtered_empty' && compiledFilter.configured) excluded = true;
+                else fallback = true;
+                continue;
             }
-            const rawUnits = splitSource(rawRes.source, '');
-            const hasUnattemptedRawUnit = rawUnits.some(u => {
-                const r = graph?.events?.get(u.key)?.backfill;
-                return !(r && r.stamp === u.stamp && r.sourceDeleted !== true);
-            });
-            if (!hasUnattemptedRawUnit) {
-                // 全部原始分片都已按当前内容戳尝试提取过，仍未填补缺口，回退到对应大总结归档条目
-                allGapsHaveRawOriginal = false;
-                break;
+            let scheduled = false;
+            for (const part of splitSource(raw.source, '')) {
+                const unit = resolveBackfillUnit(graph, { ...part, swipe: chat[floor].swipe_id ?? 0 }, idx);
+                if (!eligible(unit)) continue;
+                planned.set(unit.key, unit);
+                scheduled = true;
             }
-            candidateRawForSource.push({ floor, source: rawRes.source });
+            if (scheduled) hasRaw = true;
+            else fallback = true;
         }
-
-        if (allGapsHaveRawOriginal && candidateRawForSource.length > 0) {
-            for (const item of candidateRawForSource) {
-                if (!gapRawFloors.has(item.floor)) gapRawFloors.set(item.floor, item.source);
-            }
-        } else {
+        if (!hasRaw && fallback && !excluded && !cov.complete) {
             for (const unit of splitSource(source, bookName)) {
-                if (!fallbackBookUnits.has(unit.key)) fallbackBookUnits.set(unit.key, unit);
+                if (eligible(unit)) planned.set(unit.key, unit);
             }
         }
     }
-
-    const planned = [
-        ...[...gapRawFloors.entries()].sort((a, b) => a[0] - b[0]).flatMap(([, src]) => splitSource(src, '')),
-        ...fallbackBookUnits.values()
-    ];
-    return planned.filter(s => s.text.trim()).sort((a, b) => (a.refs[0]?.[0] ?? 0) - (b.refs[0]?.[0] ?? 0));
+    return [...planned.values()].filter(s => s.text.trim()).sort((a, b) => a.refs[0][0] - b.refs[0][0]);
 }
 
 /** TRANS-AM appends this dedicated system message after normal prompt assembly. */
-export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge = false, storyFilter = null } = {}) {
+export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge = true, storyFilter = null } = {}) {
     const valid = bookSources(name, book, ctx.chat);
     const units = valid.flatMap(s => splitSource(s, name));
     const keys = new Map(units.map(s => [s.key, s.stamp]));
@@ -1885,9 +1796,9 @@ export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge
         } else {
             backfillConverted += cov.backfillConvertedUnits;
             partial += cov.backfillPartialUnits;
-            for (const [fl] of cov.missingRefs) gapFloorSet.add(fl);
-            for (const fl of cov.emptyRealtimeFloors) emptyRealtimeSet.add(fl);
         }
+        for (const [fl] of cov.missingRefs) gapFloorSet.add(fl);
+        for (const fl of cov.emptyRealtimeFloors) emptyRealtimeSet.add(fl);
     }
 
     const converted = backfillConverted + realtimeCovered;
@@ -1927,7 +1838,7 @@ export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge
     };
 }
 
-export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger = false, strictArchive = false, annotateArchive = false, requireKnowledge = false, activeNpc = '', storyFilter = null } = {}) {
+export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger = false, strictArchive = false, annotateArchive = false, requireKnowledge = true, activeNpc = '', storyFilter = null } = {}) {
     const marker = '[TRANS-AM CHAT EVENT ARCHIVE]\n';
     if (!Array.isArray(data?.messages) || ['quiet', 'impersonate'].includes(data.type)) return;
     const archiveMessages = data.messages.filter(m => m?.role === 'system' && typeof m.content === 'string' && m.content.startsWith(marker));

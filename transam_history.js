@@ -14,6 +14,28 @@ const body = /[^()（）\[\]【】\r\n<>]{1,400}/.source;
 const notes = [['（', '）'], ['\\(', '\\)'], ['【', '】'], ['\\[', '\\]']]
     .map(([start, end]) => start + label + body + end);
 export const HISTORY_NOTE_REGEX = '/' + [code, ...notes].join('|') + '/gi';
+export const SUMMARY_GRAPH_REGEX = /<((?:ta|tw)_graph_delta|graph_op)(?=\s|\/?>)[^>]*?(?:\/>|>[\s\S]*?(?:<\/\1\s*>|$))/gi;
+
+// The console embeds its own copy of the old bracket rule. Fingerprint only
+// this stock function (FNV-1a over UTF-16 with LF), leaving custom cleaners,
+// backup reads and archive fingerprints untouched. Never run the preset here.
+function patchSummaryText(source) {
+    const blocks = source.match(/^function bigSummaryText\(row\) \{[\s\S]*?\n\}/gm);
+    if (blocks?.length !== 1) return source;
+    const original = blocks[0];
+    const lf = original.replace(/\r\n/g, '\n');
+    if (lf.length !== 4574) return source;
+    let hash = 2166136261;
+    for (let i = 0; i < lf.length; i++) hash = Math.imul(hash ^ lf.charCodeAt(i), 16777619);
+    if ((hash >>> 0) !== 0x7ae92b78) return source;
+    const replacement = [
+        '    /* haro-bridge v1 P23-summary-narrative */',
+        "    .replace(" + SUMMARY_GRAPH_REGEX + ", '')",
+        "    .replace(" + HISTORY_NOTE_REGEX + ", '$1')",
+    ].join(original.includes('\r\n') ? '\r\n' : '\n');
+    const updated = original.replace(/^    \.replace\(new RegExp\(".*$/m, () => replacement);
+    return source.replace(original, () => updated);
+}
 
 function annotationRule(preset) {
     const rules = preset?.extensions?.regex_scripts;
@@ -77,15 +99,17 @@ export function patchHistoryHandoff(preset, sha256) {
     const history = histories[0];
     const updated = patchHistoryMatching(patchHistoryScript(history.content));
     let consoleScript;
-    let nextConsole;
+    let withUi;
     if (ext.transam_console.presetVersion === '1.5.0.9') {
         const consoles = entries.filter(s => typeof s?.content === 'string' && s.content.includes('function readTaBridgeSnapshot() {'));
         if (consoles.length !== 1) throw Error('未找到唯一的三红 Haro 联动控制台。');
         consoleScript = consoles[0];
-        nextConsole = patchHistoryUi(consoleScript.content);
+        withUi = patchHistoryUi(consoleScript.content);
     }
+    const nextConsole = consoleScript ? patchSummaryText(withUi) : undefined;
     const historyChanged = history.content !== updated;
-    const historyUiChanged = consoleScript?.content !== nextConsole;
+    const historyUiChanged = consoleScript?.content !== withUi;
+    const summaryChanged = withUi !== nextConsole;
     const rule = annotationRule(preset);
     let regex = 'preserved';
     if (rule?.findRegex === HISTORY_NOTE_REGEX) regex = 'current';
@@ -94,8 +118,8 @@ export function patchHistoryHandoff(preset, sha256) {
         regex = 'updated';
     }
     history.content = updated;
-    if (historyUiChanged) consoleScript.content = nextConsole;
-    return { historyChanged, historyUiChanged, regex, promptsChanged: patchNarrativePrompts(preset) };
+    if (historyUiChanged || summaryChanged) consoleScript.content = nextConsole;
+    return { historyChanged, historyUiChanged, summaryChanged, regex, promptsChanged: patchNarrativePrompts(preset) };
 }
 
 export async function upgradeHistoryFile(text) {
@@ -108,5 +132,5 @@ export async function upgradeHistoryFile(text) {
         hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
     }
     const report = patchHistoryHandoff(preset, () => hash);
-    return { ...report, historyChanged: report.historyChanged || report.historyUiChanged, filename: 'TRANS-AM-v' + preset.extensions.transam_console.presetVersion + '-haro.json', json: JSON.stringify(preset, null, 2) };
+    return { ...report, historyChanged: report.historyChanged || report.historyUiChanged || report.summaryChanged, filename: 'TRANS-AM-v' + preset.extensions.transam_console.presetVersion + '-haro.json', json: JSON.stringify(preset, null, 2) };
 }

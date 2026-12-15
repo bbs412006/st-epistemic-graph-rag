@@ -46,12 +46,20 @@ assert.ok(!planned.find(s => s.key.includes(JSON.stringify(['chat', 4])) )?.text
 const bookOnly = planSources(ctx, 'TRANS-AM L1', activeBook, true);
 assert.equal(bookOnly.length, 1, 'book-only mode excludes raw gap fill');
 
-const makeGraph = () => ({ events: new Map(), coveredFloors: new Map() });
+const makeGraph = () => ({ events: new Map(), coveredFloors: new Map(), facts: new Map(), knowledgeEdges: new Map() });
+function addVerifiedReceipt(g, unit) {
+    const id = unit.key + '/fact';
+    g.events.set(unit.key, { id: unit.key, backfill: { stamp: unit.stamp, refs: unit.refs, book: unit.book, usable: true, archiveComplete: true } });
+    g.facts.set(id, { id, eventId: unit.key, content: unit.text });
+    g.knowledgeEdges.set('Ada', new Map([[id, { factId: id, sourceType: 'ACTOR' }]]));
+}
 const graph = makeGraph();
 const a = { key: 'a', stamp: 'a1', refs: [[1, 's1']], text: 'source a' };
 const b = { key: 'b', stamp: 'b1', refs: [[2, 's2']], text: 'source b' };
 assert.deepEqual(nextBatch([a, b], graph), [a, b], 'unprocessed sources are batched');
 graph.events.set('a', { backfill: { stamp: 'a1' } });
+assert.deepEqual(nextBatch([a, b], graph), [a, b], 'a matching signature alone cannot skip an unverified source');
+addVerifiedReceipt(graph, a);
 assert.deepEqual(nextBatch([a, b], graph), [b], 'matching receipt resumes after completed source');
 graph.events.set('a', { backfill: { stamp: 'old' } });
 assert.deepEqual(nextBatch([a, b], graph), [a, b], 'changed source stamp is reprocessed');
@@ -73,8 +81,12 @@ assert.throws(() => decodeBatch(JSON.stringify({ items: [{ source: 0, participan
 assert.match(extractionRules, /Never invent abilities, observations or attribution/);
 
 const coverage = makeGraph();
-coverage.events.set('src', { backfill: { stamp: 'stamp', usable: true } });
+addVerifiedReceipt(coverage, batch[0]);
 updateCoverage(coverage, batch);
+assert.equal(coverage.coveredFloors.has(1), false, 'a verified archive does not cover the original floor');
+const rawUnits = [{ ...batch[0], book: '' }];
+addVerifiedReceipt(coverage, rawUnits[0]);
+updateCoverage(coverage, rawUnits);
 assert.equal(coverage.coveredFloors.get(1), stamp(1), 'usable backfill marks the exact raw floor covered');
 coverage.events.set('src', { backfill: { stamp: 'stamp', usable: false } });
 updateCoverage(coverage, batch);
@@ -85,7 +97,8 @@ const archiveMessage = { role: 'system', content: `[TRANS-AM CHAT EVENT ARCHIVE]
 const settingsMessage = { role: 'system', content: 'unrelated settings' };
 const archiveData = { type: 'normal', messages: [archiveMessage, settingsMessage] };
 const archiveCtx = { ...ctx, async loadWorldInfo() { return activeBook; } };
-const archiveGraph = { events: new Map([[planned[0].key, { backfill: { stamp: planned[0].stamp, usable: true, book: 'TRANS-AM L1' } }]]) };
+const archiveGraph = makeGraph();
+addVerifiedReceipt(archiveGraph, planned[0]);
 await filterConvertedArchive(archiveData, archiveCtx, archiveGraph);
 assert.equal(archiveMessage.content.includes(valid.content), false, 'validated converted archive paragraph is removed');
 assert.match(archiveMessage.content, /keep this pending ledger/, 'pending ledger survives archive cleanup');

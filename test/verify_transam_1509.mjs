@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { applyHaroGateSettings, isHaroLegacyFactory, patchTransAmPreset } from '../tools/transam_bridge_patch.mjs';
-import { upgradeHistoryFile } from '../transam_history.js';
+import { HISTORY_NOTE_REGEX, SUMMARY_GRAPH_REGEX, upgradeHistoryFile } from '../transam_history.js';
 import { historyUiFields, historyUiText, historyUiOpen, historyUiNotifier } from '../transam_history_ui.js';
 
 const gate = 'ta-4a-epistemic-gate';
@@ -101,6 +101,33 @@ console.log('PASS TRANS-AM per-tier defaults, saved toggles and 4A migration');
     console.log('PASS history owner, visibility, fallback, direct navigation and event deduplication');
 }
 
+const summaryMarker = '/* haro-bridge v1 P23-summary-narrative */';
+const summaryScript = preset => preset.extensions.tavern_helper.scripts.find(s => s.content.includes('function bigSummaryText(row)'));
+const summaryLines = [
+    '    ' + summaryMarker,
+    "    .replace(" + SUMMARY_GRAPH_REGEX + ", '')",
+    "    .replace(" + HISTORY_NOTE_REGEX + ", '$1')",
+].join('\n');
+{
+    const annotation = new RegExp(HISTORY_NOTE_REGEX.slice(1, -3), 'gi');
+    const clean = text => text.replace(SUMMARY_GRAPH_REGEX, '').replace(annotation, '$1');
+    for (const story of ['他说（别抢话，钥匙在门口）然后离开', '文件（第一人称证词）藏进抽屉。',
+        '（不要用“红钥匙”）', '（更正：钥匙在门口）', '`（自检：代码）`',
+        '<graph_opinion>意见</graph_opinion>', '<ta_graph_delta_log>记录</ta_graph_delta_log>']) {
+        assert.equal(clean(story), story);
+    }
+    assert.equal(clean('推门（自纠：重写）离开[SELF-CHECK: retry]'), '推门离开');
+    for (const tag of ['ta_graph_delta', 'TW_GRAPH_DELTA', 'graph_op']) {
+        const open = '<' + tag + ' v="1">\n{"text":"私密内容"}';
+        const block = open + '</' + tag + ' >';
+        assert.equal(clean('正文' + block + '后续' + block), '正文后续');
+        assert.equal(clean('前文<' + tag + ' />后续'), '前文后续');
+        assert.equal(clean('正文' + open), '正文');
+        assert.equal(clean(block), '');
+    }
+    console.log('PASS summary dialogue, explicit notes, complete and truncated graph blocks');
+}
+
 const oldFile = new URL('../dist/TRANS-AM-v1.5.0.4-haro.json', import.meta.url);
 if (fs.existsSync(oldFile)) {
     const old = JSON.parse(fs.readFileSync(oldFile, 'utf8').replace(/^\uFEFF/, ''));
@@ -124,10 +151,13 @@ if (fs.existsSync(file) || process.argv[2]) {
     const input = patchTransAmPreset(stock || previous).preset;
     if (previous) {
         const hasUi = previous.extensions.tavern_helper.scripts.some(s => s.content.includes('P22-history-ui'));
+        const hasSummaryFix = summaryScript(previous).content.includes(summaryMarker);
         const upgraded = await upgradeHistoryFile(JSON.stringify(previous));
         assert.equal(upgraded.historyUiChanged, !hasUi);
-        assert.equal(upgraded.historyChanged, !hasUi);
+        assert.equal(upgraded.summaryChanged, !hasSummaryFix);
+        assert.equal(upgraded.historyChanged, !hasUi || !hasSummaryFix);
         assert.deepEqual(JSON.parse(upgraded.json), input, 'existing Haro file and fresh CLI build must agree');
+        assert.deepEqual(patchTransAmPreset(previous).preset, input);
     }
     const byId = p => new Map(p.prompts.map(row => [row.identifier, row]));
     const rows = byId(input);
@@ -143,6 +173,25 @@ if (fs.existsSync(file) || process.argv[2]) {
     for (const script of scripts) new vm.Script(script.content);
     const consoleScript = scripts.find(s => s.content.includes('P21-knowledge-gate')).content;
     assert.equal(consoleScript.split('/* haro-bridge v1 P22-history-ui */').length, 2);
+    assert.equal(consoleScript.split(summaryLines).length, 2);
+    const base = stock || previous;
+    const extractCleaner = source => source.match(/^function bigSummaryText\(row\) \{[\s\S]*?\n\}/m)[0];
+    const oldCleaner = extractCleaner(summaryScript(base).content);
+    const cleaner = extractCleaner(consoleScript);
+    // All other filters, including hidden plans/thoughts and private source
+    // text, must survive the change to the embedded annotation rule.
+    assert.equal(cleaner, oldCleaner.replace(/^    \.replace\(new RegExp\(".*$/m, () => summaryLines));
+    assert.match(cleaner, /plan\|status\|hub\|record\|user_record\|choices\|npc_inner\|inner\|noise_pad\|source/);
+    assert.match(cleaner, /'thinking', 'think', 'thought', 'ta_resolve'/);
+    const custom = structuredClone(base);
+    const editedCleaner = oldCleaner.replace("'thought'", "'mythink'");
+    summaryScript(custom).content = summaryScript(custom).content.replace(oldCleaner, () => editedCleaner);
+    assert.equal(extractCleaner(summaryScript(patchTransAmPreset(custom).preset).content), editedCleaner);
+    const linked = structuredClone(input);
+    summaryScript(linked).content = consoleScript.replace(cleaner, () => editedCleaner);
+    const preserved = await upgradeHistoryFile(JSON.stringify(linked));
+    assert.equal(preserved.summaryChanged, false);
+    assert.deepEqual(JSON.parse(preserved.json), linked);
     assert.match(consoleScript, /getSnapshot: readTaBridgeSnapshot, openHistorySettings/);
     assert.match(consoleScript, /notifyHistoryUi\(null\)/);
     assert.doesNotMatch(consoleScript, /历史窗口：三红|0 表示所有有摘要的普通楼层都可压缩/);
@@ -160,6 +209,8 @@ if (fs.existsSync(file) || process.argv[2]) {
     const panel = await upgradeHistoryFile(JSON.stringify(input));
     assert.equal(panel.filename, 'TRANS-AM-v1.5.0.9-haro.json');
     assert.equal(panel.historyUiChanged, false);
+    assert.equal(panel.summaryChanged, false);
+    assert.equal(panel.historyChanged, false);
     assert.deepEqual(JSON.parse(panel.json), input);
     if (stock) {
         const edited = new Set(['ta-output-contract','ta-output-integrity','ta-4h-deep-execution',

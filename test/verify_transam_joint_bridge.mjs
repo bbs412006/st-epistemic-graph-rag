@@ -668,7 +668,7 @@ let syntheticConsole;
                     }
                     context.chat.push(player(current));
                     const rows = await run();
-                    assert.ok(graph.coveredFloors.has(2), label + ' 需要命中已处理楼层');
+                    assert.equal(graph.coveredFloors.has(2), operation === 'swipe', label + ' 在场记录不能代替实际事实');
                     assert.equal(rows[1].mes, previous, label);
                     assert.ok(rows[2].mes.includes(action), label);
                     const sent = await history(rows);
@@ -827,7 +827,7 @@ let syntheticConsole;
                 assert.doesNotMatch(JSON.stringify(bridgeRows()), /已弃用/);
             }
             await fresh('recent-boundary');
-            for (let i = 0; i < 11; i++) await send(i, reply('站台编号' + i + '。', empty));
+            for (let i = 0; i < 11; i++) await send(i, reply('站台编号' + i + '。', secret));
             context.chat.push(player(current));
             const cached = await history(await run());
             assert.doesNotMatch(cached, /站台编号4。/);

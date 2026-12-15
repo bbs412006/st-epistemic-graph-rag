@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import vm from 'node:vm';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -18,7 +19,7 @@ assert.match(indexSrc, /excludeRegex:\s*''/, 'index.js defaultSettings has exclu
 assert.match(indexSrc, /'includeTags',\s*'includeRegex',\s*'excludeTags',\s*'excludeRegex'/, 'index.js saveConfig allows all 4 fields');
 
 // planSources options pass storyFilter and diagnostics in index.js
-assert.match(indexSrc, /planSources\([^,]+,[^,]+,[^,]+,[^,]+,\s*\{\s*tailReserve,\s*storyFilter,\s*diagnostics\s*\}\)/, 'planSources called with storyFilter and diagnostics');
+assert.match(indexSrc, /planSources\([^,]+,[^,]+,[^,]+,\s*false,\s*\{[^}]*rawFirst:\s*true[^}]*storyFilter[^}]*diagnostics[^}]*\}\)/, 'gap extraction scans raw sources with the chosen filter and diagnostics');
 assert.match(indexSrc, /formatBackfillSkipSummary\(lastBackfillDiagnostics\)/, 'formatBackfillSkipSummary used in index.js');
 
 // wandActions exports previewFloor, previewBackfillFloor, formatBackfillSkipSummary
@@ -45,7 +46,7 @@ assert.match(panelSrc, /data-preview="statusBadge"/, 'memory_panel has status ba
 assert.match(panelSrc, /data-state="skipSummary"/, 'memory_panel has skipSummary container');
 
 // 2. Behavioral verification of previewBackfillFloor & formatBackfillSkipSummary from backfill.js
-import { previewBackfillFloor, formatBackfillSkipSummary, planSources } from '../backfill.js';
+import { previewBackfillFloor, formatBackfillSkipSummary } from '../backfill.js';
 
 // Test preview: raw, text, reason
 const assistantMsg = {
@@ -93,4 +94,105 @@ const testDiag = {
 const summary = formatBackfillSkipSummary(testDiag);
 assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空', 'formatBackfillSkipSummary works as expected');
 
-console.log('[PASS] verify_memory_panel_backfill: 4 persisted fields, preview raw/text/reason, skip diagnostics, and panel contracts');
+// 3. Dispatch the real panel handlers. Stub only the host dialog, DOM fields and read-only action.
+const state = { hasChat: true, mode: 'gap', inspector: { chatId: 'A' }, backfillRevision: 1, settings: { includeTags: 'story' } };
+const sample = {
+    totalFloors: 12, plannedFloors: [0, 11, 9, 10], coveredFloors: [1, 2, 3, 4],
+    hiddenFloors: [5], emptyFloors: [6], pendingFloors: [7, 8], staleFloors: [9], archiveUnits: 1
+};
+let requests = 0;
+const actions = {
+    getState: () => state,
+    previewBackfill: async (...args) => { assert.deepEqual(args, []); requests++; return sample; }
+};
+const wrap = {}, plan = { hidden: true }, mode = { value: 'gap', matches: selector => selector === '[name="egm-mode"]' };
+const button = {
+    dataset: { action: 'previewBackfill' }, disabled: false, matches: () => false,
+    closest: selector => selector.includes('[data-action]') ? button : null
+};
+const listeners = {};
+const panel = {
+    addEventListener: (name, callback) => { listeners[name] = callback; },
+    querySelectorAll: () => [],
+    querySelector: selector => ({
+        '[data-state="backfillPreview"]': wrap, '[data-state="backfillPlan"]': plan,
+        '[data-action="previewBackfill"]': button, '[name="egm-mode"]:checked': mode
+    })[selector] || null
+};
+const host = { panel, actions };
+const ui = vm.createContext({ host });
+vm.runInContext(panelSrc.replace(/^import .*$/gm, '').replace(/^export /gm, '') +
+    '\nactions = host.actions; popup = { dlg: { querySelector: () => host.panel } }; bindPanel();', ui);
+const html = ui.backfillTabHtml(state);
+assert.match(html, /data-action="previewBackfill"/);
+assert.match(html, /最近楼层.*可核验的折叠楼/);
+assert.doesNotMatch(html, /recentWindow|backfill-reserve|跳过末尾/);
+const click = () => listeners.click({ target: button });
+const refresh = () => ui.syncBackfillPreview(panel, state);
+const cleared = () => { assert.equal(plan.hidden, true); assert.equal(plan.textContent, ''); };
+await click();
+assert.equal(requests, 1);
+assert.equal(plan.hidden, false);
+assert.match(plan.textContent, /共 12 楼 · 待补 4 楼 · 已核验 4 楼\n归档补缺 1 条/);
+assert.match(plan.textContent, /计划补缺 4 楼 · #0、#9–#11/);
+assert.match(plan.textContent, /已覆盖.*#1–#4/);
+assert.match(plan.textContent, /隐藏.*#5/);
+assert.match(plan.textContent, /无有效正文.*#6/);
+assert.match(plan.textContent, /实时提取.*#7–#8/);
+assert.match(plan.textContent, /来源失效.*#9/);
+refresh();
+assert.equal(plan.hidden, false, 'ordinary refresh preserves a current preview');
+state.settings.includeTags = 'prose';
+refresh();
+cleared();
+await click();
+state.backfillRevision++;
+refresh();
+cleared();
+await click();
+await listeners.input({ target: { matches: s => s === '[data-config-field]', closest: () => null } });
+cleared();
+
+// A slow response must not reappear after switching away and back or replace a newer plan.
+let finish;
+actions.previewBackfill = () => new Promise(resolve => { finish = resolve; });
+const slow = click();
+assert.equal(button.disabled, true);
+state.inspector.chatId = 'B';
+refresh();
+cleared();
+state.inspector.chatId = 'A';
+actions.previewBackfill = async () => ({ ...sample, plannedFloors: [2] });
+await click();
+finish(sample);
+await slow;
+assert.match(plan.textContent, /计划补缺 1 楼 · #2/);
+mode.value = 'book';
+await listeners.change({ target: mode });
+cleared();
+assert.ok(wrap.hidden && button.disabled);
+mode.value = 'gap';
+await listeners.change({ target: mode });
+assert.ok(!wrap.hidden && !button.disabled);
+actions.previewBackfill = async () => { throw new Error('读取总结书失败'); };
+await click();
+assert.match(plan.textContent, /读取总结书失败/);
+assert.equal(button.disabled, false);
+state.running = true;
+refresh();
+cleared();
+assert.equal(button.disabled, true);
+
+// Completed summary units do not imply that all original floors have evidence.
+const report = { converted: 2, units: 2, pending: 0, partial: 0, stale: 0, gapFloors: [3, 8] };
+assert.equal(ui.transamFullyCovered(report), false);
+assert.match(ui.renderTransamPillsHtml({ report }), /is-warn[^<]*原文缺口 2 楼/);
+for (const name of ['overviewTaProgress', 'transamProgress']) {
+    const progress = {}, meta = {};
+    ui.renderTransamProgress({ querySelector: selector => selector === `[data-state="${name}Meta"]` ? meta : progress }, name, report);
+    assert.match(meta.textContent, /2\/2.*原文缺口 2 楼.*#3、#8/);
+    assert.doesNotMatch(meta.textContent, /待补缺口 0/);
+}
+assert.equal(ui.transamFullyCovered({ ...report, gapFloors: [] }), true);
+assert.equal(ui.transamFullyCovered({ ...report, units: 0, converted: 0, gapFloors: [] }), false);
+console.log('[PASS] verify_memory_panel_backfill: extraction filters, read-only floor preview, invalidation and archive gaps');
