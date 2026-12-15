@@ -1278,6 +1278,10 @@ ${end}`;
         mark('P19:history-owner', changes.historyChanged);
         mark('P19:bracket-notes', changes.regex === 'updated');
         mark('P20:continuity-prompts', changes.promptsChanged);
+        if (modern) {
+            mark('P22:history-ui', changes.historyUiChanged);
+            verifyScriptSyntax(consoleScript.content, 'TRANS-AM-history-console.js');
+        }
         verifyScriptSyntax(historyScript.content, 'TRANS-AM-history-handoff.js');
     }
 

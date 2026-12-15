@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { applyHaroGateSettings, isHaroLegacyFactory, patchTransAmPreset } from '../tools/transam_bridge_patch.mjs';
 import { upgradeHistoryFile } from '../transam_history.js';
+import { historyUiFields, historyUiText, historyUiOpen, historyUiNotifier } from '../transam_history_ui.js';
 
 const gate = 'ta-4a-epistemic-gate';
 const defaults = { '4H': true, '4N': true, '4C': true };
@@ -33,6 +34,73 @@ for (const tier of Object.keys(defaults)) {
 }
 console.log('PASS TRANS-AM per-tier defaults, saved toggles and 4A migration');
 
+// Run the same self-contained functions that ship in the console, without
+// evaluating imported preset scripts or requiring a SillyTavern installation.
+{
+    const handoff = { enabled: true, historyWindowOwner: 'haro' };
+    const linked = { enabled: true, historyWindowOwner: 'auto' };
+    const snapshot = (settings = {}, haro = linked, n = 5, enabled = true) => ({
+        historyFloors: n, modules: {historyWindow: enabled},
+        ...historyUiFields(settings, enabled, n, haro),
+    });
+    const labels = s => historyUiText(s, s.modules.historyWindow, s.historyFloors);
+    const regular = snapshot();
+    assert.equal(regular.historyUi, true);
+    assert.equal(regular.historyFold, true);
+    assert.equal(regular.historyStepped, true);
+    assert.match(labels(regular).note, /折叠有摘要.*至少 5 楼.*每积满 5 楼.*区分角色/);
+    const exact = snapshot({cacheFirst: false}, null, 8);
+    assert.equal(exact.historyStepped, false);
+    assert.match(labels(exact).note, /最近 8 楼/);
+    assert.doesNotMatch(labels(exact).note, /哈啰|每积满/);
+    const background = snapshot({'show-record': false, foldHistoryFloors: false});
+    assert.equal(background.historyFold, false);
+    assert.equal(background.historyShowRecord, false);
+    assert.match(labels(background).note, /隐藏存档框.*不折叠正文.*有摘要才替换/);
+    const zero = snapshot({}, linked, 0);
+    assert.equal(zero.historyFold, false);
+    assert.match(labels(zero).note, /不替换.*不保护末尾/);
+    const off = snapshot({}, linked, 5, false);
+    assert.equal(off.historyFold, false);
+    assert.match(labels(off).note, /不生成存档.*不替换/);
+    const manual = snapshot({}, handoff, 7);
+    assert.equal(manual.historyFold, false);
+    assert.equal(labels(manual).label, '大总结保护楼数');
+    assert.match(labels(manual).note, /在哈啰中调整.*仅用于事件大总结.*7 楼/);
+    assert.doesNotMatch(labels(manual).status, /7 楼|三红保留/);
+    const paused = snapshot({}, {...handoff, enabled:false});
+    assert.equal(paused.historyFold, true);
+    assert.doesNotMatch(labels(paused).note, /哈啰/);
+
+    // Synchronous cross-plugin echoes must not duplicate events, even when
+    // switching between display states without changing the floor count.
+    const sent = [];
+    const notify = historyUiNotifier((event, state) => {
+        assert.equal(event, 'transam:history-change');
+        sent.push(state);
+        if (state.ready) notify({...state, modules:{historyWindow:state.historyWindow}});
+    });
+    for (const state of [regular, regular, background, manual, zero, off, null, null]) notify(state);
+    assert.deepEqual(sent.map(s => s.ready), [true,true,true,true,true,false]);
+    assert.equal(sent[2].historyManagedByHaro, true);
+    const calls = [];
+    const page = { hidden:true, querySelector: () => null };
+    const open = () => calls.push('open');
+    const select = name => {
+        calls.push(name);
+        page.hidden = false;
+        page.querySelector = selector => selector === '[data-ta-history-row]' ? {
+            focus: () => calls.push('focus'),
+            scrollIntoView: ({block}) => calls.push(block),
+        } : null;
+    };
+    assert.equal(historyUiOpen(true,open,select,page),false);
+    assert.equal(historyUiOpen(false,open,select,page),true);
+    assert.deepEqual(calls,['open','frontend','focus','center']);
+    assert.equal(historyUiOpen(false,open,select,null),false);
+    console.log('PASS history owner, visibility, fallback, direct navigation and event deduplication');
+}
+
 const oldFile = new URL('../dist/TRANS-AM-v1.5.0.4-haro.json', import.meta.url);
 if (fs.existsSync(oldFile)) {
     const old = JSON.parse(fs.readFileSync(oldFile, 'utf8').replace(/^\uFEFF/, ''));
@@ -51,7 +119,16 @@ const file = new URL('../dist/TRANS-AM-v1.5.0.9-haro.json', import.meta.url);
 if (fs.existsSync(file) || process.argv[2]) {
     const load = file => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
     const stock = process.argv[2] ? load(process.argv[2]) : null;
-    const input = stock ? patchTransAmPreset(stock).preset : load(file);
+    const previousFile = process.argv[3] || (fs.existsSync(file) ? file : null);
+    const previous = previousFile ? load(previousFile) : null;
+    const input = patchTransAmPreset(stock || previous).preset;
+    if (previous) {
+        const hasUi = previous.extensions.tavern_helper.scripts.some(s => s.content.includes('P22-history-ui'));
+        const upgraded = await upgradeHistoryFile(JSON.stringify(previous));
+        assert.equal(upgraded.historyUiChanged, !hasUi);
+        assert.equal(upgraded.historyChanged, !hasUi);
+        assert.deepEqual(JSON.parse(upgraded.json), input, 'existing Haro file and fresh CLI build must agree');
+    }
     const byId = p => new Map(p.prompts.map(row => [row.identifier, row]));
     const rows = byId(input);
     const tc = input.extensions.transam_console;
@@ -65,6 +142,10 @@ if (fs.existsSync(file) || process.argv[2]) {
     const scripts = input.extensions.tavern_helper.scripts;
     for (const script of scripts) new vm.Script(script.content);
     const consoleScript = scripts.find(s => s.content.includes('P21-knowledge-gate')).content;
+    assert.equal(consoleScript.split('/* haro-bridge v1 P22-history-ui */').length, 2);
+    assert.match(consoleScript, /getSnapshot: readTaBridgeSnapshot, openHistorySettings/);
+    assert.match(consoleScript, /notifyHistoryUi\(null\)/);
+    assert.doesNotMatch(consoleScript, /历史窗口：三红|0 表示所有有摘要的普通楼层都可压缩/);
     assert.match(consoleScript, /semi: on\('ta-player-semi'\)/);
     assert.equal(consoleScript.split('/* P16-ruby-writing */').length, 2);
     assert.match(consoleScript, /applyHaroGateSettings\(targetPreset, cp\.epistemicGateByTier/);
@@ -78,9 +159,9 @@ if (fs.existsSync(file) || process.argv[2]) {
     assert.deepEqual(again.preset, input);
     const panel = await upgradeHistoryFile(JSON.stringify(input));
     assert.equal(panel.filename, 'TRANS-AM-v1.5.0.9-haro.json');
+    assert.equal(panel.historyUiChanged, false);
     assert.deepEqual(JSON.parse(panel.json), input);
     if (stock) {
-        if (fs.existsSync(file)) assert.deepEqual(load(file), input);
         const edited = new Set(['ta-output-contract','ta-output-integrity','ta-4h-deep-execution',
             'ta-history-window','ta-character-continuity',gate]);
         for (const [id,row] of byId(stock)) if (!edited.has(id)) assert.deepEqual(rows.get(id), row, id);

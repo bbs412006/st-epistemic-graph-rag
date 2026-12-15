@@ -509,7 +509,7 @@ function backfillTabHtml(state = {}) {
           <input type="radio" name="egm-mode" value="gap" ${mode === 'gap' ? 'checked' : ''}>
           <div class="egm-radio-body">
             <strong>智能补缺（推荐）</strong>
-            <span data-state="recentWindowHint">优先读取总结世界书并补齐漏掉的旧楼，自动保留最近 <span data-state="recentWindow">${recentWindow}</span> 楼鲜活原文</span>
+            <span data-state="recentWindowHint">先读总结世界书，再扫描旧楼。此次回填跳过末尾 <span data-state="recentWindow">${recentWindow}</span> 楼，不改变正文请求。</span>
           </div>
         </label>
         <label class="egm-radio-card ${mode === 'book' ? 'is-selected' : ''}">
@@ -521,6 +521,14 @@ function backfillTabHtml(state = {}) {
         </label>
       </div>
 
+      <details class="egm-ta-raw-details" data-state="backfillReserve" hidden>
+        <summary>调整旧存档回填范围</summary>
+        <label class="egm-field">
+          <span data-state="recentWindowLabel">回填时跳过末尾楼数</span>
+          <input class="text_pole" type="number" min="4" max="64" data-backfill-reserve value="${escapeHtml(recentWindow)}" disabled>
+          <small>仅在扫描旧楼时跳过末尾消息。此值也供哈啰独立运行时使用，三红的正文楼数不变。</small>
+        </label>
+      </details>
       <div class="egm-job-primary">
         <button class="menu_button egm-btn-primary egm-btn-lg" data-action="start" type="button" ${!state.hasChat || state.running ? 'hidden' : ''}>开始提取旧记忆</button>
         <button class="menu_button egm-btn-stop egm-btn-lg" data-action="stop" type="button" ${state.running ? '' : 'hidden'}>停止提取</button>
@@ -684,6 +692,90 @@ function themeSwatchesHtml(activeTheme) {
     return UI_THEMES.map(t => `<button type="button" class="egm-theme-chip ${activeTheme === t.id ? 'is-active' : ''}" data-action="setUiTheme" data-ui-theme="${t.id}" title="${escapeHtml(t.desc)}"><span class="egm-theme-dot" style="background:${t.swatch}"></span><span>${escapeHtml(t.name)}</span></button>`).join('');
 }
 
+// Describe the same live state in both layouts. "Live", "owns history" and
+// "can protect this chat's recent text" are deliberately separate checks.
+function historyControls(ta = {}, s = {}) {
+    const linked = Boolean(ta.coordinated);
+    const paused = s.enabled === false;
+    const historical = !ta.live && ta.detected && s.transamWindowOwner !== 'haro';
+    const owner = linked ? (ta.patched ? '三红管理' : '等待确认') : (paused ? '哈啰已暂停' : '哈啰管理');
+    const n = ta.historyFloors;
+    const size = Number(s.recentWindowSize) || 16;
+    let title, detail, warn = false;
+    if (linked) {
+        if (!ta.patched || !Number.isInteger(n) || typeof ta.modules?.historyWindow !== 'boolean') {
+            title = '未能读取三红的历史设置';
+            detail = '检测到三红，哈啰已暂停裁剪和自动隐藏。请检查联动预设和内置脚本。';
+            warn = true;
+        } else if (!ta.modules.historyWindow || n === 0) {
+            title = !ta.modules.historyWindow ? '三红的本轮存档已关闭' : '全文楼数为 0，三红不压缩旧楼';
+            detail = '近期正文保护未启用。要让写作模型看到近期完整剧情，请开启本轮存档，并将全文楼数设为正数。';
+            warn = true;
+        } else if (!ta.scriptReady || (ta.hasRows && !paused && !ta.recentNarrative)) {
+            title = '近期正文保护尚未生效';
+            detail = '未取得有效的近期楼层范围。请确认三红历史脚本已启用，并使用联动版预设。哈啰仍暂停旧楼裁剪。';
+            warn = true;
+        } else {
+            title = '全文保留设为 ' + n + ' 楼';
+            const count = ta.historyStepped ? '旧楼每 5 楼一批处理，实际可多留 0–4 楼。' : '';
+            const fold = ta.historyFold == null ? '' : ta.historyFold ? '聊天界面折叠有摘要的旧楼。' : '聊天界面不折叠旧楼。';
+            detail = '玩家输入和回复各算一楼。' + count + fold;
+        }
+    } else if (paused) {
+        title = '历史处理已暂停';
+        detail = '启用哈啰后恢复已保存的设置。';
+    } else {
+        title = '保留近期正文';
+        detail = historical ? '仅发现三红旧记录。哈啰负责本轮请求，暂不新增隐藏标记。'
+            : '哈啰在发给模型前裁剪已入库的旧楼。' + (s.steppedWindow ? '每 6 楼一批处理。' : '');
+        if (ta.live && (!ta.historyUi || !ta.scriptReady || !n)) {
+            warn = true;
+            detail += '当前为手动接管。请核对三红存档开关和联动脚本，确认近期正文保护。';
+        }
+    }
+    const protectedText = !paused && ta.recentNarrative && (!linked || !warn);
+    const scope = paused ? '哈啰已暂停，记忆过滤未启用。'
+        : protectedText ? (linked ? '哈啰已暂停裁剪和自动隐藏。' : '') + '近期正文供写作模型接续。哈啰按角色标明知情范围。'
+            : (linked && !ta.hasRows && !warn) ? '打开聊天后核对近期正文范围。'
+            : '角色知情过滤可能影响近期正文。隐私和群像共同知情规则仍生效。';
+    return { owner, title, detail, scope, warn, linked, protectedText,
+        local: !linked && !paused,
+        ghosts: !linked && !paused && !historical,
+        canOpen: linked && ta.canOpenHistory,
+        canSelectOwner: !paused && ta.live && ((ta.historyUi && ta.scriptReady && n > 0) || s.transamWindowOwner === 'haro'),
+        backfill: linked && !paused,
+        size };
+}
+
+function syncHistoryControls(panel, ta, s, mode) {
+    const ui = historyControls(ta || {}, s);
+    const find = key => panel.querySelector(`[data-state="${key}"]`);
+    const put = (key, text) => { const node = find(key); if (node) node.textContent = text; };
+    const toggle = (key, on) => {
+        const block = find(key);
+        if (!block) return;
+        block.hidden = !on;
+        block.querySelectorAll('input, select, button').forEach(el => { el.disabled = !on; });
+    };
+    put('historyOwner', ui.owner);
+    put('historyTitle', ui.title);
+    put('historyDetail', ui.detail);
+    put('historyScope', ui.scope);
+    const card = find('historyControls');
+    if (card) card.dataset.warning = String(ui.warn);
+    toggle('localWindow', ui.local);
+    toggle('autoHideRow', ui.ghosts);
+    toggle('windowCoordHint', ui.linked);
+    toggle('historyOwnerOptions', ui.canSelectOwner);
+    const extraction = panel.querySelector('[name="egm-mode"]:checked')?.value || mode;
+    toggle('backfillReserve', ui.backfill && extraction !== 'book');
+    const reserve = panel.querySelector('[data-backfill-reserve]');
+    if (reserve && document.activeElement !== reserve) reserve.value = String(ui.size);
+    const go = panel.querySelector('[data-action="openTransamHistory"]');
+    if (go) { go.hidden = !ui.canOpen; go.disabled = !ui.canOpen; }
+    put('historyFilterTitle', ui.protectedText ? '旧记录与摘要的知情过滤' : '历史记录的知情过滤');
+}
+
 function settingsTabHtml(state = {}) {
     const s = state.settings || {};
     const uiLayout = resolveUiLayout(state);
@@ -704,6 +796,53 @@ function settingsTabHtml(state = {}) {
     const pluginHiddenCount = Number(state.inspector?.pluginHiddenCount) || 0;
 
     return `<section class="egm-tabpanel" data-tabpanel="settings" role="tabpanel" hidden>
+      <section class="egm-settings-card egm-history-card" data-state="historyControls">
+        <div class="egm-ta-head">
+          <h3 class="egm-section-title" style="margin:0;">历史与角色知情</h3>
+          <span class="egm-ta-pill is-accent" data-state="historyOwner"></span>
+        </div>
+        <div aria-live="polite" class="egm-history-summary">
+          <strong data-state="historyTitle"></strong>
+          <div data-state="historyDetail"></div>
+        </div>
+        <div class="egm-history-routing" data-state="windowCoordHint" hidden>
+          <span>三红 → 前端与模块 → 本轮存档</span>
+          <button type="button" class="menu_button egm-btn-primary" data-action="openTransamHistory" hidden>去三红调整</button>
+        </div>
+        <label class="egm-field" data-state="localWindow" hidden>
+          <span>近期原文楼数（同时用于旧存档回填）</span>
+          <input class="text_pole" type="number" min="4" max="64" data-config-field="recentWindowSize" value="${escapeHtml(recentWindowSize)}" disabled>
+        </label>
+        <div data-state="autoHideRow" hidden>
+          <label class="egm-checkbox-inline">
+            <input type="checkbox" data-config-field="autoHideCoveredFloors" ${autoHideCoveredFloors ? 'checked' : ''} disabled>
+            <span>在酒馆中自动隐藏已入库旧楼</span>
+          </label>
+          <small>关闭后不再新增小幽灵。已有隐藏标记和手动隐藏保持不变。</small>
+        </div>
+        <div class="egm-history-scope" data-state="historyScope"></div>
+        <details class="egm-ta-raw-details">
+          <summary data-state="historyFilterTitle">历史记录的知情过滤</summary>
+          <div class="egm-history-filters">
+            <label class="egm-field">
+              <span>单角色视角的过滤方式</span>
+              <select class="text_pole" data-config-field="isolationMode">
+                <option value="strict" ${isolationMode === 'strict' ? 'selected' : ''}>严格过滤（推荐）</option>
+                <option value="cache_friendly" ${isolationMode === 'cache_friendly' ? 'selected' : ''}>缓存优先</option>
+              </select>
+            </label>
+            <label class="egm-checkbox-inline">
+              <input type="checkbox" data-config-field="maskAbsentHistory" ${maskAbsentHistory ? 'checked' : ''}>
+              过滤该角色不在场的记录
+            </label>
+            <label class="egm-checkbox-inline">
+              <input type="checkbox" data-config-field="mergeAbsentPlaceholders" ${mergeAbsentPlaceholders ? 'checked' : ''}>
+              合并连续的缺席提示
+            </label>
+            <small>这些规则只改变发送给模型的内容，不隐藏聊天界面的楼层。关闭缺席过滤后，私密事实仍受保护，群像仍按共同知情范围处理。</small>
+          </div>
+        </details>
+      </section>
       <section class="egm-settings-card egm-appearance-card" data-state="appearanceCard">
         <div class="egm-appearance-head">
           <h3 class="egm-section-title" style="margin:0;">界面布局与主题外观</h3>
@@ -730,13 +869,6 @@ function settingsTabHtml(state = {}) {
             </select>
           </label>
           <label class="egm-field">
-            <span>防读心强度</span>
-            <select class="text_pole" data-config-field="isolationMode">
-              <option value="strict" ${isolationMode === 'strict' ? 'selected' : ''}>严格物理遮蔽（推荐）</option>
-              <option value="cache_friendly" ${isolationMode === 'cache_friendly' ? 'selected' : ''}>缓存优先软隔离（长文省费）</option>
-            </select>
-          </label>
-          <label class="egm-field">
             <span>实时建图方式（双轨）</span>
             <select class="text_pole" data-config-field="realtimeBuildMode">
               <option value="hybrid" ${(!s.realtimeBuildMode || s.realtimeBuildMode === 'hybrid') ? 'selected' : ''}>混合兜底（主模型写则直吃，漏写由副 API 后台补抽 · 推荐）</option>
@@ -758,11 +890,7 @@ function settingsTabHtml(state = {}) {
           <input class="text_pole" type="text" data-config-field="activeSpeaker" value="${escapeHtml(activeSpeaker)}" placeholder="输入要锁定的角色名">
         </label>
 
-        <div class="egm-settings-grid egm-settings-nums">
-          <label class="egm-field">
-            <span data-state="recentWindowLabel">${state.inspector?.transam?.detected && state.inspector?.transam?.coordinated ? '老存档回填末尾保留（楼）' : '保留近期原文（楼）'}</span>
-            <input class="text_pole" type="number" min="4" max="64" data-config-field="recentWindowSize" value="${escapeHtml(recentWindowSize)}">
-          </label>
+        <div class="egm-settings-grid">
           <label class="egm-field">
             <span>单次召回上限（条）</span>
             <input class="text_pole" type="number" min="1" max="24" data-config-field="topK" value="${escapeHtml(topK)}">
@@ -772,10 +900,6 @@ function settingsTabHtml(state = {}) {
             <input class="text_pole" type="number" min="400" max="32000" step="100" data-config-field="maxPromptChars" value="${escapeHtml(maxPromptChars)}">
           </label>
         </div>
-        <div class="egm-hint-text" data-state="windowCoordHint" style="font-size:12px;opacity:.82;" ${state.inspector?.transam?.detected && state.inspector?.transam?.coordinated ? '' : 'hidden'}>
-          当前正常对话的全文保留窗口由三红控制（最近 ${escapeHtml(String(state.inspector?.transam?.historyFloors ?? 5))} 楼），上方数字仅在执行「老存档回填」时用于跳过末尾楼层。
-        </div>
-
         <div class="egm-settings-grid" style="margin-top:8px;">
           <label class="egm-field">
             <span>正文提取标签（填标签名自动匹配标签对 · 省 Token）</span>
@@ -803,13 +927,6 @@ function settingsTabHtml(state = {}) {
           <div class="egm-hint-text" data-state="transamStatus" style="margin:6px 0;"></div>
           <div class="egm-ta-alert" data-state="transamConflictAlert" hidden></div>
           <div class="egm-settings-grid">
-            <label class="egm-field">
-              <span>历史窗口管理</span>
-              <select class="text_pole" data-config-field="transamWindowOwner">
-                <option value="auto" ${s.transamWindowOwner !== 'haro' ? 'selected' : ''}>自动识别三红并让其管理历史窗口（推荐）</option>
-                <option value="haro" ${s.transamWindowOwner === 'haro' ? 'selected' : ''}>哈罗自行裁剪</option>
-              </select>
-            </label>
             <label class="egm-field">
               <span>RUBY 等分析插件的读取权限</span>
               <select class="text_pole" data-config-field="analysisAccess">
@@ -844,18 +961,6 @@ function settingsTabHtml(state = {}) {
         </div>
         <div class="egm-settings-toggles">
           <label class="egm-checkbox-inline">
-            <input type="checkbox" data-config-field="maskAbsentHistory" ${maskAbsentHistory ? 'checked' : ''}>
-            遮蔽不在场历史楼层
-          </label>
-          <label class="egm-checkbox-inline">
-            <input type="checkbox" data-config-field="mergeAbsentPlaceholders" ${mergeAbsentPlaceholders ? 'checked' : ''}>
-            合并连续不在场占位（节省 Token）
-          </label>
-          <label class="egm-checkbox-inline" data-state="autoHideRow">
-            <input type="checkbox" data-config-field="autoHideCoveredFloors" ${autoHideCoveredFloors ? 'checked' : ''}>
-            <span data-state="autoHideLabel">${state.inspector?.transam?.detected && state.inspector?.transam?.coordinated ? '自动隐藏已入库旧楼（三红协调中，小幽灵已自动休眠）' : '自动隐藏已入库旧楼（显示小幽灵，脱离三红时生效）'}</span>
-          </label>
-          <label class="egm-checkbox-inline">
             <input type="checkbox" data-config-field="showHaroFab" ${showHaroFab ? 'checked' : ''}>
             显示哈罗悬浮球（可拖拽贴边吸附）
           </label>
@@ -866,6 +971,14 @@ function settingsTabHtml(state = {}) {
         </div>
         <details class="egm-ta-raw-details" style="margin-top:6px;">
           <summary>高级联调与兼容选项</summary>
+          <label class="egm-field" data-state="historyOwnerOptions" hidden>
+            <span>更换历史管理方</span>
+            <select class="text_pole" data-config-field="transamWindowOwner" disabled>
+              <option value="auto" ${s.transamWindowOwner !== 'haro' ? 'selected' : ''}>自动跟随三红（推荐）</option>
+              <option value="haro" ${s.transamWindowOwner === 'haro' ? 'selected' : ''}>手动交给哈啰</option>
+            </select>
+            <small>只在需要切换管理方时更改。切换后，在「历史与角色知情」查看生效的设置。</small>
+          </label>
           <div class="egm-settings-toggles" style="margin-top:6px;">
             <label class="egm-checkbox-inline">
               <input type="checkbox" data-config-field="hideUnresolvedLedger" ${hideUnresolvedLedger ? 'checked' : ''}>
@@ -910,11 +1023,6 @@ function settingsTabHtml(state = {}) {
             </label>
           </div>
         </details>
-        <div class="egm-hint-text" data-state="ghostWindowHint" style="margin-top:6px;font-size:12px;opacity:.78;">
-          ${state.inspector?.transam?.detected && state.inspector?.transam?.coordinated
-            ? `当前由三红统一管理历史窗口与旧楼隐藏（哈罗小幽灵已自动休眠）；脱离三红时将自动恢复按最近 ${recentWindowSize} 楼 / 6 楼步进隐藏，不碰手动 /hide。`
-            : `保留最近 ${recentWindowSize} 楼可见，超窗后按 6 楼一档给已入库旧楼打上小幽灵，兼顾省 Token 与前缀缓存；不碰手动 /hide。`}
-        </div>
       </section>
 
       <section class="egm-settings-card">
@@ -1511,7 +1619,7 @@ async function saveNpcMetaFromPanel() {
 
 async function saveSettingsFromPanel(sourceEl = null) {
     const panel = root();
-    if (!panel || !actions?.saveConfig) return;
+    if (!panel || !actions?.saveConfig || sourceEl?.disabled) return;
     const speakerMode = panel.querySelector('[data-config-field="speakerMode"]')?.value || 'follow';
     const activeSpeaker = String(panel.querySelector('[data-config-field="activeSpeaker"]')?.value || '').trim();
     const isolationMode = panel.querySelector('[data-config-field="isolationMode"]')?.value || 'strict';
@@ -1581,6 +1689,10 @@ async function saveSettingsFromPanel(sourceEl = null) {
     }
     if (hasRv2El) patch.recallV2 = rv2Patch;
 
+    // Do not save a hidden, stale fallback when the user edits another field.
+    for (const key of ['transamWindowOwner', 'recentWindowSize', 'autoHideCoveredFloors']) {
+        if (sourceEl?.dataset?.configField !== key) delete patch[key];
+    }
     await actions.saveConfig(patch);
     setNotice('✓ 已自动保存', 'ok');
 }
@@ -1687,6 +1799,19 @@ async function handleClick(event) {
     }
     const action = button.dataset.action;
     try {
+        if (action === 'openTransamHistory') {
+            if (isApiDirty()) {
+                setNotice('请先保存接口设置，再前往三红。', 'warn');
+                return;
+            }
+            const opened = await actions.openTransamHistory?.();
+            if (opened) popup?.complete(0);
+            else {
+                refreshMemoryPanel();
+                setNotice('未能打开三红。请在三红控制台的「前端与模块」中找到「本轮存档」。', 'warn');
+            }
+            return;
+        }
         if (action === 'toggleQuickTheme') {
             quickThemeOpen = !quickThemeOpen;
             const qm = panel?.querySelector('[data-state="quickThemeMenu"]');
@@ -2103,7 +2228,7 @@ async function handleClick(event) {
                     const { upgradeHistoryFile } = await import('./transam_history.js');
                     const result = await upgradeHistoryFile(await file.text());
                     const kept = result.regex === 'preserved';
-                    if (!result.historyChanged && !result.promptsChanged && result.regex !== 'updated') {
+                    if (!result.historyChanged && !result.historyUiChanged && !result.promptsChanged && result.regex !== 'updated') {
                         setNotice(kept ? '历史脚本已经更新。正则未匹配或浏览器无法验证，已保留原设置。' : '历史脚本和正则均为新版，无需更新。', kept ? 'warn' : 'ok', 7000);
                         return;
                     }
@@ -2800,6 +2925,21 @@ function bindPanel() {
                 const radio = card.querySelector('input[type="radio"]');
                 card.classList.toggle('is-selected', Boolean(radio?.checked));
             });
+            const state = actions.getState();
+            syncHistoryControls(panel, state.inspector?.transam, state.settings || {}, target.value);
+            return;
+        }
+        if (target.matches('[data-backfill-reserve]')) {
+            if (target.disabled) return;
+            try {
+                const recentWindowSize = Math.min(64, Math.max(4, Math.trunc(Number(target.value)) || 16));
+                target.value = String(recentWindowSize);
+                await actions.saveConfig({ recentWindowSize });
+                refreshMemoryPanel();
+                setNotice('已更新回填范围，三红正文楼数不变。', 'ok');
+            } catch (err) {
+                setNotice(err?.message || String(err), 'error', 0);
+            }
             return;
         }
         if (target.matches('[data-preview-field="floor"]')) {
@@ -2939,7 +3079,6 @@ function renderTransamPillsHtml(ta, settings = null) {
     } else if (ta.patched && kernel) {
         pills.push('<span class="egm-ta-pill is-warn">通信内核未加载</span>');
     }
-    pills.push(`<span class="egm-ta-pill ${ta.coordinated ? 'is-info' : ''}">窗口：${ta.coordinated ? (ta.historyFloors != null ? `三红 ${ta.historyFloors} 楼` : '三红协调') : '哈罗自管'}</span>`);
     pills.push(`<span class="egm-ta-pill ${ta.book ? 'is-ok' : ''}">总结书：${escapeHtml(ta.book || '未绑定')}</span>`);
     if (ta.report && Number(ta.report.units) > 0) {
         const rep = ta.report;
@@ -3913,27 +4052,7 @@ export function refreshMemoryPanel() {
             if (meta) meta.textContent = `归档交接进度：${rep.converted}/${rep.units} (${convPct}%) · 实时接管 ${rep.realtimeCovered || 0} · 回填 ${rep.backfillConverted || 0} · 待补缺口 ${rep.pending || 0}${gapSuffix} · 过期 ${rep.stale || 0}`;
         }
     }
-    const taCoord = Boolean(ta?.detected && ta?.coordinated);
-    const rwLabel = panel.querySelector('[data-state="recentWindowLabel"]');
-    if (rwLabel) rwLabel.textContent = taCoord ? '老存档回填末尾保留（楼）' : '保留近期原文（楼）';
-    const windowCoordHint = panel.querySelector('[data-state="windowCoordHint"]');
-    if (windowCoordHint) {
-        windowCoordHint.hidden = !taCoord;
-        if (taCoord) windowCoordHint.textContent = `当前正常对话的全文保留窗口由三红控制（最近 ${ta.historyFloors ?? 5} 楼），上方数字仅在执行「老存档回填」时用于跳过末尾楼层。`;
-    }
-    const autoHideLabel = panel.querySelector('[data-state="autoHideLabel"]');
-    if (autoHideLabel) {
-        autoHideLabel.textContent = taCoord
-            ? '自动隐藏已入库旧楼（三红协调中，小幽灵已自动休眠）'
-            : '自动隐藏已入库旧楼（显示小幽灵，脱离三红时生效）';
-    }
-    const ghostWindowHint = panel.querySelector('[data-state="ghostWindowHint"]');
-    if (ghostWindowHint) {
-        const rwNum = Number(s.recentWindowSize) || 16;
-        ghostWindowHint.textContent = taCoord
-            ? `当前由三红统一管理历史窗口与旧楼隐藏（哈罗小幽灵已自动休眠）；脱离三红时将自动恢复按最近 ${rwNum} 楼 / 6 楼步进隐藏，不碰手动 /hide。`
-            : `保留最近 ${rwNum} 楼可见，超窗后按 6 楼一档给已入库旧楼打上小幽灵，兼顾省 Token 与前缀缓存；不碰手动 /hide。`;
-    }
+    syncHistoryControls(panel, ta, s, state.mode);
     const importTaSubBtn = panel.querySelector('[data-state="importTransamSubApi"]');
     if (importTaSubBtn) importTaSubBtn.hidden = !state.transamSubApi;
     syncField('autoJudgeRecall', Boolean(s.autoJudgeRecall), true);
@@ -3954,7 +4073,11 @@ export function refreshMemoryPanel() {
         btn.disabled = !state.hasChat || Boolean(state.running);
     });
     const taStatus = panel.querySelector('[data-state="transamStatus"]');
-    if (taStatus) taStatus.textContent = ta ? ('核心：' + (ta.detected ? (ta.patched ? '已联调' : '已检测') : '未检测') + ' · 总结书：' + (ta.book || '未绑定') + ' · 窗口：' + (ta.coordinated ? '三红协调' : '哈罗') + (ta.recentNarrative ? ' · 近期正文保留，按角色提示知情范围' : ' · 按原隔离设置处理') + (ta.report && !ta.report.noBook ? ' · 已转换 ' + ta.report.converted + '/' + ta.report.units + ' · 待同步 ' + ta.report.pending + ' · 过期 ' + ta.report.stale : '')) : '未打开聊天';
+    if (taStatus) {
+        taStatus.hidden = !ta?.report || Boolean(ta.report.noBook);
+        taStatus.textContent = taStatus.hidden ? '' :
+            `已转换 ${ta.report.converted}/${ta.report.units} · 待同步 ${ta.report.pending} · 过期 ${ta.report.stale}`;
+    }
     panel.querySelectorAll('[data-state="transamReport"]').forEach(el => {
         el.hidden = !ta?.report;
         el.textContent = ta?.report ? JSON.stringify(ta.report, null, 2) : '';

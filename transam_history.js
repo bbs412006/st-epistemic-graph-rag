@@ -1,4 +1,5 @@
 import { patchNarrativePrompts } from './transam_prompts.js';
+import { patchHistoryUi } from './transam_history_ui.js';
 import { patchHistoryMatching } from './transam_history_match.js';
 
 // Shared by the offline preset updater and the Node preset builder. Only edit
@@ -75,7 +76,16 @@ export function patchHistoryHandoff(preset, sha256) {
     if (histories?.length !== 1) throw new Error('未找到唯一的三红 Haro 历史脚本。请选用已联动的 Haro 版。');
     const history = histories[0];
     const updated = patchHistoryMatching(patchHistoryScript(history.content));
+    let consoleScript;
+    let nextConsole;
+    if (ext.transam_console.presetVersion === '1.5.0.9') {
+        const consoles = entries.filter(s => typeof s?.content === 'string' && s.content.includes('function readTaBridgeSnapshot() {'));
+        if (consoles.length !== 1) throw Error('未找到唯一的三红 Haro 联动控制台。');
+        consoleScript = consoles[0];
+        nextConsole = patchHistoryUi(consoleScript.content);
+    }
     const historyChanged = history.content !== updated;
+    const historyUiChanged = consoleScript?.content !== nextConsole;
     const rule = annotationRule(preset);
     let regex = 'preserved';
     if (rule?.findRegex === HISTORY_NOTE_REGEX) regex = 'current';
@@ -84,7 +94,8 @@ export function patchHistoryHandoff(preset, sha256) {
         regex = 'updated';
     }
     history.content = updated;
-    return { historyChanged, regex, promptsChanged: patchNarrativePrompts(preset) };
+    if (historyUiChanged) consoleScript.content = nextConsole;
+    return { historyChanged, historyUiChanged, regex, promptsChanged: patchNarrativePrompts(preset) };
 }
 
 export async function upgradeHistoryFile(text) {
@@ -97,5 +108,5 @@ export async function upgradeHistoryFile(text) {
         hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
     }
     const report = patchHistoryHandoff(preset, () => hash);
-    return { ...report, filename: 'TRANS-AM-v' + preset.extensions.transam_console.presetVersion + '-haro.json', json: JSON.stringify(preset, null, 2) };
+    return { ...report, historyChanged: report.historyChanged || report.historyUiChanged, filename: 'TRANS-AM-v' + preset.extensions.transam_console.presetVersion + '-haro.json', json: JSON.stringify(preset, null, 2) };
 }

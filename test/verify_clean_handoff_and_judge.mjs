@@ -538,9 +538,50 @@ function makeMockStorage() {
     const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
 
     // Settings de-confusion when TRANS-AM coordinated
-    assert.equal(panel.querySelector('[data-state="recentWindowLabel"]').textContent, '老存档回填末尾保留（楼）');
+    assert.equal(panel.querySelector('[data-state="recentWindowLabel"]').textContent, '回填时跳过末尾楼数');
     assert.equal(panel.querySelector('[data-state="windowCoordHint"]').hidden, false);
-    assert.ok(panel.querySelector('[data-state="autoHideLabel"]').textContent.includes('休眠'));
+    const history = key => panel.querySelector(`[data-state="${key}"]`);
+    const field = key => panel.querySelector(`[data-config-field="${key}"]`);
+    const goToPreset = panel.querySelector('[data-action="openTransamHistory"]');
+    assert.ok(history('autoHideRow').hidden && field('autoHideCoveredFloors').disabled);
+    assert.ok(history('localWindow').hidden && field('recentWindowSize').disabled);
+    assert.ok(history('historyOwnerOptions').hidden, 'old bridge does not promise exclusive ownership');
+    assert.match(history('historyTitle').textContent, /未能读取/);
+    const liveHistory = {
+        live:true, patched:true, coordinated:true, historyUi:true, historyFloors:5, historyStepped:true,
+        historyFold:true, modules:{historyWindow:true}, hasRows:true, scriptReady:true,
+        recentNarrative:true, canOpenHistory:true
+    };
+    const show = (ta, settings = {}) => uiSb.syncHistoryControls(panel, ta, settings, 'gap');
+    show(liveHistory);
+    assert.match(history('historyTitle').textContent, /5 楼/);
+    assert.match(history('historyDetail').textContent, /折叠有摘要的旧楼/);
+    assert.match(history('historyScope').textContent, /供写作模型接续/);
+    assert.equal(goToPreset.hidden, false);
+    assert.equal(history('backfillReserve').hidden, false);
+    assert.ok(history('localWindow').hidden && field('recentWindowSize').disabled);
+    show({...liveHistory, historyFloors:9, historyFold:false});
+    assert.match(history('historyTitle').textContent, /9 楼/);
+    assert.match(history('historyDetail').textContent, /不折叠/);
+    for (const [changes, pattern] of [[{historyFloors:0}, /不压缩/], [{modules:{historyWindow:false}}, /已关闭/],
+        [{scriptReady:false}, /未生效/], [{hasRows:true}, /未生效/]]) {
+        show({...liveHistory, ...changes, recentNarrative:false});
+        assert.match(history('historyTitle').textContent, pattern);
+        assert.equal(history('historyControls').dataset.warning, 'true');
+        assert.equal(history('localWindow').hidden, true);
+        assert.doesNotMatch(history('historyScope').textContent, /供写作模型接续/);
+    }
+    show({detected:true, live:false});
+    assert.ok(history('autoHideRow').hidden && !history('localWindow').hidden);
+    show({...liveHistory, coordinated:false}, {transamWindowOwner:'haro'});
+    assert.ok(!history('localWindow').hidden && !field('recentWindowSize').disabled);
+    assert.ok(goToPreset.hidden && history('backfillReserve').hidden);
+    show({});
+    assert.ok(!history('autoHideRow').hidden && !field('autoHideCoveredFloors').disabled);
+    assert.equal(history('historyOwnerOptions').hidden, true);
+    show({}, {enabled:false});
+    assert.ok(history('autoHideRow').hidden && history('localWindow').hidden);
+    uiSb.refreshMemoryPanel();
 
     // P2-6 import TRANS-AM sub-API button visible & fills summary custom API fields
     const importBtn = panel.querySelector('[data-state="importTransamSubApi"]');

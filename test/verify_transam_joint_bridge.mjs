@@ -10,6 +10,7 @@ import * as providerApi from '../provider_api.js';
 import * as npcRepair from '../npc_repair.js';
 import * as transamBridge from '../transam_bridge.js';
 import { patchTransAmPreset, resolvePatchOutputPath } from '../tools/transam_bridge_patch.mjs';
+import { historyUiText } from '../transam_history_ui.js';
 
 const META = 'ta_big_summary_v1';
 const projectRoot = new URL('../', import.meta.url);
@@ -3012,7 +3013,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         let syncReject = true;
         const cardInit = new Function(
             'doc', 'summaryPage', 'fabPod', 'host', 'bigSummaryBusy', 'summaryStatus', 'showBanner',
-            'readTaBridgeSnapshot', 'syncTaBridgeState', 'quickApi',
+            'readTaBridgeSnapshot', 'syncTaBridgeState', 'quickApi', 'historyUiText',
             `${cardChunk}\nreturn { refreshHaroBridgeCard };`
         );
         const fakeDoc = { createElement: tag => tag === 'section' ? fakeCard : {
@@ -3034,10 +3035,13 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         const { refreshHaroBridgeCard } = cardInit(
             fakeDoc, { prepend() {} }, { querySelector: () => null }, fakeHost, false, fakeSummaryStatus,
             (html) => banners.push(html),
-            () => ({ activeTier: '4H', historyFloors: 5, modules: { haroMemory: true, bigSummary: mockHasBook, epistemicGate: true } }),
-            () => {}, { name: () => 'p', update: async () => {} }
+            () => ({ activeTier: '4H', historyFloors: 5, historyStepped: true, modules: { historyWindow: true, haroMemory: true, bigSummary: mockHasBook, epistemicGate: true } }),
+            () => {}, { name: () => 'p', update: async () => {} }, historyUiText
         );
         refreshHaroBridgeCard();
+        if (cardChunk.includes('historyUiText(')) {
+            assert.match(els['[data-ta-haro-meta]'].textContent, /三红保留至少 5 楼全文/);
+        }
         assert.equal(els['[data-ta-haro-sync]'].disabled, true, 'R3-#12: 未绑定总结书（modules.bigSummary=false）时同步按钮必须禁用');
 
         mockHasBook = true;
@@ -3557,13 +3561,14 @@ host[slot]={dispose,switchTier:switchTierImmediately};
             };
             const runOnHaroStatus = new Function(
                 'host', 'haroAutoKey', 'readTaBridgeSnapshot', 'setHaroPresetRuleEnabled', 'refreshHaroBridgeCard',
+                'refreshHistoryRow', 'syncTaBridgeState',
                 `${console15.slice(evtStart, evtEnd)}; return onHaroStatusEvent;`
             )(
                 mockHostForDual,
                 'ta-haro-rule-user-override:v1',
                 () => ({ modules: { haroMemory: ruleState } }),
                 (next, fromUser) => { ruleState = next; ruleCalls.push([next, fromUser]); },
-                () => {}
+                () => {}, () => {}, () => {}
             );
             runOnHaroStatus();
             assert.equal(ruleState, false, 'v1.0双轨建图: inlineBuildEnabled=false 时补丁控制台必须自动关闭 ta-haro-memory');

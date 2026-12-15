@@ -120,6 +120,10 @@ export function detectTransAmPresence(ctx = null, env = globalThis) {
         tierColor: typeof live?.tierColor === 'string' ? live.tierColor : '',
         mvuMode: typeof live?.mvuMode === 'string' ? live.mvuMode : '',
         historyFloors,
+        historyUi: live?.historyUi === true,
+        historyFold: typeof live?.historyFold === 'boolean' ? live.historyFold : null,
+        historyStepped: typeof live?.historyStepped === 'boolean' ? live.historyStepped : null,
+        historyShowRecord: typeof live?.historyShowRecord === 'boolean' ? live.historyShowRecord : null,
         modules,
         busy: Boolean(live?.busy),
         haroRuleEnabled: Boolean(modules.haroMemory),
@@ -166,6 +170,7 @@ export function subscribeTransAmEvents(handlers = {}, env = globalThis) {
         'transam:summary-invalidated',
         'transam:tier-change',
         'transam:history-fold-change',
+        'transam:history-change',
         'transam:busy-change'
     ];
     // #17 + 第二轮#13 去重：绑定发布者实例 ID 并限制短时去重窗口，避免重载三红预设序号归零后吞掉新事件

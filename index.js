@@ -3948,14 +3948,11 @@ async function restorePluginHiddenFloors() {
     if (restored.length && typeof ctx.saveChat === 'function') {
         try { await ctx.saveChat(); } catch (err) { log('保存恢复楼层失败:', err); }
     }
-    if (typeof jQuery !== 'undefined' && jQuery('#eg_auto_hide')?.length) {
-        jQuery('#eg_auto_hide').prop('checked', false);
-    }
     if (mounted && currentChatId() === ctx.chatId) updateStatus();
     else refreshMemoryPanel();
     const message = restored.length
-        ? `已恢复 ${restored.length} 楼为可见，并已暂停自动隐藏（随时可在设置中重新开启）`
-        : '当前没有由本插件隐藏的楼层，已暂停自动隐藏（随时可在设置中重新开启）';
+        ? `已恢复哈啰隐藏的 ${restored.length} 楼，并已暂停哈啰自动隐藏。`
+        : '当前没有由哈啰隐藏的楼层，已暂停哈啰自动隐藏。';
     toast(message, 'info');
     return { restoredCount: restored.length, restored, autoHideCoveredFloors: false, message };
 }
@@ -4020,6 +4017,31 @@ function syncHaroBridgeState() {
 }
 
 /* ---------------------------- 面板 -------------------------------- */
+// A connected preset can own trimming without having an active recent window.
+// Read live settings even with no chat, but never promise protection from a
+// version string, saved chat mark or configured size alone.
+function historyInspector(presence, chat, settings) {
+    const live = Boolean(presence.live);
+    const haroOwns = settings.enabled !== false && settings.transamWindowOwner === 'haro';
+    const scriptReady = typeof presence.recentWindowStart === 'function';
+    const direct = typeof presence.bridge?.openHistorySettings === 'function';
+    return {
+        detected: presence.detected, live, patched: presence.patched,
+        kernelDetected: presence.kernelDetected, kernel: presence.kernel,
+        presetVersion: presence.presetVersion, activeTier: presence.activeTier,
+        tierColor: presence.tierColor, mvuMode: presence.mvuMode || '',
+        historyFloors: presence.historyFloors, historyFold: presence.historyFold,
+        historyStepped: presence.historyStepped, historyUi: presence.historyUi,
+        historyShowRecord: presence.historyShowRecord, scriptReady,
+        canOpenHistory: direct || (live && typeof globalThis.__TA_REQUEST_VARIATION_V1__?.openPanel === 'function'),
+        hasRows: Boolean(chat?.length),
+        recentNarrative: settings.enabled !== false &&
+            recentNarrativeStart(presence, chat, 'normal', settings) !== null,
+        modules: presence.modules, busy: presence.busy,
+        coordinated: live && !haroOwns
+    };
+}
+
 function buildInspectorState() {
     const ctx = getContext() || {};
     const rawChat = ctx.chat;
@@ -4051,21 +4073,8 @@ function buildInspectorState() {
         totalHiddenCount: totalHidden,
         autoHideCoveredFloors: Boolean(getSettings().autoHideCoveredFloors),
         transam: {
-            detected: taPresence.detected,
-            live: taPresence.live,
-            patched: taPresence.patched,
-            kernelDetected: taPresence.kernelDetected,
-            kernel: taPresence.kernel,
-            presetVersion: taPresence.presetVersion,
-            activeTier: taPresence.activeTier,
-            tierColor: taPresence.tierColor,
-            mvuMode: taPresence.mvuMode || '',
-            historyFloors: taPresence.historyFloors,
-            recentNarrative: recentNarrativeStart(taPresence, rawChat, 'normal', getSettings()) !== null,
-            modules: taPresence.modules,
-            busy: taPresence.busy,
+            ...historyInspector(taPresence, rawChat, getSettings()),
             book: summaryBook(ctx),
-            coordinated: transamWindowCoordinated(ctx),
             blockingHiddenFloors,
             blockingHiddenNeedsAction,
             pendingSync: curPendingSync,
@@ -4082,6 +4091,24 @@ function buildInspectorState() {
 }
 
 const wandActions = {
+    openTransamHistory() {
+        const presence = detectTransAmPresence(getContext(), globalThis);
+        if (!presence.live) return false;
+        if (typeof presence.bridge?.openHistorySettings === 'function') {
+            return presence.bridge.openHistorySettings();
+        }
+        // Older 1.5.0.9-haro presets only expose the general console.
+        const consoleApi = globalThis.__TA_REQUEST_VARIATION_V1__;
+        if (typeof consoleApi?.openPanel !== 'function') return false;
+        consoleApi.openPanel();
+        const tab = document.getElementById('ta-console-frontend-tab');
+        tab?.click();
+        if (tab) requestAnimationFrame(() => {
+            const page = document.getElementById('ta-console-frontend-page');
+            page?.querySelector('[data-ta-quick-key="historyFloors"]')?.closest('.ta-mod-row')?.scrollIntoView({block:'center'});
+        });
+        return true;
+    },
     getState() {
         const ctx = getContext();
         const s = getSettings();
@@ -4130,10 +4157,8 @@ const wandActions = {
                 coveredFloorCount: 0, pluginHiddenCount: 0, totalHiddenCount: 0,
                 autoHideCoveredFloors: Boolean(s.autoHideCoveredFloors),
                 transam: {
-                    detected: false, patched: false, kernelDetected: false,
-                    presetVersion: '', activeTier: '', tierColor: '', mvuMode: '',
-                    historyFloors: null, modules: {}, busy: false, book: '',
-                    coordinated: false, blockingHiddenFloors: [], blockingHiddenNeedsAction: false,
+                    ...historyInspector(detectTransAmPresence(ctx, globalThis), null, s),
+                    book: '', blockingHiddenFloors: [], blockingHiddenNeedsAction: false,
                     pendingSync: null, invalidatedBatches: [], report: null
                 },
                 backendSyncStatus: 'idle', backendSyncBytes: 0, backendSyncError: '',
@@ -4184,13 +4209,10 @@ const wandActions = {
         }
         if (typeof jQuery !== 'undefined' && jQuery('#eg_panel_root')?.length) {
             jQuery('#eg_enabled').prop('checked', Boolean(s.enabled));
-            jQuery('#eg_mask').prop('checked', Boolean(s.maskAbsentHistory));
-            jQuery('#eg_auto_hide').prop('checked', Boolean(s.autoHideCoveredFloors));
             jQuery('#eg_show_haro').prop('checked', s.showHaroFab !== false);
             jQuery('#eg_debug').prop('checked', Boolean(s.debugLog));
             jQuery('#eg_speaker_mode').val(s.speakerMode);
             jQuery('#eg_speaker').val(s.activeSpeaker).prop('hidden', s.speakerMode !== 'manual');
-            jQuery('#eg_window').val(s.recentWindowSize);
             jQuery('#eg_topk').val(s.topK);
         }
         if (!wasAutoHide && s.autoHideCoveredFloors) {
@@ -5409,20 +5431,13 @@ function panelHtml() {
 
         <div class="eg-card-row">
           <button id="eg_open_center" class="menu_button eg-primary-btn" type="button">打开记忆中心</button>
+          <button id="eg_open_history" class="menu_button" type="button">历史与角色知情</button>
         </div>
       </div>
 
       <details class="eg-dev-drawer">
         <summary>高级调试</summary>
         <div class="eg-dev-body">
-          <label class="checkbox_label">
-            <input id="eg_mask" type="checkbox" ${s.maskAbsentHistory ? 'checked' : ''} />
-            <span>遮蔽当前角色不在场的历史楼层</span>
-          </label>
-          <label class="checkbox_label">
-            <input id="eg_auto_hide" type="checkbox" ${s.autoHideCoveredFloors ? 'checked' : ''} />
-            <span>自动隐藏已入库旧楼（显示小幽灵）</span>
-          </label>
           <label class="checkbox_label">
             <input id="eg_show_haro" type="checkbox" ${s.showHaroFab !== false ? 'checked' : ''} />
             <span>显示哈罗悬浮球（可拖拽贴边吸附）</span>
@@ -5433,10 +5448,6 @@ function panelHtml() {
           </label>
 
           <div class="eg-dev-grid">
-            <div class="eg-row">
-              <label for="eg_window">短期原文窗口（楼）</label>
-              <input id="eg_window" class="text_pole" type="number" min="4" max="64" value="${s.recentWindowSize}" />
-            </div>
             <div class="eg-row">
               <label for="eg_topk">召回条数 Top-K</label>
               <input id="eg_topk" class="text_pole" type="number" min="1" max="24" value="${s.topK}" />
@@ -5493,15 +5504,6 @@ function bindPanel() {
         persistSettings();
         updateStatus();
     });
-    $('#eg_mask').on('change', function () { s.maskAbsentHistory = Boolean($(this).prop('checked')); persistSettings(); refreshMemoryPanel(); });
-    $('#eg_auto_hide').on('change', async function () {
-        s.autoHideCoveredFloors = Boolean($(this).prop('checked'));
-        persistSettings();
-        if (s.autoHideCoveredFloors) {
-            await syncGhostHiddenFloors(getContext());
-        }
-        updateStatus();
-    });
     $('#eg_show_haro').on('change', function () {
         s.showHaroFab = Boolean($(this).prop('checked'));
         persistSettings();
@@ -5518,7 +5520,6 @@ function bindPanel() {
     });
     syncSpeakerVisibility(s.speakerMode);
     $('#eg_speaker').val(s.activeSpeaker).on('input', function () { s.activeSpeaker = String($(this).val()); persistSettings(); refreshMemoryPanel(); });
-    $('#eg_window').on('change', function () { s.recentWindowSize = Number($(this).val()) || 16; persistSettings(); refreshMemoryPanel(); });
     $('#eg_topk').on('change', function () { s.topK = Number($(this).val()) || 8; persistSettings(); refreshMemoryPanel(); });
 
     const launchCenter = (tab = 'memories') => {
@@ -5531,6 +5532,7 @@ function bindPanel() {
         }
     };
     $('#eg_open_center').on('click', () => launchCenter('memories'));
+    $('#eg_open_history').on('click', () => launchCenter('settings'));
     $('#eg_abilities').on('click', () => launchCenter('memories'));
     $('#eg_unhide_floors').on('click', () => { Promise.resolve(restorePluginHiddenFloors()).catch(() => {}); });
 
@@ -6039,6 +6041,8 @@ jQuery(async () => {
                     toast(`三红第 ${batch || '?'} 批归档来源变化，已恢复 ${restoredFloors.length} 楼原文，对应记忆已停用`, 'warning');
                 });
             },
+            'transam:history-change': () => refreshMemoryPanel(),
+            'transam:history-fold-change': () => refreshMemoryPanel(),
             'transam:tier-change': () => {
                 syncHaroBridgeState();
                 refreshMemoryPanel();
