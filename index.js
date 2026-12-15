@@ -47,6 +47,7 @@ import {
     computeSteppedHideTargets,
     applyGhostHideToFloors,
     restoreGhostHiddenFloors,
+    restoreRecentHaroHiddenFloors,
     countGhostHiddenFloors,
     findRealtimeCoveredFloors,
     findHaroHiddenBlockingTransAm
@@ -2012,6 +2013,44 @@ function transamWindowCoordinated(ctx, settings = getSettings()) {
     return detectTransAmPresence(ctx, globalThis).live;
 }
 
+// Recent narrative is visible to the writer. It never grants knowledge to an NPC.
+// Count real ST rows, including hidden rows, exactly as the preset does.
+function recentNarrativeStart(presence, rows, type, settings) {
+    if (!Array.isArray(rows) || !presence.historyWindowEnabled || typeof presence.recentWindowStart !== 'function' ||
+        !Number.isInteger(presence.historyFloors) || presence.historyFloors <= 0) return null;
+    const tail = rows.at(-1);
+    const replacing = (type === 'swipe' || type === 'regenerate') && tail && !tail.is_user && !tail.is_system;
+    const count = rows.length - (replacing ? 1 : 0);
+    if (count <= 0) return null;
+    try {
+        const first = presence.recentWindowStart(count);
+        if (!Number.isSafeInteger(first) || first < 0 || first >= count) return null;
+        if (settings.transamWindowOwner !== 'haro') return first;
+        const start = Math.max(0, count - Math.max(4, Number(settings.recentWindowSize) || 16));
+        return settings.steppedWindow ? Math.floor(start / 6) * 6 : start;
+    } catch { return null; } // e.g. a preset was unloaded during generation
+}
+
+async function releaseRecentGhosts(type, options, dryRun) {
+    const s = getSettings();
+    if (dryRun || !s.enabled || !ASSISTANT_GENERATION_TYPES.has(type)) return;
+    const ctx = getContext();
+    if (!ctx?.chatId || !ctx.chat?.length) return;
+    const first = recentNarrativeStart(detectTransAmPresence(ctx, globalThis), ctx.chat, type, s);
+    if (first === null) return;
+    const restored = restoreRecentHaroHiddenFloors(ctx, first, { updateDom: setDomMessageGhost });
+    if (restored.length) {
+        try { await ctx.saveChat?.(); } catch (err) { log('恢复近期历史失败', err); }
+    }
+}
+
+const writerBoundary = '[哈啰 · 近期正文与角色认知] 近期正文和玩家输入供作者承接当前分支的动作、位置、对话与因果，不代表所有角色知情。按每个角色当时的在场情况、感官、亲历和哈啰列出的授权分别描写。玩家没说出口的想法、他人的私事和离场后的情节不得借用。记忆未列出某个动作不代表动作没有发生。';
+const recapOnly = /^\s*<(?:ta|tw)_record\b[^>]*>\s*【历史摘要】/i;
+function recentWriterText(text) {
+    // Keep normal prose and speech. Do not reintroduce recaps or private panels into the writer window.
+    return text.replace(/<((?:ta|tw)_(?:inner|npc_inner|plan|record|user_record|hub|choices|resolve)|ta_graph_delta|graph_op|thinking|think|thought|cot)\b[^>]*>(?:[\s\S]*?<\/\1\s*>|(?:(?!<(?:ta|tw)_(?:zh|source)\b)[\s\S])*)/gi, '');
+}
+
 // Use the full cast, even if only four characters fit the recall budget.
 function currentSceneAudience(ctx) {
     const snap = lastInterceptorSnapshot;
@@ -2209,8 +2248,23 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     if (myEpoch !== generationEpoch || !getSettings().enabled || getContext()?.chatId !== startChatId || activeGraphChatId !== startChatId) return;
     if (!isSceneMode && resolveActiveNpc() !== activeNpc) return;
 
+    const firstNarrative = recentNarrativeStart(detectTransAmPresence(context, globalThis), rawChat, type, s);
+    const recentNarrativeFloors = new Set();
     // Strip graph markup from outbound generation copy only after async checks pass.
     for (let i = 0; i < chat.length; i++) {
+        const floor = precomputedFloors[i];
+        const row = chat[i];
+        if (firstNarrative !== null && Number.isInteger(floor) && floor >= firstNarrative &&
+            rawChat[floor] && !rawChat[floor].is_system && !row?.is_system &&
+            typeof row?.mes === 'string' && !recapOnly.test(row.mes) && !row.__taHistoryCompacted) {
+            recentNarrativeFloors.add(floor);
+            if (row.is_user) continue;
+            if (!(type === 'continue' && i === chat.length - 1 && tailIsAssistant)) {
+                const mes = recentWriterText(row.mes);
+                if (mes !== row.mes) chat[i] = { ...row, mes };
+                continue;
+            }
+        }
         const mes = narrativeText(chat[i], type === 'continue' && i === chat.length - 1 && tailIsAssistant);
         if (mes !== chat[i]?.mes) chat[i] = { ...chat[i], mes };
     }
@@ -2222,8 +2276,14 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         : Math.max(4, Number(s.recentWindowSize) || 16);
     const recentWindow = effectiveWindow;
     const rawCutoff = Math.max(0, totalMessages - recentWindow);
-    const cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
-    const isolationMode = s.isolationMode === 'cache_friendly' ? 'cache_friendly' : 'strict';
+    // In a joint session use only the preset's actual raw floor IDs. The older
+    // six-row approximation must not be a second exemption for private archives.
+    let cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
+    if (firstNarrative !== null) {
+        const first = precomputedFloors.findIndex(fl => Number.isInteger(fl) && fl >= firstNarrative);
+        cutoff = first < 0 ? totalMessages : first;
+    }
+    const isolationMode = firstNarrative === null && s.isolationMode === 'cache_friendly' ? 'cache_friendly' : 'strict';
     const preMaskChars = chat.reduce((sum, m) => sum + (typeof m?.mes === 'string' ? m.mes.length : 0), 0);
     // #11: 记录拦截器确认位于近期窗口内的真实源楼层集合，供出站 cache_friendly 精准复用
     const windowFloors = new Set();
@@ -2240,6 +2300,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             if (!row || row.is_system || typeof row.mes !== 'string' || (i === chat.length - 1 &&
                 (row.is_user || (type === 'continue' && tailIsAssistant)))) continue;
             const floor = precomputedFloors[i];
+            if (recentNarrativeFloors.has(floor)) continue;
             if (row.is_user) {
                 const present = graph.effectivePresenceForFloor(floor, chat, precomputedFloors, i);
                 if (present?.size && sceneAudience.some(id => !present.has(id))) {
@@ -2260,6 +2321,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         graph.restrictSceneDetails(chat, resolvedNpc, {
             originalChat: rawChat,
             floors: precomputedFloors,
+            recentNarrativeFloors,
             recentWindowSize: recentWindow,
             isolationMode,
             steppedWindow: Boolean(s.steppedWindow),
@@ -2270,6 +2332,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
                 if (i === chat.length - 1 && chat[i]?.is_user) continue;
                 if (isolationMode === 'cache_friendly' && i >= cutoff) continue;
                 const floor = precomputedFloors[i];
+                if (recentNarrativeFloors.has(floor)) continue;
                 const present = graph.effectivePresenceForFloor(floor, chat, precomputedFloors, i);
                 if (present?.size && !present.has(resolvedNpc)) {
                     chat[i] = { ...chat[i], mes: `[第${floor}楼历史隔离：该事件发生时 ${resolvedNpc} 不在场，无现场记忆]` };
@@ -2277,10 +2340,11 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             }
         }
         const shouldInjectPerspective = s.speakerMode === 'manual' || Boolean(context.groupId) || graph.npcs.has(resolvedNpc);
-        if (shouldInjectPerspective) {
-            setExtensionPrompt(PERSPECTIVE_TAG, graph.perspectiveFor(resolvedNpc), extension_prompt_types.IN_CHAT, 1);
-        }
+        const perspective = shouldInjectPerspective ? graph.perspectiveFor(resolvedNpc) : '';
+        const hint = [perspective, recentNarrativeFloors.size ? writerBoundary : ''].filter(Boolean).join('\n');
+        if (hint) setExtensionPrompt(PERSPECTIVE_TAG, hint, extension_prompt_types.IN_CHAT, 1);
     }
+    if (isSceneMode && recentNarrativeFloors.size) setExtensionPrompt(PERSPECTIVE_TAG, writerBoundary, extension_prompt_types.IN_CHAT, 1);
 
     let injectedBuildText = '';
     let injectedMemoryText = '';
@@ -2395,7 +2459,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         }
     }
 
-    if (!coordinated && s.autoHideCoveredFloors && Array.isArray(rawChat) && context?.chatId === activeGraphChatId) {
+    if (!coordinated && (!taPresence.detected || s.transamWindowOwner === 'haro') &&
+        s.autoHideCoveredFloors && Array.isArray(rawChat) && context?.chatId === activeGraphChatId) {
         const targets = computeSteppedHideTargets(rawChat, graph, {
             recentWindow: s.recentWindowSize,
             steppedWindow: Boolean(s.steppedWindow),
@@ -2428,6 +2493,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         epoch: myEpoch,
         sceneAudience,
         sceneHistoryFloors,
+        recentNarrativeFloors,
         isSceneMode,
         isolationMode,
         cutoff,
@@ -2616,6 +2682,9 @@ async function filterOutgoingArchive(data) {
         const allowAbsentMask = liveSettings.maskAbsentHistory !== false;
         const snap = lastInterceptorSnapshot?.chatId === chatId ? lastInterceptorSnapshot : null;
         const snapWindowFloors = snap?.windowFloors instanceof Set ? snap.windowFloors : null;
+        const writerStart = snap?.recentNarrativeFloors?.size && snap.epoch === startEpoch
+            ? recentNarrativeStart(detectTransAmPresence(liveCtx, globalThis), rawChat, data.type, liveSettings)
+            : null;
         let lastUserIdx = -1;
         for (let i = data.messages.length - 1; i >= 0; i--) {
             if (data.messages[i]?.role === 'user') { lastUserIdx = i; break; }
@@ -2679,13 +2748,21 @@ async function filterOutgoingArchive(data) {
                     }
                 }
             }
+            if (writerStart !== null && floor !== null && floor >= writerStart &&
+                snap?.epoch === startEpoch && snap.isSceneMode === isSceneMode &&
+                (isSceneMode || snap.activeNpc === resolvedNpc) && snap.recentNarrativeFloors?.has(floor) &&
+                !msg.__taHistoryCompacted && !msg.__taHistoryBackfilled && !recapOnly.test(msg.content)) {
+                msg.content = recentWriterText(msg.content);
+                continue;
+            }
             if (isSceneMode) {
                 msg.content = sceneHistoryText(msg.content, floor, audience, rawChat, msg.__taHistoryCompacted);
                 continue;
             }
             if (floor !== null) {
                 // 第二轮#9: 已被三红压缩的摘要（__taHistoryCompacted）即使落在哈罗估算窗口内也不豁免脱敏
-                const inWindow = isolationMode === 'cache_friendly' && msg.__taHistoryCompacted !== true && Boolean(snapWindowFloors?.has(floor));
+                const inWindow = !snap?.recentNarrativeFloors?.size && isolationMode === 'cache_friendly' &&
+                    !msg.__taHistoryCompacted && !msg.__taHistoryBackfilled && Boolean(snapWindowFloors?.has(floor));
                 if (!inWindow) {
                     const vis = graph.getFloorVisibilityForNpc(floor, resolvedNpc);
                     // 第二轮#10: 不在场改写受 maskAbsentHistory 控制，受限事实与他方内心过滤不受影响
@@ -3702,6 +3779,7 @@ function syncHaroBridgeState() {
     publishHaroBridge({
         ...status,
         emitsEnabledChange: true,
+        historyWindowOwner: s.transamWindowOwner === 'haro' ? 'haro' : 'auto',
         stageWriting(data, { chatId, resolve, report }) {
             if (!data || typeof data !== 'object' || !chatId || chatId !== currentChatId() ||
                 chatId !== lastInterceptorSnapshot?.chatId || storyPlans.has(data) ||
@@ -3774,6 +3852,7 @@ function buildInspectorState() {
             tierColor: taPresence.tierColor,
             mvuMode: taPresence.mvuMode || '',
             historyFloors: taPresence.historyFloors,
+            recentNarrative: recentNarrativeStart(taPresence, rawChat, 'normal', getSettings()) !== null,
             modules: taPresence.modules,
             busy: taPresence.busy,
             book: summaryBook(ctx),
@@ -5763,6 +5842,10 @@ jQuery(async () => {
             }
         }, globalThis);
 
+        // Before SillyTavern filters is_system messages out of coreChat.
+        if (event_types.GENERATION_AFTER_COMMANDS) {
+            eventSource.on(event_types.GENERATION_AFTER_COMMANDS, releaseRecentGhosts);
+        }
         if (event_types.CHAT_COMPLETION_SETTINGS_READY) {
             eventSource.on(event_types.CHAT_COMPLETION_SETTINGS_READY, filterOutgoingArchive);
         }

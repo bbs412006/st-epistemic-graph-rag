@@ -92,6 +92,25 @@ export function restoreGhostHiddenFloors(rawChat, { floorIndices = null, updateD
     return restored;
 }
 
+// Release only Haro's own recent rows before ST builds coreChat. Never touch
+// a hand-hidden row or a row archived by TRANS-AM, even on the active swipe.
+export function restoreRecentHaroHiddenFloors(ctx, firstRawFloor, { updateDom } = {}) {
+    const chat = ctx?.chat;
+    if (!Array.isArray(chat) || !Number.isInteger(firstRawFloor) || firstRawFloor < 0) return [];
+    const floorIndices = [];
+    for (let i = firstRawFloor; i < chat.length; i++) {
+        const msg = chat[i];
+        if (msg?.is_system !== true || msg.extra?.[GHOST_HIDE_META_KEY] !== true) continue;
+        const swipe = msg.swipe_info?.[msg.swipe_id ?? 0];
+        if ([msg, msg.extra, swipe, swipe?.extra].some(extra => extra && (
+            extra.manual_hidden === true || extra.hidden_by_user === true || extra.manually_hidden === true ||
+            isTransAmFloorHidden({ extra })
+        ))) continue;
+        floorIndices.push(i);
+    }
+    return floorIndices.length ? restoreGhostHiddenFloors(chat, { floorIndices, updateDom }) : [];
+}
+
 /**
  * 统计当前聊天中由本插件隐藏的楼层数与总隐藏楼层数。
  * @param {Array<object>} rawChat

@@ -12,6 +12,8 @@
  * - 绝不修改原始输入文件。
  */
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { patchHistoryHandoff } from '../transam_history.js';
 import { mountRubyWriting } from './transam_ruby.mjs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -1177,6 +1179,13 @@ ${end}`;
         verifyScriptSyntax(c, 'TRANS-AM-console-patched.js');
         consoleScript.content = c;
         mark('P6+P7+P8+P11+D4+D6:console', consoleChanged);
+    }
+
+    if (tc.presetVersion === '1.5.0.4' && historyScript.content.includes('function computeHistoryCutoff(')) {
+        const changes = patchHistoryHandoff(preset, value => createHash('sha256').update(value).digest('hex'));
+        mark('P19:history-owner', changes.historyChanged);
+        mark('P19:bracket-notes', changes.regex === 'updated');
+        verifyScriptSyntax(historyScript.content, 'TRANS-AM-history-handoff.js');
     }
 
     // 写入元数据标记

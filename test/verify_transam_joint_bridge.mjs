@@ -235,6 +235,7 @@ let syntheticConsole;
             makeLast: () => {}
         },
         event_types: {
+            GENERATION_AFTER_COMMANDS: 'generation_after_commands',
             CHAT_CHANGED: 'chat_changed',
             MESSAGE_RECEIVED: 'message_received',
             MESSAGE_EDITED: 'message_edited',
@@ -625,6 +626,121 @@ let syntheticConsole;
             await handlers.get('chat_completion_settings_ready')(data);
             return JSON.stringify(data.messages);
         };
+        // 三红统一决定近期原文范围，知情授权只影响角色认知和旧摘要。
+        {
+            const key = Symbol.for('transam.history.window');
+            const owner = () => {};
+            let stepped = true;
+            const cutoff = count => stepped ? Math.floor(Math.max(0, count - 5) / 5) * 5 : Math.max(0, count - 5);
+            owner.recentWindowStart = cutoff;
+            sandbox.document[key] = owner;
+            const player = mes => ({ name: '玩家', is_user: true, mes, extra: {} });
+            const empty = { present: ['沈星'], facts: [], grants: [] };
+            const secret = { ...empty, facts: [{ id: 'key', content: '密钥是青岩。', isSecret: true }] };
+            const reply = (prose, payload) => assistant('<ta_zh>' + prose + '</ta_zh>' +
+                '<ta_npc_inner>沈星：隐藏心声。</ta_npc_inner><ta_record>简记</ta_record>' +
+                '<ta_graph_delta>' + JSON.stringify(payload) + '</ta_graph_delta>');
+            const previous = '我把票递给沈星。';
+            const current = '接着刚才的动作。';
+            const action = '左手拉开了闸机。';
+            const history = rows => outgoing(...rows.map((row, floor) => ({
+                role: row.is_user ? 'user' : 'assistant', content: row.mes, __taFloor: floor
+            })));
+            for (const mode of ['manual', 'scene']) {
+                cfg.speakerMode = mode;
+                for (const operation of ['regenerate', 'swipe']) {
+                    const label = mode + '-' + operation;
+                    await fresh('recent-' + label);
+                    await send(0, assistant(delta('沈星走进车站。')));
+                    context.chat.push(player(previous));
+                    await send(2, assistant(delta('沈星离开车站。')));
+                    const latest = reply(action, operation === 'regenerate' ? empty : secret);
+                    if (operation === 'regenerate') {
+                        context.chat.pop();
+                        await handlers.get('message_deleted')(context.chat.length);
+                        await run('regenerate');
+                        await send(2, latest);
+                    } else {
+                        latest.swipes = [context.chat[2].mes, latest.mes];
+                        latest.swipe_id = 1;
+                        await send(2, latest, 'message_swiped');
+                    }
+                    context.chat.push(player(current));
+                    const rows = await run();
+                    assert.ok(graph.coveredFloors.has(2), label + ' 需要命中已处理楼层');
+                    assert.equal(rows[1].mes, previous, label);
+                    assert.ok(rows[2].mes.includes(action), label);
+                    const sent = await history(rows);
+                    for (const text of [previous, action, current]) assert.ok(sent.includes(text), label + ' 丢失 ' + text);
+                    assert.doesNotMatch(sent, /离开车站|隐藏心声|简记|ta_npc_inner|ta_graph_delta|密钥是青岩/);
+                    assert.ok(context.chat[2].mes.includes('<ta_graph_delta>'), '只能清理出站副本');
+                    const memory = prompts.get('epistemic_graph_rag') || '';
+                    assert.match(prompts.get('epistemic_graph_perspective') || '', /近期正文与角色认知/);
+                    assert.match(memory, /沈星/);
+                    assert.doesNotMatch(memory, /密钥是青岩|离开车站|隐藏心声/);
+                    if (operation === 'swipe') {
+                        assert.ok(facts().includes('密钥是青岩。'), '测试必须包含真实未授权事实');
+                        const compact = { role: 'assistant', __taFloor: 2, __taHistoryCompacted: true,
+                            content: '<ta_record>【历史摘要】密钥是青岩。</ta_record>' };
+                        const extra = { role: 'system', __taHistoryBackfilled: true, content: '密钥是青岩。' };
+                        assert.doesNotMatch(await outgoing(compact, extra), /密钥是青岩/, label + ' 摘要与回填仍需按权限过滤');
+                    }
+                }
+            }
+            // New inputs after deletion and channel changes must follow the retained branch.
+            for (const mode of ['manual', 'scene']) {
+                cfg.speakerMode = mode;
+                await fresh('handoff-delete-' + mode);
+                const old = reply('旧车票已作废。', empty);
+                old.extra = { api: 'openai', model: 'first' };
+                await send(0, old);
+                context.chat.push(player('检票员做了什么？'));
+                await send(2, reply('检票员剪了一个缺口。', empty));
+                context.chat.push(player('继续。'));
+                await send(4, reply('这是要删除的废稿。', empty));
+                context.chat.splice(3);
+                await handlers.get('message_deleted')(3);
+                context.chat.push(player('然后呢？'));
+                const after = await run();
+                const request = { type: 'normal', chat_completion_source: 'custom', model: 'second',
+                    messages: after.map((m, i) => ({ role: m.is_user ? 'user' : 'assistant', content: m.mes, __taFloor: i })) };
+                await handlers.get('chat_completion_settings_ready')(request);
+                const payload = JSON.stringify(request.messages);
+                assert.match(payload, /检票员剪了一个缺口/);
+                assert.match(payload, /检票员做了什么/);
+                assert.doesNotMatch(payload, /要删除的废稿|隐藏心声|ta_graph_delta/);
+            }
+            await fresh('handoff-before-corechat');
+            context.chat.push({ is_system: true, mes: '手动隐藏', extra: {} },
+                { is_system: true, mes: '可交还', extra: { epistemic_graph_hidden: true } },
+                { is_system: true, mes: '三红已归档', extra: { epistemic_graph_hidden: true, ta_big_summary_v1: { batch: 'b' } } });
+            const beforeCore = handlers.get('generation_after_commands');
+            await beforeCore('normal', {}, true);
+            assert.equal(context.chat[1].is_system, true);
+            await beforeCore('quiet', {}, false);
+            assert.equal(context.chat[1].is_system, true);
+            await beforeCore('normal', {}, false);
+            assert.deepEqual(context.chat.filter(m => !m.is_system).map(m => m.mes), ['可交还']);
+            assert.equal(context.chat[1].extra.epistemic_graph_hidden, undefined);
+            cfg.speakerMode = 'manual';
+            await fresh('recent-boundary');
+            for (let i = 0; i < 11; i++) await send(i, reply('站台编号' + i + '。', empty));
+            context.chat.push(player(current));
+            const cached = await history(await run());
+            assert.doesNotMatch(cached, /站台编号4。/);
+            assert.match(cached, /站台编号5。/);
+            stepped = false;
+            const exact = await history(await run());
+            assert.doesNotMatch(exact, /站台编号6。/);
+            assert.match(exact, /站台编号7。/);
+            mockBridge.modules.historyWindow = false;
+            assert.doesNotMatch(await history(await run()), /站台编号10。/, '关闭三红历史模块应恢复原隔离逻辑');
+            mockBridge.modules.historyWindow = true;
+            owner.recentWindowStart = () => null;
+            assert.doesNotMatch(await history(await run()), /站台编号10。/, '已退出的三红脚本无效');
+            delete sandbox.document[key];
+            assert.doesNotMatch(await history(await run()), /站台编号10。/, '旧版三红不自动放宽近期隔离');
+        }
         await fresh('scope-and-continue');
         const old = delta('沈星获得蓝徽章。');
         await send(0, assistant(old));
@@ -1292,7 +1408,10 @@ const inspectIncomplete = text => {
             assert.equal(inspect('<ta_zh>抵达。</ta_zh><think><ta_graph_delta></think>').incomplete, false);
         }
         // 再次运行补丁脚本确认严格幂等
-        const second = patchTransAmPreset(patched);
+        const upgrade = patchTransAmPreset(patched);
+        // Old exported files can predate the history handoff even with bridge version 1.
+        assert.ok(upgrade.report.applied.every(tag => version === '1.5.0.4' && tag.startsWith('P19:')));
+        const second = patchTransAmPreset(upgrade.preset);
         assert.deepEqual(second.report.applied, [], `${filename}: 对已打补丁的真实预设重复运行必须 0 改动`);
 
         // 提取补丁后的内核判定函数，验证 [TRANS-AM GRAPH RAG MEMORY REQUEST] 仅在系统首行生效，不误判大总结或普通正文引用

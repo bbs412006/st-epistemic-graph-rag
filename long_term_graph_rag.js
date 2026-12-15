@@ -4068,6 +4068,7 @@ export class LongTermEpistemicGraph {
             if (isolationMode === 'cache_friendly' && recentWindowSize > 0 && i >= windowStart) continue;
 
             const floor = floors[i];
+            if (optionsOrOriginal?.recentNarrativeFloors?.has(floor)) continue;
             const covered = this.isCoveredFloor(floor, m, originalChat);
             const hasRestricted = !m.is_user && restricted.has(floor);
 

@@ -830,10 +830,12 @@ function settingsTabHtml(state = {}) {
             </label>
           </div>
           <div class="egm-actions" style="margin-top:8px;">
+            <button class="menu_button" type="button" data-action="upgradeTransamHistory">升级三红预设文件</button>
             <button class="menu_button" type="button" data-action="inspectTransam">检查联动状态</button>
             <button class="menu_button egm-btn-primary" type="button" data-action="syncTransam">补齐缺口 / 同步三红</button>
             <button class="menu_button egm-btn-warn" type="button" data-action="releaseBlockingFloors" hidden>一键释放阻塞楼层</button>
           </div>
+          <p class="egm-hint-text">选择 1.5.0.4-haro JSON，在本机生成新版副本。导入并启用新版历史脚本后，近期正文完整提供给写作模型，由认知提示约束角色。旧楼摘要和长期记忆仍按知情权限筛选。</p>
           <details class="egm-ta-raw-details" data-state="transamRawWrap" hidden>
             <summary>开发者原始诊断 JSON</summary>
             <pre data-state="transamReport" hidden style="white-space:pre-wrap;max-height:260px;overflow:auto"></pre>
@@ -2088,6 +2090,31 @@ async function handleClick(event) {
             if (isApiDirty()) return;
             const count = actions.retrySilentFailures();
             setNotice(count ? `已安排重试 ${count} 楼` : '没有可重试的原始楼层', count ? 'info' : 'warn');
+            return;
+        }
+        if (action === 'upgradeTransamHistory') {
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.accept = '.json,application/json';
+            input.onchange = async () => {
+                const file = input.files?.[0];
+                if (!file) return;
+                try {
+                    const { upgradeHistoryFile } = await import('./transam_history.js');
+                    const result = await upgradeHistoryFile(await file.text());
+                    const kept = result.regex === 'preserved';
+                    if (!result.historyChanged && result.regex !== 'updated') {
+                        setNotice(kept ? '历史脚本已经更新。正则未匹配或浏览器无法验证，已保留原设置。' : '历史脚本和正则均为新版，无需更新。', kept ? 'warn' : 'ok', 7000);
+                        return;
+                    }
+                    triggerJsonDownload(result.filename, result.json);
+                    setNotice(kept ? '已导出联动预设，请重新导入。正则未匹配或浏览器无法验证，已保留原设置。'
+                        : '已导出新版预设。请在酒馆中导入并启用预设脚本和内置正则。', kept ? 'warn' : 'ok', 9000);
+                } catch (err) {
+                    setNotice(err instanceof SyntaxError ? '无法解析 JSON，请选择三红 Haro 预设文件。' : String(err.message || err), 'warn', 7000);
+                }
+            };
+            input.click();
             return;
         }
         if (action === 'inspectTransam' || action === 'syncTransam') {
@@ -3927,7 +3954,7 @@ export function refreshMemoryPanel() {
         btn.disabled = !state.hasChat || Boolean(state.running);
     });
     const taStatus = panel.querySelector('[data-state="transamStatus"]');
-    if (taStatus) taStatus.textContent = ta ? ('核心：' + (ta.detected ? (ta.patched ? '已联调' : '已检测') : '未检测') + ' · 总结书：' + (ta.book || '未绑定') + ' · 窗口：' + (ta.coordinated ? '三红协调' : '哈罗') + (ta.report && !ta.report.noBook ? ' · 已转换 ' + ta.report.converted + '/' + ta.report.units + ' · 待同步 ' + ta.report.pending + ' · 过期 ' + ta.report.stale : '')) : '未打开聊天';
+    if (taStatus) taStatus.textContent = ta ? ('核心：' + (ta.detected ? (ta.patched ? '已联调' : '已检测') : '未检测') + ' · 总结书：' + (ta.book || '未绑定') + ' · 窗口：' + (ta.coordinated ? '三红协调' : '哈罗') + (ta.recentNarrative ? ' · 近期正文保留，按角色提示知情范围' : ' · 按原隔离设置处理') + (ta.report && !ta.report.noBook ? ' · 已转换 ' + ta.report.converted + '/' + ta.report.units + ' · 待同步 ' + ta.report.pending + ' · 过期 ' + ta.report.stale : '')) : '未打开聊天';
     panel.querySelectorAll('[data-state="transamReport"]').forEach(el => {
         el.hidden = !ta?.report;
         el.textContent = ta?.report ? JSON.stringify(ta.report, null, 2) : '';

@@ -125,6 +125,9 @@ export function detectTransAmPresence(ctx = null, env = globalThis) {
         haroRuleEnabled: Boolean(modules.haroMemory),
         timelineEnabled: Boolean(modules.timeline),
         historyWindowEnabled: Boolean(modules.historyWindow),
+        // Use the current script's own window calculation, never a saved chat flag.
+        recentWindowStart: live?.capabilities?.floorAnnotation && modules.historyWindow
+            ? env?.document?.[Symbol.for('transam.history.window')]?.recentWindowStart : undefined,
         bigSummaryEnabled: Boolean(modules.bigSummary),
         epistemicGateEnabled: Boolean(modules.epistemicGate),
         pendingLedgerEnabled: Boolean(modules.pendingLedger),
