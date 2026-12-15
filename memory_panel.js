@@ -835,7 +835,7 @@ function settingsTabHtml(state = {}) {
             <button class="menu_button egm-btn-primary" type="button" data-action="syncTransam">补齐缺口 / 同步三红</button>
             <button class="menu_button egm-btn-warn" type="button" data-action="releaseBlockingFloors" hidden>一键释放阻塞楼层</button>
           </div>
-          <p class="egm-hint-text">选择 1.5.0.4-haro JSON，在本机生成新版副本。导入并启用新版历史脚本后，近期正文完整提供给写作模型，由认知提示约束角色。旧楼摘要和长期记忆仍按知情权限筛选。</p>
+          <p class="egm-hint-text">选择 1.5.0.4-haro 或 1.5.0.9-haro JSON，在本机生成新版副本。导入并启用新版历史脚本后，近期正文完整提供给写作模型，由认知提示约束角色。旧楼摘要和长期记忆仍按知情权限筛选。</p>
           <details class="egm-ta-raw-details" data-state="transamRawWrap" hidden>
             <summary>开发者原始诊断 JSON</summary>
             <pre data-state="transamReport" hidden style="white-space:pre-wrap;max-height:260px;overflow:auto"></pre>

@@ -8,7 +8,7 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
     ];
     const events = ctx.eventTypes;
     const removers = [];
-    let ui, currentApi, currentScope, preferences, saved, pending, timer, turn;
+    let ui, currentApi, currentScope, preferences, saved, pending, timer, turn, streamEnd;
     let audit = '';
     let count = 0, seen = null, note = '', sent = '', generation = 0;
     const getContext = () => host.SillyTavern.getContext();
@@ -36,6 +36,7 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
     }
     function clear(message = '') {
         cancel();
+        streamEnd = null;
         saved = null;
         count = 0;
         audit = '';
@@ -58,8 +59,11 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         if (!currentScope || !state?.chatId || state.chatId !== getContext()?.getCurrentChatId?.()) {
             return {error: '请打开角色聊天'};
         }
+        if (!host.__haroMemory__?.enabled && !host.__haroMemory__?.stageWriting) {
+            return {error: '未连接哈啰，已暂停协同写作。三红可单独使用。'};
+        }
         if (api()?.protocol !== 2 || typeof host.__haroMemory__?.stageWriting !== 'function') {
-            return {error: '建议更新到 RUBY haro.4 和哈啰 v1.4.0'};
+            return {error: '当前联动接口不兼容，请检查 RUBY 和哈啰版本。'};
         }
         return state;
     }
@@ -167,10 +171,14 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
     function onStart(type, options, dryRun) {
         if (dryRun) return;
         bindChat();
+        const previous = turn;
+        streamEnd = null;
         turn = null;
         if (!['normal', 'continue', 'regenerate', 'swipe'].includes(type || 'normal') || options?.quiet_prompt) return;
         if (timer) cancel();
-        turn = {scope: currentScope, meta: getContext().chatMetadata, type: type || 'normal', outputs: []};
+        const meta = getContext().chatMetadata;
+        turn = {scope: currentScope, meta, type: type || 'normal', outputs: [],
+            previousType: previous?.meta === meta ? previous?.origin || previous?.type : null};
     }
     function inject(data) {
         if (!turn || turn.scope !== scope() || turn.meta !== getContext().chatMetadata ||
@@ -181,6 +189,14 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         if (!messages.some(m => typeof m?.content === 'string' && /<ta_rule_(?:output_contract|core|character_continuity|haro_memory)\b/i.test(m.content)) ||
             messages.some(m => typeof m?.content === 'string' && m.content.includes('[TA_RUBY_WRITING]'))) return;
         const current = turn;
+        const chat = getContext().chat;
+        current.inputLength = chat.length;
+        current.inputTail = chat.at(-1);
+        // ST re-enters Generate('normal') after the draw, even on a regeneration.
+        if (current.previousType && messages.some(m => m?.role === 'assistant' &&
+            m.tool_calls?.some?.(call => call?.function?.name === 'transam_decide'))) {
+            current.origin = current.previousType;
+        }
         const state = status();
         checkSaved(state);
         if (state.error) { refresh(); return; }
@@ -222,11 +238,13 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         if (!ok) { sent = '本次未接入哈啰，已跳过协同。'; refresh(); }
     }
     function received(id, type) {
-        if (!turn || turn.scope !== scope() || turn.meta !== getContext().chatMetadata ||
-            turn.type !== 'normal' || (type && type !== 'normal') || !preferences.enabled || !preferences.every) return;
         const c = getContext();
         const m = c.chat[id];
-        if (!m || m.is_user || m.is_system || m.extra?.ruby_agent || !m.mes?.trim() || id !== c.chat.length - 1) return;
+        if (!m || m.is_user || m.is_system || m.extra?.ruby_agent || !m.mes?.trim() || m.mes.trim() === '...' || id !== c.chat.length - 1) return;
+        const current = turn || (streamEnd?.message === m && streamEnd.turn);
+        if (!current || current.scope !== scope() || current.meta !== c.chatMetadata ||
+            (current.origin || current.type) !== 'normal' || (type && type !== 'normal') || !preferences.enabled || !preferences.every) return;
+        streamEnd = null;
         // Deletion can reuse both the index and swipe ID. Repeated delivery
         // of the same reply keeps the same message object in SillyTavern.
         if (seen === m) return;
@@ -354,8 +372,16 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
                 turn.outputs = currentApi.activeOutputs(entries);
             }
         });
-        listen(events.GENERATION_STOPPED, () => { turn = null; cancel(); refresh(); });
-        listen(events.GENERATION_ENDED, () => { turn = null; });
+        listen(events.GENERATION_STOPPED, () => { turn = streamEnd = null; cancel(); refresh(); });
+        listen(events.GENERATION_ENDED, () => {
+            // Streaming in ST can emit ENDED before MESSAGE_RECEIVED. Accept only
+            // the exact new tail of this request, and close injection immediately.
+            const c = getContext();
+            const message = c.chat.at(-1);
+            streamEnd = turn && c.chatCompletionSettings?.stream_openai && c.chat.length === turn.inputLength + 1
+                && c.chat.at(-2) === turn.inputTail && message !== seen ? {turn, message} : null;
+            turn = null;
+        });
         listen(events.CHAT_COMPLETION_SETTINGS_READY, inject);
         listen(events.MESSAGE_RECEIVED, received);
         listen(events.CHAT_CHANGED, () => { currentScope = null; bindChat(); refresh(); });
@@ -364,9 +390,15 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
             clear(saved || pending ? '聊天发生变化，请重新分析。' : '');
             refresh();
         };
-        for (const event of [events.MESSAGE_EDITED, events.MESSAGE_SWIPED, events.MESSAGE_DELETED]) {
-            listen(event, invalidate);
-        }
+        for (const event of [events.MESSAGE_EDITED, events.MESSAGE_SWIPED]) listen(event, invalidate);
+        listen(events.MESSAGE_DELETED, length => {
+            const c = getContext();
+            // ST removes its empty tool placeholder before invoking the tool.
+            // The request's original user message is still the entire chat tail.
+            if (turn && turn.meta === c.chatMetadata && turn.inputTail?.is_user &&
+                length === turn.inputLength && c.chat.length === length && c.chat.at(-1) === turn.inputTail) return;
+            invalidate();
+        });
         const removed = ({detail}) => {
             const c = getContext();
             if (!detail?.chatId || detail.chatId !== c?.getCurrentChatId?.()) return;

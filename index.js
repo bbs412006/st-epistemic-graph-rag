@@ -25,6 +25,8 @@ import {
     decodeBatch,
     updateCoverage,
     extractionRules,
+    calendarExtractionRules,
+    readTransAmCalendar,
     extractQueryFloorText,
     describeAssistantStoryBody,
     filterConvertedArchive,
@@ -501,14 +503,17 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp) {
         const source = { chatId, floor: messageIndex, swipe: msg.swipe_id ?? 0, stamp: expectedStamp, userStamp: prevUserStamp };
         const assistantTruncated = assistantProse.length > 4200;
         const userTruncated = userText.length > 1400;
-        const anchor = graph.ensureBaselineTimeAnchor(ctx.chat || []);
+        const presetCalendar = usesTransAmCalendar();
+        const anchor = graph.ensureBaselineTimeAnchor(ctx.chat || [], presetCalendar);
         const msgs = buildSilentTurnExtractionMessages({
             floor: messageIndex,
             userText,
             assistantText: assistantProse,
             knownNpcs: [...graph.npcs.keys()],
             excludedNpcs: [...graph.excludedNpcs.values()].map(n => n.name),
-            storyTimeHint: anchor?.currentLabel || anchor?.baseLabel || '',
+            storyTimeHint: presetCalendar ? readTransAmCalendar(rawAssistant)
+                : anchor?.currentLabel || anchor?.baseLabel || '',
+            presetCalendar,
             cardTitle: activeCardTitleForFilter(ctx),
             storyScopeDesc: filter && (filter.includeTags || filter.includeRegex || filter.excludeTags || filter.excludeRegex)
                 ? describeAssistantStoryBody(filter)
@@ -1434,6 +1439,19 @@ function activeCardTitleForFilter(ctx = getContext()) {
     return looksLikeCardTitleLabel(candidate) ? candidate : '';
 }
 
+// 三红从 1.5.0.7 起掌管日期推定。只看活跃预设快照，旧聊天标记不代表预设仍在使用。
+function usesTransAmCalendar(info = detectTransAmPresence(getContext(), globalThis)) {
+    if (!info.live) return false;
+    const version = info.presetVersion || info.kernel?.version?.split('-ta-core.')[1] || '';
+    const parts = /^v?(\d+)\.(\d+)\.(\d+)\.(\d+)\b/i.exec(version);
+    if (!parts) return false;
+    for (const [i, minimum] of [1, 5, 0, 7].entries()) {
+        const part = Number(parts[i + 1]);
+        if (part !== minimum) return part > minimum;
+    }
+    return true;
+}
+
 async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph, options = {}) {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
     const idMap = options.idMap instanceof Map ? options.idMap : new Map();
@@ -1453,10 +1471,15 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
     const rawChat = Array.isArray(options.rawChat) ? options.rawChat : null;
     const row = rawChat?.[messageId];
     if (row?.is_user || (options.canCommit && !options.canCommit())) return false;
+    const taPresence = detectTransAmPresence(getContext(), globalThis);
+    const presetCalendar = usesTransAmCalendar(taPresence);
+    const supplied = payload.storyTime || payload.timestamp || payload.time;
+    const sourceText = typeof options.sourceText === 'string' ? options.sourceText : '';
+    const sceneTime = presetCalendar ? readTransAmCalendar(sourceText, taPresence.timelineEnabled ? '' : supplied) : '';
     // 续写仅补全尾标签时更新楼层指纹，不重复写入同一分支的事实和转述。
     const deltaStamp = floorStamp({
         name: String(row?.swipe_id ?? 0),
-        mes: JSON.stringify([payload, options.operations || []])
+        mes: JSON.stringify([payload, options.operations || [], ...(sceneTime ? [sceneTime] : [])])
     });
     if (existing?.deltaStamp === deltaStamp) {
         if (options.report) options.report.hadDelta = true;
@@ -1466,14 +1489,11 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
         }
         return 'duplicate';
     }
-    const anchor = targetGraph.ensureBaselineTimeAnchor(rawChat || []);
-    const sourceText = typeof options.sourceText === 'string' ? options.sourceText : '';
-    let eventStoryTime = targetGraph.normalizeStoryTime(
-        payload.storyTime || payload.timestamp || payload.time || extractTransAmTimeFromText(sourceText)
-    );
-    if (!eventStoryTime) {
-        eventStoryTime = anchor?.currentLabel || anchor?.baseLabel || '';
-    }
+    const anchor = targetGraph.ensureBaselineTimeAnchor(rawChat || [], presetCalendar);
+    const eventStoryTime = presetCalendar
+        ? sceneTime
+        : targetGraph.normalizeStoryTime(supplied || extractTransAmTimeFromText(sourceText))
+            || anchor?.currentLabel || anchor?.baseLabel || '';
     const rawFacts = Array.isArray(payload.facts) ? payload.facts : [];
     let seq = 0;
     const normalizedFacts = rawFacts.map(f => {
@@ -1492,11 +1512,11 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
             }
         }
         if (rawId) idMap.set(rawId, finalId);
-        const factStoryTime = targetGraph.normalizeStoryTime(f.storyTime || f.timestamp || f.time) || eventStoryTime;
+        const factStoryTime = targetGraph.normalizeStoryTime(f.storyTime || f.timestamp || f.time, presetCalendar) || eventStoryTime;
         return {
             ...f,
             id: finalId,
-            ...(factStoryTime ? { timestamp: factStoryTime } : {}),
+            ...(factStoryTime || presetCalendar ? { timestamp: factStoryTime } : {}),
             supersedesFactId: f.supersedesFactId
                 ? (idMap.get(f.supersedesFactId) ?? f.supersedesFactId)
                 : f.supersedesFactId
@@ -1551,6 +1571,7 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
             id: eventId,
             messageId,
             timestamp: eventStoryTime || `第${messageId}楼`,
+            ...(presetCalendar && { presetCalendar: true }),
             location: payload.location || '',
             participants: cleanedParticipants,
             ...(Array.isArray(payload.trackedNpcs) && {trackedNpcs:payload.trackedNpcs.filter(n=>typeof n==='string' && !isFilteredCardTitle(n))}),
@@ -2277,6 +2298,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     const recallOpts = s.recallV2 && typeof s.recallV2 === 'object' ? s.recallV2 : null;
     const taPresence = detectTransAmPresence(context, globalThis);
+    const presetCalendar = usesTransAmCalendar(taPresence);
     // 仅当补丁版三红预设处于活跃状态且替代认知规则模块启用时才精简页脚；旧聊天残留标记不得触发精简
     const compactRules = Boolean(
         taPresence.patched &&
@@ -2301,6 +2323,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             outInjectedByNpc: injectedFactsByNpc,
             outRecallDetails: sceneRecallDetails,
             outSceneMerged: sceneMergedItems,
+            presetCalendar,
             compactRules
         });
     } else {
@@ -2442,9 +2465,12 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     if (type !== 'continue' && !skipInlineBuildRules) {
         const useSceneTurnTag = isSceneMode || !graph.npcs.has(resolvedNpc) || looksLikeCardTitleLabel(activeNpc);
         const turnTag = useSceneTurnTag ? 'scene' : Array.from(activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
-        const anchor = graph.ensureBaselineTimeAnchor(rawChat);
+        const anchor = graph.ensureBaselineTimeAnchor(rawChat, presetCalendar);
         const knownNames = replacing ? '' : [...graph.npcs.keys()].slice(0, 20).join(', ');
         const excludedNames = [...graph.excludedNpcs.values()].map(n => n.name).slice(0, 50);
+        const calendarRule = taPresence.timelineEnabled
+            ? 'storyTime 只照录本轮正文最后一个有效 <ta_time>，缺失则省略。保留原历法，不补写时间标签。回忆和计划不改变现场时间。'
+            : 'storyTime 只照录正文明确的现场时间，保留原历法。时间不明则省略，不补写时间标签。回忆和计划不改变现场时间。';
         const ROLE_USER = 1;
 
         if (taPresence.patched && taPresence.haroRuleEnabled) {
@@ -2454,7 +2480,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
                 `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；输出位置：Slot 8（正文、所有已启用三红侧栏/尾部块及 UpdateVariable/tableEdit 之后、<ta_resolve> 之前）。`,
                 `- 摘要分工：氛围与对话脉络交由 <ta_record>，<ta_graph_delta> 仅记录持久原子事实与知情权限边界，勿重复流水账。`,
                 `- 认知红线：玩家发言中未说出口的心理活动、动机、计划、回忆或感受对所有 NPC 0% 可见，严禁写入 facts 或授给任何在场人物。`,
-                taPresence.timelineEnabled
+                presetCalendar ? '- ' + calendarRule : taPresence.timelineEnabled
                     ? `- storyTime：照抄本轮 <ta_time>（若省略将自动读取 <ta_time>）。`
                     : `- storyTime 基准：起始 ${anchor.baseLabel} / 最新 ${anchor.currentLabel}（第${anchor.currentFloor}楼）。`
             ];
@@ -2471,7 +2497,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             injectedBuildText = compactLines.join('\n');
             setExtensionPrompt(BUILD_PROMPT_TAG, injectedBuildText, extension_prompt_types.IN_CHAT, 1, false, ROLE_USER);
         } else {
-            const timelineConstraint = `[当前剧情时间基准] 起始锚点：${anchor.baseLabel} | 最新已知时间：${anchor.currentLabel}（第${anchor.currentFloor}楼）。请延续该时间线在 storyTime 中写出本回合事件发生的具体时间。`;
+            const timelineConstraint = presetCalendar ? calendarRule : `[当前剧情时间基准] 起始锚点：${anchor.baseLabel} | 最新已知时间：${anchor.currentLabel}（第${anchor.currentFloor}楼）。请延续该时间线在 storyTime 中写出本回合事件发生的具体时间。`;
             const extraConstraints = [
                 `- Prefix every fact ID with this assistant turn's stable identifier: turn_${targetFloor}_${turnTag}; add a per-turn sequence number. Use actual in-story character names as npcId/present (never a card pack/title label). Reuse the same stable NPC name already present in this graph; do not create alternate names for the same person.`
             ];
@@ -2491,7 +2517,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
                     `- TRANS-AM SLOT 8: Place the single closed <ta_graph_delta>...</ta_graph_delta> block at Slot 8 AFTER </ta_record>/</ta_choices>/<UpdateVariable>/<!-- <tableEdit> --> and BEFORE <ta_resolve>. Inner monologue (<ta_npc_inner>/<ta_inner>) may ONLY be granted to its own thinker.`
                 );
             }
-            injectedBuildText = `${buildGraphRulesText(s)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}`;
+            injectedBuildText = `${buildGraphRulesText(s, presetCalendar)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}`;
             if (taPresence.live) {
                 setExtensionPrompt(BUILD_PROMPT_TAG, injectedBuildText, extension_prompt_types.IN_CHAT, 1, false, ROLE_USER);
             } else {
@@ -2513,6 +2539,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         !graph.getNpcChapters(resolvedNpc).length &&
         !graph.getProactiveCommitmentsForNpc(resolvedNpc, {
             currentMsgId: retrievalMsgId,
+            currentStoryTime: presetCalendar ? graph.calendarAt(retrievalMsgId) : undefined,
             queryText,
             presentNpcs: usedPresentNpcs,
             currentLocation: currentSceneLocation
@@ -2528,6 +2555,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             maxPromptChars,
             recallOptions: recallOpts,
             outEmittedFacts: emittedFacts,
+            presetCalendar,
             compactRules,
             queryContext: {
                 presentNpcs: usedPresentNpcs,
@@ -2717,16 +2745,25 @@ function arrangeNarrative(data, chatId) {
         messages.some(m => m.role === 'tool' || m.tool_calls?.length || m.tool_call_id)) return;
     const rows = recentNarrativeRows(chatId);
     const player = rows.at(-1);
-    const last = messages.at(-1);
+    // Migrated presets may put a standalone gate after the player's floor.
+    // Never treat that instruction as player text, or move a real chat floor.
+    const tail = messages.at(-1);
+    const trailingGate = tail?.role === 'user' && tail.__taFloor == null && !tail.__taHistoryBackfilled &&
+        typeof tail.content === 'string' &&
+        /^\s*<ta_rule_epistemic_gate>[^<>]*<\/ta_rule_epistemic_gate>\s*$/.test(tail.content);
+    const last = messages.at(trailingGate ? -2 : -1);
     if (player?.role !== 'user' || last?.role !== 'user' || last.__taFloor !== player.floor ||
         typeof last.content !== 'string' || last.content.trim() !== player.content.trim()) return;
     const copies = new Map(rows.map(row => [row.floor, row]));
-    const first = messages.find(m => {
+    const aligned = messages.filter(m => {
         const row = copies.get(m.__taFloor);
-        return row?.role === 'assistant' && m.role === row.role && !m.__taHistoryCompacted && !m.__taHistoryBackfilled &&
+        return row && m !== last && m.role === row.role && !m.__taHistoryCompacted && !m.__taHistoryBackfilled &&
             [m.content, m.__taRawContentBeforeTransform].some(s => typeof s === 'string' && s.trim() === row.content.trim());
     });
-    if (!first) return;
+    if (!aligned.some(m => m.role === 'assistant')) return;
+    // The recent window can begin with a player action. Keep it next to the
+    // reply, even when the following messages have been grouped by ST.
+    const first = aligned[0];
     const { perspectiveText, storyMemory } = lastInterceptorSnapshot;
     if (!perspectiveText?.includes(finalTurnCue)) return;
     const system = messages.filter(m => m.role === 'system' && !m.__taHistoryBackfilled && typeof m.content === 'string');
@@ -2739,8 +2776,18 @@ function arrangeNarrative(data, chatId) {
     if (rule.length === 1 && messages.indexOf(rule[0]) > messages.indexOf(first)) owned.unshift(rule[0]);
     const ordered = messages.filter(m => !owned.includes(m));
     ordered.splice(ordered.indexOf(first), 0, ...owned);
-    if (ordered.some(m => m.role === 'user' && !Number.isInteger(m.__taFloor) &&
-        typeof m.content === 'string' && /^\s*<ta_rule_execution_lock>/.test(m.content))) {
+    // 1.5.0.9 gives the optional gate and execution lock the same depth and
+    // role. ST concatenates them. Keep their text and priority intact.
+    const lock = /^\s*(?:<ta_rule_epistemic_gate>[\s\S]*?<\/ta_rule_epistemic_gate>\s*)?<ta_rule_execution_lock>/;
+    const hasLock = ordered.some(m => m.role === 'user' && !Number.isInteger(m.__taFloor) &&
+        typeof m.content === 'string' && lock.test(m.content));
+    if (trailingGate) {
+        if (!hasLock) return;
+        // Restore depth 1 alongside the lock. Keep the gate's original role
+        // and contents, and leave the player as the final user for RUBY.
+        ordered.splice(-2, 2, tail, last);
+    }
+    if (hasLock) {
         // Only the plugin's own fixed sentence moves. The player's message
         // stays the last user message, unchanged even when it contains tags.
         views[0].content = views[0].content.replace(perspectiveText, () => perspectiveText.replace('\n' + finalTurnCue, ''));
@@ -3087,10 +3134,13 @@ async function startBackfill(mode = 'gap') {
     let stagnantHeadCount = 0;
     const skippedKeys = new Set();
     let skippedRefusedCount = 0;
-    const timeAnchor = graph.ensureBaselineTimeAnchor(getContext()?.chat || []);
+    const presetCalendar = usesTransAmCalendar();
+    const timeAnchor = graph.ensureBaselineTimeAnchor(getContext()?.chat || [], presetCalendar);
     const decodeWithKnown = (rawOut, targetBatch) => {
         const liveAnchor = graph.timeAnchor || timeAnchor;
         return decodeBatch(rawOut, targetBatch, {
+            presetCalendar,
+            chat: getContext()?.chat,
             fallbackStoryTime: liveAnchor?.currentLabel || liveAnchor?.baseLabel || '',
             hasKnownFact: (npc, id) => {
                 const resolvedNpc = graph.resolveNpcId(npc);
@@ -3103,7 +3153,7 @@ async function startBackfill(mode = 'gap') {
         const apiCfg = getSettings().summaryApi || { mode: 'tavern' };
         const transAmActive = detectTransAmKernel() && (apiCfg.mode === 'tavern' || apiCfg.mode === 'profile');
         const useInternalEscape = escaped && !transAmActive;
-        const baseSys = buildBackfillSystemPrompt(extractionRules, {
+        const baseSys = buildBackfillSystemPrompt(presetCalendar ? calendarExtractionRules : extractionRules, {
             mode: apiCfg.mode,
             kernelDetected: transAmActive,
             customSystemPrefix: apiCfg.customSystemPrefix
@@ -3115,7 +3165,7 @@ async function startBackfill(mode = 'gap') {
             ? buildEscapedBackfillPrompt(targetBatch)
             : targetBatch.map((s, i) => 'SOURCE ' + i + '\n' + s.text).join('\n\n');
         const liveAnchor = graph.timeAnchor || timeAnchor;
-        const anchorHeader = `TIMELINE ANCHOR: baseline="${liveAnchor.baseLabel}", latest="${liveAnchor.currentLabel}"`;
+        const anchorHeader = presetCalendar ? 'Use the time of each source only.' : `TIMELINE ANCHOR: baseline="${liveAnchor.baseLabel}", latest="${liveAnchor.currentLabel}"`;
         const roster = [...graph.npcs.keys()].slice(0,50);
         const excluded = [...graph.excludedNpcs.values()].map(n=>n.name).slice(0,50);
         const prompt = `${anchorHeader}\nKnown memory owners (reuse names, do not invent knowledge): ${JSON.stringify(roster)}\nAuthor-excluded memory owners (do not register or grant): ${JSON.stringify(excluded)}\n\n${rawPrompt}`;
@@ -3677,7 +3727,7 @@ async function syncCurrentChatGraphImpl(chatId) {
         graph.deserialize(resolvedBranch.data || metaRes?.graph);
         graph.truncateFromFloor(liveContext.chat?.length || 0);
         if (Array.isArray(liveContext.chat) && liveContext.chat.length > 0) {
-            graph.ensureBaselineTimeAnchor(liveContext.chat);
+            graph.ensureBaselineTimeAnchor(liveContext.chat, usesTransAmCalendar());
         }
         const newUid = generateGraphUid();
         liveContext.chatMetadata.epistemic_graph_uid = newUid;
@@ -3700,7 +3750,7 @@ async function syncCurrentChatGraphImpl(chatId) {
             liveContext.chatMetadata.epistemic_graph_uid = metaRes.uid;
         }
         if (Array.isArray(liveContext.chat) && liveContext.chat.length > 0) {
-            graph.ensureBaselineTimeAnchor(liveContext.chat);
+            graph.ensureBaselineTimeAnchor(liveContext.chat, usesTransAmCalendar());
         }
         log('载入图谱', chatId, 'source=', resolved.source, 'rev=', activeGraphRevision, 'Facts=', graph.facts.size);
 
@@ -3726,7 +3776,7 @@ async function syncCurrentChatGraphImpl(chatId) {
         backendSyncBytes = 0;
         backendSyncError = '';
         if (Array.isArray(liveContext.chat) && liveContext.chat.length > 0) {
-            graph.ensureBaselineTimeAnchor(liveContext.chat);
+            graph.ensureBaselineTimeAnchor(liveContext.chat, usesTransAmCalendar());
         }
         if (getSettings().autoSeed) {
             await seedMvpWarehouseScenario(graph);
@@ -3788,7 +3838,10 @@ async function ensureChatGraphSynced(expectedChatId = currentChatId()) {
 }
 
 /* ---------------------------- 建图规则 ---------------------------- */
-const GRAPH_RULES_TEXT = `[EPISTEMIC GRAPH DELTA]
+function graphRulesText(presetCalendar) {
+    const timeRule = presetCalendar ? '' : ` Always fill concrete "storyTime" with an explicit day count or date (e.g. "第1天·雨夜" -> "第2天·清晨" or "2026年5月3日·夜", never just "晚上" or "第X楼"); if the opening turn did not specify a date or time of day, establish a clear baseline anchor on turn 1 (e.g. 第1天·开场 or 第1天·雨夜) and advance it chronologically without going backwards (unless an explicit flashback).`;
+    const timeExample = presetCalendar ? '' : '<concrete story time (e.g. 第1天·夜晚 / 2026年5月3日 21:30)>';
+    return `[EPISTEMIC GRAPH DELTA]
 After the narrative prose, append exactly one machine-readable block. Emit it verbatim; it is stripped from display and consumed by the memory plugin.
 Write fact content, entities, and keywords in the story's primary language.
 
@@ -3796,7 +3849,7 @@ Write fact content, entities, and keywords in the story's primary language.
 {"present":["<characters physically present in this scene>"],
  "trackedNpcs":["<significant named or recurring identifiable characters newly appearing or mentioned this turn; not incidental extras>"],
  "userPresent":["<characters who directly heard the user's preceding message, optional>"],
- "storyTime":"<concrete story time (e.g. 第1天·夜晚 / 2026年5月3日 21:30)>",
+ "storyTime":"${timeExample}",
  "location":"<place>",
  "facts":[{"id":"fact_<n>","storyTime":"<optional per-fact story time if flashback/time-skip>","content":"<one concrete sentence of what objectively happened>",
            "entities":["<character|object|place>"],"keywords":["<retrieval keywords>"],
@@ -3807,7 +3860,7 @@ Write fact content, entities, and keywords in the story's primary language.
 </ta_graph_delta>
 
 Rules:
-1. facts = only events that actually happened this turn. Never invent them. Always fill concrete "storyTime" with an explicit day count or date (e.g. "第1天·雨夜" -> "第2天·清晨" or "2026年5月3日·夜", never just "晚上" or "第X楼"); if the opening turn did not specify a date or time of day, establish a clear baseline anchor on turn 1 (e.g. 第1天·开场 or 第1天·雨夜) and advance it chronologically without going backwards (unless an explicit flashback).
+1. facts = only events that actually happened this turn. Never invent them.${timeRule}
 2. grants = only characters who could actually know that fact. An absent character gets no grant. Unvoiced user thoughts, motives, plans, memories, or internal monologue in player messages are 0% visible to all NPCs and must NEVER be recorded as known facts or granted to any character unless explicitly spoken aloud or revealed through an established card ability. Keep physical presence separate from memory registration: trackedNpcs includes plot-relevant named/recurring characters even if they gain no facts this turn, including important off-screen mentions. Incidental unnamed passersby, generic guards, waiters and crowds may be in present or facts but should not become memory owners or receive grants unless individually significant and consistently identifiable. Never invent a name; use an established unique title for a genuinely important unnamed character.
 3. Keep present and userPresent accurate even with no new facts. Presence alone grants nothing. Separate an observable cue from its cause. For hearsay, record sourceNpc and set distortedContent to exactly what the listener heard. Mentioning a promise does not fulfill it.
 4. A fact that replaces an earlier state (item moved, person killed, promise broken) must set supersedesFactId (you may reference existing facts by shortId like "f1").
@@ -3818,9 +3871,10 @@ Rules:
 8. If nothing graph-worthy happened, still emit the block with empty arrays.
 9. Optional fact metadata: narrative={"key":"stable plot thread identifier","status":"open|resolved","importance":1} only for an actually established unresolved clue/promise or its actual resolution; state={"entity":"name","field":"condition|owner|relationship|location|other","value":"explicit current value"} ONLY for durable state changes (e.g. key item relocation, injury/captivity/departure/faction shift; do NOT emit state.field="location" for casual character walks or temporary room transitions). Use supersedesFactId for replaced states; never add hypothetical future outcomes.
 10. Optional v1.0 dynamic fields (only when explicitly established this turn): profilePatches:[{"npc":"<name>","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}] (never invent abilities); relations:[{"from":"<npcA>","to":"<target>","stance":"","trust":"","note":""}]; commitments:[{"action":"add|fulfill|cancel","id":"","content":"","knowers":["<explicitly named knowers ONLY; omit commitment if unclear>"],"withNpcs":[],"triggerLocation":"","triggerTime":""}].`;
+}
 
-function buildGraphRulesText(settings = getSettings()) {
-    return `${GRAPH_RULES_TEXT}\n\n${describeAssistantStoryBody(currentStoryFilter(settings))}`;
+function buildGraphRulesText(settings = getSettings(), presetCalendar = usesTransAmCalendar()) {
+    return `${graphRulesText(presetCalendar)}\n\n${describeAssistantStoryBody(currentStoryFilter(settings))}`;
 }
 
 function setDomMessageGhost(floor, hidden) {
@@ -4624,6 +4678,7 @@ const wandActions = {
             const outMerged = [];
             const outInjected = new Map();
             const prompt = await graph.buildSceneEpistemicPrompt(requested, rawChat.length, queryText, {
+                presetCalendar: usesTransAmCalendar(),
                 topK,
                 maxPromptChars,
                 recallOptions: recallOpts,
@@ -4681,6 +4736,7 @@ const wandActions = {
             maxPromptChars,
             recallOptions: recallOpts,
             outEmittedFacts: emitted,
+            presetCalendar: usesTransAmCalendar(),
             queryContext: { presentNpcs, queryText, currentLocation, currentMsgId: rawChat.length }
         });
         const emittedSet = new Set(emitted.map(f => f.factId));
@@ -5568,6 +5624,7 @@ function bindPanel() {
             const previewMerged = [];
             const t0 = nowMs();
             const scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, chat.length, query, {
+                presetCalendar: usesTransAmCalendar(),
                 topK: Number(s.topK) || 8,
                 maxPromptChars: Number(s.maxPromptChars) || 3200,
                 recallOptions: recallOpts,
@@ -5686,7 +5743,7 @@ function bindPanel() {
             return;
         }
         const emittedFacts = [];
-        const prompt = graph.buildEpistemicPrompt({ npcId: resolvedNpc, activeFacts: res.activeFacts, historicalFacts: res.historicalFacts, maxPromptChars: Number(s.maxPromptChars) || 3200, recallOptions: recallOpts, outEmittedFacts: emittedFacts });
+        const prompt = graph.buildEpistemicPrompt({ presetCalendar: usesTransAmCalendar(), npcId: resolvedNpc, activeFacts: res.activeFacts, historicalFacts: res.historicalFacts, maxPromptChars: Number(s.maxPromptChars) || 3200, recallOptions: recallOpts, outEmittedFacts: emittedFacts });
         if (memoryLogStore && ctx?.chatId) {
             const emittedSet = new Set(emittedFacts.map(f => f.factId));
             recordRecallLog(ctx.chatId, {

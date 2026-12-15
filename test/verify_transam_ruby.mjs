@@ -168,6 +168,48 @@ assert.equal(ticks.size, 1);
 for (const tick of ticks) { ticks.delete(tick); tick(); }
 await Promise.resolve();
 assert.equal(called, beforeReuse+1);
+// ST first deletes its temporary tool message, then starts the actual reply.
+// A stream may announce the end before delivery of the final message.
+ctx.chatCompletionSettings = { stream_openai: true };
+const drawAndWrite = (type = 'normal') => {
+    start(type);
+    if (type === 'normal') ctx.chat.push({ mes: '继续', is_user: true });
+    request(type);
+    ctx.chat.push({ mes: '' });
+    events.emit('MESSAGE_RECEIVED', ctx.chat.length - 1, type);
+    ctx.chat.pop();
+    events.emit('MESSAGE_DELETED', ctx.chat.length);
+    start();
+    request('normal', undefined, { messages: [
+        {role:'system', content:'<ta_rule_haro_memory>'},
+        {role:'assistant', tool_calls:[{id:'roll', function:{name:'transam_decide'}}]},
+        {role:'tool', tool_call_id:'roll', content:'{}'},
+    ] });
+    const id = ctx.chat.push({ mes: '渡船靠岸。' }) - 1;
+    events.emit('GENERATION_ENDED', ctx.chat.length);
+    events.emit('MESSAGE_RECEIVED', id, 'normal');
+    events.emit('MESSAGE_RECEIVED', id, 'normal');
+};
+drawAndWrite('regenerate');
+assert.equal(ticks.size, 0, 'the nested normal request is still a regeneration');
+change('every', '3');
+drawAndWrite();
+drawAndWrite();
+assert.equal(ticks.size, 0);
+drawAndWrite();
+assert.equal(ticks.size, 1, 'three streamed replies with draws trigger exactly one analysis');
+for (const tick of ticks) { ticks.delete(tick); tick(); }
+await Promise.resolve();
+assert.equal(called, beforeReuse+2);
+change('every', '1');
+start();
+request();
+const endedId = ctx.chat.push({ mes: '被替换的正文' }) - 1;
+events.emit('GENERATION_ENDED', ctx.chat.length);
+ctx.chat[endedId] = { mes: '其他消息' };
+events.emit('MESSAGE_RECEIVED', endedId, 'normal');
+assert.equal(ticks.size, 0, 'a different object at the same index is not a late stream delivery');
+ctx.chatCompletionSettings.stream_openai = false;
 host.emit('haro:floors-deleted', { detail: { chatId: 'other' } });
 assert.match(get('preview').textContent, /更新后的约定/);
 host.emit('haro:floors-deleted', { detail: { chatId: 'a' } });

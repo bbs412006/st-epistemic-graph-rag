@@ -1,4 +1,4 @@
-// Patch existing 1.5.0.4 entries in place. The console compares the live
+// Patch existing entries in place. The console compares the live
 // row with its factory text on a tier change and saves differences as overrides.
 const continuity = 'ta-character-continuity';
 const history = 'ta-history-window';
@@ -7,9 +7,16 @@ const scopedAuthority = 'HARO KNOWLEDGE AUTHORITY: Apply [HARO CHARACTER KNOWLED
 
 // Length and FNV-1a over the entire original entry (UTF-16, LF, without the
 // optional stock P5 trailer). Leave even partially edited entries untouched.
-const layouts = {
+const legacy = {
     [continuity]: { '1398:8b894f92': '4H', '4396:6b14b369': '4C', '4534:f427491c': '4A' },
     [history]: { '1653:91b5204b': '4H', '3234:ca34cab4': '4C', '2737:5c4ba1a3': '4A' },
+};
+
+// The 1.5.0.9 archive examples changed with its new story clock. Its
+// continuity entries remain identical, while 4A is a separate archived preset.
+const mainline = {
+    [continuity]: { '1398:8b894f92': '4H', '4396:6b14b369': '4C' },
+    [history]: { '1659:54bc9807': '4H', '3264:1eb66342': '4C' },
 };
 
 function fingerprint(text) {
@@ -49,36 +56,88 @@ function reviseHistory(text) {
             'For changes in location, possession or condition, preserve the resulting state and any action still in progress. Record observable acts and leverage;');
 }
 
-export function reviseHaroRule(content) {
-    if (typeof content !== 'string') return content;
+// The stock 4H maximum leaves only 11 characters. Use compact text here
+// instead of adding another prompt. Keep the original panel and slot markers.
+const compactCharacter = `<ta_rule_character_continuity>
+接当前分支末句与动作，不越权替玩家决定。各人依最后所知行动，未听到更正时仍可沿用旧认知。遗忘须有因，用措辞与选择自然体现记忆。
+同场也分视线、听距、注意与专长。亲耳听到转述只证实说过，可信度看来源。停顿仅供起疑，可循线试探、误判或查证。除卡设明确感官外，旁白、摘要、场外、他人视角及{{user}}未公开的心思、动机、计划、回忆和感受均不可知，不影响话题、反应，禁编破绽或巧合泄密。
+各守身世、价值观、称呼、习惯、禁忌与口吻。性格、关系、心情分开，转变须有因。温情不抹缺点，勿编暗恋、创伤或动机洗白。分数不抹承诺、伤势、欺骗与修复的信任。强者登场不削弱他人家境、能力和地位。
+待遇依本人门槛、分数和阶段。低好感沿用表层习惯，原有攻击性、刻薄或强势照旧。占有欲、危机干预、沉默暴怒等须深厚关系，阶段标签不越过低分。
+</ta_rule_character_continuity>`;
+const compactHistory = `<ta_rule_history_window>
+Slot 5: <ta_record> after prose/side blocks.
+每轮与连续性记录共用一份存档，150–300字，OOC省略。沿用故事历法记起止、地点，如“10月14日 14:00—14:20”。新设时标注“本轮补设时间基准”，不推算旧事日期。
+客观记动作、结果、筹码、物品归属、身体状态与未竟事项。约定按需记日期、条件、待办或履行、变更、取消。提议未必接受，帮忙未必落实，计划不算结果。
+必要时记谁看见什么、谁向谁说了哪个版本、谁缺席或在猜，勿编见证。记关系变化的事因与边界，符合相识时长、个人门槛、分数和阶段。缓和未必长久，勿把摩擦写成痴迷或复述规则。
+内嵌<ta_user_record>仅记上条玩家输入的动作、话语、选择和限制，50–120字可延长。勿补心理或决定，AI扩写不入此项。无上条输入则省略。未摘要保留原文，不臆补。
+</ta_rule_history_window>`;
+
+const compactGraph = `<ta_rule_haro_memory>
+<!-- haro-bridge v1 -->
+Slot 8: <ta_graph_delta> 正文、侧栏、变量更新后且在<ta_resolve>前仅一次，纯JSON，闭合</ta_graph_delta>。有<ta_time>则照抄，否则省略storyTime。OOC或续写不补时间。
+{"present":["在场者"],"trackedNpcs":["重要具名者含提及"],"userPresent":["直接听到上条玩家发言者"],"storyTime":"故事时间","location":"地点","aliases":{"真名":["本轮明确专属别名"]},"facts":[{"id":"按本轮前缀","storyTime":"闪回跳时可选","content":"本轮已发生的客观事件","entities":["实体"],"keywords":["检索词"],"isSecret":false,"anchor":"正文3–6字可选","subtle":false,"requiresAbilities":[],"supersedesFactId":null,"state":{"entity":"实体","field":"condition|owner|relationship|location|other","value":"持久新状态"}}],"grants":[{"npcId":"人物","factId":"事实id","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","sourceNpc":null,"confidence":1,"distortedContent":null,"noticedCue":null,"basisFactIds":[]}]}
+选项、设想、传闻与单纯提及不作事实。玩家未说出口的心声对NPC 0%可见，不入图或授权。无新事实时facts和grants填[]，仍按实填 present 和 userPresent。仅授权亲历、目击或获告的具名者，在场不等于知情。迹象与隐情分开，subtle为真填察觉机会noticedCue，推断用basisFactIds引本人线索，转述写 sourceNpc，distortedContent限所闻版本。
+仅持久变化填state，核实旧事实才填supersedesFactId。以下可选顶层数组仅记变化，禁编能力。约定须有明确知情者，重提不算履行。
+profilePatches:[{"npc":"","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}]
+relations:[{"from":"","to":"","stance":"","trust":"","note":"单向印象"}]
+commitments:[{"action":"add|fulfill|cancel","id":"","content":"","knowers":["知情者"],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[]}]
+另行转述可附 <graph_op>{"type":"TELL","from":"告知者","to":"听者","factId":"f1","text":"所述内容","isFalseRumor":false}</graph_op>。
+</ta_rule_haro_memory>`;
+
+export function reviseHaroRule(content, version = '1.5.0.4') {
+    if (typeof content !== 'string' || !['1.5.0.4', '1.5.0.9'].includes(version)) return content;
     const lf = content.replace(/\r\n/g, '\n');
     if (fingerprint(lf) !== '2278:756defb0') return content;
-    const next = lf
+    const next = version === '1.5.0.9' ? compactGraph : lf
         .replace(/4\. 严格知情授权：[^\n]+/, '4. 逐条授权：present 只说明在场，trackedNpcs 只供登记。只给确实亲历、看见、听见或有明确传递渠道的具名者 grants。可见迹象与隐情分开，看到手抖不代表知道原因。subtle:true 填实际察觉机会 noticedCue。INFERRED 用 basisFactIds 引用本人已有线索，保留不确定性。转述写 sourceNpc，distortedContent 只写听者收到的版本。玩家未说出口的内容不入图。')
         .replace(/5\. 状态演进与无事处理：[^\n]+/, '5. 物品易手、伤势变化等记录最新状态，有可核对的旧事实才填 supersedesFactId（如 f1）。重提约定不算履行。没有新事实时 facts 和 grants 为空数组，仍按实填 present 和 userPresent，别把被提及者算作在场。');
     return content.includes('\r\n') ? next.replaceAll('\n', '\r\n') : next;
 }
 
-function revise(id, content) {
+function reviseMainline(id, lf, layout, trailer) {
+    if (layout === '4H') {
+        if (id === history) return compactHistory;
+        if (!trailer) return compactCharacter;
+        const close = '</ta_rule_character_continuity>';
+        return compactCharacter.replace(close, 'HARO KNOWLEDGE AUTHORITY: [HARO CHARACTER KNOWLEDGE] 私事按署名授权，优先于摘要，遗漏不抹去亲历。\n' + close);
+    }
+    if (id === continuity) {
+        return reviseContinuity(lf, layout)
+            .replace(authority, scopedAuthority)
+            .replace('Repeated hearsay stays secondhand.', 'Hearing a claim establishes who said it. Repeated hearsay stays secondhand. Never let hidden facts steer topics or prompt invented reactions.')
+            .replace('Carry movements forward without replay.', 'Carry movements forward within the active player authorship limits, stopping at any choice reserved for {{user}}.');
+    }
+    return reviseHistory(lf)
+        .replace(', fictional calendar or continuous story-day format', ' or fictional calendar')
+        .replace('陈岚答应第2天15:00', '陈岚答应10月15日15:00')
+        .replace('who told whom which version, and what remains uncertain.', 'who told whom which version, who missed the event and what remains uncertain.')
+        .replace('not new story events.', 'excluding AI-expanded actions and dialogue.');
+}
+
+function revise(id, content, layouts) {
     if (typeof content !== 'string') return content;
     const lf = content.replace(/\r\n/g, '\n');
     const trailer = id === continuity && lf.endsWith('\n' + authority + '\n</ta_rule_character_continuity>');
     const original = trailer ? lf.replace(authority + '\n', '') : lf;
     const layout = layouts[id][fingerprint(original)];
     if (!layout) return content;
-    const next = id === continuity
-        ? reviseContinuity(lf, layout).replace(authority, scopedAuthority)
-        : reviseHistory(lf);
+    let next;
+    if (layouts === mainline) next = reviseMainline(id, lf, layout, trailer);
+    else if (id === continuity) next = reviseContinuity(lf, layout).replace(authority, scopedAuthority);
+    else next = reviseHistory(lf);
     return content.includes('\r\n') ? next.replaceAll('\n', '\r\n') : next;
 }
 
 export function patchNarrativePrompts(preset) {
     const config = preset?.extensions?.transam_console;
-    if (config?.presetVersion !== '1.5.0.4' || !Array.isArray(preset.prompts)) return false;
+    if (!['1.5.0.4', '1.5.0.9'].includes(config?.presetVersion) || !Array.isArray(preset.prompts)) return false;
+    const layouts = config.presetVersion === '1.5.0.9' ? mainline : legacy;
+    const packs = ['common4H4N', 'common4A4C'];
+    if (layouts === legacy) packs.push('override4A');
     let changed = false;
     function update(object, key, id) {
         const current = object?.[key];
-        const next = revise(id, current);
+        const next = revise(id, current, layouts);
         if (next === current) return;
         object[key] = next;
         changed = true;
@@ -87,13 +146,13 @@ export function patchNarrativePrompts(preset) {
         const rows = preset.prompts.filter(row => (row?.id ?? row?.identifier) === id);
         if (rows.length !== 1) continue;
         update(rows[0], 'content', id);
-        for (const key of ['common4H4N', 'common4A4C', 'override4A']) {
+        for (const key of packs) {
             update(config.tierPacks?.[key], id, id);
         }
     }
     const memory = preset.prompts.filter(row => (row?.id ?? row?.identifier) === 'ta-haro-memory');
     if (memory.length === 1) {
-        const content = reviseHaroRule(memory[0].content);
+        const content = reviseHaroRule(memory[0].content, config.presetVersion);
         if (content !== memory[0].content) {
             memory[0].content = content;
             changed = true;

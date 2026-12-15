@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { patchNarrativePrompts as patch } from '../transam_prompts.js';
+import { patchNarrativePrompts as patch, reviseHaroRule } from '../transam_prompts.js';
 
 const character = 'ta-character-continuity';
 const archive = 'ta-history-window';
@@ -22,11 +22,7 @@ for (const input of [null, {}, {prompts: []}, {
     extensions: {transam_console: {presetVersion:'1.5.0.4', tierPacks: {common4H4N: {[character]: custom}}}},
 }]) unchanged(input);
 
-// The optional input is read only, never executed. The distributable is not
-// committed with the plugin, so a source checkout can run the synthetic checks.
-const file = process.argv[2] || new URL('../dist/TRANS-AM-v1.5.0.4-haro.json', import.meta.url);
-if (process.argv[2] || fs.existsSync(file)) {
-    const original = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+function verifyLegacy(original) {
     const updated = structuredClone(original);
     const old = config(original).tierPacks;
     const next = config(updated).tierPacks;
@@ -98,5 +94,121 @@ if (process.argv[2] || fs.existsSync(file)) {
     config(original).presetVersion = '1.5.0.5';
     unchanged(original);
     console.log('TRANS-AM stock presets and four tier paths passed');
+}
+
+const gate = 'ta-4a-epistemic-gate';
+const memory = 'ta-haro-memory';
+const authority = "HARO KNOWLEDGE AUTHORITY: When [HARO CHARACTER KNOWLEDGE] is present in context, each character's known facts are strictly governed by it; omit unlisted private facts even if mentioned in global summaries.";
+
+function verifyMainline(original) {
+    const fresh = config(original).tierPacks.common4H4N[character].includes('Persona core');
+    const expected = structuredClone(original);
+    const updated = structuredClone(original);
+    assert.equal(patch(updated), fresh);
+    unchanged(updated);
+    const next = config(updated).tierPacks;
+    const hasHaro = Boolean(row(original, memory));
+    for (const id of ids) {
+        row(expected, id).content = row(updated, id).content;
+        assert.equal(row(updated, id).content, next.common4H4N[id]);
+        for (const pack of packs.slice(0,2)) config(expected).tierPacks[pack][id] = next[pack][id];
+    }
+    if (hasHaro) row(expected, memory).content = row(updated, memory).content;
+    assert.deepEqual(updated, expected, 'switches, other entries, scripts and overrides must be unchanged');
+
+    // Match getFactoryPackContent. A legacy key name is still shared by 4N and 4C.
+    for (const tier of ['4H', '4N', '4C']) {
+        const effective = (tp, id) => tier === '4H' ? tp.common4H4N[id]
+            : tier === '4C' ? tp.common4A4C[id]
+            : tp.override4N[id] ?? tp.common4A4C[id] ?? tp.common4H4N[id];
+        const c = effective(next, character);
+        const a = effective(next, archive);
+        assert.equal(effective(next, gate).length, tier === '4H' ? 402 : 645);
+        assert.match(effective(next,gate), /surface identity, probe, or misread/);
+        assert.match(effective(next,'ta-player-semi'), /never log AI-expanded continuity in <ta_user_record>/);
+        assert.equal(c.split('[HARO CHARACTER KNOWLEDGE]').length, hasHaro ? 2 : 1);
+        assert.match(c, /遗忘须有因|Forgetting needs a story cause/);
+        assert.match(c, /亲耳听到转述|Repeated hearsay stays secondhand/);
+        assert.match(c, /不越权替玩家决定|choice reserved for {{user}}/);
+        assert.match(c, /试探、误判或查证|misread a clue through their own biases/);
+        assert.match(a, /AI扩写不入此项|excluding AI-expanded actions and dialogue/);
+        assert.match(a, /谁缺席或在猜|who missed the event/);
+        assert.match(a, /10月14日 14:00—14:20/);
+        assert.match(a, /本轮补设时间基准/);
+        assert.doesNotMatch(a, /第[12N]天|story-day format|5-floor/);
+        if (tier !== '4H') assert.match(a, /陈岚答应10月15日15:00/);
+
+        const live = {
+            prompts: ids.map(id => ({id, enabled:false, content:effective(config(original).tierPacks,id).replaceAll('\n','\r\n')})),
+            extensions:{transam_console:{activeTier:tier, presetVersion:'1.5.0.9'}},
+        };
+        assert.equal(patch(live), fresh);
+        for (const id of ids) assert.equal(row(live,id).content, effective(next,id).replaceAll('\n','\r\n'));
+        unchanged(live);
+    }
+    if (hasHaro) {
+        const rule = row(updated,memory).content;
+        assert.match(rule, /Slot 8: <ta_graph_delta>/);
+        assert.match(rule, /有<ta_time>则照抄，否则省略storyTime。OOC或续写不补时间/);
+        assert.match(rule, /在场不等于知情/);
+        assert.match(rule, /仍按实填 present 和 userPresent/);
+        const schema = JSON.parse(rule.split('\n').find(s => s.startsWith('{"present"')));
+        assert.equal(schema.facts[0].supersedesFactId, null);
+        for (const key of ['sourceType','sourceNpc','distortedContent','noticedCue','basisFactIds']) {
+            assert.ok(Object.hasOwn(schema.grants[0],key));
+        }
+        for (const key of ['profilePatches','relations','commitments']) assert.ok(rule.includes(key + ':['));
+        // P2/P3/P4 are the three Haro lines outside these entries. Include even
+        // the optional graph build prompt when comparing with stock 4H.
+        const sum = next.common4H4N[character].length + next.common4H4N[archive].length + rule.length;
+        assert.ok(sum + 573 <= 1398 + 1659, 'do not grow the original peak text with inline graph building');
+    }
+
+    const modified = structuredClone(original);
+    row(modified,character).content += '\nCustom character rule';
+    const settings = config(modified);
+    settings.tierPacks.common4A4C[archive] += '\nCustom clock';
+    settings.customPromptsByTier['4N'] = { [character]:custom };
+    settings.tierPacks.override4N[character] = custom;
+    if (hasHaro) row(modified,memory).content += '\nCustom graph';
+    patch(modified);
+    assert.match(row(modified,character).content, /Custom character rule$/);
+    assert.match(settings.tierPacks.common4A4C[archive], /Custom clock$/);
+    assert.equal(settings.tierPacks.override4N[character], custom);
+    assert.equal(settings.customPromptsByTier['4N'][character], custom);
+    if (hasHaro) assert.match(row(modified,memory).content, /Custom graph$/);
+    unchanged(modified);
+}
+
+// Simulate the P5 trailer and the original graph template before the new
+// history hook runs. Parse preset text only, without running embedded scripts.
+function withHaro(stock, template) {
+    const p = structuredClone(stock);
+    const append = text => text.replace('</ta_rule_character_continuity>', authority + '\n</ta_rule_character_continuity>');
+    row(p, character).content = append(row(p, character).content);
+    for (const pack of packs.slice(0,2)) {
+        const entries = config(p).tierPacks[pack];
+        entries[character] = append(entries[character]);
+    }
+    p.prompts.push(structuredClone(template));
+    return p;
+}
+
+const customGraph = '<ta_rule_haro_memory>My rules</ta_rule_haro_memory>';
+assert.equal(reviseHaroRule(customGraph,'1.5.0.9'), customGraph);
+unchanged({prompts:[{identifier:memory,content:customGraph}],extensions:{transam_console:{presetVersion:'1.5.0.9'}}});
+const files = process.argv.length > 2 ? process.argv.slice(2) : ['1.5.0.4','1.5.0.9']
+    .map(v => new URL('../dist/TRANS-AM-v' + v + '-haro.json', import.meta.url))
+    .filter(f => fs.existsSync(f));
+const presets = files.map(file => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')));
+const template = presets.map(p => row(p, memory)).find(r => r?.content.includes('严格知情授权'));
+for (const preset of presets) {
+    const version = config(preset).presetVersion;
+    if (version === '1.5.0.4') verifyLegacy(structuredClone(preset));
+    else if (version === '1.5.0.9') {
+        verifyMainline(preset);
+        if (!row(preset,memory) && template) verifyMainline(withHaro(preset,template));
+        console.log('TRANS-AM 1.5.0.9 three tiers, clock and player control passed');
+    } else unchanged(preset);
 }
 console.log('TRANS-AM custom prompt preservation passed');

@@ -364,6 +364,7 @@ export function buildSilentTurnExtractionMessages({
     knownNpcs = [],
     excludedNpcs = [],
     storyTimeHint = '',
+    presetCalendar = false,
     cardTitle = '',
     storyScopeDesc = ''
 } = {}) {
@@ -383,6 +384,7 @@ export function buildSilentTurnExtractionMessages({
 
     const metaLines = [
         `当前楼层：第 ${floor} 楼`,
+        presetCalendar ? 'storyTime 只照录本轮已经确立的现场时间，保留原历法。时间不明留空，回忆、计划不改变现场时间。' : '',
         storyTimeHint ? `剧情时间基准：${storyTimeHint}` : '',
         cardTitle ? `当前卡标题（禁止当作角色名写入 present/grants）：${cardTitle}` : '',
         knownNpcs.length ? `已登记角色名（请优先复用）：${knownNpcs.slice(0, 24).join('、')}` : '',

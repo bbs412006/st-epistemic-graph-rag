@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto';
 import { patchHistoryHandoff } from '../transam_history.js';
 import { reviseHaroRule } from '../transam_prompts.js';
 import { mountRubyWriting } from './transam_ruby.mjs';
+import { patchDrawScript, patchDrawKernel } from './transam_draw.mjs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
@@ -79,6 +80,42 @@ function verifyScriptSyntax(code, filename) {
     }
 }
 
+// Shared by the offline builder, the snapshot importer and the live migration.
+// Until 1.5.0.7 H/N had no gate switch. The old default for inactive C was
+// false as well. Retain the active C or A preference and later per-tier choices.
+export function applyHaroGateSettings(preset, previous, previousTier, version) {
+    const ext = preset.extensions.transam_console;
+    const legacy = /^1\.5\.0\.[0-6]$/.test(String(version || ''));
+    const gate = {};
+    for (const tier of ['4H', '4N', '4C']) {
+        const from = tier === '4C' && previousTier === '4A' ? '4A' : tier;
+        const saved = previous?.[from];
+        const placeholder = legacy && (tier !== '4C' || previousTier !== from);
+        gate[tier] = typeof saved === 'boolean' && !placeholder ? saved : true;
+    }
+    ext.epistemicGateByTier = gate;
+    const enabled = gate[ext.activeTier] ?? true;
+    const sync = row => {
+        if ((row?.id ?? row?.identifier) === 'ta-4a-epistemic-gate') row.enabled = enabled;
+    };
+    preset.prompts?.forEach(sync);
+    for (const bucket of preset.prompt_order || []) bucket.order?.forEach(sync);
+}
+
+// These two factory rows were outside the tier packs in 1.5.0.4. Treat only
+// the complete stock texts as factory values during automatic/manual migration.
+export function isHaroLegacyFactory(version, id, text) {
+    if (version !== '1.5.0.4' || typeof text !== 'string') return false;
+    const expected = id === 'ta-4a-epistemic-gate' ? [602, 0xe46a0539]
+        : id === 'ta-cot-brief' ? [2086, 0x6eda8ebc] : null;
+    if (!expected) return false;
+    const lf = text.replace(/\r\n/g, '\n');
+    if (lf.length !== expected[0]) return false;
+    let h = 2166136261;
+    for (let i = 0; i < lf.length; i++) h = Math.imul(h ^ lf.charCodeAt(i), 16777619);
+    return (h >>> 0) === expected[1];
+}
+
 export function patchTransAmPreset(rawPreset) {
     const preset = structuredClone(rawPreset);
     const report = { applied: [], skipped: [] };
@@ -98,7 +135,14 @@ export function patchTransAmPreset(rawPreset) {
     const tp = tc.tierPacks || {};
 
     // ---------- P1: 新增 ta-haro-memory 条目（不进 tierPacks，默认关，检测到 __haroMemory__ 自动开） ----------
-    const staticRules = tc.presetVersion === '1.5.0.4'
+    const modern = tc.presetVersion === '1.5.0.9';
+    const joint = modern || tc.presetVersion === '1.5.0.4';
+    if (tc.presetVariant === 'archive-4a') throw Error('此文件为独立 4A 停更归档，请使用三合一主线预设。');
+    if (modern && !tc.haroBridgeVersion) {
+        applyHaroGateSettings(preset);
+        mark('P21:per-tier-knowledge', true);
+    }
+    const staticRules = joint
         ? HARO_STATIC_RULE_CONTENT.replace('</ta_rule_haro_memory>', '8. 人物只知道自己亲历或被告知的内容。共知仅限列名者，传闻须保留来源与不确定性。问及无依据的具体细节时可自然说不知道，不得拿楼层号、记录编号或时间当作答案。\n</ta_rule_haro_memory>')
         : HARO_STATIC_RULE_CONTENT;
     let haroEntry = byId.get(HARO_ENTRY_ID);
@@ -121,7 +165,7 @@ export function patchTransAmPreset(rawPreset) {
         byId.set(HARO_ENTRY_ID, haroEntry);
         p1Changed = true;
     } else {
-        if (haroEntry.content !== staticRules && haroEntry.content !== reviseHaroRule(staticRules)) {
+        if (!modern && haroEntry.content !== staticRules && haroEntry.content !== reviseHaroRule(staticRules, tc.presetVersion)) {
             haroEntry.content = staticRules;
             p1Changed = true;
         }
@@ -247,8 +291,8 @@ export function patchTransAmPreset(rawPreset) {
         h = r9b.text;
 
         // 窗口外的补充摘要来自原始聊天，必须在合并、裁长之前按楼层核验。
-        const applyP14 = !tc.haroBridgeVersion || tc.presetVersion === '1.5.0.4';
-        if (applyP14 && (h.includes('__taHistoryBackfilled') || tc.presetVersion === '1.5.0.4')) {
+        const applyP14 = !tc.haroBridgeVersion || joint;
+        if (applyP14 && (h.includes('__taHistoryBackfilled') || joint)) {
             const scoped = replaceOnce(h,
                 `        const summary = extractRowSummary(activeRows, i);\n        if (!summary) continue;\n        const floorNo`,
                 `        /* ${PATCH_TAG} P14-visible-history */
@@ -575,7 +619,7 @@ export function patchTransAmPreset(rawPreset) {
             c = r13a.text; consoleChanged ||= r13a.changed;
 
             // 执行锁不在 tierPacks 中。只有旧稿与新版相差官方新增的双语说明时才忽略冲突。
-            if (tc.presetVersion === '1.5.0.4' && !c.includes(PATCH_TAG + ' P14-lock-migration')) {
+            if (joint && !c.includes(PATCH_TAG + ' P14-lock-migration')) {
                 let applied = 0;
                 c = c.replace(/^( +)if \(!inOldPack && oldNorm !== newNorm\) \{/gm, (_, pad) => {
                     applied++;
@@ -584,7 +628,7 @@ export function patchTransAmPreset(rawPreset) {
                         `const oldVersion = bestOld?.preset?.extensions?.transam_console?.presetVersion;`,
                         `const factoryLock = tid === 'ta-execution-lock' && ['1.5.0.1', '1.5.0.3'].includes(oldVersion)`,
                         `  && oldNorm === newNorm.replace('<ta_source>→<ta_zh> pairs if bilingual else <ta_zh>', '<ta_zh>');`,
-                        `if (!inOldPack && !factoryLock && oldNorm !== newNorm) {`
+                        `if (!inOldPack && !factoryLock && ${modern ? '!isHaroLegacyFactory(oldVersion, tid, oldNorm) && ' : ''}oldNorm !== newNorm) {`
                     ].map(line => pad + line).join('\n');
                 });
                 if (applied !== 2) throw Error('[P14] 未找到执行锁自动和手动迁移分支');
@@ -636,14 +680,17 @@ export function patchTransAmPreset(rawPreset) {
             );
             c = r13e.text; consoleChanged ||= r13e.changed;
 
-            const r13f = replaceOnce(
-                c,
-                `    ext.userPrefsMigratedFrom = bestOld?.name || 'Local Snapshot';\n    ext.userPrefsInitialized = conflicts.length === 0;\n    \n    await quickApi.update(() => targetPreset);\n    \n    if (conflicts.length > 0) {\n      showStitchMigrateModal(conflicts, stitchedPrompts, stitchedRegex, true);\n    } else if (opts.auto) {\n      host.toastr?.success?.('TRANS-AM 预设个人配置已成功自动继承！', '升级迁移完成');\n    }\n    \n  } finally {\n    isMigratingUserPrefs = false;\n  }`,
-                `    ext.userPrefsMigratedFrom = bestOld?.name || 'Local Snapshot';\n    ext.userPrefsInitialized = conflicts.length === 0;\n    /* ${PATCH_TAG} P13f-auto-migrate-finalize */\n    try { ensureHaroPromptTrailers(targetPreset); } catch {}\n    \n    await quickApi.update(() => targetPreset);\n    \n    if (conflicts.length > 0) {\n      showStitchMigrateModal(conflicts, stitchedPrompts, stitchedRegex, true);\n    } else if (opts.auto) {\n      host.toastr?.success?.('TRANS-AM 预设个人配置已成功自动继承！', '升级迁移完成');\n    }\n    \n  } finally {\n    isMigratingUserPrefs = false;\n    try { syncTaBridgeState(); onHaroStatusEvent(); } catch {}\n  }`,
-                `${PATCH_TAG} P13f-auto-migrate-finalize`,
-                'P13f:console-auto-migrate-finalize'
-            );
+            // Preserve the upstream 4A migration notice and future finalization hooks.
+            const finalize = "    ext.userPrefsMigratedFrom = bestOld?.name || 'Local Snapshot';\n    ext.userPrefsInitialized = conflicts.length === 0;";
+            const r13f = replaceOnce(c, finalize,
+                finalize + '\n    /* ' + PATCH_TAG + ' P13f-auto-migrate-finalize */\n    try { ensureHaroPromptTrailers(targetPreset); } catch {}',
+                PATCH_TAG + ' P13f-auto-migrate-finalize', 'P13f:console-auto-migrate-finalize');
             c = r13f.text; consoleChanged ||= r13f.changed;
+            if (r13f.changed) {
+                const done = '  } finally {\n    isMigratingUserPrefs = false;';
+                c = replaceOnce(c, done, done + '\n    try { syncTaBridgeState(); onHaroStatusEvent(); } catch {}',
+                    done + '\n    try { syncTaBridgeState();', 'P13f:sync-after-migration').text;
+            }
 
             const r13g = replaceOnce(
                 c,
@@ -1016,7 +1063,7 @@ function refreshHaroBridgeCard() {
   if (gateTip) {
     const showGateTip = online && haro.enabled && !snap.modules.epistemicGate;
     gateTip.hidden = !showGateTip;
-    if (showGateTip) gateTip.textContent = '💡 提示：当前档位（' + snap.activeTier + '）未开启「🛡️ 认知门禁」。搭配哈罗记忆库使用时，建议在快捷设置里开启认知门禁，防止简报/内心块泄露。';
+    if (showGateTip) gateTip.textContent = '💡 当前档位（' + snap.activeTier + '）未开启「${modern ? '防OOC' : '认知门禁'}」。可在三红控制台开启，提醒角色区分所见、转述与猜测。';
   }
   if (toggleBtn) toggleBtn.textContent = snap.modules.haroMemory ? '关闭固定建图规则' : '启用固定建图规则';
   if (openBtn) openBtn.disabled = !online;
@@ -1126,8 +1173,28 @@ try {
         );
         c = rDispose.text; consoleChanged ||= rDispose.changed;
 
-        // P16 runs only on the 1.5.0.4 console. Keep the optional integration out of static prompts.
-        if (tc.presetVersion === '1.5.0.4') {
+        if (modern && !c.includes('/* P21-knowledge-gate */')) {
+            const add = (anchor, code) => {
+                c = replaceOnce(c, anchor, anchor + '\n' + code, code, 'P21:knowledge-gate').text;
+            };
+            const helper = [applyHaroGateSettings, isHaroLegacyFactory].map(fn => fn.toString().replace(/^export /, '')).join('\n');
+            const anchor = 'function isArchive4APreset(p) {';
+            c = replaceOnce(c, anchor, '/* P21-knowledge-gate */\n' + helper + '\n' + anchor,
+                '/* P21-knowledge-gate */', 'P21:knowledge-gate').text;
+            // At equal upstream versions, prefer the canonical Haro preset
+            // over an obsolete same-version test export from a previous build.
+            const sort = "oldPresets.sort((a, b) => b.ver.localeCompare(a.ver, undefined, { numeric: true, sensitivity: 'base' }));";
+            c = replaceOnce(c, sort, "const haroRank = p => Number(p.name === 'TRANS-AM-v' + p.ver + '-haro');\n  " +
+                sort.replace('}));', '}) || haroRank(b) - haroRank(a));'), 'const haroRank =', 'P21:previous-haro').text;
+            add("    setSnapPromptEnabled('ta-4a-epistemic-gate', Boolean(ext.epistemicGateByTier?.['4C'] ?? false));\n  }",
+                '  applyHaroGateSettings(targetPreset, cp.epistemicGateByTier, snapshot.activeTier, snapshot.presetVersion);');
+            add("      setPromptEnabledState(targetPreset, 'ta-4a-epistemic-gate', Boolean(ext.epistemicGateByTier?.['4C'] ?? false));\n    }",
+                '    applyHaroGateSettings(targetPreset, oldExt.epistemicGateByTier, oldTierRaw, oldExt.presetVersion);');
+            consoleChanged = true;
+        }
+
+        // P16 runs on the supported Haro consoles. Keep the optional integration out of static prompts.
+        if (joint) {
             const old = c;
             if (c.includes('/* P15-ruby-console */')) {
                 const start = c.indexOf('\n/* P15-ruby-console */');
@@ -1161,7 +1228,7 @@ try {
     controls: () => {
       const preset = quickApi.get();
       const on = id => Boolean(readPromptEnabledState(preset, id));
-      return {guard: on('ta-player-guard'), auto: on('ta-player-autowrite'),
+      return {guard: on('ta-player-guard'), ${modern ? "semi: on('ta-player-semi'), " : ""}auto: on('ta-player-autowrite'),
         pace: on('ta-pace-low') ? 'low' : on('ta-pace-high') ? 'high' : 'medium'};
     }
   });
@@ -1178,12 +1245,35 @@ ${end}`;
             }
             consoleChanged ||= c !== old;
         }
+        if (joint && thScripts.some(s => s?.content?.includes("const name = 'transam_decide';"))) {
+            const previous = c;
+            const chip = /key: 'decisionTool', sub: [^\n]*?, showTok: (?:true|false)/;
+            if (!chip.test(c)) throw Error('无法定位三红独立抽签状态');
+            c = c.replace(chip,
+                "key: 'decisionTool', sub: host.SillyTavern?.getContext?.()?.ToolManager?.tools?.some?.(t => (t?.name || t?.toFunctionOpenAI?.()?.function?.name) === 'transam_decide') ? '旧工具仍注册' : host.__taPrivateDecision ? (host.__taCoreKernel__?.privateDrawStatus?.() || '内核未接管') : '抽签脚本未加载', showTok: false");
+            consoleChanged ||= previous !== c;
+        }
         verifyScriptSyntax(c, 'TRANS-AM-console-patched.js');
         consoleScript.content = c;
         mark('P6+P7+P8+P11+D4+D6:console', consoleChanged);
     }
 
-    if (tc.presetVersion === '1.5.0.4' && historyScript.content.includes('function computeHistoryCutoff(')) {
+    if (joint) {
+        const draw = thScripts.find(s => s?.content?.includes("const name = 'transam_decide';"));
+        if (draw) {
+            const updated = patchDrawScript(draw.content);
+            const kernel = patchDrawKernel(kernelScript.content);
+            const info = '支持三红内核和外置双马尾接管正文。提交权重后执行 D10000 抽签，同轮同焦点锁定，结果不写入聊天。';
+            verifyScriptSyntax(updated, 'TRANS-AM-draw-patched.js');
+            verifyScriptSyntax(kernel, 'TRANS-AM-draw-kernel.js');
+            mark('P18:draw', updated !== draw.content || kernel !== kernelScript.content || info !== draw.info);
+            draw.content = updated;
+            draw.info = info;
+            kernelScript.content = kernel;
+        }
+    }
+
+    if (joint && historyScript.content.includes('function computeHistoryCutoff(')) {
         const changes = patchHistoryHandoff(preset, value => createHash('sha256').update(value).digest('hex'));
         mark('P19:history-owner', changes.historyChanged);
         mark('P19:bracket-notes', changes.regex === 'updated');

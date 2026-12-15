@@ -346,13 +346,15 @@ export function isGenericFloorLabel(label) {
     return /^(?:第\s*\d+\s*楼|floor\s*#?\s*\d+|楼层\s*#?\s*\d+|#\s*\d+)$/i.test(trimmed);
 }
 
-export function normalizeStoryTime(raw) {
+export function normalizeStoryTime(raw, presetCalendar = false) {
     if (typeof raw !== 'string') return '';
     let s = raw.trim();
     while (/^(?:\[.*\]|\(.*\)|（.*）|【.*】)$/.test(s)) {
         s = s.slice(1, -1).trim();
     }
     s = s.replace(/\s+/g, ' ').trim().slice(0, 48).trim();
+    // 三红新版自有历法。旧存档的日序占位不能变成第二个剧情时钟，架空纪年照录。
+    if (presetCalendar && /^(?:第\s*[〇零一二三四五六七八九十百千万两\dNXY]+\s*天|day\s*\d+\b|不详$|未知$|unknown$|n\/?a$)/i.test(s)) return '';
     return isGenericFloorLabel(s) ? '' : s;
 }
 
@@ -578,14 +580,16 @@ function questionGuard(query, items) {
     return '';
 }
 
-export function formatChronologicalLabel(fact, edge, currentStoryTime = '', currentFloor = null) {
+export function formatChronologicalLabel(fact, edge, currentStoryTime = '', currentFloor = null, presetCalendar = false) {
     const msgId = Number.isInteger(fact?.messageId)
         ? fact.messageId
         : (Number.isInteger(edge?.learnedAtMsg) ? edge.learnedAtMsg : null);
     const learnedAt = Number.isInteger(edge?.learnedAtMsg) ? edge.learnedAtMsg : null;
     const floorLabel = msgId !== null ? `第${msgId}楼` : '';
-    const rawTs = typeof fact?.timestamp === 'string' ? fact.timestamp.trim() : '';
-    const rel = currentStoryTime
+    // 联动时只给事实标记绝对时间或来源楼层。今天/昨天由三红按当前场景判定。
+    const rawTs = presetCalendar ? normalizeStoryTime(fact?.timestamp, true)
+        : (typeof fact?.timestamp === 'string' ? fact.timestamp.trim() : '');
+    const rel = currentStoryTime && !presetCalendar
         ? formatRelativeTimeOffset(rawTs, currentStoryTime, { factFloor: msgId, currentFloor })
         : '';
 
@@ -620,8 +624,8 @@ function normalizeNarrativeFields(f) {
 }
 
 export class LongTermEpistemicGraph {
-    normalizeStoryTime(raw) {
-        return normalizeStoryTime(raw);
+    normalizeStoryTime(raw, presetCalendar = false) {
+        return normalizeStoryTime(raw, presetCalendar);
     }
 
     constructor(embeddingService) {
@@ -2476,7 +2480,7 @@ export class LongTermEpistemicGraph {
             queryText: context.queryText || '',
             presentNpcs: context.presentNpcs || [],
             currentLocation: context.currentLocation || '',
-            currentStoryTime: context.currentStoryTime || this.timeAnchor?.currentLabel || '',
+            currentStoryTime: context.currentStoryTime ?? this.timeAnchor?.currentLabel ?? '',
             maxResults: context.maxResults ?? 3
         });
     }
@@ -3090,8 +3094,13 @@ export class LongTermEpistemicGraph {
         return this.applyGrants(grants.map(g => ({ learnedAtMsg: eventRecord.messageId, ...g })));
     }
 
-    ensureBaselineTimeAnchor(rawChat = []) {
+    ensureBaselineTimeAnchor(rawChat = [], presetCalendar = false) {
         if (this.timeAnchor?.baseLabel) return this.timeAnchor;
+        // 等正文建立时间，不从开场的回忆、天气或用户输入推定另一条时间线。
+        if (presetCalendar) {
+            this.timeAnchor ??= { baseLabel: '', baseFloor: 0, currentLabel: '', currentFloor: 0, autoCreated: true };
+            return this.timeAnchor;
+        }
         if (Array.isArray(rawChat)) {
             for (const idx of [0, 1]) {
                 const row = rawChat[idx];
@@ -3120,22 +3129,42 @@ export class LongTermEpistemicGraph {
         return this.timeAnchor;
     }
 
+    calendarAt(floor = Infinity) {
+        const anchor = this.timeAnchor;
+        if (!anchor) return '';
+        if (anchor.currentFloor <= floor) return normalizeStoryTime(anchor.currentLabel, true);
+        // 重抽时只用保留下来的上一场景判断约定是否到期。
+        let latest = -1, time = '';
+        for (const event of this.events.values()) {
+            if (event.messageId < latest || event.messageId > floor || event.npcRepair || this.isEventSourceDeleted(event)) continue;
+            const label = normalizeStoryTime(event.timestamp, true);
+            if (label) {
+                latest = event.messageId;
+                time = label;
+            }
+        }
+        return time;
+    }
+
     recomputeCurrentStoryTime() {
         if (!this.timeAnchor) return null;
         const timedItems = [];
         for (const ev of this.events.values()) {
-            if (ev.npcRepair) continue;
+            if (ev.npcRepair || this.isEventSourceDeleted(ev)) continue;
             const label = normalizeStoryTime(ev.timestamp);
             if (label) {
                 timedItems.push({
                     messageId: Number.isInteger(ev.messageId) ? ev.messageId : 0,
                     orderIndex: -1,
+                    presetCalendar: ev.presetCalendar,
                     label
                 });
             }
         }
         for (const fact of this.facts.values()) {
-            if (this.events.get(fact.eventId)?.npcRepair) continue;
+            // 三红事件是现场时钟。单条事实可记录闪回或过往约定，不能倒拨现场时间。
+            const event = this.events.get(fact.eventId);
+            if (event?.npcRepair || event?.presetCalendar || this.isEventSourceDeleted(event)) continue;
             const label = normalizeStoryTime(fact.timestamp);
             if (label) {
                 timedItems.push({
@@ -3147,12 +3176,16 @@ export class LongTermEpistemicGraph {
         }
         timedItems.sort((a, b) => (a.messageId - b.messageId) || (a.orderIndex - b.orderIndex));
 
-        if (this.timeAnchor.autoCreated === true) {
-            const earlyReal = timedItems.find(item => item.messageId <= 2 && item.label !== '第1天·初始');
+        if (this.timeAnchor.autoCreated === true || this.timeAnchor.presetCalendar) {
+            const earlyReal = timedItems.find(item => item.presetCalendar || (item.messageId <= 2 && item.label !== '第1天·初始'));
             if (earlyReal) {
                 this.timeAnchor.baseLabel = earlyReal.label;
                 this.timeAnchor.baseFloor = earlyReal.messageId;
                 this.timeAnchor.autoCreated = false;
+                if (earlyReal.presetCalendar) this.timeAnchor.presetCalendar = true;
+            } else if (this.timeAnchor.presetCalendar) {
+                // 首个带时间的联动楼被删除或重抽，旧分支的日期不能作为新开场。
+                this.timeAnchor = { baseLabel: '', baseFloor: 0, currentLabel: '', currentFloor: 0, autoCreated: true };
             }
         }
 
@@ -4799,7 +4832,7 @@ export class LongTermEpistemicGraph {
     /**
      * 将检索结果格式化为注入模型的双界认知边界 XML 提示词块
      */
-    buildEpistemicPrompt({ npcId, activeFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, outEmittedFacts = null, compactRules = false, queryContext = null }) {
+    buildEpistemicPrompt({ npcId, activeFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, outEmittedFacts = null, compactRules = false, queryContext = null, presetCalendar = false }) {
         const rOpts = normalizeRecallV2Options(recallOptions ?? this.recallOptions);
         const resolvedNpc = this.resolveNpcId(npcId);
         const npcEdges = this.knowledgeEdges.get(resolvedNpc);
@@ -4837,7 +4870,7 @@ export class LongTermEpistemicGraph {
             const hopTag = f.isHopExpanded ? ' [关联记忆]' : '';
             const shortId = f.shortId || fact?.shortId || f.factId;
             const timeLabel = f.sourceType === 'RUMOR_FALSE' ? '未经核实' :
-                formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
+                formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor, presetCalendar);
             const conflictNote = f.conflictRumor
                 ? `（注：后续曾听闻来自 ${f.conflictRumor.sourceNpc || '他人'} 的冲突传言：“${f.conflictRumor.distortedContent}”，与本人亲历不符/真伪存疑）`
                 : '';
@@ -4851,7 +4884,7 @@ export class LongTermEpistemicGraph {
         };
 
         const tightBudget = maxPromptChars < 512;
-        const timelineHeader = this.timeAnchor?.baseLabel && !tightBudget
+        const timelineHeader = !presetCalendar && this.timeAnchor?.baseLabel && !tightBudget
             ? `[剧情时间轴] 当前时间（今天）：${escapeXmlCloseTags(currentStoryTime)} | 起始锚点：${escapeXmlCloseTags(this.timeAnchor.baseLabel)}（以下记忆均已自动换算今天/昨天/几天前，按发生先后从早到晚排列）`
             : '';
 
@@ -4869,7 +4902,7 @@ export class LongTermEpistemicGraph {
             queryText: queryContext?.queryText || '',
             presentNpcs: queryContext?.presentNpcs || [],
             currentLocation: queryContext?.currentLocation || '',
-            currentStoryTime
+            currentStoryTime: presetCalendar ? this.calendarAt(retrievalCutoff) : currentStoryTime
         });
         if (wokenCommitments.length) {
             const cmtText = wokenCommitments
@@ -5002,7 +5035,7 @@ export class LongTermEpistemicGraph {
             used += histTitle.length;
             for (let i = 0; i < sortedHist.length; i++) {
                 const { item, fact, edge } = sortedHist[i];
-                const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
+                const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor, presetCalendar);
                 const line = escapeXmlCloseTags(`${i + 1}. [旧记忆@${timeLabel} | ${formatSource(item)}] ${item.effectiveText}`);
                 if (used + line.length + 1 <= budget) {
                     selectedHist.push(line);
@@ -5035,6 +5068,7 @@ export class LongTermEpistemicGraph {
             outSceneMerged = null,
             presentNpcs = null,
             focusNpcs = null,
+            presetCalendar = false,
             compactRules = false
         } = options;
         const npcs = [...new Set(sceneNpcs.map(n => this.resolveNpcId(n)).filter(n=>n&&!this.findExcludedNpc(n)))];
@@ -5340,8 +5374,9 @@ export class LongTermEpistemicGraph {
 
         const rawPublicProfileLines = [];
         const rawPrivateSuppByNpc = new Map();
-        const sceneStoryTime = this.timeAnchor?.currentLabel || this.timeAnchor?.baseLabel || '';
         const sceneCutoff = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
+        const sceneStoryTime = presetCalendar ? this.calendarAt(sceneCutoff)
+            : this.timeAnchor?.currentLabel || this.timeAnchor?.baseLabel || '';
         for (const npc of npcs) {
             const pInfo = this.formatNpcProfileText(npc, { includePrivate: true, maxFloor: sceneCutoff });
             if (pInfo.publicText) rawPublicProfileLines.push({ npc, line: `- ${escapeXmlCloseTags(npc)}：${escapeXmlCloseTags(pInfo.publicText)}`, hasFocus: focusSet.has(npc) });
@@ -5391,7 +5426,7 @@ export class LongTermEpistemicGraph {
 
         const formatSharedLine = ({ factId, holders, sample, fact, edge }) => {
             const shortId = sample.shortId || fact?.shortId || factId;
-            const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
+            const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor, presetCalendar);
             const names = [...holders].join('、');
             const line = escapeXmlCloseTags(`- [${timeLabel} | ${names} 共知 | id=${shortId}] ${sample.effectiveText}`);
             const limited = holders.size < npcs.length || observedPresent.some(id => !holders.has(id)) ||
@@ -5401,7 +5436,7 @@ export class LongTermEpistemicGraph {
         const formatPrivateLine = ({ factId, item, fact, edge }) => {
             const shortId = item.shortId || fact?.shortId || factId;
             const timeLabel = item.sourceType === 'RUMOR_FALSE' ? '未经核实' :
-                formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor);
+                formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor, presetCalendar);
             const tomNote = (rOpts.theoryOfMind && item.injectSecondOrder && Array.isArray(item.secondOrderAware) && item.secondOrderAware.length)
                 ? `（${item.secondOrderAware.slice(0, 2).map(a => a.label).join('；')}）`
                 : '';
@@ -5416,7 +5451,7 @@ export class LongTermEpistemicGraph {
         };
 
         const tightBudget = maxPromptChars < 512;
-        const timelineHeader = this.timeAnchor?.baseLabel && !tightBudget
+        const timelineHeader = !presetCalendar && this.timeAnchor?.baseLabel && !tightBudget
             ? `[剧情时间轴] 当前时间（今天）：${escapeXmlCloseTags(currentStoryTime)} | 起始锚点：${escapeXmlCloseTags(this.timeAnchor.baseLabel)}（以下记忆均已自动换算今天/昨天/几天前，按发生先后从早到晚排列）`
             : '';
         const footer = (compactRules || tightBudget

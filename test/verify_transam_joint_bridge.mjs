@@ -14,7 +14,7 @@ import { patchTransAmPreset, resolvePatchOutputPath } from '../tools/transam_bri
 const META = 'ta_big_summary_v1';
 const projectRoot = new URL('../', import.meta.url);
 const realPresets = new Map();
-for (const version of ['1.4.0.0', '1.4.1.2', '1.5.0.1', '1.5.0.3', '1.5.0.4']) {
+for (const version of ['1.4.0.0', '1.4.1.2', '1.5.0.1', '1.5.0.3', '1.5.0.4', '1.5.0.9']) {
     const file = new URL(`../dist/TRANS-AM-v${version}-haro.json`, import.meta.url);
     if (fs.existsSync(file)) realPresets.set(version, JSON.parse(fs.readFileSync(file, 'utf8')));
 }
@@ -764,6 +764,34 @@ let syntheticConsole;
             assert.equal(list.at(-1).role, 'system');
             assert.match(list.at(-1).content, /本轮接续/);
             assert.equal(list.filter(m => m.content.includes('本轮接续')).length, 1);
+            const combined = makeOrder();
+            combined.messages.splice(1, 1); // ST truncated the first AI reply
+            const execution = combined.messages.at(-2);
+            const combinedText = '<ta_rule_epistemic_gate>按视线判断</ta_rule_epistemic_gate>\n' + execution.content;
+            execution.content = combinedText;
+            await ready(combined);
+            assert.match(combined.messages[2].content, /近期正文与角色认知/);
+            assert.equal(combined.messages[3].__taFloor, 1);
+            assert.equal(combined.messages[4].__taFloor, 2);
+            assert.equal(combined.messages.at(-3).content, combinedText);
+            assert.equal(combined.messages.at(-2).content, current);
+            assert.match(combined.messages.at(-1).content, /本轮接续/);
+            assert.equal(combined.messages.filter(m => m.content.includes('本轮接续')).length, 1);
+            const separate = makeOrder();
+            const gate = {role:'user',content:'<ta_rule_epistemic_gate>按视线判断</ta_rule_epistemic_gate>'};
+            separate.messages.push(gate);
+            await ready(separate);
+            assert.match(separate.messages[2].content, /近期正文与角色认知/);
+            assert.equal(separate.messages.at(-3), gate);
+            assert.equal(separate.messages.at(-2).content, current);
+            assert.match(separate.messages.at(-1).content, /本轮接续/);
+            for (const extra of [{...gate,__taFloor:5}, {...gate,content:gate.content+'\n额外指令'}]) {
+                const mixed = makeOrder();
+                mixed.messages.push(extra);
+                const before = mixed.messages.map(m => m.content);
+                await ready(mixed);
+                assert.deepEqual(mixed.messages.map(m => m.content), before);
+            }
             for (const reason of ['mixed', 'tool', 'quiet', 'continue', 'wrong-player']) {
                 const request = makeOrder();
                 if (reason === 'mixed') request.messages.at(-3).content += '\n外部系统内容';
@@ -1442,13 +1470,13 @@ const inspectIncomplete = text => {
         assert.ok(!patched.prompts.find(p => p.identifier === 'ta-output-contract').content.includes('HARO TAIL ⑦+'), `${filename}: P2 不得残留旧 HARO TAIL ⑦+`);
         assert.ok(patched.extensions.transam_console.tierPacks.common4H4N['ta-output-contract'].includes('HARO SLOT 8:'));
         assert.ok(patched.extensions.transam_console.tierPacks.common4A4C['ta-character-continuity'].includes('[HARO CHARACTER KNOWLEDGE]'));
-        for (const packName of ['common4H4N', 'common4A4C', 'override4A']) {
+        for (const packName of version === '1.5.0.9' ? ['common4H4N', 'common4A4C'] : ['common4H4N', 'common4A4C', 'override4A']) {
             assert.ok(
                 patched.extensions.transam_console.tierPacks[packName]['ta-output-integrity'].includes('HARO CONTINUE:'),
                 `${filename}: R2-#16 tierPacks.${packName} 必须保留 HARO CONTINUE 规则`
             );
         }
-        if (version === '1.5.0.4') {
+        if (version === '1.5.0.4' || version === '1.5.0.9') {
             const scripts = patched.extensions.tavern_helper.scripts;
             const consoleCode = scripts.find(s => s.content.includes('P14-lock-migration')).content;
             assert.equal(consoleCode.split('/* P16-ruby-writing */').length, 2);

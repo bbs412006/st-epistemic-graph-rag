@@ -104,8 +104,9 @@ function exercise(source, real) {
 }
 
 exercise(stub, false);
-const dist = new URL('../dist/TRANS-AM-v1.5.0.4-haro.json', import.meta.url);
-if (fs.existsSync(dist)) {
+for (const version of ['1.5.0.4','1.5.0.9']) {
+    const dist = new URL('../dist/TRANS-AM-v' + version + '-haro.json', import.meta.url);
+    if (!fs.existsSync(dist)) continue;
     const result = await upgradeHistoryFile(fs.readFileSync(dist, 'utf8'));
     const scripts = JSON.parse(result.json).extensions.tavern_helper.scripts;
     const source = scripts.find(s => s.content?.includes('P19-recent-narrative')).content;
@@ -116,4 +117,4 @@ if (fs.existsSync(dist)) {
     assert.ok(start > 0 && end > start);
     exercise(source.slice(start, end), true);
 }
-console.log('verify_history_matching: ok', fs.existsSync(dist) ? '(synthetic + local preset)' : '(synthetic)');
+console.log('verify_history_matching: ok');

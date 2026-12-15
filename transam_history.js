@@ -5,7 +5,7 @@ import { patchHistoryMatching } from './transam_history_match.js';
 // known anchors. No evaluation of imported scripts, uploads or preset activation.
 const RULE_ID = 'e149c0de-4f2a-4b8d-9c11-7a6e5d4c0149';
 const STOCK_HASH = 'ab2529f526a30bff9a6f250e6eb81e415d66cc790a59c7f98d21a4ad14877de2';
-const VERSION = '1.5.0.4';
+const VERSIONS = ['1.5.0.4', '1.5.0.9'];
 const marker = '/* haro-bridge v1 P19-recent-narrative */';
 const code = /(```[\s\S]*?(?:```|$)|`[^`\r\n]*`)/.source;
 const label = /[ \t]*(?:自纠|自检|自我纠正|自我纠错|草稿修正|草稿自检|文风自检|文风检查|禁词检查|禁词审查|禁词自检|字数检查|手性检查|写手注|作者注|编按|SELF[- ]?(?:CHECK|CORRECTION)|WORD[- ]?CHECK|SUBSTRING[- ]?CHECK|BANNED[- ]?(?:WORD|PHRASE)[- ]?CHECK|AVOID[- ]?LIST)[ \t]*[:：]/.source;
@@ -29,7 +29,7 @@ function patchHistoryScript(source) {
     let text = source;
     function edit(anchor, replacement) {
         if (text.split(anchor).length !== 2) {
-            throw new Error('历史脚本与 1.5.0.4 不一致，已停止更新。请选用未修改历史脚本的 Haro 版。');
+            throw new Error('历史脚本与预期版本不一致，已停止更新。请选用未修改历史脚本的 Haro 版。');
         }
         text = text.replace(anchor, () => replacement);
     }
@@ -67,12 +67,12 @@ function patchHistoryScript(source) {
 // digest of the unescaped stock findRegex so user edits remain untouched.
 export function patchHistoryHandoff(preset, sha256) {
     const ext = preset?.extensions;
-    if (ext?.transam_console?.presetVersion !== VERSION) throw new Error('仅支持 TRANS-AM 1.5.0.4。');
+    if (!VERSIONS.includes(ext?.transam_console?.presetVersion)) throw new Error('仅支持 TRANS-AM 1.5.0.4 和 1.5.0.9。');
     const entries = ext.tavern_helper?.scripts;
     const histories = Array.isArray(entries) && entries.filter(s =>
         typeof s?.content === 'string' && s.content.includes('const compactPromptMessages =') &&
         s.content.includes('function computeHistoryCutoff(') && s.content.includes('P9-window-floors'));
-    if (histories?.length !== 1) throw new Error('未找到唯一的三红 Haro 历史脚本。请选用 1.5.0.4-haro。');
+    if (histories?.length !== 1) throw new Error('未找到唯一的三红 Haro 历史脚本。请选用已联动的 Haro 版。');
     const history = histories[0];
     const updated = patchHistoryMatching(patchHistoryScript(history.content));
     const historyChanged = history.content !== updated;
@@ -97,5 +97,5 @@ export async function upgradeHistoryFile(text) {
         hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
     }
     const report = patchHistoryHandoff(preset, () => hash);
-    return { ...report, filename: 'TRANS-AM-v1.5.0.4-haro.json', json: JSON.stringify(preset, null, 2) };
+    return { ...report, filename: 'TRANS-AM-v' + preset.extensions.transam_console.presetVersion + '-haro.json', json: JSON.stringify(preset, null, 2) };
 }

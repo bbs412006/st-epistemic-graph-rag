@@ -100,6 +100,10 @@ assert.equal(apply(data), undefined);
 assert.equal(JSON.stringify(data), twice);
 const normal = apply(make(), {pace: 'medium', guard: true});
 assert.match(normal.rule, /三红玩家保护/);
+assert.match(apply(make(), {guard: true, semi: true, auto: true}).rule, /三红玩家保护/);
+const semi = apply(make(), {semi: true, auto: true});
+assert.match(semi.rule, /半抢话.*承诺.*关键选择交还玩家.*未摘录的亲历仍有效/);
+assert.doesNotMatch(semi.rule, /代写范围只按三红授权/);
 assert.match(normal.text, /检票提示/);
 step('04 协同只执行一次，低速拦截推进，保护开关优先于代写');
 for (const m of [compact(f.fact, 3),compact(f.fact + '后来又改变了主意。'), {...compact(f.fact), __taHistoryCompacted: false}]) {
