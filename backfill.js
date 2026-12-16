@@ -665,12 +665,24 @@ export function extractAssistantStoryText(rawText, filterOrCompiled = null) {
 
 export function formatBackfillSkipSummary(diagnostics) {
     if (!diagnostics || !Array.isArray(diagnostics.skippedFloors) || !diagnostics.skippedFloors.length) return '';
+    // Counts are not floor numbers. Use the same zero-based # notation as
+    // the preview and keep progress messages bounded for long archives.
+    const groups = [
+        ['includeMissCount', '未命中正文包含规则', ['include_miss']],
+        ['includeEmptyCount', '命中包含规则但正文为空', ['include_empty']],
+        ['excludedEmptyCount', '排除后为空', ['exclude_empty', 'excluded_empty']],
+        ['defaultEmptyCount', '清理后为空', ['empty_after_default_strip']]
+    ];
     const parts = [];
-    if (diagnostics.includeMissCount > 0) parts.push(`${diagnostics.includeMissCount} 楼未命中正文包含规则`);
-    if (diagnostics.excludedEmptyCount > 0) parts.push(`${diagnostics.excludedEmptyCount} 楼排除后为空`);
-    if (diagnostics.defaultEmptyCount > 0) parts.push(`${diagnostics.defaultEmptyCount} 楼清理后为空`);
-    if (!parts.length) return `${diagnostics.skippedFloors.length} 楼内容为空`;
-    return parts.join('、');
+    for (const [key, reason, statuses] of groups) {
+        const count = diagnostics[key];
+        if (!(count > 0)) continue;
+        const ids = diagnostics.skippedFloors.filter(row => statuses.includes(row.status))
+            .map(row => row.floor ?? row.index).filter(Number.isInteger).sort((a,b) => a-b);
+        const where = ids.length ? `（#${ids.slice(0,6).join('、#')}${ids.length > 6 ? '…' : ''}）` : '';
+        parts.push(`${count} 条助手消息${reason}${where}`);
+    }
+    return parts.join('，') || `${diagnostics.skippedFloors.length} 条消息内容为空`;
 }
 
 function stripThinkingBlocks(raw) {
@@ -1060,14 +1072,15 @@ function recordBackfillSkip(diagnostics, index, result, message, role) {
         status,
         reason: result?.reason || '',
     });
-    if (status === 'include_miss' || status === 'include_empty') {
+    if (status === 'include_miss') {
         diagnostics.includeMissCount = (Number(diagnostics.includeMissCount) || 0) + 1;
+    } else if (status === 'include_empty') {
+        diagnostics.includeEmptyCount = (Number(diagnostics.includeEmptyCount) || 0) + 1;
     } else if (status === 'exclude_empty' || status === 'excluded_empty') {
         diagnostics.excludedEmptyCount = (Number(diagnostics.excludedEmptyCount) || 0) + 1;
     } else if (status === 'empty_after_default_strip') {
         diagnostics.defaultEmptyCount = (Number(diagnostics.defaultEmptyCount) || 0) + 1;
     }
-    diagnostics.summary = formatBackfillSkipSummary(diagnostics);
 }
 
 function invalidStoryFilterError(result) {
@@ -1093,17 +1106,16 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
         diag.storyFilterConfigured = compiledFilter.configured;
         diag.storyFilterErrors = [...compiledFilter.errors];
         if (!Array.isArray(diag.skippedFloors)) diag.skippedFloors = [];
-        for (const key of ['includeMissCount', 'excludedEmptyCount', 'defaultEmptyCount']) {
+        for (const key of ['includeMissCount', 'includeEmptyCount', 'excludedEmptyCount', 'defaultEmptyCount']) {
             if (!Number.isFinite(diag[key])) diag[key] = 0;
         }
-        diag.summary = formatBackfillSkipSummary(diag);
     }
     if (!isOnlyBook) {
         if (!compiledFilter.valid) throw invalidStoryFilterError(compiledFilter);
         const chatLen = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
         const maxGapIndex = tailReserve > 0 ? Math.max(0, chatLen - tailReserve) : chatLen;
         ctx.chat.forEach((m, i) => {
-            if (!m || i >= maxGapIndex || (!rawFirst && archived.has(i))) return;
+            if (!m || m.is_user || i >= maxGapIndex || (!rawFirst && archived.has(i))) return;
             if (hasManualHideMark(m) || ((m.is_system || m.is_hidden) && m.extra?.[GHOST_HIDE_META_KEY] !== true && !archived.has(i))) {
                 if (diag) (diag.hiddenFloors ??= []).push(i);
                 return;
@@ -1127,9 +1139,11 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
         });
     }
     if (diag) diag.summary = formatBackfillSkipSummary(diag);
-    // A joint summary cannot be split safely when one of its rows was excluded.
-    const selected = rawFirst && !isOnlyBook ? sources.filter(s => !archiveSources.has(s) ||
-        (s.refs.some(([i]) => !rawFloors.has(i)) && !s.refs.some(([i]) => excludedFloors.has(i)))) : sources;
+    // Keep all refs for fingerprint checks, but an input must never trigger
+    // a fallback to the entire summary. Explicit book mode reads summaries.
+    const selected = isOnlyBook ? sources : sources.filter(s => !archiveSources.has(s) ||
+        (s.refs.some(([i]) => !ctx.chat[i]?.is_user && !rawFloors.has(i)) &&
+            !s.refs.some(([i]) => excludedFloors.has(i))));
     return selected.filter(s => s.text.trim()).sort((a,b) => a.refs[0][0]-b.refs[0][0])
         .flatMap(s => splitSource(s, archiveSources.has(s) ? bookName : ''));
 }
@@ -1168,7 +1182,7 @@ export function previewBackfillFloor(message, storyFilter = null) {
         raw: text,
         text,
         reason: role === 'user'
-            ? '玩家输入始终保留，不应用正文提取规则'
+            ? '用户输入保留用于对话和检索，不应用正文提取规则，不单独回填'
             : '系统/旁白楼层保持原样，不应用正文提取规则',
         ok: true,
         status: role === 'user' ? 'user_preserved' : 'preserved',
@@ -2203,6 +2217,10 @@ export function assessTransamSourceCoverage(source, bookName, graph, chat = [], 
     const refs = source?.refs || [];
     const missingRefs = [];
     const emptyRealtimeFloors = [];
+    // Inputs bind an archive to its original turn, but are not independent
+    // extraction targets. Never turn an input-only source into evidence by
+    // vacuous coverage of an empty set of replies.
+    let unverifiedInput = false;
     for (const [floor, stamp] of refs) {
         const msg = chat?.[floor];
         if (!msg || stamp !== floorStamp(msg)) {
@@ -2210,16 +2228,22 @@ export function assessTransamSourceCoverage(source, bookName, graph, chat = [], 
             continue;
         }
         if (floors.has(floor) || completeRawFloor(floor, msg, stamp, graph, idx, compiled)) continue;
+        if (msg.is_user) {
+            unverifiedInput = true;
+            continue;
+        }
         // The summary itself can be retired after it was converted, but its
         // one fact cannot be used as proof of every available original floor.
         if (archiveComplete && !buildRawFloorSource(floor, msg, stamp, compiled).ok) continue;
         if (empty.has(floor)) emptyRealtimeFloors.push(floor);
         missingRefs.push([floor, stamp]);
     }
-    const allFloors = refs.length > 0 && missingRefs.length === 0;
+    const inputOnly = unverifiedInput && !archiveComplete && !missingRefs.length &&
+        refs.every(([floor]) => chat[floor]?.is_user);
+    const allFloors = !inputOnly && refs.length > 0 && missingRefs.length === 0;
     const realtime = allFloors && !archiveComplete;
     return {
-        status: archiveComplete ? 'backfill_converted' : realtime ? 'realtime_covered' :
+        status: inputOnly ? 'input_only' : archiveComplete ? 'backfill_converted' : realtime ? 'realtime_covered' :
             backfillPartialUnits > 0 ? 'partial' : 'pending',
         complete: archiveComplete || realtime,
         unitsCount: units.length,
@@ -2257,6 +2281,7 @@ export function assessFloorsRealtimeCoverage(floors, chat, graph, { requireKnowl
     const gapSet = new Set(invalidFloors);
     for (const [fl] of cov.missingRefs) gapSet.add(fl);
     return {
+        inputOnly: !invalidFloors.length && cov.status === 'input_only',
         covered: invalidFloors.length === 0 && cov.complete,
         gapFloors: [...gapSet].sort((a, b) => a - b),
         emptyRealtimeFloors: cov.emptyRealtimeFloors || []
@@ -2280,6 +2305,8 @@ export function planTransamGapSources(ctx, bookName, book, graph, {
 
     const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
     const planned = new Map();
+    // Different entries in the same batch can cite the same floor.
+    const rawByFloor = new Map();
     const eligible = unit => !attemptedKeys.has(unit.key) && !attemptedKeys.has(backfillAttemptId(unit)) &&
         !completeBackfillUnit(graph, unit, idx);
     for (const source of valid) {
@@ -2289,7 +2316,10 @@ export function planTransamGapSources(ctx, bookName, book, graph, {
         let fallback = false;
         let excluded = false;
         for (const [floor, stamp] of cov.missingRefs) {
-            const raw = buildRawFloorSource(floor, chat[floor], stamp, compiledFilter, diagnostics);
+            if (!rawByFloor.has(floor)) {
+                rawByFloor.set(floor, buildRawFloorSource(floor, chat[floor], stamp, compiledFilter, diagnostics));
+            }
+            const raw = rawByFloor.get(floor);
             if (!raw.ok) {
                 // A summary cannot be split into verified per-floor fragments.
                 // A single intentional exclusion disallows that whole fallback.
@@ -2313,6 +2343,7 @@ export function planTransamGapSources(ctx, bookName, book, graph, {
             }
         }
     }
+    if (diagnostics) diagnostics.summary = formatBackfillSkipSummary(diagnostics);
     return [...planned.values()].filter(s => s.text.trim()).sort((a, b) => a.refs[0][0] - b.refs[0][0]);
 }
 
@@ -2326,13 +2357,16 @@ export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge
 
     let backfillConverted = 0;
     let realtimeCovered = 0;
+    let inputOnlyUnits = 0;
     let partial = 0;
     const gapFloorSet = new Set();
     const emptyRealtimeSet = new Set();
 
     for (const source of valid) {
         const cov = assessTransamSourceCoverage(source, name, graph, chat, { requireKnowledge, index: idx, storyFilter });
-        if (cov.status === 'backfill_converted') {
+        if (cov.status === 'input_only') {
+            inputOnlyUnits += cov.unitsCount;
+        } else if (cov.status === 'backfill_converted') {
             backfillConverted += cov.unitsCount;
         } else if (cov.status === 'realtime_covered') {
             realtimeCovered += cov.unitsCount;
@@ -2345,7 +2379,7 @@ export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge
     }
 
     const converted = backfillConverted + realtimeCovered;
-    const pending = Math.max(0, units.length - converted - partial);
+    const pending = Math.max(0, units.length - inputOnlyUnits - converted - partial);
     const gapFloors = [...gapFloorSet].sort((a, b) => a - b);
     const emptyRealtimeFloors = [...emptyRealtimeSet].sort((a, b) => a - b);
 
@@ -2370,7 +2404,8 @@ export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge
         book: name,
         validSources: valid.length,
         verifiedBatches,
-        units: units.length,
+        units: units.length - inputOnlyUnits,
+        inputOnlyUnits,
         converted,
         backfillConverted,
         realtimeCovered,

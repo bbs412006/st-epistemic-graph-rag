@@ -189,8 +189,9 @@ try {
     source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 
     const makeChat = () => [
-        { is_user: true, name: 'Player', mes: '小王走进东侧仓库。' },
+        { is_user: false, name: 'Alice', mes: '小王走进东侧仓库。' },
         { is_user: false, name: 'Alice', mes: '小李锁上了大门。' },
+        { is_user: true, name: 'Player', mes: '那他们现在在哪里？' },
     ];
 
     const runBackfillScenario = async ({ skipRefusedSources, handler }) => {
@@ -283,6 +284,7 @@ try {
     });
     assert.equal(res5a.calls.length, 2);
     assert.equal(res5a.graphInstance.facts.size, 2);
+    assert.equal(res5a.graphInstance.coveredFloors.has(2), false, 'a trailing question is never an extraction target');
 
     // 5b. Batch fails even on escaped retry -> splits to single [batch[0]] and succeeds, then processes batch[1]
     const res5b = await runBackfillScenario({
@@ -752,7 +754,8 @@ try {
             const gBackfillCfg = { mode: 'openai-compatible', baseUrl: gBaseV1Beta, apiFormat: 'google', model: 'gemini-bf-retry' };
             setSessionApiKey('summary', gBackfillCfg, 'goog-test-key');
             const chat = [
-                { is_user: true, name: 'Player', mes: '小王走进东侧仓库。' },
+                { is_user: false, name: 'Alice', mes: '小王走进东侧仓库。' },
+                { is_user: true, name: 'Player', mes: '然后呢？' },
                 { is_user: false, name: 'Alice', mes: '小李锁上了大门。' },
             ];
             const context = {

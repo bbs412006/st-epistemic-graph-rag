@@ -256,9 +256,9 @@ function makeCoveredGraph(rawChat, skipFloors = new Set()) {
     const sources = planSources({ chatId: 'gap-test', chat: rawChat }, '', '', false);
     const sourceKeys = sources.map(s => s.key);
     assert.equal(sourceKeys.includes('eg-backfill:["chat",0]:0'), false, 'manual /hide floor must still be skipped');
-    assert.equal(sourceKeys.includes('eg-backfill:["chat",1]:0'), true, 'plugin-hidden floor 1 must remain in planSources');
+    assert.equal(sourceKeys.includes('eg-backfill:["chat",1]:0'), false, 'plugin hiding does not make user input a target');
     assert.equal(sourceKeys.includes('eg-backfill:["chat",2]:0'), true, 'plugin-hidden floor 2 must remain in planSources');
-    assert.equal(sourceKeys.includes('eg-backfill:["chat",3]:0'), true);
+    assert.equal(sourceKeys.includes('eg-backfill:["chat",3]:0'), false);
 }
 
 // 9. updateCoverage preserves realtime <ta_graph_delta> coveredFloors & coveredPairFloors

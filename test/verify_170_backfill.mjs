@@ -136,14 +136,19 @@ test('严格按来源楼的 Persona 绑定，跨身份归档、提交前切换�
     assert.notEqual(persona.id,first);
     assert.equal(backfillPersonaHint(graph,[book]),'');
     assert.equal(decode(raw,book).personaGrants,undefined);
-    const merged=await fill(raw,sources[0]);
+    assert.equal(sources.length,0,'用户输入不再产生独立回填任务');
+    // Older receipts can still mention a user row and must keep the
+    // floor-specific identity checks even after the planner stops sending it.
+    const legacy={key:'eg-backfill:["chat",0]:0',partIndex:0,text:'林舟：'+chat[0].mes,
+        refs:[[0,floorStamp(chat[0])]],stamp:'legacy',book:''};
+    const merged=await fill(raw,legacy);
     assert.equal(graph.personaKnowledgeAt(first).size,1);
     assert.equal(graph.personaKnowledgeAt(persona.id).size,0);
     graph.personaFloors.set(0,persona.id);
     assert.equal(applyBackfillPersonaGrants(graph,merged),0);
     assert.equal(graph.personaKnowledgeAt(persona.id).size,0);
     graph.personaFloors.set(0,null);
-    assert.equal(decode(raw,sources[0]).personaGrants,undefined);
+    assert.equal(decode(raw,legacy).personaGrants,undefined);
 });
 
 test('同一来源的推断依据编号随复用事实重映射，不允许缺失、自引用或无证据推断',async()=>{

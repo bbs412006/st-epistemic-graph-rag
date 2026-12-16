@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '1.8.5';
+const PANEL_VERSION = '1.8.6';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -1050,7 +1050,7 @@ function backfillTabHtml(state = {}) {
           <input type="radio" name="egm-mode" value="gap" ${mode === 'gap' ? 'checked' : ''}>
           <div class="egm-radio-body">
             <strong>智能补缺（推荐）</strong>
-            <span>优先用有效原文补缺，包括最近楼层和可核验的折叠楼。跳过已覆盖楼层，原文不足时再用归档。</span>
+            <span>优先用回复原文补缺，包括最近楼层和可核验的折叠楼。用户输入不单独回填。原文缺失时再用归档。</span>
           </div>
         </label>
         <label class="egm-radio-card ${mode === 'book' ? 'is-selected' : ''}">
@@ -1077,7 +1077,7 @@ function backfillTabHtml(state = {}) {
       <details class="egm-settings-card egm-fold-card" data-fold="extractRules">
         <summary class="egm-fold-summary">
           <span class="egm-section-title">${egIcon('adjust')}正文提取规则（可选）</span>
-          <span class="egm-fold-sub">同时用于实时建图与下一轮查询：仅助手楼层过滤，玩家输入原样保留</span>
+          <span class="egm-fold-sub">仅过滤助手回复。用户输入保留用于对话和检索，不单独回填。</span>
         </summary>
         <div class="egm-fold-body">
           <div class="egm-settings-grid">
@@ -1106,7 +1106,7 @@ function backfillTabHtml(state = {}) {
       <details class="egm-settings-card egm-fold-card" data-fold="floorPreview">
         <summary class="egm-fold-summary">
           <span class="egm-section-title">${egIcon('eye')}选楼预览（调试）</span>
-          <span class="egm-fold-sub">核对指定楼层在实时建图与检索查询中的实际正文（助手过滤、玩家原样）</span>
+          <span class="egm-fold-sub">按实际楼号核对提取结果，开场楼从 #0 开始。用户输入仅预览原文。</span>
         </summary>
         <div class="egm-fold-body">
           <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">
@@ -2946,6 +2946,7 @@ function formatBackfillPlan(plan) {
     ];
     for (const [key, label] of [
         ['plannedFloors', '计划补缺'], ['coveredFloors', '已覆盖，跳过'],
+        ['userFloors', '用户输入，不单独回填'],
         ['pendingFloors', '实时提取中或排队中'], ['hiddenFloors', '隐藏且无法核验'],
         ['emptyFloors', '无有效正文'], ['staleFloors', '来源失效，回填时将清理旧记录']
     ]) {
@@ -3008,7 +3009,7 @@ function updateFloorPreviewDom(panel, res = {}) {
             badgeEl.textContent = '已匹配提取';
         } else if (res.status === 'user_preserved') {
             badgeEl.className = 'egm-badge';
-            badgeEl.textContent = '玩家输入保留';
+            badgeEl.textContent = '用户输入 · 不单独回填';
         } else {
             badgeEl.className = 'egm-badge';
             badgeEl.textContent = '系统/默认保留';
@@ -3733,7 +3734,9 @@ async function handleClick(event) {
             curPanel?.querySelectorAll('[data-state="transamRawWrap"]').forEach(el => {
                 el.hidden = false;
             });
-            if (action === 'inspectTransam') {
+            if (report?.syncOutcome === 'input_only' || (action === 'inspectTransam' && !report?.units && report?.inputOnlyUnits && !report?.stale)) {
+                setNotice('归档仅含用户输入，无需单独回填', 'muted');
+            } else if (action === 'inspectTransam') {
                 if (report?.noBook) {
                     setNotice('✓ 基础联动诊断完成（当前聊天尚未绑定三红总结书）', 'ok');
                 } else if (!Number(report?.units)) {
@@ -3744,7 +3747,8 @@ async function handleClick(event) {
                     setNotice(`✓ 联动诊断完成：归档已全覆盖（${report.converted || 0}/${report.units}）`, 'ok');
                 }
             } else if (report?.gapFloors?.length && !['busy', 'aborted'].includes(report.syncOutcome)) {
-                setNotice(`仍有 ${report.gapFloors.length} 楼原文待补，请检查缺口楼号。`, 'warn');
+                const gaps = report.gapFloors;
+                setNotice(`仍有 ${gaps.length} 条回复待补（#${gaps.slice(0,6).join('、#')}${gaps.length > 6 ? '…' : ''}）`, 'warn');
             } else if (report?.syncOutcome === 'already_covered') {
                 setNotice('✓ 实时图谱已全覆盖，无需重复抽取', 'ok');
             } else if (report?.syncOutcome === 'synced') {
@@ -4746,8 +4750,8 @@ function renderBridgeBanner(panel, inspector) {
     if (ta.pendingSync) {
         const gapCount = Array.isArray(ta.pendingSync.gapFloors) ? ta.pendingSync.gapFloors.length : 0;
         const msgText = gapCount > 0
-            ? `📦 三红归档了 ${escapeHtml(String(ta.pendingSync.count || 0))} 楼，其中检测到 ${gapCount} 楼缺少实时图谱记录，是否一键仅补缺口？`
-            : `📦 三红刚完成大总结归档（${escapeHtml(String(ta.pendingSync.count || 0))} 楼），是否检查并补齐哈罗记忆库？`;
+            ? `📦 三红归档中有 ${gapCount} 条回复待补（#${escapeHtml(ta.pendingSync.gapFloors.slice(0,6).join('、#'))}${gapCount > 6 ? '…' : ''}），是否一键补缺？`
+            : `📦 三红刚完成大总结归档（共 ${escapeHtml(String(ta.pendingSync.count || 0))} 条消息），是否检查并补齐哈罗记忆库？`;
         rows.push(`<div class="egm-banner-row is-info">
           <span>${msgText}</span>
           <div class="egm-actions">
@@ -6217,7 +6221,7 @@ function refreshPanel(panel, state) {
     const taStatus = panel.querySelector('[data-state="transamStatus"]');
     if (taStatus) {
         taStatus.hidden = !ta?.report || Boolean(ta.report.noBook);
-        taStatus.textContent = taStatus.hidden ? '' : !ta.report.units ? '尚无有效归档单元' :
+        taStatus.textContent = taStatus.hidden ? '' : !ta.report.units ? (ta.report.inputOnlyUnits ? '仅含用户输入，无需单独回填' : '尚无有效归档单元') :
             transamFullyCovered(ta.report) ? '归档及原文已覆盖' : transamOutstanding(ta.report);
     }
     panel.querySelectorAll('[data-state="transamReport"]').forEach(el => {

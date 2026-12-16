@@ -1601,9 +1601,10 @@ function inferLatestSceneLocation(rawChat, maxFloor = Infinity) {
     return bestLoc;
 }
 
-function setMemoryProgress(text) {
+function setMemoryProgress(text, skipSummary = '') {
     memoryProgress = text;
-    jQuery('#eg_backfill_progress').text(text);
+    // The memory center has a separate skip hint. The sidebar has one line.
+    jQuery('#eg_backfill_progress').text(skipSummary ? `${text} · 跳过：${skipSummary}` : text);
     refreshMemoryPanel();
     syncHaroFab();
 }
@@ -3999,12 +4000,15 @@ function inspectBackfillSources(ctx, bookName, book, mode, snapshot, attemptedKe
         if (!unit.book) unit.swipe = chat[unit.refs[0][0]]?.swipe_id ?? 0;
         const source = resolveBackfillUnit(snapshot, unit, index);
         if (source.refs.some(([floor]) => pending.has(floor))) continue;
-        if (source.refs.every(([floor]) => realtime.has(floor)) || completeBackfillUnit(snapshot, source, index)) {
-            for (const [floor] of source.refs) covered.add(floor);
+        // A summary can cite both sides of a turn. Keep the full refs on
+        // the source for validation, but count only extraction targets.
+        const targets = onlyBook ? source.refs : source.refs.filter(([floor]) => !chat[floor]?.is_user);
+        if (targets.every(([floor]) => realtime.has(floor)) || completeBackfillUnit(snapshot, source, index)) {
+            for (const [floor] of targets) covered.add(floor);
             continue;
         }
         planned.push(source);
-        for (const [floor] of source.refs) missing.add(floor);
+        for (const [floor] of targets) missing.add(floor);
     }
 
     // Absence from a plan is never evidence of deletion. A filter, a missing
@@ -4031,15 +4035,18 @@ function inspectBackfillSources(ctx, bookName, book, mode, snapshot, attemptedKe
         for (const [floor] of old.refs || []) stale.add(floor);
     }
     const hidden = new Set(diagnostics.hiddenFloors);
-    const empty = [];
+    const empty = [], userFloors = [];
     for (let i = 0; i < chat.length; i++) {
-        if (!hidden.has(i) && !pending.has(i) && !missing.has(i) && !covered.has(i)) empty.push(i);
+        if (hidden.has(i) || pending.has(i) || missing.has(i) || covered.has(i)) continue;
+        if (!chat[i]?.is_user) empty.push(i);
+        else if (realtime.has(i)) covered.add(i);
+        else userFloors.push(i);
     }
     const sorted = floors => [...floors].sort((a, b) => a - b);
     const preview = {
         totalFloors: chat.length, plannedFloors: sorted(missing), staleFloors: sorted(stale),
         coveredFloors: sorted(covered).filter(i => !missing.has(i)), pendingFloors: sorted(pending),
-        hiddenFloors: sorted(hidden), emptyFloors: empty, archiveUnits: planned.filter(s => s.book).length
+        hiddenFloors: sorted(hidden), userFloors, emptyFloors: empty, archiveUnits: planned.filter(s => s.book).length
     };
     return { planned, index, obsolete, preview, diagnostics, storyFilter };
 }
@@ -4117,10 +4124,11 @@ async function startBackfill(mode = 'gap') {
     }
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     const job = backfillJob = { stop: false, chatId, controller };
+    lastBackfillDiagnostics = null;
     syncHaroBridgeState();
     setMemoryProgress('正在核对当前聊天的来源');
     const setProgress = text => {
-        if (backfillJob === job && getContext()?.chatId === chatId) setMemoryProgress(text);
+        if (backfillJob === job && getContext()?.chatId === chatId) setMemoryProgress(text, lastBackfillDiagnostics?.summary);
     };
     const active = () => !job.stop && backfillJob === job && activeGraphChatId === chatId && getContext()?.chatId === chatId;
     const abortErr = () => Object.assign(new Error('已停止生成'), { name: 'AbortError' });
@@ -4209,9 +4217,7 @@ async function startBackfill(mode = 'gap') {
             if (!batch.length && !obsolete.size) break;
             let decoded = [];
             if (batch.length) {
-                const skipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
-                const skipSuffix = skipSummary ? ` · 已跳过: ${skipSummary}` : '';
-                setProgress('提取中：已核验 ' + completed + ' 个来源，待处理 ' + eligible.length + ' 个，本批 ' + batch.length + ' 个…' + skipSuffix);
+                setProgress('提取中：已核验 ' + completed + ' 个来源，待处理 ' + eligible.length + ' 个，本批 ' + batch.length + ' 个…');
                 let activeBatch = batch;
                 let attemptRes = null;
                 let lastErr = null;
@@ -4343,7 +4349,7 @@ async function startBackfill(mode = 'gap') {
         const finalSkipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
         const finalSkipSuffix = finalSkipSummary ? `（跳过：${finalSkipSummary}）` : '';
         if (job.stop) {
-            setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复' + (finalSkipSummary ? ` · ${finalSkipSummary}` : ''));
+            setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');
             toast('已停止提取；已保存 ' + completed + ' 个来源，可恢复', 'info');
             recordMemoryOp(chatId, {
                 opType: 'backfill',
@@ -4358,13 +4364,13 @@ async function startBackfill(mode = 'gap') {
             partialCount && `未完整验证 ${partialCount} 个`,
             skippedRefusedCount && `跳过拒答 ${skippedRefusedCount} 个`,
         ].filter(Boolean);
-        const summary = `已核验 ${completed} 个来源` + (details.length ? '，' + details.join('，') + '，可再次补缺' : '') + finalSkipSuffix;
+        const summary = `已核验 ${completed} 个来源` + (details.length ? '，' + details.join('，') + '，可再次补缺' : '');
         setProgress(onlyBook && !bookName ? '当前聊天没有绑定大总结世界书，可选择智能补缺' : '回填结束，' + summary);
         if (completed || details.length) {
             recordMemoryOp(chatId, {
                 opType: 'backfill',
                 title: `老存档回填完成（${mode}）`,
-                summary,
+                summary: summary + finalSkipSuffix,
                 stats: { mode, completed, emptyCount, partialCount, skippedRefusedCount, aborted: false }
             });
         }
@@ -5348,7 +5354,7 @@ const wandActions = {
             !ctx.extensionSettings.disabledExtensions?.includes('connection-manager')
             ? manager.getSupportedProfiles().map(({ id, name }) => ({ id, name })) : [];
         const space = embedder.spaceId;
-        const skipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
+        const skipSummary = hasChat ? lastBackfillDiagnostics?.summary || '' : '';
         // Count both kinds in one pass. Vector binding can change without a
         // graph revision, so keep this local to one panel snapshot.
         let vectorCount = 0, legacyVectorCount = 0;
@@ -5370,7 +5376,7 @@ const wandActions = {
             keyStatus: Object.fromEntries(['summary','vector'].map(kind=>{ const c=s[kind+'Api']; return [kind,c?.mode==='openai-compatible' ? (c.savedApiKey ? '已永久保存' : (getSessionApiKey(kind,c) ? '已保存（当前会话）' : (validVault(c.vault) ? '旧加密密钥，需解锁或重新输入' : '未保存密钥'))) : '由酒馆管理或未启用']; })),
             settings: { ...s },
             skipSummary,
-            diagnostics: lastBackfillDiagnostics || null,
+            diagnostics: hasChat ? lastBackfillDiagnostics : null,
             summaryKey: s.summaryApi?.mode || 'tavern',
             vectorKey: s.vectorApi?.mode || 'disabled',
             transamSubApi: typeof readTransAmSummaryApiConfig === 'function' ? readTransAmSummaryApiConfig(globalThis) : null,
@@ -5576,7 +5582,13 @@ const wandActions = {
             pendingTransamSync?.chatId !== chatId && !detectTransAmPresence(getContext(), globalThis).busy;
         const before = await wandActions.inspectTransam();
         if (!before.units || (!before.pending && !before.stale && !before.partial && !before.gapFloors?.length)) {
-            return { ...before, syncOutcome: verified(before) ? 'already_covered' : 'unverified', syncCompleted: 0 };
+            const inputOnly = !before.units && before.inputOnlyUnits > 0 && !before.stale;
+            const syncOutcome = inputOnly ? 'input_only' : verified(before) ? 'already_covered' : 'unverified';
+            if (currentChatId() === chatId && !backfillJob && syncOutcome !== 'unverified') {
+                lastBackfillDiagnostics = null;
+                setMemoryProgress(inputOnly ? '归档仅含用户输入，无需单独回填' : '三红归档无需重复回填');
+            }
+            return { ...before, syncOutcome, syncCompleted: 0 };
         }
         const res = await startBackfill('transam_gaps');
         if (currentChatId() !== chatId || summaryBook(getContext()) !== book) {
@@ -7349,6 +7361,7 @@ jQuery(async () => {
                 const covCheck = floors.length > 0
                     ? findRealtimeGapFloorsSync(floors, ctx?.chat, graph, currentStoryFilter(getSettings()))
                     : { covered: false, gapFloors: [] };
+                if (covCheck.inputOnly) return;
                 if (covCheck.covered) {
                     recordMemoryOp(cid, {
                         opType: 'transam_batch',
@@ -7369,19 +7382,23 @@ jQuery(async () => {
                     gapFloors: covCheck.gapFloors,
                     at: Date.now()
                 };
+                const gaps = covCheck.gapFloors;
+                const gapHint = gaps.length
+                    ? `${gaps.length} 条回复待补（#${gaps.slice(0,6).join('、#')}${gaps.length > 6 ? '…' : ''}）`
+                    : '';
                 recordMemoryOp(cid, {
                     opType: 'transam_batch',
                     title: `三红大总结归档 · 批次 ${pendingTransamSync.batch || '?'}`,
-                    summary: `新增 ${pendingTransamSync.count} 楼归档${pendingTransamSync.gapFloors?.length ? `（检测到 ${pendingTransamSync.gapFloors.length} 楼缺口待补齐）` : '，等待同步到哈罗图谱'}`,
+                    summary: `新增 ${count} 条归档消息，${gapHint || '等待同步到哈罗图谱'}`,
                     stats: { batch: pendingTransamSync.batch, count: pendingTransamSync.count, gapCount: pendingTransamSync.gapFloors?.length || 0 }
                 });
                 syncHaroBridgeState();
                 refreshMemoryPanel();
                 syncHaroFab();
                 toast(
-                    pendingTransamSync.gapFloors?.length
-                        ? `三红新增归档（${pendingTransamSync.count} 楼），检测到 ${pendingTransamSync.gapFloors.length} 楼待补齐，可在哈罗记忆中心一键补缺`
-                        : `三红新增归档（${pendingTransamSync.count} 楼），可在哈罗记忆中心一键同步`,
+                    gapHint
+                        ? `三红新增归档，${gapHint}，可在哈罗记忆中心一键补缺`
+                        : `三红新增 ${count} 条归档消息，可在哈罗记忆中心一键同步`,
                     'info'
                 );
             },
@@ -7484,6 +7501,7 @@ jQuery(async () => {
                 backendSyncError = '';
                 lastProbeStatus = 'idle';
                 transamReport=null;
+                lastBackfillDiagnostics = null;
                 pendingTransamSync = null;
                 lastTokenBreakdown = null;
                 lastInterceptorSnapshot = null;

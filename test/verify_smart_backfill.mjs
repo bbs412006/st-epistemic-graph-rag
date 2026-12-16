@@ -96,7 +96,7 @@ async function fixture(n, withPreset = true) {
     await ready;
     const graph = vm.runInContext('graph', sandbox);
     return {
-        ctx, graph, settings, empty, actions,
+        ctx, graph, settings, empty, actions, requested,
         pending: vm.runInContext('silentExtractJobs', sandbox),
         reload: () => vm.runInContext('syncCurrentChatGraph()', sandbox),
         async preview(planned, covered) {
@@ -119,12 +119,14 @@ async function fixture(n, withPreset = true) {
     };
 }
 
-test('智能补缺检查全部玩家和回复，改变近期正文窗口不重提或删除', async () => {
+test('智能补缺按实际角色排除用户输入，改变近期正文窗口不重提或删除', async () => {
     const env = await fixture(20);
     for (let i = 0; i < 20; i += 2) env.ctx.chat[i] = { name: '阿宁', is_user: true, mes: quote(i), extra: {} };
     const before = structuredClone(env.ctx.chat);
-    const all = floors(20);
-    await env.preview(all, []);
+    const all = floors(20).filter(i => i % 2);
+    const plan = await env.preview(all, []);
+    assert.deepEqual([...plan.userFloors], floors(20).filter(i => !(i % 2)));
+    assert.deepEqual([...plan.emptyFloors], []);
     await env.run(all.map(quote));
     env.verify(all);
     for (const size of [4, 16]) {
@@ -223,7 +225,81 @@ test('后台仍持有当前回复和对应玩家原文时，预览与回填都�
     assert.deepEqual([...plan.pendingFloors], [1, 2]);
     await env.run([quote(0)]);
     env.pending.clear();
-    await env.preview([1,2], [0]);
+    await env.preview([2], [0]);
+});
+
+test('三红大总结混合归档按楼号报告开场白，重叠引用只算一次，用户楼不发请求', async () => {
+    const env = await fixture(3);
+    const {ctx, actions, settings} = env;
+    settings.includeTags = 'ta_zh';
+    ctx.chat[0].mes = '没有正文标签的开场白';
+    ctx.chat[1] = {name:'林舟',is_user:true,mes:'用户说的话',extra:{}};
+    archive(ctx, [0,1,2]);
+    const book = await ctx.loadWorldInfo();
+    book.entries[2] = structuredClone(book.entries[1]);
+    book.entries[2].extra[meta].index = 1;
+    const plan = await env.preview([2], []);
+    assert.deepEqual([...plan.userFloors],[1]);
+    assert.deepEqual([...plan.emptyFloors],[0]);
+    const report = await actions.syncTransam();
+    assert.deepEqual(env.requested.splice(0),[quote(2)]);
+    assert.deepEqual([...report.gapFloors],[0]);
+    assert.equal(actions.getState().skipSummary,'1 条助手消息未命中正文包含规则（#0）');
+    assert.doesNotMatch(actions.getState().progress,/未命中正文包含规则/,'回填状态卡只显示一次跳过提示');
+    assert.equal(actions.getState().diagnostics.skippedFloors.length,1);
+    assert.equal(env.graph.coveredFloors.has(1),false);
+    await env.run([], 'transam_gaps');
+    assert.equal(actions.getState().skipSummary,'1 条助手消息未命中正文包含规则（#0）');
+    ctx.chat[0].mes = row(0).mes;
+    archive(ctx,[0,1,2]);
+    assert.equal((await actions.syncTransam()).syncOutcome,'synced');
+    assert.deepEqual(env.requested.splice(0),[quote(0)]);
+    assert.equal(actions.getState().skipSummary,'');
+    assert.equal((await actions.syncTransam()).syncOutcome,'already_covered');
+    assert.equal(env.requested.length,0);
+});
+
+test('归档仅含用户楼时不产生补缺、空楼或虚假覆盖，也不删除原始摘要', async () => {
+    const env=await fixture(2);
+    const {ctx,actions,graph}=env;
+    ctx.chat.forEach(m => {m.is_user=true});
+    archive(ctx,[0,1]);
+    const plan = await env.preview([],[]);
+    assert.deepEqual([...plan.userFloors],[0,1]);
+    assert.deepEqual([...plan.emptyFloors],[]);
+    assert.equal(plan.archiveUnits,0);
+    await env.run([]);
+    const report=await actions.syncTransam();
+    assert.equal(report.syncOutcome,'input_only');
+    assert.equal(report.converted,0);
+    assert.equal(report.pending,0);
+    assert.deepEqual([...report.gapFloors],[]);
+    assert.deepEqual(env.requested,[]);
+    assert.equal(graph.coveredFloors.size,0);
+    const data={type:'normal',messages:[{role:'system',content:'[TRANS-AM CHAT EVENT ARCHIVE]\nSUMMARY\n\n阿宁外出。'}]};
+    await backfill.filterConvertedArchive(data,ctx,graph);
+    assert.ok(data.messages[0].content.includes('阿宁外出。'));
+});
+
+test('用户输入只作归档核验依据，不触发整段回退，真实助手第 1 楼仍应检查', async () => {
+    const env=await fixture(4);
+    const {ctx,actions,settings}=env;
+    settings.includeTags='ta_zh';
+    for(const i of [0,2,3])ctx.chat[i].is_user=true;
+    ctx.chat[1].mes='助手缺少正文标签';
+    archive(ctx,[0,1,2,3]);
+    await env.run([], 'transam_gaps');
+    assert.equal(actions.getState().skipSummary,'1 条助手消息未命中正文包含规则（#1）');
+    ctx.chat[1].mes=row(1).mes;
+    archive(ctx,[0,1,2,3]);
+    const plan=await env.preview([1],[]);
+    assert.equal(plan.archiveUnits,0);
+    await env.run([quote(1)]);
+    await env.run([], 'transam_gaps');
+    const book=await ctx.loadWorldInfo();
+    assert.equal(backfill.bookSources('summary',book,ctx.chat).length,1);
+    ctx.chat[2].mes='改写了用户原文';
+    assert.equal(backfill.bookSources('summary',book,ctx.chat).length,0);
 });
 
 test('手动隐藏优先于插件隐藏标记，兼容备选回复中的手动标记', async () => {

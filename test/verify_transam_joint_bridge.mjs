@@ -351,9 +351,18 @@ let syntheticConsole;
     // H7 + 统一覆盖账本：已由实时建图全覆盖的批次静默交接不弹待同步提醒；含缺口楼层的批次才产生 pendingSync（不自动调用模型）
     emitBridge('transam:big-summary-batch', { batch: 'b9_covered', floors: [0, 1], count: 2 });
     assert.equal(mountedActions.getState().inspector.transam.pendingSync, null, '实时图谱已全覆盖的批次应静默交接，不再弹待同步红点');
-    emitBridge('transam:big-summary-batch', { batch: 'b9', floors: [0, 1, 4], count: 3 });
+    assert.equal(graphInstance.coveredFloors.has(4), false);
+    emitBridge('transam:big-summary-batch', { batch: 'b9_user', floors: [4], count: 1 });
+    assert.equal(mountedActions.getState().inspector.transam.pendingSync, null, '纯用户输入批次不产生待同步提醒');
+    emitBridge('transam:big-summary-batch', { batch: 'b9_mixed', floors: [0, 1, 4], count: 3 });
+    assert.equal(mountedActions.getState().inspector.transam.pendingSync, null, '已核验回复和未覆盖输入混合时无需补用户楼');
+    context.chat.push({ is_user: false, name: '陆离', mes: '<ta_zh>陆离找到了旧航海图。</ta_zh>' });
+    emitBridge('transam:big-summary-batch', { batch: 'b9', floors: [0, 1, 4, 5], count: 4 });
     assert.equal(mountedActions.getState().inspector.transam.pendingSync?.batch, 'b9');
-    assert.deepEqual(Array.from(mountedActions.getState().inspector.transam.pendingSync?.gapFloors || []), [4]);
+    assert.deepEqual(Array.from(mountedActions.getState().inspector.transam.pendingSync.gapFloors), [5],
+        '混合批次只补未覆盖的助手楼，不依赖楼号奇偶');
+    assert.equal(graphInstance.coveredFloors.has(4), false, '不补用户楼不能把用户原文标记为已核验');
+    context.chat.pop();
     mountedActions.dismissPendingSync();
     assert.equal(mountedActions.getState().inspector.transam.pendingSync, null);
 
@@ -579,14 +588,14 @@ let syntheticConsole;
         context.loadWorldInfo = async () => book4;
         await handlers.get('chat_changed')();
         graphInstance.registerNpc('沈星');
-        context.generateRaw = async () => {
+        context.generateRaw = async ({prompt}) => {
+            const { sources } = JSON.parse(prompt);
+            assert.deepEqual(sources.map(s => s.floors), [[1]], '单人物补缺只需核对助手楼');
+            assert.doesNotMatch(prompt, /开场白/);
             // 模拟在途删掉第 0 楼，m1 从楼 1 平移到楼 0（稳定 stamp 没变但 refs 从 [[1,...]] 变成 [[0,...]]）
             context.chat.splice(0, 1);
             return JSON.stringify({
-                items: [
-                    { source: 0, memories: [] },
-                    { source: 1, memories: [{ content: '沈星拿到青铜徽章', quote: '沈星拿到青铜徽章', sourceType: 'ACTOR' }] }
-                ]
+                items: [{ source: 0, memories: [{ content: '沈星拿到青铜徽章', quote: '沈星拿到青铜徽章', sourceType: 'ACTOR' }] }]
             });
         };
         await assert.rejects(() => mountedActions.repairNpc('沈星', 'full'), /删楼|换页|编辑/, '#4: 在途删楼导致 refs 偏移时必须拒绝按旧下标落盘');

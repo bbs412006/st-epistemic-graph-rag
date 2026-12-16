@@ -75,7 +75,12 @@ function makeMockStorage() {
     const r0 = backfill.inspectTransamArchive(ctx, 'TA-Cov-Book', book, g, { requireKnowledge: true });
     assert.equal(r0.converted, 0);
     assert.equal(r0.pending, 2);
-    assert.deepEqual(r0.gapFloors, [0, 1, 2, 3]);
+    assert.deepEqual(r0.gapFloors, [1, 3], 'only replies are independent backfill targets');
+    assert.deepEqual(backfill.bookSources('TA-Cov-Book', book, chat).map(s => s.refs),
+        [[[0, s0], [1, s1]], [[2, s2], [3, s3]]], 'archive provenance still includes the original player inputs');
+    const editedInput = chat.map((row, i) => i === 2 ? { ...row, mes: '别去地下室。' } : row);
+    assert.deepEqual(backfill.bookSources('TA-Cov-Book', book, editedInput).map(s => s.refs),
+        [[[0, s0], [1, s1]]], 'an edited input invalidates its entire mixed archive entry');
 
     // (b) Anti-empty-coverage trap: floor 1 has coveredFloors stamp + realtime event with 0 facts on long prose (>=200 chars)
     await g.ingestEvent({
@@ -100,7 +105,7 @@ function makeMockStorage() {
     assert.equal(rHalf.realtimeCovered, 1, 'B1 must now be counted as realtimeCovered');
     assert.equal(rHalf.converted, 1);
     assert.equal(rHalf.pending, 1, 'only B2 should remain pending');
-    assert.deepEqual(rHalf.gapFloors, [2, 3], 'gapFloors should only list B2 floors');
+    assert.deepEqual(rHalf.gapFloors, [3], 'only the B2 reply remains to be filled');
 
     // (d) filterConvertedArchive in compatible mode removes B1 (realtime_covered!) while keeping B2 fallback
     const outgoing = {
@@ -116,25 +121,22 @@ function makeMockStorage() {
     assert.ok(!outgoing.messages[0].content.includes('灯塔暗格找到青铜钥匙'), 'realtime-covered B1 must be removed from outbound prompt');
     assert.ok(outgoing.messages[0].content.includes('地下室发现旧航海账簿'), 'uncovered B2 must remain as fallback');
 
-    // (e) planTransamGapSources plans ONLY gap floors [2, 3] as first-hand ['chat', floor] sources, skipping B1 completely!
+    // (e) B2 retains both archive references, but only its reply is sent.
     const gapSources = backfill.planTransamGapSources(ctx, 'TA-Cov-Book', book, g, { requireKnowledge: true });
-    assert.equal(gapSources.length, 2, 'gap planner must plan only missing floors 2 and 3');
-    assert.ok(gapSources.every(s => s.key.includes('["chat",')), 'gap planner must prefer first-hand raw chat floors when originals exist');
-    assert.deepEqual(gapSources.map(s => s.refs[0][0]), [2, 3]);
+    assert.equal(gapSources.length, 1);
+    const [reply] = gapSources;
+    assert.ok(reply.key.includes('["chat",3]'));
+    assert.deepEqual(reply.refs, [[3, s3]]);
+    assert.equal(reply.text, '沈星：' + chat[3].mes);
 
-    // (f) After gap floor 2 & 3 get first-hand raw backfill events, whole archive is complete with 0 pending!
+    // (f) The reply completes the gap without certifying a separate user fact.
     await g.ingestEvent({
-        event: { id: gapSources[0].key, messageId: 2, participants: ['沈星'], backfill: { stamp: gapSources[0].stamp, refs: [[2, s2]], book: '', usable: true } },
-        facts: [{ id: 'f_gap_2', content: '玩家询问地下室里有什么。', entities: ['地下室'] }],
-        epistemicGrants: [{ npcId: '沈星', factId: 'f_gap_2', sourceType: 'WITNESS' }]
-    }, { skipEmbedding: true });
-    await g.ingestEvent({
-        event: { id: gapSources[1].key, messageId: 3, participants: ['沈星'], backfill: { stamp: gapSources[1].stamp, refs: [[3, s3]], book: '', usable: true } },
+        event: { id: reply.key, messageId: 3, participants: ['沈星'], backfill: { stamp: reply.stamp, refs: reply.refs, book: '', usable: true } },
         facts: [{ id: 'f_gap_3', content: '沈星在地下室发现泛黄航海账簿。', entities: ['沈星', '航海账簿'] }],
         epistemicGrants: [{ npcId: '沈星', factId: 'f_gap_3', sourceType: 'ACTOR' }]
     }, { skipEmbedding: true });
-    g.coveredFloors.set(2, s2);
-    g.coveredFloors.set(3, s3);
+    backfill.updateCoverage(g, gapSources, { chat });
+    assert.deepEqual([...g.coveredFloors.keys()].sort(), [0, 1, 3], 'preserve the verified realtime pair, not the unverified input');
 
     const rAll = backfill.inspectTransamArchive(ctx, 'TA-Cov-Book', book, g, { requireKnowledge: true });
     assert.equal(rAll.pending, 0, 'after gap floors filled, pending must drop to 0');
@@ -152,7 +154,8 @@ function makeMockStorage() {
     };
     const rEdited = backfill.inspectTransamArchive(ctx, 'TA-Cov-Book', bookEdited, g, { requireKnowledge: true });
     assert.equal(rEdited.pending, 1, 'editing floor 1 must immediately invalidate realtime coverage for B1');
-    assert.deepEqual(rEdited.gapFloors, [0, 1], 'an edited response cannot certify the preceding player action');
+    assert.deepEqual(rEdited.gapFloors, [1], 'an edited reply becomes a gap without scheduling its player input');
+    assert.deepEqual([...backfill.effectiveRealtimeFloors(g, chat)], [], 'an edited response cannot certify the preceding player action');
 }
 
 // =========================================================================
@@ -1007,6 +1010,7 @@ function makeMockStorage() {
     g6.coveredFloors.set(1, st6b);
     taEventListeners.get('transam:big-summary-batch')({ detail: { chatId: 'codex6-chat', batch: 'b_nogrant', floors: [0, 1] } });
     assert.ok(actions6.getState().inspector.transam.pendingSync, '#7 [P2]: fact without NPC knowledge grant must NOT suppress sync reminder');
+    assert.deepEqual(Array.from(actions6.getState().inspector.transam.pendingSync.gapFloors), [1]);
 
     // Now grant knowledge to 沈星
     g6.grantKnowledge({ npcId: '沈星', factId: 'f6_nogrant', sourceType: 'ACTOR', learnedAtMsg: 1 });
@@ -1122,8 +1126,8 @@ function makeMockStorage() {
     await record({ id: summary.key, messageId: 2,
         backfill: { book: 'B', refs, stamp: summary.stamp, usable: true, archiveComplete: true } });
     assert.equal(backfill.inspectTransamArchive(ctx, 'B', book, graph).backfillConverted, 1);
-    assert.deepEqual(gaps(), [0, 1, 2], 'one grant from a summary cannot certify its three raw floors');
-    assert.deepEqual(plan().map(u => u.refs[0][0]), [0, 1, 2]);
+    assert.deepEqual(gaps(), [1, 2], 'one grant from a summary cannot certify either raw reply');
+    assert.deepEqual(plan().map(u => u.refs[0][0]), [1, 2]);
     backfill.updateCoverage(graph, [summary], { chat });
     assert.equal(graph.coveredFloors.size, 0);
     await record({ id: 'first', messageId: 1, floorStamp: refs[1][1], userStamp: refs[0][1],
@@ -1164,7 +1168,8 @@ function makeMockStorage() {
     // A failed raw unit does not force every other missing one to fall back.
     graph.events.get('first').coverageComplete = false;
     const planned = plan();
-    assert.deepEqual(plan([planned[0].key]).map(s => s.refs[0][0]), [1, 2]);
+    assert.deepEqual(planned.map(s => s.refs[0][0]), [1, 2]);
+    assert.deepEqual(plan([planned[0].key]).map(s => s.refs[0][0]), [2]);
     assert.equal(plan([planned[0].key]).every(u => !u.book), true);
 }
 

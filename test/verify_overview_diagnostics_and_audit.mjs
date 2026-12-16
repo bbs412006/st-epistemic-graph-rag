@@ -43,8 +43,9 @@ import {bootHarness} from './host_fixture.mjs';
     await h.panel.dispatch('click', h.panel.querySelector('[data-tabpanel="overview"] [data-action="inspectTransam"]'));
     const syncBtnsGap = h.panel.querySelectorAll('[data-action="syncTransam"]');
     assert.deepEqual(syncBtnsGap.map(b => b.disabled), [false, false, false]);
-    assert.equal(syncBtnsGap[1].textContent, '补齐 2 个缺口楼层', 'overview sync button label must update');
-    assert.equal(syncBtnsGap[2].textContent, '补齐 2 个缺口楼层', 'settings sync button label must update');
+    assert.equal(syncBtnsGap[1].textContent, '补齐 1 个缺口楼层', 'overview should only count the reply');
+    assert.equal(syncBtnsGap[2].textContent, '补齐 1 个缺口楼层', 'settings should only count the reply');
+    assert.match(h.panel.querySelector('[data-state="bridgeBanner"]').textContent,/1 条回复待补（#1）/);
 }
 
 // 3. Overview in-place diagnostics visibility when archive gaps exist (no fake "一切正常")
@@ -68,7 +69,8 @@ import {bootHarness} from './host_fixture.mjs';
     assert.ok(h.panel.querySelector('[data-state="overviewTaProgressMeta"]').textContent.includes('0/2'));
     assert.ok(h.panel.querySelector('[data-state="overviewTaPills"]').textContent.includes('归档交接：0/2'));
     const todos = h.panel.querySelector('[data-state="overviewTodos"]').textContent;
-    assert.ok(todos.includes('待补三红归档单元') && todos.includes('缺口 4 楼'), 'overviewTodos must report pending gaps instead of claiming all ok');
+    assert.ok(todos.includes('待补三红归档单元') && todos.includes('缺口 2 楼'), 'overviewTodos must report pending reply gaps');
+    assert.match(todos, /#1, #3/);
     assert.equal(h.panel.querySelector('[data-tab-dot="overview"]').hidden, false, 'overview tab dot must light up on pending gaps');
 }
 

@@ -253,13 +253,13 @@ assert.throws(() => decodeBatch(JSON.stringify({
     const storyPlanned = planSources(storyCtx, '', null, false, { storyFilter, diagnostics: diag });
     const storyText = key => storyPlanned.find(s => s.key.includes(JSON.stringify(['chat', key])))?.text || '';
 
-    assert.equal(storyText(0), '玩家：我在医院门口等林护士。', 'player input is preserved verbatim');
+    assert.equal(storyText(0), '', 'player input is never a standalone backfill source');
     assert.match(storyText(1), /医院三楼走廊的灯管一闪一闪/, 'hospital scene extracted from include tag');
     assert.doesNotMatch(storyText(1), /ta_status|hp/, 'status payload is excluded from hospital scene');
     assert.match(storyText(2), /码头的雨越下越大/, 'dock scene extracted from include tag');
     assert.doesNotMatch(storyText(2), /他其实很害怕|ta_npc_inner/, 'npc inner payload is excluded from dock scene');
     assert.equal(storyText(3), '旁白：车站广播响起：开往北城的列车即将进站。', 'station scene extracted by include regex');
-    assert.equal(storyText(4), '玩家：那我先去码头找老周。', 'player history-window backup text is reused via rowData');
+    assert.equal(storyText(4), '', 'restored player input is not a standalone backfill source');
     assert.equal(storyText(5), '', 'assistant floor without any include match is skipped');
     assert.equal(diag.skippedFloors.length, 1, 'skipped floor is recorded for diagnostics');
     assert.equal(diag.skippedFloors[0].index, 5, 'diagnostics record the exact floor index');
@@ -269,7 +269,7 @@ assert.throws(() => decodeBatch(JSON.stringify({
     assert.equal(storyPlanned.every(s => s.text.trim()), true, 'every planned source still has content');
 
     assert.equal(diag.summary, formatBackfillSkipSummary(diag), 'diagnostics summary delegates to formatBackfillSkipSummary');
-    assert.match(diag.summary, /1 楼未命中正文包含规则/, 'summary reports the include-miss floor');
+    assert.equal(diag.summary, '1 条助手消息未命中正文包含规则（#5）');
 
     // Excluded-to-empty and default-strip-to-empty diagnostics
     const excludedDiag = {};
@@ -277,19 +277,24 @@ assert.throws(() => decodeBatch(JSON.stringify({
         storyFilter: { includeTags: 'story', excludeRegex: '仅正文' }, diagnostics: excludedDiag,
     });
     assert.equal(excludedDiag.excludedEmptyCount, 1, 'exclude-empty floor is counted');
-    assert.match(excludedDiag.summary, /1 楼排除后为空/, 'exclude-empty floor appears in summary');
+    assert.equal(excludedDiag.summary, '1 条助手消息排除后为空（#0）');
 
     const defaultDiag = {};
     planSources({ chatId: 'c2', chat: [{ name: '旁白', mes: '<ta_status>{"hp":80}</ta_status>' }] }, '', null, false, { diagnostics: defaultDiag });
     assert.equal(defaultDiag.defaultEmptyCount, 1, 'default strip to empty is counted');
-    assert.match(defaultDiag.summary, /1 楼清理后为空/, 'default-empty floor appears in summary');
+    assert.equal(defaultDiag.summary, '1 条助手消息清理后为空（#0）');
+
+    const emptyDiag = {};
+    planSources({chat:[{mes:'<story> </story>'}, {is_user:true,mes:'无标签'}, {mes:'没有正文'}]},
+        '', null, false, {storyFilter:{includeTags:'story'},diagnostics:emptyDiag});
+    assert.equal(emptyDiag.summary,'1 条助手消息未命中正文包含规则（#2），1 条助手消息命中包含规则但正文为空（#0）');
 
     // Preview: player/system pass through, assistant obeys rules, history backups reused
     const playerPreview = previewBackfillFloor(storyChat[0], storyFilter);
     assert.equal(playerPreview.raw, storyChat[0].mes, 'preview raw is the original player text');
     assert.equal(playerPreview.text, storyChat[0].mes, 'preview keeps player text unchanged');
     assert.equal(playerPreview.status, 'user_preserved', 'preview marks player floors as preserved');
-    assert.match(playerPreview.reason, /玩家输入始终保留/, 'preview explains player preservation');
+    assert.match(playerPreview.reason, /用户输入保留.*不单独回填/, 'preview explains player preservation');
 
     const backupPreview = previewBackfillFloor(storyChat[4], storyFilter);
     assert.equal(backupPreview.raw, '那我先去码头找老周。', 'preview resolves history-window backup via rowData');
@@ -331,10 +336,10 @@ assert.throws(() => decodeBatch(JSON.stringify({
         'book-only planning does not depend on story rules'
     );
 
-    // Unconfigured planning remains byte-identical to the legacy strip path
+    // Even without include tags only the reply becomes a raw extraction task.
     const legacyCtx = { chatId: 'legacy', chat: [{ is_user: true, name: '玩家', mes: '去车站。' }, { name: '旁白', mes: '车站的钟敲了七下。<ta_graph_delta>{}</ta_graph_delta>' }] };
     const legacyPlanned = planSources(legacyCtx, '', null, false);
-    assert.equal(legacyPlanned.find(s => s.key.includes(JSON.stringify(['chat', 0])))?.text, '玩家：去车站。', 'legacy player input is unchanged');
+    assert.deepEqual(legacyPlanned.map(s=>s.refs[0][0]), [1]);
     assert.equal(legacyPlanned.find(s => s.key.includes(JSON.stringify(['chat', 1])))?.text, '旁白：车站的钟敲了七下。', 'legacy assistant strip is unchanged');
 }
 

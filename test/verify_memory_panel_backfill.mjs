@@ -82,17 +82,17 @@ const resUser = previewBackfillFloor(userMsg, { includeTags: 'story' });
 assert.equal(resUser.ok, true);
 assert.equal(resUser.status, 'user_preserved');
 assert.equal(resUser.text, '我推开大门。');
-assert.match(resUser.reason, /玩家输入始终保留/);
+assert.match(resUser.reason, /用户输入保留.*不单独回填/);
 
 // Diagnostics formatting
 const testDiag = {
-    skippedFloors: [{ index: 1, reason: '未命中' }, { index: 3, reason: '排除后为空' }],
+    skippedFloors: [{ index: 0, status:'include_miss' }, { index: 3, status:'excluded_empty' }],
     includeMissCount: 1,
     excludedEmptyCount: 1,
     defaultEmptyCount: 0
 };
 const summary = formatBackfillSkipSummary(testDiag);
-assert.equal(summary, '1 楼未命中正文包含规则、1 楼排除后为空', 'formatBackfillSkipSummary works as expected');
+assert.equal(summary, '1 条助手消息未命中正文包含规则（#0），1 条助手消息排除后为空（#3）');
 
 // 3. Dispatch the real panel handlers. Stub only the host dialog, DOM fields and read-only action.
 const state = { hasChat: true, mode: 'gap', inspector: { chatId: 'A' }, backfillRevision: 1, settings: { includeTags: 'story' } };
@@ -140,6 +140,7 @@ assert.match(plan.textContent, /隐藏.*#5/);
 assert.match(plan.textContent, /无有效正文.*#6/);
 assert.match(plan.textContent, /实时提取.*#7–#8/);
 assert.match(plan.textContent, /来源失效.*#9/);
+assert.match(ui.formatBackfillPlan({...sample,userFloors:[12,13],totalFloors:14}), /用户输入，不单独回填.*#12–#13/);
 refresh();
 assert.equal(plan.hidden, false, 'ordinary refresh preserves a current preview');
 state.settings.includeTags = 'prose';
