@@ -450,6 +450,8 @@ function roleRelationsHtml(inspector, from, relations, locked) {
     const labels = new Map((inspector.npcs || []).map(n => [n.id, n.name || n.id]));
     if (inspector.persona) labels.set(inspector.persona.id, inspector.persona.name);
     const label = id => escapeHtml(labels.get(id) || personLabel(id));
+    const isPersona = inspector.persona?.id === from;
+    const noTargets = isPersona && !inspector.npcs?.length;
     const rows = (relations || []).map(r => `<div class="egm-rel-row">
         <span><strong>${label(from)} → ${label(r.target)}</strong>${r.stance ? ` · <span class="egm-badge">${escapeHtml(r.stance)}</span>` : ''}
             ${r.trust ? ` · 信任 ${escapeHtml(r.trust)}` : ''}${r.note ? `<span class="egm-rel-note">${escapeHtml(r.note)}</span>` : ''}
@@ -457,12 +459,12 @@ function roleRelationsHtml(inspector, from, relations, locked) {
         <button type="button" class="menu_button egm-btn-sm" data-action="editRelation" data-from="${escapeHtml(from)}" data-target="${escapeHtml(r.target)}" ${locked ? 'disabled' : ''}>编辑</button>
       </div>`).join('');
     return `<div class="egm-profile-head">
-      <strong class="egm-section-title">单向关系</strong>
+      <strong class="egm-section-title">${isPersona ? '人际关系' : '单向关系'}</strong>
       <div class="egm-actions">
         <button type="button" class="egm-pill-btn" data-action="openRoleChart" data-focus-id="${escapeHtml(from)}">关系图</button>
-        <button type="button" class="menu_button egm-btn-sm" data-action="addRelation" data-from="${escapeHtml(from)}" ${locked ? 'disabled' : ''}>＋ 添加</button>
+        <button type="button" class="menu_button egm-btn-sm" data-action="addRelation" data-from="${escapeHtml(from)}" ${locked || noTargets ? 'disabled' : ''}>＋ 添加</button>
       </div>
-    </div>${rows || '<div class="egm-hint-text">尚未记录本人对他人的看法。</div>'}`;
+    </div>${rows || `<div class="egm-hint-text">${noTargets ? '添加角色后可记录主角对他们的看法。' : '尚未记录本人对他人的看法。'}</div>`}`;
 }
 
 
@@ -471,11 +473,6 @@ function memoriesTabHtml() {
       <div class="egm-settings-card egm-add-npc-card" data-wb="npcManagement" data-open="${addNpcOpen ? 'true' : 'false'}">
         <div class="egm-actions"><input class="text_pole" type="text" maxlength="120" data-wb="newNpcName" placeholder="输入重要角色名（可重新登记已删除角色）"><button type="button" class="menu_button" data-action="addNpc">添加人物</button><button type="button" class="menu_button egm-btn-sm egm-compact-only" data-action="toggleAddNpc" title="收起新增人物栏">收起</button></div>
         <div class="egm-hint-text" data-wb="excludedNpcList"></div>
-      </div>
-      <div class="egm-persona-row" data-wb="personaRow" hidden>
-        <span>主角</span>
-        <button class="egm-npc-pill" data-action="selectPersona" data-wb="personaPill" type="button"></button>
-        <button class="egm-pill-btn" data-action="openRoleChart" type="button">关系图</button>
       </div>
       <div class="egm-empty-hero" data-wb="emptyState" hidden>
         <div class="egm-empty-icon" aria-hidden="true">✦</div>
@@ -488,15 +485,17 @@ function memoriesTabHtml() {
       </div>
       <div class="egm-memories-workspace" data-wb="activeState">
         <div class="egm-npc-picker">
-          <div class="egm-npc-pills" data-wb="npcPills" role="group" aria-label="切换角色"></div>
+          <div class="egm-npc-pills" data-wb="npcPills" role="group" aria-label="切换角色">
+            <button class="egm-npc-pill" data-action="selectPersona" data-wb="personaPill" type="button" hidden></button>
+            <div class="egm-npc-track" data-wb="npcTrack"></div>
+          </div>
           <button type="button" class="egm-npc-pill egm-npc-add-pill egm-compact-only" data-action="toggleAddNpc" title="手动登记新角色" hidden>＋ 新增</button>
         </div>
         <select class="text_pole" data-wb="npcSelect" hidden></select>
         <section class="egm-memories-workspace" data-wb="personaWorkspace" hidden>
           <div class="egm-settings-card" data-wb="personaProfile"></div>
           <div class="egm-settings-card" data-wb="roleRelations"></div>
-          <div class="egm-settings-card" data-wb="personaCommitments" hidden></div>
-          <div class="egm-memories-workspace" data-wb="personaMemories"></div>
+          <div class="egm-settings-card" data-wb="personaMemories"></div>
         </section>
         <div class="egm-memories-workspace" data-wb="npcWorkspace">
         <div class="egm-npc-compact-bar egm-compact-only" data-wb="npcCompactBar">
@@ -1736,7 +1735,7 @@ function syncRoleChat(panel, inspector) {
     closeRelationEditor();
     changeRoleDraft(panel, '', '');
     selectPanelRole('', inspector);
-    rolePersonaRow(panel, null);
+    updatePersonaPill(panel, null);
     clearPersonaDetails(panel);
     memorySearchQuery = '';
     memoryFilter = 'all';
@@ -1779,49 +1778,46 @@ function readRole(inspector, id) {
 }
 
 function clearPersonaDetails(panel) {
-    for (const key of ['personaProfile','roleRelations','personaCommitments','personaMemories']) {
+    for (const key of ['personaProfile','roleRelations','personaMemories']) {
         const el = panel.querySelector(`[data-wb="${key}"]`);
         if (el) el.textContent = '';
     }
 }
 
-function rolePersonaRow(panel, persona) {
-    const row = panel.querySelector('[data-wb="personaRow"]');
-    if (!row) return;
-    row.hidden = !persona;
-    const pill = row.querySelector('[data-wb="personaPill"]');
+function updatePersonaPill(panel, persona) {
+    const pill = panel.querySelector('[data-wb="personaPill"]');
     if (!pill) return;
     const active = Boolean(persona && selectedPersonaId === persona.id);
-    const shortcut = row.querySelector('[data-action="openRoleChart"]');
-    if (shortcut) shortcut.hidden = active;
+    pill.hidden = !persona;
     pill.classList.toggle('is-active', active);
     pill.setAttribute('aria-pressed', String(active));
-    pill.innerHTML = persona ? `${escapeHtml(persona.name)} <span class="egm-pill-count">${Number(persona.memoryCount) || 0}</span>` : '';
+    const count = Number(persona?.memoryCount) || 0;
+    pill.title = persona ? `${persona.name} · 特殊认知 ${count} 条` : '';
+    pill.innerHTML = persona ? `<span class="egm-persona-label"><span>${escapeHtml(persona.name.replace(/（user）$/, ''))}</span>（user）</span><span class="egm-pill-count">${count}</span>` : '';
 }
 
 function renderPersona(panel, state) {
-    const data = actions.inspectPersona?.();
+    const data = actions.inspectPersona?.({specialOnly:true});
     const node = key => panel.querySelector(`[data-wb="${key}"]`);
     const profile = node('personaProfile');
     const list = node('personaMemories');
-    const promises = node('personaCommitments');
     const relations = node('roleRelations');
     if (!data || data.id !== selectedPersonaId) {
+        clearPersonaDetails(panel);
         profile.textContent = '主角身份已变化，请重新选择。';
-        for (const el of [list, promises, relations]) el.textContent = '';
         return;
     }
     const esc = escapeHtml;
     const memories = data.memories || [];
-    profile.innerHTML = `<div class="egm-profile-head"><strong class="egm-section-title">${esc(data.name)}</strong>
-        <button class="egm-pill-btn" data-action="matrixFocusRole" data-npc-id="${esc(data.id)}" type="button">知情矩阵</button></div>
-        ${data.description ? `<div class="egm-persona-text">${esc(data.description)}</div>` : ''}`;
+    profile.innerHTML = `<div class="egm-profile-head"><strong class="egm-section-title">人物档案</strong>
+        <span class="egm-persona-name">${esc(data.name)}</span></div>
+        ${data.description ? `<div class="egm-persona-text">${esc(data.description)}</div>`
+            : '<div class="egm-hint-text">可在酒馆的用户角色设置中填写人物介绍。</div>'}`;
     relations.innerHTML = roleRelationsHtml(state.inspector, data.id, data.relations, state.running);
     const items = data.commitments || [];
-    promises.hidden = !items.length;
-    promises.innerHTML = items.length ? `<strong class="egm-section-title">已知约定</strong>${items.map(c =>
-        `<div class="egm-cmt-row"><span>${esc(c.content)}</span><small>${c.status === 'fulfilled' ? '已兑现' : c.status === 'cancelled' ? '已取消' : '待兑现'}</small></div>`
-    ).join('')}` : '';
+    const promises = items.length ? `<div class="egm-cmt-list" data-wb="personaCommitments">${items.map(c =>
+        `<div class="egm-cmt-row"><span class="egm-badge">待兑现</span><span>${esc(c.content)}</span></div>`
+    ).join('')}</div>` : '';
     // Group by learning time. A much earlier fact first reported today belongs
     // here, with the wording heard by this Persona, not the original account.
     const grouped = new Map();
@@ -1841,22 +1837,27 @@ function renderPersona(panel, state) {
     const perFloor = floor => {
         const records = grouped.get(floor);
         const expanded = opened.has(String(floor)) || records.some(item => item.factId === jumpFactId);
+        const kinds = [...new Set(records.map(item => item.kind).filter(Boolean))];
         return `<details class="egm-persona-floor" data-learned-floor="${esc(floor)}" ${expanded ? 'open' : ''}>
-            <summary>第 ${esc(floor)} 楼获知 <span>${records.length} 条</span></summary>
+            <summary>第 ${esc(floor)} 楼获知<span>${esc(kinds.length <= 2 ? kinds.join('、') : '多类线索')} · ${records.length} 条</span></summary>
             ${records.map(item => `<div class="egm-persona-memory" data-fact-card="${esc(item.factId)}">
               <div class="egm-persona-text">${esc(item.distortedContent || item.content)}</div>
               <div class="egm-profile-head"><small>${esc([
-                sourceTypeLabel(item.sourceType, item.sourceNpc, data), item.isSecret && '秘密',
-                item.status !== 'active' && matrixStatusLabel(item.status), item.shortId
+                kinds.length > 1 && item.kind, sourceTypeLabel(item.sourceType, item.sourceNpc, data),
+                item.status === 'disputed' && matrixStatusLabel(item.status), item.shortId
               ].filter(Boolean).join(' · '))}</small>
               <button type="button" class="egm-pill-btn" data-action="matrixFocusRole" data-npc-id="${esc(data.id)}" data-fact-id="${esc(item.factId)}" data-short-id="${esc(item.shortId)}">矩阵</button></div>
             </div>`).join('')}
         </details>`;
     };
     const start = personaPage * MEMORY_PAGE_SIZE;
-    list.innerHTML = `<div class="egm-profile-head"><strong class="egm-section-title">主角已知</strong>
-        <small>${floors.length} 楼 · ${memories.length} 条</small></div>
-        ${floors.slice(start, start + MEMORY_PAGE_SIZE).map(perFloor).join('') || '<div class="egm-hint-text">尚无主角亲历、目击或获知的记录。</div>'}
+    const empty = !items.length && !memories.length;
+    list.innerHTML = `<div class="egm-profile-head"><strong class="egm-section-title">特殊认知</strong>
+        <button class="egm-pill-btn" data-action="matrixFocusRole" data-npc-id="${esc(data.id)}" type="button" title="查看主角的全部知情记录">知情矩阵</button></div>
+        ${promises}
+        ${floors.slice(start, start + MEMORY_PAGE_SIZE).map(perFloor).join('')}
+        ${empty ? '<div class="egm-hint-text">暂无秘密、传闻、重要线索或待兑现约定。日常见闻可在知情矩阵查看。</div>' : ''}
+        ${empty && !state.inspector.npcs?.length && !state.inspector.factCount && state.inspector.roleFloor >= 0 ? '<button class="egm-pill-btn egm-persona-backfill" data-action="gotoBackfill" type="button">提取老存档记忆</button>' : ''}
         ${pages > 1 ? `<div class="egm-memory-paging">
            <button type="button" class="menu_button egm-btn-sm" data-action="personaPage" data-step="-1" ${personaPage === 0 ? 'disabled' : ''}>上一页</button>
            <span>第 ${personaPage + 1} / ${pages} 页</span>
@@ -1885,6 +1886,9 @@ function openMemoryFact(npcId, factId) {
     if (card) {
         card.scrollIntoView?.({ block: 'center' });
         card.querySelector('[data-action="editFact"]')?.focus?.({ preventScroll: true });
+    } else if (selectedPersonaId) {
+        // Daily observations remain in the matrix and do not have a profile card.
+        root()?.querySelector('[data-wb="personaProfile"]')?.scrollIntoView?.({block:'nearest'});
     } else setNotice('当前角色的记忆列表中没有这条记录', 'warn');
     jumpFactId = '';
 }
@@ -1894,7 +1898,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     if (!panel) return;
     const emptyState = panel.querySelector('[data-wb="emptyState"]');
     const activeState = panel.querySelector('[data-wb="activeState"]');
-    const pillsNode = panel.querySelector('[data-wb="npcPills"]');
+    const pillsNode = panel.querySelector('[data-wb="npcTrack"]');
     const npcSelect = panel.querySelector('[data-wb="npcSelect"]');
     const aliasesInput = panel.querySelector('[data-wb="aliases"]');
     const abilitiesInput = panel.querySelector('[data-wb="abilities"]');
@@ -1905,12 +1909,12 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     syncRoleChat(panel, inspector);
     const npcs = Array.isArray(inspector.npcs) ? inspector.npcs : [];
     const persona = state.hasChat ? inspector.persona : null;
-    if (!selectedPersonaId && !npcs.length && persona?.memoryCount) selectPanelRole(persona.id, inspector);
+    if (!selectedPersonaId && !npcs.length && persona) selectPanelRole(persona.id, inspector);
     if (selectedPersonaId && selectedPersonaId !== persona?.id) {
         clearPersonaDetails(panel);
         selectPanelRole(persona?.id || '', inspector);
     }
-    rolePersonaRow(panel, persona);
+    updatePersonaPill(panel, persona);
     const personaBox = panel.querySelector('[data-wb="personaWorkspace"]');
     const npcBox = panel.querySelector('[data-wb="npcWorkspace"]');
     if (personaBox) {
@@ -1950,6 +1954,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         selectedNpcId = '';
         if (emptyState) emptyState.hidden = false;
         if (activeState) activeState.hidden = true;
+        if (pillsNode) pillsNode.innerHTML = '';
         return;
     }
 
@@ -4444,7 +4449,7 @@ function matrixEvidenceHtml(f, npcId, c, { history = [], chain = [] } = {}, pers
       ${matrixFilters.asOf === null && available ? `<div class="egm-mx-log">
         ${log ? `<span>最近一轮 · ${esc(log)}${Number.isInteger(c.lastUsedFloor) ? ' · 上次使用于' + floor(c.lastUsedFloor) : ''}</span>
         ${c.logId && typeof showRecallLog === 'function' ? `<button type="button" class="egm-pill-btn" data-action="matrixJumpLog" data-log-id="${esc(c.logId)}">查看日志</button>` : ''}` : ''}
-        <button class="egm-pill-btn" type="button" data-action="matrixOpenRole" data-npc-id="${esc(npcId)}" data-fact-id="${esc(f.factId)}">角色记忆</button>
+        <button class="egm-pill-btn" type="button" data-action="matrixOpenRole" data-npc-id="${esc(npcId)}" data-fact-id="${esc(f.factId)}">${persona ? '主角档案' : '角色记忆'}</button>
       </div>` : ''}
     </div>`;
 }
@@ -5373,7 +5378,7 @@ export function refreshMemoryPanel() {
     if (changedIdentity) {
         closeRelationEditor();
         clearPersonaDetails(panel);
-        rolePersonaRow(panel, null);
+        updatePersonaPill(panel, null);
         personaPage = 0;
     }
     // 第二轮#12: 面板已打开时若发生聊天切换，自动隐藏并清空旧聊天的矩阵详情与体检报告 DOM

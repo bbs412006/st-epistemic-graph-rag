@@ -176,3 +176,43 @@ test('没有新事实的回复也能在切换候选后恢复关系，重用候�
         assert.equal(g.facts.size,0);
     }
 });
+test('主角栏只统计特殊认知与已知待兑现约定，日常经历不从矩阵或推断依据消失',async()=>{
+    const {g,a,id,ctx}=await setup();
+    const facts=[
+        {id:'walk',content:'林舟走到渡口。'},
+        {id:'key',content:'钥匙还在船上。',isSecret:true},
+        {id:'lead',content:'水闸改道。',narrative:{key:'水闸',status:'open',importance:2}},
+        {id:'routine',content:'船长今天值班。',narrative:{key:'值班',status:'open',importance:1}},
+        {id:'resolved',content:'案子已查清。',narrative:{key:'旧案',status:'resolved',importance:3}},
+        {id:'false',content:'今晚渡口关闭。'},
+        {id:'guess',content:'渡口可能停船。'},
+        {id:'promise',content:'明早归还旧船票。',narrative:{key:'归还',status:'open',importance:3}}
+    ];
+    await g.ingestEvent({event:{id:'dock',messageId:1,participants:[npc]},facts,
+        epistemicGrants:facts.map(f=>({npcId:npc,factId:f.id,sourceType:'ACTOR'}))});
+    for(const fact of facts){
+        const edge=fact.id==='false'?{sourceType:'RUMOR_FALSE',sourceNpc:npc,distortedContent:'今晚照常开船。'}:
+            fact.id==='guess'?{sourceType:'INFERRED',basisFactIds:['walk'],distortedContent:'也许船开走了。'}:
+            {sourceType:'WITNESS'};
+        assert.ok(g.grantPersonaKnowledge(id,fact.id,{...edge,learnedAtMsg:1}));
+    }
+    const promise=g.addCommitment({content:facts.at(-1).content,knowers:[id],createdAtMsg:1});
+    const highlights=()=>a.inspectPersona({specialOnly:true});
+    const count=()=>a.getState().inspector.persona.memoryCount;
+    assert.equal(count(),5);
+    const profile=highlights();
+    assert.deepEqual(new Set(profile.memories.map(m=>m.kind)),new Set(['秘密','重要线索','误信','推断']));
+    assert.equal(profile.commitments.length,1);
+    assert.equal(profile.memories.find(m=>m.factId==='false').content,'今晚照常开船。');
+    assert.equal(a.inspectPersona().memories.length,8);
+    assert.equal(a.inspectKnowledge(id,'walk').cell.sourceType,'WITNESS');
+    assert.deepEqual(a.inspectKnowledge(id,'guess').cell.basisFactIds,['walk']);
+    assert.ok(g.resolveCommitment(promise.id,{status:'fulfilled',floor:2}));
+    assert.equal(count(),4);
+    assert.equal(highlights().commitments.length,0);
+    ctx.powerUserSettings.persona_description='新设定';
+    assert.equal(highlights().description,'新设定');
+    g.rollbackFloor(1);
+    assert.equal(count(),0);
+    assert.equal(highlights().memories.length,0);
+});

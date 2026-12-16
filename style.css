@@ -516,14 +516,37 @@
     grid-template-columns: minmax(0, 1fr);
 }
 
-.egm-npc-pills {
+/* Keep the Persona and Add control in place while the NPCs scroll between them. */
+.egm-npc-pills,
+.egm-npc-track {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
+    min-width: 0;
     gap: 6px;
+}
+.egm-npc-track {
+    flex: 1 1 auto;
     overflow-x: auto;
+    overscroll-behavior-x: contain;
     padding-bottom: 4px;
     scrollbar-width: thin;
 }
+.egm-npc-track:empty { display: none; }
+.eg-memory-panel [data-tabpanel="memories"] [data-wb="personaPill"] {
+    max-width: min(53%, 17em);
+}
+.egm-persona-label {
+    min-width: 0;
+    white-space: nowrap;
+}
+.egm-persona-label > span {
+    display: inline-block;
+    vertical-align: bottom;
+    max-width: calc(100% - 4.1em);
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.egm-npc-pill .egm-pill-count { flex-shrink: 0; }
 
 .egm-npc-pill {
     display: inline-flex;
@@ -3794,25 +3817,25 @@
 }
 .egm-log-recall summary { overflow-wrap: anywhere; }
 
-/* The current Persona is selected independently of the NPC roster. */
-.egm-persona-row {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 8px;
-    padding-bottom: 8px;
-    border-bottom: 1px solid var(--egm-border);
+.egm-persona-name {
+    min-width: 0;
     font-size: 12px;
+    color: inherit;
+    opacity: .85;
+    overflow-wrap: anywhere;
 }
-.egm-persona-row > span {
-    font-weight: 600;
-    color: color-mix(in srgb, var(--egm-accent) 55%, currentColor);
+.eg-memory-panel [data-wb="personaWorkspace"] .egm-hint-text { margin: 0; }
+.eg-memory-panel [data-wb="personaWorkspace"] .egm-cmt-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    overflow-wrap: anywhere;
+    line-height: 1.6;
 }
-.egm-persona-row [data-wb="personaPill"] {
-    justify-self: start;
-    max-width: 100%;
+.eg-memory-panel [data-wb="personaWorkspace"] .egm-cmt-row .egm-badge {
+    color: var(--egm-warn);
+    align-self: start;
 }
-.egm-persona-row [data-wb="personaPill"] .egm-pill-count { flex-shrink: 0; }
+.egm-persona-backfill { justify-self: start; }
 .egm-persona-text, .egm-rel-note {
     display: block;
     font-size: 13px;
@@ -3828,6 +3851,7 @@
     font-size: 13px;
 }
 .egm-persona-floor summary {
+    -webkit-tap-highlight-color: transparent;
     cursor: pointer;
     padding: 8px 0;
 }

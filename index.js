@@ -5101,6 +5101,16 @@ async function writeRelation(from, to, patch, stamp) {
     });
 }
 
+// Reuse the same filtered snapshot for the pinned counter and the open profile.
+// The host description is read live and never written to the graph.
+let profileCache;
+function currentPersonaProfile(persona) {
+    if (profileCache?.persona !== persona || profileCache?.version !== graph.graphVersion) {
+        profileCache = {persona, version:graph.graphVersion, data:personaDetails(graph, '', {specialOnly:true})};
+    }
+    return profileCache.data;
+}
+
 function buildInspectorState() {
     const ctx = getContext() || {};
     const rawChat = ctx.chat;
@@ -5113,12 +5123,13 @@ function buildInspectorState() {
     const curInvalidated = invalidatedTransamBatches.filter(b => b.chatId === cid);
     const curTokenBreakdown = lastTokenBreakdown?.chatId === cid ? lastTokenBreakdown : null;
     const protagonist = bindCurrentPersona(ctx);
+    const profile = protagonist ? currentPersonaProfile(protagonist) : null;
     const counts = roleMemoryCounts(cid);
     return {
         chatId: cid,
         graphVersion: graph.graphVersion,
-        persona: protagonist ? {id:protagonist.id, name:graph.personaLabel(protagonist.id),
-            memoryCount:protagonist.knowledge.size} : null,
+        persona: profile ? {id:profile.id, name:profile.name,
+            memoryCount:profile.memories.length + profile.commitments.length} : null,
         roleFloor: (rawChat?.length || 0) - 1,
         activeSpeaker: resolveActiveNpc(),
         silentFailures: [...failedSilentJobs.values()].filter(job => silentFailureMatches(ctx, job))
@@ -5449,11 +5460,13 @@ const wandActions = {
         updateStatus();
         return { releasedCount: released.length, floors: released, message: `已释放 ${released.length} 个阻塞三红大总结的哈罗隐藏楼层。` };
     },
-    inspectPersona() {
+    inspectPersona({specialOnly = false} = {}) {
         const ctx = getContext();
-        if (!bindCurrentPersona(ctx)) return null;
+        const persona = bindCurrentPersona(ctx);
+        if (!persona) return null;
         const desc = ctx.powerUserSettings?.persona_description ?? ctx.personaDescription;
-        return personaDetails(graph, typeof desc === 'string' ? desc : '');
+        const description = typeof desc === 'string' ? desc : '';
+        return specialOnly ? {...currentPersonaProfile(persona), description} : personaDetails(graph, description);
     },
     inspectRelations({asOf = null} = {}) {
         const ctx = getContext();
@@ -7261,6 +7274,7 @@ jQuery(async () => {
                 settledRecallLogIds.clear();
                 lastAutoJudgeNote = '';
                 activeGraphChatId = '';
+                profileCache = null;
                 activeGraphRevision = 0;
                 activeGraphUpdatedAt = 0;
                 backendSyncStatus = 'idle';

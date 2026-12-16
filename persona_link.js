@@ -4,26 +4,52 @@ export function currentRelations(graph,id) {
         !(graph.personas?.has(r.target) || r.target.startsWith('@user:')) || r.target === graph.activePersonaId);
 }
 
-export function personaDetails(graph, description = '') {
+// The profile is a filtered view. A routine observation still belongs in the
+// knowledge matrix, and must remain available as a basis for later inferences.
+function specialKind(fact, edge) {
+    if (edge.conflictRumor) return '存疑';
+    if (edge.sourceType === 'RUMOR_FALSE') return '误信';
+    if (edge.sourceType === 'INFERRED') return '推断';
+    if (edge.sourceType === 'HEARSAY') return '听传';
+    if (edge.distortedContent) return '部分知情';
+    if (fact.isSecret) return '秘密';
+    if ((edge.noticedCue && (fact.subtle || fact.requiresAbilities?.length)) ||
+        (fact.narrative?.status === 'open' && fact.narrative.importance >= 2)) return '重要线索';
+    return '';
+}
+
+export function personaDetails(graph, description = '', {specialOnly = false} = {}) {
     const id = graph.activePersonaId;
     const persona = graph.personas.get(id);
     if (!persona) return null;
+    const known = [...graph.commitments.values()].filter(c => c.knowers?.includes(id));
+    const commitments = known
+        .filter(c => !specialOnly || c.status === 'open')
+        .map(({id,content,status,createdAtMsg}) => ({id,content,status,createdAtMsg}))
+        .sort((a,b) => b.createdAtMsg - a.createdAtMsg);
+    const promiseTexts = new Set(known.map(c => c.content.trim()));
     const memories = [];
-    for (const [factId, edge] of graph.personaKnowledgeAt(id)) {
+    for (const [factId, stored] of persona.knowledge) {
         const fact = graph.facts.get(factId);
-        if (!fact || graph.isFactSourceDeleted(fact) || edge.forgotten) continue;
+        if (!fact || graph.isFactSourceDeleted(fact)) continue;
+        // Avoid walking routine testimony when only preparing the profile.
+        if (specialOnly && !stored.history?.length && !specialKind(fact,stored)) continue;
+        const edge = graph.personaEvidenceAt(id, factId);
+        if (!edge || edge.forgotten) continue;
+        const status = graph.knowledgeStatus(id, fact, edge);
+        const kind = specialKind(fact,edge);
+        const content = edge.distortedContent || fact.content;
+        if (specialOnly && (!kind || ['historical','invalid','revoked','forgotten'].includes(status) ||
+            promiseTexts.has(content.trim()))) continue;
         memories.push({
             factId, shortId: fact.shortId || factId, messageId: fact.messageId,
             learnedAtMsg: edge.learnedAtMsg, orderIndex: fact.orderIndex || 0,
             sourceType: edge.sourceType, sourceNpc: edge.sourceNpc || null,
-            content: edge.distortedContent || fact.content,
-            distortedContent: edge.distortedContent || null, isSecret: !!fact.isSecret,
-            status: graph.knowledgeStatus(id, fact, edge)
+            content, distortedContent: edge.distortedContent || null, isSecret: !!fact.isSecret,
+            status, kind
         });
     }
     memories.sort((a,b) => b.learnedAtMsg - a.learnedAtMsg || b.messageId - a.messageId || b.orderIndex - a.orderIndex);
-    const commitments = [...graph.commitments.values()].filter(c => c.knowers?.includes(id))
-        .map(({id,content,status,createdAtMsg}) => ({id,content,status,createdAtMsg}));
     return { id, name: graph.personaLabel(id), description, memories, commitments, relations: currentRelations(graph,id) };
 }
 

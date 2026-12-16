@@ -103,8 +103,10 @@ async function bootstrap({ sources, layout }) {
         [79, '唐筝', '陆离', '怀疑', '偏低', '陆离对停钟时间的说法前后不一。']
     ]) g.updateNpcRelation(from, to, { stance, trust, note }, { floor });
     for (const [floor, speaker, facts] of [
-        [77, '乔雨', [{ id: 'pier', content: '乔雨约林舟明早在渡口见面。' }]],
-        [79, '陆离', [{ id: 'clock', content: '陆离把指针拨到了九点。' }]],
+        [77, '乔雨', [{ id: 'pier', content: '乔雨约林舟明早在渡口见面。' },
+            { id: 'code', content: '旧票背面写着暗号。', isSecret: true }]],
+        [79, '陆离', [{ id: 'clock', content: '陆离把指针拨到了九点。' },
+            { id: 'route', content: '名册缺了六月航次。', narrative: { key: '码头线索', status: 'open', importance: 2 } }]],
         [81, '沈星', [{ id: 'letter', content: '沈星把匿名信藏在夹层。', isSecret: true },
             { id: 'ship', content: '末班船驶离渡口。' }]]
     ]) {
@@ -113,11 +115,15 @@ async function bootstrap({ sources, layout }) {
     }
     g.grantManualKnowledge('唐筝', 'clock', { sourceType: 'WITNESS', learnedAtMsg: 79 });
     g.grantPersonaKnowledge(u, 'pier', { sourceType: 'ACTOR', learnedAtMsg: 77 });
+    g.grantPersonaKnowledge(u, 'code', { sourceType: 'WITNESS', learnedAtMsg: 77 });
+    g.grantPersonaKnowledge(u, 'route', { sourceType: 'WITNESS', learnedAtMsg: 79 });
     g.grantPersonaKnowledge(u, 'clock', { sourceType: 'HEARSAY', sourceNpc: '唐筝',
         learnedAtMsg: 81, distortedContent: '听说钟表铺的人动过钟。' });
     g.grantPersonaKnowledge(u, 'ship', { sourceType: 'WITNESS', learnedAtMsg: 81 });
     g.addCommitment({ content: '明早带上旧船票。', createdAtMsg: 77, knowers: [u, '乔雨'], withNpcs: [u, '乔雨'] });
     g.addCommitment({ content: '私下查阅封存的名册。', createdAtMsg: 79, knowers: ['沈星'], withNpcs: [u] });
+    const done = g.addCommitment({ content: '归还茶壶。', createdAtMsg: 71, knowers: [u, '乔雨'] });
+    g.resolveCommitment(done.id, { status: 'fulfilled', floor: 77 });
     window.story = { g, u, ui, ctx, handlers };
     return u;
 }
@@ -155,6 +161,7 @@ async function scenario(browser, width) {
                 .map(el => [el.id || el.dataset.tabpanel || el.dataset.state || el.tagName, el.scrollWidth - el.clientWidth]);
         });
         assert.deepEqual(leaking, [], 'Unexpected horizontal overflow at ' + width + 'px on ' + name + ': ' + JSON.stringify(leaking));
+        if (opts.screenshots && touch) await page.waitForTimeout(260);
         await snapshot(name);
     }
     try {
@@ -163,24 +170,54 @@ async function scenario(browser, width) {
         const u = await page.evaluate(bootstrap, { sources: modules, layout: touch ? 'compact' : 'classic' });
         assert.ok(u);
         await click('#eg-memory-wand-entry');
-        const persona = at(wb('personaPill'));
+        const roster = at(wb('npcPills'));
+        const persona = roster.locator(':scope > ' + wb('personaPill') + act('selectPersona') + ':first-child');
+        const sections = at(wb('personaWorkspace'));
+        const special = sections.locator(wb('personaMemories'));
+        assert.equal(await page.locator(wb('personaPill')).count(), 1, 'only one protagonist button');
         assert.match(await persona.innerText(), /林舟（user）/);
-        assert.equal(await page.locator(wb('npcPills') + ' ' + act('selectNpc')).count(), 8);
-        assert.ok((await persona.boundingBox()).y < (await at(wb('npcPills')).boundingBox()).y);
+        assert.equal(await persona.locator('.egm-pill-count').textContent(), '4', 'only special knowledge and known open promises count');
+        const characters = roster.locator(wb('npcTrack') + ' ' + act('selectNpc'));
+        assert.equal(await characters.count(), 8);
+        const firstNpc = await characters.first().boundingBox();
+        const lead = await persona.boundingBox();
+        assert.ok(Math.abs(lead.y - firstNpc.y) < 1 && Math.abs(lead.height - firstNpc.height) < 1,
+            'protagonist and NPC buttons share a single row and height');
+        const shift = await roster.evaluate(row => {
+            const first = row.firstElementChild;
+            const track = row.querySelector('[data-wb="npcTrack"]');
+            const left = first.getBoundingClientRect().left;
+            track.scrollTo({ left: track.scrollWidth, behavior: 'instant' });
+            const result = { scrolled: track.scrollLeft, delta: first.getBoundingClientRect().left - left,
+                overlap: first.getBoundingClientRect().right - track.getBoundingClientRect().left };
+            track.scrollTo({ left: 0, behavior: 'instant' });
+            return result;
+        });
+        if (touch) assert.ok(shift.scrolled > 0, 'the role strip should scroll horizontally on mobile');
+        assert.ok(Math.abs(shift.delta) < 1, 'the first button should stay pinned while scrolling');
+        assert.ok(shift.overlap <= 0, 'the scrolled roles must not overlap the protagonist');
         await tap(persona);
         await at(wb('personaProfile')).waitFor();
+        assert.deepEqual(await sections.locator(':scope > [data-wb]:visible').evaluateAll(nodes => nodes.map(n => n.dataset.wb)),
+            ['personaProfile', 'roleRelations', 'personaMemories']);
+        assert.match(await at(wb('personaProfile')).innerText(), /人物档案/);
         assert.match(await at(wb('personaProfile')).innerText(), /寻找失踪哥哥/);
+        assert.match(await at(wb('roleRelations')).innerText(), /人际关系/);
         assert.match(await at(wb('roleRelations')).innerText(), /信赖/);
         assert.doesNotMatch(await at(wb('roleRelations')).innerText(), /警惕/);
-        assert.match(await at(wb('personaCommitments')).innerText(), /带上旧船票/);
-        assert.doesNotMatch(await at(wb('personaCommitments')).innerText(), /封存的名册/);
-        const grouped = page.locator(wb('personaMemories') + ' details');
-        assert.equal(await grouped.count(), 2, 'uses discovery floor, not event floor');
+        assert.match(await special.innerText(), /特殊认知/);
+        assert.match(await special.locator(wb('personaCommitments')).innerText(), /带上旧船票/);
+        const known = await special.textContent();
+        assert.equal(known.split('带上旧船票').length - 1, 1, 'show each known open commitment only once');
+        assert.doesNotMatch(known, /归还茶壶|封存的名册|匿名信|九点/, 'closed, unknown or unverified information');
+        assert.doesNotMatch(known, /末班船|明早在渡口见面/, 'ordinary observations do not clutter the profile');
+        assert.match(known, /旧票背面写着暗号/);
+        assert.match(known, /名册缺了六月航次/);
+        const grouped = special.locator('details[data-learned-floor]');
+        assert.deepEqual(await grouped.evaluateAll(nodes => nodes.map(n => n.dataset.learnedFloor)), ['81','79','77']);
         const first = grouped.first();
         if (!await first.evaluate(e => e.open)) await tap(first.locator('summary'));
-        assert.match(await first.innerText(), /钟表铺的人动过钟/);
-        assert.match(await first.innerText(), /末班船/);
-        assert.doesNotMatch(await at(wb('personaMemories')).textContent(), /匿名信|九点/);
+        assert.match(await first.innerText(), /钟表铺的人动过钟/, 'group by discovery floor, not event floor');
         await check('profile');
 
         await tab('matrix');
@@ -253,6 +290,7 @@ async function scenario(browser, width) {
         assert.equal(await connected('白芷').count(), 0);
         await tab('memories');
         await tap(persona);
+        assert.match(await special.textContent(), /旧票背面写着暗号/, 'switching back restores the knowledge section');
         await click(wb('roleRelations') + ' ' + act('addRelation'));
         await field('target').selectOption('叶安');
         await save('认识');
@@ -266,6 +304,10 @@ async function scenario(browser, width) {
         assert.match(await at('.egm-matrix-table th:nth-child(2)').textContent(), /林舟（user）/);
         const byPersona = '[data-npc-id="' + u + '"]';
         assert.equal(await page.locator(act('openMatrixGrant') + byPersona).count(), 0);
+        assert.equal(await page.locator(act('matrixCell') + byPersona + '[data-fact-id="ship"]').count(), 1,
+            'ordinary observations are still known in the matrix');
+        assert.equal(await page.locator(act('matrixCell') + byPersona + '[data-fact-id="pier"]').count(), 1,
+            'ordinary personal experiences are still known in the matrix');
         await click(act('matrixCell') + byPersona + '[data-fact-id="clock"]');
         const detail = at(state('matrixDetail'));
         assert.match(await detail.innerText(), /钟表铺的人动过钟/);
@@ -306,6 +348,7 @@ async function scenario(browser, width) {
         await page.evaluate(async () => {
             const { ctx, handlers, ui } = window.story;
             Object.assign(ctx, { chatId: '另一段故事', name1: '萧南', user_avatar: 'xn.png', chat: [], chatMetadata: {} });
+            ctx.powerUserSettings.persona_description = '初到山城。';
             await handlers.get('CHAT_CHANGED')();
             ui.refreshMemoryPanel();
         });
@@ -313,6 +356,12 @@ async function scenario(browser, width) {
         assert.doesNotMatch(await at(graph.trim()).textContent(), /保持距离|沈星|林舟/);
         await tab('memories');
         assert.match(await persona.innerText(), /萧南（user）/);
+        assert.equal(await characters.count(), 0);
+        assert.ok(await sections.isVisible(), 'open the protagonist by default when no NPCs exist');
+        await tap(persona);
+        assert.match(await at(wb('personaProfile')).innerText(), /初到山城/);
+        assert.match(await special.innerText(), /特殊认知/);
+        assert.doesNotMatch(await sections.textContent(), /林舟|暗号|旧船票|沈星|钟表铺/);
         await check('new-chat');
         await click('.egm-close');
         await at('#eg-memory-panel').waitFor({ state: 'detached' });
