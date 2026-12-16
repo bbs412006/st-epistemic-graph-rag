@@ -443,6 +443,21 @@ async function pickWire(page, wire, touch) {
     else await page.mouse.click(hit.x, hit.y);
 }
 
+async function checkFollowupType(box) {
+    const result = await box.evaluate(root => {
+        const nodes = selector => [...root.querySelectorAll(selector)];
+        const weights = selector => [...new Set(nodes(selector).map(n => getComputedStyle(n).fontWeight))];
+        return {
+            regular: weights('.egm-follow-copy, .egm-memory-kind, small, button, summary'),
+            bold: weights('.egm-section-title, .egm-follow-stamp'),
+            story: nodes('.egm-follow-copy, .egm-follow-foot small').every(n =>
+                !getComputedStyle(n).fontFamily.includes('Harbor Sans'))
+        };
+    });
+    assert.deepEqual(result, {regular:['400'], bold:['700'], story:true},
+        'open and archived follow-ups share typography and avoid the UI font subset in story text');
+}
+
 // Preview populated workspaces using the same popup, graph and tab commands as
 // the regression scenarios. No production markup is copied into the fixture.
 async function captureDesign(page, check, tap) {
@@ -666,6 +681,7 @@ async function scenario(browser, width) {
         assert.equal(await archive.locator('.egm-follow-stamp').isVisible(),false);
         await tap(archive.locator('summary'));
         assert.equal(await archive.locator('.egm-follow-stamp').innerText(),'已兑现');
+        await checkFollowupType(special.locator(wb('personaCommitments')));
         assert.match(await archive.innerText(),/归还茶壶/);
         await tap(archive.locator('summary'));
         assert.doesNotMatch(known, /末班船|明早在渡口见面/, 'ordinary observations do not clutter the profile');
@@ -1028,6 +1044,8 @@ async function scenario(browser, width) {
         const reminder = kind=>ledger + act(kind) + '[data-cmt-id="tea"]';
         await click(reminder('editCommitment'));
         const editField = name=>at('[data-cmt-field="' + name + '"]');
+        assert.equal(await editField('content').evaluate(el => getComputedStyle(el).fontFamily),
+            await at(ledger+'.egm-follow-copy').evaluate(el => getComputedStyle(el).fontFamily));
         await editField('triggerTime').fill('后天傍晚');
         await editField('triggerItems').fill('铜钥匙、信封');
         await click(state('commitmentEditor')+' .egm-choice-trigger[data-choice="status"]');
@@ -1089,6 +1107,7 @@ async function scenario(browser, width) {
                 };
             },theme);
             assert.deepEqual(result.labels,['已兑现','已揭晓']);
+            await checkFollowupType(at(wb('npcCommitmentsBox')));
             assert.deepEqual(result.overflow,[],theme);
             assert.ok(result.ok,theme+' stamps must stay inside their cards and clear of text');
             if(theme==='paper-light') await check('fulfilled-light');

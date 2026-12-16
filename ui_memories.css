@@ -369,7 +369,20 @@
 #eg-memory-panel [data-followups="true"] [data-wb="npcCommitmentsBox"] .egm-section-title { font-size:16.5px; }
 #eg-memory-panel .egm-cmt-list { gap:10px; min-width:0; grid-template-columns:minmax(0,1fr); }
 #eg-memory-panel .egm-follow-entry { gap:8px; padding:var(--egm-memory-pad); border-radius:11px; }
-#eg-memory-panel .egm-follow-copy { color:var(--egm-ink); font-size:14px; font-weight:700; line-height:1.55; }
+/* Story text includes names and places outside the bundled UI subset.
+   Keep the same local face throughout each sentence and its editor. */
+#eg-memory-panel .egm-follow-copy,
+#eg-memory-panel .egm-follow-foot small,
+#eg-memory-panel :is(input,textarea)[data-cmt-field] {
+    font-family:var(--egm-local-sans);
+    font-weight:400;
+}
+#eg-memory-panel .egm-follow-copy { color:var(--egm-ink); font-size:14px; line-height:1.55; }
+#eg-memory-panel .egm-follow-entry :is(.egm-memory-kind,small,button),
+#eg-memory-panel .egm-follow-closed>summary,
+#eg-memory-panel [data-action="addCommitment"] { font-weight:400; }
+#eg-memory-panel .egm-follow-entry button:enabled,
+#eg-memory-panel [data-action="addCommitment"]:enabled { opacity:1; }
 #eg-memory-panel .egm-follow-entry small { font-size:11.5px; color:var(--egm-sub); opacity:1; }
 #eg-memory-panel .egm-follow-meta { gap:4px 7px; }
 #eg-memory-panel .egm-follow-stamp { font-size:14px; color:var(--egm-kind); }

@@ -3029,7 +3029,7 @@
 .egm-follow-meta, .egm-follow-foot { flex-wrap: wrap; }
 .egm-follow-head { justify-content: space-between; }
 .egm-follow-entry small { font-size: 12px; opacity: .82; }
-.egm-follow-copy { font-size: 13.5px; font-weight: 500; }
+.egm-follow-copy { font-size: 13.5px; }
 .egm-follow-foot > :is(small, .egm-follow-copy) { flex: 1 1 130px; min-width: 0; }
 .eg-memory-panel [data-tabpanel="memories"] .egm-follow-entry button {
     min-width: var(--egm-memory-button);
@@ -3045,7 +3045,7 @@
     border-radius: 5px;
     color: color-mix(in srgb, var(--egm-kind) 75%, var(--egm-tone-text));
     font-size: 14px;
-    font-weight: 800;
+    font-weight: 700;
     line-height: 1.35;
     letter-spacing: .12em;
     white-space: nowrap;

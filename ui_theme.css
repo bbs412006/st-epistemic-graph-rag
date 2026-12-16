@@ -83,7 +83,8 @@
 /* Shared structural tokens. Form controls and labels never inherit the host's
    text shadow or Android's default picker chrome. */
 :is(#eg-memory-panel, #eg_panel_root) {
-    --egm-sans:"Harbor Sans","Noto Sans CJK SC","Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif;
+    --egm-local-sans:"Noto Sans CJK SC","Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif;
+    --egm-sans:"Harbor Sans",var(--egm-local-sans);
     --egm-serif:"Harbor Serif","Noto Serif CJK SC","Songti SC",serif;
     --egm-mono:ui-monospace,Consolas,"Liberation Mono",monospace;
     --egm-ink:#edf2ff;
