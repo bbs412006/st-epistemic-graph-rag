@@ -49,7 +49,7 @@ function memoryDetails(messages, expected, graph, recentRows) {
     const anchors = new Set();
     // Inspect only the exact memory produced for this request, never look-alike tags in chat.
     const targets = expected ? messages.filter(m => m.role === 'system' && typeof m.content === 'string' && m.content.includes(expected)) : [];
-    const result = { anchors, memory: 0, boundaries: 0, promises: 0, references: 0 };
+    const result = { anchors, memory: 0, boundaries: 0, promises: 0, references: 0, referencedIds: [] };
     if (targets.length !== 1 || !graph) return result;
     const target = targets[0];
     if (target.content.indexOf(expected) !== target.content.lastIndexOf(expected)) return result;
@@ -74,6 +74,7 @@ function memoryDetails(messages, expected, graph, recentRows) {
                 if (recent.has(key) && estimateTokens(reference) < estimateTokens(fact[2])) {
                     line = line.slice(0, -fact[2].length) + reference;
                     result.references++;
+                    result.referencedIds.push(source.id);
                 }
             }
             result.memory += estimateTokens(line);
@@ -83,7 +84,8 @@ function memoryDetails(messages, expected, graph, recentRows) {
     });
     if (result.references) {
         result.message = target;
-        result.replacement = target.content.replace(expected, () => lines.join('\n'));
+        result.ownMemory = lines.join('\n');
+        result.replacement = target.content.replace(expected, () => result.ownMemory);
     }
     return result;
 }
@@ -97,10 +99,11 @@ function skipWritingPass(data) {
 }
 
 // No writing plan means no extra instructions, history pruning or budget changes.
-export function compactRecentMemory(data, expectedMemory, graph, recentRows) {
+export function compactRecentMemory(data, expectedMemory, graph, recentRows, logCapture = null) {
     if (!recentRows?.length || !expectedMemory || skipWritingPass(data)) return 0;
-    const { message, replacement, references } = memoryDetails(data.messages, expectedMemory, graph, recentRows);
+    const { message, replacement, references, ownMemory, referencedIds } = memoryDetails(data.messages, expectedMemory, graph, recentRows);
     if (message) data.messages[data.messages.indexOf(message)] = { ...message, content: replacement };
+    if (message && logCapture) Object.assign(logCapture, { ownMemory, referencedIds });
     return references;
 }
 
@@ -237,14 +240,14 @@ function assemble(items, plan, allowance, rule, reasons, graph, publicRows) {
     return text;
 }
 
-export function finalizeStoryContext(data, plan, expectedMemory, graph, publicRows, recentRows) {
+export function finalizeStoryContext(data, plan, expectedMemory, graph, publicRows, recentRows, logCapture = null) {
     const messages = data?.messages;
     if (!plan || skipWritingPass(data) ||
         !messages.some(m => m.role === 'system' && /<ta_rule_(output_contract|core|character_continuity|haro_memory)\b/i.test(m.content))) return;
     const at = messages.findLastIndex(m => m.role === 'user');
     if (at < 0) return;
 
-    const { anchors, memory, boundaries, promises, references, message, replacement } = memoryDetails(messages, expectedMemory, graph, recentRows);
+    const { anchors, memory, boundaries, promises, references, message, replacement, ownMemory, referencedIds } = memoryDetails(messages, expectedMemory, graph, recentRows);
     const limit = [1000, 2000, 3000].includes(plan.historyBudget) ? plan.historyBudget : 2000;
     const reasons = [...(plan.reasons || [])];
     const before = messages.reduce((n, m) => n + estimateTokens(typeof m.content === 'string' ? m.content : JSON.stringify(m.content) || '') + 4, 0);
@@ -281,6 +284,8 @@ export function finalizeStoryContext(data, plan, expectedMemory, graph, publicRo
             else if (stats.changes.get(m)) next.push({ ...m, content: stats.changes.get(m) });
         }
         messages.splice(0, messages.length, ...next);
+        // Keep local author diagnostics separate from the trace passed back to RUBY.
+        if (message && logCapture) Object.assign(logCapture, { ownMemory, referencedIds });
     }
     return { text, sharedBudget, rule: text ? rule : '', reasons, memory, boundaries, promises,
         history: stats.history, writing, saved, references, duplicates: stats.duplicates, pruned: stats.pruned,

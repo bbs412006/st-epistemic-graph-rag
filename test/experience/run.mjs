@@ -61,7 +61,9 @@ async function main() {
       console.warn('预设与实测版本字节不同。请确认脚本内容和顺序未变。');
     }
   }
-  console.log('验收版本为哈啰 1.4.11、RUBY 3.1.2-haro.6、三红 1.5.0.9-haro。');
+  const manifest = path.join(env.HARO_DIR, 'manifest.json');
+  const version = fs.existsSync(manifest) ? JSON.parse(fs.readFileSync(manifest,'utf8')).version : '开发版';
+  console.log(`验收版本为哈啰 ${version}、RUBY 3.1.2-haro.6、三红 1.5.0.9-haro。`);
   let passed=0;
   for(const group of groups) {
     const work=fs.mkdtempSync(path.join(root,'.run-'));

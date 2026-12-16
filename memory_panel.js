@@ -32,7 +32,6 @@ let fallbackUiTheme = 'auto';
 let npcManageOpen = false;
 let addNpcOpen = false;
 let addFactOpen = false;
-let editingFactId = '';
 let logMoreOpen = false;
 let quickThemeOpen = false;
 const apiExpandedState = { summary: false, vector: false };
@@ -194,6 +193,7 @@ function switchTab(tab, { skipRender = false } = {}) {
         section.classList.toggle('is-active', isCurrent);
     });
     if (!skipRender) {
+        if (activeTab === 'memories') renderWorkbench(actions?.getState?.());
         if (activeTab === 'matrix') renderMatrixTab();
         if (activeTab === 'logs') renderLogsTab();
     }
@@ -526,7 +526,9 @@ function memoriesTabHtml() {
           </div>
         </div>
 
+        <div class="egm-memory-paging" data-wb="memoryPaging" hidden></div>
         <div class="egm-memory-list" data-wb="memoryList"></div>
+        <div class="egm-memory-paging" data-wb="memoryPaging" hidden></div>
       </div>
     </section>`;
 }
@@ -1148,7 +1150,7 @@ function logsTabHtml(state = {}) {
         <div class="egm-logs-head">
           <div>
             <h3 class="egm-section-title" style="margin:0;">记忆与召回日志</h3>
-            <div class="egm-hint-text" style="margin:2px 0 0;font-size:12px;opacity:.78;">记录最近的记忆操作与召回明细；支持调用大模型裁判对召回质量自动/一键四维评分、识别漏召回并导出回放评测集。</div>
+            <div class="egm-hint-text" style="margin:2px 0 0;font-size:12px;opacity:.78;">按召回、预算、最终请求核对哈罗记忆。最终请求记录到插件处理完成为止，无法确认模型接收情况。日志与导出可能包含各角色私密内容。</div>
           </div>
           <div class="egm-actions egm-logs-actions">
             <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="judgePendingLogs" ${judge.running ? 'hidden' : ''}>🤖 AI 评未评分</button>
@@ -1430,6 +1432,153 @@ function renderProfileEditor(panel, profile, chatId, npcId) {
     readProfileEdits(card, editor);
 }
 
+// Keep drafts in memory only while the popup is open. Two people can have
+// different accounts of the same fact, including on different swipe branches.
+const MEMORY_PAGE_SIZE = 24;
+const roleDrafts = new Map();
+const roleDetails = new Map();
+let detailVersion = null;
+let shownRole = null;
+let visibleEditor = null;
+let lastList = null;
+let roleChat = '';
+let memoryPage = 0;
+let jumpFactId = '';
+
+// Keep unchanged DOM nodes (including the Android keyboard's editing target)
+// when a background mutation adds or updates another card in the same page.
+const cardMarkup = new WeakMap();
+function updateMemoryCards(list, items, html) {
+    if (!list.insertBefore) { list.innerHTML = html.join(''); return; }
+    const available = new Map([...list.children].map(node => [node.dataset.factCard, node]));
+    const template = document.createElement('template');
+    const nodes = items.map(({factId}, i) => {
+        const old = available.get(factId);
+        if (old && cardMarkup.get(old) === html[i]) return old;
+        template.innerHTML = html[i];
+        const card = template.content.firstElementChild;
+        cardMarkup.set(card, html[i]);
+        return card;
+    });
+    const keep = new Set(nodes);
+    for (const child of [...list.children]) if (!keep.has(child)) child.remove();
+    nodes.forEach((node, i) => {
+        if (node !== list.children[i]) list.insertBefore(node, list.children[i] || null);
+    });
+}
+
+function roleKey(chatId, npc) {
+    return JSON.stringify([chatId, npc]);
+}
+
+function editKey(item) {
+    return JSON.stringify([item.factId, item.messageId, item.sourceStamp, item.swipe,
+        item.learnedAtMsg, item.sourceType, item.sourceNpc, item.status,
+        item.content, item.distortedContent, item.isSecret]);
+}
+
+function rememberEditor() {
+    if (!visibleEditor) return;
+    const { role, key, box } = visibleEditor;
+    role.edits.set(key, {
+        content: box.querySelector('[data-edit-field="content"]').value,
+        distortedContent: box.querySelector('[data-edit-field="distortedContent"]').value,
+        isSecret: box.querySelector('[data-edit-field="isSecret"]').checked
+    });
+}
+
+function endEdit() {
+    shownRole?.edits.delete(shownRole.edit);
+    if (shownRole) shownRole.edit = '';
+    visibleEditor = null;
+}
+
+// Scope fields that live outside the list as well. The profile editor has
+// its own revision-aware draft handler. Alias input saves on change.
+function changeRoleDraft(panel, chatId, npcId) {
+    const key = roleKey(chatId, npcId);
+    if (shownRole?.key === key) return false;
+    rememberEditor();
+    visibleEditor = null;
+    lastList = null;
+    const prev = shownRole;
+    if (prev) prev.addOpen = addFactOpen;
+    if (npcId && !roleDrafts.has(key)) roleDrafts.set(key, { key, chatId, npcId, fields: new Map(), edits: new Map() });
+    shownRole = npcId ? roleDrafts.get(key) : null;
+    addFactOpen = Boolean(shownRole?.addOpen);
+    const form = panel.querySelector('[data-wb="activeState"]');
+    form?.querySelectorAll('[data-add-fact], [data-rel-field], [data-cmt-field], [data-role-state]').forEach(el => {
+        const attr = ['addFact', 'relField', 'cmtField', 'roleState'].find(k => el.dataset[k]);
+        if (!attr) return;
+        const id = attr + '/' + el.dataset[attr];
+        const checked = id === 'addFact/isSecret';
+        const field = checked ? 'checked' : 'value';
+        prev?.fields.set(id, el[field]);
+        el[field] = shownRole?.fields.get(id) ??
+            (checked ? false : id === 'addFact/sourceType' ? 'ACTOR' : id === 'roleState/kind' ? 'goal' : '');
+    });
+    memoryPage = 0;
+    return true;
+}
+
+function syncRoleChat(panel, inspector) {
+    const chatId = inspector.chatId || '';
+    if (roleChat === chatId) return;
+    changeRoleDraft(panel, '', '');
+    selectedNpcId = '';
+    memorySearchQuery = '';
+    memoryFilter = 'all';
+    roleChat = chatId;
+    roleDetails.clear();
+    for (const id of ['newNpcName', 'search', 'mergeTarget']) {
+        const el = panel.querySelector('[data-wb="' + id + '"]');
+        if (el) el.value = '';
+    }
+    const list = panel.querySelector('[data-wb="memoryList"]');
+    if (list) list.innerHTML = '';
+}
+
+function clearRoleWorkbench() {
+    roleDrafts.clear();
+    roleDetails.clear();
+    detailVersion = shownRole = visibleEditor = lastList = null;
+    roleChat = memorySearchQuery = jumpFactId = '';
+    memoryFilter = 'all';
+    memoryPage = 0;
+}
+
+// Legacy integrations may not expose graphVersion. Only cache across
+// renders with a reliable revision, including candidate and roster changes.
+function readRole(inspector, id) {
+    const version = Number.isInteger(inspector.graphVersion)
+        ? JSON.stringify([inspector.chatId, inspector.graphVersion, inspector.roleFloor, inspector.npcs]) : null;
+    if (!version || version !== detailVersion) {
+        roleDetails.clear();
+        detailVersion = version;
+    }
+    if (!roleDetails.has(id)) {
+        if (roleDetails.size >= 4) roleDetails.delete(roleDetails.keys().next().value);
+        roleDetails.set(id, actions?.inspectNpc?.(id));
+    }
+    return roleDetails.get(id);
+}
+
+function openMemoryFact(npcId, factId) {
+    selectedNpcId = npcId;
+    memorySearchQuery = '';
+    memoryFilter = 'all';
+    const input = root()?.querySelector('[data-wb="search"]');
+    if (input) input.value = '';
+    jumpFactId = factId;
+    switchTab('memories');
+    const card = [...(root()?.querySelectorAll('[data-fact-card]') || [])].find(el => el.dataset.factCard === factId);
+    if (card) {
+        card.scrollIntoView?.({ block: 'center' });
+        card.querySelector('[data-action="editFact"]')?.focus?.({ preventScroll: true });
+    } else setNotice('当前角色的记忆列表中没有这条记录', 'warn');
+    jumpFactId = '';
+}
+
 function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const panel = root();
     if (!panel) return;
@@ -1443,7 +1592,9 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     if (!npcSelect || !listNode) return;
 
     const inspector = state.inspector || {};
+    syncRoleChat(panel, inspector);
     const npcs = Array.isArray(inspector.npcs) ? inspector.npcs : [];
+    if (!npcs.length) changeRoleDraft(panel, '', '');
     const totalFacts = Number(inspector.factCount ?? state.factCount) || 0;
     const excludedList = panel.querySelector('[data-wb="excludedNpcList"]');
     if(excludedList) {
@@ -1491,12 +1642,13 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         return;
     }
 
-    const inspectedCache = new Map();
-    const getInspectedNpc = (id) => {
-        if (!inspectedCache.has(id)) {
-            inspectedCache.set(id, actions?.inspectNpc?.(id));
-        }
-        return inspectedCache.get(id);
+    // Current hosts supply counts with the roster. Keep the old host fallback
+    // local to this render so it cannot be reused across chats.
+    const legacyCounts = new Map();
+    const countFor = n => {
+        if (Number.isInteger(n.memoryCount)) return n.memoryCount;
+        if (!legacyCounts.has(n.id)) legacyCounts.set(n.id, actions?.inspectNpc?.(n.id)?.items?.length || 0);
+        return legacyCounts.get(n.id);
     };
 
     if (!selectedNpcId || !npcs.some(n => n.id === selectedNpcId)) {
@@ -1516,7 +1668,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             let bestId = npcs[0].id;
             let bestCount = -1;
             for (const n of npcs) {
-                const count = Array.isArray(getInspectedNpc(n.id)?.items) ? getInspectedNpc(n.id).items.length : 0;
+                const count = countFor(n);
                 if (count > bestCount) {
                     bestCount = count;
                     bestId = n.id;
@@ -1526,7 +1678,9 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         }
     }
 
-    const inspected = getInspectedNpc(selectedNpcId);
+    const changedRole = changeRoleDraft(panel, roleChat, selectedNpcId);
+    if (changedRole) listOnly = false;
+    const inspected = readRole(inspector, selectedNpcId);
 
     if (!listOnly) {
         npcSelect.innerHTML = npcs
@@ -1535,8 +1689,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
 
         if (pillsNode) {
             pillsNode.innerHTML = npcs.map(n => {
-                const inspectedNpc = getInspectedNpc(n.id);
-                const count = Array.isArray(inspectedNpc?.items) ? inspectedNpc.items.length : 0;
+                const count = countFor(n);
                 const isActive = n.id === selectedNpcId;
                 return `<button type="button" class="egm-npc-pill ${isActive ? 'is-active' : ''}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}">${escapeHtml(n.name || n.id)} <span class="egm-pill-count">${count}</span></button>`;
             }).join('');
@@ -1644,10 +1797,10 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
 
         const addFactDrawer = panel.querySelector('[data-wb="addFactDrawer"]');
         if (addFactDrawer) addFactDrawer.hidden = !addFactOpen || !state.hasChat;
-        if (aliasesInput && document.activeElement !== aliasesInput) {
+        if (aliasesInput && (changedRole || document.activeElement !== aliasesInput)) {
             aliasesInput.value = aliases.join(', ');
         }
-        if (abilitiesInput && document.activeElement !== abilitiesInput) {
+        if (abilitiesInput && (changedRole || document.activeElement !== abilitiesInput)) {
             abilitiesInput.value = abilities.join(', ');
         }
 
@@ -1684,7 +1837,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         if (mergeRow && mergeTarget) {
             mergeRow.hidden = !state.hasChat || otherNpcs.length === 0;
             if (!mergeRow.hidden) {
-                const prevTarget = mergeTarget.value;
+                const prevTarget = changedRole ? '' : mergeTarget.value;
                 mergeTarget.innerHTML = '<option value="">选择目标角色（如揭晓的真名）…</option>' +
                     otherNpcs.map(n => `<option value="${escapeHtml(n.id)}" ${n.id === prevTarget ? 'selected' : ''}>${escapeHtml(n.name || n.id)}</option>`).join('');
             }
@@ -1698,6 +1851,16 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
 
     const rawItems = Array.isArray(inspected?.items) ? inspected.items : [];
     const q = memorySearchQuery.trim().toLowerCase();
+    const filterKey = JSON.stringify([q, memoryFilter]);
+    if (lastList?.filterKey !== filterKey) memoryPage = 0;
+    if (!jumpFactId && lastList && lastList.items === rawItems && lastList.filterKey === filterKey &&
+        lastList.page === memoryPage && lastList.edit === shownRole.edit) return;
+    rememberEditor();
+    visibleEditor = null;
+    if (shownRole.edit && !rawItems.some(item => item.factId === shownRole.editId && editKey(item) === shownRole.edit)) {
+        shownRole.edit = '';
+        setNotice('这条记忆或所在分支已改变，旧草稿不会写入当前版本。', 'warn');
+    }
     const items = rawItems.filter(item => {
         if (memoryFilter === 'secret' && !item.isSecret) return false;
         if (memoryFilter === 'rumor' && !item.distortedContent && !item.conflictRumor && item.sourceType !== 'HEARSAY' && item.sourceType !== 'RUMOR_FALSE') return false;
@@ -1707,11 +1870,24 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             item.distortedContent,
             item.conflictRumor?.distortedContent,
             item.shortId,
+            item.factId,
+            item.storyTime,
             sourceTypeLabel(item.sourceType, item.sourceNpc)
         ].filter(Boolean).join(' ').toLowerCase();
         return haystack.includes(q);
     });
 
+    const pages = Math.max(1, Math.ceil(items.length / MEMORY_PAGE_SIZE));
+    if (jumpFactId) memoryPage = Math.floor(items.findIndex(item => item.factId === jumpFactId) / MEMORY_PAGE_SIZE);
+    memoryPage = Math.max(0, Math.min(memoryPage, pages - 1));
+    lastList = { items: rawItems, filterKey, page: memoryPage, edit: shownRole.edit };
+    panel.querySelectorAll('[data-wb="memoryPaging"]').forEach(bar => {
+        bar.hidden = pages === 1;
+        bar.innerHTML = pages === 1 ? '' : `
+          <button type="button" class="menu_button egm-btn-sm" data-action="memoryPage" data-step="-1" ${memoryPage === 0 ? 'disabled' : ''}>上一页</button>
+          <span aria-live="polite">第 ${memoryPage + 1} / ${pages} 页 · ${items.length} 条</span>
+          <button type="button" class="menu_button egm-btn-sm" data-action="memoryPage" data-step="1" ${memoryPage + 1 === pages ? 'disabled' : ''}>下一页</button>`;
+    });
     if (!rawItems.length) {
         listNode.innerHTML = '<div class="egm-empty">该角色暂无已登记的主观认知记忆。</div>';
         return;
@@ -1721,7 +1897,10 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         return;
     }
 
-    listNode.innerHTML = items.map(item => {
+    const start = memoryPage * MEMORY_PAGE_SIZE;
+    const pageItems = items.slice(start, start + MEMORY_PAGE_SIZE);
+    let editItem;
+    const markup = pageItems.map(item => {
         const shortId = item.shortId || item.factId;
         const floorNum = Number(item.messageId ?? 0);
         const srcLabel = sourceTypeLabel(item.sourceType, item.sourceNpc);
@@ -1731,12 +1910,13 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         const isDistorted = Boolean(item.distortedContent);
         const displayText = item.status==='forgotten' ? '此条已忘却，可在矩阵回看此前版本。' : item.distortedContent || item.content || '';
         const conflict = item.conflictRumor;
-        const isEditing = editingFactId === item.factId;
+        const isEditing = shownRole.editId === item.factId && shownRole.edit === editKey(item);
+        if (isEditing) editItem = item;
         return `<article class="egm-memory-card ${isEditing ? 'is-editing' : ''}" data-fact-card="${escapeHtml(item.factId)}">
           <div class="egm-memory-main">
             ${isEditing ? `<div class="egm-inline-edit-box">
               <label class="egm-meta-field">
-                <span>事实正文（修改会影响所有知情人）</span>
+                <span>客观事实正文（修改会影响所有知情角色）</span>
                 <textarea class="text_pole" rows="2" data-edit-field="content">${escapeHtml(item.content || '')}</textarea>
               </label>
               <label class="egm-meta-field">
@@ -1762,12 +1942,22 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             </div>`}
           </div>
           ${isEditing ? '' : `<div class="egm-memory-actions">
+            <button class="menu_button egm-btn-sm" type="button" data-action="matrixFocusRole" data-npc-id="${escapeHtml(selectedNpcId)}" data-fact-id="${escapeHtml(item.factId)}" data-short-id="${escapeHtml(shortId)}">矩阵</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="editFact" data-fact-id="${escapeHtml(item.factId)}">编辑</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="revokeFact" data-fact-id="${escapeHtml(item.factId)}">撤销知情</button>
             <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteFact" data-fact-id="${escapeHtml(item.factId)}">删除</button>
           </div>`}
         </article>`;
-    }).join('');
+    });
+    updateMemoryCards(listNode, pageItems, markup);
+    if (editItem) {
+        const box = listNode.querySelector('.egm-inline-edit-box');
+        const values = shownRole.edits.get(shownRole.edit) || editItem;
+        box.querySelector('[data-edit-field="content"]').value = values.content || '';
+        box.querySelector('[data-edit-field="distortedContent"]').value = values.distortedContent || '';
+        box.querySelector('[data-edit-field="isSecret"]').checked = Boolean(values.isSecret);
+        visibleEditor = { role: shownRole, key: shownRole.edit, box };
+    }
 }
 
 function triggerJsonDownload(filename, jsonText) {
@@ -1788,13 +1978,13 @@ async function saveNpcMetaFromPanel() {
     const panel = root();
     const aliases = parseTagList(panel?.querySelector('[data-wb="aliases"]')?.value);
     const abilities = parseTagList(panel?.querySelector('[data-wb="abilities"]')?.value);
-    const key = `${selectedNpcId}|${aliases.join('\u0001')}|${abilities.join('\u0001')}`;
+    const key = `${roleChat}|${selectedNpcId}|${aliases.join('\u0001')}|${abilities.join('\u0001')}`;
     if (pendingMetaSave?.key === key) {
         await pendingMetaSave.promise;
         return false;
     }
     const inspected = actions?.inspectNpc?.(selectedNpcId);
-    const prevKey = `${selectedNpcId}|${(inspected?.aliases || []).join('\u0001')}|${(inspected?.abilities || []).join('\u0001')}`;
+    const prevKey = `${roleChat}|${selectedNpcId}|${(inspected?.aliases || []).join('\u0001')}|${(inspected?.abilities || []).join('\u0001')}`;
     if (inspected && prevKey === key) {
         setNotice('✓ 已保存角色信息', 'ok');
         return false;
@@ -2153,6 +2343,12 @@ async function handleClick(event) {
         return;
     }
     const action = button.dataset.action;
+    if (button.closest?.('[data-tabpanel="memories"]') && actions?.getState &&
+        (actions.getState()?.inspector?.chatId || '') !== roleChat) {
+        refreshMemoryPanel();
+        setNotice('聊天已切换，请在当前角色页重新操作。', 'warn');
+        return;
+    }
     try {
         if (action === 'openTransamHistory') {
             if (isApiDirty()) {
@@ -2286,6 +2482,8 @@ async function handleClick(event) {
             const noteEl = box?.querySelector('[data-rel-field="note"]');
             const target = String(targetEl?.value || '').trim();
             if (!target) { setNotice('请填写关系对象名称', 'warn'); return; }
+            const owner = shownRole;
+            const values = [targetEl, stanceEl, trustEl, noteEl].map(el => el?.value);
             const ok = await actions.saveNpcRelation(selectedNpcId, target, {
                 stance: String(stanceEl?.value || '').trim(),
                 trust: String(trustEl?.value || '').trim(),
@@ -2295,10 +2493,10 @@ async function handleClick(event) {
                 setNotice('未能保存单向关系：聊天未就绪或记忆任务正在运行', 'warn');
                 return;
             }
-            if (targetEl) targetEl.value = '';
-            if (stanceEl) stanceEl.value = '';
-            if (trustEl) trustEl.value = '';
-            if (noteEl) noteEl.value = '';
+            if (owner !== shownRole) return;
+            [targetEl, stanceEl, trustEl, noteEl].forEach((el, i) => {
+                if (el && el.value === values[i]) el.value = '';
+            });
             setNotice(`✓ 已更新「${selectedNpcId} → ${target}」单向关系`, 'ok');
             refreshMemoryPanel();
             return;
@@ -2359,15 +2557,18 @@ async function handleClick(event) {
             const timeEl = box?.querySelector('[data-cmt-field="triggerTime"]');
             const content = String(contentEl?.value || '').trim();
             if (!content) { setNotice('请填写约定/伏笔内容', 'warn'); return; }
+            const owner = shownRole;
+            const values = [contentEl, locEl, timeEl].map(el => el?.value);
             await actions.addCommitment({
                 content,
                 knowers: [selectedNpcId],
                 triggerLocation: String(locEl?.value || '').trim(),
                 triggerTime: String(timeEl?.value || '').trim()
             });
-            if (contentEl) contentEl.value = '';
-            if (locEl) locEl.value = '';
-            if (timeEl) timeEl.value = '';
+            if (owner !== shownRole) return;
+            [contentEl, locEl, timeEl].forEach((el, i) => {
+                if (el && el.value === values[i]) el.value = '';
+            });
             setNotice(`✓ 已为「${selectedNpcId}」登记待兑现约定`, 'ok');
             refreshMemoryPanel();
             return;
@@ -2475,6 +2676,9 @@ async function handleClick(event) {
                 return;
             }
             const floorRaw = String(floorEl?.value || '').trim();
+            const owner = shownRole;
+            const values = [contentEl, distEl, floorEl, srcEl].map(el => el?.value);
+            const marked = Boolean(secretEl?.checked);
             await actions.addManualFact({
                 content,
                 ...(floorRaw !== '' && Number.isInteger(Number(floorRaw)) ? { messageId: Number(floorRaw) } : {}),
@@ -2483,6 +2687,8 @@ async function handleClick(event) {
                 isSecret: Boolean(secretEl?.checked),
                 distortedContent: String(distEl?.value || '').trim() || null
             });
+            if (owner !== shownRole || [contentEl, distEl, floorEl, srcEl].some((el, i) => el?.value !== values[i]) ||
+                marked !== Boolean(secretEl?.checked)) return;
             if (contentEl) contentEl.value = '';
             if (distEl) distEl.value = '';
             if (secretEl) secretEl.checked = false;
@@ -2491,13 +2697,23 @@ async function handleClick(event) {
             refreshMemoryPanel();
             return;
         }
+        if (action === 'memoryPage') {
+            memoryPage += Number(button.dataset.step) || 0;
+            renderWorkbench(actions?.getState?.(), { listOnly: true });
+            panel.querySelector('[data-wb="memoryPaging"]')?.scrollIntoView?.({ block: 'start' });
+            return;
+        }
         if (action === 'editFact') {
-            editingFactId = button.dataset.factId || '';
+            const id = button.dataset.factId;
+            const item = lastList?.items.find(it => it.factId === id);
+            if (!item || !shownRole) return;
+            shownRole.editId = id;
+            shownRole.edit = editKey(item);
             renderWorkbench(actions?.getState?.(), { listOnly: true });
             return;
         }
         if (action === 'cancelEditFact') {
-            editingFactId = '';
+            endEdit();
             renderWorkbench(actions?.getState?.(), { listOnly: true });
             return;
         }
@@ -2506,6 +2722,16 @@ async function handleClick(event) {
             const card = button.closest('[data-fact-card]');
             if (!factId || !card) return;
             const editNpcId = selectedNpcId;
+            const editor = visibleEditor;
+            const liveChat = actions?.getState?.()?.inspector?.chatId || '';
+            const live = actions?.inspectNpc?.(editNpcId)?.items?.find(it => it.factId === factId);
+            if (!editor || editor.role !== shownRole || editor.role.chatId !== liveChat ||
+                editor.role.npcId !== editNpcId || !live || editKey(live) !== editor.key) {
+                roleDetails.clear();
+                refreshMemoryPanel();
+                setNotice('聊天、分支或记忆版本已变更，未覆盖当前记忆。', 'warn');
+                return;
+            }
             const content = String(card.querySelector('[data-edit-field="content"]')?.value || '').trim();
             const isSecret = Boolean(card.querySelector('[data-edit-field="isSecret"]')?.checked);
             const distorted = String(card.querySelector('[data-edit-field="distortedContent"]')?.value || '').trim();
@@ -2528,7 +2754,8 @@ async function handleClick(event) {
                 setNotice('未能保存记忆修改：记忆任务运行中或聊天已切换', 'warn');
                 return;
             }
-            editingFactId = '';
+            if (shownRole === editor.role && editor.key === shownRole.edit) endEdit();
+            else editor.role.edits.delete(editor.key);
             setNotice('✓ 已保存记忆修改', 'ok');
             refreshMemoryPanel();
             return;
@@ -2716,7 +2943,15 @@ async function handleClick(event) {
             setNotice('✓ 知情矩阵已刷新', 'ok');
             return;
         }
+        if (action === 'logPage') {
+            syncExpandedLogDetailsFromDom();
+            logPage = Number(button.dataset.page) || 0;
+            renderLogsTab();
+            root()?.querySelector('[data-state="logsList"]')?.scrollIntoView?.({block:'start'});
+            return;
+        }
         if (action === 'setLogFilter') {
+            logPage = 0;
             logFilter = button.dataset.logFilter || 'all';
             renderLogsTab();
             return;
@@ -3029,6 +3264,7 @@ async function handleClick(event) {
             if(!id) return;
             if(!globalThis.confirm('删除人物「'+id+'」及其个人记忆？其他角色记忆和剧情事实保留，后续不会自动重新登记。此操作不会恢复旧个人记忆。')) return;
             if(!await actions.deleteNpc(id)) throw Error('删除失败，聊天可能已经切换');
+            roleDrafts.delete(roleKey(roleChat, id));
             selectedNpcId='';
             setNotice('✓ 已删除人物「'+id+'」并阻止自动重新登记','ok');
             refreshMemoryPanel(); return;
@@ -3071,6 +3307,7 @@ async function handleClick(event) {
                 conflicts.slice(0,5).map(c=>c.shortId+' '+c.content.slice(0,45)).join('\n') : '';
             if (!globalThis.confirm(`将「${srcId}」并入「${targetId}」？非泛称原名将作为别名保留。${warning}`)) return;
             const res = await actions.mergeNpcs(srcId, targetId, { keepSourceAsAlias: true });
+            roleDrafts.delete(roleKey(roleChat, srcId));
             selectedNpcId = res?.mergedInto || targetId;
             setNotice(`✓ 已将「${srcId}」合并至「${selectedNpcId}」${res?.addedAlias ? `（已收编别名「${res.addedAlias}」）` : ''}`, 'ok');
             refreshMemoryPanel();
@@ -3437,15 +3674,16 @@ function bindPanel() {
             return;
         }
         if (target.matches('[data-logs="search"]')) {
+            logPage = 0;
             logSearchQuery = target.value || '';
             renderLogsTab();
             return;
         }
-        if (target.dataset.mx === 'slider') {
+        if (target.dataset?.mx === 'slider') {
             panel.querySelector('[data-mx="asOf"]').value = target.value;
             return;
         }
-        if (target.dataset.mx === 'query' && !event.isComposing) {
+        if (target.dataset?.mx === 'query' && !event.isComposing) {
             if (matrixSearchTimer) clearTimeout(matrixSearchTimer);
             matrixSearchTimer = setTimeout(() => {
                 matrixSearchTimer = null;
@@ -3721,9 +3959,14 @@ function changeMatrixFilters(patch, { scroll = false } = {}) {
 }
 
 function matrixAction(action, button) {
-    const { npcId, factId, shortId, logId } = button.dataset;
-    if (action === 'matrixFocusRole') {
-        matrixFilters = { ...emptyMatrixFilters(), npcIds: [npcId], query: shortId || factId || '' };
+    const { npcId, factId, logId } = button.dataset;
+    if (action === 'matrixFocusRole' || action === 'matrixFromLog') {
+        const match = action === 'matrixFromLog' ? actions?.resolveLogMatrixCell?.(logId, npcId, factId) : button.dataset;
+        if (!match) {
+            setNotice('日志与当前分支或角色认知已不匹配，无法定位。', 'warn');
+            return true;
+        }
+        matrixFilters = { ...emptyMatrixFilters(), npcIds: [npcId], query: match.shortId || factId || '' };
         matrixOnlySecret = false;
         switchTab('matrix', { skipRender: true });
         changeMatrixFilters({});
@@ -3753,7 +3996,7 @@ function matrixAction(action, button) {
 }
 
 function matrixInput(target) {
-    const key = target.dataset.mx;
+    const key = target.dataset?.mx;
     if (key === 'slider' || key === 'asOf') {
         const n = Number(target.value);
         const cap = Number(target.max);
@@ -4161,7 +4404,9 @@ function opTypeMeta(opType) {
         fact_delete: { icon: '🧹', label: '删除事实', cls: 'is-warn' },
         fact_edit: { icon: '✏️', label: '精修记忆', cls: 'is-info' },
         fact_add: { icon: '📝', label: '手动补记', cls: 'is-ok' },
-        fact_revoke: { icon: '🙈', label: '角色忘却', cls: 'is-warn' },
+        fact_revoke: { icon: '✏️', label: '更正知情', cls: 'is-warn' },
+        fact_forget: { icon: '🙈', label: '角色忘却', cls: 'is-warn' },
+        belief: { icon: '💭', label: '主观判断', cls: 'is-info' },
         npc_add: { icon: '➕', label: '新增角色', cls: 'is-ok' },
         npc_delete: { icon: '🚫', label: '删除角色', cls: 'is-warn' },
         npc_alias: { icon: '🏷️', label: '别名更新', cls: 'is-info' },
@@ -4239,6 +4484,80 @@ function syncExpandedLogDetailsFromDom() {
     });
 }
 
+const LOG_PAGE_SIZE = 12;
+let logPage = 0;
+
+function showRecallLog(id) {
+    const data = actions?.getLogs?.();
+    const entries = data?.entries || [];
+    const at = entries.findIndex(entry => entry.id === id && entry.kind === 'recall');
+    if (at < 0) {
+        setNotice('本轮日志已过期或已清除', 'warn');
+        return;
+    }
+    if (logsRenderedChatId !== data.chatId) {
+        logDetailOpenState.clear();
+        logPromptOpenState.clear();
+        logsRenderedChatId = data.chatId;
+    }
+    logFilter = 'all';
+    logSearchQuery = '';
+    logPage = Math.floor(at / LOG_PAGE_SIZE);
+    logDetailOpenState.set(id, true);
+    logPromptOpenState.set(id + '-final', true);
+    switchTab('logs');
+    const card = [...root().querySelectorAll('[data-log-card]')].find(node => node.dataset.logCard === id);
+    card?.scrollIntoView?.({block: 'start'});
+}
+
+function deliveryBadge(status) {
+    const label = {
+        sent: '进入最终请求', referenced: '正文引用', budget: '预算未选入',
+        selected: '等待核对', failed: '生成中止', unverified: '未能核对',
+        preview: '手动预览', legacy: '旧版预览'
+    }[status] || '未能核对';
+    const active = status === 'sent' || status === 'referenced';
+    return `<span class="egm-badge ${active ? 'egm-badge-emitted' : 'egm-badge-dropped'}" data-delivery="${escapeHtml(status)}">${escapeHtml(label)}</span>`;
+}
+
+function logStage(entry, stage, text, title) {
+    const key = entry.id + '-' + stage;
+    return `<details class="egm-log-prompt-details" data-stage="${stage}" data-log-prompt="${escapeHtml(key)}" ${logPromptOpenState.get(key) ? 'open' : ''}>
+        <summary>${escapeHtml(title)}</summary><pre class="egm-log-prompt-pre">${escapeHtml(text)}</pre>
+    </details>`;
+}
+
+function renderLogStages(entry) {
+    const sections = [];
+    const full = entry.traceVersion === 2 && !entry.traceReduced;
+    const title = full ? '预算选入的记忆' : '预算选入的记忆预览';
+    const budget = entry.promptPreview || '';
+    if (budget) {
+        const length = budget.length < entry.promptChars ? `${budget.length} / ${entry.promptChars}` : budget.length;
+        sections.push(logStage(entry, 'budget', budget, `② ${title}（${length} 字）`));
+    }
+    if (entry.deliveryStatus === 'sent' && entry.finalMemory) {
+        const length = full ? entry.finalMemory.length : `${entry.finalMemory.length} / ${entry.finalChars}`;
+        const refs = entry.items.filter(it => it.status === 'referenced').length;
+        const refLabel = refs ? ` · ${refs} 条正文引用` : '';
+        sections.push(logStage(entry, 'final', entry.finalMemory,
+            `③ 最终请求中的哈罗记忆${full ? '' : '预览'}（${length} 字${refLabel}）`));
+    } else if (entry.deliveryStatus === 'failed') {
+        sections.push('<p class="egm-log-note">生成中止，本轮不计入已使用记忆。</p>');
+    } else if (entry.deliveryStatus === 'unverified') {
+        sections.push('<p class="egm-log-note">无法唯一核对本轮记忆块，未保存最终请求内容。</p>');
+    }
+    if (entry.replyFull) {
+        sections.push(logStage(entry, 'reply', entry.replyFull, `查看本轮正文回复（${entry.replyFull.length} 字）`));
+    } else if (entry.replyExcerpt) {
+        const label = full && !entry.replyExcerpt.includes('…[中段省略')
+            ? `查看本轮正文回复（${entry.replyExcerpt.length} 字）`
+            : `本轮正文回复节选（${entry.replyExcerpt.length} 字）`;
+        sections.push(logStage(entry, 'reply', entry.replyExcerpt, label));
+    }
+    return sections.join('');
+}
+
 function renderLogsTab() {
     const panel = root();
     if (!panel) return;
@@ -4252,6 +4571,7 @@ function renderLogsTab() {
     const judgeBusy = Boolean(judgeState.running);
     const chatId = data?.chatId || '';
     if (logsRenderedChatId && chatId && logsRenderedChatId !== chatId) {
+        logPage = 0;
         logDetailOpenState.clear();
         logPromptOpenState.clear();
     }
@@ -4312,6 +4632,7 @@ function renderLogsTab() {
         if (marksTotal > 0) {
             pills.push(`<span class="egm-ta-pill is-info">事实判定：✓命中 ${summary.hitFactsCount || 0} · ○冗余 ${summary.noiseFactsCount || 0}${summary.leakFactsCount ? ` · ✕越权 ${summary.leakFactsCount}` : ''}</span>`);
         }
+        if (data.sessionOnly) pills.push('<span class="egm-ta-pill is-warn">本地空间受限，部分完整日志仅在本次会话保留。</span>');
         summaryNode.innerHTML = pills.join('');
     }
 
@@ -4355,7 +4676,14 @@ function renderLogsTab() {
     }
 
     let renderedRecalls = 0;
-    listNode.innerHTML = filtered.map(entry => {
+    const pages = Math.ceil(filtered.length / LOG_PAGE_SIZE);
+    logPage = Math.min(Math.max(0, logPage), pages - 1);
+    const pager = pages < 2 ? '' : `<div class="egm-log-pager">
+        <button type="button" class="menu_button egm-btn-sm" data-action="logPage" data-page="${logPage - 1}" ${logPage ? '' : 'disabled'}>上一页</button>
+        <span>${logPage + 1} / ${pages} 页 · 共 ${filtered.length} 条</span>
+        <button type="button" class="menu_button egm-btn-sm" data-action="logPage" data-page="${logPage + 1}" ${logPage + 1 >= pages ? 'disabled' : ''}>下一页</button>
+    </div>`;
+    listNode.innerHTML = pager + filtered.slice(logPage * LOG_PAGE_SIZE, (logPage + 1) * LOG_PAGE_SIZE).map(entry => {
         const timeStr = formatLogTime(entry.ts);
         const floorBadge = Number.isInteger(entry.floor) ? `<span class="egm-log-floor">#${entry.floor}楼</span>` : '';
 
@@ -4384,7 +4712,20 @@ function renderLogsTab() {
         const isLow = isLogLowRated(entry);
         const defaultOpenDetails = getCurrentLayout() === 'compact' ? isLow : (renderedRecalls <= 2 || isLow);
         const detailsOpen = logDetailOpenState.has(entry.id) ? Boolean(logDetailOpenState.get(entry.id)) : defaultOpenDetails;
-        const promptOpen = Boolean(logPromptOpenState.get(entry.id));
+        const legacy = entry.traceVersion !== 2;
+        const matrixLinks = it => {
+            if (!entry.branch || legacy || entry.traceReduced || !actions?.resolveLogMatrixCell) return '';
+            const ids = it.sharedNpcs?.length ? it.sharedNpcs : [it.npcId || entry.speaker];
+            return ids.filter(Boolean).map(id => `<button class="egm-pill-btn" type="button" data-action="matrixFromLog"
+                data-log-id="${escapeHtml(entry.id)}" data-npc-id="${escapeHtml(id)}" data-fact-id="${escapeHtml(it.factId)}">${ids.length > 1 ? escapeHtml(id) + ' · ' : ''}查看矩阵</button>`).join(' ');
+        };
+        const history = Array.isArray(entry.historicalItems) ? entry.historicalItems : [];
+        const historicalHtml = history.map(it => `<div class="egm-log-fact">
+            <span class="egm-log-rank">旧状态 · 第 ${escapeHtml(String(it.messageId))} 楼 · ${escapeHtml(it.npcId || '')}</span>
+            ${entry.isSceneMode ? '<span class="egm-badge">群像未选入</span>' : deliveryBadge(it.status || 'unverified')}
+            <div class="egm-log-fact-text">${escapeHtml(it.effectiveText)}</div>
+            ${matrixLinks(it)}
+        </div>`).join('');
 
         const speakerLabel = entry.isSceneMode
             ? `群像：${(entry.sceneNpcs || []).join('、') || '自动'}`
@@ -4496,13 +4837,14 @@ function renderLogsTab() {
                       ${entry.isSceneMode && Array.isArray(it.sharedNpcs) && it.sharedNpcs.length >= 2
                           ? `<span class="egm-badge">${escapeHtml(it.sharedNpcs.join('、'))} 共知</span>`
                           : (entry.isSceneMode && it.npcId ? `<span class="egm-badge">${escapeHtml(it.npcId)}</span>` : '')}
-                      <span class="egm-badge ${it.emitted ? 'egm-badge-emitted' : 'egm-badge-dropped'}">${it.emitted ? '已注入' : '超预算未发'}</span>
+                      ${legacy ? `<span class="egm-badge">${it.emitted ? '曾选入预算' : '未选入预算'}</span>` : deliveryBadge(it.status || 'unverified')}
                       <span class="egm-log-score">分 ${(Number(it.score) || 0).toFixed(3)}</span>
                       ${breakdownChips.length ? `<span class="egm-log-breakdown">${escapeHtml(breakdownChips.join(' · '))}</span>` : ''}
                     </div>
                     ${aiMarkHtml}
                   </div>
                   <div class="egm-log-fact-text">${escapeHtml(it.effectiveText || '')}</div>
+                  ${matrixLinks(it)}
                   ${aiItemVerdict?.reason ? `<div class="egm-ai-item-reason">🤖 ${escapeHtml(aiItemVerdict.reason)}</div>` : ''}
                 </div>`;
             }).join('');
@@ -4518,15 +4860,16 @@ function renderLogsTab() {
             <span class="egm-log-time">${escapeHtml(timeStr)}</span>
           </div>
           <div class="egm-log-metrics">
-            <span>召回 <strong>${entry.recalledCount || 0}</strong> / 注入 <strong>${entry.emittedCount || 0}</strong> 条</span>
-            <span>· ${entry.promptChars || 0} 字</span>
+            ${deliveryBadge(legacy ? 'legacy' : entry.deliveryStatus)}
+            <span>召回 <strong>${entry.recalledCount || 0}</strong> / 预算选入 <strong>${entry.emittedCount || 0}</strong> 条</span>
+            <span>· 预算后 ${entry.promptChars || 0} 字</span>
+            ${entry.finalChars ? `<span>· 最终 ${entry.finalChars} 字</span>` : ''}
             <span>· ${entry.elapsedMs ?? 0} ms</span>
             <span>· ${entry.usedVector ? '向量+词法' : '词法'}</span>
             ${entry.visibleCount ? `<span>· 角色可见库 ${entry.visibleCount} 条</span>` : ''}
           </div>
-          <div class="egm-log-query">
-            <span class="egm-log-label">查询：</span>${escapeHtml(entry.queryText || '（空查询）')}
-          </div>
+          ${legacy || entry.traceReduced ? `<p class="egm-log-note">${legacy ? '旧版日志' : '精简存档'}仅保留预览，内容可能被截断。</p>` : ''}
+          <div class="egm-log-query"><span class="egm-log-label">检索用查询　</span>${escapeHtml(entry.queryText || '（空查询）')}</div>
           ${(entry.expandedTerms?.length || entry.presentNpcs?.length) ? `<div class="egm-log-signals">
             ${entry.isAnaphora ? '<span class="egm-badge">指代追问</span>' : ''}
             ${entry.expandedTerms?.length ? `<span>扩展词：${escapeHtml(entry.expandedTerms.join('、'))}</span>` : ''}
@@ -4534,19 +4877,12 @@ function renderLogsTab() {
           </div>` : ''}
           ${aiBoxHtml}
           <details class="egm-log-details" data-log-details="${escapeHtml(entry.id)}" ${detailsOpen ? 'open' : ''}>
-            <summary>召回明细（${items.length} 条，实际注入 ${entry.emittedCount || 0} 条${entry.historicalCount ? `，旧状态 ${entry.historicalCount} 条` : ''}）</summary>
-            <div class="egm-log-facts">${itemsHtml}</div>
+            <summary>① 召回明细（${items.length} 条，预算选入 ${entry.emittedCount || 0} 条${entry.historicalCount ? `，旧状态 ${entry.historicalCount} 条` : ''}）</summary>
+            <div class="egm-log-facts">${itemsHtml}${historicalHtml}</div>
           </details>
-          ${entry.replyExcerpt ? `<details class="egm-log-prompt-details">
-            <summary>查看本轮正文回复（${entry.replyExcerpt.length} 字）</summary>
-            <pre class="egm-log-prompt-pre">${escapeHtml(entry.replyExcerpt)}</pre>
-          </details>` : ''}
-          ${entry.promptPreview ? `<details class="egm-log-prompt-details" data-log-prompt="${escapeHtml(entry.id)}" ${promptOpen ? 'open' : ''}>
-            <summary>查看实际注入提示词（${entry.promptChars || entry.promptPreview.length} 字）</summary>
-            <pre class="egm-log-prompt-pre">${escapeHtml(entry.promptPreview)}</pre>
-          </details>` : ''}
+          ${renderLogStages(entry)}
         </article>`;
-    }).join('');
+    }).join('') + pager;
 }
 
 export function refreshMemoryPanel() {
@@ -4625,8 +4961,8 @@ export function refreshMemoryPanel() {
     const memDot = panel.querySelector('[data-tab-dot="memories"]');
     if (memDot) {
         const hasPendingCand = Array.isArray(inspector.npcs) && inspector.npcs.some(n => {
-            const ins = actions?.inspectNpc?.(n.id);
-            return Array.isArray(ins?.aliasCandidates) && ins.aliasCandidates.length > 0;
+            if (typeof n.hasAliasCandidates === 'boolean') return n.hasAliasCandidates;
+            return Boolean(actions?.inspectNpc?.(n.id)?.aliasCandidates?.length);
         });
         memDot.hidden = !hasPendingCand;
     }
@@ -4841,7 +5177,8 @@ export function refreshMemoryPanel() {
     }
 
     renderOverviewTab(panel, state);
-    renderWorkbench(state);
+    syncRoleChat(panel, inspector);
+    if (activeTab === 'memories') renderWorkbench(state);
     const matrixRevokeBtn = panel.querySelector('[data-action="matrixRevoke"]');
     if (matrixRevokeBtn) matrixRevokeBtn.disabled = Boolean(state.running);
     if (activeTab === 'matrix') renderMatrixTab();
@@ -4887,7 +5224,7 @@ export function openMemoryCenter(initialTab = 'memories') {
     npcManageOpen = false;
     addNpcOpen = false;
     addFactOpen = false;
-    editingFactId = '';
+    clearRoleWorkbench();
     logMoreOpen = false;
     quickThemeOpen = false;
     apiExpandedState.summary = false;
@@ -4904,6 +5241,7 @@ export function openMemoryCenter(initialTab = 'memories') {
         },
         onClose: () => {
             resetMatrixSession('');
+            clearRoleWorkbench();
             matrixDetailChatId = '';
             auditReportChatId = '';
             resetClearConfirm();

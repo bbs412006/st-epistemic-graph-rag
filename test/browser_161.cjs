@@ -1,0 +1,374 @@
+// Optional: node test/browser_161.cjs [--root PATH] [--screenshots PATH]
+// --widths 360,390,1280 runs touch and desktop checks. --baseline is
+// diagnostic only for earlier builds. The default requires all features.
+// Requires Playwright, Chromium (or CHROMIUM_PATH) and a Chinese font.
+// All modules and styles live in a fresh, offline browser context. No ST data,
+// credentials, external server, or model provider are used. Run trusted builds.
+const { chromium } = require('playwright');
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const { values: opts } = require('node:util').parseArgs({options:{
+    root:{type:'string',default:path.resolve(__dirname,'..')}, screenshots:{type:'string'},
+    widths:{type:'string',default:'360,390,1280'}, baseline:{type:'boolean'}, debug:{type:'boolean'}
+}});
+const read = name => fs.readFileSync(path.resolve(opts.root, name), 'utf8');
+const modules = Object.fromEntries(fs.readdirSync(opts.root).filter(f=>f.endsWith('.js')).map(name=>[name,read(name)]));
+const css = read('style.css');
+const testing = name => !opts.baseline || modules['memory_panel.js'].includes(name);
+const version = JSON.parse(read('manifest.json')).version;
+
+// Only the ST popup shell and host buttons need base styles. Overflow in
+// plugin-owned elements must be handled by the actual extension stylesheet.
+const shell = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{margin:0;color:#f1f5ff;background:#0d1019;font:15px/1.4 system-ui,sans-serif}
+button,input,textarea,select{font:inherit;color:inherit}
+.popup{box-sizing:border-box;color:inherit;background:#191f2d;border:1px solid #374151}
+.menu_button,.text_pole{border:1px solid #71819660;border-radius:6px;background:#64748b20;padding:6px}
+.text_pole{box-sizing:border-box;width:100%}.menu_button{cursor:pointer}
+</style><body><div id="extensionsMenu"></div><div id="extensions_settings2" hidden></div></body></html>`;
+
+async function bootstrap({sources,layout}){
+    const {window:w,document:d}=globalThis;
+    const kv = new Map();
+    Object.defineProperty(w,'indexedDB',{value:undefined});
+    Object.defineProperty(w,'localStorage',{value:{
+        getItem:k=>kv.get(k)??null, setItem:(k,v)=>kv.set(k,v), removeItem:k=>kv.delete(k)
+    }});
+    const prompts=new Map(), handlers=new Map();
+    const player=mes=>({is_user:true,name:'玩家',mes,extra:{}});
+    const assistant=mes=>({is_user:false,name:'沈星',mes,extra:{}});
+    const extension_settings={'st-epistemic-graph-rag':{
+        enabled:true,speakerMode:'manual',activeSpeaker:'沈星',uiLayout:layout,
+        showHaroFab:false,autoHideCoveredFloors:false,autoSeedProfileFromLore:false,
+        summaryApi:{mode:'tavern'},vectorApi:{mode:'disabled'}
+    }};
+    const ctx={
+        chatId:'长篇行旅',chat:Array.from({length:83},(_,i)=>i%2?assistant('旅店的第'+i+'份记录。'):player('旅店来客'+i)),
+        name2:'沈星',characters:[{name:'沈星'}],chatMetadata:{},extensionSettings:extension_settings,
+        async saveMetadata(){},async saveChat(){},getCurrentChatId(){return this.chatId}
+    };
+    ctx.chat[82]=player('最后一次看到蓝信封是什么时候？');
+    class Popup {
+        constructor(html,_,__,opts){
+            this.opts=opts;
+            this.dlg=d.createElement('dialog');
+            this.dlg.className='popup large_dialogue_popup';
+            this.dlg.innerHTML='<div class="popup-body"><div class="popup-content">'+html+'</div></div>';
+            d.body.append(this.dlg);
+        }
+        show(){this.dlg.showModal();this.opts.onOpen?.()}
+        complete(){this.dlg.close();this.dlg.remove();this.opts.onClose?.()}
+        completeCancelled(){this.complete()}
+    }
+    let ready;
+    w.jQuery=arg=>{
+        if(typeof arg==='function'){ready=Promise.resolve().then(arg);return}
+        return {length:0,on(){return this},text(){return this},val(){return this},prop(){return this},attr(){return this}};
+    };
+    w.host={
+        Popup,POPUP_TYPE:{DISPLAY:'display'},getContext:()=>ctx,extension_settings,
+        event_types:new Proxy({}, {get:(_,k)=>k}),
+        eventSource:{on:(k,fn)=>handlers.set(k,fn), makeLast(){}},
+        extension_prompt_types:{IN_CHAT:1},setExtensionPrompt:(k,v)=>prompts.set(k,v),
+        async saveSettings(){},saveSettingsDebounced(){},getRequestHeaders:()=>({})
+    };
+    const mock='export const {'+Object.keys(w.host).join(',')+'} = window.host;';
+    const urls={};
+    for(const [name,source] of Object.entries({...sources,'mock.js':mock})){
+        // Preserve native ESM binding/cycle semantics inside about:blank.
+        const code=source.replace(/(\bfrom\s*|\bimport\(\s*)(["'])(\.\.?\/[^"']+\.js)\2/g,
+            (_,prefix,q,s)=>prefix+q+'haro/'+(s.startsWith('../')?'mock.js':s.slice(2))+q);
+        urls['haro/'+name]=URL.createObjectURL(new Blob([code], {type:'text/javascript'}));
+    }
+    const map=d.createElement('script');
+    map.type='importmap';map.textContent=JSON.stringify({imports:urls});d.head.append(map);
+    const {graph:g}=await import('haro/index.js');
+    const ui=await import('haro/memory_panel.js');
+    await ready;
+    const [a,b,c]=['沈星','陆离','乔雨'];
+    [a,b,c].forEach(n=>g.registerNpc(n));
+    for(let i=1;i<=81;i+=2){
+        const letter=i===81;
+        const factId=letter?'letter':'stop'+i;
+        const content=letter?'沈星在旅店书桌上放下一封蓝信封。':'沈星在第'+i+'站收拾好行装。'+(i>=65 ? '旅店的窗台上摆放着青瓷花瓶。'.repeat(22)+'第'+i+'站的记录完毕。' : '');
+        await g.ingestEvent({event:{messageId:i,id:'evt_'+i,participants:[a,b],location:'旅店'},
+            facts:[{id:factId,content,isSecret:letter}],
+            epistemicGrants:[{npcId:a,factId,sourceType:'ACTOR'}]});
+    }
+    const rows=structuredClone(ctx.chat);
+    await w.epistemicGraphInterceptor(rows,8192,()=>{},'normal');
+    const memory=prompts.get('epistemic_graph_rag');
+    if(!memory?.includes('蓝信封')) throw Error('Missing expected recall from real generator');
+    const request={type:'normal',messages:[{role:'system',content:memory},{role:'user',content:ctx.chat.at(-1).mes}]};
+    await handlers.get('CHAT_COMPLETION_SETTINGS_READY')(request);
+    if(!request.messages.some(m=>m.content.includes('蓝信封')))throw Error('Missing final memory');
+    w.demo={g,ui,ctx,handlers,prompts,request};
+}
+
+async function scenario(browser,width) {
+    const mobile=width<800, layout=mobile?'compact':'classic';
+    const context=await browser.newContext({viewport:{width,height:mobile?800:940},hasTouch:mobile,isMobile:mobile,offline:true});
+    const page=await context.newPage();
+    const errors=[], overflow=[], widths=[];
+    page.on('pageerror', e=>errors.push(e.stack));
+    page.on('console',m=>{if(m.type()==='error')errors.push(m.text());if(opts.debug)console.log(m.text())});
+    page.on('dialog',dialog=>dialog.accept());
+    await context.route(/^https?:/i,r=>{errors.push('Network attempted');return r.abort()});
+    page.setDefaultTimeout(6500);
+    const el=s=>page.locator(s).first();
+    const click=s=>mobile?el(s).tap():el(s).click();
+    const action=name=>'[data-action="'+name+'"]';
+    const act=name=>click(action(name));
+    const state=name=>'[data-state="'+name+'"]';
+    const field=(name,key)=>'[data-'+name+'-field="'+key+'"]';
+    const wb=name=>'[data-wb="'+name+'"]';
+    const selectNpc=n=>click(action('selectNpc')+'[data-npc-id="'+n+'"]');
+    const scrollTo=async selector=>el(selector).evaluate(e=>e.scrollIntoView({block:'center'}));
+    const grab=async name=>{if(opts.screenshots)await page.screenshot({path:path.join(opts.screenshots,width+'-'+name+'.png')})};
+    async function check(name) {
+        const metrics=await page.evaluate(()=>{
+            const root=document.getElementById('eg-memory-panel');
+            const regions=[document.documentElement,root,...root.querySelectorAll('.egm-body,.egm-tabpanel:not([hidden])')];
+            return regions.map(n=>[n.id||n.className||'document',n.clientWidth,n.scrollWidth]);
+        });
+        widths.push([name,...metrics]);
+        const leaks=metrics.filter(([,client,scroll])=>!client||scroll>client+2);
+        if(leaks.length)overflow.push([name,...leaks]);
+        await grab(name);
+    }
+    async function tab(name){
+        await click('[role=tab][data-tab="'+name+'"]');
+        await el('[role=tabpanel][data-tabpanel="'+name+'"]').waitFor();
+        await check(name);
+    }
+    try{
+        await page.setContent(shell);
+        await page.addStyleTag({content:css});
+        await page.evaluate(bootstrap,{sources:modules,layout});
+        await click('#eg-memory-wand-entry');
+        await el('#eg-memory-panel').waitFor();
+        await check('initial');
+        await tab('overview');
+        await tab('memories');
+        // A long role list must stay bounded. Only its owner may see the draft.
+        await selectNpc('沈星');
+        if(testing('memoryPage')){
+            assert.equal(await page.locator('[data-fact-card]').count(),24);
+            await click(action('memoryPage')+'[data-step="1"]');
+            await el('[data-fact-card="stop1"]').waitFor();
+            await click(action('memoryPage')+'[data-step="-1"]');
+        }
+        const card='[data-fact-card="letter"]';
+        assert.match(await el(card).innerText(),/蓝信封/);
+        await click(card+' '+action('editFact'));
+        await check('edit');
+        await el(field('edit','content')).fill('沈星把蓝信封放在旅店窗台。');
+        if(testing('memoryPage')){
+            await page.evaluate(()=>window.demo.ui.refreshMemoryPanel());
+            await selectNpc('陆离');
+            assert.equal(await page.locator(field('edit','content')).count(),0);
+            await selectNpc('沈星');
+            assert.match(await el(field('edit','content')).inputValue(),/窗台/);
+        }
+        await act('saveEditFact');
+        await page.waitForFunction(()=>window.demo.g.facts.get('letter')?.content.includes('窗台'));
+        // A current edit must preserve the earlier snapshot of a profile.
+        if(mobile)await act('toggleNpcManage');
+        await check('profile');
+        await el(field('profile','status')).fill('借住旅店');
+        if(testing('profileScope')){
+            assert.equal(await el(wb('profileScope')).inputValue(),'current');
+            assert.match(await el(wb('profilePreview')).innerText(),/借住旅店/);
+            await page.evaluate(()=>window.demo.ui.refreshMemoryPanel());
+            assert.equal(await el(field('profile','status')).inputValue(),'借住旅店');
+        }
+        await act('saveNpcProfile');
+        await page.waitForFunction(()=>window.demo.g.getNpcProfile('沈星').status==='借住旅店');
+        if(testing('profileScope')){
+            assert.equal(await page.evaluate(()=>demo.g.getNpcProfileAtFloor('沈星',81).status),'');
+            await click(wb('profileHistoryBox')+' summary');
+            assert.match(await el(wb('profileHistory')).innerText(),/借住旅店/);
+            await check('profileHistory');
+        }
+        if(testing('saveRoleState')){
+            const list=wb('npcRoleStatesList');
+            for (const [kind,text] of [['goal','想找回旅店丢失的蓝信封'],['emotion','仍为蓝信封的去向焦虑'],['blindspot','不知蓝信封里藏着荷花印章']]){
+                await el('[data-role-state="kind"]').selectOption(kind);
+                await el('[data-role-state="content"]').fill(text);
+                await act('saveRoleState');
+                await page.waitForFunction(s=>document.querySelector('[data-wb="npcRoleStatesList"]').textContent.includes(s),text);
+            }
+            await scrollTo(list);
+            await check('states');
+            await click(action('resolveRoleState')+'[data-kind="emotion"]');
+            await page.waitForFunction(()=>document.querySelector('[data-wb="npcRoleStatesList"]').textContent.includes('已结束'));
+            assert.match(await el(list).innerText(),/想找回/);
+        }
+        await tab('matrix');
+        // Page two and all-library search must both reach the oldest entry.
+        const mxView=kind=>click(action('setMatrixView')+'[data-matrix-view="'+kind+'"]');
+        await mxView('cards');
+        if(testing('matrixNext')){
+            await act('matrixNext');
+            await el(action('matrixCell')+'[data-fact-id="stop1"]').waitFor();
+            await act('matrixPrev');
+            await el('[data-mx="query"]').fill('第1站收拾');
+            await el(action('matrixCell')+'[data-fact-id="stop1"]').waitFor();
+            assert.equal(await page.locator('.egm-mx-card').count(),1);
+            await act('matrixReset');
+            await el('[data-mx="sort"]').selectOption('learned');
+            await el('[data-mx="sort"]').selectOption('event');
+            await click(state('matrixCompare')+' summary');
+            await click(action('matrixToggleNpc')+'[data-npc-id="沈星"]');
+            await check('matrixCompare');
+            await act('matrixReset');
+            await mxView('cards');
+        }
+        await click(action('matrixCell')+'[data-npc-id="沈星"][data-fact-id="letter"]');
+        await el(state('matrixDetail')).waitFor();
+        assert.match(await el(state('matrixDetail')).innerText(),/窗台/);
+        await check('matrixdetail');
+        if(testing('saveMatrixBelief')){
+            // A subjective judgement must not add the target's own knowledge.
+            const target=el(field('belief','targetNpcId'));
+            if(!await target.isVisible()){
+                const group=target.locator('xpath=ancestor::details[1]/summary');
+                if(mobile)await group.tap();else await group.click();
+            }
+            await target.selectOption('乔雨');
+            await el(field('belief','stance')).selectOption('pretending');
+            await el(field('belief','evidence')).fill('乔雨说话时刻意避开蓝信封。');
+            await act('saveMatrixBelief');
+            await page.waitForFunction(()=>demo.g.beliefsFor('沈星','letter').some(e=>
+                e.targetNpcId==='乔雨' && e.stance==='pretending'));
+            assert.equal(await page.evaluate(()=>demo.g.knowledgeEdges.get('乔雨').has('letter')),false);
+            await check('belief');
+        }
+        if(await el(state('matrixDetail')).isVisible()) await act('closeMatrixDetail');
+        await mxView('table');
+        await check('table');
+        // A delayed disclosure may not predate the event. Reopen the form
+        // and check the recorded floor, speaker and confidence survived.
+        await click(action('openMatrixGrant')+'[data-npc-id="陆离"][data-fact-id="letter"]');
+        await el(field('grant','sourceType')).selectOption('HEARSAY');
+        if(testing('data-grant-field="sourceNpc"')){
+            await el(field('grant','sourceNpc')).selectOption('沈星');
+            await el(field('grant','learnedAtMsg')).fill('80');
+            await act('matrixGrant');
+            assert.equal(await page.evaluate(()=>demo.g.knowledgeEdges.get('陆离').has('letter')),false);
+            await el(field('grant','learnedAtMsg')).fill('82');
+            await el(field('grant','confidence')).fill('0.45');
+        }
+        await el(field('grant','distortedContent')).fill('信封在旅店。');
+        await check('grant');
+        await act('matrixGrant');
+        await page.waitForFunction(()=>window.demo.g.knowledgeEdges.get('陆离').get('letter')?.distortedContent==='信封在旅店。');
+        const lu=action('matrixCell')+'[data-npc-id="陆离"][data-fact-id="letter"]';
+        if(testing('data-grant-field="sourceNpc"')){
+            await click(lu);
+            await click(state('matrixDetail')+' '+action('openMatrixGrant'));
+            assert.equal(await el(field('grant','learnedAtMsg')).inputValue(),'82');
+            assert.equal(await el(field('grant','confidence')).inputValue(),'0.45');
+            assert.equal(await el(field('grant','sourceNpc')).inputValue(),'沈星');
+            await act('closeMatrixDetail');
+        }
+        if(testing('matrixNext')){
+            await el('[data-mx="asOf"]').fill('81');
+            await el('[data-mx="asOf"]').blur();
+            await el(lu).waitFor({state:'detached'});
+            assert.equal(await page.locator(action('openMatrixGrant')).count(),0);
+            await check('asOf');
+            await act('matrixLatest');
+            await click(lu);
+            assert.match(await el(state('matrixDetail')).innerText(),/45%/);
+            await check('source');
+            if(testing('memoryPage')){
+                await act('matrixOpenRole');
+                await el('[data-tabpanel="memories"]').waitFor();
+                assert.match(await el(card).innerText(),/信封在旅店/);
+                await tab('matrix');
+                if(await el(state('matrixDetail')).isVisible()) await act('closeMatrixDetail');
+            }else await act('closeMatrixDetail');
+        }
+        await tab('logs');
+        const recall='.egm-log-recall';
+        await el(recall).waitFor();
+        assert.match(await el(recall).innerText(),/沈星/);
+        if(testing('data-stage=')){
+            // Compare the stored request to the actual pre-edit injection,
+            // including its tail beyond the old 2,400-character preview.
+            const budget=recall+' details[data-stage="budget"]';
+            const final=recall+' details[data-stage="final"]';
+            for(const section of [budget,final]){
+                if(!await el(section).evaluate(e=>e.open)) await click(section+' summary');
+                const text=await el(section+' .egm-log-prompt-pre').textContent();
+                assert.ok(text.length>2400);
+                assert.equal(text,await page.evaluate(()=>demo.prompts.get('epistemic_graph_rag')));
+            }
+            await scrollTo(final);
+            await check('trace');
+            if (testing('matrixFromLog')) {
+                const details=recall+' details[data-log-details]';
+                if (!await el(details).evaluate(e=>e.open)) await click(details+' summary');
+                const link=action('matrixFromLog')+'[data-npc-id="沈星"][data-fact-id="letter"]';
+                await scrollTo(link);
+                await check('traceLink');
+                // The user moved this letter after generation in the editor
+                // above. The old trace must never reopen the new account.
+                await click(link);
+                assert.equal(await el('[role=tabpanel][data-tabpanel="logs"]').isVisible(),true);
+                assert.match(await el(state('notice')).textContent(), /不匹配/);
+                await click(action('matrixFromLog')+'[data-npc-id="沈星"][data-fact-id="stop79"]');
+                await el('[role=tabpanel][data-tabpanel="matrix"]').waitFor();
+                assert.equal(await el('[data-mx="query"]').inputValue(),'f40');
+                await click(action('matrixCell')+'[data-npc-id="沈星"][data-fact-id="stop79"]');
+                await check('traceDetail');
+                await act('matrixJumpLog');
+                await el('[role=tabpanel][data-tabpanel="logs"]').waitFor();
+                assert.equal(await el(final).evaluate(e=>e.open),true);
+            }
+        }
+        await tab('backfill');
+        await tab('settings');
+        await act('toggleQuickTheme');
+        await click(state('quickThemeMenu')+' '+action('setUiTheme')+'[data-ui-theme="paper-light"]');
+        assert.equal(await el('#eg-memory-panel').getAttribute('data-ui-theme'),'paper-light');
+        await tab('matrix');
+        await check('light');
+        if(!opts.baseline){
+            // Isolate chat-specific details when the host changes chats with
+            // the popup still open. All data for this scenario is disposable.
+            if (testing('matrixFromLog')) await act('matrixReset');
+            await mxView('cards');
+            await click(action('matrixCell')+'[data-npc-id="沈星"][data-fact-id="letter"]');
+            await page.evaluate(async()=>{
+                Object.assign(demo.ctx,{chatId:'另一段旅程',chat:[],chatMetadata:{}});
+                await demo.handlers.get('CHAT_CHANGED')();
+                demo.ui.refreshMemoryPanel();
+            });
+            await el(state('matrixDetail')).waitFor({state:'hidden'});
+            assert.doesNotMatch(await el(state('matrixTable')).textContent(),/蓝信封/);
+            await check('newChat');
+        }
+        await click('.egm-close');
+        await el('#eg-memory-panel').waitFor({state:'detached'});
+        if(opts.debug)console.log(JSON.stringify(widths));
+        assert.deepEqual(errors,[]);
+        if(!opts.baseline)assert.deepEqual(overflow,[]);
+        console.log(opts.baseline?'BASELINE':'PASS',width,layout,'checked',widths.length,'views','overflow', JSON.stringify(overflow));
+    }catch(err){
+        console.error('Failed at',width,errors,JSON.stringify(overflow));await grab('failed');throw err;
+    }finally{await context.close()}
+}
+
+(async()=>{
+    if(opts.screenshots)fs.mkdirSync(opts.screenshots,{recursive:true});
+    const executablePath=process.env.CHROMIUM_PATH||(fs.existsSync('/usr/bin/chromium')?'/usr/bin/chromium':undefined);
+    const browser=await chromium.launch({headless:true,executablePath});
+    try{
+        console.log('Haro',version,'Chromium',browser.version());
+        for(const width of opts.widths.split(',').map(Number))await scenario(browser,width);
+    }finally{await browser.close()}
+})().catch(err=>{console.error(err);process.exitCode=1});

@@ -58,12 +58,13 @@ function normalizeRecallItem(item) {
     return {
         factId,
         shortId: String(item.shortId || factId).trim(),
-        npcId: clipText(item.npcId || '', 60),
+        npcId: String(item.npcId || ''),
         sharedNpcs: Array.isArray(item.sharedNpcs)
-            ? [...new Set(item.sharedNpcs.map(n => clipText(n, 60)).filter(Boolean))].slice(0, 8)
+            ? [...new Set(item.sharedNpcs.map(n => String(n || '')).filter(Boolean))]
             : [],
         messageId: Number.isFinite(Number(item.messageId)) ? Number(item.messageId) : 0,
-        effectiveText: clipText(item.effectiveText || '', 280),
+        effectiveText: String(item.effectiveText || ''),
+        ...(typeof item.status === 'string' && { status: item.status }),
         sourceType: clipText(item.sourceType || '', 24),
         sourceNpc: item.sourceNpc ? clipText(item.sourceNpc, 48) : null,
         score: Number.isFinite(scoreNum) ? Math.round(scoreNum * 1000) / 1000 : 0,
@@ -434,6 +435,121 @@ export function buildRecallReplayExport(chatId, entries = [], { onlyRated = fals
     };
 }
 
+// Full text stays in the local author log. The judge reads only its existing
+// bounded fields. Never dump a whole request, user profile or another plugin's
+// system messages into storage, even when multiple prompts share one slot.
+const MAX_STORED_CHARS = 850000;
+const MAX_SESSION_CHARS = 2400000;
+const WRITING_TYPES = new Set(['normal', 'continue', 'regenerate', 'swipe']);
+
+function reducedTrace(entry) {
+    if (entry.kind !== 'recall' || entry.traceVersion !== 2 || entry.traceReduced) return entry;
+    const {replyFull, ...rest} = entry;
+    const clipItems = rows => rows.slice(0, 24).map(item => ({...item, effectiveText: clipText(item.effectiveText, 280)}));
+    return {
+        ...rest, traceReduced: true, items: clipItems(entry.items),
+        historicalItems: clipItems(entry.historicalItems),
+        queryText: clipText(entry.queryText, 600), promptPreview: clipText(entry.promptPreview, 2400),
+        finalMemory: clipText(entry.finalMemory, 2400)
+    };
+}
+
+function itemStatus(entry, item, references = null) {
+    if (!item.emitted) return 'budget';
+    if (entry.deliveryStatus !== 'sent') return entry.deliveryStatus;
+    return references?.has(item.factId) ? 'referenced' : 'sent';
+}
+
+function setDelivery(entry, deliveryStatus, finalMemory = '', referencedIds = []) {
+    const references = new Set(referencedIds);
+    entry.deliveryStatus = deliveryStatus;
+    entry.finalMemory = finalMemory;
+    entry.finalChars = finalMemory.length;
+    for (const item of entry.items) item.status = itemStatus(entry, item, references);
+    for (const item of entry.historicalItems) item.status = itemStatus(entry, item);
+}
+
+// Runtime-only lookup of the current branch. Include selected alternatives
+// even when two of them happen to have identical prose. A changed early floor
+// invalidates later log associations without erasing the original author's log.
+function rowKey(row, stamp) {
+    return row ? String(row.swipe_id ?? 0) + ':' + stamp(row) : '';
+}
+
+function branchKeys(chat, count, stamp) {
+    let hash = 2166136261;
+    const keys = [String(hash)];
+    for (let i = 0; i < count; i++) {
+        const token = rowKey(chat[i], stamp) + '|';
+        for (let j = 0; j < token.length; j++) hash = Math.imul(hash ^ token.charCodeAt(j), 16777619);
+        keys.push(String(hash >>> 0));
+    }
+    return keys;
+}
+
+function matchesBranch(entry, chat, keys, stamp) {
+    if (!Number.isInteger(entry.floor) || !entry.branch || entry.branch !== keys[entry.floor]) return false;
+    return rowKey(chat[entry.floor], stamp) === (entry.replyStamp || entry.originalTarget || '');
+}
+
+function itemHolders(entry, item) {
+    return item.sharedNpcs?.length ? item.sharedNpcs : [item.npcId || entry.speaker];
+}
+
+// A log is a historical trace, not an authority to restore knowledge. Match
+// both the version used in that request and the still-visible current version.
+function matchingFact(graph, entry, item, npc) {
+    const fact = graph.facts.get(item.factId);
+    if (!fact || fact.messageId !== item.messageId || graph.isFactSourceDeleted?.(fact)) return null;
+    const matches = edge => edge && !edge.forgotten && (edge.distortedContent || fact.content) === item.effectiveText;
+    const current = graph.knowledgeAt ? graph.knowledgeAt(npc, item.factId) : graph.knowledgeEdges.get(npc)?.get(item.factId);
+    if (!matches(current)) return null;
+    if (graph.knowledgeAt && !matches(graph.knowledgeAt(npc, item.factId, entry.retrievalMsgId ?? entry.floor))) return null;
+    return fact;
+}
+
+function matrixLogState(entries, chat, stamp, graph, maxFloor) {
+    const runs = entries.filter(e => e.kind === 'recall' && e.branch && e.floor <= maxFloor && WRITING_TYPES.has(e.triggerType));
+    if (!runs.length) return null;
+    const keys = branchKeys(chat, chat.length, stamp);
+    let latest;
+    const byNpc = new Map();
+    for (const entry of runs) {
+        if (!matchesBranch(entry, chat, keys, stamp)) continue;
+        if (!latest) {
+            if (entry.traceReduced) return null;
+            latest = entry;
+            for (const id of entry.isSceneMode ? entry.sceneNpcs : [entry.speaker]) {
+                if (id) byNpc.set(id, new Map());
+            }
+        }
+        if (entry.traceReduced) continue;
+        for (const item of [...entry.items, ...entry.historicalItems]) {
+            const included = ['sent', 'referenced'].includes(item.status);
+            if (entry !== latest && !included) continue;
+            const holders = itemHolders(entry, item);
+            for (const npc of holders) {
+                if (!npc) continue;
+                if (entry === latest && !byNpc.has(npc)) byNpc.set(npc, new Map());
+                const scope = byNpc.get(npc);
+                if (!scope) continue;
+                if (graph && !matchingFact(graph, entry, item, npc)) continue;
+                if (!scope.has(item.factId)) {
+                    scope.set(item.factId, {
+                        status: entry === latest ? item.status : 'not_recalled',
+                        logId: entry.id, lastUsedFloor: null
+                    });
+                }
+                const record = scope.get(item.factId);
+                if (included && record.lastUsedFloor == null) record.lastUsedFloor = entry.floor;
+            }
+        }
+    }
+    if (!latest) return null;
+    const {id, chatId, floor, retrievalMsgId, ts, triggerType, deliveryStatus} = latest;
+    return {id, chatId, floor, retrievalMsgId, ts, triggerType, status: deliveryStatus, byNpc};
+}
+
 export function createMemoryLogStore({
     storage = undefined,
     maxEntriesPerChat = MAX_LOGS_PER_CHAT,
@@ -454,7 +570,8 @@ export function createMemoryLogStore({
                 const { rating: _legacyRating, ...rest } = item;
                 out.push({
                     ...rest,
-                    items: Array.isArray(item.items) ? item.items.map(normalizeRecallItem).filter(Boolean).slice(0, 24) : [],
+                    items: Array.isArray(item.items) ? item.items.map(normalizeRecallItem).filter(Boolean) : [],
+                    historicalItems: Array.isArray(item.historicalItems) ? item.historicalItems.map(normalizeRecallItem).filter(Boolean) : [],
                     runnerUpCandidates: Array.isArray(item.runnerUpCandidates)
                         ? item.runnerUpCandidates.map(normalizeRunnerUpCandidate).filter(Boolean).slice(0, 12)
                         : [],
@@ -466,6 +583,10 @@ export function createMemoryLogStore({
                     ...item,
                     kind: 'op'
                 });
+            }
+            const restored = out.at(-1);
+            if (restored.traceVersion === 2 && restored.deliveryStatus === 'selected') {
+                setDelivery(restored, 'unverified');
             }
             if (out.length >= maxEntriesPerChat) break;
         }
@@ -490,20 +611,51 @@ export function createMemoryLogStore({
         return list;
     }
 
+    const volatile = new Set();
+    // A single turn can trigger several operation writes. Reuse encodings of
+    // immutable older records, invalidating a changed record on every update.
+    const encoded = new WeakMap();
+    function serialize(entry) {
+        if (!encoded.has(entry)) encoded.set(entry, JSON.stringify(entry));
+        return encoded.get(entry);
+    }
     function persistChat(chatId, list) {
         const cid = String(chatId || '').trim();
         if (!cid) return;
         const st = getStore();
-        if (!st) return;
-        const caps = [list.length, Math.min(list.length, 40), Math.min(list.length, 15)];
-        for (const cap of caps) {
-            try {
-                st.setItem(storageKey(cid), JSON.stringify(list.slice(0, cap)));
-                return;
-            } catch {
-                // QuotaExceededError or private mode: retry with smaller cap
+        // Prioritize recent complete runs over older previews. JSON size is an
+        // upper bound here, so even a handful of large prompts remain bounded.
+        const parts = [];
+        let memorySize = 0, storedSize = 2, reduced = false;
+        for (const [i, entry] of list.entries()) {
+            let json = serialize(entry);
+            if (memorySize + json.length > MAX_SESSION_CHARS) {
+                list[i] = reducedTrace(entry);
+                json = serialize(list[i]);
+            }
+            memorySize += json.length;
+            if (storedSize + json.length > MAX_STORED_CHARS) {
+                reduced = true;
+                json = serialize(reducedTrace(list[i]));
+            }
+            if (storedSize + json.length <= MAX_STORED_CHARS && parts.length === i) {
+                parts.push(json);
+                storedSize += json.length + 1;
             }
         }
+        volatile.add(cid);
+        if (!st) return;
+        for (let n = parts.length; n > 0; n = Math.floor(n / 2)) {
+            try {
+                st.setItem(storageKey(cid), '[' + parts.slice(0, n).join(',') + ']');
+                if (n === list.length && !reduced) volatile.delete(cid);
+                return;
+            } catch { /* Retry progressively down to one entry. */ }
+        }
+        // Quota may be shared with other chats. Avoid leaving stale instructions
+        // for a cancelled run in a previously persisted snapshot.
+        try { st.setItem(storageKey(cid), JSON.stringify(list.slice(0, 1).map(reducedTrace))); }
+        catch { try { st.removeItem(storageKey(cid)); } catch { /* restricted storage */ } }
     }
 
     function makeId(prefix, ts) {
@@ -530,7 +682,8 @@ export function createMemoryLogStore({
                 ...entry,
                 ...(entry.kind === 'recall'
                     ? {
-                        items: Array.isArray(entry.items) ? entry.items.map(i => ({ ...i })) : [],
+                        items: entry.items.map(i => ({ ...i, sharedNpcs: [...i.sharedNpcs] })),
+                        historicalItems: entry.historicalItems.map(i => ({ ...i, sharedNpcs: [...i.sharedNpcs] })),
                         runnerUpCandidates: Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.map(c => ({ ...c })) : [],
                         aiEval: entry.aiEval ? {
                             ...entry.aiEval,
@@ -578,7 +731,7 @@ export function createMemoryLogStore({
             if (!cid) return null;
             const ts = now();
             const items = Array.isArray(payload.items)
-                ? payload.items.map(normalizeRecallItem).filter(Boolean).slice(0, 24)
+                ? payload.items.map(normalizeRecallItem).filter(Boolean)
                 : [];
             const runnerUpCandidates = Array.isArray(payload.runnerUpCandidates)
                 ? payload.runnerUpCandidates.map(normalizeRunnerUpCandidate).filter(Boolean).slice(0, 12)
@@ -590,9 +743,9 @@ export function createMemoryLogStore({
                 ? Number(payload.emittedCount)
                 : items.filter(i => i.emitted).length;
             const isSceneMode = Boolean(payload.isSceneMode);
-            const speaker = clipText(payload.speaker || '', 60);
+            const speaker = String(payload.speaker || '');
             const sceneNpcs = Array.isArray(payload.sceneNpcs)
-                ? payload.sceneNpcs.map(n => clipText(n, 60)).filter(Boolean).slice(0, 8)
+                ? payload.sceneNpcs.map(n => String(n || '')).filter(Boolean)
                 : [];
             const presentNpcs = Array.isArray(payload.presentNpcs)
                 ? payload.presentNpcs.map(n => clipText(n, 60)).filter(Boolean).slice(0, 10)
@@ -609,7 +762,7 @@ export function createMemoryLogStore({
                     : `${speaker || '未指定角色'} 召回`);
             const summary = payload.summary
                 ? clipText(payload.summary, 320)
-                : `召回 ${recalledCount} 条 / 实际注入 ${emittedCount} 条${payload.promptChars ? ` · ${payload.promptChars} 字` : ''}`;
+                : `召回 ${recalledCount} 条 / 预算选入 ${emittedCount} 条${payload.promptChars ? ` · ${payload.promptChars} 字` : ''}`;
 
             const entry = {
                 id: makeId('rec', ts),
@@ -623,7 +776,9 @@ export function createMemoryLogStore({
                 speaker,
                 sceneNpcs,
                 presentNpcs,
-                queryText: clipText(payload.queryText || '', 600),
+                queryText: String(payload.queryText || ''),
+                traceVersion: 2,
+                branch: payload.branch, originalTarget: payload.originalTarget,
                 isAnaphora: Boolean(payload.isAnaphora),
                 expandedTerms,
                 usedVector: Boolean(payload.usedVector),
@@ -633,18 +788,58 @@ export function createMemoryLogStore({
                 historicalCount: Number.isFinite(Number(payload.historicalCount)) ? Number(payload.historicalCount) : 0,
                 emittedCount,
                 promptChars: Number.isFinite(Number(payload.promptChars)) ? Number(payload.promptChars) : 0,
-                promptPreview: clipText(payload.promptPreview || '', 2400),
+                promptPreview: String(payload.promptPreview || ''),
                 replyExcerpt: clipHeadTail(payload.replyExcerpt || '', MAX_REPLY_EXCERPT_CHARS),
                 title,
                 summary,
                 items,
+                historicalItems: Array.isArray(payload.historicalItems) ? payload.historicalItems.map(normalizeRecallItem).filter(Boolean) : [],
                 runnerUpCandidates,
                 aiEval: null
             };
+            setDelivery(entry, entry.triggerType === 'preview' ? 'preview' : 'selected');
             return appendEntry(cid, entry);
         },
 
-        attachReply(chatId, logId, replyExcerpt) {
+        hasVolatileLogs(chatId) {
+            return volatile.has(chatId);
+        },
+        captureBranch(chat, floor, stamp) {
+            if (!Array.isArray(chat) || !Number.isInteger(floor) || floor < 0 || floor > chat.length) return {};
+            return { branch: branchKeys(chat, floor, stamp)[floor], originalTarget: rowKey(chat[floor], stamp) };
+        },
+        matchesBranch(entry, chat, stamp) {
+            return Boolean(entry?.branch && Array.isArray(chat) && entry.floor <= chat.length &&
+                matchesBranch(entry, chat, branchKeys(chat, entry.floor, stamp), stamp));
+        },
+        getMatrixLogState(chatId, chat, stamp, graph, maxFloor = Infinity) {
+            return Array.isArray(chat) ? matrixLogState(loadChat(chatId), chat, stamp, graph, maxFloor) : null;
+        },
+        resolveLogMatrixCell(chatId, logId, npcId, factId, chat, stamp, graph) {
+            const entry = loadChat(chatId).find(e => e.id === logId && e.kind === 'recall');
+            if (!entry || entry.traceReduced || !graph.npcs.has(npcId) || !this.matchesBranch(entry, chat, stamp)) return null;
+            const row = [...entry.items, ...entry.historicalItems].find(it =>
+                it.factId === factId && itemHolders(entry, it).includes(npcId));
+            const fact = row && matchingFact(graph, entry, row, npcId);
+            return fact ? {npcId, factId, shortId:fact.shortId || factId} : null;
+        },
+        recordOutgoing(chatId, logId, { failed = false, unlessSettled = false, verified = false, ownMemory = '', referencedIds = [] } = {}) {
+            if (!logId) return;
+            const list = loadChat(chatId);
+            const target = list.find(e => e.kind === 'recall' && e.id === logId);
+            if (!target || (unlessSettled && target.replyStamp) || target.deliveryStatus === 'failed' || target.traceReduced || target.traceVersion !== 2 ||
+                !WRITING_TYPES.has(target.triggerType)) return;
+            if (failed) {
+                setDelivery(target, 'failed');
+            } else if (target.deliveryStatus !== 'sent') {
+                if (verified) setDelivery(target, 'sent', ownMemory, referencedIds);
+                else setDelivery(target, 'unverified');
+            } else return;
+            encoded.delete(target);
+            persistChat(chatId, list);
+        },
+
+        attachReply(chatId, logId, replyExcerpt, binding) {
             const cid = String(chatId || '').trim();
             if (!cid || !logId) return null;
             const list = loadChat(cid);
@@ -652,7 +847,21 @@ export function createMemoryLogStore({
             if (!target) return null;
             const clipped = clipHeadTail(replyExcerpt || '', MAX_REPLY_EXCERPT_CHARS);
             if (!clipped) return target;
+            if (binding && target.branch) {
+                const { chat, floor, stamp } = binding;
+                if (target.floor !== floor || !chat?.[floor] || target.deliveryStatus === 'failed' ||
+                    target.branch !== branchKeys(chat, floor, stamp)[floor]) return null;
+                const key = rowKey(chat[floor], stamp);
+                if (target.replyStamp && target.replyStamp !== key) return null;
+                target.replyStamp = key;
+            }
+            if (target.deliveryStatus === 'selected') setDelivery(target, 'unverified');
             target.replyExcerpt = clipped;
+            const full = String(replyExcerpt).trim();
+            target.replyChars = full.length;
+            if (full !== clipped) target.replyFull = full;
+            else delete target.replyFull;
+            encoded.delete(target);
             persistChat(cid, list);
             return target;
         },
@@ -664,6 +873,7 @@ export function createMemoryLogStore({
             const target = list.find(e => e.id === logId && e.kind === 'recall');
             if (!target) return null;
             target.aiEval = normalizeAiEval(evalPayload, now());
+            encoded.delete(target);
             persistChat(cid, list);
             return this.getEntry(cid, logId);
         },
@@ -672,6 +882,7 @@ export function createMemoryLogStore({
             const cid = String(chatId || '').trim();
             if (!cid) return false;
             cache.set(cid, []);
+            volatile.delete(cid);
             const st = getStore();
             if (st) {
                 try { st.removeItem(storageKey(cid)); } catch { /* ignore */ }

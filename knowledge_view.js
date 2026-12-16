@@ -1,6 +1,6 @@
 // This view is for the author only. Avoid consulting current off-branch or
 // later testimony while inspecting how a character reached a conclusion.
-import { historyOf, knowledgeAsOf } from './knowledge_history.js';
+import { historyOf } from './knowledge_history.js';
 
 function edgeFields(edge) {
     const {sourceType, sourceNpc, learnedAtMsg, confidence, manual, distortedContent,
@@ -22,7 +22,7 @@ export function knowledgeStatus(graph, npcId, fact, edge, floor = Infinity) {
         seen.add(next);
         const later = graph.facts.get(next);
         if (!later) break;
-        const known = knowledgeAsOf(graph.knowledgeEdges.get(npcId)?.get(next),floor);
+        const known = graph._evidenceAt(npcId,next,floor);
         if (later.messageId <= floor && known && !graph.isFactSourceDeleted(later) &&
             graph._doesVisibleEdgeConveyStateSupersession(fact,{fact:later,edge:known})) return 'historical';
         next = later.supersededBy;
@@ -52,16 +52,18 @@ export function knowledgeView(graph, {chatId='',maxFloor=0,asOf=null,log=null} =
         const raw = graph.knowledgeEdges.get(id)?.get(f.id);
         const revoked = f.authorRevoked?.includes(id);
         if (!raw && !revoked) return null;
-        let edge = knowledgeAsOf(raw,floor);
+        let edge = graph._evidenceAt(id,f.id,floor);
         if (!edge && raw) {
             const last = raw.learnedAtMsg <= floor ? raw :
                 historyOf(raw).filter(r=>r.learnedAtMsg<=floor).at(-1);
             if (last?.forgotten) edge=last;
+            else if (last && !revoked) return {status:'invalid'};
         }
         if (!edge && !revoked) return null;
         const status = knowledgeStatus(graph,id,f,edge,floor);
         const item = { ...(edge && edgeFields(edge)),status };
-        if (latest && log?.byNpc?.has(id) && !['forgotten','revoked','invalid'].includes(status)) {
+        if (latest && log?.byNpc?.has(id) && !['forgotten','revoked','invalid'].includes(status) &&
+            !(edge?.learnedAtMsg > (log.retrievalMsgId ?? log.floor))) {
             const report=log.byNpc.get(id).get(f.id);
             item.logStatus=report?.status || 'not_recalled';
             item.logId=report?.logId || log.id;
@@ -78,13 +80,13 @@ export function knowledgeView(graph, {chatId='',maxFloor=0,asOf=null,log=null} =
         // Follow the sender's version at disclosure, never their later version.
         const seen=new Set();
         const chain=[];
-        let id=npcId, edge=c;
+        let id=npcId, edge=graph._evidenceAt(npcId,f.id,floor);
         while (id && edge && edge.sourceType && !edge.forgotten && !fact.sourceDeleted && !seen.has(id)) {
             seen.add(id);
             chain.unshift({npcId:id,...edgeFields(edge)});
             id=edge.sourceNpc;
             if (!id) break;
-            edge=graph.knowledgeAt(id,f.id,edge.learnedAtMsg);
+            edge=graph._evidenceAt(id,f.id,edge.learnedAtMsg,edge.verifiedSource);
             if (!edge || seen.has(id)) chain.unshift({npcId:id,unknown:true});
         }
         return {chatId,maxFloor,asOf:latest?null:floor,fact,cell:c,history,chain};
@@ -116,9 +118,14 @@ export function knowledgeView(graph, {chatId='',maxFloor=0,asOf=null,log=null} =
                     if (hit && textOk && sort!=='learned') break;
                 }
             }
-            if (hit && textOk) found.push({fact,learned});
+            if (hit && textOk) {
+                // Direct links from cards/logs must beat substring hits on other
+                // pages, e.g. f1 should not be buried beneath f100 ... f199.
+                const exact = q && [fact.id, fact.shortId].some(v=>v && v.toLowerCase()===q);
+                found.push({fact,learned,exact:exact ? 1 : 0});
+            }
         }
-        found.sort((a,b)=>(b.learned-a.learned) || (b.fact.messageId-a.fact.messageId) ||
+        found.sort((a,b)=>(b.exact-a.exact) || (b.learned-a.learned) || (b.fact.messageId-a.fact.messageId) ||
             ((b.fact.orderIndex ?? 0)-(a.fact.orderIndex ?? 0)));
         const size=Math.max(1,Math.min(200,Number(limit)||40));
         const start=Math.min(Math.max(0,Math.floor(Number(offset)||0)),Math.max(0,Math.floor((found.length-1)/size)*size));

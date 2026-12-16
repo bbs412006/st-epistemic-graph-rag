@@ -1,0 +1,293 @@
+{
+  "version": "1.4.11",
+  "commit": "e3b0b4e7813705e70cc1cd7f16a601831624f2d0",
+  "local": {
+    "factSeq": 1,
+    "npcs": [
+      [
+        "沈星",
+        {
+          "id": "沈星",
+          "name": "沈星",
+          "aliases": [
+            "阿星"
+          ],
+          "profile": {
+            "role": "修表师",
+            "appearance": "",
+            "status": "搬入旅馆",
+            "publicTraits": "",
+            "privateTraits": "秘密笔名苍鹭",
+            "loreSeeded": false,
+            "loreEntryHash": "",
+            "updatedAtMsg": 5,
+            "source": "story",
+            "revisions": [
+              {
+                "floor": 1,
+                "prev": {
+                  "role": "",
+                  "status": "",
+                  "privateTraits": ""
+                },
+                "next": {
+                  "role": "修表师",
+                  "status": "住在木屋",
+                  "privateTraits": "秘密笔名苍鹭"
+                },
+                "source": "story"
+              },
+              {
+                "floor": 5,
+                "prev": {
+                  "status": "住在木屋"
+                },
+                "next": {
+                  "status": "搬入旅馆"
+                },
+                "source": "story"
+              }
+            ]
+          }
+        }
+      ],
+      [
+        "林悦",
+        {
+          "id": "林悦",
+          "name": "林悦",
+          "aliases": []
+        }
+      ],
+      [
+        "乔雨",
+        {
+          "id": "乔雨",
+          "name": "乔雨",
+          "aliases": []
+        }
+      ]
+    ],
+    "entities": [
+      [
+        "蓝信封",
+        [
+          "letter"
+        ]
+      ],
+      [
+        "北仓",
+        [
+          "letter"
+        ]
+      ]
+    ],
+    "events": [
+      [
+        "study",
+        {
+          "id": "study",
+          "messageId": 2,
+          "participants": [
+            "沈星",
+            "乔雨"
+          ],
+          "floorStamp": null,
+          "userMsgPresent": null
+        }
+      ]
+    ],
+    "facts": [
+      [
+        "letter",
+        {
+          "id": "letter",
+          "shortId": "f1",
+          "eventId": "study",
+          "messageId": 2,
+          "orderIndex": 0,
+          "timestamp": "第2楼",
+          "content": "蓝信封藏在北仓松木柜。",
+          "anchor": "",
+          "entities": [
+            "蓝信封",
+            "北仓"
+          ],
+          "keywords": [],
+          "supersededBy": null,
+          "supersedesFactId": null,
+          "isSecret": true,
+          "subtle": false,
+          "inferenceTarget": false,
+          "requiresAbilities": [],
+          "authorRevoked": [
+            "乔雨"
+          ],
+          "embeddingSpace": "fixture",
+          "embedding": [
+            0.5,
+            -0.5
+          ]
+        }
+      ]
+    ],
+    "knowledgeEdges": [
+      [
+        "沈星",
+        [
+          [
+            "letter",
+            {
+              "factId": "letter",
+              "sourceType": "ACTOR",
+              "sourceNpc": null,
+              "learnedAtMsg": 2,
+              "confidence": 1,
+              "distortedContent": null
+            }
+          ]
+        ]
+      ],
+      [
+        "林悦",
+        [
+          [
+            "letter",
+            {
+              "factId": "letter",
+              "sourceType": "HEARSAY",
+              "sourceNpc": "沈星",
+              "learnedAtMsg": 8,
+              "confidence": 0.45,
+              "distortedContent": "听说蓝信封已经取走。"
+            }
+          ]
+        ]
+      ],
+      [
+        "乔雨",
+        []
+      ]
+    ],
+    "messagePresence": [
+      [
+        2,
+        [
+          "沈星",
+          "乔雨"
+        ]
+      ]
+    ],
+    "coveredFloors": [],
+    "swipeBranches": []
+  },
+  "manual": {
+    "factSeq": 1,
+    "npcs": [
+      {
+        "name": "沈星",
+        "aliases": [
+          "阿星"
+        ],
+        "profile": {
+          "role": "修表师",
+          "appearance": "",
+          "status": "搬入旅馆",
+          "publicTraits": "",
+          "privateTraits": "秘密笔名苍鹭",
+          "loreSeeded": false,
+          "loreEntryHash": "",
+          "updatedAtMsg": 5,
+          "source": "story",
+          "revisions": [
+            {
+              "floor": 1,
+              "prev": {
+                "role": "",
+                "status": "",
+                "privateTraits": ""
+              },
+              "next": {
+                "role": "修表师",
+                "status": "住在木屋",
+                "privateTraits": "秘密笔名苍鹭"
+              },
+              "source": "story"
+            },
+            {
+              "floor": 5,
+              "prev": {
+                "status": "住在木屋"
+              },
+              "next": {
+                "status": "搬入旅馆"
+              },
+              "source": "story"
+            }
+          ]
+        }
+      },
+      "林悦",
+      "乔雨"
+    ],
+    "events": [
+      {
+        "id": "study",
+        "messageId": 2,
+        "participants": [
+          "沈星",
+          "乔雨"
+        ],
+        "facts": [
+          {
+            "id": "letter",
+            "shortId": "f1",
+            "content": "蓝信封藏在北仓松木柜。",
+            "authorRevoked": [
+              "乔雨"
+            ],
+            "messageId": 2,
+            "orderIndex": 0,
+            "timestamp": "第2楼",
+            "entities": [
+              "蓝信封",
+              "北仓"
+            ],
+            "keywords": [],
+            "isSecret": true
+          }
+        ],
+        "grants": [
+          {
+            "npcId": "沈星",
+            "factId": "letter",
+            "sourceType": "ACTOR",
+            "sourceNpc": null,
+            "learnedAtMsg": 2,
+            "confidence": 1,
+            "distortedContent": null
+          },
+          {
+            "npcId": "林悦",
+            "factId": "letter",
+            "sourceType": "HEARSAY",
+            "sourceNpc": "沈星",
+            "learnedAtMsg": 8,
+            "confidence": 0.45,
+            "distortedContent": "听说蓝信封已经取走。"
+          }
+        ]
+      }
+    ]
+  },
+  "backend": {
+    "schema": 2,
+    "encoding": "gzip-base64",
+    "uid": "fixture-haro",
+    "ownerChatId": "fiction-only",
+    "revision": 3,
+    "updatedAt": 1700000000000,
+    "uncompressedBytes": 1662,
+    "graphGzip": "H4sIAAAAAAAAA5VUXUsbQRT9L/d5KBoqlH2LouiDbTG+lLAP4+7dZHCdXWdmoyEEWkERbFFQGqFa8UGbh7RaaWnFtv6YZtf4L8rsVxIaoX1a7t25c88995xpgEMtVcJVMMYJcN+SYJTLEF1tR4cnQBrAbDDyEDhdwcGYuoxK1DVwf3ircyYBX3gOcxGMBghPf6F7+6l32g6/b+sS30cqKLf0DyAgFVWB1JfudcLNs6i1eX++BQT8YMll1qKgTMnkpC9YjSrMU3cfDsOLrbvOQbj3prfz5v76IxBwPYElRBttMBzqSkxS01yJ+iyV1eSqwLepQruo5mUFjAkC0gtEjEgqT9SBgMAak8zjerYGOK7niZgiX2BtYLLBAUZAhCYBjuvqAS7y0u7P3fCoHR21w887/zZp8y/MTZLjnOjjHN1iANZo/kdcbzabJilD9L4VbZz3pZGGuTSyuC8NM67rXh/cv2vndVmY1eXxUJ1JALliimGiy97+cff2NLx8BaQMLiqFAkx9e/i61b3ZH8rq2hpylVRKFdj1vHsawQpKSSs4Z4NRIOBToZjFfJoU9WWegjNJQnBJ0RUfDB64LoFAopiXlecCJXKVZGPg2lhJ7xRS1jwLQVY9oXRvcMYhRTv3MDxP2CjmuI3rYIwRUGwFZYIE7jqdQnT2AwhYHlcxjj5XvZbefMJQdPwrOmpHJ0e/X25osrlV1YLR2h0gepDnjFqTwDLW1zxhx7shIAMfhdROm6xnZOQ5OUOteJYkz2QJLYEKDCUC1OeWlHZD6lDGHRTILVykoqJPpXmBqwETKItLzM2wmQRooKqeWMCat6xtnmsrEcwy99ZctCs4bVdw+Dkb2oWTIhzYR6z4xbqvBVmcWny2kCef+lY2i4tU8PztKMSUO8zG+EUbJ2AzbRiF9lS2ilQSg+75HySz08WFUvHFMJa+OIfxPBnGM/bo8cQoSBDudXoXX/I9h9+u7m52w923va+XWhop3MyV5dhOqRwTqevby+UCGWETfdbyaijQntF+yQSzxnyc1E9/NfX3H9t0NLR+BgAA"
+  }
+}

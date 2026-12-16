@@ -13,6 +13,7 @@ export function sameAccount(a, b) {
     return a && a.sourceType === b.sourceType && (a.sourceNpc || '') === (b.sourceNpc || '') &&
         Boolean(a.forgotten) === Boolean(b.forgotten) && Boolean(a.manual) === Boolean(b.manual) &&
         (a.distortedContent || '') === (b.distortedContent || '') && (a.confidence ?? 1) === (b.confidence ?? 1) &&
+        (a.verifiedSource || '') === (b.verifiedSource || '') &&
         (a.noticedCue || '') === (b.noticedCue || '') &&
         JSON.stringify(a.basisFactIds || []) === JSON.stringify(b.basisFactIds || []);
 }
@@ -54,8 +55,12 @@ export function rebuildKnowledge(records) {
     const accepted = [];
     let winner = -1, conflict;
     for (const record of ordered) {
-        // Re-emitting the same disclosure must never move its first-known date.
-        if (sameAccount(accepted.at(-1), record)) continue;
+        // Re-emitting the same disclosure must never move its first-known
+        // date. Dated lapses are independent, though. Backdating a lapse and
+        // later deleting its floor must not erase another, later lapse.
+        const previous = accepted.at(-1);
+        if (sameAccount(previous, record) &&
+            (!record.forgotten || previous.learnedAtMsg === record.learnedAtMsg)) continue;
         accepted.push(record);
         const current = accepted[winner];
         if (!current || current.forgotten || record.forgotten || record.manual ||

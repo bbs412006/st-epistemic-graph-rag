@@ -1,6 +1,6 @@
 # 联动回归验收
 
-适用版本为三红 1.5.0.9-haro、哈啰 1.4.11 和 RUBY 3.1.2-haro.6。
+适用版本为三红 1.5.0.9-haro（P27）、哈啰 1.6.1 和 RUBY 3.1.2-haro.6。
 
 下载的完整测试包内含对应预设、插件代码和定向用例。解压到可写目录，在含 run.mjs 的目录下使用 Node.js 24 执行以下命令。无须安装依赖或启动酒馆。
 
@@ -9,7 +9,7 @@ node run.mjs
 node run.mjs --only branch,gaps --verbose
 ~~~
 
-如果从仓库运行，或想检验自己的版本，可直接指定路径。
+如果从仓库运行，或想检验自己的版本，可直接指定路径。`--haro` 可以指向扩展源码，也可以指向解压后直接包含 `manifest.json` 的扩展目录。运行脚本、三红预设和 RUBY 保持在安装目录之外。
 
 ~~~sh
 node run.mjs --haro ../st-epistemic-graph-rag --ruby ../RUBY --preset ../TRANS-AM-v1.5.0.9-haro.json

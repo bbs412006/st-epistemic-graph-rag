@@ -3558,3 +3558,55 @@
 .eg-memory-panel .egm-mx-belief .egm-settings-grid { margin-top: 10px; }
 .eg-memory-panel .egm-mx-belief textarea { min-width: 0; max-width: 100%; }
 .eg-memory-panel .egm-mx-belief button { min-height: 38px; margin-top: 8px; }
+
+/* Keep mobile browsing bounded even on very long chats. */
+.eg-memory-panel .egm-memory-paging {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    margin-block: 6px;
+    font-size: 12px;
+    flex-wrap: wrap;
+}
+.eg-memory-panel .egm-memory-paging[hidden] { display: none; }
+.eg-memory-panel .egm-memory-paging .menu_button { min-height: 38px; }
+.eg-memory-panel .egm-memory-card:focus-within {
+    border-color: color-mix(in srgb, var(--egm-accent) 65%, var(--egm-border));
+}
+@media (max-width: 540px) {
+    .eg-memory-panel .egm-memory-card {
+        flex-direction: column;
+    }
+    .eg-memory-panel .egm-memory-main { width: 100%; }
+    .eg-memory-panel .egm-memory-actions {
+        display: flex;
+        width: 100%;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+    }
+    .eg-memory-panel .egm-memory-actions .menu_button { min-height: 38px; }
+}
+.eg-memory-panel[data-ui-layout="classic"] .egm-header-right { min-width: min-content; }
+
+/* Generation traces contain only Haro's part of a request. */
+.egm-log-recall .egm-log-query,
+.egm-log-recall .egm-log-fact-text,
+.egm-log-recall .egm-log-prompt-pre {
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    max-height: min(44vh, 320px);
+    overflow-y: auto;
+}
+.egm-log-recall .egm-log-query { max-height: 7.5em; }
+.egm-log-recall [data-delivery="referenced"] { color: var(--egm-accent); }
+.egm-log-recall .egm-log-note { margin: 6px 0; font-size: 12px; opacity: .85; }
+.egm-logs-list .egm-log-pager {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+}
+.egm-log-recall summary { overflow-wrap: anywhere; }

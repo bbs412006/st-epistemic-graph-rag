@@ -59,6 +59,7 @@ function archivedTestimony(graph, grant) {
     return {
         factId: fact.id, sourceType: grant.sourceType, sourceNpc: grant.sourceNpc,
         learnedAtMsg: grant.learnedAtMsg, confidence: grant.confidence,
+        ...(grant.verifiedSource && { verifiedSource: grant.verifiedSource }),
         distortedContent: grant.distortedContent || null
     };
 }
@@ -72,6 +73,7 @@ function exportEvidence(e) {
         confidence: e.confidence,
         distortedContent: e.distortedContent,
         ...(e.manual === true && { manual: true }),
+        ...(typeof e.verifiedSource === 'string' && e.verifiedSource && { verifiedSource: e.verifiedSource }),
         ...(e.noticedCue && { noticedCue: e.noticedCue }),
         ...(e.basisFactIds && { basisFactIds: e.basisFactIds }),
         ...(e.conflictRumor && { conflictRumor: e.conflictRumor }),
@@ -121,7 +123,7 @@ function accounts(grant) {
     });
 }
 
-function applyAccount(graph, row) {
+function applyAccount(graph, row, existing) {
     const fact = graph.facts.get(row.factId);
     if (!fact || !Number.isInteger(row.learnedAtMsg) || row.learnedAtMsg < fact.messageId ||
         (row.confidence != null && (!Number.isFinite(row.confidence) || row.confidence < 0 || row.confidence > 1)) ||
@@ -132,8 +134,13 @@ function applyAccount(graph, row) {
     const edges = graph.knowledgeEdges.get(row.npcId);
     const prior = edges?.get(row.factId);
     if (!edges || fact.authorRevoked?.includes(row.npcId)) return false;
-    // Re-importing a backup must not append each same-floor account again.
-    if (prior && historyOf(prior).some(r => r.learnedAtMsg === row.learnedAtMsg && sameAccount(r, row))) return true;
+    // Match only pre-import records, once per occurrence. Within one backup
+    // the same floor can contain learn → forget → relearn.
+    const match = existing.findIndex(r => r.learnedAtMsg === row.learnedAtMsg && sameAccount(r, row));
+    if (match >= 0) {
+        existing.splice(match, 1);
+        return true;
+    }
 
     if (row.forgotten) {
         if (!row.manual || !prior || row.confidence !== 0 || row.sourceType) return false;
@@ -148,7 +155,7 @@ function applyAccount(graph, row) {
         // Explicit author evidence is already dated. Calling the single-edit
         // UI path here could overwrite an earlier manual grant.
         edges.set(row.factId, addEvidence(prior, { factId: row.factId, ...exportEvidence(row) }));
-    } else if (!graph.grantKnowledge(row)) {
+    } else if (!graph.grantKnowledge(row, row.verifiedSource)) {
         return false;
     }
     const edge = edges.get(row.factId);
@@ -165,21 +172,22 @@ function restoreAccounts(graph, grants, warnings) {
     const floors = new Map();
     const accepted = new Set();
     for (const grant of grants) {
+        const existing = historyOf(graph.knowledgeEdges.get(grant.npcId)?.get(grant.factId));
         for (const row of accounts(grant)) {
             if (!row || !Number.isInteger(row.learnedAtMsg)) {
                 warnings.push(`${grant.npcId} → ${grant.factId}：知情版本格式错误，已跳过`);
                 continue;
             }
             if (!floors.has(row.learnedAtMsg)) floors.set(row.learnedAtMsg, []);
-            floors.get(row.learnedAtMsg).push({ grant, row });
+            floors.get(row.learnedAtMsg).push({ grant, row, existing });
         }
     }
     for (const floor of [...floors.keys()].sort((a, b) => a - b)) {
         let pending = floors.get(floor);
         while (pending.length) {
             const waiting = new Set();
-            const retry = pending.filter(({ grant, row }) => {
-                if (!waiting.has(grant) && applyAccount(graph, row)) {
+            const retry = pending.filter(({ grant, row, existing }) => {
+                if (!waiting.has(grant) && applyAccount(graph, row, existing)) {
                     accepted.add(grant);
                     return false;
                 }

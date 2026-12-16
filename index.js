@@ -131,6 +131,18 @@ function recordMemoryOp(chatId, payload) {
     }
 }
 
+// The matrix may refresh on every search keystroke. Use the same selected
+// text as floorStamp, including the original behind a folded TRANS-AM row.
+const logStampCache = new WeakMap();
+function logFloorStamp(row) {
+    const {role, text} = rowData(row);
+    const seen = logStampCache.get(row);
+    if (seen && seen.role === role && seen.text === text && seen.name === row.name) return seen.stamp;
+    const stamp = floorStamp(row);
+    logStampCache.set(row, {role, text, name: row.name, stamp});
+    return stamp;
+}
+
 function recordRecallLog(chatId, payload) {
     if (!memoryLogStore) return null;
     try {
@@ -796,6 +808,8 @@ function resolveLiveReplyProseForLog(ctx, entry, settings = getSettings()) {
     if (!ctx || !Array.isArray(ctx.chat) || !Number.isInteger(entry?.floor)) {
         return fallback;
     }
+    // Replaying a log must not evaluate a different selected swipe.
+    if (entry.branch && (!entry.replyStamp || !memoryLogStore?.matchesBranch?.(entry, ctx.chat, logFloorStamp))) return fallback;
     const msg = ctx.chat[entry.floor];
     if (!msg || msg.is_user) return fallback;
     const raw = rowData(msg).text;
@@ -895,7 +909,7 @@ function settlePendingRecallFallback(sourceEvent, rawCandidateIdx = null) {
     const prose = extracted?.text || '';
     captured.replySettled = true;
     if (captured.recallLogId && prose) {
-        memoryLogStore?.attachReply(chatId, captured.recallLogId, prose);
+        memoryLogStore?.attachReply(chatId, captured.recallLogId, prose, { chat: ctx.chat, floor: matchedFloor, stamp: logFloorStamp });
     }
     if (captured.recallLogId && !settledRecallLogIds.has(captured.recallLogId)) {
         rememberSettledRecallLog(captured.recallLogId);
@@ -2292,7 +2306,10 @@ function samePerspective(captured, ctx) {
 }
 
 const perspectiveChanged = '发言角色已改变，本轮已停止。请确认当前角色后重新生成。';
-function discardStalePrompt(data, ctx, epoch, reason = perspectiveChanged) {
+function discardStalePrompt(data, ctx, epoch, reason = perspectiveChanged, captured = lastInterceptorSnapshot) {
+    if (captured?.epoch === epoch && captured.recallLogId) {
+        memoryLogStore?.recordOutgoing?.(captured.chatId, captured.recallLogId, { failed: true });
+    }
     // The old perspective may already be mixed into ST's messages. Removing
     // only our prompt slot (or throwing inside the event bus) cannot undo it.
     if (data.messages === ctx?.chat) data.messages = [];
@@ -2866,6 +2883,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     let singleMeta = null;
     const sceneRecallDetails = [];
     const sceneMergedItems = [];
+    const emittedHistoricalIds = [];
 
     const recallOpts = s.recallV2 && typeof s.recallV2 === 'object' ? s.recallV2 : null;
     const taPresence = detectTransAmPresence(context, globalThis);
@@ -3134,6 +3152,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             maxPromptChars,
             recallOptions: recallOpts,
             outEmittedFacts: emittedFacts,
+            outHistoricalFactIds: emittedHistoricalIds,
             presetCalendar,
             compactRules,
             queryContext: {
@@ -3272,7 +3291,13 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             }));
         }
 
+        // Historical facts remain separate from active recall, rating and ranking.
+        const historicalItems = isSceneMode
+            ? sceneRecallDetails.flatMap(d => (d.historicalFacts || []).map(it => ({...it, npcId: d.npcId, emitted: false})))
+            : historicalFacts.map(it => ({...it, npcId: resolvedNpc, emitted: emittedHistoricalIds.includes(it.factId)}));
         const logged = recordRecallLog(startChatId, {
+            ...memoryLogStore.captureBranch?.(rawChat, targetFloor, logFloorStamp),
+            historicalItems,
             triggerType: type,
             floor: targetFloor,
             retrievalMsgId,
@@ -3295,6 +3320,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             runnerUpCandidates
         });
         recordedRecallLogId = logged?.id || '';
+        lastInterceptorSnapshot.recallLogId = recordedRecallLogId;
+        lastInterceptorSnapshot.triggerType = type;
         refreshMemoryPanel();
     }
 
@@ -3450,7 +3477,7 @@ async function filterOutgoingArchive(data) {
     const liveSettings = getSettings();
     if (!liveSettings.enabled || liveCtx?.chatId !== chatId || activeGraphChatId !== chatId || startEpoch !== generationEpoch ||
         !samePerspective({ activeNpc: resolvedNpc, isSceneMode }, liveCtx)) {
-        if (writing) discardStalePrompt(data, ctx, startEpoch);
+        if (writing) discardStalePrompt(data, ctx, startEpoch, perspectiveChanged, captured);
         return;
     }
     // Filtering system messages can shift the continuing assistant's position.
@@ -3616,6 +3643,7 @@ async function filterOutgoingArchive(data) {
     const recentRows = writing && captured === lastInterceptorSnapshot && captured?.storyMemory &&
         !backfillJob ? recentNarrativeRows(chatId) : [];
     const job = storyPlans.get(data);
+    const logCapture = {};
     let trace;
     if (job) {
         storyPlans.delete(data);
@@ -3626,7 +3654,7 @@ async function filterOutgoingArchive(data) {
                 const publicRows = plan?.items?.length ? analysisSnapshot({
                     graph, context: liveCtx, activeChat: chatId, enabled: true, access: 'public'
                 }, { chatId, toIndex: liveCtx.chat.length - 1, perspective: 'public', writing: true, maxChars: 20000 })?.writer?.rows : null;
-                trace = finalizeStoryContext(data, plan, job.snapshot.storyMemory, graph, publicRows || [], recentRows);
+                trace = finalizeStoryContext(data, plan, job.snapshot.storyMemory, graph, publicRows || [], recentRows, logCapture);
                 if (recentStart && trace?.text) {
                     // The just-inserted pair is adjacent to the actual player.
                     // Keep its roles and text intact, including when RUBY is optional.
@@ -3646,7 +3674,25 @@ async function filterOutgoingArchive(data) {
         }
     }
 
-    if (!trace && recentRows.length) compactRecentMemory(data, captured.storyMemory, graph, recentRows);
+    if (!trace && recentRows.length) compactRecentMemory(data, captured.storyMemory, graph, recentRows, logCapture);
+
+    // This is our final, visibility-filtered request copy, not a server receipt.
+    // Require the exact locally composed block, never an arbitrary marker match.
+    if (writing && captured?.recallLogId && captured === lastInterceptorSnapshot &&
+        captured.epoch === startEpoch && captured.chatId === chatId &&
+        captured.triggerType === (data.type || 'normal') && captured.recallLogId === pendingRecallContext?.recallLogId &&
+        !data.messages.some(m => m.role === 'system' &&
+            /^(?:\[TRANS-AM (?:BIG SUMMARY|GRAPH RAG MEMORY) REQUEST\]|\[?TA_BIG_SUMMARY_REQUEST\b)/.test(outgoingText(m).trimStart()))) {
+        const ownMemory = logCapture.ownMemory ?? captured.storyMemory;
+        const systems = data.messages.filter(m => m?.role === 'system').map(outgoingText);
+        const matches = ownMemory ? systems.filter(text => text.includes(ownMemory)) : [];
+        const verified = matches.length === 1 &&
+            matches[0].indexOf(ownMemory) === matches[0].lastIndexOf(ownMemory);
+        memoryLogStore?.recordOutgoing?.(chatId, captured.recallLogId, {
+            ownMemory, verified, referencedIds: logCapture.referencedIds
+        });
+        if (typeof isMemoryCenterOpen === 'function' && isMemoryCenterOpen()) refreshMemoryPanel();
+    }
 
     // F10 + 第二轮#21: 估算本轮出站各部分 token 占比（含三红静态 <ta_rule_haro_memory> 规则）
     if (!['quiet', 'impersonate'].includes(data.type)) {
@@ -4907,6 +4953,28 @@ function historyInspector(presence, chat, settings) {
     };
 }
 
+// A roster refresh needs a count per actor, never all their sorted memories.
+// The graph revision advances on mutations, branch restores and archive changes.
+let rosterCounts;
+function roleMemoryCounts(chatId) {
+    const version = graph.graphVersion;
+    if (rosterCounts?.chatId === chatId && rosterCounts.version === version &&
+        rosterCounts.factCount === graph.facts.size && rosterCounts.npcCount === graph.npcs.size) {
+        return rosterCounts.counts;
+    }
+    const counts = new Map();
+    for (const [npcId, edges] of graph.knowledgeEdges) {
+        let count = 0;
+        for (const [factId, edge] of edges) {
+            if (!edge || edge.forgotten) continue;
+            if (graph._evidenceAt(npcId, factId)) count++;
+        }
+        counts.set(npcId, count);
+    }
+    rosterCounts = { chatId, version, factCount: graph.facts.size, npcCount: graph.npcs.size, counts };
+    return counts;
+}
+
 function buildInspectorState() {
     const ctx = getContext() || {};
     const rawChat = ctx.chat;
@@ -4918,8 +4986,11 @@ function buildInspectorState() {
     const curPendingSync = pendingTransamSync?.chatId === cid ? pendingTransamSync : null;
     const curInvalidated = invalidatedTransamBatches.filter(b => b.chatId === cid);
     const curTokenBreakdown = lastTokenBreakdown?.chatId === cid ? lastTokenBreakdown : null;
+    const counts = roleMemoryCounts(cid);
     return {
         chatId: cid,
+        graphVersion: graph.graphVersion,
+        roleFloor: (rawChat?.length || 0) - 1,
         activeSpeaker: resolveActiveNpc(),
         silentFailures: [...failedSilentJobs.values()].filter(job => silentFailureMatches(ctx, job))
             .map(({ floor, reason }) => ({ floor, reason })),
@@ -4927,6 +4998,10 @@ function buildInspectorState() {
         npcs: Array.from(graph.npcs.values()).map(n => ({
             id: n.id,
             name: n.name,
+            memoryCount: counts.get(n.id) || 0,
+            hasAliasCandidates: Object.values(n.aliasCandidates || {}).some(c => c?.count || c?.floors?.length),
+            // Candidate-only edits need not bump the retrieval graph revision.
+            candidateRevision: n.aliasCandidates ? JSON.stringify(n.aliasCandidates) : '',
             aliases: n.aliases || [],
             abilities: n.abilities || []
         })),
@@ -5266,9 +5341,11 @@ const wandActions = {
         const npcObj = graph.npcs.get(resolved);
         const edges = graph.knowledgeEdges.get(resolved) || new Map();
         const items = [];
-        for (const [fid, edge] of edges) {
+        for (const [fid, stored] of edges) {
             const fact = graph.facts.get(fid);
             if (!fact) continue;
+            const eligible = graph._evidenceAt(resolved, fid);
+            const edge = eligible || stored;
             items.push({
                 factId: fact.id,
                 shortId: fact.shortId || fact.id,
@@ -5276,7 +5353,8 @@ const wandActions = {
                 orderIndex: Number.isInteger(fact.orderIndex) ? fact.orderIndex : 0,
                 storyTime: graph.normalizeStoryTime(fact.timestamp),
                 repairSource: graph.events.get(fact.eventId)?.npcRepair || null,
-                status: graph.knowledgeStatus(resolved, fact, edge),
+                status: !eligible && !stored.forgotten && !fact.authorRevoked?.includes(resolved)
+                    ? 'invalid' : graph.knowledgeStatus(resolved, fact, edge),
                 sourceStamp: graph.events.get(fact.eventId)?.floorStamp || graph.events.get(fact.eventId)?.backfill?.stamp || graph.events.get(fact.eventId)?.npcRepair?.stamp,
                 swipe: graph.events.get(fact.eventId)?.swipe,
                 content: fact.content,
@@ -5292,7 +5370,7 @@ const wandActions = {
         let unauthorizedSecretCount = 0;
         for (const fact of graph.facts.values()) {
             if (!fact.isSecret || graph.isFactSourceDeleted(fact)) continue;
-            const edge = edges.get(fact.id);
+            const edge = graph._evidenceAt(resolved, fact.id);
             if (!edge || edge.forgotten || edge.distortedContent || edge.learnedAtMsg > fact.messageId) unauthorizedSecretCount++;
         }
         const aliasInfo = typeof graph.inspectNpcAliases === 'function'
@@ -5390,7 +5468,7 @@ const wandActions = {
                 const stillValid = Boolean(liveEdges) && expectedSources.every(src => {
                     const liveFact = graph.facts.get(src.factId);
                     if (!liveFact || graph.isFactSourceDeleted(liveFact)) return false;
-                    const liveEdge = liveEdges.get(src.factId);
+                    const liveEdge = graph._evidenceAt(resolved, src.factId);
                     if (!liveEdge || liveEdge.forgotten) return false;
                     const liveText = String(liveEdge.distortedContent || liveFact.content || '').replace(/\s+/g, ' ').trim().slice(0, 200);
                     const liveLearned = Number.isInteger(liveEdge.learnedAtMsg) ? liveEdge.learnedAtMsg : (Number.isInteger(liveFact.messageId) ? liveFact.messageId : 0);
@@ -5768,9 +5846,12 @@ const wandActions = {
         return enqueueGraphWrite(chatId, async () => {
             const ok = graph.grantManualKnowledge(npcId, factId, opts);
             if (ok) {
+                const date = opts.learnedAtMsg != null && opts.learnedAtMsg !== ''
+                    ? Number(opts.learnedAtMsg) : graph.knowledgeAt(npcId, factId)?.learnedAtMsg;
                 await persistCurrentGraph(chatId);
                 recordMemoryOp(chatId, {
                     opType: 'tell',
+                    floor: Number.isInteger(date) ? date : null,
                     title: `手动授予知情 · ${npcId}`,
                     summary: `已为「${npcId}」设置知情权限（${opts.sourceType || 'WITNESS'}）`
                 });
@@ -5996,8 +6077,8 @@ const wandActions = {
             if (ok) {
                 await persistCurrentGraph(chatId);
                 recordMemoryOp(chatId, {
-                    opType: 'fact_revoke',
-                    floor: Number.isInteger(targetFact?.messageId) ? targetFact.messageId : null,
+                    opType: mode === 'forget' ? 'fact_forget' : 'fact_revoke',
+                    floor: mode === 'forget' ? floor : (Number.isInteger(targetFact?.messageId) ? targetFact.messageId : null),
                     title: `${mode === 'forget' ? '角色忘却' : '更正知情'} · ${npcId}`,
                     summary: mode === 'forget'
                         ? `「${npcId}」从第 ${floor} 楼起忘记 ${targetFact?.shortId || factId}`
@@ -6280,6 +6361,16 @@ const wandActions = {
         };
         return previewBackfillFloor(message, filter);
     },
+    getMatrixLogState(maxFloor = Infinity) {
+        const ctx = getContext();
+        if (!ctx?.chatId || ctx.chatId !== activeGraphChatId) return null;
+        return memoryLogStore?.getMatrixLogState?.(ctx.chatId, ctx.chat, logFloorStamp, graph, maxFloor) ?? null;
+    },
+    resolveLogMatrixCell(logId, npcId, factId) {
+        const ctx = getContext();
+        if (!ctx?.chatId || ctx.chatId !== activeGraphChatId) return null;
+        return memoryLogStore?.resolveLogMatrixCell?.(ctx.chatId, logId, npcId, factId, ctx.chat, logFloorStamp, graph) ?? null;
+    },
     getLogs(targetChatId = null) {
         const cid = targetChatId || currentChatId();
         if (!cid || !memoryLogStore) {
@@ -6296,6 +6387,7 @@ const wandActions = {
         return {
             chatId: cid,
             entries: memoryLogStore.getLogs(cid),
+            sessionOnly: memoryLogStore.hasVolatileLogs?.(cid),
             summary: memoryLogStore.getSummary(cid)
         };
     },
@@ -7071,6 +7163,11 @@ jQuery(async () => {
         }
         if (event_types.GENERATION_STOPPED) {
             eventSource.on(event_types.GENERATION_STOPPED, () => {
+                const stopped = pendingRecallContext || lastInterceptorSnapshot;
+                if (stopped?.recallLogId && stopped.epoch === generationEpoch) {
+                    memoryLogStore?.recordOutgoing?.(stopped.chatId, stopped.recallLogId, { failed: true, unlessSettled: !pendingRecallContext });
+                    refreshMemoryPanel();
+                }
                 regenerationSource = null;
                 pendingRecallContext = null;
                 clearGenerationPrompts();
@@ -7158,7 +7255,7 @@ jQuery(async () => {
                         const extracted = extractQueryFloorText({ is_user: false, mes: messageText }, currentStoryFilter(liveSettings));
                         const prose = extracted?.text || '';
                         if (capturedRecall.recallLogId && prose) {
-                            memoryLogStore?.attachReply(chatId, capturedRecall.recallLogId, prose);
+                            memoryLogStore?.attachReply(chatId, capturedRecall.recallLogId, prose, { chat: ctx.chat, floor: messageIndex, stamp: logFloorStamp });
                         }
                         if (capturedRecall.recallLogId && !settledRecallLogIds.has(capturedRecall.recallLogId)) {
                             rememberSettledRecallLog(capturedRecall.recallLogId);

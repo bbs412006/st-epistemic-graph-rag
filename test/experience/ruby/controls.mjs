@@ -7,7 +7,7 @@ const haroURL = fromRoot(process.env.HARO_DIR);
 const rubyURL = fromRoot(process.env.RUBY_DIR);
 globalThis.fetch = async()=>{ throw Error('network disabled') };
 const { finalizeStoryContext } = await import(haroURL('story_context.js'));
-const { mountRubyWriting } = await import(haroURL('tools/transam_ruby.mjs'));
+const { mountRubyWriting } = await import(haroURL('transam_ruby.js'));
 
 class Element extends EventEmitter {
     classList = { add() {}, remove() {} };
