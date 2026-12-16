@@ -336,13 +336,13 @@ async function verifyControls(page,touch,check,tap) {
     assert.equal(await page.locator('[data-state="appearanceCard"] .egm-pref-row').count(),1,
         'the theme picker is the only appearance row');
     await use('[data-state="appearanceCard"] '+action('toggleQuickTheme'));
-    const search=at('[data-theme-search]');
-    await search.waitFor();
+    const picker=page.locator('[data-state="quickThemeMenu"]');
+    const themes=picker.locator(action('setUiTheme')+':visible');
+    await picker.waitFor();
+    assert.equal(await picker.locator('input').count(),0,'theme picker has no search box');
+    assert.equal(await themes.count(),10,'all themes are visible in settings');
     await check('themes');
-    await search.fill('浅纸');
-    const matches=page.locator('[data-state="quickThemeMenu"] '+action('setUiTheme')+':visible');
-    assert.equal(await matches.count(),1);
-    await tap(matches);
+    await tap(picker.locator('[data-ui-theme="paper-light"]'));
     assert.equal(await settings('uiTheme'),'paper-light');
     await check('settings');
     await use(choice('realtimeBuildMode'));
@@ -376,8 +376,8 @@ async function verifyControls(page,touch,check,tap) {
     assert.equal(await limit.inputValue(),'8');
     assert.equal(await settings('topK'),8);
     await use('.egm-header '+action('toggleQuickTheme'));
-    assert.equal(await search.inputValue(),'','new search starts unfiltered');
-    assert.equal(await matches.count(),10,'all themes remain accessible from the header');
+    assert.equal(await themes.count(),10,'all themes remain accessible from the header');
+    assert.equal(await picker.locator('[aria-pressed="true"]').getAttribute('data-ui-theme'),'paper-light');
     await use('[data-state="quickThemeMenu"] '+action('setUiTheme')+'[data-ui-theme="auto"]');
     assert.equal(await settings('uiTheme'),'auto');
     assert.equal(await settings('uiLayout'),undefined,'saving settings must not restore the retired layout option');

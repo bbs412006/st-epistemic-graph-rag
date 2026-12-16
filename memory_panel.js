@@ -1311,9 +1311,7 @@ function themePickerHtml(theme) {
       <div class="egm-sheet-heading"><strong id="egm-theme-heading">主题配色</strong>
         <button type="button" data-action="closeQuickTheme" aria-label="关闭配色面板">${egIcon('close')}</button>
       </div>
-      <label class="egm-theme-search">${egIcon('search')}<input data-theme-search type="text" placeholder="搜索主题" aria-label="搜索主题" autocomplete="off"></label>
       <div class="egm-theme-pop-grid">${themeSwatchesHtml(theme)}</div>
-      <p data-theme-empty hidden>没有匹配的主题</p>
     </dialog>`;
 }
 
@@ -1327,23 +1325,10 @@ function showThemePicker(panel, open) {
         if (menu.open) menu.close?.();
         return;
     }
-    const search = menu.querySelector('[data-theme-search]');
-    search.value = '';
-    filterThemes(menu,'');
     choices?.close();
     if (!menu.open) menu.showModal?.();
     menu.scrollTop = 0;
     menu.querySelector('[data-action="closeQuickTheme"]')?.focus?.({preventScroll:true});
-}
-
-function filterThemes(menu, query) {
-    const q = query.trim().toLowerCase();
-    let count = 0;
-    for (const chip of menu.querySelectorAll('[data-action="setUiTheme"]')) {
-        chip.hidden = ![chip.textContent, chip.dataset.uiTheme, chip.title].join(' ').toLowerCase().includes(q);
-        if (!chip.hidden) count++;
-    }
-    menu.querySelector('[data-theme-empty]').hidden = count > 0;
 }
 
 function currentFloorLabel(state) {
@@ -4395,7 +4380,6 @@ function bindPanel() {
         if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom)
             showThemePicker(panel,false);
     });
-    themeSheet?.querySelector('[data-theme-search]')?.addEventListener('input', event=>filterThemes(themeSheet,event.target.value));
     if (typeof mountChoices === 'function') choices = mountChoices(panel);
     if (typeof mountScroll === 'function') scrollUI = mountScroll(panel);
     panel.addEventListener('click', handleClick);
