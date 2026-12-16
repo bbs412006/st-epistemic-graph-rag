@@ -1,7 +1,11 @@
+import { plainPersonaName } from './persona_identity.js';
+
 // Author views. Never use the whole graph, private Persona notes or real names as NPC prompts.
 export function currentRelations(graph,id) {
     return graph.getNpcRelations(id).filter(r =>
-        !(graph.personas?.has(r.target) || r.target.startsWith('@user:')) || r.target === graph.activePersonaId);
+        !(graph.personas?.has(r.target) || r.target.startsWith('@user:')) || r.target === graph.activePersonaId)
+        .map(r => graph.personas.has(r.target) || graph.npcs.has(r.target)
+            ? r : {...r, targetLabel: plainPersonaName(r.target)});
 }
 
 // The profile is a filtered view. A routine observation still belongs in the
@@ -59,7 +63,7 @@ export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {
     const floor = asOf == null || asOf === '' ? null : Math.min(maxFloor,Math.max(0,Math.floor(Number(asOf)||0)));
     const centerId = floor == null ? graph.activePersonaId : graph.personaIdAtFloor(floor);
     const center = centerId || '玩家';
-    const people = new Map([[center,{id:center, name:centerId ? graph.personaLabel(centerId) : '主角（user）',kind:'persona'}]]);
+    const people = new Map([[center,{id:center, name:centerId ? graph.personaLabel(centerId) : '主角',kind:'persona'}]]);
     for (const [id,n] of graph.npcs) {
         if (id === center || graph.excludedNpcs.has(id)) continue;
         people.set(id, {id,name:n.name || id,kind:'npc'});
@@ -71,7 +75,7 @@ export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {
         for (const [to,r] of Object.entries(edges)) {
             if (!to || to === from || graph.excludedNpcs.has(to)) continue;
             if (to !== center && (graph.personas.has(to) || to.startsWith('@user:'))) continue;
-            if (!people.has(to)) people.set(to,{id:to,name:to,kind:'unresolved'});
+            if (!people.has(to)) people.set(to,{id:to,name:plainPersonaName(to) || '待核对',kind:'unresolved'});
             relations.push({from,to,stance:r.stance,trust:r.trust,note:r.note,updatedAtMsg:r.updatedAtMsg});
         }
     }

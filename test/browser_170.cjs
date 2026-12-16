@@ -154,6 +154,11 @@ async function scenario(browser, width) {
         if (opts.screenshots) await page.screenshot({ path: path.join(opts.screenshots, width + '-' + name + '.png') });
     };
     async function check(name) {
+        const labels = await page.locator('#eg-memory-panel').evaluate(el => [
+            el.innerText, ...[...el.querySelectorAll('[title],[aria-label]')].flatMap(node =>
+                [node.title, node.getAttribute('aria-label')])
+        ].join(' '));
+        assert.doesNotMatch(labels, /[（(]\s*user\s*[）)]|@user:/i, name + ' has a leaked role identifier');
         const leaking = await page.evaluate(() => {
             const roots = [document.documentElement, document.getElementById('eg-memory-panel'),
                 ...document.querySelectorAll('.egm-body,[data-tabpanel],[data-state="relationGraph"],[data-state="relationEditor"]')];
@@ -175,7 +180,7 @@ async function scenario(browser, width) {
         const sections = at(wb('personaWorkspace'));
         const special = sections.locator(wb('personaMemories'));
         assert.equal(await page.locator(wb('personaPill')).count(), 1, 'only one protagonist button');
-        assert.match(await persona.innerText(), /林舟（user）/);
+        assert.equal(await persona.locator('.egm-persona-label').innerText(), '林舟');
         assert.equal(await persona.locator('.egm-pill-count').textContent(), '4', 'only special knowledge and known open promises count');
         const characters = roster.locator(wb('npcTrack') + ' ' + act('selectNpc'));
         assert.equal(await characters.count(), 8);
@@ -218,6 +223,7 @@ async function scenario(browser, width) {
         const first = grouped.first();
         if (!await first.evaluate(e => e.open)) await tap(first.locator('summary'));
         assert.match(await first.innerText(), /钟表铺的人动过钟/, 'group by discovery floor, not event floor');
+        assert.equal(await at('.egm-persona-name').innerText(), '林舟');
         await check('profile');
 
         await tab('matrix');
@@ -227,6 +233,8 @@ async function scenario(browser, width) {
         const person = name => rc('person') + '[data-id="' + name + '"]';
         await record('沈星', u).waitFor();
         if (opts.screenshots) await page.waitForTimeout(900);
+        assert.equal(await at(person(u) + ' .egm-rc-name').textContent(), '林舟');
+        assert.equal(await at(person(u)).getAttribute('aria-label'), '林舟');
         await check('relations');
         await click(person('陆离'));
         assert.match(await record('陆离', u).innerText(), /感激/);
@@ -247,6 +255,8 @@ async function scenario(browser, width) {
         };
         await edit('沈星', u);
         assert.equal(await field('stance').inputValue(), '警惕');
+        assert.equal(await at(editor + '[data-rel="title"]').innerText(), '沈星 → 林舟');
+        assert.equal(await field('target').locator('option:checked').textContent(), '林舟');
         await check('editor');
         await save('试探');
         assert.match(await record('沈星', u).innerText(), /试探/);
@@ -301,7 +311,7 @@ async function scenario(browser, width) {
 
         await click(act('showKnowledge'));
         await click(act('setMatrixView') + '[data-matrix-view="table"]');
-        assert.match(await at('.egm-matrix-table th:nth-child(2)').textContent(), /林舟（user）/);
+        assert.equal(await at('.egm-matrix-table th:nth-child(2)').textContent(), '林舟');
         const byPersona = '[data-npc-id="' + u + '"]';
         assert.equal(await page.locator(act('openMatrixGrant') + byPersona).count(), 0);
         assert.equal(await page.locator(act('matrixCell') + byPersona + '[data-fact-id="ship"]').count(), 1,
@@ -314,6 +324,7 @@ async function scenario(browser, width) {
         assert.doesNotMatch(await detail.textContent(), /@user:/, 'author UI leaked an internal identifier');
         assert.equal(await detail.locator('[data-action="matrixGrant"],[data-action="matrixForget"],' +
             '[data-action="openMatrixGrant"],[data-action="matrixRevoke"],[data-action="saveMatrixBelief"]').count(), 0);
+        assert.equal(await detail.locator(act('matrixOpenRole')).innerText(), '林舟的档案');
         await check('matrix');
         await click(act('closeMatrixDetail'));
         await click(act('showRelations'));
@@ -355,7 +366,7 @@ async function scenario(browser, width) {
         await at(state('relationEditor')).waitFor({ state: 'hidden' });
         assert.doesNotMatch(await at(graph.trim()).textContent(), /保持距离|沈星|林舟/);
         await tab('memories');
-        assert.match(await persona.innerText(), /萧南（user）/);
+        assert.equal(await persona.locator('.egm-persona-label').innerText(), '萧南');
         assert.equal(await characters.count(), 0);
         assert.ok(await sections.isVisible(), 'open the protagonist by default when no NPCs exist');
         await tap(persona);
@@ -363,6 +374,32 @@ async function scenario(browser, width) {
         assert.match(await special.innerText(), /特殊认知/);
         assert.doesNotMatch(await sections.textContent(), /林舟|暗号|旧船票|沈星|钟表铺/);
         await check('new-chat');
+
+        // Group duplicate labels only in the picker. Each choice still writes its own ID.
+        const self = await page.evaluate(() => {
+            const { g, ui } = window.story;
+            g.registerNpc('同行者');
+            g.registerNpc('萧南');
+            ui.refreshMemoryPanel();
+            return g.activePersonaId;
+        });
+        await click(act('selectNpc') + '[data-npc-id="同行者"]');
+        if (!await roleCard.isVisible()) await click(wb('npcManageBtn'));
+        await tap(roleCard.locator(act('addRelation')));
+        const targets = await field('target').locator('option').evaluateAll(opts =>
+            opts.map(o => [o.parentNode.label, o.textContent, o.value]));
+        assert.deepEqual(targets,[['主角','萧南',self],['其他角色','萧南','萧南']]);
+        // A string selector also matches the first same-name label. Choose by stable value.
+        await field('target').selectOption({value:'萧南'});
+        assert.equal(await field('target').inputValue(), '萧南');
+        await save('同事');
+        const saved = await page.evaluate(() => window.story.g.getNpcRelations('同行者').map(r => r.target));
+        assert.deepEqual(saved,['萧南']);
+        await tap(roleCard.locator(act('addRelation')));
+        assert.equal(await field('target').inputValue(),self);
+        await save('好友');
+        assert.deepEqual(await page.evaluate(() => window.story.g.getNpcRelations('同行者').map(r => [r.target,r.stance])),
+            [['萧南','同事'],[self,'好友']]);
         await click('.egm-close');
         await at('#eg-memory-panel').waitFor({ state: 'detached' });
         assert.deepEqual(errors, []);

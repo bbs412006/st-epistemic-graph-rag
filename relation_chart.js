@@ -214,9 +214,7 @@ function backdrop(uid) {
 
 function node(uid, id, name, slot, mark, selected, indirect) {
     const [x,y] = slots[slot], r=radius(slot), pro=slot===0;
-    const tail = pro && name.endsWith('（user）');
-    const text = shorten(tail ? name.slice(0,-6) : name, pro ? 4 : 5);
-    const label = esc(text) + (tail ? '<tspan>（user）</tspan>' : '');
+    const label = esc(shorten(name, pro ? 6 : 5));
     const desc = esc(name + (indirect ? '，间接关系' : ''));
     return `<g transform="translate(${x} ${y})" class="egm-rc-node${pro?' is-center':''}${selected?' is-lit':''}${indirect?' is-indirect':''}"
             data-rc="person" ${personAttrs(id)} role="button" aria-label="${desc}" tabindex="0" style="color:${emblems[mark][0]}">
@@ -236,7 +234,7 @@ function node(uid, id, name, slot, mark, selected, indirect) {
                 </g>
                 <g transform="scale(${pro?1.25:.93}) translate(-12 -12)">${glyph(mark)}</g>
             </g>
-            <text class="egm-rc-name" dx="${pro?5:0}" y="${caption(slot)}">${label}</text>
+            <text class="egm-rc-name" y="${caption(slot)}">${label}</text>
         </g>
     </g>`;
 }
@@ -337,7 +335,7 @@ function islandList(m, selected, marks) {
         const label=`${m.name(a)} → ${m.name(b)}`;
         return button('edge',esc(label),label,pairAttrs(a,b));
     });
-    return `<div class="egm-rc-hrow"><strong>游离人物</strong><small>与主角尚未连通</small></div>
+    return `<div class="egm-rc-hrow"><strong>游离人物</strong><small>与${esc(m.name(m.center))}尚未连通</small></div>
         <div class="egm-rc-people">${items.join('') || '<small>暂无</small>'}</div>
         ${pending.length ? `<div class="egm-rc-pending"><strong>待核对</strong>${pending.join('')}</div>`:''}`;
 }
@@ -563,8 +561,9 @@ class Chart {
         const head=`<div class="egm-rc-hrow"><strong>${this.asOf===null?'单向关系':'关系回看 · 只读'}</strong>${profile}</div>`;
         if (!a || !b) return head+'<small>尚无其他人物。添加角色后，可点选人物查看关系。</small>';
         const canEdit=this.asOf===null && typeof this.actions.onEdit==='function';
+        const label = `查看${m.name(a)}与${m.name(m.center)}的关系`;
         const link=!this.selection.includes(m.center) && !m.people.get(a).pending
-            ? button('edge',`查看${esc(m.name(a))}与主角的关系`,'查看与主角的关系',pairAttrs(a,m.center)):'';
+            ? button('edge',esc(label),label,pairAttrs(a,m.center)):'';
         return head + record(m,a,b,this.marks.get(a),canEdit) +
             (m.people.get(a).pending || m.people.get(b).pending ? '' : record(m,b,a,this.marks.get(b),canEdit)) + link;
     }

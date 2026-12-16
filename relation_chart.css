@@ -110,7 +110,6 @@
 .egm-rc-callout {font-weight:550;font-size:13px;}
 .egm-rc-plot .egm-rc-name {font-size:14px;fill:#dbe6fa;font-weight:510;}
 .egm-rc-node.is-center .egm-rc-name {font-weight:600;font-size:14.2px;}
-.egm-rc-node.is-center .egm-rc-name tspan {font-weight:400;font-size:11.8px;letter-spacing:0;}
 .egm-rc-node:is(.is-lit,.is-center) .egm-rc-name {fill:currentColor;}
 .egm-rc-rim,.egm-rc-zoom,.egm-rc-aura,.egm-rc-wire,.egm-rc-tip,.egm-rc-ring {
     transition:opacity .34s,stroke .25s,transform .35s var(--rc-ease),stroke-width .28s;

@@ -25,7 +25,10 @@ test('主角仅在宿主有身份时启用，旧标签、约定及同名 NPC 有
     const version = g.graphVersion;
     assert.equal(g.bindPersona(context).id, p.id);
     assert.equal(g.graphVersion, version);
-    assert.equal(g.personaLabel(), '林舟（user）');
+    assert.equal(g.personaLabel(), '林舟');
+    assert.equal(g.bindPersona({...context, name1:'林舟（user）'}).id, p.id);
+    assert.equal(g.personaLabel(), '林舟');
+    assert.equal(g._safeRelationText('林舟(user)和林舟（User）'), '主角和主角');
     assert.deepEqual(g.commitments.get('c').withNpcs, [p.id]);
     assert.deepEqual(g.commitments.get('c').knowers, [npc]);
     assert.deepEqual(Object.keys(g.getNpcRelationsAtFloor(npc, 3)), [p.id]);
@@ -52,7 +55,7 @@ test('同头像改名保留私有记录，切换同名 Persona、历史发言、
     g.updateNpcRelation(a.id, npc, { stance: '信赖' }, { floor: 1 });
     const renamed = g.bindPersona(ctx('舟舟', 'user a.png', chat));
     assert.equal(renamed.id, a.id);
-    assert.equal(g.personaLabel(), '舟舟（user）');
+    assert.equal(g.personaLabel(), '舟舟');
     assert.equal(g.resolvePersonaId(title), a.id);
     const b = g.bindPersona(ctx('舟舟', 'user b.png', chat));
     assert.notEqual(a.id, b.id);

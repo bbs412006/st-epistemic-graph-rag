@@ -680,6 +680,12 @@ export function createMemoryLogStore({
             const list = loadChat(chatId);
             return list.map(entry => ({
                 ...entry,
+                // 1.7.0/1.7.1 formatted names into these operation titles. Keep
+                // the stored record, quotations and actual request snapshots intact.
+                ...(entry.kind === 'op' && ['relation','commitment'].includes(entry.opType) &&
+                    typeof entry.title === 'string' && {
+                        title: entry.title.replace(/[（(]\s*user\s*[）)](?=\s*(?:→|、|$))/gi, '')
+                    }),
                 ...(entry.kind === 'recall'
                     ? {
                         items: entry.items.map(i => ({ ...i, sharedNpcs: [...i.sharedNpcs] })),

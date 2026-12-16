@@ -625,8 +625,7 @@ export class LongTermEpistemicGraph {
     personaIdAtFloor(floor) { return personaIdAtFloor(this, floor); }
 
     personaLabel(id = this.activePersonaId) {
-        const person = this.personas.get(id);
-        return person ? person.name + '（user）' : '';
+        return this.personas.get(id)?.name || '';
     }
 
     grantPersonaKnowledge(id, factId, edge) {
@@ -2451,7 +2450,11 @@ export class LongTermEpistemicGraph {
         for (const p of this.personas.values()) {
             for (const name of [p.name, ...(p.aliases || [])]) {
                 if (!name) continue;
-                text = text.replaceAll(name + '（user）', '主角');
+                // Mask legacy labels before matching bare names, even for a homonymous NPC.
+                if (/[（(]\s*user\s*[）)]/i.test(text)) {
+                    const literal = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    text = text.replace(new RegExp(literal + '[（(]\\s*user\\s*[）)]', 'gi'), '主角');
+                }
                 if (name.length >= 2 && !this.npcs.has(name)) text = text.replaceAll(name, '主角');
             }
         }

@@ -172,7 +172,9 @@ test('主角单独备份可恢复，错绑、跨候选覆盖和提前获知不�
     p.knowledge = [{factId:'missing',sourceType:'WITNESS',learnedAtMsg:9},
         {factId:'letter',sourceType:'WITNESS',learnedAtMsg:0,
             history:[{factId:'unrelated',sourceType:'WITNESS',learnedAtMsg:3}]}];
-    assert.equal((await importGraphJson(data,g)).warnings.length,2);
+    const {warnings} = await importGraphJson(data,g);
+    assert.equal(warnings.length,2);
+    for (const warning of warnings) assert.ok(warning.startsWith('林舟 → '), warning);
     assert.equal(g.personaKnowledgeAt(self.id).size,0);
     data.events[0].swipe=1;
     await assert.rejects(importGraphJson(data,g),/候选回复/);

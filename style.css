@@ -538,11 +538,6 @@
 .egm-persona-label {
     min-width: 0;
     white-space: nowrap;
-}
-.egm-persona-label > span {
-    display: inline-block;
-    vertical-align: bottom;
-    max-width: calc(100% - 4.1em);
     overflow: hidden;
     text-overflow: ellipsis;
 }

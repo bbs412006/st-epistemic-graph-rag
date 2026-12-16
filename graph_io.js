@@ -3,7 +3,7 @@
  */
 
 import { addEvidence, historyOf, sameAccount, rebuildKnowledge, EDGE_PRIORITY } from './knowledge_history.js';
-import { mergePersonas, migrateTargets } from './persona_identity.js';
+import { mergePersonas, migrateTargets, plainPersonaName } from './persona_identity.js';
 import { readPersonaEdge } from './persona_knowledge.js';
 
 // 0 是首个分支，null 表示本楼没有配对的用户消息，旧备份缺少字段则保持缺省。
@@ -366,7 +366,7 @@ function restorePersonaKnowledge(graph, personas, warnings) {
                 (r.sourceType !== 'ACTOR' || r.learnedAtMsg === fact.messageId) &&
                 (r.sourceType !== 'WITNESS' || !(fact.subtle || fact.requiresAbilities?.length) || r.noticedCue));
             if (!rows.length) {
-                warnings.push(`${person.name}（user） → ${fid || '?'}：事实或获知依据无效，已跳过`);
+                warnings.push(`${graph.personaLabel(person.id)} → ${fid || '?'}：事实或获知依据无效，已跳过`);
                 continue;
             }
             // Match pre-existing accounts once per occurrence. The same
@@ -404,7 +404,7 @@ export async function importGraphJson(text, targetGraph) {
         for (const p of personas) {
             const old = targetGraph.personas.get(p.id);
             if (seen.has(p.id) || (old?.avatarKey && p.avatarKey && old.avatarKey !== p.avatarKey)) {
-                throw Error(`主角 ${p.name} 的身份标识冲突，请核对备份来源后再合并。`);
+                throw Error(`${plainPersonaName(p.name)} 的身份标识冲突，请核对备份来源后再合并。`);
             }
             seen.add(p.id);
         }

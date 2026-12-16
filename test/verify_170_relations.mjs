@@ -29,7 +29,7 @@ test('主角占独立身份，旧称呼与当前显示名归一，换名后保�
     assert.equal(g.getNpcRelations(A)[0].target, id);
     assert.equal(g.bindPersona({ ...user, name1: '舟舟' }).id, id);
     assert.equal(g.resolveRelationTarget('林舟'), id);
-    assert.equal(g.personaLabel(id), '舟舟（user）');
+    assert.equal(g.personaLabel(id), '舟舟');
     assert.equal(state(g, '舟舟', A).stance, '信赖');
     assert.equal(state(g, A, id).stance, '戒备');
     const h = restored(g);

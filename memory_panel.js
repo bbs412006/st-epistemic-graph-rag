@@ -117,7 +117,7 @@ function parseTagList(raw) {
 
 function personLabel(id, persona) {
     if (id && id === persona?.id) return persona.name;
-    return /^@user:/i.test(id || '') ? '主角（user）' : id;
+    return /^@user:/i.test(id || '') ? '主角' : id;
 }
 
 function sourceTypeLabel(sourceType, sourceId, persona) {
@@ -394,7 +394,13 @@ function openRelationEditor(from, target = '', data = actions?.inspectRelations?
         return;
     }
     const select = dlg.querySelector('[data-rel-field="target"]');
-    select.innerHTML = choices.map(n => `<option value="${escapeHtml(n.id)}">${escapeHtml(n.name || n.id)}</option>`).join('');
+    const option = n => `<option value="${escapeHtml(n.id)}">${escapeHtml(n.name || n.id)}</option>`;
+    const persona = choices.find(n => n.kind === 'persona');
+    const others = choices.filter(n => n !== persona);
+    // Keep identical names selectable by their own ID, without annotating the names.
+    select.innerHTML = persona && others.some(n => n.name === persona.name)
+        ? `<optgroup label="主角">${option(persona)}</optgroup><optgroup label="其他角色">${others.map(option).join('')}</optgroup>`
+        : choices.map(option).join('');
     select.value = choices[0].id;
     select.disabled = Boolean(target);
     relationEdit = {dlg, from, data};
@@ -453,7 +459,7 @@ function roleRelationsHtml(inspector, from, relations, locked) {
     const isPersona = inspector.persona?.id === from;
     const noTargets = isPersona && !inspector.npcs?.length;
     const rows = (relations || []).map(r => `<div class="egm-rel-row">
-        <span><strong>${label(from)} → ${label(r.target)}</strong>${r.stance ? ` · <span class="egm-badge">${escapeHtml(r.stance)}</span>` : ''}
+        <span><strong>${label(from)} → ${r.targetLabel ? escapeHtml(r.targetLabel) : label(r.target)}</strong>${r.stance ? ` · <span class="egm-badge">${escapeHtml(r.stance)}</span>` : ''}
             ${r.trust ? ` · 信任 ${escapeHtml(r.trust)}` : ''}${r.note ? `<span class="egm-rel-note">${escapeHtml(r.note)}</span>` : ''}
             ${Number.isInteger(r.updatedAtMsg) ? `<small>第 ${r.updatedAtMsg} 楼</small>` : ''}</span>
         <button type="button" class="menu_button egm-btn-sm" data-action="editRelation" data-from="${escapeHtml(from)}" data-target="${escapeHtml(r.target)}" ${locked ? 'disabled' : ''}>编辑</button>
@@ -464,7 +470,7 @@ function roleRelationsHtml(inspector, from, relations, locked) {
         <button type="button" class="egm-pill-btn" data-action="openRoleChart" data-focus-id="${escapeHtml(from)}">关系图</button>
         <button type="button" class="menu_button egm-btn-sm" data-action="addRelation" data-from="${escapeHtml(from)}" ${locked || noTargets ? 'disabled' : ''}>＋ 添加</button>
       </div>
-    </div>${rows || `<div class="egm-hint-text">${noTargets ? '添加角色后可记录主角对他们的看法。' : '尚未记录本人对他人的看法。'}</div>`}`;
+    </div>${rows || `<div class="egm-hint-text">${noTargets ? `添加角色后可记录${label(from)}对他们的看法。` : '尚未记录本人对他人的看法。'}</div>`}`;
 }
 
 
@@ -1793,7 +1799,7 @@ function updatePersonaPill(panel, persona) {
     pill.setAttribute('aria-pressed', String(active));
     const count = Number(persona?.memoryCount) || 0;
     pill.title = persona ? `${persona.name} · 特殊认知 ${count} 条` : '';
-    pill.innerHTML = persona ? `<span class="egm-persona-label"><span>${escapeHtml(persona.name.replace(/（user）$/, ''))}</span>（user）</span><span class="egm-pill-count">${count}</span>` : '';
+    pill.innerHTML = persona ? `<span class="egm-persona-label">${escapeHtml(persona.name)}</span><span class="egm-pill-count">${count}</span>` : '';
 }
 
 function renderPersona(panel, state) {
@@ -1853,7 +1859,7 @@ function renderPersona(panel, state) {
     const start = personaPage * MEMORY_PAGE_SIZE;
     const empty = !items.length && !memories.length;
     list.innerHTML = `<div class="egm-profile-head"><strong class="egm-section-title">特殊认知</strong>
-        <button class="egm-pill-btn" data-action="matrixFocusRole" data-npc-id="${esc(data.id)}" type="button" title="查看主角的全部知情记录">知情矩阵</button></div>
+        <button class="egm-pill-btn" data-action="matrixFocusRole" data-npc-id="${esc(data.id)}" type="button" title="查看${esc(data.name)}的全部知情记录">知情矩阵</button></div>
         ${promises}
         ${floors.slice(start, start + MEMORY_PAGE_SIZE).map(perFloor).join('')}
         ${empty ? '<div class="egm-hint-text">暂无秘密、传闻、重要线索或待兑现约定。日常见闻可在知情矩阵查看。</div>' : ''}
@@ -4449,7 +4455,7 @@ function matrixEvidenceHtml(f, npcId, c, { history = [], chain = [] } = {}, pers
       ${matrixFilters.asOf === null && available ? `<div class="egm-mx-log">
         ${log ? `<span>最近一轮 · ${esc(log)}${Number.isInteger(c.lastUsedFloor) ? ' · 上次使用于' + floor(c.lastUsedFloor) : ''}</span>
         ${c.logId && typeof showRecallLog === 'function' ? `<button type="button" class="egm-pill-btn" data-action="matrixJumpLog" data-log-id="${esc(c.logId)}">查看日志</button>` : ''}` : ''}
-        <button class="egm-pill-btn" type="button" data-action="matrixOpenRole" data-npc-id="${esc(npcId)}" data-fact-id="${esc(f.factId)}">${persona ? '主角档案' : '角色记忆'}</button>
+        <button class="egm-pill-btn" type="button" data-action="matrixOpenRole" data-npc-id="${esc(npcId)}" data-fact-id="${esc(f.factId)}">${persona ? esc(persona) + '的档案' : '角色记忆'}</button>
       </div>` : ''}
     </div>`;
 }
@@ -4624,7 +4630,7 @@ function renderMatrixTab() {
         const prefix = card ? esc(n.name || n.id) + ' · ' : '';
         const log = live && matrixLogLabel(c?.logStatus);
         const when = Number.isInteger(c?.learnedAtMsg) ? `第 ${c.learnedAtMsg} 楼获知` : '';
-        const title = [n.name || n.id, label, when, log, isPersona(n) ? '主角记录只读' : unknown && live && !f.sourceDeleted && '点击授知情'].filter(Boolean).join(' · ');
+        const title = [n.name || n.id, label, when, log, isPersona(n) ? '只读' : unknown && live && !f.sourceDeleted && '点击授知情'].filter(Boolean).join(' · ');
         const cls = card ? 'egm-mx-chip' : 'egm-mx-cell';
         const mark = prefix + esc(matrixSourceMark(c, card));
         if (unknown && (!live || f.sourceDeleted || isPersona(n))) return `<span class="${cls} is-none" title="${esc(title)}">${mark}</span>`;

@@ -8,7 +8,9 @@ const idPattern = /^@user:[0-9a-f]{8}$/;
 const token = /^(?:玩家|主角|user|\{\s*user\s*\}|\{\{\s*user\s*\}\})$/i;
 const suffix = /\s*[（(]\s*user\s*[）)]$/i;
 const text = value => typeof value === 'string' ? value.trim() : '';
-const nameOf = value => text(value).replace(suffix, '').trim().slice(0, 120);
+// Only strip the legacy role marker from name fields; never rewrite stored prose.
+export const plainPersonaName = value => text(value).replace(suffix, '').trim();
+const nameOf = value => plainPersonaName(value).slice(0, 120);
 const lower = value => text(value).toLowerCase();
 const named = (p, key) => [p.name, ...p.aliases].some(name => lower(name) === key);
 const validFloor = n => Number.isSafeInteger(n) && n >= 0;

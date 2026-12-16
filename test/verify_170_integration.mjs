@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {bootHarness} from './host_fixture.mjs';
+import {createMemoryLogStore} from '../memory_logs.js';
 import {explicitUserAttitude} from '../persona_link.js';
 import {buildFloorCoverageIndex, floorStamp} from '../backfill.js';
 import {buildSilentTurnExtractionMessages,parseSilentTurnDeltaResponse} from '../lore_profile_sync.js';
@@ -43,13 +44,15 @@ test('一个事实贯通档案、主角列和证据链，方向独立，主角�
     assert.equal(g.facts.size,1);
     assert.equal(g.commitments.size,1);
     const card=a.inspectPersona();
-    assert.equal(card.name,'林舟（user）');
+    assert.equal(card.name,'林舟');
     assert.equal(card.description,'主角私有说明');
     assert.equal(card.memories.length,1);
     assert.equal(card.commitments.length,1);
     assert.equal(card.relations[0].stance,'信任');
     assert.notEqual(card.relations[0].trust,'凭空编造');
     assert.equal(a.inspectRelations().relations.length,2);
+    assert.equal(a.inspectRelations().people.find(person=>person.id===id).name, user);
+    assert.equal(a.inspectRelations({asOf:1}).people.find(person=>person.id===id).name, user);
     assert.equal(a.inspectNpc(npc).relations[0].target,id);
     const first=a.inspectMatrix();
     assert.equal(first.allNpcs[0].kind,'persona');
@@ -98,6 +101,7 @@ test('图和档案按楼回看、拒绝已过期的编辑、删除方向和分�
     assert.equal(a.inspectRelations({asOf:1}).relations.find(r=>r.from===npc).stance,'警惕');
     assert.equal(g.getPromptRelationsAtFloor(npc,2)['主角'].stance,'疑惑');
     assert.equal(a.inspectNpc(npc).relations[0].stance,'疑惑');
+    assert.equal(a.getLogs().entries.find(e=>e.opType==='relation').title, '主观关系 · 沈星 → 林舟');
     assert.equal(await a.deleteNpcRelation(npc,id,a.inspectRelations().stamp),true);
     assert.equal(a.inspectRelations().relations.length,1);
     assert.equal(a.inspectRelations().relations[0].from,id);
@@ -215,4 +219,21 @@ test('主角栏只统计特殊认知与已知待兑现约定，日常经历不�
     g.rollbackFloor(1);
     assert.equal(count(),0);
     assert.equal(highlights().memories.length,0);
+});
+
+test('旧版生成的关系和约定标题只显示名字，不改写正文、用户备注或原始日志',()=>{
+    const rows = [
+        {id:'r',kind:'op',opType:'relation',title:'主观关系 · 林舟（user） → 沈星',summary:'原话：林舟（user）'},
+        {id:'s',kind:'op',opType:'relation',title:'主观关系 · 沈星 → 林舟(user)'},
+        {id:'c',kind:'op',opType:'commitment',title:'新增约定/伏笔 · 林舟（user）、沈星'},
+        {id:'o',kind:'op',opType:'other',title:'原文（user）'},
+        {id:'log',kind:'recall',title:'原始召回（user）',replyExcerpt:'林舟（user）'}
+    ];
+    const storage={getItem:()=>JSON.stringify(rows), setItem:()=>assert.fail('display must not write to storage')};
+    const logs=createMemoryLogStore({storage});
+    const shown=logs.getLogs('old');
+    assert.deepEqual(shown.map(e=>e.title),['主观关系 · 林舟 → 沈星','主观关系 · 沈星 → 林舟','新增约定/伏笔 · 林舟、沈星','原文（user）','原始召回（user）']);
+    assert.equal(shown[0].summary,rows[0].summary);
+    assert.equal(shown[4].replyExcerpt,rows[4].replyExcerpt);
+    assert.equal(logs.getEntry('old','c').title,shown[2].title);
 });
