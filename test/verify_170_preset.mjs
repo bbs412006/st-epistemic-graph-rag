@@ -34,8 +34,9 @@ assert.match(next, /Slot 8: <ta_graph_delta>.*<ta_resolve>前仅一次/);
 assert.match(next, /玩家未说出口的心声不入图或授权/);
 const schema = JSON.parse(next.split('\n').find(line => line.startsWith('{"present"')));
 assert.match(schema.userPresent[0], /直接听到上条用户发言的NPC/);
-assert.deepEqual(Object.keys(schema.grants[0]).sort(), ['basisFactIds','distortedContent','factId','noticedCue','npcId','sourceNpc','sourceType']);
-assert.match(next, /转述填sourceNpc.*误信.*推断必填distortedContent/);
+assert.deepEqual(Object.keys(schema.grants[0]).sort(), ['basisFactIds','distortedContent','factId','noticedCue','npcId','quote','sourceNpc','sourceType']);
+assert.match(schema.grants[0].sourceNpc, /转述者/);
+assert.match(schema.grants[0].distortedContent, /转述.*误信.*推断.*本人版/);
 assert.match(next, /personaGrants:\[\{"factId".*"sourceType".*"quote":"本轮正文含主角名或明确你\/我的获知原句".*只引事实.*勿另总结.*旁白或userPresent不授权/);
 assert.match(next, /relations:.*"stance":"原文态度".*单向印象.*from为user.*上条用户本人.*具名者.*"evidence":"原话".*AI代写、选项或心理推断/);
 assert.equal(next.match(/personaGrants/g).length, 1);
@@ -56,7 +57,7 @@ for (const activeTier of ['4H','4N','4C']) {
     assert.equal(patchNarrativePrompts(p), false, 'ambiguous rows must remain intact');
 }
 
-// Optionally compare a complete P27 file with the generated P28 release. The
+// Optionally compare a complete P27 file with the generated P29 release. The
 // two independent upgrade paths must change just one prompt in that file.
 if (process.argv[2]) {
     const input = fs.readFileSync(process.argv[2], 'utf8');
@@ -65,7 +66,7 @@ if (process.argv[2]) {
     assert.equal(row.content, previous);
     row.content = next;
     const cli = patchTransAmPreset(JSON.parse(input));
-    assert.deepEqual(cli.report.applied, ['P28:persona-relations']);
+    assert.deepEqual(cli.report.applied, ['P29:knowledge-and-commitments']);
     assert.deepEqual(cli.preset, expected);
     const panel = await upgradeHistoryFile(input);
     assert.equal(panel.promptsChanged, true);
@@ -74,4 +75,4 @@ if (process.argv[2]) {
     assert.deepEqual(patchTransAmPreset(expected).report.applied, []);
     if (process.argv[3]) assert.deepEqual(JSON.parse(fs.readFileSync(process.argv[3], 'utf8')), expected);
 }
-console.log('PASS P28 persona evidence, relation authorship, P27 upgrade, custom rules and 4H budget');
+console.log('PASS P29 persona evidence, relation authorship, P27 upgrade, custom rules and 4H budget');

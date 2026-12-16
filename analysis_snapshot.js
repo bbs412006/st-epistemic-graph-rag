@@ -2,6 +2,7 @@
 import { floorStamp, isTransAmFloorHidden, rowData } from './backfill.js';
 import { GHOST_HIDE_META_KEY } from './ghost_hide.js';
 import { visibleKnowledge } from './memory_equivalence.js';
+import { projectThreads } from './narrative_threads.js';
 
 const sources = new Map([
     ['ACTOR', '亲历'], ['WITNESS', '目击'], ['HEARSAY', '转述'],
@@ -64,6 +65,7 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
     // without exposing its location, participants or text to the caller.
     const writing = request.writing === true && perspective === 'public';
     const evidence = [];
+    const threadRows = new Map();
     const lines = [];
     const add = (i, kind, content) => {
         if (!Number.isInteger(i) || i < fromIndex || i > toIndex) return;
@@ -91,15 +93,17 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
             for (const pair of ev?.backfill?.refs || []) block(pair?.[0]);
             continue;
         }
-        if (writing && i >= fromIndex && !fact.supersededBy && clean(fact.content)) {
-            const kind = fact.narrative?.status === 'open' ? 'thread' : 'fact';
+        if (writing && i < fromIndex && fact.narrative) threadRows.set(fact, null);
+        if (writing && i >= fromIndex && (!fact.supersededBy || fact.narrative) && clean(fact.content)) {
             const text = clean(fact.content);
             // Only expose literal terms in this already-authorized sentence.
             // A person's name alone cannot support advice about a different prop.
             const terms = [...new Set((fact.entities || []).filter(term =>
                 typeof term === 'string' && term.length >= 2 && text.includes(term) &&
                 !graph.npcs.has(graph.resolveNpcId(term))))];
-            evidence.push({ floor: i, kind, text, ...(terms.length ? { terms } : {}) });
+            const row = { floor: i, kind: 'fact', text, ...(terms.length ? { terms } : {}) };
+            if (fact.narrative) threadRows.set(fact, row);
+            else evidence.push(row);
         }
         if (npc) {
             const edge = visibleKnowledge(graph, npc, fact.id, toIndex);
@@ -118,7 +122,8 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
                     [owner + ' → ' + target, r.stance, r.trust, r.note].filter(Boolean).join(' · '));
             }
         }
-        for (const c of graph.commitments.values()) {
+        const known = graph.listCommitments({npcId:npc || '', atFloor:toIndex});
+        for (const c of known) {
             if (!verified.has(c.createdAtMsg) || (npc && !c.knowers?.includes(npc))) continue;
             if (npc && c.factId) {
                 const basis = graph.resolveFactRef(c.factId);
@@ -126,21 +131,50 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
                 if (!edge || edge.distortedContent || !verified.has(edge.learnedAtMsg) ||
                     !trustedEvents.get(basis.eventId)?.has(basis.messageId)) continue;
             }
-            if (c.status !== 'open' && (!Number.isInteger(c.resolvedAtMsg) || c.resolvedAtMsg <= toIndex)) continue;
-            add(c.createdAtMsg, '待履行约定', c.content);
+            if (!['open','progress','partial'].includes(c.status) || !verified.has(c.updatedAtMsg)) continue;
+            add(c.updatedAtMsg, '待履行约定', c.content);
         }
     }
     let writer;
     if (writing) {
+        // Resolve only from verified common evidence. A future or private answer
+        // cannot silently close a public clue or leak its internal thread key.
+        const {heads, keys} = projectThreads(graph, [...threadRows.keys()]
+            .filter(fact => !unverified.has(fact.messageId)).map(fact => ({fact})));
+        for (const [fact, row] of threadRows) {
+            if (!row) continue;
+            const next = graph.facts.get(fact.supersededBy);
+            if (next && next.messageId <= toIndex && !unverified.has(next.messageId) &&
+                trustedEvents.get(next.eventId)?.has(next.messageId) && knownByAll(next)) continue;
+            const head = heads.get(keys.get(fact.id));
+            if (head?.factId === fact.id && head.status !== 'resolved') row.kind = 'thread';
+            evidence.push(row);
+        }
         const resolved = new Set();
-        for (const c of graph.commitments.values()) {
-            const i = c.createdAtMsg;
+        // A later public progress report can still refer to different privately
+        // rescheduled terms. Require identical terms in every personal view.
+        const accounts = new Map();
+        function samePromise(c, npcId) {
+            if (!accounts.has(npcId)) {
+                const own = graph.listCommitments({npcId,atFloor:toIndex});
+                accounts.set(npcId,new Map(own.map(v=>[v.id,v])));
+            }
+            const v = accounts.get(npcId).get(c.id);
+            return v && v.status===c.status && v.content===c.content && v.triggerTime===c.triggerTime &&
+                v.triggerLocation===c.triggerLocation && v.condition===c.condition && v.updatedAtMsg===c.updatedAtMsg;
+        }
+        for (const c of graph.listCommitments({atFloor:toIndex})) {
+            const i = c.updatedAtMsg;
+            // An earlier shared promise may have been privately changed.
+            const version = graph.commitments.get(c.id)?.history?.findLast(v=>v.floor<=toIndex);
+            if (version && ![...graph.npcs.keys()].every(id=>version.knowers.includes(id))) continue;
             if (i < fromIndex || i > toIndex || !verified.has(i) || !graph.npcs.size ||
                 ![...graph.npcs.keys()].every(id => c.knowers?.includes(id))) continue;
+            if (![...graph.npcs.keys()].every(id=>samePromise(c,id))) continue;
             const basis = c.factId && graph.resolveFactRef(c.factId);
             if (c.factId && (!basis || !knownByAll(basis) || basis.supersededBy ||
                 !trustedEvents.get(basis.eventId)?.has(basis.messageId))) continue;
-            if (c.status !== 'open') {
+            if (!['open','progress','partial'].includes(c.status)) {
                 resolved.add(clean(c.content));
                 if (basis) resolved.add(clean(basis.content));
             } else if (clean(c.content)) {

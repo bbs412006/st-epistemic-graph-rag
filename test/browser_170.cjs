@@ -161,7 +161,7 @@ async function scenario(browser, width) {
         assert.doesNotMatch(labels, /[（(]\s*user\s*[）)]|@user:/i, name + ' has a leaked role identifier');
         const leaking = await page.evaluate(() => {
             const roots = [document.documentElement, document.getElementById('eg-memory-panel'),
-                ...document.querySelectorAll('.egm-body,[data-tabpanel],[data-state="relationGraph"],[data-state="relationEditor"]')];
+                ...document.querySelectorAll('.egm-body,[data-tabpanel],[data-state="relationGraph"],[data-state="relationEditor"],[data-state="commitmentEditor"]')];
             return roots.filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 2)
                 .map(el => [el.id || el.dataset.tabpanel || el.dataset.state || el.tagName, el.scrollWidth - el.clientWidth]);
         });
@@ -400,10 +400,36 @@ async function scenario(browser, width) {
         await save('好友');
         assert.deepEqual(await page.evaluate(() => window.story.g.getNpcRelations('同行者').map(r => [r.target,r.stance])),
             [['萧南','同事'],[self,'好友']]);
+        // Reuse the fixture to check the 1.8 editor in both layouts. The other
+        // party in an agreement does not automatically learn a private change.
+        await page.evaluate(() => {
+            const {g,ui} = window.story;
+            g.addCommitment({id:'tea',content:'归还借来的钥匙。',knowers:[g.activePersonaId,'同行者'],
+                withNpcs:[g.activePersonaId],createdAtMsg:0,triggerTime:'明天早上',triggerLocation:'南渡口'});
+            ui.refreshMemoryPanel();
+        });
+        const ledger = wb('npcCommitmentsList') + ' ';
+        const reminder = kind=>ledger + act(kind) + '[data-cmt-id="tea"]';
+        await click(reminder('editCommitment'));
+        const editField = name=>at('[data-cmt-field="' + name + '"]');
+        await editField('triggerTime').fill('后天傍晚');
+        await editField('triggerItems').fill('铜钥匙、信封');
+        await editField('status').selectOption('partial');
+        await check('commitment-editor');
+        await click(act('saveCommitment'));
+        await at(state('commitmentEditor')).waitFor({state:'hidden'});
+        assert.match(await at(ledger.trim()).innerText(),/部分履行/);
+        assert.match(await at(ledger.trim()).innerText(),/后天傍晚/);
+        await check('commitments');
+        await click(reminder('resolveCommitment'));
+        assert.equal(await at(ledger+'details').evaluate(d=>d.open),false);
+        await tap(persona);
+        assert.match(await special.innerText(),/明天早上/);
+        assert.doesNotMatch(await special.innerText(),/后天傍晚/);
         await click('.egm-close');
         await at('#eg-memory-panel').waitFor({ state: 'detached' });
         assert.deepEqual(errors, []);
-        console.log('PASS', width, 'persona, directional edits, history, knowledge, isolation');
+        console.log('PASS', width, 'persona, directional edits, history, knowledge, commitments, isolation');
     } catch (error) {
         console.error('FAIL at', width, errors);
         await snapshot('failed');

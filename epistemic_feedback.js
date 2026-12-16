@@ -1,3 +1,6 @@
+import { pendingCommitment } from './commitment_history.js';
+import { commitmentTimeStage } from './commitment_time.js';
+
 /**
  * v1.0 Phase 2 纯函数辅助模块：
  * 1. 角色知情的承诺/伏笔主动唤醒匹配（时间/地点/立约人/物品触发，严格遵守知情白名单）
@@ -38,10 +41,64 @@ export function extractFeedbackTriggerTerms(queryText = '', existingText = '', s
     return out;
 }
 
-/**
- * 筛选当前角色知情且在当前语境下被主动触发的未兑现约定/伏笔。
- * 严格守门：仅返回 knowers 包含 resolvedNpc 且 createdAtMsg <= currentMsgId 的 open 条目。
- */
+const timeSignals = {
+    near: [3, '约定时间临近'],
+    due: [5, '已到约定时间'],
+    late: [2, '约定时间已过，履行情况待核实']
+};
+const clean = value => typeof value === 'string' ? value.trim().toLowerCase() : '';
+const notAnEvent = /[?？]|尚未|未曾|没有|还没|并未|未能|没能|不曾|不在|不是|不会|不要|别去|不去|别到|未到|没到|无法|不能|如果|假如|倘若|万一|要是|听说|据说|假装|准备|希望|打算|计划|想象|梦见|可能|或许|想去|等到|将要|明天|后天|相约|提议|见面吧|会合吧/;
+const clauses = text => text.split(/[，,。！!；;\n]/).filter(s => s && !notAnEvent.test(s));
+const conditionText = value => clean(value).replace(/^(?:等到|待到|等|待)/, '').replace(/(?:以后|之后|的时候|后|时)$/, '')
+    .replace(/(?:已经|终于|顺利|已|了|的)/g, '')
+    .replace(/伤(?:势|口)?(?:完全)?(?:痊愈|康复|复原|愈合|愈|好(?!转))/g, '伤好');
+
+// Normalize once per character, even if many commitments share a prerequisite.
+// An offer, question or promise cannot be evidence of its own prerequisite.
+function conditionEvidence(facts) {
+    if (!Array.isArray(facts)) return '';
+    const parts = [];
+    for (const f of facts) {
+        for (const part of clauses(clean(f))) {
+            if (!/没|未|不|如若|答应|约定|约好|承诺|说好|(?:等|待).{0,24}后|再说|的话|之前|一旦|才能|好转/.test(part)) {
+                parts.push(conditionText(part));
+            }
+        }
+    }
+    return parts.join('\n');
+}
+
+function partyMatch(cmt, resolvedNpc, present, scene, query, activePersonaId, personaNames) {
+    let mentioned = false;
+    for (const raw of Array.isArray(cmt.withNpcs) ? cmt.withNpcs : []) {
+        const person = typeof raw === 'string' ? raw.trim() : '';
+        if (!person || person === resolvedNpc) continue;
+        const isPersona = person === activePersonaId;
+        if (!isPersona && person.startsWith('@user:')) continue;
+        // Do not expose a hidden Persona name in a reason, even if it occurred
+        // verbatim in the user's message.
+        const labels = isPersona ? [...(Array.isArray(personaNames) ? personaNames : []), '主角', '玩家'] : [person];
+        for (const label of labels) {
+            const name = clean(label);
+            if (!name) continue;
+            const pos = query.indexOf(name);
+            if (pos >= 0) {
+                mentioned = true;
+                if (/^(?:仍然|已经|还|早已)?(?:离开|不在|缺席|走了|在外地|没来|没到|未到)/.test(query.slice(pos + name.length))) continue;
+            }
+            if (present.has(person) || present.has(label) || scene.some(part => {
+                const at = part.indexOf(name);
+                if (at < 0 || /缺席|已离开|没来|没到|未到|未出现|还在外地/.test(part)) return false;
+                return /^(?:刚刚?|已经|又|终于)?(?:来访|到场|现身|出现|走进|进来|来了|回来了|到了)/.test(part.slice(at + name.length)) ||
+                    /(?:见到|碰到|遇到|遇见|碰见|见到了|遇见了)$/.test(part.slice(0, at));
+            })) return { name: isPersona ? '主角' : person, mentioned };
+        }
+    }
+    return { name: '', mentioned };
+}
+
+// Inputs are taken from the selected branch and the NPC's own version of each
+// commitment. This function is also called for previews and never writes state.
 export function matchProactiveCommitments(commitmentsMap, {
     resolvedNpc = '',
     currentMsgId = Infinity,
@@ -51,84 +108,74 @@ export function matchProactiveCommitments(commitmentsMap, {
     currentStoryTime = '',
     activePersonaId = null,
     personaNames = [],
-    maxResults = 3
+    availableFacts = [],
+    maxResults = 2
 } = {}) {
-    if (!resolvedNpc || !commitmentsMap || typeof commitmentsMap.values !== 'function') return [];
-    const maxMsg = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
-    const qLower = String(queryText || '').toLowerCase();
-    const locLower = String(currentLocation || '').toLowerCase();
-    const timeLower = String(currentStoryTime || '').toLowerCase();
-    const presentSet = new Set((Array.isArray(presentNpcs) ? presentNpcs : []).map(n => String(n || '').trim()).filter(n => n && n !== resolvedNpc));
-
+    if (!resolvedNpc || typeof commitmentsMap?.values !== 'function') return [];
+    const floor = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
+    // The previous reply can contain plans and discarded conversation topics.
+    const query = clean(queryText).split('\n').at(-1).trim();
+    const scene = clauses(query);
+    const asking = /[?？]|还记得|别忘|提醒|呢$|怎么|是否|什么时候|怎样|了吗|如何/.test(query);
+    const aboutPromise = asking && /约定|承诺|兑现|赴约|履约|说好|答应|失约|约好|之约/.test(query);
+    const subjectTerms = aboutPromise ? extractFeedbackTriggerTerms(query, '', new Set(), 10)
+        .filter(t => !/^(?:约定|承诺|兑现|赴约|履约|说好|答应|失约|约好|忘记|上次|上回|之前|怎样|好的|还算|准备|我的|提到)$/.test(t)) : [];
+    const location = clean(currentLocation);
+    const present = new Set(Array.isArray(presentNpcs) ? presentNpcs : []);
     const scored = [];
+    let genericFollowup, evidence;
+    let pendingCount = 0;
     for (const cmt of commitmentsMap.values()) {
-        if (!cmt || cmt.status !== 'open') continue;
-        if (Number.isFinite(cmt.createdAtMsg) && cmt.createdAtMsg > maxMsg) continue;
-        const knowers = Array.isArray(cmt.knowers) ? cmt.knowers : [];
-        if (!knowers.includes(resolvedNpc)) continue;
-
-        const reasons = [];
+        if (!pendingCommitment(cmt?.status) || cmt.createdAtMsg > floor ||
+            !Array.isArray(cmt.knowers) || !cmt.knowers.includes(resolvedNpc)) continue;
+        pendingCount++;
+        const reasons = [], signals = [];
         let score = 0;
-
-        // 1) 地点触发
-        const trigLoc = String(cmt.triggerLocation || '').trim();
-        if (trigLoc && trigLoc.length >= 2) {
-            const tl = trigLoc.toLowerCase();
-            if ((locLower && (locLower.includes(tl) || tl.includes(locLower))) || qLower.includes(tl)) {
-                score += 3.0;
-                reasons.push(`抵达/提及地点「${trigLoc}」`);
-            }
+        const cue = (signal, weight, reason) => {
+            score += weight;
+            reasons.push(reason);
+            signals.push(signal);
+        };
+        const place = clean(cmt.triggerLocation);
+        const time = clean(cmt.triggerTime);
+        const items = Array.isArray(cmt.triggerItems) ? cmt.triggerItems.map(clean).filter(s => s.length >= 2) : [];
+        const party = partyMatch(cmt, resolvedNpc, present, scene, query, activePersonaId, personaNames);
+        const mentioned = items.some(s => query.includes(s)) ||
+            ((aboutPromise || /还记得/.test(query)) && (party.mentioned || (place && query.includes(place)) ||
+            (time && query.includes(time)) || subjectTerms.some(t => clean(cmt.content).includes(t))));
+        const condition = conditionText(cmt.condition);
+        const meeting = /(?:下次|再次|再度|重新)(?:见面|相遇|碰面|见到|遇见)/.test(condition);
+        if (condition && !meeting) evidence ??= conditionEvidence(availableFacts);
+        const ready = !condition || (meeting ? Boolean(party.name) : condition.length >= 2 && evidence.includes(condition));
+        if (asking && mentioned) cue('ask', 6, ready ? '本轮追问约定' : '本轮追问约定，前提待核实');
+        if (ready && (cmt.updatedAtMsg ?? cmt.createdAtMsg) !== floor) {
+            const stage = commitmentTimeStage(time, cmt.createdStoryTime, currentStoryTime);
+            if (stage) cue(stage, ...timeSignals[stage]);
+            if (condition && !meeting) cue('condition', 3, '本人所知线索符合约定条件');
+            const arrived = place.length >= 2 && (location.includes(place) || scene.some(part => {
+                const at = part.indexOf(place);
+                if (at < 0) return false;
+                const actor = part.slice(0, at).match(/^(.*?)(?:终于|刚刚?|已经)?(?:来到|抵达|走进|回到|进入|已到|到|在)了?$/)?.[1];
+                return actor === clean(resolvedNpc) || /^(?:我|你|我们|你们|众人|大家|一行人)?$/.test(actor);
+            }));
+            if (arrived) cue('loc', 3, '到达约定地点「' + cmt.triggerLocation + '」');
+            if (party.name) cue('who', 2.2, '遇到立约对象「' + party.name + '」');
+            const item = items.find(s => scene.some(part => part.includes(s)));
+            if (item) cue('item', 2.4, '提及关联物「' + item + '」');
         }
-
-        // 2) 时间锚点触发
-        const trigTime = String(cmt.triggerTime || '').trim();
-        if (trigTime && trigTime.length >= 2) {
-            const tt = trigTime.toLowerCase();
-            if ((timeLower && (timeLower.includes(tt) || tt.includes(timeLower))) || qLower.includes(tt)) {
-                score += 2.8;
-                reasons.push(`时间匹配「${trigTime}」`);
-            }
-        }
-
-        // 3) 面对立约对象触发（仅当立约对象此刻也在场或在查询中被明确点名）
-        const withList = Array.isArray(cmt.withNpcs) ? cmt.withNpcs : [];
-        for (const target of withList) {
-            const t = String(target || '').trim();
-            if (!t || t === resolvedNpc) continue;
-            const persona = t === activePersonaId;
-            if (!persona && t.startsWith('@user:')) continue;
-            const labels = persona ? [...personaNames, '主角', '玩家'] : [t];
-            if (presentSet.has(t) || labels.some(s => presentSet.has(s) || (s.length >= 2 && qLower.includes(s.toLowerCase())))) {
-                score += 2.2;
-                reasons.push(`面对/提及立约对象「${persona ? '主角' : t}」`);
-                break;
-            }
-        }
-
-        // 4) 关联物品/关键词触发
-        const items = Array.isArray(cmt.triggerItems) ? cmt.triggerItems : [];
-        for (const item of items) {
-            const it = String(item || '').trim();
-            if (it.length >= 2 && qLower.includes(it.toLowerCase())) {
-                score += 2.4;
-                reasons.push(`提及关联物「${it}」`);
-                break;
-            }
-        }
-
-        // 5) 近期新建未兑现约定保底轻提醒（近 12 楼内）
-        if (score === 0 && Number.isFinite(maxMsg) && Number.isFinite(cmt.createdAtMsg) && (maxMsg - cmt.createdAtMsg) <= 12) {
-            score += 0.8;
-            reasons.push('近期未兑现约定');
-        }
-
-        if (score > 0) {
-            scored.push({ commitment: cmt, score, reasons });
+        if (score > 0) scored.push({ commitment: cmt, score, reasons, signal: signals.join('+') });
+        else if (aboutPromise && !subjectTerms.length && (!genericFollowup || genericFollowup.createdAtMsg < cmt.createdAtMsg)) {
+            genericFollowup = cmt;
         }
     }
-
-    scored.sort((a, b) => (b.score - a.score) || ((b.commitment.createdAtMsg || 0) - (a.commitment.createdAtMsg || 0)));
-    return scored.slice(0, maxResults);
+    // "我们说好的呢？" may refer to an otherwise untriggered recent promise.
+    // Never wake a whole list merely because the promises were recently made.
+    if (genericFollowup && !scored.length && (pendingCount === 1 || floor - genericFollowup.createdAtMsg <= 12)) {
+        scored.push({ commitment: genericFollowup, score: 1, reasons: ['本轮追问约定'], signal: 'ask' });
+    }
+    scored.sort((a, b) => Number(b.signal.startsWith('ask')) - Number(a.signal.startsWith('ask')) ||
+        b.score - a.score || (b.commitment.createdAtMsg - a.commitment.createdAtMsg));
+    return scored.slice(0, Math.max(0, maxResults));
 }
 
 /**

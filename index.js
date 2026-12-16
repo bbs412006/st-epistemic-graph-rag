@@ -1,5 +1,5 @@
 import * as hostScript from '../../../../script.js';
-import { currentRelations, explicitUserAttitude, personaDetails, relationView } from './persona_link.js';
+import { listNpcThreads, currentRelations, explicitUserAttitude, personaDetails, relationView } from './persona_link.js';
 import { getContext, extension_settings } from '../../../extensions.js';
 import {
     eventSource,
@@ -27,9 +27,13 @@ import {
     effectiveRealtimeFloors,
     completeBackfillUnit,
     mergeBackfillItem,
+    applyCommitmentChanges,
+    applyBackfillCommitments,
+    backfillTrackingHint,
     applyBackfillPersonaGrants,
     backfillPersonaHint,
     supportedPersonaGrant,
+    npcGrantVerifier,
     shareBackfillFact,
     resolveBackfillUnit,
     backfillAttemptId,
@@ -159,12 +163,17 @@ function recordRecallLog(chatId, payload) {
 
 function recordMarkupReport(chatId, floor, report, sourceLabel = '实时建图') {
     if (!memoryLogStore || !report) return;
-    if ((report.ingestedFacts || 0) > 0 || (report.refusedGrants || 0) > 0) {
+    if (report.ingestedFacts || report.refusedGrants || report.commitmentUpdatedCount) {
         const parts = [`写入 ${report.ingestedFacts || 0} 条事实`];
         if (Array.isArray(report.participants) && report.participants.length) {
             parts.push(`在场：${report.participants.slice(0, 5).join('、')}`);
         }
+        if (report.commitmentUpdatedCount) parts.push('更新约定 ' + report.commitmentUpdatedCount + ' 条');
         if (report.refusedGrants > 0) parts.push(`拒绝越权授权 ${report.refusedGrants} 条`);
+        if (report.refusedEvidence?.length) {
+            const example = report.refusedEvidence[0];
+            parts.push(String(example.npcId || '角色') + ' · ' + example.issue);
+        }
         if (Array.isArray(report.factSamples) && report.factSamples.length) {
             parts.push(`示例：${report.factSamples[0]}`);
         }
@@ -214,6 +223,8 @@ const defaultSettings = {
     autoHideCoveredFloors: true,
     showHaroFab: true,
     skipRefusedSources: false,
+    autoCommitments: true,
+    commitmentCooldown: 5,
     autoJudgeRecall: false,
     autoApplyJudgeFeedback: true,
     realtimeBuildMode: 'hybrid',
@@ -685,7 +696,8 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
             });
             const response = generateSummary(s.summaryApi, {
                 systemPrompt: silentSys,
-                prompt: msgs[1].content,
+                prompt: msgs[1].content + (s.autoCommitments !== false && graph.commitments?.size
+                    ? backfillTrackingHint(graph,[{text:assistantProse,refs:[[messageIndex]]}]) : ''),
                 responseLength: 1400,
                 signal: controller?.signal,
                 timeoutMs: 90000
@@ -1514,7 +1526,7 @@ function inferLatestSceneLocation(rawChat, maxFloor = Infinity) {
     let bestFloor = -1;
     let bestLoc = '';
     for (const ev of graph.events.values()) {
-        if (!ev || ev.npcRepair) continue;
+        if (!ev || ev.npcRepair || graph.isEventSourceDeleted(ev)) continue;
         const fl = Number(ev.messageId);
         if (!Number.isFinite(fl) || fl > maxFloor) continue;
         const loc = typeof ev.location === 'string' ? ev.location.trim() : '';
@@ -1765,25 +1777,43 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
     const stateParts = options.stateParts || [];
     // Bind each claim to the body of its own continuation segment. A quote in an
     // embedded JSON block, summary, private panel or neighbouring scene is not proof.
-    const personalEvidence = [];
-    if (protagonist) {
-        for (const [i,part] of (options.personaParts || [{payload,prose:sourceText}]).entries()) {
-            const claims = part.payload?.personaGrants;
-            if (!Array.isArray(claims) || !claims.length || !part.prose) continue;
-            const text = stripPrivatePanels(normalizeTransAmStoryMarkup(part.prose));
-            const body = extractQueryFloorText({ mes:text }, currentStoryFilter());
-            if (body.status === 'invalid_rule_fallback') continue;
-            const prose = body.text.replace(/<!--[\s\S]*?(?:-->|$)/g,'').replace(/<[^>]*>/g,'\n');
-            personalEvidence.push({i,prose,claims,ids:part.ids});
-        }
+    const personalEvidence = [], verifyGrant = [], commitments = [];
+    const collectCommitments = getSettings().autoCommitments !== false && payload.commitments?.length;
+    const rawGrants = Array.isArray(payload.grants) ? payload.grants : [];
+    for (const [i,part] of (options.personaParts || [{payload,prose:sourceText}]).entries()) {
+        const claims = part.payload?.personaGrants;
+        const hasClaims = protagonist && Array.isArray(claims) && claims.length && part.prose;
+        const changes = collectCommitments && part.payload?.commitments;
+        const hasChanges = Array.isArray(changes) && changes.length;
+        if (!hasClaims && !part.payload?.grants?.length && !hasChanges) continue;
+        const text = stripPrivatePanels(normalizeTransAmStoryMarkup(part.prose || ''));
+        const body = extractQueryFloorText({ mes:text }, currentStoryFilter());
+        const prose = body.status === 'invalid_rule_fallback' ? '' :
+            body.text.replace(/<!--[\s\S]*?(?:-->|$)/g,'').replace(/<[^>]*>/g,'\n');
+        if (hasChanges && body.status !== 'invalid_rule_fallback') commitments.push({i,changes,prose,ids:part.ids});
+        if (hasClaims && prose) personalEvidence.push({i,prose,claims,ids:part.ids});
+        if (part.payload?.grants?.length) verifyGrant[i] = npcGrantVerifier(prose, targetGraph);
+    }
+    const factByRef = new Map(usableFacts.map(f => [String(f.id ?? '').trim(), f]));
+    const conflicts = new Map();
+    for (const [i, g] of rawGrants.entries()) {
+        if (!g || typeof g !== 'object' || asPersona(g.npcId)) continue;
+        const ref = String(g.factId ?? '').trim();
+        const fact = factByRef.get(ref) || targetGraph.resolveFactRef(ref);
+        const issue = verifyGrant[segments ? g.segmentIndex : 0](g, fact);
+        if (issue) conflicts.set(i, {npcId:g.npcId, factId:ref, issue});
     }
     const personalStamps = personalEvidence.map(({i,prose,claims})=>[i, floorStamp({mes:prose}),claims]);
     if (protagonist && (personalStamps.length || payload.relations?.length || payload.commitments?.length)) {
         personalStamps.unshift(protagonistId,pairedPlayer(rawChat?.[messageId - 1]).userStamp);
     }
+    for (const {i,prose} of commitments) personalStamps.push(['promise',i,floorStamp({mes:prose})]);
     const deltaStamp = floorStamp({
         name: String(row?.swipe_id ?? 0),
-        mes: JSON.stringify([payload, options.operations || [], ...(sceneTime ? [sceneTime] : []), ...(segments || []), ...stateParts, ...personalStamps])
+        // An edit can negate a witness without changing the model's JSON.
+        // Keep the original signature when no grants contradict their source.
+        mes: JSON.stringify([payload, options.operations || [], ...(sceneTime ? [sceneTime] : []), ...(segments || []), ...stateParts, ...personalStamps,
+            ...(conflicts.size ? [[...conflicts.keys()]] : [])])
     });
     if (existing?.deltaStamp === deltaStamp) {
         if (options.partialDelta && !existing.silent) {
@@ -1866,9 +1896,8 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
         };
     });
 
-    const rawGrants = Array.isArray(payload.grants) ? payload.grants : [];
     const normalizedGrants = rawGrants
-        .filter(g => g && typeof g === 'object')
+        .filter((g, i) => g && typeof g === 'object' && !conflicts.has(i))
         .map(g => {
             const rawGrantFactId = typeof g.factId === 'string'
                 ? g.factId.trim()
@@ -2049,53 +2078,25 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
         }
     }
     let commitmentUpdatedCount = 0;
-    const rawCommitments = Array.isArray(payload.commitments) ? payload.commitments : [];
-    if (rawCommitments.length && typeof targetGraph.addCommitment === 'function') {
-        for (const cmt of rawCommitments) {
-            if (!cmt || typeof cmt !== 'object') continue;
-            const action = String(cmt.action || 'add').trim().toLowerCase();
-            if (action === 'fulfill' || action === 'fulfilled' || action === 'cancel' || action === 'cancelled') {
-                const targetStatus = action.startsWith('cancel') ? 'cancelled' : 'fulfilled';
-                let targetId = typeof cmt.id === 'string' ? cmt.id.trim() : '';
-                if (!targetId || !targetGraph.commitments.has(targetId)) {
-                    const needle = String(cmt.content || '').trim().toLowerCase();
-                    if (needle) {
-                        const found = [...targetGraph.commitments.values()].find(c =>
-                            c.status === 'open' && (c.content.toLowerCase().includes(needle) || needle.includes(c.content.toLowerCase()))
-                        );
-                        if (found) targetId = found.id;
-                    }
-                }
-                if (targetId && targetGraph.resolveCommitment(targetId, { status: targetStatus, floor: messageId })) {
-                    commitmentUpdatedCount++;
-                }
-            } else {
-                // 修复 #2 (P1)：抽取的承诺/约定必须显式列出至少一位合法知情角色，严禁在 knowers 省略/为空时回退给全在场名单
-                if (!Array.isArray(cmt.knowers) || !cmt.knowers.length) continue;
-                const cleanKnowers = cmt.knowers
-                    .map(k => (typeof k === 'string' ? k.trim() : ''))
-                    .filter(k => k && !isFilteredCardTitle(k))
-                    .map(k => asPersona(k) || targetGraph.resolveNpcId(k, { contextNpcs: deltaContext }))
-                    .filter(k => targetGraph.npcs.has(k) || (k && k === protagonistId));
-                if (!cleanKnowers.length) continue;
-                const added = targetGraph.addCommitment({
-                    id: cmt.id,
-                    content: cmt.content,
-                    knowers: cleanKnowers,
-                    withNpcs: Array.isArray(cmt.withNpcs) ? cmt.withNpcs.filter(x => !isFilteredCardTitle(x)) : [],
-                    triggerLocation: cmt.triggerLocation || '',
-                    triggerTime: cmt.triggerTime || '',
-                    triggerItems: Array.isArray(cmt.triggerItems) ? cmt.triggerItems : [],
-                    createdAtMsg: messageId
-                });
-                if (added) commitmentUpdatedCount++;
-            }
-        }
+    for (const {i,changes,prose,ids} of commitments) {
+        const contextNpcs = segments?.[i]?.participants || deltaContext;
+        const resolvePerson = name => {
+            if (!name || isFilteredCardTitle(name)) return '';
+            const key = asPersona(name) || targetGraph.resolveNpcId(name,{contextNpcs});
+            return key && (key===protagonistId || targetGraph.npcs.has(key)) ? key : '';
+        };
+        const factIds = ids ? new Map([...ids].map(([k,v])=>[k,idMap.get(v) || v])) : idMap;
+        commitmentUpdatedCount += applyCommitmentChanges(targetGraph,changes,{
+            floor:messageId,storyTime:segments?.[i]?.timestamp || eventStoryTime,
+            contextNpcs,resolvePerson,prose,factIds,source:'realtime'
+        });
     }
     if (options.report && typeof options.report === 'object') {
         options.report.hadDelta = complete;
         options.report.ingestedFacts = (options.report.ingestedFacts || 0) + normalizedFacts.length;
-        options.report.refusedGrants = (options.report.refusedGrants || 0) + refused.length;
+        options.report.refusedGrants = (options.report.refusedGrants || 0) + refused.length + conflicts.size;
+        // Only ability-based refusals can be retried after lorebook sync.
+        if (conflicts.size) options.report.refusedEvidence = [...conflicts.values()];
         options.report.refusedGrantObjects = refused;
         options.report.eventId = eventId;
         options.report.storyTime = eventStoryTime;
@@ -2106,6 +2107,7 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
         if (relationUpdatedCount > 0) options.report.relationUpdatedCount = (options.report.relationUpdatedCount || 0) + relationUpdatedCount;
         if (commitmentUpdatedCount > 0) options.report.commitmentUpdatedCount = (options.report.commitmentUpdatedCount || 0) + commitmentUpdatedCount;
     }
+    if (conflicts.size) log('正文证据冲突，跳过授权', [...conflicts.values()]);
     if (refused.length) log('能力或证据不足，跳过授权', refused.map(g => [g.npcId, g.factId]));
     log('建图成功', eventId, '事实=', normalizedFacts.length);
     return true;
@@ -2424,6 +2426,12 @@ function isKnownAbsent(npc, floor) {
     return present?.size > 0 && !present.has(npc);
 }
 
+function clipQueryRow(text, limit) {
+    if (text.length <= limit) return text;
+    const start = Math.floor(limit / 3);
+    return text.slice(0, start) + '…' + text.slice(start + 1 - limit);
+}
+
 function buildCleanQuery(chat, floors, npc, isSceneMode = false, storyFilter = null) {
     const lines = [];
     const filter = storyFilter || currentStoryFilter();
@@ -2436,14 +2444,9 @@ function buildCleanQuery(chat, floors, npc, isSceneMode = false, storyFilter = n
     }
     // Keep the premise and the unfinished action. A long player message must
     // leave some space for the previous scene, even with a very short reply.
-    const clip = (text, limit) => {
-        if (text.length <= limit) return text;
-        const start = Math.floor(limit / 3);
-        return text.slice(0, start) + '…' + text.slice(start + 1 - limit);
-    };
-    if (lines.length < 2) return clip(lines[0] || '', 1500);
-    const latest = clip(lines[1], 1499 - Math.min(480, lines[0].length));
-    return clip(lines[0], 1499 - latest.length) + '\n' + latest;
+    if (lines.length < 2) return clipQueryRow(lines[0] || '', 1500);
+    const latest = clipQueryRow(lines[1], 1499 - Math.min(480, lines[0].length));
+    return clipQueryRow(lines[0], 1499 - latest.length) + '\n' + latest;
 }
 
 /**
@@ -2472,24 +2475,52 @@ function resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, maxFloor = Infini
     return [resolvedNpc];
 }
 
-function findNameOccurrenceIndex(lowerText, needle) {
+function findNameOccurrenceIndex(lowerText, needle, from = 0) {
     if (!needle) return -1;
-    if (/^[a-z0-9_-]+$/i.test(needle)) {
-        const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const m = new RegExp(`(?<![a-z0-9_])${escaped}(?![a-z0-9_])`, 'i').exec(lowerText);
-        return m ? m.index : -1;
+    let index = lowerText.indexOf(needle, from);
+    if (!/^[a-z0-9_-]+$/i.test(needle)) return index;
+    while (index >= 0) {
+        if (!/[a-z0-9_]/i.test(lowerText[index-1] || '') &&
+            !/[a-z0-9_]/i.test(lowerText[index+needle.length] || '')) return index;
+        index = lowerText.indexOf(needle,index+1);
     }
-    return lowerText.indexOf(needle);
+    return -1;
 }
 
-function extractMentionedNpcsFromText(text, targetGraph = graph, { presentNpcs = [] } = {}) {
+// Mentioning a name can make it a useful search term without inviting that
+// person's private point of view. Observe actual presence independently.
+function sceneMentionIntent(text, start, length) {
+    const left = text.slice(Math.max(0, start - 24), start).trimEnd();
+    const right = text.slice(start + length, start + length + 24).trimStart();
+    if (/(?:别|不许|不要|不准|不用|没(?:有)?|并未|不想|不打算|禁止|如果|假如|要是|等到|回忆|听说|想起|提到|提起|说起|聊起|谈起|谈论|关于|有关|想念|打听|好奇|据说|转述|想知道)[^，。！？；\n]{0,8}$/.test(left)) return 'topic';
+    if (/^(?:早就|已经|刚刚?|也|仍然?|现在|此时|暂时|还|并|又|已|却|正){0,3}(?:不在(?!乎|意)|离场|退场|离开|走了|走远|走出|出门了|未到|没来|缺席|远在|在外地|离去|不见踪影)/.test(right) ||
+        /送走了?$/.test(left)) return 'absent';
+    if (/^的(?!视角)/.test(right)) return 'topic';
+    if (/(?:镜头|视角|场景|画面|切镜|切换|转场)(?:切换|切|转|移)?(?:到|回|至|向)?(?:了)?[：:\s]*$/.test(left) ||
+        /^(?:的)?视角(?:[，。：:！!?？\s]|$)/.test(right) ||
+        /(?:@|＠|呼叫|呼喊|叫住|喊住|喊道|叫来|请来|找来|唤来|找到了?|找|喊|问问|问|叫|转向|看向|望向|走向|拨通|打电话给|联系|向|对)(?:了|着)?[：:“「"\s]*$/.test(left) ||
+        /^(?:突然|终于|刚好|这时|又|正|也|推门|从.{1,8})?(?:登场|出场|入场|出现|来到|走进|进来|进门|推门而入|回来了?|返回|现身|抵达|赶到|开口|答道|接通了)/.test(right) ||
+        /(?:^|[。！？!?\n：“「"])$/.test(left) && /^(?:[!！]|[，,：:\s]*(?:你|您|请|快来|过来|来一下|听我)|[，,][^。！？]{1,14}[？?])/.test(right)) return 'active';
+    return 'mention';
+}
+
+function extractMentionedNpcsFromText(text, targetGraph = graph, { presentNpcs = [], intents = null } = {}) {
     if (typeof text !== 'string' || !text.trim() || !targetGraph?.npcs?.size) return [];
     const lower = text.toLowerCase();
     const hits = new Map(); // npcId -> bestIdx
-    const recordHit = (id, idx) => {
+    const recordHit = (id, needle) => {
+        let idx = findNameOccurrenceIndex(lower, needle);
         if (idx < 0) return;
         const prev = hits.get(id);
         if (prev === undefined || idx < prev) hits.set(id, idx);
+        if (!intents) return;
+        // A later explicit entrance can reverse an earlier departure.
+        while (idx >= 0) {
+            const kind = sceneMentionIntent(lower, idx, needle.length);
+            const prior = intents.get(id);
+            if (kind !== 'mention' && (!prior || idx >= prior.idx && kind !== 'topic')) intents.set(id, { kind, idx });
+            idx = findNameOccurrenceIndex(lower, needle, idx + needle.length);
+        }
     };
 
     // 第一轮：无歧义真名、规范 ID 与唯一专属别名（可跨场景点名，例如「去找阿灿」）
@@ -2500,8 +2531,8 @@ function extractMentionedNpcsFromText(text, targetGraph = graph, { presentNpcs =
             : (Array.isArray(npc?.aliases) ? npc.aliases : []);
         const names = [id, npc?.name, ...uniqueAliases]
             .filter(n => typeof n === 'string' && n.trim().length >= 2);
-        for (const rawName of names) {
-            recordHit(id, findNameOccurrenceIndex(lower, rawName.trim().toLowerCase()));
+        for (const rawName of new Set(names)) {
+            recordHit(id, rawName.trim().toLowerCase());
         }
     }
 
@@ -2524,8 +2555,7 @@ function extractMentionedNpcsFromText(text, targetGraph = graph, { presentNpcs =
         }
         for (const [aliasKey, owners] of ownersByAlias) {
             if (owners.size !== 1) continue; // 同场有 2+ 人共享该称呼时绝不瞎猜
-            const idx = findNameOccurrenceIndex(lower, aliasKey);
-            if (idx >= 0) recordHit([...owners][0], idx);
+            recordHit([...owners][0], aliasKey);
         }
     }
 
@@ -2542,22 +2572,47 @@ function getLatestUserMessageText(rawChat, maxFloor = Infinity) {
         const m = rawChat[i];
         if (!m || m.is_system) continue;
         nonSysChecked++;
-        if (m.is_user) return typeof m.mes === 'string' ? m.mes : '';
+        if (typeof m.mes !== 'string' || !m.mes.trim()) continue;
+        // A continuation must not replay an old command to cut to another scene.
+        return m.is_user ? m.mes.trim() : '';
     }
     return '';
 }
 
-function resolveSceneNpcs(rawChat, { maxFloor = Infinity, queryText = '', observedPresent = null } = {}) {
+function currentQueryTurn(rawChat, queryText, maxFloor) {
+    const latest = getLatestUserMessageText(rawChat, maxFloor);
+    if (!latest || !queryText) return '';
+    if (queryText.endsWith(latest)) return latest;
+    // Very long messages may be clipped by buildCleanQuery. Never re-introduce
+    // text missing from the already filtered query.
+    if (queryText.length !== 1500 || latest.length <= 1019) return '';
+    // At most 480 characters of history were reserved before a clipped input.
+    for (let i = queryText.indexOf('\n'); i >= 0 && i <= 480; i = queryText.indexOf('\n', i+1)) {
+        const tail = queryText.slice(i+1);
+        if (tail === clipQueryRow(latest, tail.length)) return tail;
+    }
+    return queryText === clipQueryRow(latest, 1500) ? queryText : '';
+}
+
+function resolveSceneNpcs(rawChat, { maxFloor = Infinity, queryText = '', observedPresent = null, turnText } = {}) {
     const present = Array.isArray(observedPresent)
         ? observedPresent.filter(p => graph.npcs.has(p) && !graph.findExcludedNpc?.(p))
         : resolveLatestObservedPresence(rawChat, maxFloor);
-    const latestUserText = getLatestUserMessageText(rawChat, maxFloor);
-    const userMentioned = extractMentionedNpcsFromText(latestUserText, graph, { presentNpcs: present });
-    const queryMentioned = userMentioned.length ? userMentioned : extractMentionedNpcsFromText(queryText, graph, { presentNpcs: present });
+    const latestUserText = turnText ?? getLatestUserMessageText(rawChat, maxFloor);
+    const intents = new Map();
+    const mentions = extractMentionedNpcsFromText(latestUserText, graph, { presentNpcs: present, intents });
+    const intent = id => intents.get(id)?.kind;
+    const userMentioned = mentions.filter(id => intent(id) === 'active' ||
+        (!intent(id) && (present.includes(id) || !present.length && !graph.messagePresence.size)));
+    const contextual = mentions.length ? [] : extractMentionedNpcsFromText(queryText, graph, {
+        presentNpcs: present, intents: present.length ? null : intents
+    });
+    const queryMentioned = mentions.length ? userMentioned : contextual.filter(id => !intent(id) || intent(id) === 'active');
 
     const ordered = [];
     const addUnique = (id) => {
-        if (!id || !graph.npcs.has(id) || graph.findExcludedNpc?.(id)) return;
+        if (!id || !graph.npcs.has(id) || graph.findExcludedNpc?.(id) || intent(id) === 'absent' ||
+            (!present.includes(id) && intent(id) === 'topic')) return;
         if (!ordered.includes(id) && ordered.length < 4) ordered.push(id);
     };
 
@@ -2569,7 +2624,7 @@ function resolveSceneNpcs(rawChat, { maxFloor = Infinity, queryText = '', observ
     if (!ordered.length) {
         for (const id of queryMentioned) addUnique(id);
     }
-    if (!ordered.length && Array.isArray(rawChat) && rawChat.length) {
+    if (!ordered.length && !present.length && Array.isArray(rawChat) && rawChat.length) {
         const start = Math.min(rawChat.length - 1, Number.isFinite(maxFloor) ? maxFloor : rawChat.length - 1);
         let checked = 0;
         for (let i = start; i >= 0 && checked < 6; i--) {
@@ -2578,13 +2633,13 @@ function resolveSceneNpcs(rawChat, { maxFloor = Infinity, queryText = '', observ
             const pres = graph.messagePresence.get(i);
             if (pres?.size) {
                 for (const p of pres) addUnique(p);
-                if (ordered.length) break;
+                break;
             }
         }
     }
 
     // 3. 兼容未记录 messagePresence 的纯导入图谱
-    if (!ordered.length) {
+    if (!ordered.length && !mentions.length && !contextual.length && !present.length) {
         for (const id of graph.npcs.keys()) {
             addUnique(id);
             if (ordered.length >= 4) break;
@@ -2959,6 +3014,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const beforeFloorStamp = rawChat[targetFloor] ? floorStamp(rawChat[targetFloor]) : '';
 
     const queryText = buildCleanQuery(chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter(s));
+    const turnText = currentQueryTurn(rawChat, queryText, retrievalMsgId);
     const topK = Number(s.topK) || 8;
     const maxPromptChars = Number(s.maxPromptChars) || 3200;
 
@@ -2973,7 +3029,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const sceneMergedItems = [];
     const emittedHistoricalIds = [];
 
-    const recallOpts = s.recallV2 && typeof s.recallV2 === 'object' ? s.recallV2 : null;
+    const recallOpts = {...s.recallV2, autoCommitments:s.autoCommitments, commitmentCooldown:s.commitmentCooldown};
     const taPresence = detectTransAmPresence(context, globalThis);
     const presetCalendar = usesTransAmCalendar(taPresence);
     // 仅当补丁版三红预设处于活跃状态且替代认知规则模块启用时才精简页脚；旧聊天残留标记不得触发精简
@@ -2982,6 +3038,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         (taPresence.haroRuleEnabled || taPresence.epistemicGateEnabled || taPresence.characterContinuityEnabled)
     );
     const injectedFactsByNpc = new Map();
+    const emittedReminders = [];
     const recallStartMs = nowMs();
     const currentSceneLocation = inferLatestSceneLocation(rawChat, retrievalMsgId);
     if (isSceneMode) {
@@ -2991,6 +3048,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         sceneFocusNpcs = scenePick.focusNpcs;
         usedPresentNpcs = observedPresent;
         scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
+            turnText,
             topK,
             maxPromptChars,
             recallOptions: recallOpts,
@@ -2998,6 +3056,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             focusNpcs: sceneFocusNpcs,
             currentLocation: currentSceneLocation,
             outInjectedByNpc: injectedFactsByNpc,
+            outCommitmentReminders: emittedReminders,
             outRecallDetails: sceneRecallDetails,
             outSceneMerged: sceneMergedItems,
             presetCalendar,
@@ -3012,7 +3071,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             queryText,
             currentMsgId: retrievalMsgId,
             topK,
-            queryContext: { presentNpcs },
+            queryContext: { presentNpcs, turnText },
             recallOptions: recallOpts,
             outMeta: singleMeta
         });
@@ -3173,7 +3232,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             if (graph.activePersonaId) compactLines.push('- 主角用 user，知情仅据获知原句填 personaGrants，主角主动关系只据上条用户原话。');
             if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}（若出现稳定专属昵称/代号可在可选字段 aliases:{"真名":["昵称"]} 中记录，勿填大叔/老板/先生等通用称谓）。`);
             if (excludedNames.length) compactLines.push(`- 排除记录名单（勿建档/授权）：${excludedNames.join('、')}`);
-            if (taPresence.pendingLedgerEnabled) compactLines.push(`- 未决事项已由三红追踪，本轮可省略 narrative 字段。`);
+            compactLines.push('- 已有线索的 narrative.key 可填本人获知的前序事实短编号。约定更新沿用提醒编号，quote 引本轮获知原句。');
+            if (taPresence.pendingLedgerEnabled) compactLines.push(`- 未决事项已由三红追踪。同一事由复用约定编号或线索 key，只记录有据变化，避免重复创建。`);
             if (s.recallV2?.theoryOfMind !== false) compactLines.push(beliefRule);
             const filter = currentStoryFilter(s);
             if (filter && (filter.includeTags || filter.includeRegex || filter.excludeTags || filter.excludeRegex)) {
@@ -3224,6 +3284,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         !graph.getNpcChapters(resolvedNpc).length &&
         !graph.roleStateLines?.(resolvedNpc, {currentMsgId:retrievalMsgId, queryText, presentNpcs:usedPresentNpcs, currentLocation:currentSceneLocation})?.length &&
         !graph.getProactiveCommitmentsForNpc(resolvedNpc, {
+            ...recallOpts,
             currentMsgId: retrievalMsgId,
             currentStoryTime: presetCalendar ? graph.calendarAt(retrievalMsgId) : undefined,
             queryText,
@@ -3242,6 +3303,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             recallOptions: recallOpts,
             outEmittedFacts: emittedFacts,
             outHistoricalFactIds: emittedHistoricalIds,
+            outCommitmentReminders: emittedReminders,
             presetCalendar,
             compactRules,
             queryContext: {
@@ -3416,7 +3478,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     }
 
     // Codex #8 & #9 修复：仅在有实际进入提示词的条目或需回挂回复摘要的召回日志时，按生成回合与预期楼层绑定上下文
-    pendingRecallContext = (injectedFactsByNpc.size > 0 || recordedRecallLogId)
+    pendingRecallContext = (injectedFactsByNpc.size > 0 || emittedReminders.length || recordedRecallLogId)
         ? {
             chatId: startChatId,
             epoch: myEpoch,
@@ -3429,6 +3491,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             isSceneMode,
             speakerNpc: isSceneMode ? '' : resolvedNpc,
             injectedFactsByNpc,
+            reminders: emittedReminders.filter(r=>injectedMemoryText.includes(r.line)),
             recallLogId: recordedRecallLogId
         }
         : null;
@@ -3779,6 +3842,9 @@ async function filterOutgoingArchive(data) {
         const matches = ownMemory ? systems.filter(text => text.includes(ownMemory)) : [];
         const verified = matches.length === 1 &&
             matches[0].indexOf(ownMemory) === matches[0].lastIndexOf(ownMemory);
+        if (pendingRecallContext?.reminders) {
+            pendingRecallContext.reminders = pendingRecallContext.reminders.filter(r=>verified && ownMemory.includes(r.line));
+        }
         memoryLogStore?.recordOutgoing?.(chatId, captured.recallLogId, {
             ownMemory, verified, referencedIds: logCapture.referencedIds
         });
@@ -3947,6 +4013,7 @@ function retireBackfillEvents(staged, ids) {
     }
     for (const id of ids) staged.events.delete(id);
     staged.pruneRecallLog({ factIds: removed });
+    staged.removeCommitmentEvidence(v=>removed.has(v.factId));
     staged.invalidateChaptersByFactIds(removed);
 }
 
@@ -4048,7 +4115,9 @@ async function startBackfill(mode = 'gap') {
         const anchorHeader = presetCalendar ? 'Use the time of each source only.' : `TIMELINE ANCHOR: baseline="${liveAnchor.baseLabel}", latest="${liveAnchor.currentLabel}"`;
         const roster = [...graph.npcs.keys()].slice(0,50);
         const excluded = [...graph.excludedNpcs.values()].map(n=>n.name).slice(0,50);
-        const prompt = `${anchorHeader}${graph.activePersonaId ? backfillPersonaHint(graph,targetBatch) : ''}\nKnown memory owners (reuse names, do not invent knowledge): ${JSON.stringify(roster)}\nAuthor-excluded memory owners (do not register or grant): ${JSON.stringify(excluded)}\n\n${rawPrompt}`;
+        const trackingHint = s.autoCommitments !== false && (graph.commitments?.size || graph.facts?.size)
+            ? backfillTrackingHint(graph,targetBatch) : '';
+        const prompt = `${anchorHeader}${trackingHint}${graph.activePersonaId ? backfillPersonaHint(graph,targetBatch) : ''}\nKnown memory owners (reuse names, do not invent knowledge): ${JSON.stringify(roster)}\nAuthor-excluded memory owners (do not register or grant): ${JSON.stringify(excluded)}\n\n${rawPrompt}`;
         const raw = await generateSummary(apiCfg, {
             systemPrompt: attemptSysPrompt,
             prompt,
@@ -4159,6 +4228,7 @@ async function startBackfill(mode = 'gap') {
                     const merged = mergeBackfillItem(staged, item, getContext()?.chat);
                     const refused = await staged.ingestEvent(merged);
                     if (staged.activePersonaId) applyBackfillPersonaGrants(staged,merged);
+                    if (s.autoCommitments !== false && merged.commitmentChanges?.length) applyBackfillCommitments(staged,merged);
                     const refusedCount = Array.isArray(refused) ? refused.length : 0;
                     if (Array.isArray(item.aliasSuggestions) && typeof staged.recordAliasCandidate === 'function') {
                         for (const sug of item.aliasSuggestions) {
@@ -4866,12 +4936,12 @@ Write fact content, entities, and keywords in the story's primary language.
            "isSecret":<true|false>,"anchor":"<3-6 char exact phrase from prose, optional for sensitive facts>",
            "supersedesFactId":"<id or shortId (e.g. f1) of the fact this new one replaces, or null>"}],
  "grants":[{"npcId":"<character>","factId":"fact_<n>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE",
-            "sourceNpc":"<who told them, null if direct>","confidence":<0-1>}]}
+            "sourceNpc":"<who told them, null if direct>","quote":"<exact line showing how they learned it>","confidence":<0-1>}]}
 </ta_graph_delta>
 
 Rules:
 1. facts = only events that actually happened this turn. Never invent them.${timeRule}
-2. grants = only characters who could actually know that fact. An absent character gets no grant. Unvoiced user thoughts, motives, plans, memories, or internal monologue in player messages are 0% visible to all NPCs and must NEVER be recorded as known facts or granted to any character unless explicitly spoken aloud or revealed through an established card ability. Keep physical presence separate from memory registration: trackedNpcs includes plot-relevant named/recurring characters even if they gain no facts this turn, including important off-screen mentions. Incidental unnamed passersby, generic guards, waiters and crowds may be in present or facts but should not become memory owners or receive grants unless individually significant and consistently identifiable. Never invent a name; use an established unique title for a genuinely important unnamed character.
+2. grants = only characters who could actually know that fact. An absent character gets no grant. Quote direct evidence for each grant, especially secrets and subtle observations. Never treat a denial, a hypothetical or an earlier departure as proof of witnessing. Unvoiced user thoughts, motives, plans, memories, or internal monologue in player messages are 0% visible to all NPCs and must NEVER be recorded as known facts or granted to any character unless explicitly spoken aloud or revealed through an established card ability. Keep physical presence separate from memory registration: trackedNpcs includes plot-relevant named/recurring characters even if they gain no facts this turn, including important off-screen mentions. Incidental unnamed passersby, generic guards, waiters and crowds may be in present or facts but should not become memory owners or receive grants unless individually significant and consistently identifiable. Never invent a name; use an established unique title for a genuinely important unnamed character.
 3. Keep present and userPresent accurate even with no new facts. Presence alone grants nothing. Separate an observable cue from its cause. For hearsay, record sourceNpc and set distortedContent to exactly what the listener heard. Mentioning a promise does not fulfill it.
 4. A fact that replaces an earlier state (item moved, person killed, promise broken) must set supersedesFactId (you may reference existing facts by shortId like "f1").
 5. Off-screen knowledge propagation (supports shortId like "f1"):
@@ -4879,8 +4949,8 @@ Rules:
 6. For any setting, split a plainly perceptible cue from its interpretation. On a fact, mark easy-to-miss cues with "subtle":true and set "requiresAbilities" to the exact established ability names needed to perceive or interpret it. Ordinary observations need no ability. Names are story-specific. Never invent a skill or grant everyone a detail just because they share a scene.
 7. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs (or shortIds like "f1") of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
 ${allowBeliefs ? beliefRule + '\n' : ''}8. If nothing graph-worthy happened, still emit the block with empty arrays.
-9. Optional fact metadata: narrative={"key":"stable plot thread identifier","status":"open|resolved","importance":1} only for an actually established unresolved clue/promise or its actual resolution; state={"entity":"name","field":"condition|owner|relationship|location|other","value":"explicit current value"} ONLY for durable state changes (e.g. key item relocation, injury/captivity/departure/faction shift; do NOT emit state.field="location" for casual character walks or temporary room transitions). Use supersedesFactId for replaced states; never add hypothetical future outcomes.
-10. Optional v1.0 dynamic fields (only when explicitly established this turn): profilePatches:[{"npc":"<name>","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}] (never invent abilities); relations:[{"from":"<npcA>","to":"<target>","stance":"","trust":"","note":""}]; commitments:[{"action":"add|fulfill|cancel","id":"","content":"","knowers":["<explicitly named knowers ONLY; omit commitment if unclear>"],"withNpcs":[],"triggerLocation":"","triggerTime":""}].
+9. Optional fact metadata: narrative={"key":"stable plot thread identifier","status":"open|progress|partial|resolved","importance":1} only for established clues and concrete changes. Reuse a visible prior clue fact short ID as key when following it up; state={"entity":"name","field":"condition|owner|relationship|location|other","value":"explicit current value"} ONLY for durable state changes (e.g. key item relocation, injury/captivity/departure/faction shift; do NOT emit state.field="location" for casual character walks or temporary room transitions). Use supersedesFactId for replaced states; never add hypothetical future outcomes.
+10. Optional v1.0 dynamic fields (only when explicitly established this turn): profilePatches:[{"npc":"<name>","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}] (never invent abilities); relations:[{"from":"<npcA>","to":"<target>","stance":"","trust":"","note":""}]; commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":["only those who actually learned THIS change"],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","factId":"supporting fact this turn","quote":"exact supporting sentence"}]. Use the reminder ID (without #) for changes. Only register accepted promises, never mere plans. A reminder, mention or deadline is not an outcome. Use inform only when someone learns an existing update. Respect character agency, do not force fulfillment.
 11. Use "user" for the protagonist, never as an NPC. Optional personaGrants:[{"factId":"id","sourceType":"as in grants","quote":"exact sentence from this segment naming the protagonist or explicitly addressing you"}]. Use an existing fact only. Apply the same source and evidence rules. For relayed or inferred knowledge include the exact version in distortedContent. Presence or userPresent alone is not evidence. For relations from user require evidence quoting the player's latest explicit statement about a named character and copy the attitude verbatim into stance. Never infer it from assistant prose.
 12. Optional roleStates:[{"npcId":"沈星","kind":"goal","content":"沈星决定找回信件。"}]. Only quote a full verbatim sentence of this segment's narrative starting with the present NPC's name and expressing their own goal, motivation, concern, question, intent, concealment or emotion. Omit uncertain attributions, private panels, unknown facts, player thoughts and invented motives.`;
 }
@@ -5251,7 +5321,7 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiLayout', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
+        const allowed = ['enabled', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiLayout', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
         if (patch.enabled === false) pauseRealtimeBuild();
         if (patch.realtimeBuildMode === 'inline') abortSilentJobsForChat();
         if (patch.autoJudgeRecall === false) {
@@ -5266,6 +5336,8 @@ const wandActions = {
                 if(key==='realtimeBuildMode'&&!['hybrid','background','inline'].includes(patch[key]))continue;
                 if(key==='uiLayout'&&!['compact','classic'].includes(patch[key]))continue;
                 if(key==='uiTheme'&&!['auto','transam','haro-blue','haro-mint','sakura-glow','amber-gold','violet-nebula','cyan-mech','slate-minimal','paper-light'].includes(patch[key]))continue;
+                if (key === 'autoCommitments' && typeof patch[key] !== 'boolean') continue;
+                if (key === 'commitmentCooldown' && (!Number.isInteger(patch[key]) || patch[key]<0 || patch[key]>100)) continue;
                 if (key === 'recallV2') {
                     if (patch.recallV2 && typeof patch.recallV2 === 'object') {
                         const prev = s.recallV2 && typeof s.recallV2 === 'object' ? { ...s.recallV2 } : {};
@@ -5543,6 +5615,7 @@ const wandActions = {
             profile: typeof graph.getNpcProfile === 'function' ? graph.getNpcProfile(resolved) : null,
             relations: graph.activePersonaId ? currentRelations(graph,resolved) : graph.getNpcRelations?.(resolved) || [],
             roleStates: graph.roleStatesAt?.(resolved, Math.max(0, (getContext()?.chat?.length || 1) - 1), true) || [],
+            threads: listNpcThreads(graph,resolved,Math.max(0,(getContext()?.chat?.length || 0)-1)),
             commitments: typeof graph.listCommitments === 'function' ? graph.listCommitments({ npcId: resolved }) : [],
             chapters: typeof graph.getNpcChapters === 'function' ? graph.getNpcChapters(resolved) : [],
             items,
@@ -5697,6 +5770,7 @@ const wandActions = {
             return true;
         });
     },
+    commitmentStamp() { return relationStamp(getContext()); },
     listCommitments(opts = {}) {
         return typeof graph.listCommitments === 'function' ? graph.listCommitments(opts) : [];
     },
@@ -5706,7 +5780,8 @@ const wandActions = {
         return enqueueGraphWrite(chatId, async () => {
             const ctx = getContext();
             const floor = Array.isArray(ctx?.chat) && ctx.chat.length ? Math.max(0, ctx.chat.length - 1) : 0;
-            const added = graph.addCommitment({ createdAtMsg: floor, ...opts });
+            const added = graph.addCommitment({...opts, createdAtMsg:floor, source:'manual',
+                createdStoryTime:graph.calendarAt(floor,usesTransAmCalendar())});
             if (!added) throw Error('请填写约定内容并指定至少一位知情角色');
             await persistCurrentGraph(chatId);
             recordMemoryOp(chatId, {
@@ -5719,18 +5794,28 @@ const wandActions = {
             return added;
         });
     },
-    async resolveCommitment(commitmentId, status = 'fulfilled') {
+    async resolveCommitment(commitmentId, status = 'fulfilled', patch = {}, npcId = '') {
         const chatId = currentChatId();
         if (!commitmentId || !chatId || chatId !== activeGraphChatId || backfillJob) return false;
         return enqueueGraphWrite(chatId, async () => {
             const ctx = getContext();
             const floor = Array.isArray(ctx?.chat) && ctx.chat.length ? Math.max(0, ctx.chat.length - 1) : null;
-            const ok = graph.resolveCommitment(commitmentId, { status, floor });
+            const own = graph.listCommitments({npcId,atFloor:floor}).find(c=>c.id===commitmentId);
+            if (!own || (npcId?.startsWith('@user:') && npcId !== graph.activePersonaId)) return false;
+            const update = {...patch};
+            if (update.triggerTime !== undefined && update.triggerTime !== own.triggerTime) {
+                update.createdStoryTime = graph.calendarAt(floor,usesTransAmCalendar());
+            }
+            const ok = graph.resolveCommitment(commitmentId, {
+                status,floor,knowers:npcId ? [npcId] : null,patch:update,source:'manual'
+            });
             if (ok) {
                 await persistCurrentGraph(chatId);
                 recordMemoryOp(chatId, {
                     opType: 'commitment',
-                    title: status === 'cancelled' ? '约定已作废' : (status === 'open' ? '重新打开约定' : '约定已兑现'),
+                    floor,
+                    title: ({cancelled:'约定已作废',fulfilled:'约定已兑现',breached:'已失约',
+                        partial:'约定部分履行',progress:'约定进行中'})[status] || '更新约定',
                     summary: graph.commitments.get(commitmentId)?.content?.slice(0, 70) || commitmentId
                 });
                 updateStatus();
@@ -5767,39 +5852,34 @@ const wandActions = {
         const currentLocation = String(opts.currentLocation || '').trim() || inferLatestSceneLocation(rawChat, rawChat.length);
         const topK = Math.max(1, Math.min(24, Number(opts.topK) || Number(s.topK) || 8));
         const maxPromptChars = Math.max(400, Math.min(20000, Number(opts.maxPromptChars) || Number(s.maxPromptChars) || 3200));
-        const recallOpts = s.recallV2 && typeof s.recallV2 === 'object' ? s.recallV2 : null;
+        const recallOpts = {...s.recallV2, autoCommitments:s.autoCommitments, commitmentCooldown:s.commitmentCooldown};
         const isSceneMode = Boolean(opts.isSceneMode);
         const t0 = nowMs();
 
         if (isSceneMode) {
-            const requested = Array.isArray(opts.sceneNpcs) && opts.sceneNpcs.length
-                ? opts.sceneNpcs.map(n => graph.resolveNpcId(n)).filter(n => n && graph.npcs.has(n))
-                : resolveSceneNpcs(rawChat, { maxFloor: rawChat.length, queryText }).sceneNpcs;
-            const focusNpcs = extractMentionedNpcsFromText(queryText, graph, { presentNpcs: requested })
-                .filter(id => requested.includes(id));
+            const manual = Array.isArray(opts.sceneNpcs) && opts.sceneNpcs.length;
+            const observed = manual ? opts.sceneNpcs.map(n => graph.resolveNpcId(n)).filter(n => n && graph.npcs.has(n))
+                : resolveLatestObservedPresence(rawChat, rawChat.length);
+            const pick = resolveSceneNpcs(rawChat, { maxFloor: rawChat.length, queryText, turnText: queryText, observedPresent: observed });
+            const requested = manual ? observed : pick.sceneNpcs;
+            const focusNpcs = pick.focusNpcs.filter(id => requested.includes(id));
             const outDetails = [];
             const outMerged = [];
             const outInjected = new Map();
+            const wokenCommitments = [];
             const prompt = await graph.buildSceneEpistemicPrompt(requested, rawChat.length, queryText, {
                 presetCalendar: usesTransAmCalendar(),
                 topK,
                 maxPromptChars,
                 recallOptions: recallOpts,
-                presentNpcs: requested,
+                presentNpcs: observed,
                 focusNpcs,
                 currentLocation,
                 outInjectedByNpc: outInjected,
+                outCommitmentReminders:wokenCommitments,
                 outRecallDetails: outDetails,
                 outSceneMerged: outMerged
             });
-            const wokenCommitments = requested.flatMap(nid =>
-                graph.getProactiveCommitmentsForNpc(nid, {
-                    currentMsgId: rawChat.length,
-                    queryText,
-                    presentNpcs: requested,
-                    currentLocation
-                }).map(w => ({ npcId: nid, content: w.commitment.content, reasons: w.reasons }))
-            );
             return {
                 ok: true,
                 isSceneMode: true,
@@ -5832,7 +5912,9 @@ const wandActions = {
             outMeta: meta
         });
         const emitted = [];
+        const wokenCommitments = [];
         const prompt = graph.buildEpistemicPrompt({
+            outCommitmentReminders:wokenCommitments,
             npcId: resolvedNpc,
             activeFacts: res.activeFacts,
             historicalFacts: res.historicalFacts,
@@ -5844,12 +5926,6 @@ const wandActions = {
         });
         const emittedSet = new Set(emitted.map(f => f.factId));
         const items = (res.activeFacts || []).map(it => ({ ...it, npcId: resolvedNpc, emitted: emittedSet.has(it.factId) }));
-        const wokenCommitments = graph.getProactiveCommitmentsForNpc(resolvedNpc, {
-            currentMsgId: rawChat.length,
-            queryText,
-            presentNpcs,
-            currentLocation
-        }).map(w => ({ npcId: resolvedNpc, content: w.commitment.content, reasons: w.reasons }));
         return {
             ok: true,
             isSceneMode: false,
@@ -6789,7 +6865,7 @@ function bindPanel() {
         if (!isSceneMode && !npc) { $('#eg_output').text('无法确定发言角色：打开一个角色聊天，或改为手动指定。'); return; }
         const history = chat.slice();
         const floors = graph.sourceFloors(history, chat);
-        const recallOpts = s.recallV2 && typeof s.recallV2 === 'object' ? s.recallV2 : null;
+        const recallOpts = {...s.recallV2, autoCommitments:s.autoCommitments, commitmentCooldown:s.commitmentCooldown};
         if (isSceneMode) {
             const query = buildCleanQuery(history, floors, '', true, currentStoryFilter(s));
             const observedPresent = resolveLatestObservedPresence(chat, chat.length);
@@ -6799,12 +6875,14 @@ function bindPanel() {
             const previewMerged = [];
             const t0 = nowMs();
             const scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, chat.length, query, {
+                turnText: currentQueryTurn(chat, query, chat.length),
                 presetCalendar: usesTransAmCalendar(),
                 topK: Number(s.topK) || 8,
                 maxPromptChars: Number(s.maxPromptChars) || 3200,
                 recallOptions: recallOpts,
                 presentNpcs: observedPresent,
                 focusNpcs,
+                currentLocation: inferLatestSceneLocation(chat,chat.length-1),
                 outInjectedByNpc: previewInjected,
                 outRecallDetails: previewDetails,
                 outSceneMerged: previewMerged
@@ -6885,13 +6963,15 @@ function bindPanel() {
             queryText: query,
             currentMsgId: chat.length,
             topK: Number(s.topK) || 8,
-            queryContext: { presentNpcs },
+            queryContext: { presentNpcs, turnText: currentQueryTurn(chat, query, chat.length) },
             recallOptions: recallOpts,
             outMeta: previewMeta
         });
         const elapsedMs = Math.max(0, nowMs() - t0);
-        const previewContext = { currentMsgId: Math.max(0, chat.length - 1), queryText: query, presentNpcs };
-        if (!res.activeFacts.length && !res.historicalFacts.length && !graph.roleStateLines?.(resolvedNpc,previewContext)?.length) {
+        const previewContext = { ...recallOpts, currentMsgId: Math.max(0, chat.length - 1), queryText: query,
+            currentLocation:inferLatestSceneLocation(chat,chat.length-1),presentNpcs };
+        if (!res.activeFacts.length && !res.historicalFacts.length && !graph.roleStateLines?.(resolvedNpc,previewContext)?.length &&
+            !graph.getProactiveCommitmentsForNpc(resolvedNpc,previewContext).length) {
             if (memoryLogStore && ctx?.chatId) {
                 recordRecallLog(ctx.chatId, {
                     triggerType: 'preview',
@@ -6947,6 +7027,8 @@ function bindPanel() {
         const breakdownLines = res.activeFacts.map((f, idx) => {
             const b = f.scoreBreakdown || {};
             const flags = [
+                b.turnBoost ? '本轮提问+' + b.turnBoost : '',
+                b.referenceBoost ? '近期指代+' + b.referenceBoost : '',
                 b.mmrSelected ? 'MMR' : '',
                 b.fromEpisode ? `段+${b.episodeBoost}` : '',
                 b.anchorBoost ? '线索+' + b.anchorBoost : '',
@@ -7411,6 +7493,9 @@ jQuery(async () => {
                                 pendingAutoJudgeLogId = capturedRecall.recallLogId;
                             }
                         }
+                        // A preview, failed generation or a clipped reminder must not start cooldown.
+                        if (prose && liveSettings.autoCommitments !== false && capturedRecall.reminders?.length &&
+                            graph.recordCommitmentReminders(messageIndex,capturedRecall.reminders)) changed = true;
                         if (prose && capturedRecall.injectedFactsByNpc?.size && typeof graph.detectMentionedFactIds === 'function' && typeof graph.recordRecallUsage === 'function') {
                             let targetNpc = '';
                             if (!capturedRecall.isSceneMode) {

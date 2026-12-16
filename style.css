@@ -756,7 +756,7 @@
     display: grid;
     grid-template-columns: repeat(2, minmax(0, var(--egm-memory-submit)));
 }
-.eg-memory-panel [data-tabpanel="memories"] :is(.egm-rel-form,.egm-cmt-form,.egm-role-state-form) button {
+.eg-memory-panel [data-tabpanel="memories"] :is(.egm-rel-form,.egm-role-state-form) button {
     grid-column: 1 / -1;
     justify-self: start;
     min-width: var(--egm-memory-submit);
@@ -3312,9 +3312,32 @@
     line-height: 1.45;
 }
 
-.egm-cmt-row.is-resolved {
-    opacity: 0.65;
+/* Appointments and story threads share the compact role controls. */
+.egm-follow-entry {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px 10px;
+    font-size: 13px;
+    line-height: 1.5;
+    padding-block: 6px;
+    overflow-wrap: anywhere;
 }
+.egm-follow-entry + .egm-follow-entry { border-top: 1px solid var(--egm-border); padding-top: 10px; }
+.egm-follow-copy { display: grid; gap: 3px; min-width: 0; flex: 1 1 165px; }
+.egm-follow-copy > div:first-child { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 6px; }
+.egm-follow-copy small { opacity: .8; font-size: 12px; }
+.eg-memory-panel [data-tabpanel="memories"] .egm-follow-entry button {
+    min-width: var(--egm-memory-button);
+}
+.egm-follow-entry > :is(.egm-actions, button) { margin-left: auto; }
+.egm-follow-closed > summary {
+    border-top: 1px solid var(--egm-border);
+    padding-block: 6px;
+    font-size: 12px;
+    cursor: pointer;
+}
+.egm-follow-closed[open] > summary { color: var(--egm-accent); }
 
 .egm-cmt-main {
     display: flex;
@@ -3324,16 +3347,14 @@
     flex: 1 1 200px;
 }
 
-.egm-rel-form,
-.egm-cmt-form {
+.egm-rel-form {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
     gap: 6px;
     align-items: center;
 }
 
-.egm-rel-note-input,
-.egm-cmt-content-input {
+.egm-rel-note-input {
     grid-column: 1 / -1;
 }
 
@@ -3820,16 +3841,6 @@
     overflow-wrap: anywhere;
 }
 .eg-memory-panel [data-wb="personaWorkspace"] .egm-hint-text { margin: 0; }
-.eg-memory-panel [data-wb="personaWorkspace"] .egm-cmt-row {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    overflow-wrap: anywhere;
-    line-height: 1.6;
-}
-.eg-memory-panel [data-wb="personaWorkspace"] .egm-cmt-row .egm-badge {
-    color: var(--egm-warn);
-    align-self: start;
-}
 .egm-persona-backfill { justify-self: start; }
 .egm-persona-text, .egm-rel-note {
     display: block;

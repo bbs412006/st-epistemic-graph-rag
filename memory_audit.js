@@ -1,3 +1,5 @@
+import { projectThreads } from './narrative_threads.js';
+
 // Author-only diagnostics; never inject this global view into character context.
 export function auditMemory(graph, { maxItems = 100 } = {}) {
     const cap = Number.isFinite(maxItems) && maxItems >= 0 ? Math.floor(maxItems) : Infinity;
@@ -9,7 +11,7 @@ export function auditMemory(graph, { maxItems = 100 } = {}) {
     const allFloorStates = new Map(); // canonicalKey -> Map<floor, entry[]>
     const activeStateGroups = new Map(); // canonicalKey -> entry[]
     const currentStatesMap = new Map(); // canonicalKey -> latest entry
-    const threads = new Map();
+    const threadFacts = [];
 
     const cmpChrono = typeof graph?._compareStateChronology === 'function'
         ? (a, b) => graph._compareStateChronology(a, b)
@@ -168,7 +170,7 @@ export function auditMemory(graph, { maxItems = 100 } = {}) {
             if (related) add('suspected_duplicate', f.id,
                 `第${f.messageId}楼「${cleanContent.slice(0, 60)}」与第${related.messageId}楼的 ${related.shortId || related.id} 正文相同，请核对来源和知情人。`);
         }
-        if (f.narrative) threads.set(f.narrative.key, { ...f.narrative, factId: f.id, floor: f.messageId, content: f.content });
+        if (f.narrative && ev) threadFacts.push({fact:f});
         if (f.state) {
             const stKey = canonicalStateKey(f.state);
             if (!stKey) continue;
@@ -276,7 +278,9 @@ export function auditMemory(graph, { maxItems = 100 } = {}) {
     }
 
     const activeFacts = Math.max(0, facts.length - sourceDeletedFacts);
-    const open = [...threads.values()].filter(t => t.status === 'open');
+    const {heads} = projectThreads(graph, threadFacts);
+    const open = [...heads.values()].filter(t => t.status !== 'resolved' &&
+        !isEffectivelySuperseded(graph.facts.get(t.factId)));
     return {
         totals: {
             facts: facts.length,

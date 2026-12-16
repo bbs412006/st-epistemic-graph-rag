@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { applyCommitmentChanges } from '../commitment_extraction.js';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 import {
     planNpcChapterCandidates,
@@ -24,10 +25,14 @@ async function testP1Fixes() {
 
     // #2: 承诺抽取必须显式提供 knowers，禁止回退到 deltaContext
     const indexSrc = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
-    assert.ok(
-        indexSrc.includes('if (!Array.isArray(cmt.knowers) || !cmt.knowers.length) continue;'),
-        '#2: 省略或空 knowers 的抽取承诺必须被拒绝，不得回退为全在场名单'
-    );
+    const book = new LongTermEpistemicGraph();
+    book.registerNpc('沈星');
+    const context = {floor:3, contextNpcs:['沈星'],resolvePerson:name=>name};
+    for (const knowers of [undefined,[],null,'沈星']) {
+        assert.equal(applyCommitmentChanges(book,[{action:'add',knowers,content:'渡口见面'}],context),0);
+    }
+    assert.equal(book.commitments.size,0,'#2: 不得回退为全在场名单');
+    assert.equal(applyCommitmentChanges(book,[{action:'add',knowers:['沈星'],content:'渡口见面'}],context),1);
 
     // #3: 阶段结晶必须按边实际 learnedAtMsg 门控，且回滚后期获知楼层时必须失效旧章节
     const g = new LongTermEpistemicGraph();

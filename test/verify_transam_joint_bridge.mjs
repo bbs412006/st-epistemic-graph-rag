@@ -320,7 +320,7 @@ let syntheticConsole;
     assert.ok(buildPrompt.startsWith('[HARO TURN CONSTRAINTS]'), 'H3: 补丁三红开启 ta-haro-memory 时必须只注入轻量动态约束');
     assert.ok(!buildPrompt.includes('[EPISTEMIC GRAPH DELTA]'), 'H3: 不可重复注入 1.5k 静态英文规则');
     assert.ok(buildPrompt.includes('照抄本轮 <ta_time>'), 'K6: 三红时钟开启时应指示直接沿用 <ta_time>');
-    assert.ok(buildPrompt.includes('省略 narrative'), '三红待决开启时应提示可省略 narrative');
+    assert.ok(buildPrompt.includes('复用约定编号或线索 key') && !buildPrompt.includes('省略 narrative'), '三红待决与哈啰应复用编号，保留角色线索依据');
     assert.equal(promptMeta.get('epistemic_graph_rag_build')?.role, 1, 'K2: 动态约束必须用 USER 角色注入以排在深度1执行锁后');
 
     const memPrompt = prompts.get('epistemic_graph_rag') || '';

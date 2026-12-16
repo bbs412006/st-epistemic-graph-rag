@@ -194,7 +194,7 @@ export function patchTransAmPreset(rawPreset) {
     // window. Keep existing gates, insertion depth and custom rows unchanged.
     if (modern && preset.prompts.filter(row => (row?.id ?? row?.identifier) === HARO_ENTRY_ID).length === 1) {
         const content = reviseHaroRule(haroEntry.content, tc.presetVersion);
-        mark('P28:persona-relations', content !== haroEntry.content);
+        mark('P29:knowledge-and-commitments', content !== haroEntry.content);
         haroEntry.content = content;
     }
 

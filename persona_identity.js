@@ -159,15 +159,36 @@ export function migrateTargets(graph) {
             changed = true;
         }
     }
-    const migrateCommitment = c => {
+    const migrateList = (row, key, ids) => {
+        const next = [...new Set(ids)];
+        if (next.length === row[key]?.length && next.every((id, i) => id === row[key][i])) return;
+        row[key] = next;
+        changed = true;
+    };
+    const migrateVersion = (row, floor = row?.floor ?? row?.createdAtMsg) => {
         for (const key of ['withNpcs', 'knowers']) {
-            if (!Array.isArray(c[key])) continue;
-            const ids = c[key].map(raw => legacyTarget(graph, raw, { updatedAtMsg: c.createdAtMsg }) || raw);
-            if (ids.some((id, i) => id !== c[key][i])) {
-                c[key] = [...new Set(ids)];
-                changed = true;
-            }
+            if (!Array.isArray(row?.[key])) continue;
+            const names = row[key].map(raw => legacyTarget(graph, raw, { updatedAtMsg: floor }) || raw);
+            migrateList(row, key, names);
         }
+    };
+    const migrateReminder = reminder => {
+        if (!reminder?.npcId) return;
+        const id = legacyTarget(graph, reminder.npcId, { updatedAtMsg: reminder.floor });
+        if (id && id !== reminder.npcId) {
+            reminder.npcId = id;
+            changed = true;
+        }
+    };
+    const migrateCommitment = c => {
+        // Each disclosure has its own sender. Resolving all labels at the
+        // creation floor would assign later knowledge to the original Persona.
+        if (c.history?.length) {
+            for (const row of c.history) migrateVersion(row, row.source === 'legacy' ? c.createdAtMsg : row.floor);
+            migrateList(c, 'knowers', c.history.flatMap(row => row.knowers || []));
+            migrateList(c, 'withNpcs', c.history.at(-1).withNpcs || []);
+        } else migrateVersion(c);
+        for (const reminder of c.reminders || []) migrateReminder(reminder);
     };
     for (const c of graph.commitments.values()) migrateCommitment(c);
     for (const branches of graph.swipeBranches.values()) for (const snap of branches.values()) {
@@ -182,6 +203,10 @@ export function migrateTargets(graph) {
             }
         }
         for (const c of snap.commitmentsCreated || []) migrateCommitment(c);
+        for (const { id, version } of snap.commitmentsResolved || []) {
+            migrateVersion(version, version?.source === 'legacy' ? graph.commitments.get(id)?.createdAtMsg : version?.floor);
+        }
+        for (const reminder of snap.commitmentReminders || []) migrateReminder(reminder);
     }
     if (changed) graph.graphVersion++;
 }

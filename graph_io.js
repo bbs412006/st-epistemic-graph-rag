@@ -5,6 +5,7 @@
 import { addEvidence, historyOf, sameAccount, rebuildKnowledge, EDGE_PRIORITY } from './knowledge_history.js';
 import { mergePersonas, migrateTargets, plainPersonaName } from './persona_identity.js';
 import { readPersonaEdge } from './persona_knowledge.js';
+import { normalizeCommitment } from './commitment_history.js';
 
 // 0 是首个分支，null 表示本楼没有配对的用户消息，旧备份缺少字段则保持缺省。
 function revisionFields(ev) {
@@ -218,7 +219,7 @@ function availableImportId(id, reserved, occupied) {
 // writing anything, including evidence that points to a later JSON entry.
 // Reusing the same source ID at the same event/floor is still an editable
 // import. A different source must not replace facts already known locally.
-function prepareImport(payload, graph) {
+function prepareImport(payload, graph, incomingShortIds) {
     const list = value => Array.isArray(value) ? value : [];
     const events = Array.isArray(payload.events) ? payload.events : [];
     const personaIds = new Map();
@@ -259,6 +260,10 @@ function prepareImport(payload, graph) {
                 return prior ? prior.eventId !== eventId || prior.messageId !== (f.messageId ?? floor) : shortIds.has(key);
             });
             if (id !== f.id) factIds.set(f.id, id);
+            const original = f.shortId || f.id;
+            if (/^f\d+$/.test(original)) {
+                incomingShortIds.set(original, incomingShortIds.has(original) ? null : id);
+            }
             if (f.shortId && shortIds.has(f.shortId) && shortIds.get(f.shortId) !== id) reassignedShortIds.add(id);
         }
     }
@@ -271,10 +276,6 @@ function prepareImport(payload, graph) {
         copy.activePersonaId = personaId(copy.activePersonaId);
         for (const row of list(copy.personaFloors)) if (Array.isArray(row)) row[1] = personaId(row[1]);
         for (const p of list(copy.personas)) if (p?.id) p.id = personaId(p.id);
-        for (const c of list(copy.commitments)) {
-            if (c?.knowers) c.knowers = list(c.knowers).map(personaId);
-            if (c?.withNpcs) c.withNpcs = list(c.withNpcs).map(personaId);
-        }
     }
     function remapEvidence(row) {
         if (!row) return;
@@ -327,7 +328,14 @@ function prepareImport(payload, graph) {
         }
     }
     for (const item of list(copy.roleStates)) if (item?.eventId) item.eventId = eventId(item.eventId);
-    list(copy.commitments).forEach(remapEvidence);
+    for (const c of list(copy.commitments)) {
+        for (const row of [c, ...list(c?.history)]) {
+            remapEvidence(row);
+            if (row?.knowers) row.knowers = list(row.knowers).map(personaId);
+            if (row?.withNpcs) row.withNpcs = list(row.withNpcs).map(personaId);
+        }
+        for (const r of list(c?.reminders)) if (r?.npcId) r.npcId = personaId(r.npcId);
+    }
     list(copy.beliefObservations).forEach(remapEvidence);
     for (const [, records] of list(copy.recallLog)) for (const row of list(records)) row[1] = list(row[1]).map(factId);
     return copy;
@@ -384,6 +392,85 @@ function restorePersonaKnowledge(graph, personas, warnings) {
     }
 }
 
+// Current portable files contain complete versions. Never inherit the top-level
+// list of all knowers when importing a disclosure that names fewer people.
+function readCommitment(graph, raw, id) {
+    const at = Number.isSafeInteger(Number(raw.createdAtMsg)) ? Number(raw.createdAtMsg) : 0;
+    const identify = (name, floor) => {
+        const owner = graph.resolveRelationTarget(name, floor, { legacy: true });
+        return owner && !graph.findExcludedNpc(owner) ? owner : '';
+    };
+    const actors = (list, floor) => [...new Set(list.map(name => identify(name, floor)).filter(Boolean))];
+    const versioned = raw.history != null;
+    if (versioned && (!Array.isArray(raw.history) || !raw.history.length || raw.history.some((v, i) =>
+        !Number.isSafeInteger(v?.floor) || v.floor < (i ? raw.history[i - 1].floor : at) ||
+        !Array.isArray(v.knowers) || v.history || (v.id && v.id !== raw.id)))) return null;
+    const c = normalizeCommitment({
+        ...raw, id, createdAtMsg: at, reminders: [],
+        externalRef: typeof raw.externalRef === 'string' ? raw.externalRef.trim() : '',
+        resolvedAtMsg: raw.resolvedAtMsg != null ? Number(raw.resolvedAtMsg) : null
+    });
+    if (!c || (versioned && c.history.length !== raw.history.length)) return null;
+    for (const row of c.history) {
+        const fact = row.factId && graph.facts.get(row.factId);
+        // 1.7 had one list of knowers for both creation and resolution. A
+        // different Persona on the closing floor did not inherit that list.
+        const floor = row.source === 'legacy' ? at : row.floor;
+        row.knowers = actors(row.knowers, floor)
+            .filter(name => !fact?.authorRevoked?.includes(name))
+            .map(name => graph.personas.has(name) || graph.npcs.has(name) || name === '玩家'
+                ? name : graph.ensureNpc(name)).filter(Boolean);
+        row.withNpcs = actors(row.withNpcs, floor);
+    }
+    c.reminders = (Array.isArray(raw.reminders) ? raw.reminders : [])
+        .map(r => ({ ...r, npcId: identify(r?.npcId, r?.floor) }))
+        .filter(r => r.npcId && c.history.some(v => v.floor <= r.floor && v.knowers.includes(r.npcId)));
+    return normalizeCommitment(c);
+}
+
+// Different imports may reuse both an ID and a generic description. Compare
+// the actual timeline, including who was told, before extending an existing one.
+function sharesCommitmentHistory(a, b) {
+    const key = row => JSON.stringify([
+        row.floor, row.content, row.status, row.factId, row.condition, row.createdStoryTime, row.changed, row.inform, row.keepStatus,
+        row.triggerLocation, row.triggerTime, [...row.triggerItems].sort(),
+        [...row.knowers].sort(), [...row.withNpcs].sort()
+    ]);
+    for (let i = 0; i < Math.min(a.history.length, b.history.length); i++) {
+        if (key(a.history[i]) !== key(b.history[i])) return false;
+    }
+    return true;
+}
+
+function restoreCommitments(graph, records, warnings) {
+    const reserved = new Set(records.map(c => typeof c?.id === 'string' && c.id.trim()));
+    for (const raw of records) {
+        if (!raw || typeof raw !== 'object') continue;
+        // Stable fallback makes repeated imports of an ID-less file idempotent.
+        const rawId = (typeof raw.id === 'string' && raw.id.trim()) ||
+            `cmt_imp_${Number(raw.createdAtMsg) || 0}`;
+        const incoming = readCommitment(graph, raw, rawId);
+        if (!incoming) {
+            warnings.push(`约定 ${rawId} 的历史或知情人无效，已跳过`);
+            continue;
+        }
+        const id = availableImportId(rawId, reserved, key => {
+            const local = normalizeCommitment(graph.commitments.get(key));
+            return local && !sharesCommitmentHistory(local, incoming);
+        });
+        const previous = normalizeCommitment(graph.commitments.get(id));
+        const merged = previous?.history.length >= incoming.history.length ? previous : incoming;
+        if (previous) {
+            const all = [...previous.reminders, ...incoming.reminders];
+            merged.reminders = [...new Map(all.map(r => [JSON.stringify(r), r])).values()].sort((a, b) => a.floor - b.floor);
+        }
+        merged.id = id;
+        if (rawId !== id && raw.id) merged.externalRef ||= rawId;
+        graph.commitments.set(id, merged);
+        graph.graphVersion++;
+    }
+}
+
 export async function importGraphJson(text, targetGraph) {
     let payload;
     try {
@@ -393,7 +480,8 @@ export async function importGraphJson(text, targetGraph) {
     }
     if (!payload || typeof payload !== 'object') throw new Error('导入内容必须是 JSON 对象');
 
-    payload = prepareImport(payload, targetGraph);
+    const incomingShortIds = new Map(), threadIds = new Set();
+    payload = prepareImport(payload, targetGraph, incomingShortIds);
     const npcs = Array.isArray(payload.npcs) ? payload.npcs : [];
     const personas = Array.isArray(payload.personas) ? payload.personas.filter(p => p?.id && p?.name) : [];
     const events = Array.isArray(payload.events) ? payload.events : [];
@@ -441,6 +529,12 @@ export async function importGraphJson(text, targetGraph) {
 
     if (typeof payload.factSeq === 'number' && Number.isFinite(payload.factSeq)) {
         targetGraph.factSeq = Math.max(targetGraph.factSeq || 0, payload.factSeq);
+    }
+    // Legacy exports may omit factSeq. Reserve incoming numbers before the
+    // first collision allocates a replacement used by a later imported fact.
+    for (const ref of incomingShortIds.keys()) {
+        const n = Number(ref.slice(1));
+        if (Number.isSafeInteger(n)) targetGraph.factSeq = Math.max(targetGraph.factSeq || 0, n);
     }
 
     let factCount = 0;
@@ -528,8 +622,26 @@ export async function importGraphJson(text, targetGraph) {
                 for (const npcId of fact.authorRevoked) targetGraph.revokeKnowledge?.(npcId, id);
             }
         }
+        for (const fact of cleanFacts) if (fact.narrative) threadIds.add(fact.id);
         factCount += cleanFacts.length;
         pendingGrants.push(...validGrants.map(g => ({ learnedAtMsg: Number(ev.messageId ?? 0), ...g })));
+    }
+
+    // The same f-number may already belong to a different local story. Wait
+    // until every event has its final short IDs, including out-of-order imports.
+    // Never fall back to a similarly numbered local clue for an orphaned link.
+    for (const id of threadIds) {
+        const fact = targetGraph.facts.get(id);
+        const ref = fact?.narrative?.key;
+        if (!/^f\d+$/.test(ref)) continue;
+        const sourceId = incomingShortIds.get(ref);
+        const previous = threadIds.has(sourceId) && targetGraph.facts.get(sourceId);
+        if (!previous?.narrative || !previous.shortId) {
+            delete fact.narrative;
+            warnings.push(`事实 ${id} 的伏笔引用 ${ref} 缺失或重号，已保留事实并跳过关联`);
+        } else {
+            fact.narrative.key = previous.shortId;
+        }
     }
 
     // 续写的各段在 JSON 中可能乱序。批量授权前用末段的规范名恢复该楼在场人。
@@ -585,39 +697,7 @@ export async function importGraphJson(text, targetGraph) {
     restorePersonaKnowledge(targetGraph, personas, warnings);
     for (const [owner, relations] of pendingRelations) restoreRelations(targetGraph, owner, relations);
     for (const p of personas) restoreRelations(targetGraph, targetGraph.personas.get(p.id), p.relations);
-    if (commitments.length && targetGraph.commitments) {
-        const reserved = new Set(commitments.map(c => c?.id));
-        for (const c of commitments) {
-            if (!c || typeof c !== 'object' || !c.content) continue;
-            const at = Number.isInteger(Number(c.createdAtMsg)) ? Number(c.createdAtMsg) : 0;
-            const knowers = (Array.isArray(c.knowers) ? c.knowers : [])
-                .map(k => targetGraph.resolveRelationTarget(k, at, { legacy: true }))
-                .filter(k => k && !targetGraph.findExcludedNpc?.(k))
-                .map(k => targetGraph.personas.has(k) ? k : targetGraph.ensureNpc(k, k)).filter(Boolean);
-            if (!knowers.length) continue;
-            const rawId = (typeof c.id === 'string' && c.id.trim()) ? c.id.trim() : `cmt_imp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
-            const cid = availableImportId(rawId, reserved, id => {
-                const local = targetGraph.commitments.get(id);
-                return local && (local.createdAtMsg !== at || local.content !== c.content || (local.factId || null) !== (c.factId || null));
-            });
-            const ref = typeof c.externalRef === 'string' && c.externalRef || (cid !== rawId && rawId);
-            targetGraph.commitments.set(cid, {
-                id: cid,
-                ...(ref && { externalRef: ref }),
-                content: String(c.content),
-                knowers: [...new Set(knowers)],
-                withNpcs: [...new Set((Array.isArray(c.withNpcs) ? c.withNpcs : [])
-                    .map(n => targetGraph.resolveRelationTarget(n, at, { legacy: true })).filter(Boolean))],
-                triggerLocation: typeof c.triggerLocation === 'string' ? c.triggerLocation : '',
-                triggerTime: typeof c.triggerTime === 'string' ? c.triggerTime : '',
-                triggerItems: Array.isArray(c.triggerItems) ? [...c.triggerItems] : [],
-                status: ['open', 'fulfilled', 'cancelled'].includes(c.status) ? c.status : 'open',
-                createdAtMsg: at,
-                resolvedAtMsg: c.resolvedAtMsg != null && Number.isInteger(Number(c.resolvedAtMsg)) ? Number(c.resolvedAtMsg) : null,
-                factId: c.factId ? String(c.factId) : null
-            });
-        }
-    }
+    if (commitments.length && targetGraph.commitments) restoreCommitments(targetGraph, commitments, warnings);
     if (targetGraph.personas.size) migrateTargets(targetGraph);
     if (payload.timeAnchor && typeof payload.timeAnchor === 'object' && !targetGraph.timeAnchor?.baseLabel) {
         targetGraph.timeAnchor = { ...payload.timeAnchor };

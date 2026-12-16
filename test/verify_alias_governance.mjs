@@ -1,3 +1,4 @@
+import {listNpcThreads} from '../narrative_threads.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -231,7 +232,7 @@ import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from '../haro_assets.js';
     let mountedActions = null;
     const context = { chatId: 'alias-e2e-chat', name2: '沈仁县·世界线收束V14.10', characters: [{ name: '沈仁县·世界线收束V14.10' }], chat };
     const sandbox = {
-        ...backfill, ...ghostHide, ...backendSync, ...transamBridge, ...providerApi, ...providerVault, ...providerSave, ...memoryAudit, ...recallJudge,
+        listNpcThreads, ...backfill, ...ghostHide, ...backendSync, ...transamBridge, ...providerApi, ...providerVault, ...providerSave, ...memoryAudit, ...recallJudge,
         generateSummary: async () => '{}',
         importGraphJsonImpl: graphIo.importGraphJson,
         exportGraphJsonImpl: graphIo.exportGraphJson,

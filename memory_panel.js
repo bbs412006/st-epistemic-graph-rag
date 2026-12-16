@@ -93,6 +93,7 @@ let selectedPersonaId = '';
 let panelPersonaKey = '';
 let personaPage = 0;
 let relationEdit = null;
+let commitmentEdit = null;
 let matrixSection = 'knowledge';
 let relationFloor = null;
 let relationFocusId = '';
@@ -128,6 +129,13 @@ function sourceTypeLabel(sourceType, sourceId, persona) {
     if (sourceType === 'RUMOR_FALSE') return `轻信传言${sourceNpc ? `(${sourceNpc})` : ''}`;
     if (sourceType === 'HEARSAY') return `听闻转述${sourceNpc ? `(${sourceNpc})` : ''}`;
     return sourceType || '已知';
+}
+
+function queryBoostLabels(b) {
+    const labels = [];
+    if (Number.isFinite(b.turnBoost) && b.turnBoost > 0) labels.push('本轮提问+' + b.turnBoost);
+    if (Number.isFinite(b.referenceBoost) && b.referenceBoost > 0) labels.push('近期指代+' + b.referenceBoost);
+    return labels;
 }
 
 function formatProbeStatus(raw) {
@@ -474,6 +482,184 @@ function roleRelationsHtml(inspector, from, relations, locked) {
 }
 
 
+const commitmentStatuses = {
+    open: '待兑现', progress: '进行中', partial: '部分履行',
+    fulfilled: '已兑现', cancelled: '已取消', breached: '已失约'
+};
+const closedCommitment = c => ['fulfilled', 'cancelled', 'breached'].includes(c.status);
+const threadStatus = t => t.status === 'resolved' ? '已揭晓' : t.dormant ? '休眠' :
+    t.status === 'partial' ? '部分揭晓' : t.status === 'progress' ? '有进展' : '未解';
+
+function commitmentEditorHtml() {
+    return `<dialog class="egm-rel-editor" data-state="commitmentEditor" aria-labelledby="egm-commitment-title" hidden>
+      <div class="egm-rel-editor-grid">
+        <strong class="egm-section-title" id="egm-commitment-title"></strong>
+        <label class="egm-meta-field"><span>约定内容</span>
+          <textarea class="text_pole" data-cmt-field="content" rows="3" maxlength="180" placeholder="在老茶馆交还铜钥匙"></textarea>
+        </label>
+        <label class="egm-meta-field" data-cmt-status><span>进度</span>
+          <select class="text_pole" data-cmt-field="status">${Object.entries(commitmentStatuses)
+            .map(([k, label]) => `<option value="${k}">${label}</option>`).join('')}</select>
+        </label>
+        <div class="egm-rel-pair">
+          <label class="egm-meta-field"><span>时间</span>
+            <input class="text_pole" data-cmt-field="triggerTime" maxlength="48" placeholder="明晚八点">
+          </label>
+          <label class="egm-meta-field"><span>地点</span>
+            <input class="text_pole" data-cmt-field="triggerLocation" maxlength="48" placeholder="老茶馆">
+          </label>
+        </div>
+        <label class="egm-meta-field"><span>关联物品 · 用逗号分隔</span>
+          <input class="text_pole" data-cmt-field="triggerItems" placeholder="铜钥匙、旧地图">
+        </label>
+        <label class="egm-meta-field"><span>前置条件</span>
+          <input class="text_pole" data-cmt-field="condition" maxlength="120" placeholder="找到失主">
+        </label>
+        <small role="status" data-cmt-message></small>
+        <div class="egm-actions">
+          <button type="button" class="menu_button egm-btn-sm" data-action="cancelCommitment">取消</button>
+          <button type="button" class="menu_button egm-btn-sm egm-btn-primary" data-action="saveCommitment">保存</button>
+        </div>
+      </div>
+    </dialog>`;
+}
+
+function closeCommitmentEditor() {
+    const dlg = commitmentEdit?.dlg;
+    commitmentEdit = null;
+    if (!dlg) return;
+    if (dlg.open) dlg.close?.();
+    dlg.hidden = true;
+    dlg.querySelectorAll('[data-cmt-field]').forEach(el => { el.value = ''; });
+    dlg.querySelector('#egm-commitment-title').textContent = '';
+    dlg.querySelector('[data-cmt-message]').textContent = '';
+}
+
+function commitmentScope(inspector, owner) {
+    return JSON.stringify([inspector.chatId, owner, inspector.persona?.id, inspector.roleFloor,
+        inspector.graphVersion, actions.commitmentStamp?.()]);
+}
+
+function openCommitmentEditor(id) {
+    const dlg = root()?.querySelector('[data-state="commitmentEditor"]');
+    const { inspector, running } = actions.getState();
+    const owner = selectedPersonaId || selectedNpcId;
+    if (!owner || running || !dlg || commitmentEdit || inspector.chatId !== roleChat) return;
+    const person = selectedPersonaId ? actions.inspectPersona?.({specialOnly:true}) : readRole(inspector, owner);
+    if (!person || (selectedPersonaId && person.id !== owner)) return;
+    const current = id ? person.commitments?.find(c => c.id === id) : null;
+    if (id && !current) return setNotice('约定已变化，请重新打开。', 'warn');
+    const name = selectedPersonaId ? person.name : inspector.npcs.find(n => n.id === owner)?.name || owner;
+    commitmentEdit = {dlg, owner, current, scope:commitmentScope(inspector, owner)};
+    dlg.querySelector('#egm-commitment-title').textContent = name + (current ? ' · 编辑约定' : ' · 新增约定');
+    dlg.querySelector('[data-cmt-status]').hidden = !current;
+    for (const el of dlg.querySelectorAll('[data-cmt-field]')) {
+        const key = el.dataset.cmtField;
+        el.value = key === 'triggerItems' ? (current?.triggerItems || []).join('、') :
+            current?.[key] || (key === 'status' ? 'open' : '');
+    }
+    dlg.querySelector('[data-cmt-message]').textContent = '仅更新本人认知。改期请同步修改内容和时间。';
+    dlg.hidden = false;
+    dlg.showModal?.();
+    dlg.querySelector('[data-cmt-field="content"]').focus?.();
+}
+
+async function submitCommitment() {
+    const editing = commitmentEdit;
+    if (!editing || editing.pending) return;
+    const {dlg, owner, scope, current} = editing;
+    const {inspector, running} = actions.getState();
+    if (scope !== commitmentScope(inspector, selectedPersonaId || selectedNpcId)) {
+        closeCommitmentEditor();
+        refreshMemoryPanel();
+        return setNotice('聊天、角色或记忆已变化，请重新打开约定。', 'warn');
+    }
+    const message = dlg.querySelector('[data-cmt-message]');
+    const read = key => dlg.querySelector(`[data-cmt-field="${key}"]`).value.trim();
+    const warn = text => { message.textContent = text; };
+    if (running) return warn('请等待记忆任务结束。');
+    if (!read('content')) return warn('请填写约定内容。');
+    const items = [...new Set(read('triggerItems').split(/[,，、]/).map(v => v.trim()).filter(Boolean))];
+    if (items.length > 6 || items.some(v => v.length > 32)) return warn('最多填写 6 件物品，每件最多 32 字。');
+    const patch = {};
+    for (const key of ['content', 'triggerTime', 'triggerLocation', 'condition']) {
+        if (read(key) !== (current?.[key] || '')) patch[key] = read(key);
+    }
+    if (JSON.stringify(items) !== JSON.stringify(current?.triggerItems || [])) patch.triggerItems = items;
+    const status = read('status');
+    if (current && current.status === status && !Object.keys(patch).length) return closeCommitmentEditor();
+    editing.pending = true;
+    try {
+        const saved = current ? await actions.resolveCommitment(current.id, status, patch, owner) :
+            await actions.addCommitment({...patch, knowers: [owner]});
+        if (editing !== commitmentEdit) return;
+        if (!saved) return warn('约定未保存，请检查聊天和当前楼层。');
+        closeCommitmentEditor();
+        roleDetails.clear();
+        refreshMemoryPanel();
+        setNotice(current ? '已更新约定。' : '已记录约定。', 'ok');
+    } catch (error) {
+        message.textContent = error?.message || '未能保存约定，请重试。';
+    } finally {
+        editing.pending = false;
+    }
+}
+
+function commitmentRow(c, owner, inspector, locked) {
+    const done = closedCommitment(c);
+    const update = c.updatedAtMsg ?? c.resolvedAtMsg;
+    const times = [Number.isInteger(c.createdAtMsg) && `第 ${c.createdAtMsg} 楼`,
+        Number.isInteger(update) && update !== c.createdAtMsg && `第 ${update} 楼更新`];
+    const triggers = [c.triggerTime, c.triggerLocation, ...(c.triggerItems || []), c.condition];
+    const people = (c.withNpcs || []).filter(id => id !== owner).map(id => personLabel(id, inspector.persona));
+    const note = [people.length && '与' + people.join('、'), ...triggers].filter(Boolean).join(' · ');
+    const label = commitmentStatuses[c.status] || '待兑现';
+    const attrs = `data-cmt-id="${escapeHtml(c.id)}" data-owner="${escapeHtml(owner)}" ${locked ? 'disabled' : ''}`;
+    return `<div class="egm-follow-entry">
+      <div class="egm-follow-copy">
+        <div><span class="egm-ta-pill ${c.status === 'fulfilled' ? 'is-ok' : done ? '' : 'is-warn'}">${escapeHtml(label)}</span>
+          <small>${times.filter(Boolean).join(' · ')}</small></div>
+        <div>${escapeHtml(c.content)}</div>
+        ${note ? `<small>${escapeHtml(note)}</small>` : ''}
+      </div>
+      <div class="egm-actions">
+        <button type="button" class="menu_button egm-btn-sm" data-action="editCommitment" ${attrs}>编辑</button>
+        <button type="button" class="menu_button egm-btn-sm" data-action="resolveCommitment" ${attrs}
+          data-status="${done ? 'open' : 'fulfilled'}">${done ? '重开' : '兑现'}</button>
+      </div>
+    </div>`;
+}
+
+function threadRow(t, owner) {
+    const when = [Number.isInteger(t.floor) && `第 ${t.floor} 楼`,
+        Number.isInteger(t.learnedAtMsg) && t.learnedAtMsg !== t.floor && `第 ${t.learnedAtMsg} 楼获知`];
+    return `<div class="egm-follow-entry">
+      <div class="egm-follow-copy">
+        <div><span class="egm-ta-pill ${t.dormant ? '' : t.status === 'resolved' ? 'is-ok' : 'is-accent'}">线索 · ${threadStatus(t)}</span>
+          <small>${when.filter(Boolean).join(' · ')}</small></div>
+        <div>${escapeHtml(t.content)}</div>
+      </div>
+      <button type="button" class="egm-pill-btn" data-action="matrixFocusRole"
+        data-npc-id="${escapeHtml(owner)}" data-fact-id="${escapeHtml(t.factId)}">矩阵</button>
+    </div>`;
+}
+
+function renderFollowups(node, data, inspector, owner, locked) {
+    const scope = roleKey(inspector.chatId, owner);
+    const expanded = node.dataset.scope === scope && node.querySelector('details')?.open;
+    node.dataset.scope = scope;
+    const active = [], closed = [];
+    for (const c of data?.commitments || []) {
+        (closedCommitment(c) ? closed : active).push(commitmentRow(c, owner, inspector, locked));
+    }
+    for (const t of data?.threads || []) {
+        (t.status === 'resolved' ? closed : active).push(threadRow(t, owner));
+    }
+    node.innerHTML = active.join('') + (closed.length ? `<details class="egm-follow-closed" ${expanded ? 'open' : ''}>
+        <summary>已结束 · ${closed.length} 条</summary><div class="egm-cmt-list">${closed.join('')}</div>
+      </details>` : '') || '<div class="egm-hint-text">暂无已知约定或线索。</div>';
+}
+
 function memoriesTabHtml() {
     return `<section class="egm-tabpanel" data-tabpanel="memories" role="tabpanel">
       <div class="egm-settings-card egm-add-npc-card" data-wb="npcManagement" data-open="${addNpcOpen ? 'true' : 'false'}">
@@ -602,16 +788,10 @@ function memoriesTabHtml() {
 
           <div class="egm-settings-card egm-profile-card" data-wb="npcCommitmentsBox">
             <div class="egm-profile-head">
-              <strong class="egm-section-title">待兑现约定 / 伏笔（主动唤醒）</strong>
-              <span class="egm-hint-text" style="margin:0;font-size:11.5px;">抵达约定地点/时间/人物时自动提醒</span>
+              <strong class="egm-section-title">约定与伏笔</strong>
+              <button class="menu_button egm-btn-sm" type="button" data-action="addCommitment">＋ 新增约定</button>
             </div>
             <div class="egm-cmt-list" data-wb="npcCommitmentsList"></div>
-            <div class="egm-cmt-form">
-              <input class="text_pole egm-cmt-content-input" type="text" data-cmt-field="content" placeholder="约定内容（如：明晚在老茶馆交还铜钥匙）">
-              <input class="text_pole" type="text" data-cmt-field="triggerLocation" placeholder="触发地点（可选）">
-              <input class="text_pole" type="text" data-cmt-field="triggerTime" placeholder="触发时间（可选）">
-              <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="addCommitment">新增约定</button>
-            </div>
           </div>
 
           <div class="egm-settings-card egm-profile-card" data-wb="npcChaptersBox">
@@ -1162,6 +1342,17 @@ function settingsTabHtml(state = {}) {
             <input class="text_pole" type="number" min="400" max="32000" step="100" data-config-field="maxPromptChars" value="${escapeHtml(maxPromptChars)}">
           </label>
         </div>
+        <div class="egm-settings-grid">
+          <label class="egm-checkbox-inline">
+            <input type="checkbox" data-config-field="autoCommitments" ${s.autoCommitments !== false ? 'checked' : ''}>
+            自动跟进约定
+          </label>
+          <label class="egm-field">
+            <span>同一约定提醒间隔（楼）</span>
+            <input class="text_pole" type="number" min="0" max="100" step="1" data-config-field="commitmentCooldown" value="${escapeHtml(s.commitmentCooldown ?? 5)}">
+            <small>0 表示不限间隔。进展有变化时可提前提醒。</small>
+          </label>
+        </div>
         <div class="egm-settings-grid" style="margin-top:8px;">
           <label class="egm-field">
             <span>正文提取标签（填标签名自动匹配标签对 · 省 Token）</span>
@@ -1473,6 +1664,7 @@ function panelHtml(state = {}) {
         ${settingsTabHtml(state)}
       </div>
       ${relationEditorHtml()}
+      ${commitmentEditorHtml()}
     </div>`;
 }
 
@@ -1721,8 +1913,8 @@ function changeRoleDraft(panel, chatId, npcId) {
     if (npcId && !roleDrafts.has(key)) roleDrafts.set(key, { key, chatId, npcId, fields: new Map(), edits: new Map() });
     shownRole = npcId ? roleDrafts.get(key) : null;
     addFactOpen = Boolean(shownRole?.addOpen);
-    panel.querySelectorAll('[data-add-fact], [data-rel-field], [data-cmt-field], [data-role-state]').forEach(el => {
-        const attr = ['addFact', 'relField', 'cmtField', 'roleState'].find(k => el.dataset[k]);
+    panel.querySelectorAll('[data-add-fact], [data-rel-field], [data-role-state]').forEach(el => {
+        const attr = ['addFact', 'relField', 'roleState'].find(k => el.dataset[k]);
         if (!attr) return;
         const id = attr + '/' + el.dataset[attr];
         const checked = id === 'addFact/isSecret';
@@ -1739,6 +1931,7 @@ function syncRoleChat(panel, inspector) {
     const chatId = inspector.chatId || '';
     if (roleChat === chatId) return;
     closeRelationEditor();
+    closeCommitmentEditor();
     changeRoleDraft(panel, '', '');
     selectPanelRole('', inspector);
     updatePersonaPill(panel, null);
@@ -1820,10 +2013,11 @@ function renderPersona(panel, state) {
         ${data.description ? `<div class="egm-persona-text">${esc(data.description)}</div>`
             : '<div class="egm-hint-text">可在酒馆的用户角色设置中填写人物介绍。</div>'}`;
     relations.innerHTML = roleRelationsHtml(state.inspector, data.id, data.relations, state.running);
-    const items = data.commitments || [];
+    const items = (data.commitments || []).filter(c => !closedCommitment(c));
     const promises = items.length ? `<div class="egm-cmt-list" data-wb="personaCommitments">${items.map(c =>
-        `<div class="egm-cmt-row"><span class="egm-badge">待兑现</span><span>${esc(c.content)}</span></div>`
+        commitmentRow(c, data.id, state.inspector, state.running)
     ).join('')}</div>` : '';
+    const threads = new Map((data.threads || []).map(t => [t.factId,t]));
     // Group by learning time. A much earlier fact first reported today belongs
     // here, with the wording heard by this Persona, not the original account.
     const grouped = new Map();
@@ -1849,7 +2043,8 @@ function renderPersona(panel, state) {
             ${records.map(item => `<div class="egm-persona-memory" data-fact-card="${esc(item.factId)}">
               <div class="egm-persona-text">${esc(item.distortedContent || item.content)}</div>
               <div class="egm-profile-head"><small>${esc([
-                kinds.length > 1 && item.kind, sourceTypeLabel(item.sourceType, item.sourceNpc, data),
+                kinds.length > 1 && item.kind, threads.has(item.factId) && threadStatus(threads.get(item.factId)),
+                sourceTypeLabel(item.sourceType, item.sourceNpc, data),
                 item.status === 'disputed' && matrixStatusLabel(item.status), item.shortId
               ].filter(Boolean).join(' · '))}</small>
               <button type="button" class="egm-pill-btn" data-action="matrixFocusRole" data-npc-id="${esc(data.id)}" data-fact-id="${esc(item.factId)}" data-short-id="${esc(item.shortId)}">矩阵</button></div>
@@ -2082,32 +2277,9 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             }).join('') : '<div class="egm-hint-text">尚无心境记录。</div>';
         }
         const cmtListNode = panel.querySelector('[data-wb="npcCommitmentsList"]');
-        if (cmtListNode) {
-            const cmts = Array.isArray(inspected?.commitments) ? inspected.commitments : [];
-            cmtListNode.innerHTML = cmts.length
-                ? cmts.map(c => {
-                    const statusLbl = c.status === 'fulfilled' ? '✓ 已兑现' : (c.status === 'cancelled' ? '✕ 已作废' : '⏳ 待兑现');
-                    const statusCls = c.status === 'fulfilled' ? 'is-ok' : (c.status === 'cancelled' ? '' : 'is-warn');
-                    const triggers = [
-                        c.triggerLocation ? `📍${c.triggerLocation}` : '',
-                        c.triggerTime ? `🕒${c.triggerTime}` : ''
-                    ].filter(Boolean).join(' ');
-                    return `<div class="egm-cmt-row ${c.status !== 'open' ? 'is-resolved' : ''}">
-                      <div class="egm-cmt-main">
-                        <span class="egm-ta-pill ${statusCls}">${statusLbl}</span>
-                        <span>${escapeHtml(c.content)}</span>
-                        ${triggers ? `<span class="egm-hint-text" style="margin:0;">${escapeHtml(triggers)}</span>` : ''}
-                      </div>
-                      <div class="egm-actions">
-                        ${c.status === 'open'
-                            ? `<button type="button" class="menu_button egm-btn-sm" data-action="resolveCommitment" data-cmt-id="${escapeHtml(c.id)}" data-status="fulfilled">✓ 兑现</button>
-                               <button type="button" class="menu_button egm-btn-sm" data-action="resolveCommitment" data-cmt-id="${escapeHtml(c.id)}" data-status="cancelled">✕ 作废</button>`
-                            : `<button type="button" class="menu_button egm-btn-sm" data-action="resolveCommitment" data-cmt-id="${escapeHtml(c.id)}" data-status="open">重开</button>`}
-                      </div>
-                    </div>`;
-                }).join('')
-                : '<div class="egm-hint-text" style="margin:0;">该角色暂无待兑现约定或伏笔。</div>';
-        }
+        const addPromise = panel.querySelector('[data-action="addCommitment"]');
+        if (addPromise) addPromise.disabled = Boolean(blocked);
+        if (cmtListNode) renderFollowups(cmtListNode, inspected, inspector, selectedNpcId, blocked);
         const chapListNode = panel.querySelector('[data-wb="npcChaptersList"]');
         if (chapListNode) {
             const chaps = Array.isArray(inspected?.chapters) ? inspected.chapters : [];
@@ -2405,6 +2577,12 @@ async function saveSettingsFromPanel(sourceEl = null) {
         if (el) { rv2Patch[k] = Boolean(el.checked); hasRv2El = true; }
     }
     if (hasRv2El) patch.recallV2 = rv2Patch;
+    if (sourceEl?.dataset?.configField === 'autoCommitments') patch.autoCommitments = Boolean(sourceEl.checked);
+    if (sourceEl?.dataset?.configField === 'commitmentCooldown') {
+        const value = sourceEl.value.trim();
+        patch.commitmentCooldown = /^\d+$/.test(value) ? Math.min(100, Number(value)) : 5;
+        sourceEl.value = String(patch.commitmentCooldown);
+    }
 
     // Do not save a hidden, stale fallback when the user edits another field.
     for (const key of ['transamWindowOwner', 'recentWindowSize', 'autoHideCoveredFloors']) {
@@ -2897,37 +3075,35 @@ async function handleClick(event) {
             }
             return;
         }
-        if (action === 'addCommitment') {
-            if (!selectedNpcId || typeof actions?.addCommitment !== 'function') return;
-            const box = panel?.querySelector('[data-wb="npcCommitmentsBox"]');
-            const contentEl = box?.querySelector('[data-cmt-field="content"]');
-            const locEl = box?.querySelector('[data-cmt-field="triggerLocation"]');
-            const timeEl = box?.querySelector('[data-cmt-field="triggerTime"]');
-            const content = String(contentEl?.value || '').trim();
-            if (!content) { setNotice('请填写约定/伏笔内容', 'warn'); return; }
-            const owner = shownRole;
-            const values = [contentEl, locEl, timeEl].map(el => el?.value);
-            await actions.addCommitment({
-                content,
-                knowers: [selectedNpcId],
-                triggerLocation: String(locEl?.value || '').trim(),
-                triggerTime: String(timeEl?.value || '').trim()
-            });
-            if (owner !== shownRole) return;
-            [contentEl, locEl, timeEl].forEach((el, i) => {
-                if (el && el.value === values[i]) el.value = '';
-            });
-            setNotice(`✓ 已为「${selectedNpcId}」登记待兑现约定`, 'ok');
-            refreshMemoryPanel();
+        if (action === 'addCommitment' || action === 'editCommitment') {
+            if (action === 'addCommitment' || button.dataset.owner === (selectedPersonaId || selectedNpcId)) {
+                openCommitmentEditor(button.dataset.cmtId);
+            }
+            return;
+        }
+        if (action === 'cancelCommitment') {
+            closeCommitmentEditor();
+            return;
+        }
+        if (action === 'saveCommitment') {
+            await submitCommitment();
             return;
         }
         if (action === 'resolveCommitment') {
-            const cmtId = button.dataset.cmtId || '';
-            const nextStatus = button.dataset.status || 'fulfilled';
-            if (!cmtId || typeof actions?.resolveCommitment !== 'function') return;
-            await actions.resolveCommitment(cmtId, nextStatus);
-            setNotice(nextStatus === 'fulfilled' ? '✓ 约定已标记兑现' : (nextStatus === 'cancelled' ? '约定已作废' : '已重新打开约定'), 'ok');
-            refreshMemoryPanel();
+            const {cmtId, status, owner} = button.dataset;
+            if (!cmtId || button.disabled || owner !== (selectedPersonaId || selectedNpcId)) return;
+            const chatId = roleChat;
+            button.disabled = true;
+            try {
+                const saved = await actions.resolveCommitment(cmtId, status, {}, owner);
+                if (chatId !== roleChat || owner !== (selectedPersonaId || selectedNpcId)) return;
+                if (!saved) return setNotice('约定未更新，请检查聊天和当前楼层。', 'warn');
+                roleDetails.clear();
+                refreshMemoryPanel();
+                setNotice(status === 'fulfilled' ? '已标记兑现。' : '已重新打开约定。', 'ok');
+            } finally {
+                button.disabled = false;
+            }
             return;
         }
         if (action === 'consolidateNpcChapters') {
@@ -2999,7 +3175,7 @@ async function handleClick(event) {
             const listHtml = items.length
                 ? items.slice(0, 10).map((it, i) => {
                     const b = it.scoreBreakdown || {};
-                    const extra = [];
+                    const extra = queryBoostLabels(b);
                     if (b.learnedTriggerHit) extra.push('学词+0.12');
                     if (b.noisePenalty > 0) extra.push(`降噪-${b.noisePenalty}`);
                     return `<div class="egm-pg-item"><span>#${i + 1} [第${it.messageId}楼 · 分${(Number(it.score) || 0).toFixed(3)}${extra.length ? ` · ${extra.join('/')}` : ''}] ${escapeHtml(it.effectiveText || '')}</span></div>`;
@@ -3854,6 +4030,11 @@ function bindPanel() {
     panel.querySelector('[data-state="relationEditor"]')?.addEventListener?.('cancel', event => {
         event.preventDefault();
         closeRelationEditor();
+    });
+
+    panel.querySelector('[data-state="commitmentEditor"]')?.addEventListener?.('cancel', event => {
+        event.preventDefault();
+        closeCommitmentEditor();
     });
 
     panel.addEventListener('keydown', event => {
@@ -5288,6 +5469,7 @@ function renderLogsTab() {
                 if (b.salience != null && b.salience > 0) breakdownChips.push(`重${b.salience}`);
                 if (b.strength != null && b.strength > 0) breakdownChips.push(`强${b.strength}`);
                 if (b.fromEpisode && b.episodeBoost > 0) breakdownChips.push(`段+${b.episodeBoost}`);
+                breakdownChips.push(...queryBoostLabels(b));
                 if (b.anchorBoost > 0) breakdownChips.push('线索+' + b.anchorBoost);
                 if (b.pathBoost > 0) {
                     const via = {episode:'相邻事件', entity:'共享实体', chain:'多跳关联'}[b.pathKind];
@@ -5383,6 +5565,7 @@ export function refreshMemoryPanel() {
     panelPersonaKey = identity;
     if (changedIdentity) {
         closeRelationEditor();
+        closeCommitmentEditor();
         clearPersonaDetails(panel);
         updatePersonaPill(panel, null);
         personaPage = 0;
@@ -5517,6 +5700,8 @@ export function refreshMemoryPanel() {
     syncBackfillPreview(panel, state);
     const importTaSubBtn = panel.querySelector('[data-state="importTransamSubApi"]');
     if (importTaSubBtn) importTaSubBtn.hidden = !state.transamSubApi;
+    syncField('autoCommitments', s.autoCommitments !== false, true);
+    syncField('commitmentCooldown', s.commitmentCooldown ?? 5);
     syncField('autoJudgeRecall', Boolean(s.autoJudgeRecall), true);
     syncField('autoApplyJudgeFeedback', s.autoApplyJudgeFeedback !== false, true);
     const taConflictAlert = panel.querySelector('[data-state="transamConflictAlert"]');
@@ -5733,6 +5918,7 @@ export function openMemoryCenter(initialTab = 'memories') {
         },
         onClose: () => {
             closeRelationEditor();
+            closeCommitmentEditor();
             profileEditors.get(root()?.querySelector('[data-wb="npcProfileCard"]'))?.observer?.disconnect();
             resetMatrixSession('');
             clearRoleWorkbench();

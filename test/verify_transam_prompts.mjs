@@ -169,7 +169,7 @@ function verifyMainline(original) {
         assert.match(rule, /仍按实填 present 和 userPresent/);
         const schema = JSON.parse(rule.split('\n').find(s => s.startsWith('{"present"')));
         assert.equal(schema.facts[0].supersedesFactId, null);
-        for (const key of ['sourceType','sourceNpc','distortedContent','noticedCue','basisFactIds']) {
+        for (const key of ['sourceType','sourceNpc','distortedContent','noticedCue','basisFactIds','quote']) {
             assert.ok(Object.hasOwn(schema.grants[0],key));
         }
         for (const key of ['profilePatches','relations','commitments']) assert.ok(rule.includes(key + ':['));

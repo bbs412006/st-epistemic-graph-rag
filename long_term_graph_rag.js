@@ -12,6 +12,11 @@ import {
 } from './persona_knowledge.js';
 import { EDGE_PRIORITY, historyOf, knowledgeAsOf, rebuildKnowledge, addEvidence, removeEvidence, shiftEvidence, cloneEvidence } from './knowledge_history.js';
 import { knowledgeStatus, knowledgeView } from './knowledge_view.js';
+import { normalizeNarrative, wakeNpcThreads, threadHint } from './narrative_threads.js';
+import {
+    normalizeCommitment, appendCommitment, pendingCommitment, commitmentAt, rebaseCommitment,
+    remapCommitmentPeople, remapCommitmentBranch, snapshotCommitments
+} from './commitment_history.js';
 import { mergeRelationHistory, readRelation, relationAt, writeRelation, rebaseRelation } from './relation_history.js';
 import {
     readRoleStates, importRoleStates, roleStatesAt, setRoleState, addStoryStates, selectRoleStates
@@ -23,6 +28,7 @@ import {
     DEFAULT_RECALL_V2_OPTIONS,
     RECALL_V2_WEIGHTS,
     normalizeRecallV2Options,
+    detectAnaphoraQuery,
     buildRecallQuerySignals,
     selectWithMMR,
     buildRecallStrengthIndex,
@@ -576,10 +582,8 @@ export function formatChronologicalLabel(fact, edge, currentStoryTime = '', curr
 
 function normalizeNarrativeFields(f) {
     const out = {};
-    const n = f.narrative;
-    if (n && typeof n.key === 'string' && n.key.trim() && ['open', 'resolved'].includes(n.status)) {
-        out.narrative = { key: n.key.trim().slice(0, 120), status: n.status, importance: Math.max(1, Math.min(3, Number(n.importance) || 1)) };
-    }
+    const narrative = normalizeNarrative(f.narrative);
+    if (narrative) out.narrative = narrative;
     const s = f.state;
     if (s && ['entity', 'field', 'value'].every(k => typeof s[k] === 'string' && s[k].trim())) {
         out.state = { entity: s.entity.trim().slice(0, 120), field: s.field.trim().slice(0, 120), value: s.value.trim().slice(0, 500) };
@@ -1119,14 +1123,7 @@ export class LongTermEpistemicGraph {
 
         for (const row of this.roleStates) if (row.npcId === srcId) row.npcId = dstId;
         // 1.7 合并承诺/伏笔账本中的知情者与立约对象引用
-        for (const cmt of this.commitments.values()) {
-            if (Array.isArray(cmt.knowers) && cmt.knowers.includes(srcId)) {
-                cmt.knowers = [...new Set(cmt.knowers.map(x => (x === srcId ? dstId : x)))];
-            }
-            if (Array.isArray(cmt.withNpcs) && cmt.withNpcs.includes(srcId)) {
-                cmt.withNpcs = [...new Set(cmt.withNpcs.map(x => (x === srcId ? dstId : x)))];
-            }
-        }
+        for (const cmt of this.commitments.values()) remapCommitmentPeople(cmt,id=>id===srcId ? dstId : id);
 
         // 2. 合并认知边（先保留源边快照以便迁移兼容的阶段结晶；同事实优先保留高优先级且无失真的边）
         if (!this.knowledgeEdges.has(dstId)) this.knowledgeEdges.set(dstId, new Map());
@@ -1242,9 +1239,7 @@ export class LongTermEpistemicGraph {
                         .map(([a, b, op]) => [a === srcId ? dstId : a, b === srcId ? dstId : b, op])
                         .filter(([a, b]) => a !== b);
                 }
-                for (const cmt of snap.commitmentsCreated || []) {
-                    for (const k of ['knowers', 'withNpcs']) if (Array.isArray(cmt[k])) cmt[k] = replaceList(cmt[k]);
-                }
+                remapCommitmentBranch(snap,id=>id===srcId ? dstId : id);
                 if (Array.isArray(snap.events)) {
                     for (const [, ev] of snap.events) {
                         for (const field of ['participants', 'userMsgPresent', 'trackedNpcs']) {
@@ -1403,14 +1398,10 @@ export class LongTermEpistemicGraph {
             if (isSelectedNpc(npcId, null)) this.knowledgeEdges.delete(npcId);
         }
         this.roleStates = this.roleStates.filter(row => !isSelectedNpc(row.npcId));
-        for (const [cid, cmt] of [...this.commitments.entries()]) {
-            if (!Array.isArray(cmt?.knowers)) continue;
-            const keptKnowers = cmt.knowers.filter(kn => !isSelectedNpc(kn, null));
-            if (keptKnowers.length === 0) {
-                this.commitments.delete(cid);
-            } else if (keptKnowers.length !== cmt.knowers.length) {
-                cmt.knowers = keptKnowers;
-            }
+        const keepPerson = id=>isSelectedNpc(id,null) ? null : id;
+        for (const [cid,cmt] of this.commitments) {
+            remapCommitmentPeople(cmt,keepPerson);
+            if (!cmt.knowers.length) this.commitments.delete(cid);
         }
         for (const branches of this.swipeBranches.values()) {
             for (const snap of branches.values()) {
@@ -1420,11 +1411,7 @@ export class LongTermEpistemicGraph {
                 if (Array.isArray(snap.relationOps)) {
                     snap.relationOps = snap.relationOps.filter(([a, b]) => !isSelectedNpc(a) && !isSelectedNpc(b));
                 }
-                if (Array.isArray(snap.commitmentsCreated)) {
-                    snap.commitmentsCreated = snap.commitmentsCreated
-                        .map(c => ({ ...c, knowers: (Array.isArray(c?.knowers) ? c.knowers : []).filter(kn => !isSelectedNpc(kn, null)) }))
-                        .filter(c => c.knowers.length > 0);
-                }
+                remapCommitmentBranch(snap,keepPerson);
             }
         }
         updateAllBeliefs(this, row => isSelectedNpc(row.npcId) || isSelectedNpc(row.targetNpcId) ? null : row);
@@ -2055,6 +2042,19 @@ export class LongTermEpistemicGraph {
             }
         }
         redirectPersonaEvidence(this, drop.id, keep.id);
+        // The retained duplicate is now the source of every affected version.
+        const move = v => { if (v?.factId === drop.id) v.factId = keep.id; };
+        const redirect = c => {
+            move(c);
+            for (const version of c.history || []) move(version);
+        };
+        for (const c of this.commitments.values()) redirect(c);
+        for (const branches of this.swipeBranches.values()) for (const snap of branches.values()) {
+            const own = snap.facts?.find(([id])=>id===drop.id)?.[1];
+            if (own && (own.messageId!==drop.messageId || own.content!==drop.content)) continue;
+            for (const c of snap.commitmentsCreated || []) redirect(c);
+            for (const row of snap.commitmentsResolved || []) move(row.version);
+        }
         updateAllBeliefs(this, row => row.factId === drop.id ? { ...row, factId: keep.id } : row);
         return this.removeFact(drop.id);
     }
@@ -2498,6 +2498,7 @@ export class LongTermEpistemicGraph {
         triggerItems = [],
         createdAtMsg = 0,
         factId = null,
+        condition = '', createdStoryTime, quote = '', source = 'manual',
         allowOverwrite = false
     } = {}) {
         const cleanContent = sanitizeProfileText(content, 180);
@@ -2540,102 +2541,171 @@ export class LongTermEpistemicGraph {
             resolvedAtMsg: null,
             factId: factId ? String(factId) : null
         };
-        this.commitments.set(cmtId, record);
+        const saved = normalizeCommitment({...record,condition,quote,source,
+            createdStoryTime:createdStoryTime ?? this.calendarAt(floorNum,false)});
+        if (!saved) return null;
+        this.commitments.set(cmtId,saved);
         this.graphVersion++;
-        return record;
+        return commitmentAt(saved);
     }
 
-    resolveCommitment(commitmentId, { status = 'fulfilled', floor = null } = {}) {
-        let cmt = this.commitments.get(commitmentId);
-        if (!cmt && commitmentId) {
-            // 兼容通过模型短 externalRef 解析最近一条 open 约定
-            const matches = [...this.commitments.values()]
-                .filter(c => c.externalRef === commitmentId && c.status === 'open')
-                .sort((a, b) => b.createdAtMsg - a.createdAtMsg);
-            cmt = matches[0] || null;
+    resolveCommitment(commitmentId, {status = 'fulfilled', floor = null, knowers = null,
+        patch = {}, quote = '', factId = null, source = 'manual', inform = false, keepStatus = false} = {}) {
+        const c = this.commitments.get(commitmentId);
+        if (!c) return false;
+        const at = Number.isInteger(floor) ? floor : c.updatedAtMsg;
+        const audience = Array.isArray(knowers)
+            ? [...new Set(knowers.map(n=>this._relationOwner(n,at)).filter(Boolean))]
+            : commitmentAt(c,at)?.knowers;
+        if (!audience?.length) return false;
+        // A manual edit to one character's version cannot reveal another's changes.
+        const base = source === 'manual' && Array.isArray(knowers)
+            ? this.listCommitments({npcId:audience[0],atFloor:at}).find(item=>item.id===c.id)
+            : commitmentAt(c,at);
+        if (!base) return false;
+        const next = {...base, floor:at, status, knowers:audience, source, quote, factId, inform, keepStatus};
+        for (const field of ['content','triggerTime','triggerLocation','condition','triggerItems','createdStoryTime']) {
+            if (patch?.[field] !== undefined) next[field] = patch[field];
         }
-        if (!cmt) return false;
-        const nextStatus = ['open', 'fulfilled', 'cancelled'].includes(status) ? status : 'fulfilled';
-        cmt.status = nextStatus;
-        cmt.resolvedAtMsg = nextStatus === 'open' ? null : (Number.isInteger(floor) ? floor : cmt.resolvedAtMsg);
+        if (Array.isArray(patch?.withNpcs)) {
+            next.withNpcs = patch.withNpcs.map(n=>this.resolveRelationTarget(n,at)).filter(Boolean);
+        }
+        next.changed = Object.keys(patch || {}).filter(k=>patch[k] !== undefined);
+        const updated = appendCommitment(c,next);
+        if (!updated) return false;
+        this.commitments.set(c.id,updated);
         this.graphVersion++;
         return true;
     }
 
-    listCommitments({ status = 'all', npcId = '' } = {}) {
-        const resolved = npcId ? this._relationOwner(npcId) : '';
-        if (npcId && !resolved) return [];
-        return [...this.commitments.values()]
-            .filter(c => (status === 'all' || c.status === status) && (!resolved || c.knowers.includes(resolved)))
-            .sort((a, b) => (b.createdAtMsg - a.createdAtMsg) || String(a.id).localeCompare(String(b.id)));
+    listCommitments({status = 'all', npcId = '', atFloor = Infinity} = {}) {
+        const owner = npcId ? this._relationOwner(npcId) : '';
+        if (npcId && !owner) return [];
+        const allowed = v => {
+            if (!v.factId) return true;
+            const fact = this.facts.get(v.factId);
+            if (!fact || this.isFactSourceDeleted(fact) || fact.messageId > atFloor) return false;
+            if (!owner) return true;
+            if (fact.authorRevoked?.includes(owner)) return false;
+            const evidence = this.personas.get(owner)?.knowledge ?? this.knowledgeEdges.get(owner);
+            if (!evidence?.has(v.factId)) return v.source === 'manual' || v.source === 'legacy';
+            const edge = this._evidenceAt(owner,v.factId,atFloor,null,null,evidence);
+            if (!edge || edge.confidence===0 || edge.conflictRumor || edge.forgotten) return false;
+            if (v.inform && edge.sourceType === 'HEARSAY') {
+                const atReceipt = this._evidenceAt(owner,v.factId,v.floor,null,null,evidence);
+                return atReceipt?.sourceType === 'HEARSAY' && atReceipt.sourceNpc === edge.sourceNpc &&
+                    edge.distortedContent && atReceipt.distortedContent === edge.distortedContent &&
+                    v.quote.includes(edge.distortedContent);
+            }
+            return !edge.distortedContent && ['ACTOR','WITNESS'].includes(edge.sourceType);
+        };
+        const rows = [];
+        for (const c of this.commitments.values()) {
+            if (owner && !c.knowers.includes(owner)) continue;
+            const row = commitmentAt(c,atFloor,owner,allowed);
+            if (row && (status === 'all' || row.status === status)) rows.push(row);
+        }
+        return rows.sort((a,b)=>b.updatedAtMsg-a.updatedAtMsg || a.id.localeCompare(b.id));
     }
 
     getProactiveCommitmentsForNpc(npcId, context = {}) {
         const resolved = this.npcs.has(npcId) ? npcId : this.resolveNpcId(npcId);
-        if (!this.npcs.has(resolved) || !this.commitments.size) return [];
-        // 重新生成或查看早先的楼层时，之后才兑现的约定在当时仍待履行。
-        let atFloor = this.commitments;
-        for (const [id, c] of this.commitments) {
-            if (Number.isInteger(c.resolvedAtMsg) && c.resolvedAtMsg > context.currentMsgId) {
-                if (atFloor === this.commitments) atFloor = new Map(this.commitments);
-                atFloor.set(id, { ...c, status: 'open', resolvedAtMsg: null });
+        if (!this.npcs.has(resolved) || !this.commitments.size || context.autoCommitments === false) return [];
+        const atFloor = context.currentMsgId ?? Infinity;
+        const pending = this.listCommitments({npcId:resolved,atFloor}).filter(c=>pendingCommitment(c.status));
+        if (!pending.length) return [];
+        const persona = this.personas.get(this.activePersonaId);
+        const availableFacts = [];
+        // Conditions use the role's own active evidence, never all world facts.
+        if (pending.some(c=>c.condition)) {
+            for (const fid of this.knowledgeEdges.get(resolved)?.keys() || []) {
+                const edge = this._evidenceAt(resolved,fid,atFloor);
+                if (!edge || edge.distortedContent || edge.conflictRumor || !['ACTOR','WITNESS'].includes(edge.sourceType)) continue;
+                const fact = this.facts.get(fid);
+                if (fact && !this._isSupersededForViewer(fact,resolved,atFloor)) availableFacts.push(fact.content);
             }
         }
-        const persona = this.personas.get(this.activePersonaId);
-        return matchProactiveCommitments(atFloor, {
+        const results = matchProactiveCommitments(pending, {
             resolvedNpc: resolved,
             activePersonaId: persona?.id,
-            personaNames: persona ? [persona.name, ...persona.aliases].filter(n => n && !this.npcs.has(n)) : [],
-            currentMsgId: context.currentMsgId ?? Infinity,
+            personaNames: persona ? [persona.name,...persona.aliases].filter(n=>n&&!this.npcs.has(n)) : [],
+            currentMsgId: atFloor,
             queryText: context.queryText || '',
             presentNpcs: context.presentNpcs || [],
             currentLocation: context.currentLocation || '',
-            currentStoryTime: context.currentStoryTime ?? this.timeAnchor?.currentLabel ?? '',
-            maxResults: context.maxResults ?? 3
+            currentStoryTime: context.currentStoryTime ?? this.calendarAt(atFloor,false),
+            availableFacts, maxResults:pending.length
         });
+        const cooldown = context.commitmentCooldown ?? 5;
+        return results.filter(({commitment:c,signal}) => {
+            if (!cooldown || !signal || signal.split('+').includes('ask')) return true;
+            const seen = this.commitments.get(c.id).reminders || [];
+            return !seen.some(r=>r.npcId === resolved && r.floor > c.updatedAtMsg && r.floor <= atFloor &&
+                (signal === 'late' || atFloor - r.floor < cooldown) && signal.split('+').every(s=>r.signal.split('+').includes(s)));
+        }).slice(0,Math.min(2,context.maxResults ?? 2));
+    }
+
+    _isSupersededForViewer(fact, npc, atFloor) {
+        const seen = new Set();
+        for (let next = fact.supersededBy; next && !seen.has(next); next = this.facts.get(next)?.supersededBy) {
+            seen.add(next);
+            if (this._evidenceAt(npc,next,atFloor)) return true;
+        }
+        return false;
+    }
+
+    _commitmentHint(npcId, {commitment:c,reasons,signal}, group=false) {
+        const status = {progress:'进行中',partial:'部分履行'}[c.status] || '待兑现约定';
+        const trigger = reasons[0] || '待核实';
+        const id = /^[a-zA-Z0-9_:.~-]{1,96}$/.test(c.id) ? ' id=' + c.id : '';
+        const anchor = c.createdStoryTime && /今天|今日|今晚|今早|明[天日早晚夜晨]|次日|翌日|后天|[日天](?:以|之)?后/.test(c.triggerTime || c.content)
+            ? c.createdStoryTime + '原约「' + c.content + '」' : c.content;
+        const detail = [c.triggerTime,c.triggerLocation,c.condition].filter(s=>s && !c.content.includes(s));
+        const line = (group ? '- ' : '') + '【' + status + id + ' · ' + trigger + '】' +
+            anchor + (detail.length ? '（' + detail.join('，') + '）' : '');
+        return {npcId,id:c.id,signal,line:escapeXmlCloseTags(this._safeRelationText(line)),
+            content:c.content,reasons};
+    }
+
+    recordCommitmentReminders(floor, sent) {
+        if (!Number.isInteger(floor) || floor < 0 || !Array.isArray(sent)) return false;
+        let changed = false;
+        for (const {id,npcId,signal} of sent) {
+            const c = this.commitments.get(id);
+            if (!signal || !c?.knowers.includes(npcId) || floor < c.createdAtMsg ||
+                c.reminders.some(r=>r.npcId===npcId && r.floor===floor && r.signal===signal)) continue;
+            c.reminders.push({npcId,signal,floor});
+            changed = true;
+        }
+        if (changed) this.graphVersion++;
+        return changed;
+    }
+
+    removeCommitmentEvidence(predicate, shift, dropReminder = ()=>false) {
+        let changed = false;
+        for (const [id,c] of this.commitments) {
+            if (!shift && !c.history.some(predicate) && !c.reminders.some(dropReminder)) continue;
+            const next = rebaseCommitment(c,predicate,shift,dropReminder);
+            if (next) this.commitments.set(id,next);
+            else this.commitments.delete(id);
+            changed = true;
+        }
+        if (changed) this.graphVersion++;
     }
 
     rollbackCommitmentsAtFloor(floorIndex) {
-        if (!Number.isInteger(floorIndex)) return;
-        for (const [id, cmt] of [...this.commitments.entries()]) {
-            if (cmt.createdAtMsg === floorIndex) {
-                this.commitments.delete(id);
-            } else if (cmt.resolvedAtMsg === floorIndex) {
-                cmt.status = 'open';
-                cmt.resolvedAtMsg = null;
-            }
-        }
+        const removed = r=>r.floor===floorIndex;
+        this.removeCommitmentEvidence(removed,undefined,removed);
     }
 
     rollbackCommitmentsFromFloor(minFloor) {
-        if (!Number.isInteger(minFloor)) return;
-        for (const [id, cmt] of [...this.commitments.entries()]) {
-            if (cmt.createdAtMsg >= minFloor) {
-                this.commitments.delete(id);
-            } else if (Number.isInteger(cmt.resolvedAtMsg) && cmt.resolvedAtMsg >= minFloor) {
-                cmt.status = 'open';
-                cmt.resolvedAtMsg = null;
-            }
-        }
+        const removed = r=>r.floor>=minFloor;
+        this.removeCommitmentEvidence(removed,undefined,removed);
     }
 
     shiftCommitmentsAfterDelete(deletedIndex) {
-        if (!Number.isInteger(deletedIndex)) return;
-        for (const [id, cmt] of [...this.commitments.entries()]) {
-            if (cmt.createdAtMsg === deletedIndex) {
-                this.commitments.delete(id);
-                continue;
-            }
-            if (cmt.createdAtMsg > deletedIndex) cmt.createdAtMsg -= 1;
-            if (Number.isInteger(cmt.resolvedAtMsg)) {
-                if (cmt.resolvedAtMsg === deletedIndex) {
-                    cmt.status = 'open';
-                    cmt.resolvedAtMsg = null;
-                } else if (cmt.resolvedAtMsg > deletedIndex) {
-                    cmt.resolvedAtMsg -= 1;
-                }
-            }
-        }
+        const removed = r=>r.floor===deletedIndex;
+        this.removeCommitmentEvidence(removed, n=>n>deletedIndex ? n-1 : n, removed);
     }
 
     // ==================== v1.0 Phase 2B：AI 裁判闭环反馈自进化 ====================
@@ -3003,6 +3073,7 @@ export class LongTermEpistemicGraph {
             }
             if (invalidatedFactIds.size > 0) {
                 this.pruneRecallLog({ factIds: invalidatedFactIds });
+                this.removeCommitmentEvidence(v=>invalidatedFactIds.has(v.factId));
                 this.invalidateChaptersByFactIds(invalidatedFactIds);
             }
         }
@@ -3289,15 +3360,15 @@ export class LongTermEpistemicGraph {
         return this.timeAnchor;
     }
 
-    calendarAt(floor = Infinity) {
+    calendarAt(floor = Infinity, presetCalendar = true) {
         const anchor = this.timeAnchor;
         if (!anchor) return '';
-        if (anchor.currentFloor <= floor) return normalizeStoryTime(anchor.currentLabel, true);
+        if (anchor.currentFloor <= floor) return normalizeStoryTime(anchor.currentLabel, presetCalendar);
         // 重抽时只用保留下来的上一场景判断约定是否到期。
         let latest = -1, time = '';
         for (const event of this.events.values()) {
             if (event.messageId < latest || event.messageId > floor || event.npcRepair || this.isEventSourceDeleted(event)) continue;
-            const label = normalizeStoryTime(event.timestamp, true);
+            const label = normalizeStoryTime(event.timestamp, presetCalendar);
             if (label) {
                 latest = event.messageId;
                 time = label;
@@ -3825,6 +3896,10 @@ export class LongTermEpistemicGraph {
             }
         }
 
+        const turn = (queryContext?.turnText ?? query.trim().split('\n').at(-1)).toLowerCase();
+        wakeNpcThreads(this, resolvedNpc, visible, {
+            floor: currentMsgId, query: turn, anaphora: detectAnaphoraQuery(turn), supersededIds
+        });
         // 阶段 1 - ① 场景查询扩展（严格限定在当前角色可见子图内）
         const querySignals = buildRecallQuerySignals({
             graph: this,
@@ -3841,6 +3916,7 @@ export class LongTermEpistemicGraph {
             enabled: rOpts.queryExpansion
         });
         const weightedTerms = querySignals.weightedTerms;
+        const topicQuery = querySignals.focusText?.toLowerCase() || query;
 
         const space = this.embedder?.spaceId;
         const canRankByVector = space && Array.from(visible.values()).some(({ fact, edge }) =>
@@ -3875,7 +3951,7 @@ export class LongTermEpistemicGraph {
         const wRecency = (rOpts.salience && rOpts.strength) ? RECALL_V2_WEIGHTS.v2.recency : RECALL_V2_WEIGHTS.v1.recency * baseScale;
 
         const rarity = term => Math.log((1 + visible.size) / (byTerm.get(term)?.length || 1));
-        for (const [factId, { fact, edge, text, terms, entities }] of visible) {
+        for (const [factId, { fact, edge, text, terms, entities, thread }] of visible) {
             const isSupersededInNpcMind = supersededIds.has(factId);
 
             let overlap = 0;
@@ -3908,7 +3984,7 @@ export class LongTermEpistemicGraph {
             const recencyScore = 1 / (1 + 0.004 * effectiveAge);
 
             const salienceScore = rOpts.salience
-                ? computeRoleSalience({ fact, edge, visibleText: text, selfNames })
+                ? computeRoleSalience({ fact, edge, visibleText: text, selfNames, thread })
                 : 0;
 
             // 相关度门控：让 salience 与 strength 作为相关记忆的放大器，防止完全零相关的旧秘密挤占精确首位
@@ -3916,17 +3992,20 @@ export class LongTermEpistemicGraph {
             const relevanceGate = 0.25 + 0.75 * Math.min(1, directRel / 0.25);
 
             const statusMultiplier = isSupersededInNpcMind ? 0.35 : 1.0;
-            const priority = !edge.distortedContent && fact.narrative?.status === 'open' ? 0.05 * fact.narrative.importance : 0;
+            const priority = thread ? 0.05 * thread.importance : 0;
             const noisePenalty = Math.min(0.18, (Number(edge.noiseCount) || 0) * 0.045);
             const learnedTriggerHit = Array.isArray(edge.learnedTriggers) && edge.learnedTriggers.some(lt => {
                 const l = typeof lt === 'string' ? lt.trim().toLowerCase() : '';
-                return Boolean(l && (weightedTerms.has(l) || query.includes(l)));
+                return Boolean(l && (containsLabel(topicQuery, l) || (!querySignals.focusText && weightedTerms.has(l))));
             });
             const feedbackBoost = learnedTriggerHit ? 0.12 : 0;
+            const turnBoost = querySignals.turnBoost?.get(factId) || 0;
+            const referenceBoost = querySignals.referenceBoost?.get(factId) || 0;
             const finalScore = Math.max(0, (
                 wVector * similarity +
                 wLexical * lexicalScore +
                 wRecency * recencyScore +
+                turnBoost + referenceBoost +
                 (wSalience * salienceScore + wStrength * strengthNorm) * relevanceGate
             ) * statusMultiplier + priority * statusMultiplier + feedbackBoost * statusMultiplier - noisePenalty);
 
@@ -3954,11 +4033,14 @@ export class LongTermEpistemicGraph {
                     topicLexical: Math.round(topicLexicalScore * 1000) / 1000,
                     recency: Math.round(recencyScore * 1000) / 1000,
                     salience: Math.round(salienceScore * 1000) / 1000,
+                    ...(thread && { threadStatus: thread.status, threadBoost: priority }),
                     strength: Math.round(strengthNorm * 1000) / 1000,
                     mentionCount: stInfo ? stInfo.mentionCount : 0,
                     episodeBoost: 0,
                     expanded: querySignals.expandedTerms.length > 0,
                     isAnaphora: querySignals.isAnaphora,
+                    ...(turnBoost && { turnBoost }),
+                    ...(referenceBoost && { referenceBoost: Math.round(referenceBoost * 1000) / 1000 }),
                     ...(learnedTriggerHit ? { learnedTriggerHit: true } : {}),
                     ...(noisePenalty > 0 ? { noisePenalty: Math.round(noisePenalty * 1000) / 1000 } : {})
                 }
@@ -4014,7 +4096,7 @@ export class LongTermEpistemicGraph {
             }
         }
 
-        const focusedPath = rankEvidencePaths({ query, visible, candidateMap, selfNames, options: rOpts });
+        const focusedPath = rankEvidencePaths({ query: topicQuery, visible, candidateMap, selfNames, options: rOpts });
         const ranked = Array.from(candidateMap.values())
             .filter(c => !c.isSupersededInNpcMind)
             .sort((a, b) => b.score - a.score || a.factId.localeCompare(b.factId));
@@ -4064,7 +4146,7 @@ export class LongTermEpistemicGraph {
         for (const seed of sortedSeeds.slice(0, 3)) {
             const anchors = new Set(seed.entities.map(name => name.trim().toLowerCase()));
             for (const term of visible.get(seed.factId).terms) {
-                if (queryTerms.has(term) && term.length > 1) anchors.add(term);
+                if (queryTerms.has(term) && term.length > 1 && (!querySignals.focusText || containsLabel(topicQuery, term))) anchors.add(term);
             }
             for (const term of anchors) {
                 if (!allowedTerm(term)) continue;
@@ -4545,6 +4627,7 @@ export class LongTermEpistemicGraph {
         }
         if (removedFactIds.size > 0 || removedPairs.size > 0) {
             this.pruneRecallLog({ factIds: removedFactIds, removedPairs });
+            this.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
         }
         this.rollbackProfileAtFloor(floorIndex);
         this.rollbackRelationsAtFloor(floorIndex, keepManualRelations);
@@ -4643,21 +4726,6 @@ export class LongTermEpistemicGraph {
             }
         }
         const snapStates = this.roleStates.filter(r => r.floor === floorIndex).map(r => ({ ...r }));
-        const snapCommitmentsCreated = [];
-        const snapCommitmentsResolved = [];
-        for (const cmt of this.commitments.values()) {
-            if (cmt.createdAtMsg === floorIndex) {
-                snapCommitmentsCreated.push({
-                    ...cmt,
-                    knowers: [...(cmt.knowers || [])],
-                    withNpcs: [...(cmt.withNpcs || [])],
-                    triggerItems: [...(cmt.triggerItems || [])]
-                });
-            } else if (cmt.resolvedAtMsg === floorIndex) {
-                snapCommitmentsResolved.push({ id: cmt.id, status: cmt.status, floor: floorIndex });
-            }
-        }
-
         if (!this.swipeBranches.has(floorIndex)) {
             this.swipeBranches.set(floorIndex, new Map());
         }
@@ -4675,8 +4743,7 @@ export class LongTermEpistemicGraph {
             ...(snapRelationOps.length ? { relationOps: snapRelationOps } : {}),
             ...(previousStamp && !snapEvents.length && snapRelationOps.length && {relationStamp:previousStamp}),
             ...(snapStates.length && {roleStates: snapStates}),
-            ...(snapCommitmentsCreated.length ? { commitmentsCreated: snapCommitmentsCreated } : {}),
-            ...(snapCommitmentsResolved.length ? { commitmentsResolved: snapCommitmentsResolved } : {})
+            ...snapshotCommitments(this.commitments,floorIndex)
         });
         while (this.swipeBranches.size > 3) {
             const oldestFloor = this.swipeBranches.keys().next().value;
@@ -4752,22 +4819,19 @@ export class LongTermEpistemicGraph {
             }
         }
         this.importRoleStates(targetSnap.roleStates);
-        if (Array.isArray(targetSnap.commitmentsCreated) && targetSnap.commitmentsCreated.length) {
-            for (const cmt of targetSnap.commitmentsCreated) {
-                if (!cmt?.id) continue;
-                this.commitments.set(cmt.id, {
-                    ...cmt,
-                    knowers: [...(cmt.knowers || [])],
-                    withNpcs: [...(cmt.withNpcs || [])],
-                    triggerItems: [...(cmt.triggerItems || [])]
-                });
-            }
+        for (const c of targetSnap.commitmentsCreated || []) {
+            const saved = normalizeCommitment(c);
+            if (saved) this.commitments.set(saved.id,saved);
         }
-        if (Array.isArray(targetSnap.commitmentsResolved) && targetSnap.commitmentsResolved.length) {
-            for (const res of targetSnap.commitmentsResolved) {
-                if (res?.id) this.resolveCommitment(res.id, { status: res.status || 'fulfilled', floor: floorIndex });
-            }
+        for (const row of targetSnap.commitmentsResolved || []) {
+            const prior = this.commitments.get(row.id);
+            if (!prior) continue;
+            if (row.version) {
+                const restored = appendCommitment(prior,row.version);
+                if (restored) this.commitments.set(row.id,restored);
+            } else this.resolveCommitment(row.id,{status:row.status,floor:floorIndex});
         }
+        this.recordCommitmentReminders(floorIndex,targetSnap.commitmentReminders);
         this.rebuildDerivedIndexes();
         this.recomputeCurrentStoryTime();
         return true;
@@ -4884,7 +4948,10 @@ export class LongTermEpistemicGraph {
             }
             if (Object.keys(npc.aliasCandidates).length === 0) delete npc.aliasCandidates;
         }
-        if (removedFactIds.size > 0) this.pruneRecallLog({ factIds: removedFactIds });
+        if (removedFactIds.size > 0) {
+            this.pruneRecallLog({ factIds: removedFactIds });
+            this.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
+        }
         this.shiftProfileRevisionsAfterDelete(deletedIndex);
         this.shiftRelationsAfterDelete(deletedIndex);
         this.shiftCommitmentsAfterDelete(deletedIndex);
@@ -4944,16 +5011,10 @@ export class LongTermEpistemicGraph {
             const nextRelationOps = Array.isArray(snap.relationOps)
                 ? snap.relationOps.map(([nid, target, op]) => [nid, target, { ...op, floor: shiftIdx(op.floor) }])
                 : undefined;
-            const nextCommitmentsCreated = Array.isArray(snap.commitmentsCreated)
-                ? snap.commitmentsCreated.map(c => ({
-                    ...c,
-                    createdAtMsg: shiftIdx(c.createdAtMsg),
-                    resolvedAtMsg: Number.isInteger(c.resolvedAtMsg) ? shiftIdx(c.resolvedAtMsg) : c.resolvedAtMsg
-                }))
-                : undefined;
-            const nextCommitmentsResolved = Array.isArray(snap.commitmentsResolved)
-                ? snap.commitmentsResolved.map(r => ({ ...r, floor: shiftIdx(r.floor) }))
-                : undefined;
+            const nextCommitmentsCreated = snap.commitmentsCreated?.map(normalizeCommitment).filter(Boolean)
+                .map(c=>rebaseCommitment(c,v=>v.floor===deletedIndex,shiftIdx,r=>r.floor===deletedIndex)).filter(Boolean);
+            const nextCommitmentsResolved = snap.commitmentsResolved?.map(r=>({...r,floor:shiftIdx(r.floor),
+                ...(r.version && {version:{...r.version,floor:shiftIdx(r.version.floor)}})}));
             return {
                 ...snap,
                 events: nextEvents,
@@ -4965,6 +5026,7 @@ export class LongTermEpistemicGraph {
                 ...(nextProfileOps ? { profileOps: nextProfileOps } : {}),
                 ...(nextRelationOps ? { relationOps: nextRelationOps } : {}),
                 ...(snap.roleStates && { roleStates: snap.roleStates.map(r => ({ ...r, floor: shiftIdx(r.floor) })) }),
+                ...(snap.commitmentReminders && {commitmentReminders:snap.commitmentReminders.map(r=>({...r,floor:shiftIdx(r.floor)}))}),
                 ...(nextCommitmentsCreated ? { commitmentsCreated: nextCommitmentsCreated } : {}),
                 ...(nextCommitmentsResolved ? { commitmentsResolved: nextCommitmentsResolved } : {})
             };
@@ -5060,6 +5122,7 @@ export class LongTermEpistemicGraph {
         }
         if (removedFactIds.size > 0 || removedPairs.size > 0) {
             this.pruneRecallLog({ factIds: removedFactIds, removedPairs });
+            this.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
         }
         this.rollbackProfileFromFloor(minFloor);
         updateAllBeliefs(this, row => row.observedAtMsg >= minFloor || removedFactIds.has(row.factId) ? null : row);
@@ -5088,6 +5151,7 @@ export class LongTermEpistemicGraph {
             npcEdges.delete(fact.id);
         }
         this.pruneRecallLog({ factIds: new Set([fact.id]) });
+        this.removeCommitmentEvidence(v=>v.factId===fact.id);
         this.invalidateChaptersByFactIds(new Set([fact.id]));
         this.rebuildDerivedIndexes();
         return true;
@@ -5240,7 +5304,7 @@ export class LongTermEpistemicGraph {
     /**
      * 将检索结果格式化为注入模型的双界认知边界 XML 提示词块
      */
-    buildEpistemicPrompt({ npcId, activeFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, outEmittedFacts = null, outHistoricalFactIds = null, compactRules = false, queryContext = null, presetCalendar = false }) {
+    buildEpistemicPrompt({ npcId, activeFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, outEmittedFacts = null, outHistoricalFactIds = null, outCommitmentReminders = null, compactRules = false, queryContext = null, presetCalendar = false }) {
         const rOpts = normalizeRecallV2Options(recallOptions ?? this.recallOptions);
         const resolvedNpc = this.resolveNpcId(npcId);
         const enrichForSort = (item) => {
@@ -5287,7 +5351,7 @@ export class LongTermEpistemicGraph {
             const account = f.sourceType === 'RUMOR_FALSE'
                 ? `我只听${f.sourceNpc || '别人'}说过：“${f.effectiveText}”我没有亲眼见过，不能确定。`
                 : f.effectiveText;
-            return escapeXmlCloseTags(`${i + 1}. [${timeLabel} | ${formatSource(f)}${hopTag} | id=${shortId}] ${account}${conflictNote}${tomNote}`);
+            return escapeXmlCloseTags(`${i + 1}. [${timeLabel} | ${formatSource(f)}${hopTag}${threadHint(f)} | id=${shortId}] ${account}${conflictNote}${tomNote}`);
         };
 
         const tightBudget = maxPromptChars < 512;
@@ -5307,18 +5371,15 @@ export class LongTermEpistemicGraph {
         const privateStates = this.roleStateLines(resolvedNpc, queryContext);
         rawSupplemental.push(...privateStates);
         const wokenCommitments = this.getProactiveCommitmentsForNpc(resolvedNpc, {
+            autoCommitments:recallOptions?.autoCommitments, commitmentCooldown:recallOptions?.commitmentCooldown,
             currentMsgId: retrievalCutoff,
             queryText: queryContext?.queryText || '',
             presentNpcs: queryContext?.presentNpcs || [],
             currentLocation: queryContext?.currentLocation || '',
-            currentStoryTime: presetCalendar ? this.calendarAt(retrievalCutoff) : currentStoryTime
+            currentStoryTime: this.calendarAt(retrievalCutoff,presetCalendar)
         });
-        if (wokenCommitments.length) {
-            const cmtText = wokenCommitments
-                .map(({ commitment: c, reasons }) => `「${c.content}」（触发：${reasons[0] || '待兑现'}）`)
-                .join('；');
-            rawSupplemental.unshift(`【${escapeXmlCloseTags(resolvedNpc)} 知情的待兑现约定（主动唤醒）】：${escapeXmlCloseTags(this._safeRelationText(cmtText))}`);
-        }
+        const reminders = wokenCommitments.map(hit=>this._commitmentHint(resolvedNpc,hit));
+        rawSupplemental.unshift(...reminders.map(r=>r.line));
         const relsAtCutoff = this.getPromptRelationsAtFloor(resolvedNpc, retrievalCutoff);
         const pickedRelations = selectSubjectiveRelations(relsAtCutoff, {
             presentNpcs: queryContext?.presentNpcs || [],
@@ -5391,7 +5452,7 @@ export class LongTermEpistemicGraph {
             if (suppUsed + line.length + 1 <= suppCap) {
                 profileLines.push(line);
                 suppUsed += line.length + 1;
-            } else if (privateStates.includes(line)) {
+            } else if (privateStates.includes(line) || reminders.some(r=>r.line===line)) {
                 // A partial intention may contradict the complete one.
                 continue;
             } else if (suppCap - suppUsed >= 64) {
@@ -5402,6 +5463,9 @@ export class LongTermEpistemicGraph {
             }
         }
 
+        if (Array.isArray(outCommitmentReminders)) {
+            outCommitmentReminders.push(...reminders.filter(r=>profileLines.includes(r.line)));
+        }
         const header = makeHeader(profileLines);
         const selectedActive = [];
         const selectedHist = [];
@@ -5505,10 +5569,10 @@ export class LongTermEpistemicGraph {
             const npcMeta = {};
             const res = await this.retrieveContextForNpc({
                 npcId: npc,
-                queryText,
+                queryText: !observedPresent.includes(npc) && options.turnText ? options.turnText : queryText,
                 currentMsgId,
                 topK: npcTopK,
-                queryContext: { presentNpcs: npcPresentContext, focusNpcs: [...focusSet] },
+                queryContext: { presentNpcs: npcPresentContext, focusNpcs: [...focusSet], turnText: options.turnText },
                 recallOptions,
                 outMeta: npcMeta
             });
@@ -5754,6 +5818,7 @@ export class LongTermEpistemicGraph {
                     sharedEntries.push({
                         factId,
                         holders: new Set(group), // 保留 npcs 出现顺序（保证如 甲、丙 共知 顺序稳定）
+                        threadLabel: group.every(n => threadHint(items.get(n)) === threadHint(sample)) ? threadHint(sample) : '',
                         sample,
                         fact: chronologicalFact,
                         edge: null,
@@ -5796,8 +5861,7 @@ export class LongTermEpistemicGraph {
         const rawPublicProfileLines = [];
         const rawPrivateSuppByNpc = new Map();
         const sceneCutoff = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
-        const sceneStoryTime = presetCalendar ? this.calendarAt(sceneCutoff)
-            : this.timeAnchor?.currentLabel || this.timeAnchor?.baseLabel || '';
+        const sceneStoryTime = this.calendarAt(sceneCutoff,presetCalendar);
         for (const npc of npcs) {
             const pInfo = this.formatNpcProfileText(npc, { includePrivate: true, maxFloor: sceneCutoff });
             if (pInfo.publicText) rawPublicProfileLines.push({ npc, line: `- ${escapeXmlCloseTags(npc)}：${escapeXmlCloseTags(pInfo.publicText)}`, hasFocus: focusSet.has(npc) });
@@ -5810,14 +5874,16 @@ export class LongTermEpistemicGraph {
             });
             for (const line of states) suppItems.push({ line: '- ' + line, priority: 0.74 });
             const npcCmts = this.getProactiveCommitmentsForNpc(npc, {
+                autoCommitments:recallOptions?.autoCommitments, commitmentCooldown:recallOptions?.commitmentCooldown,
                 currentMsgId: sceneCutoff,
                 queryText,
                 presentNpcs: observedPresent.includes(npc) ? observedPresent : [npc],
                 currentLocation: options.currentLocation || '',
                 currentStoryTime: sceneStoryTime
             });
-            for (const { commitment: c, reasons } of npcCmts) {
-                suppItems.push({ line: escapeXmlCloseTags(this._safeRelationText(`- [待兑现约定·主动唤醒（${reasons[0] || '待办'}）] ${c.content}`)), priority: 1.15 });
+            for (const hit of npcCmts) {
+                const reminder = this._commitmentHint(npc,hit,true);
+                suppItems.push({line:reminder.line,reminder,priority:1.10+Math.min(hit.score,10)*0.04});
             }
             const npcRelPicked = selectSubjectiveRelations(this.getPromptRelationsAtFloor(npc, sceneCutoff), {
                 presentNpcs: observedPresent,
@@ -5849,11 +5915,11 @@ export class LongTermEpistemicGraph {
         const currentFloor = Number.isInteger(this.timeAnchor?.currentFloor) ? this.timeAnchor.currentFloor : null;
         const rOpts = normalizeRecallV2Options(recallOptions ?? this.recallOptions);
 
-        const formatSharedLine = ({ factId, holders, sample, fact, edge }) => {
+        const formatSharedLine = ({ factId, holders, sample, fact, edge, threadLabel }) => {
             const shortId = sample.shortId || fact?.shortId || factId;
             const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor, presetCalendar);
             const names = [...holders].join('、');
-            const line = escapeXmlCloseTags(`- [${timeLabel} | ${names} 共知 | id=${shortId}] ${sample.effectiveText}`);
+            const line = escapeXmlCloseTags(`- [${timeLabel} | ${names} 共知${threadLabel} | id=${shortId}] ${sample.effectiveText}`);
             const limited = holders.size < npcs.length || observedPresent.some(id => !holders.has(id)) ||
                 fact.isSecret || fact.subtle || fact.requiresAbilities?.length || fact.inferenceTarget;
             return limited ? `<private_memory of="${escapeXmlCloseTags(names)}">\n${line}\n</private_memory>` : line;
@@ -5872,7 +5938,7 @@ export class LongTermEpistemicGraph {
             const rumor = item.conflictRumor;
             const conflict = rumor?.distortedContent
                 ? `（另有来自${rumor.sourceNpc || '他人'}的冲突传言：“${rumor.distortedContent}”，未核实）` : '';
-            return escapeXmlCloseTags(`- [${timeLabel}${attribution} | id=${shortId}] ${item.effectiveText}${conflict}${tomNote}`);
+            return escapeXmlCloseTags(`- [${timeLabel}${attribution}${threadHint(item)} | id=${shortId}] ${item.effectiveText}${conflict}${tomNote}`);
         };
 
         const tightBudget = maxPromptChars < 512;
@@ -5967,7 +6033,7 @@ export class LongTermEpistemicGraph {
                     sectionKey: npc,
                     npc,
                     wrapperOverhead,
-                    line: si.line,
+                    line: si.line, reminder:si.reminder,
                     orderIdx: idx,
                     entry: { score: si.priority, factId: `~supp_${npc}_${idx}` },
                     priority: si.priority + focusBonus
@@ -5994,7 +6060,9 @@ export class LongTermEpistemicGraph {
         const selectedSharedSet = new Set();
         const selectedPrivateSet = new Set();
 
+        let remainingReminders = 4;
         for (const cand of budgetCandidates) {
+            if (cand.reminder && !remainingReminders) continue;
             const extraWrap = openedSections.has(cand.sectionKey) ? 0 : cand.wrapperOverhead;
             const cost = extraWrap + cand.line.length + 1;
             if (cost <= budget) {
@@ -6004,6 +6072,10 @@ export class LongTermEpistemicGraph {
                     selectedShared.push({ ...cand.entry, line: cand.line });
                     selectedSharedSet.add(cand.entry);
                 } else if (cand.kind === 'private_supp') {
+                    if (cand.reminder) {
+                        remainingReminders--;
+                        options.outCommitmentReminders?.push(cand.reminder);
+                    }
                     if (!selectedPrivateSuppByNpc.has(cand.npc)) selectedPrivateSuppByNpc.set(cand.npc, []);
                     selectedPrivateSuppByNpc.get(cand.npc).push({ orderIdx: cand.orderIdx, line: cand.line });
                 } else {
@@ -6197,6 +6269,7 @@ export class LongTermEpistemicGraph {
                         ...(Array.isArray(snap.profileOps) && snap.profileOps.length ? { profileOps: snap.profileOps } : {}),
                         ...(Array.isArray(snap.relationOps) && snap.relationOps.length ? { relationOps: snap.relationOps } : {}),
                         ...(snap.roleStates?.length && {roleStates: snap.roleStates.map(row => ({ ...row }))}),
+                        ...(snap.commitmentReminders?.length && {commitmentReminders:snap.commitmentReminders}),
                         ...(Array.isArray(snap.commitmentsCreated) && snap.commitmentsCreated.length ? { commitmentsCreated: snap.commitmentsCreated } : {}),
                         ...(Array.isArray(snap.commitmentsResolved) && snap.commitmentsResolved.length ? { commitmentsResolved: snap.commitmentsResolved } : {})
                     }
@@ -6301,17 +6374,11 @@ export class LongTermEpistemicGraph {
             ? { ...data.timeAnchor }
             : null;
         this.roleStates = readRoleStates(data.roleStates).filter(row => this.npcs.has(row.npcId));
-        this.commitments = new Map((Array.isArray(data.commitments) ? data.commitments : []).map(([k, v]) => [
-            k,
-            v && typeof v === 'object'
-                ? {
-                    ...v,
-                    knowers: Array.isArray(v.knowers) ? [...v.knowers] : [],
-                    withNpcs: Array.isArray(v.withNpcs) ? [...v.withNpcs] : [],
-                    triggerItems: Array.isArray(v.triggerItems) ? [...v.triggerItems] : []
-                }
-                : v
-        ]));
+        this.commitments = new Map();
+        for (const [id,raw] of (Array.isArray(data.commitments) ? data.commitments : [])) {
+            const c = normalizeCommitment({...raw,id});
+            if (c) this.commitments.set(id,c);
+        }
         this.swipeBranches = new Map((data.swipeBranches || []).map(([floor, branches]) => [
             Number(floor),
             new Map((branches || []).map(([swipeId, snap]) => [
@@ -6345,6 +6412,7 @@ export class LongTermEpistemicGraph {
                         ? { relationOps: snap.relationOps.map(([nid, target, op]) => [nid, target, { ...op, ...(op?.next && { next: { ...op.next } }) }]) }
                         : {}),
                     ...(Array.isArray(snap.roleStates) && {roleStates: readRoleStates(snap.roleStates).filter(r => r.floor === Number(floor))}),
+                    ...(snap.commitmentReminders?.length && {commitmentReminders:snap.commitmentReminders.map(r=>({...r}))}),
                     ...(Array.isArray(snap.commitmentsCreated) && snap.commitmentsCreated.length
                         ? { commitmentsCreated: snap.commitmentsCreated.map(c => ({ ...c, knowers: [...(c?.knowers || [])], withNpcs: [...(c?.withNpcs || [])], triggerItems: [...(c?.triggerItems || [])] })) }
                         : {}),

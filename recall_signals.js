@@ -9,6 +9,8 @@
  * - 阶段 4：⑥ 二阶认知推导（deriveSecondOrderAwareness）
  */
 
+import { containsLabel } from './recall_paths.js';
+
 export const DEFAULT_RECALL_V2_OPTIONS = Object.freeze({
     queryExpansion: true,
     mmr: true,
@@ -42,7 +44,7 @@ export function normalizeRecallV2Options(raw = null) {
     return out;
 }
 
-const ANAPHORA_PATTERN = /那件事|上次|还记得|那个|那桩|说好的|约定的|这事|那次|那晚|刚才那个|之前.{0,6}(?:那|说|约|提)|咱们说|你答应|那个东西|那位|那个地方/i;
+const ANAPHORA_PATTERN = /那件事|上次|还记得|那个|那桩|说好的|约定的|这事|那次|那晚|刚才那个|之前.{0,6}(?:那|说|约|提)|咱们说|你答应|那位|[这那](?:东西|地方)|[这那](?:件|条|把|本|封)(?=呢|吗|[？?]|$)|(?:后来|然后|[它他她])呢|[它他她](?:又|现在|到底)?(?:在哪|怎么了|是谁)|刚(?:才|刚)(?:你|他|她)?(?:说|提)/i;
 
 const GENERIC_EXPANSION_STOPWORDS = new Set([
     '今天', '昨天', '明天', '现在', '刚才', '之前', '以后', '时候', '这里', '那里',
@@ -50,6 +52,14 @@ const GENERIC_EXPANSION_STOPWORDS = new Set([
     '自己', '别人', '一起', '开始', '结束', '已经', '还是', '可以', '不能', '没有',
     '知道', '觉得', '认为', '听到', '看到', '发现', '表示', '说道', '继续', '一直',
     '清晨', '上午', '午后', '傍晚', '深夜', '白天', '晚上', '夜里', '中午'
+]);
+
+// Asking to remember or elaborate is not an entity cue. Keep these words in
+// ordinary literal retrieval, but do not let them veto anaphora resolution.
+const FOLLOWUP_WORDS = new Set([
+    '这', '那', '谁', '哪', '我', '你', '他', '她', '它', '刚', '还', '又', '呢', '吗',
+    '关键', '重点', '细节', '详情', '具体', '过程', '经过', '内容', '进展', '后续',
+    '话题', '问题', '提到', '记得', '来龙去脉', '补充', '处理', '讨论', '核对'
 ]);
 
 export function detectAnaphoraQuery(queryText) {
@@ -79,6 +89,82 @@ function buildSelfNameSet(graph, resolvedNpc) {
     return selfNames;
 }
 
+const QUESTION = /[?？]|哪里|在哪|哪儿|什么|为何|为什么|怎么|何时|多少|是谁|谁的|哪[个件位天家]|能否|是否|问道|问起|告诉我|还记得|说说/;
+const NON_TOPIC = /^(?:哪里|在哪|哪儿|什么|为何|为什么|怎么|到底|究竟|何时|多少|是谁|谁的|那个|这个|那件|它们|还有|后来|然后|记得|上次|说好|告诉|一下|现在|有关|事情|问道|the|that|this|where|what|when|which|who|why)$/i;
+
+// The normal query is two filtered rows. Prefer an explicit question over
+// incidental detail in the older row, but only if this viewpoint has a hit.
+// A caller supplying turnText='' is continuing narration, not asking a question.
+function turnSignals({ graph, resolvedNpc, queryText, queryContext, baseQueryTerms, selfNames,
+    visible, byTerm, supersededIds, currentMsgId }) {
+    const input = (queryContext?.turnText ?? queryText.trim().split('\n').at(-1)).trim();
+    const turn = input.toLowerCase();
+    const prior = input && queryText.trim().endsWith(input)
+        ? queryText.trim().slice(0, -input.length).trim().toLowerCase() : '';
+    const isAnaphora = detectAnaphoraQuery(input || queryText);
+    const turnBoost = new Map(), referenceBoost = new Map();
+    const result = { isAnaphora, turnBoost, referenceBoost };
+    if (!input || (!isAnaphora && !(prior && QUESTION.test(turn)))) return result;
+
+    // Re-use this role's index. No graph-wide entity search, inherited aliases,
+    // feedback terms or hidden originals of distorted accounts as referents.
+    const hits = text => {
+        const ids = new Set();
+        const match = (term, bucket) => {
+            if (!bucket || bucket.length > Math.max(4, visible.size * .4)) return;
+            for (const id of bucket) {
+                if (!supersededIds?.has(id) && containsLabel(visible.get(id).text.toLowerCase(), term)) ids.add(id);
+            }
+        };
+        for (const term of baseQueryTerms) {
+            if (term.length < 2 || selfNames.has(term) || NON_TOPIC.test(term) || (isAnaphora && FOLLOWUP_WORDS.has(term)) ||
+                GENERIC_EXPANSION_STOPWORDS.has(term) || !containsLabel(text,term)) continue;
+            match(term, byTerm.get(term));
+        }
+        // Intl.Segmenter can split a specific noun such as 木盒 into two
+        // single characters. Require their exact adjacency in both texts.
+        for (let i = 1; i < text.length; i++) {
+            const a = text[i-1], b = text[i], pair = a + b;
+            if (!baseQueryTerms.has(a) || !baseQueryTerms.has(b) || !/^[\u3400-\u9fff]{2}$/.test(pair) ||
+                selfNames.has(pair) || NON_TOPIC.test(pair) || GENERIC_EXPANSION_STOPWORDS.has(pair)) continue;
+            const first = byTerm.get(a), second = byTerm.get(b);
+            if (first && second) match(pair, first.length < second.length ? first : second);
+        }
+        return ids;
+    };
+    const direct = hits(turn);
+    if (direct.size) {
+        if (prior && QUESTION.test(turn)) {
+            result.focusText = input;
+            result.isAnaphora = false;
+            for (const id of direct) turnBoost.set(id, .22);
+        }
+        return result;
+    }
+    if (!isAnaphora || !Number.isSafeInteger(currentMsgId)) return result;
+
+    // Resolve short follow-ups from actual mentions, never from everything we
+    // previously injected. Lookup at read time follows swipe, delete and rewind.
+    const topic = hits(prior.slice(-240));
+    for (let floor = currentMsgId; floor >= Math.max(0, currentMsgId - 7); floor--) {
+        const used = graph?.recallLog?.get(floor)?.get(resolvedNpc);
+        if (!used?.size) continue;
+        const eligible = [...used].filter(id => {
+            const entry = visible.get(id);
+            return entry && !supersededIds?.has(id) && entry.edge.learnedAtMsg <= floor &&
+                (!topic.size || topic.has(id));
+        });
+        if (!eligible.length) continue;
+        if (eligible.length === 1) {
+            const boost = (topic.size ? .42 : .32) / (1 + .15 * (currentMsgId - floor));
+            referenceBoost.set(eligible[0], boost);
+            result.referenceOnTopic = topic.size > 0;
+        }
+        break; // Several equally plausible references cannot identify one fact.
+    }
+    return result;
+}
+
 /**
  * ① 场景查询扩展（严格仅读取当前角色可见子图 + 当前角色亲眼在场的同场人物）
  *
@@ -106,12 +192,18 @@ export function buildRecallQuerySignals({
     for (const t of baseQueryTerms) {
         weightedTerms.set(t, 1.0);
     }
-    const isAnaphora = detectAnaphoraQuery(queryText);
     if (!enabled || !visible || visible.size === 0) {
-        return { isAnaphora, weightedTerms, expandedTerms: [], vectorQueryText: queryText };
+        return { isAnaphora: detectAnaphoraQuery(queryText), weightedTerms, expandedTerms: [], vectorQueryText: queryText };
     }
 
     const selfNames = buildSelfNameSet(graph, resolvedNpc);
+    const signals = turnSignals({ graph, resolvedNpc, queryText, queryContext, baseQueryTerms,
+        selfNames, visible, byTerm, supersededIds, currentMsgId });
+    const { isAnaphora, focusText } = signals;
+    if (focusText) {
+        const lower = focusText.toLowerCase();
+        for (const t of baseQueryTerms) weightedTerms.set(t, containsLabel(lower,t) ? 1.35 : .04);
+    }
     const rarity = (term) => Math.log((1 + visible.size) / (byTerm.get(term)?.length || 1));
     const maxMsgId = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
 
@@ -141,7 +233,7 @@ export function buildRecallQuerySignals({
     // 0) 聚焦交互角色实体加权：
     // - 唯一真名/唯一专属别名可全局匹配并加权（含别名 -> 规范名映射）；
     // - 泛称/冲突共享别名（如「大叔」「老板」）仅在当前同场人员 presentOtherIds 中唯一锁定 1 人时消歧，绝不给不在场角色加权！
-    const queryLower = String(queryText || '').toLowerCase();
+    const queryLower = String(focusText || queryText || '').toLowerCase();
     const explicitFocusSet = new Set(
         (Array.isArray(queryContext?.focusNpcs) ? queryContext.focusNpcs : [])
             .map(n => graph?.resolveNpcId?.(n) || (typeof n === 'string' ? n.trim() : ''))
@@ -172,13 +264,13 @@ export function buildRecallQuerySignals({
                 .map(a => String(a || '').trim().toLowerCase())
                 .filter(a => a.length >= 2 && !selfNames.has(a));
             const uniqueForms = [...new Set([idLow, nameLow, ...uniqueAliasLows].filter(t => t && t.length >= 2 && !selfNames.has(t)))];
-            const mentionedUniquely = uniqueForms.some(t => baseQueryTerms.has(t) || queryLower.includes(t));
+            const mentionedUniquely = uniqueForms.some(t => containsLabel(queryLower,t));
 
             let mentionedContextually = false;
             if (!mentionedUniquely && presentOtherIds.has(npcId) && typeof graph.getContextualAliasesForNpc === 'function') {
                 for (const ca of graph.getContextualAliasesForNpc(npcId)) {
                     const key = ca.trim().toLowerCase();
-                    if (key && contextualOwnersInRoom.get(key)?.size === 1 && (baseQueryTerms.has(key) || queryLower.includes(key))) {
+                    if (key && contextualOwnersInRoom.get(key)?.size === 1 && containsLabel(queryLower,key)) {
                         mentionedContextually = true;
                         break;
                     }
@@ -204,7 +296,7 @@ export function buildRecallQuerySignals({
     let maxDirectRarity = 0;
     let directRaritySum = 0;
     for (const t of baseQueryTerms) {
-        if (selfNames.has(t) || GENERIC_EXPANSION_STOPWORDS.has(t)) continue;
+        if (selfNames.has(t) || GENERIC_EXPANSION_STOPWORDS.has(t) || (isAnaphora && FOLLOWUP_WORDS.has(t))) continue;
         const df = byTerm.get(t)?.length || 0;
         if (df === 0) continue;
         const r = rarity(t);
@@ -212,7 +304,10 @@ export function buildRecallQuerySignals({
         if (r >= 2.2) directRaritySum += r;
     }
     const hasStrongDirectAnchor = maxDirectRarity >= 5.2 || directRaritySum >= 9.0;
-    const strongExpansion = isAnaphora && !hasStrongDirectAnchor;
+    // The last thing mentioned may concern someone else. Keep the current
+    // partner's visible clues in play unless the preceding topic corroborates it.
+    const narrowReference = signals.referenceBoost.size && (signals.referenceOnTopic || !presentOtherIds.size);
+    const strongExpansion = isAnaphora && !hasStrongDirectAnchor && !focusText && !narrowReference;
 
     // 收集候选扩展词：term -> { score, weight }
     const expansionPool = new Map();
@@ -248,13 +343,13 @@ export function buildRecallQuerySignals({
             expandedTerms.push(term);
         }
         return {
-            isAnaphora,
+            ...signals,
             strongExpansion: false,
             hasStrongDirectAnchor,
             weightedTerms,
             expandedWeights,
             expandedTerms,
-            vectorQueryText: queryText
+            vectorQueryText: focusText || queryText
         };
     }
 
@@ -274,7 +369,7 @@ export function buildRecallQuerySignals({
         const learnedAt = Number.isFinite(edge.learnedAtMsg) ? edge.learnedAtMsg : (fact.messageId ?? 0);
         const age = Number.isFinite(maxMsgId) ? Math.max(0, maxMsgId - learnedAt) : 0;
         const inWorkingMemory = Number.isFinite(maxMsgId) && age <= workingWindow;
-        const isOpenNarrative = !edge.distortedContent && fact.narrative?.status === 'open';
+        const isOpenNarrative = Boolean(entry.thread);
         if (!inWorkingMemory && !isOpenNarrative) continue;
 
         // 判断该可见事实是否涉及当前亲眼见到的同场同伴（仅检查可见文本/可见实体，绝不偷看客观 participants）
@@ -290,7 +385,7 @@ export function buildRecallQuerySignals({
         }
 
         const recencyFactor = inWorkingMemory ? (1 / (1 + 0.06 * age)) : (1 / (1 + 0.004 * age));
-        const narrativeBoost = isOpenNarrative ? (1.0 + 0.45 * (fact.narrative.importance || 1)) : 1.0;
+        const narrativeBoost = isOpenNarrative ? (1.0 + 0.45 * entry.thread.importance) : 1.0;
         const secretBoost = !edge.distortedContent && fact.isSecret ? 1.35 : 1.0;
         const partnerBoost = involvesPresentOther ? 2.4 : 1.0;
         const factGain = recencyFactor * narrativeBoost * secretBoost * partnerBoost;
@@ -337,7 +432,7 @@ export function buildRecallQuerySignals({
         : queryText;
 
     return {
-        isAnaphora,
+        ...signals,
         strongExpansion: true,
         hasStrongDirectAnchor,
         weightedTerms,
@@ -499,7 +594,7 @@ export function buildRecallStrengthIndex(recallLog, resolvedNpc, currentMsgId, h
  * ④ 派生每角色对单条可见事实的重要度（不持久化，严格基于该角色可见视角）。
  * 返回归一化到 [0, 1] 的 salience 分值。
  */
-export function computeRoleSalience({ fact, edge, visibleText, selfNames }) {
+export function computeRoleSalience({ fact, edge, visibleText, selfNames, thread }) {
     const sourceBase = SOURCE_SALIENCE_BASE[edge?.sourceType] ?? 0.6;
     let raw = sourceBase;
     const isDistorted = Boolean(edge?.distortedContent);
@@ -531,9 +626,7 @@ export function computeRoleSalience({ fact, edge, visibleText, selfNames }) {
         raw += 0.30;
     }
 
-    if (!isDistorted && fact?.narrative?.status === 'open') {
-        raw += 0.10 * Math.max(1, Math.min(3, Number(fact.narrative.importance) || 1));
-    }
+    if (!isDistorted && thread) raw += 0.10 * thread.importance;
 
     if (!isDistorted && fact?.state && typeof fact.state === 'object') {
         raw += 0.10;

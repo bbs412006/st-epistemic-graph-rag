@@ -40,6 +40,8 @@ function normalizeScoreBreakdown(b) {
         mentionCount: Number.isFinite(Number(b.mentionCount)) ? Number(b.mentionCount) : 0,
         episodeBoost: Number.isFinite(Number(b.episodeBoost)) ? Number(b.episodeBoost) : 0,
         // Record the kind of match, not the intermediate entities or fact IDs.
+        ...(Number.isFinite(b.turnBoost) && b.turnBoost > 0 ? { turnBoost:b.turnBoost } : {}),
+        ...(Number.isFinite(b.referenceBoost) && b.referenceBoost > 0 ? { referenceBoost:b.referenceBoost } : {}),
         ...(Number.isFinite(b.anchorBoost) && b.anchorBoost > 0 ? { anchorBoost: b.anchorBoost } : {}),
         ...(Number.isFinite(b.pathBoost) && b.pathBoost > 0 && ['episode', 'entity', 'chain'].includes(b.pathKind)
             ? { pathBoost: b.pathBoost, pathKind: b.pathKind } : {}),

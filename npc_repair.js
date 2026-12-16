@@ -1,4 +1,4 @@
-import {archiveEvidenceLocator, extractJsonPayload, explicitlyUnheard} from './backfill.js';
+import {archiveEvidenceLocator, extractJsonPayload, explicitlyUnheard, npcGrantVerifier} from './backfill.js';
 import {forgottenPassages, visibleKnowledge} from './memory_equivalence.js';
 
 const canonical = value => String(value??'').normalize('NFKC').toLowerCase().replace(/[\s。！？；，、,.!?;:：]+/g,'');
@@ -74,6 +74,7 @@ export function decodeNpcRepair(raw,batch,npc,chat=null) {
         seen.add(i);
         const source=batch[i], candidates=[];
         const locate=archiveEvidenceLocator(source,chat);
+        const verifyGrant=npcGrantVerifier(source.text);
         let rejected=0;
         for(const m of item.memories.slice(0,50)) {
             const quote=typeof m?.quote==='string'?m.quote.trim():'';
@@ -87,6 +88,7 @@ export function decodeNpcRepair(raw,batch,npc,chat=null) {
             const teller=typeof m.sourceNpc==='string'?m.sourceNpc.trim():'';
             const heard=typeof m.heard==='string'?m.heard.trim():'';
             if(type==='HEARSAY'&&(!teller||hasName(teller,names)||!hasName(quote,[teller])||heard.length<2||!quote.includes(heard)||heard===quote||explicitlyUnheard(quote,names,heard))) {rejected++;continue;}
+            if(verifyGrant({npcId:npc.id,quote,sourceType:type,sourceNpc:teller,distortedContent:heard,noticedCue:cue},m,npc)) {rejected++;continue;}
             const messageId=locate(quote);
             candidates.push({...(messageId!==undefined&&{messageId}),content:type==='HEARSAY'?heard:content,quote,sourceType:type,sourceNpc:type==='HEARSAY'?teller:null,heard:type==='HEARSAY'?heard:null,subtle:m.subtle===true,requiresAbilities:required,noticedCue:cue,isSecret:m.isSecret===true});
         }
