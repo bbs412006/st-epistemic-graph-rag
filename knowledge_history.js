@@ -9,7 +9,7 @@ function evidenceRecord(edge) {
     return item;
 }
 
-function sameAccount(a, b) {
+export function sameAccount(a, b) {
     return a && a.sourceType === b.sourceType && (a.sourceNpc || '') === (b.sourceNpc || '') &&
         Boolean(a.forgotten) === Boolean(b.forgotten) && Boolean(a.manual) === Boolean(b.manual) &&
         (a.distortedContent || '') === (b.distortedContent || '') && (a.confidence ?? 1) === (b.confidence ?? 1) &&

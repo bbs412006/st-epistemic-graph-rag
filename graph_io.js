@@ -2,6 +2,8 @@
  * 图谱导入 / 导出（与 SillyTavern 无关的纯逻辑，便于离线测试）
  */
 
+import { addEvidence, historyOf, sameAccount, EDGE_PRIORITY } from './knowledge_history.js';
+
 // 0 是首个分支，null 表示本楼没有配对的用户消息，旧备份缺少字段则保持缺省。
 function revisionFields(ev) {
     const result = {};
@@ -11,7 +13,7 @@ function revisionFields(ev) {
     for (const key of ['userStamp', 'deltaStamp', 'inlineStamp', 'proseStamp', 'segmentOf']) {
         if (typeof ev[key] === 'string') result[key] = ev[key];
     }
-    for (const key of ['coverageComplete', 'silent', 'partialDelta', 'metadataOnly', 'presetCalendar']) {
+    for (const key of ['coverageComplete', 'silent', 'partialDelta', 'metadataOnly', 'presetCalendar', 'manual']) {
         if (typeof ev[key] === 'boolean') result[key] = ev[key];
     }
     if (ev.userStamp === null) result.userStamp = null;
@@ -63,18 +65,135 @@ function archivedTestimony(graph, grant) {
 
 function exportEvidence(e) {
     return {
+        ...(e.forgotten === true && { forgotten: true }),
         sourceType: e.sourceType,
         sourceNpc: e.sourceNpc,
         learnedAtMsg: e.learnedAtMsg,
         confidence: e.confidence,
         distortedContent: e.distortedContent,
-        ...(e.manual && { manual: true }),
+        ...(e.manual === true && { manual: true }),
         ...(e.noticedCue && { noticedCue: e.noticedCue }),
         ...(e.basisFactIds && { basisFactIds: e.basisFactIds }),
         ...(e.conflictRumor && { conflictRumor: e.conflictRumor }),
         ...(Array.isArray(e.learnedTriggers) && e.learnedTriggers.length ? { learnedTriggers: e.learnedTriggers } : {}),
         ...(Number.isInteger(e.noiseCount) && e.noiseCount > 0 ? { noiseCount: e.noiseCount } : {})
     };
+}
+
+function exportAccount(npcId, edge, fact, excluded) {
+    const record = item => ({
+        ...exportEvidence(item),
+        ...(isReport(item) && !item.manual && excluded.has(item.sourceNpc) && {
+            testimony: testimonyReceipt(npcId, item, fact)
+        })
+    });
+    return {
+        npcId, factId: fact.id, ...record(edge),
+        ...(edge.history?.length && { history: edge.history.map(record) }),
+        ...(Number.isInteger(edge.historyIndex) && { historyIndex: edge.historyIndex })
+    };
+}
+
+function restoreFeedback(edge, raw) {
+    if (Array.isArray(raw.learnedTriggers) && raw.learnedTriggers.length) {
+        edge.learnedTriggers = [...new Set(raw.learnedTriggers.filter(t => typeof t === 'string' && t.trim()).map(t => t.trim()))].slice(-8);
+    }
+    if (Number.isInteger(raw.noiseCount) && raw.noiseCount > 0) edge.noiseCount = Math.min(5, raw.noiseCount);
+}
+
+// A version belongs to the enclosing listener and fact. Neither can be
+// redirected by nested fields. Never pass history arrays from live deltas.
+function accounts(grant) {
+    const items = Array.isArray(grant.history) ? grant.history.slice() : [];
+    const index = Number.isInteger(grant.historyIndex) ? grant.historyIndex : items.length;
+    items.splice(index, 0, grant);
+    return items.map(item => {
+        if (!item || typeof item !== 'object' || (item !== grant && (item.history ||
+            (item.npcId && item.npcId !== grant.npcId) || (item.factId && item.factId !== grant.factId)))) return null;
+        const row = {
+            npcId: grant.npcId, factId: grant.factId, ...exportEvidence(item),
+            ...(item.testimony && { testimony: item.testimony })
+        };
+        // For pre-history exports the optional conflicting rumor is the only
+        // copy. New exports already contain its original chronological row.
+        if (items.length > 1) delete row.conflictRumor;
+        return row;
+    });
+}
+
+function applyAccount(graph, row) {
+    const fact = graph.facts.get(row.factId);
+    if (!fact || !Number.isInteger(row.learnedAtMsg) || row.learnedAtMsg < fact.messageId ||
+        (row.confidence != null && (!Number.isFinite(row.confidence) || row.confidence < 0 || row.confidence > 1)) ||
+        (row.distortedContent != null && typeof row.distortedContent !== 'string') ||
+        (row.basisFactIds && !Array.isArray(row.basisFactIds)) ||
+        (!row.forgotten && !Object.hasOwn(EDGE_PRIORITY, row.sourceType))) return false;
+
+    const edges = graph.knowledgeEdges.get(row.npcId);
+    const prior = edges?.get(row.factId);
+    if (!edges || fact.authorRevoked?.includes(row.npcId)) return false;
+    // Re-importing a backup must not append each same-floor account again.
+    if (prior && historyOf(prior).some(r => r.learnedAtMsg === row.learnedAtMsg && sameAccount(r, row))) return true;
+
+    if (row.forgotten) {
+        if (!row.manual || !prior || row.confidence !== 0 || row.sourceType) return false;
+        edges.set(row.factId, addEvidence(prior, {
+            factId: row.factId, forgotten: true, learnedAtMsg: row.learnedAtMsg, confidence: 0, manual: true
+        }));
+    } else if (row.testimony) {
+        const archived = archivedTestimony(graph, row);
+        if (!archived) return false;
+        edges.set(row.factId, addEvidence(prior, archived));
+    } else if (row.manual) {
+        // Explicit author evidence is already dated. Calling the single-edit
+        // UI path here could overwrite an earlier manual grant.
+        edges.set(row.factId, addEvidence(prior, { factId: row.factId, ...exportEvidence(row) }));
+    } else if (!graph.grantKnowledge(row)) {
+        return false;
+    }
+    const edge = edges.get(row.factId);
+    if (edge && edge.learnedAtMsg === row.learnedAtMsg && edge.sourceType === row.sourceType) {
+        restoreFeedback(edge, row);
+    }
+    return true;
+}
+
+// Replay oldest evidence first. Retry same-floor disclosures and inferences
+// whose source appeared later in the JSON. A later floor can never supply
+// evidence for a missing earlier grant.
+function restoreAccounts(graph, grants, warnings) {
+    const floors = new Map();
+    const accepted = new Set();
+    for (const grant of grants) {
+        for (const row of accounts(grant)) {
+            if (!row || !Number.isInteger(row.learnedAtMsg)) {
+                warnings.push(`${grant.npcId} → ${grant.factId}：知情版本格式错误，已跳过`);
+                continue;
+            }
+            if (!floors.has(row.learnedAtMsg)) floors.set(row.learnedAtMsg, []);
+            floors.get(row.learnedAtMsg).push({ grant, row });
+        }
+    }
+    for (const floor of [...floors.keys()].sort((a, b) => a - b)) {
+        let pending = floors.get(floor);
+        while (pending.length) {
+            const waiting = new Set();
+            const retry = pending.filter(({ grant, row }) => {
+                if (!waiting.has(grant) && applyAccount(graph, row)) {
+                    accepted.add(grant);
+                    return false;
+                }
+                waiting.add(grant);
+                return true;
+            });
+            if (retry.length === pending.length) {
+                for (const { row } of retry) warnings.push(`${row.npcId} → ${row.factId}：第${floor}楼获知依据或能力条件不足，已跳过`);
+                break;
+            }
+            pending = retry;
+        }
+    }
+    return accepted.size;
 }
 
 export async function importGraphJson(text, targetGraph) {
@@ -148,9 +267,10 @@ export async function importGraphJson(text, targetGraph) {
             const sameFact = previous && previous.eventId === ev.id &&
                 previous.messageId === (f.messageId ?? Number(ev.messageId ?? 0));
             const segmented = Number.isInteger(ev.segmentIndex) && Number.isInteger(f.segmentIndex) && f.segmentIndex >= 0;
-            if (f.authorRevoked || f.authorOriginalContent || sameFact || segmented) {
+            if (f.authorRevoked || f.authorOriginalContent || sameFact || segmented || f.manual) {
                 edits.set(f.id, {
                     ...authorFields(f, sameFact ? previous : null),
+                    ...(f.manual === true && {manual: true}),
                     ...(segmented && { segmentIndex: f.segmentIndex })
                 });
             }
@@ -198,6 +318,7 @@ export async function importGraphJson(text, targetGraph) {
             const fact = targetGraph.facts?.get(id);
             if (!fact) continue;
             if (edit.segmentIndex != null) fact.segmentIndex = edit.segmentIndex;
+            if (edit.manual) fact.manual = true;
             if (edit.authorOriginalContent) fact.authorOriginalContent = edit.authorOriginalContent;
             if (edit.authorRevoked) {
                 const contextNpcs = targetGraph.events?.get(fact.eventId)?.participants;
@@ -231,51 +352,33 @@ export async function importGraphJson(text, targetGraph) {
         warnings.push(`${npcId} → ${fact.id}：作者已撤销知情，已跳过`);
         return false;
     });
-    // Restore valid prior testimony before checking the listener's downstream
-    // disclosures. A partially edited receipt must not grant a different story.
-    const refused = [];
-    const pending = grantsToApply.filter(g => {
-        if (payload.haroFormat !== PORTABLE_FORMAT || !g.testimony) return true;
-        const archived = archivedTestimony(targetGraph, g);
-        const edges = targetGraph.knowledgeEdges.get(g.npcId);
-        if (!archived || !edges) {
-            refused.push(g);
-            return false;
+    let edges;
+    if (payload.haroFormat === PORTABLE_FORMAT) {
+        edges = restoreAccounts(targetGraph, grantsToApply, warnings);
+    } else {
+        // Legacy/custom imports always validate ordinary grants. They do not
+        // carry historical receipts or author-selected forgotten snapshots.
+        const refused = new Set();
+        for (const g of targetGraph.applyGrants(grantsToApply)) {
+            if (g.manual && targetGraph.grantManualKnowledge?.(g.npcId, g.factId, g)) continue;
+            warnings.push(`${g.npcId} → ${g.factId}：获知依据或能力条件不足，已跳过`);
+            refused.add(g);
         }
-        if (!edges.has(archived.factId)) edges.set(archived.factId, archived);
-        return false;
-    });
-    const refusedRaw = targetGraph.applyGrants(pending);
-    for (const g of refusedRaw) {
-        if (g.manual && typeof targetGraph.grantManualKnowledge === 'function') {
-            const ok = targetGraph.grantManualKnowledge(g.npcId, g.factId, {
-                sourceType: g.sourceType || 'WITNESS',
-                sourceNpc: g.sourceNpc || null,
-                learnedAtMsg: g.learnedAtMsg,
-                confidence: g.confidence,
-                distortedContent: g.distortedContent ?? null
-            });
-            if (ok) continue;
+        for (const g of grantsToApply) {
+            if (refused.has(g)) continue;
+            const npc = targetGraph.resolveNpcId?.(g.npcId) ?? g.npcId;
+            const fact = targetGraph.resolveFactRef?.(g.factId);
+            const edge = targetGraph.knowledgeEdges?.get(npc)?.get(fact?.id);
+            if (!edge) continue;
+            restoreFeedback(edge, g);
+            if (g.manual) edge.manual = true;
         }
-        refused.push(g);
+        edges = grantsToApply.length - refused.size;
     }
-    for (const g of refused) warnings.push(`${g.npcId} → ${g.factId}：获知依据或能力条件不足，已跳过`);
 
-    // 恢复认知边上的闭环反馈权重（learnedTriggers / noiseCount / manual）
-    const skipped = new Set(refused);
-    for (const g of grantsToApply) {
-        if (skipped.has(g)) continue;
-        const resolvedNpc = typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(g.npcId) : g.npcId;
-        const fact = typeof targetGraph.resolveFactRef === 'function' ? targetGraph.resolveFactRef(g.factId) : null;
-        const edge = resolvedNpc && fact ? targetGraph.knowledgeEdges?.get(resolvedNpc)?.get(fact.id) : null;
-        if (!edge) continue;
-        if (Array.isArray(g.learnedTriggers) && g.learnedTriggers.length) {
-            edge.learnedTriggers = [...new Set(g.learnedTriggers.filter(t => typeof t === 'string' && t.trim()).map(t => t.trim()))].slice(-8);
-        }
-        if (Number.isInteger(g.noiseCount) && g.noiseCount > 0) {
-            edge.noiseCount = Math.min(5, g.noiseCount);
-        }
-        if (g.manual) edge.manual = true;
+    if (Array.isArray(payload.roleStates)) targetGraph.importRoleStates?.(payload.roleStates);
+    if (Array.isArray(payload.beliefObservations)) {
+        for (const obs of payload.beliefObservations) targetGraph.recordBelief?.(obs);
     }
 
     if (commitments.length && targetGraph.commitments) {
@@ -297,7 +400,7 @@ export async function importGraphJson(text, targetGraph) {
                 triggerItems: Array.isArray(c.triggerItems) ? [...c.triggerItems] : [],
                 status: ['open', 'fulfilled', 'cancelled'].includes(c.status) ? c.status : 'open',
                 createdAtMsg: Number.isInteger(Number(c.createdAtMsg)) ? Number(c.createdAtMsg) : 0,
-                resolvedAtMsg: Number.isInteger(Number(c.resolvedAtMsg)) ? Number(c.resolvedAtMsg) : null,
+                resolvedAtMsg: c.resolvedAtMsg != null && Number.isInteger(Number(c.resolvedAtMsg)) ? Number(c.resolvedAtMsg) : null,
                 factId: c.factId ? String(c.factId) : null
             });
         }
@@ -329,7 +432,7 @@ export async function importGraphJson(text, targetGraph) {
         npcs: npcs.length,
         events: events.length,
         facts: factCount,
-        edges: grantsToApply.length - refused.length,
+        edges,
         warnings
     };
 }
@@ -352,16 +455,13 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
             const fact = byId.get(edge.factId || id);
             if (!fact) continue;
             if (!grantsByEvent.has(fact.eventId)) grantsByEvent.set(fact.eventId, []);
-            grantsByEvent.get(fact.eventId).push({
-                npcId, factId: fact.id, ...exportEvidence(edge),
-                ...(isReport(edge) && !edge.manual && excluded.has(edge.sourceNpc) && {
-                    testimony: testimonyReceipt(npcId, edge, fact)
-                })
-            });
+            grantsByEvent.get(fact.eventId).push(exportAccount(npcId, edge, fact, excluded));
         }
     }
     return JSON.stringify({
         haroFormat: PORTABLE_FORMAT,
+        ...(data.roleStates?.length && { roleStates: data.roleStates }),
+        ...(data.beliefObservations?.length && { beliefObservations: data.beliefObservations }),
         factSeq: data.factSeq ?? 0,
         ...(data.excludedNpcs?.length && {excludedNpcs:data.excludedNpcs}),
         npcs: data.npcs.map(([id, v]) => {
@@ -400,6 +500,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                 ...(f.shortId && { shortId: f.shortId }),
                 content: f.content,
                 ...authorFields(f),
+                ...(f.manual && { manual: true }),
                 messageId: f.messageId,
                 ...(Number.isInteger(f.segmentIndex) && { segmentIndex: f.segmentIndex }),
                 orderIndex: f.orderIndex,

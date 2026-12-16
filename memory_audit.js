@@ -86,7 +86,7 @@ export function auditMemory(graph, { maxItems = 100 } = {}) {
             if (!left || !right || !['ACTOR', 'WITNESS'].includes(left.sourceType) ||
                 left.sourceType !== right.sourceType || left.learnedAtMsg !== right.learnedAtMsg ||
                 left.confidence !== right.confidence || left.sourceNpc !== right.sourceNpc ||
-                [left, right].some(e => e.distortedContent || e.conflictRumor || e.basisFactIds?.length ||
+                [left, right].some(e => e.forgotten || e.history?.length || e.distortedContent || e.conflictRumor || e.basisFactIds?.length ||
                     e.noticedCue || e.manual || e.confidence === 0)) return false;
         }
         return true;

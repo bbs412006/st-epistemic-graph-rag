@@ -1424,7 +1424,7 @@ async function applyFeedbackFromRecallEntry(chatId, entry, { source = 'ai_judge'
             const resolvedNpc = graph.resolveNpcId(rawNpc);
             const fact = graph.resolveFactRef(rawFact);
             const edge = resolvedNpc && fact ? graph.knowledgeEdges.get(resolvedNpc)?.get(fact.id) : null;
-            if (edge && Number(edge.noiseCount) > 0) {
+            if (edge && !edge.forgotten && Number(edge.noiseCount) > 0) {
                 edge.noiseCount = Math.max(0, Number(edge.noiseCount) - 1);
                 if (edge.noiseCount === 0) delete edge.noiseCount;
                 noiseDecremented++;
@@ -3818,7 +3818,7 @@ async function startBackfill(mode = 'gap') {
             hasKnownFact: (npc, id) => {
                 const resolvedNpc = graph.resolveNpcId(npc);
                 const fact = graph.resolveFactRef(id);
-                return Boolean(fact && graph.knowledgeEdges.get(resolvedNpc)?.has(fact.id));
+                return Boolean(fact && graph.knowledgeAt(resolvedNpc, fact.id));
             }
         });
     };
@@ -5179,51 +5179,19 @@ const wandActions = {
         updateStatus();
         return { releasedCount: released.length, floors: released, message: `已释放 ${released.length} 个阻塞三红大总结的哈罗隐藏楼层。` };
     },
-    inspectMatrix(limit = 40, { onlySecret = false } = {}) {
-        const npcs = Array.from(graph.npcs.values()).map(n => ({ id: n.id, name: n.name || n.id }));
-        // 第二轮#18: 先按 onlySecret 过滤再截断条数，避免被较新的公开事实挤掉旧秘密
-        const allFacts = Array.from(graph.facts.values())
-            .filter(f => !onlySecret || Boolean(f.isSecret))
-            .sort((a, b) => (b.messageId - a.messageId) || ((b.orderIndex ?? 0) - (a.orderIndex ?? 0)));
-        const facts = allFacts
-            .slice(0, Math.max(10, Number(limit) || 40))
-            .map(f => {
-                const ev = graph.events.get(f.eventId);
-                const cells = {};
-                for (const n of npcs) {
-                    const edge = graph.knowledgeEdges.get(n.id)?.get(f.id);
-                    if (edge) {
-                        cells[n.id] = {
-                            sourceType: edge.sourceType,
-                            sourceNpc: edge.sourceNpc || null,
-                            distorted: Boolean(edge.distortedContent),
-                            distortedContent: edge.distortedContent || null,
-                            learnedAtMsg: edge.learnedAtMsg
-                        };
-                    }
-                }
-                return {
-                    factId: f.id,
-                    shortId: f.shortId || f.id,
-                    messageId: f.messageId,
-                    storyTime: graph.normalizeStoryTime(f.timestamp),
-                    content: f.content,
-                    isSecret: Boolean(f.isSecret),
-                    sourceDeleted: Boolean(ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted),
-                    cells
-                };
-            });
-        return { chatId: currentChatId(), npcs, facts, totalFacts: allFacts.length };
+    inspectMatrix(limit = 40, options = {}) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId) return null;
+        const maxFloor = Math.max(0, (getContext()?.chat?.length || 0) - 1);
+        return graph.knowledgeView({chatId, maxFloor, asOf:options.asOf,
+            log:options.asOf == null ? wandActions.getMatrixLogState?.() : null}).page(limit, options);
     },
-    inspectKnowledge(npcId, factId) {
-        if (currentChatId() !== activeGraphChatId) return null;
-        const fact = graph.facts.get(factId);
-        if (!fact) return null;
-        const ev = graph.events.get(fact.eventId);
-        const cell = graph.knowledgeEdges.get(npcId)?.get(factId);
-        return { fact: {factId,messageId:fact.messageId,content:fact.content,
-            sourceStamp:ev?.floorStamp, swipe:ev?.swipe,sourceDeleted:graph.isFactSourceDeleted(fact)},
-            cell: cell && {...cell},maxFloor:Math.max(fact.messageId, (getContext()?.chat?.length || 0)-1) };
+    inspectKnowledge(npcId, factId, asOf = null) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId) return null;
+        const maxFloor = Math.max(0, (getContext()?.chat?.length || 0) - 1);
+        return graph.knowledgeView({chatId, maxFloor, asOf,
+            log:asOf == null ? wandActions.getMatrixLogState?.() : null}).inspect(npcId, factId);
     },
     inspectNpc(npcId) {
         const target = npcId || resolveActiveNpc() || graph.npcs.keys().next().value || '';
@@ -5242,8 +5210,8 @@ const wandActions = {
                 orderIndex: Number.isInteger(fact.orderIndex) ? fact.orderIndex : 0,
                 storyTime: graph.normalizeStoryTime(fact.timestamp),
                 repairSource: graph.events.get(fact.eventId)?.npcRepair || null,
-                status: graph.isFactSourceDeleted(fact) ? 'invalid' : 'active',
-                sourceStamp: graph.events.get(fact.eventId)?.floorStamp,
+                status: graph.knowledgeStatus(resolved, fact, edge),
+                sourceStamp: graph.events.get(fact.eventId)?.floorStamp || graph.events.get(fact.eventId)?.backfill?.stamp || graph.events.get(fact.eventId)?.npcRepair?.stamp,
                 swipe: graph.events.get(fact.eventId)?.swipe,
                 content: fact.content,
                 distortedContent: edge.distortedContent || null,
@@ -5257,9 +5225,9 @@ const wandActions = {
         items.sort((a, b) => (b.messageId - a.messageId) || ((b.orderIndex ?? 0) - (a.orderIndex ?? 0)) || (b.learnedAtMsg - a.learnedAtMsg));
         let unauthorizedSecretCount = 0;
         for (const fact of graph.facts.values()) {
-            if (!fact.isSecret) continue;
+            if (!fact.isSecret || graph.isFactSourceDeleted(fact)) continue;
             const edge = edges.get(fact.id);
-            if (!edge || edge.distortedContent || edge.learnedAtMsg > fact.messageId) unauthorizedSecretCount++;
+            if (!edge || edge.forgotten || edge.distortedContent || edge.learnedAtMsg > fact.messageId) unauthorizedSecretCount++;
         }
         const aliasInfo = typeof graph.inspectNpcAliases === 'function'
             ? graph.inspectNpcAliases(resolved)
@@ -5356,7 +5324,7 @@ const wandActions = {
                     const liveFact = graph.facts.get(src.factId);
                     if (!liveFact || graph.isFactSourceDeleted(liveFact)) return false;
                     const liveEdge = liveEdges.get(src.factId);
-                    if (!liveEdge) return false;
+                    if (!liveEdge || liveEdge.forgotten) return false;
                     const liveText = String(liveEdge.distortedContent || liveFact.content || '').replace(/\s+/g, ' ').trim().slice(0, 200);
                     const liveLearned = Number.isInteger(liveEdge.learnedAtMsg) ? liveEdge.learnedAtMsg : (Number.isInteger(liveFact.messageId) ? liveFact.messageId : 0);
                     return liveText === src.visibleText && liveLearned === src.learnedAtMsg;

@@ -7,6 +7,8 @@
  * 3. 任何未获知事实、他人秘密、已删除/已失效来源绝不可进入该角色的结晶摘要。
  */
 
+import { visibleKnowledge } from './memory_equivalence.js';
+
 const wordSeg = new Intl.Segmenter('zh', { granularity: 'word' });
 
 function sanitizeChapterText(val, maxLen = 280) {
@@ -42,6 +44,46 @@ function tokenizeSimple(text) {
     return out;
 }
 
+// The same fact ID can denote an early rumor and a later firsthand account.
+// A cached chapter can be reused only with the version that supplied its text.
+function evidenceDigest(items) {
+    return fnv1aHex(JSON.stringify(items.map(it =>
+        [it.factId, it.sourceType, it.sourceNpc, it.distorted, it.visibleText])));
+}
+
+function chapterEvidence(graph, npcId, factId, floor) {
+    const fact = graph.facts?.get(factId);
+    if (!fact || fact.messageId > floor || graph.isFactSourceDeleted?.(fact)) return null;
+    const edge = visibleKnowledge(graph, npcId, factId, floor);
+    if (!edge) return null;
+    const visibleText = sanitizeChapterText(edge.distortedContent || fact.content, 200);
+    if (!visibleText) return null;
+    return {
+        factId,
+        learnedAtMsg: Number.isInteger(edge.learnedAtMsg) ? edge.learnedAtMsg : fact.messageId,
+        sourceType: edge.sourceType || 'WITNESS',
+        sourceNpc: edge.sourceNpc || null,
+        distorted: Boolean(edge.distortedContent),
+        visibleText
+    };
+}
+
+function chapterVisible(ch, graph, npcId, floor) {
+    if (!ch?.summary?.trim?.() || !Array.isArray(ch.floorRange) || ch.floorRange[1] > floor ||
+        ch.maxLearnedAtMsg > floor) return false;
+    if (!graph || !npcId) return true;
+    if (!ch.factIds?.length) return !ch.evidenceDigest;
+    const items = [];
+    for (const id of ch.factIds) {
+        const item = chapterEvidence(graph, npcId, id, floor);
+        if (!item) return false;
+        // Legacy summaries have no proof of which version they compressed.
+        if (!ch.evidenceDigest && graph.knowledgeEdges?.get(npcId)?.get(id)?.history?.length) return false;
+        items.push(item);
+    }
+    return !ch.evidenceDigest || evidenceDigest(items) === ch.evidenceDigest;
+}
+
 /**
  * 严格基于单角色可见子图规划待结晶的阶段块。
  * - 自动保留最近 `keepRecentFloors` 楼作为鲜活原子记忆，不参与旧阶段压缩；
@@ -71,40 +113,35 @@ export function planNpcChapterCandidates(graph, npcId, {
         }
     }
     const cutoffFloor = Math.max(-1, maxKnownFloor - Math.max(0, Number(keepRecentFloors) || 0));
+    const asOf = Number.isInteger(currentFloor) ? currentFloor : Infinity;
 
     // 收集已被有效章节覆盖的 factId 与楼层区间
     const existingChapters = Array.isArray(npc.chapters) ? npc.chapters : [];
     const coveredFactIds = new Set();
     for (const ch of existingChapters) {
-        if (Array.isArray(ch?.factIds)) {
+        if (Array.isArray(ch?.factIds) && chapterVisible(ch, graph, resolved, asOf)) {
             for (const fid of ch.factIds) coveredFactIds.add(fid);
         }
     }
 
     const visibleItems = [];
-    for (const [factId, edge] of edges) {
+    for (const factId of edges.keys()) {
         if (coveredFactIds.has(factId)) continue;
         const fact = graph.facts.get(factId);
         if (!fact) continue;
-        if (typeof graph.isFactSourceDeleted === 'function' && graph.isFactSourceDeleted(fact)) continue;
         const floor = Number.isInteger(fact.messageId) ? fact.messageId : 0;
         if (floor > cutoffFloor) continue;
-        const visibleText = sanitizeChapterText(edge.distortedContent || fact.content, 200);
-        if (!visibleText) continue;
+        const evidence = chapterEvidence(graph, resolved, factId, asOf);
+        if (!evidence || evidence.learnedAtMsg > cutoffFloor) continue;
         visibleItems.push({
-            factId: fact.id,
+            ...evidence,
             shortId: fact.shortId || fact.id,
             floor,
             orderIndex: Number.isInteger(fact.orderIndex) ? fact.orderIndex : 0,
-            learnedAtMsg: Number.isInteger(edge.learnedAtMsg) ? edge.learnedAtMsg : floor,
             storyTime: typeof graph.normalizeStoryTime === 'function'
                 ? graph.normalizeStoryTime(fact.timestamp)
                 : (typeof fact.timestamp === 'string' ? fact.timestamp : ''),
-            sourceType: edge.sourceType || 'WITNESS',
-            sourceNpc: edge.sourceNpc || null,
-            distorted: Boolean(edge.distortedContent),
-            isSecret: Boolean(fact.isSecret),
-            visibleText
+            isSecret: Boolean(fact.isSecret)
         });
     }
 
@@ -142,6 +179,7 @@ export function planNpcChapterCandidates(graph, npcId, {
         const factIds = items.map(it => it.factId);
         return {
             id: buildChapterId(resolved, startFloor, endFloor, factIds),
+            evidenceDigest: evidenceDigest(items),
             npcId: resolved,
             floorRange: [startFloor, endFloor],
             maxLearnedAtMsg,
@@ -199,6 +237,7 @@ export function heuristicConsolidateChapter(npcId, candidate) {
 
     return {
         id: candidate.id,
+        evidenceDigest: candidate.evidenceDigest,
         floorRange: [startFloor, endFloor],
         maxLearnedAtMsg: Number.isInteger(candidate?.maxLearnedAtMsg) ? candidate.maxLearnedAtMsg : endFloor,
         storyTimeRange: candidate.storyTimeRange || [],
@@ -253,6 +292,7 @@ export function parseChapterConsolidationResponse(rawText, candidate) {
     const title = sanitizeChapterText(parsed.title, 44) || `第${startFloor}-${endFloor}楼阶段记忆`;
     return {
         id: candidate.id,
+        evidenceDigest: candidate.evidenceDigest,
         floorRange: [startFloor, endFloor],
         maxLearnedAtMsg: Number.isInteger(candidate?.maxLearnedAtMsg) ? candidate.maxLearnedAtMsg : endFloor,
         storyTimeRange: candidate.storyTimeRange || [],
@@ -277,24 +317,7 @@ export function selectRelevantNpcChapters(chapters, {
 } = {}) {
     if (!Array.isArray(chapters) || !chapters.length) return [];
     const maxMsg = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
-    const npcEdges = graph && npcId ? graph.knowledgeEdges?.get(npcId) : null;
-    const eligible = chapters.filter(ch => {
-        if (!ch || typeof ch.summary !== 'string' || !ch.summary.trim()) return false;
-        if (!Array.isArray(ch.floorRange) || (Number(ch.floorRange[1]) || 0) > maxMsg) return false;
-        const maxLearned = Number.isInteger(ch.maxLearnedAtMsg) ? ch.maxLearnedAtMsg : (Number(ch.floorRange[1]) || 0);
-        if (maxLearned > maxMsg) return false;
-        if (npcEdges && Array.isArray(ch.factIds) && ch.factIds.length > 0) {
-            for (const fid of ch.factIds) {
-                const fact = graph.facts?.get(fid);
-                if (!fact || (typeof graph.isFactSourceDeleted === 'function' && graph.isFactSourceDeleted(fact))) return false;
-                const edge = npcEdges.get(fid);
-                if (!edge) return false;
-                const learnedAt = Number.isFinite(edge.learnedAtMsg) ? edge.learnedAtMsg : (Number(fact.messageId) || 0);
-                if (learnedAt > maxMsg) return false;
-            }
-        }
-        return true;
-    });
+    const eligible = chapters.filter(ch => chapterVisible(ch, graph, npcId, maxMsg));
     if (!eligible.length) return [];
 
     const qTerms = tokenizeSimple(queryText);

@@ -1,6 +1,7 @@
 // 只返回可作为分析素材的文本。桥接调用不触发召回、评分或模型请求。
 import { floorStamp, isTransAmFloorHidden, rowData } from './backfill.js';
 import { GHOST_HIDE_META_KEY } from './ghost_hide.js';
+import { visibleKnowledge } from './memory_equivalence.js';
 
 const sources = new Map([
     ['ACTOR', '亲历'], ['WITNESS', '目击'], ['HEARSAY', '转述'],
@@ -72,7 +73,7 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
     const knownByAll = fact => {
         if (fact.isSecret || fact.subtle || fact.inferenceTarget || fact.requiresAbilities?.length || !graph.npcs.size) return false;
         for (const id of graph.npcs.keys()) {
-            const e = graph.knowledgeEdges.get(id)?.get(fact.id);
+            const e = visibleKnowledge(graph, id, fact.id, toIndex);
             if (!e || !Number.isInteger(e.learnedAtMsg) || e.learnedAtMsg !== fact.messageId ||
                 !['ACTOR', 'WITNESS'].includes(e.sourceType) || e.distortedContent || e.conflictRumor) return false;
         }
@@ -101,7 +102,7 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
             evidence.push({ floor: i, kind, text, ...(terms.length ? { terms } : {}) });
         }
         if (npc) {
-            const edge = graph.knowledgeEdges.get(npc)?.get(fact.id);
+            const edge = visibleKnowledge(graph, npc, fact.id, toIndex);
             if (!edge || !sources.has(edge.sourceType) || !Number.isInteger(edge.learnedAtMsg) ||
                 edge.learnedAtMsg < i || !verified.has(edge.learnedAtMsg)) continue;
             if (edge.sourceType === 'RUMOR_FALSE' && !edge.distortedContent) continue;
@@ -119,6 +120,12 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
         }
         for (const c of graph.commitments.values()) {
             if (!verified.has(c.createdAtMsg) || (npc && !c.knowers?.includes(npc))) continue;
+            if (npc && c.factId) {
+                const basis = graph.resolveFactRef(c.factId);
+                const edge = basis && visibleKnowledge(graph, npc, basis.id, toIndex);
+                if (!edge || edge.distortedContent || !verified.has(edge.learnedAtMsg) ||
+                    !trustedEvents.get(basis.eventId)?.has(basis.messageId)) continue;
+            }
             if (c.status !== 'open' && (!Number.isInteger(c.resolvedAtMsg) || c.resolvedAtMsg <= toIndex)) continue;
             add(c.createdAtMsg, '待履行约定', c.content);
         }

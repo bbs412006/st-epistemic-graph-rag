@@ -1,4 +1,5 @@
 import {archiveEvidenceLocator, extractJsonPayload, explicitlyUnheard} from './backfill.js';
+import {forgottenPassages, visibleKnowledge} from './memory_equivalence.js';
 
 const canonical = value => String(value??'').normalize('NFKC').toLowerCase().replace(/[\s。！？；，、,.!?;:：]+/g,'');
 const namesFor = npc => [...new Set([npc.id,npc.name,...(npc.aliases||[])].filter(n=>typeof n==='string'&&n.trim()).map(n=>n.trim()))];
@@ -33,7 +34,7 @@ export function chooseNpcRepairSources(sources, graph, npcId, mode='smart') {
     }
     for(const [fid,edge] of graph.knowledgeEdges.get(npcId)||[]) {
         const fact=graph.facts.get(fid);
-        if(retired(graph,fact)) continue;
+        if(edge.forgotten||retired(graph,fact)) continue;
         present.add(fact.messageId);
         present.add(edge.learnedAtMsg);
     }
@@ -50,10 +51,13 @@ export function buildNpcRepairPrompt(graph, npcId, batch, { legacyKernelHeader =
     const npc=graph.npcs.get(npcId);
     if(!npc) throw Error('当前人物不存在');
     const floors=new Set(batch.flatMap(s=>s.refs.map(([i])=>i)));
+    const cutoff=Math.max(...floors);
     const known=[];
-    for(const [fid,edge] of graph.knowledgeEdges.get(npcId)||[]) {
+    for(const [fid,current] of graph.knowledgeEdges.get(npcId)||[]) {
+        if(current.forgotten) continue;
         const fact=graph.facts.get(fid);
-        if(retired(graph,fact)||(!floors.has(fact.messageId)&&!floors.has(edge.learnedAtMsg))) continue;
+        const edge=visibleKnowledge(graph,npcId,fid,cutoff);
+        if(!edge||retired(graph,fact)||(!floors.has(fact.messageId)&&!floors.has(edge.learnedAtMsg))) continue;
         known.push({floor:edge.learnedAtMsg,content:String(edge.distortedContent||fact.content).slice(0,360)});
     }
     const payload = JSON.stringify({target:{name:npc.name||npcId,aliases:namesFor(npc),abilities:npc.abilities||[]},alreadyKnown:known.slice(0,30),sources:batch.map((s,i)=>({source:i,floors:s.refs.map(([floor])=>floor),text:s.text}))});
@@ -96,18 +100,19 @@ export async function applyNpcRepair(graph,npcId,decoded) {
     if(!graph.npcs.has(npcId)||graph.findExcludedNpc(npcId)) throw Error('人物已删除或不在当前图谱');
     const result={added:0,reused:0,duplicates:0,rejected:0};
     const known=graph.knowledgeEdges.get(npcId);
+    const forgotten=forgottenPassages(graph,npcId);
     const sameFloorKnown=new Map();
     const addKnown=(floor,content)=>{if(!sameFloorKnown.has(floor))sameFloorKnown.set(floor,new Set());sameFloorKnown.get(floor).add(canonical(content));};
     for(const [id,edge] of known) {
         const f=graph.facts.get(id);
-        if (retired(graph,f)) continue;
+        if (edge.forgotten||retired(graph,f)) continue;
         addKnown(edge.learnedAtMsg,edge.distortedContent||f.content);
         if (f.authorOriginalContent) addKnown(f.messageId,f.authorOriginalContent);
     }
     const existingByFloor=new Map();
     for(const fact of graph.facts.values()) {
         if (retired(graph,fact)) continue;
-        if (fact.authorRevoked?.includes(npcId)) {
+        if (fact.authorRevoked?.includes(npcId) || known.get(fact.id)?.forgotten) {
             addKnown(fact.messageId,fact.content);
             if (fact.authorOriginalContent) addKnown(fact.messageId,fact.authorOriginalContent);
             continue;
@@ -129,7 +134,7 @@ export async function applyNpcRepair(graph,npcId,decoded) {
             const sig=canonical(m.content);
             if(!sig){result.rejected++;continue;}
             const floor=m.messageId??lastFloor, sourceFloors=m.messageId==null?allFloors:[floor];
-            if(sourceFloors.some(i=>sameFloorKnown.get(i)?.has(sig))) {result.duplicates++;continue;}
+            if(forgotten(source,m.content,m.messageId)||sourceFloors.some(i=>sameFloorKnown.get(i)?.has(sig))) {result.duplicates++;continue;}
             // Only reuse an exact, directly evidenced fact on the same single floor.
             const matches=isDirect(m.sourceType)?sourceFloors.flatMap(i=>(existingByFloor.get(i)||[]).filter(f=>canonical(f.content)===sig)):[];
             const existing=sourceFloors.length===1&&matches.find(f=>graph.events.get(f.eventId)?.participants?.includes(npcId));

@@ -3,6 +3,7 @@
  * 解决多角色知情边界（Epistemic Boundary）与百楼级长期记忆（500+ Floors Long-Term Memory）
  */
 import { EDGE_PRIORITY, historyOf, knowledgeAsOf, rebuildKnowledge, addEvidence, removeEvidence, shiftEvidence, cloneEvidence } from './knowledge_history.js';
+import { knowledgeStatus, knowledgeView } from './knowledge_view.js';
 import { redundantEvidence } from './memory_equivalence.js';
 import { rankEvidencePaths, retainFocusedPath, containsLabel, atLabelBoundary } from './recall_paths.js';
 import { floorStamp } from './backfill.js';
@@ -665,7 +666,7 @@ export class LongTermEpistemicGraph {
             const fact = this.resolveFactRef(rawId);
             const fId = fact?.id ?? rawId;
             if (!fId || !this.facts.has(fId)) continue;
-            const edge = npcEdges.get(fId);
+            const edge = knowledgeAsOf(npcEdges.get(fId), floor);
             if (!edge) continue;
             const learnedAt = Number.isFinite(edge.learnedAtMsg) ? edge.learnedAtMsg : (fact?.messageId ?? 0);
             if (learnedAt > floor) continue;
@@ -1943,7 +1944,16 @@ export class LongTermEpistemicGraph {
             ...(Array.isArray(prevEdge?.learnedTriggers) ? { learnedTriggers: [...prevEdge.learnedTriggers] } : {}),
             ...(Number.isInteger(prevEdge?.noiseCount) && prevEdge.noiseCount > 0 ? { noiseCount: prevEdge.noiseCount } : {})
         };
-        this.knowledgeEdges.get(resolvedNpc).set(fact.id, edge);
+        let updated;
+        if (options.replace && prior) {
+            const accounts = historyOf(prior);
+            const index = accounts.findIndex(r => r.learnedAtMsg===prior.learnedAtMsg && r.sourceType===prior.sourceType &&
+                r.sourceNpc===prior.sourceNpc && r.distortedContent===prior.distortedContent && r.manual===prior.manual);
+            if (index < 0) return false;
+            accounts[index] = edge;
+            updated = rebuildKnowledge(accounts);
+        } else updated = addEvidence(prevEdge, edge);
+        this.knowledgeEdges.get(resolvedNpc).set(fact.id, updated);
         if (fact.authorRevoked) fact.authorRevoked = fact.authorRevoked.filter(id => id !== resolvedNpc);
         if (prevEdge) this.invalidateChaptersByFactIds(new Set([fact.id]), resolvedNpc);
         this.graphVersion++;
@@ -2636,7 +2646,7 @@ export class LongTermEpistemicGraph {
             const fact = this.resolveFactRef(rawFact);
             if (!npcId || !fact) return null;
             const edge = this.knowledgeEdges.get(npcId)?.get(fact.id);
-            if (!edge) return null;
+            if (!edge || edge.forgotten) return null;
             return { npcId, fact, edge };
         };
 
@@ -2740,6 +2750,7 @@ export class LongTermEpistemicGraph {
             id,
             floorRange,
             maxLearnedAtMsg,
+            ...(typeof chapterSpec.evidenceDigest === 'string' && { evidenceDigest: chapterSpec.evidenceDigest }),
             storyTimeRange: Array.isArray(chapterSpec.storyTimeRange) ? chapterSpec.storyTimeRange.slice(0, 2).map(s => sanitizeProfileText(s, 40)).filter(Boolean) : [],
             title: sanitizeProfileText(chapterSpec.title, 48) || `第${floorRange[0]}-${floorRange[1]}楼阶段记忆`,
             summary,
@@ -2874,7 +2885,7 @@ export class LongTermEpistemicGraph {
             if (!event || fact.messageId !== floor || event.npcRepair || this.isEventSourceDeleted(event) ||
                 fact.isSecret || fact.subtle || fact.inferenceTarget || fact.requiresAbilities?.length ||
                 !members.every(npc => {
-                    const edge = this.knowledgeEdges.get(npc)?.get(id);
+                    const edge = knowledgeAsOf(this.knowledgeEdges.get(npc)?.get(id));
                     return edge && edge.learnedAtMsg <= floor && !edge.distortedContent && !edge.conflictRumor &&
                         ['WITNESS', 'ACTOR'].includes(edge.sourceType);
                 })) {
@@ -2910,7 +2921,7 @@ export class LongTermEpistemicGraph {
                 if (!fact || fact.messageId !== floor) continue;
                 if (this.events.get(fact.eventId)?.npcRepair) continue;
                 if (this.isFactSourceDeleted(fact)) continue;
-                const edge = edges?.get(fact.id);
+                const edge = knowledgeAsOf(edges?.get(fact.id));
                 const sensitive = Boolean(fact.isSecret || fact.subtle || fact.requiresAbilities?.length || fact.inferenceTarget || edge?.distortedContent);
                 if (!edge || edge.learnedAtMsg > floor || edge.distortedContent || !['ACTOR', 'WITNESS'].includes(edge.sourceType)) {
                     if (sensitive || !edge) isRestricted = true;
@@ -3330,6 +3341,42 @@ export class LongTermEpistemicGraph {
         return this.timeAnchor;
     }
 
+    knowledgeView(options) {
+        return knowledgeView(this, options);
+    }
+
+    knowledgeStatus(npcId, fact, edge) {
+        return knowledgeStatus(this, npcId, fact, edge);
+    }
+
+    // Expose dated evidence as independent records. Consumers cannot rewrite
+    // the live edge, or read future versions through the historical projection.
+    knowledgeHistory(npcId, factId) {
+        const fact = this.resolveFactRef(factId);
+        return historyOf(this.knowledgeEdges.get(this.resolveNpcId(npcId))?.get(fact?.id ?? factId));
+    }
+
+    knowledgeAt(npcId, factId, floor = Infinity) {
+        const fact = this.resolveFactRef(factId);
+        if (!fact || this.isFactSourceDeleted(fact) || fact.messageId > floor) return null;
+        const edge = this.knowledgeEdges.get(this.resolveNpcId(npcId))?.get(fact.id);
+        return cloneEvidence(knowledgeAsOf(edge, floor));
+    }
+
+    forgetKnowledge(npcId, factId, floor) {
+        const id = this.resolveNpcId(npcId);
+        const fact = this.resolveFactRef(factId);
+        if (!Number.isInteger(floor) || floor < 0 || !fact || !this.knowledgeAt(id, fact.id, floor)) return false;
+        const edges = this.knowledgeEdges.get(id);
+        edges.set(fact.id, addEvidence(edges.get(fact.id), {
+            factId: fact.id, learnedAtMsg: floor, forgotten: true, confidence: 0, manual: true
+        }));
+        this.invalidateChaptersByFactIds(new Set([fact.id]), id);
+        this.graphVersion++;
+        this._episodeCache?.clear?.();
+        return true;
+    }
+
     applyGrants(grants) {
         let pending = grants;
         while (pending.length) {
@@ -3412,9 +3459,10 @@ export class LongTermEpistemicGraph {
             }
             if (needsCue && (typeof noticedCue !== 'string' || !noticedCue.trim())) return false;
         } else if (sourceType === 'HEARSAY' || sourceType === 'RUMOR_FALSE') {
-            const srcEdge = this.knowledgeEdges.get(resolvedSourceNpc)?.get(resolvedFactId);
-            // 经多次转述，默认只传说话人知道的版本。缺省或空白的 text 不能还原全知原文。
-            if (srcEdge?.learnedAtMsg > learnedAtMsg) return false;
+            const source = this.knowledgeEdges.get(resolvedSourceNpc)?.get(resolvedFactId);
+            const srcEdge = knowledgeAsOf(source, learnedAtMsg);
+            // A retelling can use only the version available at its own floor.
+            if (source && !srcEdge) return false;
             if (srcEdge?.distortedContent && (typeof distortedContent !== 'string' ||
                 !distortedContent.trim() || distortedContent.trim() === fact.content.trim())) {
                 distortedContent = srcEdge.distortedContent;
@@ -3426,7 +3474,7 @@ export class LongTermEpistemicGraph {
                     if (sourceType === 'RUMOR_FALSE') {
                         let hasOriginalHolder = false;
                         for (const edges of this.knowledgeEdges.values()) {
-                            const e = edges.get(resolvedFactId);
+                            const e = knowledgeAsOf(edges.get(resolvedFactId), learnedAtMsg);
                             if (e && ['ACTOR', 'WITNESS', 'INFERRED'].includes(e.sourceType)) {
                                 hasOriginalHolder = true;
                                 break;
@@ -3446,7 +3494,7 @@ export class LongTermEpistemicGraph {
             if (!required.every(a => this.npcs.get(resolvedNpc).abilities?.includes(a))) return false;
             const known = this.knowledgeEdges.get(resolvedNpc);
             if (!resolvedBasisIds.length ||
-                !resolvedBasisIds.every(id => id !== resolvedFactId && known.get(id)?.learnedAtMsg <= learnedAtMsg)) {
+                !resolvedBasisIds.every(id => id !== resolvedFactId && knowledgeAsOf(known.get(id), learnedAtMsg)?.learnedAtMsg <= learnedAtMsg)) {
                 return false;
             }
             fact.inferenceTarget = true;
@@ -3456,44 +3504,19 @@ export class LongTermEpistemicGraph {
 
         const npcEdges = this.knowledgeEdges.get(resolvedNpc);
         const existing = npcEdges.get(resolvedFactId);
-        const newPriority = EDGE_PRIORITY[sourceType] || 0;
-        const oldPriority = existing ? (EDGE_PRIORITY[existing.sourceType] || 0) : 0;
-
-        if (existing) {
-            if (oldPriority >= 4 && (sourceType === 'RUMOR_FALSE' || (sourceType === 'HEARSAY' && distortedContent))) {
-                existing.conflictRumor = {
-                    sourceType,
-                    sourceNpc: resolvedSourceNpc,
-                    learnedAtMsg,
-                    distortedContent: distortedContent || ''
-                };
-                // Codex #1 (P1): 认知边变更必须递增版本并失效事件段缓存
-                this.graphVersion++;
-                this._episodeCache?.clear?.();
-                return true;
-            }
-            if (newPriority < oldPriority) {
-                return true;
-            }
-        }
-
-        const keepDistortedVec = existing && existing.distortedContent === distortedContent && existing.distortedEmbedding;
-        npcEdges.set(resolvedFactId, {
+        const next = addEvidence(existing, {
             factId: resolvedFactId,
             sourceType,
             sourceNpc: resolvedSourceNpc,
             learnedAtMsg,
             confidence,
             distortedContent,
-            ...(keepDistortedVec ? {
-                distortedEmbedding: existing.distortedEmbedding,
-                distortedEmbeddingSpace: existing.distortedEmbeddingSpace
-            } : {}),
             ...(conflictRumor && { conflictRumor }),
             ...(sourceType === 'INFERRED' && { basisFactIds: [...resolvedBasisIds] }),
             ...(noticedCue && { noticedCue })
         });
-        if (existing && (existing.distortedContent !== distortedContent || existing.sourceType !== sourceType)) {
+        npcEdges.set(resolvedFactId, next);
+        if (existing && (existing.distortedContent !== next.distortedContent || existing.sourceType !== next.sourceType)) {
             this.invalidateChaptersByFactIds(new Set([resolvedFactId]), resolvedNpc);
         }
         // Codex #1 (P1): 新增或替换认知边后立即失效派生事件段缓存，防止旧标题残留已替换前的词项
@@ -3529,6 +3552,8 @@ export class LongTermEpistemicGraph {
             throw new Error(`违规传递：角色 [${from}] 自身并不知道事实 [${resolvedFactId}]，无法向 [${to}] 传递`);
         }
 
+        const sender = knowledgeAsOf(senderEdges.get(resolvedFactId), learnedAtMsg ?? currentMsgId ?? Infinity);
+        if (!sender) return false;
         if (requireCoPresence && !remote) {
             const msgId = currentMsgId ?? learnedAtMsg;
             const present = scene ? new Set(scene.participants) : this.messagePresence.get(msgId);
@@ -3542,9 +3567,9 @@ export class LongTermEpistemicGraph {
             factId: resolvedFactId,
             sourceType: isFalseRumor ? 'RUMOR_FALSE' : 'HEARSAY',
             sourceNpc: from,
-            learnedAtMsg: learnedAtMsg ?? senderEdges.get(resolvedFactId).learnedAtMsg,
+            learnedAtMsg: learnedAtMsg ?? currentMsgId ?? sender.learnedAtMsg,
             confidence,
-            distortedContent: partialOrDistortedText || senderEdges.get(resolvedFactId).distortedContent
+            distortedContent: partialOrDistortedText || sender.distortedContent
         });
     }
 
@@ -3649,9 +3674,11 @@ export class LongTermEpistemicGraph {
             if (npc.name) visibleDictTerms.push(npc.name);
             if (Array.isArray(npc.aliases)) visibleDictTerms.push(...npc.aliases);
         }
-        for (const [factId, edge] of npcEdges) {
+        for (const [factId, stored] of npcEdges) {
             const fact = this.facts.get(factId);
-            if (!fact || this.isFactSourceDeleted(fact) || (edge.learnedAtMsg ?? fact.messageId) > (currentMsgId ?? Infinity)) continue;
+            const edge = knowledgeAsOf(stored, currentMsgId ?? Infinity);
+            if (!edge || !fact || this.isFactSourceDeleted(fact) || fact.messageId > (currentMsgId ?? Infinity)) continue;
+            visible.set(factId, { fact, edge });
             if (!edge.distortedContent) {
                 if (Array.isArray(fact.entities)) visibleDictTerms.push(...fact.entities);
                 if (Array.isArray(fact.keywords)) visibleDictTerms.push(...fact.keywords);
@@ -3664,12 +3691,7 @@ export class LongTermEpistemicGraph {
         const dictionary = compileDictionary(visibleDictTerms);
         const queryTerms = words(query, dictionary);
 
-        for (const [factId, originalEdge] of npcEdges) {
-            const fact = this.facts.get(factId);
-            if (!fact || this.isFactSourceDeleted(fact) || (originalEdge.learnedAtMsg ?? fact.messageId) > (currentMsgId ?? Infinity)) continue;
-            // 冲突传言的获知楼层独立于亲历，既不能提前注入，也不能提前影响分词和召回。
-            const edge = originalEdge.conflictRumor?.learnedAtMsg > currentMsgId
-                ? { ...originalEdge, conflictRumor: null } : originalEdge;
+        for (const [factId, { fact, edge }] of visible) {
             const text = edge.distortedContent || fact.content;
             // Tokenization depends on the NPC's visible dictionary. Never reuse
             // a global fact cache populated under another NPC's knowledge.
@@ -4235,8 +4257,9 @@ export class LongTermEpistemicGraph {
         for (const fact of this.facts.values()) {
             if (this.events.get(fact.eventId)?.npcRepair) continue; // personal repair must not change global masking
             if (this.isFactSourceDeleted(fact)) continue;
-            const edge = edges?.get(fact.id);
-            if (!fact.isSecret && !fact.subtle && !fact.requiresAbilities?.length && !fact.inferenceTarget && !edge?.distortedContent) continue;
+            const stored = edges?.get(fact.id);
+            const edge = knowledgeAsOf(stored);
+            if (!stored?.forgotten && !fact.isSecret && !fact.subtle && !fact.requiresAbilities?.length && !fact.inferenceTarget && !edge?.distortedContent) continue;
             if (!edge || edge.learnedAtMsg > fact.messageId || edge.distortedContent ||
                 !['ACTOR', 'WITNESS'].includes(edge.sourceType)) {
                 restricted.add(fact.messageId);
@@ -4249,7 +4272,7 @@ export class LongTermEpistemicGraph {
         const visible = new Map();
         for (const fact of this.facts.values()) {
             if (this.isFactSourceDeleted(fact)) continue;
-            const edge = edges?.get(fact.id);
+            const edge = knowledgeAsOf(edges?.get(fact.id));
             if ((!restricted.has(fact.messageId) && !this.coveredFloors.has(fact.messageId)) ||
                 !edge || edge.learnedAtMsg > fact.messageId) continue;
             const lines = visible.get(fact.messageId) || [];
@@ -4403,14 +4426,19 @@ export class LongTermEpistemicGraph {
         const removedPairs = new Map();
         for (const [npcId, npcEdges] of this.knowledgeEdges) {
             for (const [fId, edge] of npcEdges) {
-                if (removedFactIds.has(fId) || edge.learnedAtMsg === floorIndex) {
+                if (removedFactIds.has(fId)) {
                     npcEdges.delete(fId);
-                    if (!removedFactIds.has(fId)) {
-                        if (!removedPairs.has(npcId)) removedPairs.set(npcId, new Set());
-                        removedPairs.get(npcId).add(fId);
-                    }
-                } else if (edge.conflictRumor?.learnedAtMsg === floorIndex) {
-                    delete edge.conflictRumor;
+                    continue;
+                }
+                const kept = removeEvidence(edge, at => at === floorIndex);
+                if (kept === edge) continue;
+                if (kept) {
+                    npcEdges.set(fId, kept);
+                    this.invalidateChaptersByFactIds(new Set([fId]), npcId);
+                } else {
+                    npcEdges.delete(fId);
+                    if (!removedPairs.has(npcId)) removedPairs.set(npcId, new Set());
+                    removedPairs.get(npcId).add(fId);
                 }
             }
         }
@@ -4488,15 +4516,16 @@ export class LongTermEpistemicGraph {
             }
         }
         const snapEdges = [];
-        const snapRumors = [];
         for (const [npcId, npcEdges] of this.knowledgeEdges) {
             for (const [fId, edge] of npcEdges) {
                 if (this.events.get(this.facts.get(fId)?.eventId)?.npcRepair) continue;
-                if (snapFactIds.has(fId) || edge.learnedAtMsg === floorIndex) {
-                    snapEdges.push([npcId, fId, { ...edge }]);
-                } else if (edge.conflictRumor?.learnedAtMsg === floorIndex) {
-                    snapRumors.push([npcId, fId, { ...edge.conflictRumor }]);
-                }
+                // Facts born on this branch travel with the full edge. For a
+                // pre-existing fact, stash only evidence tied to this floor.
+                const saved = snapFactIds.has(fId) ? edge :
+                    edge.history?.length || edge.conflictRumor
+                        ? removeEvidence(edge, at => at !== floorIndex)
+                        : edge.learnedAtMsg === floorIndex ? edge : null;
+                if (saved) snapEdges.push([npcId, fId, cloneEvidence(saved)]);
             }
         }
         const snapPresence = this.messagePresence.has(floorIndex) ? new Set(this.messagePresence.get(floorIndex)) : null;
@@ -4551,7 +4580,6 @@ export class LongTermEpistemicGraph {
             events: snapEvents,
             facts: snapFacts,
             edges: snapEdges,
-            ...(snapRumors.length && { rumors: snapRumors }),
             presence: snapPresence,
             covered: snapCovered,
             ...(snapCoveredPairs.length ? { coveredPairs: snapCoveredPairs } : {}),
@@ -4578,13 +4606,19 @@ export class LongTermEpistemicGraph {
             this.facts.set(fId, { ...fact });
         }
         for (const [npcId, fId, edge] of targetSnap.edges) {
-            if (!this.ensureNpc(npcId)) continue;
-            this.knowledgeEdges.get(npcId).set(fId, { ...edge });
+            const fact = this.facts.get(fId);
+            if (!fact || fact.authorRevoked?.includes(npcId) || !this.ensureNpc(npcId)) continue;
+            const edges = this.knowledgeEdges.get(npcId);
+            const base = edges.get(fId);
+            edges.set(fId, base ? addEvidence(base, edge) : cloneEvidence(edge));
         }
-        // 只恢复换页楼上的附加传言，不能覆盖、重建或授权原有认知边。
+        // Legacy branches stored a separate rumor rather than testimony.
         for (const [npcId, fId, rumor] of targetSnap.rumors || []) {
-            const edge = this.knowledgeEdges.get(npcId)?.get(fId);
-            if (edge) edge.conflictRumor = { ...rumor };
+            const edges = this.knowledgeEdges.get(npcId);
+            const edge = edges?.get(fId);
+            if (edge && !this.facts.get(fId)?.authorRevoked?.includes(npcId)) {
+                edges.set(fId, addEvidence(edge, { ...rumor, factId: fId }));
+            }
         }
         if (targetSnap.presence) {
             this.messagePresence.set(floorIndex, new Set(targetSnap.presence));
@@ -4718,10 +4752,7 @@ export class LongTermEpistemicGraph {
                     npcEdges.delete(fId);
                     continue;
                 }
-                if (typeof edge.learnedAtMsg === 'number' && edge.learnedAtMsg > deletedIndex) {
-                    edge.learnedAtMsg -= 1;
-                }
-                if (edge.conflictRumor?.learnedAtMsg > deletedIndex) edge.conflictRumor.learnedAtMsg--;
+                npcEdges.set(fId, shiftEvidence(edge, deletedIndex));
             }
         }
 
@@ -4799,14 +4830,8 @@ export class LongTermEpistemicGraph {
                     ...(typeof fact?.messageId === 'number' ? { messageId: shiftIdx(fact.messageId) } : {})
                 }
             ]);
-            const nextEdges = (Array.isArray(snap.edges) ? snap.edges : []).map(([npcId, fId, edge]) => [
-                npcId,
-                fId,
-                {
-                    ...edge,
-                    ...(typeof edge?.learnedAtMsg === 'number' ? { learnedAtMsg: shiftIdx(edge.learnedAtMsg) } : {})
-                }
-            ]);
+            const nextEdges = (snap.edges || []).map(([npcId, fId, edge]) =>
+                [npcId, fId, shiftEvidence(edge, deletedIndex)]).filter(([, , edge]) => edge);
             const nextCoveredPairs = Array.isArray(snap.coveredPairs)
                 ? snap.coveredPairs
                     .filter(([pIdx]) => pIdx !== deletedIndex)
@@ -4891,14 +4916,19 @@ export class LongTermEpistemicGraph {
         const removedPairs = new Map();
         for (const [npcId, npcEdges] of this.knowledgeEdges) {
             for (const [fId, edge] of npcEdges) {
-                if (removedFactIds.has(fId) || edge.learnedAtMsg >= minFloor) {
+                if (removedFactIds.has(fId)) {
                     npcEdges.delete(fId);
-                    if (!removedFactIds.has(fId)) {
-                        if (!removedPairs.has(npcId)) removedPairs.set(npcId, new Set());
-                        removedPairs.get(npcId).add(fId);
-                    }
-                } else if (edge.conflictRumor?.learnedAtMsg >= minFloor) {
-                    delete edge.conflictRumor;
+                    continue;
+                }
+                const kept = removeEvidence(edge, at => at >= minFloor);
+                if (kept === edge) continue;
+                if (kept) {
+                    npcEdges.set(fId, kept);
+                    this.invalidateChaptersByFactIds(new Set([fId]), npcId);
+                } else {
+                    npcEdges.delete(fId);
+                    if (!removedPairs.has(npcId)) removedPairs.set(npcId, new Set());
+                    removedPairs.get(npcId).add(fId);
                 }
             }
         }
@@ -4908,8 +4938,15 @@ export class LongTermEpistemicGraph {
         for (const k of [...this.coveredFloors.keys()]) {
             if (k >= minFloor || pairedFloorsToClear.has(k)) this.coveredFloors.delete(k);
         }
-        for (const k of [...this.swipeBranches.keys()]) {
-            if (k >= minFloor) this.swipeBranches.delete(k);
+        for (const [floor, branches] of this.swipeBranches) {
+            if (floor >= minFloor) {
+                this.swipeBranches.delete(floor);
+            } else {
+                for (const branch of branches.values()) {
+                    branch.edges = (branch.edges || []).map(([npcId, id, edge]) =>
+                        [npcId, id, removeEvidence(edge, at => at >= minFloor)]).filter(([, , edge]) => edge);
+                }
+            }
         }
         for (const k of [...this.recallLog.keys()]) {
             if (k >= minFloor) this.recallLog.delete(k);
@@ -5080,7 +5117,7 @@ export class LongTermEpistemicGraph {
         const npcEdges = this.knowledgeEdges.get(resolvedNpc);
         const enrichForSort = (item) => {
             const fact = this.facts.get(item.factId);
-            const edge = npcEdges?.get(item.factId);
+            const edge = knowledgeAsOf(npcEdges?.get(item.factId), queryContext?.currentMsgId ?? item.learnedAtMsg ?? Infinity);
             return {
                 item,
                 fact: fact || {
@@ -5540,7 +5577,7 @@ export class LongTermEpistemicGraph {
             const strictlyPrivate = [];
             for (const npc of holders) {
                 const item = items.get(npc);
-                const edge = this.knowledgeEdges.get(npc)?.get(factId);
+                const edge = knowledgeAsOf(this.knowledgeEdges.get(npc)?.get(factId), currentMsgId);
                 const canShare = !edge?.distortedContent &&
                     !item.conflictRumor &&
                     ['ACTOR', 'WITNESS'].includes(item.sourceType);
@@ -5584,7 +5621,7 @@ export class LongTermEpistemicGraph {
                 } else {
                     const npc = group[0];
                     const item = items.get(npc);
-                    const edge = this.knowledgeEdges.get(npc)?.get(factId) || { learnedAtMsg: item.learnedAtMsg };
+                    const edge = knowledgeAsOf(this.knowledgeEdges.get(npc)?.get(factId), currentMsgId) || { learnedAtMsg: item.learnedAtMsg };
                     pushPrivate(npc, {
                         factId,
                         item,
@@ -5959,7 +5996,7 @@ export class LongTermEpistemicGraph {
             };
         };
         const serializeEdge = (e) => {
-            const { _termsCache, distortedEmbedding, distortedEmbeddingSpace, ...rest } = e;
+            const { _termsCache, distortedEmbedding, distortedEmbeddingSpace, ...rest } = cloneEvidence(e);
             if (!includeEmbeddings) return rest;
             return {
                 ...rest,
@@ -6080,15 +6117,14 @@ export class LongTermEpistemicGraph {
             if (!this.factsByFloor.has(fact.messageId)) this.factsByFloor.set(fact.messageId, new Set());
             this.factsByFloor.get(fact.messageId).add(fact.id);
         }
+        const restoreEdge = original => {
+            const edge = cloneEvidence(original);
+            if (edge.distortedEmbedding) edge.distortedEmbedding = new Float32Array(edge.distortedEmbedding);
+            return edge;
+        };
         this.knowledgeEdges = new Map((data.knowledgeEdges || []).map(([npcId, arr]) => [
             npcId,
-            new Map(arr.map(([fid, e]) => [
-                fid,
-                {
-                    ...e,
-                    ...(e.distortedEmbedding && { distortedEmbedding: new Float32Array(e.distortedEmbedding) })
-                }
-            ]))
+            new Map(arr.map(([fid, e]) => [fid, restoreEdge(e)]))
         ]));
         this.messagePresence = new Map((data.messagePresence || []).map(([msgId, arr]) => [
             Number(msgId),
@@ -6133,14 +6169,7 @@ export class LongTermEpistemicGraph {
                         fid,
                         { ...f, embedding: f.embedding ? new Float32Array(f.embedding) : null }
                     ]),
-                    edges: (snap.edges || []).map(([nid, fid, e]) => [
-                        nid,
-                        fid,
-                        {
-                            ...e,
-                            ...(e.distortedEmbedding && { distortedEmbedding: new Float32Array(e.distortedEmbedding) })
-                        }
-                    ]),
+                    edges: (snap.edges || []).map(([nid, fid, e]) => [nid, fid, restoreEdge(e)]),
                     ...(Array.isArray(snap.rumors) && { rumors: snap.rumors.filter(row =>
                         Array.isArray(row) && row[2]?.learnedAtMsg === Number(floor)) }),
                     presence: snap.presence ? new Set(snap.presence) : null,

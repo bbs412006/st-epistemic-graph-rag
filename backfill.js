@@ -1,5 +1,6 @@
 // TRANS-AM uses this fingerprint to bind an archive entry to the selected chat swipe.
 import { GHOST_HIDE_META_KEY } from './ghost_hide.js';
+import { forgottenPassages } from './memory_equivalence.js';
 import { normalizeStoryTime } from './long_term_graph_rag.js';
 import { foldedSummary, matchesFold } from './transam_history_repair.js';
 import { HARO_MEMORY_MARKER, isTransAmFloorHidden } from './transam_bridge.js';
@@ -1623,7 +1624,8 @@ export function mergeBackfillItem(graph, item, chat = null) {
         // A mismatched extraction flag cannot downgrade the original scene,
         // lift an author's veto or reactivate a superseded state.
         const match = compatible || matches.find(f => graph.events.get(f.eventId)?.floorStamp ||
-            f.authorRevoked?.length || f.supersededBy);
+            f.authorRevoked?.length || f.supersededBy ||
+            [...graph.knowledgeEdges.values()].some(edges => edges.get(f.id)?.forgotten));
         if (!match) {
             let id = incoming.id;
             for (let i = 1; graph.facts.has(id) || reserved.has(id); i++) id = incoming.id + '~' + i;
@@ -1649,6 +1651,8 @@ export function mergeBackfillItem(graph, item, chat = null) {
         }
     }
     const epistemicGrants = [];
+    const forgottenByNpc = new Map();
+    const incomingById = new Map(item.facts.map(f => [f.id, f]));
     for (const grant of item.epistemicGrants) {
         if (blocked.has(grant.factId) || grant.basisFactIds?.some(id => blocked.has(id))) continue;
         const factId = remap.get(grant.factId);
@@ -1660,7 +1664,12 @@ export function mergeBackfillItem(graph, item, chat = null) {
             ...(graph.messagePresence?.get(grant.learnedAtMsg ?? event.messageId) || []),
         ] });
         const existing = graph.knowledgeEdges.get(npcId)?.get(factId);
-        if (existingFact?.authorRevoked?.includes(npcId) || (existing && (existing.manual || existing.confidence !== 0))) continue;
+        if (existingFact?.authorRevoked?.includes(npcId) || (existing && (existing.forgotten || existing.manual || existing.confidence !== 0))) continue;
+        if (!forgottenByNpc.has(npcId)) forgottenByNpc.set(npcId, forgottenPassages(graph, npcId));
+        const forgotten = forgottenByNpc.get(npcId);
+        const incoming = incomingById.get(grant.factId);
+        if (forgotten(receipt, incoming.content, incoming.messageId) ||
+            forgotten(receipt, grant.distortedContent, grant.learnedAtMsg)) continue;
         epistemicGrants.push({ ...grant, factId,
             ...(directScene && { sceneId: owner.id, segmentIndex: existingFact.segmentIndex ?? owner.segmentIndex }),
             basisFactIds: (grant.basisFactIds || []).map(id => remap.get(id) || id) });
@@ -1675,7 +1684,7 @@ export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {})
     for (const [npc, edges] of graph?.knowledgeEdges || []) {
         if (!npc || graph.excludedNpcs?.has(npc)) continue;
         for (const [id, edge] of edges) {
-            if (edge && edge.confidence !== 0 && (!edge.factId || edge.factId === id)) known.add(id);
+            if (edge && !edge.forgotten && edge.confidence !== 0 && (!edge.factId || edge.factId === id)) known.add(id);
         }
     }
     const usableEvents = new Set();
@@ -2110,10 +2119,33 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
     const pendingReminderMessages = archiveMessages.filter(isStandalonePendingReminder);
     const bodyMessages = archiveMessages.filter(m => !isStandalonePendingReminder(m));
 
+    // A missing live grant can make an archive look unconverted. Keep the
+    // configured policy for unrelated paragraphs, but do not use that fallback
+    // to retell an event the active speaker has explicitly forgotten.
+    const forgottenFloors = new Set(), forgottenText = new Set();
+    const activeId = activeNpc && (graph?.resolveNpcId?.(activeNpc) || activeNpc);
+    for (const [id, edge] of graph?.knowledgeEdges?.get(activeId) || []) {
+        if (!edge?.forgotten) continue;
+        const fact = graph.facts.get(id);
+        if (!fact || graph.isFactSourceDeleted?.(fact)) continue;
+        forgottenFloors.add(fact.messageId);
+        forgottenText.add(fact.content);
+        if (fact.authorOriginalContent) forgottenText.add(fact.authorOriginalContent);
+        for (const record of edge.history || []) {
+            if (record.forgotten) continue;
+            forgottenFloors.add(record.learnedAtMsg);
+            if (record.distortedContent) forgottenText.add(record.distortedContent);
+        }
+    }
+    const repeatsForgotten = text => {
+        for (const passage of forgottenText) if (passage && text.includes(passage)) return true;
+        return false;
+    };
+
     let ledgerHidden = 0;
     const toRemove = new Set();
-    if (hideUnresolvedLedger && pendingReminderMessages.length) {
-        for (const msg of pendingReminderMessages) {
+    for (const msg of pendingReminderMessages) {
+        if (hideUnresolvedLedger || repeatsForgotten(outgoingText(msg))) {
             toRemove.add(msg);
             ledgerHidden++;
         }
@@ -2182,7 +2214,7 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
                 const cov = assessTransamSourceCoverage(source, name, graph, ctx.chat, { requireKnowledge, index: coverageIndex, storyFilter });
                 const complete = cov.complete;
                 const paragraph = '\n\n' + source.text + '\n\n';
-                if ((complete || strictArchive) && archive.includes(paragraph)) {
+                if ((complete || strictArchive || source.refs.some(([i]) => forgottenFloors.has(i))) && archive.includes(paragraph)) {
                     archive = archive.split(paragraph).join('\n\n');
                     changed = true;
                     if (complete) {
@@ -2195,6 +2227,14 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
             }
         }
 
+        if (forgottenText.size) {
+            archive = archive.split(/\n\n/).filter(paragraph => {
+                if (!repeatsForgotten(paragraph)) return true;
+                changed = true;
+                withheld++;
+                return false;
+            }).join('\n\n');
+        }
         const hasRemainingArchive = archive.trim().length > 0;
         if (hasRemainingArchive) unknownArchive = true;
         if (strictArchive && hasRemainingArchive) {
@@ -2206,8 +2246,8 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
             annotated++;
         }
 
-        const effectiveLedger = hideUnresolvedLedger ? '' : ledger;
-        if (hideUnresolvedLedger && ledger) {
+        const effectiveLedger = hideUnresolvedLedger || repeatsForgotten(ledger) ? '' : ledger;
+        if (!effectiveLedger && ledger) {
             changed = true;
             ledgerHidden++;
         }

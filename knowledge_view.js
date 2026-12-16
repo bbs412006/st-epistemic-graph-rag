@@ -1,0 +1,136 @@
+// This view is for the author only. Avoid consulting current off-branch or
+// later testimony while inspecting how a character reached a conclusion.
+import { historyOf, knowledgeAsOf } from './knowledge_history.js';
+
+function edgeFields(edge) {
+    const {sourceType, sourceNpc, learnedAtMsg, confidence, manual, distortedContent,
+        noticedCue, basisFactIds, forgotten, conflictRumor} = edge;
+    return {sourceType,sourceNpc:sourceNpc || null,learnedAtMsg,confidence,
+        manual:!!manual,distorted:!!distortedContent,distortedContent:distortedContent || null,
+        noticedCue,basisFactIds:basisFactIds?.slice(),forgotten:!!forgotten,
+        conflictRumor:conflictRumor && {...conflictRumor}};
+}
+
+export function knowledgeStatus(graph, npcId, fact, edge, floor = Infinity) {
+    if (graph.isFactSourceDeleted(fact)) return 'invalid';
+    if (fact.authorRevoked?.includes(npcId)) return 'revoked';
+    if (!edge) return 'unknown';
+    if (edge.forgotten) return 'forgotten';
+    const seen = new Set([fact.id]);
+    let next = fact.supersededBy;
+    while (next && !seen.has(next)) {
+        seen.add(next);
+        const later = graph.facts.get(next);
+        if (!later) break;
+        const known = knowledgeAsOf(graph.knowledgeEdges.get(npcId)?.get(next),floor);
+        if (later.messageId <= floor && known && !graph.isFactSourceDeleted(later) &&
+            graph._doesVisibleEdgeConveyStateSupersession(fact,{fact:later,edge:known})) return 'historical';
+        next = later.supersededBy;
+    }
+    if (edge.conflictRumor) return 'disputed';
+    if (edge.sourceType === 'RUMOR_FALSE') return 'rumor';
+    if (edge.sourceType === 'INFERRED') return 'inferred';
+    if (edge.distortedContent) return 'partial';
+    return 'active';
+}
+
+export function knowledgeView(graph, {chatId='',maxFloor=0,asOf=null,log=null} = {}) {
+    const latest = asOf == null || asOf === '';
+    const floor = latest ? Infinity : Math.max(0, Math.min(maxFloor, Math.floor(Number(asOf) || 0)));
+    function describe(f) {
+        const ev=graph.events.get(f.eventId);
+        return {
+            factId:f.id,shortId:f.shortId || f.id,messageId:f.messageId,storyTime:graph.normalizeStoryTime(f.timestamp),
+            content:f.content,anchor:f.anchor || '',isSecret:!!f.isSecret,location:ev?.location || '',
+            sourceDeleted:graph.isFactSourceDeleted(f),swipe:ev?.swipe ?? ev?.backfill?.swipe,
+            sourceStamp:ev?.floorStamp || ev?.backfill?.stamp || ev?.npcRepair?.stamp,
+            sourceKind:ev?.npcRepair?'人物补缺':ev?.backfill?.book?'归档提取':ev?.backfill?'原文回填':
+                ev?.manual || f.manual?'手动记录':ev?.silent?'后台建图':'实时建图'
+        };
+    }
+    function cell(id,f) {
+        const raw = graph.knowledgeEdges.get(id)?.get(f.id);
+        const revoked = f.authorRevoked?.includes(id);
+        if (!raw && !revoked) return null;
+        let edge = knowledgeAsOf(raw,floor);
+        if (!edge && raw) {
+            const last = raw.learnedAtMsg <= floor ? raw :
+                historyOf(raw).filter(r=>r.learnedAtMsg<=floor).at(-1);
+            if (last?.forgotten) edge=last;
+        }
+        if (!edge && !revoked) return null;
+        const status = knowledgeStatus(graph,id,f,edge,floor);
+        const item = { ...(edge && edgeFields(edge)),status };
+        if (latest && log?.byNpc?.has(id) && !['forgotten','revoked','invalid'].includes(status)) {
+            const report=log.byNpc.get(id).get(f.id);
+            item.logStatus=report?.status || 'not_recalled';
+            item.logId=report?.logId || log.id;
+            item.lastUsedFloor=report?.lastUsedFloor;
+        }
+        return item;
+    }
+    function inspect(npcId,factId) {
+        const f=graph.facts.get(factId);
+        if (!f || f.messageId > floor) return null;
+        const fact=describe(f);
+        const c=cell(npcId,f);
+        const history=historyOf(graph.knowledgeEdges.get(npcId)?.get(f.id)).filter(r=>r.learnedAtMsg<=floor).map(edgeFields);
+        // Follow the sender's version at disclosure, never their later version.
+        const seen=new Set();
+        const chain=[];
+        let id=npcId, edge=c;
+        while (id && edge && edge.sourceType && !edge.forgotten && !fact.sourceDeleted && !seen.has(id)) {
+            seen.add(id);
+            chain.unshift({npcId:id,...edgeFields(edge)});
+            id=edge.sourceNpc;
+            if (!id) break;
+            edge=graph.knowledgeAt(id,f.id,edge.learnedAtMsg);
+            if (!edge || seen.has(id)) chain.unshift({npcId:id,unknown:true});
+        }
+        return {chatId,maxFloor,asOf:latest?null:floor,fact,cell:c,history,chain};
+    }
+    function page(limit, {onlySecret=false, offset=0, npcIds=[], query='', status='', sort='event'}={}) {
+        const allNpcs=Array.from(graph.npcs.values(), n=>({id:n.id,name:n.name||n.id}));
+        const ids=new Set(npcIds);
+        const npcs=ids.size?allNpcs.filter(n=>ids.has(n.id)):allNpcs;
+        const q=String(query).trim().toLowerCase();
+        const found=[];
+        let totalFacts=0;
+        for (const fact of graph.facts.values()) {
+            if (fact.messageId > floor || (onlySecret && !fact.isSecret)) continue;
+            totalFacts++;
+            const event=graph.events.get(fact.eventId);
+            let textOk=!q || [fact.content,fact.shortId,fact.id,fact.anchor,event?.location,fact.timestamp,'#'+fact.messageId]
+                .some(v=>v && String(v).toLowerCase().includes(q));
+            let hit=!status || (status==='invalid' && graph.isFactSourceDeleted(fact));
+            let learned=-1;
+            if (!textOk || !hit || sort==='learned') {
+                for (const n of npcs) {
+                    const c=cell(n.id,fact);
+                    if (status===(c?.status||'unknown') || status===c?.logStatus) hit=true;
+                    if (c) {
+                        learned=Math.max(learned,c.learnedAtMsg ?? -1);
+                        if (!textOk) textOk=[c.distortedContent,c.sourceNpc,c.conflictRumor?.distortedContent,n.name]
+                            .some(v=>v && v.toLowerCase().includes(q));
+                    }
+                    if (hit && textOk && sort!=='learned') break;
+                }
+            }
+            if (hit && textOk) found.push({fact,learned});
+        }
+        found.sort((a,b)=>(b.learned-a.learned) || (b.fact.messageId-a.fact.messageId) ||
+            ((b.fact.orderIndex ?? 0)-(a.fact.orderIndex ?? 0)));
+        const size=Math.max(1,Math.min(200,Number(limit)||40));
+        const start=Math.min(Math.max(0,Math.floor(Number(offset)||0)),Math.max(0,Math.floor((found.length-1)/size)*size));
+        const facts=found.slice(start,start+size).map(({fact})=>{
+            const cells=Object.create(null);
+            for(const {id} of npcs) {
+                const value=cell(id,fact);
+                if(value) cells[id]=value;
+            }
+            return {...describe(fact),cells};
+        });
+        return {chatId,maxFloor,asOf:latest?null:floor,allNpcs,npcs,facts,totalFacts,filteredFacts:found.length,offset:start};
+    }
+    return {page,inspect};
+}

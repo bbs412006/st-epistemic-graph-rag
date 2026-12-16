@@ -32,8 +32,56 @@ export function evidenceKey(floor, text, structured = true) {
     return floor + (key ? '|fact|' + key : '|text|' + text.trim().replace(/\s+/g, ' '));
 }
 
+// A missing historical projection is meaningful. Never fall back to today's
+// account after knowledgeAt has rejected a future or forgotten disclosure.
+export function visibleKnowledge(graph, npcId, factId, floor = Infinity) {
+    const edge = typeof graph.knowledgeAt === 'function'
+        ? graph.knowledgeAt(npcId, factId, floor)
+        : graph.knowledgeEdges?.get(npcId)?.get(factId);
+    if (!edge || edge.forgotten || edge.learnedAtMsg > floor ||
+        (edge.sourceType === 'RUMOR_FALSE' && !edge.distortedContent)) return null;
+    return edge;
+}
+
+// A later archive may give the same evidence a different local fact ID. Match
+// only at the original event/disclosure floor, never on the forgetting floor
+// or on an independent later repetition of the same action.
+export function forgottenPassages(graph, npcId) {
+    const rows = new Map();
+    const key = (floor, value) => evidenceKey(floor, String(value || '').trim().replace(/[。.]$/u, ''));
+    for (const [id, edge] of graph.knowledgeEdges?.get(npcId) || []) {
+        if (!edge?.forgotten) continue;
+        const fact = graph.facts.get(id);
+        if (!fact || graph.isFactSourceDeleted?.(fact)) continue;
+        const owner = graph.events.get(fact.eventId);
+        const origin = owner?.backfill || owner?.npcRepair;
+        const stamp = origin?.refs?.find(([i]) => i === fact.messageId)?.[1] || owner?.floorStamp;
+        const swipe = origin?.swipe ?? owner?.swipe;
+        const add = (floor, text) => {
+            if (!Number.isInteger(floor) || !text) return;
+            rows.set(key(floor, text), floor === fact.messageId ? { stamp, swipe } : {});
+        };
+        add(fact.messageId, fact.content);
+        add(fact.messageId, fact.authorOriginalContent);
+        for (const record of edge.history || []) {
+            if (record.forgotten) continue;
+            add(record.learnedAtMsg, record.distortedContent || fact.content);
+            add(record.learnedAtMsg, fact.content);
+        }
+    }
+    return (source, text, floor) => {
+        if (!rows.size || !text) return false;
+        return source.refs.some(([i, stamp]) => {
+            if (floor != null && floor !== i) return false;
+            const row = rows.get(key(i, text));
+            return row && (!row.stamp || !stamp || stamp === row.stamp) &&
+                (row.swipe == null || source.swipe == null || row.swipe === source.swipe);
+        });
+    };
+}
+
 function simpleEdge(edge) {
-    return (edge.sourceType === 'ACTOR' || edge.sourceType === 'WITNESS') &&
+    return !edge.forgotten && !edge.history?.length && (edge.sourceType === 'ACTOR' || edge.sourceType === 'WITNESS') &&
         !edge.distortedContent && !edge.conflictRumor && !edge.noticedCue;
 }
 
