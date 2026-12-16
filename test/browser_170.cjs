@@ -385,6 +385,31 @@ async function verifyControls(page,touch,check,tap) {
     await use('[data-tab="memories"]');
 }
 
+// Wait for the chart's entry and selection transitions but not continuous effects.
+async function settleChart(page) {
+    await page.locator('[data-state="relationGraph"]').evaluate(root => Promise.allSettled(
+        root.getAnimations({subtree:true}).filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime))
+            .map(a => a.finished)));
+}
+
+// A curved SVG path's bounding-box centre can be far from its actual hit area.
+// Find a point on the wire and send a real pointer event through the chart.
+async function pickWire(page, wire, touch) {
+    await wire.scrollIntoViewIfNeeded();
+    const hit = await wire.evaluate(path => {
+        const arc = path.closest('[data-rc="edge"]');
+        for (const fraction of [.5, .35, .65, .2, .8]) {
+            const at = path.getPointAtLength(path.getTotalLength() * fraction);
+            const point = at.matrixTransform(path.getScreenCTM());
+            const x = Math.round(point.x), y = Math.round(point.y);
+            if (arc && arc.contains(document.elementFromPoint(x, y))) return {x, y};
+        }
+    });
+    assert.ok(hit, 'the directed line should have a usable pointer target');
+    if (touch) await page.touchscreen.tap(hit.x, hit.y);
+    else await page.mouse.click(hit.x, hit.y);
+}
+
 // Preview populated workspaces using the same popup, graph and tab commands as
 // the regression scenarios. No production markup is copied into the fixture.
 async function captureDesign(page, check, tap) {
@@ -466,7 +491,20 @@ async function captureDesign(page, check, tap) {
     await check('matrix');
     await tap(at(action('showRelations')));
     await top();
+    await settleChart(page);
     await check('relations');
+    await theme('paper-light');
+    await settleChart(page);
+    await check('relations-light');
+    await theme('haro-blue');
+    await tap(at('[data-rc="history"]'));
+    const floor = at('[data-rc="floor"]');
+    await floor.fill('62');
+    await floor.blur();
+    await top();
+    await settleChart(page);
+    await check('relations-history');
+    await tap(at('[data-rc="latest"]'));
     for(const tab of ['overview','logs','backfill','settings']){
         await go(tab);
         await top();
@@ -618,13 +656,50 @@ async function scenario(browser, width) {
         const pair = (a, b) => '[data-from="' + a + '"][data-to="' + b + '"]';
         const record = (a, b) => at(graph + '.egm-rc-record' + pair(a, b));
         const person = name => rc('person') + '[data-id="' + name + '"]';
+        const arc = (a,b) => at(graph + '.egm-rc-arc' + pair(a,b));
+        const lit = async (id, pairs) => {
+            const selected = await page.locator(graph + '.egm-rc-node.is-lit')
+                .evaluateAll(nodes => nodes.map(n => n.dataset.id));
+            assert.deepEqual(selected, [id], 'exactly one point of view is selected');
+            const edges = await page.locator(graph + '.egm-rc-arc.is-lit')
+                .evaluateAll(nodes => nodes.map(n => [n.dataset.from, n.dataset.to]));
+            assert.deepEqual(edges.sort(), pairs.sort(), 'highlight incoming and outgoing directions independently');
+        };
         await record('沈星', u).waitFor();
-        if (opts.screenshots) await page.waitForTimeout(900);
+        await settleChart(page);
         assert.equal(await at(person(u) + ' .egm-rc-name').textContent(), '林舟');
         assert.equal(await at(person(u)).getAttribute('aria-label'), '林舟');
+        assert.equal(await page.locator(graph + '.egm-rc-node').count(), 6);
+        assert.equal(await page.locator(graph + '.egm-rc-arc').count(), 8);
+        await lit('沈星', [['沈星',u], [u,'沈星'], ['沈星','唐筝']]);
+        assert.match(await record('沈星','唐筝').innerText(), /熟识/);
+        assert.equal(await arc('唐筝','沈星').count(), 0, 'never imply a reverse relationship');
         await check('relations');
+        const labelColor = () => at(person(u) + ' .egm-rc-name').evaluate(n => getComputedStyle(n).fill);
+        const selectTheme = async name => {
+            await click('.egm-header ' + act('toggleQuickTheme'));
+            await click(state('quickThemeMenu') + ' ' + act('setUiTheme') + '[data-ui-theme="' + name + '"]');
+            await settleChart(page);
+        };
+        const darkInk = await labelColor();
+        await selectTheme('paper-light');
+        assert.notEqual(await labelColor(), darkInk, 'labels must adapt to light paper');
+        await check('relations-light');
+        await selectTheme('auto');
         await click(person('陆离'));
+        await lit('陆离', [['陆离',u], ['唐筝','陆离']]);
         assert.match(await record('陆离', u).innerText(), /感激/);
+        await at(person('乔雨')).press('Enter');
+        await lit('乔雨', [['乔雨',u], ['乔雨','程雪']]);
+        await at(person('程雪')).press('Space');
+        await lit('程雪', [['乔雨','程雪']]);
+        await settleChart(page);
+        await pickWire(page, arc('沈星','唐筝').locator('.egm-rc-wire'), touch);
+        await lit('沈星', [['沈星',u], [u,'沈星'], ['沈星','唐筝']]);
+        assert.match(await record('沈星','唐筝').innerText(), /核对航线/);
+        await click(person('叶安'));
+        assert.match(await record('叶安','白芷').innerText(), /依赖/);
+        assert.equal(await page.locator(graph + '.egm-rc-arc.is-lit').count(), 0, 'detached pair has no main-chart edge');
         await click(person('沈星'));
         assert.match(await record('沈星', u).innerText(), /警惕/);
         assert.match(await record(u, '沈星').innerText(), /信赖/);
@@ -640,6 +715,13 @@ async function scenario(browser, width) {
             await click(editor + act('saveNpcRelation'));
             await at(state('relationEditor')).waitFor({ state: 'hidden' });
         };
+        await click(rc('add'));
+        assert.match(await at(editor + '[data-rel="title"]').innerText(), /^沈星 → /);
+        const candidates = await field('target').locator('option').evaluateAll(opts => opts.map(o => o.value));
+        assert.ok(candidates.includes('陆离') && ![u, '沈星', '唐筝'].some(id => candidates.includes(id)),
+            'do not offer the source or its existing outgoing relationships as new targets');
+        await click(editor + act('cancelRelation'));
+        assert.equal(await arc('沈星','陆离').count(), 0);
         await edit('沈星', u);
         assert.equal(await field('stance').inputValue(), '警惕');
         assert.equal(await at(editor + '[data-rel="title"]').innerText(), '沈星 → 林舟');
@@ -670,9 +752,14 @@ async function scenario(browser, width) {
         await at(rc('floor')).blur();
         await at(rc('latest')).waitFor();
         assert.match(await record('沈星', u).innerText(), /好奇/);
+        assert.equal(await at(rc('slider')).inputValue(), '68');
+        assert.equal(await arc('乔雨','程雪').count(), 0, 'no future relationship during replay');
         assert.equal(await page.locator(rc('edit') + ':visible:enabled').count(), 0);
+        assert.equal(await page.locator(rc('add') + ':visible:enabled').count(), 0);
+        assert.match(await at(graph + '.egm-rc-side').innerText(), /只读/);
         await check('as-of');
         await click(rc('latest'));
+        await arc('乔雨','程雪').waitFor();
         assert.match(await record('沈星', u).innerText(), /保持距离/);
         await edit('沈星', u);
         await click(editor + act('deleteNpcRelation'));
@@ -702,6 +789,30 @@ async function scenario(browser, width) {
         await click(wb('roleRelations') + ' ' + act('openRoleChart'));
         await connected('叶安').waitFor();
         await connected('白芷').waitFor();
+
+        // The complete name needs to remain searchable and readable even when
+        // its compact label no longer fits in a circular node.
+        const fullName = '北岸灯塔值守员·海音';
+        await page.evaluate(name => {
+            const {g, ui, u} = story;
+            g.registerNpc('海音', name);
+            g.updateNpcRelation('海音', u, {stance:'尊重'}, {floor:80});
+            ui.refreshMemoryPanel();
+        }, fullName);
+        await click(rc('search'));
+        await at(rc('query')).fill('北岸灯塔');
+        await click(rc('locate') + '[data-id="海音"]');
+        await connected('海音').waitFor();
+        assert.ok((await connected('海音').getAttribute('aria-label')).includes(fullName));
+        assert.ok((await at(graph + '.egm-rc-side').innerText()).includes(fullName));
+        await settleChart(page);
+        assert.ok(await connected('海音').evaluate(node => {
+            const name = node.querySelector('.egm-rc-name').getBoundingClientRect();
+            const rim = node.querySelector('.egm-rc-rim').getBoundingClientRect();
+            return name.width > 0 && name.left >= rim.left && name.right <= rim.right &&
+                name.top >= rim.top && name.bottom <= rim.bottom;
+        }), 'long names fit inside the node');
+        await check('relations-long-name');
 
         await click(act('showKnowledge'));
         await click(act('setMatrixView') + '[data-matrix-view="table"]');

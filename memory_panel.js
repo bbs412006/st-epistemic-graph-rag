@@ -7,7 +7,7 @@ import { askConfirmation, dismissConfirmation } from './ui_dialogs.js';
 import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 
-const PANEL_VERSION = '1.8.3';
+const PANEL_VERSION = '1.8.4';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
