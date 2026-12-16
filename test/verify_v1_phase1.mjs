@@ -326,7 +326,7 @@ import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from '../haro_assets.js';
     sb.globalThis = sb;
     vm.runInNewContext(panelSrc, sb, { filename: 'memory_panel.js' });
 
-    const settings = { uiLayout: 'compact', uiTheme: 'auto', realtimeBuildMode: 'hybrid', autoSeedProfileFromLore: true };
+    const settings = { uiTheme: 'auto', realtimeBuildMode: 'hybrid', autoSeedProfileFromLore: true };
     const actions = {
         getState: () => ({
             hasChat: true, chatName: 'test', running: false, settings: { ...settings },

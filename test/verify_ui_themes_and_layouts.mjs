@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { bootHarness } from './host_fixture.mjs';
 import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from '../haro_assets.js';
 
 const ALL_THEMES = [
@@ -8,7 +9,7 @@ const ALL_THEMES = [
     'amber-gold', 'violet-nebula', 'cyan-mech', 'slate-minimal', 'paper-light'
 ];
 
-// 1. 验证 style.css 覆盖所有非 auto 主题及新旧双布局规则
+// 1. 验证 style.css 覆盖所有非 auto 主题，并检查所有样式表已统一布局
 {
     const css = fs.readFileSync(new URL('../style.css', import.meta.url), 'utf8');
     const sheets = [...css.matchAll(/@import url\('\.\/(.*?)'\);/g)].map(match => match[1]);
@@ -20,13 +21,16 @@ const ALL_THEMES = [
         if (theme === 'auto') continue;
         assert.ok(css.includes(`[data-ui-theme="${theme}"]`), `style.css must define theme ${theme}`);
     }
-    assert.ok(css.includes('[data-ui-layout="classic"]'), 'style.css must preserve classic layout rules');
-    assert.ok(css.includes('[data-ui-layout="compact"]'), 'style.css must define compact mobile-first layout rules');
+    for (const file of ['style.css', ...sheets]) {
+        const sheet = fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8');
+        assert.ok(!/data-ui-layout|egm-layout-|egm-tab-classic|egm-compact-only/.test(sheet), file);
+    }
     assert.ok(css.includes('.popup:has(#eg-memory-panel) .popup-content') && css.includes('overflow: hidden !important;'), 'outer popup container must suppress secondary scrollbar');
     assert.ok(css.includes('.popup[open]:has(#eg-memory-panel)'), 'dialog flex layout must be scoped to [open] state');
     assert.ok(css.includes('--egm-sticky-bg: var(--SmartThemeBlurTintColor'), 'auto theme sticky column must inherit host theme surface instead of hardcoded dark');
     assert.ok(css.includes('--egm-sticky-text: #eef1f7;') && css.includes('background-color: var(--egm-panel-bg, #151822);'), 'named dark themes must explicitly bind dark surface and light text');
-    assert.ok(css.includes('.eg-memory-panel[data-ui-layout="compact"] .egm-header-right') && css.includes('flex: 0 0 auto !important;'), 'compact header right tools must never shrink or clip on mobile');
+    const themeCss = fs.readFileSync(new URL('../ui_theme.css', import.meta.url), 'utf8');
+    assert.match(themeCss, /\.egm-header-right\s*\{[^}]*flex:\s*none/, '页头右侧按钮不应随宽度压缩');
     const panelRaw = fs.readFileSync(new URL('../memory_panel.js', import.meta.url), 'utf8');
     assert.match(panelRaw, /allowVerticalScrolling:\s*false/, 'Popup must disable outer vertical scrolling so only .egm-body scrolls');
 }
@@ -34,15 +38,33 @@ const ALL_THEMES = [
 // 2. 验证 index.js 默认值与 saveConfig 白名单校验
 {
     const indexSrc = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
-    assert.match(indexSrc, /uiLayout:\s*'compact'/, 'index.js defaultSettings must include uiLayout: compact');
+    assert.doesNotMatch(indexSrc, /uiLayout:\s*['"](?:compact|classic)['"]/);
     assert.match(indexSrc, /uiTheme:\s*'auto'/, 'index.js defaultSettings must include uiTheme: auto');
-    assert.match(indexSrc, /'uiLayout',\s*'uiTheme'/, 'index.js saveConfig allowed list must include uiLayout & uiTheme');
+    assert.match(indexSrc, /const allowed = \[[^\]]*'uiTheme'/);
     for (const theme of ALL_THEMES) {
         assert.ok(indexSrc.includes(`'${theme}'`), `index.js whitelist must accept theme ${theme}`);
     }
 }
 
-// 3. 完整沙箱验证 memory_panel.js 双布局切换、10 套主题、矩阵双视图、角色/接口/日志抽屉
+// Upgrading either old preference must not reset any other user choice.
+for (const old of ['classic', 'compact', undefined]) {
+    const { wandActions, idxSandbox } = await bootHarness({ legacyLayout: old });
+    const settings = idxSandbox.extension_settings['st-epistemic-graph-rag'];
+    assert.ok(!Object.hasOwn(settings, 'uiLayout'));
+    settings.uiTheme = 'paper-light';
+    settings.memorySort = 'oldest';
+    if (old) settings.uiLayout = old; // Reproduce a settings reload after panel mount.
+    const snapshot = wandActions.getState().settings;
+    assert.ok(!Object.hasOwn(snapshot, 'uiLayout'));
+    assert.equal(snapshot.uiTheme, 'paper-light');
+    assert.equal(snapshot.memorySort, 'oldest');
+    const updated = await wandActions.saveConfig({ uiLayout:'classic', uiTheme:'haro-mint' });
+    assert.ok(!Object.hasOwn(updated, 'uiLayout') && !Object.hasOwn(settings, 'uiLayout'));
+    assert.equal(settings.uiTheme, 'haro-mint');
+    assert.equal(settings.memorySort, 'oldest');
+}
+
+// 3. 完整沙箱验证 memory_panel.js 主题、矩阵双视图、角色/接口/日志抽屉
 const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
 const decodeEntities = s => String(s || '')
     .replace(/&quot;/g, '"')
@@ -196,7 +218,7 @@ vm.runInNewContext(panelSrc, sb, { filename: 'memory_panel.js' });
 
 const savedPatches = [];
 const liveSettings = {
-    uiLayout: 'compact',
+    uiLayout: 'classic', // Even a stale state from another host cannot select a second layout.
     uiTheme: 'auto',
     speakerMode: 'follow',
     isolationMode: 'strict',
@@ -296,9 +318,14 @@ for (const state of ['overviewTaPills', 'transamPills']) {
     assert.ok(pills.includes('5.0.23.6-ta-core.1.5.0.3') && pills.includes('已让权给外置脚本 (5.4.5)'));
     assert.ok(pills.includes('内核未接管记忆请求'));
 }
-assert.equal(panel.dataset.uiLayout, 'compact', '默认应为清爽版');
+assert.equal(panel.dataset.uiLayout, undefined);
 assert.equal(panel.dataset.uiTheme, 'auto', '默认主题应为自动适配');
-assert.equal(panel.querySelector('[data-state="quickLayoutBtn"]').textContent, '经典版', '清爽版右上角快捷按钮应提示一键切回经典版');
+for (const selector of ['[data-state="quickLayoutBtn"]', '[data-state="sheetLayoutBtn"]',
+    '[data-action="toggleUiLayout"]', '[data-action="setUiLayout"]', '[data-ui-layout]']) {
+    assert.equal(panel.querySelector(selector), null, selector);
+}
+assert.deepEqual(panel.querySelectorAll('[role="tab"]').map(t => t.textContent), ['总览','记忆','矩阵','日志','回填','设置']);
+assert.equal(panel.querySelectorAll('[data-state="appearanceCard"] .egm-pref-row').length, 1);
 assert.equal(panel.querySelector('[data-tab-dot="memories"]').hidden, false, '有疑似候选别名时记忆 Tab 应显示提示点');
 assert.equal(panel.querySelector('[data-tab-dot="logs"]').hidden, false, '有未评分召回时日志 Tab 应显示提示点');
 
@@ -318,7 +345,7 @@ assert.equal(panel.querySelector('[data-wb="npcManagement"]').dataset.open, 'tru
 await panel.dispatch('click', panel.querySelector('[data-action="toggleNpcManage"]'));
 assert.equal(panel.querySelector('[data-wb="npcManageDrawer"]').dataset.open, 'true');
 
-// 回填折叠卡在清爽版默认收起
+// 回填折叠卡默认收起
 assert.equal(panel.querySelector('details[data-fold="extractRules"]').open, false);
 assert.equal(panel.querySelector('details[data-fold="floorPreview"]').open, false);
 
@@ -331,8 +358,8 @@ assert.equal(scrollArea.scrollTop, 540, '刷新当前页应保留滚动位置');
 await panel.dispatch('click', panel.querySelector('[role="tab"][data-tab="matrix"]'));
 assert.equal(scrollArea.scrollTop, 0, '切换标签后应能看到新页面顶部的操作栏');
 
-// 知情矩阵在清爽版默认渲染「按事实卡片」视图，并可切换为「矩阵表」
-assert.ok(panel.querySelector('.egm-mx-cards'), '清爽版矩阵应默认渲染按事实卡片视图');
+// 知情矩阵默认渲染「按事实卡片」视图，并可切换为「矩阵表」
+assert.ok(panel.querySelector('.egm-mx-cards'), '矩阵应默认渲染按事实卡片视图');
 assert.ok(panel.querySelector('.egm-mx-chip[data-npc-id="阳灿"]'), '卡片视图应展示可点击角色知情胶囊');
 await panel.dispatch('click', panel.querySelector('.egm-mx-chip[data-npc-id="阳灿"]'));
 assert.equal(panel.querySelector('[data-state="matrixDetail"]').hidden, false, '点击角色知情胶囊应弹出详情');
@@ -369,7 +396,7 @@ assert.equal(panel.dataset.uiTheme, 'haro-mint');
 assert.equal(panel.querySelector('[data-state="activeThemePill"]').textContent, '哈罗翠绿');
 
 const sumApiSec = panel.querySelector('[data-api="summary"]');
-assert.equal(sumApiSec.dataset.expanded, 'false', '清爽版总结 API 卡应默认收起为单行摘要');
+assert.equal(sumApiSec.dataset.expanded, 'false', '总结 API 卡应默认收起为单行摘要');
 assert.ok(sumApiSec.querySelector('[data-state="apiBrief"]').textContent.includes('deepseek-chat'));
 await panel.dispatch('click', sumApiSec.querySelector('[data-action="toggleApiCard"]'));
 assert.equal(sumApiSec.dataset.expanded, 'true', '点击配置后总结 API 卡展开');
@@ -378,21 +405,14 @@ assert.equal(sumApiSec.dataset.expanded, 'false');
 await panel.dispatch('click', sumApiSec.querySelector('[data-action="importTransamSubApi"]'));
 assert.equal(sumApiSec.dataset.expanded, 'true', '读取三红副 API 后应自动展开总结 API 表单方便保存');
 
-// 一键切回「经典版」界面 & 验证完整还原
-await panel.dispatch('click', panel.querySelector('[data-action="toggleUiLayout"]'));
-assert.equal(panel.dataset.uiLayout, 'classic', '一键切回经典版必须立即生效');
-assert.equal(liveSettings.uiLayout, 'classic', '经典版布局选择必须持久化保存');
-assert.equal(panel.querySelector('[data-state="quickLayoutBtn"]').textContent, '清爽版', '经典版下快捷按钮应变为切回清爽版');
-assert.equal(panel.querySelector('details[data-fold="extractRules"]').open, true, '切回经典版时回填规则卡应自动展开');
-assert.equal(panel.querySelector('details[data-fold="floorPreview"]').open, true, '切回经典版时选楼预览应自动展开');
-
+// Changing theme should not reset the user's matrix view or expand unrelated cards.
+assert.ok(savedPatches.every(p => !Object.hasOwn(p, 'uiLayout')));
+assert.equal(panel.querySelector('details[data-fold="extractRules"]').open, false);
+assert.equal(panel.querySelector('details[data-fold="floorPreview"]').open, false);
 await panel.dispatch('click', panel.querySelector('[role="tab"][data-tab="matrix"]'));
-assert.ok(panel.querySelector('.egm-matrix-table'), '经典版下知情矩阵应默认展示传统矩阵表');
-
-// 再切回清爽版
-await panel.dispatch('click', panel.querySelector('[data-action="toggleUiLayout"]'));
-assert.equal(panel.dataset.uiLayout, 'compact');
-assert.equal(liveSettings.uiLayout, 'compact');
+assert.ok(panel.querySelector('.egm-matrix-table'));
+await panel.dispatch('click', panel.querySelector('[data-action="setMatrixView"][data-matrix-view="cards"]'));
+assert.ok(panel.querySelector('.egm-mx-cards'));
 
 // A modal confirmation can span host updates, including a different graph revision.
 await panel.dispatch('click', panel.querySelector('[role="tab"][data-tab="memories"]'));
@@ -421,4 +441,4 @@ await removeFact();
 assert.equal(calls, 1);
 assert.match(notice.textContent, /未删除/, '写入被拒绝时不能误报成功');
 
-console.log('[PASS] verify_ui_themes_and_layouts: 10 themes, compact/classic instant switch, drawers, collapsible APIs & matrix dual-view all passed');
+console.log('[PASS] verify_ui_themes_and_layouts: 10 themes, legacy settings cleanup, drawers, collapsible APIs & matrix dual-view all passed');

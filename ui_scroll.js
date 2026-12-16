@@ -212,7 +212,7 @@ export function mountScroll(root) {
         if (changes.some(r => !r.target.classList?.contains('egm-scroll-rail'))) refresh();
     });
     mutation.observe(root, {subtree:true, childList:true, attributes:true,
-        attributeFilter:['hidden','open','min','max','value','data-open','data-ui-layout']});
+        attributeFilter:['hidden','open','min','max','value','data-open']});
     root.querySelectorAll('.egm-tabpanel,.egm-bridge-banner').forEach(el => resize.observe(el));
     function update(e) {
         if (e.target.matches?.('input[type="range"]')) paintRange(e.target);

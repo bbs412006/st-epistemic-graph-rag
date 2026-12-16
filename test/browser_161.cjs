@@ -31,7 +31,7 @@ button,input,textarea,select{font:inherit;color:inherit}
 .text_pole{box-sizing:border-box;width:100%}.menu_button{cursor:pointer}
 </style><body><div id="extensionsMenu"></div><div id="extensions_settings2" hidden></div></body></html>`;
 
-async function bootstrap({sources,layout}){
+async function bootstrap({sources}){
     const {window:w,document:d}=globalThis;
     const kv = new Map();
     Object.defineProperty(w,'indexedDB',{value:undefined});
@@ -42,7 +42,7 @@ async function bootstrap({sources,layout}){
     const player=mes=>({is_user:true,name:'玩家',mes,extra:{}});
     const assistant=mes=>({is_user:false,name:'沈星',mes,extra:{}});
     const extension_settings={'st-epistemic-graph-rag':{
-        enabled:true,speakerMode:'manual',activeSpeaker:'沈星',uiLayout:layout,
+        enabled:true,speakerMode:'manual',activeSpeaker:'沈星',
         showHaroFab:false,autoHideCoveredFloors:false,autoSeedProfileFromLore:false,
         summaryApi:{mode:'tavern'},vectorApi:{mode:'disabled'}
     }};
@@ -110,7 +110,7 @@ async function bootstrap({sources,layout}){
 }
 
 async function scenario(browser,width) {
-    const mobile=width<800, layout=mobile?'compact':'classic';
+    const mobile=width<800;
     const context=await browser.newContext({viewport:{width,height:mobile?800:940},hasTouch:mobile,isMobile:mobile,offline:true});
     const page=await context.newPage();
     const errors=[], overflow=[], widths=[];
@@ -189,7 +189,7 @@ async function scenario(browser,width) {
                 CSS.supports=(...args)=>args[0]==='field-sizing' ? false : supports(...args);
             });
         }
-        await page.evaluate(bootstrap,{sources:modules,layout});
+        await page.evaluate(bootstrap,{sources:modules});
         await click('#eg-memory-wand-entry');
         await el('#eg-memory-panel').waitFor();
         await check('initial');
@@ -210,7 +210,7 @@ async function scenario(browser,width) {
         const text=el(field('edit','content'));
         const draft='沈星把蓝信封放在旅店窗台。';
         await text.fill(draft);
-        if(mobile && testing('collapseEditFact')){
+        if(testing('collapseEditFact')){
             // Closing the sheet differs from cancelling an edit. Neither
             // keyboard nor touch dismissal should commit the revision.
             const back=async()=>assert.equal(await page.evaluate(()=>{
@@ -235,7 +235,8 @@ async function scenario(browser,width) {
         await act('saveEditFact');
         await page.waitForFunction(()=>window.demo.g.facts.get('letter')?.content.includes('窗台'));
         // A current edit must preserve the earlier snapshot of a profile.
-        if(mobile)await act('toggleNpcManage');
+        if (!opts.baseline) assert.equal(await el(wb('npcManageDrawer')).isVisible(),false);
+        await act('toggleNpcManage');
         await check('profile');
         await el(field('profile','status')).fill('借住旅店');
         if(testing('profileScope')){
@@ -275,18 +276,16 @@ async function scenario(browser,width) {
                 for(const r of rows)assert.ok(r.w>0 && r.h>0 && r.dx<=2 && r.dy<=2,
                     stage+' / '+r.key+' clipped by '+r.dx+' × '+r.dy+' px');
             }
-            if(mobile)await act('toggleNpcManage');
+            await act('toggleNpcManage');
             await page.evaluate(p=>demo.g.updateNpcProfile('陆离',p,{floor:59}),loaded);
             await selectNpc('陆离');
-            if(mobile)await act('toggleNpcManage');
+            await act('toggleNpcManage');
             await expectProfile(loaded,'loaded');
-            if (mobile) {
-                const info=el(wb('npcCompactSub'));
-                assert.ok((await info.textContent()).includes(loaded.role));
-                assert.ok((await info.textContent()).includes(loaded.status));
-                assert.ok(!(await info.textContent()).includes(loaded.privateTraits));
-                assert.ok(await info.evaluate(n=>n.scrollWidth<=n.clientWidth+1 && n.scrollHeight<=n.clientHeight+1));
-            }
+            const info=el(wb('npcCompactSub'));
+            assert.ok((await info.textContent()).includes(loaded.role));
+            assert.ok((await info.textContent()).includes(loaded.status));
+            assert.ok(!(await info.textContent()).includes(loaded.privateTraits));
+            assert.ok(await info.evaluate(n=>n.scrollWidth<=n.clientWidth+1 && n.scrollHeight<=n.clientHeight+1));
             await scrollTo(field('profile','appearance'));
             await check('wrappedProfile');
             const draft={...loaded,status:'旅店里的密信'+ 'LongUnbrokenID'.repeat(10)+'草稿尾'};
@@ -296,7 +295,8 @@ async function scenario(browser,width) {
             await selectNpc('沈星');
             assert.notEqual(await el(field('profile','privateTraits')).inputValue(),loaded.privateTraits);
             await selectNpc('陆离');
-            if(mobile){await act('toggleNpcManage');await act('toggleNpcManage')}
+            await act('toggleNpcManage');
+            await act('toggleNpcManage');
             await expectProfile(draft,'draft restored');
             const viewport=page.viewportSize();
             await page.setViewportSize({...viewport,width:mobile?620:390});
@@ -327,6 +327,7 @@ async function scenario(browser,width) {
         await tab('matrix');
         // Page two and all-library search must both reach the oldest entry.
         const mxView=kind=>click(action('setMatrixView')+'[data-matrix-view="'+kind+'"]');
+        if (!opts.baseline) assert.ok(await el('.egm-mx-cards').isVisible(),'matrix starts in cards view at every width');
         await mxView('cards');
         const compactTools=testing('matrixToggleTools');
         const showTools=async open=>{
@@ -477,6 +478,10 @@ async function scenario(browser,width) {
             }
         }
         await tab('backfill');
+        if (!opts.baseline) {
+            for (const name of ['extractRules','floorPreview'])
+                assert.equal(await el('details[data-fold="'+name+'"]').evaluate(n=>n.open),false);
+        }
         await tab('settings');
         await act('toggleQuickTheme');
         await click(state('quickThemeMenu')+' '+action('setUiTheme')+'[data-ui-theme="paper-light"]');
@@ -570,7 +575,7 @@ async function scenario(browser,width) {
         if(opts.debug)console.log(JSON.stringify(widths));
         assert.deepEqual(errors,[]);
         if(!opts.baseline)assert.deepEqual(overflow,[]);
-        console.log(opts.baseline?'BASELINE':'PASS',width,layout,'checked',widths.length,'views','overflow', JSON.stringify(overflow));
+        console.log(opts.baseline?'BASELINE':'PASS',width,mobile?'touch':'desktop','checked',widths.length,'views','overflow', JSON.stringify(overflow));
     }catch(err){
         console.error('Failed at',width,errors,JSON.stringify(overflow));await grab('failed');throw err;
     }finally{await context.close()}

@@ -83,13 +83,13 @@
 }
 /* Smaller embedded text views and top-layer dialogs keep their own scrollers. */
 #eg-memory-panel :where(pre,textarea,.egm-log-query,.egm-log-fact-text,.egm-rel-editor,
-        .egm-matrix-detail,.egm-theme-popover,.egm-tabs) {
+        .egm-matrix-detail,.egm-theme-sheet,.egm-tabs) {
     scrollbar-width:thin;
     scrollbar-color:var(--egm-accent) transparent;
 }
 @supports selector(::-webkit-scrollbar) {
     #eg-memory-panel :where(pre,textarea,.egm-log-query,.egm-log-fact-text,.egm-rel-editor,
-            .egm-matrix-detail,.egm-theme-popover,.egm-tabs) {
+            .egm-matrix-detail,.egm-theme-sheet,.egm-tabs) {
         scrollbar-width:auto;
         scrollbar-color:auto;
     }

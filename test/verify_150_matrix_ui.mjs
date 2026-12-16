@@ -16,7 +16,7 @@ function control(selector) {
     return controls.get(selector);
 }
 const panel = {
-    dataset: {uiLayout:'compact'}, querySelector: control,
+    dataset: {}, querySelector: control,
     querySelectorAll(selector) { return selector.includes('matrixPager') ? [control(selector)] : []; },
 };
 const people = [{ id: '沈星', name: '沈星' }, { id: '陆离', name: '陆离' }, { id: '旁观', name: '<旁观>' }];

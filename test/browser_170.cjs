@@ -35,7 +35,7 @@ const shell = '<!doctype html><html lang="zh-CN"><meta charset="utf-8">' +
     '.text_pole{box-sizing:border-box;width:100%}</style><body>' +
     '<div id="extensionsMenu"></div><div id="extensions_settings2" hidden></div></body></html>';
 
-async function bootstrap({ sources, layout }) {
+async function bootstrap({ sources, legacyLayout }) {
     const store = new Map(), handlers = new Map(), prompts = new Map();
     Object.defineProperty(window, 'indexedDB', { value: undefined });
     Object.defineProperty(window, 'localStorage', { value: {
@@ -43,7 +43,8 @@ async function bootstrap({ sources, layout }) {
         removeItem: key => store.delete(key)
     } });
     const extension_settings = { 'st-epistemic-graph-rag': {
-        enabled: true, speakerMode: 'manual', activeSpeaker: '沈星', uiLayout: layout,
+        // Load either former setting to exercise upgrades on both input types.
+        enabled: true, speakerMode: 'manual', activeSpeaker: '沈星', uiLayout: legacyLayout,
         showHaroFab: false, autoHideCoveredFloors: false, autoSeedProfileFromLore: false,
         summaryApi: { mode: 'tavern' }, vectorApi: { mode: 'disabled' }
     } };
@@ -297,10 +298,10 @@ async function verifyControls(page,touch,check,tap) {
         await strip.press('End');
         assert.ok(await page.evaluate(()=>document.querySelector('[data-wb="npcTrack"]').scrollLeft>0));
         await strip.press('Home');
-        await use(action('openFollowups'));
-        assert.match(await at('[data-wb="npcCommitmentsList"]').innerText(),/私下查阅/);
-        await use(action('backFromFollowups'));
     }
+    await use(action('openFollowups'));
+    assert.match(await at('[data-wb="npcCommitmentsList"]').innerText(),/私下查阅/);
+    await use(action('backFromFollowups'));
     const sort=at(choice('memorySort'));
     await tap(sort);
     assert.equal(await sort.getAttribute('aria-expanded'),'true');
@@ -332,6 +333,8 @@ async function verifyControls(page,touch,check,tap) {
     assert.ok(await page.evaluate(()=>story.g.facts.has('lantern')));
 
     await use('[data-tab="settings"]');
+    assert.equal(await page.locator('[data-state="appearanceCard"] .egm-pref-row').count(),1,
+        'the theme picker is the only appearance row');
     await use('[data-state="appearanceCard"] '+action('toggleQuickTheme'));
     const search=at('[data-theme-search]');
     await search.waitFor();
@@ -372,24 +375,13 @@ async function verifyControls(page,touch,check,tap) {
     await number.blur();
     assert.equal(await limit.inputValue(),'8');
     assert.equal(await settings('topK'),8);
-    await use(action('toggleQuickTheme'));
+    await use('.egm-header '+action('toggleQuickTheme'));
+    assert.equal(await search.inputValue(),'','new search starts unfiltered');
+    assert.equal(await matches.count(),10,'all themes remain accessible from the header');
     await use('[data-state="quickThemeMenu"] '+action('setUiTheme')+'[data-ui-theme="auto"]');
-    const layout=touch?'compact':'classic';
-    const other=touch?'classic':'compact';
-    const layoutSwitch=at('[data-state="quickLayoutBtn"]');
-    const selected=l=>at(action('setUiLayout')+'[data-ui-layout="'+l+'"]');
-    if(await layoutSwitch.isVisible()) await tap(layoutSwitch);
-    else {
-        await use(action('toggleQuickTheme'));
-        assert.equal(await search.inputValue(),'','new search starts unfiltered');
-        await use('[data-state="sheetLayoutBtn"]');
-    }
-    assert.equal(await settings('uiLayout'),other);
-    assert.equal(await selected(other).getAttribute('aria-pressed'),'true');
-    await check('settings-alt-layout');
-    await tap(selected(layout));
-    assert.equal(await settings('uiLayout'),layout);
-    assert.equal(await selected(layout).getAttribute('aria-pressed'),'true');
+    assert.equal(await settings('uiTheme'),'auto');
+    assert.equal(await settings('uiLayout'),undefined,'saving settings must not restore the retired layout option');
+    await check('settings-auto');
     await use('[data-tab="memories"]');
 }
 
@@ -536,9 +528,20 @@ async function scenario(browser, width) {
         await page.setContent(shell);
         if (hostCss) await page.addStyleTag({content:hostCss+'\n#extensionsMenu {display:block!important; inset:0 auto auto 0!important}'});
         await page.addStyleTag({ content: css });
-        const u = await page.evaluate(bootstrap, { sources: modules, layout: touch ? 'compact' : 'classic' });
+        const u = await page.evaluate(bootstrap, { sources: modules, legacyLayout: touch ? 'compact' : 'classic' });
         assert.ok(u);
         await click('#eg-memory-wand-entry');
+        const panel=at('#eg-memory-panel');
+        await panel.waitFor();
+        assert.equal(await panel.getAttribute('data-ui-layout'),null);
+        assert.equal(await page.evaluate(()=>Object.hasOwn(story.ctx.extensionSettings['st-epistemic-graph-rag'],'uiLayout')),false);
+        // Include hidden trees: the retired controls must not exist even in an unopened dialog.
+        for (const scope of ['.egm-header',state('quickThemeMenu'),state('appearanceCard')]) {
+            const region=panel.locator(scope);
+            assert.equal(await region.count(),1);
+            assert.equal(await region.locator('[data-action="setUiLayout"],[data-action="toggleUiLayout"],[data-ui-layout]').count(),0);
+            assert.doesNotMatch(await region.textContent(),/界面布局|经典版|清爽版/);
+        }
         if (opts['visual-only']) {
             await captureDesign(page, check, tap);
             assert.deepEqual(errors, []);
@@ -811,7 +814,7 @@ async function scenario(browser, width) {
         await save('好友');
         assert.deepEqual(await page.evaluate(() => window.story.g.getNpcRelations('同行者').map(r => [r.target,r.stance])),
             [['萧南','同事'],[self,'好友']]);
-        // Reuse the fixture to check the 1.8 editor in both layouts. The other
+        // Reuse the fixture to check the 1.8 editor at every width. The other
         // party in an agreement does not automatically learn a private change.
         await page.evaluate(() => {
             const {g,ui,ctx} = window.story;

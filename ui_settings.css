@@ -2,7 +2,7 @@
 #eg-memory-panel [data-tabpanel="settings"] {
     --pref-choice-width: 122px;
     grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
+    gap: 8px;
     overflow-wrap: anywhere;
 }
 
@@ -39,16 +39,13 @@
     min-width: 0;
     min-height: 46px;
     margin: 0;
-    padding: 7px 0;
+    padding: 5px 0;
     color: var(--egm-ink);
     font-size: 13px;
     font-weight: 400;
     line-height: 1.55;
 }
 #eg-memory-panel [data-tabpanel="settings"] .egm-pref-row > span:first-child { min-width: 0; }
-#eg-memory-panel[data-ui-layout="compact"] [data-tabpanel="settings"] { gap: 8px; }
-#eg-memory-panel[data-ui-layout="compact"] .egm-pref-list .egm-pref-row:not([hidden]) { padding-block: 5px; }
-#eg-memory-panel[data-ui-layout="classic"] .egm-pref-list .egm-pref-row:not([hidden]) { min-height: 54px; }
 #eg-memory-panel [data-tabpanel="settings"] .egm-pref-row:not([hidden]) ~ :is(.egm-pref-row, .egm-pref-budget) {
     border-top: 1px solid var(--egm-line);
 }
@@ -99,39 +96,6 @@
 }
 #eg-memory-panel .egm-pref-theme .egm-ico { color: var(--egm-sub); font-size: 14px; }
 #eg-memory-panel .egm-pref-theme span { white-space: nowrap; }
-#eg-memory-panel .egm-appearance-card .egm-layout-switch {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 2px;
-    padding: 3px;
-    background: var(--egm-panel-bg);
-    border: 1px solid var(--egm-line);
-    border-radius: 9px;
-    flex: 0 0 auto;
-}
-#eg-memory-panel .egm-appearance-card .egm-layout-switch .egm-layout-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-height: 29px;
-    width: 54px;
-    margin: 0;
-    padding: 0 4px;
-    border: 1px solid transparent;
-    border-radius: 6px;
-    background: transparent;
-    opacity: 1;
-    font-weight: 400;
-    font-size: 12px;
-    color: var(--egm-sub);
-    white-space: nowrap;
-}
-#eg-memory-panel .egm-appearance-card .egm-layout-switch .egm-layout-btn.is-active { font-weight: 700; }
-#eg-memory-panel .egm-appearance-card .egm-layout-switch .egm-layout-btn:not(.is-active) {
-    border-color: transparent !important;
-    background: transparent !important;
-    color: var(--egm-sub) !important;
-}
 
 #eg-memory-panel .egm-stepper,
 #eg-memory-panel .egm-limit {
@@ -234,7 +198,6 @@
 #eg-memory-panel [data-tabpanel="settings"] :is(.egm-api,.egm-apis,.egm-api-body,.egm-api-custom,.egm-api-profile,.egm-field) {
     grid-template-columns: minmax(0, 1fr);
 }
-#eg-memory-panel[data-ui-layout="compact"] [data-tabpanel="settings"] .egm-api-head h4 { display: none; }
 #eg-memory-panel [data-tabpanel="settings"] .egm-api-head .egm-actions { flex: 1 1 200px; }
 #eg-memory-panel [data-tabpanel="settings"] .egm-api-head .egm-choice-trigger { width: 100%; }
 #eg-memory-panel [data-tabpanel="settings"] .egm-provider-actions {
@@ -313,5 +276,4 @@
         font-size: 12px;
         padding-inline: 8px;
     }
-    #eg-memory-panel .egm-appearance-card .egm-layout-switch .egm-layout-btn { width: 50px; }
 }

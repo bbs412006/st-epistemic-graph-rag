@@ -60,7 +60,7 @@
     background:transparent;
 }
 #eg-memory-panel .egm-npc-add-pill .egm-ico { width:15px; height:15px; }
-#eg-memory-panel[data-ui-layout="compact"] .egm-npc-compact-bar {
+#eg-memory-panel .egm-npc-compact-bar {
     background:none;
     padding:0;
     align-items:center;
@@ -152,7 +152,7 @@
     white-space:nowrap;
 }
 #eg-memory-panel .egm-filter-pills button[data-action="toggleAddFact"] { margin-inline-start:auto; }
-#eg-memory-panel[data-ui-layout="compact"] .egm-memories-workspace .egm-filter-bar {
+#eg-memory-panel .egm-memories-workspace .egm-filter-bar {
     display:grid;
     grid-template-columns:minmax(0,1fr);
     align-items:stretch;
@@ -272,9 +272,8 @@
         background:color-mix(in srgb,var(--egm-kind) 10%,transparent) !important;
     }
 }
-/* Preserve the normal role editor in the original layout. The mobile sheet
-   remains in the card subtree to keep the draft guard and keyboard intact. */
-#eg-memory-panel[data-ui-layout="compact"] [data-tabpanel="memories"] .egm-memory-card.is-editing {
+/* Keep the editor inside its card so drafts and keyboard focus survive refreshes. */
+#eg-memory-panel [data-tabpanel="memories"] .egm-memory-card.is-editing {
     position:absolute;
     inset:auto 0 0;
     min-width:0;
@@ -291,7 +290,7 @@
 }
 /* An invalid draft leaves the editor open, so the usual footer would be
    covered by the sheet. Put notices above the masthead until it closes. */
-#eg-memory-panel[data-ui-layout="compact"]:has(
+#eg-memory-panel:has(
     [data-tabpanel="memories"]:not([hidden]) [data-wb="npcWorkspace"]:not([hidden],[data-followups="true"])
     .egm-memory-card.is-editing
 ) .egm-status-line {
@@ -301,12 +300,12 @@
     border-bottom:1px solid var(--egm-outline);
 }
 @media (prefers-reduced-motion:no-preference) {
-    #eg-memory-panel[data-ui-layout="compact"] .egm-memory-card.is-editing {
+    #eg-memory-panel .egm-memory-card.is-editing {
         animation:egm-fact-slide .21s cubic-bezier(.16,1,.3,1);
     }
     @keyframes egm-fact-slide { from { opacity:.6; transform:translateY(24px); } }
 }
-#eg-memory-panel[data-ui-layout="compact"] .egm-inline-edit-box::before {
+#eg-memory-panel .egm-inline-edit-box::before {
     content:"";
     width:34px;
     height:4px;
@@ -327,35 +326,34 @@
 }
 #eg-memory-panel .egm-inline-edit-box [data-action="collapseEditFact"] .egm-ico { width:18px; height:18px; }
 #eg-memory-panel .egm-inline-edit-box>.egm-actions { padding-block:4px; }
-#eg-memory-panel .egm-inline-edit-box .egm-actions>.egm-actions { margin-left:auto; }
-#eg-memory-panel[data-ui-layout="compact"] .egm-inline-edit-box>.egm-actions>.egm-actions {
+#eg-memory-panel .egm-inline-edit-box>.egm-actions>.egm-actions {
     display:grid;
     grid-template-columns:repeat(2,minmax(0,1fr));
     width:100%;
     gap:9px;
     margin-top:8px;
 }
-#eg-memory-panel[data-ui-layout="compact"] .egm-inline-edit-box .egm-actions button {
+#eg-memory-panel .egm-inline-edit-box .egm-actions button {
     width:100%;
     min-height:38px;
     font-size:13px !important;
 }
 @media (max-height:540px) {
-    #eg-memory-panel[data-ui-layout="compact"] [data-tabpanel="memories"] .egm-memory-card.is-editing {
+    #eg-memory-panel [data-tabpanel="memories"] .egm-memory-card.is-editing {
         max-height:calc(100% - 64px);
         padding:5px 14px max(8px,env(safe-area-inset-bottom));
     }
-    #eg-memory-panel[data-ui-layout="compact"] .egm-inline-edit-box { gap:6px; }
-    #eg-memory-panel[data-ui-layout="compact"] .egm-inline-edit-box::before { display:none; }
-    #eg-memory-panel[data-ui-layout="compact"] .egm-inline-edit-box>.egm-actions { padding-block:0; }
-    #eg-memory-panel[data-ui-layout="compact"] .egm-inline-edit-box>.egm-actions>.egm-actions { margin-top:0; }
+    #eg-memory-panel .egm-inline-edit-box { gap:6px; }
+    #eg-memory-panel .egm-inline-edit-box::before { display:none; }
+    #eg-memory-panel .egm-inline-edit-box>.egm-actions { padding-block:0; }
+    #eg-memory-panel .egm-inline-edit-box>.egm-actions>.egm-actions { margin-top:0; }
 }
-#eg-memory-panel[data-ui-layout="compact"] [data-wb="npcWorkspace"][data-followups="true"]>:not([data-wb="npcManageDrawer"]),
-#eg-memory-panel[data-ui-layout="compact"] [data-followups="true"] [data-wb="npcManageDrawer"]>:not([data-wb="npcCommitmentsBox"]) {
+#eg-memory-panel [data-wb="npcWorkspace"][data-followups="true"]>:not([data-wb="npcManageDrawer"]),
+#eg-memory-panel [data-followups="true"] [data-wb="npcManageDrawer"]>:not([data-wb="npcCommitmentsBox"]) {
     display:none !important;
 }
-#eg-memory-panel[data-ui-layout="compact"] [data-followups="true"] [data-wb="npcManageDrawer"] { display:grid; }
-#eg-memory-panel[data-ui-layout="compact"] [data-followups="true"] [data-wb="npcCommitmentsBox"] {
+#eg-memory-panel [data-followups="true"] [data-wb="npcManageDrawer"] { display:grid; }
+#eg-memory-panel [data-followups="true"] [data-wb="npcCommitmentsBox"] {
     padding:0;
     background:none;
     border:0;

@@ -244,7 +244,6 @@ const defaultSettings = {
     realtimeBuildMode: 'hybrid',
     autoSeedProfileFromLore: true,
     memorySort: 'frequent',
-    uiLayout: 'compact',
     uiTheme: 'auto',
     includeTags: '',
     includeRegex: '',
@@ -1641,13 +1640,13 @@ function toast(msg, level = 'info') {
 }
 
 function getSettings() {
-    if (!extension_settings[EXTENSION_NAME]) extension_settings[EXTENSION_NAME] = { ...defaultSettings };
+    const settings = extension_settings[EXTENSION_NAME] ||= { ...defaultSettings };
+    // The next settings save persists this cleanup without writing on startup.
+    if (Object.hasOwn(settings, 'uiLayout')) delete settings.uiLayout;
     for (const k of Object.keys(defaultSettings)) {
-        if (extension_settings[EXTENSION_NAME][k] === undefined) {
-            extension_settings[EXTENSION_NAME][k] = defaultSettings[k];
-        }
+        if (settings[k] === undefined) settings[k] = defaultSettings[k];
     }
-    return extension_settings[EXTENSION_NAME];
+    return settings;
 }
 
 function providerSettingsVerifier(expected) {
@@ -5399,7 +5398,7 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiLayout', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
+        const allowed = ['enabled', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
         if (patch.enabled === false) pauseRealtimeBuild();
         if (patch.realtimeBuildMode === 'inline') abortSilentJobsForChat();
         if (patch.autoJudgeRecall === false) {
@@ -5413,7 +5412,6 @@ const wandActions = {
                 if(key==='transamArchivePolicy'&&!['compatible','annotated','strict'].includes(patch[key]))continue;
                 if(key==='realtimeBuildMode'&&!['hybrid','background','inline'].includes(patch[key]))continue;
                 if (key === 'memorySort' && !['frequent','rare','newest','oldest'].includes(patch[key])) continue;
-                if(key==='uiLayout'&&!['compact','classic'].includes(patch[key]))continue;
                 if(key==='uiTheme'&&!['auto','transam','haro-blue','haro-mint','sakura-glow','amber-gold','violet-nebula','cyan-mech','slate-minimal','paper-light'].includes(patch[key]))continue;
                 if (key === 'autoCommitments' && typeof patch[key] !== 'boolean') continue;
                 if (key === 'commitmentCooldown' && (!Number.isInteger(patch[key]) || patch[key]<0 || patch[key]>100)) continue;

@@ -7,7 +7,7 @@ import { askConfirmation, dismissConfirmation } from './ui_dialogs.js';
 import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 
-const PANEL_VERSION = '1.8.2';
+const PANEL_VERSION = '1.8.3';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -16,7 +16,6 @@ let mountedPanel = null;
 const MENU_ID = 'eg-memory-wand-entry';
 const ROOT_ID = 'eg-memory-panel';
 const VALID_TABS = new Set(['overview', 'memories', 'matrix', 'logs', 'backfill', 'settings']);
-const UI_LAYOUTS = new Set(['compact', 'classic']);
 const UI_THEMES = [
     { id: 'auto', name: '自动适配', swatch: 'linear-gradient(135deg,#e07c9c 50%,#7c9cff 50%)', desc: '三红联调自动玫红，独立自动星蓝' },
     { id: 'transam', name: '三红炽玫', swatch: '#e07c9c', desc: 'TRANS-AM 玫瑰绯红' },
@@ -31,7 +30,7 @@ const UI_THEMES = [
 ];
 const VALID_UI_THEMES = new Set(UI_THEMES.map(t => t.id));
 let matrixOnlySecret = false;
-let matrixViewMode = '';
+let matrixViewMode = 'cards';
 let matrixDetailChatId = '';
 let auditReportChatId = '';
 let logFilter = 'all';
@@ -39,7 +38,6 @@ let logSearchQuery = '';
 const logDetailOpenState = new Map();
 const logPromptOpenState = new Map();
 let logsRenderedChatId = '';
-let fallbackUiLayout = 'compact';
 let fallbackUiTheme = 'auto';
 let npcManageOpen = false;
 let addNpcOpen = false;
@@ -48,15 +46,6 @@ let logMoreOpen = false;
 let quickThemeOpen = false;
 const apiExpandedState = { summary: false, vector: false };
 
-function resolveUiLayout(state) {
-    const raw = state?.settings?.uiLayout;
-    if (UI_LAYOUTS.has(raw)) {
-        fallbackUiLayout = raw;
-        return raw;
-    }
-    return fallbackUiLayout;
-}
-
 function resolveUiTheme(state) {
     const raw = state?.settings?.uiTheme;
     if (VALID_UI_THEMES.has(raw)) {
@@ -64,14 +53,6 @@ function resolveUiTheme(state) {
         return raw;
     }
     return fallbackUiTheme;
-}
-
-function getCurrentLayout() {
-    const panel = root();
-    if (panel?.dataset?.uiLayout && UI_LAYOUTS.has(panel.dataset.uiLayout)) {
-        return panel.dataset.uiLayout;
-    }
-    return resolveUiLayout(actions?.getState?.());
 }
 
 function themeLabelById(id) {
@@ -288,7 +269,6 @@ function apiFields(kind, title, config = {}) {
       </div>
       <div class="egm-api-body">
       <div class="egm-api-head">
-        <h4>${title}</h4>
         <div class="egm-actions">
           ${kind === 'summary' ? `<button class="menu_button egm-btn-sm" type="button" data-action="importTransamSubApi" data-state="importTransamSubApi" ${transamSubApi ? '' : 'hidden'} title="读取三红控制台已保存的大总结副 API 地址、模型与密钥，填入后点击保存即可生效">从三红大总结读取副 API</button>` : ''}
           <select class="text_pole egm-api-mode" data-field="mode" aria-label="${title}">
@@ -810,7 +790,7 @@ function recallCountLabel(item, persona = false) {
 function memoriesTabHtml() {
     return `<section class="egm-tabpanel" data-tabpanel="memories" role="tabpanel">
       <div class="egm-settings-card egm-add-npc-card" data-wb="npcManagement" data-open="${addNpcOpen ? 'true' : 'false'}">
-        <div class="egm-actions"><input class="text_pole" type="text" maxlength="120" data-wb="newNpcName" placeholder="输入重要角色名（可重新登记已删除角色）"><button type="button" class="menu_button" data-action="addNpc">添加人物</button><button type="button" class="menu_button egm-btn-sm egm-compact-only" data-action="toggleAddNpc" title="收起新增人物栏">收起</button></div>
+        <div class="egm-actions"><input class="text_pole" type="text" maxlength="120" data-wb="newNpcName" placeholder="输入重要角色名（可重新登记已删除角色）"><button type="button" class="menu_button" data-action="addNpc">添加人物</button><button type="button" class="menu_button egm-btn-sm" data-action="toggleAddNpc" title="收起新增人物栏">收起</button></div>
         <div class="egm-hint-text" data-wb="excludedNpcList"></div>
       </div>
       <div class="egm-empty-hero" data-wb="emptyState" hidden>
@@ -819,7 +799,7 @@ function memoriesTabHtml() {
         <p class="egm-empty-desc">新聊天会在对话过程中自动记录角色记忆，无需手动操作。如果这是以前聊过的老存档，可以一键提取旧记录。</p>
         <div class="egm-actions">
           <button class="menu_button egm-btn-primary" type="button" data-action="gotoBackfill">去提取老存档记忆 →</button>
-          <button class="menu_button egm-compact-only" type="button" data-action="toggleAddNpc">＋ 手动登记人物</button>
+          <button class="menu_button" type="button" data-action="toggleAddNpc">＋ 手动登记人物</button>
         </div>
       </div>
       <div class="egm-memories-workspace" data-wb="activeState">
@@ -828,7 +808,7 @@ function memoriesTabHtml() {
             <button class="egm-npc-pill" data-action="selectPersona" data-wb="personaPill" type="button" hidden></button>
             <div class="egm-npc-track" data-wb="npcTrack"></div>
           </div>
-          <button type="button" class="egm-npc-pill egm-npc-add-pill egm-compact-only" data-action="toggleAddNpc" title="手动登记新角色" aria-label="新增角色" hidden>${egIcon('plus')}</button>
+          <button type="button" class="egm-npc-pill egm-npc-add-pill" data-action="toggleAddNpc" title="手动登记新角色" aria-label="新增角色" hidden>${egIcon('plus')}</button>
         </div>
         <select class="text_pole" data-wb="npcSelect" hidden></select>
         <section class="egm-memories-workspace" data-wb="personaWorkspace" hidden>
@@ -837,7 +817,7 @@ function memoriesTabHtml() {
           <div class="egm-settings-card" data-wb="personaMemories"></div>
         </section>
         <div class="egm-memories-workspace" data-wb="npcWorkspace">
-        <div class="egm-npc-compact-bar egm-compact-only" data-wb="npcCompactBar">
+        <div class="egm-npc-compact-bar" data-wb="npcCompactBar">
           <div class="egm-npc-compact-info">
             <strong class="egm-npc-compact-name" data-wb="npcCompactName"></strong>
             <span class="egm-npc-compact-sub" data-wb="npcCompactSub"></span>
@@ -1085,7 +1065,7 @@ function backfillTabHtml(state = {}) {
         <button class="menu_button egm-btn-stop egm-btn-lg" data-action="stop" type="button" ${state.running ? '' : 'hidden'}>${egIcon('stop')}停止提取</button>
       </div>
 
-      <details class="egm-settings-card egm-fold-card" data-fold="extractRules" ${resolveUiLayout(state) === 'classic' ? 'open' : ''}>
+      <details class="egm-settings-card egm-fold-card" data-fold="extractRules">
         <summary class="egm-fold-summary">
           <span class="egm-section-title">${egIcon('adjust')}正文提取规则（可选）</span>
           <span class="egm-fold-sub">同时用于实时建图与下一轮查询：仅助手楼层过滤，玩家输入原样保留</span>
@@ -1114,7 +1094,7 @@ function backfillTabHtml(state = {}) {
         </div>
       </details>
 
-      <details class="egm-settings-card egm-fold-card" data-fold="floorPreview" ${resolveUiLayout(state) === 'classic' ? 'open' : ''}>
+      <details class="egm-settings-card egm-fold-card" data-fold="floorPreview">
         <summary class="egm-fold-summary">
           <span class="egm-section-title">${egIcon('eye')}选楼预览（调试）</span>
           <span class="egm-fold-sub">核对指定楼层在实时建图与检索查询中的实际正文（助手过滤、玩家原样）</span>
@@ -1325,9 +1305,6 @@ function themePickerHtml(theme) {
       <label class="egm-theme-search">${egIcon('search')}<input data-theme-search type="text" placeholder="搜索主题" aria-label="搜索主题" autocomplete="off"></label>
       <div class="egm-theme-pop-grid">${themeSwatchesHtml(theme)}</div>
       <p data-theme-empty hidden>没有匹配的主题</p>
-      <div class="egm-sheet-layout"><span>界面布局</span>
-        <button class="egm-pill-btn" type="button" data-action="toggleUiLayout" data-state="sheetLayoutBtn"></button>
-      </div>
     </dialog>`;
 }
 
@@ -1365,8 +1342,7 @@ function currentFloorLabel(state) {
     return state.hasChat && Number.isInteger(n) && n >= 0 ? '第 ' + n + ' 楼' : '';
 }
 
-// Describe the same live state in both layouts. "Live", "owns history" and
-// "can protect this chat's recent text" are deliberately separate checks.
+// Check bridge presence, history ownership and recent text protection separately.
 function historyControls(ta = {}, s = {}) {
     const linked = Boolean(ta.coordinated);
     const paused = s.enabled === false;
@@ -1476,7 +1452,6 @@ function syncConfigStepper(stepper) {
 
 function settingsTabHtml(state = {}) {
     const s = state.settings || {};
-    const uiLayout = resolveUiLayout(state);
     const uiTheme = resolveUiTheme(state);
     const speakerMode = s.speakerMode || 'follow';
     const activeSpeaker = String(s.activeSpeaker || '');
@@ -1501,13 +1476,6 @@ function settingsTabHtml(state = {}) {
           <button type="button" class="egm-pref-theme" data-action="toggleQuickTheme" aria-haspopup="dialog" aria-expanded="false" title="切换主题配色">
             <i aria-hidden="true"></i><span data-state="activeThemePill">${escapeHtml(themeLabelById(uiTheme))}</span>${egIcon('down')}
           </button>
-        </div>
-        <div class="egm-pref-row">
-          <span>界面布局</span>
-          <div class="egm-layout-switch" role="group" aria-label="界面布局模式">
-            <button type="button" class="egm-pill-btn egm-layout-btn ${uiLayout === 'compact' ? 'is-active' : ''}" data-action="setUiLayout" data-ui-layout="compact" aria-pressed="${uiLayout === 'compact'}" title="清爽版，移动优先">清爽版</button>
-            <button type="button" class="egm-pill-btn egm-layout-btn ${uiLayout === 'classic' ? 'is-active' : ''}" data-action="setUiLayout" data-ui-layout="classic" aria-pressed="${uiLayout === 'classic'}" title="经典版">经典版</button>
-          </div>
         </div>
       </section>
 
@@ -1793,7 +1761,7 @@ function logsTabHtml(state = {}) {
             <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="judgePendingLogs" ${judge.running ? 'hidden' : ''}>批量评分</button>
             <button class="menu_button egm-btn-sm egm-btn-stop" type="button" data-action="stopJudgeLogs" ${judge.running ? '' : 'hidden'}>停止评分</button>
             <div class="egm-logs-more-wrap">
-              <button class="menu_button egm-btn-sm egm-compact-only" type="button" data-action="toggleLogMore">更多${egIcon('down')}</button>
+              <button class="menu_button egm-btn-sm" type="button" data-action="toggleLogMore">更多${egIcon('down')}</button>
               <div class="egm-logs-more-menu" data-state="logMoreMenu" data-open="${logMoreOpen ? 'true' : 'false'}">
                 <button class="menu_button egm-btn-sm" type="button" data-action="refreshLogs">刷新</button>
                 <button class="menu_button egm-btn-sm" type="button" data-action="exportRatedLogs" title="仅导出已 AI 评分的召回记录（可直接喂给 verify_recall_quality.mjs --replay-queries）">导出已评分 (.json)</button>
@@ -1883,9 +1851,8 @@ function panelHtml(state = {}) {
     }
     const ta = inspector.transam || {};
     const taOn = Boolean(ta.detected);
-    const uiLayout = resolveUiLayout(state);
     const uiTheme = resolveUiTheme(state);
-    return `<div id="${ROOT_ID}" class="eg-memory-panel" data-transam="${taOn ? 'on' : 'off'}" data-ui-layout="${uiLayout}" data-ui-theme="${uiTheme}">
+    return `<div id="${ROOT_ID}" class="eg-memory-panel" data-transam="${taOn ? 'on' : 'off'}" data-ui-theme="${uiTheme}">
       <header class="egm-header">
         <div class="egm-harbor" aria-hidden="true">${typeof harbor === 'string' ? harbor : ''}</div>
         <div class="egm-header-left">
@@ -1894,14 +1861,10 @@ function panelHtml(state = {}) {
             <img class="eg-haro-open" alt="" src="${HARO_OPEN_DATA_URL}">
           </div>
           <div class="egm-title-group">
-            <div class="egm-kicker-row">
-              <span class="egm-kicker">HARO · MEMORY BANK</span>
-              <span class="egm-ta-tier-pill" data-state="headerTaBadge" ${taOn ? '' : 'hidden'}>${taOn ? escapeHtml(`TRANS-AM ${ta.presetVersion || ''} ${ta.activeTier || ''}`.trim()) : ''}</span>
-            </div>
             <div class="egm-title-line">
               <strong class="egm-title">哈罗记忆库</strong>
               <span class="egm-version" aria-label="插件版本 ${PANEL_VERSION}">v${PANEL_VERSION}</span>
-              <span class="egm-ta-tier-pill egm-compact-only" data-state="headerTaBadgeCompact" ${taOn ? '' : 'hidden'}>${taOn ? escapeHtml(`TRANS-AM ${ta.activeTier || ta.presetVersion || ''}`.trim()) : ''}</span>
+              <span class="egm-ta-tier-pill" data-state="headerTaBadge" ${taOn ? '' : 'hidden'}>${taOn ? escapeHtml(`TRANS-AM ${ta.activeTier || ta.presetVersion || ''}`.trim()) : ''}</span>
             </div>
             <div class="egm-subtitle">
               <i class="egm-live-dot" aria-hidden="true"></i>
@@ -1915,18 +1878,17 @@ function panelHtml(state = {}) {
         <div class="egm-header-right">
           <div class="egm-quick-tools">
             <button class="egm-icon-btn" type="button" data-action="toggleQuickTheme" aria-haspopup="dialog" aria-expanded="false" title="切换主题配色" aria-label="切换主题">${egIcon('palette')}</button>
-            <button class="egm-icon-btn egm-layout-quick-btn" type="button" data-action="toggleUiLayout" data-state="quickLayoutBtn" title="${uiLayout === 'compact' ? '切换回经典版界面' : '切换到清爽版界面'}">${uiLayout === 'compact' ? '经典版' : '清爽版'}</button>
             <button class="egm-close" type="button" aria-label="关闭">${egIcon('close')}</button>
           </div>
         </div>
       </header>
       <nav class="egm-tabs" role="tablist" aria-label="记忆中心分栏">
-        <button class="egm-tab" type="button" role="tab" data-tab="overview" aria-selected="false"><span class="egm-tab-classic">总览</span><span class="egm-tab-compact">总览</span><span class="egm-tab-badge" data-tab-dot="overview" hidden></span></button>
-        <button class="egm-tab" type="button" role="tab" data-tab="memories" aria-selected="true"><span class="egm-tab-classic">角色记忆</span><span class="egm-tab-compact">记忆</span><span class="egm-tab-badge" data-tab-dot="memories" hidden></span></button>
-        <button class="egm-tab" type="button" role="tab" data-tab="matrix" aria-selected="false"><span class="egm-tab-classic">知情矩阵</span><span class="egm-tab-compact">矩阵</span></button>
-        <button class="egm-tab" type="button" role="tab" data-tab="logs" aria-selected="false"><span class="egm-tab-classic">日志</span><span class="egm-tab-compact">日志</span><span class="egm-tab-badge is-info" data-tab-dot="logs" hidden></span></button>
-        <button class="egm-tab" type="button" role="tab" data-tab="backfill" aria-selected="false"><span class="egm-tab-classic">老存档回填</span><span class="egm-tab-compact">回填</span></button>
-        <button class="egm-tab" type="button" role="tab" data-tab="settings" aria-selected="false"><span class="egm-tab-classic">设置与备份</span><span class="egm-tab-compact">设置</span></button>
+        <button class="egm-tab" type="button" role="tab" data-tab="overview" aria-selected="false">总览<span class="egm-tab-badge" data-tab-dot="overview" hidden></span></button>
+        <button class="egm-tab" type="button" role="tab" data-tab="memories" aria-selected="true">记忆<span class="egm-tab-badge" data-tab-dot="memories" hidden></span></button>
+        <button class="egm-tab" type="button" role="tab" data-tab="matrix" aria-selected="false">矩阵</button>
+        <button class="egm-tab" type="button" role="tab" data-tab="logs" aria-selected="false">日志<span class="egm-tab-badge is-info" data-tab-dot="logs" hidden></span></button>
+        <button class="egm-tab" type="button" role="tab" data-tab="backfill" aria-selected="false">回填</button>
+        <button class="egm-tab" type="button" role="tab" data-tab="settings" aria-selected="false">设置</button>
       </nav>
       <div class="egm-body">
         <div class="egm-bridge-banner" data-state="bridgeBanner" hidden></div>
@@ -2516,8 +2478,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
 
     // The focused view and management drawer use the same live ledger. This
     // keeps editor scope, private outcomes and unsaved fields in one place.
-    if (followupView && (followupView.role !== selectedNpcId ||
-        resolveUiLayout(state) !== 'compact' || state.npcRepairTarget)) followupView = null;
+    if (followupView && (followupView.role !== selectedNpcId || state.npcRepairTarget)) followupView = null;
     if (npcBox) npcBox.dataset.followups = String(Boolean(followupView));
     const back = panel.querySelector('[data-action="backFromFollowups"]');
     if (back) back.hidden = !followupView;
@@ -3253,26 +3214,6 @@ async function handleClick(event) {
             if (panel) panel.dataset.uiTheme = nextTheme;
             await actions?.saveConfig?.({ uiTheme: nextTheme });
             setNotice(`✓ 已切换主题：${themeLabelById(nextTheme)}`, 'ok');
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'setUiLayout' || action === 'toggleUiLayout') {
-            const cur = getCurrentLayout();
-            const nextLayout = action === 'toggleUiLayout'
-                ? (cur === 'compact' ? 'classic' : 'compact')
-                : (UI_LAYOUTS.has(button.dataset.uiLayout) ? button.dataset.uiLayout : 'compact');
-            fallbackUiLayout = nextLayout;
-            matrixViewMode = '';
-            logMoreOpen = false;
-            showThemePicker(panel,false);
-            if (panel) {
-                panel.dataset.uiLayout = nextLayout;
-                panel.querySelectorAll('details[data-fold]').forEach(el => {
-                    el.open = nextLayout === 'classic';
-                });
-            }
-            await actions?.saveConfig?.({ uiLayout: nextLayout });
-            setNotice(nextLayout === 'classic' ? '✓ 已切回「经典版」界面' : '✓ 已切换为「清爽版」界面', 'ok');
             refreshMemoryPanel();
             return;
         }
@@ -4395,7 +4336,7 @@ function bindPanel() {
     const host = popup.dlg;
     host.addEventListener?.('cancel', event => {
         if (event.target !== host || mountedPanel !== panel || activeTab !== 'memories' ||
-            panel.dataset.uiLayout !== 'compact' || !visibleEditor?.box?.getClientRects().length) return;
+            !visibleEditor?.box?.getClientRects().length) return;
         event.preventDefault();
         event.stopImmediatePropagation();
         hideFactEditor(panel, false);
@@ -5217,9 +5158,8 @@ function renderMatrixTab() {
     if (renderMatrixSection(panel)) return;
     const wrap = panel.querySelector('[data-state="matrixTable"]');
     if (!wrap) return;
-    const effectiveView = matrixViewMode || (getCurrentLayout() === 'compact' ? 'cards' : 'table');
     panel.querySelectorAll('[data-action="setMatrixView"]').forEach(btn => {
-        const selected = btn.dataset.matrixView === effectiveView;
+        const selected = btn.dataset.matrixView === matrixViewMode;
         btn.classList.toggle('is-active', selected);
         btn.setAttribute('aria-pressed', String(selected));
     });
@@ -5286,7 +5226,7 @@ function renderMatrixTab() {
         // in the DOM and is still searched and used for grants.
         return `<details class="egm-mx-long"><summary>${heading}<span class="egm-mx-preview">${esc(Array.from(f.content).slice(0,card?66:32).join(''))}… </span><span class="egm-mx-expand">展开</span><span class="egm-mx-collapse">收起</span></summary>${text}</details>`;
     };
-    if (effectiveView === 'cards') {
+    if (matrixViewMode === 'cards') {
         wrap.innerHTML = '<div class="egm-mx-cards">' + facts.map(f => {
             const showUnknown = matrixFilters.npcIds.length || matrixFilters.status === 'unknown';
             const known = npcs.filter(n => isPersona(n) || (f.cells[n.id] && f.cells[n.id].status !== 'unknown'));
@@ -5839,7 +5779,7 @@ function renderLogsTab() {
         const items = Array.isArray(entry.items) ? entry.items : [];
         const runnerUpsCount = Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.length : 0;
         const isLow = isLogLowRated(entry);
-        const defaultOpenDetails = renderedRecalls <= (getCurrentLayout() === 'compact' ? 1 : 2) || isLow;
+        const defaultOpenDetails = renderedRecalls === 1 || isLow;
         const detailsOpen = logDetailOpenState.has(entry.id) ? Boolean(logDetailOpenState.get(entry.id)) : defaultOpenDetails;
         const legacy = entry.traceVersion !== 2;
         const matrixLinks = it => {
@@ -6074,47 +6014,23 @@ export function refreshMemoryPanel() {
 
     const ta = inspector.transam;
     panel.dataset.transam = ta?.detected ? 'on' : 'off';
-    const uiLayout = resolveUiLayout(state);
     const uiTheme = resolveUiTheme(state);
-    panel.dataset.uiLayout = uiLayout;
     panel.dataset.uiTheme = uiTheme;
     if (typeof syncHostTone === 'function') syncHostTone(panel);
-    const quickLayoutBtn = panel.querySelector('[data-state="quickLayoutBtn"]');
-    if (quickLayoutBtn) {
-        quickLayoutBtn.textContent = uiLayout === 'compact' ? '经典版' : '清爽版';
-        quickLayoutBtn.title = uiLayout === 'compact' ? '切换回经典版界面' : '切换到清爽版界面';
-    }
-    const layoutSwitch = panel.querySelector('[data-state="sheetLayoutBtn"]');
-    if (layoutSwitch) layoutSwitch.textContent = uiLayout === 'compact' ? '切换至经典版' : '切换至清爽版';
     const activeThemePill = panel.querySelector('[data-state="activeThemePill"]');
     if (activeThemePill) activeThemePill.textContent = themeLabelById(uiTheme);
-    panel.querySelectorAll('[data-action="setUiLayout"]').forEach(btn => {
-        btn.classList.toggle('is-active', btn.dataset.uiLayout === uiLayout);
-        btn.setAttribute('aria-pressed', String(btn.dataset.uiLayout === uiLayout));
-    });
     panel.querySelectorAll('[data-action="setUiTheme"]').forEach(btn => {
         btn.classList.toggle('is-active', btn.dataset.uiTheme === uiTheme);
         btn.setAttribute('aria-pressed',String(btn.dataset.uiTheme === uiTheme));
     });
     const headerTaBadge = panel.querySelector('[data-state="headerTaBadge"]');
-    const headerTaBadgeCompact = panel.querySelector('[data-state="headerTaBadgeCompact"]');
     if (headerTaBadge) {
         headerTaBadge.hidden = !ta?.detected;
         if (ta?.detected) {
-            headerTaBadge.textContent = `TRANS-AM ${ta.presetVersion || ''} ${ta.activeTier || ''}`.trim();
+            headerTaBadge.textContent = `TRANS-AM ${ta.activeTier || ta.presetVersion || ''}`.trim();
             if (ta.tierColor) {
                 headerTaBadge.style.borderColor = ta.tierColor;
                 headerTaBadge.style.color = ta.tierColor;
-            }
-        }
-    }
-    if (headerTaBadgeCompact) {
-        headerTaBadgeCompact.hidden = !ta?.detected;
-        if (ta?.detected) {
-            headerTaBadgeCompact.textContent = `TRANS-AM ${ta.activeTier || ta.presetVersion || ''}`.trim();
-            if (ta.tierColor) {
-                headerTaBadgeCompact.style.borderColor = ta.tierColor;
-                headerTaBadgeCompact.style.color = ta.tierColor;
             }
         }
     }
@@ -6404,7 +6320,7 @@ export function openMemoryCenter(initialTab = 'memories') {
     pendingMetaSave = null;
     selectedNpcId = '';
     resetMatrixSession('');
-    matrixViewMode = '';
+    matrixViewMode = 'cards';
     matrixDetailChatId = '';
     auditReportChatId = '';
     npcManageOpen = false;

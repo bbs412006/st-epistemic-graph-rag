@@ -1116,10 +1116,6 @@
 .egm-history-card details summary { cursor: pointer; }
 .egm-history-filters { padding-top: 8px; }
 
-.egm-settings-nums {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
 .egm-field {
     display: grid;
     gap: 5px;
@@ -1171,12 +1167,6 @@
     justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
-}
-
-.egm-api-head h4 {
-    margin: 0;
-    font-size: 13px;
-    font-weight: 600;
 }
 
 .egm-api-mode {
@@ -1319,21 +1309,11 @@
         max-height: 100%;
         padding: 14px;
     }
-    .egm-header {
-        flex-wrap: wrap;
-        align-items: flex-start;
-    }
-    .egm-header-right {
-        margin-left: auto;
-        max-width: 100%;
-        min-width: 0;
-    }
     .egm-notice {
         max-width: min(220px, 60vw);
     }
     .egm-radio-cards,
     .egm-settings-grid,
-    .egm-settings-nums,
     .egm-api-grid {
         grid-template-columns: 1fr;
     }
@@ -1547,23 +1527,6 @@
     --egm-warn: #fbbf24;
     --egm-danger: #f87171;
     --egm-info: #60a5fa;
-}
-
-.egm-kicker-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    margin-bottom: 1px;
-}
-
-.egm-kicker {
-    font-size: 10px;
-    letter-spacing: 0.12em;
-    font-weight: 700;
-    text-transform: uppercase;
-    color: var(--egm-accent);
-    opacity: 0.9;
 }
 
 .egm-ta-tier-pill {
@@ -2183,23 +2146,9 @@
     margin: 0 !important;
 }
 
-/* U7 移动端单栏适配（经典原版保持原逻辑，清爽版由下方专属布局接管） */
+/* 移动端单栏适配 */
 @media (max-width: 720px) {
-    .eg-memory-panel[data-ui-layout="classic"] .egm-tabs,
-    .eg-memory-panel:not([data-ui-layout]) .egm-tabs {
-        display: flex;
-        overflow-x: auto;
-        flex-wrap: nowrap;
-        -webkit-overflow-scrolling: touch;
-    }
-    .eg-memory-panel[data-ui-layout="classic"] .egm-tab,
-    .eg-memory-panel:not([data-ui-layout]) .egm-tab {
-        flex: 0 0 auto;
-        padding: 8px 10px;
-        font-size: 12.5px;
-    }
-    .eg-memory-panel .egm-settings-grid:not(.egm-settings-nums),
-    .eg-memory-panel[data-ui-layout="classic"] .egm-settings-nums,
+    .eg-memory-panel .egm-settings-grid,
     .eg-memory-panel .egm-overview-grid,
     .eg-memory-panel .egm-api-grid,
     .eg-memory-panel .egm-workbench-grid {
@@ -2487,7 +2436,7 @@
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--egm-accent) 44%, transparent);
 }
 
-/* ==================== 顶部快捷切换与外观主题选择器 ==================== */
+/* ==================== 页头工具与主题配色 ==================== */
 .egm-title-line {
     display: inline-flex;
     align-items: center;
@@ -2524,75 +2473,6 @@
 .egm-icon-btn:hover {
     background: rgba(255, 255, 255, 0.1);
     border-color: color-mix(in srgb, var(--egm-accent) 48%, var(--egm-border));
-}
-
-.egm-theme-pop-wrap {
-    position: relative;
-}
-
-.egm-theme-popover {
-    position: absolute;
-    right: 0;
-    top: calc(100% + 6px);
-    z-index: 40;
-    width: min(272px, 82vw);
-    padding: 10px;
-    border-radius: 12px;
-    border: 1px solid color-mix(in srgb, var(--egm-accent) 40%, var(--egm-border));
-    background: var(--egm-popover-bg);
-    color: var(--egm-sticky-text);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.48);
-    display: grid;
-    gap: 8px;
-}
-
-.egm-theme-popover[data-open="false"] {
-    display: none;
-}
-
-.egm-theme-pop-title {
-    font-size: 12px;
-    font-weight: 600;
-    opacity: 0.85;
-}
-
-.egm-theme-pop-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 6px;
-}
-
-.egm-appearance-card {
-    gap: 10px;
-}
-
-.egm-appearance-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-}
-
-.egm-layout-switch {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-}
-
-.egm-layout-btn {
-    width: 100%;
-    padding: 7px 10px;
-    font-size: 12.5px;
-    text-align: center;
-}
-
-.egm-theme-grid {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 6px;
 }
 
 .egm-theme-chip {
@@ -2634,11 +2514,7 @@
     box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
 }
 
-/* ==================== 双布局切换基础规则（经典原版 100% 保留） ==================== */
-.egm-tab {
-    position: relative;
-}
-
+/* 页签提醒 */
 .egm-tab-badge {
     position: absolute;
     top: 4px;
@@ -2654,192 +2530,16 @@
     background: var(--egm-info);
 }
 
-.eg-memory-panel[data-ui-layout="classic"] .egm-compact-only,
-.eg-memory-panel[data-ui-layout="classic"] .egm-tab-compact,
-.eg-memory-panel[data-ui-layout="classic"] .egm-api-compact-summary {
-    display: none !important;
-}
-
-.eg-memory-panel[data-ui-layout="classic"] .egm-npc-manage-drawer {
-    display: grid;
-    gap: 10px;
-}
-
-.eg-memory-panel[data-ui-layout="classic"] .egm-api-body {
-    display: grid;
-    gap: 8px;
-}
-
-.eg-memory-panel[data-ui-layout="classic"] .egm-logs-more-wrap,
-.eg-memory-panel[data-ui-layout="classic"] .egm-logs-more-menu {
-    display: contents;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-tab-classic {
-    display: none;
-}
-
-/* ==================== 清爽移动版专属结构与抽屉 ==================== */
-.eg-memory-panel[data-ui-layout="compact"] {
-    gap: 9px;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-header {
-    flex-wrap: nowrap;
-    align-items: center;
-    gap: 8px;
-    width: 100%;
-    max-width: 100%;
-    overflow: visible;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-header-left {
-    flex: 1 1 0;
-    min-width: 0;
-    overflow: hidden;
-    gap: 8px;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-header-right {
-    flex: 0 0 auto !important;
-    margin-left: 0;
-}
-
-/* 以整组工具的右缘定位，给窄屏和横屏上的配色菜单留出空间。 */
-.eg-memory-panel[data-ui-layout="compact"] .egm-quick-tools {
-    position: relative;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-theme-pop-wrap {
-    position: static;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-theme-popover {
-    max-height: 65vh;
-    max-height: 65dvh;
-    overflow-y: auto;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-kicker-row {
-    display: none;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-head-haro {
-    width: 32px;
-    height: 32px;
-    flex: 0 0 32px;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-title-line {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    flex-wrap: nowrap;
-    min-width: 0;
-    width: 100%;
-    max-width: 100%;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-title {
-    font-size: 1rem;
-    white-space: nowrap;
-    flex: 0 0 auto;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-title-line .egm-ta-tier-pill {
-    font-size: 10.5px;
-    padding: 1px 5px;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-title-group {
-    flex: 1 1 0;
-    min-width: 0;
-    width: 0;
-    overflow: hidden;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-subtitle {
-    display: flex;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-    flex-wrap: nowrap;
-    overflow: hidden;
-    font-size: 11.5px;
-    gap: 4px;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-subtitle [data-state="chat"] {
-    max-width: 44%;
-    min-width: 0;
-    flex: 0 1 auto;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-subtitle .egm-dot {
-    flex: 0 0 auto;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-count-pill {
-    border: 0;
-    background: transparent;
-    padding: 0;
-    font-size: 11.5px;
-    flex: 1 1 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
-}
-
-/* 清爽版：6 等分一屏直达导航（移动端也不需要横滑） */
-.eg-memory-panel[data-ui-layout="compact"] .egm-tabs {
-    display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: 3px;
-    padding: 3px;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-tab {
-    padding: 7px 2px;
-    font-size: 12.5px;
-    text-align: center;
-    min-width: 0;
-}
-
 /* 单列网格按弹窗可用宽度收缩，避免不换行的角色摘要撑宽整页。 */
-.eg-memory-panel[data-ui-layout="compact"] .egm-tabpanel,
-.eg-memory-panel[data-ui-layout="compact"] .egm-memories-workspace {
+.eg-memory-panel .egm-tabpanel,
+.eg-memory-panel .egm-memories-workspace {
     grid-template-columns: minmax(0, 1fr);
     overflow-wrap: anywhere;
 }
 
 /* 记忆页：紧凑角色摘要条 + 按需展开抽屉 */
-.eg-memory-panel[data-ui-layout="compact"] .egm-add-npc-card[data-open="false"] {
+.eg-memory-panel .egm-add-npc-card[data-open="false"] {
     display: none;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-npc-picker {
-    display: flex;
-    align-items: flex-start;
-    gap: 6px;
-}
-.eg-memory-panel[data-ui-layout="compact"] .egm-npc-pills { flex: 1 1 auto; min-width: 0; }
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-npc-pill {
-    max-width: 100%;
-    border-radius: 16px;
-    white-space: normal;
-    overflow-wrap: anywhere;
 }
 
 .egm-npc-add-pill {
@@ -2888,11 +2588,11 @@
     gap: 8px;
 }
 
-.eg-memory-panel[data-ui-layout="compact"] .egm-npc-manage-drawer[data-open="false"] {
+.eg-memory-panel .egm-npc-manage-drawer[data-open="false"] {
     display: none;
 }
 
-.eg-memory-panel[data-ui-layout="compact"] .egm-alias-insights {
+.eg-memory-panel .egm-alias-insights {
     margin-top: 0;
 }
 
@@ -3001,7 +2701,7 @@
     background: color-mix(in srgb, var(--egm-accent) 8%, var(--egm-sticky-bg));
 }
 
-.eg-memory-panel[data-ui-layout="compact"] .egm-matrix-detail {
+.eg-memory-panel .egm-matrix-detail {
     position: sticky;
     bottom: 0;
     z-index: 6;
@@ -3011,12 +2711,12 @@
     box-shadow: 0 -6px 22px rgba(0, 0, 0, 0.38);
 }
 
-/* 日志页：清爽模式「更多 ▾」弹层菜单 */
+/* 日志页：「更多 ▾」弹层菜单 */
 .egm-logs-more-wrap {
     position: relative;
 }
 
-.eg-memory-panel[data-ui-layout="compact"] .egm-logs-more-menu {
+.eg-memory-panel .egm-logs-more-menu {
     position: absolute;
     right: 0;
     top: calc(100% + 5px);
@@ -3034,11 +2734,11 @@
     gap: 4px;
 }
 
-.eg-memory-panel[data-ui-layout="compact"] .egm-logs-more-menu[data-open="false"] {
+.eg-memory-panel .egm-logs-more-menu[data-open="false"] {
     display: none;
 }
 
-.eg-memory-panel[data-ui-layout="compact"] .egm-logs-more-menu .menu_button {
+.eg-memory-panel .egm-logs-more-menu .menu_button {
     width: 100% !important;
     justify-content: flex-start;
     text-align: left;
@@ -3093,7 +2793,7 @@
     gap: 10px;
 }
 
-/* 设置页：清爽模式折叠式 API 卡片 */
+/* 设置页：折叠式 API 卡片 */
 .egm-api-compact-summary {
     display: flex;
     align-items: center;
@@ -3133,112 +2833,53 @@
     gap: 8px;
 }
 
-.eg-memory-panel[data-ui-layout="compact"] .egm-api[data-expanded="false"] > .egm-api-body {
+.eg-memory-panel .egm-api[data-expanded="false"] > .egm-api-body {
     display: none;
 }
 
-.eg-memory-panel[data-ui-layout="compact"] .egm-api[data-expanded="true"] > .egm-api-body {
+.eg-memory-panel .egm-api[data-expanded="true"] > .egm-api-body {
     margin-top: 8px;
     padding-top: 8px;
     border-top: 1px solid var(--egm-border);
 }
 
-/* ==================== 清爽版移动端精细适配（<= 640px） ==================== */
+/* 窄屏适配 */
 @media (max-width: 640px) {
-    .eg-memory-panel[data-ui-layout="compact"] {
-        padding: 11px 12px;
-        height: 100%;
-        max-height: 100%;
-    }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-header {
-        flex-wrap: nowrap;
-        align-items: center;
-        gap: 6px;
-    }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-head-haro {
-        width: 28px;
-        height: 28px;
-        flex: 0 0 28px;
-    }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-header-right {
-        flex: 0 0 auto !important;
-        margin-left: 0;
-    }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-quick-tools {
-        gap: 3px;
-    }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-icon-btn {
-        height: 26px;
-        min-width: 26px;
-        padding: 0 6px;
-        font-size: 11.5px;
-    }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-close {
-        width: 26px;
-        height: 26px;
-        font-size: 1.25rem;
-    }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-tabs {
-        display: grid !important;
-        grid-template-columns: repeat(6, minmax(0, 1fr));
-        overflow: visible;
-    }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-tab {
-        padding: 7px 2px;
-        font-size: 12px;
-    }
-    .eg-memory-panel .egm-theme-grid {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
     .eg-memory-panel .egm-preview-grid {
         grid-template-columns: 1fr;
     }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-ov-stats {
+    .eg-memory-panel .egm-ov-stats {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-radio-cards {
+    .eg-memory-panel .egm-radio-cards {
         grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 8px;
     }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-radio-card {
+    .eg-memory-panel .egm-radio-card {
         padding: 9px 10px;
         gap: 7px;
     }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-settings-nums {
-        grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
-        gap: 6px;
-    }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-settings-nums .egm-field span {
-        font-size: 11.5px;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-    }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-settings-nums .text_pole {
-        text-align: center;
-        padding-inline: 4px;
-    }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-logs-head > div:first-child .egm-hint-text {
+    .eg-memory-panel .egm-logs-head > div:first-child .egm-hint-text {
         display: none;
     }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-matrix-table th:first-child,
-    .eg-memory-panel[data-ui-layout="compact"] .egm-matrix-table td.egm-mx-fact {
+    .eg-memory-panel .egm-matrix-table th:first-child,
+    .eg-memory-panel .egm-matrix-table td.egm-mx-fact {
         min-width: 155px;
         max-width: 195px;
     }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-backup-bar .egm-actions {
+    .eg-memory-panel .egm-backup-bar .egm-actions {
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
         width: 100%;
         gap: 6px;
     }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-backup-bar .egm-actions .menu_button {
+    .eg-memory-panel .egm-backup-bar .egm-actions .menu_button {
         padding-inline: 6px;
         font-size: 12px;
         white-space: normal;
         overflow-wrap: anywhere;
     }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-memory-card {
+    .eg-memory-panel .egm-memory-card {
         padding: 9px 11px;
         gap: 8px;
     }
@@ -3902,7 +3543,6 @@
         grid-template-columns: repeat(2,minmax(0,var(--egm-memory-button)));
     }
 }
-.eg-memory-panel[data-ui-layout="classic"] .egm-header-right { min-width: min-content; }
 
 /* Generation traces contain only Haro's part of a request. */
 .egm-log-recall .egm-log-query,

@@ -159,7 +159,7 @@ const panelRaw = fs.readFileSync(new URL('memory_panel.js', projectRoot), 'utf8'
     .replace(/^import[\s\S]*?;\r?\n/gm, '')
     .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 
-export async function bootHarness({ chatId = 'chat-A', bookName = '', bookData = null, withBridge = true, chat = [], uiLayout = 'compact', loadWorldInfoImpl = undefined } = {}) {
+export async function bootHarness({ chatId = 'chat-A', bookName = '', bookData = null, withBridge = true, chat = [], legacyLayout, loadWorldInfoImpl = undefined } = {}) {
     let lastPopup = null;
     const docBody = new MiniElement('body');
     const extMenu = new MiniElement('div', { id: 'extensionsMenu' });
@@ -205,7 +205,7 @@ export async function bootHarness({ chatId = 'chat-A', bookName = '', bookData =
             speakerMode: 'follow',
             recentWindowSize: 16,
             topK: 8,
-            uiLayout,
+            ...(legacyLayout === undefined ? {} : {uiLayout: legacyLayout}),
             summaryApi: { mode: 'openai-compatible', baseUrl: 'https://api.example.com/v1', apiFormat: 'openai', model: 'gpt-4.1-mini', savedApiKey: 'sk-test' },
             vectorApi: { mode: 'disabled' }
         }
