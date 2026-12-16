@@ -6,6 +6,7 @@
 @import url('./ui_settings.css');
 @import url('./ui_memories.css');
 @import url('./ui_sections.css');
+@import url('./ui_motion.css');
 
 /* ---- Epistemic GraphRAG Sidebar Card ---- */
 .epistemic-graph-settings {

@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { values: opts } = require('node:util').parseArgs({ options: {
     root: { type: 'string', default: path.resolve(__dirname, '..') }, 'host-css': {type:'string'},
-    'visual-only': { type:'boolean' }, screenshots: { type: 'string' }, widths: { type: 'string', default: '320,390,1024' }
+    samples: {type:'string', default:'9'}, 'visual-only': { type:'boolean' }, screenshots: { type: 'string' }, widths: { type: 'string', default: '320,390,1024' }
 } });
 
 const read = file => fs.readFileSync(path.join(opts.root, file), 'utf8');
@@ -388,8 +388,41 @@ async function verifyControls(page,touch,check,tap) {
 // Wait for the chart's entry and selection transitions but not continuous effects.
 async function settleChart(page) {
     await page.locator('[data-state="relationGraph"]').evaluate(root => Promise.allSettled(
-        root.getAnimations({subtree:true}).filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime))
+        root.getAnimations({subtree:true}).filter(a => a.playState === 'running' && Number.isFinite(a.effect?.getComputedTiming().endTime))
             .map(a => a.finished)));
+}
+
+// Keep the hit at the emblem centre even while a surrounding glow changes
+// radius. This exercises the SVG's live touch target, not a synthetic click.
+async function pickEmblem(page, person, touch) {
+    await settleChart(page);
+    const [x,y] = await person.evaluate(node => {
+        const rim = node.querySelector('.egm-rc-rim');
+        rim.scrollIntoView({block:'nearest', behavior:'instant'});
+        const box = rim.getBoundingClientRect();
+        const x = box.x + box.width/2, y = box.y + box.height/2;
+        if (!node.contains(document.elementFromPoint(x, y))) throw Error('Obstructed emblem: '+node.dataset.id);
+        return [x,y];
+    });
+    if (touch) await page.touchscreen.tap(x,y);
+    else await page.mouse.click(x,y);
+}
+
+async function verifyStarLabels(page) {
+    await settleChart(page);
+    const collisions = await page.locator('.egm-rc-node').evaluateAll(nodes => {
+        const rims = nodes.map(n => n.querySelector('.egm-rc-rim').getBoundingClientRect());
+        const names = nodes.map(n => n.querySelector('.egm-rc-name').getBoundingClientRect());
+        const overlap = (a,b) => Math.min(a.right,b.right)-Math.max(a.left,b.left)>1 &&
+            Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)>1;
+        return nodes.filter((node,i) => {
+            const n = names[i], box = node.ownerSVGElement.getBoundingClientRect();
+            return !n.width || !n.height || n.left<box.left-1 || n.right>box.right+1 ||
+                n.top<box.top-1 || n.bottom>box.bottom+1 || rims.some(r=>overlap(r,n)) ||
+                names.slice(i+1).some(other=>overlap(other,n));
+        }).map(node => node.getAttribute('aria-label'));
+    });
+    assert.deepEqual(collisions, [], 'place character names outside emblems, inside the chart, and clear of adjacent names');
 }
 
 // A curved SVG path's bounding-box centre can be far from its actual hit area.
@@ -547,7 +580,7 @@ async function scenario(browser, width) {
     async function check(name) {
         // Rotating chevrons can extend beyond their final bounds during transitions.
         await page.evaluate(()=>Promise.allSettled(document.getAnimations()
-            .filter(a=>a.effect?.getComputedTiming().endTime<=400).map(a=>a.finished)));
+            .filter(a=>a.playState==='running' && a.effect?.getComputedTiming().endTime<=400).map(a=>a.finished)));
         await snapshot(name);
         const labels = await page.locator('#eg-memory-panel').evaluate(el => [
             el.innerText, ...[...el.querySelectorAll('[title],[aria-label]')].flatMap(node =>
@@ -657,24 +690,51 @@ async function scenario(browser, width) {
         const record = (a, b) => at(graph + '.egm-rc-record' + pair(a, b));
         const person = name => rc('person') + '[data-id="' + name + '"]';
         const arc = (a,b) => at(graph + '.egm-rc-arc' + pair(a,b));
-        const lit = async (id, pairs) => {
+        const pick = id => pickEmblem(page, at(person(id)), touch);
+        const lit = async (ids, pairs) => {
             const selected = await page.locator(graph + '.egm-rc-node.is-lit')
                 .evaluateAll(nodes => nodes.map(n => n.dataset.id));
-            assert.deepEqual(selected, [id], 'exactly one point of view is selected');
+            assert.deepEqual(selected.sort(), ids.sort(), 'highlight the two people whose opinions are being compared');
             const edges = await page.locator(graph + '.egm-rc-arc.is-lit')
                 .evaluateAll(nodes => nodes.map(n => [n.dataset.from, n.dataset.to]));
-            assert.deepEqual(edges.sort(), pairs.sort(), 'highlight incoming and outgoing directions independently');
+            assert.deepEqual(edges.sort(), pairs.sort(), 'only highlight actual directions between the selected people');
         };
+        const runningEffects = () => at(graph.trim()).evaluate(root => root.getAnimations({subtree:true})
+            .filter(a => a.playState==='running' && a.effect?.getTiming().iterations===Infinity).length);
         await record('沈星', u).waitFor();
-        await settleChart(page);
+        await verifyStarLabels(page);
         assert.equal(await at(person(u) + ' .egm-rc-name').textContent(), '林舟');
         assert.equal(await at(person(u)).getAttribute('aria-label'), '林舟');
         assert.equal(await page.locator(graph + '.egm-rc-node').count(), 6);
         assert.equal(await page.locator(graph + '.egm-rc-arc').count(), 8);
-        await lit('沈星', [['沈星',u], [u,'沈星'], ['沈星','唐筝']]);
-        assert.match(await record('沈星','唐筝').innerText(), /熟识/);
+        await lit(['沈星',u], [['沈星',u], [u,'沈星']]);
+        assert.match(await record('沈星', u).innerText(), /封存的名册/);
+        assert.match(await record(u,'沈星').innerText(), /信交给沈星/);
+        assert.equal(await arc('沈星',u).locator('.egm-rc-callout').textContent(), '警惕');
+        assert.equal(await arc(u,'沈星').locator('.egm-rc-callout').textContent(), '信赖');
+        assert.notEqual(await arc('沈星',u).locator('.egm-rc-wire').getAttribute('d'),
+            await arc(u,'沈星').locator('.egm-rc-wire').getAttribute('d'));
+        for (const [from,to] of [['沈星',u],[u,'沈星']]) {
+            const mark = await at(person(from)).getAttribute('data-star');
+            assert.ok(mark);
+            assert.equal(await arc(from,to).getAttribute('data-star'), mark);
+            assert.equal(await record(from,to).locator('.egm-rc-medal').getAttribute('data-star'), mark,
+                'each direction uses its source character’s emblem');
+        }
         assert.equal(await arc('唐筝','沈星').count(), 0, 'never imply a reverse relationship');
         await check('relations');
+        const more=at(graph+'button.egm-rc-more');
+        assert.equal(await more.getAttribute('aria-expanded'),'false');
+        await tap(more);
+        assert.equal(await more.getAttribute('aria-expanded'),'true');
+        assert.match(await record('沈星','唐筝').innerText(), /熟识/);
+        assert.ok(await at(graph.trim()).evaluate(root => {
+            const nodes = root.querySelectorAll('.egm-rc-stars,.egm-rc-node,.egm-rc-arc,.egm-rc-record');
+            window.story.ui.refreshMemoryPanel();
+            return [...nodes].every(node => node.isConnected && root.contains(node));
+        }), 'an unchanged background refresh preserves chart nodes, arrows and the expanded inspector');
+        assert.equal(await more.getAttribute('aria-expanded'),'true');
+        await tap(more);
         const labelColor = () => at(person(u) + ' .egm-rc-name').evaluate(n => getComputedStyle(n).fill);
         const selectTheme = async name => {
             await click('.egm-header ' + act('toggleQuickTheme'));
@@ -686,27 +746,31 @@ async function scenario(browser, width) {
         assert.notEqual(await labelColor(), darkInk, 'labels must adapt to light paper');
         await check('relations-light');
         await selectTheme('auto');
-        await click(person('陆离'));
-        await lit('陆离', [['陆离',u], ['唐筝','陆离']]);
+        await pick('陆离');
+        await lit(['陆离',u], [['陆离',u]]);
         assert.match(await record('陆离', u).innerText(), /感激/);
         await at(person('乔雨')).press('Enter');
-        await lit('乔雨', [['乔雨',u], ['乔雨','程雪']]);
+        await lit(['乔雨',u], [['乔雨',u]]);
         await at(person('程雪')).press('Space');
-        await lit('程雪', [['乔雨','程雪']]);
+        await lit(['乔雨','程雪'], [['乔雨','程雪']]);
         await settleChart(page);
         await pickWire(page, arc('沈星','唐筝').locator('.egm-rc-wire'), touch);
-        await lit('沈星', [['沈星',u], [u,'沈星'], ['沈星','唐筝']]);
+        await lit(['沈星','唐筝'], [['沈星','唐筝']]);
         assert.match(await record('沈星','唐筝').innerText(), /核对航线/);
         await click(person('叶安'));
         assert.match(await record('叶安','白芷').innerText(), /依赖/);
         assert.equal(await page.locator(graph + '.egm-rc-arc.is-lit').count(), 0, 'detached pair has no main-chart edge');
-        await click(person('沈星'));
+        await pick('沈星');
         assert.match(await record('沈星', u).innerText(), /警惕/);
         assert.match(await record(u, '沈星').innerText(), /信赖/);
         assert.equal(await at(rc('motion')).getAttribute('aria-pressed'), String(width !== 320));
+        await settleChart(page);
+        assert.equal((await runningEffects())>0,width!==320,'follow the system motion preference on first open');
         await click(rc('motion'));
         assert.equal(await at(rc('motion')).getAttribute('aria-pressed'), String(width === 320));
+        assert.equal((await runningEffects())>0,width===320,'explicit play/pause controls chart effects');
         await click(rc('motion'));
+        assert.equal((await runningEffects())>0,width!==320,'restoring the original state restores chart motion');
 
         const edit = (a, b) => click(rc('edit') + pair(a, b));
         const field = key => at(editor + '[data-rel-field="' + key + '"]');
@@ -741,7 +805,7 @@ async function scenario(browser, width) {
         assert.match(await roleCard.innerText(), /保持距离/);
         await tab('matrix');
         if (!await at(rc('person')).isVisible()) await click(act('showRelations'));
-        await click(person('沈星'));
+        await pick('沈星');
         assert.match(await record('沈星', u).innerText(), /保持距离/);
         assert.match(await record('沈星', u).textContent(), /<b data-literal>/);
         assert.equal(await page.locator('[data-literal]').count(), 0);
@@ -752,6 +816,7 @@ async function scenario(browser, width) {
         await at(rc('floor')).blur();
         await at(rc('latest')).waitFor();
         assert.match(await record('沈星', u).innerText(), /好奇/);
+        assert.equal(await arc('沈星',u).locator('.egm-rc-callout').textContent(),'好奇');
         assert.equal(await at(rc('slider')).inputValue(), '68');
         assert.equal(await arc('乔雨','程雪').count(), 0, 'no future relationship during replay');
         assert.equal(await page.locator(rc('edit') + ':visible:enabled').count(), 0);
@@ -766,6 +831,7 @@ async function scenario(browser, width) {
         await at(state('relationEditor')).waitFor({ state: 'hidden' });
         assert.doesNotMatch(await record('沈星', u).innerText(), /保持距离/);
         assert.match(await record(u, '沈星').innerText(), /信赖/);
+        await lit(['沈星',u], [[u,'沈星']]);
 
         // A single new link must bring the entire detached pair into view.
         const connected = id => page.locator(graph + 'svg [data-rc="person"][data-id="' + id + '"]');
@@ -790,8 +856,8 @@ async function scenario(browser, width) {
         await connected('叶安').waitFor();
         await connected('白芷').waitFor();
 
-        // The complete name needs to remain searchable and readable even when
-        // its compact label no longer fits in a circular node.
+        // The complete name remains searchable and readable even with
+        // a shortened caption under a densely spaced emblem.
         const fullName = '北岸灯塔值守员·海音';
         await page.evaluate(name => {
             const {g, ui, u} = story;
@@ -805,16 +871,13 @@ async function scenario(browser, width) {
         await connected('海音').waitFor();
         assert.ok((await connected('海音').getAttribute('aria-label')).includes(fullName));
         assert.ok((await at(graph + '.egm-rc-side').innerText()).includes(fullName));
-        await settleChart(page);
-        assert.ok(await connected('海音').evaluate(node => {
-            const name = node.querySelector('.egm-rc-name').getBoundingClientRect();
-            const rim = node.querySelector('.egm-rc-rim').getBoundingClientRect();
-            return name.width > 0 && name.left >= rim.left && name.right <= rim.right &&
-                name.top >= rim.top && name.bottom <= rim.bottom;
-        }), 'long names fit inside the node');
+        await verifyStarLabels(page);
+        const emblems = await page.locator(graph+'.egm-rc-node').evaluateAll(nodes=>nodes.map(el=>el.dataset.star));
+        assert.equal(new Set(emblems).size,emblems.length,'distinct badges on the active page');
         await check('relations-long-name');
 
         await click(act('showKnowledge'));
+        assert.equal(await runningEffects(),0,'hidden charts do not continue animating');
         await click(act('setMatrixView') + '[data-matrix-view="table"]');
         assert.equal(await at('.egm-matrix-table th:nth-child(2)').textContent(), '林舟');
         if (touch) {
@@ -849,7 +912,7 @@ async function scenario(browser, width) {
         await check('matrix');
         await click(act('closeMatrixDetail'));
         await click(act('showRelations'));
-        await click(person('沈星'));
+        await pick('沈星');
         await edit(u, '沈星');
         await field('note').fill('这段草稿只属于林舟');
         const changePersona = (name, avatar, description) => page.evaluate(({ name, avatar, description }) => {
@@ -872,7 +935,7 @@ async function scenario(browser, width) {
         assert.ok(homonym && homonym !== u && homonym !== second);
         assert.doesNotMatch(await at(graph.trim()).textContent(), /信赖|旧船票|钟表铺/);
         assert.equal(await changePersona('林舟', 'lz.png', '来雾港寻找失踪哥哥的旅人，自称小林。'), u);
-        await click(person('沈星'));
+        await pick('沈星');
         assert.match(await record(u, '沈星').innerText(), /信赖/);
         await edit(u, '沈星');
         assert.doesNotMatch(await field('note').inputValue(), /草稿/);
@@ -951,6 +1014,16 @@ async function scenario(browser, width) {
         assert.match(await at(ledger.trim()).innerText(),/部分履行/);
         assert.match(await at(ledger.trim()).innerText(),/后天傍晚/);
         await check('commitments');
+        // Observe the asynchronously inserted seal at mutation time. Counting
+        // distinct animations also detects replay while switching themes below.
+        await at(ledger.trim()).evaluate(list=>{
+            const seals = new Set();
+            const observer = new MutationObserver(()=>{
+                for(const a of list.getAnimations({subtree:true})) if(a.id==='egm-stamp-in') seals.add(a);
+            });
+            observer.observe(list,{subtree:true, childList:true, attributes:true, attributeFilter:['open']});
+            window.story.stopStampCheck=()=>{ observer.disconnect(); return seals.size; };
+        });
         await click(reminder('resolveCommitment'));
         assert.equal(await at(ledger+'details').evaluate(d=>d.open),true);
         assert.equal(await at(ledger+'.egm-follow-stamp').innerText(),'已兑现');
@@ -996,6 +1069,8 @@ async function scenario(browser, width) {
             if(theme==='paper-light') await check('fulfilled-light');
         }
         await check('fulfilled');
+        assert.equal(await page.evaluate(()=>story.stopStampCheck()),width===320?0:1,
+            'only manual completion should animate a seal, and only with motion enabled');
         await click(reminder('resolveCommitment'));
         assert.equal(await page.locator(ledger+'[data-follow-status="fulfilled"]').count(),0);
         await tap(persona);
@@ -1014,11 +1089,71 @@ async function scenario(browser, width) {
     }
 }
 
-(async () => {
+// A folded trace must expand to the same request after a passive refresh,
+// and repeated opening should never append duplicate logs.
+async function verifyFoldedLogs(page, tap) {
+    const first = await page.evaluate(async () => {
+        const {ctx, prompts, handlers} = window.story;
+        const requests = [];
+        for (const topic of ['旧船票','匿名信']) {
+            const mes = '沈星，' + topic + '在哪里？';
+            ctx.chat.push({is_user:true,name:'林舟',mes,extra:{}});
+            await window.epistemicGraphInterceptor(structuredClone(ctx.chat),8192,()=>{},'normal');
+            const content = prompts.get('epistemic_graph_rag');
+            if (!content) throw Error('Missing request for ' + topic);
+            requests.push(content);
+            await handlers.get('CHAT_COMPLETION_SETTINGS_READY')({type:'normal',messages:[
+                {role:'system',content},{role:'user',content:mes}
+            ]});
+            ctx.chat.push({is_user:false,name:'沈星',mes:'我去查查。',extra:{}});
+        }
+        return requests[0];
+    });
+    await tap(page.locator('[data-tab="logs"]'));
+    const details = page.locator('.egm-log-details').nth(1);
+    const body = details.locator('.egm-log-body');
+    assert.equal(await body.count(),0);
+    await page.evaluate(()=>story.ui.refreshMemoryPanel());
+    const header = details.locator(':scope > summary');
+    await tap(header);
+    await body.waitFor();
+    const final = body.locator('[data-stage="final"] .egm-log-prompt-pre');
+    assert.equal(await final.textContent(),first);
+    await tap(header);
+    await tap(header);
+    assert.equal(await body.count(),1);
+    assert.equal(await final.textContent(),first);
+    await page.evaluate(()=>story.ui.refreshMemoryPanel());
+    assert.equal(await body.count(),1);
+    assert.equal(await final.textContent(),first);
+}
+
+async function logScenario(browser) {
+    const page = await browser.newPage({offline:true, viewport:{width:390,height:850}, isMobile:true, hasTouch:true});
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.stack));
+    page.setDefaultTimeout(5000);
+    try {
+        await page.setContent(shell);
+        if (hostCss) await page.addStyleTag({content:hostCss+'\n#extensionsMenu {display:block!important; inset:0 auto auto 0!important}'});
+        await page.addStyleTag({content:css});
+        await page.evaluate(bootstrap,{sources:modules});
+        await page.locator('#eg-memory-wand-entry').tap();
+        await seedMemoryCards(page);
+        await verifyFoldedLogs(page, locator => locator.tap());
+        assert.deepEqual(errors,[]);
+        console.log('PASS folded traces match the final request on first open and refresh');
+    } finally { await page.close(); }
+}
+
+// Share the exact host and package fixture with the motion regression suite.
+module.exports = { shell, css, hostCss, modules, bootstrap, seedMemoryCards, opts, version };
+if (require.main === module) (async () => {
     if (opts.screenshots) fs.mkdirSync(opts.screenshots, { recursive: true });
     const executablePath = process.env.CHROMIUM_PATH || (fs.existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
     const browser = await chromium.launch({ executablePath, headless: true });
     try {
+        if (!opts['visual-only']) await logScenario(browser);
         for (const width of opts.widths.split(',').map(Number)) await scenario(browser, width);
     } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

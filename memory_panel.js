@@ -6,8 +6,9 @@ import { icon as panelIcon, harbor, syncHostTone } from './ui_art.js';
 import { askConfirmation, dismissConfirmation } from './ui_dialogs.js';
 import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
+import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '1.8.4';
+const PANEL_VERSION = '1.8.5';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -210,17 +211,24 @@ function switchTab(tab, { skipRender = false } = {}) {
     activeTab = VALID_TABS.has(tab) ? tab : 'memories';
     const panel = root();
     if (!panel) return;
+    // Reset the shared scroller before changing visibility. Setting
+    // scrollTop halfway through the writes forces an extra layout pass.
+    const sections = panel.querySelectorAll('[role="tabpanel"]');
+    for (const section of sections) {
+        if (section.dataset.tabpanel === activeTab && section.hidden) {
+            section.parentElement.scrollTop = 0;
+            break;
+        }
+    }
     panel.querySelectorAll('[role="tab"]').forEach(btn => {
         const isCurrent = btn.dataset.tab === activeTab;
         btn.setAttribute('aria-selected', isCurrent ? 'true' : 'false');
         btn.tabIndex = isCurrent ? 0 : -1;
         btn.classList.toggle('is-active', isCurrent);
     });
-    panel.querySelectorAll('[role="tabpanel"]').forEach(section => {
+    sections.forEach(section => {
         const isCurrent = section.dataset.tabpanel === activeTab;
-        // 六个标签页共用滚动区，只有切到另一页时才回到顶部。
-        if (isCurrent && section.hidden) section.parentElement.scrollTop = 0;
-        section.hidden = !isCurrent;
+        if (section.hidden === isCurrent) section.hidden = !isCurrent;
         section.classList.toggle('is-active', isCurrent);
     });
     if (!skipRender) {
@@ -245,11 +253,10 @@ function setApiCardExpanded(section, expanded) {
     }
 }
 
-function apiFields(kind, title, config = {}) {
+function apiFields(kind, title, config = {}, snap = {}) {
     const vector = kind === 'vector';
     const mode = config.mode || (vector ? 'disabled' : 'tavern');
     const apiFormat = ['auto', 'openai', 'google'].includes(config.apiFormat) ? config.apiFormat : 'auto';
-    const snap = actions?.getState?.() || {};
     const profiles = kind === 'summary' ? (snap.profiles || []) : [];
     const transamSubApi = kind === 'summary' ? (snap.transamSubApi || null) : null;
     const savedProfiles = (snap.providerProfiles || []).filter(p=>p.kind===kind);
@@ -633,7 +640,9 @@ function showFulfilledCommitment(id, owner) {
         .find(el => el.dataset.cmtId === id && el.dataset.owner === owner);
     if (!button) return;
     archive.open = true;
-    button.closest('.egm-follow-entry')?.scrollIntoView?.({block:'nearest'});
+    const row = button.closest('.egm-follow-entry');
+    row?.scrollIntoView?.({block:'nearest'});
+    if (row && typeof playPanelMotion === 'function') playPanelMotion(row, 'stamp');
 }
 
 function followHeader(type, label, times, stamped) {
@@ -1718,8 +1727,8 @@ function settingsTabHtml(state = {}) {
       <section class="egm-settings-card">
         <h3 class="egm-section-title">模型接口设置</h3>
         <div class="egm-apis">
-          ${apiFields('summary', '回填总结接口', state.summaryApi)}
-          ${apiFields('vector', '同义词向量增强（可选）', state.vectorApi)}
+          ${apiFields('summary', '回填总结接口', state.summaryApi, state)}
+          ${apiFields('vector', '同义词向量增强（可选）', state.vectorApi, state)}
         </div>
       </section>
 
@@ -2231,7 +2240,7 @@ function readRole(inspector, id) {
     }
     if (!roleDetails.has(id)) {
         if (roleDetails.size >= 4) roleDetails.delete(roleDetails.keys().next().value);
-        roleDetails.set(id, actions?.inspectNpc?.(id));
+        roleDetails.set(id, actions?.inspectNpc?.(id, { forMemoryList: true }));
     }
     return roleDetails.get(id);
 }
@@ -2251,7 +2260,9 @@ function updatePersonaPill(panel, persona) {
     pill.classList.toggle('is-active', active);
     pill.setAttribute('aria-pressed', String(active));
     const count = Number(persona?.memoryCount) || 0;
-    pill.title = persona ? `${persona.name} · 特殊认知 ${count} 条` : '';
+    const title = persona ? `${persona.name} · 特殊认知 ${count} 条` : '';
+    if (pill.title === title) return;
+    pill.title = title;
     pill.innerHTML = persona ? `${egIcon('mark')}<span class="egm-persona-label">${escapeHtml(persona.name)}</span><span class="egm-pill-count">${count}</span>` : '';
 }
 
@@ -2363,6 +2374,47 @@ function openMemoryFact(npcId, factId) {
     jumpFactId = '';
 }
 
+// Reuse the live buttons, including keyboard focus and horizontal scroll,
+// while switching between members of an unchanged roster.
+const rosters = new WeakMap();
+function syncRoster(select, track, npcs, countFor) {
+    const key = JSON.stringify([roleChat, npcs.map(n => [n.id, n.name, countFor(n)])]);
+    const prev = rosters.get(select);
+    const changed = prev?.key !== key;
+    if (changed) {
+        select.innerHTML = npcs.map(n =>
+            `<option value="${escapeHtml(n.id)}">${escapeHtml(n.name || n.id)}</option>`).join('');
+        if (track) {
+            track.innerHTML = npcs.map(n => {
+                const name = escapeHtml(n.name || n.id);
+                const active = n.id === selectedNpcId;
+                return `<button type="button" class="egm-npc-pill ${active ? 'is-active' : ''}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}" aria-pressed="${active}" title="${name}"><span class="egm-npc-label">${name}</span> <span class="egm-pill-count">${countFor(n)}</span></button>`;
+            }).join('');
+        }
+    } else if (track && prev.active !== selectedNpcId) {
+        for (const pill of track.children || []) {
+            const id = pill.dataset.npcId;
+            if (id !== prev.active && id !== selectedNpcId) continue;
+            pill.classList.toggle('is-active', id === selectedNpcId);
+            pill.setAttribute('aria-pressed', String(id === selectedNpcId));
+        }
+    }
+    if (select.value !== selectedNpcId) select.value = selectedNpcId;
+    if (changed || prev.active !== selectedNpcId) {
+        rosters.set(select, { key, active:selectedNpcId });
+        if (track && selectedNpcId) track.ownerDocument?.defaultView?.requestAnimationFrame?.(() => {
+            if (!track.isConnected) return;
+            const active = track.querySelector('.is-active');
+            if (!active || !track.clientWidth) return;
+            const x = active.offsetLeft;
+            if (x < track.scrollLeft) track.scrollLeft = x;
+            else if (x + active.offsetWidth > track.scrollLeft + track.clientWidth)
+                track.scrollLeft = x + active.offsetWidth - track.clientWidth;
+        });
+    }
+    return changed;
+}
+
 function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const panel = root();
     if (!panel) return;
@@ -2392,7 +2444,10 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         personaBox.hidden = !selectedPersonaId;
     }
     if (npcBox) npcBox.hidden = Boolean(selectedPersonaId);
-    if (!npcs.length) changeRoleDraft(panel, '', '');
+    if (!npcs.length) {
+        rosters.delete(npcSelect);
+        changeRoleDraft(panel, '', '');
+    }
     const totalFacts = Number(inspector.factCount ?? state.factCount) || 0;
     const excludedList = panel.querySelector('[data-wb="excludedNpcList"]');
     if(excludedList) {
@@ -2487,27 +2542,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const inspected = selectedPersonaId ? null : readRole(inspector, selectedNpcId);
 
     if (!listOnly) {
-        npcSelect.innerHTML = npcs
-            .map(n => `<option value="${escapeHtml(n.id)}" ${n.id === selectedNpcId ? 'selected' : ''}>${escapeHtml(n.name || n.id)}</option>`)
-            .join('');
-
-        if (pillsNode) {
-            pillsNode.innerHTML = npcs.map(n => {
-                const count = countFor(n);
-                const isActive = n.id === selectedNpcId;
-                return `<button type="button" class="egm-npc-pill ${isActive ? 'is-active' : ''}" data-action="selectNpc" data-npc-id="${escapeHtml(n.id)}" aria-pressed="${isActive}" title="${escapeHtml(n.name || n.id)}"><span class="egm-npc-label">${escapeHtml(n.name || n.id)}</span> <span class="egm-pill-count">${count}</span></button>`;
-            }).join('');
-            if (changedRole) {
-                const activePill = pillsNode.querySelector('.is-active');
-                if (activePill && pillsNode.clientWidth) {
-                    const x = activePill.offsetLeft;
-                    if (x < pillsNode.scrollLeft) pillsNode.scrollLeft = x;
-                    else if (x + activePill.offsetWidth > pillsNode.scrollLeft + pillsNode.clientWidth) {
-                        pillsNode.scrollLeft = x + activePill.offsetWidth - pillsNode.clientWidth;
-                    }
-                }
-            }
-        }
+        const rosterChanged = syncRoster(npcSelect, pillsNode, npcs, countFor);
 
         if (selectedPersonaId) {
             renderPersona(panel, state);
@@ -2625,7 +2660,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         const otherNpcs = npcs.filter(n => n.id !== selectedNpcId);
         if (mergeRow && mergeTarget) {
             mergeRow.hidden = !state.hasChat || otherNpcs.length === 0;
-            if (!mergeRow.hidden) {
+            if (!mergeRow.hidden && (rosterChanged || changedRole)) {
                 const prevTarget = changedRole ? '' : mergeTarget.value;
                 mergeTarget.innerHTML = '<option value="">选择目标角色（如揭晓的真名）…</option>' +
                     otherNpcs.map(n => `<option value="${escapeHtml(n.id)}" ${n.id === prevTarget ? 'selected' : ''}>${escapeHtml(n.name || n.id)}</option>`).join('');
@@ -2645,9 +2680,10 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     if (sortControl && sortControl.value !== order) sortControl.value = order;
     const rawItems = Array.isArray(inspected?.items) ? inspected.items : [];
     const q = memorySearchQuery.trim().toLowerCase();
-    const filterKey = JSON.stringify([q, memoryFilter, order]);
+    const filterKey = JSON.stringify([q, memoryFilter, order, persona?.id, persona?.name]);
+    const sameList = lastList && lastList.items === rawItems && lastList.filterKey === filterKey;
     if (lastList?.filterKey !== filterKey) memoryPage = 0;
-    if (!jumpFactId && lastList && lastList.items === rawItems && lastList.filterKey === filterKey &&
+    if (!jumpFactId && sameList &&
         lastList.page === memoryPage && lastList.edit === shownRole.edit) return;
     rememberEditor();
     visibleEditor = null;
@@ -2655,7 +2691,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         shownRole.edit = '';
         setNotice('这条记忆或所在分支已改变，旧草稿不会写入当前版本。', 'warn');
     }
-    const items = rawItems.filter(item => {
+    const items = sameList ? lastList.sorted : rawItems.filter(item => {
         if (memoryFilter === 'secret' && !item.isSecret) return false;
         if (memoryFilter === 'rumor' && !item.distortedContent && !item.conflictRumor && item.sourceType !== 'HEARSAY' && item.sourceType !== 'RUMOR_FALSE') return false;
         if (!q) return true;
@@ -2674,7 +2710,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const pages = Math.max(1, Math.ceil(items.length / MEMORY_PAGE_SIZE));
     if (jumpFactId) memoryPage = Math.floor(items.findIndex(item => item.factId === jumpFactId) / MEMORY_PAGE_SIZE);
     memoryPage = Math.max(0, Math.min(memoryPage, pages - 1));
-    lastList = { items: rawItems, filterKey, page: memoryPage, edit: shownRole.edit };
+    lastList = { items: rawItems, sorted: items, filterKey, page: memoryPage, edit: shownRole.edit };
     panel.querySelectorAll('[data-wb="memoryPaging"]').forEach(bar => {
         bar.hidden = pages === 1;
         bar.innerHTML = pages === 1 ? '' : `
@@ -3165,8 +3201,10 @@ async function handleClick(event) {
     }
     const action = button.dataset.action;
     if (action === 'dismissNotice') return setNotice('');
-    if (button.closest?.('[data-tabpanel="memories"]') && actions?.getState &&
-        (actions.getState()?.inspector?.chatId || '') !== roleChat) {
+    // Reuse this snapshot only for synchronous selection. Edits that yield
+    // to the host must still revalidate against current state before writing.
+    const memoryState = button.closest?.('[data-tabpanel="memories"]') ? actions?.getState?.() : null;
+    if (memoryState && (memoryState.inspector?.chatId || '') !== roleChat) {
         refreshMemoryPanel();
         setNotice('聊天已切换，请在当前角色页重新操作。', 'warn');
         return;
@@ -3287,12 +3325,14 @@ async function handleClick(event) {
             return;
         }
         if (action === 'selectPersona' || action === 'personaPage') {
-            const state = actions.getState();
+            const state = memoryState || actions.getState();
             const id = state?.inspector?.persona?.id;
             if (!id) return;
+            const changed = id !== selectedPersonaId;
             if (action === 'selectPersona') selectPanelRole(id, state.inspector);
             else personaPage += Number(button.dataset.step) || 0;
             renderWorkbench(state);
+            if (changed && typeof playPanelMotion === 'function') playPanelMotion(panel, 'role');
             if (action === 'personaPage') panel.querySelector('[data-wb="personaMemories"]')?.scrollIntoView?.({block:'start'});
             return;
         }
@@ -4081,8 +4121,10 @@ async function handleClick(event) {
             refreshMemoryPanel(); return;
         }
         if (action === 'selectNpc') {
+            const changed = button.dataset.npcId !== selectedNpcId;
             selectPanelRole(button.dataset.npcId || '');
-            renderWorkbench(actions?.getState?.());
+            renderWorkbench(memoryState || actions?.getState?.());
+            if (changed && typeof playPanelMotion === 'function') playPanelMotion(panel, 'role');
             return;
         }
         if (action === 'acceptAliasCandidate') {
@@ -4357,6 +4399,7 @@ function bindPanel() {
     if (typeof mountChoices === 'function') choices = mountChoices(panel);
     if (typeof mountScroll === 'function') scrollUI = mountScroll(panel);
     panel.addEventListener('click', handleClick);
+    panel.addEventListener('toggle', openLogDetails, true);
     panel.querySelector('[data-state="relationEditor"]')?.addEventListener?.('cancel', event => {
         event.preventDefault();
         closeRelationEditor();
@@ -4617,8 +4660,6 @@ function bindPanel() {
 
     panel.querySelectorAll('.egm-api').forEach(updateApiVisibility);
     switchTab(activeTab, { skipRender: true });
-    choices?.refresh();
-    scrollUI?.refresh();
 }
 
 // A summary may be fully converted while individual source floors still need evidence.
@@ -5570,6 +5611,8 @@ function showRecallLog(id) {
     logPage = Math.floor(at / LOG_PAGE_SIZE);
     logDetailOpenState.set(id, true);
     logPromptOpenState.set(id + '-final', true);
+    // A user may have closed this exact record since the last render.
+    logMarkup.delete(root()?.querySelector('[data-state="logsList"]'));
     switchTab('logs');
     const card = [...root().querySelectorAll('[data-log-card]')].find(node => node.dataset.logCard === id);
     card?.scrollIntoView?.({block: 'start'});
@@ -5623,15 +5666,197 @@ function renderLogStages(entry) {
     return sections.join('');
 }
 
-function renderLogsTab() {
+// A list retains at most one page of folded traces. Replace the backing
+// entries even when the visible summaries are unchanged.
+const logMarkup = new WeakMap();
+function showLogList(node, chatId, html, deferred = null, judgeBusy = false) {
+    const previous = logMarkup.get(node);
+    logMarkup.set(node, { chatId, html, deferred, judgeBusy });
+    if (previous?.chatId !== chatId || previous.html !== html) node.innerHTML = html;
+}
+
+function openLogDetails(event) {
+    const details = event.target;
+    const id = details.dataset?.logDetails;
+    if (!id || !details.open) return;
+    const list = details.closest('[data-state="logsList"]');
+    const page = logMarkup.get(list);
+    const entry = page?.deferred?.get(id);
+    if (!entry) return;
+    details.insertAdjacentHTML('beforeend', renderLogBody(entry, page.judgeBusy));
+    page.deferred.delete(id);
+    // Content has been added to the cached skeleton.
+    page.html = null;
+}
+
+function renderLogBody(entry, judgeBusy) {
+    const aiEval = entry.aiEval || null;
+    const effMarks = effectiveLogItemMarks(entry);
+    const items = Array.isArray(entry.items) ? entry.items : [];
+    const runnerUpsCount = Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.length : 0;
+    const legacy = entry.traceVersion !== 2;
+    const matrixLinks = it => {
+        if (!entry.branch || legacy || entry.traceReduced || !actions?.resolveLogMatrixCell) return '';
+        const ids = it.sharedNpcs?.length ? it.sharedNpcs : [it.npcId || entry.speaker];
+        return ids.filter(Boolean).map(id => `<button class="egm-pill-btn" type="button" data-action="matrixFromLog"
+            data-log-id="${escapeHtml(entry.id)}" data-npc-id="${escapeHtml(id)}" data-fact-id="${escapeHtml(it.factId)}">${egIcon('grid')}${ids.length > 1 ? escapeHtml(id) + ' · ' : ''}查看矩阵</button>`).join(' ');
+    };
+    const history = Array.isArray(entry.historicalItems) ? entry.historicalItems : [];
+    const historicalHtml = history.map(it => `<div class="egm-log-fact" data-memory-kind="${memoryKind(it)}">
+        ${recallKindBadge(it)}
+        <span class="egm-log-rank">旧状态 · 第 ${escapeHtml(String(it.messageId))} 楼 · ${escapeHtml(it.npcId || '')}</span>
+        ${entry.isSceneMode ? '<span class="egm-badge">群像未选入</span>' : deliveryBadge(it.status || 'unverified')}
+        <div class="egm-log-fact-text">${escapeHtml(it.effectiveText)}</div>
+        ${matrixLinks(it)}
+    </div>`).join('');
+
+    let aiBoxHtml = '';
+    if (aiEval?.status === 'pending') {
+        aiBoxHtml = `<div class="egm-ai-eval-box is-pending">
+          <span>${egIcon('clock')}正在调用 <strong>${escapeHtml(aiEval.model || '裁判模型')}</strong> 评估本次召回质量…</span>
+        </div>`;
+    } else if (aiEval?.status === 'error') {
+        aiBoxHtml = `<div class="egm-ai-eval-box is-error">
+          <div class="egm-ai-eval-head">
+            <span>${egIcon('warning')}AI 评分失败：${escapeHtml(aiEval.error || '请求异常')}</span>
+            <button class="menu_button egm-btn-sm" type="button" data-action="judgeLog" data-log-id="${escapeHtml(entry.id)}" ${judgeBusy ? 'disabled' : ''}>重试 AI 评分</button>
+          </div>
+        </div>`;
+    } else if (aiEval?.status === 'done') {
+        const d = aiEval.dimensions || {};
+        const missed = Array.isArray(aiEval.missedCandidates) ? aiEval.missedCandidates : [];
+        const verdictText = aiEval.verdict === 'good' ? '准确' : (aiEval.verdict === 'bad' ? '偏题/漏记' : '一般');
+        const verdictCls = aiEval.verdict === 'good' ? 'is-ok' : (aiEval.verdict === 'bad' ? 'is-warn' : 'is-info');
+        aiBoxHtml = `<div class="egm-ai-eval-box is-done" data-ai-eval="${escapeHtml(entry.id)}">
+          <div class="egm-ai-eval-head">
+            <div class="egm-ta-pills" style="margin:0;">
+              <span class="egm-ta-pill ${aiEval.overallScore >= 4 ? 'is-ok' : (aiEval.overallScore <= 2 ? 'is-warn' : 'is-info')}">AI 总评 ★ ${aiEval.overallScore}/5</span>
+              <span class="egm-ta-pill ${verdictCls}">${verdictText}</span>
+              <span class="egm-ta-pill">相关性 ${d.relevance ?? '-'}</span>
+              <span class="egm-ta-pill">完整性 ${d.completeness ?? '-'}</span>
+              <span class="egm-ta-pill">精炼度 ${d.conciseness ?? '-'}</span>
+              <span class="egm-ta-pill">边界 ${d.boundary ?? '-'}</span>
+              ${aiEval.model ? `<span class="egm-ta-pill">${escapeHtml(aiEval.model)}</span>` : ''}
+            </div>
+            <div class="egm-actions">
+              <button class="menu_button egm-btn-sm" type="button" data-action="applyLogFeedback" data-log-id="${escapeHtml(entry.id)}" title="把本条裁判的漏召回学习词与冗余降噪写回角色记忆图谱">${egIcon('history')}写回闭环</button>
+              <button class="menu_button egm-btn-sm" type="button" data-action="judgeLog" data-log-id="${escapeHtml(entry.id)}" ${judgeBusy ? 'disabled' : ''}>重新评分</button>
+            </div>
+          </div>
+          ${aiEval.diagnosis ? `<div class="egm-ai-eval-line"><strong>诊断：</strong>${escapeHtml(aiEval.diagnosis)}</div>` : ''}
+          ${aiEval.suggestion ? `<div class="egm-ai-eval-line"><strong>改进建议：</strong>${escapeHtml(aiEval.suggestion)}</div>` : ''}
+          ${missed.length ? `<div class="egm-ai-missed-box">
+            <div class="egm-ai-missed-title">${egIcon('warning')}疑似漏召回（来自同角色落选候选池，共 ${missed.length} 条）：</div>
+            ${missed.map(m => {
+                const dispId = String(m.shortId || m.factId || '');
+                const shortDisp = dispId.length > 36 ? dispId.slice(0, 35) + '…' : dispId;
+                const npcPrefix = entry.isSceneMode && m.npcId ? `[${escapeHtml(m.npcId)}] ` : '';
+                return `<div class="egm-ai-missed-item"><span>#${m.messageId} ${npcPrefix}<span title="${escapeHtml(m.factId || dispId)}">[${escapeHtml(shortDisp)}]</span> ${escapeHtml(m.effectiveText)}</span>${m.reason ? `<span class="egm-ai-missed-reason"> — ${escapeHtml(m.reason)}</span>` : ''}</div>`;
+            }).join('')}
+          </div>` : ''}
+        </div>`;
+    } else {
+        aiBoxHtml = `<div class="egm-ai-eval-box is-idle">
+          <div class="egm-ai-eval-head">
+            <span class="egm-hint-text" style="margin:0;">尚未 AI 评分${runnerUpsCount ? `（已快照 ${runnerUpsCount} 条落选候选供漏检分析）` : ''}${entry.replyExcerpt ? ' · 已附正文回复' : ''}</span>
+            <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="judgeLog" data-log-id="${escapeHtml(entry.id)}" ${judgeBusy ? 'disabled' : ''}>AI 评分</button>
+          </div>
+        </div>`;
+    }
+
+    const itemsHtml = items.length === 0
+        ? '<div class="egm-log-empty-items">本轮未召回活跃事实。可用「AI 评分」结合落选候选池检查是否漏召回。</div>'
+        : items.map((it, idx) => {
+            const markKey = entry.isSceneMode && it.npcId ? `${it.npcId}::${it.factId}` : it.factId;
+            const currentMark = effMarks[markKey] || effMarks[it.factId] || '';
+            const aiItemVerdict = aiEval?.status === 'done'
+                ? (aiEval.itemVerdicts?.[markKey] || aiEval.itemVerdicts?.[it.factId] || null)
+                : null;
+            const b = it.scoreBreakdown || {};
+            const breakdownChips = [];
+            if (b.vector != null) breakdownChips.push(`向${b.vector}`);
+            if (b.lexical != null) breakdownChips.push(`词${b.lexical}`);
+            if (b.recency != null) breakdownChips.push(`时${b.recency}`);
+            if (b.salience != null && b.salience > 0) breakdownChips.push(`重${b.salience}`);
+            if (b.strength != null && b.strength > 0) breakdownChips.push(`强${b.strength}`);
+            if (b.fromEpisode && b.episodeBoost > 0) breakdownChips.push(`段+${b.episodeBoost}`);
+            breakdownChips.push(...queryBoostLabels(b));
+            if (b.anchorBoost > 0) breakdownChips.push('线索+' + b.anchorBoost);
+            if (b.pathBoost > 0) {
+                const via = {episode:'相邻事件', entity:'共享实体', chain:'多跳关联'}[b.pathKind];
+                if (via) breakdownChips.push(via + '+' + b.pathBoost);
+            }
+            if (b.learnedTriggerHit) breakdownChips.push('学词+0.12');
+            if (b.noisePenalty > 0) breakdownChips.push(`降噪-${b.noisePenalty}`);
+            if (b.mmrSelected) breakdownChips.push('MMR');
+            if (it.isHopExpanded) breakdownChips.push(`关联:${it.viaEntity || '多跳'}`);
+            if (Array.isArray(it.secondOrderAware) && it.secondOrderAware.length) {
+                breakdownChips.push(`二阶:${it.secondOrderAware.join('；')}`);
+            }
+            const aiMarkMeta = currentMark === 'hit'
+                ? { lbl: '✓ 命中', cls: 'is-hit' }
+                : (currentMark === 'noise'
+                    ? { lbl: '○ 冗余', cls: 'is-noise' }
+                    : (currentMark === 'leak' ? { lbl: '✕ 越权', cls: 'is-leak' } : null));
+            const aiMarkHtml = aiMarkMeta
+                ? `<div class="egm-log-fact-marks"><span class="egm-badge egm-ai-mark-badge ${aiMarkMeta.cls}" title="AI 裁判单条判定">${aiMarkMeta.lbl}</span></div>`
+                : '';
+
+            return `<div class="egm-log-fact ${it.emitted ? 'is-emitted' : 'is-dropped'} ${currentMark ? `is-marked-${currentMark}` : ''}" data-memory-kind="${memoryKind(it)}">
+              <div class="egm-log-fact-top">
+                <div class="egm-log-fact-meta">
+                  <span class="egm-log-rank">#${idx + 1}</span>
+                  ${recallKindBadge(it)}
+                  <span>第${it.messageId}楼</span>
+                  <span class="egm-log-shortid" title="${escapeHtml(it.factId || it.shortId || '')}">${escapeHtml((String(it.shortId || it.factId || '').length > 36 ? String(it.shortId || it.factId || '').slice(0, 35) + '…' : String(it.shortId || it.factId || '')))}</span>
+                  ${entry.isSceneMode && Array.isArray(it.sharedNpcs) && it.sharedNpcs.length >= 2
+                      ? `<span class="egm-badge">${escapeHtml(it.sharedNpcs.join('、'))} 共知</span>`
+                      : (entry.isSceneMode && it.npcId ? `<span class="egm-badge">${escapeHtml(it.npcId)}</span>` : '')}
+                  ${legacy ? `<span class="egm-badge">${it.emitted ? '曾选入预算' : '未选入预算'}</span>` : deliveryBadge(it.status || 'unverified')}
+                  <span class="egm-log-score">分 ${(Number(it.score) || 0).toFixed(3)}</span>
+                  ${breakdownChips.length ? `<span class="egm-log-breakdown">${escapeHtml(breakdownChips.join(' · '))}</span>` : ''}
+                </div>
+                ${aiMarkHtml}
+              </div>
+              <div class="egm-log-fact-text">${escapeHtml(it.effectiveText || '')}</div>
+              ${matrixLinks(it)}
+              ${aiItemVerdict?.reason ? `<div class="egm-ai-item-reason">${escapeHtml(aiItemVerdict.reason)}</div>` : ''}
+            </div>`;
+        }).join('');
+
+    return `<div class="egm-log-body">
+          <details class="egm-log-context" data-log-prompt="${escapeHtml(entry.id)}-query" ${logPromptOpenState.get(entry.id + '-query') ? 'open' : ''}>
+            <summary>${egIcon('search')}检索用查询与生成信息${egIcon('down')}</summary>
+            <div class="egm-log-metrics">
+              <span>${escapeHtml(triggerTypeLabel(entry.triggerType))}</span>
+              <span>· 预算后 ${entry.promptChars || 0} 字</span>
+              ${entry.finalChars ? `<span>· 最终 ${entry.finalChars} 字</span>` : ''}
+              <span>· ${entry.usedVector ? '向量+词法' : '词法'}</span>
+              ${entry.visibleCount ? `<span>· 角色可见库 ${entry.visibleCount} 条</span>` : ''}
+            </div>
+            <div class="egm-log-query"><span class="egm-log-label">检索用查询　</span>${escapeHtml(entry.queryText || '（空查询）')}</div>
+            ${(entry.expandedTerms?.length || entry.presentNpcs?.length) ? `<div class="egm-log-signals">
+              ${entry.isAnaphora ? '<span class="egm-badge">指代追问</span>' : ''}
+              ${entry.expandedTerms?.length ? `<span>扩展词：${escapeHtml(entry.expandedTerms.join('、'))}</span>` : ''}
+              ${entry.presentNpcs?.length ? `<span>在场：${escapeHtml(entry.presentNpcs.join('、'))}</span>` : ''}
+            </div>` : ''}
+          </details>
+          ${aiEval ? aiBoxHtml : ''}
+          <h4 class="egm-subhead">① 召回明细（${items.length} 条${entry.historicalCount ? `，旧状态 ${entry.historicalCount} 条` : ''}）</h4>
+          <div class="egm-log-facts">${itemsHtml}${historicalHtml}</div>
+          ${renderLogStages(entry)}
+          ${aiEval ? '' : aiBoxHtml}
+        </div>`;
+}
+
+function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null) {
     const panel = root();
     if (!panel) return;
     const summaryNode = panel.querySelector('[data-state="logsSummary"]');
     const listNode = panel.querySelector('[data-state="logsList"]');
     if (!listNode) return;
 
-    const data = typeof actions?.getLogs === 'function' ? actions.getLogs() : { chatId: '', entries: [], summary: {} };
-    const stateSnap = typeof actions?.getState === 'function' ? actions.getState() : {};
+    const data = snapshot || actions?.getLogs?.() || { chatId: '', entries: [], summary: {} };
     const judgeState = stateSnap.recallJudge || {};
     const judgeBusy = Boolean(judgeState.running);
     const chatId = data?.chatId || '';
@@ -5706,7 +5931,7 @@ function renderLogsTab() {
     }
 
     if (!entries.length) {
-        listNode.innerHTML = '<div class="egm-empty">当前聊天暂无日志记录。发送对话、预览召回或执行记忆操作后会自动在此显示。</div>';
+        showLogList(listNode, chatId, '<div class="egm-empty">当前聊天暂无日志记录。发送对话、预览召回或执行记忆操作后会自动在此显示。</div>');
         return;
     }
 
@@ -5740,11 +5965,12 @@ function renderLogsTab() {
     });
 
     if (!filtered.length) {
-        listNode.innerHTML = '<div class="egm-empty">没有符合当前筛选或搜索条件的日志条目。</div>';
+        showLogList(listNode, chatId, '<div class="egm-empty">没有符合当前筛选或搜索条件的日志条目。</div>');
         return;
     }
 
     let renderedRecalls = 0;
+    const deferred = new Map();
     const pages = Math.ceil(filtered.length / LOG_PAGE_SIZE);
     logPage = Math.min(Math.max(0, logPage), pages - 1);
     const pager = pages < 2 ? '' : `<div class="egm-log-pager">
@@ -5752,7 +5978,7 @@ function renderLogsTab() {
         <span>${logPage + 1} / ${pages} 页 · 共 ${filtered.length} 条</span>
         <button type="button" class="menu_button egm-btn-sm" data-action="logPage" data-page="${logPage + 1}" ${logPage + 1 >= pages ? 'disabled' : ''}>下一页</button>
     </div>`;
-    listNode.innerHTML = pager + filtered.slice(logPage * LOG_PAGE_SIZE, (logPage + 1) * LOG_PAGE_SIZE).map(entry => {
+    const html = pager + filtered.slice(logPage * LOG_PAGE_SIZE, (logPage + 1) * LOG_PAGE_SIZE).map(entry => {
         const timeStr = formatLogTime(entry.ts);
         const floorBadge = Number.isInteger(entry.floor) ? `<span class="egm-log-floor">第 ${entry.floor} 楼</span>` : '';
 
@@ -5772,31 +5998,12 @@ function renderLogsTab() {
         }
 
         renderedRecalls++;
-        const aiEval = entry.aiEval || null;
         const effScore = effectiveLogScore(entry);
         const effVerdict = effectiveLogVerdict(entry);
-        const effMarks = effectiveLogItemMarks(entry);
-        const items = Array.isArray(entry.items) ? entry.items : [];
-        const runnerUpsCount = Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.length : 0;
         const isLow = isLogLowRated(entry);
         const defaultOpenDetails = renderedRecalls === 1 || isLow;
         const detailsOpen = logDetailOpenState.has(entry.id) ? Boolean(logDetailOpenState.get(entry.id)) : defaultOpenDetails;
         const legacy = entry.traceVersion !== 2;
-        const matrixLinks = it => {
-            if (!entry.branch || legacy || entry.traceReduced || !actions?.resolveLogMatrixCell) return '';
-            const ids = it.sharedNpcs?.length ? it.sharedNpcs : [it.npcId || entry.speaker];
-            return ids.filter(Boolean).map(id => `<button class="egm-pill-btn" type="button" data-action="matrixFromLog"
-                data-log-id="${escapeHtml(entry.id)}" data-npc-id="${escapeHtml(id)}" data-fact-id="${escapeHtml(it.factId)}">${egIcon('grid')}${ids.length > 1 ? escapeHtml(id) + ' · ' : ''}查看矩阵</button>`).join(' ');
-        };
-        const history = Array.isArray(entry.historicalItems) ? entry.historicalItems : [];
-        const historicalHtml = history.map(it => `<div class="egm-log-fact" data-memory-kind="${memoryKind(it)}">
-            ${recallKindBadge(it)}
-            <span class="egm-log-rank">旧状态 · 第 ${escapeHtml(String(it.messageId))} 楼 · ${escapeHtml(it.npcId || '')}</span>
-            ${entry.isSceneMode ? '<span class="egm-badge">群像未选入</span>' : deliveryBadge(it.status || 'unverified')}
-            <div class="egm-log-fact-text">${escapeHtml(it.effectiveText)}</div>
-            ${matrixLinks(it)}
-        </div>`).join('');
-
         const speakerLabel = entry.isSceneMode
             ? `群像：${(entry.sceneNpcs || []).join('、') || '自动'}`
             : (entry.speaker || '未指定角色');
@@ -5807,120 +6014,10 @@ function renderLogsTab() {
                 ? '<span class="egm-ta-pill is-ok">准确</span>'
                 : (effVerdict === 'bad' ? '<span class="egm-ta-pill is-warn">待改进</span>' : ''));
 
-        let aiBoxHtml = '';
-        if (aiEval?.status === 'pending') {
-            aiBoxHtml = `<div class="egm-ai-eval-box is-pending">
-              <span>${egIcon('clock')}正在调用 <strong>${escapeHtml(aiEval.model || '裁判模型')}</strong> 评估本次召回质量…</span>
-            </div>`;
-        } else if (aiEval?.status === 'error') {
-            aiBoxHtml = `<div class="egm-ai-eval-box is-error">
-              <div class="egm-ai-eval-head">
-                <span>${egIcon('warning')}AI 评分失败：${escapeHtml(aiEval.error || '请求异常')}</span>
-                <button class="menu_button egm-btn-sm" type="button" data-action="judgeLog" data-log-id="${escapeHtml(entry.id)}" ${judgeBusy ? 'disabled' : ''}>重试 AI 评分</button>
-              </div>
-            </div>`;
-        } else if (aiEval?.status === 'done') {
-            const d = aiEval.dimensions || {};
-            const missed = Array.isArray(aiEval.missedCandidates) ? aiEval.missedCandidates : [];
-            const verdictText = aiEval.verdict === 'good' ? '准确' : (aiEval.verdict === 'bad' ? '偏题/漏记' : '一般');
-            const verdictCls = aiEval.verdict === 'good' ? 'is-ok' : (aiEval.verdict === 'bad' ? 'is-warn' : 'is-info');
-            aiBoxHtml = `<div class="egm-ai-eval-box is-done" data-ai-eval="${escapeHtml(entry.id)}">
-              <div class="egm-ai-eval-head">
-                <div class="egm-ta-pills" style="margin:0;">
-                  <span class="egm-ta-pill ${aiEval.overallScore >= 4 ? 'is-ok' : (aiEval.overallScore <= 2 ? 'is-warn' : 'is-info')}">AI 总评 ★ ${aiEval.overallScore}/5</span>
-                  <span class="egm-ta-pill ${verdictCls}">${verdictText}</span>
-                  <span class="egm-ta-pill">相关性 ${d.relevance ?? '-'}</span>
-                  <span class="egm-ta-pill">完整性 ${d.completeness ?? '-'}</span>
-                  <span class="egm-ta-pill">精炼度 ${d.conciseness ?? '-'}</span>
-                  <span class="egm-ta-pill">边界 ${d.boundary ?? '-'}</span>
-                  ${aiEval.model ? `<span class="egm-ta-pill">${escapeHtml(aiEval.model)}</span>` : ''}
-                </div>
-                <div class="egm-actions">
-                  <button class="menu_button egm-btn-sm" type="button" data-action="applyLogFeedback" data-log-id="${escapeHtml(entry.id)}" title="把本条裁判的漏召回学习词与冗余降噪写回角色记忆图谱">${egIcon('history')}写回闭环</button>
-                  <button class="menu_button egm-btn-sm" type="button" data-action="judgeLog" data-log-id="${escapeHtml(entry.id)}" ${judgeBusy ? 'disabled' : ''}>重新评分</button>
-                </div>
-              </div>
-              ${aiEval.diagnosis ? `<div class="egm-ai-eval-line"><strong>诊断：</strong>${escapeHtml(aiEval.diagnosis)}</div>` : ''}
-              ${aiEval.suggestion ? `<div class="egm-ai-eval-line"><strong>改进建议：</strong>${escapeHtml(aiEval.suggestion)}</div>` : ''}
-              ${missed.length ? `<div class="egm-ai-missed-box">
-                <div class="egm-ai-missed-title">${egIcon('warning')}疑似漏召回（来自同角色落选候选池，共 ${missed.length} 条）：</div>
-                ${missed.map(m => {
-                    const dispId = String(m.shortId || m.factId || '');
-                    const shortDisp = dispId.length > 36 ? dispId.slice(0, 35) + '…' : dispId;
-                    const npcPrefix = entry.isSceneMode && m.npcId ? `[${escapeHtml(m.npcId)}] ` : '';
-                    return `<div class="egm-ai-missed-item"><span>#${m.messageId} ${npcPrefix}<span title="${escapeHtml(m.factId || dispId)}">[${escapeHtml(shortDisp)}]</span> ${escapeHtml(m.effectiveText)}</span>${m.reason ? `<span class="egm-ai-missed-reason"> — ${escapeHtml(m.reason)}</span>` : ''}</div>`;
-                }).join('')}
-              </div>` : ''}
-            </div>`;
-        } else {
-            aiBoxHtml = `<div class="egm-ai-eval-box is-idle">
-              <div class="egm-ai-eval-head">
-                <span class="egm-hint-text" style="margin:0;">尚未 AI 评分${runnerUpsCount ? `（已快照 ${runnerUpsCount} 条落选候选供漏检分析）` : ''}${entry.replyExcerpt ? ' · 已附正文回复' : ''}</span>
-                <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="judgeLog" data-log-id="${escapeHtml(entry.id)}" ${judgeBusy ? 'disabled' : ''}>AI 评分</button>
-              </div>
-            </div>`;
-        }
-
-        const itemsHtml = items.length === 0
-            ? '<div class="egm-log-empty-items">本轮未召回活跃事实。可用「AI 评分」结合落选候选池检查是否漏召回。</div>'
-            : items.map((it, idx) => {
-                const markKey = entry.isSceneMode && it.npcId ? `${it.npcId}::${it.factId}` : it.factId;
-                const currentMark = effMarks[markKey] || effMarks[it.factId] || '';
-                const aiItemVerdict = aiEval?.status === 'done'
-                    ? (aiEval.itemVerdicts?.[markKey] || aiEval.itemVerdicts?.[it.factId] || null)
-                    : null;
-                const b = it.scoreBreakdown || {};
-                const breakdownChips = [];
-                if (b.vector != null) breakdownChips.push(`向${b.vector}`);
-                if (b.lexical != null) breakdownChips.push(`词${b.lexical}`);
-                if (b.recency != null) breakdownChips.push(`时${b.recency}`);
-                if (b.salience != null && b.salience > 0) breakdownChips.push(`重${b.salience}`);
-                if (b.strength != null && b.strength > 0) breakdownChips.push(`强${b.strength}`);
-                if (b.fromEpisode && b.episodeBoost > 0) breakdownChips.push(`段+${b.episodeBoost}`);
-                breakdownChips.push(...queryBoostLabels(b));
-                if (b.anchorBoost > 0) breakdownChips.push('线索+' + b.anchorBoost);
-                if (b.pathBoost > 0) {
-                    const via = {episode:'相邻事件', entity:'共享实体', chain:'多跳关联'}[b.pathKind];
-                    if (via) breakdownChips.push(via + '+' + b.pathBoost);
-                }
-                if (b.learnedTriggerHit) breakdownChips.push('学词+0.12');
-                if (b.noisePenalty > 0) breakdownChips.push(`降噪-${b.noisePenalty}`);
-                if (b.mmrSelected) breakdownChips.push('MMR');
-                if (it.isHopExpanded) breakdownChips.push(`关联:${it.viaEntity || '多跳'}`);
-                if (Array.isArray(it.secondOrderAware) && it.secondOrderAware.length) {
-                    breakdownChips.push(`二阶:${it.secondOrderAware.join('；')}`);
-                }
-                const aiMarkMeta = currentMark === 'hit'
-                    ? { lbl: '✓ 命中', cls: 'is-hit' }
-                    : (currentMark === 'noise'
-                        ? { lbl: '○ 冗余', cls: 'is-noise' }
-                        : (currentMark === 'leak' ? { lbl: '✕ 越权', cls: 'is-leak' } : null));
-                const aiMarkHtml = aiMarkMeta
-                    ? `<div class="egm-log-fact-marks"><span class="egm-badge egm-ai-mark-badge ${aiMarkMeta.cls}" title="AI 裁判单条判定">${aiMarkMeta.lbl}</span></div>`
-                    : '';
-
-                return `<div class="egm-log-fact ${it.emitted ? 'is-emitted' : 'is-dropped'} ${currentMark ? `is-marked-${currentMark}` : ''}" data-memory-kind="${memoryKind(it)}">
-                  <div class="egm-log-fact-top">
-                    <div class="egm-log-fact-meta">
-                      <span class="egm-log-rank">#${idx + 1}</span>
-                      ${recallKindBadge(it)}
-                      <span>第${it.messageId}楼</span>
-                      <span class="egm-log-shortid" title="${escapeHtml(it.factId || it.shortId || '')}">${escapeHtml((String(it.shortId || it.factId || '').length > 36 ? String(it.shortId || it.factId || '').slice(0, 35) + '…' : String(it.shortId || it.factId || '')))}</span>
-                      ${entry.isSceneMode && Array.isArray(it.sharedNpcs) && it.sharedNpcs.length >= 2
-                          ? `<span class="egm-badge">${escapeHtml(it.sharedNpcs.join('、'))} 共知</span>`
-                          : (entry.isSceneMode && it.npcId ? `<span class="egm-badge">${escapeHtml(it.npcId)}</span>` : '')}
-                      ${legacy ? `<span class="egm-badge">${it.emitted ? '曾选入预算' : '未选入预算'}</span>` : deliveryBadge(it.status || 'unverified')}
-                      <span class="egm-log-score">分 ${(Number(it.score) || 0).toFixed(3)}</span>
-                      ${breakdownChips.length ? `<span class="egm-log-breakdown">${escapeHtml(breakdownChips.join(' · '))}</span>` : ''}
-                    </div>
-                    ${aiMarkHtml}
-                  </div>
-                  <div class="egm-log-fact-text">${escapeHtml(it.effectiveText || '')}</div>
-                  ${matrixLinks(it)}
-                  ${aiItemVerdict?.reason ? `<div class="egm-ai-item-reason">${escapeHtml(aiItemVerdict.reason)}</div>` : ''}
-                </div>`;
-            }).join('');
-
+        // Only build full traces for open cards. Search, counts, export
+        // and rating still use the entire underlying log.
+        const defer = !detailsOpen && typeof listNode.insertAdjacentHTML === 'function';
+        if (defer) deferred.set(String(entry.id), entry);
         return `<article class="egm-log-card egm-log-recall ${isLow ? 'is-low-rated' : ''}" data-log-card="${escapeHtml(entry.id)}">
           <details class="egm-log-details" data-log-details="${escapeHtml(entry.id)}" ${detailsOpen ? 'open' : ''}>
             <summary>
@@ -5941,38 +6038,19 @@ function renderLogsTab() {
               </span>
               ${legacy || entry.traceReduced ? `<span class="egm-log-note">${legacy ? '旧版日志' : '精简存档'}仅保留预览，内容可能被截断。</span>` : ''}
             </summary>
-            <div class="egm-log-body">
-              <details class="egm-log-context" data-log-prompt="${escapeHtml(entry.id)}-query" ${logPromptOpenState.get(entry.id + '-query') ? 'open' : ''}>
-                <summary>${egIcon('search')}检索用查询与生成信息${egIcon('down')}</summary>
-                <div class="egm-log-metrics">
-                  <span>${escapeHtml(triggerTypeLabel(entry.triggerType))}</span>
-                  <span>· 预算后 ${entry.promptChars || 0} 字</span>
-                  ${entry.finalChars ? `<span>· 最终 ${entry.finalChars} 字</span>` : ''}
-                  <span>· ${entry.usedVector ? '向量+词法' : '词法'}</span>
-                  ${entry.visibleCount ? `<span>· 角色可见库 ${entry.visibleCount} 条</span>` : ''}
-                </div>
-                <div class="egm-log-query"><span class="egm-log-label">检索用查询　</span>${escapeHtml(entry.queryText || '（空查询）')}</div>
-                ${(entry.expandedTerms?.length || entry.presentNpcs?.length) ? `<div class="egm-log-signals">
-                  ${entry.isAnaphora ? '<span class="egm-badge">指代追问</span>' : ''}
-                  ${entry.expandedTerms?.length ? `<span>扩展词：${escapeHtml(entry.expandedTerms.join('、'))}</span>` : ''}
-                  ${entry.presentNpcs?.length ? `<span>在场：${escapeHtml(entry.presentNpcs.join('、'))}</span>` : ''}
-                </div>` : ''}
-              </details>
-              ${aiEval ? aiBoxHtml : ''}
-              <h4 class="egm-subhead">① 召回明细（${items.length} 条${entry.historicalCount ? `，旧状态 ${entry.historicalCount} 条` : ''}）</h4>
-              <div class="egm-log-facts">${itemsHtml}${historicalHtml}</div>
-              ${renderLogStages(entry)}
-              ${aiEval ? '' : aiBoxHtml}
-            </div>
+            ${defer ? '' : renderLogBody(entry, judgeBusy)}
           </details>
         </article>`;
     }).join('') + pager;
+    showLogList(listNode, chatId, html, deferred, judgeBusy);
 }
 
 export function refreshMemoryPanel() {
     const panel = root();
-    if (!panel || !actions?.getState) return;
-    const state = actions.getState();
+    if (panel && actions?.getState) refreshPanel(panel, actions.getState());
+}
+
+function refreshPanel(panel, state) {
     const inspector = state.inspector || {};
     const factCount = Number(inspector.factCount ?? state.factCount) || 0;
     const npcCount = Array.isArray(inspector.npcs) ? inspector.npcs.length : 0;
@@ -6034,7 +6112,22 @@ export function refreshMemoryPanel() {
             }
         }
     }
-    const logSummarySnap = typeof actions?.getLogs === 'function' ? (actions.getLogs()?.summary || {}) : {};
+    // Drop deferred traces as soon as the host changes conversations,
+    // even with the log page hidden or its search box still focused.
+    const changedLogChat = logsRenderedChatId && logsRenderedChatId !== (inspector.chatId || '');
+    if (changedLogChat) {
+        const list = panel.querySelector('[data-state="logsList"]');
+        if (list) {
+            logMarkup.delete(list);
+            list.innerHTML = '';
+        }
+        logDetailOpenState.clear();
+        logPromptOpenState.clear();
+        logsRenderedChatId = '';
+        logPage = 0;
+    }
+    const logs = activeTab === 'logs' ? actions.getLogs?.() : null;
+    const logSummarySnap = logs?.summary || actions.getLogSummary?.() || actions.getLogs?.()?.summary || {};
     const ovDot = panel.querySelector('[data-tab-dot="overview"]');
     if (ovDot) ovDot.hidden = !(ta?.pendingSync || (ta?.detected && !ta?.patched && ta?.blockingHiddenFloors?.length) || (ta?.report?.stale > 0) || (ta?.report?.pending > 0) || (ta?.report?.partial > 0) || ta?.report?.gapFloors?.length || (ta?.report?.graphAudit?.totals?.issues > 0));
     const logsDot = panel.querySelector('[data-tab-dot="logs"]');
@@ -6285,12 +6378,11 @@ export function refreshMemoryPanel() {
     if (activeTab === 'logs') {
         const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
         const editingLogInput = Boolean(activeEl && typeof activeEl.matches === 'function' && activeEl.matches('[data-logs-note], [data-logs="search"]'));
-        if (!editingLogInput) {
+        if (!editingLogInput || changedLogChat) {
             syncExpandedLogDetailsFromDom();
-            renderLogsTab();
+            renderLogsTab(state, logs);
         }
     }
-    switchTab(activeTab, { skipRender: true });
     choices?.refresh();
     scrollUI?.refresh();
 }
@@ -6311,7 +6403,7 @@ export function openMemoryCenter(initialTab = 'memories') {
     if (!actions?.getState) return false;
     activeTab = VALID_TABS.has(initialTab) ? initialTab : 'memories';
     if (popup && root()) {
-        switchTab(activeTab);
+        switchTab(activeTab, {skipRender:true});
         refreshMemoryPanel();
         actions?.onPanelStateChange?.(true);
         return true;
@@ -6319,7 +6411,6 @@ export function openMemoryCenter(initialTab = 'memories') {
     apiDirty = { summary: false, vector: false };
     pendingMetaSave = null;
     selectedNpcId = '';
-    resetMatrixSession('');
     matrixViewMode = 'cards';
     matrixDetailChatId = '';
     auditReportChatId = '';
@@ -6333,7 +6424,9 @@ export function openMemoryCenter(initialTab = 'memories') {
     apiExpandedState.vector = false;
     logDetailOpenState.clear();
     logPromptOpenState.clear();
-    popup = new Popup(panelHtml(actions.getState()), POPUP_TYPE.DISPLAY, '', {
+    const snapshot = actions.getState();
+    resetMatrixSession(snapshot.inspector?.chatId || '');
+    popup = new Popup(panelHtml(snapshot), POPUP_TYPE.DISPLAY, '', {
         large: true,
         allowVerticalScrolling: false,
         onOpen: () => {
@@ -6357,7 +6450,7 @@ export function openMemoryCenter(initialTab = 'memories') {
     // SillyTavern mounts synchronously but defers onOpen until its animation
     // finishes. Enhance the controls before the first frame in either host.
     bindPanel();
-    refreshMemoryPanel();
+    if (root()) refreshPanel(root(), snapshot);
     return true;
 }
 

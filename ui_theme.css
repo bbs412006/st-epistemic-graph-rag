@@ -457,7 +457,11 @@
     @keyframes egm-rise-sheet {from {transform:translateY(25px);opacity:0}}
 }
 @media(prefers-reduced-motion:reduce) {
-    #eg-memory-panel *,#eg-memory-panel *::after,#eg-memory-panel *::before {animation:none !important;transition:none !important;scroll-behavior:auto !important}
+    #eg-memory-panel *,#eg-memory-panel *::after,#eg-memory-panel *::before {transition:none !important;scroll-behavior:auto !important}
+    /* Chart starts paused with reduced motion. Only an explicit press of
+       Play may enable its sky, never the rest of the panel. */
+    #eg-memory-panel *:not(.egm-rc:not(.egm-rc-still) .egm-rc-plot *),
+    #eg-memory-panel *::after,#eg-memory-panel *::before {animation:none !important}
 }
 @media(max-width:360px) {
     #eg-memory-panel .egm-theme-chip {padding:7px;gap:5px;font-size:12px}
@@ -471,3 +475,13 @@
     background:var(--egm-field);color:var(--egm-ink);border:1px solid var(--egm-outline);border-radius:8px;
 }
 #eg_panel_root .egm-confirm .egm-btn-danger {color:var(--egm-danger)}
+
+/* Let the browser defer the rest of a long page. Keep open editors in
+   normal layout, and remember measured sizes when scrolling back up. */
+@supports (content-visibility:auto) {
+    #eg-memory-panel .egm-memory-card:nth-child(n+5):not(.is-editing),
+    #eg-memory-panel .egm-mx-card:nth-child(n+5) {
+        content-visibility:auto;
+        contain-intrinsic-block-size:auto 130px;
+    }
+}

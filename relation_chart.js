@@ -4,9 +4,11 @@
  * layout and filter state for the lifetime of the chart's container.
  */
 import { icon } from './ui_art.js';
-import { layout, pageSize, route } from './relation_geometry.js';
+import { marks, glyph, medal, backdrop } from './relation_art.js';
+import { captionY, layout, pageSize, route } from './relation_geometry.js';
 
 const charts = new WeakMap();
+let chartId = 0;
 const SVG = 'http://www.w3.org/2000/svg';
 const esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
@@ -79,79 +81,84 @@ function model(data) {
     return { center, people, adjacent, parent, edge, name, group, linked, islands, pending, links };
 }
 
-// Keep each glyph cluster together in two short lines. Full names are always
-// available in the title, accessibility tree, selected heading and lookup.
+// Keep the full spelling in the accessible title, lookup and inspector.
+// Only the short caption below a medallion has a fixed width.
 const segments = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
-function nodeLabel(name) {
-    const chars = segments ? Array.from(segments.segment(name), part => part.segment) : Array.from(name);
-    const width = ch => /^[a-z0-9 .'-]$/i.test(ch) ? .62 : 1;
-    const units = list => list.reduce((sum,ch) => sum + width(ch), 0);
-    const lines = [[]];
-    for (const ch of chars) {
-        if (units(lines.at(-1)) + width(ch) > 3.1) {
-            if (lines.length === 2) {
-                while (units(lines[1]) > 2.05) lines[1].pop();
-                lines[1].push('…');
-                break;
-            }
-            lines.push([]);
-        }
-        lines.at(-1).push(ch);
+function shortName(name, max=4) {
+    let value='', previous='', width=0;
+    for (const part of segments ? segments.segment(name) : name) {
+        const ch=part.segment ?? part;
+        width += /^[a-z0-9 .'-]$/i.test(ch) ? .62 : 1;
+        if (width>max) return previous+'…';
+        previous=value;
+        value+=ch;
     }
-    if (lines.length === 2 && chars.length === 4) lines[1].unshift(lines[0].pop());
-    return lines.map((line,i) => {
-        const y = lines.length === 1 ? 0 : i ? 6.8 : -6.8;
-        return `<tspan x="0" y="${y}">${esc(line.join(''))}</tspan>`;
-    }).join('');
+    return value;
 }
 
-function node(m, id, selected, indirect) {
-    const name = m.name(id);
-    const label = esc(name + (indirect ? '，间接关系' : ''));
-    return `<g class="egm-rc-node${id===m.center?' is-center':''}${selected?' is-lit':''}${indirect?' is-indirect':''}"
-            data-rc="person" ${personAttrs(id)} role="button" aria-pressed="${selected}" aria-label="${label}" tabindex="0">
+function node(uid, m, id, point, mark, selected, indirect) {
+    const center = id===m.center, r=center?23:16.5, y=captionY(point,center);
+    const name=m.name(id), label=esc(name+(indirect?'，间接关系':''));
+    const caption=shortName(name);
+    return `<g class="egm-rc-node${center?' is-center':''}${selected?' is-lit':''}${indirect?' is-indirect':''}"
+            data-star="${mark}" data-rc="person" ${personAttrs(id)} role="button" aria-pressed="${selected}" aria-label="${label}" tabindex="0">
         <title>${label}</title>
-        <g class="egm-rc-plate">
-            <circle r="27" fill="transparent"/>
-            <circle r="25.5" class="egm-rc-halo"/>
-            <circle r="23.5" class="egm-rc-rim"/>
-            <text class="egm-rc-name">${nodeLabel(name)}</text>
+        <circle r="${r+7}" fill="transparent"/><rect x="-25" y="${y-15}" width="50" height="20" fill="transparent"/>
+        <g class="egm-rc-plate" pointer-events="none">
+            <circle class="egm-rc-aura" r="${r*2.45}" fill="url(#${uid}-wash${mark})"/>
+            <circle r="${r}" class="egm-rc-disc"/>
+            <circle r="${r}" class="egm-rc-rim" fill="currentColor" stroke="currentColor"/>
+            <g class="egm-rc-rotor">
+                <circle r="${r+4}" fill="none" stroke="currentColor" stroke-width=".8" stroke-dasharray="17 7 4 9 30 15 3 8 1 6" opacity=".72"/>
+                <circle cx="${r+4}" r="1.6" fill="currentColor"/><circle cx="-${r+4}" r="1.25" fill="currentColor"/>
+            </g>
+            <g transform="scale(${center?1.29:.94}) translate(-12 -12)">${glyph(mark)}</g>
         </g>
+        <text class="egm-rc-name${caption.length>3?' is-long':''}" y="${y}">${esc(caption)}</text>
     </g>`;
 }
 
-function arc(m, a, b, lit, coords) {
+function arc(a, b, coords, mark, label) {
     const { d, end, angle } = coords;
-    const stance = m.edge(a,b).stance;
-    const label = esc(m.name(a)+' 对 '+m.name(b)+(stance ? ' · '+stance : ''));
-    return `<g class="egm-rc-arc${lit?' is-lit':''}" data-rc="edge" ${pairAttrs(a,b)} role="button" tabindex="0" aria-label="${label}">
-        <title>${label}</title>
-        <path class="egm-rc-hit" d="${d}" stroke="transparent" stroke-width="16" fill="none"/>
+    return `<g class="egm-rc-arc" data-star="${mark}" data-rc="edge" ${pairAttrs(a,b)} role="button" tabindex="0" aria-label="${esc(label)}">
+        <title>${esc(label)}</title>
+        <path class="egm-rc-hit" d="${d}" stroke="transparent" stroke-width="14" fill="none"/>
         <path class="egm-rc-wire" d="${d}" pathLength="1"/>
-        <path class="egm-rc-tip" transform="translate(${end}) rotate(${angle})" d="M-8 -4 0 0 -8 4Z"/>
+        <path class="egm-rc-tip" transform="translate(${end}) rotate(${angle})" d="M-6.3 -3.3 0 0 -6.3 3.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
     </g>`;
 }
 
-// Never infer trust or a reciprocal stance. Blank directions are only
-// suggestions for a new entry and never become edges in the graph.
-function record(m, a, b, editable) {
-    const r = m.edge(a,b), pair = `${m.name(a)} → ${m.name(b)}`;
-    const canEdit = editable && !(a===m.center && a==='玩家') && !m.people.get(a).pending && (r || !m.people.get(b).pending);
-    const edit = canEdit ? button('edit',icon(r?'edit':'plus'),(r?'编辑':'添加')+pair,pairAttrs(a,b)) : '';
-    const direction = `<span class="egm-rc-direction">${esc(pair)}</span>`;
-    const row = r ? `<details>
-        <summary>${direction}<span class="egm-rc-stance">${esc(r.stance || '未填态度')}</span>${icon('down')}</summary>
-        <div class="egm-rc-info">
-          <div class="egm-rc-fields"><span>信任 · ${esc(r.trust || '未填')}</span>${Number.isInteger(r.updatedAtMsg)?`<span>第 ${r.updatedAtMsg} 楼</span>`:''}</div>
-          ${r.note?`<p>${esc(r.note)}</p>`:''}
-        </div>
-      </details>` : `<div class="egm-rc-blank">${direction}<small>暂无记录</small></div>`;
-    return `<div class="egm-rc-record" ${pairAttrs(a,b)}>${row}${edit}</div>`;
+// The arrow is always visible. Animate a separate, short glint only on
+// selected directions and leave the original hit path and focus intact.
+function highlight(el, coords, stance, outgoing) {
+    const { d, title }=coords;
+    const layers=[[5,.105,.14],[2.4,.072,.5],[1.6,.028,1]];
+    const text=stance && title && Array.from(stance).length<=2 ? `<g transform="translate(${title})">
+        <rect x="-18" y="-9" width="36" height="18" rx="5.5"/>
+        <text class="egm-rc-callout" y="4.15">${esc(stance)}</text></g>`:'';
+    const light=el.ownerDocument.createElementNS(SVG,'g');
+    light.setAttribute('class','egm-rc-highlight');
+    light.style.setProperty('--egm-start-time',outgoing?'-.58s':'-1.9s');
+    light.innerHTML=layers.map(([w,l,o],i)=>`<path class="egm-rc-glide" d="${d}" pathLength="1" stroke-width="${w}" stroke="${i===2?'var(--rc-gleam)':'currentColor'}" opacity="${o}" stroke-dasharray="${l} 1.2"/>`).join('')+text;
+    el.append(light);
 }
 
-function islandList(m, selected) {
-    const one = id => button('person', esc(m.name(id)),m.name(id),
-        `${personAttrs(id)} aria-pressed="${id===selected}"`);
+function record(m, a, b, editable, mark) {
+    const r=m.edge(a,b), pair=`${m.name(a)} → ${m.name(b)}`;
+    const canEdit=editable && !(a===m.center && a==='玩家') && !m.people.get(a).pending && (r || !m.people.get(b).pending);
+    const edit=canEdit ? button('edit',icon(r?'edit':'plus'),(r?'编辑':'添加')+pair,pairAttrs(a,b)):'';
+    const floor=Number.isInteger(r?.updatedAtMsg) ? `第 ${r.updatedAtMsg} 楼` : '';
+    const caption=`<span class="egm-rc-direction"><b>${esc(m.name(a))}</b> ${icon('forward')} <b>${esc(m.name(b))}</b></span>`;
+    const state=r?`<span class="egm-rc-stance">${esc(r.stance||'未填态度')}</span>`:'<small>暂无记录</small>';
+    return `<div class="egm-rc-record" data-star="${mark}" ${pairAttrs(a,b)}>
+      <div class="egm-rc-row">${medal(mark)}${caption}${state}<small class="egm-rc-floor">${floor}</small>${edit}</div>
+      ${r?`<p>${r.trust?`<span>信任${esc(r.trust)}</span>`:''}${esc(r.note || '')}</p>`:''}
+    </div>`;
+}
+
+function islandList(m, selected, symbols) {
+    const one = id => button('person', medal(symbols.get(id))+esc(m.name(id)),m.name(id),
+        `${personAttrs(id)} aria-pressed="${selected.includes(id)}"`);
     const items=[];
     for (const ids of m.islands) {
         if (ids.length===1) {
@@ -167,7 +174,7 @@ function islandList(m, selected) {
                 const [from,to] = m.edge(a,b) ? [a,b] : [b,a];
                 const arrow = m.edge(to,from) ? '⇄' : '→';
                 const pair = `${m.name(from)} ${arrow} ${m.name(to)}`;
-                rows.push(`<div class="egm-rc-pair">${one(from)}${button('edge',arrow,pair,pairAttrs(from,to))}${one(to)}</div>`);
+                rows.push(`<div class="egm-rc-pair">${one(from)}${button('edge',arrow==='→'?icon('forward'):arrow,pair,pairAttrs(from,to))}${one(to)}</div>`);
             }
         }
         items.push(`<div class="egm-rc-group">${rows.join('')}</div>`);
@@ -176,7 +183,7 @@ function islandList(m, selected) {
         const label=`${m.name(a)} → ${m.name(b)}`;
         return button('edge',esc(label),label,pairAttrs(a,b));
     });
-    return `${items.length ? '<div class="egm-subhead">游离人物</div>':''}
+    return `${items.length ? '<span class="egm-rc-free-title">游离人物</span>':''}
         <div class="egm-rc-people">${items.join('')}</div>
         ${pending.length ? `<div class="egm-subhead">待核对</div><div class="egm-rc-pending">${pending.join('')}</div>`:''}`;
 }
@@ -203,10 +210,9 @@ function findResults(m, query, offset) {
         ${offset+20<total ? button('next-results','下一页','下一页'):''}`;
 }
 
-const shell = `
+const shell = uid => `
     <div class="egm-rc-bar">
-        <div class="egm-subhead">${icon('chain')}单向关系</div>
-        <small class="egm-rc-count"></small>
+        <div class="egm-rc-summary">${icon('constellation')}<span class="egm-rc-count"></span></div>
         ${button('search',icon('search'),'查找人物或关系')}
         ${button('motion','','切换动效')}
         ${button('history','','按楼层回看')}
@@ -223,15 +229,15 @@ const shell = `
     <div class="egm-rc-grid">
         <div class="egm-rc-network">
             <div class="egm-rc-plot">
-                <svg viewBox="0 0 326 284" role="group" aria-label="单向关系图。箭头从持有看法的人指向对方。">
-                    <ellipse class="egm-rc-orbit" fill="none" stroke-dasharray="2 5" aria-hidden="true"/>
+                <svg viewBox="0 0 360 300" role="group" aria-label="单向关系图。箭头从持有看法的人指向对方。">
+                    ${backdrop(uid)}
                     <g class="egm-rc-wires"></g><g class="egm-rc-nodes"></g>
                 </svg>
             </div>
             <div class="egm-rc-pager"></div>
+            <div class="egm-rc-islands"></div>
         </div>
         <div class="egm-rc-side" aria-live="polite"></div>
-        <div class="egm-rc-islands"></div>
     </div>`;
 
 class Chart {
@@ -240,8 +246,23 @@ class Chart {
         this.doc=root.ownerDocument;
         this.el=this.doc.createElement('div');
         this.el.className='egm-rc';
-        this.el.innerHTML=shell;
+        this.uid='egm-sky-'+(++chartId);
+        this.marks=new Map();
+        this.nodes=new Map();
+        this.edges=new Map();
+        this.moreOpen=false;
+        this.el.innerHTML=shell(this.uid);
         root.replaceChildren(this.el);
+        // Suspend the sky when the tab is hidden or the plot has scrolled
+        // out of the popup. No per-frame JS loop and no offscreen glow work.
+        const Observer=this.doc.defaultView?.IntersectionObserver;
+        if (Observer) {
+            this.observer=new Observer(([entry])=>this.el.classList.toggle('is-away',!entry.isIntersecting));
+            this.observer.observe(this.q('plot'));
+        }
+        this.visibility=()=>this.el.classList.toggle('is-background',this.doc.hidden);
+        this.doc.addEventListener('visibilitychange',this.visibility);
+        this.visibility();
         this.motion=this.doc.defaultView?.matchMedia?.('(prefers-reduced-motion: reduce)');
         this.onMotion = e => this.setMotion(!e.matches);
         this.motion?.addEventListener?.('change',this.onMotion);
@@ -275,6 +296,8 @@ class Chart {
     q(cls) {return this.el.querySelector('.egm-rc-'+cls)}
     control(action) {return this.el.querySelector(`[data-rc="${action}"]`)}
     destroy() {
+        this.observer?.disconnect();
+        this.doc.removeEventListener('visibilitychange',this.visibility);
         this.motion?.removeEventListener?.('change',this.onMotion);
         this.el.remove();
     }
@@ -293,14 +316,24 @@ class Chart {
         }
     }
     update(data, actions) {
+        // Always use the latest host callbacks, even when nothing visual
+        // changed. The callback closures own the current revision stamp.
+        this.actions=actions;
+        const viewKey=JSON.stringify([data.maxFloor,data.asOf,data.people,data.relations]);
+        if (!data.focusId && this.viewKey===viewKey) return;
+        this.viewKey=viewKey;
         this.m=model(data);
         this.chatId=data.chatId;
-        this.actions=actions;
         this.max=Math.max(0,Math.trunc(Number(data.maxFloor)||0));
         this.asOf=data.asOf==null ? null : Math.min(this.max,Math.max(0,Math.trunc(data.asOf)||0));
         const m=this.m;
         this.el.hidden=!m.people.has(m.center);
         if (this.el.hidden) return;
+        this.marks.set(m.center,marks[0]);
+        // Keep recurring identities stable as the history slider moves.
+        for (const id of [...m.group,...m.people.keys()]) if (!this.marks.has(id)) {
+            this.marks.set(id,marks[1+(this.marks.size-1)%(marks.length-1)]);
+        }
         const focus=data.focusId!=null ? String(data.focusId) : null;
         if (focus && m.people.has(focus) && !m.people.get(focus).pending) this.pick(focus);
         else if (this.selection.length!==2 || this.selection.some(id=>!m.people.has(id)) ||
@@ -323,6 +356,7 @@ class Chart {
             const adjacent=m.adjacent.get(id);
             other=adjacent.has(m.center) ? m.center : m.parent.get(id) || adjacent.values().next().value || m.center;
         }
+        this.moreOpen=false;
         this.selection=other ? [id,other] : [];
         if (m.linked.has(id) && id!==m.center) this.page=Math.floor((m.group.indexOf(id)-1)/pageSize(m));
     }
@@ -356,6 +390,11 @@ class Chart {
                 if (first) this.pick(first);
                 break;
             }
+            case 'more':
+                this.moreOpen=!this.moreOpen;
+                this.showDetails();
+                this.control('more')?.focus({preventScroll:true});
+                return;
             case 'add':
                 if (this.asOf===null && m.people.has(id) && !m.people.get(id).pending) this.actions.onEdit?.(id,'');
                 return;
@@ -372,6 +411,7 @@ class Chart {
                     box.hidden=true;
                     this.pick(from===m.center ? to : from);
                 }
+                this.moreOpen=false;
                 this.selection=[from,to];
                 break;
             case 'locate':
@@ -382,12 +422,6 @@ class Chart {
             default: return;
         }
         this.paint();
-        if (rc==='edge' || rc==='choose') {
-            // The chosen direction comes first, even if the other person
-            // holds an independent opinion in the opposite direction.
-            const detail=this.q('record')?.querySelector('details');
-            if (detail) detail.open=true;
-        }
         if (rc==='locate' || rc==='choose') {
             const match = [...this.el.querySelectorAll('[data-rc="person"]')].find(n => n.dataset.id===(id || from));
             (match || this.control('search')).focus?.({preventScroll:true});
@@ -396,9 +430,14 @@ class Chart {
     updateBar() {
         const m=this.m;
         const direct=m.adjacent.get(m.center).size;
-        this.q('count').textContent=`直接 ${direct} · 间接 ${m.group.length-direct-1}`;
+        const count=`直接 ${direct}  ·  间接 ${m.group.length-direct-1}`;
+        if (this.q('count').textContent!==count) this.q('count').textContent=count;
         const history=this.control('history');
-        history.innerHTML=icon('history')+(this.asOf===null?'当前':`第 ${this.asOf} 楼`);
+        const value=String(this.asOf);
+        if (history.dataset.floor!==value) {
+            history.dataset.floor=value;
+            history.innerHTML=icon('history')+(this.asOf===null?'当前':`第 ${this.asOf} 楼`)+icon('down');
+        }
         history.setAttribute('aria-expanded',String(!this.q('history').hidden));
         this.control('search').setAttribute('aria-expanded',String(!this.q('filter').hidden));
         for (const rc of ['floor','slider']) {
@@ -410,37 +449,47 @@ class Chart {
     detail() {
         const m=this.m;
         const [a=m.center,b]=this.selection;
-        const name=esc(m.name(a));
-        const unlocked=this.asOf===null;
+        const name=esc(m.name(a)), unlocked=this.asOf===null;
         const known=!m.people.get(a).pending && !(a===m.center && a==='玩家');
         const profile=unlocked && known && this.actions.onProfile
-            ? button('profile','档案'+icon('right'),m.name(a)+'的档案',personAttrs(a)):'';
+            ? button('profile',name+'的档案'+icon('right'),m.name(a)+'的档案',personAttrs(a)):'';
         const editable=unlocked && typeof this.actions.onEdit==='function';
         const allowNew=editable && known && [...m.people.keys()].some(id=>id!==a && !m.people.get(id).pending && !m.edge(a,id));
         const add=allowNew ? button('add',icon('plus')+'新增','新增'+m.name(a)+'的单向关系',personAttrs(a)) : '';
-        const status=unlocked ? '' : '<small>回看 · 只读</small>';
-        const heading = `<div class="egm-rc-heading"><div class="egm-subhead"><strong>${name}的看法</strong></div>${status}${profile}${add}</div>`;
+        const heading = `<div class="egm-rc-heading"><div class="egm-subhead">${icon('chain')}单向关系</div>${unlocked?profile:'<small>回看 · 只读</small>'}</div>`;
         if (!b) {
             const hint = allowNew ? '还没有相连的关系。点「新增」记录第一条看法。' : '暂时没有关系记录。';
-            return heading+'<div class="egm-rc-empty">'+hint+'</div>';
+            return heading+`<div class="egm-rc-empty">${hint}</div>${add}`;
         }
-        const others=[...m.adjacent.get(a)].filter(id=>id!==b);
-        // Pin the selected pair above the other links. Other relationships
-        // remain reachable even when the main graph is split over pages.
-        const rows = outgoing => {
-            const ids = [b,...others].filter(id => outgoing ? m.edge(a,id) : m.edge(id,a));
-            if (editable && known && !m.people.get(b).pending && !ids.includes(b)) ids.push(b);
-            if (!ids.length) return '';
-            const row = id => outgoing ? record(m,a,id,editable) : record(m,id,a,editable);
-            const extra = ids.length>5 ? `<details class="egm-rc-rest"><summary>还有 ${ids.length-5} 条${icon('down')}</summary>${ids.slice(5).map(row).join('')}</details>` : '';
-            return `<div class="egm-rc-list">${ids.slice(0,5).map(row).join('')}${extra}</div>`;
-        };
-        const outgoing = rows(true);
-        const incoming = rows(false);
+        const other = [...m.adjacent.get(a)].filter(id=>id!==b);
+        const row=(from,to)=>record(m,from,to,editable,this.marks.get(from));
+        const pair = [row(a,b)];
+        if (!m.people.get(a).pending && !m.people.get(b).pending && (m.edge(b,a) || editable)) pair.push(row(b,a));
         const compare = !this.selection.includes(m.center) && !m.people.get(a).pending && !m.adjacent.get(a).has(m.center)
             ? button('compare','与'+esc(m.name(m.center))+'的关系'+icon('right'),'查看与'+m.name(m.center)+'的关系',pairAttrs(a,m.center)):'';
-        return heading + (outgoing || '<div class="egm-rc-empty">暂无这一方向的记录</div>') +
-            (incoming ? `<div class="egm-subhead"><strong>他人对${name}的看法</strong></div>${incoming}` : '') + compare;
+        const more = other.length ? button('more','其他关系 · '+other.length+icon('down'),'查看'+m.name(a)+'的其他关系',
+            `class="egm-rc-more" aria-expanded="${this.moreOpen}"`) : '';
+        const actions = more || add || compare ? `<div class="egm-rc-actions">${more}${compare}${add}</div>` : '';
+        // Defer building the rest of the roster until explicitly expanded.
+        let extra='';
+        if (this.moreOpen && other.length) {
+            const rows=[];
+            for (const id of other) {
+                if (m.edge(a,id)) rows.push(row(a,id));
+                if (m.edge(id,a)) rows.push(row(id,a));
+            }
+            extra=`<div class="egm-rc-list">${rows.join('')}</div>`;
+        }
+        return heading+`<div class="egm-rc-list">${pair.join('')}</div>`+actions+extra;
+    }
+
+    showDetails() {
+        const detail=this.detail();
+        if (detail===this.lastDetail) return;
+        this.lastDetail=detail;
+        const side=this.q('side');
+        side.innerHTML=detail;
+        this.animate(side,[{opacity:.5,transform:'translateY(4px)'},{opacity:1,transform:'translateY(0)'}],190);
     }
 
     animate(el, keyframes, duration, delay=0) {
@@ -454,7 +503,7 @@ class Chart {
         for (const person of this.el.querySelectorAll('[data-rc=person]')) {
             const id=person.dataset.id;
             if (!changed.has(id) || result.has(id)) continue;
-            const el=person.querySelector('.egm-rc-rim') || person;
+            const el=person.querySelector('.egm-rc-rim,.egm-rc-medal') || person;
             if (!el) continue;
             const {x,y,width,height}=el.getBoundingClientRect();
             if (width) result.set(id,{x:x+width/2,y:y+height/2,width,chart:person.matches('g')});
@@ -468,7 +517,7 @@ class Chart {
             const from=before.get(id);
             if (!from || from.chart===to.chart) continue;
             const tile=this.doc.createElement('div');
-            tile.textContent=this.m.name(id);
+            tile.innerHTML=medal(this.marks.get(id));
             tile.className='egm-rc-flight';
             tile.style.left=to.x-box.left-22+'px';
             tile.style.top=to.y-box.top-22+'px';
@@ -488,104 +537,123 @@ class Chart {
         if (!this.q('filter').hidden) this.search(0);
         const pages=Math.ceil((m.group.length-1)/pageSize(m));
         this.page=Math.min(this.page, Math.max(0,pages-1));
-        const {positions, visible, sparse, orbit}=layout(m,this.selection,this.page,this.positions);
+        const {positions, visible, sparse}=layout(m,this.selection,this.page,this.positions);
+        // The palette is finite, but each visible slot has a distinct
+        // emblem. Reserve existing slots before assigning newcomers.
+        if (positions!==this.positions) {
+            const available=new Set(marks);
+            for (const id of positions.keys()) if (this.positions.has(id)) available.delete(this.marks.get(id));
+            for (const id of positions.keys()) {
+                if (this.positions.has(id)) continue;
+                if (!available.has(this.marks.get(id))) this.marks.set(id,available.values().next().value);
+                available.delete(this.marks.get(id));
+            }
+        }
         const changed=new Set();
         for (const id of this.positions.keys()) if (!positions.has(id)) changed.add(id);
         if (this.positions.size) for (const id of positions.keys()) if (!this.positions.has(id)) changed.add(id);
         const before=this.sample(changed);
         const pager=this.q('pager');
-        pager.innerHTML=pages>1
+        const pagerHtml=pages>1
             ? button('prev','‹','上一组',this.page?'':'disabled') + `<small>主图 ${this.page+1} / ${pages} · 搜索可查全部关系</small>` + button('next','›','下一组',this.page+1<pages?'':'disabled')
             : sparse?'<small>已聚焦相关连线 · 搜索可查全部关系</small>':'';
-        const ellipse=this.q('orbit');
-        // Leave space for the roster and Add action before the first link.
-        const solo=positions.size===1;
-        ellipse.ownerSVGElement.setAttribute('viewBox',solo?'0 94 326 96':'0 0 326 284');
-        for (const [key,value] of Object.entries(orbit)) ellipse.setAttribute(key,String(value));
-        ellipse.toggleAttribute('hidden',solo);
+        if (this.lastPager!==pagerHtml) {
+            this.lastPager=pagerHtml;
+            pager.innerHTML=pagerHtml;
+        }
+        const plot=this.q('plot'), solo=positions.size===1;
+        if (solo!==this.solo) {
+            plot.firstElementChild.setAttribute('viewBox',solo?'0 87 360 130':'0 0 360 300');
+            this.solo=solo;
+        }
         this.q('plot').classList.toggle('is-muted',!this.selection.every(id=>m.linked.has(id)));
         this.renderMap(positions,visible);
         this.positions=positions;
         if (this.islandModel!==m) {
             const offset=this.q('people')?.scrollTop || 0;
-            this.q('islands').innerHTML=islandList(m,this.selection[0]);
+            this.q('islands').innerHTML=islandList(m,this.selection,this.marks);
             this.q('islands').hidden=!m.islands.length && !m.pending.length;
-            this.q('people').scrollTop=offset;
+            if (offset) this.q('people').scrollTop=offset;
             this.islandModel=m;
         } else {
             for (const person of this.q('people').querySelectorAll('[data-rc=person]')) {
-                const active=String(this.selection[0]===person.dataset.id);
+                const active=String(this.selection.includes(person.dataset.id));
                 if (person.getAttribute('aria-pressed')!==active) person.setAttribute('aria-pressed',active);
             }
         }
-        const detail=this.detail();
-        if (detail!==this.lastDetail) {
-            this.lastDetail=detail;
-            this.q('side').innerHTML=detail;
-            this.animate(this.q('side'),[{opacity:.4,transform:'translateY(4px)'},{opacity:1,transform:'translateY(0)'}],180);
-        }
+        this.showDetails();
         this.migrate(before);
     }
     renderMap(positions, visible) {
-        const m=this.m;
-        const focus=this.selection[0] || m.center;
+        const m=this.m, selected=this.selection;
         const nodes=this.q('nodes'), wires=this.q('wires');
-        const existingNodes=new Map([...nodes.children].map(el=>[el.dataset.id,el]));
-        const existingEdges=new Map([...wires.children].map(el=>[JSON.stringify([el.dataset.from,el.dataset.to]),el]));
+        const newNodes=new Map(), newEdges=new Map(), foreground=[];
         const fragment=this.doc.createElementNS(SVG,'g');
-        let i=0;
         for (const [id,point] of positions) {
-            const active=focus===id, indirect=id!==m.center&&!m.adjacent.get(m.center).has(id);
-            let el=existingNodes.get(id);
-            existingNodes.delete(id);
+            const active=selected.includes(id) || (!selected.length && id===m.center);
+            const indirect=id!==m.center && !m.adjacent.get(m.center).has(id);
             const previous=this.positions.get(id);
-            if (!el || el.querySelector('title').textContent!==m.name(id)+(indirect?'，间接关系':'')) {
+            let el=this.nodes.get(id);
+            if (!el || el.dataset.label!==m.name(id) || el.classList.contains('is-indirect')!==indirect) {
                 el?.remove();
-                fragment.innerHTML=node(m,id,active,indirect);
+                fragment.innerHTML=node(this.uid,m,id,point,this.marks.get(id),active,indirect);
                 el=fragment.firstElementChild;
+                el.dataset.label=m.name(id);
                 nodes.append(el);
                 this.animate(el.querySelector('.egm-rc-plate'),[
-                    {opacity:0,transform:'scale(.86)'},{opacity:1,transform:'scale(1)'}
-                ],220,i*24);
-            } else {
-                if (previous && (point[0]!==previous[0] || point[1]!==previous[1])) {
-                    this.animate(el.querySelector('.egm-rc-plate'),[
-                        {transform:`translate(${previous[0]-point[0]}px,${previous[1]-point[1]}px)`},
-                        {transform:'translate(0,0)'}
-                    ],260);
-                } else if (active && !el.classList.contains('is-lit')) {
-                    this.animate(el.querySelector('.egm-rc-plate'),[{transform:'scale(.96)'},{transform:'scale(1.045)',offset:.55},{transform:'scale(1)'}],260);
-                }
+                    {opacity:.45,transform:'scale(.88)'},{opacity:1,transform:'scale(1)'}
+                ],220,newNodes.size*16);
+            } else if (active!==el.classList.contains('is-lit')) {
+                if (active) this.animate(el.querySelector('.egm-rc-plate'),[
+                    {transform:'scale(.94)'},{transform:'scale(1.07)',offset:.56},{transform:'scale(1)'}
+                ],320);
                 el.classList.toggle('is-lit',active);
                 el.setAttribute('aria-pressed',String(active));
             }
-            el.setAttribute('transform',`translate(${point.join(' ')})`);
-            i++;
+            if (point!==previous || !el.hasAttribute('transform')) {
+                el.setAttribute('transform',`translate(${point.join(' ')})`);
+                el.querySelector('.egm-rc-name').setAttribute('y',captionY(point,id===m.center));
+                el.querySelector('rect').setAttribute('y',captionY(point,id===m.center)-15);
+            }
+            newNodes.set(id,el);
         }
-        for (const el of existingNodes.values()) el.remove();
+        for(const [id,el] of this.nodes) if (!newNodes.has(id)) el.remove();
+        this.nodes=newNodes;
 
         for (const [a,b] of visible) {
             const key=JSON.stringify([a,b]);
-            let el=existingEdges.get(key);
-            existingEdges.delete(key);
-            const coords=route(a,b,!!m.edge(b,a),positions);
-            const lit=focus===a || focus===b;
+            const previous=this.edges.get(key);
+            const both=!!m.edge(b,a);
+            const coords=previous && both===previous.both && positions===this.positions
+                ? previous.coords : route(a,b,both,positions);
+            const lit=selected.includes(a) && selected.includes(b);
             const stance=m.edge(a,b).stance;
-            const label=m.name(a)+' 对 '+m.name(b)+(stance ? ' · '+stance : '');
-            if (el && el.querySelector('.egm-rc-wire').getAttribute('d')===coords.d && el.getAttribute('aria-label')===label) {
-                el.classList.toggle('is-lit',lit);
-                continue;
+            const label=m.name(a)+' 对 '+m.name(b)+(stance?' · '+stance:'');
+            let el=previous?.el;
+            if (!previous || previous.coords!==coords || previous.label!==label) {
+                el?.remove();
+                fragment.innerHTML=arc(a,b,coords,this.marks.get(a),label);
+                el=fragment.firstElementChild;
+                wires.append(el);
             }
-            el?.remove();
-            fragment.innerHTML=arc(m,a,b,lit,coords);
-            el=fragment.firstElementChild;
-            wires.append(el);
-            this.animate(el.querySelector('.egm-rc-wire'),[
-                {strokeDasharray:'1 1',strokeDashoffset:'1'},{strokeDasharray:'1 1',strokeDashoffset:'0'}
-            ],290,45);
-            this.animate(el.querySelector('.egm-rc-tip'),[{opacity:0},{opacity:1}],120,210);
+            if (lit!==el.classList.contains('is-lit')) {
+                el.classList.toggle('is-lit',lit);
+                if (lit) highlight(el,coords,stance,selected[0]===a);
+                else el.querySelector('.egm-rc-highlight')?.remove();
+            }
+            if (lit) foreground.push(el);
+            newEdges.set(key,{el,coords,both,label});
         }
-        for (const el of existingEdges.values()) el.remove();
+        for (const [key,edge] of this.edges) if (!newEdges.has(key)) edge.el.remove();
+        // Keep labels above crossing paths without moving an active
+        // keyboard target or restarting its running animation.
+        for (const el of foreground) {
+            const next=el.nextElementSibling;
+            if (!next || (foreground.includes(next) && !next.nextElementSibling)) continue;
+            if (wires.moveBefore) wires.moveBefore(el,null);
+            else if (this.doc.activeElement!==el) wires.append(el);
+        }
+        this.edges=newEdges;
     }
 }
 

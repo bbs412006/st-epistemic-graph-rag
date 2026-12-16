@@ -1,0 +1,87 @@
+/* Only animate the visible UI. Avoid persistent layers, per-card entrances
+   and geometry transitions on the scrolling page or its editor ancestors. */
+@media (prefers-reduced-motion:no-preference) {
+    #eg-memory-panel { --egm-ease-out:cubic-bezier(.2,.75,.24,1) }
+
+    /* Absolute grid children share the first cell's exact dimensions,
+       including the responsive tab insets. One layer follows the selection. */
+    @supports selector(:has(> .is-active)) {
+        #eg-memory-panel :where(.egm-tabs,.egm-mx-sections,.egm-mx-view-switch,.egm-logs-controls .egm-filter-pills) {
+            position:relative;
+            isolation:isolate;
+        }
+        #eg-memory-panel :where(.egm-tabs,.egm-mx-sections,.egm-mx-view-switch,.egm-logs-controls .egm-filter-pills)::before {
+            content:"";
+            position:absolute;
+            grid-area:1 / 1 / 2 / 2;
+            inset:0;
+            z-index:-1;
+            pointer-events:none;
+            transform:translateX(0);
+            transition:transform .21s var(--egm-ease-out);
+        }
+        #eg-memory-panel .egm-tabs::before {
+            bottom:-1px;
+            background:var(--egm-action) center bottom / 60% 2px no-repeat,
+                linear-gradient(to top,color-mix(in srgb,var(--egm-accent) 13%,transparent),transparent 94%);
+        }
+        #eg-memory-panel .egm-tabs:has(> :nth-child(2).is-active)::before { transform:translateX(100%) }
+        #eg-memory-panel .egm-tabs:has(> :nth-child(3).is-active)::before { transform:translateX(200%) }
+        #eg-memory-panel .egm-tabs:has(> :nth-child(4).is-active)::before { transform:translateX(300%) }
+        #eg-memory-panel .egm-tabs:has(> :nth-child(5).is-active)::before { transform:translateX(400%) }
+        #eg-memory-panel .egm-tabs:has(> :nth-child(6).is-active)::before { transform:translateX(500%) }
+        #eg-memory-panel .egm-tabs .egm-tab.is-active { background:none }
+        #eg-memory-panel .egm-tabs .egm-tab.is-active::after { content:none }
+        #eg-memory-panel .egm-tabs .egm-tab { transition:color .14s }
+
+        #eg-memory-panel :is(.egm-mx-sections,.egm-mx-view-switch,.egm-logs-controls .egm-filter-pills)::before {
+            background:var(--egm-selected);
+            border:1px solid color-mix(in srgb,var(--egm-accent) 48%,var(--egm-line));
+            border-radius:6px;
+        }
+        #eg-memory-panel :is(.egm-mx-sections,.egm-mx-view-switch,.egm-logs-controls .egm-filter-pills):has(> :nth-child(2).is-active)::before {
+            transform:translateX(calc(100% + 3px));
+        }
+        #eg-memory-panel .egm-logs-controls .egm-filter-pills:has(> :nth-child(3).is-active)::before {
+            transform:translateX(calc(200% + 6px));
+        }
+        #eg-memory-panel .egm-logs-controls .egm-filter-pills:not(:has(> .is-active))::before { opacity:0 }
+        #eg-memory-panel :is(.egm-mx-sections,.egm-mx-view-switch,.egm-logs-controls .egm-filter-pills) > .egm-pill-btn.is-active {
+            background:transparent !important;
+            border-color:transparent !important;
+        }
+    }
+
+    #eg-memory-panel .egm-tabpanel.is-active:not([hidden]) {
+        animation:egm-page-in .16s var(--egm-ease-out);
+    }
+    #eg-memory-panel :is(.egm-logs-more-menu[data-open=true],.egm-mx-tools:not([hidden]),
+        .egm-status-line,.egm-add-npc-card[data-open=true],.egm-add-fact-drawer:not([hidden]),
+        .egm-api[data-expanded=true] > .egm-api-body, .egm-npc-manage-drawer[data-open=true] > .egm-profile-card,
+        details[open] > .egm-fold-body, [data-followups=true] [data-wb=npcCommitmentsBox] > .egm-profile-head) {
+        animation:egm-unfold .16s var(--egm-ease-out);
+    }
+    :is(#eg-memory-panel,#eg_panel_root) .egm-confirm[open] {
+        animation:egm-confirm-in .16s cubic-bezier(.2,.75,.24,1);
+    }
+    #eg-memory-panel :is(.egm-fold-summary .egm-section-title,.egm-log-prompt-details > summary,
+        [data-tabpanel=settings] summary,[data-state=apiToggleBtn])::after,
+    #eg-memory-panel .egm-persona-floor > summary::before,
+    #eg-memory-panel :is(.egm-follow-closed,.egm-log-details,.egm-log-context,
+        .egm-logs-grading,[data-state=matrixCompare]) > summary > .egm-ico:last-child,
+    #eg-memory-panel .egm-follow-closed > summary > .egm-ico:first-child {
+        transition:transform .16s var(--egm-ease-out);
+    }
+    #eg-memory-panel :is(.egm-quick-tools button,.egm-memory-actions button,
+        .egm-npc-pill,.egm-btn-primary,.egm-stepper button,.egm-theme-chip):enabled {
+        transition:scale .16s var(--egm-ease-out),color .14s,border-color .14s;
+    }
+    #eg-memory-panel :is(.egm-quick-tools button,.egm-memory-actions button,
+        .egm-npc-pill,.egm-btn-primary,.egm-stepper button,.egm-theme-chip):enabled:active {
+        scale:.965;
+        transition-duration:.06s;
+    }
+    @keyframes egm-page-in { from { opacity:.78 } }
+    @keyframes egm-unfold { from { opacity:.65; transform:translateY(-4px) } }
+    @keyframes egm-confirm-in { from { opacity:.7; transform:scale(.972) } }
+}

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { layout, pageSize, route } from '../relation_geometry.js';
+import { captionY, layout, pageSize, route } from '../relation_geometry.js';
 
 function graph(n, dense=false) {
     const group = Array.from({length:n+1}, (_, i) => 'person'+i);
@@ -20,42 +20,71 @@ function graph(n, dense=false) {
     return {group, center, adjacent, linked:new Set(group), parent, links};
 }
 
-test('主角居中，切换焦点时节点稳定，四人构图采用上、左下、右下布局',()=>{
-    const m = graph(3);
-    const {positions,orbit} = layout(m,[],0);
-    const [[x,y],[topX,topY],[leftX,leftY],[rightX,rightY]] = positions.values();
-    assert.deepEqual([x,y],[orbit.cx,orbit.cy]);
-    assert.ok(topX===x && topY<y && leftX<x && leftY>y && rightX>x && rightY>y);
-    assert.deepEqual(layout(m,[m.group[2],m.center],0,positions).positions,positions);
-    assert.equal(layout(graph(0),[],0).positions.size,1);
+test('星图使用预览稿的中心、主星位、双向弧线和态度标签，切换人物不重排',()=>{
+    const m=graph(5);
+    const {positions}=layout(m,[],0);
+    assert.deepEqual([...positions.values()],[[180,148],[48,138],[301,84],[109,242],[145,52],[278,241]]);
+    assert.deepEqual([...positions].map(([id,pt])=>captionY(pt,id===m.center)),[43,36.5,36.5,36.5,-27,36.5]);
+    assert.equal(layout(m,[m.group[3],m.center],0,positions).positions,positions);
+    const forward=route(m.group[1],m.center,true,positions);
+    const reverse=route(m.center,m.group[1],true,positions);
+    assert.match(forward.d,/Q115,178 /);
+    assert.match(reverse.d,/Q114,104 /);
+    assert.deepEqual(forward.title,[112,183]);
+    assert.deepEqual(reverse.title,[113,103]);
+    assert.equal(route(m.group[1],m.center,true,positions),forward);
+    assert.deepEqual([...layout(graph(0),[],0).positions.values()],[[180,148]]);
 });
 
-test('每种人数下的箭头方向正确、双向分离、路径避开旁人',()=>{
+function samples(path) {
+    const [x,y,cx,cy,u,v]=path.d.match(/-?\d+(?:\.\d+)?/g).map(Number);
+    assert.deepEqual([u,v],path.end);
+    return Array.from({length:97},(_,i)=>{
+        const t=i/96, s=1-t;
+        return [s*s*x+2*s*t*cx+t*t*u,s*s*y+2*s*t*cy+t*t*v];
+    });
+}
+
+test('全部星位组合的连线避让图标、姓名及态度标签，双向箭头可区分',()=>{
     let checked=0;
-    for(let n=1;n<=8;n++) {
-        const {positions}=layout(graph(n),[],0);
+    for (let n=1;n<=8;n++) {
+        const m=graph(n), {positions}=layout(m,[],0);
+        const radius=id=>id===m.center?23:16.5;
         for (const [a,start] of positions) for (const [b,end] of positions) {
             if (a===b) continue;
             for (const both of [false,true]) {
                 const path=route(a,b,both,positions);
-                const nums=path.d.match(/-?\d+(?:\.\d+)?/g).map(Number);
-                const [x,y]=nums, [u,v]=path.end;
-                assert.deepEqual(nums.slice(-2),path.end);
-                assert.ok(Math.abs(Math.hypot(x-start[0],y-start[1])-28)<.02);
-                assert.ok(Math.abs(Math.hypot(u-end[0],v-end[1])-28)<.02);
-                assert.ok(Math.cos(path.angle*Math.PI/180)*(end[0]-u)+Math.sin(path.angle*Math.PI/180)*(end[1]-v)>27.9);
-                if (both) {
-                    assert.match(path.d,/Q/);
-                    const opposite=route(b,a,true,positions);
+                const points=samples(path);
+                const [x,y]=points[0], [u,v]=path.end;
+                assert.ok(Math.abs(Math.hypot(x-start[0],y-start[1])-radius(a)-6)<.02);
+                assert.ok(Math.abs(Math.hypot(u-end[0],v-end[1])-radius(b)-6)<.02);
+                const theta=path.angle*Math.PI/180;
+                assert.ok(Math.cos(theta)*(end[0]-u)+Math.sin(theta)*(end[1]-v)>radius(b)+5.9);
+                const opposite=both?route(b,a,true,positions):null;
+                if (opposite) {
                     assert.ok(Math.hypot(opposite.end[0]-x,opposite.end[1]-y)>7);
+                    if(path.title && opposite.title) {
+                        assert.ok(Math.abs(path.title[0]-opposite.title[0])>=36 ||
+                            Math.abs(path.title[1]-opposite.title[1])>=18);
+                    }
                 }
-                const [cx,cy]=nums.length===6?nums.slice(2,4):[(x+u)/2,(y+v)/2];
-                for(let i=0;i<=64;i++){
-                    const t=i/64, s=1-t;
-                    const px=s*s*x+2*s*t*cx+t*t*u, py=s*s*y+2*s*t*cy+t*t*v;
-                    assert.ok(px>=4 && px<=322 && py>=4 && py<=280);
-                    for (const [id,[ox,oy]] of positions) {
-                        if (id!==a && id!==b) assert.ok(Math.hypot(px-ox,py-oy)>30);
+                const titles=[path.title,opposite?.title].filter(Boolean);
+                for(const [px,py] of points) {
+                    assert.ok(px>=3 && px<=357 && py>=3 && py<=297);
+                    for(const [tx,ty] of titles) assert.ok(Math.abs(px-tx)>=18 || Math.abs(py-ty)>=9);
+                    for(const [id,p] of positions) {
+                        const baseline=p[1]+captionY(p,id===m.center);
+                        assert.ok(Math.hypot(px-p[0],py-p[1])>radius(id)+2);
+                        assert.ok(Math.abs(px-p[0])>=28 || Math.abs(py-baseline+5)>=10);
+                    }
+                }
+                if(path.title){
+                    const [tx,ty]=path.title;
+                    assert.ok(tx>=18 && tx<=342 && ty>=9 && ty<=291);
+                    for(const [id,p] of positions){
+                        const dx=Math.abs(tx-p[0]),dy=Math.abs(ty-p[1]);
+                        assert.ok(Math.hypot(Math.max(0,dx-18),Math.max(0,dy-9))>=radius(id)+2);
+                        assert.ok(dx>=46 || Math.abs(ty-p[1]-captionY(p,id===m.center)+5)>=19);
                     }
                 }
                 checked++;

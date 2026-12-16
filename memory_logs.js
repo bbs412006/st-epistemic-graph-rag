@@ -715,39 +715,42 @@ export function createMemoryLogStore({
         return entry;
     }
 
+    // A single-entry lookup (for example, after rating) must use the same
+    // projection as the list without copying all the other traces.
+    function copyEntry(entry) {
+        return {
+            ...entry,
+            // 1.7.0/1.7.1 formatted names into these operation titles. Keep
+            // the stored record, quotations and actual request snapshots intact.
+            ...(entry.kind === 'op' && ['relation','commitment'].includes(entry.opType) &&
+                typeof entry.title === 'string' && {
+                    title: entry.title.replace(/[（(]\s*user\s*[）)](?=\s*(?:→|、|$))/gi, '')
+                }),
+            ...(entry.kind === 'recall'
+                ? {
+                    items: entry.items.map(i => ({ ...i, sharedNpcs: [...i.sharedNpcs] })),
+                    historicalItems: entry.historicalItems.map(i => ({ ...i, sharedNpcs: [...i.sharedNpcs] })),
+                    runnerUpCandidates: Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.map(c => ({ ...c })) : [],
+                    aiEval: entry.aiEval ? {
+                        ...entry.aiEval,
+                        ...(entry.aiEval.dimensions ? { dimensions: { ...entry.aiEval.dimensions } } : {}),
+                        ...(entry.aiEval.itemMarks ? { itemMarks: { ...entry.aiEval.itemMarks } } : {}),
+                        ...(entry.aiEval.itemVerdicts ? { itemVerdicts: { ...entry.aiEval.itemVerdicts } } : {}),
+                        ...(Array.isArray(entry.aiEval.missedCandidates) ? { missedCandidates: entry.aiEval.missedCandidates.map(m => ({ ...m })) } : {})
+                    } : null
+                }
+                : {})
+        };
+    }
+
     return {
         getLogs(chatId) {
-            const list = loadChat(chatId);
-            return list.map(entry => ({
-                ...entry,
-                // 1.7.0/1.7.1 formatted names into these operation titles. Keep
-                // the stored record, quotations and actual request snapshots intact.
-                ...(entry.kind === 'op' && ['relation','commitment'].includes(entry.opType) &&
-                    typeof entry.title === 'string' && {
-                        title: entry.title.replace(/[（(]\s*user\s*[）)](?=\s*(?:→|、|$))/gi, '')
-                    }),
-                ...(entry.kind === 'recall'
-                    ? {
-                        items: entry.items.map(i => ({ ...i, sharedNpcs: [...i.sharedNpcs] })),
-                        historicalItems: entry.historicalItems.map(i => ({ ...i, sharedNpcs: [...i.sharedNpcs] })),
-                        runnerUpCandidates: Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.map(c => ({ ...c })) : [],
-                        aiEval: entry.aiEval ? {
-                            ...entry.aiEval,
-                            ...(entry.aiEval.dimensions ? { dimensions: { ...entry.aiEval.dimensions } } : {}),
-                            ...(entry.aiEval.itemMarks ? { itemMarks: { ...entry.aiEval.itemMarks } } : {}),
-                            ...(entry.aiEval.itemVerdicts ? { itemVerdicts: { ...entry.aiEval.itemVerdicts } } : {}),
-                            ...(Array.isArray(entry.aiEval.missedCandidates) ? { missedCandidates: entry.aiEval.missedCandidates.map(m => ({ ...m })) } : {})
-                        } : null
-                    }
-                    : {})
-            }));
+            return loadChat(chatId).map(copyEntry);
         },
 
         getEntry(chatId, logId) {
-            const list = loadChat(chatId);
-            const found = list.find(e => e.id === logId);
-            if (!found) return null;
-            return this.getLogs(chatId).find(e => e.id === logId) || null;
+            const found = loadChat(chatId).find(e => e.id === logId);
+            return found ? copyEntry(found) : null;
         },
 
         getSummary(chatId) {

@@ -12,7 +12,7 @@ const regions = [
     ['.egm-rc-people', 'islands', '游离角色', 'y'],
     ['.egm-rc-pending', 'pending', '待核对角色', 'y']
 ];
-const selector = regions.map(([query]) => query).join(',');
+const selector = regions.map(([query]) => query).concat('input[type="range"]').join(',');
 const clamp = (value, max) => Math.max(0, Math.min(value, max));
 const mounted = new WeakMap();
 let seq = 0;
@@ -56,47 +56,60 @@ function createRail(view, key, label, axis) {
     rail.append(thumb);
     rail.hidden = true;
 
+    const flag = 'egm-overflow-' + axis;
+    const inset = key === 'body' ? 10 : 3;
+    const side = x ? 'top' : key === 'body' ? 'right' : 'left';
     let range = 0, run = 0, len = 0, hold, fade;
-    function draw() {
-        const ratio = range ? clamp(view[pos] / range, 1) : 0;
-        thumb.style.transform = 'translate' + axis.toUpperCase() + '(' + ratio * run + 'px)';
-        rail.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
+    let show, track, lead, cross, position, lastOffset, lastPercent;
+    function draw(value = view[pos]) {
+        const ratio = range ? clamp(value / range, 1) : 0;
+        const offset = ratio * run, percent = Math.round(ratio * 100);
+        if (lastOffset!==offset) {
+            thumb.style.transform = 'translate' + axis.toUpperCase() + '(' + offset + 'px)';
+            lastOffset = offset;
+        }
+        if (lastPercent!==percent) {
+            rail.setAttribute('aria-valuenow', String(percent));
+            lastPercent = percent;
+        }
     }
+    // Read every scrollbar's geometry before changing classes or positioning
+    // tracks. Alternating reads and writes forces a layout per nested list.
     function measure() {
         const visible = x ? view.clientWidth : view.clientHeight;
-        const full = x ? view.scrollWidth : view.scrollHeight;
+        const full = visible ? (x ? view.scrollWidth : view.scrollHeight) : 0;
         range = Math.max(0, full - visible);
-        const show = visible > 0 && range > 1 && (key !== 'matrix' || !!view.querySelector('table'));
-        const flag = 'egm-overflow-' + axis;
-        if (view.classList.contains(flag) !== show) view.classList.toggle(flag, show);
+        show = range > 1 && (key !== 'matrix' || !!view.querySelector('table'));
+        if (!show) return;
+        track = Math.max(1, visible - 2 * inset);
+        len = Math.min(track, Math.max(28, track * visible / full));
+        run = track - len;
+        position = view[pos];
+        lead = (x ? view.offsetLeft : view.offsetTop) + inset;
+        cross = x ? view.offsetTop + view.offsetHeight - (key === 'roles' ? 4 : 0)
+            : key === 'body' ? 0 : view.offsetLeft + view.offsetWidth - (key === 'matrix' ? 0 : 16);
+    }
+    function apply() {
+        view.classList.toggle(flag, show);
         if (!show) {
             if (!rail.hidden) rail.hidden = true;
+            if (hold) release();
             return;
         }
         if (rail.parentElement !== host) host.append(rail);
         if (rail.hidden) rail.hidden = false;
-        const inset = key === 'body' ? 10 : 3;
-        const track = Math.max(1, visible - 2 * inset);
-        len = Math.min(track, Math.max(28, track * visible / full));
-        run = track - len;
-        rail.style[start] = ((x ? view.offsetLeft : view.offsetTop) + inset) + 'px';
+        rail.style[start] = lead + 'px';
         rail.style[size] = track + 'px';
-        if (x) {
-            rail.style.top = (view.offsetTop + view.offsetHeight - (key === 'roles' ? 4 : 0)) + 'px';
-        } else if (key === 'body') {
-            rail.style.right = '0';
-        } else {
-            rail.style.left = (view.offsetLeft + view.offsetWidth - (key === 'matrix' ? 0 : 16)) + 'px';
-        }
+        rail.style[side] = cross + 'px';
         thumb.style[size] = len + 'px';
-        draw();
+        draw(position);
     }
     function scrolled() {
         if (rail.hidden) return;
         draw();
-        rail.classList.add('is-moving');
+        if (!fade) rail.classList.add('is-moving');
         clearTimeout(fade);
-        fade = setTimeout(() => rail.classList.remove('is-moving'), 650);
+        fade = setTimeout(() => { rail.classList.remove('is-moving'); fade = 0; }, 650);
     }
     function wheel(e) {
         if (rail.hidden || e.ctrlKey) return;
@@ -105,17 +118,21 @@ function createRail(view, key, label, axis) {
         e.preventDefault();
         view[pos] += amount * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? range : 1);
     }
-    function release() {
+    function release(e) {
+        if (!hold || e && hold.id!==e.pointerId) return;
+        if (rail.hasPointerCapture?.(hold.id)) rail.releasePointerCapture(hold.id);
         hold = null;
         rail.classList.remove('is-grabbing');
     }
     rail.addEventListener('pointerdown', e => {
         if (e.button !== 0 || hold) return;
         measure();
+        apply();
         if (rail.hidden || !run) return;
         e.preventDefault();
         // Correct for host pop-up scaling without changing gesture direction.
         const box = rail.getBoundingClientRect();
+        if (!box[size]) return;
         const scale = (len + run) / box[size];
         const point = (e[coord] - box[start]) * scale;
         const at = view[pos] * run / range;
@@ -128,8 +145,9 @@ function createRail(view, key, label, axis) {
     });
     rail.addEventListener('pointermove', e => {
         if (hold?.id !== e.pointerId || !run) return;
-        view[pos] = clamp(hold.at + (e[coord] - hold.start) * hold.scale * range / run, range);
-        draw();
+        const next = clamp(hold.at + (e[coord] - hold.start) * hold.scale * range / run, range);
+        view[pos] = next;
+        draw(next);
     });
     rail.addEventListener('lostpointercapture', release);
     rail.addEventListener('pointercancel', release);
@@ -148,12 +166,13 @@ function createRail(view, key, label, axis) {
     if (key === 'roles') view.addEventListener('wheel', wheel, {passive:false});
     view.addEventListener('scroll', scrolled, {passive:true});
     return {
-        measure,
+        measure, apply,
         destroy() {
             clearTimeout(fade);
+            release();
             view.removeEventListener('scroll', scrolled);
             if (key === 'roles') view.removeEventListener('wheel', wheel);
-            view.classList.remove('egm-overflow-' + axis);
+            view.classList.remove(flag);
             rail.remove();
         }
     };
@@ -168,12 +187,17 @@ export function mountScroll(root) {
         return {refresh(){},destroy(){}};
     }
     let frame = 0, disposed = false;
-    const records = new Map();
+    const records = new Map(), ranges = new Set(), inserted = new Set();
     const resize = new win.ResizeObserver(refresh);
     function refresh() {
         if (!frame && !disposed) frame = win.requestAnimationFrame(sync);
     }
     function register(view) {
+        if (view.matches('input[type="range"]')) {
+            ranges.add(view);
+            return;
+        }
+        if (records.has(view)) return;
         const [, key, label, axes] = regions.find(([query]) => view.matches(query));
         const parent = view.parentElement;
         const addedId = !view.id;
@@ -200,19 +224,43 @@ export function mountScroll(root) {
                 records.delete(view);
             }
         }
-        root.querySelectorAll(selector).forEach(view => {
-            if (!records.has(view)) register(view);
-            for (const rail of records.get(view).rails) rail.measure();
-        });
-        root.querySelectorAll('input[type="range"]').forEach(paintRange);
+        for (const input of ranges) {
+            if (!root.contains(input) || input.type!=='range') ranges.delete(input);
+        }
+        for (const node of inserted) {
+            if (!root.contains(node)) continue;
+            if (node.matches(selector)) register(node);
+            if (node.firstElementChild) node.querySelectorAll(selector).forEach(register);
+        }
+        inserted.clear();
+        for (const input of ranges) paintRange(input);
+        for (const {rails} of records.values()) for (const rail of rails) rail.measure();
+        for (const {rails} of records.values()) for (const rail of rails) rail.apply();
     }
-    // The panel replaces individual lists independently. Observe the content
-    // as well as the viewport so images, fonts and expanding textareas count.
+    // Discover scroll views in inserted subtrees only. Changing a caption or
+    // a section's visibility can affect measurements, but adds no new views.
     const mutation = new win.MutationObserver(changes => {
-        if (changes.some(r => !r.target.classList?.contains('egm-scroll-rail'))) refresh();
+        let dirty = false;
+        for (const {target,attributeName,oldValue,addedNodes} of changes) {
+            if (target.classList?.contains('egm-scroll-rail')) continue;
+            if (attributeName) {
+                if (target.getAttribute(attributeName)===oldValue) continue;
+                if (attributeName==='type' && target.tagName==='INPUT') inserted.add(target);
+                dirty = true;
+                continue;
+            }
+            dirty = true;
+            // Rebuilt model options and SVG content are never scroll views.
+            if (!addedNodes.length || target.namespaceURI==='http://www.w3.org/2000/svg' ||
+                target.matches('select,optgroup,.egm-choice-menu')) continue;
+            for (const node of addedNodes) {
+                if (node.nodeType===1 && !node.matches('svg,.egm-scroll-rail,.egm-choice-trigger')) inserted.add(node);
+            }
+        }
+        if (dirty) refresh();
     });
-    mutation.observe(root, {subtree:true, childList:true, attributes:true,
-        attributeFilter:['hidden','open','min','max','value','data-open']});
+    mutation.observe(root, {subtree:true, childList:true, attributes:true,attributeOldValue:true,
+        attributeFilter:['hidden','open','min','max','value','type','data-open']});
     root.querySelectorAll('.egm-tabpanel,.egm-bridge-banner').forEach(el => resize.observe(el));
     function update(e) {
         if (e.target.matches?.('input[type="range"]')) paintRange(e.target);
@@ -232,10 +280,13 @@ export function mountScroll(root) {
             root.removeEventListener('change', update, true);
             for (const record of records.values()) record.destroy();
             records.clear();
+            ranges.clear();
+            inserted.clear();
             mounted.delete(root);
         }
     };
     mounted.set(root, controller);
+    inserted.add(root);
     sync();
     return controller;
 }

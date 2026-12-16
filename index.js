@@ -5258,7 +5258,7 @@ function currentPersonaProfile(persona) {
     return profileCache.data;
 }
 
-function buildInspectorState() {
+function buildInspectorState(legacyVectorCount) {
     const ctx = getContext() || {};
     const rawChat = ctx.chat;
     const { pluginHidden, totalHidden } = countGhostHiddenFloors(rawChat);
@@ -5294,7 +5294,7 @@ function buildInspectorState() {
         })),
         factCount: graph.facts.size,
         eventCount: graph.events.size,
-        legacyVectorCount: graph.getLegacyUnboundVectors().length,
+        legacyVectorCount,
         coveredFloorCount: graph.coveredFloors.size,
         pluginHiddenCount: pluginHidden,
         totalHiddenCount: totalHidden,
@@ -5349,12 +5349,22 @@ const wandActions = {
             ? manager.getSupportedProfiles().map(({ id, name }) => ({ id, name })) : [];
         const space = embedder.spaceId;
         const skipSummary = formatBackfillSkipSummary(lastBackfillDiagnostics);
+        // Count both kinds in one pass. Vector binding can change without a
+        // graph revision, so keep this local to one panel snapshot.
+        let vectorCount = 0, legacyVectorCount = 0;
+        if (hasChat) {
+            for (const fact of graph.facts.values()) {
+                if (!fact.embedding) continue;
+                if (space && fact.embedding.length && fact.embeddingSpace === space) vectorCount++;
+                if (!fact.embeddingSpace && fact.content?.trim().length >= 8) legacyVectorCount++;
+            }
+        }
         return {
             chatName: ctx?.chatId || '', hasChat, progress: memoryProgress,
             backfillRevision: [generationEpoch, graph.graphVersion, silentExtractJobs.size, deferredSilentJobs.size].join('/'),
             running: !!backfillJob, npcRepairTarget:backfillJob?.kind==='npcRepair'?backfillJob.npcId:'', mode: s.backfillMode, profiles,
             factCount: hasChat ? graph.facts.size : 0,
-            vectorCount: hasChat && space ? [...graph.facts.values()].filter(f => f.embedding?.length && f.embeddingSpace === space).length : 0,
+            vectorCount,
             summaryApi: { ...s.summaryApi }, vectorApi: { ...s.vectorApi },
             providerProfiles: (Array.isArray(s.providerProfiles) ? s.providerProfiles : []).map(({name,kind})=>({name,kind})),
             keyStatus: Object.fromEntries(['summary','vector'].map(kind=>{ const c=s[kind+'Api']; return [kind,c?.mode==='openai-compatible' ? (c.savedApiKey ? '已永久保存' : (getSessionApiKey(kind,c) ? '已保存（当前会话）' : (validVault(c.vault) ? '旧加密密钥，需解锁或重新输入' : '未保存密钥'))) : '由酒馆管理或未启用']; })),
@@ -5380,7 +5390,7 @@ const wandActions = {
                     autoFeedbackEnabled: s.autoApplyJudgeFeedback !== false
                 };
             })(),
-            inspector: hasChat ? Object.assign(buildInspectorState(), { skipSummary }) : {
+            inspector: hasChat ? Object.assign(buildInspectorState(legacyVectorCount), { skipSummary }) : {
                 chatId: '', activeSpeaker: '', npcs: [], factCount: 0, eventCount: 0, legacyVectorCount: 0,
                 coveredFloorCount: 0, pluginHiddenCount: 0, totalHiddenCount: 0,
                 autoHideCoveredFloors: Boolean(s.autoHideCoveredFloors),
@@ -5641,7 +5651,7 @@ const wandActions = {
         return graph.knowledgeView({chatId, maxFloor, asOf,
             log:asOf == null ? wandActions.getMatrixLogState?.() : null}).inspect(npcId, factId);
     },
-    inspectNpc(npcId) {
+    inspectNpc(npcId, { forMemoryList = false } = {}) {
         const target = npcId || resolveActiveNpc() || graph.npcs.keys().next().value || '';
         if (!target) return { npcId: '', name: '', aliases: [], abilities: [], items: [], unauthorizedSecretCount: 0 };
         const resolved = graph.resolveNpcId(target);
@@ -5652,6 +5662,7 @@ const wandActions = {
         for (const [fid, stored] of edges) {
             const fact = graph.facts.get(fid);
             if (!fact) continue;
+            const event = graph.events.get(fact.eventId);
             const eligible = graph._evidenceAt(resolved, fid);
             const edge = eligible || stored;
             items.push({
@@ -5661,11 +5672,11 @@ const wandActions = {
                 messageId: fact.messageId,
                 orderIndex: Number.isInteger(fact.orderIndex) ? fact.orderIndex : 0,
                 storyTime: graph.normalizeStoryTime(fact.timestamp),
-                repairSource: graph.events.get(fact.eventId)?.npcRepair || null,
+                repairSource: event?.npcRepair || null,
                 status: !eligible && !stored.forgotten && !fact.authorRevoked?.includes(resolved)
                     ? 'invalid' : graph.knowledgeStatus(resolved, fact, edge),
-                sourceStamp: graph.events.get(fact.eventId)?.floorStamp || graph.events.get(fact.eventId)?.backfill?.stamp || graph.events.get(fact.eventId)?.npcRepair?.stamp,
-                swipe: graph.events.get(fact.eventId)?.swipe,
+                sourceStamp: event?.floorStamp || event?.backfill?.stamp || event?.npcRepair?.stamp,
+                swipe: event?.swipe,
                 content: fact.content,
                 distortedContent: edge.distortedContent || null,
                 isSecret: Boolean(fact.isSecret),
@@ -5675,12 +5686,17 @@ const wandActions = {
                 conflictRumor: edge.conflictRumor || null
             });
         }
-        items.sort((a, b) => (b.messageId - a.messageId) || ((b.orderIndex ?? 0) - (a.orderIndex ?? 0)) || (b.learnedAtMsg - a.learnedAtMsg));
-        let unauthorizedSecretCount = 0;
-        for (const fact of graph.facts.values()) {
-            if (!fact.isSecret || graph.isFactSourceDeleted(fact)) continue;
-            const edge = graph._evidenceAt(resolved, fact.id);
-            if (!edge || edge.forgotten || edge.distortedContent || edge.learnedAtMsg > fact.messageId) unauthorizedSecretCount++;
+        // The list applies its own ordering after filtering. Only the full
+        // inspector needs a count of secrets outside this person's evidence.
+        let unauthorizedSecretCount;
+        if (!forMemoryList) {
+            unauthorizedSecretCount = 0;
+            items.sort((a, b) => (b.messageId - a.messageId) || ((b.orderIndex ?? 0) - (a.orderIndex ?? 0)) || (b.learnedAtMsg - a.learnedAtMsg));
+            for (const fact of graph.facts.values()) {
+                if (!fact.isSecret || graph.isFactSourceDeleted(fact)) continue;
+                const edge = graph._evidenceAt(resolved, fact.id);
+                if (!edge || edge.forgotten || edge.distortedContent || edge.learnedAtMsg > fact.messageId) unauthorizedSecretCount++;
+            }
         }
         const aliasInfo = typeof graph.inspectNpcAliases === 'function'
             ? graph.inspectNpcAliases(resolved)
@@ -5699,7 +5715,7 @@ const wandActions = {
             commitments: typeof graph.listCommitments === 'function' ? graph.listCommitments({ npcId: resolved }) : [],
             chapters: typeof graph.getNpcChapters === 'function' ? graph.getNpcChapters(resolved) : [],
             items,
-            unauthorizedSecretCount
+            ...(!forMemoryList && { unauthorizedSecretCount })
         };
     },
     async consolidateNpcChapters(npcId, { useLlm = true, minFactsPerChapter = 20, keepRecentFloors = 30 } = {}) {
@@ -6660,6 +6676,10 @@ const wandActions = {
         const ctx = getContext();
         if (!ctx?.chatId || ctx.chatId !== activeGraphChatId) return null;
         return memoryLogStore?.resolveLogMatrixCell?.(ctx.chatId, logId, npcId, factId, ctx.chat, logFloorStamp, graph) ?? null;
+    },
+    getLogSummary() {
+        const cid = currentChatId();
+        return cid && memoryLogStore ? memoryLogStore.getSummary(cid) : {};
     },
     getLogs(targetChatId = null) {
         const cid = targetChatId || currentChatId();
