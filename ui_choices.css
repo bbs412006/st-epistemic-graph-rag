@@ -253,13 +253,20 @@
     border: 1px solid var(--egm-outline);
     border-radius: 9px;
 }
-.egm-choice-filter:focus-within { border-color: var(--egm-accent); }
-:is(#eg-memory-panel,.epistemic-graph-settings) input.egm-choice-search {
-    appearance: none;
-    background: none;
-    border: none;
-    box-shadow: none;
-    outline: none;
+/* The icon and text share one frame. Keep host skins and WebView focus
+   styles from drawing a second field inside the label. */
+.egm-choice-filter:focus-within {
+    border-color: var(--egm-accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--egm-accent) 14%, transparent);
+}
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-filter > input.egm-choice-search {
+    -webkit-appearance: none !important;
+    appearance: none !important;
+    background: transparent !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    outline: none !important;
     font: inherit;
     font-size: 13px;
     padding: 0;

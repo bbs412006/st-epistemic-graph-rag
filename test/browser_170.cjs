@@ -845,7 +845,32 @@ async function scenario(browser, width) {
         await page.evaluate(()=>{ story.g.registerNpc('海音'); story.ui.refreshMemoryPanel(); });
         await click(wb('roleRelations') + ' ' + act('addRelation'));
         await click(editor+'.egm-choice-trigger[data-choice="target"]');
-        await at('.egm-choice-search').fill('叶安');
+        const searchBox = at('.egm-choice-search');
+        // A host skin can style dialog inputs even when the plugin supplies
+        // a frame around the icon and text. Only that outer frame should show.
+        const skin = await page.addStyleTag({content:`
+            dialog input[role="combobox"] {
+                border:1px solid red !important; background:white !important;
+                box-shadow:inset 0 0 0 1px red !important;
+            }
+            dialog input[role="combobox"]:focus-visible {outline:2px solid red !important}
+        `});
+        const searchFrame = () => searchBox.evaluate(input => {
+            const inner = getComputedStyle(input), outer = getComputedStyle(input.parentElement);
+            return {
+                inner: [inner.borderWidth, inner.outlineStyle, inner.boxShadow, inner.backgroundColor],
+                width: outer.borderWidth, color: outer.borderColor
+            };
+        });
+        const idleFrame = await searchFrame();
+        await searchBox.fill('叶安');
+        const focusedFrame = await searchFrame();
+        await skin.evaluate(el => el.remove());
+        for (const frame of [idleFrame, focusedFrame]) {
+            assert.deepEqual(frame.inner, ['0px','none','none','rgba(0, 0, 0, 0)']);
+            assert.equal(frame.width, '1px');
+        }
+        assert.notEqual(focusedFrame.color, idleFrame.color, 'focus remains visible on the outer search field');
         assert.equal(await page.locator('.egm-choice-menu [role="option"]').count(),1);
         await check('search-choice');
         await click('.egm-choice-menu [role="option"][data-value="叶安"]');
