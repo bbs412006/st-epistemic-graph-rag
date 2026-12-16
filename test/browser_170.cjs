@@ -128,6 +128,91 @@ async function bootstrap({ sources, layout }) {
     return u;
 }
 
+// Earlier events and repeated, confirmed requests, including a tie and two
+// never-used records. All go through the real graph and memory panel actions.
+async function verifyMemoryCards(page, check, tap) {
+    await page.evaluate(async () => {
+        const {g, ui} = window.story;
+        const npc = '沈星';
+        g.updateNpcProfile(npc, {role:'雾港档案员', status:'正在核对旧船票'}, {floor:41});
+        const facts = [
+            ['ticket', 47, 'ACTOR', '沈星把那张泛黄的船票夹进了《雾港航志》的扉页。', 12],
+            ['lantern', 55, 'WITNESS', '沈星看见陆离从灯塔里出来，袖口沾着白漆。', 7],
+            ['fog', 37, 'HEARSAY', '起雾那晚，有人包下了去北岸的整条渡船。', 7, '乔雨'],
+            ['key', 51, 'ACTOR', '旧档案室的备用钥匙藏在第三排书架下。', 5],
+            ['seal', 57, 'INFERRED', '船票上的半枚蓝印或许出自旧海关。', 3],
+            ['rumor', 31, 'RUMOR_FALSE', '听说渡口的钟已经停了三年。', 1, '唐筝']
+        ];
+        for (const [id, floor, sourceType, content, , sourceNpc] of facts) {
+            await g.ingestEvent({event:{id:'archive_'+id, messageId:floor, participants:[npc]},
+                facts:[{id, content, isSecret:id==='key'}]});
+            if (!g.grantManualKnowledge(npc,id,{sourceType, sourceNpc, learnedAtMsg:floor})) {
+                throw Error('Failed to record ' + id);
+            }
+        }
+        g.recordVerifiedRecalls(Array.from({length:12},(_,n)=>({
+            id:'rec_'+n, floor:59+n*2, holders:[[npc,facts.filter(f=>n<f[4]).map(f=>f[0])]]
+        })));
+        ui.refreshMemoryPanel();
+    });
+    const sort = page.locator('select[data-wb="memorySort"]');
+    const cards = page.locator('[data-wb="memoryList"] .egm-memory-card');
+    const ids = () => cards.evaluateAll(nodes=>nodes.map(c=>c.dataset.factCard));
+    const frequent = ['ticket','lantern','fog','key','seal','rumor'];
+    assert.equal(await sort.inputValue(),'frequent');
+    assert.deepEqual((await ids()).slice(0,6),frequent);
+    assert.deepEqual(await cards.locator('.egm-recall-count').allTextContents(),
+        [12,7,7,5,3,1,0,0].map(n=>'召回 '+n+' 次'));
+    const themes = await page.locator('[data-state="quickThemeMenu"] [data-ui-theme]')
+        .evaluateAll(nodes=>nodes.map(e=>e.dataset.uiTheme));
+    assert.ok(themes.includes('auto') && themes.includes('paper-light'));
+    const borders = new Set();
+    for (const theme of [...themes,'auto']) {
+        const result = await page.evaluate(theme=>{
+            const {ui,ctx} = window.story;
+            ctx.extensionSettings['st-epistemic-graph-rag'].uiTheme=theme;
+            ui.refreshMemoryPanel();
+            const panel=document.querySelector('#eg-memory-panel');
+            const bar=panel.querySelector('.egm-memory-tools').closest('.egm-filter-bar');
+            if (bar.getBoundingClientRect().bottom>innerHeight) bar.scrollIntoView({block:'start'});
+            const nodes=[...panel.querySelectorAll('[data-wb="memoryList"] .egm-memory-card')];
+            const regions=panel.querySelectorAll('.egm-memory-tools, .egm-memory-card, .egm-memory-foot, .egm-recall-count');
+            return {theme:panel.dataset.uiTheme,
+                overflow:[...regions].filter(e=>e.scrollWidth>e.clientWidth+2).map(e=>e.className),
+                colors:nodes.slice(0,6).map(e=>getComputedStyle(e).borderInlineStartColor),
+                kinds:nodes.slice(0,6).map(e=>e.dataset.memoryKind)};
+        },theme);
+        assert.equal(result.theme,theme);
+        assert.deepEqual(result.overflow,[],theme);
+        assert.deepEqual(result.kinds,['actor','witness','hearsay','secret','inferred','rumor']);
+        assert.equal(new Set(result.colors).size,6,theme+' source borders');
+        borders.add(result.colors.join());
+        if (theme==='paper-light') await check('light');
+    }
+    assert.ok(borders.size>1,'theme palette affects card borders');
+    await check('memories');
+    await sort.selectOption('rare');
+    assert.deepEqual((await ids()).slice(-6),['rumor','seal','key','lantern','fog','ticket']);
+    await sort.selectOption('oldest');
+    assert.deepEqual((await ids()).slice(0,6),['rumor','fog','ticket','key','lantern','seal']);
+    await sort.selectOption('newest');
+    assert.deepEqual((await ids()).slice(-6),['seal','lantern','key','ticket','fog','rumor']);
+    await sort.selectOption('frequent');
+    const search = page.locator('[data-wb="search"]');
+    await search.fill('船票');
+    assert.deepEqual(await ids(),['ticket','seal']);
+    await sort.selectOption('rare');
+    assert.deepEqual(await ids(),['seal','ticket']);
+    await search.fill('');
+    const filter = type => tap(page.locator('[data-action="setFilter"][data-filter="'+type+'"]'));
+    await filter('rumor');
+    assert.deepEqual(await ids(),['rumor','fog']);
+    await sort.selectOption('frequent');
+    assert.deepEqual(await ids(),['fog','rumor']);
+    await filter('all');
+    assert.deepEqual((await ids()).slice(0,6),frequent);
+}
+
 async function scenario(browser, width) {
     const touch = width < 720;
     const context = await browser.newContext({
@@ -201,6 +286,7 @@ async function scenario(browser, width) {
         if (touch) assert.ok(shift.scrolled > 0, 'the role strip should scroll horizontally on mobile');
         assert.ok(Math.abs(shift.delta) < 1, 'the first button should stay pinned while scrolling');
         assert.ok(shift.overlap <= 0, 'the scrolled roles must not overlap the protagonist');
+        await verifyMemoryCards(page, check, tap);
         await tap(persona);
         await at(wb('personaProfile')).waitFor();
         assert.deepEqual(await sections.locator(':scope > [data-wb]:visible').evaluateAll(nodes => nodes.map(n => n.dataset.wb)),
@@ -220,6 +306,11 @@ async function scenario(browser, width) {
         assert.match(known, /名册缺了六月航次/);
         const grouped = special.locator('details[data-learned-floor]');
         assert.deepEqual(await grouped.evaluateAll(nodes => nodes.map(n => n.dataset.learnedFloor)), ['81','79','77']);
+        assert.deepEqual(await grouped.locator('.egm-recall-count').allTextContents(),Array(3).fill('召回 0 次'));
+        const personaSort = special.locator('select[data-wb="personaSort"]');
+        await personaSort.selectOption('oldest');
+        assert.deepEqual(await grouped.evaluateAll(nodes => nodes.map(n => n.dataset.learnedFloor)), ['77','79','81']);
+        await personaSort.selectOption('frequent');
         const first = grouped.first();
         if (!await first.evaluate(e => e.open)) await tap(first.locator('summary'));
         assert.match(await first.innerText(), /钟表铺的人动过钟/, 'group by discovery floor, not event floor');
@@ -429,7 +520,7 @@ async function scenario(browser, width) {
         await click('.egm-close');
         await at('#eg-memory-panel').waitFor({ state: 'detached' });
         assert.deepEqual(errors, []);
-        console.log('PASS', width, 'persona, directional edits, history, knowledge, commitments, isolation');
+        console.log('PASS', width, 'persona, directional edits, history, knowledge, commitments, isolation, memory order and themed borders');
     } catch (error) {
         console.error('FAIL at', width, errors);
         await snapshot('failed');

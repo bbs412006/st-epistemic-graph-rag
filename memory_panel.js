@@ -660,6 +660,44 @@ function renderFollowups(node, data, inspector, owner, locked) {
       </details>` : '') || '<div class="egm-hint-text">暂无已知约定或线索。</div>';
 }
 
+const memoryOrders = [
+    ['frequent', '召回最多'], ['rare', '召回最少'],
+    ['newest', '最新在前'], ['oldest', '最早在前']
+];
+function memorySortOf(state) {
+    const key = state.settings?.memorySort;
+    return memoryOrders.some(([value]) => value === key) ? key : 'frequent';
+}
+
+function memorySortControl(target, selected = 'frequent') {
+    return `<select class="text_pole egm-memory-sort" data-wb="${target}" aria-label="记忆排序" title="记忆排序 · 召回次数相同的条目按时间从新到旧排列">
+        ${memoryOrders.map(([value,label]) => `<option value="${value}" ${value===selected ? 'selected' : ''}>${label}</option>`).join('')}
+    </select>`;
+}
+
+function memoryOrder(order) {
+    const countDirection = order === 'frequent' ? -1 : order === 'rare' ? 1 : 0;
+    const timeDirection = order === 'oldest' ? 1 : -1;
+    return (a,b) => countDirection * ((a.recallCount || 0) - (b.recallCount || 0)) ||
+        timeDirection * (a.messageId - b.messageId || (a.orderIndex || 0) - (b.orderIndex || 0)) ||
+        String(a.factId).localeCompare(String(b.factId));
+}
+
+const sourceKinds = { ACTOR:'actor', WITNESS:'witness', HEARSAY:'hearsay', INFERRED:'inferred', RUMOR_FALSE:'rumor' };
+function memoryKind(item) {
+    if (item.conflictRumor || item.status === 'disputed' || item.kind === '存疑') return 'conflict';
+    if (item.sourceType === 'RUMOR_FALSE') return 'rumor';
+    if (item.isSecret) return 'secret';
+    return Object.hasOwn(sourceKinds,item.sourceType) ? sourceKinds[item.sourceType] : 'other';
+}
+
+function recallCountLabel(item, persona = false) {
+    const count = Number.isSafeInteger(item.recallCount) && item.recallCount > 0 ? item.recallCount : 0;
+    const hint = persona ? '主角特殊认知仅供核对，不累计其他角色的召回' :
+        '本角色的记忆进入可核验的正式请求并收到正文回复，每轮计一次。旧聊天仅统计仍能核验的记录。';
+    return `<span class="egm-recall-count" title="${hint}">召回 ${count} 次</span>`;
+}
+
 function memoriesTabHtml() {
     return `<section class="egm-tabpanel" data-tabpanel="memories" role="tabpanel">
       <div class="egm-settings-card egm-add-npc-card" data-wb="npcManagement" data-open="${addNpcOpen ? 'true' : 'false'}">
@@ -827,7 +865,10 @@ function memoriesTabHtml() {
           </div>
         </div>
         <div class="egm-filter-bar">
-          <input class="text_pole egm-search-input" type="search" data-wb="search" value="${escapeHtml(memorySearchQuery)}" placeholder="搜索当前角色记忆关键词…">
+          <div class="egm-memory-tools">
+            <input class="text_pole egm-search-input" type="search" data-wb="search" aria-label="搜索当前角色记忆" value="${escapeHtml(memorySearchQuery)}" placeholder="搜索角色记忆…">
+            ${memorySortControl('memorySort')}
+          </div>
           <div class="egm-filter-pills" role="group" aria-label="筛选记忆类型">
             <button type="button" class="egm-pill-btn ${memoryFilter === 'all' ? 'is-active' : ''}" data-action="setFilter" data-filter="all">全部</button>
             <button type="button" class="egm-pill-btn ${memoryFilter === 'secret' ? 'is-active' : ''}" data-action="setFilter" data-filter="secret">仅秘密 🔒</button>
@@ -2007,7 +2048,8 @@ function renderPersona(panel, state) {
         return;
     }
     const esc = escapeHtml;
-    const memories = data.memories || [];
+    const order = memorySortOf(state);
+    const memories = [...(data.memories || [])].sort(memoryOrder(order));
     profile.innerHTML = `<div class="egm-profile-head"><strong class="egm-section-title">人物档案</strong>
         <span class="egm-persona-name">${esc(data.name)}</span></div>
         ${data.description ? `<div class="egm-persona-text">${esc(data.description)}</div>`
@@ -2026,7 +2068,9 @@ function renderPersona(panel, state) {
         if (!grouped.has(floor)) grouped.set(floor, []);
         grouped.get(floor).push(item);
     }
-    const floors = [...grouped.keys()].sort((a,b) => b - a);
+    // These private notes are not sent as an NPC's recall. Retain the grouping
+    // by discovery time even when the underlying event occurred much earlier.
+    const floors = [...grouped.keys()].sort((a,b) => order === 'oldest' ? a-b : b-a);
     if (jumpFactId) {
         const idx = floors.findIndex(f => grouped.get(f).some(item => item.factId === jumpFactId));
         if (idx >= 0) personaPage = Math.floor(idx / MEMORY_PAGE_SIZE);
@@ -2040,13 +2084,13 @@ function renderPersona(panel, state) {
         const kinds = [...new Set(records.map(item => item.kind).filter(Boolean))];
         return `<details class="egm-persona-floor" data-learned-floor="${esc(floor)}" ${expanded ? 'open' : ''}>
             <summary>第 ${esc(floor)} 楼获知<span>${esc(kinds.length <= 2 ? kinds.join('、') : '多类线索')} · ${records.length} 条</span></summary>
-            ${records.map(item => `<div class="egm-persona-memory" data-fact-card="${esc(item.factId)}">
+            ${records.map(item => `<div class="egm-persona-memory egm-persona-record" data-memory-kind="${memoryKind(item)}" data-fact-card="${esc(item.factId)}">
               <div class="egm-persona-text">${esc(item.distortedContent || item.content)}</div>
-              <div class="egm-profile-head"><small>${esc([
+              <div class="egm-profile-head egm-memory-foot"><small><span class="egm-memory-kind">${esc(sourceTypeLabel(item.sourceType, item.sourceNpc, data))}</span>${esc([
                 kinds.length > 1 && item.kind, threads.has(item.factId) && threadStatus(threads.get(item.factId)),
-                sourceTypeLabel(item.sourceType, item.sourceNpc, data),
                 item.status === 'disputed' && matrixStatusLabel(item.status), item.shortId
-              ].filter(Boolean).join(' · '))}</small>
+              ].filter(Boolean).map(label=>' · ' + label).join(''))}</small>
+              ${recallCountLabel(item,true)}
               <button type="button" class="egm-pill-btn" data-action="matrixFocusRole" data-npc-id="${esc(data.id)}" data-fact-id="${esc(item.factId)}" data-short-id="${esc(item.shortId)}">矩阵</button></div>
             </div>`).join('')}
         </details>`;
@@ -2054,6 +2098,7 @@ function renderPersona(panel, state) {
     const start = personaPage * MEMORY_PAGE_SIZE;
     const empty = !items.length && !memories.length;
     list.innerHTML = `<div class="egm-profile-head"><strong class="egm-section-title">特殊认知</strong>
+        ${memories.length ? memorySortControl('personaSort',order) : ''}
         <button class="egm-pill-btn" data-action="matrixFocusRole" data-npc-id="${esc(data.id)}" type="button" title="查看${esc(data.name)}的全部知情记录">知情矩阵</button></div>
         ${promises}
         ${floors.slice(start, start + MEMORY_PAGE_SIZE).map(perFloor).join('')}
@@ -2355,9 +2400,12 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         btn.classList.toggle('is-active', btn.dataset.filter === memoryFilter);
     });
 
+    const order = memorySortOf(state);
+    const sortControl = panel.querySelector('[data-wb="memorySort"]');
+    if (sortControl && sortControl.value !== order) sortControl.value = order;
     const rawItems = Array.isArray(inspected?.items) ? inspected.items : [];
     const q = memorySearchQuery.trim().toLowerCase();
-    const filterKey = JSON.stringify([q, memoryFilter]);
+    const filterKey = JSON.stringify([q, memoryFilter, order]);
     if (lastList?.filterKey !== filterKey) memoryPage = 0;
     if (!jumpFactId && lastList && lastList.items === rawItems && lastList.filterKey === filterKey &&
         lastList.page === memoryPage && lastList.edit === shownRole.edit) return;
@@ -2381,7 +2429,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             sourceTypeLabel(item.sourceType, item.sourceNpc, inspector.persona)
         ].filter(Boolean).join(' ').toLowerCase();
         return haystack.includes(q);
-    });
+    }).sort(memoryOrder(order));
 
     const pages = Math.max(1, Math.ceil(items.length / MEMORY_PAGE_SIZE));
     if (jumpFactId) memoryPage = Math.floor(items.findIndex(item => item.factId === jumpFactId) / MEMORY_PAGE_SIZE);
@@ -2418,7 +2466,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         const conflict = item.conflictRumor;
         const isEditing = shownRole.editId === item.factId && shownRole.edit === editKey(item);
         if (isEditing) editItem = item;
-        return `<article class="egm-memory-card ${isEditing ? 'is-editing' : ''}" data-fact-card="${escapeHtml(item.factId)}">
+        return `<article class="egm-memory-card ${isEditing ? 'is-editing' : ''}" data-memory-kind="${memoryKind(item)}" data-fact-card="${escapeHtml(item.factId)}">
           <div class="egm-memory-main">
             ${isEditing ? `<div class="egm-inline-edit-box">
               <label class="egm-meta-field">
@@ -2440,11 +2488,12 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             <div class="egm-memory-text">${escapeHtml(displayText)}</div>
             ${isDistorted ? `<div class="egm-rumor-box"><span class="egm-badge egm-badge-distorted">失真传闻</span> 该角色记住的是局部或失真版本</div>` : ''}
             ${conflict ? `<div class="egm-rumor-box egm-conflict-rumor"><span class="egm-badge egm-badge-conflict">冲突传言存疑</span> 来自 ${escapeHtml(personLabel(conflict.sourceNpc, inspector.persona) || '他人')}：${escapeHtml(conflict.distortedContent || '')}</div>` : ''}
-            <div class="egm-memory-meta">
+            <div class="egm-memory-meta egm-memory-foot">
               ${item.status && item.status!=='active' ? `<span class="egm-badge egm-badge-conflict">${escapeHtml(matrixStatusLabel(item.status))}${['invalid','forgotten'].includes(item.status)?' · 不再召回':''}</span>` : ''}
-              <span>第 ${floorNum} 楼${item.learnedAtMsg > floorNum ? '发生 · 第 '+item.learnedAtMsg+' 楼获知' : ''}${item.storyTime ? ` · ${escapeHtml(item.storyTime)}` : ''} · ${escapeHtml(srcLabel)} · ${escapeHtml(shortId)}</span>
+              <span>第 ${floorNum} 楼${item.learnedAtMsg > floorNum ? '发生 · 第 '+item.learnedAtMsg+' 楼获知' : ''}${item.storyTime ? ` · ${escapeHtml(item.storyTime)}` : ''} · <span class="egm-memory-kind">${escapeHtml(srcLabel)}</span> · ${escapeHtml(shortId)}</span>
               ${repairLabel?`<span>${escapeHtml(repairLabel)}</span>`:''}
               ${item.isSecret ? '<span class="egm-badge egm-badge-secret" title="秘密事实">🔒 秘密</span>' : ''}
+              ${recallCountLabel(item)}
             </div>`}
           </div>
           ${isEditing ? '' : `<div class="egm-memory-actions">
@@ -4079,6 +4128,21 @@ function bindPanel() {
             const detail = panel.querySelector('[data-state="matrixDetail"]');
             const edit = matrixEdits.get(detail);
             if (edit) matrixGrantForm(detail, actions.getState(), edit.factId, target.value, edit.fallback);
+            return;
+        }
+        if (target.matches('[data-wb="memorySort"], [data-wb="personaSort"]')) {
+            const memorySort = target.value;
+            if (!memoryOrders.some(([key])=>key===memorySort)) return;
+            memoryPage = personaPage = 0;
+            const state = actions.getState();
+            // Reorder locally, preserving the search, filters and any unsaved edit.
+            renderWorkbench({...state,settings:{...state.settings,memorySort}}, {listOnly: !selectedPersonaId});
+            try {
+                await actions.saveConfig({memorySort});
+            } catch (err) {
+                renderWorkbench(actions.getState());
+                setNotice(err?.message || '记忆排序保存失败', 'error');
+            }
             return;
         }
         if (target.matches('[data-wb="npcSelect"]')) {

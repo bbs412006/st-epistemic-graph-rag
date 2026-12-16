@@ -510,6 +510,42 @@ function matchingFact(graph, entry, item, npc) {
     return fact;
 }
 
+// Count only confirmed writing requests with a real reply on this branch.
+// A shared line counts once for each holder, even when an expanded path or a
+// historical row also included it. Keep these receipts separate from mentions
+// in the generated prose, which feed back into ranking.
+function verifiedRecalls(entries, chatId, chat, stamp, graph, onlyLogId) {
+    if (!Array.isArray(chat) || !chat.length || typeof stamp !== 'function' || !graph?.facts || !graph.npcs) return [];
+    const runs = entries.filter(e => e.kind === 'recall' && e.chatId === chatId &&
+        (!onlyLogId || e.id === onlyLogId) && e.traceVersion === 2 && !e.traceReduced &&
+        WRITING_TYPES.has(e.triggerType) && e.deliveryStatus === 'sent' &&
+        e.branch && e.replyStamp && e.replyExcerpt?.trim() && Number.isInteger(e.floor) &&
+        chat[e.floor] && !chat[e.floor].is_user && !chat[e.floor].is_system);
+    if (!runs.length) return [];
+    const keys = branchKeys(chat, Math.max(...runs.map(e => e.floor)), stamp);
+    const receipts = [];
+    const seen = new Set();
+    for (const entry of runs) {
+        if (seen.has(entry.id) || !matchesBranch(entry, chat, keys, stamp)) continue;
+        seen.add(entry.id);
+        const holders = new Map();
+        for (const item of [...entry.items, ...entry.historicalItems]) {
+            if (!item.emitted || (item.status !== 'sent' && item.status !== 'referenced')) continue;
+            for (const npc of itemHolders(entry, item)) {
+                if (!npc || !graph.npcs.has(npc) || holders.get(npc)?.has(item.factId)) continue;
+                if (!matchingFact(graph, entry, item, npc)) continue;
+                if (!holders.has(npc)) holders.set(npc, new Set());
+                holders.get(npc).add(item.factId);
+            }
+        }
+        if (holders.size) receipts.push({
+            id: entry.id, floor: entry.floor,
+            holders: Array.from(holders, ([npc, facts]) => [npc, [...facts]])
+        });
+    }
+    return receipts;
+}
+
 function matrixLogState(entries, chat, stamp, graph, maxFloor) {
     const runs = entries.filter(e => e.kind === 'recall' && e.branch && e.floor <= maxFloor && WRITING_TYPES.has(e.triggerType));
     if (!runs.length) return null;
@@ -822,6 +858,14 @@ export function createMemoryLogStore({
         },
         getMatrixLogState(chatId, chat, stamp, graph, maxFloor = Infinity) {
             return Array.isArray(chat) ? matrixLogState(loadChat(chatId), chat, stamp, graph, maxFloor) : null;
+        },
+        hasCompletedReply(chatId, logId, chat, stamp) {
+            const entry = loadChat(chatId).find(e => e.id === logId && e.kind === 'recall');
+            return Boolean(entry?.replyStamp && entry.deliveryStatus !== 'failed' && this.matchesBranch(entry, chat, stamp));
+        },
+        verifiedRecalls(chatId, chat, stamp, graph, onlyLogId = '') {
+            const cid = String(chatId || '').trim();
+            return verifiedRecalls(loadChat(cid), cid, chat, stamp, graph, onlyLogId);
         },
         resolveLogMatrixCell(chatId, logId, npcId, factId, chat, stamp, graph) {
             const entry = loadChat(chatId).find(e => e.id === logId && e.kind === 'recall');

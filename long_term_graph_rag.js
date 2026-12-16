@@ -14,6 +14,9 @@ import { EDGE_PRIORITY, historyOf, knowledgeAsOf, rebuildKnowledge, addEvidence,
 import { knowledgeStatus, knowledgeView } from './knowledge_view.js';
 import { normalizeNarrative, wakeNpcThreads, threadHint } from './narrative_threads.js';
 import {
+    recordVerifiedRecalls, recallCounts, mapReceipts, updateReceipts, receiptSnapshot
+} from './recall_counts.js';
+import {
     normalizeCommitment, appendCommitment, pendingCommitment, commitmentAt, rebaseCommitment,
     remapCommitmentPeople, remapCommitmentBranch, snapshotCommitments
 } from './commitment_history.js';
@@ -614,6 +617,7 @@ export class LongTermEpistemicGraph {
         this.beliefObservations = []; // (owner, fact, target, floor) observations; never grant knowledge
         this.factSeq = 0;                  // 单调递增短编号序列
         this.swipeBranches = new Map();    // Map<floorIndex, Map<swipeId, Snapshot>> (最多保留最近 3 个楼层)
+        this.verifiedRecalls = new Map();  // request ID -> selected reply floor and authorized NPC/fact pairs
         this.recallLog = new Map();        // Map<floorIndex, Map<npcId, Set<factId>>> (按楼层索引的记忆提及记录)
         this.graphVersion = 0;             // 图谱变更版本号（用于派生事件段缓存失效）
         this._episodeCache = new Map();    // npcId -> { cacheKey, episodes }
@@ -650,6 +654,29 @@ export class LongTermEpistemicGraph {
             if (edge) out.set(fid, edge);
         }
         return out;
+    }
+
+    // A sent memory need not be mentioned in the reply. These UI totals do
+    // not feed retrieval strength, query expansion or the topic tracker.
+    recordVerifiedRecalls(rows) {
+        const added = recordVerifiedRecalls(this, rows);
+        if (added) this.graphVersion++;
+        return added;
+    }
+
+    discardVerifiedRecallsAt(floor, exceptId = '') {
+        let changed = false;
+        for (const [id,row] of this.verifiedRecalls) {
+            if (row.floor !== floor || id === exceptId) continue;
+            this.verifiedRecalls.delete(id);
+            changed = true;
+        }
+        if (changed) this.graphVersion++;
+        return changed;
+    }
+
+    getRecallCounts(npcId) {
+        return recallCounts(this, npcId);
     }
 
     /**
@@ -691,6 +718,8 @@ export class LongTermEpistemicGraph {
      * - 清理换页快照时，保留属于该快照自身保存的 facts/edges 的提及记录，防止 switchSwipeBranch 保存后被紧随的 rollbackFloor 误删。
      */
     pruneRecallLog({ factIds = null, npcPredicate = null, removedPairs = null } = {}) {
+        updateReceipts(this, {keep: (npc, id) =>
+            !npcPredicate?.(npc) && !factIds?.has(id) && !removedPairs?.get(npc)?.has(id)});
         const pruneFloorMap = (floorMap) => {
             if (!floorMap) return;
             for (const [npcId, set] of [...floorMap.entries()]) {
@@ -714,9 +743,15 @@ export class LongTermEpistemicGraph {
         }
         for (const branches of this.swipeBranches.values()) {
             for (const snap of branches.values()) {
-                if (!Array.isArray(snap.recallLog)) continue;
+                if (!snap.recallLog?.length && !snap.verifiedRecalls?.length) continue;
                 const snapOwnedFacts = new Set((snap.facts || []).map(([fid]) => fid));
                 const snapOwnedEdges = new Set((snap.edges || []).map(([nid, fid]) => `${nid}\u0000${fid}`));
+                if (snap.verifiedRecalls?.length) {
+                    snap.verifiedRecalls = mapReceipts(snap.verifiedRecalls, { keep: (npc, id) =>
+                        !npcPredicate?.(npc) && (!factIds?.has(id) || snapOwnedFacts.has(id)) &&
+                        (!removedPairs?.get(npc)?.has(id) || snapOwnedEdges.has(npc + '\u0000' + id)) });
+                }
+                if (!snap.recallLog?.length) continue;
                 snap.recallLog = snap.recallLog
                     .filter(([npcId]) => !(npcPredicate && npcPredicate(npcId)))
                     .map(([npcId, ids]) => {
@@ -1220,6 +1255,8 @@ export class LongTermEpistemicGraph {
             }
         }
 
+        const receiptMerge = {owner: id => id === srcId ? dstId : id};
+        updateReceipts(this, receiptMerge);
         for (const npcMap of this.recallLog.values()) {
             if (!npcMap?.has(srcId)) continue;
             const srcSet = npcMap.get(srcId);
@@ -1240,6 +1277,7 @@ export class LongTermEpistemicGraph {
                         .filter(([a, b]) => a !== b);
                 }
                 remapCommitmentBranch(snap,id=>id===srcId ? dstId : id);
+                if (snap.verifiedRecalls?.length) snap.verifiedRecalls = mapReceipts(snap.verifiedRecalls, receiptMerge);
                 if (Array.isArray(snap.events)) {
                     for (const [, ev] of snap.events) {
                         for (const field of ['participants', 'userMsgPresent', 'trackedNpcs']) {
@@ -2043,6 +2081,8 @@ export class LongTermEpistemicGraph {
         }
         redirectPersonaEvidence(this, drop.id, keep.id);
         // The retained duplicate is now the source of every affected version.
+        const receiptMerge = {fact: id => id === drop.id ? keep.id : id};
+        updateReceipts(this, receiptMerge);
         const move = v => { if (v?.factId === drop.id) v.factId = keep.id; };
         const redirect = c => {
             move(c);
@@ -2052,6 +2092,7 @@ export class LongTermEpistemicGraph {
         for (const branches of this.swipeBranches.values()) for (const snap of branches.values()) {
             const own = snap.facts?.find(([id])=>id===drop.id)?.[1];
             if (own && (own.messageId!==drop.messageId || own.content!==drop.content)) continue;
+            if (snap.verifiedRecalls?.length) snap.verifiedRecalls = mapReceipts(snap.verifiedRecalls, receiptMerge);
             for (const c of snap.commitmentsCreated || []) redirect(c);
             for (const row of snap.commitmentsResolved || []) move(row.version);
         }
@@ -4558,7 +4599,7 @@ export class LongTermEpistemicGraph {
         this._episodeCache?.clear?.();
     }
 
-    rollbackFloor(floorIndex, { keepManualRelations = false } = {}) {
+    rollbackFloor(floorIndex, { keepManualRelations = false, keepVerifiedRecalls = false } = {}) {
         const removedEventIds = new Set();
         const pairedFloorsToClear = new Set();
         for (const [evId, ev] of this.events) {
@@ -4611,6 +4652,14 @@ export class LongTermEpistemicGraph {
             row.observedAtMsg !== floorIndex && !removedFactIds.has(row.factId) &&
             !removedPairs.get(row.npcId)?.has(row.factId));
         this.recallLog.delete(floorIndex);
+        // A continued reply can rebuild all earlier segments on this floor.
+        // Temporarily detach their receipts before pruning the old facts.
+        const retainedReceipts = [];
+        for (const [id, row] of this.verifiedRecalls) {
+            if (row.floor !== floorIndex) continue;
+            if (keepVerifiedRecalls) retainedReceipts.push(row);
+            this.verifiedRecalls.delete(id);
+        }
         for (const npc of this.npcs.values()) {
             if (!npc?.aliasCandidates || typeof npc.aliasCandidates !== 'object') continue;
             for (const [alias, info] of Object.entries(npc.aliasCandidates)) {
@@ -4629,6 +4678,7 @@ export class LongTermEpistemicGraph {
             this.pruneRecallLog({ factIds: removedFactIds, removedPairs });
             this.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
         }
+        for (const row of retainedReceipts) this.verifiedRecalls.set(row.id, row);
         this.rollbackProfileAtFloor(floorIndex);
         this.rollbackRelationsAtFloor(floorIndex, keepManualRelations);
         this.rollbackCommitmentsAtFloor(floorIndex);
@@ -4699,6 +4749,7 @@ export class LongTermEpistemicGraph {
             this.knowledgeEdges.get(row.npcId)?.get(row.factId)?.learnedAtMsg === floorIndex);
         const snapPresence = this.messagePresence.has(floorIndex) ? new Set(this.messagePresence.get(floorIndex)) : null;
         const snapCovered = this.coveredFloors.has(floorIndex) ? this.coveredFloors.get(floorIndex) : undefined;
+        const receipts = [...this.verifiedRecalls.values()].filter(row => row.floor === floorIndex);
         const snapRecallLog = this.recallLog.has(floorIndex)
             ? Array.from(this.recallLog.get(floorIndex).entries()).map(([nid, set]) => [nid, Array.from(set)])
             : null;
@@ -4738,6 +4789,7 @@ export class LongTermEpistemicGraph {
             ...(snapBeliefs.length && { beliefObservations: copyBeliefs(snapBeliefs) }),
             covered: snapCovered,
             ...(snapCoveredPairs.length ? { coveredPairs: snapCoveredPairs } : {}),
+            ...receiptSnapshot({verifiedRecalls:receipts,recallStamp:previousStamp},floorIndex),
             ...(snapRecallLog && snapRecallLog.length ? { recallLog: snapRecallLog } : {}),
             ...(snapProfileOps.length ? { profileOps: snapProfileOps } : {}),
             ...(snapRelationOps.length ? { relationOps: snapRelationOps } : {}),
@@ -4831,6 +4883,7 @@ export class LongTermEpistemicGraph {
                 if (restored) this.commitments.set(row.id,restored);
             } else this.resolveCommitment(row.id,{status:row.status,floor:floorIndex});
         }
+        this.recordVerifiedRecalls(targetSnap.verifiedRecalls);
         this.recordCommitmentReminders(floorIndex,targetSnap.commitmentReminders);
         this.rebuildDerivedIndexes();
         this.recomputeCurrentStoryTime();
@@ -4931,6 +4984,7 @@ export class LongTermEpistemicGraph {
         this.messagePresence = shiftMapKeys(this.messagePresence);
         this.coveredFloors = shiftMapKeys(this.coveredFloors);
         this.recallLog = shiftMapKeys(this.recallLog);
+        for (const row of this.verifiedRecalls.values()) if (row.floor > deletedIndex) row.floor--;
         for (const npc of this.npcs.values()) {
             if (!npc?.aliasCandidates || typeof npc.aliasCandidates !== 'object') continue;
             for (const [alias, info] of Object.entries(npc.aliasCandidates)) {
@@ -5026,6 +5080,7 @@ export class LongTermEpistemicGraph {
                 ...(nextProfileOps ? { profileOps: nextProfileOps } : {}),
                 ...(nextRelationOps ? { relationOps: nextRelationOps } : {}),
                 ...(snap.roleStates && { roleStates: snap.roleStates.map(r => ({ ...r, floor: shiftIdx(r.floor) })) }),
+                ...(snap.verifiedRecalls && { verifiedRecalls:snap.verifiedRecalls.map(r=>({...r, floor:shiftIdx(r.floor)})) }),
                 ...(snap.commitmentReminders && {commitmentReminders:snap.commitmentReminders.map(r=>({...r,floor:shiftIdx(r.floor)}))}),
                 ...(nextCommitmentsCreated ? { commitmentsCreated: nextCommitmentsCreated } : {}),
                 ...(nextCommitmentsResolved ? { commitmentsResolved: nextCommitmentsResolved } : {})
@@ -5117,6 +5172,7 @@ export class LongTermEpistemicGraph {
                 }
             }
         }
+        for (const [id,row] of this.verifiedRecalls) if (row.floor >= minFloor) this.verifiedRecalls.delete(id);
         for (const k of [...this.recallLog.keys()]) {
             if (k >= minFloor) this.recallLog.delete(k);
         }
@@ -5246,6 +5302,9 @@ export class LongTermEpistemicGraph {
         });
         if (snap.rumors) snap.rumors = snap.rumors.filter(([n, f, rumor]) =>
             !(f === id && (n === npc || rumor.sourceNpc === npc)));
+        if (snap.verifiedRecalls?.length) snap.verifiedRecalls = mapReceipts(snap.verifiedRecalls, {
+            keep: (n, f) => !plan.has(JSON.stringify([n, f]))
+        });
         if (snap.recallLog) snap.recallLog = snap.recallLog.map(([n, ids]) =>
             [n, ids.filter(f => !plan.has(JSON.stringify([n, f])))])
             .filter(([, ids]) => ids.length);
@@ -6240,6 +6299,10 @@ export class LongTermEpistemicGraph {
                 Array.from(set)
             ]),
             coveredFloors: Array.from(this.coveredFloors.entries()),
+            // Persist even an empty set so cleared receipts cannot be reseeded from old logs.
+            verifiedRecalls: Array.from(this.verifiedRecalls.values(), ({id, floor, holders}) => ({
+                id, floor, holders: holders.map(([npc, ids]) => [npc, [...ids]])
+            })),
             ...(this.recallLog.size ? {
                 recallLog: Array.from(this.recallLog.entries()).map(([floor, npcMap]) => [
                     floor,
@@ -6265,6 +6328,7 @@ export class LongTermEpistemicGraph {
                         ...(snap.beliefObservations?.length && { beliefObservations: copyBeliefs(snap.beliefObservations) }),
                         covered: snap.covered,
                         ...(Array.isArray(snap.coveredPairs) ? { coveredPairs: snap.coveredPairs } : {}),
+                        ...receiptSnapshot(snap,floor),
                         ...(Array.isArray(snap.recallLog) && snap.recallLog.length ? { recallLog: snap.recallLog } : {}),
                         ...(Array.isArray(snap.profileOps) && snap.profileOps.length ? { profileOps: snap.profileOps } : {}),
                         ...(Array.isArray(snap.relationOps) && snap.relationOps.length ? { relationOps: snap.relationOps } : {}),
@@ -6356,6 +6420,7 @@ export class LongTermEpistemicGraph {
             new Set(arr)
         ]));
         this.coveredFloors = new Map(data.coveredFloors || []);
+        this.verifiedRecalls = new Map();
         this.recallLog = new Map();
         if (Array.isArray(data.recallLog)) {
             for (const [floorRaw, npcArr] of data.recallLog) {
@@ -6402,6 +6467,7 @@ export class LongTermEpistemicGraph {
                     ...(Array.isArray(snap.coveredPairs)
                         ? { coveredPairs: snap.coveredPairs.map(([pIdx, pStamp]) => [Number(pIdx), pStamp]) }
                         : {}),
+                    ...receiptSnapshot(snap,Number(floor)),
                     ...(Array.isArray(snap.recallLog) && snap.recallLog.length
                         ? { recallLog: snap.recallLog.map(([nid, ids]) => [nid, Array.isArray(ids) ? [...ids] : []]) }
                         : {}),
@@ -6424,6 +6490,7 @@ export class LongTermEpistemicGraph {
         ]));
         this.beliefObservations = copyBeliefs(data.beliefObservations);
         for (const record of Array.isArray(data.excludedNpcs) ? data.excludedNpcs : []) this.excludeNpcRecord(record);
+        recordVerifiedRecalls(this, data.verifiedRecalls);
         this.graphVersion++;
         this._episodeCache?.clear?.();
         this.recomputeCurrentStoryTime();

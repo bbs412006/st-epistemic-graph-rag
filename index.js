@@ -229,6 +229,7 @@ const defaultSettings = {
     autoApplyJudgeFeedback: true,
     realtimeBuildMode: 'hybrid',
     autoSeedProfileFromLore: true,
+    memorySort: 'frequent',
     uiLayout: 'compact',
     uiTheme: 'auto',
     includeTags: '',
@@ -912,6 +913,54 @@ function drainDeferredAutoJudge() {
         enqueueAutoRecallJudge(item.chatId, item.logId);
         return;
     }
+}
+
+// Some hosts generate a new candidate without sending MESSAGE_SWIPED first.
+// Remember the outgoing branch before refreshing the floor map, then archive it
+// once inside the write queue even when both completion events are delivered.
+function captureGeneratedSwipe(captured, floor, next) {
+    if (captured?.triggerType !== 'swipe' || captured.expectedFloor !== floor) return;
+    const prev = floorSwipeMap.get(floor);
+    if (prev === undefined || prev === next) return;
+    captured.outgoingBranch = { floor, prev, next, stamp: lastChatFloorStamps[floor]?.split('#',1)[0] };
+}
+
+function archiveGeneratedSwipe(captured) {
+    if (!captured?.outgoingBranch) return false;
+    const {floor, prev, next, stamp} = captured.outgoingBranch;
+    delete captured.outgoingBranch;
+    graph.switchSwipeBranch(floor, prev, next, () => false, stamp);
+    return true;
+}
+
+// Keep display totals independent from recallLog (actual mentions) and the
+// bounded diagnostic log. Receipts are scoped to a completed, verified request.
+function recordCompletedRecall(ctx, captured, floor) {
+    if (!captured?.recallLogId || captured.expectedFloor !== floor ||
+        captured.chatId !== ctx?.chatId || ctx.chatId !== activeGraphChatId) return false;
+    const id = captured.recallLogId;
+    const replaced = ['regenerate','swipe'].includes(captured.triggerType);
+    const removed = replaced && graph.discardVerifiedRecallsAt(floor,id);
+    const rows = memoryLogStore.verifiedRecalls(ctx.chatId,ctx.chat,logFloorStamp,graph,id);
+    return graph.recordVerifiedRecalls(rows) > 0 || removed;
+}
+
+// Some hosts finish without MESSAGE_RECEIVED. A render callback can occur
+// during streaming, so wait for the end event if that event is available.
+function persistFallbackRecall(captured) {
+    if (!captured?.recallLogId || !captured.replySettled) return;
+    const {chatId,recallLogId,expectedFloor} = captured;
+    captureGeneratedSwipe(captured, expectedFloor, getContext()?.chat?.[expectedFloor]?.swipe_id ?? 0);
+    return enqueueGraphWrite(chatId,async()=>{
+        const ctx = getContext();
+        if (ctx?.chatId !== chatId || !memoryLogStore.hasCompletedReply(chatId,recallLogId,ctx.chat,logFloorStamp)) return;
+        const archived = archiveGeneratedSwipe(captured);
+        if (recordCompletedRecall(ctx,captured,expectedFloor) || archived) {
+            initFloorSwipeMap(ctx.chat);
+            await persistCurrentGraph(chatId);
+            if (currentChatId() === chatId) refreshMemoryPanel();
+        }
+    });
 }
 
 function settlePendingRecallFallback(sourceEvent, rawCandidateIdx = null) {
@@ -1974,7 +2023,11 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
             if (existing && !supplement) {
                 const sameBranch = (existing.swipe ?? 0) === (row?.swipe_id ?? 0) &&
                     existing.userStamp === player.userStamp && existing.userSwipe === player.userSwipe;
-                targetGraph.rollbackFloor(messageId,{keepManualRelations:sameBranch});
+                targetGraph.rollbackFloor(messageId,{
+                    keepManualRelations:sameBranch,
+                    keepVerifiedRecalls:sameBranch && Boolean(options.silent || options.keepVerifiedRecalls ||
+                        (options.stamp && existing.floorStamp===options.stamp))
+                });
             }
             return true;
         }
@@ -4873,6 +4926,16 @@ async function syncCurrentChatGraphImpl(chatId) {
     }
     activeGraphChatId = chatId;
     if (!await reconcileStoredTurns(liveContext, resolved.data)) return false;
+    // Upgrade a legacy graph only once, after reconciling its selected replies.
+    // A later revocation, log cleanup or manual reset must not replay old runs.
+    if (resolved.data && !Array.isArray(resolved.data.verifiedRecalls) && graph.facts.size &&
+        memoryLogStore?.verifiedRecalls && liveContext.chat?.length) {
+        const recovered = memoryLogStore.verifiedRecalls(chatId,liveContext.chat,logFloorStamp,graph);
+        if (recovered.length) await enqueueGraphWrite(chatId,async()=>{
+            if (graph.recordVerifiedRecalls(recovered)) await persistCurrentGraph(chatId);
+        });
+        if (currentChatId() !== chatId) return false;
+    }
     updateStatus();
     scheduleLegacyProbeIfNeeded(chatId);
     return true;
@@ -5321,7 +5384,7 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiLayout', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
+        const allowed = ['enabled', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiLayout', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
         if (patch.enabled === false) pauseRealtimeBuild();
         if (patch.realtimeBuildMode === 'inline') abortSilentJobsForChat();
         if (patch.autoJudgeRecall === false) {
@@ -5334,6 +5397,7 @@ const wandActions = {
                 if (key === 'analysisAccess' && !['off', 'public', 'npc', 'director'].includes(patch[key])) continue;
                 if(key==='transamArchivePolicy'&&!['compatible','annotated','strict'].includes(patch[key]))continue;
                 if(key==='realtimeBuildMode'&&!['hybrid','background','inline'].includes(patch[key]))continue;
+                if (key === 'memorySort' && !['frequent','rare','newest','oldest'].includes(patch[key])) continue;
                 if(key==='uiLayout'&&!['compact','classic'].includes(patch[key]))continue;
                 if(key==='uiTheme'&&!['auto','transam','haro-blue','haro-mint','sakura-glow','amber-gold','violet-nebula','cyan-mech','slate-minimal','paper-light'].includes(patch[key]))continue;
                 if (key === 'autoCommitments' && typeof patch[key] !== 'boolean') continue;
@@ -5569,6 +5633,7 @@ const wandActions = {
         const resolved = graph.resolveNpcId(target);
         const npcObj = graph.npcs.get(resolved);
         const edges = graph.knowledgeEdges.get(resolved) || new Map();
+        const counts = graph.getRecallCounts(resolved);
         const items = [];
         for (const [fid, stored] of edges) {
             const fact = graph.facts.get(fid);
@@ -5577,6 +5642,7 @@ const wandActions = {
             const edge = eligible || stored;
             items.push({
                 factId: fact.id,
+                recallCount: counts.get(fid) || 0,
                 shortId: fact.shortId || fact.id,
                 messageId: fact.messageId,
                 orderIndex: Number.isInteger(fact.orderIndex) ? fact.orderIndex : 0,
@@ -7384,11 +7450,13 @@ jQuery(async () => {
                 regenerationSource = null;
                 clearGenerationPrompts();
                 settlePendingRecallFallback('generation_ended', null);
+                return persistFallbackRecall(pendingRecallContext);
             });
         }
         if (event_types.CHARACTER_MESSAGE_RENDERED) {
             eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (messageIndex) => {
                 settlePendingRecallFallback('character_message_rendered', messageIndex);
+                if (!event_types.GENERATION_ENDED) return persistFallbackRecall(pendingRecallContext);
             });
         }
         if (event_types.GENERATION_STOPPED) {
@@ -7431,6 +7499,7 @@ jQuery(async () => {
                 }
                 const messageText = rowData(msg).text;
                 if (!messageText) return;
+                captureGeneratedSwipe(capturedRecall, messageIndex, msg.swipe_id ?? 0);
                 initFloorSwipeMap(ctx.chat);
                 let pendingAutoJudgeLogId = '';
                 let needSilentFallback = false;
@@ -7446,10 +7515,11 @@ jQuery(async () => {
                 await enqueueGraphWrite(chatId, async () => {
                     if (!canCommit()) return;
                     const markupReport = {};
+                    let changed = archiveGeneratedSwipe(capturedRecall);
                     const prior = realtimeEventAt(graph, messageIndex);
+                    const continuing = capturedRecall?.triggerType === 'continue' && capturedRecall.expectedFloor === messageIndex;
                     // Some hosts replace the tail via MESSAGE_RECEIVED alone. Do not let a
                     // missing delta on that branch leave the discarded reply in memory.
-                    let changed = false;
                     if (pending || ((prior?.silent || prior?.independentReply) && matchesTurn(prior, source))) {
                         markupReport.hadDelta = true;
                     } else {
@@ -7458,11 +7528,12 @@ jQuery(async () => {
                         if (prior?.floorStamp && prior.floorStamp !== source.stamp) graph.invalidateChangedSources(messageIndex, source.stamp);
                         if (prior && (stale || (prior.swipe !== undefined && prior.swipe !== source.swipe) ||
                             (prior.floorStamp && prior.floorStamp !== source.stamp && !readTurnDeltas(messageText).parts.length))) {
-                            graph.rollbackFloor(messageIndex);
+                            graph.rollbackFloor(messageIndex,{keepVerifiedRecalls:continuing && prior.swipe === source.swipe});
                             changed = true;
                         }
                         changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, {
-                            canCommit, stamp: msgStamp, rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx), report: markupReport
+                            canCommit, stamp: msgStamp, rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx),
+                            keepVerifiedRecalls:continuing, report: markupReport
                         }) || changed;
                     }
                     if (!canCommit()) return;
@@ -7485,7 +7556,10 @@ jQuery(async () => {
                         const extracted = extractQueryFloorText({ is_user: false, mes: messageText }, currentStoryFilter(liveSettings));
                         const prose = extracted?.text || '';
                         if (capturedRecall.recallLogId && prose) {
-                            memoryLogStore?.attachReply(chatId, capturedRecall.recallLogId, prose, { chat: ctx.chat, floor: messageIndex, stamp: logFloorStamp });
+                            const attached = memoryLogStore?.attachReply(chatId, capturedRecall.recallLogId, prose, {
+                                chat: ctx.chat, floor: messageIndex, stamp: logFloorStamp
+                            });
+                            if (attached?.replyStamp && recordCompletedRecall(ctx,capturedRecall,messageIndex)) changed = true;
                         }
                         if (capturedRecall.recallLogId && !settledRecallLogIds.has(capturedRecall.recallLogId)) {
                             rememberSettledRecallLog(capturedRecall.recallLogId);
@@ -7590,10 +7664,13 @@ jQuery(async () => {
                     const restored = graph.switchSwipeBranch(messageIndex, prevSwipeId, nextSwipeId, snap => {
                         if (stale || !source || !silentFailureMatches(ctx, source, true)) return false;
                         if (!snap.events.length) {
-                            return !snap.facts.length && snap.relationStamp === source.stamp &&
-                                snap.relationOps?.length > 0 && snap.relationOps.every(([, , op]) => op.source === 'manual');
+                            const manual = snap.relationStamp === source.stamp && snap.relationOps?.length > 0 &&
+                                snap.relationOps.every(([, , op]) => op.source === 'manual');
+                            const recalled = snap.recallStamp === source.stamp && snap.verifiedRecalls?.length > 0;
+                            return !snap.facts.length && (manual || recalled) &&
+                                (!snap.relationOps?.length || manual) && (!snap.verifiedRecalls?.length || recalled);
                         }
-                        return Boolean(snap.facts.length || snap.relationOps?.length || snap.personaEdges?.length) &&
+                        return Boolean(snap.facts.length || snap.relationOps?.length || snap.personaEdges?.length || snap.verifiedRecalls?.length) &&
                             snap.events.every(([, ev]) => matchesTurn(ev, source)) &&
                             (snap.coveredPairs || []).every(([floor, stamp]) =>
                                 ctx.chat[floor]?.is_user && floorStamp(ctx.chat[floor]) === stamp);

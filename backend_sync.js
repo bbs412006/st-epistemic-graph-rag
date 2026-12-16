@@ -70,6 +70,9 @@ export function stripEmbeddingsFromSerialized(serialized) {
             ? serialized.messagePresence.map(([msgId, arr]) => [msgId, Array.isArray(arr) ? [...arr] : []])
             : [],
         coveredFloors: Array.isArray(serialized.coveredFloors) ? serialized.coveredFloors.map(([k, v]) => [k, v]) : [],
+        // A missing field belongs to a pre-counter backup. Keep an explicit
+        // empty array so loading a cleared graph won't replay older logs.
+        ...(Array.isArray(serialized.verifiedRecalls) && { verifiedRecalls: structuredClone(serialized.verifiedRecalls) }),
         ...(Array.isArray(serialized.recallLog) && serialized.recallLog.length ? {
             recallLog: serialized.recallLog.map(([floor, npcArr]) => [
                 floor,
@@ -113,6 +116,7 @@ export function stripEmbeddingsFromSerialized(serialized) {
                                 } : {}),
                                 presence: Array.isArray(snap.presence) ? [...snap.presence] : (snap.presence ?? null),
                                 ...(Array.isArray(snap.coveredPairs) ? { coveredPairs: snap.coveredPairs.map(pair => [...pair]) } : {}),
+                                ...(Array.isArray(snap.verifiedRecalls) && { verifiedRecalls: structuredClone(snap.verifiedRecalls) }),
                                 ...(Array.isArray(snap.recallLog) && snap.recallLog.length
                                     ? { recallLog: snap.recallLog.map(([nid, ids]) => [nid, Array.isArray(ids) ? [...ids] : []]) }
                                     : {})

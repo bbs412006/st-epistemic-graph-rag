@@ -6,6 +6,7 @@ import { addEvidence, historyOf, sameAccount, rebuildKnowledge, EDGE_PRIORITY } 
 import { mergePersonas, migrateTargets, plainPersonaName } from './persona_identity.js';
 import { readPersonaEdge } from './persona_knowledge.js';
 import { normalizeCommitment } from './commitment_history.js';
+import { mapReceipts } from './recall_counts.js';
 
 // 0 是首个分支，null 表示本楼没有配对的用户消息，旧备份缺少字段则保持缺省。
 function revisionFields(ev) {
@@ -171,7 +172,7 @@ function applyAccount(graph, row, existing) {
 // Replay oldest evidence first. Retry same-floor disclosures and inferences
 // whose source appeared later in the JSON. A later floor can never supply
 // evidence for a missing earlier grant.
-function restoreAccounts(graph, grants, warnings) {
+function restoreAccounts(graph, grants, warnings, onAccepted) {
     const floors = new Map();
     const accepted = new Set();
     for (const grant of grants) {
@@ -192,6 +193,7 @@ function restoreAccounts(graph, grants, warnings) {
             const retry = pending.filter(({ grant, row, existing }) => {
                 if (!waiting.has(grant) && applyAccount(graph, row, existing)) {
                     accepted.add(grant);
+                    onAccepted?.(row);
                     return false;
                 }
                 waiting.add(grant);
@@ -338,6 +340,12 @@ function prepareImport(payload, graph, incomingShortIds) {
     }
     list(copy.beliefObservations).forEach(remapEvidence);
     for (const [, records] of list(copy.recallLog)) for (const row of list(records)) row[1] = list(row[1]).map(factId);
+    if (Array.isArray(copy.verifiedRecalls)) {
+        // A dangling ID can coincide with a freshly allocated replacement.
+        copy.verifiedRecalls = mapReceipts(copy.verifiedRecalls, {
+            fact: id => reservedFacts.has(id) ? factId(id) : null
+        });
+    }
     return copy;
 }
 
@@ -539,6 +547,8 @@ export async function importGraphJson(text, targetGraph) {
 
     let factCount = 0;
     const pendingGrants = [];
+    const receipts = Array.isArray(payload.verifiedRecalls) ? payload.verifiedRecalls : [];
+    const receiptFacts = new Set();
     const warnings = [];
 
     for (const ev of events) {
@@ -589,6 +599,7 @@ export async function importGraphJson(text, targetGraph) {
             }
             return true;
         });
+        if (receipts.length) for (const id of validFacts) receiptFacts.add(id);
 
         await targetGraph.ingestEvent({
             event: {
@@ -665,9 +676,18 @@ export async function importGraphJson(text, targetGraph) {
         warnings.push(`${npcId} → ${fact.id}：作者已撤销知情，已跳过`);
         return false;
     });
+    // Only count evidence actually imported. Local accounts may be older
+    // than the incoming ones, or even have the same ID as a rejected grant.
+    const receiptPairs = new Map();
+    const accept = receiptFacts.size ? ({npcId, factId, learnedAtMsg, forgotten}) => {
+        if (forgotten || !receiptFacts.has(factId) || !Number.isInteger(learnedAtMsg)) return;
+        if (!receiptPairs.has(npcId)) receiptPairs.set(npcId, new Map());
+        const times = receiptPairs.get(npcId);
+        times.set(factId, Math.min(times.get(factId) ?? Infinity, learnedAtMsg));
+    } : null;
     let edges;
     if (payload.haroFormat === PORTABLE_FORMAT) {
-        edges = restoreAccounts(targetGraph, grantsToApply, warnings);
+        edges = restoreAccounts(targetGraph, grantsToApply, warnings, accept);
     } else {
         // Legacy/custom imports always validate ordinary grants. They do not
         // carry historical receipts or author-selected forgotten snapshots.
@@ -683,6 +703,7 @@ export async function importGraphJson(text, targetGraph) {
             const fact = targetGraph.resolveFactRef?.(g.factId);
             const edge = targetGraph.knowledgeEdges?.get(npc)?.get(fact?.id);
             if (!edge) continue;
+            accept?.(g);
             restoreFeedback(edge, g);
             if (g.manual) edge.manual = true;
         }
@@ -720,6 +741,13 @@ export async function importGraphJson(text, targetGraph) {
                 }
             }
         }
+    }
+    if (receiptPairs.size) {
+        // Recheck the actual historical grant after all testimony and author
+        // revocations have been restored. No transcript or prompt is imported.
+        targetGraph.recordVerifiedRecalls(mapReceipts(receipts, {
+            keep: (npc, id, floor) => receiptPairs.get(npc)?.get(id) <= floor
+        }));
     }
 
     return {
@@ -826,6 +854,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
         ...(Array.isArray(data.commitments) && data.commitments.length ? { commitments: data.commitments.map(([, c]) => c) } : {}),
         ...(data.timeAnchor ? { timeAnchor: data.timeAnchor } : {}),
         ...(data.coveredFloors?.length && { coveredFloors: data.coveredFloors }),
+        verifiedRecalls: data.verifiedRecalls || [],
         ...(data.recallLog?.length && { recallLog: data.recallLog })
     }, null, 2);
 }
