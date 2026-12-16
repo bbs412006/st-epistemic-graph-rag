@@ -1707,9 +1707,10 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
     const sceneTime = presetCalendar ? readTransAmCalendar(sourceText, taPresence.timelineEnabled ? '' : supplied) : '';
     const segments = options.segments;
     // 续写仅补全尾标签时更新楼层指纹，不重复写入同一分支的事实和转述。
+    const stateParts = options.stateParts || [];
     const deltaStamp = floorStamp({
         name: String(row?.swipe_id ?? 0),
-        mes: JSON.stringify([payload, options.operations || [], ...(sceneTime ? [sceneTime] : []), ...(segments || [])])
+        mes: JSON.stringify([payload, options.operations || [], ...(sceneTime ? [sceneTime] : []), ...(segments || []), ...stateParts])
     });
     if (existing?.deltaStamp === deltaStamp) {
         if (options.partialDelta && !existing.silent) {
@@ -1745,6 +1746,13 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
             .filter(f => f && (f.eventId === existing.id || events.get(f.eventId)?.segmentOf === existing.id))
             .sort((a, b) => a.orderIndex - b.orderIndex)
         : [];
+    // A continued reply rebuilds the same branch. Keep author changes made
+    // on its original floor while rechecking all generated state changes.
+    const retainedStates = segments && existing && existing.swipe === (row?.swipe_id ?? 0) &&
+        existing.userStamp === player.userStamp && existing.userSwipe === player.userSwipe
+        ? targetGraph.roleStates?.filter(r => r.floor === messageId && r.source === 'manual') : null;
+    const retainedBeliefs = retainedStates ? targetGraph.beliefObservations?.filter(r =>
+        r.observedAtMsg === messageId && r.source === 'manual') : null;
     const retainedAuthorEdits = new Map();
     let seq = 0;
     const normalizedFacts = usableFacts.map(f => {
@@ -1889,6 +1897,16 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
                 const res = targetGraph.recordAliasCandidate(resolvedOwner, rawAlias.trim(), messageId);
                 if (res?.status === 'promoted') promotedAliases.push({ npcId: resolvedOwner, alias: res.alias });
             }
+        }
+    }
+    if (retainedStates?.length) targetGraph.importRoleStates(retainedStates);
+    for (const row of retainedBeliefs || []) targetGraph.recordBelief(row);
+    if (stateParts.length && targetGraph.recordStoryStates) {
+        const main = events.get(eventId);
+        const scenes = [main, ...(main?.segmentIds || []).map(id => events.get(id))];
+        for (const { segment, changes, prose } of stateParts) {
+            const scene = segments ? scenes.find(s => s?.segmentIndex === segments[segment].sceneIndex) : main;
+            if (scene) targetGraph.recordStoryStates(changes, scene.id, segment, prose);
         }
     }
     let profileUpdatedCount = 0;
@@ -2082,7 +2100,7 @@ function readTurnDeltas(cleanedText) {
             const valid = payload && typeof payload === 'object' && !Array.isArray(payload) &&
                 !Object.keys(payload).some(key => !key.trim()) &&
                 typeof payload.type !== 'string' && (payload.facts === undefined || Array.isArray(payload.facts)) &&
-                (['facts','present','participants','grants','trackedNpcs','profilePatches','relations','commitments']
+                (['facts','present','participants','grants','trackedNpcs','profilePatches','relations','commitments','roleStates']
                     .some(key => Array.isArray(payload[key])) || (payload.profilePatches && typeof payload.profilePatches === 'object'));
             if (!valid) { partial = true; continue; }
             const end = match.index + match[0].length;
@@ -2132,8 +2150,32 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
         if (segment) (segment.operations ??= []).push(match);
     }
     if (parts.length) {
+        // Bind the dedup stamp to the verified passage, not to the claim
+        // alone. Editing a quote invalidates the old observation.
+        const beliefProofs = [];
+        for (const [i, part] of parts.entries()) {
+            if (!part.prose || !Array.isArray(part.payload?.beliefs) || !part.payload.beliefs.length ||
+                getSettings().recallV2?.theoryOfMind === false) continue;
+            const body = stripPrivatePanels(normalizeTransAmStoryMarkup(part.prose));
+            const selected = extractQueryFloorText({ mes: body }, currentStoryFilter());
+            if (selected.status === 'invalid_rule_fallback') continue;
+            part.beliefBody = selected.text.replace(/<!--[\s\S]*?(?:-->|$)/g, '').replace(/<[^>]+>/g, '\n');
+            beliefProofs.push([i, floorStamp({ mes: part.beliefBody }), part.payload.beliefs.slice(0, 6)]);
+        }
         const segments = [];
         const payload = combineTurnDeltas(parts, segments);
+        // Preserve per-segment evidence; never match the JSON block itself,
+        // an embedded recap, someone else's thoughts or an adjacent scene.
+        const stateParts = [];
+        for (const [segment, part] of parts.entries()) {
+            const changes = part.payload.roleStates;
+            if (!Array.isArray(changes) || !changes.length || !part.prose) continue;
+            const body = stripPrivatePanels(normalizeTransAmStoryMarkup(part.prose));
+            const selected = extractQueryFloorText({ mes:body }, currentStoryFilter());
+            if (selected.status === 'invalid_rule_fallback') continue;
+            const prose = selected.text.replace(/<!--[\s\S]*?(?:-->|$)/g,'').replace(/<[^>]+>/g,'\n');
+            stateParts.push({ segment, changes, prose });
+        }
         const backup = options.rawChat?.[messageId]?.extra?.transam_continue_backup;
         const original = backup?.original;
         const originalBody = typeof original === 'string' && original.match(/<((?:ta|tw)_zh)\b[^>]*>[\s\S]*?<\/\1\s*>/i)?.[0];
@@ -2143,13 +2185,15 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
         const ok = await applyDeltaPayloadToGraph(payload, messageId, targetGraph, {
             ...options,
             idMap,
+            stateParts,
             segments: segments.length ? segments : undefined,
             afterSegment: (i, scene) => {
                 for (const match of parts[i].operations || []) applyOperation(match, parts[i], scene);
+                applyBeliefs(parts[i], scene);
             },
             partialDelta: Boolean(partial || missingPrefix || accepted !== messageText) && !options.supplemental?.facts?.length,
             sourceText: messageText,
-            operations: operations.map(match => match[0])
+            operations: operations.map(match => match[0]).concat(beliefProofs)
         });
         if (ok === 'duplicate') return true;
         if (ok) updated = true;
@@ -2158,6 +2202,23 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
     if (options.canCommit && !options.canCommit()) return false;
     if (parts.length === 1 || (!parts.length && !partial)) {
         for (const match of operations) applyOperation(match, parts[0]);
+        if (updated && parts[0]) applyBeliefs(parts[0]);
+    }
+    function applyBeliefs(part, scene) {
+        const raw = part.payload?.beliefs;
+        if (!part.beliefBody || !targetGraph.recordBelief) return;
+        const participants = scene?.participants || [...(targetGraph.messagePresence.get(messageId) || [])];
+        const text = part.beliefBody;
+        for (const item of raw.slice(0, 6)) {
+            if (!item || item.stance === 'clear') continue;
+            const ref = String(item.factId || '').trim();
+            const local = part.ids?.get(ref) || ref;
+            const factId = idMap.get(local) || local;
+            targetGraph.recordBelief({
+                factId, npcId: item.npcId, targetNpcId: item.targetNpcId, stance: item.stance,
+                evidence: item.evidence, observedAtMsg: messageId, source: 'inline'
+            }, { participants, text });
+        }
     }
     function applyOperation(match, segment, scene) {
         try {
@@ -3002,9 +3063,11 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             if (activeNpc && !context.groupId && s.speakerMode === 'follow' && looksLikeCardTitleLabel(activeNpc)) {
                 compactLines.push(`- "${activeNpc}" 是卡名，禁止写入 present/grants。`);
             }
+            compactLines.push('- 可选 roleStates:[{"npcId":"沈星","kind":"goal","content":"沈星决定找回信件。"}]。仅逐字照录本段正文以在场本人姓名开头的明确心境整句，限 goal/motivation/concern/question/intent/concealment/emotion。勿补写心理，勿用心声、猜测或盲区真相。');
             if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}（若出现稳定专属昵称/代号可在可选字段 aliases:{"真名":["昵称"]} 中记录，勿填大叔/老板/先生等通用称谓）。`);
             if (excludedNames.length) compactLines.push(`- 排除记录名单（勿建档/授权）：${excludedNames.join('、')}`);
             if (taPresence.pendingLedgerEnabled) compactLines.push(`- 未决事项已由三红追踪，本轮可省略 narrative 字段。`);
+            if (s.recallV2?.theoryOfMind !== false) compactLines.push(beliefRule);
             const filter = currentStoryFilter(s);
             if (filter && (filter.includeTags || filter.includeRegex || filter.excludeTags || filter.excludeRegex)) {
                 compactLines.push(`- 正文范围：${describeAssistantStoryBody(filter)}`);
@@ -3052,6 +3115,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         !graph.formatNpcProfileText(resolvedNpc).hasAny &&
         !graph.getNpcRelations(resolvedNpc).length &&
         !graph.getNpcChapters(resolvedNpc).length &&
+        !graph.roleStateLines?.(resolvedNpc, {currentMsgId:retrievalMsgId, queryText, presentNpcs:usedPresentNpcs, currentLocation:currentSceneLocation})?.length &&
         !graph.getProactiveCommitmentsForNpc(resolvedNpc, {
             currentMsgId: retrievalMsgId,
             currentStoryTime: presetCalendar ? graph.calendarAt(retrievalMsgId) : undefined,
@@ -4637,7 +4701,8 @@ async function ensureChatGraphSynced(expectedChatId = currentChatId()) {
 }
 
 /* ---------------------------- 建图规则 ---------------------------- */
-function graphRulesText(presetCalendar) {
+const beliefRule = '- 可选 beliefs:[{npcId,factId,targetNpcId,stance,evidence}]。只在正文明确写出本人对他人知情的判断时记录，stance=knows|unaware|pretending|unsure。evidence 原句须含双方姓名和事物。判断可错，禁止据此授权。';
+function graphRulesText(presetCalendar, allowBeliefs = true) {
     const timeRule = presetCalendar ? '' : ` Always fill concrete "storyTime" with an explicit day count or date (e.g. "第1天·雨夜" -> "第2天·清晨" or "2026年5月3日·夜", never just "晚上" or "第X楼"); if the opening turn did not specify a date or time of day, establish a clear baseline anchor on turn 1 (e.g. 第1天·开场 or 第1天·雨夜) and advance it chronologically without going backwards (unless an explicit flashback).`;
     const timeExample = presetCalendar ? '' : '<concrete story time (e.g. 第1天·夜晚 / 2026年5月3日 21:30)>';
     return `[EPISTEMIC GRAPH DELTA]
@@ -4667,13 +4732,14 @@ Rules:
 <graph_op>{"type":"TELL","from":"<speaker>","to":"<listener>","factId":"<fact id or shortId>","text":"<what was actually said>","isFalseRumor":<true|false>}</graph_op>
 6. For any setting, split a plainly perceptible cue from its interpretation. On a fact, mark easy-to-miss cues with "subtle":true and set "requiresAbilities" to the exact established ability names needed to perceive or interpret it. Ordinary observations need no ability. Names are story-specific. Never invent a skill or grant everyone a detail just because they share a scene.
 7. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs (or shortIds like "f1") of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
-8. If nothing graph-worthy happened, still emit the block with empty arrays.
+${allowBeliefs ? beliefRule + '\n' : ''}8. If nothing graph-worthy happened, still emit the block with empty arrays.
 9. Optional fact metadata: narrative={"key":"stable plot thread identifier","status":"open|resolved","importance":1} only for an actually established unresolved clue/promise or its actual resolution; state={"entity":"name","field":"condition|owner|relationship|location|other","value":"explicit current value"} ONLY for durable state changes (e.g. key item relocation, injury/captivity/departure/faction shift; do NOT emit state.field="location" for casual character walks or temporary room transitions). Use supersedesFactId for replaced states; never add hypothetical future outcomes.
-10. Optional v1.0 dynamic fields (only when explicitly established this turn): profilePatches:[{"npc":"<name>","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}] (never invent abilities); relations:[{"from":"<npcA>","to":"<target>","stance":"","trust":"","note":""}]; commitments:[{"action":"add|fulfill|cancel","id":"","content":"","knowers":["<explicitly named knowers ONLY; omit commitment if unclear>"],"withNpcs":[],"triggerLocation":"","triggerTime":""}].`;
+10. Optional v1.0 dynamic fields (only when explicitly established this turn): profilePatches:[{"npc":"<name>","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}] (never invent abilities); relations:[{"from":"<npcA>","to":"<target>","stance":"","trust":"","note":""}]; commitments:[{"action":"add|fulfill|cancel","id":"","content":"","knowers":["<explicitly named knowers ONLY; omit commitment if unclear>"],"withNpcs":[],"triggerLocation":"","triggerTime":""}].
+11. Optional roleStates:[{"npcId":"沈星","kind":"goal","content":"沈星决定找回信件。"}]. Only quote a full verbatim sentence of this segment's narrative starting with the present NPC's name and expressing their own goal, motivation, concern, question, intent, concealment or emotion. Omit uncertain attributions, private panels, unknown facts, player thoughts and invented motives.`;
 }
 
 function buildGraphRulesText(settings = getSettings(), presetCalendar = usesTransAmCalendar()) {
-    return `${graphRulesText(presetCalendar)}\n\n${describeAssistantStoryBody(currentStoryFilter(settings))}`;
+    return `${graphRulesText(presetCalendar, settings.recallV2?.theoryOfMind !== false)}\n\n${describeAssistantStoryBody(currentStoryFilter(settings))}`;
 }
 
 function setDomMessageGhost(floor, hidden) {
@@ -5241,6 +5307,7 @@ const wandActions = {
             abilities: npcObj?.abilities || [],
             profile: typeof graph.getNpcProfile === 'function' ? graph.getNpcProfile(resolved) : null,
             relations: typeof graph.getNpcRelations === 'function' ? graph.getNpcRelations(resolved) : [],
+            roleStates: graph.roleStatesAt?.(resolved, Math.max(0, (getContext()?.chat?.length || 1) - 1), true) || [],
             commitments: typeof graph.listCommitments === 'function' ? graph.listCommitments({ npcId: resolved }) : [],
             chapters: typeof graph.getNpcChapters === 'function' ? graph.getNpcChapters(resolved) : [],
             items,
@@ -5395,6 +5462,27 @@ const wandActions = {
                 updateStatus();
             }
             return ok;
+        });
+    },
+    async saveRoleState(npcId, patch = {}) {
+        const ctx = getContext();
+        const chatId = currentChatId();
+        const floor = (ctx?.chat?.length || 0) - 1;
+        if (!npcId || !chatId || chatId !== activeGraphChatId || backfillJob || floor < 0) return false;
+        const stamp = floorStamp(ctx.chat[floor]);
+        const swipe = ctx.chat[floor].swipe_id ?? 0;
+        return enqueueGraphWrite(chatId, async () => {
+            const live = getContext();
+            if (backfillJob || chatId !== currentChatId() || chatId !== activeGraphChatId ||
+                live?.chat?.length !== floor + 1 || floorStamp(live.chat[floor]) !== stamp ||
+                (live.chat[floor].swipe_id ?? 0) !== swipe || !graph.npcs.has(npcId)) return false;
+            const ok = graph.updateRoleState(npcId, patch, { floor });
+            if (!ok) return false;
+            await persistCurrentGraph(chatId);
+            recordMemoryOp(chatId, { opType:'npc_profile', floor,
+                title: (patch.action === 'resolve' ? '结束心境 · ' : '更新心境 · ') + npcId });
+            updateStatus();
+            return true;
         });
     },
     listCommitments(opts = {}) {
@@ -5689,6 +5777,31 @@ const wandActions = {
                 updateStatus();
             }
             return ok;
+        });
+    },
+    beliefsFor(npcId, factId, maxFloor = Infinity) {
+        return activeGraphChatId && currentChatId() === activeGraphChatId
+            ? graph.beliefsFor(npcId, factId, maxFloor) : [];
+    },
+    async setBelief(npcId, factId, { targetNpcId, stance, evidence, observedAtMsg } = {}) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== activeGraphChatId || backfillJob) return false;
+        const floor = observedAtMsg ?? (getContext()?.chat?.length ?? 0) - 1;
+        const row = getContext()?.chat?.[floor];
+        if (!row) return false;
+        const stamp = floorStamp(row);
+        const swipe = row.swipe_id ?? 0;
+        return enqueueGraphWrite(chatId, async () => {
+            const live = getContext()?.chat?.[floor];
+            if (chatId !== currentChatId() || chatId !== activeGraphChatId || backfillJob ||
+                !live || floorStamp(live) !== stamp || (live.swipe_id ?? 0) !== swipe) return false;
+            const ok = graph.recordBelief({ npcId, factId, targetNpcId, stance, evidence, observedAtMsg: floor, source: 'manual' });
+            if (!ok) return false;
+            await persistCurrentGraph(chatId);
+            recordMemoryOp(chatId, { opType: 'belief', floor,
+                title: stance === 'clear' ? '清除主观判断' : '更新主观判断', summary: npcId + ' → ' + targetNpcId });
+            updateStatus();
+            return true;
         });
     },
     async resolveAuditDuplicate(keepFactId, dropFactId) {
@@ -6551,7 +6664,8 @@ function bindPanel() {
             outMeta: previewMeta
         });
         const elapsedMs = Math.max(0, nowMs() - t0);
-        if (!res.activeFacts.length && !res.historicalFacts.length) {
+        const previewContext = { currentMsgId: Math.max(0, chat.length - 1), queryText: query, presentNpcs };
+        if (!res.activeFacts.length && !res.historicalFacts.length && !graph.roleStateLines?.(resolvedNpc,previewContext)?.length) {
             if (memoryLogStore && ctx?.chatId) {
                 recordRecallLog(ctx.chatId, {
                     triggerType: 'preview',
@@ -6579,7 +6693,7 @@ function bindPanel() {
             return;
         }
         const emittedFacts = [];
-        const prompt = graph.buildEpistemicPrompt({ presetCalendar: usesTransAmCalendar(), npcId: resolvedNpc, activeFacts: res.activeFacts, historicalFacts: res.historicalFacts, maxPromptChars: Number(s.maxPromptChars) || 3200, recallOptions: recallOpts, outEmittedFacts: emittedFacts });
+        const prompt = graph.buildEpistemicPrompt({ queryContext: previewContext, presetCalendar: usesTransAmCalendar(), npcId: resolvedNpc, activeFacts: res.activeFacts, historicalFacts: res.historicalFacts, maxPromptChars: Number(s.maxPromptChars) || 3200, recallOptions: recallOpts, outEmittedFacts: emittedFacts });
         if (memoryLogStore && ctx?.chatId) {
             const emittedSet = new Set(emittedFacts.map(f => f.factId));
             recordRecallLog(ctx.chatId, {

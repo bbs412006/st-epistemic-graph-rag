@@ -4,6 +4,9 @@
  */
 import { EDGE_PRIORITY, historyOf, knowledgeAsOf, rebuildKnowledge, addEvidence, removeEvidence, shiftEvidence, cloneEvidence } from './knowledge_history.js';
 import { knowledgeStatus, knowledgeView } from './knowledge_view.js';
+import {
+    readRoleStates, importRoleStates, roleStatesAt, setRoleState, addStoryStates, selectRoleStates
+} from './role_states.js';
 import { redundantEvidence } from './memory_equivalence.js';
 import { rankEvidencePaths, retainFocusedPath, containsLabel, atLabelBoundary } from './recall_paths.js';
 import { floorStamp } from './backfill.js';
@@ -26,6 +29,7 @@ import {
     matchProactiveCommitments,
     selectSubjectiveRelations
 } from './epistemic_feedback.js';
+import { beliefsFor, recordBelief, updateAllBeliefs, copyBeliefs } from './perspective_beliefs.js';
 import { selectRelevantNpcChapters, buildChapterId } from './chapter_consolidation.js';
 
 const wordSegmenter = new Intl.Segmenter('zh', { granularity: 'word' });
@@ -641,6 +645,7 @@ export class LongTermEpistemicGraph {
         this.knowledgeEdges = new Map();   // npcId -> Map<factId, { factId, sourceType, sourceNpc, learnedAtMsg, confidence, distortedContent, distortedEmbedding?, distortedEmbeddingSpace?, conflictRumor?, basisFactIds?, noticedCue? }>
         this.messagePresence = new Map();  // messageId -> Set<npcId>
         this.coveredFloors = new Map();    // source floor -> verified archive stamp
+        this.beliefObservations = []; // (owner, fact, target, floor) observations; never grant knowledge
         this.factSeq = 0;                  // 单调递增短编号序列
         this.swipeBranches = new Map();    // Map<floorIndex, Map<swipeId, Snapshot>> (最多保留最近 3 个楼层)
         this.recallLog = new Map();        // Map<floorIndex, Map<npcId, Set<factId>>> (按楼层索引的记忆提及记录)
@@ -648,6 +653,7 @@ export class LongTermEpistemicGraph {
         this._episodeCache = new Map();    // npcId -> { cacheKey, episodes }
         this.timeAnchor = null;            // { baseLabel, baseFloor, currentLabel, currentFloor, autoCreated }
         this.commitments = new Map();      // commitmentId -> { id, content, knowers[], withNpcs[], triggerLocation, triggerTime, triggerItems[], status, createdAtMsg, resolvedAtMsg, factId }
+        this.roleStates = [];
         this.commitmentSeq = 0;            // 单调递增承诺序号（防模型复用短 ID 覆盖旧约定）
     }
 
@@ -1132,6 +1138,7 @@ export class LongTermEpistemicGraph {
             delete ownerNpc.relations[srcId];
         }
 
+        for (const row of this.roleStates) if (row.npcId === srcId) row.npcId = dstId;
         // 1.7 合并承诺/伏笔账本中的知情者与立约对象引用
         for (const cmt of this.commitments.values()) {
             if (Array.isArray(cmt.knowers) && cmt.knowers.includes(srcId)) {
@@ -1245,6 +1252,7 @@ export class LongTermEpistemicGraph {
 
         for (const branches of this.swipeBranches.values()) {
             for (const snap of branches.values()) {
+                for (const row of snap.roleStates || []) if (row.npcId === srcId) row.npcId = dstId;
                 if (Array.isArray(snap.events)) {
                     for (const [, ev] of snap.events) {
                         for (const field of ['participants', 'userMsgPresent', 'trackedNpcs']) {
@@ -1283,6 +1291,11 @@ export class LongTermEpistemicGraph {
             }
         }
 
+        updateAllBeliefs(this, row => ({
+            ...row,
+            npcId: row.npcId === srcId ? dstId : row.npcId,
+            targetNpcId: row.targetNpcId === srcId ? dstId : row.targetNpcId
+        }));
         this.npcs.delete(srcId);
         this.rebuildDerivedIndexes();
         return {
@@ -1294,6 +1307,18 @@ export class LongTermEpistemicGraph {
             updatedPresenceFloors,
             addedAlias
         };
+    }
+
+    recordBelief(row, scene = null) {
+        return recordBelief(this, row, scene);
+    }
+
+    beliefsFor(npcId, factId, maxFloor = Infinity) {
+        return beliefsFor(this, npcId, factId, maxFloor);
+    }
+
+    invalidateBeliefsForCorrection(npcId, factId) {
+        updateAllBeliefs(this, row => row.npcId === npcId && row.factId === factId ? null : row);
     }
 
     resolveFactRef(ref) {
@@ -1384,6 +1409,7 @@ export class LongTermEpistemicGraph {
         for (const npcId of [...this.knowledgeEdges.keys()]) {
             if (isSelectedNpc(npcId, null)) this.knowledgeEdges.delete(npcId);
         }
+        this.roleStates = this.roleStates.filter(row => !isSelectedNpc(row.npcId));
         for (const [cid, cmt] of [...this.commitments.entries()]) {
             if (!Array.isArray(cmt?.knowers)) continue;
             const keptKnowers = cmt.knowers.filter(kn => !isSelectedNpc(kn, null));
@@ -1397,6 +1423,7 @@ export class LongTermEpistemicGraph {
             for (const snap of branches.values()) {
                 snap.edges = snap.edges.filter(([npcId]) => !isSelectedNpc(npcId, null));
                 if (snap.rumors) snap.rumors = snap.rumors.filter(([nid]) => !isSelectedNpc(nid, null));
+                if (snap.roleStates) snap.roleStates = snap.roleStates.filter(row => !isSelectedNpc(row.npcId));
                 if (Array.isArray(snap.commitmentsCreated)) {
                     snap.commitmentsCreated = snap.commitmentsCreated
                         .map(c => ({ ...c, knowers: (Array.isArray(c?.knowers) ? c.knowers : []).filter(kn => !isSelectedNpc(kn, null)) }))
@@ -1404,6 +1431,7 @@ export class LongTermEpistemicGraph {
                 }
             }
         }
+        updateAllBeliefs(this, row => isSelectedNpc(row.npcId) || isSelectedNpc(row.targetNpcId) ? null : row);
         this.pruneRecallLog({ npcPredicate: (npcId) => isSelectedNpc(npcId, null) });
         this.graphVersion++;
         this._episodeCache?.clear?.();
@@ -1505,6 +1533,27 @@ export class LongTermEpistemicGraph {
     hasPublicProfileContent(npcId) {
         const p = this.getNpcProfile(npcId);
         return Boolean(p.role || p.appearance || p.status || p.publicTraits);
+    }
+
+    roleStatesAt(npcId, floor = Infinity, withHistory = false) {
+        return roleStatesAt(this, this.resolveNpcId(npcId), floor, withHistory);
+    }
+
+    updateRoleState(npcId, patch, { floor } = {}) {
+        return setRoleState(this, this.resolveNpcId(npcId), patch, floor);
+    }
+
+    importRoleStates(rows) {
+        return importRoleStates(this, rows);
+    }
+
+    recordStoryStates(changes, eventId, segment, prose) {
+        const sentences = splitBalancedSentences(prose).map(t => t.trim()).filter(Boolean);
+        return addStoryStates(this, changes, eventId, segment, new Set(sentences));
+    }
+
+    roleStateLines(npcId, context) {
+        return selectRoleStates(this, this.resolveNpcId(npcId), context, words);
     }
 
     getNpcProfileAtFloor(npcId, maxFloor = Infinity) {
@@ -2002,6 +2051,7 @@ export class LongTermEpistemicGraph {
                 }
             }
         }
+        updateAllBeliefs(this, row => row.factId === drop.id ? { ...row, factId: keep.id } : row);
         return this.removeFact(drop.id);
     }
 
@@ -4447,6 +4497,9 @@ export class LongTermEpistemicGraph {
         for (const pIdx of pairedFloorsToClear) {
             this.coveredFloors.delete(pIdx);
         }
+        this.beliefObservations = this.beliefObservations.filter(row =>
+            row.observedAtMsg !== floorIndex && !removedFactIds.has(row.factId) &&
+            !removedPairs.get(row.npcId)?.has(row.factId));
         this.recallLog.delete(floorIndex);
         for (const npc of this.npcs.values()) {
             if (!npc?.aliasCandidates || typeof npc.aliasCandidates !== 'object') continue;
@@ -4468,6 +4521,7 @@ export class LongTermEpistemicGraph {
         this.rollbackProfileAtFloor(floorIndex);
         this.rollbackRelationsAtFloor(floorIndex);
         this.rollbackCommitmentsAtFloor(floorIndex);
+        this.roleStates = this.roleStates.filter(r => r.floor !== floorIndex);
         if (removedFactIds.size > 0) this.invalidateChaptersByFactIds(removedFactIds);
         for (const [nid, fSet] of removedPairs) {
             this.invalidateChaptersByFactIds(fSet, nid);
@@ -4528,6 +4582,9 @@ export class LongTermEpistemicGraph {
                 if (saved) snapEdges.push([npcId, fId, cloneEvidence(saved)]);
             }
         }
+        const snapBeliefs = this.beliefObservations.filter(row =>
+            row.observedAtMsg === floorIndex || snapFactIds.has(row.factId) ||
+            this.knowledgeEdges.get(row.npcId)?.get(row.factId)?.learnedAtMsg === floorIndex);
         const snapPresence = this.messagePresence.has(floorIndex) ? new Set(this.messagePresence.get(floorIndex)) : null;
         const snapCovered = this.coveredFloors.has(floorIndex) ? this.coveredFloors.get(floorIndex) : undefined;
         const snapRecallLog = this.recallLog.has(floorIndex)
@@ -4558,6 +4615,7 @@ export class LongTermEpistemicGraph {
                 }
             }
         }
+        const snapStates = this.roleStates.filter(r => r.floor === floorIndex).map(r => ({ ...r }));
         const snapCommitmentsCreated = [];
         const snapCommitmentsResolved = [];
         for (const cmt of this.commitments.values()) {
@@ -4581,11 +4639,13 @@ export class LongTermEpistemicGraph {
             facts: snapFacts,
             edges: snapEdges,
             presence: snapPresence,
+            ...(snapBeliefs.length && { beliefObservations: copyBeliefs(snapBeliefs) }),
             covered: snapCovered,
             ...(snapCoveredPairs.length ? { coveredPairs: snapCoveredPairs } : {}),
             ...(snapRecallLog && snapRecallLog.length ? { recallLog: snapRecallLog } : {}),
             ...(snapProfileOps.length ? { profileOps: snapProfileOps } : {}),
             ...(snapRelationOps.length ? { relationOps: snapRelationOps } : {}),
+            ...(snapStates.length && {roleStates: snapStates}),
             ...(snapCommitmentsCreated.length ? { commitmentsCreated: snapCommitmentsCreated } : {}),
             ...(snapCommitmentsResolved.length ? { commitmentsResolved: snapCommitmentsResolved } : {})
         });
@@ -4623,6 +4683,7 @@ export class LongTermEpistemicGraph {
         if (targetSnap.presence) {
             this.messagePresence.set(floorIndex, new Set(targetSnap.presence));
         }
+        for (const belief of targetSnap.beliefObservations || []) this.recordBelief(belief);
         if (targetSnap.covered !== undefined) {
             this.coveredFloors.set(floorIndex, targetSnap.covered);
         }
@@ -4660,6 +4721,7 @@ export class LongTermEpistemicGraph {
                 });
             }
         }
+        this.importRoleStates(targetSnap.roleStates);
         if (Array.isArray(targetSnap.commitmentsCreated) && targetSnap.commitmentsCreated.length) {
             for (const cmt of targetSnap.commitmentsCreated) {
                 if (!cmt?.id) continue;
@@ -4689,6 +4751,11 @@ export class LongTermEpistemicGraph {
         this.rollbackFloor(deletedIndex);
         this.swipeBranches.delete(deletedIndex);
 
+        updateAllBeliefs(this, row => {
+            if (row.observedAtMsg === deletedIndex) return null;
+            if (row.observedAtMsg > deletedIndex) row.observedAtMsg--;
+            return row;
+        });
         const orphanedEventIds = new Set();
         for (const [evId, ev] of this.events) {
             if (typeof ev.messageId === 'number' && ev.messageId > deletedIndex) {
@@ -4788,6 +4855,7 @@ export class LongTermEpistemicGraph {
         this.shiftProfileRevisionsAfterDelete(deletedIndex);
         this.shiftRelationsAfterDelete(deletedIndex);
         this.shiftCommitmentsAfterDelete(deletedIndex);
+        for (const row of this.roleStates) if (row.floor > deletedIndex) row.floor--;
         if (removedFactIds.size > 0) this.invalidateChaptersByFactIds(removedFactIds);
         this.shiftChaptersAfterDelete(deletedIndex);
         // 第三轮#2: 删楼后不仅平移 swipeBranches 键，还必须同步重算快照内部的 event/fact/edge/coveredPairs 楼层坐标
@@ -4863,6 +4931,7 @@ export class LongTermEpistemicGraph {
                 ...(nextCoveredPairs ? { coveredPairs: nextCoveredPairs } : {}),
                 ...(nextProfileOps ? { profileOps: nextProfileOps } : {}),
                 ...(nextRelationOps ? { relationOps: nextRelationOps } : {}),
+                ...(snap.roleStates && { roleStates: snap.roleStates.map(r => ({ ...r, floor: shiftIdx(r.floor) })) }),
                 ...(nextCommitmentsCreated ? { commitmentsCreated: nextCommitmentsCreated } : {}),
                 ...(nextCommitmentsResolved ? { commitmentsResolved: nextCommitmentsResolved } : {})
             };
@@ -4955,8 +5024,10 @@ export class LongTermEpistemicGraph {
             this.pruneRecallLog({ factIds: removedFactIds, removedPairs });
         }
         this.rollbackProfileFromFloor(minFloor);
+        updateAllBeliefs(this, row => row.observedAtMsg >= minFloor || removedFactIds.has(row.factId) ? null : row);
         this.rollbackRelationsFromFloor(minFloor);
         this.rollbackCommitmentsFromFloor(minFloor);
+        this.roleStates = this.roleStates.filter(r => r.floor < minFloor);
         if (removedFactIds.size > 0) this.invalidateChaptersByFactIds(removedFactIds);
         for (const [nid, fSet] of removedPairs) {
             this.invalidateChaptersByFactIds(fSet, nid);
@@ -4969,6 +5040,7 @@ export class LongTermEpistemicGraph {
     removeFact(factId) {
         const fact = this.resolveFactRef(factId);
         if (!fact) return false;
+        updateAllBeliefs(this, row => row.factId === fact.id ? null : row);
         this.facts.delete(fact.id);
         for (const npcEdges of this.knowledgeEdges.values()) {
             npcEdges.delete(fact.id);
@@ -5176,6 +5248,8 @@ export class LongTermEpistemicGraph {
         if (profInfo.privateText) {
             rawSupplemental.push(`【当前角色内在底细（仅本人可见）】：${escapeXmlCloseTags(profInfo.privateText)}`);
         }
+        const privateStates = this.roleStateLines(resolvedNpc, queryContext);
+        rawSupplemental.push(...privateStates);
         const wokenCommitments = this.getProactiveCommitmentsForNpc(resolvedNpc, {
             currentMsgId: retrievalCutoff,
             queryText: queryContext?.queryText || '',
@@ -5261,6 +5335,9 @@ export class LongTermEpistemicGraph {
             if (suppUsed + line.length + 1 <= suppCap) {
                 profileLines.push(line);
                 suppUsed += line.length + 1;
+            } else if (privateStates.includes(line)) {
+                // A partial intention may contradict the complete one.
+                continue;
             } else if (suppCap - suppUsed >= 64) {
                 const clipped = line.slice(0, Math.max(32, suppCap - suppUsed - 2)) + '…';
                 profileLines.push(clipped);
@@ -5580,6 +5657,8 @@ export class LongTermEpistemicGraph {
                 const edge = knowledgeAsOf(this.knowledgeEdges.get(npc)?.get(factId), currentMsgId);
                 const canShare = !edge?.distortedContent &&
                     !item.conflictRumor &&
+                    // A's guess about B is private even when both saw the event.
+                    !(item.injectSecondOrder && item.secondOrderAware?.some(a => a.stance)) &&
                     ['ACTOR', 'WITNESS'].includes(item.sourceType);
                 if (!canShare) {
                     strictlyPrivate.push({ npc, item, edge });
@@ -5663,6 +5742,10 @@ export class LongTermEpistemicGraph {
             if (pInfo.privateText) {
                 suppItems.push({ line: escapeXmlCloseTags(`- [内在固有底细（仅本人可见）] ${pInfo.privateText}`), priority: 1.05 });
             }
+            const states = this.roleStateLines(npc, {
+                currentMsgId: sceneCutoff, queryText, presentNpcs: observedPresent, currentLocation: options.currentLocation
+            });
+            for (const line of states) suppItems.push({ line: '- ' + line, priority: 0.74 });
             const npcCmts = this.getProactiveCommitmentsForNpc(npc, {
                 currentMsgId: sceneCutoff,
                 queryText,
@@ -6005,6 +6088,7 @@ export class LongTermEpistemicGraph {
             };
         };
         return {
+            ...(this.beliefObservations.length && { beliefObservations: copyBeliefs(this.beliefObservations) }),
             factSeq: this.factSeq,
             ...(this.excludedNpcs.size ? {excludedNpcs:[...this.excludedNpcs.values()].map(n=>({...n,aliases:[...n.aliases]}))} : {}),
             npcs: Array.from(this.npcs.entries()),
@@ -6027,6 +6111,7 @@ export class LongTermEpistemicGraph {
                 ])
             } : {}),
             ...(this.timeAnchor ? { timeAnchor: { ...this.timeAnchor } } : {}),
+            ...(this.roleStates.length && { roleStates: this.roleStates.map(row => ({ ...row })) }),
             ...(this.commitments.size ? { commitments: Array.from(this.commitments.entries()) } : {}),
             swipeBranches: Array.from(this.swipeBranches.entries()).map(([floor, branchMap]) => [
                 floor,
@@ -6038,11 +6123,13 @@ export class LongTermEpistemicGraph {
                         edges: snap.edges.map(([nid, fid, e]) => [nid, fid, serializeEdge(e)]),
                         ...(snap.rumors?.length && { rumors: snap.rumors }),
                         presence: snap.presence ? Array.from(snap.presence) : null,
+                        ...(snap.beliefObservations?.length && { beliefObservations: copyBeliefs(snap.beliefObservations) }),
                         covered: snap.covered,
                         ...(Array.isArray(snap.coveredPairs) ? { coveredPairs: snap.coveredPairs } : {}),
                         ...(Array.isArray(snap.recallLog) && snap.recallLog.length ? { recallLog: snap.recallLog } : {}),
                         ...(Array.isArray(snap.profileOps) && snap.profileOps.length ? { profileOps: snap.profileOps } : {}),
                         ...(Array.isArray(snap.relationOps) && snap.relationOps.length ? { relationOps: snap.relationOps } : {}),
+                        ...(snap.roleStates?.length && {roleStates: snap.roleStates.map(row => ({ ...row }))}),
                         ...(Array.isArray(snap.commitmentsCreated) && snap.commitmentsCreated.length ? { commitmentsCreated: snap.commitmentsCreated } : {}),
                         ...(Array.isArray(snap.commitmentsResolved) && snap.commitmentsResolved.length ? { commitmentsResolved: snap.commitmentsResolved } : {})
                     }
@@ -6148,6 +6235,7 @@ export class LongTermEpistemicGraph {
         this.timeAnchor = data.timeAnchor && typeof data.timeAnchor === 'object'
             ? { ...data.timeAnchor }
             : null;
+        this.roleStates = readRoleStates(data.roleStates).filter(row => this.npcs.has(row.npcId));
         this.commitments = new Map((Array.isArray(data.commitments) ? data.commitments : []).map(([k, v]) => [
             k,
             v && typeof v === 'object'
@@ -6172,6 +6260,7 @@ export class LongTermEpistemicGraph {
                     edges: (snap.edges || []).map(([nid, fid, e]) => [nid, fid, restoreEdge(e)]),
                     ...(Array.isArray(snap.rumors) && { rumors: snap.rumors.filter(row =>
                         Array.isArray(row) && row[2]?.learnedAtMsg === Number(floor)) }),
+                    ...(snap.beliefObservations?.length && { beliefObservations: copyBeliefs(snap.beliefObservations) }),
                     presence: snap.presence ? new Set(snap.presence) : null,
                     covered: snap.covered,
                     ...(Array.isArray(snap.coveredPairs)
@@ -6186,6 +6275,7 @@ export class LongTermEpistemicGraph {
                     ...(Array.isArray(snap.relationOps) && snap.relationOps.length
                         ? { relationOps: snap.relationOps.map(([nid, target, op]) => [nid, target, { ...(op || {}) }]) }
                         : {}),
+                    ...(Array.isArray(snap.roleStates) && {roleStates: readRoleStates(snap.roleStates).filter(r => r.floor === Number(floor))}),
                     ...(Array.isArray(snap.commitmentsCreated) && snap.commitmentsCreated.length
                         ? { commitmentsCreated: snap.commitmentsCreated.map(c => ({ ...c, knowers: [...(c?.knowers || [])], withNpcs: [...(c?.withNpcs || [])], triggerItems: [...(c?.triggerItems || [])] })) }
                         : {}),
@@ -6195,6 +6285,7 @@ export class LongTermEpistemicGraph {
                 }
             ]))
         ]));
+        this.beliefObservations = copyBeliefs(data.beliefObservations);
         for (const record of Array.isArray(data.excludedNpcs) ? data.excludedNpcs : []) this.excludeNpcRecord(record);
         this.graphVersion++;
         this._episodeCache?.clear?.();

@@ -895,7 +895,7 @@ export function scoreNpcEpisodes({
 /**
  * ⑥ 二阶认知推导（Theory of Mind）
  * 严格从现有认知边（<= currentMsgId）推导「当前角色 A 是否知道同场另一角色 B 也知道事实 f」。
- * 仅做正向有据推导，绝不推导"B 肯定不知道"，绝不泄漏第三人私下传播或靠特殊能力察觉的细微秘密。
+ * 自动推导只用直接可见线索。显式主观判断优先，绝不把猜测提升为对方的实际权限。
  */
 export function deriveSecondOrderAwareness({
     graph,
@@ -938,8 +938,8 @@ export function deriveSecondOrderAwareness({
         const factId = item?.factId;
         if (!factId) continue;
         const fact = graph.facts.get(factId);
-        const aEdge = aEdges.get(factId);
-        if (!fact || !aEdge) continue;
+        const aEdge = graph.knowledgeAt ? graph.knowledgeAt(resolvedNpc, factId, maxMsg) : aEdges.get(factId);
+        if (!fact || graph.isFactSourceDeleted?.(fact) || !aEdge || aEdge.forgotten || aEdge.confidence === 0) continue;
         const aLearned = Number.isFinite(aEdge.learnedAtMsg) ? aEdge.learnedAtMsg : (fact.messageId ?? 0);
         if (aLearned > maxMsg) continue;
 
@@ -949,10 +949,30 @@ export function deriveSecondOrderAwareness({
         const evParticipants = Array.isArray(ev?.participants) ? ev.participants : [];
 
         const awareOthers = [];
-
+        const explicit = new Set();
+        for (const row of graph.beliefsFor?.(resolvedNpc, factId, maxMsg) || []) {
+            if (!others.includes(row.targetNpcId)) continue;
+            const npcName = graph.npcs.get(row.targetNpcId)?.name || row.targetNpcId;
+            // Never include the evidence quote, target's account or their actual
+            // authorization in this label. A conjecture may be completely wrong.
+            const claim = {
+                knows: `认为${npcName}已知道此事`,
+                unaware: `以为${npcName}还不知情`,
+                pretending: `怀疑${npcName}在装作不知`,
+                unsure: `拿不准${npcName}是否知道此事`
+            }[row.stance];
+            if (!claim) continue;
+            explicit.add(row.targetNpcId);
+            awareOthers.push({
+                npcId: row.targetNpcId, npcName, relation: 'belief', stance: row.stance, floor: row.observedAtMsg,
+                label: `第${row.observedAtMsg}楼本人${claim}，仅属本人判断`
+            });
+        }
         for (const otherId of others) {
-            const bEdges = graph.knowledgeEdges.get(otherId);
-            const bEdge = bEdges?.get(factId);
+            if (explicit.has(otherId)) continue;
+            const otherEdge = graph.knowledgeAt ? graph.knowledgeAt(otherId, factId, maxMsg)
+                : graph.knowledgeEdges.get(otherId)?.get(factId);
+            const bEdge = otherEdge?.forgotten || otherEdge?.confidence === 0 ? null : otherEdge;
             const otherName = graph.npcs.get(otherId)?.name || otherId;
 
             // 规则 1：A 告诉过 B（B 对 f 的边是 HEARSAY/RUMOR_FALSE 且 sourceNpc === A 且 <= currentMsgId）
@@ -995,7 +1015,9 @@ export function deriveSecondOrderAwareness({
                     npcName: otherName,
                     relation: 'told_by_other',
                     floor: aLearned,
-                    label: `${otherName}也知道：${otherName}告诉过你，第${aLearned}楼`
+                    label: aEdge.distortedContent || aEdge.sourceType === 'RUMOR_FALSE'
+                        ? `第${aLearned}楼${otherName}向你说过这个版本，不代表对方掌握实情`
+                        : `${otherName}也知道：${otherName}告诉过你，第${aLearned}楼`
                 });
                 continue;
             }

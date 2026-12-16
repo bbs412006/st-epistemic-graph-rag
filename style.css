@@ -3512,3 +3512,49 @@
     .egm-mx-workspace .egm-mx-cell { min-height: 40px; }
     .egm-mx-workspace .egm-matrix-detail { position: sticky; bottom: 0; z-index: 6; padding: 10px; }
 }
+
+/* Per-role motivations and private, dated states. */
+.egm-role-state-list {
+    max-height: 260px;
+    overflow: auto;
+}
+.egm-role-state-row {
+    display: flex;
+    gap: 8px;
+    justify-content: space-between;
+    align-items: flex-start;
+    padding: 9px 0;
+    border-top: 1px solid var(--egm-border);
+    overflow-wrap: anywhere;
+}
+.egm-role-state-row small,
+.egm-role-state-row details {
+    font-size: 12px;
+    opacity: .85;
+}
+.egm-role-state-row summary { cursor: pointer; }
+.egm-role-state-row button { flex: none; }
+.egm-role-state-form {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    gap: 8px;
+    margin-top: 8px;
+}
+.egm-role-state-form .egm-meta-field,
+.egm-role-state-form .text_pole { min-width: 0; width: 100%; }
+.egm-role-state-wide { grid-column: 1 / -1; }
+@media (max-width: 640px) {
+    .eg-memory-panel [data-wb="npcRoleStatesBox"] .menu_button { min-height: 38px; }
+}
+
+.eg-memory-panel .egm-mx-belief {
+    margin: 8px 0;
+    padding: 8px 10px;
+    border: 1px solid var(--egm-border);
+    border-radius: 10px;
+    overflow-wrap: anywhere;
+}
+.eg-memory-panel .egm-mx-belief summary { cursor: pointer; padding: 5px 0; font-weight: 600; }
+.eg-memory-panel .egm-mx-belief .egm-settings-grid { margin-top: 10px; }
+.eg-memory-panel .egm-mx-belief textarea { min-width: 0; max-width: 100%; }
+.eg-memory-panel .egm-mx-belief button { min-height: 38px; margin-top: 8px; }

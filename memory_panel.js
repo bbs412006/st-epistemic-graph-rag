@@ -408,6 +408,36 @@ function memoriesTabHtml() {
             </div>
           </div>
 
+          <div class="egm-settings-card egm-profile-card" data-wb="npcRoleStatesBox">
+            <div class="egm-profile-head">
+              <strong class="egm-section-title">角色心境与目标</strong>
+              <span class="egm-ta-pill is-info">仅本人视角</span>
+            </div>
+            <div class="egm-hint-text">同类新记录从本楼起生效。只在相关场景提示，认知盲区仅供作者核对，永不发送。</div>
+            <div class="egm-role-state-list" data-wb="npcRoleStatesList"></div>
+            <div class="egm-role-state-form">
+              <label class="egm-meta-field"><span>类别 · 默认有效楼数</span>
+                <select class="text_pole" data-role-state="kind">
+                  <option value="goal">当前目标 · 30</option>
+                  <option value="motivation">长期动机 · 120</option>
+                  <option value="concern">顾虑 · 16</option>
+                  <option value="question">未解疑点 · 48</option>
+                  <option value="intent">行动意图 · 6</option>
+                  <option value="concealment">隐瞒事项 · 24</option>
+                  <option value="emotion">情绪余波 · 6</option>
+                  <option value="blindspot">认知盲区 · 长期</option>
+                </select>
+              </label>
+              <label class="egm-meta-field"><span>楼数 · 0 为长期</span>
+                <input type="number" min="0" max="9999" step="1" class="text_pole" data-role-state="ttl" placeholder="使用默认">
+              </label>
+              <label class="egm-meta-field egm-role-state-wide"><span>此刻的想法或目标</span>
+                <input type="text" class="text_pole" maxlength="120" data-role-state="content" placeholder="例如，想在离站前找回车票">
+              </label>
+              <button type="button" class="menu_button egm-btn-sm egm-btn-primary egm-role-state-wide" data-action="saveRoleState">从本楼起更新</button>
+            </div>
+          </div>
+
           <div class="egm-settings-card egm-profile-card" data-wb="npcCommitmentsBox">
             <div class="egm-profile-head">
               <strong class="egm-section-title">待兑现约定 / 伏笔（主动唤醒）</strong>
@@ -1541,6 +1571,30 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
                   </div>`).join('')
                 : '<div class="egm-hint-text" style="margin:0;">暂无单向主观关系记录。</div>';
         }
+        const stateList = panel.querySelector('[data-wb="npcRoleStatesList"]');
+        const blocked = !state.hasChat || state.running || !selectedNpcId;
+        const stateButton = panel.querySelector('[data-action="saveRoleState"]');
+        if (stateButton) stateButton.disabled = Boolean(blocked);
+        if (stateList) {
+            const records = Array.isArray(inspected?.roleStates) ? inspected.roleStates : [];
+            const source = row => row.source === 'story' ? '正文' + (row.segment ? ' · 段 ' + (row.segment + 1) : '') : '手动';
+            stateList.innerHTML = records.length ? records.map(row => {
+                const active = row.status === 'active';
+                const status = active ? (row.expiresAt ? '至第 ' + (row.expiresAt - 1) + ' 楼' : '长期')
+                    : row.status === 'expired' ? '已到期' : '已结束';
+                const prior = row.history || [];
+                return `<div class="egm-role-state-row">
+                  <div><strong>${escapeHtml(row.label)}</strong>
+                    <small>第 ${row.floor} 楼 · ${source(row)} · ${status}</small>
+                    <div>${escapeHtml(row.content)}</div>
+                    ${prior.length ? `<details><summary>前 ${prior.length} 次变更</summary>${prior.slice().reverse().map(p =>
+                        `<div>第 ${p.floor} 楼 · ${source(p)} · ${p.resolved ? '结束' : escapeHtml(p.content)}</div>`
+                    ).join('')}</details>` : ''}
+                  </div>
+                  ${active ? `<button type="button" class="menu_button egm-btn-sm" data-action="resolveRoleState" data-kind="${escapeHtml(row.kind)}" ${blocked ? 'disabled' : ''}>结束</button>` : ''}
+                </div>`;
+            }).join('') : '<div class="egm-hint-text">尚无心境记录。</div>';
+        }
         const cmtListNode = panel.querySelector('[data-wb="npcCommitmentsList"]');
         if (cmtListNode) {
             const cmts = Array.isArray(inspected?.commitments) ? inspected.commitments : [];
@@ -1988,6 +2042,30 @@ async function saveApisFromPanel(noticeText = '✓ 接口设置已保存', onlyK
     setNotice(noticeText, 'ok');
 }
 
+const beliefLabels = {knows:'认为对方知道',unaware:'以为对方不知道',pretending:'怀疑对方装作不知',unsure:'拿不准',clear:'清除此判断'};
+
+function beliefPanel(npcId,factId,asOf,state,keys,item) {
+    const targets = state.inspector.npcs.filter(n=>n.id!==npcId);
+    if (!targets.length || !actions.beliefsFor) return '';
+    const beliefs = actions.beliefsFor(npcId,factId,asOf ?? Infinity);
+    const previous = beliefs.map(r=>`<li>第 ${r.observedAtMsg} 楼 · 对${escapeHtml(r.targetNpcId)} · ${escapeHtml(beliefLabels[r.stance])}<br>${escapeHtml(r.evidence)}</li>`).join('');
+    const list = previous ? `<ul>${previous}</ul>` : '';
+    if (asOf !== null) return list && '<b>当时对他人知情的判断</b>'+list;
+    const on = state.settings?.recallV2?.theoryOfMind !== false;
+    return `<details class="egm-mx-proof egm-mx-belief">
+      <summary>他人是否知情 · 本人判断（${beliefs.length}）</summary>
+      <small>只记录${escapeHtml(npcId)}的判断，不改变对方的知情权。${on?'依据仅供作者核查。':'二阶认知注入已关闭。'}</small>
+      ${list}
+      <div class="egm-settings-grid">
+        <label class="egm-meta-field">对方<select class="text_pole" data-belief-field="targetNpcId">${targets.map(n=>`<option value="${escapeHtml(n.id)}">${escapeHtml(n.name || n.id)}</option>`).join('')}</select></label>
+        <label class="egm-meta-field">判断<select class="text_pole" data-belief-field="stance">${Object.entries(beliefLabels).map(([id,text])=>`<option value="${id}">${text}</option>`).join('')}</select></label>
+        <label class="egm-meta-field">判断形成楼层<input class="text_pole" data-belief-field="observedAtMsg" type="number" min="${item.cell.learnedAtMsg}" max="${item.maxFloor}" value="${item.maxFloor}"></label>
+      </div>
+      <label class="egm-meta-field">判断依据<textarea class="text_pole" data-belief-field="evidence" maxlength="160" rows="2" placeholder="例如，对方刻意岔开了关于信封的话题"></textarea></label>
+      <button type="button" class="menu_button egm-btn-sm egm-btn-primary" data-action="saveMatrixBelief" ${keys}>记录判断</button>
+    </details>`;
+}
+
 function knowledgeStamp(item) {
     // Keep the edited identity in memory. A different swipe can reuse both IDs.
     if (!item) return '';
@@ -2232,6 +2310,45 @@ async function handleClick(event) {
             await actions.deleteNpcRelation(selectedNpcId, target);
             setNotice(`已删除「${selectedNpcId} → ${target}」关系`, 'muted');
             refreshMemoryPanel();
+            return;
+        }
+        if (action === 'saveRoleState' || action === 'resolveRoleState') {
+            if (!selectedNpcId || !actions?.saveRoleState) return;
+            const npcId = selectedNpcId;
+            const chatId = actions.getState()?.inspector?.chatId;
+            const resolve = action === 'resolveRoleState';
+            const contentEl = panel.querySelector('[data-role-state="content"]');
+            const ttlEl = panel.querySelector('[data-role-state="ttl"]');
+            const kind = resolve ? button.dataset.kind : panel.querySelector('[data-role-state="kind"]').value;
+            const content = contentEl.value.trim();
+            const rawTtl = ttlEl.value.trim();
+            if (!resolve && (!content || content.length > 120 || /[<>{}]/.test(content))) {
+                setNotice('请填写 1–120 字的纯文本心境，避免使用尖括号和大括号。','warn');
+                return;
+            }
+            if (!resolve && (ttlEl.validity?.badInput || (rawTtl && !/^\d{1,4}$/.test(rawTtl)))) {
+                setNotice('楼数请留空或填 0 至 9999 的整数。','warn');
+                return;
+            }
+            button.disabled = true;
+            try {
+                const ok = await actions.saveRoleState(npcId, resolve
+                    ? { kind, action:'resolve' }
+                    : { kind, content, ...(rawTtl && { ttl:Number(rawTtl) }) });
+                if (chatId !== actions.getState()?.inspector?.chatId || npcId !== selectedNpcId) return;
+                if (!ok) {
+                    setNotice('心境未保存，请检查当前楼层和记忆任务。','warn');
+                    return;
+                }
+                if (!resolve && contentEl.value.trim() === content && ttlEl.value.trim() === rawTtl) {
+                    contentEl.value = '';
+                    ttlEl.value = '';
+                }
+                setNotice(resolve ? '心境已结束，保留之前的记录。' : '心境已保存。','ok');
+            } finally {
+                button.disabled = false;
+                refreshMemoryPanel();
+            }
             return;
         }
         if (action === 'addCommitment') {
@@ -2685,7 +2802,7 @@ async function handleClick(event) {
             setNotice(onlyRated ? `✓ 已导出 ${qCount} 条评分召回用例` : `✓ 已导出日志（含 ${qCount} 条召回记录）`, 'ok');
             return;
         }
-        if (['matrixCell','openMatrixGrant','matrixGrant','matrixRevoke','matrixForget'].includes(action)) {
+        if (['matrixCell','openMatrixGrant','matrixGrant','matrixRevoke','matrixForget','saveMatrixBelief'].includes(action)) {
             const factId = button.dataset.factId;
             const curState = actions.getState();
             const liveChatId = curState?.inspector?.chatId || '';
@@ -2722,6 +2839,7 @@ async function handleClick(event) {
                 const keys = `data-chat-id="${escapeHtml(liveChatId)}" data-npc-id="${escapeHtml(npcId)}" data-fact-id="${escapeHtml(factId)}"`;
                 detail.innerHTML = `<div class="egm-mx-detail-inner">
                     <strong>${escapeHtml(npcId)}</strong>${evidence}
+                    ${known && item ? beliefPanel(npcId,factId,matrixFilters.asOf,curState,keys,item) : ''}
                     <div class="egm-actions">
                     ${!historical && !f.sourceDeleted ? `<button class="menu_button egm-btn-sm" type="button" data-action="openMatrixGrant" ${keys}>${known?'编辑知情':'重新授权'}</button>` : ''}
                     ${!historical && !f.sourceDeleted && known ? `<button class="menu_button egm-btn-sm" type="button" data-action="matrixForget" ${keys}>从当前楼忘记</button>
@@ -2736,7 +2854,19 @@ async function handleClick(event) {
             const edit = matrixEdits.get(detail);
             const stale = () => setNotice('该记录或分支已经发生变化，请重新打开详情。','warn');
             if (!edit || edit.factId !== factId) return stale();
-            if (action === 'matrixGrant') {
+            if (action === 'saveMatrixBelief') {
+                if (!npcId || edit.selected !== npcId || knowledgeStamp(item)!==edit.stamp) return stale();
+                const field = k => String(detail.querySelector('[data-belief-field="'+k+'"]')?.value ?? '').trim();
+                const targetNpcId=field('targetNpcId'), stance=field('stance'), evidence=field('evidence');
+                const observedAtMsg=Number(field('observedAtMsg'));
+                if (!targetNpcId || !Object.hasOwn(beliefLabels,stance) || (stance!=='clear' && !evidence))
+                    return setNotice('请选择对方并填写判断依据。','warn');
+                if (!field('observedAtMsg') || !Number.isInteger(observedAtMsg) || observedAtMsg < item.cell.learnedAtMsg || observedAtMsg>item.maxFloor)
+                    return setNotice('判断形成时间应在本人获知与当前楼之间。','warn');
+                const ok = await actions.setBelief(npcId,factId,{targetNpcId,stance,evidence,observedAtMsg});
+                if (!ok) return setNotice('记录未写入，请核对分支和依据。','warn');
+                setNotice(stance==='clear'?'已清除此判断。':'已保存主观判断，对方知情权不变。','ok');
+            } else if (action === 'matrixGrant') {
                 const value = key => String(detail.querySelector('[data-grant-field="'+key+'"]')?.value || '').trim();
                 const dest = value('npcId');
                 if (!dest) return setNotice('请选择目标角色。','warn');

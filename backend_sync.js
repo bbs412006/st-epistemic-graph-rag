@@ -33,6 +33,10 @@ export function stripEmbeddingsFromSerialized(serialized) {
         ...(Array.isArray(serialized._staleInline) && serialized._staleInline.length
             ? { _staleInline: serialized._staleInline.map(([floor, hashes]) => [floor, [...hashes]]) } : {}),
         factSeq: Number.isFinite(serialized.factSeq) ? serialized.factSeq : 0,
+        ...(Array.isArray(serialized.beliefObservations) && serialized.beliefObservations.length
+            ? { beliefObservations: serialized.beliefObservations.map(r => ({ ...r })) } : {}),
+        ...(Array.isArray(serialized.roleStates) && serialized.roleStates.length
+            ? { roleStates: serialized.roleStates.map(r => ({ ...r })) } : {}),
         ...(Array.isArray(serialized.excludedNpcs) && serialized.excludedNpcs.length ? {excludedNpcs:serialized.excludedNpcs.map(n=>({...n,aliases:[...(n.aliases||[])]}))} : {}),
         npcs: Array.isArray(serialized.npcs) ? serialized.npcs.map(([k, v]) => [k, v ? { ...v } : v]) : [],
         entities: Array.isArray(serialized.entities) ? serialized.entities.map(([k, arr]) => [k, Array.isArray(arr) ? [...arr] : []]) : [],
@@ -77,6 +81,9 @@ export function stripEmbeddingsFromSerialized(serialized) {
                         snap && typeof snap === 'object'
                             ? {
                                 ...snap,
+                                ...(Array.isArray(snap.beliefObservations)
+                                    ? { beliefObservations: snap.beliefObservations.map(r => ({ ...r })) } : {}),
+                                ...(Array.isArray(snap.roleStates) ? { roleStates: snap.roleStates.map(r => ({ ...r })) } : {}),
                                 events: Array.isArray(snap.events) ? snap.events.map(([k, v]) => [k, v ? { ...v } : v]) : [],
                                 facts: Array.isArray(snap.facts) ? snap.facts.map(([fid, f]) => [fid, stripFactEmbeddings(f)]) : [],
                                 edges: Array.isArray(snap.edges) ? snap.edges.map(([nid, fid, e]) => [nid, fid, stripEdgeEmbeddings(e)]) : [],
