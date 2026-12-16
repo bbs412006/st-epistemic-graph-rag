@@ -176,6 +176,7 @@ function resetClearConfirm() {
 }
 
 function switchTab(tab, { skipRender = false } = {}) {
+    if (activeTab === 'matrix' && tab !== 'matrix') closeMatrixDetail({ keepEditor: true });
     activeTab = VALID_TABS.has(tab) ? tab : 'memories';
     const panel = root();
     if (!panel) return;
@@ -719,6 +720,7 @@ const emptyMatrixFilters = () => ({ offset: 0, query: '', npcIds: [], asOf: null
 let matrixFilters = emptyMatrixFilters();
 let matrixChatId = '';
 let matrixSearchTimer = null;
+let matrixToolsOpen = false;
 
 function matrixTabHtml() {
     return `<section class="egm-tabpanel" data-tabpanel="matrix" role="tabpanel" hidden>${matrixWorkspaceHtml()}</section>`;
@@ -728,48 +730,59 @@ function matrixWorkspaceHtml() {
     const options = dict => Object.entries(dict).map(([key, label]) => `<option value="${key}">${label}</option>`).join('');
     return `<section class="egm-settings-card egm-mx-workspace">
         <div class="egm-matrix-head">
-          <h3 class="egm-section-title">知情矩阵</h3>
-          <div class="egm-mx-view-switch" role="group" aria-label="矩阵视图">
-            <button type="button" class="egm-pill-btn" data-action="setMatrixView" data-matrix-view="cards">按事实卡片</button>
-            <button type="button" class="egm-pill-btn" data-action="setMatrixView" data-matrix-view="table">矩阵表</button>
+          <h3 class="egm-section-title">知情边界矩阵<span>（谁知道什么）</span></h3>
+          <div class="egm-actions egm-matrix-controls">
+            <div class="egm-mx-view-switch" role="group" aria-label="矩阵视图">
+              <button type="button" class="egm-pill-btn" data-action="setMatrixView" data-matrix-view="cards">按事实卡片</button>
+              <button type="button" class="egm-pill-btn" data-action="setMatrixView" data-matrix-view="table">矩阵表</button>
+            </div>
+            <label class="egm-checkbox-inline"><input type="checkbox" data-wb="matrixOnlySecret">仅秘密</label>
+            <button class="menu_button egm-btn-sm" type="button" data-action="refreshMatrix">刷新</button>
           </div>
+          <button type="button" class="egm-pill-btn egm-mx-toggle" data-action="matrixToggleTools"
+            aria-expanded="false" aria-controls="egm-matrix-filters">筛选与回看</button>
         </div>
-        <div class="egm-mx-time">
-          <div class="egm-mx-line">
-            <label>回看第 <input type="number" inputmode="numeric" min="0" step="1" data-mx="asOf" aria-label="回看楼层"> 楼</label>
-            <button class="egm-pill-btn" type="button" data-action="matrixLatest">回到最新</button>
+        <div class="egm-mx-tools" id="egm-matrix-filters" data-state="matrixTools" hidden>
+          <div class="egm-mx-query">
+            <input class="text_pole" type="search" data-mx="query" autocomplete="off" aria-label="搜索全部记忆" placeholder="搜索事实、角色版本或编号">
+            <select class="text_pole" data-mx="status" aria-label="筛选知情状态">
+              <option value="">全部状态</option>
+              <optgroup label="角色认知">${options(MATRIX_STATUSES)}</optgroup>
+              ${typeof actions?.getMatrixLogState === 'function'
+                  ? `<optgroup label="最近一次生成" data-state="matrixLogOptions">${options(MATRIX_LOG_STATES)}</optgroup>` : ''}
+            </select>
+            <select class="text_pole" data-mx="sort" aria-label="排序">
+              <option value="event">按发生楼 ↓</option>
+              <option value="learned">按获知楼 ↓</option>
+            </select>
           </div>
-          <input type="range" min="0" step="1" data-mx="slider" aria-label="选择回看楼层">
-          <div class="egm-mx-hint" data-state="matrixTimeHint"></div>
+          <div class="egm-mx-time">
+            <label>回看第 <input type="number" class="text_pole" inputmode="numeric" min="0" step="1" data-mx="asOf" aria-label="回看楼层"> 楼</label>
+            <input type="range" min="0" step="1" data-mx="slider" aria-label="选择回看楼层">
+          </div>
+          <details data-state="matrixCompare">
+            <summary>对比人物 <span data-state="matrixNames"></span></summary>
+            <div class="egm-mx-people" data-state="matrixPeople"></div>
+          </details>
         </div>
-        <div class="egm-mx-query">
-          <input class="text_pole" type="search" data-mx="query" autocomplete="off" aria-label="搜索全部记忆" placeholder="搜索事实、角色版本或编号">
+        <div class="egm-mx-line egm-mx-selection" data-state="matrixSelection" hidden>
+          <span data-state="matrixTimeHint" role="status"></span>
+          <button class="egm-pill-btn" type="button" data-action="matrixLatest">回到最新</button>
           <button class="egm-pill-btn" type="button" data-action="matrixReset">重置</button>
         </div>
-        <div class="egm-mx-selects">
-          <select class="text_pole" data-mx="status" aria-label="筛选知情状态">
-            <option value="">全部状态</option>
-            <optgroup label="角色认知">${options(MATRIX_STATUSES)}</optgroup>
-            ${typeof actions?.getMatrixLogState === 'function'
-                ? `<optgroup label="最近一次生成" data-state="matrixLogOptions">${options(MATRIX_LOG_STATES)}</optgroup>` : ''}
-          </select>
-          <select class="text_pole" data-mx="sort" aria-label="排序">
-            <option value="event">按发生楼 ↓</option>
-            <option value="learned">按获知楼 ↓</option>
-          </select>
-        </div>
-        <div class="egm-mx-line">
-          <label class="egm-checkbox-inline"><input type="checkbox" data-wb="matrixOnlySecret"> 仅秘密</label>
-          <button class="egm-pill-btn" type="button" data-action="refreshMatrix">刷新</button>
-        </div>
-        <details data-state="matrixCompare">
-          <summary>对比人物 <span data-state="matrixNames"></span></summary>
-          <div class="egm-mx-hint">可多选。保留任一所选人物匹配的事实。</div>
-          <div class="egm-mx-people" data-state="matrixPeople"></div>
-        </details>
-        <div class="egm-mx-line">
-          <span data-state="matrixCount" role="status"></span>
-          <span data-state="matrixPager"></span>
+        <div class="egm-mx-line egm-mx-meta">
+          <div class="egm-matrix-legend" aria-label="知情来源图例">
+            <span class="egm-mx-dot is-actor">亲历</span>
+            <span class="egm-mx-dot is-witness">目击</span>
+            <span class="egm-mx-dot is-hearsay">听传/失真</span>
+            <span class="egm-mx-dot is-inferred">推测</span>
+            <span class="egm-mx-dot is-rumor">谣言</span>
+            <span class="egm-mx-dot is-none">未知</span>
+          </div>
+          <div class="egm-mx-line egm-mx-pages">
+            <span data-state="matrixCount" role="status"></span>
+            <span data-state="matrixPager"></span>
+          </div>
         </div>
         <div class="egm-matrix-wrap" data-state="matrixTable"></div>
         <div data-state="matrixPager" class="egm-mx-bottom"></div>
@@ -2242,7 +2255,7 @@ function beliefPanel(npcId,factId,asOf,state,keys,item) {
     const list = previous ? `<ul>${previous}</ul>` : '';
     if (asOf !== null) return list && '<b>当时对他人知情的判断</b>'+list;
     const on = state.settings?.recallV2?.theoryOfMind !== false;
-    return `<details class="egm-mx-proof egm-mx-belief">
+    return `<details class="egm-mx-belief">
       <summary>他人是否知情 · 本人判断（${beliefs.length}）</summary>
       <small>只记录${escapeHtml(npcId)}的判断，不改变对方的知情权。${on?'依据仅供作者核查。':'二阶认知注入已关闭。'}</small>
       ${list}
@@ -2265,6 +2278,22 @@ function knowledgeStamp(item) {
         cell?.confidence,cell?.status]);
 }
 const matrixEdits = new WeakMap();
+
+function closeMatrixDetail({ keepEditor = false, detail = root()?.querySelector('[data-state="matrixDetail"]') } = {}) {
+    if (!detail) return;
+    // Don't bring an old read-only sheet back over results after a log jump.
+    // An open grant or belief editor can still be resumed in the same chat.
+    if (keepEditor && (detail.querySelector?.('.egm-mx-grant-box') || detail.querySelector?.('.egm-mx-belief')?.open)) return;
+    detail.hidden = true;
+    detail.innerHTML = '';
+    matrixEdits.delete(detail);
+    matrixDetailChatId = '';
+}
+
+function matrixDetailBar(title) {
+    return `<div class="egm-mx-detail-bar"><div>${title}</div>
+        <button class="egm-pill-btn" type="button" data-action="closeMatrixDetail">关闭</button></div>`;
+}
 
 function matrixGrantForm(detail, state, factId, requested, fallback) {
     const npcs = state?.inspector?.npcs || [];
@@ -2290,22 +2319,22 @@ function matrixGrantForm(detail, state, factId, requested, fallback) {
     const types = ['WITNESS','ACTOR','HEARSAY','INFERRED','RUMOR_FALSE'];
     const type = prior?.sourceType || (current > floor ? 'HEARSAY' : 'WITNESS');
     detail.hidden = false;
+    detail.scrollTop = 0;
     detail.innerHTML = `<div class="egm-mx-detail-inner egm-mx-grant-box">
-        <strong>${prior ? '更新知情记录' : '授予角色知情'} · 事件发生于第 ${escapeHtml(String(floor))} 楼</strong>
+        ${matrixDetailBar(`<strong>${prior ? '更新知情记录' : '授予角色知情'}</strong> · 第 ${escapeHtml(String(floor))} 楼`)}
         <p>${escapeHtml(f.content)}</p>
         <div class="egm-settings-grid">
           <label class="egm-meta-field">目标角色<select class="text_pole" data-grant-field="npcId">${speakerOptions(selected)}</select></label>
           <label class="egm-meta-field">知情来源<select class="text_pole" data-grant-field="sourceType">${types.map(t =>
             `<option value="${t}" ${type === t ? 'selected' : ''}>${escapeHtml(sourceTypeLabel(t))}</option>`).join('')}</select></label>
-          <label class="egm-meta-field">获知楼层<input type="number" class="text_pole" min="${floor}" max="${current}" step="1" data-grant-field="learnedAtMsg" value="${prior?.learnedAtMsg ?? current}"></label>
           <label class="egm-meta-field">消息来自<select class="text_pole" data-grant-field="sourceNpc"><option value="">未指定</option>${speakerOptions(prior?.sourceNpc,selected)}</select></label>
           <label class="egm-meta-field">可信度（0–1）<input type="number" class="text_pole" min="0" max="1" step="any" data-grant-field="confidence" value="${prior?.confidence ?? ''}" placeholder="按来源默认"></label>
+          <label class="egm-meta-field">获知楼层<input type="number" class="text_pole" min="${floor}" max="${current}" step="1" data-grant-field="learnedAtMsg" value="${prior?.learnedAtMsg ?? current}"></label>
+          ${prior ? '<label class="egm-meta-field">修改方式<select class="text_pole" data-grant-field="mode"><option value="replace">更正原有证词</option><option value="append">追加一次获知</option></select></label>' : ''}
         </div>
-        ${prior ? '<label class="egm-meta-field">修改方式<select class="text_pole" data-grant-field="mode"><option value="replace">更正原有证词</option><option value="append">追加一次获知，保留此前版本</option></select></label>' : ''}
         <label class="egm-meta-field">本人获知的内容（留空会获得完整事实）<textarea class="text_pole" data-grant-field="distortedContent" rows="2">${escapeHtml(prior?.distortedContent || '')}</textarea></label>
-        <small>${prior ? '已填入原有记录。请核对来源与获知时间。' : '默认从当前楼起知情，按实际发生时间修改。'}手动授权会覆盖该角色的撤销标记。</small>
-        <div class="egm-actions"><button type="button" class="menu_button egm-btn-sm egm-btn-primary" data-action="matrixGrant" data-chat-id="${escapeHtml(matrixDetailChatId)}" data-fact-id="${escapeHtml(factId)}">确认授予知情</button>
-        <button type="button" class="menu_button egm-btn-sm" data-action="closeMatrixDetail">取消</button></div></div>`;
+        <small>${prior ? '追加获知会保留原证词。' : '默认从当前楼起知情。'}手动授权会覆盖撤销标记。</small>
+        <div class="egm-actions"><button type="button" class="menu_button egm-btn-sm egm-btn-primary" data-action="matrixGrant" data-chat-id="${escapeHtml(matrixDetailChatId)}" data-fact-id="${escapeHtml(factId)}">${prior?'保存修改':'确认授予知情'}</button></div></div>`;
     matrixEdits.set(detail,{selected, factId, floor, current, fallback, stamp:knowledgeStamp(item)});
     detail.scrollIntoView?.({block:'nearest'});
 }
@@ -2784,6 +2813,7 @@ async function handleClick(event) {
         if (action?.startsWith('matrix') && matrixAction(action, button)) return;
         if (action === 'setMatrixView') {
             const nextView = button.dataset.matrixView === 'table' ? 'table' : 'cards';
+            closeMatrixDetail({ keepEditor: true });
             matrixViewMode = nextView;
             renderMatrixTab();
             return;
@@ -3045,9 +3075,7 @@ async function handleClick(event) {
             const detail = panel?.querySelector('[data-state="matrixDetail"]');
             if (!factId || !detail) return;
             if (targetChatId && liveChatId !== targetChatId) {
-                detail.hidden = true;
-                detail.innerHTML = '';
-                matrixDetailChatId = '';
+                closeMatrixDetail({ detail });
                 setNotice('聊天已切换，请重新选择。', 'warn');
                 renderMatrixTab();
                 return;
@@ -3057,12 +3085,6 @@ async function handleClick(event) {
             const historical = matrixFilters.asOf !== null;
             if (historical && action !== 'matrixCell') return;
             const item = actions.inspectKnowledge?.(npcId, factId, matrixFilters.asOf);
-            const close = () => {
-                detail.hidden = true;
-                detail.innerHTML = '';
-                matrixEdits.delete(detail);
-                matrixDetailChatId = '';
-            };
             if (action === 'matrixCell') {
                 if (!npcId || (actions.inspectKnowledge && !item?.cell)) return;
                 const f = item?.fact ?? fallback, c = item?.cell;
@@ -3073,13 +3095,13 @@ async function handleClick(event) {
                 const known = c && !['revoked','forgotten','invalid','unknown'].includes(c.status);
                 const keys = `data-chat-id="${escapeHtml(liveChatId)}" data-npc-id="${escapeHtml(npcId)}" data-fact-id="${escapeHtml(factId)}"`;
                 detail.innerHTML = `<div class="egm-mx-detail-inner">
-                    <strong>${escapeHtml(npcId)}</strong>${evidence}
+                    ${evidence}
                     ${known && item ? beliefPanel(npcId,factId,matrixFilters.asOf,curState,keys,item) : ''}
                     <div class="egm-actions">
                     ${!historical && !f.sourceDeleted ? `<button class="menu_button egm-btn-sm" type="button" data-action="openMatrixGrant" ${keys}>${known?'编辑知情':'重新授权'}</button>` : ''}
                     ${!historical && !f.sourceDeleted && known ? `<button class="menu_button egm-btn-sm" type="button" data-action="matrixForget" ${keys}>从当前楼忘记</button>
                     <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="matrixRevoke" ${keys}>更正为从未知晓</button>` : ''}
-                    <button class="menu_button egm-btn-sm" type="button" data-action="closeMatrixDetail">关闭</button></div></div>`;
+                    </div></div>`;
                 matrixEdits.set(detail,{stamp:knowledgeStamp(item),selected:npcId,factId});
                 detail.scrollIntoView?.({block:'nearest'});
                 return;
@@ -3134,14 +3156,12 @@ async function handleClick(event) {
                     setNotice(`✓ 已更正「${npcId}」的知情记录`, 'ok');
                 }
             }
-            close();
+            closeMatrixDetail({ detail });
             refreshMemoryPanel();
             return;
         }
         if (action === 'closeMatrixDetail') {
-            const detail = root()?.querySelector('[data-state="matrixDetail"]');
-            if (detail) { detail.hidden = true; detail.innerHTML = ''; }
-            matrixDetailChatId = '';
+            closeMatrixDetail();
             return;
         }
         if (action === 'auditMemory') {
@@ -3942,6 +3962,7 @@ function resetMatrixSession(chatId) {
     matrixChatId = chatId || '';
     matrixFilters = emptyMatrixFilters();
     matrixOnlySecret = false;
+    matrixToolsOpen = false;
 }
 
 function changeMatrixFilters(patch, { scroll = false } = {}) {
@@ -3949,9 +3970,7 @@ function changeMatrixFilters(patch, { scroll = false } = {}) {
     matrixSearchTimer = null;
     Object.assign(matrixFilters, { offset: 0 }, patch);
     if (matrixFilters.asOf !== null && matrixLogLabel(matrixFilters.status)) matrixFilters.status = '';
-    const detail = root()?.querySelector('[data-state="matrixDetail"]');
-    if (detail) { detail.hidden = true; detail.innerHTML = ''; }
-    matrixDetailChatId = '';
+    closeMatrixDetail();
     renderMatrixTab();
     const wrap = root()?.querySelector('[data-state="matrixTable"]');
     if (wrap) wrap.scrollTop = 0;
@@ -3960,7 +3979,11 @@ function changeMatrixFilters(patch, { scroll = false } = {}) {
 
 function matrixAction(action, button) {
     const { npcId, factId, logId } = button.dataset;
-    if (action === 'matrixFocusRole' || action === 'matrixFromLog') {
+    if (action === 'matrixToggleTools') {
+        closeMatrixDetail({ keepEditor: true });
+        matrixToolsOpen = !matrixToolsOpen;
+        syncMatrixTools(root());
+    } else if (action === 'matrixFocusRole' || action === 'matrixFromLog') {
         const match = action === 'matrixFromLog' ? actions?.resolveLogMatrixCell?.(logId, npcId, factId) : button.dataset;
         if (!match) {
             setNotice('日志与当前分支或角色认知已不匹配，无法定位。', 'warn');
@@ -3968,6 +3991,7 @@ function matrixAction(action, button) {
         }
         matrixFilters = { ...emptyMatrixFilters(), npcIds: [npcId], query: match.shortId || factId || '' };
         matrixOnlySecret = false;
+        matrixToolsOpen = false;
         switchTab('matrix', { skipRender: true });
         changeMatrixFilters({});
     } else if (action === 'matrixOpenRole') {
@@ -3990,6 +4014,7 @@ function matrixAction(action, button) {
         changeMatrixFilters({ asOf: null });
     } else if (action === 'matrixReset') {
         matrixOnlySecret = false;
+        root().querySelector('[data-state="matrixCompare"]').open = false;
         changeMatrixFilters(emptyMatrixFilters());
     } else return false;
     return true;
@@ -4035,6 +4060,19 @@ function matrixSourceText(c) {
     return '听闻';
 }
 
+// Keep the original one-character key. The full source, date and delivery
+// status stay available in the accessible name and the touch detail.
+function matrixSourceMark(c, card) {
+    if (!c || c.status === 'unknown') return card ? '未知' : '·';
+    const state = {historical:'旧', disputed:'冲', revoked:'撤', forgotten:'忘', invalid:'失效'}[c.status];
+    if (state) return card ? matrixStatusLabel(c.status) : state;
+    if (c.sourceType === 'RUMOR_FALSE') return '谣';
+    if (c.sourceType === 'INFERRED') return '推';
+    if (c.sourceType === 'ACTOR') return '亲';
+    if (c.sourceType === 'WITNESS') return '目';
+    return c.distortedContent || c.distorted ? '传*' : '传';
+}
+
 // Render the selected branch only. No extra graph walk for cells outside the open detail.
 function matrixEvidenceHtml(f, npcId, c, { history = [], chain = [] } = {}) {
     const esc = escapeHtml;
@@ -4046,33 +4084,63 @@ function matrixEvidenceHtml(f, npcId, c, { history = [], chain = [] } = {}) {
     const version = edge => edge.forgotten ? '' : edge.distortedContent || f.content || '';
     const note = [f.storyTime, f.location, f.sourceKind, f.shortId].filter(Boolean).join(' · ');
     const log = matrixFilters.asOf === null && matrixLogLabel(c?.logStatus);
-    return `<div class="egm-mx-proof">
-      <div class="egm-mx-hint">发生于${floor(f.messageId)}${note ? ' · ' + esc(note) : ''}</div>
-      <div><b>客观记录</b><p>${esc(f.content)}</p></div>
-      ${f.anchor ? `<details><summary>原文依据</summary><p>${esc(f.anchor)}</p></details>` : ''}
+    const title = `<strong>${esc(npcId)}</strong> · ${floor(f.messageId)}
+        <span class="egm-mx-dot ${matrixSourceClass(c)}">${esc(available ? source(c) : status)}</span>`;
+    const different = available && version(c) !== f.content;
+    return `${matrixDetailBar(title)}<div class="egm-mx-proof">
       <div class="egm-mx-subjective">
-        <b>${esc(npcId)} 的认知 · ${esc(status)}</b>
-        ${available ? `<p>${esc(version(c))}</p>
-          <div class="egm-mx-hint">${floor(c.learnedAtMsg)}获知 · ${esc(source(c))}${confidence(c)}${c.manual ? ' · 手动授予' : ''}</div>`
+        ${available ? `<p>${different ? '<b>本人所知</b>　' : ''}${esc(version(c))}</p>
+          <div class="egm-mx-hint">${floor(c.learnedAtMsg)}获知${confidence(c)}${c.manual ? ' · 手动授予' : ''}${c.status && c.status !== 'active' ? ' · '+esc(status) : ''}</div>`
           : '<p>当前没有可用于该角色召回的版本。</p>'}
+        ${!available || different ? `<p><b>客观记录</b>　${esc(f.content)}</p>` : ''}
         ${available && c.conflictRumor ? `<p>冲突说法 · ${floor(c.conflictRumor.learnedAtMsg)}来自${esc(c.conflictRumor.sourceNpc || '他人')}<br>${esc(c.conflictRumor.distortedContent || '未记录内容')}</p>` : ''}
         ${available && c.noticedCue ? `<p>察觉线索 · ${esc(c.noticedCue)}</p>` : ''}
         ${available && c.basisFactIds?.length ? `<p>推断依据 · ${esc(c.basisFactIds.join('、'))}</p>` : ''}
       </div>
-      ${chain.length ? `<details open><summary>传播路径</summary>
+      <details class="egm-mx-records">
+        <summary>知情经过${chain.length > 1 ? '与传播路径' : ''}${history.length ? '（'+history.length+' 条）' : ''}</summary>
+        <div class="egm-mx-hint">发生于${floor(f.messageId)}${note ? ' · ' + esc(note) : ''}</div>
+        ${f.anchor ? `<p><b>原文依据</b>　${esc(f.anchor)}</p>` : ''}
+        ${chain.length > 1 ? `<b>传播路径</b>
         <ol class="egm-mx-path">${chain.map(person =>
             `<li><b>${esc(person.npcId || '来源不详')}</b> · ${person.unknown ? '无可核实的来源记录' :
                 esc(source(person)) + ' · ' + floor(person.learnedAtMsg)}${person.distortedContent && !person.unknown ? '<p>' + esc(person.distortedContent) + '</p>' : ''}</li>`
-        ).join('')}</ol></details>` : ''}
-      ${history.length ? `<details><summary>知情经过 · ${history.length} 条</summary>
+        ).join('')}</ol>` : ''}
+        ${history.length ? `<b>历次记录</b>
         <ol class="egm-mx-path">${history.map(edge =>
             `<li><b>${floor(edge.learnedAtMsg)}</b> · ${esc(source(edge))}${edge.forgotten ? '' : confidence(edge)}
               ${edge.manual ? ' · 人工' : ''}${edge.forgotten ? '' : '<p>' + esc(version(edge)) + '</p>'}</li>`
-        ).join('')}</ol></details>` : ''}
-      ${log ? `<div class="egm-mx-log">最近一轮 · ${esc(log)}${Number.isInteger(c.lastUsedFloor) ? ' · 上次使用于' + floor(c.lastUsedFloor) : ''}
-        ${c.logId && typeof showRecallLog === 'function' ? `<button type="button" class="egm-pill-btn" data-action="matrixJumpLog" data-log-id="${esc(c.logId)}">查看日志</button>` : ''}</div>` : ''}
-      ${matrixFilters.asOf === null && available ? `<button class="egm-pill-btn" type="button" data-action="matrixOpenRole" data-npc-id="${esc(npcId)}" data-fact-id="${esc(f.factId)}">查看角色记忆</button>` : ''}
+        ).join('')}</ol>` : ''}
+      </details>
+      ${matrixFilters.asOf === null && available ? `<div class="egm-mx-log">
+        ${log ? `<span>最近一轮 · ${esc(log)}${Number.isInteger(c.lastUsedFloor) ? ' · 上次使用于' + floor(c.lastUsedFloor) : ''}</span>
+        ${c.logId && typeof showRecallLog === 'function' ? `<button type="button" class="egm-pill-btn" data-action="matrixJumpLog" data-log-id="${esc(c.logId)}">查看日志</button>` : ''}` : ''}
+        <button class="egm-pill-btn" type="button" data-action="matrixOpenRole" data-npc-id="${esc(npcId)}" data-fact-id="${esc(f.factId)}">角色记忆</button>
+      </div>` : ''}
     </div>`;
+}
+
+function syncMatrixTools(panel) {
+    const toggle = panel.querySelector('[data-action="matrixToggleTools"]');
+    const state = name => panel.querySelector(`[data-state="${name}"]`);
+    const { query, npcIds, asOf, sort, status } = matrixFilters;
+    const filtered = Boolean(query || npcIds.length || status || sort !== 'event');
+    const historical = asOf !== null;
+    state('matrixTools').hidden = !matrixToolsOpen;
+    toggle.setAttribute('aria-expanded', String(matrixToolsOpen));
+    toggle.classList.toggle('is-active', matrixToolsOpen || historical || filtered);
+    state('matrixSelection').hidden = !matrixToolsOpen && !historical && !filtered;
+    panel.querySelector('[data-action="matrixLatest"]').hidden = !historical;
+    panel.querySelector('[data-action="matrixReset"]').hidden = !filtered && !matrixToolsOpen;
+    const hint = state('matrixTimeHint');
+    const parts = [
+        historical ? `第 ${asOf} 楼 · 只读` : (matrixToolsOpen ? `最新第 ${panel.querySelector('[data-mx="asOf"]').max} 楼` : ''),
+        !matrixToolsOpen && query && '“' + query + '”',
+        !matrixToolsOpen && npcIds.length > 0 && state('matrixNames').textContent,
+        !matrixToolsOpen && (matrixStatusLabel(status) || matrixLogLabel(status)),
+        !matrixToolsOpen && sort === 'learned' && '按获知楼'
+    ].filter(Boolean);
+    hint.textContent = hint.title = parts.join(' · ');
 }
 
 function syncMatrixControls(panel, data) {
@@ -4095,11 +4163,9 @@ function syncMatrixControls(panel, data) {
         control.max = String(max);
         if (control !== document.activeElement || control.type === 'range') control.value = String(active);
     }
-    panel.querySelector('[data-action="matrixLatest"]').disabled = live;
-    state('matrixTimeHint').textContent = live
-        ? `当前分支 · 最新第 ${max} 楼。点击人物查看知情经过。`
-        : `回看至第 ${active} 楼 · 只读。回到最新可调整知情。`;
+    if (!matrixToolsOpen && !selected.length) state('matrixCompare').open = false;
     state('matrixNames').textContent = selected.length ? selected.map(n => n.name || n.id).join('、') : `全部 ${roster.length} 人`;
+    syncMatrixTools(panel);
     const people = state('matrixPeople');
     const choices = [{ id: '', name: '全部' }, ...roster];
     const chips = choices.map(n => {
@@ -4171,20 +4237,24 @@ function renderMatrixTab() {
         const label = matrixSourceText(c);
         const prefix = card ? esc(n.name || n.id) + ' · ' : '';
         const log = live && matrixLogLabel(c?.logStatus);
-        const when = Number.isInteger(c?.learnedAtMsg) ? `#${c.learnedAtMsg}` : '';
-        const extra = [when, log].filter(Boolean).join(' · ');
-        const title = [n.name || n.id, label, when, log].filter(Boolean).join(' · ');
+        const when = Number.isInteger(c?.learnedAtMsg) ? `第 ${c.learnedAtMsg} 楼获知` : '';
+        const title = [n.name || n.id, label, when, log, unknown && live && !f.sourceDeleted && '点击授知情'].filter(Boolean).join(' · ');
         const cls = card ? 'egm-mx-chip' : 'egm-mx-cell';
-        if (unknown && (!live || f.sourceDeleted)) return `<span class="${cls} is-none">${prefix}未知</span>`;
-        return `<button type="button" class="${cls} ${matrixSourceClass(c)} ${unknown ? 'egm-mx-grant-cell' : ''}" data-action="${action}" ${attrs(f,n,c)} title="${esc(title)}" aria-label="${esc(title)}">
-            <span>${prefix}${esc(label)}</span>${extra ? `<small>${esc(extra)}</small>` : ''}</button>`;
+        const mark = prefix + esc(matrixSourceMark(c, card));
+        if (unknown && (!live || f.sourceDeleted)) return `<span class="${cls} is-none" title="${esc(title)}">${mark}</span>`;
+        return `<button type="button" class="${cls} ${matrixSourceClass(c)} ${unknown ? 'egm-mx-grant-cell' : ''}" data-action="${action}" ${attrs(f,n,c)} title="${esc(title)}" aria-label="${esc(title)}">${mark}</button>`;
     };
-    const caption = f => `<div class="egm-mx-card-head">
-        <span class="egm-mx-floor">#${esc(f.messageId)} 楼</span>
-        <span class="egm-mx-hint">${esc(f.shortId || f.factId)}</span>
-        ${f.isSecret ? '<span class="egm-badge egm-badge-secret">秘密</span>' : ''}
-        ${f.sourceDeleted ? '<span class="egm-badge egm-badge-conflict">已失效</span>' : ''}
-    </div>`;
+    const caption = (f,card) => `<span class="egm-mx-floor" title="${esc(f.shortId || f.factId)}">#${esc(f.messageId)}${card?'楼':''}</span>` +
+        (f.isSecret ? (card ? '<span class="egm-badge egm-badge-secret">🔒 秘密</span>' : '<span aria-label="秘密">🔒</span> ') : '') +
+        (f.sourceDeleted ? '<span class="egm-badge egm-badge-conflict">已失效</span> ' : '');
+    const body = (f,card) => {
+        const text = esc(f.content);
+        const heading = card ? '' : caption(f,false);
+        if (f.content.length <= (card ? 100 : 64)) return heading + text;
+        // One local disclosure per long entry. The complete original remains
+        // in the DOM and is still searched and used for grants.
+        return `<details class="egm-mx-long"><summary>${heading}<span class="egm-mx-preview">${esc(Array.from(f.content).slice(0,card?66:32).join(''))}… </span><span class="egm-mx-expand">展开</span><span class="egm-mx-collapse">收起</span></summary>${text}</details>`;
+    };
     if (effectiveView === 'cards') {
         wrap.innerHTML = '<div class="egm-mx-cards">' + facts.map(f => {
             const showUnknown = matrixFilters.npcIds.length || matrixFilters.status === 'unknown';
@@ -4192,8 +4262,8 @@ function renderMatrixTab() {
             const visible = showUnknown ? npcs : known;
             const unknownCount = npcs.length - visible.length;
             return `<article class="egm-mx-card">
-              ${caption(f)}
-              <div class="egm-mx-card-text">${esc(f.content)}</div>
+              <div class="egm-mx-card-head">${caption(f,true)}</div>
+              <div class="egm-mx-card-text">${body(f,true)}</div>
               <div class="egm-mx-card-chips">
                 ${visible.map(n => cell(f, n, true)).join('')}
                 ${unknownCount > 0 ? `<span class="egm-mx-chip is-none">${unknownCount} 位未知</span>` : ''}
@@ -4203,10 +4273,10 @@ function renderMatrixTab() {
         }).join('') + '</div>';
         return;
     }
-    const head = npcs.map(n => `<th scope="col">${esc(n.name || n.id)}</th>`).join('');
-    const rows = facts.map(f => `<tr><td class="egm-mx-fact">${caption(f)}${esc(f.content)}</td>${
+    const head = npcs.map(n => `<th scope="col"><span>${esc(n.name || n.id)}</span></th>`).join('');
+    const rows = facts.map(f => `<tr><td class="egm-mx-fact">${body(f,false)}</td>${
         npcs.map(n => `<td>${cell(f,n,false)}</td>`).join('')}</tr>`).join('');
-    wrap.innerHTML = `<table class="egm-matrix-table"><thead><tr><th scope="col">事实 · 发生楼</th>${head}</tr></thead><tbody>${rows}</tbody></table>`;
+    wrap.innerHTML = `<table class="egm-matrix-table"><thead><tr><th scope="col">事实（按${matrixFilters.sort === 'learned' ? '获知' : '发生'}楼倒序）</th>${head}</tr></thead><tbody>${rows}</tbody></table>`;
 }
 
 function formatAuditStateLabel(item) {
@@ -4897,9 +4967,7 @@ export function refreshMemoryPanel() {
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
     // 第二轮#12: 面板已打开时若发生聊天切换，自动隐藏并清空旧聊天的矩阵详情与体检报告 DOM
     if (matrixDetailChatId && inspector.chatId !== matrixDetailChatId) {
-        const mxDetail = panel.querySelector('[data-state="matrixDetail"]');
-        if (mxDetail) { mxDetail.hidden = true; mxDetail.innerHTML = ''; }
-        matrixDetailChatId = '';
+        closeMatrixDetail();
     }
     if (matrixChatId !== (inspector.chatId || '')) {
         resetMatrixSession(inspector.chatId);

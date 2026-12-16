@@ -210,10 +210,26 @@ async function scenario(browser,width) {
         // Page two and all-library search must both reach the oldest entry.
         const mxView=kind=>click(action('setMatrixView')+'[data-matrix-view="'+kind+'"]');
         await mxView('cards');
+        const compactTools=testing('matrixToggleTools');
+        const showTools=async open=>{
+            if(compactTools && await el(state('matrixTools')).isVisible()!==open) await act('matrixToggleTools');
+        };
+        if(compactTools){
+            assert.equal(await el(state('matrixTools')).isVisible(),false);
+            assert.equal(await page.locator('.egm-matrix-legend .egm-mx-dot').count(),6);
+            assert.equal((await el('.egm-mx-chip[data-npc-id="沈星"]').innerText()).trim(),'沈星 · 亲');
+            await check('cards');
+            const disclosure='.egm-mx-card .egm-mx-long';
+            await click(disclosure+' summary');
+            assert.match(await el(disclosure).innerText(),/第79站的记录完毕/);
+            await click(disclosure+' summary');
+            assert.doesNotMatch(await el(disclosure).innerText(),/第79站的记录完毕/);
+        }
         if(testing('matrixNext')){
             await act('matrixNext');
             await el(action('matrixCell')+'[data-fact-id="stop1"]').waitFor();
             await act('matrixPrev');
+            await showTools(true);
             await el('[data-mx="query"]').fill('第1站收拾');
             await el(action('matrixCell')+'[data-fact-id="stop1"]').waitFor();
             assert.equal(await page.locator('.egm-mx-card').count(),1);
@@ -223,6 +239,8 @@ async function scenario(browser,width) {
             await click(state('matrixCompare')+' summary');
             await click(action('matrixToggleNpc')+'[data-npc-id="沈星"]');
             await check('matrixCompare');
+            await showTools(false);
+            if(compactTools)assert.match(await el(state('matrixTimeHint')).innerText(),/沈星/);
             await act('matrixReset');
             await mxView('cards');
         }
@@ -249,6 +267,10 @@ async function scenario(browser,width) {
         if(await el(state('matrixDetail')).isVisible()) await act('closeMatrixDetail');
         await mxView('table');
         await check('table');
+        if(compactTools && width>=360){
+            const dims=await el(state('matrixTable')).evaluate(n=>[n.clientWidth,n.scrollWidth]);
+            assert.ok(dims[1]<=dims[0]+2,'three short names should fit without scrolling '+dims);
+        }
         // A delayed disclosure may not predate the event. Reopen the form
         // and check the recorded floor, speaker and confidence survived.
         await click(action('openMatrixGrant')+'[data-npc-id="陆离"][data-fact-id="letter"]');
@@ -275,9 +297,12 @@ async function scenario(browser,width) {
             await act('closeMatrixDetail');
         }
         if(testing('matrixNext')){
+            await showTools(true);
             await el('[data-mx="asOf"]').fill('81');
             await el('[data-mx="asOf"]').blur();
             await el(lu).waitFor({state:'detached'});
+            await showTools(false);
+            if(compactTools)assert.match(await el(state('matrixTimeHint')).innerText(),/81 楼 · 只读/);
             assert.equal(await page.locator(action('openMatrixGrant')).count(),0);
             await check('asOf');
             await act('matrixLatest');
@@ -336,6 +361,7 @@ async function scenario(browser,width) {
         await click(state('quickThemeMenu')+' '+action('setUiTheme')+'[data-ui-theme="paper-light"]');
         assert.equal(await el('#eg-memory-panel').getAttribute('data-ui-theme'),'paper-light');
         await tab('matrix');
+        if(compactTools) assert.equal(await el(state('matrixDetail')).isVisible(),false,'a log jump closes the old detail');
         await check('light');
         if(!opts.baseline){
             // Isolate chat-specific details when the host changes chats with
@@ -351,6 +377,72 @@ async function scenario(browser,width) {
             await el(state('matrixDetail')).waitFor({state:'hidden'});
             assert.doesNotMatch(await el(state('matrixTable')).textContent(),/蓝信封/);
             await check('newChat');
+            if (compactTools) {
+                await page.evaluate(async()=>{
+                    const {g,ctx,ui}=demo;
+                    const names=['沈星','陆离','乔雨'];
+                    names.forEach(n=>g.registerNpc(n));
+                    const scenes=[
+                        ['沈星把一封没有署名的信藏在旧书的夹层里。','A--',true],
+                        ['钟楼停在了九点一刻。陆离记下了指针的位置。','WA-'],
+                        ['乔雨约沈星明早在渡口见面。','W-A'],
+                        ['陆离在旅店柜台取走了铜钥匙。','-AW'],
+                        ['沈星独自看过了末班船的乘客名单。','A--',true],
+                        ['河面起雾，摆渡人把船系回岸边。','WWI'],
+                        ['乔雨替旅店老板保管了一本旧账簿。','-RA',true],
+                        ['三人在南街的茶馆碰面。','AAA']
+                    ];
+                    ctx.chat=Array.from({length:83},(_,i)=>({name:'旅人',mes:'旅途记录 '+i,is_user:i%2===0}));
+                    for (const [i,[content,types,isSecret]] of scenes.entries()){
+                        const floor=81-i*2, id='story'+i;
+                        ctx.chat[floor].mes=content;
+                        await g.ingestEvent({event:{id:'scene'+i,messageId:floor,participants:names},facts:[{id,content,isSecret}]});
+                        for(const [n,kind] of [...types].entries()){
+                            const sourceType={A:'ACTOR',W:'WITNESS',I:'INFERRED',R:'RUMOR_FALSE'}[kind];
+                            if(sourceType)g.grantManualKnowledge(names[n],id,{sourceType,learnedAtMsg:floor,
+                                ...(kind==='R' && {sourceNpc:'乔雨',distortedContent:'旧账簿已经烧掉了。'})});
+                        }
+                    }
+                    g.propagateFact({fromNpcId:'沈星',toNpcId:'陆离',factId:'story0',learnedAtMsg:82,
+                        partialOrDistortedText:'沈星收到了信，没说放在哪里。',confidence:.7});
+                    ui.refreshMemoryPanel();
+                });
+                const theme=async name=>{
+                    await act('toggleQuickTheme');
+                    await click(state('quickThemeMenu')+' '+action('setUiTheme')+'[data-ui-theme="'+name+'"]');
+                };
+                const row=action('matrixCell')+'[data-npc-id="陆离"][data-fact-id="story0"]';
+                await el(row).waitFor();
+                assert.match(await el(row).innerText(),/陆离 · 传\*/);
+                const noticeCleared=()=>page.waitForFunction(()=>!document.querySelector('[data-state="notice"]').textContent);
+                await noticeCleared();
+                await check('paperCards');
+                if (width >= 360) {
+                    const tops = await el('.egm-mx-card-chips').evaluate(n=>Array.from(n.children,x=>x.offsetTop));
+                    assert.equal(new Set(tops).size,1,'two known, unknown and grant chips should fit one line');
+                }
+                await theme('haro-blue');
+                await noticeCleared();
+                await check('storyCards');
+                await mxView('table');
+                await check('storyTable');
+                assert.equal(await el(row).innerText(),'传*');
+                await click(row);
+                await check('storyDetail');
+                await click('.egm-mx-records summary');
+                assert.match(await el(state('matrixDetail')).innerText(),/传播路径/);
+                await act('closeMatrixDetail');
+                await page.evaluate(()=>{
+                    demo.g.registerNpc('旅店里负责记录来往船只的临时管理员');
+                    demo.ui.refreshMemoryPanel();
+                });
+                await check('longName');
+                assert.ok((await el('.egm-matrix-table thead').boundingBox()).height < 72, 'a long name must not stretch the header down the screen');
+                await mxView('cards');
+                await showTools(true);
+                await click(state('matrixCompare')+' summary');
+                await check('longNameFilters');
+            }
         }
         await click('.egm-close');
         await el('#eg-memory-panel').waitFor({state:'detached'});
