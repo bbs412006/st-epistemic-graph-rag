@@ -2,6 +2,7 @@
  * Epistemic Hybrid GraphRAG 核心引擎
  * 解决多角色知情边界（Epistemic Boundary）与百楼级长期记忆（500+ Floors Long-Term Memory）
  */
+import { EDGE_PRIORITY, historyOf, knowledgeAsOf, rebuildKnowledge, addEvidence, removeEvidence, shiftEvidence, cloneEvidence } from './knowledge_history.js';
 import { redundantEvidence } from './memory_equivalence.js';
 import { rankEvidencePaths, retainFocusedPath, containsLabel, atLabelBoundary } from './recall_paths.js';
 import { floorStamp } from './backfill.js';
@@ -112,6 +113,13 @@ function cloneNpcProfile(raw) {
     out.loreEntryHash = typeof raw.loreEntryHash === 'string' ? raw.loreEntryHash : '';
     out.updatedAtMsg = Number.isInteger(raw.updatedAtMsg) ? raw.updatedAtMsg : null;
     out.source = typeof raw.source === 'string' ? raw.source : '';
+    if (raw.baselineSources) {
+        out.baselineSources = {};
+        for (const key of PROFILE_FIELDS) {
+            const source = raw.baselineSources[key];
+            if (['manual', 'story', 'lorebook'].includes(source)) out.baselineSources[key] = source;
+        }
+    }
     out.revisions = Array.isArray(raw.revisions)
         ? raw.revisions
             .filter(r => r && Number.isInteger(r.floor) && r.prev && typeof r.prev === 'object')
@@ -234,14 +242,6 @@ function computeRelationStateFromRevisions(rel, survivingRevs, { rebase = false 
     }
     return { exists: cur !== null, state: cur, rebased };
 }
-
-const EDGE_PRIORITY = {
-    ACTOR: 5,
-    WITNESS: 4,
-    INFERRED: 3,
-    HEARSAY: 2,
-    RUMOR_FALSE: 1
-};
 
 export function compileDictionary(extraDictTerms) {
     const root = {next:new Map()};
@@ -986,6 +986,21 @@ export class LongTermEpistemicGraph {
         return true;
     }
 
+    mergeImpact(sourceNpcId, targetNpcId) {
+        const srcId = this.resolveNpcId(sourceNpcId), dstId = this.resolveNpcId(targetNpcId);
+        const conflicts = [];
+        let movedEdges = 0;
+        if (srcId === dstId || !this.npcs.has(srcId) || !this.npcs.has(dstId)) return { conflicts, movedEdges };
+        const src = this.knowledgeEdges.get(srcId), dst = this.knowledgeEdges.get(dstId);
+        for (const fact of this.facts.values()) {
+            if (!src?.has(fact.id) && !dst?.has(fact.id)) continue;
+            if (fact.authorRevoked?.some(name => [srcId, dstId].includes(this.resolveNpcId(name)))) {
+                conflicts.push({ factId: fact.id, shortId: fact.shortId || fact.id, content: fact.content });
+            } else if (src?.has(fact.id)) movedEdges++;
+        }
+        return { conflicts, movedEdges };
+    }
+
     /**
      * 无损合并两个角色（典型场景：前期代号「黑衣人」在后期揭晓真名为「沈星」）。
      * 将 sourceNpc 的事件参与记录、事实实体、认知边、在场快照、召回历史全部并入 targetNpc。
@@ -997,6 +1012,29 @@ export class LongTermEpistemicGraph {
         const srcNpc = this.npcs.get(srcId);
         const dstNpc = this.npcs.get(dstId);
         if (!srcNpc || !dstNpc) throw Error('源角色或目标角色不存在于当前图谱中');
+
+        // Resolve names before moving aliases. An existing grant on one copy
+        // cannot silently undo an author correction on the other.
+        const { conflicts } = this.mergeImpact(srcId, dstId);
+        for (const { factId } of conflicts) {
+            for (const owner of [srcId, dstId]) this.revokeKnowledge(owner, factId);
+        }
+        const canonicalizeVeto = fact => {
+            if (!fact?.authorRevoked?.length) return;
+            fact.authorRevoked = [...new Set(fact.authorRevoked.map(name => {
+                const canonical = this.resolveNpcId(name);
+                return canonical === srcId ? dstId : canonical;
+            }))];
+        };
+        for (const fact of this.facts.values()) canonicalizeVeto(fact);
+        for (const branches of this.swipeBranches.values()) for (const snap of branches.values()) {
+            for (const [, fact] of snap.facts || []) canonicalizeVeto(fact);
+        }
+        const remapSource = edge => {
+            for (const record of [edge, ...(edge.history || []), edge.conflictRumor]) {
+                if (record?.sourceNpc === srcId) record.sourceNpc = dstId;
+            }
+        };
 
         // 1. 合并能力、别名与候选别名
         const mergedAbilities = [...new Set([...(dstNpc.abilities || []), ...(srcNpc.abilities || [])])];
@@ -1044,7 +1082,10 @@ export class LongTermEpistemicGraph {
         if (srcNpc.profile && typeof srcNpc.profile === 'object') {
             const dstProf = cloneNpcProfile(dstNpc.profile) || emptyNpcProfile();
             for (const k of PROFILE_FIELDS) {
-                if (!dstProf[k] && srcNpc.profile[k]) dstProf[k] = sanitizeProfileText(srcNpc.profile[k]);
+                if (!dstProf[k] && srcNpc.profile[k]) {
+                    dstProf[k] = sanitizeProfileText(srcNpc.profile[k]);
+                    if (srcNpc.profile.baselineSources?.[k]) (dstProf.baselineSources ??= {})[k] = srcNpc.profile.baselineSources[k];
+                }
             }
             if (!dstProf.loreSeeded && srcNpc.profile.loreSeeded) {
                 dstProf.loreSeeded = true;
@@ -1052,8 +1093,7 @@ export class LongTermEpistemicGraph {
             }
             if (Array.isArray(srcNpc.profile.revisions) && srcNpc.profile.revisions.length) {
                 dstProf.revisions = [...dstProf.revisions, ...srcNpc.profile.revisions.map(r => ({ ...r, prev: { ...(r.prev || {}) } }))]
-                    .sort((a, b) => a.floor - b.floor)
-                    .slice(-40);
+                    .sort((a, b) => a.floor - b.floor);
             }
             if (Number.isInteger(srcNpc.profile.updatedAtMsg)) {
                 dstProf.updatedAtMsg = Number.isInteger(dstProf.updatedAtMsg)
@@ -1113,17 +1153,9 @@ export class LongTermEpistemicGraph {
         let movedEdges = 0;
         for (const [fid, sEdge] of srcEdges) {
             const dEdge = dstEdges.get(fid);
-            if (!dEdge) {
-                dstEdges.set(fid, { ...sEdge, factId: fid, sourceNpc: sEdge.sourceNpc === srcId ? dstId : sEdge.sourceNpc });
-                movedEdges++;
-            } else {
-                const sp = (EDGE_PRIORITY[sEdge.sourceType] || 0) + (sEdge.distortedContent ? -0.5 : 0.5);
-                const dp = (EDGE_PRIORITY[dEdge.sourceType] || 0) + (dEdge.distortedContent ? -0.5 : 0.5);
-                if (sp > dp || (sp === dp && (sEdge.learnedAtMsg ?? Infinity) < (dEdge.learnedAtMsg ?? Infinity))) {
-                    dstEdges.set(fid, { ...sEdge, factId: fid, sourceNpc: sEdge.sourceNpc === srcId ? dstId : sEdge.sourceNpc });
-                    movedEdges++;
-                }
-            }
+            dstEdges.set(fid, dEdge ? addEvidence(dEdge, sEdge) : cloneEvidence(sEdge));
+            if (dEdge) this.invalidateChaptersByFactIds(new Set([fid]), dstId);
+            movedEdges++;
         }
         // 2.5 迁移源角色的兼容主观阶段结晶（仅保留所有来源事实在合并后视角一致的章节，防丢失已生成摘要）
         if (Array.isArray(srcNpc.chapters) && srcNpc.chapters.length) {
@@ -1153,10 +1185,7 @@ export class LongTermEpistemicGraph {
         }
         this.knowledgeEdges.delete(srcId);
         for (const edges of this.knowledgeEdges.values()) {
-            for (const edge of edges.values()) {
-                if (edge.sourceNpc === srcId) edge.sourceNpc = dstId;
-                if (edge.conflictRumor?.sourceNpc === srcId) edge.conflictRumor = { ...edge.conflictRumor, sourceNpc: dstId };
-            }
+            for (const edge of edges.values()) remapSource(edge);
         }
 
         // 3. 更新事件参与名单、事实实体、在场记录、召回历史与换页快照
@@ -1176,6 +1205,10 @@ export class LongTermEpistemicGraph {
             }
             if (Array.isArray(ev.trackedNpcs) && ev.trackedNpcs.includes(srcId)) {
                 ev.trackedNpcs = replaceList(ev.trackedNpcs);
+                touched = true;
+            }
+            if (ev.npcRepair?.owner === srcId) {
+                ev.npcRepair.owner = dstId;
                 touched = true;
             }
             if (ev.npcRepair?.npcId === srcId) {
@@ -1213,15 +1246,29 @@ export class LongTermEpistemicGraph {
             for (const snap of branches.values()) {
                 if (Array.isArray(snap.events)) {
                     for (const [, ev] of snap.events) {
-                        if (Array.isArray(ev?.participants)) ev.participants = replaceList(ev.participants);
+                        for (const field of ['participants', 'userMsgPresent', 'trackedNpcs']) {
+                            if (Array.isArray(ev?.[field])) ev[field] = replaceList(ev[field]);
+                        }
                     }
                 }
                 if (Array.isArray(snap.edges)) {
-                    snap.edges = snap.edges.map(([nid, fid, e]) => [
-                        nid === srcId ? dstId : nid,
-                        fid,
-                        e?.sourceNpc === srcId ? { ...e, sourceNpc: dstId } : e
-                    ]);
+                    const localFacts = new Map(snap.facts || []);
+                    const merged = new Map(), vetoed = new Set();
+                    for (const [nid, fid, edge] of snap.edges) {
+                        const owner = nid === srcId ? dstId : nid;
+                        const fact = localFacts.get(fid) || this.facts.get(fid);
+                        if (owner === dstId && fact?.authorRevoked?.includes(owner)) {
+                            vetoed.add(fid);
+                            continue;
+                        }
+                        const key = JSON.stringify([owner, fid]);
+                        const other = merged.get(key)?.[2];
+                        const next = other ? addEvidence(other, edge) : cloneEvidence(edge);
+                        remapSource(next);
+                        merged.set(key, [owner, fid, next]);
+                    }
+                    snap.edges = [...merged.values()];
+                    for (const fid of vetoed) this._correctSnapshot(snap, dstId, fid);
                 }
                 if (snap.rumors) {
                     snap.rumors = snap.rumors.map(([nid, fid, r]) => [
@@ -1240,6 +1287,7 @@ export class LongTermEpistemicGraph {
         return {
             mergedFrom: srcId,
             mergedInto: dstId,
+            conflicts,
             movedEdges,
             updatedEvents,
             updatedPresenceFloors,
@@ -1425,6 +1473,34 @@ export class LongTermEpistemicGraph {
         };
     }
 
+    // Inspector only. Do not include earlier private values in model-facing snapshots.
+    getNpcProfileHistory(npcId) {
+        const id = this.npcs.has(npcId) ? npcId : this.resolveNpcId(npcId);
+        const profile = this.npcs.get(id)?.profile;
+        const revisions = [...(profile?.revisions || [])].sort((a, b) => a.floor - b.floor);
+        const fields = {};
+        const changes = [];
+        for (const key of PROFILE_FIELDS) {
+            const first = revisions.find(r => hasOwn(r.prev, key));
+            const value = sanitizeProfileText(first ? first.prev[key] : profile?.[key]);
+            const source = profile?.baselineSources?.[key] || '';
+            if (value || source) {
+                fields[key] = { floor: null, source };
+                changes.push({ key, floor: null, source, previous: '', value });
+            }
+        }
+        for (const [i, rev] of revisions.entries()) {
+            for (const key of PROFILE_FIELDS) {
+                if (!hasOwn(rev.prev, key) && !hasOwn(rev.next, key)) continue;
+                const value = resolveProfileRevisionNext(revisions, i, key, profile[key]);
+                const previous = sanitizeProfileText(rev.prev?.[key]);
+                fields[key] = { floor: rev.floor, source: rev.source || '' };
+                changes.push({ key, ...fields[key], previous, value });
+            }
+        }
+        return { fields, changes: changes.reverse() };
+    }
+
     hasPublicProfileContent(npcId) {
         const p = this.getNpcProfile(npcId);
         return Boolean(p.role || p.appearance || p.status || p.publicTraits);
@@ -1445,7 +1521,10 @@ export class LongTermEpistemicGraph {
         const { values } = computeProfileStateFromRevisions(prof, surviving, { rebase: false });
         return {
             ...this.getNpcProfile(resolved),
-            ...values
+            ...values,
+            source: surviving.at(-1)?.source || '',
+            updatedAtMsg: surviving.at(-1)?.floor ?? null,
+            revisionCount: surviving.length
         };
     }
 
@@ -1464,7 +1543,7 @@ export class LongTermEpistemicGraph {
     /**
      * 原地更新角色固有属性档案（与事件记忆 facts 严格分离）。
      * - 剧情自动更新（source='story'/'lorebook'）附带 floor 修订记录（同时保存 prev 与 next，区分 null 清空），删楼/Swipe/截断时按修订链重放；
-     * - 手动编辑（source='manual'）直接覆写当前生效槽位并同步收敛对应字段旧修订；
+     * - 手动编辑传入楼号时保留修订链，未传楼号或关闭修订时只修正已更改字段的历史基线；
      * - onlyEmpty=true 用于自动世界书初始化，绝不覆写剧情已确立的非空动态字段；
      * - abilities 仅允许在 manual 或显式 allowAbilities=true（如世界书初始化）时写入，防止主模型回复私自给角色加专长。
      */
@@ -1550,21 +1629,35 @@ export class LongTermEpistemicGraph {
         }
 
         if (changed) {
-            if (source === 'manual' && Object.keys(prevChanged).length > 0) {
-                // 手动编辑成为最新基线：从既有修订中剔除被手工覆写的字段，避免后续误回滚
-                for (const rev of prof.revisions) {
-                    for (const k of Object.keys(prevChanged)) {
-                        if (rev.prev) delete rev.prev[k];
-                        if (rev.next) delete rev.next[k];
+            const dated = recordRevision && Number.isInteger(floor) && floor >= 0;
+            const touched = Object.keys(prevChanged);
+            if (!dated && touched.length) {
+                for (const key of touched) (prof.baselineSources ??= {})[key] = source;
+            }
+            if (source === 'manual' && !dated && touched.length) {
+                // A global correction must also survive switching to an inactive reply.
+                const strip = rev => {
+                    for (const key of touched) {
+                        if (rev.prev) delete rev.prev[key];
+                        if (rev.next) delete rev.next[key];
+                    }
+                    return Object.keys(rev.prev || {}).length || Object.keys(rev.next || {}).length || rev.loreSeeded;
+                };
+                prof.revisions = prof.revisions.filter(strip);
+                for (const branches of this.swipeBranches.values()) {
+                    for (const snap of branches.values()) {
+                        if (snap.profileOps) snap.profileOps = snap.profileOps.filter(([id, op]) => id !== resolved || strip(op));
                     }
                 }
-                prof.revisions = prof.revisions.filter(r => Object.keys(r.prev || {}).length > 0 || r.loreSeeded);
+                prof.updatedAtMsg = prof.revisions.at(-1)?.floor ?? null;
             }
             if (source && (source !== 'lorebook' || !prof.source)) prof.source = source;
-            if (Number.isInteger(floor) && floor >= 0) {
+            if (Number.isInteger(floor) && floor >= 0 && (source !== 'manual' || dated)) {
                 prof.updatedAtMsg = Number.isInteger(prof.updatedAtMsg) ? Math.max(prof.updatedAtMsg, floor) : floor;
-                if (recordRevision && source !== 'manual' && (Object.keys(prevChanged).length > 0 || loreSeededApplied)) {
-                    const sameFloor = prof.revisions.find(r => r.floor === floor && r.source === source);
+                if (dated && (touched.length || loreSeededApplied)) {
+                    // Do not coalesce across a manual edit or another source on the same floor.
+                    const latest = prof.revisions.findLast(r => r.floor === floor);
+                    const sameFloor = source !== 'manual' && latest?.source === source ? latest : null;
                     if (sameFloor) {
                         for (const [k, v] of Object.entries(prevChanged)) {
                             if (!hasOwn(sameFloor.prev, k)) sameFloor.prev[k] = v;
@@ -1583,7 +1676,6 @@ export class LongTermEpistemicGraph {
                             ...(loreSeededApplied ? { loreSeeded: true } : {})
                         });
                         prof.revisions.sort((a, b) => a.floor - b.floor);
-                        if (prof.revisions.length > 40) prof.revisions = prof.revisions.slice(-40);
                     }
                 }
             }
@@ -1604,6 +1696,7 @@ export class LongTermEpistemicGraph {
             for (const k of PROFILE_FIELDS) prof[k] = values[k];
             prof.revisions = rebased;
             prof.updatedAtMsg = rebased.length ? rebased[rebased.length - 1].floor : null;
+            prof.source = rebased.at(-1)?.source || Object.values(prof.baselineSources || {})[0] || '';
             if (removed.some(r => r.loreSeeded) && !rebased.some(r => r.loreSeeded)) {
                 prof.loreSeeded = false;
                 prof.loreEntryHash = '';
@@ -1623,6 +1716,7 @@ export class LongTermEpistemicGraph {
             for (const k of PROFILE_FIELDS) prof[k] = values[k];
             prof.revisions = rebased;
             prof.updatedAtMsg = rebased.length ? rebased[rebased.length - 1].floor : null;
+            prof.source = rebased.at(-1)?.source || Object.values(prof.baselineSources || {})[0] || '';
             if (removed.some(r => r.loreSeeded) && !rebased.some(r => r.loreSeeded)) {
                 prof.loreSeeded = false;
                 prof.loreEntryHash = '';
@@ -1809,15 +1903,17 @@ export class LongTermEpistemicGraph {
         return { eventId, factId, shortId, npcIds: resolvedNpcs };
     }
 
-    grantManualKnowledge(npcId, factId, {
-        sourceType = 'WITNESS',
-        sourceNpc = null,
-        distortedContent = null,
-        learnedAtMsg = null,
-        confidence = null
-    } = {}) {
+    grantManualKnowledge(npcId, factId, options = {}) {
         const fact = this.resolveFactRef(factId);
-        if (!fact) return false;
+        if (!fact || this.isFactSourceDeleted(fact)) return false;
+        const prevEdge = this.knowledgeEdges.get(this.resolveNpcId(npcId))?.get(fact.id);
+        const prior = prevEdge?.forgotten ? null : prevEdge;
+        const { sourceType = prior?.sourceType || 'WITNESS', sourceNpc = prior?.sourceNpc || null,
+            distortedContent = prior?.distortedContent || null, learnedAtMsg = prior?.learnedAtMsg,
+            confidence = prior?.confidence } = options;
+        if (sourceNpc && this.resolveNpcId(sourceNpc) === this.resolveNpcId(npcId)) return false;
+        if (learnedAtMsg != null && learnedAtMsg !== '' &&
+            (!Number.isInteger(Number(learnedAtMsg)) || Number(learnedAtMsg) < (fact.messageId ?? 0))) return false;
         const resolvedNpc = this.ensureNpc(String(npcId || '').trim());
         if (!resolvedNpc) return false;
         const validSrc = ['ACTOR', 'WITNESS', 'HEARSAY', 'INFERRED', 'RUMOR_FALSE'].includes(sourceType) ? sourceType : 'WITNESS';
@@ -1834,7 +1930,6 @@ export class LongTermEpistemicGraph {
             ? Math.min(1, Math.max(0, parsedConf))
             : (validSrc === 'RUMOR_FALSE' ? 0.55 : (validSrc === 'HEARSAY' ? 0.8 : 1.0));
         const cleanDistorted = typeof distortedContent === 'string' && distortedContent.trim() ? distortedContent.trim() : null;
-        const prevEdge = this.knowledgeEdges.get(resolvedNpc).get(fact.id);
         const edge = {
             factId: fact.id,
             sourceType: validSrc,
@@ -1842,6 +1937,8 @@ export class LongTermEpistemicGraph {
             confidence: resolvedConf,
             learnedAtMsg: floor,
             manual: true,
+            ...(validSrc === 'INFERRED' && prior?.basisFactIds && {basisFactIds: [...prior.basisFactIds]}),
+            ...(validSrc === prior?.sourceType && prior.noticedCue && {noticedCue: prior.noticedCue}),
             ...(cleanDistorted ? { distortedContent: cleanDistorted } : {}),
             ...(Array.isArray(prevEdge?.learnedTriggers) ? { learnedTriggers: [...prevEdge.learnedTriggers] } : {}),
             ...(Number.isInteger(prevEdge?.noiseCount) && prevEdge.noiseCount > 0 ? { noiseCount: prevEdge.noiseCount } : {})
@@ -2064,40 +2161,22 @@ export class LongTermEpistemicGraph {
         const distorted = typeof nextVisible.edge.distortedContent === 'string'
             ? nextVisible.edge.distortedContent.trim()
             : '';
-        // 完整无失真知情：直接按新事实覆盖旧状态
+        // Judge the speaker's disclosed version, never whether a guess happens
+        // to contain the *hidden* location, owner or other state value.
+        const { edge, fact } = nextVisible;
+        const hearsay = edge.sourceType === 'HEARSAY';
+        const visible = distorted || fact?.content || '';
+        if (hearsay || distorted) {
+            if ((edge.confidence ?? 1) < 0.6 ||
+                /[?？]|是否|是不是|可能|或许|猜|怀疑|未核实|不确定|似乎|也许|大概|说不准|未必|如果|打算|计划|还没|没有|并未|并非|不曾|传说|也不知|听错|不一定|perhaps|maybe|might\b|not sure/iu.test(visible)) return false;
+        }
         if (!distorted) return true;
-
-        // 部分披露 / 失真转述：仅当角色可见的转述文本确实传达了对应实体与状态变化时才将旧认知退为历史
-        const dLow = distorted.toLowerCase();
-        const nextFact = nextVisible.fact;
-        const stateObj = nextFact?.state || prevFact?.state || null;
-        if (stateObj) {
-            const rawEnt = String(stateObj.entity || '').trim();
-            const canonEnt = this.resolveNpcId(rawEnt) || rawEnt;
-            const entCandidates = new Set([rawEnt, canonEnt].filter(Boolean));
-            const npcRec = canonEnt ? this.npcs.get(canonEnt) : null;
-            if (npcRec) {
-                if (npcRec.name) entCandidates.add(npcRec.name);
-                for (const al of npcRec.aliases || []) if (al) entCandidates.add(al);
-            }
-            const mentionsEntity = [...entCandidates].some(name => name && dLow.includes(String(name).toLowerCase()));
-            if (!mentionsEntity) return false;
-
-            const nextVal = String(nextFact?.state?.value || '').trim();
-            if (nextVal) {
-                const vLow = nextVal.toLowerCase();
-                if (dLow.includes(vLow)) return true;
-                const valTokens = [...words(nextVal, null)].filter(t => t.length >= 2);
-                if (valTokens.length && valTokens.some(t => dLow.includes(t))) return true;
-                return false;
-            }
-            return true;
-        }
-        const prevEnts = Array.isArray(prevFact?.entities) ? prevFact.entities.filter(Boolean) : [];
-        if (prevEnts.length) {
-            return prevEnts.some(ent => dLow.includes(String(ent).toLowerCase()));
-        }
-        return false;
+        // A partial account can establish removal without disclosing where
+        // the object went. A mention of a new place alone is not confirmation.
+        const entity = String(prevFact?.state?.entity || '').trim();
+        const subjects = entity ? [entity] : prevFact?.entities || [];
+        if (!subjects.some(s => s && visible.toLowerCase().includes(String(s).toLowerCase()))) return false;
+        return /(?:取走|拿走|移走|搬走|转移|移到|移至|搬到|带走|改为|改成|换成|交给|离开|不再|已经不在|已不在|不在原处|撤下|撤销|取消|归还|丢失|毁掉|销毁|用完|耗尽|moved|removed|no longer)/iu.test(visible);
     }
 
     resolveAuditConflict(newerFactId, olderFactId) {
@@ -3292,8 +3371,8 @@ export class LongTermEpistemicGraph {
         const resolvedSourceNpc = sourceNpc ? this.resolveNpcId(sourceNpc, { contextNpcs: grantContextNpcs }) : null;
 
         if (!fact || !resolvedNpc || !Number.isFinite(learnedAtMsg) || fact.messageId > learnedAtMsg) return false;
-        // A same-floor replay must not reinstate a revoked observation or TELL.
-        if (learnedAtMsg === fact.messageId && fact.authorRevoked?.includes(resolvedNpc)) return false;
+        // An author correction remains in force across replays and later TELLs.
+        if (fact.authorRevoked?.includes(resolvedNpc)) return false;
         if (scene && Number.isInteger(scene.segmentIndex)) {
             if (scene.messageId !== learnedAtMsg || !scene.participants.includes(resolvedNpc)) return false;
             if (ev?.messageId === learnedAtMsg && fact.segmentIndex > segmentIndex) return false;
@@ -4429,26 +4508,13 @@ export class LongTermEpistemicGraph {
         const snapRelationOps = [];
         for (const [npcId, npc] of this.npcs) {
             const revs = npc?.profile?.revisions?.filter(r => r.floor === floorIndex);
-            if (revs?.length) {
-                const nextVals = {};
-                const prevVals = {};
-                for (const rev of revs) {
-                    for (const [k, v] of Object.entries(rev.prev || {})) {
-                        if (!hasOwn(prevVals, k)) prevVals[k] = v;
-                        if (rev.next && hasOwn(rev.next, k)) {
-                            nextVals[k] = rev.next[k];
-                        } else {
-                            nextVals[k] = npc.profile[k] === '' ? null : npc.profile[k];
-                        }
-                    }
+            // Preserve each source on a mixed story/lore/manual floor.
+            for (const rev of revs || []) {
+                const next = {};
+                for (const key of Object.keys(rev.prev || {})) {
+                    next[key] = hasOwn(rev.next, key) ? rev.next[key] : (npc.profile[key] || null);
                 }
-                snapProfileOps.push([npcId, {
-                    floor: floorIndex,
-                    prev: prevVals,
-                    next: nextVals,
-                    source: revs[0].source || 'story',
-                    ...(revs.some(r => r.loreSeeded) ? { loreSeeded: true } : {})
-                }]);
+                snapProfileOps.push([npcId, { ...rev, prev: { ...rev.prev }, next }]);
             }
             if (npc?.relations && typeof npc.relations === 'object') {
                 for (const [target, rel] of Object.entries(npc.relations)) {
@@ -4876,25 +4942,133 @@ export class LongTermEpistemicGraph {
         return true;
     }
 
-    revokeKnowledge(npcId, factId) {
-        const resolvedNpc = this.resolveNpcId(npcId);
-        const fact = this.resolveFactRef(factId);
-        const targetId = fact?.id ?? factId;
-        const removed = this.knowledgeEdges.get(resolvedNpc)?.delete(targetId) ?? false;
-        if (removed) {
-            for (const [floor, floorMap] of [...this.recallLog.entries()]) {
-                const set = floorMap.get(resolvedNpc);
-                if (set) {
-                    set.delete(targetId);
-                    if (set.size === 0) floorMap.delete(resolvedNpc);
-                    if (floorMap.size === 0) this.recallLog.delete(floor);
+    // Plan removals per evidence record, not per fact. A later independent
+    // observation remains valid but cannot justify an earlier disclosure.
+    _correctionPlan(npcId, factId, entries, seeds = []) {
+        const key = (npc, id) => JSON.stringify([npc, id]);
+        const dependents = new Map();
+        const link = (parent, child) => {
+            if (!dependents.has(parent)) dependents.set(parent, new Set());
+            dependents.get(parent).add(child);
+        };
+        for (const [npc, id, edge] of entries) {
+            const child = { npcId: npc, factId: id, edge };
+            for (const record of historyOf(edge)) {
+                if (record.manual || record.forgotten) continue;
+                if (record.sourceType === 'INFERRED') {
+                    for (const basis of record.basisFactIds || []) link(key(npc, basis), child);
+                } else if (record.sourceNpc && ['HEARSAY', 'RUMOR_FALSE'].includes(record.sourceType)) {
+                    link(key(record.sourceNpc, id), child);
                 }
             }
-            this.invalidateChaptersByFactIds(new Set([targetId]), resolvedNpc);
-            this.graphVersion++;
-            this._episodeCache?.clear?.();
         }
-        return removed;
+        const changes = new Map(seeds.map(change => [key(change.npcId, change.factId), change]));
+        const root = key(npcId, factId);
+        changes.set(root, { npcId, factId, edge: null, kind: 'correction' });
+        const queue = [...changes.keys()];
+        for (let i = 0; i < queue.length; i++) {
+            const parent = changes.get(queue[i]);
+            for (const child of dependents.get(queue[i]) || []) {
+                const id = key(child.npcId, child.factId);
+                if (id === root || !child.edge) continue;
+                const before = historyOf(child.edge);
+                let kind;
+                const remaining = before.filter(record => {
+                    if (record.manual || record.forgotten) return true;
+                    if (parent.edge && knowledgeAsOf(parent.edge, record.learnedAtMsg)) return true;
+                    if (record.sourceType === 'INFERRED' && child.npcId === parent.npcId &&
+                        record.basisFactIds?.includes(parent.factId)) {
+                        kind = 'inference';
+                        return false;
+                    }
+                    if (['HEARSAY', 'RUMOR_FALSE'].includes(record.sourceType) &&
+                        record.sourceNpc === parent.npcId && child.factId === parent.factId) {
+                        kind = 'disclosure';
+                        return false;
+                    }
+                    return true;
+                });
+                if (remaining.length === before.length) continue;
+                child.edge = remaining.length ? rebuildKnowledge(remaining) : null;
+                changes.set(id, { ...child, kind });
+                queue.push(id);
+            }
+        }
+        return changes;
+    }
+
+    *_knowledgeEntries() {
+        for (const [npc, edges] of this.knowledgeEdges) {
+            for (const [id, edge] of edges) yield [npc, id, edge];
+        }
+    }
+
+    knowledgeImpact(npcId, factId) {
+        const npc = this.resolveNpcId(npcId);
+        const id = this.resolveFactRef(factId)?.id;
+        const dependents = [];
+        if (!id || !this.knowledgeEdges.get(npc)?.has(id)) return { dependents };
+        const changes = this._correctionPlan(npc, id, this._knowledgeEntries());
+        for (const change of changes.values()) {
+            if (change.kind === 'correction') continue;
+            const fact = this.facts.get(change.factId);
+            if (!fact || this.isFactSourceDeleted(fact)) continue;
+            dependents.push({
+                npcId: change.npcId, factId: fact.id, shortId: fact.shortId || fact.id,
+                content: this.knowledgeEdges.get(change.npcId)?.get(fact.id)?.distortedContent || fact.content,
+                kind: change.kind, retained: Boolean(change.edge && !change.edge.forgotten)
+            });
+        }
+        return { dependents };
+    }
+
+    _correctSnapshot(snap, npc, id, seeds = []) {
+        const plan = this._correctionPlan(npc, id, snap.edges, seeds);
+        snap.edges = snap.edges.flatMap(([n, f, edge]) => {
+            const change = plan.get(JSON.stringify([n, f]));
+            if (!change) return [[n, f, edge]];
+            return change.edge ? [[n, f, change.edge]] : [];
+        });
+        if (snap.rumors) snap.rumors = snap.rumors.filter(([n, f, rumor]) =>
+            !(f === id && (n === npc || rumor.sourceNpc === npc)));
+        if (snap.recallLog) snap.recallLog = snap.recallLog.map(([n, ids]) =>
+            [n, ids.filter(f => !plan.has(JSON.stringify([n, f])))])
+            .filter(([, ids]) => ids.length);
+    }
+
+    revokeKnowledge(npcId, factId) {
+        const npc = this.resolveNpcId(npcId);
+        const fact = this.resolveFactRef(factId);
+        const id = fact?.id ?? factId;
+        if (!this.knowledgeEdges.get(npc)?.has(id)) return false;
+        const changes = this._correctionPlan(npc, id, this._knowledgeEntries());
+        const removedPairs = new Map();
+        for (const change of changes.values()) {
+            const { npcId: owner, factId: fid, edge } = change;
+            if (edge) this.knowledgeEdges.get(owner).set(fid, edge);
+            else this.knowledgeEdges.get(owner).delete(fid);
+            if (!removedPairs.has(owner)) removedPairs.set(owner, new Set());
+            removedPairs.get(owner).add(fid);
+            this.invalidateChaptersByFactIds(new Set([fid]), owner);
+            if (!edge || edge.forgotten) this.invalidateBeliefsForCorrection?.(owner, fid);
+        }
+        if (fact) fact.authorRevoked = [...new Set([...(fact.authorRevoked || []), npc])];
+        // A cached alternative can include its own later testimony, or even a
+        // different event reusing the same turn-local ID. Respect that boundary.
+        for (const branches of this.swipeBranches.values()) for (const snap of branches.values()) {
+            const ownFacts = new Map(snap.facts || []);
+            const local = ownFacts.get(id);
+            if (local && (!fact || local.content !== fact.content || local.messageId !== fact.messageId)) continue;
+            if (local) local.authorRevoked = [...new Set([...(local.authorRevoked || []), npc])];
+            const cached = new Set(snap.edges.map(([n, f]) => JSON.stringify([n, f])));
+            const seeds = [...changes.values()].filter(c => !ownFacts.has(c.factId) &&
+                !cached.has(JSON.stringify([c.npcId, c.factId])));
+            this._correctSnapshot(snap, npc, id, seeds);
+        }
+        this.pruneRecallLog({ removedPairs });
+        this.graphVersion++;
+        this._episodeCache?.clear?.();
+        return true;
     }
 
     /**

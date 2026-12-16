@@ -343,35 +343,54 @@ function memoriesTabHtml() {
         <div class="egm-npc-manage-drawer" data-wb="npcManageDrawer" data-open="${npcManageOpen ? 'true' : 'false'}">
           <div class="egm-settings-card egm-profile-card" data-wb="npcProfileCard">
             <div class="egm-profile-head">
-              <strong class="egm-section-title">角色固有档案（非事件记忆 · 动态演化）</strong>
+              <strong class="egm-section-title">角色档案</strong>
               <span class="egm-hint-text" data-wb="npcProfileMeta" style="margin:0;font-size:11.5px;"></span>
             </div>
             <div class="egm-settings-grid egm-profile-grid">
               <label class="egm-meta-field">
                 <span>身份 / 职业（公开）</span>
-                <input class="text_pole" type="text" data-profile-field="role" placeholder="如：县高中高二转学生">
+                <input class="text_pole" type="text" data-profile-field="role" placeholder="如：县高中高二转学生" maxlength="160">
+                <small class="egm-profile-origin" data-profile-origin="role"></small>
               </label>
               <label class="egm-meta-field">
                 <span>外显特征 / 伤势装束（公开）</span>
-                <input class="text_pole" type="text" data-profile-field="appearance" placeholder="如：左腕系红绳、右肩缠绷带">
+                <input class="text_pole" type="text" data-profile-field="appearance" placeholder="如：左腕系红绳、右肩缠绷带" maxlength="160">
+                <small class="egm-profile-origin" data-profile-origin="appearance"></small>
               </label>
               <label class="egm-meta-field">
                 <span>当前处境（公开）</span>
-                <input class="text_pole" type="text" data-profile-field="status" placeholder="如：借住在老茶馆后院">
+                <input class="text_pole" type="text" data-profile-field="status" placeholder="如：借住在老茶馆后院" maxlength="160">
+                <small class="egm-profile-origin" data-profile-origin="status"></small>
               </label>
               <label class="egm-meta-field">
                 <span>公开性格 / 社交印象</span>
-                <input class="text_pole" type="text" data-profile-field="publicTraits" placeholder="如：话少警觉、随身带旧相机">
+                <input class="text_pole" type="text" data-profile-field="publicTraits" placeholder="如：话少警觉、随身带旧相机" maxlength="160">
+                <small class="egm-profile-origin" data-profile-origin="publicTraits"></small>
               </label>
             </div>
             <label class="egm-meta-field">
               <span>🔒 内在底细 / 隐藏身份（仅本人视角可见，严格防泄密）</span>
-              <input class="text_pole" type="text" data-profile-field="privateTraits" placeholder="如：暗中调查三年前失踪案真相">
+              <input class="text_pole" type="text" data-profile-field="privateTraits" placeholder="如：暗中调查三年前失踪案真相" maxlength="160">
+                <small class="egm-profile-origin" data-profile-origin="privateTraits"></small>
             </label>
+            <label class="egm-meta-field egm-profile-scope">
+              <span>生效范围</span>
+              <select class="text_pole" data-wb="profileScope">
+                <option value="current" selected>从本楼起</option>
+                <option value="all">修正全部历史</option>
+              </select>
+              <small data-wb="profileScopeNote"></small>
+            </label>
+            <div class="egm-profile-preview" data-wb="profilePreview" aria-live="polite" hidden></div>
             <div class="egm-actions">
               <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="saveNpcProfile">保存档案</button>
               <button class="menu_button egm-btn-sm" type="button" data-action="seedNpcProfileFromLore" title="仅针对当前角色定向读取角色附带世界书，对齐当前阶段静态骨架">📖 从世界书同步骨架</button>
             </div>
+            <details class="egm-profile-history" data-wb="profileHistoryBox" hidden>
+              <summary>查看档案变更记录</summary>
+              <ol data-wb="profileHistory"></ol>
+              <button type="button" class="menu_button egm-btn-sm" data-wb="profileHistoryMore" hidden>再显示 20 条</button>
+            </details>
           </div>
 
           <div class="egm-settings-card egm-profile-card" data-wb="npcRelationsBox">
@@ -1240,6 +1259,107 @@ function updateApiVisibility(section) {
     if (test) test.disabled = mode === 'disabled';
 }
 
+// Author-only UI. Keep the full history out of every NPC pill and model prompt.
+const profileLabels = {
+    role: '身份', appearance: '外显特征', status: '当前处境', publicTraits: '公开印象', privateTraits: '内在底细'
+};
+const profileEditors = new WeakMap();
+
+function profileOrigin(change) {
+    if (!change) return '';
+    const label = ({ story: '剧情', lorebook: '世界书', manual: '手动' })[change.source] || '来源未记录';
+    return Number.isInteger(change.floor) ? `第 ${change.floor} 楼 · ${label}` : `初始档案 · ${label}`;
+}
+
+function profileDiffRow(key, previous, value, origin = '') {
+    return `<li><strong>${escapeHtml(profileLabels[key])}</strong>
+      <small>${escapeHtml(origin)}</small>
+      <div>${escapeHtml(previous || '（空）')} → ${escapeHtml(value || '（清空）')}</div></li>`;
+}
+
+function renderProfileChanges(card, editor) {
+    const history = card.querySelector('[data-wb="profileHistory"]');
+    if (!history) return;
+    const changes = editor.timeline?.changes || [];
+    history.innerHTML = changes.slice(0, editor.limit).map(item =>
+        profileDiffRow(item.key, item.previous, item.value, profileOrigin(item))
+    ).join('');
+    const more = card.querySelector('[data-wb="profileHistoryMore"]');
+    if (more) more.hidden = editor.limit >= changes.length;
+}
+
+function readProfileEdits(card, editor) {
+    const patch = {};
+    const preview = [];
+    for (const [key, input] of Object.entries(editor.inputs)) {
+        const value = input.value.replace(/\s+/g, ' ').trim();
+        const previous = editor.profile[key] || '';
+        if (value === previous) continue;
+        patch[key] = value;
+        preview.push(profileDiffRow(key, previous, value));
+    }
+    const all = editor.scope.value === 'all';
+    const floor = editor.timeline?.floor;
+    const label = Number.isInteger(floor) ? `从第 ${floor} 楼起` : '从本楼起';
+    const note = card.querySelector('[data-wb="profileScopeNote"]');
+    if (note) note.textContent = all
+        ? '修改项会覆盖全部楼层和其他回复中的旧值，其他字段不变。'
+        : label + '生效。保留较早楼层的档案。';
+    const view = card.querySelector('[data-wb="profilePreview"]');
+    if (view) {
+        view.hidden = preview.length === 0;
+        view.innerHTML = preview.length ? '<strong>保存前对照</strong><ul>' + preview.join('') + '</ul>' : '';
+    }
+    if (preview.length) editor.drafts.set(editor.key, { patch, scope: editor.scope.value });
+    else editor.drafts.delete(editor.key);
+    return patch;
+}
+
+function renderProfileEditor(panel, profile, chatId, npcId) {
+    const card = panel.querySelector('[data-wb="npcProfileCard"]');
+    if (!card) return;
+    let editor = profileEditors.get(card);
+    if (!editor) {
+        editor = { drafts: new Map(), inputs: {}, scope: card.querySelector('[data-wb="profileScope"]') };
+        if (!editor.scope) return;
+        for (const key of Object.keys(profileLabels)) {
+            const input = card.querySelector(`[data-profile-field="${key}"]`);
+            if (input) editor.inputs[key] = input;
+        }
+        profileEditors.set(card, editor);
+        card.addEventListener('input', () => readProfileEdits(card, editor));
+        card.addEventListener('change', () => readProfileEdits(card, editor));
+        card.querySelector('[data-wb="profileHistoryMore"]')?.addEventListener('click', () => {
+            editor.limit += 20;
+            renderProfileChanges(card, editor);
+        });
+    }
+    const key = JSON.stringify([chatId, npcId]);
+    const switched = key !== editor.key;
+    const draft = editor.drafts.get(key);
+    editor.timeline = actions?.inspectNpcProfileHistory?.(npcId);
+    editor.key = key;
+    editor.profile = profile;
+    if (switched) editor.limit = 20;
+    editor.scope.value = draft?.scope || 'current';
+    for (const [field, input] of Object.entries(editor.inputs)) {
+        const value = draft?.patch[field] ?? profile[field] ?? '';
+        if (input.value !== value) input.value = value;
+        const source = card.querySelector(`[data-profile-origin="${field}"]`);
+        if (source) source.textContent = profileOrigin(editor.timeline?.fields?.[field]);
+    }
+    const count = editor.timeline?.changes?.length || 0;
+    const meta = card.querySelector('[data-wb="npcProfileMeta"]');
+    if (meta) meta.textContent = count ? `${count} 条字段记录` : '可手动填写或从世界书同步';
+    const history = card.querySelector('[data-wb="profileHistoryBox"]');
+    if (history) {
+        if (switched) history.open = false;
+        history.hidden = !count;
+        renderProfileChanges(card, editor);
+    }
+    readProfileEdits(card, editor);
+}
+
 function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const panel = root();
     if (!panel) return;
@@ -1367,20 +1487,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             if (abilities.length) pieces.push(`专长: ${abilities.slice(0, 2).join('、')}`);
             compactSub.textContent = pieces.length ? pieces.join(' · ') : '暂无档案与别名，点右侧可编辑/对齐世界书/合并';
         }
-        for (const pField of ['role', 'appearance', 'status', 'publicTraits', 'privateTraits']) {
-            const inp = panel.querySelector(`[data-profile-field="${pField}"]`);
-            if (inp && document.activeElement !== inp) inp.value = profile[pField] || '';
-        }
-        const profMeta = panel.querySelector('[data-wb="npcProfileMeta"]');
-        if (profMeta) {
-            const metaParts = [];
-            if (profile.source === 'lorebook') metaParts.push('来源：世界书骨架');
-            else if (profile.source === 'story') metaParts.push('来源：剧情演化');
-            else if (profile.source === 'manual') metaParts.push('来源：手动编辑');
-            if (Number.isInteger(profile.updatedAtMsg)) metaParts.push(`更新于第 ${profile.updatedAtMsg} 楼`);
-            if (profile.revisionCount > 0) metaParts.push(`可回滚 ${profile.revisionCount} 次变更`);
-            profMeta.textContent = metaParts.join(' · ') || '尚未建立档案，可手动填写或从世界书同步';
-        }
+        renderProfileEditor(panel, profile, inspector.chatId || '', selectedNpcId);
         const seedLoreBtn = panel.querySelector('[data-action="seedNpcProfileFromLore"]');
         if (seedLoreBtn) seedLoreBtn.disabled = !state.hasChat || Boolean(state.running) || !selectedNpcId;
 
@@ -1535,7 +1642,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
           <div class="egm-memory-main">
             ${isEditing ? `<div class="egm-inline-edit-box">
               <label class="egm-meta-field">
-                <span>事实正文</span>
+                <span>事实正文（修改会影响所有知情人）</span>
                 <textarea class="text_pole" rows="2" data-edit-field="content">${escapeHtml(item.content || '')}</textarea>
               </label>
               <label class="egm-meta-field">
@@ -1554,14 +1661,15 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             ${isDistorted ? `<div class="egm-rumor-box"><span class="egm-badge egm-badge-distorted">失真传闻</span> 该角色记住的是局部或失真版本</div>` : ''}
             ${conflict ? `<div class="egm-rumor-box egm-conflict-rumor"><span class="egm-badge egm-badge-conflict">冲突传言存疑</span> 来自 ${escapeHtml(conflict.sourceNpc || '他人')}：${escapeHtml(conflict.distortedContent || '')}</div>` : ''}
             <div class="egm-memory-meta">
-              <span>第 ${floorNum} 楼${item.storyTime ? ` · ${escapeHtml(item.storyTime)}` : ''} · ${escapeHtml(srcLabel)} · ${escapeHtml(shortId)}</span>
+              ${item.status==='invalid' ? '<span class="egm-badge egm-badge-conflict">已失效 · 不再召回</span>' : ''}
+              <span>第 ${floorNum} 楼${item.learnedAtMsg > floorNum ? '发生 · 第 '+item.learnedAtMsg+' 楼获知' : ''}${item.storyTime ? ` · ${escapeHtml(item.storyTime)}` : ''} · ${escapeHtml(srcLabel)} · ${escapeHtml(shortId)}</span>
               ${repairLabel?`<span>${escapeHtml(repairLabel)}</span>`:''}
               ${item.isSecret ? '<span class="egm-badge egm-badge-secret" title="秘密事实">🔒 秘密</span>' : ''}
             </div>`}
           </div>
           ${isEditing ? '' : `<div class="egm-memory-actions">
             <button class="menu_button egm-btn-sm" type="button" data-action="editFact" data-fact-id="${escapeHtml(item.factId)}">编辑</button>
-            <button class="menu_button egm-btn-sm" type="button" data-action="revokeFact" data-fact-id="${escapeHtml(item.factId)}">忘却</button>
+            <button class="menu_button egm-btn-sm" type="button" data-action="revokeFact" data-fact-id="${escapeHtml(item.factId)}">撤销知情</button>
             <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteFact" data-fact-id="${escapeHtml(item.factId)}">删除</button>
           </div>`}
         </article>`;
@@ -1840,6 +1948,66 @@ async function saveApisFromPanel(noticeText = '✓ 接口设置已保存', onlyK
     setNotice(noticeText, 'ok');
 }
 
+function knowledgeStamp(item) {
+    // Keep the edited identity in memory. A different swipe can reuse both IDs.
+    if (!item) return '';
+    const {fact,cell} = item;
+    return JSON.stringify([fact.factId,fact.messageId,fact.content,fact.swipe,fact.sourceStamp,
+        fact.sourceDeleted,cell?.sourceType,cell?.sourceNpc,cell?.learnedAtMsg,cell?.distortedContent,
+        cell?.confidence,cell?.status]);
+}
+const matrixEdits = new WeakMap();
+
+function matrixGrantForm(detail, state, factId, requested, fallback) {
+    const npcs = state?.inspector?.npcs || [];
+    const selected = requested || npcs[0]?.id;
+    if (!selected) return;
+    const item = actions.inspectKnowledge?.(selected, factId);
+    if (actions.inspectKnowledge && !item) {
+        setNotice('该记录已变更，请刷新矩阵。', 'warn');
+        return;
+    }
+    const f = item?.fact || fallback;
+    if (f.sourceDeleted) {
+        setNotice('来源已失效，需先核对原楼或重新补缺。', 'warn');
+        return;
+    }
+    const prev = item?.cell;
+    const prior = prev?.sourceType && !prev.forgotten ? prev : null;
+    const speakerOptions = (preselectNpc, skip) => npcs.filter(n => n.id !== skip).map(n =>
+        `<option value="${escapeHtml(n.id)}" ${n.id === preselectNpc ? 'selected' : ''}>${escapeHtml(n.name || n.id)}</option>`).join('');
+    matrixDetailChatId = state.inspector.chatId || '';
+    const floor = f.messageId;
+    const current = Math.max(floor, item?.maxFloor ?? floor);
+    const types = ['WITNESS','ACTOR','HEARSAY','INFERRED','RUMOR_FALSE'];
+    const type = prior?.sourceType || (current > floor ? 'HEARSAY' : 'WITNESS');
+    detail.hidden = false;
+    detail.innerHTML = `<div class="egm-mx-detail-inner egm-mx-grant-box">
+        <strong>${prior ? '更新知情记录' : '授予角色知情'} · 事件发生于第 ${escapeHtml(String(floor))} 楼</strong>
+        <p>${escapeHtml(f.content)}</p>
+        <div class="egm-settings-grid">
+          <label class="egm-meta-field">目标角色<select class="text_pole" data-grant-field="npcId">${speakerOptions(selected)}</select></label>
+          <label class="egm-meta-field">知情来源<select class="text_pole" data-grant-field="sourceType">${types.map(t =>
+            `<option value="${t}" ${type === t ? 'selected' : ''}>${escapeHtml(sourceTypeLabel(t))}</option>`).join('')}</select></label>
+          <label class="egm-meta-field">获知楼层<input type="number" class="text_pole" min="${floor}" max="${current}" step="1" data-grant-field="learnedAtMsg" value="${prior?.learnedAtMsg ?? current}"></label>
+          <label class="egm-meta-field">消息来自<select class="text_pole" data-grant-field="sourceNpc"><option value="">未指定</option>${speakerOptions(prior?.sourceNpc,selected)}</select></label>
+          <label class="egm-meta-field">可信度（0–1）<input type="number" class="text_pole" min="0" max="1" step="any" data-grant-field="confidence" value="${prior?.confidence ?? ''}" placeholder="按来源默认"></label>
+        </div>
+        <label class="egm-meta-field">本人获知的内容（留空会获得完整事实）<textarea class="text_pole" data-grant-field="distortedContent" rows="2">${escapeHtml(prior?.distortedContent || '')}</textarea></label>
+        <small>${prior ? '已填入原有记录。请核对来源与获知时间。' : '默认从当前楼起知情，按实际发生时间修改。'}手动授权会覆盖该角色的撤销标记。</small>
+        <div class="egm-actions"><button type="button" class="menu_button egm-btn-sm egm-btn-primary" data-action="matrixGrant" data-chat-id="${escapeHtml(matrixDetailChatId)}" data-fact-id="${escapeHtml(factId)}">确认授予知情</button>
+        <button type="button" class="menu_button egm-btn-sm" data-action="closeMatrixDetail">取消</button></div></div>`;
+    matrixEdits.set(detail,{selected, factId, floor, current, fallback, stamp:knowledgeStamp(item)});
+    detail.scrollIntoView?.({block:'nearest'});
+}
+
+function correctionWarning(npcId,factId) {
+    const deps = actions.knowledgeImpact?.(npcId,factId)?.dependents || [];
+    const affected = deps.slice(0,5).map(d => d.npcId+' · '+d.shortId+'（'+(d.kind==='inference'?'推断':'转述')+'）');
+    return '更正为「'+npcId+'」从未获知此条？' +
+        (deps.length ? '\n将同时撤回缺少独立依据的 '+deps.length+' 条记录。\n'+affected.join('\n') : '');
+}
+
 async function handleClick(event) {
     const panel = root();
     if (panel) {
@@ -1938,17 +2106,32 @@ async function handleClick(event) {
         if (action === 'saveNpcProfile') {
             if (!selectedNpcId || typeof actions?.saveNpcProfile !== 'function') return;
             const targetNpc = selectedNpcId;
-            const patch = {};
-            for (const f of ['role', 'appearance', 'status', 'publicTraits', 'privateTraits']) {
-                const inp = panel?.querySelector(`[data-profile-field="${f}"]`);
-                if (inp) patch[f] = String(inp.value || '').trim();
-            }
-            const ok = await actions.saveNpcProfile(targetNpc, patch);
-            if (!ok) {
-                setNotice('未能保存角色档案：当前聊天未就绪或记忆任务正在运行，草稿已保留', 'warn');
+            const card = panel.querySelector('[data-wb="npcProfileCard"]');
+            const editor = profileEditors.get(card);
+            if (!editor) return;
+            const key = editor.key;
+            const patch = readProfileEdits(card, editor);
+            const fields = Object.keys(patch);
+            if (!fields.length) {
+                setNotice('档案没有变化', 'muted');
                 return;
             }
-            setNotice(`✓ 已保存「${targetNpc}」的角色固有档案`, 'ok');
+            const all = editor.scope.value === 'all';
+            if (all && !globalThis.confirm(`将「${targetNpc}」的${fields.map(f => profileLabels[f]).join('、')}修正到全部历史？这些字段原来的分楼记录将被移除。`)) return;
+            const model = editor.timeline;
+            if (model) patch.__profileEdit = {
+                chatId: model.chatId, npcId: targetNpc, floor: model.floor, stamp: model.stamp, swipe: model.swipe,
+                scope: all ? 'all' : 'current',
+                before: Object.fromEntries(fields.map(f => [f, editor.profile[f] || '']))
+            };
+            const draft = editor.drafts.get(key);
+            const ok = await actions.saveNpcProfile(targetNpc, patch);
+            if (!ok) {
+                setNotice('档案、聊天或楼层已变化，或记忆任务正在运行。草稿已保留，请核对后再保存。', 'warn');
+                return;
+            }
+            if (editor.drafts.get(key) === draft) editor.drafts.delete(key);
+            setNotice(`✓ 已保存「${targetNpc}」的档案 · ${all ? '已修正全部历史' : '从本楼起生效'}`, 'ok');
             refreshMemoryPanel();
             return;
         }
@@ -2460,116 +2643,80 @@ async function handleClick(event) {
             setNotice(onlyRated ? `✓ 已导出 ${qCount} 条评分召回用例` : `✓ 已导出日志（含 ${qCount} 条召回记录）`, 'ok');
             return;
         }
-        if (action === 'matrixCell') {
-            const npcId = button.dataset.npcId || '';
-            const factId = button.dataset.factId || '';
-            const panel = root();
-            const detail = panel?.querySelector('[data-state="matrixDetail"]');
-            if (detail && npcId && factId) {
-                const src = button.dataset.sourceLabel || '已知';
-                const text = button.dataset.factText || '';
-                const floor = button.dataset.floor || '0';
-                const curState = actions?.getState?.();
-                const busy = Boolean(curState?.running);
-                const openedChatId = curState?.inspector?.chatId || '';
-                matrixDetailChatId = openedChatId;
-                detail.hidden = false;
-                detail.innerHTML = `<div class="egm-mx-detail-inner">
-                  <div><strong>${escapeHtml(npcId)}</strong> · 第 ${escapeHtml(floor)} 楼 · <span class="egm-badge">${escapeHtml(src)}</span></div>
-                  <div style="margin:6px 0;">${escapeHtml(text)}</div>
-                  <div class="egm-actions">
-                    <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="matrixRevoke" data-chat-id="${escapeHtml(openedChatId)}" data-npc-id="${escapeHtml(npcId)}" data-fact-id="${escapeHtml(factId)}" ${busy ? 'disabled title="记忆任务运行中，暂不可修改"' : ''}>让该角色忘却此条</button>
-                    <button class="menu_button egm-btn-sm" type="button" data-action="closeMatrixDetail">关闭</button>
-                  </div>
-                </div>`;
-            }
-            return;
-        }
-        if (action === 'matrixRevoke') {
-            const npcId = button.dataset.npcId || '';
-            const factId = button.dataset.factId || '';
-            const targetChatId = button.dataset.chatId || '';
-            if (npcId && factId) {
-                const curState = actions?.getState?.();
-                const liveChatId = curState?.inspector?.chatId || '';
-                // 第二轮#12: 强绑定打开详情时的 chatId，防止切聊后误删新聊天里的同 ID 认知边
-                if (targetChatId && liveChatId !== targetChatId) {
-                    const detail = root()?.querySelector('[data-state="matrixDetail"]');
-                    if (detail) { detail.hidden = true; detail.innerHTML = ''; }
-                    matrixDetailChatId = '';
-                    setNotice('聊天已切换，已取消撤销操作，请重新选择', 'warn');
-                    renderMatrixTab();
-                    return;
-                }
-                if (curState?.running) {
-                    setNotice('记忆任务运行中，暂不可修改知情记录', 'warn');
-                    return;
-                }
-                const revoked = await actions.revokeNpcFact?.(npcId, factId);
-                if (!revoked) {
-                    setNotice('未能撤销该条知情记录（任务运行中或记录已不存在）', 'warn');
-                    refreshMemoryPanel();
-                    return;
-                }
-                const detail = root()?.querySelector('[data-state="matrixDetail"]');
-                if (detail) { detail.hidden = true; detail.innerHTML = ''; }
-                matrixDetailChatId = '';
-                setNotice(`✓ 已让「${npcId}」忘却该条记忆`, 'ok');
-                renderMatrixTab();
-                refreshMemoryPanel();
-            }
-            return;
-        }
-        if (action === 'openMatrixGrant') {
-            const factId = button.dataset.factId || '';
-            const floor = button.dataset.floor || '0';
-            const text = button.dataset.factText || '';
-            const preselectNpc = button.dataset.npcId || '';
-            const detail = panel?.querySelector('[data-state="matrixDetail"]');
-            const curState = actions?.getState?.();
-            const npcs = Array.isArray(curState?.inspector?.npcs) ? curState.inspector.npcs : [];
-            if (detail && factId && npcs.length) {
-                const openedChatId = curState?.inspector?.chatId || '';
-                matrixDetailChatId = openedChatId;
-                detail.hidden = false;
-                detail.innerHTML = `<div class="egm-mx-detail-inner egm-mx-grant-box">
-                  <div><strong>＋ 授予角色知情</strong> · 第 ${escapeHtml(floor)} 楼</div>
-                  <div style="margin:4px 0 8px;opacity:.88;">${escapeHtml(text)}</div>
-                  <div class="egm-settings-grid">
-                    <label class="egm-meta-field"><span>目标角色</span><select class="text_pole" data-grant-field="npcId">${npcs.map(n => `<option value="${escapeHtml(n.id)}" ${n.id === preselectNpc ? 'selected' : ''}>${escapeHtml(n.name || n.id)}</option>`).join('')}</select></label>
-                    <label class="egm-meta-field"><span>知情来源</span><select class="text_pole" data-grant-field="sourceType"><option value="WITNESS">亲眼目击</option><option value="ACTOR">亲身经历</option><option value="HEARSAY">听闻转述</option><option value="INFERRED">线索推测</option><option value="RUMOR_FALSE">轻信谣言</option></select></label>
-                  </div>
-                  <label class="egm-meta-field" style="margin-top:6px;"><span>该角色以为的失真版本（可选，留空=与原事实一致）</span><input class="text_pole" type="text" data-grant-field="distortedContent" placeholder="留空则直接知晓客观真相"></label>
-                  <div class="egm-actions" style="margin-top:8px;">
-                    <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="matrixGrant" data-chat-id="${escapeHtml(openedChatId)}" data-fact-id="${escapeHtml(factId)}" ${curState?.running ? 'disabled' : ''}>确认授予知情</button>
-                    <button class="menu_button egm-btn-sm" type="button" data-action="closeMatrixDetail">取消</button>
-                  </div>
-                </div>`;
-            }
-            return;
-        }
-        if (action === 'matrixGrant') {
-            const factId = button.dataset.factId || '';
-            const targetChatId = button.dataset.chatId || '';
-            const curState = actions?.getState?.();
+        if (['matrixCell','openMatrixGrant','matrixGrant','matrixRevoke','matrixForget'].includes(action)) {
+            const factId = button.dataset.factId;
+            const curState = actions.getState();
             const liveChatId = curState?.inspector?.chatId || '';
+            const targetChatId = button.dataset.chatId;
+            const detail = panel?.querySelector('[data-state="matrixDetail"]');
+            if (!factId || !detail) return;
             if (targetChatId && liveChatId !== targetChatId) {
-                setNotice('聊天已切换，已取消授予操作', 'warn');
+                detail.hidden = true;
+                detail.innerHTML = '';
+                matrixDetailChatId = '';
+                setNotice('聊天已切换，请重新选择。', 'warn');
                 renderMatrixTab();
                 return;
             }
-            const detail = panel?.querySelector('[data-state="matrixDetail"]');
-            const npcId = detail?.querySelector('[data-grant-field="npcId"]')?.value || '';
-            const sourceType = detail?.querySelector('[data-grant-field="sourceType"]')?.value || 'WITNESS';
-            const distortedContent = String(detail?.querySelector('[data-grant-field="distortedContent"]')?.value || '').trim() || null;
-            if (npcId && factId && typeof actions?.grantManualKnowledge === 'function') {
-                await actions.grantManualKnowledge(npcId, factId, { sourceType, distortedContent });
-                if (detail) { detail.hidden = true; detail.innerHTML = ''; }
+            const npcId = button.dataset.npcId || '';
+            const fallback = {messageId:Number(button.dataset.floor || 0), content:button.dataset.factText || ''};
+            const item = actions.inspectKnowledge?.(npcId, factId);
+            const close = () => {
+                detail.hidden = true;
+                detail.innerHTML = '';
+                matrixEdits.delete(detail);
                 matrixDetailChatId = '';
-                setNotice(`✓ 已授予「${npcId}」知情权`, 'ok');
-                renderMatrixTab();
-                refreshMemoryPanel();
+            };
+            if (action === 'matrixCell') {
+                if (!npcId || (actions.inspectKnowledge && !item?.cell)) return;
+                const f = item?.fact ?? fallback, c = item?.cell;
+                matrixDetailChatId = liveChatId;
+                detail.hidden = false;
+                const evidence = `<p>第 ${f.messageId} 楼发生 · 第 ${c?.learnedAtMsg ?? f.messageId} 楼获知 · ${escapeHtml(button.dataset.sourceLabel || '已知')}</p><p>${escapeHtml(c?.distortedContent || f.content)}</p>`;
+                const keys = `data-chat-id="${escapeHtml(liveChatId)}" data-npc-id="${escapeHtml(npcId)}" data-fact-id="${escapeHtml(factId)}"`;
+                detail.innerHTML = `<div class="egm-mx-detail-inner">
+                    <strong>${escapeHtml(npcId)}</strong>${evidence}
+                    <div class="egm-actions">
+                    ${!f.sourceDeleted ? `<button class="menu_button egm-btn-sm" type="button" data-action="openMatrixGrant" ${keys}>编辑知情</button>
+                    <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="matrixRevoke" ${keys}>更正为从未知晓</button>` : ''}
+                    <button class="menu_button egm-btn-sm" type="button" data-action="closeMatrixDetail">关闭</button></div></div>`;
+                matrixEdits.set(detail,{stamp:knowledgeStamp(item),selected:npcId,factId});
+                detail.scrollIntoView?.({block:'nearest'});
+                return;
             }
+            if (curState?.running) return setNotice('记忆任务进行中，暂时无法修改。','warn');
+            if (action === 'openMatrixGrant') return matrixGrantForm(detail,curState,factId,npcId,fallback);
+            const edit = matrixEdits.get(detail);
+            const stale = () => setNotice('该记录或分支已经发生变化，请重新打开详情。','warn');
+            if (!edit || edit.factId !== factId) return stale();
+            if (action === 'matrixGrant') {
+                const value = key => String(detail.querySelector('[data-grant-field="'+key+'"]')?.value || '').trim();
+                const dest = value('npcId');
+                if (!dest) return setNotice('请选择目标角色。','warn');
+                const now = actions.inspectKnowledge?.(dest,factId);
+                if (actions.inspectKnowledge && (edit.selected !== dest || !now || knowledgeStamp(now) !== edit.stamp)) return stale();
+                const learnedAtMsg = Number(value('learnedAtMsg'));
+                const sourceType = value('sourceType') || 'WITNESS';
+                const byWord = ['HEARSAY','RUMOR_FALSE'].includes(sourceType);
+                const confidence = value('confidence') ? Number(value('confidence')) : null;
+                if (value('learnedAtMsg') && (!Number.isInteger(learnedAtMsg) || learnedAtMsg < edit.floor || learnedAtMsg > edit.current))
+                    return setNotice('获知时间应在事实发生楼与当前楼之间。','warn');
+                if (confidence !== null && !(confidence>=0 && confidence<=1)) return setNotice('可信度应在 0 到 1 之间。','warn');
+                const opts = {sourceType, distortedContent:value('distortedContent') || null,
+                    sourceNpc:byWord ? value('sourceNpc') || null : null,
+                    learnedAtMsg:value('learnedAtMsg') ? learnedAtMsg : edit.current,confidence};
+                const ok = await actions.grantManualKnowledge?.(dest,factId,opts);
+                if (!ok) return setNotice('未能授权，请核对角色、来源和获知楼层。','warn');
+                setNotice(`✓ 已授予「${dest}」知情权`, 'ok');
+            } else {
+                if (!npcId || edit.selected !== npcId || knowledgeStamp(item) !== edit.stamp) return stale();
+                if (!globalThis.confirm(correctionWarning(npcId,factId))) return;
+                const revoked = await actions.revokeNpcFact?.(npcId, factId);
+                if (!revoked) return setNotice('未能撤销，记录可能已经变化。','warn');
+                setNotice(`✓ 已更正「${npcId}」的知情记录`, 'ok');
+            }
+            close();
+            refreshMemoryPanel();
             return;
         }
         if (action === 'closeMatrixDetail') {
@@ -2734,10 +2881,14 @@ async function handleClick(event) {
                 setNotice('源角色与目标角色不能相同', 'warn');
                 return;
             }
-            if (!globalThis.confirm(`将「${srcId}」的所有事件、事实与认知边无损合并至「${targetId}」？（若「${srcId}」不是通用泛称，将自动收编为「${targetId}」的别名）`)) return;
+            const plan = actions.mergeImpact?.(srcId,targetId);
+            const conflicts = plan?.conflicts || [];
+            const warning = conflicts.length ? '\n有 '+conflicts.length+' 条知情与作者撤销记录冲突，保留撤销决定。\n'+
+                conflicts.slice(0,5).map(c=>c.shortId+' '+c.content.slice(0,45)).join('\n') : '';
+            if (!globalThis.confirm(`将「${srcId}」并入「${targetId}」？非泛称原名将作为别名保留。${warning}`)) return;
             const res = await actions.mergeNpcs(srcId, targetId, { keepSourceAsAlias: true });
             selectedNpcId = res?.mergedInto || targetId;
-            setNotice(`✓ 已将「${srcId}」无损合并至「${selectedNpcId}」${res?.addedAlias ? `（已收编别名「${res.addedAlias}」）` : ''}`, 'ok');
+            setNotice(`✓ 已将「${srcId}」合并至「${selectedNpcId}」${res?.addedAlias ? `（已收编别名「${res.addedAlias}」）` : ''}`, 'ok');
             refreshMemoryPanel();
             return;
         }
@@ -2864,8 +3015,9 @@ async function handleClick(event) {
         } else if (action === 'revokeFact') {
             const factId = button.dataset.factId;
             if (!selectedNpcId || !factId || !actions?.revokeNpcFact) return;
-            await actions.revokeNpcFact(selectedNpcId, factId);
-            setNotice(`✓ 已让「${selectedNpcId}」忘却该条记忆`, 'ok');
+            if (!globalThis.confirm(correctionWarning(selectedNpcId,factId))) return;
+            if (!await actions.revokeNpcFact(selectedNpcId, factId)) return setNotice('撤销失败，记录已变化。', 'warn');
+            setNotice(`✓ 已更正「${selectedNpcId}」的知情记录`, 'ok');
         } else if (action === 'deleteFact') {
             const factId = button.dataset.factId;
             if (!factId || !actions?.deleteFact) return;
@@ -2961,6 +3113,12 @@ function bindPanel() {
 
     panel.addEventListener('change', async event => {
         const target = event.target;
+        if (target.matches('[data-grant-field="npcId"]')) {
+            const detail = panel.querySelector('[data-state="matrixDetail"]');
+            const edit = matrixEdits.get(detail);
+            if (edit) matrixGrantForm(detail, actions.getState(), edit.factId, target.value, edit.fallback);
+            return;
+        }
         if (target.matches('[data-wb="npcSelect"]')) {
             selectedNpcId = target.value;
             renderWorkbench(actions?.getState?.());

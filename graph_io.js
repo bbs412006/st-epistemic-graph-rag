@@ -32,6 +32,51 @@ function authorFields(fact, previous) {
     };
 }
 
+// Deleted speakers no longer have an outgoing edge to replay. Keep an explicit
+// copy of what the listener heard, not an authorization for the missing sender.
+// Only the portable import path understands this receipt. A normal model grant
+// continues to require the source character's knowledge.
+const PORTABLE_FORMAT = 'haro.graph/2';
+const isReport = edge => ['HEARSAY', 'RUMOR_FALSE'].includes(edge.sourceType);
+function testimonyReceipt(npcId, edge, fact) {
+    return {
+        eventId: fact.eventId, factId: fact.id, speaker: edge.sourceNpc, listener: npcId,
+        floor: edge.learnedAtMsg, type: edge.sourceType, text: edge.distortedContent || fact.content
+    };
+}
+
+function archivedTestimony(graph, grant) {
+    const receipt = grant.testimony;
+    const fact = graph.facts.get(grant.factId);
+    if (!receipt || !fact || grant.manual || !isReport(grant) ||
+        !graph.npcs.has(grant.npcId) || !graph.excludedNpcs?.has(grant.sourceNpc) ||
+        !Number.isInteger(grant.learnedAtMsg) || grant.learnedAtMsg < fact.messageId ||
+        !Number.isFinite(grant.confidence) || grant.confidence < 0 || grant.confidence > 1) return null;
+    const expected = testimonyReceipt(grant.npcId, grant, fact);
+    if (!Object.entries(expected).every(([key, value]) => receipt[key] === value)) return null;
+    return {
+        factId: fact.id, sourceType: grant.sourceType, sourceNpc: grant.sourceNpc,
+        learnedAtMsg: grant.learnedAtMsg, confidence: grant.confidence,
+        distortedContent: grant.distortedContent || null
+    };
+}
+
+function exportEvidence(e) {
+    return {
+        sourceType: e.sourceType,
+        sourceNpc: e.sourceNpc,
+        learnedAtMsg: e.learnedAtMsg,
+        confidence: e.confidence,
+        distortedContent: e.distortedContent,
+        ...(e.manual && { manual: true }),
+        ...(e.noticedCue && { noticedCue: e.noticedCue }),
+        ...(e.basisFactIds && { basisFactIds: e.basisFactIds }),
+        ...(e.conflictRumor && { conflictRumor: e.conflictRumor }),
+        ...(Array.isArray(e.learnedTriggers) && e.learnedTriggers.length ? { learnedTriggers: e.learnedTriggers } : {}),
+        ...(Number.isInteger(e.noiseCount) && e.noiseCount > 0 ? { noiseCount: e.noiseCount } : {})
+    };
+}
+
 export async function importGraphJson(text, targetGraph) {
     let payload;
     try {
@@ -186,8 +231,21 @@ export async function importGraphJson(text, targetGraph) {
         warnings.push(`${npcId} → ${fact.id}：作者已撤销知情，已跳过`);
         return false;
     });
-    const refusedRaw = targetGraph.applyGrants(grantsToApply);
+    // Restore valid prior testimony before checking the listener's downstream
+    // disclosures. A partially edited receipt must not grant a different story.
     const refused = [];
+    const pending = grantsToApply.filter(g => {
+        if (payload.haroFormat !== PORTABLE_FORMAT || !g.testimony) return true;
+        const archived = archivedTestimony(targetGraph, g);
+        const edges = targetGraph.knowledgeEdges.get(g.npcId);
+        if (!archived || !edges) {
+            refused.push(g);
+            return false;
+        }
+        if (!edges.has(archived.factId)) edges.set(archived.factId, archived);
+        return false;
+    });
+    const refusedRaw = targetGraph.applyGrants(pending);
     for (const g of refusedRaw) {
         if (g.manual && typeof targetGraph.grantManualKnowledge === 'function') {
             const ok = targetGraph.grantManualKnowledge(g.npcId, g.factId, {
@@ -204,7 +262,9 @@ export async function importGraphJson(text, targetGraph) {
     for (const g of refused) warnings.push(`${g.npcId} → ${g.factId}：获知依据或能力条件不足，已跳过`);
 
     // 恢复认知边上的闭环反馈权重（learnedTriggers / noiseCount / manual）
+    const skipped = new Set(refused);
     for (const g of grantsToApply) {
+        if (skipped.has(g)) continue;
         const resolvedNpc = typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(g.npcId) : g.npcId;
         const fact = typeof targetGraph.resolveFactRef === 'function' ? targetGraph.resolveFactRef(g.factId) : null;
         const edge = resolvedNpc && fact ? targetGraph.knowledgeEdges?.get(resolvedNpc)?.get(fact.id) : null;
@@ -275,14 +335,33 @@ export async function importGraphJson(text, targetGraph) {
 }
 
 export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {}) {
-    const data = targetGraph.serialize({ binaryEmbeddings: false });
+    const data = targetGraph.serialize({ binaryEmbeddings: false, includeEmbeddings });
     const factsByEvent = new Map();
     for (const [fid, f] of data.facts) {
         if (!factsByEvent.has(f.eventId)) factsByEvent.set(f.eventId, []);
         factsByEvent.get(f.eventId).push([fid, f]);
     }
 
+    // Group once so long archives don't repeatedly scan every NPC's edges
+    // for every event. Keep external fact IDs intact.
+    const byId = new Map(data.facts);
+    const grantsByEvent = new Map();
+    const excluded = new Set((data.excludedNpcs || []).map(n => n.id));
+    for (const [npcId, edges] of data.knowledgeEdges) {
+        for (const [id, edge] of edges) {
+            const fact = byId.get(edge.factId || id);
+            if (!fact) continue;
+            if (!grantsByEvent.has(fact.eventId)) grantsByEvent.set(fact.eventId, []);
+            grantsByEvent.get(fact.eventId).push({
+                npcId, factId: fact.id, ...exportEvidence(edge),
+                ...(isReport(edge) && !edge.manual && excluded.has(edge.sourceNpc) && {
+                    testimony: testimonyReceipt(npcId, edge, fact)
+                })
+            });
+        }
+    }
     return JSON.stringify({
+        haroFormat: PORTABLE_FORMAT,
         factSeq: data.factSeq ?? 0,
         ...(data.excludedNpcs?.length && {excludedNpcs:data.excludedNpcs}),
         npcs: data.npcs.map(([id, v]) => {
@@ -340,25 +419,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                     embeddingSpace: f.embeddingSpace || null
                 })
             })),
-            grants: data.knowledgeEdges.flatMap(([npcId, edges]) =>
-                edges
-                    .filter(([fid, e]) => (factsByEvent.get(ev.id) || []).some(([efid]) => efid === (e?.factId || fid)))
-                    .map(([fid, e]) => ({
-                        npcId,
-                        factId: e?.factId || fid,
-                        sourceType: e.sourceType,
-                        sourceNpc: e.sourceNpc,
-                        learnedAtMsg: e.learnedAtMsg,
-                        confidence: e.confidence,
-                        distortedContent: e.distortedContent,
-                        ...(e.manual && { manual: true }),
-                        ...(e.noticedCue && { noticedCue: e.noticedCue }),
-                        ...(e.basisFactIds && { basisFactIds: e.basisFactIds }),
-                        ...(e.conflictRumor && { conflictRumor: e.conflictRumor }),
-                        ...(Array.isArray(e.learnedTriggers) && e.learnedTriggers.length ? { learnedTriggers: e.learnedTriggers } : {}),
-                        ...(Number.isInteger(e.noiseCount) && e.noiseCount > 0 ? { noiseCount: e.noiseCount } : {})
-                    }))
-            )
+            grants: grantsByEvent.get(ev.id) || []
         })),
         ...(Array.isArray(data.commitments) && data.commitments.length ? { commitments: data.commitments.map(([, c]) => c) } : {}),
         ...(data.timeAnchor ? { timeAnchor: data.timeAnchor } : {}),

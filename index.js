@@ -5215,6 +5215,16 @@ const wandActions = {
             });
         return { chatId: currentChatId(), npcs, facts, totalFacts: allFacts.length };
     },
+    inspectKnowledge(npcId, factId) {
+        if (currentChatId() !== activeGraphChatId) return null;
+        const fact = graph.facts.get(factId);
+        if (!fact) return null;
+        const ev = graph.events.get(fact.eventId);
+        const cell = graph.knowledgeEdges.get(npcId)?.get(factId);
+        return { fact: {factId,messageId:fact.messageId,content:fact.content,
+            sourceStamp:ev?.floorStamp, swipe:ev?.swipe,sourceDeleted:graph.isFactSourceDeleted(fact)},
+            cell: cell && {...cell},maxFloor:Math.max(fact.messageId, (getContext()?.chat?.length || 0)-1) };
+    },
     inspectNpc(npcId) {
         const target = npcId || resolveActiveNpc() || graph.npcs.keys().next().value || '';
         if (!target) return { npcId: '', name: '', aliases: [], abilities: [], items: [], unauthorizedSecretCount: 0 };
@@ -5232,6 +5242,9 @@ const wandActions = {
                 orderIndex: Number.isInteger(fact.orderIndex) ? fact.orderIndex : 0,
                 storyTime: graph.normalizeStoryTime(fact.timestamp),
                 repairSource: graph.events.get(fact.eventId)?.npcRepair || null,
+                status: graph.isFactSourceDeleted(fact) ? 'invalid' : 'active',
+                sourceStamp: graph.events.get(fact.eventId)?.floorStamp,
+                swipe: graph.events.get(fact.eventId)?.swipe,
                 content: fact.content,
                 distortedContent: edge.distortedContent || null,
                 isSecret: Boolean(fact.isSecret),
@@ -5583,20 +5596,43 @@ const wandActions = {
             elapsedMs: Math.round(Math.max(0, nowMs() - t0))
         };
     },
+    inspectNpcProfileHistory(npcId) {
+        const ctx = getContext();
+        if (!ctx?.chatId || ctx.chatId !== activeGraphChatId || !graph.npcs.has(npcId)) return null;
+        const floor = Math.max(0, (ctx.chat?.length || 0) - 1);
+        const row = ctx.chat?.[floor];
+        return {
+            ...graph.getNpcProfileHistory(npcId),
+            floor, chatId: ctx.chatId, stamp: floorIdentity(row), swipe: row?.swipe_id ?? 0
+        };
+    },
     async saveNpcProfile(npcId, profilePatch = {}) {
         const chatId = currentChatId();
         if (!npcId || !chatId || chatId !== activeGraphChatId || backfillJob) return false;
+        const { __profileEdit: edit, ...fields } = profilePatch;
+        if (edit && (edit.chatId !== chatId || edit.npcId !== npcId)) return false;
+        const allHistory = edit?.scope === 'all';
+        const floor = Math.max(0, (getContext()?.chat?.length || 0) - 1);
         return enqueueGraphWrite(chatId, async () => {
-            const res = graph.updateNpcProfile(npcId, profilePatch, {
+            if (backfillJob || !graph.npcs.has(npcId)) return false;
+            const chat = getContext()?.chat;
+            const row = chat?.[floor];
+            if (!allHistory && (Math.max(0, (chat?.length || 0) - 1) !== floor || (edit && (
+                edit.floor !== floor || edit.stamp !== floorIdentity(row) || edit.swipe !== (row?.swipe_id ?? 0)
+            )))) return false;
+            const current = graph.getNpcProfile(npcId);
+            if (edit && Object.keys(fields).some(key => current[key] !== edit.before?.[key])) return false;
+            const res = graph.updateNpcProfile(npcId, fields, {
+                floor: allHistory ? null : floor,
                 source: 'manual',
-                recordRevision: false
+                recordRevision: !allHistory
             });
             if (res?.changed) {
                 await persistCurrentGraph(chatId);
                 recordMemoryOp(chatId, {
                     opType: 'npc_profile',
                     title: `编辑角色档案 · ${res.npcId}`,
-                    summary: `已更新「${res.npcId}」的固有属性条目`
+                    summary: allHistory ? '修正全部历史中的指定字段' : `从第 ${floor} 楼起生效`
                 });
                 updateStatus();
             }
@@ -5826,6 +5862,9 @@ const wandActions = {
             return ok;
         });
     },
+    mergeImpact(sourceNpcId, targetNpcId) {
+        return graph.mergeImpact(sourceNpcId, targetNpcId);
+    },
     async mergeNpcs(sourceNpcId, targetNpcId, { keepSourceAsAlias = true } = {}) {
         const chatId = currentChatId();
         if (!chatId || chatId !== activeGraphChatId || backfillJob) throw Error('请先打开聊天并结束记忆任务');
@@ -5861,22 +5900,27 @@ const wandActions = {
             return ok;
         });
     },
-    async revokeNpcFact(npcId, factId) {
+    knowledgeImpact(npcId, factId) {
+        return graph.knowledgeImpact(npcId, factId);
+    },
+    async revokeNpcFact(npcId, factId, { mode = 'correct' } = {}) {
         const chatId = currentChatId();
         if (!npcId || !factId || !chatId || chatId !== activeGraphChatId || backfillJob) return false;
         return enqueueGraphWrite(chatId, async () => {
             const targetFact = graph.resolveFactRef(factId);
-            const ok = graph.revokeKnowledge(npcId, factId);
+            const floor = Math.max(0, (getContext()?.chat?.length || 0) - 1);
+            const ok = mode === 'forget'
+                ? graph.forgetKnowledge(npcId, factId, floor)
+                : mode === 'correct' && graph.revokeKnowledge(npcId, factId);
             if (ok) {
-                // A repair may add other evidence, but must not undo an explicit
-                // revocation of this fact. A manual grant above lifts the veto.
-                if (targetFact) targetFact.authorRevoked = [...new Set([...(targetFact.authorRevoked || []), graph.resolveNpcId(npcId)])];
                 await persistCurrentGraph(chatId);
                 recordMemoryOp(chatId, {
                     opType: 'fact_revoke',
                     floor: Number.isInteger(targetFact?.messageId) ? targetFact.messageId : null,
-                    title: `角色忘却 · ${npcId}`,
-                    summary: `已撤销「${npcId}」对事实 ${targetFact?.shortId || factId} 的知情权限${targetFact?.content ? `：${targetFact.content}` : ''}`
+                    title: `${mode === 'forget' ? '角色忘却' : '更正知情'} · ${npcId}`,
+                    summary: mode === 'forget'
+                        ? `「${npcId}」从第 ${floor} 楼起忘记 ${targetFact?.shortId || factId}`
+                        : `已撤销「${npcId}」对事实 ${targetFact?.shortId || factId} 的知情权限${targetFact?.content ? `：${targetFact.content}` : ''}`
                 });
             }
             updateStatus();

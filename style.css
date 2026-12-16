@@ -3322,3 +3322,51 @@
     max-height: 260px;
     overflow: auto;
 }
+
+/* 角色档案的生效范围、字段来源与修订时间线 */
+.eg-memory-panel [data-wb="npcProfileCard"] {
+    grid-template-columns: minmax(0, 1fr);
+    overflow-wrap: anywhere;
+}
+.eg-memory-panel .egm-profile-origin:empty { display: none; }
+.eg-memory-panel .egm-profile-origin,
+.eg-memory-panel .egm-profile-scope small,
+.eg-memory-panel .egm-profile-history small {
+    font-size: 12px;
+    line-height: 1.45;
+    opacity: .82;
+}
+.eg-memory-panel .egm-profile-preview {
+    border-inline-start: 3px solid var(--egm-accent);
+    padding: 8px 12px;
+    background: var(--egm-card);
+}
+.eg-memory-panel .egm-profile-history summary {
+    cursor: pointer;
+    font-weight: 600;
+    padding-block: 10px;
+}
+.eg-memory-panel .egm-profile-history ol,
+.eg-memory-panel .egm-profile-preview ul {
+    padding: 0;
+    margin: 0;
+    list-style: none;
+}
+.eg-memory-panel .egm-profile-history li,
+.eg-memory-panel .egm-profile-preview li {
+    padding-block: 8px;
+    font-size: 13px;
+    line-height: 1.55;
+    border-top: 1px solid var(--egm-border);
+    white-space: normal;
+}
+.eg-memory-panel .egm-profile-history small { display: inline-block; margin-inline-start: 5px; }
+@media (max-width: 720px) {
+    .eg-memory-panel [data-wb="npcProfileCard"] .menu_button,
+    .eg-memory-panel [data-wb="npcProfileCard"] select,
+    .eg-memory-panel .egm-profile-history summary {
+        min-height: 42px;
+        white-space: normal;
+    }
+    .eg-memory-panel .egm-profile-history small { display: block; margin: 0; }
+}
