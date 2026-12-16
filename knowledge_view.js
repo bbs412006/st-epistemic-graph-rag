@@ -11,6 +11,14 @@ function edgeFields(edge) {
         conflictRumor:conflictRumor && {...conflictRumor}};
 }
 
+function evidence(graph, id, factId, floor, source) {
+    return graph.personas?.has(id) ? graph.personaEvidenceAt(id, factId, floor)
+        : graph._evidenceAt(id, factId, floor, source);
+}
+function stored(graph, id, factId) {
+    return (graph.personas?.get(id)?.knowledge ?? graph.knowledgeEdges.get(id))?.get(factId);
+}
+
 export function knowledgeStatus(graph, npcId, fact, edge, floor = Infinity) {
     if (graph.isFactSourceDeleted(fact)) return 'invalid';
     if (fact.authorRevoked?.includes(npcId)) return 'revoked';
@@ -22,7 +30,7 @@ export function knowledgeStatus(graph, npcId, fact, edge, floor = Infinity) {
         seen.add(next);
         const later = graph.facts.get(next);
         if (!later) break;
-        const known = graph._evidenceAt(npcId,next,floor);
+        const known = evidence(graph,npcId,next,floor);
         if (later.messageId <= floor && known && !graph.isFactSourceDeleted(later) &&
             graph._doesVisibleEdgeConveyStateSupersession(fact,{fact:later,edge:known})) return 'historical';
         next = later.supersededBy;
@@ -37,6 +45,7 @@ export function knowledgeStatus(graph, npcId, fact, edge, floor = Infinity) {
 export function knowledgeView(graph, {chatId='',maxFloor=0,asOf=null,log=null} = {}) {
     const latest = asOf == null || asOf === '';
     const floor = latest ? Infinity : Math.max(0, Math.min(maxFloor, Math.floor(Number(asOf) || 0)));
+    const protagonist = latest ? graph.activePersonaId : graph.personaIdAtFloor?.(floor);
     function describe(f) {
         const ev=graph.events.get(f.eventId);
         return {
@@ -49,10 +58,10 @@ export function knowledgeView(graph, {chatId='',maxFloor=0,asOf=null,log=null} =
         };
     }
     function cell(id,f) {
-        const raw = graph.knowledgeEdges.get(id)?.get(f.id);
+        const raw = stored(graph,id,f.id);
         const revoked = f.authorRevoked?.includes(id);
         if (!raw && !revoked) return null;
-        let edge = graph._evidenceAt(id,f.id,floor);
+        let edge = evidence(graph,id,f.id,floor);
         if (!edge && raw) {
             const last = raw.learnedAtMsg <= floor ? raw :
                 historyOf(raw).filter(r=>r.learnedAtMsg<=floor).at(-1);
@@ -73,26 +82,29 @@ export function knowledgeView(graph, {chatId='',maxFloor=0,asOf=null,log=null} =
     }
     function inspect(npcId,factId) {
         const f=graph.facts.get(factId);
-        if (!f || f.messageId > floor) return null;
+        if (!f || f.messageId > floor || (graph.personas?.has(npcId) && npcId !== protagonist)) return null;
         const fact=describe(f);
         const c=cell(npcId,f);
-        const history=historyOf(graph.knowledgeEdges.get(npcId)?.get(f.id)).filter(r=>r.learnedAtMsg<=floor).map(edgeFields);
+        const history=historyOf(stored(graph,npcId,f.id)).filter(r=>r.learnedAtMsg<=floor).map(edgeFields);
         // Follow the sender's version at disclosure, never their later version.
         const seen=new Set();
         const chain=[];
-        let id=npcId, edge=graph._evidenceAt(npcId,f.id,floor);
+        let id=npcId, edge=evidence(graph,npcId,f.id,floor);
         while (id && edge && edge.sourceType && !edge.forgotten && !fact.sourceDeleted && !seen.has(id)) {
             seen.add(id);
-            chain.unshift({npcId:id,...edgeFields(edge)});
+            chain.unshift({npcId:id,...(graph.personas?.has(id) && {name:graph.personaLabel(id)}),...edgeFields(edge)});
             id=edge.sourceNpc;
             if (!id) break;
-            edge=graph._evidenceAt(id,f.id,edge.learnedAtMsg,edge.verifiedSource);
+            edge=evidence(graph,id,f.id,edge.learnedAtMsg,edge.verifiedSource);
             if (!edge || seen.has(id)) chain.unshift({npcId:id,unknown:true});
         }
         return {chatId,maxFloor,asOf:latest?null:floor,fact,cell:c,history,chain};
     }
     function page(limit, {onlySecret=false, offset=0, npcIds=[], query='', status='', sort='event'}={}) {
         const allNpcs=Array.from(graph.npcs.values(), n=>({id:n.id,name:n.name||n.id}));
+        if (protagonist && graph.personas?.has(protagonist)) {
+            allNpcs.unshift({id:protagonist, name:graph.personaLabel(protagonist), kind:'persona'});
+        }
         const ids=new Set(npcIds);
         const npcs=ids.size?allNpcs.filter(n=>ids.has(n.id)):allNpcs;
         const q=String(query).trim().toLowerCase();

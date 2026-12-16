@@ -33,7 +33,9 @@ export class GraphStorage {
         if (!chatId) return false;
         const db = await this.init();
         if (!db) {
-            this.memoryFallback.set(chatId, { chatId, updatedAt: Date.now(), ...serializedData });
+            // Match IndexedDB's copy-on-write semantics. The live graph may
+            // still mutate an NPC's relations after this snapshot returns.
+            this.memoryFallback.set(chatId, structuredClone({ chatId, updatedAt: Date.now(), ...serializedData }));
             return true;
         }
         return new Promise((resolve, reject) => {
@@ -53,7 +55,7 @@ export class GraphStorage {
         if (!chatId) return null;
         const db = await this.init();
         if (!db) {
-            return this.memoryFallback.get(chatId) || null;
+            return structuredClone(this.memoryFallback.get(chatId) || null);
         }
         return new Promise((resolve, reject) => {
             const tx = db.transaction(STORE_NAME, 'readonly');
@@ -70,7 +72,7 @@ export class GraphStorage {
         const aliasRec = { chatId: 'alias:' + chatId, targetUid: uid, updatedAt: now };
         const db = await this.init();
         if (!db) {
-            this.memoryFallback.set(uidRec.chatId, uidRec);
+            this.memoryFallback.set(uidRec.chatId, structuredClone(uidRec));
             this.memoryFallback.set(aliasRec.chatId, aliasRec);
             return true;
         }

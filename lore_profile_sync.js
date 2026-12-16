@@ -366,6 +366,7 @@ export function buildSilentTurnExtractionMessages({
     storyTimeHint = '',
     presetCalendar = false,
     cardTitle = '',
+    personaName = '',
     storyScopeDesc = ''
 } = {}) {
     const sys = [
@@ -378,6 +379,7 @@ export function buildSilentTurnExtractionMessages({
         '4. grants 只能授给确实在场或通过明确渠道获知该事实的角色：ACTOR(亲历) / WITNESS(目击) / HEARSAY(听闻，可附 distortedContent) / INFERRED(推断，必须给出该角色已知线索的 basisFactIds) / RUMOR_FALSE(谣言)。若事实标记 subtle:true 或 requiresAbilities 非空，直接目击的 grant 必须填写具体观察机会 noticedCue；替代旧状态时填写 supersedesFactId。',
         '5. 仅当本轮发生持久改变角色身份/外貌伤势/处境/内在底细的变化时，才在可选字段 profilePatches 中填入变化槽位（勿给角色私自编造 abilities）。',
         '6. 可选字段：若本轮出现明确的单向主观态度变化，可填 relations:[{"from":"角色A","to":"目标B或玩家","stance":"警戒/信任/敌视/暗恋","trust":"低/中/高","note":"一句话印象"}]；若产生明确的未兑现约定或兑现/作废旧约定，可填 commitments:[{"action":"add|fulfill|cancel","id":"","content":"","knowers":["必须显式列出真正知情该约定的角色名，严禁留空"],"withNpcs":["对象"],"triggerLocation":"约定地点","triggerTime":"约定时间","triggerItems":[]}]。',
+        ...(personaName ? ['主角独立记录，勿作为 NPC。可选 personaGrants:[{"factId":"事实编号","sourceType":"同 grants","quote":"本轮助手正文中主角亲历或明确获知的原句"}]。转述写 sourceNpc，听传与推断写实际版本 distortedContent，推断附 basisFactIds。仅在场或 userPresent 不算。relations 用 user 指主角，主角发出的态度只取上条用户原话，附 evidence 原句，stance 照录原词。'] : []),
         '7. 仅输出一个严格合法的 JSON 对象，不要代码块或额外说明：',
         '{"storyTime":"","location":"","present":[],"trackedNpcs":[],"userPresent":[],"facts":[{"id":"f1","content":"","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"","factId":"f1","sourceType":"ACTOR","sourceNpc":null,"distortedContent":null,"noticedCue":"","basisFactIds":[]}],"aliases":{},"profilePatches":[{"npc":"","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}],"relations":[],"commitments":[]}'
     ].join('\n');
@@ -386,6 +388,7 @@ export function buildSilentTurnExtractionMessages({
         `当前楼层：第 ${floor} 楼`,
         presetCalendar ? 'storyTime 只照录本轮已经确立的现场时间，保留原历法。时间不明留空，回忆、计划不改变现场时间。' : '',
         storyTimeHint ? `剧情时间基准：${storyTimeHint}` : '',
+        personaName ? '用户扮演的主角名 ' + JSON.stringify(personaName) : '',
         cardTitle ? `当前卡标题（禁止当作角色名写入 present/grants）：${cardTitle}` : '',
         knownNpcs.length ? `已登记角色名（请优先复用）：${knownNpcs.slice(0, 24).join('、')}` : '',
         excludedNpcs.length ? `排除记录名单（勿建档/授权）：${excludedNpcs.slice(0, 30).join('、')}` : '',
@@ -411,6 +414,7 @@ export function parseSilentTurnDeltaResponse(rawText) {
         || (Array.isArray(parsed.present) && parsed.present.length > 0)
         || (Array.isArray(parsed.participants) && parsed.participants.length > 0)
         || (Array.isArray(parsed.profilePatches) && parsed.profilePatches.length > 0)
+        || (Array.isArray(parsed.personaGrants) && parsed.personaGrants.length > 0)
         || (Array.isArray(parsed.relations) && parsed.relations.length > 0)
         || (Array.isArray(parsed.commitments) && parsed.commitments.length > 0);
     // 允许模型明确声明本轮无新增事实，空对象和畸形响应仍交给重试流程。

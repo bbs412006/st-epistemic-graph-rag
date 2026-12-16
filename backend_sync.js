@@ -18,7 +18,20 @@ function stripFactEmbeddings(fact) {
 function stripEdgeEmbeddings(edge) {
     if (!edge || typeof edge !== 'object') return edge;
     const { distortedEmbedding, distortedEmbeddingSpace, _termsCache, ...rest } = edge;
+    if (Array.isArray(rest.history)) rest.history = rest.history.map(stripEdgeEmbeddings);
     return rest;
+}
+
+function snapshotActor(actor) {
+    if (!actor || typeof actor !== 'object') return actor;
+    return {
+        ...actor,
+        ...(Array.isArray(actor.aliases) && { aliases: [...actor.aliases] }),
+        ...(actor.relations && { relations: structuredClone(actor.relations) }),
+        ...(Array.isArray(actor.knowledge) && {
+            knowledge: actor.knowledge.map(([id, edge]) => [id, stripEdgeEmbeddings(edge)])
+        })
+    };
 }
 
 /**
@@ -38,7 +51,12 @@ export function stripEmbeddingsFromSerialized(serialized) {
         ...(Array.isArray(serialized.roleStates) && serialized.roleStates.length
             ? { roleStates: serialized.roleStates.map(r => ({ ...r })) } : {}),
         ...(Array.isArray(serialized.excludedNpcs) && serialized.excludedNpcs.length ? {excludedNpcs:serialized.excludedNpcs.map(n=>({...n,aliases:[...(n.aliases||[])]}))} : {}),
-        npcs: Array.isArray(serialized.npcs) ? serialized.npcs.map(([k, v]) => [k, v ? { ...v } : v]) : [],
+        ...(Array.isArray(serialized.personas) && serialized.personas.length ? {
+            personas: serialized.personas.map(([id, actor]) => [id, snapshotActor(actor)]),
+            activePersonaId: serialized.activePersonaId || null,
+            personaFloors: (serialized.personaFloors || []).map(([floor, id]) => [floor, id])
+        } : {}),
+        npcs: Array.isArray(serialized.npcs) ? serialized.npcs.map(([k, v]) => [k, snapshotActor(v)]) : [],
         entities: Array.isArray(serialized.entities) ? serialized.entities.map(([k, arr]) => [k, Array.isArray(arr) ? [...arr] : []]) : [],
         events: Array.isArray(serialized.events) ? serialized.events.map(([k, v]) => [k, v ? { ...v } : v]) : [],
         facts: Array.isArray(serialized.facts) ? serialized.facts.map(([k, v]) => [k, stripFactEmbeddings(v)]) : [],
@@ -87,6 +105,12 @@ export function stripEmbeddingsFromSerialized(serialized) {
                                 events: Array.isArray(snap.events) ? snap.events.map(([k, v]) => [k, v ? { ...v } : v]) : [],
                                 facts: Array.isArray(snap.facts) ? snap.facts.map(([fid, f]) => [fid, stripFactEmbeddings(f)]) : [],
                                 edges: Array.isArray(snap.edges) ? snap.edges.map(([nid, fid, e]) => [nid, fid, stripEdgeEmbeddings(e)]) : [],
+                                ...(Array.isArray(snap.personaEdges) ? {
+                                    personaEdges: snap.personaEdges.map(([id, fid, e]) => [id, fid, stripEdgeEmbeddings(e)])
+                                } : {}),
+                                ...(Array.isArray(snap.relationOps) ? {
+                                    relationOps: structuredClone(snap.relationOps)
+                                } : {}),
                                 presence: Array.isArray(snap.presence) ? [...snap.presence] : (snap.presence ?? null),
                                 ...(Array.isArray(snap.coveredPairs) ? { coveredPairs: snap.coveredPairs.map(pair => [...pair]) } : {}),
                                 ...(Array.isArray(snap.recallLog) && snap.recallLog.length

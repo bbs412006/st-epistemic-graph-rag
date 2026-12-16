@@ -113,7 +113,7 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
     }
     if (perspective !== 'public') {
         for (const owner of npc ? [npc] : graph.npcs.keys()) {
-            for (const [target, r] of Object.entries(graph.getNpcRelationsAtFloor(owner, toIndex))) {
+            for (const [target, r] of Object.entries(graph.getPromptRelationsAtFloor(owner, toIndex))) {
                 if (verified.has(r.updatedAtMsg)) add(r.updatedAtMsg, '主观关系',
                     [owner + ' → ' + target, r.stance, r.trust, r.note].filter(Boolean).join(' · '));
             }

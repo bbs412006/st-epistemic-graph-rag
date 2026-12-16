@@ -1,3 +1,5 @@
+@import url('./relation_chart.css');
+
 /* ---- Epistemic GraphRAG Sidebar Card ---- */
 .epistemic-graph-settings {
     --eg-border: var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.08));
@@ -3791,3 +3793,124 @@
     font-size: 12px;
 }
 .egm-log-recall summary { overflow-wrap: anywhere; }
+
+/* The current Persona is selected independently of the NPC roster. */
+.egm-persona-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--egm-border);
+    font-size: 12px;
+}
+.egm-persona-row > span {
+    font-weight: 600;
+    color: color-mix(in srgb, var(--egm-accent) 55%, currentColor);
+}
+.egm-persona-row [data-wb="personaPill"] {
+    justify-self: start;
+    max-width: 100%;
+}
+.egm-persona-row [data-wb="personaPill"] .egm-pill-count { flex-shrink: 0; }
+.egm-persona-text, .egm-rel-note {
+    display: block;
+    font-size: 13px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.egm-persona-floor {
+    border: 1px solid var(--egm-border);
+    background: var(--egm-card);
+    padding: 0 10px;
+    border-radius: 10px;
+    font-size: 13px;
+}
+.egm-persona-floor summary {
+    cursor: pointer;
+    padding: 8px 0;
+}
+.egm-persona-floor summary span,
+.egm-persona-memory small,
+.egm-rel-row small { font-size: 12px; opacity: .78; }
+.egm-persona-floor summary span { margin-left: 8px; }
+.egm-persona-memory {
+    display: grid;
+    border-top: 1px solid var(--egm-border);
+    gap: 5px;
+    padding: 8px 0;
+}
+.eg-memory-panel .egm-rel-row > span { flex: 1 1 144px; min-width: 0; }
+.eg-memory-panel .egm-rel-row small { display: block; margin-top: 3px; }
+.eg-memory-panel .egm-rel-row button { flex: 0 0 auto; }
+.eg-memory-panel .egm-rel-editor {
+    width: min(360px, 94vw);
+    max-width: 94vw;
+    max-height: 90vh;
+    max-height: 90dvh;
+    border-radius: 13px;
+    border: 1px solid var(--egm-border);
+    box-shadow: 0 8px 40px #0006;
+    margin: auto;
+    padding: 15px;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    overscroll-behavior: contain;
+    color: var(--egm-sticky-text);
+    background: var(--egm-popover-bg);
+    text-align: left;
+}
+.eg-memory-panel .egm-rel-editor::backdrop { background: #060916a8; }
+.egm-rel-editor-grid { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+.egm-rel-pair { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px; }
+.egm-rel-editor .text_pole {
+    margin: 0;
+    width: 100%;
+    font-size: 14px;
+    line-height: 1.5;
+    min-height: 36px;
+}
+.egm-rel-editor textarea { resize: vertical; }
+.egm-rel-editor .egm-actions { justify-content: flex-end; gap: 6px; }
+.egm-rel-editor .egm-btn-danger { margin-right: auto !important; }
+.egm-rel-editor small { font-size: 12px; opacity: .86; }
+.eg-memory-panel .egm-rel-editor .menu_button,
+.eg-memory-panel .egm-mx-sections .egm-pill-btn {
+    min-height: 28px;
+    line-height: 1.35;
+    margin: 0;
+    padding: 3px 8px !important;
+    font: inherit;
+    font-size: 12px !important;
+}
+.eg-memory-panel [data-tabpanel="matrix"] { grid-template-columns: minmax(0, 1fr); }
+.egm-mx-sections {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0,1fr));
+    align-items: center;
+    gap: 6px;
+}
+.eg-memory-panel .egm-mx-sections .egm-pill-btn {
+    width: 100%;
+    justify-content: center;
+}
+.egm-mx-workspace .egm-matrix-table .egm-mx-persona {
+    position: sticky;
+    left: var(--egm-fact-width, auto);
+    z-index: 1;
+    background: color-mix(in srgb, var(--egm-accent) 7%, var(--egm-sticky-bg));
+    color: var(--egm-sticky-text);
+    border-right: 1px solid var(--egm-border);
+}
+.egm-mx-workspace .egm-matrix-table thead th.egm-mx-persona {
+    z-index: 3;
+    background: color-mix(in srgb, var(--egm-accent) 15%, var(--egm-sticky-bg));
+}
+.egm-mx-workspace .egm-matrix-table thead th.egm-mx-persona span {
+    max-width: 7em;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}

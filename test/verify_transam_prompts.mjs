@@ -104,9 +104,11 @@ const authority = "HARO KNOWLEDGE AUTHORITY: When [HARO CHARACTER KNOWLEDGE] is 
 function verifyMainline(original) {
     const fresh = config(original).tierPacks.common4H4N[character].includes('Persona core');
     const oldDice = !row(original, pool).content.includes('单次抽签');
+    const oldMemory = row(original, memory)?.content;
+    const oldGraph = reviseHaroRule(oldMemory, '1.5.0.9') !== oldMemory;
     const expected = structuredClone(original);
     const updated = structuredClone(original);
-    assert.equal(patch(updated), fresh || oldDice);
+    assert.equal(patch(updated), fresh || oldDice || oldGraph);
     unchanged(updated);
     const next = config(updated).tierPacks;
     const hasHaro = Boolean(row(original, memory));

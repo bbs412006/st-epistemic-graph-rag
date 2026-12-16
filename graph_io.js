@@ -2,7 +2,9 @@
  * 图谱导入 / 导出（与 SillyTavern 无关的纯逻辑，便于离线测试）
  */
 
-import { addEvidence, historyOf, sameAccount, EDGE_PRIORITY } from './knowledge_history.js';
+import { addEvidence, historyOf, sameAccount, rebuildKnowledge, EDGE_PRIORITY } from './knowledge_history.js';
+import { mergePersonas, migrateTargets } from './persona_identity.js';
+import { readPersonaEdge } from './persona_knowledge.js';
 
 // 0 是首个分支，null 表示本楼没有配对的用户消息，旧备份缺少字段则保持缺省。
 function revisionFields(ev) {
@@ -204,6 +206,184 @@ function restoreAccounts(graph, grants, warnings) {
     return accepted.size;
 }
 
+function availableImportId(id, reserved, occupied) {
+    if (!occupied(id)) return id;
+    for (let n = 1; ; n++) {
+        const next = id + '~import' + n;
+        if (!reserved.has(next) && !occupied(next)) return next;
+    }
+}
+
+// A portable file can be merged into an existing graph. Resolve IDs before
+// writing anything, including evidence that points to a later JSON entry.
+// Reusing the same source ID at the same event/floor is still an editable
+// import. A different source must not replace facts already known locally.
+function prepareImport(payload, graph) {
+    const list = value => Array.isArray(value) ? value : [];
+    const events = Array.isArray(payload.events) ? payload.events : [];
+    const personaIds = new Map();
+    // A graph first opened without avatar support may have used a name
+    // to seed the ID. Match only a unique, non-empty host key, never a name.
+    for (const p of list(payload.personas)) {
+        if (!p?.avatarKey || !/^@user:[0-9a-f]{8}$/.test(p.id) || graph.personas.has(p.id)) continue;
+        const matches = [...graph.personas.values()].filter(local => local.avatarKey === p.avatarKey);
+        if (matches.length === 1) personaIds.set(p.id, matches[0].id);
+    }
+    if (!events.length && !personaIds.size) return payload;
+    const eventIds = new Map(), factIds = new Map(), shortIds = new Map();
+    const reservedEvents = new Set(events.map(e => e?.id));
+    const reservedFacts = new Set();
+    for (const ev of events) {
+        for (const f of Array.isArray(ev?.facts) ? ev.facts : []) {
+            if (f?.id && reservedFacts.has(f.id)) throw Error(`备份中的事实 ID 重复，无法确定知情引用归属：${f.id}`);
+            if (f?.id) reservedFacts.add(f.id);
+        }
+    }
+    for (const [id, fact] of graph.facts) if (fact.shortId) shortIds.set(fact.shortId, id);
+    const reassignedShortIds = new Set();
+    for (const ev of events) {
+        const floor = Number(ev.messageId ?? 0);
+        const eventId = availableImportId(ev.id, reservedEvents, key => {
+            const old = graph.events.get(key);
+            return old && old.messageId !== floor;
+        });
+        if (eventId !== ev.id) eventIds.set(ev.id, eventId);
+        const old = graph.events.get(eventId);
+        if (['swipe', 'userSwipe'].some(k => Number.isInteger(ev[k]) && Number.isInteger(old?.[k]) && old[k] !== ev[k])) {
+            throw Error(`第${floor}楼的候选回复与当前图谱不同，请先切换到对应的候选回复再合并。`);
+        }
+        for (const f of Array.isArray(ev.facts) ? ev.facts : []) {
+            if (typeof f?.id !== 'string' || !f.id) continue;
+            const id = availableImportId(f.id, reservedFacts, key => {
+                const prior = graph.facts.get(key);
+                return prior ? prior.eventId !== eventId || prior.messageId !== (f.messageId ?? floor) : shortIds.has(key);
+            });
+            if (id !== f.id) factIds.set(f.id, id);
+            if (f.shortId && shortIds.has(f.shortId) && shortIds.get(f.shortId) !== id) reassignedShortIds.add(id);
+        }
+    }
+    if (!eventIds.size && !factIds.size && !reassignedShortIds.size && !personaIds.size) return payload;
+    const copy = structuredClone(payload);
+    const eventId = id => eventIds.get(id) || id;
+    const factId = id => factIds.get(id) || id;
+    const personaId = id => personaIds.get(id) || id;
+    if (personaIds.size) {
+        copy.activePersonaId = personaId(copy.activePersonaId);
+        for (const row of list(copy.personaFloors)) if (Array.isArray(row)) row[1] = personaId(row[1]);
+        for (const p of list(copy.personas)) if (p?.id) p.id = personaId(p.id);
+        for (const c of list(copy.commitments)) {
+            if (c?.knowers) c.knowers = list(c.knowers).map(personaId);
+            if (c?.withNpcs) c.withNpcs = list(c.withNpcs).map(personaId);
+        }
+    }
+    function remapEvidence(row) {
+        if (!row) return;
+        if (row.factId) row.factId = factId(row.factId);
+        if (row.evidenceFactId) row.evidenceFactId = factId(row.evidenceFactId);
+        if (Array.isArray(row.basisFactIds)) row.basisFactIds = row.basisFactIds.map(factId);
+        if (row.sceneId) row.sceneId = eventId(row.sceneId);
+        if (row.testimony) {
+            row.testimony.eventId = eventId(row.testimony.eventId);
+            row.testimony.factId = factId(row.testimony.factId);
+        }
+    }
+    for (const ev of list(copy.events)) {
+        ev.id = eventId(ev.id);
+        if (ev.segmentOf) ev.segmentOf = eventId(ev.segmentOf);
+        if (ev.segmentIds) ev.segmentIds = list(ev.segmentIds).map(eventId);
+        if (ev.backfill?.sharedFactIds) ev.backfill.sharedFactIds = list(ev.backfill.sharedFactIds).map(factId);
+        for (const f of list(ev.facts)) {
+            if (!f?.id) continue;
+            f.id = factId(f.id);
+            if (Array.isArray(f.authorRevoked)) f.authorRevoked = f.authorRevoked.map(personaId);
+            if (f.supersedesFactId) f.supersedesFactId = factId(f.supersedesFactId);
+            if (f.supersededBy) f.supersededBy = factId(f.supersededBy);
+            if (reassignedShortIds.has(f.id)) f.shortId = graph.facts.get(f.id)?.shortId;
+        }
+        for (const grant of list(ev.grants)) {
+            remapEvidence(grant);
+            list(grant?.history).forEach(remapEvidence);
+        }
+    }
+    for (const actor of [...list(copy.npcs), ...list(copy.personas)]) {
+        for (const [from, to] of personaIds) {
+            if (actor?.relations?.[from]) {
+                actor.relations[to] = graph.mergeRelationHistory(actor.relations[to], actor.relations[from]);
+                delete actor.relations[from];
+            }
+        }
+        for (const rel of Object.values(actor?.relations || {})) {
+            remapEvidence(rel);
+            remapEvidence(rel?.baseline);
+            for (const change of list(rel?.revisions)) {
+                remapEvidence(change?.prev);
+                remapEvidence(change?.next);
+            }
+        }
+        for (const ch of list(actor?.chapters)) if (ch?.factIds) ch.factIds = list(ch.factIds).map(factId);
+        for (const edge of list(actor?.knowledge)) {
+            remapEvidence(edge);
+            list(edge?.history).forEach(remapEvidence);
+        }
+    }
+    for (const item of list(copy.roleStates)) if (item?.eventId) item.eventId = eventId(item.eventId);
+    list(copy.commitments).forEach(remapEvidence);
+    list(copy.beliefObservations).forEach(remapEvidence);
+    for (const [, records] of list(copy.recallLog)) for (const row of list(records)) row[1] = list(row[1]).map(factId);
+    return copy;
+}
+
+function restoreRelations(graph, owner, incoming) {
+    if (!owner || !incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return;
+    const merged = Object.assign(Object.create(null), owner.relations);
+    for (const [key, raw] of Object.entries(incoming)) {
+        // Keep the original key until every NPC and Persona is registered.
+        // migrateTargets can then check *all* floors and conflicting aliases.
+        const target = graph.personas.size && graph.resolvePersonaId(key) ? key.trim()
+            : graph.resolveRelationTarget(key, null, { legacy: true });
+        if (!target || target === owner.id) continue;
+        const record = graph.mergeRelationHistory(merged[target], raw);
+        if (record) merged[target] = record;
+    }
+    owner.relations = merged;
+    graph.graphVersion++;
+}
+
+function restorePersonaKnowledge(graph, personas, warnings) {
+    for (const p of personas) {
+        const person = graph.personas.get(p?.id);
+        if (!person) continue;
+        for (const raw of Array.isArray(p.knowledge) ? p.knowledge : []) {
+            const fid = raw?.factId;
+            const fact = graph.facts.get(fid);
+            // A nested version cannot redirect evidence to another owner or
+            // fact. A malformed top-level entry is never an implicit grant.
+            const history = Array.isArray(raw?.history) ? raw.history.filter(item => item && !item.history &&
+                (!item.factId || item.factId === fid) && (!item.personaId || item.personaId === p.id)) : [];
+            const edge = fact && !fact.authorRevoked?.includes(p.id) && (!raw.personaId || raw.personaId === p.id) &&
+                readPersonaEdge(fid, { ...raw, history });
+            const rows = historyOf(edge).filter(r => r.learnedAtMsg >= fact.messageId && r.confidence > 0 &&
+                (r.sourceType !== 'ACTOR' || r.learnedAtMsg === fact.messageId) &&
+                (r.sourceType !== 'WITNESS' || !(fact.subtle || fact.requiresAbilities?.length) || r.noticedCue));
+            if (!rows.length) {
+                warnings.push(`${person.name}（user） → ${fid || '?'}：事实或获知依据无效，已跳过`);
+                continue;
+            }
+            // Match pre-existing accounts once per occurrence. The same
+            // floor may legitimately contain several different disclosures.
+            const prior = person.knowledge.get(fid);
+            const existing = historyOf(prior);
+            const fresh = rows.filter(row => {
+                const match = existing.findIndex(r => r.learnedAtMsg === row.learnedAtMsg && sameAccount(r, row));
+                if (match === -1) return true;
+                existing.splice(match, 1);
+                return false;
+            });
+            if (fresh.length) person.knowledge.set(fid, rebuildKnowledge([...historyOf(prior), ...fresh]));
+        }
+    }
+}
+
 export async function importGraphJson(text, targetGraph) {
     let payload;
     try {
@@ -213,12 +393,31 @@ export async function importGraphJson(text, targetGraph) {
     }
     if (!payload || typeof payload !== 'object') throw new Error('导入内容必须是 JSON 对象');
 
+    payload = prepareImport(payload, targetGraph);
     const npcs = Array.isArray(payload.npcs) ? payload.npcs : [];
+    const personas = Array.isArray(payload.personas) ? payload.personas.filter(p => p?.id && p?.name) : [];
     const events = Array.isArray(payload.events) ? payload.events : [];
     const commitments = Array.isArray(payload.commitments) ? payload.commitments : [];
-    if (!npcs.length && !events.length && !payload.excludedNpcs?.length && !commitments.length) throw new Error('JSON 里没有 npcs 或 events');
+    if (!npcs.length && !events.length && !payload.excludedNpcs?.length && !commitments.length && !personas.length) throw new Error('JSON 里没有 npcs 或 events');
+    if (personas.length) {
+        const seen = new Set();
+        for (const p of personas) {
+            const old = targetGraph.personas.get(p.id);
+            if (seen.has(p.id) || (old?.avatarKey && p.avatarKey && old.avatarKey !== p.avatarKey)) {
+                throw Error(`主角 ${p.name} 的身份标识冲突，请核对备份来源后再合并。`);
+            }
+            seen.add(p.id);
+        }
+        // Binding before ingest prevents a Persona in an event roster
+        // from being automatically created as a speaking NPC.
+        mergePersonas(targetGraph, {
+            activePersonaId: payload.activePersonaId, personaFloors: payload.personaFloors,
+            personas: personas.map(p => [p.id, { ...p, knowledge: [], relations: {} }])
+        });
+    }
     for (const record of Array.isArray(payload.excludedNpcs) ? payload.excludedNpcs : []) targetGraph.excludeNpcRecord?.(record);
 
+    const pendingRelations = [];
     for (const n of npcs) {
         const name = typeof n === 'string' ? n : (n?.name || n?.id);
         if (name) {
@@ -232,14 +431,7 @@ export async function importGraphJson(text, targetGraph) {
                 if (n?.profile && typeof n.profile === 'object') {
                     npcObj.profile = JSON.parse(JSON.stringify(n.profile));
                 }
-                if (n?.relations && typeof n.relations === 'object' && !Array.isArray(n.relations)) {
-                    const relMap = Object.create(null);
-                    for (const [targetKey, relVal] of Object.entries(n.relations)) {
-                        if (!relVal || typeof relVal !== 'object') continue;
-                        relMap[targetKey] = JSON.parse(JSON.stringify(relVal));
-                    }
-                    npcObj.relations = relMap;
-                }
+                if (n?.relations) pendingRelations.push([npcObj, n.relations]);
                 if (Array.isArray(n?.chapters) && n.chapters.length) {
                     npcObj.chapters = n.chapters.map(ch => JSON.parse(JSON.stringify(ch)));
                 }
@@ -284,6 +476,7 @@ export async function importGraphJson(text, targetGraph) {
             }
             cleanFacts.push({
                 ...f,
+                ...(sameFact && previous.shortId && { shortId: previous.shortId }),
                 ...(typeof f.anchor === 'string' && f.anchor.trim() ? { anchor: f.anchor.trim() } : {}),
                 ...(typeof f.supersedesFactId === 'string' && f.supersedesFactId.trim() ? { supersedesFactId: f.supersedesFactId.trim() } : {})
             });
@@ -389,30 +582,43 @@ export async function importGraphJson(text, targetGraph) {
         for (const obs of payload.beliefObservations) targetGraph.recordBelief?.(obs);
     }
 
+    restorePersonaKnowledge(targetGraph, personas, warnings);
+    for (const [owner, relations] of pendingRelations) restoreRelations(targetGraph, owner, relations);
+    for (const p of personas) restoreRelations(targetGraph, targetGraph.personas.get(p.id), p.relations);
     if (commitments.length && targetGraph.commitments) {
+        const reserved = new Set(commitments.map(c => c?.id));
         for (const c of commitments) {
             if (!c || typeof c !== 'object' || !c.content) continue;
+            const at = Number.isInteger(Number(c.createdAtMsg)) ? Number(c.createdAtMsg) : 0;
             const knowers = (Array.isArray(c.knowers) ? c.knowers : [])
-                .map(k => (typeof targetGraph.resolveNpcId === 'function' ? targetGraph.resolveNpcId(k) : k))
-                .filter(k => k && !targetGraph.findExcludedNpc?.(k));
+                .map(k => targetGraph.resolveRelationTarget(k, at, { legacy: true }))
+                .filter(k => k && !targetGraph.findExcludedNpc?.(k))
+                .map(k => targetGraph.personas.has(k) ? k : targetGraph.ensureNpc(k, k)).filter(Boolean);
             if (!knowers.length) continue;
-            for (const k of knowers) targetGraph.ensureNpc?.(k, k);
-            const cid = (typeof c.id === 'string' && c.id.trim()) ? c.id.trim() : `cmt_imp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+            const rawId = (typeof c.id === 'string' && c.id.trim()) ? c.id.trim() : `cmt_imp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+            const cid = availableImportId(rawId, reserved, id => {
+                const local = targetGraph.commitments.get(id);
+                return local && (local.createdAtMsg !== at || local.content !== c.content || (local.factId || null) !== (c.factId || null));
+            });
+            const ref = typeof c.externalRef === 'string' && c.externalRef || (cid !== rawId && rawId);
             targetGraph.commitments.set(cid, {
                 id: cid,
+                ...(ref && { externalRef: ref }),
                 content: String(c.content),
                 knowers: [...new Set(knowers)],
-                withNpcs: Array.isArray(c.withNpcs) ? [...c.withNpcs] : [],
+                withNpcs: [...new Set((Array.isArray(c.withNpcs) ? c.withNpcs : [])
+                    .map(n => targetGraph.resolveRelationTarget(n, at, { legacy: true })).filter(Boolean))],
                 triggerLocation: typeof c.triggerLocation === 'string' ? c.triggerLocation : '',
                 triggerTime: typeof c.triggerTime === 'string' ? c.triggerTime : '',
                 triggerItems: Array.isArray(c.triggerItems) ? [...c.triggerItems] : [],
                 status: ['open', 'fulfilled', 'cancelled'].includes(c.status) ? c.status : 'open',
-                createdAtMsg: Number.isInteger(Number(c.createdAtMsg)) ? Number(c.createdAtMsg) : 0,
+                createdAtMsg: at,
                 resolvedAtMsg: c.resolvedAtMsg != null && Number.isInteger(Number(c.resolvedAtMsg)) ? Number(c.resolvedAtMsg) : null,
                 factId: c.factId ? String(c.factId) : null
             });
         }
     }
+    if (targetGraph.personas.size) migrateTargets(targetGraph);
     if (payload.timeAnchor && typeof payload.timeAnchor === 'object' && !targetGraph.timeAnchor?.baseLabel) {
         targetGraph.timeAnchor = { ...payload.timeAnchor };
     }
@@ -468,6 +674,13 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
     }
     return JSON.stringify({
         haroFormat: PORTABLE_FORMAT,
+        ...(data.personas?.length && {
+            activePersonaId: data.activePersonaId, personaFloors: data.personaFloors,
+            personas: data.personas.map(([id, p]) => ({
+                id, name: p.name, aliases: p.aliases, avatarKey: p.avatarKey, relations: p.relations,
+                knowledge: p.knowledge.map(([factId, edge]) => ({...edge, factId}))
+            }))
+        }),
         ...(data.roleStates?.length && { roleStates: data.roleStates }),
         ...(data.beliefObservations?.length && { beliefObservations: data.beliefObservations }),
         factSeq: data.factSeq ?? 0,

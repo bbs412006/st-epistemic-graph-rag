@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import * as personaLink from '../persona_link.js';
 import * as storyContext from '../story_context.js';
 import vm from 'node:vm';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
@@ -243,6 +244,7 @@ export async function bootHarness({ chatId = 'chat-A', bookName = '', bookData =
         ...memoryAudit,
         ...recallJudge,
         ...storyContext,
+        ...personaLink,
         importGraphJsonImpl: graphIo.importGraphJson,
         exportGraphJsonImpl: graphIo.exportGraphJson,
         createMemoryLogStore,

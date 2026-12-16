@@ -14,7 +14,7 @@ const { values: opts } = require('node:util').parseArgs({options:{
 }});
 const read = name => fs.readFileSync(path.resolve(opts.root, name), 'utf8');
 const modules = Object.fromEntries(fs.readdirSync(opts.root).filter(f=>f.endsWith('.js')).map(name=>[name,read(name)]));
-const css = read('style.css');
+const css = read('style.css').replace("@import url('./relation_chart.css');", () => read('relation_chart.css'));
 const testing = name => !opts.baseline || modules['memory_panel.js'].includes(name);
 const version = JSON.parse(read('manifest.json')).version;
 

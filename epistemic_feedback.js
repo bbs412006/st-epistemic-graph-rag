@@ -49,6 +49,8 @@ export function matchProactiveCommitments(commitmentsMap, {
     presentNpcs = [],
     currentLocation = '',
     currentStoryTime = '',
+    activePersonaId = null,
+    personaNames = [],
     maxResults = 3
 } = {}) {
     if (!resolvedNpc || !commitmentsMap || typeof commitmentsMap.values !== 'function') return [];
@@ -93,9 +95,12 @@ export function matchProactiveCommitments(commitmentsMap, {
         for (const target of withList) {
             const t = String(target || '').trim();
             if (!t || t === resolvedNpc) continue;
-            if (presentSet.has(t) || (t.length >= 2 && qLower.includes(t.toLowerCase()))) {
+            const persona = t === activePersonaId;
+            if (!persona && t.startsWith('@user:')) continue;
+            const labels = persona ? [...personaNames, '主角', '玩家'] : [t];
+            if (presentSet.has(t) || labels.some(s => presentSet.has(s) || (s.length >= 2 && qLower.includes(s.toLowerCase())))) {
                 score += 2.2;
-                reasons.push(`面对/提及立约对象「${t}」`);
+                reasons.push(`面对/提及立约对象「${persona ? '主角' : t}」`);
                 break;
             }
         }
@@ -135,12 +140,12 @@ export function selectSubjectiveRelations(relationsObj, { presentNpcs = [], quer
     const presentSet = new Set((Array.isArray(presentNpcs) ? presentNpcs : []).map(n => String(n || '').trim()));
     const list = [];
     for (const [target, rel] of Object.entries(relationsObj)) {
-        if (!target || !rel || typeof rel !== 'object') continue;
+        if (!target || target.startsWith('@user:') || !rel || typeof rel !== 'object') continue;
         if (!rel.stance && !rel.note && !rel.trust) continue;
         let priority = 0;
         if (presentSet.has(target)) priority += 3;
         if (target.length >= 2 && qLower.includes(target.toLowerCase())) priority += 2;
-        if (target === '玩家' || target === '主角' || target === '{{user}}') priority += 1.5;
+        if (/^(?:玩家|主角|\{\{user\}\}|\{user\}|user)$/i.test(target)) priority += 1.5;
         list.push({ target, ...rel, priority });
     }
     list.sort((a, b) => (b.priority - a.priority) || ((b.updatedAtMsg ?? -1) - (a.updatedAtMsg ?? -1)));

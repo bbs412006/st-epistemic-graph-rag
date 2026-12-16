@@ -2,8 +2,17 @@
  * Epistemic Hybrid GraphRAG 核心引擎
  * 解决多角色知情边界（Epistemic Boundary）与百楼级长期记忆（500+ Floors Long-Term Memory）
  */
+import {
+    bindPersona, personaIdAtFloor, resolvePersonaId, reservedPersonaId, isPersonaReference,
+    serializePersonas, mergePersonas
+} from './persona_identity.js';
+import {
+    grantPersonaKnowledge, readPersonaEdge, snapshotPersonaEvidence, restorePersonaEvidence,
+    removePersonaEvidence, shiftPersonaEvidence, redirectPersonaEvidence
+} from './persona_knowledge.js';
 import { EDGE_PRIORITY, historyOf, knowledgeAsOf, rebuildKnowledge, addEvidence, removeEvidence, shiftEvidence, cloneEvidence } from './knowledge_history.js';
 import { knowledgeStatus, knowledgeView } from './knowledge_view.js';
+import { mergeRelationHistory, readRelation, relationAt, writeRelation, rebaseRelation } from './relation_history.js';
 import {
     readRoleStates, importRoleStates, roleStatesAt, setRoleState, addStoryStates, selectRoleStates
 } from './role_states.js';
@@ -193,64 +202,6 @@ function computeProfileStateFromRevisions(prof, survivingRevs, { rebase = false 
         }
     }
     return { values, rebased };
-}
-
-function resolveRelationRevisionNext(allRevsSorted, revIdx, currentRel) {
-    const rev = allRevsSorted[revIdx];
-    if (rev?.next && typeof rev.next === 'object') {
-        return {
-            stance: sanitizeProfileText(rev.next.stance, 48),
-            trust: sanitizeProfileText(rev.next.trust, 48),
-            note: sanitizeProfileText(rev.next.note, 140)
-        };
-    }
-    const nextRev = allRevsSorted[revIdx + 1];
-    if (nextRev?.prev && typeof nextRev.prev === 'object') {
-        return {
-            stance: sanitizeProfileText(nextRev.prev.stance, 48),
-            trust: sanitizeProfileText(nextRev.prev.trust, 48),
-            note: sanitizeProfileText(nextRev.prev.note, 140)
-        };
-    }
-    return {
-        stance: sanitizeProfileText(currentRel?.stance, 48),
-        trust: sanitizeProfileText(currentRel?.trust, 48),
-        note: sanitizeProfileText(currentRel?.note, 140)
-    };
-}
-
-function computeRelationStateFromRevisions(rel, survivingRevs, { rebase = false } = {}) {
-    const allSorted = (Array.isArray(rel?.revisions) ? [...rel.revisions] : []).sort((a, b) => a.floor - b.floor);
-    if (!allSorted.length) {
-        return {
-            exists: true,
-            state: { stance: rel?.stance || '', trust: rel?.trust || '', note: rel?.note || '' },
-            rebased: []
-        };
-    }
-    const keepSet = new Set(survivingRevs);
-    let cur = allSorted[0].prev === null
-        ? null
-        : {
-            stance: sanitizeProfileText(allSorted[0].prev?.stance, 48),
-            trust: sanitizeProfileText(allSorted[0].prev?.trust, 48),
-            note: sanitizeProfileText(allSorted[0].prev?.note, 140)
-        };
-    const rebased = [];
-    for (let i = 0; i < allSorted.length; i++) {
-        const rev = allSorted[i];
-        if (!keepSet.has(rev)) continue;
-        const resolvedNext = resolveRelationRevisionNext(allSorted, i, rel);
-        if (rebase) {
-            rebased.push({
-                floor: rev.floor,
-                prev: cur ? { ...cur } : null,
-                next: { ...resolvedNext }
-            });
-        }
-        cur = resolvedNext;
-    }
-    return { exists: cur !== null, state: cur, rebased };
 }
 
 export function compileDictionary(extraDictTerms) {
@@ -644,6 +595,9 @@ export class LongTermEpistemicGraph {
     constructor(embeddingService) {
         this.embedder = embeddingService;
         this.excludedNpcs = new Map(); // author exclusions, persisted per chat
+        this.personas = new Map();
+        this.personaFloors = new Map();
+        this.activePersonaId = null;
         this.npcs = new Map();             // npcId -> { id, name, aliases, abilities? }
         this.entities = new Map();         // entityName -> Set<factId>
         this.factsByFloor = new Map();     // floorIndex -> Set<factId>
@@ -663,6 +617,36 @@ export class LongTermEpistemicGraph {
         this.commitments = new Map();      // commitmentId -> { id, content, knowers[], withNpcs[], triggerLocation, triggerTime, triggerItems[], status, createdAtMsg, resolvedAtMsg, factId }
         this.roleStates = [];
         this.commitmentSeq = 0;            // 单调递增承诺序号（防模型复用短 ID 覆盖旧约定）
+    }
+
+    bindPersona(ctx, options) { return bindPersona(this, ctx, options); }
+    isPersonaReference(raw) { return isPersonaReference(this, raw); }
+    resolvePersonaId(raw, floor = null) { return resolvePersonaId(this, raw, floor); }
+    personaIdAtFloor(floor) { return personaIdAtFloor(this, floor); }
+
+    personaLabel(id = this.activePersonaId) {
+        const person = this.personas.get(id);
+        return person ? person.name + '（user）' : '';
+    }
+
+    grantPersonaKnowledge(id, factId, edge) {
+        return grantPersonaKnowledge(this, id, factId, edge, sourceStamp);
+    }
+
+    personaEvidenceAt(id, factId, floor = Infinity) {
+        const knowledge = this.personas.get(id)?.knowledge;
+        if (!knowledge) return null;
+        const fid = this.resolveFactRef(factId)?.id;
+        return fid ? cloneEvidence(this._evidenceAt(id, fid, floor, null, null, knowledge)) : null;
+    }
+
+    personaKnowledgeAt(id = this.activePersonaId, floor = Infinity) {
+        const out = new Map();
+        for (const fid of this.personas.get(id)?.knowledge.keys() || []) {
+            const edge = this.personaEvidenceAt(id, fid, floor);
+            if (edge) out.set(fid, edge);
+        }
+        return out;
     }
 
     /**
@@ -1118,32 +1102,20 @@ export class LongTermEpistemicGraph {
             dstNpc.profile = dstProf;
         }
 
-        // 1.6 合并主观关系网（无原型字典防污染 + 全局其他角色指向 srcId 的关系目标重映射至 dstId）
-        if (srcNpc.relations && typeof srcNpc.relations === 'object') {
-            if (!dstNpc.relations || typeof dstNpc.relations !== 'object') dstNpc.relations = createNullDict();
-            for (const [rawTarget, rel] of Object.entries(srcNpc.relations)) {
-                const targetKey = rawTarget === srcId ? dstId : rawTarget;
-                if (targetKey === dstId) continue;
-                if (!hasOwn(dstNpc.relations, targetKey)) {
-                    dstNpc.relations[targetKey] = {
-                        ...rel,
-                        revisions: Array.isArray(rel.revisions)
-                            ? rel.revisions.map(r => ({
-                                ...r,
-                                prev: r?.prev ? { ...r.prev } : null,
-                                ...(r?.next ? { next: { ...r.next } } : {})
-                            }))
-                            : []
-                    };
-                }
-            }
+        // Merge each direction separately. Later changes on either character
+        // survive; for conflicting fields at the same time the destination wins.
+        for (const [target, rel] of Object.entries(srcNpc.relations || {})) {
+            if (target === srcId || target === dstId) continue;
+            const merged = mergeRelationHistory(dstNpc.relations?.[target], rel);
+            if (merged) (dstNpc.relations ??= createNullDict())[target] = merged;
         }
-        for (const [ownerId, ownerNpc] of this.npcs) {
-            if (ownerId === srcId || !ownerNpc?.relations || !hasOwn(ownerNpc.relations, srcId)) continue;
-            if (ownerId !== dstId && !hasOwn(ownerNpc.relations, dstId)) {
-                ownerNpc.relations[dstId] = ownerNpc.relations[srcId];
+        for (const [ownerId, owner] of this._relationOwners()) {
+            if (ownerId === srcId || !hasOwn(owner?.relations, srcId)) continue;
+            if (ownerId !== dstId) {
+                const merged = mergeRelationHistory(owner.relations[dstId], owner.relations[srcId]);
+                if (merged) owner.relations[dstId] = merged;
             }
-            delete ownerNpc.relations[srcId];
+            delete owner.relations[srcId];
         }
 
         for (const row of this.roleStates) if (row.npcId === srcId) row.npcId = dstId;
@@ -1203,6 +1175,9 @@ export class LongTermEpistemicGraph {
         for (const edges of this.knowledgeEdges.values()) {
             for (const edge of edges.values()) remapSource(edge);
         }
+        for (const person of this.personas.values()) {
+            for (const edge of person.knowledge.values()) remapSource(edge);
+        }
 
         // 3. 更新事件参与名单、事实实体、在场记录、召回历史与换页快照
         const replaceList = (arr) => Array.isArray(arr)
@@ -1261,6 +1236,16 @@ export class LongTermEpistemicGraph {
         for (const branches of this.swipeBranches.values()) {
             for (const snap of branches.values()) {
                 for (const row of snap.roleStates || []) if (row.npcId === srcId) row.npcId = dstId;
+                if (Array.isArray(snap.relationOps)) {
+                    // Restore remapped records first so the destination wins ties.
+                    snap.relationOps = snap.relationOps
+                        .sort(([a, b], [c, d]) => Number(c === srcId || d === srcId) - Number(a === srcId || b === srcId))
+                        .map(([a, b, op]) => [a === srcId ? dstId : a, b === srcId ? dstId : b, op])
+                        .filter(([a, b]) => a !== b);
+                }
+                for (const cmt of snap.commitmentsCreated || []) {
+                    for (const k of ['knowers', 'withNpcs']) if (Array.isArray(cmt[k])) cmt[k] = replaceList(cmt[k]);
+                }
                 if (Array.isArray(snap.events)) {
                     for (const [, ev] of snap.events) {
                         for (const field of ['participants', 'userMsgPresent', 'trackedNpcs']) {
@@ -1268,6 +1253,7 @@ export class LongTermEpistemicGraph {
                         }
                     }
                 }
+                for (const [, , edge] of snap.personaEdges || []) remapSource(edge);
                 if (Array.isArray(snap.edges)) {
                     const localFacts = new Map(snap.facts || []);
                     const merged = new Map(), vetoed = new Set();
@@ -1360,7 +1346,7 @@ export class LongTermEpistemicGraph {
                 result.add(this.resolveNpcId(trimmed, ctxOpts));
             }
         }
-        return [...result];
+        return [...result].filter(id => !isPersonaReference(this, id));
     }
 
     findExcludedNpc(name) {
@@ -1432,6 +1418,9 @@ export class LongTermEpistemicGraph {
                 snap.edges = snap.edges.filter(([npcId]) => !isSelectedNpc(npcId, null));
                 if (snap.rumors) snap.rumors = snap.rumors.filter(([nid]) => !isSelectedNpc(nid, null));
                 if (snap.roleStates) snap.roleStates = snap.roleStates.filter(row => !isSelectedNpc(row.npcId));
+                if (Array.isArray(snap.relationOps)) {
+                    snap.relationOps = snap.relationOps.filter(([a, b]) => !isSelectedNpc(a) && !isSelectedNpc(b));
+                }
                 if (Array.isArray(snap.commitmentsCreated)) {
                     snap.commitmentsCreated = snap.commitmentsCreated
                         .map(c => ({ ...c, knowers: (Array.isArray(c?.knowers) ? c.knowers : []).filter(kn => !isSelectedNpc(kn, null)) }))
@@ -1463,6 +1452,7 @@ export class LongTermEpistemicGraph {
     }
 
     registerNpc(npcId, name = npcId, aliases = []) {
+        if (reservedPersonaId(this, npcId)) return null;
         const resolved = this.resolveNpcId(npcId);
         if (typeof resolved !== 'string' || !resolved || this.findExcludedNpc(npcId) || this.findExcludedNpc(resolved)) return null;
         const cleanAliases = Array.isArray(aliases)
@@ -1482,6 +1472,7 @@ export class LongTermEpistemicGraph {
     }
 
     ensureNpc(npcId, name = npcId, aliases = []) {
+        if (isPersonaReference(this, npcId)) return null;
         return this.registerNpc(npcId, name, aliases);
     }
 
@@ -2064,6 +2055,7 @@ export class LongTermEpistemicGraph {
                 }
             }
         }
+        redirectPersonaEvidence(this, drop.id, keep.id);
         updateAllBeliefs(this, row => row.factId === drop.id ? { ...row, factId: keep.id } : row);
         return this.removeFact(drop.id);
     }
@@ -2347,183 +2339,149 @@ export class LongTermEpistemicGraph {
         return { changed: totalLinked > 0, linkedCount: totalLinked };
     }
 
-    // ==================== v1.0 Phase 2A：非对称主观关系网（无原型字典 + 修订链重放） ====================
-    updateNpcRelation(fromNpcId, targetName, patch = {}, { floor = null, source = 'story', recordRevision = true } = {}) {
-        const owner = this.ensureNpc(String(fromNpcId || '').trim());
-        const rawTarget = String(targetName || '').trim();
-        if (!owner || !rawTarget) return { changed: false };
-        const resolvedTarget = ['玩家', '主角', '{{user}}', 'user'].includes(rawTarget.toLowerCase())
-            ? '玩家'
-            : (this.npcs.has(rawTarget) ? rawTarget : (this.resolveNpcId(rawTarget) || rawTarget));
-        if (resolvedTarget === owner) return { changed: false };
+    // Single owner → target history for profiles, the chart and scoped retrieval.
+    *_relationOwners() {
+        yield* this.npcs;
+        yield* this.personas;
+    }
 
-        const npc = this.npcs.get(owner);
-        if (!npc.relations || typeof npc.relations !== 'object' || Object.getPrototypeOf(npc.relations) !== null) {
-            const safeDict = createNullDict();
-            if (npc.relations && typeof npc.relations === 'object') {
-                for (const [k, v] of Object.entries(npc.relations)) safeDict[k] = v;
-            }
-            npc.relations = safeDict;
-        }
-        const existed = hasOwn(npc.relations, resolvedTarget) ? npc.relations[resolvedTarget] : null;
-        const prevSnap = existed
-            ? { stance: existed.stance || '', trust: existed.trust || '', note: existed.note || '' }
-            : null;
-        const cur = existed || { stance: '', trust: '', note: '', evidenceFactId: null, updatedAtMsg: null, revisions: [] };
-        if (!Array.isArray(cur.revisions)) cur.revisions = [];
+    mergeRelationHistory(existing, incoming) {
+        return mergeRelationHistory(existing, incoming);
+    }
 
-        let changed = false;
-        for (const field of ['stance', 'trust', 'note']) {
-            if (patch[field] === undefined) continue;
-            const val = patch[field] === null ? '' : sanitizeProfileText(patch[field], field === 'note' ? 140 : 48);
-            if (source !== 'manual' && patch[field] !== null && !val) continue;
-            if (val !== (cur[field] || '')) {
-                cur[field] = val;
-                changed = true;
-            }
-        }
-        if (patch.evidenceFactId && patch.evidenceFactId !== cur.evidenceFactId) {
-            cur.evidenceFactId = String(patch.evidenceFactId);
-            changed = true;
-        }
+    resolveRelationTarget(name, floor = null, { legacy = false } = {}) {
+        const raw = typeof name === 'string' ? name.trim() : '';
+        if (!raw) return '';
+        if (this.personas.has(raw) || this.npcs.has(raw)) return raw;
+        // A legacy generic label in a multi-persona chat needs independent
+        // confirmation. Never guess its owner from the currently selected user.
+        const ambiguous = legacy && this.personas.size > 1 && !Number.isInteger(floor);
+        const id = !ambiguous && this.resolvePersonaId(raw, floor);
+        if (id && this.personas.has(id)) return id;
+        if (/^(?:玩家|主角|\{\{user\}\}|\{user\}|user)$/i.test(raw)) return ambiguous ? raw : '玩家';
+        if (/^@user:/i.test(raw)) return '';
+        return this.resolveNpcId(raw) || raw;
+    }
+
+    _relationOwner(name, floor = null, create = false) {
+        const id = this.resolveRelationTarget(name, floor);
+        if (!id) return null;
+        if (this.personas.has(id) || this.npcs.has(id)) return id;
+        if (!create || id === '玩家') return null;
+        return this.ensureNpc(id);
+    }
+
+    _writeRelation(fromNpcId, targetName, patch, options) {
+        const raw = typeof targetName === 'string' ? targetName.trim() : '';
+        if (!raw) return { changed: false };
+        const manual = options.source === 'manual' && !options.restore;
+        // A new manual entry refers to the selected Persona even if its
+        // effective floor was written by a different user before switching.
+        const floor = manual ? null : options.floor;
+        const owner = this._relationOwner(fromNpcId, floor, !options.remove && !options.restore);
+        const person = this.personas.get(owner) || this.npcs.get(owner);
+        const rels = person?.relations;
+        // Unresolved legacy keys can coexist with an identified Persona.
+        // A form editing the former must never change or delete the latter.
+        const literal = options.restore || (manual && hasOwn(rels, raw));
+        const target = literal ? raw : this.resolveRelationTarget(raw, floor);
+        if (!target || this.findExcludedNpc(target)) return { changed: false };
+        if (manual && !literal && !this.personas.has(target) && isPersonaReference(this, target)) return { changed: false };
+        if (!owner || owner === target) return { changed: false };
+        const existing = hasOwn(rels, target) ? rels[target] : null;
+        const { changed, relation } = writeRelation(existing, patch, options);
         if (changed) {
-            if (source === 'manual') {
-                cur.revisions = [];
-            } else if (Number.isInteger(floor) && floor >= 0) {
-                cur.updatedAtMsg = Number.isInteger(cur.updatedAtMsg) ? Math.max(cur.updatedAtMsg, floor) : floor;
-                if (recordRevision) {
-                    const nextSnap = { stance: cur.stance || '', trust: cur.trust || '', note: cur.note || '' };
-                    const existingRev = cur.revisions.find(r => r.floor === floor);
-                    if (existingRev) {
-                        existingRev.next = nextSnap;
-                    } else {
-                        cur.revisions.push({ floor, prev: prevSnap, next: nextSnap });
-                        cur.revisions.sort((a, b) => a.floor - b.floor);
-                        if (cur.revisions.length > 30) cur.revisions = cur.revisions.slice(-30);
-                    }
-                }
+            if (!rels || Object.getPrototypeOf(rels) !== null) {
+                person.relations = Object.assign(createNullDict(), rels);
             }
-            npc.relations[resolvedTarget] = cur;
+            if (relation) person.relations[target] = relation;
+            else delete person.relations[target];
             this.graphVersion++;
         }
-        return { changed, npcId: owner, owner, target: resolvedTarget, relation: { ...cur } };
+        return { changed, npcId: owner, owner, target, relation: readRelation(changed ? relation : existing) };
+    }
+
+    updateNpcRelation(fromNpcId, targetName, patch = {}, { floor = null, source = 'story', recordRevision = true } = {}) {
+        return this._writeRelation(fromNpcId, targetName, patch, { floor, source: recordRevision ? source : 'manual' });
+    }
+
+    removeNpcRelation(fromNpcId, targetName, { floor = null, source = 'manual' } = {}) {
+        return this._writeRelation(fromNpcId, targetName, {}, { floor, source, remove: true }).changed;
     }
 
     getNpcRelations(npcId) {
-        const resolved = this.npcs.has(npcId) ? npcId : this.resolveNpcId(npcId);
-        const rels = resolved ? this.npcs.get(resolved)?.relations : null;
-        if (!rels || typeof rels !== 'object') return [];
-        return Object.entries(rels).map(([target, r]) => ({
-            target,
-            stance: r?.stance || '',
-            trust: r?.trust || '',
-            note: r?.note || '',
-            updatedAtMsg: Number.isInteger(r?.updatedAtMsg) ? r.updatedAtMsg : null
-        }));
+        return Object.entries(this.getNpcRelationsAtFloor(npcId)).map(([target, state]) => ({ target, ...state }));
     }
 
     getNpcRelationsAtFloor(npcId, maxFloor = Infinity) {
-        const resolved = this.npcs.has(npcId) ? npcId : this.resolveNpcId(npcId);
-        const rels = resolved ? this.npcs.get(resolved)?.relations : null;
-        if (!rels || typeof rels !== 'object') return createNullDict();
-        if (!Number.isFinite(maxFloor)) return rels;
+        const id = this._relationOwner(npcId, Number.isFinite(maxFloor) ? maxFloor : null);
+        const person = this.personas.get(id) || this.npcs.get(id);
         const out = createNullDict();
-        for (const [target, rel] of Object.entries(rels)) {
-            if (!rel || typeof rel !== 'object') continue;
-            const revs = Array.isArray(rel.revisions) ? rel.revisions : [];
-            if (!revs.length) {
-                if (!Number.isInteger(rel.updatedAtMsg) || rel.updatedAtMsg <= maxFloor) {
-                    out[target] = { stance: rel.stance || '', trust: rel.trust || '', note: rel.note || '', updatedAtMsg: rel.updatedAtMsg };
-                }
-                continue;
-            }
-            const surviving = revs.filter(r => r.floor <= maxFloor);
-            const { exists, state } = computeRelationStateFromRevisions(rel, surviving, { rebase: false });
-            if (exists && state) {
-                out[target] = {
-                    stance: state.stance || '',
-                    trust: state.trust || '',
-                    note: state.note || '',
-                    updatedAtMsg: surviving.length ? surviving[surviving.length - 1].floor : null
-                };
-            }
+        for (const [target, rel] of Object.entries(person?.relations || {})) {
+            if (this.findExcludedNpc(target)) continue;
+            const state = relationAt(rel, maxFloor);
+            if (state) out[target] = state;
         }
         return out;
     }
 
-    removeNpcRelation(fromNpcId, targetName) {
-        const resolved = this.npcs.has(fromNpcId) ? fromNpcId : this.resolveNpcId(fromNpcId);
-        const npc = resolved ? this.npcs.get(resolved) : null;
-        if (!npc?.relations || !hasOwn(npc.relations, targetName)) return false;
-        delete npc.relations[targetName];
-        this.graphVersion++;
-        return true;
+    // The author can inspect all identities. A character must see only
+    // their own outgoing impressions, without author-only persona labels.
+    getPromptRelationsAtFloor(npcId, maxFloor = Infinity) {
+        const out = createNullDict();
+        if (!this.npcs.has(npcId)) return out;
+        const relations = this.getNpcRelationsAtFloor(npcId, maxFloor);
+        for (const [target, row] of Object.entries(relations)) {
+            const isPersona = this.personas.has(target);
+            if (isPersona && target !== this.activePersonaId) continue;
+            if (!isPersona && (/^@user:/i.test(target) || isPersonaReference(this, target))) continue;
+            const display = isPersona ? '主角' : target;
+            out[display] = {
+                ...row,
+                stance: this._safeRelationText(row.stance),
+                trust: this._safeRelationText(row.trust),
+                note: this._safeRelationText(row.note)
+            };
+        }
+        return out;
     }
 
-    rollbackRelationsAtFloor(floorIndex) {
-        if (!Number.isInteger(floorIndex)) return;
-        for (const npc of this.npcs.values()) {
-            if (!npc?.relations || typeof npc.relations !== 'object') continue;
-            for (const [target, rel] of Object.entries(npc.relations)) {
-                if (!Array.isArray(rel?.revisions) || !rel.revisions.length) continue;
-                if (!rel.revisions.some(r => r.floor === floorIndex)) continue;
-                const surviving = rel.revisions.filter(r => r.floor !== floorIndex);
-                const { exists, state, rebased } = computeRelationStateFromRevisions(rel, surviving, { rebase: true });
-                if (!exists || !state) {
-                    delete npc.relations[target];
-                } else {
-                    rel.stance = state.stance || '';
-                    rel.trust = state.trust || '';
-                    rel.note = state.note || '';
-                    rel.revisions = rebased;
-                    rel.updatedAtMsg = rebased.length ? rebased[rebased.length - 1].floor : null;
-                }
+    _safeRelationText(raw) {
+        let text = String(raw || '').replace(/@user:[\da-f]+|\{\{\s*user\s*\}\}|\{\s*user\s*\}/gi, '主角');
+        for (const p of this.personas.values()) {
+            for (const name of [p.name, ...(p.aliases || [])]) {
+                if (!name) continue;
+                text = text.replaceAll(name + '（user）', '主角');
+                if (name.length >= 2 && !this.npcs.has(name)) text = text.replaceAll(name, '主角');
             }
+        }
+        return text;
+    }
+
+    _rebaseRelations(keep, shiftAfter = Infinity) {
+        for (const [, owner] of this._relationOwners()) {
+            for (const [target, rel] of Object.entries(owner?.relations || {})) {
+                const changed = !rel?.historyVersion || rel.revisions?.some(r => !keep(r) || r.floor > shiftAfter);
+                if (!changed) continue;
+                const rebased = rebaseRelation(rel, keep, shiftAfter);
+                if (rebased) owner.relations[target] = rebased;
+                else delete owner.relations[target];
+            }
+        }
+    }
+
+    rollbackRelationsAtFloor(floorIndex, keepManual = false) {
+        if (Number.isInteger(floorIndex)) {
+            this._rebaseRelations(r => r.floor !== floorIndex || (keepManual && r.source === 'manual'));
         }
     }
 
     rollbackRelationsFromFloor(minFloor) {
-        if (!Number.isInteger(minFloor)) return;
-        for (const npc of this.npcs.values()) {
-            if (!npc?.relations || typeof npc.relations !== 'object') continue;
-            for (const [target, rel] of Object.entries(npc.relations)) {
-                if (!Array.isArray(rel?.revisions) || !rel.revisions.length) continue;
-                if (!rel.revisions.some(r => r.floor >= minFloor)) continue;
-                const surviving = rel.revisions.filter(r => r.floor < minFloor);
-                const { exists, state, rebased } = computeRelationStateFromRevisions(rel, surviving, { rebase: true });
-                if (!exists || !state) {
-                    delete npc.relations[target];
-                } else {
-                    rel.stance = state.stance || '';
-                    rel.trust = state.trust || '';
-                    rel.note = state.note || '';
-                    rel.revisions = rebased;
-                    rel.updatedAtMsg = rebased.length ? rebased[rebased.length - 1].floor : null;
-                }
-            }
-        }
+        if (Number.isInteger(minFloor)) this._rebaseRelations(r => r.floor < minFloor);
     }
 
     shiftRelationsAfterDelete(deletedIndex) {
-        if (!Number.isInteger(deletedIndex)) return;
-        for (const npc of this.npcs.values()) {
-            if (!npc?.relations || typeof npc.relations !== 'object') continue;
-            for (const rel of Object.values(npc.relations)) {
-                if (!rel || typeof rel !== 'object') continue;
-                if (Array.isArray(rel.revisions)) {
-                    rel.revisions = rel.revisions
-                        .filter(r => r.floor !== deletedIndex)
-                        .map(r => ({ ...r, floor: r.floor > deletedIndex ? r.floor - 1 : r.floor }));
-                }
-                if (Number.isInteger(rel.updatedAtMsg)) {
-                    if (rel.updatedAtMsg === deletedIndex) {
-                        rel.updatedAtMsg = rel.revisions?.length ? rel.revisions[rel.revisions.length - 1].floor : null;
-                    } else if (rel.updatedAtMsg > deletedIndex) {
-                        rel.updatedAtMsg -= 1;
-                    }
-                }
-            }
-        }
+        if (Number.isInteger(deletedIndex)) this._rebaseRelations(r => r.floor !== deletedIndex, deletedIndex);
     }
 
     // ==================== v1.0 Phase 2A：承诺与伏笔主动唤醒账本 ====================
@@ -2541,25 +2499,17 @@ export class LongTermEpistemicGraph {
     } = {}) {
         const cleanContent = sanitizeProfileText(content, 180);
         if (!cleanContent) return null;
-        const resolvedKnowers = [...new Set(
-            (Array.isArray(knowers) ? knowers : [])
-                .map(n => this.ensureNpc(String(n || '').trim()))
-                .filter(Boolean)
-        )];
-        if (!resolvedKnowers.length) return null;
-        const resolvedWith = [...new Set(
-            (Array.isArray(withNpcs) ? withNpcs : [])
-                .map(n => {
-                    const s = String(n || '').trim();
-                    if (!s) return '';
-                    if (['玩家', '主角', '{{user}}', 'user'].includes(s.toLowerCase())) return '玩家';
-                    return this.npcs.has(s) ? s : (this.resolveNpcId(s) || s);
-                })
-                .filter(Boolean)
-        )];
         const floorNum = createdAtMsg !== null && createdAtMsg !== undefined && createdAtMsg !== '' && Number.isInteger(Number(createdAtMsg)) && Number(createdAtMsg) >= 0
             ? Number(createdAtMsg)
             : 0;
+        // Being a party to a commitment is not evidence of knowing it.
+        const resolvedKnowers = [...new Set(
+            (Array.isArray(knowers) ? knowers : []).map(n => this._relationOwner(n, floorNum, true)).filter(Boolean)
+        )];
+        if (!resolvedKnowers.length) return null;
+        const resolvedWith = [...new Set(
+            (Array.isArray(withNpcs) ? withNpcs : []).map(n => this.resolveRelationTarget(n, floorNum)).filter(Boolean)
+        )];
         const requestedId = typeof id === 'string' ? id.trim() : '';
         let cmtId = requestedId;
         let externalRef = '';
@@ -2610,7 +2560,8 @@ export class LongTermEpistemicGraph {
     }
 
     listCommitments({ status = 'all', npcId = '' } = {}) {
-        const resolved = npcId ? (this.npcs.has(npcId) ? npcId : this.resolveNpcId(npcId)) : '';
+        const resolved = npcId ? this._relationOwner(npcId) : '';
+        if (npcId && !resolved) return [];
         return [...this.commitments.values()]
             .filter(c => (status === 'all' || c.status === status) && (!resolved || c.knowers.includes(resolved)))
             .sort((a, b) => (b.createdAtMsg - a.createdAtMsg) || String(a.id).localeCompare(String(b.id)));
@@ -2618,7 +2569,7 @@ export class LongTermEpistemicGraph {
 
     getProactiveCommitmentsForNpc(npcId, context = {}) {
         const resolved = this.npcs.has(npcId) ? npcId : this.resolveNpcId(npcId);
-        if (!resolved || !this.commitments.size) return [];
+        if (!this.npcs.has(resolved) || !this.commitments.size) return [];
         // 重新生成或查看早先的楼层时，之后才兑现的约定在当时仍待履行。
         let atFloor = this.commitments;
         for (const [id, c] of this.commitments) {
@@ -2627,8 +2578,11 @@ export class LongTermEpistemicGraph {
                 atFloor.set(id, { ...c, status: 'open', resolvedAtMsg: null });
             }
         }
+        const persona = this.personas.get(this.activePersonaId);
         return matchProactiveCommitments(atFloor, {
             resolvedNpc: resolved,
+            activePersonaId: persona?.id,
+            personaNames: persona ? [persona.name, ...persona.aliases].filter(n => n && !this.npcs.has(n)) : [],
             currentMsgId: context.currentMsgId ?? Infinity,
             queryText: context.queryText || '',
             presentNpcs: context.presentNpcs || [],
@@ -3165,7 +3119,7 @@ export class LongTermEpistemicGraph {
         const explicitTracking = Array.isArray(event.trackedNpcs);
         const tracked = explicitTracking ? new Set(event.trackedNpcs.filter(n=>typeof n==='string'&&n.trim()&&!GROUP_TERMS.has(n.trim().toLowerCase())).map(n=>this.resolveNpcId(n, { contextNpcs: expandedParticipants }))) : null;
         if (tracked) {
-            eventRecord.trackedNpcs = [...tracked];
+            eventRecord.trackedNpcs = [...tracked].filter(id => !isPersonaReference(this, id));
             for (const id of tracked) this.ensureNpc(id);
         }
         this.events.set(eventRecord.id, eventRecord);
@@ -3426,9 +3380,9 @@ export class LongTermEpistemicGraph {
     // Resolve dependencies at the time of the original inference/disclosure.
     // Keep their raw records for swipe restoration. A subsequent lapse of memory
     // must not erase a deduction made while its premises were still known.
-    _evidenceAt(npc, id, floor = Infinity, stamp = null, trace = null) {
+    _evidenceAt(npc, id, floor = Infinity, stamp = null, trace = null, privateEdges = null) {
         const fact = this.facts.get(id);
-        const stored = this.knowledgeEdges.get(npc)?.get(id);
+        const stored = (privateEdges || this.knowledgeEdges.get(npc))?.get(id);
         if (!stored || !fact || fact.messageId > floor || fact.authorRevoked?.includes(npc) ||
             this.isFactSourceDeleted(fact)) return null;
         const selected = knowledgeAsOf(stored, floor);
@@ -3452,7 +3406,7 @@ export class LongTermEpistemicGraph {
                     this._evidenceAt(r.sourceNpc, id, r.learnedAtMsg, r.verifiedSource, trace);
             }
             return r.basisFactIds.every(basis => basis !== id &&
-                this._evidenceAt(npc, basis, r.learnedAtMsg, null, trace));
+                this._evidenceAt(npc, basis, r.learnedAtMsg, null, trace, privateEdges));
         };
         if (selected && !selected.conflictRumor && (!stamp || sourceStamp(selected) === stamp) && supported(selected)) {
             path.delete(key);
@@ -3804,7 +3758,9 @@ export class LongTermEpistemicGraph {
             }
         }
 
-        const dictionary = compileDictionary(visibleDictTerms);
+        // Thousands of visible facts can share the same cast, location and keywords.
+        // Deduplicate before walking the trie, keeping the dictionary local to this role.
+        const dictionary = compileDictionary(new Set(visibleDictTerms));
         const queryTerms = words(query, dictionary);
 
         for (const [factId, { fact, edge }] of visible) {
@@ -3842,8 +3798,9 @@ export class LongTermEpistemicGraph {
             }
             visible.set(factId, { fact, edge, text, terms, entities });
             for (const term of terms) {
-                if (!byTerm.has(term)) byTerm.set(term, []);
-                byTerm.get(term).push(factId);
+                const bucket = byTerm.get(term);
+                if (bucket) bucket.push(factId);
+                else byTerm.set(term, [factId]);
             }
         }
 
@@ -3851,6 +3808,7 @@ export class LongTermEpistemicGraph {
         // P1 修复：若角色对新事实仅拿到部分披露/失真转述，需验证可见文本确实传达了状态变更才退化旧认知
         const supersededIds = new Set();
         for (const [factId, { fact }] of visible) {
+            if (!fact.supersededBy) continue;
             let curr = fact;
             const visited = new Set([fact.id]);
             while (curr && curr.supersededBy && !visited.has(curr.supersededBy)) {
@@ -4515,7 +4473,7 @@ export class LongTermEpistemicGraph {
         this._episodeCache?.clear?.();
     }
 
-    rollbackFloor(floorIndex) {
+    rollbackFloor(floorIndex, { keepManualRelations = false } = {}) {
         const removedEventIds = new Set();
         const pairedFloorsToClear = new Set();
         for (const [evId, ev] of this.events) {
@@ -4558,6 +4516,7 @@ export class LongTermEpistemicGraph {
                 }
             }
         }
+        removePersonaEvidence(this, removedFactIds, at => at === floorIndex);
         this.messagePresence.delete(floorIndex);
         this.coveredFloors.delete(floorIndex);
         for (const pIdx of pairedFloorsToClear) {
@@ -4585,7 +4544,7 @@ export class LongTermEpistemicGraph {
             this.pruneRecallLog({ factIds: removedFactIds, removedPairs });
         }
         this.rollbackProfileAtFloor(floorIndex);
-        this.rollbackRelationsAtFloor(floorIndex);
+        this.rollbackRelationsAtFloor(floorIndex, keepManualRelations);
         this.rollbackCommitmentsAtFloor(floorIndex);
         this.roleStates = this.roleStates.filter(r => r.floor !== floorIndex);
         if (removedFactIds.size > 0) this.invalidateChaptersByFactIds(removedFactIds);
@@ -4597,7 +4556,7 @@ export class LongTermEpistemicGraph {
         this.recomputeCurrentStoryTime();
     }
 
-    switchSwipeBranch(floorIndex, oldSwipeId, newSwipeId, canRestore = null) {
+    switchSwipeBranch(floorIndex, oldSwipeId, newSwipeId, canRestore = null, previousStamp = null) {
         const oldKey = String(oldSwipeId ?? 0);
         const newKey = String(newSwipeId ?? 0);
 
@@ -4635,6 +4594,7 @@ export class LongTermEpistemicGraph {
                 snapFacts.push([fId, { ...fact }]);
             }
         }
+        const personaEdges = snapshotPersonaEvidence(this, floorIndex, snapFactIds);
         const snapEdges = [];
         for (const [npcId, npcEdges] of this.knowledgeEdges) {
             for (const [fId, edge] of npcEdges) {
@@ -4668,16 +4628,14 @@ export class LongTermEpistemicGraph {
                 }
                 snapProfileOps.push([npcId, { ...rev, prev: { ...rev.prev }, next }]);
             }
-            if (npc?.relations && typeof npc.relations === 'object') {
-                for (const [target, rel] of Object.entries(npc.relations)) {
-                    const rHits = Array.isArray(rel?.revisions) ? rel.revisions.filter(r => r.floor === floorIndex) : [];
-                    if (!rHits.length) continue;
-                    snapRelationOps.push([npcId, target, {
-                        stance: rel.stance || '',
-                        trust: rel.trust || '',
-                        note: rel.note || '',
-                        floor: floorIndex
-                    }]);
+        }
+        for (const [owner, person] of this._relationOwners()) {
+            for (const [target, rel] of Object.entries(person?.relations || {})) {
+                const history = rel?.historyVersion === 2 ? rel : readRelation(rel);
+                for (const rev of history?.revisions || []) {
+                    if (rev.floor !== floorIndex) continue;
+                    // A later relation state never belongs to an older swipe.
+                    snapRelationOps.push([owner, target, { ...rev, next: { ...rev.next } }]);
                 }
             }
         }
@@ -4704,6 +4662,7 @@ export class LongTermEpistemicGraph {
             events: snapEvents,
             facts: snapFacts,
             edges: snapEdges,
+            ...(personaEdges.length && { personaEdges }),
             presence: snapPresence,
             ...(snapBeliefs.length && { beliefObservations: copyBeliefs(snapBeliefs) }),
             covered: snapCovered,
@@ -4711,6 +4670,7 @@ export class LongTermEpistemicGraph {
             ...(snapRecallLog && snapRecallLog.length ? { recallLog: snapRecallLog } : {}),
             ...(snapProfileOps.length ? { profileOps: snapProfileOps } : {}),
             ...(snapRelationOps.length ? { relationOps: snapRelationOps } : {}),
+            ...(previousStamp && !snapEvents.length && snapRelationOps.length && {relationStamp:previousStamp}),
             ...(snapStates.length && {roleStates: snapStates}),
             ...(snapCommitmentsCreated.length ? { commitmentsCreated: snapCommitmentsCreated } : {}),
             ...(snapCommitmentsResolved.length ? { commitmentsResolved: snapCommitmentsResolved } : {})
@@ -4731,6 +4691,7 @@ export class LongTermEpistemicGraph {
         for (const [fId, fact] of targetSnap.facts) {
             this.facts.set(fId, { ...fact });
         }
+        restorePersonaEvidence(this, targetSnap.personaEdges);
         for (const [npcId, fId, edge] of targetSnap.edges) {
             const fact = this.facts.get(fId);
             if (!fact || fact.authorRevoked?.includes(npcId) || !this.ensureNpc(npcId)) continue;
@@ -4781,9 +4742,9 @@ export class LongTermEpistemicGraph {
         if (Array.isArray(targetSnap.relationOps) && targetSnap.relationOps.length) {
             for (const [nid, target, op] of targetSnap.relationOps) {
                 if (!nid || !target || !op) continue;
-                this.updateNpcRelation(nid, target, { stance: op.stance, trust: op.trust, note: op.note }, {
-                    floor: floorIndex,
-                    recordRevision: true
+                this._writeRelation(nid, target, op.next || op, {
+                    floor: floorIndex, source: op.source || 'story',
+                    restore: true, remove: op.remove === true
                 });
             }
         }
@@ -4897,6 +4858,9 @@ export class LongTermEpistemicGraph {
             }
             return next;
         };
+        shiftPersonaEvidence(this, deletedIndex, removedFactIds);
+        this.personaFloors = shiftMapKeys(this.personaFloors);
+        this._personaCache = null;
         this.messagePresence = shiftMapKeys(this.messagePresence);
         this.coveredFloors = shiftMapKeys(this.coveredFloors);
         this.recallLog = shiftMapKeys(this.recallLog);
@@ -5067,6 +5031,9 @@ export class LongTermEpistemicGraph {
                 }
             }
         }
+        removePersonaEvidence(this, removedFactIds, at => at >= minFloor);
+        for (const at of this.personaFloors.keys()) if (at >= minFloor) this.personaFloors.delete(at);
+        this._personaCache = null;
         for (const k of [...this.messagePresence.keys()]) {
             if (k >= minFloor) this.messagePresence.delete(k);
         }
@@ -5078,6 +5045,8 @@ export class LongTermEpistemicGraph {
                 this.swipeBranches.delete(floor);
             } else {
                 for (const branch of branches.values()) {
+                    if (branch.personaEdges) branch.personaEdges = branch.personaEdges.map(([id, fid, edge]) =>
+                        [id, fid, removeEvidence(edge, at => at >= minFloor)]).filter(([, , edge]) => edge);
                     branch.edges = (branch.edges || []).map(([npcId, id, edge]) =>
                         [npcId, id, removeEvidence(edge, at => at >= minFloor)]).filter(([, , edge]) => edge);
                 }
@@ -5108,6 +5077,10 @@ export class LongTermEpistemicGraph {
         if (!fact) return false;
         updateAllBeliefs(this, row => row.factId === fact.id ? null : row);
         this.facts.delete(fact.id);
+        for (const person of this.personas.values()) person.knowledge.delete(fact.id);
+        for (const branches of this.swipeBranches.values()) for (const snap of branches.values()) {
+            if (snap.personaEdges) snap.personaEdges = snap.personaEdges.filter(([, fid]) => fid !== fact.id);
+        }
         for (const npcEdges of this.knowledgeEdges.values()) {
             npcEdges.delete(fact.id);
         }
@@ -5341,9 +5314,9 @@ export class LongTermEpistemicGraph {
             const cmtText = wokenCommitments
                 .map(({ commitment: c, reasons }) => `「${c.content}」（触发：${reasons[0] || '待兑现'}）`)
                 .join('；');
-            rawSupplemental.unshift(`【${escapeXmlCloseTags(resolvedNpc)} 知情的待兑现约定（主动唤醒）】：${escapeXmlCloseTags(cmtText)}`);
+            rawSupplemental.unshift(`【${escapeXmlCloseTags(resolvedNpc)} 知情的待兑现约定（主动唤醒）】：${escapeXmlCloseTags(this._safeRelationText(cmtText))}`);
         }
-        const relsAtCutoff = this.getNpcRelationsAtFloor(resolvedNpc, retrievalCutoff);
+        const relsAtCutoff = this.getPromptRelationsAtFloor(resolvedNpc, retrievalCutoff);
         const pickedRelations = selectSubjectiveRelations(relsAtCutoff, {
             presentNpcs: queryContext?.presentNpcs || [],
             queryText: queryContext?.queryText || '',
@@ -5841,9 +5814,9 @@ export class LongTermEpistemicGraph {
                 currentStoryTime: sceneStoryTime
             });
             for (const { commitment: c, reasons } of npcCmts) {
-                suppItems.push({ line: escapeXmlCloseTags(`- [待兑现约定·主动唤醒（${reasons[0] || '待办'}）] ${c.content}`), priority: 1.15 });
+                suppItems.push({ line: escapeXmlCloseTags(this._safeRelationText(`- [待兑现约定·主动唤醒（${reasons[0] || '待办'}）] ${c.content}`)), priority: 1.15 });
             }
-            const npcRelPicked = selectSubjectiveRelations(this.getNpcRelationsAtFloor(npc, sceneCutoff), {
+            const npcRelPicked = selectSubjectiveRelations(this.getPromptRelationsAtFloor(npc, sceneCutoff), {
                 presentNpcs: observedPresent,
                 queryText,
                 maxCount: 3
@@ -6177,6 +6150,7 @@ export class LongTermEpistemicGraph {
         return {
             ...(this.beliefObservations.length && { beliefObservations: copyBeliefs(this.beliefObservations) }),
             factSeq: this.factSeq,
+            ...serializePersonas(this),
             ...(this.excludedNpcs.size ? {excludedNpcs:[...this.excludedNpcs.values()].map(n=>({...n,aliases:[...n.aliases]}))} : {}),
             npcs: Array.from(this.npcs.entries()),
             entities: Array.from(this.entities.entries()).map(([k, set]) => [k, Array.from(set)]),
@@ -6206,8 +6180,11 @@ export class LongTermEpistemicGraph {
                     swipeId,
                     {
                         events: snap.events,
+                        ...(snap.relationStamp && {relationStamp:snap.relationStamp}),
                         facts: snap.facts.map(([fid, f]) => [fid, serializeFact(f)]),
                         edges: snap.edges.map(([nid, fid, e]) => [nid, fid, serializeEdge(e)]),
+                        ...(snap.personaEdges?.length && { personaEdges: snap.personaEdges.map(([id, fid, edge]) =>
+                            [id, fid, cloneEvidence(edge)]) }),
                         ...(snap.rumors?.length && { rumors: snap.rumors }),
                         presence: snap.presence ? Array.from(snap.presence) : null,
                         ...(snap.beliefObservations?.length && { beliefObservations: copyBeliefs(snap.beliefObservations) }),
@@ -6233,16 +6210,8 @@ export class LongTermEpistemicGraph {
             const out = createNullDict();
             for (const [target, rel] of Object.entries(rels)) {
                 if (!rel || typeof rel !== 'object') continue;
-                out[target] = {
-                    ...rel,
-                    revisions: Array.isArray(rel.revisions)
-                        ? rel.revisions.map(r => ({
-                            ...r,
-                            prev: r?.prev ? { ...r.prev } : null,
-                            ...(r?.next ? { next: { ...r.next } } : {})
-                        }))
-                        : []
-                };
+                const normalized = readRelation(rel);
+                if (normalized) out[target] = normalized;
             }
             return out;
         };
@@ -6300,6 +6269,12 @@ export class LongTermEpistemicGraph {
             npcId,
             new Map(arr.map(([fid, e]) => [fid, restoreEdge(e)]))
         ]));
+        this.personas = new Map();
+        this.personaFloors = new Map();
+        this.activePersonaId = null;
+        this._personaCache = null;
+        this._personaMigrationVersion = null;
+        mergePersonas(this, data);
         this.messagePresence = new Map((data.messagePresence || []).map(([msgId, arr]) => [
             Number(msgId),
             new Set(arr)
@@ -6340,11 +6315,15 @@ export class LongTermEpistemicGraph {
                 String(swipeId),
                 {
                     events: snap.events || [],
+                    ...(typeof snap.relationStamp === 'string' && {relationStamp:snap.relationStamp}),
                     facts: (snap.facts || []).map(([fid, f]) => [
                         fid,
                         { ...f, embedding: f.embedding ? new Float32Array(f.embedding) : null }
                     ]),
                     edges: (snap.edges || []).map(([nid, fid, e]) => [nid, fid, restoreEdge(e)]),
+                    ...(Array.isArray(snap.personaEdges) && { personaEdges: snap.personaEdges.filter(Array.isArray)
+                        .map(([id, fid, edge]) => [id, fid, readPersonaEdge(fid, edge)])
+                        .filter(([id, , edge]) => this.personas.has(id) && edge) }),
                     ...(Array.isArray(snap.rumors) && { rumors: snap.rumors.filter(row =>
                         Array.isArray(row) && row[2]?.learnedAtMsg === Number(floor)) }),
                     ...(snap.beliefObservations?.length && { beliefObservations: copyBeliefs(snap.beliefObservations) }),
@@ -6360,7 +6339,7 @@ export class LongTermEpistemicGraph {
                         ? { profileOps: snap.profileOps.map(([nid, op]) => [nid, { ...op, prev: { ...(op?.prev || {}) }, next: { ...(op?.next || {}) } }]) }
                         : {}),
                     ...(Array.isArray(snap.relationOps) && snap.relationOps.length
-                        ? { relationOps: snap.relationOps.map(([nid, target, op]) => [nid, target, { ...(op || {}) }]) }
+                        ? { relationOps: snap.relationOps.map(([nid, target, op]) => [nid, target, { ...op, ...(op?.next && { next: { ...op.next } }) }]) }
                         : {}),
                     ...(Array.isArray(snap.roleStates) && {roleStates: readRoleStates(snap.roleStates).filter(r => r.floor === Number(floor))}),
                     ...(Array.isArray(snap.commitmentsCreated) && snap.commitmentsCreated.length

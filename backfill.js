@@ -1342,7 +1342,149 @@ export function archiveEvidenceLocator(source, chat) {
     };
 }
 
-export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, presetCalendar = false, chat = null } = {}) {
+// The host's display name is only a hint for extraction. The binding and the
+// acquisition floor always come from the verified source, never the model.
+function sourcePersona(graph, source) {
+    if (!graph?.personas?.size || !source.refs?.length) return null;
+    const ids = new Set(source.refs.map(([floor]) => graph.personaIdAtFloor(floor)));
+    if (ids.size !== 1) return null;
+    const id = [...ids][0];
+    const person = graph.personas.get(id);
+    if (!person) return null;
+    const names = [person.name, ...(person.aliases || [])].filter(n => graph.resolvePersonaId(n, source.refs[0][0]) === id);
+    // Prefer the original name in a historical passage after a rename.
+    names.sort((a,b) => Number(source.text.includes(b)) - Number(source.text.includes(a)));
+    return { id, name: names.shift() || '', aliases: names };
+}
+
+export function backfillPersonaHint(graph, batch) {
+    const owners = batch.map(source => sourcePersona(graph, source)?.name || null);
+    if (!owners.some(Boolean)) return '';
+    return '\nPlayer name by SOURCE index (null means unknown): ' + JSON.stringify(owners) + '. ' +
+        'Do not include the player in trackedNpcs, aliases or NPC grants. For a known player only, optionally add ' +
+        'personaGrants:[{factId,sourceType,quote,sourceNpc,distortedContent,noticedCue,basisFactIds}] to that item. ' +
+        'Reuse its local facts. Quote the exact sentence showing the player doing, witnessing, hearing or deducing it. ' +
+        'Use the same evidence rules as grants. For INFERRED also copy the actual inference in distortedContent. ' +
+        'Authorship, being present, merely being named and narrator knowledge are insufficient. Omit when uncertain.\n';
+}
+
+// Require a shared subject matter beyond the observer and the reporting
+// verbs. The actual account, not the source's hidden version, is what a
+// listener or an inferring character can know.
+function matchesPersonaFact(content, account, names, direct = false) {
+    const clean = text => {
+        for (const name of names) if (name) text = text.replaceAll(name, ' ');
+        return text.toLowerCase().replace(/已经|一个|自己|亲眼|听见|看到|看见|发现|知道|告诉|据说|认为|推测|可能|原来|当时|\b(?:the|a|and|was|has|that|they|saw|you|heard)\b/giu, ' ');
+    };
+    const fact = clean(content), seen = clean(account), hits = new Set();
+    for (const [word] of seen.matchAll(/[\p{L}\p{N}]{2,}/gu)) {
+        if (word.length >= 3 && fact.includes(word)) return true;
+        for (let i = 2; i <= word.length; i++) {
+            const token = word.slice(i - 2, i);
+            // A matching two-character name at the start of both clauses
+            // does not establish the specific thing the person did.
+            if (fact.trimStart().startsWith(token) && fact.trim().length > 2) continue;
+            if (fact.includes(token)) hits.add(token);
+        }
+    }
+    // Direct evidence exposes the full fact. Merely sharing the name of
+    // an object (e.g. seeing an envelope vs seeing where it was hidden)
+    // cannot establish a more detailed event.
+    return direct ? hits.size >= 2 || (hits.size === 1 && fact.trim().length <= 3) : hits.size > 0;
+}
+
+const observed = /^(?:亲眼|亲耳|意外|当场|恰好|刚好|也|才|终于|亲自|清楚地?|仔细|无意中|从窗外)*(?:看到|看清|看见|瞧见|目击|目睹|望见|听见|听到|听清|发现|察觉|注意到|认出|感到|读到|读完|见到|见证|见|得知|目送|saw\b|see\b|heard\b|noticed\b|witnessed\b|read\b)/iu;
+const acted = /^(?:亲手|亲自|终于|随即|直接|立刻|主动|立即|也|刚刚)*(?:把|将|打开|接|取|交|递|送|拿|放|拾|推|拉|握|翻|写|签|说|答|问|告诉|提醒|约|敲|转|点|提|来到|返回|进|抵达|到达|参加|离开|藏|收|给|救|带|同意|拒绝|走|做|关|用|解|看|买|拨|gave\b|took\b|opened\b|wrote\b|told\b|found\b|picked\b|put\b|closed\b)/iu;
+const deduced = /^(?:据此|因此|由此|于是|便)*(?:从[^，。！？]{1,20})?(?:推断|推测|判断|猜测|猜到|怀疑|认为|以为|意识到|断定|inferred\b|deduced\b|suspected\b)/iu;
+
+// Shared by realtime, silent and archival extraction. Check the full prose
+// as well as the submitted excerpt, so a clipped line of dialogue such as
+// '我看见…' cannot become the player's actual observation.
+export function supportedPersonaGrant(persona, grant, prose, fact) {
+    const quote = typeof grant?.quote === 'string' && grant.quote.trim();
+    if (!persona || !quote || quote.length < 4 || quote.length > 1200 ||
+        typeof prose !== 'string' || typeof fact?.content !== 'string' || !fact.content.trim()) return false;
+    const text = /[<\[【]/.test(prose) ? stripTagBlocks(prose, DEFAULT_ASSISTANT_NOISE_TAGS) : prose;
+    const body = text.replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+    const at = body.indexOf(quote);
+    if (at < 0 || /[<>]/.test(quote)) return false;
+    if (grant.noticedCue && (typeof grant.noticedCue !== 'string' || !quote.includes(grant.noticedCue))) return false;
+    if (grant.distortedContent && (typeof grant.distortedContent !== 'string' || !quote.includes(grant.distortedContent.trim()))) return false;
+    const prefix = body.slice(0, at).split(/[。！？；.!?;\n]/u).pop();
+    if (/["「『“‘]|如果|假如|假设|要是|以为|梦见|想象|并非|假装|(?:\bif|imagined)\b/iu.test(prefix)) return false;
+    const names = [persona.name, ...(Array.isArray(persona.aliases) ? persona.aliases : [])].filter(n => typeof n === 'string' && n.trim());
+    // Unmarked first-person narration can belong to the assistant's own
+    // character. In player input the second person usually addresses an NPC.
+    const pronoun = persona.userInput ? '我(?!们)|\\bI\\b' : '你(?!们)|\\byou\\b';
+    const subject = '(?:' + [...names.map(escapeRegExpLiteral), pronoun].join('|') + ')';
+    const action = quote.split(/[。！？；.!?;\n]/u)[0].trim();
+    const type = grant.sourceType;
+    const owner = new RegExp('^' + subject + '\\s*', 'iu');
+    const version = typeof grant.distortedContent === 'string' && grant.distortedContent.trim();
+    const heard = type === 'HEARSAY' || type === 'RUMOR_FALSE';
+    if (heard || type === 'INFERRED') {
+        if (!version || version.length < 2 || version === quote || !quote.includes(version) ||
+            !matchesPersonaFact(fact.content, version, names)) return false;
+    }
+    if (heard) {
+        const source = typeof grant.sourceNpc === 'string' && grant.sourceNpc.trim();
+        if (!source || names.includes(source) || /^(?:我|你|自己|主角|玩家|user)$/i.test(source)) return false;
+        const lead = quote.slice(0, quote.indexOf(version));
+        const speaker = escapeRegExpLiteral(source);
+        const told = new RegExp('^' + speaker + '\\s*(?:(?:向|对|跟|给)\\s*' + subject +
+            '\\s*(?:说|讲|透露|提|解释|转述)|(?:告诉|转告|告知|提醒|通知|警告|叮嘱|骗|told|informed)了?\\s*' + subject +
+            ')|^' + subject + '\\s*(?:听|听到|听见|听说|从|听了|heard)\\s*' + speaker +
+            '\\s*(?:说|讲|提|告诉|处得知|那里听说|say)', 'iu');
+        const match = told.exec(lead);
+        return Boolean(match) && !/[。！？；.!?;\n]/u.test(lead) &&
+            !/^(?:的|们)|没|不曾|并不|并非|未|不是|无法|不能|其实|但实际/u.test(lead.slice(match[0].length)) &&
+            !explicitlyUnheard(quote, names.concat(['你','我']), version);
+    }
+    if (/[?？]/.test(quote) || !owner.test(action) || /[“「『"]|(?:却|并|还|竟)?(?:没(?:有)?|未|无法|不曾|不能|不知|不明|并不)|假装|似乎|似是|打算|计划|想要|准备|或许|梦见|假如|倘若|如果|可能会|\b(?:might|did not|never|didn't|pretend)\b/iu.test(action)) return false;
+    const predicate = action.replace(owner, '');
+    if (type === 'INFERRED') return deduced.test(predicate) && predicate.includes(version) &&
+        Array.isArray(grant.basisFactIds) && grant.basisFactIds.length > 0;
+    if (type === 'WITNESS') {
+        if (!observed.test(predicate) || /(?:听到|听见|听清).{0,16}(?:讲|说|转述|告诉|提及)/u.test(predicate)) return false;
+        if ((fact.subtle || fact.requiresAbilities?.length) &&
+            !(typeof grant.noticedCue === 'string' && grant.noticedCue.trim() && quote.includes(grant.noticedCue))) return false;
+    } else if (type === 'ACTOR') {
+        if (observed.test(predicate) || !acted.test(predicate)) return false;
+    } else return false;
+    const account = predicate.replace(observed, '').replace(/^[，,：:]\s*/, '').split(/[，,]/u)[0];
+    return matchesPersonaFact(fact.content, account, names, true);
+}
+
+function decodePersonaGrants(item, source, chat, persona, facts, ids, locate) {
+    if (!persona || !chat || !Array.isArray(item.personaGrants)) return [];
+    const result = [];
+    const byId = new Map(facts.map(f => [f.id, f]));
+    const last = Math.max(...source.refs.map(([floor]) => floor));
+    for (const input of item.personaGrants) {
+        const factId = ids.get(input?.factId), fact = byId.get(factId);
+        const quote = typeof input?.quote === 'string' && input.quote.trim();
+        if (!fact || !quote || !source.text.includes(quote)) continue;
+        const at = source.refs.length === 1 ? last : locate(quote);
+        if (at == null || at < (fact.messageId ?? last)) continue;
+        const row = chat[at];
+        if (!row || hasManualHideMark(row) || missingFoldedOriginal(row) ||
+            (source.swipe != null && source.swipe !== (row.swipe_id ?? 0)) ||
+            !source.refs.some(([floor, stamp]) => floor === at && floorStamp(row) === stamp)) continue;
+        const raw = rowData(row).text;
+        if (!supportedPersonaGrant({ ...persona, userInput: Boolean(row.is_user) }, input, raw, fact)) continue;
+        const {sourceType, sourceNpc, distortedContent, noticedCue} = input;
+        const basisFactIds = Array.isArray(input.basisFactIds) ? input.basisFactIds.map(id => ids.get(id)) : [];
+        if (basisFactIds.some(id => !id || id === factId)) continue;
+        result.push({ personaId: persona.id, factId, sourceType, learnedAtMsg: at,
+            sourceNpc: ['HEARSAY', 'RUMOR_FALSE'].includes(sourceType) ? sourceNpc : null,
+            distortedContent: ['HEARSAY','RUMOR_FALSE','INFERRED'].includes(sourceType) ? distortedContent : null,
+            noticedCue: typeof noticedCue === 'string' && quote.includes(noticedCue) ? noticedCue : '',
+            basisFactIds });
+    }
+    return result;
+}
+
+export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, presetCalendar = false, chat = null, graph = null } = {}) {
     let json = extractJsonPayload(raw);
     if (Array.isArray(json)) {
         json = { items: json };
@@ -1427,10 +1569,14 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 anchor: typeof f.anchor === 'string' ? f.anchor.trim() : '',
             });
         }
-        const participants = item.participants.filter(n => typeof n === 'string' && n.trim() && quoteMatches(s.text, n));
+        const persona = sourcePersona(graph, s);
+        const isPlayer = name => Boolean(graph?.personas?.size && graph.resolvePersonaId(name, s.refs[0][0]));
+        const participants = item.participants.filter(n => typeof n === 'string' && n.trim() && !isPlayer(n) && quoteMatches(s.text, n));
+        const personaGrants = decodePersonaGrants(item, s, chat, persona, facts, ids, locate);
         const grants = [];
         let skippedGrants = 0;
         for (const g of item.grants) {
+            if (isPlayer(g?.npcId)) continue;
             if (!ids.has(g?.factId) || !g.npcId?.trim() || !g.quote?.trim() || !quoteMatches(s.text, g.quote) || !quoteMatches(g.quote, g.npcId)) {
                 skippedGrants++;
                 warnings.push(`source ${i}: skipped grant for ${g?.npcId || '?'} (unmatched quote or npcId)`);
@@ -1476,11 +1622,11 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         if (item.aliases && typeof item.aliases === 'object' && !Array.isArray(item.aliases)) {
             for (const [npcKey, rawList] of Object.entries(item.aliases)) {
                 const cleanNpc = String(npcKey || '').trim();
-                if (!cleanNpc) continue;
+                if (!cleanNpc || isPlayer(cleanNpc)) continue;
                 const list = Array.isArray(rawList) ? rawList : (typeof rawList === 'string' ? [rawList] : []);
                 for (const rawAlias of list) {
                     const cleanAlias = String(rawAlias || '').trim();
-                    if (cleanAlias.length >= 2 && cleanAlias.length <= 40 && quoteMatches(s.text, cleanAlias)) {
+                    if (cleanAlias.length >= 2 && cleanAlias.length <= 40 && !isPlayer(cleanAlias) && quoteMatches(s.text, cleanAlias)) {
                         aliasSuggestions.push({ npcId: cleanNpc, alias: cleanAlias });
                     }
                 }
@@ -1494,7 +1640,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 ...(itemTime ? { timestamp: itemTime } : {}),
                 ...(presetCalendar && { presetCalendar: true }),
                 participants,
-                ...(Array.isArray(item.trackedNpcs) && {trackedNpcs:item.trackedNpcs.filter(n=>typeof n==='string'&&n.trim()&&quoteMatches(s.text,n))}),
+                ...(Array.isArray(item.trackedNpcs) && {trackedNpcs:item.trackedNpcs.filter(n=>typeof n==='string'&&n.trim()&&!isPlayer(n)&&quoteMatches(s.text,n))}),
                 backfill: {
                     stamp: s.stamp,
                     refs: s.refs,
@@ -1504,6 +1650,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             },
             facts,
             epistemicGrants: grants,
+            ...(personaGrants.length && { personaGrants }),
             ...(aliasSuggestions.length ? { aliasSuggestions } : {}),
             skipped: skippedCount,
             skippedCount,
@@ -1674,7 +1821,29 @@ export function mergeBackfillItem(graph, item, chat = null) {
             ...(directScene && { sceneId: owner.id, segmentIndex: existingFact.segmentIndex ?? owner.segmentIndex }),
             basisFactIds: (grant.basisFactIds || []).map(id => remap.get(id) || id) });
     }
-    return { event, facts, epistemicGrants };
+    const personaGrants = [];
+    for (const grant of item.personaGrants || []) {
+        if (!remap.has(grant.factId) || blocked.has(grant.factId) ||
+            grant.basisFactIds?.some(id => blocked.has(id) || !remap.has(id))) continue;
+        const factId = remap.get(grant.factId);
+        const existing = graph.facts.get(factId);
+        if (existing?.authorOriginalContent && text(existing.content) !== text(incomingById.get(grant.factId).content)) continue;
+        personaGrants.push({ ...grant, factId, basisFactIds: (grant.basisFactIds || []).map(id => remap.get(id)) });
+    }
+    return { event, facts, epistemicGrants, ...(personaGrants.length && { personaGrants }) };
+}
+
+// Commit after ingest, when the event, its NPC testimony and the final fact
+// IDs are present. Private evidence never contributes to archive coverage.
+export function applyBackfillPersonaGrants(graph, merged) {
+    let applied = 0;
+    const ordered = [...(merged.personaGrants || [])].sort((a, b) =>
+        a.learnedAtMsg - b.learnedAtMsg || Number(a.sourceType === 'INFERRED') - Number(b.sourceType === 'INFERRED'));
+    for (const { personaId, factId, ...edge } of ordered) {
+        if (graph.personaIdAtFloor(edge.learnedAtMsg) !== personaId) continue;
+        if (graph.grantPersonaKnowledge(personaId, factId, edge)) applied++;
+    }
+    return applied;
 }
 
 // A receipt proves that a source was processed. It only covers a floor when

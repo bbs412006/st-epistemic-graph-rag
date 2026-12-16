@@ -190,6 +190,14 @@ export function patchTransAmPreset(rawPreset) {
     }
     mark('P1:ta-haro-memory', p1Changed);
 
+    // Upgrade the shared factory rule even when this build has no history
+    // window. Keep existing gates, insertion depth and custom rows unchanged.
+    if (modern && preset.prompts.filter(row => (row?.id ?? row?.identifier) === HARO_ENTRY_ID).length === 1) {
+        const content = reviseHaroRule(haroEntry.content, tc.presetVersion);
+        mark('P28:persona-relations', content !== haroEntry.content);
+        haroEntry.content = content;
+    }
+
     // ---------- P2: ta-output-contract（生效条目 + 3 档位包，适配 v1.4.1.2 Slot 体系并兼容清理旧 HARO TAIL ⑦+） ----------
     const p2LegacyRe = /^[ \t]*HARO TAIL ⑦\+[^\r\n]*\r?\n?/gm;
     const p2Marker = 'HARO SLOT 8:';
