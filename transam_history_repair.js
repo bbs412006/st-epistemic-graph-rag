@@ -1,3 +1,5 @@
+import { HISTORY_NOTE_REGEX, stripPrivatePanels } from './transam_bridge.js';
+
 // The matching checks also run in the preset, before its next 1.5 s sync.
 // A replacement story, extra text outside the record or another swipe is not
 // an edit of the folded summary. Never restore an old story over those inputs.
@@ -280,6 +282,26 @@ export function patchFoldedHistory(source) {
     return protectRegeneratedTail(protectRecentRecaps(done()));
 }
 
+// A model can copy a private aside into the turn record. Match the unmodified
+// record first, then clean the outgoing copy, including in standalone mode.
+export function patchPublicRecaps(source, graphRegex) {
+    const marker = '/* haro-bridge v1 P26-public-recaps */';
+    if (source.includes(marker) || !source.includes('const extractRowSummary = rowSummary;')) return source;
+    const { edit, done } = edits(source);
+    const rule = '  const extractRowSummary = rowSummary;';
+    edit(rule, rule + '\n  ' + marker + '\n  ' + stripPrivatePanels.toString() +
+        '\n  const publicRecap = text => stripPrivatePanels(text).replace(' + graphRegex +
+        ", '').replace(" + HISTORY_NOTE_REGEX + ", '$1').trim();");
+    const match = '        const wasTransformed = msg.__taContextTransformed === true;';
+    edit(match, match + '\n        const visible = publicRecap(summary);\n' +
+        "        const safeCopy = visible ? '<ta_record>【历史摘要】\\n' + visible + '\\n</ta_record>' : '[本段无可共享的现场记录]';");
+    edit('window.__taEncodeHistoryCopy(compact, row.role)\n          : compact;',
+        'window.__taEncodeHistoryCopy(safeCopy, row.role)\n          : safeCopy;');
+    const floor = '        const floorNo = Number.isFinite(Number(row.message_id))';
+    edit(floor, '        summary = publicRecap(summary);\n        if (!summary) continue;\n' + floor);
+    return done();
+}
+
 // ST's activateSendButtons also emits GENERATION_ENDED. An old stop or
 // timeout must not end a fast retry, including before its first network call.
 export function patchSendRecovery(source) {
@@ -310,11 +332,40 @@ export function patchSendRecovery(source) {
     return done();
 }
 
+// Continuing a reply must not offer the model four new rolls. Work on
+// the host's outgoing copy, leaving chat history and other rules intact.
+export function skipContinuationDraw(chat) {
+    const replace = text => text.replace(/<ta_rule_(reaction_dice_pool|decision_tool)>[\s\S]*?<\/ta_rule_\1>/g,
+        '接续同一条回复。沿用已经作出的决定及其后果，不抽签，不重判。');
+    for (const m of chat) {
+        if (m.role !== 'user' && m.role !== 'system') continue;
+        if (typeof m.content === 'string') m.content = replace(m.content);
+        else if (Array.isArray(m.content)) {
+            for (const part of m.content) {
+                if (part?.type === 'text' && typeof part.text === 'string') part.text = replace(part.text);
+            }
+        }
+    }
+}
+
+function protectDrawContinuation(source) {
+    const marker = '/* haro-bridge v1 P26-continue-draw */';
+    if (source.includes(marker)) return source;
+    const { edit, done } = edits(source);
+    const listeners = '  const listeners = [';
+    edit(listeners, '  ' + marker + '\n  ' + skipContinuationDraw.toString() + '\n  let continuing = false;\n' + listeners);
+    edit("(_type, _opts, dryRun) => { if (!dryRun) bridge.turnStatus = ''; }",
+        "(type, _opts, dryRun) => { if (!dryRun) { continuing = type === 'continue'; bridge.turnStatus = ''; } }");
+    const gate = "      if (enabled('ta-decision-tool')) {";
+    edit(gate, "      if (continuing && !dryRun) return skipContinuationDraw(chat);\n" + gate);
+    return done();
+}
+
 // Keep transport availability distinct from a completed tool call. The private
 // bridge belongs to the current script instance, never to a previous chat.
 export function patchDrawFeedback(source) {
     const marker = '/* haro-bridge v1 P24-draw-feedback */';
-    if (source.includes(marker)) return source;
+    if (source.includes(marker)) return protectDrawContinuation(source);
     const { edit, done } = edits(source);
     edit('    active.actionCalls = (active.actionCalls || 0) + 1;',
         "    active.actionCalls = (active.actionCalls || 0) + 1;\n    bridge.turnStatus = '本轮已调用';");
@@ -325,6 +376,82 @@ export function patchDrawFeedback(source) {
         "      tavern_events.MESSAGE_DELETED, tavern_events.MESSAGE_EDITED].filter(Boolean).map(type => eventOn(type, () => {\n" +
         "        if (bridge.turnStatus) bridge.turnStatus = '上次调用已失效';\n" +
         "      })),");
+    return protectDrawContinuation(done());
+}
+
+// Used both by the offline updater (raw prompt_order) and by the live
+// console (Tavern Helper flattens enabled flags into prompts).
+export function setHaroDrawMode(preset, blind) {
+    function sync(row) {
+        const id = row?.id ?? row?.identifier;
+        if (id !== 'ta-decision-tool' && id !== 'ta-reaction-dice-pool') return;
+        row.enabled = id === 'ta-decision-tool' ? blind : !blind;
+        if ('is_enabled' in row) row.is_enabled = row.enabled;
+    }
+    preset.prompts.forEach(sync);
+    for (const bucket of preset.prompt_order || []) bucket.order?.forEach(sync);
+    return preset;
+}
+
+// The two ways to draw are exclusive. Expose both costs before the user
+// opts in to another request. Only the blind path needs tool diagnostics.
+function renderHaroDrawMode(preset, card, spec) {
+    const pool = 'ta-reaction-dice-pool';
+    const blind = readPromptEnabledState(preset, spec.on) === true;
+    const single = !blind && readPromptEnabledState(preset, pool) === true;
+    const row = doc.createElement('div');
+    row.className = 'ta-pair-row is-tri';
+    const label = doc.createElement('span');
+    label.className = 'ta-pair-label';
+    label.textContent = '剧情抽签';
+    const controls = doc.createElement('div');
+    controls.className = 'ta-pair-switch';
+    const missing = !quickPrompt(preset, pool) || !quickPrompt(preset, spec.on);
+    for (const useTool of [false, true]) {
+        const button = doc.createElement('button');
+        button.type = 'button';
+        button.textContent = useTool ? '盲抽 · 最多2次' : '单次抽签';
+        button.dataset.taQuickKey = useTool ? 'decisionTool' : 'singleDraw';
+        button.setAttribute('aria-pressed', String(useTool ? blind : single));
+        button.disabled = missing || quickBusy;
+        button.onclick = () => editQuickPreset(v => setHaroDrawMode(v, useTool)).catch(quickFailure);
+        controls.append(button);
+    }
+    row.append(label, controls);
+    const note = doc.createElement('small');
+    note.style.cssText = 'display:block;color:var(--ta-c-muted);line-height:1.55;overflow-wrap:anywhere';
+    note.textContent = missing ? '缺少抽签词条，请检查预设。'
+        : blind ? '独立盲抽先定权重，触发抽签时再请求一次正文。' + spec.sub
+        : single ? '酒馆预掷骰点。按角色所知和动机判定，与正文共用一次请求。'
+        : '抽签已关闭。选择一种模式即可启用。';
+    card.append(row, note);
+}
+
+export function patchDrawModes(preset, source) {
+    const marker = '/* haro-bridge v1 P26-single-draw */';
+    const config = preset.extensions.transam_console;
+    if (!source.includes('function decisionHint(') || !source.includes("key: 'decisionTool'")) return source;
+    if (!config.haroDrawVersion) {
+        // An old opt-in to “独立抽签” predates the visible two-request cost.
+        // Leave deliberately disabled pools alone if neither mode was on.
+        const oldTool = row => (row?.id ?? row?.identifier) === 'ta-decision-tool' && (row.enabled || row.is_enabled);
+        if (preset.prompts.some(oldTool) || preset.prompt_order?.some(b => b.order?.some(oldTool))) {
+            setHaroDrawMode(preset, false);
+        }
+        config.haroDrawVersion = 1;
+    }
+    if (source.includes(marker)) return source;
+    const { edit, done } = edits(source);
+    const toggle = 'function applyQuickToggle(preset, spec, value) {';
+    edit(toggle, marker + '\n' + setHaroDrawMode.toString() + '\n' + renderHaroDrawMode.toString() + '\n' + toggle);
+    const chips = '  for (const spec of chipSpecs) {';
+    edit(chips, chips + "\n    if (spec.key === 'decisionTool') { renderHaroDrawMode(preset, pairCard, spec); continue; }");
+    const prefs = '    consolePrefs: {\n      oocGuard: srcExt.oocGuard,';
+    edit(prefs, prefs + '\n      haroDrawVersion: srcExt.haroDrawVersion,');
+    const snapshot = '  applyHaroGateSettings(targetPreset, cp.epistemicGateByTier, snapshot.activeTier, snapshot.presetVersion);';
+    edit(snapshot, snapshot + "\n  if (!cp.haroDrawVersion && snapshot.promptOrderEnabled?.['ta-decision-tool']) setHaroDrawMode(targetPreset, false);");
+    const migrate = '    applyHaroGateSettings(targetPreset, oldExt.epistemicGateByTier, oldTierRaw, oldExt.presetVersion);';
+    edit(migrate, migrate + "\n    if (!oldExt.haroDrawVersion && oldOrder.some(r => r?.identifier === 'ta-decision-tool' && r.enabled)) setHaroDrawMode(targetPreset, false);");
     return done();
 }
 

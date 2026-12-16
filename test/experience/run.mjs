@@ -57,11 +57,11 @@ async function main() {
     env.TRANSAM_FILE=input('preset',['']);
     const digest=createHash('sha256').update(fs.readFileSync(env.TRANSAM_FILE)).digest('hex');
     console.log('输入预设 SHA-256 为 '+digest);
-    if (digest!=='8f503a5a0b800af0d6e2218e7b9622ad47e52ade4b6654049e006d9ed03c0fbf') {
+    if (digest!=='54917759001ac5d2364400ede14a47550b15418d362054f4638edc109c548eb9') {
       console.warn('预设与实测版本字节不同。请确认脚本内容和顺序未变。');
     }
   }
-  console.log('验收版本为哈啰 1.4.9、RUBY 3.1.2-haro.6、三红 1.5.0.9-haro。');
+  console.log('验收版本为哈啰 1.4.10、RUBY 3.1.2-haro.6、三红 1.5.0.9-haro。');
   let passed=0;
   for(const group of groups) {
     const work=fs.mkdtempSync(path.join(root,'.run-'));

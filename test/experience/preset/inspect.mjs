@@ -53,6 +53,24 @@ const label=()=>core.historyUiText(snap(),snap().modules.historyWindow,snap().hi
 const setN=n=>{const r=find('ta-use-guide');r.content=r.content.replace(/^全文保留楼数 = \d+/m,'全文保留楼数 = '+n)}
 const status=()=>({chat:chat[0].mes.slice(0,50),backup:!!chat[0].extra[key],haro:rowData(chat[0]).text.includes('正文0'),detected:missingFoldedOriginal(chat[0]),archive:core.bigSummaryText(rows()[0]),writeCount:writes})
 log('初始状态',snap())
+// A malformed turn record containing an aside must not leak it into
+// decisions when Haro is absent. Keep the original intact for matching.
+for(const folded of [false,true]){
+ preset=prepare(p);tc().foldHistoryFloors=folded;fill(10)
+ chat[0].mes='<ta_zh>留下车票。</ta_zh><ta_record>车票在桌上。<ta_inner owner="甲">私密暗号<tw_mind>不公开</tw_mind>暗号尾</ta_inner>门已关。（自纠：删掉）</ta_record>'
+ await core.sync()
+ const before=JSON.stringify(chat)
+ const checkRecap=sent=>{
+  const visible=sent.map(m=>m.content).join('\n')
+  assert.match(visible,/车票在桌上。门已关。/)
+  assert.doesNotMatch(visible,/私密暗号|不公开|暗号尾|自纠/)
+ }
+ checkRecap(prompt())
+ if(!folded)checkRecap(prompt(rows().slice(2)))
+ assert.equal(JSON.stringify(chat),before)
+ assert.ok(rowData(chat[0]).text.includes('私密暗号'))
+}
+preset=prepare(p)
 fill(10);await core.sync();log('A1 正常折叠',status());assert(status().haro)
 view.__haroMemory__={v:1,enabled:true,historyWindowOwner:'haro'}
 log('A2 交还哈啰本轮同步前',{label:label().status,first:prompt()[0]});await core.sync();log('A3 1.5秒同步后',status())
@@ -97,6 +115,7 @@ for(const s of [story+graph,'<think>遗留思考'+story,'<think>遗留思考'+st
 }
 delete view.__haroMemory__
 Object.assign(env,{getMainPromptOrder:p=>p.prompt_order.find(o=>o.character_id===100001),quickPrompt:(p,id)=>find(id,p),shouldEnablePilotForGear:()=>true,parseChoicesCustomBlock:()=>null,isDefaultChoicesConfig:()=>true,extractChoiceWordLimit:()=>'',writeChoiceWordLimit:t=>t,stripChoicesCustomBlock:t=>t,applyChoicesCustomBlock:t=>t,normalizeChoicesConfig:x=>x})
+const setDraw=run(fn('setHaroDrawMode')+'\n;setHaroDrawMode')
 const migrate=run(['isArchive4APreset','taPid','taStitchDeepClone','taStitchFindPrompt','applyFullUserStateSnapshot'].map(fn).join('')+'\n;applyFullUserStateSnapshot')
 const switchTier=run(fn('extractTargetHan')+fn('writeTargetHan')+'\n;((preset,nextTier)=>{const pendingIntents=[];'+from(scripts[4].slice(scripts[4].indexOf('async function switchTierImmediately(')), '      preset.extensions ??= {};','    }, presetName);')+'})')
 preset=prepare(p)
@@ -124,18 +143,25 @@ const transport=run('('+from(scripts[5],'function externalDecision({host, extern
 const drawStatus=run('({'+range(5,'privateDrawStatus: () =>','isPrivateDrawActive: () =>')+'})')
 view.__taCoreKernel__=drawStatus
 const tag=run("(()=>{const chipSpecs=["+one(4,"key: 'decisionTool', sub:")+"];"+range(4,"  function decisionHint(","  for (const spec of chipSpecs)")+"return chipSpecs[0].sub;})")
-find('ta-decision-tool').enabled=true
+const tool='ta-decision-tool',pool='ta-reaction-dice-pool'
 async function testDraw(mode,drift=false){
  rawCalls.length=0
  view.__taPrivateDecision=makeDraw()
  const api=transport({host:view,external:()=>ext,story:()=>true,run:async(draw,signal,send)=>{await send(draw.first);await send(await draw.follow([{id:'one',args:{}}]))}})
- const data={type:mode,messages:[{role:'system',content:find('ta-decision-tool').content},{role:'user',content:'继续'}]}
+ const blind=find(tool).enabled,rule=find(blind?tool:pool)
+ const data={type:mode,messages:[{role:rule.role,content:rule.content},{role:'user',content:'继续'}]}
  env.externalDraw=api;const status=tag(),allowed=view.__taPrivateDecision.canStart()
  api.arm(data)
  const armed=view.fetch!==base
  await view.fetch('/api/backends/chat-completions/generate',{method:'POST',body:JSON.stringify(data,null,drift?2:0)})
  const restored=view.fetch===base
  api.cancel()
+ if(!blind){
+   assert.equal(allowed,false);assert.equal(armed,false)
+   assert.deepEqual(rawCalls,[data],'单次模式不增加抽签工具或后续请求')
+   return
+ }
+ assert.equal(allowed,settings.function_calling && settings.chat_completion_source==='custom')
  if (!drift && allowed && ['normal','swipe','regenerate'].includes(mode)) {
    assert.equal(rawCalls.length,2);assert.equal(rawCalls[0].tools[0].function.name,'transam_decide')
    assert.equal(restored,true);assert.match(status,/协同抽签可用/);
@@ -146,6 +172,18 @@ async function testDraw(mode,drift=false){
  assert.equal(contextDraw.chat.length,1)
  log('F 外置协同模拟',{mode,drift,settings,allowed,status,armed,restored,requests:rawCalls.length,firstTool:rawCalls[0].tools?.[0]?.function.name,chatRows:contextDraw.chat.length})
 }
+preset=prepare(p)
+assert.equal(tc().activeTier,'4H')
+for(const tier of ['4H','4N','4C','4H']){
+ switchTier(preset,tier)
+ assert.equal(tc().activeTier,tier)
+ assert.ok(find(pool).enabled && !find(tool).enabled)
+ assert.match(find(pool).content,/HARO CHARACTER KNOWLEDGE/)
+ assert.equal(find(pool).content.split('{{roll 1d100}}').length-1,4)
+ for(const mode of ['normal','swipe','regenerate'])await testDraw(mode)
+}
+setDraw(preset,true)
+assert.ok(find(tool).enabled && !find(pool).enabled)
 for(const mode of ['normal','swipe','regenerate','continue','quiet'])await testDraw(mode)
 await testDraw('normal',true)
 settings.function_calling=false
@@ -154,6 +192,27 @@ settings.function_calling=true
 settings.chat_completion_source='unknown'
 await testDraw('normal')
 const getSnapshot=run(range(4,'const OFFICIAL_TA_REGEX_PAIRS =','function scanInstalledPresets(')+range(4,'const TA_STITCH_SECRET_KEY_RX =','function taStitchDeepClone(')+fn('taStitchIsOfficialPromptRow')+fn('extractFullUserStateSnapshot')+'\n;extractFullUserStateSnapshot')
+settings.chat_completion_source='custom'
+const chosen=getSnapshot(preset,{includeBrowserStorage:false})
+assert.ok(chosen.consolePrefs.haroDrawVersion && chosen.promptOrderEnabled[tool] && !chosen.promptOrderEnabled[pool])
+for(const legacy of [false,true]){
+ const saved=structuredClone(chosen)
+ if(legacy)delete saved.consolePrefs.haroDrawVersion
+ preset=prepare(p)
+ migrate(preset,saved,{applyBrowserStorage:false})
+ assert.equal(find(tool).enabled,!legacy)
+ assert.equal(find(pool).enabled,legacy)
+ assert.equal(env.getMainPromptOrder(preset).order.find(row=>row.identifier===tool).enabled,!legacy)
+ if(!legacy)setDraw(preset,false)
+ assert.ok(!find(tool).enabled && find(pool).enabled)
+ await testDraw('normal')
+}
+const off=structuredClone(chosen)
+delete off.consolePrefs.haroDrawVersion
+off.promptOrderEnabled[tool]=off.promptOrderEnabled[pool]=false
+preset=prepare(p);migrate(preset,off,{applyBrowserStorage:false})
+assert.ok(!find(pool).enabled && !find(tool).enabled,'旧设置已明确停用骰池和工具时保留选择')
+log('F2 单次抽签与旧设置迁移',{tierSwitches:3,requestsPerTurn:1,explicitBlindPreserved:true})
 preset=prepare(p);find(tcHistory).content=override;setN(8)
 switchTier(preset,'4N');switchTier(preset,'4H')
 const s=getSnapshot(preset,{includeBrowserStorage:false})

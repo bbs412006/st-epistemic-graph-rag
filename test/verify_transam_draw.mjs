@@ -2,6 +2,34 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { privateDecision, readPrivateDecision, externalDecision, runDecision, patchDrawScript, patchDrawKernel } from '../tools/transam_draw.mjs';
+import { setHaroDrawMode, skipContinuationDraw } from '../transam_history_repair.js';
+
+// Raw ST exports and the flattened Tavern Helper view must agree, even
+// when an old is_enabled alias survives an import.
+{
+    const prompts = [{ id:'ta-decision-tool', is_enabled:true }, { id:'ta-reaction-dice-pool' }, { id:'other', enabled:true }];
+    const order = prompts.map(({id}) => ({identifier:id}));
+    const p = {prompts, prompt_order:[{order}]};
+    for (const blind of [false,true,false]) {
+        assert.equal(setHaroDrawMode(p,blind),p);
+        assert.deepEqual(prompts.map(row=>row.enabled),[blind,!blind,true]);
+        assert.deepEqual(order.map(row=>row.enabled),[blind,!blind,undefined]);
+        assert.equal(prompts[0].is_enabled,blind);
+    }
+    const pool = '<ta_rule_reaction_dice_pool>\nR1=19\n</ta_rule_reaction_dice_pool>';
+    const blind = '<ta_rule_decision_tool>INDEPENDENT DRAW</ta_rule_decision_tool>';
+    const messages = [
+        {role:'system',content:'写作要求'+blind},
+        {role:'user',content:[{type:'text',text:pool+'玩家动作'},{type:'image_url',url:'pic'}]},
+        {role:'assistant',content:'顾澄向车站挥手。'},
+    ];
+    skipContinuationDraw(messages);
+    assert.doesNotMatch(JSON.stringify(messages),/R1=19|INDEPENDENT DRAW/);
+    assert.match(messages[0].content,/写作要求.*不重判/);
+    assert.match(messages[1].content[0].text,/不重判.*玩家动作/);
+    assert.equal(messages[1].content[1].url,'pic');
+    assert.equal(messages[2].content,'顾澄向车站挥手。');
+}
 
 const name = 'transam_decide';
 const args = { decisions:[{actor:'npc',npc:'小莫',focus:'离开',options:[
@@ -223,12 +251,29 @@ for (const version of ['1.5.0.4','1.5.0.9']) {
     assert.equal(patchDrawKernel(kernel),kernel);
     assert.doesNotMatch(raw,/registerFunctionTool|deleteLastMessage|saveFunctionToolInvocations|TRANS-AM 决策抽签/);
     const callbacks = {}, {ctx}=setup();
+    let blind = true;
     const host = {SillyTavern:{getContext:()=>ctx}};
     const unload = vm.runInNewContext(raw,{
-        window:host, getPreset:()=>({prompts:[{id:'ta-decision-tool',enabled:true}]}),
-        eventOn:(id,fn)=>{callbacks[id]=fn;}, tavern_events:new Proxy({},{get:(_,k)=>k}),
+        window:host, getPreset:()=>({prompts:[{id:'ta-decision-tool',enabled:blind}]}),
+        eventOn:(id,fn)=>{const old=callbacks[id];callbacks[id]=(...args)=>{old?.(...args);return fn(...args);};},
+        tavern_events:new Proxy({},{get:(_,k)=>k}),
         crypto:globalThis.crypto, DOMException,
     });
+    if (version==='1.5.0.9' && raw.includes('P26-continue-draw')) {
+        blind = false;
+        const pool = '<ta_rule_reaction_dice_pool>\nR1=42\n</ta_rule_reaction_dice_pool>';
+        for (const type of ['normal','continue','regenerate','swipe']) {
+            const chat = [{role:'user',content:pool}];
+            callbacks.GENERATION_STARTED(type,{},false);
+            callbacks.GENERATION_STARTED('normal',{},true);
+            callbacks.CHAT_COMPLETION_PROMPT_READY({chat,dryRun:false});
+            assert.equal(host.__taPrivateDecision.start(body),undefined);
+            if (type==='continue') assert.doesNotMatch(chat[0].content,/R1=42/);
+            else assert.equal(chat[0].content,pool);
+        }
+        callbacks.GENERATION_STOPPED();
+        blind = true;
+    }
     callbacks.GENERATION_STARTED('normal',{},true);
     assert.equal(host.__taPrivateDecision.start(body),undefined);
     callbacks.GENERATION_STARTED('quiet',{},false);

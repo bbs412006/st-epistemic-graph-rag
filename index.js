@@ -82,6 +82,7 @@ import {
     HARO_MEMORY_MARKER,
     detectTransAmPresence,
     normalizeTransAmStoryMarkup,
+    stripPrivatePanels,
     publishHaroBridge,
     dispatchBridgeEvent,
     subscribeTransAmEvents,
@@ -2145,41 +2146,6 @@ function discardStalePrompt(data, ctx, epoch, reason = perspectiveChanged) {
 }
 
 /* ---------------------------- 拦截器 ------------------------------ */
-// A reluctant match stops at the first closing tag in nested inner panels.
-// Consume the whole panel, including an unfinished tail, without changing the
-// live row. Preserve only simple, well-formed panels for the ownership check.
-function stripPrivatePanels(text, checkOwner = false) {
-    // A brief or a reasoning prefix can mention an opening tag literally.
-    // Remove complete blocks before parsing private panels. Do not reset an
-    // unfinished private panel at a story tag: it may itself contain <ta_zh>.
-    text = text.replace(/<((?:ta|tw)_plan|thinking|think|thought|cot|\w+_cot)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
-    const tags = /<(\/?)((?:ta|tw)_(?:npc_inner|inner|mind|user_record))\b[^>]*>/gi;
-    const stack = [];
-    let start = 0, cursor = 0, simple = true, out = '';
-    for (const m of text.matchAll(tags)) {
-        const tag = m[2].toLowerCase();
-        if (!m[1]) {
-            if (stack.length === 0) {
-                start = m.index;
-                simple = checkOwner && tag.endsWith('_inner');
-            } else {
-                simple = false;
-            }
-            stack.push(tag);
-        } else if (stack.at(-1) === tag) {
-            stack.pop();
-            if (stack.length) continue;
-            const end = m.index + m[0].length;
-            const body = text.slice(start, end);
-            if (!simple || /\n\s*[^<>\r\n：:]{1,24}[：:]/.test(body)) {
-                out += text.slice(cursor, start);
-                cursor = end;
-            }
-        }
-    }
-    return out + text.slice(cursor, stack.length ? start : text.length);
-}
-
 function narrativeText(message, continuing = false) {
     if (typeof message?.mes !== 'string' || message.is_user || message.is_system) return message?.mes;
     const text = stripPrivatePanels(message.mes);

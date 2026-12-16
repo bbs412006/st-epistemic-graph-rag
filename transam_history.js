@@ -3,7 +3,7 @@ import { upgradeRubyWriting } from './transam_ruby.js';
 import { patchNarrativePrompts } from './transam_prompts.js';
 import { patchHistoryUi } from './transam_history_ui.js';
 import { patchHistoryMatching } from './transam_history_match.js';
-import { patchDrawFeedback, patchFoldedHistory, patchHistoryConsole, patchSendRecovery } from './transam_history_repair.js';
+import { patchDrawFeedback, patchDrawModes, patchFoldedHistory, patchHistoryConsole, patchPublicRecaps, patchSendRecovery } from './transam_history_repair.js';
 import { patchContinuation, patchContinueEvents } from './transam_continuation.js';
 
 // Shared by the offline preset updater and the Node preset builder. Only edit
@@ -106,15 +106,18 @@ export function patchHistoryHandoff(preset, sha256) {
         const withSummary = patchSummaryText(withUi);
         historyUiChanged = consoleScript.content !== withUi;
         summaryChanged = withUi !== withSummary;
-        updated = patchFoldedHistory(updated);
+        updated = patchPublicRecaps(patchFoldedHistory(updated), SUMMARY_GRAPH_REGEX);
         const draw = entries.find(s => s?.content?.includes('/* haro private draw */'));
         const nextDraw = draw && patchDrawFeedback(draw.content);
-        const nextConsole = patchContinueEvents(patchHistoryConsole(upgradeRubyWriting(withSummary), nextDraw));
+        const repaired = patchContinueEvents(patchHistoryConsole(upgradeRubyWriting(withSummary), nextDraw));
+        const previousDrawVersion = ext.transam_console.haroDrawVersion;
+        const nextConsole = patchDrawModes(preset, repaired);
         const kernels = entries.filter(s => s?.content?.includes('function taConvergeDuplicateStoryAndAuditDrafts('));
         if (kernels.length > 1) throw Error('三红通信内核不唯一，无法更新。');
         const kernel = kernels[0];
         const nextKernel = kernel && patchSendRecovery(patchContinuation(kernel.content));
-        repairChanged = nextConsole !== withSummary || nextDraw !== draw?.content || nextKernel !== kernel?.content;
+        repairChanged = nextConsole !== withSummary || nextDraw !== draw?.content || nextKernel !== kernel?.content ||
+            previousDrawVersion !== ext.transam_console.haroDrawVersion;
         if (draw) draw.content = nextDraw;
         if (kernel) kernel.content = nextKernel;
         consoleScript.content = nextConsole;

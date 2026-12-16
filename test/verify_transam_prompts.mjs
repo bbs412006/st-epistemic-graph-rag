@@ -97,22 +97,29 @@ function verifyLegacy(original) {
 }
 
 const gate = 'ta-4a-epistemic-gate';
+const pool = 'ta-reaction-dice-pool';
 const memory = 'ta-haro-memory';
 const authority = "HARO KNOWLEDGE AUTHORITY: When [HARO CHARACTER KNOWLEDGE] is present in context, each character's known facts are strictly governed by it; omit unlisted private facts even if mentioned in global summaries.";
 
 function verifyMainline(original) {
     const fresh = config(original).tierPacks.common4H4N[character].includes('Persona core');
+    const oldDice = !row(original, pool).content.includes('单次抽签');
     const expected = structuredClone(original);
     const updated = structuredClone(original);
-    assert.equal(patch(updated), fresh);
+    assert.equal(patch(updated), fresh || oldDice);
     unchanged(updated);
     const next = config(updated).tierPacks;
     const hasHaro = Boolean(row(original, memory));
-    for (const id of ids) {
+    for (const id of [...ids, pool, 'ta-writing-brief', 'ta-cot-brief']) {
         row(expected, id).content = row(updated, id).content;
-        assert.equal(row(updated, id).content, next.common4H4N[id]);
-        for (const pack of packs.slice(0,2)) config(expected).tierPacks[pack][id] = next[pack][id];
+        if (id === 'ta-cot-brief') {
+            config(expected).factorySharedPrompts[id] = config(updated).factorySharedPrompts[id];
+        } else {
+            assert.equal(row(updated, id).content, next.common4H4N[id]);
+            for (const pack of packs.slice(0,2)) if (id in next[pack]) config(expected).tierPacks[pack][id] = next[pack][id];
+        }
     }
+    for (const id of ['ta-writing-brief', 'ta-cot-brief']) assert.doesNotMatch(row(updated,id).content, /R1=\d+/);
     if (hasHaro) row(expected, memory).content = row(updated, memory).content;
     assert.deepEqual(updated, expected, 'switches, other entries, scripts and overrides must be unchanged');
 
@@ -123,6 +130,12 @@ function verifyMainline(original) {
             : tp.override4N[id] ?? tp.common4A4C[id] ?? tp.common4H4N[id];
         const c = effective(next, character);
         const a = effective(next, archive);
+        const dice = effective(next, pool);
+        assert.equal(dice.length <= 672, true, 'do not grow the 4H dice prompt');
+        assert.match(dice, /HARO CHARACTER KNOWLEDGE.*单向关系.*他人秘密/);
+        assert.match(dice, /续写不重抽/);
+        assert.match(dice, /半抢话与防抢话均留给玩家/);
+        assert.deepEqual([...dice.matchAll(/R(\d)=\{\{roll 1d100\}\}/g)].map(x=>x[1]), ['1','2','3','4']);
         assert.equal(effective(next, gate).length, tier === '4H' ? 402 : 645);
         assert.match(effective(next,gate), /surface identity, probe, or misread/);
         assert.match(effective(next,'ta-player-semi'), /never log AI-expanded continuity in <ta_user_record>/);
@@ -167,12 +180,16 @@ function verifyMainline(original) {
     const modified = structuredClone(original);
     row(modified,character).content += '\nCustom character rule';
     const settings = config(modified);
+    row(modified,pool).content += ' My own dice';
+    settings.customPromptsByTier['4C'] = { [pool]: 'My pool' };
     settings.tierPacks.common4A4C[archive] += '\nCustom clock';
     settings.customPromptsByTier['4N'] = { [character]:custom };
     settings.tierPacks.override4N[character] = custom;
     if (hasHaro) row(modified,memory).content += '\nCustom graph';
     patch(modified);
     assert.match(row(modified,character).content, /Custom character rule$/);
+    assert.match(row(modified,pool).content, /My own dice$/);
+    assert.equal(settings.customPromptsByTier['4C'][pool], 'My pool');
     assert.match(settings.tierPacks.common4A4C[archive], /Custom clock$/);
     assert.equal(settings.tierPacks.override4N[character], custom);
     assert.equal(settings.customPromptsByTier['4N'][character], custom);

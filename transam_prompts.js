@@ -2,6 +2,7 @@
 // row with its factory text on a tier change and saves differences as overrides.
 const continuity = 'ta-character-continuity';
 const history = 'ta-history-window';
+const pool = 'ta-reaction-dice-pool';
 const authority = "HARO KNOWLEDGE AUTHORITY: When [HARO CHARACTER KNOWLEDGE] is present in context, each character's known facts are strictly governed by it; omit unlisted private facts even if mentioned in global summaries.";
 const scopedAuthority = 'HARO KNOWLEDGE AUTHORITY: Apply [HARO CHARACTER KNOWLEDGE] to its named recipients. It governs private recall over global summaries. Omission alone cannot erase direct experience.';
 
@@ -15,9 +16,27 @@ const legacy = {
 // The 1.5.0.9 archive examples changed with its new story clock. Its
 // continuity entries remain identical, while 4A is a separate archived preset.
 const mainline = {
+    [pool]: { '672:6804c215': '4H', '1249:c7e05ac2': '4C' },
+    'ta-writing-brief': { '2285:785144ca': '4H' },
+    'ta-cot-brief': { '2216:ee26b4df': 'shared' },
     [continuity]: { '1398:8b894f92': '4H', '4396:6b14b369': '4C' },
     [history]: { '1659:54bc9807': '4H', '3264:1eb66342': '4C' },
 };
+
+// The host expands these four slots in the original turn. Keep the whole
+// instruction inside the existing gate so the blind tool can replace it.
+const singleDraw = `<ta_rule_reaction_dice_pool>
+单次抽签。直接在本次回复内判定并写作。接当前分支末句与未完动作。角色卡、世界书、变量已有的判定、代价与成败锁定，不用其他选择抵消。续写不重抽，重生成或换页只判新分支尚未决定的事。
+逐人筛选。依据角色卡、本人亲历与眼前证据。若有 HARO CHARACTER KNOWLEDGE，只用分给本人的记忆、单向关系和承诺。传闻只按听到的版本，猜测可促成试探。旁白、他人秘密和作者建议不能改变候选或权重。缺资料时不编动机。
+只抽影响后续且有多种可行反应的分歧。先排除不知情或做不到的选项。按性格、动机、关系、承诺和代价定整数权重，总和100，降序连续覆盖01–100，同权保持原序。再查骰点，禁止据点数重排、改权或补选项。落实命中动作和直接后果。
+R1–R3依因果顺序各判一个NPC分歧。仅抢话模式明确授权代写该决定时可用R4，半抢话与防抢话均留给玩家。只读下方骰池，各槽只用一次，不借位。骰点缺失、未展开或越界时按最合理反应写，不声称已抽。仅按简报规则交代判定。正文、存档与记忆不写骰点、权重或落选分支。
+<ta_roll_pool>
+R1={{roll 1d100}}
+R2={{roll 1d100}}
+R3={{roll 1d100}}
+R4={{roll 1d100}}
+</ta_roll_pool>
+</ta_rule_reaction_dice_pool>`;
 
 function fingerprint(text) {
     let h = 2166136261;
@@ -122,7 +141,10 @@ function revise(id, content, layouts) {
     const layout = layouts[id][fingerprint(original)];
     if (!layout) return content;
     let next;
-    if (layouts === mainline) next = reviseMainline(id, lf, layout, trailer);
+    if (id === pool) next = singleDraw;
+    // A numeric example in the brief otherwise looks like a fifth live roll.
+    else if (id === 'ta-writing-brief' || id === 'ta-cot-brief') next = lf.replace(/消耗R1=(?:34|68)/, '消耗R1=实际骰点');
+    else if (layouts === mainline) next = reviseMainline(id, lf, layout, trailer);
     else if (id === continuity) next = reviseContinuity(lf, layout).replace(authority, scopedAuthority);
     else next = reviseHistory(lf);
     return content.includes('\r\n') ? next.replaceAll('\n', '\r\n') : next;
@@ -142,12 +164,16 @@ export function patchNarrativePrompts(preset) {
         object[key] = next;
         changed = true;
     }
-    for (const id of [continuity, history]) {
+    for (const id of Object.keys(layouts)) {
         const rows = preset.prompts.filter(row => (row?.id ?? row?.identifier) === id);
         if (rows.length !== 1) continue;
         update(rows[0], 'content', id);
         for (const key of packs) {
             update(config.tierPacks?.[key], id, id);
+        }
+        if (id === pool || id === 'ta-writing-brief' || id === 'ta-cot-brief') {
+            update(config.factorySharedPrompts, id, id);
+            for (const tier of ['4H', '4N', '4C']) update(config.customPromptsByTier?.[tier], id, id);
         }
     }
     const memory = preset.prompts.filter(row => (row?.id ?? row?.identifier) === 'ta-haro-memory');

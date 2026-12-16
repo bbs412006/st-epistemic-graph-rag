@@ -154,7 +154,7 @@ if (fs.existsSync(file) || process.argv[2]) {
         const hasSummaryFix = summaryScript(previous).content.includes(summaryMarker);
         const hasRepairs = ['P24-folded-history', 'P24-history-console', 'P24-draw-feedback', 'preserve-continued-segments',
             'P25-recent-recaps', 'P25-regenerated-tail', 'P25-plan-boundaries', 'P25-console-plan-boundaries',
-            'P25-visible-prefix']
+            'P25-visible-prefix', 'P26-single-draw', 'P26-continue-draw', 'P26-public-recaps']
             .every(marker => previous.extensions.tavern_helper.scripts.some(s => s.content.includes(marker)));
         const upgraded = await upgradeHistoryFile(JSON.stringify(previous));
         assert.equal(upgraded.historyUiChanged, !hasUi);
@@ -167,6 +167,23 @@ if (fs.existsSync(file) || process.argv[2]) {
     const rows = byId(input);
     const tc = input.extensions.transam_console;
     assert.equal(tc.presetVersion, '1.5.0.9');
+    assert.equal(tc.haroDrawVersion, 1);
+    // Importing a 1.4.9 preset with the old switch on must not silently
+    // schedule another model call. A new explicit choice survives upgrades.
+    const exported = structuredClone(input);
+    delete exported.extensions.transam_console.haroDrawVersion;
+    const getDraw = (p,id) => p.prompt_order[0].order.find(r=>r.identifier===id);
+    const tool = 'ta-decision-tool', pool = 'ta-reaction-dice-pool';
+    const upgrade = async p => JSON.parse((await upgradeHistoryFile(JSON.stringify(p))).json);
+    getDraw(exported,tool).enabled = true;
+    getDraw(exported,pool).enabled = false;
+    byId(exported).get(tool).is_enabled = true;
+    const single = await upgrade(exported);
+    assert.equal(getDraw(single,tool).enabled,false);
+    assert.equal(byId(single).get(tool).is_enabled,false);
+    assert.equal(getDraw(single,pool).enabled,true);
+    exported.extensions.transam_console.haroDrawVersion = 1;
+    assert.deepEqual(await upgrade(exported),exported);
     assert.equal(tc.activeTier, '4H');
     assert.deepEqual(tc.epistemicGateByTier, defaults);
     assert.equal(rows.get(gate).enabled, true);
@@ -227,7 +244,7 @@ if (fs.existsSync(file) || process.argv[2]) {
     assert.deepEqual(JSON.parse(panel.json), input);
     if (stock) {
         const edited = new Set(['ta-output-contract','ta-output-integrity','ta-4h-deep-execution',
-            'ta-history-window','ta-character-continuity',gate]);
+            'ta-history-window','ta-character-continuity','ta-reaction-dice-pool','ta-writing-brief','ta-cot-brief',gate]);
         for (const [id,row] of byId(stock)) if (!edited.has(id)) assert.deepEqual(rows.get(id), row, id);
         assert.deepEqual(input.extensions.regex_scripts.map(r => r.id), stock.extensions.regex_scripts.map(r => r.id));
         const changed = input.extensions.regex_scripts.filter((r, i) =>
