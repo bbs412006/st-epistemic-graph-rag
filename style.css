@@ -459,9 +459,11 @@
 }
 
 .eg-memory-panel [data-tabpanel="memories"] {
-    --egm-memory-size: 36px;
-    --egm-memory-gap: 6px;
-    --egm-memory-button: 76px;
+    --egm-memory-field-height: 36px;
+    --egm-memory-button-height: 28px;
+    --egm-memory-gap: 5px;
+    --egm-memory-button: 64px;
+    --egm-memory-submit: 96px;
     grid-template-columns: minmax(0, 1fr);
     overflow-wrap: anywhere;
 }
@@ -475,13 +477,13 @@
     text-align: center;
     min-width: 0;
     max-width: 100%;
-    min-height: var(--egm-memory-size);
+    min-height: var(--egm-memory-button-height);
     height: auto;
     margin: 0;
-    padding: 5px 10px !important;
+    padding: 3px 8px !important;
     font-family: inherit;
-    font-size: 13px !important;
-    line-height: 1.4;
+    font-size: 12px !important;
+    line-height: 1.35;
     white-space: normal;
     overflow-wrap: anywhere;
     border-radius: 8px;
@@ -493,7 +495,7 @@
 }
 .eg-memory-panel [data-tabpanel="memories"] .text_pole {
     min-width: 0;
-    min-height: var(--egm-memory-size);
+    min-height: var(--egm-memory-field-height);
     margin: 0;
     font: inherit;
     font-size: 13px;
@@ -732,12 +734,12 @@
 .egm-add-npc-card [data-wb="newNpcName"] { flex: 1 1 230px; }
 .eg-memory-panel [data-wb="npcProfileCard"] > .egm-actions {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 128px));
+    grid-template-columns: repeat(2, minmax(0, var(--egm-memory-submit)));
 }
 .eg-memory-panel [data-tabpanel="memories"] :is(.egm-rel-form,.egm-cmt-form,.egm-role-state-form) button {
     grid-column: 1 / -1;
     justify-self: start;
-    min-width: 128px;
+    min-width: var(--egm-memory-submit);
 }
 .egm-memories-workspace .egm-filter-pills {
     display: grid;
@@ -3422,7 +3424,10 @@
 .eg-memory-panel .egm-profile-history summary {
     cursor: pointer;
     font-weight: 600;
-    padding-block: 10px;
+    font-size: 12px;
+    line-height: 1.5;
+    min-height: var(--egm-memory-button-height);
+    padding-block: 5px;
 }
 .eg-memory-panel .egm-profile-history ol,
 .eg-memory-panel .egm-profile-preview ul {
@@ -3440,10 +3445,6 @@
 }
 .eg-memory-panel .egm-profile-history small { display: inline-block; margin-inline-start: 5px; }
 @media (max-width: 720px) {
-    .eg-memory-panel .egm-profile-history summary {
-        min-height: var(--egm-memory-size);
-        white-space: normal;
-    }
     .eg-memory-panel .egm-profile-history small { display: block; margin: 0; }
 }
 
@@ -3735,12 +3736,10 @@
 }
 @media (max-width: 720px) {
     .eg-memory-panel [data-tabpanel="memories"] {
-        --egm-memory-size: 38px;
-        --egm-memory-button: 70px;
+        --egm-memory-field-height: 38px;
     }
-    .eg-memory-panel .egm-npc-meta { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .eg-memory-panel .egm-npc-meta { grid-template-columns: repeat(2, var(--egm-memory-button)) minmax(0,1fr); }
     .eg-memory-panel .egm-npc-meta label { grid-column: 1 / -1; }
-    .eg-memory-panel [data-wb="npcProfileCard"] > .egm-actions { grid-template-columns: repeat(2,minmax(0,1fr)); }
     .eg-memory-panel .egm-npc-merge-row { gap: var(--egm-memory-gap); }
     .eg-memory-panel .egm-merge-label { flex-basis: 100%; }
     .eg-memory-panel .egm-merge-select { flex-basis: 0; max-width: none; }
@@ -3748,20 +3747,25 @@
         flex-direction: column;
     }
     .eg-memory-panel .egm-memory-main { width: 100%; }
-    .eg-memory-panel .egm-memory-actions,
-    .eg-memory-panel .egm-memories-workspace .egm-filter-pills {
-        grid-template-columns: repeat(4, minmax(0, 1fr));
+    .eg-memory-panel .egm-memory-actions {
+        grid-template-columns: repeat(4, minmax(0, var(--egm-memory-button)));
+        justify-content: end;
         width: 100%;
     }
-    .eg-memory-panel .egm-filter-bar { flex-direction: column; align-items: stretch; }
-    .eg-memory-panel .egm-search-input { flex: none; }
+    .eg-memory-panel .egm-filter-bar { flex-direction: column; align-items: flex-start; }
+    .eg-memory-panel .egm-search-input { flex: none; width: 100%; }
 }
 @media (max-width: 345px) {
-    .eg-memory-panel [data-tabpanel="memories"] { --egm-memory-button: 64px; }
-    .eg-memory-panel [data-tabpanel="memories"] .egm-npc-pill { padding-inline: 6px !important; }
+    .eg-memory-panel [data-tabpanel="memories"] { --egm-memory-button: 60px; }
+    /* Keep the lock icon and the longer filter label on a single line. */
+    .eg-memory-panel [data-tabpanel="memories"] .egm-filter-pills button {
+        padding-inline: 1px !important;
+    }
+}
+@media (max-width: 319px) {
     .eg-memory-panel .egm-memory-actions,
     .eg-memory-panel .egm-memories-workspace .egm-filter-pills {
-        grid-template-columns: repeat(2,minmax(0,1fr));
+        grid-template-columns: repeat(2,minmax(0,var(--egm-memory-button)));
     }
 }
 .eg-memory-panel[data-ui-layout="classic"] .egm-header-right { min-width: min-content; }

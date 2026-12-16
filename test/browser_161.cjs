@@ -151,7 +151,7 @@ async function scenario(browser,width) {
                     }).map(g=>g.className)
                 };
             });
-            assert.deepEqual(sizes,{heights:[width<=720?38:36],fonts:['13px'],overflow:[],uneven:[]},name);
+            assert.deepEqual(sizes,{heights:[28],fonts:['12px'],overflow:[],uneven:[]},name);
         }
         await grab(name);
     }

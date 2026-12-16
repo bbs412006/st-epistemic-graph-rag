@@ -8,7 +8,11 @@
 
 ## 三红 × 哈啰 × RUBY 联动
 
-联动版本为 TRANS-AM 1.5.0.9-haro（P27）、哈啰 1.6.3 和可选的 [RUBY 3.1.2-haro.6](https://github.com/bbs412006/RUBY)。RUBY 联动版基于 [原项目](https://github.com/xm212617-code/RUBY) 的 b597a62 开发。
+联动版本为 TRANS-AM 1.5.0.9-haro（P27）、哈啰 1.6.4 和可选的 [RUBY 3.1.2-haro.6](https://github.com/bbs412006/RUBY)。RUBY 联动版基于 [原项目](https://github.com/xm212617-code/RUBY) 的 b597a62 开发。
+
+### 1.6.4 记忆页紧凑按钮
+
+手机和桌面的记忆页统一使用 28 像素高、12 像素字号的单行按钮。同组操作等宽排列，角色档案仍按内容自动换行和增高。
 
 ### 1.6.3 记忆页和角色档案
 
