@@ -152,10 +152,21 @@ function logFloorStamp(row) {
     return stamp;
 }
 
+// Capture display flags at recall time. Rendering a historical log must not
+// infer knowledge from a later edit, a different branch or another character.
+function recallDisplayItem(item) {
+    return graph.facts?.get(item?.factId)?.isSecret ? {...item, isSecret:true} : item;
+}
+
 function recordRecallLog(chatId, payload) {
     if (!memoryLogStore) return null;
     try {
-        return memoryLogStore.appendRecall(chatId || currentChatId(), payload);
+        const cid = chatId || currentChatId();
+        return memoryLogStore.appendRecall(cid, cid !== activeGraphChatId ? payload : {
+            ...payload,
+            items: payload.items?.map(recallDisplayItem),
+            historicalItems: payload.historicalItems?.map(recallDisplayItem)
+        });
     } catch {
         return null;
     }
@@ -5953,7 +5964,7 @@ const wandActions = {
                 focusNpcs,
                 currentLocation,
                 prompt,
-                items: outMerged,
+                items: outMerged.map(recallDisplayItem),
                 wokenCommitments,
                 elapsedMs: Math.round(Math.max(0, nowMs() - t0))
             };
@@ -5998,7 +6009,7 @@ const wandActions = {
             speaker: resolvedNpc,
             currentLocation,
             prompt,
-            items,
+            items: items.map(recallDisplayItem),
             runnerUpCandidates: meta.runnerUpCandidates || [],
             wokenCommitments,
             relations: graph.activePersonaId ? currentRelations(graph,resolvedNpc) : graph.getNpcRelations(resolvedNpc),

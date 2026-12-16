@@ -29,7 +29,13 @@ export function personaDetails(graph, description = '', {specialOnly = false} = 
     const persona = graph.personas.get(id);
     if (!persona) return null;
     const known = graph.listCommitments({npcId:id});
-    const commitments = known.filter(c=>!specialOnly || ['open','partial','progress'].includes(c.status));
+    // Only the current Persona's own known outcomes belong in the collapsed
+    // history. Keep them out of the pending count and the memory list.
+    const commitments = [], closedCommitments = [];
+    for (const c of known) {
+        if (specialOnly && !['open','partial','progress'].includes(c.status)) closedCommitments.push(c);
+        else commitments.push(c);
+    }
     const promiseFacts = new Set(known.map(c=>c.factId).filter(Boolean));
     const promiseTexts = new Set(known.map(c => c.content.trim()));
     const threads = listNpcThreads(graph,id).filter(t=>t.status!=='resolved' && t.importance>=2);
@@ -56,7 +62,7 @@ export function personaDetails(graph, description = '', {specialOnly = false} = 
         });
     }
     memories.sort((a,b) => b.learnedAtMsg - a.learnedAtMsg || b.messageId - a.messageId || b.orderIndex - a.orderIndex);
-    return { id, name: graph.personaLabel(id), description, memories, commitments, threads, relations: currentRelations(graph,id) };
+    return { id, name: graph.personaLabel(id), description, memories, commitments, ...(specialOnly && {closedCommitments}), threads, relations: currentRelations(graph,id) };
 }
 
 // Connectivity is derived on demand. Never manufacture a reciprocal record or register an NPC

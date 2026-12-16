@@ -180,12 +180,21 @@ async function verifyMemoryCards(page, check, tap) {
             return {theme:panel.dataset.uiTheme,
                 overflow:[...regions].filter(e=>e.scrollWidth>e.clientWidth+2).map(e=>e.className),
                 colors:nodes.slice(0,6).map(e=>getComputedStyle(e).borderInlineStartColor),
+                washes:nodes.slice(0,6).map(e=>getComputedStyle(e).backgroundImage),
+                inconsistent:nodes.filter(node=>{
+                    const legend=panel.querySelector('.egm-matrix-legend [data-memory-kind="'+node.dataset.memoryKind+'"]');
+                    const tag=node.querySelector('.egm-memory-kind');
+                    return !legend || getComputedStyle(tag).color!==getComputedStyle(legend).color ||
+                        getComputedStyle(legend).borderColor!==getComputedStyle(node).borderColor;
+                }).map(node=>node.dataset.memoryKind),
                 kinds:nodes.slice(0,6).map(e=>e.dataset.memoryKind)};
         },theme);
         assert.equal(result.theme,theme);
         assert.deepEqual(result.overflow,[],theme);
         assert.deepEqual(result.kinds,['actor','witness','hearsay','secret','inferred','rumor']);
         assert.equal(new Set(result.colors).size,6,theme+' source borders');
+        assert.equal(new Set(result.washes).size,6,theme+' card backgrounds');
+        assert.deepEqual(result.inconsistent,[],theme+' legend vs cards');
         borders.add(result.colors.join());
         if (theme==='paper-light') await check('light');
     }
@@ -300,7 +309,14 @@ async function scenario(browser, width) {
         assert.match(await special.locator(wb('personaCommitments')).innerText(), /带上旧船票/);
         const known = await special.textContent();
         assert.equal(known.split('带上旧船票').length - 1, 1, 'show each known open commitment only once');
-        assert.doesNotMatch(known, /归还茶壶|封存的名册|匿名信|九点/, 'closed, unknown or unverified information');
+        assert.doesNotMatch(known, /封存的名册|匿名信|九点/, 'unknown or unverified information');
+        const archive = special.locator('.egm-follow-closed');
+        assert.equal(await archive.evaluate(d=>d.open),false);
+        assert.equal(await archive.locator('.egm-follow-stamp').isVisible(),false);
+        await tap(archive.locator('summary'));
+        assert.equal(await archive.locator('.egm-follow-stamp').innerText(),'已兑现');
+        assert.match(await archive.innerText(),/归还茶壶/);
+        await tap(archive.locator('summary'));
         assert.doesNotMatch(known, /末班船|明早在渡口见面/, 'ordinary observations do not clutter the profile');
         assert.match(known, /旧票背面写着暗号/);
         assert.match(known, /名册缺了六月航次/);
@@ -494,9 +510,12 @@ async function scenario(browser, width) {
         // Reuse the fixture to check the 1.8 editor in both layouts. The other
         // party in an agreement does not automatically learn a private change.
         await page.evaluate(() => {
-            const {g,ui} = window.story;
+            const {g,ui,ctx} = window.story;
+            ctx.chat=Array.from({length:109},(_,i)=>({
+                name:i%2?'同行者':'萧南', is_user:!(i%2), mes:'北岸来信 '+i, extra:{}
+            }));
             g.addCommitment({id:'tea',content:'归还借来的钥匙。',knowers:[g.activePersonaId,'同行者'],
-                withNpcs:[g.activePersonaId],createdAtMsg:0,triggerTime:'明天早上',triggerLocation:'南渡口'});
+                withNpcs:[g.activePersonaId],createdAtMsg:72,triggerTime:'明天早上',triggerLocation:'南渡口'});
             ui.refreshMemoryPanel();
         });
         const ledger = wb('npcCommitmentsList') + ' ';
@@ -513,7 +532,52 @@ async function scenario(browser, width) {
         assert.match(await at(ledger.trim()).innerText(),/后天傍晚/);
         await check('commitments');
         await click(reminder('resolveCommitment'));
-        assert.equal(await at(ledger+'details').evaluate(d=>d.open),false);
+        assert.equal(await at(ledger+'details').evaluate(d=>d.open),true);
+        assert.equal(await at(ledger+'.egm-follow-stamp').innerText(),'已兑现');
+        await page.evaluate(async () => {
+            const {g,ui}=window.story;
+            g.addCommitment({id:'letter',content:'替萧南把家书送到北岸的灯塔。',knowers:['同行者'],
+                withNpcs:[g.activePersonaId],createdAtMsg:105,triggerTime:'明日黄昏',triggerLocation:'北岸'});
+            const map = g.addCommitment({id:'map',content:'雨停后，把渡口的新航线标在海图上。',knowers:['同行者'],createdAtMsg:89});
+            g.resolveCommitment(map.id,{status:'progress',floor:103});
+            await g.ingestEvent({event:{id:'e99',messageId:99,participants:['同行者']},
+                facts:[{id:'lighthouse',content:'看守人找到了灯塔熄灭的原因，旧电缆进了水。',
+                    narrative:{key:'灯塔',status:'resolved',importance:3}}],
+                epistemicGrants:[{npcId:'同行者',factId:'lighthouse',sourceType:'WITNESS'}]});
+            ui.refreshMemoryPanel();
+        });
+        const themes=await page.locator('[data-state="quickThemeMenu"] [data-ui-theme]')
+            .evaluateAll(nodes=>nodes.map(e=>e.dataset.uiTheme));
+        for (const theme of [...themes,'auto']) {
+            const result=await page.evaluate(theme=>{
+                const {ui,ctx}=window.story;
+                ctx.extensionSettings['st-epistemic-graph-rag'].uiTheme=theme;
+                ui.refreshMemoryPanel();
+                const box=document.querySelector('[data-wb="npcCommitmentsBox"]');
+                box.scrollIntoView({block:'start',behavior:'instant'});
+                const stamps=[...box.querySelectorAll('.egm-follow-stamp')];
+                return {
+                    labels:stamps.map(el=>el.textContent),
+                    overflow:[...box.querySelectorAll('.egm-follow-entry,.egm-follow-head,.egm-follow-foot')]
+                        .filter(el=>el.scrollWidth>el.clientWidth+2).map(el=>el.className),
+                    ok:stamps.every(el=>{
+                        const card=el.closest('.egm-follow-entry');
+                        const r=el.getBoundingClientRect(), b=card.getBoundingClientRect();
+                        const text=card.querySelector('.egm-follow-copy').getBoundingClientRect();
+                        const meta=card.querySelector('.egm-follow-meta').getBoundingClientRect();
+                        return r.width>0 && r.right<=b.right && r.top>=b.top &&
+                            r.left>=meta.right && r.bottom<=text.top && getComputedStyle(el).transform!=='none';
+                    })
+                };
+            },theme);
+            assert.deepEqual(result.labels,['已兑现','已揭晓']);
+            assert.deepEqual(result.overflow,[],theme);
+            assert.ok(result.ok,theme+' stamps must stay inside their cards and clear of text');
+            if(theme==='paper-light') await check('fulfilled-light');
+        }
+        await check('fulfilled');
+        await click(reminder('resolveCommitment'));
+        assert.equal(await page.locator(ledger+'[data-follow-status="fulfilled"]').count(),0);
         await tap(persona);
         assert.match(await special.innerText(),/明天早上/);
         assert.doesNotMatch(await special.innerText(),/后天傍晚/);

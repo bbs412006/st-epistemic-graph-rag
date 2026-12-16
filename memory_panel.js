@@ -547,7 +547,8 @@ function openCommitmentEditor(id) {
     if (!owner || running || !dlg || commitmentEdit || inspector.chatId !== roleChat) return;
     const person = selectedPersonaId ? actions.inspectPersona?.({specialOnly:true}) : readRole(inspector, owner);
     if (!person || (selectedPersonaId && person.id !== owner)) return;
-    const current = id ? person.commitments?.find(c => c.id === id) : null;
+    const current = id ? person.commitments?.find(c => c.id === id) ||
+        person.closedCommitments?.find(c => c.id === id) : null;
     if (id && !current) return setNotice('约定已变化，请重新打开。', 'warn');
     const name = selectedPersonaId ? person.name : inspector.npcs.find(n => n.id === owner)?.name || owner;
     commitmentEdit = {dlg, owner, current, scope:commitmentScope(inspector, owner)};
@@ -597,6 +598,7 @@ async function submitCommitment() {
         closeCommitmentEditor();
         roleDetails.clear();
         refreshMemoryPanel();
+        if (current && status === 'fulfilled') showFulfilledCommitment(current.id, owner);
         setNotice(current ? '已更新约定。' : '已记录约定。', 'ok');
     } catch (error) {
         message.textContent = error?.message || '未能保存约定，请重试。';
@@ -605,8 +607,32 @@ async function submitCommitment() {
     }
 }
 
+// A manual completion should be visible immediately, even when its new
+// home is the collapsed history. Do not expand anyone else's archive.
+function showFulfilledCommitment(id, owner) {
+    const list = root()?.querySelector(selectedPersonaId ? '[data-wb="personaCommitments"]' : '[data-wb="npcCommitmentsList"]');
+    const archive = list?.querySelector('.egm-follow-closed');
+    const button = [...(archive?.querySelectorAll('[data-action="resolveCommitment"]') || [])]
+        .find(el => el.dataset.cmtId === id && el.dataset.owner === owner);
+    if (!button) return;
+    archive.open = true;
+    button.closest('.egm-follow-entry')?.scrollIntoView?.({block:'nearest'});
+}
+
+function followHeader(type, label, times, stamped) {
+    return `<div class="egm-follow-head">
+        <div class="egm-follow-meta">
+          <span class="egm-memory-kind">${escapeHtml(stamped ? type : label)}</span>
+          <small>${times.filter(Boolean).join(' · ')}</small>
+        </div>
+        ${stamped ? `<span class="egm-follow-stamp">${escapeHtml(label)}</span>` : ''}
+    </div>`;
+}
+
 function commitmentRow(c, owner, inspector, locked) {
     const done = closedCommitment(c);
+    const fulfilled = c.status === 'fulfilled';
+    const kind = fulfilled ? 'settled' : c.status === 'breached' ? 'breached' : done ? 'other' : 'promise';
     const update = c.updatedAtMsg ?? c.resolvedAtMsg;
     const times = [Number.isInteger(c.createdAtMsg) && `第 ${c.createdAtMsg} 楼`,
         Number.isInteger(update) && update !== c.createdAtMsg && `第 ${update} 楼更新`];
@@ -615,48 +641,54 @@ function commitmentRow(c, owner, inspector, locked) {
     const note = [people.length && '与' + people.join('、'), ...triggers].filter(Boolean).join(' · ');
     const label = commitmentStatuses[c.status] || '待兑现';
     const attrs = `data-cmt-id="${escapeHtml(c.id)}" data-owner="${escapeHtml(owner)}" ${locked ? 'disabled' : ''}`;
-    return `<div class="egm-follow-entry">
-      <div class="egm-follow-copy">
-        <div><span class="egm-ta-pill ${c.status === 'fulfilled' ? 'is-ok' : done ? '' : 'is-warn'}">${escapeHtml(label)}</span>
-          <small>${times.filter(Boolean).join(' · ')}</small></div>
-        <div>${escapeHtml(c.content)}</div>
+    return `<div class="egm-follow-entry" data-memory-kind="${kind}" data-follow-status="${escapeHtml(c.status)}">
+      ${followHeader('约定', label, times, fulfilled)}
+      <div class="egm-follow-copy">${escapeHtml(c.content)}</div>
+      <div class="egm-follow-foot">
         ${note ? `<small>${escapeHtml(note)}</small>` : ''}
-      </div>
-      <div class="egm-actions">
-        <button type="button" class="menu_button egm-btn-sm" data-action="editCommitment" ${attrs}>编辑</button>
-        <button type="button" class="menu_button egm-btn-sm" data-action="resolveCommitment" ${attrs}
-          data-status="${done ? 'open' : 'fulfilled'}">${done ? '重开' : '兑现'}</button>
+        <div class="egm-actions">
+          <button type="button" class="menu_button egm-btn-sm" data-action="editCommitment" ${attrs}>编辑</button>
+          <button type="button" class="menu_button egm-btn-sm" data-action="resolveCommitment" ${attrs}
+            data-status="${done ? 'open' : 'fulfilled'}">${done ? '重开' : '兑现'}</button>
+        </div>
       </div>
     </div>`;
 }
 
-function threadRow(t, owner) {
+function threadRow(t, owner, source) {
     const when = [Number.isInteger(t.floor) && `第 ${t.floor} 楼`,
         Number.isInteger(t.learnedAtMsg) && t.learnedAtMsg !== t.floor && `第 ${t.learnedAtMsg} 楼获知`];
-    return `<div class="egm-follow-entry">
-      <div class="egm-follow-copy">
-        <div><span class="egm-ta-pill ${t.dormant ? '' : t.status === 'resolved' ? 'is-ok' : 'is-accent'}">线索 · ${threadStatus(t)}</span>
-          <small>${when.filter(Boolean).join(' · ')}</small></div>
-        <div>${escapeHtml(t.content)}</div>
+    const resolved = t.status === 'resolved';
+    const kind = resolved ? 'settled' : source ? memoryKind(source) : 'clue';
+    return `<div class="egm-follow-entry" data-memory-kind="${kind}" data-follow-status="${escapeHtml(t.status)}">
+      ${followHeader('线索', resolved ? threadStatus(t) : '线索 · ' + threadStatus(t), when, resolved)}
+      <div class="egm-follow-foot">
+        <div class="egm-follow-copy">${escapeHtml(t.content)}</div>
+        <button type="button" class="egm-pill-btn" data-action="matrixFocusRole"
+          data-npc-id="${escapeHtml(owner)}" data-fact-id="${escapeHtml(t.factId)}">矩阵</button>
       </div>
-      <button type="button" class="egm-pill-btn" data-action="matrixFocusRole"
-        data-npc-id="${escapeHtml(owner)}" data-fact-id="${escapeHtml(t.factId)}">矩阵</button>
     </div>`;
 }
 
-function renderFollowups(node, data, inspector, owner, locked) {
+function followupHtml(node, data, inspector, owner, locked) {
     const scope = roleKey(inspector.chatId, owner);
-    const expanded = node.dataset.scope === scope && node.querySelector('details')?.open;
+    const expanded = node.dataset.scope === scope && node.querySelector('.egm-follow-closed')?.open;
     node.dataset.scope = scope;
     const active = [], closed = [];
+    let fulfilled = 0;
     for (const c of data?.commitments || []) {
+        if (c.status === 'fulfilled') fulfilled++;
         (closedCommitment(c) ? closed : active).push(commitmentRow(c, owner, inspector, locked));
     }
-    for (const t of data?.threads || []) {
-        (t.status === 'resolved' ? closed : active).push(threadRow(t, owner));
+    if (data?.threads?.length) {
+        const sources = new Map(data.items?.map(item => [item.factId, item]));
+        for (const t of data.threads) {
+            (t.status === 'resolved' ? closed : active).push(threadRow(t, owner, sources.get(t.factId)));
+        }
     }
-    node.innerHTML = active.join('') + (closed.length ? `<details class="egm-follow-closed" ${expanded ? 'open' : ''}>
-        <summary>已结束 · ${closed.length} 条</summary><div class="egm-cmt-list">${closed.join('')}</div>
+    return active.join('') + (closed.length ? `<details class="egm-follow-closed" ${expanded ? 'open' : ''}>
+        <summary>已结束 · ${closed.length} 条${fulfilled ? `<span data-memory-kind="settled">已兑现 ${fulfilled} 条</span>` : ''}</summary>
+        <div class="egm-cmt-list">${closed.join('')}</div>
       </details>` : '') || '<div class="egm-hint-text">暂无已知约定或线索。</div>';
 }
 
@@ -684,11 +716,27 @@ function memoryOrder(order) {
 }
 
 const sourceKinds = { ACTOR:'actor', WITNESS:'witness', HEARSAY:'hearsay', INFERRED:'inferred', RUMOR_FALSE:'rumor' };
-function memoryKind(item) {
-    if (item.conflictRumor || item.status === 'disputed' || item.kind === '存疑') return 'conflict';
-    if (item.sourceType === 'RUMOR_FALSE') return 'rumor';
-    if (item.isSecret) return 'secret';
+const memoryLabels = {
+    actor:'亲历', witness:'目击', hearsay:'听传', inferred:'推测',
+    rumor:'谣言', conflict:'存疑', secret:'秘密', other:'未知'
+};
+
+// Cards, matrix cells and request snapshots use the same precedence. A shared
+// line may combine firsthand and witnessed accounts, so never copy the first
+// holder's source label to everyone else.
+function memoryKind(item, fact = item) {
+    if (!item || item.unknown || item.forgotten || fact?.sourceDeleted ||
+        ['forgotten','invalid','revoked','unknown'].includes(item.status)) return 'other';
+    if (item.sharedNpcs?.length > 1) return fact?.isSecret ? 'secret' : 'other';
+    if (item.conflictRumor || item.hasConflict || item.status === 'disputed' || item.kind === '存疑') return 'conflict';
+    if (item.sourceType === 'RUMOR_FALSE' || item.status === 'rumor') return 'rumor';
+    if (fact?.isSecret) return 'secret';
     return Object.hasOwn(sourceKinds,item.sourceType) ? sourceKinds[item.sourceType] : 'other';
+}
+
+function recallKindBadge(item) {
+    const kind = memoryKind(item);
+    return kind === 'other' ? '' : `<span class="egm-memory-kind">${memoryLabels[kind]}</span>`;
 }
 
 function recallCountLabel(item, persona = false) {
@@ -871,8 +919,8 @@ function memoriesTabHtml() {
           </div>
           <div class="egm-filter-pills" role="group" aria-label="筛选记忆类型">
             <button type="button" class="egm-pill-btn ${memoryFilter === 'all' ? 'is-active' : ''}" data-action="setFilter" data-filter="all">全部</button>
-            <button type="button" class="egm-pill-btn ${memoryFilter === 'secret' ? 'is-active' : ''}" data-action="setFilter" data-filter="secret">仅秘密 🔒</button>
-            <button type="button" class="egm-pill-btn ${memoryFilter === 'rumor' ? 'is-active' : ''}" data-action="setFilter" data-filter="rumor">传闻/存疑</button>
+            <button type="button" class="egm-pill-btn ${memoryFilter === 'secret' ? 'is-active' : ''}" data-action="setFilter" data-filter="secret" data-memory-kind="secret">仅秘密 🔒</button>
+            <button type="button" class="egm-pill-btn ${memoryFilter === 'rumor' ? 'is-active' : ''}" data-action="setFilter" data-filter="rumor" data-memory-kind="conflict">传闻/存疑</button>
             <button type="button" class="egm-pill-btn egm-add-fact-toggle" data-action="toggleAddFact" title="为当前角色手动补记一条记忆">＋ 记一条</button>
           </div>
         </div>
@@ -1160,12 +1208,8 @@ function matrixWorkspaceHtml() {
         </div>
         <div class="egm-mx-line egm-mx-meta">
           <div class="egm-matrix-legend" aria-label="知情来源图例">
-            <span class="egm-mx-dot is-actor">亲历</span>
-            <span class="egm-mx-dot is-witness">目击</span>
-            <span class="egm-mx-dot is-hearsay">听传/失真</span>
-            <span class="egm-mx-dot is-inferred">推测</span>
-            <span class="egm-mx-dot is-rumor">谣言</span>
-            <span class="egm-mx-dot is-none">未知</span>
+            ${Object.entries(memoryLabels).map(([kind, label]) =>
+                `<span class="egm-mx-dot${kind === 'other' ? ' is-none' : ''}" data-memory-kind="${kind}">${label}</span>`).join('')}
           </div>
           <div class="egm-mx-line egm-mx-pages">
             <span data-state="matrixCount" role="status"></span>
@@ -2055,10 +2099,11 @@ function renderPersona(panel, state) {
         ${data.description ? `<div class="egm-persona-text">${esc(data.description)}</div>`
             : '<div class="egm-hint-text">可在酒馆的用户角色设置中填写人物介绍。</div>'}`;
     relations.innerHTML = roleRelationsHtml(state.inspector, data.id, data.relations, state.running);
-    const items = (data.commitments || []).filter(c => !closedCommitment(c));
-    const promises = items.length ? `<div class="egm-cmt-list" data-wb="personaCommitments">${items.map(c =>
-        commitmentRow(c, data.id, state.inspector, state.running)
-    ).join('')}</div>` : '';
+    const items = [...(data.commitments || []), ...(data.closedCommitments || [])];
+    // Persona clues are already present below, grouped by discovery floor.
+    const promises = items.length ? `<div class="egm-cmt-list" data-wb="personaCommitments">${
+        followupHtml(list, {commitments:items}, state.inspector, data.id, state.running)
+    }</div>` : '';
     const threads = new Map((data.threads || []).map(t => [t.factId,t]));
     // Group by learning time. A much earlier fact first reported today belongs
     // here, with the wording heard by this Persona, not the original account.
@@ -2324,7 +2369,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         const cmtListNode = panel.querySelector('[data-wb="npcCommitmentsList"]');
         const addPromise = panel.querySelector('[data-action="addCommitment"]');
         if (addPromise) addPromise.disabled = Boolean(blocked);
-        if (cmtListNode) renderFollowups(cmtListNode, inspected, inspector, selectedNpcId, blocked);
+        if (cmtListNode) cmtListNode.innerHTML = followupHtml(cmtListNode, inspected, inspector, selectedNpcId, blocked);
         const chapListNode = panel.querySelector('[data-wb="npcChaptersList"]');
         if (chapListNode) {
             const chaps = Array.isArray(inspected?.chapters) ? inspected.chapters : [];
@@ -2464,6 +2509,9 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         const isDistorted = Boolean(item.distortedContent);
         const displayText = item.status==='forgotten' ? '此条已忘却，可在矩阵回看此前版本。' : item.distortedContent || item.content || '';
         const conflict = item.conflictRumor;
+        // The source chip and the local/conflicting account are already labelled.
+        const showState = ['historical','revoked','invalid','forgotten'].includes(item.status) ||
+            (item.status === 'partial' && !isDistorted) || (item.status === 'disputed' && !conflict);
         const isEditing = shownRole.editId === item.factId && shownRole.edit === editKey(item);
         if (isEditing) editItem = item;
         return `<article class="egm-memory-card ${isEditing ? 'is-editing' : ''}" data-memory-kind="${memoryKind(item)}" data-fact-card="${escapeHtml(item.factId)}">
@@ -2489,7 +2537,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             ${isDistorted ? `<div class="egm-rumor-box"><span class="egm-badge egm-badge-distorted">失真传闻</span> 该角色记住的是局部或失真版本</div>` : ''}
             ${conflict ? `<div class="egm-rumor-box egm-conflict-rumor"><span class="egm-badge egm-badge-conflict">冲突传言存疑</span> 来自 ${escapeHtml(personLabel(conflict.sourceNpc, inspector.persona) || '他人')}：${escapeHtml(conflict.distortedContent || '')}</div>` : ''}
             <div class="egm-memory-meta egm-memory-foot">
-              ${item.status && item.status!=='active' ? `<span class="egm-badge egm-badge-conflict">${escapeHtml(matrixStatusLabel(item.status))}${['invalid','forgotten'].includes(item.status)?' · 不再召回':''}</span>` : ''}
+              ${showState ? `<span class="egm-badge egm-memory-state">${escapeHtml(matrixStatusLabel(item.status))}${['invalid','forgotten'].includes(item.status)?' · 不再召回':''}</span>` : ''}
               <span>第 ${floorNum} 楼${item.learnedAtMsg > floorNum ? '发生 · 第 '+item.learnedAtMsg+' 楼获知' : ''}${item.storyTime ? ` · ${escapeHtml(item.storyTime)}` : ''} · <span class="egm-memory-kind">${escapeHtml(srcLabel)}</span> · ${escapeHtml(shortId)}</span>
               ${repairLabel?`<span>${escapeHtml(repairLabel)}</span>`:''}
               ${item.isSecret ? '<span class="egm-badge egm-badge-secret" title="秘密事实">🔒 秘密</span>' : ''}
@@ -2737,7 +2785,7 @@ function updateFloorPreviewDom(panel, res = {}) {
             badgeEl.className = 'egm-badge egm-badge-conflict';
             badgeEl.textContent = '本楼将跳过';
         } else if (res.status === 'matched') {
-            badgeEl.className = 'egm-badge egm-badge-secret';
+            badgeEl.className = 'egm-badge egm-badge-matched';
             badgeEl.textContent = '已匹配提取';
         } else if (res.status === 'user_preserved') {
             badgeEl.className = 'egm-badge';
@@ -3149,6 +3197,7 @@ async function handleClick(event) {
                 if (!saved) return setNotice('约定未更新，请检查聊天和当前楼层。', 'warn');
                 roleDetails.clear();
                 refreshMemoryPanel();
+                if (status === 'fulfilled') showFulfilledCommitment(cmtId, owner);
                 setNotice(status === 'fulfilled' ? '已标记兑现。' : '已重新打开约定。', 'ok');
             } finally {
                 button.disabled = false;
@@ -3219,7 +3268,7 @@ async function handleClick(event) {
               <span class="egm-ta-pill">${res.elapsedMs ?? 0} ms</span>
             </div>`;
             const wokenHtml = woken.length
-                ? `<div class="egm-pg-woken">${woken.map(w => `<div>🔔 [${escapeHtml(w.npcId)}] ${escapeHtml(w.content)} <span style="opacity:.75;">（${escapeHtml((w.reasons || []).join(' / '))}）</span></div>`).join('')}</div>`
+                ? `<div class="egm-pg-woken" data-memory-kind="promise">${woken.map(w => `<div>🔔 [${escapeHtml(w.npcId)}] ${escapeHtml(w.content)} <span style="opacity:.75;">（${escapeHtml((w.reasons || []).join(' / '))}）</span></div>`).join('')}</div>`
                 : '';
             const listHtml = items.length
                 ? items.slice(0, 10).map((it, i) => {
@@ -3227,7 +3276,7 @@ async function handleClick(event) {
                     const extra = queryBoostLabels(b);
                     if (b.learnedTriggerHit) extra.push('学词+0.12');
                     if (b.noisePenalty > 0) extra.push(`降噪-${b.noisePenalty}`);
-                    return `<div class="egm-pg-item"><span>#${i + 1} [第${it.messageId}楼 · 分${(Number(it.score) || 0).toFixed(3)}${extra.length ? ` · ${extra.join('/')}` : ''}] ${escapeHtml(it.effectiveText || '')}</span></div>`;
+                    return `<div class="egm-pg-item" data-memory-kind="${memoryKind(it)}">${recallKindBadge(it)} <span>#${i + 1} [第${it.messageId}楼 · 分${(Number(it.score) || 0).toFixed(3)}${extra.length ? ` · ${extra.join('/')}` : ''}] ${escapeHtml(it.effectiveText || '')}</span></div>`;
                 }).join('')
                 : '<div class="egm-hint-text" style="margin:4px 0;">未召回相关活跃事实。</div>';
             resBox.hidden = false;
@@ -4623,15 +4672,6 @@ function matrixInput(target) {
     }
 }
 
-function matrixSourceClass(c) {
-    if (!c || ['forgotten','invalid','revoked','unknown'].includes(c.status)) return 'is-none';
-    if (c.sourceType === 'ACTOR') return 'is-actor';
-    if (c.sourceType === 'WITNESS') return 'is-witness';
-    if (c.sourceType === 'INFERRED') return 'is-inferred';
-    if (c.sourceType === 'RUMOR_FALSE' || c.status === 'disputed') return 'is-rumor';
-    return 'is-hearsay';
-}
-
 function matrixSourceText(c) {
     if (!c || c.status === 'unknown') return '未知';
     if (c.forgotten) return '已忘却';
@@ -4669,11 +4709,12 @@ function matrixEvidenceHtml(f, npcId, c, { history = [], chain = [] } = {}, pers
     const version = edge => edge.forgotten ? '' : edge.distortedContent || f.content || '';
     const note = [f.storyTime, f.location, f.sourceKind, f.shortId].filter(Boolean).join(' · ');
     const log = matrixFilters.asOf === null && matrixLogLabel(c?.logStatus);
+    const kind = memoryKind(c, f);
     const title = `<strong>${esc(persona || npcId)}</strong> · ${floor(f.messageId)}${persona ? ' · 只读' : ''}
-        <span class="egm-mx-dot ${matrixSourceClass(c)}">${esc(available ? source(c) : status)}</span>`;
+        <span class="egm-mx-dot${available ? '' : ' is-none'}" data-memory-kind="${kind}">${esc(available ? source(c) : status)}</span>`;
     const different = available && version(c) !== f.content;
     return `${matrixDetailBar(title)}<div class="egm-mx-proof">
-      <div class="egm-mx-subjective">
+      <div class="egm-mx-subjective" data-memory-kind="${kind}">
         ${available ? `<p>${different ? '<b>本人所知</b>　' : ''}${esc(version(c))}</p>
           <div class="egm-mx-hint">${floor(c.learnedAtMsg)}获知${confidence(c)}${c.manual ? ' · 手动授予' : ''}${c.status && c.status !== 'active' ? ' · '+esc(status) : ''}</div>`
           : '<p>当前没有可用于该角色召回的版本。</p>'}
@@ -4688,12 +4729,12 @@ function matrixEvidenceHtml(f, npcId, c, { history = [], chain = [] } = {}, pers
         ${f.anchor ? `<p><b>原文依据</b>　${esc(f.anchor)}</p>` : ''}
         ${chain.length > 1 ? `<b>传播路径</b>
         <ol class="egm-mx-path">${chain.map(person =>
-            `<li><b>${esc(display(person.npcId) || '来源不详')}</b> · ${person.unknown ? '无可核实的来源记录' :
+            `<li data-memory-kind="${memoryKind(person, f)}"><b>${esc(display(person.npcId) || '来源不详')}</b> · ${person.unknown ? '无可核实的来源记录' :
                 esc(source(person)) + ' · ' + floor(person.learnedAtMsg)}${person.distortedContent && !person.unknown ? '<p>' + esc(person.distortedContent) + '</p>' : ''}</li>`
         ).join('')}</ol>` : ''}
         ${history.length ? `<b>历次记录</b>
         <ol class="egm-mx-path">${history.map(edge =>
-            `<li><b>${floor(edge.learnedAtMsg)}</b> · ${esc(source(edge))}${edge.forgotten ? '' : confidence(edge)}
+            `<li data-memory-kind="${memoryKind(edge, f)}"><b>${floor(edge.learnedAtMsg)}</b> · ${esc(source(edge))}${edge.forgotten ? '' : confidence(edge)}
               ${edge.manual ? ' · 人工' : ''}${edge.forgotten ? '' : '<p>' + esc(version(edge)) + '</p>'}</li>`
         ).join('')}</ol>` : ''}
       </details>
@@ -4872,14 +4913,15 @@ function renderMatrixTab() {
         const unknown = !c || c.status === 'unknown';
         const action = unknown ? 'openMatrixGrant' : 'matrixCell';
         const label = matrixSourceText(c);
+        const kind = memoryKind(c, f);
         const prefix = card ? esc(n.name || n.id) + ' · ' : '';
         const log = live && matrixLogLabel(c?.logStatus);
         const when = Number.isInteger(c?.learnedAtMsg) ? `第 ${c.learnedAtMsg} 楼获知` : '';
         const title = [n.name || n.id, label, when, log, isPersona(n) ? '只读' : unknown && live && !f.sourceDeleted && '点击授知情'].filter(Boolean).join(' · ');
         const cls = card ? 'egm-mx-chip' : 'egm-mx-cell';
         const mark = prefix + esc(matrixSourceMark(c, card));
-        if (unknown && (!live || f.sourceDeleted || isPersona(n))) return `<span class="${cls} is-none" title="${esc(title)}">${mark}</span>`;
-        return `<button type="button" class="${cls} ${matrixSourceClass(c)} ${unknown ? 'egm-mx-grant-cell' : ''}" data-action="${action}" ${attrs(f,n,c)} title="${esc(title)}" aria-label="${esc(title)}">${mark}</button>`;
+        if (unknown && (!live || f.sourceDeleted || isPersona(n))) return `<span class="${cls} is-none" data-memory-kind="other" title="${esc(title)}">${mark}</span>`;
+        return `<button type="button" class="${cls}${kind === 'other' ? ' is-none' : ''}${unknown ? ' egm-mx-grant-cell' : ''}" data-memory-kind="${kind}" data-action="${action}" ${attrs(f,n,c)} title="${esc(title)}" aria-label="${esc(title)}">${mark}</button>`;
     };
     const caption = (f,card) => `<span class="egm-mx-floor" title="${esc(f.shortId || f.factId)}">#${esc(f.messageId)}${card?'楼':''}</span>` +
         (f.isSecret ? (card ? '<span class="egm-badge egm-badge-secret">🔒 秘密</span>' : '<span aria-label="秘密">🔒</span> ') : '') +
@@ -4898,7 +4940,12 @@ function renderMatrixTab() {
             const known = npcs.filter(n => isPersona(n) || (f.cells[n.id] && f.cells[n.id].status !== 'unknown'));
             const visible = showUnknown ? npcs : known;
             const unknownCount = npcs.length - visible.length;
-            return `<article class="egm-mx-card">
+            // A fact can have different sources for each person. Only tint
+            // the whole card when the visible accounts agree on one type.
+            const kinds = new Set(known.map(n => memoryKind(f.cells[n.id],f)));
+            kinds.delete('other');
+            const kind = kinds.size === 1 ? [...kinds][0] : f.isSecret && !f.sourceDeleted ? 'secret' : '';
+            return `<article class="egm-mx-card"${kind ? ` data-memory-kind="${kind}"` : ''}>
               <div class="egm-mx-card-head">${caption(f,true)}</div>
               <div class="egm-mx-card-text">${body(f,true)}</div>
               <div class="egm-mx-card-chips">
@@ -5446,7 +5493,8 @@ function renderLogsTab() {
                 data-log-id="${escapeHtml(entry.id)}" data-npc-id="${escapeHtml(id)}" data-fact-id="${escapeHtml(it.factId)}">${ids.length > 1 ? escapeHtml(id) + ' · ' : ''}查看矩阵</button>`).join(' ');
         };
         const history = Array.isArray(entry.historicalItems) ? entry.historicalItems : [];
-        const historicalHtml = history.map(it => `<div class="egm-log-fact">
+        const historicalHtml = history.map(it => `<div class="egm-log-fact" data-memory-kind="${memoryKind(it)}">
+            ${recallKindBadge(it)}
             <span class="egm-log-rank">旧状态 · 第 ${escapeHtml(String(it.messageId))} 楼 · ${escapeHtml(it.npcId || '')}</span>
             ${entry.isSceneMode ? '<span class="egm-badge">群像未选入</span>' : deliveryBadge(it.status || 'unverified')}
             <div class="egm-log-fact-text">${escapeHtml(it.effectiveText)}</div>
@@ -5555,10 +5603,11 @@ function renderLogsTab() {
                     ? `<div class="egm-log-fact-marks"><span class="egm-badge egm-ai-mark-badge ${aiMarkMeta.cls}" title="AI 裁判单条判定">🤖 ${aiMarkMeta.lbl}</span></div>`
                     : '';
 
-                return `<div class="egm-log-fact ${it.emitted ? 'is-emitted' : 'is-dropped'} ${currentMark ? `is-marked-${currentMark}` : ''}">
+                return `<div class="egm-log-fact ${it.emitted ? 'is-emitted' : 'is-dropped'} ${currentMark ? `is-marked-${currentMark}` : ''}" data-memory-kind="${memoryKind(it)}">
                   <div class="egm-log-fact-top">
                     <div class="egm-log-fact-meta">
                       <span class="egm-log-rank">#${idx + 1}</span>
+                      ${recallKindBadge(it)}
                       <span>第${it.messageId}楼</span>
                       <span class="egm-log-shortid" title="${escapeHtml(it.factId || it.shortId || '')}">${escapeHtml((String(it.shortId || it.factId || '').length > 36 ? String(it.shortId || it.factId || '').slice(0, 35) + '…' : String(it.shortId || it.factId || '')))}</span>
                       ${entry.isSceneMode && Array.isArray(it.sharedNpcs) && it.sharedNpcs.length >= 2

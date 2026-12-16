@@ -69,6 +69,8 @@ function normalizeRecallItem(item) {
         ...(typeof item.status === 'string' && { status: item.status }),
         sourceType: clipText(item.sourceType || '', 24),
         sourceNpc: item.sourceNpc ? clipText(item.sourceNpc, 48) : null,
+        ...(item.isSecret === true && {isSecret:true}),
+        ...((item.hasConflict === true || item.conflictRumor) && {hasConflict:true}),
         score: Number.isFinite(scoreNum) ? Math.round(scoreNum * 1000) / 1000 : 0,
         scoreBreakdown: normalizeScoreBreakdown(item.scoreBreakdown),
         isHopExpanded: Boolean(item.isHopExpanded),

@@ -299,7 +299,10 @@ async function scenario(browser,width) {
         };
         if(compactTools){
             assert.equal(await el(state('matrixTools')).isVisible(),false);
-            assert.equal(await page.locator('.egm-matrix-legend .egm-mx-dot').count(),6);
+            const legend=page.locator('.egm-matrix-legend .egm-mx-dot');
+            if (testing('memoryLabels')) {
+                assert.deepEqual(await legend.allTextContents(),['亲历','目击','听传','推测','谣言','存疑','秘密','未知']);
+            } else assert.equal(await legend.count(),6);
             assert.equal((await el('.egm-mx-chip[data-npc-id="沈星"]').innerText()).trim(),'沈星 · 亲');
             await check('cards');
             const disclosure='.egm-mx-card .egm-mx-long';
