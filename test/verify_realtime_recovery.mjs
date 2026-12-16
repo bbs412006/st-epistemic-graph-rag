@@ -180,12 +180,16 @@ assert.equal(graph.coveredFloors.size, 0);
 assert.equal(graph.messagePresence.get(1).has('沈星'), true);
 assert.deepEqual([...event().userMsgPresent], ['沈星']);
 
-await fresh('truncated');
+await fresh('segmented');
+answer = n => n === 1 ? {facts:[],grants:[]} : payload(plain);
 await deliver(assistant('开场。'.repeat(1500) + plain));
 await drain();
+assert.equal(requests.length, 2);
 assert.doesNotMatch(requests[0].prompt, /收下印章/);
-assert.equal(event().coverageComplete, false);
-assert.equal(graph.coveredFloors.has(1), false);
+assert.match(requests[1].prompt, /收下印章/);
+assert.deepEqual(facts(), [plain]);
+assert.equal(event().coverageComplete, true);
+assert.equal(graph.coveredFloors.has(1), true);
 assert.equal(graph.coveredFloors.has(0), true);
 
 // Read only a verified automatic archive, including a selected swipe's reversible fold.

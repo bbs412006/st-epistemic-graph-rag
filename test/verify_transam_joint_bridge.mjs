@@ -3859,7 +3859,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
             const idxSrc = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
             const loreSlice = idxSrc.slice(idxSrc.indexOf('const msgs = buildLoreProfileMessages('), idxSrc.indexOf('extracted = parseLoreProfileResponse('));
             assert.ok(loreSlice.includes('buildBackfillSystemPrompt('), 'v1.0.0: 世界书遇人建档必须经 buildBackfillSystemPrompt 注入三红内核路由标记');
-            const silentSlice = idxSrc.slice(idxSrc.indexOf('const msgs = buildSilentTurnExtractionMessages('), idxSrc.indexOf('const parsed = parseSilentTurnDeltaResponse('));
+            const silentSlice = idxSrc.slice(idxSrc.indexOf('const msgs = buildSilentTurnExtractionMessages('), idxSrc.indexOf('parsed = parseSilentTurnDeltaResponse('));
             assert.ok(silentSlice.includes('buildBackfillSystemPrompt('), 'v1.0.0: 后台静默建图必须经 buildBackfillSystemPrompt 注入三红内核路由标记');
             const chapSlice = idxSrc.slice(idxSrc.indexOf('const msgs = buildChapterConsolidationMessages('), idxSrc.indexOf('chapter = parseChapterConsolidationResponse('));
             assert.ok(chapSlice.includes('buildBackfillSystemPrompt('), 'v1.0.0: 阶段结晶必须经 buildBackfillSystemPrompt 注入三红内核路由标记');

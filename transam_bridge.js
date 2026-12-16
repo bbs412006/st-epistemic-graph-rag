@@ -197,6 +197,7 @@ export function detectTransAmPresence(ctx = null, env = globalThis) {
 
 export function publishHaroBridge(api, env = globalThis) {
     const payload = { v: 1, ...api };
+    if (typeof api.isBusy === 'function') Object.defineProperty(payload, 'busy', { enumerable:true, get:api.isBusy });
     for (const w of collectAccessibleWindows(env)) {
         try {
             w.__haroMemory__ = payload;

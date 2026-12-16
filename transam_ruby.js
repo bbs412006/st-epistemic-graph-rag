@@ -1,14 +1,14 @@
 // This self-contained function is embedded in the Tavern Helper console by the preset patcher.
 // Only the readiness listener remains when the optional RUBY writing API is absent.
 export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBody, selectTab, activeTab,
-    closePanel, scope, busy, skip, estimate, controls}) {
+    closePanel, scope, busy, skip, estimate, controls, summaryPhase = () => ''}) {
     const sections = [
         ['character', '人物动机'], ['relationship', '关系变化'],
         ['plot', '剧情推进'], ['threads', '伏笔与约定'],
     ];
     const events = ctx.eventTypes;
     const removers = [];
-    let ui, currentApi, currentScope, preferences, saved, pending, timer, turn, streamEnd, resume;
+    let ui, currentApi, currentScope, preferences, saved, pending, analyzing, timer, turn, streamEnd, resume;
     let audit = '';
     let count = 0, seen = null, note = '', sent = '', generation = 0;
     const getContext = () => host.SillyTavern.getContext();
@@ -16,6 +16,22 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         const w = host.__rubyHaro__?.writing;
         return w?.version === 1 && typeof w.analyze === 'function' && typeof w.status === 'function' ? w : null;
     };
+    // Do not advertise the preflight as an analysis. It must be free to
+    // finish Haro's queued extraction, which would otherwise wait on itself.
+    const analysisBusy = id => Boolean(analyzing && analyzing.chatId === id);
+    function release(job) {
+        if (analyzing !== job) return;
+        analyzing = null;
+        if (!ui && host.__taRubyAnalysisBusy === analysisBusy) delete host.__taRubyAnalysisBusy;
+        try {
+            host.dispatchEvent(new host.CustomEvent('transam:ruby-settled', { detail: { chatId: job.chatId } }));
+        } catch { /* legacy hosts also poll */ }
+    }
+    function graphBusy() {
+        const haro = host.__haroMemory__;
+        try { return Boolean(haro?.isBusy?.() ?? haro?.status?.()?.busy ?? haro?.busy); }
+        catch { return true; }
+    }
     const storageKey = () => 'transam:ruby-writing:v2:' + currentScope;
     const load = () => {
         let p;
@@ -33,6 +49,8 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         host.clearTimeout(timer);
         timer = null;
         resume = null;
+        pending?.controller?.abort();
+        if (pending && pending !== analyzing) host.clearTimeout(pending.watch);
         pending = null;
         generation++;
     }
@@ -61,7 +79,7 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         if (!currentScope || !state?.chatId || state.chatId !== getContext()?.getCurrentChatId?.()) {
             return {error: '请打开角色聊天'};
         }
-        if (!host.__haroMemory__?.enabled && !host.__haroMemory__?.stageWriting) {
+        if (host.__haroMemory__?.enabled === false || !host.__haroMemory__?.stageWriting) {
             return {error: '未连接哈啰，已暂停协同写作。三红可单独使用。'};
         }
         if (api()?.protocol !== 2 || typeof host.__haroMemory__?.stageWriting !== 'function') {
@@ -107,13 +125,14 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         get('trace').textContent = audit || '开启协同并生成一次正文后，可在此查看用量、筛选原因与实际加入的写作参考。';
         get('every').disabled = !preferences.enabled || !!state.manualOnly;
         for (const [key] of sections) get(key).checked = preferences.keys.includes(key);
-        get('run').disabled = !!(state.error || pending || state.running);
+        get('run').disabled = !!(state.error || pending || analyzing || state.running);
         get('run').textContent = pending ? '分析中…' : '分析当前剧情';
         get('clear').disabled = !saved && !pending && !timer && !resume;
         const text = content();
         const ready = !state.error && preferences.enabled && text;
         page.dataset.ready = ready ? 'yes' : 'no';
-        get('status').textContent = state.error || (pending ? '正在读取公开剧情' : state.running ? 'RUBY 正忙' : ready ? '下一次生成可用' :
+        get('status').textContent = state.error || (pending && pending !== analyzing ? '正在核验图谱' :
+            pending ? '正在读取公开剧情' : state.running || analyzing ? 'RUBY 正忙' : ready ? '下一次生成可用' :
             preferences.enabled ? '等待可用的分析' : '仅预览');
         get('preview').textContent = text || (saved ? '勾选有内容的参考项即可预览。' : '点击「分析当前剧情」，在这里检查候选建议。');
         get('source').textContent = saved ? (Number.isInteger(saved.throughFloor) ? '分析至 #' + saved.throughFloor :
@@ -127,20 +146,54 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         bindChat();
         const w = api();
         const state = status();
-        if (!w || pending || state.error || busy() || state.running || (automatic && state.manualOnly)) {
+        if (!w || pending || analyzing || state.error || busy() || state.running || graphBusy() ||
+            summaryPhase() === 'waiting' || (automatic && (state.manualOnly || summaryPhase() === 'failed'))) {
             note = state.error || '分析暂不可用，请稍后重试。';
             refresh();
             return;
         }
         if (!automatic) cancel();
-        const chat = getContext().chat;
-        const job = {generation, scope: currentScope, automatic, length: chat.length, tail: chat.at(-1)};
+        const { chat, chatMetadata } = getContext();
+        const tail = chat.at(-1), text = tail?.mes, swipe = tail?.swipe_id ?? 0;
+        const job = {generation, scope: currentScope, chatId: state.chatId, automatic, length: chat.length, tail,
+            controller: typeof AbortController === 'function' ? new AbortController() : null };
+        const current = () => pending === job && job.generation === generation && w === api() &&
+            job.scope === scope() && getContext().chatMetadata === chatMetadata &&
+            getContext().chat.length === job.length && getContext().chat.at(-1) === tail &&
+            tail?.mes === text && (tail?.swipe_id ?? 0) === swipe;
+        const watch = (ms, reason) => {
+            host.clearTimeout(job.watch);
+            job.watch = host.setTimeout(() => {
+                if (pending === job) clear(reason);
+                release(job);
+                refresh();
+            }, ms);
+        };
         pending = job;
         note = '';
         refresh();
         try {
-            const result = await w.analyze({automatic, protocol: 2});
-            if (job.generation !== generation || w !== api() || job.scope !== scope()) return;
+            const bridge = host.__haroMemory__;
+            if (typeof bridge?.prepareAnalysis === 'function') {
+                watch(121000, '等待建图超时，已跳过本轮分析。');
+                const ready = await bridge.prepareAnalysis(state.chatId);
+                if (!current()) return;
+                const live = status();
+                if (!ready || busy() || graphBusy() || live.error || live.running || live.chatId !== state.chatId ||
+                    summaryPhase() === 'waiting' || (automatic && (live.manualOnly || summaryPhase() === 'failed'))) {
+                    throw Error('当前剧情或图谱尚未就绪。');
+                }
+            }
+            analyzing = job;
+            host.clearTimeout(job.watch);
+            // Keep the slot reserved until settlement even for older writing
+            // APIs that ignore cancellation. A late result can never restore it.
+            Promise.resolve().then(() => {
+                if (analyzing === job) watch(180000, 'RUBY 分析超时，已跳过本轮。');
+            });
+            const result = await w.analyze({automatic, protocol: 2, signal: job.controller?.signal});
+            if (!current()) return;
+            if (busy() || graphBusy() || status().error || summaryPhase() === 'waiting') throw Error('剧情或图谱已变化。');
             if (!result.support || result.chatId !== state.chatId || !result.isCurrent()) throw Error('来源已变化，请重新分析。');
             saved = result;
             sent = '';
@@ -156,10 +209,12 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
                 else note = '本次分析未生效，已清空旧建议。' + String(error?.message || '').slice(0, 150);
             }
         } finally {
+            host.clearTimeout(job.watch);
+            release(job);
             if (pending === job) {
                 pending = null;
-                refresh();
             }
+            refresh();
         }
     }
     function onChange() {
@@ -178,19 +233,19 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         refresh();
     }
     function onStart(type, options, dryRun) {
-        if (dryRun) return;
+        if (dryRun || type === 'quiet' || options?.quiet_prompt) return;
         bindChat();
         const previous = turn;
         streamEnd = null;
         turn = null;
-        if (!['normal', 'continue', 'regenerate', 'swipe'].includes(type || 'normal') || options?.quiet_prompt) return;
+        if (!['normal', 'continue', 'regenerate', 'swipe'].includes(type || 'normal')) return;
         if (type === 'regenerate' || type === 'swipe') {
             // A swipe can reuse the previous reply object in place. Its old
             // suggestions must not guide the generation of the replacement.
             seen = null;
             clear('换页或重生成后待分析。');
             refresh();
-        } else if (timer || resume) cancel();
+        } else if (timer || resume || pending) cancel();
         const meta = getContext().chatMetadata;
         turn = {scope: currentScope, meta, type: type || 'normal', outputs: [],
             previousType: previous?.meta === meta ? previous?.origin || previous?.type : null};
@@ -267,11 +322,12 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         }
         if (!replacement && ++count < preferences.every) { refresh(); return; }
         const epoch = generation, origin = currentScope, meta = c.chatMetadata, swipe = m.swipe_id ?? 0;
-        const id = c.chat.length - 1;
-        let attempts = 0;
+        const id = c.chat.length - 1, body = m.mes;
+        const deadline = Date.now() + 300000;
+        let attempts = 0, checks = 0;
         const current = () => epoch === generation && origin === scope() && api() === currentApi &&
             getContext().chatMetadata === meta && getContext().chat.length === id + 1 &&
-            getContext().chat[id] === m && (m.swipe_id ?? 0) === swipe;
+            getContext().chat[id] === m && !m.is_system && !m.is_user && m.mes === body && (m.swipe_id ?? 0) === swipe;
         const retry = message => {
             if (!current()) return;
             note = message;
@@ -288,17 +344,17 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
                 refresh();
                 return;
             }
-            if (live.waitingForGraph) {
-                // Haro backfill can last minutes. Wait for its status signal.
-                // The short poll also covers bridges that miss the first signal.
-                note = '等待哈啰图谱就绪，再分析 #' + id + '。';
-                resume = () => { host.clearTimeout(timer); wait(); };
-                if (++attempts <= 15) timer = host.setTimeout(wait, 1000);
+            const phase = summaryPhase();
+            if (phase === 'failed' || Date.now() >= deadline || ++checks > 300) {
+                note = '前置任务未完成，已跳过本轮自动分析。';
                 refresh();
                 return;
             }
-            if (busy() || live.running || pending) {
-                retry('正在等待当前任务结束。');
+            if (phase === 'waiting' || live.waitingForGraph || graphBusy() || busy() || live.running || pending || analyzing) {
+                note = '等待建图和三红任务结束，再分析 #' + id + '。';
+                resume = () => { host.clearTimeout(timer); resume = null; timer = host.setTimeout(wait, 0); };
+                timer = host.setTimeout(wait, 1000);
+                refresh();
                 return;
             }
             void run(true, retry);
@@ -406,6 +462,7 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         tabList.append(button);
         scrollBody.append(page);
         ui = {page, get, button};
+        host.__taRubyAnalysisBusy = analysisBusy;
         page.addEventListener('change', onChange);
         get('open').onclick = () => { closePanel(); host.__rubyHaro__?.openSettings?.(); };
         get('run').onclick = () => void run(false);
@@ -430,9 +487,13 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
             const message = c.chat.at(-1);
             const replaced = ['swipe', 'regenerate'].includes(turn?.origin || turn?.type);
             const appended = turn && c.chat.length === turn.inputLength + 1 && c.chat.at(-2) === turn.inputTail;
-            streamEnd = turn?.matched && c.chatCompletionSettings?.stream_openai && message !== seen &&
+            const canSettleAtEnd = typeof host.__haroMemory__?.hasSettledReply === 'function';
+            streamEnd = turn?.matched && (c.chatCompletionSettings?.stream_openai || canSettleAtEnd) && message !== seen &&
                 (appended || (replaced && c.chat.length === turn.inputLength)) ? {turn, message} : null;
             turn = null;
+            if (streamEnd && canSettleAtEnd && ['normal', 'swipe', 'regenerate'].includes(streamEnd.turn.origin || streamEnd.turn.type)) {
+                schedule(message, replaced);
+            }
         });
         listen(events.CHAT_COMPLETION_SETTINGS_READY, inject);
         listen(events.MESSAGE_RECEIVED, received);
@@ -471,6 +532,7 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
     }
     function detach() {
         clear();
+        if (!analyzing && host.__taRubyAnalysisBusy === analysisBusy) delete host.__taRubyAnalysisBusy;
         turn = null;
         currentScope = null;
         for (const off of removers.splice(0)) off();
@@ -525,18 +587,183 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
     };
 }
 
-// Only migrate our shipped 1.5.0.9 function. Custom and newer functions must
-// survive a history/window upgrade. Hash the unescaped LF source as UTF-16.
-export function upgradeRubyWriting(source) {
+// Embedded alongside the stock 1.5.0.9 summary handlers. Neither host event
+// awaits the other. Streaming and non-streaming hosts deliver them in opposite
+// orders. The wait for Haro deliberately does not acquire bigSummaryBusy.
+export function createHaroSummaryOrder() {
+    let job;
+    const live = turn => !quickDisposed && summaryEpoch === turn.epoch &&
+        bigSummaryContext()?.chat === turn.chat && summaryChatScope() === turn.scope;
+    const current = turn => {
+        const m = turn.reply;
+        return live(turn) && m && turn.chat.at(-1) === m && m.mes === turn.body &&
+            (m.swipe_id ?? 0) === turn.swipe && !m.is_system && !m.is_user;
+    };
+    function received(id, type) {
+        const turn = summaryTurn || job;
+        if (!turn || !live(turn) || Number(id) !== turn.chat.length - 1 || type === 'quiet') return;
+        const m = turn.chat.at(-1);
+        if (!m || m.is_user || m.is_system || !m.mes?.trim() || m.mes.trim() === '...') return;
+        turn.received = m;
+        turn.receivedSwipe = m.swipe_id ?? 0;
+    }
+    function phase() {
+        if (summaryTurn && live(summaryTurn)) {
+            summaryTurn.firstCheck ??= Date.now();
+            return Date.now() - summaryTurn.firstCheck < 300000 ? 'waiting' : 'failed';
+        }
+        if (!job || !live(job) || (job.reply && !current(job))) return '';
+        return job.phase;
+    }
+    function writingBusy() {
+        const id = bigSummaryContext()?.getCurrentChatId?.();
+        if (host.__taRubyAnalysisBusy?.(id)) return true;
+        // A manual RUBY analysis can also have started outside this tab.
+        // Observing it must not make Haro wait for its own preflight.
+        try {
+            const state = host.__rubyHaro__?.writing?.status?.();
+            return Boolean(state?.chatId === id && state?.running);
+        } catch { return false; }
+    }
+    function locked() {
+        const haro = host.__haroMemory__;
+        try {
+            return Boolean(writingBusy() ||
+                (haro?.enabled && (haro.isBusy?.() ?? haro.status?.()?.busy ?? haro.busy)));
+        } catch { return true; }
+    }
+    function end() {
+        void refreshSummaryProgress();
+        const turn = summaryTurn;
+        if (!turn || bigSummaryContext()?.chat?.at(-1)?.is_system) return;
+        summaryTurn = null;
+        job = turn;
+        turn.phase = 'waiting';
+        const deadline = Date.now() + 120000;
+        const afterReply = async () => {
+            if (job !== turn || !live(turn)) return;
+            summaryTimer = null;
+            const last = turn.chat.at(-1);
+            const haro = host.__haroMemory__;
+            const linked = haro?.enabled && typeof haro.prepareAnalysis === 'function';
+            const delivered = turn.received === last && turn.receivedSwipe === (last?.swipe_id ?? 0);
+            // Haro 1.9 can process ENDED-only turns. Older builds require the
+            // receipt listener, including when it follows the streaming end.
+            const awaitingDelivery = linked && !delivered &&
+                !haro.hasSettledReply?.(turn.chatId, turn.chat.length - 1);
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) {
+                turn.phase = 'failed';
+                summaryStatus.textContent = '等待回复或建图超时，已跳过本轮自动总结。';
+                return;
+            }
+            if (awaitingDelivery || continueHostBusy() || manualContinueState.active || quickBusy ||
+                bigSummaryBusy || pendingWriteBusy || writingBusy()) {
+                summaryTimer = host.setTimeout(() => void afterReply(), 400);
+                return;
+            }
+            const changed = turn.chat.length > turn.length || last !== turn.lastRef ||
+                last?.mes !== turn.lastMes || last?.swipe_id !== turn.lastSwipeId;
+            if (!changed || last?.is_user !== false || last.is_system || !last.mes?.trim()) {
+                turn.phase = 'failed';
+                return;
+            }
+            turn.reply = last;
+            turn.body = last.mes;
+            turn.swipe = last.swipe_id ?? 0;
+            const key = [turn.chatId, turn.chat.length, last.swipe_id ?? '', last.mes].join('|');
+            // Expiry invalidates callbacks as well as releasing RUBY's wait.
+            // A slow provider that ignores cancellation cannot restart the turn.
+            const expire = (ms, reason) => host.setTimeout(() => {
+                if (job !== turn || !live(turn) || turn.phase !== 'waiting') return;
+                turn.phase = 'failed';
+                summaryStatus.textContent = reason;
+                if (activeSummaryIsAuto && bigSummaryBusy) triggerBigSummaryAbort(reason);
+            }, ms);
+            let watchdog;
+            const ready = () => turn.phase === 'waiting' && current(turn) && !locked() &&
+                !bigSummaryBusy && !pendingWriteBusy && !continueHostBusy() && !quickBusy && !manualContinueState.active;
+            try {
+                if (linked) {
+                    watchdog = expire(remaining, '等待建图超时，已跳过本轮自动总结。');
+                    const ok = await haro.prepareAnalysis(turn.chatId);
+                    host.clearTimeout(watchdog);
+                    if (!ok || Date.now() >= deadline) return;
+                }
+                if (!ready()) return;
+                watchdog = expire(180000, '本轮自动总结超时，已跳过后续分析。');
+                if (lastSyncedResolveKey !== key) {
+                    await syncUnresolvedItems(turn.body, turn, last);
+                    if (!ready()) return;
+                    lastSyncedResolveKey = key;
+                }
+                const settings = readSummarySettings();
+                if (settings.autoByChat[turn.scope] === true && bigSummaryTargets(turn.chat, settings.count).length >= settings.count) {
+                    await runBigSummary(settings.count, summaryCustomApi(settings), { singleBatch: true, auto: true });
+                    if (bigSummaryAbort || !current(turn) || turn.phase !== 'waiting') return;
+                }
+                turn.phase = 'done';
+            } catch (err) {
+                if (live(turn) && turn.phase === 'waiting') summaryFailure(err);
+            } finally {
+                host.clearTimeout(watchdog);
+                if (turn.phase === 'waiting') turn.phase = 'failed';
+            }
+        };
+        summaryTimer = host.setTimeout(() => void afterReply(), 400);
+    }
+    return { phase, received, locked, end };
+}
+
+function stamp(text) {
+    let hash = 2166136261;
+    for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+    return text.length + ':' + (hash >>> 0);
+}
+
+function upgradeSummaryOrder(source) {
+    if (source.includes('/* P30-ordered-summary */')) return source;
+    const start = source.match(/^function onSummaryTurnStart\([^\n]*\) \{[\s\S]*?\n\}/gm);
+    const end = source.match(/^function onSummaryTurnEnd\(\) \{[\s\S]*?\n\}/gm);
+    const listener = '  [ctx.eventTypes.GENERATION_ENDED, onSummaryTurnEnd],';
+    const controls = 'busy: () => bigSummaryBusy || pendingWriteBusy || quickBusy,';
+    if (start?.length !== 1 || end?.length !== 1 ||
+        stamp(start[0]) !== '882:2701084789' || stamp(end[0]) !== '2004:1338674057' ||
+        source.split(listener).length !== 2 || source.split(controls).length !== 2) return source;
+    const upgraded = source
+        .replace(start[0], () => start[0].replace('if (dryRun) return;', "if (dryRun || type === 'quiet' || options?.quiet_prompt) return;"))
+        .replace(end[0], () => '/* P30-ordered-summary */\nconst haroSummaryOrder = (' +
+            createHaroSummaryOrder.toString() + ')();\nfunction onSummaryTurnEnd() { haroSummaryOrder.end(); }')
+        .replace(listener, '  [ctx.eventTypes.MESSAGE_RECEIVED, haroSummaryOrder.received],\n' + listener)
+        .replace(controls, controls + ' summaryPhase: haroSummaryOrder.phase,');
+    return upgraded.replace(/^async function (?:runBigSummary|runStageSummary|generateHandoverPreviewText|syncUnresolvedItems)\([^\n]*\) \{[\s\S]*?\n\}/gm,
+        fn => {
+            const signature = stamp(fn);
+            if (signature === '2514:3397596031') {
+                return fn.replace('if (summaryEpoch !== turn.epoch || !latestLast', [
+                    "if (turn.phase === 'failed' || (turn.reply && (latestLast !== turn.reply ||",
+                    "        latestLast?.mes !== turn.body || (latestLast?.swipe_id ?? 0) !== turn.swipe)) ||",
+                    '        summaryEpoch !== turn.epoch || !latestLast'
+                ].join('\n'));
+            }
+            if (!['5265:130313330', '6027:4227663600', '3816:2425988395'].includes(signature)) return fn;
+            return fn.replace('if (bigSummaryBusy || pendingWriteBusy)', 'if (bigSummaryBusy || pendingWriteBusy || haroSummaryOrder.locked())');
+        });
+}
+
+// Only migrate our shipped 1.5.0.9 functions. User-edited functions survive
+// history upgrades. Match the unescaped LF source as UTF-16.
+export function upgradeRubyWriting(raw) {
+    const source = raw.replace(/\r\n/g, '\n');
     const begin = source.indexOf('/* P16-ruby-writing */');
     const start = source.indexOf('function mountRubyWriting(', begin);
     const end = source.indexOf('})({\n    host, doc, ctx,', start) + 1;
     if (begin < 0 || start <= begin || end <= start || end > source.indexOf('/* end P16-ruby-writing */', start) ||
-        start !== source.lastIndexOf('function mountRubyWriting(')) return source;
+        start !== source.lastIndexOf('function mountRubyWriting(')) return raw;
     const installed = source.slice(start, end);
-    if (installed.length !== 23255) return source;
-    let hash = 2166136261;
-    for (let i = 0; i < installed.length; i++) hash = Math.imul(hash ^ installed.charCodeAt(i), 16777619);
-    if ((hash >>> 0) !== 814846269) return source;
-    return source.slice(0, start) + mountRubyWriting.toString().replaceAll('\r\n', '\n') + source.slice(end);
+    const replacement = mountRubyWriting.toString().replaceAll('\r\n', '\n');
+    if (installed !== replacement && !['23255:814846269', '26503:3086970195'].includes(stamp(installed))) return raw;
+    const output = upgradeSummaryOrder(source.slice(0, start) + replacement + source.slice(end));
+    if (output === source) return raw;
+    return raw.includes('\r\n') ? output.replaceAll('\n', '\r\n') : output;
 }

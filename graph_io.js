@@ -17,9 +17,12 @@ function revisionFields(ev) {
     for (const key of ['userStamp', 'deltaStamp', 'inlineStamp', 'proseStamp', 'segmentOf', 'reviewFilter']) {
         if (typeof ev[key] === 'string') result[key] = ev[key];
     }
-    for (const key of ['coverageComplete', 'silent', 'partialDelta', 'metadataOnly', 'presetCalendar', 'manual', 'noNewFacts', 'incompleteExtraction']) {
+    for (const key of ['coverageComplete', 'silent', 'partialDelta', 'metadataOnly', 'presetCalendar', 'manual', 'noNewFacts', 'incompleteExtraction', 'reviewPending']) {
         if (typeof ev[key] === 'boolean') result[key] = ev[key];
     }
+    if (Array.isArray(ev.rejectedPairs)) result.rejectedPairs = ev.rejectedPairs
+        .filter(pair => typeof pair?.npcId === 'string' && typeof pair.factId === 'string')
+        .map(({npcId,factId}) => ({npcId,factId}));
     if (ev.userStamp === null) result.userStamp = null;
     if (ev.userSwipe === null) result.userSwipe = null;
     if (Array.isArray(ev.coveredPairFloors)) result.coveredPairFloors = ev.coveredPairFloors.filter(i => Number.isInteger(i) && i >= 0);

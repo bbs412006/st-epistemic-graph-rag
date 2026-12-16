@@ -382,9 +382,9 @@ export function buildSilentTurnExtractionMessages({
         '7. 只给实际出现或进展的伏笔在对应 facts 项内加 narrative:{"key":"同一线索沿用稳定名称","status":"open|progress|partial|resolved","importance":1}。重要度1至3。线索和真相分开，未证实的推测不能算揭晓。',
         '8. 明确成立或有变化的约定写 commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"沿用原编号，不明留空","content":"具体事由","knowers":["仅本次实际获知者"],"withNpcs":["约定对象"],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"含知情者和具体事项的完整原句","factId":"本轮来源事实编号"}]。已有约定勿重建，保留当事人和事由。改期或更改条件用 reschedule，向他人告知已有进展用 inform。提议未必成立，重提、计划、到期不算履约或失约。无获知依据时不登记。',
         ...(personaName ? ['主角独立记录，勿作为 NPC。可选 personaGrants:[{"factId":"事实编号","sourceType":"同 grants","quote":"本轮助手正文中主角亲历或明确获知的原句"}]。转述写 sourceNpc，听传与推断写实际版本 distortedContent，推断附 basisFactIds。仅在场或 userPresent 不算。relations 用 user 指主角，主角发出的态度只取上条用户原话，附 evidence 原句，stance 照录原词。'] : []),
-        '核对完整轮次后，若无新增事实，填 facts:[] 和 grants:[]，仍按实填 present 和 userPresent。',
+        '逐场复核直到最后一句，检查物品易手、身份伤势、约定变更与结果、信息传递、关系变化和伏笔揭晓。转述只记当事人实际收到的版本。每条事实附 quote 原文，逐项核对编号。核对完确实无新增时填 noNewFacts:true、facts:[] 和 grants:[]。',
         '9. 仅输出一个严格合法的 JSON 对象，不要代码块或额外说明：',
-        '{"storyTime":"","location":"","present":[],"trackedNpcs":[],"userPresent":[],"facts":[{"id":"f1","content":"","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"","factId":"f1","sourceType":"ACTOR","quote":"本人获知原句","sourceNpc":null,"distortedContent":null,"noticedCue":"","basisFactIds":[]}],"aliases":{},"profilePatches":[{"npc":"","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}],"relations":[],"commitments":[]}'
+        '{"storyTime":"","location":"","present":[],"trackedNpcs":[],"userPresent":[],"facts":[{"id":"f1","content":"","quote":"正文原句","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"","factId":"f1","sourceType":"ACTOR","quote":"本人获知原句","sourceNpc":null,"distortedContent":null,"noticedCue":"","basisFactIds":[]}],"aliases":{},"profilePatches":[{"npc":"","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}],"relations":[],"commitments":[]}'
     ].join('\n');
 
     const metaLines = [
@@ -410,10 +410,12 @@ export function buildSilentTurnExtractionMessages({
     ];
 }
 
-export function parseSilentTurnDeltaResponse(rawText) {
+export function parseSilentTurnDeltaResponse(rawText, { targeted = false } = {}) {
     const parsed = extractFirstJsonObject(rawText);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const hasContent = (Array.isArray(parsed.facts) && parsed.facts.length > 0)
+    if (targeted && Array.isArray(parsed.grants) && parsed.grants.length && parsed.facts === undefined) parsed.facts = [];
+    const hasContent = (targeted && Array.isArray(parsed.grants) && parsed.grants.length > 0)
+        || (Array.isArray(parsed.facts) && parsed.facts.length > 0)
         || (Array.isArray(parsed.present) && parsed.present.length > 0)
         || (Array.isArray(parsed.participants) && parsed.participants.length > 0)
         || (Array.isArray(parsed.profilePatches) && parsed.profilePatches.length > 0)

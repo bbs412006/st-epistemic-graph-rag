@@ -8,6 +8,10 @@ import { normalizeStoryTime } from './long_term_graph_rag.js';
 import { foldedSummary, matchesFold } from './transam_history_repair.js';
 import { HARO_MEMORY_MARKER, isTransAmFloorHidden } from './transam_bridge.js';
 export * from './transam_bridge.js';
+export { reviewTurn } from './turn_review.js';
+export { splitTurnSources, mergeTurnResponses } from './turn_chunks.js';
+export { repairTurnReferences, turnContinuityHint } from './turn_local.js';
+export { applyTurnPatch } from './turn_patch.js';
 export { applyCommitmentChanges };
 const META = 'ta_big_summary_v1';
 function hash(text, value = 2166136261) {
@@ -366,7 +370,7 @@ export function describeAssistantStoryBody(filterOrCompiled = null) {
     ].join('\n');
 }
 
-function findBracketPairMatches(text, alt, openChar, closeChar, existingMatches) {
+function findBracketPairMatches(text, alt, openChar, closeChar, existingMatches, includeUnclosed) {
     const tokenRe = new RegExp(`${escapeRegExpLiteral(openChar)}\\s*(\\/)?(${alt})\\s*${escapeRegExpLiteral(closeChar)}`, 'gi');
     const found = [];
     let active = null;
@@ -402,6 +406,10 @@ function findBracketPairMatches(text, alt, openChar, closeChar, existingMatches)
                 active.depth++;
             }
         }
+    }
+    if (active && includeUnclosed && !existingMatches.some(ex => ex.start <= active.openStart && active.openStart < ex.end)) {
+        found.push({start:active.openStart, end:text.length, inner:text.slice(active.innerStart),
+            closed:false, selfClosing:false, tag:active.tag});
     }
     return found;
 }
@@ -464,11 +472,11 @@ function findTagMatches(text, tagNames, { includeUnclosed = false } = {}) {
 
     // 同时自动兼容 [tag]...[/tag] 与 【tag】...【/tag】 成对标签（仅在不与 <tag> 重叠时纳入）
     if (text.includes('[')) {
-        const sq = findBracketPairMatches(text, alt, '[', ']', matches);
+        const sq = findBracketPairMatches(text, alt, '[', ']', matches, includeUnclosed);
         if (sq.length) matches.push(...sq);
     }
     if (text.includes('【')) {
-        const cn = findBracketPairMatches(text, alt, '【', '】', matches);
+        const cn = findBracketPairMatches(text, alt, '【', '】', matches, includeUnclosed);
         if (cn.length) matches.push(...cn);
     }
     if (matches.length > 1) {
@@ -550,7 +558,9 @@ export function extractAssistantStoryText(rawText, filterOrCompiled = null, floo
     const input = floorIndex === 0 ? raw.replace(/<!--[\s\S]*?(?:-->|$)/g, '') : raw;
 
     if (!compiled.configured) {
-        const legacy = input.replace(DEFAULT_ASSISTANT_STRIP_RE, '');
+        const stripped = input.replace(DEFAULT_ASSISTANT_STRIP_RE, '');
+        const legacy = /[\[【]/.test(stripped)
+            ? stripTagBlocks(stripped, DEFAULT_ASSISTANT_NOISE_TAGS, { includeUnclosed:true }) : stripped;
         if (!legacy.trim()) {
             return {
                 ok: true,
@@ -2130,7 +2140,7 @@ function verifiedRealtime(graph, chat, index, compiledFilter, stamps = null) {
             (chat && !user?.is_user) || (user && event.userSwipe != null && (user.swipe_id ?? 0) !== event.userSwipe))) continue;
         if (row && !buildRawFloorSource(floor, row, event.floorStamp, compiledFilter).ok) continue;
         const pairs = Array.isArray(event.coveredPairFloors) ? event.coveredPairFloors : [];
-        if (event.noNewFacts === true && event.metadataOnly && !event.partialDelta &&
+        if (event.noNewFacts === true && event.metadataOnly && !event.partialDelta && !event.reviewPending &&
             !event.incompleteExtraction && !pairs.length && !index.usableEvents.has(event.id) &&
             (!event.reviewFilter || event.reviewFilter === compiledFilter.signature)) {
             noFacts.add(floor);
@@ -2145,7 +2155,7 @@ function verifiedRealtime(graph, chat, index, compiledFilter, stamps = null) {
                 index.usableEvents.has(id);
         });
         if (!usable || event.coverageComplete === false || event.partialDelta ||
-            event.incompleteExtraction || event.refusedGrantCount > 0 ||
+            event.incompleteExtraction || event.reviewPending || event.refusedGrantCount > 0 ||
             (event.silent && !pairs.includes(floor))) {
             if (row && !row.is_user) empty.add(floor);
             continue;

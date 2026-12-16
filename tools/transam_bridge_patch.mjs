@@ -145,7 +145,9 @@ export function patchTransAmPreset(rawPreset) {
     const staticRules = joint
         ? HARO_STATIC_RULE_CONTENT.replace('</ta_rule_haro_memory>', '8. 人物只知道自己亲历或被告知的内容。共知仅限列名者，传闻须保留来源与不确定性。问及无依据的具体细节时可自然说不知道，不得拿楼层号、记录编号或时间当作答案。\n</ta_rule_haro_memory>')
         : HARO_STATIC_RULE_CONTENT;
-    let haroEntry = byId.get(HARO_ENTRY_ID);
+    // The console can export the live rule as id instead of identifier.
+    // Reuse that row to avoid injecting a second, conflicting Slot 8 rule.
+    let haroEntry = byId.get(HARO_ENTRY_ID) || preset.prompts.find(p => p?.id === HARO_ENTRY_ID);
     let p1Changed = false;
     if (!haroEntry) {
         haroEntry = {
@@ -194,7 +196,7 @@ export function patchTransAmPreset(rawPreset) {
     // window. Keep existing gates, insertion depth and custom rows unchanged.
     if (modern && preset.prompts.filter(row => (row?.id ?? row?.identifier) === HARO_ENTRY_ID).length === 1) {
         const content = reviseHaroRule(haroEntry.content, tc.presetVersion);
-        mark('P29:knowledge-and-commitments', content !== haroEntry.content);
+        mark('P30:scene-review', content !== haroEntry.content);
         haroEntry.content = content;
     }
 

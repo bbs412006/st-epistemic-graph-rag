@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { patchNarrativePrompts, reviseHaroRule } from '../transam_prompts.js';
 import { upgradeHistoryFile } from '../transam_history.js';
+import { upgradeRubyWriting } from '../transam_ruby.js';
 import { patchTransAmPreset } from '../tools/transam_bridge_patch.mjs';
 
 // The previous plugin's whole, unmodified static rule. No host data or preset
@@ -57,16 +58,20 @@ for (const activeTier of ['4H','4N','4C']) {
     assert.equal(patchNarrativePrompts(p), false, 'ambiguous rows must remain intact');
 }
 
-// Optionally compare a complete P27 file with the generated P29 release. The
-// two independent upgrade paths must change just one prompt in that file.
+// The P30 release updates one prompt and the embedded RUBY handoff.
 if (process.argv[2]) {
     const input = fs.readFileSync(process.argv[2], 'utf8');
     const expected = JSON.parse(input);
     const row = expected.prompts.find(r => r.identifier === id);
     assert.equal(row.content, previous);
     row.content = next;
+    const consoleScript = expected.extensions.tavern_helper.scripts.find(s => s.content.includes('/* P16-ruby-writing */'));
+    const applied = ['P30:scene-review'];
+    const updated = upgradeRubyWriting(consoleScript.content);
+    if (updated !== consoleScript.content) applied.push('P19:history-owner');
+    consoleScript.content = updated;
     const cli = patchTransAmPreset(JSON.parse(input));
-    assert.deepEqual(cli.report.applied, ['P29:knowledge-and-commitments']);
+    assert.deepEqual(cli.report.applied, applied);
     assert.deepEqual(cli.preset, expected);
     const panel = await upgradeHistoryFile(input);
     assert.equal(panel.promptsChanged, true);
@@ -75,4 +80,4 @@ if (process.argv[2]) {
     assert.deepEqual(patchTransAmPreset(expected).report.applied, []);
     if (process.argv[3]) assert.deepEqual(JSON.parse(fs.readFileSync(process.argv[3], 'utf8')), expected);
 }
-console.log('PASS P29 persona evidence, relation authorship, P27 upgrade, custom rules and 4H budget');
+console.log('PASS P30 persona evidence, relation authorship, P27 upgrade, custom rules and 4H budget');

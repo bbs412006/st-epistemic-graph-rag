@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { applyHaroGateSettings, isHaroLegacyFactory, patchTransAmPreset } from '../tools/transam_bridge_patch.mjs';
 import { HISTORY_NOTE_REGEX, SUMMARY_GRAPH_REGEX, upgradeHistoryFile } from '../transam_history.js';
+import { upgradeRubyWriting } from '../transam_ruby.js';
 import { historyUiFields, historyUiText, historyUiOpen, historyUiNotifier } from '../transam_history_ui.js';
 
 const gate = 'ta-4a-epistemic-gate';
@@ -160,7 +161,8 @@ if (fs.existsSync(file) || process.argv[2]) {
         const upgraded = await upgradeHistoryFile(JSON.stringify(previous));
         assert.equal(upgraded.historyUiChanged, !hasUi);
         assert.equal(upgraded.summaryChanged, !hasSummaryFix);
-        assert.equal(upgraded.historyChanged, !hasUi || !hasSummaryFix || !hasRepairs);
+        const rubyChanged = upgradeRubyWriting(summaryScript(previous).content) !== summaryScript(previous).content;
+        assert.equal(upgraded.historyChanged, !hasUi || !hasSummaryFix || !hasRepairs || rubyChanged);
         assert.deepEqual(JSON.parse(upgraded.json), input, 'existing Haro file and fresh CLI build must agree');
         assert.deepEqual(patchTransAmPreset(previous).preset, input);
     }

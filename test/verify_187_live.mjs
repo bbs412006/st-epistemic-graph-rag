@@ -99,7 +99,7 @@ test('明确声明无新增免补抽，重复收到同一楼也不请求后台',
 });
 
 test('旧式空数组和仅在场的回合允许后台确认一次，重复事件不再补抽', async () => {
-    for (const payload of [empty, p29, { present: ['沈星'] }]) {
+    for (const payload of [empty, { present: ['沈星'] }]) {
         await setup({ mode: 'hybrid' });
         await deliver(quiet + delta(payload));
         await deliver(quiet + delta(payload));
@@ -141,13 +141,13 @@ test('部分授权失败时保留已通过的知情边，导出再导入仍列�
     }
 });
 
-test('后台只看到部分用户输入或助手正文，空结果不能证明全楼无新增', async () => {
+test('长用户输入或助手正文分片全部明确无新增，保留原文且无需再补', async () => {
     for (const [input, text] of [['你好。', '静'.repeat(4300)], ['听'.repeat(1500), quiet]]) {
         await setup({ mode: 'hybrid', input, reply: explicit });
         await deliver(text);
-        assert.equal(requests.length, 1);
-        assert.notEqual(event(graph)?.noNewFacts, true);
-        assert.equal(graph.coveredFloors.size, 0);
+        assert.equal(requests.length, 2);
+        assertQuiet(graph);
+        assert.deepEqual(assessFloorsRealtimeCoverage([1], ctx.chat, graph).gapFloors, []);
     }
 });
 

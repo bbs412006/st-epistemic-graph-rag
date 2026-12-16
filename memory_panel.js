@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '1.8.7';
+const PANEL_VERSION = '1.9.0';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -1491,9 +1491,9 @@ function settingsTabHtml(state = {}) {
         <div class="egm-pref-row">
           <span>实时建图</span>
           <select class="text_pole" data-config-field="realtimeBuildMode" aria-label="实时建图">
-            <option value="hybrid" ${(!s.realtimeBuildMode || s.realtimeBuildMode === 'hybrid') ? 'selected' : ''} data-description="优先读取正文附带的记录，缺失时由已配置的副模型补充。" data-icon="stack">混合兜底</option>
-            <option value="background" ${s.realtimeBuildMode === 'background' ? 'selected' : ''} data-description="回复生成后由副模型提取，未配置时使用主模型内联。" data-icon="moon">纯后台静默</option>
-            <option value="inline" ${s.realtimeBuildMode === 'inline' ? 'selected' : ''} data-description="由主模型在回复中同时输出记忆，不额外发起请求。" data-icon="edit">主模型内联</option>
+            <option value="hybrid" ${(!s.realtimeBuildMode || s.realtimeBuildMode === 'hybrid') ? 'selected' : ''} data-description="先核对本轮事实和知情人。漏项由副模型按原句补齐，整轮无记录时才提取全文。" data-icon="stack">混合兜底</option>
+            <option value="background" ${s.realtimeBuildMode === 'background' ? 'selected' : ''} data-description="副模型按顺序分段提取长回复，合并后核对漏项。未配置副模型时使用内联。" data-icon="moon">纯后台静默</option>
+            <option value="inline" ${s.realtimeBuildMode === 'inline' ? 'selected' : ''} data-description="主模型随回复建图，哈罗本地校验。漏项保留供智能补缺，不发起后台建图请求。" data-icon="edit">主模型内联</option>
           </select>
         </div>
         <label class="egm-pref-row">

@@ -23,6 +23,12 @@ import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
 import { importGraphJson as importGraphJsonImpl, exportGraphJson as exportGraphJsonImpl } from './graph_io.js';
 import {
     summaryBook,
+    reviewTurn,
+    splitTurnSources,
+    mergeTurnResponses,
+    applyTurnPatch,
+    repairTurnReferences,
+    turnContinuityHint,
     planSources,
     planTransamGapSources,
     assessFloorsRealtimeCoverage,
@@ -180,11 +186,13 @@ function recordRecallLog(chatId, payload) {
 
 function recordMarkupReport(chatId, floor, report, sourceLabel = '实时建图') {
     if (!memoryLogStore || !report) return;
-    if (report.ingestedFacts || report.refusedGrants || report.commitmentUpdatedCount || report.noNewFacts) {
+    if (report.ingestedFacts || report.refusedGrants || report.commitmentUpdatedCount || report.noNewFacts || report.addedGrants || report.reviewGaps) {
         const parts = [report.noNewFacts ? '无新增事实' : `写入 ${report.ingestedFacts || 0} 条事实`];
         if (Array.isArray(report.participants) && report.participants.length) {
             parts.push(`在场：${report.participants.slice(0, 5).join('、')}`);
         }
+        if (report.addedGrants) parts.push(`补齐 ${report.addedGrants} 条知情记录`);
+        if (report.reviewGaps) parts.push(`${report.reviewGaps} 项待核实`);
         if (report.commitmentUpdatedCount) parts.push('更新约定 ' + report.commitmentUpdatedCount + ' 条');
         if (report.refusedGrants > 0) parts.push(`拒绝越权授权 ${report.refusedGrants} 条`);
         if (report.refusedEvidence?.length) {
@@ -283,7 +291,6 @@ let regenerationSource = null;
 const storyPlans = new WeakMap();
 let pendingRecallContext = null;
 let recallJudgeJob = null;
-let autoJudgeChain = Promise.resolve();
 const deferredAutoJudgeLogs = new Map();
 const settledRecallLogIds = new Set();
 let lastAutoJudgeNote = '';
@@ -346,7 +353,87 @@ function remapRealtimeSources(plan) {
     }
 }
 let silentExtractChain = Promise.resolve();
-let loreProfileChain = Promise.resolve();
+// Provider work has one serial queue. Never wait for this queue from a
+// graph write: every provider task may itself need a write to finish.
+const turnTasks = new Set();
+const graphWrites = new Set();
+let turnQueueEpoch = 0;
+let lastSettledReply = null;
+let wakeTurnWaiters = null;
+let turnController = typeof AbortController === 'function' ? new AbortController() : null;
+function resetTurnQueue() {
+    turnQueueEpoch++;
+    lastSettledReply = null;
+    turnController?.abort();
+    turnController = typeof AbortController === 'function' ? new AbortController() : null;
+    silentExtractChain = Promise.resolve();
+    turnTasks.clear();
+    notifyTurnWaiters();
+}
+function notifyTurnWaiters() {
+    const wake = wakeTurnWaiters;
+    wakeTurnWaiters = null;
+    wake?.resolve();
+}
+function watchTurnTask(chatId, task) {
+    const token = { chatId };
+    turnTasks.add(token);
+    const finish = () => { turnTasks.delete(token); notifyTurnWaiters(); };
+    let result;
+    try { result = task(); } catch (err) { finish(); throw err; }
+    return Promise.resolve(result).finally(finish);
+}
+function queueTurnTask(chatId, task) {
+    const epoch = turnQueueEpoch;
+    const signal = turnController?.signal;
+    const run = () => {
+        if (currentChatId() === chatId && activeGraphChatId === chatId &&
+            getSettings().enabled && turnQueueEpoch === epoch && !signal?.aborted) return task(signal);
+    };
+    const result = watchTurnTask(chatId, () => silentExtractChain.then(run, run));
+    silentExtractChain = result.catch(err => log('本轮后台任务异常', err?.message || err));
+    return result;
+}
+function rubyBusy(chatId) {
+    try { return Boolean(globalThis.__taRubyAnalysisBusy?.(chatId)); } catch { return false; }
+}
+function turnBusy(chatId) {
+    return Boolean(chatId && (backfillJob?.chatId === chatId || recallJudgeJob?.chatId === chatId ||
+        [...turnTasks, ...graphWrites, ...silentExtractJobs.values(), ...deferredSilentJobs.values()]
+            .some(job => job.chatId === chatId)));
+}
+
+function failedTail(chatId) {
+    const ctx = getContext();
+    if (!failedSilentJobs.size || !chatId || chatId !== ctx?.chatId) return false;
+    const floor = ctx.chat?.findLastIndex(row => row && !row.is_user && !row.is_system);
+    return silentFailureMatches(ctx,failedSilentJobs.get(chatId + ':' + floor),true);
+}
+
+function hasSettledReply(chatId,floor) {
+    return Boolean(lastSettledReply?.chatId === chatId && lastSettledReply.floor === floor &&
+        silentFailureMatches(getContext(),lastSettledReply,true) && !turnBusy(chatId) && !failedTail(chatId));
+}
+
+// The host may ignore AbortSignal. Retire the awaiter as well, and remove
+// listeners/timers on every path, including a successful chunk.
+async function boundedTurnWait(promise, ms, signal, onTimeout) {
+    let timer, cancel;
+    const limit = new Promise((_, reject) => {
+        cancel = () => reject(Object.assign(Error('本轮已取消'), { name: 'AbortError' }));
+        if (signal?.aborted) { cancel(); return; }
+        signal?.addEventListener?.('abort', cancel, { once:true });
+        if (typeof setTimeout === 'function') timer = setTimeout(() => {
+            reject(Object.assign(Error('本轮任务超时'), { code: 'TURN_TIMEOUT' }));
+            onTimeout?.();
+        }, ms);
+    });
+    try { return await Promise.race([promise, limit]); }
+    finally {
+        if (timer !== undefined && typeof clearTimeout === 'function') clearTimeout(timer);
+        signal?.removeEventListener?.('abort', cancel);
+    }
+}
 const appliedRecallFeedbackState = new Map();
 
 function abortSilentJobsForChat(chatId, floorIndex = null) {
@@ -364,9 +451,9 @@ function abortSilentJobsForChat(chatId, floorIndex = null) {
 }
 
 function drainDeferredSilentJobs() {
-    if (!deferredSilentJobs.size || backfillJob) return;
+    if (!deferredSilentJobs.size || backfillJob || recallJudgeJob) return;
     const ctx = getContext();
-    if (!ctx || detectTransAmPresence(ctx, globalThis).busy) return;
+    if (!ctx || detectTransAmPresence(ctx, globalThis).busy || rubyBusy(ctx.chatId)) return;
     const cid = currentChatId();
     if (!cid || activeGraphChatId !== cid) return;
     const toRun = [];
@@ -398,7 +485,7 @@ function collectUnseededParticipants(participantNames = [], targetGraph = graph)
     return out;
 }
 
-async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force = false, expectedStamp = null, pendingRefusedGrants = null } = {}) {
+async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force = false, expectedStamp = null, pendingRefusedGrants = null, signal = null } = {}) {
     if (!chatId || !npcId || activeGraphChatId !== chatId || currentChatId() !== chatId) {
         return { ok: false, reason: 'inactive_chat' };
     }
@@ -418,12 +505,13 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
         }
     }
 
-    const entries = await collectCharacterLoreEntries(ctx, { excludeBooks: [summaryBook(ctx)] });
+    const entries = await boundedTurnWait(collectCharacterLoreEntries(ctx, { excludeBooks: [summaryBook(ctx)] }), 20000, signal);
+    if (signal?.aborted || currentChatId() !== chatId) return {ok:false,reason:'chat_changed'};
     const match = matchLoreEntriesForNpc(entries, npc.name || resolved, npc.aliases || []);
     if (!match.matched.length) {
         if (!force && !npc.profile?.loreSeeded) {
             await enqueueGraphWrite(chatId, async () => {
-                if (activeGraphChatId !== chatId || currentChatId() !== chatId || !graph.npcs.has(resolved)) return;
+                if (signal?.aborted || activeGraphChatId !== chatId || currentChatId() !== chatId || !graph.npcs.has(resolved)) return;
                 if (expectedStamp && Number.isInteger(floorIndex)) {
                     const liveFloor = getContext()?.chat?.[floorIndex];
                     if (!liveFloor || floorStamp(liveFloor) !== expectedStamp) return;
@@ -463,16 +551,17 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
                 mode: s.summaryApi?.mode || 'tavern',
                 customSystemPrefix: s.summaryApi?.customSystemPrefix || ''
             });
-            const raw = await generateSummary(s.summaryApi, {
+            const raw = await boundedTurnWait(generateSummary(s.summaryApi, {
                 systemPrompt: loreSys,
                 prompt: msgs[1].content,
                 responseLength: 512,
-                timeoutMs: 60000
-            }, ctx);
-            if (activeGraphChatId !== chatId || currentChatId() !== chatId) return { ok: false, reason: 'chat_changed' };
+                timeoutMs: 60000, signal
+            }, ctx), 60000, signal);
+            if (signal?.aborted || activeGraphChatId !== chatId || currentChatId() !== chatId) return { ok: false, reason: 'chat_changed' };
             if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
             extracted = parseLoreProfileResponse(raw, npc.name || resolved);
         } catch (err) {
+            if (signal?.aborted) return {ok:false,reason:'chat_changed'};
             log('副 API 对齐世界书档案失败，回退本地启发式提取:', err?.message || err);
         }
     }
@@ -481,7 +570,7 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
     }
 
     const res = await enqueueGraphWrite(chatId, async () => {
-        if (activeGraphChatId !== chatId || currentChatId() !== chatId || !graph.npcs.has(resolved)) {
+        if (signal?.aborted || activeGraphChatId !== chatId || currentChatId() !== chatId || !graph.npcs.has(resolved)) {
             return { changed: false, npcId: resolved };
         }
         if (!force && !getSettings().enabled) {
@@ -539,26 +628,23 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
     return { ok: !res?.staleFloor, changed: Boolean(res?.changed || res?.retriedGranted > 0), matchedCount: match.matched.length, profile: res?.profile };
 }
 
-function enqueueNpcLoreProfileSync(chatId, npcIds = [], floorIndex = null, { expectedStamp = null, refusedGrants = null } = {}) {
-    const s = getSettings();
-    if (!s.enabled || s.autoSeedProfileFromLore === false) return;
-    const unique = [...new Set((Array.isArray(npcIds) ? npcIds : []).filter(Boolean))];
-    if (!chatId || !unique.length) return;
-    loreProfileChain = loreProfileChain.then(async () => {
-        for (const nid of unique) {
-            if (!getSettings().enabled || currentChatId() !== chatId || activeGraphChatId !== chatId) break;
-            try {
-                await syncNpcProfileFromLore(chatId, nid, {
-                    floorIndex,
-                    force: false,
-                    expectedStamp,
-                    pendingRefusedGrants: refusedGrants
-                });
-            } catch (err) {
-                log('角色世界书建档异常:', nid, err?.message || err);
-            }
-        }
-    }).catch(() => {});
+async function runTurnProfiles(chatId, npcIds, floorIndex, {expectedStamp, refusedGrants}, signal) {
+    for (const nid of new Set(npcIds.filter(Boolean))) {
+        const settings = getSettings();
+        if (signal?.aborted || !settings.enabled || settings.autoSeedProfileFromLore === false ||
+            currentChatId() !== chatId || activeGraphChatId !== chatId ||
+            backfillJob || rubyBusy(chatId) || detectTransAmPresence(getContext(),globalThis).busy) return;
+        try {
+            await syncNpcProfileFromLore(chatId, nid, {
+                floorIndex, expectedStamp, pendingRefusedGrants: refusedGrants, signal
+            });
+        } catch (err) { log('角色世界书建档异常:', nid, err?.message || err); }
+    }
+}
+
+function enqueueNpcLoreProfileSync(chatId, npcIds = [], floorIndex = null, options = {}) {
+    if (!chatId || !npcIds.length || !getSettings().enabled || getSettings().autoSeedProfileFromLore === false) return;
+    queueTurnTask(chatId, signal => runTurnProfiles(chatId, npcIds, floorIndex, options, signal));
 }
 
 // Automatic archival can complete between receipt and commit. Never start a new
@@ -638,6 +724,8 @@ let realtimeEpoch = 0;
 function pauseRealtimeBuild() {
     interruptedTurns.clear();
     realtimeEpoch++;
+    resetTurnQueue();
+    if (recallJudgeJob?.isAuto) stopRecallJudgeJob();
     pendingRecallContext = null;
     generationEpoch++;
     abortSilentJobsForChat();
@@ -665,10 +753,212 @@ function realtimeGuard(chatId, floor, stamp, swipe) {
     };
 }
 
+// Reuse one scoped body for review and repair. Summaries are hints local to
+// reviewTurn; never append summary text to an extraction or repair request.
+function turnEvidence(raw, floor, filter = currentStoryFilter()) {
+    const body = extractQueryFloorText({ mes:raw, is_user:false }, filter, floor);
+    return { signature:body.filterSignature, prose:body.status === 'invalid_rule_fallback' ? '' :
+        stripPrivatePanels(body.text).replace(/<!--[\s\S]*?(?:-->|$)/g,'').replace(/<[^>]+>/g,'\n').trim() };
+}
+
+// Legacy facts can omit an excerpt. A supplied excerpt must be in this
+// exact scene. Retain a rejected row's slot to preserve the partial result
+// and never resolve its local ID against an unrelated historical fact.
+function validateTurnClaims(input, prose, target, priorIds) {
+    const payload = repairTurnReferences(input,prose,target,priorIds);
+    if (!Array.isArray(payload.facts) || !payload.facts.some(f => f?.quote != null)) return payload;
+    const normalize = text => text.normalize('NFKC').replace(/\s+/gu,'');
+    const body = normalize(prose);
+    const rejected = new Set();
+    const facts = payload.facts.map(f => {
+        if (f?.quote == null) return f;
+        const quote = typeof f.quote === 'string' && normalize(f.quote);
+        if (quote && !/[<>]/.test(quote) && body.includes(quote)) return f;
+        rejected.add(String(f.id ?? ''));
+        return {id:f.id,content:''};
+    });
+    if (!rejected.size) return payload;
+    const checked = {...payload,facts};
+    for (const key of ['grants','personaGrants','commitments','beliefs']) {
+        if (Array.isArray(checked[key])) checked[key] = checked[key].filter(item =>
+            !rejected.has(String(item?.factId ?? '')) &&
+            !(Array.isArray(item?.basisFactIds) && item.basisFactIds.some(id => rejected.has(String(id)))));
+    }
+    return checked;
+}
+
+function inspectRealtimeResult(target, event, raw, report, prose = turnEvidence(raw, event.messageId).prose) {
+    const floor = event.messageId;
+    const { gaps } = reviewTurn({graph:target,event,floor,raw,prose,report,
+        autoCommitments:getSettings().autoCommitments !== false});
+    if (!gaps.length) return gaps;
+    event.reviewPending = true;
+    delete event.noNewFacts;
+    for (const f of event.coveredPairFloors || []) target.coveredFloors.delete(f);
+    event.coveredPairFloors = [];
+    event.coverageComplete = false;
+    if (report) {
+        report.noNewFacts = false;
+        report.hadDelta = false;
+        report.reviewGaps = gaps.length;
+    }
+    return gaps;
+}
+
+function segmentEvidence(raw, event, floor, target) {
+    if (!event.segmentIds?.length) return undefined;
+    const scenes = [event, ...event.segmentIds.map(id => target.events.get(id)).filter(Boolean)];
+    const parts = readTurnDeltas(raw).parts;
+    const groups = [];
+    combineTurnDeltas(parts, groups);
+    return parts.map((part,i) => ({
+        eventId:scenes.find(e => e.segmentIndex === groups[i]?.sceneIndex)?.id,
+        text:turnEvidence(part.prose, floor).prose
+    }));
+}
+
+async function commitTurnRepair({source,raw,prose,gaps,parsed,report,canCommit,covered}) {
+    const floor = source.floor;
+    const current = realtimeEventAt(graph, floor);
+    if (!current?.reviewPending || !matchesTurn(current,source) || !canCommit()) return false;
+    // Copy only after the provider finishes so author edits and revocations
+    // made while it was running are part of the transaction.
+    const staged = new graph.constructor(graph.embedder);
+    const data = graph.serialize({binaryEmbeddings:typeof structuredClone === 'function'});
+    staged.deserialize(typeof structuredClone === 'function' ? structuredClone(data) : JSON.parse(JSON.stringify(data)));
+    const event = staged.events.get(current.id);
+    const result = await applyTurnPatch(staged, {
+        event,floor,prose,gaps,payload:parsed,canCommit,supportedPersonaGrant,
+        segmentTexts:segmentEvidence(raw,event,floor,staged), autoCommitments:getSettings().autoCommitments !== false
+    });
+    if (!result || !canCommit()) return false;
+    event.silent = true;
+    if (result.addedFacts) delete event.metadataOnly;
+    const pending = inspectRealtimeResult(staged,event,raw,report,prose);
+    const repaired = result.addedFacts || result.addedGrants || result.commitmentUpdatedCount || result.narrativeUpdatedCount;
+    if (!pending.length && repaired && !parsed.incompleteExtraction && !result.refusedGrants) {
+        delete event.reviewPending;
+        if (event.rejectedPairs?.length) {
+            const unresolved = event.rejectedPairs.filter(pair => !result.grantedPairs.some(g =>
+                pair.factId === g.factId && pair.npcId === g.npcId));
+            if (!unresolved.length) {
+                delete event.rejectedPairs;
+                delete event.refusedGrantCount;
+                delete event.incompleteExtraction;
+            } else event.rejectedPairs = unresolved;
+        }
+        if (!event.partialDelta && !event.incompleteExtraction && !event.refusedGrantCount && !event.metadataOnly) {
+            event.coveredPairFloors = covered;
+            event.coverageComplete = covered.includes(floor);
+            for (const i of covered) staged.coveredFloors.set(i, floorStamp(getContext().chat[i]));
+        }
+    }
+    report.ingestedFacts = result.addedFacts;
+    report.addedGrants = result.addedGrants;
+    report.commitmentUpdatedCount = result.commitmentUpdatedCount;
+    report.refusedGrants = result.refusedGrants;
+    report.participants = event.participants;
+    report.reviewGaps = pending.length;
+    staged.rebuildDerivedIndexes();
+    graph.deserialize(staged.serialize({binaryEmbeddings:true}));
+    return true;
+}
+
+async function extractTurnParts({floor, assistantText, userText, gaps, raw, settings, ctx, controller, active, deadline}) {
+    const parts = splitTurnSources({assistantText, userText, gaps});
+    const presetCalendar = usesTransAmCalendar();
+    const anchor = graph.ensureBaselineTimeAnchor(ctx.chat || [], presetCalendar);
+    const { resolvedNpc, isSceneMode } = writingPerspective(ctx, settings);
+    const knownFactIds = new Set();
+    const answered = [];
+    const spoken = new Set();
+    let lastError;
+    for (const part of parts) {
+        if (!active()) return null;
+        const left = deadline - Date.now();
+        if (left <= 0) throw Error('后台建图超时');
+        const targets = gaps.filter(g => part.assistantText.includes(g.text));
+        const refs = targets.map(({kind,factId,npcId}) => {
+            const f = graph.facts.get(factId);
+            if (f) {
+                knownFactIds.add(f.id);
+                if (f.shortId) knownFactIds.add(f.shortId);
+            }
+            return {kind, factId:f?.id, npcId};
+        });
+        const msgs = buildSilentTurnExtractionMessages({
+            floor, userText:part.userText, assistantText:part.assistantText,
+            personaName: graph.personas?.get(graph.personaIdAtFloor?.(floor))?.name || '',
+            knownNpcs: [...graph.npcs.keys()], excludedNpcs: [...graph.excludedNpcs.values()].map(n => n.name),
+            storyTimeHint: presetCalendar ? readTransAmCalendar(raw) : anchor?.currentLabel || anchor?.baseLabel || '',
+            presetCalendar, cardTitle: activeCardTitleForFilter(ctx),
+            storyScopeDesc: '下方正文已清理，直接以本段为证据。只返回纯 JSON，不要输出标签。'
+        });
+        const rules = [msgs[0].content];
+        if (gaps.length) rules.push('仅补指定缺项。已有事实沿用给出的 factId，只补 grants 或 commitments，勿重建。漏掉的事实 content 与 quote 均逐字照录本段简短完整原句。present 列真实在场者，所有授权及约定逐项附原句。无原文依据时留空。');
+        if (parts.length > 1) rules.push(`本轮第 ${part.partIndex + 1}/${parts.length} 段，前后可能重叠。仅据当前段提取，每条事实附 quote 照录原句，使用段内唯一编号。`);
+        if (!part.assistantText) rules.push('本段仅为前置用户输入。不得推断在场和知情，不得生成事实或授权。仍须返回 facts:[] 和 grants:[]，可摘录已公开说出的带引号原句到 spoken 数组，禁止提取旁白、动机或心理活动。');
+        const systemPrompt = buildBackfillSystemPrompt(rules.join('\n'), {
+            mode:settings.summaryApi?.mode || 'tavern',customSystemPrefix:settings.summaryApi?.customSystemPrefix || ''
+        });
+        const hint = part.assistantText && turnContinuityHint(graph, {
+            floor,prose:part.assistantText,activeNpc:resolvedNpc,isSceneMode,
+            contextNpcs:resolveLatestObservedPresence(ctx.chat, floor - 1),autoCommitments:settings.autoCommitments !== false
+        });
+        if (hint) for (const m of hint.matchAll(/^\["(?:旧事实|已知状态|未结线索)","(f\d+)"/gm)) knownFactIds.add(m[1]);
+        const context = part.assistantText && spoken.size && part.assistantStart === 0
+            ? '上条输入较早的直接引语，仅供指代对照，不作为事实或知情依据。' + JSON.stringify([...spoken]) : '';
+        const prompt = [msgs[1].content, context, refs.length && '待核实的缺项（编号仅供对应）'+JSON.stringify(refs), hint,
+            settings.autoCommitments !== false && graph.commitments?.size && part.assistantText &&
+                backfillTrackingHint(graph,[{text:part.assistantText,refs:[[floor]]}])].filter(Boolean).join('\n');
+        const timeoutMs = Math.min(90000,left);
+        let parsed = null;
+        try {
+            const output = await boundedTurnWait(generateSummary(settings.summaryApi, {
+                systemPrompt,prompt,responseLength:1400,signal:controller?.signal,timeoutMs
+            },ctx), timeoutMs,controller?.signal,() => controller?.abort());
+            if (!active()) return null;
+            parsed = parseSilentTurnDeltaResponse(output, { targeted:part.targeted });
+            if (!parsed || (parsed.facts !== undefined && (!Array.isArray(parsed.facts) ||
+                parsed.facts.some(f => typeof f?.content !== 'string' || !f.content.trim())))) {
+                throw Object.assign(Error('无有效增量'), {code:'SILENT_INVALID'});
+            }
+            if (!part.assistantText) {
+                // Only carry literal dialogue, never generated paraphrases of
+                // player intent. No input-only part can create an event.
+                for (const quote of Array.isArray(parsed.spoken) ? parsed.spoken : []) {
+                    if (spoken.size >= 6) break;
+                    if (typeof quote === 'string' && quote.length <= 100 &&
+                        /^(?:“[^”]+”|「[^」]+」|\x22[^\x22]+\x22)$/.test(quote) &&
+                        part.userText.includes(quote)) spoken.add(quote);
+                }
+            }
+            parsed = validateTurnClaims(parsed,part.assistantText,graph);
+        } catch (err) {
+            if (!active() || err?.name === 'AbortError' || /timeout|超时/i.test(err?.message || '')) throw err;
+            // Partial provider outages must not discard already verified pieces.
+            // Stop sending after a transport error, continue past malformed JSON.
+            if (err?.code !== 'SILENT_INVALID') {
+                if (!answered.some(row => row.payload && row.assistantText)) throw err;
+                answered.push({...part,payload:null});
+                break;
+            }
+            lastError = err;
+            parsed = null;
+        }
+        answered.push({...part,payload:parsed});
+    }
+    if (!answered.some(row => row.payload && row.assistantText)) {
+        throw lastError || Object.assign(Error('无有效增量'),{code:'SILENT_INVALID'});
+    }
+    return mergeTurnResponses(answered,{knownFactIds,graph});
+}
+
 function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source = silentSource(getContext(), messageIndex)) {
     if (!chatId || !Number.isInteger(messageIndex) || messageIndex < 0 ||
         !silentFailureMatches(getContext(), source) || source.chatId !== chatId || source.floor !== messageIndex || source.stamp !== expectedStamp) return;
     const key = `${chatId}:${messageIndex}`;
+    if (pendingSilentTurn(getContext(),messageIndex)) return;
     interruptedTurns.set(messageIndex, source);
     failedSilentJobs.delete(key);
     abortSilentJobsForChat(chatId, messageIndex);
@@ -676,14 +966,14 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
     const job = { ...source, controller };
     silentExtractJobs.set(key, job);
 
-    silentExtractChain = silentExtractChain.then(async () => {
+    silentExtractChain = queueTurnTask(chatId, async signal => {
         if (silentExtractJobs.get(key) !== job || controller?.signal?.aborted) return;
         const s = getSettings();
         if (!s.enabled || s.realtimeBuildMode === 'inline' || (s.summaryApi?.mode || 'tavern') === 'tavern') return;
         const ctx = getContext();
         if (activeGraphChatId !== chatId || !silentFailureMatches(ctx, source)) return;
         // 修复 #10：遇到回填或三红总结正忙时延迟入队，任务结束后校验指纹自动补跑，绝不永久丢弃
-        if (backfillJob || detectTransAmPresence(ctx, globalThis).busy) {
+        if (backfillJob || recallJudgeJob || rubyBusy(chatId) || detectTransAmPresence(ctx, globalThis).busy) {
             deferredSilentJobs.set(key, source);
             return;
         }
@@ -691,61 +981,26 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
 
         const rawAssistant = rowData(msg).text;
         const filter = currentStoryFilter(s);
-        const reviewedBody = extractQueryFloorText({ is_user: false, mes: rawAssistant }, filter, messageIndex);
-        const assistantProse = reviewedBody?.text || '';
+        const {prose:assistantProse,signature} = turnEvidence(rawAssistant,messageIndex,filter);
         if (!assistantProse.trim()) return;
         const prevUserFloor = source.userStamp ? messageIndex - 1 : null;
         const prevMsg = prevUserFloor !== null ? ctx.chat[prevUserFloor] : null;
         const prevUserStamp = prevMsg ? floorStamp(prevMsg) : null;
         const userText = prevMsg ? String(rowData(prevMsg).text || '').trim() : '';
-        const assistantTruncated = assistantProse.length > 4200;
-        const userTruncated = userText.length > 1400;
-        const presetCalendar = usesTransAmCalendar();
-        const anchor = graph.ensureBaselineTimeAnchor(ctx.chat || [], presetCalendar);
-        const msgs = buildSilentTurnExtractionMessages({
-            floor: messageIndex,
-            userText,
-            assistantText: assistantProse,
-            personaName: graph.personas?.get(graph.personaIdAtFloor?.(messageIndex))?.name || '',
-            knownNpcs: [...graph.npcs.keys()],
-            excludedNpcs: [...graph.excludedNpcs.values()].map(n => n.name),
-            storyTimeHint: presetCalendar ? readTransAmCalendar(rawAssistant)
-                : anchor?.currentLabel || anchor?.baseLabel || '',
-            presetCalendar,
-            cardTitle: activeCardTitleForFilter(ctx),
-            storyScopeDesc: filter && (filter.includeTags || filter.includeRegex || filter.excludeTags || filter.excludeRegex)
-                ? describeAssistantStoryBody(filter)
-                : ''
-        });
-
-        try {
-            const silentSys = buildBackfillSystemPrompt(msgs[0].content, {
-                mode: s.summaryApi?.mode || 'tavern',
-                customSystemPrefix: s.summaryApi?.customSystemPrefix || ''
-            });
-            const response = generateSummary(s.summaryApi, {
-                systemPrompt: silentSys,
-                prompt: msgs[1].content + (s.autoCommitments !== false && graph.commitments?.size
-                    ? backfillTrackingHint(graph,[{text:assistantProse,refs:[[messageIndex]]}]) : ''),
-                responseLength: 1400,
-                signal: controller?.signal,
-                timeoutMs: 90000
-            }, ctx);
-            // A provider may ignore cancellation. A retired chat must not stall
-            // the serial chain or race a valid retry in the new chat.
-            const raw = controller?.signal?.addEventListener ? await Promise.race([
-                response, new Promise(resolve => controller.signal.addEventListener('abort', () => resolve(null), { once: true }))
-            ]) : await response;
-            if (silentExtractJobs.get(key) !== job || controller?.signal?.aborted) return;
-            const parsed = parseSilentTurnDeltaResponse(raw);
-            if (!parsed || (parsed.facts !== undefined && (!Array.isArray(parsed.facts) ||
-                parsed.facts.some(f => typeof f?.content !== 'string' || !f.content.trim())))) {
-                throw Object.assign(Error('无有效增量'), { code: 'SILENT_INVALID' });
-            }
-
-            let appearingUnseeded = [];
-            let refusedGrantObjects = [];
-            await enqueueGraphWrite(chatId, async () => {
+        const active = () => getSettings().enabled && getSettings().realtimeBuildMode !== 'inline' &&
+            silentExtractJobs.get(key) === job && !controller?.signal?.aborted && !signal?.aborted &&
+            activeGraphChatId === chatId && silentFailureMatches(getContext(),source,true) &&
+            JSON.stringify(filter) === JSON.stringify(currentStoryFilter());
+        // At most one full extraction and one local correction. Both consume
+        // the same deadline. Never enqueue another repair from a repair.
+        const deadline = Date.now() + 105000;
+        let appearingUnseeded = [], refusedGrantObjects = [];
+        const extract = async (gaps) => {
+            const patching = gaps.length > 0;
+            const parsed = await extractTurnParts({floor:messageIndex,assistantText:assistantProse,
+                userText,gaps,raw:rawAssistant,settings:s,ctx,controller,active,deadline});
+            if (!parsed || !active()) return;
+            return enqueueGraphWrite(chatId, async () => {
                 const liveCtx = getContext();
                 const liveMsg = liveCtx?.chat?.[messageIndex];
                 if (!liveMsg || currentChatId() !== chatId || activeGraphChatId !== chatId || floorStamp(liveMsg) !== expectedStamp) return;
@@ -754,52 +1009,64 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
                     liveCtx.chat?.[prevUserFloor] &&
                     floorStamp(liveCtx.chat[prevUserFloor]) === prevUserStamp;
                 if (prevUserFloor !== null && !livePrevUserOk) return;
-                const exactCoveredFloors = [];
-                if (!assistantTruncated) exactCoveredFloors.push(messageIndex);
-                if (prevUserFloor !== null && !userTruncated && livePrevUserOk) exactCoveredFloors.push(prevUserFloor);
-
+                const exactCoveredFloors = parsed.incompleteExtraction ? [] : [messageIndex];
+                if (!parsed.incompleteExtraction && prevUserFloor !== null && livePrevUserOk) exactCoveredFloors.push(prevUserFloor);
                 const report = {};
                 const previous = realtimeEventAt(graph, messageIndex);
                 const supplement = previous?.partialDelta && matchesTurn(previous, source);
                 const apply = supplement ? parseAndApplyGraphMarkup : applyDeltaPayloadToGraph;
-                const ok = await apply(supplement ? rawAssistant : parsed, messageIndex, graph, {
+                const ok = patching ? await commitTurnRepair({
+                    source,raw:rawAssistant,prose:assistantProse,gaps,parsed,report,canCommit:active,covered:exactCoveredFloors
+                }) : await apply(supplement ? rawAssistant : parsed, messageIndex, graph, {
                     supplemental: supplement ? parsed : null,
-                    stamp: expectedStamp,
-                    rawChat: liveCtx.chat,
-                    overrideCoveredFloors: exactCoveredFloors,
-                    reviewFilter: reviewedBody.filterSignature,
-                    truncated: assistantTruncated || userTruncated,
-                    silent: true,
-                    source,
-                    cardTitle: activeCardTitleForFilter(liveCtx),
-                    sourceText: rawAssistant,
-                    report,
-                    canCommit: () => getSettings().enabled && getSettings().realtimeBuildMode !== 'inline' &&
-                        silentExtractJobs.get(key) === job && !controller?.signal?.aborted &&
-                        activeGraphChatId === chatId && silentFailureMatches(getContext(), source, true)
+                    stamp: expectedStamp, rawChat: liveCtx.chat,
+                    overrideCoveredFloors: exactCoveredFloors, reviewFilter:signature,
+                    truncated: Boolean(parsed.incompleteExtraction), silent: true, source,
+                    cardTitle: activeCardTitleForFilter(liveCtx), sourceText: rawAssistant, report, canCommit:active
                 });
                 if (!ok) return;
-                interruptedTurns.delete(messageIndex);
+                let missing = [];
+                if (ok !== 'duplicate' && !patching && !supplement) {
+                    const event = realtimeEventAt(graph,messageIndex);
+                    if (event) missing = inspectRealtimeResult(graph,event,rawAssistant,report,assistantProse);
+                }
+                // Never infer the remainder of an incomplete batch from a
+                // second model answer. A raw retry still needs all its parts.
+                const followUp = missing.length && !parsed.incompleteExtraction &&
+                    (parsed.noNewFacts === true || parsed.facts?.some(f =>
+                        (f?.quote || f?.anchor || f?.content) && assistantProse.includes(f.quote || f.anchor || f.content)));
+                if (!followUp) interruptedTurns.delete(messageIndex);
                 if (ok === 'duplicate') {
                     await persistCurrentGraph(chatId);
                     return;
                 }
-                appearingUnseeded = collectUnseededParticipants(report.participants, graph);
-                refusedGrantObjects = Array.isArray(report.refusedGrantObjects) ? report.refusedGrantObjects : [];
-                recordMarkupReport(chatId, messageIndex, report, '后台静默建图');
+                appearingUnseeded.push(...collectUnseededParticipants(report.participants, graph));
+                if (Array.isArray(report.refusedGrantObjects)) refusedGrantObjects.push(...report.refusedGrantObjects);
+                recordMarkupReport(chatId, messageIndex, report, patching ? '本轮局部补缺' : '后台静默建图');
                 await persistCurrentGraph(chatId);
                 await syncGhostHiddenFloors(getContext());
                 if (mounted && currentChatId() === chatId) updateStatus();
+                return followUp ? missing : [];
             });
-
-            if (!getContext()?.chat?.[messageIndex]?.is_system && appearingUnseeded.length && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
-                enqueueNpcLoreProfileSync(chatId, appearingUnseeded, messageIndex, {
-                    expectedStamp,
-                    refusedGrants: refusedGrantObjects
-                });
+        };
+        try {
+            const current = realtimeEventAt(graph,messageIndex);
+            if (current?.reviewPending && matchesTurn(current,source) && !current.partialDelta) {
+                const {gaps} = reviewTurn({graph,event:current,floor:messageIndex,prose:assistantProse,
+                    raw:rawAssistant,autoCommitments:s.autoCommitments !== false});
+                if (gaps.length) await extract(gaps);
+                else interruptedTurns.delete(messageIndex);
+            } else {
+                const gaps = await extract([]);
+                if (gaps?.length && active()) await extract(gaps);
+            }
+            if (active() && !getContext()?.chat?.[messageIndex]?.is_system && appearingUnseeded.length && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
+                await runTurnProfiles(chatId, appearingUnseeded, messageIndex, {
+                    expectedStamp, refusedGrants:refusedGrantObjects
+                }, signal);
             }
         } catch (err) {
-            if (silentExtractJobs.get(key) === job && !controller?.signal?.aborted &&
+            if (silentExtractJobs.get(key) === job && (!controller?.signal?.aborted || err?.code === 'TURN_TIMEOUT') &&
                 getSettings().enabled && silentFailureMatches(getContext(), source)) {
                 const reason = err?.code === 'SILENT_INVALID' ? '返回内容无法解析'
                     : /timeout|超时/i.test(err?.message || '') ? '请求超时' : '副接口或写入失败';
@@ -814,6 +1081,7 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
         }
     }).catch(err => log('后台建图准备失败', err?.name)).finally(() => {
         if (silentExtractJobs.get(key) === job) silentExtractJobs.delete(key);
+        notifyTurnWaiters();
     });
 }
 
@@ -933,7 +1201,7 @@ function drainDeferredAutoJudge() {
     }
     const ctx = getContext();
     const cid = currentChatId();
-    if (!cid || backfillJob || recallJudgeJob || detectTransAmPresence(ctx, globalThis).busy) return;
+    if (!cid || backfillJob || recallJudgeJob || rubyBusy(cid) || detectTransAmPresence(ctx, globalThis).busy) return;
     for (const [key, item] of [...deferredAutoJudgeLogs.entries()]) {
         if (item.chatId !== cid) {
             deferredAutoJudgeLogs.delete(key);
@@ -1058,14 +1326,18 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
             customSystemPrefix: cfg.customSystemPrefix
         });
         const prompt = buildRecallJudgePrompt(entry, { replyText: liveReplyText });
-        const raw = await generateSummary(cfg, {
+        const raw = await boundedTurnWait(generateSummary(cfg, {
             systemPrompt: sys,
             prompt,
             responseLength: 1024,
             signal,
             timeoutMs: 120000
-        }, ctx);
-        if (signal?.aborted) return null;
+        }, ctx), 120000, signal, () => ownedJob?.controller?.abort());
+        if (signal?.aborted || (isAuto && (currentChatId() !== cid ||
+            (entry.branch && !memoryLogStore.matchesBranch(entry,getContext()?.chat,logFloorStamp))))) {
+            memoryLogStore.saveAiEval(cid,logId,null);
+            return null;
+        }
         const parsed = parseRecallJudgeResponse(raw, entry, { model: modelLbl });
         const saved = memoryLogStore.saveAiEval(cid, logId, parsed);
         if (saved && getSettings().autoApplyJudgeFeedback !== false) {
@@ -1101,7 +1373,7 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
 
 function enqueueAutoRecallJudge(chatId, logId) {
     if (!chatId || !logId) return;
-    autoJudgeChain = autoJudgeChain.then(async () => {
+    queueTurnTask(chatId, async () => {
         const s = getSettings();
         if (!s.enabled || !s.autoJudgeRecall) {
             lastAutoJudgeNote = '';
@@ -1115,8 +1387,9 @@ function enqueueAutoRecallJudge(chatId, logId) {
         const ctx = getContext();
         if (currentChatId() !== chatId) return;
         const existing = memoryLogStore?.getEntry?.(chatId, logId);
-        if (!existing || existing.kind !== 'recall' || isRecallEntryAlreadyRated(existing)) return;
-        const taBusy = detectTransAmPresence(ctx, globalThis).busy;
+        if (!existing || existing.kind !== 'recall' || isRecallEntryAlreadyRated(existing) || failedTail(chatId)) return;
+        if (existing.branch && !memoryLogStore.matchesBranch(existing,ctx.chat,logFloorStamp)) return;
+        const taBusy = detectTransAmPresence(ctx, globalThis).busy || rubyBusy(chatId);
         if (backfillJob || recallJudgeJob || taBusy) {
             const reason = taBusy ? '三红总结忙碌中' : (backfillJob ? '记忆回填运行中' : '已有评分任务运行中');
             queueDeferredAutoJudge(chatId, logId, reason);
@@ -1130,7 +1403,7 @@ function enqueueAutoRecallJudge(chatId, logId) {
         try {
             await runRecallJudgeSingle(chatId, logId, { signal: controller?.signal, isAuto: true, ownedJob: job });
         } finally {
-            if (recallJudgeJob === job) recallJudgeJob = null;
+            if (recallJudgeJob === job) { recallJudgeJob = null; notifyTurnWaiters(); drainDeferredSilentJobs(); }
             refreshMemoryPanel();
             drainDeferredAutoJudge();
         }
@@ -1141,9 +1414,17 @@ function enqueueAutoRecallJudge(chatId, logId) {
     });
 }
 
+async function waitBeforeManualJudge() {
+    const id = currentChatId();
+    if (turnTasks.size) await boundedTurnWait(silentExtractChain, 120000, turnController?.signal);
+    if (id !== currentChatId() || turnTasks.size || backfillJob || recallJudgeJob ||
+        rubyBusy(id) || detectTransAmPresence(getContext(),globalThis).busy) throw Error('请等待本轮建图和分析结束');
+}
+
 async function runRecallJudgeBatch({ limit = 10 } = {}) {
     if (backfillJob) throw Error('记忆回填任务运行中，请稍后再评分');
     if (recallJudgeJob) throw Error('已有召回评分任务正在运行');
+    await waitBeforeManualJudge();
     const cid = currentChatId();
     if (!cid || !memoryLogStore) throw Error('请先打开聊天');
     if (detectTransAmPresence(getContext(), globalThis).busy) throw Error('三红大总结正在运行，请稍后再评分');
@@ -1184,7 +1465,7 @@ async function runRecallJudgeBatch({ limit = 10 } = {}) {
         }
         return { total: targets.length, succeeded, failed, aborted: Boolean(job.stop) };
     } finally {
-        if (recallJudgeJob === job) recallJudgeJob = null;
+        if (recallJudgeJob === job) { recallJudgeJob = null; notifyTurnWaiters(); drainDeferredSilentJobs(); }
         refreshMemoryPanel();
         drainDeferredAutoJudge();
     }
@@ -1431,7 +1712,7 @@ function reconcileFloors(ctx, reported = false, arg, restoredPlan = null) {
     return task;
 }
 
-async function prepareAnalysis(chatId) {
+async function prepareFloors(chatId) {
     const ctx = getContext();
     if (!chatId || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return false;
     const task = reconcileFloors(ctx);
@@ -1440,6 +1721,31 @@ async function prepareAnalysis(chatId) {
     return currentChatId() === chatId && activeGraphChatId === chatId && !floorWrite;
 }
 
+async function prepareAnalysis(chatId) {
+    const epoch = turnQueueEpoch, signal = turnController?.signal;
+    const deadline = Date.now() + 120000;
+    try {
+        if (!await boundedTurnWait(prepareFloors(chatId), 120000, signal)) return false;
+        while (turnBusy(chatId)) {
+            // Legacy presets may already own the summary lock. A deferred
+            // extraction is resumed by busy-change, never by holding this lock.
+            if (backfillJob || rubyBusy(chatId) || detectTransAmPresence(getContext(), globalThis).busy ||
+                currentChatId() !== chatId || epoch !== turnQueueEpoch || Date.now() >= deadline) return false;
+            if (deferredSilentJobs.size && !recallJudgeJob) drainDeferredSilentJobs();
+            if (!turnBusy(chatId)) break;
+            if (!wakeTurnWaiters) {
+                let resolve;
+                const promise = new Promise(r => { resolve = r; });
+                wakeTurnWaiters = { promise, resolve };
+            }
+            await boundedTurnWait(wakeTurnWaiters.promise, Math.max(1, deadline - Date.now()), signal);
+        }
+        return epoch === turnQueueEpoch && currentChatId() === chatId && activeGraphChatId === chatId && !floorWrite && !failedTail(chatId);
+    } catch (err) {
+        if (err?.name !== 'AbortError') log('等待本轮建图结束失败', err?.message);
+        return false;
+    }
+}
 function observeChatRemovals() {
     const root = typeof document !== 'undefined' && document.getElementById?.('chat');
     if (!root || typeof MutationObserver !== 'function') return;
@@ -1468,7 +1774,9 @@ function enqueueGraphWrite(expectedChatId, taskFn) {
         try { return await taskFn(); }
         finally { if (activeWriteContext === write) activeWriteContext = null; }
     };
-    const next = writeQueue.then(run, run);
+    const token = { chatId:expectedChatId };
+    graphWrites.add(token);
+    const next = writeQueue.then(run, run).finally(() => { graphWrites.delete(token); notifyTurnWaiters(); });
     writeQueue = next.catch(err => {
         console.error(MODULE, '图谱写入队列异常:', err);
     });
@@ -1924,14 +2232,14 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
             existing.coveredPairFloors = [];
         }
         if (options.report) options.report.hadDelta = !existing.partialDelta &&
-            (!existing.metadataOnly || existing.silent === true || (existing.noNewFacts && payload.noNewFacts === true));
+            (!existing.metadataOnly || existing.silent === true || existing.noNewFacts === true);
         if (row && options.stamp && existing.floorStamp !== options.stamp) {
             existing.floorStamp = options.stamp;
             for (const id of existing.segmentIds || []) {
                 const segment = events.get(id);
                 if (segment?.segmentOf === existing.id) segment.floorStamp = options.stamp;
             }
-            if (existing.coverageComplete && existing.coveredPairFloors?.includes(messageId)) {
+            if (!existing.reviewPending && !existing.refusedGrantCount && existing.coverageComplete && existing.coveredPairFloors?.includes(messageId)) {
                 targetGraph.coveredFloors.set(messageId, options.stamp);
             }
         }
@@ -2091,6 +2399,12 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
     });
     if (refused === null) return false;
     if (refused.length) events.get(eventId).refusedGrantCount = refused.length;
+    if (refused.length || conflicts.size) {
+        events.get(eventId).rejectedPairs = [...refused,...conflicts.values()].map(g => ({
+            npcId:targetGraph.resolveNpcId(g.npcId),
+            factId:idMap.get(String(g.factId)) || g.factId
+        }));
+    }
     if (rawChat && !refused.length) {
         for (const idx of coveredPairFloors) {
             const m = rawChat[idx];
@@ -2204,7 +2518,10 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
     }
     if (options.report && typeof options.report === 'object') {
         options.report.noNewFacts = noNewFacts;
-        options.report.hadDelta = complete || (noNewFacts && (options.silent || payload.noNewFacts === true));
+        // A rejected sibling does not license replacing already verified
+        // claims. The review below can still request the specific omission.
+        options.report.hadDelta = (!options.partialDelta && normalizedFacts.length > 0) || noNewFacts ||
+            (!rawFacts.length && cleanedGrants.length > 0 && !invalidGrants && !refused.length && !options.partialDelta);
         options.report.ingestedFacts = (options.report.ingestedFacts || 0) + normalizedFacts.length;
         options.report.refusedGrants = (options.report.refusedGrants || 0) + refused.length + conflicts.size;
         // Only ability-based refusals can be retried after lorebook sync.
@@ -2365,6 +2682,15 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
         if (segment) (segment.operations ??= []).push(match);
     }
     if (parts.length) {
+        const priorIds = new Set();
+        for (const part of parts) {
+            const body = stripPrivatePanels(normalizeTransAmStoryMarkup(part.prose || ''));
+            const selected = extractQueryFloorText({mes:body}, currentStoryFilter(), messageId);
+            if (selected.status !== 'invalid_rule_fallback' && selected.text) {
+                part.payload = validateTurnClaims(part.payload, selected.text, targetGraph, priorIds);
+            }
+            for (const fact of part.payload.facts || []) if (fact?.id != null) priorIds.add(String(fact.id));
+        }
         // Bind the dedup stamp to the verified passage, not to the claim
         // alone. Editing a quote invalidates the old observation.
         const beliefProofs = [];
@@ -2479,6 +2805,12 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
         await targetGraph.ensureDistortedEmbeddings();
     }
 
+    if (parts.length && updated && options.rawChat) {
+        const event = realtimeEventAt(targetGraph, messageId);
+        if (event && !event.partialDelta && !event.sourceDeleted && (!event.metadataOnly || event.noNewFacts)) {
+            inspectRealtimeResult(targetGraph, event, messageText, options.report);
+        }
+    }
     return updated;
 }
 
@@ -3089,7 +3421,17 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const startChatId = context?.chatId;
     if (!startChatId || startChatId !== initialChatId || activeGraphChatId !== startChatId) return;
 
-    if (!await prepareAnalysis(startChatId) || myEpoch !== generationEpoch) return;
+    // A quiet provider call must never wait on its own parent task.
+    if ((type === 'normal' || type === 'continue') && turnBusy(startChatId)) {
+        const ready = await prepareAnalysis(startChatId);
+        if (myEpoch !== generationEpoch || currentChatId() !== startChatId) return;
+        if (!ready || turnBusy(startChatId)) {
+            toast('上一轮建图仍未完成，本次生成已暂停。请稍后重试。','warning');
+            abort?.(true);
+            return;
+        }
+    }
+    if (!await prepareFloors(startChatId) || myEpoch !== generationEpoch) return;
     const rawChat = Array.isArray(context.chat) ? context.chat : [];
     const precomputedFloors = graph.sourceFloors(chat, rawChat);
 
@@ -3327,13 +3669,18 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             ? 'storyTime 只照录本轮正文最后一个有效 <ta_time>，缺失则省略。保留原历法，不补写时间标签。回忆和计划不改变现场时间。'
             : 'storyTime 只照录正文明确的现场时间，保留原历法。时间不明则省略，不补写时间标签。回忆和计划不改变现场时间。';
         const ROLE_USER = 1;
+        const continuity = turnContinuityHint(graph, {
+            floor:targetFloor, prose:queryText, activeNpc:resolvedNpc, isSceneMode,
+            contextNpcs:sceneAudience, factIds:activeFacts.map(row => row.factId),
+            autoCommitments:s.autoCommitments !== false
+        });
 
         if (taPresence.patched && taPresence.haroRuleEnabled) {
             // H3: 固定建图规则已在三红 ta-haro-memory（depth 4 system）缓存，本轮仅注入轻量动态约束（<100 token，user role depth 1 位于执行锁后）
             const compactLines = [
                 `[HARO TURN CONSTRAINTS]`,
                 `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；输出位置：Slot 8（正文、所有已启用三红侧栏/尾部块及 UpdateVariable/tableEdit 之后、<ta_resolve> 之前）。`,
-                `- 摘要分工：氛围与对话脉络交由 <ta_record>，<ta_graph_delta> 仅记录持久原子事实与知情权限边界，勿重复流水账。`,
+                `- 摘要分工：<ta_record>仅提示查漏，<ta_graph_delta>逐场核对正文尤其结尾，核实持久变化、获知原句及对应事实编号，勿重复流水账。`,
                 `- 认知红线：玩家发言中未说出口的心理活动、动机、计划、回忆或感受对所有 NPC 0% 可见，严禁写入 facts 或授给任何在场人物。`,
                 presetCalendar ? '- ' + calendarRule : taPresence.timelineEnabled
                     ? `- storyTime：照抄本轮 <ta_time>（若省略将自动读取 <ta_time>）。`
@@ -3353,6 +3700,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             if (filter && (filter.includeTags || filter.includeRegex || filter.excludeTags || filter.excludeRegex)) {
                 compactLines.push(`- 正文范围：${describeAssistantStoryBody(filter)}`);
             }
+            if (continuity) compactLines.push(continuity);
             injectedBuildText = compactLines.join('\n');
             setExtensionPrompt(BUILD_PROMPT_TAG, injectedBuildText, extension_prompt_types.IN_CHAT, 1, false, ROLE_USER);
         } else {
@@ -3367,6 +3715,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
                 extraConstraints.push(`- Known NPCs already in this graph: ${knownNames}. Reuse these exact names for returning characters instead of inventing aliases or using card titles. If a distinctive nickname or codename explicitly appears, optionally record it in "aliases":{"CanonicalName":["Nickname"]} (NEVER generic titles like 大叔/老板/先生/uncle/boss).`);
             }
             if (excludedNames.length) extraConstraints.push(`- Author excluded these memory owners: ${JSON.stringify(excludedNames)}. Do not register or grant them memory. Their narrative actions and physical presence may still be recorded.`);
+            extraConstraints.push('- Check each scene through its last line for transfers, identity or health changes, promises and outcomes, disclosures, changed relationships and revealed clues. Use only this turn’s actual prose as evidence. Tie each change to its own ID and to exactly who learned which version. If the entire turn has no new facts, include noNewFacts:true, facts:[] and grants:[].');
+            if (continuity) extraConstraints.push(continuity);
             extraConstraints.push(
                 `- Grant each fact only to named characters who directly experienced it or learned it through an explicit in-story source. A card or world name is not itself evidence that everyone knows its contents.`,
                 `- Keep fact visibility scoped to each NPC's actual knowledge; do not grant world-level facts to all characters by default.`
@@ -4173,6 +4523,10 @@ async function startBackfill(mode = 'gap') {
         setMemoryProgress('回填暂停：当前环境不支持回填或尚未载入聊天');
         toast('当前环境不支持回填或尚未载入聊天', 'warning'); return;
     }
+    if (turnTasks.size || rubyBusy(chatId) || recallJudgeJob) {
+        setMemoryProgress('本轮建图、评分或 RUBY 分析正在运行，请结束后再回填');
+        return { succeeded:false, skippedBusy:true, completed:0 };
+    }
     if (detectTransAmPresence(ctx, globalThis).busy) {
         setMemoryProgress('三红大总结正在运行，请等待其完成后再回填');
         toast('三红大总结正在运行，请稍后再启动哈罗回填', 'warning');
@@ -4485,7 +4839,7 @@ async function startBackfill(mode = 'gap') {
 }
 
 async function startNpcRepair(npcId, mode='smart') {
-    if (backfillJob) throw Error('请先结束当前记忆任务');
+    if (backfillJob || turnTasks.size || rubyBusy(currentChatId()) || recallJudgeJob) throw Error('请先结束当前记忆任务或分析');
     const ctx=getContext(), chatId=ctx?.chatId;
     const target=graph.resolveNpcId(npcId);
     if(!chatId||chatId!==activeGraphChatId||!Array.isArray(ctx.chat)||!graph.npcs.has(target)) throw Error('请先打开聊天并选择人物');
@@ -4610,6 +4964,7 @@ async function startNpcRepair(npcId, mode='smart') {
 async function reindexVectors() {
     const chatId = getContext()?.chatId;
     if (!chatId || chatId !== activeGraphChatId || backfillJob) return;
+    if (turnTasks.size || rubyBusy(chatId) || recallJudgeJob) throw Error('请先结束当前记忆任务或分析');
     const space = embedder.spaceId;
     if (!space) { setMemoryProgress('先在向量 API 中选择连接并保存'); return; }
     const pending = [...graph.facts.values()].filter(f => !f.embedding?.length || f.embeddingSpace !== space);
@@ -5222,7 +5577,7 @@ function syncHaroBridgeState() {
         realtimeBuildMode,
         inlineBuildEnabled,
         backgroundFallback: realtimeBuildMode === 'background' && !hasSubApiForBuild,
-        busy: Boolean(backfillJob),
+        busy: turnBusy(currentChatId()),
         chatId: currentChatId(),
         activeNpc: resolveActiveNpc(),
         analysisAccess: s.analysisAccess,
@@ -5246,10 +5601,12 @@ function syncHaroBridgeState() {
             return true;
         },
         prepareAnalysis,
+        isBusy: () => turnBusy(currentChatId()),
+        hasSettledReply,
         getAnalysisSnapshot(request) {
             const settings = getSettings();
             // Synchronous consumers must never receive a half-shifted graph.
-            if (request?.chatId === activeGraphChatId && reconcileFloors(getContext())) return null;
+            if (turnBusy(request?.chatId) || failedTail(request?.chatId) || (request?.chatId === activeGraphChatId && reconcileFloors(getContext()))) return null;
             return analysisSnapshot({
                 graph, context: getContext(), activeChat: activeGraphChatId, enabled: settings.enabled !== false,
                 busy: Boolean(backfillJob), access: settings.analysisAccess, speaker: resolveActiveNpc(),
@@ -5258,7 +5615,8 @@ function syncHaroBridgeState() {
         historySummary,
         sceneHistorySummary,
         recentNarrativeRows,
-        status: () => ({ ...status }),
+        status: () => ({ ...status, busy: turnBusy(currentChatId()), chatId: currentChatId(),
+            factCount:graph.facts.size, npcCount:graph.npcs.size, coveredFloorCount:graph.coveredFloors.size }),
         openCenter: (tab) => {
             try { openMemoryCenter?.(tab); } catch { /* ignore */ }
         },
@@ -6820,6 +7178,7 @@ const wandActions = {
     async judgeRecallLog(logId) {
         if (backfillJob) throw Error('记忆回填任务运行中，请稍后再评分');
         if (recallJudgeJob) throw Error('已有召回评分任务正在运行');
+        await waitBeforeManualJudge();
         const cid = currentChatId();
         if (!cid) throw Error('请先打开聊天');
         if (detectTransAmPresence(getContext(), globalThis).busy) throw Error('三红大总结正在运行，请稍后再评分');
@@ -6829,7 +7188,7 @@ const wandActions = {
         try {
             return await runRecallJudgeSingle(cid, logId, { signal: controller?.signal, isAuto: false, ownedJob: job });
         } finally {
-            if (recallJudgeJob === job) recallJudgeJob = null;
+            if (recallJudgeJob === job) { recallJudgeJob = null; notifyTurnWaiters(); drainDeferredSilentJobs(); }
             refreshMemoryPanel();
             drainDeferredAutoJudge();
         }
@@ -7438,6 +7797,11 @@ jQuery(async () => {
         console.log(MODULE, 'jQuery ready，开始初始化');
         try { ensureDisplayHideRegex(getContext()); } catch (err) { log('自动注册显示正则失败:', err); }
         syncHaroBridgeState();
+        globalThis.addEventListener?.('transam:ruby-settled', ({detail}) => {
+            if (detail?.chatId !== currentChatId()) return;
+            drainDeferredSilentJobs();
+            drainDeferredAutoJudge();
+        });
         subscribeTransAmEvents({
             'transam:big-summary-batch': (detail) => {
                 const cid = currentChatId();
@@ -7566,6 +7930,7 @@ jQuery(async () => {
         if (event_types.CHAT_CHANGED) {
             eventSource.on(event_types.CHAT_CHANGED, async () => {
                 generationEpoch++;
+                resetTurnQueue();
                 if (backfillJob) {
                     backfillJob.stop = true;
                     try { backfillJob.controller?.abort(); } catch { /* ignore */ }
@@ -7608,18 +7973,24 @@ jQuery(async () => {
             });
         }
 
+        const trackHandler = handler => (...args) => watchTurnTask(currentChatId(), () => handler(...args));
+        let receiveTurn;
+        const finishGeneratedTurn = (name, index = null) => {
+            const floor = resolvePendingRecallTarget(getContext(), pendingRecallContext, index, { requireChangedStamp:true });
+            if (floor !== null && receiveTurn) return receiveTurn(floor);
+            settlePendingRecallFallback(name, index);
+            return persistFallbackRecall(pendingRecallContext);
+        };
         if (event_types.GENERATION_ENDED) {
             eventSource.on(event_types.GENERATION_ENDED, () => {
                 regenerationSource = null;
                 clearGenerationPrompts();
-                settlePendingRecallFallback('generation_ended', null);
-                return persistFallbackRecall(pendingRecallContext);
+                return finishGeneratedTurn('generation_ended');
             });
         }
         if (event_types.CHARACTER_MESSAGE_RENDERED) {
             eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (messageIndex) => {
-                settlePendingRecallFallback('character_message_rendered', messageIndex);
-                if (!event_types.GENERATION_ENDED) return persistFallbackRecall(pendingRecallContext);
+                if (!event_types.GENERATION_ENDED) return finishGeneratedTurn('character_message_rendered', messageIndex);
             });
         }
         if (event_types.GENERATION_STOPPED) {
@@ -7636,7 +8007,7 @@ jQuery(async () => {
         }
 
         if (event_types.MESSAGE_RECEIVED) {
-            eventSource.on(event_types.MESSAGE_RECEIVED, async (rawMessageIndex) => {
+            const handleReply = async (rawMessageIndex) => {
                 // 回复收尾即刻清空本轮注入的记忆/约束提示，避免 v1.4.1.2 外部 MVU 二次请求等外部插件带入残留上下文
                 clearGenerationPrompts();
                 const messageIndex = Number(rawMessageIndex);
@@ -7769,23 +8140,25 @@ jQuery(async () => {
                     }
                     if (mounted && currentChatId() === chatId) updateStatus();
                 });
-                if (pendingAutoJudgeLogId) {
-                    enqueueAutoRecallJudge(chatId, pendingAutoJudgeLogId);
-                }
-                if (needSilentFallback) {
-                    enqueueSilentTurnExtraction(chatId, messageIndex, msgStamp, source);
-                }
-                if (!msg.is_system && appearingUnseededNpcs.length && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
+                // Resolve ability-based refusals from the character book before
+                // asking for missing evidence. Other profiles follow extraction.
+                const seedFirst = refusedGrantObjects.length > 0;
+                if (!msg.is_system && (seedFirst || !needSilentFallback) && appearingUnseededNpcs.length && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
                     enqueueNpcLoreProfileSync(chatId, appearingUnseededNpcs, messageIndex, {
                         expectedStamp: msgStamp,
                         refusedGrants: refusedGrantObjects
                     });
                 }
-            });
+                if (needSilentFallback) enqueueSilentTurnExtraction(chatId, messageIndex, msgStamp, source);
+                if (pendingAutoJudgeLogId) enqueueAutoRecallJudge(chatId, pendingAutoJudgeLogId);
+                if (silentFailureMatches(getContext(),source,true)) lastSettledReply = source;
+            };
+            receiveTurn = trackHandler(handleReply);
+            eventSource.on(event_types.MESSAGE_RECEIVED, receiveTurn);
         }
 
         if (event_types.MESSAGE_SWIPED) {
-            eventSource.on(event_types.MESSAGE_SWIPED, async (rawIndex) => {
+            eventSource.on(event_types.MESSAGE_SWIPED, trackHandler(async (rawIndex) => {
                 const messageIndex = Number(rawIndex);
                 if (!Number.isInteger(messageIndex) || messageIndex < 0) return;
                 const initCtx = getContext();
@@ -7868,11 +8241,11 @@ jQuery(async () => {
                 if (needSilentSwipeRebuild) {
                     enqueueSilentTurnExtraction(chatId, messageIndex, swipeMsgStamp, source);
                 }
-            });
+            }));
         }
 
         if (event_types.MESSAGE_EDITED) {
-            eventSource.on(event_types.MESSAGE_EDITED, async (rawIndex) => {
+            eventSource.on(event_types.MESSAGE_EDITED, trackHandler(async (rawIndex) => {
                 const messageIndex = Number(rawIndex);
                 if (!Number.isInteger(messageIndex) || messageIndex < 0) return;
                 const initCtx = getContext();
@@ -7932,11 +8305,11 @@ jQuery(async () => {
                 if (needSilentEditRebuild) {
                     enqueueSilentTurnExtraction(chatId, messageIndex, editMsgStamp, source);
                 }
-            });
+            }));
         }
 
         if (event_types.MESSAGE_DELETED) {
-            eventSource.on(event_types.MESSAGE_DELETED, async (arg) => {
+            eventSource.on(event_types.MESSAGE_DELETED, trackHandler(async (arg) => {
                 const initCtx = getContext();
                 const chatId = initCtx?.chatId;
                 if (!chatId) return;
@@ -7947,7 +8320,7 @@ jQuery(async () => {
                 const ctx = getContext();
                 if (!ctx || ctx.chatId !== chatId || activeGraphChatId !== chatId || !Array.isArray(ctx.chat)) return;
                 await reconcileFloors(ctx, true, arg);
-            });
+            }));
         }
 
         if (event_types.CHAT_DELETED) {

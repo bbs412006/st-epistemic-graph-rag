@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import test from 'node:test';
 import { buildSilentTurnExtractionMessages } from '../lore_profile_sync.js';
 import { upgradeHistoryFile } from '../transam_history.js';
+import { upgradeRubyWriting } from '../transam_ruby.js';
 import { patchNarrativePrompts, reviseHaroRule } from '../transam_prompts.js';
 import { patchTransAmPreset } from '../tools/transam_bridge_patch.mjs';
 
@@ -48,7 +49,7 @@ test('P28 共享建图规则可升级，兼容旧版、换行和同长度手改'
     }
 });
 
-test('P29 与静默建图使用同一获知证据、约定更新和伏笔进展协议', () => {
+test('P30 与静默建图使用同一获知证据、约定更新和伏笔进展协议', () => {
     const silent = buildSilentTurnExtractionMessages({personaName:'林舟'})[0].content;
     for (const text of [next, silent]) {
         const schema = JSON.parse(text.split('\n').find(line => /^\{.*"grants":\[/.test(line)));
@@ -75,7 +76,7 @@ test('P29 与静默建图使用同一获知证据、约定更新和伏笔进展�
 // Optional release smoke test. Supply the output first, then any complete
 // original Haro presets. No embedded scripts are executed.
 if (process.argv.length > 3) {
-    test('完整预设从原附件、P27、P28升级与交付件一致，且保留定制', async () => {
+    test('完整预设从原附件、P27、P28、P29 升级与交付件一致，且保留定制', async () => {
         const read = path => fs.readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
         const expected = JSON.parse(read(process.argv[2]));
         const rule = p => p.prompts.find(row => row.identifier === id);
@@ -89,7 +90,12 @@ if (process.argv.length > 3) {
             assert.deepEqual(cli.preset, expected);
             assert.deepEqual(JSON.parse((await upgradeHistoryFile(raw)).json), expected);
             if (rule(input).content !== p28) continue;
-            assert.deepEqual(cli.report.applied, ['P29:knowledge-and-commitments']);
+            const consoleScript = input.extensions.tavern_helper.scripts.find(s => s.content.includes('/* P16-ruby-writing */'));
+            const updated = upgradeRubyWriting(consoleScript.content);
+            const applied = ['P30:scene-review'];
+            if (updated !== consoleScript.content) applied.push('P19:history-owner');
+            assert.deepEqual(cli.report.applied, applied);
+            consoleScript.content = updated;
             rule(input).content = next;
             assert.deepEqual(input, expected);
             rule(input).content = custom;

@@ -900,6 +900,9 @@ function makeMockStorage() {
             recentWindowSize: 16,
             maskAbsentHistory: true,
             autoJudgeRecall: true,
+            // This fixture supplies only a judge, no extraction provider.
+            // Hybrid ordering is exercised in verify_190_sequence.
+            realtimeBuildMode: 'inline',
             transamWindowOwner: 'auto',
             transamArchivePolicy: 'compatible',
             summaryApi: { mode: 'openai-compatible', baseUrl: 'https://judge.test/v1', model: 'auto-judge-m' }
