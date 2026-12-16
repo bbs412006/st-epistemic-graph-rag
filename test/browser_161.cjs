@@ -136,6 +136,23 @@ async function scenario(browser,width) {
         widths.push([name,...metrics]);
         const leaks=metrics.filter(([,client,scroll])=>!client||scroll>client+2);
         if(leaks.length)overflow.push([name,...leaks]);
+        if (!opts.baseline && ['memories','edit','profile','profileHistory','states','wrappedProfile'].includes(name)) {
+            const sizes=await page.evaluate(()=>{
+                const tab=document.querySelector('[data-tabpanel="memories"]');
+                const buttons=[...tab.querySelectorAll('button')].filter(b=>b.offsetHeight);
+                const groups=[...tab.querySelectorAll('.egm-filter-pills,.egm-memory-actions,.egm-npc-meta,[data-wb="npcProfileCard"] .egm-actions')];
+                return {
+                    heights:[...new Set(buttons.map(b=>b.offsetHeight))],
+                    fonts:[...new Set(buttons.map(b=>getComputedStyle(b).fontSize))],
+                    overflow:buttons.filter(b=>b.scrollWidth>b.clientWidth+1 || b.scrollHeight>b.clientHeight+1).map(b=>b.dataset.action),
+                    uneven:groups.filter(g=>g.offsetWidth).filter(g=>{
+                        const widths=[...g.querySelectorAll('button')].map(b=>b.offsetWidth);
+                        return Math.max(...widths)-Math.min(...widths)>1;
+                    }).map(g=>g.className)
+                };
+            });
+            assert.deepEqual(sizes,{heights:[width<=720?38:36],fonts:['13px'],overflow:[],uneven:[]},name);
+        }
         await grab(name);
     }
     async function tab(name){
@@ -146,6 +163,14 @@ async function scenario(browser,width) {
     try{
         await page.setContent(shell);
         await page.addStyleTag({content:css});
+        // Exercise the legacy WebView height fallback on one touch viewport.
+        if (!opts.baseline && width===390) {
+            await page.addStyleTag({content:'textarea[data-profile-field]{field-sizing:fixed !important}'});
+            await page.evaluate(()=>{
+                const supports=CSS.supports.bind(CSS);
+                CSS.supports=(...args)=>args[0]==='field-sizing' ? false : supports(...args);
+            });
+        }
         await page.evaluate(bootstrap,{sources:modules,layout});
         await click('#eg-memory-wand-entry');
         await el('#eg-memory-panel').waitFor();
@@ -191,6 +216,64 @@ async function scenario(browser,width) {
             await click(wb('profileHistoryBox')+' summary');
             assert.match(await el(wb('profileHistory')).innerText(),/借住旅店/);
             await check('profileHistory');
+        }
+        if (!opts.baseline) {
+            // A stored profile must wrap before the first keystroke, even when
+            // its management drawer was hidden at the time of the initial load.
+            const loaded={
+                role:'航运档案管理员，平日负责收集沿岸的水文记录，遇到雾天还要跟随领航员登船，核对每艘渔船的航线和靠岸时间。'.repeat(2),
+                appearance:'右手总握着一本旧航海簿，封面印着编号 '+ 'WX37'.repeat(32) + '。尾',
+                status:'暂住南街的旅店，等下一趟船。'.repeat(8),
+                publicTraits:'Quiet but careful with navigation records. '.repeat(3).trim(),
+                privateTraits:'隐藏线索'+'Q'.repeat(154)+'末尾'
+            };
+            async function expectProfile(expected,stage){
+                const rows=await page.evaluate(async()=>{
+                    await document.fonts.ready;
+                    await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+                    return Array.from(document.querySelectorAll('[data-profile-field]'),n=>({
+                        key:n.dataset.profileField,value:n.value,w:n.clientWidth,h:n.clientHeight,
+                        dx:n.scrollWidth-n.clientWidth,dy:n.scrollHeight-n.clientHeight
+                    }));
+                });
+                assert.deepEqual(Object.fromEntries(rows.map(r=>[r.key,r.value])),expected,stage);
+                for(const r of rows)assert.ok(r.w>0 && r.h>0 && r.dx<=2 && r.dy<=2,
+                    stage+' / '+r.key+' clipped by '+r.dx+' × '+r.dy+' px');
+            }
+            if(mobile)await act('toggleNpcManage');
+            await page.evaluate(p=>demo.g.updateNpcProfile('陆离',p,{floor:59}),loaded);
+            await selectNpc('陆离');
+            if(mobile)await act('toggleNpcManage');
+            await expectProfile(loaded,'loaded');
+            if (mobile) {
+                const info=el(wb('npcCompactSub'));
+                assert.ok((await info.textContent()).includes(loaded.role));
+                assert.ok((await info.textContent()).includes(loaded.status));
+                assert.ok(!(await info.textContent()).includes(loaded.privateTraits));
+                assert.ok(await info.evaluate(n=>n.scrollWidth<=n.clientWidth+1 && n.scrollHeight<=n.clientHeight+1));
+            }
+            await scrollTo(field('profile','appearance'));
+            await check('wrappedProfile');
+            const draft={...loaded,status:'旅店里的密信'+ 'LongUnbrokenID'.repeat(10)+'草稿尾'};
+            await el(field('profile','status')).fill(draft.status);
+            await expectProfile(draft,'input');
+            await page.evaluate(()=>demo.ui.refreshMemoryPanel());
+            await selectNpc('沈星');
+            assert.notEqual(await el(field('profile','privateTraits')).inputValue(),loaded.privateTraits);
+            await selectNpc('陆离');
+            if(mobile){await act('toggleNpcManage');await act('toggleNpcManage')}
+            await expectProfile(draft,'draft restored');
+            const viewport=page.viewportSize();
+            await page.setViewportSize({...viewport,width:mobile?620:390});
+            await expectProfile(draft,'resized');
+            await page.setViewportSize(viewport);
+            await expectProfile(draft,'size restored');
+            await act('saveNpcProfile');
+            await page.waitForFunction(s=>demo.g.getNpcProfile('陆离').status===s,draft.status);
+            await expectProfile(draft,'saved');
+            assert.equal(await page.evaluate(()=>demo.g.getNpcProfileAtFloor('陆离',81).status),loaded.status);
+            await selectNpc('沈星');
+            assert.ok(await el(field('profile','role')).evaluate(n=>n.clientHeight<50),'short profile shrinks again');
         }
         if(testing('saveRoleState')){
             const list=wb('npcRoleStatesList');

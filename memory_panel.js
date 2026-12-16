@@ -350,29 +350,29 @@ function memoriesTabHtml() {
             <div class="egm-settings-grid egm-profile-grid">
               <label class="egm-meta-field">
                 <span>身份 / 职业（公开）</span>
-                <input class="text_pole" type="text" data-profile-field="role" placeholder="如：县高中高二转学生" maxlength="160">
+                <textarea class="text_pole" rows="1" data-profile-field="role" placeholder="如：县高中高二转学生" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="role"></small>
               </label>
               <label class="egm-meta-field">
                 <span>外显特征 / 伤势装束（公开）</span>
-                <input class="text_pole" type="text" data-profile-field="appearance" placeholder="如：左腕系红绳、右肩缠绷带" maxlength="160">
+                <textarea class="text_pole" rows="1" data-profile-field="appearance" placeholder="如：左腕系红绳、右肩缠绷带" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="appearance"></small>
               </label>
               <label class="egm-meta-field">
                 <span>当前处境（公开）</span>
-                <input class="text_pole" type="text" data-profile-field="status" placeholder="如：借住在老茶馆后院" maxlength="160">
+                <textarea class="text_pole" rows="1" data-profile-field="status" placeholder="如：借住在老茶馆后院" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="status"></small>
               </label>
               <label class="egm-meta-field">
                 <span>公开性格 / 社交印象</span>
-                <input class="text_pole" type="text" data-profile-field="publicTraits" placeholder="如：话少警觉、随身带旧相机" maxlength="160">
+                <textarea class="text_pole" rows="1" data-profile-field="publicTraits" placeholder="如：话少警觉、随身带旧相机" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="publicTraits"></small>
               </label>
             </div>
             <label class="egm-meta-field">
-              <span>🔒 内在底细 / 隐藏身份（仅本人视角可见，严格防泄密）</span>
-              <input class="text_pole" type="text" data-profile-field="privateTraits" placeholder="如：暗中调查三年前失踪案真相" maxlength="160">
-                <small class="egm-profile-origin" data-profile-origin="privateTraits"></small>
+              <span>🔒 内在底细 / 隐藏身份（仅本人视角）</span>
+              <textarea class="text_pole" rows="1" data-profile-field="privateTraits" placeholder="如：暗中调查三年前失踪案真相" maxlength="160"></textarea>
+              <small class="egm-profile-origin" data-profile-origin="privateTraits"></small>
             </label>
             <label class="egm-meta-field egm-profile-scope">
               <span>生效范围</span>
@@ -385,7 +385,7 @@ function memoriesTabHtml() {
             <div class="egm-profile-preview" data-wb="profilePreview" aria-live="polite" hidden></div>
             <div class="egm-actions">
               <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="saveNpcProfile">保存档案</button>
-              <button class="menu_button egm-btn-sm" type="button" data-action="seedNpcProfileFromLore" title="仅针对当前角色定向读取角色附带世界书，对齐当前阶段静态骨架">📖 从世界书同步骨架</button>
+              <button class="menu_button egm-btn-sm" type="button" data-action="seedNpcProfileFromLore" title="仅针对当前角色定向读取角色附带世界书，对齐当前阶段静态骨架">从世界书同步</button>
             </div>
             <details class="egm-profile-history" data-wb="profileHistoryBox" hidden>
               <summary>查看档案变更记录</summary>
@@ -490,7 +490,7 @@ function memoriesTabHtml() {
           <div class="egm-filter-pills" role="group" aria-label="筛选记忆类型">
             <button type="button" class="egm-pill-btn ${memoryFilter === 'all' ? 'is-active' : ''}" data-action="setFilter" data-filter="all">全部</button>
             <button type="button" class="egm-pill-btn ${memoryFilter === 'secret' ? 'is-active' : ''}" data-action="setFilter" data-filter="secret">仅秘密 🔒</button>
-            <button type="button" class="egm-pill-btn ${memoryFilter === 'rumor' ? 'is-active' : ''}" data-action="setFilter" data-filter="rumor">传闻与存疑</button>
+            <button type="button" class="egm-pill-btn ${memoryFilter === 'rumor' ? 'is-active' : ''}" data-action="setFilter" data-filter="rumor">传闻/存疑</button>
             <button type="button" class="egm-pill-btn egm-add-fact-toggle" data-action="toggleAddFact" title="为当前角色手动补记一条记忆">＋ 记一条</button>
           </div>
         </div>
@@ -1350,6 +1350,31 @@ const profileLabels = {
 };
 const profileEditors = new WeakMap();
 
+// Older Android WebViews lack field-sizing:content. Only measure visible
+// controls, batching reads so switching profiles doesn't reflow per field.
+function fitProfileFields(fields) {
+    const visible = fields.filter(field => field?.clientWidth > 0);
+    for (const field of visible) field.style.height = 'auto';
+    const heights = visible.map(field => field.scrollHeight + field.offsetHeight - field.clientHeight);
+    visible.forEach((field,i) => { field.style.height = heights[i] + 'px'; });
+}
+
+function bindProfileSizing(card, editor) {
+    if (globalThis.CSS?.supports?.('field-sizing', 'content')) return;
+    const fields = Object.values(editor.inputs);
+    editor.fit = field => fitProfileFields(field ? [field] : fields);
+    if (typeof ResizeObserver === 'undefined') return;
+    // Observe the public column as well as drawer visibility. A layout
+    // change can switch the grid from one to two columns at the same width.
+    let width;
+    editor.observer = new ResizeObserver(([entry]) => {
+        if (entry.contentRect.width === width) return;
+        width = entry.contentRect.width;
+        if (width) editor.fit();
+    });
+    editor.observer.observe(editor.inputs.role || card);
+}
+
 function profileOrigin(change) {
     if (!change) return '';
     const label = ({ story: '剧情', lorebook: '世界书', manual: '手动' })[change.source] || '来源未记录';
@@ -1412,8 +1437,12 @@ function renderProfileEditor(panel, profile, chatId, npcId) {
             if (input) editor.inputs[key] = input;
         }
         profileEditors.set(card, editor);
-        card.addEventListener('input', () => readProfileEdits(card, editor));
+        card.addEventListener('input', event => {
+            if (event?.target?.dataset?.profileField) editor.fit?.(event.target);
+            readProfileEdits(card, editor);
+        });
         card.addEventListener('change', () => readProfileEdits(card, editor));
+        bindProfileSizing(card, editor);
         card.querySelector('[data-wb="profileHistoryMore"]')?.addEventListener('click', () => {
             editor.limit += 20;
             renderProfileChanges(card, editor);
@@ -1427,12 +1456,17 @@ function renderProfileEditor(panel, profile, chatId, npcId) {
     editor.profile = profile;
     if (switched) editor.limit = 20;
     editor.scope.value = draft?.scope || 'current';
+    let changed = switched;
     for (const [field, input] of Object.entries(editor.inputs)) {
         const value = draft?.patch[field] ?? profile[field] ?? '';
-        if (input.value !== value) input.value = value;
+        if (input.value !== value) {
+            input.value = value;
+            changed = true;
+        }
         const source = card.querySelector(`[data-profile-origin="${field}"]`);
         if (source) source.textContent = profileOrigin(editor.timeline?.fields?.[field]);
     }
+    if (changed) editor.fit?.();
     const count = editor.timeline?.changes?.length || 0;
     const meta = card.querySelector('[data-wb="npcProfileMeta"]');
     if (meta) meta.textContent = count ? `${count} 条字段记录` : '可手动填写或从世界书同步';
@@ -1719,9 +1753,9 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             const pieces = [];
             if (profile.role) pieces.push(profile.role);
             if (profile.status) pieces.push(profile.status);
-            if (aliases.length) pieces.push(`别名: ${aliases.slice(0, 2).join('、')}${aliases.length > 2 ? '…' : ''}`);
-            if (abilities.length) pieces.push(`专长: ${abilities.slice(0, 2).join('、')}`);
-            compactSub.textContent = pieces.length ? pieces.join(' · ') : '暂无档案与别名，点右侧可编辑/对齐世界书/合并';
+            if (aliases.length) pieces.push('别名 ' + aliases.join('、'));
+            if (abilities.length) pieces.push('专长 ' + abilities.join('、'));
+            compactSub.textContent = pieces.length ? pieces.join(' · ') : '暂无档案，点「管理」填写';
         }
         renderProfileEditor(panel, profile, inspector.chatId || '', selectedNpcId);
         const seedLoreBtn = panel.querySelector('[data-action="seedNpcProfileFromLore"]');
@@ -2794,6 +2828,7 @@ async function handleClick(event) {
             const drawer = panel?.querySelector('[data-wb="npcManageDrawer"]');
             const btn = panel?.querySelector('[data-wb="npcManageBtn"]');
             if (drawer) drawer.dataset.open = npcManageOpen ? 'true' : 'false';
+            if (npcManageOpen) profileEditors.get(panel?.querySelector('[data-wb="npcProfileCard"]'))?.fit?.();
             if (btn) btn.textContent = npcManageOpen ? '收起 ▴' : '管理 ▾';
             return;
         }
@@ -5308,6 +5343,7 @@ export function openMemoryCenter(initialTab = 'memories') {
             actions?.onPanelStateChange?.(true);
         },
         onClose: () => {
+            profileEditors.get(root()?.querySelector('[data-wb="npcProfileCard"]'))?.observer?.disconnect();
             resetMatrixSession('');
             clearRoleWorkbench();
             matrixDetailChatId = '';

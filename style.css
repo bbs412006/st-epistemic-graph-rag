@@ -458,9 +458,58 @@
     opacity: 0.76;
 }
 
+.eg-memory-panel [data-tabpanel="memories"] {
+    --egm-memory-size: 36px;
+    --egm-memory-gap: 6px;
+    --egm-memory-button: 76px;
+    grid-template-columns: minmax(0, 1fr);
+    overflow-wrap: anywhere;
+}
+
+/* Neutralize host button widths, margins and size transitions in this tab.
+   Retain the theme's colors, the active state and the dashed add controls. */
+.eg-memory-panel [data-tabpanel="memories"] :is(.menu_button, .egm-pill-btn, .egm-npc-pill) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    min-width: 0;
+    max-width: 100%;
+    min-height: var(--egm-memory-size);
+    height: auto;
+    margin: 0;
+    padding: 5px 10px !important;
+    font-family: inherit;
+    font-size: 13px !important;
+    line-height: 1.4;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    border-radius: 8px;
+    transition: background-color .15s, border-color .15s, opacity .15s;
+}
+.eg-memory-panel [data-tabpanel="memories"] .egm-npc-pill {
+    border-radius: 999px;
+    min-width: min(var(--egm-memory-button), 100%);
+}
+.eg-memory-panel [data-tabpanel="memories"] .text_pole {
+    min-width: 0;
+    min-height: var(--egm-memory-size);
+    margin: 0;
+    font: inherit;
+    font-size: 13px;
+    line-height: 1.5;
+    padding: 7px 9px;
+    border-radius: 8px;
+}
+.eg-memory-panel [data-tabpanel="memories"] select.text_pole { padding-inline-end: 22px; }
+.eg-memory-panel [data-tabpanel="memories"] .egm-actions { gap: var(--egm-memory-gap); }
+.eg-memory-panel [data-tabpanel="memories"] :is(.egm-settings-card, .egm-npc-manage-drawer, .egm-memory-list, .egm-inline-edit-box) {
+    grid-template-columns: minmax(0, 1fr);
+}
 .egm-memories-workspace {
     display: grid;
     gap: 10px;
+    grid-template-columns: minmax(0, 1fr);
 }
 
 .egm-npc-pills {
@@ -505,7 +554,7 @@
 
 .egm-npc-meta {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) repeat(2, var(--egm-memory-button));
     gap: 8px;
     align-items: end;
     padding: 10px 12px;
@@ -528,10 +577,6 @@
 .egm-meta-field .text_pole {
     width: 100%;
     min-width: 0;
-}
-
-.egm-meta-save {
-    height: 32px;
 }
 
 .egm-filter-bar {
@@ -668,10 +713,36 @@
 }
 
 .egm-memory-actions {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
+    display: grid;
+    grid-template-columns: repeat(2, var(--egm-memory-button));
+    gap: var(--egm-memory-gap);
     flex: 0 0 auto;
+}
+.eg-memory-panel [data-tabpanel="memories"] :is(.egm-memory-actions, .egm-filter-pills, .egm-npc-meta) button {
+    width: 100% !important;
+    padding-inline: 3px !important;
+}
+.eg-memory-panel [data-tabpanel="memories"] button:is(
+    [data-action="addNpc"], [data-action="toggleNpcManage"], [data-action="memoryPage"],
+    [data-action="mergeNpc"], [data-action="saveEditFact"], [data-action="cancelEditFact"]
+) {
+    min-width: var(--egm-memory-button);
+    padding-inline: 6px !important;
+}
+.egm-add-npc-card [data-wb="newNpcName"] { flex: 1 1 230px; }
+.eg-memory-panel [data-wb="npcProfileCard"] > .egm-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 128px));
+}
+.eg-memory-panel [data-tabpanel="memories"] :is(.egm-rel-form,.egm-cmt-form,.egm-role-state-form) button {
+    grid-column: 1 / -1;
+    justify-self: start;
+    min-width: 128px;
+}
+.egm-memories-workspace .egm-filter-pills {
+    display: grid;
+    grid-template-columns: repeat(4, var(--egm-memory-button));
+    gap: var(--egm-memory-gap);
 }
 
 /* ---- Tab 2: Backfill ---- */
@@ -1119,7 +1190,6 @@
     .egm-notice {
         max-width: min(220px, 60vw);
     }
-    .egm-npc-meta,
     .egm-radio-cards,
     .egm-settings-grid,
     .egm-settings-nums,
@@ -1135,14 +1205,6 @@
     .egm-model-row .egm-fetch-models-btn {
         width: 100% !important;
         justify-content: center;
-    }
-    .egm-memory-card {
-        flex-direction: column;
-    }
-    .egm-memory-actions {
-        flex-direction: row;
-        width: 100%;
-        justify-content: flex-end;
     }
     .egm-backup-bar {
         flex-direction: column;
@@ -1970,6 +2032,8 @@
 }
 .egm-alias-cand-chip {
     display: inline-flex;
+    max-width: 100%;
+    flex-wrap: wrap;
     align-items: center;
     gap: 5px;
     padding: 2px 7px;
@@ -2684,6 +2748,7 @@
     align-items: flex-start;
     gap: 6px;
 }
+.eg-memory-panel[data-ui-layout="compact"] .egm-npc-pills { flex: 1 1 auto; min-width: 0; }
 
 .eg-memory-panel[data-ui-layout="compact"] .egm-npc-pill {
     max-width: 100%;
@@ -2700,7 +2765,7 @@
 
 .egm-npc-compact-bar {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
     gap: 10px;
     padding: 8px 11px;
@@ -2710,12 +2775,12 @@
 }
 
 .egm-npc-compact-info {
-    display: flex;
-    align-items: baseline;
-    gap: 8px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 3px;
     min-width: 0;
     flex: 1 1 auto;
-    overflow: hidden;
+    overflow-wrap: anywhere;
 }
 
 .egm-npc-compact-name {
@@ -2727,10 +2792,9 @@
 
 .egm-npc-compact-sub {
     font-size: 12px;
-    opacity: 0.72;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    line-height: 1.5;
+    opacity: .82;
+    white-space: normal;
     min-width: 0;
 }
 
@@ -3094,9 +3158,6 @@
         white-space: normal;
         overflow-wrap: anywhere;
     }
-    .eg-memory-panel[data-ui-layout="compact"] .egm-memory-actions {
-        flex-wrap: wrap;
-    }
     .eg-memory-panel[data-ui-layout="compact"] .egm-memory-card {
         padding: 9px 11px;
         gap: 8px;
@@ -3328,6 +3389,23 @@
     grid-template-columns: minmax(0, 1fr);
     overflow-wrap: anywhere;
 }
+.egm-profile-grid { align-items: start; }
+.eg-memory-panel [data-wb="npcProfileCard"] .egm-meta-field {
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    line-height: 1.5;
+}
+.eg-memory-panel textarea[data-profile-field] {
+    display: block;
+    field-sizing: content;
+    height: auto;
+    max-height: none;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    resize: none;
+    overflow: hidden;
+    transition: border-color .15s, background-color .15s;
+}
 .eg-memory-panel .egm-profile-origin:empty { display: none; }
 .eg-memory-panel .egm-profile-origin,
 .eg-memory-panel .egm-profile-scope small,
@@ -3362,10 +3440,8 @@
 }
 .eg-memory-panel .egm-profile-history small { display: inline-block; margin-inline-start: 5px; }
 @media (max-width: 720px) {
-    .eg-memory-panel [data-wb="npcProfileCard"] .menu_button,
-    .eg-memory-panel [data-wb="npcProfileCard"] select,
     .eg-memory-panel .egm-profile-history summary {
-        min-height: 42px;
+        min-height: var(--egm-memory-size);
         white-space: normal;
     }
     .eg-memory-panel .egm-profile-history small { display: block; margin: 0; }
@@ -3643,10 +3719,6 @@
 .egm-role-state-form .egm-meta-field,
 .egm-role-state-form .text_pole { min-width: 0; width: 100%; }
 .egm-role-state-wide { grid-column: 1 / -1; }
-@media (max-width: 640px) {
-    .eg-memory-panel [data-wb="npcRoleStatesBox"] .menu_button { min-height: 38px; }
-}
-
 /* Keep mobile browsing bounded even on very long chats. */
 .eg-memory-panel .egm-memory-paging {
     display: flex;
@@ -3658,22 +3730,39 @@
     flex-wrap: wrap;
 }
 .eg-memory-panel .egm-memory-paging[hidden] { display: none; }
-.eg-memory-panel .egm-memory-paging .menu_button { min-height: 38px; }
 .eg-memory-panel .egm-memory-card:focus-within {
     border-color: color-mix(in srgb, var(--egm-accent) 65%, var(--egm-border));
 }
-@media (max-width: 540px) {
+@media (max-width: 720px) {
+    .eg-memory-panel [data-tabpanel="memories"] {
+        --egm-memory-size: 38px;
+        --egm-memory-button: 70px;
+    }
+    .eg-memory-panel .egm-npc-meta { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .eg-memory-panel .egm-npc-meta label { grid-column: 1 / -1; }
+    .eg-memory-panel [data-wb="npcProfileCard"] > .egm-actions { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .eg-memory-panel .egm-npc-merge-row { gap: var(--egm-memory-gap); }
+    .eg-memory-panel .egm-merge-label { flex-basis: 100%; }
+    .eg-memory-panel .egm-merge-select { flex-basis: 0; max-width: none; }
     .eg-memory-panel .egm-memory-card {
         flex-direction: column;
     }
     .eg-memory-panel .egm-memory-main { width: 100%; }
-    .eg-memory-panel .egm-memory-actions {
-        display: flex;
+    .eg-memory-panel .egm-memory-actions,
+    .eg-memory-panel .egm-memories-workspace .egm-filter-pills {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
         width: 100%;
-        flex-wrap: wrap;
-        justify-content: flex-end;
     }
-    .eg-memory-panel .egm-memory-actions .menu_button { min-height: 38px; }
+    .eg-memory-panel .egm-filter-bar { flex-direction: column; align-items: stretch; }
+    .eg-memory-panel .egm-search-input { flex: none; }
+}
+@media (max-width: 345px) {
+    .eg-memory-panel [data-tabpanel="memories"] { --egm-memory-button: 64px; }
+    .eg-memory-panel [data-tabpanel="memories"] .egm-npc-pill { padding-inline: 6px !important; }
+    .eg-memory-panel .egm-memory-actions,
+    .eg-memory-panel .egm-memories-workspace .egm-filter-pills {
+        grid-template-columns: repeat(2,minmax(0,1fr));
+    }
 }
 .eg-memory-panel[data-ui-layout="classic"] .egm-header-right { min-width: min-content; }
 
