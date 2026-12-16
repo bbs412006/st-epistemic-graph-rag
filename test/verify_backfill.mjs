@@ -229,6 +229,43 @@ assert.throws(() => decodeBatch(JSON.stringify({
     assert.equal(repairUnescapedInnerQuotes('{"a":"x"y"z"}'), '{"a":"x\\"y\\"z"}');
 }
 
+// Only an assistant greeting can use untagged prose, never the first ordinary reply.
+{
+    const filter = { includeTags: 'story', includeRegex: '正文【(.*?)】', excludeTags: 'private', excludeRegex: '删掉' };
+    const opening = {
+        name: '旁白',
+        mes: '<!--<story>标签示例</story>--><think>草稿</think>灯亮了。删掉<private>私密</private>'
+            + '<ta_record>摘要</ta_record>[tw_record]摘要[/tw_record]<ta_graph_delta>增量</ta_graph_delta>'
+            + '<script>不执行</script><ta_status>未闭合状态栏',
+    };
+    const diagnostics = {};
+    const plan = (row, storyFilter = filter) => planSources({ chat: [row] }, '', null, false, { storyFilter });
+    const sources = planSources({ chat: [opening, { mes: '灯亮了。' }] }, '', null, false, { storyFilter: filter, diagnostics, rawFirst: true });
+    assert.deepEqual(sources.map(s => [s.refs[0][0], s.text]), [[0, '旁白：灯亮了。']]);
+    assert.equal(diagnostics.summary, '1 条助手消息未命中正文包含规则（#1）');
+    const preview = previewBackfillFloor(opening, filter, 0);
+    assert.equal(preview.text, '灯亮了。');
+    assert.equal(preview.raw, opening.mes);
+    assert.equal(preview.filterSignature, diagnostics.storyFilterSignature);
+    assert.equal(previewBackfillFloor({ mes: '无标签。' }, { includeRegex: '正文【(.*?)】' }, 0).status, 'opening');
+    for (const mes of ['前缀<story>故事</story>后缀', '前缀正文【故事】后缀']) {
+        assert.equal(plan({ ...opening, mes })[0].text, '旁白：故事');
+    }
+    for (const mes of ['<ta_record>小总结</ta_record>', '删掉<private>私密</private>',
+        '不能用前缀<story> </story>', '不能用前缀<story>删掉</story>']) {
+        assert.deepEqual(plan({ mes }), []);
+        assert.equal(previewBackfillFloor({ mes }, filter, 0).text, '');
+    }
+    const compact = { mes: '折叠占位', extra: { transam_history_window: { compact: '折叠占位' } } };
+    assert.deepEqual(plan(compact), []);
+    assert.equal(previewBackfillFloor(compact, filter, 0).status, 'compact_only');
+    for (const flags of [{ is_user: true }, { is_hidden: true }, { is_system: true }, { extra: { manual_hidden: true } }]) {
+        assert.deepEqual(plan({ ...opening, ...flags }), []);
+    }
+    assert.equal(previewBackfillFloor(opening, { includeRegex: '/(/' }, 0).status, 'invalid_rule');
+    assert.throws(() => plan(opening, { excludeRegex: '/(/' }), { code: 'INVALID_STORY_FILTER' });
+}
+
 // v0.8.5: story-only extraction rules, skip diagnostics, floor preview, and boundary handling
 {
     const storyChat = [

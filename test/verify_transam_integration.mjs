@@ -26,4 +26,6 @@ console.log('[PASS] TRANS-AM original-first repair, exact floor, archive diagnos
 
 const unknown={type:'normal',messages:[{role:'system',content:'[TRANS-AM CHAT EVENT ARCHIVE]\nTRANS-AM\n\n未识别的全局总结秘密。\n\n【当前未决定事项】\n后续安排'}]};
 const unknownReport=await filterConvertedArchive(unknown,ctx,g,{strictArchive:true,requireKnowledge:true});assert.equal(unknownReport.unknownArchive,true);assert.ok(!unknown.messages[0].content.includes('全局总结秘密'));assert.ok(unknown.messages[0].content.includes('后续安排'));
-const fallback=planSources(ctx,name,book,false,{rawFirst:true,storyFilter:{includeTags:'story'}});assert.equal(fallback.length,0,'explicit story filter exclusion does not reintroduce summary');
+const fallback=planSources(ctx,name,book,false,{rawFirst:true,storyFilter:{includeTags:'story'}});
+assert.deepEqual(fallback.map(s => [s.refs[0][0],s.book,s.text]), [[0,'','旁白：沈星亲手接过玉佩。']],
+    'only the original opening survives the include miss, without reintroducing the aggregate summary');

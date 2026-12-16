@@ -11,13 +11,13 @@ import { mapReceipts } from './recall_counts.js';
 // 0 是首个分支，null 表示本楼没有配对的用户消息，旧备份缺少字段则保持缺省。
 function revisionFields(ev) {
     const result = {};
-    for (const key of ['swipe', 'userSwipe', 'segmentIndex']) {
+    for (const key of ['swipe', 'userSwipe', 'segmentIndex', 'refusedGrantCount']) {
         if (Number.isInteger(ev[key]) && ev[key] >= 0) result[key] = ev[key];
     }
-    for (const key of ['userStamp', 'deltaStamp', 'inlineStamp', 'proseStamp', 'segmentOf']) {
+    for (const key of ['userStamp', 'deltaStamp', 'inlineStamp', 'proseStamp', 'segmentOf', 'reviewFilter']) {
         if (typeof ev[key] === 'string') result[key] = ev[key];
     }
-    for (const key of ['coverageComplete', 'silent', 'partialDelta', 'metadataOnly', 'presetCalendar', 'manual']) {
+    for (const key of ['coverageComplete', 'silent', 'partialDelta', 'metadataOnly', 'presetCalendar', 'manual', 'noNewFacts', 'incompleteExtraction']) {
         if (typeof ev[key] === 'boolean') result[key] = ev[key];
     }
     if (ev.userStamp === null) result.userStamp = null;

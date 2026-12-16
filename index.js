@@ -27,8 +27,11 @@ import {
     planTransamGapSources,
     assessFloorsRealtimeCoverage,
     buildFloorCoverageIndex,
-    effectiveRealtimeFloors,
-    completeBackfillUnit,
+    reviewRealtime,
+    replyStatus,
+    floorStatusLists,
+    backfillUnitStatus,
+    settledUnit,
     mergeBackfillItem,
     applyCommitmentChanges,
     applyBackfillCommitments,
@@ -177,8 +180,8 @@ function recordRecallLog(chatId, payload) {
 
 function recordMarkupReport(chatId, floor, report, sourceLabel = '实时建图') {
     if (!memoryLogStore || !report) return;
-    if (report.ingestedFacts || report.refusedGrants || report.commitmentUpdatedCount) {
-        const parts = [`写入 ${report.ingestedFacts || 0} 条事实`];
+    if (report.ingestedFacts || report.refusedGrants || report.commitmentUpdatedCount || report.noNewFacts) {
+        const parts = [report.noNewFacts ? '无新增事实' : `写入 ${report.ingestedFacts || 0} 条事实`];
         if (Array.isArray(report.participants) && report.participants.length) {
             parts.push(`在场：${report.participants.slice(0, 5).join('、')}`);
         }
@@ -198,6 +201,7 @@ function recordMarkupReport(chatId, floor, report, sourceLabel = '实时建图')
             summary: parts.join(' · '),
             stats: {
                 ingestedFacts: report.ingestedFacts || 0,
+                ...(report.noNewFacts && { noNewFacts: true }),
                 refusedGrants: report.refusedGrants || 0
             }
         });
@@ -296,7 +300,7 @@ function stageSilentRecovery(source, settings = getSettings()) {
         (settings.summaryApi?.mode || 'tavern') === 'tavern' ||
         !silentFailureMatches(getContext(), source)) return false;
     const row = getContext().chat[source.floor];
-    if (!extractQueryFloorText(row, currentStoryFilter(settings)).text.trim()) return false;
+    if (!extractQueryFloorText(row, currentStoryFilter(settings), source.floor).text.trim()) return false;
     interruptedTurns.set(source.floor, source);
     return true;
 }
@@ -446,7 +450,7 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
         : '';
     // 修复 #17：严格遵守正文提取规则；规则过滤结果为空时绝不回退发送被排除的原始正文
     const encounterText = rawMsg
-        ? (extractQueryFloorText({ is_user: Boolean(ctx.chat?.[floorIndex]?.is_user), mes: rawMsg }, currentStoryFilter(s))?.text || '')
+        ? (extractQueryFloorText({ is_user: Boolean(ctx.chat?.[floorIndex]?.is_user), mes: rawMsg }, currentStoryFilter(s), floorIndex)?.text || '')
         : '';
 
     let extracted = null;
@@ -508,6 +512,16 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
             if (forThisNpc.length > 0) {
                 const stillRefused = graph.applyGrants(forThisNpc);
                 retriedGranted = Math.max(0, forThisNpc.length - stillRefused.length);
+                const turn = realtimeEventAt(graph, floorIndex);
+                if (turn?.refusedGrantCount && turn.floorStamp === expectedStamp) {
+                    turn.refusedGrantCount = Math.max(0, turn.refusedGrantCount - retriedGranted);
+                    if (!turn.refusedGrantCount && turn.coverageComplete &&
+                        matchesTurn(turn, silentSource(ctx, floorIndex, true))) {
+                        for (const floor of turn.coveredPairFloors || []) {
+                            if (ctx.chat[floor]) graph.coveredFloors.set(floor, floorStamp(ctx.chat[floor]));
+                        }
+                    }
+                }
             }
         }
         if (upd.changed || retriedGranted > 0) {
@@ -677,7 +691,8 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
 
         const rawAssistant = rowData(msg).text;
         const filter = currentStoryFilter(s);
-        const assistantProse = extractQueryFloorText({ is_user: false, mes: rawAssistant }, filter)?.text || '';
+        const reviewedBody = extractQueryFloorText({ is_user: false, mes: rawAssistant }, filter, messageIndex);
+        const assistantProse = reviewedBody?.text || '';
         if (!assistantProse.trim()) return;
         const prevUserFloor = source.userStamp ? messageIndex - 1 : null;
         const prevMsg = prevUserFloor !== null ? ctx.chat[prevUserFloor] : null;
@@ -752,6 +767,8 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
                     stamp: expectedStamp,
                     rawChat: liveCtx.chat,
                     overrideCoveredFloors: exactCoveredFloors,
+                    reviewFilter: reviewedBody.filterSignature,
+                    truncated: assistantTruncated || userTruncated,
                     silent: true,
                     source,
                     cardTitle: activeCardTitleForFilter(liveCtx),
@@ -850,7 +867,7 @@ function resolveLiveReplyProseForLog(ctx, entry, settings = getSettings()) {
     if (!msg || msg.is_user) return fallback;
     const raw = rowData(msg).text;
     if (!String(raw).trim()) return fallback;
-    const extracted = extractQueryFloorText({ is_user: false, mes: raw }, currentStoryFilter(settings));
+    const extracted = extractQueryFloorText({ is_user: false, mes: raw }, currentStoryFilter(settings), entry.floor);
     const prose = String(extracted?.text || '').trim();
     return prose || fallback;
 }
@@ -989,7 +1006,7 @@ function settlePendingRecallFallback(sourceEvent, rawCandidateIdx = null) {
 
     const msg = ctx.chat[matchedFloor];
     const messageText = rowData(msg).text;
-    const extracted = extractQueryFloorText({ is_user: false, mes: messageText }, currentStoryFilter(s));
+    const extracted = extractQueryFloorText({ is_user: false, mes: messageText }, currentStoryFilter(s), matchedFloor);
     const prose = extracted?.text || '';
     captured.replySettled = true;
     if (captured.recallLogId && prose) {
@@ -1797,6 +1814,20 @@ function matchesTurn(event, source) {
         event.userStamp === source.userStamp && event.userSwipe === source.userSwipe;
 }
 
+// Check the original response before filling in omitted presence or merging
+// continuations. P29 explicitly asks for all four arrays on a quiet turn.
+function confirmsNoNewFacts(payload, silent = false) {
+    const empty = value => Array.isArray(value) && value.length === 0;
+    const roster = value => Array.isArray(value) && value.every(name => typeof name === 'string' && name.trim());
+    if (!empty(payload.facts) || !empty(payload.grants) ||
+        (payload.personaGrants !== undefined && !empty(payload.personaGrants)) ||
+        (payload.commitments !== undefined && !empty(payload.commitments)) ||
+        (payload.present !== undefined && !roster(payload.present)) ||
+        (payload.userPresent !== undefined && !roster(payload.userPresent))) return false;
+    if (payload.noNewFacts !== undefined) return payload.noNewFacts === true;
+    return silent || (roster(payload.present) && roster(payload.userPresent));
+}
+
 async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph, options = {}) {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
     const idMap = options.idMap instanceof Map ? options.idMap : new Map();
@@ -1817,6 +1848,11 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
     const protagonist = targetGraph.personas?.get(protagonistId);
     const asPersona = name => targetGraph.resolvePersonaId?.(name, messageId);
     const rawFacts = Array.isArray(payload.facts) ? payload.facts : [];
+    const noNewFacts = !options.partialDelta && !options.truncated &&
+        (options.personaParts ? options.personaParts.every(part => confirmsNoNewFacts(part.payload)) :
+            confirmsNoNewFacts(payload, options.silent));
+    const reviewFilter = noNewFacts ? options.reviewFilter ??
+        extractQueryFloorText({ mes: options.sourceText || '' }, currentStoryFilter()).filterSignature : null;
     // A model can quote a whole paragraph (including an inner panel) as
     // witnessed evidence. Such a panel is never part of a shared fact.
     const usableFacts = rawFacts.filter(f => typeof f?.content === 'string')
@@ -1850,7 +1886,7 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
         const hasChanges = Array.isArray(changes) && changes.length;
         if (!hasClaims && !part.payload?.grants?.length && !hasChanges) continue;
         const text = stripPrivatePanels(normalizeTransAmStoryMarkup(part.prose || ''));
-        const body = extractQueryFloorText({ mes:text }, currentStoryFilter());
+        const body = extractQueryFloorText({ mes:text }, currentStoryFilter(), messageId);
         const prose = body.status === 'invalid_rule_fallback' ? '' :
             body.text.replace(/<!--[\s\S]*?(?:-->|$)/g,'').replace(/<[^>]*>/g,'\n');
         if (hasChanges && body.status !== 'invalid_rule_fallback') commitments.push({i,changes,prose,ids:part.ids});
@@ -1876,16 +1912,19 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
         // An edit can negate a witness without changing the model's JSON.
         // Keep the original signature when no grants contradict their source.
         mes: JSON.stringify([payload, options.operations || [], ...(sceneTime ? [sceneTime] : []), ...(segments || []), ...stateParts, ...personalStamps,
-            ...(conflicts.size ? [[...conflicts.keys()]] : [])])
+            ...(conflicts.size ? [[...conflicts.keys()]] : []),
+            ...(noNewFacts ? [{ reviewFilter, silent: !!options.silent, stamp: options.stamp }] : [])])
     });
     if (existing?.deltaStamp === deltaStamp) {
         if (options.partialDelta && !existing.silent) {
             existing.partialDelta = true;
+            delete existing.noNewFacts;
             existing.coverageComplete = false;
             for (const idx of existing.coveredPairFloors || []) targetGraph.coveredFloors.delete(idx);
             existing.coveredPairFloors = [];
         }
-        if (options.report) options.report.hadDelta = !existing.partialDelta && (!existing.metadataOnly || existing.silent === true);
+        if (options.report) options.report.hadDelta = !existing.partialDelta &&
+            (!existing.metadataOnly || existing.silent === true || (existing.noNewFacts && payload.noNewFacts === true));
         if (row && options.stamp && existing.floorStamp !== options.stamp) {
             existing.floorStamp = options.stamp;
             for (const id of existing.segmentIds || []) {
@@ -1978,7 +2017,9 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
     // Presence, commitments and profiles still matter on a quiet turn. They are not evidence
     // that the narrative and the preceding player input can now be omitted.
     const complete = !options.partialDelta && normalizedFacts.length > 0 && normalizedFacts.length === rawFacts.length;
-    const coveredPairFloors = !complete ? [] : Array.isArray(options.overrideCoveredFloors)
+    const invalidGrants = rawGrants.length !== normalizedGrants.length ||
+        (payload.grants !== undefined && !Array.isArray(payload.grants));
+    const coveredPairFloors = !complete || invalidGrants ? [] : Array.isArray(options.overrideCoveredFloors)
         ? [...options.overrideCoveredFloors]
         : (row?.is_system && canReadRealtimeReply(row, true) ? [messageId]
             : (rawChat ? findRealtimeCoveredFloors(rawChat, messageId) : []));
@@ -2014,6 +2055,8 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
             inlineStamp: inlineSignature(sourceText),
             proseStamp: proseSignature(sourceText),
             ...(options.partialDelta && { partialDelta: true }),
+            ...(noNewFacts && { noNewFacts: true, reviewFilter }),
+            ...((options.truncated || invalidGrants) && { incompleteExtraction: true }),
             swipe: row?.swipe_id ?? 0,
             ...player,
             ...(options.silent && { silent: true }),
@@ -2047,7 +2090,8 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
         }
     });
     if (refused === null) return false;
-    if (rawChat) {
+    if (refused.length) events.get(eventId).refusedGrantCount = refused.length;
+    if (rawChat && !refused.length) {
         for (const idx of coveredPairFloors) {
             const m = rawChat[idx];
             if (m) targetGraph.coveredFloors.set(idx, floorStamp(m));
@@ -2159,7 +2203,8 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
         });
     }
     if (options.report && typeof options.report === 'object') {
-        options.report.hadDelta = complete;
+        options.report.noNewFacts = noNewFacts;
+        options.report.hadDelta = complete || (noNewFacts && (options.silent || payload.noNewFacts === true));
         options.report.ingestedFacts = (options.report.ingestedFacts || 0) + normalizedFacts.length;
         options.report.refusedGrants = (options.report.refusedGrants || 0) + refused.length + conflicts.size;
         // Only ability-based refusals can be retried after lorebook sync.
@@ -2185,6 +2230,7 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
 function combineTurnDeltas(parts, segments) {
     if (parts.length === 1) return parts[0].payload;
     const combined = { facts: [], grants: [], present: [], userPresent: [], profilePatches: [], aliases: {} };
+    if (parts.every(part => part.payload.noNewFacts === true)) combined.noNewFacts = true;
     const presence = detectTransAmPresence(getContext(), globalThis);
     const presetCalendar = usesTransAmCalendar(presence);
     const known = new Map();
@@ -2271,6 +2317,7 @@ function readTurnDeltas(cleanedText) {
                 (['facts','present','participants','grants','personaGrants','trackedNpcs','profilePatches','relations','commitments','roleStates']
                     .some(key => Array.isArray(payload[key])) || (payload.profilePatches && typeof payload.profilePatches === 'object'));
             if (!valid) { partial = true; continue; }
+            if (!match[2]) partial = true;
             const end = match.index + match[0].length;
             const prose = cleanedText.slice(parts.at(-1)?.end || 0, match.index);
             parts.push({ payload, end, prose });
@@ -2292,7 +2339,7 @@ function readTurnDeltas(cleanedText) {
         }
         const tail = cleanedText.slice(parts.at(-1).end);
         if (extractQueryFloorText({ mes: tail }).text.replace(/<[^>]*>/g, '').trim()) partial = true;
-        if (parts.length > 1 && parts.some(part => !part.payload.facts?.length)) partial = true;
+        if (parts.length > 1 && parts.some(part => !part.payload.facts?.length && !confirmsNoNewFacts(part.payload))) partial = true;
     }
     return { parts, partial };
 }
@@ -2325,7 +2372,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
             if (!part.prose || !Array.isArray(part.payload?.beliefs) || !part.payload.beliefs.length ||
                 getSettings().recallV2?.theoryOfMind === false) continue;
             const body = stripPrivatePanels(normalizeTransAmStoryMarkup(part.prose));
-            const selected = extractQueryFloorText({ mes: body }, currentStoryFilter());
+            const selected = extractQueryFloorText({ mes: body }, currentStoryFilter(), messageId);
             if (selected.status === 'invalid_rule_fallback') continue;
             part.beliefBody = selected.text.replace(/<!--[\s\S]*?(?:-->|$)/g, '').replace(/<[^>]+>/g, '\n');
             beliefProofs.push([i, floorStamp({ mes: part.beliefBody }), part.payload.beliefs.slice(0, 6)]);
@@ -2339,7 +2386,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
             const changes = part.payload.roleStates;
             if (!Array.isArray(changes) || !changes.length || !part.prose) continue;
             const body = stripPrivatePanels(normalizeTransAmStoryMarkup(part.prose));
-            const selected = extractQueryFloorText({ mes:body }, currentStoryFilter());
+            const selected = extractQueryFloorText({ mes:body }, currentStoryFilter(), messageId);
             if (selected.status === 'invalid_rule_fallback') continue;
             const prose = selected.text.replace(/<!--[\s\S]*?(?:-->|$)/g,'').replace(/<[^>]+>/g,'\n');
             stateParts.push({ segment, changes, prose });
@@ -2505,7 +2552,7 @@ function buildCleanQuery(chat, floors, npc, isSceneMode = false, storyFilter = n
     for (let i = chat.length - 1; i >= 0 && lines.length < 2; i--) {
         if (chat[i]?.is_system) continue;
         if (!isSceneMode && npc && isKnownAbsent(npc, floors[i])) continue;
-        const resolved = extractQueryFloorText(chat[i], filter);
+        const resolved = extractQueryFloorText(chat[i], filter, floors[i]);
         const cleaned = resolved.text;
         if (cleaned) lines.unshift(cleaned);
     }
@@ -3986,7 +4033,9 @@ function inspectBackfillSources(ctx, bookName, book, mode, snapshot, attemptedKe
     const units = onlyBook ? books : mode === 'transam_gaps'
         ? planTransamGapSources(ctx, bookName, book, snapshot, { storyFilter, requireKnowledge: true, diagnostics, index, attemptedKeys })
         : planSources(ctx, bookName, book, false, { rawFirst: true, storyFilter, diagnostics });
-    const realtime = onlyBook ? new Set() : effectiveRealtimeFloors(snapshot, chat, { storyFilter, index });
+    const branch = onlyBook ? null : reviewRealtime(snapshot, chat, index, storyFilter);
+    const realtime = branch?.floors || new Set();
+    const pieces = new Map();
     const pending = new Set();
     for (const jobs of [silentExtractJobs, deferredSilentJobs]) {
         for (const job of jobs.values()) {
@@ -4003,7 +4052,13 @@ function inspectBackfillSources(ctx, bookName, book, mode, snapshot, attemptedKe
         // A summary can cite both sides of a turn. Keep the full refs on
         // the source for validation, but count only extraction targets.
         const targets = onlyBook ? source.refs : source.refs.filter(([floor]) => !chat[floor]?.is_user);
-        if (targets.every(([floor]) => realtime.has(floor)) || completeBackfillUnit(snapshot, source, index)) {
+        const status = backfillUnitStatus(snapshot, source, index);
+        if (!source.book) {
+            const floor = targets[0]?.[0];
+            if (!pieces.has(floor)) pieces.set(floor, []);
+            pieces.get(floor).push(status);
+        }
+        if (targets.every(([floor]) => realtime.has(floor) || branch?.noFacts.has(floor)) || settledUnit(status)) {
             for (const [floor] of targets) covered.add(floor);
             continue;
         }
@@ -4043,7 +4098,24 @@ function inspectBackfillSources(ctx, bookName, book, mode, snapshot, attemptedKe
         else userFloors.push(i);
     }
     const sorted = floors => [...floors].sort((a, b) => a - b);
+    const states = new Map();
+    if (branch) {
+        for (const floor of new Set([...covered, ...missing])) {
+            if (chat[floor]?.is_user) continue;
+            const parts = pieces.get(floor);
+            // An archive fallback may be the only available source.
+            const state = !parts && !missing.has(floor) ? 'completed' : replyStatus(branch, floor, parts);
+            states.set(floor, state);
+            // A summary may also cite an already reviewed neighbour. Its
+            // stamp still belongs in refs, but it is not another missing row.
+            if (settledUnit(state)) {
+                missing.delete(floor);
+                covered.add(floor);
+            }
+        }
+    }
     const preview = {
+        ...floorStatusLists(states),
         totalFloors: chat.length, plannedFloors: sorted(missing), staleFloors: sorted(stale),
         coveredFloors: sorted(covered).filter(i => !missing.has(i)), pendingFloors: sorted(pending),
         hiddenFloors: sorted(hidden), userFloors, emptyFloors: empty, archiveUnits: planned.filter(s => s.book).length
@@ -4154,7 +4226,7 @@ async function startBackfill(mode = 'gap') {
     let stagnantHeadCount = 0;
     const skippedKeys = new Set();
     const attemptedKeys = new Set();
-    let emptyCount = 0, partialCount = 0;
+    let emptyCount = 0, partialCount = 0, noFactsCount = 0;
     let skippedRefusedCount = 0;
     const presetCalendar = usesTransAmCalendar();
     const timeAnchor = graph.ensureBaselineTimeAnchor(getContext()?.chat || [], presetCalendar);
@@ -4286,16 +4358,29 @@ async function startBackfill(mode = 'gap') {
                 const staged = new LongTermEpistemicGraph(embedder);
                 staged.deserialize(graph.serialize({ binaryEmbeddings: true }));
                 retireBackfillEvents(staged, obsolete);
-                let confirmed = 0, partial = 0, empty = 0;
+                let confirmed = 0, partial = 0, empty = 0, quiet = 0;
                 for (const item of decoded) {
                     const id = item.event.id;
                     const source = batch.find(s => s.key === id);
                     if (!source) throw Error('来源已变化，请重新回填');
                     if (!source.book) item.event.backfill.swipe = source.swipe;
-                    if (!item.facts.length) { empty++; continue; }
+                    if (!item.facts.length) {
+                        const prior = staged.events.get(id)?.backfill;
+                        // Store only the receipt. A second empty answer must
+                        // never replace a real fact or its author edits.
+                        if (!source.book && (!prior || prior.attemptOnly || prior.sourceDeleted)) {
+                            if (prior?.sourceDeleted) retireBackfillEvents(staged, new Set([id]));
+                            const receipt = item.event.backfill;
+                            if (receipt.noNewFacts) quiet++;
+                            else { receipt.attemptOnly = true; empty++; }
+                            staged.events.set(id, { id, messageId: item.event.messageId, backfill: receipt });
+                        } else empty++;
+                        continue;
+                    }
                     // A retired source with the same storage key must not be
                     // resurrected by a new response. Live partials are additive.
-                    if (staged.events.get(id)?.backfill?.sourceDeleted) retireBackfillEvents(staged, new Set([id]));
+                    const priorReceipt = staged.events.get(id)?.backfill;
+                    if (priorReceipt?.sourceDeleted || priorReceipt?.attemptOnly) retireBackfillEvents(staged, new Set([id]));
                     const previous = staged.events.has(id) ? staged.serialize({ binaryEmbeddings: true }) : null;
                     item.event.backfill.usable = true;
                     const merged = mergeBackfillItem(staged, item, getContext()?.chat);
@@ -4340,6 +4425,7 @@ async function startBackfill(mode = 'gap') {
                 if (getContext()?.chatId === chatId && activeGraphChatId === chatId) graph.deserialize(data);
                 for (const { event } of decoded) attemptedKeys.add(backfillAttemptId(verifiedByKey.get(event.id)));
                 completed += confirmed;
+                noFactsCount += quiet;
                 emptyCount += empty;
                 partialCount += partial;
                 if (mounted) updateStatus();
@@ -4364,17 +4450,19 @@ async function startBackfill(mode = 'gap') {
             partialCount && `未完整验证 ${partialCount} 个`,
             skippedRefusedCount && `跳过拒答 ${skippedRefusedCount} 个`,
         ].filter(Boolean);
-        const summary = `已核验 ${completed} 个来源` + (details.length ? '，' + details.join('，') + '，可再次补缺' : '');
+        const summary = `已核验 ${completed + noFactsCount} 个来源` +
+            (noFactsCount ? `，其中 ${noFactsCount} 个确认无新增事实` : '') +
+            (details.length ? '，' + details.join('，') + '，可再次补缺' : '');
         setProgress(onlyBook && !bookName ? '当前聊天没有绑定大总结世界书，可选择智能补缺' : '回填结束，' + summary);
-        if (completed || details.length) {
+        if (completed || noFactsCount || details.length) {
             recordMemoryOp(chatId, {
                 opType: 'backfill',
                 title: `老存档回填完成（${mode}）`,
                 summary: summary + finalSkipSuffix,
-                stats: { mode, completed, emptyCount, partialCount, skippedRefusedCount, aborted: false }
+                stats: { mode, completed, noFactsCount, emptyCount, partialCount, skippedRefusedCount, aborted: false }
             });
         }
-        return { succeeded: true, aborted: false, completed, emptyCount, partialCount, skippedRefusedCount, remainingSources: lastPlannedCount };
+        return { succeeded: true, aborted: false, completed, noFactsCount, emptyCount, partialCount, skippedRefusedCount, remainingSources: lastPlannedCount };
     } catch (e) {
         if (job.stop && e?.name === 'AbortError') {
             setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');
@@ -5552,7 +5640,7 @@ const wandActions = {
             pendingSnapshot &&
             pendingTransamSync === pendingSnapshot &&
             !postPresence.busy &&
-            report.units > 0 && report.converted === report.units && !report.gapFloors?.length &&
+            report.units > 0 && report.converted + report.noFactsUnits === report.units && !report.gapFloors?.length &&
             report.pending === 0 &&
             report.stale === 0 &&
             (report.partial || 0) === 0 &&
@@ -5576,14 +5664,15 @@ const wandActions = {
         const chatId = ctx.chatId;
         const book = summaryBook(ctx);
         const snapshot = pendingTransamSync?.chatId === chatId ? pendingTransamSync : null;
-        const verified = report => report.units > 0 && report.converted === report.units && !report.gapFloors?.length &&
+        const verified = report => report.units > 0 && report.converted + report.noFactsUnits === report.units && !report.gapFloors?.length &&
             !report.pending && !report.stale && !report.partial &&
             (!snapshot?.batch || report.verifiedBatches?.includes(snapshot.batch)) &&
             pendingTransamSync?.chatId !== chatId && !detectTransAmPresence(getContext(), globalThis).busy;
         const before = await wandActions.inspectTransam();
         if (!before.units || (!before.pending && !before.stale && !before.partial && !before.gapFloors?.length)) {
             const inputOnly = !before.units && before.inputOnlyUnits > 0 && !before.stale;
-            const syncOutcome = inputOnly ? 'input_only' : verified(before) ? 'already_covered' : 'unverified';
+            const syncOutcome = inputOnly ? 'input_only' : !verified(before) ? 'unverified' :
+                before.noFactsUnits ? 'no_new_facts' : 'already_covered';
             if (currentChatId() === chatId && !backfillJob && syncOutcome !== 'unverified') {
                 lastBackfillDiagnostics = null;
                 setMemoryProgress(inputOnly ? '归档仅含用户输入，无需单独回填' : '三红归档无需重复回填');
@@ -5596,7 +5685,7 @@ const wandActions = {
         }
         const report = await wandActions.inspectTransam();
         const syncOutcome = res?.skippedBusy ? 'busy' : res?.aborted ? 'aborted'
-            : res?.succeeded && verified(report) ? (res.completed > 0 ? 'synced' : 'already_covered') : 'unverified';
+            : res?.succeeded && verified(report) ? (res.completed > 0 ? 'synced' : report.noFactsUnits ? 'no_new_facts' : 'already_covered') : 'unverified';
         return { ...report, syncOutcome, syncCompleted: Number(res?.completed) || 0 };
     },
     dismissPendingSync() {
@@ -6677,7 +6766,7 @@ const wandActions = {
             excludeTags: s.excludeTags || '',
             excludeRegex: s.excludeRegex || '',
         };
-        return previewBackfillFloor(message, filter);
+        return previewBackfillFloor(message, filter, idx);
     },
     getMatrixLogState(maxFloor = Infinity) {
         const ctx = getContext();
@@ -7361,13 +7450,15 @@ jQuery(async () => {
                 const covCheck = floors.length > 0
                     ? findRealtimeGapFloorsSync(floors, ctx?.chat, graph, currentStoryFilter(getSettings()))
                     : { covered: false, gapFloors: [] };
-                if (covCheck.inputOnly) return;
-                if (covCheck.covered) {
+                if (covCheck.inputOnly || covCheck.filteredOnly) return;
+                if (covCheck.covered || covCheck.reviewed) {
+                    const retained = covCheck.reviewed;
                     recordMemoryOp(cid, {
                         opType: 'transam_batch',
-                        title: `三红大总结归档 · 批次 ${batchName || '?'}（已自动交接）`,
-                        summary: `新增 ${count} 楼归档，哈罗实时图谱已全覆盖，出站自动滤除，无需重复同步`,
-                        stats: { batch: batchName, count, autoCovered: true }
+                        title: `三红大总结归档 · 批次 ${batchName || '?'}（${retained ? '已核验' : '已自动交接'}）`,
+                        summary: retained ? `新增 ${count} 楼归档，含已确认无新增的内容，保留摘要，无需重复同步` :
+                            `新增 ${count} 楼归档，哈罗实时图谱已全覆盖，出站自动滤除，无需重复同步`,
+                        stats: { batch: batchName, count, autoCovered: !retained, noFactsCount: covCheck.noFactsFloors?.length || 0 }
                     });
                     syncHaroBridgeState();
                     refreshMemoryPanel();
@@ -7379,7 +7470,7 @@ jQuery(async () => {
                     batch: batchName,
                     count,
                     floors,
-                    gapFloors: covCheck.gapFloors,
+                    ...covCheck,
                     at: Date.now()
                 };
                 const gaps = covCheck.gapFloors;
@@ -7625,7 +7716,7 @@ jQuery(async () => {
                     if (liveSettings.enabled &&
                         capturedRecall &&
                         capturedRecall.chatId === chatId) {
-                        const extracted = extractQueryFloorText({ is_user: false, mes: messageText }, currentStoryFilter(liveSettings));
+                        const extracted = extractQueryFloorText({ is_user: false, mes: messageText }, currentStoryFilter(liveSettings), messageIndex);
                         const prose = extracted?.text || '';
                         if (capturedRecall.recallLogId && prose) {
                             const attached = memoryLogStore?.attachReply(chatId, capturedRecall.recallLogId, prose, {
@@ -7742,7 +7833,9 @@ jQuery(async () => {
                             return !snap.facts.length && (manual || recalled) &&
                                 (!snap.relationOps?.length || manual) && (!snap.verifiedRecalls?.length || recalled);
                         }
-                        return Boolean(snap.facts.length || snap.relationOps?.length || snap.personaEdges?.length || snap.verifiedRecalls?.length) &&
+                        const quiet = snap.events.some(([, ev]) => ev.noNewFacts && !ev.partialDelta && !ev.incompleteExtraction &&
+                            ev.reviewFilter === extractQueryFloorText(msg, currentStoryFilter()).filterSignature);
+                        return Boolean(quiet || snap.facts.length || snap.relationOps?.length || snap.personaEdges?.length || snap.verifiedRecalls?.length) &&
                             snap.events.every(([, ev]) => matchesTurn(ev, source)) &&
                             (snap.coveredPairs || []).every(([floor, stamp]) =>
                                 ctx.chat[floor]?.is_user && floorStamp(ctx.chat[floor]) === stamp);

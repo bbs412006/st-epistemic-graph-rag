@@ -300,6 +300,28 @@
 #eg-memory-panel .egm-backfill-check .egm-history-routing span {
     color:var(--egm-muted); opacity:1; font-size:12px;
 }
+#eg-memory-panel .egm-floor-statuses:not(:empty) {
+    display:flex; flex-wrap:wrap; gap:5px; margin-top:7px;
+}
+@container(max-width:490px) {
+    #eg-memory-panel .egm-floor-statuses:not(:empty) {
+        display:grid; grid-template-columns:repeat(2,minmax(0,max-content));
+    }
+}
+#eg-memory-panel .egm-floor-status {
+    display:inline-block; padding:1px 6px; border-radius:5px; margin:1px 0;
+    font-size:12px; font-weight:500; font-variant-numeric:tabular-nums;
+    line-height:1.5; color:var(--egm-muted); white-space:normal; overflow-wrap:anywhere;
+    background:linear-gradient(110deg,color-mix(in srgb,currentColor 13%,transparent),color-mix(in srgb,currentColor 6%,transparent));
+}
+#eg-memory-panel .egm-floor-status.is-ok { color:var(--egm-ok) }
+#eg-memory-panel .egm-floor-status.is-warn { color:var(--egm-warn) }
+#eg-memory-panel .egm-floor-status.is-danger { color:var(--egm-danger) }
+#eg-memory-panel .egm-preview-reason {
+    background:color-mix(in srgb,currentColor 9%,transparent);
+    border:1px solid color-mix(in srgb,currentColor 26%,transparent);
+    overflow-wrap:anywhere; white-space:pre-line;
+}
 #eg-memory-panel :is(.egm-backfill-check,.egm-job-primary) .menu_button {
     width:100%; min-height:38px; padding:7px 10px !important; font-size:13px !important; border-radius:9px;
 }

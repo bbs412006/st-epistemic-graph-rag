@@ -1178,19 +1178,19 @@ function makeMockStorage() {
 {
     const marker = 'ta_big_summary_v1';
     for (const storyFilter of [{ includeTags: 'story' }, { excludeTags: 'private' }]) {
-        const chat = ['<private>私下写的纸条。</private>', '压缩', '<story>沈星进门。</story>'].map((mes, floor) => ({
-            name: '沈星', mes, is_system: true, extra: { [marker]: { batch: 'G', floor } }
+        const chat = ['用户输入', '<private>私下写的纸条。</private>', '压缩', '<story>沈星进门。</story>'].map((mes, floor) => ({
+            name: '沈星', mes, is_user: floor === 0, is_system: true, extra: { [marker]: { batch: 'G', floor } }
         }));
-        chat[1].swipe_info = [{ extra: { transam_history_window: { compact: '压缩', original: ' ' } } }];
+        chat[2].swipe_info = [{ extra: { transam_history_window: { compact: '压缩', original: ' ' } } }];
         const source = chat.map((row, i) => [i, backfill.floorStamp(row)]);
         const ctx = { chat, chatId: 'mixed', chatMetadata: { [marker]: { book: 'B' } } };
         const book = { entries: [{ content: '私下写的纸条。沈星进门。', extra: { [marker]: { batch: 'G', source, index: 0 } } }] };
         const graph = new LongTermEpistemicGraph();
         const options = { storyFilter, diagnostics: {} };
         const units = backfill.planTransamGapSources(ctx, 'B', book, graph, options);
-        assert.deepEqual(units.map(u => u.refs[0][0]), [2]);
+        assert.deepEqual(units.map(u => u.refs[0][0]), [3]);
         assert.equal(units[0].book, '');
-        assert.equal(options.diagnostics.skippedFloors[0].floor, 0);
+        assert.equal(options.diagnostics.skippedFloors[0].floor, 1);
         const attemptedKeys = new Set([backfill.backfillAttemptId(units[0])]);
         assert.deepEqual(backfill.planTransamGapSources(ctx, 'B', book, graph, { storyFilter, attemptedKeys }), [],
             'neither a second raw attempt nor a summary containing excluded evidence is allowed');

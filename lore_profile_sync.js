@@ -382,6 +382,7 @@ export function buildSilentTurnExtractionMessages({
         '7. 只给实际出现或进展的伏笔在对应 facts 项内加 narrative:{"key":"同一线索沿用稳定名称","status":"open|progress|partial|resolved","importance":1}。重要度1至3。线索和真相分开，未证实的推测不能算揭晓。',
         '8. 明确成立或有变化的约定写 commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"沿用原编号，不明留空","content":"具体事由","knowers":["仅本次实际获知者"],"withNpcs":["约定对象"],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"含知情者和具体事项的完整原句","factId":"本轮来源事实编号"}]。已有约定勿重建，保留当事人和事由。改期或更改条件用 reschedule，向他人告知已有进展用 inform。提议未必成立，重提、计划、到期不算履约或失约。无获知依据时不登记。',
         ...(personaName ? ['主角独立记录，勿作为 NPC。可选 personaGrants:[{"factId":"事实编号","sourceType":"同 grants","quote":"本轮助手正文中主角亲历或明确获知的原句"}]。转述写 sourceNpc，听传与推断写实际版本 distortedContent，推断附 basisFactIds。仅在场或 userPresent 不算。relations 用 user 指主角，主角发出的态度只取上条用户原话，附 evidence 原句，stance 照录原词。'] : []),
+        '核对完整轮次后，若无新增事实，填 facts:[] 和 grants:[]，仍按实填 present 和 userPresent。',
         '9. 仅输出一个严格合法的 JSON 对象，不要代码块或额外说明：',
         '{"storyTime":"","location":"","present":[],"trackedNpcs":[],"userPresent":[],"facts":[{"id":"f1","content":"","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"","factId":"f1","sourceType":"ACTOR","quote":"本人获知原句","sourceNpc":null,"distortedContent":null,"noticedCue":"","basisFactIds":[]}],"aliases":{},"profilePatches":[{"npc":"","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}],"relations":[],"commitments":[]}'
     ].join('\n');

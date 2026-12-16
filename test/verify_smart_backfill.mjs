@@ -228,32 +228,57 @@ test('后台仍持有当前回复和对应玩家原文时，预览与回填都�
     await env.preview([2], [0]);
 });
 
-test('三红大总结混合归档按楼号报告开场白，重叠引用只算一次，用户楼不发请求', async () => {
+test('三红同步和智能补缺共用开局正文，已回填后不重复请求', async () => {
     const env = await fixture(3);
+    const { ctx, actions, settings } = env;
+    settings.includeTags = 'ta_zh';
+    ctx.chat[0].mes = '<think>草稿</think>' + quote(0) + '<ta_graph_delta>控制数据</ta_graph_delta>';
+    ctx.chat[1].is_user = true;
+    archive(ctx, [0, 1, 2]);
+    const opening = actions.previewFloor(0);
+    assert.equal(opening.status, 'opening');
+    assert.equal(opening.text, quote(0));
+    assert.equal(actions.previewFloor(2).status, 'matched');
+    const plan = await env.preview([0, 2], []);
+    assert.deepEqual([...plan.emptyFloors], []);
+    const report = await actions.syncTransam();
+    assert.equal(report.syncOutcome, 'synced');
+    assert.deepEqual(env.requested.splice(0), [quote(0), quote(2)]);
+    assert.equal(actions.getState().skipSummary, '');
+    await env.preview([], [0, 2]);
+    await env.run([]);
+    assert.equal((await actions.syncTransam()).syncOutcome, 'already_covered');
+    assert.deepEqual(env.requested, []);
+    env.verify([0, 2]);
+});
+
+test('三红大总结混合归档回填无标签开场白，重叠引用只算一次，用户楼不发请求', async () => {
+    const env = await fixture(4);
     const {ctx, actions, settings} = env;
     settings.includeTags = 'ta_zh';
-    ctx.chat[0].mes = '没有正文标签的开场白';
+    ctx.chat[0].mes = quote(0) + '<ta_record>不回填小总结。</ta_record>';
+    ctx.chat[3].mes = '普通楼没有正文标签';
     ctx.chat[1] = {name:'林舟',is_user:true,mes:'用户说的话',extra:{}};
-    archive(ctx, [0,1,2]);
+    archive(ctx, [0,1,2,3]);
     const book = await ctx.loadWorldInfo();
     book.entries[2] = structuredClone(book.entries[1]);
     book.entries[2].extra[meta].index = 1;
-    const plan = await env.preview([2], []);
+    const plan = await env.preview([0,2], []);
     assert.deepEqual([...plan.userFloors],[1]);
-    assert.deepEqual([...plan.emptyFloors],[0]);
+    assert.deepEqual([...plan.emptyFloors],[3]);
     const report = await actions.syncTransam();
-    assert.deepEqual(env.requested.splice(0),[quote(2)]);
-    assert.deepEqual([...report.gapFloors],[0]);
-    assert.equal(actions.getState().skipSummary,'1 条助手消息未命中正文包含规则（#0）');
+    assert.deepEqual(env.requested.splice(0),[quote(0),quote(2)]);
+    assert.deepEqual([...report.gapFloors],[3]);
+    assert.equal(actions.getState().skipSummary,'1 条助手消息未命中正文包含规则（#3）');
     assert.doesNotMatch(actions.getState().progress,/未命中正文包含规则/,'回填状态卡只显示一次跳过提示');
     assert.equal(actions.getState().diagnostics.skippedFloors.length,1);
     assert.equal(env.graph.coveredFloors.has(1),false);
     await env.run([], 'transam_gaps');
-    assert.equal(actions.getState().skipSummary,'1 条助手消息未命中正文包含规则（#0）');
-    ctx.chat[0].mes = row(0).mes;
-    archive(ctx,[0,1,2]);
+    assert.equal(actions.getState().skipSummary,'1 条助手消息未命中正文包含规则（#3）');
+    ctx.chat[3].mes = row(3).mes;
+    archive(ctx,[0,1,2,3]);
     assert.equal((await actions.syncTransam()).syncOutcome,'synced');
-    assert.deepEqual(env.requested.splice(0),[quote(0)]);
+    assert.deepEqual(env.requested.splice(0),[quote(3)]);
     assert.equal(actions.getState().skipSummary,'');
     assert.equal((await actions.syncTransam()).syncOutcome,'already_covered');
     assert.equal(env.requested.length,0);
@@ -420,6 +445,7 @@ test('混合归档缺一楼原文时，智能补缺和三红同步均不能用�
     const unfiltered = backfill.planSources(ctx, 'summary', book, false, { rawFirst: true });
     assert.ok(unfiltered.some(s => s.book === 'summary'), '对照组应有可回退的有效归档');
     env.settings.includeTags = 'story';
+    env.settings.excludeTags = 'ta_zh';
     const plan = await env.preview([2], []);
     assert.equal(plan.archiveUnits, 0);
     await env.run([quote(2)]);

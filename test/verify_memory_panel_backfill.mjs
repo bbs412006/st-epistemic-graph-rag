@@ -70,6 +70,15 @@ assert.equal(res2.status, 'include_miss');
 assert.equal(res2.text, '');
 assert.match(res2.reason, /未命中正文包含规则，本楼将跳过/);
 
+// An untagged opening uses the same exclusions as the backfill source.
+const opener = { ...assistantMsg, mes: '夜色降临。<ta_record>小总结</ta_record>' };
+const opening = previewBackfillFloor(opener, { includeTags: 'story' }, 0);
+assert.equal(opening.status, 'opening');
+assert.equal(opening.text, '夜色降临。');
+assert.equal(opening.matchedInclude, false);
+assert.match(opening.reason, /开局/);
+assert.equal(previewBackfillFloor(opener, { includeTags: 'story' }, 1).status, 'include_miss');
+
 // With invalid regex
 const res3 = previewBackfillFloor(assistantMsg, { includeRegex: '/(/' });
 assert.equal(res3.ok, false);
@@ -86,13 +95,13 @@ assert.match(resUser.reason, /用户输入保留.*不单独回填/);
 
 // Diagnostics formatting
 const testDiag = {
-    skippedFloors: [{ index: 0, status:'include_miss' }, { index: 3, status:'excluded_empty' }],
+    skippedFloors: [{ index: 2, status:'include_miss' }, { index: 3, status:'excluded_empty' }],
     includeMissCount: 1,
     excludedEmptyCount: 1,
     defaultEmptyCount: 0
 };
 const summary = formatBackfillSkipSummary(testDiag);
-assert.equal(summary, '1 条助手消息未命中正文包含规则（#0），1 条助手消息排除后为空（#3）');
+assert.equal(summary, '1 条助手消息未命中正文包含规则（#2），1 条助手消息排除后为空（#3）');
 
 // 3. Dispatch the real panel handlers. Stub only the host dialog, DOM fields and read-only action.
 const state = { hasChat: true, mode: 'gap', inspector: { chatId: 'A' }, backfillRevision: 1, settings: { includeTags: 'story' } };

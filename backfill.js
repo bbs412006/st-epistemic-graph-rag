@@ -251,7 +251,7 @@ export function compileBackfillStoryFilter(rawFilter = null) {
  * backfill, floor preview and live graph building). Player rows always remain
  * verbatim, even when they contain tag-like text of their own.
  */
-export function extractQueryFloorText(message, filterOrCompiled = null) {
+export function extractQueryFloorText(message, filterOrCompiled = null, floorIndex = null) {
     const base = {
         text: '',
         role: null,
@@ -297,7 +297,10 @@ export function extractQueryFloorText(message, filterOrCompiled = null) {
         };
     }
 
-    const extracted = extractAssistantStoryText(raw, compiled);
+    if (floorIndex === 0 && missingFoldedOriginal(message)) {
+        return { ...base, role, status: 'compact_only', filterSignature: compiled.signature };
+    }
+    const extracted = extractAssistantStoryText(raw, compiled, floorIndex);
     if (!extracted.ok) {
         return {
             ...legacy(),
@@ -496,7 +499,38 @@ function applyExcludeRegexes(text, excludeRegexes) {
     return out;
 }
 
-export function extractAssistantStoryText(rawText, filterOrCompiled = null) {
+function extractWithExclusions(input, compiled, opening = false) {
+    const allExcludeTags = [...new Set([...DEFAULT_ASSISTANT_NOISE_TAGS, ...compiled.excludeTags])];
+    let cleaned = stripTagBlocks(input, allExcludeTags, { includeUnclosed: true });
+    if (compiled.excludeRegexes.length) {
+        cleaned = applyExcludeRegexes(cleaned, compiled.excludeRegexes);
+    }
+    const trimmed = cleaned.trim();
+    if (!trimmed) {
+        return {
+            ok: true,
+            text: '',
+            status: 'excluded_empty',
+            reason: '应用排除规则后正文为空，本楼将跳过',
+            segmentCount: 0,
+            matchedInclude: false,
+            filterSignature: compiled.signature,
+        };
+    }
+    return {
+        ok: true,
+        text: trimmed,
+        status: opening ? 'opening' : 'excluded',
+        reason: opening
+            ? '开局楼无需命中正文包含规则，已按内置及自定义排除规则清理'
+            : '已应用排除规则（未配置正文包含规则，保留其余文本）',
+        segmentCount: 1,
+        matchedInclude: false,
+        filterSignature: compiled.signature,
+    };
+}
+
+export function extractAssistantStoryText(rawText, filterOrCompiled = null, floorIndex = null) {
     const compiled = compileBackfillStoryFilter(filterOrCompiled);
     if (!compiled.valid) {
         return {
@@ -512,7 +546,8 @@ export function extractAssistantStoryText(rawText, filterOrCompiled = null) {
         };
     }
 
-    const input = String(rawText ?? '');
+    const raw = String(rawText ?? '');
+    const input = floorIndex === 0 ? raw.replace(/<!--[\s\S]*?(?:-->|$)/g, '') : raw;
 
     if (!compiled.configured) {
         const legacy = input.replace(DEFAULT_ASSISTANT_STRIP_RE, '');
@@ -538,34 +573,7 @@ export function extractAssistantStoryText(rawText, filterOrCompiled = null) {
         };
     }
 
-    if (!compiled.hasInclude) {
-        const allExcludeTags = [...new Set([...DEFAULT_ASSISTANT_NOISE_TAGS, ...compiled.excludeTags])];
-        let cleaned = stripTagBlocks(input, allExcludeTags, { includeUnclosed: true });
-        if (compiled.excludeRegexes.length) {
-            cleaned = applyExcludeRegexes(cleaned, compiled.excludeRegexes);
-        }
-        const trimmed = cleaned.trim();
-        if (!trimmed) {
-            return {
-                ok: true,
-                text: '',
-                status: 'excluded_empty',
-                reason: '应用排除规则后正文为空，本楼将跳过',
-                segmentCount: 0,
-                matchedInclude: false,
-                filterSignature: compiled.signature,
-            };
-        }
-        return {
-            ok: true,
-            text: trimmed,
-            status: 'excluded',
-            reason: '已应用排除规则（未配置正文包含规则，保留其余文本）',
-            segmentCount: 1,
-            matchedInclude: false,
-            filterSignature: compiled.signature,
-        };
-    }
+    if (!compiled.hasInclude) return extractWithExclusions(input, compiled);
 
     const includeTagLowerSet = new Set(compiled.includeTags.map(t => t.toLowerCase()));
     const noiseTagsForPreAndPost = DEFAULT_ASSISTANT_NOISE_TAGS.filter(t => !includeTagLowerSet.has(t.toLowerCase()));
@@ -601,6 +609,8 @@ export function extractAssistantStoryText(rawText, filterOrCompiled = null) {
     }
 
     if (!spans.length) {
+        // 角色卡开场白通常没有预设正文标签。只放宽未命中，不能绕过命中后为空或被排除的限制。
+        if (floorIndex === 0) return extractWithExclusions(input, compiled, true);
         return {
             ok: true,
             text: '',
@@ -1122,13 +1132,13 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
             }
             // Verified archive references allow reading hidden original story without unhiding it.
             // A compacted row without original text must not pretend to be exact evidence.
-            if (rawFirst && missingFoldedOriginal(m)) return;
+            if ((rawFirst || i === 0) && missingFoldedOriginal(m)) return;
             const { role, text } = rowData(m);
             if (role !== 'assistant') {
                 if (text.trim()) { sources.push({ key: JSON.stringify(['chat', i]), refs: [[i, floorStamp(m)]], text: (m.name || role) + '：' + text }); rawFloors.add(i); }
                 return;
             }
-            const extracted = extractAssistantStoryText(text, compiledFilter);
+            const extracted = extractAssistantStoryText(text, compiledFilter, i);
             if (!extracted.ok) throw invalidStoryFilterError(extracted);
             if (!extracted.text.trim()) {
                 if (rawFirst && compiledFilter.configured) excludedFloors.add(i);
@@ -1148,7 +1158,7 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
         .flatMap(s => splitSource(s, archiveSources.has(s) ? bookName : ''));
 }
 
-export function previewBackfillFloor(message, storyFilter = null) {
+export function previewBackfillFloor(message, storyFilter = null, floorIndex = null) {
     if (!message || typeof message !== 'object') {
         return {
             raw: '',
@@ -1164,7 +1174,14 @@ export function previewBackfillFloor(message, storyFilter = null) {
     const { role, text } = rowData(message);
     const compiled = compileBackfillStoryFilter(storyFilter);
     if (role === 'assistant') {
-        const result = extractAssistantStoryText(text, compiled);
+        if (floorIndex === 0 && compiled.valid && missingFoldedOriginal(message)) {
+            return {
+                raw: text, text: '', role, ok: true, errors: [],
+                status: 'compact_only', reason: '开局楼仅剩折叠摘要，无法提取原文',
+                segmentCount: 0, matchedInclude: false, filterSignature: compiled.signature,
+            };
+        }
+        const result = extractAssistantStoryText(text, compiled, floorIndex);
         return {
             raw: text,
             text: result.text,
@@ -1260,7 +1277,7 @@ export function nextBatch(sources, graph, maxCount = 2, maxChars = 3600, index =
     const batch = [];
     let chars = 0;
     for (const s of sources) {
-        if (completeBackfillUnit(graph, s, index)) continue;
+        if (settledUnit(backfillUnitStatus(graph, s, index))) continue;
         if (batch.length && (batch.length >= maxCount || chars + s.text.length > maxChars)) break;
         batch.push(s);
         chars += s.text.length;
@@ -1279,6 +1296,7 @@ ARCHIVE TASK SCOPE: This offline task indexes fictional story continuity and cha
 For mature, dark, or conflict-heavy fictional events, record facts in "content" using concise, objective, non-graphic archival phrasing, and pick the shortest clean identifying substring from the source for "quote" (no need to copy explicit prose).
 Output ONLY a single valid JSON object matching {"items":[{"source":0,"storyTime":"${timeExample}","facts":[{"id":"a","storyTime":"optional per-fact story time if different from source","content":"atomic fact in the source language","quote":"exact source substring","entities":["..."],"keywords":["..."],"subtle":false,"isSecret":false,"anchor":"","requiresAbilities":[],"narrative":{"key":"stable plot thread","status":"open|progress|partial|resolved","importance":1},"state":{"entity":"name","field":"durable attribute only (avoid casual character walks)","value":"explicit value"}}],"participants":[],"trackedNpcs":["significant named or recurring character explicitly named in source"],"aliases":{"exact character name":["distinctive nickname/codename explicitly used in source; NEVER generic titles like 大叔/老板/先生/uncle/boss"]},"grants":[{"npcId":"exact character name","factId":"a","sourceType":"ACTOR","quote":"exact source substring naming the character and supporting how they know"}]}]}.
 Optional narrative applies only to a concrete clue or its actual development. Reuse the clue key. Do not invent an answer or repeat a commitment as a clue.
+Only if you reviewed the entire source and found nothing new to record, include "noNewFacts":true alongside "facts":[] and "grants":[] in that item. Omit this flag for uncertain or incomplete results.
 For an accepted promise or explicit change, add commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":[],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"","factId":"a"}] to its source item. Use the same local fact as evidence and quote its exact sentence, omitting any speaker prefix added for indexing. List only people who actually learned this change, supported by matching direct grants or personaGrants (user for player). Reuse a matching commitment ID. For inform, reference the new communication fact. The recipient witnessed the communication, not the original act. Suggestions, plans, elapsed time and mere mention never prove acceptance, completion or breach.
 Do NOT output apologies, preambles, explanations, or markdown commentary. Inside JSON strings, NEVER use raw unescaped line breaks (use \\n) and avoid unescaped English double quotes (use 「」/“” or \\" for inner quotes).
 Return one item per source, indexed from 0, including empty arrays if no facts. Use local fact IDs within each item. Order facts within each source strictly chronologically from earliest to latest event occurrence. ${timeRule}
@@ -1774,6 +1792,9 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                     stamp: s.stamp,
                     refs: s.refs,
                     book: s.book,
+                    ...(!s.book && item.noNewFacts === true && !item.facts.length && !item.grants.length &&
+                        [item.personaGrants, item.commitments].every(list => list === undefined ||
+                            (Array.isArray(list) && !list.length)) && { noNewFacts: true }),
                     ...(Array.isArray(s.contributingBatches) && s.contributingBatches.length ? { contributingBatches: [...s.contributingBatches] } : {})
                 }
             },
@@ -2064,30 +2085,42 @@ export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {})
 }
 
 export function completeBackfillUnit(graph, unit, index = null) {
+    return backfillUnitStatus(graph, unit, index) === 'completed';
+}
+
+// A verified empty extraction settles work, but cannot certify an archive,
+// hide prose or grant anybody knowledge. Keep this separate from coverage.
+export function settledUnit(status) {
+    return status === 'completed' || status === 'noFacts';
+}
+
+export function backfillUnitStatus(graph, unit, index = null) {
     index ||= buildFloorCoverageIndex(graph);
     unit = resolveBackfillUnit(graph, unit, index);
     const event = graph?.events?.get(unit.key);
     const receipt = event?.backfill;
-    if (!receipt?.usable || receipt.sourceDeleted || event.sourceDeleted || event.npcRepair ||
-        receipt.archiveComplete === false || receipt.refusedGrantCount > 0 ||
+    if (!receipt || receipt.sourceDeleted || event.sourceDeleted || event.npcRepair ||
         (receipt.swipe != null && unit.swipe != null && receipt.swipe !== unit.swipe) ||
-        !unit.stamp || receipt.stamp !== unit.stamp || (receipt.book || '') !== (unit.book || '')) return false;
+        !unit.stamp || receipt.stamp !== unit.stamp || (receipt.book || '') !== (unit.book || '')) return 'unbuilt';
     // Legacy book receipts may only carry the signature over stable refs.
     // Always check mapped refs too when present, especially after deletions.
     if (receipt.refs || !unit.book) {
         if (!Array.isArray(receipt.refs) || !unit.refs?.length || receipt.refs.length !== unit.refs.length ||
-            !receipt.refs.every((ref, i) => ref?.[0] === unit.refs[i][0] && ref?.[1] === unit.refs[i][1])) return false;
+            !receipt.refs.every((ref, i) => ref?.[0] === unit.refs[i][0] && ref?.[1] === unit.refs[i][1])) return 'unbuilt';
     }
-    return index.usableEvents.has(unit.key);
+    if (receipt.archiveComplete === false || receipt.refusedGrantCount > 0) return 'partial';
+    if (!unit.book && receipt.noNewFacts === true && !receipt.usable && !index.usableEvents.has(unit.key)) return 'noFacts';
+    return receipt.usable && index.usableEvents.has(unit.key) ? 'completed' : 'partial';
 }
 
 // Cache branch validation for the whole inspection, including overlapping
 // archives. Never combine one event's stamp with another event's grants.
 function verifiedRealtime(graph, chat, index, compiledFilter, stamps = null) {
-    const floors = new Set(), empty = new Set();
+    const floors = new Set(), empty = new Set(), noFacts = new Set();
     const currentStamp = floor => chat ? (chat[floor] ? floorStamp(chat[floor]) : null)
         : stamps?.get(floor) || graph.coveredFloors?.get(floor);
     for (const event of index.realtime) {
+        if (event.segmentOf) continue;
         const floor = event.messageId;
         const row = chat?.[floor];
         if (!event.floorStamp || event.floorStamp !== currentStamp(floor) ||
@@ -2097,7 +2130,22 @@ function verifiedRealtime(graph, chat, index, compiledFilter, stamps = null) {
             (chat && !user?.is_user) || (user && event.userSwipe != null && (user.swipe_id ?? 0) !== event.userSwipe))) continue;
         if (row && !buildRawFloorSource(floor, row, event.floorStamp, compiledFilter).ok) continue;
         const pairs = Array.isArray(event.coveredPairFloors) ? event.coveredPairFloors : [];
-        if (!index.usableEvents.has(event.id) || event.coverageComplete === false ||
+        if (event.noNewFacts === true && event.metadataOnly && !event.partialDelta &&
+            !event.incompleteExtraction && !pairs.length && !index.usableEvents.has(event.id) &&
+            (!event.reviewFilter || event.reviewFilter === compiledFilter.signature)) {
+            noFacts.add(floor);
+            continue;
+        }
+        // The final scene owns the turn receipt. An earlier scene can hold
+        // the only new fact if the final continuation was uneventful.
+        const usable = index.usableEvents.has(event.id) || event.segmentIds?.some(id => {
+            const part = graph.events.get(id);
+            return part && part.segmentOf === event.id && part.messageId === floor && part.floorStamp === event.floorStamp &&
+                part.swipe === event.swipe && part.userStamp === event.userStamp && part.userSwipe === event.userSwipe &&
+                index.usableEvents.has(id);
+        });
+        if (!usable || event.coverageComplete === false || event.partialDelta ||
+            event.incompleteExtraction || event.refusedGrantCount > 0 ||
             (event.silent && !pairs.includes(floor))) {
             if (row && !row.is_user) empty.add(floor);
             continue;
@@ -2109,14 +2157,21 @@ function verifiedRealtime(graph, chat, index, compiledFilter, stamps = null) {
         const stamp = event.userStamp ?? graph.coveredFloors?.get(floor - 1);
         if (stamp && stamp === currentStamp(floor - 1) && (!user || rowData(user).text.trim())) floors.add(floor - 1);
     }
-    return { floors, empty };
+    return { floors, empty, noFacts };
+}
+
+export function reviewRealtime(graph, chat, index, storyFilter = null) {
+    if (index.branch && index.branch.chat === chat && index.branch.storyFilter === storyFilter) return index.branch;
+    const compiled = compileBackfillStoryFilter(storyFilter);
+    index.branch = { chat, storyFilter, compiled, ...verifiedRealtime(graph, chat, index, compiled) };
+    return index.branch;
 }
 
 export function effectiveRealtimeFloors(graph, chat, { storyFilter = null, index = null } = {}) {
     if (!graph || !Array.isArray(chat)) return new Set();
-    const compiled = compileBackfillStoryFilter(storyFilter);
-    if (!compiled.valid) throw invalidStoryFilterError(compiled);
-    return verifiedRealtime(graph, chat, index || buildFloorCoverageIndex(graph), compiled).floors;
+    const branch = reviewRealtime(graph, chat, index || buildFloorCoverageIndex(graph), storyFilter);
+    if (!branch.compiled.valid) throw invalidStoryFilterError(branch.compiled);
+    return branch.floors;
 }
 
 export function updateCoverage(graph, sources, { chat = null, storyFilter = null } = {}) {
@@ -2160,7 +2215,7 @@ function buildRawFloorSource(floor, msg, stamp, compiledFilter = null, diagnosti
     const raw = rowData(msg);
     if (!raw.text || !raw.text.trim()) return { ok: false, reason: 'empty_raw' };
     if (raw.role === 'assistant') {
-        const extracted = extractAssistantStoryText(raw.text, compiledFilter);
+        const extracted = extractAssistantStoryText(raw.text, compiledFilter, floor);
         if (!extracted.ok) {
             if (diagnostics !== undefined && compiledFilter && !compiledFilter.valid) {
                 throw invalidStoryFilterError(extracted);
@@ -2190,24 +2245,44 @@ function buildRawFloorSource(floor, msg, stamp, compiledFilter = null, diagnosti
     };
 }
 
-function completeRawFloor(floor, msg, stamp, graph, index, compiledFilter) {
-    if (!index.rawFloors.has(floor)) return false;
+// Fold every part of a long reply into one status. If only some of the
+// parts have a receipt the floor is partial, even if those parts were empty.
+export function replyStatus(branch, floor, parts = []) {
+    if (branch.floors.has(floor)) return 'completed';
+    if (parts.length && parts.every(settledUnit)) {
+        return parts.every(part => part === 'noFacts') ? 'noFacts' : 'completed';
+    }
+    if (branch.noFacts.has(floor)) return 'noFacts';
+    if (branch.empty.has(floor) || parts.some(part => part !== 'unbuilt')) return 'partial';
+    // A broken block can fail before a graph event is created.
+    return /<ta_graph_delta\b/i.test(rowData(branch.chat[floor]).text) ? 'partial' : 'unbuilt';
+}
+
+export function floorStatusLists(states) {
+    const result = { completedFloors: [], noFactsFloors: [], partialFloors: [], unbuiltFloors: [] };
+    for (const [floor, status] of states) result[status + 'Floors'].push(floor);
+    for (const list of Object.values(result)) list.sort((a, b) => a - b);
+    return result;
+}
+
+function rawPartStatuses(floor, msg, stamp, graph, index, compiledFilter) {
+    if (!index.rawFloors.has(floor)) return [];
     const raw = buildRawFloorSource(floor, msg, stamp, compiledFilter);
-    if (!raw.ok) return false;
-    const units = splitSource(raw.source, '');
-    return units.length > 0 && units.every(unit => completeBackfillUnit(graph, { ...unit, swipe: msg.swipe_id ?? 0 }, index));
+    if (!raw.ok) return [];
+    return splitSource(raw.source, '').map(unit =>
+        backfillUnitStatus(graph, { ...unit, swipe: msg.swipe_id ?? 0 }, index));
+}
+
+function completeRawFloor(floor, msg, stamp, graph, index, compiledFilter) {
+    const parts = rawPartStatuses(floor, msg, stamp, graph, index, compiledFilter);
+    return parts.length > 0 && parts.every(status => status === 'completed');
 }
 
 export function assessTransamSourceCoverage(source, bookName, graph, chat = [], { requireKnowledge = true, index = null, storyFilter = null } = {}) {
     const units = splitSource(source, bookName);
     const idx = index || buildFloorCoverageIndex(graph, { requireKnowledge });
-    // Each index is scoped to one inspection of one snapshot. Checking all
-    // events separately for every individual book entry is quadratic.
-    if (!idx.branch || idx.branch.chat !== chat || idx.branch.storyFilter !== storyFilter) {
-        const compiled = compileBackfillStoryFilter(storyFilter);
-        idx.branch = { chat, storyFilter, compiled, ...verifiedRealtime(graph, chat, idx, compiled) };
-    }
-    const { compiled, floors, empty } = idx.branch;
+    const branch = reviewRealtime(graph, chat, idx, storyFilter);
+    const { compiled, floors, empty } = branch;
     const backfillConvertedUnits = units.filter(unit => completeBackfillUnit(graph, unit, idx)).length;
     const backfillPartialUnits = units.filter(s => {
         const r = graph?.events?.get(s.key)?.backfill;
@@ -2216,7 +2291,9 @@ export function assessTransamSourceCoverage(source, bookName, graph, chat = [], 
     const archiveComplete = units.length > 0 && backfillConvertedUnits === units.length;
     const refs = source?.refs || [];
     const missingRefs = [];
-    const emptyRealtimeFloors = [];
+    const emptyRealtimeFloors = [], filteredFloors = [];
+    const states = new Map();
+    let needsOriginal = false;
     // Inputs bind an archive to its original turn, but are not independent
     // extraction targets. Never turn an input-only source into evidence by
     // vacuous coverage of an empty set of replies.
@@ -2227,30 +2304,53 @@ export function assessTransamSourceCoverage(source, bookName, graph, chat = [], 
             missingRefs.push([floor, stamp]);
             continue;
         }
-        if (floors.has(floor) || completeRawFloor(floor, msg, stamp, graph, idx, compiled)) continue;
         if (msg.is_user) {
-            unverifiedInput = true;
+            if (!floors.has(floor) && !completeRawFloor(floor, msg, stamp, graph, idx, compiled)) unverifiedInput = true;
+            continue;
+        }
+        const parts = floors.has(floor) ? [] : rawPartStatuses(floor, msg, stamp, graph, idx, compiled);
+        const state = replyStatus(branch, floor, parts);
+        states.set(floor, state);
+        if (settledUnit(state)) {
+            // Even one quiet part means we lack evidence to discard the summary.
+            if (state === 'noFacts' || parts.includes('noFacts')) needsOriginal = true;
             continue;
         }
         // The summary itself can be retired after it was converted, but its
         // one fact cannot be used as proof of every available original floor.
-        if (archiveComplete && !buildRawFloorSource(floor, msg, stamp, compiled).ok) continue;
+        if (archiveComplete || compiled.configured || hasManualHideMark(msg)) {
+            const raw = buildRawFloorSource(floor, msg, stamp, compiled);
+            if (archiveComplete && !raw.ok) {
+                states.delete(floor);
+                continue;
+            }
+            // Keep misses inspectable during manual diagnosis without
+            // advertising excluded text as an actionable gap in a new batch.
+            if (hasManualHideMark(msg) || raw.reason === 'invalid_filter' ||
+                (compiled.configured && raw.reason === 'filtered_empty')) {
+                states.delete(floor);
+                filteredFloors.push(floor);
+            }
+        }
         if (empty.has(floor)) emptyRealtimeFloors.push(floor);
         missingRefs.push([floor, stamp]);
     }
     const inputOnly = unverifiedInput && !archiveComplete && !missingRefs.length &&
         refs.every(([floor]) => chat[floor]?.is_user);
     const allFloors = !inputOnly && refs.length > 0 && missingRefs.length === 0;
-    const realtime = allFloors && !archiveComplete;
+    const realtime = allFloors && !archiveComplete && !needsOriginal;
+    const reviewed = allFloors && !archiveComplete && needsOriginal;
     return {
         status: inputOnly ? 'input_only' : archiveComplete ? 'backfill_converted' : realtime ? 'realtime_covered' :
-            backfillPartialUnits > 0 ? 'partial' : 'pending',
+            reviewed ? 'no_new_facts' : backfillPartialUnits > 0 ? 'partial' : 'pending',
         complete: archiveComplete || realtime,
         unitsCount: units.length,
         backfillConvertedUnits: realtime ? 0 : backfillConvertedUnits,
         backfillPartialUnits: realtime ? 0 : backfillPartialUnits,
         realtimeCoveredUnits: realtime ? units.length : 0,
         missingRefs,
+        filteredFloors,
+        ...floorStatusLists(states),
         emptyRealtimeFloors
     };
 }
@@ -2279,9 +2379,16 @@ export function assessFloorsRealtimeCoverage(floors, chat, graph, { requireKnowl
         { requireKnowledge, storyFilter }
     );
     const gapSet = new Set(invalidFloors);
-    for (const [fl] of cov.missingRefs) gapSet.add(fl);
+    const filtered = new Set(cov.filteredFloors);
+    for (const [fl] of cov.missingRefs) if (!filtered.has(fl)) gapSet.add(fl);
     return {
         inputOnly: !invalidFloors.length && cov.status === 'input_only',
+        filteredOnly: !gapSet.size && filtered.size > 0,
+        reviewed: !invalidFloors.length && cov.status === 'no_new_facts',
+        completedFloors: cov.completedFloors,
+        noFactsFloors: cov.noFactsFloors,
+        partialFloors: cov.partialFloors,
+        unbuiltFloors: cov.unbuiltFloors,
         covered: invalidFloors.length === 0 && cov.complete,
         gapFloors: [...gapSet].sort((a, b) => a - b),
         emptyRealtimeFloors: cov.emptyRealtimeFloors || []
@@ -2308,7 +2415,7 @@ export function planTransamGapSources(ctx, bookName, book, graph, {
     // Different entries in the same batch can cite the same floor.
     const rawByFloor = new Map();
     const eligible = unit => !attemptedKeys.has(unit.key) && !attemptedKeys.has(backfillAttemptId(unit)) &&
-        !completeBackfillUnit(graph, unit, idx);
+        !settledUnit(backfillUnitStatus(graph, unit, idx));
     for (const source of valid) {
         const cov = assessTransamSourceCoverage(source, bookName, graph, chat, { requireKnowledge, index: idx, storyFilter });
         if (!cov.missingRefs.length) continue;
@@ -2358,14 +2465,21 @@ export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge
     let backfillConverted = 0;
     let realtimeCovered = 0;
     let inputOnlyUnits = 0;
+    let noFactsUnits = 0;
+    const states = new Map();
     let partial = 0;
     const gapFloorSet = new Set();
     const emptyRealtimeSet = new Set();
 
     for (const source of valid) {
         const cov = assessTransamSourceCoverage(source, name, graph, chat, { requireKnowledge, index: idx, storyFilter });
+        for (const status of ['completed', 'noFacts', 'partial', 'unbuilt']) {
+            for (const floor of cov[status + 'Floors']) states.set(floor, status);
+        }
         if (cov.status === 'input_only') {
             inputOnlyUnits += cov.unitsCount;
+        } else if (cov.status === 'no_new_facts') {
+            noFactsUnits += cov.unitsCount;
         } else if (cov.status === 'backfill_converted') {
             backfillConverted += cov.unitsCount;
         } else if (cov.status === 'realtime_covered') {
@@ -2379,7 +2493,7 @@ export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge
     }
 
     const converted = backfillConverted + realtimeCovered;
-    const pending = Math.max(0, units.length - inputOnlyUnits - converted - partial);
+    const pending = Math.max(0, units.length - inputOnlyUnits - noFactsUnits - converted - partial);
     const gapFloors = [...gapFloorSet].sort((a, b) => a - b);
     const emptyRealtimeFloors = [...emptyRealtimeSet].sort((a, b) => a - b);
 
@@ -2406,6 +2520,8 @@ export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge
         verifiedBatches,
         units: units.length - inputOnlyUnits,
         inputOnlyUnits,
+        noFactsUnits,
+        ...floorStatusLists(states),
         converted,
         backfillConverted,
         realtimeCovered,
