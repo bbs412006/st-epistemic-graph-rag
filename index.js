@@ -1,3 +1,6 @@
+import { mountChoices } from './ui_choices.js';
+import { askConfirmation } from './ui_dialogs.js';
+import { syncHostTone } from './ui_art.js';
 import * as hostScript from '../../../../script.js';
 import { listNpcThreads, currentRelations, explicitUserAttitude, personaDetails, relationView } from './persona_link.js';
 import { getContext, extension_settings } from '../../../extensions.js';
@@ -4110,6 +4113,7 @@ async function startBackfill(mode = 'gap') {
     if (mode !== 'transam_gaps') {
         s.backfillMode = onlyBook ? 'book' : 'gap';
         jQuery('#eg_backfill_mode').val(s.backfillMode);
+        sidebarChoices?.refresh();
         persistSettings();
     }
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -5442,6 +5446,7 @@ const wandActions = {
             jQuery('#eg_speaker_mode').val(s.speakerMode);
             jQuery('#eg_speaker').val(s.activeSpeaker).prop('hidden', s.speakerMode !== 'manual');
             jQuery('#eg_topk').val(s.topK);
+            syncSidebarAppearance(s);
         }
         if (!wasAutoHide && s.autoHideCoveredFloors) {
             await syncGhostHiddenFloors(getContext());
@@ -6920,6 +6925,15 @@ function bindPanel() {
 
     $('#eg_clear').on('click', async () => {
         try {
+            const chatId = currentChatId();
+            if (!chatId || chatId !== activeGraphChatId || backfillJob) return;
+            const version = graph.graphVersion;
+            if (!await askConfirmation(document.getElementById('eg_panel_root'),'清空本聊记忆？',
+                '此操作会移除当前聊天的整个记忆图谱。建议先导出备份。','清空记忆')) return;
+            if (chatId !== currentChatId() || activeGraphChatId !== chatId || graph.graphVersion !== version || backfillJob) {
+                toast('聊天或记忆已变化，请重新核对。','warning');
+                return;
+            }
             await wandActions.clearGraph();
             $('#eg_output').text('当前聊天的图谱已清空。');
             toast('图谱已清空');
@@ -7262,6 +7276,14 @@ function updateStatus(extra) {
         .attr('title', detailLines.join(' | '));
 }
 
+let sidebarChoices = null;
+function syncSidebarAppearance(settings) {
+    const sidebar = document.getElementById('eg_panel_root');
+    if (!sidebar) return;
+    sidebar.dataset.uiTheme = settings.uiTheme || 'auto';
+    if (typeof syncHostTone === 'function') syncHostTone(sidebar);
+    sidebarChoices?.refresh();
+}
 function mountPanel() {
     if (typeof jQuery === 'undefined') return false;
     if (document.getElementById('eg_panel_root')) return true;
@@ -7269,6 +7291,9 @@ function mountPanel() {
     if (!target) return false;
     target.insertAdjacentHTML('beforeend', panelHtml());
     bindPanel();
+    sidebarChoices?.destroy();
+    if (typeof mountChoices === 'function') sidebarChoices = mountChoices(document.getElementById('eg_panel_root'));
+    syncSidebarAppearance(getSettings());
     console.log(MODULE, '设置面板已挂载到', target.id);
     return true;
 }

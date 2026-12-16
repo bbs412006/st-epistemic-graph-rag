@@ -14,7 +14,9 @@ const { values: opts } = require('node:util').parseArgs({options:{
 }});
 const read = name => fs.readFileSync(path.resolve(opts.root, name), 'utf8');
 const modules = Object.fromEntries(fs.readdirSync(opts.root).filter(f=>f.endsWith('.js')).map(name=>[name,read(name)]));
-const css = read('style.css').replace("@import url('./relation_chart.css');", () => read('relation_chart.css'));
+// The offline page has no base URL for relative extension stylesheets.
+const css = read('style.css').replace(/@import\s+(?:url\(\s*)?["']?(?:\.\/)?([\w.-]+\.css)["']?\s*\)?\s*;/g,
+    (_, file) => read(file));
 const testing = name => !opts.baseline || modules['memory_panel.js'].includes(name);
 const version = JSON.parse(read('manifest.json')).version;
 
@@ -137,21 +139,37 @@ async function scenario(browser,width) {
         const leaks=metrics.filter(([,client,scroll])=>!client||scroll>client+2);
         if(leaks.length)overflow.push([name,...leaks]);
         if (!opts.baseline && ['memories','edit','profile','profileHistory','states','wrappedProfile'].includes(name)) {
-            const sizes=await page.evaluate(()=>{
+            const violations=await page.evaluate(()=>{
                 const tab=document.querySelector('[data-tabpanel="memories"]');
                 const buttons=[...tab.querySelectorAll('button')].filter(b=>b.offsetHeight);
-                const groups=[...tab.querySelectorAll('.egm-filter-pills,.egm-memory-actions,.egm-npc-meta,[data-wb="npcProfileCard"] .egm-actions')];
-                return {
-                    heights:[...new Set(buttons.map(b=>b.offsetHeight))],
-                    fonts:[...new Set(buttons.map(b=>getComputedStyle(b).fontSize))],
-                    overflow:buttons.filter(b=>b.scrollWidth>b.clientWidth+1 || b.scrollHeight>b.clientHeight+1).map(b=>b.dataset.action),
-                    uneven:groups.filter(g=>g.offsetWidth).filter(g=>{
-                        const widths=[...g.querySelectorAll('button')].map(b=>b.offsetWidth);
-                        return Math.max(...widths)-Math.min(...widths)>1;
-                    }).map(g=>g.className)
-                };
+                const issues=[];
+                // Commands, filters, characters and field triggers now have their own
+                // sizing rules. Long labels can wrap outside compact action strips.
+                for (const b of buttons) {
+                    const key=b.dataset.action||b.dataset.choice||b.className;
+                    const font=parseFloat(getComputedStyle(b).fontSize);
+                    // A transparent ::before extends the tap area 4px vertically.
+                    const tapPadding = b.closest('.egm-memory-actions') ? 4 : 0;
+                    if (b.scrollWidth>b.clientWidth+1 || b.scrollHeight>b.clientHeight+tapPadding+1)
+                        issues.push([key,'overflow',b.scrollWidth,b.clientWidth,b.scrollHeight,b.clientHeight]);
+                    if (b.closest('.egm-memory-actions')) {
+                        if (b.offsetHeight!==28 || font<11.5 || font>12)
+                            issues.push([key,'action',b.offsetHeight,font]);
+                    }
+                    if (b.closest('.egm-filter-pills') && b.offsetHeight!==30)
+                        issues.push([key,'filter',b.offsetHeight]);
+                    if (b.closest('[data-wb="npcTrack"]') && b.offsetHeight!==31)
+                        issues.push([key,'role',b.offsetHeight]);
+                    if (b.matches('.egm-choice-trigger[data-choice="memorySort"]') && b.offsetHeight!==38)
+                        issues.push([key,'sort',b.offsetHeight]);
+                }
+                for (const g of tab.querySelectorAll('.egm-memory-actions,.egm-npc-meta,[data-wb="npcProfileCard"] .egm-actions')) {
+                    const widths=[...g.querySelectorAll('button:not(.egm-choice-trigger)')].map(b=>b.offsetWidth).filter(Boolean);
+                    if (Math.max(...widths)-Math.min(...widths)>1) issues.push([g.className,'uneven',widths]);
+                }
+                return issues;
             });
-            assert.deepEqual(sizes,{heights:[28],fonts:['12px'],overflow:[],uneven:[]},name);
+            assert.deepEqual(violations,[],name+' button layout');
         }
         await grab(name);
     }
@@ -189,7 +207,24 @@ async function scenario(browser,width) {
         assert.match(await el(card).innerText(),/蓝信封/);
         await click(card+' '+action('editFact'));
         await check('edit');
-        await el(field('edit','content')).fill('沈星把蓝信封放在旅店窗台。');
+        const text=el(field('edit','content'));
+        const draft='沈星把蓝信封放在旅店窗台。';
+        await text.fill(draft);
+        if(mobile && testing('collapseEditFact')){
+            // Closing the sheet differs from cancelling an edit. Neither
+            // keyboard nor touch dismissal should commit the revision.
+            const back=async()=>assert.equal(await page.evaluate(()=>{
+                const dlg=document.querySelector('dialog.popup');
+                return dlg.dispatchEvent(new Event('cancel',{cancelable:true}));
+            }),false,'the visible editor handles the host cancel before closing the panel');
+            for(const dismiss of [()=>text.press('Escape'),back,()=>act('collapseEditFact')]){
+                await dismiss();
+                await text.waitFor({state:'hidden'});
+                assert.doesNotMatch(await page.evaluate(()=>demo.g.facts.get('letter').content),/窗台/);
+                await click(card+' '+action('editFact'));
+                assert.equal(await text.inputValue(),draft);
+            }
+        }
         if(testing('memoryPage')){
             await page.evaluate(()=>window.demo.ui.refreshMemoryPanel());
             await selectNpc('陆离');

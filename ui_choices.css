@@ -1,0 +1,279 @@
+/* Enhanced selects remain form controls. Leave their values, option groups
+   and change listeners intact without presenting a second device picker. */
+:is(#eg-memory-panel,.epistemic-graph-settings) select.egm-choice-source {
+    position: absolute !important;
+    top: 0 !important;
+    left: 0 !important;
+    pointer-events: none !important;
+    clip-path: inset(50%) !important;
+    opacity: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    width: 1px !important;
+    min-width: 0 !important;
+    max-width: 1px !important;
+    height: 1px !important;
+    min-height: 0 !important;
+    max-height: 1px !important;
+}
+.epistemic-graph-settings {
+    --egm-ink: var(--SmartThemeBodyColor,#edf2ff);
+    --egm-sub: var(--SmartThemeBodyColor,#bbc8dc);
+    --egm-muted: var(--SmartThemeBodyColor,#97a9c3);
+    --egm-accent: var(--eg-accent,#a4c0ff);
+    --egm-layer: var(--SmartThemeBlurTintColor,#1c273a);
+    --egm-popover-bg: var(--SmartThemeBlurTintColor,#253349);
+    --egm-line: var(--eg-border,#394862);
+    --egm-outline: var(--egm-line);
+    --egm-field: var(--eg-surface-soft,#1c273a);
+    --egm-selected: linear-gradient(110deg,#78d9ee24,#b199ff2b);
+}
+:is(#eg-memory-panel,.epistemic-graph-settings) :is(.egm-choice-trigger,.egm-choice-layer :where(button)) {
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    appearance: none;
+    -webkit-appearance: none;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 1.5;
+    text-align: left;
+    text-shadow: none;
+    white-space: normal;
+    color: var(--egm-ink);
+    box-shadow: none;
+    border: 0;
+    margin: 0;
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    height: auto;
+    width: 100%;
+    max-width: 100%;
+    background: transparent;
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+}
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-trigger {
+    gap: 7px;
+    justify-content: space-between;
+    border-radius: 9px;
+    padding: 0 10px;
+    min-height: 38px;
+    background: var(--egm-field);
+    border: 1px solid var(--egm-outline);
+}
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-trigger [data-choice-label] {
+    display: block;
+    overflow: hidden;
+    overflow-wrap: normal;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+}
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-trigger[aria-expanded=true] {
+    background: var(--egm-selected);
+    color: var(--egm-accent);
+    font-weight: 700;
+    border-color: color-mix(in srgb,var(--egm-accent) 56%,var(--egm-line));
+}
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-trigger[hidden],
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-source[hidden] + .egm-choice-trigger { display: none !important; }
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-trigger:disabled {
+    cursor: default;
+    opacity: .55;
+}
+:is(#eg-memory-panel,.epistemic-graph-settings) :is(.egm-choice-trigger,.egm-choice-layer) .egm-ico {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    pointer-events: none;
+}
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-trigger .egm-ico:last-child {
+    width: 14px;
+    height: 14px;
+    color: var(--egm-sub);
+    transition: transform .16s;
+}
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-trigger[aria-expanded=true] .egm-ico:last-child {
+    transform: rotate(180deg);
+    color: inherit;
+}
+#eg-memory-panel .egm-choice-trigger[data-choice="memorySort"] { width: 120px; }
+#eg-memory-panel .egm-choice-trigger[data-choice="personaSort"] {
+    width: 100px;
+    min-height: 30px;
+    padding-inline: 8px;
+    font-size: 12px;
+}
+#eg-memory-panel .egm-choice-trigger[data-choice="mergeTarget"] { flex: 1 1 0; }
+#eg-memory-panel .egm-choice-trigger[data-choice="npcRepairMode"] { flex: 1 1 154px; }
+#eg-memory-panel .egm-choice-trigger.egm-api-mode { width: min(100%,300px); }
+#eg-memory-panel .egm-choice-trigger.egm-fetched-models { display: inline-flex; }
+@media (max-width:363px) {
+    #eg-memory-panel .egm-choice-trigger { padding-inline: 7px; font-size: 12px; gap: 5px; }
+    #eg-memory-panel .egm-choice-trigger[data-choice="memorySort"] { width: 106px; }
+    #eg-memory-panel .egm-choice-trigger[data-choice="personaSort"] { width: 86px; }
+}
+
+/* The dialog lives in the same theme scope and rises above nested editors,
+   transformed host panels, sticky tabs and mobile scroll containers. */
+:is(#eg-memory-panel,.epistemic-graph-settings) dialog.egm-choice-layer {
+    box-sizing: border-box !important;
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
+    max-width: none !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    color: var(--egm-ink);
+    overflow: hidden;
+    text-align: left;
+    font: inherit;
+    transform: none !important;
+    z-index: 2147483647;
+    overscroll-behavior: contain;
+}
+.egm-choice-layer::backdrop { background: #0a102212; }
+.egm-choice-layer:has(.egm-choice-head)::backdrop { background: #04091470; backdrop-filter: blur(3px); }
+.egm-choice-layer * { box-sizing: border-box; }
+.egm-choice-pop {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    padding: 5px;
+    border: 1px solid var(--egm-outline);
+    border-radius: 12px;
+    background: var(--egm-popover-bg);
+    background: linear-gradient(128deg,var(--egm-popover-bg) 20%,color-mix(in srgb,var(--egm-accent) 6%,var(--egm-popover-bg)));
+    box-shadow: var(--egm-elevation,0 14px 42px #0003);
+    animation: egm-choice-drop .16s ease-out;
+    overflow: hidden;
+}
+.epistemic-graph-settings .egm-choice-pop { backdrop-filter: blur(24px); }
+.egm-choice-pop:has(.egm-choice-head) {
+    padding: 12px;
+    gap: 9px;
+    background: var(--egm-layer);
+    border-radius: 16px;
+}
+.egm-choice-pop.is-bottom {
+    border-radius: 17px 17px 0 0;
+    padding-bottom: max(env(safe-area-inset-bottom),12px);
+    animation: egm-choice-rise .22s cubic-bezier(.16,1,.3,1);
+}
+.egm-choice-menu {
+    min-height: 0;
+    max-width: 100%;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--egm-accent) transparent;
+    outline: none !important;
+    display: grid;
+    grid-template-columns: minmax(0,1fr);
+    grid-auto-rows: max-content;
+    align-content: start;
+    gap: 1px;
+}
+.egm-choice-menu.has-overflow { padding-right: 16px; }
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-menu button {
+    gap: 10px;
+    justify-content: space-between;
+    align-items: flex-start;
+    min-height: 40px;
+    padding: 9px 10px;
+    word-break: normal;
+    overflow-wrap: anywhere;
+    border-radius: 7px;
+}
+.egm-choice-menu button span { flex: 1; min-width: 0; }
+.egm-choice-menu .egm-ico { margin-top: 2px; color: var(--egm-sub); }
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-menu .egm-ico:last-child { opacity: 0; color: var(--egm-accent); stroke-width: 2.2; }
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-menu [aria-selected=true] {
+    background: var(--egm-selected);
+    color: var(--egm-accent);
+    font-weight: 700;
+}
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-menu [aria-selected=true] .egm-ico { opacity: 1; color: var(--egm-accent); }
+.egm-choice-menu small {
+    display: block;
+    margin-top: 3px;
+    color: var(--egm-sub);
+    font-size: 11.5px;
+    font-weight: 400;
+    line-height: 1.55;
+}
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-menu button:disabled { cursor: default; opacity: .45; }
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-menu button.is-focused:not([aria-selected=true]) {
+    background: color-mix(in srgb,var(--egm-accent) 9%,transparent);
+    box-shadow: inset 0 0 0 1px var(--egm-accent);
+}
+@media (hover:hover) {
+    :is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-menu button:enabled:hover {
+        box-shadow: inset 0 0 0 1px color-mix(in srgb,var(--egm-accent) 45%,transparent);
+    }
+}
+.egm-choice-head,.egm-choice-filter {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+    min-width: 0;
+}
+.egm-choice-head { padding-left: 4px; justify-content: space-between; font-size: 16px; }
+.egm-choice-head strong { min-width: 0; overflow-wrap: anywhere; }
+:is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-head .egm-choice-close {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    justify-content: center;
+    flex: none;
+    color: var(--egm-sub);
+}
+.egm-choice-filter {
+    padding: 0 10px;
+    background: var(--egm-field);
+    color: var(--egm-muted);
+    border: 1px solid var(--egm-outline);
+    border-radius: 9px;
+}
+.egm-choice-filter:focus-within { border-color: var(--egm-accent); }
+:is(#eg-memory-panel,.epistemic-graph-settings) input.egm-choice-search {
+    appearance: none;
+    background: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    font: inherit;
+    font-size: 13px;
+    padding: 0;
+    margin: 0;
+    color: var(--egm-ink);
+    min-width: 0;
+    flex: 1;
+    min-height: 38px;
+}
+.egm-choice-empty, .egm-choice-group { color: var(--egm-sub); font-size: 12px; padding: 8px; }
+.egm-choice-empty { text-align: center; padding-block: 20px; }
+@keyframes egm-choice-drop { from { opacity: 0; transform: translateY(-3px) scale(.97); } }
+@keyframes egm-choice-rise { from { opacity: 0; transform: translateY(25px); } }
+@media (prefers-reduced-motion:reduce) {
+    .egm-choice-pop,.egm-choice-pop.is-bottom { animation: none; }
+    .egm-choice-trigger .egm-ico { transition: none; }
+}

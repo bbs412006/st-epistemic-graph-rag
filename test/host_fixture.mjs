@@ -189,7 +189,7 @@ export async function bootHarness({ chatId = 'chat-A', bookName = '', bookData =
             completeCancelled() { this.dlg.remove(); this.opts.onClose?.(); }
         },
         document: mockDocument,
-        confirm: () => true,
+        askConfirmation: async () => true,
         setTimeout, clearTimeout, console, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, Date,
         globalThis: null
     };

@@ -11,6 +11,11 @@ const ALL_THEMES = [
 // 1. 验证 style.css 覆盖所有非 auto 主题及新旧双布局规则
 {
     const css = fs.readFileSync(new URL('../style.css', import.meta.url), 'utf8');
+    const sheets = [...css.matchAll(/@import url\('\.\/(.*?)'\);/g)].map(match => match[1]);
+    for (const part of ['fonts', 'theme', 'choices', 'scroll', 'memories', 'settings', 'sections']) {
+        const file = 'ui_' + part + '.css';
+        assert.ok(sheets.includes(file) && fs.existsSync(new URL('../' + file, import.meta.url)), file);
+    }
     for (const theme of ALL_THEMES) {
         if (theme === 'auto') continue;
         assert.ok(css.includes(`[data-ui-theme="${theme}"]`), `style.css must define theme ${theme}`);
@@ -179,7 +184,7 @@ const sb = {
         querySelector: sel => body.querySelector(sel),
         createElement: tag => new MiniEl(tag)
     },
-    confirm: () => true,
+    askConfirmation: async () => true,
     setTimeout,
     clearTimeout,
     console,
@@ -206,6 +211,7 @@ const liveSettings = {
     autoJudgeRecall: false
 };
 
+let revision = 1;
 const mockActions = {
     getState: () => ({
         hasChat: true,
@@ -221,6 +227,8 @@ const mockActions = {
         recallJudge: { running: false, progress: '', modelLabel: 'deepseek-chat', isTavernMain: false },
         inspector: {
             chatId: 'chat_ui_test',
+            roleFloor: 108,
+            graphVersion: revision,
             activeSpeaker: '阳灿',
             factCount: 2,
             coveredFloorCount: 93,
@@ -246,7 +254,8 @@ const mockActions = {
             abilities: ['辨音'],
             aliasMeta: [],
             aliasCandidates: [{ alias: '星灿', count: 1, conflicted: false }],
-            items: [{ factId: 'f1', shortId: 'F01', messageId: 89, content: '把红绳钥匙交给你', sourceType: 'ACTOR', isSecret: true }]
+            items: [{ factId: 'f1', shortId: 'F01', messageId: 89, content: '把红绳钥匙交给你',
+                distortedContent: '听说钥匙已丢失', sourceType: 'HEARSAY', isSecret: true }]
         }
         : { aliases: ['欣桐'], abilities: [], aliasMeta: [], aliasCandidates: [], items: [] },
     inspectMatrix: () => ({
@@ -276,14 +285,20 @@ assert.equal(sb.mountMemoryWand(mockActions), true);
 assert.equal(sb.openMemoryCenter('memories'), true);
 
 const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
+for (const file of ['manifest.json', 'package.json']) {
+    const {version} = JSON.parse(fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8'));
+    assert.equal(panel.querySelector('.egm-version').textContent, 'v' + version, file);
+}
+assert.equal(panel.querySelector('[data-state="headerFloor"]').textContent, '第 108 楼');
+assert.equal(panel.querySelectorAll('[role="tab"]').length, 6);
 for (const state of ['overviewTaPills', 'transamPills']) {
     const pills = panel.querySelector(`[data-state="${state}"]`).textContent;
     assert.ok(pills.includes('5.0.23.6-ta-core.1.5.0.3') && pills.includes('已让权给外置脚本 (5.4.5)'));
     assert.ok(pills.includes('内核未接管记忆请求'));
 }
-assert.equal(panel.dataset.uiLayout, 'compact', '默认应为清爽移动版');
+assert.equal(panel.dataset.uiLayout, 'compact', '默认应为清爽版');
 assert.equal(panel.dataset.uiTheme, 'auto', '默认主题应为自动适配');
-assert.equal(panel.querySelector('[data-state="quickLayoutBtn"]').textContent, '原版', '清爽版右上角快捷按钮应提示一键切回原版');
+assert.equal(panel.querySelector('[data-state="quickLayoutBtn"]').textContent, '经典版', '清爽版右上角快捷按钮应提示一键切回经典版');
 assert.equal(panel.querySelector('[data-tab-dot="memories"]').hidden, false, '有疑似候选别名时记忆 Tab 应显示提示点');
 assert.equal(panel.querySelector('[data-tab-dot="logs"]').hidden, false, '有未评分召回时日志 Tab 应显示提示点');
 
@@ -334,7 +349,9 @@ assert.equal(panel.querySelector('[data-state="logMoreMenu"]').dataset.open, 'fa
 
 // 设置页：检查 10 套主题色板、切肤持久化、折叠式 API 卡及导入三红副 API 自动展开
 await panel.dispatch('click', panel.querySelector('[role="tab"][data-tab="settings"]'));
-const settingsSwatches = panel.querySelectorAll('[data-state="appearanceCard"] [data-action="setUiTheme"]');
+const settingsPicker = panel.querySelector('[data-state="appearanceCard"] [data-action="toggleQuickTheme"]');
+assert.ok(settingsPicker, '外观设置入口打开同一个配色面板');
+const settingsSwatches = panel.querySelectorAll('[data-state="quickThemeMenu"] [data-action="setUiTheme"]');
 assert.equal(settingsSwatches.length, ALL_THEMES.length, '设置页必须展示全部 10 套主题色板');
 
 await panel.dispatch('click', panel.querySelector('[data-action="toggleQuickTheme"]'));
@@ -345,7 +362,9 @@ assert.equal(liveSettings.uiTheme, 'paper-light');
 assert.equal(panel.querySelector('[data-state="activeThemePill"]').textContent, '柔光浅纸');
 assert.equal(panel.querySelector('[data-state="quickThemeMenu"]').dataset.open, 'false');
 
-await panel.dispatch('click', panel.querySelector('[data-state="appearanceCard"] [data-ui-theme="haro-mint"]'));
+await panel.dispatch('click', settingsPicker);
+assert.equal(panel.querySelector('[data-state="quickThemeMenu"]').dataset.open, 'true');
+await panel.dispatch('click', panel.querySelector('[data-state="quickThemeMenu"] [data-ui-theme="haro-mint"]'));
 assert.equal(panel.dataset.uiTheme, 'haro-mint');
 assert.equal(panel.querySelector('[data-state="activeThemePill"]').textContent, '哈罗翠绿');
 
@@ -359,20 +378,47 @@ assert.equal(sumApiSec.dataset.expanded, 'false');
 await panel.dispatch('click', sumApiSec.querySelector('[data-action="importTransamSubApi"]'));
 assert.equal(sumApiSec.dataset.expanded, 'true', '读取三红副 API 后应自动展开总结 API 表单方便保存');
 
-// 一键切回「经典原版」界面 & 验证完整还原
+// 一键切回「经典版」界面 & 验证完整还原
 await panel.dispatch('click', panel.querySelector('[data-action="toggleUiLayout"]'));
-assert.equal(panel.dataset.uiLayout, 'classic', '一键切回经典原版必须立即生效');
-assert.equal(liveSettings.uiLayout, 'classic', '经典原版布局选择必须持久化保存');
-assert.equal(panel.querySelector('[data-state="quickLayoutBtn"]').textContent, '新版', '经典原版下快捷按钮应变为切回新版');
-assert.equal(panel.querySelector('details[data-fold="extractRules"]').open, true, '切回经典原版时回填规则卡应自动展开');
-assert.equal(panel.querySelector('details[data-fold="floorPreview"]').open, true, '切回经典原版时选楼预览应自动展开');
+assert.equal(panel.dataset.uiLayout, 'classic', '一键切回经典版必须立即生效');
+assert.equal(liveSettings.uiLayout, 'classic', '经典版布局选择必须持久化保存');
+assert.equal(panel.querySelector('[data-state="quickLayoutBtn"]').textContent, '清爽版', '经典版下快捷按钮应变为切回清爽版');
+assert.equal(panel.querySelector('details[data-fold="extractRules"]').open, true, '切回经典版时回填规则卡应自动展开');
+assert.equal(panel.querySelector('details[data-fold="floorPreview"]').open, true, '切回经典版时选楼预览应自动展开');
 
 await panel.dispatch('click', panel.querySelector('[role="tab"][data-tab="matrix"]'));
-assert.ok(panel.querySelector('.egm-matrix-table'), '经典原版下知情矩阵应默认展示传统矩阵表');
+assert.ok(panel.querySelector('.egm-matrix-table'), '经典版下知情矩阵应默认展示传统矩阵表');
 
-// 再切回清爽移动版
+// 再切回清爽版
 await panel.dispatch('click', panel.querySelector('[data-action="toggleUiLayout"]'));
 assert.equal(panel.dataset.uiLayout, 'compact');
 assert.equal(liveSettings.uiLayout, 'compact');
+
+// A modal confirmation can span host updates, including a different graph revision.
+await panel.dispatch('click', panel.querySelector('[role="tab"][data-tab="memories"]'));
+let calls = 0;
+mockActions.deleteFact = async () => { calls++; return false; };
+let resolvePrompt, preview;
+sb.askConfirmation = (_, title, text, label, options) => new Promise(resolve => {
+    resolvePrompt = resolve;
+    preview = options.quote;
+});
+const removeFact = () => panel.dispatch('click', panel.querySelector('[data-action="deleteFact"]'));
+const waiting = removeFact();
+assert.equal(panel.querySelector('.egm-memory-text').textContent, '听说钥匙已丢失');
+assert.equal(preview, '客观事实 · 第 89 楼 · F01\n把红绳钥匙交给你');
+assert.equal(typeof resolvePrompt, 'function');
+revision++;
+resolvePrompt(true);
+await waiting;
+assert.equal(calls, 0);
+const notice = panel.querySelector('[data-state="notice"]');
+assert.match(notice.textContent, /重新核对/);
+await panel.dispatch('click', panel.querySelector('[data-action="dismissNotice"]'));
+assert.equal(notice.textContent, '');
+sb.askConfirmation = async () => true;
+await removeFact();
+assert.equal(calls, 1);
+assert.match(notice.textContent, /未删除/, '写入被拒绝时不能误报成功');
 
 console.log('[PASS] verify_ui_themes_and_layouts: 10 themes, compact/classic instant switch, drawers, collapsible APIs & matrix dual-view all passed');

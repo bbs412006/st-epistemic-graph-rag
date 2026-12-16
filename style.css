@@ -1,4 +1,11 @@
 @import url('./relation_chart.css');
+@import url('./ui_fonts.css');
+@import url('./ui_theme.css');
+@import url('./ui_choices.css');
+@import url('./ui_scroll.css');
+@import url('./ui_settings.css');
+@import url('./ui_memories.css');
+@import url('./ui_sections.css');
 
 /* ---- Epistemic GraphRAG Sidebar Card ---- */
 .epistemic-graph-settings {
@@ -736,8 +743,8 @@
 }
 .eg-memory-panel [data-memory-kind] {
     --egm-kind: #94a3b8;
-    --egm-ink: color-mix(in srgb, var(--egm-kind) 71%, var(--egm-tone-text));
-    --egm-line: color-mix(in srgb, var(--egm-kind) 46%, var(--egm-border));
+    --egm-kind-ink: color-mix(in srgb, var(--egm-kind) 71%, var(--egm-tone-text));
+    --egm-kind-line: color-mix(in srgb, var(--egm-kind) 46%, var(--egm-border));
     --egm-tag-bg: color-mix(in srgb, var(--egm-kind) 12%, transparent);
     --egm-wash: 12%;
     --egm-wash-end: 3%;
@@ -755,12 +762,12 @@
     --egm-wash-end: 10%;
 }
 .eg-memory-panel[data-ui-theme="auto"] [data-memory-kind] {
-    --egm-ink: color-mix(in srgb, var(--egm-kind) 58%, var(--egm-tone-text));
+    --egm-kind-ink: color-mix(in srgb, var(--egm-kind) 58%, var(--egm-tone-text));
 }
 .eg-memory-panel :is(.egm-memory-card, .egm-persona-record, .egm-follow-entry,
         .egm-mx-card, .egm-log-fact, .egm-pg-item, .egm-pg-woken)[data-memory-kind] {
     border-color: var(--egm-kind);
-    border-color: var(--egm-line);
+    border-color: var(--egm-kind-line);
     background-color: var(--egm-card);
     background-image: linear-gradient(152deg,
         color-mix(in srgb, var(--egm-kind) var(--egm-wash), transparent),
@@ -783,8 +790,8 @@
 .eg-memory-panel [data-memory-kind] :is(.egm-memory-kind, .egm-memory-state, .egm-rumor-box .egm-badge),
 .eg-memory-panel :is(.egm-mx-dot, .egm-mx-cell, .egm-mx-chip)[data-memory-kind]:not(.is-none),
 .eg-memory-panel .egm-filter-pills button[data-memory-kind].is-active {
-    color: var(--egm-ink);
-    border-color: var(--egm-line);
+    color: var(--egm-kind-ink);
+    border-color: var(--egm-kind-line);
     background-color: var(--egm-tag-bg);
 }
 .eg-memory-panel .egm-memory-foot {
@@ -810,7 +817,7 @@
     font-size: 12.5px;
     line-height: 1.45;
     padding: 6px 9px;
-    border-left: 2px solid var(--egm-line);
+    border-left: 2px solid var(--egm-kind-line);
     background: var(--egm-tag-bg);
     border-radius: 0 6px 6px 0;
     overflow-wrap: anywhere;
@@ -2794,31 +2801,6 @@
     min-width: 0;
 }
 
-/* 清爽版：底部浮层 Toast 通知，不抢占手机顶部空间 */
-.eg-memory-panel[data-ui-layout="compact"] .egm-notice:empty {
-    display: none;
-}
-
-.eg-memory-panel[data-ui-layout="compact"] .egm-notice:not(:empty) {
-    position: absolute;
-    left: 14px;
-    right: 14px;
-    bottom: 12px;
-    z-index: 45;
-    max-width: none;
-    white-space: normal;
-    padding: 8px 12px;
-    border-radius: 10px;
-    border: 1px solid color-mix(in srgb, var(--egm-accent) 45%, var(--egm-border));
-    background: var(--egm-popover-bg);
-    color: var(--egm-sticky-text);
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
-    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
-    font-size: 12.5px;
-    pointer-events: none;
-}
-
 /* 清爽版：6 等分一屏直达导航（移动端也不需要横滑） */
 .eg-memory-panel[data-ui-layout="compact"] .egm-tabs {
     display: grid;
@@ -3435,7 +3417,7 @@
 }
 .egm-follow-closed > summary span {
     margin-inline-start: 10px;
-    color: var(--egm-ink);
+    color: var(--egm-kind-ink);
 }
 .egm-follow-closed[open] > summary span { display: none; }
 .egm-follow-closed[open] > summary { color: var(--egm-accent); }
@@ -3763,7 +3745,7 @@
 .egm-mx-proof p, .egm-mx-grant-box p { white-space: pre-wrap; margin: 0 0 5px; }
 .egm-mx-subjective[data-memory-kind] {
     padding-inline-start: 9px;
-    border-inline-start: 2px solid var(--egm-line);
+    border-inline-start: 2px solid var(--egm-kind-line);
 }
 .egm-mx-subjective .egm-mx-hint { margin-bottom: 5px; }
 .egm-mx-records, .egm-mx-belief { border-top: 1px solid var(--egm-border); }
@@ -3789,10 +3771,6 @@
 .egm-mx-belief button { margin: 7px 0; }
 .egm-mx-workspace .egm-matrix-detail .egm-settings-grid { grid-template-columns: repeat(2, minmax(0,1fr)) !important; }
 .egm-mx-workspace .egm-meta-field:last-child:nth-child(odd) { grid-column: 1 / -1; }
-.eg-memory-panel[data-ui-layout="compact"]:has(.egm-notice:not(:empty)) .egm-matrix-detail:not([hidden]) {
-    bottom: 40px;
-    margin-bottom: 40px;
-}
 .egm-mx-path { list-style: none; margin: 0 0 0 5px; padding: 0; }
 .egm-mx-path li { position: relative; padding: 3px 0 9px 15px; border-left: 1px solid var(--egm-border); }
 .egm-mx-path li[data-memory-kind]::before { background: var(--egm-kind); }

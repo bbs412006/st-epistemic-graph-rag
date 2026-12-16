@@ -617,7 +617,7 @@ let capturedWandActions = null;
             revokeObjectURL: () => {}
         },
         document: mockDocument,
-        confirm: () => true,
+        askConfirmation: async () => true,
         setTimeout, clearTimeout, console, Map, Set, JSON, Math, Number, Array, String, Boolean, Promise, RegExp, Object, Error, Date,
         globalThis: null
     };

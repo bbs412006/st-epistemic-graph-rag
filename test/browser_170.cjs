@@ -1,5 +1,7 @@
 // Offline browser integration. Run node test/browser_170.cjs [--screenshots PATH]
-// [--root PATH] [--widths 320,390,1024]. Requires Playwright and Chromium.
+// [--root PATH] [--widths 320,390,1024] [--visual-only] [--host-css PATH_TO_ST_PUBLIC].
+// Requires Playwright and Chromium.
+// --visual-only is a screenshot pass, not a substitute for the interactive regression suite.
 // Host chrome and event hooks are local fixtures. The extension, graph, actions,
 // relation diagram, popup contents and styles are loaded from the actual package.
 const { chromium } = require('playwright');
@@ -7,15 +9,22 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { values: opts } = require('node:util').parseArgs({ options: {
-    root: { type: 'string', default: path.resolve(__dirname, '..') },
-    screenshots: { type: 'string' }, widths: { type: 'string', default: '320,390,1024' }
+    root: { type: 'string', default: path.resolve(__dirname, '..') }, 'host-css': {type:'string'},
+    'visual-only': { type:'boolean' }, screenshots: { type: 'string' }, widths: { type: 'string', default: '320,390,1024' }
 } });
 
 const read = file => fs.readFileSync(path.join(opts.root, file), 'utf8');
+const version=JSON.parse(read('manifest.json')).version;
 const modules = Object.fromEntries(fs.readdirSync(opts.root)
     .filter(file => file.endsWith('.js')).map(file => [file, read(file)]));
-const css = read('style.css').replace(/@import\s+(?:url\()?["']?(?:\.\/)?relation_chart\.css["']?\)?\s*;/g,
-    () => read('relation_chart.css'));
+// The offline page has no base URL for relative extension stylesheets.
+const css = read('style.css').replace(/@import\s+(?:url\(\s*)?["']?(?:\.\/)?([\w.-]+\.css)["']?\s*\)?\s*;/g,
+    (_, file) => read(file));
+// A local SillyTavern checkout can supply the real .menu_button, popup,
+// form control, and mobile overrides without booting the server or a chat.
+const hostCss = opts['host-css'] && ['style.css','css/popup.css','css/extensions-panel.css','css/mobile-styles.css']
+    .map(file => fs.readFileSync(path.join(opts['host-css'],file),'utf8')
+        .replace(/@import\s+[^;]+;/g,'').replace(/url\([^)]+\)/g,'none')).join('\n');
 const shell = '<!doctype html><html lang="zh-CN"><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<style>body{margin:0;color:#f1f5ff;background:#0d1019;font:15px/1.4 system-ui,sans-serif}' +
@@ -27,7 +36,7 @@ const shell = '<!doctype html><html lang="zh-CN"><meta charset="utf-8">' +
     '<div id="extensionsMenu"></div><div id="extensions_settings2" hidden></div></body></html>';
 
 async function bootstrap({ sources, layout }) {
-    const store = new Map(), handlers = new Map();
+    const store = new Map(), handlers = new Map(), prompts = new Map();
     Object.defineProperty(window, 'indexedDB', { value: undefined });
     Object.defineProperty(window, 'localStorage', { value: {
         getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value),
@@ -55,7 +64,15 @@ async function bootstrap({ sources, layout }) {
             this.dlg.innerHTML = '<div class="popup-body"><div class="popup-content">' + html + '</div></div>';
             document.body.append(this.dlg);
         }
-        show() { this.dlg.showModal(); this.opts.onOpen?.(); }
+        show() {
+            this.dlg.showModal();
+            requestAnimationFrame(()=>{
+                if (!this.dlg.isConnected) return;
+                if (this.dlg.querySelector('select:not([multiple]):not(.egm-choice-source)'))
+                    throw Error('Unstyled select visible during host opening animation');
+                this.opts.onOpen?.();
+            });
+        }
         complete() { this.dlg.close(); this.opts.onClose?.(); this.dlg.remove(); }
         completeCancelled() { this.complete(); }
     }
@@ -69,7 +86,7 @@ async function bootstrap({ sources, layout }) {
         Popup, POPUP_TYPE: { DISPLAY: 'display' }, extension_settings, getContext: () => ctx,
         user_avatar: ctx.user_avatar, event_types: new Proxy({}, { get: (_, key) => key }),
         eventSource: { on: (key, fn) => handlers.set(key, fn), makeLast() {} },
-        extension_prompt_types: { IN_CHAT: 1 }, setExtensionPrompt() {},
+        extension_prompt_types: { IN_CHAT: 1 }, setExtensionPrompt:(key,text)=>prompts.set(key,text),
         async saveSettings() {}, saveSettingsDebounced() {}, getRequestHeaders: () => ({})
     };
     const imports = {};
@@ -124,13 +141,13 @@ async function bootstrap({ sources, layout }) {
     g.addCommitment({ content: '私下查阅封存的名册。', createdAtMsg: 79, knowers: ['沈星'], withNpcs: [u] });
     const done = g.addCommitment({ content: '归还茶壶。', createdAtMsg: 71, knowers: [u, '乔雨'] });
     g.resolveCommitment(done.id, { status: 'fulfilled', floor: 77 });
-    window.story = { g, u, ui, ctx, handlers };
+    window.story = { g, u, ui, ctx, handlers, prompts };
     return u;
 }
 
 // Earlier events and repeated, confirmed requests, including a tie and two
 // never-used records. All go through the real graph and memory panel actions.
-async function verifyMemoryCards(page, check, tap) {
+async function seedMemoryCards(page) {
     await page.evaluate(async () => {
         const {g, ui} = window.story;
         const npc = '沈星';
@@ -155,6 +172,10 @@ async function verifyMemoryCards(page, check, tap) {
         })));
         ui.refreshMemoryPanel();
     });
+}
+
+async function verifyMemoryCards(page, check, tap) {
+    await seedMemoryCards(page);
     const sort = page.locator('select[data-wb="memorySort"]');
     const cards = page.locator('[data-wb="memoryList"] .egm-memory-card');
     const ids = () => cards.evaluateAll(nodes=>nodes.map(c=>c.dataset.factCard));
@@ -222,6 +243,252 @@ async function verifyMemoryCards(page, check, tap) {
     assert.deepEqual((await ids()).slice(0,6),frequent);
 }
 
+// Chromium touch contexts must exercise pointer capture on the real scroll
+// thumb, not just simulate the final value by assigning scrollTop.
+async function drag(page, touch, start, end) {
+    if (touch) {
+        const session=await page.context().newCDPSession(page);
+        try {
+            const send=(type,p)=>session.send('Input.dispatchTouchEvent',{type,
+                touchPoints:p?[{...p,id:1,radiusX:1,radiusY:1}]:[]});
+            await send('touchStart',start);
+            for (let i=1; i<=6; i++) await send('touchMove',{
+                x:start.x+(end.x-start.x)*i/6, y:start.y+(end.y-start.y)*i/6
+            });
+            await send('touchEnd');
+        } finally {
+            await session.detach();
+        }
+    } else {
+        await page.mouse.move(start.x,start.y);
+        await page.mouse.down();
+        await page.mouse.move(end.x,end.y,{steps:6});
+        await page.mouse.up();
+    }
+}
+
+async function verifyControls(page,touch,check,tap) {
+    const at=s=>page.locator(s).first();
+    const use=s=>tap(at(s+':visible'));
+    const action=n=>'[data-action="'+n+'"]';
+    const option=v=>'.egm-choice-menu [role="option"][data-value="'+v+'"]';
+    const choice=k=>'.egm-choice-trigger[data-choice="'+k+'"]';
+    const settings=key=>page.evaluate(k=>story.ctx.extensionSettings['st-epistemic-graph-rag'][k],key);
+    const versionTag=at('.egm-version');
+    assert.equal((await versionTag.innerText()).trim(),'v'+version);
+    const headerTop=(await versionTag.boundingBox()).y;
+    const rail=at('[data-scroll-for="body"][role="scrollbar"]');
+    await rail.waitFor();
+    assert.equal(await rail.getAttribute('aria-orientation'),'vertical');
+    await rail.press('Home');
+    const thumb=rail.locator('.egm-scroll-thumb');
+    const [box,nub]=await Promise.all([rail.boundingBox(),thumb.boundingBox()]);
+    assert.ok(nub.height>=27 && nub.height<box.height && box.width>=16);
+    const origin={x:nub.x+nub.width/2,y:nub.y+nub.height/2};
+    await drag(page,touch,origin,{x:origin.x,y:origin.y+(box.height-nub.height)*.65});
+    await page.waitForFunction(()=>document.querySelector('.egm-body').scrollTop>0);
+    assert.ok(Number(await rail.getAttribute('aria-valuenow'))>30);
+    assert.ok(Math.abs((await versionTag.boundingBox()).y-headerTop)<1,'sticky version');
+    await rail.press('Home');
+    if (touch) {
+        const strip=at('[data-scroll-for="roles"][role="scrollbar"]');
+        await strip.waitFor();
+        assert.equal(await strip.getAttribute('aria-orientation'),'horizontal');
+        await strip.press('End');
+        assert.ok(await page.evaluate(()=>document.querySelector('[data-wb="npcTrack"]').scrollLeft>0));
+        await strip.press('Home');
+        await use(action('openFollowups'));
+        assert.match(await at('[data-wb="npcCommitmentsList"]').innerText(),/私下查阅/);
+        await use(action('backFromFollowups'));
+    }
+    const sort=at(choice('memorySort'));
+    await tap(sort);
+    assert.equal(await sort.getAttribute('aria-expanded'),'true');
+    assert.equal(await at(option('frequent')).getAttribute('aria-selected'),'true');
+    assert.equal(await page.locator('.egm-choice-menu [role="option"]').count(),4);
+    await check('sort');
+    await page.keyboard.press('Escape');
+    assert.equal(await sort.getAttribute('aria-expanded'),'false');
+    assert.equal(await settings('memorySort'),'frequent');
+    await tap(sort);
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    assert.equal(await settings('memorySort'),'rare');
+    assert.match(await sort.innerText(),/召回最少/);
+    await tap(sort);
+    await use(option('frequent'));
+    assert.equal(await settings('memorySort'),'frequent');
+    const remove=action('deleteFact')+'[data-fact-id="ticket"]';
+    const kept=()=>page.evaluate(()=>story.g.facts.has('ticket'));
+    await use(remove);
+    await at('[role="alertdialog"]').waitFor();
+    assert.ok(await kept(),'no deletion while confirmation is open');
+    await check('confirm');
+    await use(action('confirmCancel'));
+    assert.ok(await kept(),'cancel leaves the graph intact');
+    await use(remove);
+    await use(action('confirmAccept'));
+    await page.waitForFunction(()=>!story.g.facts.has('ticket'));
+    assert.ok(await page.evaluate(()=>story.g.facts.has('lantern')));
+
+    await use('[data-tab="settings"]');
+    await use('[data-state="appearanceCard"] '+action('toggleQuickTheme'));
+    const search=at('[data-theme-search]');
+    await search.waitFor();
+    await check('themes');
+    await search.fill('浅纸');
+    const matches=page.locator('[data-state="quickThemeMenu"] '+action('setUiTheme')+':visible');
+    assert.equal(await matches.count(),1);
+    await tap(matches);
+    assert.equal(await settings('uiTheme'),'paper-light');
+    await check('settings');
+    await use(choice('realtimeBuildMode'));
+    assert.equal(await page.locator('.egm-choice-menu [role="option"] small').count(),3);
+    await check('dropdown');
+    await use(option('inline'));
+    assert.equal(await settings('realtimeBuildMode'),'inline');
+    await use(choice('realtimeBuildMode'));
+    await use(option('hybrid'));
+    const step=action('stepConfig')+'[data-field="commitmentCooldown"]';
+    const delay=at('[data-config-field="commitmentCooldown"]');
+    const start=Number(await delay.inputValue());
+    await use(step+'[data-step="1"]');
+    assert.equal(await settings('commitmentCooldown'),start+1);
+    await use(step+'[data-step="-1"]');
+    assert.equal(await settings('commitmentCooldown'),start);
+    const limit=at('[data-state="topKRange"]'), number=at('[data-config-field="topK"]');
+    await limit.press('End');
+    assert.equal(await number.inputValue(),'24');
+    assert.equal(await settings('topK'),24);
+    await limit.evaluate(n=>n.scrollIntoView({block:'center',behavior:'instant'}));
+    const area=await limit.boundingBox();
+    await drag(page,touch,{x:area.x+area.width-8,y:area.y+area.height/2},
+        {x:area.x+area.width*.35,y:area.y+area.height/2});
+    const changed=Number(await limit.inputValue());
+    assert.ok(changed>5 && changed<13,'range thumb dragged to about one third');
+    assert.equal(await settings('topK'),changed);
+    assert.equal(await number.inputValue(),String(changed));
+    await number.fill('8');
+    await number.blur();
+    assert.equal(await limit.inputValue(),'8');
+    assert.equal(await settings('topK'),8);
+    await use(action('toggleQuickTheme'));
+    await use('[data-state="quickThemeMenu"] '+action('setUiTheme')+'[data-ui-theme="auto"]');
+    const layout=touch?'compact':'classic';
+    const other=touch?'classic':'compact';
+    const layoutSwitch=at('[data-state="quickLayoutBtn"]');
+    const selected=l=>at(action('setUiLayout')+'[data-ui-layout="'+l+'"]');
+    if(await layoutSwitch.isVisible()) await tap(layoutSwitch);
+    else {
+        await use(action('toggleQuickTheme'));
+        assert.equal(await search.inputValue(),'','new search starts unfiltered');
+        await use('[data-state="sheetLayoutBtn"]');
+    }
+    assert.equal(await settings('uiLayout'),other);
+    assert.equal(await selected(other).getAttribute('aria-pressed'),'true');
+    await check('settings-alt-layout');
+    await tap(selected(layout));
+    assert.equal(await settings('uiLayout'),layout);
+    assert.equal(await selected(layout).getAttribute('aria-pressed'),'true');
+    await use('[data-tab="memories"]');
+}
+
+// Preview populated workspaces using the same popup, graph and tab commands as
+// the regression scenarios. No production markup is copied into the fixture.
+async function captureDesign(page, check, tap) {
+    await seedMemoryCards(page);
+    await page.evaluate(async()=>{
+        const {g,u,ctx,ui,handlers,prompts}=window.story;
+        for (let i=ctx.chat.length;i<=108;i++) ctx.chat.push({
+            name:i%2?'沈星':'林舟', is_user:!(i%2), mes:i===108?'那张旧船票现在在哪？':'第'+i+'楼', extra:{}
+        });
+        const npc='沈星';
+        const promise=(id,content,createdAtMsg,triggerLocation,triggerTime='')=>g.addCommitment({
+            id,content,createdAtMsg,triggerTime,triggerLocation,knowers:[npc],withNpcs:[u]
+        });
+        promise('delivery','替林舟把家书送到北岸的灯塔。',105,'北岸渡口','明日黄昏');
+        promise('map','比对旧航海图，补齐六月的渡船名册。',89,'雾港档案室');
+        g.resolveCommitment('map',{status:'progress',floor:103});
+        promise('return','归还借来的铜钥匙。',72,'南渡口');
+        g.resolveCommitment('return',{status:'fulfilled',floor:108});
+        await g.ingestEvent({event:{id:'lighthouse',messageId:99,participants:[npc]},
+            facts:[{id:'lantern_clue',content:'灯塔熄灭的原因已查明，旧电缆进了水。',
+                narrative:{key:'灯塔',status:'resolved',importance:3}}],
+            epistemicGrants:[{npcId:npc,factId:'lantern_clue',sourceType:'WITNESS'}]});
+        await window.epistemicGraphInterceptor(structuredClone(ctx.chat),8192,()=>{},'normal');
+        const memory=prompts.get('epistemic_graph_rag');
+        if (!memory) throw Error('No writing request to display in log');
+        await handlers.get('CHAT_COMPLETION_SETTINGS_READY')({type:'normal',messages:[
+            {role:'system',content:memory},{role:'user',content:ctx.chat.at(-1).mes}
+        ]});
+        ui.refreshMemoryPanel();
+    });
+    const at=s=>page.locator(s+':visible').first();
+    const action=k=>'[data-action="'+k+'"]';
+    const go=async k=>tap(at('[data-tab="'+k+'"]'));
+    const theme=t=>page.evaluate(name=>{
+        const {ctx,ui}=window.story;
+        ctx.extensionSettings['st-epistemic-graph-rag'].uiTheme=name;
+        ui.refreshMemoryPanel();
+    },t);
+    const top=()=>page.locator('.egm-body').first().evaluate(el=>el.scrollTo({top:0,behavior:'instant'}));
+    const optionalOverlay=async (selector,name)=>{
+        if(!await at(selector).isVisible())return;
+        await tap(at(selector));
+        await check(name);
+        await page.keyboard.press('Escape');
+    };
+    await theme('haro-blue');
+    await top();
+    await check('memories');
+    await theme('paper-light');
+    await check('light');
+    await theme('haro-blue');
+    await optionalOverlay('.egm-choice-trigger[data-choice="memorySort"]','sort');
+    await tap(at(action('deleteFact')+'[data-fact-id="ticket"]'));
+    await check('confirm');
+    await tap(at(action('confirmCancel')));
+    await tap(at(action('editFact')+'[data-fact-id="ticket"]'));
+    await check('edit');
+    await tap(at(action('cancelEditFact')));
+    await top();
+    const shortcut=at(action('openFollowups'));
+    if(await shortcut.isVisible())await tap(shortcut);
+    const box=at('[data-wb="npcCommitmentsBox"]');
+    if(await box.isVisible()){
+        const history=box.locator('.egm-follow-closed');
+        if(await history.count())await history.evaluate(e=>e.open=true);
+        await box.evaluate(e=>e.scrollIntoView({block:'start',behavior:'instant'}));
+        await check('fulfilled');
+        await theme('paper-light');
+        await check('fulfilled-light');
+        await theme('haro-blue');
+    }
+    if(await at(action('backFromFollowups')).isVisible())await tap(at(action('backFromFollowups')));
+    await tap(at(action('selectPersona')));
+    await top();
+    await check('profile');
+    await go('matrix');
+    await tap(at(action('setMatrixView')+'[data-matrix-view="table"]'));
+    await top();
+    await check('matrix');
+    await tap(at(action('showRelations')));
+    await top();
+    await check('relations');
+    for(const tab of ['overview','logs','backfill','settings']){
+        await go(tab);
+        await top();
+        await check(tab);
+    }
+    await theme('paper-light');
+    await top();
+    await check('settings-light');
+    await optionalOverlay('select[data-config-field="realtimeBuildMode"] + .egm-choice-trigger','dropdown');
+    await theme('haro-blue');
+    await tap(at(action('toggleQuickTheme')));
+    await check('themes');
+}
+
 async function scenario(browser, width) {
     const touch = width < 720;
     const context = await browser.newContext({
@@ -232,7 +499,7 @@ async function scenario(browser, width) {
     await context.route(/^https?:/, r => { errors.push(r.request().url()); return r.abort(); });
     page.on('pageerror', e => errors.push(e.stack));
     page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
-    page.on('dialog', d => d.accept());
+    page.on('dialog', d => { errors.push('Unexpected native '+d.type()); return d.dismiss(); });
     page.setDefaultTimeout(12000);
     const at = selector => page.locator(selector).first();
     const tap = locator => touch ? locator.tap() : locator.click();
@@ -248,6 +515,10 @@ async function scenario(browser, width) {
         if (opts.screenshots) await page.screenshot({ path: path.join(opts.screenshots, width + '-' + name + '.png') });
     };
     async function check(name) {
+        // Rotating chevrons can extend beyond their final bounds during transitions.
+        await page.evaluate(()=>Promise.allSettled(document.getAnimations()
+            .filter(a=>a.effect?.getComputedTiming().endTime<=400).map(a=>a.finished)));
+        await snapshot(name);
         const labels = await page.locator('#eg-memory-panel').evaluate(el => [
             el.innerText, ...[...el.querySelectorAll('[title],[aria-label]')].flatMap(node =>
                 [node.title, node.getAttribute('aria-label')])
@@ -260,15 +531,20 @@ async function scenario(browser, width) {
                 .map(el => [el.id || el.dataset.tabpanel || el.dataset.state || el.tagName, el.scrollWidth - el.clientWidth]);
         });
         assert.deepEqual(leaking, [], 'Unexpected horizontal overflow at ' + width + 'px on ' + name + ': ' + JSON.stringify(leaking));
-        if (opts.screenshots && touch) await page.waitForTimeout(260);
-        await snapshot(name);
     }
     try {
         await page.setContent(shell);
+        if (hostCss) await page.addStyleTag({content:hostCss+'\n#extensionsMenu {display:block!important; inset:0 auto auto 0!important}'});
         await page.addStyleTag({ content: css });
         const u = await page.evaluate(bootstrap, { sources: modules, layout: touch ? 'compact' : 'classic' });
         assert.ok(u);
         await click('#eg-memory-wand-entry');
+        if (opts['visual-only']) {
+            await captureDesign(page, check, tap);
+            assert.deepEqual(errors, []);
+            console.log('Captured',width,'px with plugin',version);
+            return;
+        }
         const roster = at(wb('npcPills'));
         const persona = roster.locator(':scope > ' + wb('personaPill') + act('selectPersona') + ':first-child');
         const sections = at(wb('personaWorkspace'));
@@ -296,6 +572,7 @@ async function scenario(browser, width) {
         assert.ok(Math.abs(shift.delta) < 1, 'the first button should stay pinned while scrolling');
         assert.ok(shift.overlap <= 0, 'the scrolled roles must not overlap the protagonist');
         await verifyMemoryCards(page, check, tap);
+        await verifyControls(page, touch, check, tap);
         await tap(persona);
         await at(wb('personaProfile')).waitFor();
         assert.deepEqual(await sections.locator(':scope > [data-wb]:visible').evaluateAll(nodes => nodes.map(n => n.dataset.wb)),
@@ -408,8 +685,15 @@ async function scenario(browser, width) {
         await tab('memories');
         await tap(persona);
         assert.match(await special.textContent(), /旧票背面写着暗号/, 'switching back restores the knowledge section');
+        // A seventh available target upgrades this field to a searchable sheet.
+        await page.evaluate(()=>{ story.g.registerNpc('海音'); story.ui.refreshMemoryPanel(); });
         await click(wb('roleRelations') + ' ' + act('addRelation'));
-        await field('target').selectOption('叶安');
+        await click(editor+'.egm-choice-trigger[data-choice="target"]');
+        await at('.egm-choice-search').fill('叶安');
+        assert.equal(await page.locator('.egm-choice-menu [role="option"]').count(),1);
+        await check('search-choice');
+        await click('.egm-choice-menu [role="option"][data-value="叶安"]');
+        assert.equal(await field('target').inputValue(),'叶安');
         await save('认识');
         assert.match(await at(wb('roleRelations')).innerText(), /认识/);
         await click(wb('roleRelations') + ' ' + act('openRoleChart'));
@@ -419,6 +703,22 @@ async function scenario(browser, width) {
         await click(act('showKnowledge'));
         await click(act('setMatrixView') + '[data-matrix-view="table"]');
         assert.equal(await at('.egm-matrix-table th:nth-child(2)').textContent(), '林舟');
+        if (touch) {
+            const hbar=at('[data-scroll-for="matrix"][aria-orientation="horizontal"]');
+            await hbar.press('End');
+            assert.equal(await hbar.getAttribute('aria-valuenow'),'100');
+            await hbar.press('Home');
+            assert.equal(await hbar.getAttribute('aria-valuenow'),'0');
+        }
+        const rewind=at('[data-mx="slider"]');
+        await rewind.press('ArrowLeft');
+        await at(act('matrixLatest')).waitFor();
+        assert.equal(await rewind.inputValue(),'80');
+        assert.equal(await at('[data-mx="asOf"]').inputValue(),'80');
+        await check('rewind');
+        assert.equal(await rewind.getAttribute('aria-valuetext'),'第 80 楼');
+        await click(act('matrixLatest'));
+        assert.equal(await rewind.inputValue(),'81');
         const byPersona = '[data-npc-id="' + u + '"]';
         assert.equal(await page.locator(act('openMatrixGrant') + byPersona).count(), 0);
         assert.equal(await page.locator(act('matrixCell') + byPersona + '[data-fact-id="ship"]').count(), 1,
@@ -497,7 +797,11 @@ async function scenario(browser, width) {
             opts.map(o => [o.parentNode.label, o.textContent, o.value]));
         assert.deepEqual(targets,[['主角','萧南',self],['其他角色','萧南','萧南']]);
         // A string selector also matches the first same-name label. Choose by stable value.
-        await field('target').selectOption({value:'萧南'});
+        await click(editor+'.egm-choice-trigger[data-choice="target"]');
+        const groupedTargets=await page.locator('.egm-choice-menu [role="option"]').evaluateAll(nodes=>
+            nodes.map(el=>[el.getAttribute('aria-label'),el.dataset.value]));
+        assert.deepEqual(groupedTargets,[['主角 · 萧南',self],['其他角色 · 萧南','萧南']]);
+        await click('.egm-choice-menu [role="option"][data-value="萧南"]');
         assert.equal(await field('target').inputValue(), '萧南');
         await save('同事');
         const saved = await page.evaluate(() => window.story.g.getNpcRelations('同行者').map(r => r.target));
@@ -524,7 +828,9 @@ async function scenario(browser, width) {
         const editField = name=>at('[data-cmt-field="' + name + '"]');
         await editField('triggerTime').fill('后天傍晚');
         await editField('triggerItems').fill('铜钥匙、信封');
-        await editField('status').selectOption('partial');
+        await click(state('commitmentEditor')+' .egm-choice-trigger[data-choice="status"]');
+        await click('.egm-choice-menu [role="option"][data-value="partial"]');
+        assert.equal(await editField('status').inputValue(),'partial');
         await check('commitment-editor');
         await click(act('saveCommitment'));
         await at(state('commitmentEditor')).waitFor({state:'hidden'});
