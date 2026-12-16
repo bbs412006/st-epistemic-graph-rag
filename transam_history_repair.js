@@ -465,6 +465,88 @@ function decisionHint(host, channel, supported) {
     return ['外置协同抽签', '内核抽签'].includes(channel) ? channel + '可用' : channel;
 }
 
+// Injected into the console. A silent Haro deletion does not generate ST's
+// MESSAGE_DELETED. Reuse the console's busy queue and batch reconciliation.
+function onHaroFloorDeletion(event) {
+    const id = event?.detail?.chatId;
+    if (!id || quickDisposed || bigSummaryContext()?.getCurrentChatId?.() !== id) return;
+    void refreshSummaryProgress();
+    void reconcileOnMessageMutation('deleted');
+}
+
+// The helper exposes "enabled", the raw lore cache uses "disable". A stage
+// and its covered entries are intentionally disabled. Only use the stage if
+// the console can verify the signature of the complete, ordered source set.
+function collectCrossChatArchiveParts(book) {
+    if (!Array.isArray(book)) return [];
+    const entries = book.filter(e => e && !stageMeta(e).isPending).map(e =>
+        typeof e.disable === 'boolean' ? { ...e, enabled: !e.disable && e.enabled !== false } : e);
+    const batches = entries.filter(e => stageMeta(e).batch && e.content?.trim())
+        .sort((a, b) => (stageMeta(a).source?.[0]?.[0] ?? 0) - (stageMeta(b).source?.[0]?.[0] ?? 0) ||
+            (stageMeta(a).index ?? 0) - (stageMeta(b).index ?? 0));
+    const view = stageView(entries, batches);
+    return batches.flatMap(e => {
+        if (view.usable && stageMeta(e).closedByStage === view.owner) {
+            return e === view.covered[0] ? [view.stage.content] : [];
+        }
+        return e.enabled ? [stripLegacyOpenLine(e.content)] : [];
+    });
+}
+
+export function patchSummaryLifecycle(source) {
+    const marker = '/* haro-bridge v1 P27-summary-lifecycle */';
+    if (source.includes(marker) || !source.includes('function injectBigSummary(data) {')) return source;
+    const { edit, done } = edits(source);
+    const dispose = 'function disposeSummarySettings() {';
+    edit(dispose, [
+        marker, onHaroFloorDeletion.toString(),
+        "host.addEventListener?.('haro:floors-deleted', onHaroFloorDeletion);", '',
+        dispose, "  host.removeEventListener?.('haro:floors-deleted', onHaroFloorDeletion);",
+    ].join('\n'));
+
+    // Keep user-defined book readers intact.
+    const blocks = source.match(/^function collectCrossChatArchiveParts\(book\) \{[\s\S]*?\n\}/gm);
+    const original = blocks?.length === 1 && blocks[0].replace(/\r\n/g, '\n');
+    if (original && revisionStamp(original) === '1029:b82c4db5') {
+        edit(original, collectCrossChatArchiveParts.toString());
+    }
+    // A previously enabled entry must not survive the next lore load, or a
+    // successful read of a now-empty book, via the raw-entry fallback.
+    edit('  if (interceptedSummaryCache.chatId !== chatId) {\n' +
+        '    interceptedSummaryCache = { chatId, books: new Set(), entriesByBook: new Map() };\n  }',
+        '  interceptedSummaryCache = { chatId, books: new Set(), entriesByBook: new Map() };');
+    edit('      let candBook = [];', '      let candBook;');
+    edit('try { candBook = await _thGetWbSync(candName); } catch { candBook = []; }',
+        'try { candBook = await _thGetWbSync(candName); } catch {}');
+    edit('if ((!Array.isArray(candBook) || !candBook.length) && interceptedSummaryCache.chatId === chatId)',
+        'if (!Array.isArray(candBook) && interceptedSummaryCache.chatId === chatId)');
+
+    // Matching fingerprints alone cannot turn a mounted book into an owned
+    // one. Keep its header separate so Haro cannot consume it as local rows.
+    edit('      const entries = validSummaryEntries(book, bigSummaryRows(chat));',
+        '      const entries = ownsBook ? validSummaryEntries(book, bigSummaryRows(chat)) : [];');
+    edit('    const archiveParts = ownArchiveParts.length ? [...extParts, ...ownArchiveParts] : extParts;\n' +
+        '    if (!ownArchiveParts.length && extParts.length) crossChatReadOnly = true;\n' +
+        '    const pendingLines = pendingEntry?.enabled ? extractPendingLines(pendingEntry.content) : [];', [
+        '    const pendingLines = pendingEntry?.enabled ? extractPendingLines(pendingEntry.content) : [];',
+        '    if (!ownArchiveParts.length && extParts.length && !(ownsBook && pendingLines.length)) crossChatReadOnly = true;',
+        '    const mixed = !crossChatReadOnly && extParts.length > 0;',
+        '    const archiveParts = mixed ? [...ownArchiveParts] : [...extParts, ...ownArchiveParts];',
+    ].join('\n'));
+    edit('    const continuityHeader = crossChatReadOnly', '    const continuityHeader = readOnly => readOnly');
+    edit("    data.messages.splice(firstStory < 0 ? data.messages.length : firstStory, 0, {\n" +
+        "      role: 'system',\n      content: continuityHeader + haroPrecedenceNote + '\\n' + archive,\n    });", [
+        '    const archiveMessage = (readOnly, body) => ({',
+        "      role: 'system',",
+        "      content: continuityHeader(readOnly) + haroPrecedenceNote + '\\n' + body,",
+        '    });',
+        '    const inserts = [archiveMessage(crossChatReadOnly, archive)];',
+        "    if (mixed) inserts.unshift(archiveMessage(true, extParts.join('\\n\\n')));",
+        '    data.messages.splice(firstStory < 0 ? data.messages.length : firstStory, 0, ...inserts);',
+    ].join('\n'));
+    return done();
+}
+
 export function patchHistoryConsole(source, drawSource) {
     const marker = '/* haro-bridge v1 P24-history-console */';
     if (source.includes(marker)) return source;

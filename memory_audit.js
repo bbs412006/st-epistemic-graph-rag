@@ -20,7 +20,7 @@ export function auditMemory(graph, { maxItems = 100 } = {}) {
     const isSourceDeleted = (fact) => {
         if (!fact) return false;
         const ev = graph.events.get(fact.eventId);
-        return Boolean(ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted);
+        return Boolean(fact.sourceDeleted || ev?.sourceDeleted || ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted);
     };
     // P2 #9: 沿 supersededBy 链向后穿透已删来源事实，检查是否存在存活后继（与召回一致）
     const isEffectivelySuperseded = (fact) => {
@@ -61,26 +61,84 @@ export function auditMemory(graph, { maxItems = 100 } = {}) {
     // Older graphs may hold identical copies from several extraction paths.
     // Prefer the direct raw receipt over its summary or single-person copy,
     // otherwise resolving a duplicate re-opens the original floor as a gap.
-    const duplicateKey = f => {
-        const event = graph.events.get(f.eventId);
-        const source = event?.backfill || event?.npcRepair;
-        return JSON.stringify([f.messageId, String(f.content || '').trim().replace(/\s+/g, ' '),
-            Boolean(f.isSecret), Boolean(f.subtle), f.requiresAbilities || [], source?.refs, source?.swipe ?? 0]);
+    const clean = f => String(f.content || '').trim().replace(/\s+/g, ' ');
+    const storyTime = (f, event) => {
+        const time = String(f.timestamp || event.timestamp || '').trim();
+        return /^第\d+楼$/.test(time) ? '' : time;
     };
+    const duplicateKey = (f, event, source) => JSON.stringify([f.messageId, clean(f),
+        Boolean(f.isSecret), Boolean(f.subtle), f.requiresAbilities || [], source?.refs,
+        source?.swipe ?? event.swipe ?? 0, event.floorStamp, event.userStamp, event.userSwipe,
+        event.segmentIndex, event.location || '', storyTime(f, event)]);
     const rank = f => {
         const event = graph.events.get(f.eventId);
         return event?.npcRepair ? 2 : event?.backfill?.book ? 1 : 0;
     };
+    // The duplicates list has a merge button. Reports with different grants,
+    // or only a partial evidence match, belong in the read-only issues list.
+    const canSuggestMerge = (a, b) => {
+        if (a.manual && b.manual) return true; // Author-created pairs have their own explicit merge workflow.
+        if (a.manual || b.manual || [a, b].some(f => f.authorRevoked?.length || f.state || f.narrative ||
+            f.supersedesFactId || f.supersededBy || f.inferenceTarget || f.authorOriginalContent)) return false;
+        for (const edges of graph.knowledgeEdges.values()) {
+            const left = edges.get(a.id), right = edges.get(b.id);
+            if (!left && !right) continue;
+            if (!left || !right || !['ACTOR', 'WITNESS'].includes(left.sourceType) ||
+                left.sourceType !== right.sourceType || left.learnedAtMsg !== right.learnedAtMsg ||
+                left.confidence !== right.confidence || left.sourceNpc !== right.sourceNpc ||
+                [left, right].some(e => e.distortedContent || e.conflictRumor || e.basisFactIds?.length ||
+                    e.noticedCue || e.manual || e.confidence === 0)) return false;
+        }
+        return true;
+    };
+    // Legacy realtime rows store a floorStamp, while raw extractions and
+    // summaries store refs. Compare a stamped original to its containing
+    // summary, never two summaries merely sharing an unrelated row.
+    const originals = new Map();
+    const evidenceKey = (f, floor, stamp) => JSON.stringify([clean(f), floor, stamp]);
+    const refsOf = (event, source) => Array.isArray(source?.refs) ? source.refs :
+        (event.floorStamp ? [[event.messageId, event.floorStamp]] : []);
     for (const f of facts) {
-        if (isSourceDeleted(f)) continue;
-        const key = duplicateKey(f);
+        const event = graph.events.get(f.eventId);
+        if (!event || isSourceDeleted(f) || !clean(f) || !Number.isInteger(f.messageId)) continue;
+        const source = event.backfill || event.npcRepair;
+        const key = duplicateKey(f, event, source);
         const prior = signatures.get(key);
         if (!prior || rank(f) < rank(prior)) signatures.set(key, f);
     }
+    for (const f of signatures.values()) {
+        const event = graph.events.get(f.eventId);
+        const source = event.backfill || event.npcRepair;
+        const refs = refsOf(event, source);
+        if (refs.length !== 1 || refs[0]?.[0] !== f.messageId || !refs[0][1] ||
+            source?.book || source?.sourceKind === 'summary') continue;
+        const proof = evidenceKey(f, f.messageId, refs[0][1]);
+        if (!originals.has(proof)) originals.set(proof, f);
+    }
+    const findOverlap = (fact, event, source) => {
+        for (const ref of refsOf(event, source)) {
+            if (!Array.isArray(ref) || !ref[1]) continue;
+            if (fact.messageId !== event.messageId && ref[0] !== fact.messageId) continue;
+            const other = originals.get(evidenceKey(fact, ref[0], ref[1]));
+            if (!other || other === fact) continue;
+            const origin = graph.events.get(other.eventId);
+            // A Continue can repeat the same action in a later scene of one row.
+            if (event.segmentIndex !== origin.segmentIndex) continue;
+            if (event.location && origin.location && event.location !== origin.location) continue;
+            const time = storyTime(fact, event), otherTime = storyTime(other, origin);
+            if (time && otherTime && time !== otherTime) continue;
+            const swipe = source?.swipe ?? event.swipe;
+            const otherSwipe = origin.backfill?.swipe ?? origin.npcRepair?.swipe ?? origin.swipe;
+            if (swipe != null && otherSwipe != null && swipe !== otherSwipe) continue;
+            if (event.userStamp && origin.userStamp && event.userStamp !== origin.userStamp) continue;
+            if (event.userSwipe != null && origin.userSwipe != null && event.userSwipe !== origin.userSwipe) continue;
+            return other;
+        }
+    };
     let sourceDeletedFacts = 0;
     for (const f of facts) {
         const ev = graph.events.get(f.eventId);
-        if (ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted) {
+        if (isSourceDeleted(f)) {
             sourceDeletedFacts++;
             continue;
         }
@@ -93,9 +151,10 @@ export function auditMemory(graph, { maxItems = 100 } = {}) {
             seen.add(prev.supersedesFactId);
             prev = graph.facts.get(prev.supersedesFactId);
         }
-        const cleanContent = String(f.content || '').trim().replace(/\s+/g, ' ');
-        const keep = signatures.get(duplicateKey(f));
-        if (keep && keep !== f) {
+        const cleanContent = clean(f);
+        const source = ev?.backfill || ev?.npcRepair;
+        const keep = ev && signatures.get(duplicateKey(f, ev, source));
+        if (keep && keep !== f && canSuggestMerge(keep, f)) {
             duplicates.push([keep.id, f.id]);
             duplicateDetails.push({
                 keepId: keep.id,
@@ -104,6 +163,10 @@ export function auditMemory(graph, { maxItems = 100 } = {}) {
                 content: cleanContent,
                 isSecret: Boolean(f.isSecret)
             });
+        } else if (keep) {
+            const related = keep !== f ? keep : findOverlap(f, ev, source);
+            if (related) add('suspected_duplicate', f.id,
+                `第${f.messageId}楼「${cleanContent.slice(0, 60)}」与第${related.messageId}楼的 ${related.shortId || related.id} 正文相同，请核对来源和知情人。`);
         }
         if (f.narrative) threads.set(f.narrative.key, { ...f.narrative, factId: f.id, floor: f.messageId, content: f.content });
         if (f.state) {
@@ -221,6 +284,7 @@ export function auditMemory(graph, { maxItems = 100 } = {}) {
             sourceDeletedFacts,
             issues: issues.length,
             duplicates: duplicates.length,
+            suspectedDuplicates: issues.filter(issue => issue.kind === 'suspected_duplicate').length,
             conflicts: conflicts.length,
             stateEvolutions: stateEvolutions.length,
             openThreads: open.length,

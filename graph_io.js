@@ -2,6 +2,36 @@
  * 图谱导入 / 导出（与 SillyTavern 无关的纯逻辑，便于离线测试）
  */
 
+// 0 是首个分支，null 表示本楼没有配对的用户消息，旧备份缺少字段则保持缺省。
+function revisionFields(ev) {
+    const result = {};
+    for (const key of ['swipe', 'userSwipe', 'segmentIndex']) {
+        if (Number.isInteger(ev[key]) && ev[key] >= 0) result[key] = ev[key];
+    }
+    for (const key of ['userStamp', 'deltaStamp', 'inlineStamp', 'proseStamp', 'segmentOf']) {
+        if (typeof ev[key] === 'string') result[key] = ev[key];
+    }
+    for (const key of ['coverageComplete', 'silent', 'partialDelta', 'metadataOnly', 'presetCalendar']) {
+        if (typeof ev[key] === 'boolean') result[key] = ev[key];
+    }
+    if (ev.userStamp === null) result.userStamp = null;
+    if (ev.userSwipe === null) result.userSwipe = null;
+    if (Array.isArray(ev.coveredPairFloors)) result.coveredPairFloors = ev.coveredPairFloors.filter(i => Number.isInteger(i) && i >= 0);
+    if (Array.isArray(ev.segmentIds)) result.segmentIds = ev.segmentIds.filter(id => typeof id === 'string' && id);
+    return result;
+}
+
+function authorFields(fact, previous) {
+    const revoked = [previous, fact].flatMap(f => Array.isArray(f?.authorRevoked) ? f.authorRevoked : [])
+        .filter(id => typeof id === 'string' && id.trim()).map(id => id.trim());
+    const original = [fact.authorOriginalContent, previous?.authorOriginalContent]
+        .find(value => typeof value === 'string' && value.trim());
+    return {
+        ...(revoked.length && { authorRevoked: [...new Set(revoked)] }),
+        ...(original && { authorOriginalContent: original })
+    };
+}
+
 export async function importGraphJson(text, targetGraph) {
     let payload;
     try {
@@ -50,7 +80,7 @@ export async function importGraphJson(text, targetGraph) {
     }
 
     let factCount = 0;
-    const grantsToApply = [];
+    const pendingGrants = [];
     const warnings = [];
 
     for (const ev of events) {
@@ -62,10 +92,22 @@ export async function importGraphJson(text, targetGraph) {
 
         const rawFacts = Array.isArray(ev.facts) ? ev.facts : [];
         const cleanFacts = [];
+        const edits = new Map();
         for (const f of rawFacts) {
             if (!f || typeof f.id !== 'string' || !f.id.trim() || typeof f.content !== 'string' || !f.content.trim()) {
                 warnings.push(`事件 ${ev.id || '?'} 中有一条事实缺少 id 或 content，已跳过`);
                 continue;
+            }
+            // 合并旧备份时，同一楼、同一事件的本地撤销仍然有效。
+            const previous = targetGraph.facts?.get(f.id);
+            const sameFact = previous && previous.eventId === ev.id &&
+                previous.messageId === (f.messageId ?? Number(ev.messageId ?? 0));
+            const segmented = Number.isInteger(ev.segmentIndex) && Number.isInteger(f.segmentIndex) && f.segmentIndex >= 0;
+            if (f.authorRevoked || f.authorOriginalContent || sameFact || segmented) {
+                edits.set(f.id, {
+                    ...authorFields(f, sameFact ? previous : null),
+                    ...(segmented && { segmentIndex: f.segmentIndex })
+                });
             }
             cleanFacts.push({
                 ...f,
@@ -98,6 +140,7 @@ export async function importGraphJson(text, targetGraph) {
                 ...(Array.isArray(ev.trackedNpcs) && {trackedNpcs:ev.trackedNpcs}),
                 summary: ev.summary || '',
                 ...(ev.floorStamp !== undefined && { floorStamp: ev.floorStamp }),
+                ...revisionFields(ev),
                 ...(Array.isArray(ev.userMsgPresent) && { userMsgPresent: [...ev.userMsgPresent] }),
                 ...(ev.backfill && { backfill: ev.backfill }),
                 ...(ev.npcRepair && {npcRepair:ev.npcRepair})
@@ -105,10 +148,44 @@ export async function importGraphJson(text, targetGraph) {
             facts: cleanFacts
         });
 
+        // 作者操作只由备份导入恢复，不能放开模型共用的 ingestEvent 写入这些字段。
+        for (const [id, edit] of edits) {
+            const fact = targetGraph.facts?.get(id);
+            if (!fact) continue;
+            if (edit.segmentIndex != null) fact.segmentIndex = edit.segmentIndex;
+            if (edit.authorOriginalContent) fact.authorOriginalContent = edit.authorOriginalContent;
+            if (edit.authorRevoked) {
+                const contextNpcs = targetGraph.events?.get(fact.eventId)?.participants;
+                fact.authorRevoked = [...new Set(edit.authorRevoked.map(name =>
+                    targetGraph.resolveNpcId?.(name, { contextNpcs }) ?? name))];
+                for (const npcId of fact.authorRevoked) targetGraph.revokeKnowledge?.(npcId, id);
+            }
+        }
         factCount += cleanFacts.length;
-        grantsToApply.push(...validGrants.map(g => ({ learnedAtMsg: Number(ev.messageId ?? 0), ...g })));
+        pendingGrants.push(...validGrants.map(g => ({ learnedAtMsg: Number(ev.messageId ?? 0), ...g })));
     }
 
+    // 续写的各段在 JSON 中可能乱序。批量授权前用末段的规范名恢复该楼在场人。
+    for (const ev of events) {
+        if (ev.segmentOf || !Number.isInteger(ev.segmentIndex)) continue;
+        const last = targetGraph.events?.get(ev.id);
+        if (!last || last.backfill || last.npcRepair || !Array.isArray(last.participants)) continue;
+        targetGraph.messagePresence?.set(last.messageId, new Set(last.participants));
+    }
+
+    // 在批量授权及手动授权兜底之前排除冲突，避免被撤销的边暂时成为传话依据。
+    const grantsToApply = pendingGrants.filter(g => {
+        const fact = targetGraph.resolveFactRef?.(g.factId);
+        if (!fact?.authorRevoked?.length) return true;
+        const contextNpcs = targetGraph.events?.get(g.sceneId)?.participants || [
+            ...(targetGraph.events?.get(fact.eventId)?.participants || []),
+            ...(targetGraph.messagePresence?.get(g.learnedAtMsg) || [])
+        ];
+        const npcId = targetGraph.resolveNpcId?.(g.npcId, { contextNpcs }) ?? g.npcId;
+        if (!fact.authorRevoked.includes(npcId)) return true;
+        warnings.push(`${npcId} → ${fact.id}：作者已撤销知情，已跳过`);
+        return false;
+    });
     const refusedRaw = targetGraph.applyGrants(grantsToApply);
     const refused = [];
     for (const g of refusedRaw) {
@@ -235,6 +312,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
             ...(Array.isArray(ev.trackedNpcs) && {trackedNpcs:ev.trackedNpcs}),
             summary: ev.summary,
             ...(ev.floorStamp != null && { floorStamp: ev.floorStamp }),
+            ...revisionFields(ev),
             ...(Array.isArray(ev.userMsgPresent) && { userMsgPresent: ev.userMsgPresent }),
             ...(ev.backfill && { backfill: ev.backfill }),
             ...(ev.npcRepair && {npcRepair:ev.npcRepair}),
@@ -242,7 +320,9 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                 id: f.id,
                 ...(f.shortId && { shortId: f.shortId }),
                 content: f.content,
+                ...authorFields(f),
                 messageId: f.messageId,
+                ...(Number.isInteger(f.segmentIndex) && { segmentIndex: f.segmentIndex }),
                 orderIndex: f.orderIndex,
                 timestamp: f.timestamp,
                 ...(f.narrative && { narrative: f.narrative }),

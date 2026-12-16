@@ -50,7 +50,7 @@ export function allowSummaryParaphrase(fact, edgesByNpc) {
     for (const edges of edgesByNpc.values()) {
         const edge = edges.get(fact.id);
         if (!edge) continue;
-        if (!simpleEdge(edge)) return false;
+        if (!simpleEdge(edge) || edge.learnedAtMsg !== fact.messageId) return false;
         direct = true;
     }
     return direct;

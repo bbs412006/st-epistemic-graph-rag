@@ -192,3 +192,25 @@ for(const mode of ['manual','scene']){
  await send(2,assistant('<ta_zh>他在纸上签了字。</ta_zh><ta_npc_inner>陆离：我先去看看。\n乔雨：私下暗号翠鸟901。</ta_npc_inner><ta_graph_delta>{"present":["陆离","乔雨"],"facts":[],"grants":[]}</ta_graph_delta>'),'message_edited');
  await execute('old-multi-inner-'+mode);
 }
+
+// Simulate the normal preset without a writing planner. The in-memory graph,
+// live chat and incoming prompt still have their full evidence afterwards.
+await fresh('recent-reference');
+cfg.speakerMode='manual';
+cfg.activeSpeaker=A;
+graph.registerNpc(A);
+const evidence='沈星将青瓷药瓶交给了站在窗边的陆离。';
+const delta={present:[A],facts:[{id:'vial',content:evidence}],
+    grants:[{npcId:A,factId:'vial',sourceType:'ACTOR'}]};
+await save(player('把青瓷药瓶交给陆离吧。'));
+await save(assistant('<ta_zh>房间里很安静。'+evidence+'窗外有鸟飞过。</ta_zh>'+
+    '<ta_record>独立小结青瓷715。</ta_record><ta_graph_delta>'+JSON.stringify(delta)+'</ta_graph_delta>'));
+await save(player('青瓷药瓶给谁了？'));
+const original=JSON.stringify(context.chat);
+const final=await execute('recent-reference');
+assert.equal(JSON.stringify(context.chat),original);
+assert.ok(prompts.get('epistemic_graph_rag').includes(evidence));
+assert.equal(final.map(row=>row.content).join('\n').split(evidence).length,2);
+assert.ok(final.some(row=>row.role==='assistant' && row.content.includes(evidence)));
+assert.ok(final.some(row=>row.role==='system' && /亲身经历.*id=\w+\] 见第1楼正文/.test(row.content)));
+assert.doesNotMatch(final.map(row=>row.content).join('\n'),/独立小结青瓷715/);

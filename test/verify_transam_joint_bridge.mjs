@@ -9,6 +9,7 @@ import * as backendSync from '../backend_sync.js';
 import * as providerApi from '../provider_api.js';
 import * as npcRepair from '../npc_repair.js';
 import * as transamBridge from '../transam_bridge.js';
+import * as storyContext from '../story_context.js';
 import { patchTransAmPreset, resolvePatchOutputPath } from '../tools/transam_bridge_patch.mjs';
 import { historyUiText } from '../transam_history_ui.js';
 import { HISTORY_NOTE_REGEX } from '../transam_history.js';
@@ -208,6 +209,7 @@ let syntheticConsole;
         ...providerApi,
         ...npcRepair,
         ...transamBridge,
+        ...storyContext,
         auditMemory: () => ({ totals: {}, conflicts: [], duplicates: [] }),
         encryptProviderKey: async () => ({}),
         decryptProviderKey: async () => '',

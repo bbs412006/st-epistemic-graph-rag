@@ -2,6 +2,12 @@ import { isTransAmFloorHidden } from './transam_bridge.js';
 
 export const GHOST_HIDE_META_KEY = 'epistemic_graph_hidden';
 
+function hasOtherHideOwner(msg) {
+    const swipe = msg.swipe_info?.[msg.swipe_id ?? 0];
+    return isTransAmFloorHidden(msg) || [msg, msg.extra, swipe, swipe?.extra].some(meta =>
+        meta?.manual_hidden === true || meta?.hidden_by_user === true || meta?.manually_hidden === true);
+}
+
 /**
  * 计算按阶梯窗口需要被插件隐藏（显示小幽灵）的已覆盖楼层下标。
  * @param {Array<object>} rawChat
@@ -53,7 +59,7 @@ export function applyGhostHideToFloors(rawChat, floorIndices, { updateDom } = {}
     const applied = [];
     for (const idx of floorIndices) {
         const msg = rawChat[idx];
-        if (!msg || msg.is_system === true) continue;
+        if (!msg || msg.is_system === true || hasOtherHideOwner(msg)) continue;
         msg.is_system = true;
         if (!msg.extra || typeof msg.extra !== 'object') {
             msg.extra = {};
@@ -83,8 +89,8 @@ export function restoreGhostHiddenFloors(rawChat, { floorIndices = null, updateD
         if (filterSet && !filterSet.has(i)) continue;
         const msg = rawChat[i];
         if (!msg || msg.extra?.[GHOST_HIDE_META_KEY] !== true) continue;
-        // If TRANS-AM subsequently took ownership (legacy flag or v1.4 ta_big_summary_v1.batch), release only our own marker.
-        if (!isTransAmFloorHidden(msg)) msg.is_system = false;
+        // A manual hide or TRANS-AM may have taken ownership after us.
+        if (!hasOtherHideOwner(msg)) msg.is_system = false;
         delete msg.extra[GHOST_HIDE_META_KEY];
         updateDom?.(i, Boolean(msg.is_system));
         restored.push(i);
@@ -101,11 +107,7 @@ export function restoreRecentHaroHiddenFloors(ctx, firstRawFloor, { updateDom } 
     for (let i = firstRawFloor; i < chat.length; i++) {
         const msg = chat[i];
         if (msg?.is_system !== true || msg.extra?.[GHOST_HIDE_META_KEY] !== true) continue;
-        const swipe = msg.swipe_info?.[msg.swipe_id ?? 0];
-        if ([msg, msg.extra, swipe, swipe?.extra].some(extra => extra && (
-            extra.manual_hidden === true || extra.hidden_by_user === true || extra.manually_hidden === true ||
-            isTransAmFloorHidden({ extra })
-        ))) continue;
+        if (hasOtherHideOwner(msg)) continue;
         floorIndices.push(i);
     }
     return floorIndices.length ? restoreGhostHiddenFloors(chat, { floorIndices, updateDom }) : [];
@@ -142,7 +144,7 @@ export function findHaroHiddenBlockingTransAm(rawChat) {
     for (let i = 0; i < rawChat.length; i++) {
         const msg = rawChat[i];
         if (!msg) continue;
-        if (msg.is_system === true && msg.extra?.[GHOST_HIDE_META_KEY] === true && !isTransAmFloorHidden(msg)) {
+        if (msg.is_system === true && msg.extra?.[GHOST_HIDE_META_KEY] === true && !hasOtherHideOwner(msg)) {
             floors.push(i);
         }
     }

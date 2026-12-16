@@ -3,7 +3,7 @@ import { upgradeRubyWriting } from './transam_ruby.js';
 import { patchNarrativePrompts } from './transam_prompts.js';
 import { patchHistoryUi } from './transam_history_ui.js';
 import { patchHistoryMatching } from './transam_history_match.js';
-import { patchDrawFeedback, patchDrawModes, patchFoldedHistory, patchHistoryConsole, patchPublicRecaps, patchSendRecovery } from './transam_history_repair.js';
+import { patchDrawFeedback, patchDrawModes, patchFoldedHistory, patchHistoryConsole, patchPublicRecaps, patchSendRecovery, patchSummaryLifecycle } from './transam_history_repair.js';
 import { patchContinuation, patchContinueEvents } from './transam_continuation.js';
 
 // Shared by the offline preset updater and the Node preset builder. Only edit
@@ -111,7 +111,7 @@ export function patchHistoryHandoff(preset, sha256) {
         const nextDraw = draw && patchDrawFeedback(draw.content);
         const repaired = patchContinueEvents(patchHistoryConsole(upgradeRubyWriting(withSummary), nextDraw));
         const previousDrawVersion = ext.transam_console.haroDrawVersion;
-        const nextConsole = patchDrawModes(preset, repaired);
+        const nextConsole = patchDrawModes(preset, patchSummaryLifecycle(repaired));
         const kernels = entries.filter(s => s?.content?.includes('function taConvergeDuplicateStoryAndAuditDrafts('));
         if (kernels.length > 1) throw Error('三红通信内核不唯一，无法更新。');
         const kernel = kernels[0];

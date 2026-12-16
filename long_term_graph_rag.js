@@ -306,7 +306,7 @@ function escapeXmlCloseTags(text) {
     return text.replace(/<\/(epistemic_long_term_memory|private_memory)\b/gi, '&lt;/$1');
 }
 
-function splitBalancedSentences(text) {
+export function splitBalancedSentences(text) {
     if (typeof text !== 'string' || !text) return [];
     const sentences = [];
     let current = '';
@@ -1847,6 +1847,7 @@ export class LongTermEpistemicGraph {
             ...(Number.isInteger(prevEdge?.noiseCount) && prevEdge.noiseCount > 0 ? { noiseCount: prevEdge.noiseCount } : {})
         };
         this.knowledgeEdges.get(resolvedNpc).set(fact.id, edge);
+        if (fact.authorRevoked) fact.authorRevoked = fact.authorRevoked.filter(id => id !== resolvedNpc);
         if (prevEdge) this.invalidateChaptersByFactIds(new Set([fact.id]), resolvedNpc);
         this.graphVersion++;
         this._episodeCache?.clear?.();
@@ -2980,6 +2981,34 @@ export class LongTermEpistemicGraph {
                 : null,
             ...(coveredPairFloors ? { coveredPairFloors } : {})
         };
+        // One atomic write and one floor receipt, but each completed Continue
+        // scene retains its own time, location and witnesses. The final scene
+        // owns the receipt and is the starting point for the next reply.
+        const scenes = [];
+        const finalScene = options.segments?.at(-1)?.sceneIndex;
+        for (const [index, segment] of (options.segments || []).entries()) {
+            if (segment.sceneIndex < index) {
+                scenes.push(scenes[segment.sceneIndex]);
+                continue;
+            }
+            const context = segment.participants.map(name => this.resolveNpcId(name)).filter(id => this.npcs.has(id));
+            const participants = this.expandParticipants(segment.participants, context);
+            if (index === finalScene) {
+                eventRecord.participants = participants;
+                eventRecord.segmentIndex = index;
+                scenes.push(eventRecord);
+                continue;
+            }
+            let id = event.id + ':segment:' + index;
+            while (this.events.has(id)) id += '_x';
+            const scene = { id, messageId: event.messageId, segmentOf: event.id, segmentIndex: index,
+                participants, location: segment.location, timestamp: segment.timestamp || `第${event.messageId}楼`,
+                presetCalendar: event.presetCalendar, swipe: event.swipe, floorStamp: eventRecord.floorStamp,
+                userStamp: event.userStamp, userSwipe: event.userSwipe, coverageComplete: false };
+            this.events.set(id, scene);
+            (eventRecord.segmentIds ??= []).push(id);
+            scenes.push(scene);
+        }
 
         const explicitTracking = Array.isArray(event.trackedNpcs);
         const tracked = explicitTracking ? new Set(event.trackedNpcs.filter(n=>typeof n==='string'&&n.trim()&&!GROUP_TERMS.has(n.trim().toLowerCase())).map(n=>this.resolveNpcId(n, { contextNpcs: expandedParticipants }))) : null;
@@ -2992,13 +3021,14 @@ export class LongTermEpistemicGraph {
             if (!eventRecord.backfill && !eventRecord.npcRepair) {
                 this.messagePresence.set(eventRecord.messageId, new Set(eventRecord.participants));
             }
-            for (const p of eventRecord.participants) {
+            for (const p of expandedParticipants) {
                 if (!explicitTracking || tracked.has(p) || this.npcs.has(p)) this.ensureNpc(p);
             }
         }
 
         for (let i = 0; i < validFacts.length; i++) {
             const { raw: f, reqAbilities } = validFacts[i];
+            const scene = scenes.length ? scenes[f.segmentIndex] : eventRecord;
             const embeddingSpace = f.embedding ? (f.embeddingSpace ?? null) : (this.embedder?.spaceId ?? null);
             const rawVec = f.embedding || computedVectors.get(i) || null;
             const vec = rawVec ? new Float32Array(rawVec) : null;
@@ -3016,13 +3046,19 @@ export class LongTermEpistemicGraph {
                 ? (this.resolveFactRef(f.supersedesFactId)?.id || f.supersedesFactId)
                 : null;
 
+            // Only a matched local record can restore an author's decision.
+            // Never take author fields from the inline model payload.
+            const edit = options.retainedAuthorEdits?.get(f.id);
             const factRecord = {
                 id: f.id,
                 shortId,
-                eventId: eventRecord.id,
+                eventId: scene.id,
+                ...(edit?.authorRevoked?.length && { authorRevoked: [...edit.authorRevoked] }),
+                ...(edit?.authorOriginalContent && { authorOriginalContent: edit.authorOriginalContent }),
+                ...(scenes.length && { segmentIndex: f.segmentIndex }),
                 messageId: f.messageId ?? eventRecord.messageId ?? 0,
                 orderIndex: Number.isInteger(f.orderIndex) ? f.orderIndex : i,
-                timestamp: f.timestamp || eventRecord.timestamp || `第${eventRecord.messageId ?? 0}楼`,
+                timestamp: f.timestamp || scene.timestamp || `第${f.messageId ?? eventRecord.messageId ?? 0}楼`,
                 content: f.content,
                 anchor: typeof f.anchor === 'string' ? f.anchor.trim() : '',
                 entities: Array.isArray(f.entities) ? f.entities : [],
@@ -3095,6 +3131,17 @@ export class LongTermEpistemicGraph {
         this.recomputeCurrentStoryTime();
         // An explicit tracked roster separates scene extras from memory owners.
         const grants = epistemicGrants.filter(g => g && !this.findExcludedNpc(g.npcId) && (!explicitTracking || this.npcs.has(this.resolveNpcId(g.npcId, { contextNpcs: expandedParticipants }))));
+        if (scenes.length) {
+            const refused = [];
+            for (const [index, scene] of scenes.entries()) {
+                const local = grants.filter(g => g.segmentIndex === index);
+                refused.push(...this.applyGrants(local.map(g => ({ ...g, learnedAtMsg: event.messageId, sceneId: scene.id }))));
+                // A later observation cannot authorize an earlier TELL, but a
+                // successful TELL can supply evidence for the next segment.
+                options.afterSegment?.(index, scene);
+            }
+            return refused;
+        }
         return this.applyGrants(grants.map(g => ({ learnedAtMsg: eventRecord.messageId, ...g })));
     }
 
@@ -3227,14 +3274,17 @@ export class LongTermEpistemicGraph {
         distortedContent = null,
         noticedCue = '',
         basisFactIds = [],
+        sceneId = null,
+        segmentIndex = null,
         conflictRumor = null
     }) {
         const fact = this.resolveFactRef(factId);
         const resolvedFactId = fact?.id;
         learnedAtMsg ??= fact?.messageId;
         const ev = fact ? this.events.get(fact.eventId) : null;
+        const scene = sceneId ? this.events.get(sceneId) : null;
         const presenceAtLearn = Number.isFinite(learnedAtMsg) ? this.messagePresence.get(learnedAtMsg) : null;
-        const grantContextNpcs = [
+        const grantContextNpcs = scene?.participants || [
             ...(Array.isArray(ev?.participants) ? ev.participants : []),
             ...(presenceAtLearn ? [...presenceAtLearn] : [])
         ];
@@ -3242,6 +3292,14 @@ export class LongTermEpistemicGraph {
         const resolvedSourceNpc = sourceNpc ? this.resolveNpcId(sourceNpc, { contextNpcs: grantContextNpcs }) : null;
 
         if (!fact || !resolvedNpc || !Number.isFinite(learnedAtMsg) || fact.messageId > learnedAtMsg) return false;
+        // A same-floor replay must not reinstate a revoked observation or TELL.
+        if (learnedAtMsg === fact.messageId && fact.authorRevoked?.includes(resolvedNpc)) return false;
+        if (scene && Number.isInteger(scene.segmentIndex)) {
+            if (scene.messageId !== learnedAtMsg || !scene.participants.includes(resolvedNpc)) return false;
+            if (ev?.messageId === learnedAtMsg && fact.segmentIndex > segmentIndex) return false;
+            if (['ACTOR', 'WITNESS'].includes(sourceType) && fact.messageId === learnedAtMsg && ev !== scene) return false;
+            if (['HEARSAY','RUMOR_FALSE'].includes(sourceType) && !scene.participants.includes(resolvedSourceNpc)) return false;
+        }
         // 泛称或多人冲突别名在当前语境下无法唯一消歧时，拒绝建出「大叔」这类幽灵角色或错授他人
         if (!this.npcs.has(resolvedNpc) && this.isContextualAlias(resolvedNpc)) return false;
         if (!this.ensureNpc(resolvedNpc)) return false;
@@ -3378,10 +3436,12 @@ export class LongTermEpistemicGraph {
         isFalseRumor = false,
         requireCoPresence = false,
         currentMsgId = null,
+        scene = null,
         remote = false
     }) {
-        const from = this.resolveNpcId(fromNpcId);
-        const to = this.resolveNpcId(toNpcId);
+        const context = scene ? { contextNpcs: scene.participants } : null;
+        const from = this.resolveNpcId(fromNpcId, context);
+        const to = this.resolveNpcId(toNpcId, context);
         const fact = this.resolveFactRef(factId);
         const resolvedFactId = fact?.id ?? factId;
 
@@ -3392,7 +3452,7 @@ export class LongTermEpistemicGraph {
 
         if (requireCoPresence && !remote) {
             const msgId = currentMsgId ?? learnedAtMsg;
-            const present = this.messagePresence.get(msgId);
+            const present = scene ? new Set(scene.participants) : this.messagePresence.get(msgId);
             if (!present || !present.has(from) || !present.has(to)) {
                 return false;
             }
@@ -4522,6 +4582,10 @@ export class LongTermEpistemicGraph {
     }
 
     shiftFloorsAfterDelete(deletedIndex) {
+        // A multi-floor summary cannot prove which sentences survived. Retire
+        // the affected receipts while refs still identify the deleted row,
+        // even when no TRANS-AM invalidation event follows the splice.
+        this.markTransamBatchInvalidated('', [deletedIndex]);
         this.rollbackFloor(deletedIndex);
         this.swipeBranches.delete(deletedIndex);
 

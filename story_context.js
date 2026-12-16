@@ -1,7 +1,8 @@
 // This is the final pass over the already visibility-filtered TRANS-AM request.
-// The caller supplies a per-request plan. No changes to chat, graph or worldbooks.
+// RUBY's writing plan is optional. No changes to chat, graph or worldbooks.
 import { evidenceKey, allowSummaryParaphrase } from './memory_equivalence.js';
-import { estimateTokens } from './transam_bridge.js';
+import { splitBalancedSentences } from './long_term_graph_rag.js';
+import { estimateTokens, normalizeTransAmStoryMarkup, TRANSAM_BIG_SUMMARY_MARKER } from './transam_bridge.js';
 
 const normalize = s => s.trim().replace(/\s+/g, ' ');
 const marker = '[TA_RUBY_WRITING]';
@@ -17,31 +18,55 @@ function policy({ guard, semi, auto, pace }) {
         '人物按亲历、可感知线索和哈啰署名授权分别行动。未摘录的亲历仍有效，推测不能当成已知。关系倾向不改变数值或身份。不要复述分析，禁止将建议本身写入摘要、建图、授权或履约记录。';
 }
 
-function memoryDetails(messages, expected, graph) {
+function recentEvidence(messages, recentRows) {
+    // In a live request both the selected swipe and the text surviving the
+    // final host transformations must contain the same complete story block.
+    const live = recentRows && new Map(recentRows.filter(row => row.role === 'assistant')
+        .map(row => [row.floor, normalizeTransAmStoryMarkup(row.content)]));
+    const recent = new Set();
+    for (const msg of messages) {
+        const floor = msg.__taFloor;
+        if (msg.role !== 'assistant' || msg.__taHistoryCompacted || msg.__taHistoryBackfilled ||
+            msg.tool_calls?.length || typeof msg.content !== 'string' || !Number.isInteger(floor) ||
+            (live && !live.has(floor))) continue;
+        const text = normalizeTransAmStoryMarkup(msg.content);
+        const blocks = Array.from(text.matchAll(/<((?:ta|tw)_zh)\b[^>]*>([^<>]+)<\/\1\s*>/gi));
+        const bodies = blocks.filter(m => !live || live.get(floor).includes(m[0])).map(m => m[2]);
+        if (!blocks.length && !/[<>]/.test(text) && live?.get(floor).trim() === text.trim()) bodies.push(text);
+        for (const body of bodies) {
+            // A soft line break can split a negation from the action.
+            for (const sentence of [body, ...splitBalancedSentences(body.replace(/[\r\n]+/g, ' '))]) {
+                if (!sentence.trim()) continue;
+                recent.add(evidenceKey(floor, sentence, false));
+                recent.add(evidenceKey(floor, sentence));
+            }
+        }
+    }
+    return recent;
+}
+
+function memoryDetails(messages, expected, graph, recentRows) {
     const anchors = new Set();
     // Inspect only the exact memory produced for this request, never look-alike tags in chat.
     const targets = expected ? messages.filter(m => m.role === 'system' && typeof m.content === 'string' && m.content.includes(expected)) : [];
     const result = { anchors, memory: 0, boundaries: 0, promises: 0, references: 0 };
     if (targets.length !== 1 || !graph) return result;
     const target = targets[0];
-    const recent = new Set();
-    for (const msg of messages) {
-        if (msg.role !== 'assistant' || msg.__taHistoryCompacted || typeof msg.content !== 'string' ||
-            !Number.isInteger(msg.__taFloor)) continue;
-        for (const match of msg.content.matchAll(/<ta_zh\b[^>]*>([^<>]+)<\/ta_zh>/gi)) {
-            recent.add(evidenceKey(msg.__taFloor, match[1], false));
-            recent.add(evidenceKey(msg.__taFloor, match[1]));
-        }
-    }
+    if (target.content.indexOf(expected) !== target.content.lastIndexOf(expected)) return result;
+    const recent = recentEvidence(messages, recentRows);
+    let isPrivate = false;
     const lines = expected.split('\n').map(line => {
-        const fact = /^(?:-|\d+\.) \[[^\]\n]*\| id=([\w-]+)\] (.+)$/u.exec(line);
+        if (/^\s*<private_memory\b/i.test(line)) isPrivate = true;
+        if (/^\s*<\/private_memory>/i.test(line)) isPrivate = false;
+        const fact = /^(?:-|\d+\.) \[[^\n]*?\| id=([\w-]+)\] (.+)$/u.exec(line);
         if (fact) {
             // Keep the date, holders, perspective, attribution and ID even on exact matches.
             const source = graph.resolveFactRef(fact[1]);
-            if (source && !source.supersededBy && normalize(source.content) === normalize(fact[2]) &&
-                !/传闻|转述|误解|推测|过期|旧状态|历史状态|失效|推断/.test(line)) {
-                const structured = !/听说|传言|推理|传达/.test(line) && allowSummaryParaphrase(source, graph.knowledgeEdges);
-                const key = evidenceKey(source.messageId, fact[2], structured);
+            if (source && !isPrivate && !graph.isFactSourceDeleted?.(source) &&
+                normalize(source.content) === normalize(fact[2]) &&
+                !/传闻|转述|误解|推测|过期|旧状态|历史状态|失效|推断|听说|传言|推理|传达/.test(line) &&
+                allowSummaryParaphrase(source, graph.knowledgeEdges)) {
+                const key = evidenceKey(source.messageId, fact[2]);
                 anchors.add(evidenceKey(source.messageId, fact[2], false));
                 anchors.add(key);
                 // Graph labels and __taFloor both use the original ST index.
@@ -61,6 +86,22 @@ function memoryDetails(messages, expected, graph) {
         result.replacement = target.content.replace(expected, () => lines.join('\n'));
     }
     return result;
+}
+
+function skipWritingPass(data) {
+    return !Array.isArray(data?.messages) || data.dryRun ||
+        !['normal','swipe','continue','regenerate'].includes(data.type || 'normal') ||
+        data.messages.some(m => m.role === 'tool' || m.tool_calls?.length || m.tool_call_id ||
+            (typeof m.content === 'string' && (m.content.includes(marker) ||
+                m.content.includes('TA_BIG_SUMMARY_REQUEST') || m.content.includes(TRANSAM_BIG_SUMMARY_MARKER))));
+}
+
+// No writing plan means no extra instructions, history pruning or budget changes.
+export function compactRecentMemory(data, expectedMemory, graph, recentRows) {
+    if (!recentRows?.length || !expectedMemory || skipWritingPass(data)) return 0;
+    const { message, replacement, references } = memoryDetails(data.messages, expectedMemory, graph, recentRows);
+    if (message) data.messages[data.messages.indexOf(message)] = { ...message, content: replacement };
+    return references;
 }
 
 function summarize(messages, anchors, limit, excess) {
@@ -196,15 +237,14 @@ function assemble(items, plan, allowance, rule, reasons, graph, publicRows) {
     return text;
 }
 
-export function finalizeStoryContext(data, plan, expectedMemory, graph, publicRows) {
+export function finalizeStoryContext(data, plan, expectedMemory, graph, publicRows, recentRows) {
     const messages = data?.messages;
-    if (!plan || !Array.isArray(messages) || data.dryRun || !['normal','swipe','continue','regenerate'].includes(data.type || 'normal') ||
-        !messages.some(m => m.role === 'system' && /<ta_rule_(output_contract|core|character_continuity|haro_memory)\b/i.test(m.content)) ||
-        messages.some(m => typeof m.content === 'string' && (m.content.includes(marker) || m.content.includes('TA_BIG_SUMMARY_REQUEST')))) return;
+    if (!plan || skipWritingPass(data) ||
+        !messages.some(m => m.role === 'system' && /<ta_rule_(output_contract|core|character_continuity|haro_memory)\b/i.test(m.content))) return;
     const at = messages.findLastIndex(m => m.role === 'user');
     if (at < 0) return;
 
-    const { anchors, memory, boundaries, promises, references, message, replacement } = memoryDetails(messages, expectedMemory, graph);
+    const { anchors, memory, boundaries, promises, references, message, replacement } = memoryDetails(messages, expectedMemory, graph, recentRows);
     const limit = [1000, 2000, 3000].includes(plan.historyBudget) ? plan.historyBudget : 2000;
     const reasons = [...(plan.reasons || [])];
     const before = messages.reduce((n, m) => n + estimateTokens(typeof m.content === 'string' ? m.content : JSON.stringify(m.content) || '') + 4, 0);

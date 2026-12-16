@@ -1316,6 +1316,31 @@ function parseItemSourceIndex(item) {
     return null;
 }
 
+// A multi-row receipt is committed at the end of the archive, but a verbatim
+// passage can establish an earlier fact/learning time. Never use model-supplied
+// floor numbers, hidden metadata, a fuzzy match or a repeated line as proof.
+export function archiveEvidenceLocator(source, chat) {
+    if (!source.book || source.refs.length < 2 || !chat) return () => undefined;
+    const rows = [];
+    for (const [floor, stamp] of source.refs) {
+        const row = chat[floor];
+        if (!row || floorStamp(row) !== stamp || missingFoldedOriginal(row)) return () => undefined;
+        const { role, text } = rowData(row);
+        rows.push([floor, role === 'assistant' ? extractAssistantStoryText(text).text : text]);
+    }
+    return passage => {
+        const literal = passage?.trim();
+        if (!literal || literal.length < 4) return undefined;
+        let hit;
+        for (const [floor, text] of rows) {
+            if (!text.includes(literal)) continue;
+            if (hit !== undefined) return undefined;
+            hit = floor;
+        }
+        return hit;
+    };
+}
+
 export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, presetCalendar = false, chat = null } = {}) {
     let json = extractJsonPayload(raw);
     if (Array.isArray(json)) {
@@ -1365,6 +1390,8 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 : readTransAmCalendar(s.text, supplied))
             : normalizeStoryTime(supplied) || normalizeStoryTime(fallbackStoryTime);
         const ids = new Map();
+        const locate = archiveEvidenceLocator(s, chat);
+        const factFloors = new Map();
         const facts = [];
         const warnings = [];
         let skippedFacts = 0;
@@ -1380,10 +1407,13 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             const orderIndex = orderBase + ids.size;
             const factTime = normalizeStoryTime(f.storyTime || f.timestamp || f.time, presetCalendar) || itemTime;
             ids.set(f.id, id);
+            const factFloor = locate(f.content) ?? locate(f.quote);
+            if (factFloor !== undefined) factFloors.set(f.id, factFloor);
             totalValidFacts++;
             facts.push({
                 id,
                 orderIndex,
+                ...(factFloor !== undefined && { messageId: factFloor }),
                 ...(factTime ? { timestamp: factTime } : {}),
                 content: f.content,
                 ...(f.narrative && { narrative: f.narrative }),
@@ -1429,9 +1459,11 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 if (typeof id === 'string' && hasKnownFact?.(g.npcId, id)) return id;
                 return undefined;
             }).filter(Boolean);
+            const learnedAtMsg = locate(g.quote);
             grants.push({
                 npcId: g.npcId,
                 factId: ids.get(g.factId),
+                ...(learnedAtMsg >= factFloors.get(g.factId) && { learnedAtMsg }),
                 sourceType: g.sourceType,
                 sourceNpc: g.sourceNpc,
                 distortedContent: ['HEARSAY', 'RUMOR_FALSE'].includes(g.sourceType) ? g.distortedContent : null,
@@ -1504,10 +1536,20 @@ export function shareBackfillFact(event, factId) {
     return { ...event, [event.backfill ? 'backfill' : 'npcRepair']: { ...source, sharedFactIds } };
 }
 
+function factSource(event) {
+    if (event?.backfill || event?.npcRepair) return event.backfill || event.npcRepair;
+    if (event?.floorStamp && Number.isInteger(event.messageId)) {
+        return { refs: [[event.messageId, event.floorStamp]], swipe: event.swipe };
+    }
+    return null;
+}
+
 function sameBackfillOrigin(a, b, floor) {
     if (!a.refs?.length || !b.refs?.length) return false;
     if (a.swipe != null && b.swipe != null && a.swipe !== b.swipe) return false;
-    if (JSON.stringify(a.refs) === JSON.stringify(b.refs)) return true;
+    if (a.refs.length === b.refs.length && JSON.stringify(a.refs) === JSON.stringify(b.refs)) {
+        return a.refs.some(([i, stamp]) => i === floor && stamp);
+    }
     // A summary spans many rows, but a direct extraction can corroborate
     // only the exact stamped row where this fact was recorded.
     const summary = s => Boolean(s.book || s.sourceKind === 'summary');
@@ -1520,7 +1562,7 @@ function sameBackfillOrigin(a, b, floor) {
 // Retry IDs reflect response order, not fact identity. Reuse only an exact
 // fact on the same source/branch, and never replace previous facts or edges
 // simply because the extractor omitted them on a later pass.
-export function mergeBackfillItem(graph, item) {
+export function mergeBackfillItem(graph, item, chat = null) {
     let { event } = item;
     const receipt = event.backfill;
     const prior = graph.events.get(event.id);
@@ -1529,39 +1571,76 @@ export function mergeBackfillItem(graph, item) {
         if (prior.backfill?.sharedFactIds) receipt.sharedFactIds = prior.backfill.sharedFactIds;
     }
     const text = s => String(s || '').trim().replace(/\s+/g, ' ');
-    const candidates = [];
-    for (const id of graph.factsByFloor.get(event.messageId) || []) {
-        const fact = graph.facts.get(id);
-        const owner = graph.events.get(fact?.eventId);
-        const source = owner?.backfill || owner?.npcRepair;
-        if (!fact || !source || source.sourceDeleted || owner.sourceDeleted || fact.sourceDeleted) continue;
-        if (!sameBackfillOrigin(source, receipt, event.messageId)) continue;
-        candidates.push(fact);
+    const byFloor = new Map();
+    function candidatesFor(floor) {
+        if (byFloor.has(floor)) return byFloor.get(floor);
+        const candidates = [];
+        for (const id of graph.factsByFloor.get(floor) || []) {
+            const fact = graph.facts.get(id);
+            const owner = graph.events.get(fact?.eventId);
+            const source = factSource(owner);
+            if (fact?.messageId !== floor || !source || source.sourceDeleted || owner.sourceDeleted || fact.sourceDeleted) continue;
+            if (!sameBackfillOrigin(source, receipt, floor)) continue;
+            if (chat && source.swipe != null && source.swipe !== (chat[floor]?.swipe_id ?? 0)) continue;
+            if (chat && owner.userStamp != null) {
+                const user = chat[floor - 1];
+                if (!user?.is_user || floorStamp(user) !== owner.userStamp ||
+                    (owner.userSwipe != null && owner.userSwipe !== (user.swipe_id ?? 0))) continue;
+            }
+            candidates.push(fact);
+        }
+        byFloor.set(floor, candidates);
+        return candidates;
     }
-    const remap = new Map(), facts = [], reserved = new Set();
+    const remap = new Map(), facts = [], reserved = new Set(), blocked = new Set();
     for (const incoming of item.facts) {
         const content = text(incoming.content);
-        const match = candidates.find(fact => {
-            if (text(fact.content) !== content && text(fact.authorOriginalContent) !== content) return false;
+        const candidates = candidatesFor(incoming.messageId ?? event.messageId);
+        const sameStatement = fact => text(fact.content) === content || text(fact.authorOriginalContent) === content;
+        let matches = candidates.filter(sameStatement);
+        // An extractor may summarize the same action using identical wording
+        // in two passes even when neither repeats the underlying prose. Only
+        // trust an unambiguous existing fact inside the verified archive.
+        if (receipt.book && receipt.refs.length > 1 && incoming.messageId == null) {
+            const overlap = receipt.refs.flatMap(([floor]) => candidatesFor(floor).filter(f => graph.facts.has(f.id) && sameStatement(f)));
+            if (overlap.length) matches = overlap;
+        }
+        const segmented = matches.some(f => Number.isInteger(graph.events.get(f.eventId)?.segmentIndex));
+        if (matches.length > 1 && (segmented || matches.some(f => f.messageId !== matches[0].messageId))) {
+            // Separate rows or Continue scenes can repeat a sentence at distinct
+            // times or locations. The summary cannot choose a witness for us.
+            for (const f of matches) if (f.eventId !== event.id) event = shareBackfillFact(event, f.id);
+            blocked.add(incoming.id);
+            continue;
+        }
+        const compatible = matches.find(fact => {
+            if (!graph.facts.has(fact.id) && (fact.timestamp !== incoming.timestamp ||
+                JSON.stringify(fact.state) !== JSON.stringify(incoming.state))) return false;
             if (!fact.authorOriginalContent && Boolean(fact.isSecret) !== Boolean(incoming.isSecret)) return false;
             return Boolean(fact.subtle) === Boolean(incoming.subtle) &&
                 JSON.stringify(fact.requiresAbilities || []) === JSON.stringify(incoming.requiresAbilities || []);
         });
+        // A mismatched extraction flag cannot downgrade the original scene,
+        // lift an author's veto or reactivate a superseded state.
+        const match = compatible || matches.find(f => graph.events.get(f.eventId)?.floorStamp ||
+            f.authorRevoked?.length || f.supersededBy);
         if (!match) {
             let id = incoming.id;
             for (let i = 1; graph.facts.has(id) || reserved.has(id); i++) id = incoming.id + '~' + i;
             remap.set(incoming.id, id);
             reserved.add(id);
             facts.push({ ...incoming, id });
+            candidates.push({ ...incoming, id, eventId: event.id });
             continue;
         }
+        if (!compatible) blocked.add(incoming.id);
         remap.set(incoming.id, match.id);
         if (match.eventId === event.id) continue;
         const owner = graph.events.get(match.eventId);
         // Prefer direct raw evidence. Later invalidating a summary must not
         // deactivate a fact independently extracted from the original row.
         const promote = owner.npcRepair ? !receipt.book || owner.npcRepair.sourceKind === 'summary'
-            : owner.backfill.book && !receipt.book;
+            : owner.backfill?.book && !receipt.book;
         if (promote) {
             graph.events.set(owner.id, shareBackfillFact(owner, match.id));
             match.eventId = event.id;
@@ -1571,11 +1650,20 @@ export function mergeBackfillItem(graph, item) {
     }
     const epistemicGrants = [];
     for (const grant of item.epistemicGrants) {
+        if (blocked.has(grant.factId) || grant.basisFactIds?.some(id => blocked.has(id))) continue;
         const factId = remap.get(grant.factId);
-        const npcId = graph.resolveNpcId(grant.npcId);
+        const existingFact = graph.facts.get(factId);
+        const owner = graph.events.get(existingFact?.eventId);
+        const directScene = Number.isInteger(owner?.segmentIndex) && ['ACTOR', 'WITNESS'].includes(grant.sourceType);
+        const npcId = graph.resolveNpcId(grant.npcId, { contextNpcs: directScene ? owner.participants : [
+            ...(owner?.participants || event.participants),
+            ...(graph.messagePresence?.get(grant.learnedAtMsg ?? event.messageId) || []),
+        ] });
         const existing = graph.knowledgeEdges.get(npcId)?.get(factId);
-        if (graph.facts.get(factId)?.authorRevoked?.includes(npcId) || (existing && (existing.manual || existing.confidence !== 0))) continue;
-        epistemicGrants.push({ ...grant, factId, basisFactIds: (grant.basisFactIds || []).map(id => remap.get(id) || id) });
+        if (existingFact?.authorRevoked?.includes(npcId) || (existing && (existing.manual || existing.confidence !== 0))) continue;
+        epistemicGrants.push({ ...grant, factId,
+            ...(directScene && { sceneId: owner.id, segmentIndex: existingFact.segmentIndex ?? owner.segmentIndex }),
+            basisFactIds: (grant.basisFactIds || []).map(id => remap.get(id) || id) });
     }
     return { event, facts, epistemicGrants };
 }
@@ -1605,8 +1693,8 @@ export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {})
             const fact = graph.facts.get(id);
             if (!fact?.content?.trim() || fact.sourceDeleted || (requireKnowledge && !known.has(id))) return false;
             const owner = graph.events.get(fact.eventId);
-            const source = owner?.backfill || owner?.npcRepair;
-            return source && !source.sourceDeleted && !owner.sourceDeleted && fact.messageId === event.messageId &&
+            const source = factSource(owner);
+            return source && !source.sourceDeleted && !owner.sourceDeleted &&
                 sameBackfillOrigin(source, event.backfill, fact.messageId);
         })) usableEvents.add(event.id);
         if (!event.backfill) {
@@ -1952,14 +2040,73 @@ export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge
     };
 }
 
+// A provider can split a single tag across text parts. Inspect the entire text
+// once, without serializing images, tool calls, or their metadata as prose.
+function isTextPart(part) {
+    return typeof part?.text === 'string' && ['text', 'input_text', 'output_text'].includes(part.type);
+}
+
+export function outgoingText(message) {
+    const content = message?.content;
+    if (typeof content === 'string') return content;
+    if (!Array.isArray(content)) return '';
+    return content.filter(isTextPart).map(part => part.text).join('');
+}
+
+export function replaceOutgoingText(message, change) {
+    const content = message.content;
+    const before = outgoingText(message);
+    const transform = typeof change === 'function' ? change : null;
+    const next = transform ? transform(before) : change;
+    if (before === next) return;
+    if (typeof message.__taRawContentBeforeTransform === 'string') message.__taRawContentBeforeTransform = next;
+    if (!Array.isArray(content)) {
+        message.content = next;
+        return;
+    }
+
+    // If there are independent edits on either side of an attachment, keep
+    // each in its original part. Never accept a partial match across parts.
+    if (transform && content.length > 1) {
+        const parts = content.flatMap(part => {
+            if (!isTextPart(part)) return [part];
+            const text = transform(part.text);
+            return text ? [{ ...part, text }] : [];
+        });
+        if (outgoingText({ content: parts }) === next) {
+            message.content = parts;
+            return;
+        }
+    }
+    // For a tag split across parts, replace its span in the joined text.
+    // Preserve the matching prefix and suffix around the attachments.
+    const limit = Math.min(before.length, next.length);
+    let start = 0, tail = 0;
+    while (start < limit && before[start] === next[start]) start++;
+    while (tail < limit - start && before[before.length - tail - 1] === next[next.length - tail - 1]) tail++;
+    const end = before.length - tail;
+    let replacement = next.slice(start, next.length - tail);
+    let offset = 0;
+    message.content = content.flatMap(part => {
+        if (!isTextPart(part)) return [part];
+        const pos = offset;
+        offset += part.text.length;
+        if (offset < start || pos > end || (offset === start && start !== end)) return [part];
+        const text = part.text.slice(0, Math.max(0, start - pos)) + replacement +
+            part.text.slice(Math.max(0, end - pos));
+        replacement = '';
+        return text ? [{ ...part, text }] : [];
+    });
+}
+
 export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger = false, strictArchive = false, annotateArchive = false, requireKnowledge = true, activeNpc = '', storyFilter = null } = {}) {
     const marker = '[TRANS-AM CHAT EVENT ARCHIVE]\n';
     if (!Array.isArray(data?.messages) || ['quiet', 'impersonate'].includes(data.type)) return;
-    const archiveMessages = data.messages.filter(m => m?.role === 'system' && typeof m.content === 'string' && m.content.startsWith(marker));
+    const archiveMessages = data.messages.filter(m => m?.role === 'system' && outgoingText(m).startsWith(marker));
     if (!archiveMessages.length) return;
 
     // 第二轮#11: 仅根据 [TRANS-AM CHAT EVENT ARCHIVE]\n 紧邻下一行前缀识别独立待决提醒，避免主归档正文引用该字样被误判
-    const isStandalonePendingReminder = m => m.content.slice(marker.length).startsWith('[ACTIVE PENDING LEDGER');
+    const isStandalonePendingReminder = m => outgoingText(m).slice(marker.length).startsWith('[ACTIVE PENDING LEDGER');
     const pendingReminderMessages = archiveMessages.filter(isStandalonePendingReminder);
     const bodyMessages = archiveMessages.filter(m => !isStandalonePendingReminder(m));
 
@@ -2005,22 +2152,23 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
     const annotationBanner = `【作者视角背景标注：以下未转换或跨聊天归档属于全局背景记录，${roleHint}未必知情；凡与 ${HARO_MEMORY_MARKER} 冲突或未列入之处，一律以角色已知为准。】`;
 
     for (const message of bodyMessages) {
-        let headerEnd = message.content.indexOf('\n', marker.length);
+        const content = outgoingText(message);
+        let headerEnd = content.indexOf('\n', marker.length);
         if (headerEnd < 0) {
             if (strictArchive) toRemove.add(message);
             continue;
         }
         // #2 双保险：兼容独立占一行的 HARO EPISTEMIC PRECEDENCE 说明，将其纳入 header 不污染第一段归档正文
         let bodyStart = headerEnd + 1;
-        if (message.content.slice(bodyStart).startsWith('HARO EPISTEMIC PRECEDENCE:')) {
-            const nextNl = message.content.indexOf('\n', bodyStart);
+        if (content.slice(bodyStart).startsWith('HARO EPISTEMIC PRECEDENCE:')) {
+            const nextNl = content.indexOf('\n', bodyStart);
             if (nextNl >= 0) {
                 headerEnd = nextNl;
                 bodyStart = nextNl + 1;
             }
         }
-        const header = message.content.slice(0, bodyStart);
-        const body = message.content.slice(bodyStart);
+        const header = content.slice(0, bodyStart);
+        const body = content.slice(bodyStart);
         const isCrossChat = header.includes('AUTHORITATIVE CROSS-CHAT CONTINUITY ARCHIVE');
         if (isCrossChat) crossChatArchive = true;
 
@@ -2065,13 +2213,18 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
         }
         if (changed) {
             const remainder = [archive.trim(), effectiveLedger].filter(Boolean).join('\n\n');
-            if (remainder) message.content = header + remainder;
+            if (remainder) replaceOutgoingText(message, header + remainder);
             else toRemove.add(message);
         }
     }
 
     if (toRemove.size) {
-        data.messages = data.messages.filter(m => !toRemove.has(m));
+        data.messages = data.messages.filter(m => {
+            if (!toRemove.has(m)) return true;
+            if (!Array.isArray(m.content)) return false;
+            replaceOutgoingText(m, '');
+            return m.content.length > 0;
+        });
     }
 
     const base = book ? inspectTransamArchive(ctx, name, book, graph, { requireKnowledge, storyFilter }) : {

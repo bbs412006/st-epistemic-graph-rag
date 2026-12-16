@@ -81,10 +81,7 @@ export function mergeClosedContinuation(original, received) {
     /* haro-bridge v1 P25-visible-prefix */
     // ST appends to the prompt copy, where private panels may already have
     // been removed. Compare all public prose but always keep the local source.
-    const sameBody = (before, after) => {
-        const visible = norm(after);
-        if (norm(before) === visible) return true;
-        if (!visible) return false;
+    const withoutPrivate = before => {
         const stack = [];
         let start = 0, text = '';
         for (const m of before.matchAll(/<(\/?)((?:ta|tw)_(?:npc_inner|inner|mind|user_record))\b[^>]*>/gi)) {
@@ -93,14 +90,56 @@ export function mergeClosedContinuation(original, received) {
                 if (!stack.length) text += before.slice(start, m.index);
                 stack.push(tag);
             } else {
-                if (stack.pop() !== tag) return false;
+                if (stack.pop() !== tag) return null;
                 if (!stack.length) start = m.index + m[0].length;
             }
         }
-        return !stack.length && norm(text + before.slice(start)) === visible;
+        return stack.length ? null : text + before.slice(start);
+    };
+    const sameBody = (before, after) => {
+        const visible = norm(after);
+        if (norm(before) === visible) return true;
+        if (!visible) return false;
+        const text = withoutPrivate(before);
+        return text !== null && norm(text) === visible;
     };
     const prefix = prior.every((p,i) => parts[i] && sameBody(p[1], parts[i][1]));
-    if (prefix && parts.length === prior.length) return null;
+    /* haro-bridge v1 P27-continuation-tail */
+    if (prefix && parts.length === prior.length) {
+        if (received.startsWith(original)) return null;
+        // Native appendFinal can finish just a ledger or an interrupted graph.
+        // Match Haro's exact recentWriterText placeholders after the last
+        // verified body. Never infer a splice point from a stray closing tag.
+        const after = (text, match) => text.slice(match.index + match[0].length);
+        const tail = withoutPrivate(after(original, prior.at(-1)));
+        const incoming = after(received, parts.at(-1));
+        if (!tail) return null;
+        let open = null, masked = false;
+        const prompt = tail.replace(/<((?:ta|tw)_(?:plan|record|hub|choices|resolve)|ta_graph_delta|graph_op|thinking|think|thought|cot)\b[^>]*>(?:[\s\S]*?<\/\1\s*>|(?:(?!<(?:ta|tw)_(?:zh|source)\b)[\s\S])*)/gi, (block, tag) => {
+            if (!/^(?:ta_graph_delta|graph_op|(?:ta|tw)_record)$/i.test(tag)) return '';
+            masked = true;
+            const opening = '<' + tag + '>';
+            const record = /_record$/i.test(tag);
+            if (/<\/\w+\s*>$/.test(block)) return opening + (record ? '' : '{}') + '</' + tag + '>';
+            if (record) return opening;
+            const body = block.slice(block.indexOf('>') + 1);
+            open = { tag, body };
+            return opening + body.replace(/"(?:\\[\s\S]|[^"\\])*(?:"|\\?$)|[^"{}[\],:\s]+/g, value =>
+                value.startsWith('"') ? (/^"(?:\\[\s\S]|[^"\\])*"$/.test(value) ? '""' : '"') : '0');
+        });
+        if (!masked || !incoming.startsWith(prompt)) return null;
+        const suffix = incoming.slice(prompt.length);
+        if (open) {
+            const end = suffix.search(new RegExp('</' + open.tag + '\\s*>', 'i'));
+            if (end >= 0) {
+                try {
+                    const value = JSON.parse(open.body + suffix.slice(0, end));
+                    if (!value || typeof value !== 'object' || Object.hasOwn(value, '')) return null;
+                } catch { return null; }
+            }
+        }
+        return original + suffix;
+    }
     let offset = 0;
     if (received.startsWith(original)) {
         offset = original.length;
@@ -110,7 +149,8 @@ export function mergeClosedContinuation(original, received) {
         const start = received.slice(after).search(/<ta_(?:zh|source|time|plan|en|ja)\b/i);
         if (start < 0) return null;
         offset = after + start;
-    } else if (parts.length !== 1) {
+    } else if (parts.length !== 1 || /<(?:ta_graph_delta|graph_op)\b[^>]*>\s*\{\s*(?:\}|""\s*:)/i.test(received)) {
+        // A masked prefix with mismatching prose is not a fresh segment.
         return null;
     }
     let next = received.slice(offset).trimStart();
@@ -160,15 +200,16 @@ function protectClosedContinuation(id, type) {
 export function patchContinueEvents(source) {
     source = boundPlanTags(source, true);
     if (source.includes('function protectClosedContinuation(')) {
-        // Only replace the unmodified 1.4.7 merger. Its event handlers and
+        // Only replace a known stock merger. Its event handlers and
         // the rest of the user's console remain untouched.
         const blocks = source.match(/^function mergeClosedContinuation\(original, received\) \{[\s\S]*?\n\}/gm);
         if (blocks?.length !== 1) return source;
         const old = blocks[0], lf = old.replace(/\r\n/g, '\n');
-        if (lf.length !== 2360) return source;
+        const expected = { 2360: 0x02fa747c, 3318: 0x2888712d }[lf.length];
+        if (!expected) return source;
         let hash = 2166136261;
         for (let i = 0; i < lf.length; i++) hash = Math.imul(hash ^ lf.charCodeAt(i), 16777619);
-        if ((hash >>> 0) !== 0x02fa747c) return source;
+        if ((hash >>> 0) !== expected) return source;
         return source.replace(old, () => mergeClosedContinuation.toString()
             .replace(/\r?\n/g, old.includes('\r\n') ? '\r\n' : '\n'));
     }

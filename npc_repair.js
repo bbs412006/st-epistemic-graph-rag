@@ -1,4 +1,4 @@
-import {extractJsonPayload, explicitlyUnheard} from './backfill.js';
+import {archiveEvidenceLocator, extractJsonPayload, explicitlyUnheard} from './backfill.js';
 
 const canonical = value => String(value??'').normalize('NFKC').toLowerCase().replace(/[\s。！？；，、,.!?;:：]+/g,'');
 const namesFor = npc => [...new Set([npc.id,npc.name,...(npc.aliases||[])].filter(n=>typeof n==='string'&&n.trim()).map(n=>n.trim()))];
@@ -60,7 +60,7 @@ export function buildNpcRepairPrompt(graph, npcId, batch, { legacyKernelHeader =
     return legacyKernelHeader ? `SOURCE 0\n${payload}` : payload;
 }
 
-export function decodeNpcRepair(raw,batch,npc) {
+export function decodeNpcRepair(raw,batch,npc,chat=null) {
     const payload=extractJsonPayload(raw);
     if(!Array.isArray(payload?.items)||payload.items.length!==batch.length) throw Error('人物补缺结果缺少来源，请重试');
     const seen=new Set(), names=namesFor(npc), results=[];
@@ -69,6 +69,7 @@ export function decodeNpcRepair(raw,batch,npc) {
         if(!Number.isInteger(i)||i<0||i>=batch.length||seen.has(i)||!Array.isArray(item.memories)) throw Error('人物补缺结果来源格式错误');
         seen.add(i);
         const source=batch[i], candidates=[];
+        const locate=archiveEvidenceLocator(source,chat);
         let rejected=0;
         for(const m of item.memories.slice(0,50)) {
             const quote=typeof m?.quote==='string'?m.quote.trim():'';
@@ -82,7 +83,8 @@ export function decodeNpcRepair(raw,batch,npc) {
             const teller=typeof m.sourceNpc==='string'?m.sourceNpc.trim():'';
             const heard=typeof m.heard==='string'?m.heard.trim():'';
             if(type==='HEARSAY'&&(!teller||hasName(teller,names)||!hasName(quote,[teller])||heard.length<2||!quote.includes(heard)||heard===quote||explicitlyUnheard(quote,names,heard))) {rejected++;continue;}
-            candidates.push({content:type==='HEARSAY'?heard:content,quote,sourceType:type,sourceNpc:type==='HEARSAY'?teller:null,heard:type==='HEARSAY'?heard:null,subtle:m.subtle===true,requiresAbilities:required,noticedCue:cue,isSecret:m.isSecret===true});
+            const messageId=locate(quote);
+            candidates.push({...(messageId!==undefined&&{messageId}),content:type==='HEARSAY'?heard:content,quote,sourceType:type,sourceNpc:type==='HEARSAY'?teller:null,heard:type==='HEARSAY'?heard:null,subtle:m.subtle===true,requiresAbilities:required,noticedCue:cue,isSecret:m.isSecret===true});
         }
         results.push({source,candidates,rejected:rejected+Math.max(0,item.memories.length-50)});
     }
@@ -116,7 +118,7 @@ export async function applyNpcRepair(graph,npcId,decoded) {
     }
     for(const {source,candidates,rejected} of decoded) {
         result.rejected+=rejected;
-        const floor=floorOf(source), sourceFloors=source.refs.map(([i])=>i);
+        const lastFloor=floorOf(source), allFloors=source.refs.map(([i])=>i);
         const baseId='npc-repair:'+JSON.stringify([npcId,source.key,source.stamp]);
         let eventId = baseId;
         // Replacing a retired receipt under the same ID would re-enable
@@ -126,9 +128,14 @@ export async function applyNpcRepair(graph,npcId,decoded) {
         for(const m of candidates) {
             const sig=canonical(m.content);
             if(!sig){result.rejected++;continue;}
+            const floor=m.messageId??lastFloor, sourceFloors=m.messageId==null?allFloors:[floor];
             if(sourceFloors.some(i=>sameFloorKnown.get(i)?.has(sig))) {result.duplicates++;continue;}
             // Only reuse an exact, directly evidenced fact on the same single floor.
-            const existing=sourceFloors.length===1&&isDirect(m.sourceType)?(existingByFloor.get(floor)||[]).find(f=>canonical(f.content)===sig&&graph.events.get(f.eventId)?.participants?.includes(npcId)):null;
+            const matches=isDirect(m.sourceType)?sourceFloors.flatMap(i=>(existingByFloor.get(i)||[]).filter(f=>canonical(f.content)===sig)):[];
+            const existing=sourceFloors.length===1&&matches.find(f=>graph.events.get(f.eventId)?.participants?.includes(npcId));
+            if(matches.some(f=>Number.isInteger(graph.events.get(f.eventId)?.segmentIndex))&&(!existing||matches.length>1)) {
+                result.rejected++;continue;
+            }
             if(existing) {
                 if(known.has(existing.id)){result.duplicates++;continue;}
                 const required=existing.requiresAbilities||[];
@@ -139,8 +146,8 @@ export async function applyNpcRepair(graph,npcId,decoded) {
             }
             let id;
             do{id=eventId+':'+(++seq);}while(graph.facts.has(id));
-            const event={id:eventId,messageId:floor,participants:[npcId],trackedNpcs:[npcId],npcRepair:{owner:npcId,sourceKey:source.key,stamp:source.stamp,swipe:source.swipe,refs:source.refs.map(r=>[...r]),sourceKind:source.book?'summary':'original',floorRange:floorRange(source),approximate:source.refs.length>1,...(Array.isArray(source.contributingBatches)&&source.contributingBatches.length?{contributingBatches:[...source.contributingBatches]}:{})}};
-            const fact={id,content:m.content,entities:[npcId],keywords:[],anchor:m.quote,subtle:m.sourceType==='HEARSAY'?false:m.subtle,requiresAbilities:m.sourceType==='HEARSAY'?[]:m.requiresAbilities,isSecret:m.sourceType==='HEARSAY'?false:m.isSecret};
+            const event={id:eventId,messageId:lastFloor,participants:[npcId],trackedNpcs:[npcId],npcRepair:{owner:npcId,sourceKey:source.key,stamp:source.stamp,swipe:source.swipe,refs:source.refs.map(r=>[...r]),sourceKind:source.book?'summary':'original',floorRange:floorRange(source),approximate:source.refs.length>1,...(Array.isArray(source.contributingBatches)&&source.contributingBatches.length?{contributingBatches:[...source.contributingBatches]}:{})}};
+            const fact={id,messageId:floor,content:m.content,entities:[npcId],keywords:[],anchor:m.quote,subtle:m.sourceType==='HEARSAY'?false:m.subtle,requiresAbilities:m.sourceType==='HEARSAY'?[]:m.requiresAbilities,isSecret:m.sourceType==='HEARSAY'?false:m.isSecret};
             const grant={npcId,factId:id,sourceType:m.sourceType,sourceNpc:m.sourceNpc,distortedContent:m.heard,learnedAtMsg:floor,noticedCue:m.noticedCue,confidence:m.sourceType==='HEARSAY'?0.65:(source.refs.length>1?0.75:1)};
             const refused=await graph.ingestEvent({event,facts:[fact],epistemicGrants:[grant]},{skipEmbedding:true});
             if(refused.length||!known.has(id)) {

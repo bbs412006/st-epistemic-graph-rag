@@ -562,6 +562,19 @@ async function bootHarness({ chatId = 'chat-A', bookName = '', bookData = null, 
     const jsonAfterConf = JSON.parse(h.panel.querySelector('[data-state="auditReport"]').textContent);
     assert.equal(jsonAfterConf.totals.conflicts, 0);
 
+    // A different audience calls for review, with no actionable merge button.
+    await h.graph.ingestEvent({
+        event: { id: 'ev_25c', messageId: 25, participants: ['陆离'] },
+        facts: [{ id: 'f_dup_3', content: '沈星藏起密信。' }],
+        epistemicGrants: [{ npcId: '陆离', factId: 'f_dup_3', sourceType: 'WITNESS', learnedAtMsg: 25 }]
+    }, { skipEmbedding: true });
+    await h.panel.dispatch('click', h.panel.querySelector('[data-tabpanel="overview"] [data-action="auditMemory"]'));
+    const review = ovCard.querySelector('[data-state="auditVisual"]');
+    assert.ok(review.textContent.includes('疑似重复，保留原记录（1）'));
+    assert.ok(review.textContent.includes('图谱结构异常（4）'));
+    assert.ok(!review.querySelector('[data-action="resolveAuditDup"]'));
+    assert.ok(h.panel.querySelector('[data-state="notice"]').textContent.includes('疑似重复 1 项'));
+
     // Chat switch clears stale audit outputs completely
     h.ctx.chatId = 'chat-B-fresh';
     await h.handlers.get('chat_changed')?.();

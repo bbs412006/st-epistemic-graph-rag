@@ -2586,11 +2586,12 @@ async function handleClick(event) {
             const conflicts = Array.isArray(report?.conflicts) ? report.conflicts.length : 0;
             const evolutions = Array.isArray(report?.stateEvolutions) ? report.stateEvolutions.length : 0;
             const dupes = Array.isArray(report?.duplicates) ? report.duplicates.length : 0;
-            const issues = Array.isArray(report?.issues) ? report.issues.length : 0;
+            const { suspected, structural } = auditIssueCounts(report);
             const noticeParts = [`冲突 ${conflicts} 项`, `重复 ${dupes} 项`];
+            if (suspected > 0) noticeParts.push(`疑似重复 ${suspected} 项`);
             if (evolutions > 0) noticeParts.push(`演进未串链 ${evolutions} 项`);
-            if (issues > 0) noticeParts.push(`结构异常 ${issues} 项`);
-            const hasWarn = Boolean(conflicts || dupes || evolutions || issues);
+            if (structural > 0) noticeParts.push(`结构异常 ${structural} 项`);
+            const hasWarn = Boolean(conflicts || dupes || evolutions || structural || suspected);
             const ovCard = curPanel?.querySelector('[data-state="overviewAuditCard"]');
             if (activeTab === 'overview' && ovCard) {
                 ovCard.hidden = false;
@@ -3324,7 +3325,9 @@ function renderOverviewTab(panel, state) {
         if (ta.detected && !ta.patched && ta.blockingHiddenFloors?.length) todos.push(`<li>⚠️ 有 ${ta.blockingHiddenFloors.length} 个哈罗小幽灵楼可能阻塞原版三红大总结，可在设置或横幅一键释放。</li>`);
         if (ta.report?.stale > 0) todos.push(`<li>🔄 有 ${ta.report.stale} 条已转换三红总结已过期，建议同步更新。</li>`);
         if (ta.report?.stalePersonalRepair > 0) todos.push(`<li>👤 有 ${ta.report.stalePersonalRepair} 条单人物总结补缺已过期，建议核对。</li>`);
-        if (ta.report?.graphAudit?.totals?.issues > 0) todos.push(`<li>🚨 图谱体检检测到 ${ta.report.graphAudit.totals.issues} 项结构异常，建议点击「快速记忆体检」核查。</li>`);
+        const { structural, suspected } = auditIssueCounts(ta.report?.graphAudit);
+        if (structural > 0) todos.push(`<li>🚨 图谱体检检测到 ${structural} 项结构异常，建议点击「快速记忆体检」核查。</li>`);
+        if (suspected > 0) todos.push(`<li>有 ${suspected} 项疑似重复，可在「快速记忆体检」中核对来源和知情人。</li>`);
         if (ta.invalidatedBatches?.length) todos.push(`<li>🗑️ 有 ${ta.invalidatedBatches.length} 个三红批次因来源变化失效，相关记忆已标为来源已删。</li>`);
         if (Number(inspector.legacyVectorCount) > 0) todos.push(`<li>🧲 有 ${inspector.legacyVectorCount} 条旧版未绑定向量等待认领。</li>`);
         todosNode.innerHTML = todos.length
@@ -3421,9 +3424,16 @@ function formatAuditStateLabel(item) {
     return raw || '未知状态';
 }
 
+function auditIssueCounts(report) {
+    const issues = Array.isArray(report?.issues) ? report.issues : [];
+    const suspected = report?.totals?.suspectedDuplicates ?? issues.filter(item => item.kind === 'suspected_duplicate').length;
+    return { suspected, structural: Math.max(0, (report?.totals?.issues ?? issues.length) - suspected) };
+}
+
 function auditIssueKindLabel(kind) {
     return ({
         missing_event: '缺失所属事件',
+        suspected_duplicate: '疑似重复，需核对',
         missing_predecessor: '缺失前驱记忆',
         supersession_cycle: '覆盖链死循环',
         dangling_knowledge: '悬空知情边',
@@ -3494,6 +3504,7 @@ function renderAuditVisual(panel, report) {
     const dupDetails = Array.isArray(report.duplicateDetails) ? report.duplicateDetails : [];
     const conflicts = Array.isArray(report.conflicts) ? report.conflicts : [];
     const stateEvolutions = Array.isArray(report.stateEvolutions) ? report.stateEvolutions : [];
+    const { suspected, structural } = auditIssueCounts(report);
     const issues = Array.isArray(report.issues) ? report.issues : [];
     const sourceDeletedFacts = Number(t.sourceDeletedFacts) || 0;
 
@@ -3503,14 +3514,19 @@ function renderAuditVisual(panel, report) {
         `<span class="egm-ta-pill ${openThreads.length ? 'is-accent' : ''}">未收伏笔：${openThreads.length}</span>`,
         `<span class="egm-ta-pill is-info">当前状态：${currentStates.length}</span>`,
         `<span class="egm-ta-pill ${duplicates.length ? 'is-warn' : 'is-ok'}">重复：${duplicates.length}</span>`,
+        ...(suspected ? [`<span class="egm-ta-pill is-warn">疑似重复：${suspected}</span>`] : []),
         `<span class="egm-ta-pill ${conflicts.length ? 'is-warn' : 'is-ok'}">冲突：${conflicts.length}</span>`,
         ...(stateEvolutions.length ? [`<span class="egm-ta-pill is-warn">演进未串链：${stateEvolutions.length}</span>`] : []),
-        `<span class="egm-ta-pill ${issues.length ? 'is-warn' : 'is-ok'}">结构异常：${issues.length}</span>`
+        `<span class="egm-ta-pill ${structural ? 'is-warn' : 'is-ok'}">结构异常：${structural}</span>`
     ].join('');
 
     const sections = [`<div class="egm-ta-pills">${summaryPills}</div>`];
-    if (issues.length) {
-        sections.push(`<div class="egm-audit-section"><div class="egm-audit-sec-title">🚨 图谱结构异常（${issues.length}）</div>${issues.slice(0, 10).map(is => {
+    for (const [title, rows] of [
+        ['🚨 图谱结构异常', issues.filter(item => item.kind !== 'suspected_duplicate')],
+        ['疑似重复，保留原记录', issues.filter(item => item.kind === 'suspected_duplicate')]
+    ]) {
+        if (!rows.length) continue;
+        sections.push(`<div class="egm-audit-section"><div class="egm-audit-sec-title">${title}（${rows.length}）</div>${rows.slice(0, 10).map(is => {
             const label = auditIssueKindLabel(is.kind);
             return `<div class="egm-audit-row"><span><span class="egm-badge egm-badge-conflict">${escapeHtml(label)}</span> <span class="font-mono">${escapeHtml(String(is.factId || ''))}</span>${is.detail ? `（${escapeHtml(String(is.detail))}）` : ''}</span></div>`;
         }).join('')}</div>`);

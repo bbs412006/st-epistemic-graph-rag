@@ -154,7 +154,8 @@ if (fs.existsSync(file) || process.argv[2]) {
         const hasSummaryFix = summaryScript(previous).content.includes(summaryMarker);
         const hasRepairs = ['P24-folded-history', 'P24-history-console', 'P24-draw-feedback', 'preserve-continued-segments',
             'P25-recent-recaps', 'P25-regenerated-tail', 'P25-plan-boundaries', 'P25-console-plan-boundaries',
-            'P25-visible-prefix', 'P26-single-draw', 'P26-continue-draw', 'P26-public-recaps']
+            'P25-visible-prefix', 'P26-single-draw', 'P26-continue-draw', 'P26-public-recaps',
+            'P27-continuation-tail', 'P27-summary-lifecycle']
             .every(marker => previous.extensions.tavern_helper.scripts.some(s => s.content.includes(marker)));
         const upgraded = await upgradeHistoryFile(JSON.stringify(previous));
         assert.equal(upgraded.historyUiChanged, !hasUi);

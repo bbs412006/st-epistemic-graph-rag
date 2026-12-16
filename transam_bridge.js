@@ -137,8 +137,8 @@ export function readTransAmKernelState(env = globalThis) {
 export function isTransAmFloorHidden(msg) {
     if (!msg || typeof msg !== 'object') return false;
     const swipe = msg.swipe_info?.[msg.swipe_id ?? 0];
-    const extra = { ...(msg.extra || {}), ...(swipe || {}) };
-    return extra.transam_summary_hidden === true || Boolean(extra?.[TRANSAM_BIG_SUMMARY_KEY]?.batch);
+    return [msg, msg.extra, swipe, swipe?.extra].some(meta =>
+        meta?.transam_summary_hidden === true || Boolean(meta?.[TRANSAM_BIG_SUMMARY_KEY]?.batch));
 }
 
 export function detectTransAmPresence(ctx = null, env = globalThis) {
