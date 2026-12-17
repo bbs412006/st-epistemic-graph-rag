@@ -523,6 +523,10 @@ function withoutMarkupExamples(raw) {
 // also discards the tail of an unfinished panel, including on floor zero.
 function assistantSource(rawText, excludeTags = []) {
     const text = normalizeTransAmTagsAndNotes(withoutMarkupExamples(String(rawText ?? '')))
+        // TRANS-AM uses [THINK] as a heading, not an opening [think] tag.
+        // Only drop that heading inside a plan. Its outer block is still
+        // excluded, including all remaining text if the closing tag is lost.
+        .replace(/(<(?:ta|tw)_plan>\s*)\[think\]/gi, '$1')
         .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
         .replace(/(^|<(?:ta|tw)_zh\b[^<>]*>)[ \t]*OOC[ \t]*[:：][^\r\n<]*/gim, '$1')
         .replace(/[(（【\[]\s*OOC\s*[:：][^()（）【】\[\]\r\n<>]*[)）】\]]/gi, '');

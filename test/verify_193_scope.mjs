@@ -46,6 +46,31 @@ test('预览、回填来源与查询同源，原楼、玩家输入和已核验�
     }
 });
 
+test('三红计划块的 [THINK] 标题不吞掉第 2 楼正文和内联建图，计划内的示例仍隔离', async () => {
+    const {idxSandbox:env} = await bootHarness();
+    const filter = {includeTags:'<ta_zh>'};
+    Object.assign(env.getSettings(),filter);
+    const tail = body + '<ta_record>摘要</ta_record>' + delta(publicLine);
+    for (const tag of ['ta_plan','tw_plan']) for (const gap of ['', '\n']) {
+        const mes = `<${tag}>[THINK]\n${story(secret)}${delta(secret)}</${tag}>${gap}${tail}`;
+        const chat = [assistant('开场'),player,assistant(mes)];
+        assert.equal(previewBackfillFloor(chat[2],filter,2).text,publicLine);
+        assert.equal(extractQueryFloorText(chat[2],filter,2).text,publicLine);
+        const sources = planSources({chat},'',null,false,{rawFirst:true,storyFilter:filter});
+        assert.deepEqual(sources.map(s=>s.text),['旁白：开场','旁白：'+publicLine]);
+        const graph = new LongTermEpistemicGraph();
+        await env.parseAndApplyGraphMarkup(mes,2,graph,{rawChat:chat});
+        assert.deepEqual([...graph.facts.values()].map(f=>f.content),[publicLine]);
+    }
+    for (const prefix of ['[THINK]', '<ta_plan>[THINK]', '<ta_plan/>[THINK]', '<ta_inner>[THINK]']) {
+        const mes = prefix + tail;
+        assert.equal(previewBackfillFloor(assistant(mes),filter,2).text,'',prefix);
+        const graph = new LongTermEpistemicGraph();
+        await env.parseAndApplyGraphMarkup(mes,2,graph);
+        assert.equal(graph.facts.size,0,prefix);
+    }
+});
+
 test('缺尾的外层排除标签不能被包含标签、正则或开局放宽穿透，正常未闭合正文保留', () => {
     for (const outer of ['<ta_inner>', '<ta_npc_inner owner="陆离">', '＜tw_inner＞',
         '[ta_inner]', '【ta_npc_inner】', '&lt;ta_inner&gt;', '<OOC>', '<private>']) {
