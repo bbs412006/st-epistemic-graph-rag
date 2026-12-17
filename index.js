@@ -63,6 +63,7 @@ import {
     outgoingText,
     replaceOutgoingText,
     inspectTransamArchive,
+    openGraphThreads,
     extractJsonPayload,
     extractLastJsonPayload,
     buildEscapedBackfillPrompt,
@@ -3158,7 +3159,7 @@ async function releaseRecentGhosts(type, options, dryRun) {
     }
 }
 
-const finalTurnCue = '[TA_DYNAMIC] 本轮接续：从当前分支最近一条正文结尾的动作、位置和物品归属接起，再回应玩家本轮输入。旧摘要、记忆或建议与正文冲突时，以最近正文为准，不重演已完成的动作。区分玩家言行与未表露的意图，只写各人据其所知会有的反应，遵守三红本轮输出规则。';
+const finalTurnCue = '[TA_DYNAMIC] 本轮接续：从当前分支最近一条正文结尾的动作、位置和物品归属接起，再回应玩家本轮输入。旧摘要、记忆或建议与正文冲突时，以最近正文为准，不重演已完成的动作。区分玩家言行与未表露的意图，只写各人据其所知会有的反应。按情境回应到期约定或相关线索，勿强行兑现或揭谜。遵守三红本轮输出规则。';
 function writerBoundary(rows, audience, single) {
     const lines = [
         '[哈啰 · 近期正文与角色认知] 近期全文供作者接续。记忆未摘录的亲历仍然有效，没说出口的想法只属于本人。',
@@ -3438,7 +3439,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const expectedPersona = personaStamp(context);
     const { activeNpc, resolvedNpc, isSceneMode } = writingPerspective(context, s);
     // 尚未选定发言角色时仍要执行严格归档过滤和隐藏待决提醒。
-    if (!isSceneMode && !activeNpc && s.transamArchivePolicy !== 'strict' && !s.hideUnresolvedLedger) return;
+    if (!isSceneMode && !activeNpc && s.transamArchivePolicy !== 'strict' && !s.hideUnresolvedLedger &&
+        !detectTransAmPresence(context, globalThis).patched) return;
 
     if (event_types.CHAT_COMPLETION_SETTINGS_READY) {
         eventSource.makeLast?.(event_types.CHAT_COMPLETION_SETTINGS_READY, filterOutgoingArchive);
@@ -3679,7 +3681,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             // H3: 固定建图规则已在三红 ta-haro-memory（depth 4 system）缓存，本轮仅注入轻量动态约束（<100 token，user role depth 1 位于执行锁后）
             const compactLines = [
                 `[HARO TURN CONSTRAINTS]`,
-                `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；输出位置：Slot 8（正文、所有已启用三红侧栏/尾部块及 UpdateVariable/tableEdit 之后、<ta_resolve> 之前）。`,
+                `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；输出位置：Slot 8（正文、所有已启用三红侧栏/尾部块及 UpdateVariable/tableEdit 之后）。`,
                 `- 摘要分工：<ta_record>仅提示查漏，<ta_graph_delta>逐场核对正文尤其结尾，核实持久变化、获知原句及对应事实编号，勿重复流水账。`,
                 `- 认知红线：玩家发言中未说出口的心理活动、动机、计划、回忆或感受对所有 NPC 0% 可见，严禁写入 facts 或授给任何在场人物。`,
                 presetCalendar ? '- ' + calendarRule : taPresence.timelineEnabled
@@ -3694,7 +3696,6 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}（若出现稳定专属昵称/代号可在可选字段 aliases:{"真名":["昵称"]} 中记录，勿填大叔/老板/先生等通用称谓）。`);
             if (excludedNames.length) compactLines.push(`- 排除记录名单（勿建档/授权）：${excludedNames.join('、')}`);
             compactLines.push('- 已有线索的 narrative.key 可填本人获知的前序事实短编号。约定更新沿用提醒编号，quote 引本轮获知原句。');
-            if (taPresence.pendingLedgerEnabled) compactLines.push(`- 未决事项已由三红追踪。同一事由复用约定编号或线索 key，只记录有据变化，避免重复创建。`);
             if (s.recallV2?.theoryOfMind !== false) compactLines.push(beliefRule);
             const filter = currentStoryFilter(s);
             if (filter && (filter.includeTags || filter.includeRegex || filter.excludeTags || filter.excludeRegex)) {
@@ -3723,7 +3724,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             );
             if (taPresence.live) {
                 extraConstraints.push(
-                    `- TRANS-AM SLOT 8: Place the single closed <ta_graph_delta>...</ta_graph_delta> block at Slot 8 AFTER </ta_record>/</ta_choices>/<UpdateVariable>/<!-- <tableEdit> --> and BEFORE <ta_resolve>. Inner monologue (<ta_npc_inner>/<ta_inner>) may ONLY be granted to its own thinker.`
+                    `- TRANS-AM SLOT 8: Place the single closed <ta_graph_delta>...</ta_graph_delta> block at Slot 8 AFTER </ta_record>/</ta_choices>/<UpdateVariable>/<!-- <tableEdit> -->. Inner monologue (<ta_npc_inner>/<ta_inner>) may ONLY be granted to its own thinker.`
                 );
             }
             injectedBuildText = `${buildGraphRulesText(s, presetCalendar)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}`;
@@ -4071,6 +4072,7 @@ async function filterOutgoingArchive(data) {
         ? writingPerspective(ctx, s) : { isSceneMode: s.speakerMode === 'scene' };
     const archivePolicy = {
         strictArchive: isSceneMode || s.transamArchivePolicy === 'strict',
+        haroFollowups: detectTransAmPresence(ctx, globalThis).patched,
         hideUnresolvedLedger: isSceneMode || Boolean(s.hideUnresolvedLedger),
         annotateArchive: s.transamArchivePolicy === 'annotated'
     };
@@ -5565,6 +5567,36 @@ async function restorePluginHiddenFloors() {
     return { restoredCount: restored.length, restored, autoHideCoveredFloors: false, message };
 }
 
+// The preset reads totals on panel refresh, never a second copy of the records.
+const followupCounts = new WeakMap();
+function followupOverview(chatId) {
+    if (!chatId || chatId !== currentChatId() || chatId !== activeGraphChatId ||
+        !getSettings().enabled || turnBusy(chatId) || failedTail(chatId)) return null;
+    const atFloor = getContext().chat.length - 1;
+    let cached = followupCounts.get(graph.facts);
+    if (cached?.version !== graph.graphVersion || cached.chatId !== chatId || cached.atFloor !== atFloor) {
+        const pending = graph.listCommitments({atFloor}).filter(c => ['open', 'progress', 'partial'].includes(c.status)).length;
+        const threads = openGraphThreads(graph, atFloor).length;
+        cached = { version:graph.graphVersion, chatId, atFloor, pending, threads };
+        followupCounts.set(graph.facts, cached);
+    }
+    return { pending:cached.pending, threads:cached.threads };
+}
+
+// Handover is an author action. Share only source-verified common knowledge,
+// never the unrestricted counts' underlying records or an individual view.
+function publicFollowups(chatId) {
+    const ctx = getContext();
+    const settings = getSettings();
+    if (!chatId || chatId !== currentChatId() || chatId !== activeGraphChatId ||
+        !settings.enabled || turnBusy(chatId) || failedTail(chatId)) return '';
+    const snapshot = analysisSnapshot({
+        graph, context: ctx, activeChat: activeGraphChatId, enabled: true, busy: false, access: settings.analysisAccess
+    }, { chatId, toIndex: ctx.chat.length - 1, perspective: 'public', writing: true, followupsOnly: true, maxChars: 1200 });
+    return (snapshot?.writer?.rows || []).map(row =>
+        '- ' + (row.kind === 'promise' ? '待兑现约定' : '伏笔') + ' · ' + row.text).join('\n');
+}
+
 function syncHaroBridgeState() {
     const ctx = getContext() || {};
     const s = getSettings();
@@ -5603,6 +5635,8 @@ function syncHaroBridgeState() {
         prepareAnalysis,
         isBusy: () => turnBusy(currentChatId()),
         hasSettledReply,
+        followupOverview,
+        publicFollowups,
         getAnalysisSnapshot(request) {
             const settings = getSettings();
             // Synchronous consumers must never receive a half-shifted graph.
@@ -5984,6 +6018,7 @@ const wandActions = {
             throw Error('总结书不可用或聊天已切换');
         }
         const report = inspectTransamArchive(liveCtx, name, book, graph, {
+            haroFollowups: getSettings().enabled && detectTransAmPresence(liveCtx, globalThis).patched,
             requireKnowledge: true,
             storyFilter: currentStoryFilter(getSettings())
         });

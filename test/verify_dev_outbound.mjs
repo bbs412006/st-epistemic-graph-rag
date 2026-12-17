@@ -74,7 +74,11 @@ const archives = () => [
 await core();
 assert.deepEqual(await send(archives()), [player]);
 cfg.hideUnresolvedLedger = false;
+assert.doesNotMatch(JSON.stringify(await send(archives())), /取回密函/, '联动时忽略旧的显示账本设置');
+const bridge = sandbox.__taBridge__;
+delete sandbox.__taBridge__;
 const pendingOnly = JSON.stringify(await send(archives()));
+sandbox.__taBridge__ = bridge;
 assert.match(pendingOnly, /取回密函/);
 assert.doesNotMatch(pendingOnly, /花盆|旧档暗号/);
 cfg.hideUnresolvedLedger = true;

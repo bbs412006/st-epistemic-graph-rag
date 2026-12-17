@@ -639,6 +639,8 @@ export function createHaroSummaryOrder() {
         summaryTurn = null;
         job = turn;
         turn.phase = 'waiting';
+        const owns = () => typeof haroOwnsFollowups === 'function' && haroOwnsFollowups();
+        const haroOnly = owns();
         const deadline = Date.now() + 120000;
         const afterReply = async () => {
             if (job !== turn || !live(turn)) return;
@@ -671,7 +673,6 @@ export function createHaroSummaryOrder() {
             turn.reply = last;
             turn.body = last.mes;
             turn.swipe = last.swipe_id ?? 0;
-            const key = [turn.chatId, turn.chat.length, last.swipe_id ?? '', last.mes].join('|');
             // Expiry invalidates callbacks as well as releasing RUBY's wait.
             // A slow provider that ignores cancellation cannot restart the turn.
             const expire = (ms, reason) => host.setTimeout(() => {
@@ -681,7 +682,7 @@ export function createHaroSummaryOrder() {
                 if (activeSummaryIsAuto && bigSummaryBusy) triggerBigSummaryAbort(reason);
             }, ms);
             let watchdog;
-            const ready = () => turn.phase === 'waiting' && current(turn) && !locked() &&
+            const ready = () => haroOnly === owns() && turn.phase === 'waiting' && current(turn) && !locked() &&
                 !bigSummaryBusy && !pendingWriteBusy && !continueHostBusy() && !quickBusy && !manualContinueState.active;
             try {
                 if (linked) {
@@ -692,15 +693,18 @@ export function createHaroSummaryOrder() {
                 }
                 if (!ready()) return;
                 watchdog = expire(180000, '本轮自动总结超时，已跳过后续分析。');
-                if (lastSyncedResolveKey !== key) {
-                    await syncUnresolvedItems(turn.body, turn, last);
-                    if (!ready()) return;
-                    lastSyncedResolveKey = key;
+                if (!haroOnly) {
+                    const key = [turn.chatId, turn.chat.length, last.swipe_id ?? '', last.mes].join('|');
+                    if (lastSyncedResolveKey !== key) {
+                        await syncUnresolvedItems(turn.body, turn, last);
+                        if (!ready()) return;
+                        lastSyncedResolveKey = key;
+                    }
                 }
                 const settings = readSummarySettings();
                 if (settings.autoByChat[turn.scope] === true && bigSummaryTargets(turn.chat, settings.count).length >= settings.count) {
                     await runBigSummary(settings.count, summaryCustomApi(settings), { singleBatch: true, auto: true });
-                    if (bigSummaryAbort || !current(turn) || turn.phase !== 'waiting') return;
+                    if (bigSummaryAbort || haroOnly !== owns() || !current(turn) || turn.phase !== 'waiting') return;
                 }
                 turn.phase = 'done';
             } catch (err) {
@@ -719,6 +723,15 @@ function stamp(text) {
     let hash = 2166136261;
     for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
     return text.length + ':' + (hash >>> 0);
+}
+
+// P30 already has an ordered scheduler. Only replace the shipped copy.
+export function upgradeFollowupOrder(source) {
+    const installed = source.match(/^const haroSummaryOrder = \((function createHaroSummaryOrder\(\) \{[\s\S]*?\n\})\)\(\);$/m)?.[1];
+    if (!installed) return null;
+    const current = createHaroSummaryOrder.toString().replaceAll('\r\n', '\n');
+    if (installed === current) return source;
+    return stamp(installed) === '6213:267077323' ? source.replace(installed, () => current) : null;
 }
 
 function upgradeSummaryOrder(source) {

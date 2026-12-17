@@ -113,7 +113,7 @@ function harness() {
 
 const received = 'MESSAGE_RECEIVED', end = 'GENERATION_ENDED';
 for (const sequence of [[received,end],[end,received],[end]]) {
-    test('建图、未决清理、三红归档、RUBY 依次结束，消息顺序 '+sequence, async () => {
+    test('旧预设兼容，建图、未决清理、三红归档、RUBY 依次结束，消息顺序 '+sequence, async () => {
         const h = harness();
         h.reply(sequence);
         await h.advance(4200);
@@ -146,6 +146,46 @@ for (const sequence of [[received,end],[end,received],[end]]) {
         assert.equal(h.host.__taRubyAnalysisBusy,undefined);
     });
 }
+
+for (const sequence of [[received,end],[end,received],[end]]) {
+    test('联动时只等建图与事件归档，跳过旧账本，消息顺序 '+sequence, async () => {
+        const h = harness();
+        h.console.haroOwnsFollowups = () => true;
+        h.reply(sequence);
+        await h.advance(4200);
+        assert.deepEqual(h.history,['prepare']);
+        h.gate.resolve(true);
+        await h.advance(4000);
+        assert.deepEqual(h.history,['prepare','archive']);
+        assert.equal(h.order.phase(),'waiting');
+        h.archive.resolve();
+        await h.advance(3000);
+        assert.equal(h.order.phase(),'done');
+        assert.deepEqual(h.history,['prepare','archive','prepare','ruby']);
+        h.provider.resolve(h.result);
+        await h.advance(0);
+        assert.equal(h.timers.size,0);
+        h.feature.dispose();
+    });
+}
+
+test('未达归档楼数时建图完成即可分析，等待期间切换管理方则停止本轮', async () => {
+    for (const switchOwner of [false,true]) {
+        const h = harness();
+        h.console.haroOwnsFollowups = () => h.host.__haroMemory__.enabled;
+        h.console.bigSummaryTargets = () => [];
+        h.reply([end]);
+        await h.advance(450);
+        if (switchOwner) h.host.__haroMemory__.enabled = false;
+        h.gate.resolve(true);
+        await h.advance(5000);
+        assert.equal(h.order.phase(), switchOwner ? 'failed' : 'done');
+        assert.deepEqual(h.history,switchOwner ? ['prepare'] : ['prepare','prepare','ruby']);
+        h.provider.resolve(h.result);
+        await h.advance(0);
+        h.feature.dispose();
+    }
+});
 
 test('流式先结束但没有建图回执时必须等待真实消息，不因定时器先到而抢跑', async () => {
     const h = harness();

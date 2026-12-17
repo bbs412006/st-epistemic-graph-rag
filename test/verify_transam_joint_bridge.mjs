@@ -320,7 +320,8 @@ let syntheticConsole;
     assert.ok(buildPrompt.startsWith('[HARO TURN CONSTRAINTS]'), 'H3: 补丁三红开启 ta-haro-memory 时必须只注入轻量动态约束');
     assert.ok(!buildPrompt.includes('[EPISTEMIC GRAPH DELTA]'), 'H3: 不可重复注入 1.5k 静态英文规则');
     assert.ok(buildPrompt.includes('照抄本轮 <ta_time>'), 'K6: 三红时钟开启时应指示直接沿用 <ta_time>');
-    assert.ok(buildPrompt.includes('复用约定编号或线索 key') && !buildPrompt.includes('省略 narrative'), '三红待决与哈啰应复用编号，保留角色线索依据');
+    assert.match(buildPrompt, /narrative\.key.*本人获知.*约定更新沿用提醒编号.*本轮获知原句/);
+    assert.doesNotMatch(buildPrompt, /未决事项已由三红追踪|省略 narrative/, '旧三红桥仍报告待决时也应只用哈啰约定与线索');
     assert.equal(promptMeta.get('epistemic_graph_rag_build')?.role, 1, 'K2: 动态约束必须用 USER 角色注入以排在深度1执行锁后');
 
     const memPrompt = prompts.get('epistemic_graph_rag') || '';
@@ -1754,12 +1755,38 @@ const inspectIncomplete = text => {
         // 再次运行补丁脚本确认严格幂等
         const upgrade = patchTransAmPreset(patched);
         // Old exported files can predate the history handoff even with bridge version 1.
-        assert.ok(upgrade.report.applied.every(tag => version === '1.5.0.4' && /^(?:P19:|P20:)/.test(tag)));
+        if (version === '1.5.0.9') {
+            const consoleSource = p => p.extensions.tavern_helper.scripts.find(s => s.content.includes('P14-lock-migration')).content;
+            const ownerInstalled = consoleSource(patched).includes('/* P31-haro-followups */');
+            if (ownerInstalled) assert.deepEqual(upgrade.report.applied, []);
+            else assert.ok(upgrade.report.applied.every(tag => ['P31:followups', 'P19:history-owner', 'P20:continuity-prompts'].includes(tag)));
+            // Run the shipped bridge readers against one intact legacy ledger.
+            // Background extraction disables Slot 8 but must keep Haro as owner.
+            const source = consoleSource(upgrade.preset);
+            const runtime = {
+                host: {}, quickApi: { get: () => null }, readTaTierColor: () => '', historyUiFields: () => ({}),
+                bigSummaryBusy: false, bigSummaryKey: META, bigSummaryPendingName: '📌 未决定事项',
+                bigSummaryContext: () => ({ chatMetadata: { [META]: { book: '旧档' } } })
+            };
+            const readers = source.match(/^function (?:readHaroConsoleState|haroOwnsFollowups|readTaBridgeSnapshot|bigSummaryPendingEntry)\([^\n]*\) \{[\s\S]*?\n\}/gm);
+            assert.equal(readers.length, 4);
+            vm.runInNewContext(readers.join('\n'), runtime);
+            const pending = { extra: { [META]: { isPending: true } }, content: '旧约定' };
+            for (const enabled of [false, true, false]) {
+                runtime.host.__haroMemory__ = { v: 1, enabled, inlineBuildEnabled: false };
+                const snapshot = runtime.readTaBridgeSnapshot();
+                assert.equal(snapshot.modules.bigSummary, true);
+                assert.equal(snapshot.modules.haroFollowups, enabled);
+                assert.equal(snapshot.modules.pendingLedger, !enabled);
+                assert.equal(snapshot.capabilities.pendingRollback, !enabled);
+                assert.equal(runtime.bigSummaryPendingEntry([pending]), enabled ? undefined : pending);
+            }
+        } else assert.ok(upgrade.report.applied.every(tag => version === '1.5.0.4' && /^(?:P19:|P20:)/.test(tag)));
         const second = patchTransAmPreset(upgrade.preset);
         assert.deepEqual(second.report.applied, [], `${filename}: 对已打补丁的真实预设重复运行必须 0 改动`);
 
         // 提取补丁后的内核判定函数，验证 [TRANS-AM GRAPH RAG MEMORY REQUEST] 仅在系统首行生效，不误判大总结或普通正文引用
-        const kernelCode = patched.extensions.tavern_helper.scripts.find(s => s.content.includes('isTransAmGraphRagMemoryRequest')).content;
+        const kernelCode = upgrade.preset.extensions.tavern_helper.scripts.find(s => s.content.includes('isTransAmGraphRagMemoryRequest')).content;
         const start = kernelCode.indexOf('function isTransAmBigSummaryRequest(body)');
         const end = kernelCode.indexOf('function classifyBaiBaiBookRequest(body)');
         assert.ok(start > 0 && end > start);
@@ -1848,6 +1875,12 @@ const inspectIncomplete = text => {
             // 6) 续写：截断在正文 <ta_zh> 内（尚未到 Slot 8）
             const contEarly = fgApi.buildNearFieldFormatAnchor(flagsStatic, 'external', true, true, '<ta_zh>写了一半');
             assert.ok(contEarly.includes('</ta_zh>') && contEarly.includes('emit one closed <ta_graph_delta>'), `${filename}: P12 正文截断续写必须要求收尾后补发 Slot 8 <ta_graph_delta>`);
+
+            if (version === '1.5.0.9') {
+                for (const anchor of [normalAnchor, extAnchor, contOpen, contClosed, contEarly]) {
+                    assert.doesNotMatch(anchor, /ta_graph_delta.*ta_resolve/, 'P31 正常生成与续写均不要求三红销账');
+                }
+            }
 
             // 7) 非哈罗聊天：零侵入
             const flagsNoHaro = fgApi.detectActiveFormatFlagsFromMessages([

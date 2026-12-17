@@ -1,3 +1,5 @@
+import { fingerprint } from './transam_patch_utils.js';
+
 // Patch existing entries in place. The console compares the live
 // row with its factory text on a tier change and saves differences as overrides.
 const continuity = 'ta-character-continuity';
@@ -37,12 +39,6 @@ R3={{roll 1d100}}
 R4={{roll 1d100}}
 </ta_roll_pool>
 </ta_rule_reaction_dice_pool>`;
-
-function fingerprint(text) {
-    let h = 2166136261;
-    for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
-    return text.length + ':' + (h >>> 0).toString(16);
-}
 
 const perspective = [
     'Continue from the latest action or line on this branch. Carry movements forward without replay. Update only what changed.',
@@ -86,7 +82,7 @@ const compactCharacter = `<ta_rule_character_continuity>
 const compactHistory = `<ta_rule_history_window>
 Slot 5: <ta_record> after prose/side blocks.
 每轮与连续性记录共用一份存档，150–300字，OOC省略。沿用故事历法记起止、地点，如“10月14日 14:00—14:20”。新设时标注“本轮补设时间基准”，不推算旧事日期。
-客观记动作、结果、筹码、物品归属、身体状态与未竟事项。约定按需记日期、条件、待办或履行、变更、取消。提议未必接受，帮忙未必落实，计划不算结果。
+据实记动作、结果、筹码、物品归属和身体状态。约定记日期、条件及进度。哈啰联动只记本楼变化，勿抄待办。提议未必接受，帮忙未必落实，计划不算结果。
 必要时记谁看见什么、谁向谁说了哪个版本、谁缺席或在猜，勿编见证。记关系变化的事因与边界，符合相识时长、个人门槛、分数和阶段。缓和未必长久，勿把摩擦写成痴迷或复述规则。
 内嵌<ta_user_record>仅记上条玩家输入的动作、话语、选择和限制，50–120字可延长。勿补心理或决定，AI扩写不入此项。无上条输入则省略。未摘要保留原文，不臆补。
 </ta_rule_history_window>`;
@@ -96,26 +92,26 @@ Slot 5: <ta_record> after prose/side blocks.
 // Existing graph_op blocks in saved turns are still handled by the reader.
 const compactGraph = `<ta_rule_haro_memory>
 <!-- haro-bridge v1 -->
-Slot 8: <ta_graph_delta>更新后<ta_resolve>前仅一次纯JSON</ta_graph_delta>。有<ta_time>则照抄，否则省略storyTime。OOC或续写不补时间。
-逐场核对正文至结尾，查物品易手、身份伤势、约定、泄密转述、关系及伏笔。小总结仅查漏，逐事据正文记结果及谁如何获知。
+Slot 8: <ta_graph_delta>更新后仅一次纯JSON</ta_graph_delta>。有<ta_time>则照抄，否则省略storyTime。OOC或续写不补时间。
+约定伏笔仅归哈啰。正文按各人所知回应强触发项，勿强推履约或揭晓。
+逐场核对正文至结尾，查物品易手、身份伤势、约定、泄密转述、关系及伏笔。小总结仅查漏，据正文记谁如何获知。
 {"present":["在场NPC"],"trackedNpcs":["要角含提及"],"userPresent":["直接听到上条用户发言的NPC"],"storyTime":"","location":"","aliases":{"真名":["专属别名"]},"facts":[{"id":"按前缀","content":"原文事实短句","entities":[],"keywords":[],"isSecret":false,"supersedesFactId":null}],"grants":[{"npcId":"","factId":"","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","quote":"具名获知原句","sourceNpc":"转述者","distortedContent":"转述误信推断填本人版","noticedCue":"subtle必填","basisFactIds":["推断据本人线索"]}]}
 选项、假设、提及、玩家未说出口的心声不入图或授权。传闻限所闻，转述旧事用原factId。在场不等于知情，排除否定、离场。迹象隐情分记。
 事实和知情均无新增才填noNewFacts:true、facts:[]、grants:[]，仍按实填 present 和 userPresent。
-事实可附storyTime、anchor、requiresAbilities禁编、持久state{entity,field,value}、伏笔narrative{key:复用,status:open|progress|partial|resolved,importance:1–3}。
-主角用user。
+事实可附storyTime、anchor、requiresAbilities禁编、持久state{entity,field,value}、伏笔narrative{key:复用,status:open|progress|partial|resolved,importance:1–3}。主角用user。
 personaGrants:[{"factId":"","sourceType":"","quote":"本轮正文含主角名或明确你/我的获知原句"}]只引事实勿另总结，旁白或userPresent不授权。
 profilePatches:[{npc,role,appearance,status,publicTraits,privateTraits}]
 relations:[{from,to,"stance":"原文态度",trust,note:单向印象}]。from为user仅据上条用户本人对具名者明示，附"evidence":"原话"，禁据AI代写、选项或心理推断。
-commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"沿用编号","content":"","knowers":["本次获知者"],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"含人和事原句","factId":""}]。inform告知进展。重提、计划、到期不算履约或失约。与三红去重，各按所知不强推。
+commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"沿用编号","content":"","knowers":["本次获知者"],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"含人和事原句","factId":""}]。inform告知进展。重提、计划、到期不算履约或失约。
 </ta_rule_haro_memory>`;
 
 export function reviseHaroRule(content, version = '1.5.0.4') {
     if (typeof content !== 'string' || !['1.5.0.4', '1.5.0.9'].includes(version)) return content;
     const lf = content.replace(/\r\n/g, '\n');
     const signature = fingerprint(lf);
-    // Previously shipped compact P27 through P29 rows are eligible on the 1.5.0.9 line
+    // Previously shipped compact P27 through P30 rows are eligible on the 1.5.0.9 line
     // only. A user's edited rule must survive both CLI and panel upgrades.
-    if (signature !== '2278:756defb0' && !(version === '1.5.0.9' && ['1544:4691383b', '1557:c49e980a', '1559:6760603d'].includes(signature))) return content;
+    if (signature !== '2278:756defb0' && !(version === '1.5.0.9' && ['1544:4691383b', '1557:c49e980a', '1559:6760603d', '1559:b9a1ba78'].includes(signature))) return content;
     const next = version === '1.5.0.9' ? compactGraph : lf
         .replace(/4\. 严格知情授权：[^\n]+/, '4. 逐条授权：present 只说明在场，trackedNpcs 只供登记。只给确实亲历、看见、听见或有明确传递渠道的具名者 grants。可见迹象与隐情分开，看到手抖不代表知道原因。subtle:true 填实际察觉机会 noticedCue。INFERRED 用 basisFactIds 引用本人已有线索，保留不确定性。转述写 sourceNpc，distortedContent 只写听者收到的版本。玩家未说出口的内容不入图。')
         .replace(/5\. 状态演进与无事处理：[^\n]+/, '5. 物品易手、伤势变化等记录最新状态，有可核对的旧事实才填 supersedesFactId（如 f1）。重提约定不算履行。没有新事实时 facts 和 grants 为空数组，仍按实填 present 和 userPresent，别把被提及者算作在场。');
@@ -135,11 +131,50 @@ function reviseMainline(id, lf, layout, trailer) {
             .replace('Repeated hearsay stays secondhand.', 'Hearing a claim establishes who said it. Repeated hearsay stays secondhand. Never let hidden facts steer topics or prompt invented reactions.')
             .replace('Carry movements forward without replay.', 'Carry movements forward within the active player authorship limits, stopping at any choice reserved for {{user}}.');
     }
-    return reviseHistory(lf)
+    return followupHistory(reviseHistory(lf), layout)
         .replace(', fictional calendar or continuous story-day format', ' or fictional calendar')
         .replace('陈岚答应第2天15:00', '陈岚答应10月15日15:00')
         .replace('who told whom which version, and what remains uncertain.', 'who told whom which version, who missed the event and what remains uncertain.')
         .replace('not new story events.', 'excluding AI-expanded actions and dialogue.');
+}
+
+// Keep TRANS-AM's conditional active-ledger clauses for standalone use.
+// Match the 4N/4C wording for the optional MVU tail position in 4H.
+const followupTrailers = {
+    [history]: { '430:1cb8344': '4H', '3292:34066951': '4C' },
+    'ta-output-contract': { '2873:9c267379': '4H', '5092:32ea0d31': '4C' },
+    'ta-4h-deep-execution': { '1550:d365b421': '4H' },
+    'ta-mvu-payload': { '1148:c0511f4b': '4H' },
+};
+
+// A short recap remains evidence of what happened on that floor. Repeating
+// prior plans here can turn a reminder into a new event on later backfills.
+function followupHistory(text, layout) {
+    if (layout === '4H') return compactHistory;
+    return text.replace('and unresolved matters that affect later events.', 'and their immediate consequences.')
+        .replace(/Carry forward pending commitments .*?cancelled items\./,
+            'With Haro, record only new commitments or clues and actual changes this turn. Never repeat a pending list. Otherwise keep relevant commitments current.');
+}
+
+function reviseHaroTrailers(text) {
+    return text.replace('<!-- <tableEdit> -->, before <ta_resolve>); </ta_graph_delta>', '<!-- <tableEdit> -->); </ta_graph_delta>')
+        .replace('Slot 8 tail tag (before <ta_resolve>); reserve', 'Slot 8 tail tag; reserve');
+}
+
+// Tier switches can recreate the trailers. The kernel also writes a separate
+// instruction near the end of each normal or continued request. Match whole
+// stock functions so edits elsewhere in either script remain untouched.
+export function patchFollowupContract(source) {
+    if (typeof source !== 'string') return source;
+    const matches = source.match(/^function ensureHaroPromptTrailers\(presetObj\) \{[\s\S]*?\n\}|^    function buildNearFieldFormatAnchor\([^\r\n]*\) \{[\s\S]*?\n    \}/gm);
+    if (matches?.length !== 1) return source;
+    const original = matches[0];
+    const signature = fingerprint(original.replace(/\r\n/g, '\n'));
+    if (signature === '2355:bb9af961') return source.replace(original, () => reviseHaroTrailers(original));
+    if (signature !== '6406:898f2fcd') return source;
+    return source.replace(original, () => original.replace(' cleanly before <ta_resolve>;', ' cleanly;')
+        .replace(', and before <ta_resolve>, emit', ', emit')
+        .replace(', before <ta_resolve>; supersedes', '; supersedes'));
 }
 
 function revise(id, content, layouts) {
@@ -150,7 +185,10 @@ function revise(id, content, layouts) {
     const layout = layouts[id][fingerprint(original)];
     if (!layout) return content;
     let next;
-    if (id === pool) next = singleDraw;
+    if (id === history && layouts === followupTrailers) next = followupHistory(lf, layout);
+    else if (id === 'ta-mvu-payload') next = lf.replace('before <ta_resolve>', 'before optional <ta_resolve>');
+    else if (layouts === followupTrailers) next = reviseHaroTrailers(lf);
+    else if (id === pool) next = singleDraw;
     // A numeric example in the brief otherwise looks like a fifth live roll.
     else if (id === 'ta-writing-brief' || id === 'ta-cot-brief') next = lf.replace(/消耗R1=(?:34|68)/, '消耗R1=实际骰点');
     else if (layouts === mainline) next = reviseMainline(id, lf, layout, trailer);
@@ -159,10 +197,8 @@ function revise(id, content, layouts) {
     return content.includes('\r\n') ? next.replaceAll('\n', '\r\n') : next;
 }
 
-export function patchNarrativePrompts(preset) {
-    const config = preset?.extensions?.transam_console;
-    if (!['1.5.0.4', '1.5.0.9'].includes(config?.presetVersion) || !Array.isArray(preset.prompts)) return false;
-    const layouts = config.presetVersion === '1.5.0.9' ? mainline : legacy;
+function patchRows(preset, layouts) {
+    const config = preset.extensions.transam_console;
     const packs = ['common4H4N', 'common4A4C'];
     if (layouts === legacy) packs.push('override4A');
     let changed = false;
@@ -185,6 +221,18 @@ export function patchNarrativePrompts(preset) {
             for (const tier of ['4H', '4N', '4C']) update(config.customPromptsByTier?.[tier], id, id);
         }
     }
+    return changed;
+}
+
+export function patchFollowupTrailers(preset) {
+    if (preset?.extensions?.transam_console?.presetVersion !== '1.5.0.9' || !Array.isArray(preset.prompts)) return false;
+    return patchRows(preset, followupTrailers);
+}
+
+export function patchNarrativePrompts(preset) {
+    const config = preset?.extensions?.transam_console;
+    if (!['1.5.0.4', '1.5.0.9'].includes(config?.presetVersion) || !Array.isArray(preset.prompts)) return false;
+    let changed = patchRows(preset, config.presetVersion === '1.5.0.9' ? mainline : legacy);
     const memory = preset.prompts.filter(row => (row?.id ?? row?.identifier) === 'ta-haro-memory');
     if (memory.length === 1) {
         const content = reviseHaroRule(memory[0].content, config.presetVersion);

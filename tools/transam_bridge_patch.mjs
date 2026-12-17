@@ -14,7 +14,7 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { patchHistoryHandoff } from '../transam_history.js';
-import { reviseHaroRule } from '../transam_prompts.js';
+import { reviseHaroRule, patchFollowupTrailers } from '../transam_prompts.js';
 import { mountRubyWriting } from './transam_ruby.mjs';
 import { patchDrawScript, patchDrawKernel } from './transam_draw.mjs';
 import path from 'node:path';
@@ -196,7 +196,7 @@ export function patchTransAmPreset(rawPreset) {
     // window. Keep existing gates, insertion depth and custom rows unchanged.
     if (modern && preset.prompts.filter(row => (row?.id ?? row?.identifier) === HARO_ENTRY_ID).length === 1) {
         const content = reviseHaroRule(haroEntry.content, tc.presetVersion);
-        mark('P30:scene-review', content !== haroEntry.content);
+        mark('P31:followups', patchFollowupTrailers(preset) || content !== haroEntry.content);
         haroEntry.content = content;
     }
 
@@ -1285,6 +1285,7 @@ ${end}`;
 
     if (joint && historyScript.content.includes('function computeHistoryCutoff(')) {
         const changes = patchHistoryHandoff(preset, value => createHash('sha256').update(value).digest('hex'));
+        if (changes.followupReady === false) report.warning = '控制台与配套版本不一致，已保留原未决事项逻辑。请使用配套 P31 预设。';
         mark('P19:history-owner', changes.historyChanged);
         mark('P19:bracket-notes', changes.regex === 'updated');
         mark('P20:continuity-prompts', changes.promptsChanged);
@@ -1361,6 +1362,7 @@ if (isMain) {
     );
     fs.mkdirSync(path.dirname(outputPath), { recursive: true });
     fs.writeFileSync(outputPath, JSON.stringify(preset, null, 2), 'utf8');
+    if (report.warning) console.warn(report.warning);
 
     console.log(`[OK] 已生成三红联调预设（haro-bridge v${HARO_BRIDGE_VERSION}）：${outputPath}`);
     console.log(`     本次应用：${report.applied.join(', ') || '（无）'}`);

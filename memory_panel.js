@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '1.9.0';
+const PANEL_VERSION = '1.9.1';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -1666,8 +1666,9 @@ function settingsTabHtml(state = {}) {
             <small>只在需要切换管理方时更改。切换后，在「历史与角色知情」查看生效的设置。</small>
           </label>
           <div class="egm-settings-toggles" style="margin-top:6px;">
-            <label class="egm-pref-row">
-              <span>隐藏归档中的待决事项和提醒<small>默认由三红追踪【当前未决定事项】与独立待决提醒</small></span>
+            <small data-state="followupOwner" hidden></small>
+            <label class="egm-pref-row" data-state="legacyLedgerOption">
+              <span>隐藏旧版三红未决事项<small>仅用于未联动的历史归档</small></span>
               <input type="checkbox" data-config-field="hideUnresolvedLedger" ${hideUnresolvedLedger ? 'checked' : ''}>
             </label>
             <label class="egm-pref-row">
@@ -3620,14 +3621,7 @@ async function handleClick(event) {
             return;
         }
         if (action === 'openFollowups' || action === 'backFromFollowups') {
-            const opening = action === 'openFollowups';
-            const scroller = panel.querySelector('.egm-body');
-            const previousTop = followupView?.scrollTop || 0;
-            followupView = opening ? {role:selectedNpcId, scrollTop:scroller?.scrollTop || 0} : null;
-            renderWorkbench(actions.getState());
-            if (scroller) scroller.scrollTop = opening ? 0 : previousTop;
-            const target = opening ? 'backFromFollowups' : 'openFollowups';
-            panel.querySelector(`[data-action="${target}"]`)?.focus?.({preventScroll:true});
+            setFollowupView(panel, action === 'openFollowups');
             return;
         }
         if (action === 'toggleNpcManage') {
@@ -3732,11 +3726,16 @@ async function handleClick(event) {
                     const { upgradeHistoryFile } = await import('./transam_history.js');
                     const result = await upgradeHistoryFile(await file.text());
                     const kept = result.regex === 'preserved';
-                    if (!result.historyChanged && !result.historyUiChanged && !result.promptsChanged && result.regex !== 'updated') {
+                    const changed = result.historyChanged || result.historyUiChanged || result.promptsChanged || result.regex === 'updated';
+                    if (changed) triggerJsonDownload(result.filename, result.json);
+                    if (result.followupReady === false) {
+                        setNotice((changed ? '已导出其他更新。' : '') + '控制台与配套版本不一致，三红未决事项仍会运行。请使用配套 P31 预设。', 'warn', 10000);
+                        return;
+                    }
+                    if (!changed) {
                         setNotice(kept ? '历史脚本已经更新。正则未匹配或浏览器无法验证，已保留原设置。' : '历史脚本和正则均为新版，无需更新。', kept ? 'warn' : 'ok', 7000);
                         return;
                     }
-                    triggerJsonDownload(result.filename, result.json);
                     setNotice(kept ? '已导出联动预设，请重新导入。正则未匹配或浏览器无法验证，已保留原设置。'
                         : '已导出新版预设。请在酒馆中导入并启用预设脚本和内置正则。', kept ? 'warn' : 'ok', 9000);
                 } catch (err) {
@@ -6228,6 +6227,16 @@ function refreshPanel(panel, state) {
     syncField('maskAbsentHistory', s.maskAbsentHistory !== false, true);
     syncField('mergeAbsentPlaceholders', s.mergeAbsentPlaceholders !== false, true);
     syncField('hideUnresolvedLedger', Boolean(s.hideUnresolvedLedger), true);
+    const linkedFollowups = s.enabled !== false && ta?.patched === true;
+    const legacyOption = panel.querySelector('[data-state="legacyLedgerOption"]');
+    if (legacyOption) legacyOption.hidden = linkedFollowups;
+    const owner = panel.querySelector('[data-state="followupOwner"]');
+    if (owner) {
+        owner.hidden = !linkedFollowups;
+        owner.textContent = ta?.modules?.haroFollowups
+            ? '约定与伏笔由哈啰统一管理，三红只归档事件。'
+            : '已隐藏旧未决提醒。请更新三红预设至 P31，停用原未决事项整理。';
+    }
     syncField('transamWindowOwner', s.transamWindowOwner || 'auto');
     syncField('analysisAccess', s.analysisAccess || 'public');
     syncField('transamArchivePolicy', s.transamArchivePolicy || 'compatible');
@@ -6440,12 +6449,23 @@ export function toggleMemoryCenter(initialTab = 'memories') {
     return openMemoryCenter(initialTab);
 }
 
+function setFollowupView(panel, opening) {
+    const scroller = panel.querySelector('.egm-body');
+    const previousTop = followupView?.scrollTop || 0;
+    followupView = opening ? {role:selectedNpcId, scrollTop:scroller?.scrollTop || 0} : null;
+    renderWorkbench(actions.getState());
+    if (scroller) scroller.scrollTop = opening ? 0 : previousTop;
+    const target = opening ? 'backFromFollowups' : 'openFollowups';
+    panel.querySelector(`[data-action="${target}"]`)?.focus?.({preventScroll:true});
+}
+
 export function openMemoryCenter(initialTab = 'memories') {
     if (!actions?.getState) return false;
     activeTab = VALID_TABS.has(initialTab) ? initialTab : 'memories';
     if (popup && root()) {
         switchTab(activeTab, {skipRender:true});
         refreshMemoryPanel();
+        if (initialTab === 'followups') setFollowupView(root(), true);
         actions?.onPanelStateChange?.(true);
         return true;
     }
@@ -6491,7 +6511,10 @@ export function openMemoryCenter(initialTab = 'memories') {
     // SillyTavern mounts synchronously but defers onOpen until its animation
     // finishes. Enhance the controls before the first frame in either host.
     bindPanel();
-    if (root()) refreshPanel(root(), snapshot);
+    if (root()) {
+        refreshPanel(root(), snapshot);
+        if (initialTab === 'followups') setFollowupView(root(), true);
+    }
     return true;
 }
 

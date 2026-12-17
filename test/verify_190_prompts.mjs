@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
-import { patchNarrativePrompts, reviseHaroRule } from '../transam_prompts.js';
+import { patchFollowupContract, patchFollowupTrailers, patchNarrativePrompts, reviseHaroRule } from '../transam_prompts.js';
 import { upgradeHistoryFile } from '../transam_history.js';
+import { patchFollowupOwner } from '../transam_followups.js';
 import { upgradeRubyWriting } from '../transam_ruby.js';
 import { patchTransAmPreset } from '../tools/transam_bridge_patch.mjs';
 
@@ -24,19 +25,19 @@ commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|in
 const id = 'ta-haro-memory';
 const version = '1.5.0.9';
 const custom = p29.replace('本轮事实', '自定事实');
-const p30 = reviseHaroRule(p29, version);
+const p31 = reviseHaroRule(p29, version);
 
-test('P30 在原 Slot 8 中逐场核对六类关键变化，使用正文原句核验获知版本', () => {
-    assert.ok(p30.length <= 1559);
-    assert.notEqual(p30, p29);
-    assert.equal(p30.match(/<ta_graph_delta>/g).length, 1);
-    assert.equal(p30.match(/<\/ta_graph_delta>/g).length, 1);
-    assert.match(p30, /逐场.*正文.*结尾.*物品易手.*身份伤势.*约定.*泄密转述.*关系.*伏笔/);
-    assert.match(p30, /小总结仅查漏.*据正文.*谁如何获知/);
-    assert.match(p30, /传闻限所闻.*转述旧事用原factId/);
-    assert.match(p30, /事实和知情均无新增才填noNewFacts:true、facts:\[\]、grants:\[\]/);
-    assert.match(p30, /在场不等于知情.*否定、离场.*迹象隐情分记/);
-    const schema = JSON.parse(p30.split('\n').find(line => line.startsWith('{"present"')));
+test('P31 在原 Slot 8 中逐场核对六类关键变化，使用正文原句核验获知版本', () => {
+    assert.ok(p31.length <= 1559);
+    assert.notEqual(p31, p29);
+    assert.equal(p31.match(/<ta_graph_delta>/g).length, 1);
+    assert.equal(p31.match(/<\/ta_graph_delta>/g).length, 1);
+    assert.match(p31, /逐场.*正文.*结尾.*物品易手.*身份伤势.*约定.*泄密转述.*关系.*伏笔/);
+    assert.match(p31, /小总结仅查漏.*据正文.*谁如何获知/);
+    assert.match(p31, /传闻限所闻.*转述旧事用原factId/);
+    assert.match(p31, /事实和知情均无新增才填noNewFacts:true、facts:\[\]、grants:\[\]/);
+    assert.match(p31, /在场不等于知情.*否定、离场.*迹象隐情分记/);
+    const schema = JSON.parse(p31.split('\n').find(line => line.startsWith('{"present"')));
     assert.match(schema.facts[0].content, /原文事实短句/);
     assert.match(schema.grants[0].quote, /具名获知原句/);
     assert.match(schema.grants[0].distortedContent, /本人版/);
@@ -57,7 +58,7 @@ test('P29 升级保留三个档位的自定义内容、开关、行序、换行�
                 customPromptsByTier:{[tier]:{[id]:custom}}}}
         };
         const expected = structuredClone(preset);
-        expected.prompts[1].content = p30.replaceAll('\n','\r\n');
+        expected.prompts[1].content = p31.replaceAll('\n','\r\n');
         assert.equal(patchNarrativePrompts(preset), true);
         assert.deepEqual(preset, expected);
         assert.equal(patchNarrativePrompts(preset), false);
@@ -84,13 +85,21 @@ if (process.argv[2]) {
                 delete row(p).identifier;
             }
             const expected = structuredClone(p);
-            if (content === p29) row(expected).content = p30;
+            row(expected).content = content === p29 ? p31 : custom;
+            // The stock Slot 8 and MVU trailers migrate even when the memory rule is custom.
+            assert.equal(patchFollowupTrailers(expected), true);
             const ui = await upgradeHistoryFile(JSON.stringify(p));
-            const consoleScript = expected.extensions.tavern_helper.scripts.find(s => s.content.includes('/* P16-ruby-writing */'));
-            consoleScript.content = upgradeRubyWriting(consoleScript.content);
             const cli = patchTransAmPreset(p);
-            assert.equal(ui.promptsChanged, content === p29);
-            assert.equal(cli.report.applied.includes('P30:scene-review'), content === p29);
+            assert.equal(ui.historyChanged, true);
+            assert.equal(ui.promptsChanged, true);
+            assert.deepEqual(cli.report.applied, ['P31:followups', 'P19:history-owner']);
+            // Apart from the prompts above only the console and kernel may change.
+            const scripts = expected.extensions.tavern_helper.scripts;
+            const kernel = scripts.find(s => s.content.includes('function taConvergeDuplicateStoryAndAuditDrafts('));
+            kernel.content = patchFollowupContract(kernel.content);
+            const consoleScript = scripts.find(s => s.content.includes('/* P16-ruby-writing */'));
+            consoleScript.content = patchFollowupContract(patchFollowupOwner(upgradeRubyWriting(consoleScript.content)));
+            assert.match(consoleScript.content, /P31-haro-event-summary/);
             assert.deepEqual(cli.preset, expected);
             assert.deepEqual(JSON.parse(ui.json), expected);
             assert.deepEqual(patchTransAmPreset(expected).report.applied, []);

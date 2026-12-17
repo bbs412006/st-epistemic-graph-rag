@@ -2464,8 +2464,18 @@ export function planTransamGapSources(ctx, bookName, book, graph, {
     return [...planned.values()].filter(s => s.text.trim()).sort((a, b) => a.refs[0][0] - b.refs[0][0]);
 }
 
-/** TRANS-AM appends this dedicated system message after normal prompt assembly. */
-export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge = true, storyFilter = null } = {}) {
+export function openGraphThreads(graph, atFloor = Infinity) {
+    const isSourceDeletedFact = f => { const ev = graph.events?.get(f?.eventId); return Boolean(ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted); };
+    const threadFacts = [];
+    for (const fact of graph.facts?.values() || []) {
+        if (fact.narrative && fact.messageId <= atFloor && !isSourceDeletedFact(fact)) threadFacts.push({fact});
+    }
+    const {heads} = projectThreads(graph, threadFacts);
+    return [...heads.values()].filter(t => t.status !== 'resolved' &&
+        !graph.facts.get(t.factId)?.supersededBy);
+}
+
+export function inspectTransamArchive(ctx, name, book, graph, { haroFollowups = false, requireKnowledge = true, storyFilter = null } = {}) {
     const valid = bookSources(name, book, ctx.chat);
     const units = valid.flatMap(s => splitSource(s, name));
     const keys = new Map(units.map(s => [s.key, s.stamp]));
@@ -2512,15 +2522,8 @@ export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge
     const stale = [...graph.events.values()].filter(e => e.backfill?.book === name && !e.backfill.sourceDeleted && keys.get(e.id) !== e.backfill.stamp);
     const staleRepair = [...graph.events.values()].filter(e => e.npcRepair?.sourceKind === 'summary' && !e.npcRepair.sourceDeleted && keys.get(e.npcRepair.sourceKey) !== e.npcRepair.stamp);
     const entries = Object.values(book?.entries || {});
-    const ledger = entries.filter(e => e.extra?.[META]?.isPending && typeof e.content === 'string').map(e => e.content.slice(0, 2000)).slice(0, 20);
-    const isSourceDeletedFact = f => { const ev = graph.events?.get(f?.eventId); return Boolean(ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted); };
-    const threadFacts = [];
-    for (const fact of graph.facts?.values() || []) {
-        if (fact.narrative && !isSourceDeletedFact(fact)) threadFacts.push({fact});
-    }
-    const {heads} = projectThreads(graph, threadFacts);
-    const pendingThreads = [...heads.values()].filter(t => t.status !== 'resolved' &&
-        !graph.facts.get(t.factId)?.supersededBy).slice(0, 50);
+    const ledger = haroFollowups ? [] : entries.filter(e => e.extra?.[META]?.isPending && typeof e.content === 'string').map(e => e.content.slice(0, 2000)).slice(0, 20);
+    const pendingThreads = openGraphThreads(graph).slice(0, 50);
     const norm = s => String(s || '').replace(/\s+/g, '').toLowerCase();
     const overlaps = pendingThreads.filter(t => ledger.some(line => norm(line).includes(norm(t.key)) || norm(line).includes(norm(t.content)))).map(t => t.key);
     const verifiedBatches = [...new Set(valid.flatMap(s => Array.isArray(s.contributingBatches) ? s.contributingBatches : []).filter(Boolean))];
@@ -2544,7 +2547,7 @@ export function inspectTransamArchive(ctx, name, book, graph, { requireKnowledge
         ledger,
         openThreads: pendingThreads,
         possibleOverlap: overlaps,
-        note: '作者视角诊断，未注入角色提示；伏笔匹配仅为字面线索，不自动改写三红数据。'
+        note: haroFollowups ? '约定与伏笔由哈啰管理，三红仅归档历史事件。' : '作者视角诊断，未注入角色提示；伏笔匹配仅为字面线索，不自动改写三红数据。'
     };
 }
 
@@ -2607,7 +2610,8 @@ export function replaceOutgoingText(message, change) {
     });
 }
 
-export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedLedger = false, strictArchive = false, annotateArchive = false, requireKnowledge = true, activeNpc = '', storyFilter = null } = {}) {
+export async function filterConvertedArchive(data, ctx, graph, { haroFollowups = false, hideUnresolvedLedger = false, strictArchive = false, annotateArchive = false, requireKnowledge = true, activeNpc = '', storyFilter = null } = {}) {
+    if (haroFollowups) hideUnresolvedLedger = true;
     const marker = '[TRANS-AM CHAT EVENT ARCHIVE]\n';
     if (!Array.isArray(data?.messages) || ['quiet', 'impersonate'].includes(data.type)) return;
     const archiveMessages = data.messages.filter(m => m?.role === 'system' && outgoingText(m).startsWith(marker));
@@ -2766,7 +2770,7 @@ export async function filterConvertedArchive(data, ctx, graph, { hideUnresolvedL
         });
     }
 
-    const base = book ? inspectTransamArchive(ctx, name, book, graph, { requireKnowledge, storyFilter }) : {
+    const base = book ? inspectTransamArchive(ctx, name, book, graph, { haroFollowups, requireKnowledge, storyFilter }) : {
         book: name || '',
         validSources: 0,
         units: 0,

@@ -186,6 +186,7 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
         const seen = new Set();
         // Prefer an observed action over a reminder when both share a floor.
         for (const row of evidence.sort((a, b) => b.floor - a.floor || Number(a.kind === 'promise') - Number(b.kind === 'promise'))) {
+            if (request.followupsOnly && row.kind !== 'thread' && row.kind !== 'promise') continue;
             // A commitment has free-form text outside the verified fact. Keep
             // these off mixed floors as well as raw chat and unknown sources.
             if (unverified.has(row.floor) || (row.kind === 'promise' && blocked.has(row.floor)) ||

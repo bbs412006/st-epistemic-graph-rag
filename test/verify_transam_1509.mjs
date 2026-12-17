@@ -141,22 +141,24 @@ if (fs.existsSync(oldFile)) {
     console.log('PASS 1.5.0.4-haro factory detection and same-length user edits');
 }
 
-// Optional local upstream input lets maintainers exercise the whole build
-// without checking in author presets. Do not execute embedded scripts here.
+// Accept either upstream + optional Haro companion, or the companion alone.
+// Do not execute embedded scripts here.
 const file = new URL('../dist/TRANS-AM-v1.5.0.9-haro.json', import.meta.url);
 if (fs.existsSync(file) || process.argv[2]) {
     const load = file => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
-    const stock = process.argv[2] ? load(process.argv[2]) : null;
+    const source = load(process.argv[2] || file);
+    const stock = source.extensions.transam_console.haroBridgeVersion ? null : source;
     const previousFile = process.argv[3] || (fs.existsSync(file) ? file : null);
-    const previous = previousFile ? load(previousFile) : null;
-    const input = patchTransAmPreset(stock || previous).preset;
+    const previous = stock ? previousFile && load(previousFile) : source;
+    const input = patchTransAmPreset(source).preset;
     if (previous) {
         const hasUi = previous.extensions.tavern_helper.scripts.some(s => s.content.includes('P22-history-ui'));
         const hasSummaryFix = summaryScript(previous).content.includes(summaryMarker);
         const hasRepairs = ['P24-folded-history', 'P24-history-console', 'P24-draw-feedback', 'preserve-continued-segments',
             'P25-recent-recaps', 'P25-regenerated-tail', 'P25-plan-boundaries', 'P25-console-plan-boundaries',
             'P25-visible-prefix', 'P26-single-draw', 'P26-continue-draw', 'P26-public-recaps',
-            'P27-continuation-tail', 'P27-summary-lifecycle']
+            'P27-continuation-tail', 'P27-summary-lifecycle',
+            'P31-haro-event-summary', 'P31-haro-archive-owner', 'P31-haro-followup-panel']
             .every(marker => previous.extensions.tavern_helper.scripts.some(s => s.content.includes(marker)));
         const upgraded = await upgradeHistoryFile(JSON.stringify(previous));
         assert.equal(upgraded.historyUiChanged, !hasUi);
@@ -233,6 +235,10 @@ if (fs.existsSync(file) || process.argv[2]) {
     assert.match(consoleScript, /P25-console-plan-boundaries/);
     assert.match(consoleScript, /P25-visible-prefix/);
     assert.match(consoleScript, /P24-history-console/);
+    assert.equal(consoleScript.split('/* P31-haro-event-summary */').length, 2);
+    assert.equal(consoleScript.split('/* P31-haro-archive-owner */').length, 2);
+    assert.equal(consoleScript.split('/* P31-haro-followup-panel */').length, 2);
+    assert.doesNotMatch(rows.get('ta-haro-memory').content, /ta_resolve|与三红去重/);
     assert.ok(scripts.some(s => s.content.includes('/* haro private decision transport */')));
     assert.ok(scripts.some(s => s.content.includes('/* haro private draw */')));
     assert.doesNotMatch(JSON.stringify(input), /registerFunctionTool|saveFunctionToolInvocations|TRANS-AM 决策抽签/);
@@ -248,7 +254,12 @@ if (fs.existsSync(file) || process.argv[2]) {
     if (stock) {
         const edited = new Set(['ta-output-contract','ta-output-integrity','ta-4h-deep-execution',
             'ta-history-window','ta-character-continuity','ta-reaction-dice-pool','ta-writing-brief','ta-cot-brief',gate]);
-        for (const [id,row] of byId(stock)) if (!edited.has(id)) assert.deepEqual(rows.get(id), row, id);
+        for (const [id,row] of byId(stock)) {
+            if (id === 'ta-mvu-payload') {
+                const content = row.content.replace('before <ta_resolve>', 'before optional <ta_resolve>');
+                assert.deepEqual(rows.get(id), { ...row, content });
+            } else if (!edited.has(id)) assert.deepEqual(rows.get(id), row, id);
+        }
         assert.deepEqual(input.extensions.regex_scripts.map(r => r.id), stock.extensions.regex_scripts.map(r => r.id));
         const changed = input.extensions.regex_scripts.filter((r, i) =>
             JSON.stringify(r) !== JSON.stringify(stock.extensions.regex_scripts[i]));

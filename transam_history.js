@@ -1,6 +1,7 @@
 import { HISTORY_NOTE_REGEX } from './transam_bridge.js';
 import { upgradeRubyWriting } from './transam_ruby.js';
-import { patchNarrativePrompts } from './transam_prompts.js';
+import { patchNarrativePrompts, patchFollowupContract, patchFollowupTrailers } from './transam_prompts.js';
+import { patchFollowupOwner, hasFollowupOwner } from './transam_followups.js';
 import { patchHistoryUi } from './transam_history_ui.js';
 import { patchHistoryMatching } from './transam_history_match.js';
 import { patchDrawFeedback, patchDrawModes, patchFoldedHistory, patchHistoryConsole, patchPublicRecaps, patchSendRecovery, patchSummaryLifecycle } from './transam_history_repair.js';
@@ -97,6 +98,7 @@ export function patchHistoryHandoff(preset, sha256) {
     if (histories?.length !== 1) throw new Error('未找到唯一的三红 Haro 历史脚本。请选用已联动的 Haro 版。');
     const history = histories[0];
     let updated = patchHistoryMatching(patchHistoryScript(history.content));
+    let followupReady;
     let historyUiChanged = false, summaryChanged = false, repairChanged = false;
     if (ext.transam_console.presetVersion === '1.5.0.9') {
         const consoles = entries.filter(s => typeof s?.content === 'string' && s.content.includes('function readTaBridgeSnapshot() {'));
@@ -111,11 +113,12 @@ export function patchHistoryHandoff(preset, sha256) {
         const nextDraw = draw && patchDrawFeedback(draw.content);
         const repaired = patchContinueEvents(patchHistoryConsole(upgradeRubyWriting(withSummary), nextDraw));
         const previousDrawVersion = ext.transam_console.haroDrawVersion;
-        const nextConsole = patchDrawModes(preset, patchSummaryLifecycle(repaired));
+        const nextConsole = patchFollowupContract(patchFollowupOwner(patchDrawModes(preset, patchSummaryLifecycle(repaired))));
+        followupReady = hasFollowupOwner(nextConsole);
         const kernels = entries.filter(s => s?.content?.includes('function taConvergeDuplicateStoryAndAuditDrafts('));
         if (kernels.length > 1) throw Error('三红通信内核不唯一，无法更新。');
         const kernel = kernels[0];
-        const nextKernel = kernel && patchSendRecovery(patchContinuation(kernel.content));
+        const nextKernel = kernel && patchFollowupContract(patchSendRecovery(patchContinuation(kernel.content)));
         repairChanged = nextConsole !== withSummary || nextDraw !== draw?.content || nextKernel !== kernel?.content ||
             previousDrawVersion !== ext.transam_console.haroDrawVersion;
         if (draw) draw.content = nextDraw;
@@ -131,7 +134,8 @@ export function patchHistoryHandoff(preset, sha256) {
         regex = 'updated';
     }
     history.content = updated;
-    return { historyChanged, historyUiChanged, summaryChanged, repairChanged, regex, promptsChanged: patchNarrativePrompts(preset) };
+    const trailersChanged = patchFollowupTrailers(preset);
+    return { historyChanged, historyUiChanged, summaryChanged, repairChanged, followupReady, regex, promptsChanged: patchNarrativePrompts(preset) || trailersChanged };
 }
 
 export async function upgradeHistoryFile(text) {

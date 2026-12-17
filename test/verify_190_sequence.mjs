@@ -385,7 +385,8 @@ scenario('真实哈罗桥与三红、RUBY 调度器联动，慢建图和慢总�
         summaryTurn: { epoch: 1, scope: scope(), chatId: scope(), chat: ctx.chat, length: ctx.chat.length },
         readSummarySettings: () => ({ autoByChat: { [scope()]: true }, count: 1 }),
         bigSummaryTargets: () => [1], summaryCustomApi: () => ({}),
-        async syncUnresolvedItems() { stages.push('pending'); },
+        haroOwnsFollowups: () => host.__haroMemory__.enabled,
+        syncUnresolvedItems: () => assert.fail('联动不应整理三红未决事项'),
         async runBigSummary() {
             stages.push('summary');
             taBridgeObj.busy = preset.bigSummaryBusy = true;
@@ -420,12 +421,12 @@ scenario('真实哈罗桥与三红、RUBY 调度器联动，慢建图和慢总�
     await receive;
     await until(() => stages.includes('summary'), '图谱就绪后未执行三红任务');
     await step();
-    assert.deepEqual(stages, ['pending', 'summary']);
+    assert.deepEqual(stages, ['summary']);
     assert.equal(env.__taRubyAnalysisBusy(scope()), false);
     summary.resolve();
     await flush();
     await step();
-    assert.deepEqual(stages, ['pending', 'summary', 'ruby']);
+    assert.deepEqual(stages, ['summary', 'ruby']);
     assert.equal(env.__taRubyAnalysisBusy(scope()), true);
     assert.ok(h.snapshot().text.includes(claim));
     ruby.resolve({ chatId: scope(), support: {}, notes: {}, rejected: [], isCurrent: () => true });
