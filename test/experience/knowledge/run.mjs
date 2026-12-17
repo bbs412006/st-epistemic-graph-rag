@@ -214,3 +214,35 @@ assert.equal(final.map(row=>row.content).join('\n').split(evidence).length,2);
 assert.ok(final.some(row=>row.role==='assistant' && row.content.includes(evidence)));
 assert.ok(final.some(row=>row.role==='system' && /亲身经历.*id=\w+\] 见第1楼正文/.test(row.content)));
 assert.doesNotMatch(final.map(row=>row.content).join('\n'),/独立小结青瓷715/);
+
+// Simulate a card rendering after the interceptor. Run the real TRANS-AM
+// window on the result, including the case where it cannot mark floor zero.
+for (const mode of ['manual','scene']) {
+    await fresh('greeting-'+mode);
+    cfg.speakerMode=mode;
+    const line='沈星拉开抽屉，取出一卷旧地图。';
+    const card='<正文>'+line+'</正文><StatusPlaceHolderImpl/><UpdateVariable>变量甲</UpdateVariable>'+
+        '<ta_npc_inner>沈星：只给自己看的线索。</ta_npc_inner>';
+    await save({...assistant(card),swipes:['门已经关了。',card],swipe_id:1});
+    await save(player('我走进屋里。'));
+    const selected=JSON.stringify(context.chat);
+    const result=await execute('greeting-'+mode,'normal',ms=>{
+        const opening=ms.find(m=>m.role==='assistant');
+        opening.content=line;
+    });
+    assert.ok(result.some(m=>m.role==='assistant' && m.__taFloor==null && m.content===line));
+    assert.doesNotMatch(JSON.stringify(result),/变量甲|只给自己看的线索|门已经关了/);
+    for (const variant of ['clipped','removed']) {
+        const count=stops;
+        const sent=await execute('greeting-'+mode+'-'+variant,'normal',ms=>{
+            const at=ms.findIndex(m=>m.role==='assistant');
+            assert.ok(at>=0);
+            if(variant==='clipped') ms[at].content='沈星拉开抽屉。';
+            else ms.splice(at,1);
+        });
+        assert.equal(stops,count);
+        assert.ok(sent.some(m=>m.role==='user' && m.content.includes('我走进屋里。')));
+        assert.doesNotMatch(JSON.stringify(sent),/一卷旧地图|变量甲|只给自己看的线索|门已经关了/);
+    }
+    assert.equal(JSON.stringify(context.chat),selected);
+}

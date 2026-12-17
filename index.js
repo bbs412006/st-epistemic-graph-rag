@@ -301,6 +301,7 @@ let regenerationSource = null;
 const storyPlans = new WeakMap();
 let pendingRecallContext = null;
 let deferredOpeningChatId = '';
+let openingWork = null;
 let ingestReply;
 let recallJudgeJob = null;
 const deferredAutoJudgeLogs = new Map();
@@ -374,7 +375,7 @@ let lastSettledReply = null;
 let wakeTurnWaiters = null;
 let turnController = typeof AbortController === 'function' ? new AbortController() : null;
 // Measure the portion of serial work that this send actually waits for.
-// A first greeting can start at MESSAGE_SENT, before the interceptor runs.
+// MESSAGE_SENT captures the selected swipe but never starts a provider task.
 let preparingGeneration = null;
 let turnActivity = null;
 const generationStages = {
@@ -387,11 +388,13 @@ function startGenerationTrace(ctx, player = null) {
     const chatId = ctx?.chatId;
     const rows = ctx?.chat;
     const first = rows?.[0];
-    const opening = rows?.at(-1)?.is_user && isCardOpening(first) &&
+    // The selected alternative is a branch identifier. The contents of #0
+    // are entirely under the host's control while it assembles the request.
+    const openingSwipe = first && !first.is_user && !first.is_system &&
         rows.findLastIndex(row => row && !row.is_user && !row.is_system) === 0
-        ? {stamp:floorStamp(first), swipe:first.swipe_id ?? 0} : null;
+        ? (first.swipe_id ?? 0) : null;
     return { chatId, start, since:start, times:{}, phase:turnActivity && turnActivity.chatId === chatId ? turnActivity.phase : 'prepare',
-        floor:rows?.at(-1)?.is_user ? rows.length : null, opening, player, waiting:true };
+        floor:rows?.at(-1)?.is_user ? rows.length : null, openingSwipe, player, waiting:true };
 }
 
 function enterGenerationPhase(trace, phase) {
@@ -449,6 +452,7 @@ function stopBeforeRecall(trace, source, reason) {
 
 function resetTurnQueue() {
     turnQueueEpoch++;
+    openingWork = null;
     preparingGeneration = null;
     turnActivity = null;
     lastSettledReply = null;
@@ -759,7 +763,10 @@ function canReadRealtimeReply(msg, allowArchived = false) {
 // MESSAGE_RECEIVED(0, 'first_message') again and reuse the row on every swipe.
 // A generated reply moved to #0 by a deletion is still a normal reply.
 function isCardOpening(first) {
-    return canReadRealtimeReply(first) && !first.gen_started && !first.gen_finished && !first.extra?.transam_history_window;
+    if (!canReadRealtimeReply(first) || first.gen_started || first.gen_finished) return false;
+    // TRANS-AM may leave the previous swipe's backup on the live row.
+    // Only a currently folded message (with or without its original) is history.
+    return !missingFoldedOriginal(first) && rowData(first).text === (first.mes ?? '');
 }
 
 function browsingOpening(rows) {
@@ -768,13 +775,45 @@ function browsingOpening(rows) {
             (row.mes?.trim?.() || row.extra?.media?.length || row.extra?.file));
 }
 
+// TauriTavern can emit MESSAGE_RECEIVED on a streaming error with the
+// original "..." placeholder still in the assistant row.
+function isOpeningResponse(row) {
+    if (!canReadRealtimeReply(row, true) || row.extra?.tool_invocations?.length) return false;
+    const text = row.mes?.trim?.();
+    return Boolean(text && text !== '...');
+}
+
+// On a failed send the player line may already be saved without a reply.
+function awaitingOpeningReply(rows) {
+    return Array.isArray(rows) && isCardOpening(rows[0]) &&
+        !rows.some((row, i) => i > 0 && isOpeningResponse(row));
+}
+
+// RECEIVED, ENDED, a swipe or an edit can all report the same reply while
+// the greeting is being extracted. Keep only the current selection.
+function updateOpeningReply(ctx, floor, capturedRecall = null) {
+    const batch = openingWork;
+    if (!batch || batch.source.chatId !== ctx.chatId || batch.reply.floor !== floor) return false;
+    if (!isOpeningResponse(ctx.chat[floor])) return true;
+    if (!silentFailureMatches(ctx, batch.reply, true)) {
+        batch.reply = silentSource(ctx, floor, true);
+        batch.capturedRecall = capturedRecall;
+    } else if (capturedRecall) {
+        batch.capturedRecall = capturedRecall;
+    }
+    return true;
+}
+
 function deferOpening(ctx) {
-    if (!browsingOpening(ctx?.chat)) return false;
+    if (!awaitingOpeningReply(ctx?.chat)) return false;
     if (ctx.chatId && ctx.chatId === activeGraphChatId) {
-        // Retain no text or swipe index. Only the final live selection counts.
         deferredOpeningChatId = ctx.chatId;
-        preparingGeneration = null;
+        openingWork = null;
         forgetPendingTurn(0);
+        // While the first response is being prepared keep the live swipe
+        // identifier and receipt. No prompt/body checks are needed for #0.
+        if (!browsingOpening(ctx.chat)) return true;
+        preparingGeneration = null;
         lastSettledReply = null;
         pendingRecallContext = null;
         lastInterceptorSnapshot = null;
@@ -783,25 +822,57 @@ function deferOpening(ctx) {
     return true;
 }
 
-async function startOpening(ctx) {
-    if (!deferredOpeningChatId || deferredOpeningChatId !== ctx?.chatId ||
-        activeGraphChatId !== ctx.chatId || !ingestReply || !getSettings().enabled ||
-        browsingOpening(ctx.chat)) return;
-    // Claim before the first await. SENT, the interceptor and the first
-    // subsequent reply can all report the same transition into play.
+// Only a delivered assistant reply can claim the pending greeting. Never
+// hold the host's MESSAGE_RECEIVED event open for a provider request.
+async function ingestFirstReply(ctx, reply, capturedRecall) {
+    const {chatId, floor} = reply;
     deferredOpeningChatId = '';
     const source = silentSource(ctx, 0);
-    if (!source || !isCardOpening(ctx.chat[0]) || pendingSilentTurn(ctx, 0)) return;
     const prior = realtimeEventAt(graph, 0);
-    if (matchesTurn(prior, source) || (!prior && graph.isCoveredFloor(0, ctx.chat[0], ctx.chat))) return;
-    const trace = preparingGeneration;
-    if (trace?.chatId === ctx.chatId) enterGenerationPhase(trace, 'graph');
-    try { await ingestReply(ctx, 0, null, true); }
-    finally {
-        if (trace?.chatId === ctx.chatId && trace === preparingGeneration && trace.waiting) {
-            enterGenerationPhase(trace, turnActivity?.phase || 'prepare');
+    if (!source || !isCardOpening(ctx.chat[0]) || matchesTurn(prior, source) ||
+        (!prior && graph.isCoveredFloor(0, ctx.chat[0], ctx.chat)) ||
+        silentFailureMatches(ctx, failedSilentJobs.get(chatId + ':0'))) {
+        return ingestReply(ctx, floor, capturedRecall);
+    }
+    const batch = openingWork = { source, reply, capturedRecall, profiles:[], ready:false };
+    try {
+        if (!pendingSilentTurn(ctx, 0)) await ingestReply(ctx, 0, null, batch);
+    } catch {
+        // A failed local opening write cannot swallow an already delivered reply.
+        if (openingWork === batch && silentFailureMatches(getContext(), source)) {
+            recordSilentFailure(source, '开场白写入或保存失败');
         }
     }
+    batch.ready = true;
+    return finishOpeningWork(batch);
+}
+
+function finishOpeningWork(batch) {
+    if (!batch?.ready || openingWork !== batch) return;
+    const ctx = getContext();
+    const {source, reply, capturedRecall} = batch;
+    if (ctx?.chatId === source.chatId && pendingSilentTurn(ctx, 0)) return;
+    openingWork = null;
+    if (!getSettings().enabled || activeGraphChatId !== source.chatId ||
+        !silentFailureMatches(ctx, source, true) || !silentFailureMatches(ctx, reply, true)) return;
+    return watchTurnTask(source.chatId, () => ingestReply(ctx, reply.floor, capturedRecall, batch)).catch(err => {
+        log('首条回复写入失败', err?.name);
+        if (getSettings().enabled && silentFailureMatches(getContext(), reply)) {
+            recordSilentFailure(reply, '本地图谱写入或保存失败');
+        }
+    });
+}
+
+function recordSilentFailure(source, reason, diagnostics) {
+    const {chatId, floor} = source;
+    failedSilentJobs.set(chatId + ':' + floor, {...source, reason});
+    if (failedSilentJobs.size > 100) failedSilentJobs.delete(failedSilentJobs.keys().next().value);
+    recordMemoryOp(chatId, {
+        opType:'ingest_failed', floor, title:floor === 0 ? '开场白建图失败' : '后台建图失败',
+        summary:reason, stats:{diagnostics:diagnostics || reason}
+    });
+    if (floor !== 0) toast('第 ' + floor + ' 楼后台建图失败（' + reason + '），可在记忆中心总览重试', 'warning');
+    refreshMemoryPanel();
 }
 
 function pairedPlayer(prev) {
@@ -1372,9 +1443,10 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
                 if (gaps?.length && active()) await extract(gaps);
             }
             if (active() && !getContext()?.chat?.[messageIndex]?.is_system && appearingUnseeded.length && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
-                await runTurnProfiles(chatId, appearingUnseeded, messageIndex, {
-                    expectedStamp, refusedGrants:refusedGrantObjects
-                }, signal);
+                const options = {expectedStamp, refusedGrants:refusedGrantObjects};
+                if (messageIndex === 0 && openingWork?.source.chatId === chatId) {
+                    openingWork.profiles.push({ids:appearingUnseeded, options});
+                } else await runTurnProfiles(chatId, appearingUnseeded, messageIndex, options, signal);
             }
         } catch (err) {
             if (silentExtractJobs.get(key) === job && (!controller?.signal?.aborted || err?.code === 'TURN_TIMEOUT') &&
@@ -1390,20 +1462,15 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
                     catch (saveError) { log('未能清除后台建图中断标记', saveError?.name); }
                 }
                 if (silentExtractJobs.get(key) !== job || !silentFailureMatches(getContext(),source)) return;
-                failedSilentJobs.set(key, { ...source, reason });
-                if (failedSilentJobs.size > 100) failedSilentJobs.delete(failedSilentJobs.keys().next().value);
-                recordMemoryOp(chatId, {
-                    opType:'ingest_failed', floor:messageIndex,
-                    title:messageIndex === 0 ? '开场白建图失败' : '后台建图失败', summary:reason,
-                    stats:{diagnostics:turnDiagnostics(job,reason)}
-                });
-                toast(`第 ${messageIndex} 楼后台建图失败（${reason}），可在记忆中心总览重试`, 'warning');
-                refreshMemoryPanel();
+                recordSilentFailure(source, reason, turnDiagnostics(job,reason));
             }
         }
     }).catch(err => log('后台建图准备失败', err?.name)).finally(() => {
         if (silentExtractJobs.get(key) === job) silentExtractJobs.delete(key);
         notifyTurnWaiters();
+        // The next graph write can enqueue more provider work. It never
+        // awaits this chain, which also handles a deferred/resumed opening.
+        if (messageIndex === 0 && openingWork?.source.chatId === chatId) return finishOpeningWork(openingWork);
     });
 }
 
@@ -2010,7 +2077,7 @@ function reconcileFloors(ctx, reported = false, arg, restoredPlan = null) {
             for (let i = truncateAt; i < ctx.chat.length; i++) {
                 const msg = ctx.chat[i];
                 if (!getSettings().enabled || !msg || msg.is_user || msg.extra?.type === 'narrator' ||
-                    (i === 0 && browsingOpening(ctx.chat))) continue;
+                    (i === 0 && awaitingOpeningReply(ctx.chat))) continue;
                 const rawText = rowData(msg).text;
                 if (typeof rawText === 'string' && (rawText.includes('<ta_graph_delta') || rawText.includes('<graph_op'))) {
                     const stamp = floorStamp(msg);
@@ -3683,44 +3750,18 @@ function storySegments(text) {
     return parts;
 }
 
-// A greeting may have its own HTML controls. Compare visible narrative only
-// when the host removed these decorations after running the interceptor.
-// This is a comparison projection, never copied back into a request.
-function openingText(text) {
-    return text.replace(/<!--[\s\S]*?-->/g, '')
-        .replace(/<(style|script|button|select)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
-        .replace(/<(div|span|p|label|h[1-6])\b[^>]*>\s*(?:请)?选择(?:开场白|开局)[：:]?\s*<\/\1\s*>/gi, '')
-        .replace(/<\/?(?:div|span|p|br|section|article|center|b|strong|em|i|hr|img|input)\b[^>]*>/gi, '');
-}
-
-function latestStoryForTurn(raw, start, end, type, openingCopy) {
+// Floor zero is never a completeness check, even if it lacks greeting
+// metadata or a deletion moved a generated message into the first slot.
+function latestStoryForTurn(raw, start, end, type) {
     if (start === null) return null;
-    for (let floor = end - 1; floor >= start; floor--) {
+    for (let floor = end - 1; floor >= Math.max(1, start); floor--) {
         const live = raw[floor];
         if (!live || live.is_system || live.is_user || live.extra?.tool_invocations?.length ||
             live.extra?.type === 'narrator') continue;
-        // ST runs card-specific prompt regexes before the interceptor, e.g.
-        // removing the opening selector. Accept that rendition only for a
-        // greeting tied to the same source row and selected swipe. Generated
-        // replies always require the full story from the selected original.
-        const opening = floor === 0 && isCardOpening(live);
-        const cardCopy = opening && openingCopy && !openingCopy.is_user && !openingCopy.is_system &&
-            typeof openingCopy.mes === 'string' && !openingCopy.__taHistoryCompacted &&
-            !openingCopy.__taHistoryBackfilled && !recapOnly.test(openingCopy.mes) &&
-            (openingCopy.swipe_id ?? 0) === (live.swipe_id ?? 0) &&
-            !(openingCopy.mes !== live.mes && Array.isArray(live.swipes) && live.swipes.includes(openingCopy.mes)) &&
-            ((live.extra && live.extra === openingCopy.extra) ||
-                (live.name === openingCopy.name && ((live.send_date != null && live.send_date === openingCopy.send_date) ||
-                    openingCopy.mes_id === 0 || openingCopy.index === 0)));
-        // An explicitly empty same-swipe copy is meaningful. Falling back to
-        // the live text would require the host to send a removed selector.
-        const source = cardCopy ? openingCopy.mes : rowData(live).text;
+        const source = rowData(live).text;
         if (typeof source !== 'string') continue;
-        const comparison = opening ? openingText(source) : source;
-        const parts = storySegments(comparison);
-        if (parts.length || (opening && !comparison.trim())) {
-            return { floor, parts, type, opening, swipe: live.swipe_id ?? 0, stamp: floorStamp(live) };
-        }
+        const parts = storySegments(source);
+        if (parts.length) return { floor, parts, type, swipe:live.swipe_id ?? 0, stamp:floorStamp(live) };
     }
     return null;
 }
@@ -3741,11 +3782,18 @@ function matchesStoryPart(value, wanted) {
     return at > 0;
 }
 
+const openingChanged = '生成期间切换了开场白，已停止旧分支的请求。请在当前分支重试。';
+
+function switchedOpening(trace, rows) {
+    return trace?.openingSwipe != null && (!rows?.[0] || rows[0].is_user ||
+        (rows[0].swipe_id ?? 0) !== trace.openingSwipe);
+}
+
 function latestStoryIssue(messages, expected, raw, length) {
     const label = '#' + expected.floor + ' 楼';
     const row = raw[expected.floor];
     if (raw.length !== length || !row || row.is_system || row.is_user || (row.swipe_id ?? 0) !== expected.swipe ||
-        floorStamp(row) !== expected.stamp || (expected.opening && !isCardOpening(row))) {
+        floorStamp(row) !== expected.stamp) {
         return '生成期间聊天或 ' + label + '的选中回复发生变化，已停止生成。请确认当前分支后重试。';
     }
     let remaining = expected.parts.length;
@@ -3754,16 +3802,11 @@ function latestStoryIssue(messages, expected, raw, length) {
         const m = messages[i];
         if (m.role !== 'assistant' || m.tool_calls?.length || m.tool_call_id ||
             m.__taHistoryCompacted || m.__taHistoryBackfilled) continue;
-        const text = Array.isArray(m.content)
-            ? m.content.filter(part => part?.type === 'text').map(part => part.text).join('') : m.content;
-        if (typeof text !== 'string' || !text.trim()) continue;
+        const text = outgoingText(m);
+        if (!text.trim()) continue;
         if (Number.isInteger(m.__taFloor) && m.__taFloor !== expected.floor) break;
-        const parts = storySegments(expected.opening ? openingText(text) : text);
-        // A selector-only card has no story to require. Still reject a
-        // conflicting, explicitly attributed #0, ignoring unrelated prefills.
-        if (!expected.parts.length && m.__taFloor !== expected.floor) continue;
+        const parts = storySegments(text);
         if (parts.length) sawBody = true;
-        if (!remaining) break;
         for (let j = parts.length - 1; j >= 0; j--) {
             if (!matchesStoryPart(parts[j], expected.parts[remaining - 1])) continue;
             if (--remaining === 0) return '';
@@ -3771,7 +3814,6 @@ function latestStoryIssue(messages, expected, raw, length) {
         // Unmarked provider prefills may follow the actual assistant row.
         if (m.__taFloor === expected.floor && remaining === expected.parts.length) break;
     }
-    if (!expected.parts.length && !sawBody) return '';
     return sawBody
         ? label + '的正文与当前分支不一致或有缺段，已停止生成。请检查该楼和提示词正则。'
         : '请求里缺少 ' + label + '的正文，已停止生成。请检查可用上下文和历史窗口。';
@@ -3899,7 +3941,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         toast(reason, 'warning');
         abort?.(true);
     };
-    const opening = trace.opening;
+    if (switchedOpening(trace, getContext()?.chat)) return pause(openingChanged);
 
     await waitForWriteQueue(2500);
     if (myEpoch !== generationEpoch) return;
@@ -3914,10 +3956,16 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     const context = getContext();
     const startChatId = context?.chatId;
     if (!startChatId || startChatId !== initialChatId || activeGraphChatId !== startChatId) return;
-    if (deferOpening(context)) return;
-    if (deferredOpeningChatId === startChatId) {
-        await startOpening(context);
-        if (myEpoch !== generationEpoch || currentChatId() !== startChatId) return;
+    if (browsingOpening(context.chat)) {
+        deferOpening(context);
+        return;
+    }
+    if (trace.openingSwipe != null) {
+        trace.openingNote = '#0 免正文校验';
+        if (awaitingOpeningReply(context.chat)) {
+            deferredOpeningChatId = startChatId;
+            trace.openingNote += ' · 收到首条回复后处理开场白';
+        }
     }
 
     // A quiet provider call must never wait on its own parent task.
@@ -4056,10 +4104,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     }
 
     const firstNarrative = recentNarrativeStart(detectTransAmPresence(context, globalThis), rawChat, historyType, s);
-    if (opening && firstNarrative === 0 && (!isCardOpening(rawChat[0]) ||
-        (rawChat[0].swipe_id ?? 0) !== opening.swipe || floorStamp(rawChat[0]) !== opening.stamp)) {
-        return pause('生成准备期间 #0 楼开场白发生变化，请确认当前分支后重试。');
-    }
+    if (switchedOpening(trace, getContext()?.chat)) return pause(openingChanged);
     const recentNarrativeFloors = new Set();
     const recentRows = [];
     // Strip graph markup from outbound generation copy only after async checks pass.
@@ -4088,12 +4133,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         if (mes !== chat[i]?.mes) chat[i] = { ...chat[i], mes };
     }
 
-    const latestStory = latestStoryForTurn(rawChat, firstNarrative, replacing ? targetFloor : rawChat.length, type,
-        precomputedFloors[0] === 0 ? chat[0] : null);
-    if (latestStory?.opening) {
-        trace.openingNote = latestStory.parts.length ? '#0 开场白 · 核对当前分支和正文'
-            : '#0 开场白 · 处理后无正文，仅核对分支';
-    }
+    const latestStory = latestStoryForTurn(rawChat, firstNarrative, replacing ? targetFloor : rawChat.length, type);
     const coordinated = transamWindowCoordinated(context, s);
     // K7: 协调模式下采用三红历史窗口楼层数作为遮蔽/缓存参考边界
     const effectiveWindow = (coordinated && Number.isInteger(taPresence.historyFloors) && taPresence.historyFloors > 0)
@@ -4601,7 +4641,10 @@ async function filterOutgoingArchive(data) {
     const matchingTurn = writing && captured?.chatId === chatId && captured?.epoch === startEpoch &&
         captured.triggerType === (data.type || 'normal');
     const delivery = matchingTurn && matchesRecallPacket(captured, data, ctx.chat);
-    if (delivery) enterGenerationPhase(captured.trace, 'check');
+    if (delivery) {
+        enterGenerationPhase(captured.trace, 'check');
+        if (switchedOpening(captured.trace, ctx.chat)) return discardStalePrompt(data, ctx, startEpoch, openingChanged, captured);
+    }
     if (writing && captured?.chatId === chatId && captured?.epoch === startEpoch &&
         !samePerspective(captured, ctx)) return discardStalePrompt(data, ctx, startEpoch);
     // Number callbacks before any asynchronous archive reads. A slow earlier
@@ -4823,6 +4866,9 @@ async function filterOutgoingArchive(data) {
         }
     }
 
+    if (delivery && switchedOpening(captured.trace, liveCtx.chat)) {
+        return discardStalePrompt(data, ctx, startEpoch, openingChanged, captured);
+    }
     const expected = captured?.latestStory;
     if (writing && expected && captured.chatId === chatId && captured.epoch === startEpoch &&
         expected.type === (data.type || 'normal') &&
@@ -5695,6 +5741,12 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
             (stamps.length !== lastChatFloorStamps.length || stamps.some((s, i) => s !== lastChatFloorStamps[i]?.split('#', 1)[0])) &&
             stamps.every((s, i) => s === floorStamp(ctx.chat[i]))) initFloorSwipeMap(ctx.chat);
         serialized._pendingRealtime = [...interruptedTurns.values()].filter(item => item.chatId === chatId);
+        // If the app closes during extraction, the reply is already in chat
+        // but has not reached its inline parser. Save only its source stamps.
+        if (openingWork?.source.chatId === chatId) {
+            const i = serialized._pendingRealtime.findIndex(item => item.floor === 0);
+            if (i >= 0) serialized._pendingRealtime[i] = { ...serialized._pendingRealtime[i], afterOpening:openingWork.reply };
+        }
         serialized._staleInline = [...staleInline].map(([floor, hashes]) => [floor, [...hashes]]);
     }
 
@@ -5904,8 +5956,14 @@ async function reconcileStoredTurns(ctx, data, { branch = false } = {}) {
         }
     }
     interruptedTurns = new Map();
+    let waitingReply;
     for (const item of !branch && Array.isArray(data?._pendingRealtime) ? data._pendingRealtime : []) {
-        if (item?.chatId === chatId && Number.isInteger(item.floor) && item.floor >= 0) interruptedTurns.set(item.floor, item);
+        if (item?.chatId !== chatId || !Number.isInteger(item.floor) || item.floor < 0) continue;
+        const {afterOpening, ...source} = item;
+        if (source.floor === 0 && Number.isInteger(afterOpening?.floor) && afterOpening.floor > 0) {
+            waitingReply = {source, reply:afterOpening};
+        }
+        interruptedTurns.set(source.floor, source);
     }
     // A host may expose the chat ID and metadata before its row array has loaded.
     // Never infer a destructive clear from that transient state.
@@ -5991,7 +6049,14 @@ async function reconcileStoredTurns(ctx, data, { branch = false } = {}) {
         }
         if (stageSilentRecovery(source)) requeue.set(floor, source);
     }
+    let resumed;
+    if (waitingReply && !openingWork && getSettings().enabled && !plan && isCardOpening(rows[0]) &&
+        isOpeningResponse(rows[waitingReply.reply.floor]) && silentFailureMatches(ctx, waitingReply.source) &&
+        silentFailureMatches(ctx, waitingReply.reply) && !realtimeEventAt(graph, waitingReply.reply.floor)) {
+        resumed = openingWork = { ...waitingReply, profiles:[], ready:true, capturedRecall:null };
+    }
     for (const source of requeue.values()) enqueueSilentTurnExtraction(chatId, source.floor, source.stamp, source);
+    if (resumed) await finishOpeningWork(resumed);
     return true;
 }
 
@@ -8882,7 +8947,8 @@ jQuery(async () => {
         }
 
         if (event_types.MESSAGE_RECEIVED) {
-            ingestReply = async (ctx, messageIndex, capturedRecall, opening = false) => {
+            ingestReply = async (ctx, messageIndex, capturedRecall, batch = null) => {
+                const opening = batch && messageIndex === 0;
                 const chatId = ctx.chatId;
                 const msg = ctx.chat[messageIndex];
                 const messageText = rowData(msg).text;
@@ -9007,24 +9073,26 @@ jQuery(async () => {
                 // asking for missing evidence. Other profiles follow extraction.
                 const seedFirst = refusedGrantObjects.length > 0;
                 if (!msg.is_system && (seedFirst || !needSilentFallback) && appearingUnseededNpcs.length && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
-                    enqueueNpcLoreProfileSync(chatId, appearingUnseededNpcs, messageIndex, {
-                        expectedStamp: msgStamp,
-                        refusedGrants: refusedGrantObjects
-                    });
+                    const options = {expectedStamp:msgStamp, refusedGrants:refusedGrantObjects};
+                    if (opening) batch.profiles.push({ids:appearingUnseededNpcs, options});
+                    else enqueueNpcLoreProfileSync(chatId, appearingUnseededNpcs, messageIndex, options);
                 }
                 if (needSilentFallback) enqueueSilentTurnExtraction(chatId, messageIndex, msgStamp, source);
+                if (batch && !opening && silentFailureMatches(getContext(), batch.source)) {
+                    for (const {ids,options} of batch.profiles) enqueueNpcLoreProfileSync(chatId, ids, 0, options);
+                }
                 if (pendingAutoJudgeLogId) enqueueAutoRecallJudge(chatId, pendingAutoJudgeLogId);
-                if (silentFailureMatches(getContext(),source,true)) lastSettledReply = source;
+                if (!opening && silentFailureMatches(getContext(),source,true)) lastSettledReply = source;
             };
             if (event_types.MESSAGE_SENT) {
-                eventSource.on(event_types.MESSAGE_SENT, trackHandler(index => {
+                eventSource.on(event_types.MESSAGE_SENT, index => {
                     const ctx = getContext();
-                    if (!ctx?.chat?.[index]?.is_user) return;
-                    if (deferredOpeningChatId === ctx.chatId && getSettings().enabled && !browsingOpening(ctx.chat)) {
+                    if (!ctx?.chat?.[index]?.is_user || !getSettings().enabled || !awaitingOpeningReply(ctx.chat)) return;
+                    deferredOpeningChatId = ctx.chatId;
+                    if (preparingGeneration?.player !== ctx.chat[index]) {
                         preparingGeneration = startGenerationTrace(ctx, ctx.chat[index]);
                     }
-                    return startOpening(ctx);
-                }));
+                });
             }
             receiveTurn = trackHandler(async rawMessageIndex => {
                 const messageIndex = Number(rawMessageIndex);
@@ -9032,6 +9100,8 @@ jQuery(async () => {
                 const chatId = initCtx?.chatId;
                 if (!chatId || !Number.isInteger(messageIndex) || messageIndex < 0) return;
                 if (messageIndex === 0 && deferOpening(initCtx)) return;
+                if (messageIndex > 0 && (deferredOpeningChatId === chatId || openingWork?.source.chatId === chatId) &&
+                    !isOpeningResponse(initCtx.chat?.[messageIndex])) return;
                 // Only a real reply can consume a pending generation receipt.
                 clearGenerationPrompts();
                 const matchedRecallFloor = resolvePendingRecallTarget(initCtx, pendingRecallContext, messageIndex);
@@ -9044,12 +9114,15 @@ jQuery(async () => {
                 if (ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
                 const removal = reconcileFloors(ctx);
                 if (removal) await removal;
-                if (messageIndex > 0 && deferredOpeningChatId === chatId) await startOpening(ctx);
-                // Some hosts only deliver the new answer. Finish its opening
-                // first without waiting on this handler's own turn token.
-                if (messageIndex > 0 && pendingSilentTurn(ctx, 0)) await silentExtractChain;
                 if (currentChatId() !== chatId || activeGraphChatId !== chatId || !getSettings().enabled ||
                     getContext()?.chat?.[messageIndex] !== msg) return;
+                if (updateOpeningReply(ctx, messageIndex, capturedRecall)) return;
+                if (messageIndex > 0 && deferredOpeningChatId === chatId) {
+                    if (!isOpeningResponse(msg) || switchedOpening(capturedRecall?.trace, ctx.chat)) return;
+                    const reply = silentSource(ctx, messageIndex, true);
+                    if (!reply) return;
+                    return ingestFirstReply(ctx, reply, capturedRecall);
+                }
                 await ingestReply(ctx, messageIndex, capturedRecall);
             });
             eventSource.on(event_types.MESSAGE_RECEIVED, receiveTurn);
@@ -9071,6 +9144,7 @@ jQuery(async () => {
                 const msg = ctx?.chat?.[messageIndex];
                 if (!msg || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
                 if (msg.is_user) return handlePlayerRevision(ctx, messageIndex);
+                if (updateOpeningReply(ctx, messageIndex)) return;
                 const previousStamp = lastChatFloorStamps[messageIndex]?.split('#',1)[0];
                 const prevSwipeId = floorSwipeMap.get(messageIndex) ?? 0;
                 const nextSwipeId = msg?.swipe_id ?? 0;
@@ -9159,6 +9233,7 @@ jQuery(async () => {
                 const msg = ctx?.chat?.[messageIndex];
                 if (!msg || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
                 if (msg.is_user) return handlePlayerRevision(ctx, messageIndex);
+                if (updateOpeningReply(ctx, messageIndex)) return;
                 const source = silentSource(ctx, messageIndex, true);
                 // Folding/restoring the same selected original is not a content edit.
                 if (pendingSilentTurn(ctx, messageIndex) ||

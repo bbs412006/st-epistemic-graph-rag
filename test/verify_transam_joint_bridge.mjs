@@ -1001,18 +1001,20 @@ let syntheticConsole;
             await fresh('writer-continued-parts');
             const partial = '<ta_zh>交回船票。</ta_zh>';
             const second = '<ta_zh>收起钥匙。</ta_zh>';
-            await send(0, assistant(partial + second));
+            await send(0, assistant('开场。'));
+            context.chat.push(player('递票。'));
+            await send(2, assistant(partial + second));
             context.chat.push(player(current));
-            const shortened = [{ ...context.chat[0], mes: partial }, { ...context.chat[1] }];
+            const shortened = context.chat.map((m,i) => i === 2 ? { ...m, mes:partial } : { ...m });
             await sandbox.epistemicGraphInterceptor(shortened, 8192, () => {}, 'normal');
             const pack = content => outgoing(
                 { role:'system', content:prompts.get('epistemic_graph_perspective') },
-                { role:'assistant', __taFloor:0, content },
+                { role:'assistant', __taFloor:2, content },
                 { role:'user', content:current });
             assert.equal(await pack(partial), '[]', '酒馆的副本在拦截器前已经少了一段');
             await run();
             assert.notEqual(await pack(partial + second), '[]');
-            context.chat[0].mes = '{{char}}收起钥匙。';
+            context.chat[2].mes = '{{char}}收起钥匙。';
             await run();
             assert.notEqual(await pack('沈星收起钥匙。'), '[]', '普通文本与宏展开');
             await run();

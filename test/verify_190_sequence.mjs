@@ -155,6 +155,47 @@ for (const endingFirst of [false, true]) {
     });
 }
 
+scenario('首轮在收楼后按开场、用户与回复、角色建档、评分、联动分析的顺序处理', async t => {
+    const h = await fixture(t, { profile:true, judge:true });
+    h.ctx.chat = [{ name:'沈星', is_user:false, mes:claim }];
+    await h.handlers.get('chat_changed')();
+    await h.handlers.get('message_received')(0, 'first_message');
+    h.ctx.chat.push(user());
+    await h.handlers.get('message_sent')(1);
+    await h.normal();
+    assert.equal(h.requests.length, 0);
+    h.ctx.chat.push({ name:'沈星', is_user:false, mes:'<ta_zh>' + replacement + '</ta_zh>' });
+    await h.handlers.get('generation_ended')();
+    const opening = await h.expectStage('graph');
+    await h.handlers.get('message_received')(2);
+    let ready = false;
+    const analysis = h.prepare().then(ok => { ready = true; return ok; });
+    assert.ok(opening.prompt.includes(claim));
+    assert.ok(!opening.prompt.includes(replacement));
+    h.expectBusy();
+    opening.reply(payload());
+    const response = await h.expectStage('graph','graph');
+    assert.ok(response.prompt.includes(replacement));
+    assert.ok(response.prompt.includes(user().mes));
+    assert.ok(h.graph.coveredFloors.has(0));
+    h.expectBusy();
+    response.reply(payload(replacement));
+    const profile = await h.expectStage('graph','graph','profile');
+    assert.ok(h.graph.coveredFloors.has(2));
+    h.expectBusy();
+    profile.reply({role:'船长'});
+    const judge = await h.expectStage('graph','graph','profile','judge');
+    assert.equal(ready, false);
+    assert.equal(h.bridge().hasSettledReply(h.ctx.chatId, 2), false);
+    judge.reply(judgment);
+    assert.equal(await analysis, true);
+    assert.equal(h.requests.length, 4);
+    assert.equal(h.bridge().hasSettledReply(h.ctx.chatId, 2), true);
+    assert.equal(h.bridge().hasSettledReply(h.ctx.chatId, 0), false);
+    assert.equal(h.graph.npcs.get('沈星').profile.role, '船长');
+    assert.deepEqual([...h.graph.facts.values()].map(f=>f.content), [claim,replacement]);
+});
+
 scenario('快速接续正文等到上轮提取完成，quiet 子请求不等待自身队列', async t => {
     const h = await fixture(t);
     const prompts = new Map();

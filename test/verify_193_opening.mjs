@@ -41,7 +41,14 @@ async function setup(t, respond) {
         return respond(body,requests.length,init.signal);
     });
     await handlers.get('chat_changed')();
-    const drain = () => vm.runInNewContext('silentExtractChain',env);
+    const drain = async () => {
+        for (let i=0;i<12;i++) {
+            const chain = vm.runInNewContext('silentExtractChain',env);
+            await chain;
+            if (chain === vm.runInNewContext('silentExtractChain',env)) return;
+        }
+        assert.fail('建图队列未结束');
+    };
     const receive = async (floor=0,action='received') => {
         await handlers.get('message_'+action)(floor);
         await drain();
@@ -56,7 +63,13 @@ async function setup(t, respond) {
         await env.epistemicGraphInterceptor(rows,8192,assert.fail,type);
         return rows;
     };
-    return {ctx,graph,env,handlers,wandActions,requests,warnings,receive,drain,start,generate,
+    // Deliberately outside the configured tag to isolate opening provider tests.
+    const play = async () => {
+        await start();
+        ctx.chat.push(row('她点头。'));
+        await receive(2);
+    };
+    return {ctx,graph,env,handlers,wandActions,requests,warnings,receive,drain,start,play,generate,
         failures:()=>wandActions.getState().inspector.silentFailures,
         logs:()=>wandActions.getLogs().entries.filter(e=>e.opType === 'ingest_failed'),
         facts:()=>[...graph.facts.values()].map(f=>f.content)};
@@ -105,15 +118,194 @@ test('仅开场控件、正则清空的同分支副本和最后一步移除 HTML
     assert.equal(h.requests.length,0);
 });
 
-test('清空副本仍核对开场分支，旧候选、正文被截断和挪到 #0 的生成回复均不可替换',async t=>{
+test('首发最后一步处理变量、卡片面板、条件宏和自定义正文时，当前开场继续发送且不回灌',async t=>{
     const h=await setup(t,assert.fail);
     enableWindow(h);
     h.env.getSettings().realtimeBuildMode='inline';
+    const first=h.ctx.chat[0]={...row(opening,1),extra:{},send_date:1234};
+    for (const [label,source,wire] of [
+        ['状态栏占位',opening+'<StatusPlaceHolderImpl/>',opening],
+        ['变量更新',opening+'<UpdateVariable>变量甲</UpdateVariable>',opening],
+        ['场景卡','<scene_card>地点|渡口</scene_card>'+opening,opening],
+        ['自定义标签','<正文>'+opening+'</正文>',opening],
+        ['开场控件','<details><summary>开局菜单</summary></details>'+opening,opening],
+        ['条件宏',opening+'{{if flag}}分支甲{{/if}}',opening],
+        ['脚本改写','【开场模板】'+opening,'第一幕 · 沈星将铜钥匙收好。'],
+        ['多段正文','<ta_zh>'+opening+'</ta_zh><ta_zh>'+reply+'</ta_zh>',opening+'\n'+reply],
+        ['多模态',opening,[{type:'input_text',text:'沈星：'+opening},{type:'image_url',image_url:{url:'fake'}}]],
+    ]) {
+        first.mes=source;
+        first.swipes=[alternative,source];
+        if(h.ctx.chat.length===1) await h.start();
+        const rows=h.ctx.chat.map((m,index)=>({...m,index}));
+        await h.env.epistemicGraphInterceptor(rows,8192,assert.fail,'normal');
+        const request=requestForOpening(wire);
+        // TRANS-AM can no longer assign a floor number after a late rewrite.
+        if (label!=='多模态') delete request.messages[1].__taFloor;
+        await h.handlers.get('chat_completion_settings_ready')(request);
+        assert.equal(request.messages[1]?.content,wire,label);
+        assert.equal(first.mes,source,label);
+        assert.equal(latestRecall(h).stats.source,'',label);
+        assert.match(latestRecall(h).stats.diagnostics,/#0 免正文校验/,label);
+        assert.doesNotMatch(latestRecall(h).stats.diagnostics,/铜钥匙|沈星|变量甲|分支甲|开局菜单/);
+    }
+    assert.equal(h.requests.length,0);
+    assert.equal(h.warnings.length,0);
+});
+
+test('开场自带角色名和冒号时，宿主可保留、增补或移除姓名前缀',async t=>{
+    const h=await setup(t,assert.fail);
+    enableWindow(h);
+    h.env.getSettings().realtimeBuildMode='inline';
+    h.ctx.chat[0]=row('沈星：天色已晚。');
+    await h.start();
+    for(const wire of ['沈星：天色已晚。','沈星: 沈星：天色已晚。','天色已晚。']) {
+        await h.generate();
+        const request=requestForOpening(wire);
+        await h.handlers.get('chat_completion_settings_ready')(request);
+        assert.equal(request.messages[1]?.content,wire);
+    }
+    assert.deepEqual(h.warnings,[]);
+});
+
+test('旧候选残留的折叠备份不能把当前开场判为普通回复，真实折叠仍按历史处理',async t=>{
+    const h=await setup(t,assert.fail);
+    enableWindow(h);
+    h.env.getSettings().realtimeBuildMode='inline';
+    const backup={swipe:0,compact:'<ta_record>【历史摘要】旧开场</ta_record>',original:alternative};
+    const first=h.ctx.chat[0]={...row(opening+'<UpdateVariable>状态</UpdateVariable>',1),
+        extra:{transam_history_window:backup}};
+    await h.handlers.get('chat_changed')();
+    await h.handlers.get('message_received')(0,'first_message');
+    await h.generate();
+    assert.equal(latestRecall(h),undefined);
+    await h.start();
+    await h.generate();
+    const request=requestForOpening(opening);
+    await h.handlers.get('chat_completion_settings_ready')(request);
+    assert.equal(request.messages[1]?.content,opening);
+    assert.match(latestRecall(h).stats.diagnostics,/#0 免正文校验/);
+    assert.deepEqual(h.warnings,[]);
+    assert.equal(h.env.isCardOpening({...first,swipe_id:0,mes:backup.compact}),false);
+    assert.equal(h.env.isCardOpening({...first,swipe_id:0,mes:backup.compact,extra:{}}),false);
+    assert.equal(h.env.isCardOpening({...first,gen_finished:1234}),false);
+});
+
+test('酒馆在首发后展开姓名宏，只在收到回复后为最终开场建图一次',async t=>{
+    const rendered='沈星递给林舟一张船票。';
+    const h=await setup(t,()=>answer(rendered));
+    enableWindow(h);
+    const template='{{char}}递给{{user}}一张船票。';
+    const first=h.ctx.chat[0]={...row(template,1),swipes:[alternative,template],extra:{}};
+    await h.start();
+    await h.generate();
+    first.mes=rendered;
+    await h.receive(0,'edited');
+    const request=requestForOpening(template);
+    await h.handlers.get('chat_completion_settings_ready')(request);
+    assert.equal(request.messages[1]?.content,template);
+    assert.deepEqual(h.warnings,[]);
+    assert.equal(h.requests.length,0);
+    assert.deepEqual(h.facts(),[]);
+    h.ctx.chat.push(row(inline(reply)));
+    await h.receive(2);
+    await h.receive(2);
+    assert.equal(h.requests.length,1);
+    assert.match(h.requests[0].messages[1].content,/沈星递给林舟一张船票/);
+    assert.doesNotMatch(h.requests[0].messages[1].content,/\{\{char\}\}|银钥匙|然后呢|账本/);
+    assert.deepEqual(h.facts(),[rendered,reply]);
+});
+
+test('带宏开场在首次拦截前换页，不能把换页误当成宿主展开',async t=>{
+    const h=await setup(t,assert.fail);
+    enableWindow(h);
+    const template='{{user}}到达了车站。';
+    h.ctx.chat[0]={...row(template),swipes:[template,alternative]};
+    await h.start();
+    Object.assign(h.ctx.chat[0],row(alternative,1));
+    const aborts=[];
+    await h.env.epistemicGraphInterceptor(structuredClone(h.ctx.chat),8192,x=>aborts.push(x),'normal');
+    assert.deepEqual(aborts,[true]);
+    assert.equal(h.requests.length,0);
+    assert.equal(latestRecall(h),undefined);
+});
+
+test('同一开场候选下，条件宏、变量和宿主原位或替换式改写均不检查正文',async t=>{
+    const h=await setup(t,assert.fail);
+    enableWindow(h);
+    h.env.getSettings().realtimeBuildMode='inline';
+    for (const mode of ['conditional','variable','replace','edited','changed-source']) {
+        const template=mode==='conditional'?'{{if flag}}门开了。{{else}}门关着。{{/if}}':'{{getvar::opening}}';
+        const first={...row(template,1),swipes:[alternative,template]};
+        h.ctx.chat=[first];
+        await h.handlers.get('chat_changed')();
+        await h.start();
+        first.mes='门开了。';
+        if (mode==='replace') h.ctx.chat[0]={...first};
+        if (mode==='edited') await h.handlers.get('message_edited')(0);
+        if (mode==='changed-source') first.swipes[1]=reply;
+        await h.handlers.get('message_sent')(1);
+        const aborts=[];
+        await h.env.epistemicGraphInterceptor(structuredClone(h.ctx.chat),8192,x=>aborts.push(x),'normal');
+        assert.deepEqual(aborts,[],mode);
+        const packet=requestForOpening(first.mes);
+        await h.handlers.get('chat_completion_settings_ready')(packet);
+        assert.equal(packet.messages[1]?.content,'门开了。',mode);
+        assert.doesNotMatch(latestRecall(h).stats.diagnostics,/getvar|门开了|flag/);
+    }
+    assert.equal(h.requests.length,0);
+});
+
+test('第 0 楼分段、混入系统指令或摘要时不校验、不补写',async t=>{
+    const h=await setup(t,assert.fail);
+    enableWindow(h);
+    h.env.getSettings().realtimeBuildMode='inline';
+    h.ctx.chat[0]=row(opening+reply);
+    await h.start();
+    for (const mode of ['split','system','summary','gap']) {
+        await h.generate();
+        const packet=requestForOpening(reply);
+        delete packet.messages[1].__taFloor;
+        packet.messages.splice(1,0,{role:mode==='system'?'system':'assistant',content:opening,
+            __taHistoryCompacted:mode==='summary'});
+        if (mode==='gap') packet.messages.splice(2,0,{role:'system',content:'额外提示'});
+        await h.handlers.get('chat_completion_settings_ready')(packet);
+        // Unverified summaries are still filtered by the archive policy.
+        assert.equal(packet.messages.length,mode==='gap'?5:mode==='summary'?3:4,mode);
+    }
+});
+
+test('第 0 楼不依据请求文字推测分支，脚本改写、只剩摘要或预填均放行',async t=>{
+    const h=await setup(t,assert.fail);
+    enableWindow(h);
+    h.env.getSettings().realtimeBuildMode='inline';
+    const first=h.ctx.chat[0]={...row(opening,1),extra:{},send_date:100,
+        swipes:['<正文>'+alternative+'</正文>',opening,opening+reply]};
+    await h.start();
+    for (const mode of ['other','unmarked-other','longer-other','summary','prefill','compacted','changed','generated']) {
+        first.mes=opening;
+        first.gen_finished=mode==='generated'?100:undefined;
+        await h.generate();
+        const request=requestForOpening(mode==='summary'?'<ta_record>'+opening+'</ta_record>':
+            mode==='prefill'?'':mode==='generated'?'改写后的内容':mode==='longer-other'?opening+reply:alternative);
+        if(mode==='unmarked-other') delete request.messages[1].__taFloor;
+        if(mode==='changed') first.mes=reply;
+        if(mode==='compacted') request.messages[1].__taHistoryCompacted=true;
+        request.messages.push({role:'assistant',content:'准备开始写作。'});
+        await h.handlers.get('chat_completion_settings_ready')(request);
+        assert.equal(request.messages.length,['prefill','compacted'].includes(mode)?3:4,mode);
+        assert.equal(latestRecall(h).stats.source,'',mode);
+    }
+    assert.equal(h.warnings.length,0);
+});
+
+test('第 0 楼永久免正文校验，副本缺失、截短、折叠和删楼移位均不会拦截，真实切换仍停止',async t=>{
+    const h=await setup(t,assert.fail);
+    enableWindow(h);
     const first=h.ctx.chat[0]={...row(opening+reply),send_date:101,swipes:[opening+reply,alternative]};
     await h.start();
-    // The host echoes the stop event synchronously and may emit it again.
     h.ctx.stopGeneration=()=>h.handlers.get('generation_stopped')();
-    for (const mode of ['missing','truncated','stale-copy','switched','generated','compacted','wrong-swipe']) {
+    for (const mode of ['missing','truncated','stale-copy','generated','compacted','wrong-swipe','switched']) {
         first.swipe_id=0;
         first.gen_finished=mode==='generated'?12345:null;
         const rows=structuredClone(h.ctx.chat);
@@ -124,17 +316,23 @@ test('清空副本仍核对开场分支，旧候选、正文被截断和挪到 #
         await h.env.epistemicGraphInterceptor(rows,8192,assert.fail,'normal');
         if (mode==='switched') first.swipe_id=1;
         const request=requestForOpening(mode==='truncated'?opening:mode==='stale-copy'?alternative:'');
+        const before=structuredClone(request.messages);
         await h.handlers.get('chat_completion_settings_ready')(request);
-        h.handlers.get('generation_stopped')();
         const entry=latestRecall(h);
-        assert.equal(request.messages.length,0,mode);
-        assert.equal(entry.deliveryStatus,'failed',mode);
+        if (mode!=='switched') {
+            assert.deepEqual(request.messages,before,mode);
+            assert.equal(entry.stats.source,'',mode);
+            continue;
+        }
+        h.handlers.get('generation_stopped')();
+        assert.equal(request.messages.length,0);
+        assert.equal(entry.deliveryStatus,'failed');
         assert.equal(entry.stats.source,'haro');
-        assert.equal(entry.stats.reason,h.warnings.at(-1));
-        assert.match(entry.stats.reason,mode==='switched'?/选中回复发生变化/:/#0 楼/);
+        assert.match(entry.stats.reason,/切换了开场白/);
         assert.match(entry.stats.diagnostics,/哈啰主动拦截 · 请求校验/);
         assert.doesNotMatch(entry.stats.diagnostics,/铜钥匙|银钥匙|林舟|然后呢|provider\.invalid|private-test-key/);
     }
+    assert.equal(h.requests.length,0);
     assert.equal(preRecallStops(h).length,0);
 });
 
@@ -210,40 +408,55 @@ async function timedOpening(t, durations) {
     h.env.getSettings().autoSeedProfileFromLore=true;
     h.ctx.chat.push(player());
     await h.handlers.get('message_sent')(1);
+    await h.generate();
+    await h.handlers.get('chat_completion_settings_ready')(requestForOpening(line));
+    assert.deepEqual(calls,[]);
+    const first=latestRecall(h);
+    assert.doesNotMatch(first.stats.diagnostics,/建图 \d|角色建档/);
+    h.ctx.chat.push(row('<ta_zh>沈星点点头。</ta_zh><ta_graph_delta>{"facts":[],"grants":[],"noNewFacts":true}</ta_graph_delta>'));
+    await h.handlers.get('message_received')(2);
+    await advance(0);
+    assert.deepEqual(calls,[0]);
+    h.ctx.chat.push(player());
+    await h.handlers.get('message_sent')(3);
     const aborts=[];
     const pending=h.env.epistemicGraphInterceptor(structuredClone(h.ctx.chat),8192,value=>aborts.push(value),'normal');
-    return {h,line,pending,advance,calls,aborts};
+    const sendNext=()=>h.handlers.get('chat_completion_settings_ready')({type:'normal',messages:[
+        {role:'system',content:'<ta_rule_core>继续</ta_rule_core>'},
+        {role:'assistant',__taFloor:2,content:h.ctx.chat[2].mes}, {role:'user',__taFloor:3,content:player().mes}
+    ]});
+    return {h,first,sendNext,pending,advance,calls,aborts};
 }
 
-test('首轮计时涵盖建图和串行建档，118 秒后正常召回，与检索耗时分开',async t=>{
-    const {h,line,pending,advance,calls,aborts}=await timedOpening(t,[45000,34000,39000]);
+test('首发不等待，下一轮计时涵盖建图和串行建档，118 秒后正常召回，与检索耗时分开',async t=>{
+    const {h,sendNext,pending,advance,calls,aborts}=await timedOpening(t,[45000,34000,39000]);
     await advance(118000);
     await pending;
-    await h.handlers.get('chat_completion_settings_ready')(requestForOpening(line));
+    await sendNext();
     assert.deepEqual(calls,[0,45000,79000]);
     assert.deepEqual(aborts,[]);
     const entry=latestRecall(h);
     assert.equal(entry.elapsedMs,0);
     assert.match(entry.stats.diagnostics,/已观察耗时 118.00 秒/);
-    assert.match(entry.stats.diagnostics,/建图 45.00 秒\n角色建档 73.00 秒\n记忆检索 0 ms/);
+    assert.match(entry.stats.diagnostics,/建图 45.00 秒\n发送准备 0 ms\n角色建档 73.00 秒\n记忆检索 0 ms/);
     assert.doesNotMatch(entry.stats.diagnostics,/船长|铜钥匙|渡口|private-test-key/);
 });
 
 for (const host of [false,true]) {
     test((host?'宿主停止':'等待超过上限')+'时仅记一次召回前中止，后台收尾后可以重试',async t=>{
-        const {h,pending,advance,calls,aborts}=await timedOpening(t,[45000,40000,45000]);
+        const {h,first,pending,advance,calls,aborts}=await timedOpening(t,[45000,40000,45000]);
         await advance(host?60000:120000);
         if (host) h.handlers.get('generation_stopped')();
         await pending;
         assert.deepEqual(aborts,host?[]:[true]);
-        assert.equal(latestRecall(h),undefined);
+        assert.equal(latestRecall(h).id,first.id);
         const [op]=preRecallStops(h);
-        assert.equal(op.floor,2);
+        assert.equal(op.floor,4);
         assert.equal(op.stats.source,host?'host':'wait_timeout');
         assert.match(op.stats.stop,/角色建档/);
         assert.match(op.stats.diagnostics,host?/角色建档 15.00 秒/:/角色建档 75.00 秒/);
         await advance(130000);
-        assert.equal(latestRecall(h),undefined);
+        assert.equal(latestRecall(h).id,first.id);
         await h.generate();
         assert.deepEqual(calls,[0,45000,85000]);
         assert.equal(preRecallStops(h).length,1);
@@ -252,14 +465,18 @@ for (const host of [false,true]) {
     });
 }
 
-test('建图接口超时写入当轮诊断，但可恢复的开场失败不标成生成中止',async t=>{
+test('开场建图超时仅写入后台操作日志，已收到的首条回复不标成生成中止',async t=>{
     const h=await setup(t,()=>{throw Object.assign(Error('private-body'),{name:'TimeoutError'});});
     await h.start();
     await h.generate();
+    assert.equal(h.requests.length,0);
+    h.ctx.chat.push(row(inline(reply)));
+    await h.receive(2);
     assert.match(h.logs()[0].summary,/请求超时/);
+    assert.deepEqual(h.facts(),[reply]);
+    assert.deepEqual(h.warnings,[]);
     const entry=latestRecall(h);
-    assert.equal(entry.deliveryStatus,'selected');
-    assert.match(entry.stats.diagnostics,/建图 #0 接口超时/);
+    assert.notEqual(entry.deliveryStatus,'failed');
     assert.doesNotMatch(entry.stats.diagnostics,/private-body|主动拦截/);
 });
 
@@ -274,17 +491,17 @@ test('首条用户输入到召回之间切换开场，旧副本不会继续送�
     await h.env.epistemicGraphInterceptor(stale,8192,x=>aborts.push(x),'normal');
     assert.deepEqual(aborts,[true]);
     assert.equal(latestRecall(h),undefined);
-    assert.match(preRecallStops(h)[0].summary,/#0 楼开场白发生变化/);
+    assert.match(preRecallStops(h)[0].summary,/切换了开场白/);
     await h.generate();
     await h.handlers.get('chat_completion_settings_ready')(requestForOpening(alternative));
     assert.equal(latestRecall(h).stats.source,'');
 });
 
 test('角色建档副接口超时后继续按序处理，诊断与主请求的停止来源互不覆盖',async t=>{
-    const {h,line,pending,advance,calls,aborts}=await timedOpening(t,[1000,65000,500]);
+    const {h,sendNext,pending,advance,calls,aborts}=await timedOpening(t,[1000,65000,500]);
     await advance(67000);
     await pending;
-    await h.handlers.get('chat_completion_settings_ready')(requestForOpening(line));
+    await sendNext();
     assert.deepEqual(calls,[0,1000,61000]);
     assert.deepEqual(aborts,[]);
     const failures=h.wandActions.getLogs().entries.filter(e=>e.opType==='api_failed');
@@ -331,12 +548,9 @@ test('开场白浏览、编辑、来回切换和预览请求不建图、不记�
     await h.start();
     await h.handlers.get('message_sent')(1);
     await h.generate();
-    assert.equal(h.requests.length,1);
-    assert.match(h.requests[0].messages[1].content,/银钥匙/);
-    assert.doesNotMatch(h.requests[0].messages[1].content,/铜钥匙|账本|然后呢/);
-    assert.deepEqual(h.facts(),[alternative]);
-    assert.deepEqual([...h.graph.coveredFloors.keys()],[0]);
-    assert.equal(h.wandActions.getLogs().entries.filter(e=>e.opType==='ingest').length,1);
+    assert.equal(h.requests.length,0);
+    assert.deepEqual(h.facts(),[]);
+    assert.equal(h.graph.coveredFloors.size,0);
     const packet={type:'normal',messages:[{role:'system',content:'<ta_rule_core>开场</ta_rule_core>'},
         {role:'assistant',__taFloor:0,content:alternative}, {role:'user',__taFloor:1,content:player().mes}]};
     await h.handlers.get('chat_completion_settings_ready')(packet);
@@ -347,9 +561,13 @@ test('开场白浏览、编辑、来回切换和预览请求不建图、不记�
     await h.handlers.get('generation_ended')();
     assert.deepEqual(h.facts(),[alternative,reply]);
     assert.equal(h.requests.length,1);
+    assert.match(h.requests[0].messages[1].content,/银钥匙/);
+    assert.doesNotMatch(h.requests[0].messages[1].content,/铜钥匙|账本|然后呢/);
+    assert.ok(h.graph.coveredFloors.has(0));
+    assert.equal(h.wandActions.getLogs().entries.filter(e=>e.opType==='ingest' && e.floor===0).length,1);
 });
 
-test('宿主漏发收楼或发送通知时，首次正式生成前处理已选内联开场，重试和重载不重复', async t => {
+test('宿主漏发收楼或发送通知时，重试和重载后仍只在首次收到回复时处理内联开场', async t => {
     const h = await setup(t,()=>answer(opening));
     h.ctx.chat[0]=row(inline(alternative),1);
     await h.handlers.get('chat_changed')();
@@ -357,10 +575,18 @@ test('宿主漏发收楼或发送通知时，首次正式生成前处理已选�
     assert.equal(h.graph.events.size,0);
     h.ctx.chat.push(player());
     await h.generate();
-    assert.deepEqual(h.facts(),[alternative]);
+    assert.deepEqual(h.facts(),[]);
+    h.handlers.get('generation_stopped')();
     await h.generate();
+    await h.handlers.get('generation_ended')();
     await h.handlers.get('chat_changed')();
     await h.generate();
+    assert.deepEqual(h.facts(),[]);
+    h.ctx.chat.push(row('她点头。'));
+    await h.handlers.get('generation_ended')();
+    await h.drain();
+    assert.deepEqual(h.facts(),[alternative]);
+    await h.receive(2);
     assert.deepEqual(h.facts(),[alternative]);
     assert.equal(h.requests.length,0);
     assert.equal(h.wandActions.getLogs().entries.filter(e=>e.opType==='ingest').length,1);
@@ -387,26 +613,43 @@ test('角色卡正则移除开场选择器后可以首发，准备过程中另�
     h.ctx.chat[0]=row(opening);
     await h.handlers.get('chat_completion_settings_ready')(stale);
     assert.equal(stale.messages.length,0);
-    assert.match(h.warnings[0],/#0 楼.*发生变化/);
+    assert.match(h.warnings[0],/切换了开场白/);
 });
 
-test('首发等待开场建图落定，副接口返回错误可继续玩，同一次首发不自动重试', {timeout:5000}, async t => {
+test('首发和收楼不等副接口，联动分析等待收尾，开场失败不丢本轮，手动重试可恢复', {timeout:5000}, async t => {
     const response=Promise.withResolvers(), started=Promise.withResolvers();
-    const h=await setup(t,()=>{started.resolve();return response.promise;});
-    h.ctx.chat.push(player());
-    const sent=h.handlers.get('message_sent')(1);
+    const h=await setup(t,(_,n)=>{
+        if(n===1){started.resolve();return response.promise;}
+        return answer(opening);
+    });
+    await h.start();
+    await h.generate();
+    assert.equal(h.requests.length,0);
+    h.ctx.chat.push(row(inline(reply)));
+    await h.handlers.get('message_received')(2);
     await started.promise;
-    await sent;
-    const prompt=h.generate();
-    await new Promise(resolve=>setImmediate(resolve));
-    assert.equal(h.wandActions.getLogs().entries.length,0);
+    await h.handlers.get('message_received')(2);
+    await h.handlers.get('generation_ended')();
+    assert.deepEqual(h.facts(),[]);
+    let done=false;
+    const ready=h.env.window.__haroMemory__.prepareAnalysis(h.ctx.chatId).then(ok=>{done=true;return ok;});
+    await flush();
+    assert.equal(done,false);
     response.resolve(Response.json({error:{}},{status:429}));
-    await prompt;
+    await h.drain();
+    assert.equal(await ready,true);
+    assert.deepEqual(h.facts(),[reply]);
     assert.equal(h.requests.length,1);
     assert.equal(h.failures()[0]?.floor,0);
-    assert.equal(h.warnings.length,1);
-    assert.match(h.warnings[0],/429/);
-    assert.ok(h.wandActions.getLogs().entries.some(e=>e.kind==='recall'));
+    assert.equal(h.warnings.length,0);
+    assert.match(h.logs()[0].summary,/429/);
+    h.ctx.chat.push(player());
+    await h.generate();
+    assert.equal(h.requests.length,1);
+    assert.equal(h.wandActions.retrySilentFailures(),1);
+    await h.drain();
+    assert.deepEqual(h.facts().sort(),[opening,reply].sort());
+    assert.equal(h.failures().length,0);
 });
 
 test('首发后删除用户消息回到选择阶段，会取消旧提取，换页不自动重启', {timeout:5000}, async t => {
@@ -417,8 +660,10 @@ test('首发后删除用户消息回到选择阶段，会取消旧提取，换�
     });
     h.ctx.chat.push(player());
     await h.handlers.get('message_sent')(1);
+    h.ctx.chat.push(row('她点头。'));
+    await h.handlers.get('message_received')(2);
     const signal=await started.promise;
-    h.ctx.chat.pop();
+    h.ctx.chat.splice(1);
     await h.handlers.get('message_deleted')(1);
     assert.ok(signal.aborted);
     response.resolve(answer(opening));
@@ -429,9 +674,112 @@ test('首发后删除用户消息回到选择阶段，会取消旧提取，换�
     assert.deepEqual(h.facts(),[]);
     assert.equal(h.requests.length,1);
     assert.equal(h.wandActions.getLogs().entries.length,count);
-    await h.start();
+    await h.play();
     assert.equal(h.requests.length,2);
     assert.deepEqual(h.facts(),[alternative]);
+});
+
+test('流式失败占位、空楼、系统和工具消息不触发开场，不会提前消耗回复回执', async t => {
+    const h=await setup(t,()=>answer(opening));
+    await h.start();
+    await h.generate();
+    for (const invalid of [row('   '),row('...'),{...row('占位'),is_system:true},
+        {...row('工具'),extra:{tool_invocations:[{}]}}]) {
+        h.ctx.chat[2]=invalid;
+        await h.receive(2);
+        assert.equal(h.requests.length,0);
+        assert.equal(h.graph.events.size,0);
+    }
+    h.ctx.chat[2]=row(inline(reply));
+    await h.handlers.get('generation_ended')();
+    await h.drain();
+    assert.deepEqual(h.facts(),[opening,reply]);
+    assert.equal(h.requests.length,1);
+});
+
+test('三红忙时开场和首条回复一起等待，恢复后两个副接口只按顺序各发一次', {timeout:5000}, async t => {
+    const started=Promise.withResolvers(), response=Promise.withResolvers();
+    const h=await setup(t,(_,n)=>{
+        if (n===1) { started.resolve();return response.promise; }
+        return answer(reply);
+    });
+    await h.start();
+    await h.generate();
+    h.env.__taBridge__.busy=true;
+    h.ctx.chat.push(row('<ta_zh>'+reply+'</ta_zh>'));
+    await h.receive(2);
+    assert.equal(h.requests.length,0);
+    assert.deepEqual(h.facts(),[]);
+    h.env.__taBridge__.busy=false;
+    const ready=h.env.window.__haroMemory__.prepareAnalysis(h.ctx.chatId);
+    await started.promise;
+    await h.handlers.get('generation_ended')();
+    await h.handlers.get('message_received')(2);
+    assert.equal(h.requests.length,1);
+    assert.match(h.requests[0].messages[1].content,/铜钥匙/);
+    assert.doesNotMatch(h.requests[0].messages[1].content,/账本|然后呢/);
+    response.resolve(answer(opening));
+    await h.drain();
+    assert.equal(await ready,true);
+    assert.deepEqual(h.facts(),[opening,reply]);
+    assert.equal(h.requests.length,2);
+    assert.match(h.requests[1].messages[1].content,/账本/);
+    assert.match(h.requests[1].messages[1].content,/然后呢/);
+});
+
+test('开场建图期间切聊，旧结果不串入新聊天，切回后按指纹恢复内联回复', {timeout:5000}, async t => {
+    const started=Promise.withResolvers(), response=Promise.withResolvers();
+    const h=await setup(t,(_,n,signal)=>{
+        if (n===1) {started.resolve(signal);return response.promise;}
+        return answer(opening);
+    });
+    const storage=vm.runInNewContext('storage',h.env);
+    const saved=new Map();
+    t.mock.method(storage,'saveGraphWithUid',async(id,uid,data)=>{saved.set(id,structuredClone(data));return true;});
+    t.mock.method(storage,'loadGraph',async id=>structuredClone(saved.get(id)));
+    await h.start();
+    await h.generate();
+    h.ctx.chat.push(row(inline(reply)));
+    await h.handlers.get('message_received')(2);
+    const signal=await started.promise;
+    const old={chatId:h.ctx.chatId,chat:h.ctx.chat,chatMetadata:h.ctx.chatMetadata};
+    const marker=saved.get(old.chatId)._pendingRealtime;
+    assert.equal(marker[0]?.afterOpening?.floor,2);
+    assert.doesNotMatch(JSON.stringify(marker),/账本|铜钥匙|然后呢/);
+    Object.assign(h.ctx,{chatId:'different',chat:[row(alternative)],chatMetadata:{}});
+    await h.handlers.get('chat_changed')();
+    assert.ok(signal.aborted);
+    response.resolve(answer(opening));
+    await flush();
+    assert.deepEqual(h.facts(),[]);
+    Object.assign(h.ctx,old);
+    await h.handlers.get('chat_changed')();
+    await h.drain();
+    assert.deepEqual(h.facts(),[opening,reply]);
+    assert.equal(saved.get(old.chatId)._pendingRealtime.length,0);
+    await h.handlers.get('chat_changed')();
+    await h.drain();
+    assert.equal(h.requests.length,2);
+    assert.deepEqual(h.facts(),[opening,reply]);
+});
+
+test('开场提取期间首条回复换页并编辑，只在开场之后处理最终版本', {timeout:5000}, async t => {
+    const started=Promise.withResolvers(), response=Promise.withResolvers();
+    const h=await setup(t,()=>{started.resolve();return response.promise;});
+    await h.start();
+    await h.generate();
+    h.ctx.chat.push(row(inline(reply)));
+    await h.handlers.get('message_received')(2);
+    await started.promise;
+    h.ctx.chat[2]=row(inline('沈星打开了门。'),1);
+    await h.handlers.get('message_swiped')(2);
+    h.ctx.chat[2].mes=inline(alternative);
+    await h.handlers.get('message_edited')(2);
+    assert.deepEqual(h.facts(),[]);
+    response.resolve(answer(opening));
+    await h.drain();
+    assert.deepEqual(h.facts(),[opening,alternative]);
+    assert.equal(h.requests.length,1);
 });
 
 test('宿主仅通知新回复时也先处理选定开场，保留后续楼的缺段拦截', async t => {
@@ -457,7 +805,7 @@ test('开局首发后仍能修改已使用的分支，完整内联的后续楼�
     const h = await setup(t, (body,n) => body.max_tokens < 2000
         ? ok('', 'length', {reasoning_content:'...'})
         : answer(n === 1 ? opening : alternative));
-    await h.start();
+    await h.play();
     assert.deepEqual(h.facts(), [opening]);
     assert.equal(h.requests.length,1);
     const wire = h.requests[0];
@@ -470,8 +818,8 @@ test('开局首发后仍能修改已使用的分支，完整内联的后续楼�
     h.ctx.chat[0] = row('<ta_zh>'+alternative+'</ta_zh>',1);
     await h.receive(0,'swiped');
     assert.deepEqual(h.facts(),[alternative]);
-    h.ctx.chat.push(row('<ta_zh>'+reply+'</ta_zh><ta_graph_delta>'+JSON.stringify(payload(reply))+'</ta_graph_delta>'));
-    await h.receive(2);
+    h.ctx.chat.push(player(),row(inline(reply)));
+    await h.receive(4);
     assert.deepEqual(h.facts(),[alternative,reply]);
     assert.equal(h.requests.length,2);
     assert.equal(h.warnings.length,0);
@@ -484,7 +832,7 @@ test('兼容接口将推理夹在可见内容中时，只解析最终建图结�
     const h = await setup(t,(_,n)=>ok(n===1
         ? '<think>'+draft+'</think>\n'+JSON.stringify(payload(opening))
         : [{type:'reasoning',text:draft},{type:'text',text:JSON.stringify(payload(alternative))}]));
-    await h.start();
+    await h.play();
     assert.deepEqual(h.facts(),[opening]);
     h.ctx.chat[0]=row(alternative,1);
     await h.receive(0,'swiped');
@@ -510,12 +858,11 @@ for (const [label, response, reason] of [
 ]) {
     test('开场副接口异常 · '+label+'，仅显示安全原因，手动重试恢复且不重复', async t => {
         const h=await setup(t,(body,n)=>n === 1 ? response() : answer(opening));
-        await h.start();
+        await h.play();
         const failure=h.failures()[0];
         assert.equal(failure?.floor,0);
         assert.match(failure.reason,reason);
-        assert.equal(h.warnings.length,1);
-        assert.ok(h.warnings[0].includes(failure.reason));
+        assert.equal(h.warnings.length,0);
         assert.equal(h.logs()[0]?.floor,0);
         assert.equal(h.logs()[0]?.summary,failure.reason);
         assert.doesNotMatch(JSON.stringify([h.failures(),h.warnings,h.logs()]),
@@ -536,10 +883,10 @@ test('开场写入异常与请求失败分开报告，不会把未保存的楼�
     const h=await setup(t,()=>answer(opening));
     const stub=t.mock.method(h.graph,'ingestEvent', async()=>{throw Error('Failed to fetch '+secret);});
     h.env.console={...console,error(){}};
-    await h.start();
+    await h.play();
     assert.match(h.failures()[0].reason,/本地图谱写入失败/);
     assert.equal(h.graph.coveredFloors.size,0);
-    assert.doesNotMatch(h.warnings[0],/网络|private-response/);
+    assert.doesNotMatch(h.warnings.join(""),/网络|private-response/);
     stub.mock.restore();
     assert.equal(h.wandActions.retrySilentFailures(),1);
     await h.drain();
@@ -556,7 +903,7 @@ test('开场保存异常保留错误提示且不重复写入，手动重试后�
         if(data.facts.length && ++writes===1) throw Error(secret);
         return true;
     });
-    await h.start();
+    await h.play();
     assert.equal(writes,1);
     assert.match(h.failures()[0].reason,/本地图谱保存失败/);
     assert.doesNotMatch(JSON.stringify(h.logs()),/private-response/);
@@ -575,6 +922,8 @@ test('切换开场白会取消旧请求，晚到的错误不覆盖新分支或�
     });
     h.ctx.chat.push(player());
     await h.handlers.get('message_sent')(1);
+    h.ctx.chat.push(row('她点头。'));
+    await h.handlers.get('message_received')(2);
     const signal=await started.promise;
     h.ctx.chat[0]=row(alternative,1);
     await h.receive(0,'swiped');
@@ -598,7 +947,7 @@ test('开场局部补缺被截断时保留已核实的事实，重试只补缺�
         }));
     });
     h.ctx.chat[0]=row(opening+second);
-    await h.start();
+    await h.play();
     assert.deepEqual(h.facts(),[opening]);
     const original=[...h.graph.facts.keys()][0];
     assert.equal(h.graph.coveredFloors.has(0),false);
@@ -618,7 +967,7 @@ test('开场诊断记录实际预算、模型、用量和失败阶段，手动�
         choices:[{finish_reason:'length',message:{content:'',reasoning_content:secret}}],
         usage:{prompt_tokens:2055,completion_tokens:4096,completion_tokens_details:{reasoning_tokens:4096}}
     }):answer(opening));
-    await h.start();
+    await h.play();
     const info=h.logs()[0]?.stats?.diagnostics;
     for (const term of ['整楼提取','接口响应','fixture','上限 4096','HTTP 200','结束原因 length','输入 2055','输出 4096','其中思考 4096','耗时','1/1']) {
         assert.ok(info.includes(term),term);
@@ -642,7 +991,7 @@ test('接口错误只带允许的参数和错误码，杜绝回显地址、密�
     const h=await setup(t,()=>Response.json({error:{code:'unsupported_parameter',param:'max_tokens',message:secret}},
         {status:400}));
     h.env.getSettings().summaryApi.model='private-test-key';
-    await h.start();
+    await h.play();
     const info=h.logs()[0].stats.diagnostics;
     assert.match(info,/HTTP 400.*unsupported_parameter.*max_tokens/);
     assert.doesNotMatch(info,/private-response|private-test-key|provider\.invalid/);
@@ -652,7 +1001,7 @@ test('长开场同一次提取只写一份诊断，保留各段用量与部分�
     const h=await setup(t,(_,n)=>n===1?answer(opening):Response.json({error:{message:secret}},
         {status:429,headers:{'Retry-After':'3'}}));
     h.ctx.chat[0]=row(opening+'远处的落日。'.repeat(800));
-    await h.start();
+    await h.play();
     const records=h.wandActions.getLogs().entries.filter(e=>e.stats?.diagnostics);
     assert.equal(records.length,1);
     const info=records[0].stats.diagnostics;
@@ -685,20 +1034,21 @@ test('开场、手动重试、后续后台建图和连接测试使用各自的�
     const h=await setup(t,(_,n)=>n===1?ok('', 'length'):answer(n===2?opening:reply));
     const api=h.env.getSettings().summaryApi;
     Object.assign(api,{model:'qwen3',disableThinking:true});
-    await h.start();
+    await h.play();
     assert.equal(h.requests[0].enable_thinking,false);
     assert.match(h.logs()[0].stats.diagnostics,/请求关闭思考.*enable_thinking/);
     api.thinkingParam='thinking';
     assert.equal(h.wandActions.retrySilentFailures(),1);
     await h.drain();
     assert.deepEqual(h.requests[1].thinking,{type:'disabled'});
+    h.ctx.chat.push(player());
     await h.generate();
     const story={type:'normal',messages:[{role:'user',content:player().mes}],thinking:{type:'enabled'}};
     await h.handlers.get('chat_completion_settings_ready')(story);
     assert.deepEqual(story.thinking,{type:'enabled'});
     assert.equal(story.enable_thinking,undefined);
     h.ctx.chat.push(row('<ta_zh>'+reply+'</ta_zh>'));
-    await h.receive(2);
+    await h.receive(4);
     assert.deepEqual(h.requests[2].thinking,{type:'disabled'});
     await h.wandActions.testSummary({...api,thinkingParam:'reasoning_effort'});
     assert.equal(h.requests[3].reasoning_effort,'none');
