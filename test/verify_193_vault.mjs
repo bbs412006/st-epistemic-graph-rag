@@ -240,3 +240,52 @@ test('设置面板保存、重开、加载命名档和清空输出上限，不�
     assert.equal(String(field('maxOutputTokens').value),'8192');
     assert.equal(saved().summaryApi.savedApiKey,'fixture-key');
 });
+
+test('建图思考开关只在总结卡片出现，按协议切换参数并随自定义档保存',async()=>{
+    const {uiSandbox,field,click,save,saved,profile}=await fixture();
+    function reopen(){
+        uiSandbox.toggleMemoryCenter();
+        uiSandbox.openMemoryCenter('settings');
+        for (const key of ['mode','apiFormat']) field(key).value=field(key).querySelector('option[selected]').value;
+        uiSandbox.updateApiVisibility(field('mode').closest('.egm-api'));
+    }
+    const state=key=>uiSandbox.root().querySelector('[data-state="'+key+'"]');
+    const change=async(key,value)=>{
+        const el=field(key);
+        if (typeof value==='boolean') el.checked=value;
+        else el.value=value;
+        await uiSandbox.root().dispatch('input',el);
+        await uiSandbox.root().dispatch('change',el);
+    };
+    await save({...provider('graph'),model:'qwen3',apiKey:'sample-key',rememberDirect:true});
+    reopen();
+    assert.equal(uiSandbox.root().querySelector('[data-api="vector"] [data-field="disableThinking"]'),null);
+    assert.equal(field('disableThinking').checked,false);
+    assert.equal(state('thinkingSelector').hidden,true);
+    await change('disableThinking',true);
+    assert.equal(state('thinkingSelector').hidden,false);
+    assert.match(state('thinkingHint').textContent,/enable_thinking/);
+    await change('thinkingParam','chat_template_kwargs');
+    await click('save');
+    assert.equal(saved().summaryApi.disableThinking,true);
+    assert.equal(saved().summaryApi.thinkingParam,'chat_template_kwargs');
+    assert.equal(saved().summaryApi.savedApiKey,'sample-key');
+    await profile('save','本地模型');
+    reopen();
+    assert.equal(field('disableThinking').checked,true);
+    assert.equal(field('thinkingParam').value,'chat_template_kwargs');
+    await change('apiFormat','google');
+    await change('model','gemini-3-flash-preview');
+    assert.equal(field('thinkingParam').value,'auto');
+    assert.match(state('thinkingHint').textContent,/降低.*MINIMAL/);
+    await change('disableThinking',false);
+    assert.equal(state('thinkingSelector').hidden,true);
+    await click('save');
+    assert.equal(saved().summaryApi.disableThinking,undefined);
+    assert.equal(saved().summaryApi.thinkingParam,undefined);
+    field('savedProvider').value='本地模型';
+    await click('provider-load');
+    assert.equal(field('disableThinking').checked,true);
+    assert.equal(field('thinkingParam').value,'chat_template_kwargs');
+    assert.match(state('thinkingHint').textContent,/chat_template_kwargs/);
+});

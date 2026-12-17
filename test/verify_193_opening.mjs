@@ -450,3 +450,29 @@ test('连接测试记录本次草稿上限，错误诊断不保存服务商返�
     assert.deepEqual(h.requests.map(r=>r.max_tokens),[7168,7168]);
     assert.equal(h.env.getSettings().summaryApi.maxOutputTokens,undefined);
 });
+
+test('开场、手动重试、后续后台建图和连接测试使用各自的思考参数，正文请求保持原样',async t=>{
+    const h=await setup(t,(_,n)=>n===1?ok('', 'length'):answer(n===2?opening:reply));
+    const api=h.env.getSettings().summaryApi;
+    Object.assign(api,{model:'qwen3',disableThinking:true});
+    await h.start();
+    assert.equal(h.requests[0].enable_thinking,false);
+    assert.match(h.logs()[0].stats.diagnostics,/请求关闭思考.*enable_thinking/);
+    api.thinkingParam='thinking';
+    assert.equal(h.wandActions.retrySilentFailures(),1);
+    await h.drain();
+    assert.deepEqual(h.requests[1].thinking,{type:'disabled'});
+    await h.generate();
+    const story={type:'normal',messages:[{role:'user',content:player().mes}],thinking:{type:'enabled'}};
+    await h.handlers.get('chat_completion_settings_ready')(story);
+    assert.deepEqual(story.thinking,{type:'enabled'});
+    assert.equal(story.enable_thinking,undefined);
+    h.ctx.chat.push(row('<ta_zh>'+reply+'</ta_zh>'));
+    await h.receive(2);
+    assert.deepEqual(h.requests[2].thinking,{type:'disabled'});
+    await h.wandActions.testSummary({...api,thinkingParam:'reasoning_effort'});
+    assert.equal(h.requests[3].reasoning_effort,'none');
+    assert.equal(h.requests[3].thinking,undefined);
+    assert.equal(h.requests.length,4);
+    assert.equal(api.thinkingParam,'thinking');
+});

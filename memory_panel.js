@@ -62,7 +62,8 @@ function themeLabelById(id) {
 
 function apiBriefText(kind, config = {}, state = {}) {
     const vector = kind === 'vector';
-    const limit = !vector && config.maxOutputTokens ? ` · 上限 ${config.maxOutputTokens}` : '';
+    const limit = (!vector && config.maxOutputTokens ? ` · 上限 ${config.maxOutputTokens}` : '') +
+        (!vector && config.disableThinking ? ' · 建图限制思考' : '');
     const mode = config?.mode || (vector ? 'disabled' : 'tavern');
     if (mode === 'disabled') return '未启用（免配置）';
     if (mode === 'tavern') return '复用酒馆当前主模型' + limit;
@@ -294,7 +295,18 @@ function apiFields(kind, title, config = {}, snap = {}) {
         </select>
         </div>
       </div>
-      ${!vector ? `<label class="egm-field egm-output-limit">
+      ${!vector ? `<div class="egm-thinking-options">
+        <label class="egm-pref-row">
+          <span>建图时关闭思考<small>仅用于后台建图、回填和单角色补缺。正文和召回评分保持原设置。</small></span>
+          <input type="checkbox" data-field="disableThinking" ${config.disableThinking === true ? 'checked' : ''}>
+        </label>
+        <label class="egm-field" data-state="thinkingSelector" hidden>
+          <span>思考参数</span>
+          <select class="text_pole" aria-label="思考参数" data-field="thinkingParam" data-initial="${escapeHtml(config.thinkingParam || 'auto')}"></select>
+        </label>
+        <small class="egm-hint-text" data-state="thinkingHint" hidden></small>
+      </div>
+      <label class="egm-field egm-output-limit">
         <span>单次最大输出（tokens）</span>
         <input class="text_pole" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off"
             data-field="maxOutputTokens" placeholder="留空使用各任务默认值" value="${escapeHtml(String(config.maxOutputTokens ?? ''))}">
@@ -1731,7 +1743,7 @@ function settingsTabHtml(state = {}) {
       <section class="egm-settings-card">
         <h3 class="egm-section-title">模型接口设置</h3>
         <div class="egm-apis">
-          ${apiFields('summary', '回填总结接口', state.summaryApi, state)}
+          ${apiFields('summary', '建图与回填接口', state.summaryApi, state)}
           ${apiFields('vector', '同义词向量增强（可选）', state.vectorApi, state)}
         </div>
       </section>
@@ -1810,7 +1822,7 @@ function logsTabHtml(state = {}) {
               <input type="checkbox" data-config-field="autoApplyJudgeFeedback" ${s.autoApplyJudgeFeedback !== false ? 'checked' : ''}>
               评分后自动闭环反哺（学词+降噪）
             </label>
-            <span class="egm-ta-pill is-info" data-state="judgeModelBadge">裁判模型：${escapeHtml(judge.modelLabel || '复用回填总结接口')}${judge.isTavernMain ? '（主模型仅支持手动点击）' : ''}</span>
+            <span class="egm-ta-pill is-info" data-state="judgeModelBadge">裁判模型：${escapeHtml(judge.modelLabel || '复用建图与回填接口')}${judge.isTavernMain ? '（主模型仅支持手动点击）' : ''}</span>
           </div>
           <div class="egm-ta-pills egm-logs-summary" data-state="logsSummary"></div>
           <div class="egm-filter-pills" role="group" aria-label="评分筛选">
@@ -1931,6 +1943,10 @@ function draft(kind) {
     const config = { mode: value('mode') };
     if (kind === 'summary') {
         config.profileId = value('profileId');
+        if (section.querySelector('[data-field="disableThinking"]')?.checked) {
+            config.disableThinking = true;
+            if (config.mode === 'openai-compatible') config.thinkingParam = value('thinkingParam') || 'auto';
+        }
         const limit = value('maxOutputTokens').trim();
         if (limit) config.maxOutputTokens = limit;
         const prefix = value('customSystemPrefix').trim();
@@ -1954,8 +1970,44 @@ function draft(kind) {
     return config;
 }
 
+function updateThinkingOptions(section, preferred) {
+    const field = name => section.querySelector(`[data-field="${name}"]`);
+    const toggle = field('disableThinking');
+    if (!toggle) return;
+    const selector = section.querySelector('[data-state="thinkingSelector"]');
+    const hint = section.querySelector('[data-state="thinkingHint"]');
+    const select = field('thinkingParam');
+    const custom = field('mode').value === 'openai-compatible';
+    selector.hidden = !toggle.checked || !custom;
+    hint.hidden = !toggle.checked;
+    if (!toggle.checked) return;
+    if (!custom) {
+        hint.textContent = '由酒馆按本次请求转接。部分宿主和模型不支持关闭，使用自定义副 API 可手动选择参数。';
+        return;
+    }
+    const plan = actions.graphThinkingPlan({
+        apiFormat:field('apiFormat').value, baseUrl:field('baseUrl').value, model:field('model').value,
+        thinkingParam:preferred ?? (select.value || select.dataset.initial)
+    });
+    const format = plan.native ? 'google' : 'openai';
+    const changed = select.dataset.format !== format;
+    if (changed) {
+        select.innerHTML = '<option value="auto">自动适配（推荐）</option>' +
+            plan.options.map(o => `<option value="${o.value}" data-description="${escapeHtml(o.parameter)}">${escapeHtml(o.name)}</option>`).join('');
+        select.dataset.format = format;
+    }
+    if (changed || select.value !== plan.selected) {
+        select.value = plan.selected;
+        choices?.refresh();
+    }
+    const text = (plan.minimum ? '仅降低思考强度' : '请求关闭思考') + ' · ' + plan.field +
+        '。' + (plan.minimum ? '仍会消耗思考额度。' : '实际效果取决于服务商。');
+    if (hint.textContent !== text) hint.textContent = text;
+}
+
 function updateApiVisibility(section) {
     if (!section) return;
+    updateThinkingOptions(section);
     const mode = section.querySelector('[data-field="mode"]')?.value;
     const custom = section.querySelector('[data-config="custom"]');
     const profile = section.querySelector('[data-config="profile"]');
@@ -3733,6 +3785,10 @@ async function handleClick(event) {
                     if(op==='load') {
                         const cfg=state[kind+'Api'];
                         for(const key of ['mode','baseUrl','model','apiFormat','customSystemPrefix','maxOutputTokens']) if(field(key)) field(key).value=cfg[key] || (key==='apiFormat'?'auto':'');
+                        if (field('disableThinking')) {
+                            field('disableThinking').checked = cfg.disableThinking === true;
+                            updateThinkingOptions(section, cfg.thinkingParam || 'auto');
+                        }
                         for(const [key,val] of [['rememberDirect', rememberDirectChecked(cfg)],['clearKey',false]]) if(field(key)) field(key).checked=Boolean(val);
                         if(field('apiKey')) field('apiKey').value='';
                         updateApiVisibility(section);
@@ -3756,6 +3812,8 @@ async function handleClick(event) {
             if (field('apiFormat')) field('apiFormat').value = cfg.apiFormat || 'auto';
             if (field('baseUrl')) field('baseUrl').value = cfg.baseUrl || '';
             if (field('model')) field('model').value = cfg.model || '';
+            // An imported endpoint may use a different provider dialect.
+            updateThinkingOptions(section, 'auto');
             // 无论导入配置是否带 Key，都必须覆写表单输入框，避免残留上一服务商草稿凭证
             if (field('apiKey')) field('apiKey').value = cfg.apiKey || '';
             // Respect the user's persistence choice. A keyless import must
@@ -4672,6 +4730,7 @@ function bindPanel() {
                 if (selectedModel) {
                     const modelInput = api.querySelector('[data-field="model"]');
                     if (modelInput) modelInput.value = selectedModel;
+                    updateThinkingOptions(api);
                     if (kind === 'summary' || kind === 'vector') apiDirty[kind] = true;
                     const resNode = api.querySelector('[data-api-result]');
                     if (resNode) resNode.textContent = '';
@@ -4758,6 +4817,7 @@ function bindPanel() {
             if (target.value.trim()) api.querySelector('[data-field="clearKey"]').checked = false;
         }
         const kind = api.dataset.api;
+        if (target.matches('[data-field="model"], [data-field="baseUrl"]')) updateThinkingOptions(api);
         if (kind === 'summary' || kind === 'vector') apiDirty[kind] = true;
         else { apiDirty.summary = true; apiDirty.vector = true; }
         const pill = api.querySelector('[data-state="apiPill"]');
@@ -6025,7 +6085,7 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
     }
     if (judgeStopBtn) judgeStopBtn.hidden = !judgeBusy;
     if (judgeModelBadge) {
-        judgeModelBadge.textContent = `裁判模型：${judgeState.modelLabel || '复用回填总结接口'}${judgeState.isTavernMain ? '（主模型仅支持手动点击）' : ''}`;
+        judgeModelBadge.textContent = `裁判模型：${judgeState.modelLabel || '复用建图与回填接口'}${judgeState.isTavernMain ? '（主模型仅支持手动点击）' : ''}`;
     }
     if (judgeProgressNode) {
         const judgeProgressText = judgeState.progress || judgeState.note || '';
@@ -6443,6 +6503,12 @@ function refreshPanel(panel, state) {
         if (input && document.activeElement !== input && !apiDirty.summary) {
             input.value = String(state.summaryApi?.[key] ?? '');
         }
+    }
+    const summary = panel.querySelector('[data-api="summary"]');
+    const thinking = summary?.querySelector('[data-field="disableThinking"]');
+    if (thinking && !apiDirty.summary && document.activeElement !== thinking) {
+        thinking.checked = state.summaryApi?.disableThinking === true;
+        updateThinkingOptions(summary, state.summaryApi?.thinkingParam || 'auto');
     }
     for (const kind of ['summary', 'vector']) {
         const status = panel.querySelector(`[data-api="${kind}"] [data-state="keyStatus"]`);

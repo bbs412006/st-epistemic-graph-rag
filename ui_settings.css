@@ -205,6 +205,20 @@
     overflow-wrap: anywhere;
     line-height: 1.45;
 }
+#eg-memory-panel .egm-thinking-options {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    padding: 4px 10px;
+    border: 1px solid var(--egm-line);
+    border-radius: 10px;
+    background: linear-gradient(110deg, color-mix(in srgb, var(--egm-accent) 8%, transparent), transparent);
+}
+#eg-memory-panel .egm-thinking-options .egm-choice-trigger { width: 100%; }
+#eg-memory-panel .egm-thinking-options [data-state="thinkingHint"] {
+    padding-bottom: 5px;
+    overflow-wrap: anywhere;
+}
 #eg-memory-panel [data-tabpanel="settings"] .egm-provider-actions {
     display: grid;
     grid-template-columns: 1fr .6fr 1fr;

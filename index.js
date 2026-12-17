@@ -79,7 +79,7 @@ import {
     formatBackfillSkipSummary
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
-import { generateSummary, normalizeProviderConfig, resolveProviderApiFormat, setSessionApiKey, getSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, buildBackfillSystemPrompt, readTransAmSummaryApiConfig } from './provider_api.js';
+import { generateSummary, normalizeProviderConfig, resolveProviderApiFormat, graphThinkingPlan, setSessionApiKey, getSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, buildBackfillSystemPrompt, readTransAmSummaryApiConfig } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
 import {
@@ -974,6 +974,7 @@ function apiDiagnosticLines(info) {
         info.providerCode, info.parameter && '参数 '+info.parameter,
         Number.isSafeInteger(info.retryAfterMs) && '建议等待 '+Math.ceil(info.retryAfterMs/1000)+' 秒'];
     const lines = [fields,request,response].map(row=>row.filter(Boolean).join(' · ')).filter(Boolean);
+    if (info.thinking) lines.push(info.thinking);
     lines.push(usage.length ? '用量（tokens） '+usage.join(' · ') : '未取得 token 用量');
     if (info.result) lines.push(info.result);
     if (info.finish === 'length' || info.finish === 'MAX_TOKENS' || info.finish === 'max_tokens') {
@@ -1096,7 +1097,7 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
         try {
             job.stage = 'request';
             const output = await boundedTurnWait(generateSummary(settings.summaryApi, {
-                systemPrompt,prompt,responseLength,requireComplete:true,signal:controller?.signal,timeoutMs,diagnostics
+                systemPrompt,prompt,responseLength,graphBuild:true,requireComplete:true,signal:controller?.signal,timeoutMs,diagnostics
             },ctx), timeoutMs,controller?.signal,() => controller?.abort());
             if (!active()) return null;
             job.stage = 'validate';
@@ -5012,7 +5013,7 @@ async function startBackfill(mode = 'gap') {
         const prompt = `${anchorHeader}${trackingHint}${graph.activePersonaId ? backfillPersonaHint(graph,targetBatch) : ''}\nKnown memory owners (reuse names, do not invent knowledge): ${JSON.stringify(roster)}\nAuthor-excluded memory owners (do not register or grant): ${JSON.stringify(excluded)}\n\n${rawPrompt}`;
         return traceApiCall(escaped ? '回填重试' : '回填提取', ctx, async diagnostics => {
             const raw = await generateSummary(apiCfg, {
-                systemPrompt: attemptSysPrompt, prompt, diagnostics,
+                systemPrompt: attemptSysPrompt, prompt, diagnostics, graphBuild:true,
                 signal: controller?.signal, timeoutMs: 300000
             }, ctx);
             if (!active()) return { aborted: true, decoded: [] };
@@ -5299,7 +5300,7 @@ async function startNpcRepair(npcId, mode='smart') {
             const legacyKernelHeader = taInfo.kernel.active && !taInfo.patched && (config.mode === 'tavern' || config.mode === 'profile');
             const raw=await traceApiCall('单人物补缺',ctx,diagnostics=>generateSummary(config,{
                 systemPrompt:sys,prompt:buildNpcRepairPrompt(graph,target,batch,{legacyKernelHeader}),
-                diagnostics,signal:controller?.signal,timeoutMs:300000
+                diagnostics,graphBuild:true,signal:controller?.signal,timeoutMs:300000
             },ctx),batch[0]?.refs?.[0]?.[0]);
             if(!active())break;
             const decoded=decodeNpcRepair(raw,batch,graph.npcs.get(target),getContext()?.chat);
@@ -6456,6 +6457,7 @@ function buildInspectorState(legacyVectorCount) {
 }
 
 const wandActions = {
+    graphThinkingPlan(config) { return graphThinkingPlan(config); },
     openTransamHistory() {
         const presence = detectTransAmPresence(getContext(), globalThis);
         if (!presence.live) return false;
@@ -6518,7 +6520,7 @@ const wandActions = {
             recallJudge: (() => {
                 const isTavernMain = (s.summaryApi?.mode || 'tavern') === 'tavern';
                 const autoJudgeNote = isTavernMain
-                    ? (s.autoJudgeRecall ? '当前裁判模型为酒馆主模型，无法后台自动评分（请配置独立回填总结接口，或手动点击评分）' : '')
+                    ? (s.autoJudgeRecall ? '当前裁判模型为酒馆主模型，无法后台自动评分（请配置独立建图与回填接口，或手动点击评分）' : '')
                     : (lastAutoJudgeNote.includes('酒馆主模型') ? '' : lastAutoJudgeNote);
                 return {
                     running: Boolean(recallJudgeJob),
