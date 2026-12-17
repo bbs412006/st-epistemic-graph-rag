@@ -168,7 +168,7 @@ const panelSrc = fs.readFileSync(new URL('memory_panel.js', projectRoot), 'utf8'
         buildBackfillSystemPrompt,
         __taBridge__: taBridgeMock,
         generateSummary: async (cfg, opts) => {
-            judgeCalls.push({ cfg, prompt: opts.prompt });
+            judgeCalls.push({ cfg, prompt: opts.prompt, kind:opts.kind });
             return JSON.stringify({
                 overallScore: 5,
                 verdict: 'good',
@@ -314,6 +314,33 @@ const panelSrc = fs.readFileSync(new URL('memory_panel.js', projectRoot), 'utf8'
     const tavernState = actions.getState().recallJudge;
     assert.equal(tavernState.isTavernMain, true);
     assert.match(tavernState.note, /酒馆主模型/);
+
+    // With the graph still on the main model, an independent analysis
+    // account can do both automatic and manual scoring.
+    const current = settings['st-epistemic-graph-rag'];
+    current.analysisApi = {mode:'openai-compatible', baseUrl:'https://review.invalid/v1',model:'review-model',thinkingLevel:'high'};
+    assert.equal(actions.getState().recallJudge.modelLabel,'review-model');
+    ctx.chat.push({ is_user:true, name:'User', mes:'你还记得那把钥匙吗？' });
+    await sb.epistemicGraphInterceptor(ctx.chat.map(m=>({...m})),8192,()=>{},'normal');
+    ctx.chat.push({ is_user:false, name:'沈星', mes:'<story>钥匙还放在铁盒里。</story>' });
+    await handlers.get('message_received')(9);
+    await flushTicks();
+    assert.equal(judgeCalls.length,5);
+    assert.equal(judgeCalls.at(-1).kind,'analysis');
+    assert.equal(judgeCalls.at(-1).cfg.thinkingLevel,'high');
+    const log = actions.getLogs().entries.find(e=>e.kind==='recall');
+    await actions.judgeRecallLog(log.id);
+    assert.equal(judgeCalls.length,6);
+    assert.equal(judgeCalls.at(-1).cfg.model,'review-model');
+    current.summaryApi = current.analysisApi;
+    current.analysisApi = {mode:'tavern'};
+    assert.equal(actions.getState().recallJudge.isTavernMain,true);
+    ctx.chat.push({ is_user:true, name:'User', mes:'铁盒是什么颜色的？' });
+    await sb.epistemicGraphInterceptor(ctx.chat.map(m=>({...m})),8192,()=>{},'normal');
+    ctx.chat.push({ is_user:false, name:'沈星', mes:'<story>铁盒是蓝色的。</story>' });
+    await handlers.get('message_received')(11);
+    await flushTicks();
+    assert.equal(judgeCalls.length,6,'graph sub-API must not enable automatic scoring on the main model');
 }
 
 // =========================================================================

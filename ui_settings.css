@@ -200,10 +200,21 @@
 }
 #eg-memory-panel [data-tabpanel="settings"] .egm-api-head .egm-actions { flex: 1 1 200px; }
 #eg-memory-panel [data-tabpanel="settings"] .egm-api-head .egm-choice-trigger { width: 100%; }
-#eg-memory-panel [data-api="summary"] .egm-api-compact-brief {
+#eg-memory-panel :is([data-api="summary"],[data-api="analysis"]) .egm-api-compact-brief {
     white-space: normal;
     overflow-wrap: anywhere;
     line-height: 1.45;
+}
+#eg-memory-panel .egm-api-scope {
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--egm-sub);
+    padding-inline-start: 9px;
+    border-inline-start: 2px solid color-mix(in srgb, var(--egm-accent) 60%, transparent);
+    overflow-wrap: anywhere;
+}
+#eg-memory-panel .egm-api-body [data-state="apiModeHint"] {
+    margin: 0;
 }
 #eg-memory-panel .egm-thinking-options {
     display: grid;

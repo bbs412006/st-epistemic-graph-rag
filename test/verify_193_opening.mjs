@@ -445,7 +445,7 @@ test('连接测试记录本次草稿上限，错误诊断不保存服务商返�
     await h.wandActions.testSummary(config);
     const success=h.wandActions.getLogs().entries[0];
     assert.equal(success.opType,'api_request');
-    assert.equal(success.title,'总结接口测试');
+    assert.equal(success.title,'建图与回填接口测试');
     assert.match(success.stats.diagnostics,/HTTP 200/);
     assert.deepEqual(h.requests.map(r=>r.max_tokens),[7168,7168]);
     assert.equal(h.env.getSettings().summaryApi.maxOutputTokens,undefined);

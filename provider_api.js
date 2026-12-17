@@ -70,11 +70,35 @@ const googleThinking = {
     minimal: ['最低强度', 'thinkingLevel = MINIMAL', { thinkingLevel:'MINIMAL' }],
     low: ['低强度', 'thinkingLevel = LOW', { thinkingLevel:'LOW' }]
 };
+const thinkingLevels = ['minimal', 'low', 'medium', 'high', 'xhigh'];
+const compatibleLevels = {
+    reasoning_effort: ['OpenAI 兼容', 'reasoning_effort'],
+    reasoning: ['OpenRouter', 'reasoning.effort'],
+    deepseek: ['DeepSeek', 'thinking.type + reasoning_effort'],
+    thinking_budget: ['通义千问 / 硅基流动', 'enable_thinking + thinking_budget'],
+    thinking: ['GLM / Kimi', 'thinking.type（仅开关）'],
+    enable_thinking: ['兼容开关', 'enable_thinking（仅开关）'],
+    chat_template_kwargs: ['vLLM', 'chat_template_kwargs.enable_thinking（仅开关）']
+};
+const googleLevels = {
+    level: ['Gemini 3 / 4', 'thinkingLevel'],
+    budget: ['Gemini 2.5 系列', 'thinkingBudget']
+};
 
-function automaticThinking(model, baseUrl, native) {
+function selectedLevel(config) {
+    return config.disableThinking !== true && thinkingLevels.includes(config.thinkingLevel)
+        ? config.thinkingLevel : null;
+}
+
+function thinkingFormats(native, level) {
+    return native ? (level ? googleLevels : googleThinking) : (level ? compatibleLevels : compatibleThinking);
+}
+
+function automaticThinking(model, baseUrl, native, level) {
     const name = String(model || '').toLowerCase();
     if (native) {
-        if (/gemini-3(?:\.\d+)?-pro|gemini-3\.7-flash/.test(name)) return 'low';
+        if (level) return /gemini-[34]/.test(name) ? 'level' : 'budget';
+        if (/gemini-3(?:\.\d+)?-pro|gemini-3\.[78]-flash|gemini-4/.test(name)) return 'low';
         if (/gemini-3(?:\.\d+)?-flash/.test(name)) return 'minimal';
         if (/gemini-2\.5-pro/.test(name)) return 'proBudget';
         return 'budget';
@@ -83,10 +107,15 @@ function automaticThinking(model, baseUrl, native) {
     try { host = new URL(baseUrl).hostname.toLowerCase(); } catch { /* incomplete UI draft */ }
     // Hosted routers can use their own schema even for a named upstream model.
     if (/(^|\.)openrouter\.ai$/.test(host)) return 'reasoning';
-    if (/(^|\.)(?:siliconflow\.(?:cn|com)|dashscope(?:-[\w-]+)?\.aliyuncs\.com)$/.test(host)) return 'enable_thinking';
+    if (/(^|\.)(?:siliconflow\.(?:cn|com)|dashscope(?:-[\w-]+)?\.aliyuncs\.com)$/.test(host)) {
+        if (level && host.includes('siliconflow') && /deepseek-v4|glm-5\.2/.test(name)) return 'siliconEffort';
+        return level && !/kimi|glm|deepseek/.test(name) ? 'thinking_budget' : 'enable_thinking';
+    }
+    if (level && /(^|\.)deepseek\.com$/.test(host)) return 'deepseek';
     if (/(^|\.)(?:deepseek\.com|moonshot\.(?:cn|ai)|bigmodel\.cn|z\.ai)$/.test(host)) return 'thinking';
     if (/(^|\.)(?:openai\.com|generativelanguage\.googleapis\.com)$/.test(host)) return 'reasoning_effort';
     if (/qwen|qwq/.test(name)) return 'enable_thinking';
+    if (level && /deepseek-(?:v4|flash|pro)/.test(name)) return 'deepseek';
     if (/deepseek|(?:^|[^a-z])glm[-_\d]|kimi/.test(name)) return 'thinking';
     return 'reasoning_effort';
 }
@@ -95,26 +124,68 @@ function thinkingParameter(formats, value) {
     return typeof value === 'string' && Object.hasOwn(formats, value) ? value : 'auto';
 }
 
-// Shared by the settings preview, connection test and actual graph requests.
+// Never invent a numeric grade for a provider that only accepts a switch.
+function levelPlan(key, level, config) {
+    const model = String(config.model || '').toLowerCase();
+    if (key === 'level') {
+        const lowOnly = level === 'minimal' && /gemini-3(?:\.\d+)?-pro|gemini-3\.[78]-flash|gemini-4/.test(model);
+        const noMedium = level === 'medium' && /gemini-3(?:\.0)?-pro/.test(model);
+        const noXhigh = level === 'xhigh' && !/gemini-4-(?:neon|hydrogen)/.test(model);
+        const value = lowOnly || noMedium ? 'LOW' : noXhigh ? 'HIGH' : level.toUpperCase();
+        return { params:{thinkingLevel:value}, field:'thinkingLevel = ' + value,
+            notice:value !== level.toUpperCase() ? '已按型号调整等级' : '' };
+    }
+    if (key === 'budget' || key === 'thinking_budget') {
+        // Gemini 2.5 counts thinking against maxOutputTokens. Leave room for
+        // the structured response even with the smaller analysis task defaults.
+        const minimum = key === 'thinking_budget' ? 128 : /flash-lite/.test(model) ? 512 : /-pro/.test(model) ? 128 : 1;
+        const limit = Number(config.maxOutputTokens) || 4096;
+        const share = {minimal:0.05,low:0.1,medium:0.25,high:0.5,xhigh:0.75}[level];
+        const value = Math.min(24576, Math.max(minimum, Math.floor(limit * share)));
+        if (key === 'thinking_budget') return {params:{enable_thinking:true, thinking_budget:value},
+            field:'enable_thinking = true · thinking_budget = ' + value};
+        return { params:{thinkingBudget:value}, field:'thinkingBudget = ' + value,
+            notice:value >= limit ? '思考预算已达到输出上限，请提高上限' : '' };
+    }
+    if (key === 'deepseek' || key === 'siliconEffort') {
+        const toggle = key === 'deepseek' ? {thinking:{type:'enabled'}} : {enable_thinking:true};
+        const low = key === 'deepseek' && ['minimal','low'].includes(level);
+        const effort = low ? 'low' : level === 'xhigh' ? 'max' : 'high';
+        const field = key === 'deepseek' ? 'thinking.type = enabled' : 'enable_thinking = true';
+        return {params:{...toggle, reasoning_effort:effort}, field:field + ' · reasoning_effort = ' + effort,
+            notice:level !== effort ? '已按渠道调整等级' : ''};
+    }
+    if (key === 'reasoning') return {params:{reasoning:{effort:level}}, field:'reasoning.effort = ' + level};
+    if (key === 'reasoning_effort') return {params:{reasoning_effort:level}, field:'reasoning_effort = ' + level};
+    const notice = '此参数仅支持开启思考，无法指定等级';
+    if (key === 'enable_thinking') return {params:{enable_thinking:true}, field:'enable_thinking = true', notice};
+    if (key === 'chat_template_kwargs') return {params:{chat_template_kwargs:{enable_thinking:true}},
+        field:'chat_template_kwargs.enable_thinking = true', notice};
+    return {params:{thinking:{type:'enabled'}}, field:'thinking.type = enabled', notice};
+}
+
+// Shared by both cards, connection tests and actual requests.
 export function graphThinkingPlan(config = {}) {
     const native = resolveProviderApiFormat(config) === 'google';
-    const formats = native ? googleThinking : compatibleThinking;
+    const level = selectedLevel(config);
+    const formats = thinkingFormats(native, level);
     const selected = thinkingParameter(formats, config.thinkingParam);
-    const key = selected === 'auto' ? automaticThinking(config.model, config.baseUrl, native) : selected;
+    const options = Object.entries(formats).map(([value,[name,parameter]]) => ({value,name,parameter}));
+    const key = selected !== 'auto' ? selected : automaticThinking(config.model, config.baseUrl, native, level);
+    if (level) return {native, level, selected, options, ...levelPlan(key, level, config)};
     // Older GPT-5 models only accept minimal, newer versions accept none.
     const minimal = selected === 'auto' && key === 'reasoning_effort' &&
         /(?:^|\/)gpt-5(?:-mini|-nano)?(?:-\d{4}-\d\d-\d\d)?$/i.test(String(config.model || '').trim());
     const [, field, params] = key === 'proBudget' ? ['', 'thinkingBudget = 128', { thinkingBudget:128 }]
         : minimal ? ['', 'reasoning_effort = minimal', { reasoning_effort:'minimal' }] : formats[key];
     const minimum = minimal || (native && key !== 'budget');
-    return {
-        native, params, field, minimum, selected,
-        options: Object.entries(formats).map(([value,[name,parameter]]) => ({value,name,parameter}))
-    };
+    return { native, params, field, minimum, selected, options };
 }
 
 export function normalizeProviderConfig(kind, config = {}, options = {}) {
-    const modes = kind === 'summary' ? ['tavern', 'profile', 'openai-compatible'] : ['disabled', 'openai-compatible'];
+    const text = kind === 'summary' || kind === 'analysis';
+    const modes = text ? ['tavern', 'profile', 'openai-compatible'] : ['disabled', 'openai-compatible'];
+    if (kind === 'analysis') modes.unshift('inherit');
     const mode = config.mode ?? modes[0];
     if (!modes.includes(mode)) throw new Error('请选择有效的 API 连接方式');
     const out = { mode };
@@ -152,14 +223,18 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
         }
     }
     if (config.rememberSession === true) out.rememberSession = true;
-    if (kind === 'summary' && config.disableThinking === true) {
-        out.disableThinking = true;
-        if (mode === 'openai-compatible') {
-            const fields = resolveProviderApiFormat(out) === 'google' ? googleThinking : compatibleThinking;
+    const level = selectedLevel(config);
+    if (text && (config.disableThinking === true || level)) {
+        if (level) out.thinkingLevel = level;
+        else out.disableThinking = true;
+        if (mode === 'openai-compatible' || mode === 'inherit') {
+            const fields = mode === 'inherit'
+                ? {...thinkingFormats(false, level), ...thinkingFormats(true, level)}
+                : thinkingFormats(resolveProviderApiFormat(out) === 'google', level);
             out.thinkingParam = thinkingParameter(fields, config.thinkingParam);
         }
     }
-    if (kind === 'summary' && config.maxOutputTokens != null) {
+    if (text && config.maxOutputTokens != null) {
         const value = config.maxOutputTokens;
         const digits = typeof value === 'string' ? value.trim() : value;
         if (digits !== '') {
@@ -170,7 +245,7 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
             out.maxOutputTokens = Number(digits);
         }
     }
-    if (kind === 'summary' && typeof config.customSystemPrefix === 'string' && config.customSystemPrefix.trim()) {
+    if (text && typeof config.customSystemPrefix === 'string' && config.customSystemPrefix.trim()) {
         out.customSystemPrefix = config.customSystemPrefix.trim();
     }
     return out;
@@ -427,7 +502,7 @@ function noteProviderError(info, error) {
     const code = [error.code, error.status, error.type].find(value => codes.includes(value));
     if (code) info.providerCode = code;
     if (['max_tokens','max_completion_tokens','maxOutputTokens','model','messages','thinking','thinking.type',
-        'enable_thinking','reasoning_effort','reasoning','chat_template_kwargs','thinkingConfig','thinkingBudget','thinkingLevel'].includes(error.param)) {
+        'enable_thinking','thinking_budget','reasoning_effort','reasoning','reasoning.effort','chat_template_kwargs','thinkingConfig','thinkingBudget','thinkingLevel'].includes(error.param)) {
         info.parameter = error.param;
     }
 }
@@ -500,6 +575,22 @@ function extractTextFromParts(content) {
         .join('');
 }
 
+function finalText(text, hasDraft = false) {
+    // A model may return examples inside its thought block. Only parse the
+    // final answer for profile fields, scores and other structured outputs.
+    const draft = /^<(think|thinking|reasoning|thought)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/i;
+    let value = text.trim();
+    while (draft.test(value)) {
+        hasDraft = true;
+        value = value.replace(draft, '').trimStart();
+    }
+    if (!value && hasDraft) {
+        throw Object.assign(Error('模型仅返回思考过程，未输出正文 JSON（请检查模型输出上限或改用非思考模型）'),
+            { code:'MODEL_REASONING_ONLY' });
+    }
+    return value;
+}
+
 function extractChoiceText(data, requireComplete = false) {
     const choice = data?.choices?.[0];
     const msg = choice?.message;
@@ -519,32 +610,22 @@ function extractChoiceText(data, requireComplete = false) {
     }
     // Some compatible gateways put drafts in the content array or prepend
     // a <think> block. They can contain sample JSON before the final answer.
-    const visible = requireComplete && Array.isArray(msg?.content)
+    const visible = Array.isArray(msg?.content)
         ? msg.content.filter(part => !['reasoning','thinking','reasoning_text'].includes(part?.type))
         : msg?.content;
-    let text = (
+    const text = (
         extractTextFromParts(visible) ||
         (typeof choice?.text === 'string' ? choice.text : '') ||
         (typeof data?.content === 'string' ? data.content : '')
     ).trim();
-    let hasDraft = visible?.length !== msg?.content?.length;
-    const draft = /^<(think|thinking|reasoning|thought)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/i;
-    while (requireComplete && draft.test(text)) {
-        hasDraft = true;
-        text = text.replace(draft, '').trimStart();
-    }
-    if (text) return text;
+    if (text) return finalText(text);
     const reasoning = (
         extractTextFromParts(msg?.reasoning_content) ||
         extractTextFromParts(msg?.reasoning) ||
         (typeof choice?.reasoning_content === 'string' ? choice.reasoning_content : '') ||
         (typeof choice?.reasoning === 'string' ? choice.reasoning : '')
     ).trim();
-    if (reasoning || hasDraft) {
-        throw Object.assign(Error('模型仅返回思考过程，未输出正文 JSON（请检查模型输出上限或改用非思考模型）'),
-            { code:'MODEL_REASONING_ONLY' });
-    }
-    return '';
+    return finalText('', Boolean(reasoning) || visible?.length !== msg?.content?.length);
 }
 
 function extractGoogleText(data) {
@@ -563,7 +644,7 @@ function extractGoogleText(data) {
         }
     }
     const text = textParts.join('').trim();
-    if (text) return text;
+    if (text) return finalText(text);
 
     const blockReason = data?.promptFeedback?.blockReason;
     if (blockReason && blockReason !== 'BLOCK_REASON_UNSPECIFIED') {
@@ -611,7 +692,7 @@ async function compatibleRequest(kind, config, payload, keyOverride, signal, inf
     const key = resolveApiKey(kind, config, keyOverride);
     noteModel(info, config.model, key);
     const apiRoot = buildApiRootUrl(config.baseUrl, 'openai');
-    const url = apiRoot + (kind === 'summary' ? '/chat/completions' : '/embeddings');
+    const url = apiRoot + (kind === 'vector' ? '/embeddings' : '/chat/completions');
     const response = await fetch(url, {
         method: 'POST', credentials: 'omit', redirect: 'error',
         ...(signal ? { signal } : {}),
@@ -677,7 +758,7 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
                     if (!id) continue;
                     const methods = item?.supportedGenerationMethods;
                     if (Array.isArray(methods) && methods.length > 0) {
-                        if (kind === 'summary' && !methods.includes('generateContent')) continue;
+                        if (kind !== 'vector' && !methods.includes('generateContent')) continue;
                         if (kind === 'vector' && !methods.includes('embedContent') && !methods.includes('batchEmbedContents')) continue;
                     }
                     if (!seen.has(id)) {
@@ -731,15 +812,17 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
     });
 }
 
-function noteThinking(info, field, minimum = false) {
-    if (info) info.thinking = (minimum ? '请求降低思考强度' : '请求关闭思考') + ' · ' + field;
+function noteThinking(info, {field, minimum, level, notice}) {
+    if (!info) return;
+    const action = level ? '请求思考等级 ' + level : minimum ? '请求降低思考强度' : '请求关闭思考';
+    info.thinking = [action, field, notice].filter(Boolean).join(' · ');
 }
 
 // SillyTavern translates its own options into provider fields. Its custom
 // channel forwards additional fields only through custom_include_body.
-function hostThinkingOptions(source, model, url, info, extraBody) {
+function hostThinkingOptions(source, model, url, info, level, maxOutputTokens, extraBody) {
     if (source === 'custom') {
-        const plan = graphThinkingPlan({model, baseUrl:url, apiFormat:'openai'});
+        const plan = graphThinkingPlan({model, baseUrl:url, apiFormat:'openai', thinkingLevel:level, maxOutputTokens});
         let extra = {};
         if (extraBody && (typeof extraBody !== 'string' || extraBody.trim())) {
             // Don't overwrite an existing YAML configuration we cannot merge.
@@ -748,25 +831,41 @@ function hostThinkingOptions(source, model, url, info, extraBody) {
                 if (info) info.thinking = '酒馆已有自定义请求体，未覆盖思考参数';
                 return {};
             }
+            for (const key of ['thinking','enable_thinking','thinking_budget','reasoning','reasoning_effort']) delete extra[key];
+            if (extra.chat_template_kwargs && typeof extra.chat_template_kwargs === 'object') {
+                delete extra.chat_template_kwargs.enable_thinking;
+            }
         }
-        noteThinking(info, plan.field, plan.minimum);
-        return { include_reasoning:false, reasoning_effort:undefined,
+        noteThinking(info, plan);
+        return { include_reasoning:Boolean(level), reasoning_effort:undefined,
             custom_include_body:JSON.stringify({...extra,...plan.params}) };
     }
-    if (['deepseek','zai','moonshot'].includes(source)) {
-        noteThinking(info, '酒馆转接 include_reasoning = false');
-        return { include_reasoning:false };
+    if (source === 'deepseek' && level) {
+        const plan = levelPlan('deepseek', level, {model});
+        noteThinking(info, {...plan, level});
+        return {include_reasoning:true, reasoning_effort:plan.params.reasoning_effort};
+    }
+    if (['zai','moonshot','deepseek'].includes(source)) {
+        noteThinking(info, {field:'酒馆转接 include_reasoning = ' + Boolean(level), level,
+            notice:level ? '此渠道仅请求开启思考' : ''});
+        return { include_reasoning:Boolean(level) };
+    }
+    if (level) {
+        const effort = level === 'minimal' && source !== 'openrouter' ? 'min'
+            : level === 'xhigh' && ['makersuite','vertexai'].includes(source) ? 'max' : level;
+        noteThinking(info, {field:'酒馆转接 reasoning_effort = ' + effort, level});
+        return { include_reasoning:true, reasoning_effort:effort };
     }
     const google = ['makersuite','vertexai'].includes(source);
     const minimum = graphThinkingPlan({model,apiFormat:google ? 'google' : 'openai'}).minimum;
     const effort = google || minimum ? 'min' : 'none';
-    noteThinking(info, '酒馆转接 reasoning_effort = ' + effort, minimum);
+    noteThinking(info, {field:'酒馆转接 reasoning_effort = ' + effort, minimum});
     return { include_reasoning:false, reasoning_effort:effort };
 }
 
 // Bind to this quiet request by object identity. A concurrent story, preset
 // request or another plugin's call must never inherit the graph override.
-function bindTavernThinking(ctx, opts, info) {
+function bindTavernThinking(ctx, opts, info, level) {
     const bus = ctx.eventSource, event = ctx.eventTypes?.CHAT_COMPLETION_SETTINGS_READY;
     if (info) info.thinking = '宿主未提供可识别的聊天补全请求，未覆盖思考参数';
     if (!event || !bus?.on || !bus.removeListener || ctx.mainApi !== 'openai') return;
@@ -775,7 +874,7 @@ function bindTavernThinking(ctx, opts, info) {
     const apply = data => {
         if (data?.type !== 'quiet' || !Array.isArray(data.messages) || !data.messages.includes(row)) return;
         Object.assign(data, hostThinkingOptions(data.chat_completion_source, data.model,
-            data.custom_url, info, data.custom_include_body));
+            data.custom_url, info, level, opts.responseLength, data.custom_include_body));
     };
     bus.on(event, apply);
     return () => bus.removeListener(event, apply);
@@ -783,10 +882,15 @@ function bindTavernThinking(ctx, opts, info) {
 
 export async function generateSummary(config, {
     systemPrompt = '', prompt = '', responseLength, signal, timeoutMs = 300000, requireComplete = false,
-    graphBuild = false, diagnostics
+    graphBuild = false, kind, diagnostics
 } = {}, ctx = {}, keyOverride) {
-    const normalized = normalizeProviderConfig('summary', config);
-    const suppress = graphBuild && normalized.disableThinking;
+    // Only explicitly scoped calls use thinking overrides. A shared analysis
+    // connection uses the summary key namespace with its own generation options.
+    const account = kind === 'analysis' ? 'analysis' : 'summary';
+    const normalized = normalizeProviderConfig(account, config);
+    if (normalized.mode === 'inherit') throw Error('请先解析复用的建图连接');
+    const override = (graphBuild || kind === 'analysis' || kind === 'summary') &&
+        (normalized.disableThinking || normalized.thinkingLevel);
     // An explicit connection setting overrides the task default, including
     // "inherit from host" for backfill. Never change the writer's preset.
     responseLength = normalized.maxOutputTokens ?? responseLength;
@@ -804,7 +908,7 @@ export async function generateSummary(config, {
         if (typeof ctx.generateRaw !== 'function') throw new Error('当前上下文不支持酒馆原生生成');
         const rawOpts = { systemPrompt, prompt, trimNames: false };
         if (hasExplicitLength) rawOpts.responseLength = responseLength;
-        const unbind = suppress ? bindTavernThinking(ctx, rawOpts, diagnostics) : null;
+        const unbind = override ? bindTavernThinking(ctx, rawOpts, diagnostics, normalized.thinkingLevel) : null;
         let content;
         try {
             content = await runWithAbortAndTimeout(
@@ -815,7 +919,7 @@ export async function generateSummary(config, {
         if (typeof content !== 'string' || !content.trim()) {
             throw new Error('酒馆主接口返回为空（可能上游超时或思考链占满输出）');
         }
-        return content;
+        return finalText(content);
     }
 
     if (normalized.mode === 'profile') {
@@ -823,11 +927,11 @@ export async function generateSummary(config, {
         if (!service?.sendRequest || !normalized.profileId) throw new Error('当前酒馆未提供所选连接档请求服务');
         const maxTokens = hasExplicitLength ? responseLength : undefined;
         let overrides;
-        if (suppress) {
+        if (override) {
             const profile = service.getProfile?.(normalized.profileId) ??
                 ctx.extensionSettings?.connectionManager?.profiles?.find(p=>p.id === normalized.profileId);
             const source = ctx.CONNECT_API_MAP?.[profile?.api]?.source || profile?.api;
-            overrides = hostThinkingOptions(source, profile?.model, profile?.['api-url'], diagnostics);
+            overrides = hostThinkingOptions(source, profile?.model, profile?.['api-url'], diagnostics, normalized.thinkingLevel, maxTokens);
         }
         const result = await runWithAbortAndTimeout(
             effectiveSignal => service.sendRequest(
@@ -842,12 +946,12 @@ export async function generateSummary(config, {
         const content = typeof result === 'string' ? result : result?.content;
         noteProviderReply(diagnostics, result);
         if (typeof content !== 'string' || !content.trim()) throw new Error('连接档未返回文本');
-        return content;
+        return finalText(content);
     }
 
     const format = resolveProviderApiFormat(normalized);
-    const thinking = suppress ? graphThinkingPlan(normalized) : null;
-    if (thinking) noteThinking(diagnostics, thinking.field, thinking.minimum);
+    const thinking = override ? graphThinkingPlan({...normalized,maxOutputTokens:responseLength}) : null;
+    if (thinking) noteThinking(diagnostics, thinking);
     if (format === 'google') {
         const cleanModel = stripGoogleModelPrefix(normalized.model);
         if (!cleanModel) throw new Error('请填写模型名称');
@@ -862,7 +966,7 @@ export async function generateSummary(config, {
         };
         const endpointPath = `/models/${encodeURIComponent(cleanModel)}:generateContent`;
         const data = await runWithAbortAndTimeout(
-            effectiveSignal => googleRequest('summary', normalized, endpointPath, payload, keyOverride, effectiveSignal, diagnostics),
+            effectiveSignal => googleRequest(account, normalized, endpointPath, payload, keyOverride, effectiveSignal, diagnostics),
             { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
         );
         if (requireComplete && data?.candidates?.[0]?.finishReason === 'MAX_TOKENS') {
@@ -879,7 +983,7 @@ export async function generateSummary(config, {
     };
     if (hasExplicitLength) payload.max_tokens = responseLength;
     const data = await runWithAbortAndTimeout(
-        effectiveSignal => compatibleRequest('summary', normalized, payload, keyOverride, effectiveSignal, diagnostics),
+        effectiveSignal => compatibleRequest(account, normalized, payload, keyOverride, effectiveSignal, diagnostics),
         { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
     );
     const text = extractChoiceText(data, requireComplete);
@@ -960,7 +1064,7 @@ export async function testProviderApi(kind, config, ctx = {}, keyOverride, diagn
         if (/HTTP 403\b/.test(msg)) throw new Error(msg+'：请核对模型权限、服务商地区限制或网关鉴权');
         if (/HTTP 404\b/.test(msg)) throw new Error(msg+'：请核对基础地址、接口协议及模型 ID');
         if (/HTTP 429\b/.test(msg)) throw new Error(msg+'：请检查账户额度、限流及余额');
-        if (/HTTP 400\b/.test(msg)) throw new Error(msg + (kind === 'summary' && config?.disableThinking
+        if (/HTTP 400\b/.test(msg)) throw new Error(msg + (kind !== 'vector' && (config?.disableThinking || selectedLevel(config))
             ? '。请核对模型与接口协议，或更换思考参数后测试。' : '：请核对模型及接口协议、服务商请求参数要求'));
         if (/仅返回思考|输出达到上限|未返回文本|返回为空/.test(msg)) throw new Error('API 已响应，但模型未生成有效正文：'+msg);
         throw error;
@@ -969,12 +1073,13 @@ export async function testProviderApi(kind, config, ctx = {}, keyOverride, diagn
 
 async function runProviderTest(kind, config, ctx = {}, keyOverride, diagnostics) {
     const normalized = normalizeProviderConfig(kind, config);
-    if (kind === 'summary') {
+    if (kind === 'summary' || kind === 'analysis') {
+        const override = Boolean(normalized.disableThinking || normalized.thinkingLevel);
         await generateSummary(normalized, {
-            systemPrompt:'Return only the supplied token.', prompt:'SYNTHETIC_LOCAL_TEST', graphBuild:true,
-            requireComplete:normalized.disableThinking, responseLength:1024, timeoutMs:90000, diagnostics
+            systemPrompt:'Return only the supplied token.', prompt:'SYNTHETIC_LOCAL_TEST', kind,
+            requireComplete:override, responseLength:1024, timeoutMs:90000, diagnostics
         }, ctx, keyOverride);
-        if (normalized.disableThinking && diagnostics?.thinking) {
+        if (override && diagnostics?.thinking) {
             const tokens = diagnostics.reasoning;
             return '连接成功 · ' + diagnostics.thinking + (Number.isSafeInteger(tokens)
                 ? ' · 本次思考 ' + tokens + ' tokens' : ' · 接口未报告思考用量');

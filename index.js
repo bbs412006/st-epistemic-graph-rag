@@ -272,6 +272,7 @@ const defaultSettings = {
     excludeRegex: '',
     recallV2: {},
     summaryApi: { mode: 'tavern' },
+    analysisApi: { mode: 'inherit' },
     vectorApi: { mode: 'disabled' },
     providerProfiles: []
 };
@@ -553,16 +554,18 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
         : '';
 
     let extracted = null;
-    const canUseSubApi = (s.summaryApi?.mode || 'tavern') !== 'tavern';
+    const {kind, config} = analysisProvider(s);
+    const canUseSubApi = config.mode !== 'tavern';
     if (canUseSubApi) {
         if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
         try {
             const msgs = buildLoreProfileMessages(npc.name || resolved, npc.aliases || [], encounterText, match.combinedText);
             const loreSys = buildBackfillSystemPrompt(msgs[0].content, {
-                mode: s.summaryApi?.mode || 'tavern',
-                customSystemPrefix: s.summaryApi?.customSystemPrefix || ''
+                mode: config.mode,
+                customSystemPrefix: config.customSystemPrefix || ''
             });
-            const raw = await boundedTurnWait(traceApiCall('世界书建档', ctx, diagnostics => generateSummary(s.summaryApi, {
+            const raw = await boundedTurnWait(traceApiCall('世界书建档', ctx, diagnostics => generateSummary(config, {
+                kind,
                 systemPrompt: loreSys,
                 prompt: msgs[1].content,
                 diagnostics,
@@ -1313,6 +1316,18 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
     });
 }
 
+// Sharing only the connection keeps old credentials (including session keys)
+// in their original namespace. Analysis never copies or overrides graph keys.
+function analysisProvider(settings, analysis = settings.analysisApi) {
+    if (analysis?.mode && analysis.mode !== 'inherit') return {kind:'analysis', config:{...analysis}};
+    const config = {...(settings.summaryApi || {mode:'tavern'})};
+    for (const key of ['disableThinking','thinkingLevel','thinkingParam','maxOutputTokens','customSystemPrefix']) {
+        if (analysis?.[key] === undefined) delete config[key];
+        else config[key] = analysis[key];
+    }
+    return {kind:'summary', config};
+}
+
 function judgeModelLabel(cfg = {}) {
     const mode = cfg?.mode || 'tavern';
     if (mode === 'openai-compatible') return cfg.model || '自定义副 API';
@@ -1423,7 +1438,7 @@ function queueDeferredAutoJudge(chatId, logId, reason = '任务占线') {
 function drainDeferredAutoJudge() {
     if (!deferredAutoJudgeLogs.size) return;
     const s = getSettings();
-    if (!s.enabled || !s.autoJudgeRecall || (s.summaryApi?.mode || 'tavern') === 'tavern') {
+    if (!s.enabled || !s.autoJudgeRecall || analysisProvider(s).config.mode === 'tavern') {
         deferredAutoJudgeLogs.clear();
         return;
     }
@@ -1543,7 +1558,7 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
         return null;
     }
     const liveSettings = getSettings();
-    const cfg = { ...(liveSettings.summaryApi || { mode: 'tavern' }) };
+    const {kind, config:cfg} = analysisProvider(liveSettings);
     const modelLbl = judgeModelLabel(cfg);
     const liveReplyText = currentChatId() === cid
         ? resolveLiveReplyProseForLog(ctx, entry, liveSettings)
@@ -1560,6 +1575,7 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
         });
         const prompt = buildRecallJudgePrompt(entry, { replyText: liveReplyText });
         const raw = await boundedTurnWait(traceApiCall('召回评分', ctx, diagnostics => generateSummary(cfg, {
+            kind,
             systemPrompt: sys,
             prompt,
             diagnostics,
@@ -1613,8 +1629,8 @@ function enqueueAutoRecallJudge(chatId, logId) {
             lastAutoJudgeNote = '';
             return;
         }
-        if ((s.summaryApi?.mode || 'tavern') === 'tavern') {
-            lastAutoJudgeNote = '自动评分未执行：当前裁判模型为酒馆主模型（仅支持手动点击，请在设置中配置独立副 API）';
+        if (analysisProvider(s).config.mode === 'tavern') {
+            lastAutoJudgeNote = '当前使用酒馆主模型，仅支持手动评分。自动评分请在记忆分析接口选择副模型。';
             refreshMemoryPanel();
             return;
         }
@@ -2230,6 +2246,14 @@ function getSettings() {
     const settings = extension_settings[EXTENSION_NAME] ||= { ...defaultSettings };
     // The next settings save persists this cleanup without writing on startup.
     if (Object.hasOwn(settings, 'uiLayout')) delete settings.uiLayout;
+    if (!settings.analysisApi) {
+        // Preserve the two formerly shared settings on upgrade. Graph-only
+        // thinking overrides did not apply to analysis before the split.
+        settings.analysisApi = {mode:'inherit'};
+        for (const key of ['maxOutputTokens','customSystemPrefix']) {
+            if (settings.summaryApi?.[key] != null) settings.analysisApi[key] = settings.summaryApi[key];
+        }
+    }
     settings.topK = normalizeTopK(settings.topK);
     for (const k of Object.keys(defaultSettings)) {
         if (settings[k] === undefined) settings[k] = defaultSettings[k];
@@ -6458,6 +6482,10 @@ function buildInspectorState(legacyVectorCount) {
 
 const wandActions = {
     graphThinkingPlan(config) { return graphThinkingPlan(config); },
+    graphConnection() {
+        const {mode, model, baseUrl, apiFormat} = getSettings().summaryApi;
+        return {mode, model, baseUrl, apiFormat};
+    },
     openTransamHistory() {
         const presence = detectTransAmPresence(getContext(), globalThis);
         if (!presence.live) return false;
@@ -6508,26 +6536,28 @@ const wandActions = {
             running: !!backfillJob, npcRepairTarget:backfillJob?.kind==='npcRepair'?backfillJob.npcId:'', mode: s.backfillMode, profiles,
             factCount: hasChat ? graph.facts.size : 0,
             vectorCount, vectorMismatchCount, vectorRevision:embedder.revision,
-            summaryApi: { ...s.summaryApi }, vectorApi: { ...s.vectorApi },
+            summaryApi: { ...s.summaryApi }, analysisApi: { ...s.analysisApi }, vectorApi: { ...s.vectorApi },
             providerProfiles: (Array.isArray(s.providerProfiles) ? s.providerProfiles : []).map(({name,kind})=>({name,kind})),
-            keyStatus: Object.fromEntries(['summary','vector'].map(kind=>{ const c=s[kind+'Api']; return [kind,c?.mode==='openai-compatible' ? (c.savedApiKey ? '已永久保存' : (getSessionApiKey(kind,c) ? '已保存（当前会话）' : (validVault(c.vault) ? '旧加密密钥，需解锁或重新输入' : '未保存密钥'))) : '由酒馆管理或未启用']; })),
+            keyStatus: Object.fromEntries(['summary','analysis','vector'].map(kind=>{ const c=s[kind+'Api']; return [kind,c?.mode==='openai-compatible' ? (c.savedApiKey ? '已永久保存' : (getSessionApiKey(kind,c) ? '已保存（当前会话）' : (validVault(c.vault) ? '旧加密密钥，需解锁或重新输入' : '未保存密钥'))) : '由酒馆管理或未启用']; })),
             settings: { ...s },
             skipSummary,
             diagnostics: hasChat ? lastBackfillDiagnostics : null,
             summaryKey: s.summaryApi?.mode || 'tavern',
+            analysisKey: s.analysisApi?.mode || 'inherit',
             vectorKey: s.vectorApi?.mode || 'disabled',
             transamSubApi: typeof readTransAmSummaryApiConfig === 'function' ? readTransAmSummaryApiConfig(globalThis) : null,
             recallJudge: (() => {
-                const isTavernMain = (s.summaryApi?.mode || 'tavern') === 'tavern';
+                const {config} = analysisProvider(s);
+                const isTavernMain = config.mode === 'tavern';
                 const autoJudgeNote = isTavernMain
-                    ? (s.autoJudgeRecall ? '当前裁判模型为酒馆主模型，无法后台自动评分（请配置独立建图与回填接口，或手动点击评分）' : '')
+                    ? (s.autoJudgeRecall ? '当前使用酒馆主模型，仅支持手动评分。自动评分请在记忆分析接口选择副模型。' : '')
                     : (lastAutoJudgeNote.includes('酒馆主模型') ? '' : lastAutoJudgeNote);
                 return {
                     running: Boolean(recallJudgeJob),
                     progress: recallJudgeJob?.progress || '',
                     note: autoJudgeNote,
                     deferredCount: deferredAutoJudgeLogs.size,
-                    modelLabel: judgeModelLabel(s.summaryApi || { mode: 'tavern' }),
+                    modelLabel: judgeModelLabel(config),
                     isTavernMain,
                     autoEnabled: Boolean(s.autoJudgeRecall),
                     autoFeedbackEnabled: s.autoApplyJudgeFeedback !== false
@@ -6895,7 +6925,7 @@ const wandActions = {
         }
 
         const s = getSettings();
-        const apiCfg = { ...(s.summaryApi || { mode: 'tavern' }) };
+        const {kind, config:apiCfg} = analysisProvider(s);
         const canUseLlm = Boolean(useLlm && (apiCfg.mode || 'tavern') !== 'tavern');
         const builtEntries = [];
         let usedLlmCount = 0;
@@ -6920,6 +6950,7 @@ const wandActions = {
                         customSystemPrefix: apiCfg.customSystemPrefix || ''
                     });
                     const raw = await traceApiCall('阶段结晶',ctx,diagnostics=>generateSummary(apiCfg, {
+                        kind,
                         systemPrompt: chapSys,
                         prompt: msgs[1].content,
                         diagnostics,
@@ -7622,12 +7653,12 @@ const wandActions = {
         syncHaroFab();
         if (open) void checkLegacyFollowups();
     },
-    async saveApis({ summary, vector, onlyKind = null }) {
+    async saveApis({ summary, analysis, vector, onlyKind = null }) {
         if (backfillJob) throw Error('请在当前记忆任务结束后保存连接');
         const updates = {};
         const drafts = [];
-        for (const [kind, draft] of [['summary', summary], ['vector', vector]]) {
-            if (onlyKind && onlyKind !== kind) continue;
+        for (const [kind, draft] of [['summary', summary], ['analysis', analysis], ['vector', vector]]) {
+            if (!draft || (onlyKind && onlyKind !== kind)) continue;
             const config = normalizeProviderConfig(kind, draft);
             // A caller may submit a copy of the current persisted config.
             // A clear, replacement or session-only request overrides its old key.
@@ -7676,7 +7707,7 @@ const wandActions = {
         refreshMemoryPanel();
     },
     async unlockProviderKey(kind, passphrase) {
-        if (!['summary','vector'].includes(kind)) throw Error('无效接口类型');
+        if (!['summary','analysis','vector'].includes(kind)) throw Error('无效接口类型');
         const c = getSettings()[kind+'Api'];
         if (c?.mode !== 'openai-compatible') throw Error('请先保存自定义接口');
         const key = await decryptProviderKey(kind,c,c.vault,passphrase);
@@ -7685,7 +7716,7 @@ const wandActions = {
         refreshMemoryPanel();
     },
     async manageProviderProfile(kind, action, name) {
-        if (!['summary','vector'].includes(kind) || !['save','load','delete'].includes(action)) throw Error('无效配置操作');
+        if (!['summary','analysis','vector'].includes(kind) || !['save','load','delete'].includes(action)) throw Error('无效配置操作');
         if (backfillJob) throw Error('记忆任务运行中，无法切换配置');
         name = String(name || '').trim().slice(0,80);
         if (!name) throw Error('请输入或选择配置名称');
@@ -7719,16 +7750,20 @@ const wandActions = {
         return wandActions.getState();
     },
     testApi(kind, draft) {
-        const config = normalizeProviderConfig(kind, draft);
-        const saved = getSettings()[kind+'Api'];
-        let key = draft.apiKey;
+        const normalized = normalizeProviderConfig(kind, draft);
+        const settings = getSettings();
+        const {kind:account, config} = kind === 'analysis'
+            ? analysisProvider(settings, normalized) : {kind, config:normalized};
+        const saved = settings[account+'Api'];
+        let key = account === kind ? draft.apiKey : undefined;
         if (key === undefined && sameVaultBinding(saved, config)) {
-            key = getSessionApiKey(kind, saved) || undefined;
+            key = getSessionApiKey(account, saved) || undefined;
             if (key === undefined && validVault(saved.vault)) throw Error('旧加密密钥尚未解锁：请重新填写 API Key 后测试，或先解锁旧密钥');
         }
         const ctx = getContext();
-        if (kind !== 'summary') return testProviderApi(kind, config, ctx, key);
-        return traceApiCall('总结接口测试',ctx,diagnostics=>testProviderApi(kind,config,ctx,key,diagnostics),null,true);
+        if (kind === 'vector') return testProviderApi(kind, config, ctx, key);
+        const label = kind === 'analysis' ? '记忆分析接口测试' : '建图与回填接口测试';
+        return traceApiCall(label,ctx,diagnostics=>testProviderApi(account,config,ctx,key,diagnostics),null,true);
     },
     fetchModels(kind, draft) {
         const config = normalizeProviderConfig(kind, draft, { allowEmptyModel: true });

@@ -12,7 +12,7 @@
     "test:181": "node --test --test-concurrency=1 test/verify_181_*.mjs",
     "test:180": "node --test --test-concurrency=1 test/verify_180_*.mjs",
     "test:evidence": "node test/verify_evidence_coverage.mjs",
-    "test:browser": "node test/browser_161.cjs && node test/browser_161_storage.cjs && node test/browser_170.cjs && node test/browser_motion.cjs",
+    "test:browser": "node test/browser_161.cjs && node test/browser_161_storage.cjs && node test/browser_170.cjs && node test/browser_motion.cjs && node test/browser_193_api.cjs",
     "benchmark:ui": "node test/benchmark_ui.cjs",
     "test:sequence": "node test/verify_161_sequence.mjs",
     "eval:recall": "node test/verify_recall_quality.mjs",

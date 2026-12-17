@@ -241,7 +241,7 @@ test('设置面板保存、重开、加载命名档和清空输出上限，不�
     assert.equal(saved().summaryApi.savedApiKey,'fixture-key');
 });
 
-test('建图思考开关只在总结卡片出现，按协议切换参数并随自定义档保存',async()=>{
+test('建图思考开关不影响向量，按协议切换参数并随自定义档保存',async()=>{
     const {uiSandbox,field,click,save,saved,profile}=await fixture();
     function reopen(){
         uiSandbox.toggleMemoryCenter();
