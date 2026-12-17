@@ -76,7 +76,7 @@ test('P31 与静默建图使用同一获知证据、约定更新和伏笔进展�
 // Optional release smoke test. Supply the output first, then any complete
 // original Haro presets. No embedded scripts are executed.
 if (process.argv.length > 3) {
-    test('完整预设从原附件、P27、P28、P29、P30 升级与交付件一致，且保留定制', async () => {
+    test('完整预设从原附件、P27、P28、P29、P30、P31 升级与交付件一致，且保留定制', async () => {
         const read = path => fs.readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
         const expected = JSON.parse(read(process.argv[2]));
         const rule = p => p.prompts.find(row => row.identifier === id);
@@ -90,7 +90,7 @@ if (process.argv.length > 3) {
             assert.deepEqual(cli.preset, expected);
             assert.deepEqual(JSON.parse((await upgradeHistoryFile(raw)).json), expected);
             if (rule(input).content !== p28) continue;
-            assert.deepEqual(cli.report.applied, ['P31:followups', 'P19:history-owner']);
+            assert.deepEqual(cli.report.applied, ['P31:followups', 'P19:history-owner', 'P32:followup-review']);
             patchHistoryHandoff(input, () => '');
             assert.deepEqual(input, expected);
             rule(input).content = custom;

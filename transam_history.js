@@ -2,6 +2,7 @@ import { HISTORY_NOTE_REGEX } from './transam_bridge.js';
 import { upgradeRubyWriting } from './transam_ruby.js';
 import { patchNarrativePrompts, patchFollowupContract, patchFollowupTrailers } from './transam_prompts.js';
 import { patchFollowupOwner, hasFollowupOwner } from './transam_followups.js';
+import { patchFollowupReview, hasFollowupReview } from './transam_followup_review.js';
 import { patchHistoryUi } from './transam_history_ui.js';
 import { patchHistoryMatching } from './transam_history_match.js';
 import { patchDrawFeedback, patchDrawModes, patchFoldedHistory, patchHistoryConsole, patchPublicRecaps, patchSendRecovery, patchSummaryLifecycle } from './transam_history_repair.js';
@@ -98,8 +99,8 @@ export function patchHistoryHandoff(preset, sha256) {
     if (histories?.length !== 1) throw new Error('未找到唯一的三红 Haro 历史脚本。请选用已联动的 Haro 版。');
     const history = histories[0];
     let updated = patchHistoryMatching(patchHistoryScript(history.content));
-    let followupReady;
-    let historyUiChanged = false, summaryChanged = false, repairChanged = false;
+    let followupReady, reviewReady;
+    let historyUiChanged = false, summaryChanged = false, repairChanged = false, reviewChanged = false;
     if (ext.transam_console.presetVersion === '1.5.0.9') {
         const consoles = entries.filter(s => typeof s?.content === 'string' && s.content.includes('function readTaBridgeSnapshot() {'));
         if (consoles.length !== 1) throw Error('未找到唯一的三红 Haro 联动控制台。');
@@ -113,19 +114,24 @@ export function patchHistoryHandoff(preset, sha256) {
         const nextDraw = draw && patchDrawFeedback(draw.content);
         const repaired = patchContinueEvents(patchHistoryConsole(upgradeRubyWriting(withSummary), nextDraw));
         const previousDrawVersion = ext.transam_console.haroDrawVersion;
-        const nextConsole = patchFollowupContract(patchFollowupOwner(patchDrawModes(preset, patchSummaryLifecycle(repaired))));
-        followupReady = hasFollowupOwner(nextConsole);
+        const withOwner = patchFollowupContract(patchFollowupOwner(patchDrawModes(preset, patchSummaryLifecycle(repaired))));
+        followupReady = hasFollowupOwner(withOwner);
+        // The review uses P31's event-only path. Never install it on a
+        // customised console that still maintains its own unresolved items.
+        const nextConsole = followupReady ? patchFollowupReview(withOwner) : withOwner;
+        reviewChanged = nextConsole !== withOwner;
+        reviewReady = followupReady && hasFollowupReview(nextConsole);
         const kernels = entries.filter(s => s?.content?.includes('function taConvergeDuplicateStoryAndAuditDrafts('));
         if (kernels.length > 1) throw Error('三红通信内核不唯一，无法更新。');
         const kernel = kernels[0];
         const nextKernel = kernel && patchFollowupContract(patchSendRecovery(patchContinuation(kernel.content)));
-        repairChanged = nextConsole !== withSummary || nextDraw !== draw?.content || nextKernel !== kernel?.content ||
+        repairChanged = withOwner !== withSummary || nextDraw !== draw?.content || nextKernel !== kernel?.content ||
             previousDrawVersion !== ext.transam_console.haroDrawVersion;
         if (draw) draw.content = nextDraw;
         if (kernel) kernel.content = nextKernel;
         consoleScript.content = nextConsole;
     }
-    const historyChanged = history.content !== updated || repairChanged;
+    const historyOwnerChanged = history.content !== updated || repairChanged;
     const rule = annotationRule(preset);
     let regex = 'preserved';
     if (rule?.findRegex === HISTORY_NOTE_REGEX) regex = 'current';
@@ -135,7 +141,11 @@ export function patchHistoryHandoff(preset, sha256) {
     }
     history.content = updated;
     const trailersChanged = patchFollowupTrailers(preset);
-    return { historyChanged, historyUiChanged, summaryChanged, repairChanged, followupReady, regex, promptsChanged: patchNarrativePrompts(preset) || trailersChanged };
+    return {
+        historyChanged: historyOwnerChanged || reviewChanged, historyOwnerChanged,
+        historyUiChanged, summaryChanged, repairChanged, followupReady, reviewReady, reviewChanged,
+        regex, promptsChanged: patchNarrativePrompts(preset) || trailersChanged,
+    };
 }
 
 export async function upgradeHistoryFile(text) {

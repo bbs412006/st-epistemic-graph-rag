@@ -67,6 +67,7 @@ if (process.argv[2]) {
     row.content = next;
     const applied = ['P31:followups', 'P19:history-owner'];
     if (patchNarrativePrompts(expected)) applied.push('P20:continuity-prompts');
+    applied.push('P32:followup-review');
     const changes = patchHistoryHandoff(expected, () => '');
     assert.equal(changes.historyChanged, true);
     assert.equal(changes.promptsChanged, true);
@@ -75,6 +76,7 @@ if (process.argv[2]) {
     assert.deepEqual(cli.preset, expected);
     const panel = await upgradeHistoryFile(input);
     assert.equal(panel.promptsChanged, true);
+    assert.equal(panel.reviewReady, true);
     assert.deepEqual(JSON.parse(panel.json), expected);
     assert.equal((await upgradeHistoryFile(panel.json)).promptsChanged, false);
     assert.deepEqual(patchTransAmPreset(expected).report.applied, []);

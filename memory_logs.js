@@ -880,15 +880,17 @@ export function createMemoryLogStore({
             const fact = row && matchingFact(graph, entry, row, npcId);
             return fact ? {npcId, factId, shortId:fact.shortId || factId} : null;
         },
-        recordOutgoing(chatId, logId, { failed = false, unlessSettled = false, verified = false, ownMemory = '', referencedIds = [] } = {}) {
+        recordOutgoing(chatId, logId, { failed = false, unlessSettled = false, recheck = false, verified = false, ownMemory = '', referencedIds = [] } = {}) {
             if (!logId) return;
             const list = loadChat(chatId);
             const target = list.find(e => e.kind === 'recall' && e.id === logId);
-            if (!target || (unlessSettled && target.replyStamp) || target.deliveryStatus === 'failed' || target.traceReduced || target.traceVersion !== 2 ||
+            if (!target || ((unlessSettled || recheck) && target.replyStamp) || target.deliveryStatus === 'failed' || target.traceReduced || target.traceVersion !== 2 ||
                 !WRITING_TYPES.has(target.triggerType)) return;
             if (failed) {
                 setDelivery(target, 'failed');
-            } else if (target.deliveryStatus !== 'sent') {
+            } else if (target.deliveryStatus !== 'sent' || (recheck && (!verified || ownMemory !== target.finalMemory))) {
+                // Recheck edits to this same outgoing request before the reply arrives.
+                // An unchanged repeat must keep the first pass's floor references.
                 if (verified) setDelivery(target, 'sent', ownMemory, referencedIds);
                 else setDelivery(target, 'unverified');
             } else return;

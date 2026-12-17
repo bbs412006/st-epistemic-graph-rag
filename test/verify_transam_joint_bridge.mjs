@@ -1758,8 +1758,10 @@ const inspectIncomplete = text => {
         if (version === '1.5.0.9') {
             const consoleSource = p => p.extensions.tavern_helper.scripts.find(s => s.content.includes('P14-lock-migration')).content;
             const ownerInstalled = consoleSource(patched).includes('/* P31-haro-followups */');
-            if (ownerInstalled) assert.deepEqual(upgrade.report.applied, []);
-            else assert.ok(upgrade.report.applied.every(tag => ['P31:followups', 'P19:history-owner', 'P20:continuity-prompts'].includes(tag)));
+            const reviewInstalled = consoleSource(patched).includes('/* P32-haro-review */');
+            if (reviewInstalled) assert.deepEqual(upgrade.report.applied, []);
+            else if (ownerInstalled) assert.deepEqual(upgrade.report.applied, ['P32:followup-review']);
+            else assert.ok(upgrade.report.applied.every(tag => ['P31:followups', 'P19:history-owner', 'P20:continuity-prompts', 'P32:followup-review'].includes(tag)));
             // Run the shipped bridge readers against one intact legacy ledger.
             // Background extraction disables Slot 8 but must keep Haro as owner.
             const source = consoleSource(upgrade.preset);
@@ -1777,6 +1779,7 @@ const inspectIncomplete = text => {
                 const snapshot = runtime.readTaBridgeSnapshot();
                 assert.equal(snapshot.modules.bigSummary, true);
                 assert.equal(snapshot.modules.haroFollowups, enabled);
+                assert.equal(snapshot.modules.followupReview, true);
                 assert.equal(snapshot.modules.pendingLedger, !enabled);
                 assert.equal(snapshot.capabilities.pendingRollback, !enabled);
                 assert.equal(runtime.bigSummaryPendingEntry([pending]), enabled ? undefined : pending);

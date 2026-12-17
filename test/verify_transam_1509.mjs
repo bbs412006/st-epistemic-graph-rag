@@ -158,13 +158,15 @@ if (fs.existsSync(file) || process.argv[2]) {
             'P25-recent-recaps', 'P25-regenerated-tail', 'P25-plan-boundaries', 'P25-console-plan-boundaries',
             'P25-visible-prefix', 'P26-single-draw', 'P26-continue-draw', 'P26-public-recaps',
             'P27-continuation-tail', 'P27-summary-lifecycle',
-            'P31-haro-event-summary', 'P31-haro-archive-owner', 'P31-haro-followup-panel']
+            'P31-haro-event-summary', 'P31-haro-archive-owner', 'P31-haro-followup-panel', 'P32-haro-review']
             .every(marker => previous.extensions.tavern_helper.scripts.some(s => s.content.includes(marker)));
         const upgraded = await upgradeHistoryFile(JSON.stringify(previous));
         assert.equal(upgraded.historyUiChanged, !hasUi);
         assert.equal(upgraded.summaryChanged, !hasSummaryFix);
         const rubyChanged = upgradeRubyWriting(summaryScript(previous).content) !== summaryScript(previous).content;
         assert.equal(upgraded.historyChanged, !hasUi || !hasSummaryFix || !hasRepairs || rubyChanged);
+        assert.equal(upgraded.reviewReady, true);
+        assert.equal(upgraded.reviewChanged, !summaryScript(previous).content.includes('/* P32-haro-review */'));
         assert.deepEqual(JSON.parse(upgraded.json), input, 'existing Haro file and fresh CLI build must agree');
         assert.deepEqual(patchTransAmPreset(previous).preset, input);
     }
@@ -238,6 +240,7 @@ if (fs.existsSync(file) || process.argv[2]) {
     assert.equal(consoleScript.split('/* P31-haro-event-summary */').length, 2);
     assert.equal(consoleScript.split('/* P31-haro-archive-owner */').length, 2);
     assert.equal(consoleScript.split('/* P31-haro-followup-panel */').length, 2);
+    assert.equal(consoleScript.split('/* P32-haro-review */').length, 2);
     assert.doesNotMatch(rows.get('ta-haro-memory').content, /ta_resolve|与三红去重/);
     assert.ok(scripts.some(s => s.content.includes('/* haro private decision transport */')));
     assert.ok(scripts.some(s => s.content.includes('/* haro private draw */')));
@@ -250,6 +253,8 @@ if (fs.existsSync(file) || process.argv[2]) {
     assert.equal(panel.historyUiChanged, false);
     assert.equal(panel.summaryChanged, false);
     assert.equal(panel.historyChanged, false);
+    assert.equal(panel.reviewChanged, false);
+    assert.equal(panel.reviewReady, true);
     assert.deepEqual(JSON.parse(panel.json), input);
     if (stock) {
         const edited = new Set(['ta-output-contract','ta-output-integrity','ta-4h-deep-execution',

@@ -27,6 +27,9 @@ import {
     splitTurnSources,
     mergeTurnResponses,
     applyTurnPatch,
+    focusFollowups,
+    followupSources, followupScope, stageFollowups,
+    ownedLegacyBook, legacyFollowups,
     repairTurnReferences,
     turnContinuityHint,
     planSources,
@@ -3433,6 +3436,9 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         }
     }
     if (!await prepareFloors(startChatId) || myEpoch !== generationEpoch) return;
+    // The preset can finish loading after this chat was opened.
+    await checkLegacyFollowups();
+    if (myEpoch !== generationEpoch || startChatId !== currentChatId() || !getSettings().enabled) return;
     const rawChat = Array.isArray(context.chat) ? context.chat : [];
     const precomputedFloors = graph.sourceFloors(chat, rawChat);
 
@@ -3497,6 +3503,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     );
     const injectedFactsByNpc = new Map();
     const emittedReminders = [];
+    const focusLines = taPresence.patched ? [] : undefined;
     const recallStartMs = nowMs();
     const currentSceneLocation = inferLatestSceneLocation(rawChat, retrievalMsgId);
     if (isSceneMode) {
@@ -3515,6 +3522,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             currentLocation: currentSceneLocation,
             outInjectedByNpc: injectedFactsByNpc,
             outCommitmentReminders: emittedReminders,
+            outFocusLines: focusLines,
             outRecallDetails: sceneRecallDetails,
             outSceneMerged: sceneMergedItems,
             presetCalendar,
@@ -3769,6 +3777,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             outEmittedFacts: emittedFacts,
             outHistoricalFactIds: emittedHistoricalIds,
             outCommitmentReminders: emittedReminders,
+            outFocusLines: focusLines,
             presetCalendar,
             compactRules,
             queryContext: {
@@ -3844,6 +3853,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         windowFloors,
         maskedSavedChars,
         storyMemory: injectedMemoryText,
+        triggerType: type, focusLines, maxPromptChars,
         memoryTokens: estimateTokens(injectedMemoryText),
         buildRulesTokens: estimateTokens(injectedBuildText),
         updatedAt: Date.now()
@@ -3938,7 +3948,6 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         });
         recordedRecallLogId = logged?.id || '';
         lastInterceptorSnapshot.recallLogId = recordedRecallLogId;
-        lastInterceptorSnapshot.triggerType = type;
         refreshMemoryPanel();
     }
 
@@ -4298,23 +4307,39 @@ async function filterOutgoingArchive(data) {
 
     // This is our final, visibility-filtered request copy, not a server receipt.
     // Require the exact locally composed block, never an arbitrary marker match.
-    if (writing && captured?.recallLogId && captured === lastInterceptorSnapshot &&
+    if (writing && captured && captured === lastInterceptorSnapshot &&
         captured.epoch === startEpoch && captured.chatId === chatId &&
-        captured.triggerType === (data.type || 'normal') && captured.recallLogId === pendingRecallContext?.recallLogId &&
+        captured.triggerType === (data.type || 'normal') &&
         !data.messages.some(m => m.role === 'system' &&
             /^(?:\[TRANS-AM (?:BIG SUMMARY|GRAPH RAG MEMORY) REQUEST\]|\[?TA_BIG_SUMMARY_REQUEST\b)/.test(outgoingText(m).trimStart()))) {
-        const ownMemory = logCapture.ownMemory ?? captured.storyMemory;
-        const systems = data.messages.filter(m => m?.role === 'system').map(outgoingText);
-        const matches = ownMemory ? systems.filter(text => text.includes(ownMemory)) : [];
-        const verified = matches.length === 1 &&
-            matches[0].indexOf(ownMemory) === matches[0].lastIndexOf(ownMemory);
-        if (pendingRecallContext?.reminders) {
-            pendingRecallContext.reminders = pendingRecallContext.reminders.filter(r=>verified && ownMemory.includes(r.line));
-        }
-        memoryLogStore?.recordOutgoing?.(chatId, captured.recallLogId, {
-            ownMemory, verified, referencedIds: logCapture.referencedIds
+        const original = logCapture.ownMemory ?? captured.storyMemory;
+        const moved = archivePolicy.haroFollowups && !backfillJob && captured.focusLines?.length && focusFollowups(data.messages, {
+            ownMemory: original, focusLines: captured.focusLines, maxPromptChars: captured.maxPromptChars, chat: liveCtx.chat
         });
-        if (typeof isMemoryCenterOpen === 'function' && isMemoryCenterOpen()) refreshMemoryPanel();
+        // Some hosts deliver the same settings twice. Recheck both original
+        // fragments without trying to move them or recording a second hit.
+        const recheck = Boolean(captured.focusCopy && captured.focusMessages?.has(data.messages));
+        if (moved) {
+            captured.focusCopy = moved;
+            (captured.focusMessages ??= new WeakSet()).add(data.messages);
+        }
+        if (captured.recallLogId && captured.recallLogId === pendingRecallContext?.recallLogId) {
+            const systems = data.messages.filter(m => m?.role === 'system').map(outgoingText);
+            const split = moved || (captured.focusCopy && systems.includes(captured.focusCopy.focus) && captured.focusCopy);
+            const parts = split ? [split.memory, split.focus] : [original];
+            const ownMemory = parts.join('\n');
+            const verified = parts.every(part => {
+                const matches = part ? systems.filter(text => text.includes(part)) : [];
+                return matches.length === 1 && matches[0].indexOf(part) === matches[0].lastIndexOf(part);
+            });
+            if (pendingRecallContext.reminders) {
+                pendingRecallContext.reminders = pendingRecallContext.reminders.filter(r=>verified && ownMemory.includes(r.line));
+            }
+            memoryLogStore?.recordOutgoing?.(chatId, captured.recallLogId, {
+                ownMemory, verified, recheck, referencedIds: logCapture.referencedIds
+            });
+            if (typeof isMemoryCenterOpen === 'function' && isMemoryCenterOpen()) refreshMemoryPanel();
+        }
     }
 
     // F10 + 第二轮#21: 估算本轮出站各部分 token 占比（含三红静态 <ta_rule_haro_memory> 规则）
@@ -4330,7 +4355,8 @@ async function filterOutgoingArchive(data) {
             if (!text) continue;
             if (msg.role === 'system' && text.startsWith('[TRANS-AM CHAT EVENT ARCHIVE]')) {
                 transamArchiveTokens += estimateTokens(text);
-            } else if (text.includes(HARO_MEMORY_MARKER) || text.includes('<epistemic_long_term_memory')) {
+            } else if (text.includes(HARO_MEMORY_MARKER) || text.includes('<epistemic_long_term_memory') ||
+                (msg.role === 'system' && text.startsWith('【本轮约定与伏笔】'))) {
                 haroMemoryTokens += estimateTokens(text);
                 const epHeaders = text.match(/【事件段 · [^】]+】/g);
                 if (epHeaders) episodeHeaderTokens += estimateTokens(epHeaders.join('\n'));
@@ -5421,7 +5447,9 @@ async function syncCurrentChatGraph() {
             try { await prev; } catch { /* ignore */ }
             if (getContext()?.chatId !== chatId) return false;
         }
-        return await syncCurrentChatGraphImpl(chatId);
+        const loaded = await syncCurrentChatGraphImpl(chatId);
+        if (loaded && currentChatId() === chatId) await checkLegacyFollowups();
+        return loaded;
     })();
 
     const entry = { chatId, promise: task };
@@ -5567,6 +5595,136 @@ async function restorePluginHiddenFloors() {
     return { restoredCount: restored.length, restored, autoHideCoveredFloors: false, message };
 }
 
+// TRANS-AM holds the summary lock until this write completes. Never wait
+// for prepareAnalysis() or for the batch event inside this callback.
+function followupSession(chatId, chat, bookName, legacy) {
+    const ctx = getContext();
+    if (!chatId || activeGraphChatId !== chatId || ctx?.chatId !== chatId || ctx.chat !== chat ||
+        !getSettings().enabled || backfillJob || rubyBusy(chatId) || floorWrite || ownedLegacyBook(ctx) !== bookName) return false;
+    const ta = detectTransAmPresence(ctx, globalThis);
+    return ta.modules.haroFollowups === true && (legacy
+        ? !ta.busy && getSettings().autoCommitments !== false
+        : ta.busy && ta.modules.followupReview === true);
+}
+
+function storeFollowups(chatId, chat, active, collect) {
+    return enqueueGraphWrite(chatId, async () => {
+        if (!active()) return false;
+        const settings = getSettings(), version = graph.graphVersion;
+        const filter = currentStoryFilter(settings);
+        const sources = followupSources(graph, chat, (raw, floor) =>
+            canReadRealtimeReply(chat[floor], true) ? turnEvidence(raw, floor, filter).prose : '');
+        const {items, legacy, batch} = collect(sources, filter);
+        if (!legacy && !items.length) return true;
+        const {staged, report} = stageFollowups(graph, items, sources, settings.autoCommitments !== false);
+        const {applied, promises, threads} = report;
+        if (legacy) {
+            staged.followupImport = {...legacy, applied};
+            staged.graphVersion++;
+        }
+        if (applied || legacy) {
+            if (!active() || graph.graphVersion !== version) return false;
+            const data = staged.serialize({binaryEmbeddings:true});
+            if (lastChatFloorStamps.length) data._floorStamps = lastChatFloorStamps.map(s => s.split('#',1)[0]);
+            if (!await persistSerializedData(chatId, data)) return false;
+            // A storage call may finish after cancellation. The queue still
+            // owns the unchanged source graph until this task returns.
+            if (!active() || graph.graphVersion !== version) {
+                await persistCurrentGraph(chatId);
+                return false;
+            }
+            graph.facts = staged.facts;
+            graph.commitments = staged.commitments;
+            graph.commitmentSeq = staged.commitmentSeq;
+            graph.followupImport = staged.followupImport;
+            graph.graphVersion = staged.graphVersion;
+        }
+        const total = legacy?.total ?? items.length;
+        const duplicates = legacy?.duplicates ?? 0;
+        const skipped = total - applied - duplicates;
+        recordMemoryOp(chatId, {
+            opType:'followup_review',
+            title:legacy ? '三红旧未决事项核对' : '三红大总结 · 约定与伏笔查漏',
+            summary:`核对 ${total} 条 · 约定更新 ${promises} 条 · 伏笔更新 ${threads} 条` +
+                (duplicates ? ` · 已有或已结清 ${duplicates} 条` : '') +
+                (skipped ? ` · 未采纳 ${skipped} 条` : '') + (legacy ? '。原书保留。' : ''),
+            stats:{batch, total, promises, threads, duplicates, skipped}
+        });
+        return true;
+    });
+}
+
+async function applyFollowupReview(request = {}) {
+    const {chatId, bookName, batch, floors, items, isCurrent, signal} = request;
+    const chat = getContext()?.chat;
+    if (!chatId || !bookName || !batch || !Array.isArray(chat) || !Array.isArray(floors) ||
+        !floors.length || !Array.isArray(items) || typeof isCurrent !== 'function') return false;
+    const accepted = new Set(floors);
+    const epoch = turnQueueEpoch;
+    const live = () => {
+        try {
+            return !signal?.aborted && epoch === turnQueueEpoch && followupSession(chatId, chat, bookName, false) &&
+                isCurrent() === true && floors.every(i => Number.isSafeInteger(i) && i >= 0 && chat[i] &&
+                    rowData(chat[i]).mark?.batch === batch);
+        } catch { return false; } // The preset may have been unloaded during storage.
+    };
+    try {
+        if (!live()) return false;
+        const ok = await storeFollowups(chatId, chat, live, () => ({
+            batch, items:items.filter(item => accepted.has(item?.floor))
+        }));
+        if (ok && live()) {
+            syncHaroBridgeState();
+            refreshMemoryPanel();
+            return true;
+        }
+    } catch (error) { log('大总结约定与伏笔核对失败', error?.message); }
+    return false;
+}
+
+// Empty reads are cached only for the current session. Persist a receipt
+// for a nonempty ledger so that replay cannot undo a manual correction.
+const legacyChecks = new WeakMap();
+async function checkLegacyFollowups() {
+    const ctx = getContext(), chatId = ctx?.chatId, chat = ctx?.chat;
+    if (!chatId || !chat?.length || !graph.facts.size || typeof ctx.loadWorldInfo !== 'function' ||
+        getSettings().autoCommitments === false || !ctx.chatMetadata?.ta_big_summary_v1?.ownerChatId) return;
+    const bookName = ownedLegacyBook(ctx);
+    if (!bookName) return;
+    const scope = followupScope(chatId, bookName);
+    if (graph.followupImport?.scope === scope) return;
+    const prior = legacyChecks.get(chat);
+    if (prior?.scope === scope) return prior.job;
+    const epoch = turnQueueEpoch;
+    const active = () => epoch === turnQueueEpoch && followupSession(chatId, chat, bookName, true);
+    if (turnBusy(chatId) || !active()) return;
+    const entry = {scope};
+    legacyChecks.set(chat, entry);
+    entry.job = (async () => {
+        try {
+            const book = await boundedTurnWait(ctx.loadWorldInfo(bookName), 3500, turnController?.signal);
+            if (!book || !active() || turnBusy(chatId)) return;
+            const ok = await storeFollowups(chatId, chat, active, (sources, storyFilter) => {
+                const result = legacyFollowups({graph, context:getContext(), bookName, book, storyFilter, ...sources});
+                if (!result.eligible) return {items:[]};
+                return {items:result.items, legacy:{scope,total:result.total,duplicates:result.duplicates}};
+            });
+            if (ok && active()) {
+                entry.done = true;
+                if (graph.followupImport?.scope === scope) {
+                    syncHaroBridgeState();
+                    refreshMemoryPanel();
+                }
+            }
+        } catch (error) {
+            if (error?.name !== 'AbortError') log('旧未决事项暂时无法核对', error?.message);
+        } finally {
+            if (!entry.done && legacyChecks.get(chat) === entry) legacyChecks.delete(chat);
+        }
+    })();
+    await entry.job;
+}
+
 // The preset reads totals on panel refresh, never a second copy of the records.
 const followupCounts = new WeakMap();
 function followupOverview(chatId) {
@@ -5637,6 +5795,7 @@ function syncHaroBridgeState() {
         hasSettledReply,
         followupOverview,
         publicFollowups,
+        applyFollowupReview,
         getAnalysisSnapshot(request) {
             const settings = getSettings();
             // Synchronous consumers must never receive a half-shifted graph.
@@ -5787,6 +5946,8 @@ function buildInspectorState(legacyVectorCount) {
         autoHideCoveredFloors: Boolean(getSettings().autoHideCoveredFloors),
         transam: {
             ...historyInspector(taPresence, rawChat, getSettings()),
+            followupImport: graph.followupImport && graph.followupImport.scope === followupScope(cid, ownedLegacyBook(ctx))
+                ? {...graph.followupImport} : null,
             book: summaryBook(ctx),
             blockingHiddenFloors,
             blockingHiddenNeedsAction,
@@ -7011,7 +7172,10 @@ const wandActions = {
         return true;
     },
     unhidePluginFloors: restorePluginHiddenFloors,
-    onPanelStateChange: () => syncHaroFab(),
+    onPanelStateChange: open => {
+        syncHaroFab();
+        if (open) void checkLegacyFollowups();
+    },
     async saveApis({ summary, vector, onlyKind = null }) {
         if (backfillJob) throw Error('请在当前记忆任务结束后保存连接');
         const updates = {};

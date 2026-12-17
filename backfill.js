@@ -12,6 +12,9 @@ export { reviewTurn } from './turn_review.js';
 export { splitTurnSources, mergeTurnResponses } from './turn_chunks.js';
 export { repairTurnReferences, turnContinuityHint } from './turn_local.js';
 export { applyTurnPatch } from './turn_patch.js';
+export { focusFollowups } from './followup_focus.js';
+export { followupSources, followupScope, stageFollowups } from './followup_review.js';
+export { ownedLegacyBook, legacyFollowups } from './followup_legacy.js';
 export { applyCommitmentChanges };
 const META = 'ta_big_summary_v1';
 function hash(text, value = 2166136261) {
@@ -2547,7 +2550,7 @@ export function inspectTransamArchive(ctx, name, book, graph, { haroFollowups = 
         ledger,
         openThreads: pendingThreads,
         possibleOverlap: overlaps,
-        note: haroFollowups ? '约定与伏笔由哈啰管理，三红仅归档历史事件。' : '作者视角诊断，未注入角色提示；伏笔匹配仅为字面线索，不自动改写三红数据。'
+        note: haroFollowups ? '约定与伏笔由哈啰管理，旧未决清单保留在原书。' : '作者视角诊断，未注入角色提示；伏笔匹配仅为字面线索，不自动改写三红数据。'
     };
 }
 

@@ -1285,13 +1285,15 @@ ${end}`;
 
     if (joint && historyScript.content.includes('function computeHistoryCutoff(')) {
         const changes = patchHistoryHandoff(preset, value => createHash('sha256').update(value).digest('hex'));
-        if (changes.followupReady === false) report.warning = '控制台与配套版本不一致，已保留原未决事项逻辑。请使用配套 P31 预设。';
-        mark('P19:history-owner', changes.historyChanged);
+        if (changes.followupReady === false) report.warning = '控制台未启用 P31 的哈啰接管，已保留原未决事项逻辑。请使用配套 P32 预设。';
+        else if (changes.reviewReady === false) report.warning = '已保留自定义大总结，未启用约定与伏笔查漏。请使用配套 P32 预设。';
+        mark('P19:history-owner', changes.historyOwnerChanged);
         mark('P19:bracket-notes', changes.regex === 'updated');
         mark('P20:continuity-prompts', changes.promptsChanged);
         if (modern) {
             mark('P22:history-ui', changes.historyUiChanged);
             mark('P23:summary-narrative', changes.summaryChanged);
+            mark('P32:followup-review', changes.reviewChanged);
             verifyScriptSyntax(consoleScript.content, 'TRANS-AM-history-console.js');
             verifyScriptSyntax(kernelScript.content, 'TRANS-AM-history-kernel.js');
         }

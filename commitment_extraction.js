@@ -19,6 +19,11 @@ const uncertain = /[?？]|假如|假设|倘若|要是|如果|万一|想象|梦�
 const denied = /没[有能]?|并非|并不|不曾|不能|不会|尚未|还未|未曾|未能|未[按如约履兑交还取消完付见达告诉]|拒绝|否认|无法|别再|不要|不[交还履兑取完赴告]|\b(?:not|never|didn't|hasn't|without)\b/iu;
 const communicated = /告诉|告知|转告|通知|转述|得知|获悉|听到|听见|知晓|收到了?.{0,12}(?:信件|消息|来信|通知)|\b(?:told|informed|notified|learned)\b/iu;
 
+// A lookup hint for legacy rows, never sufficient proof of an undertaking.
+export function isNewPromise(value) {
+    return agreed.test(text(value));
+}
+
 function supportedAction(action, quote, prose) {
     if (quote.length < 4 || quote.length > 1000 || /[<>]/.test(quote)) return false;
     const i = prose.indexOf(quote);
@@ -30,7 +35,7 @@ function supportedAction(action, quote, prose) {
     if (action === 'add') {
         // A condition may be part of the undertaking itself.
         const at = sentence.search(agreed);
-        return at >= 0 && agreed.test(quote) && !uncertain.test(sentence.slice(0, at)) &&
+        return at >= 0 && isNewPromise(quote) && !uncertain.test(sentence.slice(0, at)) &&
             !denied.test(sentence.slice(0, at)) && !/[?？]|没有答应|未答应|尚未同意|没有同意|并未接受|未接受|只[是有]?提议|提出建议|提议|作废|取消|履行|兑现|改期/.test(sentence);
     }
     const claim = action === 'partial' ? sentence.split(/[，,](?:但|尚|还|余|其余|剩|另)/u)[0] : sentence;

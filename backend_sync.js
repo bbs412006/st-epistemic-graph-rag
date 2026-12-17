@@ -46,6 +46,7 @@ export function stripEmbeddingsFromSerialized(serialized) {
         ...(Array.isArray(serialized._staleInline) && serialized._staleInline.length
             ? { _staleInline: serialized._staleInline.map(([floor, hashes]) => [floor, [...hashes]]) } : {}),
         factSeq: Number.isFinite(serialized.factSeq) ? serialized.factSeq : 0,
+        ...(serialized.followupImport && { followupImport: { ...serialized.followupImport } }),
         ...(Array.isArray(serialized.beliefObservations) && serialized.beliefObservations.length
             ? { beliefObservations: serialized.beliefObservations.map(r => ({ ...r })) } : {}),
         ...(Array.isArray(serialized.roleStates) && serialized.roleStates.length

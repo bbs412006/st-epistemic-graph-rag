@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '1.9.1';
+const PANEL_VERSION = '1.9.2';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -3729,7 +3729,11 @@ async function handleClick(event) {
                     const changed = result.historyChanged || result.historyUiChanged || result.promptsChanged || result.regex === 'updated';
                     if (changed) triggerJsonDownload(result.filename, result.json);
                     if (result.followupReady === false) {
-                        setNotice((changed ? '已导出其他更新。' : '') + '控制台与配套版本不一致，三红未决事项仍会运行。请使用配套 P31 预设。', 'warn', 10000);
+                        setNotice((changed ? '已导出其他更新。' : '') + '控制台与配套版本不一致，三红未决事项仍会运行。请使用配套 P32 预设。', 'warn', 10000);
+                        return;
+                    }
+                    if (result.reviewReady === false) {
+                        setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义大总结。要启用约定与伏笔查漏，请使用配套 P32 预设。', 'warn', 10000);
                         return;
                     }
                     if (!changed) {
@@ -6233,9 +6237,16 @@ function refreshPanel(panel, state) {
     const owner = panel.querySelector('[data-state="followupOwner"]');
     if (owner) {
         owner.hidden = !linkedFollowups;
-        owner.textContent = ta?.modules?.haroFollowups
-            ? '约定与伏笔由哈啰统一管理，三红只归档事件。'
-            : '已隐藏旧未决提醒。请更新三红预设至 P31，停用原未决事项整理。';
+        const notes = [];
+        if (!ta?.modules?.haroFollowups) notes.push('已隐藏旧未决提醒。请将 P31 之前的预设更新至 P32，停止旧未决事项整理。');
+        else {
+            notes.push('约定与伏笔由哈啰统一管理。');
+            notes.push(ta.modules.followupReview ? '三红大总结会同时查漏。' : '升级至 P32 可启用大总结查漏。');
+            if (s.autoCommitments === false) notes.push('自动跟进约定已关闭，约定不会自动记录和提醒。');
+            const check = ta.followupImport;
+            if (check) notes.push(`旧事项 ${check.total} 条，补入 ${check.applied} 条，已有或已结清 ${check.duplicates} 条，未确认 ${check.total - check.applied - check.duplicates} 条。原书保留。`);
+        }
+        owner.textContent = notes.join(' ');
     }
     syncField('transamWindowOwner', s.transamWindowOwner || 'auto');
     syncField('analysisAccess', s.analysisAccess || 'public');

@@ -276,6 +276,17 @@ function escapeXmlCloseTags(text) {
     return text.replace(/<\/(epistemic_long_term_memory|private_memory)\b/gi, '&lt;/$1');
 }
 
+// Capture only the rendering actually inside the recall budget. The final
+// writer pass may move these rows, but cannot look up more graph knowledge.
+function focusFact(line, owners, item, hint) {
+    return {line, owners, kind:hint ? 'thread' : 'fact', factId:item.factId, body:escapeXmlCloseTags(item.effectiveText)};
+}
+
+function focusPromise(reminder, factId) {
+    return {line:reminder.line, owners:[reminder.npcId], kind:'promise',
+        id:reminder.id, factId, body:reminder.content};
+}
+
 export function splitBalancedSentences(text) {
     if (typeof text !== 'string' || !text) return [];
     const sentences = [];
@@ -602,6 +613,7 @@ export class LongTermEpistemicGraph {
     constructor(embeddingService) {
         this.embedder = embeddingService;
         this.excludedNpcs = new Map(); // author exclusions, persisted per chat
+        this.followupImport = null;
         this.personas = new Map();
         this.personaFloors = new Map();
         this.activePersonaId = null;
@@ -5363,7 +5375,7 @@ export class LongTermEpistemicGraph {
     /**
      * 将检索结果格式化为注入模型的双界认知边界 XML 提示词块
      */
-    buildEpistemicPrompt({ npcId, activeFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, outEmittedFacts = null, outHistoricalFactIds = null, outCommitmentReminders = null, compactRules = false, queryContext = null, presetCalendar = false }) {
+    buildEpistemicPrompt({ npcId, activeFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, outEmittedFacts = null, outHistoricalFactIds = null, outCommitmentReminders = null, outFocusLines = null, compactRules = false, queryContext = null, presetCalendar = false }) {
         const rOpts = normalizeRecallV2Options(recallOptions ?? this.recallOptions);
         const resolvedNpc = this.resolveNpcId(npcId);
         const enrichForSort = (item) => {
@@ -5522,8 +5534,10 @@ export class LongTermEpistemicGraph {
             }
         }
 
-        if (Array.isArray(outCommitmentReminders)) {
-            outCommitmentReminders.push(...reminders.filter(r=>profileLines.includes(r.line)));
+        for (const [i, reminder] of reminders.entries()) {
+            if (!profileLines.includes(reminder.line)) continue;
+            if (Array.isArray(outCommitmentReminders)) outCommitmentReminders.push(reminder);
+            outFocusLines?.push(focusPromise(reminder, wokenCommitments[i].commitment.factId));
         }
         const header = makeHeader(profileLines);
         const selectedActive = [];
@@ -5559,7 +5573,9 @@ export class LongTermEpistemicGraph {
                     lastEmittedEpId = item.episodeId;
                 }
             }
-            selectedActive.push(formatLine(entry, i));
+            const line = formatLine(entry, i);
+            selectedActive.push(line);
+            outFocusLines?.push(focusFact(line, [resolvedNpc], item, threadHint(item)));
             if (Array.isArray(outEmittedFacts)) {
                 outEmittedFacts.push({factId: item.factId, entities: item.entities, rareTerms: item.rareTerms});
             }
@@ -5942,7 +5958,7 @@ export class LongTermEpistemicGraph {
             });
             for (const hit of npcCmts) {
                 const reminder = this._commitmentHint(npc,hit,true);
-                suppItems.push({line:reminder.line,reminder,priority:1.10+Math.min(hit.score,10)*0.04});
+                suppItems.push({line:reminder.line,reminder,factId:hit.commitment.factId,priority:1.10+Math.min(hit.score,10)*0.04});
             }
             const npcRelPicked = selectSubjectiveRelations(this.getPromptRelationsAtFloor(npc, sceneCutoff), {
                 presentNpcs: observedPresent,
@@ -6092,7 +6108,7 @@ export class LongTermEpistemicGraph {
                     sectionKey: npc,
                     npc,
                     wrapperOverhead,
-                    line: si.line, reminder:si.reminder,
+                    line: si.line, reminder:si.reminder, factId:si.factId,
                     orderIdx: idx,
                     entry: { score: si.priority, factId: `~supp_${npc}_${idx}` },
                     priority: si.priority + focusBonus
@@ -6134,6 +6150,7 @@ export class LongTermEpistemicGraph {
                     if (cand.reminder) {
                         remainingReminders--;
                         options.outCommitmentReminders?.push(cand.reminder);
+                        options.outFocusLines?.push(focusPromise(cand.reminder, cand.factId));
                     }
                     if (!selectedPrivateSuppByNpc.has(cand.npc)) selectedPrivateSuppByNpc.set(cand.npc, []);
                     selectedPrivateSuppByNpc.get(cand.npc).push({ orderIdx: cand.orderIdx, line: cand.line });
@@ -6160,6 +6177,10 @@ export class LongTermEpistemicGraph {
         if (selectedShared.length) {
             selectedShared.sort(compareFactsChronologically);
             bodyParts.push([SHARED_HEADER, ...selectedShared.map(s => s.line)].join('\n'));
+            if (options.outFocusLines) for (const se of selectedShared) {
+                const line = se.line.startsWith('<private_memory ') ? se.line.slice(se.line.indexOf('\n') + 1, se.line.lastIndexOf('\n')) : se.line;
+                options.outFocusLines.push(focusFact(line, [...se.holders], se.sample, se.threadLabel));
+            }
             if (emittedTracker) {
                 for (const se of selectedShared) {
                     const holderItems = factHolders.get(se.factId)?.items;
@@ -6184,6 +6205,9 @@ export class LongTermEpistemicGraph {
                 ...picked.map(p => p.line)
             ];
             bodyParts.push(`${tagOpen}\n${lines.join('\n')}\n${tagClose}`);
+            if (options.outFocusLines) for (const p of picked) {
+                options.outFocusLines.push(focusFact(p.line, [npc], p.item, threadHint(p.item)));
+            }
             if (emittedTracker) {
                 for (const p of picked) recordEmitted(npc, p.item);
             }
@@ -6285,6 +6309,7 @@ export class LongTermEpistemicGraph {
             ...(this.beliefObservations.length && { beliefObservations: copyBeliefs(this.beliefObservations) }),
             factSeq: this.factSeq,
             ...serializePersonas(this),
+            ...(this.followupImport && { followupImport:{...this.followupImport} }),
             ...(this.excludedNpcs.size ? {excludedNpcs:[...this.excludedNpcs.values()].map(n=>({...n,aliases:[...n.aliases]}))} : {}),
             npcs: Array.from(this.npcs.entries()),
             entities: Array.from(this.entities.entries()).map(([k, set]) => [k, Array.from(set)]),
@@ -6344,6 +6369,11 @@ export class LongTermEpistemicGraph {
 
     deserialize(data) {
         if (!data) return;
+        const receipt = data.followupImport;
+        this.followupImport = receipt && /^\d+:[0-9a-f]+$/.test(receipt.scope) &&
+            [receipt.total, receipt.applied, receipt.duplicates].every(n => Number.isSafeInteger(n) && n >= 0) &&
+            receipt.total >= receipt.applied + receipt.duplicates
+            ? {scope:receipt.scope, total:receipt.total, applied:receipt.applied, duplicates:receipt.duplicates} : null;
         this.excludedNpcs = new Map();
         const cloneRelations = (rels) => {
             if (!rels || typeof rels !== 'object') return undefined;
