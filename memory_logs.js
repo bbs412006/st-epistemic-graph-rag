@@ -726,6 +726,7 @@ export function createMemoryLogStore({
     function copyEntry(entry) {
         return {
             ...entry,
+            ...(entry.stats && {stats:{...entry.stats}}),
             // 1.7.0/1.7.1 formatted names into these operation titles. Keep
             // the stored record, quotations and actual request snapshots intact.
             ...(entry.kind === 'op' && ['relation','commitment'].includes(entry.opType) &&
@@ -839,6 +840,7 @@ export function createMemoryLogStore({
                 usedVector: Boolean(payload.usedVector),
                 visibleCount: Number.isFinite(Number(payload.visibleCount)) ? Number(payload.visibleCount) : 0,
                 elapsedMs: Number.isFinite(Number(payload.elapsedMs)) ? Math.round(Number(payload.elapsedMs) * 10) / 10 : 0,
+                ...(payload.stats && {stats:payload.stats}),
                 recalledCount,
                 historicalCount: Number.isFinite(Number(payload.historicalCount)) ? Number(payload.historicalCount) : 0,
                 emittedCount,
@@ -911,7 +913,7 @@ export function createMemoryLogStore({
             const fact = row && matchingFact(graph, entry, row, npcId);
             return fact ? {npcId, factId, shortId:fact.shortId || factId} : null;
         },
-        recordOutgoing(chatId, logId, { failed = false, unlessSettled = false, recheck = false, verified = false, ownMemory = '', referencedIds = [] } = {}) {
+        recordOutgoing(chatId, logId, { failed = false, unlessSettled = false, recheck = false, verified = false, ownMemory = '', referencedIds = [], stats = null } = {}) {
             if (!logId) return;
             const list = loadChat(chatId);
             const target = list.find(e => e.kind === 'recall' && e.id === logId);
@@ -924,7 +926,8 @@ export function createMemoryLogStore({
                 // An unchanged repeat must keep the first pass's floor references.
                 if (verified) setDelivery(target, 'sent', ownMemory, referencedIds);
                 else setDelivery(target, 'unverified');
-            } else return;
+            } else if (!stats) return;
+            if (stats) target.stats = stats;
             encoded.delete(target);
             persistChat(chatId, list);
         },

@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '1.9.3';
+const PANEL_VERSION = '1.9.4';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -4011,7 +4011,7 @@ async function handleClick(event) {
             if (!text) return;
             try {
                 await navigator.clipboard.writeText(text);
-                setNotice('已复制接口诊断', 'ok');
+                setNotice('已复制诊断', 'ok');
             } catch {
                 setNotice('剪贴板不可用，请长按诊断内容复制。', 'warn');
             }
@@ -5746,6 +5746,7 @@ function opTypeMeta(opType) {
     const map = {
         ingest: { icon: 'edit', label: '实时建图', cls: 'is-ok' },
         ingest_failed: { icon: 'warning', label: '后台任务', cls: 'is-warn' },
+        generation_stop: { icon: 'warning', label: '生成中止', cls: 'is-warn' },
         api_failed: { icon: 'warning', label: '接口异常', cls: 'is-warn' },
         api_request: { icon: 'chain', label: '接口请求', cls: 'is-info' },
         tell: { icon: 'message', label: '知情传递', cls: 'is-info' },
@@ -6016,8 +6017,9 @@ function renderLogBody(entry, judgeBusy) {
         </div>`;
     }
 
+    const stopped = entry.deliveryStatus === 'failed';
     const itemsHtml = items.length === 0
-        ? '<div class="egm-log-empty-items">本轮未召回活跃事实。可用「AI 评分」结合落选候选池检查是否漏召回。</div>'
+        ? '<div class="egm-log-empty-items">本轮未召回活跃事实。' + (stopped ? '' : '可用「AI 评分」结合落选候选池检查是否漏召回。') + '</div>'
         : items.map((it, idx) => {
             const markKey = entry.isSceneMode && it.npcId ? `${it.npcId}::${it.factId}` : it.factId;
             const currentMark = effMarks[markKey] || effMarks[it.factId] || '';
@@ -6077,6 +6079,8 @@ function renderLogBody(entry, judgeBusy) {
         }).join('');
 
     return `<div class="egm-log-body">
+          ${stopped && entry.stats?.stop ? `<div class="egm-log-op-summary"><strong>${escapeHtml(entry.stats.stop)}</strong><br>${escapeHtml(entry.stats.reason || '')}</div>` : ''}
+          ${entry.stats?.diagnostics ? logStage(entry, 'diagnostic', entry.stats.diagnostics, '生成诊断') : ''}
           <details class="egm-log-context" data-log-prompt="${escapeHtml(entry.id)}-query" ${logPromptOpenState.get(entry.id + '-query') ? 'open' : ''}>
             <summary>${egIcon('search')}检索用查询与生成信息${egIcon('down')}</summary>
             <div class="egm-log-metrics">
@@ -6248,7 +6252,7 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
                 <span class="egm-log-time">${escapeHtml(timeStr)}</span>
               </div>
               ${entry.summary ? `<div class="egm-log-op-summary">${escapeHtml(entry.summary)}</div>` : ''}
-              ${entry.stats?.diagnostics ? logStage(entry, 'diagnostic', entry.stats.diagnostics, '接口诊断') : ''}
+              ${entry.stats?.diagnostics ? logStage(entry, 'diagnostic', entry.stats.diagnostics, entry.opType === 'generation_stop' ? '生成诊断' : '接口诊断') : ''}
             </article>`;
         }
 
@@ -6288,7 +6292,7 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
               <span class="egm-log-metrics">
                 <span>召回 ${entry.recalledCount || 0} 条</span>
                 <span>· 预算选入 ${entry.emittedCount || 0} 条</span>
-                <span>· ${entry.elapsedMs ?? 0} ms</span>
+                <span>· 检索 ${entry.elapsedMs ?? 0} ms</span>
                 <span class="egm-log-time">${escapeHtml(timeStr)}</span>
               </span>
               ${legacy || entry.traceReduced ? `<span class="egm-log-note">${legacy ? '旧版日志' : '精简存档'}仅保留预览，内容可能被截断。</span>` : ''}

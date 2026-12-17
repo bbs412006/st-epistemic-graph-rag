@@ -373,8 +373,84 @@ let turnQueueEpoch = 0;
 let lastSettledReply = null;
 let wakeTurnWaiters = null;
 let turnController = typeof AbortController === 'function' ? new AbortController() : null;
+// Measure the portion of serial work that this send actually waits for.
+// A first greeting can start at MESSAGE_SENT, before the interceptor runs.
+let preparingGeneration = null;
+let turnActivity = null;
+const generationStages = {
+    prepare:'发送准备', graph:'建图', profiles:'角色建档', judge:'召回评分',
+    recall:'记忆检索', compose:'组装提示词', check:'请求校验', after:'校验后等待'
+};
+
+function startGenerationTrace(ctx, player = null) {
+    const start = nowMs();
+    const chatId = ctx?.chatId;
+    const rows = ctx?.chat;
+    const first = rows?.[0];
+    const opening = rows?.at(-1)?.is_user && isCardOpening(first) &&
+        rows.findLastIndex(row => row && !row.is_user && !row.is_system) === 0
+        ? {stamp:floorStamp(first), swipe:first.swipe_id ?? 0} : null;
+    return { chatId, start, since:start, times:{}, phase:turnActivity && turnActivity.chatId === chatId ? turnActivity.phase : 'prepare',
+        floor:rows?.at(-1)?.is_user ? rows.length : null, opening, player, waiting:true };
+}
+
+function enterGenerationPhase(trace, phase) {
+    if (!trace || trace.stopped || trace.phase === phase) return;
+    const now = nowMs();
+    trace.times[trace.phase] = (trace.times[trace.phase] || 0) + Math.max(0, now - trace.since);
+    trace.phase = phase;
+    trace.since = now;
+}
+
+function setTurnActivity(chatId, phase) {
+    turnActivity = phase ? {chatId, phase} : null;
+    if (preparingGeneration?.waiting && preparingGeneration.chatId === chatId) {
+        enterGenerationPhase(preparingGeneration, phase || 'prepare');
+    }
+}
+
+// Persist only fixed labels, locally generated reasons, floors and durations.
+// Never put the live player row, request, exception or provider data in a trace.
+function generationStats(trace, source = '', reason = '') {
+    if (!trace) return;
+    const now = nowMs();
+    const times = {...trace.times};
+    times[trace.phase] = (times[trace.phase] || 0) + Math.max(0, now - trace.since);
+    const duration = ms => ms >= 1000 ? (ms / 1000).toFixed(2) + ' 秒' : Math.round(ms * 10) / 10 + ' ms';
+    const label = {haro:'哈啰主动拦截', host:'酒馆停止事件', wait_timeout:'哈啰等待超时'}[source];
+    const stop = label ? label + ' · ' + generationStages[trace.phase] : '';
+    const lines = [
+        Number.isInteger(trace.floor) && '目标楼层 #' + trace.floor,
+        stop || (trace.phase === 'after' ? '哈啰已完成请求校验' : '尚未核对最终请求'),
+        reason,
+        trace.openingNote,
+        ...(trace.timeouts || []),
+        '已观察耗时 ' + duration(Math.max(0, now - trace.start)),
+        ...Object.entries(times).filter(([stage]) => stage !== 'after' || source)
+            .map(([stage, ms]) => generationStages[stage] + ' ' + duration(ms))
+    ];
+    return {source, stop, reason, diagnostics:lines.filter(Boolean).join('\n')};
+}
+
+// A recoverable API timeout is not a cancellation of the main request.
+function noteTurnTimeout(chatId, task, floor) {
+    const trace = preparingGeneration;
+    if (!trace?.waiting || trace.chatId !== chatId || trace.stopped) return;
+    (trace.timeouts ??= new Set()).add(task + (Number.isInteger(floor) ? ' #' + floor : '') + ' 接口超时，详见操作记录');
+}
+
+function stopBeforeRecall(trace, source, reason) {
+    if (trace.stopped) return;
+    trace.stopped = true;
+    const stats = generationStats(trace, source, reason);
+    recordMemoryOp(trace.chatId, {opType:'generation_stop', floor:trace.floor, title:stats.stop, summary:reason, stats});
+    refreshMemoryPanel();
+}
+
 function resetTurnQueue() {
     turnQueueEpoch++;
+    preparingGeneration = null;
+    turnActivity = null;
     lastSettledReply = null;
     turnController?.abort();
     turnController = typeof AbortController === 'function' ? new AbortController() : null;
@@ -395,12 +471,15 @@ function watchTurnTask(chatId, task) {
     try { result = task(); } catch (err) { finish(); throw err; }
     return Promise.resolve(result).finally(finish);
 }
-function queueTurnTask(chatId, task) {
+function queueTurnTask(chatId, phase, task) {
     const epoch = turnQueueEpoch;
     const signal = turnController?.signal;
-    const run = () => {
-        if (currentChatId() === chatId && activeGraphChatId === chatId &&
-            getSettings().enabled && turnQueueEpoch === epoch && !signal?.aborted) return task(signal);
+    const run = async () => {
+        if (currentChatId() !== chatId || activeGraphChatId !== chatId ||
+            !getSettings().enabled || turnQueueEpoch !== epoch || signal?.aborted) return;
+        setTurnActivity(chatId, phase);
+        try { return await task(signal); }
+        finally { if (turnQueueEpoch === epoch) setTurnActivity(chatId, null); }
     };
     const result = watchTurnTask(chatId, () => silentExtractChain.then(run, run));
     silentExtractChain = result.catch(err => log('本轮后台任务异常', err?.message || err));
@@ -564,14 +643,14 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
                 mode: config.mode,
                 customSystemPrefix: config.customSystemPrefix || ''
             });
-            const raw = await boundedTurnWait(traceApiCall('世界书建档', ctx, diagnostics => generateSummary(config, {
+            const raw = await traceApiCall('世界书建档', ctx, diagnostics => boundedTurnWait(generateSummary(config, {
                 kind,
                 systemPrompt: loreSys,
                 prompt: msgs[1].content,
                 diagnostics,
                 responseLength: 512,
                 timeoutMs: 60000, signal
-            }, ctx), floorIndex), 60000, signal);
+            }, ctx), 60000, signal), floorIndex);
             if (signal?.aborted || activeGraphChatId !== chatId || currentChatId() !== chatId) return { ok: false, reason: 'chat_changed' };
             if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
             extracted = parseLoreProfileResponse(raw, npc.name || resolved);
@@ -646,6 +725,7 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
 }
 
 async function runTurnProfiles(chatId, npcIds, floorIndex, {expectedStamp, refusedGrants}, signal) {
+    if (!signal?.aborted) setTurnActivity(chatId, 'profiles');
     for (const nid of new Set(npcIds.filter(Boolean))) {
         const settings = getSettings();
         if (signal?.aborted || !settings.enabled || settings.autoSeedProfileFromLore === false ||
@@ -661,7 +741,7 @@ async function runTurnProfiles(chatId, npcIds, floorIndex, {expectedStamp, refus
 
 function enqueueNpcLoreProfileSync(chatId, npcIds = [], floorIndex = null, options = {}) {
     if (!chatId || !npcIds.length || !getSettings().enabled || getSettings().autoSeedProfileFromLore === false) return;
-    queueTurnTask(chatId, signal => runTurnProfiles(chatId, npcIds, floorIndex, options, signal));
+    queueTurnTask(chatId, 'profiles', signal => runTurnProfiles(chatId, npcIds, floorIndex, options, signal));
 }
 
 // Automatic archival can complete between receipt and commit. Never start a new
@@ -693,6 +773,7 @@ function deferOpening(ctx) {
     if (ctx.chatId && ctx.chatId === activeGraphChatId) {
         // Retain no text or swipe index. Only the final live selection counts.
         deferredOpeningChatId = ctx.chatId;
+        preparingGeneration = null;
         forgetPendingTurn(0);
         lastSettledReply = null;
         pendingRecallContext = null;
@@ -713,7 +794,14 @@ async function startOpening(ctx) {
     if (!source || !isCardOpening(ctx.chat[0]) || pendingSilentTurn(ctx, 0)) return;
     const prior = realtimeEventAt(graph, 0);
     if (matchesTurn(prior, source) || (!prior && graph.isCoveredFloor(0, ctx.chat[0], ctx.chat))) return;
-    await ingestReply(ctx, 0, null, true);
+    const trace = preparingGeneration;
+    if (trace?.chatId === ctx.chatId) enterGenerationPhase(trace, 'graph');
+    try { await ingestReply(ctx, 0, null, true); }
+    finally {
+        if (trace?.chatId === ctx.chatId && trace === preparingGeneration && trace.waiting) {
+            enterGenerationPhase(trace, turnActivity?.phase || 'prepare');
+        }
+    }
 }
 
 function pairedPlayer(prev) {
@@ -937,7 +1025,7 @@ function silentFailureReason(err, stage, http) {
     if (stage === 'write') return '本地图谱写入失败';
     if (err?.code === 'SILENT_INVALID') return '返回内容无法解析';
     const message = String(err?.message || '');
-    if (err?.code === 'TURN_TIMEOUT' || /timeout|超时/i.test(message)) return '请求超时';
+    if (err?.code === 'TURN_TIMEOUT' || err?.name === 'TimeoutError' || /timeout|timed out|超时/i.test(message)) return '请求超时';
     if (stage === 'validate') return '建图数据校验失败';
     if (stage === 'decode') return err?.code === 'MODEL_REFUSAL' ? '模型拒答' : '返回内容无法解析或校验';
     if (stage !== 'request') return '建图准备失败';
@@ -945,7 +1033,7 @@ function silentFailureReason(err, stage, http) {
     if (Number.isInteger(status) && status >= 400 && status < 600) {
         const hint = {
             400:'检查模型和请求参数', 401:'核对密钥是否已保存或解锁', 403:'检查访问权限',
-            404:'检查接口地址和模型名', 413:'请求过长', 429:'检查限流或额度'
+            404:'检查接口地址和模型名', 408:'请求超时', 413:'请求过长', 429:'检查限流或额度', 504:'网关超时'
         }[status] || (status >= 500 ? '服务暂不可用' : '请求被拒绝');
         const label = err.code === 'PROVIDER_ERROR' ? '错误码' : 'HTTP';
         return `副接口 ${label} ${status}，${hint}`;
@@ -1007,6 +1095,7 @@ async function traceApiCall(task, ctx, run, floor = null, probe = false) {
             info.retryAfterMs = failure?.retryAfterMs;
             const result = failure ? silentFailureReason(failure,info.decoding ? 'decode' : 'request',info.http)
                 : probe ? '连接成功' : '接口已返回';
+            if (result.endsWith('超时') && (task === '世界书建档' || task === '召回评分')) noteTurnTimeout(chatId, task, floor);
             recordMemoryOp(chatId, {
                 opType:failure ? 'api_failed' : 'api_request',floor,title:task,summary:result,
                 stats:{diagnostics:[task, result, apiDiagnosticLines(info)].join('\n')}
@@ -1174,7 +1263,7 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
     const job = { ...source, controller, stage:'prepare', manualRetry };
     silentExtractJobs.set(key, job);
 
-    silentExtractChain = queueTurnTask(chatId, async signal => {
+    silentExtractChain = queueTurnTask(chatId, 'graph', async signal => {
         if (silentExtractJobs.get(key) !== job || controller?.signal?.aborted) return;
         const s = getSettings();
         if (!s.enabled || s.realtimeBuildMode === 'inline' || (s.summaryApi?.mode || 'tavern') === 'tavern') return;
@@ -1290,7 +1379,9 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
         } catch (err) {
             if (silentExtractJobs.get(key) === job && (!controller?.signal?.aborted || err?.code === 'TURN_TIMEOUT') &&
                 getSettings().enabled && silentFailureMatches(getContext(), source)) {
-                const reason = (job.patching ? '局部补缺 · ' : '') + silentFailureReason(err, job.stage);
+                const failure = silentFailureReason(err, job.stage);
+                if (failure.endsWith('超时')) noteTurnTimeout(chatId, '建图', messageIndex);
+                const reason = (job.patching ? '局部补缺 · ' : '') + failure;
                 interruptedTurns.delete(messageIndex);
                 // Clear the interrupted-turn marker without masking the original
                 // error or saving a partially written graph after a local exception.
@@ -1574,7 +1665,7 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
             customSystemPrefix: cfg.customSystemPrefix
         });
         const prompt = buildRecallJudgePrompt(entry, { replyText: liveReplyText });
-        const raw = await boundedTurnWait(traceApiCall('召回评分', ctx, diagnostics => generateSummary(cfg, {
+        const raw = await traceApiCall('召回评分', ctx, diagnostics => boundedTurnWait(generateSummary(cfg, {
             kind,
             systemPrompt: sys,
             prompt,
@@ -1582,7 +1673,7 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
             responseLength: 1024,
             signal,
             timeoutMs: 120000
-        }, ctx), entry.floor), 120000, signal, () => ownedJob?.controller?.abort());
+        }, ctx), 120000, signal, () => ownedJob?.controller?.abort()), entry.floor);
         if (signal?.aborted || (isAuto && (currentChatId() !== cid ||
             (entry.branch && !memoryLogStore.matchesBranch(entry,getContext()?.chat,logFloorStamp))))) {
             memoryLogStore.saveAiEval(cid,logId,null);
@@ -1623,7 +1714,7 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
 
 function enqueueAutoRecallJudge(chatId, logId) {
     if (!chatId || !logId) return;
-    queueTurnTask(chatId, async () => {
+    queueTurnTask(chatId, 'judge', async () => {
         const s = getSettings();
         if (!s.enabled || !s.autoJudgeRecall) {
             lastAutoJudgeNote = '';
@@ -1978,16 +2069,21 @@ async function prepareFloors(chatId) {
     return currentChatId() === chatId && activeGraphChatId === chatId && !floorWrite;
 }
 
-async function prepareAnalysis(chatId, { forWriting = false } = {}) {
+async function prepareAnalysis(chatId, { forWriting = false, trace = null } = {}) {
     const epoch = turnQueueEpoch, signal = turnController?.signal;
     const deadline = Date.now() + 120000;
+    const timeout = () => {
+        if (trace) trace.waitTimeout = true;
+        return false;
+    };
     try {
         if (!await boundedTurnWait(prepareFloors(chatId), 120000, signal)) return false;
         while (turnBusy(chatId)) {
             // Legacy presets may already own the summary lock. A deferred
             // extraction is resumed by busy-change, never by holding this lock.
-            if (backfillJob || rubyBusy(chatId) || detectTransAmPresence(getContext(), globalThis).busy ||
-                currentChatId() !== chatId || epoch !== turnQueueEpoch || Date.now() >= deadline) return false;
+            if (trace?.stopped || backfillJob || rubyBusy(chatId) || detectTransAmPresence(getContext(), globalThis).busy ||
+                currentChatId() !== chatId || epoch !== turnQueueEpoch) return false;
+            if (Date.now() >= deadline) return timeout();
             if (deferredSilentJobs.size && !recallJudgeJob) drainDeferredSilentJobs();
             if (!turnBusy(chatId)) break;
             if (!wakeTurnWaiters) {
@@ -2002,6 +2098,7 @@ async function prepareAnalysis(chatId, { forWriting = false } = {}) {
         return epoch === turnQueueEpoch && currentChatId() === chatId && activeGraphChatId === chatId &&
             !floorWrite && !browsingOpening(getContext()?.chat) && !failedTail(chatId, forWriting);
     } catch (err) {
+        if (err?.code === 'TURN_TIMEOUT') return timeout();
         if (err?.name !== 'AbortError') log('等待本轮建图结束失败', err?.message);
         return false;
     }
@@ -3168,7 +3265,11 @@ function samePerspective(captured, ctx) {
 const perspectiveChanged = '发言角色已改变，本轮已停止。请确认当前角色后重新生成。';
 function discardStalePrompt(data, ctx, epoch, reason = perspectiveChanged, captured = lastInterceptorSnapshot) {
     if (captured?.epoch === epoch && captured.recallLogId) {
-        memoryLogStore?.recordOutgoing?.(captured.chatId, captured.recallLogId, { failed: true });
+        // stopGeneration can synchronously emit GENERATION_STOPPED. Commit
+        // the specific reason first so the generic event cannot replace it.
+        memoryLogStore?.recordOutgoing?.(captured.chatId, captured.recallLogId, {
+            failed:true, stats:generationStats(captured.trace, 'haro', reason)
+        });
     }
     // The old perspective may already be mixed into ST's messages. Removing
     // only our prompt slot (or throwing inside the event bus) cannot undo it.
@@ -3180,6 +3281,7 @@ function discardStalePrompt(data, ctx, epoch, reason = perspectiveChanged, captu
     pendingRecallContext = null;
     ctx?.stopGeneration?.();
     toast(reason, 'warning');
+    refreshMemoryPanel();
 }
 
 /* ---------------------------- 拦截器 ------------------------------ */
@@ -3581,6 +3683,16 @@ function storySegments(text) {
     return parts;
 }
 
+// A greeting may have its own HTML controls. Compare visible narrative only
+// when the host removed these decorations after running the interceptor.
+// This is a comparison projection, never copied back into a request.
+function openingText(text) {
+    return text.replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/<(style|script|button|select)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+        .replace(/<(div|span|p|label|h[1-6])\b[^>]*>\s*(?:请)?选择(?:开场白|开局)[：:]?\s*<\/\1\s*>/gi, '')
+        .replace(/<\/?(?:div|span|p|br|section|article|center|b|strong|em|i|hr|img|input)\b[^>]*>/gi, '');
+}
+
 function latestStoryForTurn(raw, start, end, type, openingCopy) {
     if (start === null) return null;
     for (let floor = end - 1; floor >= start; floor--) {
@@ -3591,15 +3703,24 @@ function latestStoryForTurn(raw, start, end, type, openingCopy) {
         // removing the opening selector. Accept that rendition only for a
         // greeting tied to the same source row and selected swipe. Generated
         // replies always require the full story from the selected original.
-        const cardCopy = floor === 0 && isCardOpening(live) && openingCopy && !openingCopy.is_user &&
-            !openingCopy.is_system && !openingCopy.__taHistoryCompacted &&
+        const opening = floor === 0 && isCardOpening(live);
+        const cardCopy = opening && openingCopy && !openingCopy.is_user && !openingCopy.is_system &&
+            typeof openingCopy.mes === 'string' && !openingCopy.__taHistoryCompacted &&
+            !openingCopy.__taHistoryBackfilled && !recapOnly.test(openingCopy.mes) &&
             (openingCopy.swipe_id ?? 0) === (live.swipe_id ?? 0) &&
+            !(openingCopy.mes !== live.mes && Array.isArray(live.swipes) && live.swipes.includes(openingCopy.mes)) &&
             ((live.extra && live.extra === openingCopy.extra) ||
-                (live.send_date != null && live.send_date === openingCopy.send_date && live.name === openingCopy.name));
-        const source = cardCopy && openingCopy.mes?.trim() ? openingCopy.mes : rowData(live).text;
+                (live.name === openingCopy.name && ((live.send_date != null && live.send_date === openingCopy.send_date) ||
+                    openingCopy.mes_id === 0 || openingCopy.index === 0)));
+        // An explicitly empty same-swipe copy is meaningful. Falling back to
+        // the live text would require the host to send a removed selector.
+        const source = cardCopy ? openingCopy.mes : rowData(live).text;
         if (typeof source !== 'string') continue;
-        const parts = storySegments(source);
-        if (parts.length) return { floor, parts, type, swipe: live.swipe_id ?? 0, stamp: floorStamp(live) };
+        const comparison = opening ? openingText(source) : source;
+        const parts = storySegments(comparison);
+        if (parts.length || (opening && !comparison.trim())) {
+            return { floor, parts, type, opening, swipe: live.swipe_id ?? 0, stamp: floorStamp(live) };
+        }
     }
     return null;
 }
@@ -3624,7 +3745,7 @@ function latestStoryIssue(messages, expected, raw, length) {
     const label = '#' + expected.floor + ' 楼';
     const row = raw[expected.floor];
     if (raw.length !== length || !row || row.is_system || row.is_user || (row.swipe_id ?? 0) !== expected.swipe ||
-        floorStamp(row) !== expected.stamp) {
+        floorStamp(row) !== expected.stamp || (expected.opening && !isCardOpening(row))) {
         return '生成期间聊天或 ' + label + '的选中回复发生变化，已停止生成。请确认当前分支后重试。';
     }
     let remaining = expected.parts.length;
@@ -3637,8 +3758,12 @@ function latestStoryIssue(messages, expected, raw, length) {
             ? m.content.filter(part => part?.type === 'text').map(part => part.text).join('') : m.content;
         if (typeof text !== 'string' || !text.trim()) continue;
         if (Number.isInteger(m.__taFloor) && m.__taFloor !== expected.floor) break;
-        const parts = storySegments(text);
+        const parts = storySegments(expected.opening ? openingText(text) : text);
+        // A selector-only card has no story to require. Still reject a
+        // conflicting, explicitly attributed #0, ignoring unrelated prefills.
+        if (!expected.parts.length && m.__taFloor !== expected.floor) continue;
         if (parts.length) sawBody = true;
+        if (!remaining) break;
         for (let j = parts.length - 1; j >= 0; j--) {
             if (!matchesStoryPart(parts[j], expected.parts[remaining - 1])) continue;
             if (--remaining === 0) return '';
@@ -3646,6 +3771,7 @@ function latestStoryIssue(messages, expected, raw, length) {
         // Unmarked provider prefills may follow the actual assistant row.
         if (m.__taFloor === expected.floor && remaining === expected.parts.length) break;
     }
+    if (!expected.parts.length && !sawBody) return '';
     return sawBody
         ? label + '的正文与当前分支不一致或有缺段，已停止生成。请检查该楼和提示词正则。'
         : '请求里缺少 ' + label + '的正文，已停止生成。请检查可用上下文和历史窗口。';
@@ -3741,6 +3867,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const s = getSettings();
     clearGenerationPrompts(!s.enabled || ASSISTANT_GENERATION_TYPES.has(type));
     if (!s.enabled) {
+        preparingGeneration = null;
         pendingRecallContext = null;
         generationEpoch++;
         return;
@@ -3751,12 +3878,34 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const myEpoch = ++generationEpoch;
     const prior = regenerationSource;
     regenerationSource = null;
+    const ctx = getContext();
+    const pending = preparingGeneration;
+    const trace = type === 'normal' && pending?.player && pending.chatId === ctx?.chatId &&
+        ctx.chat?.at(-1) === pending.player ? pending : startGenerationTrace(ctx);
+    trace.player = null;
+    trace.epoch = myEpoch;
+    preparingGeneration = trace;
+    try {
+        await prepareWritingTurn(chat, abort, type, s, prior, trace);
+    } finally {
+        if (preparingGeneration === trace) preparingGeneration = null;
+    }
+};
+
+async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
+    const myEpoch = trace.epoch;
+    const pause = reason => {
+        stopBeforeRecall(trace, trace.waitTimeout ? 'wait_timeout' : 'haro', reason);
+        toast(reason, 'warning');
+        abort?.(true);
+    };
+    const opening = trace.opening;
 
     await waitForWriteQueue(2500);
     if (myEpoch !== generationEpoch) return;
 
     const initialChatId = getContext()?.chatId;
-    if (!initialChatId) return;
+    if (!initialChatId || initialChatId !== trace.chatId) return;
     if (activeGraphChatId !== initialChatId) {
         const synced = await ensureChatGraphSynced(initialChatId);
         if (!synced || myEpoch !== generationEpoch) return;
@@ -3773,14 +3922,19 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     // A quiet provider call must never wait on its own parent task.
     if ((type === 'normal' || type === 'continue') && turnBusy(startChatId)) {
-        const ready = await prepareAnalysis(startChatId, { forWriting:true });
+        const ready = await prepareAnalysis(startChatId, { forWriting:true, trace });
         if (myEpoch !== generationEpoch || currentChatId() !== startChatId) return;
         if (!ready || turnBusy(startChatId)) {
-            toast('上一轮建图仍未完成，本次生成已暂停。请稍后重试。','warning');
-            abort?.(true);
-            return;
+            if (trace.waitTimeout) return pause('等待后台任务超过 120 秒，尚未开始召回。请等任务完成后重试。');
+            if (backfillJob) return pause('正在回填记忆，请等回填结束后重试。');
+            if (rubyBusy(startChatId)) return pause('RUBY 正在分析，请等分析结束后重试。');
+            if (detectTransAmPresence(context, globalThis).busy) return pause('三红正在处理任务，请等任务结束后重试。');
+            if (failedTail(startChatId, true)) return pause('上一轮建图失败，请在记忆中心总览重试。');
+            return pause('后台任务尚未完成，本次生成已暂停。请稍后重试。');
         }
     }
+    trace.waiting = false;
+    enterGenerationPhase(trace, 'prepare');
     if (!await prepareFloors(startChatId) || myEpoch !== generationEpoch) return;
     // The preset can finish loading after this chat was opened.
     await checkLegacyFollowups();
@@ -3820,6 +3974,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const targetFloor = ((replacing || type === 'continue') && tailIsAssistant)
         ? lastRealIdx
         : (tailIsEmptyAssistantPlaceholder ? (rawChat.length - 1) : (rawChat.length || totalMessages));
+    trace.floor = targetFloor;
     const retrievalMsgId = type === 'continue' ? targetFloor : Math.max(0, targetFloor - 1);
     const beforeFloorStamp = rawChat[targetFloor] ? floorStamp(rawChat[targetFloor]) : '';
 
@@ -3850,7 +4005,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const injectedFactsByNpc = new Map();
     const emittedReminders = [];
     const focusLines = taPresence.patched ? [] : undefined;
-    const recallStartMs = nowMs();
+    enterGenerationPhase(trace, 'recall');
+    const recallStartMs = trace.since;
     const currentSceneLocation = inferLatestSceneLocation(rawChat, retrievalMsgId);
     if (isSceneMode) {
         const observedPresent = resolveLatestObservedPresence(rawChat, retrievalMsgId);
@@ -3890,17 +4046,20 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         activeFacts = res.activeFacts;
         historicalFacts = res.historicalFacts;
     }
-    const recallElapsedMs = Math.max(0, nowMs() - recallStartMs);
+    enterGenerationPhase(trace, 'compose');
+    const recallElapsedMs = Math.max(0, trace.since - recallStartMs);
 
     // Retrieval is asynchronous; never apply a result after the user switched chats or speakers.
     if (myEpoch !== generationEpoch || !getSettings().enabled || getContext()?.chatId !== startChatId || activeGraphChatId !== startChatId) return;
     if (!samePerspective({ activeNpc: resolvedNpc, isSceneMode, personaStamp:expectedPersona }, getContext())) {
-        abort?.(true);
-        toast(perspectiveChanged, 'warning');
-        return;
+        return pause(perspectiveChanged);
     }
 
     const firstNarrative = recentNarrativeStart(detectTransAmPresence(context, globalThis), rawChat, historyType, s);
+    if (opening && firstNarrative === 0 && (!isCardOpening(rawChat[0]) ||
+        (rawChat[0].swipe_id ?? 0) !== opening.swipe || floorStamp(rawChat[0]) !== opening.stamp)) {
+        return pause('生成准备期间 #0 楼开场白发生变化，请确认当前分支后重试。');
+    }
     const recentNarrativeFloors = new Set();
     const recentRows = [];
     // Strip graph markup from outbound generation copy only after async checks pass.
@@ -3931,6 +4090,10 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
 
     const latestStory = latestStoryForTurn(rawChat, firstNarrative, replacing ? targetFloor : rawChat.length, type,
         precomputedFloors[0] === 0 ? chat[0] : null);
+    if (latestStory?.opening) {
+        trace.openingNote = latestStory.parts.length ? '#0 开场白 · 核对当前分支和正文'
+            : '#0 开场白 · 处理后无正文，仅核对分支';
+    }
     const coordinated = transamWindowCoordinated(context, s);
     // K7: 协调模式下采用三红历史窗口楼层数作为遮蔽/缓存参考边界
     const effectiveWindow = (coordinated && Number.isInteger(taPresence.historyFloors) && taPresence.historyFloors > 0)
@@ -4186,6 +4349,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const maskedSavedChars = Math.max(0, preMaskChars - postMaskChars);
     lastInterceptorSnapshot = {
         chatId: startChatId,
+        trace,
         personaStamp: expectedPersona,
         activeNpc: isSceneMode ? '群像同台' : resolvedNpc,
         epoch: myEpoch,
@@ -4289,6 +4453,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             usedVector,
             visibleCount,
             elapsedMs: recallElapsedMs,
+            stats: generationStats(trace),
             recalledCount,
             historicalCount,
             emittedCount,
@@ -4308,6 +4473,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             chatId: startChatId,
             epoch: myEpoch,
             expectedFloor: targetFloor,
+            trace,
             baseChatLen: rawChat.length,
             beforeFloorStamp,
             triggerType: type,
@@ -4321,7 +4487,7 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
             recallLogId: recordedRecallLogId
         }
         : null;
-};
+}
 
 // Reorder only known, unmodified blocks from this turn. ST can combine the
 // perspective and memory in one system message. Leave mixed prompts, provider
@@ -4432,12 +4598,14 @@ async function filterOutgoingArchive(data) {
     const startEpoch = generationEpoch;
     const writing = !data.dryRun && ASSISTANT_GENERATION_TYPES.has(data.type || 'normal');
     const captured = browsingOpening(ctx?.chat) ? null : lastInterceptorSnapshot;
+    const matchingTurn = writing && captured?.chatId === chatId && captured?.epoch === startEpoch &&
+        captured.triggerType === (data.type || 'normal');
+    const delivery = matchingTurn && matchesRecallPacket(captured, data, ctx.chat);
+    if (delivery) enterGenerationPhase(captured.trace, 'check');
     if (writing && captured?.chatId === chatId && captured?.epoch === startEpoch &&
         !samePerspective(captured, ctx)) return discardStalePrompt(data, ctx, startEpoch);
     // Number callbacks before any asynchronous archive reads. A slow earlier
     // read cannot overwrite the receipt of a later pass.
-    const delivery = writing && captured?.chatId === chatId && captured?.epoch === startEpoch &&
-        captured.triggerType === (data.type || 'normal') && matchesRecallPacket(captured, data, ctx.chat);
     if (delivery) {
         (captured.deliveryObjects ??= new WeakSet()).add(data).add(data.messages);
         captured.deliveryPass = (captured.deliveryPass || 0) + 1;
@@ -4476,6 +4644,13 @@ async function filterOutgoingArchive(data) {
     // or consult a previous chat's graph while the new one is loading.
     if (!graphReady || (!isSceneMode && !activeNpc)) {
         await filterConvertedArchive(data, {}, null, archivePolicy);
+        if (delivery && captured === lastInterceptorSnapshot && pass === captured.deliveryPass &&
+            captured.recallLogId && captured.recallLogId === pendingRecallContext?.recallLogId) {
+            enterGenerationPhase(captured.trace, 'after');
+            memoryLogStore?.recordOutgoing?.(chatId, captured.recallLogId, {
+                recheck:true, verified:false, stats:generationStats(captured.trace)
+            });
+        }
         return;
     }
 
@@ -4492,7 +4667,10 @@ async function filterOutgoingArchive(data) {
     const liveSettings = getSettings();
     if (!liveSettings.enabled || liveCtx?.chatId !== chatId || activeGraphChatId !== chatId || startEpoch !== generationEpoch ||
         !samePerspective({ activeNpc: resolvedNpc, isSceneMode, personaStamp: expectedPersona }, liveCtx)) {
-        if (writing) discardStalePrompt(data, ctx, startEpoch, perspectiveChanged, captured);
+        const reason = liveCtx?.chatId !== chatId || activeGraphChatId !== chatId ? '请求校验期间聊天已切换。'
+            : !liveSettings.enabled ? '请求校验期间哈啰已暂停。'
+            : startEpoch !== generationEpoch ? '请求已被新一轮生成替代。' : perspectiveChanged;
+        if (writing) discardStalePrompt(data, ctx, startEpoch, reason, captured);
         return;
     }
     // Filtering system messages can shift the continuing assistant's position.
@@ -4720,8 +4898,10 @@ async function filterOutgoingArchive(data) {
             });
             pendingRecallContext.sentReminders = verified ? pendingRecallContext.reminderCandidates.filter(r =>
                 ownMemory.includes((rewritten && copy.remapped?.get(r.line)) || r.line)) : [];
+            enterGenerationPhase(captured.trace, 'after');
             memoryLogStore?.recordOutgoing?.(chatId, captured.recallLogId, {
-                ownMemory, verified, recheck: true, referencedIds: rewritten ? copy.referencedIds : logCapture.referencedIds
+                ownMemory, verified, recheck: true, referencedIds: rewritten ? copy.referencedIds : logCapture.referencedIds,
+                stats:generationStats(captured.trace)
             });
             if (typeof isMemoryCenterOpen === 'function' && isMemoryCenterOpen()) refreshMemoryPanel();
         }
@@ -8679,9 +8859,20 @@ jQuery(async () => {
         }
         if (event_types.GENERATION_STOPPED) {
             eventSource.on(event_types.GENERATION_STOPPED, () => {
+                const reason = '收到酒馆停止事件，宿主未提供发起方或具体原因。';
+                const preparing = preparingGeneration;
                 const stopped = pendingRecallContext || lastInterceptorSnapshot;
-                if (stopped?.recallLogId && stopped.epoch === generationEpoch) {
-                    memoryLogStore?.recordOutgoing?.(stopped.chatId, stopped.recallLogId, { failed: true, unlessSettled: !pendingRecallContext });
+                if (preparing && preparing.chatId === currentChatId() && !browsingOpening(getContext()?.chat)) {
+                    // Retire only the waiting writer. The graph queue must
+                    // still be able to finish and serve a subsequent retry.
+                    preparingGeneration = null;
+                    generationEpoch++;
+                    notifyTurnWaiters();
+                    stopBeforeRecall(preparing, 'host', reason);
+                } else if (stopped?.recallLogId && stopped.epoch === generationEpoch) {
+                    memoryLogStore?.recordOutgoing?.(stopped.chatId, stopped.recallLogId, {
+                        failed:true, unlessSettled:!pendingRecallContext, stats:generationStats(stopped.trace, 'host', reason)
+                    });
                     refreshMemoryPanel();
                 }
                 regenerationSource = null;
@@ -8828,7 +9019,11 @@ jQuery(async () => {
             if (event_types.MESSAGE_SENT) {
                 eventSource.on(event_types.MESSAGE_SENT, trackHandler(index => {
                     const ctx = getContext();
-                    if (ctx?.chat?.[index]?.is_user) return startOpening(ctx);
+                    if (!ctx?.chat?.[index]?.is_user) return;
+                    if (deferredOpeningChatId === ctx.chatId && getSettings().enabled && !browsingOpening(ctx.chat)) {
+                        preparingGeneration = startGenerationTrace(ctx, ctx.chat[index]);
+                    }
+                    return startOpening(ctx);
                 }));
             }
             receiveTurn = trackHandler(async rawMessageIndex => {

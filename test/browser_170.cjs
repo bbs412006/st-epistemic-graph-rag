@@ -1187,6 +1187,24 @@ async function logScenario(browser) {
         await verifyFoldedLogs(page, locator => locator.tap());
         assert.deepEqual(errors,[]);
         console.log('PASS folded traces match the final request on first open and refresh');
+        await page.evaluate(()=>{
+            Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+                writeText:async text=>{window.copiedGeneration=text;}
+            }});
+            story.handlers.get('GENERATION_STOPPED')();
+        });
+        const stopped=page.locator('.egm-log-recall').first();
+        const trace=stopped.locator('[data-stage="diagnostic"]');
+        assert.match(await stopped.innerText(),/酒馆停止事件/);
+        assert.match(await trace.innerText(),/生成诊断/);
+        await trace.locator('summary').tap();
+        await trace.locator('[data-action="copyApiDiagnostic"]').tap();
+        const copied=await page.evaluate(()=>window.copiedGeneration);
+        assert.match(copied,/酒馆停止事件 · 校验后等待/);
+        assert.match(copied,/记忆检索 .*ms/);
+        assert.doesNotMatch(copied,/沈星|匿名信|旧船票/);
+        assert.equal(await stopped.evaluate(el=>el.scrollWidth>el.clientWidth+1),false);
+        console.log('PASS mobile generation diagnostics, source, timing and copy without chat content');
         await page.locator('[data-tab="memories"]').tap();
         await page.locator('[data-action="selectNpc"][data-npc-id="沈星"]').tap();
         const list=page.locator('[data-wb="memoryList"]');

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
+import { setImmediate as flush } from 'node:timers/promises';
 import { bootHarness } from './host_fixture.mjs';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 import * as lore from '../lore_profile_sync.js';
@@ -66,6 +67,235 @@ const enableWindow = h => {
     h.env.__taBridge__.capabilities = {floorAnnotation:true};
     h.env.document[Symbol.for('transam.history.window')] = {recentWindowStart:()=>0};
 };
+
+function requestForOpening(text) {
+    return {type:'normal', messages:[
+        {role:'system',content:'<ta_rule_core>开场</ta_rule_core>'},
+        ...(text ? [{role:'assistant',__taFloor:0,content:text}] : []),
+        {role:'user',__taFloor:1,content:player().mes}
+    ]};
+}
+
+const latestRecall = h => h.wandActions.getLogs().entries.find(e=>e.kind==='recall');
+const preRecallStops = h => h.wandActions.getLogs().entries.filter(e=>e.opType==='generation_stop');
+
+test('仅开场控件、正则清空的同分支副本和最后一步移除 HTML 装饰均可放行，不回灌原文',async t=>{
+    const h=await setup(t,assert.fail);
+    enableWindow(h);
+    h.env.getSettings().realtimeBuildMode='inline';
+    const controls='<style>.card{display:block}</style><div>选择开场白</div><button>选择甲</button>';
+    const first=h.ctx.chat[0]={...row(controls+'<p>'+opening+'</p>'),extra:{},send_date:100};
+    await h.start();
+    for (const [source,copy,wire] of [
+        [first.mes,first.mes,opening], [controls,controls,''], [first.mes,'',''], [first.mes,'   ','']
+    ]) {
+        first.mes=source;
+        const rows=structuredClone(h.ctx.chat);
+        rows[0].mes=copy;
+        await h.env.epistemicGraphInterceptor(rows,8192,assert.fail,'normal');
+        const request=requestForOpening(wire);
+        await h.handlers.get('chat_completion_settings_ready')(request);
+        assert.equal(request.messages.length,wire?3:2);
+        assert.doesNotMatch(JSON.stringify(request),/选择甲|选择开场白/);
+        assert.equal(first.mes,source);
+        assert.equal(latestRecall(h).recalledCount,0);
+        assert.match(latestRecall(h).stats.diagnostics,/哈啰已完成请求校验/);
+    }
+    assert.equal(h.warnings.length,0);
+    assert.equal(h.requests.length,0);
+});
+
+test('清空副本仍核对开场分支，旧候选、正文被截断和挪到 #0 的生成回复均不可替换',async t=>{
+    const h=await setup(t,assert.fail);
+    enableWindow(h);
+    h.env.getSettings().realtimeBuildMode='inline';
+    const first=h.ctx.chat[0]={...row(opening+reply),send_date:101,swipes:[opening+reply,alternative]};
+    await h.start();
+    // The host echoes the stop event synchronously and may emit it again.
+    h.ctx.stopGeneration=()=>h.handlers.get('generation_stopped')();
+    for (const mode of ['missing','truncated','stale-copy','switched','generated','compacted','wrong-swipe']) {
+        first.swipe_id=0;
+        first.gen_finished=mode==='generated'?12345:null;
+        const rows=structuredClone(h.ctx.chat);
+        if (mode==='stale-copy') rows[0].mes=alternative;
+        if (mode==='wrong-swipe') rows[0].swipe_id=1;
+        if (mode==='compacted') rows[0].__taHistoryCompacted=true;
+        if (['switched','generated','compacted','wrong-swipe'].includes(mode)) rows[0].mes='';
+        await h.env.epistemicGraphInterceptor(rows,8192,assert.fail,'normal');
+        if (mode==='switched') first.swipe_id=1;
+        const request=requestForOpening(mode==='truncated'?opening:mode==='stale-copy'?alternative:'');
+        await h.handlers.get('chat_completion_settings_ready')(request);
+        h.handlers.get('generation_stopped')();
+        const entry=latestRecall(h);
+        assert.equal(request.messages.length,0,mode);
+        assert.equal(entry.deliveryStatus,'failed',mode);
+        assert.equal(entry.stats.source,'haro');
+        assert.equal(entry.stats.reason,h.warnings.at(-1));
+        assert.match(entry.stats.reason,mode==='switched'?/选中回复发生变化/:/#0 楼/);
+        assert.match(entry.stats.diagnostics,/哈啰主动拦截 · 请求校验/);
+        assert.doesNotMatch(entry.stats.diagnostics,/铜钥匙|银钥匙|林舟|然后呢|provider\.invalid|private-test-key/);
+    }
+    assert.equal(preRecallStops(h).length,0);
+});
+
+test('零召回后收到酒馆事件，区分校验之前和之后，不猜测手动停止或正文超时',async t=>{
+    const h=await setup(t,assert.fail);
+    enableWindow(h);
+    h.env.getSettings().realtimeBuildMode='inline';
+    let now=0;
+    h.env.performance.now=()=>now;
+    await h.start();
+    await h.generate();
+    h.handlers.get('generation_stopped')();
+    assert.match(latestRecall(h).stats.stop,/酒馆停止事件 · 组装提示词/);
+    await h.generate();
+    now+=750;
+    await h.handlers.get('chat_completion_settings_ready')(requestForOpening(opening));
+    now+=120000;
+    h.handlers.get('generation_stopped')();
+    const entry=latestRecall(h);
+    assert.equal(entry.stats.source,'host');
+    assert.equal(entry.deliveryStatus,'failed');
+    assert.equal(entry.recalledCount,0);
+    assert.equal(entry.elapsedMs,0);
+    assert.match(entry.stats.diagnostics,/组装提示词 750 ms\n请求校验 0 ms\n校验后等待 120.00 秒/);
+    assert.doesNotMatch(entry.stats.diagnostics,/超时|手动|主动拦截/);
+    assert.equal(h.warnings.length,0);
+    assert.equal(preRecallStops(h).length,0);
+    // No speaker was selected. The archive-only path still finishes checking.
+    h.ctx.name2='';
+    h.ctx.characters=[];
+    h.env.getSettings().transamArchivePolicy='strict';
+    await h.generate();
+    await h.handlers.get('chat_completion_settings_ready')(requestForOpening(opening));
+    assert.equal(latestRecall(h).deliveryStatus,'unverified');
+    assert.match(latestRecall(h).stats.diagnostics,/已完成请求校验/);
+});
+
+// The real provider, graph and serial task queue use a synthetic clock. The
+// graph takes 45 seconds and the two character profiles follow it in order.
+async function timedOpening(t, durations) {
+    let now=0;
+    const timers=new Map(), calls=[];
+    const schedule=(fn,ms)=>{timers.set(fn,now+ms);return fn;};
+    const advance=async ms=>{
+        const until=now+ms;
+        for (let i=0;i<100;i++) {
+            await flush();
+            const next=[...timers].sort((a,b)=>a[1]-b[1])[0];
+            if (!next || next[1]>until) {now=until;return;}
+            timers.delete(next[0]);
+            now=next[1];
+            next[0]();
+        }
+        assert.fail('定时器未退出');
+    };
+    const line='沈星和陆离一同收起铜钥匙。';
+    const names=['沈星','陆离'];
+    const h=await setup(t,async (_,n)=>{
+        calls.push(now);
+        await new Promise(resolve=>schedule(resolve,durations[n-1]));
+        if(n>1) return ok('{"role":"船长"}');
+        const fact=payload(line);
+        fact.present=names;
+        fact.grants.push({...fact.grants[0],npcId:names[1]});
+        return ok(JSON.stringify(fact));
+    });
+    enableWindow(h);
+    Object.assign(h.env,{setTimeout:schedule,clearTimeout:fn=>timers.delete(fn),
+        performance:{now:()=>now},Date:class extends Date{static now(){return now;}}});
+    h.ctx.chat[0]=row(line);
+    h.ctx.characterId=0;
+    h.ctx.characters[0].data={character_book:{entries:names.map(n=>({key:[n],comment:n,content:n+'是渡口的船长，擅长开船。'}))}};
+    h.env.getSettings().autoSeedProfileFromLore=true;
+    h.ctx.chat.push(player());
+    await h.handlers.get('message_sent')(1);
+    const aborts=[];
+    const pending=h.env.epistemicGraphInterceptor(structuredClone(h.ctx.chat),8192,value=>aborts.push(value),'normal');
+    return {h,line,pending,advance,calls,aborts};
+}
+
+test('首轮计时涵盖建图和串行建档，118 秒后正常召回，与检索耗时分开',async t=>{
+    const {h,line,pending,advance,calls,aborts}=await timedOpening(t,[45000,34000,39000]);
+    await advance(118000);
+    await pending;
+    await h.handlers.get('chat_completion_settings_ready')(requestForOpening(line));
+    assert.deepEqual(calls,[0,45000,79000]);
+    assert.deepEqual(aborts,[]);
+    const entry=latestRecall(h);
+    assert.equal(entry.elapsedMs,0);
+    assert.match(entry.stats.diagnostics,/已观察耗时 118.00 秒/);
+    assert.match(entry.stats.diagnostics,/建图 45.00 秒\n角色建档 73.00 秒\n记忆检索 0 ms/);
+    assert.doesNotMatch(entry.stats.diagnostics,/船长|铜钥匙|渡口|private-test-key/);
+});
+
+for (const host of [false,true]) {
+    test((host?'宿主停止':'等待超过上限')+'时仅记一次召回前中止，后台收尾后可以重试',async t=>{
+        const {h,pending,advance,calls,aborts}=await timedOpening(t,[45000,40000,45000]);
+        await advance(host?60000:120000);
+        if (host) h.handlers.get('generation_stopped')();
+        await pending;
+        assert.deepEqual(aborts,host?[]:[true]);
+        assert.equal(latestRecall(h),undefined);
+        const [op]=preRecallStops(h);
+        assert.equal(op.floor,2);
+        assert.equal(op.stats.source,host?'host':'wait_timeout');
+        assert.match(op.stats.stop,/角色建档/);
+        assert.match(op.stats.diagnostics,host?/角色建档 15.00 秒/:/角色建档 75.00 秒/);
+        await advance(130000);
+        assert.equal(latestRecall(h),undefined);
+        await h.generate();
+        assert.deepEqual(calls,[0,45000,85000]);
+        assert.equal(preRecallStops(h).length,1);
+        assert.equal(latestRecall(h).deliveryStatus,'selected');
+        assert.doesNotMatch(latestRecall(h).stats.diagnostics,/建档|超时|停止事件/);
+    });
+}
+
+test('建图接口超时写入当轮诊断，但可恢复的开场失败不标成生成中止',async t=>{
+    const h=await setup(t,()=>{throw Object.assign(Error('private-body'),{name:'TimeoutError'});});
+    await h.start();
+    await h.generate();
+    assert.match(h.logs()[0].summary,/请求超时/);
+    const entry=latestRecall(h);
+    assert.equal(entry.deliveryStatus,'selected');
+    assert.match(entry.stats.diagnostics,/建图 #0 接口超时/);
+    assert.doesNotMatch(entry.stats.diagnostics,/private-body|主动拦截/);
+});
+
+test('首条用户输入到召回之间切换开场，旧副本不会继续送出',async t=>{
+    const h=await setup(t,assert.fail);
+    enableWindow(h);
+    h.env.getSettings().realtimeBuildMode='inline';
+    await h.start();
+    const stale=structuredClone(h.ctx.chat);
+    h.ctx.chat[0]=row(alternative,1);
+    const aborts=[];
+    await h.env.epistemicGraphInterceptor(stale,8192,x=>aborts.push(x),'normal');
+    assert.deepEqual(aborts,[true]);
+    assert.equal(latestRecall(h),undefined);
+    assert.match(preRecallStops(h)[0].summary,/#0 楼开场白发生变化/);
+    await h.generate();
+    await h.handlers.get('chat_completion_settings_ready')(requestForOpening(alternative));
+    assert.equal(latestRecall(h).stats.source,'');
+});
+
+test('角色建档副接口超时后继续按序处理，诊断与主请求的停止来源互不覆盖',async t=>{
+    const {h,line,pending,advance,calls,aborts}=await timedOpening(t,[1000,65000,500]);
+    await advance(67000);
+    await pending;
+    await h.handlers.get('chat_completion_settings_ready')(requestForOpening(line));
+    assert.deepEqual(calls,[0,1000,61000]);
+    assert.deepEqual(aborts,[]);
+    const failures=h.wandActions.getLogs().entries.filter(e=>e.opType==='api_failed');
+    assert.equal(failures.length,1);
+    assert.match(failures[0].summary,/请求超时/);
+    assert.match(latestRecall(h).stats.diagnostics,/世界书建档 #0 接口超时/);
+    assert.notEqual(latestRecall(h).deliveryStatus,'failed');
+    h.handlers.get('generation_stopped')();
+    assert.equal(latestRecall(h).stats.source,'host');
+    assert.match(latestRecall(h).stats.diagnostics,/世界书建档 #0 接口超时/);
+});
 
 test('开场白浏览、编辑、来回切换和预览请求不建图、不记日志、不拦截。首发只读最后选择', async t => {
     const h = await setup(t,()=>answer(alternative));
