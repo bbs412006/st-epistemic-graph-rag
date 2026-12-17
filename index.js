@@ -299,6 +299,8 @@ let regenerationSource = null;
 // An optional TRANS-AM plan belongs to this exact outgoing object, never the next quiet/parallel call.
 const storyPlans = new WeakMap();
 let pendingRecallContext = null;
+let deferredOpeningChatId = '';
+let ingestReply;
 let recallJudgeJob = null;
 const deferredAutoJudgeLogs = new Map();
 const settledRecallLogIds = new Set();
@@ -412,10 +414,11 @@ function turnBusy(chatId) {
             .some(job => job.chatId === chatId)));
 }
 
-function failedTail(chatId) {
+function failedTail(chatId, allowOpeningFailure = false) {
     const ctx = getContext();
     if (!failedSilentJobs.size || !chatId || chatId !== ctx?.chatId) return false;
     const floor = ctx.chat?.findLastIndex(row => row && !row.is_user && !row.is_system);
+    if (allowOpeningFailure && floor === 0 && isCardOpening(ctx.chat[0])) return false;
     return silentFailureMatches(ctx,failedSilentJobs.get(chatId + ':' + floor),true);
 }
 
@@ -667,6 +670,47 @@ function canReadRealtimeReply(msg, allowArchived = false) {
     const swipe = msg.swipe_info?.[msg.swipe_id ?? 0];
     const flags = [msg, msg.extra, swipe, swipe?.extra].filter(Boolean);
     return flags.some(f => f[GHOST_HIDE_META_KEY] === true || f.transam_summary_hidden === true || f.ta_big_summary_v1?.batch);
+}
+
+// A character card can expose the first greeting at CHAT_CHANGED, send
+// MESSAGE_RECEIVED(0, 'first_message') again and reuse the row on every swipe.
+// A generated reply moved to #0 by a deletion is still a normal reply.
+function isCardOpening(first) {
+    return canReadRealtimeReply(first) && !first.gen_started && !first.gen_finished && !first.extra?.transam_history_window;
+}
+
+function browsingOpening(rows) {
+    return Array.isArray(rows) && isCardOpening(rows[0]) &&
+        !rows.some((row, i) => i > 0 && row && !row.is_system && !row.is_hidden &&
+            (row.mes?.trim?.() || row.extra?.media?.length || row.extra?.file));
+}
+
+function deferOpening(ctx) {
+    if (!browsingOpening(ctx?.chat)) return false;
+    if (ctx.chatId && ctx.chatId === activeGraphChatId) {
+        // Retain no text or swipe index. Only the final live selection counts.
+        deferredOpeningChatId = ctx.chatId;
+        forgetPendingTurn(0);
+        lastSettledReply = null;
+        pendingRecallContext = null;
+        lastInterceptorSnapshot = null;
+        regenerationSource = null;
+    }
+    return true;
+}
+
+async function startOpening(ctx) {
+    if (!deferredOpeningChatId || deferredOpeningChatId !== ctx?.chatId ||
+        activeGraphChatId !== ctx.chatId || !ingestReply || !getSettings().enabled ||
+        browsingOpening(ctx.chat)) return;
+    // Claim before the first await. SENT, the interceptor and the first
+    // subsequent reply can all report the same transition into play.
+    deferredOpeningChatId = '';
+    const source = silentSource(ctx, 0);
+    if (!source || !isCardOpening(ctx.chat[0]) || pendingSilentTurn(ctx, 0)) return;
+    const prior = realtimeEventAt(graph, 0);
+    if (matchesTurn(prior, source) || (!prior && graph.isCoveredFloor(0, ctx.chat[0], ctx.chat))) return;
+    await ingestReply(ctx, 0, null, true);
 }
 
 function pairedPlayer(prev) {
@@ -1812,6 +1856,12 @@ function reconcileFloors(ctx, reported = false, arg, restoredPlan = null) {
     const deletionPlan = restoredPlan || unreportedDeletion(ctx.chat) || (reported &&
         computeDeletedFloorIndices(prevStamps, ctx.chat.map(floorIdentity)));
     if (!deletionPlan || (deletionPlan.exact && !deletionPlan.deleted.length)) return floorWrite;
+    if (deletionPlan.deleted.includes(0) || !ctx.chat.length) deferredOpeningChatId = '';
+    else if (deferOpening(ctx) && prevStamps.length <= 1 && !restoredPlan) {
+        // Some clients report a replaced greeting as a delete plus insert.
+        initFloorSwipeMap(ctx.chat);
+        return floorWrite;
+    }
     const pending = reconcileSilentJobs(ctx, deletionPlan);
     const unpaired = [];
     if (deletionPlan.exact) {
@@ -1851,7 +1901,8 @@ function reconcileFloors(ctx, reported = false, arg, restoredPlan = null) {
             const cardTitle = activeCardTitleForFilter(ctx);
             for (let i = truncateAt; i < ctx.chat.length; i++) {
                 const msg = ctx.chat[i];
-                if (!getSettings().enabled || !msg || msg.is_user || msg.extra?.type === 'narrator') continue;
+                if (!getSettings().enabled || !msg || msg.is_user || msg.extra?.type === 'narrator' ||
+                    (i === 0 && browsingOpening(ctx.chat))) continue;
                 const rawText = rowData(msg).text;
                 if (typeof rawText === 'string' && (rawText.includes('<ta_graph_delta') || rawText.includes('<graph_op'))) {
                     const stamp = floorStamp(msg);
@@ -1910,7 +1961,7 @@ async function prepareFloors(chatId) {
     return currentChatId() === chatId && activeGraphChatId === chatId && !floorWrite;
 }
 
-async function prepareAnalysis(chatId) {
+async function prepareAnalysis(chatId, { forWriting = false } = {}) {
     const epoch = turnQueueEpoch, signal = turnController?.signal;
     const deadline = Date.now() + 120000;
     try {
@@ -1929,7 +1980,10 @@ async function prepareAnalysis(chatId) {
             }
             await boundedTurnWait(wakeTurnWaiters.promise, Math.max(1, deadline - Date.now()), signal);
         }
-        return epoch === turnQueueEpoch && currentChatId() === chatId && activeGraphChatId === chatId && !floorWrite && !failedTail(chatId);
+        // A failed opening extraction is retryable. It must not prevent
+        // the first turn from using the greeting already in the prompt.
+        return epoch === turnQueueEpoch && currentChatId() === chatId && activeGraphChatId === chatId &&
+            !floorWrite && !browsingOpening(getContext()?.chat) && !failedTail(chatId, forWriting);
     } catch (err) {
         if (err?.name !== 'AbortError') log('等待本轮建图结束失败', err?.message);
         return false;
@@ -3405,7 +3459,7 @@ async function releaseRecentGhosts(type, options, dryRun) {
     const s = getSettings();
     if (dryRun || !s.enabled || !ASSISTANT_GENERATION_TYPES.has(type)) return;
     const ctx = getContext();
-    if (!ctx?.chatId || !ctx.chat?.length) return;
+    if (!ctx?.chatId || !ctx.chat?.length || browsingOpening(ctx.chat)) return;
     // SillyTavern removes a regenerated answer from live chat before the
     // interceptor runs. A swipe only removes it from the generation copy.
     regenerationSource = type === 'regenerate'
@@ -3502,16 +3556,22 @@ function storySegments(text) {
     return parts;
 }
 
-function latestStoryForTurn(raw, start, end, type) {
+function latestStoryForTurn(raw, start, end, type, openingCopy) {
     if (start === null) return null;
     for (let floor = end - 1; floor >= start; floor--) {
         const live = raw[floor];
         if (!live || live.is_system || live.is_user || live.extra?.tool_invocations?.length ||
             live.extra?.type === 'narrator') continue;
-        // The selected original determines the expected action. A shorter
-        // prompt copy may merely omit an audit note, and an equally long one
-        // could already be a different swipe. Compare both in the same form.
-        const source = rowData(live).text;
+        // ST runs card-specific prompt regexes before the interceptor, e.g.
+        // removing the opening selector. Accept that rendition only for a
+        // greeting tied to the same source row and selected swipe. Generated
+        // replies always require the full story from the selected original.
+        const cardCopy = floor === 0 && isCardOpening(live) && openingCopy && !openingCopy.is_user &&
+            !openingCopy.is_system && !openingCopy.__taHistoryCompacted &&
+            (openingCopy.swipe_id ?? 0) === (live.swipe_id ?? 0) &&
+            ((live.extra && live.extra === openingCopy.extra) ||
+                (live.send_date != null && live.send_date === openingCopy.send_date && live.name === openingCopy.name));
+        const source = cardCopy && openingCopy.mes?.trim() ? openingCopy.mes : rowData(live).text;
         if (typeof source !== 'string') continue;
         const parts = storySegments(source);
         if (parts.length) return { floor, parts, type, swipe: live.swipe_id ?? 0, stamp: floorStamp(live) };
@@ -3680,10 +3740,15 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
     const context = getContext();
     const startChatId = context?.chatId;
     if (!startChatId || startChatId !== initialChatId || activeGraphChatId !== startChatId) return;
+    if (deferOpening(context)) return;
+    if (deferredOpeningChatId === startChatId) {
+        await startOpening(context);
+        if (myEpoch !== generationEpoch || currentChatId() !== startChatId) return;
+    }
 
     // A quiet provider call must never wait on its own parent task.
     if ((type === 'normal' || type === 'continue') && turnBusy(startChatId)) {
-        const ready = await prepareAnalysis(startChatId);
+        const ready = await prepareAnalysis(startChatId, { forWriting:true });
         if (myEpoch !== generationEpoch || currentChatId() !== startChatId) return;
         if (!ready || turnBusy(startChatId)) {
             toast('上一轮建图仍未完成，本次生成已暂停。请稍后重试。','warning');
@@ -3839,7 +3904,8 @@ globalThis.epistemicGraphInterceptor = async function (chat, contextSize, abort,
         if (mes !== chat[i]?.mes) chat[i] = { ...chat[i], mes };
     }
 
-    const latestStory = latestStoryForTurn(rawChat, firstNarrative, replacing ? targetFloor : rawChat.length, type);
+    const latestStory = latestStoryForTurn(rawChat, firstNarrative, replacing ? targetFloor : rawChat.length, type,
+        precomputedFloors[0] === 0 ? chat[0] : null);
     const coordinated = transamWindowCoordinated(context, s);
     // K7: 协调模式下采用三红历史窗口楼层数作为遮蔽/缓存参考边界
     const effectiveWindow = (coordinated && Number.isInteger(taPresence.historyFloors) && taPresence.historyFloors > 0)
@@ -4340,7 +4406,7 @@ async function filterOutgoingArchive(data) {
     if (!s.enabled) return;
     const startEpoch = generationEpoch;
     const writing = !data.dryRun && ASSISTANT_GENERATION_TYPES.has(data.type || 'normal');
-    const captured = lastInterceptorSnapshot;
+    const captured = browsingOpening(ctx?.chat) ? null : lastInterceptorSnapshot;
     if (writing && captured?.chatId === chatId && captured?.epoch === startEpoch &&
         !samePerspective(captured, ctx)) return discardStalePrompt(data, ctx, startEpoch);
     // Number callbacks before any asynchronous archive reads. A slow earlier
@@ -5650,6 +5716,9 @@ async function reconcileStoredTurns(ctx, data, { branch = false } = {}) {
         for (const floor of plan.deleted.slice().reverse()) stamps.splice(floor, 1);
     } else initFloorSwipeMap(rows);
     bindCurrentPersona(ctx,true);
+    // An older host may not stamp generated messages. A reply shifted into
+    // the first position by a proven deletion still needs its queued repair.
+    const preview = !plan?.deleted.includes(0) && deferOpening(ctx);
 
     const changed = new Set();
     const paired = new Set();
@@ -5691,7 +5760,7 @@ async function reconcileStoredTurns(ctx, data, { branch = false } = {}) {
                 graph.rollbackFloor(floor,{keepManualRelations:!!row && !row.is_user && !!source && prior?.swipe === source.swipe});
                 if (row?.is_user && !changed.has(floor + 1) && rows[floor + 1] &&
                     (realtimeEventAt(graph, floor + 1)?.userStamp || interruptedTurns.get(floor + 1)?.userStamp)) paired.add(floor + 1);
-                if (!source || !getSettings().enabled || currentChatId() !== chatId) continue;
+                if (!source || (floor === 0 && preview) || !getSettings().enabled || currentChatId() !== chatId) continue;
                 const report = {};
                 if (text) await parseAndApplyGraphMarkup(text, floor, graph, {
                     stamp: source.stamp, rawChat: rows, cardTitle: activeCardTitleForFilter(ctx), report,
@@ -5762,7 +5831,7 @@ async function syncCurrentChatGraphImpl(chatId) {
         graph.deserialize(resolved.data);
         const fork = Boolean(mainChatId && !metaRes?.renamedFrom);
         if (fork) graph.truncateFromFloor(liveContext.chat?.length || 0);
-        if (Array.isArray(liveContext.chat) && liveContext.chat.length > 0) {
+        if (liveContext.chat?.length && !browsingOpening(liveContext.chat)) {
             graph.ensureBaselineTimeAnchor(liveContext.chat, usesTransAmCalendar());
         }
         const newUid = generateGraphUid();
@@ -5799,7 +5868,7 @@ async function syncCurrentChatGraphImpl(chatId) {
             liveContext.chatMetadata.epistemic_graph_uid = restoredUid;
             graphSyncBase = graphSyncIdentity(liveContext);
         }
-        if (Array.isArray(liveContext.chat) && liveContext.chat.length > 0) {
+        if (liveContext.chat?.length && !browsingOpening(liveContext.chat)) {
             graph.ensureBaselineTimeAnchor(liveContext.chat, usesTransAmCalendar());
         }
         log('载入图谱', chatId, 'source=', resolved.source, 'rev=', activeGraphRevision, 'Facts=', graph.facts.size);
@@ -5825,7 +5894,7 @@ async function syncCurrentChatGraphImpl(chatId) {
         backendSyncStatus = 'idle';
         backendSyncBytes = 0;
         backendSyncError = '';
-        if (Array.isArray(liveContext.chat) && liveContext.chat.length > 0) {
+        if (liveContext.chat?.length && !browsingOpening(liveContext.chat)) {
             graph.ensureBaselineTimeAnchor(liveContext.chat, usesTransAmCalendar());
         }
         if (getSettings().autoSeed) {
@@ -6220,7 +6289,8 @@ function syncHaroBridgeState() {
         getAnalysisSnapshot(request) {
             const settings = getSettings();
             // Synchronous consumers must never receive a half-shifted graph.
-            if (turnBusy(request?.chatId) || failedTail(request?.chatId) || (request?.chatId === activeGraphChatId && reconcileFloors(getContext()))) return null;
+            if (turnBusy(request?.chatId) || failedTail(request?.chatId) || (request?.chatId === activeGraphChatId &&
+                (reconcileFloors(getContext()) || browsingOpening(getContext()?.chat)))) return null;
             return analysisSnapshot({
                 graph, context: getContext(), activeChat: activeGraphChatId, enabled: settings.enabled !== false,
                 busy: Boolean(backfillJob), access: settings.analysisAccess, speaker: resolveActiveNpc(),
@@ -8507,6 +8577,7 @@ jQuery(async () => {
         if (event_types.CHAT_CHANGED) {
             eventSource.on(event_types.CHAT_CHANGED, async () => {
                 generationEpoch++;
+                deferredOpeningChatId = '';
                 resetTurnQueue();
                 if (backfillJob) {
                     backfillJob.stop = true;
@@ -8583,30 +8654,9 @@ jQuery(async () => {
         }
 
         if (event_types.MESSAGE_RECEIVED) {
-            const handleReply = async (rawMessageIndex) => {
-                // 回复收尾即刻清空本轮注入的记忆/约束提示，避免 v1.4.1.2 外部 MVU 二次请求等外部插件带入残留上下文
-                clearGenerationPrompts();
-                const messageIndex = Number(rawMessageIndex);
-                const initCtx = getContext();
-                const chatId = initCtx?.chatId;
-                if (!chatId || !Number.isInteger(messageIndex) || messageIndex < 0) return;
-                // 仅当本次收到的助手楼层确实命中当前等待中的召回快照时才消费，避免空占位/系统/无关楼层误清快照
-                const matchedRecallFloor = resolvePendingRecallTarget(initCtx, pendingRecallContext, messageIndex);
-                const capturedRecall = matchedRecallFloor !== null ? pendingRecallContext : null;
-                if (capturedRecall) pendingRecallContext = null;
-                if (activeGraphChatId !== chatId) {
-                    const synced = await ensureChatGraphSynced(chatId);
-                    if (!synced) return;
-                }
-                const ctx = getContext();
-                const msg = ctx?.chat?.[messageIndex];
-                if (!getSettings().enabled || !canReadRealtimeReply(msg, true)) return;
-                if (ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
-                const removal = reconcileFloors(ctx);
-                if (removal) {
-                    await removal;
-                    if (currentChatId() !== chatId || getContext()?.chat?.[messageIndex] !== msg) return;
-                }
+            ingestReply = async (ctx, messageIndex, capturedRecall, opening = false) => {
+                const chatId = ctx.chatId;
+                const msg = ctx.chat[messageIndex];
                 const messageText = rowData(msg).text;
                 if (!messageText) return;
                 captureGeneratedSwipe(capturedRecall, messageIndex, msg.swipe_id ?? 0);
@@ -8627,6 +8677,14 @@ jQuery(async () => {
                     const markupReport = {};
                     let changed = archiveGeneratedSwipe(capturedRecall);
                     const prior = realtimeEventAt(graph, messageIndex);
+                    if (opening) {
+                        // Older versions could save a different greeting before
+                        // play. Its calendar and archive must not follow a swipe.
+                        if (graph.timeAnchor?.baseFloor === 0 && graph.timeAnchor.currentFloor === 0) graph.timeAnchor = null;
+                        graph.ensureBaselineTimeAnchor(ctx.chat, usesTransAmCalendar());
+                        const invalidated = graph.invalidateChangedSources(0, msgStamp);
+                        changed ||= Boolean(invalidated.markedEvents || invalidated.releasedCoverage);
+                    }
                     const continuing = capturedRecall?.triggerType === 'continue' && capturedRecall.expectedFloor === messageIndex;
                     // Some hosts replace the tail via MESSAGE_RECEIVED alone. Do not let a
                     // missing delta on that branch leave the discarded reply in memory.
@@ -8635,7 +8693,7 @@ jQuery(async () => {
                     } else {
                         const stale = staleRevision(prior, msg, source, messageText);
                         if (stale) rejectInline(messageIndex, msg);
-                        if (prior?.floorStamp && prior.floorStamp !== source.stamp) graph.invalidateChangedSources(messageIndex, source.stamp);
+                        if (!opening && prior?.floorStamp && prior.floorStamp !== source.stamp) graph.invalidateChangedSources(messageIndex, source.stamp);
                         if (prior && (stale || (prior.swipe !== undefined && prior.swipe !== source.swipe) ||
                             (prior.floorStamp && prior.floorStamp !== source.stamp && !readTurnDeltas(messageText).parts.length))) {
                             graph.rollbackFloor(messageIndex,{keepVerifiedRecalls:continuing && prior.swipe === source.swipe});
@@ -8730,7 +8788,38 @@ jQuery(async () => {
                 if (pendingAutoJudgeLogId) enqueueAutoRecallJudge(chatId, pendingAutoJudgeLogId);
                 if (silentFailureMatches(getContext(),source,true)) lastSettledReply = source;
             };
-            receiveTurn = trackHandler(handleReply);
+            if (event_types.MESSAGE_SENT) {
+                eventSource.on(event_types.MESSAGE_SENT, trackHandler(index => {
+                    const ctx = getContext();
+                    if (ctx?.chat?.[index]?.is_user) return startOpening(ctx);
+                }));
+            }
+            receiveTurn = trackHandler(async rawMessageIndex => {
+                const messageIndex = Number(rawMessageIndex);
+                const initCtx = getContext();
+                const chatId = initCtx?.chatId;
+                if (!chatId || !Number.isInteger(messageIndex) || messageIndex < 0) return;
+                if (messageIndex === 0 && deferOpening(initCtx)) return;
+                // Only a real reply can consume a pending generation receipt.
+                clearGenerationPrompts();
+                const matchedRecallFloor = resolvePendingRecallTarget(initCtx, pendingRecallContext, messageIndex);
+                const capturedRecall = matchedRecallFloor !== null ? pendingRecallContext : null;
+                if (capturedRecall) pendingRecallContext = null;
+                if (activeGraphChatId !== chatId && !await ensureChatGraphSynced(chatId)) return;
+                const ctx = getContext();
+                const msg = ctx?.chat?.[messageIndex];
+                if (!getSettings().enabled || !canReadRealtimeReply(msg, true)) return;
+                if (ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
+                const removal = reconcileFloors(ctx);
+                if (removal) await removal;
+                if (messageIndex > 0 && deferredOpeningChatId === chatId) await startOpening(ctx);
+                // Some hosts only deliver the new answer. Finish its opening
+                // first without waiting on this handler's own turn token.
+                if (messageIndex > 0 && pendingSilentTurn(ctx, 0)) await silentExtractChain;
+                if (currentChatId() !== chatId || activeGraphChatId !== chatId || !getSettings().enabled ||
+                    getContext()?.chat?.[messageIndex] !== msg) return;
+                await ingestReply(ctx, messageIndex, capturedRecall);
+            });
             eventSource.on(event_types.MESSAGE_RECEIVED, receiveTurn);
         }
 
@@ -8741,6 +8830,7 @@ jQuery(async () => {
                 const initCtx = getContext();
                 const chatId = initCtx?.chatId;
                 if (!chatId) return;
+                if (messageIndex === 0 && deferOpening(initCtx)) return;
                 if (activeGraphChatId !== chatId) {
                     const synced = await ensureChatGraphSynced(chatId);
                     if (!synced) return;
@@ -8828,6 +8918,7 @@ jQuery(async () => {
                 const initCtx = getContext();
                 const chatId = initCtx?.chatId;
                 if (!chatId) return;
+                if (messageIndex === 0 && deferOpening(initCtx)) return;
                 if (activeGraphChatId !== chatId) {
                     const synced = await ensureChatGraphSynced(chatId);
                     if (!synced) return;

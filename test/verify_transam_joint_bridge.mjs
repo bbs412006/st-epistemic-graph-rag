@@ -622,7 +622,8 @@ let syntheticConsole;
             context.chat[floor] = row;
             await handlers.get(event)(floor);
         };
-        const assistant = mes => ({ name: '沈星', is_user: false, mes, extra: {} });
+        // This suite simulates generated replies, including ones at index 0.
+        const assistant = mes => ({ name: '沈星', is_user: false, mes, extra: {}, gen_finished: 12345 });
         const dataFor = content => ({
             present: ['沈星'], facts: [{ id: 'badge', content, isSecret: true }],
             grants: [{ npcId: '沈星', factId: 'badge', sourceType: 'ACTOR' }]

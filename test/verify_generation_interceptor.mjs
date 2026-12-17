@@ -164,6 +164,7 @@ graphInstance.ingestEvent = async (eventData, options) => {
 context.chatId = 'legacy-chat';
 context.chat = [{
     mes_id: 102,
+    gen_finished: Date.now(),
     name: 'Known NPC',
     mes: 'A receipt is in the desk.<ta_graph_delta>{"eventId":"evt_race","present":["Known NPC"],"facts":[{"id":"fact_turn_102_Known_NPC_1","content":"A receipt is in the desk.","entities":["Known NPC","receipt","desk"],"keywords":["receipt","desk"]}],"grants":[{"npcId":"Known NPC","factId":"fact_turn_102_Known_NPC_1","sourceType":"ACTOR"}]}</ta_graph_delta>'
 }];

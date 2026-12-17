@@ -63,7 +63,11 @@ test('无标签开局的原文可用于实时授权和后台提取，不能把�
     for (const inline of [true, false]) {
         await setup({ mode: 'hybrid', includeTags: 'ta_zh', reply: claim });
         ctx.chat[0] = { name: '沈星', is_user: false, mes: mes + (inline ? delta(claim) : '') };
-        await handlers.get('message_received')(0);
+        await handlers.get('message_received')(0, 'first_message');
+        assert.equal(graph.events.size, 0);
+        assert.equal(requests.length, 0);
+        ctx.chat.push(user('你好。'));
+        await handlers.get('message_sent')(1);
         await vm.runInNewContext('silentExtractChain', env);
         assert.equal(requests.length, inline ? 0 : 1);
         if (!inline) {

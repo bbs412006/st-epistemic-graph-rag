@@ -273,6 +273,7 @@ export async function bootHarness({ chatId = 'chat-A', bookName = '', bookData =
         event_types: {
             CHAT_CHANGED: 'chat_changed',
             CHAT_DELETED: 'chat_deleted',
+            MESSAGE_SENT: 'message_sent',
             MESSAGE_RECEIVED: 'message_received',
             MESSAGE_SWIPED: 'message_swiped',
             MESSAGE_EDITED: 'message_edited',
