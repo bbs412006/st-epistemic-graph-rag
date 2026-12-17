@@ -953,7 +953,7 @@ function buildJsonExtractionError(raw) {
     const preview = formatRawOutputPreview(text, 140);
     if (detectRefusalText(text)) {
         return Object.assign(
-            new Error(`模型拒答，未返回 JSON（共 ${len} 字，开头：「${preview}」；完整输出已打印至 F12 控制台）`),
+            new Error(`模型拒答，未返回 JSON（共 ${len} 字，开头：「${preview}」）`),
             { code: 'MODEL_REFUSAL', rawLength: len, rawPreview: preview }
         );
     }
@@ -964,7 +964,7 @@ function buildJsonExtractionError(raw) {
         );
     }
     return Object.assign(
-        new Error(`无法从模型输出中提取合法 JSON（共 ${len} 字，开头：「${preview}」；完整输出已打印至 F12 控制台）`),
+        new Error(`无法从模型输出中提取合法 JSON（共 ${len} 字，开头：「${preview}」）`),
         { code: 'INVALID_JSON', rawLength: len, rawPreview: preview }
     );
 }

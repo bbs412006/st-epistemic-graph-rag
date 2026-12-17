@@ -200,6 +200,11 @@
 }
 #eg-memory-panel [data-tabpanel="settings"] .egm-api-head .egm-actions { flex: 1 1 200px; }
 #eg-memory-panel [data-tabpanel="settings"] .egm-api-head .egm-choice-trigger { width: 100%; }
+#eg-memory-panel [data-api="summary"] .egm-api-compact-brief {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.45;
+}
 #eg-memory-panel [data-tabpanel="settings"] .egm-provider-actions {
     display: grid;
     grid-template-columns: 1fr .6fr 1fr;

@@ -302,6 +302,8 @@ export function filterLogEntries(entries = [], { filter = 'all', query = '' } = 
             entry.title,
             entry.summary,
             entry.opType,
+            entry.stats?.diagnostics,
+            Number.isInteger(entry.floor) && `第 ${entry.floor} 楼 第${entry.floor}楼 #${entry.floor}`,
             entry.speaker,
             ...(Array.isArray(entry.sceneNpcs) ? entry.sceneNpcs : []),
             entry.queryText,

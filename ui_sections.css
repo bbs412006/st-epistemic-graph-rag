@@ -187,10 +187,10 @@
 }
 
 /* Shared disclosure rows. Native markers are replaced with a single chevron. */
-#eg-memory-panel :is(.egm-log-tools,.egm-log-details,[data-tabpanel="backfill"]) summary {
+#eg-memory-panel :is(.egm-log-tools,.egm-log-details,.egm-log-prompt-details,[data-tabpanel="backfill"]) summary {
     list-style:none; cursor:pointer; opacity:1;
 }
-#eg-memory-panel :is(.egm-log-tools,.egm-log-details,[data-tabpanel="backfill"]) summary::-webkit-details-marker {
+#eg-memory-panel :is(.egm-log-tools,.egm-log-details,.egm-log-prompt-details,[data-tabpanel="backfill"]) summary::-webkit-details-marker {
     display:none;
 }
 #eg-memory-panel :is(.egm-fold-summary,.egm-log-context,.egm-logs-grading) .egm-ico:first-child {
@@ -282,6 +282,13 @@
 #eg-memory-panel .egm-log-prompt-details {
     padding-top:5px; border-top:1px solid var(--egm-line);
 }
+#eg-memory-panel .egm-log-op [data-stage="diagnostic"] { min-width:0; margin-top:6px }
+#eg-memory-panel [data-stage="diagnostic"] > pre {
+    white-space:pre-wrap; overflow-wrap:anywhere; -webkit-user-select:text; user-select:text;
+    max-height:none; overflow:visible; margin-bottom:7px;
+    font:400 12px/1.7 var(--egm-sans); font-variant-numeric:tabular-nums;
+}
+#eg-memory-panel [data-stage="diagnostic"] > pre::first-line { color:var(--egm-ink); font-weight:600 }
 
 /* Backfill */
 #eg-memory-panel [data-tabpanel="backfill"] .egm-tab-title { margin:3px 0 4px }

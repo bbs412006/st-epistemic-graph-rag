@@ -62,17 +62,18 @@ function themeLabelById(id) {
 
 function apiBriefText(kind, config = {}, state = {}) {
     const vector = kind === 'vector';
+    const limit = !vector && config.maxOutputTokens ? ` · 上限 ${config.maxOutputTokens}` : '';
     const mode = config?.mode || (vector ? 'disabled' : 'tavern');
     if (mode === 'disabled') return '未启用（免配置）';
-    if (mode === 'tavern') return '复用酒馆当前主模型';
+    if (mode === 'tavern') return '复用酒馆当前主模型' + limit;
     if (mode === 'profile') {
         const profiles = state?.profiles || [];
         const matched = profiles.find(p => p.id === config?.profileId);
-        return matched ? `连接档 · ${matched.name}` : '酒馆连接档（未选择）';
+        return matched ? `连接档 · ${matched.name}${limit}` : '酒馆连接档（未选择）';
     }
     const model = String(config?.model || '').trim();
     const fmt = config?.apiFormat === 'google' ? 'Google 原生' : (config?.apiFormat === 'openai' ? 'OpenAI 兼容' : '自定义副 API');
-    return model ? `${fmt} · ${model}` : `${fmt}（待填模型）`;
+    return model ? `${fmt} · ${model}${limit}` : `${fmt}（待填模型）`;
 }
 
 let actions = null;
@@ -293,6 +294,13 @@ function apiFields(kind, title, config = {}, snap = {}) {
         </select>
         </div>
       </div>
+      ${!vector ? `<label class="egm-field egm-output-limit">
+        <span>单次最大输出（tokens）</span>
+        <input class="text_pole" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off"
+            data-field="maxOutputTokens" placeholder="留空使用各任务默认值" value="${escapeHtml(String(config.maxOutputTokens ?? ''))}">
+        <small>适用于后台建图、回填、建档、结晶、评分和连接测试。思考可能占用额度。正文生成设置不变。</small>
+        <small data-state="outputDefault"></small>
+      </label>` : ''}
       ${!vector ? `<p class="egm-ok-hint" data-config="tavern-hint">✓ 已复用当前聊天模型，无需额外配置</p>` : ''}
       ${kind === 'summary' ? `<div class="egm-api-profile" data-config="profile">
         <label class="egm-field"><span>选择连接档</span><select class="text_pole" data-field="profileId"><option value="">请选择连接档</option>${profiles.map(p => `<option value="${escapeHtml(p.id)}" ${config.profileId === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}</select></label>
@@ -1923,6 +1931,8 @@ function draft(kind) {
     const config = { mode: value('mode') };
     if (kind === 'summary') {
         config.profileId = value('profileId');
+        const limit = value('maxOutputTokens').trim();
+        if (limit) config.maxOutputTokens = limit;
         const prefix = value('customSystemPrefix').trim();
         if (prefix) config.customSystemPrefix = prefix;
     }
@@ -1954,6 +1964,14 @@ function updateApiVisibility(section) {
     if (profile) profile.hidden = mode !== 'profile';
     if (tavernHint) tavernHint.hidden = mode !== 'tavern';
     const apiFormat = section.querySelector('[data-field="apiFormat"]')?.value || 'auto';
+    const defaults = section.querySelector('[data-state="outputDefault"]');
+    if (defaults) defaults.textContent = mode === 'tavern'
+        ? '留空时回填沿用酒馆预设，后台建图需要独立副接口。'
+        : mode === 'profile' || apiFormat === 'google'
+            ? '默认后台建图上限为 1400，回填沿用接口默认值。'
+            : apiFormat === 'openai'
+                ? '默认后台建图上限为 4096，回填沿用接口默认值。'
+                : '默认后台建图上限为 OpenAI 兼容 4096、Google 原生 1400。';
     const baseUrlInput = section.querySelector('[data-field="baseUrl"]');
     if (baseUrlInput) baseUrlInput.placeholder = baseUrlPlaceholder(apiFormat);
     const test = section.querySelector('[data-action="test"]');
@@ -3714,7 +3732,7 @@ async function handleClick(event) {
                     if(select) select.innerHTML='<option value="">选择配置档</option>'+state.providerProfiles.filter(p=>p.kind===kind).map(p=>`<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)}</option>`).join('');
                     if(op==='load') {
                         const cfg=state[kind+'Api'];
-                        for(const key of ['mode','baseUrl','model','apiFormat','customSystemPrefix']) if(field(key)) field(key).value=cfg[key] || (key==='apiFormat'?'auto':'');
+                        for(const key of ['mode','baseUrl','model','apiFormat','customSystemPrefix','maxOutputTokens']) if(field(key)) field(key).value=cfg[key] || (key==='apiFormat'?'auto':'');
                         for(const [key,val] of [['rememberDirect', rememberDirectChecked(cfg)],['clearKey',false]]) if(field(key)) field(key).checked=Boolean(val);
                         if(field('apiKey')) field('apiKey').value='';
                         updateApiVisibility(section);
@@ -3869,6 +3887,17 @@ async function handleClick(event) {
         if (action === 'refreshMatrix') {
             renderMatrixTab();
             setNotice('✓ 知情矩阵已刷新', 'ok');
+            return;
+        }
+        if (action === 'copyApiDiagnostic') {
+            const text = button.closest('[data-stage="diagnostic"]')?.querySelector('pre')?.textContent;
+            if (!text) return;
+            try {
+                await navigator.clipboard.writeText(text);
+                setNotice('已复制接口诊断', 'ok');
+            } catch {
+                setNotice('剪贴板不可用，请长按诊断内容复制。', 'warn');
+            }
             return;
         }
         if (action === 'logPage') {
@@ -4731,6 +4760,11 @@ function bindPanel() {
         const kind = api.dataset.api;
         if (kind === 'summary' || kind === 'vector') apiDirty[kind] = true;
         else { apiDirty.summary = true; apiDirty.vector = true; }
+        const pill = api.querySelector('[data-state="apiPill"]');
+        if (pill) {
+            pill.textContent = '未保存';
+            pill.className = 'egm-ta-pill is-warn';
+        }
         const resNode = api.querySelector('[data-api-result]');
         if (resNode) resNode.textContent = '';
     });
@@ -4859,7 +4893,8 @@ function renderBridgeBanner(panel, inspector) {
     if (inspector?.silentFailures?.length) {
         const failed = inspector.silentFailures;
         const details = failed.slice(0, 4).map(f => `第 ${f.floor} 楼（${f.reason}）`).join('、');
-        rows.push(`<div class="egm-banner-row is-warn"><span>后台建图失败 ${failed.length} 楼 · ${escapeHtml(details)}</span>
+        const count = failed.length > 1 ? `（共 ${failed.length} 条）` : '';
+        rows.push(`<div class="egm-banner-row is-warn"><span>后台建图失败${count} · ${escapeHtml(details)}</span>
           <button class="menu_button egm-btn-sm" type="button" data-action="retrySilentFailures">重试失败楼层</button></div>`);
     }
     if (ta.pendingSync) {
@@ -5600,6 +5635,9 @@ function formatLogTime(ts) {
 function opTypeMeta(opType) {
     const map = {
         ingest: { icon: 'edit', label: '实时建图', cls: 'is-ok' },
+        ingest_failed: { icon: 'warning', label: '后台任务', cls: 'is-warn' },
+        api_failed: { icon: 'warning', label: '接口异常', cls: 'is-warn' },
+        api_request: { icon: 'chain', label: '接口请求', cls: 'is-info' },
         tell: { icon: 'message', label: '知情传递', cls: 'is-info' },
         recall_usage: { icon: 'star', label: '记忆强化', cls: 'is-info' },
         delete_floor: { icon: 'trash', label: '删楼联动', cls: 'is-warn' },
@@ -5735,6 +5773,7 @@ function logStage(entry, stage, text, title) {
     const key = entry.id + '-' + stage;
     return `<details class="egm-log-prompt-details" data-stage="${stage}" data-log-prompt="${escapeHtml(key)}" ${logPromptOpenState.get(key) ? 'open' : ''}>
         <summary>${escapeHtml(title)}</summary><pre class="egm-log-prompt-pre">${escapeHtml(text)}</pre>
+        ${stage === 'diagnostic' ? '<button type="button" class="menu_button egm-btn-sm" data-action="copyApiDiagnostic">复制诊断</button>' : ''}
     </details>`;
 }
 
@@ -6051,6 +6090,8 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
             entry.title,
             entry.summary,
             entry.opType,
+            entry.stats?.diagnostics,
+            Number.isInteger(entry.floor) && `第 ${entry.floor} 楼 第${entry.floor}楼 #${entry.floor}`,
             entry.speaker,
             ...(Array.isArray(entry.sceneNpcs) ? entry.sceneNpcs : []),
             entry.queryText,
@@ -6097,6 +6138,7 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
                 <span class="egm-log-time">${escapeHtml(timeStr)}</span>
               </div>
               ${entry.summary ? `<div class="egm-log-op-summary">${escapeHtml(entry.summary)}</div>` : ''}
+              ${entry.stats?.diagnostics ? logStage(entry, 'diagnostic', entry.stats.diagnostics, '接口诊断') : ''}
             </article>`;
         }
 
@@ -6396,9 +6438,11 @@ function refreshPanel(panel, state) {
     for (const k of ['queryExpansion', 'mmr', 'strength', 'salience', 'episodes', 'episodeHeaders', 'theoryOfMind']) {
         syncField(`recallV2.${k}`, s.recallV2?.[k] !== false, true);
     }
-    const prefixInput = panel.querySelector('[data-api="summary"] [data-field="customSystemPrefix"]');
-    if (prefixInput && document.activeElement !== prefixInput && !apiDirty.summary) {
-        prefixInput.value = String(state.summaryApi?.customSystemPrefix || '');
+    for (const key of ['customSystemPrefix','maxOutputTokens']) {
+        const input = panel.querySelector(`[data-api="summary"] [data-field="${key}"]`);
+        if (input && document.activeElement !== input && !apiDirty.summary) {
+            input.value = String(state.summaryApi?.[key] ?? '');
+        }
     }
     for (const kind of ['summary', 'vector']) {
         const status = panel.querySelector(`[data-api="${kind}"] [data-state="keyStatus"]`);

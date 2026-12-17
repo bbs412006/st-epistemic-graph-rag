@@ -207,3 +207,36 @@ test('受限来源读取 sessionStorage 属性或调用方法抛错时，会话�
     }
 });
 
+
+test('设置面板保存、重开、加载命名档和清空输出上限，不影响密钥和向量接口', async()=>{
+    const {uiSandbox,field,click,saved,save,profile,env}=await fixture();
+    const reopen=()=>{
+        uiSandbox.toggleMemoryCenter();
+        uiSandbox.openMemoryCenter('settings');
+        for(const id of ['mode','apiFormat']) field(id).value=field(id).querySelector('option[selected]').value;
+    };
+    const cfg={...provider('limit'),apiKey:'fixture-key',rememberDirect:true};
+    await save(cfg);
+    reopen();
+    assert.equal(uiSandbox.root().querySelector('[data-api="vector"] [data-field="maxOutputTokens"]'),null);
+    const previous=structuredClone(env.getSettings().vectorApi);
+    field('maxOutputTokens').value='8192';
+    await click('save');
+    assert.equal(saved().summaryApi.maxOutputTokens,8192);
+    assert.equal(saved().summaryApi.savedApiKey,'fixture-key');
+    assert.deepEqual(saved().vectorApi,previous);
+    await profile('save','长输出');
+    reopen();
+    assert.equal(field('maxOutputTokens').value,'8192');
+    field('maxOutputTokens').value='-1';
+    await click('save');
+    assert.equal(saved().summaryApi.maxOutputTokens,8192);
+    field('maxOutputTokens').value='';
+    await click('save');
+    assert.equal('maxOutputTokens' in saved().summaryApi,false);
+    field('savedProvider').value='长输出';
+    await click('provider-load');
+    assert.equal(saved().summaryApi.maxOutputTokens,8192);
+    assert.equal(String(field('maxOutputTokens').value),'8192');
+    assert.equal(saved().summaryApi.savedApiKey,'fixture-key');
+});

@@ -95,6 +95,17 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
         }
     }
     if (config.rememberSession === true) out.rememberSession = true;
+    if (kind === 'summary' && config.maxOutputTokens != null) {
+        const value = config.maxOutputTokens;
+        const digits = typeof value === 'string' ? value.trim() : value;
+        if (digits !== '') {
+            if ((typeof digits !== 'number' && (typeof digits !== 'string' || !/^\d+$/.test(digits))) ||
+                !Number.isSafeInteger(Number(digits)) || Number(digits) < 1) {
+                throw Error('单次最大输出请填正整数，留空恢复各任务默认值');
+            }
+            out.maxOutputTokens = Number(digits);
+        }
+    }
     if (kind === 'summary' && typeof config.customSystemPrefix === 'string' && config.customSystemPrefix.trim()) {
         out.customSystemPrefix = config.customSystemPrefix.trim();
     }
@@ -342,11 +353,52 @@ async function runWithAbortAndTimeout(fn, { signal, timeoutMs, timeoutMessage })
     }
 }
 
-async function extractSafeErrorStatus(response) {
+// The diagnostic object is local to one call. Do not store server messages,
+// request headers, prompts, reasoning or the raw response in it.
+function noteProviderError(info, error) {
+    if (!info || !error) return;
+    const codes = ['context_length_exceeded','invalid_request_error','unsupported_parameter','invalid_api_key',
+        'insufficient_quota','rate_limit_exceeded','model_not_found','RESOURCE_EXHAUSTED','PERMISSION_DENIED',
+        'INVALID_ARGUMENT','UNAUTHENTICATED','UNAVAILABLE'];
+    const code = [error.code, error.status, error.type].find(value => codes.includes(value));
+    if (code) info.providerCode = code;
+    if (['max_tokens','max_completion_tokens','maxOutputTokens','model','messages'].includes(error.param)) {
+        info.parameter = error.param;
+    }
+}
+
+function noteProviderReply(info, data) {
+    if (!info) return;
+    noteProviderError(info, data?.error);
+    const usage = data?.usageMetadata ?? data?.usage;
+    info.reasoningIncluded = Boolean(usage?.completion_tokens_details?.reasoning_tokens != null ||
+        usage?.output_tokens_details?.reasoning_tokens != null);
+    const content = data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? data?.content;
+    if (typeof content === 'string') info.responseChars = content.length;
+    const reason = data?.choices?.[0]?.finish_reason ?? data?.candidates?.[0]?.finishReason ??
+        data?.promptFeedback?.blockReason ?? data?.finish_reason;
+    if (['stop','length','content_filter','tool_calls','function_call','max_tokens','error',
+        'STOP','MAX_TOKENS','OTHER','MALFORMED_FUNCTION_CALL'].includes(reason) || GOOGLE_REFUSAL_REASONS.has(reason)) {
+        info.finish = reason;
+    } else if (reason != null) info.finish = '其他';
+    // Provider usage conventions differ. Never add reasoning to completion
+    // tokens or infer a missing count from characters.
+    const counts = {
+        input:usage?.prompt_tokens ?? usage?.input_tokens ?? usage?.promptTokenCount,
+        output:usage?.completion_tokens ?? usage?.output_tokens ?? usage?.candidatesTokenCount,
+        reasoning:usage?.completion_tokens_details?.reasoning_tokens ?? usage?.output_tokens_details?.reasoning_tokens ??
+            usage?.reasoning_tokens ?? usage?.thoughtsTokenCount,
+        total:usage?.total_tokens ?? usage?.totalTokenCount
+    };
+    for (const [field,n] of Object.entries(counts)) if (Number.isSafeInteger(n) && n >= 0) info[field] = n;
+}
+
+async function extractSafeErrorStatus(response, info) {
     try {
         const text = await response.text();
         if (!text || text.length > 16384) return '';
         const parsed = JSON.parse(text);
+        noteProviderError(info, parsed?.error);
         const status = parsed?.error?.status ?? parsed?.error?.code;
         if (typeof status === 'string' && /^[A-Z][A-Z0-9_]{1,40}$/.test(status)) {
             return status;
@@ -355,8 +407,8 @@ async function extractSafeErrorStatus(response) {
     return '';
 }
 
-async function buildHttpError(prefix, response) {
-    const tag = await extractSafeErrorStatus(response);
+async function buildHttpError(prefix, response, info) {
+    const tag = await extractSafeErrorStatus(response, info);
     const error = new Error(`${prefix} (HTTP ${response.status}${tag ? ' ' + tag : ''})`);
     error.status = response.status;
     if (error.status === 429) {
@@ -383,14 +435,39 @@ function extractTextFromParts(content) {
         .join('');
 }
 
-function extractChoiceText(data) {
+function extractChoiceText(data, requireComplete = false) {
     const choice = data?.choices?.[0];
     const msg = choice?.message;
-    const text = (
-        extractTextFromParts(msg?.content) ||
+    // A truncated structured reply can contain a complete nested object.
+    // Do not let the turn parser accept that object as a floor receipt.
+    if (requireComplete) {
+        if (choice?.finish_reason === 'content_filter' || msg?.refusal) {
+            throw Object.assign(Error('副接口拒绝生成'), { code:'MODEL_REFUSAL' });
+        }
+        if (choice?.finish_reason === 'length' || choice?.finish_reason === 'max_tokens') {
+            throw Object.assign(Error('模型输出达到上限'), { code:'MODEL_OUTPUT_LIMIT' });
+        }
+        if (data?.error) {
+            const status = Number(data.error.status ?? data.error.code);
+            throw Object.assign(Error('副接口返回错误'), { code:'PROVIDER_ERROR', status });
+        }
+    }
+    // Some compatible gateways put drafts in the content array or prepend
+    // a <think> block. They can contain sample JSON before the final answer.
+    const visible = requireComplete && Array.isArray(msg?.content)
+        ? msg.content.filter(part => !['reasoning','thinking','reasoning_text'].includes(part?.type))
+        : msg?.content;
+    let text = (
+        extractTextFromParts(visible) ||
         (typeof choice?.text === 'string' ? choice.text : '') ||
         (typeof data?.content === 'string' ? data.content : '')
     ).trim();
+    let hasDraft = visible?.length !== msg?.content?.length;
+    const draft = /^<(think|thinking|reasoning|thought)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/i;
+    while (requireComplete && draft.test(text)) {
+        hasDraft = true;
+        text = text.replace(draft, '').trimStart();
+    }
     if (text) return text;
     const reasoning = (
         extractTextFromParts(msg?.reasoning_content) ||
@@ -398,8 +475,9 @@ function extractChoiceText(data) {
         (typeof choice?.reasoning_content === 'string' ? choice.reasoning_content : '') ||
         (typeof choice?.reasoning === 'string' ? choice.reasoning : '')
     ).trim();
-    if (reasoning) {
-        throw new Error('模型仅返回思考过程，未输出正文 JSON（请检查模型输出上限或改用非思考模型）');
+    if (reasoning || hasDraft) {
+        throw Object.assign(Error('模型仅返回思考过程，未输出正文 JSON（请检查模型输出上限或改用非思考模型）'),
+            { code:'MODEL_REASONING_ONLY' });
     }
     return '';
 }
@@ -447,8 +525,26 @@ function extractGoogleText(data) {
     throw new Error('API 未返回文本');
 }
 
-async function compatibleRequest(kind, config, payload, keyOverride, signal) {
+async function readProviderResponse(response, info) {
+    if (info && Number.isInteger(response.status)) info.http = response.status;
+    if (!response.ok) throw await buildHttpError('API 请求失败', response, info);
+    let data;
+    try { data = await response.json(); }
+    catch { throw new Error('API 返回了无效 JSON，请核对基础地址'); }
+    noteProviderReply(info, data);
+    return data;
+}
+
+function noteModel(info, model, key) {
+    if (info && model && /^[\p{L}\p{N}._/@:+-]{1,96}$/u.test(model) &&
+        !/:\/\/|sk-|bearer|api[_-]?key/i.test(model) && !(key && model.includes(key))) {
+        info.model = model;
+    }
+}
+
+async function compatibleRequest(kind, config, payload, keyOverride, signal, info) {
     const key = resolveApiKey(kind, config, keyOverride);
+    noteModel(info, config.model, key);
     const apiRoot = buildApiRootUrl(config.baseUrl, 'openai');
     const url = apiRoot + (kind === 'summary' ? '/chat/completions' : '/embeddings');
     const response = await fetch(url, {
@@ -457,13 +553,12 @@ async function compatibleRequest(kind, config, payload, keyOverride, signal) {
         headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) },
         body: JSON.stringify(payload)
     });
-    if (!response.ok) throw await buildHttpError('API 请求失败', response);
-    try { return await response.json(); }
-    catch { throw new Error('API 返回了无效 JSON，请核对基础地址'); }
+    return readProviderResponse(response, info);
 }
 
-async function googleRequest(kind, config, endpointPath, payload, keyOverride, signal) {
+async function googleRequest(kind, config, endpointPath, payload, keyOverride, signal, info) {
     const key = resolveApiKey(kind, config, keyOverride);
+    noteModel(info, config.model, key);
     const apiRoot = buildApiRootUrl(config.baseUrl, 'google');
     const url = apiRoot + endpointPath;
     const response = await fetch(url, {
@@ -472,9 +567,7 @@ async function googleRequest(kind, config, endpointPath, payload, keyOverride, s
         headers: { 'Content-Type': 'application/json', ...(key ? { 'x-goog-api-key': key } : {}) },
         body: JSON.stringify(payload)
     });
-    if (!response.ok) throw await buildHttpError('API 请求失败', response);
-    try { return await response.json(); }
-    catch { throw new Error('API 返回了无效 JSON，请核对基础地址'); }
+    return readProviderResponse(response, info);
 }
 
 export async function fetchProviderModels(kind, config, keyOverride, signal) {
@@ -573,10 +666,22 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
     });
 }
 
-export async function generateSummary(config, { systemPrompt = '', prompt = '', responseLength = undefined, signal = undefined, timeoutMs = 300000 } = {}, ctx = {}, keyOverride) {
+export async function generateSummary(config, {
+    systemPrompt = '', prompt = '', responseLength, signal, timeoutMs = 300000, requireComplete = false, diagnostics
+} = {}, ctx = {}, keyOverride) {
     const normalized = normalizeProviderConfig('summary', config);
+    // An explicit connection setting overrides the task default, including
+    // "inherit from host" for backfill. Never change the writer's preset.
+    responseLength = normalized.maxOutputTokens ?? responseLength;
     const hasExplicitLength = hasExplicitResponseLength(responseLength);
     const timeoutSec = Math.max(1, Math.round((Number(timeoutMs) || 300000) / 1000));
+    if (diagnostics) {
+        diagnostics.protocol = normalized.mode === 'openai-compatible' ? resolveProviderApiFormat(normalized) : normalized.mode;
+        diagnostics.limit = hasExplicitLength ? responseLength : null;
+        diagnostics.custom = normalized.maxOutputTokens != null;
+        diagnostics.promptChars = systemPrompt.length + prompt.length;
+        diagnostics.timeoutMs = timeoutMs;
+    }
 
     if (normalized.mode === 'tavern') {
         if (typeof ctx.generateRaw !== 'function') throw new Error('当前上下文不支持酒馆原生生成');
@@ -607,6 +712,7 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
             { signal, timeoutMs, timeoutMessage: `连接档请求等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度` }
         );
         const content = typeof result === 'string' ? result : result?.content;
+        noteProviderReply(diagnostics, result);
         if (typeof content !== 'string' || !content.trim()) throw new Error('连接档未返回文本');
         return content;
     }
@@ -625,9 +731,12 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
         };
         const endpointPath = `/models/${encodeURIComponent(cleanModel)}:generateContent`;
         const data = await runWithAbortAndTimeout(
-            effectiveSignal => googleRequest('summary', normalized, endpointPath, payload, keyOverride, effectiveSignal),
+            effectiveSignal => googleRequest('summary', normalized, endpointPath, payload, keyOverride, effectiveSignal, diagnostics),
             { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
         );
+        if (requireComplete && data?.candidates?.[0]?.finishReason === 'MAX_TOKENS') {
+            throw Object.assign(Error('模型输出达到上限'), { code:'MODEL_OUTPUT_LIMIT' });
+        }
         return extractGoogleText(data);
     }
 
@@ -638,10 +747,10 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
     };
     if (hasExplicitLength) payload.max_tokens = responseLength;
     const data = await runWithAbortAndTimeout(
-        effectiveSignal => compatibleRequest('summary', normalized, payload, keyOverride, effectiveSignal),
+        effectiveSignal => compatibleRequest('summary', normalized, payload, keyOverride, effectiveSignal, diagnostics),
         { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
     );
-    const text = extractChoiceText(data);
+    const text = extractChoiceText(data, requireComplete);
     if (typeof text !== 'string' || !text.trim()) throw new Error('API 未返回文本');
     return text;
 }
@@ -708,8 +817,8 @@ export async function embedText(config, text, keyOverride, signal, timeoutMs) {
     return vectors ? vectors[0] : null;
 }
 
-export async function testProviderApi(kind, config, ctx = {}, keyOverride) {
-    try { return await runProviderTest(kind, config, ctx, keyOverride); }
+export async function testProviderApi(kind, config, ctx = {}, keyOverride, diagnostics) {
+    try { return await runProviderTest(kind, config, ctx, keyOverride, diagnostics); }
     catch (error) {
         const msg = String(error?.message || '未知连接错误');
         if (error instanceof TypeError && /fetch|network|load failed/i.test(msg)) {
@@ -725,9 +834,9 @@ export async function testProviderApi(kind, config, ctx = {}, keyOverride) {
     }
 }
 
-async function runProviderTest(kind, config, ctx = {}, keyOverride) {
+async function runProviderTest(kind, config, ctx = {}, keyOverride, diagnostics) {
     const normalized = normalizeProviderConfig(kind, config);
-    if (kind === 'summary') await generateSummary(normalized, { systemPrompt: 'Return only the supplied token.', prompt: 'SYNTHETIC_LOCAL_TEST', responseLength: 1024, timeoutMs: 90000 }, ctx, keyOverride);
+    if (kind === 'summary') await generateSummary(normalized, { systemPrompt: 'Return only the supplied token.', prompt: 'SYNTHETIC_LOCAL_TEST', responseLength: 1024, timeoutMs: 90000, diagnostics }, ctx, keyOverride);
     else {
         const vector = await runWithAbortAndTimeout(signal => embedText(normalized, 'SYNTHETIC_LOCAL_TEST', keyOverride, signal), {timeoutMs: 90000, timeoutMessage: '向量接口测试超时（90 秒）'});
         if (!vector) throw new Error('向量 API 未启用');

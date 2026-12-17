@@ -79,7 +79,7 @@ import {
     formatBackfillSkipSummary
 } from './backfill.js';
 import { mountMemoryWand, refreshMemoryPanel, openMemoryCenter, toggleMemoryCenter, isOpen as isMemoryCenterOpen } from './memory_panel.js';
-import { generateSummary, normalizeProviderConfig, setSessionApiKey, getSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, buildBackfillSystemPrompt, readTransAmSummaryApiConfig } from './provider_api.js';
+import { generateSummary, normalizeProviderConfig, resolveProviderApiFormat, setSessionApiKey, getSessionApiKey, testProviderApi, fetchProviderModels, detectTransAmKernel, buildBackfillSystemPrompt, readTransAmSummaryApiConfig } from './provider_api.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { createHaroFab } from './haro_fab.js';
 import {
@@ -193,8 +193,9 @@ function recordRecallLog(chatId, payload) {
 
 function recordMarkupReport(chatId, floor, report, sourceLabel = '实时建图') {
     if (!memoryLogStore || !report) return;
-    if (report.ingestedFacts || report.refusedGrants || report.commitmentUpdatedCount || report.noNewFacts || report.addedGrants || report.reviewGaps) {
+    if (report.diagnostics || report.ingestedFacts || report.refusedGrants || report.commitmentUpdatedCount || report.noNewFacts || report.addedGrants || report.reviewGaps) {
         const parts = [report.noNewFacts ? '无新增事实' : `写入 ${report.ingestedFacts || 0} 条事实`];
+        if (report.partial) parts.push('提取不完整，见接口诊断');
         if (Array.isArray(report.participants) && report.participants.length) {
             parts.push(`在场：${report.participants.slice(0, 5).join('、')}`);
         }
@@ -216,6 +217,7 @@ function recordMarkupReport(chatId, floor, report, sourceLabel = '实时建图')
             summary: parts.join(' · '),
             stats: {
                 ingestedFacts: report.ingestedFacts || 0,
+                ...(report.diagnostics && {diagnostics:report.diagnostics}),
                 ...(report.noNewFacts && { noNewFacts: true }),
                 refusedGrants: report.refusedGrants || 0
             }
@@ -471,8 +473,8 @@ function drainDeferredSilentJobs() {
         deferredSilentJobs.delete(key);
         toRun.push(entry);
     }
-    for (const entry of toRun) {
-        enqueueSilentTurnExtraction(entry.chatId, entry.floor, entry.stamp, entry);
+    for (const {manualRetry, ...entry} of toRun) {
+        enqueueSilentTurnExtraction(entry.chatId, entry.floor, entry.stamp, entry, manualRetry);
     }
 }
 
@@ -557,12 +559,13 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
                 mode: s.summaryApi?.mode || 'tavern',
                 customSystemPrefix: s.summaryApi?.customSystemPrefix || ''
             });
-            const raw = await boundedTurnWait(generateSummary(s.summaryApi, {
+            const raw = await boundedTurnWait(traceApiCall('世界书建档', ctx, diagnostics => generateSummary(s.summaryApi, {
                 systemPrompt: loreSys,
                 prompt: msgs[1].content,
+                diagnostics,
                 responseLength: 512,
                 timeoutMs: 60000, signal
-            }, ctx), 60000, signal);
+            }, ctx), floorIndex), 60000, signal);
             if (signal?.aborted || activeGraphChatId !== chatId || currentChatId() !== chatId) return { ok: false, reason: 'chat_changed' };
             if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
             extracted = parseLoreProfileResponse(raw, npc.name || resolved);
@@ -880,7 +883,120 @@ async function commitTurnRepair({source,raw,prose,gaps,parsed,report,canCommit,c
     return true;
 }
 
-async function extractTurnParts({floor, assistantText, userText, gaps, raw, settings, ctx, controller, active, deadline}) {
+// These labels also appear in operation history. Never copy an exception,
+// provider error body, endpoint or model response into that history.
+function silentFailureReason(err, stage, http) {
+    if (stage === 'save') return '本地图谱保存失败';
+    if (stage === 'write') return '本地图谱写入失败';
+    if (err?.code === 'SILENT_INVALID') return '返回内容无法解析';
+    const message = String(err?.message || '');
+    if (err?.code === 'TURN_TIMEOUT' || /timeout|超时/i.test(message)) return '请求超时';
+    if (stage === 'validate') return '建图数据校验失败';
+    if (stage === 'decode') return err?.code === 'MODEL_REFUSAL' ? '模型拒答' : '返回内容无法解析或校验';
+    if (stage !== 'request') return '建图准备失败';
+    const status = err?.status ?? http;
+    if (Number.isInteger(status) && status >= 400 && status < 600) {
+        const hint = {
+            400:'检查模型和请求参数', 401:'核对密钥是否已保存或解锁', 403:'检查访问权限',
+            404:'检查接口地址和模型名', 413:'请求过长', 429:'检查限流或额度'
+        }[status] || (status >= 500 ? '服务暂不可用' : '请求被拒绝');
+        const label = err.code === 'PROVIDER_ERROR' ? '错误码' : 'HTTP';
+        return `副接口 ${label} ${status}，${hint}`;
+    }
+    if (err?.code === 'MODEL_OUTPUT_LIMIT') return '副接口输出达到上限，建图数据不完整';
+    if (err?.code === 'MODEL_REASONING_ONLY' || /仅返回思考/.test(message)) return '副模型只返回了思考内容';
+    if (err?.code === 'MODEL_REFUSAL') return '副模型拒绝生成';
+    if (/思考链占满/.test(message)) return '接口未返回可用文本，请检查模型输出上限';
+    if (/CORS/i.test(message)) return '接口连接失败，请检查网络和跨域设置';
+    if (/未返回文本|返回为空/.test(message)) return '副接口未返回文本';
+    if (/无效 JSON/.test(message)) return '副接口响应格式错误，检查地址和协议';
+    if (/Failed to fetch|NetworkError|Load failed|fetch failed/i.test(message)) return '副接口连接失败，检查网络和跨域设置';
+    if (/^API 地址|^请选择|^请填写模型|未提供所选连接档/.test(message)) return '副接口配置无效，请检查连接设置';
+    return '副接口请求失败，请测试连接';
+}
+
+// Only these diagnostic lines are copied by the panel. Never concatenate an
+// upstream message, connection config, prompt, generated text or chat ID.
+function apiDiagnosticLines(info) {
+    const route = {openai:'OpenAI 兼容',google:'Google 原生',profile:'酒馆连接档',tavern:'酒馆主模型'}[info.protocol];
+    const usage = [['输入',info.input],['输出',info.output],[info.reasoningIncluded?'其中思考':'思考',info.reasoning],['总计',info.total]]
+        .filter(([,n])=>Number.isSafeInteger(n)).map(([label,n])=>label+' '+n);
+    const fields = [route, info.model, info.limit ? '上限 '+info.limit+' tokens（'+(info.custom?'自定义':'任务默认')+'）'
+        : info.limit === null ? '输出上限由接口决定' : null];
+    const request = [info.promptChars != null && '提示 '+info.promptChars+' 字符',
+        info.responseChars != null && '返回文本 '+info.responseChars+' 字符',
+        '耗时 '+info.elapsed+' ms', info.timeoutMs && '时限 '+Math.ceil(info.timeoutMs/1000)+' 秒'];
+    const response = [info.http && 'HTTP '+info.http, info.finish && '结束原因 '+info.finish,
+        info.providerCode, info.parameter && '参数 '+info.parameter,
+        Number.isSafeInteger(info.retryAfterMs) && '建议等待 '+Math.ceil(info.retryAfterMs/1000)+' 秒'];
+    const lines = [fields,request,response].map(row=>row.filter(Boolean).join(' · ')).filter(Boolean);
+    lines.push(usage.length ? '用量（tokens） '+usage.join(' · ') : '未取得 token 用量');
+    if (info.result) lines.push(info.result);
+    if (info.finish === 'length' || info.finish === 'MAX_TOKENS' || info.finish === 'max_tokens') {
+        lines.push('检查单次最大输出与模型上限，思考也可能占用额度。');
+    }
+    return lines.join('\n');
+}
+
+// For high-volume tasks keep the normal operation log concise. Failed calls
+// and connection tests always get diagnostics. Debug mode adds successful calls.
+async function traceApiCall(task, ctx, run, floor = null, probe = false) {
+    const chatId = ctx?.chatId;
+    const info = {};
+    const start = nowMs();
+    let failure;
+    try {
+        const value = await run(info);
+        if (!probe && typeof value === 'string') info.responseChars = value.length;
+        return value;
+    } catch (err) {
+        failure = err;
+        throw err;
+    } finally {
+        if (chatId && chatId === currentChatId() && failure?.name !== 'AbortError' &&
+            (failure || probe || getSettings().debugLog)) {
+            info.elapsed = Math.round(nowMs()-start);
+            info.retryAfterMs = failure?.retryAfterMs;
+            const result = failure ? silentFailureReason(failure,info.decoding ? 'decode' : 'request',info.http)
+                : probe ? '连接成功' : '接口已返回';
+            recordMemoryOp(chatId, {
+                opType:failure ? 'api_failed' : 'api_request',floor,title:task,summary:result,
+                stats:{diagnostics:[task, result, apiDiagnosticLines(info)].join('\n')}
+            });
+        }
+    }
+}
+
+function turnDiagnostics(job, reason, report) {
+    const stage = {prepare:'准备', request:'接口请求', validate:'解析校验', write:'图谱写入', save:'图谱保存'};
+    const action = job.patching ? '局部补缺' : '整楼提取';
+    const swipe = Number.isSafeInteger(job.swipe) && job.swipe >= 0 ? ' · 第 '+(job.swipe+1)+' 个回复' : '';
+    const heading = ['第 '+job.floor+' 楼'+swipe,job.mode,job.manualRetry?'手动重试':'自动建图',action];
+    const lines = [heading.join(' · '),
+        '正文 '+job.bodyChars+' 字符 · 用户输入 '+job.userChars+' 字符 · 合计 '+Math.round(nowMs()-job.start)+' ms'];
+    if (reason) {
+        const at = job.stage === 'request' && job.received ? '接口响应' : stage[job.stage];
+        lines.push('失败阶段 '+at+' · '+reason);
+    }
+    if (report) {
+        lines.push((report.partial ? '提取不完整' : '已保存')+' · 写入 '+(report.ingestedFacts || 0)+' 条事实 · 拒绝 '+
+            (report.refusedGrants || 0)+' 项授权 · 待核实 '+(report.reviewGaps || 0)+' 项');
+    }
+    return [lines.join('\n'),...job.calls].join('\n\n');
+}
+
+function validSilentFact(fact) {
+    if (typeof fact?.content !== 'string' || !fact.content.trim()) return false;
+    const required = fact.requiresAbilities;
+    return required == null || (Array.isArray(required) && required.every(name => typeof name === 'string'));
+}
+
+async function extractTurnParts({floor, assistantText, userText, gaps, raw, settings, ctx, job, active, deadline}) {
+    const { controller } = job;
+    // Reasoning and visible JSON share the OpenAI-compatible output budget.
+    // Keep one request per part and the same cumulative turn deadline.
+    const responseLength = settings.summaryApi?.mode === 'openai-compatible' &&
+        resolveProviderApiFormat(settings.summaryApi) === 'openai' ? 4096 : 1400;
     const parts = splitTurnSources({assistantText, userText, gaps});
     const presetCalendar = usesTransAmCalendar();
     const anchor = graph.ensureBaselineTimeAnchor(ctx.chat || [], presetCalendar);
@@ -890,6 +1006,7 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
     const spoken = new Set();
     let lastError;
     for (const part of parts) {
+        job.stage = 'prepare';
         if (!active()) return null;
         const left = deadline - Date.now();
         if (left <= 0) throw Error('后台建图超时');
@@ -911,6 +1028,7 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
             storyScopeDesc: '下方正文已清理，直接以本段为证据。只返回纯 JSON，不要输出标签。'
         });
         const rules = [msgs[0].content];
+        if (floor === 0) rules.push('这是角色卡开场白，没有上一条用户输入。userPresent 填 []，仅提取正文已发生的变化，不补写主角发言。省略空的可选字段，保留事实、授权和原句。');
         if (gaps.length) rules.push('仅补指定缺项。已有事实沿用给出的 factId，只补 grants 或 commitments，勿重建。漏掉的事实 content 与 quote 均逐字照录本段简短完整原句。present 列真实在场者，所有授权及约定逐项附原句。无原文依据时留空。');
         if (parts.length > 1) rules.push(`本轮第 ${part.partIndex + 1}/${parts.length} 段，前后可能重叠。仅据当前段提取，每条事实附 quote 照录原句，使用段内唯一编号。`);
         if (!part.assistantText) rules.push('本段仅为前置用户输入。不得推断在场和知情，不得生成事实或授权。仍须返回 facts:[] 和 grants:[]，可摘录已公开说出的带引号原句到 spoken 数组，禁止提取旁白、动机或心理活动。');
@@ -929,14 +1047,21 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
                 backfillTrackingHint(graph,[{text:part.assistantText,refs:[[floor]]}])].filter(Boolean).join('\n');
         const timeoutMs = Math.min(90000,left);
         let parsed = null;
+        const diagnostics = {};
+        const start = nowMs();
         try {
+            job.stage = 'request';
             const output = await boundedTurnWait(generateSummary(settings.summaryApi, {
-                systemPrompt,prompt,responseLength:1400,signal:controller?.signal,timeoutMs
+                systemPrompt,prompt,responseLength,requireComplete:true,signal:controller?.signal,timeoutMs,diagnostics
             },ctx), timeoutMs,controller?.signal,() => controller?.abort());
             if (!active()) return null;
+            job.stage = 'validate';
+            diagnostics.responseChars = typeof output === 'string' ? output.length : 0;
             parsed = parseSilentTurnDeltaResponse(output, { targeted:part.targeted });
-            if (!parsed || (parsed.facts !== undefined && (!Array.isArray(parsed.facts) ||
-                parsed.facts.some(f => typeof f?.content !== 'string' || !f.content.trim())))) {
+            if (!parsed || (parsed.facts !== undefined &&
+                (!Array.isArray(parsed.facts) || !parsed.facts.every(validSilentFact)))) {
+                diagnostics.result = parsed ? '事实字段不合规，请核对内容和能力列表'
+                    : !String(output).includes('{') ? '未找到 JSON 对象' : 'JSON 不完整或缺少有效建图字段';
                 throw Object.assign(Error('无有效增量'), {code:'SILENT_INVALID'});
             }
             if (!part.assistantText) {
@@ -950,7 +1075,17 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
                 }
             }
             parsed = validateTurnClaims(parsed,part.assistantText,graph);
+            const rejected = parsed.facts?.filter(f=>!f.content).length || 0;
+            diagnostics.result = '候选事实 '+(parsed.facts?.length || 0)+' · 引文未通过 '+rejected+
+                ' · 候选授权 '+(Array.isArray(parsed.grants) ? parsed.grants.length : 0);
         } catch (err) {
+            job.received = diagnostics.http >= 200 && diagnostics.http < 300;
+            // A transport failure after one valid part only appears in the
+            // partial receipt. A whole-turn failure already has its own cause.
+            if (answered.some(row=>row.payload && row.assistantText)) {
+                diagnostics.result ||= silentFailureReason(err,job.stage);
+            }
+            diagnostics.retryAfterMs = err?.retryAfterMs;
             if (!active() || err?.name === 'AbortError' || /timeout|超时/i.test(err?.message || '')) throw err;
             // Partial provider outages must not discard already verified pieces.
             // Stop sending after a transport error, continue past malformed JSON.
@@ -961,16 +1096,25 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
             }
             lastError = err;
             parsed = null;
+        } finally {
+            diagnostics.elapsed = Math.round(nowMs()-start);
+            // Bound the persisted footprint for exceptionally long openings.
+            // Always retain the last request, including a failure after good parts.
+            if (job.calls.length === 8) job.calls.splice(3, 2, '… 中间分段已省略 …');
+            job.calls.push('第 '+(part.partIndex+1)+'/'+parts.length+' 段 · '+
+                (part.assistantText ? '正文 '+part.assistantText.length+' 字符' : '仅用户输入')+
+                '\n'+apiDiagnosticLines(diagnostics));
         }
         answered.push({...part,payload:parsed});
     }
     if (!answered.some(row => row.payload && row.assistantText)) {
         throw lastError || Object.assign(Error('无有效增量'),{code:'SILENT_INVALID'});
     }
+    job.stage = 'validate';
     return mergeTurnResponses(answered,{knownFactIds,graph});
 }
 
-function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source = silentSource(getContext(), messageIndex)) {
+function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source = silentSource(getContext(), messageIndex), manualRetry = false) {
     if (!chatId || !Number.isInteger(messageIndex) || messageIndex < 0 ||
         !silentFailureMatches(getContext(), source) || source.chatId !== chatId || source.floor !== messageIndex || source.stamp !== expectedStamp) return;
     const key = `${chatId}:${messageIndex}`;
@@ -979,7 +1123,7 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
     failedSilentJobs.delete(key);
     abortSilentJobsForChat(chatId, messageIndex);
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const job = { ...source, controller };
+    const job = { ...source, controller, stage:'prepare', manualRetry };
     silentExtractJobs.set(key, job);
 
     silentExtractChain = queueTurnTask(chatId, async signal => {
@@ -990,7 +1134,7 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
         if (activeGraphChatId !== chatId || !silentFailureMatches(ctx, source)) return;
         // 修复 #10：遇到回填或三红总结正忙时延迟入队，任务结束后校验指纹自动补跑，绝不永久丢弃
         if (backfillJob || recallJudgeJob || rubyBusy(chatId) || detectTransAmPresence(ctx, globalThis).busy) {
-            deferredSilentJobs.set(key, source);
+            deferredSilentJobs.set(key, { ...source, manualRetry });
             return;
         }
         const msg = ctx.chat?.[messageIndex];
@@ -1003,6 +1147,11 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
         const prevMsg = prevUserFloor !== null ? ctx.chat[prevUserFloor] : null;
         const prevUserStamp = prevMsg ? floorStamp(prevMsg) : null;
         const userText = prevMsg ? String(rowData(prevMsg).text || '').trim() : '';
+        job.mode = s.realtimeBuildMode === 'background' ? '纯后台' : '混合兜底';
+        job.bodyChars = assistantProse.length;
+        job.userChars = userText.length;
+        job.calls = [];
+        job.start = nowMs();
         const active = () => getSettings().enabled && getSettings().realtimeBuildMode !== 'inline' &&
             silentExtractJobs.get(key) === job && !controller?.signal?.aborted && !signal?.aborted &&
             activeGraphChatId === chatId && silentFailureMatches(getContext(),source,true) &&
@@ -1013,10 +1162,16 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
         let appearingUnseeded = [], refusedGrantObjects = [];
         const extract = async (gaps) => {
             const patching = gaps.length > 0;
+            job.start = nowMs();
+            job.calls = [];
+            job.patching = patching;
+            job.received = false;
+            job.stage = 'prepare';
             const parsed = await extractTurnParts({floor:messageIndex,assistantText:assistantProse,
-                userText,gaps,raw:rawAssistant,settings:s,ctx,controller,active,deadline});
+                userText,gaps,raw:rawAssistant,settings:s,ctx,job,active,deadline});
             if (!parsed || !active()) return;
             return enqueueGraphWrite(chatId, async () => {
+                job.stage = 'write';
                 const liveCtx = getContext();
                 const liveMsg = liveCtx?.chat?.[messageIndex];
                 if (!liveMsg || currentChatId() !== chatId || activeGraphChatId !== chatId || floorStamp(liveMsg) !== expectedStamp) return;
@@ -1052,16 +1207,19 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
                     (parsed.noNewFacts === true || parsed.facts?.some(f =>
                         (f?.quote || f?.anchor || f?.content) && assistantProse.includes(f.quote || f.anchor || f.content)));
                 if (!followUp) interruptedTurns.delete(messageIndex);
-                if (ok === 'duplicate') {
-                    await persistCurrentGraph(chatId);
-                    return;
-                }
+                job.stage = 'save';
+                if (!await persistCurrentGraph(chatId)) return;
+                if (ok === 'duplicate') return;
+                report.partial = Boolean(parsed.incompleteExtraction);
+                report.diagnostics = turnDiagnostics(job,null,report);
                 appearingUnseeded.push(...collectUnseededParticipants(report.participants, graph));
                 if (Array.isArray(report.refusedGrantObjects)) refusedGrantObjects.push(...report.refusedGrantObjects);
                 recordMarkupReport(chatId, messageIndex, report, patching ? '本轮局部补缺' : '后台静默建图');
-                await persistCurrentGraph(chatId);
-                await syncGhostHiddenFloors(getContext());
-                if (mounted && currentChatId() === chatId) updateStatus();
+                // A display error must not request a second extraction of a saved turn.
+                try {
+                    await syncGhostHiddenFloors(getContext());
+                    if (mounted && currentChatId() === chatId) updateStatus();
+                } catch (err) { log('建图已保存，界面刷新失败', err?.name); }
                 return followUp ? missing : [];
             });
         };
@@ -1084,13 +1242,22 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
         } catch (err) {
             if (silentExtractJobs.get(key) === job && (!controller?.signal?.aborted || err?.code === 'TURN_TIMEOUT') &&
                 getSettings().enabled && silentFailureMatches(getContext(), source)) {
-                const reason = err?.code === 'SILENT_INVALID' ? '返回内容无法解析'
-                    : /timeout|超时/i.test(err?.message || '') ? '请求超时' : '副接口或写入失败';
+                const reason = (job.patching ? '局部补缺 · ' : '') + silentFailureReason(err, job.stage);
                 interruptedTurns.delete(messageIndex);
+                // Clear the interrupted-turn marker without masking the original
+                // error or saving a partially written graph after a local exception.
+                if (job.stage !== 'write' && job.stage !== 'save') {
+                    try { await enqueueGraphWrite(chatId, () => persistCurrentGraph(chatId)); }
+                    catch (saveError) { log('未能清除后台建图中断标记', saveError?.name); }
+                }
+                if (silentExtractJobs.get(key) !== job || !silentFailureMatches(getContext(),source)) return;
                 failedSilentJobs.set(key, { ...source, reason });
-                // Real failures need a manual retry. Never retry on every page load.
-                await enqueueGraphWrite(chatId, () => persistCurrentGraph(chatId));
                 if (failedSilentJobs.size > 100) failedSilentJobs.delete(failedSilentJobs.keys().next().value);
+                recordMemoryOp(chatId, {
+                    opType:'ingest_failed', floor:messageIndex,
+                    title:messageIndex === 0 ? '开场白建图失败' : '后台建图失败', summary:reason,
+                    stats:{diagnostics:turnDiagnostics(job,reason)}
+                });
                 toast(`第 ${messageIndex} 楼后台建图失败（${reason}），可在记忆中心总览重试`, 'warning');
                 refreshMemoryPanel();
             }
@@ -1347,13 +1514,14 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
             customSystemPrefix: cfg.customSystemPrefix
         });
         const prompt = buildRecallJudgePrompt(entry, { replyText: liveReplyText });
-        const raw = await boundedTurnWait(generateSummary(cfg, {
+        const raw = await boundedTurnWait(traceApiCall('召回评分', ctx, diagnostics => generateSummary(cfg, {
             systemPrompt: sys,
             prompt,
+            diagnostics,
             responseLength: 1024,
             signal,
             timeoutMs: 120000
-        }, ctx), 120000, signal, () => ownedJob?.controller?.abort());
+        }, ctx), entry.floor), 120000, signal, () => ownedJob?.controller?.abort());
         if (signal?.aborted || (isAuto && (currentChatId() !== cid ||
             (entry.branch && !memoryLogStore.matchesBranch(entry,getContext()?.chat,logFloorStamp))))) {
             memoryLogStore.saveAiEval(cid,logId,null);
@@ -4776,19 +4944,16 @@ async function startBackfill(mode = 'gap') {
         const trackingHint = s.autoCommitments !== false && (graph.commitments?.size || graph.facts?.size)
             ? backfillTrackingHint(graph,targetBatch) : '';
         const prompt = `${anchorHeader}${trackingHint}${graph.activePersonaId ? backfillPersonaHint(graph,targetBatch) : ''}\nKnown memory owners (reuse names, do not invent knowledge): ${JSON.stringify(roster)}\nAuthor-excluded memory owners (do not register or grant): ${JSON.stringify(excluded)}\n\n${rawPrompt}`;
-        const raw = await generateSummary(apiCfg, {
-            systemPrompt: attemptSysPrompt,
-            prompt,
-            signal: controller?.signal,
-            timeoutMs: 300000
-        }, ctx);
-        if (!active()) return { aborted: true, decoded: [] };
-        try {
+        return traceApiCall(escaped ? '回填重试' : '回填提取', ctx, async diagnostics => {
+            const raw = await generateSummary(apiCfg, {
+                systemPrompt: attemptSysPrompt, prompt, diagnostics,
+                signal: controller?.signal, timeoutMs: 300000
+            }, ctx);
+            if (!active()) return { aborted: true, decoded: [] };
+            diagnostics.responseChars = raw.length;
+            diagnostics.decoding = true;
             return { aborted: false, decoded: decodeWithKnown(raw, targetBatch) };
-        } catch (decodeErr) {
-            console.error(MODULE, '回填模型原始输出:', raw);
-            throw decodeErr;
-        }
+        },targetBatch[0]?.refs?.[0]?.[0]);
     };
     const isRecoverableDecodeError = err => ['MODEL_REFUSAL', 'INVALID_JSON', 'EMPTY_OUTPUT'].includes(err?.code);
     try {
@@ -5066,7 +5231,10 @@ async function startNpcRepair(npcId, mode='smart') {
                 mode: config.mode, customSystemPrefix: config.customSystemPrefix, kernelDetected: taInfo.kernel.active
             });
             const legacyKernelHeader = taInfo.kernel.active && !taInfo.patched && (config.mode === 'tavern' || config.mode === 'profile');
-            const raw=await generateSummary(config,{systemPrompt:sys,prompt:buildNpcRepairPrompt(graph,target,batch,{legacyKernelHeader}),signal:controller?.signal,timeoutMs:300000},ctx);
+            const raw=await traceApiCall('单人物补缺',ctx,diagnostics=>generateSummary(config,{
+                systemPrompt:sys,prompt:buildNpcRepairPrompt(graph,target,batch,{legacyKernelHeader}),
+                diagnostics,signal:controller?.signal,timeoutMs:300000
+            },ctx),batch[0]?.refs?.[0]?.[0]);
             if(!active())break;
             const decoded=decodeNpcRepair(raw,batch,graph.npcs.get(target),getContext()?.chat);
             const applied=await enqueueGraphWrite(chatId,async()=>{
@@ -6376,7 +6544,7 @@ const wandActions = {
             if (job.chatId !== activeGraphChatId || job.chatId !== ctx?.chatId) continue;
             failedSilentJobs.delete(key);
             if (!silentFailureMatches(ctx, job)) continue;
-            enqueueSilentTurnExtraction(job.chatId, job.floor, job.stamp);
+            enqueueSilentTurnExtraction(job.chatId, job.floor, job.stamp, undefined, true);
             count++;
         }
         refreshMemoryPanel();
@@ -6679,12 +6847,13 @@ const wandActions = {
                         mode: apiCfg.mode || 'tavern',
                         customSystemPrefix: apiCfg.customSystemPrefix || ''
                     });
-                    const raw = await generateSummary(apiCfg, {
+                    const raw = await traceApiCall('阶段结晶',ctx,diagnostics=>generateSummary(apiCfg, {
                         systemPrompt: chapSys,
                         prompt: msgs[1].content,
+                        diagnostics,
                         responseLength: 512,
                         timeoutMs: 60000
-                    }, ctx);
+                    }, ctx));
                     chapter = parseChapterConsolidationResponse(raw, cand);
                     if (chapter) usedLlmCount++;
                 } catch (err) {
@@ -7485,7 +7654,9 @@ const wandActions = {
             key = getSessionApiKey(kind, saved) || undefined;
             if (key === undefined && validVault(saved.vault)) throw Error('旧加密密钥尚未解锁：请重新填写 API Key 后测试，或先解锁旧密钥');
         }
-        return testProviderApi(kind, config, getContext(), key);
+        const ctx = getContext();
+        if (kind !== 'summary') return testProviderApi(kind, config, ctx, key);
+        return traceApiCall('总结接口测试',ctx,diagnostics=>testProviderApi(kind,config,ctx,key,diagnostics),null,true);
     },
     fetchModels(kind, draft) {
         const config = normalizeProviderConfig(kind, draft, { allowEmptyModel: true });
