@@ -33,7 +33,10 @@ test('未决管理整组升级，保留定制脚本，重复运行不叠加监�
 // Use only the shipped card and progress functions if a local preset is
 // available. The embedded handlers can also run alone in a clean checkout.
 const moduleText = readFileSync(new URL('../transam_followup_panel.js', import.meta.url), 'utf8');
-const handlers = moduleText.slice(moduleText.indexOf('function installHaroFollowupCard('), moduleText.indexOf('function stamp('));
+const handlersStart = moduleText.indexOf('function installHaroFollowupCard(');
+const handlersEnd = moduleText.indexOf('export function patchFollowupPanel(');
+assert.ok(handlersStart >= 0 && handlersEnd > handlersStart, 'transam_followup_panel.js embedded handlers boundary not found');
+const handlers = moduleText.slice(handlersStart, handlersEnd);
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function harness(linked = true) {
     const log = { mutations:0, legacyReads:0, loads:0, writes:0, nav:[], requests:[] };
