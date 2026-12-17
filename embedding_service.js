@@ -13,18 +13,43 @@ export class EmbeddingService {
         this.cache = new Map();
         this.maxCacheSize = options.maxCacheSize || 600;
         this._lastWarnAt = 0;
+        this._space = '';
+        this.revision = 0;
+        this.dimension = 0;
+        this._shapeRevision = 0;
+        this._retryAt = 0;
+        this.rateRevision = 0;
+        this._requests = new Set();
+    }
+
+    // Also invalidate A → B → A saves while the first A request is in flight.
+    // Neither the cache nor work already queued may cross that boundary.
+    invalidateConfig() {
+        this.revision++;
+        this.dimension = 0;
+        this._retryAt = 0;
+        this.cache.clear();
+        for (const controller of this._requests) controller.abort();
+        this._requests.clear();
+    }
+
+    _observe(config) {
+        const space = config?.mode === 'openai-compatible'
+            ? JSON.stringify([config.mode, config.baseUrl, config.model,
+                ...(resolveProviderApiFormat(config) === 'google' ? ['google'] : [])])
+            : '';
+        if (this._space !== space) {
+            this._space = space;
+            this.invalidateConfig();
+        }
+        return space;
     }
 
     get spaceId() {
         try {
-            const config = normalizeProviderConfig('vector', this.getConfig());
-            if (config.mode !== 'openai-compatible') return '';
-            const format = resolveProviderApiFormat(config);
-            return format === 'google'
-                ? JSON.stringify([config.mode, config.baseUrl, config.model, 'google'])
-                : JSON.stringify([config.mode, config.baseUrl, config.model]);
+            return this._observe(normalizeProviderConfig('vector', this.getConfig()));
         } catch {
-            return '';
+            return this._observe(null);
         }
     }
 
@@ -62,25 +87,32 @@ export class EmbeddingService {
         return new Error('向量请求失败：' + redactAuth(error?.message));
     }
 
-    async embedTexts(texts, { strict = false, batchSize = 16 } = {}) {
+    async embedTexts(texts, { strict = false, batchSize = 16, signal } = {}) {
         if (!Array.isArray(texts) || !texts.length) return [];
         const results = new Array(texts.length).fill(null);
         let config;
         try { config = normalizeProviderConfig('vector', this.getConfig()); }
-        catch (error) { if (strict) throw error; return results; }
-        if (config.mode !== 'openai-compatible') {
+        catch (error) { this._observe(null); if (strict) throw error; return results; }
+        const space = this._observe(config);
+        if (!space) {
             if (strict) throw new Error('向量 API 未启用');
             return results;
         }
-        const space = this.spaceId;
+        if (signal?.aborted) {
+            if (strict) throw Object.assign(new Error('已停止向量请求'),{name:'AbortError'});
+            return results;
+        }
+        const {revision, rateRevision, _shapeRevision:shape} = this;
         const pending = new Map();
+        let cachedDimension = 0;
         for (let i = 0; i < texts.length; i++) {
             const raw = texts[i];
             if (typeof raw !== 'string' || !raw.trim()) continue;
             const normalized = raw.trim();
             const cacheKey = space + '\0' + normalized;
             const cached = this._cacheGet(cacheKey);
-            if (cached) {
+            if (cached && cached.length === this.dimension) {
+                cachedDimension = cached.length;
                 results[i] = cached;
                 continue;
             }
@@ -88,73 +120,101 @@ export class EmbeddingService {
             pending.get(normalized).push(i);
         }
         const uniqueTexts = [...pending.keys()];
+        if (!uniqueTexts.length) return results;
         const safeBatch = Math.max(1, batchSize | 0);
-        for (let start = 0; start < uniqueTexts.length; start += safeBatch) {
-            const chunk = uniqueTexts.slice(start, start + safeBatch);
-            try {
-                const vectors = await requestEmbeddings(config, chunk);
-                for (let j = 0; j < chunk.length; j++) {
-                    const vec = vectors[j];
-                    this._cacheSet(space + '\0' + chunk[j], vec);
-                    for (const idx of pending.get(chunk[j])) results[idx] = vec;
-                }
-            } catch (err) {
-                const isAuthErr = /HTTP\s+(401|403)\b/i.test(String(err?.message || ''));
-                if (isAuthErr) {
-                    if (strict) throw this._formatError(err);
-                    this._warnThrottled(err);
-                    continue;
-                }
-                for (const item of chunk) {
-                    try {
-                        const input = item.length > 4000 ? item.slice(0, 4000) : item;
-                        const single = await requestEmbeddings(config, [input]);
-                        const vec = single?.[0] || null;
-                        if (vec) {
-                            this._cacheSet(space + '\0' + item, vec);
-                            for (const idx of pending.get(item)) results[idx] = vec;
-                        }
-                    } catch (itemErr) {
-                        if (item.length > 4000) {
-                            try {
-                                const truncated = await requestEmbeddings(config, [item.slice(0, 4000)]);
-                                const vec = truncated?.[0] || null;
-                                if (vec) {
-                                    this._cacheSet(space + '\0' + item, vec);
-                                    for (const idx of pending.get(item)) results[idx] = vec;
-                                    continue;
-                                }
-                            } catch { /* fall through */ }
-                        }
-                        if (strict) throw this._formatError(itemErr);
-                        this._warnThrottled(itemErr);
+        const controller = new AbortController();
+        const cancel = () => controller.abort();
+        signal?.addEventListener('abort', cancel, {once:true});
+        this._requests.add(controller);
+        const check = () => {
+            if (this.spaceId !== space || revision !== this.revision || shape !== this._shapeRevision) {
+                throw new Error('向量空间已切换，请重试');
+            }
+            if (controller.signal.aborted) throw Object.assign(new Error('已停止向量请求'),{name:'AbortError'});
+            if (rateRevision !== this.rateRevision || this._retryAt > Date.now()) throw new Error('向量接口限流中，请稍后重试');
+        };
+        const request = async chunk => {
+            check();
+            const rows = await requestEmbeddings(config,chunk,undefined,controller.signal);
+            check();
+            return rows;
+        };
+        try {
+            const received = [];
+            for (let start = 0; start < uniqueTexts.length; start += safeBatch) {
+                const chunk = uniqueTexts.slice(start, start + safeBatch);
+                try {
+                    received.push(...await request(chunk));
+                } catch (err) {
+                    // Only a provably incomplete batch or an input-size rejection
+                    // warrants splitting. A 429, server error or bad index stops
+                    // the whole operation, including retries and further chunks.
+                    const sizeError = err?.status === 413 || ([400,422].includes(err?.status) && chunk.some(s=>s.length>4000));
+                    if ((!sizeError && err?.code !== 'INCOMPLETE_EMBEDDINGS') ||
+                        (chunk.length === 1 && !(sizeError && chunk[0].length > 4000))) throw err;
+                    for (const item of chunk) {
+                        received.push(...await request([sizeError ? item.slice(0,4000) : item]));
                     }
                 }
+                if (received.slice(start).some(v => v.length !== received[0].length)) {
+                    throw new Error('同批向量维度不一致，已拒绝写入');
+                }
             }
+            check();
+            const dimension = received[0].length;
+            if (this.dimension && this.dimension !== dimension) {
+                this._shapeRevision++;
+                this.cache.clear();
+            }
+            this.dimension = dimension;
+            if (cachedDimension && dimension !== cachedDimension) {
+                throw new Error('向量维度已变化，请重新补齐向量');
+            }
+            for (const [i,item] of uniqueTexts.entries()) {
+                this._cacheSet(space + '\0' + item, received[i]);
+                for (const index of pending.get(item)) results[index] = received[i];
+            }
+            return results;
+        } catch (err) {
+            if (signal?.aborted || this.spaceId !== space || this.revision !== revision) {
+                if (strict) throw Object.assign(new Error(signal?.aborted ? '已停止向量请求' : '向量空间已切换'),{name:'AbortError'});
+                return results.fill(null);
+            }
+            if (err?.status === 429) {
+                this.rateRevision++;
+                if (err.retryAfterMs > 0) this._retryAt = Date.now() + err.retryAfterMs;
+            }
+            if (strict) throw this._formatError(err);
+            this._warnThrottled(err);
+            return results.fill(null);
+        } finally {
+            signal?.removeEventListener('abort', cancel);
+            this._requests.delete(controller);
         }
-        return results;
     }
 
-    async embedText(text, { strict = false } = {}) {
+    async embedText(text, { strict = false, signal } = {}) {
         if (typeof text !== 'string' || !text.trim()) {
             if (strict) throw new Error('无法为无文本内容创建向量');
             return null;
         }
-        const vectors = await this.embedTexts([text], { strict });
+        const vectors = await this.embedTexts([text], { strict, signal });
         return vectors[0];
     }
 
-    async probeLegacySpace(samples, { medianThreshold = 0.985, minThreshold = 0.97 } = {}) {
+    async probeLegacySpace(samples, { medianThreshold = 0.985, minThreshold = 0.97, signal } = {}) {
         const probeSamples = Array.isArray(samples)
             ? samples.filter(s => typeof s?.text === 'string' && s.text.trim() && s.embedding?.length).slice(0, 3)
             : [];
-        if (!this.enabled || !probeSamples.length) return { status: 'skipped' };
+        const spaceId = this.spaceId, revision = this.revision;
+        if (!spaceId || !probeSamples.length) return { status: 'skipped' };
         let newVecs;
         try {
-            newVecs = await this.embedTexts(probeSamples.map(s => s.text), { strict: true });
+            newVecs = await this.embedTexts(probeSamples.map(s => s.text), { strict: true, signal });
         } catch (err) {
             return { status: 'error', error: err.message };
         }
+        if (signal?.aborted || spaceId !== this.spaceId || revision !== this.revision) return {status:'skipped'};
         for (let i = 0; i < probeSamples.length; i++) {
             if (!newVecs[i] || newVecs[i].length !== probeSamples[i].embedding.length) {
                 return { status: 'mismatch', reason: 'dim_mismatch' };
@@ -167,7 +227,7 @@ export class EmbeddingService {
             ? sorted[(sorted.length - 1) >> 1]
             : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
         if (mid >= medianThreshold && min >= minThreshold) {
-            return { status: 'matched', spaceId: this.spaceId, cosines };
+            return { status: 'matched', spaceId, revision, dimension:newVecs[0].length, cosines };
         }
         return { status: 'mismatch', reason: 'cosine_low', cosines };
     }

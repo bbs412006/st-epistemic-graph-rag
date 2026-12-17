@@ -2,7 +2,8 @@
 // RUBY's writing plan is optional. No changes to chat, graph or worldbooks.
 import { evidenceKey, allowSummaryParaphrase } from './memory_equivalence.js';
 import { splitBalancedSentences } from './long_term_graph_rag.js';
-import { estimateTokens, normalizeTransAmStoryMarkup, TRANSAM_BIG_SUMMARY_MARKER } from './transam_bridge.js';
+import { estimateTokens, normalizeTransAmStoryMarkup } from './transam_bridge.js';
+import { isTransAmAuxiliaryMessage } from './backfill.js';
 
 const normalize = s => s.trim().replace(/\s+/g, ' ');
 const marker = '[TA_RUBY_WRITING]';
@@ -93,9 +94,16 @@ function memoryDetails(messages, expected, graph, recentRows) {
 function skipWritingPass(data) {
     return !Array.isArray(data?.messages) || data.dryRun ||
         !['normal','swipe','continue','regenerate'].includes(data.type || 'normal') ||
-        data.messages.some(m => m.role === 'tool' || m.tool_calls?.length || m.tool_call_id ||
-            (typeof m.content === 'string' && (m.content.includes(marker) ||
-                m.content.includes('TA_BIG_SUMMARY_REQUEST') || m.content.includes(TRANSAM_BIG_SUMMARY_MARKER))));
+        data.messages.some((m,i) => {
+            if (m.role === 'tool' || m.tool_calls?.length || m.tool_call_id || isTransAmAuxiliaryMessage(m)) return true;
+            // The user-role RUBY note only belongs to us when paired with the
+            // writing rule. A player's quotation must not disable this pass.
+            if (m.__taFloor != null || typeof m.content !== 'string' ||
+                m.content.trimStart().split(/\r?\n/, 1)[0].trimEnd() !== marker) return false;
+            const prior = data.messages[i-1];
+            return m.role === 'system' || (m.role === 'user' && prior?.role === 'system' &&
+                prior.content?.startsWith?.('【三红 · RUBY 写作参考】') && m.content.trimEnd().endsWith('[/TA_RUBY_WRITING]'));
+        });
 }
 
 // No writing plan means no extra instructions, history pruning or budget changes.

@@ -57,7 +57,10 @@ async function main() {
     env.TRANSAM_FILE=input('preset',['']);
     const digest=createHash('sha256').update(fs.readFileSync(env.TRANSAM_FILE)).digest('hex');
     console.log('输入预设 SHA-256 为 '+digest);
-    if (digest!=='5e2cd5738ff4d5f79f03d405e89fc4fcd3b706a677f9f2066ac3c6663a9467ef') {
+    if (![
+      '5e2cd5738ff4d5f79f03d405e89fc4fcd3b706a677f9f2066ac3c6663a9467ef', // P27
+      'af1bacf2c0863ee32bbfe0904093d45b86a41700d0ff2bacca2bf5e564e90233', // P33
+    ].includes(digest)) {
       console.warn('预设与实测版本字节不同。请确认脚本内容和顺序未变。');
     }
   }

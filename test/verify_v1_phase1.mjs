@@ -352,7 +352,10 @@ import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from '../haro_assets.js';
             }))
         }),
         async saveNpcProfile(id, patch) { g.updateNpcProfile(id, patch, { source: 'manual', recordRevision: false }); return true; },
-        async seedNpcProfileFromLore(id) { g.updateNpcProfile(id, { role: '世界书转学生' }, { source: 'lorebook', loreSeeded: true }); return { ok: true, changed: true, matchedCount: 1 }; },
+        async seedNpcProfileFromLore(id) {
+            const result = g.updateNpcProfile(id, { role: '世界书转学生', appearance: '白色校服' }, { source: 'lorebook', loreSeeded: true });
+            return { ok: true, matchedCount: 1, ...result };
+        },
         async addManualFact(opts) { return g.addManualFact(opts); },
         async updateFact(fid, patch) { return g.updateFact(fid, patch); },
         async editFactAndNpcEdge(fid, nid, patch) { return g.editFactAndNpcEdge(fid, nid, patch); },
@@ -374,7 +377,9 @@ import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from '../haro_assets.js';
     assert.equal(g.getNpcProfile('阳灿').privateTraits, '隐秘卧底');
 
     await panel.dispatch('click', panel.querySelector('[data-action="seedNpcProfileFromLore"]'));
-    assert.equal(g.getNpcProfile('阳灿').role, '世界书转学生');
+    assert.equal(g.getNpcProfile('阳灿').role, '实习记者', '同步保留手工修改的身份');
+    assert.equal(g.getNpcProfile('阳灿').privateTraits, '隐秘卧底');
+    assert.equal(g.getNpcProfile('阳灿').appearance, '白色校服', '世界书仍能补齐空字段');
 
     // 内联编辑记忆正文 + 失真版本
     await panel.dispatch('click', panel.querySelector(`[data-action="editFact"][data-fact-id="${added.factId}"]`));

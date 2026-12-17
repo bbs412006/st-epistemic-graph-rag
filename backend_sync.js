@@ -2,6 +2,13 @@ export const BACKEND_BACKUP_KEY = 'epistemic_graph_backup_v1';
 export const BACKEND_BACKUP_SCHEMA = 1;
 export const BACKEND_BACKUP_MAX_BYTES = 4 * 1024 * 1024;
 
+// Records an intentional empty snapshot as well as detecting truncated lists.
+// The counts live outside the body so a missing graph is never a request to reset.
+export function graphSnapshotCounts(data) {
+    return ['facts','events','npcs','knowledgeEdges','personas','commitments','swipeBranches']
+        .map(name => data?.[name]?.length ?? 0);
+}
+
 export function utf8ByteLength(text) {
     const str = String(text ?? '');
     return typeof TextEncoder !== 'undefined'
@@ -74,6 +81,7 @@ export function stripEmbeddingsFromSerialized(serialized) {
         // A missing field belongs to a pre-counter backup. Keep an explicit
         // empty array so loading a cleared graph won't replay older logs.
         ...(Array.isArray(serialized.verifiedRecalls) && { verifiedRecalls: structuredClone(serialized.verifiedRecalls) }),
+        ...(Array.isArray(serialized.judgeFeedback) && { judgeFeedback: structuredClone(serialized.judgeFeedback) }),
         ...(Array.isArray(serialized.recallLog) && serialized.recallLog.length ? {
             recallLog: serialized.recallLog.map(([floor, npcArr]) => [
                 floor,
@@ -138,12 +146,14 @@ export function buildBackendBackupEnvelope(
     serialized,
     { uid = '', ownerChatId = '', revision = 1, updatedAt = Date.now(), maxBytes = BACKEND_BACKUP_MAX_BYTES } = {}
 ) {
+    if (!validGraph(serialized,{})) return {ok:false,reason:'invalid_graph'};
     const envelope = {
         schema: BACKEND_BACKUP_SCHEMA,
         uid: String(uid || ''),
         ...(ownerChatId ? { ownerChatId: String(ownerChatId) } : {}),
         revision: Number.isFinite(Number(revision)) ? Number(revision) : 1,
         updatedAt: Number.isFinite(Number(updatedAt)) ? Number(updatedAt) : Date.now(),
+        counts: graphSnapshotCounts(serialized),
         graph: stripEmbeddingsFromSerialized(serialized)
     };
     const bytes = utf8ByteLength(JSON.stringify(envelope));
@@ -243,44 +253,113 @@ export function extractLocalSyncMeta(localRecord) {
     if (!localRecord || typeof localRecord !== 'object') {
         return { data: null, uid: '', revision: 0, updatedAt: 0 };
     }
-    const data = localRecord.graph && typeof localRecord.graph === 'object' ? localRecord.graph : localRecord;
-    const hasGraphBody = Boolean(
-        data && typeof data === 'object' && (
-            Array.isArray(data.facts) ||
-            Array.isArray(data.events) ||
-            Array.isArray(data.npcs) ||
-            data._syncMeta
-        )
-    );
-    if (!hasGraphBody) {
+    const data = 'graph' in localRecord ? localRecord.graph : localRecord;
+    const meta = data?._syncMeta ?? localRecord._syncMeta;
+    if ((meta != null && !Number.isSafeInteger(meta.revision)) ||
+        !validGraph(data,meta ?? {},meta == null)) {
         return { data: null, uid: '', revision: 0, updatedAt: 0 };
     }
-    const meta = data._syncMeta || localRecord._syncMeta || {};
-    const uid = String(meta.uid || localRecord.uid || '');
-    const revision = Number.isFinite(Number(meta.revision)) ? Number(meta.revision) : 0;
-    const updatedAt = Number.isFinite(Number(meta.updatedAt))
-        ? Number(meta.updatedAt)
-        : (Number.isFinite(Number(localRecord.updatedAt)) ? Number(localRecord.updatedAt) : 0);
+    const uid = String(meta?.uid || localRecord.uid || '');
+    const revision = meta?.revision ?? 0;
+    const updatedAt = meta?.updatedAt ?? (Number.isFinite(localRecord.updatedAt) ? localRecord.updatedAt : 0);
     return { data, uid, revision, updatedAt };
 }
 
-function isValidBackendEnvelope(envelope) {
-    return Boolean(
-        envelope &&
-        typeof envelope === 'object' &&
-        envelope.schema === BACKEND_BACKUP_SCHEMA &&
-        envelope.graph &&
-        typeof envelope.graph === 'object'
-    );
+const record = x => !!x && typeof x === 'object' && !Array.isArray(x);
+const pairs = (rows, valid) => Array.isArray(rows) && rows.every(pair =>
+    Array.isArray(pair) && pair.length === 2 && pair[0] != null && valid(pair[1], pair[0]));
+
+function validGraph(g, meta, legacy = false) {
+    if (!record(g) || !record(meta)) return false;
+    for (const key of ['revision','updatedAt']) {
+        if (key in meta && (!Number.isSafeInteger(meta[key]) || meta[key] < 0)) return false;
+    }
+    for (const key of ['uid','ownerChatId']) {
+        if (key in meta && typeof meta[key] !== 'string') return false;
+    }
+    const counts = graphSnapshotCounts(g);
+    if ('counts' in meta && (!Array.isArray(meta.counts) || meta.counts.length !== counts.length ||
+        counts.some((n,i)=>n!==meta.counts[i]))) return false;
+    // Pre-sync local records could be sparse. Never promote an empty fragment.
+    const sparse = legacy && counts.slice(0,3).some(n=>n>0);
+    const factIds = new Set();
+    for (const key of ['facts','events','npcs']) {
+        if (sparse && !(key in g)) continue;
+        const seen = key === 'facts' ? factIds : new Set();
+        if (!pairs(g[key],(row,id)=>{
+            if (!record(row) || seen.has(id) || (row.id != null && row.id !== id)) return false;
+            seen.add(id);
+            return key !== 'facts' || typeof row.content === 'string';
+        })) return false;
+    }
+    // Older snapshots have no counts. A structurally valid but truncated facts
+    // array would leave live evidence attached to missing facts. Check each
+    // direct reference, including private versions, before comparing revisions.
+    // Alternate replies have a separate fact namespace, not the active one.
+    const known = id => factIds.has(id);
+    const list = ids => Array.isArray(ids) && ids.every(known);
+    const evidence = edges => pairs(edges,(edge,id) =>
+        record(edge) && known(id) && (edge.factId == null || edge.factId === id));
+    const validVersion = v => record(v) && (v.factId == null || known(v.factId));
+    if ('knowledgeEdges' in g && !pairs(g.knowledgeEdges,evidence)) return false;
+    if ('personas' in g && !pairs(g.personas,p=>record(p) && (!('knowledge' in p) || evidence(p.knowledge)))) return false;
+    if ('entities' in g && !pairs(g.entities,list)) return false;
+    if ('commitments' in g && !pairs(g.commitments,c=>validVersion(c) &&
+        (c.history == null || (Array.isArray(c.history) && c.history.every(validVersion))))) return false;
+    if ('beliefObservations' in g && (!Array.isArray(g.beliefObservations) || !g.beliefObservations.every(validVersion))) return false;
+    if ('recallLog' in g && !pairs(g.recallLog,rows=>pairs(rows,list))) return false;
+    if ('verifiedRecalls' in g && (!Array.isArray(g.verifiedRecalls) ||
+        !g.verifiedRecalls.every(r=>pairs(r?.holders,list)))) return false;
+    if (g.npcs?.some(([,npc]) => Array.isArray(npc.chapters) &&
+        npc.chapters.some(ch => ch?.factIds != null && !list(ch.factIds)))) return false;
+    if ('swipeBranches' in g && !pairs(g.swipeBranches, branches=>pairs(branches, record))) return false;
+    return true;
+}
+
+function sameGraph(left,right) {
+    // Compare the actual shared fields, ignoring local-only vectors and queue
+    // state. Object property order and timestamps are not conflict resolution.
+    const a = stripEmbeddingsFromSerialized(left), b = stripEmbeddingsFromSerialized(right);
+    if (JSON.stringify(a) === JSON.stringify(b)) return true;
+    const canonical = value => JSON.stringify(value, (_,v) =>
+        record(v) ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v);
+    return canonical(a) === canonical(b);
 }
 
 /**
  * 仲裁本地 IndexedDB 与酒馆后端 chatMetadata 快照，返回最优图谱与双向同步方向。
  */
-export function resolveBestGraphSnapshot(localRecord, backendEnvelope) {
+export function resolveBestGraphSnapshot(localRecord, backendEnvelope, {chatId, uid, mainChatId} = {}) {
     const local = extractLocalSyncMeta(localRecord);
     const hasLocal = Boolean(local.data);
-    const hasBackend = isValidBackendEnvelope(backendEnvelope);
+    const hasBackend = backendEnvelope != null;
+    const block = reason => ({source:'blocked', reason, data:null, needLocalSave:false, needBackendSave:false});
+    if (localRecord != null && !hasLocal) return block('本地图谱结构或修订信息损坏');
+    if (hasBackend && (backendEnvelope.schema !== BACKEND_BACKUP_SCHEMA || !Number.isSafeInteger(backendEnvelope.revision) ||
+        !validGraph(backendEnvelope.graph,backendEnvelope))) return block('后端快照版本、结构或修订信息异常');
+    const ids = [uid,localRecord?.uid,localRecord?.branchedFromUid,local.uid,backendEnvelope?.uid].filter(Boolean);
+    if (ids.some(id=>typeof id !== 'string') || new Set(ids).size > 1) return block('本地、聊天与后端的图谱 UID 不一致');
+    const owner = backendEnvelope?.ownerChatId;
+    // A renamed independent branch has three names: parent, old owner, and
+    // destination. Require the original alias and the exact same revision on
+    // both sides. The equal-revision comparison below also checks the contents.
+    const branchRename = chatId && mainChatId && owner && owner !== mainChatId && owner !== chatId &&
+        uid && localRecord?.needsBranchClone && localRecord.renamedFrom === owner &&
+        localRecord.branchedFromChatId === owner && localRecord.branchedFromUid === uid &&
+        local.uid === uid && backendEnvelope.uid === uid && local.revision > 0 &&
+        local.revision === backendEnvelope.revision;
+    if (mainChatId && localRecord?.renamedFrom && !branchRename)
+        return block('分支改名证据与原图谱不一致');
+    if (chatId && owner && owner !== chatId) {
+        // Only an identified parent or a confirmed rename may supply another
+        // chat's snapshot. An alias alone cannot prove a change of ownership.
+        const rename = !mainChatId && uid && uid === backendEnvelope.uid &&
+            (!hasLocal || localRecord.renamedFrom === owner);
+        const branch = owner === mainChatId && (!hasLocal || localRecord.needsBranchClone);
+        if (!branch && !rename && !branchRename) return block('后端快照属于其他聊天');
+    }
+    if (mainChatId && localRecord?.branchedFromChatId && localRecord.branchedFromChatId !== mainChatId && !branchRename)
+        return block('本地图谱与分支来源不一致');
 
     if (!hasLocal && !hasBackend) {
         return {
@@ -320,7 +399,20 @@ export function resolveBestGraphSnapshot(localRecord, backendEnvelope) {
     const localRev = local.revision || 0;
     const localUpdated = local.updatedAt || 0;
 
-    if (backendRev > localRev || (backendRev === localRev && backendUpdated > localUpdated)) {
+    // Equal revisions must agree, regardless of device clock skew. Neither
+    // divergent copy is safe to overwrite or to use for a later implicit save.
+    if (backendRev === localRev && !sameGraph(local.data,backendEnvelope.graph))
+        return block('本地与后端修订号相同但内容不同');
+    if (chatId && backendRev !== localRev) {
+        const remoteWins = backendRev > localRev;
+        const newer = remoteWins ? backendEnvelope.graph : local.data;
+        const older = remoteWins ? local.data : backendEnvelope.graph;
+        const counts = remoteWins ? backendEnvelope.counts : newer._syncMeta?.counts;
+        if (!counts && !graphSnapshotCounts(newer).some(Boolean) && graphSnapshotCounts(older).some(Boolean))
+            return block('新版为空，缺少可核验的清空记录');
+    }
+
+    if (backendRev > localRev) {
         return {
             source: 'backend',
             data: reattachLocalEmbeddings(backendEnvelope.graph, local.data),
@@ -331,7 +423,7 @@ export function resolveBestGraphSnapshot(localRecord, backendEnvelope) {
         };
     }
 
-    if (localRev > backendRev || (localRev === backendRev && localUpdated > backendUpdated)) {
+    if (localRev > backendRev) {
         return {
             source: 'local',
             data: local.data,
@@ -380,7 +472,7 @@ async function readBounded(stream, limit) {
 }
 export async function buildBackendBackupEnvelopeAsync(serialized, opts={}) {
     const plain=buildBackendBackupEnvelope(serialized,opts);
-    if(plain.ok || typeof CompressionStream!=='function' || typeof btoa!=='function') return plain;
+    if(plain.reason!=='too_large' || typeof CompressionStream!=='function' || typeof btoa!=='function') return plain;
     if(plain.bytes>MAX_UNCOMPRESSED_BYTES) return plain;
     const graph=stripEmbeddingsFromSerialized(serialized);
     const raw=new TextEncoder().encode(JSON.stringify(graph));
@@ -392,13 +484,14 @@ export async function buildBackendBackupEnvelopeAsync(serialized, opts={}) {
         const envelope={schema:2,encoding:'gzip-base64',uid:String(opts.uid||''),
             ...(opts.ownerChatId?{ownerChatId:String(opts.ownerChatId)}:{}),
             revision:Number(opts.revision??1),updatedAt:Number(opts.updatedAt??Date.now()),
-            uncompressedBytes:raw.length,graphGzip:toBase64(compressed)};
+            counts:graphSnapshotCounts(serialized),uncompressedBytes:raw.length,graphGzip:toBase64(compressed)};
         const bytes=utf8ByteLength(JSON.stringify(envelope));
         return bytes<=maxBytes?{ok:true,envelope,bytes,compressed:true}:plain;
     }catch{return plain;}
 }
 export async function decodeBackendBackupEnvelope(envelope) {
-    if(!envelope || envelope.schema!==2) return envelope;
+    if(envelope == null || envelope.schema === BACKEND_BACKUP_SCHEMA) return envelope;
+    if(envelope.schema!==2) throw Error('无法识别后端图谱快照版本');
     if(envelope.encoding!=='gzip-base64' || typeof envelope.graphGzip!=='string' ||
         envelope.graphGzip.length>BACKEND_BACKUP_MAX_BYTES ||
         !Number.isSafeInteger(envelope.uncompressedBytes)||envelope.uncompressedBytes<0||

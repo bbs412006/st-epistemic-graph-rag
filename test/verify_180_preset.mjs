@@ -90,7 +90,7 @@ if (process.argv.length > 3) {
             assert.deepEqual(cli.preset, expected);
             assert.deepEqual(JSON.parse((await upgradeHistoryFile(raw)).json), expected);
             if (rule(input).content !== p28) continue;
-            assert.deepEqual(cli.report.applied, ['P31:followups', 'P19:history-owner', 'P32:followup-review']);
+            assert.deepEqual(cli.report.applied, ['P31:followups', 'P19:history-owner', 'P32:followup-review', 'P33:play-safety']);
             patchHistoryHandoff(input, () => '');
             assert.deepEqual(input, expected);
             rule(input).content = custom;

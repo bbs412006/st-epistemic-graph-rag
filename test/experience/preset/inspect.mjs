@@ -46,6 +46,8 @@ vm.createContext(env,{codeGeneration:{strings:false,wasm:false}})
 const run=source=>vm.runInContext(source,env,{timeout:2000})
 const hist=from(scripts[0],'function readHistoryFloors(','  const clearBbsRecheckTimers')
 const hist2=hist.slice(0,hist.indexOf('  };',hist.indexOf("console.warn('TRANS-AM history window:"))+4)
+// P31+ reads the active owner from an earlier console helper. P27 lacks it.
+if (scripts[4].includes('function haroOwnsFollowups(')) run(fn('haroOwnsFollowups'))
 const core=run(hist2+'\n'+range(4,'function bigSummaryOriginal(','function bigSummaryEntries(')+range(4,'function isStoryRow(','function orphanedSummaryFloors(')+fn('applyHaroGateSettings')+fn('isHaroLegacyFactory')+fn('getFactoryPackContent')+range(4,'function readTaTierColor(','function historyUiOpen(')+from(scripts[4],'function readTaBridgeSnapshot()','function syncTaBridgeState(')+one(4,'const haroAutoKey =')+from(scripts[4],'async function setHaroPresetRuleEnabled(','haroCard.querySelector(\'[data-ta-haro-toggle-rule]\').onclick')+from(scripts[4],'const onHaroStatusEvent =','const onTaHistoryFoldChange =')+one(4,'const NON_STORY_TAG_FILTER_REGEX =')+'\n;({sync, compactPromptMessages,bigSummaryText, bigSummaryAllEligible, readTaBridgeSnapshot,getFactoryPackContent,applyHaroGateSettings,isHaroLegacyFactory, readHistoryFloors, historyUiText, setHaroPresetRuleEnabled, refreshHaroBridgeCard,onHaroStatusEvent,NON_STORY_TAG_FILTER_REGEX})')
 const prompt=(rr=rows(),type='normal')=>{const data={type,messages:rr.filter(r=>!r.is_hidden).map(r=>({role:r.role,content:r.message}))};core.compactPromptMessages(data);return data.messages}
 const snap=()=>core.readTaBridgeSnapshot()
@@ -138,7 +140,8 @@ const ext={},settings={function_calling:true,chat_completion_source:'custom'},co
 const rawCalls=[],base=(url,init)=>{rawCalls.push(JSON.parse(init.body));return {}}
 env.window=view;view.fetch=base; view.SillyTavern={getContext:()=>contextDraw}
 Object.assign(env,{ext,runtime:{installed:false,externalYielded:true,disposed:false},currentDrawExternal:()=>ext})
-const makeDraw=run('(()=>{'+range(2,'  const name =','  const optionSchema')+range(2,'  const shouldRegister =','  const callName =')+'\nactive={};const parameters={},action=async()=>"success";'+range(2,'  const bridge = (function privateDecision','  host.__taPrivateDecision = bridge;')+'return bridge})')
+const drawGuard=scripts[2].includes('/* P33-safe-draw */')?range(2,'function watchStoryBranch(', '  const runSingle = args =>'):''
+const makeDraw=run('(()=>{'+range(2,'  const name =','  const optionSchema')+range(2,'  const shouldRegister =','  const callName =')+drawGuard+'\nactive={};const parameters={},action=async()=>"success";'+range(2,'  const bridge = (function privateDecision','  host.__taPrivateDecision = bridge;')+'return bridge})')
 const transport=run('('+from(scripts[5],'function externalDecision({host, external, story, run, read})','})({')+'})')
 const drawStatus=run('({'+range(5,'privateDrawStatus: () =>','isPrivateDrawActive: () =>')+'})')
 view.__taCoreKernel__=drawStatus

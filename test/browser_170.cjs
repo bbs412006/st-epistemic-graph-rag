@@ -1187,6 +1187,39 @@ async function logScenario(browser) {
         await verifyFoldedLogs(page, locator => locator.tap());
         assert.deepEqual(errors,[]);
         console.log('PASS folded traces match the final request on first open and refresh');
+        await page.locator('[data-tab="memories"]').tap();
+        await page.locator('[data-action="selectNpc"][data-npc-id="沈星"]').tap();
+        const list=page.locator('[data-wb="memoryList"]');
+        await list.evaluate(el=>{
+            window.cardUpdates=0;
+            window.cardObserver=new MutationObserver(records=>window.cardUpdates+=records.length);
+            window.cardObserver.observe(el,{childList:true});
+        });
+        await page.locator('[data-action="selectNpc"][data-npc-id="陆离"]').tap();
+        assert.match(await list.innerText(),/指针/);
+        assert.equal(await page.evaluate(()=>{
+            window.cardObserver.disconnect();
+            return window.cardUpdates;
+        }),1,'switching to an unrelated set of cards updates the list once');
+
+        await page.evaluate(()=>{
+            const {g,u,ui}=story;
+            for (const id of ['巡查员00','巡查员02']) {
+                g.registerNpc(id);
+                g.updateNpcRelation(id,u,{stance:'观察'},{floor:60});
+            }
+            ui.refreshMemoryPanel();
+        });
+        await page.locator('[data-tab="matrix"]').tap();
+        await page.locator('[data-action="showRelations"]').tap();
+        for (const id of ['巡查员00','巡查员02']) {
+            const person=page.locator('.egm-rc-node[data-id="'+id+'"]');
+            assert.equal(await person.getAttribute('aria-label'),id);
+            assert.ok((await person.locator('.egm-rc-name').textContent()).endsWith(id.slice(-2)));
+        }
+        await verifyStarLabels(page);
+        assert.deepEqual(errors,[]);
+        console.log('PASS batched role changes and distinct chart captions with a shared prefix');
     } finally { await page.close(); }
 }
 

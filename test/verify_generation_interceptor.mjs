@@ -112,7 +112,7 @@ context.chat = legacyChat;
 context.chat.push({
     mes_id: 101,
     name: 'Known NPC',
-    mes: '<ta_graph_delta>{"eventId":"evt_101","present":["Known NPC"],"location":"archive","facts":[{"id":"fact_turn_101_Known_NPC_1","content":"The brass key is in the archive drawer.","entities":["Known NPC","brass key","archive"],"keywords":["brass key","archive","drawer"]}],"grants":[{"npcId":"Known NPC","factId":"fact_turn_101_Known_NPC_1","sourceType":"ACTOR"}]}</ta_graph_delta>'
+    mes: 'The brass key is in the archive drawer.<ta_graph_delta>{"eventId":"evt_101","present":["Known NPC"],"location":"archive","facts":[{"id":"fact_turn_101_Known_NPC_1","content":"The brass key is in the archive drawer.","entities":["Known NPC","brass key","archive"],"keywords":["brass key","archive","drawer"]}],"grants":[{"npcId":"Known NPC","factId":"fact_turn_101_Known_NPC_1","sourceType":"ACTOR"}]}</ta_graph_delta>'
 });
 await handlers.get('message_received')(101);
 assert.ok(graphInstance.facts.has('fact_turn_101_Known_NPC_1'), 'MESSAGE_RECEIVED should ingest model delta');
@@ -165,7 +165,7 @@ context.chatId = 'legacy-chat';
 context.chat = [{
     mes_id: 102,
     name: 'Known NPC',
-    mes: '<ta_graph_delta>{"eventId":"evt_race","present":["Known NPC"],"facts":[{"id":"fact_turn_102_Known_NPC_1","content":"A receipt is in the desk.","entities":["Known NPC","receipt","desk"],"keywords":["receipt","desk"]}],"grants":[{"npcId":"Known NPC","factId":"fact_turn_102_Known_NPC_1","sourceType":"ACTOR"}]}</ta_graph_delta>'
+    mes: 'A receipt is in the desk.<ta_graph_delta>{"eventId":"evt_race","present":["Known NPC"],"facts":[{"id":"fact_turn_102_Known_NPC_1","content":"A receipt is in the desk.","entities":["Known NPC","receipt","desk"],"keywords":["receipt","desk"]}],"grants":[{"npcId":"Known NPC","factId":"fact_turn_102_Known_NPC_1","sourceType":"ACTOR"}]}</ta_graph_delta>'
 }];
 const receiveInFlight = handlers.get('message_received')(0);
 while (!ingestStarted) await Promise.resolve();

@@ -132,7 +132,7 @@ const safe = value => text(value).replace(/[<>{}\u0000-\u001f\u007f\u2028\u2029]
 // Do not re-run semantic retrieval, and never use author-only knowledge as a
 // shortcut for the model that is also writing the story.
 export function turnContinuityHint(graph, {
-    floor, prose, activeNpc, isSceneMode = false, contextNpcs = [], factIds = [], autoCommitments = true
+    floor, prose, activeNpc, isSceneMode = false, contextNpcs = [], factIds = [], autoCommitments = true, outRows, promiseFacts
 } = {}) {
     if (!graph?.npcs?.size || !text(prose) || !Number.isSafeInteger(floor) || floor < 1) return '';
     const atFloor = floor - 1;
@@ -142,9 +142,9 @@ export function turnContinuityHint(graph, {
     const focus = prose.toLowerCase();
     const names = new Set();
     const rows = [];
-    const add = (score, at, data) => {
+    const add = (score, at, data, factId, stamp) => {
         const line = JSON.stringify(data.map(safe));
-        if (line.length <= 140) rows.push({ score, at, line, category:data[0] });
+        if (line.length <= 140) rows.push({ score, at, line, category:data[0], data, factId, stamp });
     };
     for (const id of owners) {
         const npc = graph.npcs.get(id);
@@ -182,8 +182,11 @@ export function turnContinuityHint(graph, {
                 return other && ['status','content','triggerTime','triggerLocation','condition','updatedAtMsg']
                     .every(k => other[k] === c[k]);
             })) continue;
+            const basis = shared.every(map => map.get(c.id).factId === c.factId) ? c.factId : null;
+            const fact = promiseFacts && basis && graph.facts?.get(basis);
+            if (fact && fact.messageId === c.updatedAtMsg && fact.content === c.content) promiseFacts.add(basis);
             if (![...list(c.triggerItems),c.triggerLocation].some(hit) && !related(c.content)) continue;
-            add(6, c.updatedAtMsg, ['未结约定',c.id,c.content,c.triggerTime,c.triggerLocation]);
+            add(6, c.updatedAtMsg, ['未结约定',c.id,c.content,c.triggerTime,c.triggerLocation], basis);
         }
     }
 
@@ -219,19 +222,34 @@ export function turnContinuityHint(graph, {
             openThreads ??= owners.map(owner => new Set(listNpcThreads(graph,owner,atFloor)
                 .filter(row => row.status !== 'resolved').map(row => row.factId)));
             if (!openThreads.every(set => set.has(id))) continue;
-            add(5, fact.messageId, ['未结线索',fact.shortId,content]);
+            add(5, fact.messageId, ['未结线索',fact.shortId,content], id);
         } else {
             add((fact.state ? 4 : 1) + Number(exact), fact.messageId,
-                [fact.state ? '已知状态' : '旧事实',fact.shortId,content]);
+                [fact.state ? '已知状态' : '旧事实',fact.shortId,content], id,
+                !fact.state && !origin.npcRepair && !origin.backfill && !fact.authorOriginalContent ? origin.floorStamp : null);
         }
     }
     if (!rows.length) return '';
     let hint = '建图前情，仅供对照，勿重记或据此授权。只按本轮原句更新，变化明确才填 supersedesFactId。约定和线索沿用原编号。';
-    const used = new Set(), perCategory = new Map();
-    for (const {line,category} of rows.sort((a,b) => b.score - a.score || b.at - a.at)) {
+    const used = new Set(), perCategory = new Map(), promises = new Map();
+    for (const row of rows.sort((a,b) => b.score - a.score || b.at - a.at)) {
+        const {category, data, factId, at, stamp} = row;
+        let {line} = row;
+        const prior = factId && promises.get(factId);
+        // Keep both usable IDs in the build hint. Only alias the same
+        // verified event on the same floor, never a later verbatim renewal.
+        if (category !== '未结约定' && prior && prior.at === at && prior.data[2] === data[2]) {
+            const alias = JSON.stringify([category, data[1], '同约定' + safe(prior.data[1])]);
+            if (alias.length <= 140 && hint.length + alias.length < 480) line = alias;
+        }
         const count = perCategory.get(category) || 0;
         if (count >= 2 || used.has(line) || hint.length + line.length >= 480) continue;
         hint += '\n' + line;
+        if (category === '未结约定' && factId) promises.set(factId,row);
+        if (category !== '人物' && safe(data[2]) === data[2]) outRows?.push({
+            kind:category === '未结约定' ? 'promise' : category === '未结线索' ? 'thread' : 'fact',
+            line, owners, id:data[1], body:data[2], factId, floor:at, stamp
+        });
         perCategory.set(category,count+1);
         used.add(line);
         if (used.size === 6) break;

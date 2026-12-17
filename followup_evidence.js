@@ -1,6 +1,7 @@
 // Summary and legacy-book entries can point to a passage. Only an existing
 // fact and its current-branch evidence may supply the text or the audience.
-import { applyCommitmentChanges, isNewPromise } from './commitment_extraction.js';
+import { applyCommitmentChanges, deliveryObject, isNewPromise, unconfirmedOutcome } from './commitment_extraction.js';
+export { deliveryObject };
 import { pendingCommitment } from './commitment_history.js';
 import { extractFeedbackTriggerTerms } from './epistemic_feedback.js';
 import { projectThreads } from './narrative_threads.js';
@@ -86,14 +87,6 @@ function priorMatches(item, id, texts) {
     return prior.length >= 3 && texts.some(value => normalized(terms(value)).includes(prior));
 }
 
-export function deliveryObject(passage) {
-    // Preserve distinguishing qualifiers such as 铜/银 instead of merely
-    // matching the segmented word 钥匙.
-    const match = /(?:交还|交付|归还|送还|交出|取回|送回)([\p{L}\p{N}]{2,10})$/u.exec(literal(passage));
-    if (!match || /^(?:给|到|了|并|剩|所有|全部|这个|那个|一下|它们)/.test(match[1])) return '';
-    return match[1];
-}
-
 function promiseFields(item, passage) {
     const value = s => text(s) && passage.includes(text(s)) ? text(s) : '';
     const when = passage.match(/(?:大?后[天日]|明[天日早晚晨夜]|今[天晚夜]|次日|\d{1,2}月\d{1,2}[日号])(?:上午|下午|中午|晚上)?(?:[\d一二三四五六七八九十两]+(?:点半?|:\d\d))?/gu);
@@ -101,7 +94,10 @@ function promiseFields(item, passage) {
     const items = Array.isArray(item.triggerItems) ? item.triggerItems.slice(0,6).map(value)
         .filter(v=>v.length >= 2 && !generic.test(v)) : [];
     const object = deliveryObject(passage);
-    if (!items.length && object) items.push(object);
+    if (!items.length && object) {
+        const parts = object.split(/[和与及、]/u);
+        items.push(...(parts.every(part=>part.length >= 2) ? parts : [object]));
+    }
     return {
         triggerTime: value(item.triggerTime) || (when?.length === 1 ? when[0] : ''),
         triggerLocation: value(item.triggerLocation) || (where?.[1].length >= 2 ? where[1] : ''),
@@ -116,7 +112,8 @@ function reviewPromise(graph, item, evidence, prose, subjectsOf, valid) {
     const overlap = c => c.knowers.some(id => knowers.includes(id));
     const sameSubject = c => {
         const object = deliveryObject(c.content);
-        if (object) return passage.includes(object);
+        if (object) return action === 'partial' ? object.split(/[和与及、]/u).some(o=>o.length>=2 && passage.includes(o))
+            : passage.includes(object);
         const subjects = c.triggerItems?.length ? c.triggerItems : subjectsOf(c.content);
         // A delivery at the same café is not proof that the right object changed hands.
         const objects = subjects.filter(label => !c.triggerLocation?.includes(label));
@@ -172,7 +169,17 @@ export function isOpenClue(value) {
 }
 
 export function isResolvedClue(value) {
-    return clues.resolved.test(text(value));
+    const line = text(value);
+    return clues.resolved.test(line) && !unconfirmedOutcome(line);
+}
+
+// Retain an explicit qualifier when tokenization separates it from the noun.
+// A red trace cannot answer a question about a black trace in the same room.
+const clueObject = /(?:红|蓝|白|黑|绿|黄|紫|灰|金|银|铜|青铜)(?:色)?(?:的)?(?:手印|脚印|鞋印|靴印|指纹|刻痕|血迹|暗号|匿名信|无名信|印记|印章)/u;
+function sameClue(before, now, subjectsOf) {
+    const object = before.match(clueObject)?.[0];
+    if (object) return now.replace(/[色的]/gu,'').includes(object.replace(/[色的]/gu,''));
+    return subjectsOf(before).some(term=>now.toLowerCase().includes(term));
 }
 
 function reviewThread(graph, item, evidence, heads, subjectsOf, valid) {
@@ -182,9 +189,8 @@ function reviewThread(graph, item, evidence, heads, subjectsOf, valid) {
         /并未|没有|没能|未曾|并不|未能|不能|未发现|没发现|未找到|未认出|不是|不属于|不来自|想要|试图|将要|尚待|准备|打算|希望|\b(?:not|never|without|will)\b/iu.test(sentence)) return false;
     if (action !== 'open' && /尚未|还未|未查明|仍未|未解|不明|未知/.test(sentence)) return false;
     if (action !== 'resolved' && isResolvedClue(passage)) return false;
-    if (action === 'resolved' && clues.partial.test(sentence)) return false;
-    const same = [...heads.values()].filter(row => subjectsOf(row.content)
-        .some(term => passage.toLowerCase().includes(term)));
+    if (action === 'resolved' && (clues.partial.test(sentence) || unconfirmedOutcome(sentence))) return false;
+    const same = [...heads.values()].filter(row=>sameClue(row.content,passage,subjectsOf));
     let key = fact.shortId, reference = key, importance = 2;
     if (action === 'open') {
         if (!key || same.length || heads.has(key) || !isOpenClue(passage)) return false;
@@ -209,6 +215,28 @@ function reviewThread(graph, item, evidence, heads, subjectsOf, valid) {
     return true;
 }
 
+// P32 clients send individual rows. P33 can carry several diagnoses of a
+// single quote inside one row. Recheck the shared identity at this boundary.
+function groupedCandidates(candidates) {
+    const groups = new Map();
+    for (const row of candidates) {
+        if (!Number.isSafeInteger(row?.floor) || row.floor < 0 || !text(row.quote)) continue;
+        const {alternatives, ...base} = row;
+        const key = JSON.stringify([base.floor,base.kind,base.quote]);
+        if (!groups.has(key)) groups.set(key,new Map());
+        const choices = groups.get(key);
+        const variants = Array.isArray(alternatives) ? alternatives.slice(0,11) : [];
+        for (const v of [base,...variants]) {
+            if (!v || typeof v.action !== 'string' || choices.size >= 12) continue;
+            const {floor,kind,quote,factId} = base;
+            const {action,id,prior,triggerTime,triggerLocation,triggerItems,condition} = v;
+            const item = {floor,kind,quote,factId,action,id,prior,triggerTime,triggerLocation,triggerItems,condition};
+            choices.set(JSON.stringify(item),item);
+        }
+    }
+    return [...groups.values()].map(map=>[...map.values()]).sort((a,b)=>a[0].floor-b[0].floor);
+}
+
 export function applyFollowupEvidence({graph,items,proseAt,autoCommitments=true,validFact=()=>true}) {
     const candidates = Array.isArray(items) ? items : [];
     const counts = {applied:0,promises:0,threads:0,skipped:candidates.length};
@@ -220,23 +248,56 @@ export function applyFollowupEvidence({graph,items,proseAt,autoCommitments=true,
     const subjectsOf = subjectLookup(new Set([...graph.npcs.keys(), ...Array.from(graph.personas.values(),p=>p.name)].filter(Boolean)));
     let heads;
     const sources = new Map();
-    const ordered = candidates.filter(item=>Number.isSafeInteger(item?.floor) && item.floor >= 0)
-        .sort((a,b)=>a.floor-b.floor);
-    for (const item of ordered) {
-        const {floor,kind,action} = item;
-        if (kind !== 'thread' && (kind !== 'promise' || !autoCommitments || !claims.has(action))) continue;
+    for (const choices of groupedCandidates(candidates)) {
+        const {floor,kind} = choices[0];
+        if (kind !== 'thread' && (kind !== 'promise' || !autoCommitments)) continue;
         if (!sources.has(floor)) sources.set(floor,text(proseAt(floor)));
         const prose = sources.get(floor);
-        const evidence = prose && bindPassage(graph,item,prose,valid);
-        if (!evidence || [...graph.commitments.values()].some(c=>c.history.some(v=>v.factId===evidence.fact.id))) continue;
-        if (kind === 'promise') {
-            if (!reviewPromise(graph,item,evidence,prose,subjectsOf,valid)) continue;
-            counts.promises++;
-        } else {
-            heads ??= projectThreads(graph,Array.from(graph.facts.values()).filter(f=>f.narrative).map(fact=>({fact}))).heads;
-            if (!reviewThread(graph,item,evidence,heads,subjectsOf,valid)) continue;
-            counts.threads++;
+        let winner;
+        for (const item of choices) {
+            if (kind === 'promise' && !claims.has(item.action)) continue;
+            const evidence = prose && bindPassage(graph,item,prose,valid);
+            if (!evidence || [...graph.commitments.values()].some(c=>c.history.some(v=>v.factId===evidence.fact.id))) continue;
+            // Only conflicts need speculative state. Each candidate must pass
+            // independently on the same branch. Two valid but conflicting
+            // readings leave that passage for the author instead of guessing.
+            const trial = choices.length === 1 ? graph : Object.create(graph);
+            let projection;
+            if (kind === 'promise') {
+                if (trial !== graph) trial.commitments = new Map(graph.commitments);
+                if (!reviewPromise(trial,item,evidence,prose,subjectsOf,valid)) continue;
+            } else {
+                heads ??= projectThreads(graph,Array.from(graph.facts.values()).filter(f=>f.narrative).map(fact=>({fact}))).heads;
+                if (trial !== graph) trial.facts = new Map(graph.facts);
+                projection = trial === graph ? heads : new Map(heads);
+                if (!reviewThread(trial,item,evidence,projection,subjectsOf,valid)) continue;
+            }
+            if (winner) {
+                const outcome = state => {
+                    if (kind === 'thread') return state.facts.get(evidence.fact.id)?.narrative;
+                    const [id, record] = [...state.commitments].find(([id,c])=>graph.commitments.get(id)!==c);
+                    // Ignore only the random ID allocated by a trial addition.
+                    return [graph.commitments.has(id) ? id : '',record.history];
+                };
+                if (JSON.stringify(outcome(winner.trial)) === JSON.stringify(outcome(trial))) continue;
+                winner = null;
+                break;
+            }
+            winner = {trial,projection};
         }
+        if (!winner) continue;
+        if (winner.trial !== graph) {
+            if (kind === 'promise') {
+                graph.commitments = winner.trial.commitments;
+                graph.commitmentSeq = winner.trial.commitmentSeq;
+            } else {
+                graph.facts = winner.trial.facts;
+                heads = winner.projection;
+            }
+            graph.graphVersion = winner.trial.graphVersion;
+        }
+        if (kind === 'promise') counts.promises++;
+        else counts.threads++;
         counts.applied++;
         counts.skipped--;
     }

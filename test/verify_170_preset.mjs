@@ -67,7 +67,7 @@ if (process.argv[2]) {
     row.content = next;
     const applied = ['P31:followups', 'P19:history-owner'];
     if (patchNarrativePrompts(expected)) applied.push('P20:continuity-prompts');
-    applied.push('P32:followup-review');
+    applied.push('P32:followup-review', 'P33:play-safety');
     const changes = patchHistoryHandoff(expected, () => '');
     assert.equal(changes.historyChanged, true);
     assert.equal(changes.promptsChanged, true);

@@ -58,7 +58,9 @@ function createRail(view, key, label, axis) {
 
     const flag = 'egm-overflow-' + axis;
     const inset = key === 'body' ? 10 : 3;
-    const side = x ? 'top' : key === 'body' ? 'right' : 'left';
+    // The matrix reserves its 16px gutter in apply(). Pin the vertical
+    // rail to the grid edge even on the first frame, before the view shrinks.
+    const side = x ? 'top' : key === 'body' || key === 'matrix' ? 'right' : 'left';
     let range = 0, run = 0, len = 0, hold, fade;
     let show, track, lead, cross, position, lastOffset, lastPercent;
     function draw(value = view[pos]) {
@@ -87,7 +89,7 @@ function createRail(view, key, label, axis) {
         position = view[pos];
         lead = (x ? view.offsetLeft : view.offsetTop) + inset;
         cross = x ? view.offsetTop + view.offsetHeight - (key === 'roles' ? 4 : 0)
-            : key === 'body' ? 0 : view.offsetLeft + view.offsetWidth - (key === 'matrix' ? 0 : 16);
+            : side === 'right' ? 0 : view.offsetLeft + view.offsetWidth - 16;
     }
     function apply() {
         view.classList.toggle(flag, show);

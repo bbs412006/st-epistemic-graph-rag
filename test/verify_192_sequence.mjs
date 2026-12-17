@@ -19,7 +19,10 @@ if (preset) {
     const p = JSON.parse(readFileSync(preset,'utf8').replace(/^\uFEFF/,''));
     assert.ok(patchHistoryHandoff(p, () => '').reviewReady);
     source = p.extensions.tavern_helper.scripts.find(s=>s.content.includes('/* P32-haro-review */')).content;
-    assert.ok(source.includes(createHaroSummaryOrder.toString()) && source.includes(mountRubyWriting.toString()));
+    const embedded = source.replaceAll('\r\n', '\n');
+    for (const fn of [createHaroSummaryOrder, mountRubyWriting]) {
+        assert.ok(embedded.includes(fn.toString().replaceAll('\r\n', '\n')), '预设调度函数未同步升级 ' + fn.name);
+    }
 }
 const helpers = ['createHaroFollowupReview'];
 if (preset) helpers.push('assertSummaryChat','assertSummaryBatchWritable','bigSummaryEntries','stripLegacyOpenLine',

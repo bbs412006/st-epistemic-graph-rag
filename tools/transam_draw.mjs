@@ -257,6 +257,7 @@ export function externalDecision({host, external, story, run, read}) {
 // Compile the unmodified 1.5.0.4 preset and earlier Haro releases identically.
 // Preserve the upstream validation, crypto sampler, per-turn limits and cache.
 export function patchDrawScript(source) {
+    if (source.includes('/* P33-safe-draw */')) return source;
     const block = '  /* haro private draw */';
     const start = source.indexOf(block);
     function slice(a, b) {

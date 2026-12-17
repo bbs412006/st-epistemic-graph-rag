@@ -35,7 +35,9 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
     // Raw chat can mix a shared action and a private thought. A bad source
     // stamp invalidates the whole record, a private fact only itself.
     const unverified = new Set();
-    const block = i => { if (i >= fromIndex && i <= toIndex) blocked.add(i); };
+    // A promise inside the requested window may inherit terms from an older
+    // mixed floor. Keep its restriction locally even when the caller starts later.
+    const block = i => { if (i >= 0 && i <= toIndex) blocked.add(i); };
     for (const event of graph.events.values()) {
         const refs = event.backfill?.refs ?? [[event.messageId, event.floorStamp]];
         const ok = !event.npcRepair && !graph.isEventSourceDeleted(event) &&
@@ -150,9 +152,7 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
             if (head?.factId === fact.id && head.status !== 'resolved') row.kind = 'thread';
             evidence.push(row);
         }
-        const resolved = new Set();
-        // A later public progress report can still refer to different privately
-        // rescheduled terms. Require identical terms in every personal view.
+        const cast = [...graph.npcs.keys()];
         const accounts = new Map();
         function samePromise(c, npcId) {
             if (!accounts.has(npcId)) {
@@ -163,22 +163,48 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
             return v && v.status===c.status && v.content===c.content && v.triggerTime===c.triggerTime &&
                 v.triggerLocation===c.triggerLocation && v.condition===c.condition && v.updatedAtMsg===c.updatedAtMsg;
         }
+        function publicVersion(v) {
+            if (!verified.has(v.floor) || blocked.has(v.floor) || !cast.every(id => v.knowers.includes(id))) return false;
+            // Manual and legacy reminders can lack a fact, but never inherit
+            // permission from a later, unrelated public progress report.
+            if (!v.factId) return true;
+            const basis = graph.resolveFactRef(v.factId);
+            return basis && basis.messageId === v.floor && !basis.supersededBy &&
+                trustedEvents.get(basis.eventId)?.has(v.floor) && knownByAll(basis);
+        }
+        // Progress changes the status, not the source of the terms. A change
+        // of time, location or condition can also rewrite the displayed text.
+        function publicTerms(history, latest) {
+            for (const v of history) {
+                if (v.floor > toIndex) break;
+                // An intervening status-only report contributes no terms.
+                // Legacy snapshots without patch metadata need their own proof.
+                if (v !== latest && v.changed?.length === 0) continue;
+                if (!publicVersion(v)) return false;
+            }
+            return true;
+        }
+        const key = (floor, text) => floor + ':' + text;
+        const resolved = new Set(), promises = new Set();
         for (const c of graph.listCommitments({atFloor:toIndex})) {
             const i = c.updatedAtMsg;
-            // An earlier shared promise may have been privately changed.
-            const version = graph.commitments.get(c.id)?.history?.findLast(v=>v.floor<=toIndex);
-            if (version && ![...graph.npcs.keys()].every(id=>version.knowers.includes(id))) continue;
-            if (i < fromIndex || i > toIndex || !verified.has(i) || !graph.npcs.size ||
-                ![...graph.npcs.keys()].every(id => c.knowers?.includes(id))) continue;
-            if (![...graph.npcs.keys()].every(id=>samePromise(c,id))) continue;
-            const basis = c.factId && graph.resolveFactRef(c.factId);
-            if (c.factId && (!basis || !knownByAll(basis) || basis.supersededBy ||
-                !trustedEvents.get(basis.eventId)?.has(basis.messageId))) continue;
+            if (i < fromIndex || i > toIndex || !cast.length) continue;
+            const history = graph.commitments.get(c.id)?.history;
+            const latest = history?.findLast(v => v.floor <= toIndex);
+            if (!latest || latest.floor !== i || latest.factId !== c.factId ||
+                !publicTerms(history, latest) || !cast.every(id => samePromise(c, id))) continue;
             if (!['open','progress','partial'].includes(c.status)) {
-                resolved.add(clean(c.content));
-                if (basis) resolved.add(clean(basis.content));
-            } else if (clean(c.content)) {
-                evidence.push({ floor: i, kind: 'promise', text: clean(c.content) });
+                // Retire the old reminder, not the action proving its outcome
+                // or another identical promise made on a different floor.
+                for (const v of history) {
+                    if (v === latest) break;
+                    resolved.add(key(v.floor, clean(v.content)));
+                }
+            } else {
+                const text = clean(c.content);
+                if (!text) continue;
+                promises.add(key(i, text));
+                evidence.push({ floor: i, kind: 'promise', text });
             }
         }
         const publicRows = [];
@@ -186,16 +212,20 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
         const seen = new Set();
         // Prefer an observed action over a reminder when both share a floor.
         for (const row of evidence.sort((a, b) => b.floor - a.floor || Number(a.kind === 'promise') - Number(b.kind === 'promise'))) {
-            if (request.followupsOnly && row.kind !== 'thread' && row.kind !== 'promise') continue;
-            // A commitment has free-form text outside the verified fact. Keep
-            // these off mixed floors as well as raw chat and unknown sources.
-            if (unverified.has(row.floor) || (row.kind === 'promise' && blocked.has(row.floor)) ||
-                resolved.has(row.text) || seen.has(row.text)) continue;
+            const source = key(row.floor, row.text);
+            if (unverified.has(row.floor) || seen.has(row.text) || (resolved.has(source) && !promises.has(source))) continue;
+            let kind = row.kind;
+            if (kind !== 'promise' && promises.has(source)) {
+                // RUBY v2 accepts thread as both an observed action and a
+                // follow-up citation. A promise alone cannot be its E1 action.
+                kind = !request.followupsOnly && !publicRows.length ? 'thread' : 'promise';
+            }
+            if (request.followupsOnly && kind !== 'thread' && kind !== 'promise') continue;
             const cost = row.text.length + 32;
             if (used + cost > limit) continue;
             used += cost;
             seen.add(row.text);
-            publicRows.push({ ...row, id: 'E' + (publicRows.length + 1) });
+            publicRows.push({ ...row, kind, id: 'E' + (publicRows.length + 1) });
         }
         const scene = () => {
             let loc = '', at = -1, cast = [], last = -1;
@@ -232,6 +262,6 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
         version: 1, chatId, perspective, fromIndex, toIndex,
         npcId: npc ? speaker : '', revision: graph.graphVersion, text: selected.reverse().join('\n'),
         count: selected.length, truncated: selected.length < lines.length,
-        blockedIndices: perspective === 'public' ? [...blocked] : [],
+        blockedIndices: perspective === 'public' ? [...blocked].filter(i => i >= fromIndex) : [],
     };
 }

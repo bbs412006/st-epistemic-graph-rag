@@ -4,6 +4,8 @@ import vm from 'node:vm';
 import { applyHaroGateSettings, isHaroLegacyFactory, patchTransAmPreset } from '../tools/transam_bridge_patch.mjs';
 import { HISTORY_NOTE_REGEX, SUMMARY_GRAPH_REGEX, upgradeHistoryFile } from '../transam_history.js';
 import { upgradeRubyWriting } from '../transam_ruby.js';
+import { patchSafeConsole } from '../transam_safe_console.js';
+import { patchSafeRegex } from '../transam_safe_regex.js';
 import { historyUiFields, historyUiText, historyUiOpen, historyUiNotifier } from '../transam_history_ui.js';
 
 const gate = 'ta-4a-epistemic-gate';
@@ -164,7 +166,7 @@ if (fs.existsSync(file) || process.argv[2]) {
         assert.equal(upgraded.historyUiChanged, !hasUi);
         assert.equal(upgraded.summaryChanged, !hasSummaryFix);
         const rubyChanged = upgradeRubyWriting(summaryScript(previous).content) !== summaryScript(previous).content;
-        assert.equal(upgraded.historyChanged, !hasUi || !hasSummaryFix || !hasRepairs || rubyChanged);
+        assert.equal(upgraded.historyChanged, !hasUi || !hasSummaryFix || !hasRepairs || rubyChanged || upgraded.safetyChanged);
         assert.equal(upgraded.reviewReady, true);
         assert.equal(upgraded.reviewChanged, !summaryScript(previous).content.includes('/* P32-haro-review */'));
         assert.deepEqual(JSON.parse(upgraded.json), input, 'existing Haro file and fresh CLI build must agree');
@@ -208,11 +210,13 @@ if (fs.existsSync(file) || process.argv[2]) {
     const cleaner = extractCleaner(consoleScript);
     // All other filters, including hidden plans/thoughts and private source
     // text, must survive the change to the embedded annotation rule.
-    assert.equal(cleaner, oldCleaner.replace(/^    \.replace\(new RegExp\(".*$/m, () => summaryLines));
+    assert.equal(cleaner, patchSafeConsole(oldCleaner.replace(/^    \.replace\(new RegExp\(".*$/m, () => summaryLines)));
     assert.match(cleaner, /plan\|status\|hub\|record\|user_record\|choices\|npc_inner\|inner\|noise_pad\|source/);
-    assert.match(cleaner, /'thinking', 'think', 'thought', 'ta_resolve'/);
+    assert.match(cleaner, /thinking\|think\|thought/);
+    assert.match(cleaner, /\|resolve\|/);
     const custom = structuredClone(base);
-    const editedCleaner = oldCleaner.replace("'thought'", "'mythink'");
+    const editedCleaner = oldCleaner.replace('thought', 'mythink');
+    assert.notEqual(editedCleaner,oldCleaner);
     summaryScript(custom).content = summaryScript(custom).content.replace(oldCleaner, () => editedCleaner);
     assert.equal(extractCleaner(summaryScript(patchTransAmPreset(custom).preset).content), editedCleaner);
     const linked = structuredClone(input);
@@ -266,10 +270,12 @@ if (fs.existsSync(file) || process.argv[2]) {
             } else if (!edited.has(id)) assert.deepEqual(rows.get(id), row, id);
         }
         assert.deepEqual(input.extensions.regex_scripts.map(r => r.id), stock.extensions.regex_scripts.map(r => r.id));
-        const changed = input.extensions.regex_scripts.filter((r, i) =>
-            JSON.stringify(r) !== JSON.stringify(stock.extensions.regex_scripts[i]));
-        assert.equal(changed.length, 1);
-        assert.match(changed[0].scriptName, /隐藏自纠/);
+        const expected = structuredClone(stock);
+        const note = expected.extensions.regex_scripts.filter(r => /隐藏自纠/.test(r.scriptName));
+        assert.equal(note.length, 1);
+        note[0].findRegex = HISTORY_NOTE_REGEX;
+        assert.equal(patchSafeRegex(expected), true);
+        assert.deepEqual(input.extensions.regex_scripts, expected.extensions.regex_scripts);
     }
     // User changes must survive a second pass, including the shared build rule.
     rows.get('ta-haro-memory').content += '\n自定义标签';

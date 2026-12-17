@@ -6,7 +6,7 @@ import { npcGrantVerifier as verifyNpcEvidence } from './npc_evidence.js';
 import { normalizeNarrative, projectThreads } from './narrative_threads.js';
 import { normalizeStoryTime } from './long_term_graph_rag.js';
 import { foldedSummary, matchesFold } from './transam_history_repair.js';
-import { HARO_MEMORY_MARKER, isTransAmFloorHidden } from './transam_bridge.js';
+import { HARO_MEMORY_MARKER, isTransAmFloorHidden, normalizeTransAmTagsAndNotes } from './transam_bridge.js';
 export * from './transam_bridge.js';
 export { reviewTurn } from './turn_review.js';
 export { splitTurnSources, mergeTurnResponses } from './turn_chunks.js';
@@ -68,14 +68,13 @@ export const DEFAULT_ASSISTANT_NOISE_TAGS = Object.freeze([
     'Chain_of_Thought', 'Storyboard_Blueprint', 'scene_card', 'scene_note', 'ta_resolve',
     'ta_plan', 'ta_status', 'ta_hub', 'ta_record', 'ta_user_record', 'ta_choices', 'ta_npc_inner', 'ta_inner', 'ta_noise_pad', 'ta_source',
     'tw_plan', 'tw_status', 'tw_hub', 'tw_record', 'tw_user_record', 'tw_choices', 'tw_npc_inner', 'tw_inner', 'tw_noise_pad', 'tw_source',
+    'ta_mind', 'tw_mind', 'tw_graph_delta', 'tw_resolve', 'OOC', 'ta_ooc', 'tw_ooc',
     'UpdateVariable', 'JSONPatch', 'VariableUpdate', 'style', 'script',
 ]);
 
-const DEFAULT_ASSISTANT_STRIP_RE = /<(ta_graph_delta|graph_op|thinking|think|thought|cot|Chain_of_Thought|Storyboard_Blueprint|scene_card|scene_note|ta_resolve|(?:ta|tw)_(?:plan|status|hub|record|user_record|choices|npc_inner|inner|noise_pad|source)|UpdateVariable|JSONPatch|VariableUpdate|style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
-
 // 按正文过滤规则读取最后一个有效场景时间，忽略计划、翻译原文、摘要和增量示例。
 export function readTransAmCalendar(rawText, suggested = '') {
-    const prose = String(rawText || '').replace(DEFAULT_ASSISTANT_STRIP_RE, '').replace(/<!--[\s\S]*?-->/g, '');
+    const prose = assistantSource(rawText);
     let time = '';
     for (const match of prose.matchAll(/<((?:ta|tw)_time)\b[^>]*>\s*([^<>\r\n]+?)\s*<\/\1\s*>/gi)) {
         time = normalizeStoryTime(match[2], true) || time;
@@ -286,7 +285,7 @@ export function extractQueryFloorText(message, filterOrCompiled = null, floorInd
     }
 
     const legacy = () => ({
-        text: raw.replace(QUERY_NOISE_TAG_RE, '').trim(),
+        text: extractAssistantStoryText(raw, null, floorIndex).text.trim(),
         role,
         status: 'legacy',
         preserved: false,
@@ -417,13 +416,13 @@ function findBracketPairMatches(text, alt, openChar, closeChar, existingMatches,
     return found;
 }
 
-function findTagMatches(text, tagNames, { includeUnclosed = false } = {}) {
+function findTagMatches(text, tagNames, { includeUnclosed = false, excluding = false } = {}) {
     if (!text || !Array.isArray(tagNames) || !tagNames.length) return [];
     const sortedNames = [...new Set(tagNames.map(t => String(t || '').trim()).filter(Boolean))]
         .sort((a, b) => b.length - a.length);
     if (!sortedNames.length) return [];
     const alt = sortedNames.map(escapeRegExpLiteral).join('|');
-    const tokenRe = new RegExp(`<(\\/)?(${alt})(?=[\\s>\\/]|$)([^>]*)>`, 'gi');
+    const tokenRe = new RegExp(`<(\\/)?(${alt})(?=[\\s>\\/]|$)([^<>]*)>`, 'gi');
     const matches = [];
     let active = null;
     let m;
@@ -473,13 +472,14 @@ function findTagMatches(text, tagNames, { includeUnclosed = false } = {}) {
         });
     }
 
-    // 同时自动兼容 [tag]...[/tag] 与 【tag】...【/tag】 成对标签（仅在不与 <tag> 重叠时纳入）
+    // For inclusion, read an overlapping span only once. For exclusion, take
+    // the union so an inner XML tag cannot cancel its outer bracketed panel.
     if (text.includes('[')) {
-        const sq = findBracketPairMatches(text, alt, '[', ']', matches, includeUnclosed);
+        const sq = findBracketPairMatches(text, alt, '[', ']', excluding ? [] : matches, includeUnclosed);
         if (sq.length) matches.push(...sq);
     }
     if (text.includes('【')) {
-        const cn = findBracketPairMatches(text, alt, '【', '】', matches, includeUnclosed);
+        const cn = findBracketPairMatches(text, alt, '【', '】', excluding ? [] : matches, includeUnclosed);
         if (cn.length) matches.push(...cn);
     }
     if (matches.length > 1) {
@@ -489,7 +489,8 @@ function findTagMatches(text, tagNames, { includeUnclosed = false } = {}) {
 }
 
 function stripTagBlocks(text, tagNames, { includeUnclosed = true } = {}) {
-    const matches = findTagMatches(text, tagNames, { includeUnclosed });
+    if (!/[<\[【]/.test(text)) return text;
+    const matches = findTagMatches(text, tagNames, { includeUnclosed, excluding:true });
     if (!matches.length) return text;
     let out = '';
     let cursor = 0;
@@ -510,14 +511,56 @@ function applyExcludeRegexes(text, excludeRegexes) {
     return out;
 }
 
+function withoutMarkupExamples(raw) {
+    // A literal opening tag in a code example must not swallow the prose
+    // following the example. Do not edit plain code or the stored message.
+    return raw.replace(/```[\s\S]*?(?:```|$)|`[^`\r\n]*`/g, sample =>
+        /(?:<|＜|&(?:amp;)*(?:lt|it|#0*60|#x0*3c);|\[|【)\/?(?:(?:ta|tw)_\w+|graph_op|think(?:ing)?|thought|cot|ooc)\b/i.test(sample) ? '' : sample);
+}
+
+// Always remove private blocks before include tags or regex captures can
+// detach an inner story tag from its enclosing panel. The balanced matcher
+// also discards the tail of an unfinished panel, including on floor zero.
+function assistantSource(rawText, excludeTags = []) {
+    const text = normalizeTransAmTagsAndNotes(withoutMarkupExamples(String(rawText ?? '')))
+        .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
+        .replace(/(^|<(?:ta|tw)_zh\b[^<>]*>)[ \t]*OOC[ \t]*[:：][^\r\n<]*/gim, '$1')
+        .replace(/[(（【\[]\s*OOC\s*[:：][^()（）【】\[\]\r\n<>]*[)）】\]]/gi, '');
+    const tags = excludeTags.length ? [...DEFAULT_ASSISTANT_NOISE_TAGS, ...excludeTags] : DEFAULT_ASSISTANT_NOISE_TAGS;
+    return stripTagBlocks(text, tags);
+}
+
+// Never execute graph examples in a plan, a comment or a private panel.
+// Hide the JSON while classifying the enclosing tags, then keep each original
+// block verbatim (including fenced JSON and tags quoted inside JSON strings).
+export function visibleGraphMarkup(raw, filter) {
+    const compiled = compileBackfillStoryFilter(filter);
+    if (!compiled.valid) return '';
+    const text = withoutMarkupExamples(raw);
+    const blocks = /<(ta_graph_delta|graph_op)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|(?=<(?:ta_graph_delta|graph_op|ta_resolve|ta_choices|ta_record|UpdateVariable)\b)|$)/gi;
+    let marker = '\u0000';
+    while (text.includes(marker)) marker += marker;
+    const token = (_, _tag, offset) => marker + offset + marker;
+    const visible = assistantSource(text.replace(blocks, token), compiled.excludeTags);
+    const positions = new Set([...visible.matchAll(new RegExp(marker + '(\\d+)' + marker, 'g'))].map(m => Number(m[1])));
+    return text.replace(blocks, (block, _tag, offset) => positions.has(offset) ? block : '');
+}
+
+function hasStoryText(text) {
+    const plain = text.replace(/<((?:ta|tw)_time)\b[^<>]*>[^<>]*<\/\1\s*>/gi, '')
+        .replace(/<\/?[\p{L}_][^<>]*>/gu, '').trim();
+    // Only skip a standalone stock refusal. A character declining an offer,
+    // a quoted apology, or a refusal followed by narration is still prose.
+    return Boolean(plain) && !/^(?:很?抱歉[，, ]*我(?:无法|不能)(?:满足|协助|处理|完成)(?:这个|该|你的|您的)(?:请求|要求)|(?:I(?:'m| am) )?sorry,?\s*(?:but )?I (?:cannot|can't) (?:assist with|fulfill|comply with) (?:this|that|your) request)[。.!！]?$/i.test(plain);
+}
+
 function extractWithExclusions(input, compiled, opening = false) {
-    const allExcludeTags = [...new Set([...DEFAULT_ASSISTANT_NOISE_TAGS, ...compiled.excludeTags])];
-    let cleaned = stripTagBlocks(input, allExcludeTags, { includeUnclosed: true });
+    let cleaned = input;
     if (compiled.excludeRegexes.length) {
         cleaned = applyExcludeRegexes(cleaned, compiled.excludeRegexes);
     }
     const trimmed = cleaned.trim();
-    if (!trimmed) {
+    if (!hasStoryText(trimmed)) {
         return {
             ok: true,
             text: '',
@@ -557,14 +600,10 @@ export function extractAssistantStoryText(rawText, filterOrCompiled = null, floo
         };
     }
 
-    const raw = String(rawText ?? '');
-    const input = floorIndex === 0 ? raw.replace(/<!--[\s\S]*?(?:-->|$)/g, '') : raw;
+    const input = assistantSource(rawText, compiled.excludeTags);
 
     if (!compiled.configured) {
-        const stripped = input.replace(DEFAULT_ASSISTANT_STRIP_RE, '');
-        const legacy = /[\[【]/.test(stripped)
-            ? stripTagBlocks(stripped, DEFAULT_ASSISTANT_NOISE_TAGS, { includeUnclosed:true }) : stripped;
-        if (!legacy.trim()) {
+        if (!hasStoryText(input)) {
             return {
                 ok: true,
                 text: '',
@@ -577,7 +616,7 @@ export function extractAssistantStoryText(rawText, filterOrCompiled = null, floo
         }
         return {
             ok: true,
-            text: legacy,
+            text: input,
             status: 'legacy',
             reason: '未配置自定义正文规则，沿用默认正文处理',
             segmentCount: 1,
@@ -588,16 +627,9 @@ export function extractAssistantStoryText(rawText, filterOrCompiled = null, floo
 
     if (!compiled.hasInclude) return extractWithExclusions(input, compiled);
 
-    const includeTagLowerSet = new Set(compiled.includeTags.map(t => t.toLowerCase()));
-    const noiseTagsForPreAndPost = DEFAULT_ASSISTANT_NOISE_TAGS.filter(t => !includeTagLowerSet.has(t.toLowerCase()));
-    const preStripTags = [...new Set([...noiseTagsForPreAndPost, ...compiled.excludeTags])];
-    const working = preStripTags.length
-        ? stripTagBlocks(input, preStripTags, { includeUnclosed: false })
-        : input;
-
     const spans = [];
     if (compiled.includeTags.length) {
-        for (const m of findTagMatches(working, compiled.includeTags, { includeUnclosed: true })) {
+        for (const m of findTagMatches(input, compiled.includeTags, { includeUnclosed: true })) {
             if (!m.selfClosing) {
                 spans.push({ start: m.start, end: m.end, text: m.inner });
             }
@@ -606,10 +638,12 @@ export function extractAssistantStoryText(rawText, filterOrCompiled = null, floo
     for (const rule of compiled.includeRegexes) {
         const re = new RegExp(rule.source, rule.flags);
         let m;
-        while ((m = re.exec(working)) !== null) {
+        while ((m = re.exec(input)) !== null) {
             if (m[0].length === 0) {
-                if (re.lastIndex >= working.length) break;
-                re.lastIndex++;
+                if (re.lastIndex >= input.length) break;
+                // A Unicode regex can move an index inside a surrogate pair
+                // back to its start. Advance by one complete code point.
+                re.lastIndex += re.unicode && input.codePointAt(re.lastIndex) > 0xffff ? 2 : 1;
                 continue;
             }
             let extracted = m[0];
@@ -644,17 +678,14 @@ export function extractAssistantStoryText(rawText, filterOrCompiled = null, floo
         lastEnd = sp.end;
     }
 
-    const postExcludeTags = [...new Set([...noiseTagsForPreAndPost, ...compiled.excludeTags])];
     const keptSegments = [];
     for (const sp of ordered) {
-        let seg = postExcludeTags.length
-            ? stripTagBlocks(sp.text, postExcludeTags, { includeUnclosed: true })
-            : sp.text;
+        let seg = sp.text;
         if (compiled.excludeRegexes.length) {
             seg = applyExcludeRegexes(seg, compiled.excludeRegexes);
         }
         seg = seg.trim();
-        if (seg) keptSegments.push(seg);
+        if (hasStoryText(seg)) keptSegments.push(seg);
     }
 
     if (!keptSegments.length) {
@@ -1476,6 +1507,22 @@ const observed = /^(?:亲眼|亲耳|意外|当场|恰好|刚好|也|才|终于|�
 const acted = /^(?:亲手|亲自|终于|随即|直接|立刻|主动|立即|也|刚刚)*(?:把|将|打开|接|取|交|递|送|拿|放|拾|推|拉|握|翻|写|签|说|答|问|告诉|提醒|约|敲|转|点|提|来到|返回|进|抵达|到达|参加|离开|藏|收|给|救|带|同意|拒绝|走|做|关|用|解|看|买|拨|gave\b|took\b|opened\b|wrote\b|told\b|found\b|picked\b|put\b|closed\b)/iu;
 const deduced = /^(?:据此|因此|由此|于是|便)*(?:从[^，。！？]{1,20})?(?:推断|推测|判断|猜测|猜到|怀疑|认为|以为|意识到|断定|inferred\b|deduced\b|suspected\b)/iu;
 
+// A named promise recipient can witness the exchange without being the
+// grammatical subject. Accept only the whole literal clause, not a clipped
+// quotation from a report or a promise that hasn't reached the recipient.
+function receivedPromise(names, action, prefix, remainder, fact) {
+    if (!names.length || prefix.trim() || fact.content.trim().replace(/[。.]$/, '') !== action) return false;
+    if (!remainder.startsWith(action) || !/^(?:$|[。.!！\n])/.test(remainder.slice(action.length))) return false;
+    if (/[，,：:「」『』“”"]|转述|代为|据说|传闻|消息|短信|留言|写信|告诉|假设|自称|谎称|以为|提到|认为|表示|否认|不在|不曾|并非|未送达|梦中|回忆/u.test(action)) return false;
+    const receiver = '(?:' + names.map(escapeRegExpLiteral).join('|') + ')';
+    const direct = new RegExp('^([\\p{Script=Han}·]{2,6}?)(?:当面|亲口)?(?:' +
+        '(?:答应|承诺)了?' + receiver + '|[向对]' + receiver + '(?:承诺|保证))', 'u');
+    const match = direct.exec(action);
+    if (!match || names.includes(match[1]) || /[说称传拟想若要会请问让叫听见看猜不替]|答应|承诺/u.test(match[1])) return false;
+    // Reject a partial name (e.g. 林舟's brother) and possessive phrases.
+    return /^(?:明[早晚天日晨夜]|今[天日夜晚]|后天|下[周月次]|届时|稍后|会|将|要|在|按时|一定|当晚|归还|交还|送还|把|带|[一二三四五六七八九十\d]+[月日号天点时])\S+/u.test(action.slice(match[0].length));
+}
+
 // Shared by realtime, silent and archival extraction. Check the full prose
 // as well as the submitted excerpt, so a clipped line of dialogue such as
 // '我看见…' cannot become the player's actual observation.
@@ -1519,7 +1566,11 @@ export function supportedPersonaGrant(persona, grant, prose, fact) {
             !/^(?:的|们)|没|不曾|并不|并非|未|不是|无法|不能|其实|但实际/u.test(lead.slice(match[0].length)) &&
             !explicitlyUnheard(quote, names.concat(['你','我']), version);
     }
-    if (/[?？]/.test(quote) || !owner.test(action) || /[“「『"]|(?:却|并|还|竟)?(?:没(?:有)?|未|无法|不曾|不能|不知|不明|并不)|假装|似乎|似是|打算|计划|想要|准备|或许|梦见|假如|倘若|如果|可能会|\b(?:might|did not|never|didn't|pretend)\b/iu.test(action)) return false;
+    if (/[?？]/.test(quote) || /[“「『"]|(?:却|并|还|竟)?(?:没(?:有)?|未|无法|不曾|不能|不知|不明|并不)|假装|似乎|似是|打算|计划|想要|准备|或许|梦见|假如|倘若|如果|可能会|\b(?:might|did not|never|didn't|pretend)\b/iu.test(action)) return false;
+    if (!owner.test(action)) {
+        return type === 'WITNESS' && !persona.userInput && !fact.subtle && !fact.requiresAbilities?.length &&
+            !version && !grant.sourceNpc && receivedPromise(names,action,prefix,body.slice(at),fact);
+    }
     const predicate = action.replace(owner, '');
     if (type === 'INFERRED') return deduced.test(predicate) && predicate.includes(version) &&
         Array.isArray(grant.basisFactIds) && grant.basisFactIds.length > 0;
@@ -2565,6 +2616,16 @@ export function outgoingText(message) {
     if (typeof content === 'string') return content;
     if (!Array.isArray(content)) return '';
     return content.filter(isTextPart).map(part => part.text).join('');
+}
+
+// Only a system header can own an internal request. A player, an old reply
+// or a quotation inside an instruction can legitimately repeat these words.
+export function isTransAmAuxiliaryMessage(message) {
+    if (message?.role !== 'system' || message.__taFloor != null ||
+        message.__taHistoryCompacted || message.__taHistoryBackfilled) return false;
+    const text = outgoingText(message).trimStart();
+    return /^(?:\[TRANS-AM (?:BIG SUMMARY|GRAPH RAG MEMORY) REQUEST\]|\[TA_BIG_SUMMARY_REQUEST\]|TA_BIG_SUMMARY_REQUEST)[ \t]*(?:\r?\n|$)/.test(text) ||
+        /^<ta_big_summary_context(?:\s[^>]*)?>[\s\S]*<\/ta_big_summary_context>\s*$/i.test(text);
 }
 
 export function replaceOutgoingText(message, change) {

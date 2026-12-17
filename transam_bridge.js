@@ -14,14 +14,17 @@ const notes = [['（', '）'], ['\\(', '\\)'], ['【', '】'], ['\\[', '\\]']]
 const historyNotes = new RegExp([code, ...notes].join('|'), 'gi');
 export const HISTORY_NOTE_REGEX = historyNotes.toString();
 
-// Comparison only. Do not send, store, or use this text as grants. ST can
-// restore a malformed tag or hide a note before the interceptor runs, and
-// the TRANS-AM formatter can remove the time panel afterwards.
-export function normalizeTransAmStoryMarkup(text) {
+// Decode label boundaries before looking for hidden panels in the source.
+// Keep calendar tags here: calendar extraction needs their original position.
+export function normalizeTransAmTagsAndNotes(text) {
     return text
         .replace(/(?<!\x60)(?:<|＜|&(?:amp;)*(?:lt|it|#0*60|#x0*3c);)(\/?[\p{L}_][\p{L}\d_.:-]{0,63}(?:[ \t]+[^<>\r\n]{0,512}?)?\/?)(?:>|＞|&(?:amp;)*(?:gt|#0*62|#x0*3e);)/giu, '<$1>')
-        .replace(historyNotes, '$1')
-        .replace(/<((?:ta|tw)_(?:noise_pad|time))\b[^>]*>[^<]*<\/\1\s*>/gi, '');
+        .replace(historyNotes, '$1');
+}
+
+// Comparison only. The TRANS-AM formatter can remove the time panel.
+export function normalizeTransAmStoryMarkup(text) {
+    return normalizeTransAmTagsAndNotes(text).replace(/<((?:ta|tw)_(?:noise_pad|time))\b[^>]*>[^<]*<\/\1\s*>/gi, '');
 }
 
 // A reluctant match stops at the first closing tag in nested inner panels.

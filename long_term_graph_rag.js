@@ -104,6 +104,7 @@ export function isGenericTitleAlias(alias) {
 }
 
 export const PROFILE_FIELDS = ['role', 'appearance', 'status', 'publicTraits', 'privateTraits'];
+const MAX_REJECTED_ALIASES = 50;
 
 function sanitizeProfileText(val, maxLen = 160) {
     if (typeof val !== 'string') return '';
@@ -278,13 +279,20 @@ function escapeXmlCloseTags(text) {
 
 // Capture only the rendering actually inside the recall budget. The final
 // writer pass may move these rows, but cannot look up more graph knowledge.
-function focusFact(line, owners, item, hint) {
-    return {line, owners, kind:hint ? 'thread' : 'fact', factId:item.factId, body:escapeXmlCloseTags(item.effectiveText)};
+function focusFact(graph, line, owners, item, hint) {
+    const fact = graph.facts.get(item.factId);
+    const direct = fact && !fact.isSecret && !fact.narrative && !fact.state && !fact.subtle &&
+        !fact.authorOriginalContent && !fact.requiresAbilities?.length && !fact.inferenceTarget &&
+        !item.conflictRumor && ['ACTOR','WITNESS'].includes(item.sourceType) && item.effectiveText === fact.content;
+    const event = direct && graph.events.get(fact.eventId);
+    const stamp = event && !event.backfill && !event.npcRepair ? event.floorStamp : null;
+    return {line, owners, kind:hint ? 'thread' : 'fact', factId:item.factId, body:escapeXmlCloseTags(item.effectiveText),
+        floor:fact?.messageId, stamp};
 }
 
-function focusPromise(reminder, factId) {
+function focusPromise(reminder, commitment) {
     return {line:reminder.line, owners:[reminder.npcId], kind:'promise',
-        id:reminder.id, factId, body:reminder.content};
+        id:reminder.id, factId:commitment.factId, floor:commitment.updatedAtMsg, body:reminder.content};
 }
 
 export function splitBalancedSentences(text) {
@@ -605,6 +613,11 @@ function normalizeNarrativeFields(f) {
     return out;
 }
 
+function validEmbedding(vec, dimension) {
+    return Boolean(vec?.length && (!dimension || vec.length === dimension) &&
+        vec.every?.(Number.isFinite) && vec.some(v => v !== 0));
+}
+
 export class LongTermEpistemicGraph {
     normalizeStoryTime(raw, presetCalendar = false) {
         return normalizeStoryTime(raw, presetCalendar);
@@ -630,6 +643,7 @@ export class LongTermEpistemicGraph {
         this.factSeq = 0;                  // 单调递增短编号序列
         this.swipeBranches = new Map();    // Map<floorIndex, Map<swipeId, Snapshot>> (最多保留最近 3 个楼层)
         this.verifiedRecalls = new Map();  // request ID -> selected reply floor and authorized NPC/fact pairs
+        this.judgeFeedback = new Map();    // Branch-bound, applied verdicts travel with the edge weights.
         this.recallLog = new Map();        // Map<floorIndex, Map<npcId, Set<factId>>> (按楼层索引的记忆提及记录)
         this.graphVersion = 0;             // 图谱变更版本号（用于派生事件段缓存失效）
         this._episodeCache = new Map();    // npcId -> { cacheKey, episodes }
@@ -1030,7 +1044,7 @@ export class LongTermEpistemicGraph {
         if (!Array.isArray(npc.rejectedAliases)) npc.rejectedAliases = [];
         if (!npc.rejectedAliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lower)) {
             npc.rejectedAliases.push(trimmed);
-            if (npc.rejectedAliases.length > 50) npc.rejectedAliases = npc.rejectedAliases.slice(-50);
+            if (npc.rejectedAliases.length > MAX_REJECTED_ALIASES) npc.rejectedAliases = npc.rejectedAliases.slice(-MAX_REJECTED_ALIASES);
         }
         return true;
     }
@@ -1091,41 +1105,61 @@ export class LongTermEpistemicGraph {
 
         const dstNamesLower = new Set([dstId.toLowerCase(), String(dstNpc.name || dstId).trim().toLowerCase()]);
         const nextAliases = [...(dstNpc.aliases || [])];
+        // Keep the destination's established names and explicit decisions. An
+        // ignored suggestion must not become a candidate again after a merge.
+        const rejected = new Map();
+        for (const npc of [srcNpc, dstNpc]) {
+            if (!Array.isArray(npc.rejectedAliases)) continue;
+            for (const raw of npc.rejectedAliases) {
+                const name = typeof raw === 'string' ? raw.trim() : '';
+                if (!name) continue;
+                const key = name.toLowerCase();
+                rejected.delete(key);
+                rejected.set(key, name);
+            }
+        }
         const addAliasIfValid = (a) => {
-            if (typeof a !== 'string') return;
+            if (typeof a !== 'string') return '';
             const t = a.trim();
-            if (!t || dstNamesLower.has(t.toLowerCase())) return;
-            if (!nextAliases.some(x => x.trim().toLowerCase() === t.toLowerCase())) nextAliases.push(t);
+            const key = t.toLowerCase();
+            if (!t || dstNamesLower.has(key) || rejected.has(key)) return '';
+            if (!nextAliases.some(x => x.trim().toLowerCase() === key)) nextAliases.push(t);
+            return t;
         };
         for (const a of (srcNpc.aliases || [])) addAliasIfValid(a);
         let addedAlias = '';
         if (keepSourceAsAlias) {
             const candidateName = String(srcNpc.name || srcId).trim();
-            if (candidateName && !isGenericTitleAlias(candidateName) && !dstNamesLower.has(candidateName.toLowerCase())) {
-                addAliasIfValid(candidateName);
-                addedAlias = candidateName;
-            }
+            if (!isGenericTitleAlias(candidateName)) addedAlias = addAliasIfValid(candidateName);
             if (srcId !== candidateName && !isGenericTitleAlias(srcId) && !dstNamesLower.has(srcId.toLowerCase())) {
                 addAliasIfValid(srcId);
             }
         }
         dstNpc.aliases = nextAliases;
+        for (const name of nextAliases) dstNamesLower.add(name.trim().toLowerCase());
+        for (const key of dstNamesLower) rejected.delete(key);
+        if (rejected.size) dstNpc.rejectedAliases = [...rejected.values()].slice(-MAX_REJECTED_ALIASES);
+        else delete dstNpc.rejectedAliases;
 
-        if (srcNpc.aliasCandidates && typeof srcNpc.aliasCandidates === 'object') {
-            if (!dstNpc.aliasCandidates) dstNpc.aliasCandidates = {};
-            for (const [alias, info] of Object.entries(srcNpc.aliasCandidates)) {
-                if (dstNamesLower.has(alias.trim().toLowerCase())) continue;
-                if (nextAliases.some(x => x.trim().toLowerCase() === alias.trim().toLowerCase())) continue;
-                const prev = dstNpc.aliasCandidates[alias];
+        const candidates = createNullDict();
+        const spellings = new Map();
+        for (const npc of [dstNpc, srcNpc]) {
+            for (const [alias, info] of Object.entries(npc.aliasCandidates || {})) {
+                const key = alias.trim().toLowerCase();
+                if (!key || dstNamesLower.has(key) || rejected.has(key)) continue;
+                const name = spellings.get(key) || alias;
+                spellings.set(key, name);
+                const prev = candidates[name];
                 const floors = [...new Set([...(prev?.floors || []), ...(info?.floors || [])])].sort((a, b) => a - b);
-                dstNpc.aliasCandidates[alias] = {
-                    count: Math.max(floors.length, (prev?.count || 0) + (info?.count || 0)),
+                candidates[name] = {
+                    count: Math.max(floors.length, prev?.count || 0, info?.count || 0),
                     floors,
                     lastSeenMsg: Math.max(Number(prev?.lastSeenMsg) || 0, Number(info?.lastSeenMsg) || 0)
                 };
             }
-            if (Object.keys(dstNpc.aliasCandidates).length === 0) delete dstNpc.aliasCandidates;
         }
+        if (spellings.size) dstNpc.aliasCandidates = candidates;
+        else delete dstNpc.aliasCandidates;
 
         // 1.5 合并角色动态固有档案（补全目标空槽位并合并楼层修订记录）
         if (srcNpc.profile && typeof srcNpc.profile === 'object') {
@@ -1655,6 +1689,7 @@ export class LongTermEpistemicGraph {
 
         const prevChanged = {};
         const nextChanged = {};
+        const preservedFields = [];
         let changed = false;
         if (patch && typeof patch === 'object') {
             for (const key of PROFILE_FIELDS) {
@@ -1666,6 +1701,16 @@ export class LongTermEpistemicGraph {
                 const oldVal = sanitizeProfileText(prof[key]);
                 if (onlyEmpty && oldVal) continue;
                 if (nextVal !== oldVal) {
+                    // Read provenance at write time, including edits made while
+                    // the lorebook was loading. A deliberate clear is an edit.
+                    if (source === 'lorebook') {
+                        const last = prof.revisions.findLast(r => hasOwn(r.prev, key) || hasOwn(r.next, key));
+                        const origin = last ? last.source : prof.baselineSources?.[key] || (oldVal && prof.source);
+                        if (origin !== 'lorebook' && (origin || oldVal || last)) {
+                            preservedFields.push(key);
+                            continue;
+                        }
+                    }
                     prevChanged[key] = oldVal;
                     nextChanged[key] = isExplicitClear ? null : nextVal;
                     prof[key] = nextVal;
@@ -1680,6 +1725,11 @@ export class LongTermEpistemicGraph {
                 String(npc.name || resolved).trim().toLowerCase(),
                 ...(npc.aliases || []).map(a => String(a || '').trim().toLowerCase())
             ]);
+            if (source === 'lorebook' && Array.isArray(npc.rejectedAliases)) {
+                for (const name of npc.rejectedAliases) {
+                    if (typeof name === 'string') existing.add(name.trim().toLowerCase());
+                }
+            }
             if (!Array.isArray(npc.aliases)) npc.aliases = [];
             for (const raw of addAliases) {
                 const a = typeof raw === 'string' ? raw.trim() : '';
@@ -1766,7 +1816,8 @@ export class LongTermEpistemicGraph {
             }
             this.graphVersion++;
         }
-        return { changed, npcId: resolved, addedAbilities, profile: this.getNpcProfile(resolved) };
+        return { changed, npcId: resolved, addedAbilities, profile: this.getNpcProfile(resolved),
+            ...(preservedFields.length && { preservedFields }) };
     }
 
     rollbackProfileAtFloor(floorIndex) {
@@ -3162,7 +3213,11 @@ export class LongTermEpistemicGraph {
             validFacts.push({ raw: f, reqAbilities });
         }
 
-        const embedderActive = Boolean(this.embedder && this.embedder.enabled !== false && !options.skipEmbedding);
+        const provider = this.embedder;
+        const embedderActive = Boolean(provider && provider.enabled !== false && !options.skipEmbedding);
+        const requestSpace = provider?.spaceId, requestRevision = provider?.revision;
+        const currentSpace = () => provider === this.embedder && provider?.spaceId === requestSpace &&
+            provider?.revision === requestRevision && !options.signal?.aborted;
         const pendingTexts = [];
         const pendingIndices = [];
         if (embedderActive) {
@@ -3176,21 +3231,23 @@ export class LongTermEpistemicGraph {
 
         const computedVectors = new Map();
         if (pendingTexts.length > 0) {
-            if (typeof this.embedder.embedTexts === 'function') {
-                const vecs = await this.embedder.embedTexts(pendingTexts);
+            if (typeof provider.embedTexts === 'function') {
+                const vecs = await provider.embedTexts(pendingTexts, {signal:options.signal});
                 for (let j = 0; j < pendingIndices.length; j++) {
                     computedVectors.set(pendingIndices[j], vecs?.[j] || null);
                 }
-            } else if (typeof this.embedder.embedText === 'function') {
-                for (let j = 0; j < pendingIndices.length; j++) {
-                    const vec = await this.embedder.embedText(pendingTexts[j]);
+            } else if (typeof provider.embedText === 'function') {
+                for (let j = 0; j < pendingIndices.length && currentSpace(); j++) {
+                    const vec = await provider.embedText(pendingTexts[j], {signal:options.signal});
                     computedVectors.set(pendingIndices[j], vec || null);
                 }
             }
         }
 
         // 等待向量接口期间，可能已经暂停建图、换页或切聊。写入前做最后一次校验。
-        if (options.beforeCommit?.() === false) return null;
+        if (options.signal?.aborted || options.beforeCommit?.() === false) return null;
+        // Discard stale vectors only. The facts are still usable lexically.
+        if (!currentSpace()) computedVectors.clear();
         const rawParticipants = Array.isArray(event.participants) ? event.participants : null;
         // 先解析无歧义的本楼在场角色作为语境，再用语境消歧本楼里的泛称/共享别名（如「大叔」）
         const knownContextNpcs = rawParticipants
@@ -3262,7 +3319,7 @@ export class LongTermEpistemicGraph {
         for (let i = 0; i < validFacts.length; i++) {
             const { raw: f, reqAbilities } = validFacts[i];
             const scene = scenes.length ? scenes[f.segmentIndex] : eventRecord;
-            const embeddingSpace = f.embedding ? (f.embeddingSpace ?? null) : (this.embedder?.spaceId ?? null);
+            const embeddingSpace = f.embedding ? (f.embeddingSpace ?? null) : (requestSpace ?? null);
             const rawVec = f.embedding || computedVectors.get(i) || null;
             const vec = rawVec ? new Float32Array(rawVec) : null;
 
@@ -3799,44 +3856,68 @@ export class LongTermEpistemicGraph {
         });
     }
 
-    async ensureDistortedEmbeddings() {
-        const embedderActive = Boolean(this.embedder && this.embedder.enabled !== false);
-        const space = this.embedder?.spaceId;
-        if (!embedderActive || !space) return 0;
-
+    pendingEmbeddingTargets(space, dimension, distortedOnly = false) {
         const targets = [];
-        for (const npcEdges of this.knowledgeEdges.values()) {
-            for (const edge of npcEdges.values()) {
-                if (edge.distortedContent && (!edge.distortedEmbedding || edge.distortedEmbeddingSpace !== space)) {
-                    targets.push(edge);
+        if (!distortedOnly) for (const [id, fact] of this.facts) {
+            if (!this.isFactSourceDeleted(fact) && fact.content?.trim() &&
+                (fact.embeddingSpace !== space || !validEmbedding(fact.embedding,dimension))) {
+                targets.push({id, target:fact, text:fact.content});
+            }
+        }
+        for (const [npc, edges] of this.knowledgeEdges) {
+            for (const [id, edge] of edges) {
+                if (edge.distortedContent?.trim() && !edge.forgotten && this.facts.has(id) &&
+                    !this.isFactSourceDeleted(this.facts.get(id)) && (edge.distortedEmbeddingSpace !== space ||
+                    !validEmbedding(edge.distortedEmbedding,dimension))) {
+                    targets.push({npc, id, target:edge, text:edge.distortedContent});
                 }
             }
         }
+        return targets;
+    }
+
+    embeddingUpdates(targets, vectors, space, dimension) {
+        const updates = new Map();
+        for (const [i,{npc,id,target,text}] of targets.entries()) {
+            const live = npc ? this.knowledgeEdges.get(npc)?.get(id) : this.facts.get(id);
+            if (live !== target || live.forgotten || !this.facts.has(id) || this.isFactSourceDeleted(this.facts.get(id)) ||
+                text !== (npc ? live.distortedContent : live.content) ||
+                !validEmbedding(vectors[i],dimension)) continue;
+            const vector = new Float32Array(vectors[i]);
+            updates.set(target, npc ? {distortedEmbedding:vector,distortedEmbeddingSpace:space}
+                : {embedding:vector,embeddingSpace:space});
+        }
+        return updates;
+    }
+
+    commitEmbeddingUpdates(updates) {
+        if (!updates.size) return 0;
+        for (const [target, patch] of updates) Object.assign(target,patch);
+        this.graphVersion++;
+        this._episodeCache?.clear?.();
+        return updates.size;
+    }
+
+    async ensureDistortedEmbeddings({signal, active} = {}) {
+        const provider = this.embedder;
+        const space = provider?.spaceId, revision = provider?.revision;
+        const current = () => !signal?.aborted && (!active || active()) && provider === this.embedder &&
+            provider.spaceId === space && provider.revision === revision;
+        if (!space || provider.enabled === false || !current()) return 0;
+        const targets = this.pendingEmbeddingTargets(space,provider.dimension,true);
         if (!targets.length) return 0;
-
-        const texts = targets.map(e => e.distortedContent);
+        const texts = targets.map(e => e.text);
         let vectors = [];
-        if (typeof this.embedder.embedTexts === 'function') {
-            vectors = (await this.embedder.embedTexts(texts)) || [];
-        } else if (typeof this.embedder.embedText === 'function') {
+        if (typeof provider.embedTexts === 'function') {
+            vectors = (await provider.embedTexts(texts,{signal})) || [];
+        } else if (typeof provider.embedText === 'function') {
             for (const t of texts) {
-                vectors.push(await this.embedder.embedText(t));
+                if (!current()) return 0;
+                vectors.push(await provider.embedText(t,{signal}));
             }
         }
-
-        let updated = 0;
-        for (let i = 0; i < targets.length; i++) {
-            if (vectors[i]) {
-                targets[i].distortedEmbedding = new Float32Array(vectors[i]);
-                targets[i].distortedEmbeddingSpace = space;
-                updated++;
-            }
-        }
-        if (updated > 0) {
-            this.graphVersion++;
-            this._episodeCache?.clear?.();
-        }
-        return updated;
+        if (!current()) return 0;
+        return this.commitEmbeddingUpdates(this.embeddingUpdates(targets,vectors,space,provider.dimension));
     }
 
     /**
@@ -3971,13 +4052,17 @@ export class LongTermEpistemicGraph {
         const weightedTerms = querySignals.weightedTerms;
         const topicQuery = querySignals.focusText?.toLowerCase() || query;
 
-        const space = this.embedder?.spaceId;
+        const provider = this.embedder;
+        const space = provider?.spaceId, revision = provider?.revision;
         const canRankByVector = space && Array.from(visible.values()).some(({ fact, edge }) =>
             edge.distortedContent
                 ? (edge.distortedEmbedding && edge.distortedEmbeddingSpace === space)
                 : (fact.embedding && fact.embeddingSpace === space)
         );
-        const queryVec = canRankByVector ? await this.embedder.embedText(querySignals.vectorQueryText) : null;
+        const rawVector = canRankByVector ? await provider.embedText(querySignals.vectorQueryText) : null;
+        const queryVec = rawVector && this.embedder === provider && space === provider.spaceId &&
+            provider.revision === revision && validEmbedding(rawVector,provider.dimension) ? rawVector : null;
+        let vectorComparisons = 0, dimensionMismatch = false;
         const candidateMap = new Map();
 
         // 阶段 2 - ③ 记忆强度索引（仅看 <= currentMsgId 且 >= 当前认知边 learnedAtMsg 的历史提及）+ ④ 自指名字集
@@ -4020,12 +4105,19 @@ export class LongTermEpistemicGraph {
             const lexicalScore = overlap / (1 + overlap);
             const topicLexicalScore = topicOverlap / (1 + topicOverlap);
 
-            let similarity = lexicalScore;
+            let similarity = lexicalScore, vectorScore;
             if (queryVec) {
-                if (edge.distortedContent && edge.distortedEmbeddingSpace === space && edge.distortedEmbedding?.length === queryVec.length) {
-                    similarity = this.embedder.cosineSimilarity(queryVec, edge.distortedEmbedding);
-                } else if (!edge.distortedContent && fact.embeddingSpace === space && fact.embedding?.length === queryVec.length) {
-                    similarity = this.embedder.cosineSimilarity(queryVec, fact.embedding);
+                const stored = edge.distortedContent
+                    ? (edge.distortedEmbeddingSpace === space && edge.distortedEmbedding)
+                    : (fact.embeddingSpace === space && fact.embedding);
+                if (stored?.length === queryVec.length) {
+                    const score = provider.cosineSimilarity(queryVec,stored);
+                    if (Number.isFinite(score)) {
+                        similarity = vectorScore = score;
+                        vectorComparisons++;
+                    }
+                } else if (stored) {
+                    dimensionMismatch = true;
                 }
             }
 
@@ -4081,7 +4173,7 @@ export class LongTermEpistemicGraph {
                 viaEntity: null,
                 score: finalScore,
                 scoreBreakdown: {
-                    vector: Math.round(similarity * 1000) / 1000,
+                    ...(vectorScore !== undefined && {vector:Math.round(vectorScore * 1000) / 1000}),
                     lexical: Math.round(lexicalScore * 1000) / 1000,
                     topicLexical: Math.round(topicLexicalScore * 1000) / 1000,
                     recency: Math.round(recencyScore * 1000) / 1000,
@@ -4101,8 +4193,9 @@ export class LongTermEpistemicGraph {
         }
 
         // 阶段 3 - ⑤ 角色视角事件段两阶段召回（仅在当前角色可见事实 > 400 时启用，同时保留全局直接路径兜底）
+        const rankSpace = vectorComparisons && !dimensionMismatch ? space : '';
         if (rOpts.episodes && visible.size > 400) {
-            const epCacheKey = `${resolvedNpc}|${visible.size}|${this.factSeq}|${this.graphVersion}|${space || ''}|${currentMsgId ?? 'inf'}`;
+            const epCacheKey = `${resolvedNpc}|${visible.size}|${this.factSeq}|${this.graphVersion}|${rankSpace}|${currentMsgId ?? 'inf'}`;
             let episodes = this._episodeCache.get(epCacheKey);
             if (!episodes) {
                 episodes = buildNpcEpisodes({
@@ -4110,7 +4203,7 @@ export class LongTermEpistemicGraph {
                     supersededIds,
                     selfNames,
                     embedder: this.embedder,
-                    space,
+                    space:rankSpace,
                     parseStoryDayKeyFn: parseStoryDayKey
                 });
                 this._episodeCache.set(epCacheKey, episodes);
@@ -4163,7 +4256,7 @@ export class LongTermEpistemicGraph {
                 topK,
                 visible,
                 embedder: this.embedder,
-                space
+                space:rankSpace
             })
             : activePoolSorted.slice(0, topK);
         retainFocusedPath(sortedSeeds, activePoolSorted, focusedPath);
@@ -4292,7 +4385,8 @@ export class LongTermEpistemicGraph {
                 isAnaphora: Boolean(querySignals.isAnaphora),
                 expandedTerms: [...querySignals.expandedTerms],
                 presentNpcs: presentList,
-                usedVector: Boolean(queryVec),
+                usedVector: vectorComparisons > 0,
+                vectorComparisons, dimensionMismatch,
                 runnerUpCandidates
             });
         }
@@ -5537,7 +5631,7 @@ export class LongTermEpistemicGraph {
         for (const [i, reminder] of reminders.entries()) {
             if (!profileLines.includes(reminder.line)) continue;
             if (Array.isArray(outCommitmentReminders)) outCommitmentReminders.push(reminder);
-            outFocusLines?.push(focusPromise(reminder, wokenCommitments[i].commitment.factId));
+            outFocusLines?.push(focusPromise(reminder, wokenCommitments[i].commitment));
         }
         const header = makeHeader(profileLines);
         const selectedActive = [];
@@ -5575,7 +5669,7 @@ export class LongTermEpistemicGraph {
             }
             const line = formatLine(entry, i);
             selectedActive.push(line);
-            outFocusLines?.push(focusFact(line, [resolvedNpc], item, threadHint(item)));
+            outFocusLines?.push(focusFact(this, line, [resolvedNpc], item, threadHint(item)));
             if (Array.isArray(outEmittedFacts)) {
                 outEmittedFacts.push({factId: item.factId, entities: item.entities, rareTerms: item.rareTerms});
             }
@@ -5958,7 +6052,7 @@ export class LongTermEpistemicGraph {
             });
             for (const hit of npcCmts) {
                 const reminder = this._commitmentHint(npc,hit,true);
-                suppItems.push({line:reminder.line,reminder,factId:hit.commitment.factId,priority:1.10+Math.min(hit.score,10)*0.04});
+                suppItems.push({line:reminder.line,reminder,commitment:hit.commitment,priority:1.10+Math.min(hit.score,10)*0.04});
             }
             const npcRelPicked = selectSubjectiveRelations(this.getPromptRelationsAtFloor(npc, sceneCutoff), {
                 presentNpcs: observedPresent,
@@ -6108,7 +6202,7 @@ export class LongTermEpistemicGraph {
                     sectionKey: npc,
                     npc,
                     wrapperOverhead,
-                    line: si.line, reminder:si.reminder, factId:si.factId,
+                    line: si.line, reminder:si.reminder, commitment:si.commitment,
                     orderIdx: idx,
                     entry: { score: si.priority, factId: `~supp_${npc}_${idx}` },
                     priority: si.priority + focusBonus
@@ -6150,7 +6244,7 @@ export class LongTermEpistemicGraph {
                     if (cand.reminder) {
                         remainingReminders--;
                         options.outCommitmentReminders?.push(cand.reminder);
-                        options.outFocusLines?.push(focusPromise(cand.reminder, cand.factId));
+                        options.outFocusLines?.push(focusPromise(cand.reminder, cand.commitment));
                     }
                     if (!selectedPrivateSuppByNpc.has(cand.npc)) selectedPrivateSuppByNpc.set(cand.npc, []);
                     selectedPrivateSuppByNpc.get(cand.npc).push({ orderIdx: cand.orderIdx, line: cand.line });
@@ -6179,7 +6273,7 @@ export class LongTermEpistemicGraph {
             bodyParts.push([SHARED_HEADER, ...selectedShared.map(s => s.line)].join('\n'));
             if (options.outFocusLines) for (const se of selectedShared) {
                 const line = se.line.startsWith('<private_memory ') ? se.line.slice(se.line.indexOf('\n') + 1, se.line.lastIndexOf('\n')) : se.line;
-                options.outFocusLines.push(focusFact(line, [...se.holders], se.sample, se.threadLabel));
+                options.outFocusLines.push(focusFact(this, line, [...se.holders], se.sample, se.threadLabel));
             }
             if (emittedTracker) {
                 for (const se of selectedShared) {
@@ -6206,7 +6300,7 @@ export class LongTermEpistemicGraph {
             ];
             bodyParts.push(`${tagOpen}\n${lines.join('\n')}\n${tagClose}`);
             if (options.outFocusLines) for (const p of picked) {
-                options.outFocusLines.push(focusFact(p.line, [npc], p.item, threadHint(p.item)));
+                options.outFocusLines.push(focusFact(this, p.line, [npc], p.item, threadHint(p.item)));
             }
             if (emittedTracker) {
                 for (const p of picked) recordEmitted(npc, p.item);
@@ -6273,21 +6367,21 @@ export class LongTermEpistemicGraph {
         return list;
     }
 
-    bindLegacyEmbeddingSpace(spaceId, expectedDim) {
-        if (!spaceId) return 0;
-        let bound = 0;
+    bindLegacyEmbeddingSpace(spaceId, expectedDim, staged = null) {
+        if (!spaceId || !Number.isInteger(expectedDim) || expectedDim < 1) return 0;
+        const updates = staged || new Map();
         for (const fact of this.facts.values()) {
-            if (fact.embedding && !fact.embeddingSpace && (!expectedDim || fact.embedding.length === expectedDim)) {
-                fact.embeddingSpace = spaceId;
-                bound++;
+            if (!fact.embeddingSpace && validEmbedding(fact.embedding,expectedDim)) {
+                updates.set(fact,{embeddingSpace:spaceId});
             }
         }
-        return bound;
+        return staged ? updates.size : this.commitEmbeddingUpdates(updates);
     }
 
-    serialize({ binaryEmbeddings = false, includeEmbeddings = true } = {}) {
+    serialize({ binaryEmbeddings = false, includeEmbeddings = true, vectorUpdates } = {}) {
         const exportVec = vec => (!includeEmbeddings || !vec ? null : (binaryEmbeddings ? vec : Array.from(vec)));
         const serializeFact = (v) => {
+            if (vectorUpdates?.has(v)) v = {...v,...vectorUpdates.get(v)};
             const { _termsCache, embedding, embeddingSpace, ...rest } = v;
             if (!includeEmbeddings) return rest;
             return {
@@ -6297,6 +6391,7 @@ export class LongTermEpistemicGraph {
             };
         };
         const serializeEdge = (e) => {
+            if (vectorUpdates?.has(e)) e = {...e,...vectorUpdates.get(e)};
             const { _termsCache, distortedEmbedding, distortedEmbeddingSpace, ...rest } = cloneEvidence(e);
             if (!includeEmbeddings) return rest;
             return {
@@ -6328,6 +6423,8 @@ export class LongTermEpistemicGraph {
             verifiedRecalls: Array.from(this.verifiedRecalls.values(), ({id, floor, holders}) => ({
                 id, floor, holders: holders.map(([npc, ids]) => [npc, [...ids]])
             })),
+            ...(this.judgeFeedback.size && {judgeFeedback:Array.from(this.judgeFeedback, ([key, state]) =>
+                [key, {marks:{...state.marks}, missedKeys:[...state.missedKeys]}])}),
             ...(this.recallLog.size ? {
                 recallLog: Array.from(this.recallLog.entries()).map(([floor, npcMap]) => [
                     floor,
@@ -6451,6 +6548,19 @@ export class LongTermEpistemicGraph {
         ]));
         this.coveredFloors = new Map(data.coveredFloors || []);
         this.verifiedRecalls = new Map();
+        this.judgeFeedback = new Map();
+        if (Array.isArray(data.judgeFeedback)) {
+            for (const row of data.judgeFeedback.slice(-120)) {
+                if (!Array.isArray(row) || typeof row[0] !== 'string' || !row[1]?.marks ||
+                    !Array.isArray(row[1].missedKeys)) continue;
+                const [key, saved] = row;
+                const marks = Object.create(null);
+                for (const [id, mark] of Object.entries(saved.marks)) {
+                    if (mark === 'noise' || mark === 'hit') marks[id] = mark;
+                }
+                this.judgeFeedback.set(key, {marks, missedKeys:new Set(saved.missedKeys.filter(k => typeof k === 'string'))});
+            }
+        }
         this.recallLog = new Map();
         if (Array.isArray(data.recallLog)) {
             for (const [floorRaw, npcArr] of data.recallLog) {

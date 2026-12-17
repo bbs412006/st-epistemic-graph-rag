@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {LongTermEpistemicGraph} from '../long_term_graph_rag.js';
 import * as backfill from '../backfill.js';
 import * as memoryAudit from '../memory_audit.js';
+import {resolveBestGraphSnapshot} from '../backend_sync.js';
 import {bootHarness} from './host_fixture.mjs';
 
 // 1. Fresh chat with TRANS-AM preset detected but NO summary book yet (<25 floors):
@@ -165,6 +166,7 @@ import {bootHarness} from './host_fixture.mjs';
 // 8. Legacy unchained save (6 locations + 3 conditions) + same-floor conflict + dupes + issues + in-place UI + chat switch cleanup
 {
     const h = await bootHarness({ chatId: 'audit-full', bookName: 'book-a', bookData: { entries: {} }, withBridge: true, chat: [{ is_user: true, mes: 'hi' }] });
+    h.ctx.saveMetadata=async()=>{};
     h.graph.registerNpc('沈星');
     // Inject legacy unchained 6-floor location history directly (simulating pre-v1.0.1 deserialized save)
     const legacyPlaces = [[5, '教室'], [12, '操场'], [20, '食堂'], [31, '图书馆'], [45, '宿舍'], [60, '茶馆']];
@@ -207,7 +209,8 @@ import {bootHarness} from './host_fixture.mjs';
     h.graph.events.set('ev_del', { id: 'ev_del', messageId: 1, participants: ['沈星'], backfill: { book: 'book-a', stamp: 'old', sourceDeleted: true } });
     h.graph.facts.set('f_del', { id: 'f_del', eventId: 'ev_del', messageId: 1, orderIndex: 0, content: '已删归档事实', entities: [] });
     h.graph.facts.set('f_orphan', { id: 'f_orphan', eventId: 'ev_missing', messageId: 28, orderIndex: 0, content: '孤儿事实', entities: [], supersedesFactId: 'f_no_pred' });
-    h.graph.knowledgeEdges.get('沈星').set('f_dangling', { factId: 'f_dangling', sourceType: 'ACTOR', learnedAtMsg: 2, confidence: 9 });
+    const dangling = { factId: 'f_dangling', sourceType: 'ACTOR', learnedAtMsg: 2, confidence: 9 };
+    h.graph.knowledgeEdges.get('沈星').set('f_dangling', dangling);
     h.graph.rebuildDerivedIndexes();
 
     // Check inspectTransam graphAudit includes issues & stateEvolutions
@@ -230,6 +233,12 @@ import {bootHarness} from './host_fixture.mjs';
     assert.ok(visText.includes('#25楼 · 沈星藏起密信'), 'duplicate row must display floor and content preview');
     assert.ok(visText.includes('跨楼层状态演进未串链（2 组）') && visText.includes('共 6 处') && visText.includes('#60茶馆'), '6 location changes must fold into 1 compact row');
 
+    // The deliberately unbound grant belongs to the read-only audit fixture.
+    // It must block sync. Remove just that injected row before testing writes.
+    assert.equal(resolveBestGraphSnapshot(h.graph.serialize(),null).source,'blocked');
+    assert.equal(h.graph.knowledgeEdges.get('沈星').delete('f_dangling'),true);
+    assert.equal(resolveBestGraphSnapshot(h.graph.serialize(),null).source,'local');
+
     // One-click chain single evolution group (6 locations) -> chains 5 edges, updates BOTH visual & JSON!
     const chainOneBtn = ovCard.querySelector('[data-action="chainAuditEvolution"]');
     await h.panel.dispatch('click', chainOneBtn);
@@ -237,6 +246,7 @@ import {bootHarness} from './host_fixture.mjs';
     assert.equal(jsonAfterOne.totals.stateEvolutions, 1, 'chaining 1 group must leave 1 evolution group in both visual and JSON');
     assert.equal(h.graph.facts.get('f_leg_5').supersededBy, 'f_leg_12');
     assert.equal(h.graph.facts.get('f_leg_45').supersededBy, 'f_leg_60');
+    assert.ok(h.ctx.chatMetadata.epistemic_graph_backup_v1?.graph?.facts?.length);
 
     // One-click chain ALL remaining evolution groups -> clears remaining group
     const chainAllBtn = ovCard.querySelector('[data-action="chainAllAuditEvolutions"]');
@@ -264,10 +274,13 @@ import {bootHarness} from './host_fixture.mjs';
         facts: [{ id: 'f_dup_3', content: '沈星藏起密信。' }],
         epistemicGrants: [{ npcId: '陆离', factId: 'f_dup_3', sourceType: 'WITNESS', learnedAtMsg: 25 }]
     }, { skipEmbedding: true });
+    // Repeat the original four-issue read-only check without ever storing the grant.
+    h.graph.knowledgeEdges.get('沈星').set('f_dangling', dangling);
     await h.panel.dispatch('click', h.panel.querySelector('[data-tabpanel="overview"] [data-action="auditMemory"]'));
     const review = ovCard.querySelector('[data-state="auditVisual"]');
     assert.ok(review.textContent.includes('疑似重复，保留原记录（1）'));
     assert.ok(review.textContent.includes('图谱结构异常（4）'));
+    h.graph.knowledgeEdges.get('沈星').delete('f_dangling');
     assert.ok(!review.querySelector('[data-action="resolveAuditDup"]'));
     assert.ok(h.panel.querySelector('[data-state="notice"]').textContent.includes('疑似重复 1 项'));
 

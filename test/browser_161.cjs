@@ -325,6 +325,25 @@ async function scenario(browser,width) {
             assert.match(await el(list).innerText(),/想找回/);
         }
         await tab('matrix');
+        // An immediate assertion and a settled screenshot can both miss the
+        // frame when the matrix first reserves space for a vertical rail.
+        if (width===390 && !opts.baseline) await page.evaluate(()=>{
+            const panel=document.querySelector('[data-tabpanel="matrix"]');
+            window.matrixFrameChecks=[];
+            panel.addEventListener('click', event=>{
+                const control=event.target.closest('[data-matrix-view="table"],[data-state="matrixCompare"] summary');
+                if (!control) return;
+                window.matrixFrameChecks.push(new Promise(resolve=>{
+                    const widths=[];
+                    function sample() {
+                        widths.push(panel.scrollWidth-panel.clientWidth);
+                        if (widths.length<12) requestAnimationFrame(sample);
+                        else resolve({control:control.dataset.matrixView || 'compare',widths});
+                    }
+                    requestAnimationFrame(sample);
+                }));
+            },true);
+        });
         // Page two and all-library search must both reach the oldest entry.
         const mxView=kind=>click(action('setMatrixView')+'[data-matrix-view="'+kind+'"]');
         if (!opts.baseline) assert.ok(await el('.egm-mx-cards').isVisible(),'matrix starts in cards view at every width');
@@ -568,6 +587,11 @@ async function scenario(browser,width) {
                 await showTools(true);
                 await click(state('matrixCompare')+' summary');
                 await check('longNameFilters');
+                if (width===390 && !opts.baseline) {
+                    const frames=await page.evaluate(()=>Promise.all(window.matrixFrameChecks));
+                    assert.ok(['table','compare'].every(name=>frames.some(f=>f.control===name)));
+                    assert.deepEqual(frames.filter(f=>f.widths.some(x=>x>2)),[], 'matrix must fit during transitions');
+                }
             }
         }
         await click('.egm-close');

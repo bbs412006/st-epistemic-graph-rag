@@ -78,7 +78,8 @@ function model(data) {
     }
     const edge = (a,b) => edges.get(a)?.get(b);
     const name = id => people.get(id)?.name || '';
-    return { center, people, adjacent, parent, edge, name, group, linked, islands, pending, links };
+    const captions = chartCaptions(group, name);
+    return { center, people, adjacent, parent, edge, name, captions, group, linked, islands, pending, links };
 }
 
 // Keep the full spelling in the accessible title, lookup and inspector.
@@ -96,10 +97,44 @@ function shortName(name, max=4) {
     return value;
 }
 
+// Resolve shared prefixes once per graph so names stay stable across pages.
+// Prefer a recognisable suffix (巡查员00 → 巡…00). If the ending also
+// matches, show the distinguishing part inside the name instead.
+function chartCaptions(group, name) {
+    const captions = new Map(), groups = new Map();
+    for (const id of group) {
+        const label = shortName(name(id));
+        captions.set(id, label);
+        if (!label.endsWith('…')) continue;
+        if (!groups.has(label)) groups.set(label, []);
+        groups.get(label).push(id);
+    }
+    for (const ids of groups.values()) {
+        if (ids.length < 2) continue;
+        const parts = ids.map(id => segments ? Array.from(segments.segment(name(id)), p => p.segment) : [...name(id)]);
+        let labels = parts.map(chars => chars[0] + '…' + chars.slice(-2).join(''));
+        if (new Set(labels).size < ids.length) labels = parts.map(chars => '…' + chars.slice(-3).join(''));
+        const byEnding = new Map();
+        labels.forEach((label, i) => {
+            if (!byEnding.has(label)) byEnding.set(label, []);
+            byEnding.get(label).push(i);
+        });
+        for (const same of byEnding.values()) {
+            if (same.length < 2) continue;
+            const start = parts[same[0]].findIndex((ch, i) => same.some(j => parts[j][i] !== ch));
+            if (start >= 0) for (const i of same) {
+                if (start + 2 < parts[i].length) labels[i] = '…' + parts[i].slice(start, start + 2).join('') + '…';
+            }
+        }
+        ids.forEach((id, i) => captions.set(id, labels[i]));
+    }
+    return captions;
+}
+
 function node(uid, m, id, point, mark, selected, indirect) {
     const center = id===m.center, r=center?23:16.5, y=captionY(point,center);
     const name=m.name(id), label=esc(name+(indirect?'，间接关系':''));
-    const caption=shortName(name);
+    const caption=m.captions.get(id);
     return `<g class="egm-rc-node${center?' is-center':''}${selected?' is-lit':''}${indirect?' is-indirect':''}"
             data-star="${mark}" data-rc="person" ${personAttrs(id)} role="button" aria-pressed="${selected}" aria-label="${label}" tabindex="0">
         <title>${label}</title>
@@ -594,11 +629,13 @@ class Chart {
             const indirect=id!==m.center && !m.adjacent.get(m.center).has(id);
             const previous=this.positions.get(id);
             let el=this.nodes.get(id);
-            if (!el || el.dataset.label!==m.name(id) || el.classList.contains('is-indirect')!==indirect) {
+            if (!el || el.dataset.label!==m.name(id) || el.dataset.caption!==m.captions.get(id) ||
+                el.classList.contains('is-indirect')!==indirect) {
                 el?.remove();
                 fragment.innerHTML=node(this.uid,m,id,point,this.marks.get(id),active,indirect);
                 el=fragment.firstElementChild;
                 el.dataset.label=m.name(id);
+                el.dataset.caption=m.captions.get(id);
                 nodes.append(el);
                 this.animate(el.querySelector('.egm-rc-plate'),[
                     {opacity:.45,transform:'scale(.88)'},{opacity:1,transform:'scale(1)'}

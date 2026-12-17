@@ -4,6 +4,7 @@ import {existsSync,readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import {patchFollowupReview,hasFollowupReview} from '../transam_followup_review.js';
 import {upgradeHistoryFile} from '../transam_history.js';
+import {patchSafeCandidates} from '../transam_safe_candidates.js';
 import {bootHarness} from './host_fixture.mjs';
 import {floorStamp} from '../backfill.js';
 
@@ -20,7 +21,7 @@ const preset = version => new URL('../../TRANS-AM-v1.5.0.9-haro-dev-' + version 
 const file = process.env.HARO_REVIEW_TEST_PRESET || [preset('1.9.1'),new URL('../dist/TRANS-AM-v1.5.0.9-haro.json',import.meta.url)].find(existsSync);
 const original = file && read(file);
 const before = original && script(original.includes('/* P31-haro-followups */') ? original : (await upgradeHistoryFile(original)).json);
-const source = before && patchFollowupReview(before);
+const source = original && script((await upgradeHistoryFile(original)).json);
 
 test('只转交本次覆盖且可核对的助手原句，拒绝用户输入、旧摘要、重复、跨楼和模型自授知情人', async () => {
     const rows = [...quotes,'请继续。'].map((text,floor) => ({
@@ -51,12 +52,13 @@ test('P32 核查与大总结读写一起升级，未知或改写过的实现原�
     assert.equal(hasFollowupReview(custom),false);
     if (!source) return;
     assert.ok(hasFollowupReview(source));
-    assert.ok(source.includes(helper));
+    const shipped = patchSafeCandidates('/* P32-haro-review */\n' + helper).split('\n').slice(1).join('\n');
+    assert.ok(source.includes(shipped));
     new vm.Script(source);
     assert.equal(patchFollowupReview(source),source);
     assert.equal(hasFollowupReview(source.replace('followupReview: true,','')),false);
     if (hasFollowupReview(before)) return;
-    assert.ok(patchFollowupReview(before.replaceAll('\n','\r\n'))===source.replaceAll('\n','\r\n'));
+    assert.equal(patchFollowupReview(before.replaceAll('\n','\r\n')).replaceAll('\r\n','\n'),patchFollowupReview(before));
     for (const fn of ['runBigSummary','runSingleSummaryBatch','parseBigSummary','readTaBridgeSnapshot']) {
         const edited = before.replace('function '+fn+'(', 'function '+fn+'(/* custom */');
         assert.ok(edited!==before && patchFollowupReview(edited)===edited,fn);

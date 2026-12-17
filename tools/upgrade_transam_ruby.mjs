@@ -21,11 +21,15 @@ if (start < 0 || end <= start || source.lastIndexOf('function mountRubyWriting('
 const installed = source.slice(start, end);
 const replacement = mountRubyWriting.toString().replaceAll('\r\n', '\n');
 const known = ['a213e5f2b023250cd25de1ffc7cd6305a00b1ebe50e1ac3534022b25b619497e',
-    '73bbc8ed6de0ad084a944f1b30541ae472f8a5aa00c25ecf82963df738aff863'];
+    '73bbc8ed6de0ad084a944f1b30541ae472f8a5aa00c25ecf82963df738aff863',
+    'b6d0dae79d76924d6aad0cf096db12f22b86e1f4bceff62947927ec71f86a51a'];
 if (installed !== replacement && !known.includes(createHash('sha256').update(installed).digest('hex'))) {
     throw Error('已有自定义 RUBY 函数，请手动核对改动');
 }
 script.content = upgradeRubyWriting(script.content);
+if (!script.content.replaceAll('\r\n', '\n').includes(replacement)) {
+    throw Error('已有自定义调度函数，无法成对升级，保留原始预设');
+}
 new Script(script.content, { filename: 'TRANS-AM-console.js' });
 writeFileSync(output, JSON.stringify(preset, null, 2), { flag: 'wx' });
 console.log('已校验 P16 联动函数并保存预设', output);

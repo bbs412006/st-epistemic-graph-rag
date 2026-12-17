@@ -1285,8 +1285,9 @@ ${end}`;
 
     if (joint && historyScript.content.includes('function computeHistoryCutoff(')) {
         const changes = patchHistoryHandoff(preset, value => createHash('sha256').update(value).digest('hex'));
-        if (changes.followupReady === false) report.warning = '控制台未启用 P31 的哈啰接管，已保留原未决事项逻辑。请使用配套 P32 预设。';
-        else if (changes.reviewReady === false) report.warning = '已保留自定义大总结，未启用约定与伏笔查漏。请使用配套 P32 预设。';
+        if (changes.followupReady === false) report.warning = '控制台未启用 P31 的哈啰接管，已保留原未决事项逻辑。请使用配套 P33 预设。';
+        else if (changes.reviewReady === false) report.warning = '已保留自定义大总结，未启用约定与伏笔查漏。请使用配套 P33 预设。';
+        else if (changes.safetyMissing.length) report.warning = '以下组件未完整升级至 P33，已保留自定义代码。分享前请排查凭据。' + changes.safetyMissing.join('、');
         mark('P19:history-owner', changes.historyOwnerChanged);
         mark('P19:bracket-notes', changes.regex === 'updated');
         mark('P20:continuity-prompts', changes.promptsChanged);
@@ -1294,6 +1295,10 @@ ${end}`;
             mark('P22:history-ui', changes.historyUiChanged);
             mark('P23:summary-narrative', changes.summaryChanged);
             mark('P32:followup-review', changes.reviewChanged);
+            mark('P33:play-safety', changes.safetyChanged);
+            for (const script of thScripts) {
+                if (script.content?.includes('/* P33-')) verifyScriptSyntax(script.content, script.name);
+            }
             verifyScriptSyntax(consoleScript.content, 'TRANS-AM-history-console.js');
             verifyScriptSyntax(kernelScript.content, 'TRANS-AM-history-kernel.js');
         }

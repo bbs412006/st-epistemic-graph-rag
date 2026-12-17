@@ -7,6 +7,45 @@ import { patchHistoryUi } from './transam_history_ui.js';
 import { patchHistoryMatching } from './transam_history_match.js';
 import { patchDrawFeedback, patchDrawModes, patchFoldedHistory, patchHistoryConsole, patchPublicRecaps, patchSendRecovery, patchSummaryLifecycle } from './transam_history_repair.js';
 import { patchContinuation, patchContinueEvents } from './transam_continuation.js';
+import { patchSafeConsole } from './transam_safe_console.js';
+import { patchSafeArchive } from './transam_safe_archive.js';
+import { patchSafeCandidates } from './transam_safe_candidates.js';
+import { patchSafeConsoleRouting, patchSafeKernel } from './transam_safe_kernel.js';
+import { patchSafeInput } from './transam_safe_input.js';
+import { patchSafeContinue, patchSafeDraw } from './transam_safe_actions.js';
+import { patchSafeRelations } from './transam_safe_relations.js';
+import { patchSafeSequence } from './transam_safe_sequence.js';
+import { patchSafeRegex, patchInnerReveals, patchOldAssistantCleanup } from './transam_safe_regex.js';
+
+// Apply after earlier migrations, including P32. Never replace an entire
+// user script just because a separate feature in that script is outdated.
+export function upgradePlaySafety(preset) {
+    const entries = preset.extensions.tavern_helper.scripts;
+    let changed = false;
+    const missing = [];
+    function update(id, label, patches, markers) {
+        const matches = entries.filter(s => s?.id === id && typeof s.content === 'string');
+        if (matches.length !== 1) { missing.push(label); return; }
+        const [script] = matches;
+        const next = patches.reduce((text, patch) => patch(text), script.content);
+        if (markers.some(m => !next.includes('/* P33-' + m + ' */'))) missing.push(label);
+        if (next !== script.content) {
+            changed = true;
+            script.content = next;
+        }
+    }
+    update('5e4b75d1-e2c0-450f-aef9-e743a8cf57a1', '控制台',
+        [patchSafeConsole, patchSafeArchive, patchSafeCandidates, patchSafeConsoleRouting, patchSafeSequence, patchInnerReveals],
+        ['haro-export-privacy','haro-summary-privacy','haro-safe-archive','haro-safe-candidates',
+         'haro-console-routing','haro-safe-order','haro-safe-sequence','haro-inner-reveal']);
+    update('8f4a4500-7a4d-4b2e-9c10-5ded9f424500', '通信内核',
+        [patchSafeKernel, patchSafeInput, patchOldAssistantCleanup], ['haro-safe-kernel','haro-safe-input','haro-old-assistant']);
+    update('34a14cc1-d883-4f43-ac3f-5bb7ffcd7821', '续写', [patchSafeContinue], ['safe-continue']);
+    update('634f3578-30a4-405a-a958-1f7aa2787835', '抽签', [patchSafeDraw], ['safe-draw']);
+    update('a6fb9e65-0bbd-4a2e-b079-cb3460e20550', '关系面板', [patchSafeRelations], ['haro-safe-relations']);
+    if (patchSafeRegex(preset)) changed = true;
+    return { changed, missing };
+}
 
 // Shared by the offline preset updater and the Node preset builder. Only edit
 // known anchors. No evaluation of imported scripts, uploads or preset activation.
@@ -112,7 +151,8 @@ export function patchHistoryHandoff(preset, sha256) {
         updated = patchPublicRecaps(patchFoldedHistory(updated), SUMMARY_GRAPH_REGEX);
         const draw = entries.find(s => s?.content?.includes('/* haro private draw */'));
         const nextDraw = draw && patchDrawFeedback(draw.content);
-        const repaired = patchContinueEvents(patchHistoryConsole(upgradeRubyWriting(withSummary), nextDraw));
+        const ordered = withSummary.includes('/* P31-haro-followups */') ? withSummary : upgradeRubyWriting(withSummary);
+        const repaired = patchContinueEvents(patchHistoryConsole(ordered, nextDraw));
         const previousDrawVersion = ext.transam_console.haroDrawVersion;
         const withOwner = patchFollowupContract(patchFollowupOwner(patchDrawModes(preset, patchSummaryLifecycle(repaired))));
         followupReady = hasFollowupOwner(withOwner);
@@ -141,8 +181,11 @@ export function patchHistoryHandoff(preset, sha256) {
     }
     history.content = updated;
     const trailersChanged = patchFollowupTrailers(preset);
+    const safety = ext.transam_console.presetVersion === '1.5.0.9'
+        ? upgradePlaySafety(preset) : { changed:false, missing:[] };
     return {
-        historyChanged: historyOwnerChanged || reviewChanged, historyOwnerChanged,
+        historyChanged: historyOwnerChanged || reviewChanged || safety.changed, historyOwnerChanged,
+        safetyChanged: safety.changed, safetyMissing: safety.missing,
         historyUiChanged, summaryChanged, repairChanged, followupReady, reviewReady, reviewChanged,
         regex, promptsChanged: patchNarrativePrompts(preset) || trailersChanged,
     };

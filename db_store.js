@@ -94,10 +94,22 @@ export class GraphStorage {
             const rec = await this.loadGraph('uid:' + uid);
             if (rec?.graph) {
                 if (mainChatId && rec.ownerChatId && rec.ownerChatId !== chatId) {
+                    // Renaming an existing bookmark keeps main_chat pointing at
+                    // its parent. Require the old alias and reject a destination
+                    // which already has its own independent local graph.
+                    let renamedFrom = null;
+                    if (rec.ownerChatId !== mainChatId) {
+                        const oldAlias = await this.loadGraph('alias:' + rec.ownerChatId);
+                        const destination = await this.loadGraph('alias:' + chatId);
+                        if (oldAlias?.targetUid === uid && (!destination || destination.targetUid === uid))
+                            renamedFrom = rec.ownerChatId;
+                    }
                     return {
                         graph: rec.graph,
                         uid: null,
+                        ...(renamedFrom && {renamedFrom}),
                         branchedFromUid: uid,
+                        branchedFromChatId: rec.ownerChatId,
                         needsBranchClone: true
                     };
                 }
@@ -126,6 +138,7 @@ export class GraphStorage {
                 return {
                     graph: parentGraph,
                     uid: null,
+                    branchedFromUid: parentAlias?.targetUid || null,
                     branchedFromChatId: mainChatId,
                     needsBranchClone: true
                 };

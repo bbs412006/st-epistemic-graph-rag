@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import { patchFollowupContract, patchFollowupTrailers, patchNarrativePrompts, reviseHaroRule } from '../transam_prompts.js';
-import { upgradeHistoryFile } from '../transam_history.js';
+import { upgradeHistoryFile, upgradePlaySafety } from '../transam_history.js';
 import { patchFollowupOwner } from '../transam_followups.js';
 import { patchFollowupReview } from '../transam_followup_review.js';
 import { upgradeRubyWriting } from '../transam_ruby.js';
@@ -93,8 +93,8 @@ if (process.argv[2]) {
             const cli = patchTransAmPreset(p);
             assert.equal(ui.historyChanged, true);
             assert.equal(ui.promptsChanged, true);
-            assert.deepEqual(cli.report.applied, ['P31:followups', 'P19:history-owner', 'P32:followup-review']);
-            // Apart from the prompts above only the console and kernel may change.
+            assert.deepEqual(cli.report.applied, ['P31:followups', 'P19:history-owner', 'P32:followup-review', 'P33:play-safety']);
+            // Apply the expected stock migrations independently of the CLI.
             const scripts = expected.extensions.tavern_helper.scripts;
             const kernel = scripts.find(s => s.content.includes('function taConvergeDuplicateStoryAndAuditDrafts('));
             kernel.content = patchFollowupContract(kernel.content);
@@ -102,6 +102,7 @@ if (process.argv[2]) {
             consoleScript.content = patchFollowupReview(patchFollowupContract(patchFollowupOwner(upgradeRubyWriting(consoleScript.content))));
             assert.match(consoleScript.content, /P31-haro-event-summary/);
             assert.match(consoleScript.content, /P32-haro-review/);
+            assert.deepEqual(upgradePlaySafety(expected).missing, []);
             assert.deepEqual(cli.preset, expected);
             assert.deepEqual(JSON.parse(ui.json), expected);
             assert.deepEqual(patchTransAmPreset(expected).report.applied, []);

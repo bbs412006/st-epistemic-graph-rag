@@ -87,8 +87,12 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
         out.apiFormat = rawFormat;
         out.model = String(config.model || '').trim();
         if (!out.model && !options?.allowEmptyModel) throw new Error('请填写模型名称');
-        // Explicit user opt-in: persisted credential belongs to this exact provider config.
-        if (typeof config.savedApiKey === 'string' && config.savedApiKey.trim()) out.savedApiKey = config.savedApiKey.trim();
+        // Keep the opt-out on both active connections and named profiles, even
+        // when a session-only key is absent after reopening the app.
+        if (typeof config.rememberDirect === 'boolean') out.rememberDirect = config.rememberDirect;
+        if (config.rememberDirect !== false && typeof config.savedApiKey === 'string' && config.savedApiKey.trim()) {
+            out.savedApiKey = config.savedApiKey.trim();
+        }
     }
     if (config.rememberSession === true) out.rememberSession = true;
     if (kind === 'summary' && typeof config.customSystemPrefix === 'string' && config.customSystemPrefix.trim()) {
@@ -215,9 +219,10 @@ function sessionStorageKey(id) { return 'eg_session_key_' + id; }
 function readSessionKey(id, config) {
     const mem = sessionKeys.get(id);
     if (mem) return mem;
-    if (config?.rememberSession === true && typeof sessionStorage !== 'undefined') {
+    if (config?.rememberSession === true) {
         try {
-            const stored = sessionStorage.getItem(sessionStorageKey(id));
+            // In opaque origins even reading the storage property can throw.
+            const stored = globalThis.sessionStorage?.getItem(sessionStorageKey(id));
             if (typeof stored === 'string' && stored.trim()) {
                 const trimmed = stored.trim();
                 sessionKeys.set(id, trimmed);
@@ -241,34 +246,16 @@ export function getSessionApiKey(kind, config) {
 
 export function setSessionApiKey(kind, config, key) {
     const id = keyId(kind, config);
-    if (key === undefined) {
-        if (typeof sessionStorage !== 'undefined') {
-            try {
-                if (config?.rememberSession === true) {
-                    const mem = sessionKeys.get(id);
-                    if (mem) sessionStorage.setItem(sessionStorageKey(id), mem);
-                } else {
-                    sessionStorage.removeItem(sessionStorageKey(id));
-                }
-            } catch { /* ignore */ }
-        }
-        return sessionKeys.has(id);
-    }
     const trimmed = typeof key === 'string' ? key.trim() : '';
-    if (!trimmed) {
-        if (typeof sessionStorage !== 'undefined') {
-            try { sessionStorage.removeItem(sessionStorageKey(id)); } catch { /* ignore */ }
-        }
-        return sessionKeys.delete(id);
-    }
-    sessionKeys.set(id, trimmed);
-    if (typeof sessionStorage !== 'undefined') {
-        try {
-            if (config?.rememberSession === true) sessionStorage.setItem(sessionStorageKey(id), trimmed);
-            else sessionStorage.removeItem(sessionStorageKey(id));
-        } catch { /* ignore */ }
-    }
-    return true;
+    const clear = key !== undefined && !trimmed;
+    const deleted = clear && sessionKeys.delete(id);
+    if (trimmed) sessionKeys.set(id, trimmed);
+    try {
+        const storage = globalThis.sessionStorage;
+        if (clear || config?.rememberSession !== true) storage?.removeItem(sessionStorageKey(id));
+        else if (sessionKeys.has(id)) storage?.setItem(sessionStorageKey(id), sessionKeys.get(id));
+    } catch { /* The in-memory key still works when session storage is denied. */ }
+    return clear ? deleted : sessionKeys.has(id);
 }
 
 function createAbortError(message = '操作已中止') {
@@ -370,7 +357,15 @@ async function extractSafeErrorStatus(response) {
 
 async function buildHttpError(prefix, response) {
     const tag = await extractSafeErrorStatus(response);
-    return new Error(`${prefix} (HTTP ${response.status}${tag ? ' ' + tag : ''})`);
+    const error = new Error(`${prefix} (HTTP ${response.status}${tag ? ' ' + tag : ''})`);
+    error.status = response.status;
+    if (error.status === 429) {
+        const retry = response.headers?.get?.('Retry-After')?.trim() || '';
+        const delay = /^\d+(?:\.\d+)?$/.test(retry) ? Math.ceil(Number(retry) * 1000)
+            : /^[A-Za-z]{3,9}[ ,]/.test(retry) ? Math.max(0, Date.parse(retry) - Date.now()) : NaN;
+        if (Number.isSafeInteger(delay)) error.retryAfterMs = delay;
+    }
+    return error;
 }
 
 function extractTextFromParts(content) {
@@ -651,13 +646,39 @@ export async function generateSummary(config, { systemPrompt = '', prompt = '', 
     return text;
 }
 
-export async function embedTexts(config, inputs, keyOverride, signal) {
+// A provider can omit every index and use input order. Once an index is
+// supplied the whole batch must be a permutation, including the first row.
+function decodeEmbeddingRows(rows, count, field) {
+    const invalid = (code = 'INVALID_EMBEDDINGS') => Object.assign(new Error('API 未返回有效向量'), { code });
+    if (!Array.isArray(rows) || rows.length > count) throw invalid();
+    const indexed = rows.some(row => row && Object.hasOwn(row, 'index'));
+    const vectors = new Array(count);
+    let dimension;
+    for (const [position, row] of rows.entries()) {
+        const index = indexed ? row?.index : position;
+        if (!Number.isInteger(index) || index < 0 || index >= count || vectors[index]) throw invalid();
+        const values = row?.[field];
+        if (!Array.isArray(values) || !values.length) throw invalid();
+        dimension ??= values.length;
+        if (values.length !== dimension || !values.every(Number.isFinite)) throw invalid();
+        // Finite JSON numbers can overflow or all round to zero in storage.
+        const vector = new Float32Array(values);
+        if (!vector.every(Number.isFinite) || !vector.some(value => value !== 0)) throw invalid();
+        vectors[index] = vector;
+    }
+    if (rows.length < count) throw invalid('INCOMPLETE_EMBEDDINGS');
+    return vectors;
+}
+
+export async function embedTexts(config, inputs, keyOverride, signal, timeoutMs = 90000) {
     const normalized = normalizeProviderConfig('vector', config);
     if (normalized.mode !== 'openai-compatible') return null;
     if (!Array.isArray(inputs) || !inputs.length) return [];
 
-    const format = resolveProviderApiFormat(normalized);
-    if (format === 'google') {
+    const count = inputs.length;
+    const google = resolveProviderApiFormat(normalized) === 'google';
+    let request;
+    if (google) {
         const cleanModel = stripGoogleModelPrefix(normalized.model);
         if (!cleanModel) throw new Error('请填写模型名称');
         const payload = {
@@ -667,36 +688,23 @@ export async function embedTexts(config, inputs, keyOverride, signal) {
             })),
         };
         const endpointPath = `/models/${encodeURIComponent(cleanModel)}:batchEmbedContents`;
-        const data = await googleRequest('vector', normalized, endpointPath, payload, keyOverride, signal);
-        let vectors = null;
-        if (Array.isArray(data?.embeddings)) {
-            vectors = data.embeddings.map(item => item?.values);
-        } else if (inputs.length === 1 && Array.isArray(data?.embedding?.values)) {
-            vectors = [data.embedding.values];
-        }
-        if (!Array.isArray(vectors) || vectors.length !== inputs.length) {
-            throw new Error('API 未返回有效向量');
-        }
-        return vectors.map(vector => {
-            if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) {
-                throw new Error('API 未返回有效向量');
-            }
-            return new Float32Array(vector);
-        });
+        request = active => googleRequest('vector', normalized, endpointPath, payload, keyOverride, active);
+    } else {
+        const payload = { model: normalized.model, input: inputs.slice() };
+        request = active => compatibleRequest('vector', normalized, payload, keyOverride, active);
     }
-
-    const data = await compatibleRequest('vector', normalized, { model: normalized.model, input: inputs }, keyOverride, signal);
-    const rows = Array.isArray(data?.data) ? [...data.data].sort((a, b) => (a?.index ?? 0) - (b?.index ?? 0)) : [];
-    if (rows.length !== inputs.length) throw new Error('API 未返回有效向量');
-    return rows.map(row => {
-        const vector = row?.embedding;
-        if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) throw new Error('API 未返回有效向量');
-        return new Float32Array(vector);
-    });
+    const data = await runWithAbortAndTimeout(active => {
+        if (active?.aborted) throw createAbortError();
+        return request(active);
+    }, { signal, timeoutMs, timeoutMessage: '向量接口等待超时' });
+    if (!google) return decodeEmbeddingRows(data?.data, count, 'embedding');
+    const rows = count === 1 && !Array.isArray(data?.embeddings) && data?.embedding
+        ? [data.embedding] : data?.embeddings;
+    return decodeEmbeddingRows(rows, count, 'values');
 }
 
-export async function embedText(config, text, keyOverride, signal) {
-    const vectors = await embedTexts(config, [text], keyOverride, signal);
+export async function embedText(config, text, keyOverride, signal, timeoutMs) {
+    const vectors = await embedTexts(config, [text], keyOverride, signal, timeoutMs);
     return vectors ? vectors[0] : null;
 }
 

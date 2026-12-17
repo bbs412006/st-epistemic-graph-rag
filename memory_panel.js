@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '1.9.2';
+const PANEL_VERSION = '1.9.3';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -253,6 +253,13 @@ function setApiCardExpanded(section, expanded) {
     }
 }
 
+function rememberDirectChecked(config) {
+    if (config.rememberDirect === false || config.vault) return false;
+    // Older custom configurations without a saved key may have a session key.
+    // Reopening such an account must never opt it into plaintext persistence.
+    return Boolean(config.savedApiKey || config.rememberDirect === true || config.mode !== 'openai-compatible');
+}
+
 function apiFields(kind, title, config = {}, snap = {}) {
     const vector = kind === 'vector';
     const mode = config.mode || (vector ? 'disabled' : 'tavern');
@@ -326,9 +333,10 @@ function apiFields(kind, title, config = {}, snap = {}) {
         </div>
         <label class="egm-field"><span>API Key</span><input class="text_pole" data-field="apiKey" type="password" value="" autocomplete="new-password" placeholder="已保存时留空即可；更换密钥请重新输入"></label>
         <div class="egm-api-checks">
-          <label class="egm-pref-row"><span>永久保存 API Key</span><input type="checkbox" data-field="rememberDirect" ${config.savedApiKey || !config.vault ? 'checked' : ''}></label>
+          <label class="egm-pref-row"><span>永久保存 API Key</span><input type="checkbox" data-field="rememberDirect" ${rememberDirectChecked(config) ? 'checked' : ''}></label>
           <label class="egm-pref-row"><span>清除已保存密钥</span><input type="checkbox" data-field="clearKey"></label>
         </div>
+        <p class="egm-hint-text">永久保存会将密钥明文写入酒馆设置。另存配置档会保留独立副本，清除当前密钥不会删除副本。</p>
         <p class="egm-hint-text">${vector ? '自定义接口由浏览器直连，需接口服务端支持 CORS 跨域访问。' : '自定义接口由浏览器直连，若遇 CORS 跨域限制，可改用酒馆已保存连接档。'}</p>
         <div class="egm-actions" data-state="legacyVault" ${config.vault ? '' : 'hidden'}><label class="egm-field"><span>旧加密密钥密码（仅用于迁移）</span><input class="text_pole" data-field="vaultPassphrase" type="password" autocomplete="new-password" value=""></label><button class="menu_button" type="button" data-action="vault-unlock" data-kind="${kind}">解锁旧密钥</button></div>
         <div class="egm-actions"><span data-state="keyStatus">${escapeHtml(snap.keyStatus?.[kind] || '')}</span></div>
@@ -882,7 +890,7 @@ function memoriesTabHtml() {
             <div class="egm-profile-preview" data-wb="profilePreview" aria-live="polite" hidden></div>
             <div class="egm-actions">
               <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="saveNpcProfile">保存档案</button>
-              <button class="menu_button egm-btn-sm" type="button" data-action="seedNpcProfileFromLore" title="仅针对当前角色定向读取角色附带世界书，对齐当前阶段静态骨架">从世界书同步</button>
+              <button class="menu_button egm-btn-sm" type="button" data-action="seedNpcProfileFromLore" title="读取当前角色的世界书，保留手动修订和剧情变化">从世界书同步</button>
             </div>
             <details class="egm-profile-history" data-wb="profileHistoryBox" hidden>
               <summary>查看档案变更记录</summary>
@@ -1134,7 +1142,7 @@ function backfillTabHtml(state = {}) {
       ${legacyVectorBarHtml(inspector)}
 
       <div class="egm-reindex-bar" data-state="reindexBar" ${vectorEnabled ? '' : 'hidden'}>
-        <span>已启用向量检索时，可为历史记忆补充语义向量索引</span>
+        <span data-state="reindexHint">可为历史记忆和失真传闻补齐向量</span>
         <button class="menu_button egm-btn-sm" data-action="reindex" type="button" ${!state.hasChat || state.running ? 'disabled' : ''}>为旧记忆补齐向量</button>
       </div>
     </section>`;
@@ -1906,6 +1914,9 @@ function panelHtml(state = {}) {
     </div>`;
 }
 
+// Never forward an imported key to an edited destination. Track the binding
+// only, so clearing the password input also drops the sole draft copy.
+const importedApiBindings = new WeakMap();
 function draft(kind) {
     const section = root()?.querySelector(`[data-api="${kind}"]`);
     const value = field => section?.querySelector(`[data-field="${field}"]`)?.value || '';
@@ -1919,6 +1930,13 @@ function draft(kind) {
         config.apiFormat = value('apiFormat') || 'auto';
         config.baseUrl = value('baseUrl').trim();
         config.model = value('model').trim();
+        const binding = importedApiBindings.get(section);
+        if (binding && (binding.baseUrl !== config.baseUrl || binding.apiFormat !== config.apiFormat)) {
+            section.querySelector('[data-field="apiKey"]').value = '';
+            section.querySelector('[data-field="clearKey"]').checked = true;
+            importedApiBindings.delete(section);
+            throw Error('接口地址或协议已更改，已移除导入的密钥。请核对后重新填写。');
+        }
         const key = value('apiKey');
         config.apiKey = section.querySelector('[data-field="clearKey"]')?.checked ? null : (key || undefined);
         config.rememberDirect = Boolean(section.querySelector('[data-field="rememberDirect"]')?.checked);
@@ -2104,6 +2122,13 @@ const cardMarkup = new WeakMap();
 function updateMemoryCards(list, items, html) {
     if (!list.insertBefore) { list.innerHTML = html.join(''); return; }
     const available = new Map([...list.children].map(node => [node.dataset.factCard, node]));
+    // A new page or character typically replaces all 24 cards. Parse and
+    // attach that batch once. Keep the incremental path for live edits.
+    if (!items.some(({factId}, i) => cardMarkup.get(available.get(factId)) === html[i])) {
+        list.innerHTML = html.join('');
+        for (let i = 0; i < items.length; i++) cardMarkup.set(list.children[i], html[i]);
+        return;
+    }
     const template = document.createElement('template');
     const nodes = items.map(({factId}, i) => {
         const old = available.get(factId);
@@ -2592,7 +2617,9 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             const chaps = Array.isArray(inspected?.chapters) ? inspected.chapters : [];
             chapListNode.innerHTML = chaps.length
                 ? chaps.map(ch => {
-                    const srcBadge = ch.source === 'llm' ? 'AI 精炼' : '本地凝聚';
+                    const srcBadge = ch.source === 'llm'
+                        ? (typeof ch.evidenceDigest === 'string' && ch.evidenceDigest.includes(':') ? 'AI 选摘' : '旧摘要 · 待重新凝聚')
+                        : '本地凝聚';
                     const rng = Array.isArray(ch.floorRange) ? `#${ch.floorRange[0]}-${ch.floorRange[1]}楼` : '';
                     return `<div class="egm-cmt-row">
                       <div class="egm-cmt-main" style="flex-direction:column;align-items:flex-start;gap:3px;">
@@ -3072,12 +3099,14 @@ async function saveApisFromPanel(noticeText = '✓ 接口设置已保存', onlyK
     if (onlyKind === 'summary' || onlyKind === 'vector') {
         apiDirty[onlyKind] = false;
         const section = root()?.querySelector(`[data-api="${onlyKind}"]`);
+        importedApiBindings.delete(section);
         section?.querySelectorAll('[data-field="apiKey"]').forEach(input => { input.value = ''; });
         section?.querySelectorAll('[data-field="vaultPassphrase"]').forEach(input => { input.value = ''; });
         section?.querySelectorAll('[data-field="clearKey"]').forEach(input => { input.checked = false; });
     } else {
         apiDirty.summary = false;
         apiDirty.vector = false;
+        root()?.querySelectorAll('[data-api]').forEach(section => importedApiBindings.delete(section));
         root()?.querySelectorAll('[data-field="apiKey"]').forEach(input => { input.value = ''; });
         root()?.querySelectorAll('[data-field="vaultPassphrase"]').forEach(input => { input.value = ''; });
         root()?.querySelectorAll('[data-field="clearKey"]').forEach(input => { input.checked = false; });
@@ -3313,17 +3342,21 @@ async function handleClick(event) {
         }
         if (action === 'seedNpcProfileFromLore') {
             if (!selectedNpcId || typeof actions?.seedNpcProfileFromLore !== 'function') return;
+            const targetNpc = selectedNpcId;
             button.disabled = true;
             const prevText = button.textContent;
             button.textContent = '对齐中…';
             try {
-                const res = await actions.seedNpcProfileFromLore(selectedNpcId);
+                const res = await actions.seedNpcProfileFromLore(targetNpc);
                 if (!res?.ok) {
-                    setNotice(res?.reason === 'no_lore_match' ? `未在角色附带世界书中找到「${selectedNpcId}」的对应条目` : '未能对齐世界书档案', 'warn');
+                    setNotice(res?.reason === 'no_lore_match' ? `未在角色附带世界书中找到「${targetNpc}」的对应条目` : '未能对齐世界书档案', 'warn');
+                } else if (res.preservedFields?.length) {
+                    const fields = res.preservedFields.map(key => profileLabels[key]).join('、');
+                    setNotice(`「${targetNpc}」已核对世界书，保留了档案中的${fields}`, 'ok');
                 } else if (res.changed) {
-                    setNotice(`✓ 已从 ${res.matchedCount || 1} 条世界书对齐「${selectedNpcId}」的静态骨架`, 'ok');
+                    setNotice(`✓ 已从 ${res.matchedCount || 1} 条世界书同步「${targetNpc}」的档案`, 'ok');
                 } else {
-                    setNotice(`「${selectedNpcId}」的固有档案已是最新`, 'muted');
+                    setNotice(`「${targetNpc}」的固有档案已是最新`, 'muted');
                 }
             } finally {
                 if (button.isConnected) {
@@ -3466,8 +3499,11 @@ async function handleClick(event) {
         if (action === 'deleteNpcChapter') {
             const chapterId = button.dataset.chapterId || '';
             if (!selectedNpcId || !chapterId || typeof actions?.deleteNpcChapter !== 'function') return;
-            await actions.deleteNpcChapter(selectedNpcId, chapterId);
-            setNotice('已删除该阶段结晶', 'muted');
+            const owner = selectedNpcId;
+            const quote = button.closest('.egm-cmt-row')?.querySelector('.egm-cmt-main')?.textContent?.trim();
+            if (!await confirmChange('删除阶段结晶？', `删除「${owner}」的这条阶段结晶？原始记忆和其他角色的章节都会保留。`, '删除结晶', {quote})) return;
+            const deleted = await actions.deleteNpcChapter(owner, chapterId);
+            setNotice(deleted ? '已删除该阶段结晶' : '未删除，请核对当前聊天和章节。', deleted ? 'muted' : 'warn');
             refreshMemoryPanel();
             return;
         }
@@ -3668,13 +3704,18 @@ async function handleClick(event) {
                 } else {
                     const op=action.slice('provider-'.length);
                     const name=op==='save' ? (field('providerName')?.value || '') : (field('savedProvider')?.value || '');
+                    if (op === 'delete' && name) {
+                        const label = kind === 'vector' ? '向量' : '总结';
+                        if (!await confirmChange('删除配置档？', `将删除${label}配置档「${name}」及其密钥副本。当前使用的接口和其他配置档会保留。`, '删除配置档')) return;
+                        if (field('savedProvider')?.value !== name || apiDirty[kind]) throw Error('接口选择已变化，请重新核对。');
+                    }
                     const state=await actions.manageProviderProfile(kind,op,name);
                     const select=field('savedProvider');
                     if(select) select.innerHTML='<option value="">选择配置档</option>'+state.providerProfiles.filter(p=>p.kind===kind).map(p=>`<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)}</option>`).join('');
                     if(op==='load') {
                         const cfg=state[kind+'Api'];
                         for(const key of ['mode','baseUrl','model','apiFormat','customSystemPrefix']) if(field(key)) field(key).value=cfg[key] || (key==='apiFormat'?'auto':'');
-                        for(const [key,val] of [['rememberDirect', Boolean(cfg.savedApiKey || !cfg.vault)],['clearKey',false]]) if(field(key)) field(key).checked=Boolean(val);
+                        for(const [key,val] of [['rememberDirect', rememberDirectChecked(cfg)],['clearKey',false]]) if(field(key)) field(key).checked=Boolean(val);
                         if(field('apiKey')) field('apiKey').value='';
                         updateApiVisibility(section);
                     }
@@ -3699,13 +3740,18 @@ async function handleClick(event) {
             if (field('model')) field('model').value = cfg.model || '';
             // 无论导入配置是否带 Key，都必须覆写表单输入框，避免残留上一服务商草稿凭证
             if (field('apiKey')) field('apiKey').value = cfg.apiKey || '';
-            if (field('rememberDirect')) field('rememberDirect').checked = true;
-            if (field('clearKey')) field('clearKey').checked = false;
+            // Respect the user's persistence choice. A keyless import must
+            // not inherit the current or older session key for the same URL.
+            if (field('clearKey')) field('clearKey').checked = !cfg.apiKey;
+            if (cfg.apiKey) importedApiBindings.set(section, {baseUrl:cfg.baseUrl, apiFormat:cfg.apiFormat || 'auto'});
+            else importedApiBindings.delete(section);
             updateApiVisibility(section);
             apiExpandedState.summary = true;
             setApiCardExpanded(section, true);
             apiDirty.summary = true;
-            setNotice(`✓ 已读取三红副 API（${cfg.model || cfg.baseUrl}），请点击「保存接口设置」生效`, 'ok', 5000);
+            const keyHint = !cfg.apiKey ? '未提供密钥，已勾选清除当前密钥' :
+                (field('rememberDirect')?.checked ? '密钥将以明文永久保存' : '密钥仅在当前会话使用');
+            setNotice(`✓ 已读取三红副 API。${keyHint}，请核对后点击「保存接口设置」。`, 'ok', 5000);
             refreshMemoryPanel();
             return;
         }
@@ -3729,11 +3775,15 @@ async function handleClick(event) {
                     const changed = result.historyChanged || result.historyUiChanged || result.promptsChanged || result.regex === 'updated';
                     if (changed) triggerJsonDownload(result.filename, result.json);
                     if (result.followupReady === false) {
-                        setNotice((changed ? '已导出其他更新。' : '') + '控制台与配套版本不一致，三红未决事项仍会运行。请使用配套 P32 预设。', 'warn', 10000);
+                        setNotice((changed ? '已导出其他更新。' : '') + '控制台与配套版本不一致，三红未决事项仍会运行。请使用配套 P33 预设。', 'warn', 10000);
                         return;
                     }
                     if (result.reviewReady === false) {
-                        setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义大总结。要启用约定与伏笔查漏，请使用配套 P32 预设。', 'warn', 10000);
+                        setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义大总结。要启用约定与伏笔查漏，请使用配套 P33 预设。', 'warn', 10000);
+                        return;
+                    }
+                    if (result.safetyMissing?.length) {
+                        setNotice((changed ? '已导出可升级的部分。' : '') + '未完整升级至 P33 的组件有' + result.safetyMissing.join('、') + '。已保留自定义内容，分享前请检查凭据。', 'warn', 10000);
                         return;
                     }
                     if (!changed) {
@@ -4302,9 +4352,14 @@ async function handleClick(event) {
         } else if (action === 'bindLegacyProbe' || action === 'bindLegacyForce') {
             if (!actions?.bindLegacyVectors) throw new Error('当前版本暂不支持旧向量认领');
             const force = action === 'bindLegacyForce';
+            if (apiDirty.vector) return setNotice('请先保存向量接口设置。','warn');
+            const state = actions.getState();
+            if (force && !await confirmChange('直接沿用旧向量？',
+                `将为当前聊天中维度匹配的旧向量绑定「${state.vectorApi?.model || '当前模型'}」。维度未知时会发送固定测试文本。跳过相似度校验可能导致召回错位，请仅在确认原模型相同时沿用。`,
+                '确认沿用',{danger:true})) return;
             button.disabled = true;
             try {
-                const res = await actions.bindLegacyVectors({ force });
+                const res = await actions.bindLegacyVectors({force,confirmed:force,revision:state.vectorRevision});
                 const kind = res?.noticeKind || (res?.ok ? 'ok' : (res?.status === 'mismatch' ? 'warn' : (res?.status === 'error' ? 'error' : 'muted')));
                 setNotice(res?.message || (force ? '已直接沿用当前向量空间。' : '已完成旧向量探针校验。'), kind);
             } finally {
@@ -4669,6 +4724,10 @@ function bindPanel() {
         if(target.matches('[data-field="savedProvider"], [data-field="providerName"], [data-field="vaultPassphrase"]')) return;
         const api = target.closest('.egm-api');
         if (!api) return;
+        if (target.matches('[data-field="apiKey"]')) {
+            importedApiBindings.delete(api);
+            if (target.value.trim()) api.querySelector('[data-field="clearKey"]').checked = false;
+        }
         const kind = api.dataset.api;
         if (kind === 'summary' || kind === 'vector') apiDirty[kind] = true;
         else { apiDirty.summary = true; apiDirty.vector = true; }
@@ -6238,10 +6297,10 @@ function refreshPanel(panel, state) {
     if (owner) {
         owner.hidden = !linkedFollowups;
         const notes = [];
-        if (!ta?.modules?.haroFollowups) notes.push('已隐藏旧未决提醒。请将 P31 之前的预设更新至 P32，停止旧未决事项整理。');
+        if (!ta?.modules?.haroFollowups) notes.push('已隐藏旧未决提醒。请将 P31 之前的预设更新至 P33，停止旧未决事项整理。');
         else {
             notes.push('约定与伏笔由哈啰统一管理。');
-            notes.push(ta.modules.followupReview ? '三红大总结会同时查漏。' : '升级至 P32 可启用大总结查漏。');
+            notes.push(ta.modules.followupReview ? '三红大总结会同时查漏。' : '升级至 P33 可启用大总结查漏。');
             if (s.autoCommitments === false) notes.push('自动跟进约定已关闭，约定不会自动记录和提醒。');
             const check = ta.followupImport;
             if (check) notes.push(`旧事项 ${check.total} 条，补入 ${check.applied} 条，已有或已结清 ${check.duplicates} 条，未确认 ${check.total - check.applied - check.duplicates} 条。原书保留。`);
@@ -6415,6 +6474,10 @@ function refreshPanel(panel, state) {
     const reindexBar = panel.querySelector('[data-state="reindexBar"]');
     const vectorEnabled = (state.vectorApi?.mode || 'disabled') !== 'disabled';
     if (reindexBar) reindexBar.hidden = !vectorEnabled;
+    const vectorHint = reindexBar?.querySelector('[data-state="reindexHint"]');
+    if (vectorHint) vectorHint.textContent = state.vectorMismatchCount
+        ? `${state.vectorMismatchCount} 条记忆的向量维度不匹配，暂用词法检索。请补齐向量。`
+        : '可为历史记忆和失真传闻补齐向量';
     const reindexBtn = panel.querySelector('[data-action="reindex"]');
     if (reindexBtn) reindexBtn.disabled = !state.hasChat || Boolean(state.running) || dirty;
 

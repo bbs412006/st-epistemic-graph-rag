@@ -1746,7 +1746,8 @@ const inspectIncomplete = text => {
                 assert.ok(!official(old, 'ta-execution-lock', actualLock, priorLock + '手改'));
             }
             const auto = scripts.find(s => s.content.includes('P14-continue')).content;
-            const inspect = new Function('enabled', auto.slice(auto.indexOf('const inspectIncomplete ='), auto.indexOf('const cancel =')) +
+            const from = auto.includes('function withoutQuotedExamples(') ? 'function withoutQuotedExamples(' : 'const inspectIncomplete =';
+            const inspect = new Function('enabled', auto.slice(auto.indexOf(from), auto.indexOf('const cancel =')) +
                 '\nreturn inspectIncomplete;')(() => false);
             assert.equal(inspect('<ta_zh>抵达。</ta_zh><ta_graph_delta>{"facts":[').incomplete, true);
             assert.equal(inspect('<ta_zh>抵达。</ta_zh><ta_graph_delta>{}</ta_graph_delta>').incomplete, false);
@@ -1759,9 +1760,10 @@ const inspectIncomplete = text => {
             const consoleSource = p => p.extensions.tavern_helper.scripts.find(s => s.content.includes('P14-lock-migration')).content;
             const ownerInstalled = consoleSource(patched).includes('/* P31-haro-followups */');
             const reviewInstalled = consoleSource(patched).includes('/* P32-haro-review */');
-            if (reviewInstalled) assert.deepEqual(upgrade.report.applied, []);
-            else if (ownerInstalled) assert.deepEqual(upgrade.report.applied, ['P32:followup-review']);
-            else assert.ok(upgrade.report.applied.every(tag => ['P31:followups', 'P19:history-owner', 'P20:continuity-prompts', 'P32:followup-review'].includes(tag)));
+            const safety = consoleSource(patched).includes('/* P33-haro-export-privacy */') ? [] : ['P33:play-safety'];
+            if (reviewInstalled) assert.deepEqual(upgrade.report.applied, safety);
+            else if (ownerInstalled) assert.deepEqual(upgrade.report.applied, ['P32:followup-review', ...safety]);
+            else assert.ok(upgrade.report.applied.every(tag => ['P31:followups', 'P19:history-owner', 'P20:continuity-prompts', 'P32:followup-review', ...safety].includes(tag)));
             // Run the shipped bridge readers against one intact legacy ledger.
             // Background extraction disables Slot 8 but must keep Haro as owner.
             const source = consoleSource(upgrade.preset);
@@ -1925,7 +1927,9 @@ const inspectIncomplete = text => {
         const ensureIdx = consoleCode.indexOf('const ensureUnchanged = () => {');
         const ensureEnd = consoleCode.indexOf('};', ensureIdx) + 2;
         assert.ok(ensureIdx > 0 && ensureEnd > ensureIdx);
-        const ensureSnippet = consoleCode.slice(ensureIdx, ensureEnd);
+        const swipesDecl = 'const swipes = new Map(targets.map(';
+        const swipeStart = consoleCode.lastIndexOf(swipesDecl, ensureIdx);
+        const ensureSnippet = consoleCode.slice(swipeStart >= 0 && ensureIdx - swipeStart < 120 ? swipeStart : ensureIdx, ensureEnd);
         const testEnsureFn = new Function('bigSummaryKey', 'assertSummaryChat', 'resolveThFn', 'chat', 'targets', 'bigSummaryFingerprint', 'fingerprints', 'run', `${ensureSnippet}; return ensureUnchanged;`);
         const haroHiddenRow = { message_id: 0, is_hidden: true, message: '哈罗隐藏楼', extra: { epistemic_graph_hidden: true } };
         const userHiddenRow = { message_id: 1, is_hidden: true, message: '手动隐藏楼', extra: {} };
@@ -1933,6 +1937,11 @@ const inspectIncomplete = text => {
         const fps = new Map([[0, '哈罗隐藏楼'], [1, '手动隐藏楼']]);
         const ensureOk = testEnsureFn(META, () => {}, () => () => [haroHiddenRow], [haroHiddenRow], [haroHiddenRow], fpFn, fps, {});
         assert.equal(ensureOk().length, 1, `${filename}: R2-#1 ensureUnchanged 必须放行带 epistemic_graph_hidden 且未归档的楼层`);
+        if (ensureSnippet.includes('swipes.get(')) {
+            haroHiddenRow.swipe_id = 1;
+            assert.throws(ensureOk, /目标楼层已变化/);
+            delete haroHiddenRow.swipe_id;
+        }
         const ensureManualFail = testEnsureFn(META, () => {}, () => () => [userHiddenRow], [userHiddenRow], [userHiddenRow], fpFn, fps, {});
         assert.throws(() => ensureManualFail(), /目标楼层已变化/, `${filename}: R2-#1 手动隐藏楼层仍应被 ensureUnchanged 拒绝`);
     }

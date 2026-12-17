@@ -19,6 +19,12 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
     // Do not advertise the preflight as an analysis. It must be free to
     // finish Haro's queued extraction, which would otherwise wait on itself.
     const analysisBusy = id => Boolean(analyzing && analyzing.chatId === id);
+    /* P33-haro-safe-sequence */
+    // Protocol 2 implementations may ignore abort(). Once this writing job
+    // expires its read-only result is unusable, but the same provider must
+    // never get a second request until its own promise has settled.
+    const draining = new WeakMap();
+    analysisBusy.expired = writer => draining.has(writer);
     function release(job) {
         if (analyzing !== job) return;
         analyzing = null;
@@ -125,14 +131,16 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         get('trace').textContent = audit || '开启协同并生成一次正文后，可在此查看用量、筛选原因与实际加入的写作参考。';
         get('every').disabled = !preferences.enabled || !!state.manualOnly;
         for (const [key] of sections) get(key).checked = preferences.keys.includes(key);
-        get('run').disabled = !!(state.error || pending || analyzing || state.running);
+        const expired = draining.has(api());
+        get('run').disabled = !!(state.error || pending || analyzing || state.running || expired);
         get('run').textContent = pending ? '分析中…' : '分析当前剧情';
         get('clear').disabled = !saved && !pending && !timer && !resume;
         const text = content();
         const ready = !state.error && preferences.enabled && text;
         page.dataset.ready = ready ? 'yes' : 'no';
         get('status').textContent = state.error || (pending && pending !== analyzing ? '正在核验图谱' :
-            pending ? '正在读取公开剧情' : state.running || analyzing ? 'RUBY 正忙' : ready ? '下一次生成可用' :
+            pending ? '正在读取公开剧情' : expired ? '上次分析已超时，等待 RUBY 结束请求' :
+            state.running || analyzing ? 'RUBY 正忙' : ready ? '下一次生成可用' :
             preferences.enabled ? '等待可用的分析' : '仅预览');
         get('preview').textContent = text || (saved ? '勾选有内容的参考项即可预览。' : '点击「分析当前剧情」，在这里检查候选建议。');
         get('source').textContent = saved ? (Number.isInteger(saved.throughFloor) ? '分析至 #' + saved.throughFloor :
@@ -146,7 +154,7 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         bindChat();
         const w = api();
         const state = status();
-        if (!w || pending || analyzing || state.error || busy() || state.running || graphBusy() ||
+        if (!w || pending || analyzing || draining.has(w) || state.error || busy() || state.running || graphBusy() ||
             summaryPhase() === 'waiting' || (automatic && (state.manualOnly || summaryPhase() === 'failed'))) {
             note = state.error || '分析暂不可用，请稍后重试。';
             refresh();
@@ -163,11 +171,22 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
             tail?.mes === text && (tail?.swipe_id ?? 0) === swipe;
         const watch = (ms, reason) => {
             host.clearTimeout(job.watch);
+            job.deadline = Date.now() + ms;
+            job.timeoutReason = reason;
             job.watch = host.setTimeout(() => {
+                if (analyzing === job) draining.set(w, job);
                 if (pending === job) clear(reason);
                 release(job);
                 refresh();
             }, ms);
+        };
+        // A suspended WebView can deliver a completed promise before the
+        // overdue timer. Check elapsed time again before consuming a result.
+        const accept = () => {
+            if (!current()) return false;
+            if (Date.now() < job.deadline) return true;
+            clear(job.timeoutReason);
+            return false;
         };
         pending = job;
         note = '';
@@ -177,7 +196,7 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
             if (typeof bridge?.prepareAnalysis === 'function') {
                 watch(121000, '等待建图超时，已跳过本轮分析。');
                 const ready = await bridge.prepareAnalysis(state.chatId);
-                if (!current()) return;
+                if (!accept()) return;
                 const live = status();
                 if (!ready || busy() || graphBusy() || live.error || live.running || live.chatId !== state.chatId ||
                     summaryPhase() === 'waiting' || (automatic && (live.manualOnly || summaryPhase() === 'failed'))) {
@@ -192,7 +211,7 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
                 if (analyzing === job) watch(180000, 'RUBY 分析超时，已跳过本轮。');
             });
             const result = await w.analyze({automatic, protocol: 2, signal: job.controller?.signal});
-            if (!current()) return;
+            if (!accept()) return;
             if (busy() || graphBusy() || status().error || summaryPhase() === 'waiting') throw Error('剧情或图谱已变化。');
             if (!result.support || result.chatId !== state.chatId || !result.isCurrent()) throw Error('来源已变化，请重新分析。');
             saved = result;
@@ -210,6 +229,7 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
             }
         } finally {
             host.clearTimeout(job.watch);
+            if (draining.get(w) === job) draining.delete(w);
             release(job);
             if (pending === job) {
                 pending = null;
@@ -347,6 +367,11 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
             const phase = summaryPhase();
             if (phase === 'failed' || Date.now() >= deadline || ++checks > 300) {
                 note = '前置任务未完成，已跳过本轮自动分析。';
+                refresh();
+                return;
+            }
+            if (draining.has(currentApi)) {
+                note = '本轮因上次请求超时而跳过自动分析。RUBY 空闲后可手动分析。';
                 refresh();
                 return;
             }
@@ -621,8 +646,12 @@ export function createHaroSummaryOrder() {
         // A manual RUBY analysis can also have started outside this tab.
         // Observing it must not make Haro wait for its own preflight.
         try {
-            const state = host.__rubyHaro__?.writing?.status?.();
-            return Boolean(state?.chatId === id && state?.running);
+            /* P33-haro-safe-order */
+            const writer = host.__rubyHaro__?.writing;
+            const state = writer?.status?.();
+            // Only a timed-out call owned by this bridge is safe to ignore.
+            // Unrelated manual RUBY work still owns its normal lock.
+            return Boolean(state?.chatId === id && state?.running && !host.__taRubyAnalysisBusy?.expired?.(writer));
         } catch { return false; }
     }
     function locked() {
@@ -731,7 +760,8 @@ export function upgradeFollowupOrder(source) {
     if (!installed) return null;
     const current = createHaroSummaryOrder.toString().replaceAll('\r\n', '\n');
     if (installed === current) return source;
-    return stamp(installed) === '6213:267077323' ? source.replace(installed, () => current) : null;
+    const stock = source.includes('/* P31-haro-followups */') ? '6462:4097514916' : '6213:267077323';
+    return stamp(installed) === stock ? source.replace(installed, () => current) : null;
 }
 
 function upgradeSummaryOrder(source) {
@@ -772,9 +802,21 @@ export function upgradeRubyWriting(raw) {
     const start = source.indexOf('function mountRubyWriting(', begin);
     const end = source.indexOf('})({\n    host, doc, ctx,', start) + 1;
     if (begin < 0 || start <= begin || end <= start || end > source.indexOf('/* end P16-ruby-writing */', start) ||
-        start !== source.lastIndexOf('function mountRubyWriting(')) return raw;
+        source.split('function mountRubyWriting(').length !== 2) return raw;
     const installed = source.slice(start, end);
     const replacement = mountRubyWriting.toString().replaceAll('\r\n', '\n');
+    // Both the standalone updater and the preset migration need to replace
+    // the pair atomically. P30 used a different order function from P31/32.
+    if (stamp(installed) === '30281:687426897') {
+        if (source.split('function createHaroSummaryOrder(').length !== 2 ||
+            source.split('summaryPhase: haroSummaryOrder.phase,').length !== 2 ||
+            !source.includes('  rubyWriting = (function mountRubyWriting(')) return raw;
+        const upgraded = upgradeFollowupOrder(source);
+        if (!upgraded) return raw;
+        const output = upgraded.replace(installed, () => replacement);
+        return raw.includes('\r\n') ? output.replaceAll('\n', '\r\n') : output;
+    }
+    if (source.includes('/* P31-haro-followups */')) return raw;
     if (installed !== replacement && !['23255:814846269', '26503:3086970195'].includes(stamp(installed))) return raw;
     const output = upgradeSummaryOrder(source.slice(0, start) + replacement + source.slice(end));
     if (output === source) return raw;

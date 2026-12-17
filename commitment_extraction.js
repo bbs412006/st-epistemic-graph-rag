@@ -24,6 +24,13 @@ export function isNewPromise(value) {
     return agreed.test(text(value));
 }
 
+// A statement that someone might, will, or is said to have performed an
+// action is not proof of the action. Inspect the surrounding sentence too.
+export function unconfirmedOutcome(value) {
+    return uncertain.test(value) || denied.test(value) ||
+        /尚未|仍未|并未|从未|未[曾归送收结查揭破弄解]|拒不|不肯|转述|转告|声称|自称|推测|否认|辟谣|催促|请求|命令|要求|将[归交还送查揭破]|会[归交还送查揭破]|明[天日晨早晚夜]|次日|翌日|后天|下周|改天|稍后|待[查归交还]|打算|试图|准备|希望|计划|\b(?:will|tomorrow|denied|refused|reported|claims?)\b/iu.test(value);
+}
+
 function supportedAction(action, quote, prose) {
     if (quote.length < 4 || quote.length > 1000 || /[<>]/.test(quote)) return false;
     const i = prose.indexOf(quote);
@@ -43,12 +50,13 @@ function supportedAction(action, quote, prose) {
     if (action === 'inform') return communicated.test(quote);
     if (action === 'reschedule') return changed.test(quote) && !cancelled.test(sentence);
     // "取消了明晚的约定" is an action now, "明晚再取消" is a plan.
-    const future = /明天|明日|明晚|后天|下周|\btomorrow\b/iu;
+    const future = /明天|明日|明晚|明早|明晨|明夜|后天|下周|\btomorrow\b/iu;
     if (action === 'cancel') return cancelled.test(quote) && !future.test(sentence.slice(0, sentence.search(cancelled)));
     if (future.test(sentence)) return false;
     if (action === 'breach') return breached.test(quote);
     if (cancelled.test(sentence) || breached.test(sentence) || changed.test(sentence)) return false;
     if (action === 'progress') return progressing.test(quote);
+    if (unconfirmedOutcome(claim)) return false;
     if (action === 'partial') return partial.test(quote) && (done.test(claim) || /交了|还了|付了|送了|做了/.test(claim));
     if (agreed.test(sentence) && !/兑现|履行|完成|如约|按约|按照约定|按承诺|已[经把将交付归]/.test(sentence)) return false;
     return done.test(quote) && !partial.test(sentence) &&
@@ -59,6 +67,68 @@ function names(graph, id) {
     const p = graph.personas.get(id);
     if (p) return [p.name, ...array(p.aliases)].filter(n => n && !graph.npcs.has(n));
     return unique([id, graph.npcs.get(id)?.name, ...array(graph.getUniqueAliasesForNpc?.(id))]);
+}
+
+const handover = /交还|归还|送还|还给|交给|交到|交付|交出|递给|递交|送到|送给|送达|送回|\b(?:delivered|returned|gave|handed)\b/iu;
+const observing = /目击|目睹|看着|看到|看见|发现|听见|听到|得知|注意到|确认|见证|获悉|旁观|见到|\b(?:saw|watched|witnessed)\b/iu;
+const clause = s => s.split(observing).at(-1).trim();
+
+// Preserve the whole noun phrase rather than reducing 铜钥匙 and 银钥匙
+// to the same keyword. Ignore any recipient after the object.
+export function deliveryObject(passage) {
+    const line = text(passage).replace(/[。！？.!?]$/u, '');
+    const before = /(?:把|将)([\p{L}\p{N}]{2,10}?)(?=交还|归还|送还|还给|交给|交到|交付|交出|递给|送回)/u.exec(line);
+    const match = before || /(?:交还|归还|交付|送还|交出|取回|送回)([\p{L}\p{N}]{2,10}?)(?=给|$)/u.exec(line);
+    if (!match || /^(?:给|到|了|并|剩|所有|全部|这个|那个|一下|它们)/u.test(match[1])) return '';
+    return match[1];
+}
+
+function handedOver(object, quote) {
+    const at = quote.indexOf(object);
+    if (at < 0) return false;
+    const left = quote.slice(0,at), right = quote.slice(at + object.length);
+    // “把钥匙的照片交给…” and “归还了钥匙的复制品” concern another object.
+    if (/^(?:的|照片|图片|副本|复制品|模型|仿品|样本|线索|图纸|消息)/u.test(right)) return false;
+    const verb = handover.exec(left);
+    if (verb) {
+        const middle = left.slice(verb.index + verb[0].length);
+        return /^(?:了|给|一半|部分|一部分|第一批|第一份|首批|全部|这把|那把|那封|这封|一把|一封|\s|\bthe\b)*$/iu.test(middle) ||
+            /^(?:交给|还给|递给|送给)了?[\p{L}]{1,8}$/u.test(verb[0]+middle);
+    }
+    return /^(?:已经|已|亲手|如约|正式|当面|全部|也|又|都|终于|一并|直接|先|当场|\s)*(?:交还|归还|送还|还给|交给|交到|交付|交出|递给|递交|送到|送给|送达|送回)/u.test(right);
+}
+
+// The witness list identifies who can learn the result. It says nothing
+// about who owed the action. Recover that direction from the original terms.
+function matchesPerformance(graph, commitment, quote, context, action) {
+    const origin = graph.commitments.get(commitment.id)?.history?.[0] || commitment;
+    const prior = origin.quote || origin.content;
+    const agreement = prior.search(agreed);
+    const start = clause(agreement < 0 ? prior : prior.slice(0,agreement));
+    const speakers = start.split(/[向对给把将]/u)[0];
+    const named = unique([...origin.knowers, ...array(origin.withNpcs)].flatMap(id=>names(graph,id))
+        .concat([...graph.npcs.keys()].filter(name=>speakers.includes(name))));
+    const actors = named.filter(n => speakers.includes(n));
+    const transfer = handover.test(origin.content) || handover.test(prior);
+    const predicate = transfer ? handover : done;
+    const position = quote.search(predicate);
+    if (position < 0) return false;
+    const performer = clause(quote.slice(0,position)).split(/把|将|向|替|让|请/u)[0];
+    const dialogue = context.length === 1 && graph.activePersonaId && /^我/.test(performer) && quote.includes('你');
+    if (actors.length && !actors.some(name=>performer.includes(name)) && !dialogue) return false;
+    if (!transfer) {
+        if (/见面|碰面|会合|赴约/u.test(origin.content)) return /见了面|见面了|见到了|碰面|会合|赴约/u.test(quote);
+        return true;
+    }
+    const object = deliveryObject(prior) || deliveryObject(origin.content);
+    if (object) {
+        const objects = action === 'partial' ? object.split(/[和与及、]/u) : [object];
+        if (!objects.some(o=>o.length >= 2 && handedOver(o, quote))) return false;
+    }
+    if (!object && origin.triggerItems?.length && !origin.triggerItems.some(item=>handedOver(item,quote))) return false;
+    const recipient = prior.match(/(?:交给|还给|给|递给|送给)了?([\p{L}·]{1,12}?)(?:了)?[。！？.!?]?$/u)?.[1];
+    if (recipient && !quote.includes('给'+recipient) && !quote.includes('给了'+recipient)) return false;
+    return true;
 }
 
 function groundedPerson(graph, id, quote, fact, floor, context, action) {
@@ -248,6 +318,7 @@ export function applyCommitmentChanges(graph, changes, {
 
         const c = findTarget(graph, rows, action, id, knowers, fields, quote);
         if (!c) continue;
+        if ((action === 'fulfill' || action === 'partial') && !matchesPerformance(graph,c,quote,context,action)) continue;
         let patch = {};
         if (action === 'inform') {
             knowers = informed(graph,c,knowers,floor,quote,fact);

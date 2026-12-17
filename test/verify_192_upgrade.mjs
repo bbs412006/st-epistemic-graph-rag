@@ -3,7 +3,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { Script } from 'node:vm';
 import { patchTransAmPreset } from '../tools/transam_bridge_patch.mjs';
-import { upgradeHistoryFile } from '../transam_history.js';
+import { upgradeHistoryFile, upgradePlaySafety } from '../transam_history.js';
+import { patchFollowupReview } from '../transam_followup_review.js';
 
 const marker = '/* P32-haro-review */';
 const read = path => JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
@@ -47,7 +48,7 @@ if (process.env.HARO_P31_TEST_PRESET || process.argv[2] || existsSync(legacy)) {
     const original = consoleOf(p31).content;
     assert.ok(original.includes('/* P31-haro-followups */') && !original.includes(marker));
 
-    test('P31 只升级控制台的复核流程，命令行、面板及二次导入完全一致', async () => {
+    test('P31 经复核和安全升级，命令行、面板及二次导入完全一致', async () => {
         const cli = patchTransAmPreset(p31);
         const ui = await upgradeHistoryFile(JSON.stringify(p31));
         assert.equal(ui.followupReady, true);
@@ -56,14 +57,16 @@ if (process.env.HARO_P31_TEST_PRESET || process.argv[2] || existsSync(legacy)) {
         assert.equal(ui.historyChanged, true);
         assert.equal(ui.promptsChanged, false);
         assert.equal(cli.report.warning, undefined);
-        assert.deepEqual(cli.report.applied, ['P32:followup-review']);
+        assert.deepEqual(cli.report.applied, ['P32:followup-review','P33:play-safety']);
+        assert.deepEqual(ui.safetyMissing, []);
         assert.equal(ui.json, JSON.stringify(cli.preset, null, 2));
         const code = consoleOf(cli.preset).content;
         new Script(code);
         assert.equal(code.split(marker).length, 2);
-        const restored = structuredClone(cli.preset);
-        consoleOf(restored).content = original;
-        assert.deepEqual(restored, p31);
+        const expected = structuredClone(p31);
+        consoleOf(expected).content = patchFollowupReview(original);
+        upgradePlaySafety(expected);
+        assert.deepEqual(cli.preset, expected);
         const next = await upgradeHistoryFile(ui.json);
         assert.equal(next.json, ui.json);
         assert.equal(next.reviewChanged, false);
@@ -82,10 +85,14 @@ if (process.env.HARO_P31_TEST_PRESET || process.argv[2] || existsSync(legacy)) {
         assert.equal(ui.followupReady, true);
         assert.equal(ui.reviewReady, false);
         assert.equal(ui.reviewChanged, false);
-        assert.deepEqual(JSON.parse(ui.json),custom);
+        const expected = structuredClone(custom);
+        upgradePlaySafety(expected);
+        assert.deepEqual(JSON.parse(ui.json),expected);
+        assert.ok(consoleOf(expected).content.includes('function parseBigSummary(/* custom */'));
+        assert.ok(ui.safetyMissing.includes('控制台'));
         const cli = patchTransAmPreset(custom);
-        assert.match(cli.report.warning, /查漏.*P32/);
-        assert.deepEqual(cli.report.applied,[]);
-        assert.deepEqual(cli.preset,custom);
+        assert.match(cli.report.warning, /查漏.*P33/);
+        assert.deepEqual(cli.report.applied,['P33:play-safety']);
+        assert.deepEqual(cli.preset,expected);
     });
 }

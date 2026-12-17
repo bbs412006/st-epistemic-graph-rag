@@ -71,6 +71,10 @@ function chapterEvidence(graph, npcId, factId, floor) {
 function chapterVisible(ch, graph, npcId, floor) {
     if (!ch?.summary?.trim?.() || !Array.isArray(ch.floorRange) || ch.floorRange[1] > floor ||
         ch.maxLearnedAtMsg > floor) return false;
+    // Old free-form AI summaries were never checked against their sources.
+    // Keep the stored chapter for inspection, but allow re-consolidation.
+    if (ch.source === 'llm' && (!graph || !npcId || typeof ch.evidenceDigest !== 'string' ||
+        !/^[a-f0-9]{8}:\d+(?:,\d+){0,5}$/.test(ch.evidenceDigest))) return false;
     if (!graph || !npcId) return true;
     if (!ch.factIds?.length) return !ch.evidenceDigest;
     const items = [];
@@ -80,6 +84,12 @@ function chapterVisible(ch, graph, npcId, floor) {
         // Legacy summaries have no proof of which version they compressed.
         if (!ch.evidenceDigest && graph.knowledgeEdges?.get(npcId)?.get(id)?.history?.length) return false;
         items.push(item);
+    }
+    if (ch.source === 'llm') {
+        const [digest, indexes] = ch.evidenceDigest.split(':');
+        if (digest !== evidenceDigest(items)) return false;
+        const rebuilt = selectedExcerpts(items, indexes.split(',').map(Number));
+        return Boolean(rebuilt && rebuilt.title === ch.title && rebuilt.summary === ch.summary);
     }
     return !ch.evidenceDigest || evidenceDigest(items) === ch.evidenceDigest;
 }
@@ -190,6 +200,28 @@ export function planNpcChapterCandidates(graph, npcId, {
     });
 }
 
+function excerpt(item) {
+    const label = item.sourceType === 'INFERRED' ? '推测'
+        : item.distorted || item.sourceType === 'RUMOR_FALSE' ? '未经证实的传闻'
+        : item.sourceType === 'HEARSAY' ? '听闻' : '';
+    return label ? `【${label}】${item.visibleText}` : item.visibleText;
+}
+
+// The model chooses row numbers only. Neither a title nor any prose from
+// its response is allowed into the chapter, even with valid citations.
+function selectedExcerpts(items, picks) {
+    if (!Array.isArray(picks) || !picks.length || picks.length > 6 ||
+        picks.some(i => !Number.isInteger(i) || i < 1 || i > items.length)) return null;
+    const indexes = [...new Set(picks)].sort((a, b) => a - b);
+    const lines = [];
+    for (const i of indexes) {
+        const text = excerpt(items[i - 1]);
+        if (text && !lines.includes(text) && [...lines, text].join(' ').length <= 260) lines.push(text);
+    }
+    if (!lines.length) return null;
+    return { indexes, title: `阶段摘录（${lines.length} 条）`, summary: lines.join(' ') };
+}
+
 /**
  * 零 API 成本本地启发式阶段结晶（严格仅拼接当前角色可见事实文本，绝不引入任何外部信息）。
  */
@@ -215,8 +247,9 @@ export function heuristicConsolidateChapter(npcId, candidate) {
     for (const { it, idx } of scored) {
         const norm = it.visibleText.replace(/[。！!？?；;，,\s]+/g, '');
         if (!norm || seenText.has(norm)) continue;
-        const seg = it.visibleText.slice(0, 56);
-        if (picked.length >= 6 || (picked.length >= 3 && totalLen + seg.length > 210)) break;
+        const seg = excerpt(it);
+        if (picked.length >= 6) break;
+        if (totalLen + seg.length > 230) continue;
         seenText.add(norm);
         picked.push({ idx, seg });
         totalLen += seg.length + 2;
@@ -252,16 +285,14 @@ export function buildChapterConsolidationMessages(npcId, candidate) {
     const [startFloor = 0, endFloor = 0] = Array.isArray(candidate?.floorRange) ? candidate.floorRange : [0, 0];
     const items = Array.isArray(candidate?.items) ? candidate.items : [];
     const sys = [
-        `你是角色主观记忆结晶器。请仅从「${npcId}」本人的主观认知视角，把下方提供的 #${startFloor}-${endFloor} 楼已知事实压缩为一段精炼的阶段记忆概要。`,
-        '硬性铁律：',
-        '1. 只能使用下方列出的事实内容，严禁补充、推测或揭露该角色未获知的真相。',
-        '2. 若某条事实标注为「失真/传闻」，必须原样保留该角色当时的误解或听闻认知，绝不能用上帝视角纠偏。',
-        '3. 输出精炼中文：title 不超过 20 字，summary 不超过 180 字，按事件先后串联关键转折与未决线索。',
-        '4. 仅输出一个纯 JSON 对象，不要代码块或额外解释：{"title":"","summary":""}'
+        `从「${npcId}」本人的视角，在 #${startFloor}-${endFloor} 楼已知记忆中挑选 1 至 6 条关键记录。`,
+        '优先保留情节转折、关系变化和未决线索，避免重复，所选原文合计尽量不超过 240 字。',
+        '只输出 JSON 对象 {"picks":[1,3]}。数字是每行开头的序号，从 1 开始。不要使用楼号，不要生成标题或摘要。'
     ].join('\n');
 
     const lines = items.map((it, i) => {
-        const tag = it.distorted ? '失真传闻' : (it.sourceType === 'ACTOR' ? '亲历' : (it.sourceType === 'HEARSAY' ? '听闻' : '目击'));
+        const tag = it.sourceType === 'INFERRED' ? '推测' : it.distorted ? '失真传闻'
+            : it.sourceType === 'ACTOR' ? '亲历' : it.sourceType === 'HEARSAY' ? '听闻' : '目击';
         return `${i + 1}. [#${it.floor}楼${it.storyTime ? ` ${it.storyTime}` : ''} | ${tag}] ${it.visibleText}`;
     }).join('\n');
 
@@ -286,18 +317,29 @@ export function parseChapterConsolidationResponse(rawText, candidate) {
         return null;
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const summary = sanitizeChapterText(parsed.summary, 260);
-    if (!summary || summary.length < 6) return null;
+    const items = candidate?.items;
+    if (!Array.isArray(items) || !items.length) return null;
+    let picks = parsed.picks;
+    if (picks === undefined && typeof parsed.summary === 'string') {
+        // Legacy providers may still return prose. Only a complete copied
+        // source or an exact identifier can nominate a row for local replay.
+        const ids = text => (text.match(/[a-zA-Z0-9_-]{6,}/g) || []).filter(id => /\d/.test(id) && /[a-z]/i.test(id));
+        const cited = new Set(ids(parsed.summary));
+        picks = items.flatMap((item, i) =>
+            parsed.summary.includes(item.visibleText) || ids(item.visibleText).some(id => cited.has(id))
+                ? [i + 1] : []).slice(0, 6);
+    }
+    const selection = selectedExcerpts(items, picks);
+    if (!selection) return null;
     const [startFloor = 0, endFloor = 0] = Array.isArray(candidate?.floorRange) ? candidate.floorRange : [0, 0];
-    const title = sanitizeChapterText(parsed.title, 44) || `第${startFloor}-${endFloor}楼阶段记忆`;
     return {
         id: candidate.id,
-        evidenceDigest: candidate.evidenceDigest,
+        evidenceDigest: `${candidate.evidenceDigest}:${selection.indexes.join(',')}`,
         floorRange: [startFloor, endFloor],
         maxLearnedAtMsg: Number.isInteger(candidate?.maxLearnedAtMsg) ? candidate.maxLearnedAtMsg : endFloor,
         storyTimeRange: candidate.storyTimeRange || [],
-        title,
-        summary,
+        title: selection.title,
+        summary: selection.summary,
         factIds: Array.isArray(candidate?.factIds) ? [...candidate.factIds] : [],
         source: 'llm'
     };

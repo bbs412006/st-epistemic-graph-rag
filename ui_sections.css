@@ -130,6 +130,8 @@
 }
 #eg-memory-panel [data-state="matrixCompare"] > summary {
     display:flex; gap:6px; align-items:center; list-style:none; min-height:32px;
+    /* Leave space for the arrow's corners halfway through its quarter turn. */
+    padding-inline-end:4px;
 }
 #eg-memory-panel [data-state="matrixCompare"] > summary::-webkit-details-marker { display:none }
 #eg-memory-panel .egm-mx-query { grid-template-columns:repeat(2,minmax(0,1fr)) }

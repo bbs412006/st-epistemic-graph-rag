@@ -502,10 +502,14 @@ function itemHolders(entry, item) {
 
 // A log is a historical trace, not an authority to restore knowledge. Match
 // both the version used in that request and the still-visible current version.
-function matchingFact(graph, entry, item, npc) {
+function matchingFact(graph, entry, item, npc, runnerUp = false) {
     const fact = graph.facts.get(item.factId);
     if (!fact || fact.messageId !== item.messageId || graph.isFactSourceDeleted?.(fact)) return null;
-    const matches = edge => edge && !edge.forgotten && (edge.distortedContent || fact.content) === item.effectiveText;
+    const matches = edge => {
+        if (!edge || edge.forgotten) return false;
+        const visible = edge.distortedContent || fact.content;
+        return (runnerUp ? clipText(visible, 220) : visible) === item.effectiveText;
+    };
     const current = graph.knowledgeAt ? graph.knowledgeAt(npc, item.factId) : graph.knowledgeEdges.get(npc)?.get(item.factId);
     if (!matches(current)) return null;
     if (graph.knowledgeAt && !matches(graph.knowledgeAt(npc, item.factId, entry.retrievalMsgId ?? entry.floor))) return null;
@@ -867,6 +871,31 @@ export function createMemoryLogStore({
         hasCompletedReply(chatId, logId, chat, stamp) {
             const entry = loadChat(chatId).find(e => e.id === logId && e.kind === 'recall');
             return Boolean(entry?.replyStamp && entry.deliveryStatus !== 'failed' && this.matchesBranch(entry, chat, stamp));
+        },
+        // A historical grade remains visible, but only the selected reply
+        // can train the same character's still-current version of each fact.
+        feedbackTargets(entry, graph) {
+            const targets = new Map();
+            for (const item of entry.items) {
+                const npc = entry.isSceneMode ? item.npcId : entry.speaker;
+                if (npc && !npc.includes('::') && !item.factId.includes('::') && matchingFact(graph, entry, item, npc)) {
+                    targets.set(itemMarkKey(item, entry.isSceneMode), {npc, id:item.factId});
+                }
+            }
+            const runners = new Map();
+            for (const item of entry.runnerUpCandidates) {
+                const npc = entry.isSceneMode ? item.npcId : entry.speaker;
+                if (npc && !npc.includes('::') && !item.factId.includes('::') && matchingFact(graph, entry, item, npc, true)) {
+                    runners.set(`${npc}::${item.factId}`, {npc, id:item.factId});
+                }
+            }
+            return {targets, runners};
+        },
+        hasFeedbackOp(entry) {
+            // Pre-receipt versions saved the log ID after a successful write.
+            return entry.aiEval?.status === 'done' && loadChat(entry.chatId).some(op =>
+                op.kind === 'op' && op.opType === 'judge_feedback' && op.stats?.logId === entry.id &&
+                op.ts >= entry.aiEval.evaluatedAt);
         },
         verifiedRecalls(chatId, chat, stamp, graph, onlyLogId = '') {
             const cid = String(chatId || '').trim();

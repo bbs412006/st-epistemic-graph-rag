@@ -101,7 +101,10 @@ export function commitmentTimeStage(triggerTime, createdStoryTime, currentStoryT
         if (/[:点时]|\d+分/.test(when)) return when === now && /[子丑寅卯辰巳午未申酉戌亥]时/.test(when) ? 'due' : '';
         return days === 0 ? 'due' : days > 0 ? 'late' : '';
     }
-    if (days > 0) return 'late';
+    // A precise 23:45 appointment is still due at 00:14 the next day.
+    // Keep day-only behaviour when the entire grace window is on one date.
+    const deadline = target.end + (target.exact ? 29 : 0);
+    if (days * 1440 > deadline) return 'late';
     if (days < -1) return '';
     const current = clock(now);
     if (!current) return '';
@@ -109,7 +112,6 @@ export function commitmentTimeStage(triggerTime, createdStoryTime, currentStoryT
     const end = current.end + days * 1440;
     // Clock appointments get a half-hour window. A period label only counts
     // if its whole range fits, e.g. "晚上" cannot establish that 20:00 has passed.
-    const deadline = target.end + (target.exact ? 29 : 0);
     if (start > deadline) return 'late';
     if (start >= target.start && end <= deadline) return 'due';
     if (start >= target.start - 60 && end < target.start) return 'near';
