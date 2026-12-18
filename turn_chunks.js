@@ -1,4 +1,5 @@
 import { npcGrantVerifier } from './npc_evidence.js';
+import { findQuoteSpan, includesQuote } from './quote_match.js';
 
 // Keep each call inside the existing silent extraction prompt limits. Offsets
 // count UTF-16 code units, like String.slice and the local evidence checks.
@@ -140,7 +141,7 @@ function proofKey(fact, location) {
 // An overlap may contain a richer rendering of the same state or clue.
 // Combine optional fields only when there is no conflicting observation.
 function sameObservation(current, prior, passage, literal) {
-    if (!prior || !passage.includes(literal) || !passage.includes(prior.literal)) return false;
+    if (!prior || !includesQuote(passage, literal) || !includesQuote(passage, prior.literal)) return false;
     for (const key of ['state','narrative']) {
         if (current[key] && prior.fact[key] && JSON.stringify(current[key]) !== JSON.stringify(prior.fact[key])) return false;
     }
@@ -241,16 +242,22 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null } = 
         }
         const quotes = new Map();
         for (const g of [...grants, ...list(p.personaGrants)]) {
-            if (text(g?.quote).trim() && prose.includes(g.quote)) quotes.set(ref(g.factId), g.quote);
+            const span = text(g?.quote).trim() && findQuoteSpan(prose, g.quote);
+            if (span) quotes.set(ref(g.factId), span.matched);
         }
         for (const [seq, source] of facts.entries()) {
             if (!text(source?.content).trim()) { fail(); continue; }
             const id = ref(source.id);
-            const literal = [source.quote, source.anchor, source.content, quotes.get(id)].find(
-                s => text(s).trim() && prose.includes(s));
-            if (!literal || (source.quote && !prose.includes(source.quote))) { fail(); continue; }
+            const sourceQuoteSpan = source.quote ? findQuoteSpan(prose, text(source.quote)) : null;
+            if (source.quote && !sourceQuoteSpan) { fail(); continue; }
+            const literalSpan = sourceQuoteSpan || [source.anchor, source.content, quotes.get(id)]
+                .map(s => text(s).trim() && findQuoteSpan(prose, s)).find(Boolean);
+            if (!literalSpan) { fail(); continue; }
+            const literal = literalSpan.matched;
             const fact = { ...source };
-            if (!text(fact.anchor).trim() || !prose.includes(fact.anchor)) fact.anchor = literal;
+            if (sourceQuoteSpan) fact.quote = sourceQuoteSpan.matched;
+            const anchorSpan = text(fact.anchor).trim() && findQuoteSpan(prose, fact.anchor);
+            fact.anchor = anchorSpan ? anchorSpan.matched : literal;
             delete fact.segmentIndex;
             delete fact.shortId;
             delete fact.supersededBy;
@@ -288,8 +295,10 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null } = 
                 const factId = resolve(item?.factId);
                 const fact = local.get(factId);
                 if (!factId || (!fact && !part.targeted && key === 'commitments')) { fail(); continue; }
-                const quote = item.quote == null ? text(fact?.content) : text(item.quote).trim();
-                if (!quote || !prose.includes(quote)) { fail(); continue; }
+                const rawQuote = item.quote == null ? text(fact?.content) : text(item.quote).trim();
+                const quoteSpan = rawQuote ? findQuoteSpan(prose, rawQuote) : null;
+                if (!quoteSpan) { fail(); continue; }
+                const quote = quoteSpan.matched;
                 const grant = { ...item, factId, quote };
                 delete grant.segmentIndex;
                 delete grant.sceneId;

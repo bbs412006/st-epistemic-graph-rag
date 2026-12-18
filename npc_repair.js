@@ -1,4 +1,4 @@
-import {archiveEvidenceLocator, extractJsonPayload, explicitlyUnheard, npcGrantVerifier} from './backfill.js';
+import {archiveEvidenceLocator, extractJsonPayload, explicitlyUnheard, includesQuote, npcGrantVerifier} from './backfill.js';
 import {forgottenPassages, visibleKnowledge} from './memory_equivalence.js';
 
 const canonical = value => String(value??'').normalize('NFKC').toLowerCase().replace(/[\s。！？；，、,.!?;:：]+/g,'');
@@ -81,7 +81,7 @@ export function decodeNpcRepair(raw,batch,npc,chat=null) {
             const content=typeof m?.content==='string'?m.content.trim():'';
             const type=m?.sourceType;
             // Literal evidence is required; no fuzzy matching or invented quote.
-            if(!content||content.length>1200||quote.length<5||quote.length>1800||!source.text.includes(quote)||!hasName(quote,names)||(!isDirect(type)&&type!=='HEARSAY')) {rejected++;continue;}
+            if(!content||content.length>1200||quote.length<5||quote.length>1800||!includesQuote(source.text,quote)||!hasName(quote,names)||(!isDirect(type)&&type!=='HEARSAY')) {rejected++;continue;}
             const required=Array.isArray(m.requiresAbilities)?m.requiresAbilities.filter(a=>typeof a==='string'&&a.trim()).map(a=>a.trim()):[];
             const cue=typeof m.noticedCue==='string'?m.noticedCue.trim():'';
             if(required.some(a=>!(npc.abilities||[]).includes(a))||((m.subtle===true||required.length)&&(!cue||!quote.includes(cue)))) {rejected++;continue;}

@@ -1,6 +1,7 @@
 // A belief is an owner's assessment of an audience member, never a grant
 // to either character. Keep evidence out of model-facing labels.
 import { floorStamp } from './backfill.js';
+import { findQuoteSpan } from './quote_match.js';
 
 const stances = new Set(['knows', 'unaware', 'pretending', 'unsure', 'clear']);
 const plain = text => typeof text === 'string' && !!text.trim() && !/[<>\u0000-\u001f]/.test(text);
@@ -33,8 +34,10 @@ function known(graph, id, fact, floor) {
 // Optional automatic input has a deliberately narrow grammar. Reject mere
 // co-presence, anonymous cues, out-of-scene authorship and unrelated quotes.
 function grounded(record, scene, visible) {
-    const { npcId, targetNpcId, evidence, stance } = record;
-    if (!scene.participants.includes(npcId) || !scene.text.includes(evidence) || stance === 'clear') return false;
+    const { npcId, targetNpcId, stance } = record;
+    const span = findQuoteSpan(scene.text, record.evidence);
+    if (!scene.participants.includes(npcId) || !span || stance === 'clear') return false;
+    const evidence = span.matched;
     const owner = evidence.indexOf(npcId), target = evidence.indexOf(targetNpcId, owner + npcId.length);
     if (owner < 0 || target < 0) return false;
     const before = evidence.slice(owner + npcId.length, target);

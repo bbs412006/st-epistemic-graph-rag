@@ -2,11 +2,13 @@ import { applyCommitmentChanges } from './commitment_extraction.js';
 import { evidenceKey, forgottenPassages } from './memory_equivalence.js';
 import { normalizeNarrative } from './narrative_threads.js';
 import { npcGrantVerifier } from './npc_evidence.js';
+import { findQuoteSpan, includesQuote } from './quote_match.js';
 
 const list = v => Array.isArray(v) ? v : [];
 const text = v => typeof v === 'string' ? v.trim() : '';
 const ref = v => Number.isSafeInteger(v) ? String(v) : text(v);
-const clean = v => text(v).replace(/[\s。！？.!?]+$/u, '');
+const stripMd = v => text(v).replace(/\*\*|__|~~|\*|`/gu, '');
+const clean = v => stripMd(v).replace(/[\s。！？.!?]+$/u, '');
 const same = (a, b) => !!clean(a) && evidenceKey(0, clean(a)) === evidenceKey(0, clean(b));
 const direct = type => type === 'ACTOR' || type === 'WITNESS';
 const relay = type => type === 'HEARSAY' || type === 'RUMOR_FALSE';
@@ -41,22 +43,28 @@ function reviewScope(graph, head, prose, gaps, segmentTexts) {
     return scopes;
 }
 
+function quoteSpan(scope, quote) {
+    if (quote.length < 3 || quote.length > 1800 || /[<>]/.test(quote)) return null;
+    if (!includesQuote(scope.passage, quote)) return null;
+    return findQuoteSpan(scope.body, quote);
+}
+
 function quoted(scope, quote) {
-    return quote.length >= 3 && quote.length <= 1800 && !/[<>]/.test(quote) &&
-        scope.passage.includes(quote) && scope.body.includes(quote);
+    return Boolean(quoteSpan(scope, quote));
 }
 
 function supportsFact(scope, quote, content) {
-    if (!quoted(scope, quote) || clean(content).length < 3 ||
-        !(quote.includes(clean(content)) || same(quote, content))) return false;
+    const span = quoteSpan(scope, quote);
+    if (!span || clean(content).length < 3 ||
+        !(includesQuote(span.matched, clean(content)) || same(span.matched, content))) return false;
     // A clipped affirmative substring inside a question or denial is not an event.
-    const i = scope.body.indexOf(quote);
-    const left = scope.body.slice(0, i).split(/[。！？\n.!?]/u).pop();
-    const suffix = /[。！？.!?]$/u.test(quote) ? '' : scope.body.slice(i + quote.length).match(/^[^。！？\n.!?]*[?？]?/u)[0];
-    if (/如果|假如|倘若|想象|假装|梦见|猜测|据说|并非|也许|可能会|[?？]/u.test(left + quote + suffix)) return false;
+    const matched = span.matched;
+    const left = scope.body.slice(0, span.start).split(/[。！？\n.!?]/u).pop();
+    const suffix = /[。！？.!?]$/u.test(matched) ? '' : scope.body.slice(span.end).match(/^[^。！？\n.!?]*[?？]?/u)[0];
+    if (/如果|假如|倘若|想象|假装|梦见|猜测|据说|并非|也许|可能会|[?？]/u.test(left + matched + suffix)) return false;
     if (/(?:没有|未曾|并不|不会|没有人|没|未|不|否认)\s*$/u.test(left)) return false;
-    if (/答应|承诺|约好|计划|提议|打算|准备|假设/u.test(left + quote) && !same(content, quote)) return false;
-    return !/(?:没有|并未|不曾|没能|未曾|否认|不会)/u.test(quote) || same(quote, content);
+    if (/答应|承诺|约好|计划|提议|打算|准备|假设/u.test(left + matched) && !same(content, matched)) return false;
+    return !/(?:没有|并未|不曾|没能|未曾|否认|不会)/u.test(matched) || same(matched, content);
 }
 
 // A proposed future recipient is not automatically a participant or a
@@ -131,12 +139,13 @@ export async function applyTurnPatch(graph, {
         const local = ref(raw?.id), content = text(raw?.content);
         if (!local || !content || /[<>]/.test(content)) continue;
         const quote = text(raw.quote) || text(raw.anchor) || text(proposals.find(p =>
-            ref(p?.factId) === local && text(p.quote).includes(clean(content)))?.quote);
+            ref(p?.factId) === local && includesQuote(text(p.quote), clean(content)))?.quote);
         const matches = scopes.filter(s => supportsFact(s, quote, content));
         if (new Set(matches.map(s => s.scene.id)).size !== 1) continue;
         const { scene } = matches[0];
+        const matchedQuote = quoteSpan(matches[0], quote)?.matched || quote;
         const existing = candidates.filter(f => f.eventId === scene.id &&
-            (same(f.content, content) || same(f.authorOriginalContent, content) || same(f.anchor, quote)));
+            (same(f.content, content) || same(f.authorOriginalContent, content) || same(f.anchor, matchedQuote)));
         if (existing.length > 1 || existing.some(protectedFact)) continue;
         let fact = existing[0];
         if (!fact) {
@@ -145,7 +154,7 @@ export async function applyTurnPatch(graph, {
             if (!matches.some(s => !s.known && (s.gap.kind === 'fact' || s.gap.kind === 'commitment'))) continue;
             let id;
             do { id = 'turn_' + floor + '_patch_' + (++seq); } while (graph.facts.has(id));
-            fact = { ...newFact(raw, id, floor, scene, ++order, quote), eventId:scene.id };
+            fact = { ...newFact(raw, id, floor, scene, ++order, matchedQuote), eventId:scene.id };
             candidates.push(fact);
             if (!pending.has(scene)) pending.set(scene, []);
             pending.get(scene).push(fact);
@@ -173,14 +182,22 @@ export async function applyTurnPatch(graph, {
         const row = known.get(ref(claim?.factId));
         if (!row) return null;
         const fact = graph.facts.get(row.fact.id);
-        const quote = text(claim.quote);
+        const rawQuote = text(claim.quote);
         if (!fact || protectedFact(fact) || fact.eventId !== row.scene.id) return null;
-        const scope = scopes.find(s => s.scene.id === row.scene.id && quoted(s, quote) &&
-            (!who || !s.gap.npcId || s.gap.npcId === who) &&
-            (s.known ? s.known.id === fact.id :
-                (s.passage.includes(fact.anchor || fact.content) && (quote.includes(clean(fact.content)) ||
-                same(quote, fact.anchor) || same(quote, fact.content)))));
-        return scope && { ...scope, fact, quote };
+        let matched = null;
+        const scope = scopes.find(s => {
+            if (s.scene.id !== row.scene.id) return false;
+            const span = quoteSpan(s, rawQuote);
+            if (!span) return false;
+            if (who && s.gap.npcId && s.gap.npcId !== who) return false;
+            const ok = s.known ? s.known.id === fact.id :
+                (includesQuote(s.passage, fact.anchor || fact.content) && (includesQuote(span.matched, clean(fact.content)) ||
+                same(span.matched, fact.anchor) || same(span.matched, fact.content)));
+            if (!ok) return false;
+            matched = span.matched;
+            return true;
+        });
+        return scope && { ...scope, fact, quote: matched };
     };
     const edgeFor = (claim, fact) => ({
         factId:fact.id, learnedAtMsg:floor, sourceType:claim.sourceType,
@@ -214,8 +231,8 @@ export async function applyTurnPatch(graph, {
             (!onStage && (!namedHere || !direct(claim.sourceType))) ||
             !explicitRole(graph, npcId, quote, claim.sourceType) ||
             !actualSpeaker(graph, scene, npcId, quote, edge) ||
-            (edge.noticedCue && !quote.includes(edge.noticedCue)) ||
-            verifiers.get(scene.id)({ ...claim, npcId }, fact)) {
+            (edge.noticedCue && !includesQuote(quote, edge.noticedCue)) ||
+            verifiers.get(scene.id)({ ...claim, npcId, quote }, fact)) {
             result.refusedGrants++;
             continue;
         }

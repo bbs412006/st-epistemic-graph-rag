@@ -312,38 +312,64 @@ export function buildLoreProfileMessages(npcName, aliases = [], encounterText = 
     ];
 }
 
-function extractFirstJsonObject(raw) {
-    const s = String(raw || '').trim();
-    if (!s) return null;
-    const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    const body = fenced ? fenced[1].trim() : s;
-    const start = body.indexOf('{');
-    if (start < 0) return null;
-    let depth = 0;
-    let inStr = false;
-    let esc = false;
-    for (let i = start; i < body.length; i++) {
-        const ch = body[i];
-        if (inStr) {
-            if (esc) esc = false;
-            else if (ch === '\\') esc = true;
-            else if (ch === '"') inStr = false;
-            continue;
-        }
-        if (ch === '"') { inStr = true; continue; }
-        if (ch === '{') depth++;
-        else if (ch === '}') {
-            depth--;
-            if (depth === 0) {
-                try { return JSON.parse(body.slice(start, i + 1)); } catch { return null; }
+function collectBalancedJson(text) {
+    const out = [];
+    let i = 0;
+    while (i < text.length) {
+        const start = text.indexOf('{', i);
+        if (start < 0) break;
+        let depth = 0;
+        let inStr = false;
+        let esc = false;
+        let closed = -1;
+        for (let j = start; j < text.length; j++) {
+            const ch = text[j];
+            if (inStr) {
+                if (esc) esc = false;
+                else if (ch === '\\') esc = true;
+                else if (ch === '"') inStr = false;
+                continue;
+            }
+            if (ch === '"') { inStr = true; continue; }
+            if (ch === '{') depth++;
+            else if (ch === '}') {
+                depth--;
+                if (depth === 0) { closed = j; break; }
             }
         }
+        if (closed < 0) break;
+        try {
+            const parsed = JSON.parse(text.slice(start, closed + 1));
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) out.push(parsed);
+        } catch { /* keep scanning later candidates */ }
+        i = closed + 1;
     }
-    return null;
+    return out;
+}
+
+function extractBestJsonObject(raw, predicate = null) {
+    const s = String(raw || '').trim();
+    if (!s) return null;
+    const candidates = [];
+    const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
+    let m;
+    while ((m = fenceRe.exec(s)) !== null) {
+        candidates.push(...collectBalancedJson(m[1]));
+    }
+    if (!candidates.length) candidates.push(...collectBalancedJson(s));
+    if (!candidates.length) return null;
+    if (typeof predicate === 'function') {
+        for (let i = candidates.length - 1; i >= 0; i--) {
+            if (predicate(candidates[i])) return candidates[i];
+        }
+    }
+    return candidates[candidates.length - 1];
 }
 
 export function parseLoreProfileResponse(rawText, npcName = '') {
-    const parsed = extractFirstJsonObject(rawText);
+    const isProfileObj = (obj) => ['role', 'appearance', 'status', 'publicTraits', 'privateTraits', 'aliases', 'abilities']
+        .some(k => Object.hasOwn(obj, k));
+    const parsed = extractBestJsonObject(rawText, isProfileObj);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const cleanStr = (v) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, 140) : '');
     const cleanList = (arr, filterGeneric = false) => (Array.isArray(arr) ? arr : [])
@@ -418,19 +444,18 @@ export function buildSilentTurnExtractionMessages({
 }
 
 export function parseSilentTurnDeltaResponse(rawText, { targeted = false } = {}) {
-    const parsed = extractFirstJsonObject(rawText);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    if (targeted && Array.isArray(parsed.grants) && parsed.grants.length && parsed.facts === undefined) parsed.facts = [];
-    const hasContent = (targeted && Array.isArray(parsed.grants) && parsed.grants.length > 0)
+    const hasDeltaShape = (parsed) => (targeted && Array.isArray(parsed.grants) && parsed.grants.length > 0)
         || (Array.isArray(parsed.facts) && parsed.facts.length > 0)
         || (Array.isArray(parsed.present) && parsed.present.length > 0)
         || (Array.isArray(parsed.participants) && parsed.participants.length > 0)
         || (Array.isArray(parsed.profilePatches) && parsed.profilePatches.length > 0)
         || (Array.isArray(parsed.personaGrants) && parsed.personaGrants.length > 0)
         || (Array.isArray(parsed.relations) && parsed.relations.length > 0)
-        || (Array.isArray(parsed.commitments) && parsed.commitments.length > 0);
-    // 允许模型明确声明本轮无新增事实，空对象和畸形响应仍交给重试流程。
-    if (!hasContent && !(Array.isArray(parsed.facts) && !parsed.facts.length &&
-        Array.isArray(parsed.grants) && !parsed.grants.length)) return null;
+        || (Array.isArray(parsed.commitments) && parsed.commitments.length > 0)
+        || (Array.isArray(parsed.facts) && !parsed.facts.length && Array.isArray(parsed.grants) && !parsed.grants.length);
+    const parsed = extractBestJsonObject(rawText, hasDeltaShape);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (targeted && Array.isArray(parsed.grants) && parsed.grants.length && parsed.facts === undefined) parsed.facts = [];
+    if (!hasDeltaShape(parsed)) return null;
     return parsed;
 }

@@ -1,7 +1,9 @@
+import { findQuoteSpan, includesQuote, normalizeQuoteText } from './quote_match.js';
+
 // Only for model-generated grants. Imports, author edits, and existing knowledge
 // keep their own provenance. A rejected observation never invalidates the fact.
 const clean = value => typeof value === 'string' ? value.normalize('NFKC').toLowerCase()
-    .replace(/\*\*|__|~~|\*/gu, '')
+    .replace(/\*\*|__|~~|\*|`/gu, '')
     .replace(/[“”「」『』]/gu, '"').replace(/[‘’]/gu, "'").replace(/。/gu, '.')
     .replace(/……|…|\.{3,}/gu, '…').replace(/——|--/gu, '—')
     .replace(/[ \t]+/g, ' ').replace(/ ?([,.!?:;"]) ?/gu, '$1').trim() : '';
@@ -98,10 +100,12 @@ export function npcGrantVerifier(prose, graph = null) {
         return names;
     };
     return (grant, fact, owner = null) => {
-        const quote = clean(grant.quote);
         if (grant.quote != null && typeof grant.quote !== 'string') return '引文格式无效';
-        const start = quote ? body.indexOf(quote) : 0;
-        if (start < 0 || quote.length > 1800 || /[<>]/u.test(quote)) return '本段正文没有这句引文';
+        const rawQuote = clean(grant.quote);
+        const span = rawQuote ? findQuoteSpan(body, rawQuote) : { start: 0, matched: '' };
+        if (!span || rawQuote.length > 1800 || /[<>]/u.test(rawQuote)) return '本段正文没有这句引文';
+        const start = span.start;
+        const quote = span.matched;
         const names = namesFor(grant.npcId, owner);
         if (quote && !names.some(n => quote.includes(n))) return '引文未包含获知者';
         const type = grant.sourceType;
@@ -109,7 +113,7 @@ export function npcGrantVerifier(prose, graph = null) {
         const version = clean(grant.distortedContent);
         const heard = told ? version : '';
         const speakers = told ? namesFor(grant.sourceNpc) : [];
-        if (quote && told && (!speakers.some(n => quote.includes(n)) || !heard || !quote.includes(heard) || heard === quote)) {
+        if (quote && told && (!speakers.some(n => quote.includes(n)) || !heard || !includesQuote(quote, heard) || normalizeQuoteText(heard) === normalizeQuoteText(quote))) {
             return '引文缺少传话者或实际听到的内容';
         }
         if (quote && told && names.some(n => {
@@ -119,7 +123,7 @@ export function npcGrantVerifier(prose, graph = null) {
             const match = after.match(/^(?:告诉|转告|通知|告知|提醒|叮嘱|told\b|informed\b)了?\s*/u);
             return match && speakers.some(s => after.slice(match[0].length).startsWith(s));
         })) return '引文中的传话方向相反';
-        if (quote && type === 'INFERRED' && (!version || !quote.includes(version) || version === quote)) {
+        if (quote && type === 'INFERRED' && (!version || !includesQuote(quote, version) || normalizeQuoteText(version) === normalizeQuoteText(quote))) {
             return '引文缺少角色实际推断的内容';
         }
         let topic = heard || (type === 'INFERRED' && version) || clean(fact?.content);
@@ -127,7 +131,7 @@ export function npcGrantVerifier(prose, graph = null) {
         topic = topic.replace(/[.,;!?"]/gu, ' ').trim();
         if (quote && (type === 'WITNESS' || type === 'ACTOR')) {
             const cue = clean(grant.noticedCue);
-            if (type === 'WITNESS' && (fact?.subtle || fact?.requiresAbilities?.length) && (!cue || !quote.includes(cue))) {
+            if (type === 'WITNESS' && (fact?.subtle || fact?.requiresAbilities?.length) && (!cue || !includesQuote(quote, cue))) {
                 return '引文缺少观察线索';
             }
             if (fact?.isSecret && !overlaps(quote, topic)) return '引文没有对应的秘密';

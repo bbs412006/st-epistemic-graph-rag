@@ -620,11 +620,11 @@ const flowLabels = {
     archive:'三红归档开始', archived:'三红归档完成', skipped:'本轮无需归档', review:'约定与伏笔已核对',
     ruby:'RUBY 开始分析', rubyDone:'RUBY 分析完成', rubySkip:'未采用 RUBY 建议', archiveFailed:'三红归档未完成',
     deleted:'删楼已重算', edited:'编辑后重核', swipe:'更换候选', repaired:'补缺完成', backfill:'历史补缺',
-    resumeSave:'已恢复本机保存', restored:'重载后恢复待办', failed:'本轮未完成 · 查看操作记录',
+    resumeSave:'已恢复本机保存', restored:'重载后恢复待办', rebound:'脚本改写后自动续接', failed:'本轮未完成 · 查看操作记录',
 };
 const flowFields = {swipe:'候选',input:'用户字数',body:'正文字数',segment:'分片',parts:'共',facts:'事实',grants:'授权',
     prompt:'提示字数',output:'返回字数',thought:'思考 token',persona:'主角记忆',commitments:'约定变化',
-    fields:'字段数',visible:'可见',recalled:'召回',sources:'核验来源',profiles:'档案变化',people:'在场',relations:'关系变化',refused:'拒绝授权',gaps:'缺项',tasks:'队列',attempt:'尝试次数',
+    fields:'字段数',visible:'可见',recalled:'召回',sources:'核验来源',profiles:'档案变化',people:'在场',relations:'关系变化',refused:'拒绝授权',rejectedFacts:'过滤事实',gaps:'缺项',tasks:'队列',attempt:'尝试次数',
     http:'HTTP',seconds:'等待秒数',ms:'耗时毫秒',wait:'排队毫秒',revision:'版本',selected:'选入',calls:'接口次数',tokens:'输出token',limit:'上限'};
 const finishLabels={
     stop:'正常',STOP:'正常',length:'输出截断',MAX_TOKENS:'输出截断',max_tokens:'输出截断',

@@ -7,7 +7,9 @@ import { normalizeNarrative, projectThreads } from './narrative_threads.js';
 import { normalizeStoryTime } from './long_term_graph_rag.js';
 import { foldedSummary, matchesFold } from './transam_history_repair.js';
 import { HARO_MEMORY_MARKER, isTransAmFloorHidden, normalizeTransAmTagsAndNotes, restoreTransAmLabels } from './transam_bridge.js';
+import { normalizeQuoteText, findQuoteSpan, includesQuote } from './quote_match.js';
 export * from './transam_bridge.js';
+export { normalizeQuoteText, findQuoteSpan, includesQuote };
 export { reviewTurn } from './turn_review.js';
 export { splitTurnSources, mergeTurnResponses } from './turn_chunks.js';
 export { repairTurnReferences, turnContinuityHint } from './turn_local.js';
@@ -1388,8 +1390,9 @@ export function backfillTrackingHint(graph, batch) {
         JSON.stringify({commitments:ids, narrativeKeys:[...keys]});
 }
 
-function normalizeQuoteText(str) {
+function normalizeBackfillQuote(str) {
     return String(str || '')
+        .replace(/\*\*|__|~~|\*|`/g, '')
         .replace(/[“”「」『』]/g, '"')
         .replace(/[‘’]/g, "'")
         .replace(/[，、]/g, ',')
@@ -1408,9 +1411,9 @@ function normalizeQuoteText(str) {
 
 function quoteMatches(haystack, needle) {
     if (typeof haystack !== 'string' || typeof needle !== 'string' || !needle.trim()) return false;
-    if (haystack.includes(needle)) return true;
-    const normHay = normalizeQuoteText(haystack);
-    const normNeedle = normalizeQuoteText(needle);
+    if (includesQuote(haystack, needle)) return true;
+    const normHay = normalizeBackfillQuote(haystack);
+    const normNeedle = normalizeBackfillQuote(needle);
     if (!normNeedle) return false;
     if (normHay.includes(normNeedle)) return true;
     const compactHay = normHay.replace(/\s+/g, '');
@@ -1449,7 +1452,7 @@ export function archiveEvidenceLocator(source, chat) {
         if (!literal || literal.length < 4) return undefined;
         let hit;
         for (const [floor, text] of rows) {
-            if (!text.includes(literal)) continue;
+            if (!includesQuote(text, literal)) continue;
             if (hit !== undefined) return undefined;
             hit = floor;
         }
@@ -1537,8 +1540,9 @@ export function supportedPersonaGrant(persona, grant, prose, fact) {
         typeof prose !== 'string' || typeof fact?.content !== 'string' || !fact.content.trim()) return false;
     const text = /[<\[【]/.test(prose) ? stripTagBlocks(prose, DEFAULT_ASSISTANT_NOISE_TAGS) : prose;
     const body = text.replace(/<!--[\s\S]*?(?:-->|$)/g, '');
-    const at = body.indexOf(quote);
-    if (at < 0 || /[<>]/.test(quote)) return false;
+    const span = findQuoteSpan(body, quote);
+    if (!span || /[<>]/.test(quote)) return false;
+    const at = span.start;
     if (grant.noticedCue && (typeof grant.noticedCue !== 'string' || !quote.includes(grant.noticedCue))) return false;
     if (grant.distortedContent && (typeof grant.distortedContent !== 'string' || !quote.includes(grant.distortedContent.trim()))) return false;
     const prefix = body.slice(0, at).split(/[。！？；.!?;\n]/u).pop();
@@ -1621,7 +1625,7 @@ function decodePersonaGrants(item, source, chat, persona, facts, ids, locate) {
     for (const input of item.personaGrants) {
         const factId = ids.get(input?.factId), fact = byId.get(factId);
         const quote = typeof input?.quote === 'string' && input.quote.trim();
-        if (!fact || !quote || !source.text.includes(quote)) continue;
+        if (!fact || !quote || !includesQuote(source.text, quote)) continue;
         const at = source.refs.length === 1 ? last : locate(quote);
         if (at == null || at < (fact.messageId ?? last)) continue;
         const row = chat[at];
@@ -1648,7 +1652,7 @@ function trackingEvidenceLocator(source, chat, locate) {
     const rows = new Map();
     return input => {
         const quote = typeof input === 'string' && input.trim();
-        if (!quote || quote.length < 4 || quote.length > 1200 || !source.text.includes(quote)) return null;
+        if (!quote || quote.length < 4 || quote.length > 1200 || !includesQuote(source.text, quote)) return null;
         const floor = source.refs.length === 1 ? source.refs[0][0] : locate(quote);
         if (!Number.isInteger(floor)) return null;
         if (!rows.has(floor)) {
@@ -1661,7 +1665,7 @@ function trackingEvidenceLocator(source, chat, locate) {
             rows.set(floor, {floor, prose, raw});
         }
         const hit = rows.get(floor);
-        return hit.prose.includes(quote) ? hit : null;
+        return includesQuote(hit.prose, quote) ? hit : null;
     };
 }
 
@@ -1673,13 +1677,14 @@ function decodeCommitmentChanges(item, evidenceFor, evidenceById, ids) {
         if (!basis || !Array.isArray(c.knowers)) continue;
         const proof = evidenceFor(c.quote);
         if (!proof || proof.floor !== basis.floor ||
-            !(c.quote.includes(basis.quote) || basis.quote.includes(c.quote.trim()))) continue;
+            !(includesQuote(c.quote, basis.quote) || includesQuote(basis.quote, c.quote.trim()))) continue;
         // An anchor from the latest conversation must not date an old promise.
         const storyTime = readTransAmCalendar(proof.raw, item.storyTime || item.timestamp || item.time);
         out.push({ floor:proof.floor, prose:proof.prose, storyTime,
             change:{...c, factId:ids.get(c.factId), quote:c.quote.trim()} });
     }
-    return out.sort((a,b) => a.floor - b.floor || a.prose.indexOf(a.change.quote) - b.prose.indexOf(b.change.quote));
+    const posOf = x => findQuoteSpan(x.prose, x.change.quote)?.start ?? 0;
+    return out.sort((a,b) => a.floor - b.floor || posOf(a) - posOf(b));
 }
 
 export function npcGrantVerifier(prose, graph) {

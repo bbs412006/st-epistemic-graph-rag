@@ -74,6 +74,8 @@ import {
     buildEscapedBackfillPrompt,
     floorStamp,
     rowData,
+    findQuoteSpan,
+    includesQuote,
     NARRATIVE_STRIP_RE,
     previewBackfillFloor,
     formatBackfillSkipSummary
@@ -182,7 +184,9 @@ function apiFlowFields(info={},error) {
 }
 function reportCounts(report = {}) {
     return {facts:report.ingestedFacts || 0, grants:report.addedGrants ?? report.acceptedGrants,
-        refused:report.refusedGrants || 0, people:report.participants?.length,
+        refused:report.refusedGrants || 0,
+        ...(report.rejectedFacts ? {rejectedFacts:report.rejectedFacts} : {}),
+        people:report.participants?.length,
         profiles:report.profileUpdatedCount,relations:report.relationUpdatedCount,commitments:report.commitmentUpdatedCount,
         persona:report.personaGrants,gaps:report.reviewGaps || 0};
 }
@@ -513,8 +517,13 @@ let interruptedTurns = new Map();
 let staleInline = new Map();
 function stageSilentRecovery(source, settings = getSettings()) {
     if (!source || !settings.enabled || settings.realtimeBuildMode === 'inline' ||
-        (settings.summaryApi?.mode || 'tavern') === 'tavern' ||
-        !silentFailureMatches(getContext(), source)) return false;
+        (settings.summaryApi?.mode || 'tavern') === 'tavern') return false;
+    const rec = reconcileLiveTurnSource(getContext(), source, { allowArchived: false });
+    if (!rec.ok) return false;
+    if (rec.rebound) {
+        Object.assign(source, rec.live);
+        traceFlow('rebound', source.floor);
+    }
     const row = getContext().chat[source.floor];
     if (!turnEvidence(rowData(row).text, source.floor, currentStoryFilter(settings)).prose) return false;
     Object.assign(source,bindTurnConfig(source,settings));
@@ -810,7 +819,14 @@ function drainDeferredSilentJobs() {
         toRun.push(entry);
     }
     for (const {manualRetry, ...entry} of toRun) {
-        enqueueSilentTurnExtraction(entry.chatId, entry.floor, entry.stamp, entry, manualRetry);
+        const rec = reconcileLiveTurnSource(ctx, entry, { allowArchived: false });
+        if (!rec.ok) {
+            traceFlow('rejected', entry.floor);
+            continue;
+        }
+        const liveEntry = rec.rebound ? { ...entry, ...rec.live } : entry;
+        if (rec.rebound) traceFlow('rebound', entry.floor);
+        enqueueSilentTurnExtraction(liveEntry.chatId, liveEntry.floor, liveEntry.stamp, liveEntry, manualRetry);
     }
 }
 
@@ -829,7 +845,7 @@ function collectUnseededParticipants(participantNames = [], targetGraph = graph)
     return out;
 }
 
-async function syncNpcProfileFromLore(chatId, npcId, { shared = null, floorIndex = null, force = false, expectedStamp = null, pendingRefusedGrants = null, signal = null } = {}) {
+async function syncNpcProfileFromLore(chatId, npcId, { shared = null, floorIndex = null, force = false, expectedStamp = null, source = null, expectedProse = null, filter = null, pendingRefusedGrants = null, signal = null } = {}) {
     if (!chatId || !npcId || activeGraphChatId !== chatId || currentChatId() !== chatId) {
         return { ok: false, reason: 'inactive_chat' };
     }
@@ -842,10 +858,31 @@ async function syncNpcProfileFromLore(chatId, npcId, { shared = null, floorIndex
     if (!npc) return { ok: false, reason: 'missing_npc' };
     const ctx = getContext();
     if (!ctx) return { ok: false, reason: 'no_context' };
-    if (!force && expectedStamp && Number.isInteger(floorIndex)) {
-        const liveFloor = ctx.chat?.[floorIndex];
-        if (!liveFloor || floorStamp(liveFloor) !== expectedStamp) {
-            return { ok: false, reason: 'floor_changed' };
+    const profileFilter = filter || currentStoryFilter(initSettings);
+    let liveStamp = expectedStamp;
+    let sourceRef = null;
+    let lockedProse = expectedProse;
+    if (!force && (expectedStamp || source) && Number.isInteger(floorIndex)) {
+        if (source) {
+            const ref = { ...source, chatId, floor: floorIndex, ...(expectedStamp ? { stamp: expectedStamp } : {}) };
+            const rec = reconcileLiveTurnSource(ctx, ref, { allowArchived: true, filter: profileFilter, expectedProse: lockedProse });
+            if (!rec.ok) {
+                traceFlow('rejected', floorIndex);
+                return { ok: false, reason: 'floor_changed' };
+            }
+            sourceRef = rec.live;
+            liveStamp = rec.live.stamp;
+            if (rec.rebound) traceFlow('rebound', floorIndex);
+        } else {
+            const liveFloor = ctx.chat?.[floorIndex];
+            if (!liveFloor || floorStamp(liveFloor) !== expectedStamp) {
+                traceFlow('rejected', floorIndex);
+                return { ok: false, reason: 'floor_changed' };
+            }
+            sourceRef = silentSource(ctx, floorIndex, true);
+        }
+        if (lockedProse == null && ctx.chat?.[floorIndex]) {
+            lockedProse = turnEvidence(rowData(ctx.chat[floorIndex]).text, floorIndex, profileFilter).prose;
         }
     }
 
@@ -860,8 +897,13 @@ async function syncNpcProfileFromLore(chatId, npcId, { shared = null, floorIndex
         const state=entries.incomplete?'waiting':'missing';
         traceFlow(state==='waiting'?'waitBook':'noMatch',floorIndex,{},state==='waiting');
         if (!force && (npc.profile?.loreStatus!==state || (state==='missing' && entries.bookRead && npc.profile?.loreEntryHash))) await enqueueGraphWrite(chatId,async()=>{
-            if (signal?.aborted || activeGraphChatId!==chatId || graph.npcs.get(resolved)!==npc ||
-                (expectedStamp && floorStamp(getContext().chat?.[floorIndex])!==expectedStamp)) return;
+            const liveCtx = getContext();
+            if (signal?.aborted || activeGraphChatId!==chatId || graph.npcs.get(resolved)!==npc) return;
+            if (sourceRef) {
+                const rec = reconcileLiveTurnSource(liveCtx, sourceRef, { allowArchived: true, filter: profileFilter, expectedProse: lockedProse });
+                if (!rec.ok) { traceFlow('rejected', floorIndex); return; }
+                if (rec.rebound) { sourceRef = rec.live; liveStamp = rec.live.stamp; traceFlow('rebound', floorIndex); }
+            }
             activeWriteContext.floor=floorIndex;
             // Only a complete, readable book can establish that a former
             // source is gone. Story and manual fields have independent owners.
@@ -936,10 +978,17 @@ async function syncNpcProfileFromLore(chatId, npcId, { shared = null, floorIndex
             return { changed: false, npcId: resolved };
         }
         const liveCtx = getContext();
-        if (!force && expectedStamp && Number.isInteger(floorIndex)) {
-            const liveFloor = liveCtx?.chat?.[floorIndex];
-            if (!liveFloor || floorStamp(liveFloor) !== expectedStamp) {
+        let commitRec = null;
+        if (!force && sourceRef && Number.isInteger(floorIndex)) {
+            commitRec = reconcileLiveTurnSource(liveCtx, sourceRef, { allowArchived: true, filter: profileFilter, expectedProse: lockedProse });
+            if (!commitRec.ok) {
+                traceFlow('rejected', floorIndex);
                 return { changed: false, npcId: resolved, staleFloor: true };
+            }
+            if (commitRec.rebound) {
+                sourceRef = commitRec.live;
+                liveStamp = commitRec.live.stamp;
+                traceFlow('rebound', floorIndex);
             }
         }
         activeWriteContext.floor=floorIndex;
@@ -958,19 +1007,20 @@ async function syncNpcProfileFromLore(chatId, npcId, { shared = null, floorIndex
         });
         if (upd.preservedFields?.length) traceFlow('protected',floorIndex,{fields:upd.preservedFields.length});
         let retriedGranted = 0;
-        // 修复 #18：若世界书为首秀角色补入了新专长，且登场楼指纹未变，立即重审首秀楼因缺少专长而被拒的授权
+        // 修复 #18：若世界书为首秀角色补入了新专长，且登场楼指纹未变（或仅脚本元信息改写），立即重审首秀楼因缺少专长而被拒的授权
         if (upd.addedAbilities?.length > 0 && Array.isArray(pendingRefusedGrants) && pendingRefusedGrants.length > 0) {
             const forThisNpc = pendingRefusedGrants.filter(g => g && graph.resolveNpcId(g.npcId) === resolved);
             if (forThisNpc.length > 0) {
                 const stillRefused = graph.applyGrants(forThisNpc);
                 retriedGranted = Math.max(0, forThisNpc.length - stillRefused.length);
                 const turn = realtimeEventAt(graph, floorIndex);
-                if (turn?.refusedGrantCount && turn.floorStamp === expectedStamp) {
+                if (turn?.refusedGrantCount && (turn.floorStamp === liveStamp || (commitRec?.ok && turn.floorStamp === expectedStamp))) {
+                    if (liveStamp && turn.floorStamp !== liveStamp) turn.floorStamp = liveStamp;
                     turn.refusedGrantCount = Math.max(0, turn.refusedGrantCount - retriedGranted);
                     if (!turn.refusedGrantCount && turn.coverageComplete &&
-                        matchesTurn(turn, silentSource(ctx, floorIndex, true))) {
+                        matchesTurn(turn, silentSource(liveCtx, floorIndex, true))) {
                         for (const floor of turn.coveredPairFloors || []) {
-                            if (ctx.chat[floor]) graph.coveredFloors.set(floor, floorStamp(ctx.chat[floor]));
+                            if (liveCtx.chat[floor]) graph.coveredFloors.set(floor, floorStamp(liveCtx.chat[floor]));
                         }
                     }
                 }
@@ -987,10 +1037,10 @@ async function syncNpcProfileFromLore(chatId, npcId, { shared = null, floorIndex
             });
             updateStatus();
         }
-        return { ...upd, retriedGranted };
+        return { ...upd, retriedGranted, stamp: liveStamp, source: sourceRef };
     });
     return { ok: !res?.staleFloor, changed: Boolean(res?.changed || res?.retriedGranted > 0), matchedCount: match.matched.length,
-        profile: res?.profile, preservedFields: res?.preservedFields || [] };
+        profile: res?.profile, preservedFields: res?.preservedFields || [], stamp: res?.stamp || liveStamp, source: res?.source || sourceRef };
 }
 
 function drainProfileBacklog() {
@@ -999,8 +1049,15 @@ function drainProfileBacklog() {
         detectTransAmPresence(ctx,globalThis).busy || rubyBusy(ctx.chatId)) return;
     for (const [floor,pending] of profileBacklog) {
         profileBacklog.delete(floor);
-        if (!silentFailureMatches(ctx,pending.source)) continue;
-        enqueueNpcLoreProfileSync(ctx.chatId,pending.ids,floor,pending.options);
+        const rec = reconcileLiveTurnSource(ctx, pending.source, {
+            allowArchived: false, filter: pending.options?.filter, expectedProse: pending.options?.expectedProse ?? null
+        });
+        if (!rec.ok) continue;
+        const liveOptions = rec.rebound
+            ? { ...pending.options, expectedStamp: rec.live.stamp, source: rec.live }
+            : { ...pending.options, source: pending.options?.source || rec.live };
+        if (rec.rebound) traceFlow('rebound', floor);
+        enqueueNpcLoreProfileSync(ctx.chatId,pending.ids,floor,liveOptions);
     }
 }
 function recheckRecentProfiles() {
@@ -1008,6 +1065,7 @@ function recheckRecentProfiles() {
     if (!getSettings().enabled || !getSettings().autoSeedProfileFromLore || !ctx?.chatId ||
         activeGraphChatId!==ctx.chatId || awaitingOpeningReply(ctx.chat)) return;
     const seen=new Set();
+    const filter = currentStoryFilter();
     for (let i=ctx.chat.length-1;i>=Math.max(0,ctx.chat.length-16);i--) {
         const event=realtimeEventAt(graph,i);
         const source=silentSource(ctx,i);
@@ -1015,27 +1073,37 @@ function recheckRecentProfiles() {
         const ids=collectUnseededParticipants(event.participants).filter(id=>!seen.has(id));
         if (!ids.length) continue;
         for (const id of ids) seen.add(id);
-        profileBacklog.set(i,{source,ids,options:{expectedStamp:source.stamp,refusedGrants:[]}});
+        const expectedProse = turnEvidence(rowData(ctx.chat[i]).text, i, filter).prose;
+        profileBacklog.set(i,{source,ids,options:{expectedStamp:source.stamp,source,expectedProse,filter,refusedGrants:[]}});
     }
     drainProfileBacklog();
 }
 
-async function runTurnProfiles(chatId, npcIds, floorIndex, {expectedStamp, refusedGrants}, signal) {
+async function runTurnProfiles(chatId, npcIds, floorIndex, {expectedStamp, source = null, expectedProse = null, filter = null, refusedGrants}, signal) {
     if (!signal?.aborted) setTurnActivity(chatId, 'profiles');
     const shared={};
+    let liveStamp = expectedStamp;
+    let liveSource = source;
     for (const nid of new Set(npcIds.filter(Boolean))) {
         const settings = getSettings();
         if (signal?.aborted || !settings.enabled || settings.autoSeedProfileFromLore === false ||
             currentChatId() !== chatId || activeGraphChatId !== chatId) return;
         if (backgroundSuspended() || backfillJob || rubyBusy(chatId) || detectTransAmPresence(getContext(),globalThis).busy) {
-            const source=silentSource(getContext(),floorIndex);
-            if (source?.stamp===expectedStamp) profileBacklog.set(floorIndex,{source,ids:npcIds,options:{expectedStamp,refusedGrants}});
+            const liveCtx = getContext();
+            const ref = liveSource || (Number.isInteger(floorIndex) && liveCtx?.chat?.[floorIndex]
+                ? { ...silentSource(liveCtx, floorIndex, true), ...(liveStamp ? { stamp: liveStamp } : {}) } : null);
+            const rec = ref ? reconcileLiveTurnSource(liveCtx, ref, { allowArchived: false, filter, expectedProse }) : { ok: false };
+            if (rec.ok) {
+                profileBacklog.set(floorIndex,{source:rec.live,ids:npcIds,options:{expectedStamp:rec.live.stamp,source:rec.live,expectedProse,filter,refusedGrants}});
+            }
             return;
         }
         try {
-            await syncNpcProfileFromLore(chatId, nid, {
-                shared, floorIndex, expectedStamp, pendingRefusedGrants: refusedGrants, signal
+            const res = await syncNpcProfileFromLore(chatId, nid, {
+                shared, floorIndex, expectedStamp: liveStamp, source: liveSource, expectedProse, filter, pendingRefusedGrants: refusedGrants, signal
             });
+            if (res?.stamp) liveStamp = res.stamp;
+            if (res?.source) liveSource = res.source;
         } catch (err) { log('角色世界书建档异常:', nid, err?.message || err); }
     }
 }
@@ -1207,18 +1275,22 @@ function finishOpeningWork(batch) {
     openingWork = null;
     if (!getSettings().enabled || activeGraphChatId !== source.chatId || currentChatId() !== source.chatId) return;
     const liveReply = silentSource(ctx, reply.floor, true);
-    if (!liveReply || !isOpeningResponse(ctx.chat?.[reply.floor])) return;
+    if (!liveReply || !isOpeningResponse(ctx.chat?.[reply.floor])) {
+        traceFlow('rejected', reply.floor);
+        return;
+    }
     if (pendingSilentTurn(ctx, liveReply.floor) ||
         matchesTurn(realtimeEventAt(graph, liveReply.floor), liveReply)) return;
     // Host scripts (e.g. TRANS-AM / MVU / Tavern Helper) may rewrite #0 or #2
     // metadata in-place while #0 is saving without emitting MESSAGE_EDITED.
     // Still ingest the live first reply instead of silently dropping it.
+    if (liveReply.stamp !== reply.stamp) traceFlow('rebound', liveReply.floor);
     const sameBranch = liveReply.swipe === reply.swipe &&
         liveReply.userStamp === reply.userStamp && liveReply.userSwipe === reply.userSwipe;
     const liveRecall = sameBranch ? capturedRecall : null;
     return watchTurnTask(source.chatId, () => ingestReply(ctx, liveReply.floor, liveRecall, batch)).catch(err => {
         log('首条回复写入失败', err?.name);
-        if (getSettings().enabled && silentFailureMatches(getContext(), liveReply)) {
+        if (getSettings().enabled && reconcileLiveTurnSource(getContext(), liveReply, { allowArchived: false }).ok) {
             recordSilentFailure(liveReply, '本地图谱写入或保存失败', null, {stage:'save'});
         }
     });
@@ -1284,10 +1356,46 @@ function silentFailureMatches(ctx, job, allowArchived = false) {
         live.stamp === job.stamp && live.userStamp === job.userStamp && live.userSwipe === job.userSwipe);
 }
 
+// Reconcile a live chat row against a captured turn source when host scripts
+// (TRANS-AM, MVU, Tavern Helper) mutate message objects or non-story metadata
+// in-place without emitting MESSAGE_EDITED. Branch identity (chat, floor,
+// swipe, paired player prompt, persona) MUST remain identical; if story prose
+// was already read (expectedProse != null), extracted prose MUST match exactly.
+function reconcileLiveTurnSource(ctx, ref, { allowArchived = false, filter = null, expectedProse = null } = {}) {
+    if (!ctx || !ref || !Number.isInteger(ref.floor)) return { ok: false, reason: 'invalid' };
+    if (silentFailureMatches(ctx, ref, allowArchived)) {
+        return { ok: true, live: ref, rebound: false };
+    }
+    const live = silentSource(ctx, ref.floor, allowArchived);
+    if (!live || live.chatId !== ref.chatId || live.swipe !== ref.swipe) {
+        return { ok: false, reason: 'branch_changed' };
+    }
+    if (ref.personaStamp != null && live.personaStamp !== ref.personaStamp) {
+        return { ok: false, reason: 'persona_changed' };
+    }
+    if (ref.userStamp !== undefined && (live.userStamp !== ref.userStamp || live.userSwipe !== ref.userSwipe)) {
+        return { ok: false, reason: 'user_changed' };
+    }
+    if (expectedProse != null) {
+        const liveMsg = ctx.chat?.[ref.floor];
+        const liveProse = liveMsg ? turnEvidence(rowData(liveMsg).text, ref.floor, filter || currentStoryFilter()).prose : '';
+        if (liveProse !== expectedProse) {
+            return { ok: false, reason: 'prose_changed', live };
+        }
+    }
+    return { ok: true, live, rebound: live.stamp !== ref.stamp };
+}
+
 function pendingSilentTurn(ctx, floor) {
     const key = ctx.chatId + ':' + floor;
     const job = silentExtractJobs.get(key) || deferredSilentJobs.get(key);
-    return job && silentFailureMatches(ctx, job, true);
+    if (!job) return false;
+    if (job.expectedProse != null) {
+        return reconcileLiveTurnSource(ctx, job, {
+            allowArchived: true, filter: job.filter, expectedProse: job.expectedProse
+        }).ok;
+    }
+    return silentFailureMatches(ctx, job, true);
 }
 
 // Only a proven survivor can be rescheduled. Keep stable in-flight requests running.
@@ -1335,7 +1443,7 @@ function pauseRealtimeBuild() {
 }
 
 // 暂停再恢复或换页后拒绝过期结果。切聊时允许已进入写队列的原聊天完成自己的持久化。
-function realtimeGuard(chatId, floor, stamp, swipe) {
+function realtimeGuard(chatId, floor, stamp, swipe, { filter = null, expectedProse = null } = {}) {
     const epoch = realtimeEpoch;
     const prev = getContext()?.chat?.[floor - 1];
     const expectedPersona = personaStamp(getContext(),prev);
@@ -1350,8 +1458,10 @@ function realtimeGuard(chatId, floor, stamp, swipe) {
         if (expectedPersona !== personaStamp(ctx,user)) return false;
         if ((user?.is_user ? floorStamp(user) : null) !== playerStamp ||
             (playerStamp && playerSwipe !== (user.swipe_id ?? 0))) return false;
-        return canReadRealtimeReply(row, true) &&
-            (row.swipe_id ?? 0) === swipe && floorStamp(row) === stamp;
+        if (!canReadRealtimeReply(row, true) || (row.swipe_id ?? 0) !== swipe) return false;
+        if (floorStamp(row) === stamp) return true;
+        if (expectedProse == null) return false;
+        return turnEvidence(rowData(row).text, floor, filter || currentStoryFilter()).prose === expectedProse;
     };
 }
 
@@ -1369,35 +1479,20 @@ function turnEvidence(raw, floor, filter = currentStoryFilter()) {
 function validateTurnClaims(input, prose, target, priorIds, original = '') {
     const payload = repairTurnReferences(input,prose,target,priorIds);
     if (!payload.facts?.length || !Array.isArray(payload.facts)) return payload;
-    const normalize = text => text.normalize('NFKC').replace(/\s+/gu,'');
-    const normalizeSoft = text => normalize(text)
-        .replace(/\*\*|__|~~|\*/gu, '')
-        .replace(/[“”‘’「」『』"'`]/gu, '"')
-        .replace(/……|…|\.{3,}/gu, '…')
-        .replace(/——|--|—/gu, '—');
-    const body = normalize(prose);
-    const softBody = normalizeSoft(prose);
-    const raw = original ? normalize(original.replace(inlineBlocks, '')) : '';
-    const softRaw = original ? normalizeSoft(original.replace(inlineBlocks, '')) : '';
+    const raw = original ? original.replace(inlineBlocks, '') : '';
     const rejected = new Set();
     const facts = payload.facts.map(f => {
         // A legacy paraphrase can omit its quote. A literal copied exclusively
         // from an excluded panel cannot be rescued by omitting the quote.
         const literal = raw && typeof f?.content === 'string' &&
-            normalize(extractQueryFloorText({ mes:f.content }).text);
-        const softLiteral = literal ? normalizeSoft(literal) : '';
-        const fromExcludedOnly = literal && raw.includes(literal) && !body.includes(literal) &&
-            !(softLiteral && softBody.includes(softLiteral));
+            extractQueryFloorText({ mes:f.content }).text.trim();
+        const fromExcludedOnly = literal && includesQuote(raw, literal) && !includesQuote(prose, literal);
         if (!fromExcludedOnly) {
             if (f?.quote == null) return f;
-            const quote = typeof f.quote === 'string' && normalize(f.quote);
-            if (quote && !/[<>]/.test(quote)) {
-                if (body.includes(quote)) return f;
-                const softQuote = normalizeSoft(f.quote);
-                if (softQuote.length >= 4 && softBody.includes(softQuote) &&
-                    !(softRaw && softRaw.includes(softQuote) && !softBody.includes(softQuote))) {
-                    return f;
-                }
+            const quote = typeof f.quote === 'string' ? f.quote.trim() : '';
+            const span = quote && !/[<>]/.test(quote) ? findQuoteSpan(prose, quote) : null;
+            if (span) {
+                return span.exact ? f : { ...f, quote: span.matched };
             }
         }
         rejected.add(String(f.id ?? ''));
@@ -1706,7 +1801,7 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
                         part.userText.includes(quote)) spoken.add(quote);
                 }
             }
-            parsed = validateTurnClaims(parsed,part.assistantText,graph);
+            parsed = validateTurnClaims(parsed,part.assistantText,graph,undefined,raw);
             if (parsed?._rejectedFactCount) job.rejectedFacts = (job.rejectedFacts || 0) + parsed._rejectedFactCount;
             if (fragment && !parsed.incompleteExtraction && !parsed.partialDelta &&
                 parsed.facts?.every(f=>f.content) && Array.isArray(parsed.grants)) {
@@ -1760,41 +1855,56 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
 
 function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source = silentSource(getContext(), messageIndex), manualRetry = false) {
     if (!chatId || !Number.isInteger(messageIndex) || messageIndex < 0 ||
-        !silentFailureMatches(getContext(), source) || source.chatId !== chatId || source.floor !== messageIndex || source.stamp !== expectedStamp) return;
+        !source || source.chatId !== chatId || source.floor !== messageIndex || source.stamp !== expectedStamp) return;
+    const entryCtx = getContext();
+    const entryRec = reconcileLiveTurnSource(entryCtx, source, { allowArchived: false });
+    if (!entryRec.ok) return;
+    if (entryRec.rebound) {
+        source = { ...source, ...entryRec.live };
+        expectedStamp = source.stamp;
+        traceFlow('rebound', messageIndex);
+    }
     const key = `${chatId}:${messageIndex}`;
-    if (pendingSilentTurn(getContext(),messageIndex)) return;
+    if (pendingSilentTurn(entryCtx, messageIndex)) return;
     source=bindTurnConfig(source);
     interruptedTurns.set(messageIndex, source);
     failedSilentJobs.delete(key);
     abortSilentJobsForChat(chatId, messageIndex);
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const job = { ...source, controller, stage:'prepare', manualRetry, queuedAt:nowMs(),attempt:source.attempt || 1 };
+    const initialFilter = currentStoryFilter();
+    const initialMsg = entryCtx?.chat?.[messageIndex];
+    const initialProse = initialMsg ? turnEvidence(rowData(initialMsg).text, messageIndex, initialFilter).prose : null;
+    const job = { ...source, controller, stage:'prepare', manualRetry, queuedAt:nowMs(), attempt:source.attempt || 1,
+        filter: initialFilter, expectedProse: initialProse };
     traceFlow('queued',messageIndex,{tasks:silentExtractJobs.size+1,attempt:job.attempt});
     silentExtractJobs.set(key, job);
+    let requeueFresh = null;
 
     void queueTurnTask(chatId, 'graph', async signal => {
         if (silentExtractJobs.get(key) !== job || controller?.signal?.aborted) return;
         const s = getSettings();
         const ctx = getContext();
         if (!s.enabled || activeGraphChatId !== chatId) return;
-        if (!silentFailureMatches(ctx, source)) {
-            const live = silentSource(ctx, messageIndex);
-            if (!live || live.chatId !== chatId || live.swipe !== source.swipe ||
-                live.userStamp !== source.userStamp || live.userSwipe !== source.userSwipe ||
-                (source.personaStamp != null && live.personaStamp !== source.personaStamp) ||
-                matchesTurn(realtimeEventAt(graph, messageIndex), live)) return;
+        const startRec = reconcileLiveTurnSource(ctx, source, { allowArchived: false });
+        if (!startRec.ok) {
+            traceFlow('rejected', messageIndex);
+            return;
+        }
+        if (startRec.rebound) {
+            if (matchesTurn(realtimeEventAt(graph, messageIndex), startRec.live)) return;
             // Host scripts (e.g. TRANS-AM / MVU) may update metadata tags
             // in-place without emitting MESSAGE_EDITED while queued.
-            source = bindTurnConfig({ ...source, ...live });
+            source = bindTurnConfig({ ...source, ...startRec.live });
             expectedStamp = source.stamp;
             Object.assign(job, source);
             interruptedTurns.set(messageIndex, source);
+            traceFlow('rebound', messageIndex);
         }
         // Never submit a previous turn to a newly selected destination without
         // an explicit retry. Keep the same protection on resume and reload.
         const retireChangedConfig=async()=>{
             if (silentExtractJobs.get(key)!==job || !changedTurnConfig(job) ||
-                !silentFailureMatches(getContext(),source) || !interruptedTurns.has(messageIndex)) return false;
+                !reconcileLiveTurnSource(getContext(),source,{allowArchived:false}).ok || !interruptedTurns.has(messageIndex)) return false;
             interruptedTurns.delete(messageIndex);
             job.stage='config';
             recordSilentFailure(source,retryLabels.switched,null,job);
@@ -1829,6 +1939,8 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
             await enqueueGraphWrite(chatId,()=>persistCurrentGraph(chatId));
             return;
         }
+        job.filter = filter;
+        job.expectedProse = assistantProse;
         const prevUserFloor = source.userStamp ? messageIndex - 1 : null;
         const prevMsg = prevUserFloor !== null ? ctx.chat[prevUserFloor] : null;
         const prevUserStamp = prevMsg ? floorStamp(prevMsg) : null;
@@ -1838,18 +1950,21 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
         job.userChars = userText.length;
         job.calls = [];
         job.start = nowMs();
-        const sameActiveTurn = (liveCtx) => {
-            if (silentFailureMatches(liveCtx, source, true)) return true;
-            const live = silentSource(liveCtx, messageIndex, true);
-            if (!live || live.chatId !== chatId || live.swipe !== source.swipe ||
-                live.userStamp !== source.userStamp || live.userSwipe !== source.userSwipe ||
-                (source.personaStamp != null && live.personaStamp !== source.personaStamp)) return false;
-            const liveMsg = liveCtx?.chat?.[messageIndex];
-            return Boolean(liveMsg && turnEvidence(rowData(liveMsg).text, messageIndex, filter).prose === assistantProse);
+        const reconcileActive = (liveCtx) => reconcileLiveTurnSource(liveCtx, source, {
+            allowArchived: true, filter, expectedProse: assistantProse
+        });
+        const noteStaleProse = (liveCtx) => {
+            if (requeueFresh || controller?.signal?.aborted || signal?.aborted || (source.reboundCount || 0) >= 1) return false;
+            const rec = reconcileActive(liveCtx);
+            if (rec.reason === 'prose_changed' && rec.live && canReadRealtimeReply(liveCtx?.chat?.[messageIndex], false)) {
+                requeueFresh = { ...rec.live, reboundCount: (source.reboundCount || 0) + 1 };
+                return true;
+            }
+            return false;
         };
         const active = () => getSettings().enabled && getSettings().realtimeBuildMode !== 'inline' &&
             silentExtractJobs.get(key) === job && !controller?.signal?.aborted && !signal?.aborted &&
-            activeGraphChatId === chatId && sameActiveTurn(getContext()) &&
+            activeGraphChatId === chatId && reconcileActive(getContext()).ok &&
             job.route===buildRoute() && JSON.stringify(filter) === JSON.stringify(currentStoryFilter());
         // At most one full extraction and one local correction. Both consume
         // the same deadline. Never enqueue another repair from a repair.
@@ -1865,19 +1980,31 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
             job.stage = 'prepare';
             const parsed = await extractTurnParts({floor:messageIndex,assistantText:assistantProse,
                 userText,gaps,raw:rawAssistant,settings:s,ctx,job,active,deadline});
-            if (!parsed || !active()) return;
+            if (!parsed || !active()) {
+                if (!active() && !controller?.signal?.aborted && !signal?.aborted &&
+                    currentChatId() === chatId && activeGraphChatId === chatId && getSettings().enabled) {
+                    if (!noteStaleProse(getContext())) traceFlow('rejected', messageIndex);
+                }
+                return;
+            }
             return enqueueGraphWrite(chatId, async () => {
                 job.stage = 'write';
                 activeWriteContext.floor=messageIndex;
                 const liveCtx = getContext();
                 const liveMsg = liveCtx?.chat?.[messageIndex];
-                if (!liveMsg || currentChatId() !== chatId || activeGraphChatId !== chatId || !sameActiveTurn(liveCtx)) return;
-                const commitStamp = floorStamp(liveMsg);
-                if (commitStamp !== expectedStamp) {
-                    expectedStamp = commitStamp;
-                    source = { ...source, stamp: commitStamp };
-                    job.stamp = commitStamp;
+                const commitRec = reconcileActive(liveCtx);
+                if (!liveMsg || currentChatId() !== chatId || activeGraphChatId !== chatId || !commitRec.ok) {
+                    if (currentChatId() === chatId && activeGraphChatId === chatId && getSettings().enabled && !controller?.signal?.aborted) {
+                        if (!noteStaleProse(liveCtx)) traceFlow('rejected', messageIndex);
+                    }
+                    return;
+                }
+                if (commitRec.rebound) {
+                    expectedStamp = commitRec.live.stamp;
+                    source = { ...source, ...commitRec.live };
+                    job.stamp = expectedStamp;
                     if (interruptedTurns.has(messageIndex)) interruptedTurns.set(messageIndex, source);
+                    traceFlow('rebound', messageIndex);
                 }
                 // 修复 #9：仅把实际完整送审且指纹未变的楼层记为已覆盖，绝不遮盖被截断或未送入/已编辑的历史楼层
                 const livePrevUserOk = prevUserFloor !== null &&
@@ -1910,7 +2037,7 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
                 // second model answer. A raw retry still needs all its parts.
                 const followUp = missing.length && !parsed.incompleteExtraction &&
                     (parsed.noNewFacts === true || parsed.facts?.some(f =>
-                        (f?.quote || f?.anchor || f?.content) && assistantProse.includes(f.quote || f.anchor || f.content)));
+                        (f?.quote || f?.anchor || f?.content) && includesQuote(assistantProse, f.quote || f.anchor || f.content)));
                 if (!followUp) interruptedTurns.delete(messageIndex);
                 if (parsed.incompleteExtraction && job.partError) {
                     job.partial=true;
@@ -1949,7 +2076,7 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
             }
             if (changedTurnConfig(job)) { await retireChangedConfig(); return; }
             if (active() && !getContext()?.chat?.[messageIndex]?.is_system && appearingUnseeded.length && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
-                const options = {expectedStamp, refusedGrants:refusedGrantObjects};
+                const options = {expectedStamp, source, expectedProse:assistantProse, filter, refusedGrants:refusedGrantObjects};
                 if (messageIndex === 0 && [...silentExtractJobs.values()].some(other=>other!==job && other.chatId===chatId)) {
                     enqueueNpcLoreProfileSync(chatId,appearingUnseeded,messageIndex,options);
                 } else await runTurnProfiles(chatId, appearingUnseeded, messageIndex, options, signal);
@@ -1959,8 +2086,14 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
                 await retireChangedConfig();
                 return;
             }
+            const errRec = reconcileActive(getContext());
             if (silentExtractJobs.get(key) === job && (!controller?.signal?.aborted || err?.code === 'TURN_TIMEOUT') &&
-                getSettings().enabled && silentFailureMatches(getContext(), source)) {
+                getSettings().enabled && errRec.ok) {
+                if (errRec.rebound) {
+                    source = { ...source, ...errRec.live };
+                    expectedStamp = source.stamp;
+                    job.stamp = expectedStamp;
+                }
                 const failure = silentFailureReason(err, job.stage);
                 if (failure.endsWith('超时')) noteTurnTimeout(chatId, '建图', messageIndex);
                 const reason = (job.patching ? '局部补缺 · ' : '') + failure;
@@ -1977,6 +2110,10 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
     },0,()=>{
         if (silentExtractJobs.get(key) === job) silentExtractJobs.delete(key);
         notifyTurnWaiters();
+        if (requeueFresh && getSettings().enabled && activeGraphChatId === chatId && currentChatId() === chatId) {
+            traceFlow('rebound', messageIndex);
+            enqueueSilentTurnExtraction(chatId, messageIndex, requeueFresh.stamp, requeueFresh, manualRetry);
+        }
     }).catch(err => log('后台建图准备失败', err?.name));
 }
 
@@ -3477,8 +3614,10 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
             if (item.quote!=null) {
                 const quote=typeof item.quote==='string'?item.quote.trim():'';
                 const owner=targetGraph.npcs.get(resolvedOwner);
-                if (!quote || !profileProse.includes(quote) || ![owner.name,rawOwner].some(name=>name&&quote.includes(name)) ||
-                    /如果|假如|可能|梦见|谎称|听说|回忆|曾经|打算|[？?]/u.test(quote)) continue;
+                const span=quote?findQuoteSpan(profileProse,quote):null;
+                const matched=span?.matched||'';
+                if (!span || ![owner.name,rawOwner].some(name=>name&&includesQuote(matched,name)) ||
+                    /如果|假如|可能|梦见|谎称|听说|回忆|曾经|打算|[？?]/u.test(matched)) continue;
             }
             acceptedProfiles.push(item);
             const res = targetGraph.updateNpcProfile(resolvedOwner, item, {
@@ -9730,10 +9869,11 @@ jQuery(async () => {
                 let needSilentFallback = false;
                 let appearingUnseededNpcs = [];
                 let refusedGrantObjects = [];
-                const msgStamp = floorStamp(msg);
-                const source = silentSource(ctx, messageIndex, true);
+                let msgStamp = floorStamp(msg);
+                let source = silentSource(ctx, messageIndex, true);
                 if (source) Object.assign(source,bindTurnConfig(source));
-                const receipt = turnEvidence(messageText,messageIndex);
+                const filter = currentStoryFilter();
+                const receipt = turnEvidence(messageText,messageIndex,filter);
                 traceFlow('reply',messageIndex,{body:receipt.prose.length,input:ctx.chat[messageIndex-1]?.is_user ? ctx.chat[messageIndex-1].mes?.length : 0});
                 if (!source) return;
                 const failed=failedSilentJobs.get(chatId+':'+messageIndex);
@@ -9741,12 +9881,22 @@ jQuery(async () => {
                     traceFlow('duplicate',messageIndex);
                     return;
                 }
-                const canCommit = realtimeGuard(chatId, messageIndex, msgStamp, msg.swipe_id ?? 0);
+                const canCommit = realtimeGuard(chatId, messageIndex, msgStamp, msg.swipe_id ?? 0, { filter, expectedProse: receipt.prose });
                 const pending = pendingSilentTurn(ctx, messageIndex);
                 if (!pending) forgetPendingTurn(messageIndex);
                 failedSilentJobs.delete(`${chatId}:${messageIndex}`);
                 await enqueueGraphWrite(chatId, async () => {
-                    if (!canCommit()) return;
+                    if (!canCommit()) {
+                        if (currentChatId() === chatId && activeGraphChatId === chatId && getSettings().enabled) traceFlow('rejected', messageIndex);
+                        return;
+                    }
+                    const liveCtx = getContext();
+                    const liveRec = reconcileLiveTurnSource(liveCtx, source, { allowArchived: true, filter, expectedProse: receipt.prose });
+                    if (liveRec.ok && liveRec.rebound) {
+                        source = bindTurnConfig({ ...source, ...liveRec.live });
+                        msgStamp = source.stamp;
+                        traceFlow('rebound', messageIndex);
+                    }
                     activeWriteContext.floor=messageIndex;
                     const markupReport = {};
                     let changed = archiveGeneratedSwipe(capturedRecall);
@@ -9755,7 +9905,7 @@ jQuery(async () => {
                         // Older versions could save a different greeting before
                         // play. Its calendar and archive must not follow a swipe.
                         if (graph.timeAnchor?.baseFloor === 0 && graph.timeAnchor.currentFloor === 0) graph.timeAnchor = null;
-                        graph.ensureBaselineTimeAnchor(ctx.chat, usesTransAmCalendar());
+                        graph.ensureBaselineTimeAnchor(liveCtx?.chat || ctx.chat, usesTransAmCalendar());
                         const invalidated = graph.invalidateChangedSources(0, msgStamp);
                         changed ||= Boolean(invalidated.markedEvents || invalidated.releasedCoverage);
                     }
@@ -9774,11 +9924,14 @@ jQuery(async () => {
                             changed = true;
                         }
                         changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, {
-                            canCommit, stamp: msgStamp, rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx),
+                            canCommit, stamp: msgStamp, rawChat: liveCtx?.chat || ctx.chat, cardTitle: activeCardTitleForFilter(liveCtx || ctx),
                             keepVerifiedRecalls:continuing, report: markupReport
                         }) || changed;
                     }
-                    if (!canCommit()) return;
+                    if (!canCommit()) {
+                        if (currentChatId() === chatId && activeGraphChatId === chatId && getSettings().enabled) traceFlow('rejected', messageIndex);
+                        return;
+                    }
                     recordMarkupReport(chatId, messageIndex, markupReport, '实时建图');
                     const liveSettings = getSettings();
                     // 修复 #12：按本楼实际登场参与者（participants）触发世界书建档，避免场外 trackedNpcs 提前建档或跳过已回填角色
@@ -9857,18 +10010,36 @@ jQuery(async () => {
                 });
                 // Resolve ability-based refusals from the character book before
                 // asking for missing evidence. Other profiles follow extraction.
+                const postCtx = getContext();
+                const postRec = reconcileLiveTurnSource(postCtx, source, { allowArchived: true, filter, expectedProse: receipt.prose });
+                if (postRec.ok && postRec.rebound) {
+                    source = bindTurnConfig({ ...source, ...postRec.live });
+                    msgStamp = source.stamp;
+                    traceFlow('rebound', messageIndex);
+                } else if (postRec.reason === 'prose_changed' && needSilentFallback && postRec.live && !pending) {
+                    source = bindTurnConfig({ ...source, ...postRec.live });
+                    msgStamp = source.stamp;
+                    traceFlow('rebound', messageIndex);
+                }
                 const seedFirst = refusedGrantObjects.length > 0;
                 if (!msg.is_system && (seedFirst || !needSilentFallback) && appearingUnseededNpcs.length && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
-                    const options = {expectedStamp:msgStamp, refusedGrants:refusedGrantObjects};
+                    const options = {expectedStamp:msgStamp, source, expectedProse:receipt.prose, filter, refusedGrants:refusedGrantObjects};
                     if (opening) batch.profiles.push({ids:appearingUnseededNpcs, options});
                     else enqueueNpcLoreProfileSync(chatId, appearingUnseededNpcs, messageIndex, options);
                 }
                 if (needSilentFallback) enqueueSilentTurnExtraction(chatId, messageIndex, msgStamp, source);
-                if (batch && !opening && silentFailureMatches(getContext(), batch.source)) {
-                    for (const {ids,options} of batch.profiles) enqueueNpcLoreProfileSync(chatId, ids, 0, options);
+                if (batch && !opening) {
+                    const openRec = reconcileLiveTurnSource(getContext(), batch.source, { allowArchived: true });
+                    if (openRec.ok) {
+                        for (const {ids,options} of batch.profiles) {
+                            enqueueNpcLoreProfileSync(chatId, ids, 0, openRec.rebound
+                                ? { ...options, expectedStamp: openRec.live.stamp, source: openRec.live }
+                                : options);
+                        }
+                    }
                 }
                 if (pendingAutoJudgeLogId) enqueueAutoRecallJudge(chatId, pendingAutoJudgeLogId);
-                if (!opening && silentFailureMatches(getContext(),source,true)) lastSettledReply = source;
+                if (!opening && postRec.ok) lastSettledReply = postRec.live;
             };
             if (event_types.MESSAGE_SENT) {
                 eventSource.on(event_types.MESSAGE_SENT, index => {
@@ -9898,18 +10069,28 @@ jQuery(async () => {
                 const msg = ctx?.chat?.[messageIndex];
                 if (!getSettings().enabled || !canReadRealtimeReply(msg, true)) return;
                 if (ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
+                const initialSource = silentSource(ctx, messageIndex, true);
                 const removal = reconcileFloors(ctx);
                 if (removal) await removal;
-                if (currentChatId() !== chatId || activeGraphChatId !== chatId || !getSettings().enabled ||
-                    getContext()?.chat?.[messageIndex] !== msg) return;
-                if (updateOpeningReply(ctx, messageIndex, capturedRecall)) return;
-                if (messageIndex > 0 && deferredOpeningChatId === chatId) {
-                    if (!isOpeningResponse(msg) || switchedOpening(capturedRecall?.trace, ctx.chat)) return;
-                    const reply = silentSource(ctx, messageIndex, true);
-                    if (!reply) return;
-                    return ingestFirstReply(ctx, reply, capturedRecall);
+                if (currentChatId() !== chatId || activeGraphChatId !== chatId || !getSettings().enabled) return;
+                const liveCtx = getContext();
+                const liveMsg = liveCtx?.chat?.[messageIndex];
+                if (liveMsg !== msg) {
+                    const rec = reconcileLiveTurnSource(liveCtx, initialSource, { allowArchived: true });
+                    if (!rec.ok) {
+                        traceFlow('rejected', messageIndex);
+                        return;
+                    }
+                    traceFlow('rebound', messageIndex);
                 }
-                await ingestReply(ctx, messageIndex, capturedRecall);
+                if (updateOpeningReply(liveCtx, messageIndex, capturedRecall)) return;
+                if (messageIndex > 0 && deferredOpeningChatId === chatId) {
+                    if (!isOpeningResponse(liveMsg) || switchedOpening(capturedRecall?.trace, liveCtx.chat)) return;
+                    const reply = silentSource(liveCtx, messageIndex, true);
+                    if (!reply) return;
+                    return ingestFirstReply(liveCtx, reply, capturedRecall);
+                }
+                await ingestReply(liveCtx, messageIndex, capturedRecall);
             });
             eventSource.on(event_types.MESSAGE_RECEIVED, (index,type)=>{
                 if (type==='quiet' || type==='impersonate') return;
@@ -10015,8 +10196,8 @@ jQuery(async () => {
                     await persistCurrentGraph(chatId);
                     if (mounted && currentChatId() === chatId) updateStatus();
                 });
-                if (needSilentSwipeRebuild) {
-                    enqueueSilentTurnExtraction(chatId, messageIndex, swipeMsgStamp, source);
+                if (needSilentSwipeRebuild && source) {
+                    enqueueSilentTurnExtraction(chatId, messageIndex, source.stamp, source);
                 }
             }));
         }
@@ -10082,8 +10263,8 @@ jQuery(async () => {
                     await persistCurrentGraph(chatId);
                     if (mounted && currentChatId() === chatId) updateStatus();
                 });
-                if (needSilentEditRebuild) {
-                    enqueueSilentTurnExtraction(chatId, messageIndex, editMsgStamp, source);
+                if (needSilentEditRebuild && source) {
+                    enqueueSilentTurnExtraction(chatId, messageIndex, source.stamp, source);
                 }
             }));
         }

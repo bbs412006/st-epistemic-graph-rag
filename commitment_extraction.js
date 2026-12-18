@@ -1,5 +1,6 @@
 // A model may propose a change, but the current branch's prose must support it.
 // Use the same checks for inline, silent and archival extraction.
+import { findQuoteSpan } from './quote_match.js';
 const text = s => typeof s === 'string' ? s.trim() : '';
 const canon = s => text(s).normalize('NFKC').toLowerCase().replace(/[\p{P}\s]/gu, '');
 const array = xs => Array.isArray(xs) ? xs : [];
@@ -37,12 +38,12 @@ export function unconfirmedOutcome(value) {
 
 function supportedAction(action, quote, prose) {
     if (quote.length < 4 || quote.length > 1000 || /[<>]/.test(quote)) return false;
-    const i = prose.indexOf(quote);
-    if (i < 0) return false;
+    const span = findQuoteSpan(prose, quote);
+    if (!span) return false;
     // An excerpt can omit a preceding "没有" or a final question mark.
-    const left = prose.slice(0, i).split(/[。！？；.!?;\n]/u).pop();
-    const right = /[。！？；.!?;\n]$/u.test(quote) ? '' : prose.slice(i + quote.length).match(/^[^。！？；.!?;\n]*[?？]?/u)[0];
-    const sentence = left + quote + right;
+    const left = prose.slice(0, span.start).split(/[。！？；.!?;\n]/u).pop();
+    const right = /[。！？；.!?;\n]$/u.test(span.matched) ? '' : prose.slice(span.end).match(/^[^。！？；.!?;\n]*[?？]?/u)[0];
+    const sentence = left + span.matched + right;
     if (action === 'add') {
         // A condition may be part of the undertaking itself.
         const at = sentence.search(agreed);
