@@ -6404,6 +6404,7 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
             <summary>
               <span class="egm-log-head">
                 <span class="egm-log-head-left">
+                  <span class="egm-ta-pill is-recall">${egIcon('compass')} 记忆召回</span>
                   <strong class="egm-log-title">${escapeHtml(speakerLabel)}</strong>
                   ${floorBadge}
                   ${ratingBadgeHtml}

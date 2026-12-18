@@ -46,6 +46,8 @@
 #eg-memory-panel :is(.egm-ta-pill.is-warn,.egm-badge-dropped) { --egm-status-ink:var(--egm-warn) }
 #eg-memory-panel .egm-ta-pill.is-info { --egm-status-ink:var(--egm-info) }
 #eg-memory-panel :is(.egm-ta-pill.is-accent,[data-delivery="referenced"]) { --egm-status-ink:var(--egm-accent) }
+#eg-memory-panel .egm-ta-pill.is-recall { --egm-status-ink:var(--egm-inferred) }
+#eg-memory-panel[data-ui-theme="violet-nebula"] .egm-ta-pill.is-recall { --egm-status-ink:var(--egm-start) }
 
 /* Overview */
 #eg-memory-panel :is(.egm-ov-head,.egm-ov-row) {
