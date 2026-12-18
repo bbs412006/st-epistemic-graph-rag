@@ -1586,8 +1586,31 @@ export function supportedPersonaGrant(persona, grant, prose, fact) {
     } else if (type === 'ACTOR') {
         if (observed.test(predicate) || !acted.test(predicate)) return false;
     } else return false;
-    const account = predicate.replace(observed, '').replace(/^[，,：:]\s*/, '').split(/[，,]/u)[0];
-    return matchesPersonaFact(fact.content, account, names, true);
+    const bodyAfter = predicate.replace(observed, '').replace(/^[，,：:]\s*/, '');
+    const clauses = bodyAfter.split(/[，,]/u).map(s => s.trim()).filter(Boolean);
+    const account = clauses[0] || '';
+    if (matchesPersonaFact(fact.content, account, names, true)) return true;
+    // Allow a subjectless serial-verb continuation witnessed in the same
+    // unbroken scene (e.g. "林舟亲眼看见沈星翻开旧簿，皱眉发现名册少了印章"),
+    // while still rejecting departures, time-shifts, contrasts, or a new subject.
+    if (type === 'WITNESS' && clauses.length >= 2 && clauses.length <= 3) {
+        const sightBreak = /离开|离去|离场|走出|出门|关门|消失|不见|走远|回房|转身走|背过身|转过身去/u;
+        const clauseBreak = /^(?:却|但|然而|不过|可|只是|随后|后来|不久|片刻|此时|与此同时|另一边|而|之后|事后|同时|这时)|随后|与此同时|另一边/u;
+        const leadToken = s => s.match(/^(?:[\p{Script=Han}]{2}|[A-Za-z]{2,})/u)?.[0] || '';
+        const firstLead = leadToken(account);
+        const factLead = leadToken(fact.content.trim());
+        if (!sightBreak.test(account)) {
+            for (let i = 1; i < clauses.length; i++) {
+                const seg = clauses[i];
+                if (clauseBreak.test(seg)) break;
+                if (firstLead && seg.startsWith(firstLead)) break;
+                if (factLead && seg.startsWith(factLead) && !account.includes(factLead)) break;
+                if (matchesPersonaFact(fact.content, seg, names, true)) return true;
+                if (sightBreak.test(seg)) break;
+            }
+        }
+    }
+    return false;
 }
 
 function decodePersonaGrants(item, source, chat, persona, facts, ids, locate) {

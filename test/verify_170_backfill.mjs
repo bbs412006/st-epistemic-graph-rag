@@ -70,6 +70,19 @@ test('显式获知需要正文、正确的主语与对应内容，不能借人�
     assert.equal(supports(reasoning),true);
     assert.equal(supports({...reasoning,basisFactIds:[]}),false);
     assert.equal(supports({...reasoning,distortedContent:''}),false);
+    // 同一连续目击场景下的无主语连动分句可获知，但离场、时移、转折或换主语仍拒绝
+    const clueFact = {content:'沈星发现渡船名册第7页背面少了红漆印章'};
+    assert.equal(supports(grant('林舟亲眼看见沈星翻开案头旧簿，皱眉发现渡船名册第7页背面少了红漆印章。'),undefined,clueFact),true);
+    assert.equal(supports(grant('林舟看见沈星打开暗格，顺手藏起信封。')),true);
+    for (const q of [
+        '林舟看见沈星低头，沈星藏起信封。',
+        '林舟看见沈星离开，把信封藏进砖下。',
+        '林舟看见沈星站在窗边，随后把信封藏进砖下。',
+        '林舟看见沈星站在窗边，陆离藏起信封。'
+    ]) {
+        const f = q.includes('陆离') ? {content:'陆离藏起信封。'} : {content:action};
+        assert.equal(supports(grant(q),undefined,f),false,q);
+    }
 });
 
 test('同源复用实时事实，旧 NPC 授权、别名和出场不能为主角开第二份档案', async () => {

@@ -26,9 +26,13 @@ export function isNewPromise(value) {
 
 // A statement that someone might, will, or is said to have performed an
 // action is not proof of the action. Inspect the surrounding sentence too.
+// Strip a leading narrative time-jump opener (e.g. "次日清晨，…") so completed
+// actions on the next day are not mistaken for future plans ("承诺次日归还").
+const sceneTimeOpener = /^(?:\s*(?:到了|直到|直至))?(?:次日|翌日)(?:清晨|清早|一早|早晨|早上|上午|中午|正午|午后|下午|傍晚|黄昏|入夜|晚上|晚间|夜里|夜间|深夜|午夜|凌晨|黎明|破晓|天明|天亮|天刚亮|[子丑寅卯辰巳午未申酉戌亥]时|[\d一二三四五六七八九十两]{1,2}[点时](?:半|整|许)?)?[，,]\s*/u;
 export function unconfirmedOutcome(value) {
-    return uncertain.test(value) || denied.test(value) ||
-        /尚未|仍未|并未|从未|未[曾归送收结查揭破弄解]|拒不|不肯|转述|转告|声称|自称|推测|否认|辟谣|催促|请求|命令|要求|将[归交还送查揭破]|会[归交还送查揭破]|明[天日晨早晚夜]|次日|翌日|后天|下周|改天|稍后|待[查归交还]|打算|试图|准备|希望|计划|\b(?:will|tomorrow|denied|refused|reported|claims?)\b/iu.test(value);
+    const line = text(value).replace(sceneTimeOpener, '');
+    return uncertain.test(line) || denied.test(line) ||
+        /尚未|仍未|并未|从未|未[曾归送收结查揭破弄解]|拒不|不肯|转述|转告|声称|自称|推测|否认|辟谣|催促|请求|命令|要求|将[归交还送查揭破]|会[归交还送查揭破]|明[天日晨早晚夜]|次日|翌日|后天|下周|改天|稍后|待[查归交还]|打算|试图|准备|希望|计划|\b(?:will|tomorrow|denied|refused|reported|claims?)\b/iu.test(line);
 }
 
 function supportedAction(action, quote, prose) {

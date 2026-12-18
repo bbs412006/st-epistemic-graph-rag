@@ -890,7 +890,7 @@
     padding-inline: 6px !important;
 }
 .egm-add-npc-card [data-wb="newNpcName"] { flex: 1 1 230px; }
-.eg-memory-panel [data-wb="npcProfileCard"] > .egm-actions {
+.eg-memory-panel [data-wb="npcProfileCard"] > .egm-actions:not([data-wb="profileLocks"]) {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, var(--egm-memory-submit)));
 }

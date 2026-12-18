@@ -258,3 +258,28 @@ test('改期只更新约定时间，不会传播本人尚未获知的履行进�
     assert.equal(row(a).triggerTime,'明晚');
     assert.equal(row(b).triggerTime,'后天');
 });
+
+test('句首「次日/翌日」叙事转场允许结清已完成履约，但将来计划与否定仍拒绝',()=>{
+    for (const prose of [
+        '次日子时，沈星按约将密信交给了信使。',
+        '翌日清晨，沈星如约将密信交给了信使。',
+        '到了次日傍晚，沈星把密信交给了信使。'
+    ]) {
+        const {apply,row}=setup();
+        assert.equal(apply(1,offer),1);
+        const quote = prose.split('，')[1];
+        assert.equal(apply(2,{...deliver,quote},{prose}),1,prose);
+        assert.equal(row(a).status,'fulfilled',prose);
+    }
+    const {apply,row}=setup();
+    assert.equal(apply(1,offer),1);
+    for (const bad of [
+        '次日清晨，沈星打算把密信交给信使。',
+        '次日清晨，沈星还没把密信交给信使。',
+        '沈星承诺次日将密信交给信使。',
+        '沈星次日再把密信交给信使。'
+    ]) {
+        assert.equal(apply(2,{...deliver,quote:bad},{prose:bad}),0,bad);
+    }
+    assert.equal(row(a).status,'open');
+});
