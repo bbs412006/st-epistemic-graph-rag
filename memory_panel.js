@@ -5079,8 +5079,13 @@ function renderBridgeBanner(panel, inspector) {
         const saved=({failed:'本地保存未确认',session:'仅本次会话',synced:'已同步',error:'后端同步异常',too_large:'备份超限',pending:'待同步'})[flow.saved] || (flow.revision?'已存本机':'');
         const phase=({profiles:'角色建档',graph:'建图',judge:'召回评分',vector:'向量补齐'})[flow.phase];
         const status=[flow.paused?'自动后台已暂停':phase?phase+'中':'',flow.pending?'待处理 '+flow.pending+' 楼':'',saved].filter(Boolean);
-        if (status.length) rows.push('<div class="egm-banner-row"><span>'+escapeHtml(status.join(' · '))+'</span>'+
-            '<button type="button" class="menu_button egm-btn-sm" data-action="showFlow">查看流程</button></div>');
+        const warnState = Boolean(flow.paused || ['failed', 'error', 'too_large'].includes(flow.saved));
+        const tone = warnState ? 'warn'
+            : (phase || flow.pending || flow.saved === 'pending') ? 'busy'
+            : (flow.saved === 'synced' || flow.revision) ? 'ok' : 'muted';
+        const rowClass = warnState ? 'egm-banner-row is-flow is-warn' : 'egm-banner-row is-flow';
+        if (status.length) rows.push(`<div class="${rowClass}" data-flow-tone="${tone}"><span class="egm-banner-status"><i class="egm-banner-dot" aria-hidden="true"></i><span>${escapeHtml(status.join(' · '))}</span></span>`+
+            `<button type="button" class="menu_button egm-btn-sm egm-banner-link" data-action="showFlow">查看流程${egIcon('right')}</button></div>`);
     }
     if (inspector?.silentFailures?.length) {
         const failed = inspector.silentFailures;

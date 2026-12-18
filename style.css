@@ -1354,10 +1354,6 @@
         width: 100% !important;
         justify-content: center;
     }
-    .egm-bridge-banner {
-        padding: 6px 10px;
-        margin-bottom: 8px;
-    }
 }
 
 /* ---------------------------- 哈罗悬浮球与双帧动画 ---------------------------- */
@@ -1573,35 +1569,32 @@
 .egm-bridge-banner {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
     margin-bottom: 10px;
     overflow-wrap: anywhere;
-    padding: 8px 14px;
-    border-bottom: 1px solid var(--egm-border);
-    background: rgba(224, 124, 156, 0.08);
 }
 
 .egm-banner-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 8px 10px;
     flex-wrap: wrap;
     font-size: 12.5px;
-    padding: 6px 10px;
-    border-radius: 8px;
-    border: 1px solid var(--egm-border);
-    background: rgba(0, 0, 0, 0.18);
+    padding: 7px 8px 7px 12px;
+    border-radius: 11px;
+    border: 1px solid var(--egm-line, var(--egm-border));
+    background: var(--egm-glass, rgba(0, 0, 0, 0.18));
 }
 
 .egm-banner-row.is-warn {
-    border-color: rgba(251, 191, 36, 0.45);
-    background: rgba(251, 191, 36, 0.1);
+    border-color: color-mix(in srgb, var(--egm-warn, #f4c17a) 44%, var(--egm-line, var(--egm-border)));
+    background: color-mix(in srgb, var(--egm-warn, #f4c17a) 10%, var(--egm-layer, transparent));
 }
 
 .egm-banner-row.is-info {
-    border-color: rgba(96, 165, 250, 0.45);
-    background: rgba(96, 165, 250, 0.1);
+    border-color: color-mix(in srgb, var(--egm-info, #89beff) 44%, var(--egm-line, var(--egm-border)));
+    background: color-mix(in srgb, var(--egm-info, #89beff) 10%, var(--egm-layer, transparent));
 }
 
 .egm-ta-card {
@@ -2185,17 +2178,6 @@
     .eg-memory-panel .egm-workbench-grid {
         grid-template-columns: 1fr !important;
     }
-    .eg-memory-panel .egm-banner-row:is(.is-warn, .is-info) {
-        flex-direction: column;
-        align-items: flex-start;
-    }
-    .eg-memory-panel .egm-banner-row > span {
-        flex: 1 1 120px;
-        min-width: 0;
-    }
-    .eg-memory-panel .egm-banner-row > button {
-        flex: 0 0 auto;
-    }
 }
 
 /* ==================== 多主题外观系统（10 套预设主题） ==================== */
@@ -2424,8 +2406,7 @@
 .eg-memory-panel[data-ui-theme="paper-light"] .egm-api,
 .eg-memory-panel[data-ui-theme="paper-light"] .egm-log-query,
 .eg-memory-panel[data-ui-theme="paper-light"] .egm-ai-eval-box,
-.eg-memory-panel[data-ui-theme="paper-light"] .egm-log-prompt-pre,
-.eg-memory-panel[data-ui-theme="paper-light"] .egm-banner-row {
+.eg-memory-panel[data-ui-theme="paper-light"] .egm-log-prompt-pre {
     background: rgba(255, 255, 255, 0.72);
 }
 .eg-memory-panel[data-ui-theme="paper-light"] .egm-badge {
@@ -2465,7 +2446,6 @@
 .eg-memory-panel .egm-ta-tier-pill {
     background: color-mix(in srgb, var(--egm-accent) 14%, transparent);
 }
-.eg-memory-panel .egm-bridge-banner,
 .eg-memory-panel .egm-matrix-detail {
     background: color-mix(in srgb, var(--egm-accent) 9%, var(--egm-popover-bg));
 }
