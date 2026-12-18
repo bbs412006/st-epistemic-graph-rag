@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>哈罗记忆库 · 一轮记忆的处理过程</title>
+<style>
+:root {
+  color-scheme:dark;
+  --bg:#141c2b; --layer:#1c273a; --line:#39465d; --ink:#edf2ff; --sub:#bbc8dc;
+  --a:#78d9ee; --b:#b199ff; --hot:#f4c17a; --ok:#76ddb2; --on:#0b1931;
+}
+:root[data-light] {
+  color-scheme:light;
+  --bg:#f7f4ee; --layer:#fffdf9; --line:#d7cfc9; --ink:#242937; --sub:#485267;
+  --a:#9b3f60; --b:#7e427b; --hot:#915109; --ok:#136943; --on:#fff;
+}
+* { box-sizing:border-box; min-width:0 }
+body {
+  margin:0; background:radial-gradient(ellipse at 86% 0%,color-mix(in srgb,var(--b) 12%,transparent),transparent 540px),var(--bg);
+  font:15px/1.65 system-ui,"Noto Sans CJK SC","PingFang SC",sans-serif; color:var(--ink);
+  -webkit-text-size-adjust:100%; overflow-wrap:anywhere; min-height:100vh
+}
+main { max-width:1080px; margin:auto; padding:0 32px 32px }
+h1,h2,h3,p { margin:0 }
+h1,h2 { font-family:"Noto Serif CJK SC","Songti SC",serif; line-height:1.42 }
+h1 { font-size:clamp(26px,4vw,38px); margin:28px 0 6px }
+p { color:var(--sub) }
+button { appearance:none; font:inherit; color:inherit; border-radius:9px; cursor:pointer; touch-action:manipulation;
+  border:1px solid var(--line); background:var(--layer); padding:8px 12px }
+button:focus-visible { outline:2px solid var(--a); outline-offset:2px }
+button:hover { border-color:var(--a) }
+header,footer,.brand,.title,#toggle { display:flex; align-items:center; gap:10px }
+header,footer,.title { justify-content:space-between }
+header { padding:18px 0; border-bottom:1px solid var(--line) }
+.brand { font-size:17px; font-weight:700; letter-spacing:.06em }
+.brand svg { width:29px; color:var(--a) }
+code { font:12px/1.5 ui-monospace,monospace; color:var(--a); border:1px solid var(--line);
+  border-radius:6px; padding:2px 6px; letter-spacing:0 }
+#theme { font-size:13px; padding:5px 12px }
+nav { display:grid; grid-template-columns:repeat(6,1fr); gap:7px; margin:22px 0 16px }
+nav button { padding:9px 4px; font-weight:500 }
+nav button[aria-pressed=true] { color:var(--on); background:linear-gradient(110deg,var(--a),var(--b)); border-color:transparent; font-weight:700 }
+.title { flex-wrap:wrap; margin:8px 0 18px }
+h2 { font-size:21px }
+#toggle { font-size:13px; padding:7px 10px; color:var(--sub) }
+#toggle i { width:34px; height:20px; border-radius:99px; background:var(--line); padding:3px; flex:none }
+#toggle i::before { content:""; display:block; width:14px; height:14px; border-radius:50%; background:var(--ink) }
+#toggle[aria-checked=true] i { background:linear-gradient(110deg,var(--a),var(--b)) }
+#toggle[aria-checked=true] i::before { background:var(--on); transform:translateX(14px) }
+article { border:1px solid var(--line); border-radius:18px; padding:20px 24px;
+  background:linear-gradient(116deg,color-mix(in srgb,var(--b) 8%,var(--layer)),var(--layer) 50%) }
+.layout { display:grid; grid-template-columns:minmax(0,1.4fr) minmax(0,1fr); gap:22px; align-items:start }
+ol { padding:0; margin:0; list-style:none }
+li { padding:0 0 18px 44px; position:relative; --tone:var(--a) }
+li:last-child { padding-bottom:0 }
+li:not(:last-child)::after { position:absolute; content:""; top:32px; bottom:3px; left:14px; border-left:1px dashed var(--line) }
+li b { position:absolute; top:0; left:0; width:29px; height:29px; display:grid; place-items:center;
+  border:1px solid color-mix(in srgb,var(--tone) 40%,transparent); border-radius:50%; font:13px ui-monospace,monospace; color:var(--tone) }
+li[data-kind="后台"] { --tone:var(--b) }
+li[data-kind="核对"] { --tone:var(--hot) }
+li[data-kind="保存"] { --tone:var(--ok) }
+h3 { font-size:15px; font-weight:650; line-height:1.7 }
+li small { color:var(--tone); font-weight:500; margin-right:9px; font-size:12px }
+li p { font-size:14px; margin-top:3px }
+aside { background:color-mix(in srgb,var(--bg) 70%,transparent); border:1px solid var(--line); border-radius:12px; padding:18px }
+aside h3 { font-size:13px; color:var(--a); margin-bottom:5px }
+aside strong { font-size:18px; line-height:1.55; display:block }
+aside p { margin:8px 0 14px; font-size:14px }
+aside p:last-child { margin-bottom:0 }
+aside div { border-top:1px solid var(--line); padding-top:14px }
+footer { color:var(--sub); font-size:12px; margin-top:16px; flex-wrap:wrap }
+@media (max-width:760px) {
+  main { padding-inline:16px }
+  .layout { grid-template-columns:1fr; gap:16px }
+  article { padding:14px }
+  nav { grid-template-columns:repeat(3,1fr); font-size:14px }
+  h1 { margin-top:16px }
+  header { padding:13px 0 }
+  .title { margin-top:0 }
+}
+@media (max-width:360px) {
+  main { padding-inline:11px }
+  .brand { gap:5px; font-size:15px }
+  .brand svg { width:23px }
+  #theme { padding:4px 8px }
+  li { padding-left:38px }
+  .title h2 { font-size:19px }
+}
+@media (prefers-reduced-motion:no-preference) {
+  #toggle i::before { transition:transform .16s }
+  @keyframes enter { from { opacity:.55; transform:translateY(3px) } }
+  li { animation:enter .16s ease-out }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+      <path d="M9 25h14l-3-12h-8zm3-12V7h8v6M9 7l7-5 7 5zM9 14h14M3 29q3-2 6 0t7 0 7 0 6 0M2 7l7 3-7 2m28-5-7 3 7 2M15 22v-3h2v3"/>
+    </svg>
+    哈罗记忆库 <code>v2.0.1</code>
+  </div>
+  <button id="theme" type="button"></button>
+</header>
+<h1>一轮记忆的处理过程</h1>
+<p>选择场景，再切换条件。沿着楼层查看谁在处理、哪些步骤需要等待，以及下一轮能读到什么。</p>
+<nav aria-label="游玩场景"></nav>
+<article>
+  <div class="title">
+    <h2 id="title"></h2>
+    <button type="button" id="toggle" role="switch"><i aria-hidden="true"></i><span></span></button>
+  </div>
+  <div class="layout" aria-live="polite" aria-atomic="true">
+    <ol></ol>
+    <aside>
+      <h3>当前结果</h3><strong id="result"></strong><p id="reason"></p>
+      <div><h3>去哪里核对</h3><p id="where"></p></div>
+    </aside>
+  </div>
+</article>
+<footer><span>TRANS-AM 1.5.1.16-haro · P35　/　dev 43efef8</span><span>离线示例，未连接聊天或模型</span></footer>
+<noscript>请启用 JavaScript 查看交互流程，或阅读同目录中的 workflow.md。</noscript>
+</main>
+<script>
+const cases = [
+  {
+    label:'首次游玩', title:'选好开场后，何时开始建图？', option:'收到首条有效回复',
+    resolve:yes=>({
+      steps:[
+        ['前台','挑选开场白','切换或编辑候选 #0，哈啰不因浏览而建图或写入生成日志。'],
+        ['前台','发送 #1','按现有记忆准备正文。#0 免正文比对，用户输入不单独回填。'],
+        ...(yes ? [
+          ['核对','收到 #2','先登记选定的 #0，再把 #1 和 #2 当作一轮核验。'],
+          ['保存','先保存有效内联','#2 有可靠增量时可以先保存，无需等开场的副接口。'],
+          ['后台','按需补缺','有可用副接口且两楼都缺证据时，先补 #0 再补 #2。']
+        ] : [['核对','还没有有效回复','发送后即使中止或重载，开场仍处于待处理状态。']])
+      ],
+      result:yes?'已开始处理选定的开场和首轮。':'尚未启动开场建图。',
+      reason:yes?'开场提取失败单独记录。下一句仍可使用已保存的记忆。':'正文模型能看到多少开场原文取决于宿主、预设和正则。',
+      where:'在「日志 → 处理时间线」分别搜索 #0 和 #2。核对开场与首轮的处理结果。'
+    })
+  },
+  {
+    label:'快速续玩', title:'前一轮还在补建，能发送吗？', option:'三红启用副 API 盲抽',
+    resolve:yes=>({
+      steps:[
+        ['后台','上一轮尚有缺口','正在为 #2 补抽，未完成的结果还不能用于召回。'],
+        ['前台','发送 #3','核对分支，按角色读取已确认的记忆。可选向量查询共用 80 ms。'],
+        yes?['前台','先等待盲抽','三红通过独立通道发送过滤副本。额外请求和兼容重试会增加延迟。']:
+            ['前台','沿用快骰','不额外调用盲抽副接口。'],
+        ['核对','核验最终请求','确认当前聊天、候选和受保护正文，进入正文生成。'],
+        ['保存','旧任务返回','来源仍一致才写入。新的证据可供之后的召回使用。']
+      ],
+      result:yes?'能发送，盲抽可能延后正文。':'能发送，不用等上一轮补完。',
+      reason:'近期原文可帮助衔接。慢补建不会改写本次已经组好的提示，分支发生变化时仍会停止旧请求。',
+      where:'在「日志 → 生成诊断」看检索和校验耗时。盲抽开关与渠道由三红管理。'
+    })
+  },
+  {
+    label:'人物变化', title:'第 6 楼的旧伤晚到了', option:'人工锁定当前状态',
+    resolve:yes=>({
+      steps:[
+        ['保存','先收到 #8','正文明确写出沈星已经痊愈，更新状态。'],
+        ...(yes?[['保存','在档案手改状态','手动改为「休养观察」，单独保护这个字段。']]:[]),
+        ['后台','迟到的 #6','旧楼有明确的受伤依据。核对来源后加入当时的修订。'],
+        ['核对','按生效楼重算','逐字段处理，不按模型响应抵达的先后决定现在的状态。']
+      ],
+      result:yes?'当前保持「休养观察」。':'当前保持「痊愈」。',
+      reason:yes?'只保护被手改的字段。恢复自动更新后，该字段可再次依据剧情变化。':'受伤仍属于第 6 楼。当前档案的变化不会自动让其他角色知情。',
+      where:'在「记忆 → 沈星 → 管理」核对字段和世界书状态。在「矩阵」检查具体获知版本。'
+    })
+  },
+  {
+    label:'联动归档', title:'到达自动归档批次', option:'本批查漏写入成功',
+    resolve:yes=>({
+      steps:[
+        ['核对','等候回复与建图','本例已开启三红归档、RUBY 与副模型评分。前置核对合计最多等 120 秒。'],
+        ['后台','三红大总结','批次通过来源核验，整理事件并附约定与伏笔候选。自动总结上限 180 秒。'],
+        ['核对','哈啰核实候选','核对本批原句、事实和知情人，同批不再为查漏单独请求模型。'],
+        ...(yes?[
+          ['后台','RUBY 写作分析','频率、场景和授权仍有效时，读取公开材料。建议不能直接成为事实。'],
+          ['后台','检查是否评分','联动占用解除后，核对回执、分支和评分条件。']
+        ]:[['核对','单批写入超时','查漏等候达到 30 秒，保留已归档事件，跳过本轮自动写作分析。']])
+      ],
+      result:yes?'本批完成，可继续分析。':'保留已保存事件，检查查漏阶段。',
+      reason:'这些时限针对后台交接。下一次发正文时使用已确认的记忆。',
+      where:'在「三红 → 大总结」确认由哈啰管理约定与伏笔，再对照处理时间线里的归档和分析步骤。'
+    })
+  },
+  {
+    label:'回填恢复', title:'限流后，旧告警什么时候消失？', option:'回填结果已成功保存',
+    resolve:yes=>({
+      steps:[
+        ['后台','实时建图返回 429','按服务端指定时间冷却，没有指定时默认 60 秒。'],
+        ['核对','在到期前智能补缺','本例回填获得有效事实和授权，原楼与候选仍匹配。'],
+        yes?['保存','保存有效覆盖','按即将提交的图谱过滤旧失败。成功后清理当前列表和待重试任务。']:
+            ['核对','写入未完成','保存尚未确认。仅提取到结果不能证明已经覆盖原楼。'],
+        ['核对','区分历史与当前','处理时间线可以保留当时的 429，当前待重试列表单独判断。']
+      ],
+      result:yes?'本楼不再因旧限流重复请求。':'仍需核对本机保存结果。',
+      reason:'只有有效覆盖才能消除旧提取失败。单独的保存失败和未落盘数据受保护。',
+      where:'在「总览」看当前告警，再到「日志 → 处理时间线」按楼号查本机保存及宿主同步。'
+    })
+  },
+  {
+    label:'切换回复', title:'副接口在途时切换了候选', option:'切换到候选 B',
+    resolve:yes=>({
+      steps:[
+        ['后台','为候选 A 发起补抽','记录聊天、身份、楼层、候选以及原文和配对输入的指纹。'],
+        yes?['前台','切换到 B','按新候选重算事实、人物、单向关系和召回计数。']:
+            ['前台','仍使用 A','本例没有编辑、删楼或切换连接。'],
+        ['核对','A 的结果返回','逐项复核。即使两个候选正文恰好相同，也要核对候选身份。'],
+        yes?['核对','丢弃过期响应','旧结果不能写到 B 上。B 按自己的证据处理。']:
+            ['保存','仍可接收','对通过核验的事实和获知版本执行写入。']
+      ],
+      result:yes?'A 的新结果不会进入 B。':'A 仍是当前来源，可以保存。',
+      reason:'取消请求不保证远端立刻停止。已发出的调用仍可能计费。',
+      where:'在日志中对照候选和任务号。进入矩阵按楼回看，检查当前分支的获知记录。'
+    })
+  }
+];
+const get=id=>document.getElementById(id);
+const nav=document.querySelector('nav');
+const list=document.querySelector('ol');
+const toggle=get('toggle');
+let current=0;
+function show(checked){
+  const scenario=cases[current];
+  const view=scenario.resolve(checked);
+  get('title').textContent=scenario.title;
+  toggle.querySelector('span').textContent=scenario.option;
+  toggle.setAttribute('aria-checked',String(checked));
+  [...nav.children].forEach((b,i)=>b.setAttribute('aria-pressed',String(i===current)));
+  list.replaceChildren(...view.steps.map(([kind,title,copy],i)=>{
+    const li=document.createElement('li');
+    li.dataset.kind=kind;
+    li.innerHTML='<b></b><h3><small></small></h3><p></p>';
+    li.querySelector('b').textContent=String(i+1).padStart(2,'0');
+    li.querySelector('small').textContent=kind;
+    li.querySelector('h3').append(title);
+    li.querySelector('p').textContent=copy;
+    return li;
+  }));
+  for (const id of ['result','reason','where']) get(id).textContent=view[id];
+}
+cases.forEach(({label},i)=>{
+  const b=document.createElement('button');
+  b.type='button';
+  b.textContent=label;
+  b.onclick=()=>{current=i; show(i!==1&&i!==2)};
+  nav.append(b);
+});
+toggle.onclick=()=>show(toggle.getAttribute('aria-checked')!=='true');
+function tone(isLight){
+  document.documentElement.toggleAttribute('data-light',isLight);
+  get('theme').textContent=isLight?'切换深色':'切换浅色';
+}
+get('theme').onclick=()=>tone(!document.documentElement.hasAttribute('data-light'));
+tone(matchMedia('(prefers-color-scheme: light)').matches);
+show(true);
+</script>
+</body>
+</html>

@@ -2,6 +2,8 @@
 
 **SillyTavern 扩展｜多角色知情边界 + 百楼长期记忆（知识图谱 × 向量混合检索）**
 
+[设计文档与交互预览](docs/design/README.md) · [界面规范](docs/design/interface.md) · [人物档案](docs/design/characters.md) · [关系图](docs/design/relations.md) · [后台流程](docs/design/workflow.md) · [回填与排障](docs/design/recovery.md)
+
 长篇多角色 RP 的两大硬伤：NPC 全知视角泄密、几百楼后记忆崩坏。本扩展用一张带「认知边」的知识图谱同时解决。
 
 - **可拖拽贴边吸附哈罗悬浮球**：默认在右下角（`bottom: 162`，避让其他控制台悬浮球）显示双帧哈罗，点击开关「哈罗记忆库」弹窗并触发张耳悬浮动画；支持鼠标/触屏拖拽并在松手时自动吸附左右屏幕边缘、闲置 2.5 秒贴边半藏、视口缩放自动重对齐，可在设置中随时开关。

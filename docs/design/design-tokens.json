@@ -1,0 +1,324 @@
+{
+  "version": "2.0.1",
+  "base": "43efef8",
+  "viewport": 390,
+  "themePrefix": "--egm-",
+  "themes": [
+    {
+      "id": "auto",
+      "name": "自动适配",
+      "panel-bg": "#151B29",
+      "layer": "#1E2738",
+      "popover-bg": "#283246",
+      "accent": "#A5BDF2",
+      "start": "#87DBF8",
+      "finish": "#AD9EFA"
+    },
+    {
+      "id": "transam",
+      "name": "三红炽玫",
+      "panel-bg": "#1D1720",
+      "layer": "#2A202D",
+      "popover-bg": "#362637",
+      "accent": "#F09EBA",
+      "start": "#FFC29B",
+      "finish": "#EB84C7"
+    },
+    {
+      "id": "haro-blue",
+      "name": "哈罗星蓝",
+      "panel-bg": "#141C2B",
+      "layer": "#1C273A",
+      "popover-bg": "#253349",
+      "accent": "#A4C0FF",
+      "start": "#78D9EE",
+      "finish": "#B199FF"
+    },
+    {
+      "id": "haro-mint",
+      "name": "哈罗翠绿",
+      "panel-bg": "#101E1C",
+      "layer": "#192C28",
+      "popover-bg": "#213732",
+      "accent": "#77DDC0",
+      "start": "#7CE7DB",
+      "finish": "#89D492"
+    },
+    {
+      "id": "sakura-glow",
+      "name": "樱粉柔雾",
+      "panel-bg": "#221923",
+      "layer": "#302334",
+      "popover-bg": "#3D2A40",
+      "accent": "#F4A6D0",
+      "start": "#FFC4A2",
+      "finish": "#ED93E9"
+    },
+    {
+      "id": "amber-gold",
+      "name": "琥珀暖金",
+      "panel-bg": "#1F1B15",
+      "layer": "#2B261F",
+      "popover-bg": "#362F26",
+      "accent": "#F5C47E",
+      "start": "#FFDB83",
+      "finish": "#F7A07D"
+    },
+    {
+      "id": "violet-nebula",
+      "name": "星云紫罗",
+      "panel-bg": "#191825",
+      "layer": "#24223A",
+      "popover-bg": "#312C48",
+      "accent": "#BEABFF",
+      "start": "#8BCFFF",
+      "finish": "#DA9DFA"
+    },
+    {
+      "id": "cyan-mech",
+      "name": "赛博青光",
+      "panel-bg": "#101B24",
+      "layer": "#172B37",
+      "popover-bg": "#203743",
+      "accent": "#71DDF1",
+      "start": "#78E5D4",
+      "finish": "#79B5FF"
+    },
+    {
+      "id": "slate-minimal",
+      "name": "极简冷灰",
+      "panel-bg": "#181B21",
+      "layer": "#222731",
+      "popover-bg": "#2C3340",
+      "accent": "#BECBE1",
+      "start": "#AFD8DF",
+      "finish": "#AEAEE0"
+    },
+    {
+      "id": "paper-light",
+      "name": "柔光浅纸",
+      "panel-bg": "#F7F4EE",
+      "layer": "#FFFDF9",
+      "popover-bg": "#FFFEFC",
+      "accent": "#9B3F60",
+      "start": "#B94B55",
+      "finish": "#7E427B"
+    }
+  ],
+  "auto": {
+    "dark": {
+      "panel-bg": "#151B29",
+      "layer": "#1E2738",
+      "popover-bg": "#283246",
+      "accent": "#A5BDF2",
+      "start": "#87DBF8",
+      "finish": "#AD9EFA"
+    },
+    "darkLinked": {
+      "panel-bg": "#1d1720",
+      "layer": "#2a202d",
+      "popover-bg": "#362637",
+      "accent": "#f09eba",
+      "start": "#ffc29b",
+      "finish": "#eb84c7"
+    },
+    "light": {
+      "panel-bg": "#F7F4EE",
+      "layer": "#FFFDF9",
+      "popover-bg": "#FFFEFC",
+      "accent": "#9B3F60",
+      "start": "#B94B55",
+      "finish": "#7E427B"
+    }
+  },
+  "semantic": {
+    "dark": {
+      "ink": "#edf2ff",
+      "sub": "#bbc8dc",
+      "muted": "#97a9c3",
+      "on": "#0b1931",
+      "ok": "#76ddb2",
+      "info": "#89beff",
+      "warn": "#f4c17a",
+      "inferred": "#c8aeff",
+      "secret": "#f2a6db",
+      "danger": "#ff949e",
+      "conflict": "#ffa27a",
+      "settled": "#55e6b1",
+      "memory-start": "21%",
+      "memory-end": "5%",
+      "done-start": "34%",
+      "done-end": "10%"
+    },
+    "light": {
+      "ink": "#242937",
+      "sub": "#485267",
+      "muted": "#687080",
+      "on": "#fff",
+      "ok": "#136943",
+      "info": "#235ca6",
+      "warn": "#915109",
+      "inferred": "#6946a8",
+      "secret": "#972b77",
+      "danger": "#ad3544",
+      "conflict": "#a73d16",
+      "settled": "#087052",
+      "memory-start": "16%",
+      "memory-end": "4%",
+      "done-start": "23%",
+      "done-end": "7%"
+    }
+  },
+  "classification": {
+    "actor": "#76ddb2",
+    "witness": "#89beff",
+    "hearsay": "#f4c17a",
+    "inferred": "#c8aeff",
+    "rumor": "#ff949e",
+    "secret": "#f2a6db",
+    "conflict": "#ffa27a",
+    "other": "#94a3b8",
+    "promise": "#f4c17a",
+    "clue": "#c8aeff",
+    "breached": "#ff949e",
+    "settled": "#55e6b1"
+  },
+  "gradients": {
+    "dark": {
+      "action": "linear-gradient(110deg,#78D9EE,#B199FF)",
+      "selected": "linear-gradient(118deg,color-mix(in srgb,#78D9EE 25%,#141C2B),color-mix(in srgb,#B199FF 19%,#141C2B))",
+      "hero": "linear-gradient(116deg,color-mix(in srgb,#B199FF 26%,#141C2B),color-mix(in srgb,#78D9EE 10%,#141C2B) 55%,color-mix(in srgb,#A4C0FF 17%,#141C2B))",
+      "glass": "linear-gradient(140deg,color-mix(in srgb,#78D9EE 6%,#1C273A),#1C273A 60%,color-mix(in srgb,#B199FF 5%,#1C273A))"
+    },
+    "light": {
+      "action": "linear-gradient(110deg,#B94B55,#7E427B)",
+      "selected": "linear-gradient(118deg,color-mix(in srgb,#B94B55 14%,#FFFDF9),color-mix(in srgb,#7E427B 11%,#FFFDF9))",
+      "hero": "linear-gradient(116deg,color-mix(in srgb,#7E427B 19%,#F7F4EE),color-mix(in srgb,#B94B55 8%,#F7F4EE) 55%,color-mix(in srgb,#9B3F60 13%,#F7F4EE))",
+      "glass": "linear-gradient(140deg,color-mix(in srgb,#B94B55 6%,#FFFDF9),#FFFDF9 60%,color-mix(in srgb,#7E427B 5%,#FFFDF9))"
+    }
+  },
+  "cardAngle": "132deg",
+  "typography": {
+    "title": {
+      "fontSize": "20px",
+      "lineHeight": "28px",
+      "fontWeight": "700"
+    },
+    "version": {
+      "fontSize": "11px",
+      "lineHeight": "16px",
+      "fontWeight": "500"
+    },
+    "memory": {
+      "fontSize": "14px",
+      "lineHeight": "23.1px",
+      "fontWeight": "400"
+    },
+    "meta": {
+      "fontSize": "11.5px",
+      "lineHeight": "17.825px",
+      "fontWeight": "400"
+    }
+  },
+  "controls": {
+    "role": {
+      "height": "31px",
+      "borderRadius": "99px"
+    },
+    "card": {
+      "borderRadius": "11px",
+      "padding": "12px 12px 8px",
+      "gap": "8px"
+    },
+    "action": {
+      "height": "28px",
+      "borderRadius": "6px"
+    },
+    "dropdown": {
+      "minHeight": "38px",
+      "borderRadius": "9px"
+    },
+    "slider": {
+      "height": "40px"
+    },
+    "verticalRail": {
+      "width": "16px",
+      "rest": "4px",
+      "drag": "6px"
+    },
+    "horizontalRail": {
+      "height": "16px",
+      "rest": "3px",
+      "drag": "5px"
+    },
+    "topK": {
+      "min": 1,
+      "max": 24,
+      "step": 1,
+      "default": 8
+    }
+  },
+  "compact": {
+    "viewport": 320,
+    "typography": {
+      "title": {
+        "fontSize": "18px",
+        "lineHeight": "25.2px",
+        "fontWeight": "700"
+      },
+      "version": {
+        "fontSize": "10.5px",
+        "lineHeight": "16px",
+        "fontWeight": "500"
+      },
+      "memory": {
+        "fontSize": "13.5px",
+        "lineHeight": "22.275px",
+        "fontWeight": "400"
+      },
+      "meta": {
+        "fontSize": "11px",
+        "lineHeight": "17.05px",
+        "fontWeight": "400"
+      }
+    },
+    "controls": {
+      "role": {
+        "height": "31px",
+        "borderRadius": "99px"
+      },
+      "card": {
+        "borderRadius": "11px",
+        "padding": "10px 10px 8px",
+        "gap": "8px"
+      },
+      "action": {
+        "height": "28px",
+        "borderRadius": "6px"
+      },
+      "dropdown": {
+        "minHeight": "38px",
+        "borderRadius": "9px"
+      },
+      "slider": {
+        "height": "40px"
+      },
+      "verticalRail": {
+        "width": "16px",
+        "rest": "4px",
+        "drag": "6px"
+      },
+      "horizontalRail": {
+        "height": "16px",
+        "rest": "3px",
+        "drag": "5px"
+      },
+      "topK": {
+        "min": 1,
+        "max": 24,
+        "step": 1,
+        "default": 8
+      }
+    }
+  }
+}
