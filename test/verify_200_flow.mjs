@@ -447,3 +447,34 @@ test('哈啰关闭时不会让暂停选项阻挡三红自身任务',async()=>{
     assert.equal(bridge.flowVersion,0);
     assert.equal(bridge.canRunBackground(),true);
 });
+
+test('429 后台建图失败后经智能回填补齐该楼层，立即清除失败告警并不再持久化旧异常',async()=>{
+    const h=await make();
+    const text='沈星在仓库角落捡到一张写着丙字三号泊位的船票残片。';
+    let calls=0;
+    h.respond((opts)=>{
+        calls++;
+        if(calls===1) throw Object.assign(Error('rate limited'),{status:429,retryAfterMs:60000});
+        const count=(opts.prompt.match(/(?:^|\n)SOURCE \d+\b/g)||[]).length||1;
+        const items=Array.from({length:count},(_,i)=>i===count-1
+            ? {source:i,storyTime:'第1日',participants:['沈星'],trackedNpcs:['沈星'],
+                facts:[{id:'f1',content:text,quote:text,entities:['沈星'],keywords:['船票残片','丙字三号泊位']}],
+                grants:[{npcId:'沈星',factId:'f1',sourceType:'ACTOR',quote:text}]}
+            : {source:i,storyTime:'第1日',participants:[],trackedNpcs:[],facts:[],grants:[],noNewFacts:true});
+        return {items};
+    });
+    let saved=null;
+    const storage=vm.runInNewContext('storage',h.env);
+    storage.saveGraphWithUid=async(_,uid,data)=>{saved=structuredClone(data);return true;};
+    await h.receive(ai(body(text)));
+    assert.equal(h.ui.getState().inspector.silentFailures.length,1);
+    assert.equal(h.ui.getState().inspector.silentFailures[0].floor,1);
+    await h.ui.start('gap');
+    await h.drain();
+    assert.equal(h.graph.facts.size,1);
+    assert.equal(h.ui.getState().inspector.silentFailures.length,0);
+    assert.deepEqual(saved?._failedRealtime||[],[]);
+    const callsAfterBackfill=h.calls.length;
+    await h.advance(120000);
+    assert.equal(h.calls.length,callsAfterBackfill);
+});

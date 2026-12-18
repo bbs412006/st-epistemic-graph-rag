@@ -415,11 +415,18 @@ function buildConnectionPaused(s) {
 function inheritPaused(s) {
     return (!s.analysisApi?.mode || s.analysisApi.mode==='inherit') && buildConnectionPaused(s);
 }
-function failureRows(chatId) {
-    return [...failedSilentJobs.values()].filter(j=>j.chatId===chatId).map(j=>({
-        floor:j.floor,swipe:j.swipe,stamp:j.stamp,userStamp:j.userStamp,userSwipe:j.userSwipe,
-        personaStamp:j.personaStamp,code:j.code,attempt:j.attempt,due:j.due,route:j.route,rule:j.rule
-    }));
+function isSilentFailureResolvedByCoverage(job, targetGraph = graph, ctx = getContext()) {
+    if (!job || job.code === 'saveFailed' || unsavedGraph === job.chatId) return false;
+    return Boolean(ctx?.chatId === job.chatId && targetGraph?.isCoveredFloor?.(job.floor, ctx.chat?.[job.floor], ctx.chat));
+}
+function failureRows(chatId, targetGraph = graph) {
+    const ctx = getContext();
+    return [...failedSilentJobs.values()]
+        .filter(j => j.chatId === chatId && !isSilentFailureResolvedByCoverage(j, targetGraph, ctx))
+        .map(j => ({
+            floor:j.floor,swipe:j.swipe,stamp:j.stamp,userStamp:j.userStamp,userSwipe:j.userSwipe,
+            personaStamp:j.personaStamp,code:j.code,attempt:j.attempt,due:j.due,route:j.route,rule:j.rule
+        }));
 }
 function loadFailures(ctx,data) {
     const rows = Array.isArray(data?._failedRealtime) ? data._failedRealtime : [];
@@ -427,6 +434,7 @@ function loadFailures(ctx,data) {
         if (!entry || !Number.isSafeInteger(entry.floor) || entry.floor<0 || !Object.hasOwn(retryLabels,entry.code)) continue;
         const source=silentSource(ctx,entry.floor);
         if (!source || !silentFailureMatches(ctx,{...entry,chatId:ctx.chatId})) continue;
+        if (entry.code !== 'saveFailed' && graph.isCoveredFloor(entry.floor,ctx.chat[entry.floor],ctx.chat)) continue;
         const key=ctx.chatId+':'+entry.floor;
         if (failedSilentJobs.has(key)) continue;
         const attempt=Number.isInteger(entry.attempt) ? Math.max(1,Math.min(3,entry.attempt)) : 3;
@@ -438,6 +446,18 @@ function loadFailures(ctx,data) {
         }
         traceFlow('restored',entry.floor,{attempt},true);
     }
+}
+function pruneCoveredSilentFailures(targetGraph = graph, ctx = getContext(), chatId = ctx?.chatId) {
+    if (!chatId || !Array.isArray(ctx?.chat) || !targetGraph) return false;
+    let removed = false;
+    for (const [key, item] of [...failedSilentJobs]) {
+        if (item.chatId !== chatId) continue;
+        if (!silentFailureMatches(ctx, item) || isSilentFailureResolvedByCoverage(item, targetGraph, ctx)) {
+            failedSilentJobs.delete(key);
+            removed = true;
+        }
+    }
+    return removed;
 }
 function backgroundSuspended() {
     return !!foregroundChat || getSettings().pauseBackground === true || (typeof document !== 'undefined' && document.visibilityState==='hidden') ||
@@ -472,12 +492,11 @@ function resumeRecovery(configChanged=false) {
     const route=buildRoute(s);
     for (const [key,item] of [...failedSilentJobs]) {
         if (item.chatId!==ctx.chatId) continue;
-        if (!silentFailureMatches(ctx,item)) {failedSilentJobs.delete(key);continue;}
+        if (!silentFailureMatches(ctx,item) || isSilentFailureResolvedByCoverage(item,graph,ctx)) {failedSilentJobs.delete(key);continue;}
         const fixed=configChanged && ['setup','limited','quota'].includes(item.code);
         if ((!fixed && (!item.due || item.due>Date.now() || item.route!==route)) ||
             item.rule!==floorStamp({mes:JSON.stringify(currentStoryFilter(s))})) continue;
         if (pendingSilentTurn(ctx,item.floor)) continue;
-        if (graph.isCoveredFloor(item.floor,ctx.chat[item.floor],ctx.chat)) {failedSilentJobs.delete(key);continue;}
         const source=silentSource(ctx,item.floor);
         source.attempt=fixed?1:item.attempt+1;
         source.smaller=item.code==='length';
@@ -5897,8 +5916,11 @@ async function startBackfill(mode = 'gap') {
                 updateCoverage(staged, verified, { chat: getContext().chat, storyFilter });
                 const data = staged.serialize({ binaryEmbeddings: true });
                 data._floorStamps = getContext().chat.map(floorStamp);
-                await persistSerializedData(chatId, data);
-                if (getContext()?.chatId === chatId && activeGraphChatId === chatId) graph.deserialize(data);
+                const saved = await persistSerializedData(chatId, data, { targetGraph: staged });
+                if (saved && getContext()?.chatId === chatId && activeGraphChatId === chatId) {
+                    graph.deserialize(data);
+                    if (pruneCoveredSilentFailures(graph, getContext(), chatId)) scheduleRecovery();
+                }
                 for (const { event } of decoded) attemptedKeys.add(backfillAttemptId(verifiedByKey.get(event.id)));
                 completed += confirmed;
                 noFactsCount += quiet;
@@ -6314,7 +6336,7 @@ async function drainHostBackup(queue) {
     }
 }
 
-async function persistSerializedData(chatId, serialized, { syncBackend = true, preserveMeta = false } = {}) {
+async function persistSerializedData(chatId, serialized, { syncBackend = true, preserveMeta = false, targetGraph = graph } = {}) {
     if (!chatId || blockedGraphChat === chatId) return false;
     const ctx = getContext();
     if (ctx?.chatId !== chatId && activeWriteContext?.chatId !== chatId) return false;
@@ -6328,7 +6350,7 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
         if (ctx?.chatId === chatId && Array.isArray(stamps) && stamps.length === ctx.chat?.length &&
             (stamps.length !== lastChatFloorStamps.length || stamps.some((s, i) => s !== lastChatFloorStamps[i]?.split('#', 1)[0])) &&
             stamps.every((s, i) => s === floorStamp(ctx.chat[i]))) initFloorSwipeMap(ctx.chat);
-        serialized._failedRealtime = failureRows(chatId);
+        serialized._failedRealtime = failureRows(chatId, targetGraph);
         serialized._pendingRealtime = [...interruptedTurns.values()].filter(item => item.chatId === chatId);
         // If the app closes during extraction, the reply is already in chat
         // but has not reached its inline parser. Save only its source stamps.
@@ -7311,7 +7333,8 @@ function buildInspectorState(legacyVectorCount) {
             phase:turnActivity?.chatId===cid?turnActivity.phase:'',
             revision:activeGraphRevision, saved:unsavedGraph===cid ? 'failed':storage.memoryOnly ? 'session':backendSyncStatus
         },
-        silentFailures: [...failedSilentJobs.values()].filter(job => silentFailureMatches(ctx, job))
+        silentFailures: [...failedSilentJobs.values()]
+            .filter(job => silentFailureMatches(ctx, job) && !isSilentFailureResolvedByCoverage(job, graph, ctx))
             .map(({ floor, reason, due, attempt }) => ({ floor, reason, due, attempt })),
         excludedNpcs: [...graph.excludedNpcs.values()].map(n=>({id:n.id,name:n.name})),
         npcs: Array.from(graph.npcs.values()).map(n => ({
