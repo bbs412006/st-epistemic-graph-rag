@@ -4638,11 +4638,12 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         deferOpening(context);
         return;
     }
+    const awaitingOpening = awaitingOpeningReply(context.chat);
     if (trace.openingSwipe != null) {
         trace.openingNote = '#0 免正文校验';
-        if (awaitingOpeningReply(context.chat)) {
+        if (awaitingOpening) {
             deferredOpeningChatId = startChatId;
-            trace.openingNote += ' · 收到首条回复后处理开场白';
+            trace.openingNote += ' · 首轮跳过召回，收到首条回复后依次建图开场白与本楼';
         }
     }
 
@@ -4739,52 +4740,58 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         taPresence.patched &&
         (taPresence.haroRuleEnabled || taPresence.epistemicGateEnabled || taPresence.characterContinuityEnabled)
     );
+    const skipOpeningRecall = awaitingOpening && !realtimeEventAt(graph, 0) && !graph.facts.size && !graph.npcs.size;
     const injectedFactsByNpc = new Map();
     const emittedReminders = [];
     const focusLines = taPresence.patched ? [] : undefined;
-    enterGenerationPhase(trace, 'recall');
-    const recallStartMs = trace.since;
     const currentSceneLocation = inferLatestSceneLocation(rawChat, retrievalMsgId);
-    if (isSceneMode) {
-        const observedPresent = resolveLatestObservedPresence(rawChat, retrievalMsgId);
-        const scenePick = resolveSceneNpcs(rawChat, { maxFloor: retrievalMsgId, queryText, observedPresent });
-        sceneNpcs = scenePick.sceneNpcs;
-        sceneFocusNpcs = scenePick.focusNpcs;
-        usedPresentNpcs = observedPresent;
-        scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
-            turnText,
-            topK,
-            maxPromptChars,
-            recallOptions: recallOpts,
-            presentNpcs: observedPresent,
-            focusNpcs: sceneFocusNpcs,
-            currentLocation: currentSceneLocation,
-            outInjectedByNpc: injectedFactsByNpc,
-            outCommitmentReminders: emittedReminders,
-            outFocusLines: focusLines,
-            outRecallDetails: sceneRecallDetails,
-            outSceneMerged: sceneMergedItems,
-            presetCalendar,
-            compactRules
-        });
+    let recallElapsedMs = 0;
+    if (!skipOpeningRecall) {
+        enterGenerationPhase(trace, 'recall');
+        const recallStartMs = trace.since;
+        if (isSceneMode) {
+            const observedPresent = resolveLatestObservedPresence(rawChat, retrievalMsgId);
+            const scenePick = resolveSceneNpcs(rawChat, { maxFloor: retrievalMsgId, queryText, observedPresent });
+            sceneNpcs = scenePick.sceneNpcs;
+            sceneFocusNpcs = scenePick.focusNpcs;
+            usedPresentNpcs = observedPresent;
+            scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
+                turnText,
+                topK,
+                maxPromptChars,
+                recallOptions: recallOpts,
+                presentNpcs: observedPresent,
+                focusNpcs: sceneFocusNpcs,
+                currentLocation: currentSceneLocation,
+                outInjectedByNpc: injectedFactsByNpc,
+                outCommitmentReminders: emittedReminders,
+                outFocusLines: focusLines,
+                outRecallDetails: sceneRecallDetails,
+                outSceneMerged: sceneMergedItems,
+                presetCalendar,
+                compactRules
+            });
+        } else {
+            const presentNpcs = resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, retrievalMsgId);
+            usedPresentNpcs = presentNpcs;
+            singleMeta = {};
+            const res = await graph.retrieveContextForNpc({
+                npcId: resolvedNpc,
+                queryText,
+                currentMsgId: retrievalMsgId,
+                topK,
+                queryContext: { presentNpcs, turnText },
+                recallOptions: recallOpts,
+                outMeta: singleMeta
+            });
+            activeFacts = res.activeFacts;
+            historicalFacts = res.historicalFacts;
+        }
+        enterGenerationPhase(trace, 'compose');
+        recallElapsedMs = Math.max(0, trace.since - recallStartMs);
     } else {
-        const presentNpcs = resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, retrievalMsgId);
-        usedPresentNpcs = presentNpcs;
-        singleMeta = {};
-        const res = await graph.retrieveContextForNpc({
-            npcId: resolvedNpc,
-            queryText,
-            currentMsgId: retrievalMsgId,
-            topK,
-            queryContext: { presentNpcs, turnText },
-            recallOptions: recallOpts,
-            outMeta: singleMeta
-        });
-        activeFacts = res.activeFacts;
-        historicalFacts = res.historicalFacts;
+        enterGenerationPhase(trace, 'compose');
     }
-    enterGenerationPhase(trace, 'compose');
-    const recallElapsedMs = Math.max(0, trace.since - recallStartMs);
 
     // Retrieval is asynchronous; never apply a result after the user switched chats or speakers.
     if (myEpoch !== generationEpoch || !getSettings().enabled || getContext()?.chatId !== startChatId || activeGraphChatId !== startChatId) return;
@@ -4987,7 +4994,9 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         }
     }
 
-    if (isSceneMode) {
+    if (skipOpeningRecall) {
+        // 首轮尚未建图时不执行召回与记忆注入，等待首条回复到达后依次建图 #0 与本楼
+    } else if (isSceneMode) {
         if (scenePrompt) {
             injectedMemoryText = stripPrivatePanels(scenePrompt);
             setExtensionPrompt(PROMPT_TAG, injectedMemoryText, extension_prompt_types.IN_CHAT, 1);
@@ -5168,7 +5177,8 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         const historicalItems = isSceneMode
             ? sceneRecallDetails.flatMap(d => (d.historicalFacts || []).map(it => ({...it, npcId: d.npcId, emitted: false})))
             : historicalFacts.map(it => ({...it, npcId: resolvedNpc, emitted: emittedHistoricalIds.includes(it.factId)}));
-        traceFlow('recall',targetFloor,{visible:visibleCount,recalled:recalledCount,selected:emittedCount,ms:Math.round(recallElapsedMs)});
+        if (skipOpeningRecall) traceFlow('skipRecall', targetFloor);
+        else traceFlow('recall',targetFloor,{visible:visibleCount,recalled:recalledCount,selected:emittedCount,ms:Math.round(recallElapsedMs)});
         const logged = recordRecallLog(startChatId, {
             ...memoryLogStore.captureBranch?.(rawChat, targetFloor, logFloorStamp),
             historicalItems,

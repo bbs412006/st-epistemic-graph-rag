@@ -601,7 +601,7 @@ function matrixLogState(entries, chat, stamp, graph, maxFloor) {
 const flowLabels = {
     switched:'连接或正文规则已变化 · 核对后手动重试', excluded:'正文已按规则排除', emptyBody:'清理后无有效正文', compact:'只有折叠摘要 · 原文不可用',
     withdrawn:'世界书不再匹配 · 已撤回仅来自该书的字段', protected:'已保留手改或剧情字段',
-    inlineFallback:'后台建图暂不可用 · 已启用内联规则', recall:'已完成召回与预算筛选', running:'恢复后台任务', quota:'接口额度不足 · 已暂停该连接',
+    inlineFallback:'后台建图暂不可用 · 已启用内联规则', recall:'已完成召回与预算筛选', skipRecall:'首轮跳过召回（待回复后建图）', running:'恢复后台任务', quota:'接口额度不足 · 已暂停该连接',
     fragment:'分片请求结束', loreApi:'世界书建档接口', judgeApi:'召回评分接口', episodeApi:'阶段结晶接口',
     backfillApi:'回填与补缺接口', backfillDone:'回填核对完成', backfillStop:'回填暂停 · 查看操作记录',
     send:'准备发送 · 使用已提交记忆', fast:'后台仍在处理 · 本次发送未等待', vector:'向量超时 · 已用本地检索',

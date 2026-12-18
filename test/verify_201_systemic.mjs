@@ -465,3 +465,48 @@ test('profileBacklog 与 receiveTurn 对象克隆替换：脚本改写后均自�
     await h.drain();
     assert.equal(h.graph.npcs.get('沈星')?.profile?.role, '暗哨', 'profileBacklog 解除忙碌后遇到 MVU 改写应自动续接');
 });
+
+test('开局首轮（#2 生成前）跳过召回，#2 到达后后台依次建完 #0 与 #2，后续楼正常召回', async t => {
+    const openingProse = '沈星在庭院里收起了铜钥匙。';
+    const reply2Prose = '沈星将旧账本递给了林舟。';
+    const extractedFloors = [];
+    const h = await setupLive(t, (body) => {
+        const prompt = body.messages.map(m => m.content).join('\n');
+        if (prompt.includes('铜钥匙')) {
+            extractedFloors.push(0);
+            return ok(JSON.stringify(deltaPayload(openingProse)));
+        }
+        extractedFloors.push(2);
+        return ok(JSON.stringify(deltaPayload(reply2Prose)));
+    });
+    // 重置为全新开局（#0 为卡片开场白，无 gen_finished，#1 为玩家首条消息）
+    h.ctx.chat = [row(`<ta_zh>${openingProse}</ta_zh>`), player('你拿着什么？')];
+    await h.handlers.get('chat_changed')();
+
+    let retrieveCalls = 0;
+    const origSingle = h.graph.retrieveContextForNpc.bind(h.graph);
+    const origScene = h.graph.buildSceneEpistemicPrompt.bind(h.graph);
+    h.graph.retrieveContextForNpc = async (...args) => { retrieveCalls++; return origSingle(...args); };
+    h.graph.buildSceneEpistemicPrompt = async (...args) => { retrieveCalls++; return origScene(...args); };
+
+    // 1. 生成 #2 前：不做召回，流程日志明确标记首轮跳过召回
+    await h.env.epistemicGraphInterceptor(structuredClone(h.ctx.chat), 8192, assert.fail, 'normal');
+    assert.equal(retrieveCalls, 0, '#2 生成前不应执行任何图谱召回');
+    const tlBefore2 = h.flowEntries();
+    assert.ok(tlBefore2.some(e => e.code === 'skipRecall' && e.floor === 2), '时间线应记录首轮跳过召回');
+    assert.equal(tlBefore2.some(e => e.code === 'recall' && e.floor === 2), false, '#2 不应输出常规召回记录');
+    assert.equal(h.requests.length, 0, '#2 到达前不应提前建 #0');
+
+    // 2. #2 到达后：后台依次建完 #0 与 #2
+    h.ctx.chat.push(row(`<ta_zh>${reply2Prose}</ta_zh>`));
+    await h.handlers.get('message_received')(2);
+    await h.drain();
+    assert.deepEqual(extractedFloors, [0, 2], '#2 到达后应按顺序连续建完 #0 与 #2');
+    assert.deepEqual(h.facts(), [openingProse, reply2Prose]);
+
+    // 3. 下一轮（#4 生成前）：正常恢复召回
+    h.ctx.chat.push(player('刚才那把铜钥匙呢？'));
+    await h.env.epistemicGraphInterceptor(structuredClone(h.ctx.chat), 8192, assert.fail, 'normal');
+    assert.equal(retrieveCalls, 1, '首轮之后（#4 生成前）必须正常恢复召回');
+    assert.ok(h.flowEntries().some(e => e.code === 'recall' && e.floor === 4));
+});
