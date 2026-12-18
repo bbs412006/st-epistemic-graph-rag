@@ -1059,3 +1059,68 @@ test('开场、手动重试、后续后台建图和连接测试使用各自的�
     assert.equal(h.requests.length,4);
     assert.equal(api.thinkingParam,'thinking');
 });
+
+test('开场保存、排队与提取期间，MVU/脚本原地改写第2楼元数据标签不吞掉第2楼建图', {timeout:5000}, async t => {
+    const started2 = Promise.withResolvers(), release2 = Promise.withResolvers();
+    let reqNo = 0;
+    const h = await setup(t, (body) => {
+        reqNo++;
+        const user = body.messages[1]?.content || '';
+        if (user.includes('当前楼层：第 0 楼')) return answer(opening);
+        started2.resolve();
+        return release2.promise.then(() => answer(reply));
+    });
+    const storage = vm.runInNewContext('storage', h.env);
+    const origSave = storage.saveGraphWithUid.bind(storage);
+    let mutatedOnOpeningSave = false;
+    t.mock.method(storage, 'saveGraphWithUid', async (...args) => {
+        // 模拟 TRANS-AM/MVU 在 #0 保存期间原地改写 #2（无 MESSAGE_EDITED 事件）
+        if (!mutatedOnOpeningSave && h.ctx.chat[2]) {
+            mutatedOnOpeningSave = true;
+            h.ctx.chat[2].mes = '<ta_zh>' + reply + '</ta_zh><ta_status>{"step":1}</ta_status>';
+        }
+        return origSave(...args);
+    });
+    await h.start();
+    await h.generate();
+    h.ctx.chat.push(row('<ta_zh>' + reply + '</ta_zh><UpdateVariable>hp=100</UpdateVariable>'));
+    const p = h.handlers.get('message_received')(2);
+    await started2.promise;
+    // 模拟 #2 提取请求在途期间 MVU 再次原地移除非正文状态标签（正文 prose 保持一致）
+    h.ctx.chat[2].mes = '<ta_zh>' + reply + '</ta_zh>';
+    release2.resolve();
+    await p;
+    await h.drain();
+    assert.equal(reqNo, 2, '第 0 楼与第 2 楼应各提取一次');
+    assert.deepEqual(h.facts(), [opening, reply], '第 2 楼不能被原地脚本改写静默吞掉');
+    assert.equal(h.graph.isCoveredFloor(2, h.ctx.chat[2], h.ctx.chat), true);
+});
+
+test('正文含 Markdown 强调与标点变体时引文规范化保留真实事实，仍拦截编造与私密面板引文并写入诊断', async t => {
+    const mdOpening = '**武玄霜**冷声道：“宗门令牌已封存……”<ta_inner>私密内容：秘宝藏在后山。</ta_inner>';
+    const softQuote = '武玄霜冷声道：「宗门令牌已封存...」';
+    const h = await setup(t, () => ok(JSON.stringify({
+        present: ['武玄霜'],
+        userPresent: [],
+        facts: [
+            { id: 'f1', content: '武玄霜称宗门令牌已封存', quote: softQuote },
+            { id: 'f2', content: '武玄霜赠予了飞剑', quote: '武玄霜赠予了飞剑' },
+            { id: 'f3', content: '秘宝藏在后山', quote: '秘宝藏在后山' }
+        ],
+        grants: [
+            { npcId: '武玄霜', factId: 'f1', sourceType: 'ACTOR', quote: softQuote },
+            { npcId: '武玄霜', factId: 'f2', sourceType: 'ACTOR', quote: '武玄霜赠予了飞剑' },
+            { npcId: '武玄霜', factId: 'f3', sourceType: 'ACTOR', quote: '秘宝藏在后山' }
+        ]
+    })));
+    h.ctx.chat[0] = row(mdOpening);
+    await h.play();
+    assert.deepEqual(h.facts(), ['武玄霜称宗门令牌已封存']);
+    const [fid] = h.graph.facts.keys();
+    assert.equal(h.graph.knowledgeAt('武玄霜', fid)?.sourceType, 'ACTOR');
+    const ingestLog = h.wandActions.getLogs().entries.find(e => e.opType === 'ingest' && e.floor === 0);
+    assert.ok(ingestLog);
+    assert.match(ingestLog.summary, /写入 1 条事实/);
+    assert.match(ingestLog.summary, /过滤原句不符事实 2 条/);
+    assert.match(ingestLog.stats.diagnostics, /过滤原句不符事实 2 条/);
+});

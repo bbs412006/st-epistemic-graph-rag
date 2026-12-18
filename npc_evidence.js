@@ -1,7 +1,9 @@
 // Only for model-generated grants. Imports, author edits, and existing knowledge
 // keep their own provenance. A rejected observation never invalidates the fact.
 const clean = value => typeof value === 'string' ? value.normalize('NFKC').toLowerCase()
+    .replace(/\*\*|__|~~|\*/gu, '')
     .replace(/[“”「」『』]/gu, '"').replace(/[‘’]/gu, "'").replace(/。/gu, '.')
+    .replace(/……|…|\.{3,}/gu, '…').replace(/——|--/gu, '—')
     .replace(/[ \t]+/g, ' ').replace(/ ?([,.!?:;"]) ?/gu, '$1').trim() : '';
 
 const absent = /^(?:已|早就|早已|刚刚|已经|先行|转身|悄悄|暂时|当时)*(?:(?:不|未|没(?:有)?)在(?:场|这里|现场|屋内|房里|附近|$)|缺席|(?:没|未)到场|离场|离席|离开|走远|走了|退场|不知情|毫不知情|一无所知|was absent\b|was not present\b|had (?:already )?left\b)/u;

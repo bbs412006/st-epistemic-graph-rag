@@ -217,9 +217,10 @@ function recordRecallLog(chatId, payload) {
 
 function recordMarkupReport(chatId, floor, report, sourceLabel = '实时建图') {
     if (!memoryLogStore || !report) return;
-    if (report.diagnostics || report.ingestedFacts || report.refusedGrants || report.commitmentUpdatedCount || report.noNewFacts || report.addedGrants || report.reviewGaps || report.profileUpdatedCount || report.relationUpdatedCount) {
+    if (report.diagnostics || report.ingestedFacts || report.refusedGrants || report.rejectedFacts || report.commitmentUpdatedCount || report.noNewFacts || report.addedGrants || report.reviewGaps || report.profileUpdatedCount || report.relationUpdatedCount) {
         const parts = [report.noNewFacts ? '无新增事实' : `写入 ${report.ingestedFacts || 0} 条事实`];
         if (report.partial) parts.push('提取不完整，见接口诊断');
+        if (report.rejectedFacts > 0) parts.push(`过滤原句不符事实 ${report.rejectedFacts} 条`);
         if (Array.isArray(report.participants) && report.participants.length) {
             parts.push(`在场：${report.participants.slice(0, 5).join('、')}`);
         }
@@ -1204,12 +1205,21 @@ function finishOpeningWork(batch) {
     const ctx = getContext();
     const {source, reply, capturedRecall} = batch;
     openingWork = null;
-    if (!getSettings().enabled || activeGraphChatId !== source.chatId ||
-        !silentFailureMatches(ctx, source, true) || !silentFailureMatches(ctx, reply, true)) return;
-    return watchTurnTask(source.chatId, () => ingestReply(ctx, reply.floor, capturedRecall, batch)).catch(err => {
+    if (!getSettings().enabled || activeGraphChatId !== source.chatId || currentChatId() !== source.chatId) return;
+    const liveReply = silentSource(ctx, reply.floor, true);
+    if (!liveReply || !isOpeningResponse(ctx.chat?.[reply.floor])) return;
+    if (pendingSilentTurn(ctx, liveReply.floor) ||
+        matchesTurn(realtimeEventAt(graph, liveReply.floor), liveReply)) return;
+    // Host scripts (e.g. TRANS-AM / MVU / Tavern Helper) may rewrite #0 or #2
+    // metadata in-place while #0 is saving without emitting MESSAGE_EDITED.
+    // Still ingest the live first reply instead of silently dropping it.
+    const sameBranch = liveReply.swipe === reply.swipe &&
+        liveReply.userStamp === reply.userStamp && liveReply.userSwipe === reply.userSwipe;
+    const liveRecall = sameBranch ? capturedRecall : null;
+    return watchTurnTask(source.chatId, () => ingestReply(ctx, liveReply.floor, liveRecall, batch)).catch(err => {
         log('首条回复写入失败', err?.name);
-        if (getSettings().enabled && silentFailureMatches(getContext(), reply)) {
-            recordSilentFailure(reply, '本地图谱写入或保存失败', null, {stage:'save'});
+        if (getSettings().enabled && silentFailureMatches(getContext(), liveReply)) {
+            recordSilentFailure(liveReply, '本地图谱写入或保存失败', null, {stage:'save'});
         }
     });
 }
@@ -1360,24 +1370,41 @@ function validateTurnClaims(input, prose, target, priorIds, original = '') {
     const payload = repairTurnReferences(input,prose,target,priorIds);
     if (!payload.facts?.length || !Array.isArray(payload.facts)) return payload;
     const normalize = text => text.normalize('NFKC').replace(/\s+/gu,'');
+    const normalizeSoft = text => normalize(text)
+        .replace(/\*\*|__|~~|\*/gu, '')
+        .replace(/[“”‘’「」『』"'`]/gu, '"')
+        .replace(/……|…|\.{3,}/gu, '…')
+        .replace(/——|--|—/gu, '—');
     const body = normalize(prose);
+    const softBody = normalizeSoft(prose);
     const raw = original ? normalize(original.replace(inlineBlocks, '')) : '';
+    const softRaw = original ? normalizeSoft(original.replace(inlineBlocks, '')) : '';
     const rejected = new Set();
     const facts = payload.facts.map(f => {
         // A legacy paraphrase can omit its quote. A literal copied exclusively
         // from an excluded panel cannot be rescued by omitting the quote.
         const literal = raw && typeof f?.content === 'string' &&
             normalize(extractQueryFloorText({ mes:f.content }).text);
-        if (!literal || !raw.includes(literal) || body.includes(literal)) {
+        const softLiteral = literal ? normalizeSoft(literal) : '';
+        const fromExcludedOnly = literal && raw.includes(literal) && !body.includes(literal) &&
+            !(softLiteral && softBody.includes(softLiteral));
+        if (!fromExcludedOnly) {
             if (f?.quote == null) return f;
             const quote = typeof f.quote === 'string' && normalize(f.quote);
-            if (quote && !/[<>]/.test(quote) && body.includes(quote)) return f;
+            if (quote && !/[<>]/.test(quote)) {
+                if (body.includes(quote)) return f;
+                const softQuote = normalizeSoft(f.quote);
+                if (softQuote.length >= 4 && softBody.includes(softQuote) &&
+                    !(softRaw && softRaw.includes(softQuote) && !softBody.includes(softQuote))) {
+                    return f;
+                }
+            }
         }
         rejected.add(String(f.id ?? ''));
         return {id:f.id,content:''};
     });
     if (!rejected.size) return payload;
-    const checked = {...payload,facts};
+    const checked = {...payload, facts, _rejectedFactCount: (payload._rejectedFactCount || 0) + rejected.size};
     for (const key of ['grants','personaGrants','commitments','beliefs']) {
         if (Array.isArray(checked[key])) checked[key] = checked[key].filter(item =>
             !rejected.has(String(item?.factId ?? '')) &&
@@ -1572,7 +1599,8 @@ function turnDiagnostics(job, reason, report) {
         lines.push('失败阶段 '+at+' · '+reason);
     }
     if (report) {
-        lines.push((report.partial ? '提取不完整' : '已保存')+' · 写入 '+(report.ingestedFacts || 0)+' 条事实 · 拒绝 '+
+        lines.push((report.partial ? '提取不完整' : '已保存')+' · 写入 '+(report.ingestedFacts || 0)+' 条事实'+
+            (report.rejectedFacts ? ' · 过滤原句不符事实 '+report.rejectedFacts+' 条' : '')+' · 拒绝 '+
             (report.refusedGrants || 0)+' 项授权 · 待核实 '+(report.reviewGaps || 0)+' 项');
     }
     return [lines.join('\n'),...job.calls].join('\n\n');
@@ -1679,6 +1707,7 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
                 }
             }
             parsed = validateTurnClaims(parsed,part.assistantText,graph);
+            if (parsed?._rejectedFactCount) job.rejectedFacts = (job.rejectedFacts || 0) + parsed._rejectedFactCount;
             if (fragment && !parsed.incompleteExtraction && !parsed.partialDelta &&
                 parsed.facts?.every(f=>f.content) && Array.isArray(parsed.grants)) {
                 (job.pieces ??= new Set()).add(fragment);
@@ -1747,7 +1776,20 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
         if (silentExtractJobs.get(key) !== job || controller?.signal?.aborted) return;
         const s = getSettings();
         const ctx = getContext();
-        if (!s.enabled || activeGraphChatId !== chatId || !silentFailureMatches(ctx, source)) return;
+        if (!s.enabled || activeGraphChatId !== chatId) return;
+        if (!silentFailureMatches(ctx, source)) {
+            const live = silentSource(ctx, messageIndex);
+            if (!live || live.chatId !== chatId || live.swipe !== source.swipe ||
+                live.userStamp !== source.userStamp || live.userSwipe !== source.userSwipe ||
+                (source.personaStamp != null && live.personaStamp !== source.personaStamp) ||
+                matchesTurn(realtimeEventAt(graph, messageIndex), live)) return;
+            // Host scripts (e.g. TRANS-AM / MVU) may update metadata tags
+            // in-place without emitting MESSAGE_EDITED while queued.
+            source = bindTurnConfig({ ...source, ...live });
+            expectedStamp = source.stamp;
+            Object.assign(job, source);
+            interruptedTurns.set(messageIndex, source);
+        }
         // Never submit a previous turn to a newly selected destination without
         // an explicit retry. Keep the same protection on resume and reload.
         const retireChangedConfig=async()=>{
@@ -1796,9 +1838,18 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
         job.userChars = userText.length;
         job.calls = [];
         job.start = nowMs();
+        const sameActiveTurn = (liveCtx) => {
+            if (silentFailureMatches(liveCtx, source, true)) return true;
+            const live = silentSource(liveCtx, messageIndex, true);
+            if (!live || live.chatId !== chatId || live.swipe !== source.swipe ||
+                live.userStamp !== source.userStamp || live.userSwipe !== source.userSwipe ||
+                (source.personaStamp != null && live.personaStamp !== source.personaStamp)) return false;
+            const liveMsg = liveCtx?.chat?.[messageIndex];
+            return Boolean(liveMsg && turnEvidence(rowData(liveMsg).text, messageIndex, filter).prose === assistantProse);
+        };
         const active = () => getSettings().enabled && getSettings().realtimeBuildMode !== 'inline' &&
             silentExtractJobs.get(key) === job && !controller?.signal?.aborted && !signal?.aborted &&
-            activeGraphChatId === chatId && silentFailureMatches(getContext(),source,true) &&
+            activeGraphChatId === chatId && sameActiveTurn(getContext()) &&
             job.route===buildRoute() && JSON.stringify(filter) === JSON.stringify(currentStoryFilter());
         // At most one full extraction and one local correction. Both consume
         // the same deadline. Never enqueue another repair from a repair.
@@ -1808,6 +1859,7 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
             const patching = gaps.length > 0;
             job.start = nowMs();
             job.calls = [];
+            job.rejectedFacts = 0;
             job.patching = patching;
             job.received = false;
             job.stage = 'prepare';
@@ -1819,7 +1871,14 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
                 activeWriteContext.floor=messageIndex;
                 const liveCtx = getContext();
                 const liveMsg = liveCtx?.chat?.[messageIndex];
-                if (!liveMsg || currentChatId() !== chatId || activeGraphChatId !== chatId || floorStamp(liveMsg) !== expectedStamp) return;
+                if (!liveMsg || currentChatId() !== chatId || activeGraphChatId !== chatId || !sameActiveTurn(liveCtx)) return;
+                const commitStamp = floorStamp(liveMsg);
+                if (commitStamp !== expectedStamp) {
+                    expectedStamp = commitStamp;
+                    source = { ...source, stamp: commitStamp };
+                    job.stamp = commitStamp;
+                    if (interruptedTurns.has(messageIndex)) interruptedTurns.set(messageIndex, source);
+                }
                 // 修复 #9：仅把实际完整送审且指纹未变的楼层记为已覆盖，绝不遮盖被截断或未送入/已编辑的历史楼层
                 const livePrevUserOk = prevUserFloor !== null &&
                     liveCtx.chat?.[prevUserFloor] &&
@@ -1828,6 +1887,7 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
                 const exactCoveredFloors = parsed.incompleteExtraction ? [] : [messageIndex];
                 if (!parsed.incompleteExtraction && prevUserFloor !== null && livePrevUserOk) exactCoveredFloors.push(prevUserFloor);
                 const report = {};
+                if (job.rejectedFacts) report.rejectedFacts = job.rejectedFacts;
                 const previous = realtimeEventAt(graph, messageIndex);
                 const supplement = previous?.partialDelta && matchesTurn(previous, source);
                 const apply = supplement ? parseAndApplyGraphMarkup : applyDeltaPayloadToGraph;
@@ -3480,6 +3540,7 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
         options.report.hadDelta = (!options.partialDelta && normalizedFacts.length > 0) || noNewFacts ||
             (!rawFacts.length && cleanedGrants.length > 0 && !invalidGrants && !refused.length && !options.partialDelta);
         options.report.ingestedFacts = (options.report.ingestedFacts || 0) + normalizedFacts.length;
+        if (payload._rejectedFactCount) options.report.rejectedFacts = Math.max(options.report.rejectedFacts || 0, payload._rejectedFactCount);
         options.report.refusedGrants = (options.report.refusedGrants || 0) + refused.length + conflicts.size;
         // Only ability-based refusals can be retried after lorebook sync.
         if (conflicts.size) options.report.refusedEvidence = [...conflicts.values()];
