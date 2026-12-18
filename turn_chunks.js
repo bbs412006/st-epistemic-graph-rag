@@ -87,7 +87,7 @@ function repairRanges(source, gaps) {
     return { ranges: merged, missing };
 }
 
-export function splitTurnSources({ assistantText = '', userText = '', gaps = [] } = {}) {
+export function splitTurnSources({ assistantText = '', userText = '', gaps = [], smaller=false } = {}) {
     const prose = text(assistantText);
     if (!prose.trim()) return [];
     const targeted = list(gaps).length > 0;
@@ -106,7 +106,7 @@ export function splitTurnSources({ assistantText = '', userText = '', gaps = [] 
     const last = inputs.pop();
     for (const input of inputs) add(0, 0, input);
     for (const [from,to] of ranges) {
-        for (const [start,end] of slices(prose, assistantLimit, from, to)) {
+        for (const [start,end] of slices(prose, smaller ? Math.min(2100,Math.max(400,Math.ceil(prose.length/2))) : assistantLimit, from, to)) {
             add(start, end, start === 0 ? last : undefined);
         }
     }

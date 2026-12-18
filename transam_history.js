@@ -186,6 +186,9 @@ export function patchHistoryHandoff(preset, sha256) {
     return {
         historyChanged: historyOwnerChanged || reviewChanged || safety.changed, historyOwnerChanged,
         safetyChanged: safety.changed, safetyMissing: safety.missing,
+        workflowReady:ext.transam_console.presetVersion==='1.5.0.9' ?
+            entries.some(s=>typeof s?.content==='string' && s.content.split('/* P34-haro-workflow */').length===3 &&
+                s.content.includes('canArchiveBatch') && s.content.includes('beginLinkedStage')) : undefined,
         historyUiChanged, summaryChanged, repairChanged, followupReady, reviewReady, reviewChanged,
         regex, promptsChanged: patchNarrativePrompts(preset) || trailersChanged,
     };

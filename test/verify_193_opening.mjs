@@ -72,7 +72,7 @@ async function setup(t, respond) {
     return {ctx,graph,env,handlers,wandActions,requests,warnings,receive,drain,start,play,generate,
         failures:()=>wandActions.getState().inspector.silentFailures,
         logs:()=>wandActions.getLogs().entries.filter(e=>e.opType === 'ingest_failed'),
-        facts:()=>[...graph.facts.values()].map(f=>f.content)};
+        facts:()=>[...graph.facts.values()].sort((a,b)=>a.messageId-b.messageId).map(f=>f.content)};
 }
 
 const inline = line => '<ta_zh>'+line+'</ta_zh><ta_graph_delta>'+JSON.stringify(payload(line))+'</ta_graph_delta>';
@@ -428,38 +428,39 @@ async function timedOpening(t, durations) {
     return {h,first,sendNext,pending,advance,calls,aborts};
 }
 
-test('首发不等待，下一轮计时涵盖建图和串行建档，118 秒后正常召回，与检索耗时分开',async t=>{
+test('两次发送都不等待 118 秒后台作业，建档仍按顺序完成',async t=>{
     const {h,sendNext,pending,advance,calls,aborts}=await timedOpening(t,[45000,34000,39000]);
-    await advance(118000);
+    await advance(0);
     await pending;
     await sendNext();
-    assert.deepEqual(calls,[0,45000,79000]);
-    assert.deepEqual(aborts,[]);
+    assert.deepEqual(calls,[0]);
     const entry=latestRecall(h);
     assert.equal(entry.elapsedMs,0);
-    assert.match(entry.stats.diagnostics,/已观察耗时 118.00 秒/);
-    assert.match(entry.stats.diagnostics,/建图 45.00 秒\n发送准备 0 ms\n角色建档 73.00 秒\n记忆检索 0 ms/);
+    assert.match(entry.stats.diagnostics,/未等待副接口/);
+    assert.match(entry.stats.diagnostics,/已观察耗时 0 ms/);
     assert.doesNotMatch(entry.stats.diagnostics,/船长|铜钥匙|渡口|private-test-key/);
+    await advance(118000);
+    assert.deepEqual(calls,[0,45000,79000]);
+    assert.deepEqual(aborts,[]);
+    assert.equal(h.env.window.__haroMemory__.isBusy(),false);
 });
 
 for (const host of [false,true]) {
-    test((host?'宿主停止':'等待超过上限')+'时仅记一次召回前中止，后台收尾后可以重试',async t=>{
+    test((host?'宿主停止':'后台超过两分钟')+'时不记为哈啰拦截，未结束的建档仍能收尾',async t=>{
         const {h,first,pending,advance,calls,aborts}=await timedOpening(t,[45000,40000,45000]);
-        await advance(host?60000:120000);
-        if (host) h.handlers.get('generation_stopped')();
+        await advance(0);
         await pending;
-        assert.deepEqual(aborts,host?[]:[true]);
-        assert.equal(latestRecall(h).id,first.id);
-        const [op]=preRecallStops(h);
-        assert.equal(op.floor,4);
-        assert.equal(op.stats.source,host?'host':'wait_timeout');
-        assert.match(op.stats.stop,/角色建档/);
-        assert.match(op.stats.diagnostics,host?/角色建档 15.00 秒/:/角色建档 75.00 秒/);
+        const sent=latestRecall(h);
+        assert.notEqual(sent.id,first.id);
+        await advance(host?60000:120000);
+        if(host) h.handlers.get('generation_stopped')();
+        assert.deepEqual(aborts,[]);
+        assert.equal(latestRecall(h).stats.source,host?'host':'');
+        assert.equal(preRecallStops(h).length,0);
         await advance(130000);
-        assert.equal(latestRecall(h).id,first.id);
+        assert.equal(latestRecall(h).id,sent.id);
         await h.generate();
         assert.deepEqual(calls,[0,45000,85000]);
-        assert.equal(preRecallStops(h).length,1);
         assert.equal(latestRecall(h).deliveryStatus,'selected');
         assert.doesNotMatch(latestRecall(h).stats.diagnostics,/建档|超时|停止事件/);
     });
@@ -507,11 +508,11 @@ test('角色建档副接口超时后继续按序处理，诊断与主请求的�
     const failures=h.wandActions.getLogs().entries.filter(e=>e.opType==='api_failed');
     assert.equal(failures.length,1);
     assert.match(failures[0].summary,/请求超时/);
-    assert.match(latestRecall(h).stats.diagnostics,/世界书建档 #0 接口超时/);
+    assert.doesNotMatch(latestRecall(h).stats.diagnostics,/世界书建档 #0 接口超时/);
     assert.notEqual(latestRecall(h).deliveryStatus,'failed');
     h.handlers.get('generation_stopped')();
     assert.equal(latestRecall(h).stats.source,'host');
-    assert.match(latestRecall(h).stats.diagnostics,/世界书建档 #0 接口超时/);
+    assert.doesNotMatch(latestRecall(h).stats.diagnostics,/世界书建档 #0 接口超时/);
 });
 
 test('开场白浏览、编辑、来回切换和预览请求不建图、不记日志、不拦截。首发只读最后选择', async t => {
@@ -630,7 +631,7 @@ test('首发和收楼不等副接口，联动分析等待收尾，开场失败�
     await started.promise;
     await h.handlers.get('message_received')(2);
     await h.handlers.get('generation_ended')();
-    assert.deepEqual(h.facts(),[]);
+    assert.deepEqual(h.facts(),[reply],'第 2 楼内联在开场接口返回前已保存');
     let done=false;
     const ready=h.env.window.__haroMemory__.prepareAnalysis(h.ctx.chatId).then(ok=>{done=true;return ok;});
     await flush();
@@ -744,7 +745,9 @@ test('开场建图期间切聊，旧结果不串入新聊天，切回后按指�
     const signal=await started.promise;
     const old={chatId:h.ctx.chatId,chat:h.ctx.chat,chatMetadata:h.ctx.chatMetadata};
     const marker=saved.get(old.chatId)._pendingRealtime;
-    assert.equal(marker[0]?.afterOpening?.floor,2);
+    assert.equal(marker[0]?.floor,0);
+    assert.equal(marker[0]?.afterOpening,undefined);
+    assert.ok(saved.get(old.chatId).facts.some(([,f])=>f.content===reply),'内联回复应独立持久化');
     assert.doesNotMatch(JSON.stringify(marker),/账本|铜钥匙|然后呢/);
     Object.assign(h.ctx,{chatId:'different',chat:[row(alternative)],chatMetadata:{}});
     await h.handlers.get('chat_changed')();
@@ -763,7 +766,7 @@ test('开场建图期间切聊，旧结果不串入新聊天，切回后按指�
     assert.deepEqual(h.facts(),[opening,reply]);
 });
 
-test('开场提取期间首条回复换页并编辑，只在开场之后处理最终版本', {timeout:5000}, async t => {
+test('开场提取期间首条回复换页并编辑，先存最终版本再补开场', {timeout:5000}, async t => {
     const started=Promise.withResolvers(), response=Promise.withResolvers();
     const h=await setup(t,()=>{started.resolve();return response.promise;});
     await h.start();
@@ -775,7 +778,7 @@ test('开场提取期间首条回复换页并编辑，只在开场之后处理�
     await h.handlers.get('message_swiped')(2);
     h.ctx.chat[2].mes=inline(alternative);
     await h.handlers.get('message_edited')(2);
-    assert.deepEqual(h.facts(),[]);
+    assert.deepEqual(h.facts(),[alternative]);
     response.resolve(answer(opening));
     await h.drain();
     assert.deepEqual(h.facts(),[opening,alternative]);

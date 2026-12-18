@@ -1763,9 +1763,10 @@ const inspectIncomplete = text => {
             const consoleSource = p => p.extensions.tavern_helper.scripts.find(s => s.content.includes('P14-lock-migration')).content;
             const ownerInstalled = consoleSource(patched).includes('/* P31-haro-followups */');
             const reviewInstalled = consoleSource(patched).includes('/* P32-haro-review */');
-            const safety = consoleSource(patched).includes('/* P33-haro-export-privacy */') ? [] : ['P33:play-safety'];
-            if (reviewInstalled) assert.deepEqual(upgrade.report.applied, safety);
-            else if (ownerInstalled) assert.deepEqual(upgrade.report.applied, ['P32:followup-review', ...safety]);
+            const safety = consoleSource(patched).includes('/* P34-haro-workflow */') ? [] : ['P33:play-safety'];
+            const promptChange=consoleSource(patched).includes('/* P34-haro-workflow */') ? [] : ['P31:followups'];
+            if (reviewInstalled) assert.deepEqual(upgrade.report.applied, [...promptChange,...safety]);
+            else if (ownerInstalled) assert.deepEqual(upgrade.report.applied, [...promptChange,'P32:followup-review', ...safety]);
             else assert.ok(upgrade.report.applied.every(tag => ['P31:followups', 'P19:history-owner', 'P20:continuity-prompts', 'P32:followup-review', ...safety].includes(tag)));
             // Run the shipped bridge readers against one intact legacy ledger.
             // Background extraction disables Slot 8 but must keep Haro as owner.

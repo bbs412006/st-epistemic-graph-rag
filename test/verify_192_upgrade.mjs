@@ -6,6 +6,8 @@ import { patchTransAmPreset } from '../tools/transam_bridge_patch.mjs';
 import { upgradeHistoryFile, upgradePlaySafety } from '../transam_history.js';
 import { patchFollowupReview } from '../transam_followup_review.js';
 
+import { patchNarrativePrompts } from '../transam_prompts.js';
+
 const marker = '/* P32-haro-review */';
 const read = path => JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
 const consoleOf = obj => obj.extensions.tavern_helper.scripts.find(s => s.content.includes('function readTaBridgeSnapshot() {'));
@@ -55,9 +57,9 @@ if (process.env.HARO_P31_TEST_PRESET || process.argv[2] || existsSync(legacy)) {
         assert.equal(ui.reviewReady, true);
         assert.equal(ui.reviewChanged, true);
         assert.equal(ui.historyChanged, true);
-        assert.equal(ui.promptsChanged, false);
+        assert.equal(ui.promptsChanged, true);
         assert.equal(cli.report.warning, undefined);
-        assert.deepEqual(cli.report.applied, ['P32:followup-review','P33:play-safety']);
+        assert.deepEqual(cli.report.applied, ['P31:followups','P32:followup-review','P33:play-safety']);
         assert.deepEqual(ui.safetyMissing, []);
         assert.equal(ui.json, JSON.stringify(cli.preset, null, 2));
         const code = consoleOf(cli.preset).content;
@@ -66,6 +68,7 @@ if (process.env.HARO_P31_TEST_PRESET || process.argv[2] || existsSync(legacy)) {
         const expected = structuredClone(p31);
         consoleOf(expected).content = patchFollowupReview(original);
         upgradePlaySafety(expected);
+        patchNarrativePrompts(expected);
         assert.deepEqual(cli.preset, expected);
         const next = await upgradeHistoryFile(ui.json);
         assert.equal(next.json, ui.json);
@@ -87,12 +90,13 @@ if (process.env.HARO_P31_TEST_PRESET || process.argv[2] || existsSync(legacy)) {
         assert.equal(ui.reviewChanged, false);
         const expected = structuredClone(custom);
         upgradePlaySafety(expected);
+        patchNarrativePrompts(expected);
         assert.deepEqual(JSON.parse(ui.json),expected);
         assert.ok(consoleOf(expected).content.includes('function parseBigSummary(/* custom */'));
         assert.ok(ui.safetyMissing.includes('控制台'));
         const cli = patchTransAmPreset(custom);
         assert.match(cli.report.warning, /查漏.*P33/);
-        assert.deepEqual(cli.report.applied,['P33:play-safety']);
+        assert.deepEqual(cli.report.applied,['P31:followups','P33:play-safety']);
         assert.deepEqual(cli.preset,expected);
     });
 }

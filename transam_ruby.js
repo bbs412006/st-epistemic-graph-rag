@@ -9,6 +9,12 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
     const events = ctx.eventTypes;
     const removers = [];
     let ui, currentApi, currentScope, preferences, saved, pending, analyzing, timer, turn, streamEnd, resume;
+    /* P34-haro-workflow */
+    let rubyStage;
+    function finishRuby(status='skip') {
+        rubyStage?.close(status);
+        rubyStage=null;
+    }
     let audit = '';
     let count = 0, seen = null, note = '', sent = '', generation = 0;
     const getContext = () => host.SillyTavern.getContext();
@@ -52,6 +58,7 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         };
     };
     function cancel() {
+        finishRuby();
         host.clearTimeout(timer);
         timer = null;
         resume = null;
@@ -203,6 +210,7 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
                     throw Error('当前剧情或图谱尚未就绪。');
                 }
             }
+            if (automatic) rubyStage?.start();
             analyzing = job;
             host.clearTimeout(job.watch);
             // Keep the slot reserved until settlement even for older writing
@@ -343,6 +351,10 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         if (!replacement && ++count < preferences.every) { refresh(); return; }
         const epoch = generation, origin = currentScope, meta = c.chatMetadata, swipe = m.swipe_id ?? 0;
         const id = c.chat.length - 1, body = m.mes;
+        if (host.__haroMemory__?.flowVersion===2) {
+            finishRuby();
+            rubyStage=host.__haroMemory__.beginLinkedStage?.('ruby',state.chatId,id);
+        }
         const deadline = Date.now() + 300000;
         let attempts = 0, checks = 0;
         const current = () => epoch === generation && origin === scope() && api() === currentApi &&
@@ -357,20 +369,30 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
         };
         const wait = () => {
             timer = resume = null;
-            if (!current()) return;
+            if (!current()) {
+                if (epoch===generation) finishRuby();
+                return;
+            }
+            if (host.__haroMemory__?.canRunBackground?.()===false) {
+                finishRuby();
+                return;
+            }
             const live = status();
             if (live.manualOnly || (live.error && !live.waitingForGraph)) {
+                finishRuby();
                 note = '权限或设置已变化，自动分析已取消。';
                 refresh();
                 return;
             }
             const phase = summaryPhase();
             if (phase === 'failed' || Date.now() >= deadline || ++checks > 300) {
+                finishRuby();
                 note = '前置任务未完成，已跳过本轮自动分析。';
                 refresh();
                 return;
             }
             if (draining.has(currentApi)) {
+                finishRuby();
                 note = '本轮因上次请求超时而跳过自动分析。RUBY 空闲后可手动分析。';
                 refresh();
                 return;
@@ -382,7 +404,10 @@ export function mountRubyWriting({host, doc, ctx, tabList, tabButtons, scrollBod
                 refresh();
                 return;
             }
-            void run(true, retry);
+            const stage=rubyStage;
+            void run(true, retry).finally(()=>{
+                if (stage && stage===rubyStage && !timer && !resume) finishRuby(saved?'done':'skip');
+            });
         };
         count = 0;
         note = replacement ? '换页或重生成后待分析，快速切换只分析最后一页。' : '等待分析 #' + id + '。';
@@ -624,11 +649,17 @@ export function createHaroSummaryOrder() {
         return live(turn) && m && turn.chat.at(-1) === m && m.mes === turn.body &&
             (m.swipe_id ?? 0) === turn.swipe && !m.is_system && !m.is_user;
     };
+    /* P34-haro-workflow */
+    function reserve(turn) {
+        if (host.__haroMemory__?.flowVersion!==2 || turn.flow) return;
+        turn.flow=host.__haroMemory__.beginLinkedStage?.('summary',turn.chatId,turn.chat.length-1);
+    }
     function received(id, type) {
         const turn = summaryTurn || job;
         if (!turn || !live(turn) || Number(id) !== turn.chat.length - 1 || type === 'quiet') return;
         const m = turn.chat.at(-1);
         if (!m || m.is_user || m.is_system || !m.mes?.trim() || m.mes.trim() === '...') return;
+        reserve(turn);
         turn.received = m;
         turn.receivedSwipe = m.swipe_id ?? 0;
     }
@@ -667,12 +698,17 @@ export function createHaroSummaryOrder() {
         if (!turn || bigSummaryContext()?.chat?.at(-1)?.is_system) return;
         summaryTurn = null;
         job = turn;
+        reserve(turn);
         turn.phase = 'waiting';
         const owns = () => typeof haroOwnsFollowups === 'function' && haroOwnsFollowups();
         const haroOnly = owns();
         const deadline = Date.now() + 120000;
         const afterReply = async () => {
-            if (job !== turn || !live(turn)) return;
+            if (job !== turn || !live(turn) || host.__haroMemory__?.canRunBackground?.()===false) {
+                turn.phase='failed';
+                turn.flow?.close('failed');
+                return;
+            }
             summaryTimer = null;
             const last = turn.chat.at(-1);
             const haro = host.__haroMemory__;
@@ -685,6 +721,7 @@ export function createHaroSummaryOrder() {
             const remaining = deadline - Date.now();
             if (remaining <= 0) {
                 turn.phase = 'failed';
+                turn.flow?.close('failed');
                 summaryStatus.textContent = '等待回复或建图超时，已跳过本轮自动总结。';
                 return;
             }
@@ -697,6 +734,7 @@ export function createHaroSummaryOrder() {
                 last?.mes !== turn.lastMes || last?.swipe_id !== turn.lastSwipeId;
             if (!changed || last?.is_user !== false || last.is_system || !last.mes?.trim()) {
                 turn.phase = 'failed';
+                turn.flow?.close('failed');
                 return;
             }
             turn.reply = last;
@@ -707,6 +745,7 @@ export function createHaroSummaryOrder() {
             const expire = (ms, reason) => host.setTimeout(() => {
                 if (job !== turn || !live(turn) || turn.phase !== 'waiting') return;
                 turn.phase = 'failed';
+                turn.flow?.close('failed');
                 summaryStatus.textContent = reason;
                 if (activeSummaryIsAuto && bigSummaryBusy) triggerBigSummaryAbort(reason);
             }, ms);
@@ -732,6 +771,14 @@ export function createHaroSummaryOrder() {
                 }
                 const settings = readSummarySettings();
                 if (settings.autoByChat[turn.scope] === true && bigSummaryTargets(turn.chat, settings.count).length >= settings.count) {
+                    const floors=bigSummaryTargets(turn.chat,settings.count).slice(0,settings.count)
+                        .map(row=>Number(row?.message_id ?? row));
+                    if (haro?.flowVersion===2 && haro.canArchiveBatch?.(turn.chatId,floors)===false) {
+                        summaryStatus.textContent='本批仍有待核实的楼层，先保留原文。';
+                        return;
+                    }
+                    turn.flow?.start();
+                    turn.didArchive=true;
                     await runBigSummary(settings.count, summaryCustomApi(settings), { singleBatch: true, auto: true });
                     if (bigSummaryAbort || haroOnly !== owns() || !current(turn) || turn.phase !== 'waiting') return;
                 }
@@ -741,6 +788,7 @@ export function createHaroSummaryOrder() {
             } finally {
                 host.clearTimeout(watchdog);
                 if (turn.phase === 'waiting') turn.phase = 'failed';
+                turn.flow?.close(turn.phase==='done' ? turn.didArchive?'done':'skip':'failed');
             }
         };
         summaryTimer = host.setTimeout(() => void afterReply(), 400);
@@ -761,7 +809,7 @@ export function upgradeFollowupOrder(source) {
     const current = createHaroSummaryOrder.toString().replaceAll('\r\n', '\n');
     if (installed === current) return source;
     const stock = source.includes('/* P31-haro-followups */') ? '6462:4097514916' : '6213:267077323';
-    return stamp(installed) === stock ? source.replace(installed, () => current) : null;
+    return [stock, '6731:4140560601'].includes(stamp(installed)) ? source.replace(installed, () => current) : null;
 }
 
 function upgradeSummaryOrder(source) {
@@ -807,7 +855,7 @@ export function upgradeRubyWriting(raw) {
     const replacement = mountRubyWriting.toString().replaceAll('\r\n', '\n');
     // Both the standalone updater and the preset migration need to replace
     // the pair atomically. P30 used a different order function from P31/32.
-    if (stamp(installed) === '30281:687426897') {
+    if (['30281:687426897','31479:107976090'].includes(stamp(installed))) {
         if (source.split('function createHaroSummaryOrder(').length !== 2 ||
             source.split('summaryPhase: haroSummaryOrder.phase,').length !== 2 ||
             !source.includes('  rubyWriting = (function mountRubyWriting(')) return raw;

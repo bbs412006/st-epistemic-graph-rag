@@ -22,7 +22,8 @@ const installed = source.slice(start, end);
 const replacement = mountRubyWriting.toString().replaceAll('\r\n', '\n');
 const known = ['a213e5f2b023250cd25de1ffc7cd6305a00b1ebe50e1ac3534022b25b619497e',
     '73bbc8ed6de0ad084a944f1b30541ae472f8a5aa00c25ecf82963df738aff863',
-    'b6d0dae79d76924d6aad0cf096db12f22b86e1f4bceff62947927ec71f86a51a'];
+    'b6d0dae79d76924d6aad0cf096db12f22b86e1f4bceff62947927ec71f86a51a',
+    '1bfec0e11a35927af4b358af382c1230de03c730311afa6fc6a1d36248e9ce17'];
 if (installed !== replacement && !known.includes(createHash('sha256').update(installed).digest('hex'))) {
     throw Error('已有自定义 RUBY 函数，请手动核对改动');
 }

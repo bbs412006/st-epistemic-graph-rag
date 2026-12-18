@@ -93,14 +93,14 @@ Slot 5: <ta_record> after prose/side blocks.
 const compactGraph = `<ta_rule_haro_memory>
 <!-- haro-bridge v1 -->
 Slot 8: <ta_graph_delta>更新后仅一次纯JSON</ta_graph_delta>。有<ta_time>则照抄，否则省略storyTime。OOC或续写不补时间。
-约定伏笔仅归哈啰。正文按各人所知回应强触发项，勿强推履约或揭晓。
+约定伏笔仅归哈啰。正文按各人所知回应强触发，勿强推履约或揭晓。
 逐场核对正文至结尾，查物品易手、身份伤势、约定、泄密转述、关系及伏笔。小总结仅查漏，据正文记谁如何获知。
-{"present":["在场NPC"],"trackedNpcs":["要角含提及"],"userPresent":["直接听到上条用户发言的NPC"],"storyTime":"","location":"","aliases":{"真名":["专属别名"]},"facts":[{"id":"按前缀","content":"原文事实短句","entities":[],"keywords":[],"isSecret":false,"supersedesFactId":null}],"grants":[{"npcId":"","factId":"","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","quote":"具名获知原句","sourceNpc":"转述者","distortedContent":"转述误信推断填本人版","noticedCue":"subtle必填","basisFactIds":["推断据本人线索"]}]}
+{"present":["在场NPC"],"trackedNpcs":["要角含提及"],"userPresent":["直接听到上条用户发言的NPC"],"storyTime":"","location":"","aliases":{"真名":["专属别名"]},"facts":[{"id":"按前缀","content":"原文事实短句","entities":[],"keywords":[],"isSecret":false,"supersedesFactId":null}],"grants":[{"npcId":"","factId":"","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","quote":"具名获知原句","sourceNpc":"转述者","distortedContent":"转述误信推断用本人版","noticedCue":"subtle必填","basisFactIds":["本人线索"]}]}
 选项、假设、提及、玩家未说出口的心声不入图或授权。传闻限所闻，转述旧事用原factId。在场不等于知情，排除否定、离场。迹象隐情分记。
 事实和知情均无新增才填noNewFacts:true、facts:[]、grants:[]，仍按实填 present 和 userPresent。
-事实可附storyTime、anchor、requiresAbilities禁编、持久state{entity,field,value}、伏笔narrative{key:复用,status:open|progress|partial|resolved,importance:1–3}。主角用user。
+可附storyTime、anchor、requiresAbilities禁编、持久state{entity,field,value}、伏笔narrative{key:复用,status:open|progress|partial|resolved,importance:1–3}。主角用user。
 personaGrants:[{"factId":"","sourceType":"","quote":"本轮正文含主角名或明确你/我的获知原句"}]只引事实勿另总结，旁白或userPresent不授权。
-profilePatches:[{npc,role,appearance,status,publicTraits,privateTraits}]
+profilePatches:[{npc,role,appearance,status,publicTraits,privateTraits,quote}]
 relations:[{from,to,"stance":"原文态度",trust,note:单向印象}]。from为user仅据上条用户本人对具名者明示，附"evidence":"原话"，禁据AI代写、选项或心理推断。
 commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"沿用编号","content":"","knowers":["本次获知者"],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"含人和事原句","factId":""}]。inform告知进展。重提、计划、到期不算履约或失约。
 </ta_rule_haro_memory>`;
@@ -111,7 +111,7 @@ export function reviseHaroRule(content, version = '1.5.0.4') {
     const signature = fingerprint(lf);
     // Previously shipped compact P27 through P30 rows are eligible on the 1.5.0.9 line
     // only. A user's edited rule must survive both CLI and panel upgrades.
-    if (signature !== '2278:756defb0' && !(version === '1.5.0.9' && ['1544:4691383b', '1557:c49e980a', '1559:6760603d', '1559:b9a1ba78'].includes(signature))) return content;
+    if (signature !== '2278:756defb0' && !(version === '1.5.0.9' && ['1544:4691383b', '1557:c49e980a', '1559:6760603d', '1559:b9a1ba78', '1559:f6d2c995'].includes(signature))) return content;
     const next = version === '1.5.0.9' ? compactGraph : lf
         .replace(/4\. 严格知情授权：[^\n]+/, '4. 逐条授权：present 只说明在场，trackedNpcs 只供登记。只给确实亲历、看见、听见或有明确传递渠道的具名者 grants。可见迹象与隐情分开，看到手抖不代表知道原因。subtle:true 填实际察觉机会 noticedCue。INFERRED 用 basisFactIds 引用本人已有线索，保留不确定性。转述写 sourceNpc，distortedContent 只写听者收到的版本。玩家未说出口的内容不入图。')
         .replace(/5\. 状态演进与无事处理：[^\n]+/, '5. 物品易手、伤势变化等记录最新状态，有可核对的旧事实才填 supersedesFactId（如 f1）。重提约定不算履行。没有新事实时 facts 和 grants 为空数组，仍按实填 present 和 userPresent，别把被提及者算作在场。');

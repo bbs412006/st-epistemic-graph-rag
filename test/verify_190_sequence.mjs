@@ -196,7 +196,7 @@ scenario('首轮在收楼后按开场、用户与回复、角色建档、评分�
     assert.deepEqual([...h.graph.facts.values()].map(f=>f.content), [claim,replacement]);
 });
 
-scenario('快速接续正文等到上轮提取完成，quiet 子请求不等待自身队列', async t => {
+scenario('快速接续先读已提交版本，后台保存后下一轮再召回，quiet 不等待', async t => {
     const h = await fixture(t);
     const prompts = new Map();
     h.env.setExtensionPrompt = (name, value) => prompts.set(name, value);
@@ -207,9 +207,14 @@ scenario('快速接续正文等到上轮提取完成，quiet 子请求不等待�
     const normal = h.normal().then(() => { finished = true; });
     await h.env.epistemicGraphInterceptor(structuredClone(h.ctx.chat), 8192, () => {}, 'quiet');
     await flush();
-    assert.equal(finished, false, '新正文还不能按旧图谱召回');
+    assert.equal(finished, true, '上一轮副接口不能拖住发送');
+    assert.ok(!prompts.get('epistemic_graph_rag')?.includes(claim));
+    assert.equal(h.bridge().isBusy(),true);
     extraction.reply(payload());
     await Promise.all([received, normal]);
+    assert.equal(await h.prepare(),true);
+    assert.ok(!prompts.get('epistemic_graph_rag')?.includes(claim),'不能改写已组装的请求');
+    await h.normal();
     assert.ok(prompts.get('epistemic_graph_rag')?.includes(claim));
     assert.equal(h.requests.length, 1);
 });
@@ -384,8 +389,8 @@ scenario('副接口无响应时本地截止时间释放任务，超时的响应�
     assert.deepEqual([...h.graph.facts.values()].map(f => f.content), [replacement]);
 });
 
-scenario('真实哈罗桥与三红、RUBY 调度器联动，慢建图和慢总结期间分析不可抢跑', async t => {
-    const h = await fixture(t);
+scenario('P34 真实哈罗桥与三红、RUBY 联动，慢建图和慢总结期间分析不可抢跑，评分最后执行', async t => {
+    const h = await fixture(t,{judge:true});
     const { ctx, env, taBridgeObj } = h;
     const stages = [], callbacks = new Map();
     const summary = Promise.withResolvers(), ruby = Promise.withResolvers();
@@ -468,10 +473,17 @@ scenario('真实哈罗桥与三红、RUBY 调度器联动，慢建图和慢总�
     await flush();
     await step();
     assert.deepEqual(stages, ['summary', 'ruby']);
+    assert.deepEqual(h.requests.map(r=>r.kind),['graph']);
     assert.equal(env.__taRubyAnalysisBusy(scope()), true);
     assert.ok(h.snapshot().text.includes(claim));
     ruby.resolve({ chatId: scope(), support: {}, notes: {}, rejected: [], isCurrent: () => true });
     await flush();
     assert.equal(env.__taRubyAnalysisBusy(scope()), false);
     assert.equal(callbacks.size, 0);
+    const judge=await h.expectStage('graph','judge');
+    judge.reply(judgment);
+    assert.equal(await h.prepare(),true);
+    const codes=h.wandActions.getLogs().timeline.map(r=>r.code).reverse();
+    assert.deepEqual(codes.filter(k=>['archive','archived','ruby','rubyDone','judge','rated'].includes(k)),
+        ['archive','archived','ruby','rubyDone','judge','rated']);
 });

@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '1.9.7';
+const PANEL_VERSION = '2.0.0';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -935,6 +935,8 @@ function memoriesTabHtml() {
               </select>
               <small data-wb="profileScopeNote"></small>
             </label>
+            <div class="egm-hint-text" data-wb="loreState"></div>
+            <div class="egm-actions" data-wb="profileLocks"></div>
             <div class="egm-profile-preview" data-wb="profilePreview" aria-live="polite" hidden></div>
             <div class="egm-actions">
               <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="saveNpcProfile">保存档案</button>
@@ -1840,6 +1842,22 @@ function logsTabHtml(state = {}) {
         <p class="egm-log-note">日志与导出可能含角色隐私。最终请求仅记录到插件处理完成，无法确认模型是否接收。</p>
         <span class="egm-hint-text" data-state="judgeProgress" ${(judge.progress || judge.note) ? '' : 'hidden'}>${escapeHtml(judge.progress || judge.note || '')}</span>
       </section>
+      <details class="egm-settings-card egm-fold-card egm-flow" data-fold="flow">
+        <summary class="egm-fold-summary">
+          <span class="egm-section-title">${egIcon('history')}处理时间线</span>
+          <span class="egm-fold-sub" data-state="flowLabel"></span>
+        </summary>
+        <div class="egm-fold-body">
+          <div class="egm-actions">
+            <button type="button" class="menu_button egm-btn-sm" data-action="filterFlow" aria-pressed="false">只看异常</button>
+            <button type="button" class="menu_button egm-btn-sm" data-action="copyFlow">复制排障信息</button>
+            <button type="button" class="menu_button egm-btn-sm" data-action="retryFilteredFloor" hidden>重试本楼</button>
+            <button type="button" class="menu_button egm-btn-sm" data-action="toggleBackground">暂停后台</button>
+          </div>
+          <div class="egm-hint-text">上方搜索框可查 #楼号、任务编号或 HTTP 状态。最近 180 步，复制不含剧情、角色名和连接信息。</div>
+          <ol data-state="flowSteps" class="egm-flow-steps"></ol>
+        </div>
+      </details>
       <div class="egm-log-tools">
         <details class="egm-logs-grading">
           <summary>${egIcon('adjust')}评分与筛选 <span data-state="logFilterLabel"></span>${egIcon('down')}</summary>
@@ -2705,6 +2723,14 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             compactSub.textContent = pieces.length ? pieces.join(' · ') : '暂无档案，点「管理」填写';
         }
         renderProfileEditor(panel, profile, inspector.chatId || '', selectedNpcId);
+        const loreState=panel.querySelector('[data-wb="loreState"]');
+        if (loreState) loreState.textContent='世界书 · '+(({ready:'已核对',waiting:'待加载或复核',missing:'未匹配，下次登场复查',local:'本地核对',partial:'已补部分，待复核'})[profile.loreStatus]||'待核对');
+        const locks=panel.querySelector('[data-wb="profileLocks"]');
+        if (locks) {
+            locks.hidden=!profile.protectedFields?.length;
+            locks.innerHTML=(profile.protectedFields||[]).filter(k=>Object.hasOwn(profileLabels,k)).map(k=>
+                '<button type="button" class="menu_button egm-btn-sm" data-action="unlockField" data-field="'+k+'">'+egIcon('lock')+' 恢复自动更新 · '+escapeHtml(profileLabels[k])+'</button>').join('');
+        }
         const seedLoreBtn = panel.querySelector('[data-action="seedNpcProfileFromLore"]');
         if (seedLoreBtn) seedLoreBtn.disabled = !state.hasChat || Boolean(state.running) || !selectedNpcId;
 
@@ -3468,6 +3494,13 @@ async function handleClick(event) {
             setNotice('请先保存记忆分析所用的接口设置', 'warn');
             return;
         }
+        if (action === 'unlockField') {
+            if (await actions.allowProfileUpdate?.(selectedNpcId,button.dataset.field)) {
+                setNotice('已恢复该字段的自动更新，当前值保留','ok');
+                refreshMemoryPanel();
+            }
+            return;
+        }
         if (action === 'seedNpcProfileFromLore') {
             if (!selectedNpcId || typeof actions?.seedNpcProfileFromLore !== 'function') return;
             const targetNpc = selectedNpcId;
@@ -3890,9 +3923,18 @@ async function handleClick(event) {
             refreshMemoryPanel();
             return;
         }
-        if (action === 'retrySilentFailures') {
+        if (action === 'showFlow') {
+            switchTab('logs');
+            const section=root()?.querySelector('[data-fold="flow"]');
+            if (section) {section.open=true;section.scrollIntoView?.({block:'nearest'});}
+            return;
+        }
+        if (action === 'retrySilentFailures' || action === 'retryFilteredFloor') {
             if (graphApiDirty()) return;
-            const count = actions.retrySilentFailures();
+            const one=action==='retryFilteredFloor';
+            const q=logSearchQuery.trim();
+            if (one && !/^#\d+$/.test(q)) return;
+            const count = actions.retrySilentFailures(one ? Number(q.slice(1)) : null);
             setNotice(count ? `已安排重试 ${count} 楼` : '没有可重试的原始楼层', count ? 'info' : 'warn');
             return;
         }
@@ -3910,15 +3952,19 @@ async function handleClick(event) {
                     const changed = result.historyChanged || result.historyUiChanged || result.promptsChanged || result.regex === 'updated';
                     if (changed) triggerJsonDownload(result.filename, result.json);
                     if (result.followupReady === false) {
-                        setNotice((changed ? '已导出其他更新。' : '') + '控制台与配套版本不一致，三红未决事项仍会运行。请使用配套 P33 预设。', 'warn', 10000);
+                        setNotice((changed ? '已导出其他更新。' : '') + '控制台与配套版本不一致，三红未决事项仍会运行。请使用配套 P34 预设。', 'warn', 10000);
                         return;
                     }
                     if (result.reviewReady === false) {
-                        setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义大总结。要启用约定与伏笔查漏，请使用配套 P33 预设。', 'warn', 10000);
+                        setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义大总结。要启用约定与伏笔查漏，请使用配套 P34 预设。', 'warn', 10000);
                         return;
                     }
                     if (result.safetyMissing?.length) {
                         setNotice((changed ? '已导出可升级的部分。' : '') + '未完整升级至 P33 的组件有' + result.safetyMissing.join('、') + '。已保留自定义内容，分享前请检查凭据。', 'warn', 10000);
+                        return;
+                    }
+                    if (result.workflowReady===false) {
+                        setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义调度。要按新版顺序执行归档、写作分析和评分，请使用配套 P34 预设。', 'warn', 10000);
                         return;
                     }
                     if (!changed) {
@@ -4004,6 +4050,30 @@ async function handleClick(event) {
         if (action === 'refreshMatrix') {
             renderMatrixTab();
             setNotice('✓ 知情矩阵已刷新', 'ok');
+            return;
+        }
+        if (action === 'toggleBackground') {
+            const paused=actions.toggleBackground();
+            setNotice(paused?'暂停新后台请求，继续保存本地内联结果':'后台已恢复，正在核对待办','info');
+            return;
+        }
+        if (action === 'filterFlow') {
+            button.setAttribute('aria-pressed',String(button.getAttribute('aria-pressed')!=='true'));
+            renderLogsTab();
+            return;
+        }
+        if (action === 'copyFlow') {
+            const info=actions.getLogs();
+            const rows=flowRows(root(),info);
+            if (!rows.length) {setNotice('没有符合条件的处理记录','muted');return;}
+            const status=actions.getState()?.inspector?.workflow;
+            const header='哈罗 v'+PANEL_VERSION+' · 处理时间线 · '+(status?.paused?'已暂停':'运行中')+
+                ' · 待处理 '+(status?.pending||0)+' · 版本 '+(status?.revision||0);
+            const report=[header,...rows.slice().reverse().map(r=>[r.when,r.source,r.label,r.detail].filter(Boolean).join(' · '))].join('\n');
+            try {
+                await navigator.clipboard.writeText(report);
+                setNotice('已复制 '+rows.length+' 步脱敏诊断','ok');
+            } catch {setNotice('剪贴板不可用，可直接长按时间线复制','warn');}
             return;
         }
         if (action === 'copyApiDiagnostic') {
@@ -5000,9 +5070,20 @@ function renderBridgeBanner(panel, inspector) {
     if (!banner) return;
     const ta = inspector?.transam || {};
     const rows = [];
+    const flow=inspector?.workflow;
+    if (flow) {
+        const saved=({failed:'本地保存未确认',session:'仅本次会话',synced:'已同步',error:'后端同步异常',too_large:'备份超限',pending:'待同步'})[flow.saved] || (flow.revision?'已存本机':'');
+        const phase=({profiles:'角色建档',graph:'建图',judge:'召回评分',vector:'向量补齐'})[flow.phase];
+        const status=[flow.paused?'自动后台已暂停':phase?phase+'中':'',flow.pending?'待处理 '+flow.pending+' 楼':'',saved].filter(Boolean);
+        if (status.length) rows.push('<div class="egm-banner-row"><span>'+escapeHtml(status.join(' · '))+'</span>'+
+            '<button type="button" class="menu_button egm-btn-sm" data-action="showFlow">查看流程</button></div>');
+    }
     if (inspector?.silentFailures?.length) {
         const failed = inspector.silentFailures;
-        const details = failed.slice(0, 4).map(f => `第 ${f.floor} 楼（${f.reason}）`).join('、');
+        const details = failed.slice(0, 4).map(f => {
+            const due=f.due>0?' · '+new Date(f.due).toTimeString().slice(0,8)+' 后重试':'';
+            return '第 '+f.floor+' 楼（'+f.reason+due+'）';
+        }).join('、');
         const count = failed.length > 1 ? `（共 ${failed.length} 条）` : '';
         rows.push(`<div class="egm-banner-row is-warn"><span>后台建图失败${count} · ${escapeHtml(details)}</span>
           <button class="menu_button egm-btn-sm" type="button" data-action="retrySilentFailures">重试失败楼层</button></div>`);
@@ -6105,6 +6186,37 @@ function renderLogBody(entry, judgeBusy) {
         </div>`;
 }
 
+function flowRows(panel,data) {
+    const issue=panel.querySelector('[data-action="filterFlow"]')?.getAttribute('aria-pressed')==='true';
+    const q=logSearchQuery.trim().toLowerCase();
+    return (data.timeline||[]).filter(r=>!issue||r.issue).map(r=>{
+        const date=new Date(r.time);
+        const when=date.toLocaleDateString('zh-CN',{month:'2-digit',day:'2-digit'})+' '+date.toTimeString().slice(0,8);
+        const source=[r.floor>=0?'#'+r.floor:'',r.ref].filter(Boolean).join(' ');
+        return {...r,when,source};
+    }).filter(r=> !q || (/^#\d+$/.test(q) ? r.floor===Number(q.slice(1)) :
+        [r.source,r.label,r.detail].join(' ').toLowerCase().includes(q)));
+}
+
+function renderFlow(panel,data,state) {
+    const list=panel.querySelector('[data-state="flowSteps"]');
+    if (!list) return;
+    const rows=flowRows(panel,data);
+    const retry=panel.querySelector('[data-action="retryFilteredFloor"]');
+    const q=logSearchQuery.trim();
+    if (retry) {
+        retry.hidden=!/^#\d+$/.test(q) || !state?.inspector?.silentFailures?.some(j=>j.floor===Number(q.slice(1)));
+        if (!retry.hidden) retry.textContent='重试 #'+Number(q.slice(1));
+    }
+    const pause=panel.querySelector('[data-action="toggleBackground"]');
+    pause.textContent=state?.inspector?.workflow?.paused?'恢复后台':'暂停后台';
+    panel.querySelector('[data-state="flowLabel"]').textContent=rows.length ?
+        rows.length+' 步 · '+rows.filter(r=>r.issue).length+' 条异常记录':'暂无匹配记录';
+    const html=rows.map(r=>'<li class="'+(r.issue?'is-warn':'')+'"><small>'+escapeHtml(r.when+'　'+r.source)+
+        '</small><strong>'+escapeHtml(r.label)+'</strong>'+(r.detail?'<span>'+escapeHtml(r.detail)+'</span>':'')+'</li>').join('');
+    if (list._flow!==html) { list.innerHTML=html; list._flow=html; }
+}
+
 function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null) {
     const panel = root();
     if (!panel) return;
@@ -6123,6 +6235,7 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
     }
     if (chatId) logsRenderedChatId = chatId;
 
+    renderFlow(panel,data,stateSnap);
     const entries = Array.isArray(data?.entries) ? data.entries : [];
     const summary = data?.summary || {};
 

@@ -110,7 +110,22 @@ await select('lost-delete');await pair();await pair(B);await pair(C);ctx.chat.sp
 
 // A provider request completes while changing channels or switching among chats.
 await select('provider');ctx.chat.push(user(U));let release=hold();await put(ai(A));cfg.summaryApi={mode:'profile',profileId:'second'};
-release(facts(A));await runtime.drain();await inspect('Q1 在途切渠道，原文未改');
+release(facts(A));await runtime.drain();
+if (typeof runtime.env.changedTurnConfig==='function') {
+ // Haro 2.0 drops the old connection's result. A new destination must only
+ // receive the turn after an explicit retry, including across a reload.
+ assert.deepEqual(currentFacts(),[]);
+ assert.equal(vm.runInNewContext("failedSilentJobs.get('provider:1')?.code",runtime.env),'switched');
+ assert.deepEqual(req.filter(r=>r.chatId==='provider').map(r=>r.channel),['demo']);
+ await restart(); await runtime.drain();
+ assert.deepEqual(currentFacts(),[]);
+ assert.deepEqual(req.filter(r=>r.chatId==='provider').map(r=>r.channel),['demo']);
+ fixed=()=>facts(A);
+ assert.equal(vm.runInNewContext('wandActions.retrySilentFailures(1)',runtime.env),1);
+ await runtime.drain();
+ assert.deepEqual(req.filter(r=>r.chatId==='provider').map(r=>r.channel),['demo','second']);
+}
+await inspect('Q1 在途切渠道，原文未改');
 await select('source');ctx.chat.push(user(U));release=hold();await put(ai(A));
 await select('target');ctx.chat.push(user('通知药师。'));await put(reply(B));release(facts(A));await runtime.drain();await inspect('Q2 其他聊天收到迟到的后台结果');
 fixed=prompt=>{assert.match(prompt,/蓝钥匙藏进西塔/);return facts(A)};await select('source');await runtime.drain();await inspect('Q3 切回原聊天',{requests:req.filter(r=>r.chatId==='source').length});

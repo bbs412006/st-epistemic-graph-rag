@@ -6,11 +6,14 @@ export class GraphStorage {
     constructor() {
         this.db = null;
         this.memoryFallback = new Map();
+        this.observed = new Map();
+        this.memoryOnly = false;
     }
 
     async init() {
         if (this.db) return this.db;
         if (typeof indexedDB === 'undefined') {
+            this.memoryOnly = true;
             return null;
         }
         return new Promise((resolve, reject) => {
@@ -51,37 +54,68 @@ export class GraphStorage {
         });
     }
 
+    // Compare the last *read* revision in the same transaction as the put.
+    // Two tabs may both compute N+1. A comparison of the incoming revisions
+    // alone cannot distinguish two distinct snapshots of that same revision.
+    sourceRevision(record) {
+        if (!record) return '';
+        return JSON.stringify([record.ownerChatId,record.updatedAt,record.graph?._syncMeta?.revision,record.writeId]);
+    }
+
     async loadGraph(chatId) {
         if (!chatId) return null;
         const db = await this.init();
         if (!db) {
-            return structuredClone(this.memoryFallback.get(chatId) || null);
+            const record=this.memoryFallback.get(chatId) || null;
+            if (chatId.startsWith('uid:')) this.observed.set(chatId,this.sourceRevision(record));
+            return structuredClone(record);
         }
         return new Promise((resolve, reject) => {
             const tx = db.transaction(STORE_NAME, 'readonly');
             const req = tx.objectStore(STORE_NAME).get(chatId);
-            req.onsuccess = () => resolve(req.result || null);
+            req.onsuccess = () => {
+                if (chatId.startsWith('uid:')) this.observed.set(chatId,this.sourceRevision(req.result));
+                resolve(req.result || null);
+            };
             req.onerror = (e) => reject(e.target.error);
         });
     }
 
-    async saveGraphWithUid(chatId, uid, graphData) {
+    async saveGraphWithUid(chatId, uid, graphData, {guard=false}={}) {
         if (!chatId || !uid) return false;
         const now = Date.now();
         const uidRec = { chatId: 'uid:' + uid, ownerChatId: chatId, updatedAt: now, graph: graphData };
         const aliasRec = { chatId: 'alias:' + chatId, targetUid: uid, updatedAt: now };
+        uidRec.writeId=now.toString(36)+Math.random().toString(36).slice(2);
+        const key=uidRec.chatId;
+        const expected=this.observed.get(key) || '';
+        const conflict=()=>Object.assign(Error('本机另一个窗口已写入此聊天'),{code:'GRAPH_CONFLICT'});
         const db = await this.init();
         if (!db) {
+            if (guard && this.sourceRevision(this.memoryFallback.get(key))!==expected) throw conflict();
             this.memoryFallback.set(uidRec.chatId, structuredClone(uidRec));
+            this.observed.set(key,this.sourceRevision(uidRec));
             this.memoryFallback.set(aliasRec.chatId, aliasRec);
             return true;
         }
         return new Promise((resolve, reject) => {
             const tx = db.transaction(STORE_NAME, 'readwrite');
             const store = tx.objectStore(STORE_NAME);
-            store.put(uidRec);
-            store.put(aliasRec);
-            tx.oncomplete = () => resolve(true);
+            const put=()=>{store.put(uidRec);store.put(aliasRec);};
+            if (!guard) put();
+            else {
+                const probe=store.get(key);
+                probe.onsuccess=()=>{
+                    if (this.sourceRevision(probe.result)!==expected) {
+                        reject(conflict());
+                        tx.abort();
+                    } else put();
+                };
+            }
+            tx.oncomplete = () => {
+                this.observed.set(key,this.sourceRevision(uidRec));
+                resolve(true);
+            };
             tx.onerror = (e) => reject(e.target.error);
             tx.onabort = () => reject(tx.error || new Error('IndexedDB 事务已中止'));
         });

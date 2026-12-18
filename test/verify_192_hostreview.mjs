@@ -154,7 +154,7 @@ test('旧书首次接管共用一次读取，未确认内容留在原书，重�
     assert.equal(graph.commitments.size,0);
 });
 
-test('预设晚于聊天载入时首次正文前完成旧档核对，重复生成不重读',async()=>{
+test('晚载预设在后台核对旧档，第二次发送可用且不重读',async()=>{
     const {chat,env,graph,reads,saves}=await fixture({archived:false});
     Object.assign(env.getSettings(),{speakerMode:'manual',activeSpeaker:'沈星'});
     chat.push({is_user:true,name:'林舟',mes:'沈星，归还钥匙的约定还记得吗？'});
@@ -162,8 +162,11 @@ test('预设晚于聊天载入时首次正文前完成旧档核对，重复生�
     env.setExtensionPrompt=(tag,body)=>prompts.set(tag,body);
     for (let n=0;n<2;n++) {
         await env.epistemicGraphInterceptor(structuredClone(chat),8192,assert.fail,'normal');
+        if (!n) {
+            assert.equal(graph.commitments.size,0);
+            await env.checkLegacyFollowups();
+        } else assert.match(prompts.get('epistemic_graph_rag'),/待兑现约定/);
         assert.equal(graph.commitments.size,1);
-        assert.match(prompts.get('epistemic_graph_rag'),/待兑现约定/);
         assert.equal(reads(),1);
         assert.equal(saves.length,1);
     }

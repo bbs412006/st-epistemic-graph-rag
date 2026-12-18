@@ -139,6 +139,8 @@ function cloneNpcProfile(raw) {
     const out = emptyNpcProfile();
     for (const k of PROFILE_FIELDS) out[k] = sanitizeProfileText(raw[k]);
     out.loreSeeded = Boolean(raw.loreSeeded);
+    if (['ready','missing','waiting','partial','local'].includes(raw.loreStatus)) out.loreStatus=raw.loreStatus;
+    if (Array.isArray(raw.allowUpdates)) out.allowUpdates=raw.allowUpdates.filter(k=>PROFILE_FIELDS.includes(k));
     out.loreEntryHash = typeof raw.loreEntryHash === 'string' ? raw.loreEntryHash : '';
     out.updatedAtMsg = Number.isInteger(raw.updatedAtMsg) ? raw.updatedAtMsg : null;
     out.source = typeof raw.source === 'string' ? raw.source : '';
@@ -1564,6 +1566,9 @@ export class LongTermEpistemicGraph {
             publicTraits: sanitizeProfileText(p?.publicTraits),
             privateTraits: sanitizeProfileText(p?.privateTraits),
             loreSeeded: Boolean(p?.loreSeeded),
+            loreStatus:p?.loreStatus || (p?.loreEntryHash ? 'ready':'waiting'),
+            protectedFields:PROFILE_FIELDS.filter(key=> !p?.allowUpdates?.includes(key) &&
+                (p?.revisions?.findLast(rev=>hasOwn(rev.next,key)||hasOwn(rev.prev,key))?.source || p?.baselineSources?.[key])==='manual'),
             loreEntryHash: typeof p?.loreEntryHash === 'string' ? p.loreEntryHash : '',
             updatedAtMsg: Number.isInteger(p?.updatedAtMsg) ? p.updatedAtMsg : null,
             source: typeof p?.source === 'string' ? p.source : '',
@@ -1676,6 +1681,7 @@ export class LongTermEpistemicGraph {
             addAbilities = null,
             allowAbilities = false,
             loreSeeded = null,
+            loreStatus = null,
             loreEntryHash = null
         } = options;
         const resolved = this.ensureNpc(npcId);
@@ -1690,6 +1696,10 @@ export class LongTermEpistemicGraph {
         const prevChanged = {};
         const nextChanged = {};
         const preservedFields = [];
+        // Compare with the value *at the source*, not with the newest value.
+        // A late #6 observation must be replayed before a known #8 change.
+        const late = recordRevision && Number.isInteger(floor) && prof.revisions.some(r=>r.floor>floor);
+        const earlier = late ? computeProfileStateFromRevisions(prof,prof.revisions.filter(r=>r.floor<=floor)).values : null;
         let changed = false;
         if (patch && typeof patch === 'object') {
             for (const key of PROFILE_FIELDS) {
@@ -1698,15 +1708,28 @@ export class LongTermEpistemicGraph {
                 const nextVal = isExplicitClear ? '' : sanitizeProfileText(patch[key]);
                 // 非手动模式不以空串清空已有槽位（除非显式 null 要求清除）
                 if (source !== 'manual' && !isExplicitClear && !nextVal) continue;
-                const oldVal = sanitizeProfileText(prof[key]);
+                const oldVal = sanitizeProfileText(earlier ? earlier[key] : prof[key]);
+                const originAtFloor=prof.revisions.findLast(rev=>(!late||rev.floor<=floor) &&
+                    (hasOwn(rev.prev,key)||hasOwn(rev.next,key)))?.source || prof.baselineSources?.[key];
+                if (source==='story' && originAtFloor==='manual' && !prof.allowUpdates?.includes(key)) {
+                    preservedFields.push(key);
+                    continue;
+                }
+                if (source==='manual' && prof.allowUpdates?.includes(key)) {
+                    prof.allowUpdates=prof.allowUpdates.filter(k=>k!==key);
+                    changed=true;
+                }
                 if (onlyEmpty && oldVal) continue;
-                if (nextVal !== oldVal) {
+                // Reaffirming an existing book value in the story supplies
+                // independent evidence even if the displayed value is equal.
+                if (nextVal !== oldVal || (source==='story' && originAtFloor==='lorebook' && nextVal)) {
                     // Read provenance at write time, including edits made while
                     // the lorebook was loading. A deliberate clear is an edit.
                     if (source === 'lorebook') {
                         const last = prof.revisions.findLast(r => hasOwn(r.prev, key) || hasOwn(r.next, key));
                         const origin = last ? last.source : prof.baselineSources?.[key] || (oldVal && prof.source);
-                        if (origin !== 'lorebook' && (origin || oldVal || last)) {
+                        if (origin !== 'lorebook' && (origin || oldVal || last) &&
+                            !(origin==='manual' && prof.allowUpdates?.includes(key))) {
                             preservedFields.push(key);
                             continue;
                         }
@@ -1753,6 +1776,10 @@ export class LongTermEpistemicGraph {
             npc.abilities = [...cur];
         }
 
+        if (loreStatus && prof.loreStatus!==loreStatus) {
+            prof.loreStatus=loreStatus;
+            changed=true;
+        }
         const loreSeededApplied = typeof loreSeeded === 'boolean' && loreSeeded && !prof.loreSeeded;
         if (typeof loreSeeded === 'boolean' && prof.loreSeeded !== loreSeeded) {
             prof.loreSeeded = loreSeeded;
@@ -1814,10 +1841,65 @@ export class LongTermEpistemicGraph {
                     }
                 }
             }
+            if (late && touched.length) {
+                const {values,rebased}=computeProfileStateFromRevisions(prof,prof.revisions,{rebase:true});
+                Object.assign(prof,values,{revisions:rebased});
+            }
             this.graphVersion++;
         }
         return { changed, npcId: resolved, addedAbilities, profile: this.getNpcProfile(resolved),
             ...(preservedFields.length && { preservedFields }) };
+    }
+
+    // No grants are created by this projection. Only literal, current,
+    // unambiguous observations may supplement the optional profile patch.
+    projectProfileChanges(facts, floor, prose, explicit = []) {
+        if (!Number.isInteger(floor) || floor<0 || !prose || !Array.isArray(facts)) return 0;
+        let count=0;
+        const fields={职业:'role',职务:'role',身份:'role',role:'role',occupation:'role',
+            当前处境:'status',伤势:'status',身体状态:'status',健康:'status',status:'status',health:'status',condition:'status',
+            外貌:'appearance',外观:'appearance',appearance:'appearance'};
+        const seen=new Map();
+        const uncertain=/如果|假如|可能|仿佛|似乎|据说|听说|打算|计划|明天|希望|记得|回忆|当年|曾经|梦见|假装|谎称|还没|并未|否认|没有|并非|[？?]|[“”「」]/u;
+        for(const fact of facts) {
+            if (!fact?.content || fact.isSecret || fact.sourceDeleted || fact.isFalseRumor || fact.inferenceTarget || fact.subtle) continue;
+            const literal=String(fact.quote || (prose.includes(fact.content) ? fact.content:fact.anchor||'')).trim();
+            const at=prose.indexOf(literal);
+            if (at<0 || prose.indexOf(literal,at+1)!==-1 || literal.length>200) continue;
+            const start=Math.max(...['。','！','？','\n'].map(s=>prose.lastIndexOf(s,at-1)))+1;
+            const line=prose.slice(start,at+literal.length);
+            if (uncertain.test(line)) continue;
+            const state=fact.state;
+            const owners=[...this.npcs.values()].filter(n=>n.name?.length>=2 && literal.includes(n.name));
+            if (owners.length!==1) continue;
+            const owner=owners[0],id=owner.id;
+            if (this.excludedNpcs.has(id)) continue;
+            const patch=seen.get(id)||{};
+            const attr=state && Object.hasOwn(fields,state.field) ? fields[state.field]:null;
+            const val=typeof state?.value==='string' ? state.value.trim() : '';
+            if (attr && state.entity===owner.name && val && val.length<=100 && literal.includes(val) &&
+                !/[<>]|不是|不再|未能|尚未|不曾|并不|没|未/.test(line)) patch[attr]=val;
+            const after=literal.slice(literal.indexOf(owner.name)+owner.name.length);
+            const injury=after.match(/^(?:的)?((?:左|右)?(?:手臂|小臂|肩膀|大腿|小腿|手腕|手掌|脚踝|臂|肩|腿|膝|手|脚|腕|肘|眼|耳|伤口|伤势))(?:的)?(?:骨折|伤口|伤势)?(?:现已|已经|终于|完全|彻底|已|基本|都){0,3}(痊愈|康复|愈合|骨折|扭伤|受伤|脱臼)(?:了)?[。！,， ]?$/u);
+            if (injury && !/未|没|不|基本/.test(after)) {
+                const [,part,change]=injury;
+                const old=patch.status || this.getNpcProfileAtFloor(id,floor).status;
+                const next=part+(/痊愈|康复|愈合/.test(change)?'已':'')+change;
+                const items=old.split(/[；;，,]/u).map(v=>v.trim()).filter(Boolean);
+                const n=items.findIndex(x=>x.startsWith(part) && /骨折|扭伤|受伤|脱臼|痊愈|康复|愈合/.test(x));
+                if (n>=0) items[n]=next;
+                else items.push(next);
+                if (items.join('；').length<=160) patch.status=items.join('；');
+            }
+            if (Object.keys(patch).length) seen.set(id,patch);
+        }
+        for(const [id,patch] of seen) {
+            for(const row of explicit) if (row && this.resolveNpcId(row.npc||row.npcId||row.name||'')===id) {
+                for(const k of Object.keys(patch)) if(row[k]!=null && row[k]!=='') delete patch[k];
+            }
+            if(Object.keys(patch).length && this.updateNpcProfile(id,patch,{floor,source:'story'}).changed) count++;
+        }
+        return count;
     }
 
     rollbackProfileAtFloor(floorIndex) {
@@ -1836,6 +1918,7 @@ export class LongTermEpistemicGraph {
             if (removed.some(r => r.loreSeeded) && !rebased.some(r => r.loreSeeded)) {
                 prof.loreSeeded = false;
                 prof.loreEntryHash = '';
+                prof.loreStatus='waiting';
             }
         }
     }
@@ -1856,6 +1939,7 @@ export class LongTermEpistemicGraph {
             if (removed.some(r => r.loreSeeded) && !rebased.some(r => r.loreSeeded)) {
                 prof.loreSeeded = false;
                 prof.loreEntryHash = '';
+                prof.loreStatus='waiting';
             }
         }
     }
@@ -4059,7 +4143,9 @@ export class LongTermEpistemicGraph {
                 ? (edge.distortedEmbedding && edge.distortedEmbeddingSpace === space)
                 : (fact.embedding && fact.embeddingSpace === space)
         );
-        const rawVector = canRankByVector ? await provider.embedText(querySignals.vectorQueryText) : null;
+        const rawVector = !canRankByVector ? null : typeof recallOptions?.queryVector === 'function'
+            ? await recallOptions.queryVector(provider,querySignals.vectorQueryText)
+            : await provider.embedText(querySignals.vectorQueryText);
         const queryVec = rawVector && this.embedder === provider && space === provider.spaceId &&
             provider.revision === revision && validEmbedding(rawVector,provider.dimension) ? rawVector : null;
         let vectorComparisons = 0, dimensionMismatch = false;

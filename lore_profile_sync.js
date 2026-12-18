@@ -1,7 +1,7 @@
 /**
  * v1.0 遇人按需世界书档案对齐 + 双轨后台静默建图辅助模块
  * 设计原则：
- * 1. 绝不预拉世界书全量人物，仅在角色于对话中首次登场（或用户手动触发刷新）时，定向检索该角色的世界书条目；
+ * 1. 绝不预拉世界书全量人物，仅在角色登场、资料变化或用户手动触发刷新时，定向检索该角色的世界书条目；
  * 2. 结合登场楼层的实时语境提取当前阶段的静态固有属性骨架（非事件记忆），自动过滤 MVU/COT/状态栏机制条目；
  * 3. 后台静默建图复用同一套知情边界契约，输出可直接交给图谱引擎落库的标准增量对象。
  */
@@ -96,6 +96,8 @@ export async function collectCharacterLoreEntries(ctx, { excludeBooks = [] } = {
     }
 
     const collected = [];
+    // A successful read with zero entries is distinct from a missing book.
+    Object.defineProperty(collected,'bookRead',{value:false,writable:true});
     const seenSig = new Set();
     const pushEntries = (sourceBook, rawEntries) => {
         for (const entry of rawEntries) {
@@ -121,17 +123,22 @@ export async function collectCharacterLoreEntries(ctx, { excludeBooks = [] } = {
         for (const name of bookNames) {
             try {
                 const book = await ctx.loadWorldInfo(name);
-                if (book) pushEntries(name, normalizeEntryList(book));
+                if (Array.isArray(book) || (book?.entries && typeof book.entries==='object')) {
+                    pushEntries(name,Array.isArray(book) ? book : normalizeEntryList(book));
+                    collected.bookRead=true;
+                } else collected.incomplete = true;
             } catch {
-                /* ignore unavailable lorebook */
+                collected.incomplete = true;
             }
         }
     }
 
+    if (bookNames.size && typeof ctx.loadWorldInfo !== 'function') collected.incomplete = true;
     // V2 角色卡内嵌 character_book 兜底（当尚未导出为独立世界书或未命中时）
     const embeddedBook = charObj?.data?.character_book;
     if (embeddedBook) {
         pushEntries(embeddedBook.name || '(embedded)', normalizeEntryList(embeddedBook));
+        if (embeddedBook.entries && typeof embeddedBook.entries==='object') collected.bookRead=true;
     }
 
     return collected;
@@ -377,7 +384,7 @@ export function buildSilentTurnExtractionMessages({
         '即使没有新增事实，仍按实填 present 和直接听到上条玩家发言的 userPresent。在场不自动知情。分开记录可见迹象与隐情，转述记 sourceNpc 和实际听到的版本 distortedContent，重提约定不算兑现。',
         '3. 严禁把卡名/标题当作角色名；尽量复用已知角色名。若出现稳定专属昵称可填 aliases:{"真名":["昵称"]}（绝不填大叔/老板/先生等通用泛称）。',
         '4. grants 逐人用 quote 照录能证明本人获知的具名完整原句，排除否定、假设、离场和听不见的情况。仅授权 ACTOR(亲历) / WITNESS(目击) / HEARSAY(听闻) / INFERRED(推断，附该角色已知线索的 basisFactIds) / RUMOR_FALSE(谣言)。听闻、推断、谣言必须填本人版本 distortedContent。若事实标记 subtle:true 或 requiresAbilities 非空，直接目击的 grant 必须填写具体观察机会 noticedCue；替代旧状态时填写 supersedesFactId。',
-        '5. 仅当本轮发生持久改变角色身份/外貌伤势/处境/内在底细的变化时，才在可选字段 profilePatches 中填入变化槽位（勿给角色私自编造 abilities）。',
+        '5. 仅当本轮发生持久改变角色身份/外貌伤势/处境/内在底细的变化时，才在可选字段 profilePatches 中填入变化槽位和 quote 原句。康复、调职和易手同步写入事实的 state，回忆和假设不能改写现状（勿给角色私自编造 abilities）。',
         '6. 可选字段：若本轮出现明确的单向主观态度变化，可填 relations:[{"from":"角色A","to":"目标B或玩家","stance":"警戒/信任/敌视/暗恋","trust":"低/中/高","note":"一句话印象"}]。',
         '7. 只给实际出现或进展的伏笔在对应 facts 项内加 narrative:{"key":"同一线索沿用稳定名称","status":"open|progress|partial|resolved","importance":1}。重要度1至3。线索和真相分开，未证实的推测不能算揭晓。',
         '8. 明确成立或有变化的约定写 commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"沿用原编号，不明留空","content":"具体事由","knowers":["仅本次实际获知者"],"withNpcs":["约定对象"],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"含知情者和具体事项的完整原句","factId":"本轮来源事实编号"}]。已有约定勿重建，保留当事人和事由。改期或更改条件用 reschedule，向他人告知已有进展用 inform。提议未必成立，重提、计划、到期不算履约或失约。无获知依据时不登记。',

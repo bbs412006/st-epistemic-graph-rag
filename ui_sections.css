@@ -338,3 +338,14 @@
     #eg-memory-panel .egm-log-tools { grid-template-columns:minmax(0,1fr) }
     #eg-memory-panel .egm-pg-query-row button { flex:1 0 auto }
 }
+
+/* A short, content-free activity log, independent of the story previews. */
+#eg-memory-panel .egm-flow { min-width:0; background:linear-gradient(115deg,color-mix(in srgb,var(--egm-accent) 7%,transparent),transparent),var(--egm-card) }
+#eg-memory-panel .egm-flow .egm-actions { flex-wrap:wrap; gap:6px }
+#eg-memory-panel .egm-flow [aria-pressed="true"] {color:var(--egm-warn);border-color:currentColor}
+#eg-memory-panel .egm-flow-steps {list-style:none; padding:0 2px; margin:6px 0;max-height:min(42dvh,420px);overflow:auto;overscroll-behavior:contain;user-select:text}
+#eg-memory-panel .egm-flow-steps li {display:grid; gap:2px; padding:7px 10px;margin:6px 0; border-inline-start:2px solid var(--egm-accent);background:linear-gradient(105deg,color-mix(in srgb,var(--egm-accent) 8%,transparent),transparent);overflow-wrap:anywhere;font-size:12px;line-height:1.55}
+#eg-memory-panel .egm-flow-steps li.is-warn {border-color:var(--egm-warn)}
+#eg-memory-panel .egm-flow-steps li.is-warn strong {color:var(--egm-warn)}
+#eg-memory-panel .egm-flow-steps strong {font-size:13px;font-weight:600}
+#eg-memory-panel .egm-flow-steps small {font-size:11px;opacity:.8;font-variant-numeric:tabular-nums}

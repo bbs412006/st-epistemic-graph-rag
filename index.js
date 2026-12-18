@@ -162,6 +162,29 @@ function recordMemoryOp(chatId, payload) {
 // The matrix may refresh on every search keystroke. Use the same selected
 // text as floorStamp, including the original behind a folded TRANS-AM row.
 const logStampCache = new WeakMap();
+
+function traceFlow(code, floor, fields = {}, issue = false, chatId = currentChatId()) {
+    if (!chatId || !memoryLogStore?.trace) return;
+    const row = chatId === currentChatId() ? getContext()?.chat?.[floor] : null;
+    const run = row && !row.is_user ? row.swipe_id ?? 0 : null;
+    const id = fields.id ?? (row && !row.is_user ? traceId(floor,run,logFloorStamp(row)) : 0);
+    memoryLogStore.trace(chatId, {floor, code, issue, id, swipe:run == null ? null : run+1, ...fields});
+}
+function traceId(floor, swipe, stamp) {
+    let h=2166136261;
+    for (const c of [floor,swipe,stamp].join('/')) h=Math.imul(h^c.charCodeAt(0),16777619);
+    return h>>>0;
+}
+function apiFlowFields(info={},error) {
+    return {http:info.http ?? error?.status,ms:info.elapsed,prompt:info.promptChars,output:info.responseChars,
+        limit:info.limit,tokens:info.output,thought:info.reasoning,finish:info.finish};
+}
+function reportCounts(report = {}) {
+    return {facts:report.ingestedFacts || 0, grants:report.addedGrants ?? report.acceptedGrants,
+        refused:report.refusedGrants || 0, people:report.participants?.length,
+        profiles:report.profileUpdatedCount,relations:report.relationUpdatedCount,commitments:report.commitmentUpdatedCount,
+        persona:report.personaGrants,gaps:report.reviewGaps || 0};
+}
 function logFloorStamp(row) {
     const {role, text} = rowData(row);
     const seen = logStampCache.get(row);
@@ -193,12 +216,14 @@ function recordRecallLog(chatId, payload) {
 
 function recordMarkupReport(chatId, floor, report, sourceLabel = '实时建图') {
     if (!memoryLogStore || !report) return;
-    if (report.diagnostics || report.ingestedFacts || report.refusedGrants || report.commitmentUpdatedCount || report.noNewFacts || report.addedGrants || report.reviewGaps) {
+    if (report.diagnostics || report.ingestedFacts || report.refusedGrants || report.commitmentUpdatedCount || report.noNewFacts || report.addedGrants || report.reviewGaps || report.profileUpdatedCount || report.relationUpdatedCount) {
         const parts = [report.noNewFacts ? '无新增事实' : `写入 ${report.ingestedFacts || 0} 条事实`];
         if (report.partial) parts.push('提取不完整，见接口诊断');
         if (Array.isArray(report.participants) && report.participants.length) {
             parts.push(`在场：${report.participants.slice(0, 5).join('、')}`);
         }
+        if (report.profileUpdatedCount) parts.push('档案变化 '+report.profileUpdatedCount+' 项');
+        if (report.relationUpdatedCount) parts.push('单向关系变化 '+report.relationUpdatedCount+' 项');
         if (report.addedGrants) parts.push(`补齐 ${report.addedGrants} 条知情记录`);
         if (report.reviewGaps) parts.push(`${report.reviewGaps} 项待核实`);
         if (report.commitmentUpdatedCount) parts.push('更新约定 ' + report.commitmentUpdatedCount + ' 条');
@@ -260,6 +285,7 @@ const defaultSettings = {
     skipRefusedSources: false,
     autoCommitments: true,
     commitmentCooldown: 5,
+    pauseBackground:false,
     autoJudgeRecall: false,
     autoApplyJudgeFeedback: true,
     realtimeBuildMode: 'hybrid',
@@ -282,6 +308,22 @@ const embedder = new EmbeddingService({ getConfig: () => getSettings().vectorApi
 export const graph = new LongTermEpistemicGraph(embedder);
 let activeGraphChatId = '';
 let activeGraphRevision = 0;
+// An active write may be awaiting IndexedDB or the host. Only on contention
+// do we materialize an isolated reader from the last locally committed data.
+let published = null;
+let unsavedGraph = '';
+function publishLocal(chatId, data) {
+    if (!chatId || currentChatId() !== chatId) return;
+    published = {chatId, data:typeof structuredClone === 'function' ? structuredClone(data) : JSON.parse(JSON.stringify(data))};
+    unsavedGraph = '';
+}
+function graphForSend(chatId) {
+    if (!chatId || (activeWriteContext?.chatId !== chatId && unsavedGraph !== chatId)) return graph;
+    const view = new graph.constructor(graph.embedder);
+    if (published?.chatId === chatId && published.data) view.deserialize(published.data);
+    return view;
+}
+
 let activeGraphUpdatedAt = 0;
 let backendSyncStatus = 'idle';
 let backendSyncBytes = 0;
@@ -305,12 +347,145 @@ let openingWork = null;
 let ingestReply;
 let recallJudgeJob = null;
 const deferredAutoJudgeLogs = new Map();
+// A reservation postpones only low priority work. It must never appear in
+// turnBusy: the holder is itself waiting for the matching graph to settle.
+const linkedStages=new Map();
+function beginLinkedStage(kind,chatId,floor) {
+    const ctx=getContext();
+    if (!['summary','ruby'].includes(kind) || !getSettings().enabled || chatId!==activeGraphChatId ||
+        ctx?.chatId!==chatId || !Number.isInteger(floor) || floor<0) return;
+    linkedStages.get(kind)?.close();
+    const token={chatId,floor,epoch:turnQueueEpoch};
+    linkedStages.set(kind,token);
+    const close=status=>{
+        if (linkedStages.get(kind)!==token) return;
+        linkedStages.delete(kind);
+        if (typeof clearTimeout==='function') clearTimeout(token.timer);
+        if (token.epoch!==turnQueueEpoch || chatId!==currentChatId()) return;
+        const code=kind==='ruby' ? status==='done'?'rubyDone':'rubySkip' :
+            status==='done'?'archived':status==='skip'?'skipped':'archiveFailed';
+        traceFlow(code,floor,{},code==='archiveFailed'||code==='rubySkip');
+        drainDeferredAutoJudge();
+    };
+    token.close=close;
+    token.timer=setTimeout(()=>close('expired'),310000);
+    token.timer?.unref?.();
+    return { start:()=>{if(linkedStages.get(kind)===token) traceFlow(kind==='ruby'?'ruby':'archive',floor);},close };
+}
+function judgeDeferred(chatId) {
+    return backgroundSuspended() || [...linkedStages.values()].some(token=>token.chatId===chatId);
+}
+
 const settledRecallLogIds = new Set();
 let lastAutoJudgeNote = '';
 const silentExtractJobs = new Map();
 const deferredSilentJobs = new Map();
-// 仅保留本次会话的失败楼层和指纹，不记录 API 返回值、密钥或剧情正文。
+// Persist only source checksums, bounded retry counters and fixed reason codes.
 const failedSilentJobs = new Map();
+const profileBacklog = new Map();
+// Only verified per-part payloads in this session. Never serialize prompts or
+// provider responses to the job journal. The graph retains committed pieces.
+const fragmentCache = new Map();
+function cachePart(key,value) {
+    if (fragmentCache.size>=48) fragmentCache.delete(fragmentCache.keys().next().value);
+    fragmentCache.set(key,value);
+}
+let retryTimer = null;
+let connectionHold = null;
+const retryLabels = {
+    missing:'当前规则下没有有效正文，请检查标签和正则', switched:'建图连接或正文规则已变化，请核对后重试', setup:'请检查建图接口配置', quota:'接口额度不足', limited:'限流或额度不足', network:'网络或服务暂不可用',
+    timeout:'上次请求结果未知，请核实后重试', invalid:'返回校验未通过', length:'返回被截断',
+    saveFailed:'本地保存未确认', partial:'部分提取，仍有缺口', failed:'建图尚未完成'
+};
+function buildRoute(s=getSettings()) {
+    const api=s.summaryApi || {};
+    return floorStamp({mes:JSON.stringify([api.mode,api.baseUrl,api.profileId,api.model,api.apiFormat])});
+}
+function bindTurnConfig(source,s=getSettings()) {
+    return {...source,route:source.route ?? buildRoute(s),
+        rule:source.rule ?? floorStamp({mes:JSON.stringify(currentStoryFilter(s))})};
+}
+function changedTurnConfig(item) {
+    return item.route!==buildRoute() || item.rule!==floorStamp({mes:JSON.stringify(currentStoryFilter())});
+}
+function buildConnectionPaused(s) {
+    return connectionHold?.route===buildRoute(s) && (!connectionHold.until || connectionHold.until>Date.now());
+}
+function inheritPaused(s) {
+    return (!s.analysisApi?.mode || s.analysisApi.mode==='inherit') && buildConnectionPaused(s);
+}
+function failureRows(chatId) {
+    return [...failedSilentJobs.values()].filter(j=>j.chatId===chatId).map(j=>({
+        floor:j.floor,swipe:j.swipe,stamp:j.stamp,userStamp:j.userStamp,userSwipe:j.userSwipe,
+        personaStamp:j.personaStamp,code:j.code,attempt:j.attempt,due:j.due,route:j.route,rule:j.rule
+    }));
+}
+function loadFailures(ctx,data) {
+    const rows = Array.isArray(data?._failedRealtime) ? data._failedRealtime : [];
+    for (const entry of rows) {
+        if (!entry || !Number.isSafeInteger(entry.floor) || entry.floor<0 || !Object.hasOwn(retryLabels,entry.code)) continue;
+        const source=silentSource(ctx,entry.floor);
+        if (!source || !silentFailureMatches(ctx,{...entry,chatId:ctx.chatId})) continue;
+        const key=ctx.chatId+':'+entry.floor;
+        if (failedSilentJobs.has(key)) continue;
+        const attempt=Number.isInteger(entry.attempt) ? Math.max(1,Math.min(3,entry.attempt)) : 3;
+        const due=Number.isSafeInteger(entry.due) && attempt<3 && ['network','limited','length','partial'].includes(entry.code) ? entry.due : 0;
+        const restored={...source,attempt,due,code:entry.code,reason:retryLabels[entry.code],route:entry.route,rule:entry.rule};
+        failedSilentJobs.set(key,restored);
+        if (entry.route===buildRoute() && (['setup','quota'].includes(entry.code) || (entry.code==='limited' && due>Date.now()))) {
+            connectionHold={route:entry.route,until:due,code:entry.code};
+        }
+        traceFlow('restored',entry.floor,{attempt},true);
+    }
+}
+function backgroundSuspended() {
+    return !!foregroundChat || getSettings().pauseBackground === true || (typeof document !== 'undefined' && document.visibilityState==='hidden') ||
+        (typeof navigator !== 'undefined' && navigator.onLine===false);
+}
+function scheduleRecovery() {
+    if (retryTimer != null && typeof clearTimeout === 'function') clearTimeout(retryTimer);
+    retryTimer=null;
+    const s=getSettings(),ctx=getContext();
+    if (!s.enabled || backgroundSuspended() || ctx?.chatId!==activeGraphChatId || !ctx?.chatId ||
+        s.realtimeBuildMode==='inline' || (s.summaryApi?.mode||'tavern')==='tavern') return;
+    let next=Infinity;
+    for (const item of failedSilentJobs.values()) {
+        if (!item.due || item.chatId!==ctx.chatId || item.route!==buildRoute(s) || !silentFailureMatches(ctx,item) ||
+            item.rule!==floorStamp({mes:JSON.stringify(currentStoryFilter(s))})) continue;
+        next=Math.min(next,item.due);
+    }
+    if (Number.isFinite(next) && typeof setTimeout === 'function') {
+        retryTimer=setTimeout(()=>resumeRecovery(),Math.max(100,Math.min(2147483647,next-Date.now())));
+        retryTimer?.unref?.();
+    }
+}
+function resumeRecovery(configChanged=false) {
+    const ctx=getContext(),s=getSettings();
+    if (!s.enabled || !ctx?.chatId || ctx.chatId!==activeGraphChatId || backgroundSuspended()) return;
+    if (configChanged) connectionHold=null;
+    if (vectorFloors.size) scheduleTurnVectors(vectorFloors.values().next().value);
+    drainProfileBacklog();
+    drainDeferredSilentJobs();
+    drainDeferredAutoJudge();
+    if (s.realtimeBuildMode==='inline'|| (s.summaryApi?.mode||'tavern')==='tavern') return;
+    const route=buildRoute(s);
+    for (const [key,item] of [...failedSilentJobs]) {
+        if (item.chatId!==ctx.chatId) continue;
+        if (!silentFailureMatches(ctx,item)) {failedSilentJobs.delete(key);continue;}
+        const fixed=configChanged && ['setup','limited','quota'].includes(item.code);
+        if ((!fixed && (!item.due || item.due>Date.now() || item.route!==route)) ||
+            item.rule!==floorStamp({mes:JSON.stringify(currentStoryFilter(s))})) continue;
+        if (pendingSilentTurn(ctx,item.floor)) continue;
+        if (graph.isCoveredFloor(item.floor,ctx.chat[item.floor],ctx.chat)) {failedSilentJobs.delete(key);continue;}
+        const source=silentSource(ctx,item.floor);
+        source.attempt=fixed?1:item.attempt+1;
+        source.smaller=item.code==='length';
+        traceFlow('resumed',item.floor,{attempt:source.attempt});
+        enqueueSilentTurnExtraction(ctx.chatId,item.floor,item.stamp,source);
+    }
+    scheduleRecovery();
+}
+
 // Browser reloads retire controllers and closures. Persist only selected source hashes,
 // never any prompts, replies, provider settings or authorization data.
 let interruptedTurns = new Map();
@@ -321,11 +496,13 @@ function stageSilentRecovery(source, settings = getSettings()) {
         !silentFailureMatches(getContext(), source)) return false;
     const row = getContext().chat[source.floor];
     if (!turnEvidence(rowData(row).text, source.floor, currentStoryFilter(settings)).prose) return false;
-    interruptedTurns.set(source.floor, source);
+    Object.assign(source,bindTurnConfig(source,settings));
+    interruptedTurns.set(source.floor,source);
     return true;
 }
 function forgetPendingTurn(floor) {
     interruptedTurns.delete(floor);
+    profileBacklog.delete(floor);
     failedSilentJobs.delete(currentChatId() + ':' + floor);
     abortSilentJobsForChat(currentChatId(), floor);
 }
@@ -366,6 +543,16 @@ function remapRealtimeSources(plan) {
     }
 }
 let silentExtractChain = Promise.resolve();
+let dispatchBatch=null;
+let foregroundChat='';
+let foregroundExpiry=null;
+function releaseForeground() {
+    if (foregroundExpiry!=null && typeof clearTimeout==='function') clearTimeout(foregroundExpiry);
+    foregroundExpiry=null;
+    if (!foregroundChat) return;
+    foregroundChat='';
+    resumeRecovery();
+}
 // Provider work has one serial queue. Never wait for this queue from a
 // graph write: every provider task may itself need a write to finish.
 const turnTasks = new Set();
@@ -393,8 +580,8 @@ function startGenerationTrace(ctx, player = null) {
     const openingSwipe = first && !first.is_user && !first.is_system &&
         rows.findLastIndex(row => row && !row.is_user && !row.is_system) === 0
         ? (first.swipe_id ?? 0) : null;
-    return { chatId, start, since:start, times:{}, phase:turnActivity && turnActivity.chatId === chatId ? turnActivity.phase : 'prepare',
-        floor:rows?.at(-1)?.is_user ? rows.length : null, openingSwipe, player, waiting:true };
+    return { chatId, start, since:start, times:{}, phase:'prepare',
+        floor:rows?.at(-1)?.is_user ? rows.length : null, openingSwipe, player, waiting:false };
 }
 
 function enterGenerationPhase(trace, phase) {
@@ -427,6 +614,7 @@ function generationStats(trace, source = '', reason = '') {
         stop || (trace.phase === 'after' ? '哈啰已完成请求校验' : '尚未核对最终请求'),
         reason,
         trace.openingNote,
+        trace.flowNote,
         ...(trace.timeouts || []),
         '已观察耗时 ' + duration(Math.max(0, now - trace.start)),
         ...Object.entries(times).filter(([stage]) => stage !== 'after' || source)
@@ -445,6 +633,7 @@ function noteTurnTimeout(chatId, task, floor) {
 function stopBeforeRecall(trace, source, reason) {
     if (trace.stopped) return;
     trace.stopped = true;
+    traceFlow(source === 'host' ? 'stopped':'blocked',trace.floor,{},true,trace.chatId);
     const stats = generationStats(trace, source, reason);
     recordMemoryOp(trace.chatId, {opType:'generation_stop', floor:trace.floor, title:stats.stop, summary:reason, stats});
     refreshMemoryPanel();
@@ -452,13 +641,23 @@ function stopBeforeRecall(trace, source, reason) {
 
 function resetTurnQueue() {
     turnQueueEpoch++;
+    for (const token of [...linkedStages.values()]) token.close();
     openingWork = null;
+    if (vectorTimer!=null && typeof clearTimeout==='function') clearTimeout(vectorTimer);
+    vectorTimer=null;
+    vectorFloors.clear();
+    fragmentCache.clear();
+    profileBacklog.clear();
     preparingGeneration = null;
     turnActivity = null;
     lastSettledReply = null;
     turnController?.abort();
     turnController = typeof AbortController === 'function' ? new AbortController() : null;
     silentExtractChain = Promise.resolve();
+    dispatchBatch=null;
+    foregroundChat='';
+    if (foregroundExpiry!=null && typeof clearTimeout==='function') clearTimeout(foregroundExpiry);
+    foregroundExpiry=null;
     turnTasks.clear();
     notifyTurnWaiters();
 }
@@ -475,7 +674,26 @@ function watchTurnTask(chatId, task) {
     try { result = task(); } catch (err) { finish(); throw err; }
     return Promise.resolve(result).finally(finish);
 }
-function queueTurnTask(chatId, phase, task) {
+// One worker per live epoch. New graph work passes queued scoring and
+// embedding tasks, never a running request. Every fourth pick is oldest-first.
+async function dispatchTurns(batch) {
+    let picked=0;
+    while (batch.queue.length) {
+        let index=0;
+        if (++picked % 4) {
+            for (let i=1;i<batch.queue.length;i++) {
+                if (batch.queue[i].priority < batch.queue[index].priority) index=i;
+            }
+        }
+        const [entry]=batch.queue.splice(index,1);
+        try { entry.resolve(await entry.run()); }
+        catch (err) { entry.reject(err); }
+        finally { entry.release?.(); }
+    }
+    if (dispatchBatch===batch) dispatchBatch=null;
+    batch.finish();
+}
+function queueTurnTask(chatId, phase, task, priority = ({graph:0,profiles:1,judge:2,vector:3})[phase] ?? 2, release=null) {
     const epoch = turnQueueEpoch;
     const signal = turnController?.signal;
     const run = async () => {
@@ -485,8 +703,15 @@ function queueTurnTask(chatId, phase, task) {
         try { return await task(signal); }
         finally { if (turnQueueEpoch === epoch) setTurnActivity(chatId, null); }
     };
-    const result = watchTurnTask(chatId, () => silentExtractChain.then(run, run));
-    silentExtractChain = result.catch(err => log('本轮后台任务异常', err?.message || err));
+    if (!dispatchBatch) {
+        const batch=dispatchBatch={queue:[]};
+        silentExtractChain=new Promise(resolve=>{batch.finish=resolve;});
+        Promise.resolve().then(()=>dispatchTurns(batch));
+    }
+    const result=watchTurnTask(chatId,()=>new Promise((resolve,reject)=>{
+        dispatchBatch.queue.push({run,resolve,reject,priority,release});
+    }));
+    result.catch(err=>log('本轮后台任务异常',err?.name));
     return result;
 }
 function rubyBusy(chatId) {
@@ -535,6 +760,8 @@ function abortSilentJobsForChat(chatId, floorIndex = null) {
     for (const [key, entry] of [...silentExtractJobs.entries()]) {
         if (chatId && entry.chatId !== chatId) continue;
         if (Number.isInteger(floorIndex) && entry.floor !== floorIndex) continue;
+        if (chatId && entry.stamp && !silentFailureMatches(getContext(),entry,true))
+            traceFlow('rejected',entry.floor,{id:traceId(entry.floor,entry.swipe,entry.stamp),swipe:entry.swipe+1},true,entry.chatId);
         try { entry.controller?.abort(); } catch { /* ignore */ }
         silentExtractJobs.delete(key);
     }
@@ -546,7 +773,8 @@ function abortSilentJobsForChat(chatId, floorIndex = null) {
 }
 
 function drainDeferredSilentJobs() {
-    if (!deferredSilentJobs.size || backfillJob || recallJudgeJob) return;
+    drainProfileBacklog();
+    if (!deferredSilentJobs.size || backfillJob || recallJudgeJob || backgroundSuspended()) return;
     const ctx = getContext();
     if (!ctx || detectTransAmPresence(ctx, globalThis).busy || rubyBusy(ctx.chatId)) return;
     const cid = currentChatId();
@@ -573,14 +801,14 @@ function collectUnseededParticipants(participantNames = [], targetGraph = graph)
         if (typeof raw !== 'string' || !raw.trim()) continue;
         const resolved = targetGraph.resolveNpcId(raw);
         if (!resolved || seen.has(resolved) || !targetGraph.npcs.has(resolved)) continue;
-        if (targetGraph.npcs.get(resolved)?.profile?.loreSeeded) continue;
+        // Check the matched source hash, even for previously seeded roles.
         seen.add(resolved);
         out.push(resolved);
     }
     return out;
 }
 
-async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force = false, expectedStamp = null, pendingRefusedGrants = null, signal = null } = {}) {
+async function syncNpcProfileFromLore(chatId, npcId, { shared = null, floorIndex = null, force = false, expectedStamp = null, pendingRefusedGrants = null, signal = null } = {}) {
     if (!chatId || !npcId || activeGraphChatId !== chatId || currentChatId() !== chatId) {
         return { ok: false, reason: 'inactive_chat' };
     }
@@ -600,29 +828,39 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
         }
     }
 
-    const entries = await boundedTurnWait(collectCharacterLoreEntries(ctx, { excludeBooks: [summaryBook(ctx)] }), 20000, signal);
+    traceFlow('checkProfile',floorIndex);
+    const load=()=>boundedTurnWait(collectCharacterLoreEntries(ctx,{excludeBooks:[summaryBook(ctx)]}),20000,signal);
+    let entries;
+    try { entries=await (shared ? (shared.promise ??= load()) : load()); }
+    catch { entries=[]; entries.incomplete=true; }
     if (signal?.aborted || currentChatId() !== chatId) return {ok:false,reason:'chat_changed'};
     const match = matchLoreEntriesForNpc(entries, npc.name || resolved, npc.aliases || []);
     if (!match.matched.length) {
-        if (!force && !npc.profile?.loreSeeded) {
-            await enqueueGraphWrite(chatId, async () => {
-                if (signal?.aborted || activeGraphChatId !== chatId || currentChatId() !== chatId || !graph.npcs.has(resolved)) return;
-                if (expectedStamp && Number.isInteger(floorIndex)) {
-                    const liveFloor = getContext()?.chat?.[floorIndex];
-                    if (!liveFloor || floorStamp(liveFloor) !== expectedStamp) return;
+        const state=entries.incomplete?'waiting':'missing';
+        traceFlow(state==='waiting'?'waitBook':'noMatch',floorIndex,{},state==='waiting');
+        if (!force && (npc.profile?.loreStatus!==state || (state==='missing' && entries.bookRead && npc.profile?.loreEntryHash))) await enqueueGraphWrite(chatId,async()=>{
+            if (signal?.aborted || activeGraphChatId!==chatId || graph.npcs.get(resolved)!==npc ||
+                (expectedStamp && floorStamp(getContext().chat?.[floorIndex])!==expectedStamp)) return;
+            activeWriteContext.floor=floorIndex;
+            // Only a complete, readable book can establish that a former
+            // source is gone. Story and manual fields have independent owners.
+            const patch={};
+            if (state==='missing' && entries.bookRead && npc.profile?.loreEntryHash) {
+                const {fields}=graph.getNpcProfileHistory(resolved);
+                for (const [field,ref] of Object.entries(fields)) {
+                    if (ref.source==='lorebook' && npc.profile[field]) patch[field]=null;
                 }
-                graph.updateNpcProfile(resolved, {}, {
-                    floor: Number.isInteger(floorIndex) ? floorIndex : null,
-                    source: 'lorebook',
-                    recordRevision: !force,
-                    loreSeeded: true,
-                    loreEntryHash: ''
-                });
-            });
-        }
-        return { ok: false, reason: 'no_lore_match' };
+            }
+            const withdrawn=Object.keys(patch).length;
+            graph.updateNpcProfile(resolved,patch, {floor:floorIndex,source:'lorebook',loreStatus:state,
+                loreSeeded:false,...(state==='missing' && entries.bookRead ? {loreEntryHash:''}:{})});
+            if (withdrawn) traceFlow('withdrawn',floorIndex,{fields:withdrawn});
+            await persistCurrentGraph(chatId);
+        });
+        return {ok:false,reason:entries.incomplete?'lore_unavailable':'no_lore_match'};
     }
-    if (!force && npc.profile?.loreSeeded && npc.profile?.loreEntryHash === match.hash) {
+    if (!force && !entries.incomplete && npc.profile?.loreSeeded && npc.profile?.loreEntryHash === match.hash) {
+        traceFlow('unchanged',floorIndex);
         return { ok: true, skipped: true, reason: 'already_seeded' };
     }
 
@@ -639,7 +877,7 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
     let extracted = null;
     const {kind, config} = analysisProvider(s);
     const canUseSubApi = config.mode !== 'tavern';
-    if (canUseSubApi) {
+    if (canUseSubApi && (force || !inheritPaused(s))) {
         if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
         try {
             const msgs = buildLoreProfileMessages(npc.name || resolved, npc.aliases || [], encounterText, match.combinedText);
@@ -663,7 +901,9 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
             log('副 API 对齐世界书档案失败，回退本地启发式提取:', err?.message || err);
         }
     }
+    const partial = entries.incomplete || (canUseSubApi && !extracted);
     if (!extracted) {
+        if (partial) traceFlow('fallback',floorIndex,{},true);
         extracted = heuristicExtractProfileFromLore(npc.name || resolved, match.combinedText);
     }
 
@@ -681,18 +921,21 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
                 return { changed: false, npcId: resolved, staleFloor: true };
             }
         }
+        activeWriteContext.floor=floorIndex;
         const upd = graph.updateNpcProfile(resolved, extracted, {
             floor: Number.isInteger(floorIndex) ? floorIndex : null,
             source: 'lorebook',
             // An existing dated seed must stay replayable after a refresh.
             recordRevision: !force || Boolean(graph.npcs.get(resolved)?.profile?.revisions?.some(r => r.source === 'lorebook')),
-            onlyEmpty: !force,
+            onlyEmpty: false,
             allowAbilities: true,
             addAliases: extracted.aliases || [],
             addAbilities: extracted.abilities || [],
-            loreSeeded: true,
+            loreSeeded: !partial,
+            loreStatus:partial?'partial':canUseSubApi?'ready':'local',
             loreEntryHash: match.hash
         });
+        if (upd.preservedFields?.length) traceFlow('protected',floorIndex,{fields:upd.preservedFields.length});
         let retriedGranted = 0;
         // 修复 #18：若世界书为首秀角色补入了新专长，且登场楼指纹未变，立即重审首秀楼因缺少专长而被拒的授权
         if (upd.addedAbilities?.length > 0 && Array.isArray(pendingRefusedGrants) && pendingRefusedGrants.length > 0) {
@@ -713,6 +956,7 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
             }
         }
         if (upd.changed || retriedGranted > 0) {
+            traceFlow('profile',floorIndex,{profiles:1,grants:retriedGranted});
             await persistCurrentGraph(chatId);
             recordMemoryOp(chatId, {
                 opType: 'npc_profile',
@@ -728,16 +972,48 @@ async function syncNpcProfileFromLore(chatId, npcId, { floorIndex = null, force 
         profile: res?.profile, preservedFields: res?.preservedFields || [] };
 }
 
+function drainProfileBacklog() {
+    const ctx=getContext();
+    if (!ctx?.chatId || activeGraphChatId!==ctx.chatId || backgroundSuspended() || backfillJob ||
+        detectTransAmPresence(ctx,globalThis).busy || rubyBusy(ctx.chatId)) return;
+    for (const [floor,pending] of profileBacklog) {
+        profileBacklog.delete(floor);
+        if (!silentFailureMatches(ctx,pending.source)) continue;
+        enqueueNpcLoreProfileSync(ctx.chatId,pending.ids,floor,pending.options);
+    }
+}
+function recheckRecentProfiles() {
+    const ctx=getContext();
+    if (!getSettings().enabled || !getSettings().autoSeedProfileFromLore || !ctx?.chatId ||
+        activeGraphChatId!==ctx.chatId || awaitingOpeningReply(ctx.chat)) return;
+    const seen=new Set();
+    for (let i=ctx.chat.length-1;i>=Math.max(0,ctx.chat.length-16);i--) {
+        const event=realtimeEventAt(graph,i);
+        const source=silentSource(ctx,i);
+        if (!matchesTurn(event,source)) continue;
+        const ids=collectUnseededParticipants(event.participants).filter(id=>!seen.has(id));
+        if (!ids.length) continue;
+        for (const id of ids) seen.add(id);
+        profileBacklog.set(i,{source,ids,options:{expectedStamp:source.stamp,refusedGrants:[]}});
+    }
+    drainProfileBacklog();
+}
+
 async function runTurnProfiles(chatId, npcIds, floorIndex, {expectedStamp, refusedGrants}, signal) {
     if (!signal?.aborted) setTurnActivity(chatId, 'profiles');
+    const shared={};
     for (const nid of new Set(npcIds.filter(Boolean))) {
         const settings = getSettings();
         if (signal?.aborted || !settings.enabled || settings.autoSeedProfileFromLore === false ||
-            currentChatId() !== chatId || activeGraphChatId !== chatId ||
-            backfillJob || rubyBusy(chatId) || detectTransAmPresence(getContext(),globalThis).busy) return;
+            currentChatId() !== chatId || activeGraphChatId !== chatId) return;
+        if (backgroundSuspended() || backfillJob || rubyBusy(chatId) || detectTransAmPresence(getContext(),globalThis).busy) {
+            const source=silentSource(getContext(),floorIndex);
+            if (source?.stamp===expectedStamp) profileBacklog.set(floorIndex,{source,ids:npcIds,options:{expectedStamp,refusedGrants}});
+            return;
+        }
         try {
             await syncNpcProfileFromLore(chatId, nid, {
-                floorIndex, expectedStamp, pendingRefusedGrants: refusedGrants, signal
+                shared, floorIndex, expectedStamp, pendingRefusedGrants: refusedGrants, signal
             });
         } catch (err) { log('角色世界书建档异常:', nid, err?.message || err); }
     }
@@ -745,7 +1021,8 @@ async function runTurnProfiles(chatId, npcIds, floorIndex, {expectedStamp, refus
 
 function enqueueNpcLoreProfileSync(chatId, npcIds = [], floorIndex = null, options = {}) {
     if (!chatId || !npcIds.length || !getSettings().enabled || getSettings().autoSeedProfileFromLore === false) return;
-    queueTurnTask(chatId, 'profiles', signal => runTurnProfiles(chatId, npcIds, floorIndex, options, signal));
+    queueTurnTask(chatId, 'profiles', signal => runTurnProfiles(chatId, npcIds, floorIndex, options, signal),
+        options.refusedGrants?.length ? 0:1);
 }
 
 // Automatic archival can complete between receipt and commit. Never start a new
@@ -824,6 +1101,61 @@ function deferOpening(ctx) {
 
 // Only a delivered assistant reply can claim the pending greeting. Never
 // hold the host's MESSAGE_RECEIVED event open for a provider request.
+function receiptKey(chatId) {
+    return 'haro.received.'+floorStamp({mes:String(chatId)});
+}
+// More than one response may arrive while IndexedDB is busy. Do not let a
+// later receipt erase an earlier one before either local write commits.
+function readReceipts(key) {
+    try {
+        const data=JSON.parse(globalThis.localStorage?.getItem(key) || '[]');
+        return (Array.isArray(data) ? data : [data]).slice(-32).filter(r=>r?.source);
+    } catch { return []; }
+}
+function saveReceipt(ctx,source) {
+    const key=receiptKey(source.chatId);
+    const receipt={key,uid:ctx.chatMetadata?.epistemic_graph_uid || '',source:bindTurnConfig(source),
+        opening:deferredOpeningChatId===source.chatId ? silentSource(ctx,0):null};
+    try {
+        const queue=readReceipts(key).filter(r=>r.source.floor!==source.floor);
+        globalThis.localStorage?.setItem(key,JSON.stringify([...queue.slice(-31),receipt]));
+    } catch { /* graph journal still applies */ }
+    return receipt;
+}
+function forgetReceipt(ctx,receipt) {
+    if (!receipt || ctx?.chatId!==receipt.source.chatId || unsavedGraph===receipt.source.chatId) return;
+    const key=receiptKey(receipt.source.chatId);
+    try {
+        const ls=globalThis.localStorage;
+        const queue=readReceipts(key).filter(r=>JSON.stringify(r)!==JSON.stringify(receipt));
+        if (queue.length) ls?.setItem(key,JSON.stringify(queue));
+        else ls?.removeItem(key);
+    } catch { /* restricted storage */ }
+}
+async function recoverReceipt(ctx) {
+    if (!getSettings().enabled || !ingestReply) return;
+    const queue=readReceipts(receiptKey(ctx.chatId));
+    for (const receipt of queue) {
+        if (currentChatId()!==ctx.chatId || activeGraphChatId!==ctx.chatId || !getSettings().enabled) return;
+        const {source,opening}=receipt;
+        if (source.chatId!==ctx.chatId || !Number.isInteger(source.floor) || source.floor<=0 ||
+            (receipt.uid && receipt.uid!==ctx.chatMetadata?.epistemic_graph_uid) ||
+            !silentFailureMatches(ctx,source) || (opening && !silentFailureMatches(ctx,opening))) continue;
+        if (!pendingSilentTurn(ctx,source.floor) && !matchesTurn(realtimeEventAt(graph,source.floor),source) &&
+            !failedSilentJobs.has(ctx.chatId+':'+source.floor)) {
+            traceFlow('restored',source.floor);
+            const live=silentSource(ctx,source.floor);
+            if (source.route && source.rule && changedTurnConfig(source)) {
+                for (const item of [opening,live].filter(Boolean)) {
+                    if (matchesTurn(realtimeEventAt(graph,item.floor),item) || pendingSilentTurn(ctx,item.floor)) continue;
+                    recordSilentFailure(item,retryLabels.switched,null,{stage:'config'});
+                }
+                await enqueueGraphWrite(ctx.chatId,()=>persistCurrentGraph(ctx.chatId));
+            } else await watchTurnTask(ctx.chatId,()=>opening ? ingestFirstReply(ctx,live,null):ingestReply(ctx,live.floor,null));
+        }
+        forgetReceipt(ctx,receipt);
+    }
+}
 async function ingestFirstReply(ctx, reply, capturedRecall) {
     const {chatId, floor} = reply;
     deferredOpeningChatId = '';
@@ -840,7 +1172,7 @@ async function ingestFirstReply(ctx, reply, capturedRecall) {
     } catch {
         // A failed local opening write cannot swallow an already delivered reply.
         if (openingWork === batch && silentFailureMatches(getContext(), source)) {
-            recordSilentFailure(source, '开场白写入或保存失败');
+            recordSilentFailure(source, '开场白写入或保存失败', null, {stage:'save'});
         }
     }
     batch.ready = true;
@@ -851,27 +1183,50 @@ function finishOpeningWork(batch) {
     if (!batch?.ready || openingWork !== batch) return;
     const ctx = getContext();
     const {source, reply, capturedRecall} = batch;
-    if (ctx?.chatId === source.chatId && pendingSilentTurn(ctx, 0)) return;
     openingWork = null;
     if (!getSettings().enabled || activeGraphChatId !== source.chatId ||
         !silentFailureMatches(ctx, source, true) || !silentFailureMatches(ctx, reply, true)) return;
     return watchTurnTask(source.chatId, () => ingestReply(ctx, reply.floor, capturedRecall, batch)).catch(err => {
         log('首条回复写入失败', err?.name);
         if (getSettings().enabled && silentFailureMatches(getContext(), reply)) {
-            recordSilentFailure(reply, '本地图谱写入或保存失败');
+            recordSilentFailure(reply, '本地图谱写入或保存失败', null, {stage:'save'});
         }
     });
 }
 
-function recordSilentFailure(source, reason, diagnostics) {
+function recordSilentFailure(source, reason, diagnostics, job={}, error={}) {
     const {chatId, floor} = source;
-    failedSilentJobs.set(chatId + ':' + floor, {...source, reason});
-    if (failedSilentJobs.size > 100) failedSilentJobs.delete(failedSilentJobs.keys().next().value);
-    recordMemoryOp(chatId, {
+    const http=Number(error?.status || job.http);
+    const timeout=/超时/.test(reason) || error?.name==='TimeoutError' || error?.code==='TURN_TIMEOUT';
+    const code = job.stage==='scope' ? 'missing' : job.stage==='config' ? 'switched' : job.stage==='save' ? 'saveFailed' :
+        [400,401,403,404].includes(http) || reason.includes('配置无效') ? 'setup' :
+        job.lastInfo?.providerCode==='insufficient_quota' || error?.code==='insufficient_quota' ? 'quota' :
+        http===429 ? 'limited' : timeout ? 'timeout' :
+        http>=500 || /网络|跨域/.test(reason) ? 'network' :
+        error?.code==='MODEL_OUTPUT_LIMIT' ? 'length' : job.partial ? 'partial' :
+        job.stage==='validate'||job.stage==='decode' ? 'invalid':'failed';
+    const attempt=job.attempt || 1;
+    const retryable= ['network','limited'].includes(code) || (code==='length' && attempt===1 && job.bodyChars>700);
+    const delay=code==='limited' ? Math.max(1000,Number(error?.retryAfterMs || job.retryAfterMs)||60000) :
+        (attempt===1 ? 10000:60000)+Math.floor(Math.random()*1500);
+    const due=retryable && attempt<3 ? Date.now()+delay:0;
+    const route=job.route || buildRoute();
+    const rule=job.rule || floorStamp({mes:JSON.stringify(currentStoryFilter())});
+    if (['setup','limited','quota'].includes(code)) connectionHold={route,code,until:code==='limited'?Date.now()+delay:0};
+    failedSilentJobs.set(chatId + ':' + floor, {...source, reason, code, attempt, due,route,rule});
+    traceFlow(code,floor,{...apiFlowFields(job.lastInfo),attempt,http,ms:job.start!=null?Math.round(nowMs()-job.start):null,
+        calls:job.callCount||0},true,chatId);
+    if (due) traceFlow('retry',floor,{seconds:Math.ceil(delay/1000),attempt:attempt+1},true,chatId);
+    else if(attempt>=3) traceFlow('manual',floor,{attempt},true,chatId);
+    const action=due?'约 '+Math.ceil(delay/1000)+' 秒后复核来源并重试':code==='setup'?'检查接口设置后恢复':code==='quota'?'补充额度后手动重试':
+        code==='saveFailed'?'优先重试本地保存':'自动重试已停止，请按需手动处理';
+    diagnostics=[diagnostics || reason,action].join('\n');
+    scheduleRecovery();
+    if (!job.partial) recordMemoryOp(chatId, {
         opType:'ingest_failed', floor, title:floor === 0 ? '开场白建图失败' : '后台建图失败',
         summary:reason, stats:{diagnostics:diagnostics || reason}
     });
-    if (floor !== 0) toast('第 ' + floor + ' 楼后台建图失败（' + reason + '），可在记忆中心总览重试', 'warning');
+
     refreshMemoryPanel();
 }
 
@@ -926,7 +1281,7 @@ function reconcileSilentJobs(ctx, plan) {
             job.controller?.abort();
             if (!sameReply) continue;
             if (jobs === failedSilentJobs) {
-                if (sameUser) failures.push({ ...next, reason: job.reason });
+                if (sameUser) failures.push({ ...job, ...next });
             } else {
                 // A changed player turn requires a new request, never reuse its old result.
                 retry.set(floor, next);
@@ -974,7 +1329,7 @@ function realtimeGuard(chatId, floor, stamp, swipe) {
 // reviewTurn; never append summary text to an extraction or repair request.
 function turnEvidence(raw, floor, filter = currentStoryFilter()) {
     const body = extractQueryFloorText({ mes:raw, is_user:false }, filter, floor);
-    return { signature:body.filterSignature, prose:body.status === 'invalid_rule_fallback' ? '' :
+    return { status:body.status, signature:body.filterSignature, prose:body.status === 'invalid_rule_fallback' ? '' :
         body.text.replace(/<\/?[\p{L}_][^<>]*>/gu,'\n').trim() };
 }
 
@@ -1058,7 +1413,11 @@ async function commitTurnRepair({source,raw,prose,gaps,parsed,report,canCommit,c
     });
     if (!result || !canCommit()) return false;
     event.silent = true;
-    if (result.addedFacts) delete event.metadataOnly;
+    if (result.addedFacts) {
+        delete event.metadataOnly;
+        report.profileUpdatedCount=staged.projectProfileChanges?.(
+            [...(staged.factsByFloor.get(floor)||[])].map(id=>staged.facts.get(id)),floor,prose) || 0;
+    }
     const pending = inspectRealtimeResult(staged,event,raw,report,prose);
     const repaired = result.addedFacts || result.addedGrants || result.commitmentUpdatedCount || result.narrativeUpdatedCount;
     if (!pending.length && repaired && !parsed.incompleteExtraction && !result.refusedGrants) {
@@ -1160,6 +1519,11 @@ async function traceApiCall(task, ctx, run, floor = null, probe = false) {
         failure = err;
         throw err;
     } finally {
+        if (chatId && chatId===currentChatId() && failure?.name!=='AbortError' && !probe) {
+            const stage=({'世界书建档':'loreApi','召回评分':'judgeApi','阶段结晶':'episodeApi'})[task] || 'backfillApi';
+            info.elapsed=Math.round(nowMs()-start);
+            traceFlow(stage,floor,apiFlowFields(info,failure),!!failure,chatId);
+        }
         if (chatId && chatId === currentChatId() && failure?.name !== 'AbortError' &&
             (failure || probe || getSettings().debugLog)) {
             info.elapsed = Math.round(nowMs()-start);
@@ -1179,9 +1543,10 @@ function turnDiagnostics(job, reason, report) {
     const stage = {prepare:'准备', request:'接口请求', validate:'解析校验', write:'图谱写入', save:'图谱保存'};
     const action = job.patching ? '局部补缺' : '整楼提取';
     const swipe = Number.isSafeInteger(job.swipe) && job.swipe >= 0 ? ' · 第 '+(job.swipe+1)+' 个回复' : '';
-    const heading = ['第 '+job.floor+' 楼'+swipe,job.mode,job.manualRetry?'手动重试':'自动建图',action];
+    const heading = ['T'+traceId(job.floor,job.swipe,job.stamp).toString(36).toUpperCase(),'第 '+job.floor+' 楼'+swipe,job.mode,job.manualRetry?'手动重试':'自动建图',action];
     const lines = [heading.join(' · '),
         '正文 '+job.bodyChars+' 字符 · 用户输入 '+job.userChars+' 字符 · 合计 '+Math.round(nowMs()-job.start)+' ms'];
+    lines.push('排队 '+(job.queueMs || 0)+' ms · 尝试 '+(job.attempt || 1)+' · 远程请求 '+(job.callCount || 0)+' 次');
     if (reason) {
         const at = job.stage === 'request' && job.received ? '接口响应' : stage[job.stage];
         lines.push('失败阶段 '+at+' · '+reason);
@@ -1205,7 +1570,7 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
     // Keep one request per part and the same cumulative turn deadline.
     const responseLength = settings.summaryApi?.mode === 'openai-compatible' &&
         resolveProviderApiFormat(settings.summaryApi) === 'openai' ? 4096 : 1400;
-    const parts = splitTurnSources({assistantText, userText, gaps});
+    const parts = splitTurnSources({assistantText, userText, gaps,smaller:job.smaller});
     const presetCalendar = usesTransAmCalendar();
     const anchor = graph.ensureBaselineTimeAnchor(ctx.chat || [], presetCalendar);
     const { resolvedNpc, isSceneMode } = writingPerspective(ctx, settings);
@@ -1254,6 +1619,17 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
             settings.autoCommitments !== false && graph.commitments?.size && part.assistantText &&
                 backfillTrackingHint(graph,[{text:part.assistantText,refs:[[floor]]}])].filter(Boolean).join('\n');
         const timeoutMs = Math.min(90000,left);
+        const fragment = parts.length>1 && !gaps.length && part.assistantText ?
+            JSON.stringify([job.chatId,job.floor,job.swipe,job.stamp,job.userStamp,job.userSwipe,job.personaStamp,
+                job.rule,job.route,part.assistantStart,part.assistantText.length]) : '';
+        if (fragment && fragmentCache.has(fragment)) {
+            (job.pieces ??= new Set()).add(fragment);
+            answered.push({...part,payload:JSON.parse(fragmentCache.get(fragment))});
+            traceFlow('reused',floor,{segment:part.partIndex+1,parts:parts.length});
+            continue;
+        }
+        job.callCount=(job.callCount||0)+1;
+        traceFlow(job.patching?'patch':'extracting',floor,{segment:part.partIndex+1,parts:parts.length,body:part.assistantText.length,attempt:job.attempt,wait:job.queueMs});
         let parsed = null;
         const diagnostics = {};
         const start = nowMs();
@@ -1283,6 +1659,11 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
                 }
             }
             parsed = validateTurnClaims(parsed,part.assistantText,graph);
+            if (fragment && !parsed.incompleteExtraction && !parsed.partialDelta &&
+                parsed.facts?.every(f=>f.content) && Array.isArray(parsed.grants)) {
+                (job.pieces ??= new Set()).add(fragment);
+                cachePart(fragment,JSON.stringify(parsed));
+            }
             const rejected = parsed.facts?.filter(f=>!f.content).length || 0;
             diagnostics.result = '候选事实 '+(parsed.facts?.length || 0)+' · 引文未通过 '+rejected+
                 ' · 候选授权 '+(Array.isArray(parsed.grants) ? parsed.grants.length : 0);
@@ -1294,7 +1675,8 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
                 diagnostics.result ||= silentFailureReason(err,job.stage);
             }
             diagnostics.retryAfterMs = err?.retryAfterMs;
-            if (!active() || err?.name === 'AbortError' || /timeout|超时/i.test(err?.message || '')) throw err;
+            job.partError = err;
+            if (!active() || err?.name === 'AbortError') throw err;
             // Partial provider outages must not discard already verified pieces.
             // Stop sending after a transport error, continue past malformed JSON.
             if (err?.code !== 'SILENT_INVALID') {
@@ -1306,6 +1688,11 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
             parsed = null;
         } finally {
             diagnostics.elapsed = Math.round(nowMs()-start);
+            job.http = diagnostics.http;
+            job.retryAfterMs = diagnostics.retryAfterMs;
+            job.lastInfo = diagnostics;
+            if (parts.length>1 && active()) traceFlow('fragment',floor,{segment:part.partIndex+1,parts:parts.length,
+                ...apiFlowFields(diagnostics,parsed ? null:job.partError)},!parsed,job.chatId);
             // Bound the persisted footprint for exceptionally long openings.
             // Always retain the last request, including a failure after good parts.
             if (job.calls.length === 8) job.calls.splice(3, 2, '… 中间分段已省略 …');
@@ -1327,30 +1714,59 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
         !silentFailureMatches(getContext(), source) || source.chatId !== chatId || source.floor !== messageIndex || source.stamp !== expectedStamp) return;
     const key = `${chatId}:${messageIndex}`;
     if (pendingSilentTurn(getContext(),messageIndex)) return;
+    source=bindTurnConfig(source);
     interruptedTurns.set(messageIndex, source);
     failedSilentJobs.delete(key);
     abortSilentJobsForChat(chatId, messageIndex);
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const job = { ...source, controller, stage:'prepare', manualRetry };
+    const job = { ...source, controller, stage:'prepare', manualRetry, queuedAt:nowMs(),attempt:source.attempt || 1 };
+    traceFlow('queued',messageIndex,{tasks:silentExtractJobs.size+1,attempt:job.attempt});
     silentExtractJobs.set(key, job);
 
-    silentExtractChain = queueTurnTask(chatId, 'graph', async signal => {
+    void queueTurnTask(chatId, 'graph', async signal => {
         if (silentExtractJobs.get(key) !== job || controller?.signal?.aborted) return;
         const s = getSettings();
-        if (!s.enabled || s.realtimeBuildMode === 'inline' || (s.summaryApi?.mode || 'tavern') === 'tavern') return;
         const ctx = getContext();
-        if (activeGraphChatId !== chatId || !silentFailureMatches(ctx, source)) return;
+        if (!s.enabled || activeGraphChatId !== chatId || !silentFailureMatches(ctx, source)) return;
+        // Never submit a previous turn to a newly selected destination without
+        // an explicit retry. Keep the same protection on resume and reload.
+        const retireChangedConfig=async()=>{
+            if (silentExtractJobs.get(key)!==job || !changedTurnConfig(job) ||
+                !silentFailureMatches(getContext(),source) || !interruptedTurns.has(messageIndex)) return false;
+            interruptedTurns.delete(messageIndex);
+            job.stage='config';
+            recordSilentFailure(source,retryLabels.switched,null,job);
+            await enqueueGraphWrite(chatId,()=>persistCurrentGraph(chatId));
+            return true;
+        };
+        if (changedTurnConfig(job)) { await retireChangedConfig(); return; }
+        if (s.realtimeBuildMode==='inline' || (s.summaryApi?.mode || 'tavern')==='tavern') return;
         // 修复 #10：遇到回填或三红总结正忙时延迟入队，任务结束后校验指纹自动补跑，绝不永久丢弃
-        if (backfillJob || recallJudgeJob || rubyBusy(chatId) || detectTransAmPresence(ctx, globalThis).busy) {
+        if (backgroundSuspended() || backfillJob || recallJudgeJob || rubyBusy(chatId) || detectTransAmPresence(ctx, globalThis).busy) {
+            traceFlow('pending',messageIndex);
             deferredSilentJobs.set(key, { ...source, manualRetry });
             return;
         }
         const msg = ctx.chat?.[messageIndex];
 
+        if (!manualRetry && buildConnectionPaused(s)) {
+            const hold=connectionHold;
+            interruptedTurns.delete(messageIndex);
+            recordSilentFailure(source,retryLabels[hold.code],null,job,{status:hold.code==='setup'?401:429,code:hold.code==='quota'?'insufficient_quota':null,retryAfterMs:hold.until-Date.now()});
+            await enqueueGraphWrite(chatId,()=>persistCurrentGraph(chatId));
+            return;
+        }
+        job.queueMs = Math.round(nowMs()-job.queuedAt);
         const rawAssistant = rowData(msg).text;
         const filter = currentStoryFilter(s);
         const {prose:assistantProse,signature} = turnEvidence(rawAssistant,messageIndex,filter);
-        if (!assistantProse.trim()) return;
+        if (!assistantProse.trim()) {
+            interruptedTurns.delete(messageIndex);
+            job.stage='scope';
+            recordSilentFailure(source,retryLabels.missing,null,job);
+            await enqueueGraphWrite(chatId,()=>persistCurrentGraph(chatId));
+            return;
+        }
         const prevUserFloor = source.userStamp ? messageIndex - 1 : null;
         const prevMsg = prevUserFloor !== null ? ctx.chat[prevUserFloor] : null;
         const prevUserStamp = prevMsg ? floorStamp(prevMsg) : null;
@@ -1363,7 +1779,7 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
         const active = () => getSettings().enabled && getSettings().realtimeBuildMode !== 'inline' &&
             silentExtractJobs.get(key) === job && !controller?.signal?.aborted && !signal?.aborted &&
             activeGraphChatId === chatId && silentFailureMatches(getContext(),source,true) &&
-            JSON.stringify(filter) === JSON.stringify(currentStoryFilter());
+            job.route===buildRoute() && JSON.stringify(filter) === JSON.stringify(currentStoryFilter());
         // At most one full extraction and one local correction. Both consume
         // the same deadline. Never enqueue another repair from a repair.
         const deadline = Date.now() + 105000;
@@ -1380,6 +1796,7 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
             if (!parsed || !active()) return;
             return enqueueGraphWrite(chatId, async () => {
                 job.stage = 'write';
+                activeWriteContext.floor=messageIndex;
                 const liveCtx = getContext();
                 const liveMsg = liveCtx?.chat?.[messageIndex];
                 if (!liveMsg || currentChatId() !== chatId || activeGraphChatId !== chatId || floorStamp(liveMsg) !== expectedStamp) return;
@@ -1415,10 +1832,18 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
                     (parsed.noNewFacts === true || parsed.facts?.some(f =>
                         (f?.quote || f?.anchor || f?.content) && assistantProse.includes(f.quote || f.anchor || f.content)));
                 if (!followUp) interruptedTurns.delete(messageIndex);
+                if (parsed.incompleteExtraction && job.partError) {
+                    job.partial=true;
+                    recordSilentFailure(source,'分片提取不完整',turnDiagnostics(job,'分片提取不完整'),job,job.partError);
+                }
                 job.stage = 'save';
                 if (!await persistCurrentGraph(chatId)) return;
+                if (!parsed.incompleteExtraction) for (const id of job.pieces||[]) fragmentCache.delete(id);
                 if (ok === 'duplicate') return;
+                scheduleTurnVectors(messageIndex);
                 report.partial = Boolean(parsed.incompleteExtraction);
+                traceFlow(report.partial ? 'partial' : patching ? 'repaired':'built',messageIndex,
+                    {...reportCounts(report),...apiFlowFields(job.lastInfo),ms:Math.round(nowMs()-job.start),calls:job.callCount},report.partial);
                 report.diagnostics = turnDiagnostics(job,null,report);
                 appearingUnseeded.push(...collectUnseededParticipants(report.participants, graph));
                 if (Array.isArray(report.refusedGrantObjects)) refusedGrantObjects.push(...report.refusedGrantObjects);
@@ -1442,36 +1867,37 @@ function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source
                 const gaps = await extract([]);
                 if (gaps?.length && active()) await extract(gaps);
             }
+            if (changedTurnConfig(job)) { await retireChangedConfig(); return; }
             if (active() && !getContext()?.chat?.[messageIndex]?.is_system && appearingUnseeded.length && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
                 const options = {expectedStamp, refusedGrants:refusedGrantObjects};
-                if (messageIndex === 0 && openingWork?.source.chatId === chatId) {
-                    openingWork.profiles.push({ids:appearingUnseeded, options});
+                if (messageIndex === 0 && [...silentExtractJobs.values()].some(other=>other!==job && other.chatId===chatId)) {
+                    enqueueNpcLoreProfileSync(chatId,appearingUnseeded,messageIndex,options);
                 } else await runTurnProfiles(chatId, appearingUnseeded, messageIndex, options, signal);
             }
         } catch (err) {
+            if (changedTurnConfig(job) && job.stage!=='save' && job.stage!=='write') {
+                await retireChangedConfig();
+                return;
+            }
             if (silentExtractJobs.get(key) === job && (!controller?.signal?.aborted || err?.code === 'TURN_TIMEOUT') &&
                 getSettings().enabled && silentFailureMatches(getContext(), source)) {
                 const failure = silentFailureReason(err, job.stage);
                 if (failure.endsWith('超时')) noteTurnTimeout(chatId, '建图', messageIndex);
                 const reason = (job.patching ? '局部补缺 · ' : '') + failure;
                 interruptedTurns.delete(messageIndex);
+                recordSilentFailure(source, reason, turnDiagnostics(job,reason),job,err);
                 // Clear the interrupted-turn marker without masking the original
                 // error or saving a partially written graph after a local exception.
                 if (job.stage !== 'write' && job.stage !== 'save') {
                     try { await enqueueGraphWrite(chatId, () => persistCurrentGraph(chatId)); }
                     catch (saveError) { log('未能清除后台建图中断标记', saveError?.name); }
                 }
-                if (silentExtractJobs.get(key) !== job || !silentFailureMatches(getContext(),source)) return;
-                recordSilentFailure(source, reason, turnDiagnostics(job,reason));
             }
         }
-    }).catch(err => log('后台建图准备失败', err?.name)).finally(() => {
+    },0,()=>{
         if (silentExtractJobs.get(key) === job) silentExtractJobs.delete(key);
         notifyTurnWaiters();
-        // The next graph write can enqueue more provider work. It never
-        // awaits this chain, which also handles a deferred/resumed opening.
-        if (messageIndex === 0 && openingWork?.source.chatId === chatId) return finishOpeningWork(openingWork);
-    });
+    }).catch(err => log('后台建图准备失败', err?.name));
 }
 
 // Sharing only the connection keeps old credentials (including session keys)
@@ -1602,7 +2028,7 @@ function drainDeferredAutoJudge() {
     }
     const ctx = getContext();
     const cid = currentChatId();
-    if (!cid || backfillJob || recallJudgeJob || rubyBusy(cid) || detectTransAmPresence(ctx, globalThis).busy) return;
+    if (!cid || judgeDeferred(cid) || backfillJob || recallJudgeJob || rubyBusy(cid) || detectTransAmPresence(ctx, globalThis).busy) return;
     for (const [key, item] of [...deferredAutoJudgeLogs.entries()]) {
         if (item.chatId !== cid) {
             deferredAutoJudgeLogs.delete(key);
@@ -1781,14 +2207,23 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
 
 function enqueueAutoRecallJudge(chatId, logId) {
     if (!chatId || !logId) return;
+    if (judgeDeferred(chatId)) {
+        queueDeferredAutoJudge(chatId,logId,'等待归档或写作分析');
+        return;
+    }
     queueTurnTask(chatId, 'judge', async () => {
+        if (judgeDeferred(chatId)) {
+            queueDeferredAutoJudge(chatId,logId,'等待归档或写作分析');
+            return;
+        }
         const s = getSettings();
         if (!s.enabled || !s.autoJudgeRecall) {
             lastAutoJudgeNote = '';
             return;
         }
-        if (analysisProvider(s).config.mode === 'tavern') {
-            lastAutoJudgeNote = '当前使用酒馆主模型，仅支持手动评分。自动评分请在记忆分析接口选择副模型。';
+        if (analysisProvider(s).config.mode === 'tavern' || inheritPaused(s)) {
+            lastAutoJudgeNote = inheritPaused(s) ? '共用的建图接口暂不可用，已跳过自动评分。' :
+                '当前使用酒馆主模型，仅支持手动评分。自动评分请在记忆分析接口选择副模型。';
             refreshMemoryPanel();
             return;
         }
@@ -1809,7 +2244,9 @@ function enqueueAutoRecallJudge(chatId, logId) {
         const job = recallJudgeJob = { chatId, stop: false, controller, total: 1, done: 0, currentLogId: logId, progress: '正在后台 AI 评分…', isAuto: true };
         refreshMemoryPanel();
         try {
-            await runRecallJudgeSingle(chatId, logId, { signal: controller?.signal, isAuto: true, ownedJob: job });
+            traceFlow('judge',existing.floor);
+            const judged = await runRecallJudgeSingle(chatId, logId, { signal: controller?.signal, isAuto: true, ownedJob: job });
+            if (currentChatId()===chatId) traceFlow(judged?'rated':'judgeFailed',existing.floor,{},!judged);
         } finally {
             if (recallJudgeJob === job) { recallJudgeJob = null; notifyTurnWaiters(); drainDeferredSilentJobs(); }
             refreshMemoryPanel();
@@ -2090,6 +2527,7 @@ function reconcileFloors(ctx, reported = false, arg, restoredPlan = null) {
                 }
             }
         }
+        traceFlow('deleted',deletionPlan.deleted[0] ?? deletionPlan.firstDiffIdx);
         const factsRemoved = Math.max(0, factsBefore - graph.facts.size);
         const delSummaryText = deletionPlan.exact && deletionPlan.deleted.length
             ? `删除第 ${deletionPlan.deleted.map(i => i + 1).join('、')} 楼`
@@ -2146,6 +2584,7 @@ async function prepareAnalysis(chatId, { forWriting = false, trace = null } = {}
     try {
         if (!await boundedTurnWait(prepareFloors(chatId), 120000, signal)) return false;
         while (turnBusy(chatId)) {
+            if (backgroundSuspended()) return false;
             // Legacy presets may already own the summary lock. A deferred
             // extraction is resumed by busy-change, never by holding this lock.
             if (trace?.stopped || backfillJob || rubyBusy(chatId) || detectTransAmPresence(getContext(), globalThis).busy ||
@@ -2862,6 +3301,8 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
             ...s,
             participants: s.participants.filter(p => keepNpc(p) && !isFilteredCardTitle(p))
         })),
+        // Interactive turns commit source evidence before contacting embeddings.
+        skipEmbedding:targetGraph===graph && !!options.rawChat && targetGraph.embedder===embedder,
         afterSegment: options.afterSegment,
         signal: options.signal,
         retainedAuthorEdits,
@@ -2943,6 +3384,9 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
         : (payload.profilePatches && typeof payload.profilePatches === 'object'
             ? Object.entries(payload.profilePatches).map(([npc, patch]) => ({ npc, ...(patch || {}) }))
             : []);
+    const acceptedProfiles=[];
+    const profileProse=sourceText && (normalizedFacts.length || rawProfilePatches.length)
+        ? turnEvidence(sourceText,messageId).prose : '';
     if (rawProfilePatches.length && typeof targetGraph.updateNpcProfile === 'function') {
         for (const item of rawProfilePatches) {
             if (!item || typeof item !== 'object') continue;
@@ -2950,6 +3394,13 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
             if (!rawOwner || isFilteredCardTitle(rawOwner)) continue;
             const resolvedOwner = targetGraph.resolveNpcId(rawOwner, { contextNpcs: deltaContext });
             if (!targetGraph.npcs.has(resolvedOwner)) continue;
+            if (item.quote!=null) {
+                const quote=typeof item.quote==='string'?item.quote.trim():'';
+                const owner=targetGraph.npcs.get(resolvedOwner);
+                if (!quote || !profileProse.includes(quote) || ![owner.name,rawOwner].some(name=>name&&quote.includes(name)) ||
+                    /如果|假如|可能|梦见|谎称|听说|回忆|曾经|打算|[？?]/u.test(quote)) continue;
+            }
+            acceptedProfiles.push(item);
             const res = targetGraph.updateNpcProfile(resolvedOwner, item, {
                 floor: messageId,
                 source: 'story',
@@ -2958,6 +3409,10 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
             });
             if (res?.changed) profileUpdatedCount++;
         }
+    }
+    if (normalizedFacts.length && targetGraph.projectProfileChanges && sourceText) {
+        profileUpdatedCount += targetGraph.projectProfileChanges(normalizedFacts,messageId,
+            profileProse,acceptedProfiles);
     }
     let relationUpdatedCount = 0;
     const rawRelations = Array.isArray(payload.relations) ? payload.relations : [];
@@ -3008,6 +3463,7 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
         options.report.refusedGrants = (options.report.refusedGrants || 0) + refused.length + conflicts.size;
         // Only ability-based refusals can be retried after lorebook sync.
         if (conflicts.size) options.report.refusedEvidence = [...conflicts.values()];
+        options.report.acceptedGrants = Math.max(0,cleanedGrants.length-refused.length);
         options.report.refusedGrantObjects = refused;
         options.report.eventId = eventId;
         options.report.storyTime = eventStoryTime;
@@ -3288,12 +3744,13 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
         }
     }
 
-    if (updated && provider?.enabled && provider === targetGraph.embedder && vectorSpace === provider.spaceId &&
+    if (updated && !(targetGraph===graph && options.rawChat && provider===embedder) && provider?.enabled && provider === targetGraph.embedder && vectorSpace === provider.spaceId &&
         vectorRevision === provider.revision && rateRevision === provider.rateRevision &&
         typeof targetGraph.ensureDistortedEmbeddings === 'function') {
         await targetGraph.ensureDistortedEmbeddings({signal:options.signal,active:options.canCommit});
     }
 
+    if (updated && targetGraph===graph && options.rawChat) scheduleTurnVectors(messageId);
     if (parts.length && updated && options.rawChat) {
         const event = realtimeEventAt(targetGraph, messageId);
         if (event && !event.partialDelta && !event.sourceDeleted && (!event.metadataOnly || event.noNewFacts)) {
@@ -3943,7 +4400,6 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     };
     if (switchedOpening(trace, getContext()?.chat)) return pause(openingChanged);
 
-    await waitForWriteQueue(2500);
     if (myEpoch !== generationEpoch) return;
 
     const initialChatId = getContext()?.chatId;
@@ -3968,24 +4424,21 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         }
     }
 
-    // A quiet provider call must never wait on its own parent task.
-    if ((type === 'normal' || type === 'continue') && turnBusy(startChatId)) {
-        const ready = await prepareAnalysis(startChatId, { forWriting:true, trace });
-        if (myEpoch !== generationEpoch || currentChatId() !== startChatId) return;
-        if (!ready || turnBusy(startChatId)) {
-            if (trace.waitTimeout) return pause('等待后台任务超过 120 秒，尚未开始召回。请等任务完成后重试。');
-            if (backfillJob) return pause('正在回填记忆，请等回填结束后重试。');
-            if (rubyBusy(startChatId)) return pause('RUBY 正在分析，请等分析结束后重试。');
-            if (detectTransAmPresence(context, globalThis).busy) return pause('三红正在处理任务，请等任务结束后重试。');
-            if (failedTail(startChatId, true)) return pause('上一轮建图失败，请在记忆中心总览重试。');
-            return pause('后台任务尚未完成，本次生成已暂停。请稍后重试。');
-        }
-    }
+    // Never join the collection of analysis/provider jobs on a foreground
+    // request. A structural edit, unlike a slow provider, invalidates sources.
+    const background = turnBusy(startChatId) || rubyBusy(startChatId) || detectTransAmPresence(context,globalThis).busy;
     trace.waiting = false;
     enterGenerationPhase(trace, 'prepare');
-    if (!await prepareFloors(startChatId) || myEpoch !== generationEpoch) return;
-    // The preset can finish loading after this chat was opened.
-    await checkLegacyFollowups();
+    if (background) trace.flowNote = '后台仍在处理，本次只读已确认的记忆，未等待副接口';
+    const structure = reconcileFloors(context);
+    if (structure) {
+        try { await boundedTurnWait(structure, 300, turnController?.signal); }
+        catch { return pause('楼层刚有删改，尚未确认当前分支。请在重排完成后重试。'); }
+    }
+    if (myEpoch !== generationEpoch || startChatId !== currentChatId()) return;
+    bindCurrentPersona(context);
+    const graph = graphForSend(startChatId);
+    if (!background) void checkLegacyFollowups().catch(() => log('旧档核对稍后重试'));
     if (myEpoch !== generationEpoch || startChatId !== currentChatId() || !getSettings().enabled) return;
     const rawChat = Array.isArray(context.chat) ? context.chat : [];
     const precomputedFloors = graph.sourceFloors(chat, rawChat);
@@ -4023,6 +4476,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         ? lastRealIdx
         : (tailIsEmptyAssistantPlaceholder ? (rawChat.length - 1) : (rawChat.length || totalMessages));
     trace.floor = targetFloor;
+    traceFlow(background ? 'fast' : 'send',targetFloor,{revision:activeGraphRevision,tasks:turnTasks.size});
     const retrievalMsgId = type === 'continue' ? targetFloor : Math.max(0, targetFloor - 1);
     const beforeFloorStamp = rawChat[targetFloor] ? floorStamp(rawChat[targetFloor]) : '';
 
@@ -4042,7 +4496,20 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     const sceneMergedItems = [];
     const emittedHistoricalIds = [];
 
-    const recallOpts = {...s.recallV2, autoCommitments:s.autoCommitments, commitmentCooldown:s.commitmentCooldown};
+    const untilVector = nowMs()+80;
+    const recallOpts = {...s.recallV2, queryVector:async (provider,text) => {
+        const remaining = Math.ceil(untilVector-nowMs());
+        if (remaining <= 0) return null;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        try {
+            return await boundedTurnWait(provider.embedText(text,{signal:controller?.signal}),remaining,
+                controller?.signal,()=>controller?.abort());
+        } catch {
+            traceFlow('vector',targetFloor,{ms:80});
+            trace.flowNote = [trace.flowNote,'向量未及时返回，使用本地检索'].filter(Boolean).join(' · ');
+            return null;
+        }
+    }, autoCommitments:s.autoCommitments, commitmentCooldown:s.commitmentCooldown};
     const taPresence = detectTransAmPresence(context, globalThis);
     const presetCalendar = usesTransAmCalendar(taPresence);
     // 仅当补丁版三红预设处于活跃状态且替代认知规则模块启用时才精简页脚；旧聊天残留标记不得触发精简
@@ -4217,9 +4684,10 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     let injectedMemoryText = '';
     const buildRows = taPresence.patched ? [] : undefined;
     const promiseFacts = taPresence.patched ? new Set() : undefined;
-    const hasSubApiForBuild = (s.summaryApi?.mode || 'tavern') !== 'tavern';
+    const hasSubApiForBuild = (s.summaryApi?.mode || 'tavern') !== 'tavern' && !buildConnectionPaused(s) && !s.pauseBackground;
     const realtimeBuildMode = ['hybrid', 'background', 'inline'].includes(s.realtimeBuildMode) ? s.realtimeBuildMode : 'hybrid';
     const skipInlineBuildRules = realtimeBuildMode === 'background' && hasSubApiForBuild;
+    if (realtimeBuildMode==='background' && !hasSubApiForBuild && type!=='continue') traceFlow('inlineFallback',targetFloor);
 
     if (type !== 'continue' && !skipInlineBuildRules) {
         const useSceneTurnTag = isSceneMode || !graph.npcs.has(resolvedNpc) || looksLikeCardTitleLabel(activeNpc);
@@ -4252,6 +4720,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
                 compactLines.push(`- "${activeNpc}" 是卡名，禁止写入 present/grants。`);
             }
             compactLines.push('- 可选 roleStates:[{"npcId":"沈星","kind":"goal","content":"沈星决定找回信件。"}]。仅逐字照录本段正文以在场本人姓名开头的明确心境整句，限 goal/motivation/concern/question/intent/concealment/emotion。勿补写心理，勿用心声、猜测或盲区真相。');
+            compactLines.push('- 伤势痊愈、职务或持有者变化用 facts[].state 标明主体、字段和新值，档案仅填变动项及 quote 原句。回忆、传言、假设勿改现状。');
             if (graph.activePersonaId) compactLines.push('- 主角用 user，知情仅据获知原句填 personaGrants，主角主动关系只据上条用户原话。');
             if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}（若出现稳定专属昵称/代号可在可选字段 aliases:{"真名":["昵称"]} 中记录，勿填大叔/老板/先生等通用称谓）。`);
             if (excludedNames.length) compactLines.push(`- 排除记录名单（勿建档/授权）：${excludedNames.join('、')}`);
@@ -4389,7 +4858,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     const maskedSavedChars = Math.max(0, preMaskChars - postMaskChars);
     lastInterceptorSnapshot = {
         chatId: startChatId,
-        trace,
+        trace, readView:graph,
         personaStamp: expectedPersona,
         activeNpc: isSceneMode ? '群像同台' : resolvedNpc,
         epoch: myEpoch,
@@ -4477,6 +4946,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         const historicalItems = isSceneMode
             ? sceneRecallDetails.flatMap(d => (d.historicalFacts || []).map(it => ({...it, npcId: d.npcId, emitted: false})))
             : historicalFacts.map(it => ({...it, npcId: resolvedNpc, emitted: emittedHistoricalIds.includes(it.factId)}));
+        traceFlow('recall',targetFloor,{visible:visibleCount,recalled:recalledCount,selected:emittedCount,ms:Math.round(recallElapsedMs)});
         const logged = recordRecallLog(startChatId, {
             ...memoryLogStore.captureBranch?.(rawChat, targetFloor, logFloorStamp),
             historicalItems,
@@ -4638,6 +5108,7 @@ async function filterOutgoingArchive(data) {
     const startEpoch = generationEpoch;
     const writing = !data.dryRun && ASSISTANT_GENERATION_TYPES.has(data.type || 'normal');
     const captured = browsingOpening(ctx?.chat) ? null : lastInterceptorSnapshot;
+    const graph = captured?.chatId === chatId && captured?.readView || graphForSend(chatId);
     const matchingTurn = writing && captured?.chatId === chatId && captured?.epoch === startEpoch &&
         captured.triggerType === (data.type || 'normal');
     const delivery = matchingTurn && matchesRecallPacket(captured, data, ctx.chat);
@@ -4690,6 +5161,7 @@ async function filterOutgoingArchive(data) {
         if (delivery && captured === lastInterceptorSnapshot && pass === captured.deliveryPass &&
             captured.recallLogId && captured.recallLogId === pendingRecallContext?.recallLogId) {
             enterGenerationPhase(captured.trace, 'after');
+            traceFlow('checked',captured.trace?.floor,{ms:Math.round(nowMs()-(captured.trace?.start ?? nowMs()))});
             memoryLogStore?.recordOutgoing?.(chatId, captured.recallLogId, {
                 recheck:true, verified:false, stats:generationStats(captured.trace)
             });
@@ -4945,6 +5417,7 @@ async function filterOutgoingArchive(data) {
             pendingRecallContext.sentReminders = verified ? pendingRecallContext.reminderCandidates.filter(r =>
                 ownMemory.includes((rewritten && copy.remapped?.get(r.line)) || r.line)) : [];
             enterGenerationPhase(captured.trace, 'after');
+            traceFlow('checked',captured.trace?.floor,{ms:Math.round(nowMs()-(captured.trace?.start ?? nowMs()))});
             memoryLogStore?.recordOutgoing?.(chatId, captured.recallLogId, {
                 ownMemory, verified, recheck: true, referencedIds: rewritten ? copy.referencedIds : logCapture.referencedIds,
                 stats:generationStats(captured.trace)
@@ -5188,6 +5661,7 @@ async function startBackfill(mode = 'gap') {
         persistSettings();
     }
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    traceFlow('backfill',-1);
     const job = backfillJob = { stop: false, chatId, controller };
     const vectorSpace = embedder.spaceId, vectorRevision = embedder.revision, rateRevision = embedder.rateRevision;
     const canEmbed = () => vectorSpace && vectorSpace === embedder.spaceId && vectorRevision === embedder.revision &&
@@ -5393,6 +5867,11 @@ async function startBackfill(mode = 'gap') {
                     receipt.archiveComplete = item.skippedCount === 0 && refusedCount === 0 && item.epistemicGrants.length > 0 &&
                         buildFloorCoverageIndex(staged).usableEvents.has(id);
                     if (receipt.archiveComplete) {
+                        const floor=merged.event.messageId;
+                        const original=getContext().chat[floor];
+                        if (!receipt.book && original && !original.is_user && !original.is_system) {
+                            staged.projectProfileChanges?.(merged.facts,floor,turnEvidence(rowData(original).text,floor).prose);
+                        }
                         confirmed++;
                     } else {
                         partial++;
@@ -5449,6 +5928,8 @@ async function startBackfill(mode = 'gap') {
             (details.length ? '，' + details.join('，') + '，可再次补缺' : '');
         setProgress(onlyBook && !bookName ? '当前聊天没有绑定大总结世界书，可选择智能补缺' : '回填结束，' + summary);
         if (completed || noFactsCount || details.length) {
+            traceFlow('backfillDone',-1,{sources:completed+noFactsCount,gaps:partialCount+skippedRefusedCount+emptyCount},
+                !!(partialCount+skippedRefusedCount+emptyCount),chatId);
             recordMemoryOp(chatId, {
                 opType: 'backfill',
                 title: `老存档回填完成（${mode}）`,
@@ -5464,6 +5945,7 @@ async function startBackfill(mode = 'gap') {
             return { succeeded: false, aborted: true, completed };
         }
         const msg = e?.message || String(e);
+        traceFlow('backfillStop',-1,{sources:completed},true,chatId);
         setProgress('回填暂停：' + msg);
         toast('记忆提取失败：' + msg, 'error');
         console.error(MODULE, '长聊天回填失败:', e);
@@ -5630,6 +6112,40 @@ async function saveVectorUpdates(chatId, updates, active) {
     return graph.commitEmbeddingUpdates(updates);
 }
 
+const vectorFloors=new Set();
+let vectorTimer=null;
+function scheduleTurnVectors(floor) {
+    if (!embedder.enabled || !embedder.spaceId || !Number.isInteger(floor) || typeof setTimeout!=='function') return;
+    vectorFloors.add(floor);
+    if (vectorTimer!=null || backgroundSuspended()) return;
+    const cid=currentChatId(), epoch=turnQueueEpoch,space=embedder.spaceId,revision=embedder.revision;
+    vectorTimer=setTimeout(()=>{
+        vectorTimer=null;
+        if (currentChatId()!==cid || turnQueueEpoch!==epoch || !getSettings().enabled || !vectorFloors.size ||
+            space!==embedder.spaceId || revision!==embedder.revision) return;
+        if (turnBusy(cid) || judgeDeferred(cid) || rubyBusy(cid) || detectTransAmPresence(getContext(),globalThis).busy) {
+            scheduleTurnVectors(vectorFloors.values().next().value);
+            return;
+        }
+        const floors=new Set(vectorFloors);
+        vectorFloors.clear();
+        queueTurnTask(cid,'vector',async signal=>{
+            const active=()=>!signal?.aborted && currentChatId()===cid && epoch===turnQueueEpoch &&
+                space===embedder.spaceId && revision===embedder.revision && !backgroundSuspended();
+            const batch=graph.pendingEmbeddingTargets(space,embedder.dimension).filter(row=>
+                floors.has(row.npc ? row.target.learnedAtMsg:graph.facts.get(row.id)?.messageId));
+            for(let i=0;active() && i<batch.length;i+=12) {
+                const targets=batch.slice(i,i+12);
+                const vectors=await boundedTurnWait(embedder.embedTexts(targets.map(t=>t.text),{signal}),20000,signal);
+                if (!vectors?.length || !active()) return;
+                await enqueueGraphWrite(cid,()=>saveVectorUpdates(cid,
+                    graph.embeddingUpdates(targets,vectors,space,embedder.dimension),active));
+            }
+        }).catch(()=>traceFlow('vector',floor,{},true,cid));
+    },900);
+    vectorTimer?.unref?.();
+}
+
 async function reindexVectors() {
     const chatId = getContext()?.chatId;
     if (!chatId || chatId !== activeGraphChatId || backfillJob) return;
@@ -5706,6 +6222,7 @@ function freezeGraphSync(chatId, reason) {
     if (activeGraphChatId !== chatId && blockedGraphChat !== chatId) graph.deserialize({});
     activeGraphChatId = '';
     blockedGraphChat = chatId;
+    traceFlow('conflict',-1,{},true,chatId);
     backendSyncStatus = 'error';
     backendSyncError = reason + '。已暂停本聊天图谱读写并保留原存档，请核对备份后重新打开聊天。';
     toast(backendSyncError, 'error');
@@ -5726,6 +6243,74 @@ function graphSourceChanged(ctx, prior) {
         (now.envelope !== prior.envelope && JSON.stringify(now.envelope) !== JSON.stringify(prior.envelope)));
 }
 
+// Metadata is a replica of a locally committed revision. Keep one host
+// call in flight per chat and coalesce later revisions. A slow host must
+// never hold the graph writer or trigger an additional extraction.
+const hostBackups=new Map();
+function backupIsCurrent(item) {
+    const ctx=getContext();
+    return ctx?.chatId===item.chatId && blockedGraphChat!==item.chatId &&
+        ctx.chatMetadata?.[BACKEND_BACKUP_KEY]===item.envelope && !graphSourceChanged(ctx,item.identity);
+}
+function queueHostBackup(ctx, envelope, revision, floor) {
+    const chatId=ctx.chatId;
+    const queue=hostBackups.get(chatId) || {chatId};
+    hostBackups.set(chatId,queue);
+    if (queue.timer!=null && typeof clearTimeout==='function') clearTimeout(queue.timer);
+    queue.timer=null;
+    queue.latest={chatId,envelope,revision,floor,identity:graphSyncIdentity(ctx),attempt:0};
+    return drainHostBackup(queue);
+}
+async function drainHostBackup(queue) {
+    if (queue.busy || queue.timer!=null) return;
+    const item=queue.latest;
+    const {chatId,revision,floor}=item;
+    if (!backupIsCurrent(item)) {
+        if (hostBackups.get(chatId)===queue) hostBackups.delete(chatId);
+        return;
+    }
+    const ctx=getContext();
+    queue.busy=true;
+    const start=nowMs();
+    item.attempt++;
+    try {
+        const save=ctx.saveMetadata || ctx.saveChat;
+        if (typeof save!=='function') {
+            if (typeof ctx.saveMetadataDebounced==='function') {
+                ctx.saveMetadataDebounced();
+                traceFlow('syncPending',floor,{revision},false,chatId);
+                return;
+            }
+            throw Error('宿主未提供可用的聊天元数据保存方法');
+        }
+        if (await save.call(ctx)===false) throw Error('宿主未确认保存');
+        if (backupIsCurrent(item)) {
+            backendSyncStatus='synced';
+            backendSyncError='';
+            traceFlow('sync',floor,{revision,attempt:item.attempt,ms:Math.round(nowMs()-start)},false,chatId);
+        }
+    } catch (err) {
+        if (!backupIsCurrent(item)) return;
+        backendSyncStatus='error';
+        backendSyncError='后端同步失败，保留本机图谱';
+        const retry=item.attempt<3 && typeof setTimeout==='function' && (ctx.saveMetadata || ctx.saveChat);
+        const seconds=retry ? item.attempt===1?10:60 : 0;
+        traceFlow('backup',floor,{revision,attempt:item.attempt,seconds},true,chatId);
+        if (retry) {
+            queue.timer=setTimeout(()=>{
+                queue.timer=null;
+                void drainHostBackup(queue);
+            },seconds*1000);
+            queue.timer?.unref?.();
+        }
+        log('后端同步失败，已保留本地图谱',err?.name);
+    } finally {
+        queue.busy=false;
+        if (queue.latest!==item) void drainHostBackup(queue);
+        else if (queue.timer==null && hostBackups.get(chatId)===queue) hostBackups.delete(chatId);
+    }
+}
+
 async function persistSerializedData(chatId, serialized, { syncBackend = true, preserveMeta = false } = {}) {
     if (!chatId || blockedGraphChat === chatId) return false;
     const ctx = getContext();
@@ -5740,6 +6325,7 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
         if (ctx?.chatId === chatId && Array.isArray(stamps) && stamps.length === ctx.chat?.length &&
             (stamps.length !== lastChatFloorStamps.length || stamps.some((s, i) => s !== lastChatFloorStamps[i]?.split('#', 1)[0])) &&
             stamps.every((s, i) => s === floorStamp(ctx.chat[i]))) initFloorSwipeMap(ctx.chat);
+        serialized._failedRealtime = failureRows(chatId);
         serialized._pendingRealtime = [...interruptedTurns.values()].filter(item => item.chatId === chatId);
         // If the app closes during extraction, the reply is already in chat
         // but has not reached its inline parser. Save only its source stamps.
@@ -5754,8 +6340,6 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
     let revision = write?.revision ?? activeGraphRevision ?? 0;
     let updatedAt = write?.updatedAt ?? activeGraphUpdatedAt ?? 0;
     if (syncBackend && !preserveMeta) { revision = Math.max(revision, 0) + 1; updatedAt = Date.now(); }
-    if (write) Object.assign(write, { revision, updatedAt });
-    if (ctx?.chatId === chatId) { activeGraphRevision = revision; activeGraphUpdatedAt = updatedAt; }
 
     let uid = write?.uid || '';
     let uidCreated = false;
@@ -5777,11 +6361,27 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
     if (hasMetaContext) graphSyncBase = saving;
 
     if (!resolveBestGraphSnapshot(localPayload,null).data) return freezeGraphSync(chatId,'待写入图谱结构不完整');
-    const saved = uid && typeof storage.saveGraphWithUid === 'function'
-        ? await storage.saveGraphWithUid(chatId, uid, localPayload)
-        : await storage.saveGraph(chatId, localPayload);
-    if (saved === false) return freezeGraphSync(chatId,'本地图谱未能保存');
-
+    const savedAt=nowMs();
+    let saved;
+    try {
+        saved=uid && typeof storage.saveGraphWithUid === 'function'
+            ? await storage.saveGraphWithUid(chatId, uid, localPayload, {guard:true})
+            : await storage.saveGraph(chatId, localPayload);
+        if (saved===false) return freezeGraphSync(chatId,'本地图谱未能保存');
+    } catch (error) {
+        if (error?.code==='GRAPH_CONFLICT') return freezeGraphSync(chatId,'其他窗口已保存更新的图谱');
+        if (currentChatId()===chatId) unsavedGraph=chatId;
+        traceFlow('saveFailed',write?.floor ?? -1,{revision},true,chatId);
+        throw error;
+    }
+    if (write) Object.assign(write,{revision,updatedAt});
+    if (currentChatId()===chatId) {
+        activeGraphRevision=revision;
+        activeGraphUpdatedAt=updatedAt;
+        if (activeGraphChatId===chatId) publishLocal(chatId,serialized);
+    }
+    traceFlow(storage.memoryOnly?'memory':'stored',write?.floor ?? -1,
+        {revision,ms:Math.round(nowMs()-savedAt)},!!storage.memoryOnly,chatId);
     let liveCtx = getContext();
     const isSameLiveChat = Boolean(liveCtx?.chatId === chatId && liveCtx?.chatMetadata);
     if (isSameLiveChat && graphSourceChanged(liveCtx,saving))
@@ -5799,6 +6399,7 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
                 backendSyncBytes = built.bytes || 0;
                 backendSyncError = `超过后端快照上限 (${Math.round((built.bytes || 0) / 1024)} KB)`;
             }
+            traceFlow('backup',write?.floor ?? -1,{revision},true,chatId);
             console.warn(MODULE, '轻量图谱备份超过 4MB 上限，已跳过后端同步，仅保留本地 IndexedDB:', built);
             if (uidCreated) {
                 try { liveCtx.saveMetadataDebounced?.(); } catch { /* ignore */ }
@@ -5811,28 +6412,12 @@ async function persistSerializedData(chatId, serialized, { syncBackend = true, p
                 backendSyncStatus = 'pending';
                 backendSyncError = '';
             }
-            try {
-                if (typeof liveCtx.saveMetadata === 'function') {
-                    await liveCtx.saveMetadata();
-                } else if (typeof liveCtx.saveChat === 'function') {
-                    await liveCtx.saveChat();
-                } else if (typeof liveCtx.saveMetadataDebounced === 'function') {
-                    liveCtx.saveMetadataDebounced();
-                    return true; // queued, not a confirmed disk write
-                } else {
-                    throw new Error('宿主未提供可用的聊天元数据保存方法');
-                }
-                if (getContext()?.chatId === chatId) {
-                    backendSyncStatus = 'synced';
-                    backendSyncError = '';
-                }
-            } catch (err) {
-                if (getContext()?.chatId === chatId) {
-                    backendSyncStatus = 'error';
-                    backendSyncError = err?.message || String(err);
-                }
-                console.warn(MODULE, '同步图谱到酒馆后端失败（已保留本地 IndexedDB）:', err);
-            }
+            const floor=write?.floor ?? -1;
+            const task=queueHostBackup(liveCtx,built.envelope,revision,floor);
+            // A prompt host confirmation can be reflected in the same refresh.
+            // Leave a slow save running independently, with no parallel retry.
+            try { await boundedTurnWait(task,150,null); }
+            catch { traceFlow('syncPending',floor,{revision},false,chatId); }
         }
     } else if (uidCreated && isSameLiveChat) {
         try { liveCtx.saveMetadataDebounced?.(); } catch { /* ignore */ }
@@ -5957,6 +6542,7 @@ async function reconcileStoredTurns(ctx, data, { branch = false } = {}) {
     }
     interruptedTurns = new Map();
     let waitingReply;
+    if (!branch) loadFailures(ctx,data);
     for (const item of !branch && Array.isArray(data?._pendingRealtime) ? data._pendingRealtime : []) {
         if (item?.chatId !== chatId || !Number.isInteger(item.floor) || item.floor < 0) continue;
         const {afterOpening, ...source} = item;
@@ -6040,6 +6626,7 @@ async function reconcileStoredTurns(ctx, data, { branch = false } = {}) {
         });
         if (currentChatId() !== chatId) return false;
     }
+    let changedConfig=false;
     for (const [floor, source] of interruptedTurns) {
         if (pendingSilentTurn(ctx, floor)) continue;
         const event = realtimeEventAt(graph, floor);
@@ -6047,8 +6634,15 @@ async function reconcileStoredTurns(ctx, data, { branch = false } = {}) {
             interruptedTurns.delete(floor);
             continue;
         }
+        if (source.route && source.rule && changedTurnConfig(source)) {
+            interruptedTurns.delete(floor);
+            recordSilentFailure(source,retryLabels.switched,null,{...source,stage:'config'});
+            changedConfig=true;
+            continue;
+        }
         if (stageSilentRecovery(source)) requeue.set(floor, source);
     }
+    if (changedConfig) await enqueueGraphWrite(chatId,()=>persistCurrentGraph(chatId));
     let resumed;
     if (waitingReply && !openingWork && getSettings().enabled && !plan && isCardOpening(rows[0]) &&
         isOpeningResponse(rows[waitingReply.reply.floor]) && silentFailureMatches(ctx, waitingReply.source) &&
@@ -6208,7 +6802,13 @@ async function syncCurrentChatGraph() {
         let loaded;
         try { loaded = await syncCurrentChatGraphImpl(chatId); }
         catch (err) { return freezeGraphSync(chatId, '图谱载入失败：' + (err?.message || String(err))); }
-        if (loaded && currentChatId() === chatId) await checkLegacyFollowups();
+        if (loaded && currentChatId() === chatId) {
+            try { await recoverReceipt(getContext()); }
+            catch { traceFlow('saveFailed',-1,{},true,chatId); }
+            scheduleRecovery();
+            if (published?.chatId !== chatId && !activeWriteContext) publishLocal(chatId,graph.serialize({binaryEmbeddings:true}));
+            void checkLegacyFollowups().catch(() => log('旧档核对延期'));
+        }
         return loaded;
     })();
 
@@ -6266,7 +6866,7 @@ Rules:
 7. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs (or shortIds like "f1") of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
 ${allowBeliefs ? beliefRule + '\n' : ''}8. If nothing graph-worthy happened, still emit the block with empty arrays.
 9. Optional fact metadata: narrative={"key":"stable plot thread identifier","status":"open|progress|partial|resolved","importance":1} only for established clues and concrete changes. Reuse a visible prior clue fact short ID as key when following it up; state={"entity":"name","field":"condition|owner|relationship|location|other","value":"explicit current value"} ONLY for durable state changes (e.g. key item relocation, injury/captivity/departure/faction shift; do NOT emit state.field="location" for casual character walks or temporary room transitions). Use supersedesFactId for replaced states; never add hypothetical future outcomes.
-10. Optional v1.0 dynamic fields (only when explicitly established this turn): profilePatches:[{"npc":"<name>","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}] (never invent abilities); relations:[{"from":"<npcA>","to":"<target>","stance":"","trust":"","note":""}]; commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":["only those who actually learned THIS change"],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","factId":"supporting fact this turn","quote":"exact supporting sentence"}]. Use the reminder ID (without #) for changes. Only register accepted promises, never mere plans. A reminder, mention or deadline is not an outcome. Use inform only when someone learns an existing update. Respect character agency, do not force fulfillment.
+10. Optional v1.0 dynamic fields (only when explicitly established this turn): profilePatches:[{"npc":"<name>","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quote":"exact supporting sentence"}] (only changed fields, never invent abilities); relations:[{"from":"<npcA>","to":"<target>","stance":"","trust":"","note":""}]; commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":["only those who actually learned THIS change"],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","factId":"supporting fact this turn","quote":"exact supporting sentence"}]. Use the reminder ID (without #) for changes. Only register accepted promises, never mere plans. A reminder, mention or deadline is not an outcome. Use inform only when someone learns an existing update. Respect character agency, do not force fulfillment.
 11. Use "user" for the protagonist, never as an NPC. Optional personaGrants:[{"factId":"id","sourceType":"as in grants","quote":"exact sentence from this segment naming the protagonist or explicitly addressing you"}]. Use an existing fact only. Apply the same source and evidence rules. For relayed or inferred knowledge include the exact version in distortedContent. Presence or userPresent alone is not evidence. For relations from user require evidence quoting the player's latest explicit statement about a named character and copy the attitude verbatim into stance. Never infer it from assistant prose.
 12. Optional roleStates:[{"npcId":"沈星","kind":"goal","content":"沈星决定找回信件。"}]. Only quote a full verbatim sentence of this segment's narrative starting with the present NPC's name and expressing their own goal, motivation, concern, question, intent, concealment or emotion. Omit uncertain attributions, private panels, unknown facts, player thoughts and invented motives.`;
 }
@@ -6382,6 +6982,7 @@ function storeFollowups(chatId, chat, active, collect) {
             staged.followupImport = {...legacy, applied};
             staged.graphVersion++;
         }
+        if (!legacy) traceFlow('review',chat.length-1,{facts:applied});
         if (applied || legacy) {
             if (!active() || graph.graphVersion !== version) return false;
             const data = staged.serialize({binaryEmbeddings:true});
@@ -6519,7 +7120,7 @@ function syncHaroBridgeState() {
     const ctx = getContext() || {};
     const s = getSettings();
     const taPresenceForBridge = detectTransAmPresence(ctx, globalThis);
-    const hasSubApiForBuild = (s.summaryApi?.mode || 'tavern') !== 'tavern';
+    const hasSubApiForBuild = (s.summaryApi?.mode || 'tavern') !== 'tavern' && !buildConnectionPaused(s) && !s.pauseBackground;
     const realtimeBuildMode = ['hybrid', 'background', 'inline'].includes(s.realtimeBuildMode) ? s.realtimeBuildMode : 'hybrid';
     const inlineBuildEnabled = (s.enabled !== false) && !(realtimeBuildMode === 'background' && hasSubApiForBuild);
     const status = {
@@ -6549,6 +7150,23 @@ function syncHaroBridgeState() {
                 typeof resolve !== 'function' || typeof report !== 'function') return false;
             storyPlans.set(data, { chatId, snapshot: lastInterceptorSnapshot, resolve, report });
             return true;
+        },
+        flowVersion:s.enabled===false ? 0:2,
+        beginLinkedStage,
+        canRunBackground:()=>!getSettings().enabled || !backgroundSuspended(),
+        canArchiveBatch(chatId, floors) {
+            if (chatId!==activeGraphChatId || currentChatId()!==chatId || unsavedGraph===chatId ||
+                !Array.isArray(floors) || !getSettings().enabled) return false;
+            const ctx=getContext();
+            return floors.every(floor=>{
+                if (!Number.isInteger(floor) || !ctx.chat?.[floor]) return false;
+                if (ctx.chat[floor].is_user) return true;
+                const current=realtimeEventAt(graph,floor);
+                if (!graph.isCoveredFloor(floor,ctx.chat[floor],ctx.chat) &&
+                    !turnEvidence(rowData(ctx.chat[floor]).text,floor).prose) return false;
+                return !pendingSilentTurn(ctx,floor) && !silentFailureMatches(ctx,failedSilentJobs.get(chatId+':'+floor),true) &&
+                    !current?.reviewPending && !current?.partialDelta && !current?.incompleteExtraction;
+            });
         },
         prepareAnalysis,
         isBusy: () => turnBusy(currentChatId()),
@@ -6685,8 +7303,13 @@ function buildInspectorState(legacyVectorCount) {
             memoryCount:profile.memories.length + profile.commitments.length} : null,
         roleFloor: (rawChat?.length || 0) - 1,
         activeSpeaker: resolveActiveNpc(),
+        workflow: {
+            paused:getSettings().pauseBackground===true, pending:silentExtractJobs.size+deferredSilentJobs.size,
+            phase:turnActivity?.chatId===cid?turnActivity.phase:'',
+            revision:activeGraphRevision, saved:unsavedGraph===cid ? 'failed':storage.memoryOnly ? 'session':backendSyncStatus
+        },
         silentFailures: [...failedSilentJobs.values()].filter(job => silentFailureMatches(ctx, job))
-            .map(({ floor, reason }) => ({ floor, reason })),
+            .map(({ floor, reason, due, attempt }) => ({ floor, reason, due, attempt })),
         excludedNpcs: [...graph.excludedNpcs.values()].map(n=>({id:n.id,name:n.name})),
         npcs: Array.from(graph.npcs.values()).map(n => ({
             id: n.id,
@@ -6826,7 +7449,7 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
+        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
         if (patch.enabled === false) pauseRealtimeBuild();
         if (patch.realtimeBuildMode === 'inline') abortSilentJobsForChat();
         if (patch.autoJudgeRecall === false) {
@@ -6880,17 +7503,42 @@ const wandActions = {
         updateStatus();
         return { ...s };
     },
-    retrySilentFailures() {
+    toggleBackground() {
+        const s=getSettings();
+        s.pauseBackground=!s.pauseBackground;
+        saveSettingsDebounced();
+        traceFlow(s.pauseBackground?'paused':'running',-1);
+        syncHaroBridgeState();
+        if (!s.pauseBackground) resumeRecovery();
+        refreshMemoryPanel();
+        return s.pauseBackground;
+    },
+    retrySilentFailures(onlyFloor=null) {
         const ctx = getContext();
         const s = getSettings();
-        if (!s.enabled || s.realtimeBuildMode === 'inline' || (s.summaryApi?.mode || 'tavern') === 'tavern') {
+        const canExtract = s.realtimeBuildMode !== 'inline' && (s.summaryApi?.mode || 'tavern') !== 'tavern';
+        if (!s.enabled || (!canExtract && ![...failedSilentJobs.values()].some(job=>
+            job.code==='saveFailed' && silentFailureMatches(ctx,job)))) {
             throw Error('请启用哈罗，配置副接口并选择混合或纯后台建图');
         }
         let count = 0;
         for (const [key, job] of [...failedSilentJobs]) {
             if (job.chatId !== activeGraphChatId || job.chatId !== ctx?.chatId) continue;
+            if (onlyFloor!==null && job.floor!==onlyFloor) continue;
+            const saveOnly=job.code==='saveFailed' && matchesTurn(realtimeEventAt(graph,job.floor),job);
+            if (!saveOnly && !canExtract) continue;
             failedSilentJobs.delete(key);
             if (!silentFailureMatches(ctx, job)) continue;
+            if (saveOnly) {
+                count++;
+                void enqueueGraphWrite(ctx.chatId,async()=>{
+                    if (!silentFailureMatches(getContext(),job)) return;
+                    activeWriteContext.floor=job.floor;
+                    if (await persistCurrentGraph(job.chatId)) traceFlow('resumeSave',job.floor);
+                }).catch(()=>recordSilentFailure(job,'本地图谱保存失败',null,{stage:'save'}));
+                continue;
+            }
+            connectionHold=null;
             enqueueSilentTurnExtraction(job.chatId, job.floor, job.stamp, undefined, true);
             count++;
         }
@@ -7512,6 +8160,18 @@ const wandActions = {
             return Boolean(res?.npcId);
         });
     },
+    async allowProfileUpdate(id,key) {
+        const cid=currentChatId();
+        return enqueueGraphWrite(cid,async()=>{
+            const profile=graph.npcs.get(id)?.profile;
+            if (!profile || !graph.getNpcProfile(id).protectedFields.includes(key)) return false;
+            (profile.allowUpdates ??= []).push(key);
+            profile.loreSeeded=false;
+            profile.loreStatus='waiting';
+            graph.graphVersion++;
+            return persistCurrentGraph(cid);
+        });
+    },
     async seedNpcProfileFromLore(npcId) {
         const chatId = currentChatId();
         if (!npcId || !chatId || chatId !== activeGraphChatId || backfillJob) {
@@ -7874,6 +8534,13 @@ const wandActions = {
         let clearedFacts = 0;
         await enqueueGraphWrite(chatId, async () => {
             clearedFacts = graph.facts.size;
+            resetTurnQueue();
+            abortSilentJobsForChat(chatId);
+            interruptedTurns.clear();
+            staleInline.clear();
+            deferredAutoJudgeLogs.clear();
+            for (const [key,item] of failedSilentJobs) if (item.chatId===chatId) failedSilentJobs.delete(key);
+            try { globalThis.localStorage?.removeItem(receiptKey(chatId)); } catch { /* storage restricted */ }
             graph.deserialize({});
             await persistCurrentGraph(chatId);
             const ctx = getContext();
@@ -7948,6 +8615,7 @@ const wandActions = {
                 }
             });
         });
+        if (summary && (!onlyKind || onlyKind==='summary')) resumeRecovery(true);
         syncHaroBridgeState();
         refreshMemoryPanel();
     },
@@ -7958,6 +8626,7 @@ const wandActions = {
         const key = await decryptProviderKey(kind,c,c.vault,passphrase);
         if (getSettings()[kind+'Api'] !== c) throw Error('接口配置已变化，请重新选择要解锁的密钥。');
         setSessionApiKey(kind,c,key);
+        if (kind==='summary') resumeRecovery(true);
         refreshMemoryPanel();
     },
     async manageProviderProfile(kind, action, name) {
@@ -8080,6 +8749,7 @@ const wandActions = {
         return {
             chatId: cid,
             entries: memoryLogStore.getLogs(cid),
+            timeline: memoryLogStore.timeline?.(cid) || [],
             sessionOnly: memoryLogStore.hasVolatileLogs?.(cid),
             summary: memoryLogStore.getSummary(cid)
         };
@@ -8859,6 +9529,8 @@ jQuery(async () => {
         if (event_types.CHAT_CHANGED) {
             eventSource.on(event_types.CHAT_CHANGED, async () => {
                 generationEpoch++;
+                published = null;
+                unsavedGraph = '';
                 deferredOpeningChatId = '';
                 resetTurnQueue();
                 if (backfillJob) {
@@ -8910,8 +9582,18 @@ jQuery(async () => {
             settlePendingRecallFallback(name, index);
             return persistFallbackRecall(pendingRecallContext);
         };
+        if (event_types.GENERATION_STARTED) {
+            eventSource.on(event_types.GENERATION_STARTED,(type,options,dry)=>{
+                if (dry || options?.quiet_prompt || !ASSISTANT_GENERATION_TYPES.has(type||'normal') || !getSettings().enabled) return;
+                foregroundChat=currentChatId();
+                if (foregroundExpiry!=null && typeof clearTimeout==='function') clearTimeout(foregroundExpiry);
+                foregroundExpiry=setTimeout(releaseForeground,300000);
+                foregroundExpiry?.unref?.();
+            });
+        }
         if (event_types.GENERATION_ENDED) {
             eventSource.on(event_types.GENERATION_ENDED, () => {
+                releaseForeground();
                 regenerationSource = null;
                 clearGenerationPrompts();
                 return finishGeneratedTurn('generation_ended');
@@ -8924,6 +9606,7 @@ jQuery(async () => {
         }
         if (event_types.GENERATION_STOPPED) {
             eventSource.on(event_types.GENERATION_STOPPED, () => {
+                releaseForeground();
                 const reason = '收到酒馆停止事件，宿主未提供发起方或具体原因。';
                 const preparing = preparingGeneration;
                 const stopped = pendingRecallContext || lastInterceptorSnapshot;
@@ -8935,6 +9618,7 @@ jQuery(async () => {
                     notifyTurnWaiters();
                     stopBeforeRecall(preparing, 'host', reason);
                 } else if (stopped?.recallLogId && stopped.epoch === generationEpoch) {
+                    traceFlow('stopped',stopped.trace?.floor,{},true);
                     memoryLogStore?.recordOutgoing?.(stopped.chatId, stopped.recallLogId, {
                         failed:true, unlessSettled:!pendingRecallContext, stats:generationStats(stopped.trace, 'host', reason)
                     });
@@ -8961,13 +9645,22 @@ jQuery(async () => {
                 let refusedGrantObjects = [];
                 const msgStamp = floorStamp(msg);
                 const source = silentSource(ctx, messageIndex, true);
+                if (source) Object.assign(source,bindTurnConfig(source));
+                const receipt = turnEvidence(messageText,messageIndex);
+                traceFlow('reply',messageIndex,{body:receipt.prose.length,input:ctx.chat[messageIndex-1]?.is_user ? ctx.chat[messageIndex-1].mes?.length : 0});
                 if (!source) return;
+                const failed=failedSilentJobs.get(chatId+':'+messageIndex);
+                if (!capturedRecall && silentFailureMatches(ctx,failed,true)) {
+                    traceFlow('duplicate',messageIndex);
+                    return;
+                }
                 const canCommit = realtimeGuard(chatId, messageIndex, msgStamp, msg.swipe_id ?? 0);
                 const pending = pendingSilentTurn(ctx, messageIndex);
                 if (!pending) forgetPendingTurn(messageIndex);
                 failedSilentJobs.delete(`${chatId}:${messageIndex}`);
                 await enqueueGraphWrite(chatId, async () => {
                     if (!canCommit()) return;
+                    activeWriteContext.floor=messageIndex;
                     const markupReport = {};
                     let changed = archiveGeneratedSwipe(capturedRecall);
                     const prior = realtimeEventAt(graph, messageIndex);
@@ -9011,6 +9704,12 @@ jQuery(async () => {
                         needSilentFallback = stageSilentRecovery(source);
                         changed ||= needSilentFallback;
                     }
+                    const noBody={invalid_rule_fallback:'rules',excluded_empty:'excluded',include_miss:'missing',
+                        empty_after_default_strip:'emptyBody',compact_only:'compact'};
+                    const code = pending ? 'duplicate' : markupReport.noNewFacts ? 'empty' :
+                        !receipt.prose ? (noBody[receipt.status] || 'emptyBody') :
+                        markupReport.hadDelta ? 'inline' : needSilentFallback ? (markupReport.reviewGaps?'partial':'pending') : 'unavailable';
+                    traceFlow(code,messageIndex,reportCounts(markupReport),['missing','rules','unavailable','partial','emptyBody','compact'].includes(code));
                     // Codex #8/#9/#10/#11 修复：仅在哈罗开启、匹配生成回合预期楼层、使用正文提取规则（排除 <ta_choices>/侧栏），且发言人明确时记录 recallLog
                     if (liveSettings.enabled &&
                         capturedRecall &&
@@ -9125,7 +9824,24 @@ jQuery(async () => {
                 }
                 await ingestReply(ctx, messageIndex, capturedRecall);
             });
-            eventSource.on(event_types.MESSAGE_RECEIVED, receiveTurn);
+            eventSource.on(event_types.MESSAGE_RECEIVED, (index,type)=>{
+                if (type==='quiet' || type==='impersonate') return;
+                const ctx=getContext();
+                const floor=Number(index);
+                if (floor>0 && !isOpeningResponse(ctx?.chat?.[floor])) return;
+                if (floor>0) releaseForeground();
+                // Tauri awaits this callback before rendering. Capture a small
+                // crash-recovery receipt first and keep provider/storage waits
+                // off its typed generation events. Untyped hosts may await us.
+                if (!['normal','regenerate','continue','swipe'].includes(type) || !(floor>0) ||
+                    !ctx?.chatId || !getSettings().enabled) return receiveTurn(index);
+                const source=silentSource(ctx,floor,true);
+                if (!source) return;
+                const receipt=saveReceipt(ctx,source);
+                void receiveTurn(index).then(()=>forgetReceipt(ctx,receipt),()=>{
+                    if (silentFailureMatches(getContext(),source)) recordSilentFailure(source,'本地写入未完成',null,{stage:'save'});
+                });
+            });
         }
 
         if (event_types.MESSAGE_SWIPED) {
@@ -9145,6 +9861,7 @@ jQuery(async () => {
                 if (!msg || ctx?.chatId !== chatId || activeGraphChatId !== chatId) return;
                 if (msg.is_user) return handlePlayerRevision(ctx, messageIndex);
                 if (updateOpeningReply(ctx, messageIndex)) return;
+                traceFlow('swipe',messageIndex);
                 const previousStamp = lastChatFloorStamps[messageIndex]?.split('#',1)[0];
                 const prevSwipeId = floorSwipeMap.get(messageIndex) ?? 0;
                 const nextSwipeId = msg?.swipe_id ?? 0;
@@ -9241,6 +9958,7 @@ jQuery(async () => {
                 forgetPendingTurn(messageIndex);
                 initFloorSwipeMap(ctx.chat);
                 let needSilentEditRebuild = false;
+                traceFlow('edited',messageIndex);
                 const editMsgStamp = floorStamp(msg);
                 const canCommit = realtimeGuard(chatId, messageIndex, editMsgStamp, msg.swipe_id ?? 0);
                 await enqueueGraphWrite(chatId, async () => {
@@ -9302,12 +10020,21 @@ jQuery(async () => {
             eventSource.on(event_types.CHAT_DELETED, async (deletedChatId) => {
                 const targetId = deletedChatId || currentChatId();
                 if (targetId) {
+                    abortSilentJobsForChat(targetId);
+                    for (const [key,item] of failedSilentJobs) if (item.chatId===targetId) failedSilentJobs.delete(key);
+                    try { globalThis.localStorage?.removeItem(receiptKey(targetId)); } catch { /* restricted storage */ }
                     await storage.deleteGraph(targetId);
                     memoryLogStore?.clearChat(targetId);
                 }
             });
         }
 
+        for (const name of new Set([event_types.WORLDINFO_UPDATED,event_types.WORLDINFO_SETTINGS_UPDATED,
+            event_types.CHARACTER_EDITED].filter(Boolean))) {
+            eventSource.on(name,recheckRecentProfiles);
+        }
+        globalThis.addEventListener?.('online',()=>resumeRecovery());
+        globalThis.document?.addEventListener?.('visibilitychange',()=>resumeRecovery());
         await syncCurrentChatGraph();
         observeChatRemovals();
         tryMount();

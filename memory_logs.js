@@ -596,6 +596,51 @@ function matrixLogState(entries, chat, stamp, graph, maxFloor) {
     return {id, chatId, floor, retrievalMsgId, ts, triggerType, status: deliveryStatus, byNpc};
 }
 
+// Diagnostic rows deliberately have no free-text field. The same allowlist
+// is applied on disk read, before rendering and before clipboard export.
+const flowLabels = {
+    switched:'连接或正文规则已变化 · 核对后手动重试', excluded:'正文已按规则排除', emptyBody:'清理后无有效正文', compact:'只有折叠摘要 · 原文不可用',
+    withdrawn:'世界书不再匹配 · 已撤回仅来自该书的字段', protected:'已保留手改或剧情字段',
+    inlineFallback:'后台建图暂不可用 · 已启用内联规则', recall:'已完成召回与预算筛选', running:'恢复后台任务', quota:'接口额度不足 · 已暂停该连接',
+    fragment:'分片请求结束', loreApi:'世界书建档接口', judgeApi:'召回评分接口', episodeApi:'阶段结晶接口',
+    backfillApi:'回填与补缺接口', backfillDone:'回填核对完成', backfillStop:'回填暂停 · 查看操作记录',
+    send:'准备发送 · 使用已提交记忆', fast:'后台仍在处理 · 本次发送未等待', vector:'向量超时 · 已用本地检索',
+    checked:'插件已核对请求', stopped:'宿主中止', blocked:'旧请求已拦截',
+    reply:'收到有效回复', inline:'内联已核验', empty:'核验后无新增事实', missing:'未命中正文范围 · 请检查标签或正则',
+    rules:'正文规则无效 · 已跳过副接口', unavailable:'当前模式无自动补抽接口', duplicate:'已处理 · 忽略重复通知', reused:'已复用核验通过的分片',
+    queued:'已排队补建', paused:'后台暂停 · 等待恢复', extracting:'开始提取', patch:'局部补缺', partial:'部分已保存 · 仍有缺口',
+    built:'建图已保存', pending:'依赖未就绪 · 已延期', retry:'稍后自动重试', resumed:'恢复处理',
+    network:'网络或服务异常', limited:'接口限流 · 等待冷却', setup:'暂停该连接 · 检查密钥、权限或模型设置',
+    timeout:'请求超时 · 结果未知，请核实后重试', length:'输出截断 · 检查思考与输出上限', invalid:'返回校验失败',
+    manual:'已达重试上限 · 需处理', saveFailed:'本地写入未确认 · 优先恢复保存', rejected:'来源已变化 · 丢弃旧结果',
+    stored:'本机已保存', memory:'本地存储暂不可用 · 等待后端确认', sync:'后端同步完成', syncPending:'等待宿主确认备份', backup:'本机已存 · 后端待同步',
+    conflict:'版本冲突 · 暂停写入', profile:'人物档案已更新', unchanged:'资料无变化', waitBook:'世界书未就绪 · 保留待办',
+    noMatch:'本次世界书未匹配 · 后续可复核', fallback:'分析不可用 · 已用本地规则', checkProfile:'核对人物档案',
+    judge:'开始召回评分', rated:'召回评分完成', judgeFailed:'评分失败 · 不影响正文',
+    archive:'三红归档开始', archived:'三红归档完成', skipped:'本轮无需归档', review:'约定与伏笔已核对',
+    ruby:'RUBY 开始分析', rubyDone:'RUBY 分析完成', rubySkip:'未采用 RUBY 建议', archiveFailed:'三红归档未完成',
+    deleted:'删楼已重算', edited:'编辑后重核', swipe:'更换候选', repaired:'补缺完成', backfill:'历史补缺',
+    resumeSave:'已恢复本机保存', restored:'重载后恢复待办', failed:'本轮未完成 · 查看操作记录',
+};
+const flowFields = {swipe:'候选',input:'用户字数',body:'正文字数',segment:'分片',parts:'共',facts:'事实',grants:'授权',
+    prompt:'提示字数',output:'返回字数',thought:'思考 token',persona:'主角记忆',commitments:'约定变化',
+    fields:'字段数',visible:'可见',recalled:'召回',sources:'核验来源',profiles:'档案变化',people:'在场',relations:'关系变化',refused:'拒绝授权',gaps:'缺项',tasks:'队列',attempt:'尝试次数',
+    http:'HTTP',seconds:'等待秒数',ms:'耗时毫秒',wait:'排队毫秒',revision:'版本',selected:'选入',calls:'接口次数',tokens:'输出token',limit:'上限'};
+const finishLabels={
+    stop:'正常',STOP:'正常',length:'输出截断',MAX_TOKENS:'输出截断',max_tokens:'输出截断',
+    content_filter:'内容限制',SAFETY:'安全拦截',RECITATION:'内容限制',error:'错误',
+    tool_calls:'工具调用',function_call:'函数调用',MALFORMED_FUNCTION_CALL:'函数调用无效'
+};
+function safeFlow(row) {
+    if (!row || typeof row.code !== 'string' || !Object.hasOwn(flowLabels,row.code) ||
+        !Number.isSafeInteger(row.time) || row.time < 0 || row.time > 8640000000000000) return null;
+    const clean = {code:row.code,time:row.time,floor:Number.isSafeInteger(row.floor)?row.floor:-1,
+        id:Number.isSafeInteger(row.id)?row.id:0,issue:row.issue === true};
+    if (typeof row.finish==='string' && Object.hasOwn(finishLabels,row.finish)) clean.finish=row.finish;
+    for (const key of Object.keys(flowFields)) if (Number.isSafeInteger(row[key]) && row[key]>=0) clean[key]=row[key];
+    return clean;
+}
+
 export function createMemoryLogStore({
     storage = undefined,
     maxEntriesPerChat = MAX_LOGS_PER_CHAT,
@@ -606,6 +651,21 @@ export function createMemoryLogStore({
 
     const getStore = () => (storage === undefined ? defaultStorage() : storage);
     const storageKey = (chatId) => `${MEMORY_LOG_STORAGE_PREFIX}${chatId}`;
+
+    const flowCache = new Map();
+    const flowKey = id => 'haro.flow.v2.'+id;
+    function flowList(id) {
+        if (!flowCache.has(id)) {
+            let list = [];
+            try {
+                const parsed=JSON.parse(getStore()?.getItem(flowKey(id)) || '[]');
+                if (Array.isArray(parsed)) list=parsed.slice(0,180).map(safeFlow).filter(Boolean);
+            } catch { /* a corrupt trace never prevents play */ }
+            if (flowCache.size >= 8) flowCache.delete(flowCache.keys().next().value);
+            flowCache.set(id,list);
+        }
+        return flowCache.get(id);
+    }
 
     function sanitizeStoredList(raw) {
         if (!Array.isArray(raw)) return [];
@@ -751,6 +811,26 @@ export function createMemoryLogStore({
     }
 
     return {
+        trace(chatId, fields) {
+            if (!chatId) return;
+            const row=safeFlow({...fields,time:now()});
+            if (!row) return;
+            const list=flowList(chatId);
+            list.unshift(row);
+            if (list.length>180) list.length=180;
+            try { getStore()?.setItem(flowKey(chatId),JSON.stringify(list)); } catch {
+                try { getStore()?.setItem(flowKey(chatId),JSON.stringify(list.slice(0,24))); } catch { /* session only */ }
+            }
+        },
+        timeline(chatId) {
+            return flowList(chatId).map(e=>({
+                time:e.time, floor:e.floor, issue:e.issue, code:e.code, label:flowLabels[e.code],
+                ref:e.id ? 'T'+e.id.toString(36).toUpperCase() : '',
+                detail:Object.keys(flowFields).filter(key=>Number.isSafeInteger(e[key]))
+                    .map(key=>flowFields[key]+' '+e[key])
+                    .concat(e.finish ? ['结束原因 '+finishLabels[e.finish]]:[]).join(' · ')
+            }));
+        },
         getLogs(chatId) {
             return loadChat(chatId).map(copyEntry);
         },
@@ -972,6 +1052,8 @@ export function createMemoryLogStore({
         },
 
         clearChat(chatId) {
+            flowCache.delete(chatId);
+            try { getStore()?.removeItem(flowKey(chatId)); } catch { /* session only */ }
             const cid = String(chatId || '').trim();
             if (!cid) return false;
             cache.set(cid, []);
