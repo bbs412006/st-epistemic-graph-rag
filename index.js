@@ -111,6 +111,7 @@ import {
     HARO_MEMORY_MARKER,
     detectTransAmPresence,
     normalizeTransAmStoryMarkup,
+    restoreTransAmLabels,
     stripPrivatePanels,
     publishHaroBridge,
     dispatchBridgeEvent,
@@ -506,7 +507,7 @@ function forgetPendingTurn(floor) {
     failedSilentJobs.delete(currentChatId() + ':' + floor);
     abortSilentJobsForChat(currentChatId(), floor);
 }
-const inlineBlocks = /<(ta_graph_delta|graph_op)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+const inlineBlocks = /<((?:ta|tw[a-z0-9]{2,4})_graph_delta|graph_op)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
 function inlineSignature(text) {
     const blocks = text?.match?.(inlineBlocks);
     return blocks?.length ? floorStamp({ mes: blocks.join('') }) : '';
@@ -3558,6 +3559,7 @@ function combineTurnDeltas(parts, segments) {
 }
 
 function readTurnDeltas(cleanedText) {
+    cleanedText = restoreTransAmLabels(cleanedText);
     const parts = [];
     let partial = false;
     const pattern = /<ta_graph_delta\b[^>]*>([\s\S]*?)(<\/ta_graph_delta\s*>|(?=<(?:ta_graph_delta|graph_op|ta_resolve|ta_choices|ta_record|UpdateVariable)\b)|$)/gi;
@@ -3609,7 +3611,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
     // a rejected block just because the combined tag fingerprint has changed.
     const accepted = rejected ? messageText.replace(inlineBlocks, block =>
         rejected.has(floorStamp({ mes: block })) ? '' : block) : messageText;
-    if (!/<(?:ta_graph_delta|graph_op)\b/i.test(accepted) && !options.supplemental?.facts?.length) return false;
+    if (!/<(?:(?:ta|tw[a-z0-9]{2,4})_graph_delta|graph_op)\b/i.test(accepted) && !options.supplemental?.facts?.length) return false;
     const provider = targetGraph.embedder;
     const vectorSpace = provider?.spaceId, vectorRevision = provider?.revision, rateRevision = provider?.rateRevision;
     let updated = false;
@@ -3813,6 +3815,7 @@ function discardStalePrompt(data, ctx, epoch, reason = perspectiveChanged, captu
 // can otherwise consume the whole story between them. Recover only a
 // complete, plain narrative. A private panel never opens a new story.
 function prepareWriterMarkup(text) {
+    text = restoreTransAmLabels(text).replace(/<((?:ta|tw)_(?:dice_settled|roll_pool))\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,'');
     if (!/<(?:thinking|think|thought)\b/i.test(text)) return text;
     return text
         .replace(/<(thinking|think|thought)\b[^>]*>[^<]*?(<((?:ta|tw)_zh)\b[^>]*>[^<]+<\/\3\s*>\s*)(?=<\1\b[^>]*>[^<]*<\/\1\s*>)/gi, '$2')
@@ -5219,7 +5222,7 @@ async function filterOutgoingArchive(data) {
                 continue;
             }
             if (msg?.role !== 'assistant') continue;
-            replaceOutgoingText(msg, part => stripPrivatePanels(part, !isSceneMode && i !== activeContinueAssistantIdx));
+            replaceOutgoingText(msg, part => stripPrivatePanels(prepareWriterMarkup(part), !isSceneMode && i !== activeContinueAssistantIdx));
             const text = outgoingText(msg);
             if (!text) continue;
             if (i === lastUserIdx || i === activeContinueAssistantIdx) continue;

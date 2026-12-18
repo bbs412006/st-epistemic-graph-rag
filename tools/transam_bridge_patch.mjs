@@ -135,7 +135,8 @@ export function patchTransAmPreset(rawPreset) {
     const tp = tc.tierPacks || {};
 
     // ---------- P1: 新增 ta-haro-memory 条目（不进 tierPacks，默认关，检测到 __haroMemory__ 自动开） ----------
-    const modern = tc.presetVersion === '1.5.0.9';
+    const nativeDice = tc.presetVersion === '1.5.1.16';
+    const modern = nativeDice || tc.presetVersion === '1.5.0.9';
     const joint = modern || tc.presetVersion === '1.5.0.4';
     if (tc.presetVariant === 'archive-4a') throw Error('此文件为独立 4A 停更归档，请使用三合一主线预设。');
     if (modern && !tc.haroBridgeVersion) {
@@ -362,33 +363,44 @@ export function patchTransAmPreset(rawPreset) {
 
     // ---------- P10: 5_kernel.js 优先识别 [TRANS-AM GRAPH RAG MEMORY REQUEST] 并先于大总结分类 ----------
     {
-        let k = kernelScript.content;
-        const r10a = replaceOnce(
-            k,
-            `    function isTransAmGraphRagMemoryRequest(body) {\n        if (!body || typeof body !== 'object' || !Array.isArray(body.messages) || !body.messages.length) return false;\n        if (isTinyProbeRequest(body)) return false;`,
-            `    function isTransAmGraphRagMemoryRequest(body) {\n        if (!body || typeof body !== 'object' || !Array.isArray(body.messages) || !body.messages.length) return false;\n        if (isTinyProbeRequest(body)) return false;\n        /* ${PATCH_TAG} P10-marker */\n        if (body.messages.some(m => normalizedMessageRole(m) === 'system' && getMsgText(m).trimStart().startsWith('[TRANS-AM GRAPH RAG MEMORY REQUEST]'))) {\n            if (!body.messages.some(m => getMsgText(m).includes('SYNTHETIC_LOCAL_TEST'))) return true;\n        }`,
-            `${PATCH_TAG} P10-marker`,
-            'P10:kernel-marker'
-        );
-        k = r10a.text;
+        const initialKernel = kernelScript.content;
+        let k = initialKernel;
+        // The 1.5.1.16 kernel already checks graph traffic first (also
+        // native contents). Its system-marker fix is paired with safe routing.
+        if (nativeDice) {
+            for (const guard of [
+                'const isTaGraphRagReq = isTransAmGraphRagMemoryRequest(body);',
+                'const isTaBigSummaryReq = !isGoogleNative && !isTaGraphRagReq && isTransAmBigSummaryRequest(body);',
+                ': (!isTaGraphRag && isTransAmBigSummaryRequest(body));'
+            ]) if (!k.includes(guard)) throw Error('无法确认 1.5.1.16 的记忆请求优先级');
+        } else {
+            const r10a = replaceOnce(
+                k,
+                `    function isTransAmGraphRagMemoryRequest(body) {\n        if (!body || typeof body !== 'object' || !Array.isArray(body.messages) || !body.messages.length) return false;\n        if (isTinyProbeRequest(body)) return false;`,
+                `    function isTransAmGraphRagMemoryRequest(body) {\n        if (!body || typeof body !== 'object' || !Array.isArray(body.messages) || !body.messages.length) return false;\n        if (isTinyProbeRequest(body)) return false;\n        /* ${PATCH_TAG} P10-marker */\n        if (body.messages.some(m => normalizedMessageRole(m) === 'system' && getMsgText(m).trimStart().startsWith('[TRANS-AM GRAPH RAG MEMORY REQUEST]'))) {\n            if (!body.messages.some(m => getMsgText(m).includes('SYNTHETIC_LOCAL_TEST'))) return true;\n        }`,
+                `${PATCH_TAG} P10-marker`,
+                'P10:kernel-marker'
+            );
+            k = r10a.text;
 
-        const r10b = replaceOnce(
-            k,
-            `        const isTaBigSummaryReq = !isGoogleNative && isTransAmBigSummaryRequest(body);\n        const isTaGraphRagReq = !isGoogleNative && !isTaBigSummaryReq && isTransAmGraphRagMemoryRequest(body);`,
-            `        /* ${PATCH_TAG} P10-order */\n        const isTaGraphRagReq = !isGoogleNative && isTransAmGraphRagMemoryRequest(body);\n        const isTaBigSummaryReq = !isGoogleNative && !isTaGraphRagReq && isTransAmBigSummaryRequest(body);`,
-            `${PATCH_TAG} P10-order`,
-            'P10:kernel-order'
-        );
-        k = r10b.text;
+            const r10b = replaceOnce(
+                k,
+                `        const isTaBigSummaryReq = !isGoogleNative && isTransAmBigSummaryRequest(body);\n        const isTaGraphRagReq = !isGoogleNative && !isTaBigSummaryReq && isTransAmGraphRagMemoryRequest(body);`,
+                `        /* ${PATCH_TAG} P10-order */\n        const isTaGraphRagReq = !isGoogleNative && isTransAmGraphRagMemoryRequest(body);\n        const isTaBigSummaryReq = !isGoogleNative && !isTaGraphRagReq && isTransAmBigSummaryRequest(body);`,
+                `${PATCH_TAG} P10-order`,
+                'P10:kernel-order'
+            );
+            k = r10b.text;
 
-        const r10c = replaceOnce(
-            k,
-            `        const isTaBigSummary = cached?.isTaBigSummary !== undefined\n            ? Boolean(cached.isTaBigSummary)\n            : isTransAmBigSummaryRequest(body);\n        const isTaGraphRag = cached?.isTaGraphRag !== undefined\n            ? Boolean(cached.isTaGraphRag)\n            : (!isTaBigSummary && isTransAmGraphRagMemoryRequest(body));`,
-            `        /* ${PATCH_TAG} P10-synth */\n        const isTaGraphRag = cached?.isTaGraphRag !== undefined\n            ? Boolean(cached.isTaGraphRag)\n            : isTransAmGraphRagMemoryRequest(body);\n        const isTaBigSummary = cached?.isTaBigSummary !== undefined\n            ? Boolean(cached.isTaBigSummary)\n            : (!isTaGraphRag && isTransAmBigSummaryRequest(body));`,
-            `${PATCH_TAG} P10-synth`,
-            'P10:kernel-synth'
-        );
-        k = r10c.text;
+            const r10c = replaceOnce(
+                k,
+                `        const isTaBigSummary = cached?.isTaBigSummary !== undefined\n            ? Boolean(cached.isTaBigSummary)\n            : isTransAmBigSummaryRequest(body);\n        const isTaGraphRag = cached?.isTaGraphRag !== undefined\n            ? Boolean(cached.isTaGraphRag)\n            : (!isTaBigSummary && isTransAmGraphRagMemoryRequest(body));`,
+                `        /* ${PATCH_TAG} P10-synth */\n        const isTaGraphRag = cached?.isTaGraphRag !== undefined\n            ? Boolean(cached.isTaGraphRag)\n            : isTransAmGraphRagMemoryRequest(body);\n        const isTaBigSummary = cached?.isTaBigSummary !== undefined\n            ? Boolean(cached.isTaBigSummary)\n            : (!isTaGraphRag && isTransAmBigSummaryRequest(body));`,
+                `${PATCH_TAG} P10-synth`,
+                'P10:kernel-synth'
+            );
+            k = r10c.text;
+        }
 
         const r10d = replaceOnce(
             k,
@@ -401,7 +413,7 @@ export function patchTransAmPreset(rawPreset) {
 
         verifyScriptSyntax(k, 'TRANS-AM-kernel-patched.js');
         kernelScript.content = k;
-        mark('P10:kernel-graphrag-priority', r10a.changed || r10b.changed || r10c.changed || r10d.changed);
+        mark('P10:kernel-graphrag-priority', k !== initialKernel);
     }
 
     // ---------- P12: 5_kernel.js 格式护栏近场锚点适配（v1.4.0.3+ / v1.4.1.2+；旧版无格式护栏时自动跳过） ----------
@@ -691,7 +703,8 @@ export function patchTransAmPreset(rawPreset) {
             c = r13e.text; consoleChanged ||= r13e.changed;
 
             // Preserve the upstream 4A migration notice and future finalization hooks.
-            const finalize = "    ext.userPrefsMigratedFrom = bestOld?.name || 'Local Snapshot';\n    ext.userPrefsInitialized = conflicts.length === 0;";
+            const finalize = nativeDice ? '      localSnapshotCheckedThisSession.add(curPresetKey);\n    }' :
+                "    ext.userPrefsMigratedFrom = bestOld?.name || 'Local Snapshot';\n    ext.userPrefsInitialized = conflicts.length === 0;";
             const r13f = replaceOnce(c, finalize,
                 finalize + '\n    /* ' + PATCH_TAG + ' P13f-auto-migrate-finalize */\n    try { ensureHaroPromptTrailers(targetPreset); } catch {}',
                 PATCH_TAG + ' P13f-auto-migrate-finalize', 'P13f:console-auto-migrate-finalize');
@@ -1164,10 +1177,14 @@ try {
 } catch {}
 `;
 
+        // Keep the author's dice status listener directly before the bridge.
+        const beforeBridge = nativeDice
+            ? 'try { diceSubApiBusyDispose = installDiceSubApiBusyListener(); } catch {}'
+            : 'try { syncDecisionBridgeRows(); } catch {}';
         const rBridge = replaceOnce(
             c,
-            `try { syncDecisionBridgeRows(); } catch {}\nhost[slot]={dispose,switchTier:switchTierImmediately`,
-            `try { syncDecisionBridgeRows(); } catch {}\n${bridgeBlock}\nhost[slot]={dispose,switchTier:switchTierImmediately`,
+            `${beforeBridge}\nhost[slot]={dispose,switchTier:switchTierImmediately`,
+            `${beforeBridge}\n${bridgeBlock}\nhost[slot]={dispose,switchTier:switchTierImmediately`,
             `${PATCH_TAG} P8-P11-D4-D6-bridge-core`,
             'P8:console-bridge-core'
         );
@@ -1255,7 +1272,7 @@ ${end}`;
             }
             consoleChanged ||= c !== old;
         }
-        if (joint && thScripts.some(s => s?.content?.includes("const name = 'transam_decide';"))) {
+        if (joint && !nativeDice && thScripts.some(s => s?.content?.includes("const name = 'transam_decide';"))) {
             const previous = c;
             const chip = /key: 'decisionTool', sub: [^\n]*?, showTok: (?:true|false)/;
             if (!chip.test(c)) throw Error('无法定位三红独立抽签状态');
@@ -1268,7 +1285,7 @@ ${end}`;
         mark('P6+P7+P8+P11+D4+D6:console', consoleChanged);
     }
 
-    if (joint) {
+    if (joint && !nativeDice) {
         const draw = thScripts.find(s => s?.content?.includes("const name = 'transam_decide';"));
         if (draw) {
             const updated = patchDrawScript(draw.content);
@@ -1289,6 +1306,10 @@ ${end}`;
         else if (changes.reviewReady === false) report.warning = '已保留自定义大总结，未启用约定与伏笔查漏。请使用配套 P33 预设。';
         else if (changes.safetyMissing.length) report.warning = '以下组件未完整升级至 P33，已保留自定义代码。分享前请排查凭据。' + changes.safetyMissing.join('、');
         else if (changes.workflowReady === false) report.warning = '已保留自定义调度，未启用 P34 的后台顺序。';
+        if (nativeDice && !tc.haroBridgeVersion && (report.warning || !changes.nativeDiceReady)) {
+            throw Error('未完整接入 1.5.1.16，未输出半成品。' + (report.warning || '请核对新版盲抽脚本'));
+        }
+        if (nativeDice) mark('P35:native-dice',changes.nativeDiceChanged);
         mark('P19:history-owner', changes.historyOwnerChanged);
         mark('P19:bracket-notes', changes.regex === 'updated');
         mark('P20:continuity-prompts', changes.promptsChanged);

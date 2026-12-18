@@ -14,6 +14,7 @@ import { patchSafeConsoleRouting, patchSafeKernel } from './transam_safe_kernel.
 import { patchSafeInput } from './transam_safe_input.js';
 import { patchSafeContinue, patchSafeDraw } from './transam_safe_actions.js';
 import { patchSafeRelations } from './transam_safe_relations.js';
+import { patchNativeDice, hasNativeDiceGuard, patchDiceMigration, hasDiceMigration } from './transam_native_dice.js';
 import { patchSafeSequence } from './transam_safe_sequence.js';
 import { patchSafeRegex, patchInnerReveals, patchOldAssistantCleanup } from './transam_safe_regex.js';
 
@@ -41,7 +42,9 @@ export function upgradePlaySafety(preset) {
     update('8f4a4500-7a4d-4b2e-9c10-5ded9f424500', '通信内核',
         [patchSafeKernel, patchSafeInput, patchOldAssistantCleanup], ['haro-safe-kernel','haro-safe-input','haro-old-assistant']);
     update('34a14cc1-d883-4f43-ac3f-5bb7ffcd7821', '续写', [patchSafeContinue], ['safe-continue']);
-    update('634f3578-30a4-405a-a958-1f7aa2787835', '抽签', [patchSafeDraw], ['safe-draw']);
+    // X003 now only retires the old tool. Leave its cleanup intact.
+    if (preset.extensions.transam_console.presetVersion!=='1.5.1.16')
+        update('634f3578-30a4-405a-a958-1f7aa2787835', '抽签', [patchSafeDraw], ['safe-draw']);
     update('a6fb9e65-0bbd-4a2e-b079-cb3460e20550', '关系面板', [patchSafeRelations], ['haro-safe-relations']);
     if (patchSafeRegex(preset)) changed = true;
     return { changed, missing };
@@ -51,7 +54,7 @@ export function upgradePlaySafety(preset) {
 // known anchors. No evaluation of imported scripts, uploads or preset activation.
 const RULE_ID = 'e149c0de-4f2a-4b8d-9c11-7a6e5d4c0149';
 const STOCK_HASH = 'ab2529f526a30bff9a6f250e6eb81e415d66cc790a59c7f98d21a4ad14877de2';
-const VERSIONS = ['1.5.0.4', '1.5.0.9'];
+const VERSIONS = ['1.5.0.4', '1.5.0.9', '1.5.1.16'];
 const marker = '/* haro-bridge v1 P19-recent-narrative */';
 export { HISTORY_NOTE_REGEX };
 export const SUMMARY_GRAPH_REGEX = /<((?:ta|tw)_graph_delta|graph_op)(?=\s|\/?>)[^>]*?(?:\/>|>[\s\S]*?(?:<\/\1\s*>|$))/gi;
@@ -64,10 +67,10 @@ function patchSummaryText(source) {
     if (blocks?.length !== 1) return source;
     const original = blocks[0];
     const lf = original.replace(/\r\n/g, '\n');
-    if (lf.length !== 4574) return source;
+    if (lf.length !== 4574 && lf.length !== 4674) return source;
     let hash = 2166136261;
     for (let i = 0; i < lf.length; i++) hash = Math.imul(hash ^ lf.charCodeAt(i), 16777619);
-    if ((hash >>> 0) !== 0x7ae92b78) return source;
+    if (lf.length === 4574 ? (hash >>> 0) !== 0x7ae92b78 : (hash >>> 0) !== 0xc94cfe3f) return source;
     const replacement = [
         '    /* haro-bridge v1 P23-summary-narrative */',
         "    .replace(" + SUMMARY_GRAPH_REGEX + ", '')",
@@ -130,7 +133,9 @@ function patchHistoryScript(source) {
 // digest of the unescaped stock findRegex so user edits remain untouched.
 export function patchHistoryHandoff(preset, sha256) {
     const ext = preset?.extensions;
-    if (!VERSIONS.includes(ext?.transam_console?.presetVersion)) throw new Error('仅支持 TRANS-AM 1.5.0.4 和 1.5.0.9。');
+    if (!VERSIONS.includes(ext?.transam_console?.presetVersion)) throw new Error('仅支持 TRANS-AM 1.5.0.4、1.5.0.9 和 1.5.1.16 的 Haro 版。');
+    const nativeDice = ext.transam_console.presetVersion === '1.5.1.16';
+    const modern = nativeDice || ext.transam_console.presetVersion === '1.5.0.9';
     const entries = ext.tavern_helper?.scripts;
     const histories = Array.isArray(entries) && entries.filter(s =>
         typeof s?.content === 'string' && s.content.includes('const compactPromptMessages =') &&
@@ -138,9 +143,9 @@ export function patchHistoryHandoff(preset, sha256) {
     if (histories?.length !== 1) throw new Error('未找到唯一的三红 Haro 历史脚本。请选用已联动的 Haro 版。');
     const history = histories[0];
     let updated = patchHistoryMatching(patchHistoryScript(history.content));
-    let followupReady, reviewReady;
+    let followupReady, reviewReady, nativeDiceReady, nativeDiceChanged;
     let historyUiChanged = false, summaryChanged = false, repairChanged = false, reviewChanged = false;
-    if (ext.transam_console.presetVersion === '1.5.0.9') {
+    if (modern) {
         const consoles = entries.filter(s => typeof s?.content === 'string' && s.content.includes('function readTaBridgeSnapshot() {'));
         if (consoles.length !== 1) throw Error('未找到唯一的三红 Haro 联动控制台。');
         const consoleScript = consoles[0];
@@ -181,12 +186,27 @@ export function patchHistoryHandoff(preset, sha256) {
     }
     history.content = updated;
     const trailersChanged = patchFollowupTrailers(preset);
-    const safety = ext.transam_console.presetVersion === '1.5.0.9'
+    const safety = modern
         ? upgradePlaySafety(preset) : { changed:false, missing:[] };
+    if (nativeDice) {
+        const kernel = entries.find(s=>s?.content?.includes('function maybeRunDiceSubApiBeforePrepare('));
+        if (kernel) {
+            const updatedKernel = patchNativeDice(kernel.content);
+            nativeDiceChanged = updatedKernel !== kernel.content;
+            kernel.content = updatedKernel;
+        }
+        const consoleScript = entries.find(s=>s?.content?.includes('function readTaBridgeSnapshot() {'));
+        const withMigration = patchDiceMigration(consoleScript.content);
+        nativeDiceChanged ||= withMigration !== consoleScript.content;
+        consoleScript.content = withMigration;
+        nativeDiceReady = !!kernel && hasNativeDiceGuard(kernel.content) && hasDiceMigration(withMigration);
+        if (!nativeDiceReady) safety.missing.push('盲抽副接口');
+    }
     return {
-        historyChanged: historyOwnerChanged || reviewChanged || safety.changed, historyOwnerChanged,
+        historyChanged: historyOwnerChanged || reviewChanged || safety.changed || !!nativeDiceChanged, historyOwnerChanged,
+        ...(nativeDice && {nativeDiceReady, nativeDiceChanged}),
         safetyChanged: safety.changed, safetyMissing: safety.missing,
-        workflowReady:ext.transam_console.presetVersion==='1.5.0.9' ?
+        workflowReady:modern ?
             entries.some(s=>typeof s?.content==='string' && s.content.split('/* P34-haro-workflow */').length===3 &&
                 s.content.includes('canArchiveBatch') && s.content.includes('beginLinkedStage')) : undefined,
         historyUiChanged, summaryChanged, repairChanged, followupReady, reviewReady, reviewChanged,

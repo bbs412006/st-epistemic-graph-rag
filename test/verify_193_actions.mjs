@@ -69,7 +69,8 @@ if (file) {
         return new vm.Script(next);
     }
     const auto = compile('const inspectIncomplete = text =>', patchSafeContinue, 'P33-safe-continue');
-    const blind = compile("const name = 'transam_decide';", patchSafeDraw, 'P33-safe-draw');
+    const native = rows.some(r=>r.content.includes('function maybeRunDiceSubApiBeforePrepare('));
+    const blind = native ? null : compile("const name = 'transam_decide';", patchSafeDraw, 'P33-safe-draw');
 
     function fixture(script, mode = 'guard') {
         const ctx = context(), events = {}, timers = new Map();
@@ -177,44 +178,54 @@ if (file) {
         }
     });
 
-    const npc = {actor:'npc', npc:'沈星', focus:'去留', options:[
-        {id:'a', weight:30, action:'登船', support:'赶早'}, {id:'b', weight:70, action:'等待', support:'等人'},
-    ]};
-    const player = {...npc, npc:'林舟', actor:'player'};
-    test('玩家选择权优先于抽签，不占骰点，NPC 同批抽签、重复复用及授权代写正常', async () => {
-        for (const mode of ['guard', 'semi', 'none', 'autowrite+guard', 'autowrite+semi']) {
-            const f = fixture(blind, mode);
-            const [denied, result, replay, disguised] = await f.draw([player, npc, npc, {...npc,npc:'林舟'}]);
-            assert.equal(denied.code, 'player_reserved');
-            assert.equal(disguised.code, 'invalid_actor');
-            assert.equal(result.draw_id, 'D1');
-            assert.equal(result.selected, 'b');
-            assert.equal(replay.replayed, true);
+    if (native) {
+        test('新版 X003 仅清理旧抽签工具，盲抽由 X006 统一管理',()=>{
+            const script=rows.find(r=>r.content.includes("const name = 'transam_decide';")).content;
+            assert.equal(patchSafeDraw(script),script);
+            assert.ok(script.includes('retireRegisteredDecisionTool()'));
+            assert.doesNotMatch(script,/__taPrivateDecision|\bregisterFunctionTool\s*\(/);
+            assert.ok(rows.some(row=>row.content.includes('P35-haro-native-dice')));
+        });
+    } else {
+        const npc = {actor:'npc', npc:'沈星', focus:'去留', options:[
+            {id:'a', weight:30, action:'登船', support:'赶早'}, {id:'b', weight:70, action:'等待', support:'等人'},
+        ]};
+        const player = {...npc, npc:'林舟', actor:'player'};
+        test('玩家选择权优先于抽签，不占骰点，NPC 同批抽签、重复复用及授权代写正常', async () => {
+            for (const mode of ['guard', 'semi', 'none', 'autowrite+guard', 'autowrite+semi']) {
+                const f = fixture(blind, mode);
+                const [denied, result, replay, disguised] = await f.draw([player, npc, npc, {...npc,npc:'林舟'}]);
+                assert.equal(denied.code, 'player_reserved');
+                assert.equal(disguised.code, 'invalid_actor');
+                assert.equal(result.draw_id, 'D1');
+                assert.equal(result.selected, 'b');
+                assert.equal(replay.replayed, true);
+                assert.equal(f.rolls, 1);
+            }
+            const f = fixture(blind, 'autowrite');
+            assert.equal((await f.draw([player]))[0].draw_id, 'D4');
             assert.equal(f.rolls, 1);
-        }
-        const f = fixture(blind, 'autowrite');
-        assert.equal((await f.draw([player]))[0].draw_id, 'D4');
-        assert.equal(f.rolls, 1);
-        for (const start of ['autowrite', 'guard']) {
-            const changing = fixture(blind, start);
-            changing.mode = start === 'guard' ? 'autowrite' : 'guard';
-            assert.equal((await changing.draw([player]))[0].ok, false);
-            assert.equal(changing.rolls, 0);
-        }
-    });
+            for (const start of ['autowrite', 'guard']) {
+                const changing = fixture(blind, start);
+                changing.mode = start === 'guard' ? 'autowrite' : 'guard';
+                assert.equal((await changing.draw([player]))[0].ok, false);
+                assert.equal(changing.rolls, 0);
+            }
+        });
 
-    test('停止、换页、编辑、删除以及无事件的旧助手变动均拒绝迟到抽签', async () => {
-        const events = ['MESSAGE_EDITED','MESSAGE_DELETED','MESSAGE_SWIPED','GENERATION_STOPPED','CHAT_CHANGED'];
-        for (const mutation of [...events, ...mutations]) {
-            const f = fixture(blind);
-            if (typeof mutation === 'string') f.emit(mutation);
-            else mutation(f.ctx);
-            await assert.rejects(f.draw([npc]), {name:'AbortError'});
-            assert.equal(f.rolls, 0);
-        }
-        const late = fixture(blind);
-        const pending = late.draw([npc]);
-        late.ctx.chat[0].mes += '改写';
-        await assert.rejects(pending, {name:'AbortError'});
-    });
+        test('停止、换页、编辑、删除以及无事件的旧助手变动均拒绝迟到抽签', async () => {
+            const events = ['MESSAGE_EDITED','MESSAGE_DELETED','MESSAGE_SWIPED','GENERATION_STOPPED','CHAT_CHANGED'];
+            for (const mutation of [...events, ...mutations]) {
+                const f = fixture(blind);
+                if (typeof mutation === 'string') f.emit(mutation);
+                else mutation(f.ctx);
+                await assert.rejects(f.draw([npc]), {name:'AbortError'});
+                assert.equal(f.rolls, 0);
+            }
+            const late = fixture(blind);
+            const pending = late.draw([npc]);
+            late.ctx.chat[0].mes += '改写';
+            await assert.rejects(pending, {name:'AbortError'});
+        });
+    }
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { stripPrivatePanels } from '../transam_bridge.js';
+import { stripPrivatePanels, restoreTransAmLabels } from '../transam_bridge.js';
 import { mergeClosedContinuation } from '../transam_continuation.js';
 import { patchSummaryLifecycle } from '../transam_history_repair.js';
 import { upgradeHistoryFile } from '../transam_history.js';
@@ -11,7 +11,7 @@ import { patchTransAmPreset } from '../tools/transam_bridge_patch.mjs';
 // recover an old graph when the other side has actually edited its contents.
 const read = path => fs.readFileSync(new URL('../' + path, import.meta.url), 'utf8');
 const writerCode = read('index.js').match(/^function (?:prepareWriterMarkup|recentWriterText)\([\s\S]*?\n}/gm);
-const project = vm.runInNewContext(writerCode.join('\n') + '\nrecentWriterText', { stripPrivatePanels });
+const project = vm.runInNewContext(writerCode.join('\n') + '\nrecentWriterText', { stripPrivatePanels, restoreTransAmLabels });
 const story = '<ta_zh>沈星<ta_inner>暗号</ta_inner>把钥匙放在窗前。</ta_zh>';
 const record = '<ta_record>放下钥匙。<ta_user_record>询问。</ta_user_record></ta_record>';
 const delta = '<ta_graph_delta>{"present":["沈星"],"facts":[{"id":"a","content":"钥匙在窗前。"}],"grants":[{"npcId":"沈星","factId":"a"}]}</ta_graph_delta>';

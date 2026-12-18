@@ -25,6 +25,16 @@ const mainline = {
     [history]: { '1659:54bc9807': '4H', '3264:1eb66342': '4C' },
 };
 
+// 1.5.1.16 uses its own blind draw. Keep its pool, wrapper and fallback
+// instructions intact. 4N now overrides the history row independently.
+const nativeMainline = {
+    [continuity]: mainline[continuity],
+    [history]: {...mainline[history], '3279:89f2330c':'4C'},
+    'ta-writing-brief': {'2275:605acb24':'4H'},
+    'ta-cot-brief': {'2187:1be72d11':'shared'},
+};
+const modernVersion = version => ['1.5.0.9','1.5.1.16'].includes(version);
+
 // The host expands these four slots in the original turn. Keep the whole
 // instruction inside the existing gate so the blind tool can replace it.
 const singleDraw = `<ta_rule_reaction_dice_pool>
@@ -106,13 +116,13 @@ commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|in
 </ta_rule_haro_memory>`;
 
 export function reviseHaroRule(content, version = '1.5.0.4') {
-    if (typeof content !== 'string' || !['1.5.0.4', '1.5.0.9'].includes(version)) return content;
+    if (typeof content !== 'string' || version !== '1.5.0.4' && !modernVersion(version)) return content;
     const lf = content.replace(/\r\n/g, '\n');
     const signature = fingerprint(lf);
     // Previously shipped compact P27 through P30 rows are eligible on the 1.5.0.9 line
     // only. A user's edited rule must survive both CLI and panel upgrades.
-    if (signature !== '2278:756defb0' && !(version === '1.5.0.9' && ['1544:4691383b', '1557:c49e980a', '1559:6760603d', '1559:b9a1ba78', '1559:f6d2c995'].includes(signature))) return content;
-    const next = version === '1.5.0.9' ? compactGraph : lf
+    if (signature !== '2278:756defb0' && !(modernVersion(version) && ['1544:4691383b', '1557:c49e980a', '1559:6760603d', '1559:b9a1ba78', '1559:f6d2c995'].includes(signature))) return content;
+    const next = modernVersion(version) ? compactGraph : lf
         .replace(/4\. 严格知情授权：[^\n]+/, '4. 逐条授权：present 只说明在场，trackedNpcs 只供登记。只给确实亲历、看见、听见或有明确传递渠道的具名者 grants。可见迹象与隐情分开，看到手抖不代表知道原因。subtle:true 填实际察觉机会 noticedCue。INFERRED 用 basisFactIds 引用本人已有线索，保留不确定性。转述写 sourceNpc，distortedContent 只写听者收到的版本。玩家未说出口的内容不入图。')
         .replace(/5\. 状态演进与无事处理：[^\n]+/, '5. 物品易手、伤势变化等记录最新状态，有可核对的旧事实才填 supersedesFactId（如 f1）。重提约定不算履行。没有新事实时 facts 和 grants 为空数组，仍按实填 present 和 userPresent，别把被提及者算作在场。');
     return content.includes('\r\n') ? next.replaceAll('\n', '\r\n') : next;
@@ -191,7 +201,7 @@ function revise(id, content, layouts) {
     else if (id === pool) next = singleDraw;
     // A numeric example in the brief otherwise looks like a fifth live roll.
     else if (id === 'ta-writing-brief' || id === 'ta-cot-brief') next = lf.replace(/消耗R1=(?:34|68)/, '消耗R1=实际骰点');
-    else if (layouts === mainline) next = reviseMainline(id, lf, layout, trailer);
+    else if (layouts === mainline || layouts === nativeMainline) next = reviseMainline(id, lf, layout, trailer);
     else if (id === continuity) next = reviseContinuity(lf, layout).replace(authority, scopedAuthority);
     else next = reviseHistory(lf);
     return content.includes('\r\n') ? next.replaceAll('\n', '\r\n') : next;
@@ -201,6 +211,7 @@ function patchRows(preset, layouts) {
     const config = preset.extensions.transam_console;
     const packs = ['common4H4N', 'common4A4C'];
     if (layouts === legacy) packs.push('override4A');
+    if (config.presetVersion==='1.5.1.16') packs.push('override4N');
     let changed = false;
     function update(object, key, id) {
         const current = object?.[key];
@@ -225,14 +236,15 @@ function patchRows(preset, layouts) {
 }
 
 export function patchFollowupTrailers(preset) {
-    if (preset?.extensions?.transam_console?.presetVersion !== '1.5.0.9' || !Array.isArray(preset.prompts)) return false;
+    if (!modernVersion(preset?.extensions?.transam_console?.presetVersion) || !Array.isArray(preset.prompts)) return false;
     return patchRows(preset, followupTrailers);
 }
 
 export function patchNarrativePrompts(preset) {
     const config = preset?.extensions?.transam_console;
-    if (!['1.5.0.4', '1.5.0.9'].includes(config?.presetVersion) || !Array.isArray(preset.prompts)) return false;
-    let changed = patchRows(preset, config.presetVersion === '1.5.0.9' ? mainline : legacy);
+    if ((config?.presetVersion !== '1.5.0.4' && !modernVersion(config?.presetVersion)) || !Array.isArray(preset.prompts)) return false;
+    const layouts = config.presetVersion==='1.5.1.16' ? nativeMainline : config.presetVersion==='1.5.0.9' ? mainline : legacy;
+    let changed = patchRows(preset, layouts);
     const memory = preset.prompts.filter(row => (row?.id ?? row?.identifier) === 'ta-haro-memory');
     if (memory.length === 1) {
         const content = reviseHaroRule(memory[0].content, config.presetVersion);

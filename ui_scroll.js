@@ -155,6 +155,10 @@ function createRail(view, key, label, axis) {
     rail.addEventListener('pointercancel', release);
     rail.addEventListener('pointerup', release);
     rail.addEventListener('keydown', e => {
+        // The other axis may just have acquired a gutter. Use the live
+        // width for End/Home even before the next ResizeObserver frame.
+        measure();
+        if (!show) return;
         const page = .88 * (x ? view.clientWidth : view.clientHeight);
         const step = {Home:-range, End:range, PageUp:-page, PageDown:page,
             [x ? 'ArrowLeft' : 'ArrowUp']:-32, [x ? 'ArrowRight' : 'ArrowDown']:32}[e.key];

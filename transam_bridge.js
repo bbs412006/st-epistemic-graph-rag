@@ -14,12 +14,20 @@ const notes = [['（', '）'], ['\\(', '\\)'], ['【', '】'], ['\\[', '\\]']]
 const historyNotes = new RegExp([code, ...notes].join('|'), 'gi');
 export const HISTORY_NOTE_REGEX = historyNotes.toString();
 
+// The 1.5.1.16 kernel normally restores the session prefix. Some
+// interrupted streams and old raw exports can still contain it. Only
+// normalize known assistant tags on a working copy, never the floor stamp.
+export function restoreTransAmLabels(text) {
+    if (typeof text !== 'string' || !/<\/?tw/i.test(text)) return text;
+    return text.replace(/<(\/?)tw[a-z0-9]{2,4}_(plan|zh|source|speech_src|speech_zh|speech_en|time|status|hub|record|user_record|npc_inner|inner|mind|choices|choice|roll_pool|dice_settled|plot|bond|fun|explore|resolve|noise_pad|graph_delta)(?=[\s/>])/gi,'<$1ta_$2');
+}
+
 // Decode label boundaries before looking for hidden panels in the source.
 // Keep calendar tags here: calendar extraction needs their original position.
 export function normalizeTransAmTagsAndNotes(text) {
-    return text
+    return restoreTransAmLabels(text
         .replace(/(?<!\x60)(?:<|＜|&(?:amp;)*(?:lt|it|#0*60|#x0*3c);)(\/?[\p{L}_][\p{L}\d_.:-]{0,63}(?:[ \t]+[^<>\r\n]{0,512}?)?\/?)(?:>|＞|&(?:amp;)*(?:gt|#0*62|#x0*3e);)/giu, '<$1>')
-        .replace(historyNotes, '$1');
+        .replace(historyNotes, '$1'));
 }
 
 // Comparison only. The TRANS-AM formatter can remove the time panel.
@@ -363,6 +371,7 @@ export function computeDeletedFloorIndices(prevStamps, newStamps) {
 
 export function extractTransAmTimeFromText(text) {
     if (typeof text !== 'string' || !text.trim()) return '';
+    text = restoreTransAmLabels(text);
     // 1. 优先读 <ta_time> / <tw_time>
     const timeMatches = [...text.matchAll(/<(?:ta|tw)_time\b[^>]*>\s*([^<>\r\n]+?)\s*<\/(?:ta|tw)_time\s*>/gi)];
     if (timeMatches.length) {
@@ -450,7 +459,7 @@ export function sanitizeTransAmBlocksForNpc(content, { npcId = '', npcNames = []
             .filter(n => typeof n === 'string' && n.trim())
             .map(n => n.trim().toLowerCase())
     );
-    let next = content;
+    let next = restoreTransAmLabels(content);
 
     // 1. 移除非本人的 <ta_npc_inner> 与 <ta_inner>：
     //    - 有显式属性或说话人前缀时严格按归属匹配；

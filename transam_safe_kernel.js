@@ -26,6 +26,37 @@ function patchRouting(fn) {
 
 // Keep the P10 marker and legacy SOURCE 0 protocol, but require a system
 // instruction for the latter as well. The source may quote any test token.
+// X006 now accepts Google native contents as well as messages. A story
+// quoting SOURCE 0, a test token or an example schema is not a memory job.
+function nativeGraphRequest(body) {
+    if (!body || typeof body !== 'object') return false;
+    /* haro-bridge v1 P10-marker */
+    const header = /^\[TRANS-AM GRAPH RAG MEMORY REQUEST\][ \t]*(?:\r?\n|$)/;
+    const schema = /STRUCTURED CONTINUITY ARCHIVE TASK|Extract retrospective memories|"items"\s*:\s*\[[\s\S]*?"source"\s*:\s*0[\s\S]*?"facts"/;
+    const nativeText = obj => typeof obj === 'string' ? obj : Array.isArray(obj?.parts)
+        ? obj.parts.map(part => typeof part === 'string' ? part : part?.text || '').join('\n') : obj?.text || '';
+    let task = false, source = false;
+    function inspect(role, text) {
+        if (typeof text !== 'string') return false;
+        if (role === 'user') source ||= /^SOURCE 0\r?\n/m.test(text);
+        if (role !== 'system' && role !== 'developer') return false;
+        task ||= schema.test(text);
+        return header.test(text.trimStart());
+    }
+    if (Array.isArray(body.messages)) {
+        for (const m of body.messages) {
+            if (m && inspect(normalizedMessageRole(m), getMsgText(m))) return true;
+        }
+    }
+    if (Array.isArray(body.contents) && body.contents.length) {
+        if (inspect('system', nativeText(body.systemInstruction || body.system_instruction))) return true;
+        for (const c of body.contents) {
+            if (c && inspect(String(c.role || 'user').toLowerCase(), nativeText(c))) return true;
+        }
+    }
+    return task && source && !isTransAmBigSummaryRequest(body);
+}
+
 function patchGraphRequest(fn) {
     return fn.replace(/        if \(isTinyProbeRequest\(body\)\)[\s\S]*?        let hasSource0User/, () => String.raw`        /* haro-bridge v1 P10-marker */
         if (body.messages.some(m => normalizedMessageRole(m) === 'system' &&
@@ -203,8 +234,10 @@ export function patchSafeKernel(source) {
     for (const [fn, name] of matches) {
         const [expected, apply] = changes[name];
         const lf = fn.replaceAll('\r\n', '\n');
-        if (edits.has(name) || fingerprint(lf) !== expected) return source;
-        const replacement = apply(lf);
+        const native = name === 'isTransAmGraphRagMemoryRequest' && fingerprint(lf)==='3567:6f391508';
+        if (edits.has(name) || (!native && fingerprint(lf) !== expected)) return source;
+        const replacement = native ? nativeGraphRequest.toString()
+            .replace('function nativeGraphRequest(', 'function isTransAmGraphRagMemoryRequest(').replace(/^/gm, '    ') : apply(lf);
         if (replacement === lf) return source;
         edits.set(name, fn.includes('\r\n') ? replacement.replaceAll('\n', '\r\n') : replacement);
     }

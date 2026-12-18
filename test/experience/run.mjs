@@ -53,21 +53,24 @@ async function main() {
   }
   env.HARO_DIR=input('haro',['index.js','backfill.js','long_term_graph_rag.js']);
   if (groups.some(g=>g==='mixed'||g==='ruby')) env.RUBY_DIR=input('ruby',['src/engine.js','src/haro.js','src/ai.js']);
+  let presetVersion;
   if (groups.some(g=>g!=='branch'&&g!=='gaps')) {
     env.TRANSAM_FILE=input('preset',['']);
+    presetVersion=JSON.parse(fs.readFileSync(env.TRANSAM_FILE,'utf8').replace(/^\uFEFF/,'')).extensions.transam_console.presetVersion;
     const digest=createHash('sha256').update(fs.readFileSync(env.TRANSAM_FILE)).digest('hex');
     console.log('输入预设 SHA-256 为 '+digest);
     if (![
       '5e2cd5738ff4d5f79f03d405e89fc4fcd3b706a677f9f2066ac3c6663a9467ef', // P27
       'af1bacf2c0863ee32bbfe0904093d45b86a41700d0ff2bacca2bf5e564e90233', // P33
       '9870b0641fbf7fe2f21a0ba362c051c15aef4bc4d9f1cc67332bc7393a6268eb', // P34
+      'e5842ddd0918c18b92f57c2346a8924cb33f5f968bba67d724cb7854c1b5b19c', // P35
     ].includes(digest)) {
       console.warn('预设与实测版本字节不同。请确认脚本内容和顺序未变。');
     }
   }
   const manifest = path.join(env.HARO_DIR, 'manifest.json');
   const version = fs.existsSync(manifest) ? JSON.parse(fs.readFileSync(manifest,'utf8')).version : '开发版';
-  console.log(`验收版本为哈啰 ${version}、RUBY 3.1.2-haro.6、三红 1.5.0.9-haro。`);
+  console.log('验收版本为'+['哈啰 '+version,env.RUBY_DIR && 'RUBY',presetVersion && '三红 '+presetVersion+'-haro'].filter(Boolean).join('、')+'。');
   let passed=0;
   for(const group of groups) {
     const work=fs.mkdtempSync(path.join(root,'.run-'));

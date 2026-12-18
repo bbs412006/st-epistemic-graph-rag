@@ -1,6 +1,6 @@
 import { fingerprint, patchStockFunctions } from './transam_patch_utils.js';
 
-// Shipped 1.5.0.9 expressions and replacement templates, including route,
+// Identical stock 1.5.0.9 and 1.5.1.16 expressions and replacement templates, including route,
 // scope and ID. The user can independently rename, reorder and toggle them.
 // 3 already only matches the opening line. 19 remains the shared P19 rule.
 const stock = [
@@ -129,7 +129,7 @@ function revise(rule, number) {
 
 export function patchSafeRegex(preset) {
     const rules = preset?.extensions?.regex_scripts;
-    if (preset?.extensions?.transam_console?.presetVersion !== '1.5.0.9' || !Array.isArray(rules)) return false;
+    if (!['1.5.0.9','1.5.1.16'].includes(preset?.extensions?.transam_console?.presetVersion) || !Array.isArray(rules)) return false;
     const counts = new Map();
     for (const rule of rules) if (rule?.id) counts.set(rule.id, (counts.get(rule.id) || 0) + 1);
     let changed = false;

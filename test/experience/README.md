@@ -1,6 +1,6 @@
 # 联动回归验收
 
-当前联动验证对应三红 1.5.0.9-haro（P34）和哈啰 2.0.0。完整 RUBY 测试还需要提供 RUBY 3.1.2-haro.6 源码。也支持旧 P33、P27 预设的基础检查。
+当前联动验证对应三红 1.5.1.16-haro（P35）和哈啰 2.0.1。完整 RUBY 测试还需要提供 RUBY 3.1.2-haro.6 源码。也支持旧 P34、P33、P27 预设的基础检查。
 
 下载的完整测试包内含对应预设、插件代码和定向用例。解压到可写目录，在含 run.mjs 的目录下使用 Node.js 24 执行以下命令。无须安装依赖或启动酒馆。
 
@@ -12,7 +12,7 @@ node run.mjs --only branch,gaps --verbose
 如果从仓库运行，或想检验自己的版本，可直接指定路径。`--haro` 可以指向扩展源码，也可以指向解压后直接包含 `manifest.json` 的扩展目录。运行脚本、三红预设和 RUBY 保持在安装目录之外。
 
 ~~~sh
-node run.mjs --haro ../st-epistemic-graph-rag --ruby ../RUBY --preset ../TRANS-AM-v1.5.0.9-haro.json
+node run.mjs --haro ../st-epistemic-graph-rag --ruby ../RUBY --preset ../TRANS-AM-v1.5.1.16-haro.json
 ~~~
 
 退出码 0 表示所选组的验收断言全部通过。1 表示断言或执行失败，2 表示参数或环境问题。脚本按当前预设结构提取函数，其他版本的结构变化也可能引起失败。请只运行可信的插件源码和预设。解压后的 inputs 目录只用于离线测试，安装插件请用独立发布包。

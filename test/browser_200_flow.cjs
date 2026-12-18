@@ -2,7 +2,7 @@
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const {chromium}=require('playwright');
-const {shell,css,hostCss,modules,bootstrap,opts}=require('./browser_170.cjs');
+const {shell,css,hostCss,modules,bootstrap,opts,version}=require('./browser_170.cjs');
 
 async function testFlow(browser,width) {
     const page=await browser.newPage({offline:true,viewport:{width,height:850},hasTouch:true,isMobile:width<600});
@@ -43,7 +43,7 @@ async function testFlow(browser,width) {
         assert.equal(await retry.isVisible(),true);
         await pane.locator('[data-action=copyFlow]').tap();
         const copied=await page.evaluate(()=>window.copied);
-        assert.match(copied,/v2\.0\.0/);
+        assert.ok(copied.includes('v'+version));
         assert.match(copied,/#1 .*限流.*429/);
         assert.doesNotMatch(copied,/private|mock|账本|沈星|私密|adapter|https:|qa-test/);
         const toggle=pane.locator('[data-action=toggleBackground]');

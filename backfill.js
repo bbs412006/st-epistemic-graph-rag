@@ -6,7 +6,7 @@ import { npcGrantVerifier as verifyNpcEvidence } from './npc_evidence.js';
 import { normalizeNarrative, projectThreads } from './narrative_threads.js';
 import { normalizeStoryTime } from './long_term_graph_rag.js';
 import { foldedSummary, matchesFold } from './transam_history_repair.js';
-import { HARO_MEMORY_MARKER, isTransAmFloorHidden, normalizeTransAmTagsAndNotes } from './transam_bridge.js';
+import { HARO_MEMORY_MARKER, isTransAmFloorHidden, normalizeTransAmTagsAndNotes, restoreTransAmLabels } from './transam_bridge.js';
 export * from './transam_bridge.js';
 export { reviewTurn } from './turn_review.js';
 export { splitTurnSources, mergeTurnResponses } from './turn_chunks.js';
@@ -68,6 +68,7 @@ export const DEFAULT_ASSISTANT_NOISE_TAGS = Object.freeze([
     'Chain_of_Thought', 'Storyboard_Blueprint', 'scene_card', 'scene_note', 'ta_resolve',
     'ta_plan', 'ta_status', 'ta_hub', 'ta_record', 'ta_user_record', 'ta_choices', 'ta_npc_inner', 'ta_inner', 'ta_noise_pad', 'ta_source',
     'tw_plan', 'tw_status', 'tw_hub', 'tw_record', 'tw_user_record', 'tw_choices', 'tw_npc_inner', 'tw_inner', 'tw_noise_pad', 'tw_source',
+    'ta_dice_settled', 'tw_dice_settled', 'ta_roll_pool', 'tw_roll_pool',
     'ta_mind', 'tw_mind', 'tw_graph_delta', 'tw_resolve', 'OOC', 'ta_ooc', 'tw_ooc',
     'UpdateVariable', 'JSONPatch', 'VariableUpdate', 'style', 'script',
 ]);
@@ -540,7 +541,7 @@ function assistantSource(rawText, excludeTags = []) {
 export function visibleGraphMarkup(raw, filter) {
     const compiled = compileBackfillStoryFilter(filter);
     if (!compiled.valid) return '';
-    const text = withoutMarkupExamples(raw);
+    const text = restoreTransAmLabels(withoutMarkupExamples(raw));
     const blocks = /<(ta_graph_delta|graph_op)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|(?=<(?:ta_graph_delta|graph_op|ta_resolve|ta_choices|ta_record|UpdateVariable)\b)|$)/gi;
     let marker = '\u0000';
     while (text.includes(marker)) marker += marker;
