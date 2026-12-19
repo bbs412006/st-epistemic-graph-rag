@@ -998,6 +998,80 @@ export function buildEscapedBackfillPrompt(batch) {
     return `${header}\n\n${body}`;
 }
 
+function salvageTruncatedItemsJson(text) {
+    const str = String(text || '');
+    const m = /"(?:items|results|result|events|data)"\s*:\s*\[/.exec(str);
+    if (!m) return null;
+    const items = [];
+    let i = m.index + m[0].length;
+    let inString = false;
+    let escape = false;
+    let depth = 0;
+    let itemStart = -1;
+    for (; i < str.length; i++) {
+        const ch = str[i];
+        if (inString) {
+            if (escape) { escape = false; continue; }
+            if (ch === '\\') { escape = true; continue; }
+            if (ch === '"') inString = false;
+            continue;
+        }
+        if (ch === '"') {
+            inString = true;
+            continue;
+        }
+        if (ch === '{') {
+            if (depth === 0) itemStart = i;
+            depth++;
+        } else if (ch === '}') {
+            if (depth > 0) {
+                depth--;
+                if (depth === 0 && itemStart >= 0) {
+                    const parsed = tryParseJson(str.slice(itemStart, i + 1));
+                    if (parsed.ok && parsed.value && typeof parsed.value === 'object') {
+                        items.push(parsed.value);
+                    }
+                    itemStart = -1;
+                }
+            }
+        } else if (depth === 0 && ch === ']') {
+            break;
+        }
+    }
+    return items.length ? { items } : null;
+}
+
+function extractBlockCandidates(block) {
+    const trimmed = String(block || '').trim();
+    if (!trimmed) return [];
+    const direct = tryParseJson(trimmed);
+    if (direct.ok) return [direct.value];
+
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+        const subRes = tryParseJson(trimmed.slice(firstBrace, lastBrace + 1));
+        if (subRes.ok) return [subRes.value];
+    }
+
+    const salvaged = salvageTruncatedItemsJson(trimmed);
+    if (salvaged) return [salvaged];
+
+    const balanced = collectBalancedJsonObjects(trimmed);
+    return balanced.length ? balanced : [];
+}
+
+function isPreferredBatchCandidate(cand) {
+    if (Array.isArray(cand)) {
+        return cand.length > 0 && cand.every(x => x && typeof x === 'object');
+    }
+    if (!cand || typeof cand !== 'object') return false;
+    for (const key of ['items', 'results', 'result', 'events', 'data']) {
+        if (Array.isArray(cand[key])) return true;
+    }
+    return false;
+}
+
 function extractCandidates(raw) {
     if (typeof raw !== 'string' || !raw.trim()) {
         throw Object.assign(new Error('模型未返回有效 JSON'), { code: 'EMPTY_OUTPUT' });
@@ -1007,44 +1081,21 @@ function extractCandidates(raw) {
     const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
     let match;
     while ((match = fenceRe.exec(stripped)) !== null) {
-        const block = match[1].trim();
-        const direct = tryParseJson(block);
-        if (direct.ok) {
-            fenced.push(direct.value);
-        } else {
-            const firstBrace = block.indexOf('{');
-            const lastBrace = block.lastIndexOf('}');
-            if (firstBrace >= 0 && lastBrace > firstBrace) {
-                const subRes = tryParseJson(block.slice(firstBrace, lastBrace + 1));
-                if (subRes.ok) fenced.push(subRes.value);
-                else fenced.push(...collectBalancedJsonObjects(block));
-            } else {
-                fenced.push(...collectBalancedJsonObjects(block));
-            }
-        }
+        fenced.push(...extractBlockCandidates(match[1]));
+    }
+    if (!fenced.length) {
+        const unclosed = /```(?:json)?\s*([\s\S]+)$/i.exec(stripped);
+        if (unclosed) fenced.push(...extractBlockCandidates(unclosed[1]));
     }
     if (fenced.length) return fenced;
 
-    const direct = tryParseJson(stripped.trim());
-    if (direct.ok) return [direct.value];
-
-    const firstBrace = stripped.indexOf('{');
-    const lastBrace = stripped.lastIndexOf('}');
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-        const subRes = tryParseJson(stripped.slice(firstBrace, lastBrace + 1));
-        if (subRes.ok) return [subRes.value];
-    }
-
-    const balanced = collectBalancedJsonObjects(stripped);
-    if (balanced.length) return balanced;
-
-    return [];
+    return extractBlockCandidates(stripped);
 }
 
 export function extractJsonPayload(raw) {
     const candidates = extractCandidates(raw);
     if (!candidates.length) throw buildJsonExtractionError(raw);
-    return candidates[0];
+    return candidates.find(isPreferredBatchCandidate) ?? candidates[0];
 }
 
 export function extractLastJsonPayload(raw) {
@@ -1351,11 +1402,13 @@ Only if you reviewed the entire source and found nothing new to record, include 
 For an accepted promise or explicit change, add commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":[],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"","factId":"a"}] to its source item. Use the same local fact as evidence and quote its exact sentence, omitting any speaker prefix added for indexing. List only people who actually learned this change, supported by matching direct grants or personaGrants (user for player). Reuse a matching commitment ID. For inform, reference the new communication fact. The recipient witnessed the communication, not the original act. Suggestions, plans, elapsed time and mere mention never prove acceptance, completion or breach.
 Do NOT output apologies, preambles, explanations, or markdown commentary. Inside JSON strings, NEVER use raw unescaped line breaks (use \\n) and avoid unescaped English double quotes (use 「」/“” or \\" for inner quotes).
 Return one item per source, indexed from 0, including empty arrays if no facts. Use local fact IDs within each item. Order facts within each source strictly chronologically from earliest to latest event occurrence. ${timeRule}
+Set "isSecret":true ONLY for deliberate secrets, conspiracies, covert plots, hidden items, or private feelings deliberately concealed; ordinary dialogue, daily actions, and public scenes MUST have "isSecret":false. Set location/state values ONLY to the current physical scene; never treat a place merely mentioned in dialogue as current.
 Track plot-relevant named or recurring identifiable characters in trackedNpcs even when they have no grant or are only mentioned off-screen. Do not register incidental unnamed extras (generic guards, waiters, passersby, crowds); they may remain in participants or facts. Use an established unique title for genuinely important unnamed characters. Never invent names. Never invent abilities, observations or attribution. The narrator or message author is not automatically a witness. Seeing something is not saying it aloud.
 Grant only explicit ACTOR, WITNESS, HEARSAY, INFERRED or RUMOR_FALSE knowledge. Absent or ambiguous evidence means no grant.
 For HEARSAY and RUMOR_FALSE, quote the passage naming both the teller and recipient. Set sourceNpc to the teller and copy only the words conveyed from that quote verbatim into distortedContent.
 For ACTOR and WITNESS, list actual participants. For a subtle or ability-dependent observation, copy the words describing how this participant noticed the detail from the grant quote verbatim into noticedCue.
 INFERRED needs basisFactIds for facts the character already knew. Copy that character's own inference verbatim from the quote into distortedContent. It remains a hypothesis. Preserve uncertainty and distinguish old from current states.
+Optional "core":true on a fact ONLY for lasting turning points in character relationships/attitudes (emotional setback, confession/rejection, breakup/reconciliation, major vow, decisive leverage; 0-1 per source, never routine dialogue or ordinary actions).
 Never promote a plan, rumor or worldbook overview to everyone's knowledge.`;
 }
 
@@ -1429,10 +1482,21 @@ function quoteMatches(haystack, needle) {
 }
 
 function parseItemSourceIndex(item) {
-    const rawIdx = item?.source ?? item?.sourceIndex;
+    const rawIdx = item?.source ?? item?.sourceIndex ?? item?.index;
     if (typeof rawIdx === 'number' && Number.isInteger(rawIdx)) return rawIdx;
-    if (typeof rawIdx === 'string' && /^\s*\d+\s*$/.test(rawIdx)) return Number(rawIdx.trim());
+    if (typeof rawIdx === 'string') {
+        const s = rawIdx.trim();
+        if (/^\d+$/.test(s)) return Number(s);
+        const labeled = s.match(/^(?:source|src|item|chunk|floor|来源|楼层)[\s_:#-]*(\d+)$/i);
+        if (labeled) return Number(labeled[1]);
+    }
     return null;
+}
+
+function normalizeLocalFactId(raw) {
+    if (typeof raw === 'string') return raw.trim();
+    if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+    return '';
 }
 
 // A multi-row receipt is committed at the end of the archive, but a verbatim
@@ -1623,7 +1687,8 @@ function decodePersonaGrants(item, source, chat, persona, facts, ids, locate) {
     const byId = new Map(facts.map(f => [f.id, f]));
     const last = Math.max(...source.refs.map(([floor]) => floor));
     for (const input of item.personaGrants) {
-        const factId = ids.get(input?.factId), fact = byId.get(factId);
+        const localFactId = normalizeLocalFactId(input?.factId);
+        const factId = ids.get(localFactId), fact = byId.get(factId);
         const quote = typeof input?.quote === 'string' && input.quote.trim();
         if (!fact || !quote || !includesQuote(source.text, quote)) continue;
         const at = source.refs.length === 1 ? last : locate(quote);
@@ -1635,7 +1700,7 @@ function decodePersonaGrants(item, source, chat, persona, facts, ids, locate) {
         const raw = rowData(row).text;
         if (!supportedPersonaGrant({ ...persona, userInput: Boolean(row.is_user) }, input, raw, fact)) continue;
         const {sourceType, sourceNpc, distortedContent, noticedCue} = input;
-        const basisFactIds = Array.isArray(input.basisFactIds) ? input.basisFactIds.map(id => ids.get(id)) : [];
+        const basisFactIds = Array.isArray(input.basisFactIds) ? input.basisFactIds.map(id => ids.get(normalizeLocalFactId(id))) : [];
         if (basisFactIds.some(id => !id || id === factId)) continue;
         result.push({ personaId: persona.id, factId, sourceType, learnedAtMsg: at,
             sourceNpc: ['HEARSAY', 'RUMOR_FALSE'].includes(sourceType) ? sourceNpc : null,
@@ -1673,7 +1738,8 @@ function decodeCommitmentChanges(item, evidenceFor, evidenceById, ids) {
     if (!Array.isArray(item.commitments)) return [];
     const out = [];
     for (const c of item.commitments) {
-        const basis = evidenceById.get(c?.factId);
+        const localFactId = normalizeLocalFactId(c?.factId);
+        const basis = evidenceById.get(localFactId);
         if (!basis || !Array.isArray(c.knowers)) continue;
         const proof = evidenceFor(c.quote);
         if (!proof || proof.floor !== basis.floor ||
@@ -1681,7 +1747,7 @@ function decodeCommitmentChanges(item, evidenceFor, evidenceById, ids) {
         // An anchor from the latest conversation must not date an old promise.
         const storyTime = readTransAmCalendar(proof.raw, item.storyTime || item.timestamp || item.time);
         out.push({ floor:proof.floor, prose:proof.prose, storyTime,
-            change:{...c, factId:ids.get(c.factId), quote:c.quote.trim()} });
+            change:{...c, factId:ids.get(localFactId), quote:c.quote.trim()} });
     }
     const posOf = x => findQuoteSpan(x.prose, x.change.quote)?.start ?? 0;
     return out.sort((a,b) => a.floor - b.floor || posOf(a) - posOf(b));
@@ -1696,6 +1762,10 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
     let json = extractJsonPayload(raw);
     if (Array.isArray(json)) {
         json = { items: json };
+    }
+    if (!Array.isArray(json?.items) && json && typeof json === 'object') {
+        const alt = ['results', 'result', 'events', 'data'].find(k => Array.isArray(json[k]));
+        if (alt) json = { items: json[alt] };
     }
     if (!Array.isArray(json?.items) && batch.length === 1 && json && typeof json === 'object' &&
         (Array.isArray(json.facts) || Array.isArray(json.grants) || Array.isArray(json.participants))) {
@@ -1731,7 +1801,11 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
     let totalAttemptedFacts = 0;
     let totalValidFacts = 0;
     const decoded = targets.map(([s, i, item]) => {
-        if (!Array.isArray(item?.facts) || !Array.isArray(item.grants) || !Array.isArray(item.participants)) throw Error('来源格式错误，当前批未保存');
+        if (!item || typeof item !== 'object' || !Array.isArray(item.facts)) throw Error('来源格式错误，当前批未保存');
+        if (item.grants != null && !Array.isArray(item.grants)) throw Error('来源格式错误，当前批未保存');
+        if (item.participants != null && !Array.isArray(item.participants)) throw Error('来源格式错误，当前批未保存');
+        const rawParticipants = Array.isArray(item.participants) ? item.participants : [];
+        const rawGrants = Array.isArray(item.grants) ? item.grants : [];
         const supplied = item.storyTime || item.timestamp || item.time;
         const [floor, stamp] = presetCalendar && !s.book && s.refs?.length === 1 ? s.refs[0] : [];
         const row = chat?.[floor];
@@ -1744,33 +1818,34 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const locate = archiveEvidenceLocator(s, chat);
         const evidenceFor = trackingEvidenceLocator(s, chat, locate);
         const tracking = new Map();
-        const trackedIds = new Set((Array.isArray(item.commitments) ? item.commitments : []).map(c => c?.factId));
+        const trackedIds = new Set((Array.isArray(item.commitments) ? item.commitments : []).map(c => normalizeLocalFactId(c?.factId)).filter(Boolean));
         const factFloors = new Map();
         const facts = [];
         const warnings = [];
         let skippedFacts = 0;
         for (const f of item.facts) {
             totalAttemptedFacts++;
-            if (typeof f?.id !== 'string' || !f.id || ids.has(f.id) || !f.content?.trim() || !f.quote?.trim() || !quoteMatches(s.text, f.quote)) {
+            const localId = normalizeLocalFactId(f?.id);
+            if (!localId || ids.has(localId) || !f.content?.trim() || !f.quote?.trim() || !quoteMatches(s.text, f.quote)) {
                 skippedFacts++;
-                warnings.push(`source ${i}: skipped fact ${f?.id || '(unnamed)'} (missing or unmatched quote)`);
+                warnings.push(`source ${i}: skipped fact ${localId || '(unnamed)'} (missing or unmatched quote)`);
                 continue;
             }
             const orderBase = (Number.isInteger(s.partIndex) ? s.partIndex : 0) * 1000;
             const id = s.key + '/' + ids.size;
             const orderIndex = orderBase + ids.size;
             const factTime = normalizeStoryTime(f.storyTime || f.timestamp || f.time, presetCalendar) || itemTime;
-            ids.set(f.id, id);
+            ids.set(localId, id);
             const factFloor = locate(f.content) ?? locate(f.quote);
             const narrative = normalizeNarrative(f.narrative);
-            if (narrative) trackedIds.add(f.id);
-            if (trackedIds.has(f.id)) {
+            if (narrative) trackedIds.add(localId);
+            if (trackedIds.has(localId)) {
                 const proof = evidenceFor(f.quote);
                 if (proof && proof.floor === (factFloor ?? Math.max(...s.refs.map(([n]) => n)))) {
-                    tracking.set(f.id, {floor:proof.floor, quote:f.quote.trim()});
+                    tracking.set(localId, {floor:proof.floor, quote:f.quote.trim()});
                 }
             }
-            if (factFloor !== undefined) factFloors.set(f.id, factFloor);
+            if (factFloor !== undefined) factFloors.set(localId, factFloor);
             totalValidFacts++;
             facts.push({
                 id,
@@ -1778,39 +1853,41 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 ...(factFloor !== undefined && { messageId: factFloor }),
                 ...(factTime ? { timestamp: factTime } : {}),
                 content: f.content,
-                ...(narrative && tracking.has(f.id) && { narrative }),
+                ...(narrative && tracking.has(localId) && { narrative }),
                 ...(f.state && { state: f.state }),
                 keywords: f.keywords,
                 entities: f.entities,
                 subtle: f.subtle,
                 requiresAbilities: f.requiresAbilities,
                 isSecret: Boolean(f.isSecret),
+                ...((f.isCore || f.core || f.importance === 'core') ? { isCore: true } : {}),
                 anchor: typeof f.anchor === 'string' ? f.anchor.trim() : '',
             });
         }
         const persona = sourcePersona(graph, s);
         const isPlayer = name => Boolean(graph?.personas?.size && graph.resolvePersonaId(name, s.refs[0][0]));
-        const participants = item.participants.filter(n => typeof n === 'string' && n.trim() && !isPlayer(n) && quoteMatches(s.text, n));
+        const participants = rawParticipants.filter(n => typeof n === 'string' && n.trim() && !isPlayer(n) && quoteMatches(s.text, n));
         const personaGrants = decodePersonaGrants(item, s, chat, persona, facts, ids, locate);
         const grants = [];
         const grantFacts = new Map(facts.map(f => [f.id, f]));
         const verifyGrant = npcGrantVerifier(s.text, graph);
         let skippedGrants = 0;
-        for (const g of item.grants) {
+        for (const g of rawGrants) {
             if (isPlayer(g?.npcId)) continue;
-            if (!ids.has(g?.factId) || typeof g?.npcId !== 'string' || !g.npcId.trim() ||
+            const grantFactKey = normalizeLocalFactId(g?.factId);
+            if (!ids.has(grantFactKey) || typeof g?.npcId !== 'string' || !g.npcId.trim() ||
                 typeof g.quote !== 'string' || !g.quote.trim() || !quoteMatches(g.quote, g.npcId)) {
                 skippedGrants++;
                 warnings.push(`source ${i}: skipped grant for ${g?.npcId || '?'} (unmatched quote or npcId)`);
                 continue;
             }
-            const fact = grantFacts.get(ids.get(g.factId));
+            const fact = grantFacts.get(ids.get(grantFactKey));
             let issue = verifyGrant(g, fact);
             // A summary may reproduce the promise but embellish who saw it.
             // Check its claimed witness against the actual row, too.
-            if (!issue && s.book && trackedIds.has(g.factId)) {
+            if (!issue && s.book && trackedIds.has(grantFactKey)) {
                 const proof = evidenceFor(g.quote);
-                const basis = tracking.get(g.factId);
+                const basis = tracking.get(grantFactKey);
                 const direct = ['ACTOR', 'WITNESS'].includes(g.sourceType);
                 issue = !proof || !basis || proof.floor < basis.floor || (direct && proof.floor !== basis.floor)
                     ? '归档原楼无法核实约定或线索的获知依据' : npcGrantVerifier(proof.prose, graph)(g, fact);
@@ -1840,11 +1917,12 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 continue;
             }
             const basisFactIds = (Array.isArray(g.basisFactIds) ? g.basisFactIds : []).map(id => {
-                if (ids.has(id)) return ids.get(id);
+                const key = normalizeLocalFactId(id);
+                if (ids.has(key)) return ids.get(key);
                 if (typeof id === 'string' && hasKnownFact?.(g.npcId, id)) return id;
                 return undefined;
             });
-            if (g.sourceType === 'INFERRED' && (!basisFactIds.length || basisFactIds.some(id => !id || id === ids.get(g.factId)))) {
+            if (g.sourceType === 'INFERRED' && (!basisFactIds.length || basisFactIds.some(id => !id || id === ids.get(grantFactKey)))) {
                 skippedGrants++;
                 warnings.push('source ' + i + ': skipped inference for ' + g.npcId + ' (missing or invalid basis)');
                 continue;
@@ -1852,8 +1930,8 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             const learnedAtMsg = locate(g.quote);
             grants.push({
                 npcId: g.npcId,
-                factId: ids.get(g.factId),
-                ...(learnedAtMsg >= factFloors.get(g.factId) && { learnedAtMsg }),
+                factId: ids.get(grantFactKey),
+                ...(learnedAtMsg >= factFloors.get(grantFactKey) && { learnedAtMsg }),
                 sourceType: g.sourceType,
                 sourceNpc: g.sourceNpc,
                 distortedContent: ['HEARSAY', 'RUMOR_FALSE', 'INFERRED'].includes(g.sourceType) ? g.distortedContent : null,
@@ -1889,7 +1967,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                     stamp: s.stamp,
                     refs: s.refs,
                     book: s.book,
-                    ...(!s.book && item.noNewFacts === true && !item.facts.length && !item.grants.length &&
+                    ...(!s.book && item.noNewFacts === true && !item.facts.length && !rawGrants.length &&
                         [item.personaGrants, item.commitments].every(list => list === undefined ||
                             (Array.isArray(list) && !list.length)) && { noNewFacts: true }),
                     ...(Array.isArray(s.contributingBatches) && s.contributingBatches.length ? { contributingBatches: [...s.contributingBatches] } : {})

@@ -217,9 +217,13 @@
 }
 #eg-memory-panel .egm-recall-count .egm-ico { width:13px; height:13px; }
 #eg-memory-panel .egm-recall-count b { font-size:12px; color:var(--egm-kind-ink); }
+#eg-memory-panel .egm-memory-card.is-core {
+    border-color:color-mix(in srgb,var(--egm-warn,#d97706) 46%,var(--egm-line));
+    background:linear-gradient(135deg,color-mix(in srgb,var(--egm-warn,#d97706) 8%,transparent),var(--egm-glass) 58%);
+}
 #eg-memory-panel .egm-memory-actions {
     display:grid;
-    grid-template-columns:repeat(4,minmax(0,1fr));
+    grid-template-columns:repeat(5,minmax(0,1fr));
     width:auto;
     gap:3px;
     border-top:1px solid color-mix(in srgb,var(--egm-kind) 17%,transparent);
@@ -246,6 +250,10 @@
     white-space:nowrap;
     line-height:1.4;
     border-radius:6px;
+}
+#eg-memory-panel [data-tabpanel="memories"] .egm-memory-actions button.egm-btn-core.is-active {
+    color:var(--egm-warn,#d97706) !important;
+    font-weight:600;
 }
 #eg-memory-panel [data-tabpanel="memories"] .egm-memory-actions button.egm-btn-danger {
     color:var(--egm-danger) !important;

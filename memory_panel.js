@@ -835,7 +835,7 @@ function memoryCardHead(item, persona, isPersona = false) {
     const label = description && source && description !== source ? `${description} · ${source}` : description || source;
     const floor = Number(item.messageId ?? 0);
     const when = `第 ${floor} 楼` + (item.learnedAtMsg > floor ? `发生 · 第 ${item.learnedAtMsg} 楼获知` : '');
-    const details = [item.storyTime, item.isSecret && kind !== 'secret' && '秘密'].filter(Boolean);
+    const details = [item.isCore && '核心常驻', item.storyTime, item.isSecret && kind !== 'secret' && '秘密'].filter(Boolean);
     return `<div class="egm-memory-meta egm-memory-foot">
       <div class="egm-memory-origin">
         <span class="egm-memory-kind">${egIcon(memorySymbols[kind])}${escapeHtml(label)}</span>
@@ -1034,6 +1034,7 @@ function memoriesTabHtml() {
           </div>
           <div class="egm-filter-pills" role="group" aria-label="筛选记忆类型">
             <button type="button" class="egm-pill-btn ${memoryFilter === 'all' ? 'is-active' : ''}" data-action="setFilter" data-filter="all">全部</button>
+            <button type="button" class="egm-pill-btn ${memoryFilter === 'core' ? 'is-active' : ''}" data-action="setFilter" data-filter="core" data-memory-kind="core">${egIcon('star')}仅核心</button>
             <button type="button" class="egm-pill-btn ${memoryFilter === 'secret' ? 'is-active' : ''}" data-action="setFilter" data-filter="secret" data-memory-kind="secret">${egIcon('lock')}仅秘密</button>
             <button type="button" class="egm-pill-btn ${memoryFilter === 'rumor' ? 'is-active' : ''}" data-action="setFilter" data-filter="rumor" data-memory-kind="conflict">传闻 / 存疑</button>
             <button type="button" class="egm-pill-btn egm-add-fact-toggle" data-action="toggleAddFact" title="为当前角色手动补记一条记忆">${egIcon('plus')}记一条</button>
@@ -2298,7 +2299,8 @@ function roleKey(chatId, npc) {
 function editKey(item) {
     return JSON.stringify([item.factId, item.messageId, item.sourceStamp, item.swipe,
         item.learnedAtMsg, item.sourceType, item.sourceNpc, item.status,
-        item.content, item.distortedContent, item.isSecret]);
+        item.content, item.distortedContent, item.isSecret, Boolean(item.isCore),
+        item.entities || [], item.keywords || []]);
 }
 
 function rememberEditor() {
@@ -2307,6 +2309,8 @@ function rememberEditor() {
     role.edits.set(key, {
         content: box.querySelector('[data-edit-field="content"]').value,
         distortedContent: box.querySelector('[data-edit-field="distortedContent"]').value,
+        entities: box.querySelector('[data-edit-field="entities"]')?.value ?? '',
+        keywords: box.querySelector('[data-edit-field="keywords"]')?.value ?? '',
         isSecret: box.querySelector('[data-edit-field="isSecret"]').checked
     });
 }
@@ -2861,6 +2865,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         setNotice('这条记忆或所在分支已改变，旧草稿不会写入当前版本。', 'warn');
     }
     const items = sameList ? lastList.sorted : rawItems.filter(item => {
+        if (memoryFilter === 'core' && !item.isCore) return false;
         if (memoryFilter === 'secret' && !item.isSecret) return false;
         if (memoryFilter === 'rumor' && !item.distortedContent && !item.conflictRumor && item.sourceType !== 'HEARSAY' && item.sourceType !== 'RUMOR_FALSE') return false;
         if (!q) return true;
@@ -2871,6 +2876,8 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             item.shortId,
             item.factId,
             item.storyTime,
+            ...(Array.isArray(item.entities) ? item.entities : []),
+            ...(Array.isArray(item.keywords) ? item.keywords : []),
             sourceTypeLabel(item.sourceType, item.sourceNpc, inspector.persona)
         ].filter(Boolean).join(' ').toLowerCase();
         return haystack.includes(q);
@@ -2912,7 +2919,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             (item.status === 'partial' && !isDistorted) || (item.status === 'disputed' && !conflict);
         const isEditing = shownRole.editId === item.factId && shownRole.edit === editKey(item);
         if (isEditing) editItem = item;
-        return `<article class="egm-memory-card ${isEditing ? 'is-editing' : ''}" data-memory-kind="${memoryKind(item)}" data-fact-card="${escapeHtml(item.factId)}">
+        return `<article class="egm-memory-card ${isEditing ? 'is-editing' : ''}${item.isCore ? ' is-core' : ''}" data-memory-kind="${memoryKind(item)}" data-fact-card="${escapeHtml(item.factId)}">
           <div class="egm-memory-main">
             ${isEditing ? `<div class="egm-inline-edit-box" role="group" tabindex="-1" aria-label="编辑记忆">
               <div class="egm-profile-head">
@@ -2927,6 +2934,14 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
               <label class="egm-meta-field">
                 <span>${escapeHtml(selectedNpcId)} 的局部或失真版本（留空同上）</span>
                 <textarea rows="2" class="text_pole" data-edit-field="distortedContent" placeholder="留空表示无失真">${escapeHtml(item.distortedContent || '')}</textarea>
+              </label>
+              <label class="egm-meta-field">
+                <span>多跳实体词（逗号分隔，用于图谱关联跳转）</span>
+                <input type="text" class="text_pole" data-edit-field="entities" value="${escapeHtml((item.entities || []).join('，'))}" placeholder="如：码头，青铜钥匙">
+              </label>
+              <label class="egm-meta-field">
+                <span>检索关键词（逗号分隔，提升召回命中）</span>
+                <input type="text" class="text_pole" data-edit-field="keywords" value="${escapeHtml((item.keywords || []).join('，'))}" placeholder="如：暗格，约定">
               </label>
               <div class="egm-actions" style="justify-content:space-between;">
                 <label class="egm-checkbox-inline"><input type="checkbox" data-edit-field="isSecret" ${item.isSecret ? 'checked' : ''}> 秘密</label>
@@ -2944,6 +2959,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             ${conflict ? `<div class="egm-rumor-box egm-conflict-rumor"><span class="egm-badge egm-badge-conflict">冲突传言存疑</span> 来自 ${escapeHtml(personLabel(conflict.sourceNpc, inspector.persona) || '他人')}：${escapeHtml(conflict.distortedContent || '')}</div>` : ''}`}
           </div>
           ${isEditing ? '' : `<div class="egm-memory-actions">
+            <button class="menu_button egm-btn-sm egm-btn-core${item.isCore ? ' is-active' : ''}" type="button" data-action="toggleFactCore" data-fact-id="${escapeHtml(item.factId)}" data-is-core="${item.isCore ? '1' : '0'}" aria-pressed="${item.isCore ? 'true' : 'false'}" title="标为核心记忆：相关角色在场时常驻提示词顶部">${egIcon('star')}${item.isCore ? '核心' : '置顶'}</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="matrixFocusRole" data-npc-id="${escapeHtml(selectedNpcId)}" data-fact-id="${escapeHtml(item.factId)}" data-short-id="${escapeHtml(shortId)}">${egIcon('grid')}矩阵</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="editFact" data-fact-id="${escapeHtml(item.factId)}">${egIcon('edit')}编辑</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="revokeFact" data-fact-id="${escapeHtml(item.factId)}" aria-label="撤销知情" title="撤销该角色的知情">${egIcon('hide')}撤知情</button>
@@ -2957,6 +2973,10 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         const values = shownRole.edits.get(shownRole.edit) || editItem;
         box.querySelector('[data-edit-field="content"]').value = values.content || '';
         box.querySelector('[data-edit-field="distortedContent"]').value = values.distortedContent || '';
+        const entEl = box.querySelector('[data-edit-field="entities"]');
+        if (entEl) entEl.value = Array.isArray(values.entities) ? values.entities.join('，') : (values.entities || '');
+        const kwEl = box.querySelector('[data-edit-field="keywords"]');
+        if (kwEl) kwEl.value = Array.isArray(values.keywords) ? values.keywords.join('，') : (values.keywords || '');
         box.querySelector('[data-edit-field="isSecret"]').checked = Boolean(values.isSecret);
         visibleEditor = { role: shownRole, key: shownRole.edit, box };
     }
@@ -3792,6 +3812,10 @@ async function handleClick(event) {
             const content = String(card.querySelector('[data-edit-field="content"]')?.value || '').trim();
             const isSecret = Boolean(card.querySelector('[data-edit-field="isSecret"]')?.checked);
             const distorted = String(card.querySelector('[data-edit-field="distortedContent"]')?.value || '').trim();
+            const entInput = card.querySelector('[data-edit-field="entities"]');
+            const kwInput = card.querySelector('[data-edit-field="keywords"]');
+            const entities = entInput ? parseTagList(entInput.value) : undefined;
+            const keywords = kwInput ? parseTagList(kwInput.value) : undefined;
             if (!content) {
                 setNotice('记忆正文不能为空', 'warn');
                 return;
@@ -3801,11 +3825,18 @@ async function handleClick(event) {
                 const res = await actions.editFactAndNpcEdge(factId, editNpcId, {
                     content,
                     isSecret,
-                    distortedContent: distorted || null
+                    distortedContent: distorted || null,
+                    ...(entities !== undefined ? { entities } : {}),
+                    ...(keywords !== undefined ? { keywords } : {})
                 });
                 savedOk = Boolean(res?.ok);
             } else if (typeof actions?.updateFact === 'function') {
-                savedOk = Boolean(await actions.updateFact(factId, { content, isSecret }));
+                savedOk = Boolean(await actions.updateFact(factId, {
+                    content,
+                    isSecret,
+                    ...(entities !== undefined ? { entities } : {}),
+                    ...(keywords !== undefined ? { keywords } : {})
+                }));
             }
             if (!savedOk) {
                 setNotice('未能保存记忆修改：记忆任务运行中或聊天已切换', 'warn');
@@ -4579,6 +4610,18 @@ async function handleClick(event) {
             }
         } else if (action === 'saveNpcMeta') {
             await saveNpcMetaFromPanel();
+        } else if (action === 'toggleFactCore') {
+            const factId = button.dataset.factId;
+            const cur = button.dataset.isCore === '1';
+            if (!factId || !actions?.toggleFactCore) return;
+            const res = await actions.toggleFactCore(factId, !cur);
+            if (res?.ok) {
+                roleDetails.clear();
+                refreshMemoryPanel();
+                setNotice(res.isCore ? '⭐ 已标为核心记忆（常驻提示词顶部）' : '已取消核心记忆标记', 'ok');
+            } else {
+                setNotice('未能切换核心标记：记忆任务运行中或聊天已切换', 'warn');
+            }
         } else if (action === 'revokeFact') {
             const factId = button.dataset.factId;
             if (!selectedNpcId || !factId || !actions?.revokeNpcFact) return;

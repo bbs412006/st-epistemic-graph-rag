@@ -261,6 +261,96 @@ export function detectTransAmKernel(env = globalThis) {
     return readTransAmKernelState(env).active;
 }
 
+function getTransAmKernelObject(env = globalThis) {
+    try {
+        if (env?.__taCoreKernel__) return env.__taCoreKernel__;
+        if (env?.__twintailPlugin__) return env.__twintailPlugin__;
+    } catch { /* ignore */ }
+    try {
+        if (env?.window?.__taCoreKernel__) return env.window.__taCoreKernel__;
+        if (env?.window?.__twintailPlugin__) return env.window.__twintailPlugin__;
+    } catch { /* ignore */ }
+    try {
+        if (env?.window?.top?.__taCoreKernel__) return env.window.top.__taCoreKernel__;
+        if (env?.window?.top?.__twintailPlugin__) return env.window.top.__twintailPlugin__;
+    } catch { /* ignore cross-origin */ }
+    return null;
+}
+
+export function isTransAmPluginToolDisabled(env = globalThis) {
+    try {
+        const s = getTransAmKernelObject(env)?.getStatus?.()?.settings;
+        if (!s || typeof s !== 'object') return false;
+        return Boolean(
+            s.pluginEnabled === false ||
+            s.transAmMode === 'off' ||
+            s.externalPluginEnabled === false ||
+            (s.externalPluginPolicyMode === 'custom' && s.pluginToolTransport === 'off')
+        );
+    } catch {
+        return false;
+    }
+}
+
+let activeFetchBypassCount = 0;
+const savedBypassStates = new Map();
+
+function collectTwinTailFetchEntries(env) {
+    const entries = new Set();
+    const scopes = [];
+    try { if (env) scopes.push(env); } catch { /* ignore */ }
+    try { if (env?.window) scopes.push(env.window); } catch { /* ignore */ }
+    try { if (env?.window?.parent) scopes.push(env.window.parent); } catch { /* ignore */ }
+    try { if (env?.window?.top) scopes.push(env.window.top); } catch { /* ignore */ }
+
+    for (const scope of scopes) {
+        try {
+            let f = scope.fetch;
+            let hops = 0;
+            while (f && typeof f === 'function' && f.__twintailPlugin_fetch_v1__ && hops < 8) {
+                const marker = f.__twintailPlugin_fetch_v1__;
+                entries.add(marker);
+                hops++;
+                f = marker.original || marker.base;
+            }
+        } catch { /* ignore cross-origin */ }
+    }
+    return Array.from(entries);
+}
+
+export async function withTransAmFetchBypass(fn, env = globalThis) {
+    const entries = collectTwinTailFetchEntries(env);
+    activeFetchBypassCount++;
+    try {
+        for (const entry of entries) {
+            if (!savedBypassStates.has(entry)) {
+                savedBypassStates.set(entry, Boolean(entry.bypass));
+            }
+            entry.bypass = true;
+        }
+        return await fn();
+    } finally {
+        activeFetchBypassCount--;
+        if (activeFetchBypassCount <= 0) {
+            activeFetchBypassCount = 0;
+            for (const [entry, orig] of savedBypassStates.entries()) {
+                entry.bypass = orig;
+            }
+            savedBypassStates.clear();
+        }
+    }
+}
+
+export function resolveDirectFetch(fetchFn = globalThis.fetch) {
+    let fn = fetchFn;
+    let hops = 0;
+    while (typeof fn?.__twintailPlugin_fetch_v1__?.original === 'function' && hops < 8) {
+        fn = fn.__twintailPlugin_fetch_v1__.original;
+        hops++;
+    }
+    return typeof fn === 'function' ? fn : fetchFn;
+}
+
 function normalizeImportedBaseUrl(rawUrl) {
     const raw = String(rawUrl || '').trim();
     if (!raw) return '';
@@ -473,7 +563,7 @@ async function runWithAbortAndTimeout(fn, { signal, timeoutMs, timeoutMessage })
     let onAbort;
     const abortPromise = new Promise((_, reject) => {
         onAbort = () => {
-            if (guard.isTimedOut()) reject(new Error(timeoutMessage));
+            if (guard.isTimedOut()) reject(Object.assign(new Error(timeoutMessage), { code: 'TIMEOUT' }));
             else reject(createAbortError('已停止生成'));
         };
         if (activeSignal.aborted) onAbort();
@@ -483,7 +573,7 @@ async function runWithAbortAndTimeout(fn, { signal, timeoutMs, timeoutMessage })
     try {
         return await Promise.race([rawPromise, abortPromise]);
     } catch (error) {
-        if (guard.isTimedOut()) throw new Error(timeoutMessage);
+        if (guard.isTimedOut()) throw Object.assign(new Error(timeoutMessage), { code: 'TIMEOUT' });
         if (guard.isAborted()) throw createAbortError('已停止生成');
         throw error;
     } finally {
@@ -619,6 +709,19 @@ function extractChoiceText(data, requireComplete = false) {
         (typeof data?.content === 'string' ? data.content : '')
     ).trim();
     if (text) return finalText(text);
+    const rawToolArgs = msg?.tool_calls?.[0]?.function?.arguments ?? msg?.function_call?.arguments;
+    if (typeof rawToolArgs === 'string' && rawToolArgs.trim()) {
+        const trimmedArgs = rawToolArgs.trim();
+        try {
+            const parsed = JSON.parse(trimmedArgs);
+            if (typeof parsed?.content === 'string' && parsed.content.trim()) return finalText(parsed.content.trim());
+            if (typeof parsed?.response === 'string' && parsed.response.trim()) return finalText(parsed.response.trim());
+            if (parsed?.response && typeof parsed.response === 'object') return finalText(JSON.stringify(parsed.response));
+            if (Array.isArray(parsed?.items)) return finalText(JSON.stringify(parsed));
+        } catch {
+            return finalText(trimmedArgs);
+        }
+    }
     const reasoning = (
         extractTextFromParts(msg?.reasoning_content) ||
         extractTextFromParts(msg?.reasoning) ||
@@ -665,10 +768,10 @@ function extractGoogleText(data) {
     }
 
     if (finishReason === 'MAX_TOKENS') {
-        throw new Error('模型输出达到上限被截断，未返回有效正文，请提高最大输出长度或缩小批次后重试');
+        throw Object.assign(new Error('模型输出达到上限被截断，未返回有效正文，请提高最大输出长度或缩小批次后重试'), { code: 'MODEL_OUTPUT_LIMIT' });
     }
 
-    throw new Error('API 未返回文本');
+    throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
 }
 
 async function readProviderResponse(response, info) {
@@ -693,7 +796,8 @@ async function compatibleRequest(kind, config, payload, keyOverride, signal, inf
     noteModel(info, config.model, key);
     const apiRoot = buildApiRootUrl(config.baseUrl, 'openai');
     const url = apiRoot + (kind === 'vector' ? '/embeddings' : '/chat/completions');
-    const response = await fetch(url, {
+    const directFetch = resolveDirectFetch();
+    const response = await directFetch(url, {
         method: 'POST', credentials: 'omit', redirect: 'error',
         ...(signal ? { signal } : {}),
         headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) },
@@ -707,7 +811,8 @@ async function googleRequest(kind, config, endpointPath, payload, keyOverride, s
     noteModel(info, config.model, key);
     const apiRoot = buildApiRootUrl(config.baseUrl, 'google');
     const url = apiRoot + endpointPath;
-    const response = await fetch(url, {
+    const directFetch = resolveDirectFetch();
+    const response = await directFetch(url, {
         method: 'POST', credentials: 'omit', redirect: 'error',
         ...(signal ? { signal } : {}),
         headers: { 'Content-Type': 'application/json', ...(key ? { 'x-goog-api-key': key } : {}) },
@@ -730,6 +835,7 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
     const timeoutSec = Math.max(1, Math.round((Number(timeoutMs) || 30000) / 1000));
 
     return await runWithAbortAndTimeout(async activeSignal => {
+        const directFetch = resolveDirectFetch();
         const seen = new Map();
         if (format === 'google') {
             const seenTokens = new Set();
@@ -738,7 +844,7 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
                 const query = pageToken
                     ? `?pageSize=200&pageToken=${encodeURIComponent(pageToken)}`
                     : '?pageSize=200';
-                const response = await fetch(`${apiRoot}/models${query}`, {
+                const response = await directFetch(`${apiRoot}/models${query}`, {
                     method: 'GET',
                     credentials: 'omit',
                     redirect: 'error',
@@ -773,7 +879,7 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
                 pageToken = nextToken;
             }
         } else {
-            const response = await fetch(`${apiRoot}/models`, {
+            const response = await directFetch(`${apiRoot}/models`, {
                 method: 'GET',
                 credentials: 'omit',
                 redirect: 'error',
@@ -880,9 +986,24 @@ function bindTavernThinking(ctx, opts, info, level) {
     return () => bus.removeListener(event, apply);
 }
 
+const EMPTY_GENERATION_ERR_RE = /no message generated|empty response|empty message|empty completion|no content generated/i;
+
+function normalizeEmptyGenerationError(err, label = '酒馆主接口') {
+    if (!err || err.name === 'AbortError' || err.code === 'TIMEOUT') return err;
+    const origMsg = String(err?.message || err || '').trim();
+    if (!origMsg || !EMPTY_GENERATION_ERR_RE.test(origMsg)) return err;
+    const detail = /^no message generated$/i.test(origMsg) ? 'No message generated' : origMsg;
+    const wrapped = new Error(`${label}未生成文本（${detail}：可能触发安全拦截、思考链占满输出或上游空返回）`);
+    wrapped.code = 'EMPTY_OUTPUT';
+    wrapped.rawMessage = err.rawMessage || origMsg;
+    if (err.status !== undefined) wrapped.status = err.status;
+    wrapped.cause = err;
+    return wrapped;
+}
+
 export async function generateSummary(config, {
     systemPrompt = '', prompt = '', responseLength, signal, timeoutMs = 300000, requireComplete = false,
-    graphBuild = false, kind, diagnostics
+    graphBuild = false, kind, diagnostics, bypassTransAmFetch
 } = {}, ctx = {}, keyOverride) {
     // Only explicitly scoped calls use thinking overrides. A shared analysis
     // connection uses the summary key namespace with its own generation options.
@@ -896,6 +1017,8 @@ export async function generateSummary(config, {
     responseLength = normalized.maxOutputTokens ?? responseLength;
     const hasExplicitLength = hasExplicitResponseLength(responseLength);
     const timeoutSec = Math.max(1, Math.round((Number(timeoutMs) || 300000) / 1000));
+    const shouldBypassFetch = bypassTransAmFetch === true || (bypassTransAmFetch !== false && isTransAmPluginToolDisabled());
+    const runMaybeBypass = fn => (shouldBypassFetch ? withTransAmFetchBypass(fn) : fn());
     if (diagnostics) {
         diagnostics.protocol = normalized.mode === 'openai-compatible' ? resolveProviderApiFormat(normalized) : normalized.mode;
         diagnostics.limit = hasExplicitLength ? responseLength : null;
@@ -912,12 +1035,14 @@ export async function generateSummary(config, {
         let content;
         try {
             content = await runWithAbortAndTimeout(
-                () => ctx.generateRaw(rawOpts),
+                () => runMaybeBypass(() => ctx.generateRaw(rawOpts)),
                 { signal, timeoutMs, timeoutMessage: `酒馆主接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或反代超时设置` }
             );
+        } catch (err) {
+            throw normalizeEmptyGenerationError(err, '酒馆主接口');
         } finally { unbind?.(); }
         if (typeof content !== 'string' || !content.trim()) {
-            throw new Error('酒馆主接口返回为空（可能上游超时或思考链占满输出）');
+            throw Object.assign(new Error('酒馆主接口返回为空（可能上游超时或思考链占满输出）'), { code: 'EMPTY_OUTPUT' });
         }
         return finalText(content);
     }
@@ -933,19 +1058,24 @@ export async function generateSummary(config, {
             const source = ctx.CONNECT_API_MAP?.[profile?.api]?.source || profile?.api;
             overrides = hostThinkingOptions(source, profile?.model, profile?.['api-url'], diagnostics, normalized.thinkingLevel, maxTokens);
         }
-        const result = await runWithAbortAndTimeout(
-            effectiveSignal => service.sendRequest(
-                normalized.profileId,
-                [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
-                maxTokens,
-                { includePreset: false, includeInstruct: false, stream: false, signal:effectiveSignal },
-                overrides ?? effectiveSignal
-            ),
-            { signal, timeoutMs, timeoutMessage: `连接档请求等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度` }
-        );
+        let result;
+        try {
+            result = await runWithAbortAndTimeout(
+                effectiveSignal => runMaybeBypass(() => service.sendRequest(
+                    normalized.profileId,
+                    [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
+                    maxTokens,
+                    { includePreset: false, includeInstruct: false, stream: false, signal:effectiveSignal },
+                    overrides ?? effectiveSignal
+                )),
+                { signal, timeoutMs, timeoutMessage: `连接档请求等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度` }
+            );
+        } catch (err) {
+            throw normalizeEmptyGenerationError(err, '连接档');
+        }
         const content = typeof result === 'string' ? result : result?.content;
         noteProviderReply(diagnostics, result);
-        if (typeof content !== 'string' || !content.trim()) throw new Error('连接档未返回文本');
+        if (typeof content !== 'string' || !content.trim()) throw Object.assign(new Error('连接档未返回文本'), { code: 'EMPTY_OUTPUT' });
         return finalText(content);
     }
 
@@ -987,7 +1117,7 @@ export async function generateSummary(config, {
         { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
     );
     const text = extractChoiceText(data, requireComplete);
-    if (typeof text !== 'string' || !text.trim()) throw new Error('API 未返回文本');
+    if (typeof text !== 'string' || !text.trim()) throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
     return text;
 }
 

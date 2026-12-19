@@ -247,6 +247,7 @@ export async function bootHarness({ chatId = 'chat-A', bookName = '', bookData =
         ...personaLink,
         importGraphJsonImpl: graphIo.importGraphJson,
         exportGraphJsonImpl: graphIo.exportGraphJson,
+        buildExportFilename: graphIo.buildExportFilename,
         createMemoryLogStore,
         mountMemoryWand: (a) => { wandActions = a; return uiSandbox.mountMemoryWand(a); },
         refreshMemoryPanel: () => uiSandbox.refreshMemoryPanel(),
