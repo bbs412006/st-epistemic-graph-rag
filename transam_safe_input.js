@@ -48,7 +48,7 @@ export function patchSafeInput(source) {
     const matches = [...source.matchAll(/^    function prepareRequest\([^\n]*\) \{[\s\S]*?\n    \}/gm)];
     if (matches.length !== 1) return source;
     const [fn] = matches[0];
-    if (!['75363:35daecab','77959:4aec376c','77971:1a2d8014'].includes(fingerprint(fn.replaceAll('\r\n', '\n'))) || fn.split(hook).length!==2) return source;
+    if (!['75363:35daecab','77959:4aec376c','77971:1a2d8014','78479:89525428'].includes(fingerprint(fn.replaceAll('\r\n', '\n'))) || fn.split(hook).length!==2) return source;
     const eol = fn.includes('\r\n') ? '\r\n' : '\n';
     const helper = restoreHaroInputTail.toString().replaceAll('\r\n', '\n').split('\n').join(eol + '    ');
     const guarded = [

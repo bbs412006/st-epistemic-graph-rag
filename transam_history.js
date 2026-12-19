@@ -43,7 +43,7 @@ export function upgradePlaySafety(preset) {
         [patchSafeKernel, patchSafeInput, patchOldAssistantCleanup], ['haro-safe-kernel','haro-safe-input','haro-old-assistant']);
     update('34a14cc1-d883-4f43-ac3f-5bb7ffcd7821', '续写', [patchSafeContinue], ['safe-continue']);
     // X003 now only retires the old tool. Leave its cleanup intact.
-    if (!['1.5.1.16', '1.6.0.9'].includes(preset.extensions.transam_console.presetVersion))
+    if (!['1.5.1.16', '1.6.0.9', '1.6.0.18'].includes(preset.extensions.transam_console.presetVersion))
         update('634f3578-30a4-405a-a958-1f7aa2787835', '抽签', [patchSafeDraw], ['safe-draw']);
     update('a6fb9e65-0bbd-4a2e-b079-cb3460e20550', '关系面板', [patchSafeRelations], ['haro-safe-relations']);
     if (patchSafeRegex(preset)) changed = true;
@@ -54,7 +54,7 @@ export function upgradePlaySafety(preset) {
 // known anchors. No evaluation of imported scripts, uploads or preset activation.
 const RULE_ID = 'e149c0de-4f2a-4b8d-9c11-7a6e5d4c0149';
 const STOCK_HASH = 'ab2529f526a30bff9a6f250e6eb81e415d66cc790a59c7f98d21a4ad14877de2';
-const VERSIONS = ['1.5.0.4', '1.5.0.9', '1.5.1.16', '1.6.0.9'];
+const VERSIONS = ['1.5.0.4', '1.5.0.9', '1.5.1.16', '1.6.0.9', '1.6.0.18'];
 const marker = '/* haro-bridge v1 P19-recent-narrative */';
 export { HISTORY_NOTE_REGEX };
 export const SUMMARY_GRAPH_REGEX = /<((?:ta|tw)_graph_delta|graph_op)(?=\s|\/?>)[^>]*?(?:\/>|>[\s\S]*?(?:<\/\1\s*>|$))/gi;
@@ -133,8 +133,8 @@ function patchHistoryScript(source) {
 // digest of the unescaped stock findRegex so user edits remain untouched.
 export function patchHistoryHandoff(preset, sha256) {
     const ext = preset?.extensions;
-    if (!VERSIONS.includes(ext?.transam_console?.presetVersion)) throw new Error('仅支持 TRANS-AM 1.5.0.4、1.5.0.9、1.5.1.16 和 1.6.0.9 的 Haro 版。');
-    const nativeDice = ['1.5.1.16', '1.6.0.9'].includes(ext.transam_console.presetVersion);
+    if (!VERSIONS.includes(ext?.transam_console?.presetVersion)) throw new Error('仅支持 TRANS-AM 1.5.0.4、1.5.0.9、1.5.1.16、1.6.0.9 和 1.6.0.18 的 Haro 版。');
+    const nativeDice = ['1.5.1.16', '1.6.0.9', '1.6.0.18'].includes(ext.transam_console.presetVersion);
     const modern = nativeDice || ext.transam_console.presetVersion === '1.5.0.9';
     const entries = ext.tavern_helper?.scripts;
     const histories = Array.isArray(entries) && entries.filter(s =>

@@ -54,7 +54,7 @@ test('动态前缀、相邻正文、盲抽和图谱的读取边界一致，不�
 
 only('作者版升级和二次升级，原生抽签、历史窗口、归档、调度、正则和自定义脚本共存',async()=>{
     const ver=merged.extensions.transam_console.presetVersion;
-    assert.ok(['1.5.1.16','1.6.0.9'].includes(ver),ver);
+    assert.ok(['1.5.1.16','1.6.0.9','1.6.0.18'].includes(ver),ver);
     assert.equal(scripts.length,6);
     for(const source of scripts)new vm.Script(source);
     assert.ok(scripts[0].includes('P26-public-recaps'));
@@ -91,10 +91,10 @@ only('作者版升级和二次升级，原生抽签、历史窗口、归档、�
     const safe=await upgradeHistoryFile(JSON.stringify(derived));
     assert.equal(safe.nativeDiceReady,false);
     assert.equal(JSON.parse(safe.json).extensions.tavern_helper.scripts[5].content,derived.extensions.tavern_helper.scripts[5].content);
-    if (ver === '1.6.0.9') {
+    if (ver === '1.6.0.9' || ver === '1.6.0.18') {
         const tc = merged.extensions.transam_console;
         const tp = tc.tierPacks;
-        assert.ok(tp.commonHE, '1.6.0.9 must retain commonHE tierPack');
+        assert.ok(tp.commonHE, `${ver} must retain commonHE tierPack`);
         assert.deepEqual(tc.epistemicGateByTier, { '4H': true, 'HE': true, '4N': true, '4C': true });
         assert.deepEqual(tc.breakArmorGearByTier, { '4H': 'g2', 'HE': 'g1', '4N': 'g2', '4C': 'g2' });
         assert.equal(tc.restateShare, 'AUTO');
@@ -106,7 +106,15 @@ only('作者版升级和二次升级，原生抽签、历史窗口、归档、�
         assert.doesNotMatch(tp.override4N['ta-cot-brief'], /消耗R1=\d+/);
         assert.ok(tp.common4H4N['ta-4h-deep-execution'].includes('HARO DELTA MARGIN:'));
         assert.ok(!tp.common4H4N['ta-4h-deep-execution'].includes('before <ta_resolve>'));
+        assert.ok(scripts[4].includes('P13a-norm-conflict'));
         assert.ok(scripts[4].includes('P13k-managed-skip-haro'));
+        if (ver === '1.6.0.18') {
+            assert.ok(tp.override4N['ta-output-contract'].includes('HARO SLOT 8:'), '1.6.0.18 override4N ta-output-contract must include HARO SLOT 8');
+            assert.ok(!tp.override4N['ta-output-contract'].includes('before <ta_resolve>'));
+            assert.ok(scripts[4].includes('isOfficialFactoryPromptContent'));
+            assert.ok(scripts[5].includes('ta_kernel_turn_strict_channels_v1'));
+            assert.ok(scripts[5].includes('skipInputToolOnly'));
+        }
         const mainOrder = merged.prompt_order.find(o => o.character_id === 100001).order;
         const enabledIds = new Set(mainOrder.filter(x => x.enabled).map(x => x.identifier));
         const chars4H = merged.prompts.filter(p => enabledIds.has(p.identifier) && !p.marker)

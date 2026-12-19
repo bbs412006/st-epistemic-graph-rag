@@ -133,7 +133,7 @@ export function patchDiceMigration(source) {
                 "    if (snapshot.promptOrderEnabled['ta-decision-tool'] === true) map['ta-reaction-dice-pool'] = true;",
                 ''
             ].join('\n'))],
-        ensurePresetUserPrefsMigrated:[['24243:ca940ee','25176:640b0b70'],fn => fn.replace(
+        ensurePresetUserPrefsMigrated:[['24243:ca940ee','25176:640b0b70','24963:2ddd9778'],fn => fn.replace(
             /    let hasDiceSubApiStore = false;[\s\S]*?(?=    if \(newOrder\) \{)/,
             [
                 '    if (oldDecisionToolEnabled) {',

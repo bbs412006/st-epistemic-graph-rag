@@ -8,7 +8,7 @@ const P=process.env.TRANSAM_FILE,repo=path.resolve(process.env.HARO_DIR)
 const {rowData,missingFoldedOriginal}=await import(pathToFileURL(repo+'/backfill.js'))
 const read=f=>JSON.parse(fs.readFileSync(f,'utf8').replace(/^\uFEFF/,''));
 const p=read(P),scripts=p.extensions.tavern_helper.scripts.map(s=>s.content)
-const nativeDice=['1.5.1.16','1.6.0.9'].includes(p.extensions.transam_console.presetVersion);
+const nativeDice=['1.5.1.16','1.6.0.9','1.6.0.18'].includes(p.extensions.transam_console.presetVersion);
 const hasHE=Boolean(p.extensions.transam_console.tierPacks?.commonHE);
 const allTiers=hasHE?['4H','HE','4N','4C','4H']:['4H','4N','4C','4H'];
 for (const [i,tag] of [[0,'P24-folded-history'],nativeDice?[5,'P35-haro-native-dice']:[2,'P24-draw-feedback'],[4,'P24-history-console'],[5,'preserve-continued-segments']]) assert.ok(scripts[i].includes(tag),tag+' 补丁未加载');

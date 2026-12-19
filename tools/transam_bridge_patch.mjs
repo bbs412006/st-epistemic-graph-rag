@@ -86,7 +86,7 @@ function verifyScriptSyntax(code, filename) {
 export function applyHaroGateSettings(preset, previous, previousTier, version) {
     const ext = preset.extensions.transam_console;
     const legacy = /^1\.5\.0\.[0-6]$/.test(String(version || ''));
-    const tiers = ext.tierPacks?.commonHE || ext.presetVersion === '1.6.0.9' ? ['4H', 'HE', '4N', '4C'] : ['4H', '4N', '4C'];
+    const tiers = ext.tierPacks?.commonHE || ['1.6.0.9', '1.6.0.18'].includes(ext.presetVersion) ? ['4H', 'HE', '4N', '4C'] : ['4H', '4N', '4C'];
     const gate = {};
     for (const tier of tiers) {
         const from = tier === '4C' && previousTier === '4A' ? '4A' : tier;
@@ -136,7 +136,7 @@ export function patchTransAmPreset(rawPreset) {
     const tp = tc.tierPacks || {};
 
     // ---------- P1: 新增 ta-haro-memory 条目（不进 tierPacks，默认关，检测到 __haroMemory__ 自动开） ----------
-    const nativeDice = ['1.5.1.16', '1.6.0.9'].includes(tc.presetVersion);
+    const nativeDice = ['1.5.1.16', '1.6.0.9', '1.6.0.18'].includes(tc.presetVersion);
     const modern = nativeDice || tc.presetVersion === '1.5.0.9';
     const joint = modern || tc.presetVersion === '1.5.0.4';
     if (tc.presetVariant === 'archive-4a') throw Error('此文件为独立 4A 停更归档，请使用三合一主线预设。');
@@ -212,7 +212,7 @@ export function patchTransAmPreset(rawPreset) {
         let ch = false;
         const r0 = upgradeBeforeClosingTag(p.content, '</ta_rule_output_contract>', p2LegacyRe, p2Marker, p2Add, 'P2:main');
         p.content = r0.text; ch ||= r0.changed;
-        for (const packName of ['common4H4N', 'commonHE', 'common4A4C', 'override4A']) {
+        for (const packName of ['common4H4N', 'commonHE', 'override4N', 'common4A4C', 'override4A']) {
             if (typeof tp[packName]?.['ta-output-contract'] === 'string') {
                 const rp = upgradeBeforeClosingTag(tp[packName]['ta-output-contract'], '</ta_rule_output_contract>', p2LegacyRe, p2Marker, p2Add, `P2:${packName}`);
                 tp[packName]['ta-output-contract'] = rp.text; ch ||= rp.changed;
@@ -264,7 +264,7 @@ export function patchTransAmPreset(rawPreset) {
         let ch = false;
         const r0 = appendBeforeClosingTag(p.content, '</ta_rule_character_continuity>', p5Marker, p5Add, 'P5:main');
         p.content = r0.text; ch ||= r0.changed;
-        for (const packName of ['common4H4N', 'commonHE', 'common4A4C', 'override4A']) {
+        for (const packName of ['common4H4N', 'commonHE', 'override4N', 'common4A4C', 'override4A']) {
             if (typeof tp[packName]?.['ta-character-continuity'] === 'string') {
                 const rp = appendBeforeClosingTag(tp[packName]['ta-character-continuity'], '</ta_rule_character_continuity>', p5Marker, p5Add, `P5:${packName}`);
                 tp[packName]['ta-character-continuity'] = rp.text; ch ||= rp.changed;
@@ -632,10 +632,13 @@ export function patchTransAmPreset(rawPreset) {
 
         // P13: 适配 v1.5.0.0+ / v1.5.0.1+ 缝合与设置迁移助手（防假冲突弹窗、防覆盖托管开关、保留联调尾部规则行、首启零竞态）
         if (c.includes('ensurePresetUserPrefsMigrated') && c.includes('normalizePromptForConflictCheck')) {
+            const p13aAnchorNew = `  return norm.trim();\n}\n\nfunction isOfficialFactoryPromptContent(`;
+            const p13aAnchorOld = `  return norm.trim();\n}\n\nconst TA_STITCH_SECRET_KEY_RX`;
+            const p13aAnchor = c.includes(p13aAnchorNew) ? p13aAnchorNew : p13aAnchorOld;
             const r13a = replaceOnce(
                 c,
-                `  return norm.trim();\n}\n\nconst TA_STITCH_SECRET_KEY_RX`,
-                `  /* ${PATCH_TAG} P13a-norm-conflict */\n  norm = norm.replace(/^[ \\t]*(?:HARO SLOT 8:|HARO TAIL ⑦\\+|HARO DELTA MARGIN:|HARO CONTINUE:|HARO KNOWLEDGE AUTHORITY:)[^\\r\\n]*\\r?\\n?/gm, '');\n  return norm.trim();\n}\n\nconst TA_STITCH_SECRET_KEY_RX`,
+                p13aAnchor,
+                `  /* ${PATCH_TAG} P13a-norm-conflict */\n  norm = norm.replace(/^[ \\t]*(?:HARO SLOT 8:|HARO TAIL ⑦\\+|HARO DELTA MARGIN:|HARO CONTINUE:|HARO KNOWLEDGE AUTHORITY:)[^\\r\\n]*\\r?\\n?/gm, '');\n` + p13aAnchor,
                 `${PATCH_TAG} P13a-norm-conflict`,
                 'P13a:console-stitch-norm'
             );

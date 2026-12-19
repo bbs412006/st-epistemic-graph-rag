@@ -33,7 +33,7 @@ const nativeMainline = {
     'ta-writing-brief': {'2275:605acb24':'4H'},
     'ta-cot-brief': {'2187:1be72d11':'shared', '2333:f9d90d32':'4N'},
 };
-const nativeVersion = version => ['1.5.1.16','1.6.0.9'].includes(version);
+const nativeVersion = version => ['1.5.1.16','1.6.0.9','1.6.0.18'].includes(version);
 const modernVersion = version => version === '1.5.0.9' || nativeVersion(version);
 
 // The host expands these four slots in the original turn. Keep the whole
