@@ -44,6 +44,16 @@ function getEntryKeys(entry) {
     return out;
 }
 
+export function resolveLorePlaceholders(text, { userName = '', charName = '' } = {}) {
+    let out = String(text ?? '');
+    if (!out) return '';
+    const user = String(userName || '').trim();
+    const char = String(charName || '').trim();
+    if (user) out = out.replace(/\{\{\s*user\s*\}\}|<USER>/gi, () => user);
+    if (char) out = out.replace(/\{\{\s*char\s*\}\}|<(?:CHAR|BOT)>/gi, () => char);
+    return out;
+}
+
 export function isMechanismLoreEntry(entry) {
     if (!entry || typeof entry !== 'object') return true;
     if (entry.disable === true || entry.enabled === false) return true;

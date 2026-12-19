@@ -102,6 +102,7 @@ import {
 import {
     collectCharacterLoreEntries,
     matchLoreEntriesForNpc,
+    resolveLorePlaceholders,
     heuristicExtractProfileFromLore,
     buildLoreProfileMessages,
     parseLoreProfileResponse,
@@ -651,6 +652,7 @@ function generationStats(trace, source = '', reason = '') {
         reason,
         trace.openingNote,
         trace.flowNote,
+        trace.verifyNote,
         ...(trace.timeouts || []),
         '已观察耗时 ' + duration(Math.max(0, now - trace.start)),
         ...Object.entries(times).filter(([stage]) => stage !== 'after' || source)
@@ -943,13 +945,21 @@ async function syncNpcProfileFromLore(chatId, npcId, { shared = null, floorIndex
         ? (extractQueryFloorText({ is_user: Boolean(ctx.chat?.[floorIndex]?.is_user), mes: rawMsg }, currentStoryFilter(s), floorIndex)?.text || '')
         : '';
 
+    const loreUserName = String(ctx?.name1 || '').trim();
+    const rawLoreCharName = String(ctx?.name2 || '').trim();
+    const loreCharName = rawLoreCharName && !looksLikeCardTitleLabel(rawLoreCharName) ? rawLoreCharName : '';
+    const resolvedLoreText = resolveLorePlaceholders(match.combinedText, {
+        userName: loreUserName,
+        charName: loreCharName
+    });
+
     let extracted = null;
     const {kind, config} = analysisProvider(s);
     const canUseSubApi = config.mode !== 'tavern';
     if (canUseSubApi && (force || !inheritPaused(s))) {
         if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
         try {
-            const msgs = buildLoreProfileMessages(npc.name || resolved, npc.aliases || [], encounterText, match.combinedText);
+            const msgs = buildLoreProfileMessages(npc.name || resolved, npc.aliases || [], encounterText, resolvedLoreText);
             const loreSys = buildBackfillSystemPrompt(msgs[0].content, {
                 mode: config.mode,
                 customSystemPrefix: config.customSystemPrefix || ''
@@ -973,7 +983,17 @@ async function syncNpcProfileFromLore(chatId, npcId, { shared = null, floorIndex
     const partial = entries.incomplete || (canUseSubApi && !extracted);
     if (!extracted) {
         if (partial) traceFlow('fallback',floorIndex,{},true);
-        extracted = heuristicExtractProfileFromLore(npc.name || resolved, match.combinedText);
+        extracted = heuristicExtractProfileFromLore(npc.name || resolved, resolvedLoreText);
+    }
+    if (extracted && (loreUserName || loreCharName)) {
+        for (const field of ['role', 'appearance', 'status', 'publicTraits', 'privateTraits']) {
+            if (typeof extracted[field] === 'string' && extracted[field]) {
+                extracted[field] = resolveLorePlaceholders(extracted[field], {
+                    userName: loreUserName,
+                    charName: loreCharName
+                });
+            }
+        }
     }
 
     const res = await enqueueGraphWrite(chatId, async () => {
@@ -4258,6 +4278,60 @@ function discardStalePrompt(data, ctx, epoch, reason = perspectiveChanged, captu
     refreshMemoryPanel();
 }
 
+const HOST_MACRO_RE = /\{\{[\s\S]*?\}\}|<(?:USER|BOT|CHAR|GROUP|CHARIFNOTGROUP)>/i;
+
+// SillyTavern's getExtensionPrompt() trims each extension prompt and passes it
+// through substituteParams(). Mirror that exact host transform before injecting
+// and snapshotting so macros like {{user}} in stored profiles/facts never cause
+// false-negative delivery verification or skip downstream prompt passes.
+function resolveHostExtensionPrompt(text, ctx) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return '';
+    if (!HOST_MACRO_RE.test(trimmed)) return trimmed;
+    const sub = typeof ctx?.substituteParams === 'function'
+        ? ctx.substituteParams
+        : (typeof hostScript?.substituteParams === 'function' ? hostScript.substituteParams : null);
+    if (sub) {
+        try {
+            const expanded = sub(trimmed);
+            if (typeof expanded === 'string' && expanded.trim()) return expanded.trim();
+        } catch { /* keep trimmed */ }
+    }
+    return trimmed;
+}
+
+function resolveHostMacroLine(line, ctx) {
+    if (typeof line !== 'string' || !HOST_MACRO_RE.test(line)) return line;
+    return resolveHostExtensionPrompt(line, ctx);
+}
+
+function diagnoseUnverifiedMemory(data, systems, parts, ownMemory) {
+    if (!ownMemory) return '';
+    const hasMarker = text => text.includes(HARO_MEMORY_MARKER) || text.includes('<epistemic_long_term_memory');
+    const dupCount = parts.reduce((max, part) => {
+        if (!part) return max;
+        let count = 0;
+        for (const text of systems) {
+            let idx = text.indexOf(part);
+            while (idx >= 0) {
+                count++;
+                idx = text.indexOf(part, idx + part.length);
+            }
+        }
+        return Math.max(max, count);
+    }, 0);
+    if (dupCount > 1) {
+        return '未能核对原因：system 消息中检测到多份相同记忆块（未唯一匹配）';
+    }
+    if (systems.some(hasMarker)) {
+        return '未能核对原因：system 消息中存在哈罗记忆块，但内容与注入原文不一致（可能被宏替换、正则或其它扩展改写）';
+    }
+    if (data.messages.some(m => m?.role !== 'system' && hasMarker(outgoingText(m)))) {
+        return '未能核对原因：哈罗记忆块位于非 system 消息中（可能被预设或插件转换了角色）';
+    }
+    return '未能核对原因：最终请求中未找到哈罗记忆块（可能被上下文上限裁剪或其它插件移除）';
+}
+
 /* ---------------------------- 拦截器 ------------------------------ */
 // A truncated reasoning prefix and a separate, complete reasoning block
 // can otherwise consume the whole story between them. Recover only a
@@ -5201,8 +5275,8 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         const shouldInjectPerspective = s.speakerMode === 'manual' || Boolean(context.groupId) || graph.npcs.has(resolvedNpc);
         if (shouldInjectPerspective) perspective = graph.perspectiveFor(resolvedNpc);
     }
-    const perspectiveText = [perspective, recentNarrativeFloors.size
-        ? writerBoundary(recentRows, sceneAudience || [], isSceneMode ? '' : resolvedNpc) : ''].filter(Boolean).join('\n');
+    const perspectiveText = resolveHostExtensionPrompt([perspective, recentNarrativeFloors.size
+        ? writerBoundary(recentRows, sceneAudience || [], isSceneMode ? '' : resolvedNpc) : ''].filter(Boolean).join('\n'), context);
     if (perspectiveText) setExtensionPrompt(PERSPECTIVE_TAG, perspectiveText, extension_prompt_types.IN_CHAT, 1);
 
     let injectedBuildText = '';
@@ -5299,7 +5373,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         // 首轮尚未建图时不执行召回与记忆注入，等待首条回复到达后依次建图 #0 与本楼
     } else if (isSceneMode) {
         if (scenePrompt) {
-            injectedMemoryText = stripPrivatePanels(scenePrompt);
+            injectedMemoryText = resolveHostExtensionPrompt(stripPrivatePanels(scenePrompt), context);
             setExtensionPrompt(PROMPT_TAG, injectedMemoryText, extension_prompt_types.IN_CHAT, 1);
         }
     } else if (
@@ -5349,10 +5423,22 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         if (emittedFacts.length) {
             injectedFactsByNpc.set(resolvedNpc, emittedFacts);
         }
-        injectedMemoryText = stripPrivatePanels(prompt);
+        injectedMemoryText = resolveHostExtensionPrompt(stripPrivatePanels(prompt), context);
         setExtensionPrompt(PROMPT_TAG, injectedMemoryText, extension_prompt_types.IN_CHAT, 1);
         if (s.debugLog) {
-            console.log(MODULE, `注入 | 角色=${resolvedNpc} | 召回=${activeFacts.length} | 实际注入=${emittedFacts.length} | 楼层=${totalMessages} | 裁剪=${cutoff}\n` + prompt);
+            console.log(MODULE, `注入 | 角色=${resolvedNpc} | 召回=${activeFacts.length} | 实际注入=${emittedFacts.length} | 楼层=${totalMessages} | 裁剪=${cutoff}\n` + injectedMemoryText);
+        }
+    }
+    if (injectedMemoryText) {
+        if (Array.isArray(focusLines)) {
+            for (const row of focusLines) {
+                if (!row) continue;
+                if (typeof row.line === 'string') row.line = resolveHostMacroLine(row.line, context);
+                if (typeof row.body === 'string') row.body = resolveHostMacroLine(row.body, context);
+            }
+        }
+        for (const rem of emittedReminders) {
+            if (rem && typeof rem.line === 'string') rem.line = resolveHostMacroLine(rem.line, context);
         }
     }
 
@@ -5957,6 +6043,9 @@ async function filterOutgoingArchive(data) {
                 const matches = part ? systems.filter(text => text.includes(part)) : [];
                 return matches.length === 1 && matches[0].indexOf(part) === matches[0].lastIndexOf(part);
             });
+            if (captured.trace) {
+                captured.trace.verifyNote = verified ? '' : diagnoseUnverifiedMemory(data, systems, parts, ownMemory);
+            }
             pendingRecallContext.sentReminders = verified ? pendingRecallContext.reminderCandidates.filter(r =>
                 ownMemory.includes((rewritten && copy.remapped?.get(r.line)) || r.line)) : [];
             enterGenerationPhase(captured.trace, 'after');

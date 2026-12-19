@@ -521,3 +521,143 @@ test('开局首轮（#2 生成前）跳过召回，#2 到达后后台依次建�
     assert.equal(Boolean(rec4[0].recallSkipped), false, '#4 正常召回不应标记 recallSkipped');
     assert.equal(logsAfter4.summary.unratedRecallCount, 1, '仅 #4 正常召回计入待评数');
 });
+
+test('宿主宏展开（{{user}}）同源对齐、世界书建档清宏与未能核对诊断细化', async t => {
+    const h = await setupLive(t, (body) => {
+        const prompt = body.messages.map(m => m.content).join('\n');
+        // 断言发给副模型的世界书建档提示词已把 {{user}} 替换成真实主角名，不残留原始宏
+        if (prompt.includes('固有属性骨架整理器')) {
+            assert.ok(prompt.includes('萧既白曾经的任课老师'), '世界书建档输入应展开 {{user}}');
+            assert.equal(prompt.includes('{{user}}'), false, '世界书建档输入不应残留 {{user}}');
+            // 故意让模型仍回显一次 {{user}}，验证解析后置兜底清洗同样生效
+            return ok(JSON.stringify({
+                role: '向阳中学高三英语教师，{{user}}曾经的任课老师',
+                appearance: '白衬衫配黑色短裙',
+                status: '来到客厅庆生',
+                publicTraits: '开朗直率',
+                privateTraits: '暗中替父母还债'
+            }));
+        }
+        return ok(JSON.stringify({
+            present: ['苏晴'],
+            userPresent: ['苏晴'],
+            facts: [{ id: 'f1', content: '苏晴把黑色丝绒礼盒放在客厅茶几上。', quote: '苏晴把黑色丝绒礼盒放在客厅茶几上。' }],
+            grants: [{ npcId: '苏晴', factId: 'f1', sourceType: 'ACTOR', quote: '苏晴把黑色丝绒礼盒放在客厅茶几上。' }]
+        }));
+    }, { withLore: true });
+
+    const sub = text => String(text ?? '')
+        .replace(/\{\{\s*user\s*\}\}|<USER>/gi, '萧既白')
+        .replace(/\{\{\s*char\s*\}\}|<(?:CHAR|BOT)>/gi, '苏晴');
+
+    const prompts = new Map();
+    h.env.setExtensionPrompt = (key, val) => prompts.set(key, val);
+    h.ctx.name1 = '萧既白';
+    h.ctx.name2 = '苏晴';
+    h.ctx.substituteParams = sub;
+    h.ctx.characterId = 0;
+    h.ctx.characters = [{
+        name: '苏晴',
+        data: {
+            character_book: {
+                entries: [{
+                    uid: 1,
+                    key: ['苏晴'],
+                    comment: '苏晴',
+                    content: '身份：向阳中学高三英语教师，{{user}}曾经的任课老师。\n外貌：白衬衫配黑色短裙。'
+                }]
+            }
+        }
+    }];
+    h.env.getSettings().speakerMode = 'scene';
+    h.ctx.chat = [
+        { name: '苏晴', is_user: false, mes: '<ta_zh>苏晴把黑色丝绒礼盒放在客厅茶几上。</ta_zh>', gen_finished: 1 },
+        { is_user: true, name: '萧既白', mes: '苏老师，盒子里面是什么？' }
+    ];
+    await h.handlers.get('chat_changed')();
+
+    // 1. 验证世界书建档源头清理 {{user}}
+    h.ctx.chat.push({ name: '苏晴', is_user: false, mes: '<ta_zh>苏晴笑着把礼盒推到茶几中央，苏晴把黑色丝绒礼盒放在客厅茶几上。</ta_zh>' });
+    await h.handlers.get('message_received')(2);
+    await h.drain();
+    const seededProfile = h.graph.npcs.get('苏晴')?.profile;
+    assert.ok(seededProfile?.role?.includes('萧既白曾经的任课老师'), '世界书建档结果应将 {{user}} 落为真实主角名');
+    assert.equal(seededProfile?.role?.includes('{{user}}'), false, '建档结果不应残留 {{user}}');
+
+    // 2. 模拟“已有旧存档”中人物档案和约定里仍残留原始 {{user}} 宏的场景
+    h.graph.npcs.get('苏晴').profile.role = '向阳中学高三英语教师，{{user}}曾经的任课老师';
+    h.graph.addCommitment({
+        content: '向{{user}}说明礼盒来历',
+        knowers: ['苏晴'],
+        withNpcs: ['萧既白'],
+        createdAtMsg: 2
+    });
+    h.ctx.chat.push({ is_user: true, name: '萧既白', mes: '礼盒里装着什么？' });
+    await h.env.epistemicGraphInterceptor(structuredClone(h.ctx.chat), 8192, assert.fail, 'normal');
+
+    const injected = prompts.get('epistemic_graph_rag') || '';
+    assert.ok(injected.includes('萧既白曾经的任课老师'), '注入记忆块前应同源展开 {{user}}');
+    assert.equal(injected.includes('{{user}}'), false, '注入与日志预览不应残留未展开的 {{user}}');
+
+    // 模拟 SillyTavern getExtensionPrompt 的 trim() + substituteParams() 行为后再触发 CHAT_COMPLETION_SETTINGS_READY
+    const stAssembledMemory = sub(injected.trim());
+    const outgoing = {
+        type: 'normal',
+        messages: [
+            { role: 'system', content: stAssembledMemory },
+            { role: 'user', content: '礼盒里装着什么？' }
+        ]
+    };
+    await h.handlers.get('chat_completion_settings_ready')(outgoing);
+    const latestRecall = () => h.wandActions.getLogs().entries.find(e => e.kind === 'recall');
+    assert.equal(latestRecall().deliveryStatus, 'sent', '含 {{user}} 旧档案在展开后必须核对成功（sent），不再误报未能核对');
+    assert.ok(latestRecall().finalMemory.includes('萧既白曾经的任课老师'));
+    assert.doesNotMatch(latestRecall().stats?.diagnostics || '', /未能核对原因/);
+
+    // 3. 验证 4 种真实未能核对场景的精准安全诊断，以及恢复后自动清除
+    const cases = [
+        {
+            name: 'modified',
+            messages: [{ role: 'system', content: stAssembledMemory.replace('礼盒', '木盒') }, { role: 'user', content: '礼盒里装着什么？' }],
+            expect: /内容与注入原文不一致/
+        },
+        {
+            name: 'non_system',
+            messages: [{ role: 'user', content: stAssembledMemory }, { role: 'user', content: '礼盒里装着什么？' }],
+            expect: /位于非 system 消息中/
+        },
+        {
+            name: 'duplicate',
+            messages: [
+                { role: 'system', content: stAssembledMemory },
+                { role: 'system', content: stAssembledMemory },
+                { role: 'user', content: '礼盒里装着什么？' }
+            ],
+            expect: /检测到多份相同记忆块/
+        },
+        {
+            name: 'missing',
+            messages: [{ role: 'system', content: '外部系统提示' }, { role: 'user', content: '礼盒里装着什么？' }],
+            expect: /未找到哈罗记忆块/
+        }
+    ];
+    for (const c of cases) {
+        const req = { type: 'normal', messages: structuredClone(c.messages) };
+        await h.handlers.get('chat_completion_settings_ready')(req);
+        const entry = latestRecall();
+        assert.equal(entry.deliveryStatus, 'unverified', c.name);
+        assert.match(entry.stats?.diagnostics || '', c.expect, c.name);
+        assert.doesNotMatch(entry.stats?.diagnostics || '', /丝绒礼盒|苏晴|萧既白|木盒/, `${c.name}: 诊断不得泄露剧情正文`);
+    }
+
+    // 恢复原样再次校验 -> 重新回到 sent 且清除未能核对原因
+    await h.handlers.get('chat_completion_settings_ready')({
+        type: 'normal',
+        messages: [
+            { role: 'system', content: stAssembledMemory },
+            { role: 'user', content: '礼盒里装着什么？' }
+        ]
+    });
+    assert.equal(latestRecall().deliveryStatus, 'sent');
+    assert.doesNotMatch(latestRecall().stats?.diagnostics || '', /未能核对原因/);
+});
