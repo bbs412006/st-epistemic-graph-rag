@@ -4593,17 +4593,33 @@ export class LongTermEpistemicGraph {
         const redundant = rOpts.mmr ? redundantEvidence(ranked, visible, this.knowledgeEdges) : new Set();
         const activePoolSorted = redundant.size ? ranked.filter(c => !redundant.has(c.factId)) : ranked;
 
+        const isVisibleFloorExempt = (cand) => {
+            if (!cand) return false;
+            if (cand.isCore) return true;
+            const entry = visible.get(cand.factId);
+            const fact = entry?.fact;
+            const edge = entry?.edge;
+            if (!fact || !edge) return false;
+            if (fact.isSecret || fact.subtle || fact.narrative?.status === 'open' || entry.thread) return true;
+            if (edge.distortedContent || edge.conflictRumor) return true;
+            if (edge.sourceType === 'INFERRED' || edge.sourceType === 'RUMOR_FALSE' || edge.sourceType === 'HEARSAY') return true;
+            return false;
+        };
+
         const rawVisibleFilter = visibleFullFloors instanceof Set && visibleFullFloors.size > 0;
-        const rawNonVisible = rawVisibleFilter
+        const strictlyNonVisible = rawVisibleFilter
             ? activePoolSorted.filter(c => !visibleFullFloors.has(c.messageId))
             : activePoolSorted;
-        const hasVisibleFilter = rawVisibleFilter && (!fallbackToVisible || rawNonVisible.length > 0);
-        const nonVisibleCandidates = hasVisibleFilter ? rawNonVisible : activePoolSorted;
+        const hasVisibleFilter = rawVisibleFilter && (!fallbackToVisible || strictlyNonVisible.length > 0);
+        const nonVisibleCandidates = hasVisibleFilter
+            ? activePoolSorted.filter(c => !visibleFullFloors.has(c.messageId) || isVisibleFloorExempt(c))
+            : activePoolSorted;
         const visibleCandidates = hasVisibleFilter
-            ? activePoolSorted.filter(c => visibleFullFloors.has(c.messageId))
+            ? activePoolSorted.filter(c => visibleFullFloors.has(c.messageId) && !isVisibleFloorExempt(c))
             : [];
         const visibleBridgeSeeds = visibleCandidates.slice(0, 3);
-        const corePool = (hasVisibleFilter ? nonVisibleCandidates : activePoolSorted).filter(c => c.isCore);
+        const visibleBridgeIds = new Set(visibleBridgeSeeds.map(s => s.factId));
+        const corePool = activePoolSorted.filter(c => c.isCore);
         const coreFacts = corePool
             .slice()
             .sort((a, b) => (b.messageId - a.messageId) || ((b.orderIndex ?? 0) - (a.orderIndex ?? 0)) || (b.score - a.score))
@@ -4698,10 +4714,11 @@ export class LongTermEpistemicGraph {
         const addPath = (id, term, hop, weight, origin) => {
             const candidate = candidateMap.get(id);
             if (!candidate || selectedIds.has(id) || redundant.has(id) || candidate.isSupersededInNpcMind || weight <= 0) return;
-            if (hasVisibleFilter && visibleFullFloors.has(candidate.messageId)) return;
-            if (!neighbors.has(id)) neighbors.set(id, { paths: new Map(), hop });
+            if (hasVisibleFilter && visibleFullFloors.has(candidate.messageId) && !isVisibleFloorExempt(candidate)) return;
+            if (!neighbors.has(id)) neighbors.set(id, { paths: new Map(), hop, fromVisibleBridge: false });
             const entry = neighbors.get(id);
             entry.hop = Math.min(entry.hop, hop);
+            if (visibleBridgeIds.has(origin)) entry.fromVisibleBridge = true;
             const key = JSON.stringify([origin, term, hop]);
             const old = entry.paths.get(key);
             if (!old || old.weight < weight) entry.paths.set(key, { term, weight });
@@ -4754,14 +4771,19 @@ export class LongTermEpistemicGraph {
             const strongest = [...info.paths.values()].sort((a, b) => b.weight - a.weight)[0];
             const weight = pathWeight(info);
             return { fact: { ...baseFact, score: baseFact.score * (info.hop === 1 ? 0.75 : 0.45) },
-                via: strongest.term, weight };
+                via: strongest.term, weight, fromVisibleBridge: Boolean(info.fromVisibleBridge) };
         });
         links.sort((a, b) => b.weight - a.weight || b.fact.score - a.fact.score ||
             a.fact.factId.localeCompare(b.fact.factId));
         for (const link of links.slice(0, 4)) {
             if (!selectedIds.has(link.fact.factId)) {
                 selectedIds.add(link.fact.factId);
-                activeFacts.push({ ...link.fact, isHopExpanded: true, viaEntity: link.via });
+                activeFacts.push({
+                    ...link.fact,
+                    isHopExpanded: true,
+                    viaEntity: link.via,
+                    ...(link.fromVisibleBridge ? { fromVisibleBridge: true } : {})
+                });
             }
         }
 
@@ -4792,6 +4814,7 @@ export class LongTermEpistemicGraph {
                 if (c.messageId !== seed.messageId) continue;
                 if (seedEventId && this.facts.get(c.factId)?.eventId !== seedEventId) continue;
                 if (selectedIds.has(c.factId) || redundant.has(c.factId) || c.isSupersededInNpcMind) continue;
+                if (hasVisibleFilter && visibleFullFloors.has(c.messageId) && !isVisibleFloorExempt(c)) continue;
                 if (visible.get(c.factId)?.edge?.distortedContent) continue;
                 if (c.orderIndex === seed.orderIndex + 1) {
                     bestSibling = c;
@@ -4819,14 +4842,14 @@ export class LongTermEpistemicGraph {
                 for (const vc of visibleCandidates.slice(0, topK)) {
                     if (!selectedIds.has(vc.factId)) {
                         selectedIds.add(vc.factId);
-                        activeFacts.push({ ...vc, score: (vc.score || 0) * 0.35 });
+                        activeFacts.push({ ...vc, score: (vc.score || 0) * 0.78, isVisibleFallback: true });
                     }
                 }
             } else if (activeFacts.length < Math.min(2, topK) && visibleBridgeSeeds.length > 0) {
                 const needed = Math.min(2, topK) - activeFacts.length;
                 const fallbackSeeds = visibleBridgeSeeds
                     .filter(c => !selectedIds.has(c.factId))
-                    .map(c => ({ ...c, score: (c.score || 0) * 0.35 }))
+                    .map(c => ({ ...c, score: (c.score || 0) * 0.78, isVisibleFallback: true }))
                     .sort((a, b) => b.score - a.score)
                     .slice(0, needed);
                 for (const fb of fallbackSeeds) {
@@ -4888,6 +4911,7 @@ export class LongTermEpistemicGraph {
             Object.assign(outMeta, {
                 npcId: resolvedNpc,
                 visibleCount: visible.size,
+                candidatePoolCount: seedPool.length,
                 isAnaphora: Boolean(querySignals.isAnaphora),
                 expandedTerms: [...querySignals.expandedTerms],
                 presentNpcs: presentList,
@@ -6330,8 +6354,7 @@ export class LongTermEpistemicGraph {
                 .filter(n => n && npcs.includes(n))
         );
 
-        const rawByNpc = [];
-        for (const npc of npcs) {
+        const rawByNpc = await Promise.all(npcs.map(async (npc) => {
             const npcPresentContext = observedPresent.includes(npc) ? observedPresent : [npc];
             const isCompanion = npcs.length >= 2 && focusSet.size > 0 && !focusSet.has(npc);
             const npcTopK = isCompanion ? Math.max(2, Math.min(5, Math.ceil(topK * 0.45))) : topK;
@@ -6355,14 +6378,14 @@ export class LongTermEpistemicGraph {
                 seenResFacts.add(item.factId);
                 mergedActive.push(item);
             }
-            rawByNpc.push({
+            return {
                 npc,
                 isCompanion,
                 activeFacts: mergedActive,
                 historicalFacts: Array.isArray(res?.historicalFacts) ? res.historicalFacts : [],
                 meta: npcMeta
-            });
-        }
+            };
+        }));
 
         for (const rec of rawByNpc) {
             const live = item => this._liveRecall(rec.npc, item, currentMsgId ?? Infinity);
@@ -6400,6 +6423,14 @@ export class LongTermEpistemicGraph {
             if (!hasScored) return list;
 
             const usedVec = Boolean(rec.meta?.usedVector || anyUsedVector);
+            const seedOnlyList = list.filter(x => !x?.isHopExpanded);
+            const effectivePoolSize = Number.isFinite(Number(rec.meta?.candidatePoolCount))
+                ? Number(rec.meta.candidatePoolCount)
+                : (Number(rec.meta?.visibleCount) || seedOnlyList.length);
+            const minTopicLex = bestSceneLexical > 0
+                ? Math.min(usedVec ? 0.20 : 0.14, bestSceneLexical * (usedVec ? 0.24 : 0.18))
+                : 0;
+            const smallPoolLimit = usedVec ? 4 : 6;
             const keptSeeds = [];
             const keptSeedEntities = new Set();
             const keptEventIds = new Set();
@@ -6430,23 +6461,27 @@ export class LongTermEpistemicGraph {
                     continue;
                 }
                 const lex = itemTopicLex(it);
-                const minTopicLex = bestSceneLexical > 0 ? Math.min(0.22, bestSceneLexical * 0.25) : 0;
                 const sc = Number(it.score) || 0;
-                const visibleSize = Number(rec.meta?.visibleCount) || list.length;
+                const sb = it.scoreBreakdown;
+                const hasDirectSignal = (sb.turnBoost || 0) > 0 || (sb.referenceBoost || 0) > 0 ||
+                    Boolean(sb.learnedTriggerHit) || (sb.episodeBoost || 0) > 0;
+                const hasSalientThread = !rec.isCompanion && !usedVec && (sb.threadBoost || 0) > 0 && sc >= bestSceneScore * 0.65;
                 let keep = false;
                 if (rec.isCompanion) {
                     // 非本轮焦点的同场伴随角色：仅保留确实与本轮话题/焦点实体相关的高信噪比记忆，滤除无关早期噪音
-                    keep = (lex > 0 && lex >= minTopicLex) || (usedVec && sc >= Math.max(0.45, bestSceneScore * 0.82));
+                    keep = hasDirectSignal || (lex > 0 && lex >= minTopicLex) || (usedVec && sc >= Math.max(0.45, bestSceneScore * 0.82));
                 } else if (npcs.length >= 2) {
                     if (bestSceneLexical > 0) {
-                        // 开局极小记忆库（<= 4 条）保留非伴随角色的全部记忆（避免裁掉开局私有秘密），进入多话题长聊后再滤除零相关尾随噪声
-                        keep = visibleSize <= 4 || (lex > 0 && lex >= minTopicLex) || (usedVec && sc >= Math.max(0.42, bestSceneScore * 0.78));
+                        // 小候选池保留非伴随角色记忆（避免裁掉开局私有秘密），进入多话题长聊后再滤除零相关尾随噪声
+                        keep = effectivePoolSize <= smallPoolLimit || hasDirectSignal || hasSalientThread ||
+                            (lex > 0 && lex >= minTopicLex) || (usedVec && sc >= Math.max(0.38, bestSceneScore * 0.74));
                     } else {
                         keep = !usedVec || sc >= bestSceneScore * 0.72;
                     }
                 } else {
                     if (bestSceneLexical > 0) {
-                        keep = visibleSize <= 4 || (lex > 0 && lex >= minTopicLex) || (usedVec && sc >= Math.max(0.40, bestSceneScore * 0.72));
+                        keep = effectivePoolSize <= smallPoolLimit || hasDirectSignal || hasSalientThread ||
+                            (lex > 0 && lex >= minTopicLex) || (usedVec && sc >= Math.max(0.36, bestSceneScore * 0.70));
                     } else {
                         keep = true;
                     }
@@ -6468,20 +6503,22 @@ export class LongTermEpistemicGraph {
                 }
             }
 
-            // 仅对单角色场景或显式焦点角色做空结果保底；多角色场景下绝不复活已被阈值淘汰的非焦点角色噪声
+            // 对单角色场景或显式焦点角色做平滑保底；无向量时避免仅凭 1 条字面擦边命中就饿死召回量，同时绝不复活伴随角色的无关噪声
             const shouldFloorNpc = npcs.length === 1 || focusSet.has(rec.npc);
-            if (shouldFloorNpc && keptSeeds.length === 0) {
-                const minKeep = npcs.length === 1 ? Math.min(3, list.length) : Math.min(2, list.length);
-                for (const it of list.filter(x => !x?.isHopExpanded).slice(0, minKeep)) {
-                    registerKept(it);
-                }
-            } else if (npcs.length === 1 && keptSeeds.length < 3 && list.length > keptSeeds.length && bestSceneLexical === 0) {
-                const seedIds = new Set(keptSeeds.map(x => x.factId));
-                for (const it of list) {
-                    if (keptSeeds.length >= 3) break;
-                    if (!seedIds.has(it.factId)) {
-                        registerKept(it);
-                        seedIds.add(it.factId);
+            if (shouldFloorNpc) {
+                const minKeep = !usedVec
+                    ? (npcs.length === 1 ? Math.min(4, topK, seedOnlyList.length) : Math.min(3, topK, seedOnlyList.length))
+                    : (keptSeeds.length === 0
+                        ? (npcs.length === 1 ? Math.min(3, seedOnlyList.length) : Math.min(2, seedOnlyList.length))
+                        : (npcs.length === 1 && bestSceneLexical === 0 ? Math.min(3, seedOnlyList.length) : 0));
+                if (keptSeeds.length < minKeep) {
+                    const seedIds = new Set(keptSeeds.map(x => x.factId));
+                    for (const it of seedOnlyList) {
+                        if (keptSeeds.length >= minKeep) break;
+                        if (!seedIds.has(it.factId)) {
+                            registerKept(it);
+                            seedIds.add(it.factId);
+                        }
                     }
                 }
             }
@@ -6492,7 +6529,7 @@ export class LongTermEpistemicGraph {
                 if (keptHops.length >= maxHops) break;
                 const via = typeof hop.viaEntity === 'string' ? hop.viaEntity.trim().toLowerCase() : '';
                 const lex = itemTopicLex(hop);
-                if (keptSeeds.length > 0 && (lex > 0 || !via || keptSeedEntities.has(via))) {
+                if (hop.fromVisibleBridge || (keptSeeds.length > 0 && (lex > 0 || !via || keptSeedEntities.has(via)))) {
                     keptHops.push(hop);
                 }
             }

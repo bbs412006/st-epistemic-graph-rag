@@ -279,6 +279,7 @@ const defaultSettings = {
     activeSpeaker: '',
     recentWindowSize: 16,
     topK: 8,
+    vectorTimeoutMs: 1500,
     maskAbsentHistory: true,
     isolationMode: 'strict',
     steppedWindow: true,
@@ -3094,6 +3095,12 @@ function normalizeBackfillBatchTokens(value) {
     return Math.min(200000, Math.max(1500, Math.round(num)));
 }
 
+function normalizeVectorTimeoutMs(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num) || num <= 0) return 1500;
+    return Math.min(10000, Math.max(80, Math.round(num)));
+}
+
 function getSettings() {
     if (activeDuringProviderSave) return activeDuringProviderSave;
     const settings = extension_settings[EXTENSION_NAME] ||= { ...defaultSettings };
@@ -3112,6 +3119,7 @@ function getSettings() {
         if (settings[k] === undefined) settings[k] = defaultSettings[k];
     }
     settings.backfillBatchTokens = normalizeBackfillBatchTokens(settings.backfillBatchTokens);
+    settings.vectorTimeoutMs = normalizeVectorTimeoutMs(settings.vectorTimeoutMs);
     return settings;
 }
 
@@ -5061,20 +5069,62 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     const sceneMergedItems = [];
     const emittedHistoricalIds = [];
 
-    const untilVector = nowMs()+80;
-    const recallOpts = {...s.recallV2, queryVector:async (provider,text) => {
-        const remaining = Math.ceil(untilVector-nowMs());
-        if (remaining <= 0) return null;
-        const controller = typeof AbortController === 'function' ? new AbortController() : null;
-        try {
-            return await boundedTurnWait(provider.embedText(text,{signal:controller?.signal}),remaining,
-                controller?.signal,()=>controller?.abort());
-        } catch {
-            traceFlow('vector',targetFloor,{ms:80});
-            trace.flowNote = [trace.flowNote,'向量未及时返回，使用本地检索'].filter(Boolean).join(' · ');
-            return null;
-        }
-    }, autoCommitments:s.autoCommitments, commitmentCooldown:s.commitmentCooldown};
+    const vectorTimeoutMs = normalizeVectorTimeoutMs(s.vectorTimeoutMs);
+    const untilVector = nowMs() + vectorTimeoutMs;
+    const turnVectorPromises = new Map();
+    let vectorTimeoutNoted = false;
+    const noteVectorTimeout = () => {
+        if (vectorTimeoutNoted) return;
+        vectorTimeoutNoted = true;
+        traceFlow('vector', targetFloor, { ms: vectorTimeoutMs });
+        trace.flowNote = [trace.flowNote, '向量未及时返回，使用本地检索'].filter(Boolean).join(' · ');
+    };
+    const recallOpts = {
+        ...s.recallV2,
+        queryVector: async (provider, text) => {
+            const normalizedText = String(text || '').trim();
+            if (!normalizedText) return null;
+            const cacheKey = `${provider?.spaceId || ''}\0${normalizedText}`;
+            if (turnVectorPromises.has(cacheKey)) return await turnVectorPromises.get(cacheKey);
+            const remaining = Math.ceil(untilVector - nowMs());
+            if (remaining <= 0) {
+                noteVectorTimeout();
+                return null;
+            }
+            const req = (async () => {
+                const controller = typeof AbortController === 'function' ? new AbortController() : null;
+                let graceTimer = null;
+                const clearGrace = () => {
+                    if (graceTimer !== null && typeof clearTimeout === 'function') {
+                        clearTimeout(graceTimer);
+                        graceTimer = null;
+                    }
+                };
+                try {
+                    const embedPromise = Promise.resolve(provider.embedText(normalizedText, { signal: controller?.signal }));
+                    embedPromise.then(clearGrace, clearGrace);
+                    return await boundedTurnWait(embedPromise, remaining, controller?.signal, () => {
+                        if (typeof setTimeout === 'function' && controller) {
+                            graceTimer = setTimeout(() => {
+                                graceTimer = null;
+                                try { controller.abort(); } catch { /* ignore */ }
+                            }, 3000);
+                            graceTimer?.unref?.();
+                        } else {
+                            try { controller?.abort(); } catch { /* ignore */ }
+                        }
+                    });
+                } catch {
+                    noteVectorTimeout();
+                    return null;
+                }
+            })();
+            turnVectorPromises.set(cacheKey, req);
+            return await req;
+        },
+        autoCommitments: s.autoCommitments,
+        commitmentCooldown: s.commitmentCooldown
+    };
     const taPresence = detectTransAmPresence(context, globalThis);
     const presetCalendar = usesTransAmCalendar(taPresence);
     // 仅当补丁版三红预设处于活跃状态且替代认知规则模块启用时才精简页脚；旧聊天残留标记不得触发精简
@@ -8241,7 +8291,7 @@ const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
+        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
         if (patch.enabled === false) pauseRealtimeBuild();
         if (patch.realtimeBuildMode === 'inline') abortSilentJobsForChat();
         if (patch.autoJudgeRecall === false) {
@@ -8272,7 +8322,9 @@ const wandActions = {
                     ? normalizeTopK(patch[key])
                     : key === 'backfillBatchTokens'
                         ? normalizeBackfillBatchTokens(patch[key])
-                        : patch[key];
+                        : key === 'vectorTimeoutMs'
+                            ? normalizeVectorTimeoutMs(patch[key])
+                            : patch[key];
             }
         }
         if (typeof saveSettings === 'function') {

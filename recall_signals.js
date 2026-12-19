@@ -92,6 +92,15 @@ function buildSelfNameSet(graph, resolvedNpc) {
 const QUESTION = /[?？]|哪里|在哪|哪儿|什么|为何|为什么|怎么|何时|多少|是谁|谁的|哪[个件位天家]|能否|是否|问道|问起|告诉我|还记得|说说/;
 const NON_TOPIC = /^(?:哪里|在哪|哪儿|什么|为何|为什么|怎么|到底|究竟|何时|多少|是谁|谁的|那个|这个|那件|它们|还有|后来|然后|记得|上次|说好|告诉|一下|现在|有关|事情|问道|the|that|this|where|what|when|which|who|why)$/i;
 
+function buildFocusedVectorQuery(queryText, focusText, turnInput, priorRaw) {
+    if (focusText) return focusText;
+    const raw = String(queryText || '').trim();
+    if (!raw || !turnInput || !priorRaw) return raw;
+    if (priorRaw.length <= 280) return raw;
+    const tail = priorRaw.slice(-260).trim();
+    return tail ? `${tail}\n${turnInput}` : turnInput;
+}
+
 // The normal query is two filtered rows. Prefer an explicit question over
 // incidental detail in the older row, but only if this viewpoint has a hit.
 // A caller supplying turnText='' is continuing narration, not asking a question.
@@ -99,11 +108,12 @@ function turnSignals({ graph, resolvedNpc, queryText, queryContext, baseQueryTer
     visible, byTerm, supersededIds, currentMsgId }) {
     const input = (queryContext?.turnText ?? queryText.trim().split('\n').at(-1)).trim();
     const turn = input.toLowerCase();
-    const prior = input && queryText.trim().endsWith(input)
-        ? queryText.trim().slice(0, -input.length).trim().toLowerCase() : '';
+    const priorRaw = input && queryText.trim().endsWith(input)
+        ? queryText.trim().slice(0, -input.length).trim() : '';
+    const prior = priorRaw.toLowerCase();
     const isAnaphora = detectAnaphoraQuery(input || queryText);
     const turnBoost = new Map(), referenceBoost = new Map();
-    const result = { isAnaphora, turnBoost, referenceBoost };
+    const result = { isAnaphora, turnBoost, referenceBoost, turnInput: input, priorRaw };
     if (!input || (!isAnaphora && !(prior && QUESTION.test(turn)))) return result;
 
     // Re-use this role's index. No graph-wide entity search, inherited aliases,
@@ -111,7 +121,7 @@ function turnSignals({ graph, resolvedNpc, queryText, queryContext, baseQueryTer
     const hits = text => {
         const ids = new Set();
         const match = (term, bucket) => {
-            if (!bucket || bucket.length > Math.max(4, visible.size * .4)) return;
+            if (!bucket || bucket.length > Math.max(4, visible.size * .35)) return;
             for (const id of bucket) {
                 if (!supersededIds?.has(id) && containsLabel(visible.get(id).text.toLowerCase(), term)) ids.add(id);
             }
@@ -199,11 +209,28 @@ export function buildRecallQuerySignals({
     const selfNames = buildSelfNameSet(graph, resolvedNpc);
     const signals = turnSignals({ graph, resolvedNpc, queryText, queryContext, baseQueryTerms,
         selfNames, visible, byTerm, supersededIds, currentMsgId });
-    const { isAnaphora, focusText } = signals;
+    const { isAnaphora, focusText, turnInput, priorRaw } = signals;
     if (focusText) {
         const lower = focusText.toLowerCase();
-        for (const t of baseQueryTerms) weightedTerms.set(t, containsLabel(lower,t) ? 1.35 : .04);
+        for (const t of baseQueryTerms) weightedTerms.set(t, containsLabel(lower, t) ? 1.35 : 0.22);
+    } else if (turnInput && priorRaw && priorRaw.length > Math.max(120, turnInput.length * 1.5)) {
+        // 长篇前文 + 本轮玩家输入：突出本轮动作与话题词，防止上一楼大量环境描写稀释词频排序
+        const turnLow = turnInput.toLowerCase();
+        let hasTurnTopicTerm = false;
+        for (const t of baseQueryTerms) {
+            if (t.length >= 2 && !selfNames.has(t) && !NON_TOPIC.test(t) &&
+                !GENERIC_EXPANSION_STOPWORDS.has(t) && containsLabel(turnLow, t)) {
+                hasTurnTopicTerm = true;
+                break;
+            }
+        }
+        if (hasTurnTopicTerm) {
+            for (const t of baseQueryTerms) {
+                weightedTerms.set(t, containsLabel(turnLow, t) ? 1.25 : 0.55);
+            }
+        }
     }
+    const baseVectorQuery = buildFocusedVectorQuery(queryText, focusText, turnInput, priorRaw);
     const rarity = (term) => Math.log((1 + visible.size) / (byTerm.get(term)?.length || 1));
     const maxMsgId = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
 
@@ -349,7 +376,7 @@ export function buildRecallQuerySignals({
             weightedTerms,
             expandedWeights,
             expandedTerms,
-            vectorQueryText: focusText || queryText
+            vectorQueryText: baseVectorQuery
         };
     }
 
@@ -428,8 +455,8 @@ export function buildRecallQuerySignals({
     }
 
     const vectorQueryText = expandedTerms.length > 0
-        ? `${queryText}\n${expandedTerms.slice(0, 12).join(' ')}`
-        : queryText;
+        ? `${baseVectorQuery}\n${expandedTerms.slice(0, 12).join(' ')}`
+        : baseVectorQuery;
 
     return {
         ...signals,
