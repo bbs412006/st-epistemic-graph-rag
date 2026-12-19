@@ -73,7 +73,7 @@ export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {
     const center = centerId || '玩家';
     const people = new Map([[center,{id:center, name:centerId ? graph.personaLabel(centerId) : '主角',kind:'persona'}]]);
     for (const [id,n] of graph.npcs) {
-        if (id === center || graph.excludedNpcs.has(id)) continue;
+        if (id === center || graph.excludedNpcs.has(id) || graph.isNpcArchived?.(id)) continue;
         people.set(id, {id,name:n.name || id,kind:'npc'});
     }
     const relations = [];
@@ -81,7 +81,7 @@ export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {
         if (!centerId && from === center) continue;
         const edges = graph.getNpcRelationsAtFloor(from, floor ?? Infinity);
         for (const [to,r] of Object.entries(edges)) {
-            if (!to || to === from || graph.excludedNpcs.has(to)) continue;
+            if (!to || to === from || graph.excludedNpcs.has(to) || graph.isNpcArchived?.(to)) continue;
             if (to !== center && (graph.personas.has(to) || to.startsWith('@user:'))) continue;
             if (!people.has(to)) people.set(to,{id:to,name:plainPersonaName(to) || '待核对',kind:'unresolved'});
             relations.push({from,to,stance:r.stance,trust:r.trust,note:r.note,updatedAtMsg:r.updatedAtMsg});

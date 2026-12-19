@@ -1187,6 +1187,68 @@ export async function embedText(config, text, keyOverride, signal, timeoutMs) {
     return vectors ? vectors[0] : null;
 }
 
+export function detectProviderModelInfo(config = {}, ctx = {}) {
+    try {
+        const mode = config?.mode || 'tavern';
+        if (mode === 'openai-compatible') {
+            return {
+                model: String(config?.model || '').trim(),
+                maxContext: 0,
+            };
+        }
+        if (mode === 'profile') {
+            const profileId = String(config?.profileId || '').trim();
+            const profiles = ctx?.extensionSettings?.connectionManager?.profiles;
+            let found = null;
+            if (Array.isArray(profiles)) {
+                found = profiles.find(p => p && (p.id === profileId || p.name === profileId)) || null;
+            } else if (profiles && typeof profiles === 'object') {
+                found = profiles[profileId] || Object.values(profiles).find(p => p && (p.id === profileId || p.name === profileId)) || null;
+            }
+            const model = String(found?.model || found?.model_id || found?.api_model || '').trim();
+            const rawCtx = Number(found?.max_context ?? found?.maxContext ?? found?.context_length ?? 0);
+            return {
+                model,
+                maxContext: Number.isFinite(rawCtx) && rawCtx > 0 ? Math.floor(rawCtx) : 0,
+            };
+        }
+        const ccs = ctx?.chatCompletionSettings || {};
+        const source = String(ccs?.chat_completion_source || '').toLowerCase();
+        const sourceModelMap = {
+            openai: ccs?.openai_model,
+            claude: ccs?.claude_model,
+            makersuite: ccs?.google_model,
+            vertexai: ccs?.vertexai_model,
+            deepseek: ccs?.deepseek_model,
+            openrouter: ccs?.openrouter_model,
+            custom: ccs?.custom_model,
+        };
+        const model = String(
+            sourceModelMap[source] ||
+            ccs?.model ||
+            ccs?.openai_model ||
+            ccs?.claude_model ||
+            ccs?.google_model ||
+            ccs?.custom_model ||
+            ctx?.model ||
+            ''
+        ).trim();
+        let rawCtx = Number(ctx?.maxContext || 0);
+        if (!(rawCtx > 0) && typeof ctx?.getMaxContextSize === 'function') {
+            rawCtx = Number(ctx.getMaxContextSize() || 0);
+        }
+        if (!(rawCtx > 0)) {
+            rawCtx = Number(ccs?.openai_max_context || 0);
+        }
+        return {
+            model,
+            maxContext: Number.isFinite(rawCtx) && rawCtx > 0 ? Math.floor(rawCtx) : 0,
+        };
+    } catch {
+        return { model: '', maxContext: 0 };
+    }
+}
+
 export async function testProviderApi(kind, config, ctx = {}, keyOverride, diagnostics) {
     try { return await runProviderTest(kind, config, ctx, keyOverride, diagnostics); }
     catch (error) {

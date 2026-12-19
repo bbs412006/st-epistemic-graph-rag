@@ -1010,6 +1010,7 @@ function memoriesTabHtml() {
               <input class="text_pole" type="text" data-wb="abilities" placeholder="逗号分隔，如：辨音, 开锁">
             </label>
             <button class="menu_button egm-btn-sm egm-meta-save" type="button" data-action="saveNpcMeta" title="保存角色信息">保存</button>
+            <button class="menu_button egm-btn-sm" type="button" data-action="archiveNpc" title="移入背景区：不占活跃列表、不参与召回，保留历史随时可恢复">移入背景</button>
             <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteNpc" title="删除当前角色及个人记忆，保留其他角色记忆">删除人物</button>
           </div>
           <div class="egm-npc-merge-row" data-wb="mergeRow" hidden>
@@ -1078,6 +1079,20 @@ function memoriesTabHtml() {
         <div class="egm-memory-paging" data-wb="memoryPaging" hidden></div>
         </div>
       </div>
+      <details class="egm-settings-card egm-fold-card" data-wb="archivedNpcSection" hidden style="margin-top:10px;">
+        <summary class="egm-fold-summary">
+          <span class="egm-section-title" data-wb="archivedNpcTitle">背景角色（0）</span>
+          <span class="egm-fold-sub">路人或退场角色不占活跃列表、不参与召回，保留历史与别名随时可恢复。</span>
+        </summary>
+        <div class="egm-fold-body" data-wb="archivedNpcList"></div>
+      </details>
+      <details class="egm-settings-card egm-fold-card" data-wb="narratorSection" hidden style="margin-top:10px;">
+        <summary class="egm-fold-summary">
+          <span class="egm-section-title" data-wb="narratorTitle">旁白背景事件（0）</span>
+          <span class="egm-fold-sub">无归属事件可标为旁白背景按需召回（仅限旁白，NPC 仍须独立获知）。</span>
+        </summary>
+        <div class="egm-fold-body" data-wb="narratorList"></div>
+      </details>
     </section>`;
 }
 
@@ -1085,6 +1100,11 @@ function backfillTabHtml(state = {}) {
     const mode = state.mode === 'book' ? 'book' : 'gap';
     const inspector = state.inspector || {};
     const s = state.settings || {};
+    const rawBatchTokens = Number(s.backfillBatchTokens);
+    const backfillBatchTokens = Number.isFinite(rawBatchTokens) && rawBatchTokens > 0
+        ? Math.min(200000, Math.max(1500, Math.round(rawBatchTokens)))
+        : 0;
+    const batchBudgetLabel = backfillBatchTokens > 0 ? `手动 ${backfillBatchTokens} tokens` : '自动（大模型最高 100k）';
     const vectorEnabled = (state.vectorApi?.mode || 'disabled') !== 'disabled';
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
@@ -1132,6 +1152,20 @@ function backfillTabHtml(state = {}) {
         <button class="menu_button egm-btn-primary egm-btn-lg" data-action="start" type="button" ${!state.hasChat || state.running ? 'hidden' : ''}>${egIcon('play')}开始回填记忆</button>
         <button class="menu_button egm-btn-stop egm-btn-lg" data-action="stop" type="button" ${state.running ? '' : 'hidden'}>${egIcon('stop')}停止提取</button>
       </div>
+
+      <details class="egm-settings-card egm-fold-card" data-fold="backfillBatch">
+        <summary class="egm-fold-summary">
+          <span class="egm-section-title">${egIcon('bolt')}批量与 Token 预算</span>
+          <span class="egm-fold-sub" data-state="backfillBatchLabel">${escapeHtml(batchBudgetLabel)} · 遇截断/限流自动二分拆批</span>
+        </summary>
+        <div class="egm-fold-body">
+          <label class="egm-field">
+            <span>单批输入 Token 预算（0 = 自动）</span>
+            <input class="text_pole" type="number" min="0" max="200000" step="1000" data-config-field="backfillBatchTokens" value="${escapeHtml(backfillBatchTokens)}" placeholder="0 = 自动（主流大模型最高 100000）">
+          </label>
+          <p class="egm-hint-text" style="margin-top:6px;">填 0 按模型自动分批（主流大模型最高 10 万 tokens），也可手动输入 1500～200000；超时、截断或拒答会自动二分拆小并退避重试。</p>
+        </div>
+      </details>
 
       <details class="egm-settings-card egm-fold-card" data-fold="extractRules">
         <summary class="egm-fold-summary">
@@ -2578,6 +2612,76 @@ function syncRoster(select, track, npcs, countFor) {
     return changed;
 }
 
+function renderNarratorSection(panel, state = {}) {
+    const section = panel?.querySelector?.('[data-wb="narratorSection"]');
+    if (!section) return;
+    const inspector = state.inspector || {};
+    const chatId = inspector.chatId || '';
+    const count = Number(inspector.narratorCandidateCount) || 0;
+    section.hidden = !state.hasChat || !chatId || count === 0;
+    const titleEl = section.querySelector('[data-wb="narratorTitle"]');
+    if (titleEl) titleEl.textContent = `旁白背景事件（${count}）`;
+    if (section.hidden || !section.open) return;
+    const list = section.querySelector('[data-wb="narratorList"]');
+    if (!list) return;
+    const candidates = typeof actions?.listNarratorCandidates === 'function'
+        ? actions.listNarratorCandidates(chatId)
+        : [];
+    if (!candidates.length) {
+        list.innerHTML = '<div class="egm-hint-text">当前没有无归属或已标记的旁白背景事实。</div>';
+        return;
+    }
+    list.innerHTML = candidates.map(fact => {
+        const floorTag = Number.isInteger(fact.messageId) ? `#${fact.messageId}` : '';
+        const badges = [
+            floorTag ? `<span class="egm-badge">${escapeHtml(floorTag)}</span>` : '',
+            fact.isSecret ? '<span class="egm-badge is-secret">秘密</span>' : '',
+            fact.enabled ? '<span class="egm-badge is-core">已启用</span>' : ''
+        ].filter(Boolean).join('');
+        return `<div class="egm-cmt-item" style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:wrap;min-width:0;">
+          <div style="flex:1 1 180px;min-width:0;overflow-wrap:anywhere;">
+            ${badges ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:4px;">${badges}</div>` : ''}
+            <div style="font-size:12.5px;line-height:1.45;">${escapeHtml(fact.content || '')}</div>
+          </div>
+          <button type="button" class="menu_button egm-btn-sm ${fact.enabled ? '' : 'egm-btn-primary'}"
+            data-action="toggleNarratorBackground"
+            data-chat-id="${escapeHtml(chatId)}"
+            data-fact-id="${escapeHtml(fact.id)}"
+            data-enabled="${fact.enabled ? 'true' : 'false'}"
+            data-secret="${fact.isSecret ? 'true' : 'false'}"
+            ${state.running ? 'disabled' : ''}>${fact.enabled ? '撤销背景' : '设为背景'}</button>
+        </div>`;
+    }).join('');
+}
+
+function renderBackgroundSections(panel, state = {}) {
+    const inspector = state.inspector || {};
+    const archived = Array.isArray(inspector.archivedNpcs) ? inspector.archivedNpcs : [];
+    const archSection = panel?.querySelector?.('[data-wb="archivedNpcSection"]');
+    if (archSection) {
+        archSection.hidden = !state.hasChat || archived.length === 0;
+        const titleEl = archSection.querySelector('[data-wb="archivedNpcTitle"]');
+        if (titleEl) titleEl.textContent = `背景角色（${archived.length}）`;
+        const listEl = archSection.querySelector('[data-wb="archivedNpcList"]');
+        if (listEl) {
+            listEl.innerHTML = archived.map(n => {
+                const sub = [
+                    `${Number(n.memoryCount) || 0} 条记忆`,
+                    Array.isArray(n.aliases) && n.aliases.length ? `别名：${n.aliases.join('、')}` : ''
+                ].filter(Boolean).join(' · ');
+                return `<div class="egm-cmt-item" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;min-width:0;">
+                  <div style="flex:1 1 160px;min-width:0;overflow-wrap:anywhere;">
+                    <strong>${escapeHtml(n.name || n.id)}</strong>
+                    <div class="egm-hint-text" style="margin:2px 0 0;">${escapeHtml(sub)}</div>
+                  </div>
+                  <button type="button" class="menu_button egm-btn-sm" data-action="restoreNpc" data-npc-id="${escapeHtml(n.id)}" ${state.running ? 'disabled' : ''}>恢复活跃</button>
+                </div>`;
+            }).join('');
+        }
+    }
+    renderNarratorSection(panel, state);
+}
+
 function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const panel = root();
     if (!panel) return;
@@ -2628,8 +2732,11 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const drawerOpenNow = Boolean(npcManageOpen || state.npcRepairTarget);
     if (manageDrawer) manageDrawer.dataset.open = drawerOpenNow ? 'true' : 'false';
     syncManageControl(panel, drawerOpenNow);
+    const archiveBtn = panel.querySelector('[data-action="archiveNpc"]');
+    if (archiveBtn) archiveBtn.disabled = !npcs.length || !state.hasChat || Boolean(state.running);
     const deleteBtn=panel.querySelector('[data-action="deleteNpc"]');
     if(deleteBtn) deleteBtn.disabled=!npcs.length||!state.hasChat||Boolean(state.running);
+    renderBackgroundSections(panel, state);
     const repairBtn=panel.querySelector('[data-action="repairNpc"]');
     if(repairBtn) repairBtn.disabled=!npcs.length||!state.hasChat||Boolean(state.running)||graphApiDirty();
     const stopRepair=panel.querySelector('[data-action="stopNpcRepair"]');
@@ -3073,6 +3180,15 @@ async function saveSettingsFromPanel(sourceEl = null) {
         ...(realtimeBuildModeEl ? { realtimeBuildMode: realtimeBuildModeEl.value || 'hybrid' } : {}),
         ...(autoSeedProfileEl ? { autoSeedProfileFromLore: Boolean(autoSeedProfileEl.checked) } : {})
     };
+    const backfillBatchEl = panel.querySelector('[data-config-field="backfillBatchTokens"]');
+    if (backfillBatchEl) {
+        const rawBatch = Number(backfillBatchEl.value);
+        const backfillBatchTokens = Number.isFinite(rawBatch) && rawBatch > 0
+            ? Math.min(200000, Math.max(1500, Math.round(rawBatch)))
+            : 0;
+        backfillBatchEl.value = String(backfillBatchTokens);
+        patch.backfillBatchTokens = backfillBatchTokens;
+    }
     const includeTagsEl = (sourceEl && typeof sourceEl.matches === 'function' && sourceEl.matches('[data-config-field="includeTags"]'))
         ? sourceEl
         : panel.querySelector('[data-config-field="includeTags"]');
@@ -4422,6 +4538,46 @@ async function handleClick(event) {
             setNotice('✓ 已登记人物「'+id+'」','ok');
             refreshMemoryPanel(); return;
         }
+        if(action==='archiveNpc') {
+            const id=selectedNpcId;
+            if(!id || typeof actions?.archiveNpc !== 'function') return;
+            await actions.archiveNpc(id);
+            selectedNpcId='';
+            setNotice('✓ 已将「'+id+'」移入背景角色（保留历史，随时可在底部恢复）','ok');
+            refreshMemoryPanel(); return;
+        }
+        if(action==='restoreNpc') {
+            const id=button.dataset.npcId||'';
+            if(!id || typeof actions?.restoreNpc !== 'function') return;
+            await actions.restoreNpc(id);
+            selectPanelRole(id);
+            setNotice('✓ 已将「'+id+'」恢复为活跃角色','ok');
+            refreshMemoryPanel(); return;
+        }
+        if(action==='toggleNarratorBackground') {
+            const chatId = button.dataset.chatId || '';
+            const factId = button.dataset.factId || '';
+            const enable = button.dataset.enabled !== 'true';
+            const isSecret = button.dataset.secret === 'true';
+            if (!factId || typeof actions?.setNarratorBackground !== 'function') return;
+            let secretConfirmed = false;
+            if (enable && isSecret) {
+                secretConfirmed = await confirmChange(
+                    '启用秘密旁白背景？',
+                    '将这条秘密事实设为旁白背景后，相关场景的旁白可能会在 <narrator_memory> 中引用它（角色本身仍须独立获知）。确认启用？',
+                    '确认启用'
+                );
+                if (!secretConfirmed) return;
+            }
+            button.disabled = true;
+            try {
+                await actions.setNarratorBackground(chatId, factId, enable, secretConfirmed);
+                setNotice(enable ? '✓ 已设为旁白背景（仅限旁白按需召回）' : '已撤销旁白背景标记', 'ok');
+            } finally {
+                if (button.isConnected) button.disabled = false;
+            }
+            return;
+        }
         if(action==='deleteNpc') {
             const id=selectedNpcId;
             if(!id) return;
@@ -4728,6 +4884,9 @@ function bindPanel() {
     if (typeof mountScroll === 'function') scrollUI = mountScroll(panel);
     panel.addEventListener('click', handleClick);
     panel.addEventListener('toggle', openLogDetails, true);
+    panel.querySelector('[data-wb="narratorSection"]')?.addEventListener('toggle', () => {
+        renderNarratorSection(panel, memoryState || actions?.getState?.());
+    });
     panel.querySelector('[data-state="relationEditor"]')?.addEventListener?.('cancel', event => {
         event.preventDefault();
         closeRelationEditor();
@@ -6609,6 +6768,15 @@ function refreshPanel(panel, state) {
         }
     }
     syncField('maxPromptChars', Number(s.maxPromptChars) || 3200);
+    const rawSyncBatch = Number(s.backfillBatchTokens);
+    const syncBatchVal = Number.isFinite(rawSyncBatch) && rawSyncBatch > 0
+        ? Math.min(200000, Math.max(1500, Math.round(rawSyncBatch)))
+        : 0;
+    syncField('backfillBatchTokens', syncBatchVal);
+    const batchLabelEl = panel.querySelector('[data-state="backfillBatchLabel"]');
+    if (batchLabelEl) {
+        batchLabelEl.textContent = `${syncBatchVal > 0 ? `手动 ${syncBatchVal} tokens` : '自动（大模型最高 100k）'} · 遇截断/限流自动二分拆批`;
+    }
     syncField('maskAbsentHistory', s.maskAbsentHistory !== false, true);
     syncField('mergeAbsentPlaceholders', s.mergeAbsentPlaceholders !== false, true);
     syncField('hideUnresolvedLedger', Boolean(s.hideUnresolvedLedger), true);

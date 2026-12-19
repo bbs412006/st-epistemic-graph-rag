@@ -59,6 +59,7 @@ export function stripEmbeddingsFromSerialized(serialized) {
         ...(Array.isArray(serialized.roleStates) && serialized.roleStates.length
             ? { roleStates: serialized.roleStates.map(r => ({ ...r })) } : {}),
         ...(Array.isArray(serialized.excludedNpcs) && serialized.excludedNpcs.length ? {excludedNpcs:serialized.excludedNpcs.map(n=>({...n,aliases:[...(n.aliases||[])]}))} : {}),
+        ...(Array.isArray(serialized.archivedNpcs) && serialized.archivedNpcs.length ? { archivedNpcs: [...serialized.archivedNpcs] } : {}),
         ...(Array.isArray(serialized.personas) && serialized.personas.length ? {
             personas: serialized.personas.map(([id, actor]) => [id, snapshotActor(actor)]),
             activePersonaId: serialized.activePersonaId || null,

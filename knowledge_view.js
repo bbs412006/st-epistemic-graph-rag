@@ -101,7 +101,9 @@ export function knowledgeView(graph, {chatId='',maxFloor=0,asOf=null,log=null} =
         return {chatId,maxFloor,asOf:latest?null:floor,fact,cell:c,history,chain};
     }
     function page(limit, {onlySecret=false, offset=0, npcIds=[], query='', status='', sort='event'}={}) {
-        const allNpcs=Array.from(graph.npcs.values(), n=>({id:n.id,name:n.name||n.id}));
+        const allNpcs=Array.from(graph.npcs.values())
+            .filter(n => !graph.isNpcArchived?.(n.id))
+            .map(n=>({id:n.id,name:n.name||n.id}));
         if (protagonist && graph.personas?.has(protagonist)) {
             allNpcs.unshift({id:protagonist, name:graph.personaLabel(protagonist), kind:'persona'});
         }

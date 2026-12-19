@@ -602,7 +602,7 @@
 
 .egm-npc-meta {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr)) repeat(2, var(--egm-memory-button));
+    grid-template-columns: repeat(2, minmax(0, 1fr)) repeat(3, var(--egm-memory-button));
     gap: 8px;
     align-items: end;
     padding: 10px 12px;
@@ -3532,7 +3532,7 @@
     .eg-memory-panel [data-tabpanel="memories"] {
         --egm-memory-field-height: 38px;
     }
-    .eg-memory-panel .egm-npc-meta { grid-template-columns: repeat(2, var(--egm-memory-button)) minmax(0,1fr); }
+    .eg-memory-panel .egm-npc-meta { grid-template-columns: repeat(3, var(--egm-memory-button)) minmax(0,1fr); }
     .eg-memory-panel .egm-npc-meta label { grid-column: 1 / -1; }
     .eg-memory-panel .egm-npc-merge-row { gap: var(--egm-memory-gap); }
     .eg-memory-panel .egm-merge-label { flex-basis: 100%; }

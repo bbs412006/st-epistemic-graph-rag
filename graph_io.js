@@ -497,7 +497,7 @@ export async function importGraphJson(text, targetGraph) {
     const personas = Array.isArray(payload.personas) ? payload.personas.filter(p => p?.id && p?.name) : [];
     const events = Array.isArray(payload.events) ? payload.events : [];
     const commitments = Array.isArray(payload.commitments) ? payload.commitments : [];
-    if (!npcs.length && !events.length && !payload.excludedNpcs?.length && !commitments.length && !personas.length) throw new Error('JSON 里没有 npcs 或 events');
+    if (!npcs.length && !events.length && !payload.excludedNpcs?.length && !payload.archivedNpcs?.length && !commitments.length && !personas.length) throw new Error('JSON 里没有 npcs 或 events');
     if (personas.length) {
         const seen = new Set();
         for (const p of personas) {
@@ -517,6 +517,7 @@ export async function importGraphJson(text, targetGraph) {
     for (const record of Array.isArray(payload.excludedNpcs) ? payload.excludedNpcs : []) targetGraph.excludeNpcRecord?.(record);
 
     const pendingRelations = [];
+    const pendingArchived = new Set(Array.isArray(payload.archivedNpcs) ? payload.archivedNpcs.filter(id => typeof id === 'string' && id.trim()).map(id => id.trim()) : []);
     for (const n of npcs) {
         const name = typeof n === 'string' ? n : (n?.name || n?.id);
         if (name) {
@@ -525,6 +526,7 @@ export async function importGraphJson(text, targetGraph) {
                 ? targetGraph.registerNpc(name, name, aliases)
                 : targetGraph.ensureNpc(name, name, aliases);
             if (n?.abilities !== undefined) targetGraph.setAbilities(name, n.abilities);
+            if (n?.archived === true && resolved) pendingArchived.add(resolved);
             if (resolved && targetGraph.npcs?.has(resolved)) {
                 const npcObj = targetGraph.npcs.get(resolved);
                 if (n?.profile && typeof n.profile === 'object') {
@@ -585,6 +587,7 @@ export async function importGraphJson(text, targetGraph) {
                 ...f,
                 ...(sameFact && previous.shortId && { shortId: previous.shortId }),
                 ...((f.isCore || f.core || (sameFact && previous.isCore && f.isCore !== false)) ? { isCore: true } : {}),
+                ...((f.narratorBackground || (sameFact && previous.narratorBackground && f.narratorBackground !== false)) ? { narratorBackground: true } : {}),
                 ...(typeof f.anchor === 'string' && f.anchor.trim() ? { anchor: f.anchor.trim() } : {}),
                 ...(typeof f.supersedesFactId === 'string' && f.supersedesFactId.trim() ? { supersedesFactId: f.supersedesFactId.trim() } : {})
             });
@@ -754,6 +757,10 @@ export async function importGraphJson(text, targetGraph) {
         }));
     }
 
+    if (pendingArchived.size && typeof targetGraph.archiveNpc === 'function') {
+        for (const id of pendingArchived) targetGraph.archiveNpc(id);
+    }
+
     return {
         npcs: npcs.length,
         events: events.length,
@@ -797,19 +804,22 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
         ...(data.beliefObservations?.length && { beliefObservations: data.beliefObservations }),
         factSeq: data.factSeq ?? 0,
         ...(data.excludedNpcs?.length && {excludedNpcs:data.excludedNpcs}),
+        ...(data.archivedNpcs?.length && { archivedNpcs: [...data.archivedNpcs] }),
         npcs: data.npcs.map(([id, v]) => {
             const hasAbilities = Boolean(v?.abilities?.length);
             const hasAliases = Boolean(v?.aliases?.length);
+            const hasArchived = Boolean(v?.archived);
             const hasProfile = Boolean(v?.profile && typeof v.profile === 'object' && (
                 v.profile.role || v.profile.appearance || v.profile.status || v.profile.publicTraits || v.profile.privateTraits || v.profile.loreSeeded || (Array.isArray(v.profile.revisions) && v.profile.revisions.length)
             ));
             const hasRelations = Boolean(v?.relations && typeof v.relations === 'object' && Object.keys(v.relations).length > 0);
             const hasChapters = Boolean(Array.isArray(v?.chapters) && v.chapters.length > 0);
-            if (!hasAbilities && !hasAliases && !hasProfile && !hasRelations && !hasChapters) return id;
+            if (!hasAbilities && !hasAliases && !hasArchived && !hasProfile && !hasRelations && !hasChapters) return id;
             return {
                 name: id,
                 ...(hasAliases && { aliases: v.aliases }),
                 ...(hasAbilities && { abilities: v.abilities }),
+                ...(hasArchived && { archived: true }),
                 ...(hasProfile && { profile: v.profile }),
                 ...(hasRelations && { relations: v.relations }),
                 ...(hasChapters && { chapters: v.chapters })
@@ -844,6 +854,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                 keywords: f.keywords,
                 isSecret: f.isSecret,
                 ...(f.isCore && { isCore: true }),
+                ...(f.narratorBackground && { narratorBackground: true }),
                 ...(f.authorTags && { authorTags: true }),
                 ...(f.anchor && { anchor: f.anchor }),
                 ...(f.supersedesFactId && { supersedesFactId: f.supersedesFactId }),
