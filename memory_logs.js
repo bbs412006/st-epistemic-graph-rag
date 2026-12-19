@@ -241,7 +241,7 @@ export function summarizeLogs(entries = []) {
             recallCount++;
             const rated = isRecallEntryRated(entry);
             if (rated) ratedCount++;
-            else unratedRecallCount++;
+            else if (!entry.recallSkipped) unratedRecallCount++;
             if (entry.aiEval?.status === 'done') {
                 aiEvaluatedCount++;
                 missedFactsCount += Array.isArray(entry.aiEval.missedCandidates) ? entry.aiEval.missedCandidates.length : 0;
@@ -349,7 +349,7 @@ function classifyReplayCategory(entry) {
 
 export function buildRecallReplayExport(chatId, entries = [], { onlyRated = false, exportedAt = new Date().toISOString() } = {}) {
     const list = Array.isArray(entries) ? entries : [];
-    const recallEntries = list.filter(e => e?.kind === 'recall' && (!onlyRated || isRecallEntryRated(e)));
+    const recallEntries = list.filter(e => e?.kind === 'recall' && !e.recallSkipped && (!onlyRated || isRecallEntryRated(e)));
     const queries = [];
 
     for (const entry of recallEntries) {
@@ -889,22 +889,28 @@ export function createMemoryLogStore({
             const expandedTerms = Array.isArray(payload.expandedTerms)
                 ? payload.expandedTerms.map(t => clipText(t, 40)).filter(Boolean).slice(0, 12)
                 : [];
+            const recallSkipped = Boolean(payload.recallSkipped);
             const floor = Number.isInteger(payload.floor) ? payload.floor : null;
             const retrievalMsgId = Number.isInteger(payload.retrievalMsgId) ? payload.retrievalMsgId : floor;
             const title = payload.title
                 ? clipText(payload.title, 100)
-                : (isSceneMode
-                    ? `群像召回（${sceneNpcs.join('、') || '自动'}）`
-                    : `${speaker || '未指定角色'} 召回`);
+                : (recallSkipped
+                    ? (isSceneMode ? `群像首轮（${sceneNpcs.join('、') || '自动'}）` : `${speaker || '未指定角色'} · 首轮免召回`)
+                    : (isSceneMode
+                        ? `群像召回（${sceneNpcs.join('、') || '自动'}）`
+                        : `${speaker || '未指定角色'} 召回`));
             const summary = payload.summary
                 ? clipText(payload.summary, 320)
-                : `召回 ${recalledCount} 条 / 预算选入 ${emittedCount} 条${payload.promptChars ? ` · ${payload.promptChars} 字` : ''}`;
+                : (recallSkipped
+                    ? '首轮跳过召回（待回复后补建开场），仅做请求核对'
+                    : `召回 ${recalledCount} 条 / 预算选入 ${emittedCount} 条${payload.promptChars ? ` · ${payload.promptChars} 字` : ''}`);
 
             const entry = {
                 id: makeId('rec', ts),
                 ts,
                 chatId: cid,
                 kind: 'recall',
+                ...(recallSkipped ? { recallSkipped: true } : {}),
                 triggerType: clipText(payload.triggerType || 'normal', 24),
                 floor,
                 retrievalMsgId,

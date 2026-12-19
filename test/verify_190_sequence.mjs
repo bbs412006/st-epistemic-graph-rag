@@ -155,7 +155,7 @@ for (const endingFirst of [false, true]) {
     });
 }
 
-scenario('首轮在收楼后按开场、用户与回复、角色建档、评分、联动分析的顺序处理', async t => {
+scenario('首轮跳过召回并在收楼后按开场、用户与回复、角色建档、联动分析的顺序处理', async t => {
     const h = await fixture(t, { profile:true, judge:true });
     h.ctx.chat = [{ name:'沈星', is_user:false, mes:claim }];
     await h.handlers.get('chat_changed')();
@@ -183,13 +183,11 @@ scenario('首轮在收楼后按开场、用户与回复、角色建档、评分�
     const profile = await h.expectStage('graph','graph','profile');
     assert.ok(h.graph.coveredFloors.has(2));
     h.expectBusy();
-    profile.reply({role:'船长'});
-    const judge = await h.expectStage('graph','graph','profile','judge');
     assert.equal(ready, false);
     assert.equal(h.bridge().hasSettledReply(h.ctx.chatId, 2), false);
-    judge.reply(judgment);
+    profile.reply({role:'船长'});
     assert.equal(await analysis, true);
-    assert.equal(h.requests.length, 4);
+    assert.equal(h.requests.length, 3, '首轮跳过召回后不应浪费自动评分请求');
     assert.equal(h.bridge().hasSettledReply(h.ctx.chatId, 2), true);
     assert.equal(h.bridge().hasSettledReply(h.ctx.chatId, 0), false);
     assert.equal(h.graph.npcs.get('沈星').profile.role, '船长');

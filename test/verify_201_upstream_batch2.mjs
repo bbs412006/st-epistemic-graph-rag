@@ -14,6 +14,7 @@ import { stripEmbeddingsFromSerialized } from '../backend_sync.js';
 import { exportGraphJson, importGraphJson } from '../graph_io.js';
 import { relationView } from '../persona_link.js';
 import { bootHarness } from './host_fixture.mjs';
+import { icon as panelIcon } from '../ui_art.js';
 
 // ============================================================================
 // 1. 路人 / 退场角色移入背景（archivedNpcs）
@@ -386,4 +387,94 @@ test('Item 6: narratorBackground 零边约束、秘密二次确认、<narrator_m
     await importGraphJson(exported, g2);
     assert.equal(g2.facts.get('f_quake').narratorBackground, true);
     assert.equal(g2.facts.get('f_hidden_bomb').narratorBackground, false);
+});
+
+// ============================================================================
+// 7. 实测审计回归：展开旁白折叠卡、日志 opType 中文化、桥接活跃计数、单角色沙盒旁白与图标规范
+// ============================================================================
+test('Audit fixes: 旁白折叠卡 toggle 无异常、规范徽章/图标、opType 全中文化、桥接 npcCount 与沙盒一致性', async () => {
+    const h = await bootHarness({
+        chatId: 'audit-regression-chat',
+        chat: [
+            { is_user: false, name: '沈星', mes: '码头起雾，远方钟楼敲响。' },
+            { is_user: true, name: '林舟', mes: '钟楼怎么响了？' }
+        ]
+    });
+    // 0. 首轮开局（#2 生成前）：触发真实拦截器，确认写入 recallSkipped: true 诊断记录且不计入待评分
+    await h.idxSandbox.globalThis.epistemicGraphInterceptor(structuredClone(h.ctx.chat), 8192, () => {}, 'normal');
+    const preLogs = h.wandActions.getLogs();
+    assert.equal(preLogs.entries.filter(e => e.kind === 'recall' && e.recallSkipped === true).length, 1, '首轮应生成带 recallSkipped: true 的生成校验记录');
+    assert.equal(preLogs.summary.unratedRecallCount, 0, '首轮免召回不得计入未评分总数');
+
+    h.graph.registerNpc('沈星');
+    h.graph.registerNpc('路人甲');
+    await h.graph.ingestEvent({
+        event: { id: 'ev_1', messageId: 0, participants: ['沈星', '路人甲'] },
+        facts: [
+            { id: 'f_s1', content: '沈星检查了货船缆绳。', entities: ['沈星', '货船'], keywords: ['缆绳'] },
+            { id: 'f_nb1', content: '远方钟楼在正午之前突兀敲响了三下。', entities: ['钟楼'], keywords: ['钟楼', '敲响'], isSecret: false },
+            { id: 'f_nb2', content: '地下室备用阀门悄然渗水。', entities: ['地下室', '阀门'], keywords: ['渗水'], isSecret: true }
+        ],
+        epistemicGrants: [
+            { npcId: '沈星', factId: 'f_s1', sourceType: 'ACTOR', learnedAtMsg: 0 },
+            { npcId: '路人甲', factId: 'f_s1', sourceType: 'WITNESS', learnedAtMsg: 0 }
+        ]
+    });
+
+    // 1. 归档路人甲 -> 桥接 status().npcCount 必须与活跃角色数一致，同时附带 archivedNpcCount
+    await h.wandActions.archiveNpc('路人甲');
+    const bridgeStatus = h.idxSandbox.globalThis.__haroMemory__?.status?.();
+    assert.equal(bridgeStatus?.npcCount, 1, '桥接 npcCount 应仅统计活跃角色');
+    assert.equal(bridgeStatus?.archivedNpcCount, 1, '桥接应单独报告 archivedNpcCount');
+
+    // 2. 启用旁白背景 + 核心记忆 -> 校验单角色沙盒预演 <narrator_memory> 且拒绝/过滤背景角色
+    await h.wandActions.toggleFactCore('f_s1', true);
+    await h.wandActions.setNarratorBackground('audit-regression-chat', 'f_nb1', true, false);
+    const singlePg = await h.wandActions.runRecallPlayground({
+        isSceneMode: false,
+        speaker: '沈星',
+        queryText: '钟楼敲响三下'
+    });
+    assert.ok(singlePg.prompt.includes('<narrator_memory>'), '单角色召回沙盒应与真实发送一致，预演 <narrator_memory>');
+    assert.ok(singlePg.prompt.includes('远方钟楼在正午之前突兀敲响了三下'));
+    await assert.rejects(
+        () => h.wandActions.runRecallPlayground({ isSceneMode: false, speaker: '路人甲', queryText: '缆绳' }),
+        /活跃测试角色/
+    );
+    const scenePg = await h.wandActions.runRecallPlayground({
+        isSceneMode: true,
+        sceneNpcs: ['沈星', '路人甲'],
+        queryText: '钟楼敲响'
+    });
+    assert.deepEqual(scenePg.sceneNpcs, ['沈星'], '群像沙盒手动名单应过滤已归档背景角色');
+
+    // 3. 面板 UI 规范检查：toggle 展开旁白折叠卡不抛 ReferenceError、使用规范样式与图标、opType 全中文化
+    h.uiSandbox.openMemoryCenter('memories');
+    await new Promise(r => setTimeout(r, 0));
+    const narSec = h.panel.querySelector('[data-wb="narratorSection"]');
+    assert.ok(narSec && !narSec.hidden, '存在无归属事实时旁白背景折叠卡应可见');
+    narSec.open = true;
+    await h.panel.dispatch('toggle', narSec);
+    const narList = h.panel.querySelector('[data-wb="narratorList"]');
+    assert.ok(narList?.querySelector('.egm-cmt-row'), '旁白列表项应使用规范 .egm-cmt-row 容器');
+    assert.ok(narList?.querySelector('.egm-badge-secret'), '秘密旁白应使用跨页统一的 .egm-badge-secret');
+    assert.ok(narList?.querySelector('.egm-badge-emitted'), '已启用旁白应使用 .egm-badge-emitted');
+
+    assert.ok(panelIcon('stack').includes('egm-ico'), 'stack 图标应存在于 ui_art.js');
+    assert.ok(panelIcon('hide').includes('egm-ico'), 'hide 图标应存在于 ui_art.js');
+    assert.ok(panelIcon('book').includes('egm-ico'), 'book 图标应存在于 ui_art.js');
+    assert.ok(h.panel.querySelector('[data-fold="backfillBatch"] [data-config-field="backfillBatchTokens"]'), '回填批量预算折叠卡应存在');
+
+    // 切到日志页校验所有新 opType 均为中文标签（无 fact_core / npc_archive / narrator_bg 裸英文）
+    // 同时确认首轮免召回记录渲染为「首轮免召回」、不显示「批量评分 (1)」
+    await h.panel.dispatch('click', h.panel.querySelector('[role="tab"][data-tab="logs"]'));
+    await new Promise(r => setTimeout(r, 0));
+    const logsHtml = h.panel.querySelector('[data-state="logsList"]')?.textContent || '';
+    assert.ok(logsHtml.includes('核心记忆'), 'fact_core 应渲染为「核心记忆」');
+    assert.ok(logsHtml.includes('背景角色'), 'npc_archive 应渲染为「背景角色」');
+    assert.ok(logsHtml.includes('旁白背景'), 'narrator_bg 应渲染为「旁白背景」');
+    assert.ok(logsHtml.includes('首轮免召回'), '首轮跳过召回记录应渲染为「首轮免召回」而非误导性 0 条召回');
+    assert.ok(logsHtml.includes('首轮跳过召回（待回复后补建开场）'));
+    assert.equal(h.panel.querySelector('[data-action="judgePendingLogs"]')?.textContent?.trim(), '批量评分', '首轮免召回不得计入批量评分数量');
+    assert.doesNotMatch(logsHtml, /\b(fact_core|npc_archive|npc_restore|narrator_bg|followup_review)\b/);
 });

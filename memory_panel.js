@@ -1079,19 +1079,19 @@ function memoriesTabHtml() {
         <div class="egm-memory-paging" data-wb="memoryPaging" hidden></div>
         </div>
       </div>
-      <details class="egm-settings-card egm-fold-card" data-wb="archivedNpcSection" hidden style="margin-top:10px;">
+      <details class="egm-settings-card egm-fold-card" data-wb="archivedNpcSection" hidden>
         <summary class="egm-fold-summary">
-          <span class="egm-section-title" data-wb="archivedNpcTitle">背景角色（0）</span>
+          <span class="egm-section-title">${egIcon('hide')}<span data-wb="archivedNpcTitle">背景角色（0）</span></span>
           <span class="egm-fold-sub">路人或退场角色不占活跃列表、不参与召回，保留历史与别名随时可恢复。</span>
         </summary>
-        <div class="egm-fold-body" data-wb="archivedNpcList"></div>
+        <div class="egm-fold-body egm-cmt-list" data-wb="archivedNpcList"></div>
       </details>
-      <details class="egm-settings-card egm-fold-card" data-wb="narratorSection" hidden style="margin-top:10px;">
+      <details class="egm-settings-card egm-fold-card" data-wb="narratorSection" hidden>
         <summary class="egm-fold-summary">
-          <span class="egm-section-title" data-wb="narratorTitle">旁白背景事件（0）</span>
+          <span class="egm-section-title">${egIcon('book')}<span data-wb="narratorTitle">旁白背景事件（0）</span></span>
           <span class="egm-fold-sub">无归属事件可标为旁白背景按需召回（仅限旁白，NPC 仍须独立获知）。</span>
         </summary>
-        <div class="egm-fold-body" data-wb="narratorList"></div>
+        <div class="egm-fold-body egm-cmt-list" data-wb="narratorList"></div>
       </details>
     </section>`;
 }
@@ -1155,7 +1155,7 @@ function backfillTabHtml(state = {}) {
 
       <details class="egm-settings-card egm-fold-card" data-fold="backfillBatch">
         <summary class="egm-fold-summary">
-          <span class="egm-section-title">${egIcon('bolt')}批量与 Token 预算</span>
+          <span class="egm-section-title">${egIcon('stack')}批量与 Token 预算</span>
           <span class="egm-fold-sub" data-state="backfillBatchLabel">${escapeHtml(batchBudgetLabel)} · 遇截断/限流自动二分拆批</span>
         </summary>
         <div class="egm-fold-body">
@@ -2635,10 +2635,10 @@ function renderNarratorSection(panel, state = {}) {
         const floorTag = Number.isInteger(fact.messageId) ? `#${fact.messageId}` : '';
         const badges = [
             floorTag ? `<span class="egm-badge">${escapeHtml(floorTag)}</span>` : '',
-            fact.isSecret ? '<span class="egm-badge is-secret">秘密</span>' : '',
-            fact.enabled ? '<span class="egm-badge is-core">已启用</span>' : ''
+            fact.isSecret ? `<span class="egm-badge egm-badge-secret">${egIcon('lock')}秘密</span>` : '',
+            fact.enabled ? `<span class="egm-badge egm-badge-emitted">${egIcon('ok')}已启用</span>` : ''
         ].filter(Boolean).join('');
-        return `<div class="egm-cmt-item" style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:wrap;min-width:0;">
+        return `<div class="egm-cmt-row" style="align-items:flex-start;min-width:0;">
           <div style="flex:1 1 180px;min-width:0;overflow-wrap:anywhere;">
             ${badges ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:4px;">${badges}</div>` : ''}
             <div style="font-size:12.5px;line-height:1.45;">${escapeHtml(fact.content || '')}</div>
@@ -2669,7 +2669,7 @@ function renderBackgroundSections(panel, state = {}) {
                     `${Number(n.memoryCount) || 0} 条记忆`,
                     Array.isArray(n.aliases) && n.aliases.length ? `别名：${n.aliases.join('、')}` : ''
                 ].filter(Boolean).join(' · ');
-                return `<div class="egm-cmt-item" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;min-width:0;">
+                return `<div class="egm-cmt-row" style="min-width:0;">
                   <div style="flex:1 1 160px;min-width:0;overflow-wrap:anywhere;">
                     <strong>${escapeHtml(n.name || n.id)}</strong>
                     <div class="egm-hint-text" style="margin:2px 0 0;">${escapeHtml(sub)}</div>
@@ -2736,7 +2736,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     if (archiveBtn) archiveBtn.disabled = !npcs.length || !state.hasChat || Boolean(state.running);
     const deleteBtn=panel.querySelector('[data-action="deleteNpc"]');
     if(deleteBtn) deleteBtn.disabled=!npcs.length||!state.hasChat||Boolean(state.running);
-    renderBackgroundSections(panel, state);
+    if (!listOnly) renderBackgroundSections(panel, state);
     const repairBtn=panel.querySelector('[data-action="repairNpc"]');
     if(repairBtn) repairBtn.disabled=!npcs.length||!state.hasChat||Boolean(state.running)||graphApiDirty();
     const stopRepair=panel.querySelector('[data-action="stopNpcRepair"]');
@@ -4541,17 +4541,19 @@ async function handleClick(event) {
         if(action==='archiveNpc') {
             const id=selectedNpcId;
             if(!id || typeof actions?.archiveNpc !== 'function') return;
-            await actions.archiveNpc(id);
+            const res = await actions.archiveNpc(id);
+            if(!res?.ok) throw Error('归档失败，聊天可能已经切换');
             selectedNpcId='';
-            setNotice('✓ 已将「'+id+'」移入背景角色（保留历史，随时可在底部恢复）','ok');
+            setNotice('✓ 已将「'+(res.npcId || id)+'」移入背景角色（保留历史，随时可在底部恢复）','ok');
             refreshMemoryPanel(); return;
         }
         if(action==='restoreNpc') {
             const id=button.dataset.npcId||'';
             if(!id || typeof actions?.restoreNpc !== 'function') return;
-            await actions.restoreNpc(id);
-            selectPanelRole(id);
-            setNotice('✓ 已将「'+id+'」恢复为活跃角色','ok');
+            const res = await actions.restoreNpc(id);
+            if(!res?.ok) throw Error('恢复失败，聊天可能已经切换');
+            selectPanelRole(res.npcId || id);
+            setNotice('✓ 已将「'+(res.npcId || id)+'」恢复为活跃角色','ok');
             refreshMemoryPanel(); return;
         }
         if(action==='toggleNarratorBackground') {
@@ -4884,9 +4886,11 @@ function bindPanel() {
     if (typeof mountScroll === 'function') scrollUI = mountScroll(panel);
     panel.addEventListener('click', handleClick);
     panel.addEventListener('toggle', openLogDetails, true);
-    panel.querySelector('[data-wb="narratorSection"]')?.addEventListener('toggle', () => {
-        renderNarratorSection(panel, memoryState || actions?.getState?.());
-    });
+    panel.addEventListener('toggle', event => {
+        if (event.target?.matches?.('[data-wb="narratorSection"]')) {
+            renderNarratorSection(panel, actions?.getState?.());
+        }
+    }, true);
     panel.querySelector('[data-state="relationEditor"]')?.addEventListener?.('cancel', event => {
         event.preventDefault();
         closeRelationEditor();
@@ -6053,12 +6057,17 @@ function opTypeMeta(opType) {
         reindex: { icon: 'chain', label: '补齐向量', cls: 'is-info' },
         fact_delete: { icon: 'trash', label: '删除事实', cls: 'is-warn' },
         fact_edit: { icon: 'edit', label: '精修记忆', cls: 'is-info' },
+        fact_core: { icon: 'star', label: '核心记忆', cls: 'is-accent' },
         fact_add: { icon: 'plus', label: '手动补记', cls: 'is-ok' },
         fact_revoke: { icon: 'edit', label: '更正知情', cls: 'is-warn' },
         fact_forget: { icon: 'hide', label: '角色忘却', cls: 'is-warn' },
         belief: { icon: 'message', label: '主观判断', cls: 'is-info' },
         npc_add: { icon: 'plus', label: '新增角色', cls: 'is-ok' },
         npc_delete: { icon: 'trash', label: '删除角色', cls: 'is-warn' },
+        npc_archive: { icon: 'hide', label: '背景角色', cls: 'is-info' },
+        npc_restore: { icon: 'profile', label: '恢复角色', cls: 'is-ok' },
+        narrator_bg: { icon: 'book', label: '旁白背景', cls: 'is-accent' },
+        followup_review: { icon: 'mark', label: '归档查漏', cls: 'is-info' },
         npc_alias: { icon: 'mark', label: '别名更新', cls: 'is-info' },
         npc_profile: { icon: 'profile', label: '角色档案', cls: 'is-accent' },
         relation: { icon: 'chain', label: '主观关系', cls: 'is-accent' },
@@ -6300,7 +6309,7 @@ function renderLogBody(entry, judgeBusy) {
             }).join('')}
           </div>` : ''}
         </div>`;
-    } else {
+    } else if (!entry.recallSkipped) {
         aiBoxHtml = `<div class="egm-ai-eval-box is-idle">
           <div class="egm-ai-eval-head">
             <span class="egm-hint-text" style="margin:0;">尚未 AI 评分${runnerUpsCount ? `（已快照 ${runnerUpsCount} 条落选候选供漏检分析）` : ''}${entry.replyExcerpt ? ' · 已附正文回复' : ''}</span>
@@ -6311,7 +6320,9 @@ function renderLogBody(entry, judgeBusy) {
 
     const stopped = entry.deliveryStatus === 'failed';
     const itemsHtml = items.length === 0
-        ? '<div class="egm-log-empty-items">本轮未召回活跃事实。' + (stopped ? '' : '可用「AI 评分」结合落选候选池检查是否漏召回。') + '</div>'
+        ? (entry.recallSkipped
+            ? '<div class="egm-log-empty-items">首轮开场白尚未建图，本轮已按规则跳过记忆召回；仅保留请求核对与生成诊断。</div>'
+            : '<div class="egm-log-empty-items">本轮未召回活跃事实。' + (stopped ? '' : '可用「AI 评分」结合落选候选池检查是否漏召回。') + '</div>')
         : items.map((it, idx) => {
             const markKey = entry.isSceneMode && it.npcId ? `${it.npcId}::${it.factId}` : it.factId;
             const currentMark = effMarks[markKey] || effMarks[it.factId] || '';
@@ -6390,8 +6401,10 @@ function renderLogBody(entry, judgeBusy) {
             </div>` : ''}
           </details>
           ${aiEval ? aiBoxHtml : ''}
-          <h4 class="egm-subhead">① 召回明细（${items.length} 条${entry.historicalCount ? `，旧状态 ${entry.historicalCount} 条` : ''}）</h4>
-          <div class="egm-log-facts">${itemsHtml}${historicalHtml}</div>
+          ${entry.recallSkipped && !items.length && !entry.historicalCount
+              ? `<div class="egm-log-facts">${itemsHtml}</div>`
+              : `<h4 class="egm-subhead">① 召回明细（${items.length} 条${entry.historicalCount ? `，旧状态 ${entry.historicalCount} 条` : ''}）</h4>
+          <div class="egm-log-facts">${itemsHtml}${historicalHtml}</div>`}
           ${renderLogStages(entry)}
           ${aiEval ? '' : aiBoxHtml}
         </div>`;
@@ -6521,7 +6534,7 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
         if (logFilter === 'recall' && entry.kind !== 'recall') return false;
         if (logFilter === 'op' && entry.kind !== 'op') return false;
         if (logFilter === 'rated' && !isLogRated(entry)) return false;
-        if (logFilter === 'unrated' && (entry.kind !== 'recall' || isLogRated(entry))) return false;
+        if (logFilter === 'unrated' && (entry.kind !== 'recall' || entry.recallSkipped || isLogRated(entry))) return false;
         if (logFilter === 'low' && !isLogLowRated(entry)) return false;
         if (!q) return true;
         const haystack = [
@@ -6580,11 +6593,12 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
             </article>`;
         }
 
-        renderedRecalls++;
+        const isSkippedRecall = Boolean(entry.recallSkipped);
+        if (!isSkippedRecall) renderedRecalls++;
         const effScore = effectiveLogScore(entry);
         const effVerdict = effectiveLogVerdict(entry);
         const isLow = isLogLowRated(entry);
-        const defaultOpenDetails = renderedRecalls === 1 || isLow;
+        const defaultOpenDetails = (!isSkippedRecall && renderedRecalls === 1) || isLow || entry.deliveryStatus === 'failed';
         const detailsOpen = logDetailOpenState.has(entry.id) ? Boolean(logDetailOpenState.get(entry.id)) : defaultOpenDetails;
         const legacy = entry.traceVersion !== 2;
         const speakerLabel = entry.isSceneMode
@@ -6596,6 +6610,15 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
             : (effVerdict === 'good'
                 ? '<span class="egm-ta-pill is-ok">准确</span>'
                 : (effVerdict === 'bad' ? '<span class="egm-ta-pill is-warn">待改进</span>' : ''));
+        const recallPillHtml = isSkippedRecall
+            ? `<span class="egm-ta-pill is-info">${egIcon('clock')} 首轮免召回</span>`
+            : `<span class="egm-ta-pill is-recall">${egIcon('compass')} 记忆召回</span>`;
+        const metricsHtml = isSkippedRecall
+            ? `<span>首轮跳过召回（待回复后补建开场）</span><span class="egm-log-time">${escapeHtml(timeStr)}</span>`
+            : `<span>召回 ${entry.recalledCount || 0} 条</span>
+                <span>· 预算选入 ${entry.emittedCount || 0} 条</span>
+                <span>· 检索 ${entry.elapsedMs ?? 0} ms</span>
+                <span class="egm-log-time">${escapeHtml(timeStr)}</span>`;
 
         // Only build full traces for open cards. Search, counts, export
         // and rating still use the entire underlying log.
@@ -6606,7 +6629,7 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
             <summary>
               <span class="egm-log-head">
                 <span class="egm-log-head-left">
-                  <span class="egm-ta-pill is-recall">${egIcon('compass')} 记忆召回</span>
+                  ${recallPillHtml}
                   <strong class="egm-log-title">${escapeHtml(speakerLabel)}</strong>
                   ${floorBadge}
                   ${ratingBadgeHtml}
@@ -6615,10 +6638,7 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
                 ${egIcon('down')}
               </span>
               <span class="egm-log-metrics">
-                <span>召回 ${entry.recalledCount || 0} 条</span>
-                <span>· 预算选入 ${entry.emittedCount || 0} 条</span>
-                <span>· 检索 ${entry.elapsedMs ?? 0} ms</span>
-                <span class="egm-log-time">${escapeHtml(timeStr)}</span>
+                ${metricsHtml}
               </span>
               ${legacy || entry.traceReduced ? `<span class="egm-log-note">${legacy ? '旧版日志' : '精简存档'}仅保留预览，内容可能被截断。</span>` : ''}
             </summary>

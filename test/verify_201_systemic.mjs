@@ -489,12 +489,18 @@ test('开局首轮（#2 生成前）跳过召回，#2 到达后后台依次建�
     h.graph.retrieveContextForNpc = async (...args) => { retrieveCalls++; return origSingle(...args); };
     h.graph.buildSceneEpistemicPrompt = async (...args) => { retrieveCalls++; return origScene(...args); };
 
-    // 1. 生成 #2 前：不做召回，流程日志明确标记首轮跳过召回
+    // 1. 生成 #2 前：不做召回，流程日志明确标记首轮跳过召回；日志页仅保留请求校验记录（recallSkipped: true，不计入未评分）
     await h.env.epistemicGraphInterceptor(structuredClone(h.ctx.chat), 8192, assert.fail, 'normal');
     assert.equal(retrieveCalls, 0, '#2 生成前不应执行任何图谱召回');
     const tlBefore2 = h.flowEntries();
     assert.ok(tlBefore2.some(e => e.code === 'skipRecall' && e.floor === 2), '时间线应记录首轮跳过召回');
     assert.equal(tlBefore2.some(e => e.code === 'recall' && e.floor === 2), false, '#2 不应输出常规召回记录');
+    const logsAfter2 = h.wandActions.getLogs();
+    const rec2 = logsAfter2.entries.filter(e => e.kind === 'recall' && e.floor === 2);
+    assert.equal(rec2.length, 1, '#2 应保留请求核对与生成诊断记录');
+    assert.equal(rec2[0].recallSkipped, true, '#2 诊断记录应标记 recallSkipped: true');
+    assert.equal(rec2[0].recalledCount, 0);
+    assert.equal(logsAfter2.summary.unratedRecallCount, 0, '首轮免召回记录不得计入批量评分待评数');
     assert.equal(h.requests.length, 0, '#2 到达前不应提前建 #0');
 
     // 2. #2 到达后：后台依次建完 #0 与 #2
@@ -504,9 +510,14 @@ test('开局首轮（#2 生成前）跳过召回，#2 到达后后台依次建�
     assert.deepEqual(extractedFloors, [0, 2], '#2 到达后应按顺序连续建完 #0 与 #2');
     assert.deepEqual(h.facts(), [openingProse, reply2Prose]);
 
-    // 3. 下一轮（#4 生成前）：正常恢复召回
+    // 3. 下一轮（#4 生成前）：正常恢复召回并写入召回日志
     h.ctx.chat.push(player('刚才那把铜钥匙呢？'));
     await h.env.epistemicGraphInterceptor(structuredClone(h.ctx.chat), 8192, assert.fail, 'normal');
     assert.equal(retrieveCalls, 1, '首轮之后（#4 生成前）必须正常恢复召回');
     assert.ok(h.flowEntries().some(e => e.code === 'recall' && e.floor === 4));
+    const logsAfter4 = h.wandActions.getLogs();
+    const rec4 = logsAfter4.entries.filter(e => e.kind === 'recall' && e.floor === 4);
+    assert.equal(rec4.length, 1);
+    assert.equal(Boolean(rec4[0].recallSkipped), false, '#4 正常召回不应标记 recallSkipped');
+    assert.equal(logsAfter4.summary.unratedRecallCount, 1, '仅 #4 正常召回计入待评数');
 });

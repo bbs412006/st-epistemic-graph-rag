@@ -2430,6 +2430,7 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
 
 function enqueueAutoRecallJudge(chatId, logId) {
     if (!chatId || !logId) return;
+    if (memoryLogStore?.getEntry?.(chatId, logId)?.recallSkipped) return;
     if (judgeDeferred(chatId)) {
         queueDeferredAutoJudge(chatId,logId,'等待归档或写作分析');
         return;
@@ -2453,7 +2454,7 @@ function enqueueAutoRecallJudge(chatId, logId) {
         const ctx = getContext();
         if (currentChatId() !== chatId) return;
         const existing = memoryLogStore?.getEntry?.(chatId, logId);
-        if (!existing || existing.kind !== 'recall' || isRecallEntryAlreadyRated(existing) || failedTail(chatId)) return;
+        if (!existing || existing.kind !== 'recall' || existing.recallSkipped || isRecallEntryAlreadyRated(existing) || failedTail(chatId)) return;
         if (existing.branch && !memoryLogStore.matchesBranch(existing,ctx.chat,logFloorStamp)) return;
         const taBusy = detectTransAmPresence(ctx, globalThis).busy || rubyBusy(chatId);
         if (backfillJob || recallJudgeJob || taBusy) {
@@ -2498,7 +2499,7 @@ async function runRecallJudgeBatch({ limit = 10 } = {}) {
     if (detectTransAmPresence(getContext(), globalThis).busy) throw Error('三红大总结正在运行，请稍后再评分');
     const logs = memoryLogStore.getLogs(cid);
     const maxItems = Math.max(1, Math.min(30, Number(limit) || 10));
-    const targets = logs.filter(e => e.kind === 'recall' && !isRecallEntryAlreadyRated(e)).slice(0, maxItems);
+    const targets = logs.filter(e => e.kind === 'recall' && !e.recallSkipped && !isRecallEntryAlreadyRated(e)).slice(0, maxItems);
     if (!targets.length) return { total: 0, succeeded: 0, failed: 0, aborted: false };
 
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -5483,8 +5484,11 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         const historicalItems = isSceneMode
             ? sceneRecallDetails.flatMap(d => (d.historicalFacts || []).map(it => ({...it, npcId: d.npcId, emitted: false})))
             : historicalFacts.map(it => ({...it, npcId: resolvedNpc, emitted: emittedHistoricalIds.includes(it.factId)}));
-        if (skipOpeningRecall) traceFlow('skipRecall', targetFloor);
-        else traceFlow('recall',targetFloor,{visible:visibleCount,recalled:recalledCount,selected:emittedCount,ms:Math.round(recallElapsedMs)});
+        if (skipOpeningRecall) {
+            traceFlow('skipRecall', targetFloor);
+        } else {
+            traceFlow('recall',targetFloor,{visible:visibleCount,recalled:recalledCount,selected:emittedCount,ms:Math.round(recallElapsedMs)});
+        }
         const logged = recordRecallLog(startChatId, {
             ...memoryLogStore.captureBranch?.(rawChat, targetFloor, logFloorStamp),
             historicalItems,
@@ -5502,6 +5506,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
             visibleCount,
             elapsedMs: recallElapsedMs,
             stats: generationStats(trace),
+            recallSkipped: Boolean(skipOpeningRecall),
             recalledCount,
             historicalCount,
             emittedCount,
@@ -5515,8 +5520,8 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         refreshMemoryPanel();
     }
 
-    // Codex #8 & #9 修复：仅在有实际进入提示词的条目或需回挂回复摘要的召回日志时，按生成回合与预期楼层绑定上下文
-    pendingRecallContext = (injectedFactsByNpc.size > 0 || emittedReminders.length || recordedRecallLogId)
+    // Codex #8 & #9 修复：仅在有实际进入提示词的条目、需回挂回复摘要的召回日志或首轮延迟建图待接管回复时，按生成回合与预期楼层绑定上下文
+    pendingRecallContext = (injectedFactsByNpc.size > 0 || emittedReminders.length || recordedRecallLogId || skipOpeningRecall)
         ? {
             chatId: startChatId,
             epoch: myEpoch,
@@ -7808,6 +7813,7 @@ function syncHaroBridgeState() {
     const hasSubApiForBuild = (s.summaryApi?.mode || 'tavern') !== 'tavern' && !buildConnectionPaused(s) && !s.pauseBackground;
     const realtimeBuildMode = ['hybrid', 'background', 'inline'].includes(s.realtimeBuildMode) ? s.realtimeBuildMode : 'hybrid';
     const inlineBuildEnabled = (s.enabled !== false) && !(realtimeBuildMode === 'background' && hasSubApiForBuild);
+    const activeNpcCount = () => Array.from(graph.npcs.keys()).filter(id => !graph.isNpcArchived?.(id)).length;
     const status = {
         enabled: s.enabled !== false,
         realtimeBuildMode,
@@ -7818,7 +7824,8 @@ function syncHaroBridgeState() {
         activeNpc: resolveActiveNpc(),
         analysisAccess: s.analysisAccess,
         factCount: graph.facts.size,
-        npcCount: graph.npcs.size,
+        npcCount: activeNpcCount(),
+        archivedNpcCount: graph.archivedNpcs?.size || 0,
         coveredFloorCount: graph.coveredFloors.size,
         pendingSync: pendingTransamSync?.chatId === currentChatId() ? pendingTransamSync : null,
         // 第二轮#20: 仅在检测到三红时统计阻塞楼层
@@ -7873,7 +7880,7 @@ function syncHaroBridgeState() {
         sceneHistorySummary,
         recentNarrativeRows,
         status: () => ({ ...status, busy: turnBusy(currentChatId()), chatId: currentChatId(),
-            factCount:graph.facts.size, npcCount:graph.npcs.size, coveredFloorCount:graph.coveredFloors.size }),
+            factCount:graph.facts.size, npcCount:activeNpcCount(), archivedNpcCount:graph.archivedNpcs?.size || 0, coveredFloorCount:graph.coveredFloors.size }),
         openCenter: (tab) => {
             try { openMemoryCenter?.(tab); } catch { /* ignore */ }
         },
@@ -8739,7 +8746,7 @@ const wandActions = {
 
         if (isSceneMode) {
             const manual = Array.isArray(opts.sceneNpcs) && opts.sceneNpcs.length;
-            const observed = manual ? opts.sceneNpcs.map(n => graph.resolveNpcId(n)).filter(n => n && graph.npcs.has(n))
+            const observed = manual ? opts.sceneNpcs.map(n => graph.resolveNpcId(n)).filter(n => n && graph.npcs.has(n) && !graph.isNpcArchived?.(n))
                 : resolveLatestObservedPresence(rawChat, rawChat.length);
             const pick = resolveSceneNpcs(rawChat, { maxFloor: rawChat.length, queryText, turnText: queryText, observedPresent: observed });
             const requested = manual ? observed : pick.sceneNpcs;
@@ -8774,13 +8781,14 @@ const wandActions = {
             };
         }
 
-        const rawSpeaker = String(opts.speaker || '').trim() || resolveActiveNpc() || graph.npcs.keys().next().value || '';
+        const firstActiveNpc = Array.from(graph.npcs.keys()).find(id => !graph.isNpcArchived?.(id)) || '';
+        const rawSpeaker = String(opts.speaker || '').trim() || resolveActiveNpc() || firstActiveNpc;
         const resolvedNpc = graph.resolveNpcId(rawSpeaker);
-        if (!resolvedNpc || !graph.npcs.has(resolvedNpc)) {
-            throw Error('请先选择有效的测试角色');
+        if (!resolvedNpc || !graph.npcs.has(resolvedNpc) || graph.isNpcArchived?.(resolvedNpc)) {
+            throw Error('请先选择有效的活跃测试角色');
         }
         const presentNpcs = Array.isArray(opts.presentNpcs) && opts.presentNpcs.length
-            ? opts.presentNpcs.map(n => graph.resolveNpcId(n)).filter(Boolean)
+            ? opts.presentNpcs.map(n => graph.resolveNpcId(n)).filter(n => n && !graph.isNpcArchived?.(n))
             : resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, rawChat.length);
         const meta = {};
         const res = await graph.retrieveContextForNpc({
@@ -8804,6 +8812,7 @@ const wandActions = {
             recallOptions: recallOpts,
             outEmittedFacts: emitted,
             presetCalendar: usesTransAmCalendar(),
+            queryText,
             queryContext: { presentNpcs, queryText, currentLocation, currentMsgId: rawChat.length }
         });
         const emittedSet = new Set(emitted.map(f => f.factId));
