@@ -53,7 +53,8 @@ test('动态前缀、相邻正文、盲抽和图谱的读取边界一致，不�
 });
 
 only('作者版升级和二次升级，原生抽签、历史窗口、归档、调度、正则和自定义脚本共存',async()=>{
-    assert.equal(merged.extensions.transam_console.presetVersion,'1.5.1.16');
+    const ver=merged.extensions.transam_console.presetVersion;
+    assert.ok(['1.5.1.16','1.6.0.9'].includes(ver),ver);
     assert.equal(scripts.length,6);
     for(const source of scripts)new vm.Script(source);
     assert.ok(scripts[0].includes('P26-public-recaps'));
@@ -69,14 +70,15 @@ only('作者版升级和二次升级，原生抽签、历史窗口、归档、�
     assert.match(factory[0].content,/profilePatches/);
     for(const {order} of merged.prompt_order)assert.equal(order.filter(p=>p.identifier==='ta-haro-memory').length,1);
     if (raw) {
-        if(file)assert.deepEqual(read(file),merged);
+        if(file && read(file).extensions?.transam_console?.presetVersion===ver)assert.deepEqual(read(file),merged);
         assert.deepEqual(raw.extensions.tavern_helper.scripts[2],merged.extensions.tavern_helper.scripts[2]);
         assert.deepEqual(raw.extensions.regex_scripts.map(r=>r.id),merged.extensions.regex_scripts.map(r=>r.id));
         for(const [name,p] of Object.entries(raw.extensions.transam_console.tierPacks)) {
             const pack=merged.extensions.transam_console.tierPacks[name];
             for (const id of ['ta-random-reaction','ta-reaction-dice-pool','ta-affection-hub','ta-style-modern-diction','ta-world-autonomy','main','ta-prose-baseline'])
                 assert.equal(p[id],pack[id],name+'/'+id);
-            assert.match(pack['ta-history-window'],/With Haro|哈啰联动/);
+            if (typeof pack['ta-history-window']==='string')
+                assert.match(pack['ta-history-window'],/With Haro|哈啰联动/,name);
         }
     }
     const next=await upgradeHistoryFile(JSON.stringify(merged));
@@ -89,6 +91,37 @@ only('作者版升级和二次升级，原生抽签、历史窗口、归档、�
     const safe=await upgradeHistoryFile(JSON.stringify(derived));
     assert.equal(safe.nativeDiceReady,false);
     assert.equal(JSON.parse(safe.json).extensions.tavern_helper.scripts[5].content,derived.extensions.tavern_helper.scripts[5].content);
+    if (ver === '1.6.0.9') {
+        const tc = merged.extensions.transam_console;
+        const tp = tc.tierPacks;
+        assert.ok(tp.commonHE, '1.6.0.9 must retain commonHE tierPack');
+        assert.deepEqual(tc.epistemicGateByTier, { '4H': true, 'HE': true, '4N': true, '4C': true });
+        assert.deepEqual(tc.breakArmorGearByTier, { '4H': 'g2', 'HE': 'g1', '4N': 'g2', '4C': 'g2' });
+        assert.equal(tc.restateShare, 'AUTO');
+        assert.ok(tp.commonHE['ta-output-contract'].includes('HARO SLOT 8:'));
+        assert.ok(!tp.commonHE['ta-output-contract'].includes('before <ta_resolve>'));
+        assert.ok(tp.commonHE['ta-output-integrity'].includes('HARO CONTINUE:'));
+        assert.ok(tp.commonHE['ta-character-continuity'].includes('[HARO CHARACTER KNOWLEDGE]'));
+        assert.ok(tp.override4N['ta-output-integrity'].includes('HARO CONTINUE:'));
+        assert.doesNotMatch(tp.override4N['ta-cot-brief'], /消耗R1=\d+/);
+        assert.ok(tp.common4H4N['ta-4h-deep-execution'].includes('HARO DELTA MARGIN:'));
+        assert.ok(!tp.common4H4N['ta-4h-deep-execution'].includes('before <ta_resolve>'));
+        assert.ok(scripts[4].includes('P13k-managed-skip-haro'));
+        const mainOrder = merged.prompt_order.find(o => o.character_id === 100001).order;
+        const enabledIds = new Set(mainOrder.filter(x => x.enabled).map(x => x.identifier));
+        const chars4H = merged.prompts.filter(p => enabledIds.has(p.identifier) && !p.marker)
+            .reduce((s, p) => s + (p.content?.length || 0), 0) + factory[0].content.length;
+        assert.ok(chars4H <= 50000, `4H total chars with Haro ON exceeded 50000: ${chars4H}`);
+        // Verify P13k exempts ta-haro-memory from enabledByTier toggles & stitch recognizes it as official
+        const iStart = scripts[4].indexOf('const TA_NATIVE_MARKER_SET');
+        const iEnd = scripts[4].indexOf('const setPromptEnabledSynced');
+        assert.ok(iStart > 0 && iEnd > iStart);
+        const helpers = compile(scripts[4].slice(iStart, iEnd) + '\n' + fn(4, 'taPid') + fn(4, 'taStitchIsOfficialPromptRow') +
+            '({isManagedTogglePromptId, taStitchIsOfficialPromptRow})');
+        assert.equal(helpers.isManagedTogglePromptId('ta-haro-memory'), false);
+        assert.equal(helpers.isManagedTogglePromptId('ta-writing-brief'), true);
+        assert.equal(helpers.taStitchIsOfficialPromptRow(factory[0], tc), true);
+    }
 });
 
 only('大总结按作者清洗规则工作，保留普通括号，剔除未选候选、私密面板、增量与小总结',()=>{
@@ -102,7 +135,9 @@ only('大总结按作者清洗规则工作，保留普通括号，剔除未选�
 only('缝合配置剥离盲抽渠道凭据，损坏 JSON 不原样分享，导入后仍用本机地址',()=>{
     const key='ta-core:dice-subapi-config:v1';
     const store={[key]:JSON.stringify({customKey:'TOKEN_TEST',customUrl:'https://remote.invalid',enabled:true})};
-    const code=scripts[4].match(/^const TA_STITCH_SECRET_KEY_RX = .*$/m)[0]+
+    const restateHelpers = scripts[4].includes('function normalizeRestateShare(')
+        ? ['normalizeRestateShare','extractRestateShare'].map(n=>fn(4,n)).join('') : '';
+    const code=scripts[4].match(/^const TA_STITCH_SECRET_KEY_RX = .*$/m)[0]+restateHelpers+
         ['taStitchDeepClone','taStitchFindPrompt','taStitchRedactSecretsInPlace','taStitchRestoreSecretsInPlace','extractFullUserStateSnapshot'].map(n=>fn(4,n)).join('');
     const api=compile(code+'({get:extractFullUserStateSnapshot,restore:taStitchRestoreSecretsInPlace})',{host:{localStorage:{getItem:k=>store[k]}}});
     const snap=api.get({});

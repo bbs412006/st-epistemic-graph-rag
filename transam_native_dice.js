@@ -125,7 +125,7 @@ const migration = '/* P35-haro-dice-migration */';
 export function patchDiceMigration(source) {
     if (source.includes(migration)) return source;
     return patchStockFunctions(source,{
-        applyFullUserStateSnapshot:[['23389:ae106cd7'], fn => fn.replace(
+        applyFullUserStateSnapshot:[['23389:ae106cd7','23239:54e86d13'], fn => fn.replace(
             /    const snapDiceCfgKey = [\s\S]*?(?=    if \(map\['ta-cot-brief'\])/,
             [
                 '    '+migration,
@@ -133,7 +133,7 @@ export function patchDiceMigration(source) {
                 "    if (snapshot.promptOrderEnabled['ta-decision-tool'] === true) map['ta-reaction-dice-pool'] = true;",
                 ''
             ].join('\n'))],
-        ensurePresetUserPrefsMigrated:[['24243:ca940ee'],fn => fn.replace(
+        ensurePresetUserPrefsMigrated:[['24243:ca940ee','25176:640b0b70'],fn => fn.replace(
             /    let hasDiceSubApiStore = false;[\s\S]*?(?=    if \(newOrder\) \{)/,
             [
                 '    if (oldDecisionToolEnabled) {',

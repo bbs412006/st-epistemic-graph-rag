@@ -8,7 +8,9 @@ const P=process.env.TRANSAM_FILE,repo=path.resolve(process.env.HARO_DIR)
 const {rowData,missingFoldedOriginal}=await import(pathToFileURL(repo+'/backfill.js'))
 const read=f=>JSON.parse(fs.readFileSync(f,'utf8').replace(/^\uFEFF/,''));
 const p=read(P),scripts=p.extensions.tavern_helper.scripts.map(s=>s.content)
-const nativeDice=p.extensions.transam_console.presetVersion==='1.5.1.16';
+const nativeDice=['1.5.1.16','1.6.0.9'].includes(p.extensions.transam_console.presetVersion);
+const hasHE=Boolean(p.extensions.transam_console.tierPacks?.commonHE);
+const allTiers=hasHE?['4H','HE','4N','4C','4H']:['4H','4N','4C','4H'];
 for (const [i,tag] of [[0,'P24-folded-history'],nativeDice?[5,'P35-haro-native-dice']:[2,'P24-draw-feedback'],[4,'P24-history-console'],[5,'preserve-continued-segments']]) assert.ok(scripts[i].includes(tag),tag+' 补丁未加载');
 // Only these two legacy fields are used. Exercise the migration with a fixed 4A input.
 const observed=new Map();
@@ -119,7 +121,13 @@ for(const s of [story+graph,'<think>遗留思考'+story,'<think>遗留思考'+st
 delete view.__haroMemory__
 Object.assign(env,{getMainPromptOrder:p=>p.prompt_order.find(o=>o.character_id===100001),quickPrompt:(p,id)=>find(id,p),shouldEnablePilotForGear:()=>true,parseChoicesCustomBlock:()=>null,isDefaultChoicesConfig:()=>true,extractChoiceWordLimit:()=>'',writeChoiceWordLimit:t=>t,stripChoicesCustomBlock:t=>t,applyChoicesCustomBlock:t=>t,normalizeChoicesConfig:x=>x})
 const setDraw=!nativeDice && run(fn('setHaroDrawMode')+'\n;setHaroDrawMode')
+if (hasHE) {
+  run(range(4,'const TA_NATIVE_MARKER_SET =','const inferActiveTierFromPrompts =') +
+    fn('normalizeRestateShare') + fn('extractRestateShare') + fn('writeRestateShare') +
+    one(4,'const defaultBreakArmorGearForTier =') + fn('taStitchInsertExternalPrompts'));
+}
 const migrate=run(['isArchive4APreset','taPid','taStitchDeepClone','taStitchFindPrompt','applyFullUserStateSnapshot'].map(fn).join('')+'\n;applyFullUserStateSnapshot')
+const getSnapshot=run(range(4,'const OFFICIAL_TA_REGEX_PAIRS =','function scanInstalledPresets(')+range(4,'const TA_STITCH_SECRET_KEY_RX =','function taStitchDeepClone(')+fn('taStitchIsOfficialPromptRow')+fn('extractFullUserStateSnapshot')+'\n;extractFullUserStateSnapshot')
 const switchTier=run(fn('extractTargetHan')+fn('writeTargetHan')+'\n;((preset,nextTier)=>{const pendingIntents=[];'+from(scripts[4].slice(scripts[4].indexOf('async function switchTierImmediately(')), '      preset.extensions ??= {};','    }, presetName);')+'})')
 preset=prepare(p)
 const oldSettings={presetVersion:'1.5.0.4',epistemicGateByTier:{'4H':false,'4N':false,'4C':false,'4A':true}}
@@ -127,7 +135,7 @@ const snapshot={activeTier:'4A',presetVersion:oldSettings.presetVersion,consoleP
 migrate(preset,snapshot,{applyBrowserStorage:false})
 log('E1 旧4A偏好导入', {tier:snap().activeTier,history:label(),haro:snap().modules.haroMemory,gate:snap().modules.epistemicGate})
 const tcHistory='ta-history-window',tcCharacter='ta-character-continuity'
-for(const tier of ['4H','4N','4C','4H']){
+for(const tier of allTiers){
  switchTier(preset,tier)
  log('E2 切档',{tier:snap().activeTier,n:snap().historyFloors,history:snap().historyFold,gate:snap().modules.epistemicGate,historyChars:find(tcHistory).content.length,continuityChars:find(tcCharacter).content.length,hasKnowledge:find(tcCharacter).content.includes('[HARO CHARACTER KNOWLEDGE]')})
 }
@@ -137,22 +145,28 @@ migrate(preset,{...snapshot,activeTier:'4H',consolePrefs:{customPromptsByTier:{'
 log('E3 仅快照含分档自定义，未选冲突覆盖',{live:find(tcHistory).content.includes('用户私改'),saved:tc().customPromptsByTier['4H'][tcHistory]===override})
 switchTier(preset,'4N');switchTier(preset,'4H')
 log('E4 切走再回来',{live:find(tcHistory).content.includes('用户私改'),saved:tc().customPromptsByTier['4H'][tcHistory]===override})
-const getSnapshot=run(range(4,'const OFFICIAL_TA_REGEX_PAIRS =','function scanInstalledPresets(')+range(4,'const TA_STITCH_SECRET_KEY_RX =','function taStitchDeepClone(')+fn('taStitchIsOfficialPromptRow')+fn('extractFullUserStateSnapshot')+'\n;extractFullUserStateSnapshot')
 if (nativeDice) {
  const tool='ta-decision-tool',pool='ta-reaction-dice-pool';
  assert.ok(scripts[2].includes('retireRegisteredDecisionTool') && !scripts[2].includes('haro private draw'));
  assert.ok(scripts[4].includes('P35-haro-dice-migration'));
  assert.ok(scripts[5].includes('maybeRunDiceSubApiBeforePrepare') && !scripts[5].includes('haro private decision transport'));
  preset=prepare(p);
- for(const tier of ['4H','4N','4C','4H']){
+ if (hasHE) {
+  find('ta-haro-memory').enabled=true;
+  env.getMainPromptOrder(preset).order.find(row=>row.identifier==='ta-haro-memory').enabled=true;
+ }
+ for(const tier of allTiers){
   switchTier(preset,tier);
   assert.equal(tc().activeTier,tier);
-  assert.ok(find(pool).enabled && !find(tool).enabled);
+  if (hasHE) assert.equal(find('ta-haro-memory').enabled,true,'切换档位不应关闭哈啰托管条目：'+tier);
+  if (tier !== 'HE') assert.ok(find(pool).enabled && !find(tool).enabled);
+  else assert.ok(!find(tool).enabled);
   assert.match(find(pool).content,/<ta_dice_settled>/);
   assert.equal(find(pool).content.split('{{roll 1d100}}').length-1,4);
   assert.match(find(tcHistory).content,/With Haro|哈啰联动/);
   assert.match(find(tcCharacter).content,/HARO CHARACTER KNOWLEDGE/);
   assert.equal(find('ta-output-contract').content.split('HARO SLOT 8:').length,2);
+  assert.ok(find('ta-output-integrity').content.includes('HARO CONTINUE:'),tier+' 缺少 HARO CONTINUE');
  }
  const chosen=getSnapshot(preset,{includeBrowserStorage:false});
  for(const legacy of [true,false]){

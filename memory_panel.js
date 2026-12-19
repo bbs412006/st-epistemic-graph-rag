@@ -1697,7 +1697,7 @@ function settingsTabHtml(state = {}) {
             <button class="menu_button egm-btn-primary" type="button" data-action="syncTransam">补齐缺口 / 同步三红</button>
             <button class="menu_button egm-btn-warn" type="button" data-action="releaseBlockingFloors" hidden>一键释放阻塞楼层</button>
           </div>
-          <p class="egm-hint-text">选择 1.5.0.4、1.5.0.9 或 1.5.1.16 的 Haro 版 JSON，在本机生成新版副本。导入并启用新版历史脚本后，近期正文完整提供给写作模型，由认知提示约束角色。旧楼摘要和长期记忆仍按知情权限筛选。</p>
+          <p class="egm-hint-text">选择 1.5.0.4、1.5.0.9、1.5.1.16 或 1.6.0.9 的 Haro 版 JSON，在本机生成新版副本。导入并启用新版历史脚本后，近期正文完整提供给写作模型，由认知提示约束角色。旧楼摘要和长期记忆仍按知情权限筛选。</p>
           <details class="egm-ta-raw-details" data-state="transamRawWrap" hidden>
             <summary>开发者原始诊断 JSON</summary>
             <pre data-state="transamReport" hidden style="white-space:pre-wrap;max-height:260px;overflow:auto"></pre>
@@ -3991,7 +3991,7 @@ async function handleClick(event) {
                         return;
                     }
                     if (result.nativeDiceReady===false) {
-                        setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义盲抽脚本，未确认哈啰请求隔离。请核对 1.5.1.16-haro 预设。','warn',10000);
+                        setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义盲抽脚本，未确认哈啰请求隔离。请核对 1.5.1.16-haro / 1.6.0.9-haro 预设。','warn',10000);
                         return;
                     }
                     if (result.safetyMissing?.length) {

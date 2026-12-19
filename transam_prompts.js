@@ -25,15 +25,16 @@ const mainline = {
     [history]: { '1659:54bc9807': '4H', '3264:1eb66342': '4C' },
 };
 
-// 1.5.1.16 uses its own blind draw. Keep its pool, wrapper and fallback
-// instructions intact. 4N now overrides the history row independently.
+// 1.5.1.16+ uses its own blind draw. Keep its pool, wrapper and fallback
+// instructions intact. 4N/HE now carry independent tier overrides.
 const nativeMainline = {
     [continuity]: mainline[continuity],
     [history]: {...mainline[history], '3279:89f2330c':'4C'},
     'ta-writing-brief': {'2275:605acb24':'4H'},
-    'ta-cot-brief': {'2187:1be72d11':'shared'},
+    'ta-cot-brief': {'2187:1be72d11':'shared', '2333:f9d90d32':'4N'},
 };
-const modernVersion = version => ['1.5.0.9','1.5.1.16'].includes(version);
+const nativeVersion = version => ['1.5.1.16','1.6.0.9'].includes(version);
+const modernVersion = version => version === '1.5.0.9' || nativeVersion(version);
 
 // The host expands these four slots in the original turn. Keep the whole
 // instruction inside the existing gate so the blind tool can replace it.
@@ -153,7 +154,7 @@ function reviseMainline(id, lf, layout, trailer) {
 const followupTrailers = {
     [history]: { '430:1cb8344': '4H', '3292:34066951': '4C' },
     'ta-output-contract': { '2873:9c267379': '4H', '5092:32ea0d31': '4C' },
-    'ta-4h-deep-execution': { '1550:d365b421': '4H' },
+    'ta-4h-deep-execution': { '1550:d365b421': '4H', '1571:9ff0f613': '4H' },
     'ta-mvu-payload': { '1148:c0511f4b': '4H' },
 };
 
@@ -210,8 +211,9 @@ function revise(id, content, layouts) {
 function patchRows(preset, layouts) {
     const config = preset.extensions.transam_console;
     const packs = ['common4H4N', 'common4A4C'];
+    if (config.tierPacks?.commonHE) packs.push('commonHE');
     if (layouts === legacy) packs.push('override4A');
-    if (config.presetVersion==='1.5.1.16') packs.push('override4N');
+    if (nativeVersion(config.presetVersion)) packs.push('override4N');
     let changed = false;
     function update(object, key, id) {
         const current = object?.[key];
@@ -229,7 +231,7 @@ function patchRows(preset, layouts) {
         }
         if (id === pool || id === 'ta-writing-brief' || id === 'ta-cot-brief') {
             update(config.factorySharedPrompts, id, id);
-            for (const tier of ['4H', '4N', '4C']) update(config.customPromptsByTier?.[tier], id, id);
+            for (const tier of ['4H', 'HE', '4N', '4C']) update(config.customPromptsByTier?.[tier], id, id);
         }
     }
     return changed;
@@ -243,7 +245,7 @@ export function patchFollowupTrailers(preset) {
 export function patchNarrativePrompts(preset) {
     const config = preset?.extensions?.transam_console;
     if ((config?.presetVersion !== '1.5.0.4' && !modernVersion(config?.presetVersion)) || !Array.isArray(preset.prompts)) return false;
-    const layouts = config.presetVersion==='1.5.1.16' ? nativeMainline : config.presetVersion==='1.5.0.9' ? mainline : legacy;
+    const layouts = nativeVersion(config.presetVersion) ? nativeMainline : config.presetVersion==='1.5.0.9' ? mainline : legacy;
     let changed = patchRows(preset, layouts);
     const memory = preset.prompts.filter(row => (row?.id ?? row?.identifier) === 'ta-haro-memory');
     if (memory.length === 1) {

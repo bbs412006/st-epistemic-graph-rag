@@ -94,11 +94,15 @@ function thinkingFormats(native, level) {
     return native ? (level ? googleLevels : googleThinking) : (level ? compatibleLevels : compatibleThinking);
 }
 
+const geminiLevelModel = /gemini-[34]|gemini[-_.\s]*(?:hydrogen|helium|neon|carbon|argon|he)\b/;
+const geminiLowMinModel = /gemini-3(?:\.\d+)?-pro|gemini-3\.[78]-flash|gemini-4|gemini[-_.\s]*(?:hydrogen|helium|neon|carbon|argon|he)\b/;
+const geminiXhighModel = /gemini-(?:4-)?(?:neon|hydrogen)/;
+
 function automaticThinking(model, baseUrl, native, level) {
     const name = String(model || '').toLowerCase();
     if (native) {
-        if (level) return /gemini-[34]/.test(name) ? 'level' : 'budget';
-        if (/gemini-3(?:\.\d+)?-pro|gemini-3\.[78]-flash|gemini-4/.test(name)) return 'low';
+        if (level) return geminiLevelModel.test(name) ? 'level' : 'budget';
+        if (geminiLowMinModel.test(name)) return 'low';
         if (/gemini-3(?:\.\d+)?-flash/.test(name)) return 'minimal';
         if (/gemini-2\.5-pro/.test(name)) return 'proBudget';
         return 'budget';
@@ -128,9 +132,9 @@ function thinkingParameter(formats, value) {
 function levelPlan(key, level, config) {
     const model = String(config.model || '').toLowerCase();
     if (key === 'level') {
-        const lowOnly = level === 'minimal' && /gemini-3(?:\.\d+)?-pro|gemini-3\.[78]-flash|gemini-4/.test(model);
+        const lowOnly = level === 'minimal' && geminiLowMinModel.test(model);
         const noMedium = level === 'medium' && /gemini-3(?:\.0)?-pro/.test(model);
-        const noXhigh = level === 'xhigh' && !/gemini-4-(?:neon|hydrogen)/.test(model);
+        const noXhigh = level === 'xhigh' && !geminiXhighModel.test(model);
         const value = lowOnly || noMedium ? 'LOW' : noXhigh ? 'HIGH' : level.toUpperCase();
         return { params:{thinkingLevel:value}, field:'thinkingLevel = ' + value,
             notice:value !== level.toUpperCase() ? '已按型号调整等级' : '' };

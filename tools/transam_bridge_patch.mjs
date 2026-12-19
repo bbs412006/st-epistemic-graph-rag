@@ -86,8 +86,9 @@ function verifyScriptSyntax(code, filename) {
 export function applyHaroGateSettings(preset, previous, previousTier, version) {
     const ext = preset.extensions.transam_console;
     const legacy = /^1\.5\.0\.[0-6]$/.test(String(version || ''));
+    const tiers = ext.tierPacks?.commonHE || ext.presetVersion === '1.6.0.9' ? ['4H', 'HE', '4N', '4C'] : ['4H', '4N', '4C'];
     const gate = {};
-    for (const tier of ['4H', '4N', '4C']) {
+    for (const tier of tiers) {
         const from = tier === '4C' && previousTier === '4A' ? '4A' : tier;
         const saved = previous?.[from];
         const placeholder = legacy && (tier !== '4C' || previousTier !== from);
@@ -135,7 +136,7 @@ export function patchTransAmPreset(rawPreset) {
     const tp = tc.tierPacks || {};
 
     // ---------- P1: 新增 ta-haro-memory 条目（不进 tierPacks，默认关，检测到 __haroMemory__ 自动开） ----------
-    const nativeDice = tc.presetVersion === '1.5.1.16';
+    const nativeDice = ['1.5.1.16', '1.6.0.9'].includes(tc.presetVersion);
     const modern = nativeDice || tc.presetVersion === '1.5.0.9';
     const joint = modern || tc.presetVersion === '1.5.0.4';
     if (tc.presetVariant === 'archive-4a') throw Error('此文件为独立 4A 停更归档，请使用三合一主线预设。');
@@ -211,7 +212,7 @@ export function patchTransAmPreset(rawPreset) {
         let ch = false;
         const r0 = upgradeBeforeClosingTag(p.content, '</ta_rule_output_contract>', p2LegacyRe, p2Marker, p2Add, 'P2:main');
         p.content = r0.text; ch ||= r0.changed;
-        for (const packName of ['common4H4N', 'common4A4C', 'override4A']) {
+        for (const packName of ['common4H4N', 'commonHE', 'common4A4C', 'override4A']) {
             if (typeof tp[packName]?.['ta-output-contract'] === 'string') {
                 const rp = upgradeBeforeClosingTag(tp[packName]['ta-output-contract'], '</ta_rule_output_contract>', p2LegacyRe, p2Marker, p2Add, `P2:${packName}`);
                 tp[packName]['ta-output-contract'] = rp.text; ch ||= rp.changed;
@@ -245,7 +246,7 @@ export function patchTransAmPreset(rawPreset) {
         let ch = false;
         const r0 = appendBeforeClosingTag(p.content, '</ta_rule_output_integrity>', p4Marker, p4Add, 'P4:main');
         p.content = r0.text; ch ||= r0.changed;
-        for (const packName of ['common4H4N', 'common4A4C', 'override4A']) {
+        for (const packName of ['common4H4N', 'commonHE', 'override4N', 'common4A4C', 'override4A']) {
             if (typeof tp[packName]?.['ta-output-integrity'] === 'string') {
                 const rp = appendBeforeClosingTag(tp[packName]['ta-output-integrity'], '</ta_rule_output_integrity>', p4Marker, p4Add, `P4:${packName}`);
                 tp[packName]['ta-output-integrity'] = rp.text; ch ||= rp.changed;
@@ -263,7 +264,7 @@ export function patchTransAmPreset(rawPreset) {
         let ch = false;
         const r0 = appendBeforeClosingTag(p.content, '</ta_rule_character_continuity>', p5Marker, p5Add, 'P5:main');
         p.content = r0.text; ch ||= r0.changed;
-        for (const packName of ['common4H4N', 'common4A4C', 'override4A']) {
+        for (const packName of ['common4H4N', 'commonHE', 'common4A4C', 'override4A']) {
             if (typeof tp[packName]?.['ta-character-continuity'] === 'string') {
                 const rp = appendBeforeClosingTag(tp[packName]['ta-character-continuity'], '</ta_rule_character_continuity>', p5Marker, p5Add, `P5:${packName}`);
                 tp[packName]['ta-character-continuity'] = rp.text; ch ||= rp.changed;
@@ -372,7 +373,7 @@ export function patchTransAmPreset(rawPreset) {
                 'const isTaGraphRagReq = isTransAmGraphRagMemoryRequest(body);',
                 'const isTaBigSummaryReq = !isGoogleNative && !isTaGraphRagReq && isTransAmBigSummaryRequest(body);',
                 ': (!isTaGraphRag && isTransAmBigSummaryRequest(body));'
-            ]) if (!k.includes(guard)) throw Error('无法确认 1.5.1.16 的记忆请求优先级');
+            ]) if (!k.includes(guard)) throw Error(`无法确认 ${tc.presetVersion} 的记忆请求优先级`);
         } else {
             const r10a = replaceOnce(
                 k,
@@ -666,14 +667,29 @@ export function patchTransAmPreset(rawPreset) {
             );
             c = r13b.text; consoleChanged ||= r13b.changed;
 
+            const p13cLegacy = `  // 16. Ensure brief is never hidden on DOM\n  try {\n    doc?.documentElement?.removeAttribute?.('data-ta-hide-brief');\n    if (typeof root !== 'undefined' && root) root.removeAttribute?.('data-ta-hide-brief');\n  } catch {}\n\n  return targetPreset;\n}`;
+            const p13cModern = `  // 16. Ensure brief is never hidden on DOM\n  try {\n    doc?.documentElement?.removeAttribute?.('data-ta-hide-brief');\n    if (typeof root !== 'undefined' && root) root.removeAttribute?.('data-ta-hide-brief');\n  } catch {}\n\n  if (TA_REGULAR_TIERS.includes(activeTier)) {\n    seedUninitializedRegularTiers(ext, readManagedEnabledMap(targetPreset, ext));\n  }\n  return targetPreset;\n}`;
+            const p13cAnchor = c.includes(p13cModern) ? p13cModern : p13cLegacy;
             const r13c = replaceOnce(
                 c,
-                `  // 16. Ensure brief is never hidden on DOM\n  try {\n    doc?.documentElement?.removeAttribute?.('data-ta-hide-brief');\n    if (typeof root !== 'undefined' && root) root.removeAttribute?.('data-ta-hide-brief');\n  } catch {}\n\n  return targetPreset;\n}`,
-                `  // 16. Ensure brief is never hidden on DOM\n  try {\n    doc?.documentElement?.removeAttribute?.('data-ta-hide-brief');\n    if (typeof root !== 'undefined' && root) root.removeAttribute?.('data-ta-hide-brief');\n  } catch {}\n  /* ${PATCH_TAG} P13c-snapshot-trailers */\n  try { ensureHaroPromptTrailers(targetPreset); } catch {}\n\n  return targetPreset;\n}`,
+                p13cAnchor,
+                p13cAnchor.replace(/\n  return targetPreset;\n\}$/, `\n  /* ${PATCH_TAG} P13c-snapshot-trailers */\n  try { ensureHaroPromptTrailers(targetPreset); } catch {}\n\n  return targetPreset;\n}`),
                 `${PATCH_TAG} P13c-snapshot-trailers`,
                 'P13c:console-snapshot-trailers'
             );
             c = r13c.text; consoleChanged ||= r13c.changed;
+
+            // v1.6.0.9+ 按档位管理开关（enabledByTier）时，豁免哈罗托管的 ta-haro-memory，避免切到 HE/4N/4C 时被出厂集合误关
+            if (c.includes("if (id === 'ta-free-notice' || id === 'ta-use-guide') return false;")) {
+                const r13k = replaceOnce(
+                    c,
+                    `  if (id === 'ta-free-notice' || id === 'ta-use-guide') return false;`,
+                    `  /* ${PATCH_TAG} P13k-managed-skip-haro */\n  if (id === 'ta-free-notice' || id === 'ta-use-guide' || id === '${HARO_ENTRY_ID}') return false;`,
+                    `${PATCH_TAG} P13k-managed-skip-haro`,
+                    'P13k:console-managed-skip-haro'
+                );
+                c = r13k.text; consoleChanged ||= r13k.changed;
+            }
 
             // 1.5.0.4 还保护 settled-premise 两个条目，保留作者的整段条件。
             if (!c.includes(PATCH_TAG + ' P13d-migrate-skip-haro')) {
@@ -710,7 +726,9 @@ export function patchTransAmPreset(rawPreset) {
                 PATCH_TAG + ' P13f-auto-migrate-finalize', 'P13f:console-auto-migrate-finalize');
             c = r13f.text; consoleChanged ||= r13f.changed;
             if (r13f.changed) {
-                const done = '  } finally {\n    isMigratingUserPrefs = false;';
+                const doneModern = '  } finally {\n    if (isAuto) {\n      autoMigratedPresetSessionKeys.add(curPresetKey);\n    }\n    isMigratingUserPrefs = false;';
+                const doneLegacy = '  } finally {\n    isMigratingUserPrefs = false;';
+                const done = c.includes(doneModern) ? doneModern : doneLegacy;
                 c = replaceOnce(c, done, done + '\n    try { syncTaBridgeState(); onHaroStatusEvent(); } catch {}',
                     done + '\n    try { syncTaBridgeState();', 'P13f:sync-after-migration').text;
             }
@@ -792,7 +810,7 @@ function drainTaReconcileIfReady() {
   void reconcileOnMessageMutation(nextReason);
 }
 function readTaTierColor(tier) {
-  return ({ '4H': '#e07c9c', '4N': '#f59e0b', '4C': '#38bdf8', '4A': '#a78bfa' })[tier] || '#e07c9c';
+  return (${tc.tierPacks?.commonHE ? "{ '4H': '#e07c9c', 'HE': '#f59e0b', '4N': '#5da9f6', '4C': '#34d399', '4A': '#a78bfa' }" : "{ '4H': '#e07c9c', '4N': '#f59e0b', '4C': '#38bdf8', '4A': '#a78bfa' }"})[tier] || '#e07c9c';
 }
 function readTaBridgeSnapshot() {
   let preset = null;
@@ -1307,7 +1325,7 @@ ${end}`;
         else if (changes.safetyMissing.length) report.warning = '以下组件未完整升级至 P33，已保留自定义代码。分享前请排查凭据。' + changes.safetyMissing.join('、');
         else if (changes.workflowReady === false) report.warning = '已保留自定义调度，未启用 P34 的后台顺序。';
         if (nativeDice && !tc.haroBridgeVersion && (report.warning || !changes.nativeDiceReady)) {
-            throw Error('未完整接入 1.5.1.16，未输出半成品。' + (report.warning || '请核对新版盲抽脚本'));
+            throw Error(`未完整接入 ${tc.presetVersion}，未输出半成品。` + (report.warning || '请核对新版盲抽脚本'));
         }
         if (nativeDice) mark('P35:native-dice',changes.nativeDiceChanged);
         mark('P19:history-owner', changes.historyOwnerChanged);

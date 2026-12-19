@@ -76,6 +76,9 @@ test('Google 原生只写 generationConfig.thinkingConfig，区分预算为零�
         ['gemini-3-flash-preview',{thinkingLevel:'MINIMAL'}],
         ['gemini-3.1-pro-preview',{thinkingLevel:'LOW'}],
         ['gemini-3.7-flash',{thinkingLevel:'LOW'}],
+        ['gemini-4-helium',{thinkingLevel:'LOW'}],
+        ['gemini-helium',{thinkingLevel:'LOW'}],
+        ['gemini-4-he',{thinkingLevel:'LOW'}],
         ['proxy',{thinkingLevel:'MINIMAL'},'minimal'],
         ['proxy',{thinkingBudget:0},'thinking']
     ]) {
@@ -89,6 +92,24 @@ test('Google 原生只写 generationConfig.thinkingConfig，区分预算为零�
         assert.equal(graphThinkingPlan(cfg).native,true);
         await generateSummary(cfg,{prompt:'judge'});
         assert.deepEqual(calls.at(-1).generationConfig,{maxOutputTokens:3100});
+    }
+    // Gemini Helium (HE) uses thinkingLevel with min=LOW and max=HIGH (xhigh clamped to HIGH),
+    // while Hydrogen/Neon permit XHIGH.
+    for (const [model, level, expected] of [
+        ['gemini-4-helium', 'minimal', 'LOW'],
+        ['gemini-helium', 'medium', 'MEDIUM'],
+        ['gemini-helium', 'high', 'HIGH'],
+        ['gemini-4-helium', 'xhigh', 'HIGH'],
+        ['gemini-4-he', 'xhigh', 'HIGH'],
+        ['gemini-hydrogen', 'xhigh', 'XHIGH'],
+        ['gemini-4-neon', 'xhigh', 'XHIGH'],
+    ]) {
+        const plan = graphThinkingPlan({
+            ...config, model, disableThinking: false, thinkingLevel: level,
+            baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        });
+        assert.equal(plan.native, true);
+        assert.deepEqual(plan.params, { thinkingLevel: expected }, `${model}@${level}`);
     }
 });
 
