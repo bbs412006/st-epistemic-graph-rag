@@ -20,11 +20,26 @@ async function sample() {
     ctx.extensionSettings['st-epistemic-graph-rag'].uiTheme = 'haro-blue';
     const key = g.addCommitment({content:'归还借来的铜钥匙。', createdAtMsg:72, knowers:['沈星'], withNpcs:[u]});
     g.resolveCommitment(key.id, {status:'fulfilled',floor:79});
+    const port = '北港即日起全面停航。';
+    await g.ingestEvent({
+        event:{id:'port-notice', messageId:75, participants:[]},
+        facts:[
+            {id:'closure',content:port,entities:['北港']},
+            {id:'parcel',content:'一封密信藏在信箱底部。',isSecret:true},
+            {id:'reflection',content:'港口的灯光映在水面上。'}
+        ], epistemicGrants:[]
+    },{skipEmbedding:true});
+    g.reconcileAttribution(()=>port,{floor:75,audit:false});
     const open = async view => {
         ui.openMemoryCenter(view === 'relations' ? 'matrix' : 'memories');
         await new Promise(resolve => requestAnimationFrame(resolve));
         const click = action => document.querySelector('#eg-memory-panel [data-action="'+action+'"]').click();
         if (view === 'relations') click('showRelations');
+        if (view === 'world') {
+            const group = document.querySelector('[data-wb="narratorSection"]');
+            group.open = true;
+            requestAnimationFrame(()=>group.scrollIntoView({block:'start'}));
+        }
         if (view === 'persona') click('selectPersona');
         if (view === 'promises') {
             click('openFollowups');
@@ -58,7 +73,7 @@ body:has(.popup[open]) main{visibility:hidden}
 <main><small>离线交互稿　v${version} · ${base}</small><h1>${title}</h1>
 <p>选择入口，或从面板顶栏切换页面。示例使用虚构人物，修改仅在本页生效。刷新即可重置。请勿输入真实凭据或导入私人存档。</p>
 <button data-view="memories">角色记忆</button><button data-view="persona">主角档案</button>
-<button data-view="promises">约定与伏笔</button><button data-view="relations">关系图</button></main>
+<button data-view="world">世界背景</button><button data-view="promises">约定与伏笔</button><button data-view="relations">关系图</button></main>
 <script type="module">
 const seedMemoryCards = ${seedMemoryCards};
 window.fetch = async () => { throw new Error('离线设计稿不发送请求'); };
@@ -211,6 +226,19 @@ async function verify(browser, output, width) {
         await snap('promises');
         await click('[data-tab="settings"]');
         await snap('settings');
+        await click('.egm-close');
+        await page.locator('main [data-view="world"]').click();
+        const world = panel.locator('[data-wb="narratorSection"]');
+        await world.locator('[data-attribution="world"] .egm-attribution-row').first().waitFor();
+        await world.evaluate(el => el.scrollIntoView({block:'start'}));
+        assert.equal(await world.locator('[data-attribution="ordinary"]').evaluate(el=>el.open),false);
+        assert.ok(await world.locator('[data-attribution="review"] .egm-badge-secret').count());
+        assert.ok(await world.locator('[data-attribution="world"] [data-enabled="true"]').count());
+        await snap('world');
+        await world.locator('[data-attribution="ordinary"] > summary').click();
+        await world.locator('[data-attribution="ordinary"] .egm-choice-trigger').first().waitFor();
+        assert.ok(await world.evaluate(el=>[el,...el.querySelectorAll('.egm-attribution-row,button')]
+            .every(n=>!n.clientWidth || n.scrollWidth<=n.clientWidth+2)));
         for (const [view,selector] of [['relations','.egm-rc-node.is-center'],['persona','.egm-persona-name']]) {
             await click('.egm-close');
             await page.locator('main [data-view="'+view+'"]').click();
@@ -232,7 +260,7 @@ async function verifyFlow(browser) {
         assert.ok(html.includes('v'+version) && html.includes('dev '+base), 'Check workflow baseline');
         await page.setContent(html);
         const buttons=page.locator('nav button');
-        assert.equal(await buttons.count(),6);
+        assert.equal(await buttons.count(),7);
         for (const width of [320,1024]) {
             await page.setViewportSize({width,height:840});
             for (const button of await buttons.all()) {

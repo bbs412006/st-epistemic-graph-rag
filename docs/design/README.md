@@ -1,6 +1,6 @@
 # 哈罗记忆库设计文档
 
-[插件使用说明](../../README.md)　·　**v2.0.1**　·　[dev 47385dd](https://github.com/bbs412006/st-epistemic-graph-rag/commit/47385dd875f4e613c3d14d6427146e194012418f)　·　三红 **1.5.1.16-haro（P35）**
+[插件使用说明](../../README.md)　·　**v2.0.2**　·　[dev 65879e4](https://github.com/bbs412006/st-epistemic-graph-rag/commit/65879e49396ce7509792c17762fe39ad098f2046)　·　三红 **1.5.1.16-haro（P35）**
 
 这套文档说明当前版本如何展示、记录和使用记忆。示例沿用虚构聊天「雾港来信」。下图依次是角色记忆、双向关系和已兑现约定，点击可看原图。
 
@@ -22,7 +22,7 @@
 
 ## 设计稿如何查看
 
-**交互流程图**　下载或在浏览器打开 [workflow.html](workflow.html)。六个场景各有一个条件开关，可以对照收到首条回复前后、快骰与盲抽、手动保护、归档查漏、回填恢复及切换候选的差异。示例仅用于解释流程。
+**交互流程图**　下载或在浏览器打开 [workflow.html](workflow.html)。七个场景各有一个条件开关，可以对照收到首条回复前后、快骰与盲抽、手动保护、归档查漏、回填恢复、世界背景及切换候选的差异。示例仅用于解释流程。
 
 **记忆中心与关系图**　[预览生成器](preview.cjs)复用[浏览器回归场景](../../test/browser_170.cjs)和插件自身的代码、字体、样式与图形。在仓库根目录运行以下命令，输出 `dist/design/Haro-Design.html`。
 
@@ -30,16 +30,17 @@
 node docs/design/preview.cjs
 ```
 
-生成环境需有 Git、Node.js、Playwright 和 Chromium。可用 `CHROMIUM_PATH` 指定浏览器。生成的 HTML 自带运行资源，浏览器可离线打开。页面第一次打开进入「记忆」，关闭面板后可从四个入口再次进入。示例用内存存储，刷新重置，禁用网络请求。不要在示例中输入凭据或导入私人存档。
+生成环境需有 Git、Node.js、Playwright 和 Chromium。可用 `CHROMIUM_PATH` 指定浏览器。生成的 HTML 自带运行资源，浏览器可离线打开。页面第一次打开进入「记忆」，关闭面板后可从五个入口再次进入。示例用内存存储，刷新重置，禁用网络请求。不要在示例中输入凭据或导入私人存档。
 
 | 试一试 | 应当看到 |
 | --- | --- |
 | 在沈星的记忆里打开排序 | 默认按召回次数降序，同为 7 次的第 55 楼排在第 37 楼之前 |
+| 进入「世界背景」 | 北港停航自动启用，密信等待确认，灯光描写默认折叠 |
 | 选择林舟，展开第 81 楼获知 | 林舟只知道自己听到的版本，点矩阵可核对第 79 楼的客观事件 |
 | 在关系图里从最新回看到第 62 楼 | 沈星对林舟的态度从警惕回到好奇，林舟对沈星保持信赖。回到最新才能编辑 |
 | 切换到柔光浅纸，再看「约定与伏笔」 | 已兑现的铜钥匙带绿色印章，重开后恢复待兑现状态 |
 
-仓库保留可维护的文档、流程图、参数、九张界面截图和预览生成器。完整交互稿在本地构建，避免把整份插件源码和字形再次提交进扩展。示例手动锁定了沈星，并关闭世界书自动对齐，以便复现相同画面。正式版默认值见 [index.js](../../index.js) 的 `defaultSettings`。
+仓库保留可维护的文档、流程图、参数、十张界面截图和预览生成器。完整交互稿在本地构建，避免把整份插件源码和字形再次提交进扩展。示例手动锁定了沈星，并关闭世界书自动对齐，以便复现相同画面。正式版默认值见 [index.js](../../index.js) 的 `defaultSettings`。
 
 ## 和早期设计稿的差异
 
@@ -56,6 +57,7 @@ node docs/design/preview.cjs
 ```sh
 node --test test/verify_170_persona.mjs test/verify_170_relations.mjs test/verify_170_relation_branches.mjs test/verify_184_relation_geometry.mjs
 npm run test:200
+npm run test:202
 npm run test:browser
 HARO_AUTHOR_PRESET="/path/TRANS-AM-v1.5.1.16.json" HARO_15116_PRESET="/path/TRANS-AM-v1.5.1.16-haro.json" npm run test:201
 ```
