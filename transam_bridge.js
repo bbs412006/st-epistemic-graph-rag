@@ -14,12 +14,21 @@ const notes = [['（', '）'], ['\\(', '\\)'], ['【', '】'], ['\\[', '\\]']]
 const historyNotes = new RegExp([code, ...notes].join('|'), 'gi');
 export const HISTORY_NOTE_REGEX = historyNotes.toString();
 
-// The 1.5.1.16 kernel normally restores the session prefix. Some
-// interrupted streams and old raw exports can still contain it. Only
-// normalize known assistant tags on a working copy, never the floor stamp.
+// TRANS-AM normally restores the prefix before persistence. A stream or
+// an old export can retain tw_ or tw<salt>_. Normalize only known labels,
+// always on a working copy. Signatures and swipe keys use the original.
+const transAmPrefix = /(?:ta|tw(?:[a-z0-9]{2,4})?)_/.source;
+const deltaName = transAmPrefix + 'graph_delta';
+const graphBlock = String.raw`<(?:${deltaName}(?=[\s/>])[^<>]*?(?:\/>|>[\s\S]*?(?:<\/${deltaName}\s*>|$))|graph_op(?=[\s/>])[^<>]*?(?:\/>|>[\s\S]*?(?:<\/graph_op\s*>|$)))`;
+export const GRAPH_BLOCKS_RE = new RegExp(graphBlock, 'gi');
+export const GRAPH_STRIP_RE = new RegExp(String.raw`\s*` + graphBlock, 'gi');
+export const GRAPH_END_RE = new RegExp(String.raw`<\/${deltaName}\s*>`, 'gi');
+export const GRAPH_OPEN_RE = new RegExp(String.raw`<(?:${deltaName}|graph_op)(?=[\s/>])`, 'i');
+const knownLabel = /<(\/?)tw(?:[a-z0-9]{2,4})?_(plan|zh|source|speech_src|speech_zh|speech_en|time|status|hub|record|user_record|npc_inner|inner|mind|choices|choice|roll_pool|dice_settled|plot|bond|fun|explore|resolve|noise_pad|graph_delta)(?=[\s/>])/gi;
+
 export function restoreTransAmLabels(text) {
     if (typeof text !== 'string' || !/<\/?tw/i.test(text)) return text;
-    return text.replace(/<(\/?)tw[a-z0-9]{2,4}_(plan|zh|source|speech_src|speech_zh|speech_en|time|status|hub|record|user_record|npc_inner|inner|mind|choices|choice|roll_pool|dice_settled|plot|bond|fun|explore|resolve|noise_pad|graph_delta)(?=[\s/>])/gi,'<$1ta_$2');
+    return text.replace(knownLabel, '<$1ta_$2');
 }
 
 // Decode label boundaries before looking for hidden panels in the source.

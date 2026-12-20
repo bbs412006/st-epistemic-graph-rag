@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '2.0.2';
+const PANEL_VERSION = '2.0.3';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -4133,6 +4133,10 @@ async function handleClick(event) {
                     }
                     if (result.nativeDiceReady===false) {
                         setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义盲抽脚本，未确认哈啰请求隔离。请核对 1.5.1.16-haro / 1.6.0.9-haro / 1.6.0.18-haro 预设。','warn',10000);
+                        return;
+                    }
+                    if (result.tierGateReady === false) {
+                        setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义分档开关，防全知设置需在切档后核对。', 'warn', 9000);
                         return;
                     }
                     if (result.safetyMissing?.length) {

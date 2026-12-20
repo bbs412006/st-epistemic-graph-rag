@@ -1327,10 +1327,12 @@ ${end}`;
         else if (changes.reviewReady === false) report.warning = '已保留自定义大总结，未启用约定与伏笔查漏。请使用配套 P33 预设。';
         else if (changes.safetyMissing.length) report.warning = '以下组件未完整升级至 P33，已保留自定义代码。分享前请排查凭据。' + changes.safetyMissing.join('、');
         else if (changes.workflowReady === false) report.warning = '已保留自定义调度，未启用 P34 的后台顺序。';
+        else if (changes.tierGateReady === false) report.warning = '已保留未识别的分档开关代码，无法确认防全知设置是否独立。';
         if (nativeDice && !tc.haroBridgeVersion && (report.warning || !changes.nativeDiceReady)) {
             throw Error(`未完整接入 ${tc.presetVersion}，未输出半成品。` + (report.warning || '请核对新版盲抽脚本'));
         }
         if (nativeDice) mark('P35:native-dice',changes.nativeDiceChanged);
+        if (changes.tierGateReady !== undefined) mark('P36:per-tier-gate',changes.tierGateChanged);
         mark('P19:history-owner', changes.historyOwnerChanged);
         mark('P19:bracket-notes', changes.regex === 'updated');
         mark('P20:continuity-prompts', changes.promptsChanged);

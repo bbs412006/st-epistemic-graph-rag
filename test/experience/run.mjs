@@ -65,6 +65,8 @@ async function main() {
       '9870b0641fbf7fe2f21a0ba362c051c15aef4bc4d9f1cc67332bc7393a6268eb', // P34
       'e5842ddd0918c18b92f57c2346a8924cb33f5f968bba67d724cb7854c1b5b19c', // P35
       '90822c275034122a323b0104397a6934249bfecbfea15ece583aa6d04c13bf79', // P35 rebuilt from 1.5.1.16
+      '8654be8a5d0536d59ccd2a49d4ef614b42a392e650f890f361f9cf3f1db6f0a4', // 1.6.0.18-haro prior to tier fix
+      '1a9b7d4f06135e25ef0ca066627f49c5d4b7be151475d2116c32e2e24d216c4c', // 1.6.0.18-haro P36
     ].includes(digest)) {
       console.warn('预设与实测版本字节不同。请确认脚本内容和顺序未变。');
     }

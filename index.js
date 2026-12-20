@@ -120,6 +120,7 @@ import {
     detectTransAmPresence,
     normalizeTransAmStoryMarkup,
     restoreTransAmLabels,
+    GRAPH_OPEN_RE, GRAPH_END_RE, GRAPH_BLOCKS_RE, GRAPH_STRIP_RE,
     stripPrivatePanels,
     publishHaroBridge,
     dispatchBridgeEvent,
@@ -544,9 +545,8 @@ function forgetPendingTurn(floor) {
     failedSilentJobs.delete(currentChatId() + ':' + floor);
     abortSilentJobsForChat(currentChatId(), floor);
 }
-const inlineBlocks = /<((?:ta|tw[a-z0-9]{2,4})_graph_delta|graph_op)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
 function inlineSignature(text) {
-    const blocks = text?.match?.(inlineBlocks);
+    const blocks = text?.match?.(GRAPH_BLOCKS_RE);
     return blocks?.length ? floorStamp({ mes: blocks.join('') }) : '';
 }
 function proseSignature(text) {
@@ -558,7 +558,7 @@ function rejectInline(floor, msg, allSwipes = false) {
         const hash = inlineSignature(text);
         if (hash) {
             hashes.add(hash);
-            for (const block of text.match(inlineBlocks)) hashes.add(floorStamp({ mes: block }));
+            for (const block of text.match(GRAPH_BLOCKS_RE)) hashes.add(floorStamp({ mes: block }));
         }
     }
     if (allSwipes) {
@@ -1506,7 +1506,7 @@ function turnEvidence(raw, floor, filter = currentStoryFilter()) {
 function validateTurnClaims(input, prose, target, priorIds, original = '') {
     const payload = repairTurnReferences(input,prose,target,priorIds);
     if (!payload.facts?.length || !Array.isArray(payload.facts)) return payload;
-    const raw = original ? original.replace(inlineBlocks, '') : '';
+    const raw = original ? original.replace(GRAPH_BLOCKS_RE, '') : '';
     const rejected = new Set();
     const facts = payload.facts.map(f => {
         // A legacy paraphrase can omit its quote. A literal copied exclusively
@@ -2761,7 +2761,7 @@ function reconcileFloors(ctx, reported = false, arg, restoredPlan = null) {
                 if (!getSettings().enabled || !msg || msg.is_user || msg.extra?.type === 'narrator' ||
                     (i === 0 && awaitingOpeningReply(ctx.chat))) continue;
                 const rawText = rowData(msg).text;
-                if (typeof rawText === 'string' && (rawText.includes('<ta_graph_delta') || rawText.includes('<graph_op'))) {
+                if (typeof rawText === 'string' && GRAPH_OPEN_RE.test(rawText)) {
                     const stamp = floorStamp(msg);
                     const applied = await parseAndApplyGraphMarkup(rawText, i, graph, {
                         stamp, canCommit: realtimeGuard(chatId, i, stamp, msg.swipe_id ?? 0),
@@ -3295,8 +3295,11 @@ function staleRevision(prior, msg, source, text) {
             name: String(msg.swipe_id ?? 0), mes: JSON.stringify([payload, ops, ...t])
         }))) return false;
     }
-    const end = text.toLowerCase().lastIndexOf('</ta_graph_delta>');
-    const before = end >= 0 ? text.slice(0, end + '</ta_graph_delta>'.length) : '';
+    // Match aliases without shortening a salted prefix before slicing
+    // the unmodified source for stamp comparison.
+    let end = 0;
+    for (const match of text.matchAll(GRAPH_END_RE)) end = match.index + match[0].length;
+    const before = text.slice(0, end);
     return !(sameUser && before && (floorStamp({ ...msg, mes: before }) === prior.floorStamp ||
         (prior.proseStamp && proseSignature(before) === prior.proseStamp && readTurnDeltas(text).partial)));
 }
@@ -3899,9 +3902,9 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
     if (rejected?.has(inlineSignature(messageText))) return false;
     // Continue may add another valid delta after an obsolete one. Never replay
     // a rejected block just because the combined tag fingerprint has changed.
-    const accepted = rejected ? messageText.replace(inlineBlocks, block =>
+    const accepted = rejected ? messageText.replace(GRAPH_BLOCKS_RE, block =>
         rejected.has(floorStamp({ mes: block })) ? '' : block) : messageText;
-    if (!/<(?:(?:ta|tw[a-z0-9]{2,4})_graph_delta|graph_op)\b/i.test(accepted) && !options.supplemental?.facts?.length) return false;
+    if (!GRAPH_OPEN_RE.test(accepted) && !options.supplemental?.facts?.length) return false;
     const provider = targetGraph.embedder;
     const vectorSpace = provider?.spaceId, vectorRevision = provider?.revision, rateRevision = provider?.rateRevision;
     let updated = false;
@@ -3953,7 +3956,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
             stateParts.push({ segment, changes, prose:part.evidence });
         }
         const backup = options.rawChat?.[messageId]?.extra?.transam_continue_backup;
-        const original = backup?.original;
+        const original = restoreTransAmLabels(backup?.original);
         const originalBody = typeof original === 'string' && original.match(/<((?:ta|tw)_zh)\b[^>]*>[\s\S]*?<\/\1\s*>/i)?.[0];
         const missingPrefix = originalBody && backup.swipe === (options.rawChat[messageId].swipe_id ?? 0) &&
             !/<ta_graph_delta\b/i.test(original) && parts[0].prose.includes(originalBody) &&
@@ -4157,7 +4160,7 @@ function followAction(text, userNames) {
 function continuingListener(previous, input, floor, userNames) {
     // userMsgPresent describes the *previous* user floor. Never expand physical
     // presence or unmask its assistant reply on the strength of that field.
-    const raw = String(previous ? rowData(previous).text : '');
+    const raw = restoreTransAmLabels(String(previous ? rowData(previous).text : ''));
     const story = (raw.match(/<ta_zh\b[^>]*>([\s\S]*?)<\/ta_zh>/i)?.[1] || raw.replace(/<(\w+)\b[^>]*>[\s\S]*?<\/\1>/g, '')).trim();
     const ends = /挂断|挂了电话|忙音|通话(?:记录|结束)|结束通话|放下听筒|切断通话/;
     if (ends.test(story.slice(-300).replace(/(?:还没|没有|并未|未)挂断/g, '通话中'))) return [];
@@ -5403,6 +5406,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
                 `[HARO TURN CONSTRAINTS]`,
                 `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；输出位置：Slot 8（正文、所有已启用三红侧栏/尾部块及 UpdateVariable/tableEdit 之后）。`,
                 `- 摘要分工：<ta_record>仅提示查漏，<ta_graph_delta>逐场核对正文尤其结尾，核实持久变化、获知原句及对应事实编号，勿重复流水账。`,
+                `- 略过纯景物和重复动作。持续公共变化的 facts[].content 照录正文完整原句。重要幕后事件可无知情人，勿虚构目击或设置旁白开关。`,
                 `- 认知红线：玩家发言中未说出口的心理活动、动机、计划、回忆或感受对所有 NPC 0% 可见，严禁写入 facts 或授给任何在场人物。`,
                 presetCalendar ? '- ' + calendarRule : taPresence.timelineEnabled
                     ? `- storyTime：照抄本轮 <ta_time>（若省略将自动读取 <ta_time>）。`
@@ -5441,7 +5445,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
                 extraConstraints.push('- Do not generate or inject a cast/roster list. Only name characters who are actually present in this turn; archived/background characters must stay out unless the scene explicitly brings them back.');
             }
             if (excludedNames.length) extraConstraints.push(`- Author excluded these memory owners: ${JSON.stringify(excludedNames)}. Do not register or grant them memory. Their narrative actions and physical presence may still be recorded.`);
-            extraConstraints.push('- Omit incidental scenery and repeated gestures. For lasting public changes quote the actual rule or event. Keep important off-screen facts without inventing witnesses. Background selection is local.');
+            extraConstraints.push('- Omit incidental scenery and repeated gestures. For lasting public changes copy the complete original sentence verbatim into facts[].content. Keep important off-screen facts without inventing witnesses. Background selection is local.');
             extraConstraints.push('- Check each scene through its last line for transfers, identity or health changes, promises and outcomes, disclosures, changed relationships and revealed clues. Use only this turn’s actual prose as evidence. Tie each change to its own ID and to exactly who learned which version. If the entire turn has no new facts, include noNewFacts:true, facts:[] and grants:[].');
             if (continuity) extraConstraints.push(continuity);
             extraConstraints.push(
@@ -5856,12 +5860,11 @@ async function filterOutgoingArchive(data) {
     // F1 兜底：对所有出站请求（含 quiet/大总结）剥离历史助手消息中残留的建图块，避免污染外部总结或其它插件
     // 第三轮#3: 续写（continue）时保留最后一条正在被续写的助手回复中的建图块，避免三红格式护栏误判其开闭状态
     const continuing = data.type === 'continue' ? data.messages.findLast(m => m?.role === 'assistant') : null;
-    const graphTagStripRe = /\s*(?:<ta_graph_delta\b[^>]*>[\s\S]*?(?:<\/ta_graph_delta\s*>|$)|<graph_op\b[^>]*>[\s\S]*?(?:<\/graph_op\s*>|$))/gi;
     for (const msg of data.messages) {
         if (msg?.role !== 'assistant' || msg === continuing) continue;
         const text = outgoingText(msg);
-        if (/<(?:ta_graph_delta|graph_op)\b/i.test(text)) {
-            replaceOutgoingText(msg, part => part.replace(graphTagStripRe, '').trimEnd());
+        if (GRAPH_OPEN_RE.test(text)) {
+            replaceOutgoingText(msg, part => part.replace(GRAPH_STRIP_RE, '').trimEnd());
         }
     }
 
@@ -5933,7 +5936,7 @@ async function filterOutgoingArchive(data) {
             if (msg?.__taHistoryCompacted && (msg.role === 'assistant' || msg.role === 'user')) {
                 // TRANS-AM replaces the raw message after our interceptor,
                 // sometimes with an encoded copy. Never rely on tag matching.
-                const summary = outgoingText(msg).replace(recapOnly, '').replace(/<\/(?:ta|tw)_record\s*>\s*$/i, '').trim();
+                const summary = restoreTransAmLabels(outgoingText(msg)).replace(recapOnly, '').replace(/<\/(?:ta|tw)_record\s*>\s*$/i, '').trim();
                 const scoped = historySummary(chatId, msg.__taFloor, summary);
                 const replacement = scoped ? '<ta_record>【历史摘要】\n' + scoped + '\n</ta_record>' : sceneOmission;
                 replaceOutgoingText(msg, replacement);

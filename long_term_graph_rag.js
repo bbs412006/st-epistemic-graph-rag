@@ -29,6 +29,7 @@ import { deniedWitnessInSource, npcGrantVerifier } from './npc_evidence.js';
 import { redundantEvidence } from './memory_equivalence.js';
 import { rankEvidencePaths, retainFocusedPath, containsLabel, atLabelBoundary } from './recall_paths.js';
 import { floorStamp } from './backfill.js';
+import { restoreTransAmLabels } from './transam_bridge.js';
 import {
     DEFAULT_RECALL_V2_OPTIONS,
     RECALL_V2_WEIGHTS,
@@ -353,7 +354,7 @@ export function normalizeStoryTime(raw, presetCalendar = false) {
 
 export function extractTimeAnchorFromOpeningText(text) {
     if (typeof text !== 'string' || !text.trim()) return '';
-    const stripped = text
+    const stripped = restoreTransAmLabels(text)
         .replace(/<!--[\s\S]*?-->/g, ' ')
         .replace(/<(style|script|thinking|think|thought|ta_plan|ta_graph_delta|graph_op|ta_status|ta_hub|ta_record|ta_choices|UpdateVariable|JSONPatch)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ');
     const clean = stripped.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 1200);

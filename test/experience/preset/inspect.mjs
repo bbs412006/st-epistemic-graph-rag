@@ -182,6 +182,35 @@ if (nativeDice) {
   assert.equal(env.getMainPromptOrder(preset).order.find(row=>row.identifier===pool).enabled,legacy);
  }
  log('F2 原生盲抽和旧开关迁移',{tierSwitches:4,legacyTool:false});
+ if (hasHE && scripts[4].includes('P36-haro-tier-gate')) {
+  const gate='ta-4a-epistemic-gate';
+  const toggle=run(fn('applyQuickToggle')+'\n;applyQuickToggle');
+  const managed=run('isManagedTogglePromptId');
+  assert.equal(managed(gate),false);
+  for (const [off,on] of [['4H','HE'],['HE','4H'],['4N','4C'],['4C','4N']]) {
+   preset=prepare(p);
+   await connect(true,true);
+   switchTier(preset,off);
+   const entry=id=>env.getMainPromptOrder(preset).order.find(row=>row.identifier===id);
+   toggle(preset,{on:gate},false);
+   tc().epistemicGateByTier[off]=false;
+   entry(gate).enabled=false;
+   // Simulate a saved pre-P36 map whose toggle disagrees with the tier preference.
+   tc().enabledByTier ??= {};
+   tc().enabledByTier[on]={...tc().enabledByTier[on],[gate]:false};
+   for(const tier of [off,on,off,on,off]){
+    switchTier(preset,tier);
+    assert.equal(tc().epistemicGateByTier[off],false);
+    assert.equal(tc().epistemicGateByTier[on],true);
+    assert.equal(snap().modules.epistemicGate,tier===on);
+    assert.equal(entry(gate).enabled,tier===on);
+    assert.equal(find(gate).enabled,tier===on);
+    assert.equal(snap().modules.haroMemory,true);
+   }
+  }
+  log('F3 四档防全知与哈啰独立切换',{checks:20});
+  delete view.__haroMemory__;
+ }
 } else {
 const ext={},settings={function_calling:true,chat_completion_source:'custom'},contextDraw={getCurrentChatId:()=>1,characterId:1,chatCompletionSettings:settings,chat:[{is_user:true,mes:'继续'}]}
 const rawCalls=[],base=(url,init)=>{rawCalls.push(JSON.parse(init.body));return {}}

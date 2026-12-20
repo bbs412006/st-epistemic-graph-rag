@@ -1,3 +1,4 @@
+import { GRAPH_OPEN_RE } from './transam_bridge.js';
 // 只返回可作为分析素材的文本。桥接调用不触发召回、评分或模型请求。
 import { floorStamp, isTransAmFloorHidden, rowData } from './backfill.js';
 import { GHOST_HIDE_META_KEY } from './ghost_hide.js';
@@ -56,7 +57,7 @@ export function analysisSnapshot({ graph, context, activeChat, enabled, busy, ac
     if (perspective === 'public') {
         for (let i = fromIndex; i <= toIndex; i++) {
             if (!chat[i] || chat[i].is_user || verified.has(i)) continue;
-            if (/<(?:ta_graph_delta|graph_op)\b/i.test(rowData(chat[i]).text)) {
+            if (GRAPH_OPEN_RE.test(rowData(chat[i]).text)) {
                 block(i);
                 if (chat[i - 1]?.is_user) block(i - 1);
             }

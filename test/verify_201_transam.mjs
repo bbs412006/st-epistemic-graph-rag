@@ -1,5 +1,5 @@
 // HARO_AUTHOR_PRESET=/path/to/TRANS-AM-v1.5.1.16.json node --test test/verify_201_transam.mjs
-// No external calls. Use the generated release if only HARO_15116_PRESET is available.
+// No external calls. Use a generated release when the author input is unavailable.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import vm from 'node:vm';
@@ -11,7 +11,7 @@ import {bootHarness} from './host_fixture.mjs';
 
 const read=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
 const raw=process.env.HARO_AUTHOR_PRESET && read(process.env.HARO_AUTHOR_PRESET);
-const file=process.env.HARO_15116_PRESET;
+const file=process.env.HARO_16018_PRESET || process.env.HARO_15116_PRESET;
 const merged=raw ? patchTransAmPreset(raw).preset : file && read(file);
 const scripts=merged?.extensions.tavern_helper.scripts.map(s=>s.content);
 const story='沈星收好船票。';
@@ -127,6 +127,7 @@ only('作者版升级和二次升级，原生抽签、历史窗口、归档、�
         const helpers = compile(scripts[4].slice(iStart, iEnd) + '\n' + fn(4, 'taPid') + fn(4, 'taStitchIsOfficialPromptRow') +
             '({isManagedTogglePromptId, taStitchIsOfficialPromptRow})');
         assert.equal(helpers.isManagedTogglePromptId('ta-haro-memory'), false);
+        assert.equal(helpers.isManagedTogglePromptId('ta-4a-epistemic-gate'), false);
         assert.equal(helpers.isManagedTogglePromptId('ta-writing-brief'), true);
         assert.equal(helpers.taStitchIsOfficialPromptRow(factory[0], tc), true);
     }

@@ -1,4 +1,5 @@
 import { HISTORY_NOTE_REGEX } from './transam_bridge.js';
+import { fingerprint } from './transam_patch_utils.js';
 import { upgradeRubyWriting } from './transam_ruby.js';
 import { patchNarrativePrompts, patchFollowupContract, patchFollowupTrailers } from './transam_prompts.js';
 import { patchFollowupOwner, hasFollowupOwner } from './transam_followups.js';
@@ -58,6 +59,24 @@ const VERSIONS = ['1.5.0.4', '1.5.0.9', '1.5.1.16', '1.6.0.9', '1.6.0.18'];
 const marker = '/* haro-bridge v1 P19-recent-narrative */';
 export { HISTORY_NOTE_REGEX };
 export const SUMMARY_GRAPH_REGEX = /<((?:ta|tw)_graph_delta|graph_op)(?=\s|\/?>)[^>]*?(?:\/>|>[\s\S]*?(?:<\/\1\s*>|$))/gi;
+
+// The 1.6 console restores enabledByTier before saving the previous tier's
+// gate. Keep this preference exclusively in epistemicGateByTier. Do not
+// rewrite snapshots or reset a user's choices, including explicit false.
+export function patchTierGate(source) {
+    const matches = source.match(/^const isManagedTogglePromptId = id => \{[\s\S]*?^\};$/gm);
+    if (matches?.length !== 1) return { source, ready:false };
+    const original = matches[0];
+    const lf = original.replaceAll('\r\n', '\n');
+    const guard = "  if (id === 'ta-4a-epistemic-gate') return false; /* P36-haro-tier-gate */";
+    const anchor = "  if (id.startsWith('ta-group-')) return false;";
+    const plain = lf.replace(anchor + '\n' + guard, anchor);
+    if (fingerprint(plain) !== '349:9a4504ed') return { source, ready:false };
+    if (plain !== lf) return { source, ready:true };
+    const newline = original.includes('\r\n') ? '\r\n' : '\n';
+    const next = original.replace(anchor, anchor + newline + guard);
+    return { source:source.replace(original, () => next), ready:true };
+}
 
 // The console embeds its own copy of the old bracket rule. Fingerprint only
 // this stock function (FNV-1a over UTF-16 with LF), leaving custom cleaners,
@@ -143,7 +162,7 @@ export function patchHistoryHandoff(preset, sha256) {
     if (histories?.length !== 1) throw new Error('未找到唯一的三红 Haro 历史脚本。请选用已联动的 Haro 版。');
     const history = histories[0];
     let updated = patchHistoryMatching(patchHistoryScript(history.content));
-    let followupReady, reviewReady, nativeDiceReady, nativeDiceChanged;
+    let followupReady, reviewReady, nativeDiceReady, nativeDiceChanged, tierGateReady, tierGateChanged;
     let historyUiChanged = false, summaryChanged = false, repairChanged = false, reviewChanged = false;
     if (modern) {
         const consoles = entries.filter(s => typeof s?.content === 'string' && s.content.includes('function readTaBridgeSnapshot() {'));
@@ -199,11 +218,18 @@ export function patchHistoryHandoff(preset, sha256) {
         const withMigration = patchDiceMigration(consoleScript.content);
         nativeDiceChanged ||= withMigration !== consoleScript.content;
         consoleScript.content = withMigration;
+        if (['1.6.0.9', '1.6.0.18'].includes(ext.transam_console.presetVersion)) {
+            const gate = patchTierGate(withMigration);
+            tierGateReady = gate.ready;
+            tierGateChanged = gate.source !== withMigration;
+            consoleScript.content = gate.source;
+        }
         nativeDiceReady = !!kernel && hasNativeDiceGuard(kernel.content) && hasDiceMigration(withMigration);
         if (!nativeDiceReady) safety.missing.push('盲抽副接口');
     }
     return {
-        historyChanged: historyOwnerChanged || reviewChanged || safety.changed || !!nativeDiceChanged, historyOwnerChanged,
+        historyChanged: historyOwnerChanged || reviewChanged || safety.changed || !!nativeDiceChanged || !!tierGateChanged, historyOwnerChanged,
+        ...(tierGateReady !== undefined && {tierGateReady, tierGateChanged}),
         ...(nativeDice && {nativeDiceReady, nativeDiceChanged}),
         safetyChanged: safety.changed, safetyMissing: safety.missing,
         workflowReady:modern ?
