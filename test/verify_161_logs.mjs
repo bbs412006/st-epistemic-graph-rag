@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -57,6 +58,7 @@ const env = {
         [Symbol.for('transam.history.window')]:{recentWindowStart:()=>0}}
 };
 env.globalThis=env;
+Object.assign(env,runtimeModules);
 vm.runInNewContext(source,env,{filename:'index.js'});
 await ready;
 await g.ingestEvent({

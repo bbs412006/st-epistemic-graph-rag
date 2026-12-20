@@ -72,14 +72,10 @@ test('约定与线索按本人版本显示，完成默认折叠，改期、部�
     await click(quick);
     assert.equal(tea(actor).status,'open');
     await click('[data-action="selectPersona"]');
-    const known = find('[data-wb="personaMemories"]').textContent;
-    assert.equal(known.split('信封缺了一角').length,2,'特殊认知只显示一次已有线索');
-    assert.match(known,/明晚/);
-    assert.doesNotMatch(known,/后天下午|寄明信片|@user:/);
-    await click('[data-wb="personaCommitments"] [data-action="editCommitment"]');
-    field('status').value = 'cancelled';
-    await click(save);
-    assert.equal(tea(persona).status,'cancelled');
+    assert.equal(find('[data-wb="personaMemories"]'),null);
+    assert.equal(find('[data-wb="personaCommitments"]'),null);
+    assert.doesNotMatch(find('[data-wb="personaWorkspace"]').textContent,/密函|明晚|后天下午|寄明信片|@user:/);
+    assert.equal(tea(persona).status,'open');
     assert.equal(tea(actor).status,'open');
 });
 

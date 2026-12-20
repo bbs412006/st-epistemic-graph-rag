@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -92,6 +93,7 @@ async function fixture(n, withPreset = true) {
         };
     }
     vm.createContext(sandbox);
+    Object.assign(sandbox,runtimeModules);
     script.runInContext(sandbox);
     await ready;
     const graph = vm.runInContext('graph', sandbox);

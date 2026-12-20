@@ -15,7 +15,7 @@ const cancelled = /取消|作废|撤销|撤回|解除|不作数|不再作数|算
 const breached = /违约|失约|爽约|毁约|食言|背约|违背|\b(?:broke (?:his |her |their |the )?promise|breached)\b/iu;
 const partial = /部分|一半|半数|一部分|第一批|首批|首款|首期|第一[步份件笔]|分期|仅[交送还付]|只[交送还付]|还剩|余下|剩下|\b(?:partially|half|first installment)\b/iu;
 const progressing = /开始|着手|筹备|正在|已准备|准备好了?|已出发|找到|拿到|取到|办到|进展|已到达|已抵达|赶往|动身|\b(?:started|began|preparing)\b/iu;
-const done = /兑现|履行|履约|办妥|完成|办完|交付|交给|交还|交回|交到|交出|递给|递交|送达|送到|送给|付清|结清|还给|归还|还清|偿还|交齐|收齐|收到|如约|赴约|碰面|会合|见了面|见面了|见到了|取回了|\b(?:fulfilled|completed|paid|gave|delivered|returned|met)\b/iu;
+const done = /放回|兑现|履行|履约|办妥|完成|办完|交付|交给|交还|交回|交到|交出|递给|递交|送达|送到|送给|付清|结清|还给|归还|还清|偿还|交齐|收齐|收到|如约|赴约|碰面|会合|见了面|见面了|见到了|取回了|\b(?:fulfilled|completed|paid|gave|delivered|returned|met)\b/iu;
 const uncertain = /[?？]|假如|假设|倘若|要是|如果|万一|想象|梦见|梦到|假装|佯装|谎称|谎报|误以为|以为|猜测|可能|或许|也许|似乎|好像|据说|听说|传闻|据传|回忆|记得|回想|想起|提起|提到|重提|提醒|复述|原本|当初|打算|计划|想要|试图|差点|差一点|险些|是否|准备(?:要|把|将|去|明天|交|还|履行|兑现|取消|改期)|将要|将会|即将|\b(?:if|might|possibly|would|plan(?:ned)?|pretended|recalled|rumou?r(?:ed)?|reminded)\b/iu;
 const denied = /没[有能]?|并非|并不|不曾|不能|不会|尚未|还未|未曾|未能|未[按如约履兑交还取消完付见达告诉]|拒绝|否认|无法|别再|不要|不[交还履兑取完赴告]|\b(?:not|never|didn't|hasn't|without)\b/iu;
 const communicated = /告诉|告知|转告|通知|转述|得知|获悉|听到|听见|知晓|收到了?.{0,12}(?:信件|消息|来信|通知)|\b(?:told|informed|notified|learned)\b/iu;
@@ -111,7 +111,7 @@ function matchesPerformance(graph, commitment, quote, context, action) {
     const agreement = prior.search(agreed);
     const start = clause(agreement < 0 ? prior : prior.slice(0,agreement));
     const speakers = start.split(/[向对给把将]/u)[0];
-    const named = unique([...origin.knowers, ...array(origin.withNpcs)].flatMap(id=>names(graph,id))
+    const named = unique([...origin.knowers, ...array(origin.withNpcs), ...(origin.actorId?[origin.actorId]:[])].flatMap(id=>names(graph,id))
         .concat([...graph.npcs.keys()].filter(name=>speakers.includes(name))));
     const actors = named.filter(n => speakers.includes(n));
     const transfer = handover.test(origin.content) || handover.test(prior);
@@ -119,8 +119,16 @@ function matchesPerformance(graph, commitment, quote, context, action) {
     const position = quote.search(predicate);
     if (position < 0) return false;
     const performer = clause(quote.slice(0,position)).split(/把|将|向|替|让|请/u)[0];
-    const dialogue = context.length === 1 && graph.activePersonaId && /^我/.test(performer) && quote.includes('你');
+    const dialogue = (origin.actorId && /^你(?!们)/u.test(performer)) || context.length === 1 && graph.activePersonaId && /^我/.test(performer) && quote.includes('你');
     if (actors.length && !actors.some(name=>performer.includes(name)) && !dialogue) return false;
+    if (quote.includes('放回')) {
+        if (!/(放回|归还|还回|送回)/.test(prior)) return false;
+        const location=origin.triggerLocation;
+        if (location && !quote.includes(location)) return false;
+        const item=origin.triggerItems?.length ? origin.triggerItems :
+            [prior.match(/(?:把|将)([^，。]{2,12}?)放回/)?.[1]].filter(Boolean);
+        return item.some(name=>quote.includes(name) && !quote.includes(name+'的'));
+    }
     if (!transfer) {
         if (/见面|碰面|会合|赴约/u.test(origin.content)) return /见了面|见面了|见到了|碰面|会合|赴约/u.test(quote);
         return true;
@@ -182,6 +190,8 @@ function findTarget(graph, rows, action, id, knowers, fields, quote) {
         if (id && c.id !== id) return false;
         if (action !== 'inform' && !live(c)) return false;
         const parties = [...c.knowers, ...array(c.withNpcs)];
+        const actor=graph.commitments.get(c.id)?.history?.[0]?.actorId;
+        if (actor) parties.push(actor);
         if (action !== 'inform' && !knowers.some(n => parties.includes(n))) return false;
         if (fields.withNpcs.length && !fields.withNpcs.some(n => parties.includes(n))) return false;
         if (action !== 'reschedule') {
@@ -230,6 +240,8 @@ function informed(graph, c, knowers, floor, quote, fact) {
             own.triggerLocation === c.triggerLocation && own.condition === c.condition;
     };
     const senders = c.knowers.filter(current).flatMap(id => names(graph,id)).filter(n => quote.includes(n));
+    if (c.actorId && graph.personaIdAtFloor(floor)===c.actorId)
+        senders.push(...[...names(graph,c.actorId),'你'].filter(n=>quote.startsWith(n)));
     if (!senders.length) return [];
     const proof = { fulfilled:done, cancelled, breached, partial, progress:progressing };
     if (proof[c.status] && !proof[c.status].test(quote)) return [];
@@ -239,8 +251,8 @@ function informed(graph, c, knowers, floor, quote, fact) {
         const edge = fact && (graph.personas.has(id) ? graph.personaEvidenceAt(id,fact.id,floor) : graph.knowledgeAt(id,fact.id,floor));
         let speakers = senders;
         if (edge?.sourceType === 'HEARSAY') {
-            if (!current(edge.sourceNpc)) return false;
-            speakers = senders.filter(s=>names(graph,edge.sourceNpc).includes(s));
+            if (!current(edge.sourceNpc) && !(c.actorId && graph.resolvePersonaId(edge.sourceNpc,floor)===c.actorId)) return false;
+            speakers = senders.filter(s=>names(graph,edge.sourceNpc).includes(s) || (c.actorId && names(graph,c.actorId).includes(s)));
             const heard = edge.distortedContent;
             if (!heard || denied.test(heard) || uncertain.test(heard) ||
                 (proof[c.status] && !proof[c.status].test(heard)) ||
@@ -267,6 +279,25 @@ function fieldsFor(change, resolve) {
     };
 }
 
+// An observed performance belongs to this ledger only. It can advance the
+// author view even when nobody witnessed it. It never creates an NPC grant.
+function participatingPersona(g,floor,quote,fact,action,prose) {
+    const id=g.personaIdAtFloor?.(floor);
+    if (!id || !fact || !quote || action==='inform' || fact.authorRevoked?.includes(id)) return null;
+    const at=prose.indexOf(quote);
+    if (at<0 || prose.indexOf(quote,at+1)>=0 || /[“「"『]|听说|据说|假装|传闻|声称|回忆/.test(
+        prose.slice(0,at).split(/[。！？\n]/).at(-1)+quote)) return null;
+    const owner=[...names(g,id),'你'].find(n=>quote.startsWith(n) && !quote.startsWith(n+'们'));
+    if (!owner || !sharedSubject({content:fact.content},quote,[owner])) return null;
+    const predicate=quote.slice(owner.length).trim();
+    if (/^(?:的|让|要|请|替|帮|听|目|看|得知|发现|说|转述|告诉|被)/u.test(predicate)) return null;
+    const verb=action==='add'?agreed:action==='reschedule'?changed:action==='cancel'?cancelled:
+        action==='breach'?breached:action==='progress'?progressing:done;
+    const pos=predicate.search(verb);
+    if (pos<0 || pos>36 || /[。！？]/u.test(predicate.slice(0,pos))) return null;
+    return id;
+}
+
 export function applyCommitmentChanges(graph, changes, {
     floor, storyTime = '', prose = '', contextNpcs = [], resolvePerson, factIds = new Map(), source = 'realtime'
 } = {}) {
@@ -291,9 +322,10 @@ export function applyCommitmentChanges(graph, changes, {
         // never accepts a submitted but unverified quote, a backfill or an edit.
         const legacy = action === 'add' && change.quote == null && !ref && source === 'realtime';
         if (!legacy && !supportedAction(action, quote, text(prose))) continue;
-        let knowers = resolve(change.knowers);
+        const actorId=legacy?null:participatingPersona(graph,floor,quote,fact,action,text(prose));
+        let knowers = resolve(change.knowers).filter(n=>graph.npcs.has(n));
         if (!legacy) knowers = knowers.filter(n => groundedPerson(graph, n, quote, fact, floor, context, action));
-        if (!knowers.length) continue;
+        if (!knowers.length && !actorId) continue;
         const rows = graph.listCommitments({ atFloor:floor });
         if (action === 'add') {
             const label = canon(fields.content);
@@ -312,16 +344,16 @@ export function applyCommitmentChanges(graph, changes, {
                 // segment has already modified the commitment on this floor.
                 const original = graph.commitments.get(c.id)?.history?.[0];
                 if (c.createdAtMsg === floor && original && (!quote || original.quote === quote) &&
-                    original.knowers.some(n => knowers.includes(n)) && canon(original.content) === label) return true;
-                if (canon(c.content) !== label || !c.knowers.some(n => knowers.includes(n))) return false;
+                    ((actorId && actorId===original.actorId) || original.knowers.some(n => knowers.includes(n))) && canon(original.content) === label) return true;
+                if (canon(c.content) !== label || (!(actorId && actorId===original?.actorId) && !c.knowers.some(n => knowers.includes(n)))) return false;
                 if (['triggerTime','triggerLocation','condition'].some(key => fields[key] && c[key] && fields[key] !== c[key])) return false;
                 return !fields.withNpcs.length || !c.withNpcs?.length || c.withNpcs.some(n => fields.withNpcs.includes(n));
             })) continue;
-            if (graph.addCommitment({ ...fields, id, knowers, createdAtMsg:floor, createdStoryTime:storyTime, factId, quote, source })) count++;
+            if (graph.addCommitment({ ...fields, id, knowers, actorId, createdAtMsg:floor, createdStoryTime:storyTime, factId, quote, source })) count++;
             continue;
         }
 
-        const c = findTarget(graph, rows, action, id, knowers, fields, quote);
+        const c = findTarget(graph, rows, action, id, actorId?[...knowers,actorId]:knowers, fields, quote);
         if (!c) continue;
         if ((action === 'fulfill' || action === 'partial') && !matchesPerformance(graph,c,quote,context,action)) continue;
         let patch = {};
@@ -341,7 +373,7 @@ export function applyCommitmentChanges(graph, changes, {
         if (c.status === 'partial' && status === 'progress') continue;
         if (graph.commitments.get(c.id)?.history?.some(r =>
             r.floor === floor && r.quote === quote && r.status === status && knowers.every(n => r.knowers.includes(n)))) continue;
-        if (graph.resolveCommitment(c.id, { status, floor, knowers, patch, quote, factId, source, keepStatus:action === 'reschedule', inform:action === 'inform' })) count++;
+        if (graph.resolveCommitment(c.id, { status, floor, knowers, actorId, patch, quote, factId, source, keepStatus:action === 'reschedule', inform:action === 'inform' })) count++;
     }
     return count;
 }

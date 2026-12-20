@@ -144,10 +144,14 @@ test('主角需有原楼本人证据，不能只凭知情名单和当前 Persona
     const person = graph.bindPersona({name1:'林舟',user_avatar:'lin.png',chat});
     const item = entry(quote,'add',[]);
     item.commitments[0].knowers = ['user'];
-    assert.equal(await fill(item), 0);
-    item.personaGrants = [{factId:'a',sourceType:'ACTOR',quote}];
     assert.equal(await fill(item), 1);
-    assert.equal(graph.listCommitments({npcId:person.id})[0].id,id);
+    const row=graph.listCommitments()[0];
+    assert.equal(row.actorId,person.id);
+    assert.equal(row.id,id);
+    assert.deepEqual(row.knowers,[]);
+    item.personaGrants = [{factId:'a',sourceType:'ACTOR',quote}];
+    assert.equal(await fill(item), 0);
+    assert.equal(graph.listCommitments({npcId:person.id}).length,0);
     assert.equal(graph.npcs.size,0);
 });
 

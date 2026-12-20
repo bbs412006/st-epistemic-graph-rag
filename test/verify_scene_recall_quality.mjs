@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -157,6 +158,7 @@ function createIndexHarness({ graph, chat, settingsOverride = {}, cardName = 'æ²
         globalThis: null
     };
     sandbox.globalThis = sandbox;
+    Object.assign(sandbox,runtimeModules);
     vm.runInNewContext(source, sandbox, { filename: 'index.js' });
     return readyPromise.then(() => ({ sandbox, prompts, context, getActions: () => mountedActions }));
 }

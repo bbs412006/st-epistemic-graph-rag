@@ -35,7 +35,7 @@ function mayFollow(graph, owner, previous, row) {
     if (owner) return valid(owner);
     // An author report also needs evidence: an unrelated character cannot
     // settle another's secret just by guessing a short number.
-    for (const id of [...graph.npcs.keys(), ...graph.personas.keys()]) {
+    for (const id of graph.npcs.keys()) {
         if (completeAccount(evidenceAt(graph, id, row.factId, row.floor)) && valid(id)) return true;
     }
     return false;

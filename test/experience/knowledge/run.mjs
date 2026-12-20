@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 // storage. No line-number dependencies on its internal test fixtures.
 const root = process.env.HARO_DIR;
 const modules = Object.assign({}, ...(await Promise.all([
-    'long_term_graph_rag','backfill','memory_logs','story_context','analysis_snapshot','ghost_hide',
+    'long_term_graph_rag','task_scheduler','turn_identity','graph_ingest','recall_pipeline','judge_tasks','backfill','memory_logs','story_context','analysis_snapshot','ghost_hide',
     'backend_sync','provider_api','lore_profile_sync','chapter_consolidation','recall_judge','transam_history_ui'
 ].map(name=>import(pathToFileURL(root+'/'+name+'.js'))))));
 const index = fs.readFileSync(root+'/index.js','utf8').replace(/^import[\s\S]*?;\r?\n/gm,'')

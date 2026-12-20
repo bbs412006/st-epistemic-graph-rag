@@ -11,6 +11,7 @@ function readVersion(v) {
     if (!validFloor(v?.floor) || !states.has(v.status) || !text(v.content,180)) return null;
     return {
         floor:v.floor, status:v.status, content:text(v.content,180),
+        ...(/^@user:[0-9a-f]{8}$/.test(v.actorId) && v.factId && text(v.quote,1200) && {actorId:v.actorId}),
         knowers:ids(v.knowers), withNpcs:ids(v.withNpcs),
         condition:text(v.condition,120), triggerTime:text(v.triggerTime,48),
         triggerLocation:text(v.triggerLocation,48), createdStoryTime:text(v.createdStoryTime,100),
@@ -64,7 +65,7 @@ export function normalizeCommitment(c) {
     if (history[0]?.changed) return null;
     for (let i=1;i<history.length;i++) history[i] = applyTerms(history[i-1],history[i]);
     const knowers = ids(history.flatMap(v=>v.knowers));
-    if (!knowers.length || history[0].floor !== c.createdAtMsg) return null;
+    if (!history.length || (!knowers.length && !history[0].actorId) || history[0].floor !== c.createdAtMsg) return null;
     const reminders = (Array.isArray(c.reminders) ? c.reminders : [])
         .filter(r=>validFloor(r?.floor) && r.floor >= c.createdAtMsg && knowers.includes(r.npcId) && text(r.signal,120))
         .map(({npcId,floor,signal}) => ({npcId,floor,signal:text(signal,120)}));
@@ -112,6 +113,7 @@ export function rebaseCommitment(c, remove, shift = n=>n, dropReminder = ()=>fal
 
 export function remapCommitmentPeople(c, fn) {
     for (const v of [c,...(c.history || [])]) {
+        if (v.actorId) v.actorId=fn(v.actorId);
         for (const field of ['knowers','withNpcs']) v[field] = ids((v[field] || []).map(fn));
     }
     if (c.reminders) c.reminders = c.reminders.flatMap(r=>{
@@ -123,7 +125,7 @@ export function remapCommitmentPeople(c, fn) {
 
 export function remapCommitmentBranch(snap, fn) {
     if (snap.commitmentsCreated) snap.commitmentsCreated = snap.commitmentsCreated
-        .map(c=>remapCommitmentPeople(c,fn)).filter(c=>c.knowers.length);
+        .map(c=>remapCommitmentPeople(c,fn)).filter(c=>c.knowers.length || c.history?.[0]?.actorId);
     for (const row of snap.commitmentsResolved || []) if (row.version) remapCommitmentPeople(row.version,fn);
     if (snap.commitmentReminders) snap.commitmentReminders = snap.commitmentReminders
         .map(r=>({...r,npcId:fn(r.npcId)})).filter(r=>r.npcId);

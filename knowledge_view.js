@@ -104,9 +104,6 @@ export function knowledgeView(graph, {chatId='',maxFloor=0,asOf=null,log=null} =
         const allNpcs=Array.from(graph.npcs.values())
             .filter(n => !graph.isNpcArchived?.(n.id))
             .map(n=>({id:n.id,name:n.name||n.id}));
-        if (protagonist && graph.personas?.has(protagonist)) {
-            allNpcs.unshift({id:protagonist, name:graph.personaLabel(protagonist), kind:'persona'});
-        }
         const ids=new Set(npcIds);
         const npcs=ids.size?allNpcs.filter(n=>ids.has(n.id)):allNpcs;
         const q=String(query).trim().toLowerCase();

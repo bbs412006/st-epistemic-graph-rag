@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -273,6 +274,7 @@ let syntheticConsole;
         globalThis: null
     };
     sandbox.globalThis = sandbox;
+    Object.assign(sandbox,runtimeModules);
     vm.runInNewContext(source, sandbox, { filename: 'index.js' });
     await readyPromise;
 
@@ -2441,6 +2443,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
             globalThis: null
         };
         sandbox.globalThis = sandbox;
+        Object.assign(sandbox,runtimeModules);
         vm.runInNewContext(source, sandbox, { filename: 'index.js' });
         await readyPromise;
 
@@ -2755,6 +2758,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
             globalThis: null
         };
         sandbox.globalThis = sandbox;
+        Object.assign(sandbox,runtimeModules);
         vm.runInNewContext(source, sandbox, { filename: 'index.js' });
         await readyPromise;
         await handlers.get('chat_changed')();
@@ -3029,6 +3033,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
             globalThis: null
         };
         sandbox.globalThis = sandbox;
+        Object.assign(sandbox,runtimeModules);
         vm.runInNewContext(source, sandbox, { filename: 'index.js' });
         await readyPromise;
 
@@ -3696,6 +3701,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
             globalThis: null
         };
         sandbox.globalThis = sandbox;
+        Object.assign(sandbox,runtimeModules);
         vm.runInNewContext(source, sandbox, { filename: 'index.js' });
         await readyPromise;
         await handlers.get('chat_changed')();

@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 /**
  * Recall v2（阶段 1–4）专项单元与边界隔离测试
  *
@@ -539,6 +540,7 @@ import * as transamBridge from '../transam_bridge.js';
         globalThis: null
     };
     sandbox.globalThis = sandbox;
+    Object.assign(sandbox,runtimeModules);
     vm.runInNewContext(source, sandbox, { filename: 'index.js' });
     await readyPromise;
     await handlers.get('chat_changed')();
@@ -878,6 +880,7 @@ import * as transamBridge from '../transam_bridge.js';
             globalThis: null
         };
         sandbox.globalThis = sandbox;
+        Object.assign(sandbox,runtimeModules);
         vm.runInNewContext(source, sandbox, { filename: 'index.js' });
         await readyPromise;
         await handlers.get('chat_changed')();

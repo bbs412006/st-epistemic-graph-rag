@@ -203,6 +203,36 @@ export class GraphStorage {
         return null;
     }
 
+    // Single pre-upgrade copy per local chat. Never follows the live UID alias
+    // to another chat, never uploaded to the host's synchronised metadata.
+    async upgradeCopy(chatId, graph = null, {remove=false,read=false}={}) {
+        if (!chatId) return null;
+        const key='haro:upgrade:210:'+chatId;
+        const db=await this.init();
+        const record={chatId:key,ownerChatId:chatId,graph};
+        if (!db) {
+            if (remove) return this.memoryFallback.delete(key);
+            if (graph && !this.memoryFallback.has(key)) this.memoryFallback.set(key,structuredClone(record));
+            return read ? structuredClone(this.memoryFallback.get(key)?.graph) : this.memoryFallback.has(key);
+        }
+        return new Promise((resolve,reject)=>{
+            const tx=db.transaction(STORE_NAME,remove||graph?'readwrite':'readonly');
+            const store=tx.objectStore(STORE_NAME);
+            let result=false;
+            if (remove) store.delete(key);
+            else {
+                const req=read?store.get(key):store.getKey(key);
+                req.onsuccess=()=>{
+                    if (!req.result && graph) store.add(record);
+                    result=read?req.result?.graph:Boolean(req.result||graph);
+                };
+            }
+            tx.oncomplete=()=>resolve(result);
+            tx.onabort=()=>reject(tx.error||Error('升级副本写入失败'));
+            tx.onerror=()=>reject(tx.error||Error('升级副本不可用'));
+        });
+    }
+
     async deleteGraph(chatId) {
         if (!chatId) return false;
         const db = await this.init();
@@ -214,6 +244,7 @@ export class GraphStorage {
                     this.memoryFallback.delete('uid:' + aliasRec.targetUid);
                 }
             }
+            this.memoryFallback.delete('haro:upgrade:210:'+chatId);
             const delAlias = this.memoryFallback.delete('alias:' + chatId);
             const delBare = this.memoryFallback.delete(chatId);
             return delAlias || delBare;
@@ -234,6 +265,7 @@ export class GraphStorage {
                         }
                     };
                 }
+                store.delete('haro:upgrade:210:'+chatId);
                 store.delete(aliasKey);
                 store.delete(chatId);
             };

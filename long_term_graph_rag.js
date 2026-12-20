@@ -1,3 +1,5 @@
+import {stateKey,personaFact,projectPersonaChanges,readProfile,editProfile,profileEdits,repairStateLinks} from './role_engine.js';
+import {stageFeedback,readContribution,feedbackSnapshot,restoreFeedback,removeFeedback,forgetFeedback} from './recall_feedback.js';
 /**
  * Epistemic Hybrid GraphRAG 核心引擎
  * 解决多角色知情边界（Epistemic Boundary）与百楼级长期记忆（500+ Floors Long-Term Memory）
@@ -697,6 +699,13 @@ export class LongTermEpistemicGraph {
     }
 
     discardVerifiedRecallsAt(floor, exceptId = '') {
+        const removed = removeFeedback(this, (row,key) => {
+            if (row.floor!==floor) return false;
+            if (exceptId && key.startsWith('[')) {
+                try { return JSON.parse(key)[0]!==exceptId; } catch { return true; }
+            }
+            return key!==exceptId;
+        });
         let changed = false;
         for (const [id,row] of this.verifiedRecalls) {
             if (row.floor !== floor || id === exceptId) continue;
@@ -704,7 +713,7 @@ export class LongTermEpistemicGraph {
             changed = true;
         }
         if (changed) this.graphVersion++;
-        return changed;
+        return changed || removed;
     }
 
     getRecallCounts(npcId) {
@@ -1502,7 +1511,7 @@ export class LongTermEpistemicGraph {
         const keepPerson = id=>isSelectedNpc(id,null) ? null : id;
         for (const [cid,cmt] of this.commitments) {
             remapCommitmentPeople(cmt,keepPerson);
-            if (!cmt.knowers.length) this.commitments.delete(cid);
+            if (!cmt.knowers.length && !cmt.history?.[0]?.actorId) this.commitments.delete(cid);
         }
         for (const branches of this.swipeBranches.values()) {
             for (const snap of branches.values()) {
@@ -2081,7 +2090,7 @@ export class LongTermEpistemicGraph {
     // unambiguous observations may supplement the optional profile patch.
     projectProfileChanges(facts, floor, prose, explicit = []) {
         if (!Number.isInteger(floor) || floor<0 || !prose || !Array.isArray(facts)) return 0;
-        let count=0;
+        let count=projectPersonaChanges(this,facts,floor,prose);
         const fields={职业:'role',职务:'role',身份:'role',role:'role',occupation:'role',
             当前处境:'status',伤势:'status',身体状态:'status',健康:'status',status:'status',health:'status',condition:'status',
             外貌:'appearance',外观:'appearance',appearance:'appearance'};
@@ -2554,18 +2563,51 @@ export class LongTermEpistemicGraph {
         return this.removeFact(drop.id);
     }
 
-    _normalizeStateKey(state) {
-        if (!state || typeof state !== 'object') return '';
-        const rawEnt = typeof state.entity === 'string' ? state.entity.trim() : '';
-        const rawField = typeof state.field === 'string' ? state.field.trim() : '';
-        if (!rawEnt || !rawField) return '';
-        const canonEnt = this.resolveNpcId(rawEnt) || rawEnt;
-        return `${canonEnt.toLowerCase()}::${rawField.toLowerCase()}`;
+    _normalizeStateKey(state,floor) { return stateKey(this,state,floor); }
+    isPersonaFact(fact) { return personaFact(this,fact); }
+    needsPersonaProse(floor) {
+        const actor=this.personaIdAtFloor(floor);
+        if (!actor) return false;
+        for (const id of this.factsByFloor.get(floor) || []) {
+            const fact=this.facts.get(id);
+            if (!fact || (fact.roleChange?.id!==actor && fact.personaAction!==actor) || this._isFactSourceDeleted(fact)) continue;
+            let witnessed=false;
+            for (const [npc,edges] of this.knowledgeEdges) {
+                const edge=edges.get(id);
+                if (!this.excludedNpcs.has(npc) && edge && !edge.forgotten && edge.confidence!==0) {
+                    witnessed=true;
+                    break;
+                }
+            }
+            if (!witnessed) return true;
+        }
+        return false;
+    }
+    personaProfile(id=this.activePersonaId,at) { return readProfile(this,id,at); }
+    editPersonaProfile(id,key,value,floor) { return editProfile(this,id,key,value,floor); }
+    projectPersonaChanges(facts,floor,prose) { return projectPersonaChanges(this,facts,floor,prose); }
+
+    restoreRoleSources(ctx, extract) {
+        if (!this.personas.size || !Array.isArray(ctx?.chat) || this._roleSources===this.facts) return;
+        this._roleSources=this.facts;
+        if (this._checkLegacyRoles) repairStateLinks(this);
+        this._checkLegacyRoles=false;
+        this.factsByStateKey=new Map();
+        const byFloor=new Map();
+        for (const f of this.facts.values()) {
+            if (f.state) this._indexFactState(f);
+            if (f.roleChange || (!f.state && !this.isPersonaFact(f)) || this._isFactSourceDeleted(f)) continue;
+            const floor=f.messageId, row=ctx.chat[floor], event=this.events.get(f.eventId);
+            if (!row || row.is_user || !event || (event.swipe??0)!==(row.swipe_id??0)) continue;
+            if (!byFloor.has(floor)) byFloor.set(floor,[]);
+            byFloor.get(floor).push(f);
+        }
+        for (const [floor,rows] of byFloor) projectPersonaChanges(this,rows,floor,extract(ctx.chat[floor],floor));
     }
 
     _indexFactState(fact) {
         if (!fact?.id || !fact.state) return '';
-        const key = this._normalizeStateKey(fact.state);
+        const key = this._normalizeStateKey(fact.state,fact.messageId);
         if (!key) return '';
         if (!this.factsByStateKey) this.factsByStateKey = new Map();
         if (!this.factsByStateKey.has(key)) this.factsByStateKey.set(key, new Set());
@@ -2760,7 +2802,7 @@ export class LongTermEpistemicGraph {
             if (!f || this._isFactSourceDeleted(f) || !f.state) {
                 return { changed: false, linkedCount: 0 };
             }
-            const stKey = this._normalizeStateKey(f.state);
+            const stKey = this._normalizeStateKey(f.state,f.messageId);
             if (!stKey) return { changed: false, linkedCount: 0 };
             if (!expectedStateKey) expectedStateKey = stKey;
             else if (stKey !== expectedStateKey) return { changed: false, linkedCount: 0 };
@@ -2805,7 +2847,7 @@ export class LongTermEpistemicGraph {
                     validGroup = false;
                     break;
                 }
-                const stKey = this._normalizeStateKey(f.state);
+                const stKey = this._normalizeStateKey(f.state,f.messageId);
                 if (!stKey || (expectedStateKey && stKey !== expectedStateKey)) {
                     validGroup = false;
                     break;
@@ -2996,7 +3038,7 @@ export class LongTermEpistemicGraph {
         triggerItems = [],
         createdAtMsg = 0,
         factId = null,
-        condition = '', createdStoryTime, quote = '', source = 'manual',
+        condition = '', createdStoryTime, quote = '', source = 'manual', actorId = null,
         allowOverwrite = false
     } = {}) {
         const cleanContent = sanitizeProfileText(content, 180);
@@ -3008,7 +3050,9 @@ export class LongTermEpistemicGraph {
         const resolvedKnowers = [...new Set(
             (Array.isArray(knowers) ? knowers : []).map(n => this._relationOwner(n, floorNum, true)).filter(Boolean)
         )];
-        if (!resolvedKnowers.length) return null;
+        if (!actorId || actorId!==this.personaIdAtFloor(floorNum) || !quote ||
+            this.facts.get(factId)?.messageId!==floorNum) actorId=null;
+        if (!resolvedKnowers.length && !actorId) return null;
         const resolvedWith = [...new Set(
             (Array.isArray(withNpcs) ? withNpcs : []).map(n => this.resolveRelationTarget(n, floorNum)).filter(Boolean)
         )];
@@ -3039,7 +3083,7 @@ export class LongTermEpistemicGraph {
             resolvedAtMsg: null,
             factId: factId ? String(factId) : null
         };
-        const saved = normalizeCommitment({...record,condition,quote,source,
+        const saved = normalizeCommitment({...record,condition,quote,source,actorId,
             createdStoryTime:createdStoryTime ?? this.calendarAt(floorNum,false)});
         if (!saved) return null;
         this.commitments.set(cmtId,saved);
@@ -3048,20 +3092,22 @@ export class LongTermEpistemicGraph {
     }
 
     resolveCommitment(commitmentId, {status = 'fulfilled', floor = null, knowers = null,
-        patch = {}, quote = '', factId = null, source = 'manual', inform = false, keepStatus = false} = {}) {
+        patch = {}, quote = '', factId = null, source = 'manual', actorId = null, inform = false, keepStatus = false} = {}) {
         const c = this.commitments.get(commitmentId);
         if (!c) return false;
         const at = Number.isInteger(floor) ? floor : c.updatedAtMsg;
         const audience = Array.isArray(knowers)
             ? [...new Set(knowers.map(n=>this._relationOwner(n,at)).filter(Boolean))]
             : commitmentAt(c,at)?.knowers;
-        if (!audience?.length) return false;
+        if (!actorId || actorId!==this.personaIdAtFloor(at) || !quote ||
+            this.facts.get(factId)?.messageId!==at) actorId=null;
+        if (!audience?.length && !actorId) return false;
         // A manual edit to one character's version cannot reveal another's changes.
         const base = source === 'manual' && Array.isArray(knowers)
             ? this.listCommitments({npcId:audience[0],atFloor:at}).find(item=>item.id===c.id)
             : commitmentAt(c,at);
         if (!base) return false;
-        const next = {...base, floor:at, status, knowers:audience, source, quote, factId, inform, keepStatus};
+        const next = {...base, floor:at, status, knowers:audience, source, quote, factId, actorId, inform, keepStatus};
         for (const field of ['content','triggerTime','triggerLocation','condition','triggerItems','createdStoryTime']) {
             if (patch?.[field] !== undefined) next[field] = patch[field];
         }
@@ -3213,6 +3259,8 @@ export class LongTermEpistemicGraph {
      * - 漏召回：从当轮 queryText 提取触发词存入 edge.learnedTriggers（最多 8 个）；
      * - 噪声：递增 edge.noiseCount（上限 5，最多温和降权 -0.18）；命中则清零 noiseCount。
      */
+    stageJudgeFeedback(...args) { return stageFeedback(this,...args); }
+
     applyJudgeFeedback({
         queryText = '',
         speaker = '',
@@ -3290,6 +3338,7 @@ export class LongTermEpistemicGraph {
         const fact = this.resolveFactRef(factId);
         const edge = resolved && fact ? this.knowledgeEdges.get(resolved)?.get(fact.id) : null;
         if (!edge) return false;
+        forgetFeedback(this,resolved,fact.id);
         delete edge.learnedTriggers;
         delete edge.noiseCount;
         this.graphVersion++;
@@ -3779,11 +3828,18 @@ export class LongTermEpistemicGraph {
             }
             this.factsByFloor.get(factRecord.messageId).add(f.id);
 
-            if (supersedesFactId && this.facts.has(supersedesFactId)) {
+            const prior=this.facts.get(supersedesFactId);
+            if (prior && (prior.state && factRecord.state || (prior.state || factRecord.state) &&
+                (this.isPersonaFact(factRecord)||this.isPersonaFact(prior)))) {
+                const key=stateKey(this,factRecord.state,factRecord.messageId);
+                if (!key || key!==stateKey(this,prior.state,prior.messageId) ||
+                    this._compareStateChronology(factRecord,prior)<=0) factRecord.supersedesFactId=null;
+            }
+            if (factRecord.supersedesFactId && this.facts.has(supersedesFactId)) {
                 this.facts.get(supersedesFactId).supersededBy = f.id;
             } else if (factRecord.state && !eventRecord.backfill?.sourceDeleted && !eventRecord.npcRepair?.sourceDeleted && !this._isUnnumberedFlashback(factRecord)) {
                 // 使用按归一化状态键索引的 O(k) 桶查找，避免全图扫描；支持乱序回填插链、等值确认串链与故事时间闪回排序
-                const stKey = this._normalizeStateKey(factRecord.state);
+                const stKey = this._normalizeStateKey(factRecord.state,factRecord.messageId);
                 const bucket = stKey ? this.factsByStateKey?.get(stKey) : null;
                 if (bucket && bucket.size > 0) {
                     let latestEarlier = null;
@@ -5391,6 +5447,7 @@ export class LongTermEpistemicGraph {
         this.recallLog.delete(floorIndex);
         // A continued reply can rebuild all earlier segments on this floor.
         // Temporarily detach their receipts before pruning the old facts.
+        if (!keepVerifiedRecalls) removeFeedback(this,r=>r.floor===floorIndex);
         const retainedReceipts = [];
         for (const [id, row] of this.verifiedRecalls) {
             if (row.floor !== floorIndex) continue;
@@ -5416,6 +5473,7 @@ export class LongTermEpistemicGraph {
             this.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
         }
         for (const row of retainedReceipts) this.verifiedRecalls.set(row.id, row);
+        if (!keepManualRelations) for (const p of this.personas.values()) if (p.edits) p.edits=p.edits.filter(r=>r.floor!==floorIndex);
         this.rollbackProfileAtFloor(floorIndex);
         this.rollbackRelationsAtFloor(floorIndex, keepManualRelations);
         this.rollbackCommitmentsAtFloor(floorIndex);
@@ -5521,11 +5579,13 @@ export class LongTermEpistemicGraph {
             events: snapEvents,
             facts: snapFacts,
             edges: snapEdges,
+            profileEdits:[...this.personas].flatMap(([id,p])=>(p.edits||[]).filter(r=>r.floor===floorIndex).map(r=>[id,r])),
             ...(personaEdges.length && { personaEdges }),
             presence: snapPresence,
             ...(snapBeliefs.length && { beliefObservations: copyBeliefs(snapBeliefs) }),
             covered: snapCovered,
             ...(snapCoveredPairs.length ? { coveredPairs: snapCoveredPairs } : {}),
+            ...feedbackSnapshot([...this.judgeFeedback],floorIndex),
             ...receiptSnapshot({verifiedRecalls:receipts,recallStamp:previousStamp},floorIndex),
             ...(snapRecallLog && snapRecallLog.length ? { recallLog: snapRecallLog } : {}),
             ...(snapProfileOps.length ? { profileOps: snapProfileOps } : {}),
@@ -5549,6 +5609,10 @@ export class LongTermEpistemicGraph {
         }
         for (const [fId, fact] of targetSnap.facts) {
             this.facts.set(fId, { ...fact });
+        }
+        for (const [id,r] of targetSnap.profileEdits||[]) {
+            const actor=this.personas.get(id);
+            if (actor) actor.edits=[...(actor.edits||[]),...profileEdits([r])].sort((a,b)=>a.floor-b.floor);
         }
         restorePersonaEvidence(this, targetSnap.personaEdges);
         for (const [npcId, fId, edge] of targetSnap.edges) {
@@ -5620,6 +5684,7 @@ export class LongTermEpistemicGraph {
                 if (restored) this.commitments.set(row.id,restored);
             } else this.resolveCommitment(row.id,{status:row.status,floor:floorIndex});
         }
+        restoreFeedback(this,targetSnap,floorIndex);
         this.recordVerifiedRecalls(targetSnap.verifiedRecalls);
         this.recordCommitmentReminders(floorIndex,targetSnap.commitmentReminders);
         this.rebuildDerivedIndexes();
@@ -5716,11 +5781,15 @@ export class LongTermEpistemicGraph {
             return next;
         };
         shiftPersonaEvidence(this, deletedIndex, removedFactIds);
+        for (const p of this.personas.values()) if (p.edits)
+            p.edits=p.edits.filter(r=>r.floor!==deletedIndex).map(r=>({...r,floor:r.floor>deletedIndex?r.floor-1:r.floor}));
         this.personaFloors = shiftMapKeys(this.personaFloors);
         this._personaCache = null;
         this.messagePresence = shiftMapKeys(this.messagePresence);
         this.coveredFloors = shiftMapKeys(this.coveredFloors);
         this.recallLog = shiftMapKeys(this.recallLog);
+        removeFeedback(this,r=>r.floor===deletedIndex);
+        for (const r of this.judgeFeedback.values()) if (r.floor>deletedIndex) r.floor--;
         for (const row of this.verifiedRecalls.values()) if (row.floor > deletedIndex) row.floor--;
         for (const npc of this.npcs.values()) {
             if (!npc?.aliasCandidates || typeof npc.aliasCandidates !== 'object') continue;
@@ -5817,6 +5886,8 @@ export class LongTermEpistemicGraph {
                 ...(nextProfileOps ? { profileOps: nextProfileOps } : {}),
                 ...(nextRelationOps ? { relationOps: nextRelationOps } : {}),
                 ...(snap.roleStates && { roleStates: snap.roleStates.map(r => ({ ...r, floor: shiftIdx(r.floor) })) }),
+                ...(snap.profileEdits && {profileEdits:snap.profileEdits.map(([id,r])=>[id,{...r,floor:shiftIdx(r.floor)}])}),
+                ...(snap.contributions && {contributions:snap.contributions.map(([k,r])=>[k,{...r,floor:shiftIdx(r.floor)}])}),
                 ...(snap.verifiedRecalls && { verifiedRecalls:snap.verifiedRecalls.map(r=>({...r, floor:shiftIdx(r.floor)})) }),
                 ...(snap.commitmentReminders && {commitmentReminders:snap.commitmentReminders.map(r=>({...r,floor:shiftIdx(r.floor)}))}),
                 ...(nextCommitmentsCreated ? { commitmentsCreated: nextCommitmentsCreated } : {}),
@@ -5889,6 +5960,7 @@ export class LongTermEpistemicGraph {
             }
         }
         removePersonaEvidence(this, removedFactIds, at => at >= minFloor);
+        for (const p of this.personas.values()) if (p.edits) p.edits=p.edits.filter(r=>r.floor<minFloor);
         for (const at of this.personaFloors.keys()) if (at >= minFloor) this.personaFloors.delete(at);
         this._personaCache = null;
         for (const k of [...this.messagePresence.keys()]) {
@@ -5909,6 +5981,7 @@ export class LongTermEpistemicGraph {
                 }
             }
         }
+        removeFeedback(this,r=>r.floor>=minFloor);
         for (const [id,row] of this.verifiedRecalls) if (row.floor >= minFloor) this.verifiedRecalls.delete(id);
         for (const k of [...this.recallLog.keys()]) {
             if (k >= minFloor) this.recallLog.delete(k);
@@ -5935,6 +6008,7 @@ export class LongTermEpistemicGraph {
         const fact = this.resolveFactRef(factId);
         if (!fact) return false;
         updateAllBeliefs(this, row => row.factId === fact.id ? null : row);
+        forgetFeedback(this,null,fact.id);
         this.facts.delete(fact.id);
         for (const person of this.personas.values()) person.knowledge.delete(fact.id);
         for (const branches of this.swipeBranches.values()) for (const snap of branches.values()) {
@@ -6068,6 +6142,7 @@ export class LongTermEpistemicGraph {
         const fact = this.resolveFactRef(factId);
         const id = fact?.id ?? factId;
         if (!this.knowledgeEdges.get(npc)?.has(id)) return false;
+        forgetFeedback(this,npc,id);
         const changes = this._correctionPlan(npc, id, this._knowledgeEntries());
         this._applyKnowledgeCorrection(changes);
         if (fact) fact.authorRevoked = [...new Set([...(fact.authorRevoked || []), npc])];
@@ -7237,7 +7312,7 @@ export class LongTermEpistemicGraph {
         };
         return {
             ...(this.beliefObservations.length && { beliefObservations: copyBeliefs(this.beliefObservations) }),
-            factSeq: this.factSeq,
+            roleSchema: 1, factSeq: this.factSeq,
             ...serializePersonas(this),
             ...(this.followupImport && { followupImport:{...this.followupImport} }),
             ...(this.excludedNpcs.size ? {excludedNpcs:[...this.excludedNpcs.values()].map(n=>({...n,aliases:[...n.aliases]}))} : {}),
@@ -7260,7 +7335,7 @@ export class LongTermEpistemicGraph {
                 id, floor, holders: holders.map(([npc, ids]) => [npc, [...ids]])
             })),
             ...(this.judgeFeedback.size && {judgeFeedback:Array.from(this.judgeFeedback, ([key, state]) =>
-                [key, {marks:{...state.marks}, missedKeys:[...state.missedKeys]}])}),
+                [key, {marks:{...state.marks}, missedKeys:[...(state.missedKeys||[])], ...readContribution(state)}])}),
             ...(this.recallLog.size ? {
                 recallLog: Array.from(this.recallLog.entries()).map(([floor, npcMap]) => [
                     floor,
@@ -7286,7 +7361,8 @@ export class LongTermEpistemicGraph {
                         ...(snap.beliefObservations?.length && { beliefObservations: copyBeliefs(snap.beliefObservations) }),
                         covered: snap.covered,
                         ...(Array.isArray(snap.coveredPairs) ? { coveredPairs: snap.coveredPairs } : {}),
-                        ...receiptSnapshot(snap,floor),
+                        ...(snap.profileEdits?.length && {profileEdits:snap.profileEdits}),
+                        ...receiptSnapshot(snap,floor), ...feedbackSnapshot(snap.contributions,floor),
                         ...(Array.isArray(snap.recallLog) && snap.recallLog.length ? { recallLog: snap.recallLog } : {}),
                         ...(Array.isArray(snap.profileOps) && snap.profileOps.length ? { profileOps: snap.profileOps } : {}),
                         ...(Array.isArray(snap.relationOps) && snap.relationOps.length ? { relationOps: snap.relationOps } : {}),
@@ -7392,6 +7468,7 @@ export class LongTermEpistemicGraph {
         this.activePersonaId = null;
         this._personaCache = null;
         this._personaMigrationVersion = null;
+        this._checkLegacyRoles=!data.roleSchema;
         mergePersonas(this, data);
         this.messagePresence = new Map((data.messagePresence || []).map(([msgId, arr]) => [
             Number(msgId),
@@ -7401,7 +7478,7 @@ export class LongTermEpistemicGraph {
         this.verifiedRecalls = new Map();
         this.judgeFeedback = new Map();
         if (Array.isArray(data.judgeFeedback)) {
-            for (const row of data.judgeFeedback.slice(-120)) {
+            for (const row of data.judgeFeedback) {
                 if (!Array.isArray(row) || typeof row[0] !== 'string' || !row[1]?.marks ||
                     !Array.isArray(row[1].missedKeys)) continue;
                 const [key, saved] = row;
@@ -7409,7 +7486,7 @@ export class LongTermEpistemicGraph {
                 for (const [id, mark] of Object.entries(saved.marks)) {
                     if (mark === 'noise' || mark === 'hit') marks[id] = mark;
                 }
-                this.judgeFeedback.set(key, {marks, missedKeys:new Set(saved.missedKeys.filter(k => typeof k === 'string'))});
+                this.judgeFeedback.set(key, {...readContribution(saved),marks, missedKeys:new Set(saved.missedKeys.filter(k => typeof k === 'string'))});
             }
         }
         this.recallLog = new Map();
@@ -7458,7 +7535,8 @@ export class LongTermEpistemicGraph {
                     ...(Array.isArray(snap.coveredPairs)
                         ? { coveredPairs: snap.coveredPairs.map(([pIdx, pStamp]) => [Number(pIdx), pStamp]) }
                         : {}),
-                    ...receiptSnapshot(snap,Number(floor)),
+                    ...(Array.isArray(snap.profileEdits) && {profileEdits:snap.profileEdits.filter(r=>Array.isArray(r)&&r[1]?.floor===Number(floor))}),
+                    ...receiptSnapshot(snap,Number(floor)), ...feedbackSnapshot(snap.contributions,Number(floor)),
                     ...(Array.isArray(snap.recallLog) && snap.recallLog.length
                         ? { recallLog: snap.recallLog.map(([nid, ids]) => [nid, Array.isArray(ids) ? [...ids] : []]) }
                         : {}),
@@ -7481,6 +7559,8 @@ export class LongTermEpistemicGraph {
         ]));
         this.beliefObservations = copyBeliefs(data.beliefObservations);
         for (const record of Array.isArray(data.excludedNpcs) ? data.excludedNpcs : []) this.excludeNpcRecord(record);
+        this.factsByStateKey=new Map();
+        for (const f of this.facts.values()) if (f.state) this._indexFactState(f);
         recordVerifiedRecalls(this, data.verifiedRecalls);
         this.graphVersion++;
         this._episodeCache?.clear?.();

@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -42,6 +43,7 @@ const sandbox = {
         [Symbol.for('transam.history.window')]: { recentWindowStart: n => Math.floor(Math.max(n - 5, 0) / 5) * 5 } }
 };
 sandbox.globalThis = sandbox;
+Object.assign(sandbox,runtimeModules);
 vm.runInNewContext(source, sandbox, { filename: 'index.js' });
 await ready;
 const send = async (messages, type = 'normal') => {

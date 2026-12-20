@@ -73,7 +73,7 @@ export function repairTurnReferences(payload, prose, graph, priorIds = null) {
             return /^(?:亲眼|亲耳|清楚地|当场|也|终于|恰好)*(?:看见|看到|看清|目睹|听到|听见|听清|察觉|发现|认出|读到|saw\b|heard\b)/iu.test(action);
         });
     }
-    for (const field of ['grants','personaGrants','commitments']) {
+    for (const field of ['grants','commitments']) {
         update(field, row => {
             const quote = uniqueQuote(row);
             if (!quote) return row;
@@ -114,7 +114,7 @@ export function repairTurnReferences(payload, prose, graph, priorIds = null) {
                 if (ref === id || !fact || known(ref) || priorIds?.has(id) || id === key(item.factId)) return raw;
                 const proven = repaired.some(g => key(g?.factId) === id && direct(g.sourceType) &&
                     g.npcId === item.npcId && uniqueQuote(g) && prose.indexOf(text(g.quote)) < prose.indexOf(text(item.quote)) &&
-                    (field === 'personaGrants' || supported(g, fact, text(g.quote))));
+                    (supported(g, fact, text(g.quote))));
                 return proven ? fact.id : raw;
             });
             return ids.some((id,j) => id !== item.basisFactIds[j]) ? { ...item, basisFactIds: ids } : item;

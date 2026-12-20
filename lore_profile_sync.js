@@ -424,7 +424,7 @@ export function buildSilentTurnExtractionMessages({
         '6. 可选字段：若本轮出现明确的单向主观态度变化，可填 relations:[{"from":"角色A","to":"目标B或玩家","stance":"警戒/信任/敌视/暗恋","trust":"低/中/高","note":"一句话印象"}]。',
         '7. 只给实际出现或进展的伏笔在对应 facts 项内加 narrative:{"key":"同一线索沿用稳定名称","status":"open|progress|partial|resolved","importance":1}。重要度1至3。线索和真相分开，未证实的推测不能算揭晓。',
         '8. 明确成立或有变化的约定写 commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"沿用原编号，不明留空","content":"具体事由","knowers":["仅本次实际获知者"],"withNpcs":["约定对象"],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"含知情者和具体事项的完整原句","factId":"本轮来源事实编号"}]。已有约定勿重建，保留当事人和事由。改期或更改条件用 reschedule，向他人告知已有进展用 inform。提议未必成立，重提、计划、到期不算履约或失约。无获知依据时不登记。',
-        ...(personaName ? ['主角独立记录，勿作为 NPC。可选 personaGrants:[{"factId":"事实编号","sourceType":"同 grants","quote":"本轮助手正文中主角亲历或明确获知的原句"}]。转述写 sourceNpc，听传与推断写实际版本 distortedContent，推断附 basisFactIds。仅在场或 userPresent 不算。relations 用 user 指主角，主角发出的态度只取上条用户原话，附 evidence 原句，stance 照录原词。'] : []),
+        ...(personaName ? ['主角用 user，勿作为 NPC。只给 NPC 授权。主角身份、职业、伤势、能力和重要物品变化写入 facts[].state={entity,field,value}，附正文 quote，分清物主与持有人。relations 用 user 指主角，主角发出的态度只取上条用户原话，附 evidence 原句，stance 照录原词。'] : []),
         '略过纯景物与重复动作。持续公共变化的 facts[].content 照录正文完整原句。重要幕后事实可以没有知情人，逐人核对谁真的看到、听到或参与，禁止填旁白开关。',
         '逐场复核直到最后一句，检查物品易手、身份伤势、约定变更与结果、信息传递、关系变化和伏笔揭晓。转述只记当事人实际收到的版本。每条事实附 quote 原文，逐项核对编号。核对完确实无新增时填 noNewFacts:true、facts:[] 和 grants:[]。',
         '9. 仅输出一个严格合法的 JSON 对象，不要代码块或额外说明：',
@@ -460,7 +460,6 @@ export function parseSilentTurnDeltaResponse(rawText, { targeted = false } = {})
         || (Array.isArray(parsed.present) && parsed.present.length > 0)
         || (Array.isArray(parsed.participants) && parsed.participants.length > 0)
         || (Array.isArray(parsed.profilePatches) && parsed.profilePatches.length > 0)
-        || (Array.isArray(parsed.personaGrants) && parsed.personaGrants.length > 0)
         || (Array.isArray(parsed.relations) && parsed.relations.length > 0)
         || (Array.isArray(parsed.commitments) && parsed.commitments.length > 0)
         || (Array.isArray(parsed.facts) && !parsed.facts.length && Array.isArray(parsed.grants) && !parsed.grants.length);

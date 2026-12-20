@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -234,6 +235,7 @@ const panelSrc = fs.readFileSync(new URL('memory_panel.js', projectRoot), 'utf8'
         globalThis: null
     };
     sb.globalThis = sb;
+    Object.assign(sb,runtimeModules);
     vm.runInNewContext(sourceIdx, sb, { filename: 'index.js' });
     await ready;
 

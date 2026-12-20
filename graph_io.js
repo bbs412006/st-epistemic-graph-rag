@@ -337,6 +337,7 @@ function prepareImport(payload, graph, incomingShortIds) {
     for (const c of list(copy.commitments)) {
         for (const row of [c, ...list(c?.history)]) {
             remapEvidence(row);
+            if (row?.actorId) row.actorId=personaId(row.actorId);
             if (row?.knowers) row.knowers = list(row.knowers).map(personaId);
             if (row?.withNpcs) row.withNpcs = list(row.withNpcs).map(personaId);
         }
@@ -428,6 +429,7 @@ function readCommitment(graph, raw, id) {
         // 1.7 had one list of knowers for both creation and resolution. A
         // different Persona on the closing floor did not inherit that list.
         const floor = row.source === 'legacy' ? at : row.floor;
+        if (row.actorId && (graph.personaIdAtFloor(floor)!==row.actorId || fact?.messageId!==floor)) return null;
         row.knowers = actors(row.knowers, floor)
             .filter(name => !fact?.authorRevoked?.includes(name))
             .map(name => graph.personas.has(name) || graph.npcs.has(name) || name === '玩家'
@@ -444,7 +446,7 @@ function readCommitment(graph, raw, id) {
 // the actual timeline, including who was told, before extending an existing one.
 function sharesCommitmentHistory(a, b) {
     const key = row => JSON.stringify([
-        row.floor, row.content, row.status, row.factId, row.condition, row.createdStoryTime, row.changed, row.inform, row.keepStatus,
+        row.floor, row.content, row.status, row.actorId, row.factId, row.condition, row.createdStoryTime, row.changed, row.inform, row.keepStatus,
         row.triggerLocation, row.triggerTime, [...row.triggerItems].sort(),
         [...row.knowers].sort(), [...row.withNpcs].sort()
     ]);
@@ -642,6 +644,14 @@ export async function importGraphJson(text, targetGraph) {
                 for (const npcId of fact.authorRevoked) targetGraph.revokeKnowledge?.(npcId, id);
             }
         }
+        // A portable file can contain stale or fabricated derived values.
+        // Recreate each profile fact from the recorded quote, never copy actor IDs.
+        for (const f of cleanFacts) {
+            if (typeof f.profileQuote!=='string' || !f.profileQuote.trim() || f.profileQuote.length>240) continue;
+            const stored=targetGraph.facts.get(f.id);
+            if (!stored || stored.content!==f.content || stored.authorOriginalContent) continue;
+            targetGraph.projectPersonaChanges([{id:f.id,quote:f.profileQuote}],stored.messageId,f.profileQuote);
+        }
         for (const fact of cleanFacts) if (fact.narrative) threadIds.add(fact.id);
         factCount += cleanFacts.length;
         pendingGrants.push(...validGrants.map(g => ({ learnedAtMsg: Number(ev.messageId ?? 0), ...g })));
@@ -798,7 +808,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
         ...(data.personas?.length && {
             activePersonaId: data.activePersonaId, personaFloors: data.personaFloors,
             personas: data.personas.map(([id, p]) => ({
-                id, name: p.name, aliases: p.aliases, avatarKey: p.avatarKey, relations: p.relations,
+                id, name: p.name, aliases: p.aliases, avatarKey: p.avatarKey, relations: p.relations, ...(p.edits?.length && {edits:p.edits}),
                 knowledge: p.knowledge.map(([factId, edge]) => ({...edge, factId}))
             }))
         }),
@@ -851,6 +861,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                 orderIndex: f.orderIndex,
                 timestamp: f.timestamp,
                 ...(f.narrative && { narrative: f.narrative }),
+                ...(f.roleChange?.quote && {profileQuote:f.roleChange.quote}),
                 ...(f.state && { state: f.state }),
                 entities: f.entities,
                 keywords: f.keywords,

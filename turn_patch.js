@@ -132,7 +132,7 @@ export async function applyTurnPatch(graph, {
     }
     const candidates = [...(graph.factsByFloor.get(floor) || [])].map(id => graph.facts.get(id)).filter(Boolean);
     const pending = new Map(), narratives = new Map();
-    const proposals = [...list(payload.grants), ...list(payload.personaGrants), ...list(payload.commitments)];
+    const proposals = [...list(payload.grants), ...list(payload.commitments)];
     let order = candidates.reduce((n, f) => Math.max(n, f.orderIndex ?? 0), -1);
     let seq = 0;
     for (const raw of list(payload.facts)) {
@@ -252,17 +252,6 @@ export async function applyTurnPatch(graph, {
     }
 
     const personaId = graph.personaIdAtFloor(floor);
-    const owner = graph.personas.get(personaId);
-    if (owner && supportedPersonaGrant) for (const claim of list(payload.personaGrants)) {
-        const t = target(claim, personaId);
-        if (!t || owner.knowledge.has(t.fact.id)) continue;
-        const evidence = graph.npcs.has(owner.name) ? { name:'', aliases:[] } : owner;
-        if (!supportedPersonaGrant(evidence, claim, t.body, t.fact)) continue;
-        if (graph.grantPersonaKnowledge(personaId, t.fact.id, edgeFor(claim, t.fact))) {
-            result.addedGrants++;
-            result.grantedPairs.push({npcId:personaId, factId:t.fact.id});
-        }
-    }
     if (canCommit?.() === false) return null;
     for (const [id, narrative] of narratives) {
         const fact = graph.facts.get(id);

@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
@@ -118,6 +119,7 @@ test('Inline claims use literal story proof, same-segment owner and local IDs', 
         GraphStorage:class {},EmbeddingService:class {},jQuery(){},getContext:()=>({}),
         extension_settings:{},setTimeout(){}
     };
+    Object.assign(sandbox,runtimeModules);
     vm.runInNewContext(source,sandbox,{filename:'index.js'});
     const { parseAndApplyGraphMarkup:apply } = sandbox;
     function block(prose, patch={}, present = participants) {

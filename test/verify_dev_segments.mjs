@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -16,6 +17,7 @@ const sandbox = {
     getContext: () => ({}), extension_settings: {}, GraphStorage: class {},
     EmbeddingService: class {}, jQuery() {}, setTimeout() {}
 };
+Object.assign(sandbox,runtimeModules);
 vm.runInNewContext(source, sandbox, {filename: 'index.js'});
 const a = '沈星', b = '陆离';
 const before = '2026/05/04 周一 10:00', after = '2026/05/05 周二 09:00';

@@ -51,8 +51,8 @@ export function auditMemory(graph, { maxItems = 100 } = {}) {
     };
     const areLinked = (idA, idB) => hasPath(idA, idB) || hasPath(idB, idA);
     // P3 #12: 与入库共用同一套大小写不敏感的规范状态键，同时保留可读标签用于展示
-    const canonicalStateKey = (state) => {
-        if (typeof graph?._normalizeStateKey === 'function') return graph._normalizeStateKey(state);
+    const canonicalStateKey = (state,floor) => {
+        if (typeof graph?._normalizeStateKey === 'function') return graph._normalizeStateKey(state,floor);
         const rawEnt = String(state?.entity || '').trim();
         const rawField = String(state?.field || '').trim();
         if (!rawEnt || !rawField) return '';
@@ -172,7 +172,7 @@ export function auditMemory(graph, { maxItems = 100 } = {}) {
         }
         if (f.narrative && ev) threadFacts.push({fact:f});
         if (f.state) {
-            const stKey = canonicalStateKey(f.state);
+            const stKey = canonicalStateKey(f.state,f.messageId);
             if (!stKey) continue;
             const rawEnt = String(f.state.entity || '').trim();
             const canonEnt = typeof graph.resolveNpcId === 'function' ? (graph.resolveNpcId(rawEnt) || rawEnt) : rawEnt;

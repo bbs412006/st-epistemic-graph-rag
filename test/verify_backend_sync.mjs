@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -249,6 +250,7 @@ assert.notEqual(backedUp._floorStamps, stamps);
         }
     };
     vm.createContext(sandbox);
+    Object.assign(sandbox,runtimeModules);
     vm.runInContext(source, sandbox);
     await readyPromise;
 

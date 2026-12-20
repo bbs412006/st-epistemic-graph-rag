@@ -79,7 +79,7 @@ export function attributionRows(graph, floor = Infinity, { enabledOnly = false, 
             graph.isSupersededAtFloor(fact, floor)) continue;
         const event = graph.events.get(fact.eventId);
         if (event?.sourceDeleted) continue;
-        if (held.has(fact.id) || covered.has(fact.id) || fact.narrative) {
+        if (held.has(fact.id) || covered.has(fact.id) || fact.narrative || graph.isPersonaFact?.(fact)) {
             coveredText.add(key(fact.content));
             continue;
         }

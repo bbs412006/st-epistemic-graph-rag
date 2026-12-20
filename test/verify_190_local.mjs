@@ -79,7 +79,7 @@ test('仅修复明确引用的本段推断依据和主角证据，禁止跨人�
     const result = repairTurnReferences(payload,first+second+third,setup());
     assert.equal(result.grants[0].factId,'x0');
     assert.deepEqual(result.grants[1].basisFactIds,['x0','#x1','#x2','bad']);
-    assert.equal(result.personaGrants[0].factId,'x2');
+    assert.equal(result.personaGrants[0].factId,'bad','过期字段不作证据修补');
     const reversed = repairTurnReferences(payload,second+first+third,setup());
     assert.equal(reversed.grants[1].basisFactIds[0],'#x0','晚于推断出现的证据不自动绑定');
 });

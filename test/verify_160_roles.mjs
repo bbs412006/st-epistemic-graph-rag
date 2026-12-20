@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -87,6 +88,7 @@ const sandbox = {
     getContext:()=>({}),extension_settings:{},GraphStorage:class{},EmbeddingService:class{},
     jQuery(){},setTimeout(){}
 };
+Object.assign(sandbox,runtimeModules);
 vm.runInNewContext(source,sandbox,{filename:'index.js'});
 const state = (npcId,kind,content,extra={}) => ({npcId,kind,content,...extra});
 const block = (body,present,roleStates) => body+'<ta_graph_delta>'+JSON.stringify({present,roleStates})+'</ta_graph_delta>';

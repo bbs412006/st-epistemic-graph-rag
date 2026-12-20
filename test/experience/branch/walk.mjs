@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 const root = process.env.HARO_DIR;
 const index = fs.readFileSync(root + '/index.js','utf8').replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 const imports = Object.assign({}, ...(await Promise.all([
- 'long_term_graph_rag','backfill','ghost_hide','backend_sync','provider_api','lore_profile_sync','analysis_snapshot','story_context','transam_history_ui'
+ 'long_term_graph_rag','task_scheduler','turn_identity','graph_ingest','recall_pipeline','judge_tasks','backfill','ghost_hide','backend_sync','provider_api','lore_profile_sync','analysis_snapshot','story_context','transam_history_ui'
 ].map(name=>import(pathToFileURL(root+'/'+name+'.js'))))));
 const {LongTermEpistemicGraph, floorStamp, effectiveRealtimeFloors}=imports;
 const db=new Map(), chats=new Map(), req=[];

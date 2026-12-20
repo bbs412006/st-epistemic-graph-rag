@@ -447,7 +447,7 @@ test('6. 中文同段代词引文（她/他）支持安全主语回溯，绝不�
     assert.equal(decoded.skippedCount, 0);
 });
 
-test('7. 主角误填进 grants 且附有效原句时自动转交 personaGrants；无原句仍拦截', async () => {
+test('7. 主角误填进 grants 时保留事实，禁止生成主角个人记忆或自动旁白', async () => {
     const prose = '萧既白亲眼看见抽屉里藏着一纸旧契约。';
     const chat = [
         { is_user: true, name: '萧既白', mes: '我拉开茶几抽屉。', force_avatar: 'xiao.png' },
@@ -464,9 +464,9 @@ test('7. 主角误填进 grants 且附有效原句时自动转交 personaGrants�
     }, 1, graph, { rawChat: chat, stamp: floorStamp(chat[1]), sourceText: prose, silent: true });
     assert.ok(ok);
     assert.equal(graph.facts.size, 1);
-    assert.equal(graph.listNarratorCandidates().length, 0, '主角有效引文经由 personaGrants 落账后不应沦为无归属孤儿');
+    assert.equal(graph.listNarratorCandidates().length, 0, '主角行动不自动转为旁白');
     const personaId = graph.activePersonaId;
-    assert.equal(graph.personas.get(personaId)?.knowledge?.size, 1, '主角记忆库应记录该事实');
+    assert.equal(graph.personas.get(personaId)?.knowledge?.size, 0, '主角个人记忆应为零');
 });
 
 test('8. 向量接口 HTTP 错误输出安全诊断 + 面板无归属事实支持一键补授角色并自动清除旁白标记', async () => {

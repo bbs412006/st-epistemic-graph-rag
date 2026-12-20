@@ -640,7 +640,7 @@ async function scenario(browser, width) {
         const special = sections.locator(wb('personaMemories'));
         assert.equal(await page.locator(wb('personaPill')).count(), 1, 'only one protagonist button');
         assert.equal(await persona.locator('.egm-persona-label').innerText(), '林舟');
-        assert.equal(await persona.locator('.egm-pill-count').textContent(), '4', 'only special knowledge and known open promises count');
+        assert.equal(await persona.locator('.egm-pill-count').count(),0);
         const characters = roster.locator(wb('npcTrack') + ' ' + act('selectNpc'));
         assert.equal(await characters.count(), 8);
         const firstNpc = await characters.first().boundingBox();
@@ -665,38 +665,24 @@ async function scenario(browser, width) {
         await tap(persona);
         await at(wb('personaProfile')).waitFor();
         assert.deepEqual(await sections.locator(':scope > [data-wb]:visible').evaluateAll(nodes => nodes.map(n => n.dataset.wb)),
-            ['personaProfile', 'roleRelations', 'personaMemories']);
+            ['personaProfile', 'roleRelations']);
         assert.match(await at(wb('personaProfile')).innerText(), /人物档案/);
         assert.match(await at(wb('personaProfile')).innerText(), /寻找失踪哥哥/);
         assert.match(await at(wb('roleRelations')).innerText(), /人际关系/);
         assert.match(await at(wb('roleRelations')).innerText(), /信赖/);
         assert.doesNotMatch(await at(wb('roleRelations')).innerText(), /警惕/);
-        assert.match(await special.innerText(), /特殊认知/);
-        assert.match(await special.locator(wb('personaCommitments')).innerText(), /带上旧船票/);
-        const known = await special.textContent();
-        assert.equal(known.split('带上旧船票').length - 1, 1, 'show each known open commitment only once');
-        assert.doesNotMatch(known, /封存的名册|匿名信|九点/, 'unknown or unverified information');
-        const archive = special.locator('.egm-follow-closed');
-        assert.equal(await archive.evaluate(d=>d.open),false);
-        assert.equal(await archive.locator('.egm-follow-stamp').isVisible(),false);
-        await tap(archive.locator('summary'));
-        assert.equal(await archive.locator('.egm-follow-stamp').innerText(),'已兑现');
-        await checkFollowupType(special.locator(wb('personaCommitments')));
-        assert.match(await archive.innerText(),/归还茶壶/);
-        await tap(archive.locator('summary'));
-        assert.doesNotMatch(known, /末班船|明早在渡口见面/, 'ordinary observations do not clutter the profile');
-        assert.match(known, /旧票背面写着暗号/);
-        assert.match(known, /名册缺了六月航次/);
-        const grouped = special.locator('details[data-learned-floor]');
-        assert.deepEqual(await grouped.evaluateAll(nodes => nodes.map(n => n.dataset.learnedFloor)), ['81','79','77']);
-        assert.deepEqual(await grouped.locator('.egm-recall-count').allTextContents(),Array(3).fill('召回 0 次'));
-        const personaSort = special.locator('select[data-wb="personaSort"]');
-        await personaSort.selectOption('oldest');
-        assert.deepEqual(await grouped.evaluateAll(nodes => nodes.map(n => n.dataset.learnedFloor)), ['77','79','81']);
-        await personaSort.selectOption('frequent');
-        const first = grouped.first();
-        if (!await first.evaluate(e => e.open)) await tap(first.locator('summary'));
-        assert.match(await first.innerText(), /钟表铺的人动过钟/, 'group by discovery floor, not event floor');
+        assert.equal(await special.count(),0);
+        await tap(at(act('legacyPersona')));
+        assert.match(await at(wb('legacyPersona')).innerText(),/钟表铺的人动过钟/);
+        assert.doesNotMatch(await at(wb('legacyPersona')).innerText(),/匿名信|九点|@user:/);
+        await tap(at(act('legacyPersona')));
+        await tap(at('[data-role-field="more"] > summary'));
+        await tap(at('[data-role-field="role"] > summary'));
+        await tap(at(act('editPersonaField')+'[data-field="role"]'));
+        await at('[data-persona-edit]').fill('渡口代理站长');
+        await tap(at(act('savePersonaField')));
+        await at('[data-role-field="role"] .egm-role-value').filter({hasText:'渡口代理站长'}).waitFor();
+        assert.match(await sections.innerText(),/手动锁定/);
         assert.equal(await at('.egm-persona-name').innerText(), '林舟');
         await check('profile');
 
@@ -856,7 +842,7 @@ async function scenario(browser, width) {
         assert.equal(await connected('白芷').count(), 0);
         await tab('memories');
         await tap(persona);
-        assert.match(await special.textContent(), /旧票背面写着暗号/, 'switching back restores the knowledge section');
+        assert.match(await at(wb('personaProfile')).textContent(),/渡口代理站长/);
         // A seventh available target upgrades this field to a searchable sheet.
         await page.evaluate(()=>{ story.g.registerNpc('海音'); story.ui.refreshMemoryPanel(); });
         await click(wb('roleRelations') + ' ' + act('addRelation'));
@@ -920,7 +906,7 @@ async function scenario(browser, width) {
         await click(act('showKnowledge'));
         assert.equal(await runningEffects(),0,'hidden charts do not continue animating');
         await click(act('setMatrixView') + '[data-matrix-view="table"]');
-        assert.equal(await at('.egm-matrix-table th:nth-child(2)').textContent(), '林舟');
+        assert.equal(await at('.egm-matrix-table th:nth-child(2)').textContent(), '沈星');
         if (touch) {
             const hbar=at('[data-scroll-for="matrix"][aria-orientation="horizontal"]');
             await hbar.press('End');
@@ -939,19 +925,8 @@ async function scenario(browser, width) {
         assert.equal(await rewind.inputValue(),'81');
         const byPersona = '[data-npc-id="' + u + '"]';
         assert.equal(await page.locator(act('openMatrixGrant') + byPersona).count(), 0);
-        assert.equal(await page.locator(act('matrixCell') + byPersona + '[data-fact-id="ship"]').count(), 1,
-            'ordinary observations are still known in the matrix');
-        assert.equal(await page.locator(act('matrixCell') + byPersona + '[data-fact-id="pier"]').count(), 1,
-            'ordinary personal experiences are still known in the matrix');
-        await click(act('matrixCell') + byPersona + '[data-fact-id="clock"]');
-        const detail = at(state('matrixDetail'));
-        assert.match(await detail.innerText(), /钟表铺的人动过钟/);
-        assert.doesNotMatch(await detail.textContent(), /@user:/, 'author UI leaked an internal identifier');
-        assert.equal(await detail.locator('[data-action="matrixGrant"],[data-action="matrixForget"],' +
-            '[data-action="openMatrixGrant"],[data-action="matrixRevoke"],[data-action="saveMatrixBelief"]').count(), 0);
-        assert.equal(await detail.locator(act('matrixOpenRole')).innerText(), '林舟的档案');
+        assert.equal(await page.locator(act('matrixCell') + byPersona).count(),0);
         await check('matrix');
-        await click(act('closeMatrixDetail'));
         await click(act('showRelations'));
         await pick('沈星');
         await edit(u, '沈星');
@@ -996,7 +971,7 @@ async function scenario(browser, width) {
         assert.ok(await sections.isVisible(), 'open the protagonist by default when no NPCs exist');
         await tap(persona);
         assert.match(await at(wb('personaProfile')).innerText(), /初到山城/);
-        assert.match(await special.innerText(), /特殊认知/);
+        assert.equal(await special.count(),0);
         assert.doesNotMatch(await sections.textContent(), /林舟|暗号|旧船票|沈星|钟表铺/);
         await check('new-chat');
 
@@ -1118,8 +1093,7 @@ async function scenario(browser, width) {
         await click(reminder('resolveCommitment'));
         assert.equal(await page.locator(ledger+'[data-follow-status="fulfilled"]').count(),0);
         await tap(persona);
-        assert.match(await special.innerText(),/明天早上/);
-        assert.doesNotMatch(await special.innerText(),/后天傍晚/);
+        assert.doesNotMatch(await sections.innerText(),/后天傍晚|明天早上|特殊认知/);
         await click('.egm-close');
         await at('#eg-memory-panel').waitFor({ state: 'detached' });
         assert.deepEqual(errors, []);

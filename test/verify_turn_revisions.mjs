@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -58,6 +59,7 @@ async function boot() {
         },
     };
     env.globalThis = env;
+    Object.assign(env,runtimeModules);
     vm.runInNewContext(source, env, { filename: 'index.js' });
     await ready;
     app = { graph, fire: (event, floor) => handlers.get(event)(floor), drain: () => vm.runInNewContext('silentExtractChain', env) };

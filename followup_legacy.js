@@ -162,7 +162,7 @@ export function legacyFollowups({graph, context, bookName, book, storyFilter = n
     const requested = legacy.map(parseLine);
     const wanted = new Set(requested.map(i => i?.text).filter(s => s?.length >= 4));
     const candidates = new Map(), later = [];
-    const people = [...graph.npcs.keys(), ...graph.personas.keys()];
+    const people = [...graph.npcs.keys()];
     let verified;
     for (const fact of graph.facts.values()) {
         if (typeof fact.content !== 'string') continue;

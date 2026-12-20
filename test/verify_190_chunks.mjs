@@ -107,8 +107,7 @@ test('不同片的 f1 分别重编号，保留引用、角色、伏笔和长楼�
     assert.deepEqual(result.facts.map(f => f.storyTime), [old.storyTime,next.storyTime,next.storyTime]);
     assert.deepEqual(result.grants.map(g => g.factId),[before.id,promise.id,after.id]);
     assert.equal(after.supersedesFactId,promise.id);
-    assert.equal(result.personaGrants[0].factId,after.id);
-    assert.deepEqual(result.personaGrants[0].basisFactIds,[promise.id]);
+    assert.equal(result.personaGrants,undefined);
     assert.equal(result.commitments[0].factId,promise.id);
     assert.deepEqual(promise.narrative,clue);
     assert.deepEqual(result.present,[a,b]);

@@ -88,7 +88,7 @@ test('显式获知需要正文、正确的主语与对应内容，不能借人�
 test('同源复用实时事实，旧 NPC 授权、别名和出场不能为主角开第二份档案', async () => {
     const chat=[row(witness)];
     const { graph, persona, sources, fill }=setup(chat);
-    assert.match(backfillPersonaHint(graph, sources),/林舟.*personaGrants/);
+    assert.match(backfillPersonaHint(graph, sources),/林舟.*Only NPCs receive grants/);
     assert.equal(backfillPersonaHint(new LongTermEpistemicGraph(),sources),'');
     await graph.ingestEvent({event:{id:'live',messageId:0,participants:['沈星'],floorStamp:floorStamp(chat[0])},
         facts:[{id:'live-id',content:action}]});
@@ -99,16 +99,15 @@ test('同源复用实时事实，旧 NPC 授权、别名和出场不能为主角
         assert.deepEqual(merged.facts,[]);
         assert.deepEqual(merged.event.participants,['沈星']);
         assert.deepEqual(merged.epistemicGrants,[]);
-        assert.equal(merged.personaGrants[0].factId,'live-id');
-        assert.equal(merged.personaGrants[0].personaId,persona.id);
+        assert.equal(merged.personaGrants,undefined);
     }
     assert.equal(graph.facts.size,1);
     assert.equal(graph.npcs.has('林舟'),false);
-    assert.equal(graph.personaEvidenceAt(persona.id,'live-id').learnedAtMsg,0);
-    assert.equal(historyOf(persona.knowledge.get('live-id')).length,1);
+    assert.equal(graph.personaEvidenceAt(persona.id,'live-id'),null);
+    assert.equal(persona.knowledge.size,0);
     assert.equal(buildFloorCoverageIndex(graph).usableEvents.size,0);
     assert.equal(completeBackfillUnit(graph,sources[0]),false);
-    assert.equal(graph.personaKnowledgeAt(persona.id).size,1);
+    assert.equal(graph.personaKnowledgeAt(persona.id).size,0);
 });
 
 test('仅主角知情的回填不会替 NPC 的归档建立覆盖凭证，旧预设没有字段就保持未知', async()=>{
@@ -118,7 +117,7 @@ test('仅主角知情的回填不会替 NPC 的归档建立覆盖凭证，旧预
     assert.equal(decode(batchItem(),{...sources[0],swipe:1}).personaGrants,undefined);
     const merged=await fill(batchItem());
     assert.equal(merged.facts.length,1);
-    assert.equal(graph.personaKnowledgeAt(persona.id).size,1);
+    assert.equal(graph.personaKnowledgeAt(persona.id).size,0);
     assert.equal(completeBackfillUnit(graph,sources[0]),false);
     const withNpc=batchItem({participants:['沈星'],grants:[{sourceType:'ACTOR',npcId:'沈星',factId:'a',quote:action}]});
     await fill(withNpc);
@@ -134,7 +133,7 @@ test('归档逐字定位获知楼，时间与说法独立，跨楼重复或已�
     const id=merged.facts[0].id;
     assert.equal(graph.facts.get(id).messageId,0);
     assert.equal(graph.personaEvidenceAt(persona.id,id,0),null);
-    assert.equal(graph.personaEvidenceAt(persona.id,id,1).distortedContent,heard.distortedContent);
+    assert.equal(graph.personaEvidenceAt(persona.id,id,1),null);
     const again=setup([row(clock),row(report),row(report)]);
     assert.equal(again.decode(raw,again.book).personaGrants,undefined);
     chat[1].mes='唐筝没说话。';
@@ -155,7 +154,7 @@ test('严格按来源楼的 Persona 绑定，跨身份归档、提交前切换�
     const legacy={key:'eg-backfill:["chat",0]:0',partIndex:0,text:'林舟：'+chat[0].mes,
         refs:[[0,floorStamp(chat[0])]],stamp:'legacy',book:''};
     const merged=await fill(raw,legacy);
-    assert.equal(graph.personaKnowledgeAt(first).size,1);
+    assert.equal(graph.personaKnowledgeAt(first).size,0);
     assert.equal(graph.personaKnowledgeAt(persona.id).size,0);
     graph.personaFloors.set(0,persona.id);
     assert.equal(applyBackfillPersonaGrants(graph,merged),0);
@@ -164,7 +163,7 @@ test('严格按来源楼的 Persona 绑定，跨身份归档、提交前切换�
     assert.equal(decode(raw,legacy).personaGrants,undefined);
 });
 
-test('同一来源的推断依据编号随复用事实重映射，不允许缺失、自引用或无证据推断',async()=>{
+test('旧主角推断候选不改变已有事实或授予任何个人记忆',async()=>{
     const clue='林舟发现书里有夹层。', deduction='林舟推断沈星藏起信封。';
     const chat=[row(clue+deduction+action)];
     const { graph, persona, fill }=setup(chat);
@@ -176,10 +175,9 @@ test('同一来源的推断依据编号随复用事实重映射，不允许缺�
         personaGrants:[{...inferred,basisFactIds:['b']},{...inferred,basisFactIds:['z']},
             {...inferred,basisFactIds:['a']},{...grant(clue),factId:'b'}],
     }));
-    assert.equal(merged.personaGrants.length,2);
-    const edge=graph.personaEvidenceAt(persona.id,merged.facts[0].id);
-    assert.deepEqual(edge.basisFactIds,['old']);
-    assert.equal(edge.distortedContent,'沈星藏起信封');
+    assert.equal(merged.personaGrants,undefined);
+    assert.equal(graph.personaKnowledgeAt(persona.id).size,0);
+    assert.ok(graph.facts.has('old'));
 });
 
 test('正式回填动作复用同次提取并在中途切换 Persona 时放弃整个未提交批次',async()=>{
@@ -201,8 +199,8 @@ test('正式回填动作复用同次提取并在中途切换 Persona 时放弃�
     ctx.user_avatar='lin.png';
     assert.equal((await idxSandbox.startBackfill('gap')).completed,1);
     assert.equal(prompts.length,2);
-    assert.match(prompts[1],/林舟.*personaGrants/);
+    assert.match(prompts[1],/林舟.*Only NPCs receive grants/);
     assert.equal(graph.facts.size,1);
-    assert.equal(graph.personaKnowledgeAt().size,1);
+    assert.equal(graph.personaKnowledgeAt().size,0);
     assert.deepEqual([...graph.npcs.keys()],['沈星']);
 });

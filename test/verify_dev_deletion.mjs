@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -51,6 +52,7 @@ async function fixture() {
         extension_prompt_types: { IN_CHAT: 1 }, setExtensionPrompt: (key, value) => prompts.set(key, value),
         setTimeout: noop, clearTimeout: noop, URL, structuredClone, Map, Set, Array,
     });
+    Object.assign(env,runtimeModules);
     entry.runInContext(env);
     await ready;
     const graph = vm.runInContext('graph', env);

@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -41,6 +42,7 @@ const sandbox = {
     }
 };
 sandbox.globalThis = sandbox;
+Object.assign(sandbox,runtimeModules);
 vm.runInNewContext(source, sandbox, { filename: 'index.js' });
 await ready;
 const user = (mes = '请收下这枚印章。') => ({ name: '玩家', is_user: true, mes });

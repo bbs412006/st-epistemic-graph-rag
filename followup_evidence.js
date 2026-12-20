@@ -60,8 +60,6 @@ function bindPassage(graph, item, prose, valid) {
     if (!fact || (item.factId && ![fact.id,fact.shortId].includes(item.factId))) return;
     if (prose.indexOf(passage) !== prose.lastIndexOf(passage)) return;
     const owners = [...graph.knowledgeEdges.keys()];
-    const persona = graph.personaIdAtFloor(floor);
-    if (persona) owners.push(persona);
     const knowers = owners.filter(id => direct(graph,id,fact,floor));
     if (knowers.length) return {fact, knowers, passage, sentence};
 }

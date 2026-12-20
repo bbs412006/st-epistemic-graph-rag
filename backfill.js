@@ -1516,7 +1516,7 @@ Output ONLY a single valid JSON object matching {"items":[{"source":0,"storyTime
 Omit incidental scenery and repeated gestures. For lasting public changes copy the complete source sentence verbatim into facts[].content. Keep important unseen events. Never invent a witness or assign narration flags.
 Optional narrative applies only to a concrete clue or its actual development. Reuse the clue key. Do not invent an answer or repeat a commitment as a clue.
 Only if you reviewed the entire source and found nothing new to record, include "noNewFacts":true alongside "facts":[] and "grants":[] in that item. Omit this flag for uncertain or incomplete results.
-For an accepted promise or explicit change, add commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":[],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"","factId":"a"}] to its source item. Use the same local fact as evidence and quote its exact sentence, omitting any speaker prefix added for indexing. List only people who actually learned this change, supported by matching direct grants or personaGrants (user for player). Reuse a matching commitment ID. For inform, reference the new communication fact. The recipient witnessed the communication, not the original act. Suggestions, plans, elapsed time and mere mention never prove acceptance, completion or breach.
+For an accepted promise or explicit change, add commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":[],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"","factId":"a"}] to its source item. Use the same local fact as evidence and quote its exact sentence, omitting any speaker prefix added for indexing. List only NPCs with proof of learning the change. For the protagonist acting alone use knowers:[] and quote the full action. Reuse a matching commitment ID. For inform, reference the new communication fact. The recipient witnessed the communication, not the original act. Suggestions, plans, elapsed time and mere mention never prove acceptance, completion or breach.
 Do NOT output apologies, preambles, explanations, or markdown commentary. Inside JSON strings, NEVER use raw unescaped line breaks (use \\n) and avoid unescaped English double quotes (use 「」/“” or \\" for inner quotes).
 Return one item per source, indexed from 0, including empty arrays if no facts. Use local fact IDs within each item. Order facts within each source strictly chronologically from earliest to latest event occurrence. ${timeRule}
 Set "isSecret":true ONLY for deliberate secrets, conspiracies, covert plots, hidden items, or private feelings deliberately concealed; ordinary dialogue, daily actions, and public scenes MUST have "isSecret":false. Set location/state values ONLY to the current physical scene; never treat a place merely mentioned in dialogue as current.
@@ -1660,11 +1660,7 @@ export function backfillPersonaHint(graph, batch) {
     const owners = batch.map(source => sourcePersona(graph, source)?.name || null);
     if (!owners.some(Boolean)) return '';
     return '\nPlayer name by SOURCE index (null means unknown): ' + JSON.stringify(owners) + '. ' +
-        'Do not include the player in trackedNpcs, aliases or NPC grants. For a known player only, optionally add ' +
-        'personaGrants:[{factId,sourceType,quote,sourceNpc,distortedContent,noticedCue,basisFactIds}] to that item. ' +
-        'Reuse its local facts. Quote the exact sentence showing the player doing, witnessing, hearing or deducing it. ' +
-        'Use the same evidence rules as grants. For INFERRED also copy the actual inference in distortedContent. ' +
-        'Authorship, being present, merely being named and narrator knowledge are insufficient. Omit when uncertain.\n';
+        'Use user for durable player state. Only NPCs receive grants. Quote the full sentence supporting each change. Do not add the player to trackedNpcs or aliases.\n';
 }
 
 // Require a shared subject matter beyond the observer and the reporting
@@ -1798,38 +1794,6 @@ export function supportedPersonaGrant(persona, grant, prose, fact) {
     return false;
 }
 
-function decodePersonaGrants(item, source, chat, persona, facts, ids, locate) {
-    if (!persona || !chat || !Array.isArray(item.personaGrants)) return [];
-    const result = [];
-    const byId = new Map(facts.map(f => [f.id, f]));
-    const last = Math.max(...source.refs.map(([floor]) => floor));
-    for (const input of item.personaGrants) {
-        const localFactId = normalizeLocalFactId(input?.factId);
-        const factId = ids.get(localFactId), fact = byId.get(factId);
-        const quote = typeof input?.quote === 'string' && input.quote.trim();
-        if (!fact || !quote || !includesQuote(source.text, quote)) continue;
-        const at = source.refs.length === 1 ? last : locate(quote);
-        if (at == null || at < (fact.messageId ?? last)) continue;
-        const row = chat[at];
-        if (!row || hasManualHideMark(row) || missingFoldedOriginal(row) ||
-            (source.swipe != null && source.swipe !== (row.swipe_id ?? 0)) ||
-            !source.refs.some(([floor, stamp]) => floor === at && floorStamp(row) === stamp)) continue;
-        const raw = rowData(row).text;
-        if (!supportedPersonaGrant({ ...persona, userInput: Boolean(row.is_user) }, input, raw, fact)) continue;
-        const {sourceType, sourceNpc, distortedContent, noticedCue} = input;
-        const basisFactIds = Array.isArray(input.basisFactIds) ? input.basisFactIds.map(id => ids.get(normalizeLocalFactId(id))) : [];
-        if (basisFactIds.some(id => !id || id === factId)) continue;
-        result.push({ personaId: persona.id, factId, sourceType, learnedAtMsg: at,
-            sourceNpc: ['HEARSAY', 'RUMOR_FALSE'].includes(sourceType) ? sourceNpc : null,
-            distortedContent: ['HEARSAY','RUMOR_FALSE','INFERRED'].includes(sourceType) ? distortedContent : null,
-            noticedCue: typeof noticedCue === 'string' && quote.includes(noticedCue) ? noticedCue : '',
-            basisFactIds });
-    }
-    return result;
-}
-
-// Tracking changes can stop later reminders. Require a literal passage on
-// one verified story row, even when a summary is the extraction source.
 function trackingEvidenceLocator(source, chat, locate) {
     const rows = new Map();
     return input => {
@@ -1972,6 +1936,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 content: f.content,
                 ...(narrative && tracking.has(localId) && { narrative }),
                 ...(f.state && { state: f.state }),
+                ...(f.quote && { quote:f.quote }),
                 keywords: f.keywords,
                 entities: f.entities,
                 subtle: f.subtle,
@@ -1984,22 +1949,6 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const persona = sourcePersona(graph, s);
         const isPlayer = name => Boolean(graph?.personas?.size && graph.resolvePersonaId(name, s.refs[0][0]));
         const participants = rawParticipants.filter(n => typeof n === 'string' && n.trim() && !isPlayer(n) && quoteMatches(s.text, n));
-        const routedPersonaGrants = [];
-        for (const g of rawGrants) {
-            if (isPlayer(g?.npcId) && typeof g?.quote === 'string' && g.quote.trim()) {
-                routedPersonaGrants.push(g);
-            }
-        }
-        const mergedPersonaItem = routedPersonaGrants.length
-            ? {
-                ...item,
-                personaGrants: [
-                    ...(Array.isArray(item.personaGrants) ? item.personaGrants : []),
-                    ...routedPersonaGrants.filter(rg => !(Array.isArray(item.personaGrants) && item.personaGrants.some(pg => normalizeLocalFactId(pg?.factId) === normalizeLocalFactId(rg?.factId))))
-                ]
-            }
-            : item;
-        const personaGrants = decodePersonaGrants(mergedPersonaItem, s, chat, persona, facts, ids, locate);
         const rejectedFactIds = new Set();
         const grants = [];
         const grantFacts = new Map(facts.map(f => [f.id, f]));
@@ -2107,7 +2056,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                     refs: s.refs,
                     book: s.book,
                     ...(!s.book && item.noNewFacts === true && !item.facts.length && !rawGrants.length &&
-                        [item.personaGrants, item.commitments].every(list => list === undefined ||
+                        [item.commitments].every(list => list === undefined ||
                             (Array.isArray(list) && !list.length)) && { noNewFacts: true }),
                     ...(Array.isArray(s.contributingBatches) && s.contributingBatches.length ? { contributingBatches: [...s.contributingBatches] } : {})
                 }
@@ -2115,7 +2064,6 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             facts,
             epistemicGrants: grants,
             ...(commitmentChanges.length && { commitmentChanges }),
-            ...(personaGrants.length && { personaGrants }),
             ...(aliasSuggestions.length ? { aliasSuggestions } : {}),
             skipped: skippedCount,
             skippedCount,
@@ -2290,15 +2238,6 @@ export function mergeBackfillItem(graph, item, chat = null) {
             ...(directScene && { sceneId: owner.id, segmentIndex: existingFact.segmentIndex ?? owner.segmentIndex }),
             basisFactIds: (grant.basisFactIds || []).map(id => remap.get(id) || id) });
     }
-    const personaGrants = [];
-    for (const grant of item.personaGrants || []) {
-        if (!remap.has(grant.factId) || blocked.has(grant.factId) ||
-            grant.basisFactIds?.some(id => blocked.has(id) || !remap.has(id))) continue;
-        const factId = remap.get(grant.factId);
-        const existing = graph.facts.get(factId);
-        if (existing?.authorOriginalContent && text(existing.content) !== text(incomingById.get(grant.factId).content)) continue;
-        personaGrants.push({ ...grant, factId, basisFactIds: (grant.basisFactIds || []).map(id => remap.get(id)) });
-    }
     const commitmentChanges = [];
     for (const row of item.commitmentChanges || []) {
         const local = row.change.factId;
@@ -2310,22 +2249,14 @@ export function mergeBackfillItem(graph, item, chat = null) {
         commitmentChanges.push({ ...row, change: { ...row.change, factId } });
     }
     if (receipt.rejectedFactIds) receipt.rejectedFactIds = receipt.rejectedFactIds.map(id => remap.get(id)).filter(Boolean);
-    return { event, facts, epistemicGrants, ...(personaGrants.length && { personaGrants }),
+    return { event, facts, epistemicGrants,
         ...(commitmentChanges.length && { commitmentChanges }) };
 }
 
 // Commit after ingest, when the event, its NPC testimony and the final fact
 // IDs are present. Private evidence never contributes to archive coverage.
-export function applyBackfillPersonaGrants(graph, merged) {
-    let applied = 0;
-    const ordered = [...(merged.personaGrants || [])].sort((a, b) =>
-        a.learnedAtMsg - b.learnedAtMsg || Number(a.sourceType === 'INFERRED') - Number(b.sourceType === 'INFERRED'));
-    for (const { personaId, factId, ...edge } of ordered) {
-        if (graph.personaIdAtFloor(edge.learnedAtMsg) !== personaId) continue;
-        if (graph.grantPersonaKnowledge(personaId, factId, edge)) applied++;
-    }
-    return applied;
-}
+// Compatibility entry point for pre-2.1 clients. Imported history is read-only.
+export function applyBackfillPersonaGrants() { return 0; }
 
 // The extraction's knowers are claims. Check the actually accepted grant
 // after ingest, including previous author edits, revocations and Persona binding.
@@ -2345,14 +2276,13 @@ export function applyBackfillCommitments(graph, merged) {
         const knowers = change.knowers.filter(name => {
             const id = resolvePerson(name);
             if (!id) return false;
-            const edge = graph.personas.has(id) ? graph.personaEvidenceAt(id, fact.id, floor)
-                : graph.knowledgeAt(id, fact.id, floor);
+            if (graph.personas.has(id)) return false;
+            const edge = graph.knowledgeAt(id, fact.id, floor);
             if (change.action === 'inform' && edge?.sourceType === 'HEARSAY') {
                 return edge.distortedContent && change.quote.includes(edge.distortedContent);
             }
             return edge && !edge.distortedContent && ['ACTOR','WITNESS'].includes(edge.sourceType);
         });
-        if (!knowers.length) continue;
         applied += applyCommitmentChanges(graph, [{...change, knowers}], {
             floor, storyTime, prose, contextNpcs, resolvePerson, source:'backfill',
             factIds: new Map([[fact.id, fact.id]])
@@ -2372,11 +2302,21 @@ export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {})
         }
     }
     const usableEvents = new Set();
+    // A supported personal action can settle extraction while the original
+    // prose remains necessary. It never authorizes ghost hiding.
+    const profileEvents=new Set(), unresolved=new Set();
     // A verified public event can settle extraction, but it cannot authorize
     // hiding the original or retiring a summary. Mixed/pending rows stay open.
     const worldEvents = new Set(), otherEvents = new Set();
     for (const fact of graph?.facts?.values() || []) {
         if (!fact?.id || !fact.eventId || !fact.content?.trim() || fact.sourceDeleted) continue;
+        if (!known.has(fact.id)) {
+            const actor=graph.personaIdAtFloor?.(fact.messageId);
+            if (actor && (fact.personaAction===actor || fact.roleChange?.id===actor) &&
+                !fact.evidenceIssue && !fact.authorRevoked?.length && !fact.authorOriginalContent)
+                profileEvents.add(fact.eventId);
+            else unresolved.add(fact.eventId);
+        }
         if (fact.worldVerified === true && !fact.isSecret && !fact.evidenceIssue && !fact.authorRevoked?.length &&
             !fact.authorOriginalContent && !known.has(fact.id)) worldEvents.add(fact.eventId);
         else otherEvents.add(fact.eventId);
@@ -2409,7 +2349,13 @@ export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {})
             event.backfill?.book || event.backfill?.sharedFactIds?.length || event.backfill?.refusedGrantCount ||
             event.backfill?.rejectedFactIds?.length) worldEvents.delete(id);
     }
-    return { usableEvents, worldEvents, realtime, rawFloors };
+    for (const id of profileEvents) {
+        const e=graph.events.get(id);
+        if (unresolved.has(id)||!e||e.backfill?.book||e.backfill?.refusedGrantCount||e.rejectedPairs?.length||
+            e.refusedGrantCount||e.incompleteExtraction||e.partialDelta||e.reviewPending||e.segmentIds?.length) profileEvents.delete(id);
+        else usableEvents.delete(id);
+    }
+    return { usableEvents, worldEvents, profileEvents, realtime, rawFloors };
 }
 
 export function completeBackfillUnit(graph, unit, index = null) {
@@ -2419,7 +2365,7 @@ export function completeBackfillUnit(graph, unit, index = null) {
 // A verified empty extraction settles work, but cannot certify an archive,
 // hide prose or grant anybody knowledge. Keep this separate from coverage.
 export function settledUnit(status) {
-    return status === 'completed' || status === 'noFacts' || status === 'worldOnly';
+    return status === 'completed' || status === 'noFacts' || status === 'worldOnly' || status === 'profileOnly';
 }
 
 export function backfillUnitStatus(graph, unit, index = null) {
@@ -2436,6 +2382,7 @@ export function backfillUnitStatus(graph, unit, index = null) {
         if (!Array.isArray(receipt.refs) || !unit.refs?.length || receipt.refs.length !== unit.refs.length ||
             !receipt.refs.every((ref, i) => ref?.[0] === unit.refs[i][0] && ref?.[1] === unit.refs[i][1])) return 'unbuilt';
     }
+    if (!unit.book && receipt.profileOnly && index.profileEvents?.has(unit.key)) return 'profileOnly';
     if (!unit.book && receipt.worldOnly && index.worldEvents?.has(unit.key)) return 'worldOnly';
     if (receipt.archiveComplete === false || receipt.refusedGrantCount > 0) return 'partial';
     if (!unit.book && receipt.noNewFacts === true && !receipt.usable && !index.usableEvents.has(unit.key)) return 'noFacts';
@@ -2445,7 +2392,7 @@ export function backfillUnitStatus(graph, unit, index = null) {
 // Cache branch validation for the whole inspection, including overlapping
 // archives. Never combine one event's stamp with another event's grants.
 function verifiedRealtime(graph, chat, index, compiledFilter, stamps = null) {
-    const floors = new Set(), empty = new Set(), noFacts = new Set(), worldOnly = new Set();
+    const floors = new Set(), empty = new Set(), noFacts = new Set(), worldOnly = new Set(), profileOnly = new Set();
     const currentStamp = floor => chat ? (chat[floor] ? floorStamp(chat[floor]) : null)
         : stamps?.get(floor) || graph.coveredFloors?.get(floor);
     for (const event of index.realtime) {
@@ -2459,6 +2406,7 @@ function verifiedRealtime(graph, chat, index, compiledFilter, stamps = null) {
             (chat && !user?.is_user) || (user && event.userSwipe != null && (user.swipe_id ?? 0) !== event.userSwipe))) continue;
         if (row && !buildRawFloorSource(floor, row, event.floorStamp, compiledFilter).ok) continue;
         const pairs = Array.isArray(event.coveredPairFloors) ? event.coveredPairFloors : [];
+        if (index.profileEvents?.has(event.id)) { profileOnly.add(floor); continue; }
         if (index.worldEvents?.has(event.id)) {
             worldOnly.add(floor);
             continue;
@@ -2490,7 +2438,7 @@ function verifiedRealtime(graph, chat, index, compiledFilter, stamps = null) {
         const stamp = event.userStamp ?? graph.coveredFloors?.get(floor - 1);
         if (stamp && stamp === currentStamp(floor - 1) && (!user || rowData(user).text.trim())) floors.add(floor - 1);
     }
-    return { floors, empty, noFacts, worldOnly };
+    return { floors, empty, noFacts, worldOnly, profileOnly };
 }
 
 export function reviewRealtime(graph, chat, index, storyFilter = null) {
@@ -2583,9 +2531,11 @@ function buildRawFloorSource(floor, msg, stamp, compiledFilter = null, diagnosti
 export function replyStatus(branch, floor, parts = []) {
     if (branch.floors.has(floor)) return 'completed';
     if (parts.length && parts.every(settledUnit)) {
+        if (parts.includes('profileOnly')) return 'profileOnly';
         if (parts.every(part => part === 'worldOnly' || part === 'noFacts') && parts.includes('worldOnly')) return 'worldOnly';
         return parts.every(part => part === 'noFacts') ? 'noFacts' : 'completed';
     }
+    if (branch.profileOnly?.has(floor)) return 'profileOnly';
     if (branch.worldOnly?.has(floor)) return 'worldOnly';
     if (branch.noFacts.has(floor)) return 'noFacts';
     if (branch.empty.has(floor) || parts.some(part => part !== 'unbuilt')) return 'partial';
@@ -2722,6 +2672,7 @@ export function assessFloorsRealtimeCoverage(floors, chat, graph, { requireKnowl
         reviewed: !invalidFloors.length && cov.status === 'no_new_facts',
         completedFloors: cov.completedFloors,
         noFactsFloors: cov.noFactsFloors,
+        ...(cov.profileOnlyFloors && {profileOnlyFloors:cov.profileOnlyFloors}),
         ...(cov.worldOnlyFloors && { worldOnlyFloors: cov.worldOnlyFloors }),
         partialFloors: cov.partialFloors,
         unbuiltFloors: cov.unbuiltFloors,
@@ -2819,7 +2770,7 @@ export function inspectTransamArchive(ctx, name, book, graph, { haroFollowups = 
 
     for (const source of valid) {
         const cov = assessTransamSourceCoverage(source, name, graph, chat, { requireKnowledge, index: idx, storyFilter });
-        for (const status of ['completed', 'noFacts', 'worldOnly', 'partial', 'unbuilt']) {
+        for (const status of ['completed', 'noFacts', 'worldOnly', 'profileOnly', 'partial', 'unbuilt']) {
             for (const floor of cov[status + 'Floors'] || []) states.set(floor, status);
         }
         if (cov.status === 'input_only') {

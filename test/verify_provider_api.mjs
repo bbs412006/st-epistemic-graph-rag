@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -262,6 +263,7 @@ try {
             LongTermEpistemicGraph,
         };
         vm.createContext(sandbox);
+        Object.assign(sandbox,runtimeModules);
         vm.runInContext(source, sandbox);
         await readyPromise;
         await sandbox.startBackfill('gap');
@@ -816,6 +818,7 @@ try {
                 LongTermEpistemicGraph,
             };
             vm.createContext(sandbox);
+            Object.assign(sandbox,runtimeModules);
             vm.runInContext(source, sandbox);
             await readyPromise;
             const beforeBfReqs = gRequests.length;

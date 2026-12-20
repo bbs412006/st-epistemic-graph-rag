@@ -107,8 +107,15 @@ test('等待评分接口时改写状态栏，正文证据一致，评分和反�
     },{skipEmbedding:true});
     h.model.reply=()=>promise.promise;
     await h.prepare();
+    const claim=h.ui.getLogs().entries.find(e=>e.kind==='recall');
+    const prompts=vm.runInNewContext('lastInterceptorSnapshot',h.env);
+    await h.handlers.get('chat_completion_settings_ready')({type:'normal',messages:[
+        {role:'system',content:prompts?.injectedMemoryText || claim.promptPreview},
+        {role:'user',content:h.ctx.chat.at(-1).mes,__taFloor:1}
+    ]});
     const row=await h.receive();
     const log=h.logs()[0];
+    assert.equal(log.deliveryStatus,'sent');
     assert.equal(log.aiEval?.status,'pending');
     row.mes+='<ta_hub>{"changed":true}</ta_hub>';
     promise.resolve(rating);

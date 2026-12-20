@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import fs from 'node:fs';
 import * as personaLink from '../persona_link.js';
 import * as storyContext from '../story_context.js';
@@ -242,7 +243,7 @@ export async function bootHarness({ chatId = 'chat-A', bookName = '', bookData =
         ...providerVault,
         ...providerSave,
         ...memoryAudit,
-        ...recallJudge,
+        ...runtimeModules, ...recallJudge,
         ...storyContext,
         ...personaLink,
         importGraphJsonImpl: graphIo.importGraphJson,

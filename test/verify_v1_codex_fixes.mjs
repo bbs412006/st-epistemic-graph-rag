@@ -324,7 +324,7 @@ function testRemainingContracts() {
     assert.ok(indexSrc.includes('if (!force && !initSettings.enabled)'), '#16: 插件关闭时停止自动世界书 API 请求');
     assert.ok(!indexSrc.includes('rawMsg.slice(0, 800)'), '#17: 过滤为空时不再回退发送原始文本给世界书对齐');
     assert.ok(indexSrc.includes('upd.addedAbilities?.length > 0 && Array.isArray(pendingRefusedGrants)'), '#18: 世界书补入专长后重审首秀楼拒授边');
-    assert.ok(indexSrc.includes('appliedRecallFeedbackState.get(stateKey)'), '#27: 召回闭环按日志项状态差分，防重复累加惩罚');
+    assert.ok(indexSrc.includes('graph.stageJudgeFeedback(stateKey'), '#27: 召回闭环按日志项状态差分，防重复累加惩罚');
 
     // #32 & #35 in memory_panel.js
     const panelSrc = fs.readFileSync(new URL('../memory_panel.js', import.meta.url), 'utf8');

@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import {listNpcThreads} from '../narrative_threads.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -265,6 +266,7 @@ import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from '../haro_assets.js';
         navigator: { clipboard: { writeText: async () => {} } }, setTimeout: () => 0, globalThis: null
     };
     sandbox.globalThis = sandbox;
+    Object.assign(sandbox,runtimeModules);
     vm.runInNewContext(source, sandbox, { filename: 'index.js' });
     await readyPromise;
 

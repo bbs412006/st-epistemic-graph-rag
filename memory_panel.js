@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '2.0.4';
+const PANEL_VERSION = '2.1.0';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -879,7 +879,6 @@ function memoriesTabHtml() {
         <section class="egm-memories-workspace" data-wb="personaWorkspace" hidden>
           <div class="egm-settings-card" data-wb="personaProfile"></div>
           <div class="egm-settings-card" data-wb="roleRelations"></div>
-          <div class="egm-settings-card" data-wb="personaMemories"></div>
         </section>
         <div class="egm-memories-workspace" data-wb="npcWorkspace">
         <div class="egm-npc-compact-bar" data-wb="npcCompactBar">
@@ -1832,6 +1831,7 @@ function settingsTabHtml(state = {}) {
         <div class="egm-backup-bar">
           <div class="egm-actions">
             <button class="menu_button" type="button" data-action="auditMemory">记忆体检 / 伏笔与状态</button>
+            <button class="menu_button" type="button" data-action="exportUpgradeCopy" hidden>导出升级前副本</button>
             <button class="menu_button" type="button" data-action="exportCompact">导出记忆备份 (.json)</button>
             <button class="menu_button" type="button" data-action="importFile">导入记忆备份 (.json)</button>
             <button class="menu_button" type="button" data-action="unhidePluginFloors" ${!state.hasChat || pluginHiddenCount === 0 ? 'disabled' : ''}>恢复插件隐藏的楼层</button>
@@ -2444,7 +2444,7 @@ function readRole(inspector, id) {
 }
 
 function clearPersonaDetails(panel) {
-    for (const key of ['personaProfile','roleRelations','personaMemories']) {
+    for (const key of ['personaProfile','roleRelations']) {
         const el = panel.querySelector(`[data-wb="${key}"]`);
         if (el) el.textContent = '';
     }
@@ -2457,90 +2457,59 @@ function updatePersonaPill(panel, persona) {
     pill.hidden = !persona;
     pill.classList.toggle('is-active', active);
     pill.setAttribute('aria-pressed', String(active));
-    const count = Number(persona?.memoryCount) || 0;
-    const title = persona ? `${persona.name} · 特殊认知 ${count} 条` : '';
-    if (pill.title === title) return;
-    pill.title = title;
-    pill.innerHTML = persona ? `${egIcon('mark')}<span class="egm-persona-label">${escapeHtml(persona.name)}</span><span class="egm-pill-count">${count}</span>` : '';
+    const title=persona?.name||'';
+    if (pill.title===title) return;
+    pill.title=title;
+    pill.innerHTML=persona ? `${egIcon('mark')}<span class="egm-persona-label">${escapeHtml(title)}</span>` : '';
 }
 
 function renderPersona(panel, state) {
-    const data = actions.inspectPersona?.({specialOnly:true});
-    const node = key => panel.querySelector(`[data-wb="${key}"]`);
-    const profile = node('personaProfile');
-    const list = node('personaMemories');
-    const relations = node('roleRelations');
-    if (!data || data.id !== selectedPersonaId) {
+    const data=actions.inspectPersona?.({profileOnly:true});
+    const profile=panel.querySelector('[data-wb="personaProfile"]');
+    const relations=panel.querySelector('[data-wb="roleRelations"]');
+    if (!data || data.id!==selectedPersonaId) {
         clearPersonaDetails(panel);
-        profile.textContent = '主角身份已变化，请重新选择。';
+        profile.textContent='主角身份已变化，请重新选择。';
         return;
     }
-    const esc = escapeHtml;
-    const order = memorySortOf(state);
-    const memories = [...(data.memories || [])].sort(memoryOrder(order));
-    profile.innerHTML = `<strong class="egm-section-title">人物档案</strong>
-        <div class="egm-persona-bio">
-          <strong class="egm-persona-name">${esc(data.name)}</strong>
-          ${data.description ? `<div class="egm-persona-text">${esc(data.description)}</div>`
-            : '<div class="egm-hint-text">可在酒馆的用户角色设置中填写人物介绍。</div>'}
-        </div>`;
-    relations.innerHTML = roleRelationsHtml(state.inspector, data.id, data.relations, state.running);
-    const items = [...(data.commitments || []), ...(data.closedCommitments || [])];
-    // Persona clues are already present below, grouped by discovery floor.
-    const promises = items.length ? `<div class="egm-cmt-list" data-wb="personaCommitments">
-        <strong class="egm-section-title">${egIcon('mark')}约定与伏笔</strong>
-        ${followupHtml(list, {commitments:items}, state.inspector, data.id, state.running)}
-      </div>` : '';
-    const threads = new Map((data.threads || []).map(t => [t.factId,t]));
-    // Group by learning time. A much earlier fact first reported today belongs
-    // here, with the wording heard by this Persona, not the original account.
-    const grouped = new Map();
-    for (const item of memories) {
-        const floor = item.learnedAtMsg ?? item.messageId;
-        if (!grouped.has(floor)) grouped.set(floor, []);
-        grouped.get(floor).push(item);
-    }
-    // These private notes are not sent as an NPC's recall. Retain the grouping
-    // by discovery time even when the underlying event occurred much earlier.
-    const floors = [...grouped.keys()].sort((a,b) => order === 'oldest' ? a-b : b-a);
-    if (jumpFactId) {
-        const idx = floors.findIndex(f => grouped.get(f).some(item => item.factId === jumpFactId));
-        if (idx >= 0) personaPage = Math.floor(idx / MEMORY_PAGE_SIZE);
-    }
-    const pages = Math.max(1, Math.ceil(floors.length / MEMORY_PAGE_SIZE));
-    personaPage = Math.max(0, Math.min(personaPage, pages - 1));
-    const opened = new Set([...list.querySelectorAll('[data-learned-floor]')].filter(el => el.open).map(el => el.dataset.learnedFloor));
-    const perFloor = floor => {
-        const records = grouped.get(floor);
-        const expanded = opened.has(String(floor)) || records.some(item => item.factId === jumpFactId);
-        const kinds = [...new Set(records.map(item => item.kind).filter(Boolean))];
-        return `<details class="egm-persona-floor" data-learned-floor="${esc(floor)}" ${expanded ? 'open' : ''}>
-            <summary>第 ${esc(floor)} 楼获知<span>${esc(kinds.length <= 2 ? kinds.join('、') : '多类线索')} · ${records.length} 条</span></summary>
-            ${records.map(item => `<div class="egm-persona-memory egm-persona-record" data-memory-kind="${memoryKind(item)}" data-fact-card="${esc(item.factId)}">
-              ${memoryCardHead(item, data, true)}
-              <div class="egm-persona-text">${esc(item.distortedContent || item.content)}</div>
-              <div class="egm-profile-head"><small>${esc([
-                kinds.length > 1 && item.kind, threads.has(item.factId) && threadStatus(threads.get(item.factId)),
-                item.status === 'disputed' && matrixStatusLabel(item.status)
-              ].filter(Boolean).join(' · '))}</small>
-              <button type="button" class="egm-pill-btn" data-action="matrixFocusRole" data-npc-id="${esc(data.id)}" data-fact-id="${esc(item.factId)}" data-short-id="${esc(item.shortId)}">${egIcon('grid')}矩阵</button></div>
-            </div>`).join('')}
+    const esc=escapeHtml;
+    relations.innerHTML=roleRelationsHtml(state.inspector,data.id,data.relations,state.running);
+    const editing=profile.querySelector('[data-persona-edit]');
+    if (editing && editing.dataset.owner===data.id && editing.dataset.chat===state.inspector.chatId) return;
+    const fields=data.fields||[];
+    const legacy=data.legacyCount>0;
+    const changes=data.changes||[];
+    const fieldHtml=f=>{
+        const history=changes.filter(r=>r.field===f.key || (f.key==='items'&&r.item));
+        const status=[f.locked?'手动锁定':'',f.waiting?'待核实':'',f.floor!=null?'#'+f.floor:''].filter(Boolean).join(' · ');
+        return `<details class="egm-persona-floor egm-role-field" data-role-field="${esc(f.key)}">
+          <summary><strong>${esc(f.label)}</strong><small>${esc(status)}</small>
+            <span class="egm-role-value">${esc(f.value || (f.locked?'已清空':'尚无确认记录'))}</span></summary>
+          <div class="egm-profile-head">
+            <button type="button" class="egm-pill-btn" data-action="editPersonaField" data-field="${esc(f.key)}">修改并锁定</button>
+            ${f.locked?`<button type="button" class="egm-pill-btn" data-action="autoPersonaField" data-field="${esc(f.key)}">恢复自动</button>`:''}
+          </div>
+          ${history.slice(0,20).map(r=>`<div class="egm-persona-text"><small>#${esc(r.floor)} · ${esc(r.ref)}</small> ${esc(r.quote)}</div>`).join('')}
+          ${history.length>20?'<small>列出最近 20 次变化，早期原句可在事实矩阵查询。</small>':''}
         </details>`;
     };
-    const start = personaPage * MEMORY_PAGE_SIZE;
-    const empty = !items.length && !memories.length;
-    list.innerHTML = `${promises}
-        <div class="egm-profile-head"><strong class="egm-section-title">${egIcon('star')} 特殊认知</strong>
-        ${memories.length ? memorySortControl('personaSort',order) : ''}
-        <button class="egm-pill-btn" data-action="matrixFocusRole" data-npc-id="${esc(data.id)}" type="button" title="查看${esc(data.name)}的全部知情记录">知情矩阵</button></div>
-        ${floors.slice(start, start + MEMORY_PAGE_SIZE).map(perFloor).join('')}
-        ${empty ? '<div class="egm-hint-text">暂无秘密、传闻、重要线索或待兑现约定。日常见闻可在知情矩阵查看。</div>' : ''}
-        ${empty && !state.inspector.npcs?.length && !state.inspector.factCount && state.inspector.roleFloor >= 0 ? '<button class="egm-pill-btn egm-persona-backfill" data-action="gotoBackfill" type="button">提取老存档记忆</button>' : ''}
-        ${pages > 1 ? `<div class="egm-memory-paging">
-           <button type="button" class="menu_button egm-btn-sm" data-action="personaPage" data-step="-1" ${personaPage === 0 ? 'disabled' : ''}>上一页</button>
-           <span>第 ${personaPage + 1} / ${pages} 页</span>
-           <button type="button" class="menu_button egm-btn-sm" data-action="personaPage" data-step="1" ${personaPage + 1 === pages ? 'disabled' : ''}>下一页</button>
-        </div>` : ''}`;
+    const current=fields.filter(f=>f.value||f.locked||f.waiting);
+    const rest=fields.filter(f=>!current.includes(f));
+    const progress=[data.through!=null?'已核对到 #'+esc(data.through):'',
+        data.gap!=null?'#'+esc(data.gap)+(data.pending===data.gap?' 待处理':' 待核对'):'',
+        data.unsaved?'本机保存待重试':''].filter(Boolean).join(' · ');
+    const opened=new Set([...profile.querySelectorAll('[data-role-field]')].filter(e=>e.open).map(e=>e.dataset.roleField));
+    profile.innerHTML=`<div class="egm-profile-head"><strong class="egm-section-title">人物档案</strong>
+        <small>${changes.length?'最近变化 #'+esc(changes[0].floor):'暂无剧情变化'}</small></div>
+        ${progress?`<div class="egm-hint-text">${progress}</div>`:''}
+        <div class="egm-persona-bio">
+          <strong class="egm-persona-name">${esc(data.name)}</strong>
+          <div class="egm-persona-text">${esc(data.description||'可在酒馆的用户角色设置中填写人物介绍。')}</div>
+        </div>
+        ${current.map(fieldHtml).join('')}
+        ${rest.length?`<details class="egm-persona-floor" data-role-field="more"><summary>补充档案</summary>${rest.map(fieldHtml).join('')}</details>`:''}
+        ${legacy?`<button type="button" class="egm-pill-btn" data-action="legacyPersona">旧档记录 · 只读 ${esc(data.legacyCount)}</button><div data-wb="legacyPersona"></div>`:''}`;
+    for (const el of profile.querySelectorAll('[data-role-field]')) if (opened.has(el.dataset.roleField)) el.open=true;
 }
 
 function selectPanelRole(id, inspector) {
@@ -2560,7 +2529,7 @@ function openMemoryFact(npcId, factId) {
     if (input) input.value = '';
     jumpFactId = factId;
     switchTab('memories');
-    const scope = root()?.querySelector(selectedPersonaId ? '[data-wb="personaMemories"]' : '[data-wb="memoryList"]');
+    const scope = root()?.querySelector(selectedPersonaId ? '[data-wb="personaProfile"]' : '[data-wb="memoryList"]');
     const card = [...(scope?.querySelectorAll('[data-fact-card]') || [])].find(el => el.dataset.factCard === factId);
     if (card) {
         card.scrollIntoView?.({ block: 'center' });
@@ -3315,9 +3284,10 @@ function formatBackfillPlan(plan, html = false) {
     };
     if (hasReplyFloorStatuses(plan)) {
         for (const [key, label, tone] of replyFloorStatuses) addFloors(plan[key], label, tone);
+        if (plan.profileOnlyFloors?.length) addFloors(plan.profileOnlyFloors, '主角事实已核对 · 保留原文', 'muted');
         if (plan.worldOnlyFloors?.length) addFloors(plan.worldOnlyFloors, '仅世界背景', 'muted');
         // Legacy coverage also includes user messages verified together with their replies.
-        const verifiedReplies = new Set([...plan.completedFloors, ...plan.noFactsFloors, ...(plan.worldOnlyFloors || [])]);
+        const verifiedReplies = new Set([...plan.completedFloors, ...plan.noFactsFloors, ...(plan.worldOnlyFloors || []), ...(plan.profileOnlyFloors || [])]);
         const paired = plan.coveredFloors.filter(floor => !verifiedReplies.has(floor));
         if (paired.length) addFloors(paired, '随回复核验的用户输入');
     } else {
@@ -3689,16 +3659,53 @@ async function handleClick(event) {
             refreshMemoryPanel();
             return;
         }
-        if (action === 'selectPersona' || action === 'personaPage') {
-            const state = memoryState || actions.getState();
-            const id = state?.inspector?.persona?.id;
+        if (action==='selectPersona') {
+            const state=memoryState || actions.getState();
+            const id=state?.inspector?.persona?.id;
             if (!id) return;
-            const changed = id !== selectedPersonaId;
-            if (action === 'selectPersona') selectPanelRole(id, state.inspector);
-            else personaPage += Number(button.dataset.step) || 0;
+            const changed=id!==selectedPersonaId;
+            selectPanelRole(id,state.inspector);
             renderWorkbench(state);
-            if (changed && typeof playPanelMotion === 'function') playPanelMotion(panel, 'role');
-            if (action === 'personaPage') panel.querySelector('[data-wb="personaMemories"]')?.scrollIntoView?.({block:'start'});
+            if (changed && typeof playPanelMotion==='function') playPanelMotion(panel,'role');
+            return;
+        }
+        if (action==='legacyPersona') {
+            const data=actions.inspectPersona();
+            if (data?.id!==selectedPersonaId) return;
+            const box=panel.querySelector('[data-wb="legacyPersona"]');
+            box.innerHTML=box.textContent?'':data.memories.map(m=>`<div class="egm-persona-text">#${escapeHtml(m.learnedAtMsg)} · ${escapeHtml(m.content)}</div>`).join('');
+            return;
+        }
+        if (['editPersonaField','savePersonaField','cancelPersonaField','autoPersonaField'].includes(action)) {
+            const key=button.dataset.field;
+            const card=actions.inspectPersona({profileOnly:true});
+            if (!card || selectedPersonaId!==card.id) return;
+            const root=panel.querySelector('[data-wb="personaProfile"]');
+            const edit=root.querySelector('[data-persona-edit]');
+            if (action==='editPersonaField') {
+                if (edit) { edit.focus(); return; }
+                const field=card.fields.find(f=>f.key===key);
+                if (!field) return;
+                const box=button.closest('[data-role-field]');
+                box.innerHTML=`<summary>${escapeHtml(field.label)}</summary>
+                  <textarea class="text_pole" data-persona-edit="${escapeHtml(key)}" maxlength="500" rows="3" aria-label="${escapeHtml(field.label)}"></textarea>
+                  <div class="egm-hint-text">留空保存会清空并锁定此项。</div><div class="egm-profile-head">
+                  <button type="button" class="egm-pill-btn" data-action="cancelPersonaField">取消</button>
+                  <button type="button" class="egm-pill-btn" data-action="savePersonaField" data-field="${escapeHtml(key)}">保存</button></div>`;
+                const input=box.querySelector('textarea');
+                Object.assign(input.dataset,{stamp:card.stamp,owner:card.id,chat:actions.getState().inspector.chatId});
+                input.value=field.value;
+                input.focus();
+                return;
+            }
+            if (action!=='cancelPersonaField') {
+                const reset=action==='autoPersonaField';
+                if (!reset && (!edit || edit.dataset.personaEdit!==key)) return;
+                const saved=await actions.editPersonaField(card.id,key,reset?null:edit.value,reset?card.stamp:edit.dataset.stamp);
+                if (!saved) setNotice('档案或楼层已变化，请重新核对。','warn');
+            }
+            if (edit) edit.remove();
+            renderPersona(panel,actions.getState());
             return;
         }
         if (action === 'editRelation' || action === 'addRelation') {
@@ -4880,6 +4887,10 @@ async function handleClick(event) {
                     }
                 }
             }
+        } else if (action === 'exportUpgradeCopy') {
+            const res=await actions.exportUpgradeCopy();
+            triggerJsonDownload(res.filename,res.json);
+            setNotice('已导出升级前图谱，不含向量。','ok');
         } else if (action === 'exportCompact') {
             if (!actions?.exportGraphFile) throw new Error('当前版本暂不支持导出备份');
             const res = await actions.exportGraphFile({ includeEmbeddings: false });
@@ -4894,7 +4905,7 @@ async function handleClick(event) {
             const res = await actions.unhidePluginFloors();
             setNotice(res?.message || '✓ 已恢复插件隐藏的楼层', 'ok');
         } else if (action === 'clearChat') {
-            if (!await confirmChange('清空本聊记忆？','此操作会移除当前聊天的整个记忆图谱。建议先导出备份。','清空记忆')) return;
+            if (!await confirmChange('清空本聊记忆？','将移除当前聊天的记忆图谱及本机升级副本。建议先导出备份。','清空记忆')) return;
             if (!actions?.clearGraph) throw new Error('当前版本暂不支持清空记忆');
             await actions.clearGraph();
             clearAuditOutputs(root());
@@ -5272,6 +5283,7 @@ function renderTransamProgress(panel, name, report) {
     const floors = find('Floors');
     if (floors) floors.innerHTML = hasReplyFloorStatuses(report)
         ? replyFloorStatuses.map(([key, label, tone]) => floorStatusHtml(label, report[key].length, tone)).join('') +
+            (report.profileOnlyFloors?.length ? floorStatusHtml('主角事实已核对',report.profileOnlyFloors.length,'muted') : '') +
             (report.worldOnlyFloors?.length ? floorStatusHtml('仅世界背景', report.worldOnlyFloors.length, 'muted') : '') : '';
 }
 
@@ -5827,7 +5839,7 @@ function renderMatrixTab() {
     syncMatrixControls(panel, data);
     const npcs = data.npcs || [];
     const facts = data.facts || [];
-    if (!npcs.length || !facts.length) {
+    if (!facts.length) {
         wrap.innerHTML = `<div class="egm-empty">${!roster.length ? '当前图谱暂无已登记角色。' : '没有符合条件的记录。可尝试重置筛选或回到最新。'}</div>`;
         return;
     }
@@ -5866,7 +5878,7 @@ function renderMatrixTab() {
         // in the DOM and is still searched and used for grants.
         return `<details class="egm-mx-long"><summary>${heading}<span class="egm-mx-preview">${esc(Array.from(f.content).slice(0,card?66:32).join(''))}… </span><span class="egm-mx-expand">展开</span><span class="egm-mx-collapse">收起</span></summary>${text}</details>`;
     };
-    if (matrixViewMode === 'cards') {
+    if (matrixViewMode === 'cards' || !npcs.length) {
         wrap.innerHTML = '<div class="egm-mx-cards">' + facts.map(f => {
             const showUnknown = matrixFilters.npcIds.length || matrixFilters.status === 'unknown';
             const known = npcs.filter(n => isPersona(n) || (f.cells[n.id] && f.cells[n.id].status !== 'unknown'));
@@ -6348,7 +6360,9 @@ function renderLogBody(entry, judgeBusy) {
               ${aiEval.model ? `<span class="egm-ta-pill">${escapeHtml(aiEval.model)}</span>` : ''}
             </div>
             <div class="egm-actions">
-              <button class="menu_button egm-btn-sm" type="button" data-action="applyLogFeedback" data-log-id="${escapeHtml(entry.id)}" title="把本条裁判的漏召回学习词与冗余降噪写回角色记忆图谱">${egIcon('history')}写回闭环</button>
+              ${entry.deliveryStatus==='sent' && !entry.traceReduced && entry.branch && entry.replyStamp
+                  ? `<button class="menu_button egm-btn-sm" type="button" data-action="applyLogFeedback" data-log-id="${escapeHtml(entry.id)}" title="把本条裁判的漏召回学习词与冗余降噪写回角色记忆图谱">${egIcon('history')}写回闭环</button>`
+                  : '<span class="egm-hint-text">仅评检索 · 请求或来源未完整核验，不调整记忆权重</span>'}
               <button class="menu_button egm-btn-sm" type="button" data-action="judgeLog" data-log-id="${escapeHtml(entry.id)}" ${judgeBusy ? 'disabled' : ''}>重新评分</button>
             </div>
           </div>
@@ -6711,6 +6725,9 @@ export function refreshMemoryPanel() {
 
 function refreshPanel(panel, state) {
     const inspector = state.inspector || {};
+    const upgradeCopyBtn=panel.querySelector('[data-action="exportUpgradeCopy"]');
+    if (upgradeCopyBtn) upgradeCopyBtn.hidden=!inspector.upgradeCopy;
+
     const factCount = Number(inspector.factCount ?? state.factCount) || 0;
     const npcCount = Array.isArray(inspector.npcs) ? inspector.npcs.length : 0;
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;

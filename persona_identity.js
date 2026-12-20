@@ -1,3 +1,4 @@
+import {profileEdits} from './role_engine.js';
 // Persona IDs are scoped to a chat graph. The host's avatar key survives a
 // rename. Never put a host avatar URL, description or macro in an NPC record.
 import { addEvidence, cloneEvidence } from './knowledge_history.js';
@@ -73,19 +74,27 @@ function identify(graph, name, key, current) {
     return person;
 }
 
+// Persona floor maps are replaced on rebinding/reindexing. On truncation
+// their size changes. Keep only sorted offsets, never duplicate the identities.
+const personaOffsets = new WeakMap();
 export function personaIdAtFloor(graph, floor) {
     if (!validFloor(floor)) return graph.activePersonaId;
     // The sender of the last user message, not necessarily the selected
     // Persona now. A null entry deliberately stops a lookup at ambiguity.
-    let nearest = -1, id = null;
-    for (const [at, value] of graph.personaFloors) {
-        if (at <= floor && at > nearest) {
-            nearest = at;
-            id = value;
-            if (at === floor) break;
-        }
+    const markers = graph.personaFloors;
+    if (markers.has(floor)) return markers.get(floor);
+    let offsets = personaOffsets.get(markers);
+    if (offsets?.length !== markers.size) {
+        offsets = [...markers.keys()].sort((a, b) => a - b);
+        personaOffsets.set(markers, offsets);
     }
-    if (nearest >= 0) return id;
+    let lo = 0, hi = offsets.length;
+    while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (offsets[mid] <= floor) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo) return markers.get(offsets[lo - 1]);
     return graph.personas.size === 1 ? graph.activePersonaId : null;
 }
 
@@ -286,7 +295,7 @@ export function readPersonas(rows) {
             const rel = readRelation(value);
             if (target && target !== id && rel) relations[target] = rel;
         }
-        map.set(id, {id, name, aliases, avatarKey: text(raw.avatarKey), relations, knowledge});
+        map.set(id, {id, name, aliases, avatarKey: text(raw.avatarKey), relations, knowledge, ...(raw.edits && {edits:profileEdits(raw.edits)})});
     }
     return map;
 }
@@ -304,6 +313,7 @@ export function mergePersonas(graph, data) {
         }
         if (old.avatarKey && p.avatarKey && p.avatarKey !== old.avatarKey) continue;
         old.avatarKey ||= p.avatarKey;
+        if (!old.edits?.length && p.edits?.length) old.edits=p.edits;
         old.aliases = [...new Set([...old.aliases, p.name, ...p.aliases].filter(v => v !== old.name))];
         for (const [fid, edge] of p.knowledge) old.knowledge.set(fid, addEvidence(old.knowledge.get(fid), edge));
         for (const [target, rel] of Object.entries(p.relations)) {

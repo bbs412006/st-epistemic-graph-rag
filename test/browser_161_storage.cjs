@@ -80,6 +80,8 @@ async function seed(page) {
         ok(!g.switchSwipeBranch(7,0,1),'empty swipe');
         ok(tell(7,'信封被人拿走了。'),'alternate disclosure');
         ok(g.updateRoleState(a,{kind:'goal',content:'打听信封主人',ttl:5},{floor:7}),'alternate goal');
+        ok(await store.upgradeCopy('old-role',{facts:[['old','only original']]}),'pre-upgrade snapshot');
+        ok(await store.upgradeCopy('old-role',{facts:[]}),'never overwrite first snapshot');
         ok(await store.saveGraphWithUid('source','original-uid',g.serialize()),'save original');
         ok(await store.saveGraph('legacy',{graph:makeGraph().serialize()}),'legacy graph');
         const entry=logs.appendRecall('source',{floor:8,speaker:a,queryText:'问'.repeat(1400)+'查询末尾',
@@ -98,6 +100,10 @@ async function seed(page) {
 async function verifyAndClone(page) {
     await page.evaluate(async () => {
         const {store,makeGraph,ok,logs,a,b,c,factId,prompt,final,item}=window.haro;
+        const saved=await store.upgradeCopy('old-role',null,{read:true});
+        ok(saved.facts[0][0]==='old' && !await store.upgradeCopy('other-role'),'isolated pre-upgrade snapshot after reload');
+        await store.deleteGraph('old-role');
+        ok(!await store.upgradeCopy('old-role'),'remove upgrade copy when clearing a chat');
         const original=await store.loadGraphByMeta('source');
         ok(original.uid==='original-uid','UID alias after reload');
         ok((await store.loadGraphByMeta('legacy')).legacyKey,'legacy storage key');

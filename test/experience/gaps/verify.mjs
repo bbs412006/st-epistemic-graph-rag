@@ -1,6 +1,9 @@
 import {pathToFileURL} from 'node:url';
 import {resolve} from 'node:path';
 const haroPath = file => resolve(process.env.HARO_DIR,file);
+const modules = Object.assign({}, ...await Promise.all(
+    ['task_scheduler','turn_identity','graph_ingest','recall_pipeline','judge_tasks']
+        .map(file => import(pathToFileURL(haroPath(file+'.js'))))));
 const { auditMemory } = await import(pathToFileURL(haroPath('memory_audit.js')));
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -49,7 +52,7 @@ async function fixture(n, withPreset = true) {
     const empty = new Set();
     const noop = () => {};
     const sandbox = {
-        auditMemory, ...npc, ...backfill, ...ghost, ...backend, ...provider, EmbeddingService, LongTermEpistemicGraph,
+        ...modules, auditMemory, ...npc, ...backfill, ...ghost, ...backend, ...provider, EmbeddingService, LongTermEpistemicGraph,
         getContext: () => ctx, extension_settings: { 'st-epistemic-graph-rag': settings },
         structuredClone, console: { log: noop, warn: noop, error: console.error }, URL, Map, Set, JSON, Math, Number,
         Array, String, Boolean, Promise, RegExp, Object, Error, setTimeout: () => 0, clearTimeout: noop,

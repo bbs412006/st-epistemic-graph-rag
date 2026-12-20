@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -356,6 +357,7 @@ let capturedWandActions = null;
     };
     sandbox.globalThis = sandbox;
     sandbox.window.localStorage = mockLocalStorage;
+    Object.assign(sandbox,runtimeModules);
     vm.runInNewContext(source, sandbox, { filename: 'index.js' });
     await readyPromise;
 

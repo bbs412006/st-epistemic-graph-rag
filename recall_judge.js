@@ -60,14 +60,18 @@ Rules:
 2. Only list IDs in "missedCandidates" that literally appear in the supplied RUNNER_UP_CANDIDATES list and would clearly improve this turn; leave [] if none were missed.
 3. Keep all JSON strings single-line with no unescaped double quotes (use 「」 or 中文引号).`;
 
+// The decoder and feedback writer must use exactly the displayed candidates.
+export function judgeWindow(entry) {
+    return { items: Array.isArray(entry.items) ? entry.items.slice(0, 16) : [],
+        runnerUps: Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.slice(0, 10) : [] };
+}
+
 export function buildRecallJudgePrompt(entry = {}, { replyText = '' } = {}) {
     const isScene = Boolean(entry.isSceneMode);
     const speaker = isScene
         ? `群像视角（${(entry.sceneNpcs || []).join('、') || '自动'}）`
         : (entry.speaker || '未指定角色');
-    const items = Array.isArray(entry.items) ? entry.items.slice(0, 16) : [];
-    const runnerUps = Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.slice(0, 10) : [];
-
+    const {items,runnerUps} = judgeWindow(entry);
     const lines = [
         `[TURN CONTEXT]`,
         `Perspective: ${speaker}`,
@@ -90,7 +94,7 @@ export function buildRecallJudgePrompt(entry = {}, { replyText = '' } = {}) {
             const npcTag = isScene
                 ? (sharedList ? ` | shared=${sharedList}` : (it.npcId ? ` | npc=${it.npcId}` : ''))
                 : '';
-            const emitTag = it.emitted ? 'emitted' : 'budget_dropped';
+            const emitTag = !it.emitted ? 'budget_dropped' : entry.deliveryStatus === 'unverified' ? 'delivery_unverified' : 'emitted';
             lines.push(`- id=${promptId} (factId=${it.factId}${npcTag} | floor=#${it.messageId} | ${emitTag} | score=${(Number(it.score) || 0).toFixed(3)}): ${clip(it.effectiveText, 180)}`);
         }
     }
@@ -155,7 +159,7 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
     const verdict = VALID_VERDICTS.has(rawVerdict) ? rawVerdict : deriveVerdictFromScore(overallScore);
 
     const isScene = Boolean(entry.isSceneMode);
-    const items = Array.isArray(entry.items) ? entry.items : [];
+    const {items,runnerUps} = judgeWindow(entry);
     const scopedItemLookup = new Map();
     const scopedItemLookupLower = new Map();
     const unscopedItemSets = new Map();
@@ -170,8 +174,9 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
     };
     const registerScoped = (map, mapLower, key, val) => {
         if (!key) return;
-        map.set(key, val);
-        mapLower.set(key.toLowerCase(), val);
+        const register = (m,k) => m.set(k,m.has(k) && m.get(k)!==val ? null : val);
+        register(map,key);
+        register(mapLower,key.toLowerCase());
     };
     const lookupUnique = (map, mapLower, key) => {
         if (!key) return null;
@@ -202,10 +207,12 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
 
     const resolveItemMarkKey = (refId, rowNpcId = '') => {
         if (!refId) return null;
+        if (rowNpcId && (isScene ? refId.includes('::') && !refId.startsWith(rowNpcId+'::') :
+            entry.speaker && rowNpcId !== entry.speaker)) return null;
         if (isScene && rowNpcId && !refId.includes('::')) {
             const scoped = `${rowNpcId}::${refId}`;
             const hit = scopedItemLookup.get(scoped) || scopedItemLookupLower.get(scoped.toLowerCase());
-            if (hit) return hit;
+            return hit || null;
         }
         const direct = scopedItemLookup.get(refId) || scopedItemLookupLower.get(refId.toLowerCase());
         if (direct) return direct;
@@ -226,7 +233,7 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
         const rowNpcId = String(row.npcId ?? row.npc ?? '').trim();
         const markKey = resolveItemMarkKey(refId, rowNpcId);
         const mark = String(row.mark ?? row.label ?? '').trim().toLowerCase();
-        if (!markKey || !VALID_MARKS.has(mark)) continue;
+        if (!markKey || !VALID_MARKS.has(mark) || Object.hasOwn(itemMarks,markKey) || markKey==='__proto__') continue;
         itemMarks[markKey] = mark;
         itemVerdicts[markKey] = {
             mark,
@@ -234,7 +241,7 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
         };
     }
 
-    const runnerUps = Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates : [];
+
     const scopedRunnerLookup = new Map();
     const scopedRunnerLookupLower = new Map();
     const unscopedRunnerSets = new Map();
@@ -257,10 +264,12 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
 
     const resolveRunnerUp = (refId, rowNpcId = '') => {
         if (!refId) return null;
+        if (rowNpcId && (isScene ? refId.includes('::') && !refId.startsWith(rowNpcId+'::') :
+            entry.speaker && rowNpcId !== entry.speaker)) return null;
         if (isScene && rowNpcId && !refId.includes('::')) {
             const scoped = `${rowNpcId}::${refId}`;
             const hit = scopedRunnerLookup.get(scoped) || scopedRunnerLookupLower.get(scoped.toLowerCase());
-            if (hit) return hit;
+            return hit || null;
         }
         const direct = scopedRunnerLookup.get(refId) || scopedRunnerLookupLower.get(refId.toLowerCase());
         if (direct) return direct;

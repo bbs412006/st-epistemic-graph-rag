@@ -1,3 +1,4 @@
+import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -408,6 +409,7 @@ function makeMockStorage() {
         globalThis: null
     };
     sandbox.globalThis = sandbox;
+    Object.assign(sandbox,runtimeModules);
     vm.runInNewContext(source, sandbox, { filename: 'index.js' });
     await readyPromise;
 
@@ -1000,6 +1002,7 @@ function makeMockStorage() {
         globalThis: null
     };
     sb6.globalThis = sb6;
+    Object.assign(sb6,runtimeModules);
     vm.runInNewContext(sourceIdx, sb6, { filename: 'index.js' });
     await ready6;
 

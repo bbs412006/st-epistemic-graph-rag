@@ -55,7 +55,8 @@ test('开场白漏记的约定沿用现有证据，仅记录实际知情人，�
     assert.equal(row.condition,'');
     assert.deepEqual(row.triggerItems,['钥匙']);
     assert.deepEqual(row.withNpcs,[]);
-    assert.deepEqual(row.knowers,[a,p.id]);
+    assert.deepEqual(row.knowers,[a]);
+    assert.equal(graph.listCommitments({npcId:p.id}).length,0);
     assert.equal(graph.listCommitments({npcId:b}).length,0);
     assert.equal(graph.knowledgeAt(c,fid,0),null);
     assert.equal(graph.graphVersion,n+1);

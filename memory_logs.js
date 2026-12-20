@@ -1,3 +1,4 @@
+import { judgeWindow } from './recall_judge.js';
 export const MEMORY_LOG_STORAGE_PREFIX = 'eg_memory_logs_v1:';
 export const MAX_LOGS_PER_CHAT = 120;
 export const MAX_REPLY_EXCERPT_CHARS = 6000;
@@ -624,6 +625,8 @@ const flowLabels = {
     judgeQueued:'自动评分已排队', judgeLinked:'自动评分等待三红或 RUBY 结束',
     judgePaused:'自动评分等待后台恢复', judgeBusy:'自动评分等待其他任务结束',
     judgeMain:'分析使用酒馆主模型 · 仅支持手动评分', judgeHeld:'共用建图连接已暂停 · 请检查接口',
+    profileRoute:'分析连接已变化 · 未发送旧档案材料',
+    judgeRoute:'分析连接已变更 · 旧材料未转发，请手动重试',
     judgeStale:'正文或分支已变化 · 已停止本次自动评分', judgeNoBody:'未绑定有效正文 · 未自动评分',
     judgeDropped:'待评队列已满 · 请手动评分', judgeInterrupted:'自动评分已中断 · 可手动评分',
     judgeTimeout:'评分请求超时 · 结果未知，请核实后重试',
@@ -657,6 +660,11 @@ export function createMemoryLogStore({
     now = () => Date.now()
 } = {}) {
     const cache = new Map(); // chatId -> entry[] (newest first)
+    // Active tasks own their evidence independently of the bounded display log.
+    // References are memory-only, released at settlement or explicit deletion.
+    const pending = new Map();
+    const pinKey = (chatId,id) => JSON.stringify([chatId,id]);
+    const receipt = (list,chatId,id) => pending.get(pinKey(chatId,id)) || list.find(e=>e.id===id && e.kind==='recall');
     let seq = 0;
 
     const getStore = () => (storage === undefined ? defaultStorage() : storage);
@@ -853,8 +861,13 @@ export function createMemoryLogStore({
             return loadChat(chatId).map(copyEntry);
         },
 
+        retainJudge(chatId,id) {
+            const entry = receipt(loadChat(chatId),chatId,id);
+            if (entry) pending.set(pinKey(chatId,id),entry);
+        },
+        releaseJudge(chatId,id) { pending.delete(pinKey(chatId,id)); },
         getEntry(chatId, logId) {
-            const found = loadChat(chatId).find(e => e.id === logId);
+            const found = pending.get(pinKey(chatId,logId)) || loadChat(chatId).find(e => e.id === logId);
             return found ? copyEntry(found) : null;
         },
 
@@ -977,12 +990,12 @@ export function createMemoryLogStore({
         // may change the raw reply key, never the preceding branch, author,
         // selected swipe or even one character of the full evaluated prose.
         // Keep the stricter raw match for recall counts and matrix links.
-        matchesJudgeReply(entry, chat, stamp, prose) {
+        matchesJudgeReply(entry, chat, stamp, prose, sameSource=false) {
             const row = chat?.[entry?.floor];
             if (!row || row.is_user || !entry.branch || !entry.replyStamp || !prose ||
                 entry.deliveryStatus === 'failed' || prose !== (entry.replyFull || entry.replyExcerpt)) return false;
             if (entry.replyIdentity !== replyIdentity(row) && entry.replyStamp !== rowKey(row, stamp)) return false;
-            return entry.branch === branchKeys(chat, entry.floor, stamp)[entry.floor];
+            return sameSource || entry.branch === branchKeys(chat, entry.floor, stamp)[entry.floor];
         },
         getMatrixLogState(chatId, chat, stamp, graph, maxFloor = Infinity) {
             return Array.isArray(chat) ? matrixLogState(loadChat(chatId), chat, stamp, graph, maxFloor) : null;
@@ -995,14 +1008,16 @@ export function createMemoryLogStore({
         // can train the same character's still-current version of each fact.
         feedbackTargets(entry, graph) {
             const targets = new Map();
-            for (const item of entry.items) {
+            const {items,runnerUps} = judgeWindow(entry);
+            for (const item of items) {
+                if (!item.emitted || !['sent','referenced'].includes(item.status)) continue;
                 const npc = entry.isSceneMode ? item.npcId : entry.speaker;
                 if (npc && !npc.includes('::') && !item.factId.includes('::') && matchingFact(graph, entry, item, npc)) {
                     targets.set(itemMarkKey(item, entry.isSceneMode), {npc, id:item.factId});
                 }
             }
             const runners = new Map();
-            for (const item of entry.runnerUpCandidates) {
+            for (const item of runnerUps) {
                 const npc = entry.isSceneMode ? item.npcId : entry.speaker;
                 if (npc && !npc.includes('::') && !item.factId.includes('::') && matchingFact(graph, entry, item, npc, true)) {
                     runners.set(`${npc}::${item.factId}`, {npc, id:item.factId});
@@ -1051,7 +1066,7 @@ export function createMemoryLogStore({
             const cid = String(chatId || '').trim();
             if (!cid || !logId) return null;
             const list = loadChat(cid);
-            const target = list.find(e => e.id === logId && e.kind === 'recall');
+            const target = receipt(list,cid,logId);
             if (!target) return null;
             const clipped = clipHeadTail(replyExcerpt || '', MAX_REPLY_EXCERPT_CHARS);
             if (!clipped) return target;
@@ -1077,7 +1092,7 @@ export function createMemoryLogStore({
 
         setAutoJudgeStatus(chatId, logId, code) {
             const list = loadChat(chatId);
-            const entry = list.find(e => e.id === logId && e.kind === 'recall');
+            const entry = receipt(list,chatId,logId);
             if (!entry || entry.aiEval?.status === 'done' || entry.autoJudgeStatus === code) return false;
             if (code) entry.autoJudgeStatus = code;
             else delete entry.autoJudgeStatus;
@@ -1089,7 +1104,7 @@ export function createMemoryLogStore({
             const cid = String(chatId || '').trim();
             if (!cid || !logId) return null;
             const list = loadChat(cid);
-            const target = list.find(e => e.id === logId && e.kind === 'recall');
+            const target = receipt(list,cid,logId);
             if (!target) return null;
             target.aiEval = normalizeAiEval(evalPayload, now());
             delete target.autoJudgeStatus;
@@ -1099,6 +1114,7 @@ export function createMemoryLogStore({
         },
 
         clearChat(chatId) {
+            for (const [key,e] of pending) if (e.chatId===chatId) pending.delete(key);
             flowCache.delete(chatId);
             try { getStore()?.removeItem(flowKey(chatId)); } catch { /* session only */ }
             const cid = String(chatId || '').trim();

@@ -561,3 +561,30 @@
 @media (max-width:540px) {
     #eg-memory-panel .egm-attribution-actions :is(.egm-choice-trigger,select) { flex-basis:40% }
 }
+
+#eg-memory-panel .egm-role-field .egm-role-value {
+    flex:1 0 100%;
+    max-width:100%;
+    color:var(--egm-ink);
+    white-space:pre-wrap;
+    overflow-wrap:anywhere;
+    font-size:13px;
+    font-weight:400;
+    line-height:1.6;
+}
+#eg-memory-panel .egm-role-field .egm-persona-text,
+#eg-memory-panel [data-wb="legacyPersona"] .egm-persona-text {
+    margin-block:6px;
+    padding:8px 10px;
+    border-inline-start:2px solid var(--egm-accent);
+    color:var(--egm-sub);
+    white-space:pre-wrap;
+    overflow-wrap:anywhere;
+    font-size:13px;
+}
+#eg-memory-panel [data-persona-edit] { width:100%; resize:vertical; }
+#eg-memory-panel .egm-role-field summary .egm-role-value { margin-inline:0; }
+#eg-memory-panel .egm-role-field { margin-block-start:6px; }
+#eg-memory-panel [data-role-field="more"] .egm-role-field:not([open]) { background:none; padding:7px 2px; border:0; border-bottom:1px solid var(--egm-line); border-radius:0; }
+#eg-memory-panel [data-role-field="more"] .egm-role-field .egm-role-value { display:none; }
+#eg-memory-panel [data-wb="personaProfile"]>.egm-profile-head small { color:var(--egm-sub); font-size:11px; }

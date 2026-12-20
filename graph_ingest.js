@@ -1,0 +1,572 @@
+// One evidence-checked writer for inline, continued and silent replies.
+// Host-dependent operations are supplied by the adapter for this turn.
+import {explicitUserAttitude} from './persona_link.js';
+import {pairedPlayer,matchesTurn,realtimeEventAt} from './turn_identity.js';
+import {extractTransAmTimeFromText,stripPrivatePanels,restoreTransAmLabels} from './transam_bridge.js';
+import {findRealtimeCoveredFloors} from './ghost_hide.js';
+import {readTransAmCalendar,extractQueryFloorText,extractJsonPayload,extractLastJsonPayload,
+    npcGrantVerifier,findQuoteSpan,includesQuote,floorStamp,rowData,applyCommitmentChanges} from './backfill.js';
+
+// Check the original response before filling in omitted presence or merging
+// continuations. P29 explicitly asks for all four arrays on a quiet turn.
+function confirmsNoNewFacts(payload, silent = false) {
+    const empty = value => Array.isArray(value) && value.length === 0;
+    const roster = value => Array.isArray(value) && value.every(name => typeof name === 'string' && name.trim());
+    if (!empty(payload.facts) || !empty(payload.grants) ||
+        (payload.commitments !== undefined && !empty(payload.commitments)) ||
+        (payload.present !== undefined && !roster(payload.present)) ||
+        (payload.userPresent !== undefined && !roster(payload.userPresent))) return false;
+    if (payload.noNewFacts !== undefined) return payload.noNewFacts === true;
+    return silent || (roster(payload.present) && roster(payload.userPresent));
+}
+
+export async function ingestGraphDelta(payload,messageId,targetGraph,options,adapter) {
+    const {taPresence,presetCalendar,autoCommitments,currentStoryFilter,turnEvidence,inlineSignature,
+        proseSignature,canReadRealtimeReply,looksLikeCardTitleLabel,skipEmbedding,log}=adapter;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+    const idMap = options.idMap instanceof Map ? options.idMap : new Map();
+    const requestedEventId = typeof payload.eventId === 'string' ? payload.eventId.trim() : '';
+    // 删楼平移后事件 ID 可能仍含旧楼号，不能据此覆盖其它楼或归档。
+    const events = targetGraph.events;
+    const canonicalId = `evt_msg_${messageId}`;
+    const existing = realtimeEventAt(targetGraph, messageId, requestedEventId);
+    let eventId = existing?.id || (requestedEventId && !events.has(requestedEventId) ? requestedEventId : canonicalId);
+    for (let i = 1; !existing && events.has(eventId); i++) eventId = `${canonicalId}_${i}`;
+    const rawChat = Array.isArray(options.rawChat) ? options.rawChat : null;
+    const row = rawChat?.[messageId];
+    if (row?.is_user || (options.canCommit && !options.canCommit())) return false;
+    const protagonistId = targetGraph.personaIdAtFloor?.(messageId);
+    const protagonist = targetGraph.personas?.get(protagonistId);
+    const asPersona = name => targetGraph.resolvePersonaId?.(name, messageId);
+    const requestedGrants=Array.isArray(payload.grants) ? payload.grants : [];
+    const rawGrants=requestedGrants.filter(g=>!asPersona(g?.npcId));
+    const oldPersonaOnly = (payload.personaGrants?.length || requestedGrants.length>rawGrants.length) &&
+        !payload.facts?.length && !payload.commitments?.length && !rawGrants.length;
+    if (payload.personaGrants!==undefined || requestedGrants.length!==rawGrants.length) {
+        payload={...payload};
+        delete payload.personaGrants;
+        if (Array.isArray(payload.grants)) payload.grants=rawGrants;
+    }
+    const rawFacts = Array.isArray(payload.facts) ? payload.facts : [];
+    const noNewFacts = (!oldPersonaOnly || payload.noNewFacts===true) && !options.partialDelta && !options.truncated &&
+        (options.personaParts ? options.personaParts.every(part => confirmsNoNewFacts(part.payload)) :
+            confirmsNoNewFacts(payload, options.silent));
+    const reviewFilter = noNewFacts ? options.reviewFilter ??
+        extractQueryFloorText({ mes: options.sourceText || '' }, currentStoryFilter()).filterSignature : null;
+    // A model can quote a whole paragraph (including an inner panel) as
+    // witnessed evidence. Such a panel is never part of a shared fact.
+    const usableFacts = rawFacts.filter(f => typeof f?.content === 'string')
+        .map(f => ({ ...f, content: extractQueryFloorText({ mes:f.content }).text }))
+        .filter(f => f.content.trim());
+    // An inline presence-only event may have already applied commitments, relations and
+    // profile changes. Supplement it in place so these independent updates survive.
+    const supplement = options.silent && existing?.metadataOnly &&
+        matchesTurn(existing, options.source);
+    if (supplement) {
+        if (!payload.present?.length && !payload.participants?.length) payload.present = existing.participants;
+        if (!payload.userPresent?.length) payload.userPresent = existing.userMsgPresent;
+        payload.location ||= existing.location;
+        payload.summary ||= existing.summary;
+    }
+    const supplied = payload.storyTime || payload.timestamp || payload.time;
+    const sourceText = typeof options.sourceText === 'string' ? options.sourceText : '';
+    const sceneTime = presetCalendar ? readTransAmCalendar(sourceText, taPresence.timelineEnabled ? '' : supplied) : '';
+    const segments = options.segments;
+    // 续写仅补全尾标签时更新楼层指纹，不重复写入同一分支的事实和转述。
+    const stateParts = options.stateParts || [];
+    // Bind each claim to the body of its own continuation segment. A quote in an
+    // embedded JSON block, summary, private panel or neighbouring scene is not proof.
+    const verifyGrant = [], commitments = [];
+    const collectCommitments = autoCommitments && payload.commitments?.length;
+    const turnRoster = [
+        ...(Array.isArray(payload.present) ? payload.present : []),
+        ...(Array.isArray(payload.participants) ? payload.participants : []),
+        ...(Array.isArray(payload.trackedNpcs) ? payload.trackedNpcs : [])
+    ].filter(n => typeof n === 'string' && n.trim() && !asPersona(n));
+    for (const [i,part] of (options.personaParts || [{payload,prose:sourceText}]).entries()) {
+        const changes = collectCommitments && part.payload?.commitments;
+        const hasChanges = Array.isArray(changes) && changes.length;
+        if (!part.payload?.grants?.length && !hasChanges) continue;
+        const prose = part.evidence ?? turnEvidence(part.prose, messageId).prose;
+        if (hasChanges && prose) commitments.push({i,changes,prose,ids:part.ids});
+        if (part.payload?.grants?.length) {
+            const partRoster = [
+                ...turnRoster,
+                ...(Array.isArray(part.payload?.present) ? part.payload.present : []),
+                ...(Array.isArray(part.payload?.participants) ? part.payload.participants : [])
+            ].filter(n => typeof n === 'string' && n.trim() && !asPersona(n));
+            verifyGrant[i] = npcGrantVerifier(prose, targetGraph, partRoster);
+        }
+    }
+    const factByRef = new Map(usableFacts.map(f => [String(f.id ?? '').trim(), f]));
+    const conflicts = new Map();
+    for (const [i, g] of rawGrants.entries()) {
+        if (!g || typeof g !== 'object' || asPersona(g.npcId)) continue;
+        const ref = String(g.factId ?? '').trim();
+        const fact = factByRef.get(ref) || targetGraph.resolveFactRef(ref);
+        const issue = verifyGrant[segments ? g.segmentIndex : 0](g, fact);
+        if (issue) conflicts.set(i, {npcId:g.npcId, factId:ref, issue});
+    }
+    const personalStamps = protagonist ? [protagonistId,pairedPlayer(rawChat?.[messageId - 1]).userStamp] : [];
+    for (const {i,prose} of commitments) personalStamps.push(['promise',i,floorStamp({mes:prose})]);
+    const deltaStamp = floorStamp({
+        name: String(row?.swipe_id ?? 0),
+        // An edit can negate a witness without changing the model's JSON.
+        // Keep the original signature when no grants contradict their source.
+        mes: JSON.stringify([payload, options.operations || [], ...(sceneTime ? [sceneTime] : []), ...(segments || []), ...stateParts, ...personalStamps,
+            ...(conflicts.size ? [[...conflicts.keys()]] : []),
+            ...(noNewFacts ? [{ reviewFilter, silent: !!options.silent, stamp: options.stamp }] : [])])
+    });
+    if (existing?.deltaStamp === deltaStamp) {
+        if (options.partialDelta && !existing.silent) {
+            existing.partialDelta = true;
+            delete existing.noNewFacts;
+            existing.coverageComplete = false;
+            for (const idx of existing.coveredPairFloors || []) targetGraph.coveredFloors.delete(idx);
+            existing.coveredPairFloors = [];
+        }
+        if (options.report) options.report.hadDelta = !existing.partialDelta &&
+            (!existing.metadataOnly || existing.silent === true || existing.noNewFacts === true);
+        if (row && options.stamp && existing.floorStamp !== options.stamp) {
+            existing.floorStamp = options.stamp;
+            for (const id of existing.segmentIds || []) {
+                const segment = events.get(id);
+                if (segment?.segmentOf === existing.id) segment.floorStamp = options.stamp;
+            }
+            if (!existing.reviewPending && !existing.refusedGrantCount && existing.coverageComplete && existing.coveredPairFloors?.includes(messageId)) {
+                targetGraph.coveredFloors.set(messageId, options.stamp);
+            }
+        }
+        return 'duplicate';
+    }
+    const anchor = targetGraph.ensureBaselineTimeAnchor(rawChat || [], presetCalendar);
+    const eventStoryTime = presetCalendar
+        ? sceneTime
+        : targetGraph.normalizeStoryTime(supplied || extractTransAmTimeFromText(sourceText))
+            || anchor?.currentLabel || anchor?.baseLabel || '';
+    // The original delta may already have been indexed before Continue. Its
+    // public references (including short IDs) remain valid across the rebuild.
+    const player = pairedPlayer(rawChat?.[messageId - 1]);
+    const priorFacts = segments && existing && existing.swipe === (row?.swipe_id ?? 0) &&
+        existing.userStamp === player.userStamp && existing.userSwipe === player.userSwipe
+        ? [...(targetGraph.factsByFloor.get(messageId) || [])].map(id => targetGraph.facts.get(id))
+            .filter(f => f && (f.eventId === existing.id || events.get(f.eventId)?.segmentOf === existing.id))
+            .sort((a, b) => a.orderIndex - b.orderIndex)
+        : [];
+    // A continued reply rebuilds the same branch. Keep author changes made
+    // on its original floor while rechecking all generated state changes.
+    const retainedStates = segments && existing && existing.swipe === (row?.swipe_id ?? 0) &&
+        existing.userStamp === player.userStamp && existing.userSwipe === player.userSwipe
+        ? targetGraph.roleStates?.filter(r => r.floor === messageId && r.source === 'manual') : null;
+    const retainedBeliefs = retainedStates ? targetGraph.beliefObservations?.filter(r =>
+        r.observedAtMsg === messageId && r.source === 'manual') : null;
+    const retainedAuthorEdits = new Map();
+    let seq = 0;
+    const normalizedFacts = usableFacts.map(f => {
+        const rawId = typeof f.id === 'string'
+            ? f.id.trim()
+            : (typeof f.id === 'number' && Number.isFinite(f.id) ? String(f.id) : '');
+        seq++;
+        const previous = priorFacts[seq - 1];
+        const retained = previous && (previous.content === f.content || previous.authorOriginalContent === f.content) &&
+            (previous.segmentIndex ?? 0) === f.segmentIndex && ![...idMap.values()].includes(previous.id);
+        if (retained && (previous.authorOriginalContent || previous.authorRevoked?.length || previous.narratorChoice || previous.narratorBackground)) {
+            retainedAuthorEdits.set(previous.id, previous);
+        }
+        const hasUniquePrefix = /^(?:fact_turn_|turn_|eg-backfill:)/.test(rawId);
+        let finalId = retained ? previous.id : rawId;
+        if (!retained && (!finalId || !hasUniquePrefix || targetGraph.facts.has(finalId) || [...idMap.values()].includes(finalId))) {
+            const safeBase = (rawId || `f${seq}`).replace(/[^A-Za-z0-9_-]/g, '_');
+            finalId = `turn_${messageId}_${seq}_${safeBase}`;
+            while (targetGraph.facts.has(finalId) || [...idMap.values()].includes(finalId)) {
+                finalId += '_x';
+            }
+        }
+        if (rawId) idMap.set(rawId, finalId);
+        const factStoryTime = targetGraph.normalizeStoryTime(f.storyTime || f.timestamp || f.time, presetCalendar)
+            || (segments ? segments[f.segmentIndex].timestamp : eventStoryTime);
+        return {
+            ...f,
+            id: finalId,
+            messageId,
+            ...((f.isCore || f.core || f.importance === 'core' || (retained && previous.isCore)) ? { isCore: true } : {}),
+            ...(retained && { shortId: previous.shortId }),
+            ...(factStoryTime || presetCalendar ? { timestamp: factStoryTime } : {}),
+            ...(retained && previous.authorOriginalContent && {
+                content: previous.content, isSecret: previous.isSecret, timestamp: previous.timestamp
+            }),
+            supersedesFactId: f.supersedesFactId
+                ? (idMap.get(f.supersedesFactId) ?? f.supersedesFactId)
+                : f.supersedesFactId
+        };
+    });
+
+    const normalizedGrants = rawGrants
+        .filter((g, i) => g && typeof g === 'object' && !conflicts.has(i))
+        .map(g => {
+            const rawGrantFactId = typeof g.factId === 'string'
+                ? g.factId.trim()
+                : (typeof g.factId === 'number' && Number.isFinite(g.factId) ? String(g.factId) : g.factId);
+            return {
+                ...g,
+                factId: idMap.get(rawGrantFactId) ?? rawGrantFactId,
+                ...(Array.isArray(g.basisFactIds) && {
+                    basisFactIds: g.basisFactIds.map(bid => idMap.get(bid) ?? bid)
+                }),
+                learnedAtMsg: messageId
+            };
+        });
+
+    // Presence, commitments and profiles still matter on a quiet turn. They are not evidence
+    // that the narrative and the preceding player input can now be omitted.
+    const complete = !options.partialDelta && normalizedFacts.length > 0 && normalizedFacts.length === rawFacts.length;
+    const invalidGrants = rawGrants.length !== normalizedGrants.length ||
+        (payload.grants !== undefined && !Array.isArray(payload.grants));
+    const coveredPairFloors = !complete || invalidGrants ? [] : Array.isArray(options.overrideCoveredFloors)
+        ? [...options.overrideCoveredFloors]
+        : (row?.is_system && canReadRealtimeReply(row, true) ? [messageId]
+            : (rawChat ? findRealtimeCoveredFloors(rawChat, messageId) : []));
+
+    const filterCardTitle = typeof options.cardTitle === 'string' && looksLikeCardTitleLabel(options.cardTitle)
+        ? options.cardTitle.trim()
+        : '';
+    const isFilteredCardTitle = (name) => Boolean(filterCardTitle && typeof name === 'string' && name.trim().toLowerCase() === filterCardTitle.toLowerCase());
+    const rawParticipants = Array.isArray(payload.present || payload.participants)
+        ? (payload.present || payload.participants)
+        : [];
+    const rawUserPresent = Array.isArray(payload.userPresent || payload.userMsgPresent)
+        ? (payload.userPresent || payload.userMsgPresent)
+        : null;
+    const keepNpc = name => typeof name === 'string' && name.trim() && !asPersona(name);
+    const hasRealOtherNpc = rawParticipants.some(p => keepNpc(p) && !isFilteredCardTitle(p))
+        || normalizedGrants.some(g => keepNpc(g?.npcId) && !isFilteredCardTitle(g.npcId));
+    const cleanedParticipants = rawParticipants.filter(p => keepNpc(p) && (!hasRealOtherNpc || !isFilteredCardTitle(p)));
+    const cleanedUserPresent = rawUserPresent?.filter(p => keepNpc(p) && (!hasRealOtherNpc || !isFilteredCardTitle(p))) ?? null;
+    const cleanedGrants = normalizedGrants.filter(g => !asPersona(g.npcId) && (!hasRealOtherNpc || !isFilteredCardTitle(g.npcId)));
+
+    const refused = await targetGraph.ingestEvent({
+        event: {
+            id: eventId,
+            messageId,
+            timestamp: eventStoryTime || `第${messageId}楼`,
+            ...(presetCalendar && { presetCalendar: true }),
+            location: payload.location || '',
+            participants: cleanedParticipants,
+            ...(Array.isArray(payload.trackedNpcs) && {trackedNpcs:payload.trackedNpcs.filter(n=>keepNpc(n) && !isFilteredCardTitle(n))}),
+            summary: payload.summary || '',
+            floorStamp: options.stamp ?? null,
+            inlineStamp: inlineSignature(sourceText),
+            proseStamp: proseSignature(sourceText),
+            ...(options.partialDelta && { partialDelta: true }),
+            ...(noNewFacts && { noNewFacts: true, reviewFilter }),
+            ...((options.truncated || invalidGrants) && { incompleteExtraction: true }),
+            swipe: row?.swipe_id ?? 0,
+            ...player,
+            ...(options.silent && { silent: true }),
+            ...(!normalizedFacts.length && { metadataOnly: true }),
+            deltaStamp,
+            userMsgPresent: cleanedUserPresent,
+            coveredPairFloors,
+            coverageComplete: coveredPairFloors.includes(messageId)
+        },
+        facts: normalizedFacts,
+        epistemicGrants: cleanedGrants
+    }, {
+        segments: segments?.map(s => ({
+            ...s,
+            participants: s.participants.filter(p => keepNpc(p) && !isFilteredCardTitle(p))
+        })),
+        // Interactive turns commit source evidence before contacting embeddings.
+        skipEmbedding,
+        afterSegment: options.afterSegment,
+        signal: options.signal,
+        retainedAuthorEdits,
+        beforeCommit: () => {
+            if (options.canCommit && !options.canCommit()) return false;
+            if (existing && !supplement) {
+                const sameBranch = (existing.swipe ?? 0) === (row?.swipe_id ?? 0) &&
+                    existing.userStamp === player.userStamp && existing.userSwipe === player.userSwipe;
+                targetGraph.rollbackFloor(messageId,{
+                    keepManualRelations:sameBranch,
+                    keepVerifiedRecalls:sameBranch && Boolean(options.silent || options.keepVerifiedRecalls ||
+                        (options.stamp && existing.floorStamp===options.stamp))
+                });
+            }
+            return true;
+        }
+    });
+    if (refused === null) return false;
+    if (refused.length) events.get(eventId).refusedGrantCount = refused.length;
+    if (refused.length || conflicts.size) {
+        events.get(eventId).rejectedPairs = [...refused,...conflicts.values()].map(g => ({
+            npcId:targetGraph.resolveNpcId(g.npcId),
+            factId:idMap.get(String(g.factId)) || g.factId
+        }));
+        for (const pair of events.get(eventId).rejectedPairs) {
+            const rejected = targetGraph.facts.get(pair.factId);
+            if (rejected?.messageId === messageId && !targetGraph.hasFactHolderAtFloor(pair.factId)) rejected.evidenceIssue = true;
+        }
+    }
+    if (rawChat && !refused.length) {
+        for (const idx of coveredPairFloors) {
+            const m = rawChat[idx];
+            if (m) targetGraph.coveredFloors.set(idx, floorStamp(m));
+        }
+    }
+    const deltaContext = cleanedParticipants.map(p => targetGraph.resolveNpcId(p)).filter(Boolean);
+    const promotedAliases = [];
+    if (payload.aliases && typeof payload.aliases === 'object' && !Array.isArray(payload.aliases) && typeof targetGraph.recordAliasCandidate === 'function') {
+        for (const [rawNpc, rawAliasVal] of Object.entries(payload.aliases)) {
+            const resolvedOwner = targetGraph.resolveNpcId(rawNpc, { contextNpcs: deltaContext });
+            if (!targetGraph.npcs.has(resolvedOwner)) continue;
+            const list = Array.isArray(rawAliasVal) ? rawAliasVal : (typeof rawAliasVal === 'string' ? [rawAliasVal] : []);
+            for (const rawAlias of list) {
+                if (typeof rawAlias !== 'string' || !rawAlias.trim() || isFilteredCardTitle(rawAlias) || asPersona(rawAlias)) continue;
+                const res = targetGraph.recordAliasCandidate(resolvedOwner, rawAlias.trim(), messageId);
+                if (res?.status === 'promoted') promotedAliases.push({ npcId: resolvedOwner, alias: res.alias });
+            }
+        }
+    }
+    if (retainedStates?.length) targetGraph.importRoleStates(retainedStates);
+    for (const row of retainedBeliefs || []) targetGraph.recordBelief(row);
+    if (stateParts.length && targetGraph.recordStoryStates) {
+        const main = events.get(eventId);
+        const scenes = [main, ...(main?.segmentIds || []).map(id => events.get(id))];
+        for (const { segment, changes, prose } of stateParts) {
+            const scene = segments ? scenes.find(s => s?.segmentIndex === segments[segment].sceneIndex) : main;
+            if (scene) targetGraph.recordStoryStates(changes, scene.id, segment, prose);
+        }
+    }
+    let profileUpdatedCount = 0;
+    const rawProfilePatches = Array.isArray(payload.profilePatches)
+        ? payload.profilePatches
+        : (payload.profilePatches && typeof payload.profilePatches === 'object'
+            ? Object.entries(payload.profilePatches).map(([npc, patch]) => ({ npc, ...(patch || {}) }))
+            : []);
+    const acceptedProfiles=[];
+    const profileProse=sourceText && (normalizedFacts.length || rawProfilePatches.length)
+        ? turnEvidence(sourceText,messageId).prose : '';
+    if (rawProfilePatches.length && typeof targetGraph.updateNpcProfile === 'function') {
+        for (const item of rawProfilePatches) {
+            if (!item || typeof item !== 'object') continue;
+            const rawOwner = String(item.npc || item.npcId || item.name || '').trim();
+            if (!rawOwner || isFilteredCardTitle(rawOwner)) continue;
+            const resolvedOwner = targetGraph.resolveNpcId(rawOwner, { contextNpcs: deltaContext });
+            if (!targetGraph.npcs.has(resolvedOwner)) continue;
+            if (item.quote!=null) {
+                const quote=typeof item.quote==='string'?item.quote.trim():'';
+                const owner=targetGraph.npcs.get(resolvedOwner);
+                const span=quote?findQuoteSpan(profileProse,quote):null;
+                const matched=span?.matched||'';
+                if (!span || ![owner.name,rawOwner].some(name=>name&&includesQuote(matched,name)) ||
+                    /如果|假如|可能|梦见|谎称|听说|回忆|曾经|打算|[？?]/u.test(matched)) continue;
+            }
+            acceptedProfiles.push(item);
+            const res = targetGraph.updateNpcProfile(resolvedOwner, item, {
+                floor: messageId,
+                source: 'story',
+                recordRevision: true,
+                allowAbilities: false
+            });
+            if (res?.changed) profileUpdatedCount++;
+        }
+    }
+    if (normalizedFacts.length && targetGraph.projectProfileChanges && sourceText) {
+        profileUpdatedCount += targetGraph.projectProfileChanges(normalizedFacts,messageId,
+            profileProse,acceptedProfiles);
+    }
+    let relationUpdatedCount = 0;
+    const rawRelations = Array.isArray(payload.relations) ? payload.relations : [];
+    if (rawRelations.length && typeof targetGraph.updateNpcRelation === 'function') {
+        for (const rel of rawRelations) {
+            if (!rel || typeof rel !== 'object') continue;
+            const rawFrom = String(rel.from || rel.npc || rel.npcId || '').trim();
+            const rawTo = String(rel.to || rel.target || '').trim();
+            if (!rawFrom || !rawTo || isFilteredCardTitle(rawFrom) || isFilteredCardTitle(rawTo)) continue;
+            const fromPersona = asPersona(rawFrom);
+            const resolvedFrom = fromPersona || targetGraph.resolveNpcId(rawFrom, { contextNpcs: deltaContext });
+            const resolvedTo = asPersona(rawTo) || rawTo;
+            if (!fromPersona && !targetGraph.npcs.has(resolvedFrom)) continue;
+            if (resolvedTo !== protagonistId && targetGraph.personas?.has(resolvedTo)) continue;
+            let patch = {stance:rel.stance,trust:rel.trust,note:rel.note};
+            if (fromPersona) {
+                const user = rawChat?.[messageId - 1];
+                if (fromPersona !== protagonistId || !player.userStamp || !user?.is_user ||
+                    !targetGraph.npcs.has(targetGraph.resolveNpcId(rawTo))) continue;
+                patch = explicitUserAttitude(rel,rawTo,protagonist,stripPrivatePanels(rowData(user).text));
+                if (!patch) continue;
+            }
+            const res = targetGraph.updateNpcRelation(resolvedFrom, resolvedTo, patch, {floor:messageId,recordRevision:true});
+            if (res?.changed) relationUpdatedCount++;
+        }
+    }
+    let commitmentUpdatedCount = 0;
+    for (const {i,changes,prose,ids} of commitments) {
+        const contextNpcs = segments?.[i]?.participants || deltaContext;
+        const resolvePerson = name => {
+            if (!name || isFilteredCardTitle(name)) return '';
+            const key = asPersona(name) || targetGraph.resolveNpcId(name,{contextNpcs});
+            return key && (key===protagonistId || targetGraph.npcs.has(key)) ? key : '';
+        };
+        const factIds = ids ? new Map([...ids].map(([k,v])=>[k,idMap.get(v) || v])) : idMap;
+        commitmentUpdatedCount += applyCommitmentChanges(targetGraph,changes,{
+            floor:messageId,storyTime:segments?.[i]?.timestamp || eventStoryTime,
+            contextNpcs,resolvePerson,prose,factIds,source:'realtime'
+        });
+    }
+    if (protagonist && targetGraph.needsPersonaProse?.(messageId)) {
+        for (const idx of coveredPairFloors) targetGraph.coveredFloors.delete(idx);
+        const saved=events.get(eventId);
+        saved.coverageComplete=false;
+        saved.coveredPairFloors=[];
+    }
+    if (profileProse && normalizedFacts.length && !options.partialDelta && !segments?.length) {
+        targetGraph.reconcileAttribution(() => profileProse, { floor: messageId, audit: false });
+    }
+    if (options.report && typeof options.report === 'object') {
+        options.report.noNewFacts = noNewFacts;
+        // A rejected sibling does not license replacing already verified
+        // claims. The review below can still request the specific omission.
+        options.report.hadDelta = (!options.partialDelta && normalizedFacts.length > 0) || noNewFacts ||
+            (!rawFacts.length && cleanedGrants.length > 0 && !invalidGrants && !refused.length && !options.partialDelta);
+        options.report.ingestedFacts = (options.report.ingestedFacts || 0) + normalizedFacts.length;
+        if (payload._rejectedFactCount) options.report.rejectedFacts = Math.max(options.report.rejectedFacts || 0, payload._rejectedFactCount);
+        options.report.refusedGrants = (options.report.refusedGrants || 0) + refused.length + conflicts.size;
+        // Only ability-based refusals can be retried after lorebook sync.
+        if (conflicts.size) options.report.refusedEvidence = [...conflicts.values()];
+        options.report.acceptedGrants = Math.max(0,cleanedGrants.length-refused.length);
+        options.report.refusedGrantObjects = refused;
+        options.report.eventId = eventId;
+        options.report.storyTime = eventStoryTime;
+        options.report.participants = cleanedParticipants.filter(p => typeof p === 'string' && p.trim());
+        options.report.factSamples = normalizedFacts.slice(0, 3).map(f => f?.content).filter(Boolean);
+        if (promotedAliases.length) options.report.promotedAliases = promotedAliases;
+        if (profileUpdatedCount > 0) options.report.profileUpdatedCount = (options.report.profileUpdatedCount || 0) + profileUpdatedCount;
+        if (relationUpdatedCount > 0) options.report.relationUpdatedCount = (options.report.relationUpdatedCount || 0) + relationUpdatedCount;
+        if (commitmentUpdatedCount > 0) options.report.commitmentUpdatedCount = (options.report.commitmentUpdatedCount || 0) + commitmentUpdatedCount;
+    }
+    if (conflicts.size) log('正文证据冲突，跳过授权', [...conflicts.values()]);
+    if (refused.length) log('能力或证据不足，跳过授权', refused.map(g => [g.npcId, g.factId]));
+    log('建图成功', eventId, '事实=', normalizedFacts.length);
+    return true;
+}
+
+// The same floor can contain several completed turns after Continue. Local fact IDs
+// commonly restart at "1"; remap each segment before combining grants and TELLs.
+export function joinTurnDeltas(parts,segments,presence,presetCalendar) {
+    if (parts.length === 1) return parts[0].payload;
+    const combined = { facts: [], grants: [], present: [], userPresent: [], profilePatches: [], aliases: {} };
+    if (parts.every(part => part.payload.noNewFacts === true)) combined.noNewFacts = true;
+    const known = new Map();
+    let previousIds = new Map();
+    let lastScope;
+    const allocated = new Set();
+    for (const [i, part] of parts.entries()) {
+        const p = part.payload;
+        const ids = new Map(previousIds);
+        part.ids = ids;
+        const supplied = p.storyTime || p.timestamp || p.time;
+        const timestamp = (presetCalendar
+            ? readTransAmCalendar(part.prose, presence.timelineEnabled ? '' : supplied)
+            : supplied || extractTransAmTimeFromText(part.prose || '')) || segments.at(-1)?.timestamp || '';
+        const roster = p.present || p.participants;
+        const participants = Array.isArray(roster) ? roster.filter(name => typeof name === 'string' && name.trim()) : [];
+        const location = typeof p.location === 'string' ? p.location : segments.at(-1)?.location || '';
+        // Cumulative rewrites in the same scene may repeat facts and their
+        // grants. Never collapse them across a change of time, place or cast.
+        const scope = JSON.stringify([timestamp, location, [...participants].sort()]);
+        if (scope !== lastScope) known.clear();
+        const sceneIndex = scope === lastScope ? segments.at(-1).sceneIndex : i;
+        lastScope = scope;
+        segments.push({ timestamp, location, participants, sceneIndex, operations: part.operations?.length || 0 });
+        for (const field of ['location', 'storyTime', 'time', 'timestamp', 'summary', 'eventId']) {
+            if (p[field]) combined[field] = p[field];
+        }
+        // A later arrival cannot retroactively hear the player's earlier line.
+        if (i === 0) combined.userPresent = p.userPresent || p.userMsgPresent || participants;
+        for (const [field, values] of [['present', participants],
+            ['trackedNpcs', p.trackedNpcs], ['relations', p.relations], ['commitments', p.commitments]]) {
+            if (Array.isArray(values)) combined[field] = [...new Set([...(combined[field] || []), ...values])];
+        }
+        for (const [name, value] of Object.entries(p.aliases || {})) {
+            combined.aliases[name] = [combined.aliases[name], value].flat().filter(Boolean);
+        }
+        const patches = p.profilePatches || [];
+        combined.profilePatches.push(...(Array.isArray(patches) ? patches :
+            Object.entries(patches).map(([npc, patch]) => ({ npc, ...patch }))));
+        const facts = p.facts || [];
+        for (const [seq, fact] of facts.entries()) {
+            const id = String(fact?.id ?? '').trim();
+            // Identical cumulative revisions should not duplicate facts. Never merge
+            // distinct privacy scopes or import another segment's grants by local ID.
+            const key = JSON.stringify([fact?.content, fact?.isSecret, fact?.timestamp, fact?.storyTime,
+                fact?.requiresAbilities, fact?.supersedesFactId, fact?.state, fact?.subtle]);
+            let next = known.get(key);
+            if (!known.has(key)) {
+                next = id && !allocated.has(id) ? id : 'seg_' + i + '_' + seq;
+                while (allocated.has(next)) next += '_x';
+                allocated.add(next);
+                known.set(key, next);
+                // Resolve before binding this segment's local ID: numbering
+                // frequently restarts at 1 on the continuation.
+                combined.facts.push({ ...fact, id: next, segmentIndex: i, orderIndex: combined.facts.length,
+                    supersedesFactId: ids.get(String(fact?.supersedesFactId)) ?? fact?.supersedesFactId });
+            }
+            if (id) ids.set(id, next);
+        }
+        for (const g of Array.isArray(p.grants) ? p.grants : []) {
+            if (!g) continue;
+            const factId = ids.get(String(g.factId)) ?? g.factId;
+            combined.grants.push({ ...g, factId, segmentIndex: i,
+                ...(Array.isArray(g.basisFactIds) && { basisFactIds: g.basisFactIds.map(id =>
+                    (ids.get(String(id)) === factId ? previousIds : ids).get(String(id)) ?? id) }) });
+        }
+        previousIds = ids;
+    }
+    return combined;
+}
+
+export function readTurnDeltas(cleanedText) {
+    cleanedText = restoreTransAmLabels(cleanedText);
+    const parts = [];
+    let partial = false;
+    const pattern = /<ta_graph_delta\b[^>]*>([\s\S]*?)(<\/ta_graph_delta\s*>|(?=<(?:ta_graph_delta|graph_op|ta_resolve|ta_choices|ta_record|UpdateVariable)\b)|$)/gi;
+    for (const match of cleanedText.matchAll(pattern)) {
+        try {
+            const payload = match[2] ? extractLastJsonPayload(match[1]) : extractJsonPayload(match[1]);
+            // A prompt-filtered prefix retains JSON punctuation but replaces
+            // the original keys with "". Its suffix is not a reliable delta.
+            const valid = payload && typeof payload === 'object' && !Array.isArray(payload) &&
+                !Object.keys(payload).some(key => !key.trim()) &&
+                typeof payload.type !== 'string' && (payload.facts === undefined || Array.isArray(payload.facts)) &&
+                (['facts','present','participants','grants','trackedNpcs','profilePatches','relations','commitments','roleStates']
+                    .some(key => Array.isArray(payload[key])) || (payload.profilePatches && typeof payload.profilePatches === 'object'));
+            if (!valid) { partial = true; continue; }
+            if (!match[2]) partial = true;
+            const end = match.index + match[0].length;
+            const prose = cleanedText.slice(parts.at(-1)?.end || 0, match.index);
+            parts.push({ payload, end, prose });
+        } catch { partial = true; }
+    }
+    if (parts.length) {
+        // A continuation may be the first segment that returned a delta.
+        // Several bilingual paragraphs can legitimately share one delta:
+        // only flag a gap if all the quoted evidence is in the later body.
+        const first = parts[0];
+        // A literal story tag in a brief is not a missing continuation.
+        const source = extractQueryFloorText({mes:first.prose}).text;
+        const bodies = [...source.matchAll(/<((?:ta|tw)_zh)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi)];
+        if (bodies.length > 1 && !/<(?:ta|tw)_source\b/i.test(first.prose) && first.payload.facts?.length) {
+            const earlier = bodies.slice(0, -1).map(m => m[2]).join('\n');
+            const last = bodies.at(-1)[2];
+            if (first.payload.facts.every(f => {
+                const evidence = f?.anchor || f?.content;
+                return typeof evidence === 'string' && evidence.trim() && last.includes(evidence) && !earlier.includes(evidence);
+            })) partial = true;
+        }
+        const tail = cleanedText.slice(parts.at(-1).end);
+        if (extractQueryFloorText({ mes: tail }).text.replace(/<[^>]*>/g, '').trim()) partial = true;
+        if (parts.length > 1 && parts.some(part => !part.payload.facts?.length && !confirmsNoNewFacts(part.payload))) partial = true;
+    }
+    return { parts, partial };
+}

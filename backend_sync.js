@@ -49,6 +49,7 @@ function snapshotActor(actor) {
 export function stripEmbeddingsFromSerialized(serialized) {
     if (!serialized || typeof serialized !== 'object') return {};
     const out = {
+        ...(serialized.roleSchema===1 && {roleSchema:1}),
         ...(Array.isArray(serialized._floorStamps) ? { _floorStamps: [...serialized._floorStamps] } : {}),
         ...(Array.isArray(serialized._staleInline) && serialized._staleInline.length
             ? { _staleInline: serialized._staleInline.map(([floor, hashes]) => [floor, [...hashes]]) } : {}),
