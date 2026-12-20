@@ -362,6 +362,8 @@ let openingWork = null;
 let ingestReply;
 let recallJudgeJob = null;
 const deferredAutoJudgeLogs = new Map();
+const queuedAutoJudgeLogs = new Map();
+let judgeWakeTimer = null;
 // A reservation postpones only low priority work. It must never appear in
 // turnBusy: the holder is itself waiting for the matching graph to settle.
 const linkedStages=new Map();
@@ -680,6 +682,7 @@ function stopBeforeRecall(trace, source, reason) {
 
 function resetTurnQueue() {
     turnQueueEpoch++;
+    clearDeferredAutoJudge();
     for (const token of [...linkedStages.values()]) token.close();
     openingWork = null;
     if (vectorTimer!=null && typeof clearTimeout==='function') clearTimeout(vectorTimer);
@@ -2195,20 +2198,16 @@ function rememberSettledRecallLog(logId) {
     }
 }
 
+function currentJudgeProse(ctx, entry, settings = getSettings()) {
+    const row = ctx?.chat?.[entry?.floor];
+    if (!entry?.replyStamp || ctx?.chatId !== entry.chatId || !canReadRealtimeReply(row, true)) return '';
+    const prose = extractQueryFloorText(row, currentStoryFilter(settings), entry.floor).text.trim();
+    return memoryLogStore.matchesJudgeReply(entry, ctx.chat, logFloorStamp, prose) ? prose : '';
+}
+
 function resolveLiveReplyProseForLog(ctx, entry, settings = getSettings()) {
-    const fallback = String(entry?.replyExcerpt || '').trim();
-    if (!ctx || !Array.isArray(ctx.chat) || !Number.isInteger(entry?.floor)) {
-        return fallback;
-    }
-    // Replaying a log must not evaluate a different selected swipe.
-    if (entry.branch && (!entry.replyStamp || !memoryLogStore?.matchesBranch?.(entry, ctx.chat, logFloorStamp))) return fallback;
-    const msg = ctx.chat[entry.floor];
-    if (!msg || msg.is_user) return fallback;
-    const raw = rowData(msg).text;
-    if (!String(raw).trim()) return fallback;
-    const extracted = extractQueryFloorText({ is_user: false, mes: raw }, currentStoryFilter(settings), entry.floor);
-    const prose = String(extracted?.text || '').trim();
-    return prose || fallback;
+    // Manual replay may use the original snapshot even after switching swipes.
+    return currentJudgeProse(ctx, entry, settings) || String(entry?.replyFull || entry?.replyExcerpt || '').trim();
 }
 
 function resolvePendingRecallTarget(ctx, captured, rawCandidateIdx = null, { requireChangedStamp = false } = {}) {
@@ -2221,9 +2220,9 @@ function resolvePendingRecallTarget(ctx, captured, rawCandidateIdx = null, { req
     const isValidAssistantFloor = (idx) => {
         if (!Number.isInteger(idx) || idx < 0 || idx >= ctx.chat.length) return false;
         const msg = ctx.chat[idx];
-        if (!msg || msg.is_user || msg.is_system) return false;
-        const raw = rowData(msg).text;
-        if (!String(raw).trim()) return false;
+        // A streaming ENDED can precede RECEIVED with just a placeholder.
+        // Leave the pending log for the actual answer.
+        if (!isOpeningResponse(msg) || msg.is_system) return false;
         if (requireChangedStamp && captured.beforeFloorStamp && idx === captured.expectedFloor) {
             if (floorStamp(msg) === captured.beforeFloorStamp) return false;
         }
@@ -2251,36 +2250,77 @@ function resolvePendingRecallTarget(ctx, captured, rawCandidateIdx = null, { req
     return null;
 }
 
-function queueDeferredAutoJudge(chatId, logId, reason = '任务占线') {
+function markAutoJudge(chatId, logId, code, issue = false) {
+    if (!memoryLogStore?.setAutoJudgeStatus?.(chatId,logId,code)) return;
+    const entry = memoryLogStore.getEntry(chatId,logId);
+    traceFlow(code,entry.floor,{},issue,chatId);
+    if (chatId === currentChatId()) refreshMemoryPanel();
+}
+
+function cancelJudgeWake() {
+    if (judgeWakeTimer != null && typeof clearTimeout === 'function') clearTimeout(judgeWakeTimer);
+    judgeWakeTimer = null;
+}
+
+function clearDeferredAutoJudge() {
+    cancelJudgeWake();
+    for (const queue of [deferredAutoJudgeLogs,queuedAutoJudgeLogs]) {
+        for (const {chatId,logId} of queue.values()) markAutoJudge(chatId,logId,'judgeInterrupted');
+        queue.clear();
+    }
+    lastAutoJudgeNote = '';
+}
+
+// A host can drop a busy-change event. Recheck locally, never resend a
+// provider request. A hidden/paused client is woken by resumeRecovery.
+function scheduleJudgeWake() {
+    if (judgeWakeTimer != null || !deferredAutoJudgeLogs.size || backgroundSuspended() || linkedStages.size ||
+        typeof setTimeout !== 'function') return;
+    judgeWakeTimer = setTimeout(() => {
+        judgeWakeTimer = null;
+        if (!deferredAutoJudgeLogs.size || backgroundSuspended()) return;
+        drainDeferredSilentJobs();
+        drainDeferredAutoJudge();
+    }, 1000);
+    judgeWakeTimer?.unref?.();
+}
+
+function queueDeferredAutoJudge(chatId, logId, code = 'judgeBusy') {
     if (!chatId || !logId) return;
     const key = `${chatId}:${logId}`;
     deferredAutoJudgeLogs.set(key, { chatId, logId });
     if (deferredAutoJudgeLogs.size > 12) {
-        const oldest = deferredAutoJudgeLogs.keys().next().value;
-        if (oldest) deferredAutoJudgeLogs.delete(oldest);
+        const [oldest, item] = deferredAutoJudgeLogs.entries().next().value;
+        deferredAutoJudgeLogs.delete(oldest);
+        markAutoJudge(item.chatId, item.logId, 'judgeDropped', true);
     }
+    const reason = code === 'judgeLinked' ? '等待归档或写作分析' : code === 'judgePaused' ? '后台暂缓' : '其他任务运行中';
     lastAutoJudgeNote = `${reason}，已排队等待空闲后自动 AI 评分（队列 ${deferredAutoJudgeLogs.size} 条）…`;
-    refreshMemoryPanel();
+    markAutoJudge(chatId, logId, code);
+    scheduleJudgeWake();
 }
 
 function drainDeferredAutoJudge() {
     if (!deferredAutoJudgeLogs.size) return;
     const s = getSettings();
-    if (!s.enabled || !s.autoJudgeRecall || analysisProvider(s).config.mode === 'tavern') {
-        deferredAutoJudgeLogs.clear();
+    if (!s.enabled || !s.autoJudgeRecall) {
+        clearDeferredAutoJudge();
         return;
     }
     const ctx = getContext();
     const cid = currentChatId();
-    if (!cid || judgeDeferred(cid) || backfillJob || recallJudgeJob || rubyBusy(cid) || detectTransAmPresence(ctx, globalThis).busy) return;
-    for (const [key, item] of [...deferredAutoJudgeLogs.entries()]) {
-        if (item.chatId !== cid) {
-            deferredAutoJudgeLogs.delete(key);
-            continue;
-        }
-        deferredAutoJudgeLogs.delete(key);
-        enqueueAutoRecallJudge(item.chatId, item.logId);
+    if (!cid || judgeDeferred(cid) || backfillJob || recallJudgeJob || rubyBusy(cid) || detectTransAmPresence(ctx, globalThis).busy) {
+        scheduleJudgeWake();
         return;
+    }
+    // Hand the whole batch to the serial worker. A stale or manually rated
+    // first item must not strand every later turn.
+    cancelJudgeWake();
+    const pending = [...deferredAutoJudgeLogs.values()];
+    deferredAutoJudgeLogs.clear();
+    lastAutoJudgeNote = '';
+    for (const item of pending) {
+        if (item.chatId === cid) enqueueAutoRecallJudge(cid, item.logId);
     }
 }
 
@@ -2336,6 +2376,30 @@ function persistFallbackRecall(captured) {
     });
 }
 
+// Bind the actual reply independently of graph extraction or local storage
+// failures. Only the serial worker may send a score request, after ingest.
+function bindRecallReply(ctx, captured, floor) {
+    if (!captured?.recallLogId || captured.chatId !== ctx.chatId || !getSettings().enabled) return;
+    const msg = ctx.chat[floor];
+    const prose = extractQueryFloorText(msg, currentStoryFilter(), floor).text.trim();
+    const entry = prose && memoryLogStore?.attachReply(ctx.chatId, captured.recallLogId, prose, {
+        chat:ctx.chat, floor, stamp:logFloorStamp
+    });
+    captured.replySettled = true;
+    captured.replyVerified = entry?.deliveryStatus === 'sent';
+    return {prose, bound:Boolean(entry?.replyStamp)};
+}
+
+function finishRecallReply(captured) {
+    const id = captured?.recallLogId;
+    if (!id || !captured.replySettled || settledRecallLogIds.has(id) ||
+        captured.chatId !== currentChatId() || captured.chatId !== activeGraphChatId) return;
+    rememberSettledRecallLog(id);
+    const settings = getSettings();
+    if (settings.enabled && settings.autoJudgeRecall === true) enqueueAutoRecallJudge(captured.chatId, id);
+    else refreshMemoryPanel();
+}
+
 function settlePendingRecallFallback(sourceEvent, rawCandidateIdx = null) {
     const captured = pendingRecallContext;
     if (!captured || captured.replySettled) return false;
@@ -2347,24 +2411,9 @@ function settlePendingRecallFallback(sourceEvent, rawCandidateIdx = null) {
     const matchedFloor = resolvePendingRecallTarget(ctx, captured, rawCandidateIdx, { requireChangedStamp: true });
     if (matchedFloor === null) return false;
 
-    const msg = ctx.chat[matchedFloor];
-    const messageText = rowData(msg).text;
-    const extracted = extractQueryFloorText({ is_user: false, mes: messageText }, currentStoryFilter(s), matchedFloor);
-    const prose = extracted?.text || '';
-    captured.replySettled = true;
-    if (captured.recallLogId && prose) {
-        const entry = memoryLogStore?.attachReply(chatId, captured.recallLogId, prose, { chat: ctx.chat, floor: matchedFloor, stamp: logFloorStamp });
-        captured.replyVerified = entry?.deliveryStatus === 'sent';
-    }
-    if (captured.recallLogId && !settledRecallLogIds.has(captured.recallLogId)) {
-        rememberSettledRecallLog(captured.recallLogId);
-        if (s.autoJudgeRecall === true) {
-            log(`回复落定兜底触发（${sourceEvent}，#${matchedFloor}楼）→ 自动 AI 评分`);
-            enqueueAutoRecallJudge(chatId, captured.recallLogId);
-        } else {
-            refreshMemoryPanel();
-        }
-    }
+    log(`回复落定兜底触发（${sourceEvent}，#${matchedFloor}楼）`);
+    bindRecallReply(ctx,captured,matchedFloor);
+    finishRecallReply(captured);
     return true;
 }
 
@@ -2379,21 +2428,22 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
     const ctx = getContext();
     const otherJudgeRunning = Boolean(recallJudgeJob && (!ownedJob || recallJudgeJob !== ownedJob));
     if (isAuto && (backfillJob || otherJudgeRunning || detectTransAmPresence(ctx, globalThis).busy || currentChatId() !== cid)) {
-        if (currentChatId() === cid) {
-            const busyReason = detectTransAmPresence(ctx, globalThis).busy ? '三红总结忙碌中' : '其他任务运行中';
-            queueDeferredAutoJudge(cid, logId, busyReason);
-        }
+        if (currentChatId() === cid) queueDeferredAutoJudge(cid, logId);
         return null;
     }
     const liveSettings = getSettings();
     const {kind, config:cfg} = analysisProvider(liveSettings);
     const modelLbl = judgeModelLabel(cfg);
-    const liveReplyText = currentChatId() === cid
-        ? resolveLiveReplyProseForLog(ctx, entry, liveSettings)
-        : String(entry.replyExcerpt || '').trim();
+    const liveReplyText = isAuto ? currentJudgeProse(ctx, entry, liveSettings)
+        : resolveLiveReplyProseForLog(ctx, entry, liveSettings);
+    if (isAuto && !liveReplyText) {
+        markAutoJudge(cid, logId, entry.replyStamp ? 'judgeStale' : 'judgeNoBody', true);
+        return null;
+    }
     if (liveReplyText && (!entry.replyExcerpt || liveReplyText.length > entry.replyExcerpt.length)) {
         memoryLogStore.attachReply(cid, logId, liveReplyText);
     }
+    if (isAuto) traceFlow('judge',entry.floor);
     memoryLogStore.saveAiEval(cid, logId, { status: 'pending', model: modelLbl });
     refreshMemoryPanel();
     try {
@@ -2402,21 +2452,20 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
             customSystemPrefix: cfg.customSystemPrefix
         });
         const prompt = buildRecallJudgePrompt(entry, { replyText: liveReplyText });
-        const raw = await traceApiCall('召回评分', ctx, diagnostics => boundedTurnWait(generateSummary(cfg, {
-            kind,
-            systemPrompt: sys,
-            prompt,
-            diagnostics,
-            responseLength: 1024,
-            signal,
-            timeoutMs: 120000
-        }, ctx), 120000, signal, () => ownedJob?.controller?.abort()), entry.floor);
-        if (signal?.aborted || (isAuto && (currentChatId() !== cid ||
-            (entry.branch && !memoryLogStore.matchesBranch(entry,getContext()?.chat,logFloorStamp))))) {
+        const parsed = await traceApiCall('召回评分', ctx, async diagnostics => {
+            const raw = await boundedTurnWait(generateSummary(cfg, {
+                kind, systemPrompt: sys, prompt, diagnostics, requireComplete: true,
+                responseLength: 1024, signal, timeoutMs: 120000
+            }, ctx), 120000, signal, () => ownedJob?.controller?.abort());
+            diagnostics.responseChars = raw?.length;
+            diagnostics.decoding = true;
+            return parseRecallJudgeResponse(raw, entry, { model: modelLbl });
+        }, entry.floor);
+        if (signal?.aborted || (isAuto && !currentJudgeProse(getContext(),entry))) {
             memoryLogStore.saveAiEval(cid,logId,null);
+            if (isAuto) markAutoJudge(cid, logId, signal?.aborted ? 'judgeInterrupted' : 'judgeStale', true);
             return null;
         }
-        const parsed = parseRecallJudgeResponse(raw, entry, { model: modelLbl });
         const saved = memoryLogStore.saveAiEval(cid, logId, parsed);
         if (saved && getSettings().autoApplyJudgeFeedback !== false) {
             try {
@@ -2429,18 +2478,22 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
         refreshMemoryPanel();
         return saved;
     } catch (err) {
-        if (signal?.aborted || err?.name === 'AbortError') {
+        const timeout = err?.code === 'TURN_TIMEOUT' || err?.code === 'TIMEOUT' || err?.name === 'TimeoutError';
+        if (!timeout && (signal?.aborted || err?.name === 'AbortError')) {
             memoryLogStore.saveAiEval(cid, logId, entry.aiEval?.status === 'done' ? entry.aiEval : null);
+            if (isAuto) markAutoJudge(cid,logId,'judgeInterrupted');
             refreshMemoryPanel();
             return null;
         }
+        const reason = timeout ? '评分请求超时，结果未知，请核实后重试' : err?.message || String(err);
         memoryLogStore.saveAiEval(cid, logId, {
             status: 'error',
-            error: err?.message || String(err),
+            error: reason,
             model: modelLbl
         });
-        if (isAuto) {
-            lastAutoJudgeNote = `自动 AI 评分失败：${err?.message || String(err)}`;
+        if (timeout) traceFlow('judgeTimeout',entry.floor,{},true,cid);
+        if (isAuto && currentChatId() === cid) {
+            lastAutoJudgeNote = `自动 AI 评分失败：${reason}`;
         }
         refreshMemoryPanel();
         if (!isAuto) throw err;
@@ -2451,47 +2504,61 @@ async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = fal
 
 function enqueueAutoRecallJudge(chatId, logId) {
     if (!chatId || !logId) return;
-    if (memoryLogStore?.getEntry?.(chatId, logId)?.recallSkipped) return;
-    if (judgeDeferred(chatId)) {
-        queueDeferredAutoJudge(chatId,logId,'等待归档或写作分析');
+    const key = chatId + ':' + logId;
+    if (queuedAutoJudgeLogs.has(key) || recallJudgeJob?.currentLogId === logId) return;
+    const entry = memoryLogStore?.getEntry?.(chatId, logId);
+    if (!entry || entry.recallSkipped || isRecallEntryAlreadyRated(entry)) return;
+    if (!entry.replyStamp) {
+        markAutoJudge(chatId,logId,'judgeNoBody',true);
         return;
     }
+    if (judgeDeferred(chatId)) {
+        queueDeferredAutoJudge(chatId,logId,backgroundSuspended() ? 'judgePaused' : 'judgeLinked');
+        return;
+    }
+    const ticket = {chatId,logId};
+    queuedAutoJudgeLogs.set(key,ticket);
+    markAutoJudge(chatId, logId, 'judgeQueued');
     queueTurnTask(chatId, 'judge', async () => {
+        if (queuedAutoJudgeLogs.get(key) !== ticket) return;
+        queuedAutoJudgeLogs.delete(key);
         if (judgeDeferred(chatId)) {
-            queueDeferredAutoJudge(chatId,logId,'等待归档或写作分析');
+            queueDeferredAutoJudge(chatId,logId,backgroundSuspended() ? 'judgePaused' : 'judgeLinked');
             return;
         }
         const s = getSettings();
         if (!s.enabled || !s.autoJudgeRecall) {
             lastAutoJudgeNote = '';
+            markAutoJudge(chatId, logId, 'judgeInterrupted');
             return;
         }
         if (analysisProvider(s).config.mode === 'tavern' || inheritPaused(s)) {
             lastAutoJudgeNote = inheritPaused(s) ? '共用的建图接口暂不可用，已跳过自动评分。' :
                 '当前使用酒馆主模型，仅支持手动评分。自动评分请在记忆分析接口选择副模型。';
-            refreshMemoryPanel();
+            markAutoJudge(chatId, logId, inheritPaused(s) ? 'judgeHeld' : 'judgeMain', true);
             return;
         }
         const ctx = getContext();
         if (currentChatId() !== chatId) return;
         const existing = memoryLogStore?.getEntry?.(chatId, logId);
-        if (!existing || existing.kind !== 'recall' || existing.recallSkipped || isRecallEntryAlreadyRated(existing) || failedTail(chatId)) return;
-        if (existing.branch && !memoryLogStore.matchesBranch(existing,ctx.chat,logFloorStamp)) return;
+        // The judge uses the pre-generation recall snapshot and the selected
+        // reply, not newly extracted facts. A graph failure cannot veto it.
+        if (!existing || existing.kind !== 'recall' || existing.recallSkipped || isRecallEntryAlreadyRated(existing)) return;
         const taBusy = detectTransAmPresence(ctx, globalThis).busy || rubyBusy(chatId);
         if (backfillJob || recallJudgeJob || taBusy) {
-            const reason = taBusy ? '三红总结忙碌中' : (backfillJob ? '记忆回填运行中' : '已有评分任务运行中');
-            queueDeferredAutoJudge(chatId, logId, reason);
+            queueDeferredAutoJudge(chatId, logId, taBusy ? 'judgeLinked' : 'judgeBusy');
             return;
         }
-        deferredAutoJudgeLogs.delete(`${chatId}:${logId}`);
+        deferredAutoJudgeLogs.delete(key);
         lastAutoJudgeNote = '';
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
         const job = recallJudgeJob = { chatId, stop: false, controller, total: 1, done: 0, currentLogId: logId, progress: '正在后台 AI 评分…', isAuto: true };
         refreshMemoryPanel();
         try {
-            traceFlow('judge',existing.floor);
             const judged = await runRecallJudgeSingle(chatId, logId, { signal: controller?.signal, isAuto: true, ownedJob: job });
-            if (currentChatId()===chatId) traceFlow(judged?'rated':'judgeFailed',existing.floor,{},!judged);
+            if (currentChatId()===chatId && (judged || memoryLogStore.getEntry(chatId,logId)?.aiEval?.status === 'error')) {
+                traceFlow(judged?'rated':'judgeFailed',existing.floor,{},!judged);
+            }
         } finally {
             if (recallJudgeJob === job) { recallJudgeJob = null; notifyTurnWaiters(); drainDeferredSilentJobs(); }
             refreshMemoryPanel();
@@ -2499,6 +2566,8 @@ function enqueueAutoRecallJudge(chatId, logId) {
         }
     }).catch((err) => {
         log('自动召回评分队列异常:', err?.message || err);
+        markAutoJudge(chatId,logId,'judgeInterrupted',true);
+        if (currentChatId() !== chatId) return;
         lastAutoJudgeNote = `自动 AI 评分队列异常：${err?.message || String(err)}`;
         refreshMemoryPanel();
     });
@@ -2926,7 +2995,7 @@ async function applyFeedbackFromRecallEntry(chatId, entry, { source = 'ai_judge'
         const live = memoryLogStore.getEntry(chatId, entry.id);
         return live?.aiEval?.status === 'done' && live.aiEval.evaluatedAt === entry.aiEval.evaluatedAt &&
             live.branch === entry.branch && live.replyStamp === entry.replyStamp &&
-            memoryLogStore.matchesBranch(live, chat, logFloorStamp) ? live : null;
+            currentJudgeProse(getContext(),live) ? live : null;
     };
 
     // Read the applied verdict inside the same queue as the graph write.
@@ -3104,6 +3173,11 @@ function normalizeVectorTimeoutMs(value) {
 function getSettings() {
     if (activeDuringProviderSave) return activeDuringProviderSave;
     const settings = extension_settings[EXTENSION_NAME] ||= { ...defaultSettings };
+    // Keep the checkbox and the strict opt-in used by the worker in sync
+    // when an older host serialized this flag as a string.
+    if (typeof settings.autoJudgeRecall !== 'boolean') {
+        settings.autoJudgeRecall = [1,'1','true'].includes(settings.autoJudgeRecall);
+    }
     // The next settings save persists this cleanup without writing on startup.
     if (Object.hasOwn(settings, 'uiLayout')) delete settings.uiLayout;
     if (!settings.analysisApi) {
@@ -8399,8 +8473,7 @@ const wandActions = {
         if (patch.enabled === false) pauseRealtimeBuild();
         if (patch.realtimeBuildMode === 'inline') abortSilentJobsForChat();
         if (patch.autoJudgeRecall === false) {
-            deferredAutoJudgeLogs.clear();
-            lastAutoJudgeNote = '';
+            clearDeferredAutoJudge();
         }
         for (const key of allowed) {
             if (patch[key] !== undefined) {
@@ -9589,7 +9662,6 @@ const wandActions = {
             abortSilentJobsForChat(chatId);
             interruptedTurns.clear();
             staleInline.clear();
-            deferredAutoJudgeLogs.clear();
             for (const [key,item] of failedSilentJobs) if (item.chatId===chatId) failedSilentJobs.delete(key);
             try { globalThis.localStorage?.removeItem(receiptKey(chatId)); } catch { /* storage restricted */ }
             graph.deserialize({});
@@ -9809,9 +9881,8 @@ const wandActions = {
         const cid = currentChatId();
         if (!cid || !memoryLogStore) return false;
         const ok = memoryLogStore.clearChat(cid);
-        deferredAutoJudgeLogs.clear();
+        clearDeferredAutoJudge();
         settledRecallLogIds.clear();
-        lastAutoJudgeNote = '';
         refreshMemoryPanel();
         return ok;
     },
@@ -10605,9 +10676,7 @@ jQuery(async () => {
                 abortSilentJobsForChat();
                 interruptedTurns.clear();
                 staleInline.clear();
-                deferredAutoJudgeLogs.clear();
                 settledRecallLogIds.clear();
-                lastAutoJudgeNote = '';
                 activeGraphChatId = '';
                 profileCache = null;
                 activeGraphRevision = 0;
@@ -10691,6 +10760,15 @@ jQuery(async () => {
 
         if (event_types.MESSAGE_RECEIVED) {
             ingestReply = async (ctx, messageIndex, capturedRecall, batch = null) => {
+                const epoch = turnQueueEpoch;
+                const reply = bindRecallReply(ctx,capturedRecall,messageIndex);
+                try {
+                    await ingestTurnGraph(ctx, messageIndex, capturedRecall, batch, reply);
+                } finally {
+                    if (epoch === turnQueueEpoch) finishRecallReply(capturedRecall);
+                }
+            };
+            const ingestTurnGraph = async (ctx, messageIndex, capturedRecall, batch, reply) => {
                 const opening = batch && messageIndex === 0;
                 const chatId = ctx.chatId;
                 const msg = ctx.chat[messageIndex];
@@ -10698,7 +10776,6 @@ jQuery(async () => {
                 if (!messageText) return;
                 captureGeneratedSwipe(capturedRecall, messageIndex, msg.swipe_id ?? 0);
                 initFloorSwipeMap(ctx.chat);
-                let pendingAutoJudgeLogId = '';
                 let needSilentFallback = false;
                 let appearingUnseededNpcs = [];
                 let refusedGrantObjects = [];
@@ -10787,24 +10864,9 @@ jQuery(async () => {
                     if (liveSettings.enabled &&
                         capturedRecall &&
                         capturedRecall.chatId === chatId) {
-                        const extracted = extractQueryFloorText({ is_user: false, mes: messageText }, currentStoryFilter(liveSettings), messageIndex);
-                        const prose = extracted?.text || '';
-                        let delivered = !memoryLogStore;
-                        if (capturedRecall.recallLogId && prose) {
-                            const attached = memoryLogStore?.attachReply(chatId, capturedRecall.recallLogId, prose, {
-                                chat: ctx.chat, floor: messageIndex, stamp: logFloorStamp
-                            });
-                            if (attached?.replyStamp) {
-                                delivered = attached.deliveryStatus === 'sent';
-                                if (recordCompletedRecall(ctx,capturedRecall,messageIndex,delivered)) changed = true;
-                            }
-                        }
-                        if (capturedRecall.recallLogId && !settledRecallLogIds.has(capturedRecall.recallLogId)) {
-                            rememberSettledRecallLog(capturedRecall.recallLogId);
-                            if (liveSettings.autoJudgeRecall === true) {
-                                pendingAutoJudgeLogId = capturedRecall.recallLogId;
-                            }
-                        }
+                        const prose = reply?.prose ?? extractQueryFloorText(msg,currentStoryFilter(liveSettings),messageIndex).text;
+                        const delivered = !memoryLogStore || capturedRecall.replyVerified;
+                        if (reply?.bound && recordCompletedRecall(ctx,capturedRecall,messageIndex,delivered)) changed = true;
                         if (delivered && prose && capturedRecall.injectedFactsByNpc?.size && typeof graph.detectMentionedFactIds === 'function' && typeof graph.recordRecallUsage === 'function') {
                             let targetNpc = '';
                             if (!capturedRecall.isSceneMode) {
@@ -10871,7 +10933,6 @@ jQuery(async () => {
                         }
                     }
                 }
-                if (pendingAutoJudgeLogId) enqueueAutoRecallJudge(chatId, pendingAutoJudgeLogId);
                 if (!opening && postRec.ok) lastSettledReply = postRec.live;
             };
             if (event_types.MESSAGE_SENT) {

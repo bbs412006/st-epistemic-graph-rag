@@ -482,6 +482,10 @@ function rowKey(row, stamp) {
     return row ? String(row.swipe_id ?? 0) + ':' + stamp(row) : '';
 }
 
+function replyIdentity(row) {
+    return JSON.stringify([row.swipe_id ?? 0, row.name ?? '']);
+}
+
 function branchKeys(chat, count, stamp) {
     let hash = 2166136261;
     const keys = [String(hash)];
@@ -617,6 +621,12 @@ const flowLabels = {
     conflict:'版本冲突 · 暂停写入', profile:'人物档案已更新', unchanged:'资料无变化', waitBook:'世界书未就绪 · 保留待办',
     noMatch:'本次世界书未匹配 · 后续可复核', fallback:'分析不可用 · 已用本地规则', checkProfile:'核对人物档案',
     judge:'开始召回评分', rated:'召回评分完成', judgeFailed:'评分失败 · 不影响正文',
+    judgeQueued:'自动评分已排队', judgeLinked:'自动评分等待三红或 RUBY 结束',
+    judgePaused:'自动评分等待后台恢复', judgeBusy:'自动评分等待其他任务结束',
+    judgeMain:'分析使用酒馆主模型 · 仅支持手动评分', judgeHeld:'共用建图连接已暂停 · 请检查接口',
+    judgeStale:'正文或分支已变化 · 已停止本次自动评分', judgeNoBody:'未绑定有效正文 · 未自动评分',
+    judgeDropped:'待评队列已满 · 请手动评分', judgeInterrupted:'自动评分已中断 · 可手动评分',
+    judgeTimeout:'评分请求超时 · 结果未知，请核实后重试',
     archive:'三红归档开始', archived:'三红归档完成', skipped:'本轮无需归档', review:'约定与伏笔已核对',
     ruby:'RUBY 开始分析', rubyDone:'RUBY 分析完成', rubySkip:'未采用 RUBY 建议', archiveFailed:'三红归档未完成',
     deleted:'删楼已重算', edited:'编辑后重核', swipe:'更换候选', repaired:'补缺完成', backfill:'历史补缺',
@@ -691,6 +701,13 @@ export function createMemoryLogStore({
                 });
             }
             const restored = out.at(-1);
+            if (restored.kind === 'recall' && (restored.aiEval?.status === 'pending' ||
+                ['judgeQueued','judgeLinked','judgePaused','judgeBusy'].includes(restored.autoJudgeStatus))) {
+                // A reload cannot resume a live provider call. Do not charge
+                // for it twice or leave a permanent "running" indicator.
+                if (restored.aiEval?.status === 'pending') restored.aiEval = null;
+                restored.autoJudgeStatus = 'judgeInterrupted';
+            }
             if (restored.traceVersion === 2 && restored.deliveryStatus === 'selected') {
                 setDelivery(restored, 'unverified');
             }
@@ -786,6 +803,7 @@ export function createMemoryLogStore({
     function copyEntry(entry) {
         return {
             ...entry,
+            ...(entry.autoJudgeStatus && {autoJudgeNote: flowLabels[entry.autoJudgeStatus] || ''}),
             ...(entry.stats && {stats:{...entry.stats}}),
             // 1.7.0/1.7.1 formatted names into these operation titles. Keep
             // the stored record, quotations and actual request snapshots intact.
@@ -955,6 +973,17 @@ export function createMemoryLogStore({
             return Boolean(entry?.branch && Array.isArray(chat) && entry.floor <= chat.length &&
                 matchesBranch(entry, chat, branchKeys(chat, entry.floor, stamp), stamp));
         },
+        // Scoring consumes the filtered story. A late recap/status rewrite
+        // may change the raw reply key, never the preceding branch, author,
+        // selected swipe or even one character of the full evaluated prose.
+        // Keep the stricter raw match for recall counts and matrix links.
+        matchesJudgeReply(entry, chat, stamp, prose) {
+            const row = chat?.[entry?.floor];
+            if (!row || row.is_user || !entry.branch || !entry.replyStamp || !prose ||
+                entry.deliveryStatus === 'failed' || prose !== (entry.replyFull || entry.replyExcerpt)) return false;
+            if (entry.replyIdentity !== replyIdentity(row) && entry.replyStamp !== rowKey(row, stamp)) return false;
+            return entry.branch === branchKeys(chat, entry.floor, stamp)[entry.floor];
+        },
         getMatrixLogState(chatId, chat, stamp, graph, maxFloor = Infinity) {
             return Array.isArray(chat) ? matrixLogState(loadChat(chatId), chat, stamp, graph, maxFloor) : null;
         },
@@ -1033,6 +1062,7 @@ export function createMemoryLogStore({
                 const key = rowKey(chat[floor], stamp);
                 if (target.replyStamp && target.replyStamp !== key) return null;
                 target.replyStamp = key;
+                target.replyIdentity = replyIdentity(chat[floor]);
             }
             if (target.deliveryStatus === 'selected') setDelivery(target, 'unverified');
             target.replyExcerpt = clipped;
@@ -1045,6 +1075,16 @@ export function createMemoryLogStore({
             return target;
         },
 
+        setAutoJudgeStatus(chatId, logId, code) {
+            const list = loadChat(chatId);
+            const entry = list.find(e => e.id === logId && e.kind === 'recall');
+            if (!entry || entry.aiEval?.status === 'done' || entry.autoJudgeStatus === code) return false;
+            if (code) entry.autoJudgeStatus = code;
+            else delete entry.autoJudgeStatus;
+            encoded.delete(entry);
+            persistChat(chatId, list);
+            return true;
+        },
         saveAiEval(chatId, logId, evalPayload) {
             const cid = String(chatId || '').trim();
             if (!cid || !logId) return null;
@@ -1052,6 +1092,7 @@ export function createMemoryLogStore({
             const target = list.find(e => e.id === logId && e.kind === 'recall');
             if (!target) return null;
             target.aiEval = normalizeAiEval(evalPayload, now());
+            delete target.autoJudgeStatus;
             encoded.delete(target);
             persistChat(cid, list);
             return this.getEntry(cid, logId);

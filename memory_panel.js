@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '2.0.3';
+const PANEL_VERSION = '2.0.4';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -6367,7 +6367,7 @@ function renderLogBody(entry, judgeBusy) {
     } else if (!entry.recallSkipped) {
         aiBoxHtml = `<div class="egm-ai-eval-box is-idle">
           <div class="egm-ai-eval-head">
-            <span class="egm-hint-text" style="margin:0;">尚未 AI 评分${runnerUpsCount ? `（已快照 ${runnerUpsCount} 条落选候选供漏检分析）` : ''}${entry.replyExcerpt ? ' · 已附正文回复' : ''}</span>
+            <span class="egm-hint-text" style="margin:0;">${entry.autoJudgeNote ? escapeHtml(entry.autoJudgeNote) : '尚未 AI 评分'}${runnerUpsCount ? `（已快照 ${runnerUpsCount} 条落选候选供漏检分析）` : ''}${entry.replyExcerpt ? ' · 已附正文回复' : ''}</span>
             <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="judgeLog" data-log-id="${escapeHtml(entry.id)}" ${judgeBusy ? 'disabled' : ''}>AI 评分</button>
           </div>
         </div>`;
