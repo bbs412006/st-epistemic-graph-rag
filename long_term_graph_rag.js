@@ -1,3 +1,4 @@
+import { evidenceAtFloor } from './floor_evidence.js';
 import { abilityNames, isGenericTitleAlias, normalizeStoryTime, parseStoryDayKey, sourceStamp, splitBalancedSentences, words } from './graph_primitives.js';
 import { bindPersona, isPersonaReference, personaIdAtFloor, resolvePersonaId } from './persona_identity.js';
 import { grantPersonaKnowledge } from './persona_knowledge.js';
@@ -598,11 +599,16 @@ export class LongTermEpistemicGraph {
     restrictSceneDetails(...args) { return sceneVisibility.restrictSceneDetails(this, ...args); }
 
 
+    floorEvidence(floor, known, details) { return evidenceAtFloor(this,floor,known,details); }
+
     isCoveredFloor(floor, message, sourceChat = []) {
         if (!Number.isInteger(floor) || !this.coveredFloors.has(floor)) return false;
         const source = sourceChat[floor] ?? message;
-        return !!source && floorStamp(source) === this.coveredFloors.get(floor);
-    }    sanitizeChatHistoryForNpc(...args) { return sceneVisibility.sanitizeChatHistoryForNpc(this, ...args); }
+        if (!source || floorStamp(source) !== this.coveredFloors.get(floor)) return false;
+        const owner=source.is_user && sourceChat[floor+1] && !sourceChat[floor+1].is_user ? floor+1 : floor;
+        return !this.floorEvidence(owner).preserve;
+    }
+    sanitizeChatHistoryForNpc(...args) { return sceneVisibility.sanitizeChatHistoryForNpc(this, ...args); }
 
     // Rollback, selection of a swipe, deletion, truncation and dependent evidence.
     rebuildDerivedIndexes() { return branchRecovery.rebuildDerivedIndexes(this); }

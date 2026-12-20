@@ -7,6 +7,30 @@ import { wakeNpcThreads } from './narrative_threads.js';
 import { redundantEvidence } from './memory_equivalence.js';
 
 
+// In a broad recap, a burst of similarly labelled details from one
+// event should not always lead. Promote one comparably relevant independent
+// account, retaining the original lead and the same bounded MMR pool.
+function overviewLead(pool, query, visible, selfNames) {
+    if (pool.length < 4 || !/(?:全部|所有|梳理|汇总|整理|全貌|复盘|来龙去脉|总体|综述|recap|overview|summari[zs]e)/iu.test(query)) return 0;
+    const top = pool[0], event = visible.get(top.factId)?.fact?.eventId;
+    if (!event || !top.score || top.scoreBreakdown?.focusedPath) return 0;
+    const labels = [...new Set(top.entities.slice(0,32).map(e=>e.toLowerCase()))]
+        .filter(e=>e.length >= 2 && !selfNames.has(e) && containsLabel(query,e));
+    const anchors = labels.filter(e=>!labels.some(other=>other!==e && other.includes(e)));
+    if (anchors.length < 2) return 0;
+    const relevant = pool.slice(0,32).filter(c=>c.score >= top.score * .85 &&
+        anchors.filter(e=>containsLabel(c.effectiveText.toLowerCase(),e)).length >= 2);
+    if (relevant.filter(c=>visible.get(c.factId)?.fact?.eventId === event).length < 3) return 0;
+    const independent = relevant.find(c => {
+        const source = visible.get(c.factId);
+        return source?.fact?.eventId && source.fact.eventId !== event && !source.edge.distortedContent &&
+            ['ACTOR','WITNESS'].includes(c.sourceType);
+    });
+    if (!independent) return 0;
+    independent.scoreBreakdown.overviewLead = true;
+    return pool.indexOf(independent);
+}
+
 /**
  * 核心：受角色知情边界严格限制的混合 GraphRAG 检索（含 2-Hop 与失真边向量）
  */
@@ -402,6 +426,7 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
     // 阶段 1 - ② MMR 多样性去重选取（候选池 = Top-3 事件段内增益事实 ∪ 全局直接 Top-3K）
     const sortedSeeds = rOpts.mmr
         ? selectWithMMR(seedPool, {
+            leadIndex: overviewLead(seedPool, topicQuery, visible, selfNames),
             topK,
             visible,
             embedder: graph.embedder,

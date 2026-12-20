@@ -69,6 +69,7 @@ export function syncHaroBridgeState() {
             return floors.every(floor=>{
                 if (!Number.isInteger(floor) || !ctx.chat?.[floor]) return false;
                 if (ctx.chat[floor].is_user) return true;
+                if (graph.floorEvidence?.(floor).gap) return false;
                 const current=realtimeEventAt(graph,floor);
                 if (!graph.isCoveredFloor(floor,ctx.chat[floor],ctx.chat) &&
                     !turnEvidence(rowData(ctx.chat[floor]).text,floor).prose) return false;

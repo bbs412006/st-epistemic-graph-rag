@@ -1,3 +1,4 @@
+import { validHolder } from './floor_evidence.js';
 // TRANS-AM uses this fingerprint to bind an archive entry to the selected chat swipe.
 import { GHOST_HIDE_META_KEY } from './ghost_hide.js';
 import { applyCommitmentChanges } from './commitment_extraction.js';
@@ -85,6 +86,13 @@ export function readTransAmCalendar(rawText, suggested = '') {
     // 时间线模块关闭或只剩摘要时，接受来源中实际存在的时间，拒绝模型自填的日期。
     const label = normalizeStoryTime(suggested, true);
     return time || (label && prose.includes(label) ? label : '');
+}
+
+// Preserve a tagged ordinal as a local anchor for relative promises only.
+// A preset's global calendar must never be replaced with a model placeholder.
+export function commitmentAnchor(raw) {
+    const matches=[...assistantSource(raw).matchAll(/<((?:ta|tw)_time)\b[^>]*>\s*(第\s*[〇零一二两三四五六七八九十百\d]+\s*[天日](?:[·\s][^<>\n]{1,24})?)\s*<\/\1\s*>/giu)];
+    return matches.length===1 ? matches[0][2].trim() : '';
 }
 
 const VALID_TAG_NAME_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_:.-]*$/u;
@@ -537,8 +545,35 @@ function withoutMarkupExamples(raw) {
 // Always remove private blocks before include tags or regex captures can
 // detach an inner story tag from its enclosing panel. The balanced matcher
 // also discards the tail of an unfinished panel, including on floor zero.
+function cleanDelimiters(raw) {
+    return normalizeTransAmTagsAndNotes(withoutMarkupExamples(String(raw ?? '')))
+        .replace(/<<((?:\/)?ta_(?:plan|zh|time))>>/gi,'<$1>');
+}
+
+// Never remove an unfinished plan automatically. A human can inspect a
+// separately bounded candidate. It is never input to generation or recall.
+function unfinishedPlan(raw) {
+    if (!/plan/i.test(raw)) return false;
+    const text=cleanDelimiters(raw);
+    return /<ta_plan\b[^<>]*>/i.test(text) && !/<\/ta_plan\s*>/i.test(text);
+}
+
+function candidateBody(raw,compiled,floor) {
+    const text=cleanDelimiters(raw);
+    if (!/^\s*<ta_plan\s*>/i.test(text) || /(?:<!--|```|<ta_(?:inner|npc_inner|user_record|mind)\b|<(?:think|thinking|private)\b)/i.test(text)) return '';
+    const tags=[...text.matchAll(/<\/?ta_(?:zh|plan)\b[^<>]*>/gi)];
+    if (tags.length!==3 || !/^<ta_zh\s*>$/i.test(tags[1][0]) || !/^<\/ta_zh\s*>$/i.test(tags[2][0])) return '';
+    const prefix=text.slice(tags[0].index+tags[0][0].length,tags[1].index);
+    if (/[<>]|标签示例|样例|示范|范文|草稿|example/i.test(prefix)) return '';
+    const block=text.slice(tags[1].index,tags[2].index+tags[2][0].length);
+    if (!/^<ta_zh\s*>\s*<ta_time>[^<>\r\n]{2,64}<\/ta_time>/i.test(block) ||
+        /<ta_(?:record|graph_delta|hub|choices|plan)\b/i.test(block)) return '';
+    const parsed=extractAssistantStoryText(block,compiled,floor);
+    return parsed.ok && parsed.text && hasStoryText(parsed.text) ? parsed.text.trim() : '';
+}
+
 function assistantSource(rawText, excludeTags = []) {
-    const text = normalizeTransAmTagsAndNotes(withoutMarkupExamples(String(rawText ?? '')))
+    const text = cleanDelimiters(rawText)
         // TRANS-AM uses [THINK] as a heading, not an opening [think] tag.
         // Only drop that heading inside a plan. Its outer block is still
         // excluded, including all remaining text if the closing tag is lost.
@@ -622,6 +657,10 @@ export function extractAssistantStoryText(rawText, filterOrCompiled = null, floo
 
     const input = assistantSource(rawText, compiled.excludeTags);
 
+    if (!hasStoryText(input) && unfinishedPlan(rawText)) {
+        return {ok:true,text:'',status:'unclosed_plan',reason:'计划块缺少 </ta_plan>，已隔离未闭合内容。请核对原楼后重新提取。',
+            segmentCount:0,matchedInclude:false,filterSignature:compiled.signature};
+    }
     if (!compiled.configured) {
         if (!hasStoryText(input)) {
             return {
@@ -742,6 +781,7 @@ export function formatBackfillSkipSummary(diagnostics) {
     // Counts are not floor numbers. Use the same zero-based # notation as
     // the preview and keep progress messages bounded for long archives.
     const groups = [
+        ['unclosedPlanCount', '计划标签未闭合，原文已保留', ['unclosed_plan']],
         ['includeMissCount', '未命中正文包含规则', ['include_miss']],
         ['includeEmptyCount', '命中包含规则但正文为空', ['include_empty']],
         ['excludedEmptyCount', '排除后为空', ['exclude_empty', 'excluded_empty']],
@@ -1209,7 +1249,9 @@ function recordBackfillSkip(diagnostics, index, result, message, role) {
         status,
         reason: result?.reason || '',
     });
-    if (status === 'include_miss') {
+    if (status === 'unclosed_plan') {
+        diagnostics.unclosedPlanCount = (Number(diagnostics.unclosedPlanCount)||0)+1;
+    } else if (status === 'include_miss') {
         diagnostics.includeMissCount = (Number(diagnostics.includeMissCount) || 0) + 1;
     } else if (status === 'include_empty') {
         diagnostics.includeEmptyCount = (Number(diagnostics.includeEmptyCount) || 0) + 1;
@@ -1229,7 +1271,7 @@ function invalidStoryFilterError(result) {
     });
 }
 
-export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve = 0, storyFilter = null, diagnostics = null, rawFirst = false } = {}) {
+export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve = 0, storyFilter = null, diagnostics = null, rawFirst = false, approved = null } = {}) {
     const isOnlyBook = onlyBook === true || onlyBook === 'book';
     const sources = bookName && bookName === summaryBook(ctx) ? bookSources(bookName, book, ctx.chat) : [];
     const archived = new Set(sources.flatMap(s => s.refs.map(([i]) => i)));
@@ -1252,6 +1294,7 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
         const chatLen = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
         const maxGapIndex = tailReserve > 0 ? Math.max(0, chatLen - tailReserve) : chatLen;
         ctx.chat.forEach((m, i) => {
+            if (approved && i!==approved.floor) return;
             if (!m || m.is_user || i >= maxGapIndex || (!rawFirst && archived.has(i))) return;
             if (hasManualHideMark(m) || ((m.is_system || m.is_hidden) && m.extra?.[GHOST_HIDE_META_KEY] !== true && !archived.has(i))) {
                 if (diag) (diag.hiddenFloors ??= []).push(i);
@@ -1266,6 +1309,9 @@ export function planSources(ctx, bookName, book, onlyBook = false, { tailReserve
                 return;
             }
             const extracted = extractAssistantStoryText(text, compiledFilter, i);
+            if (approved && extracted.status==='unclosed_plan' && approved.text &&
+                candidateBody(text,compiledFilter,i)===approved.text && floorStamp(m)===approved.stamp &&
+                (m.swipe_id??0)===approved.swipe) extracted.text=approved.text;
             if (!extracted.ok) throw invalidStoryFilterError(extracted);
             if (!extracted.text.trim()) {
                 if (rawFirst && compiledFilter.configured) excludedFloors.add(i);
@@ -1309,7 +1355,10 @@ export function previewBackfillFloor(message, storyFilter = null, floorIndex = n
             };
         }
         const result = extractAssistantStoryText(text, compiled, floorIndex);
+        const candidate=result.status==='unclosed_plan' && !hasManualHideMark(message) && !message.is_system &&
+            !message.is_hidden && !missingFoldedOriginal(message) ? candidateBody(text,compiled,floorIndex) : '';
         return {
+            ...(candidate && {candidate}),
             raw: text,
             text: result.text,
             reason: result.reason,
@@ -1354,6 +1403,23 @@ function splitSource(s, book) {
         });
     }
     return units;
+}
+
+// A confirmed candidate settles just its own parts. No permission to
+// process another branch, suppress the saved raw message or read its plan.
+export function confirmedCandidate(graph, message, floor, candidate, index = null) {
+    if (!candidate || !message || message.is_user || message.is_system || message.is_hidden ||
+        hasManualHideMark(message) || missingFoldedOriginal(message)) return false;
+    const stamp=floorStamp(message);
+    const units=splitSource({key:JSON.stringify(['chat',floor]), refs:[[floor,stamp]],
+        text:(message.name || 'assistant')+'：'+candidate},'');
+    index ||= buildFloorCoverageIndex(graph);
+    return units.length>0 && units.every(unit=>{
+        unit.swipe=message.swipe_id??0;
+        const source=resolveBackfillUnit(graph,unit,index);
+        return graph.events.get(source.key)?.backfill?.confirmedBody===true &&
+            settledUnit(backfillUnitStatus(graph,source,index));
+    });
 }
 
 export function backfillAttemptId(unit) {
@@ -1826,7 +1892,7 @@ function decodeCommitmentChanges(item, evidenceFor, evidenceById, ids) {
         if (!proof || proof.floor !== basis.floor ||
             !(includesQuote(c.quote, basis.quote) || includesQuote(basis.quote, c.quote.trim()))) continue;
         // An anchor from the latest conversation must not date an old promise.
-        const storyTime = readTransAmCalendar(proof.raw, item.storyTime || item.timestamp || item.time);
+        const storyTime = readTransAmCalendar(proof.raw, item.storyTime || item.timestamp || item.time) || commitmentAnchor(proof.raw);
         out.push({ floor:proof.floor, prose:proof.prose, storyTime,
             change:{...c, factId:ids.get(localFactId), quote:c.quote.trim()} });
     }
@@ -2298,7 +2364,7 @@ export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {})
     for (const [npc, edges] of graph?.knowledgeEdges || []) {
         if (!npc || graph.excludedNpcs?.has(npc)) continue;
         for (const [id, edge] of edges) {
-            if (edge && !edge.forgotten && edge.confidence !== 0 && (!edge.factId || edge.factId === id)) known.add(id);
+            if (validHolder(graph,id,npc,edge)) known.add(id);
         }
     }
     const usableEvents = new Set();
@@ -2354,6 +2420,14 @@ export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {})
         if (unresolved.has(id)||!e||e.backfill?.book||e.backfill?.refusedGrantCount||e.rejectedPairs?.length||
             e.refusedGrantCount||e.incompleteExtraction||e.partialDelta||e.reviewPending||e.segmentIds?.length) profileEvents.delete(id);
         else usableEvents.delete(id);
+    }
+    if (requireKnowledge) {
+        for (const event of realtime) {
+            if (!graph.floorEvidence?.(event.messageId, known).gap) continue;
+            usableEvents.delete(event.id);
+            worldEvents.delete(event.id);
+            profileEvents.delete(event.id);
+        }
     }
     return { usableEvents, worldEvents, profileEvents, realtime, rawFloors };
 }
@@ -3078,4 +3152,3 @@ export async function filterConvertedArchive(data, ctx, graph, { haroFollowups =
     const policy = strictArchive ? 'strict' : (annotateArchive ? 'annotated' : 'compatible');
     return { ...base, removed, realtimeRemoved, withheld, annotated, ledgerHidden, unknownArchive, crossChatArchive, policy };
 }
-

@@ -564,7 +564,9 @@ export function normalizeNarrativeFields(f) {
     const out = {};
     const narrative = normalizeNarrative(f.narrative);
     if (narrative) out.narrative = narrative;
-    const s = f.state;
+    // A single state sometimes arrives wrapped in an array. Multiple
+    // states cannot be attributed to one atomic fact without ambiguity.
+    const s = Array.isArray(f.state) && f.state.length===1 ? f.state[0] : f.state;
     if (s && ['entity', 'field', 'value'].every(k => typeof s[k] === 'string' && s[k].trim())) {
         out.state = { entity: s.entity.trim().slice(0, 120), field: s.field.trim().slice(0, 120), value: s.value.trim().slice(0, 500) };
     }

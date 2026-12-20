@@ -1,7 +1,7 @@
 import { extractJsonPayload, extractLastJsonPayload } from './backfill.js';
 
 const VALID_VERDICTS = new Set(['good', 'ok', 'bad']);
-const VALID_MARKS = new Set(['hit', 'noise', 'leak']);
+const VALID_MARKS = new Set(['hit', 'noise', 'leak', 'stale']);
 
 function clip(text, maxLen) {
     const str = String(text ?? '').trim();
@@ -39,7 +39,7 @@ Evaluate how well the retrieved memories served the active character(s) on this 
 - relevance: Do the recalled facts match the current query/topic?
 - completeness: Comparing the query, recalled facts, runner-up candidates (visible to the same character but not selected), and actual assistant reply (if provided), did recall miss any critical memory?
 - conciseness: Are recalled facts clean and non-redundant (low noise / low irrelevant filler)?
-- boundary: Do all recalled facts respect epistemic isolation (no out-of-character knowledge leak, no stale superseded state treated as current)?
+- boundary: Do all recalled facts respect epistemic isolation (no out-of-character knowledge leak)?
 
 Output ONLY a single valid JSON object with NO markdown fences or commentary:
 {
@@ -49,14 +49,15 @@ Output ONLY a single valid JSON object with NO markdown fences or commentary:
   "diagnosis": "一句简明中文诊断（说明召回好在哪或主要问题）",
   "suggestion": "一句可落地的中文改进建议（如词法/向量/指代/topK/去重等；表现很好时可写无需调整）",
   "itemVerdicts": [
-    { "id": "单人模式填shortId/factId；群像模式务必原样填写角色作用域id（如 角色名::f1）", "mark": "hit|noise|leak", "reason": "简短原因(<=30字)" }
+    { "id": "单人模式填shortId/factId；群像模式务必原样填写角色作用域id（如 角色名::f1）", "mark": "hit|noise|stale|leak", "reason": "简短原因(<=30字)" }
   ],
   "missedCandidates": [
     { "id": "仅限从落选候选池里原样复制真正漏召回的id（群像模式含角色前缀）", "reason": "为何应召回(<=40字)" }
   ]
 }
 Rules:
-1. Only mark a recalled item "leak" if it violates character epistemic boundaries or uses an outdated/superseded state as active truth; irrelevant-but-known items should be marked "noise".
+1. Use "leak" only for a violation of character knowledge boundaries. Use "stale" for outdated information presented as current to someone who already knows the update. Neither explicitly historical information nor a character's last known state is a leak. Irrelevant but known items are "noise".
+Assess relevance of the memory block separately from completeness of the supplied context. Explain both in diagnosis. Count verified reminders and recent evidence for completeness, never as new grants. Do not infer missing context from an unverified delivery, a limited window, or omitted text. The query and reply are not delivery receipts. Never penalize a character for ignorance of another character's private facts.
 2. Only list IDs in "missedCandidates" that literally appear in the supplied RUNNER_UP_CANDIDATES list and would clearly improve this turn; leave [] if none were missed.
 3. Keep all JSON strings single-line with no unescaped double quotes (use 「」 or 中文引号).`;
 
@@ -81,6 +82,22 @@ export function buildRecallJudgePrompt(entry = {}, { replyText = '' } = {}) {
     ];
     if (Array.isArray(entry.expandedTerms) && entry.expandedTerms.length) {
         lines.push(`ExpandedTerms${entry.isAnaphora ? ' (Anaphora)' : ''}: ${entry.expandedTerms.join('、')}`);
+    }
+
+    const proof = entry.deliveryStatus === 'sent' ? entry.judgeEvidence : null;
+    lines.push('', '[DELIVERY]', proof ? 'Verified local request. Evidence is limited to scoped excerpts.' : 'Incomplete evidence, wider context unknown.');
+    if (proof) {
+        const reminders = Array.isArray(proof.reminders) ? proof.reminders.slice(0,8).map(r=>clip(r,340)) : [];
+        const recent = [...items,...runnerUps].filter(it => proof.inHistory?.includes?.(
+            isScene && it.npcId ? it.npcId+'::'+it.factId : it.factId));
+        const evidence = recent.map(it =>
+            `#${it.messageId} ${it.npcId || speaker} · ${it.shortId || it.factId} · ${clip(it.effectiveText,180)}`);
+        if (Array.isArray(proof.excerpts)) evidence.push(...proof.excerpts.slice(0,4).map(r=>clip(r,240)));
+        lines.push('[VERIFIED_FOLLOWUPS]', ...(reminders.length ? reminders : ['(none verified)']),
+            '[VERIFIED_RECENT_EVIDENCE]', ...(evidence.length ? evidence : ['(none verified)']));
+        const history = (entry.historicalItems || []).filter(it => it.status === 'sent').slice(0,6);
+        if (history.length) lines.push('[HISTORICAL_ONLY]', ...history.map(it =>
+            `#${it.messageId} ${it.npcId || speaker} · ${clip(it.effectiveText,160)}`));
     }
 
     lines.push('', `[RECALLED_ITEMS (${items.length})]`);
@@ -286,7 +303,8 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
         const rowNpcId = typeof row === 'object' ? String(row?.npcId ?? row?.npc ?? '').trim() : '';
         const matched = resolveRunnerUp(refId, rowNpcId);
         const dedupKey = matched ? (isScene && matched.npcId ? `${matched.npcId}::${matched.factId}` : matched.factId) : '';
-        if (!matched || seenMissed.has(dedupKey)) continue;
+        if (!matched || seenMissed.has(dedupKey) ||
+            (entry.deliveryStatus === 'sent' && entry.judgeEvidence?.covered?.includes?.(dedupKey))) continue;
         seenMissed.add(dedupKey);
         missedCandidates.push({
             factId: matched.factId,

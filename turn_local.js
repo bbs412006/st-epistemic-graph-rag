@@ -1,6 +1,6 @@
 import { npcGrantVerifier } from './npc_evidence.js';
 import { knowledgeStatus } from './knowledge_view.js';
-import { listNpcThreads } from './narrative_threads.js';
+import { listNpcThreads, normalizeNarrative } from './narrative_threads.js';
 import { containsLabel } from './recall_paths.js';
 
 const list = value => Array.isArray(value) ? value : [];
@@ -120,7 +120,46 @@ export function repairTurnReferences(payload, prose, graph, priorIds = null) {
             return ids.some((id,j) => id !== item.basisFactIds[j]) ? { ...item, basisFactIds: ids } : item;
         });
     }
-    return result;
+    return bindThreadHints(result,prose,graph);
+}
+
+// Some providers return detached narrative rows. Only bind an unambiguous,
+// evidenced local fact. A short ID must point at an earlier known clue.
+function bindThreadHints(payload,prose,graph) {
+    const hints=list(payload.narrative);
+    if (!hints.length) return payload;
+    const facts=list(payload.facts), bindings=new Map();
+    const verify=npcGrantVerifier(prose,graph,list(payload.present));
+    for (const hint of hints.slice(0,32)) {
+        const n=normalizeNarrative(hint);
+        if (!n || text(hint.key).length>120 || n.key.length<2 || /[<>{}\n]|^(?:turn_|commit_|fact_)/iu.test(n.key)) continue;
+        const local=key(hint.factId);
+        if (local && facts.filter(f=>key(f?.id)===local).length!==1) continue;
+        const short=/^f\d+$/u.test(n.key);
+        const previous=short && graph?.resolveFactRef?.(n.key);
+        if (short && (!previous?.narrative || previous.narrative.status==='resolved' ||
+            n.status==='open' || previous.sourceDeleted)) continue;
+        if (!short && (!prose.includes(n.key) || n.status!=='open')) continue;
+        const matches=facts.filter(f=>{
+            if (!f?.id || !text(f.content) || (local && key(f.id)!==local)) return false;
+            return short ? [n.key,previous.id].includes(f.supersedesFactId) || !!local :
+                f.content.includes(n.key) && prose.includes(f.content);
+        });
+        if (matches.length!==1 || matches[0].narrative) continue;
+        const fact=matches[0];
+        const topic=short ? previous.narrative.key : n.key;
+        if (!topic || !fact.content.includes(topic)) continue;
+        const supported=list(payload.grants).some(g=>g && key(g.factId)===key(fact.id) &&
+            direct(g.sourceType) && text(g.quote).includes(topic) && prose.includes(g.quote) &&
+            (n.status!=='resolved' || !/未解|未能|尚未|仍未|没有|没能|猜测|疑似|或许|可能|如果|[？?]/u.test(g.quote)) &&
+            list(payload.present || payload.participants).includes(g.npcId) &&
+            !verify(g,fact) && (!short || graph.knowledgeAt(g.npcId,previous.id)));
+        if (!supported) continue;
+        bindings.set(fact,bindings.has(fact)?null:n);
+    }
+    const placed=facts.filter(f=>bindings.get(f)).length;
+    return {...payload, facts:facts.map(f=>bindings.get(f)?{...f,narrative:bindings.get(f)}:f),
+        unboundThreads:hints.length-placed};
 }
 
 const generic = new Set(['之前','这里','那里','现在','什么','这个','那个','怎么','事情','东西','对方','刚才',

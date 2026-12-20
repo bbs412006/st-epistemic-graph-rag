@@ -1,10 +1,11 @@
+import { explicitLie, soloAction } from './action_evidence.js';
 // One evidence-checked writer for inline, continued and silent replies.
 // Host-dependent operations are supplied by the adapter for this turn.
 import {applyTurnRoles} from './role_turn.js';
 import {pairedPlayer,matchesTurn,realtimeEventAt} from './turn_identity.js';
 import {extractTransAmTimeFromText,restoreTransAmLabels} from './transam_bridge.js';
 import {findRealtimeCoveredFloors} from './ghost_hide.js';
-import {readTransAmCalendar,extractQueryFloorText,extractJsonPayload,extractLastJsonPayload,
+import {commitmentAnchor,readTransAmCalendar,extractQueryFloorText,extractJsonPayload,extractLastJsonPayload,
     npcGrantVerifier,floorStamp,applyCommitmentChanges} from './backfill.js';
 
 // Check the original response before filling in omitted presence or merging
@@ -244,6 +245,22 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     const cleanedUserPresent = rawUserPresent?.filter(p => keepNpc(p) && (!hasRealOtherNpc || !isFilteredCardTitle(p))) ?? null;
     const cleanedGrants = normalizedGrants.filter(g => !asPersona(g.npcId) && (!hasRealOtherNpc || !isFilteredCardTitle(g.npcId)));
 
+    if (!segments?.length && !options.partialDelta && sourceText && cleanedGrants.length) {
+        const evidence=turnEvidence(sourceText,messageId).prose;
+        const facts=new Map(normalizedFacts.map(f=>[f.id,f]));
+        for (const grant of cleanedGrants) {
+            const fact=facts.get(grant.factId);
+            if (!fact) continue;
+            if (explicitLie(grant,fact,cleanedParticipants,evidence)) grant.sourceType='RUMOR_FALSE';
+            // Correct an empty roster only for an independently verified
+            // actor on this floor. A witness can never bootstrap presence.
+            if (!rawParticipants.length && grant.sourceType==='ACTOR' &&
+                Array.isArray(payload.trackedNpcs) && payload.trackedNpcs.includes(grant.npcId) &&
+                grant.quote===fact.content && soloAction(targetGraph,fact,grant.npcId,evidence) &&
+                !cleanedParticipants.includes(grant.npcId)) cleanedParticipants.push(grant.npcId);
+        }
+    }
+
     const refused = await targetGraph.ingestEvent({
         event: {
             id: eventId,
@@ -350,7 +367,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         };
         const factIds = ids ? new Map([...ids].map(([k,v])=>[k,idMap.get(v) || v])) : idMap;
         commitmentUpdatedCount += applyCommitmentChanges(targetGraph,changes,{
-            floor:messageId,storyTime:segments?.[i]?.timestamp || eventStoryTime,
+            floor:messageId,storyTime:segments?.[i]?.timestamp || eventStoryTime || commitmentAnchor(options.personaParts?.[i]?.prose || sourceText),
             contextNpcs,resolvePerson,prose,factIds,source:'realtime'
         });
     }
@@ -361,9 +378,12 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         saved.coveredPairFloors=[];
     }
     if (profileProse && normalizedFacts.length && !options.partialDelta && !segments?.length) {
-        targetGraph.reconcileAttribution(() => profileProse, { floor: messageId, audit: false });
+        const local=targetGraph.reconcileAttribution(() => profileProse, { floor: messageId, audit: false });
+        if (local.repaired && options.report) options.report.addedGrants=(options.report.addedGrants||0)+local.repaired;
     }
     if (options.report && typeof options.report === 'object') {
+        const unbound=(options.personaParts || [{payload}]).reduce((sum,p)=>sum+(Number.isSafeInteger(p.payload?.unboundThreads)?p.payload.unboundThreads:0),0);
+        if (unbound>0) options.report.unboundThreads=unbound;
         options.report.noNewFacts = noNewFacts;
         // A rejected sibling does not license replacing already verified
         // claims. The review below can still request the specific omission.
@@ -374,6 +394,11 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         options.report.refusedGrants = (options.report.refusedGrants || 0) + refused.length + conflicts.size;
         // Only ability-based refusals can be retried after lorebook sync.
         if (conflicts.size) options.report.refusedEvidence = [...conflicts.values()];
+        // One-turn review evidence only. Never persist the quoted text.
+        options.report.witnessEvidence=cleanedGrants.filter(g=>g.sourceType==='WITNESS' &&
+            typeof g.quote==='string' && !g.distortedContent && !refused.includes(g) &&
+            targetGraph.knowledgeAt(g.npcId,g.factId,messageId)?.sourceType==='WITNESS')
+            .map(({npcId,factId,quote})=>({npcId,factId,quote}));
         options.report.acceptedGrants = Math.max(0,cleanedGrants.length-refused.length);
         options.report.refusedGrantObjects = refused;
         options.report.eventId = eventId;

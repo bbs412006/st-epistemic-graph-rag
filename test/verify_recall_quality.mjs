@@ -129,7 +129,7 @@ export async function runEvalSuite(graph, queries, { topK = 8, maxPromptChars = 
                 recallQueries: 0,
                 recallAt8Sum: 0,
                 recallAllSum: 0,
-                mrrSum: 0,
+                mrrSum: 0, hitsAt1: 0, hitsAt3: 0,
                 diversitySum: 0,
                 diversityCount: 0,
                 leaks: 0,
@@ -245,6 +245,8 @@ export async function runEvalSuite(graph, queries, { topK = 8, maxPromptChars = 
             const rr = firstRank >= 0 ? 1 / (firstRank + 1) : 0;
             totalMrrSum += rr;
             cat.mrrSum += rr;
+            if (firstRank === 0) cat.hitsAt1++;
+            if (firstRank >= 0 && firstRank < 3) cat.hitsAt3++;
         }
 
         // 5) Diversity@8（前 8 条种子中不同 eventId 的个数）
@@ -284,6 +286,8 @@ export async function runEvalSuite(graph, queries, { topK = 8, maxPromptChars = 
             count: c.count,
             recallAt8: c.recallQueries ? round(c.recallAt8Sum / c.recallQueries) : null,
             recallAllActive: c.recallQueries ? round(c.recallAllSum / c.recallQueries) : null,
+            hitAt1: c.recallQueries ? round(c.hitsAt1 / c.recallQueries) : null,
+            hitAt3: c.recallQueries ? round(c.hitsAt3 / c.recallQueries) : null,
             mrr: c.recallQueries ? round(c.mrrSum / c.recallQueries) : null,
             diversityAt8: c.diversityCount ? round(c.diversitySum / c.diversityCount, 2) : null,
             leaks: c.leaks,
@@ -345,12 +349,12 @@ function printReport(modeLabel, report, baselineMode = null) {
     if (report.tomAccuracy !== null) {
         console.log(`ToM: Accuracy=${fmtPct(report.tomAccuracy)} | FalsePositives=${report.tomFalsePositives}`);
     }
-    console.log('Category           | N   | Recall@8 |  ΔBase   | AllAct  |   MRR   | Div@8 | Leaks');
-    console.log('-------------------+-----+----------+----------+---------+---------+-------+------');
+    console.log('Category           | N   | Recall@8 |  ΔBase   | AllAct  |   MRR   |  Hit@1  |  Hit@3  | Div@8 | Leaks');
+    console.log('-------------------+-----+----------+----------+---------+---------+---------+---------+-------+------');
     for (const [cat, stats] of Object.entries(report.byCategory)) {
         const baseCat = baselineMode?.byCategory?.[cat];
         console.log(
-            `${cat.padEnd(18)} | ${String(stats.count).padStart(3)} | ${fmtPct(stats.recallAt8)}  | ${fmtDelta(stats.recallAt8, baseCat?.recallAt8)} | ${fmtPct(stats.recallAllActive)} | ${fmtPct(stats.mrr)} | ${String(stats.diversityAt8 ?? '-').padStart(5)} | ${String(stats.leaks).padStart(5)}`
+            `${cat.padEnd(18)} | ${String(stats.count).padStart(3)} | ${fmtPct(stats.recallAt8)}  | ${fmtDelta(stats.recallAt8, baseCat?.recallAt8)} | ${fmtPct(stats.recallAllActive)} | ${fmtPct(stats.mrr)} | ${fmtPct(stats.hitAt1)} | ${fmtPct(stats.hitAt3)} | ${String(stats.diversityAt8 ?? '-').padStart(5)} | ${String(stats.leaks).padStart(5)}`
         );
     }
 }

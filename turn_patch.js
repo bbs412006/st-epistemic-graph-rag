@@ -76,7 +76,7 @@ function explicitRole(graph, npc, quote, type) {
         if (!name || !quote.includes(name)) return false;
         const before = quote.slice(0, quote.indexOf(name));
         const after = quote.slice(before.length + name.length).trimStart();
-        if (type === 'WITNESS') return /^(?:亲眼|亲耳|清楚地|当场|也|终于|恰好)*(?:看见|看到|看清|目睹|听到|听见|听清|察觉|发现|认出|读到|saw\b|heard\b)/iu.test(after);
+        if (type === 'WITNESS') return /^打开[^，。！？]{1,20}，亲眼(?:看见|读到)/u.test(after) || /^(?:亲眼|亲耳|清楚地|当场|也|终于|恰好)*(?:看见|看到|看清|目睹|听到|听见|听清|察觉|发现|认出|读到|saw\b|heard\b)/iu.test(after);
         if (/答应|承诺|约好|计划|提议|打算|准备|明天|将会/u.test(before)) return false;
         if (/(?:交给|还给|递给|交到|送给|递交给|转交给|交还给)了?$/u.test(before)) return true;
         return !!after && !/^[，,。.;；！？!?\s]|^(?:在场|在旁|站在|路过|没有|未曾|不在场)/u.test(after);

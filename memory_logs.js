@@ -1,10 +1,11 @@
+import { evidenceKey } from './memory_equivalence.js';
 import { judgeWindow } from './recall_judge.js';
 export const MEMORY_LOG_STORAGE_PREFIX = 'eg_memory_logs_v1:';
 export const MAX_LOGS_PER_CHAT = 120;
 export const MAX_REPLY_EXCERPT_CHARS = 6000;
 
 const VALID_VERDICTS = new Set(['', 'good', 'ok', 'bad']);
-const VALID_ITEM_MARKS = new Set(['hit', 'noise', 'leak']);
+const VALID_ITEM_MARKS = new Set(['hit', 'noise', 'leak', 'stale']);
 
 function clipText(text, maxLen) {
     const str = String(text ?? '');
@@ -212,7 +213,7 @@ export function isRecallEntryLowRated(entry) {
     if (score >= 1 && score <= 3) return true;
     if (getEffectiveRecallVerdict(entry) === 'bad') return true;
     const marks = getEffectiveItemMarks(entry);
-    if (Object.values(marks).some(m => m === 'noise' || m === 'leak')) return true;
+    if (Object.values(marks).some(m => m === 'noise' || m === 'leak' || m === 'stale')) return true;
     if (entry.aiEval?.status === 'done' && Array.isArray(entry.aiEval.missedCandidates) && entry.aiEval.missedCandidates.length > 0) return true;
     return false;
 }
@@ -230,7 +231,7 @@ export function summarizeLogs(entries = []) {
     let badCount = 0;
     let hitFactsCount = 0;
     let noiseFactsCount = 0;
-    let leakFactsCount = 0;
+    let leakFactsCount = 0, staleFactsCount = 0;
 
     let aiEvaluatedCount = 0;
     let unratedRecallCount = 0;
@@ -262,6 +263,7 @@ export function summarizeLogs(entries = []) {
                 if (mark === 'hit') hitFactsCount++;
                 else if (mark === 'noise') noiseFactsCount++;
                 else if (mark === 'leak') leakFactsCount++;
+                else if (mark === 'stale') staleFactsCount++;
             }
         } else {
             opCount++;
@@ -283,7 +285,7 @@ export function summarizeLogs(entries = []) {
         badCount,
         hitFactsCount,
         noiseFactsCount,
-        leakFactsCount,
+        leakFactsCount, staleFactsCount,
         missedFactsCount
     };
 }
@@ -451,7 +453,7 @@ const WRITING_TYPES = new Set(['normal', 'continue', 'regenerate', 'swipe']);
 
 function reducedTrace(entry) {
     if (entry.kind !== 'recall' || entry.traceVersion !== 2 || entry.traceReduced) return entry;
-    const {replyFull, ...rest} = entry;
+    const {replyFull, judgeEvidence, ...rest} = entry;
     const clipItems = rows => rows.slice(0, 24).map(item => ({...item, effectiveText: clipText(item.effectiveText, 280)}));
     return {
         ...rest, traceReduced: true, items: clipItems(entry.items),
@@ -459,6 +461,51 @@ function reducedTrace(entry) {
         queryText: clipText(entry.queryText, 600), promptPreview: clipText(entry.promptPreview, 2400),
         finalMemory: clipText(entry.finalMemory, 2400)
     };
+}
+
+// Keep only exact outgoing reminder lines and keys of already visible
+// candidates. The history itself, other system prompts and raw chat stay out.
+function copyJudgeEvidence(value) {
+    if (!value || typeof value !== 'object') return undefined;
+    const strings=(rows,n,limit=300)=>Array.isArray(rows) ? rows.slice(0,n)
+        .filter(v=>typeof v==='string').map(v=>v.slice(0,limit)) : [];
+    return {reminders:strings(value.reminders,8,340),inHistory:strings(value.inHistory,26),
+        covered:strings(value.covered,26),excerpts:strings(value.excerpts,4)};
+}
+
+function judgeEvidence(entry, followups, recent) {
+    const {items, runnerUps} = judgeWindow(entry);
+    const reminders = [], covered = new Set(), inHistory = [];
+    const key = item => itemMarkKey(item, entry.isSceneMode);
+    const lines = new Set(entry.finalMemory.split('\n'));
+    for (const row of followups) {
+        if (!row.line || !lines.has(row.line) || !['promise','thread'].includes(row.kind)) continue;
+        const owners = (row.owners || []).filter(Boolean);
+        if (!owners.length) continue;
+        const label = owners.join('、')+' · '+clipText(row.line, 280);
+        if (!reminders.includes(label) && reminders.length < 8) reminders.push(label);
+        if (row.factId) for (const item of [...items,...runnerUps]) {
+            if (item.factId === row.factId && owners.includes(item.npcId || entry.speaker)) covered.add(key(item));
+        }
+    }
+    for (const item of [...items,...runnerUps]) {
+        if (!item.effectiveText) continue;
+        if (item.status === 'referenced' || recent?.has(evidenceKey(item.messageId, item.effectiveText, false))) {
+            inHistory.push(key(item));
+            covered.add(key(item));
+        }
+    }
+    // A visible recent floor may have been intentionally excluded from
+    // the candidate pool. Retain only complete sentences already in the query.
+    const excerpts=[];
+    if (recent) for (const key of recent) {
+        const m=/^(\d+)\|text\|(.{6,220})$/u.exec(key);
+        if (!m || !entry.queryText?.includes(m[2]) || [...items,...runnerUps].some(
+            it=>it.effectiveText===m[2] && it.messageId===Number(m[1]))) continue;
+        excerpts.push('#'+m[1]+' · '+m[2]);
+        if (excerpts.length===4) break;
+    }
+    return {reminders, inHistory, excerpts, covered:[...covered]};
 }
 
 function itemStatus(entry, item, references = null) {
@@ -469,6 +516,7 @@ function itemStatus(entry, item, references = null) {
 
 function setDelivery(entry, deliveryStatus, finalMemory = '', referencedIds = []) {
     const references = new Set(referencedIds);
+    delete entry.judgeEvidence;
     entry.deliveryStatus = deliveryStatus;
     entry.finalMemory = finalMemory;
     entry.finalChars = finalMemory.length;
@@ -608,6 +656,9 @@ const flowLabels = {
     withdrawn:'世界书不再匹配 · 已撤回仅来自该书的字段', protected:'已保留手改或剧情字段',
     inlineFallback:'后台建图暂不可用 · 已启用内联规则', recall:'已完成召回与预算筛选', skipRecall:'首轮跳过召回（待回复后建图）', running:'恢复后台任务', quota:'接口额度不足 · 已暂停该连接',
     fragment:'分片请求结束', loreApi:'世界书建档接口', judgeApi:'召回评分接口', episodeApi:'阶段结晶接口',
+    planOpen:'计划块缺少结束标签 · 请到回填预览此楼',
+    noHolder:'事实缺少有效知情人 · 保留原文', missingEvidence:'秘密或线索没有可用证据 · 保留原文',
+    grantRejected:'获知证据未通过 · 保留原文',
     backfillApi:'回填与补缺接口', backfillDone:'回填核对完成', backfillStop:'回填暂停 · 查看操作记录',
     send:'准备发送 · 使用已提交记忆', fast:'后台仍在处理 · 本次发送未等待', vector:'向量超时 · 已用本地检索',
     checked:'插件已核对请求', stopped:'宿主中止', blocked:'旧请求已拦截',
@@ -702,6 +753,7 @@ export function createMemoryLogStore({
                 const { rating: _legacyRating, ...rest } = item;
                 out.push({
                     ...rest,
+                    ...(item.judgeEvidence && {judgeEvidence:copyJudgeEvidence(item.judgeEvidence)}),
                     items: Array.isArray(item.items) ? item.items.map(normalizeRecallItem).filter(Boolean) : [],
                     historicalItems: Array.isArray(item.historicalItems) ? item.historicalItems.map(normalizeRecallItem).filter(Boolean) : [],
                     runnerUpCandidates: Array.isArray(item.runnerUpCandidates)
@@ -829,6 +881,7 @@ export function createMemoryLogStore({
                 }),
             ...(entry.kind === 'recall'
                 ? {
+                    ...(entry.judgeEvidence && {judgeEvidence:copyJudgeEvidence(entry.judgeEvidence)}),
                     items: entry.items.map(i => ({ ...i, sharedNpcs: [...i.sharedNpcs] })),
                     historicalItems: entry.historicalItems.map(i => ({ ...i, sharedNpcs: [...i.sharedNpcs] })),
                     runnerUpCandidates: Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.map(c => ({ ...c })) : [],
@@ -1019,6 +1072,8 @@ export function createMemoryLogStore({
             const {items,runnerUps} = judgeWindow(entry);
             for (const item of items) {
                 if (!item.emitted || !['sent','referenced'].includes(item.status)) continue;
+                const key = itemMarkKey(item, entry.isSceneMode);
+                if (entry.aiEval?.itemMarks?.[key] === 'noise' && entry.judgeEvidence?.covered?.includes?.(key)) continue;
                 const npc = entry.isSceneMode ? item.npcId : entry.speaker;
                 if (npc && !npc.includes('::') && !item.factId.includes('::') && matchingFact(graph, entry, item, npc)) {
                     targets.set(itemMarkKey(item, entry.isSceneMode), {npc, id:item.factId});
@@ -1026,6 +1081,7 @@ export function createMemoryLogStore({
             }
             const runners = new Map();
             for (const item of runnerUps) {
+                if (entry.judgeEvidence?.covered?.includes?.(itemMarkKey(item, entry.isSceneMode))) continue;
                 const npc = entry.isSceneMode ? item.npcId : entry.speaker;
                 if (npc && !npc.includes('::') && !item.factId.includes('::') && matchingFact(graph, entry, item, npc, true)) {
                     runners.set(`${npc}::${item.factId}`, {npc, id:item.factId});
@@ -1051,7 +1107,7 @@ export function createMemoryLogStore({
             const fact = row && matchingFact(graph, entry, row, npcId);
             return fact ? {npcId, factId, shortId:fact.shortId || factId} : null;
         },
-        recordOutgoing(chatId, logId, { failed = false, unlessSettled = false, recheck = false, verified = false, ownMemory = '', referencedIds = [], stats = null } = {}) {
+        recordOutgoing(chatId, logId, { failed = false, unlessSettled = false, recheck = false, verified = false, ownMemory = '', referencedIds = [], followups = [], recent = null, stats = null } = {}) {
             if (!logId) return;
             const list = loadChat(chatId);
             const target = list.find(e => e.kind === 'recall' && e.id === logId);
@@ -1064,7 +1120,10 @@ export function createMemoryLogStore({
                 // An unchanged repeat must keep the first pass's floor references.
                 if (verified) setDelivery(target, 'sent', ownMemory, referencedIds);
                 else setDelivery(target, 'unverified');
-            } else if (!stats) return;
+            } else if (!stats && !recheck) return;
+            if (verified && target.deliveryStatus === 'sent' && ownMemory === target.finalMemory) {
+                target.judgeEvidence = judgeEvidence(target, followups, recent);
+            }
             if (stats) target.stats = stats;
             encoded.delete(target);
             persistChat(chatId, list);

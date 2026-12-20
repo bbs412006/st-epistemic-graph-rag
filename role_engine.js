@@ -7,12 +7,12 @@ const fields = new Map(Object.entries({
     外貌:'appearance',外观:'appearance',appearance:'appearance',能力:'ability',能力变化:'ability',ability:'ability',
     身体状态:'health',伤势:'health',健康:'health',health:'health',处境:'status',当前处境:'status',状态:'status',
     condition:'status',status:'status',关键物品:'items',重要物品:'items',items:'items',
-    持有人:'holder',持有者:'holder',holder:'holder',所有权:'owner',所有者:'owner',物主:'owner',owner:'owner',
-    位置:'location',存放位置:'location',location:'location'
+    保管人:'holder',当前持有人:'holder',持有人:'holder',持有者:'holder',holder:'holder',所有权:'owner',所有者:'owner',物主:'owner',owner:'owner',
+    位置:'location',所在位置:'location',所在地:'location',存放位置:'location',存放地点:'location',location:'location'
 }));
 const labels = {identity:'身份',role:'职业与职务',affiliation:'所属势力',appearance:'外貌',
     health:'伤势与健康',status:'当前处境',ability:'明确能力',items:'重要物品'};
-const physical=/((?:左|右)?(?:手腕|手臂|小臂|肩膀|大腿|小腿|手掌|脚踝|臂|肩|腿|膝|手|脚|腕|肘|眼|耳|伤口))(?:的)?(?:骨折|伤口|伤势)?(?:现已|已经|终于|完全|彻底|已|都)*(痊愈|康复|愈合|骨折|扭伤|受伤|脱臼)/u;
+const physical=/((?:左|右)?(?:手腕|手臂|小臂|肩膀|大腿|小腿|手掌|脚踝|踝|臂|肩|腿|膝|手|脚|腕|肘|眼|耳|伤口))(?:的)?(?:骨折|伤口|伤势)?(?:现已|已经|终于|完全|彻底|已|都)*(痊愈|康复|愈合|骨折|扭伤|受伤|脱臼)/u;
 const uncertain=/如果|要是|假如|也许|可能|仿佛|似乎|据说|听说|打算|计划|明天|希望|记得|回忆|当年|曾经|梦见|假装|冒充|假冒|误称|误叫|错认|误认|误以为|谎称|自称|声称|尝试|试图|试着|想要|准备|即将|将要|还没|并未|否认|没有|并非|未能|尚未|不曾|没能|[？?“”「」<>]/u;
 // Use the same uncertainty guard for the two projections and explicit patches.
 export function uncertainRoleEvidence(value) {
@@ -22,7 +22,15 @@ const objectFields=new Set(['holder','owner','location']);
 const generic=/^(?:玩家|主角|user|\{\s*user\s*\}|\{\{\s*user\s*\}\})$/i;
 const clean=v=>typeof v==='string'?v.trim():'';
 const kind=s=>fields.get(clean(s?.field).toLowerCase());
-const injury=s=>clean(s?.value).match(physical);
+function injury(s) {
+    const value=clean(s?.value), field=clean(s?.field);
+    const direct=value.match(physical);
+    if (direct) return direct;
+    if (!/^(?:已|已经|现已|完全|彻底)?(?:痊愈|康复|愈合|骨折|扭伤|受伤|脱臼)$/u.test(value)) return null;
+    // Match the body part only when the complete field is a health label.
+    const match=(field+value).match(physical);
+    return match?.[0]===field+value ? match : null;
+}
 const slot=s=>injury(s)?'health':kind(s);
 const names=(g,id)=>[g.personas.get(id)?.name,...(g.personas.get(id)?.aliases||[])].filter(n=>n&&!g.npcs.has(n));
 function subject(g,value,floor) {
@@ -36,7 +44,8 @@ export function stateKey(g,s,floor) {
     const id=subject(g,entity,floor);
     if (!id && (generic.test(entity) || g.personas.has(entity) || g.resolvePersonaId(entity,floor))) return '';
     const who=id || g.resolveNpcId(entity) || entity;
-    const part=injury(s)?.[1];
+    const part=injury(s)?.[1]?.replace('脚踝','踝');
+    if ((part || slot(s)==='health' || /伤势|骨折|痊愈|扭伤|康复/.test(field+s.value)) && /未|没有|并非|尚未|可能|疑似|似乎|假装|并不|据说|听说|猜测/.test(s.value)) return '';
     const key=part?'health:'+part:slot(s)||field;
     // A single "inventory" field must never retire unrelated possessions.
     if (id && (key==='items'||key==='ability')) return JSON.stringify([who,key,clean(s.value)]);
@@ -197,11 +206,12 @@ export function readProfile(g,id,asOf=Infinity) {
 
 // Rebuild only links supported by a stable subject and an unambiguous chronology.
 // Old state records keep their original content and identifiers.
-export function repairStateLinks(g) {
-    if (!g.personas.size) return;
+export function repairStateLinks(g,{healthOnly=false}={}) {
     const groups=new Map();
     for (const f of g.facts.values()) {
-        if (!f.state || !subject(g,f.state.entity,f.messageId) || f.manual || f.authorOriginalContent ||
+        if (healthOnly && (!injury(f.state) || !g.npcs.has(f.state?.entity) ||
+            !f.content?.includes(injury(f.state)[1]))) continue;
+        if (!f.state || !(subject(g,f.state.entity,f.messageId) || injury(f.state)) || f.manual || f.authorOriginalContent ||
             g._isFactSourceDeleted(f) || g._isUnnumberedFlashback(f)) continue;
         const key=stateKey(g,f.state,f.messageId);
         if (!key) continue;
@@ -219,7 +229,8 @@ export function repairStateLinks(g) {
         list.sort((a,b)=>g._compareStateChronology(a,b));
         for (let i=1;i<list.length;i++) {
             const before=list[i-1],after=list[i];
-            if (!after.supersedesFactId && !before.supersededBy) {
+            if (!after.supersedesFactId && !before.supersededBy && g._compareStateChronology(after,before)>0 &&
+                !after.inferenceTarget && !before.inferenceTarget && !after.isFalseRumor && !before.isFalseRumor) {
                 before.supersededBy=after.id;
                 after.supersedesFactId=before.id;
             }

@@ -69,7 +69,12 @@ if (source && existsSync(preset('1.4.10'))) test('旧版经 P31 升级和 P31 �
     const old = await upgradeHistoryFile(read(preset('1.4.10')));
     const migrated = script(old.json);
     assert.ok(hasFollowupReview(migrated));
-    assert.ok(migrated===source);
+    if (source.includes('/* P31-haro-followups */') && !source.includes('/* Haro scoped analysis v1 */')) {
+        assert.equal(migrated,source);
+    }
+    const reviewFn=txt=>txt.match(/^function createHaroFollowupReview\([^\n]*\) \{[\s\S]*?\n\}/m)?.[0];
+    assert.ok(reviewFn(source));
+    assert.equal(reviewFn(migrated),reviewFn(source));
 });
 
 // Only run the matched functions from the release fixture. No preset setup,

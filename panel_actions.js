@@ -1,6 +1,6 @@
 // Haro runtime · Panel commands. No DOM event subscription lives here.
 import { fetchProviderModels, getSessionApiKey, graphThinkingPlan, normalizeProviderConfig, readTransAmSummaryApiConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
-import { currentChatId, currentStoryFilter, getSettings, log, normalizeBackfillBatchTokens, normalizeTopK, normalizeVectorTimeoutMs, persistSettings } from './runtime_config.js';
+import { buildRoute, currentChatId, currentStoryFilter, getSettings, log, normalizeBackfillBatchTokens, normalizeTopK, normalizeVectorTimeoutMs, persistSettings } from './runtime_config.js';
 import { detectTransAmPresence } from './transam_bridge.js';
 import { getContext } from '../../../extensions.js';
 import { archiveState, buildState, panelState, promptState, scoreState, storeState, uiHooks } from './runtime_state.js';
@@ -20,7 +20,7 @@ import { refreshMemoryPanel } from './memory_panel.js';
 import { matchesTurn, realtimeEventAt } from './turn_identity.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { enqueueSilentTurnExtraction } from './graph_extraction.js';
-import { floorStamp, formatBackfillSkipSummary, inspectTransamArchive, previewBackfillFloor, shareBackfillFact, summaryBook } from './backfill.js';
+import { confirmedCandidate, hasManualHideMark, floorStamp, formatBackfillSkipSummary, inspectTransamArchive, previewBackfillFloor, shareBackfillFact, summaryBook } from './backfill.js';
 import { findHaroHiddenBlockingTransAm, restoreGhostHiddenFloors } from './ghost_hide.js';
 import { auditMemory } from './memory_audit.js';
 import { inferLatestSceneLocation, resolveActiveNpc, resolveLatestObservedPresence, resolveSceneNpcs, resolveVisiblePresentNpcsForNpc, transamWindowCoordinated } from './writing_context.js';
@@ -1435,7 +1435,28 @@ export const wandActions = {
             excludeTags: s.excludeTags || '',
             excludeRegex: s.excludeRegex || '',
         };
-        return previewBackfillFloor(message, filter, idx);
+        const result=previewBackfillFloor(message, filter, idx);
+        if (result.candidate && confirmedCandidate(graph,message,idx,result.candidate)) {
+            return {...result,confirmed:true,reason:'已核对并补提下方正文。原计划标签仍未闭合，原楼继续保留。'};
+        }
+        if (result.candidate) {
+            const epoch=storeState.sessionEpoch, cid=ctx.chatId, route=buildRoute();
+            const stamp=floorStamp(message), swipe=message.swipe_id??0, text=result.candidate;
+            const savedFilter=JSON.stringify(currentStoryFilter());
+            const current=()=>{
+                const live=getContext(), row=live?.chat?.[idx];
+                return live?.chatId===cid && row===message && epoch===storeState.sessionEpoch &&
+                    floorStamp(row)===stamp && (row.swipe_id??0)===swipe && buildRoute()===route &&
+                    !row?.is_user && !row?.is_system && !row?.is_hidden && !hasManualHideMark(row) &&
+                    JSON.stringify(currentStoryFilter())===savedFilter;
+            };
+            result.recover=async()=>{
+                if (!current() || previewBackfillFloor(message,currentStoryFilter(),idx).candidate!==text)
+                    throw Error('聊天、候选、接口或正文规则已变化，请保存设置后重新预览');
+                return startBackfill('gap',{floor:idx,stamp,swipe,text,current});
+            };
+        }
+        return result;
     },
     getMatrixLogState(maxFloor = Infinity) {
         const ctx = getContext();

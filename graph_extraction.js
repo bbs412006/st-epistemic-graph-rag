@@ -104,6 +104,28 @@ async function commitTurnRepair({source,raw,prose,gaps,parsed,report,canCommit,c
         report.profileUpdatedCount=staged.projectProfileChanges?.(
             [...(staged.factsByFloor.get(floor)||[])].map(id=>staged.facts.get(id)),floor,prose) || 0;
     }
+    // Re-evaluate the original detached clue only after a new, literal
+    // grant was actually accepted in the pending scope of this same reply.
+    if (result.grantedPairs.length && event.rejectedPairs?.length && !event.segmentIds?.length) {
+        const delta=readTurnDeltas(visibleGraphMarkup(raw,currentStoryFilter()));
+        const original=!delta.partial && delta.parts.length===1 && delta.parts[0].payload;
+        const grants=(Array.isArray(parsed.grants) ? parsed.grants : []).filter(g=>g &&
+            result.grantedPairs.some(p=>p.npcId===g.npcId && p.factId===g.factId) &&
+            event.rejectedPairs.some(p=>p.npcId===g.npcId && p.factId===g.factId));
+        if (original?.narrative?.length && grants.length) {
+            const rebound=repairTurnReferences({...original, grants},prose,staged);
+            for (const row of rebound.facts || []) {
+                const fact=staged.facts.get(row?.id);
+                if (!row?.narrative || !fact || fact.narrative || fact.eventId!==event.id ||
+                    fact.content!==row.content || !grants.some(g=>g.factId===row.id && prose.includes(g.quote)) ||
+                    original.facts?.some(f=>f?.id===row.id && f.narrative)) continue;
+                fact.narrative=row.narrative;
+                delete fact.evidenceIssue;
+                result.narrativeUpdatedCount++;
+                staged.graphVersion++;
+            }
+        }
+    }
     const pending = inspectRealtimeResult(staged,event,raw,report,prose);
     const repaired = result.addedFacts || result.addedGrants || result.commitmentUpdatedCount || result.narrativeUpdatedCount;
     if (!pending.length && repaired && !parsed.incompleteExtraction && !result.refusedGrants) {

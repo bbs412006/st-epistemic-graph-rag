@@ -53,8 +53,31 @@ async function testFlow(browser,width) {
         assert.match(await toggle.innerText(),/暂停后台/);
         assert.ok(await pane.evaluate(p=>[p,...p.querySelectorAll('button,li,ol')].every(n=>n.scrollWidth<=n.clientWidth+2)));
         if (opts.screenshots) await page.screenshot({path:opts.screenshots+'/'+width+'-flow.png'});
+        await page.evaluate(()=>{
+            const {ctx}=window.story;
+            ctx.chat.push({is_user:false,name:'沈星',swipe_id:0,extra:{},
+                mes:'<<ta_plan>>内部占位\n<<ta_zh>><ta_time>第2天·正午</ta_time>沈星右臂已经痊愈。</ta_zh>'});
+        });
+        await root.locator('[data-tab=backfill]').tap();
+        const preview=root.locator('[data-fold=floorPreview]');
+        await preview.locator('summary').tap();
+        const number=preview.locator('[data-preview-field=floor]');
+        const recover=preview.locator('[data-action=recoverPreview]');
+        assert.equal(await recover.isVisible(),false);
+        await number.fill('2');
+        await number.blur();
+        await recover.waitFor({state:'visible'});
+        assert.doesNotMatch(await preview.locator('[data-preview=text]').inputValue(),/内部占位/);
+        await recover.tap();
+        const dialog=root.locator('dialog.egm-confirm');
+        assert.match(await dialog.innerText(),/右臂已经痊愈/);
+        assert.doesNotMatch(await dialog.innerText(),/内部占位/);
+        await dialog.locator('[data-action=confirmCancel]').tap();
+        await number.fill('1');
+        await number.blur();
+        await recover.waitFor({state:'hidden'});
         assert.deepEqual(errors,[]);
-        console.log('PASS '+width+'px timeline, HTTP 429, floor filter, redacted clipboard and pause/resume');
+        console.log('PASS '+width+'px timeline, HTTP 429, floor filter, redacted clipboard, pause/resume and isolated single-floor preview');
     }finally{await page.close();}
 }
 (async()=>{

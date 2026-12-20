@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '2.2.0';
+const PANEL_VERSION = '2.3.0';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -1207,6 +1207,7 @@ function backfillTabHtml(state = {}) {
               <input class="text_pole" type="number" min="0" data-preview-field="floor" value="0" style="width:72px;padding:4px 8px;">
             </label>
             <button class="menu_button egm-btn-sm" type="button" data-action="previewFloor">预览此楼</button>
+            <button class="menu_button egm-btn-sm" type="button" data-action="recoverPreview" hidden style="display:none">确认候选并补提此楼</button>
             <span class="egm-badge" data-preview="statusBadge" style="display:none;"></span>
           </div>
           <div class="egm-preview-reason" data-preview="reasonBox" style="display:none;margin-bottom:10px;padding:8px 12px;border-radius:4px;font-size:12px;line-height:1.4;"></div>
@@ -1216,7 +1217,7 @@ function backfillTabHtml(state = {}) {
               <textarea class="text_pole" data-preview="raw" rows="5" readonly style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px;resize:vertical;" placeholder="点击「预览此楼」查看该楼原始消息"></textarea>
             </div>
             <div>
-              <div style="font-size:12px;font-weight:600;margin-bottom:4px;opacity:.85;">实际输入 (text)</div>
+              <div style="font-size:12px;font-weight:600;margin-bottom:4px;opacity:.85;" data-preview="textLabel">实际输入 (text)</div>
               <textarea class="text_pole" data-preview="text" rows="5" readonly style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px;resize:vertical;" placeholder="用于建图与查询的正文，用户输入保留原文"></textarea>
             </div>
           </div>
@@ -3297,6 +3298,7 @@ function formatBackfillPlan(plan, html = false) {
     for (const [key, label] of [
         ['userFloors', '用户输入，不单独回填'],
         ['pendingFloors', '实时提取中或排队中'], ['hiddenFloors', '隐藏且无法核验'],
+        ['unclosedPlanFloors', '计划未闭合 · 请选楼预览'], ['confirmedBodyFloors', '候选正文已补提 · 保留原楼'],
         ['emptyFloors', '无有效正文'], ['staleFloors', '来源失效，回填时将清理旧记录']
     ]) {
         if (plan[key]?.length) addFloors(plan[key], label);
@@ -3332,6 +3334,7 @@ async function previewBackfill(panel) {
     else plan.textContent = text;
 }
 
+const confirmedPreviewActions=new WeakMap();
 function updateFloorPreviewDom(panel, res = {}) {
     if (!panel) return;
     const rawEl = panel.querySelector('[data-preview="raw"]');
@@ -3339,19 +3342,31 @@ function updateFloorPreviewDom(panel, res = {}) {
     const reasonEl = panel.querySelector('[data-preview="reasonBox"]');
     const badgeEl = panel.querySelector('[data-preview="statusBadge"]');
     const failed = !res.ok || ['invalid_rule', 'missing_floor'].includes(res.status);
-    const skipped = ['include_miss', 'excluded_empty', 'include_empty', 'empty_after_default_strip', 'compact_only'].includes(res.status);
+    const skipped = ['unclosed_plan','include_miss', 'excluded_empty', 'include_empty', 'empty_after_default_strip', 'compact_only'].includes(res.status);
 
     if (rawEl) rawEl.value = res.raw ?? '';
-    if (textEl) textEl.value = res.text ?? '';
+    const recover=panel.querySelector('[data-action="recoverPreview"]');
+    if (recover) {
+        recover.hidden=!res.recover;
+        recover.style.display=res.recover?'':'none';
+        if (res.recover) confirmedPreviewActions.set(recover,{...res, floor:panel.querySelector('[data-preview-field="floor"]')?.value});
+        else confirmedPreviewActions.delete(recover);
+    }
+    const label = panel.querySelector('[data-preview="textLabel"]');
+    if (label) label.textContent = res.confirmed ? '已补提的正文' : res.candidate ? '候选正文（待确认）' : '实际输入 (text)';
+    if (textEl) textEl.value = res.candidate || res.text || '';
 
     if (badgeEl) {
         badgeEl.style.display = '';
         if (failed) {
             badgeEl.className = 'egm-badge egm-badge-distorted';
             badgeEl.textContent = res.status === 'missing_floor' ? '楼层不存在' : '规则错误';
+        } else if (res.confirmed) {
+            badgeEl.className='egm-badge egm-badge-matched';
+            badgeEl.textContent='候选正文已补提';
         } else if (skipped) {
             badgeEl.className = 'egm-badge egm-badge-conflict';
-            badgeEl.textContent = res.status === 'compact_only' ? '原文缺失' : '本楼将跳过';
+            badgeEl.textContent = res.candidate ? '候选正文 · 尚未使用' : res.status === 'compact_only' ? '原文缺失' : '本楼将跳过';
         } else if (res.status === 'matched' || res.status === 'opening') {
             badgeEl.className = 'egm-badge egm-badge-matched';
             badgeEl.textContent = res.status === 'opening' ? '开场白 · 已提取' : '已匹配提取';
@@ -3368,7 +3383,7 @@ function updateFloorPreviewDom(panel, res = {}) {
         reasonEl.style.display = '';
         const reasonText = res.reason || (res.ok ? '处理成功' : '处理失败');
         const errorSuffix = Array.isArray(res.errors) && res.errors.length ? `\n${res.errors.join('\n')}` : '';
-        reasonEl.textContent = reasonText + errorSuffix;
+        reasonEl.textContent = reasonText + errorSuffix + (res.candidate && !res.confirmed?' 下方为候选正文，核对无误后可单独补提。':'');
 
         reasonEl.style.color = failed ? 'var(--egm-danger)' : skipped ? 'var(--egm-warn)' : 'var(--egm-ok)';
     }
@@ -4867,6 +4882,17 @@ async function handleClick(event) {
             if (!await confirmChange('删除这条事实？','所有知情角色都会失去这条记录。仅想更正一个角色时，请使用「撤知情」。','删除事实',{quote})) return;
             if (!await actions.deleteFact(factId)) return setNotice('记录已变更或正在回填，未删除事实。', 'warn');
             setNotice('✓ 已删除该条记忆', 'ok');
+        } else if (action === 'recoverPreview') {
+            const preview=confirmedPreviewActions.get(button);
+            if (!preview?.recover || preview.floor!==root()?.querySelector('[data-preview-field="floor"]')?.value) return;
+            if (!await confirmChange('仅补提这段候选正文？','确认候选不含计划或私密内容后，将通过建图接口补提本楼。原聊天不变。','补提此楼',{quote:preview.candidate,danger:false})) return;
+            if (!button.isConnected || confirmedPreviewActions.get(button)!==preview) return;
+            const result=await preview.recover();
+            if (button.isConnected && confirmedPreviewActions.get(button)===preview && result?.succeeded) {
+                updateFloorPreviewDom(root(),await actions.previewFloor(Number(preview.floor)));
+            }
+            if (result?.succeeded) setNotice(result.completed?'本楼已补提，请核对知情记录':'没有新增可核实记录','info');
+            else setNotice('未完成补提，请查看回填进度','warn');
         } else if (action === 'previewFloor') {
             const panelNode = root();
             const floorInput = panelNode?.querySelector('[data-preview-field="floor"]');
@@ -5075,6 +5101,8 @@ function bindPanel() {
             return;
         }
         if (target.matches('[data-preview-field="floor"]')) {
+            const recover=panel.querySelector('[data-action="recoverPreview"]');
+            if (recover) { recover.hidden=true; recover.style.display='none'; confirmedPreviewActions.delete(recover); }
             const previewBtn = panel.querySelector('[data-action="previewFloor"]');
             if (previewBtn) previewBtn.click();
             return;
@@ -6198,7 +6226,7 @@ function isLogLowRated(entry) {
     if (score >= 1 && score <= 3) return true;
     if (effectiveLogVerdict(entry) === 'bad') return true;
     const marks = effectiveLogItemMarks(entry);
-    if (Object.values(marks).some(v => v === 'noise' || v === 'leak')) return true;
+    if (Object.values(marks).some(v => v === 'noise' || v === 'leak' || v === 'stale')) return true;
     if (entry.aiEval?.status === 'done' && Array.isArray(entry.aiEval.missedCandidates) && entry.aiEval.missedCandidates.length > 0) return true;
     return false;
 }
@@ -6283,6 +6311,11 @@ function renderLogStages(entry) {
         sections.push('<p class="egm-log-note">生成中止，本轮不计入已使用记忆。</p>');
     } else if (entry.deliveryStatus === 'unverified') {
         sections.push('<p class="egm-log-note">无法唯一核对本轮记忆块，未保存最终请求内容。</p>');
+    }
+    if (entry.deliveryStatus === 'sent' && entry.judgeEvidence) {
+        const {reminders, inHistory, excerpts} = entry.judgeEvidence;
+        const count = (Array.isArray(inHistory) ? inHistory.length : 0) + (Array.isArray(excerpts) ? excerpts.length : 0);
+        sections.push(`<p class="egm-log-note">可供评分核对的材料含 ${Array.isArray(reminders) ? reminders.length : 0} 条约定与伏笔提醒、${count} 条近期正文证据。</p>`);
     }
     if (entry.replyFull) {
         sections.push(logStage(entry, 'reply', entry.replyFull, `查看本轮正文回复（${entry.replyFull.length} 字）`));
@@ -6431,6 +6464,7 @@ function renderLogBody(entry, judgeBusy) {
                 ? { lbl: '✓ 命中', cls: 'is-hit' }
                 : (currentMark === 'noise'
                     ? { lbl: '○ 冗余', cls: 'is-noise' }
+                    : currentMark === 'stale' ? { lbl: '◷ 过期', cls: 'is-noise' }
                     : (currentMark === 'leak' ? { lbl: '✕ 越权', cls: 'is-leak' } : null));
             const aiMarkHtml = aiMarkMeta
                 ? `<div class="egm-log-fact-marks"><span class="egm-badge egm-ai-mark-badge ${aiMarkMeta.cls}" title="AI 裁判单条判定">${aiMarkMeta.lbl}</span></div>`
@@ -6592,9 +6626,9 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
         if ((summary.missedFactsCount || 0) > 0) {
             pills.push(`<span class="egm-ta-pill is-warn">疑似漏召回：${summary.missedFactsCount} 项</span>`);
         }
-        const marksTotal = (summary.hitFactsCount || 0) + (summary.noiseFactsCount || 0) + (summary.leakFactsCount || 0);
+        const marksTotal = (summary.hitFactsCount || 0) + (summary.noiseFactsCount || 0) + (summary.leakFactsCount || 0) + (summary.staleFactsCount || 0);
         if (marksTotal > 0) {
-            pills.push(`<span class="egm-ta-pill is-info">事实判定：✓命中 ${summary.hitFactsCount || 0} · ○冗余 ${summary.noiseFactsCount || 0}${summary.leakFactsCount ? ` · ✕越权 ${summary.leakFactsCount}` : ''}</span>`);
+            pills.push(`<span class="egm-ta-pill is-info">事实判定：✓命中 ${summary.hitFactsCount || 0} · ○冗余 ${summary.noiseFactsCount || 0}${summary.staleFactsCount ? ` · ◷过期 ${summary.staleFactsCount}` : ''}${summary.leakFactsCount ? ` · ✕越权 ${summary.leakFactsCount}` : ''}</span>`);
         }
         if (data.sessionOnly) pills.push('<span class="egm-ta-pill is-warn">本地空间受限，部分完整日志仅在本次会话保留。</span>');
         summaryNode.innerHTML = pills.join('');

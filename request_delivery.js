@@ -11,7 +11,7 @@ import { diagnoseUnverifiedMemory, discardStalePrompt, perspectiveChanged, prepa
 import { GRAPH_OPEN_RE, GRAPH_STRIP_RE, HARO_MEMORY_MARKER, detectTransAmPresence, estimateTokens, restoreTransAmLabels, sanitizeTransAmBlocksForNpc, stripPrivatePanels } from './transam_bridge.js';
 import { personaStamp } from './turn_source.js';
 import { analysisSnapshot } from './analysis_snapshot.js';
-import { compactRecentMemory, finalizeStoryContext } from './story_context.js';
+import { recentEvidence, compactRecentMemory, finalizeStoryContext } from './story_context.js';
 import { isOpen as isMemoryCenterOpen, refreshMemoryPanel } from './memory_panel.js';
 
 // Reorder only known, unmodified blocks from this turn. ST can combine the
@@ -439,8 +439,13 @@ export async function filterOutgoingArchive(data) {
                 ownMemory.includes((rewritten && copy.remapped?.get(r.line)) || r.line)) : [];
             enterGenerationPhase(captured.trace, 'after');
             traceFlow('checked',captured.trace?.floor,{ms:Math.round(nowMs()-(captured.trace?.start ?? nowMs()))});
+            const followups = verified ? [...(captured.focusLines || []).filter(r => r.kind === 'thread' || r.kind === 'promise'),
+                ...promptState.pendingRecallContext.sentReminders.map(r => ({...r, kind:'promise', owners:[r.npcId]}))]
+                .map(row => ({...row, line:(rewritten && copy.remapped?.get(row.line)) || row.line})) : [];
             memoryLogStore?.recordOutgoing?.(chatId, captured.recallLogId, {
-                ownMemory, verified, recheck: true, referencedIds: rewritten ? copy.referencedIds : logCapture.referencedIds,
+                ownMemory, verified, recheck: true, followups,
+                recent: verified && recentRows.length ? recentEvidence(data.messages, recentRows) : null,
+                referencedIds: rewritten ? copy.referencedIds : logCapture.referencedIds,
                 stats:generationStats(captured.trace)
             });
             if (typeof isMemoryCenterOpen === 'function' && isMemoryCenterOpen()) refreshMemoryPanel();

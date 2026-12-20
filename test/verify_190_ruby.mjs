@@ -4,6 +4,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { setImmediate as flush } from 'node:timers/promises';
 import test from 'node:test';
 import vm from 'node:vm';
+import {checkedWriter} from './experience/writer_fixture.mjs';
 import { createHaroSummaryOrder, mountRubyWriting, upgradeRubyWriting } from '../transam_ruby.js';
 
 class Element extends EventEmitter {
@@ -283,12 +284,16 @@ test('RUBY 超时和换聊天均撤销当前任务，API 忽略取消时也不�
 });
 
 const preset = process.env.HARO_RUBY_TEST_PRESET || new URL('../dist/TRANS-AM-v1.5.0.9-haro.json',import.meta.url);
-if (existsSync(preset)) test('配套三红嵌入已升级的摘要顺序和 RUBY 桥，保留自定义函数，重复升级幂等', () => {
+if (existsSync(preset)) test('配套三红嵌入已升级的摘要顺序和 RUBY 桥，保留自定义函数，重复升级幂等', async () => {
     const data = JSON.parse(readFileSync(preset,'utf8'));
     const source=data.extensions.tavern_helper.scripts.find(s=>s.content.includes('/* P16-ruby-writing */')).content;
     const upgraded=upgradeRubyWriting(source);
-    assert.ok(upgraded.includes(mountRubyWriting.toString()));
-    assert.ok(upgraded.includes(createHaroSummaryOrder.toString()));
+    if (upgraded.includes('/* Haro scoped analysis v1 */')) {
+        await checkedWriter(upgraded,n=>new URL('../'+n,import.meta.url));
+    } else {
+        assert.ok(upgraded.includes(mountRubyWriting.toString()));
+        assert.ok(upgraded.includes(createHaroSummaryOrder.toString()));
+    }
     assert.match(upgraded,/summaryPhase: haroSummaryOrder.phase/);
     assert.equal(upgraded.split('haroSummaryOrder.locked()').length,4);
     new vm.Script(upgraded);

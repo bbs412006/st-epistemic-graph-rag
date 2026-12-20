@@ -1,3 +1,4 @@
+import { mismatchedCommitmentDay, sameCommitmentMoment } from './commitment_time.js';
 // A model may propose a change, but the current branch's prose must support it.
 // Use the same checks for inline, silent and archival extraction.
 import { findQuoteSpan } from './quote_match.js';
@@ -110,7 +111,7 @@ function matchesPerformance(graph, commitment, quote, context, action) {
     const prior = origin.quote || origin.content;
     const agreement = prior.search(agreed);
     const start = clause(agreement < 0 ? prior : prior.slice(0,agreement));
-    const speakers = start.split(/[向对给把将]/u)[0];
+    const speakers = start.split(/当着|[向对给把将]/u)[0];
     const named = unique([...origin.knowers, ...array(origin.withNpcs), ...(origin.actorId?[origin.actorId]:[])].flatMap(id=>names(graph,id))
         .concat([...graph.npcs.keys()].filter(name=>speakers.includes(name))));
     const actors = named.filter(n => speakers.includes(n));
@@ -133,12 +134,21 @@ function matchesPerformance(graph, commitment, quote, context, action) {
         if (/见面|碰面|会合|赴约/u.test(origin.content)) return /见了面|见面了|见到了|碰面|会合|赴约/u.test(quote);
         return true;
     }
-    const object = deliveryObject(prior) || deliveryObject(origin.content);
+    // A second sentence may describe the acceptance. It must not become
+    // part of the object or turn the recipient into a co-promiser.
+    const terms = prior.split(/[。！？\n]/u).find(line=>handover.test(line)) || prior;
+    const object = deliveryObject(terms) || deliveryObject(origin.content.split(/[，。！？\n]/u)[0]);
     if (object) {
         const objects = action === 'partial' ? object.split(/[和与及、]/u) : [object];
         if (!objects.some(o=>o.length >= 2 && handedOver(o, quote))) return false;
     }
     if (!object && origin.triggerItems?.length && !origin.triggerItems.some(item=>handedOver(item,quote))) return false;
+    const hand = quote.slice(0,position+1) + quote.slice(position+1).split(/[，。！？\n]/u)[0];
+    const intended = named.filter(n=> !actors.includes(n) &&
+        (terms.includes('向'+n) || terms.includes('交给'+n) || terms.includes('还给'+n) ||
+        (terms.includes('当着'+n+'的面') && /向[他她]/u.test(terms))));
+    if (intended.length && /给|向/.test(hand) &&
+        !intended.some(n=>['给','给了','向'].some(prefix=>hand.includes(prefix+n)))) return false;
     const recipient = prior.match(/(?:交给|还给|给|递给|送给)了?([\p{L}·]{1,12}?)(?:了)?[。！？.!?]?$/u)?.[1];
     if (recipient && !quote.includes('给'+recipient) && !quote.includes('给了'+recipient)) return false;
     return true;
@@ -185,7 +195,7 @@ function sharedSubject(record, quote, omit) {
     return Boolean(record.triggerLocation && quote.includes(record.triggerLocation));
 }
 
-function findTarget(graph, rows, action, id, knowers, fields, quote) {
+function findTarget(graph, rows, action, id, knowers, fields, quote, storyTime) {
     const candidates = rows.filter(c => {
         if (id && c.id !== id) return false;
         if (action !== 'inform' && !live(c)) return false;
@@ -195,7 +205,13 @@ function findTarget(graph, rows, action, id, knowers, fields, quote) {
         if (action !== 'inform' && !knowers.some(n => parties.includes(n))) return false;
         if (fields.withNpcs.length && !fields.withNpcs.some(n => parties.includes(n))) return false;
         if (action !== 'reschedule') {
-            if (c.triggerTime && fields.triggerTime && canon(c.triggerTime) !== canon(fields.triggerTime)) return false;
+            // A deadline and an actual delivery can differ. An explicitly
+            // dated or punctual performance must agree with the scene clock.
+            const dated=/按时|准时|如期|如约|第[〇零一二两三四五六七八九十百\d]+[天日]|正午|中午|清晨|上午|傍晚|下午|晚间|夜晚|\d+[月日号时点]/u.test(quote);
+            if (action==='fulfill' && dated && handover.test(c.content) &&
+                !/提前|迟到|迟了|延期|逾期|推迟|补交/u.test(quote) && mismatchedCommitmentDay(c.triggerTime,c.createdStoryTime,storyTime)) return false;
+            if (c.triggerTime && fields.triggerTime && canon(c.triggerTime) !== canon(fields.triggerTime) &&
+                !sameCommitmentMoment(c.triggerTime, fields.triggerTime, c.createdStoryTime, storyTime)) return false;
             if (c.triggerLocation && fields.triggerLocation && canon(c.triggerLocation) !== canon(fields.triggerLocation)) return false;
         }
         const omit = parties.flatMap(n => names(graph,n));
@@ -353,7 +369,7 @@ export function applyCommitmentChanges(graph, changes, {
             continue;
         }
 
-        const c = findTarget(graph, rows, action, id, actorId?[...knowers,actorId]:knowers, fields, quote);
+        const c = findTarget(graph, rows, action, id, actorId?[...knowers,actorId]:knowers, fields, quote, storyTime);
         if (!c) continue;
         if ((action === 'fulfill' || action === 'partial') && !matchesPerformance(graph,c,quote,context,action)) continue;
         let patch = {};

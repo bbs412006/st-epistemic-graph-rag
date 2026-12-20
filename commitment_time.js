@@ -117,3 +117,42 @@ export function commitmentTimeStage(triggerTime, createdStoryTime, currentStoryT
     if (start >= target.start - 60 && end < target.start) return 'near';
     return '';
 }
+
+// Even if the model repeats the agreement verbatim or omits its date,
+// a clearly different story day cannot silently discharge a dated handover.
+export function mismatchedCommitmentDay(original, created, current) {
+    const term=clean(original);
+    const origin=dateParts(clean(created));
+    const elapsed=dateDelta(origin,dateParts(clean(current)));
+    const offset=relativeDays.find(([re])=>re.test(term))?.[1] ?? dateDelta(origin,dateParts(term));
+    return elapsed!=null && offset!=null && elapsed!==offset;
+}
+
+// A reminder window is not evidence of performance. Only compare two
+// unambiguous terms against their own story dates (never wall time).
+export function sameCommitmentMoment(original, given, created, current) {
+    const ref = dateParts(clean(created)), now = dateParts(clean(current));
+    const elapsed = dateDelta(ref, now);
+    if (elapsed == null || elapsed < 0) return false;
+    function parse(value, anchor) {
+        const s=clean(value).trim();
+        const match=/^(第\s*\d+\s*[天日]|(?:\d{4}[-/.年])?\d{1,2}[-/.月]\d{1,2}(?:日|号)?|(?:今|明|后|大后)[天日]|次日|翌日|当天|当日|\d+[日天](?:以|之)?后|明(?=早|晚|晨|夜)|今(?=早|晚|晨|夜))[\s·]*(凌晨|早上?|晨|清晨|上午|中午|正午|午后|下午|傍晚|黄昏|晚上?|夜晚|夜|夜里|深夜|午夜)?\s*(\d{1,2}(?::\d{2}|[点时](?:半|\d{1,2}分?)?))?$/u.exec(s);
+        if (!match) return null;
+        const absolute=dateParts(match[1]);
+        const offset=relativeDays.find(([re])=>re.test(s))?.[1] ?? Number(/^(\d+)[日天]/.exec(s)?.[1]);
+        const day=absolute ? dateDelta(ref,absolute) : anchor+offset;
+        if (!Number.isSafeInteger(day) || day<0) return null;
+        const time=clock((match[2]==='夜'?'夜里':match[2]==='晨'?'清晨':match[2]||'')+(match[3]||''));
+        if ((match[2] || match[3]) && !time) return null;
+        return {day,time};
+    }
+    const a=parse(original,0),b=parse(given,elapsed);
+    if (!a || !b || a.day!==b.day || b.day!==elapsed) return false;
+    if (!a.time || !b.time) return !a.time && !b.time;
+    const observed=clock(clean(current));
+    if (observed && (observed.start>b.time.end || observed.end<b.time.start ||
+        observed.start>a.time.end || observed.end<a.time.start)) return false;
+    if (a.time.exact && !b.time.exact) return false;
+    if (!b.time.exact && (a.time.start!==b.time.start || a.time.end!==b.time.end)) return false;
+    return b.time.start>=a.time.start && b.time.end<=a.time.end;
+}

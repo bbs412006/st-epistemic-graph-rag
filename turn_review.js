@@ -175,7 +175,7 @@ function currentScenes(graph, floor, event) {
 }
 
 export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoCommitments = true }) {
-    const gaps = [];
+    const gaps = [], seenGaps = new Set();
     event ??= graph?.events?.get(report?.eventId);
     if (!graph || !event || event.messageId !== floor || event.sourceDeleted || event.backfill || event.npcRepair ||
         typeof prose !== 'string' || !prose.trim()) return { gaps };
@@ -210,14 +210,31 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
     const summaries = [...sentences(String(raw || ''), true)].map(s => ({ ...s, terms: topicWords(s.norm, names) }));
     const add = (kind, sentence, fact, npcId) => {
         const scene = fact ? scenes.get(fact.eventId) : scenes.size === 1 ? event : null;
+        const signature=JSON.stringify([kind,sentence.start,fact?.id,npcId]);
+        if (seenGaps.has(signature)) return;
+        seenGaps.add(signature);
         gaps.push({ kind, text: sentence.text, start: sentence.start, ...(fact && { factId: fact.id }),
             ...(npcId && { npcId }), ...(scene && { sceneId: scene.id }),
             ...(Number.isInteger(scene?.segmentIndex) && { segmentIndex: scene.segmentIndex }) });
     };
     for (const s of sentences(prose)) {
+        // A rewritten quote may have been rejected on the resolution
+        // while the initial "opened the box" matched a separate fact.
+        // Request a fresh literal quote for the specifically rejected pair.
+        for (const pair of event.rejectedPairs || []) {
+            const fact = graph.facts.get(pair.factId);
+            const prior = fact?.supersedesFactId && graph.facts.get(fact.supersedesFactId);
+            const topic = prior?.narrative?.key;
+            if (!topic || !s.text.includes(topic) || !s.text.includes(pair.npcId) ||
+                fact.eventId!==event.id || fact.authorRevoked?.includes(pair.npcId) ||
+                !graph.knowledgeAt(pair.npcId,prior.id,floor-1) || graph.knowledgeAt(pair.npcId,fact.id,floor) ||
+                !/确认|查明|揭晓|证实|揭开|破解|解开|发现/u.test(s.text)) continue;
+            add('grant',s,fact,pair.npcId);
+        }
         const terms = topicWords(s.norm, names);
         const key = paraphraseKey(s.text);
-        const exact = facts.filter(row => (key && key === row.key) || row.quotes.some(q => s.norm.includes(q)));
+        const exact = facts.filter(row => (key && key === row.key) || row.quotes.some(q => s.norm.includes(q)) ||
+            (s.norm.length>=6 && row.norm.includes(s.norm) && prose.includes(row.fact.content)));
         const matches = exact.length ? exact : facts.filter(row => {
             if (key && row.key) return false;
             if (s.type && row.type && s.type !== row.type) return false;
@@ -229,6 +246,13 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
             return s.type && s.type === row.type &&
                 (!names.some(n => s.norm.includes(n)) || !names.some(n => row.norm.includes(n)));
         });
+        // “某人亲眼看见…” already used verbatim for this person's
+        // WITNESS edge is evidence of that event, not another missing fact.
+        const witnessed = (report?.witnessEvidence || []).find(w =>
+            prose.includes(w.quote) && w.quote.includes(s.text) && s.text.startsWith(w.npcId) &&
+            /^亲(?:眼看见|耳听到)[^，；。！？\n]{1,48}[。！]?$/u.test(s.text.slice(w.npcId.length)) &&
+            facts.some(row=>row.fact.id===w.factId));
+        if (witnessed && !matches.length) continue;
         if (!matches.length) {
             // A weaker cue needs independently matching subject matter in the
             // companion summary. Its text and names never enter the result.
@@ -239,7 +263,7 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
             if (fact.authorOriginalContent || fact.manual || fact.supersededBy || fact.isSecret || fact.subtle || fact.inferenceTarget ||
                 fact.requiresAbilities?.length) continue;
             for (const id of candidates.get(fact.eventId)) {
-                if (fact.authorRevoked?.includes(id) || graph.knowledgeEdges?.get(id)?.has(fact.id)) continue;
+                if (witnessed?.npcId===id || fact.authorRevoked?.includes(id) || graph.knowledgeEdges?.get(id)?.has(fact.id)) continue;
                 if (people.get(id)?.some(name => (matches.length === 1 || norm.includes(canonical(name))) &&
                     namedAction(s.text, name, s.type))) add('grant', s, fact, id);
             }

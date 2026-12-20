@@ -511,6 +511,7 @@ function computeBasePairSimilarity(a, b, { visible, embedder, space }) {
  * 将复杂度从 O(pool × K²) 降至 O(pool × K)，并将动态同事件惩罚独立叠加。
  */
 export function selectWithMMR(sortedCandidates, {
+    leadIndex = 0,
     topK = 8,
     visible,
     embedder = null,
@@ -519,7 +520,7 @@ export function selectWithMMR(sortedCandidates, {
     sameEventFloor = 0.65,
     poolMultiplier = 4
 } = {}) {
-    if (!Array.isArray(sortedCandidates) || sortedCandidates.length <= 1 || topK <= 1) {
+    if (!Array.isArray(sortedCandidates) || sortedCandidates.length <= 1 || topK <= 0) {
         return Array.isArray(sortedCandidates) ? sortedCandidates.slice(0, topK) : [];
     }
 
@@ -536,8 +537,8 @@ export function selectWithMMR(sortedCandidates, {
     }));
     const eventCounts = new Map();
 
-    // 第 1 名始终保留最高分，确保精准单条召回与 MRR 首位不退化
-    const firstItem = remaining.shift();
+    // 精确查询沿用最高分。仅综合查询可指定同一候选池内的独立来源。
+    const firstItem = remaining.splice(leadIndex > 0 && leadIndex < remaining.length ? leadIndex : 0, 1)[0];
     selected.push(firstItem.cand);
     if (firstItem.eventId) eventCounts.set(firstItem.eventId, 1);
     let lastPicked = firstItem.cand;

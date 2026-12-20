@@ -1,3 +1,4 @@
+import {repairStateLinks} from './role_engine.js';
 // Serialize and restore compatible graph snapshots.
 import { cloneEvidence } from './knowledge_history.js';
 import { copyBeliefs } from './perspective_beliefs.js';
@@ -36,7 +37,7 @@ export function serialize(graph, { binaryEmbeddings = false, includeEmbeddings =
     };
     return {
         ...(graph.beliefObservations.length && { beliefObservations: copyBeliefs(graph.beliefObservations) }),
-        roleSchema: 1, factSeq: graph.factSeq,
+        stateSchema: 2, roleSchema: 1, factSeq: graph.factSeq,
         ...serializePersonas(graph),
         ...(graph.followupImport && { followupImport:{...graph.followupImport} }),
         ...(graph.excludedNpcs.size ? {excludedNpcs:[...graph.excludedNpcs.values()].map(n=>({...n,aliases:[...n.aliases]}))} : {}),
@@ -285,6 +286,7 @@ export function deserialize(graph, data) {
     for (const record of Array.isArray(data.excludedNpcs) ? data.excludedNpcs : []) graph.excludeNpcRecord(record);
     graph.factsByStateKey=new Map();
     for (const f of graph.facts.values()) if (f.state) graph._indexFactState(f);
+    if (data.stateSchema!==2) repairStateLinks(graph,{healthOnly:true});
     recordVerifiedRecalls(graph, data.verifiedRecalls);
     graph.graphVersion++;
     graph._episodeCache?.clear?.();

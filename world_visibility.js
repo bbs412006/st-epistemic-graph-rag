@@ -1,3 +1,4 @@
+import { acceptedPromise, soloAction, explicitLie } from './action_evidence.js';
 // Narrator classification and verified public background.
 import { attributionKey, attributionRows, literalActor, literalSentences } from './narrator_memory.js';
 import { historyOf, rebuildKnowledge } from './knowledge_history.js';
@@ -102,6 +103,55 @@ export function reconcileAttribution(graph, sourceFor, { floor = null, audit = t
                 result.corrected++;
             }
         }
+    }
+    // Inspect facts directly. An item location may also be projected into
+    // a profile, which deliberately excludes it from the narrator's list.
+    const candidates=floor===null ? graph.facts.values() :
+        [...(graph.factsByFloor.get(floor)||[])].map(id=>graph.facts.get(id));
+    for (const fact of candidates) {
+        if (!fact || fact.manual || fact.authorOriginalContent || fact.authorRevoked?.length ||
+            fact.sourceDeleted || fact.narratorChoice || fact.narratorBackground || fact.subtle ||
+            fact.requiresAbilities?.length || fact.inferenceTarget || !/独自|亲自|亲手|故意骗|当面(?:答应|应允)/u.test(fact.content)) continue;
+        const event=graph.events.get(fact.eventId);
+        if (!event || event.partialDelta || event.incompleteExtraction || event.segmentOf || event.segmentIds?.length ||
+            Number.isInteger(event.segmentIndex) || event.backfill?.rejectedFactIds?.includes(fact.id)) continue;
+        const basis=source(fact);
+        if (!basis) continue;
+        const rejected=event.rejectedPairs?.filter(p=>p.factId===fact.id) || [];
+        const present=event.participants || [];
+        const recoverPresence=!present.length && rejected.length===1 && event.trackedNpcs?.includes(rejected[0].npcId);
+        let grant;
+        if (rejected.length===1 && fact.isSecret && fact.content.includes('故意骗')) {
+            const listener=rejected[0].npcId, sender=present.filter(n=>fact.content.startsWith(n+'故意骗'+listener+'说：'));
+            const version=fact.content.match(/说：“([^“”\n]+)”$/u)?.[1];
+            if (!version || sender.length!==1 || !present.includes(listener)) continue;
+            const rest=basis.text.slice(basis.text.indexOf(fact.content)+fact.content.length);
+            const quote=fact.content+rest.split(/[。！？\n]/u)[0];
+            const candidate={npcId:listener,factId:fact.id,sourceType:'HEARSAY',sourceNpc:sender[0],distortedContent:version,quote};
+            if (explicitLie(candidate,fact,present,basis.text)) grant={...candidate,sourceType:'RUMOR_FALSE'};
+        } else if (recoverPresence || (!fact.evidenceIssue && !rejected.length)) {
+            const actors=(recoverPresence?[rejected[0].npcId]:present).filter(id=>graph.npcs.has(id) &&
+                (!event.trackedNpcs?.length || event.trackedNpcs.includes(id)) && soloAction(graph,fact,id,basis.text));
+            if (!actors.length && !recoverPresence && !rejected.length && /当面(?:答应|应允)/.test(fact.content)) {
+                const person=acceptedPromise(graph,fact,present,basis.text);
+                if (person) actors.push(person);
+            }
+            if (actors.length===1) grant={npcId:actors[0],factId:fact.id,sourceType:'ACTOR',quote:fact.content};
+        }
+        if (!grant || graph.knowledgeEdges.get(grant.npcId)?.has(fact.id) ||
+            npcGrantVerifier(basis.text,graph)(grant,fact)) continue;
+        if (recoverPresence) event.participants=[grant.npcId];
+        if (!graph.grantKnowledge({...grant,sceneId:event.id,learnedAtMsg:fact.messageId})) {
+            if (recoverPresence) event.participants=present;
+            continue;
+        }
+        if (recoverPresence) graph.messagePresence.set(fact.messageId,new Set(event.participants));
+        if (rejected.length) {
+            event.rejectedPairs=event.rejectedPairs.filter(p=>p.factId!==fact.id || p.npcId!==grant.npcId);
+            if (event.refusedGrantCount>0) event.refusedGrantCount--;
+            delete fact.evidenceIssue;
+        }
+        result.repaired++;
     }
     for (const row of attributionRows(graph, Infinity, { localFloor: floor })) {
         if (!row.canActivate && (row.kind !== 'review' || row.isSecret)) continue;

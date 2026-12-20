@@ -4,11 +4,13 @@ import { existsSync, readFileSync } from 'node:fs';
 import { setImmediate as flush } from 'node:timers/promises';
 import { test } from 'node:test';
 import vm from 'node:vm';
-import { createHaroSummaryOrder, mountRubyWriting } from '../transam_ruby.js';
+import { checkedFactories } from './experience/writer_fixture.mjs';
+import { createHaroSummaryOrder as oldOrder, mountRubyWriting as oldMount } from '../transam_ruby.js';
 import { patchHistoryHandoff } from '../transam_history.js';
 
 // CI can run the actual review helper and both schedulers without a preset.
 // Release runs also use the embedded archive, parser, abort and writer functions.
+let createHaroSummaryOrder=oldOrder,mountRubyWriting=oldMount;
 const requested = process.env.HARO_SEQUENCE_TEST_PRESET || process.argv[2];
 const preset = requested || [
     new URL('../dist/TRANS-AM-v1.5.0.9-haro.json', import.meta.url),
@@ -20,6 +22,7 @@ if (preset) {
     assert.ok(patchHistoryHandoff(p, () => '').reviewReady);
     source = p.extensions.tavern_helper.scripts.find(s=>s.content.includes('/* P32-haro-review */')).content;
     const embedded = source.replaceAll('\r\n', '\n');
+    ({createHaroSummaryOrder,mountRubyWriting}=await checkedFactories(embedded,n=>new URL('../'+n,import.meta.url)));
     for (const fn of [createHaroSummaryOrder, mountRubyWriting]) {
         assert.ok(embedded.includes(fn.toString().replaceAll('\r\n', '\n')), '预设调度函数未同步升级 ' + fn.name);
     }

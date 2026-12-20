@@ -37,6 +37,7 @@ export function scopedReadiness(request={}) {
     if (archiveState.backfillJob || [...jobState.turnTasks].some(j=>j.chatId===chatId && j.phase==='ingest')) return stop('ingest');
     for (const floor of range) {
         if (ctx.chat[floor]?.is_user) continue;
+        if (purpose==='archive' && graph.floorEvidence?.(floor).gap) return stop('gap');
         const event=realtimeEventAt(graph,floor);
         if (pendingSilentTurn(ctx,floor)) return stop('pending');
         if (silentFailureMatches(ctx,buildState.failedSilentJobs.get(chatId+':'+floor),true)

@@ -1,5 +1,5 @@
 // Haro runtime · Backfill planning, controlled requests and author repair.
-import { applyBackfillCommitments, assessFloorsRealtimeCoverage, backfillAttemptId, backfillPersonaHint, backfillTrackingHint, backfillUnitStatus, buildEscapedBackfillPrompt, buildFloorCoverageIndex, calendarExtractionRules, decodeBatch, estimateBackfillTokens, estimateBatchTokens, extractionRules, floorStamp, floorStatusLists, formatBackfillSkipSummary, formatEmptySmartBackfillMessage, mergeBackfillItem, missingFoldedOriginal, nextBatch, planSources, planTransamGapSources, replyStatus, resolveBackfillBudget, resolveBackfillUnit, reviewRealtime, rowData, settledUnit, summaryBook, updateCoverage } from './backfill.js';
+import { confirmedCandidate, previewBackfillFloor, applyBackfillCommitments, assessFloorsRealtimeCoverage, backfillAttemptId, backfillPersonaHint, backfillTrackingHint, backfillUnitStatus, buildEscapedBackfillPrompt, buildFloorCoverageIndex, calendarExtractionRules, decodeBatch, estimateBackfillTokens, estimateBatchTokens, extractionRules, floorStamp, floorStatusLists, formatBackfillSkipSummary, formatEmptySmartBackfillMessage, mergeBackfillItem, missingFoldedOriginal, nextBatch, planSources, planTransamGapSources, replyStatus, resolveBackfillBudget, resolveBackfillUnit, reviewRealtime, rowData, settledUnit, summaryBook, updateCoverage } from './backfill.js';
 import { buildRoute, MODULE, currentChatId, currentStoryFilter, getSettings, persistSettings, toast } from './runtime_config.js';
 import { archiveState, buildState, floorState, jobState, panelState, scoreState, storeState, uiHooks } from './runtime_state.js';
 import { recordMemoryOp, setMemoryProgress, traceApiCall, traceFlow } from './diagnostics.js';
@@ -119,9 +119,26 @@ function inspectBackfillSources(ctx, bookName, book, mode, snapshot, attemptedKe
         for (const [floor] of old.refs || []) stale.add(floor);
     }
     const hidden = new Set(diagnostics.hiddenFloors);
+    const unclosedPlanFloors=[], confirmedBodyFloors=[];
+    if (diagnostics.unclosedPlanCount) {
+        diagnostics.skippedFloors=diagnostics.skippedFloors.filter(r=>{
+            if (r.status!=='unclosed_plan') return true;
+            const i=r.floor, row=chat[i];
+            if (index.rawFloors.has(i) && confirmedCandidate(snapshot,row,i,
+                previewBackfillFloor(row,storyFilter,i).candidate,index)) {
+                confirmedBodyFloors.push(i);
+                return false;
+            }
+            unclosedPlanFloors.push(i);
+            return true;
+        });
+        diagnostics.unclosedPlanCount=unclosedPlanFloors.length;
+        diagnostics.summary=formatBackfillSkipSummary(diagnostics);
+    }
+    const quarantined=new Set([...unclosedPlanFloors,...confirmedBodyFloors]);
     const empty = [], userFloors = [];
     for (let i = 0; i < chat.length; i++) {
-        if (hidden.has(i) || pending.has(i) || missing.has(i) || covered.has(i)) continue;
+        if (quarantined.has(i) || hidden.has(i) || pending.has(i) || missing.has(i) || covered.has(i)) continue;
         if (!chat[i]?.is_user) empty.push(i);
         else if (realtime.has(i)) covered.add(i);
         else userFloors.push(i);
@@ -149,6 +166,8 @@ function inspectBackfillSources(ctx, bookName, book, mode, snapshot, attemptedKe
         ...floorStatusLists(states),
         totalFloors: chat.length, plannedFloors: sorted(missing), staleFloors: sorted(stale),
         coveredFloors: sorted(covered).filter(i => !missing.has(i)), pendingFloors: sorted(pending),
+        ...(unclosedPlanFloors.length && {unclosedPlanFloors}),
+        ...(confirmedBodyFloors.length && {confirmedBodyFloors}),
         hiddenFloors: sorted(hidden), userFloors, emptyFloors: empty, archiveUnits: planned.filter(s => s.book).length
     };
     return { planned, index, obsolete, preview, diagnostics, storyFilter, regroup };
@@ -209,7 +228,7 @@ function retireBackfillEvents(staged, ids) {
     staged.invalidateChaptersByFactIds(removed);
 }
 
-export async function startBackfill(mode = 'gap') {
+export async function startBackfill(mode = 'gap', approved = null) {
     if (archiveState.backfillJob) return;
     const initialChatId = getContext()?.chatId;
     const route=buildRoute();
@@ -240,7 +259,7 @@ export async function startBackfill(mode = 'gap') {
     const bookName = summaryBook(ctx);
     const onlyBook = mode === 'book';
     const s = getSettings();
-    if (mode !== 'transam_gaps') {
+    if (!approved && mode !== 'transam_gaps') {
         s.backfillMode = onlyBook ? 'book' : 'gap';
         jQuery('#eg_backfill_mode').val(s.backfillMode);
         panelState.sidebarChoices?.refresh();
@@ -253,20 +272,30 @@ export async function startBackfill(mode = 'gap') {
     const setProgress = text => {
         if (archiveState.backfillJob === job && getContext()?.chatId === chatId) setMemoryProgress(text, archiveState.lastBackfillDiagnostics?.summary);
     };
-    const active = () => !job.stop && route===buildRoute() && archiveState.backfillJob === job && storeState.activeGraphChatId === chatId && getContext()?.chatId === chatId;
+    const samePreview=()=> !approved || approved.current();
+    const active = () => !job.stop && samePreview() && route===buildRoute() && archiveState.backfillJob === job && storeState.activeGraphChatId === chatId && getContext()?.chatId === chatId;
     const abortErr = () => Object.assign(new Error('已停止生成'), { name: 'AbortError' });
     async function readSourcesState() {
         const live = getContext();
         if (job.stop) throw abortErr();
         if (!active() || summaryBook(live) !== bookName) throw Error('聊天或总结书已切换');
-        const book = await readBackfillBook(live,bookName,controller?.signal);
+        const book = approved ? null : await readBackfillBook(live,bookName,controller?.signal);
         if (job.stop) throw abortErr();
-        if (bookName && !book) throw Error('无法读取当前聊天的总结书');
+        if (!approved && bookName && !book) throw Error('无法读取当前聊天的总结书');
         if (!active() || summaryBook(getContext()) !== bookName) throw Error('聊天或总结书已切换');
         const liveCtx = getContext();
         if (expectedBinding !== bindingSnapshot(liveCtx)) throw Error('主角身份已变化，请重新回填');
         if (detectTransAmPresence(liveCtx, globalThis).busy) throw Error('三红大总结已开始，请稍后重新回填');
         if (floorState.floorWrite || unreportedDeletion(liveCtx.chat)) throw Error('楼层已删除，请重新核对后回填');
+        if (approved) {
+            const storyFilter=currentStoryFilter();
+            const index=buildFloorCoverageIndex(graph);
+            const planned=planSources(liveCtx,'',null,false,{storyFilter,approved,rawFirst:true});
+            if (!planned.length) throw Error('候选正文已变化，请重新预览');
+            for (const s of planned) s.swipe=approved.swipe;
+            return {planned:planned.filter(s=>!settledUnit(backfillUnitStatus(graph,s,index))),
+                index,obsolete:new Set(),regroup:false,storyFilter};
+        }
         const state = inspectBackfillSources(liveCtx, bookName, book, mode, graph, attemptedKeys);
         archiveState.lastBackfillDiagnostics = state.diagnostics;
         return state;
@@ -431,7 +460,7 @@ export async function startBackfill(mode = 'gap') {
                 index
             });
             if (!batch.length && !obsolete.size && !replacementItems.size) {
-                if (!sources.length && completed === 0 && !onlyBook && archiveState.lastBackfillDiagnostics?.skippedFloors?.length) {
+                if (!approved && !sources.length && completed === 0 && !onlyBook && archiveState.lastBackfillDiagnostics?.skippedFloors?.length) {
                     const liveSettings = getSettings();
                     const tailReserve = Number(liveSettings.recentWindowSize) || 16;
                     setProgress(formatEmptySmartBackfillMessage({ tailReserve, diagnostics: archiveState.lastBackfillDiagnostics }));
@@ -585,6 +614,7 @@ export async function startBackfill(mode = 'gap') {
                     }
                     const receipt = staged.events.get(id)?.backfill;
                     if (!receipt) throw Error('无法核对本批记忆的来源');
+                    if (approved) receipt.confirmedBody=true;
                     receipt.refusedGrantCount = refusedCount;
                     for (const fid of [...(receipt.rejectedFactIds || []), ...(refused || []).map(r => r.factId)]) {
                         const rejected = staged.facts.get(fid);
@@ -595,12 +625,12 @@ export async function startBackfill(mode = 'gap') {
                         const floor = merged.event.messageId;
                         const row = getContext().chat[floor];
                         if (row && !row.is_user && !row.is_system) local = staged.reconcileAttribution(
-                            () => turnEvidence(rowData(row).text, floor).prose, { floor, audit: false });
+                            () => approved?.text || turnEvidence(rowData(row).text, floor).prose, { floor, audit: false });
                     }
                     if (!receipt.book && !refusedCount && !item.skippedCount) {
                         const floor=merged.event.messageId, original=getContext().chat[floor];
                         if (original && !original.is_user && !original.is_system)
-                            staged.projectProfileChanges(merged.facts,floor,turnEvidence(rowData(original).text,floor).prose,[],id);
+                            staged.projectProfileChanges(merged.facts,floor,approved?.text || turnEvidence(rowData(original).text,floor).prose,[],id);
                         if (staged.personas.size && buildFloorCoverageIndex(staged).profileEvents.has(id)) {
                             receipt.profileOnly=true;
                             receipt.archiveComplete=false;
@@ -656,10 +686,11 @@ export async function startBackfill(mode = 'gap') {
                 replacementSources.clear();
                 replacementPlan = undefined;
             }
-            await syncGhostHiddenFloors(getContext());
+            if (!approved) await syncGhostHiddenFloors(getContext());
         }
+        if (!job.stop && !samePreview()) throw Error('预览来源已变化，已停止补提');
         if (!job.stop && route!==buildRoute()) throw Error('回填连接已变化，未继续发送或写入，请核对后重试');
-        const finalSkipSummary = formatBackfillSkipSummary(archiveState.lastBackfillDiagnostics);
+        const finalSkipSummary = approved ? '' : formatBackfillSkipSummary(archiveState.lastBackfillDiagnostics);
         const finalSkipSuffix = finalSkipSummary ? `（跳过：${finalSkipSummary}）` : '';
         if (job.stop) {
             setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');
@@ -682,11 +713,12 @@ export async function startBackfill(mode = 'gap') {
             (details.length ? '，' + details.join('，') + '，可再次补缺' : '');
         setProgress(onlyBook && !bookName ? '当前聊天没有绑定大总结世界书，可选择智能补缺' : '回填结束，' + summary);
         if (completed || noFactsCount || details.length) {
-            traceFlow('backfillDone',-1,{sources:completed+noFactsCount,gaps:partialCount+skippedRefusedCount+emptyCount},
+            traceFlow('backfillDone',approved?.floor ?? -1,{sources:completed+noFactsCount,gaps:partialCount+skippedRefusedCount+emptyCount},
                 !!(partialCount+skippedRefusedCount+emptyCount),chatId);
             recordMemoryOp(chatId, {
                 opType: 'backfill',
-                title: `老存档回填完成（${mode}）`,
+                title: approved ? '候选正文补提完成' : `老存档回填完成（${mode}）`,
+                ...(approved && {floor:approved.floor}),
                 summary: summary + finalSkipSuffix,
                 stats: { mode, completed, noFactsCount, emptyCount, partialCount, skippedRefusedCount, aborted: false }
             });

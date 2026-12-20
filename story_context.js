@@ -19,7 +19,7 @@ function policy({ guard, semi, auto, pace }) {
         '人物按亲历、可感知线索和哈啰署名授权分别行动。未摘录的亲历仍有效，推测不能当成已知。关系倾向不改变数值或身份。不要复述分析，禁止将建议本身写入摘要、建图、授权或履约记录。';
 }
 
-function recentEvidence(messages, recentRows) {
+export function recentEvidence(messages, recentRows) {
     // In a live request both the selected swipe and the text surviving the
     // final host transformations must contain the same complete story block.
     const live = recentRows && new Map(recentRows.filter(row => row.role === 'assistant')

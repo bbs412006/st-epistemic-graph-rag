@@ -352,6 +352,8 @@ export async function registerHostEvents() {
                         return;
                     }
                     recordMarkupReport(chatId, messageIndex, markupReport, '实时建图');
+                    const evidence = graph.floorEvidence?.(messageIndex);
+                    if (evidence?.gap) traceFlow(evidence.reason,messageIndex,{facts:evidence.facts,grants:evidence.held},true);
                     const liveSettings = getSettings();
                     // 修复 #12：按本楼实际登场参与者（participants）触发世界书建档，避免场外 trackedNpcs 提前建档或跳过已回填角色
                     appearingUnseededNpcs = collectUnseededParticipants(markupReport.participants, graph);
@@ -359,16 +361,16 @@ export async function registerHostEvents() {
                     const hasSubApi = (liveSettings.summaryApi?.mode || 'tavern') !== 'tavern';
                     const bMode = ['hybrid', 'background', 'inline'].includes(liveSettings.realtimeBuildMode) ? liveSettings.realtimeBuildMode : 'hybrid';
                     // 修复 #7：若回复已含合法内联 <ta_graph_delta>（如三红输出），background 模式下也不再重复触发后台静默抽取
-                    if (!msg.is_system && liveSettings.enabled && hasSubApi && !markupReport.hadDelta && (bMode === 'background' || bMode === 'hybrid')) {
+                    if (!msg.is_system && liveSettings.enabled && hasSubApi && receipt.status!=='unclosed_plan' && !markupReport.hadDelta && (bMode === 'background' || bMode === 'hybrid')) {
                         needSilentFallback = stageSilentRecovery(source);
                         changed ||= needSilentFallback;
                     }
-                    const noBody={invalid_rule_fallback:'rules',excluded_empty:'excluded',include_miss:'missing',
+                    const noBody={unclosed_plan:'planOpen',invalid_rule_fallback:'rules',excluded_empty:'excluded',include_miss:'missing',
                         empty_after_default_strip:'emptyBody',compact_only:'compact'};
                     const code = pending ? 'duplicate' : markupReport.noNewFacts ? 'empty' :
                         !receipt.prose ? (noBody[receipt.status] || 'emptyBody') :
                         markupReport.hadDelta ? 'inline' : needSilentFallback ? (markupReport.reviewGaps?'partial':'pending') : 'unavailable';
-                    traceFlow(code,messageIndex,reportCounts(markupReport),['missing','rules','unavailable','partial','emptyBody','compact'].includes(code));
+                    traceFlow(code,messageIndex,reportCounts(markupReport),['planOpen','missing','rules','unavailable','partial','emptyBody','compact'].includes(code));
                     // Codex #8/#9/#10/#11 修复：仅在哈罗开启、匹配生成回合预期楼层、使用正文提取规则（排除 <ta_choices>/侧栏），且发言人明确时记录 recallLog
                     if (liveSettings.enabled &&
                         capturedRecall &&

@@ -47,7 +47,7 @@ export function apiFlowFields(info={},error) {
         limit:info.limit,tokens:info.output,thought:info.reasoning,finish:info.finish};
 }
 export function reportCounts(report = {}) {
-    return {facts:report.ingestedFacts || 0, grants:report.addedGrants ?? report.acceptedGrants,
+    return {facts:report.ingestedFacts || 0, grants:(report.addedGrants || 0) + (report.acceptedGrants || 0),
         refused:report.refusedGrants || 0,
         ...(report.rejectedFacts ? {rejectedFacts:report.rejectedFacts} : {}),
         people:report.participants?.length,
@@ -85,8 +85,17 @@ export function recordRecallLog(chatId, payload) {
 
 export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时建图') {
     if (!memoryLogStore || !report) return;
-    if (report.diagnostics || report.ingestedFacts || report.refusedGrants || report.rejectedFacts || report.commitmentUpdatedCount || report.noNewFacts || report.addedGrants || report.reviewGaps || report.profileUpdatedCount || report.relationUpdatedCount) {
+    if (report.unboundThreads || report.diagnostics || report.ingestedFacts || report.refusedGrants || report.rejectedFacts || report.commitmentUpdatedCount || report.noNewFacts || report.addedGrants || report.reviewGaps || report.profileUpdatedCount || report.relationUpdatedCount) {
         const parts = [report.noNewFacts ? '无新增事实' : `写入 ${report.ingestedFacts || 0} 条事实`];
+        const evidence = graph.floorEvidence?.(floor, null, true);
+        if (evidence?.facts) {
+            const names = evidence.owners.slice(0, 5).join('、') + (evidence.owners.length > 5 ? '等' : '');
+            parts.push(`知情人 ${evidence.owners.length}${names ? '（'+names+'）' : ''}，有可用授权 ${evidence.held}/${evidence.facts} 条`);
+            if (evidence.world) parts.push('已核验背景 '+evidence.world+' 条');
+            if (evidence.profiles) parts.push('主角档案 '+evidence.profiles+' 条');
+            if (evidence.gap) parts.push('获知证据不足，保留原楼待补');
+        }
+        if (report.unboundThreads) parts.push('未绑定伏笔 '+report.unboundThreads+' 条，目标或引文不明确');
         if (report.partial) parts.push('提取不完整，见接口诊断');
         if (report.rejectedFacts > 0) parts.push(`过滤原句不符事实 ${report.rejectedFacts} 条`);
         if (Array.isArray(report.participants) && report.participants.length) {
@@ -97,7 +106,7 @@ export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时�
         if (report.addedGrants) parts.push(`补齐 ${report.addedGrants} 条知情记录`);
         if (report.reviewGaps) parts.push(`${report.reviewGaps} 项待核实`);
         if (report.commitmentUpdatedCount) parts.push('更新约定 ' + report.commitmentUpdatedCount + ' 条');
-        if (report.refusedGrants > 0) parts.push(`拒绝越权授权 ${report.refusedGrants} 条`);
+        if (report.refusedGrants > 0) parts.push(`未通过知情核验 ${report.refusedGrants} 条`);
         if (report.refusedEvidence?.length) {
             const example = report.refusedEvidence[0];
             parts.push(String(example.npcId || '角色') + ' · ' + example.issue);

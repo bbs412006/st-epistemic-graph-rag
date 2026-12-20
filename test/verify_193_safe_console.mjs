@@ -40,7 +40,7 @@ check('导出与恢复共用密钥和地址屏蔽规则，保留本机凭据，�
     const config = {customModel:'qa-model', customUrl:'https://fake.invalid/?key=FAKE_CANARY_URL', customKey:'FAKE_CANARY_KEY',
         profiles:[{apiKey:'FAKE_CANARY_API', headers:{Authorization:'FAKE_CANARY_AUTH', 'x-goog-api-key':'FAKE_CANARY_GOOGLE'}}]};
     const store = { [key]:JSON.stringify(config), 'ta-core:mvu-mode:v1':'managed' };
-    const functions = ['taStitchDeepClone', 'taStitchFindPrompt', 'taStitchRedactSecretsInPlace',
+    const functions = [...['normalizeRestateShare','extractRestateShare'].filter(name=>patched.includes('function '+name+'(')),'taStitchDeepClone', 'taStitchFindPrompt', 'taStitchRedactSecretsInPlace',
         'taStitchRestoreSecretsInPlace', 'extractFullUserStateSnapshot'].map(get).join('\n');
     const api = vm.runInNewContext([
         patched.match(/^const TA_STITCH_SECRET_KEY_RX = .*$/m)[0], functions,

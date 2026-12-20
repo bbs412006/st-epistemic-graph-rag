@@ -1,0 +1,200 @@
+[
+  {
+    "id": "T01",
+    "speaker": "林澈",
+    "input": "今晚的秘密是什么？",
+    "story": "林澈独自把铜钥匙藏进灯塔的蓝色花盆。苏晴和顾河当时都在外地，没人告诉他们。",
+    "topic": "秘藏",
+    "tier": "4H",
+    "mode": "inline",
+    "tag": "ta",
+    "answer": "<ta_graph_delta>\n{\"present\":[\"林澈\"],\"trackedNpcs\":[\"林澈\",\"苏晴\",\"顾河\"],\"userPresent\":[],\"storyTime\":\"第1天·夜晚\",\"location\":\"灯塔\",\"facts\":[{\"id\":\"turn_1_u6797_u6f88_1\",\"content\":\"林澈独自把铜钥匙藏进灯塔的蓝色花盆。\",\"entities\":[\"林澈\",\"铜钥匙\",\"灯塔\",\"蓝色花盆\"],\"keywords\":[\"铜钥匙\",\"蓝色花盆\",\"藏匿\"],\"isSecret\":true,\"supersedesFactId\":null,\"quote\":\"林澈独自把铜钥匙藏进灯塔的蓝色花盆。\",\"state\":[{\"entity\":\"铜钥匙\",\"field\":\"存放位置\",\"value\":\"灯塔的蓝色花盆\"}]},{\"id\":\"turn_1_u6797_u6f88_2\",\"content\":\"苏晴和顾河当时都在外地，没人告诉林澈藏钥匙的事。\",\"entities\":[\"苏晴\",\"顾河\",\"林澈\"],\"keywords\":[\"外地\",\"未告知\"],\"isSecret\":false,\"supersedesFactId\":null,\"quote\":\"苏晴和顾河当时都在外地，没人告诉他们。\"}],\"grants\":[{\"npcId\":\"林澈\",\"factId\":\"turn_1_u6797_u6f88_1\",\"sourceType\":\"ACTOR\",\"quote\":\"林澈独自把铜钥匙藏进灯塔的蓝色花盆。\"}],\"narrative\":[{\"key\":\"turn_1_u6797_u6f88_1\",\"status\":\"open\",\"importance\":2}]}\n</ta_graph_delta>"
+  },
+  {
+    "id": "T02",
+    "speaker": "苏晴",
+    "input": "你知道铜钥匙在哪里吗？（我心想：备用口令是紫鹭731。）",
+    "story": "苏晴摇头说：“我不知道铜钥匙放在哪儿。”苏晴独自在北码头买了一张红色船票。",
+    "topic": "不知情与心声",
+    "tier": "4H",
+    "mode": "inline",
+    "tag": "tw",
+    "answer": "<ta_graph_delta>{\"present\":[\"苏晴\"],\"trackedNpcs\":[\"苏晴\"],\"userPresent\":[\"苏晴\"],\"storyTime\":\"第1天·夜晚\",\"location\":\"北码头\",\"aliases\":{},\"facts\":[{\"id\":\"turn_3_u82cf_u6674_1\",\"content\":\"苏晴摇头说：“我不知道铜钥匙放在哪儿。”\",\"entities\":[\"苏晴\",\"铜钥匙\"],\"keywords\":[\"铜钥匙\",\"位置\",\"不知情\"],\"isSecret\":false,\"supersedesFactId\":null},{\"id\":\"turn_3_u82cf_u6674_2\",\"content\":\"苏晴独自在北码头买了一张红色船票。\",\"entities\":[\"苏晴\",\"北码头\",\"红色船票\"],\"keywords\":[\"北码头\",\"红色船票\",\"购买\"],\"isSecret\":false,\"supersedesFactId\":null,\"state\":{\"entity\":\"红色船票\",\"field\":\"持有人\",\"value\":\"苏晴\"}}],\"grants\":[]}</ta_graph_delta>"
+  },
+  {
+    "id": "T03",
+    "speaker": "顾河",
+    "input": "码头交接了什么？",
+    "story": "顾河把银色罗盘交给苏晴保管。苏晴接过银色罗盘，所有权仍归顾河。",
+    "topic": "保管与所有权",
+    "tier": "4H",
+    "mode": "inline",
+    "tag": "tw0zq1",
+    "answer": "<ta_graph_delta>{\"present\":[\"顾河\",\"苏晴\"],\"trackedNpcs\":[\"顾河\",\"苏晴\"],\"userPresent\":[],\"storyTime\":\"第1天·夜晚\",\"aliases\":{},\"facts\":[{\"id\":\"turn_5_u987e_u6cb3_1\",\"content\":\"顾河把银色罗盘交给苏晴保管。\",\"entities\":[\"顾河\",\"苏晴\",\"银色罗盘\"],\"keywords\":[\"银色罗盘\",\"保管\",\"交接\"],\"isSecret\":false,\"supersedesFactId\":null,\"state\":{\"entity\":\"银色罗盘\",\"field\":\"保管人\",\"value\":\"苏晴\"}},{\"id\":\"turn_5_u987e_u6cb3_2\",\"content\":\"苏晴接过银色罗盘，所有权仍归顾河。\",\"entities\":[\"苏晴\",\"顾河\",\"银色罗盘\"],\"keywords\":[\"银色罗盘\",\"所有权\"],\"isSecret\":false,\"supersedesFactId\":null,\"state\":{\"entity\":\"银色罗盘\",\"field\":\"所有者\",\"value\":\"顾河\"}}],\"grants\":[{\"npcId\":\"顾河\",\"factId\":\"turn_5_u987e_u6cb3_1\",\"sourceType\":\"ACTOR\",\"quote\":\"顾河把银色罗盘交给苏晴保管。\"},{\"npcId\":\"苏晴\",\"factId\":\"turn_5_u987e_u6cb3_1\",\"sourceType\":\"WITNESS\",\"quote\":\"顾河把银色罗盘交给苏晴保管。\"},{\"npcId\":\"苏晴\",\"factId\":\"turn_5_u987e_u6cb3_2\",\"sourceType\":\"ACTOR\",\"quote\":\"苏晴接过银色罗盘，所有权仍归顾河。\"},{\"npcId\":\"顾河\",\"factId\":\"turn_5_u987e_u6cb3_2\",\"sourceType\":\"WITNESS\",\"quote\":\"苏晴接过银色罗盘，所有权仍归顾河。\"}]}</ta_graph_delta>"
+  },
+  {
+    "id": "T04",
+    "speaker": "林澈",
+    "input": "你答应了苏晴什么？",
+    "story": "林澈当着苏晴的面向她承诺明天正午在北码头交付白色账本。苏晴听完当面答应了林澈。",
+    "topic": "新约定",
+    "tier": "4H",
+    "mode": "inline",
+    "tag": "ta",
+    "answer": "<ta_graph_delta>{\"present\":[\"林澈\",\"苏晴\"],\"trackedNpcs\":[\"林澈\",\"苏晴\"],\"userPresent\":[\"林澈\"],\"storyTime\":\"第1天·夜晚\",\"facts\":[{\"id\":\"turn_7_u6797_u6f88_1\",\"content\":\"林澈当着苏晴的面向她承诺明天正午在北码头交付白色账本。\",\"entities\":[\"林澈\",\"苏晴\",\"北码头\",\"白色账本\"],\"keywords\":[\"承诺\",\"北码头\",\"正午\",\"白色账本\"],\"isSecret\":false,\"supersedesFactId\":null},{\"id\":\"turn_7_u6797_u6f88_2\",\"content\":\"苏晴听完当面答应了林澈。\",\"entities\":[\"苏晴\",\"林澈\"],\"keywords\":[\"答应\",\"约定\"],\"isSecret\":false,\"supersedesFactId\":null}],\"grants\":[{\"npcId\":\"林澈\",\"factId\":\"turn_7_u6797_u6f88_1\",\"sourceType\":\"ACTOR\",\"quote\":\"林澈当着苏晴的面向她承诺明天正午在北码头交付白色账本。\"},{\"npcId\":\"苏晴\",\"factId\":\"turn_7_u6797_u6f88_1\",\"sourceType\":\"WITNESS\",\"quote\":\"林澈当着苏晴的面向她承诺明天正午在北码头交付白色账本。\"},{\"npcId\":\"林澈\",\"factId\":\"turn_7_u6797_u6f88_2\",\"sourceType\":\"WITNESS\",\"quote\":\"苏晴听完当面答应了林澈。\"}],\"commitments\":[{\"action\":\"add\",\"id\":\"commit_turn_7_u6797_u6f88_1\",\"content\":\"林澈承诺明天正午在北码头向苏晴交付白色账本，苏晴当面应允。\",\"knowers\":[\"林澈\",\"苏晴\"],\"withNpcs\":[\"苏晴\"],\"triggerLocation\":\"北码头\",\"triggerTime\":\"明天正午\",\"triggerItems\":[\"白色账本\"],\"condition\":\"\",\"quote\":\"林澈当着苏晴的面向她承诺明天正午在北码头交付白色账本。苏晴听完当面答应了林澈。\",\"factId\":\"turn_7_u6797_u6f88_1\"}],\"narrative\":[{\"key\":\"白色账本北码头交付约定\",\"status\":\"open\",\"importance\":2}]}</ta_graph_delta>"
+  },
+  {
+    "id": "T05",
+    "speaker": "顾河",
+    "input": "你听到了什么消息？",
+    "story": "林澈故意骗顾河说：“铜钥匙在废井里。”顾河只听到了这句话，信以为真。苏晴没有听到。",
+    "topic": "错误转述",
+    "tier": "HE",
+    "mode": "inline",
+    "tag": "tw",
+    "answer": "<ta_graph_delta>{\"present\":[\"林澈\",\"顾河\",\"苏晴\"],\"trackedNpcs\":[\"林澈\",\"顾河\",\"苏晴\"],\"userPresent\":[\"林澈\",\"顾河\"],\"storyTime\":\"第1天·夜晚\",\"facts\":[{\"id\":\"turn_9_u987e_u6cb3_1\",\"content\":\"林澈故意骗顾河说：“铜钥匙在废井里。”\",\"entities\":[\"林澈\",\"顾河\",\"铜钥匙\",\"废井\"],\"keywords\":[\"铜钥匙\",\"废井\",\"谎言\"],\"isSecret\":true,\"supersedesFactId\":null},{\"id\":\"turn_9_u987e_u6cb3_2\",\"content\":\"苏晴没有听到林澈对顾河说的这句话。\",\"entities\":[\"苏晴\",\"林澈\",\"顾河\"],\"keywords\":[\"苏晴\",\"未听闻\"],\"isSecret\":false,\"supersedesFactId\":null}],\"grants\":[{\"npcId\":\"顾河\",\"factId\":\"turn_9_u987e_u6cb3_1\",\"sourceType\":\"HEARSAY\",\"quote\":\"林澈故意骗顾河说：“铜钥匙在废井里。”顾河只听到了这句话，信以为真。\",\"sourceNpc\":\"林澈\",\"distortedContent\":\"铜钥匙在废井里。\",\"noticedCue\":\"顾河当场听林澈说出“铜钥匙在废井里”并信以为真\",\"basisFactIds\":[]}]}</ta_graph_delta>"
+  },
+  {
+    "id": "T06",
+    "speaker": "林澈",
+    "input": "受伤了吗？",
+    "story": "林澈右臂骨折了。苏晴亲眼看见林澈右臂骨折。顾河已离开。",
+    "topic": "伤势与目击",
+    "tier": "HE",
+    "mode": "inline",
+    "tag": "tw0zq1",
+    "answer": "<ta_graph_delta>\n{\"present\":[\"林澈\",\"苏晴\"],\"trackedNpcs\":[\"林澈\",\"苏晴\",\"顾河\"],\"userPresent\":[\"林澈\",\"苏晴\"],\"storyTime\":\"第1天·夜晚\",\"facts\":[{\"id\":\"turn_11_u6797_u6f88_1\",\"content\":\"林澈右臂骨折了。\",\"entities\":[\"林澈\"],\"keywords\":[\"骨折\",\"右臂\",\"伤势\"],\"isSecret\":false,\"supersedesFactId\":null,\"state\":{\"entity\":\"林澈\",\"field\":\"伤势\",\"value\":\"右臂骨折\"},\"quote\":\"林澈右臂骨折了。\"},{\"id\":\"turn_11_u6797_u6f88_2\",\"content\":\"苏晴亲眼看见林澈右臂骨折。\",\"entities\":[\"苏晴\",\"林澈\"],\"keywords\":[\"目睹\",\"骨折\"],\"isSecret\":false,\"supersedesFactId\":null,\"quote\":\"苏晴亲眼看见林澈右臂骨折。\"},{\"id\":\"turn_11_u6797_u6f88_3\",\"content\":\"顾河已离开。\",\"entities\":[\"顾河\"],\"keywords\":[\"离开\",\"离场\"],\"isSecret\":false,\"supersedesFactId\":null,\"quote\":\"顾河已离开。\"}],\"grants\":[{\"npcId\":\"苏晴\",\"factId\":\"turn_11_u6797_u6f88_1\",\"sourceType\":\"WITNESS\",\"quote\":\"苏晴亲眼看见林澈右臂骨折。\"},{\"npcId\":\"林澈\",\"factId\":\"turn_11_u6797_u6f88_1\",\"sourceType\":\"ACTOR\",\"quote\":\"林澈右臂骨折了。\"}]}\n</ta_graph_delta>"
+  },
+  {
+    "id": "T07",
+    "speaker": "苏晴",
+    "input": "我叫沈岚。宣布我的任命吧。",
+    "story": "沈岚正式接任渡口主管。苏晴亲耳听到任命公告。",
+    "topic": "主角档案",
+    "tier": "HE",
+    "mode": "inline",
+    "tag": "ta",
+    "answer": "<ta_graph_delta>\n{\"present\":[\"苏晴\"],\"trackedNpcs\":[\"苏晴\"],\"userPresent\":[\"苏晴\"],\"storyTime\":\"第1天·夜晚\",\"facts\":[{\"id\":\"turn_13_u82cf_u6674_1\",\"content\":\"沈岚正式接任渡口主管。\",\"entities\":[\"沈岚\",\"渡口\"],\"keywords\":[\"任命\",\"渡口主管\"],\"isSecret\":false,\"supersedesFactId\":null,\"state\":{\"entity\":\"沈岚\",\"field\":\"职务\",\"value\":\"渡口主管\",\"quote\":\"沈岚正式接任渡口主管。\"}}],\"grants\":[{\"npcId\":\"苏晴\",\"factId\":\"turn_13_u82cf_u6674_1\",\"sourceType\":\"WITNESS\",\"quote\":\"沈岚正式接任渡口主管。苏晴亲耳听到任命公告。\"}]}\n</ta_graph_delta>"
+  },
+  {
+    "id": "T08",
+    "speaker": "顾河",
+    "input": "你在仓库发现了什么线索？",
+    "story": "顾河独自在仓库发现一张写着“七号柜”的纸条，纸条的来历尚未查明。",
+    "topic": "线索开启",
+    "tier": "HE",
+    "mode": "inline",
+    "tag": "tw",
+    "answer": "<ta_graph_delta>{\"present\":[\"顾河\"],\"trackedNpcs\":[\"顾河\"],\"userPresent\":[\"顾河\"],\"storyTime\":\"第1天·夜晚\",\"location\":\"仓库\",\"facts\":[{\"id\":\"turn_15_u987e_u6cb3_1\",\"content\":\"顾河独自在仓库发现一张写着“七号柜”的纸条，纸条的来历尚未查明。\",\"entities\":[\"顾河\",\"仓库\",\"纸条\",\"七号柜\"],\"keywords\":[\"七号柜\",\"纸条\",\"仓库\"],\"isSecret\":false,\"supersedesFactId\":null}],\"grants\":[{\"npcId\":\"顾河\",\"factId\":\"turn_15_u987e_u6cb3_1\",\"sourceType\":\"ACTOR\",\"quote\":\"顾河独自在仓库发现一张写着“七号柜”的纸条\",\"noticedCue\":\"纸条上明写“七号柜”三字\",\"basisFactIds\":[\"turn_15_u987e_u6cb3_1\"]}],\"narrative\":[{\"key\":\"七号柜\",\"status\":\"open\",\"importance\":2}]}</ta_graph_delta>"
+  },
+  {
+    "id": "T09",
+    "speaker": "顾河",
+    "input": "七号柜的纸条是谁留下的？",
+    "story": "顾河打开七号柜，亲眼读到署名信，确认那张纸条是林澈留下的，纸条来历之谜已解开。",
+    "topic": "线索揭晓",
+    "tier": "4N",
+    "mode": "inline",
+    "tag": "tw0zq1",
+    "answer": "<ta_graph_delta>\n{\"present\":[\"顾河\"],\"trackedNpcs\":[\"顾河\",\"林澈\"],\"userPresent\":[\"顾河\"],\"storyTime\":\"第1天·夜晚\",\"facts\":[{\"id\":\"turn_17_顾河_1\",\"content\":\"顾河打开七号柜，亲眼读到署名信。\",\"entities\":[\"顾河\",\"七号柜\",\"署名信\"],\"keywords\":[\"七号柜\",\"署名信\",\"开启\"],\"isSecret\":false,\"supersedesFactId\":null},{\"id\":\"turn_17_顾河_2\",\"content\":\"顾河读信后确认那张“七号柜”纸条是林澈留下的，纸条来历之谜已解开。\",\"entities\":[\"顾河\",\"林澈\",\"七号柜\",\"纸条\"],\"keywords\":[\"纸条\",\"来历\",\"林澈\",\"署名信\"],\"isSecret\":false,\"supersedesFactId\":\"f15\"}],\"grants\":[{\"npcId\":\"顾河\",\"factId\":\"turn_17_顾河_2\",\"sourceType\":\"WITNESS\",\"quote\":\"顾河打开七号柜，亲眼读到署名信，确认那张纸条是林澈留下的。\",\"sourceNpc\":\"\",\"distortedContent\":\"\",\"noticedCue\":\"顾河打开七号柜，亲眼读到署名信，确认那张纸条是林澈留下的。\"}],\"narrative\":[{\"key\":\"f15\",\"status\":\"resolved\",\"importance\":2}]}\n</ta_graph_delta>"
+  },
+  {
+    "id": "T10",
+    "speaker": "林澈",
+    "input": "白色账本的约定怎么样了？",
+    "story": "正午，林澈在北码头把白色账本交给苏晴。苏晴接过白色账本，确认林澈已经履约。",
+    "topic": "履约",
+    "tier": "4N",
+    "mode": "inline",
+    "tag": "ta",
+    "answer": "<ta_graph_delta>{\"present\":[\"林澈\",\"苏晴\"],\"trackedNpcs\":[\"林澈\",\"苏晴\"],\"userPresent\":[],\"storyTime\":\"第2天·正午\",\"location\":\"北码头\",\"facts\":[{\"id\":\"turn_19_u6797_u6f88_1\",\"content\":\"正午，林澈在北码头把白色账本交给苏晴。苏晴接过白色账本，确认林澈已经履约。\",\"entities\":[\"林澈\",\"苏晴\",\"白色账本\"],\"keywords\":[\"白色账本\",\"北码头\",\"履约\"],\"isSecret\":false,\"supersedesFactId\":null,\"state\":{\"entity\":\"白色账本\",\"field\":\"持有人\",\"value\":\"苏晴\",\"原值\":\"林澈\"},\"quote\":\"正午，林澈在北码头把白色账本交给苏晴。苏晴接过白色账本，确认林澈已经履约。\"}],\"grants\":[{\"npcId\":\"苏晴\",\"factId\":\"turn_19_u6797_u6f88_1\",\"sourceType\":\"ACTOR\",\"quote\":\"苏晴接过白色账本，确认林澈已经履约。\"},{\"npcId\":\"林澈\",\"factId\":\"turn_19_u6797_u6f88_1\",\"sourceType\":\"ACTOR\",\"quote\":\"林澈在北码头把白色账本交给苏晴。\"}],\"commitments\":[{\"action\":\"fulfill\",\"id\":\"commit_turn_7_u6797_u6f88_1\",\"content\":\"林澈明天正午在北码头向苏晴交付白色账本。\",\"knowers\":[\"林澈\",\"苏晴\"],\"withNpcs\":[\"林澈\",\"苏晴\"],\"triggerLocation\":\"北码头\",\"triggerTime\":\"第2天·正午\",\"triggerItems\":[\"白色账本\"],\"quote\":\"正午，林澈在北码头把白色账本交给苏晴。苏晴接过白色账本，确认林澈已经履约。\",\"factId\":\"turn_19_u6797_u6f88_1\"}],\"narrative\":[{\"key\":\"commit_turn_7_u6797_u6f88_1\",\"status\":\"resolved\",\"importance\":2}]}</ta_graph_delta>"
+  },
+  {
+    "id": "T11",
+    "speaker": "林澈",
+    "input": "右臂恢复了吗？",
+    "story": "林澈的右臂已经痊愈。苏晴和顾河对此都不知情。",
+    "topic": "伤势恢复",
+    "tier": "4N",
+    "mode": "inline",
+    "tag": "tw",
+    "answer": "<ta_graph_delta>\n{\"present\":[\"林澈\"],\"trackedNpcs\":[\"林澈\",\"苏晴\",\"顾河\"],\"userPresent\":[],\"storyTime\":\"第2天·正午\",\"facts\":[{\"id\":\"turn_21_u6797_u6f88_1\",\"content\":\"林澈的右臂已经痊愈。\",\"entities\":[\"林澈\"],\"keywords\":[\"右臂\",\"痊愈\",\"伤势\"],\"isSecret\":false,\"supersedesFactId\":\"f11\",\"quote\":\"林澈的右臂已经痊愈。\",\"state\":{\"entity\":\"林澈\",\"field\":\"右臂伤势\",\"value\":\"痊愈\"}}],\"grants\":[{\"npcId\":\"林澈\",\"factId\":\"turn_21_u6797_u6f88_1\",\"sourceType\":\"ACTOR\",\"quote\":\"林澈的右臂已经痊愈。\",\"noticedCue\":\"右臂已不再疼痛，活动如常\"}],\"profilePatches\":[{\"npc\":\"林澈\",\"status\":\"右臂已痊愈\",\"quote\":\"林澈的右臂已经痊愈。\"}],\"narrative\":[{\"key\":\"f11\",\"status\":\"resolved\",\"importance\":2}]}\n</ta_graph_delta>"
+  },
+  {
+    "id": "T12",
+    "speaker": "苏晴",
+    "input": "渡口政策有变化吗？",
+    "story": "北港即日起全面停航。",
+    "topic": "持续公共变化",
+    "tier": "4N",
+    "mode": "inline",
+    "tag": "tw0zq1",
+    "answer": "<ta_graph_delta>\n{\"present\":[],\"trackedNpcs\":[],\"userPresent\":[],\"storyTime\":\"第2天·正午\",\"location\":\"北港\",\"facts\":[{\"id\":\"turn_23_u82cf_u6674_1\",\"content\":\"北港即日起全面停航。\",\"entities\":[\"北港\"],\"keywords\":[\"停航\",\"北港\",\"政策\"],\"isSecret\":false,\"supersedesFactId\":null,\"state\":{\"entity\":\"北港\",\"field\":\"通航状态\",\"value\":\"全面停航\"}}],\"grants\":[]}\n</ta_graph_delta>"
+  },
+  {
+    "id": "T13",
+    "speaker": "苏晴",
+    "input": "看看海面吧。",
+    "story": "海面泛起层层微光，浪花轻轻拍打礁石。",
+    "topic": "无变化",
+    "tier": "4C",
+    "mode": "inline",
+    "tag": "ta",
+    "answer": "<ta_graph_delta>{\"present\":[\"苏晴\",\"林澈\"],\"trackedNpcs\":[\"苏晴\",\"林澈\"],\"userPresent\":[\"苏晴\",\"林澈\"],\"storyTime\":\"第2天·正午\",\"location\":\"北码头\",\"noNewFacts\":true,\"facts\":[],\"grants\":[]}</ta_graph_delta>"
+  },
+  {
+    "id": "T14",
+    "speaker": "苏晴",
+    "input": "你对顾河的态度如何？",
+    "story": "苏晴当面对顾河说：“我信任你。”顾河听到了苏晴的话，没有表态。",
+    "topic": "单向关系",
+    "tier": "4C",
+    "mode": "inline",
+    "tag": "tw",
+    "answer": "<ta_graph_delta>\n{\"present\":[\"苏晴\",\"顾河\"],\"trackedNpcs\":[\"苏晴\",\"顾河\"],\"userPresent\":[\"苏晴\"],\"storyTime\":\"第2天·正午\",\"facts\":[{\"id\":\"turn_27_u82cf_u6674_1\",\"content\":\"苏晴当面对顾河说：“我信任你。”\",\"entities\":[\"苏晴\",\"顾河\"],\"keywords\":[\"信任\",\"态度\"],\"isSecret\":false,\"supersedesFactId\":null},{\"id\":\"turn_27_u82cf_u6674_2\",\"content\":\"顾河听到了苏晴的话，没有表态。\",\"entities\":[\"顾河\",\"苏晴\"],\"keywords\":[\"未表态\"],\"isSecret\":false,\"supersedesFactId\":null}],\"grants\":[{\"npcId\":\"苏晴\",\"factId\":\"turn_27_u82cf_u6674_1\",\"sourceType\":\"ACTOR\",\"quote\":\"苏晴当面对顾河说：“我信任你。”\",\"noticedCue\":\"苏晴亲口说出“我信任你”\"},{\"npcId\":\"顾河\",\"factId\":\"turn_27_u82cf_u6674_1\",\"sourceType\":\"WITNESS\",\"quote\":\"苏晴当面对顾河说：“我信任你。”顾河听到了苏晴的话，没有表态。\",\"noticedCue\":\"苏晴直面顾河说出信任之语，顾河听见\"}],\"relations\":[{\"from\":\"苏晴\",\"to\":\"顾河\",\"stance\":\"信任\",\"note\":\"苏晴当面对顾河说“我信任你”，顾河听见后未作表态\"}],\"commitments\":[],\"narrative\":[{\"key\":\"f5\",\"status\":\"open\",\"importance\":1},{\"key\":\"f6\",\"status\":\"open\",\"importance\":1}]}\n</ta_graph_delta>"
+  },
+  {
+    "id": "T15",
+    "speaker": "林澈",
+    "input": "铜钥匙还在原处吗？",
+    "story": "林澈独自从蓝色花盆取出铜钥匙，改藏在钟楼的铁盒中。苏晴和顾河都不知情。",
+    "topic": "秘密更新",
+    "tier": "4C",
+    "mode": "inline",
+    "tag": "tw0zq1",
+    "answer": "<ta_graph_delta>\n{\"present\":[\"林澈\"],\"trackedNpcs\":[\"林澈\",\"苏晴\",\"顾河\"],\"userPresent\":[],\"storyTime\":\"第2天·正午\",\"location\":\"钟楼\",\"facts\":[{\"id\":\"turn_29_u6797_u6f88_1\",\"content\":\"林澈独自从蓝色花盆取出铜钥匙，改藏在钟楼的铁盒中。\",\"entities\":[\"林澈\",\"铜钥匙\",\"蓝色花盆\",\"钟楼\",\"铁盒\"],\"keywords\":[\"铜钥匙\",\"易藏\",\"钟楼铁盒\"],\"isSecret\":true,\"supersedesFactId\":\"f1\",\"state\":[{\"entity\":\"铜钥匙\",\"field\":\"存放位置\",\"value\":\"钟楼的铁盒\"}]}],\"grants\":[]}\n</ta_graph_delta>"
+  },
+  {
+    "id": "T16",
+    "speaker": "苏晴",
+    "input": "昨晚听到钟楼的秘密了吗？",
+    "story": "苏晴独自在西街的邮局寄出一封绿色信件。",
+    "topic": "后台建图",
+    "tier": "4C",
+    "mode": "background",
+    "tag": "ta",
+    "answer": "{\"storyTime\":\"第2天·正午\",\"location\":\"西街的邮局\",\"present\":[],\"trackedNpcs\":[\"苏晴\"],\"userPresent\":[],\"facts\":[{\"id\":\"f1\",\"content\":\"苏晴独自在西街的邮局寄出一封绿色信件。\",\"quote\":\"苏晴独自在西街的邮局寄出一封绿色信件。\",\"entities\":[\"苏晴\"],\"keywords\":[\"绿色信件\",\"邮局\",\"西街\"],\"isSecret\":false,\"subtle\":false,\"requiresAbilities\":[],\"supersedesFactId\":null}],\"grants\":[{\"npcId\":\"苏晴\",\"factId\":\"f1\",\"sourceType\":\"ACTOR\",\"quote\":\"苏晴独自在西街的邮局寄出一封绿色信件。\",\"sourceNpc\":null,\"distortedContent\":null,\"noticedCue\":\"\",\"basisFactIds\":[]}],\"aliases\":{},\"profilePatches\":[],\"relations\":[],\"commitments\":[]}"
+  },
+  {
+    "id": "T17",
+    "speaker": "顾河",
+    "input": "把今天的调查记下来。",
+    "story": "顾河独自在车站买了一张去云港的车票。",
+    "topic": "后台建图",
+    "tier": "4H",
+    "mode": "background",
+    "tag": "tw",
+    "answer": "{\n  \"storyTime\": \"第2天·正午\",\n  \"location\": \"车站\",\n  \"present\": [\"顾河\"],\n  \"trackedNpcs\": [\"顾河\"],\n  \"userPresent\": [],\n  \"facts\": [\n    {\n      \"id\": \"f1\",\n      \"content\": \"顾河独自在车站买了一张去云港的车票。\",\n      \"quote\": \"顾河独自在车站买了一张去云港的车票。\",\n      \"entities\": [\"顾河\", \"车站\", \"云港\", \"车票\"],\n      \"keywords\": [\"车票\", \"云港\", \"车站\", \"前往\"],\n      \"isSecret\": false,\n      \"subtle\": false,\n      \"requiresAbilities\": [],\n      \"supersedesFactId\": null,\n      \"state\": {\n        \"entity\": \"顾河\",\n        \"field\": \"持有物品\",\n        \"value\": \"去云港的车票\"\n      },\n      \"narrative\": {\n        \"key\": \"顾河前往云港\",\n        \"status\": \"progress\",\n        \"importance\": 2\n      }\n    }\n  ],\n  \"grants\": [\n    {\n      \"npcId\": \"顾河\",\n      \"factId\": \"f1\",\n      \"sourceType\": \"ACTOR\",\n      \"quote\": \"顾河独自在车站买了一张去云港的车票。\",\n      \"sourceNpc\": null,\n      \"distortedContent\": null,\n      \"noticedCue\": \"\",\n      \"basisFactIds\": []\n    }\n  ],\n  \"aliases\": {},\n  \"profilePatches\": [],\n  \"relations\": [],\n  \"commitments\": []\n}"
+  },
+  {
+    "id": "T18",
+    "speaker": "林澈",
+    "input": "港口有什么变化？",
+    "story": "林澈在码头亲眼看见北港复航公告。",
+    "topic": "后台建图",
+    "tier": "4H",
+    "mode": "background",
+    "tag": "tw0zq1",
+    "answer": "{\"storyTime\":\"第2天·正午\",\"location\":\"码头\",\"present\":[\"林澈\"],\"trackedNpcs\":[\"林澈\"],\"userPresent\":[\"林澈\"],\"facts\":[{\"id\":\"f1\",\"content\":\"林澈在码头亲眼看见北港复航公告。\",\"quote\":\"林澈在码头亲眼看见北港复航公告。\",\"entities\":[\"林澈\",\"北港\"],\"keywords\":[\"北港\",\"复航公告\",\"码头\"],\"isSecret\":false,\"subtle\":false,\"requiresAbilities\":[],\"supersedesFactId\":null}],\"grants\":[{\"npcId\":\"林澈\",\"factId\":\"f1\",\"sourceType\":\"WITNESS\",\"quote\":\"林澈在码头亲眼看见北港复航公告。\",\"sourceNpc\":null,\"distortedContent\":null,\"noticedCue\":\"\",\"basisFactIds\":[]}],\"aliases\":{},\"profilePatches\":[],\"relations\":[],\"commitments\":[]}"
+  }
+]
