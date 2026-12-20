@@ -553,3 +553,11 @@
 #eg-memory-panel .egm-attribution-actions :is(.egm-choice-trigger,.menu_button) {
     min-height:32px; height:32px; padding:0 8px;
 }
+#eg-memory-panel .egm-attribution-meta .egm-badge-emitted {
+    color:var(--egm-ok);
+    background:color-mix(in srgb,var(--egm-ok) 10%,transparent);
+    border-color:color-mix(in srgb,var(--egm-ok) 30%,transparent);
+}
+@media (max-width:540px) {
+    #eg-memory-panel .egm-attribution-actions :is(.egm-choice-trigger,select) { flex-basis:40% }
+}
