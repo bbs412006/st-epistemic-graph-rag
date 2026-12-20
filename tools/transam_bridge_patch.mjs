@@ -676,7 +676,7 @@ export function patchTransAmPreset(rawPreset) {
             const r13c = replaceOnce(
                 c,
                 p13cAnchor,
-                p13cAnchor.replace(/\n  return targetPreset;\n\}$/, `\n  /* ${PATCH_TAG} P13c-snapshot-trailers */\n  try { ensureHaroPromptTrailers(targetPreset); } catch {}\n\n  return targetPreset;\n}`),
+                p13cAnchor.replace(/\n(?:\n)?  return targetPreset;\n\}$/, `\n  /* ${PATCH_TAG} P13c-snapshot-trailers */\n  try { ensureHaroPromptTrailers(targetPreset); } catch {}\n\n  return targetPreset;\n}`),
                 `${PATCH_TAG} P13c-snapshot-trailers`,
                 'P13c:console-snapshot-trailers'
             );

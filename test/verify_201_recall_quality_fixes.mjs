@@ -67,7 +67,7 @@ function createDelayedVectorEmbedder(delayMs = 220, rules = []) {
     };
 }
 
-test('1. 远程向量预算（默认 1500ms）支持真实延迟、群像并发去重与单次超时提示', async () => {
+test('1. 远程向量预算（默认 2500ms）支持真实延迟、群像并发去重与单次超时提示', { timeout: 10000 }, async () => {
     const embedder = createDelayedVectorEmbedder(180, [
         [/项圈|铭牌|丝绒盒|颈间礼物/, 2, 1.5],
         [/画室|水彩|颜料/, 4, 1.2]
@@ -108,29 +108,40 @@ test('1. 远程向量预算（默认 1500ms）支持真实延迟、群像并发�
     graph.messagePresence.set(0, new Set(['苏晴', '林雪']));
     embedder.calls.length = 0;
 
-    // 默认 1500ms 预算下：180ms 的远程向量请求成功命中，且两位同场 NPC 共享同一次请求（仅发 1 次 embedText）
+    // 默认 2500ms 预算下：180ms 的远程向量请求成功命中，且两位同场 NPC 共享同一次请求（仅发 1 次 embedText）
     await idxSandbox.epistemicGraphInterceptor(chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
     const recallLog = wandActions.getLogs().entries.find(e => e.kind === 'recall');
     assert.ok(recallLog, '应记录召回日志');
-    assert.equal(recallLog.usedVector, true, '180ms 远程向量在默认 1500ms 预算内应成功生效，不再被 80ms 掐死');
+    assert.equal(recallLog.usedVector, true, '180ms 远程向量在默认 2500ms 预算内应成功生效，不再被 80ms 掐死');
     assert.equal(embedder.calls.length, 1, '群像两位角色共享相同查询文本时应合并为 1 次远程向量请求');
     assert.ok(!String(recallLog.stats?.diagnostics || '').includes('向量未及时返回'), '向量成功返回时不应出现超时降级提示');
     assert.ok(recallLog.items.some(it => it.factId === 'f_collar'), '纯语义改写「颈间那份特别的礼物」应通过向量召回项圈记忆');
 
-    // 超时场景：把 vectorTimeoutMs 设为 90ms、远程延迟设为 400ms，验证快速降级且超时提示仅记录一次（不按人数重复）
-    const slowEmbedder = createDelayedVectorEmbedder(400, [[/项圈|礼物/, 2, 1.5]]);
-    graph.embedder = slowEmbedder;
-    await graph.facts.get('f_collar');
-    graph.facts.get('f_collar').embeddingSpace = slowEmbedder.spaceId;
-    graph.facts.get('f_paint').embeddingSpace = slowEmbedder.spaceId;
+    // Only advance the wait budget. The provider stays pending until the
+    // caller has already finished, independent of how long drawing the UI took.
+    const deadlines = [];
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    idxSandbox.performance.now = () => 0;
+    idxSandbox.setTimeout = (fn, ms) => {
+        if (ms !== 90) return setTimeout(fn, ms);
+        deadlines.push(ms);
+        queueMicrotask(fn);
+        return null;
+    };
+    graph.embedder = { ...embedder, embedText: () => pending };
     idxSandbox.getSettings().vectorTimeoutMs = 90;
-    const t0 = Date.now();
-    await idxSandbox.epistemicGraphInterceptor(chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
-    const elapsed = Date.now() - t0;
-    assert.ok(elapsed < 350, `超时降级不应阻塞等待慢接口完成（实际 ${elapsed}ms）`);
+    try {
+        await idxSandbox.epistemicGraphInterceptor(chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
+        assert.deepEqual(deadlines, [90], '两名角色只等待同一个 90ms 查询截止时间');
+    } finally {
+        release(null);
+        idxSandbox.setTimeout = setTimeout;
+    }
     const timeoutLogs = wandActions.getLogs().entries.filter(e => e.kind === 'recall');
     const latestLog = timeoutLogs[0];
     assert.equal(latestLog.usedVector, false, '超过 vectorTimeoutMs 后应降级为本地检索');
+    assert.match(String(latestLog.stats?.diagnostics), />90ms/);
     const noteMatches = String(latestLog.stats?.diagnostics || '').match(/向量未及时返回（>\d+ms），使用本地检索/g) || [];
     assert.equal(noteMatches.length, 1, '群像多角色共享超时时，降级提示仅记录 1 次且显示实际超时上限');
 });

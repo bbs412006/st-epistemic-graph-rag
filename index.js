@@ -3227,7 +3227,9 @@ export async function seedMvpWarehouseScenario(targetGraph = graph) {
 
 /* ---------------------------- 导入导出 ---------------------------- */
 export async function importGraphJson(text, targetGraph = graph) {
-    return importGraphJsonImpl(text, targetGraph);
+    const result = await importGraphJsonImpl(text, targetGraph);
+    if (targetGraph === graph && getSettings().enabled) reconcileAttributionInChat(getContext());
+    return result;
 }
 
 function exportGraphJson(options = {}) {
@@ -3474,7 +3476,7 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
         const previous = priorFacts[seq - 1];
         const retained = previous && (previous.content === f.content || previous.authorOriginalContent === f.content) &&
             (previous.segmentIndex ?? 0) === f.segmentIndex && ![...idMap.values()].includes(previous.id);
-        if (retained && (previous.authorOriginalContent || previous.authorRevoked?.length)) {
+        if (retained && (previous.authorOriginalContent || previous.authorRevoked?.length || previous.narratorChoice || previous.narratorBackground)) {
             retainedAuthorEdits.set(previous.id, previous);
         }
         const hasUniquePrefix = /^(?:fact_turn_|turn_|eg-backfill:)/.test(rawId);
@@ -3606,6 +3608,10 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
             npcId:targetGraph.resolveNpcId(g.npcId),
             factId:idMap.get(String(g.factId)) || g.factId
         }));
+        for (const pair of events.get(eventId).rejectedPairs) {
+            const rejected = targetGraph.facts.get(pair.factId);
+            if (rejected?.messageId === messageId && !targetGraph.hasFactHolderAtFloor(pair.factId)) rejected.evidenceIssue = true;
+        }
     }
     if (rawChat && !refused.length) {
         for (const idx of coveredPairFloors) {
@@ -3733,6 +3739,9 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
             floor:messageId,storyTime:segments?.[i]?.timestamp || eventStoryTime,
             contextNpcs,resolvePerson,prose,factIds,source:'realtime'
         });
+    }
+    if (profileProse && normalizedFacts.length && !options.partialDelta && !segments?.length) {
+        targetGraph.reconcileAttribution(() => profileProse, { floor: messageId, audit: false });
     }
     if (options.report && typeof options.report === 'object') {
         options.report.noNewFacts = noNewFacts;
@@ -5184,7 +5193,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         ? precomputedFloors[effectivePreCutoff - 1]
         : null;
     const visibleFullFloors = computeVisibleFullFloors(chat, precomputedFloors, rawChat, effectivePreCutoff, resolvedNpc, isSceneMode, s, graph, preFirstNarrative);
-    const hasNarratorFacts = Array.from(graph.facts.values()).some(f => f?.narratorBackground);
+    const hasNarratorFacts = graph.hasEnabledNarration();
     let recallElapsedMs = 0;
     if (!skipOpeningRecall) {
         enterGenerationPhase(trace, 'recall');
@@ -5432,6 +5441,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
                 extraConstraints.push('- Do not generate or inject a cast/roster list. Only name characters who are actually present in this turn; archived/background characters must stay out unless the scene explicitly brings them back.');
             }
             if (excludedNames.length) extraConstraints.push(`- Author excluded these memory owners: ${JSON.stringify(excludedNames)}. Do not register or grant them memory. Their narrative actions and physical presence may still be recorded.`);
+            extraConstraints.push('- Omit incidental scenery and repeated gestures. For lasting public changes quote the actual rule or event. Keep important off-screen facts without inventing witnesses. Background selection is local.');
             extraConstraints.push('- Check each scene through its last line for transfers, identity or health changes, promises and outcomes, disclosures, changed relationships and revealed clues. Use only this turn’s actual prose as evidence. Tie each change to its own ID and to exactly who learned which version. If the entire turn has no new facts, include noNewFacts:true, facts:[] and grants:[].');
             if (continuity) extraConstraints.push(continuity);
             extraConstraints.push(
@@ -5475,7 +5485,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
             presentNpcs: usedPresentNpcs,
             currentLocation: currentSceneLocation
         }).length &&
-        !(hasNarratorFacts && graph.buildNarratorBlock(queryText, retrievalMsgId, Math.max(0, maxPromptChars - 240), { presetCalendar }))
+        !(hasNarratorFacts && graph.buildNarratorBlock(queryText, retrievalMsgId, Math.max(0, maxPromptChars - 240), { presetCalendar, visibleFullFloors }))
     ) {
         log(`拦截器：${resolvedNpc} 无可召回的图谱记忆`);
     } else {
@@ -6235,7 +6245,7 @@ function inspectBackfillSources(ctx, bookName, book, mode, snapshot, attemptedKe
             if (!pieces.has(floor)) pieces.set(floor, []);
             pieces.get(floor).push(status);
         }
-        if (targets.every(([floor]) => realtime.has(floor) || branch?.noFacts.has(floor)) || settledUnit(status)) {
+        if (targets.every(([floor]) => realtime.has(floor) || branch?.noFacts.has(floor) || branch?.worldOnly?.has(floor)) || settledUnit(status)) {
             for (const [floor] of targets) covered.add(floor);
             continue;
         }
@@ -6717,7 +6727,24 @@ async function startBackfill(mode = 'gap') {
                     const receipt = staged.events.get(id)?.backfill;
                     if (!receipt) throw Error('无法核对本批记忆的来源');
                     receipt.refusedGrantCount = refusedCount;
-                    receipt.archiveComplete = item.skippedCount === 0 && refusedCount === 0 && item.epistemicGrants.length > 0 &&
+                    for (const fid of [...(receipt.rejectedFactIds || []), ...(refused || []).map(r => r.factId)]) {
+                        const rejected = staged.facts.get(fid);
+                        if (rejected && !staged.hasFactHolderAtFloor(fid)) rejected.evidenceIssue = true;
+                    }
+                    let local;
+                    if (!receipt.book && !previous && !refusedCount && !item.skippedCount) {
+                        const floor = merged.event.messageId;
+                        const row = getContext().chat[floor];
+                        if (row && !row.is_user && !row.is_system) local = staged.reconcileAttribution(
+                            () => turnEvidence(rowData(row).text, floor).prose, { floor, audit: false });
+                    }
+                    if (local?.activated && buildFloorCoverageIndex(staged).worldEvents.has(id)) {
+                        receipt.worldOnly = true;
+                        receipt.archiveComplete = false;
+                        confirmed++;
+                        continue;
+                    }
+                    receipt.archiveComplete = item.skippedCount === 0 && refusedCount === 0 && (item.epistemicGrants.length > 0 || local?.repaired > 0) &&
                         buildFloorCoverageIndex(staged).usableEvents.has(id);
                     if (receipt.archiveComplete) {
                         const floor=merged.event.messageId;
@@ -7388,6 +7415,33 @@ function restoredDeletionPlan(stamps, current) {
     return null;
 }
 
+function reconcileAttributionInChat(ctx, floor = null) {
+    if (!ctx?.chat?.length || !graph.facts.size || browsingOpening(ctx.chat)) return false;
+    const filter = currentStoryFilter();
+    // v2.0.1 wrote false for both untouched and explicitly disabled rows.
+    // A matching author cancellation still in local history takes precedence.
+    const disabled = new Map();
+    for (const op of memoryLogStore?.getLogs?.(ctx.chatId) || []) {
+        if (op.opType !== 'narrator_bg' || !op.title?.startsWith('取消旁白背景 · ')) continue;
+        const id = op.title.slice('取消旁白背景 · '.length);
+        if (!disabled.has(id)) disabled.set(id, op.summary);
+    }
+    const result = graph.reconcileAttribution((idx, event) => {
+        const row = ctx.chat[idx];
+        if (!row || row.is_system || row.is_user || (event.swipe != null && event.swipe !== (row.swipe_id ?? 0))) return '';
+        const expected = event.floorStamp || event.backfill?.refs?.find(ref => ref[0] === idx)?.[1];
+        if (expected && expected !== floorStamp(row)) return '';
+        return turnEvidence(rowData(row).text, idx, filter).prose;
+    }, { floor, disabled });
+    if (!Object.values(result).some(Boolean)) return false;
+    recordMemoryOp(ctx.chatId, {
+        opType: 'narrator_bg', title: '本地核验事实归属',
+        summary: '纠正目击 ' + result.corrected + ' 条 · 补回亲历 ' + result.repaired + ' 条 · 启用世界背景 ' + result.activated + ' 条' +
+            (result.preserved ? ' · 保留手动停用 ' + result.preserved + ' 条' : '')
+    });
+    return true;
+}
+
 async function reconcileStoredTurns(ctx, data, { branch = false } = {}) {
     const chatId = ctx.chatId;
     const rows = ctx.chat || [];
@@ -7485,6 +7539,12 @@ async function reconcileStoredTurns(ctx, data, { branch = false } = {}) {
             }
             await restoreUncoveredGhostFloors(ctx);
             await persistCurrentGraph(chatId);
+        });
+        if (currentChatId() !== chatId) return false;
+    }
+    if (data && !preview && getSettings().enabled && graph.facts.size) {
+        await enqueueGraphWrite(chatId, async () => {
+            if (reconcileAttributionInChat(ctx)) await persistCurrentGraph(chatId);
         });
         if (currentChatId() !== chatId) return false;
     }
@@ -7719,7 +7779,7 @@ Write fact content, entities, and keywords in the story's primary language.
 
 Rules:
 1. facts = only events that actually happened this turn. Never invent them.${timeRule} Set "isSecret":true ONLY for deliberate secrets/conspiracies/hidden items; ordinary dialogue and public actions are false. Set "location" ONLY to the current physical scene place; never treat a place merely mentioned in dialogue as current.
-2. grants = only characters who could actually know that fact. An absent character gets no grant. Quote direct evidence for each grant, especially secrets and subtle observations. Never treat a denial, a hypothetical or an earlier departure as proof of witnessing. Unvoiced user thoughts, motives, plans, memories, or internal monologue in player messages are 0% visible to all NPCs and must NEVER be recorded as known facts or granted to any character unless explicitly spoken aloud or revealed through an established card ability. Keep physical presence separate from memory registration: trackedNpcs includes plot-relevant named/recurring characters even if they gain no facts this turn, including important off-screen mentions. Incidental unnamed passersby, generic guards, waiters and crowds may be in present or facts but should not become memory owners or receive grants unless individually significant and consistently identifiable. Never invent a name; use an established unique title for a genuinely important unnamed character.
+2. grants = only characters who could actually know that fact. An absent or sleeping character gets no witness grant. Quote direct evidence for each grant, especially secrets and subtle observations. Never treat a denial, a hypothetical or an earlier departure as proof of witnessing. Unvoiced user thoughts, motives, plans, memories, or internal monologue in player messages are 0% visible to all NPCs and must NEVER be recorded as known facts or granted to any character unless explicitly spoken aloud or revealed through an established card ability. Keep physical presence separate from memory registration: trackedNpcs includes plot-relevant named/recurring characters even if they gain no facts this turn, including important off-screen mentions. Incidental unnamed passersby, generic guards, waiters and crowds may be in present or facts but should not become memory owners or receive grants unless individually significant and consistently identifiable. Never invent a name; use an established unique title for a genuinely important unnamed character.
 3. Keep present and userPresent accurate even with no new facts. Presence alone grants nothing. Separate an observable cue from its cause. For hearsay, record sourceNpc and set distortedContent to exactly what the listener heard. Mentioning a promise does not fulfill it.
 4. A fact that replaces an earlier state (item moved, person killed, promise broken) must set supersedesFactId (you may reference existing facts by shortId like "f1").
 5. Off-screen knowledge propagation (supports shortId like "f1"):
@@ -8107,7 +8167,12 @@ function roleMemoryCounts(chatId) {
         }
         counts.set(npcId, count);
     }
-    rosterCounts = { chatId, version, factCount: graph.facts.size, npcCount: graph.npcs.size, counts };
+    const attribution = { world:0, review:0, ordinary:0, enabled:0 };
+    for (const row of graph.listNarratorCandidates()) {
+        attribution[row.kind]++;
+        if (row.enabled) attribution.enabled++;
+    }
+    rosterCounts = { chatId, version, factCount: graph.facts.size, npcCount: graph.npcs.size, counts, attribution };
     return counts;
 }
 
@@ -8160,6 +8225,8 @@ function buildInspectorState(legacyVectorCount) {
     const protagonist = bindCurrentPersona(ctx);
     const profile = protagonist ? currentPersonaProfile(protagonist) : null;
     const counts = roleMemoryCounts(cid);
+    const attribution = rosterCounts.attribution;
+
     return {
         chatId: cid,
         graphVersion: graph.graphVersion,
@@ -8185,7 +8252,8 @@ function buildInspectorState(legacyVectorCount) {
                 aliases: n.aliases || []
             })),
         archivedNpcCount: graph.archivedNpcs?.size || 0,
-        narratorCandidateCount: typeof graph.listNarratorCandidates === 'function' ? graph.listNarratorCandidates().length : 0,
+        attribution,
+        narratorCandidateCount: attribution.world + attribution.review + attribution.ordinary,
         npcs: Array.from(graph.npcs.values()).filter(n => !graph.isNpcArchived?.(n.id)).map(n => ({
             id: n.id,
             name: n.name,
@@ -9329,7 +9397,7 @@ const wandActions = {
             if (enabled && fact.isSecret && !secretConfirmed) {
                 throw Error('请先确认将这条秘密用于旁白');
             }
-            const next = graph.setNarratorBackground(fact.id, enabled);
+            const next = graph.setNarratorBackground(fact.id, enabled, secretConfirmed);
             await persistCurrentGraph(cid);
             recordMemoryOp(cid, {
                 opType: 'narrator_bg',
@@ -10934,6 +11002,7 @@ jQuery(async () => {
                                 ctx.chat[floor]?.is_user && floorStamp(ctx.chat[floor]) === stamp);
                     },previousStamp);
                     graph.invalidateChangedSources(messageIndex, swipeMsgStamp);
+                    if (restored && getSettings().enabled) reconcileAttributionInChat(ctx, messageIndex);
                     const swipeReport = {};
                     if (!restored) {
                         const rawText = rowData(msg).text;

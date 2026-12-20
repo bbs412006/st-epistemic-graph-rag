@@ -652,14 +652,21 @@ test('P1-B: 实体与关键词内联编辑（核心引擎 + 别名归一 + 召�
     assert.ok(graph.entities.get('青铜信物')?.has('f_coin'), 'derived entities index rebuilt');
 
     // 新关键词未出现在正文里，因 authorTags=true 仍可直接触发召回并经「旧钟楼」1-Hop 关联到 f_dock
+    const meta = {};
     const recallRes = await graph.retrieveContextForNpc({
-        npcId: '沈星',
+        npcId: '沈星', outMeta:meta,
         queryText: '暗语信物在哪里',
         currentMsgId: 2,
         topK: 1
     });
     assert.equal(recallRes.activeFacts[0].factId, 'f_coin', 'custom edited keyword recalls f_coin immediately');
-    assert.ok(recallRes.activeFacts.some(f => f.factId === 'f_dock'), 'custom edited entity 旧钟楼 bridges 1-Hop to f_dock');
+    assert.equal(recallRes.activeFacts.length, 1, 'K=1 时关联项不能突破上限');
+    assert.ok(meta.linkedFactIds.includes('f_dock'), '作者补入的旧钟楼仍可从种子关联到码头');
+    const linked = await graph.retrieveContextForNpc({
+        npcId: '沈星', queryText: '暗语信物在哪里', currentMsgId: 2, topK: 2
+    });
+    assert.deepEqual(linked.activeFacts.map(f => f.factId), ['f_coin', 'f_dock']);
+    assert.equal(linked.activeFacts[1].entities.includes('旧钟楼'), true);
 
     // 3. 2.0.1 面板 UI 联动：核心置顶按钮 + 仅核心筛选 + 内联编辑 entities/keywords
     const click = async (el) => {

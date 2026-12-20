@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '2.0.1';
+const PANEL_VERSION = '2.0.2';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -1088,8 +1088,8 @@ function memoriesTabHtml() {
       </details>
       <details class="egm-settings-card egm-fold-card" data-wb="narratorSection" hidden>
         <summary class="egm-fold-summary">
-          <span class="egm-section-title">${egIcon('book')}<span data-wb="narratorTitle">未归属 / 旁白背景（0）</span></span>
-          <span class="egm-fold-sub">无角色知情的事实会暂列于此（默认不注入）。可直接补授给对应角色，或按需启用为旁白背景（仅限旁白，NPC 仍须独立获知）。</span>
+          <span class="egm-section-title">${egIcon('book')}<span data-wb="narratorTitle">世界背景（0）</span></span>
+          <span class="egm-fold-sub" data-wb="attributionHint"></span>
         </summary>
         <div class="egm-fold-body egm-cmt-list" data-wb="narratorList"></div>
       </details>
@@ -1615,12 +1615,13 @@ function settingsTabHtml(state = {}) {
         </div>
         <div class="egm-pref-budget">
           <label class="egm-pref-row">
-            <span>单次召回上限</span>
+            <span>每人普通记忆上限</span>
             <span class="egm-limit">
               <input class="text_pole" type="number" inputmode="numeric" min="1" max="24" step="1" data-config-field="topK" value="${escapeHtml(topK)}">条
             </span>
           </label>
-          <input type="range" min="1" max="24" step="1" data-state="topKRange" value="${escapeHtml(topK)}" aria-label="单次召回上限" aria-valuetext="${escapeHtml(topK)} 条">
+          <input type="range" min="1" max="24" step="1" data-state="topKRange" value="${escapeHtml(topK)}" aria-label="每人普通记忆上限" aria-valuetext="${escapeHtml(topK)} 条">
+          <small class="egm-muted">含关联与同楼补充。每人另可置顶 4 条核心记忆，合计受提示词字数限制。</small>
         </div>
       </section>
       <button type="button" class="menu_button egm-btn-primary egm-pref-save" data-action="savePreferences" title="常用设置更改时也会自动保存，模型接口单独保存">${egIcon('ok')}保存设置</button>
@@ -2612,61 +2613,68 @@ function syncRoster(select, track, npcs, countFor) {
     return changed;
 }
 
+const attributionGroups = [
+    ['world', '世界背景', '持续影响场景的变化与手动启用项'],
+    ['review', '待核实事实', '获知依据不足，核实前不参与召回'],
+    ['ordinary', '普通未归属事实', '仅保留在事实库，默认不参与召回']
+];
+
 function renderNarratorSection(panel, state = {}) {
     const section = panel?.querySelector?.('[data-wb="narratorSection"]');
     if (!section) return;
     const inspector = state.inspector || {};
     const chatId = inspector.chatId || '';
-    const count = Number(inspector.narratorCandidateCount) || 0;
-    section.hidden = !state.hasChat || !chatId || count === 0;
-    const candidates = !section.hidden && typeof actions?.listNarratorCandidates === 'function'
-        ? actions.listNarratorCandidates(chatId)
-        : [];
-    const enabledCount = candidates.filter(f => f.enabled).length;
+    const counts = inspector.attribution || {};
+    section.hidden = !state.hasChat || !chatId || !inspector.narratorCandidateCount;
     const titleEl = section.querySelector('[data-wb="narratorTitle"]');
-    if (titleEl) {
-        titleEl.textContent = enabledCount > 0
-            ? `未归属 / 旁白背景（${count}，已启用 ${enabledCount}）`
-            : `未归属 / 旁白背景（${count}）`;
-    }
-    if (section.hidden || !section.open) return;
+    if (titleEl) titleEl.textContent = `世界背景 ${counts.world || 0} · 已启用 ${counts.enabled || 0} · 待核实 ${counts.review || 0}`;
+    const hint = section.querySelector('[data-wb="attributionHint"]');
+    if (hint) hint.textContent = '普通未归属 ' + (counts.ordinary || 0) + ' 条。仅启用的背景供旁白参考，角色仍需独立获知。';
     const list = section.querySelector('[data-wb="narratorList"]');
     if (!list) return;
-    if (!candidates.length) {
-        list.innerHTML = '<div class="egm-hint-text">当前没有无归属或已标记的旁白背景事实。</div>';
+    if (section.hidden || !section.open) {
+        if (list.firstChild) list.innerHTML = '';
         return;
     }
-    const activeNpcs = Array.isArray(inspector.npcs) ? inspector.npcs.filter(n => n?.id) : [];
-    const defaultGrantNpc = activeNpcs.some(n => n.id === selectedNpcId) ? selectedNpcId : (activeNpcs[0]?.id || '');
-    list.innerHTML = candidates.map(fact => {
-        const floorTag = Number.isInteger(fact.messageId) ? `#${fact.messageId}` : '';
-        const badges = [
-            floorTag ? `<span class="egm-badge">${escapeHtml(floorTag)}</span>` : '',
-            fact.isSecret ? `<span class="egm-badge egm-badge-secret">${egIcon('lock')}秘密</span>` : '',
-            fact.enabled
-                ? `<span class="egm-badge egm-badge-emitted">${egIcon('ok')}已启用旁白</span>`
-                : `<span class="egm-badge">未归属</span>`
-        ].filter(Boolean).join('');
-        const grantControls = activeNpcs.length && !fact.enabled
-            ? `<select class="text_pole" data-orphan-npc="${escapeHtml(fact.id)}" aria-label="选择补授角色" style="width:auto;min-width:84px;max-width:128px;padding:3px 6px;font-size:12px;">${activeNpcs.map(n => `<option value="${escapeHtml(n.id)}"${n.id === defaultGrantNpc ? ' selected' : ''}>${escapeHtml(n.name || n.id)}</option>`).join('')}</select>
-               <button type="button" class="menu_button egm-btn-sm" data-action="grantOrphanFact" data-fact-id="${escapeHtml(fact.id)}" ${state.running ? 'disabled' : ''}>补授角色</button>`
-            : '';
-        return `<div class="egm-cmt-row" style="align-items:flex-start;min-width:0;">
-          <div style="flex:1 1 180px;min-width:0;overflow-wrap:anywhere;">
-            ${badges ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:4px;">${badges}</div>` : ''}
-            <div style="font-size:12.5px;line-height:1.45;">${escapeHtml(fact.content || '')}</div>
-          </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:flex-end;">
-            ${grantControls}
-            <button type="button" class="menu_button egm-btn-sm ${fact.enabled ? '' : 'egm-btn-primary'}"
-              data-action="toggleNarratorBackground"
-              data-chat-id="${escapeHtml(chatId)}"
-              data-fact-id="${escapeHtml(fact.id)}"
-              data-enabled="${fact.enabled ? 'true' : 'false'}"
-              data-secret="${fact.isSecret ? 'true' : 'false'}"
-              ${state.running ? 'disabled' : ''}>${fact.enabled ? '撤销背景' : '设为背景'}</button>
+    const candidates = actions.listNarratorCandidates?.(chatId) || [];
+    const activeNpcs = (inspector.npcs || []).filter(n => n?.id);
+    const defaultNpc = activeNpcs.some(n => n.id === selectedNpcId) ? selectedNpcId : (activeNpcs[0]?.id || '');
+    const options = activeNpcs.map(n => `<option value="${escapeHtml(n.id)}"${n.id === defaultNpc ? ' selected' : ''}>${escapeHtml(n.name || n.id)}</option>`).join('');
+    const disabled = state.running ? 'disabled' : '';
+    const render = fact => {
+        const id = escapeHtml(fact.id);
+        const floor = Number.isInteger(fact.messageId) ? `#${fact.messageId}` : '';
+        const badge = fact.enabled ? `<span class="egm-badge egm-badge-emitted">${egIcon('ok')}${fact.automatic ? '自动启用' : '已启用'}</span>` : '';
+        const secret = fact.isSecret ? `<span class="egm-badge egm-badge-secret">${egIcon('lock')}秘密</span>` : '';
+        const grant = !fact.enabled && options ? `<select class="text_pole" data-orphan-npc="${id}" aria-label="选择补授角色">${options}</select>
+            <select class="text_pole" data-orphan-type="${id}" aria-label="选择获知方式">
+              <option value="WITNESS">亲眼目击</option><option value="ACTOR">亲身经历</option>
+            </select>
+            <button type="button" class="menu_button egm-btn-sm" data-action="grantOrphanFact" data-chat-id="${escapeHtml(chatId)}" data-fact-id="${id}" ${disabled}>补授角色</button>` : '';
+        return `<div class="egm-cmt-row egm-attribution-row">
+          <div class="egm-attribution-meta"><span>${escapeHtml(floor)}</span>${secret}${badge}<span>${escapeHtml(fact.reason)}</span></div>
+          <div class="egm-attribution-text">${escapeHtml(fact.content)}</div>
+          <div class="egm-attribution-actions">
+            ${grant}
+            <button type="button" class="menu_button egm-btn-sm" data-action="toggleNarratorBackground"
+              data-chat-id="${escapeHtml(chatId)}" data-fact-id="${id}" data-enabled="${fact.enabled}" data-secret="${fact.isSecret}"
+              ${disabled}>${fact.enabled ? '停用背景' : '设为背景'}</button>
           </div>
         </div>`;
+    };
+    const same = list.dataset.chatId === chatId;
+    list.dataset.chatId = chatId;
+    list.innerHTML = attributionGroups.map(([kind, label, hint]) => {
+        const rows = candidates.filter(row => row.kind === kind);
+        if (!rows.length) return '';
+        const previous = same && list.querySelector(`[data-attribution="${kind}"]`);
+        const open = previous ? previous.open : kind !== 'ordinary';
+        const limit = Math.max(6, Number(previous?.dataset?.limit) || 6);
+        const more = rows.length > limit ? `<button type="button" class="menu_button egm-btn-sm" data-action="moreAttribution">再显示 ${Math.min(6,rows.length-limit)} 条</button>` : '';
+        return `<details class="egm-attribution-group" data-attribution="${kind}" data-limit="${limit}" ${open ? 'open' : ''}>
+          <summary><strong>${label} · ${rows.length}</strong><span>${hint}</span></summary>
+          <div class="egm-cmt-list">${rows.slice(0,limit).map(render).join('')}${more}</div>
+        </details>`;
     }).join('');
 }
 
@@ -3307,8 +3315,9 @@ function formatBackfillPlan(plan, html = false) {
     };
     if (hasReplyFloorStatuses(plan)) {
         for (const [key, label, tone] of replyFloorStatuses) addFloors(plan[key], label, tone);
+        if (plan.worldOnlyFloors?.length) addFloors(plan.worldOnlyFloors, '仅世界背景', 'muted');
         // Legacy coverage also includes user messages verified together with their replies.
-        const verifiedReplies = new Set([...plan.completedFloors, ...plan.noFactsFloors]);
+        const verifiedReplies = new Set([...plan.completedFloors, ...plan.noFactsFloors, ...(plan.worldOnlyFloors || [])]);
         const paired = plan.coveredFloors.filter(floor => !verifiedReplies.has(floor));
         if (paired.length) addFloors(paired, '随回复核验的用户输入');
     } else {
@@ -4572,7 +4581,14 @@ async function handleClick(event) {
             setNotice('✓ 已将「'+(res.npcId || id)+'」恢复为活跃角色','ok');
             refreshMemoryPanel(); return;
         }
+        if (action === 'moreAttribution') {
+            const group = button.closest('[data-attribution]');
+            group.dataset.limit = String(Number(group.dataset.limit) + 6);
+            renderNarratorSection(panel, actions.getState());
+            return;
+        }
         if (action === 'grantOrphanFact') {
+            if (button.dataset.chatId !== actions.getState()?.inspector?.chatId) throw Error('聊天已切换，请刷新列表');
             const factId = button.dataset.factId || '';
             const row = button.closest('.egm-cmt-row');
             const select = row?.querySelector('select[data-orphan-npc]');
@@ -4580,7 +4596,8 @@ async function handleClick(event) {
             if (!factId || !npcId || typeof actions?.grantManualKnowledge !== 'function') return;
             button.disabled = true;
             try {
-                const ok = await actions.grantManualKnowledge(npcId, factId, { sourceType: 'WITNESS' });
+                const sourceType = row.querySelector('select[data-orphan-type]')?.value === 'ACTOR' ? 'ACTOR' : 'WITNESS';
+                const ok = await actions.grantManualKnowledge(npcId, factId, { sourceType });
                 if (!ok) throw Error('补授知情失败，聊天或事实可能已变化');
                 setNotice(`✓ 已将事实补授给「${npcId}」`, 'ok');
                 refreshMemoryPanel();
@@ -5250,7 +5267,8 @@ function renderTransamProgress(panel, name, report) {
     }
     const floors = find('Floors');
     if (floors) floors.innerHTML = hasReplyFloorStatuses(report)
-        ? replyFloorStatuses.map(([key, label, tone]) => floorStatusHtml(label, report[key].length, tone)).join('') : '';
+        ? replyFloorStatuses.map(([key, label, tone]) => floorStatusHtml(label, report[key].length, tone)).join('') +
+            (report.worldOnlyFloors?.length ? floorStatusHtml('仅世界背景', report.worldOnlyFloors.length, 'muted') : '') : '';
 }
 
 function renderTransamPillsHtml(ta, settings = null) {

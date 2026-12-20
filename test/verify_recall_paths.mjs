@@ -45,7 +45,7 @@ for (const vectors of [false, true]) {
     for (const [q, required, kind] of cases) {
         const result = await query(g,q), hits = primary(result);
         const prompt = g.buildEpistemicPrompt({npcId, ...result, maxPromptChars:3200});
-        assert.equal(hits.length, 8);
+        assert.equal(result.activeFacts.length, 8);
         assert.ok(!/病历|银镯/.test(prompt + JSON.stringify(result)));
         for (const id of required) {
             assert.ok(hits.some(f => f.factId === id), q + ' / ' + id);
@@ -61,8 +61,9 @@ for (const vectors of [false, true]) {
         assert.ok(off.activeFacts.every(f => !f.scoreBreakdown.pathKind && !f.scoreBreakdown.anchorBoost));
     }
     const noisy = '花房的客人和木匠孟荷刚才到过旧戏园、粮仓和芦苇渡。\n' + cases[1][0];
-    const focused = primary(await query(g, noisy));
-    assert.equal(focused.length, 8);
+    const noisyResult = await query(g, noisy);
+    const focused = primary(noisyResult);
+    assert.equal(noisyResult.activeFacts.length, 8);
     assert.deepEqual(focused.filter(f => f.scoreBreakdown.focusedPath).map(f => f.factId).sort(),
         ['box', 'map', 'song']);
     assert.ok(!focused.some(f => ['future', 'priv'].includes(f.factId)));

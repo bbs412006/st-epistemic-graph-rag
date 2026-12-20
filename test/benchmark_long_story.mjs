@@ -18,7 +18,7 @@ const result=await graph.retrieveContextForNpc({npcId:'主角',queryText:'遗失
 const retrievalMs=performance.now()-queryStarted;
 assert.equal(graph.facts.size,total);
 assert.ok(result.activeFacts.some(f=>f.factId==='stress_9999'),'specific clue must be recalled');
-assert.ok(result.activeFacts.length<=12);
+assert.ok(result.activeFacts.length<=8);
 const other=await graph.retrieveContextForNpc({npcId:'配角0',queryText:'遗失信物编号9999',currentMsgId:total,topK:8});
 assert.ok(other.activeFacts.every(f=>Number(f.factId.split('_')[1])%100===0),'no cross-character recall');
 const snapshot=JSON.stringify(graph.serialize({includeEmbeddings:false}));

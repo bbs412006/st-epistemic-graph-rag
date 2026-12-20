@@ -20,7 +20,7 @@ for (const seed of seeds) {
                 queryContext: {presentNpcs:q.presentNpcs}, topK:8,
             });
             const primary = result.activeFacts.filter(f => !f.isHopExpanded);
-            assert.ok(primary.length <= 8);
+            assert.ok(result.activeFacts.filter(f => !f.isCore).length <= 8);
             const prompt = graph.buildEpistemicPrompt({npcId:q.npcId, ...result, maxPromptChars:3200});
             const contains = id => primary.some(f => f.factId === id);
             const placed = id => prompt.includes('id=' + graph.facts.get(id).shortId + ']');

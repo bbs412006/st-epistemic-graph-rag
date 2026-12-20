@@ -64,6 +64,7 @@ async function main() {
       'af1bacf2c0863ee32bbfe0904093d45b86a41700d0ff2bacca2bf5e564e90233', // P33
       '9870b0641fbf7fe2f21a0ba362c051c15aef4bc4d9f1cc67332bc7393a6268eb', // P34
       'e5842ddd0918c18b92f57c2346a8924cb33f5f968bba67d724cb7854c1b5b19c', // P35
+      '90822c275034122a323b0104397a6934249bfecbfea15ece583aa6d04c13bf79', // P35 rebuilt from 1.5.1.16
     ].includes(digest)) {
       console.warn('预设与实测版本字节不同。请确认脚本内容和顺序未变。');
     }

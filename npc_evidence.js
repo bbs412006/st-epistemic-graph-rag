@@ -16,7 +16,41 @@ const unreal = /^(?:如果|假如|假设|若是?|要是|倘若|假装|佯装|梦
 const perceived = /(?:看见|看到|看清|见到|目击|目睹|察觉|发现|认出|听见|听清|听到|得知|知道|获悉|推断|猜到|推测|\b(?:saw|heard|noticed|learned)\b)/u;
 const noInference = /^(?:没(?:有|能)?|未(?:能|曾)?|无法|不曾|不能)(?:推断|推测|猜到|判断|想到|意识到)/u;
 const onlyPresence = /^(?:只是|仅仅?|恰好|刚好|也)?(?:在场|在旁|在一旁|站在一旁|在附近|在屋里|在屋内|路过|在场旁观)$/u;
-const modifiers = /^(?:也|却|并|竟|都|仍|从|还|尚|完全|根本就?|压根|一直|始终|其实|当时|似乎|亲眼|亲耳|虽然)*/u;
+const modifiers = /^(?:也|却|并|竟|都|仍|从|还|尚|完全|根本就?|压根|一直|始终|全程|从头到尾|自始至终|全然|其实|当时|似乎|亲眼|亲耳|虽然)*/u;
+
+const unaware = /^(?:对(?:于)?|关于)[^,.;!?\n]{1,180}(?:一无所知|毫不知情|全然不知|并不知情|毫无察觉|浑然不觉|全不知晓|完全不知道)/u;
+const asleep = /^(?:仍在|正(?:在)?|尚在|还在|依旧|已经|已|早已|在[^,.;!?\n]{1,12}?)?(?:熟睡|沉睡|睡着|昏睡|昏迷|不省人事|失去意识|睡得正熟)(?!前|之前)/u;
+const noObservation = predicate => denied.test(predicate) || unaware.test(predicate);
+
+// Old edges have no original quote. Only quarantine an explicit denial of this
+// exact event, never a partial keyword match, ambiguous speaker or later sighting.
+export function deniedWitnessInSource(prose, names, content, otherNames = []) {
+    const body = clean(prose);
+    const topic = clean(content).replace(/[.!?]+$/u, '');
+    if (topic.length < 5 || /[.!?\n;]/u.test(topic)) return false;
+    const own = names.map(clean).filter(Boolean);
+    const others = otherNames.map(clean).filter(n => n && !own.includes(n));
+    let found = false;
+    for (const paragraph of body.split(/\n\s*\n/u)) {
+        let previous = false;
+        for (const line of paragraph.split(/[.!?;\n]/u)) {
+            if (!line) continue;
+            const pos = Math.max(...own.map(n => line.lastIndexOf(n)));
+            const subject = own.find(n => pos >= 0 && line.startsWith(n, pos));
+            const prefix = line.match(/^(?:趁着?|而|但)?(她|他|对方)/u);
+            const start = subject ? pos + subject.length : previous && prefix ? prefix[0].length : -1;
+            previous = !!subject && !others.some(n => line.includes(n));
+            if (start < 0) continue;
+            const tail = line.slice(start).replace(modifiers, '');
+            const [first, next = ''] = tail.split(',', 2);
+            if (perceived.test(tail) && (!noObservation(first) || perceived.test(next))) return false;
+            if (line.includes('"') || hypothetical.test(line.slice(0, start))) continue;
+            if ((noObservation(first) && first.includes(topic)) ||
+                (asleep.test(first) && next.replace(/悄悄(?:地)?/gu, '').includes(topic))) found = true;
+        }
+    }
+    return found;
+}
 
 // Require some common subject matter before treating a denial about a
 // different object as a contradiction. The observer's own name is not proof.
@@ -51,10 +85,11 @@ function contradiction(body, start, quote, names, topic, { speaker = false, type
             const tail = body.slice(pos + name.length, pos + name.length + 240).trimStart();
             const [first, next = ''] = tail.split(/[,.!?\n;]/u, 2);
             const predicate = first.replace(modifiers, '');
+            const unconscious = !speaker && type !== 'INFERRED' && asleep.test(predicate);
             const away = !speaker && type !== 'INFERRED' && absent.test(predicate) &&
                 !/^(?:已|早已|刚刚|已经)?(?:离开|离场|退场)[^,.;!?]{0,12}前/u.test(predicate);
             const conditional = hypothetical.test(before) || unreal.test(predicate);
-            const negative = speaker ? untold.test(predicate) : type === 'INFERRED' ? noInference.test(predicate) : denied.test(predicate);
+            const negative = speaker ? untold.test(predicate) : type === 'INFERRED' ? noInference.test(predicate) : noObservation(predicate) || unconscious;
             const act = type === 'ACTOR' && predicate.match(/^(?:没有|并未|未曾|没|未|不曾)(.{2,})$/u);
             if (act && topic.includes(act[1]) && !topic.includes(predicate)) return true;
             const question = tail[first.length] === '?' && perceived.test(predicate);
@@ -63,7 +98,7 @@ function contradiction(body, start, quote, names, topic, { speaker = false, type
                 // the following clause. Never transfer another name's denial.
                 const omitted = next.replace(modifiers, '');
                 if (!speaker && type !== 'INFERRED' && tail[first.length] === ',' &&
-                    denied.test(omitted) && overlaps(omitted, topic)) return true;
+                    noObservation(omitted) && overlaps(omitted, topic)) return true;
                 continue;
             }
             // “甲没听清前半句，但听到了乙说的地址。” The later receipt
@@ -77,7 +112,7 @@ function contradiction(body, start, quote, names, topic, { speaker = false, type
             if (away && type === 'ACTOR' && overlaps(predicate, topic)) continue;
             if (away && /(?:看见|听见|发现|察觉|看到|目睹)/u.test(before) && overlaps(before, topic)) continue;
             const vague = /(?:(?:看|听)不?[清见到]|目睹|知道|察觉|注意到|发现|得知)(?:了|这一幕|这件事|此事|任何事|这一切)?$/u.test(predicate);
-            if (overlaps(first, topic) || ((vague || conditional || away || speaker) && overlaps(next, topic)) ||
+            if ((unconscious && (overlaps(next, topic) || quote)) || overlaps(first, topic) || ((vague || conditional || away || speaker) && overlaps(next, topic)) ||
                 (away && overlaps(tail, topic)) || ((vague || away) && overlaps(before, topic)) ||
                 (quote && (vague || away || conditional || question || speaker))) return true;
         }
@@ -125,6 +160,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
         const otherNames = otherNamesFor(names);
         const beforePronInQuote = quote.slice(0, pronMatch.index);
         if (otherNames.some(other => beforePronInQuote.includes(other))) return null;
+        if (/(?:趁着?|瞒着|背着|避开|绕过|躲着|为了不让|没有让|没让|没有告诉|没告诉|不让|以为)$/u.test(body.slice(Math.max(0, start + pronMatch.index - 8), start + pronMatch.index))) return null;
         const windowStart = Math.max(0, start - 260);
         const beforeFull = body.slice(windowStart, start);
         const paraBreak = beforeFull.lastIndexOf('\n\n');
@@ -192,6 +228,19 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
                 const at = quote.indexOf(n);
                 return at >= 0 && onlyPresence.test(quote.slice(at + n.length).split(/[,.!?\n;]/u)[0]);
             })) return '仅在场不能证明亲历或目击';
+        }
+        // A quote may include both the named antecedent and the negative
+        // pronoun sentence. A clipped quote cannot change its actual subject.
+        if (!pronounInfo && (type === 'WITNESS' || type === 'ACTOR')) {
+            for (const match of (quote || body).matchAll(/(?:^|[.!?;,\n])(?:趁着?|而|但)?(她|他|对方)/gu)) {
+                const pos = start + match.index + match[0].length - match[1].length;
+                const part = body.slice(pos, pos + 240).split(/[.!?;\n]/u, 1)[0];
+                const predicate = part.slice(match[1].length).replace(modifiers, '');
+                if (!(noObservation(predicate) || asleep.test(predicate)) || !overlaps(part, topic)) continue;
+                const prev = body.slice(Math.max(0, pos - 260), pos).split('\n\n').pop();
+                const last = Math.max(...names.map(n => prev.lastIndexOf(n)));
+                if (last >= 0 && !otherNamesFor(names).some(n => prev.lastIndexOf(n) > last)) return '正文与获知方式冲突';
+            }
         }
         // Older realtime deltas have no quote. Keep them unless the narrative
         // itself explicitly contradicts the proposed acquisition.

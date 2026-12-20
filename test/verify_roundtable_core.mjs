@@ -337,8 +337,10 @@ function makeMockEmbedder(vectorMap = {}, dim = 4) {
     assert.ok(retYi.activeFacts[0].effectiveText.includes('红石头'));
 
     // 小图 (visible.size = 3) topK=1 时，种子 f1 -> 1-Hop f2 生效（不被高频词阈值误杀）
-    const retJiaSmall = await g.retrieveContextForNpc({ npcId: '甲', queryText: '赤玉坠', currentMsgId: 2, topK: 1 });
-    const jiaSmallIds = retJiaSmall.activeFacts.map(f => f.factId);
+    const smallMeta = {};
+    const retJiaSmall = await g.retrieveContextForNpc({ npcId: '甲', queryText: '赤玉坠', currentMsgId: 2, topK: 1, outMeta:smallMeta });
+    assert.deepEqual(retJiaSmall.activeFacts.map(f => f.factId), ['f1']);
+    const jiaSmallIds = [...retJiaSmall.activeFacts.map(f => f.factId), ...smallMeta.linkedFactIds];
     assert.ok(jiaSmallIds.includes('f1') && jiaSmallIds.includes('f2'), `小图应触发 1-Hop，实际: ${jiaSmallIds.join(',')}`);
 
     // 扩充到 visible.size = 6 使专有实体 rarity >= 1.1，验证 2-Hop 触达 f3
@@ -355,8 +357,10 @@ function makeMockEmbedder(vectorMap = {}, dim = 4) {
             { npcId: '甲', factId: 'f6', sourceType: 'WITNESS' }
         ]
     });
-    const retJia = await g.retrieveContextForNpc({ npcId: '甲', queryText: '赤玉坠', currentMsgId: 3, topK: 1 });
-    const jiaIds = retJia.activeFacts.map(f => f.factId);
+    const meta = {};
+    const retJia = await g.retrieveContextForNpc({ npcId: '甲', queryText: '赤玉坠', currentMsgId: 3, topK: 1, outMeta:meta });
+    assert.deepEqual(retJia.activeFacts.map(f => f.factId), ['f1']);
+    const jiaIds = [...retJia.activeFacts.map(f => f.factId), ...meta.linkedFactIds];
     assert.ok(jiaIds.includes('f1') && jiaIds.includes('f2') && jiaIds.includes('f3'), `应同时触发 1-Hop 与 2-Hop，实际: ${jiaIds.join(',')}`);
 
     // maxPromptChars 硬截断 + XML 闭合标签转义
