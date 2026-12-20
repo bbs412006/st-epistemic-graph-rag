@@ -1856,9 +1856,9 @@ function decodeCommitmentChanges(item, evidenceFor, evidenceById, ids) {
     return out.sort((a,b) => a.floor - b.floor || posOf(a) - posOf(b));
 }
 
-export function npcGrantVerifier(prose, graph) {
+export function npcGrantVerifier(prose, graph, knownRoster = []) {
     const body = /[<\[【]/u.test(prose) ? stripTagBlocks(prose, DEFAULT_ASSISTANT_NOISE_TAGS) : prose;
-    return verifyNpcEvidence(body.replace(/<!--[\s\S]*?(?:-->|$)/g, ''), graph);
+    return verifyNpcEvidence(body.replace(/<!--[\s\S]*?(?:-->|$)/g, ''), graph, knownRoster);
 }
 
 export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, presetCalendar = false, chat = null, graph = null } = {}) {
@@ -1970,16 +1970,32 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const persona = sourcePersona(graph, s);
         const isPlayer = name => Boolean(graph?.personas?.size && graph.resolvePersonaId(name, s.refs[0][0]));
         const participants = rawParticipants.filter(n => typeof n === 'string' && n.trim() && !isPlayer(n) && quoteMatches(s.text, n));
-        const personaGrants = decodePersonaGrants(item, s, chat, persona, facts, ids, locate);
+        const routedPersonaGrants = [];
+        for (const g of rawGrants) {
+            if (isPlayer(g?.npcId) && typeof g?.quote === 'string' && g.quote.trim()) {
+                routedPersonaGrants.push(g);
+            }
+        }
+        const mergedPersonaItem = routedPersonaGrants.length
+            ? {
+                ...item,
+                personaGrants: [
+                    ...(Array.isArray(item.personaGrants) ? item.personaGrants : []),
+                    ...routedPersonaGrants.filter(rg => !(Array.isArray(item.personaGrants) && item.personaGrants.some(pg => normalizeLocalFactId(pg?.factId) === normalizeLocalFactId(rg?.factId))))
+                ]
+            }
+            : item;
+        const personaGrants = decodePersonaGrants(mergedPersonaItem, s, chat, persona, facts, ids, locate);
         const grants = [];
         const grantFacts = new Map(facts.map(f => [f.id, f]));
-        const verifyGrant = npcGrantVerifier(s.text, graph);
+        const verifyGrant = npcGrantVerifier(s.text, graph, participants);
         let skippedGrants = 0;
         for (const g of rawGrants) {
             if (isPlayer(g?.npcId)) continue;
             const grantFactKey = normalizeLocalFactId(g?.factId);
             if (!ids.has(grantFactKey) || typeof g?.npcId !== 'string' || !g.npcId.trim() ||
-                typeof g.quote !== 'string' || !g.quote.trim() || !quoteMatches(g.quote, g.npcId)) {
+                typeof g.quote !== 'string' || !g.quote.trim() ||
+                (!['ACTOR', 'WITNESS'].includes(g.sourceType) && !quoteMatches(g.quote, g.npcId))) {
                 skippedGrants++;
                 warnings.push(`source ${i}: skipped grant for ${g?.npcId || '?'} (unmatched quote or npcId)`);
                 continue;

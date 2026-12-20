@@ -87,7 +87,7 @@ function contradiction(body, start, quote, names, topic, { speaker = false, type
 
 // One verifier per filtered scene/source. Never use approximate n-gram quote
 // matching here: losing a single 没 can reverse the entire observation.
-export function npcGrantVerifier(prose, graph = null) {
+export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
     const body = clean(prose);
     const people = new Map();
     const namesFor = (raw, known) => {
@@ -99,6 +99,54 @@ export function npcGrantVerifier(prose, graph = null) {
         people.set(raw, names);
         return names;
     };
+    const otherNamesFor = (names) => {
+        const own = new Set(names);
+        const out = new Set();
+        const add = (raw) => {
+            const c = clean(raw);
+            if (c && c.length >= 2 && !own.has(c) && !names.some(n => n.includes(c))) out.add(c);
+        };
+        if (graph?.npcs?.size) {
+            for (const [id, npc] of graph.npcs) {
+                add(id);
+                add(npc?.name);
+                for (const al of npc?.aliases || []) add(al);
+            }
+        }
+        if (Array.isArray(knownRoster)) {
+            for (const r of knownRoster) add(r);
+        }
+        return [...out];
+    };
+    const resolvePronounAntecedent = (quote, start, names, type) => {
+        if (type !== 'ACTOR' && type !== 'WITNESS') return null;
+        const pronMatch = /(?:她|他|对方)/u.exec(quote);
+        if (!pronMatch) return null;
+        const otherNames = otherNamesFor(names);
+        const beforePronInQuote = quote.slice(0, pronMatch.index);
+        if (otherNames.some(other => beforePronInQuote.includes(other))) return null;
+        const windowStart = Math.max(0, start - 260);
+        const beforeFull = body.slice(windowStart, start);
+        const paraBreak = beforeFull.lastIndexOf('\n\n');
+        const sliceOffset = paraBreak >= 0 ? paraBreak + 2 : 0;
+        const before = beforeFull.slice(sliceOffset);
+        let lastStart = -1;
+        let lastEnd = -1;
+        for (const n of names) {
+            if (!n) continue;
+            const pos = before.lastIndexOf(n);
+            if (pos > lastStart) {
+                lastStart = pos;
+                lastEnd = pos + n.length;
+            }
+        }
+        if (lastStart < 0) return null;
+        const between = before.slice(lastEnd);
+        if (otherNames.some(other => between.includes(other))) return null;
+        const contextStart = windowStart + sliceOffset + lastStart;
+        const pronounNames = ['她', '他', '对方'].filter(p => quote.includes(p));
+        return { contextStart, pronounNames };
+    };
     return (grant, fact, owner = null) => {
         if (grant.quote != null && typeof grant.quote !== 'string') return '引文格式无效';
         const rawQuote = clean(grant.quote);
@@ -107,8 +155,12 @@ export function npcGrantVerifier(prose, graph = null) {
         const start = span.start;
         const quote = span.matched;
         const names = namesFor(grant.npcId, owner);
-        if (quote && !names.some(n => quote.includes(n))) return '引文未包含获知者';
         const type = grant.sourceType;
+        let pronounInfo = null;
+        if (quote && !names.some(n => quote.includes(n))) {
+            pronounInfo = resolvePronounAntecedent(quote, start, names, type);
+            if (!pronounInfo) return '引文未包含获知者';
+        }
         const told = type === 'HEARSAY' || type === 'RUMOR_FALSE';
         const version = clean(grant.distortedContent);
         const heard = told ? version : '';
@@ -129,19 +181,28 @@ export function npcGrantVerifier(prose, graph = null) {
         let topic = heard || (type === 'INFERRED' && version) || clean(fact?.content);
         for (const name of names) topic = topic.replaceAll(name, ' ');
         topic = topic.replace(/[.,;!?"]/gu, ' ').trim();
+        const subjectNames = pronounInfo ? pronounInfo.pronounNames : names;
         if (quote && (type === 'WITNESS' || type === 'ACTOR')) {
             const cue = clean(grant.noticedCue);
             if (type === 'WITNESS' && (fact?.subtle || fact?.requiresAbilities?.length) && (!cue || !includesQuote(quote, cue))) {
                 return '引文缺少观察线索';
             }
             if (fact?.isSecret && !overlaps(quote, topic)) return '引文没有对应的秘密';
-            if (!perceived.test(quote) && names.some(n => {
+            if (!perceived.test(quote) && subjectNames.some(n => {
                 const at = quote.indexOf(n);
                 return at >= 0 && onlyPresence.test(quote.slice(at + n.length).split(/[,.!?\n;]/u)[0]);
             })) return '仅在场不能证明亲历或目击';
         }
         // Older realtime deltas have no quote. Keep them unless the narrative
         // itself explicitly contradicts the proposed acquisition.
+        if (pronounInfo) {
+            const contextQuote = body.slice(pronounInfo.contextStart, start + quote.length);
+            if (contradiction(body, pronounInfo.contextStart, contextQuote, names, topic, {type, heard}) ||
+                contradiction(body, start, quote, pronounInfo.pronounNames, topic, {type, heard})) {
+                return '正文与获知方式冲突';
+            }
+            return '';
+        }
         if (contradiction(body, start, quote, names, topic, {type, heard}) ||
             (told && contradiction(body, start, quote, speakers, topic, {speaker:true, type, heard}))) {
             return '正文与获知方式冲突';

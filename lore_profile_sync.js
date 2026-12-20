@@ -418,8 +418,8 @@ export function buildSilentTurnExtractionMessages({
         '1. 玩家发言中未说出口的心理活动、计划、动机、感受对所有 NPC 0% 可见，严禁写入 facts 或授权给任何角色。',
         '2. 行动选项、状态面板、思考块、单纯路过/提及不算「发生」，勿抽流水账。',
         '即使没有新增事实，仍按实填 present 和直接听到上条玩家发言的 userPresent。在场不自动知情。分开记录可见迹象与隐情，转述记 sourceNpc 和实际听到的版本 distortedContent，重提约定不算兑现。',
-        '3. 严禁把卡名/标题当作角色名；尽量复用已知角色名。若出现稳定专属昵称可填 aliases:{"真名":["昵称"]}（绝不填大叔/老板/先生等通用泛称）。',
-        '4. grants 逐人用 quote 照录能证明本人获知的具名完整原句，排除否定、假设、离场和听不见的情况。仅授权 ACTOR(亲历) / WITNESS(目击) / HEARSAY(听闻) / INFERRED(推断，附该角色已知线索的 basisFactIds) / RUMOR_FALSE(谣言)。听闻、推断、谣言必须填本人版本 distortedContent。若事实标记 subtle:true 或 requiresAbilities 非空，直接目击的 grant 必须填写具体观察机会 noticedCue；替代旧状态时填写 supersedesFactId。',
+        '3. 严禁把卡名/标题当作角色名；尽量复用已知角色名。trackedNpcs 须列出本轮出场或被提及的重要具名/常驻角色（不含主角与无名路人，不可留空数组屏蔽已授权角色）；若出现稳定专属昵称可填 aliases:{"真名":["昵称"]}（绝不填大叔/老板/先生等通用泛称）。',
+        '4. grants 逐人用 quote 照录能证明本人获知的完整原句（尽量包含角色名；若紧接前句以「他/她」指代，可连同含角色名的前句一起照录），排除否定、假设、离场和听不见的情况。仅授权 ACTOR(亲历) / WITNESS(目击) / HEARSAY(听闻) / INFERRED(推断，附该角色已知线索的 basisFactIds) / RUMOR_FALSE(谣言)。听闻、推断、谣言必须填本人版本 distortedContent。若事实标记 subtle:true 或 requiresAbilities 非空，直接目击的 grant 必须填写具体观察机会 noticedCue；替代旧状态时填写 supersedesFactId。',
         '5. 仅当本轮发生持久改变角色身份/外貌伤势/处境/内在底细的变化时，才在可选字段 profilePatches 中填入变化槽位和 quote 原句。康复、调职和易手同步写入事实的 state，回忆和假设不能改写现状（勿给角色私自编造 abilities）。',
         '6. 可选字段：若本轮出现明确的单向主观态度变化，可填 relations:[{"from":"角色A","to":"目标B或玩家","stance":"警戒/信任/敌视/暗恋","trust":"低/中/高","note":"一句话印象"}]。',
         '7. 只给实际出现或进展的伏笔在对应 facts 项内加 narrative:{"key":"同一线索沿用稳定名称","status":"open|progress|partial|resolved","importance":1}。重要度1至3。线索和真相分开，未证实的推测不能算揭晓。',
@@ -427,7 +427,7 @@ export function buildSilentTurnExtractionMessages({
         ...(personaName ? ['主角独立记录，勿作为 NPC。可选 personaGrants:[{"factId":"事实编号","sourceType":"同 grants","quote":"本轮助手正文中主角亲历或明确获知的原句"}]。转述写 sourceNpc，听传与推断写实际版本 distortedContent，推断附 basisFactIds。仅在场或 userPresent 不算。relations 用 user 指主角，主角发出的态度只取上条用户原话，附 evidence 原句，stance 照录原词。'] : []),
         '逐场复核直到最后一句，检查物品易手、身份伤势、约定变更与结果、信息传递、关系变化和伏笔揭晓。转述只记当事人实际收到的版本。每条事实附 quote 原文，逐项核对编号。核对完确实无新增时填 noNewFacts:true、facts:[] 和 grants:[]。',
         '9. 仅输出一个严格合法的 JSON 对象，不要代码块或额外说明：',
-        '{"storyTime":"","location":"","present":[],"trackedNpcs":[],"userPresent":[],"facts":[{"id":"f1","content":"","quote":"正文原句","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"","factId":"f1","sourceType":"ACTOR","quote":"本人获知原句","sourceNpc":null,"distortedContent":null,"noticedCue":"","basisFactIds":[]}],"aliases":{},"profilePatches":[{"npc":"","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}],"relations":[],"commitments":[]}'
+        '{"storyTime":"","location":"","present":[],"trackedNpcs":["本轮重要具名角色"],"userPresent":[],"facts":[{"id":"f1","content":"","quote":"正文原句","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"","factId":"f1","sourceType":"ACTOR","quote":"本人获知原句","sourceNpc":null,"distortedContent":null,"noticedCue":"","basisFactIds":[]}],"aliases":{},"profilePatches":[{"npc":"","role":"","appearance":"","status":"","publicTraits":"","privateTraits":""}],"relations":[],"commitments":[]}'
     ].join('\n');
 
     const metaLines = [

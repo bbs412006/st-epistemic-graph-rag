@@ -279,7 +279,7 @@ const defaultSettings = {
     activeSpeaker: '',
     recentWindowSize: 16,
     topK: 8,
-    vectorTimeoutMs: 1500,
+    vectorTimeoutMs: 2500,
     maskAbsentHistory: true,
     isolationMode: 'strict',
     steppedWindow: true,
@@ -3097,7 +3097,7 @@ function normalizeBackfillBatchTokens(value) {
 
 function normalizeVectorTimeoutMs(value) {
     const num = Number(value);
-    if (!Number.isFinite(num) || num <= 0) return 1500;
+    if (!Number.isFinite(num) || num <= 0) return 2500;
     return Math.min(10000, Math.max(80, Math.round(num)));
 }
 
@@ -3369,16 +3369,35 @@ async function applyDeltaPayloadToGraph(payload, messageId, targetGraph = graph,
     const personalEvidence = [], verifyGrant = [], commitments = [];
     const collectCommitments = getSettings().autoCommitments !== false && payload.commitments?.length;
     const rawGrants = Array.isArray(payload.grants) ? payload.grants : [];
+    const turnRoster = [
+        ...(Array.isArray(payload.present) ? payload.present : []),
+        ...(Array.isArray(payload.participants) ? payload.participants : []),
+        ...(Array.isArray(payload.trackedNpcs) ? payload.trackedNpcs : [])
+    ].filter(n => typeof n === 'string' && n.trim() && !asPersona(n));
     for (const [i,part] of (options.personaParts || [{payload,prose:sourceText}]).entries()) {
-        const claims = part.payload?.personaGrants;
-        const hasClaims = protagonist && Array.isArray(claims) && claims.length && part.prose;
+        const rawPersonaClaims = Array.isArray(part.payload?.personaGrants) ? part.payload.personaGrants : [];
+        const existingPersonaRefs = new Set(rawPersonaClaims.map(c => String(c?.factId ?? '').trim()).filter(Boolean));
+        const routedPersonaClaims = protagonist && Array.isArray(part.payload?.grants)
+            ? part.payload.grants.filter(g => g && typeof g === 'object' && asPersona(g.npcId) &&
+                typeof g.quote === 'string' && g.quote.trim() &&
+                !existingPersonaRefs.has(String(g.factId ?? '').trim()))
+            : [];
+        const claims = routedPersonaClaims.length ? [...rawPersonaClaims, ...routedPersonaClaims] : rawPersonaClaims;
+        const hasClaims = protagonist && claims.length && part.prose;
         const changes = collectCommitments && part.payload?.commitments;
         const hasChanges = Array.isArray(changes) && changes.length;
         if (!hasClaims && !part.payload?.grants?.length && !hasChanges) continue;
         const prose = part.evidence ?? turnEvidence(part.prose, messageId).prose;
         if (hasChanges && prose) commitments.push({i,changes,prose,ids:part.ids});
         if (hasClaims && prose) personalEvidence.push({i,prose,claims,ids:part.ids});
-        if (part.payload?.grants?.length) verifyGrant[i] = npcGrantVerifier(prose, targetGraph);
+        if (part.payload?.grants?.length) {
+            const partRoster = [
+                ...turnRoster,
+                ...(Array.isArray(part.payload?.present) ? part.payload.present : []),
+                ...(Array.isArray(part.payload?.participants) ? part.payload.participants : [])
+            ].filter(n => typeof n === 'string' && n.trim() && !asPersona(n));
+            verifyGrant[i] = npcGrantVerifier(prose, targetGraph, partRoster);
+        }
     }
     const factByRef = new Map(usableFacts.map(f => [String(f.id ?? '').trim(), f]));
     const conflicts = new Map();
@@ -5072,13 +5091,14 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     const vectorTimeoutMs = normalizeVectorTimeoutMs(s.vectorTimeoutMs);
     const untilVector = nowMs() + vectorTimeoutMs;
     const turnVectorPromises = new Map();
-    let vectorTimeoutNoted = false;
-    const noteVectorTimeout = () => {
-        if (vectorTimeoutNoted) return;
-        vectorTimeoutNoted = true;
-        traceFlow('vector', targetFloor, { ms: vectorTimeoutMs });
-        trace.flowNote = [trace.flowNote, '向量未及时返回，使用本地检索'].filter(Boolean).join(' · ');
+    let vectorNoteAdded = false;
+    const noteVectorFallback = (label, extra = { ms: vectorTimeoutMs }) => {
+        if (vectorNoteAdded) return;
+        vectorNoteAdded = true;
+        traceFlow('vector', targetFloor, extra);
+        trace.flowNote = [trace.flowNote, label].filter(Boolean).join(' · ');
     };
+    const noteVectorTimeout = () => noteVectorFallback(`向量未及时返回（>${vectorTimeoutMs}ms），使用本地检索`, { ms: vectorTimeoutMs });
     const recallOpts = {
         ...s.recallV2,
         queryVector: async (provider, text) => {
@@ -5091,6 +5111,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
                 noteVectorTimeout();
                 return null;
             }
+            const callStartedAt = Date.now();
             const req = (async () => {
                 const controller = typeof AbortController === 'function' ? new AbortController() : null;
                 let graceTimer = null;
@@ -5103,7 +5124,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
                 try {
                     const embedPromise = Promise.resolve(provider.embedText(normalizedText, { signal: controller?.signal }));
                     embedPromise.then(clearGrace, clearGrace);
-                    return await boundedTurnWait(embedPromise, remaining, controller?.signal, () => {
+                    const vec = await boundedTurnWait(embedPromise, remaining, controller?.signal, () => {
                         if (typeof setTimeout === 'function' && controller) {
                             graceTimer = setTimeout(() => {
                                 graceTimer = null;
@@ -5114,6 +5135,18 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
                             try { controller?.abort(); } catch { /* ignore */ }
                         }
                     });
+                    if (!vec && provider?.lastFailure && provider.lastFailure.at >= callStartedAt) {
+                        const f = provider.lastFailure;
+                        const reason = f.kind === 'rate_limit'
+                            ? '向量接口限流，使用本地检索'
+                            : (f.kind === 'http' && f.status
+                                ? `向量接口返回 HTTP ${f.status}，使用本地检索`
+                                : (f.kind === 'dimension'
+                                    ? '向量维度不匹配，使用本地检索'
+                                    : '向量接口请求失败，使用本地检索'));
+                        noteVectorFallback(reason, f.status ? { http: f.status } : {});
+                    }
+                    return vec;
                 } catch {
                     noteVectorTimeout();
                     return null;

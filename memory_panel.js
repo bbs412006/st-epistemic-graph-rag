@@ -1088,8 +1088,8 @@ function memoriesTabHtml() {
       </details>
       <details class="egm-settings-card egm-fold-card" data-wb="narratorSection" hidden>
         <summary class="egm-fold-summary">
-          <span class="egm-section-title">${egIcon('book')}<span data-wb="narratorTitle">旁白背景事件（0）</span></span>
-          <span class="egm-fold-sub">无归属事件可标为旁白背景按需召回（仅限旁白，NPC 仍须独立获知）。</span>
+          <span class="egm-section-title">${egIcon('book')}<span data-wb="narratorTitle">未归属 / 旁白背景（0）</span></span>
+          <span class="egm-fold-sub">无角色知情的事实会暂列于此（默认不注入）。可直接补授给对应角色，或按需启用为旁白背景（仅限旁白，NPC 仍须独立获知）。</span>
         </summary>
         <div class="egm-fold-body egm-cmt-list" data-wb="narratorList"></div>
       </details>
@@ -2619,37 +2619,53 @@ function renderNarratorSection(panel, state = {}) {
     const chatId = inspector.chatId || '';
     const count = Number(inspector.narratorCandidateCount) || 0;
     section.hidden = !state.hasChat || !chatId || count === 0;
+    const candidates = !section.hidden && typeof actions?.listNarratorCandidates === 'function'
+        ? actions.listNarratorCandidates(chatId)
+        : [];
+    const enabledCount = candidates.filter(f => f.enabled).length;
     const titleEl = section.querySelector('[data-wb="narratorTitle"]');
-    if (titleEl) titleEl.textContent = `旁白背景事件（${count}）`;
+    if (titleEl) {
+        titleEl.textContent = enabledCount > 0
+            ? `未归属 / 旁白背景（${count}，已启用 ${enabledCount}）`
+            : `未归属 / 旁白背景（${count}）`;
+    }
     if (section.hidden || !section.open) return;
     const list = section.querySelector('[data-wb="narratorList"]');
     if (!list) return;
-    const candidates = typeof actions?.listNarratorCandidates === 'function'
-        ? actions.listNarratorCandidates(chatId)
-        : [];
     if (!candidates.length) {
         list.innerHTML = '<div class="egm-hint-text">当前没有无归属或已标记的旁白背景事实。</div>';
         return;
     }
+    const activeNpcs = Array.isArray(inspector.npcs) ? inspector.npcs.filter(n => n?.id) : [];
+    const defaultGrantNpc = activeNpcs.some(n => n.id === selectedNpcId) ? selectedNpcId : (activeNpcs[0]?.id || '');
     list.innerHTML = candidates.map(fact => {
         const floorTag = Number.isInteger(fact.messageId) ? `#${fact.messageId}` : '';
         const badges = [
             floorTag ? `<span class="egm-badge">${escapeHtml(floorTag)}</span>` : '',
             fact.isSecret ? `<span class="egm-badge egm-badge-secret">${egIcon('lock')}秘密</span>` : '',
-            fact.enabled ? `<span class="egm-badge egm-badge-emitted">${egIcon('ok')}已启用</span>` : ''
+            fact.enabled
+                ? `<span class="egm-badge egm-badge-emitted">${egIcon('ok')}已启用旁白</span>`
+                : `<span class="egm-badge">未归属</span>`
         ].filter(Boolean).join('');
+        const grantControls = activeNpcs.length && !fact.enabled
+            ? `<select class="text_pole" data-orphan-npc="${escapeHtml(fact.id)}" aria-label="选择补授角色" style="width:auto;min-width:84px;max-width:128px;padding:3px 6px;font-size:12px;">${activeNpcs.map(n => `<option value="${escapeHtml(n.id)}"${n.id === defaultGrantNpc ? ' selected' : ''}>${escapeHtml(n.name || n.id)}</option>`).join('')}</select>
+               <button type="button" class="menu_button egm-btn-sm" data-action="grantOrphanFact" data-fact-id="${escapeHtml(fact.id)}" ${state.running ? 'disabled' : ''}>补授角色</button>`
+            : '';
         return `<div class="egm-cmt-row" style="align-items:flex-start;min-width:0;">
           <div style="flex:1 1 180px;min-width:0;overflow-wrap:anywhere;">
             ${badges ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:4px;">${badges}</div>` : ''}
             <div style="font-size:12.5px;line-height:1.45;">${escapeHtml(fact.content || '')}</div>
           </div>
-          <button type="button" class="menu_button egm-btn-sm ${fact.enabled ? '' : 'egm-btn-primary'}"
-            data-action="toggleNarratorBackground"
-            data-chat-id="${escapeHtml(chatId)}"
-            data-fact-id="${escapeHtml(fact.id)}"
-            data-enabled="${fact.enabled ? 'true' : 'false'}"
-            data-secret="${fact.isSecret ? 'true' : 'false'}"
-            ${state.running ? 'disabled' : ''}>${fact.enabled ? '撤销背景' : '设为背景'}</button>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:flex-end;">
+            ${grantControls}
+            <button type="button" class="menu_button egm-btn-sm ${fact.enabled ? '' : 'egm-btn-primary'}"
+              data-action="toggleNarratorBackground"
+              data-chat-id="${escapeHtml(chatId)}"
+              data-fact-id="${escapeHtml(fact.id)}"
+              data-enabled="${fact.enabled ? 'true' : 'false'}"
+              data-secret="${fact.isSecret ? 'true' : 'false'}"
+              ${state.running ? 'disabled' : ''}>${fact.enabled ? '撤销背景' : '设为背景'}</button>
+          </div>
         </div>`;
     }).join('');
 }
@@ -4555,6 +4571,23 @@ async function handleClick(event) {
             selectPanelRole(res.npcId || id);
             setNotice('✓ 已将「'+(res.npcId || id)+'」恢复为活跃角色','ok');
             refreshMemoryPanel(); return;
+        }
+        if (action === 'grantOrphanFact') {
+            const factId = button.dataset.factId || '';
+            const row = button.closest('.egm-cmt-row');
+            const select = row?.querySelector('select[data-orphan-npc]');
+            const npcId = select?.value || '';
+            if (!factId || !npcId || typeof actions?.grantManualKnowledge !== 'function') return;
+            button.disabled = true;
+            try {
+                const ok = await actions.grantManualKnowledge(npcId, factId, { sourceType: 'WITNESS' });
+                if (!ok) throw Error('补授知情失败，聊天或事实可能已变化');
+                setNotice(`✓ 已将事实补授给「${npcId}」`, 'ok');
+                refreshMemoryPanel();
+            } finally {
+                if (button.isConnected) button.disabled = false;
+            }
+            return;
         }
         if(action==='toggleNarratorBackground') {
             const chatId = button.dataset.chatId || '';

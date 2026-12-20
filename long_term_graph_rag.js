@@ -2427,6 +2427,7 @@ export class LongTermEpistemicGraph {
             updated = rebuildKnowledge(accounts);
         } else updated = addEvidence(prevEdge, edge);
         this.knowledgeEdges.get(resolvedNpc).set(fact.id, updated);
+        if (fact.narratorBackground) fact.narratorBackground = false;
         if (fact.authorRevoked) fact.authorRevoked = fact.authorRevoked.filter(id => id !== resolvedNpc);
         if (prevEdge) this.invalidateChaptersByFactIds(new Set([fact.id]), resolvedNpc);
         this.graphVersion++;
@@ -3637,7 +3638,20 @@ export class LongTermEpistemicGraph {
         }
 
         const explicitTracking = Array.isArray(event.trackedNpcs);
-        const tracked = explicitTracking ? new Set(event.trackedNpcs.filter(n=>typeof n==='string'&&n.trim()&&!GROUP_TERMS.has(n.trim().toLowerCase())).map(n=>this.resolveNpcId(n, { contextNpcs: expandedParticipants }))) : null;
+        const tracked = explicitTracking ? new Set(event.trackedNpcs.filter(n=>typeof n==='string'&&n.trim()&&!GROUP_TERMS.has(n.trim().toLowerCase())).map(n=>this.resolveNpcId(n, { contextNpcs: expandedParticipants })).filter(id => id && !isPersonaReference(this, id))) : null;
+        // 兜底保护：若模型照抄模板留空 trackedNpcs:[] 却给出了明确的角色 grants，自动将已获授权的非泛称具名角色纳入 tracked，
+        // 避免新登场角色的整批授权被静默过滤成 0 边孤儿事实（仍严格拦截已排除角色、主角与通用泛称）
+        if (explicitTracking && tracked.size === 0 && epistemicGrants.length > 0) {
+            for (const g of epistemicGrants) {
+                if (!g || typeof g.npcId !== 'string' || !g.npcId.trim()) continue;
+                const cleanName = g.npcId.trim();
+                if (GROUP_TERMS.has(cleanName.toLowerCase()) || this.findExcludedNpc(cleanName)) continue;
+                const resolved = this.resolveNpcId(cleanName, { contextNpcs: expandedParticipants });
+                if (!resolved || isPersonaReference(this, resolved) || this.findExcludedNpc(resolved)) continue;
+                if (!this.npcs.has(resolved) && this.isContextualAlias(resolved)) continue;
+                tracked.add(resolved);
+            }
+        }
         if (tracked) {
             eventRecord.trackedNpcs = [...tracked].filter(id => !isPersonaReference(this, id));
             for (const id of tracked) this.ensureNpc(id);

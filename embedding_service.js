@@ -20,6 +20,7 @@ export class EmbeddingService {
         this._retryAt = 0;
         this.rateRevision = 0;
         this._requests = new Set();
+        this.lastFailure = null;
     }
 
     // Also invalidate A → B → A saves while the first A request is in flight.
@@ -28,6 +29,7 @@ export class EmbeddingService {
         this.revision++;
         this.dimension = 0;
         this._retryAt = 0;
+        this.lastFailure = null;
         this.cache.clear();
         for (const controller of this._requests) controller.abort();
         this._requests.clear();
@@ -174,6 +176,7 @@ export class EmbeddingService {
                 this._cacheSet(space + '\0' + item, received[i]);
                 for (const index of pending.get(item)) results[index] = received[i];
             }
+            this.lastFailure = null;
             return results;
         } catch (err) {
             if (signal?.aborted || this.spaceId !== space || this.revision !== revision) {
@@ -184,6 +187,11 @@ export class EmbeddingService {
                 this.rateRevision++;
                 if (err.retryAfterMs > 0) this._retryAt = Date.now() + err.retryAfterMs;
             }
+            const status = Number.isInteger(err?.status) ? err.status : 0;
+            const kind = status === 429
+                ? 'rate_limit'
+                : (status >= 400 ? 'http' : (String(err?.message || '').includes('维度') ? 'dimension' : 'network'));
+            this.lastFailure = { at: Date.now(), status, kind };
             if (strict) throw this._formatError(err);
             this._warnThrottled(err);
             return results.fill(null);

@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 import { buildRecallQuerySignals } from '../recall_signals.js';
+import { npcGrantVerifier } from '../npc_evidence.js';
+import { decodeBatch, floorStamp } from '../backfill.js';
+import { buildSilentTurnExtractionMessages } from '../lore_profile_sync.js';
 import { bootHarness } from './host_fixture.mjs';
 
 function makeFact(id, content, messageId, extra = {}) {
@@ -128,8 +131,8 @@ test('1. 远程向量预算（默认 1500ms）支持真实延迟、群像并发�
     const timeoutLogs = wandActions.getLogs().entries.filter(e => e.kind === 'recall');
     const latestLog = timeoutLogs[0];
     assert.equal(latestLog.usedVector, false, '超过 vectorTimeoutMs 后应降级为本地检索');
-    const noteMatches = String(latestLog.stats?.diagnostics || '').match(/向量未及时返回，使用本地检索/g) || [];
-    assert.equal(noteMatches.length, 1, '群像多角色共享超时时，降级提示仅记录 1 次不重复拼接');
+    const noteMatches = String(latestLog.stats?.diagnostics || '').match(/向量未及时返回（>\d+ms），使用本地检索/g) || [];
+    assert.equal(noteMatches.length, 1, '群像多角色共享超时时，降级提示仅记录 1 次且显示实际超时上限');
 });
 
 test('2. visibleFullFloors 豁免核心/私密/线索/失真/伏笔，且群像模式保留近楼 1-Hop 桥接远期记忆', async () => {
@@ -353,4 +356,177 @@ test('4. 长篇前文+短输入场景：本轮词权高于前文景物、vectorQ
     assert.ok(qSignals.focusText, '明确疑问词命中应触发 focusText');
     assert.ok(qSignals.weightedTerms.get('项圈') > 1.0, '焦点问句词应获得加权');
     assert.ok(qSignals.weightedTerms.get('诊所') >= 0.2, `前文语境词权应温和保留 >=0.2（实际 ${qSignals.weightedTerms.get('诊所')}）`);
+});
+
+test('5. trackedNpcs:[] 空模板不再静默吞掉新角色授权，仍严格拦截路人与显式白名单外角色', async () => {
+    const msgs = buildSilentTurnExtractionMessages({ floor: 0, assistantText: '武玄霜推开殿门。' });
+    assert.match(msgs[0].content, /trackedNpcs/, '静默建图规则必须明确说明 trackedNpcs 用途');
+    assert.doesNotMatch(msgs[0].content, /"trackedNpcs":\[\]/, '模板不得用空数组误导模型屏蔽新角色');
+
+    const g = new LongTermEpistemicGraph(null);
+    await g.ingestEvent({
+        event: { id: 'e0', messageId: 0, participants: ['武玄霜', '围观群众'], trackedNpcs: [] },
+        facts: [makeFact('f_debut', '武玄霜在宗门大殿收下了玄霜剑。', 0, { entities: ['武玄霜', '玄霜剑'] })],
+        epistemicGrants: [{ npcId: '武玄霜', factId: 'f_debut', sourceType: 'ACTOR', learnedAtMsg: 0 }]
+    }, { skipEmbedding: true });
+    assert.ok(g.npcs.has('武玄霜'), '有明确授权的新具名角色应自动登记，不再因 trackedNpcs:[] 被吞');
+    assert.ok(g.knowledgeAt('武玄霜', 'f_debut'), '武玄霜必须拿到 ACTOR 知情边');
+    assert.equal(g.listNarratorCandidates().length, 0, '已获角色知情边的事实不应落入无归属/旁白列表');
+    assert.ok(!g.npcs.has('围观群众'), '未获授权的围观群众仍不得污染角色列表');
+
+    // 显式非空 trackedNpcs 仍严格排除白名单外路人
+    const g2 = new LongTermEpistemicGraph(null);
+    await g2.ingestEvent({
+        event: { id: 'e1', messageId: 1, participants: ['甲', '路人'], trackedNpcs: ['甲'] },
+        facts: [makeFact('f1', '甲在街口与路人擦肩而过。', 1)],
+        epistemicGrants: [
+            { npcId: '甲', factId: 'f1', sourceType: 'ACTOR', learnedAtMsg: 1 },
+            { npcId: '路人', factId: 'f1', sourceType: 'WITNESS', learnedAtMsg: 1 }
+        ]
+    }, { skipEmbedding: true });
+    assert.ok(g2.knowledgeAt('甲', 'f1'));
+    assert.ok(!g2.npcs.has('路人'), '显式非空 trackedNpcs 白名单仍过滤路人');
+});
+
+test('6. 中文同段代词引文（她/他）支持安全主语回溯，绝不跨人误归属或放过否定/离场', async () => {
+    const proseSolo = '苏晴换上客用拖鞋走进客厅。她红着脸打开黑色丝绒盒子，里面是一个皮革项圈。';
+    const verifySolo = npcGrantVerifier(proseSolo, null, ['苏晴']);
+    assert.equal(verifySolo({
+        npcId: '苏晴',
+        sourceType: 'ACTOR',
+        quote: '她红着脸打开黑色丝绒盒子，里面是一个皮革项圈。'
+    }, { content: '黑色丝绒盒子里是一个皮革项圈。' }), '', '同段前句明确指向苏晴时，代词引文应通过核验');
+
+    // 多人同段出现另一角色名时，不得把林雪的「她」错归给苏晴
+    const proseDuo = '苏晴坐在沙发上。林雪站起身，她悄悄把铜钥匙塞进口袋。';
+    const verifyDuo = npcGrantVerifier(proseDuo, null, ['苏晴', '林雪']);
+    assert.notEqual(verifyDuo({
+        npcId: '苏晴',
+        sourceType: 'ACTOR',
+        quote: '她悄悄把铜钥匙塞进口袋。'
+    }, { content: '铜钥匙被塞进口袋。', isSecret: true }), '', '中间出现其他角色时绝不可跨人归属');
+    assert.equal(verifyDuo({
+        npcId: '林雪',
+        sourceType: 'ACTOR',
+        quote: '她悄悄把铜钥匙塞进口袋。'
+    }, { content: '林雪把铜钥匙塞进口袋。', isSecret: true }), '', '紧邻主语林雪应正确归属');
+
+    // 代词 + 离场/否定必须继续严格拦截
+    const proseAbsent = '苏晴早就离开了客厅。她根本没看见抽屉里的信封。';
+    const verifyAbsent = npcGrantVerifier(proseAbsent, null, ['苏晴']);
+    assert.notEqual(verifyAbsent({
+        npcId: '苏晴',
+        sourceType: 'WITNESS',
+        quote: '她根本没看见抽屉里的信封。'
+    }, { content: '抽屉里有信封。', isSecret: true }), '', '代词否定/离场必须继续拦截');
+
+    // 回填 decodeBatch 同样支持同段代词引文（不再因 quoteMatches(quote, npcId) 误杀）
+    const batch = [{ key: 'bf-pron', text: proseSolo, refs: [[0, 'st0']], stamp: 'st0' }];
+    const [decoded] = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            storyTime: '第1天·晚',
+            participants: ['苏晴'],
+            trackedNpcs: ['苏晴'],
+            facts: [{ id: 'a', content: '黑色丝绒盒子里装着皮革项圈。', quote: '她红着脸打开黑色丝绒盒子，里面是一个皮革项圈。' }],
+            grants: [{ npcId: '苏晴', factId: 'a', sourceType: 'ACTOR', quote: '她红着脸打开黑色丝绒盒子，里面是一个皮革项圈。' }]
+        }]
+    }), batch);
+    assert.equal(decoded.epistemicGrants.length, 1, '回填单楼使用同段代词引文时应保留苏晴的 ACTOR 授权');
+    assert.equal(decoded.skippedCount, 0);
+});
+
+test('7. 主角误填进 grants 且附有效原句时自动转交 personaGrants；无原句仍拦截', async () => {
+    const prose = '萧既白亲眼看见抽屉里藏着一纸旧契约。';
+    const chat = [
+        { is_user: true, name: '萧既白', mes: '我拉开茶几抽屉。', force_avatar: 'xiao.png' },
+        { is_user: false, name: '苏晴', mes: prose, swipe_id: 0 }
+    ];
+    const h = await bootHarness({ chatId: 'persona-route-chat', chat });
+    const { ctx, graph, idxSandbox } = h;
+    Object.assign(ctx, { name1: '萧既白', user_avatar: 'xiao.png' });
+    const ok = await idxSandbox.applyDeltaPayloadToGraph({
+        present: ['萧既白'],
+        trackedNpcs: [],
+        facts: [{ id: 'f_p', content: '抽屉里藏着一纸旧契约。', quote: prose }],
+        grants: [{ npcId: '萧既白', factId: 'f_p', sourceType: 'WITNESS', quote: prose }]
+    }, 1, graph, { rawChat: chat, stamp: floorStamp(chat[1]), sourceText: prose, silent: true });
+    assert.ok(ok);
+    assert.equal(graph.facts.size, 1);
+    assert.equal(graph.listNarratorCandidates().length, 0, '主角有效引文经由 personaGrants 落账后不应沦为无归属孤儿');
+    const personaId = graph.activePersonaId;
+    assert.equal(graph.personas.get(personaId)?.knowledge?.size, 1, '主角记忆库应记录该事实');
+});
+
+test('8. 向量接口 HTTP 错误输出安全诊断 + 面板无归属事实支持一键补授角色并自动清除旁白标记', async () => {
+    const chat = [
+        { is_user: false, name: '世界卡', mes: '苏晴坐在客厅。' },
+        { is_user: true, name: '萧既白', mes: '聊聊今天的事。' }
+    ];
+    const h = await bootHarness({ chatId: 'vector-err-and-orphan-ui', chat });
+    const { graph, idxSandbox, ctx, wandActions, panel } = h;
+    ctx.name2 = '世界卡';
+    ctx.characters = [{ name: '世界卡' }];
+    Object.assign(idxSandbox.getSettings(), {
+        enabled: true,
+        speakerMode: 'scene',
+        autoSeedProfileFromLore: false,
+        autoHideCoveredFloors: false,
+        vectorApi: { mode: 'openai-compatible', baseUrl: 'https://example.test/v1', model: 'emb-1' }
+    });
+    graph.registerNpc('苏晴');
+    const errEmbedder = {
+        enabled: true,
+        spaceId: 'err-space-v1',
+        revision: 1,
+        dimension: 4,
+        lastFailure: null,
+        async embedText() {
+            this.lastFailure = { at: Date.now(), status: 401, kind: 'http' };
+            return null;
+        },
+        cosineSimilarity: () => 0
+    };
+    graph.embedder = errEmbedder;
+    await graph.ingestEvent({
+        event: { id: 'e0', messageId: 0, participants: ['苏晴'] },
+        facts: [
+            makeFact('f_ok', '苏晴在客厅整理试卷。', 0, { embedding: new Float32Array([1, 0, 0, 0]), embeddingSpace: 'err-space-v1' }),
+            makeFact('f_orphan', '茶几下压着一张未寄出的汇款单。', 0, { narratorBackground: true })
+        ],
+        epistemicGrants: [{ npcId: '苏晴', factId: 'f_ok', sourceType: 'ACTOR', learnedAtMsg: 0 }]
+    }, { skipEmbedding: true });
+    graph.messagePresence.set(0, new Set(['苏晴']));
+
+    await idxSandbox.epistemicGraphInterceptor(chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
+    const log = wandActions.getLogs().entries.find(e => e.kind === 'recall');
+    assert.match(String(log?.stats?.diagnostics || ''), /向量接口返回 HTTP 401，使用本地检索/, '非超时 HTTP 错误应输出明确安全诊断');
+
+    // 验证手工补授角色后，事实立即归入苏晴记忆且自动清除 narratorBackground，不再停留在未归属列表
+    assert.equal(graph.listNarratorCandidates().some(f => f.id === 'f_orphan'), true);
+    const granted = await wandActions.grantManualKnowledge('苏晴', 'f_orphan', { sourceType: 'WITNESS' });
+    assert.equal(granted, true);
+    assert.equal(graph.facts.get('f_orphan').narratorBackground, false, '手工补授给角色后应自动撤销旁白背景标记');
+    assert.ok(graph.knowledgeAt('苏晴', 'f_orphan'), '苏晴应立即获得该事实知情边');
+    assert.equal(graph.listNarratorCandidates().some(f => f.id === 'f_orphan'), false, '补授后不应再出现在无归属/旁白列表');
+
+    // 确认面板 HTML 包含补授控件逻辑（当存在未启用无归属事实时）
+    await graph.ingestEvent({
+        event: { id: 'e2', messageId: 0, participants: [] },
+        facts: [makeFact('f_orphan2', '门外信箱里塞着一封匿名信。', 0)],
+        epistemicGrants: []
+    }, { skipEmbedding: true });
+    h.uiSandbox.openMemoryCenter('memories');
+    await new Promise(r => setTimeout(r, 0));
+    const narSec = panel.querySelector('[data-wb="narratorSection"]');
+    narSec.open = true;
+    await panel.dispatch('toggle', narSec);
+    const grantBtn = panel.querySelector('[data-action="grantOrphanFact"][data-fact-id="f_orphan2"]');
+    const npcSelect = panel.querySelector('select[data-orphan-npc="f_orphan2"]');
+    assert.ok(grantBtn && npcSelect, '未归属事实行应渲染角色下拉框与「补授角色」按钮');
+    npcSelect.value = '苏晴';
+    await panel.dispatch('click', grantBtn);
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(graph.knowledgeAt('苏晴', 'f_orphan2'), '点击「补授角色」应把未归属事实写入目标角色知情边');
+    assert.equal(graph.listNarratorCandidates().some(f => f.id === 'f_orphan2'), false, '点击补授后该事实应移出未归属列表');
 });
