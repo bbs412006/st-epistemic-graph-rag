@@ -1,6 +1,6 @@
 {
-  "version": "2.2.0",
-  "base": "de1a456",
+  "version": "2.3.0",
+  "base": "b1ac5bb",
   "viewport": 390,
   "themePrefix": "--egm-",
   "themes": [
