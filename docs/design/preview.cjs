@@ -20,6 +20,12 @@ async function sample() {
     ctx.extensionSettings['st-epistemic-graph-rag'].uiTheme = 'haro-blue';
     const key = g.addCommitment({content:'归还借来的铜钥匙。', createdAtMsg:72, knowers:['沈星'], withNpcs:[u]});
     g.resolveCommitment(key.id, {status:'fulfilled',floor:79});
+    const prose = '林舟正式接任渡口主管。';
+    const promotion = {id:'promotion', content:prose, quote:prose, entities:['user'],
+        state:{entity:'user', field:'职业', value:'渡口主管'}};
+    await g.ingestEvent({event:{id:'promotion-event', messageId:73, participants:[]},
+        facts:[promotion], epistemicGrants:[]}, {skipEmbedding:true});
+    g.projectProfileChanges([promotion], 73, prose);
     const port = '北港即日起全面停航。';
     await g.ingestEvent({
         event:{id:'port-notice', messageId:75, participants:[]},
@@ -68,7 +74,17 @@ body:has(.popup[open]) main{visibility:hidden}
 </style>`;
     // Exclude any local scratch scripts picked up by the integration harness.
     const files = git('ls-files', '--', ':(top,glob)*.js').split('\n');
-    const sources = JSON.stringify(Object.fromEntries(files.map(file => [file, modules[file]]))).replaceAll('<','\\u003c');
+    // During development a tracked module can import a new sibling before
+    // it is staged. Follow just those imports and keep unrelated files out.
+    const bundled = new Set(files);
+    for (const file of bundled) {
+        const code = modules[file];
+        assert.ok(code, 'Missing design module '+file);
+        for (const [,name] of code.matchAll(/(?:from\s+|import\s*\(\s*)['"]\.\/([\w.-]+\.js)['"]/g)) {
+            bundled.add(name);
+        }
+    }
+    const sources = JSON.stringify(Object.fromEntries([...bundled].sort().map(file => [file, modules[file]]))).replaceAll('<','\\u003c');
     const html = shell.replace('<style>', () => intro+'<style>').replace('</body>', () => `
 <main><small>离线交互稿　v${version} · ${base}</small><h1>${title}</h1>
 <p>选择入口，或从面板顶栏切换页面。示例使用虚构人物，修改仅在本页生效。刷新即可重置。请勿输入真实凭据或导入私人存档。</p>
@@ -203,7 +219,11 @@ async function verify(browser, output, width) {
         await snap('themes');
         await page.keyboard.press('Escape');
         await click('[data-action="selectPersona"]');
-        await click('[data-learned-floor="81"] summary');
+        const role = panel.locator('[data-role-field="role"]');
+        await role.locator('.egm-role-value').filter({hasText:'渡口主管'}).waitFor();
+        await click('[data-role-field="role"] summary');
+        assert.match(await role.innerText(),/林舟正式接任渡口主管/);
+        assert.equal(await panel.locator('[data-wb="personaMemories"]').count(),0);
         await snap('persona');
         await click('[data-tab="matrix"]');
         await click('[data-action="setMatrixView"][data-matrix-view="table"]');
