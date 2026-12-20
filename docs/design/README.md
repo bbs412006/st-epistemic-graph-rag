@@ -1,6 +1,6 @@
 # 哈罗记忆库设计文档
 
-[插件使用说明](../../README.md)　·　**v2.1.0**　·　[代码基线 dev 10c380a](https://github.com/bbs412006/st-epistemic-graph-rag/commit/10c380aff8235a521ec51a4f5a34baf8315bcc51)　·　三红 **1.6.0.18-haro（P36）**
+[插件使用说明](../../README.md)　·　**v2.2.0**　·　[代码基线 dev de1a456](https://github.com/bbs412006/st-epistemic-graph-rag/commit/de1a456a90685142102874fd809498158023c6d7)　·　三红 **1.6.0.18-haro（P36）**
 
 这套文档说明当前版本如何展示、记录和使用记忆。示例沿用虚构聊天「雾港来信」。下图依次是角色记忆、双向关系和已兑现约定，点击可看原图。
 
@@ -15,6 +15,7 @@
 | 想确认的问题 | 对应文档 |
 | --- | --- |
 | 主题、渐变、字体、边框和按钮怎样统一？手机上用多大尺寸？ | [界面与交互规范](interface.md) · [实测设计参数](design-tokens.json) |
+| 2.2 怎样调度任务、撤销旧写入并协调三红和 RUBY？ | [四阶段重构与验证](refactor-2.2.md) |
 | 2.1 如何分配召回、建图、角色更新和评分？升级后旧档怎么办？ | [模块分工与升级验证](refactor-2.1.md) |
 | 主角更新什么，NPC 何时建档，谁能知道哪些事实？ | [人物档案、角色记忆与知情矩阵](characters.md) |
 | 为什么屏幕上会有两条方向相反的弧线？怎样回看和编辑？ | [关系图与单向关系](relations.md) |
@@ -41,7 +42,7 @@ node docs/design/preview.cjs
 | 在关系图里从最新回看到第 62 楼 | 沈星对林舟的态度从警惕回到好奇，林舟对沈星保持信赖。回到最新才能编辑 |
 | 切换到柔光浅纸，再看「约定与伏笔」 | 已兑现的铜钥匙带绿色印章，重开后恢复待兑现状态 |
 
-仓库保留可维护的文档、流程图、参数、十张界面截图和预览生成器。完整交互稿在本地构建，避免把整份插件源码和字形再次提交进扩展。示例手动锁定了沈星，并关闭世界书自动对齐，以便复现相同画面。正式版默认值见 [index.js](../../index.js) 的 `defaultSettings`。
+仓库保留可维护的文档、流程图、参数、十张界面截图和预览生成器。完整交互稿在本地构建，避免把整份插件源码和字形再次提交进扩展。示例手动锁定了沈星，并关闭世界书自动对齐，以便复现相同画面。正式版默认值见 [runtime_config.js](../../runtime_config.js) 的 `defaultSettings`。
 
 ## 和早期设计稿的差异
 
@@ -57,6 +58,7 @@ node docs/design/preview.cjs
 
 ```sh
 node --test test/verify_170_persona.mjs test/verify_170_relations.mjs test/verify_170_relation_branches.mjs test/verify_184_relation_geometry.mjs
+npm run test:220
 npm run test:200
 npm run test:202
 npm run test:203

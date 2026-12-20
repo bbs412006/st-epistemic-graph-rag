@@ -10,7 +10,15 @@
 
 ## 三红 × 哈啰 × RUBY 联动
 
-联动版本为 TRANS-AM 1.6.0.18-haro（P36）、哈啰 2.1.0 和可选的 [RUBY 3.1.2-haro.6](https://github.com/bbs412006/RUBY)。RUBY 联动版基于 [原项目](https://github.com/xm212617-code/RUBY) 的 b597a62 开发。
+联动版本为 TRANS-AM 1.6.0.18-haro（P36）、哈啰 2.2.0 和可选的 [RUBY 3.1.2-haro.7](https://github.com/bbs412006/RUBY)。RUBY 联动版基于 [原项目](https://github.com/xm212617-code/RUBY) 的 b597a62 开发。
+
+### 2.2.0 后台任务、存档和联动
+
+- **游玩时**　挑选开场白不触发建图。收到第一条有效回复才登记所选开场和本轮。后续发送优先读取已保存的记忆，上一轮补抽的结果可能稍后才可用。
+- **角色与事实**　建图、回填和人物修复按来源核对。NPC 和主角的档案可从可靠原句补充。删楼、换候选或撤销回填时，按来源撤销对应变化。主角仍只维护基本档案与单向关系，没有新增的个人记忆列表。
+- **联动**　建议使用随 2.2.0 提供的 P36 修订稿。自动大总结核对实际楼层批次，RUBY 写作分析只取公开依据。换页、授权变化或发言人变化后需重新核验。旧搭配保留原有等待方式。
+- **排查**　「日志 → 处理时间线」可看任务状态。重载同一标签页后，未确认结束的任务会留下提示。先核对已保存进度，再决定是否手动重试。
+- **开发与升级**　见[四阶段重构与验证](docs/design/refactor-2.2.md)。旧版本更新记录保留在下方。
 
 ### 2.1.0 角色档案和召回反馈
 
@@ -33,7 +41,7 @@
 
 ### 三红 1.6.0.18-haro（P36）升级
 
-先备份聊天、图谱、总结世界书与当前预设。更新同名哈啰扩展并重启，核对面板版本 **v2.1.0**。无需清库或全量回填。原有 RUBY 3.1.2-haro.6 可以继续使用。
+先备份聊天、图谱、总结世界书与当前预设。更新同名哈啰扩展并重启，核对面板版本 **v2.2.0**。无需清库或全量回填。原有 RUBY 3.1.2-haro.6 可以继续使用。
 
 - **已使用 1.6.0.18-haro**　直接导入修订稿，或在「设置 → 升级三红预设文件」选择自己导出的旧版 Haro JSON，再导入生成的副本。两个文件的作者版本号相同。自定义脚本和规则无法匹配时会保留，升级后检查面板提示。
 - **从 1.5 系列跨版本更新**　直接导入 `TRANS-AM-v1.6.0.18-haro.json`，按需迁移个人偏好。面板升级器保留原作者版本号。旧预设可以作为备份，同一时间只启用一套脚本和正则。
@@ -689,8 +697,14 @@ v0.3.1 起插件会在每次真实角色回复的生成提示中自动附加建�
 
 | 文件 | 说明 |
 | :--- | :--- |
-| `long_term_graph_rag.js` | 图谱引擎与混合检索引擎 |
-| `index.js` | 拦截器、增量建图、设置面板 |
+| `index.js`、`host_events.js` | 入口组装与宿主事件 |
+| `turn_lifecycle.js`、`task_registry.js`、`task_scheduler.js` | 任务登记、互斥、取消与排队 |
+| `graph_commit.js`、`graph_sync.js`、`branch_sync.js` | 写入、本地和宿主备份、聊天与楼层对齐 |
+| `long_term_graph_rag.js`、`graph_ingest.js` | 图谱兼容接口、增量接收与核验 |
+| `recall_engine.js`、`memory_prompt.js`、`request_delivery.js` | 可见记忆检索、提示组装、请求校验 |
+| `role_profiles.js`、`role_engine.js`、`role_relations.js` | 人物档案、主角字段、单向关系 |
+| `backfill_tasks.js`、`profile_tasks.js`、`judge_queue.js` | 回填、档案对齐、评分 |
+| `integration_bridge.js`、`task_readiness.js` | 三红与 RUBY 的联动和授权检查 |
 | `db_store.js` | IndexedDB 持久化 |
 | `embedding_service.js` | 向量接口与余弦计算 |
 | `test/verify_mvp_and_500floors.mjs` | 离线验证脚本 |

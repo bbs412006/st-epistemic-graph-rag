@@ -2,7 +2,7 @@
 
 [设计目录](README.md) · [人物档案](characters.md) · [回复与归档](workflow.md) · [排障](recovery.md)
 
-以 `dev 855517d` 的 2.0.4 为起点。当前插件版本为 2.1.0，配套 TRANS-AM 1.6.0.18-haro（P36）。RUBY 3.1.2-haro.6 可选。
+以 `dev 855517d` 的 2.0.4 为起点。本页记录 2.1.0 的状态，现行版见[四阶段重构与验证](refactor-2.2.md)，配套 TRANS-AM 1.6.0.18-haro（P36）。RUBY 3.1.2-haro.6 可选。
 
 ## 从一句话查到它的来源
 

@@ -70,7 +70,7 @@
 3. 保存成功且当前聊天仍匹配时，切换到新图谱，清理待重试列表并重新安排剩余任务。总览的旧告警消失，冷却期结束也不再请求这一楼。重载时不会恢复已覆盖的提取失败。
 4. 处理时间线仍可保留当时的 429。单独的保存失败 `saveFailed`、聊天仍有未保存数据、只有「无新增事实」或只补到部分内容时，都不能仅凭本次回填结束宣布恢复成功。
 
-相关函数位于 [index.js](../../index.js) 的 `isSilentFailureResolvedByCoverage`、`failureRows`、`loadFailures`、`startBackfill`、`pruneCoveredSilentFailures` 和 `resumeRecovery`。覆盖计算见 [backfill.js](../../backfill.js) 的 `verifiedRealtime`、`updateCoverage` 和 [图谱的 isCoveredFloor](../../long_term_graph_rag.js)。
+参见[失败恢复](../../task_recovery.js)的 `failureRows`、`loadFailures`、`pruneCoveredSilentFailures` 和 `resumeRecovery`，以及[回填任务](../../backfill_tasks.js)的 `startBackfill`。覆盖计算见 [backfill.js](../../backfill.js) 的 `verifiedRealtime`、`updateCoverage` 和 [图谱的 isCoveredFloor](../../long_term_graph_rag.js)。
 
 ## 重试和来源变更
 
@@ -96,6 +96,12 @@
 - 切换开场、候选回复或聊天时，按聊天身份、楼号、候选与原文指纹核对。配对输入或 Persona 变化也会使旧任务失效。两个分支恰好同文仍需分开处理。
 - 重生成撤回被替换版本。续写保留该楼仍有效的已核验内容，重新对齐新增段。删去中间楼后，仅迁移能确认仍然存在的来源。重算事实引用、各人知情、档案修订、单向关系、约定进度和召回回执。
 - 图谱写入按顺序执行。本机保存通过后更新已发布版本，宿主备份单独处理。关闭窗口后能恢复多少，取决于哪些记录实际保存成功。详情见[本地存储](../../db_store.js)、[备份核验](../../backend_sync.js)和[导入导出](../../graph_io.js)。
+
+## 任务没有返回时
+
+- 在「日志 → 处理时间线」核对当前任务和排队数量。重载同一标签页时，会尝试找回最近一天内未结束的阶段和楼号，最多 16 条。浏览器清理会话数据或系统结束应用后，这些提示可能丢失。后续补建依据图谱回执独立判断。
+- 本机数据库打开等待上限 15 秒。升级被旧窗口占用时会提示先关闭旧窗口。未开始提交的事务超出 30 秒会尝试整体撤回，已进入提交的事务等待数据库确认。遇到冲突应保留现有图谱，核对设备和备份后重开。
+- 回填读取总结书超过 30 秒会暂停。「停止」可以立即结束对这次读取的等待，迟到的数据不会再应用。模型请求另有各自的时限。取消本地等待无法保证服务商停止计算或计费。
 
 ## 日志读法和分享边界
 

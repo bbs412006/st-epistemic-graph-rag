@@ -49,7 +49,7 @@
 
 **背景角色**　归档保留人物历史与别名。该人物退出活跃列表、当前召回和关系图，可从「背景角色」恢复。不会把其私有记忆转给旁白。
 
-实现见[事实分组](../../narrator_memory.js)、[获知核验](../../npc_evidence.js)和[图谱写入](../../long_term_graph_rag.js)。
+实现见[事实分组](../../narrator_memory.js)、[获知核验](../../npc_evidence.js)和[事实写入](../../fact_writer.js)。
 
 ## 主角固定首位
 
