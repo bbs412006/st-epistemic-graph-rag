@@ -1,6 +1,6 @@
 # 哈罗记忆库设计文档
 
-[插件使用说明](../../README.md)　·　**v2.0.2**　·　[dev 65879e4](https://github.com/bbs412006/st-epistemic-graph-rag/commit/65879e49396ce7509792c17762fe39ad098f2046)　·　三红 **1.5.1.16-haro（P35）**
+[插件使用说明](../../README.md)　·　**v2.0.3**　·　[dev 0171c9d](https://github.com/bbs412006/st-epistemic-graph-rag/commit/0171c9d2acd81f20f8390b93b1435a421d079685)　·　三红 **1.6.0.18-haro（P36）**
 
 这套文档说明当前版本如何展示、记录和使用记忆。示例沿用虚构聊天「雾港来信」。下图依次是角色记忆、双向关系和已兑现约定，点击可看原图。
 
@@ -52,12 +52,15 @@ node docs/design/preview.cjs
 
 1. 更新产品时对照版本和基线提交。预览生成器按根目录插件脚本、样式和清单的最近提交标识基线。只更新文档不改变插件版本。
 2. 默认命令生成离线稿，并核对 320、390、1024 px 下的关键交互、设计参数和流程图分支。通过 `HARO_DESIGN_WRITE=1 node docs/design/preview.cjs` 可刷新参数与 390 px 截图。提交前逐张比较，尤其留意字体回退、正文截断和意外焦点框。
-3. 按改动范围运行对应测试。需要完整的 P35 联动对照时，使用本机的作者原件及生成稿。缺少样本时，`test:201` 只运行不依赖文件的部分。
+3. 按改动范围运行对应测试。P36 使用升级前后的 1.6.0.18-haro 文件。P35 使用 1.5.1.16 作者原件和生成稿。未提供文件时，仅运行不依赖文件的部分。
 
 ```sh
 node --test test/verify_170_persona.mjs test/verify_170_relations.mjs test/verify_170_relation_branches.mjs test/verify_184_relation_geometry.mjs
 npm run test:200
 npm run test:202
+npm run test:203
+HARO_16018_SOURCE="/old/TRANS-AM-v1.6.0.18-haro.json" HARO_16018_PRESET="/new/TRANS-AM-v1.6.0.18-haro.json" npm run test:203
+HARO_16018_PRESET="/new/TRANS-AM-v1.6.0.18-haro.json" npm run test:201
 npm run test:browser
 HARO_AUTHOR_PRESET="/path/TRANS-AM-v1.5.1.16.json" HARO_15116_PRESET="/path/TRANS-AM-v1.5.1.16-haro.json" npm run test:201
 ```
