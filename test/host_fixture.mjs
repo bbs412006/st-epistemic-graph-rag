@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import fs from 'node:fs';
 import * as personaLink from '../persona_link.js';
@@ -153,7 +154,7 @@ function parseHtmlInto(rootNode, html) {
 }
 
 const projectRoot = new URL('../', import.meta.url);
-const idxRaw = fs.readFileSync(new URL('index.js', projectRoot), 'utf8')
+const idxRaw = runtimeSource()
     .replace(/^import[\s\S]*?;\r?\n/gm, '')
     .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 const panelRaw = fs.readFileSync(new URL('memory_panel.js', projectRoot), 'utf8')

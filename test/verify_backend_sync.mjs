@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -176,7 +177,7 @@ assert.notEqual(backedUp._floorStamps, stamps);
 // 5. Integration test with index.js in vm sandbox
 {
     const projectRoot = new URL('../', import.meta.url);
-    let source = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
+    let source = runtimeSource();
     source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 
     const dbRecords = new Map();

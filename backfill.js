@@ -4,7 +4,7 @@ import { applyCommitmentChanges } from './commitment_extraction.js';
 import { forgottenPassages } from './memory_equivalence.js';
 import { npcGrantVerifier as verifyNpcEvidence } from './npc_evidence.js';
 import { normalizeNarrative, projectThreads } from './narrative_threads.js';
-import { normalizeStoryTime } from './long_term_graph_rag.js';
+import { normalizeStoryTime } from './graph_primitives.js';
 import { foldedSummary, matchesFold } from './transam_history_repair.js';
 import { GRAPH_OPEN_RE, HARO_MEMORY_MARKER, isTransAmFloorHidden, normalizeTransAmTagsAndNotes, restoreTransAmLabels } from './transam_bridge.js';
 import { normalizeQuoteText, findQuoteSpan, includesQuote } from './quote_match.js';

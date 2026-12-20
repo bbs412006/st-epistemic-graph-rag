@@ -2,6 +2,24 @@ const DB_NAME = 'ST_EpistemicGraphRAG_DB';
 const DB_VERSION = 1;
 const STORE_NAME = 'chat_graphs';
 
+// Do not abandon a pending write with Promise.race. A successful abort
+// rolls back both the graph and alias. If commit has started, its actual
+// complete/abort event remains authoritative.
+function guardedTransaction(db, mode, reject) {
+    const tx = db.transaction(STORE_NAME, mode);
+    if (typeof tx.addEventListener !== 'function') return tx;
+    const timer = setTimeout(() => {
+        try { tx.abort(); }
+        catch { return; }
+        reject(Object.assign(Error('本机图谱存储超时，事务已撤回'), {code:'GRAPH_STORAGE_TIMEOUT'}));
+    }, 30000);
+    timer?.unref?.();
+    const clear = () => clearTimeout(timer);
+    tx.addEventListener('complete', clear, {once:true});
+    tx.addEventListener('abort', clear, {once:true});
+    return tx;
+}
+
 export class GraphStorage {
     constructor() {
         this.db = null;
@@ -16,20 +34,41 @@ export class GraphStorage {
             this.memoryOnly = true;
             return null;
         }
-        return new Promise((resolve, reject) => {
+        if (this.opening) return this.opening;
+        this.opening = new Promise((resolve, reject) => {
             const req = indexedDB.open(DB_NAME, DB_VERSION);
+            let expired = false;
+            const stop = error => {
+                expired = true;
+                clearTimeout(timer);
+                reject(error);
+            };
+            const timer = setTimeout(() => stop(Object.assign(Error('本机图谱打开超时，请检查设备存储后重试'),
+                {code:'GRAPH_STORAGE_TIMEOUT'})), 15000);
+            timer?.unref?.();
+            req.onblocked = () => stop(Object.assign(Error('图谱升级被其他窗口占用，请关闭旧窗口后重试'),
+                {code:'GRAPH_STORAGE_BLOCKED'}));
             req.onupgradeneeded = (e) => {
+                if (expired) { e.target.transaction?.abort(); return; }
                 const db = e.target.result;
                 if (!db.objectStoreNames.contains(STORE_NAME)) {
                     db.createObjectStore(STORE_NAME, { keyPath: 'chatId' });
                 }
             };
             req.onsuccess = (e) => {
-                this.db = e.target.result;
-                resolve(this.db);
+                const db = e.target.result;
+                if (expired) { db.close(); return; }
+                clearTimeout(timer);
+                const release = () => { if (this.db === db) this.db = null; };
+                db.onversionchange = () => { release(); db.close(); };
+                db.onclose = release;
+                this.memoryOnly = false;
+                this.db = db;
+                resolve(db);
             };
-            req.onerror = (e) => reject(e.target.error);
-        });
+            req.onerror = e => stop(e.target.error);
+        }).finally(() => { this.opening = null; });
+        return this.opening;
     }
 
     async saveGraph(chatId, serializedData) {
@@ -42,7 +81,7 @@ export class GraphStorage {
             return true;
         }
         return new Promise((resolve, reject) => {
-            const tx = db.transaction(STORE_NAME, 'readwrite');
+            const tx = guardedTransaction(db, 'readwrite', reject);
             tx.objectStore(STORE_NAME).put({
                 chatId,
                 updatedAt: Date.now(),
@@ -71,7 +110,8 @@ export class GraphStorage {
             return structuredClone(record);
         }
         return new Promise((resolve, reject) => {
-            const tx = db.transaction(STORE_NAME, 'readonly');
+            const tx = guardedTransaction(db, 'readonly', reject);
+            tx.onabort = () => reject(tx.error || new Error('图谱读取中断'));
             const req = tx.objectStore(STORE_NAME).get(chatId);
             req.onsuccess = () => {
                 if (chatId.startsWith('uid:')) this.observed.set(chatId,this.sourceRevision(req.result));
@@ -99,7 +139,7 @@ export class GraphStorage {
             return true;
         }
         return new Promise((resolve, reject) => {
-            const tx = db.transaction(STORE_NAME, 'readwrite');
+            const tx = guardedTransaction(db, 'readwrite', reject);
             const store = tx.objectStore(STORE_NAME);
             const put=()=>{store.put(uidRec);store.put(aliasRec);};
             if (!guard) put();
@@ -216,7 +256,7 @@ export class GraphStorage {
             return read ? structuredClone(this.memoryFallback.get(key)?.graph) : this.memoryFallback.has(key);
         }
         return new Promise((resolve,reject)=>{
-            const tx=db.transaction(STORE_NAME,remove||graph?'readwrite':'readonly');
+            const tx=guardedTransaction(db, remove || graph ? 'readwrite' : 'readonly', reject);
             const store=tx.objectStore(STORE_NAME);
             let result=false;
             if (remove) store.delete(key);
@@ -250,7 +290,7 @@ export class GraphStorage {
             return delAlias || delBare;
         }
         return new Promise((resolve, reject) => {
-            const tx = db.transaction(STORE_NAME, 'readwrite');
+            const tx = guardedTransaction(db, 'readwrite', reject);
             const store = tx.objectStore(STORE_NAME);
             const aliasKey = 'alias:' + chatId;
             const aliasReq = store.get(aliasKey);

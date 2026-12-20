@@ -1,3 +1,4 @@
+import { runtimeSource } from '../runtime_source.mjs';
 import {pathToFileURL} from 'node:url';
 import {resolve} from 'node:path';
 const haroPath = file => resolve(process.env.HARO_DIR,file);
@@ -18,7 +19,7 @@ const { LongTermEpistemicGraph } = await import(pathToFileURL(haroPath('long_ter
 
 // Adapted from test/verify_smart_backfill.mjs (5207428). Calls the real wand actions.
 // Replies are deterministic fixtures, including tests of malformed or inaccurate extraction.
-const script = new vm.Script(readFileSync(haroPath('index.js'), 'utf8')
+const script = new vm.Script(runtimeSource(process.env.HARO_DIR)
     .replace(/^import[\s\S]*?;\r?\n/gm, '')
     .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, ''), { filename: 'index.js' });
 const quote = i => '阿宁在第' + i + '站取走信封。';
@@ -106,7 +107,7 @@ async function fixture(n, withPreset = true) {
     const graph = vm.runInContext('graph', sandbox);
     return {
         ctx, graph, settings, empty, actions, requested, sandbox,
-        pending: vm.runInContext('silentExtractJobs', sandbox),
+        pending: vm.runInContext('buildState.silentExtractJobs', sandbox),
         reload: () => vm.runInContext('syncCurrentChatGraph()', sandbox),
         async preview(planned, covered) {
             const plan = await actions.previewBackfill();

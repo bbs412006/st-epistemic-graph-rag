@@ -1,4 +1,5 @@
 import { HISTORY_NOTE_REGEX } from './transam_bridge.js';
+import { patchScopedWorkflow } from './transam_scoped.js';
 import { fingerprint } from './transam_patch_utils.js';
 import { upgradeRubyWriting } from './transam_ruby.js';
 import { patchNarrativePrompts, patchFollowupContract, patchFollowupTrailers } from './transam_prompts.js';
@@ -162,7 +163,7 @@ export function patchHistoryHandoff(preset, sha256) {
     if (histories?.length !== 1) throw new Error('未找到唯一的三红 Haro 历史脚本。请选用已联动的 Haro 版。');
     const history = histories[0];
     let updated = patchHistoryMatching(patchHistoryScript(history.content));
-    let followupReady, reviewReady, nativeDiceReady, nativeDiceChanged, tierGateReady, tierGateChanged;
+    let scopeReady, scopeChanged, followupReady, reviewReady, nativeDiceReady, nativeDiceChanged, tierGateReady, tierGateChanged;
     let historyUiChanged = false, summaryChanged = false, repairChanged = false, reviewChanged = false;
     if (modern) {
         const consoles = entries.filter(s => typeof s?.content === 'string' && s.content.includes('function readTaBridgeSnapshot() {'));
@@ -223,12 +224,19 @@ export function patchHistoryHandoff(preset, sha256) {
             tierGateReady = gate.ready;
             tierGateChanged = gate.source !== withMigration;
             consoleScript.content = gate.source;
+            if (gate.ready && ext.transam_console.presetVersion==='1.6.0.18') {
+                const scoped=patchScopedWorkflow(gate.source);
+                scopeChanged=scoped!==gate.source;
+                scopeReady=scoped.includes('/* Haro scoped archive v1 */') && scoped.includes('/* Haro scoped analysis v1 */');
+                consoleScript.content=scoped;
+            }
         }
         nativeDiceReady = !!kernel && hasNativeDiceGuard(kernel.content) && hasDiceMigration(withMigration);
         if (!nativeDiceReady) safety.missing.push('盲抽副接口');
     }
     return {
-        historyChanged: historyOwnerChanged || reviewChanged || safety.changed || !!nativeDiceChanged || !!tierGateChanged, historyOwnerChanged,
+        ...(scopeReady!==undefined && {scopeReady,scopeChanged}),
+        historyChanged: !!scopeChanged || historyOwnerChanged || reviewChanged || safety.changed || !!nativeDiceChanged || !!tierGateChanged, historyOwnerChanged,
         ...(tierGateReady !== undefined && {tierGateReady, tierGateChanged}),
         ...(nativeDice && {nativeDiceReady, nativeDiceChanged}),
         safetyChanged: safety.changed, safetyMissing: safety.missing,

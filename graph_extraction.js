@@ -1,0 +1,773 @@
+// Haro runtime · Real-time extraction, evidence checks, repair and inline ingestion.
+import { applyTurnPatch, backfillTrackingHint, describeAssistantStoryBody, extractJsonPayload, extractQueryFloorText, findQuoteSpan, floorStamp, includesQuote, mergeTurnResponses, readTransAmCalendar, repairTurnReferences, reviewTurn, rowData, splitTurnSources, supportedPersonaGrant, turnContinuityHint, visibleGraphMarkup } from './backfill.js';
+import { GRAPH_BLOCKS_RE, GRAPH_OPEN_RE, detectTransAmPresence, restoreTransAmLabels } from './transam_bridge.js';
+import { activeCardTitleForFilter, bindCurrentPersona, canReadRealtimeReply, inlineSignature, looksLikeCardTitleLabel, pendingSilentTurn, proseSignature, reconcileLiveTurnSource, silentSource, turnEvidence, usesTransAmCalendar } from './turn_source.js';
+import { MODULE, bindTurnConfig, buildRoute, changedTurnConfig, currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';
+import { ingestGraphDelta, joinTurnDeltas, readTurnDeltas } from './graph_ingest.js';
+import { matchesTurn, realtimeEventAt } from './turn_identity.js';
+import { embedder, graph } from './runtime_session.js';
+import { getContext } from '../../../extensions.js';
+import { buildBackfillSystemPrompt, generateSummary, resolveProviderApiFormat } from './provider_api.js';
+import { resolveLatestObservedPresence, writingPerspective } from './writing_context.js';
+import { buildSilentTurnExtractionMessages, parseSilentTurnDeltaResponse } from './lore_profile_sync.js';
+import { archiveState, buildState, panelState, profileHooks, recoveryHooks, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { apiDiagnosticLines, apiFlowFields, noteTurnTimeout, nowMs, recordMarkupReport, reportCounts, silentFailureReason, traceFlow, turnDiagnostics } from './diagnostics.js';
+import { backgroundSuspended, boundedTurnWait, notifyTurnWaiters, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
+import { abortSilentJobsForChat, buildConnectionPaused, cachePart, recordSilentFailure, retryLabels } from './task_recovery.js';
+import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
+import { syncGhostHiddenFloors } from './ghost_tasks.js';
+
+// Legacy facts can omit an excerpt. A supplied excerpt must be in this
+// exact scene. Retain a rejected row's slot to preserve the partial result
+// and never resolve its local ID against an unrelated historical fact.
+function validateTurnClaims(input, prose, target, priorIds, original = '') {
+    const payload = repairTurnReferences(input,prose,target,priorIds);
+    if (!payload.facts?.length || !Array.isArray(payload.facts)) return payload;
+    const raw = original ? original.replace(GRAPH_BLOCKS_RE, '') : '';
+    const rejected = new Set();
+    const facts = payload.facts.map(f => {
+        // A legacy paraphrase can omit its quote. A literal copied exclusively
+        // from an excluded panel cannot be rescued by omitting the quote.
+        const literal = raw && typeof f?.content === 'string' &&
+            extractQueryFloorText({ mes:f.content }).text.trim();
+        const fromExcludedOnly = literal && includesQuote(raw, literal) && !includesQuote(prose, literal);
+        if (!fromExcludedOnly) {
+            if (f?.quote == null) return f;
+            const quote = typeof f.quote === 'string' ? f.quote.trim() : '';
+            const span = quote && !/[<>]/.test(quote) ? findQuoteSpan(prose, quote) : null;
+            if (span) {
+                return span.exact ? f : { ...f, quote: span.matched };
+            }
+        }
+        rejected.add(String(f.id ?? ''));
+        return {id:f.id,content:''};
+    });
+    if (!rejected.size) return payload;
+    const checked = {...payload, facts, _rejectedFactCount: (payload._rejectedFactCount || 0) + rejected.size};
+    for (const key of ['grants','commitments','beliefs']) {
+        if (Array.isArray(checked[key])) checked[key] = checked[key].filter(item =>
+            !rejected.has(String(item?.factId ?? '')) &&
+            !(Array.isArray(item?.basisFactIds) && item.basisFactIds.some(id => rejected.has(String(id)))));
+    }
+    return checked;
+}
+
+function inspectRealtimeResult(target, event, raw, report, prose = turnEvidence(raw, event.messageId).prose) {
+    const floor = event.messageId;
+    const { gaps } = reviewTurn({graph:target,event,floor,raw,prose,report,
+        autoCommitments:getSettings().autoCommitments !== false});
+    if (!gaps.length) return gaps;
+    event.reviewPending = true;
+    delete event.noNewFacts;
+    for (const f of event.coveredPairFloors || []) target.coveredFloors.delete(f);
+    event.coveredPairFloors = [];
+    event.coverageComplete = false;
+    if (report) {
+        report.noNewFacts = false;
+        report.hadDelta = false;
+        report.reviewGaps = gaps.length;
+    }
+    return gaps;
+}
+
+function segmentEvidence(raw, event, floor, target) {
+    if (!event.segmentIds?.length) return undefined;
+    const scenes = [event, ...event.segmentIds.map(id => target.events.get(id)).filter(Boolean)];
+    const parts = readTurnDeltas(visibleGraphMarkup(raw, currentStoryFilter())).parts
+        .filter(part => turnEvidence(part.prose, floor).prose);
+    const groups = [];
+    combineTurnDeltas(parts, groups);
+    return parts.map((part,i) => ({
+        eventId:scenes.find(e => e.segmentIndex === groups[i]?.sceneIndex)?.id,
+        text:turnEvidence(part.prose, floor).prose
+    }));
+}
+
+async function commitTurnRepair({source,raw,prose,gaps,parsed,report,canCommit,covered}) {
+    const floor = source.floor;
+    const current = realtimeEventAt(graph, floor);
+    if (!current?.reviewPending || !matchesTurn(current,source) || !canCommit()) return false;
+    // Copy only after the provider finishes so author edits and revocations
+    // made while it was running are part of the transaction.
+    const staged = new graph.constructor(graph.embedder);
+    const data = graph.serialize({binaryEmbeddings:typeof structuredClone === 'function'});
+    staged.deserialize(typeof structuredClone === 'function' ? structuredClone(data) : JSON.parse(JSON.stringify(data)));
+    const event = staged.events.get(current.id);
+    const result = await applyTurnPatch(staged, {
+        event,floor,prose,gaps,payload:parsed,canCommit,supportedPersonaGrant,
+        segmentTexts:segmentEvidence(raw,event,floor,staged), autoCommitments:getSettings().autoCommitments !== false
+    });
+    if (!result || !canCommit()) return false;
+    event.silent = true;
+    if (result.addedFacts) {
+        delete event.metadataOnly;
+        report.profileUpdatedCount=staged.projectProfileChanges?.(
+            [...(staged.factsByFloor.get(floor)||[])].map(id=>staged.facts.get(id)),floor,prose) || 0;
+    }
+    const pending = inspectRealtimeResult(staged,event,raw,report,prose);
+    const repaired = result.addedFacts || result.addedGrants || result.commitmentUpdatedCount || result.narrativeUpdatedCount;
+    if (!pending.length && repaired && !parsed.incompleteExtraction && !result.refusedGrants) {
+        delete event.reviewPending;
+        if (event.rejectedPairs?.length) {
+            const unresolved = event.rejectedPairs.filter(pair => !result.grantedPairs.some(g =>
+                pair.factId === g.factId && pair.npcId === g.npcId));
+            if (!unresolved.length) {
+                delete event.rejectedPairs;
+                delete event.refusedGrantCount;
+                delete event.incompleteExtraction;
+            } else event.rejectedPairs = unresolved;
+        }
+        if (!event.partialDelta && !event.incompleteExtraction && !event.refusedGrantCount && !event.metadataOnly) {
+            const preserve=staged.needsPersonaProse(floor);
+            event.coveredPairFloors = preserve ? [] : covered;
+            event.coverageComplete = event.coveredPairFloors.includes(floor);
+            for (const i of covered) {
+                if (preserve) staged.coveredFloors.delete(i);
+                else staged.coveredFloors.set(i, floorStamp(getContext().chat[i]));
+            }
+        }
+    }
+    report.ingestedFacts = result.addedFacts;
+    report.addedGrants = result.addedGrants;
+    report.commitmentUpdatedCount = result.commitmentUpdatedCount;
+    report.refusedGrants = result.refusedGrants;
+    report.participants = event.participants;
+    report.reviewGaps = pending.length;
+    staged.rebuildDerivedIndexes();
+    graph.deserialize(staged.serialize({binaryEmbeddings:true}));
+    return true;
+}
+
+function validSilentFact(fact) {
+    if (typeof fact?.content !== 'string' || !fact.content.trim()) return false;
+    const required = fact.requiresAbilities;
+    return required == null || (Array.isArray(required) && required.every(name => typeof name === 'string'));
+}
+
+async function extractTurnParts({floor, assistantText, userText, gaps, raw, settings, ctx, job, active, deadline}) {
+    const { controller } = job;
+    // Reasoning and visible JSON share the OpenAI-compatible output budget.
+    // Keep one request per part and the same cumulative turn deadline.
+    const responseLength = settings.summaryApi?.mode === 'openai-compatible' &&
+        resolveProviderApiFormat(settings.summaryApi) === 'openai' ? 4096 : 1400;
+    const parts = splitTurnSources({assistantText, userText, gaps,smaller:job.smaller});
+    const presetCalendar = usesTransAmCalendar();
+    const anchor = graph.ensureBaselineTimeAnchor(ctx.chat || [], presetCalendar);
+    const { resolvedNpc, isSceneMode } = writingPerspective(ctx, settings);
+    const knownFactIds = new Set();
+    const answered = [];
+    const spoken = new Set();
+    let lastError;
+    for (const part of parts) {
+        job.stage = 'prepare';
+        if (!active()) return null;
+        const left = deadline - Date.now();
+        if (left <= 0) throw Error('后台建图超时');
+        const targets = gaps.filter(g => part.assistantText.includes(g.text));
+        const refs = targets.map(({kind,factId,npcId}) => {
+            const f = graph.facts.get(factId);
+            if (f) {
+                knownFactIds.add(f.id);
+                if (f.shortId) knownFactIds.add(f.shortId);
+            }
+            return {kind, factId:f?.id, npcId};
+        });
+        const msgs = buildSilentTurnExtractionMessages({
+            floor, userText:part.userText, assistantText:part.assistantText,
+            personaName: graph.personas?.get(graph.personaIdAtFloor?.(floor))?.name || '',
+            knownNpcs: [...graph.npcs.keys()].filter(id => !graph.isNpcArchived?.(id)), excludedNpcs: [...graph.excludedNpcs.values()].map(n => n.name),
+            storyTimeHint: presetCalendar ? readTransAmCalendar(raw) : anchor?.currentLabel || anchor?.baseLabel || '',
+            presetCalendar, cardTitle: activeCardTitleForFilter(ctx),
+            storyScopeDesc: '下方正文已清理，直接以本段为证据。只返回纯 JSON，不要输出标签。'
+        });
+        const rules = [msgs[0].content];
+        if (floor === 0) rules.push('这是角色卡开场白，没有上一条用户输入。userPresent 填 []，仅提取正文已发生的变化，不补写主角发言。省略空的可选字段，保留事实、授权和原句。');
+        if (gaps.length) rules.push('仅补指定缺项。已有事实沿用给出的 factId，只补 grants 或 commitments，勿重建。漏掉的事实 content 与 quote 均逐字照录本段简短完整原句。present 列真实在场者，所有授权及约定逐项附原句。无原文依据时留空。');
+        if (parts.length > 1) rules.push(`本轮第 ${part.partIndex + 1}/${parts.length} 段，前后可能重叠。仅据当前段提取，每条事实附 quote 照录原句，使用段内唯一编号。`);
+        if (!part.assistantText) rules.push('本段仅为前置用户输入。不得推断在场和知情，不得生成事实或授权。仍须返回 facts:[] 和 grants:[]，可摘录已公开说出的带引号原句到 spoken 数组，禁止提取旁白、动机或心理活动。');
+        const systemPrompt = buildBackfillSystemPrompt(rules.join('\n'), {
+            mode:settings.summaryApi?.mode || 'tavern',customSystemPrefix:settings.summaryApi?.customSystemPrefix || ''
+        });
+        const hint = part.assistantText && turnContinuityHint(graph, {
+            floor,prose:part.assistantText,activeNpc:resolvedNpc,isSceneMode,
+            contextNpcs:resolveLatestObservedPresence(ctx.chat, floor - 1),autoCommitments:settings.autoCommitments !== false
+        });
+        if (hint) for (const m of hint.matchAll(/^\["(?:旧事实|已知状态|未结线索)","(f\d+)"/gm)) knownFactIds.add(m[1]);
+        const context = part.assistantText && spoken.size && part.assistantStart === 0
+            ? '上条输入较早的直接引语，仅供指代对照，不作为事实或知情依据。' + JSON.stringify([...spoken]) : '';
+        const prompt = [msgs[1].content, context, refs.length && '待核实的缺项（编号仅供对应）'+JSON.stringify(refs), hint,
+            settings.autoCommitments !== false && graph.commitments?.size && part.assistantText &&
+                backfillTrackingHint(graph,[{text:part.assistantText,refs:[[floor]]}])].filter(Boolean).join('\n');
+        const timeoutMs = Math.min(90000,left);
+        const fragment = parts.length>1 && !gaps.length && part.assistantText ?
+            JSON.stringify([job.chatId,job.floor,job.swipe,job.stamp,job.userStamp,job.userSwipe,job.personaStamp,
+                job.rule,job.route,part.assistantStart,part.assistantText.length]) : '';
+        if (fragment && buildState.fragmentCache.has(fragment)) {
+            (job.pieces ??= new Set()).add(fragment);
+            answered.push({...part,payload:JSON.parse(buildState.fragmentCache.get(fragment))});
+            traceFlow('reused',floor,{segment:part.partIndex+1,parts:parts.length});
+            continue;
+        }
+        job.callCount=(job.callCount||0)+1;
+        traceFlow(job.patching?'patch':'extracting',floor,{segment:part.partIndex+1,parts:parts.length,body:part.assistantText.length,attempt:job.attempt,wait:job.queueMs});
+        let parsed = null;
+        const diagnostics = {};
+        const start = nowMs();
+        try {
+            job.stage = 'request';
+            const output = await boundedTurnWait(generateSummary(settings.summaryApi, {
+                systemPrompt,prompt,responseLength,graphBuild:true,requireComplete:true,signal:controller?.signal,timeoutMs,diagnostics
+            },ctx), timeoutMs,controller?.signal,() => controller?.abort());
+            if (!active()) return null;
+            job.stage = 'validate';
+            diagnostics.responseChars = typeof output === 'string' ? output.length : 0;
+            parsed = parseSilentTurnDeltaResponse(output, { targeted:part.targeted });
+            if (!parsed || (parsed.facts !== undefined &&
+                (!Array.isArray(parsed.facts) || !parsed.facts.every(validSilentFact)))) {
+                diagnostics.result = parsed ? '事实字段不合规，请核对内容和能力列表'
+                    : !String(output).includes('{') ? '未找到 JSON 对象' : 'JSON 不完整或缺少有效建图字段';
+                throw Object.assign(Error('无有效增量'), {code:'SILENT_INVALID'});
+            }
+            if (!part.assistantText) {
+                // Only carry literal dialogue, never generated paraphrases of
+                // player intent. No input-only part can create an event.
+                for (const quote of Array.isArray(parsed.spoken) ? parsed.spoken : []) {
+                    if (spoken.size >= 6) break;
+                    if (typeof quote === 'string' && quote.length <= 100 &&
+                        /^(?:“[^”]+”|「[^」]+」|\x22[^\x22]+\x22)$/.test(quote) &&
+                        part.userText.includes(quote)) spoken.add(quote);
+                }
+            }
+            parsed = validateTurnClaims(parsed,part.assistantText,graph,undefined,raw);
+            if (parsed?._rejectedFactCount) job.rejectedFacts = (job.rejectedFacts || 0) + parsed._rejectedFactCount;
+            if (fragment && !parsed.incompleteExtraction && !parsed.partialDelta &&
+                parsed.facts?.every(f=>f.content) && Array.isArray(parsed.grants)) {
+                (job.pieces ??= new Set()).add(fragment);
+                cachePart(fragment,JSON.stringify(parsed));
+            }
+            const rejected = parsed.facts?.filter(f=>!f.content).length || 0;
+            diagnostics.result = '候选事实 '+(parsed.facts?.length || 0)+' · 引文未通过 '+rejected+
+                ' · 候选授权 '+(Array.isArray(parsed.grants) ? parsed.grants.length : 0);
+        } catch (err) {
+            job.received = diagnostics.http >= 200 && diagnostics.http < 300;
+            // A transport failure after one valid part only appears in the
+            // partial receipt. A whole-turn failure already has its own cause.
+            if (answered.some(row=>row.payload && row.assistantText)) {
+                diagnostics.result ||= silentFailureReason(err,job.stage);
+            }
+            diagnostics.retryAfterMs = err?.retryAfterMs;
+            job.partError = err;
+            if (!active() || err?.name === 'AbortError') throw err;
+            // Partial provider outages must not discard already verified pieces.
+            // Stop sending after a transport error, continue past malformed JSON.
+            if (err?.code !== 'SILENT_INVALID') {
+                if (!answered.some(row => row.payload && row.assistantText)) throw err;
+                answered.push({...part,payload:null});
+                break;
+            }
+            lastError = err;
+            parsed = null;
+        } finally {
+            diagnostics.elapsed = Math.round(nowMs()-start);
+            job.http = diagnostics.http;
+            job.retryAfterMs = diagnostics.retryAfterMs;
+            job.lastInfo = diagnostics;
+            if (parts.length>1 && active()) traceFlow('fragment',floor,{segment:part.partIndex+1,parts:parts.length,
+                ...apiFlowFields(diagnostics,parsed ? null:job.partError)},!parsed,job.chatId);
+            // Bound the persisted footprint for exceptionally long openings.
+            // Always retain the last request, including a failure after good parts.
+            if (job.calls.length === 8) job.calls.splice(3, 2, '… 中间分段已省略 …');
+            job.calls.push('第 '+(part.partIndex+1)+'/'+parts.length+' 段 · '+
+                (part.assistantText ? '正文 '+part.assistantText.length+' 字符' : '仅用户输入')+
+                '\n'+apiDiagnosticLines(diagnostics));
+        }
+        answered.push({...part,payload:parsed});
+    }
+    if (!answered.some(row => row.payload && row.assistantText)) {
+        throw lastError || Object.assign(Error('无有效增量'),{code:'SILENT_INVALID'});
+    }
+    job.stage = 'validate';
+    return mergeTurnResponses(answered,{knownFactIds,graph});
+}
+
+export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source = silentSource(getContext(), messageIndex), manualRetry = false) {
+    if (!chatId || !Number.isInteger(messageIndex) || messageIndex < 0 ||
+        !source || source.chatId !== chatId || source.floor !== messageIndex || source.stamp !== expectedStamp) return;
+    const entryCtx = getContext();
+    const entryRec = reconcileLiveTurnSource(entryCtx, source, { allowArchived: false });
+    if (!entryRec.ok) return;
+    if (entryRec.rebound) {
+        source = { ...source, ...entryRec.live };
+        expectedStamp = source.stamp;
+        traceFlow('rebound', messageIndex);
+    }
+    const key = `${chatId}:${messageIndex}`;
+    if (pendingSilentTurn(entryCtx, messageIndex)) return;
+    source=bindTurnConfig(source);
+    buildState.interruptedTurns.set(messageIndex, source);
+    buildState.failedSilentJobs.delete(key);
+    abortSilentJobsForChat(chatId, messageIndex);
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const initialFilter = currentStoryFilter();
+    const initialMsg = entryCtx?.chat?.[messageIndex];
+    const initialProse = initialMsg ? turnEvidence(rowData(initialMsg).text, messageIndex, initialFilter).prose : null;
+    const job = { ...source, controller, stage:'prepare', manualRetry, queuedAt:nowMs(), attempt:source.attempt || 1,
+        filter: initialFilter, expectedProse: initialProse };
+    traceFlow('queued',messageIndex,{tasks:buildState.silentExtractJobs.size+1,attempt:job.attempt});
+    buildState.silentExtractJobs.set(key, job);
+    let requeueFresh = null;
+
+    void queueTurnTask(chatId, 'graph', async signal => {
+        if (buildState.silentExtractJobs.get(key) !== job || controller?.signal?.aborted) return;
+        const s = getSettings();
+        const ctx = getContext();
+        if (!s.enabled || storeState.activeGraphChatId !== chatId) return;
+        const startRec = reconcileLiveTurnSource(ctx, source, { allowArchived: false });
+        if (!startRec.ok) {
+            traceFlow('rejected', messageIndex);
+            return;
+        }
+        if (startRec.rebound) {
+            if (matchesTurn(realtimeEventAt(graph, messageIndex), startRec.live)) return;
+            // Host scripts (e.g. TRANS-AM / MVU) may update metadata tags
+            // in-place without emitting MESSAGE_EDITED while queued.
+            source = bindTurnConfig({ ...source, ...startRec.live });
+            expectedStamp = source.stamp;
+            Object.assign(job, source);
+            buildState.interruptedTurns.set(messageIndex, source);
+            traceFlow('rebound', messageIndex);
+        }
+        // Never submit a previous turn to a newly selected destination without
+        // an explicit retry. Keep the same protection on resume and reload.
+        const retireChangedConfig=async()=>{
+            if (buildState.silentExtractJobs.get(key)!==job || !changedTurnConfig(job) ||
+                !reconcileLiveTurnSource(getContext(),source,{allowArchived:false}).ok || !buildState.interruptedTurns.has(messageIndex)) return false;
+            buildState.interruptedTurns.delete(messageIndex);
+            job.stage='config';
+            recordSilentFailure(source,retryLabels.switched,null,job);
+            await enqueueGraphWrite(chatId,()=>persistCurrentGraph(chatId));
+            return true;
+        };
+        if (changedTurnConfig(job)) { await retireChangedConfig(); return; }
+        if (s.realtimeBuildMode==='inline' || (s.summaryApi?.mode || 'tavern')==='tavern') return;
+        // 修复 #10：遇到回填或三红总结正忙时延迟入队，任务结束后校验指纹自动补跑，绝不永久丢弃
+        if (backgroundSuspended() || archiveState.backfillJob || scoreState.recallJudgeJob || rubyBusy(chatId) || detectTransAmPresence(ctx, globalThis).busy) {
+            traceFlow('pending',messageIndex);
+            buildState.deferredSilentJobs.set(key, { ...source, manualRetry });
+            return;
+        }
+        const msg = ctx.chat?.[messageIndex];
+
+        if (!manualRetry && buildConnectionPaused(s)) {
+            const hold=buildState.connectionHold;
+            buildState.interruptedTurns.delete(messageIndex);
+            recordSilentFailure(source,retryLabels[hold.code],null,job,{status:hold.code==='setup'?401:429,code:hold.code==='quota'?'insufficient_quota':null,retryAfterMs:hold.until-Date.now()});
+            await enqueueGraphWrite(chatId,()=>persistCurrentGraph(chatId));
+            return;
+        }
+        job.queueMs = Math.round(nowMs()-job.queuedAt);
+        const rawAssistant = rowData(msg).text;
+        const filter = currentStoryFilter(s);
+        const {prose:assistantProse,signature} = turnEvidence(rawAssistant,messageIndex,filter);
+        if (!assistantProse.trim()) {
+            buildState.interruptedTurns.delete(messageIndex);
+            job.stage='scope';
+            recordSilentFailure(source,retryLabels.missing,null,job);
+            await enqueueGraphWrite(chatId,()=>persistCurrentGraph(chatId));
+            return;
+        }
+        job.filter = filter;
+        job.expectedProse = assistantProse;
+        const prevUserFloor = source.userStamp ? messageIndex - 1 : null;
+        const prevMsg = prevUserFloor !== null ? ctx.chat[prevUserFloor] : null;
+        const prevUserStamp = prevMsg ? floorStamp(prevMsg) : null;
+        const userText = prevMsg ? String(rowData(prevMsg).text || '').trim() : '';
+        job.mode = s.realtimeBuildMode === 'background' ? '纯后台' : '混合兜底';
+        job.bodyChars = assistantProse.length;
+        job.userChars = userText.length;
+        job.calls = [];
+        job.start = nowMs();
+        const reconcileActive = (liveCtx) => reconcileLiveTurnSource(liveCtx, source, {
+            allowArchived: true, filter, expectedProse: assistantProse
+        });
+        const noteStaleProse = (liveCtx) => {
+            if (requeueFresh || controller?.signal?.aborted || signal?.aborted || (source.reboundCount || 0) >= 1) return false;
+            const rec = reconcileActive(liveCtx);
+            if (rec.reason === 'prose_changed' && rec.live && canReadRealtimeReply(liveCtx?.chat?.[messageIndex], false)) {
+                requeueFresh = { ...rec.live, reboundCount: (source.reboundCount || 0) + 1 };
+                return true;
+            }
+            return false;
+        };
+        const active = () => getSettings().enabled && getSettings().realtimeBuildMode !== 'inline' &&
+            buildState.silentExtractJobs.get(key) === job && !controller?.signal?.aborted && !signal?.aborted &&
+            storeState.activeGraphChatId === chatId && reconcileActive(getContext()).ok &&
+            job.route===buildRoute() && JSON.stringify(filter) === JSON.stringify(currentStoryFilter());
+        // At most one full extraction and one local correction. Both consume
+        // the same deadline. Never enqueue another repair from a repair.
+        const deadline = Date.now() + 105000;
+        let appearingUnseeded = [], refusedGrantObjects = [];
+        const extract = async (gaps) => {
+            const patching = gaps.length > 0;
+            job.start = nowMs();
+            job.calls = [];
+            job.rejectedFacts = 0;
+            job.patching = patching;
+            job.received = false;
+            job.stage = 'prepare';
+            const parsed = await extractTurnParts({floor:messageIndex,assistantText:assistantProse,
+                userText,gaps,raw:rawAssistant,settings:s,ctx,job,active,deadline});
+            if (!parsed || !active()) {
+                if (!active() && !controller?.signal?.aborted && !signal?.aborted &&
+                    currentChatId() === chatId && storeState.activeGraphChatId === chatId && getSettings().enabled) {
+                    if (!noteStaleProse(getContext())) traceFlow('rejected', messageIndex);
+                }
+                return;
+            }
+            return enqueueGraphWrite(chatId, async () => {
+                job.stage = 'write';
+                storeState.activeWriteContext.floor=messageIndex;
+                const liveCtx = getContext();
+                const liveMsg = liveCtx?.chat?.[messageIndex];
+                const commitRec = reconcileActive(liveCtx);
+                if (!liveMsg || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId || !commitRec.ok) {
+                    if (currentChatId() === chatId && storeState.activeGraphChatId === chatId && getSettings().enabled && !controller?.signal?.aborted) {
+                        if (!noteStaleProse(liveCtx)) traceFlow('rejected', messageIndex);
+                    }
+                    return;
+                }
+                if (commitRec.rebound) {
+                    expectedStamp = commitRec.live.stamp;
+                    source = { ...source, ...commitRec.live };
+                    job.stamp = expectedStamp;
+                    if (buildState.interruptedTurns.has(messageIndex)) buildState.interruptedTurns.set(messageIndex, source);
+                    traceFlow('rebound', messageIndex);
+                }
+                // 修复 #9：仅把实际完整送审且指纹未变的楼层记为已覆盖，绝不遮盖被截断或未送入/已编辑的历史楼层
+                const livePrevUserOk = prevUserFloor !== null &&
+                    liveCtx.chat?.[prevUserFloor] &&
+                    floorStamp(liveCtx.chat[prevUserFloor]) === prevUserStamp;
+                if (prevUserFloor !== null && !livePrevUserOk) return;
+                const exactCoveredFloors = parsed.incompleteExtraction ? [] : [messageIndex];
+                if (!parsed.incompleteExtraction && prevUserFloor !== null && livePrevUserOk) exactCoveredFloors.push(prevUserFloor);
+                const report = {};
+                if (job.rejectedFacts) report.rejectedFacts = job.rejectedFacts;
+                const previous = realtimeEventAt(graph, messageIndex);
+                const supplement = previous?.partialDelta && matchesTurn(previous, source);
+                const apply = supplement ? parseAndApplyGraphMarkup : applyDeltaPayloadToGraph;
+                const ok = patching ? await commitTurnRepair({
+                    source,raw:rawAssistant,prose:assistantProse,gaps,parsed,report,canCommit:active,covered:exactCoveredFloors
+                }) : await apply(supplement ? rawAssistant : parsed, messageIndex, graph, {
+                    supplemental: supplement ? parsed : null,
+                    stamp: expectedStamp, rawChat: liveCtx.chat,
+                    overrideCoveredFloors: exactCoveredFloors, reviewFilter:signature,
+                    truncated: Boolean(parsed.incompleteExtraction), silent: true, source,
+                    cardTitle: activeCardTitleForFilter(liveCtx), sourceText: rawAssistant, report, canCommit:active
+                });
+                if (!ok) return;
+                let missing = [];
+                if (ok !== 'duplicate' && !patching && !supplement) {
+                    const event = realtimeEventAt(graph,messageIndex);
+                    if (event) missing = inspectRealtimeResult(graph,event,rawAssistant,report,assistantProse);
+                }
+                // Never infer the remainder of an incomplete batch from a
+                // second model answer. A raw retry still needs all its parts.
+                const followUp = missing.length && !parsed.incompleteExtraction &&
+                    (parsed.noNewFacts === true || parsed.facts?.some(f =>
+                        (f?.quote || f?.anchor || f?.content) && includesQuote(assistantProse, f.quote || f.anchor || f.content)));
+                if (!followUp) buildState.interruptedTurns.delete(messageIndex);
+                if (parsed.incompleteExtraction && job.partError) {
+                    job.partial=true;
+                    recordSilentFailure(source,'分片提取不完整',turnDiagnostics(job,'分片提取不完整'),job,job.partError);
+                }
+                job.stage = 'save';
+                if (!await persistCurrentGraph(chatId)) return;
+                if (!parsed.incompleteExtraction) for (const id of job.pieces||[]) buildState.fragmentCache.delete(id);
+                if (ok === 'duplicate') return;
+                recoveryHooks.scheduleTurnVectors(messageIndex);
+                report.partial = Boolean(parsed.incompleteExtraction);
+                traceFlow(report.partial ? 'partial' : patching ? 'repaired':'built',messageIndex,
+                    {...reportCounts(report),...apiFlowFields(job.lastInfo),ms:Math.round(nowMs()-job.start),calls:job.callCount},report.partial);
+                report.diagnostics = turnDiagnostics(job,null,report);
+                appearingUnseeded.push(...profileHooks.collectUnseededParticipants(report.participants, graph));
+                if (Array.isArray(report.refusedGrantObjects)) refusedGrantObjects.push(...report.refusedGrantObjects);
+                recordMarkupReport(chatId, messageIndex, report, patching ? '本轮局部补缺' : '后台静默建图');
+                // A display error must not request a second extraction of a saved turn.
+                try {
+                    await syncGhostHiddenFloors(getContext());
+                    if (panelState.mounted && currentChatId() === chatId) uiHooks.updateStatus();
+                } catch (err) { log('建图已保存，界面刷新失败', err?.name); }
+                return followUp ? missing : [];
+            });
+        };
+        try {
+            const current = realtimeEventAt(graph,messageIndex);
+            if (current?.reviewPending && matchesTurn(current,source) && !current.partialDelta) {
+                const {gaps} = reviewTurn({graph,event:current,floor:messageIndex,prose:assistantProse,
+                    raw:rawAssistant,autoCommitments:s.autoCommitments !== false});
+                if (gaps.length) await extract(gaps);
+                else buildState.interruptedTurns.delete(messageIndex);
+            } else {
+                const gaps = await extract([]);
+                if (gaps?.length && active()) await extract(gaps);
+            }
+            if (changedTurnConfig(job)) { await retireChangedConfig(); return; }
+            if (active() && !getContext()?.chat?.[messageIndex]?.is_system && appearingUnseeded.length && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
+                const options = {expectedStamp, source, expectedProse:assistantProse, filter, refusedGrants:refusedGrantObjects};
+                if (messageIndex === 0 && [...buildState.silentExtractJobs.values()].some(other=>other!==job && other.chatId===chatId)) {
+                    profileHooks.enqueueNpcLoreProfileSync(chatId,appearingUnseeded,messageIndex,options);
+                } else await profileHooks.runTurnProfiles(chatId, appearingUnseeded, messageIndex, options, signal);
+            }
+        } catch (err) {
+            if (changedTurnConfig(job) && job.stage!=='save' && job.stage!=='write') {
+                await retireChangedConfig();
+                return;
+            }
+            const errRec = reconcileActive(getContext());
+            if (buildState.silentExtractJobs.get(key) === job && (!controller?.signal?.aborted || err?.code === 'TURN_TIMEOUT') &&
+                getSettings().enabled && errRec.ok) {
+                if (errRec.rebound) {
+                    source = { ...source, ...errRec.live };
+                    expectedStamp = source.stamp;
+                    job.stamp = expectedStamp;
+                }
+                const failure = silentFailureReason(err, job.stage);
+                if (failure.endsWith('超时')) noteTurnTimeout(chatId, '建图', messageIndex);
+                const reason = (job.patching ? '局部补缺 · ' : '') + failure;
+                buildState.interruptedTurns.delete(messageIndex);
+                recordSilentFailure(source, reason, turnDiagnostics(job,reason),job,err);
+                // Clear the interrupted-turn marker without masking the original
+                // error or saving a partially written graph after a local exception.
+                if (job.stage !== 'write' && job.stage !== 'save') {
+                    try { await enqueueGraphWrite(chatId, () => persistCurrentGraph(chatId)); }
+                    catch (saveError) { log('未能清除后台建图中断标记', saveError?.name); }
+                }
+            }
+        }
+    },0,()=>{
+        if (buildState.silentExtractJobs.get(key) === job) buildState.silentExtractJobs.delete(key);
+        notifyTurnWaiters();
+        if (requeueFresh && getSettings().enabled && storeState.activeGraphChatId === chatId && currentChatId() === chatId) {
+            traceFlow('rebound', messageIndex);
+            enqueueSilentTurnExtraction(chatId, messageIndex, requeueFresh.stamp, requeueFresh, manualRetry);
+        }
+    },messageIndex).catch(err => log('后台建图准备失败', err?.name));
+}
+
+function combineTurnDeltas(parts,segments) {
+    const presence=detectTransAmPresence(getContext(),globalThis);
+    return joinTurnDeltas(parts,segments,presence,usesTransAmCalendar(presence));
+}
+
+async function applyDeltaPayloadToGraph(payload,messageId,targetGraph=graph,options={}) {
+    const ctx=getContext();
+    if (targetGraph===graph && ctx?.chatId===storeState.activeGraphChatId) bindCurrentPersona(ctx);
+    const taPresence=detectTransAmPresence(ctx,globalThis);
+    return ingestGraphDelta(payload,messageId,targetGraph,options,{
+        taPresence,presetCalendar:usesTransAmCalendar(taPresence),autoCommitments:getSettings().autoCommitments!==false,
+        currentStoryFilter,turnEvidence,inlineSignature,proseSignature,canReadRealtimeReply,looksLikeCardTitleLabel,
+        skipEmbedding:targetGraph===graph && !!options.rawChat && targetGraph.embedder===embedder,log
+    });
+}
+
+export async function parseAndApplyGraphMarkup(messageText, messageId, targetGraph = graph, options = {}) {
+    if (!messageText || typeof messageText !== 'string' || options.rawChat?.[messageId]?.is_user) return false;
+    const rejected = targetGraph === graph && options.rawChat ? buildState.staleInline.get(messageId) : null;
+    if (rejected?.has(inlineSignature(messageText))) return false;
+    // Continue may add another valid delta after an obsolete one. Never replay
+    // a rejected block just because the combined tag fingerprint has changed.
+    const accepted = rejected ? messageText.replace(GRAPH_BLOCKS_RE, block =>
+        rejected.has(floorStamp({ mes: block })) ? '' : block) : messageText;
+    if (!GRAPH_OPEN_RE.test(accepted) && !options.supplemental?.facts?.length) return false;
+    const provider = targetGraph.embedder;
+    const vectorSpace = provider?.spaceId, vectorRevision = provider?.revision, rateRevision = provider?.rateRevision;
+    let updated = false;
+    const cleanedText = visibleGraphMarkup(accepted, currentStoryFilter());
+    const { parts: candidates, partial } = readTurnDeltas(cleanedText);
+    if (options.supplemental?.facts?.length) {
+        // The background request reviewed the filtered floor, including an
+        // edited prefix whose stale delta was removed before a continuation.
+        candidates.push({ payload: options.supplemental, end: Infinity, prose: cleanedText });
+    }
+    // A JSON receipt cannot serve as its own evidence. Filter each continuation
+    // separately and keep its TELL operations bound to that same segment.
+    const parts = candidates.filter(part => {
+        part.evidence = turnEvidence(part.prose, messageId).prose;
+        return Boolean(part.evidence);
+    });
+    if (!parts.length && (candidates.length || !turnEvidence(cleanedText, messageId).prose)) return false;
+    const idMap = new Map();
+    const operations = [];
+    for (const match of cleanedText.matchAll(/<graph_op\b[^>]*>([\s\S]*?)<\/graph_op\s*>/gi)) {
+        const segment = candidates.findLast(part => part.end <= match.index);
+        if (segment && !segment.evidence) continue;
+        operations.push(match);
+        if (segment) (segment.operations ??= []).push(match);
+    }
+    if (parts.length) {
+        const priorIds = new Set();
+        for (const part of parts) {
+            part.payload = validateTurnClaims(part.payload, part.evidence, targetGraph, priorIds, part.prose);
+            for (const fact of part.payload.facts || []) if (fact?.id != null) priorIds.add(String(fact.id));
+        }
+        // Bind the dedup stamp to the verified passage, not to the claim
+        // alone. Editing a quote invalidates the old observation.
+        const beliefProofs = [];
+        for (const [i, part] of parts.entries()) {
+            if (!part.prose || !Array.isArray(part.payload?.beliefs) || !part.payload.beliefs.length ||
+                getSettings().recallV2?.theoryOfMind === false) continue;
+            part.beliefBody = part.evidence;
+            beliefProofs.push([i, floorStamp({ mes: part.beliefBody }), part.payload.beliefs.slice(0, 6)]);
+        }
+        const segments = [];
+        const payload = combineTurnDeltas(parts, segments);
+        // Preserve per-segment evidence; never match the JSON block itself,
+        // an embedded recap, someone else's thoughts or an adjacent scene.
+        const stateParts = [];
+        for (const [segment, part] of parts.entries()) {
+            const changes = part.payload.roleStates;
+            if (!Array.isArray(changes) || !changes.length || !part.prose) continue;
+            stateParts.push({ segment, changes, prose:part.evidence });
+        }
+        const backup = options.rawChat?.[messageId]?.extra?.transam_continue_backup;
+        const original = restoreTransAmLabels(backup?.original);
+        const originalBody = typeof original === 'string' && original.match(/<((?:ta|tw)_zh)\b[^>]*>[\s\S]*?<\/\1\s*>/i)?.[0];
+        const missingPrefix = originalBody && backup.swipe === (options.rawChat[messageId].swipe_id ?? 0) &&
+            !/<ta_graph_delta\b/i.test(original) && parts[0].prose.includes(originalBody) &&
+            /<(?:ta|tw)_zh\b/i.test(parts[0].prose.slice(parts[0].prose.indexOf(originalBody) + originalBody.length));
+        const ok = await applyDeltaPayloadToGraph(payload, messageId, targetGraph, {
+            ...options,
+            idMap,
+            stateParts,
+            personaParts:parts,
+            segments: segments.length ? segments : undefined,
+            afterSegment: (i, scene) => {
+                for (const match of parts[i].operations || []) applyOperation(match, parts[i], scene);
+                applyBeliefs(parts[i], scene);
+            },
+            partialDelta: Boolean(partial || missingPrefix || accepted !== messageText) && !options.supplemental?.facts?.length,
+            sourceText: messageText,
+            operations: operations.map(match => match[0]).concat(beliefProofs)
+        });
+        if (ok === 'duplicate') return true;
+        if (ok) updated = true;
+    }
+
+    if (options.canCommit && !options.canCommit()) return false;
+    if (parts.length === 1 || (!parts.length && !partial)) {
+        for (const match of operations) applyOperation(match, parts[0]);
+        if (updated && parts[0]) applyBeliefs(parts[0]);
+    }
+    function applyBeliefs(part, scene) {
+        const raw = part.payload?.beliefs;
+        if (!part.beliefBody || !targetGraph.recordBelief) return;
+        const participants = scene?.participants || [...(targetGraph.messagePresence.get(messageId) || [])];
+        const text = part.beliefBody;
+        for (const item of raw.slice(0, 6)) {
+            if (!item || item.stance === 'clear') continue;
+            const ref = String(item.factId || '').trim();
+            const local = part.ids?.get(ref) || ref;
+            const factId = idMap.get(local) || local;
+            targetGraph.recordBelief({
+                factId, npcId: item.npcId, targetNpcId: item.targetNpcId, stance: item.stance,
+                evidence: item.evidence, observedAtMsg: messageId, source: 'inline'
+            }, { participants, text });
+        }
+    }
+    function applyOperation(match, segment, scene) {
+        try {
+            const op = extractJsonPayload(match[1]);
+            if (op.type === 'TELL') {
+                const localId = segment?.ids?.get(String(op.factId)) ?? op.factId;
+                const resolvedFactId = idMap.get(localId) || localId;
+                const granted = targetGraph.propagateFact({
+                    fromNpcId: op.from,
+                    toNpcId: op.to,
+                    factId: resolvedFactId,
+                    learnedAtMsg: messageId,
+                    confidence: op.confidence ?? 0.85,
+                    partialOrDistortedText: op.text || null,
+                    isFalseRumor: Boolean(op.isFalseRumor),
+                    requireCoPresence: true,
+                    scene,
+                    currentMsgId: messageId,
+                    remote: Boolean(op.remote)
+                });
+                if (granted) {
+                    targetGraph.recordRecallUsage?.(messageId, op.from, [resolvedFactId]);
+                    if (options.report && typeof options.report === 'object') {
+                        if (!Array.isArray(options.report.tells)) options.report.tells = [];
+                        options.report.tells.push({
+                            from: op.from,
+                            to: op.to,
+                            factId: resolvedFactId,
+                            isFalseRumor: Boolean(op.isFalseRumor)
+                        });
+                    }
+                    updated = true;
+                    log('事实传播', op.from, '->', op.to, resolvedFactId);
+                }
+            }
+        } catch (err) {
+            console.error(MODULE, '解析 <graph_op> 失败:', err);
+        }
+    }
+
+    if (updated && !(targetGraph===graph && options.rawChat && provider===embedder) && provider?.enabled && provider === targetGraph.embedder && vectorSpace === provider.spaceId &&
+        vectorRevision === provider.revision && rateRevision === provider.rateRevision &&
+        typeof targetGraph.ensureDistortedEmbeddings === 'function') {
+        await targetGraph.ensureDistortedEmbeddings({signal:options.signal,active:options.canCommit});
+    }
+
+    if (updated && targetGraph===graph && options.rawChat) recoveryHooks.scheduleTurnVectors(messageId);
+    if (parts.length && updated && options.rawChat) {
+        const event = realtimeEventAt(targetGraph, messageId);
+        if (event && !event.partialDelta && !event.sourceDeleted && (!event.metadataOnly || event.noNewFacts)) {
+            inspectRealtimeResult(targetGraph, event, messageText, options.report);
+        }
+    }
+    return updated;
+}
+
+/* ---------------------------- 建图规则 ---------------------------- */
+export const beliefRule = '- 可选 beliefs:[{npcId,factId,targetNpcId,stance,evidence}]。只在正文明确写出本人对他人知情的判断时记录，stance=knows|unaware|pretending|unsure。evidence 原句须含双方姓名和事物。判断可错，禁止据此授权。';
+function graphRulesText(presetCalendar, allowBeliefs = true) {
+    const timeRule = presetCalendar ? '' : ` Always fill concrete "storyTime" with an explicit day count or date (e.g. "第1天·雨夜" -> "第2天·清晨" or "2026年5月3日·夜", never just "晚上" or "第X楼"); if the opening turn did not specify a date or time of day, establish a clear baseline anchor on turn 1 (e.g. 第1天·开场 or 第1天·雨夜) and advance it chronologically without going backwards (unless an explicit flashback).`;
+    const timeExample = presetCalendar ? '' : '<concrete story time (e.g. 第1天·夜晚 / 2026年5月3日 21:30)>';
+    return `[EPISTEMIC GRAPH DELTA]
+After the narrative prose, append exactly one machine-readable block. Emit it verbatim; it is stripped from display and consumed by the memory plugin.
+Write fact content, entities, and keywords in the story's primary language.
+
+<ta_graph_delta>
+{"present":["<characters physically present in this scene>"],
+ "trackedNpcs":["<significant named or recurring identifiable characters newly appearing or mentioned this turn; not incidental extras>"],
+ "userPresent":["<characters who directly heard the user's preceding message, optional>"],
+ "storyTime":"${timeExample}",
+ "location":"<place>",
+ "facts":[{"id":"fact_<n>","storyTime":"<optional per-fact story time if flashback/time-skip>","content":"<one concrete sentence of what objectively happened>",
+           "entities":["<character|object|place>"],"keywords":["<retrieval keywords>"],
+           "isSecret":<true|false>,"core":<optional true ONLY for lasting relationship/attitude turning points>,"anchor":"<3-6 char exact phrase from prose, optional for sensitive facts>",
+           "supersedesFactId":"<id or shortId (e.g. f1) of the fact this new one replaces, or null>"}],
+ "grants":[{"npcId":"<character>","factId":"fact_<n>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE",
+            "sourceNpc":"<who told them, null if direct>","quote":"<exact line showing how they learned it>","confidence":<0-1>}]}
+</ta_graph_delta>
+
+Rules:
+1. facts = only events that actually happened this turn. Never invent them.${timeRule} Set "isSecret":true ONLY for deliberate secrets/conspiracies/hidden items; ordinary dialogue and public actions are false. Set "location" ONLY to the current physical scene place; never treat a place merely mentioned in dialogue as current.
+2. grants = only characters who could actually know that fact. An absent or sleeping character gets no witness grant. Quote direct evidence for each grant, especially secrets and subtle observations. Never treat a denial, a hypothetical or an earlier departure as proof of witnessing. Unvoiced user thoughts, motives, plans, memories, or internal monologue in player messages are 0% visible to all NPCs and must NEVER be recorded as known facts or granted to any character unless explicitly spoken aloud or revealed through an established card ability. Keep physical presence separate from memory registration: trackedNpcs includes plot-relevant named/recurring characters even if they gain no facts this turn, including important off-screen mentions. Incidental unnamed passersby, generic guards, waiters and crowds may be in present or facts but should not become memory owners or receive grants unless individually significant and consistently identifiable. Never invent a name; use an established unique title for a genuinely important unnamed character.
+3. Keep present and userPresent accurate even with no new facts. Presence alone grants nothing. Separate an observable cue from its cause. For hearsay, record sourceNpc and set distortedContent to exactly what the listener heard. Mentioning a promise does not fulfill it.
+4. A fact that replaces an earlier state (item moved, person killed, promise broken) must set supersedesFactId (you may reference existing facts by shortId like "f1").
+5. Off-screen knowledge propagation (supports shortId like "f1"):
+<graph_op>{"type":"TELL","from":"<speaker>","to":"<listener>","factId":"<fact id or shortId>","text":"<what was actually said>","isFalseRumor":<true|false>}</graph_op>
+6. For any setting, split a plainly perceptible cue from its interpretation. On a fact, mark easy-to-miss cues with "subtle":true and set "requiresAbilities" to the exact established ability names needed to perceive or interpret it. Ordinary observations need no ability. Names are story-specific. Never invent a skill or grant everyone a detail just because they share a scene.
+7. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs (or shortIds like "f1") of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
+${allowBeliefs ? beliefRule + '\n' : ''}8. If nothing graph-worthy happened, still emit the block with empty arrays.
+9. Optional fact metadata: narrative={"key":"stable plot thread identifier","status":"open|progress|partial|resolved","importance":1} only for established clues and concrete changes. Reuse a visible prior clue fact short ID as key when following it up; state={"entity":"name","field":"condition|owner|relationship|location|other","value":"explicit current value"} ONLY for durable state changes (e.g. key item relocation, injury/captivity/departure/faction shift; do NOT emit state.field="location" for casual character walks or temporary room transitions). Use supersedesFactId for replaced states; never add hypothetical future outcomes.
+10. Optional v1.0 dynamic fields (only when explicitly established this turn): profilePatches:[{"npc":"<name>","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quote":"exact supporting sentence"}] (only changed fields, never invent abilities); relations:[{"from":"<npcA>","to":"<target>","stance":"","trust":"","note":""}]; commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":["only those who actually learned THIS change"],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","factId":"supporting fact this turn","quote":"exact supporting sentence"}]. Use the reminder ID (without #) for changes. Only register accepted promises, never mere plans. A reminder, mention or deadline is not an outcome. Use inform only when someone learns an existing update. Respect character agency, do not force fulfillment.
+11. Use "user" for the protagonist. Record durable profile changes in facts[].state with an exact quote. Grants are for NPCs only. For relations from user require evidence quoting the player's latest explicit statement about a named character and copy the attitude verbatim into stance. Never infer it from assistant prose.
+12. Optional roleStates:[{"npcId":"沈星","kind":"goal","content":"沈星决定找回信件。"}]. Only quote a full verbatim sentence of this segment's narrative starting with the present NPC's name and expressing their own goal, motivation, concern, question, intent, concealment or emotion. Omit uncertain attributions, private panels, unknown facts, player thoughts and invented motives.`;
+}
+
+export function buildGraphRulesText(settings = getSettings(), presetCalendar = usesTransAmCalendar()) {
+    return `${graphRulesText(presetCalendar, settings.recallV2?.theoryOfMind !== false)}\n\n${describeAssistantStoryBody(currentStoryFilter(settings))}`;
+}

@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -37,7 +38,7 @@ const ALL_THEMES = [
 
 // 2. 验证 index.js 默认值与 saveConfig 白名单校验
 {
-    const indexSrc = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+    const indexSrc = runtimeSource();
     assert.doesNotMatch(indexSrc, /uiLayout:\s*['"](?:compact|classic)['"]/);
     assert.match(indexSrc, /uiTheme:\s*'auto'/, 'index.js defaultSettings must include uiTheme: auto');
     assert.match(indexSrc, /const allowed = \[[^\]]*'uiTheme'/);

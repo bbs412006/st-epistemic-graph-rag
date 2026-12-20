@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -10,7 +11,7 @@ import * as provider from '../provider_api.js';
 import * as lore from '../lore_profile_sync.js';
 
 // Exercise production chat handlers and prompt assembly without a model or network.
-const source = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+const source = runtimeSource()
     .replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 const prompts = new Map(), handlers = new Map();
 const cfg = {
@@ -116,7 +117,7 @@ ctx.chat.push(user('另一段旅程。'));
 cfg.summaryApi = { mode: 'profile', profileId: 'fixture' };
 cfg.realtimeBuildMode = 'background';
 await receive('<ta_zh><ta_time>' + fantasy + '</ta_time>沈星来到群星港。</ta_zh>');
-await vm.runInNewContext('silentExtractChain', sandbox);
+await vm.runInNewContext('jobState.silentExtractChain', sandbox);
 assert.ok(backgroundRequest?.prompt.includes(fantasy));
 assert.match(backgroundRequest.prompt, /时间不明留空/);
 assert.doesNotMatch(backgroundRequest.prompt, staleClock);

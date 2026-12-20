@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -9,7 +10,7 @@ import * as bridge from '../transam_bridge.js';
 
 // Exercise the actual delta reader and writer. Do not run the preset or make
 // network calls; the snapshot represents a 1.5.0.9 session with the clock on.
-const source = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+const source = runtimeSource()
     .replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 const sandbox = {
     ...backfill, ...ghost, ...bridge, console, Map, Set, Array, Object, LongTermEpistemicGraph,

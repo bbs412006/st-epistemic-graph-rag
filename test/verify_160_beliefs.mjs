@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -112,7 +113,7 @@ test('Save, reload, branch restore, delete, truncation, identity changes and inv
 });
 
 test('Inline claims use literal story proof, same-segment owner and local IDs', async () => {
-    const source = readFileSync(new URL('../index.js',import.meta.url),'utf8')
+    const source = runtimeSource()
         .replace(/^import[\s\S]*?;\r?\n/gm,'').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g,'');
     const sandbox = {
         ...backfill,...ghost,...bridge,LongTermEpistemicGraph,console,Map,Set,Array,

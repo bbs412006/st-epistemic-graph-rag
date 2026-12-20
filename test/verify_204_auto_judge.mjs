@@ -52,7 +52,7 @@ async function fixture() {
     };
     const settle = async () => {
         await flush();
-        await vm.runInNewContext('silentExtractChain',env);
+        await vm.runInNewContext('jobState.silentExtractChain',env);
         await flush();
     };
     const fire = async ms => {
@@ -108,7 +108,7 @@ test('等待评分接口时改写状态栏，正文证据一致，评分和反�
     h.model.reply=()=>promise.promise;
     await h.prepare();
     const claim=h.ui.getLogs().entries.find(e=>e.kind==='recall');
-    const prompts=vm.runInNewContext('lastInterceptorSnapshot',h.env);
+    const prompts=vm.runInNewContext('promptState.lastInterceptorSnapshot',h.env);
     await h.handlers.get('chat_completion_settings_ready')({type:'normal',messages:[
         {role:'system',content:prompts?.injectedMemoryText || claim.promptPreview},
         {role:'user',content:h.ctx.chat.at(-1).mes,__taFloor:1}

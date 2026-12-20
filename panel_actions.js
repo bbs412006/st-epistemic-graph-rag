@@ -1,0 +1,1521 @@
+// Haro runtime · Panel commands. No DOM event subscription lives here.
+import { fetchProviderModels, getSessionApiKey, graphThinkingPlan, normalizeProviderConfig, readTransAmSummaryApiConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
+import { currentChatId, currentStoryFilter, getSettings, log, normalizeBackfillBatchTokens, normalizeTopK, normalizeVectorTimeoutMs, persistSettings } from './runtime_config.js';
+import { detectTransAmPresence } from './transam_bridge.js';
+import { getContext } from '../../../extensions.js';
+import { archiveState, buildState, panelState, promptState, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { ensureChatGraphSynced } from './graph_sync.js';
+import { embedder, graph, saveProviderChanges, storage } from './runtime_session.js';
+import { decryptProviderKey, encryptProviderKey, sameVaultBinding, validVault } from './provider_vault.js';
+import { analysisProvider } from './judge_tasks.js';
+import { applyFeedbackFromRecallEntry, clearDeferredAutoJudge, drainDeferredAutoJudge, judgeModelLabel, runRecallJudgeBatch, runRecallJudgeSingle, stopRecallJudgeJob, waitBeforeManualJudge } from './judge_queue.js';
+import { buildInspectorState, currentPersonaProfile, historyInspector, profileProgress, writeRelation } from './panel_inspector.js';
+import { bindCurrentPersona, pauseRealtimeBuild, relationStamp, silentFailureMatches, usesTransAmCalendar } from './turn_source.js';
+import { abortSilentJobsForChat, drainDeferredSilentJobs, recordSilentFailure, resumeRecovery } from './task_recovery.js';
+import { saveSettings, saveSettingsDebounced } from '../../../../script.js';
+import { restorePluginHiddenFloors, setDomMessageGhost, syncGhostHiddenFloors } from './ghost_tasks.js';
+import { logFloorStamp, memoryLogStore, nowMs, recallDisplayItem, recordMemoryOp, setMemoryProgress, traceApiCall, traceFlow } from './diagnostics.js';
+import { syncHaroBridgeState } from './integration_bridge.js';
+import { refreshMemoryPanel } from './memory_panel.js';
+import { matchesTurn, realtimeEventAt } from './turn_identity.js';
+import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
+import { enqueueSilentTurnExtraction } from './graph_extraction.js';
+import { floorStamp, formatBackfillSkipSummary, inspectTransamArchive, previewBackfillFloor, shareBackfillFact, summaryBook } from './backfill.js';
+import { findHaroHiddenBlockingTransAm, restoreGhostHiddenFloors } from './ghost_hide.js';
+import { auditMemory } from './memory_audit.js';
+import { inferLatestSceneLocation, resolveActiveNpc, resolveLatestObservedPresence, resolveSceneNpcs, resolveVisiblePresentNpcsForNpc, transamWindowCoordinated } from './writing_context.js';
+import { previewBackfill, startBackfill, startNpcRepair, stopMemoryJob } from './backfill_tasks.js';
+import { currentRelations, listNpcThreads, personaDetails, relationView } from './persona_link.js';
+import { beginManualJob, finishManualJob, manualTask, notifyTurnWaiters, resetTurnQueue } from './turn_lifecycle.js';
+import { consolidateChapters, syncNpcProfileFromLore } from './profile_tasks.js';
+import { floorIdentity } from './branch_sync.js';
+import { bindLegacyVectors, reindexVectors } from './vector_tasks.js';
+import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
+import { buildExportFilename, exportGraphJson as exportGraphJsonImpl } from './graph_io.js';
+import { exportGraphJson, importGraphJson } from './graph_commands.js';
+import { receiptKey } from './opening_turn.js';
+import { checkLegacyFollowups } from './followup_tasks.js';
+import { enqueueProviderSave } from './provider_settings_save.js';
+
+export const wandActions = {
+    graphThinkingPlan(config) { return graphThinkingPlan(config); },
+    graphConnection() {
+        const {mode, model, baseUrl, apiFormat} = getSettings().summaryApi;
+        return {mode, model, baseUrl, apiFormat};
+    },
+    openTransamHistory() {
+        const presence = detectTransAmPresence(getContext(), globalThis);
+        if (!presence.live) return false;
+        if (typeof presence.bridge?.openHistorySettings === 'function') {
+            return presence.bridge.openHistorySettings();
+        }
+        // Older 1.5.0.9-haro presets only expose the general console.
+        const consoleApi = globalThis.__TA_REQUEST_VARIATION_V1__;
+        if (typeof consoleApi?.openPanel !== 'function') return false;
+        consoleApi.openPanel();
+        const tab = document.getElementById('ta-console-frontend-tab');
+        tab?.click();
+        if (tab) requestAnimationFrame(() => {
+            const page = document.getElementById('ta-console-frontend-page');
+            page?.querySelector('[data-ta-quick-key="historyFloors"]')?.closest('.ta-mod-row')?.scrollIntoView({block:'center'});
+        });
+        return true;
+    },
+    getState() {
+        const ctx = getContext();
+        const s = getSettings();
+        if (ctx?.chatId && storeState.activeGraphChatId !== ctx.chatId && !storeState.syncInFlight) {
+            void ensureChatGraphSynced(ctx.chatId);
+        }
+        const hasChat = !!ctx?.chatId && ctx.chatId === storeState.activeGraphChatId;
+        const manager = ctx?.ConnectionManagerRequestService;
+        const profiles = manager && ctx.extensionSettings?.connectionManager?.profiles &&
+            !ctx.extensionSettings.disabledExtensions?.includes('connection-manager')
+            ? manager.getSupportedProfiles().map(({ id, name }) => ({ id, name })) : [];
+        const space = embedder.spaceId;
+        const skipSummary = hasChat ? archiveState.lastBackfillDiagnostics?.summary || '' : '';
+        // Count both kinds in one pass. Vector binding can change without a
+        // graph revision, so keep this local to one panel snapshot.
+        let vectorCount = 0, legacyVectorCount = 0, vectorMismatchCount = 0;
+        if (hasChat) {
+            for (const fact of graph.facts.values()) {
+                if (!fact.embedding) continue;
+                if (space && fact.embedding.length && fact.embeddingSpace === space) {
+                    if (embedder.dimension && fact.embedding.length !== embedder.dimension) vectorMismatchCount++;
+                    else vectorCount++;
+                }
+                if (!fact.embeddingSpace && fact.content?.trim().length >= 8) legacyVectorCount++;
+            }
+        }
+        return {
+            chatName: ctx?.chatId || '', hasChat, progress: panelState.memoryProgress,
+            backfillRevision: [promptState.generationEpoch, graph.graphVersion, buildState.silentExtractJobs.size, buildState.deferredSilentJobs.size].join('/'),
+            running: !!archiveState.backfillJob, npcRepairTarget:archiveState.backfillJob?.kind==='npcRepair'?archiveState.backfillJob.npcId:'', mode: s.backfillMode, profiles,
+            factCount: hasChat ? graph.facts.size : 0,
+            vectorCount, vectorMismatchCount, vectorRevision:embedder.revision,
+            summaryApi: { ...s.summaryApi }, analysisApi: { ...s.analysisApi }, vectorApi: { ...s.vectorApi },
+            providerProfiles: (Array.isArray(s.providerProfiles) ? s.providerProfiles : []).map(({name,kind})=>({name,kind})),
+            keyStatus: Object.fromEntries(['summary','analysis','vector'].map(kind=>{ const c=s[kind+'Api']; return [kind,c?.mode==='openai-compatible' ? (c.savedApiKey ? '已永久保存' : (getSessionApiKey(kind,c) ? '已保存（当前会话）' : (validVault(c.vault) ? '旧加密密钥，需解锁或重新输入' : '未保存密钥'))) : '由酒馆管理或未启用']; })),
+            settings: { ...s },
+            skipSummary,
+            diagnostics: hasChat ? archiveState.lastBackfillDiagnostics : null,
+            summaryKey: s.summaryApi?.mode || 'tavern',
+            analysisKey: s.analysisApi?.mode || 'inherit',
+            vectorKey: s.vectorApi?.mode || 'disabled',
+            transamSubApi: typeof readTransAmSummaryApiConfig === 'function' ? readTransAmSummaryApiConfig(globalThis) : null,
+            recallJudge: (() => {
+                const {config} = analysisProvider(s);
+                const isTavernMain = config.mode === 'tavern';
+                const autoJudgeNote = isTavernMain
+                    ? (s.autoJudgeRecall ? '当前使用酒馆主模型，仅支持手动评分。自动评分请在记忆分析接口选择副模型。' : '')
+                    : (scoreState.lastAutoJudgeNote.includes('酒馆主模型') ? '' : scoreState.lastAutoJudgeNote);
+                return {
+                    running: Boolean(scoreState.recallJudgeJob),
+                    progress: scoreState.recallJudgeJob?.progress || '',
+                    note: autoJudgeNote,
+                    deferredCount: scoreState.deferredAutoJudgeLogs.size,
+                    modelLabel: judgeModelLabel(config),
+                    isTavernMain,
+                    autoEnabled: Boolean(s.autoJudgeRecall),
+                    autoFeedbackEnabled: s.autoApplyJudgeFeedback !== false
+                };
+            })(),
+            inspector: hasChat ? Object.assign(buildInspectorState(legacyVectorCount), { skipSummary }) : {
+                chatId: '', activeSpeaker: '', npcs: [], factCount: 0, eventCount: 0, legacyVectorCount: 0,
+                coveredFloorCount: 0, pluginHiddenCount: 0, totalHiddenCount: 0,
+                autoHideCoveredFloors: Boolean(s.autoHideCoveredFloors),
+                transam: {
+                    ...historyInspector(detectTransAmPresence(ctx, globalThis), null, s),
+                    book: '', blockingHiddenFloors: [], blockingHiddenNeedsAction: false,
+                    pendingSync: null, invalidatedBatches: [], report: null
+                },
+                backendSyncStatus: 'idle', backendSyncBytes: 0, backendSyncError: '',
+                probeStatus: panelState.lastProbeStatus,
+                skipSummary
+            }
+        };
+    },
+    async saveConfig(patch = {}) {
+        const s = getSettings();
+        const wasAutoHide = Boolean(s.autoHideCoveredFloors);
+        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
+        if (patch.enabled === false) pauseRealtimeBuild();
+        if (patch.realtimeBuildMode === 'inline') abortSilentJobsForChat();
+        if (patch.autoJudgeRecall === false) {
+            clearDeferredAutoJudge();
+        }
+        for (const key of allowed) {
+            if (patch[key] !== undefined) {
+                if(key==='transamWindowOwner'&&!['auto','haro'].includes(patch[key]))continue;
+                if (key === 'analysisAccess' && !['off', 'public', 'npc', 'director'].includes(patch[key])) continue;
+                if(key==='transamArchivePolicy'&&!['compatible','annotated','strict'].includes(patch[key]))continue;
+                if(key==='realtimeBuildMode'&&!['hybrid','background','inline'].includes(patch[key]))continue;
+                if (key === 'memorySort' && !['frequent','rare','newest','oldest'].includes(patch[key])) continue;
+                if(key==='uiTheme'&&!['auto','transam','haro-blue','haro-mint','sakura-glow','amber-gold','violet-nebula','cyan-mech','slate-minimal','paper-light'].includes(patch[key]))continue;
+                if (key === 'autoCommitments' && typeof patch[key] !== 'boolean') continue;
+                if (key === 'commitmentCooldown' && (!Number.isInteger(patch[key]) || patch[key]<0 || patch[key]>100)) continue;
+                if (key === 'recallV2') {
+                    if (patch.recallV2 && typeof patch.recallV2 === 'object') {
+                        const prev = s.recallV2 && typeof s.recallV2 === 'object' ? { ...s.recallV2 } : {};
+                        for (const k of ['queryExpansion', 'mmr', 'strength', 'salience', 'episodes', 'episodeHeaders', 'theoryOfMind', 'episodeLlmSummary']) {
+                            if (typeof patch.recallV2[k] === 'boolean') prev[k] = patch.recallV2[k];
+                        }
+                        s.recallV2 = prev;
+                    }
+                    continue;
+                }
+                s[key] = key === 'topK'
+                    ? normalizeTopK(patch[key])
+                    : key === 'backfillBatchTokens'
+                        ? normalizeBackfillBatchTokens(patch[key])
+                        : key === 'vectorTimeoutMs'
+                            ? normalizeVectorTimeoutMs(patch[key])
+                            : patch[key];
+            }
+        }
+        if (typeof saveSettings === 'function') {
+            try {
+                await saveSettings();
+            } catch {
+                persistSettings();
+            }
+        } else {
+            persistSettings();
+        }
+        if (typeof jQuery !== 'undefined' && jQuery('#eg_panel_root')?.length) {
+            jQuery('#eg_enabled').prop('checked', Boolean(s.enabled));
+            jQuery('#eg_show_haro').prop('checked', s.showHaroFab !== false);
+            jQuery('#eg_debug').prop('checked', Boolean(s.debugLog));
+            jQuery('#eg_speaker_mode').val(s.speakerMode);
+            jQuery('#eg_speaker').val(s.activeSpeaker).prop('hidden', s.speakerMode !== 'manual');
+            jQuery('#eg_topk').val(s.topK);
+            uiHooks.syncSidebarAppearance(s);
+        }
+        if (!wasAutoHide && s.autoHideCoveredFloors) {
+            await syncGhostHiddenFloors(getContext());
+        }
+        uiHooks.updateStatus();
+        return { ...s };
+    },
+    toggleBackground() {
+        const s=getSettings();
+        s.pauseBackground=!s.pauseBackground;
+        saveSettingsDebounced();
+        traceFlow(s.pauseBackground?'paused':'running',-1);
+        syncHaroBridgeState();
+        if (!s.pauseBackground) resumeRecovery();
+        refreshMemoryPanel();
+        return s.pauseBackground;
+    },
+    retrySilentFailures(onlyFloor=null) {
+        const ctx = getContext();
+        const s = getSettings();
+        const canExtract = s.realtimeBuildMode !== 'inline' && (s.summaryApi?.mode || 'tavern') !== 'tavern';
+        if (!s.enabled || (!canExtract && ![...buildState.failedSilentJobs.values()].some(job=>
+            job.code==='saveFailed' && silentFailureMatches(ctx,job)))) {
+            throw Error('请启用哈罗，配置副接口并选择混合或纯后台建图');
+        }
+        let count = 0;
+        for (const [key, job] of [...buildState.failedSilentJobs]) {
+            if (job.chatId !== storeState.activeGraphChatId || job.chatId !== ctx?.chatId) continue;
+            if (onlyFloor!==null && job.floor!==onlyFloor) continue;
+            const saveOnly=job.code==='saveFailed' && matchesTurn(realtimeEventAt(graph,job.floor),job);
+            if (!saveOnly && !canExtract) continue;
+            buildState.failedSilentJobs.delete(key);
+            if (!silentFailureMatches(ctx, job)) continue;
+            if (saveOnly) {
+                count++;
+                void enqueueGraphWrite(ctx.chatId,async()=>{
+                    if (!silentFailureMatches(getContext(),job)) return;
+                    storeState.activeWriteContext.floor=job.floor;
+                    if (await persistCurrentGraph(job.chatId)) traceFlow('resumeSave',job.floor);
+                }).catch(()=>recordSilentFailure(job,'本地图谱保存失败',null,{stage:'save'}));
+                continue;
+            }
+            buildState.connectionHold=null;
+            enqueueSilentTurnExtraction(job.chatId, job.floor, job.stamp, undefined, true);
+            count++;
+        }
+        refreshMemoryPanel();
+        return count;
+    },
+    async inspectTransam() {
+        const ctx = getContext(), id = ctx?.chatId, name = summaryBook(ctx || {});
+        if (!id || id !== storeState.activeGraphChatId) throw Error('当前聊天尚未载入');
+        const taPresence = detectTransAmPresence(ctx, globalThis);
+        const blockingHiddenFloors = taPresence.detected ? findHaroHiddenBlockingTransAm(ctx?.chat) : [];
+        const audit = auditMemory(graph);
+        const graphAudit = {
+            totals: audit.totals,
+            issues: audit.issues,
+            conflicts: audit.conflicts,
+            stateEvolutions: audit.stateEvolutions,
+            duplicates: audit.duplicates
+        };
+        if (!name) {
+            const baseReport = {
+                book: '',
+                noBook: true,
+                detected: taPresence.detected,
+                patched: taPresence.patched,
+                kernel: taPresence.kernel,
+                activeTier: taPresence.activeTier,
+                presetVersion: taPresence.presetVersion,
+                coordinated: transamWindowCoordinated(ctx),
+                historyFloors: taPresence.historyFloors,
+                blockingHiddenFloors,
+                validSources: 0,
+                units: 0,
+                converted: 0,
+                backfillConverted: 0,
+                realtimeCovered: 0,
+                pending: 0,
+                gapFloors: [],
+                emptyRealtimeFloors: [],
+                stale: 0,
+                stalePersonalRepair: 0,
+                partial: 0,
+                graphAudit,
+                note: '当前聊天尚未生成或绑定三红总结书，已刷新三红基础联动状态与图谱健康摘要。'
+            };
+            archiveState.transamReport = { ...baseReport, chatId: id };
+            refreshMemoryPanel();
+            return baseReport;
+        }
+        if (typeof ctx.loadWorldInfo !== 'function') {
+            throw Error('当前酒馆环境不支持读取总结世界书');
+        }
+        const pendingSnapshot = archiveState.pendingTransamSync?.chatId === id ? archiveState.pendingTransamSync : null;
+        const book = await ctx.loadWorldInfo(name);
+        const liveCtx = getContext() || {};
+        if (!book || currentChatId() !== id || summaryBook(liveCtx) !== name) {
+            throw Error('总结书不可用或聊天已切换');
+        }
+        const report = inspectTransamArchive(liveCtx, name, book, graph, {
+            haroFollowups: getSettings().enabled && detectTransAmPresence(liveCtx, globalThis).patched,
+            requireKnowledge: true,
+            storyFilter: currentStoryFilter(getSettings())
+        });
+        report.graphAudit = graphAudit;
+        // P2 #7: 异步读完总结书后重新检查三红忙碌态，且仅在未到达更新提醒且该提醒对应批次确已被本次总结书核验时，才自动消掉提醒横幅与红点
+        const postPresence = detectTransAmPresence(liveCtx, globalThis);
+        report.kernel = postPresence.kernel;
+        archiveState.transamReport = { ...report, chatId: id };
+        const verifiedBatches = Array.isArray(report.verifiedBatches) ? report.verifiedBatches : [];
+        const snapshotBatchVerified = !pendingSnapshot?.batch || verifiedBatches.includes(pendingSnapshot.batch);
+        if (
+            pendingSnapshot &&
+            archiveState.pendingTransamSync === pendingSnapshot &&
+            !postPresence.busy &&
+            report.units > 0 && report.converted + report.noFactsUnits === report.units && !report.gapFloors?.length &&
+            report.pending === 0 &&
+            report.stale === 0 &&
+            (report.partial || 0) === 0 &&
+            snapshotBatchVerified
+        ) {
+            archiveState.pendingTransamSync = null;
+            syncHaroBridgeState();
+            uiHooks.syncHaroFab();
+        }
+        refreshMemoryPanel();
+        return report;
+    },
+    async syncTransam() {
+        if(archiveState.backfillJob)throw Error('请先停止当前记忆任务');
+        const ctx = getContext();
+        if(!summaryBook(ctx||{}))throw Error('未发现三红总结书');
+        if (detectTransAmPresence(ctx, globalThis).busy) {
+            const report = await wandActions.inspectTransam();
+            return { ...report, syncOutcome: 'busy', syncCompleted: 0 };
+        }
+        const chatId = ctx.chatId;
+        const book = summaryBook(ctx);
+        const snapshot = archiveState.pendingTransamSync?.chatId === chatId ? archiveState.pendingTransamSync : null;
+        const verified = report => report.units > 0 && report.converted + report.noFactsUnits === report.units && !report.gapFloors?.length &&
+            !report.pending && !report.stale && !report.partial &&
+            (!snapshot?.batch || report.verifiedBatches?.includes(snapshot.batch)) &&
+            archiveState.pendingTransamSync?.chatId !== chatId && !detectTransAmPresence(getContext(), globalThis).busy;
+        const before = await wandActions.inspectTransam();
+        if (!before.units || (!before.pending && !before.stale && !before.partial && !before.gapFloors?.length)) {
+            const inputOnly = !before.units && before.inputOnlyUnits > 0 && !before.stale;
+            const syncOutcome = inputOnly ? 'input_only' : !verified(before) ? 'unverified' :
+                before.noFactsUnits ? 'no_new_facts' : 'already_covered';
+            if (currentChatId() === chatId && !archiveState.backfillJob && syncOutcome !== 'unverified') {
+                archiveState.lastBackfillDiagnostics = null;
+                setMemoryProgress(inputOnly ? '归档仅含用户输入，无需单独回填' : '三红归档无需重复回填');
+            }
+            return { ...before, syncOutcome, syncCompleted: 0 };
+        }
+        const res = await startBackfill('transam_gaps');
+        if (currentChatId() !== chatId || summaryBook(getContext()) !== book) {
+            return { ...before, syncOutcome: 'aborted', syncCompleted: 0 };
+        }
+        const report = await wandActions.inspectTransam();
+        const syncOutcome = res?.skippedBusy ? 'busy' : res?.aborted ? 'aborted'
+            : res?.succeeded && verified(report) ? (res.completed > 0 ? 'synced' : report.noFactsUnits ? 'no_new_facts' : 'already_covered') : 'unverified';
+        return { ...report, syncOutcome, syncCompleted: Number(res?.completed) || 0 };
+    },
+    dismissPendingSync() {
+        archiveState.pendingTransamSync = null;
+        syncHaroBridgeState();
+        refreshMemoryPanel();
+        uiHooks.syncHaroFab();
+        return true;
+    },
+    dismissInvalidatedBatches() {
+        const cid = currentChatId();
+        archiveState.invalidatedTransamBatches = archiveState.invalidatedTransamBatches.filter(b => b.chatId !== cid);
+        syncHaroBridgeState();
+        refreshMemoryPanel();
+        return true;
+    },
+    async releaseBlockingHaroHiddenFloors() {
+        const ctx = getContext();
+        const rawChat = ctx?.chat;
+        const floors = findHaroHiddenBlockingTransAm(rawChat);
+        if (!floors.length) return { releasedCount: 0, message: '没有阻塞三红大总结的哈罗隐藏楼层。' };
+        const released = restoreGhostHiddenFloors(rawChat, { floorIndices: floors, updateDom: setDomMessageGhost });
+        if (released.length && typeof ctx?.saveChat === 'function') {
+            await ctx.saveChat();
+        }
+        syncHaroBridgeState();
+        recordMemoryOp(currentChatId(), {
+            opType: 'release_ghost',
+            title: '释放阻塞三红的隐藏楼层',
+            summary: `已释放 ${released.length} 个哈罗小幽灵楼层`,
+            stats: { releasedCount: released.length }
+        });
+        uiHooks.updateStatus();
+        return { releasedCount: released.length, floors: released, message: `已释放 ${released.length} 个阻塞三红大总结的哈罗隐藏楼层。` };
+    },
+    inspectPersona({specialOnly = false, profileOnly = false} = {}) {
+        const ctx = getContext();
+        const persona = bindCurrentPersona(ctx);
+        if (!persona) return null;
+        const desc = ctx.powerUserSettings?.persona_description ?? ctx.personaDescription;
+        const description = typeof desc === 'string' ? desc : '';
+        const card=currentPersonaProfile(persona);
+        const profile=Object.fromEntries(card.entries.map(item=>[item.key,item.value]));
+        const lastFloor=(ctx.chat?.length||0)-1;
+        const pending=[...buildState.failedSilentJobs.values(),...buildState.silentExtractJobs.values(),...buildState.deferredSilentJobs.values()]
+            .filter(r=>r.chatId===ctx.chatId && Number.isInteger(r.floor)).map(r=>r.floor);
+        const stamp=relationStamp(ctx);
+        return {...(profileOnly ? {id:persona.id,name:persona.name,description,relations:currentRelations(graph,persona.id)}
+                : personaDetails(graph,description,{specialOnly})),
+            stamp,profile,fields:card.entries,changes:card.history,
+            ...(profileOnly && profileProgress(ctx,stamp,pending)),
+            unsaved:storeState.unsavedGraph===ctx.chatId,
+            legacyCount:persona.knowledge.size, pending:pending.length?Math.min(...pending):null,lastFloor};
+    },
+    async editPersonaField(id,key,value,stamp) {
+        const cid=currentChatId();
+        if (!cid || cid!==storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(cid,async()=>{
+            const ctx=getContext();
+            if (ctx?.chatId!==cid || !id || bindCurrentPersona(ctx)?.id!==id || archiveState.backfillJob || relationStamp(ctx)!==stamp) return false;
+            const floor=Math.max(0,ctx.chat.length-1);
+            const p=graph.personas.get(id), prior=p.edits;
+            if (!graph.editPersonaProfile(id,key,value,floor)) return false;
+            try { await persistCurrentGraph(cid); }
+            catch(e) { p.edits=prior; graph.graphVersion++; throw e; }
+            recordMemoryOp(cid,{opType:'profile',floor,title:value===null?'档案已恢复自动更新':'档案字段已锁定'});
+            return true;
+        });
+    },
+    inspectRelations({asOf = null} = {}) {
+        const ctx = getContext();
+        if (!ctx?.chatId || ctx.chatId !== storeState.activeGraphChatId) return null;
+        bindCurrentPersona(ctx);
+        return relationView(graph,{chatId:ctx.chatId, maxFloor:Math.max(0,(ctx.chat?.length || 0)-1),
+            asOf, stamp:relationStamp(ctx)});
+    },
+    inspectMatrix(limit = 40, options = {}) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId) return null;
+        const maxFloor = Math.max(0, (getContext()?.chat?.length || 0) - 1);
+        bindCurrentPersona(getContext());
+        return graph.knowledgeView({chatId, maxFloor, asOf:options.asOf,
+            log:options.asOf == null ? wandActions.getMatrixLogState?.() : null}).page(limit, options);
+    },
+    inspectKnowledge(npcId, factId, asOf = null) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId) return null;
+        const maxFloor = Math.max(0, (getContext()?.chat?.length || 0) - 1);
+        bindCurrentPersona(getContext());
+        return graph.knowledgeView({chatId, maxFloor, asOf,
+            log:asOf == null ? wandActions.getMatrixLogState?.() : null}).inspect(npcId, factId);
+    },
+    inspectNpc(npcId, { forMemoryList = false } = {}) {
+        const firstActiveNpc = Array.from(graph.npcs.keys()).find(id => !graph.isNpcArchived?.(id)) || graph.npcs.keys().next().value || '';
+        const target = npcId || resolveActiveNpc() || firstActiveNpc;
+        if (!target) return { npcId: '', name: '', aliases: [], abilities: [], items: [], unauthorizedSecretCount: 0 };
+        const resolved = graph.resolveNpcId(target);
+        const npcObj = graph.npcs.get(resolved);
+        const edges = graph.knowledgeEdges.get(resolved) || new Map();
+        const counts = graph.getRecallCounts(resolved);
+        const items = [];
+        for (const [fid, stored] of edges) {
+            const fact = graph.facts.get(fid);
+            if (!fact) continue;
+            const event = graph.events.get(fact.eventId);
+            const eligible = graph._evidenceAt(resolved, fid);
+            const edge = eligible || stored;
+            items.push({
+                factId: fact.id,
+                recallCount: counts.get(fid) || 0,
+                shortId: fact.shortId || fact.id,
+                messageId: fact.messageId,
+                orderIndex: Number.isInteger(fact.orderIndex) ? fact.orderIndex : 0,
+                storyTime: graph.normalizeStoryTime(fact.timestamp),
+                repairSource: event?.npcRepair || null,
+                status: !eligible && !stored.forgotten && !fact.authorRevoked?.includes(resolved)
+                    ? 'invalid' : graph.knowledgeStatus(resolved, fact, edge),
+                sourceStamp: event?.floorStamp || event?.backfill?.stamp || event?.npcRepair?.stamp,
+                swipe: event?.swipe,
+                content: fact.content,
+                distortedContent: edge.distortedContent || null,
+                isSecret: Boolean(fact.isSecret),
+                isCore: Boolean(fact.isCore),
+                entities: Array.isArray(fact.entities) ? [...fact.entities] : [],
+                keywords: Array.isArray(fact.keywords) ? [...fact.keywords] : [],
+                sourceType: edge.sourceType,
+                sourceNpc: edge.sourceNpc || null,
+                learnedAtMsg: edge.learnedAtMsg,
+                conflictRumor: edge.conflictRumor || null
+            });
+        }
+        // The list applies its own ordering after filtering. Only the full
+        // inspector needs a count of secrets outside this person's evidence.
+        let unauthorizedSecretCount;
+        if (!forMemoryList) {
+            unauthorizedSecretCount = 0;
+            items.sort((a, b) => (b.messageId - a.messageId) || ((b.orderIndex ?? 0) - (a.orderIndex ?? 0)) || (b.learnedAtMsg - a.learnedAtMsg));
+            for (const fact of graph.facts.values()) {
+                if (!fact.isSecret || graph.isFactSourceDeleted(fact)) continue;
+                const edge = graph._evidenceAt(resolved, fact.id);
+                if (!edge || edge.forgotten || edge.distortedContent || edge.learnedAtMsg > fact.messageId) unauthorizedSecretCount++;
+            }
+        }
+        const aliasInfo = typeof graph.inspectNpcAliases === 'function'
+            ? graph.inspectNpcAliases(resolved)
+            : { aliasMeta: [], aliasCandidates: [] };
+        return {
+            npcId: resolved,
+            name: npcObj?.name || resolved,
+            aliases: npcObj?.aliases || [],
+            aliasMeta: aliasInfo.aliasMeta,
+            aliasCandidates: aliasInfo.aliasCandidates,
+            abilities: npcObj?.abilities || [],
+            profile: typeof graph.getNpcProfile === 'function' ? graph.getNpcProfile(resolved) : null,
+            relations: graph.activePersonaId ? currentRelations(graph,resolved) : graph.getNpcRelations?.(resolved) || [],
+            roleStates: graph.roleStatesAt?.(resolved, Math.max(0, (getContext()?.chat?.length || 1) - 1), true) || [],
+            threads: listNpcThreads(graph,resolved,Math.max(0,(getContext()?.chat?.length || 0)-1)),
+            commitments: typeof graph.listCommitments === 'function' ? graph.listCommitments({ npcId: resolved }) : [],
+            chapters: typeof graph.getNpcChapters === 'function' ? graph.getNpcChapters(resolved) : [],
+            items,
+            ...(!forMemoryList && { unauthorizedSecretCount })
+        };
+    },
+    async consolidateNpcChapters(npcId, { useLlm = true, minFactsPerChapter = 20, keepRecentFloors = 30 } = {}) {
+        return manualTask('chapter',graph.resolveNpcId(npcId),[useLlm,minFactsPerChapter,keepRecentFloors],
+            (signal,valid)=>consolidateChapters(npcId,{useLlm,minFactsPerChapter,keepRecentFloors},signal,valid));
+    },
+    async deleteNpcChapter(npcId, chapterId) {
+        const chatId = currentChatId();
+        if (!npcId || !chapterId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.deleteNpcChapter(npcId, chapterId);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                uiHooks.updateStatus();
+            }
+            return ok;
+        });
+    },
+    async saveNpcRelation(fromNpc, targetName, patch = {}, stamp = null) {
+        return writeRelation(fromNpc,targetName,patch,stamp);
+    },
+    async deleteNpcRelation(fromNpc, targetName, stamp = null) {
+        return writeRelation(fromNpc,targetName,null,stamp);
+    },
+    async saveRoleState(npcId, patch = {}) {
+        const ctx = getContext();
+        const chatId = currentChatId();
+        const floor = (ctx?.chat?.length || 0) - 1;
+        if (!npcId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob || floor < 0) return false;
+        const stamp = floorStamp(ctx.chat[floor]);
+        const swipe = ctx.chat[floor].swipe_id ?? 0;
+        return enqueueGraphWrite(chatId, async () => {
+            const live = getContext();
+            if (archiveState.backfillJob || chatId !== currentChatId() || chatId !== storeState.activeGraphChatId ||
+                live?.chat?.length !== floor + 1 || floorStamp(live.chat[floor]) !== stamp ||
+                (live.chat[floor].swipe_id ?? 0) !== swipe || !graph.npcs.has(npcId)) return false;
+            const ok = graph.updateRoleState(npcId, patch, { floor });
+            if (!ok) return false;
+            await persistCurrentGraph(chatId);
+            recordMemoryOp(chatId, { opType:'npc_profile', floor,
+                title: (patch.action === 'resolve' ? '结束心境 · ' : '更新心境 · ') + npcId });
+            uiHooks.updateStatus();
+            return true;
+        });
+    },
+    commitmentStamp() { return relationStamp(getContext()); },
+    listCommitments(opts = {}) {
+        return typeof graph.listCommitments === 'function' ? graph.listCommitments(opts) : [];
+    },
+    async addCommitment(opts = {}) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) throw Error('请先打开聊天并结束记忆任务');
+        return enqueueGraphWrite(chatId, async () => {
+            const ctx = getContext();
+            const floor = Array.isArray(ctx?.chat) && ctx.chat.length ? Math.max(0, ctx.chat.length - 1) : 0;
+            const added = graph.addCommitment({...opts, createdAtMsg:floor, source:'manual',
+                createdStoryTime:graph.calendarAt(floor,usesTransAmCalendar())});
+            if (!added) throw Error('请填写约定内容并指定至少一位知情角色');
+            await persistCurrentGraph(chatId);
+            recordMemoryOp(chatId, {
+                opType: 'commitment',
+                floor,
+                title: `新增约定/伏笔 · ${added.knowers.map(id=>graph.personas?.has(id)?graph.personaLabel(id):id).join('、')}`,
+                summary: added.content.slice(0, 70)
+            });
+            uiHooks.updateStatus();
+            return added;
+        });
+    },
+    async resolveCommitment(commitmentId, status = 'fulfilled', patch = {}, npcId = '') {
+        const chatId = currentChatId();
+        if (!commitmentId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ctx = getContext();
+            const floor = Array.isArray(ctx?.chat) && ctx.chat.length ? Math.max(0, ctx.chat.length - 1) : null;
+            const own = graph.listCommitments({npcId,atFloor:floor}).find(c=>c.id===commitmentId);
+            if (!own || (npcId?.startsWith('@user:') && npcId !== graph.activePersonaId)) return false;
+            const update = {...patch};
+            if (update.triggerTime !== undefined && update.triggerTime !== own.triggerTime) {
+                update.createdStoryTime = graph.calendarAt(floor,usesTransAmCalendar());
+            }
+            const ok = graph.resolveCommitment(commitmentId, {
+                status,floor,knowers:npcId ? [npcId] : null,patch:update,source:'manual'
+            });
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'commitment',
+                    floor,
+                    title: ({cancelled:'约定已作废',fulfilled:'约定已兑现',breached:'已失约',
+                        partial:'约定部分履行',progress:'约定进行中'})[status] || '更新约定',
+                    summary: graph.commitments.get(commitmentId)?.content?.slice(0, 70) || commitmentId
+                });
+                uiHooks.updateStatus();
+            }
+            return ok;
+        });
+    },
+    async applyJudgeFeedbackForLog(logId) {
+        const cid = currentChatId();
+        if (!cid || !memoryLogStore) throw Error('当前聊天尚未载入');
+        const entry = memoryLogStore.getEntry(cid, logId);
+        if (!entry || entry.kind !== 'recall') throw Error('未找到对应的召回日志条目');
+        return applyFeedbackFromRecallEntry(cid, entry, { source: 'manual' });
+    },
+    async clearEdgeFeedback(npcId, factId) {
+        const chatId = currentChatId();
+        if (!npcId || !factId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.clearEdgeFeedback(npcId, factId);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                uiHooks.updateStatus();
+            }
+            return ok;
+        });
+    },
+    async runRecallPlayground(opts = {}) {
+        const cid = currentChatId();
+        if (!cid || cid !== storeState.activeGraphChatId) throw Error('当前聊天图谱尚未载入');
+        const ctx = getContext();
+        const rawChat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+        const s = getSettings();
+        const queryText = String(opts.queryText || '').trim();
+        const currentLocation = String(opts.currentLocation || '').trim() || inferLatestSceneLocation(rawChat, rawChat.length);
+        const topK = normalizeTopK(Number(opts.topK) || s.topK);
+        const maxPromptChars = Math.max(400, Math.min(20000, Number(opts.maxPromptChars) || Number(s.maxPromptChars) || 3200));
+        const recallOpts = {...s.recallV2, autoCommitments:s.autoCommitments, commitmentCooldown:s.commitmentCooldown};
+        const isSceneMode = Boolean(opts.isSceneMode);
+        const t0 = nowMs();
+
+        if (isSceneMode) {
+            const manual = Array.isArray(opts.sceneNpcs) && opts.sceneNpcs.length;
+            const observed = manual ? opts.sceneNpcs.map(n => graph.resolveNpcId(n)).filter(n => n && graph.npcs.has(n) && !graph.isNpcArchived?.(n))
+                : resolveLatestObservedPresence(rawChat, rawChat.length);
+            const pick = resolveSceneNpcs(rawChat, { maxFloor: rawChat.length, queryText, turnText: queryText, observedPresent: observed });
+            const requested = manual ? observed : pick.sceneNpcs;
+            const focusNpcs = pick.focusNpcs.filter(id => requested.includes(id));
+            const outDetails = [];
+            const outMerged = [];
+            const outInjected = new Map();
+            const wokenCommitments = [];
+            const prompt = await graph.buildSceneEpistemicPrompt(requested, rawChat.length, queryText, {
+                presetCalendar: usesTransAmCalendar(),
+                topK,
+                maxPromptChars,
+                recallOptions: recallOpts,
+                presentNpcs: observed,
+                focusNpcs,
+                currentLocation,
+                outInjectedByNpc: outInjected,
+                outCommitmentReminders:wokenCommitments,
+                outRecallDetails: outDetails,
+                outSceneMerged: outMerged
+            });
+            return {
+                ok: true,
+                isSceneMode: true,
+                sceneNpcs: requested,
+                focusNpcs,
+                currentLocation,
+                prompt,
+                items: outMerged.map(recallDisplayItem),
+                wokenCommitments,
+                elapsedMs: Math.round(Math.max(0, nowMs() - t0))
+            };
+        }
+
+        const firstActiveNpc = Array.from(graph.npcs.keys()).find(id => !graph.isNpcArchived?.(id)) || '';
+        const rawSpeaker = String(opts.speaker || '').trim() || resolveActiveNpc() || firstActiveNpc;
+        const resolvedNpc = graph.resolveNpcId(rawSpeaker);
+        if (!resolvedNpc || !graph.npcs.has(resolvedNpc) || graph.isNpcArchived?.(resolvedNpc)) {
+            throw Error('请先选择有效的活跃测试角色');
+        }
+        const presentNpcs = Array.isArray(opts.presentNpcs) && opts.presentNpcs.length
+            ? opts.presentNpcs.map(n => graph.resolveNpcId(n)).filter(n => n && !graph.isNpcArchived?.(n))
+            : resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, rawChat.length);
+        const meta = {};
+        const res = await graph.retrieveContextForNpc({
+            npcId: resolvedNpc,
+            queryText,
+            currentMsgId: rawChat.length,
+            topK,
+            queryContext: { presentNpcs },
+            recallOptions: recallOpts,
+            outMeta: meta
+        });
+        const emitted = [];
+        const wokenCommitments = [];
+        const prompt = graph.buildEpistemicPrompt({
+            outCommitmentReminders:wokenCommitments,
+            npcId: resolvedNpc,
+            activeFacts: res.activeFacts,
+            coreFacts: res.coreFacts,
+            historicalFacts: res.historicalFacts,
+            maxPromptChars,
+            recallOptions: recallOpts,
+            outEmittedFacts: emitted,
+            presetCalendar: usesTransAmCalendar(),
+            queryText,
+            queryContext: { presentNpcs, queryText, currentLocation, currentMsgId: rawChat.length }
+        });
+        const emittedSet = new Set(emitted.map(f => f.factId));
+        const items = (res.activeFacts || []).map(it => ({ ...it, npcId: resolvedNpc, emitted: emittedSet.has(it.factId) }));
+        return {
+            ok: true,
+            isSceneMode: false,
+            speaker: resolvedNpc,
+            currentLocation,
+            prompt,
+            items: items.map(recallDisplayItem),
+            runnerUpCandidates: meta.runnerUpCandidates || [],
+            wokenCommitments,
+            relations: graph.activePersonaId ? currentRelations(graph,resolvedNpc) : graph.getNpcRelations(resolvedNpc),
+            profile: graph.getNpcProfile(resolvedNpc),
+            elapsedMs: Math.round(Math.max(0, nowMs() - t0))
+        };
+    },
+    inspectNpcProfileHistory(npcId) {
+        const ctx = getContext();
+        if (!ctx?.chatId || ctx.chatId !== storeState.activeGraphChatId || !graph.npcs.has(npcId)) return null;
+        const floor = Math.max(0, (ctx.chat?.length || 0) - 1);
+        const row = ctx.chat?.[floor];
+        return {
+            ...graph.getNpcProfileHistory(npcId),
+            floor, chatId: ctx.chatId, stamp: floorIdentity(row), swipe: row?.swipe_id ?? 0
+        };
+    },
+    async saveNpcProfile(npcId, profilePatch = {}) {
+        const chatId = currentChatId();
+        if (!npcId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        const { __profileEdit: edit, ...fields } = profilePatch;
+        if (edit && (edit.chatId !== chatId || edit.npcId !== npcId)) return false;
+        const allHistory = edit?.scope === 'all';
+        const floor = Math.max(0, (getContext()?.chat?.length || 0) - 1);
+        return enqueueGraphWrite(chatId, async () => {
+            if (archiveState.backfillJob || !graph.npcs.has(npcId)) return false;
+            const chat = getContext()?.chat;
+            const row = chat?.[floor];
+            if (!allHistory && (Math.max(0, (chat?.length || 0) - 1) !== floor || (edit && (
+                edit.floor !== floor || edit.stamp !== floorIdentity(row) || edit.swipe !== (row?.swipe_id ?? 0)
+            )))) return false;
+            const current = graph.getNpcProfile(npcId);
+            if (edit && Object.keys(fields).some(key => current[key] !== edit.before?.[key])) return false;
+            const res = graph.updateNpcProfile(npcId, fields, {
+                floor: allHistory ? null : floor,
+                source: 'manual',
+                recordRevision: !allHistory
+            });
+            if (res?.changed) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'npc_profile',
+                    title: `编辑角色档案 · ${res.npcId}`,
+                    summary: allHistory ? '修正全部历史中的指定字段' : `从第 ${floor} 楼起生效`
+                });
+                uiHooks.updateStatus();
+            }
+            return Boolean(res?.npcId);
+        });
+    },
+    async allowProfileUpdate(id,key) {
+        const cid=currentChatId();
+        return enqueueGraphWrite(cid,async()=>{
+            const profile=graph.npcs.get(id)?.profile;
+            if (!profile || !graph.getNpcProfile(id).protectedFields.includes(key)) return false;
+            (profile.allowUpdates ??= []).push(key);
+            profile.loreSeeded=false;
+            profile.loreStatus='waiting';
+            graph.graphVersion++;
+            return persistCurrentGraph(cid);
+        });
+    },
+    async seedNpcProfileFromLore(npcId) {
+        const chatId = currentChatId();
+        if (!npcId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) {
+            throw Error('请先打开聊天并结束正在运行的记忆任务');
+        }
+        const ctx = getContext();
+        const floorIndex = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat.length - 1 : 0;
+        return manualTask('profiles',npcId,floorIndex,signal=>
+            syncNpcProfileFromLore(chatId,npcId,{floorIndex,force:true,signal}));
+    },
+    async updateFact(factId, patch = {}) {
+        const chatId = currentChatId();
+        if (!factId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const fact = graph.resolveFactRef(factId);
+            const original = fact?.content;
+            const ok = graph.updateFact(factId, patch);
+            if (ok) {
+                if (fact) fact.authorOriginalContent ??= original;
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'fact_edit',
+                    title: `精修记忆 · ${factId}`,
+                    summary: typeof patch.content === 'string' ? patch.content.slice(0, 60) : '已更新秘密标记或时间'
+                });
+                uiHooks.updateStatus();
+            }
+            return ok;
+        });
+    },
+    async toggleFactCore(factId, isCore) {
+        const chatId = currentChatId();
+        if (!factId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return { ok: false, isCore: false };
+        return enqueueGraphWrite(chatId, async () => {
+            const fact = graph.resolveFactRef(factId);
+            if (!fact) return { ok: false, isCore: false };
+            const nextCore = isCore === undefined ? !fact.isCore : Boolean(isCore);
+            const ok = graph.setFactCore(fact.id, nextCore);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'fact_core',
+                    title: `${nextCore ? '标为核心记忆' : '取消核心记忆'} · ${fact.shortId || fact.id}`,
+                    summary: String(fact.content || '').slice(0, 60)
+                });
+                uiHooks.updateStatus();
+            }
+            return { ok, factId: fact.id, isCore: ok ? nextCore : Boolean(fact.isCore) };
+        });
+    },
+    async editFactAndNpcEdge(factId, npcId, patch = {}) {
+        const chatId = currentChatId();
+        if (!factId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return { ok: false, changed: false };
+        return enqueueGraphWrite(chatId, async () => {
+            const fact = graph.resolveFactRef(factId);
+            const original = fact?.content;
+            const res = graph.editFactAndNpcEdge(factId, npcId, patch);
+            if (res?.changed) {
+                if (fact) fact.authorOriginalContent ??= original;
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'fact_edit',
+                    title: `精修记忆 · ${factId}`,
+                    summary: typeof patch.content === 'string' ? patch.content.slice(0, 60) : '已更新事实与角色认知边'
+                });
+                uiHooks.updateStatus();
+            }
+            return res;
+        });
+    },
+    async addManualFact(opts = {}) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) throw Error('请先打开聊天并结束记忆任务');
+        return enqueueGraphWrite(chatId, async () => {
+            const ctx = getContext();
+            const defaultFloor = Array.isArray(ctx?.chat) && ctx.chat.length ? Math.max(0, ctx.chat.length - 1) : 0;
+            const res = graph.addManualFact({ messageId: defaultFloor, ...opts });
+            await persistCurrentGraph(chatId);
+            recordMemoryOp(chatId, {
+                opType: 'fact_add',
+                floor: Number.isInteger(Number(opts.messageId)) ? Number(opts.messageId) : defaultFloor,
+                title: `手动添加记忆 · ${res.shortId}`,
+                summary: String(opts.content || '').slice(0, 60)
+            });
+            uiHooks.updateStatus();
+            return res;
+        });
+    },
+    async grantManualKnowledge(npcId, factId, opts = {}) {
+        const chatId = currentChatId();
+        if (!npcId || !factId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.grantManualKnowledge(npcId, factId, opts);
+            if (ok) {
+                const date = opts.learnedAtMsg != null && opts.learnedAtMsg !== ''
+                    ? Number(opts.learnedAtMsg) : graph.knowledgeAt(npcId, factId)?.learnedAtMsg;
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'tell',
+                    floor: Number.isInteger(date) ? date : null,
+                    title: `手动授予知情 · ${npcId}`,
+                    summary: `已为「${npcId}」设置知情权限（${opts.sourceType || 'WITNESS'}）`
+                });
+                uiHooks.updateStatus();
+            }
+            return ok;
+        });
+    },
+    beliefsFor(npcId, factId, maxFloor = Infinity) {
+        return storeState.activeGraphChatId && currentChatId() === storeState.activeGraphChatId
+            ? graph.beliefsFor(npcId, factId, maxFloor) : [];
+    },
+    async setBelief(npcId, factId, { targetNpcId, stance, evidence, observedAtMsg } = {}) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        const floor = observedAtMsg ?? (getContext()?.chat?.length ?? 0) - 1;
+        const row = getContext()?.chat?.[floor];
+        if (!row) return false;
+        const stamp = floorStamp(row);
+        const swipe = row.swipe_id ?? 0;
+        return enqueueGraphWrite(chatId, async () => {
+            const live = getContext()?.chat?.[floor];
+            if (chatId !== currentChatId() || chatId !== storeState.activeGraphChatId || archiveState.backfillJob ||
+                !live || floorStamp(live) !== stamp || (live.swipe_id ?? 0) !== swipe) return false;
+            const ok = graph.recordBelief({ npcId, factId, targetNpcId, stance, evidence, observedAtMsg: floor, source: 'manual' });
+            if (!ok) return false;
+            await persistCurrentGraph(chatId);
+            recordMemoryOp(chatId, { opType: 'belief', floor,
+                title: stance === 'clear' ? '清除主观判断' : '更新主观判断', summary: npcId + ' → ' + targetNpcId });
+            uiHooks.updateStatus();
+            return true;
+        });
+    },
+    async resolveAuditDuplicate(keepFactId, dropFactId) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const keep = graph.resolveFactRef(keepFactId);
+            const drop = graph.resolveFactRef(dropFactId);
+            const ok = graph.resolveAuditDuplicate(keepFactId, dropFactId);
+            if (ok) {
+                const origin = graph.events.get(drop.eventId);
+                const owner = graph.events.get(keep.eventId);
+                if (origin?.backfill && owner?.backfill && origin !== owner &&
+                    JSON.stringify(origin.backfill.refs) === JSON.stringify(owner.backfill.refs)) {
+                    graph.events.set(origin.id, shareBackfillFact(origin, keep.id));
+                }
+                if (keep.authorRevoked?.length || drop.authorRevoked?.length) {
+                    keep.authorRevoked = [...new Set([...(keep.authorRevoked || []), ...(drop.authorRevoked || [])])];
+                    for (const id of keep.authorRevoked) graph.revokeKnowledge(id, keep.id);
+                }
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, { opType: 'fact_delete', title: '体检去重合并', summary: `已合并重复记忆 ${dropFactId} → ${keepFactId}` });
+                uiHooks.updateStatus();
+            }
+            return ok;
+        });
+    },
+    async resolveAuditConflict(newerFactId, olderFactId) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.resolveAuditConflict(newerFactId, olderFactId);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, { opType: 'fact_edit', title: '体检消解状态冲突', summary: `已将 ${newerFactId} 标记为覆盖 ${olderFactId} 的最新状态` });
+                uiHooks.updateStatus();
+            }
+            return ok;
+        });
+    },
+    async chainStateEvolution(factIds = []) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return { ok: false, changed: false, linkedCount: 0 };
+        return enqueueGraphWrite(chatId, async () => {
+            const res = graph.chainStateEvolution(factIds);
+            if (res?.changed) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, { opType: 'fact_edit', title: '体检串链历史状态', summary: `已按楼层顺序串链 ${res.linkedCount} 处历史状态演进` });
+                uiHooks.updateStatus();
+            }
+            return { ok: Boolean(res?.changed), ...res };
+        });
+    },
+    async chainAllStateEvolutions() {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return { ok: false, changed: false, linkedCount: 0 };
+        return enqueueGraphWrite(chatId, async () => {
+            // P2 #11: 使用无截断上限的全量演进分组，防止超过 100 组的老存档遗漏后续分组
+            const audit = auditMemory(graph, { maxItems: Infinity });
+            const groups = Array.isArray(audit?.stateEvolutions) ? audit.stateEvolutions : [];
+            const res = graph.chainAllStateEvolutions(groups);
+            if (res?.changed) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, { opType: 'fact_edit', title: '体检一键串链全部历史演进', summary: `已按时间顺序串链 ${groups.length} 组共 ${res.linkedCount} 处状态变更` });
+                uiHooks.updateStatus();
+            }
+            return { ok: Boolean(res?.changed), groupCount: groups.length, ...res };
+        });
+    },
+    async addNpc(name) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) throw Error('请先打开聊天并结束记忆任务');
+        return enqueueGraphWrite(chatId, async()=>{
+            const id=graph.addTrackedNpc(name);
+            if (!id) throw Error('角色添加失败');
+            await persistCurrentGraph(chatId);
+            recordMemoryOp(chatId, { opType: 'npc_add', title: `新增跟踪角色 · ${id}`, summary: `已登记角色「${id}」` });
+            uiHooks.updateStatus();
+            return id;
+        });
+    },
+    async deleteNpc(npcId) {
+        const chatId=currentChatId();
+        if (!chatId || chatId!==storeState.activeGraphChatId || archiveState.backfillJob) throw Error('请先打开聊天并结束记忆任务');
+        return enqueueGraphWrite(chatId, async()=>{
+            const ok=graph.removeNpc(npcId);
+            if(ok) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, { opType: 'npc_delete', title: `删除角色 · ${npcId}`, summary: `已移除角色「${npcId}」并加入排除自动登记名单` });
+            }
+            uiHooks.updateStatus();
+            return ok;
+        });
+    },
+    async archiveNpc(npcId) {
+        const chatId = currentChatId();
+        if (!npcId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) {
+            throw Error('请先打开聊天并结束当前记忆任务');
+        }
+        return enqueueGraphWrite(chatId, async () => {
+            if (currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) throw Error('当前聊天已切换，归档已取消');
+            const resolved = graph.archiveNpc(npcId);
+            if (!resolved) throw Error('未找到可移入背景的角色');
+            await persistCurrentGraph(chatId);
+            recordMemoryOp(chatId, { opType: 'npc_archive', title: `移入背景角色 · ${resolved}`, summary: `已将「${resolved}」移入背景区（保留历史与别名，可随时恢复）` });
+            uiHooks.updateStatus();
+            return { ok: true, chatId, npcId: resolved };
+        });
+    },
+    async restoreNpc(npcId) {
+        const chatId = currentChatId();
+        if (!npcId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) {
+            throw Error('请先打开聊天并结束当前记忆任务');
+        }
+        return enqueueGraphWrite(chatId, async () => {
+            if (currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) throw Error('当前聊天已切换，恢复已取消');
+            const resolved = graph.restoreNpc(npcId);
+            if (!resolved) throw Error('角色未在背景区或不存在');
+            await persistCurrentGraph(chatId);
+            recordMemoryOp(chatId, { opType: 'npc_restore', title: `恢复活跃角色 · ${resolved}`, summary: `已将「${resolved}」恢复到活跃角色列表` });
+            uiHooks.updateStatus();
+            return { ok: true, chatId, npcId: resolved };
+        });
+    },
+    listNarratorCandidates(chatId) {
+        const cid = chatId || currentChatId();
+        if (!cid || cid !== currentChatId() || cid !== storeState.activeGraphChatId) return [];
+        return typeof graph.listNarratorCandidates === 'function' ? graph.listNarratorCandidates() : [];
+    },
+    async setNarratorBackground(chatId, factId, enabled, secretConfirmed = false) {
+        const cid = chatId || currentChatId();
+        if (!cid || cid !== currentChatId() || cid !== storeState.activeGraphChatId) throw Error('聊天已切换，请重新打开旁白背景');
+        const saved = await enqueueGraphWrite(cid, async () => {
+            if (archiveState.backfillJob) throw Error('请等待当前回填完成');
+            const fact = graph.resolveFactRef(factId);
+            if (!fact) throw Error('这条事实已移除，请刷新列表');
+            if (enabled && fact.isSecret && !secretConfirmed) {
+                throw Error('请先确认将这条秘密用于旁白');
+            }
+            const next = graph.setNarratorBackground(fact.id, enabled, secretConfirmed);
+            await persistCurrentGraph(cid);
+            recordMemoryOp(cid, {
+                opType: 'narrator_bg',
+                title: next ? `设为旁白背景 · ${fact.shortId || fact.id}` : `取消旁白背景 · ${fact.shortId || fact.id}`,
+                summary: String(fact.content || '').slice(0, 80)
+            });
+            uiHooks.updateStatus();
+            return { ok: true, factId: fact.id, enabled: next };
+        });
+        if (!saved?.ok) throw Error('聊天已切换，请重新打开旁白背景');
+        refreshMemoryPanel();
+        return saved;
+    },
+    async saveNpcMeta(npcId, { aliases = [], abilities = [] } = {}) {
+        const chatId = currentChatId();
+        if (!npcId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const resolved = graph.registerNpc(npcId, npcId, []);
+            if (!resolved) return false;
+            const npcObj = graph.npcs.get(resolved);
+            if (npcObj) {
+                npcObj.aliases = Array.isArray(aliases) ? [...new Set(aliases.map(a => String(a).trim()).filter(Boolean))] : [];
+            }
+            graph.setAbilities(resolved, Array.isArray(abilities) ? abilities : []);
+            await persistCurrentGraph(chatId);
+            uiHooks.updateStatus();
+            return true;
+        });
+    },
+    async acceptAliasCandidate(npcId, alias) {
+        const chatId = currentChatId();
+        if (!npcId || !alias || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        if (typeof graph.acceptAliasCandidate !== 'function') return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.acceptAliasCandidate(npcId, alias);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'npc_alias',
+                    title: `采纳候选别名 · ${npcId}`,
+                    summary: `已将「${alias}」采纳为角色「${npcId}」的正式别名`
+                });
+                uiHooks.updateStatus();
+            }
+            return ok;
+        });
+    },
+    async rejectAliasCandidate(npcId, alias) {
+        const chatId = currentChatId();
+        if (!npcId || !alias || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        if (typeof graph.rejectAliasCandidate !== 'function') return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.rejectAliasCandidate(npcId, alias);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                uiHooks.updateStatus();
+            }
+            return ok;
+        });
+    },
+    mergeImpact(sourceNpcId, targetNpcId) {
+        return graph.mergeImpact(sourceNpcId, targetNpcId);
+    },
+    async mergeNpcs(sourceNpcId, targetNpcId, { keepSourceAsAlias = true } = {}) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) throw Error('请先打开聊天并结束记忆任务');
+        if (typeof graph.mergeNpcs !== 'function') throw Error('当前版本暂不支持合并角色');
+        return enqueueGraphWrite(chatId, async () => {
+            const res = graph.mergeNpcs(sourceNpcId, targetNpcId, { keepSourceAsAlias });
+            await persistCurrentGraph(chatId);
+            recordMemoryOp(chatId, {
+                opType: 'npc_merge',
+                title: `合并角色 · ${res.mergedFrom} → ${res.mergedInto}`,
+                summary: `已合并 ${res.movedEdges} 条认知边、${res.updatedEvents} 个事件${res.addedAlias ? `，并收编别名「${res.addedAlias}」` : ''}`
+            });
+            uiHooks.updateStatus();
+            return res;
+        });
+    },
+    async deleteFact(factId) {
+        const chatId = currentChatId();
+        if (!factId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const targetFact = graph.resolveFactRef(factId);
+            const ok = graph.removeFact(factId);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'fact_delete',
+                    floor: Number.isInteger(targetFact?.messageId) ? targetFact.messageId : null,
+                    title: `删除事实 · ${targetFact?.shortId || factId}`,
+                    summary: targetFact?.content || `已删除事实 ${factId}`
+                });
+            }
+            uiHooks.updateStatus();
+            return ok;
+        });
+    },
+    knowledgeImpact(npcId, factId) {
+        return graph.knowledgeImpact(npcId, factId);
+    },
+    async revokeNpcFact(npcId, factId, { mode = 'correct' } = {}) {
+        const chatId = currentChatId();
+        if (!npcId || !factId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const targetFact = graph.resolveFactRef(factId);
+            const floor = Math.max(0, (getContext()?.chat?.length || 0) - 1);
+            const ok = mode === 'forget'
+                ? graph.forgetKnowledge(npcId, factId, floor)
+                : mode === 'correct' && graph.revokeKnowledge(npcId, factId);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: mode === 'forget' ? 'fact_forget' : 'fact_revoke',
+                    floor: mode === 'forget' ? floor : (Number.isInteger(targetFact?.messageId) ? targetFact.messageId : null),
+                    title: `${mode === 'forget' ? '角色忘却' : '更正知情'} · ${npcId}`,
+                    summary: mode === 'forget'
+                        ? `「${npcId}」从第 ${floor} 楼起忘记 ${targetFact?.shortId || factId}`
+                        : `已撤销「${npcId}」对事实 ${targetFact?.shortId || factId} 的知情权限${targetFact?.content ? `：${targetFact.content}` : ''}`
+                });
+            }
+            uiHooks.updateStatus();
+            return ok;
+        });
+    },
+    bindLegacyVectors,
+    auditMemory() {
+        if (!currentChatId() || currentChatId() !== storeState.activeGraphChatId) throw Error('当前聊天图谱尚未载入');
+        return auditMemory(graph);
+    },
+    async exportUpgradeCopy() {
+        const cid=currentChatId();
+        if (!cid || storeState.activeGraphChatId!==cid || storeState.upgradeCopyChat!==cid) throw Error('当前聊天没有本机升级副本');
+        const before=await storage.upgradeCopy(cid,null,{read:true});
+        if (!before || cid!==currentChatId() || storeState.activeGraphChatId!==cid) throw Error('聊天已变化，未导出');
+        const old=new LongTermEpistemicGraph();
+        old.deserialize(before);
+        return {filename:'Haro-before-2.1.0.json',json:exportGraphJsonImpl(old,{includeEmbeddings:false})};
+    },
+    exportGraphFile({ includeEmbeddings = false } = {}) {
+        const ctx = getContext() || {};
+        const chatId = currentChatId() || 'epistemic-graph';
+        const isGroup = Boolean(ctx.groupId);
+        const groupObj = isGroup && Array.isArray(ctx.groups)
+            ? ctx.groups.find(g => g && g.id === ctx.groupId)
+            : null;
+        const groupName = groupObj?.name || ctx.name2 || '';
+        const charObj = !isGroup && Array.isArray(ctx.characters) && ctx.characterId != null
+            ? ctx.characters[ctx.characterId]
+            : null;
+        const characterName = charObj?.name || ctx.name2 || '';
+        const filename = typeof buildExportFilename === 'function'
+            ? buildExportFilename({ chatId, characterName, groupName, isGroup })
+            : `${chatId.replace(/[^A-Za-z0-9_.-]/g, '_')}.json`;
+        return {
+            filename,
+            json: exportGraphJson({ includeEmbeddings })
+        };
+    },
+    async importGraphFile(jsonText) {
+        if (archiveState.backfillJob) throw Error('回填期间不能导入图谱');
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId) throw Error('请先打开聊天');
+        const text = String(jsonText || '').trim();
+        if (!text) throw Error('导入内容为空');
+        const res = await enqueueGraphWrite(chatId, async () => {
+            const before = JSON.parse(JSON.stringify(graph.serialize()));
+            try {
+                const imported = await importGraphJson(text, graph);
+                if (!await persistCurrentGraph(chatId)) throw Error('当前聊天已切换，导入未保存');
+                return imported;
+            } catch (err) {
+                graph.deserialize(before);
+                throw err;
+            }
+        });
+        if (!res) throw Error('当前聊天已切换，导入已取消');
+        recordMemoryOp(chatId, {
+            opType: 'import',
+            title: '导入记忆图谱',
+            summary: `导入 ${res.npcs || 0} 位角色 / ${res.events || 0} 个事件 / ${res.facts || 0} 条事实 / ${res.edges || 0} 条认知边`,
+            stats: { npcs: res.npcs || 0, events: res.events || 0, facts: res.facts || 0, edges: res.edges || 0 }
+        });
+        uiHooks.updateStatus();
+        return res;
+    },
+    async clearGraph() {
+        if (archiveState.backfillJob) throw Error('回填期间不能清空图谱');
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId) throw Error('请先打开聊天');
+        let clearedFacts = 0;
+        await enqueueGraphWrite(chatId, async () => {
+            clearedFacts = graph.facts.size;
+            resetTurnQueue();
+            abortSilentJobsForChat(chatId);
+            buildState.interruptedTurns.clear();
+            buildState.staleInline.clear();
+            for (const [key,item] of buildState.failedSilentJobs) if (item.chatId===chatId) buildState.failedSilentJobs.delete(key);
+            try { globalThis.localStorage?.removeItem(receiptKey(chatId)); } catch { /* storage restricted */ }
+            graph.deserialize({});
+            await persistCurrentGraph(chatId);
+            await storage.upgradeCopy?.(chatId,null,{remove:true});
+            storeState.upgradeCopyChat='';
+            const ctx = getContext();
+            if (Array.isArray(ctx?.chat)) {
+                const restored = restoreGhostHiddenFloors(ctx.chat, { updateDom: setDomMessageGhost });
+                if (restored.length && typeof ctx.saveChat === 'function') {
+                    try { await ctx.saveChat(); } catch (err) { log('清空图谱后保存恢复楼层失败:', err); }
+                }
+            }
+        });
+        recordMemoryOp(chatId, {
+            opType: 'clear',
+            title: '清空当前聊天图谱',
+            summary: `已清空 ${clearedFacts} 条记忆并恢复插件隐藏楼层`,
+            stats: { clearedFacts }
+        });
+        uiHooks.updateStatus();
+        return true;
+    },
+    unhidePluginFloors: restorePluginHiddenFloors,
+    onPanelStateChange: open => {
+        uiHooks.syncHaroFab();
+        if (open) void checkLegacyFollowups();
+    },
+    async saveApis({ summary, analysis, vector, onlyKind = null }) {
+        if (archiveState.backfillJob) throw Error('请在当前记忆任务结束后保存连接');
+        const updates = {};
+        const drafts = [];
+        for (const [kind, draft] of [['summary', summary], ['analysis', analysis], ['vector', vector]]) {
+            if (!draft || (onlyKind && onlyKind !== kind)) continue;
+            const config = normalizeProviderConfig(kind, draft);
+            // A caller may submit a copy of the current persisted config.
+            // A clear, replacement or session-only request overrides its old key.
+            if (draft?.apiKey !== undefined || draft?.rememberDirect === false || draft?.rememberVault) delete config.savedApiKey;
+            updates[kind + 'Api'] = config;
+            drafts.push([kind, config, { ...draft }]);
+        }
+        // Serialize API saves; a delayed host save must not roll back a newer edit.
+        await enqueueProviderSave(async () => {
+            const settings = getSettings();
+            for (const [kind, config, draft] of drafts) {
+                if (config.mode !== 'openai-compatible') continue;
+                const previous = settings[kind + 'Api'];
+                if (draft.rememberDirect === false && draft.apiKey === undefined && sameVaultBinding(previous, config) && previous.savedApiKey) {
+                    draft.apiKey = previous.savedApiKey;
+                }
+                if (draft.rememberDirect === true && draft.apiKey !== null) {
+                    const supplied = typeof draft.apiKey === 'string' ? draft.apiKey.trim() : '';
+                    const key = supplied || (sameVaultBinding(previous, config) ? getSessionApiKey(kind, previous) : null);
+                    if (key) config.savedApiKey = key;
+                    else if (sameVaultBinding(previous, config) && validVault(previous.vault)) {
+                        // Do not silently lose or decrypt a legacy vault when no new key was supplied.
+                        config.vault = previous.vault;
+                    }
+                    delete config.rememberSession;
+                } else if (draft.rememberVault && draft.apiKey !== null) {
+                    if (draft.apiKey || draft.vaultPassphrase) {
+                        const key = draft.apiKey || (sameVaultBinding(previous, config) && getSessionApiKey(kind, previous));
+                        config.vault = await encryptProviderKey(kind, config, key, draft.vaultPassphrase);
+                    } else if (sameVaultBinding(previous, config) && validVault(previous.vault)) {
+                        config.vault = previous.vault;
+                    } else { throw Error('首次加密保存需要填写 API Key 和保险库密码'); }
+                    delete config.rememberSession;
+                } else if (draft.apiKey !== null && !(typeof draft.apiKey === 'string' && draft.apiKey.trim()) && sameVaultBinding(previous, config) && validVault(previous?.vault)) {
+                    // 第三轮#7: 仅修改模型等无关字段且未显式清除或替换密钥时，保留未变绑定的旧版加密保险库
+                    config.vault = previous.vault;
+                }
+            }
+            await saveProviderChanges(settings, updates, () => {
+                for (const [kind, config, draft] of drafts) {
+                    if (config.mode === 'openai-compatible') setSessionApiKey(kind, config, draft.apiKey);
+                }
+            });
+        });
+        if (summary && (!onlyKind || onlyKind==='summary')) resumeRecovery(true);
+        syncHaroBridgeState();
+        refreshMemoryPanel();
+    },
+    async unlockProviderKey(kind, passphrase) {
+        if (!['summary','analysis','vector'].includes(kind)) throw Error('无效接口类型');
+        const c = getSettings()[kind+'Api'];
+        if (c?.mode !== 'openai-compatible') throw Error('请先保存自定义接口');
+        const key = await decryptProviderKey(kind,c,c.vault,passphrase);
+        if (getSettings()[kind+'Api'] !== c) throw Error('接口配置已变化，请重新选择要解锁的密钥。');
+        setSessionApiKey(kind,c,key);
+        if (kind==='summary') resumeRecovery(true);
+        refreshMemoryPanel();
+    },
+    async manageProviderProfile(kind, action, name) {
+        if (!['summary','analysis','vector'].includes(kind) || !['save','load','delete'].includes(action)) throw Error('无效配置操作');
+        if (archiveState.backfillJob) throw Error('记忆任务运行中，无法切换配置');
+        name = String(name || '').trim().slice(0,80);
+        if (!name) throw Error('请输入或选择配置名称');
+        await enqueueProviderSave(async()=>{
+            const s=getSettings();
+            const list=Array.isArray(s.providerProfiles)?s.providerProfiles:[];
+            const existing=list.find(p=>p.kind===kind&&p.name===name);
+            const updates = {};
+            if(action==='save') {
+                const current=s[kind+'Api'];
+                const config=normalizeProviderConfig(kind,current);
+                if (config.mode !== 'openai-compatible') throw Error('仅自定义接口支持本地配置档');
+                if(validVault(current.vault)) config.vault=current.vault;
+                const rest=list.filter(p=>p.kind!==kind||p.name!==name);
+                if(rest.length>=40) throw Error('最多保存 40 个配置档');
+                updates.providerProfiles=[...rest,{kind,name,config}];
+            } else {
+                if(!existing) throw Error('配置档不存在');
+                if(action==='delete') updates.providerProfiles=list.filter(p=>p!==existing);
+                else {
+                    const config=normalizeProviderConfig(kind,existing.config);
+                    if(validVault(existing.config.vault)) config.vault=existing.config.vault;
+                    updates[kind+'Api']=config;
+                }
+            }
+            await saveProviderChanges(s, updates, () => {
+                if (action === 'load') setSessionApiKey(kind, updates[kind+'Api'], null);
+            });
+        });
+        syncHaroBridgeState();
+        return wandActions.getState();
+    },
+    testApi(kind, draft) {
+        const normalized = normalizeProviderConfig(kind, draft);
+        const settings = getSettings();
+        const {kind:account, config} = kind === 'analysis'
+            ? analysisProvider(settings, normalized) : {kind, config:normalized};
+        const saved = settings[account+'Api'];
+        let key = account === kind ? draft.apiKey : undefined;
+        if (key === undefined && sameVaultBinding(saved, config)) {
+            key = getSessionApiKey(account, saved) || undefined;
+            if (key === undefined && validVault(saved.vault)) throw Error('旧加密密钥尚未解锁：请重新填写 API Key 后测试，或先解锁旧密钥');
+        }
+        const ctx = getContext();
+        if (kind === 'vector') return testProviderApi(kind, config, ctx, key);
+        const label = kind === 'analysis' ? '记忆分析接口测试' : '建图与回填接口测试';
+        return traceApiCall(label,ctx,diagnostics=>testProviderApi(account,config,ctx,key,diagnostics),null,true);
+    },
+    fetchModels(kind, draft) {
+        const config = normalizeProviderConfig(kind, draft, { allowEmptyModel: true });
+        const saved = getSettings()[kind+'Api'];
+        const key = typeof draft?.apiKey === 'string' && draft.apiKey.trim()
+            ? draft.apiKey.trim()
+            : (draft?.apiKey === null ? null : (sameVaultBinding(saved, config) ? getSessionApiKey(kind,saved) || undefined : undefined));
+        if (key === undefined && sameVaultBinding(saved,config) && validVault(saved.vault)) throw Error('旧加密密钥尚未解锁，请先填写 API Key 或解锁旧密钥');
+        return fetchProviderModels(kind, config, key);
+    },
+    testSummary(draft) {
+        return wandActions.testApi('summary', draft);
+    },
+    testVector(draft) {
+        return wandActions.testApi('vector', draft);
+    },
+    previewFloor(floorIndex, storyFilter = null) {
+        const ctx = getContext();
+        const chat = ctx?.chat;
+        const idx = Number(floorIndex);
+        if (!Array.isArray(chat) || idx < 0 || idx >= chat.length) {
+            return {
+                raw: '',
+                text: '',
+                reason: `楼层 ${idx} 不存在（当前聊天共有 ${Array.isArray(chat) ? chat.length : 0} 楼）`,
+                ok: false,
+                status: 'missing_floor',
+                role: null,
+                errors: [],
+            };
+        }
+        const message = chat[idx];
+        const s = getSettings();
+        const filter = storyFilter || {
+            includeTags: s.includeTags || '',
+            includeRegex: s.includeRegex || '',
+            excludeTags: s.excludeTags || '',
+            excludeRegex: s.excludeRegex || '',
+        };
+        return previewBackfillFloor(message, filter, idx);
+    },
+    getMatrixLogState(maxFloor = Infinity) {
+        const ctx = getContext();
+        if (!ctx?.chatId || ctx.chatId !== storeState.activeGraphChatId) return null;
+        return memoryLogStore?.getMatrixLogState?.(ctx.chatId, ctx.chat, logFloorStamp, graph, maxFloor) ?? null;
+    },
+    resolveLogMatrixCell(logId, npcId, factId) {
+        const ctx = getContext();
+        if (!ctx?.chatId || ctx.chatId !== storeState.activeGraphChatId) return null;
+        return memoryLogStore?.resolveLogMatrixCell?.(ctx.chatId, logId, npcId, factId, ctx.chat, logFloorStamp, graph) ?? null;
+    },
+    getLogSummary() {
+        const cid = currentChatId();
+        return cid && memoryLogStore ? memoryLogStore.getSummary(cid) : {};
+    },
+    getLogs(targetChatId = null) {
+        const cid = targetChatId || currentChatId();
+        if (!cid || !memoryLogStore) {
+            return {
+                chatId: cid || '',
+                entries: [],
+                summary: {
+                    total: 0, recallCount: 0, opCount: 0, ratedCount: 0, scoredCount: 0,
+                    avgScore: null, lowScoreCount: 0, goodCount: 0, okCount: 0, badCount: 0,
+                    hitFactsCount: 0, noiseFactsCount: 0, leakFactsCount: 0
+                }
+            };
+        }
+        return {
+            chatId: cid,
+            entries: memoryLogStore.getLogs(cid),
+            timeline: memoryLogStore.timeline?.(cid) || [],
+            sessionOnly: memoryLogStore.hasVolatileLogs?.(cid),
+            summary: memoryLogStore.getSummary(cid)
+        };
+    },
+    clearLogs() {
+        const cid = currentChatId();
+        if (!cid || !memoryLogStore) return false;
+        const ok = memoryLogStore.clearChat(cid);
+        clearDeferredAutoJudge();
+        scoreState.settledRecallLogIds.clear();
+        refreshMemoryPanel();
+        return ok;
+    },
+    exportRecallLogs({ onlyRated = false } = {}) {
+        const cid = currentChatId();
+        if (!cid || !memoryLogStore) throw Error('当前没有可导出的聊天日志');
+        return memoryLogStore.exportRecall(cid, { onlyRated });
+    },
+    async judgeRecallLog(logId) {
+        if (archiveState.backfillJob) throw Error('记忆回填任务运行中，请稍后再评分');
+        if (scoreState.recallJudgeJob) throw Error('已有召回评分任务正在运行');
+        const route = await waitBeforeManualJudge();
+        const cid = currentChatId();
+        if (!cid) throw Error('请先打开聊天');
+        if (detectTransAmPresence(getContext(), globalThis).busy) throw Error('三红大总结正在运行，请稍后再评分');
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const job = beginManualJob('judge',{ chatId: cid, route, stop: false, controller, total: 1, done: 0, currentLogId: logId, progress: '正在 AI 评分…', isAuto: false });
+        refreshMemoryPanel();
+        try {
+            return await runRecallJudgeSingle(cid, logId, { signal: controller?.signal, isAuto: false, ownedJob: job });
+        } finally {
+            finishManualJob(job);
+            drainDeferredSilentJobs();
+            refreshMemoryPanel();
+            drainDeferredAutoJudge();
+        }
+    },
+    judgePendingRecalls(opts = {}) {
+        return runRecallJudgeBatch(opts);
+    },
+    stopRecallJudge() {
+        return stopRecallJudgeJob();
+    },
+    getTransAmSummaryApi() {
+        return typeof readTransAmSummaryApiConfig === 'function' ? readTransAmSummaryApiConfig(globalThis) : null;
+    },
+    previewBackfill,
+    previewBackfillFloor,
+    formatBackfillSkipSummary,
+    start: startBackfill, stop: stopMemoryJob, reindex: reindexVectors, repairNpc:startNpcRepair,
+};

@@ -66,7 +66,7 @@ async function setup(answer = () => quiet, { mode = 'hybrid', input = '你好。
 async function deliver(mes, action = 'received', swipe_id = 0) {
     ctx.chat[1] = { name: '沈星', is_user: false, mes, swipe_id };
     await handlers.get('message_' + action)(1);
-    await vm.runInNewContext('silentExtractChain', env);
+    await vm.runInNewContext('jobState.silentExtractChain', env);
     assert.equal(activeCalls, 0);
 }
 
@@ -91,7 +91,7 @@ test('同一消息在宿主同一轮并发通知两次，排队时合并，不�
     ctx.chat[1] = { name: '沈星', is_user: false, mes: prose(key), swipe_id: 0 };
     const receive = handlers.get('message_received');
     await Promise.all([receive(1), receive(1)]);
-    await vm.runInNewContext('silentExtractChain', env);
+    await vm.runInNewContext('jobState.silentExtractChain', env);
     assert.equal(calls.length, 1);
     assert.ok(findFact(key));
     assert.deepEqual(status().completedFloors, [1]);

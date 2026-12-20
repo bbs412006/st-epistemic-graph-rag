@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -81,7 +82,7 @@ test('只发本人的相关项，角色盲区不出现在单人或群像的发�
 });
 
 // Actual delta reader, with no network, storage, webview, or model.
-const source = readFileSync(new URL('../index.js',import.meta.url),'utf8')
+const source = runtimeSource()
     .replace(/^import[\s\S]*?;\r?\n/gm,'').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g,'');
 const sandbox = {
     ...backfill,...ghost,console,Map,Set,Array,Object,LongTermEpistemicGraph,

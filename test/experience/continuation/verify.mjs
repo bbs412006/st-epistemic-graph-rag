@@ -1,3 +1,4 @@
+import {checkedWriter} from '../writer_fixture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -10,7 +11,7 @@ const runtime = file => process.env.HARO_DIR
     ? pathToFileURL(resolve(process.env.HARO_DIR, file)) : new URL('../../../' + file, import.meta.url);
 const { mergeClosedContinuation, patchContinueEvents, patchContinuation } = await import(runtime('transam_continuation.js'));
 const { extractQueryFloorText, previewBackfillFloor } = await import(runtime('backfill.js'));
-const { upgradeRubyWriting, mountRubyWriting } = await import(runtime('transam_ruby.js'));
+const { upgradeRubyWriting } = await import(runtime('transam_ruby.js'));
 
 const segment = (t, n) => '<ta_plan>段落'+n+'</ta_plan><ta_zh>'+t+'</ta_zh><ta_record>'+t+'</ta_record>'+
     '<ta_graph_delta>'+JSON.stringify({facts:[{id:'f1',content:t}]})+'</ta_graph_delta><ta_resolve>[]</ta_resolve>';
@@ -132,7 +133,7 @@ if (fs.existsSync(file)) {
     }
     checkPlanBoundaries(kernel);
     const upgraded = upgradeRubyWriting(installed);
-    assert.ok(upgraded.includes(mountRubyWriting.toString()));
+    await checkedWriter(upgraded,runtime);
     const edited = installed.replace('function mountRubyWriting(', 'function mountRubyWriting( /* customised */ ');
     assert.equal(upgradeRubyWriting(edited),edited);
 }

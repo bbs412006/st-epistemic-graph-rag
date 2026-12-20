@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import {listNpcThreads} from '../narrative_threads.js';
 import assert from 'node:assert/strict';
@@ -202,7 +203,7 @@ import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from '../haro_assets.js';
 // 5. 端到端 index.js + memory_panel.js：防「大叔」跨场景捞人 + 实时建图自动晋升 + UI 交互
 // =========================================================================
 {
-    const source = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+    const source = runtimeSource()
         .replace(/^import[\s\S]*?;\r?\n/gm, '')
         .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
     const g = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));

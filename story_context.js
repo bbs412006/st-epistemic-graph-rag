@@ -1,7 +1,7 @@
 // This is the final pass over the already visibility-filtered TRANS-AM request.
 // RUBY's writing plan is optional. No changes to chat, graph or worldbooks.
 import { evidenceKey, allowSummaryParaphrase } from './memory_equivalence.js';
-import { splitBalancedSentences } from './long_term_graph_rag.js';
+import { splitBalancedSentences } from './graph_primitives.js';
 import { estimateTokens, normalizeTransAmStoryMarkup } from './transam_bridge.js';
 import { isTransAmAuxiliaryMessage } from './backfill.js';
 

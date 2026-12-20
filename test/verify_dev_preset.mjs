@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -10,7 +11,7 @@ import { patchTransAmPreset } from '../tools/transam_bridge_patch.mjs';
 // Use the real writer projection. A matching story alone is insufficient to
 // recover an old graph when the other side has actually edited its contents.
 const read = path => fs.readFileSync(new URL('../' + path, import.meta.url), 'utf8');
-const writerCode = read('index.js').match(/^function (?:prepareWriterMarkup|recentWriterText)\([\s\S]*?\n}/gm);
+const writerCode = runtimeSource().match(/^function (?:prepareWriterMarkup|recentWriterText)\([\s\S]*?\n}/gm);
 const project = vm.runInNewContext(writerCode.join('\n') + '\nrecentWriterText', { stripPrivatePanels, restoreTransAmLabels });
 const story = '<ta_zh>沈星<ta_inner>暗号</ta_inner>把钥匙放在窗前。</ta_zh>';
 const record = '<ta_record>放下钥匙。<ta_user_record>询问。</ta_user_record></ta_record>';

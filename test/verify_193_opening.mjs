@@ -43,9 +43,9 @@ async function setup(t, respond) {
     await handlers.get('chat_changed')();
     const drain = async () => {
         for (let i=0;i<12;i++) {
-            const chain = vm.runInNewContext('silentExtractChain',env);
+            const chain = vm.runInNewContext('jobState.silentExtractChain',env);
             await chain;
-            if (chain === vm.runInNewContext('silentExtractChain',env)) return;
+            if (chain === vm.runInNewContext('jobState.silentExtractChain',env)) return;
         }
         assert.fail('建图队列未结束');
     };

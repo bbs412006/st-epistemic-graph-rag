@@ -34,10 +34,10 @@ async function make() {
     };
     const drain=async()=>{
         for(let i=0;i<10;i++){
-            const chain=vm.runInNewContext('silentExtractChain',env);
+            const chain=vm.runInNewContext('jobState.silentExtractChain',env);
             await chain;
             await flush();
-            if(chain===vm.runInNewContext('silentExtractChain',env))return;
+            if(chain===vm.runInNewContext('jobState.silentExtractChain',env))return;
         }
         assert.fail('后台队列没有收束');
     };
@@ -121,7 +121,7 @@ test('429 冷却遵守服务端等待时间，重载恢复后只调用一次，�
     await h.receive(raw());
     assert.equal(saved._failedRealtime[0].code,'limited');
     assert.doesNotMatch(JSON.stringify(saved._failedRealtime),/PRIVATE|沈星|口袋|林舟/);
-    vm.runInNewContext('failedSilentJobs.clear();connectionHold=null;',h.env);
+    vm.runInNewContext('buildState.failedSilentJobs.clear();buildState.connectionHold=null;',h.env);
     await h.handlers.get('chat_changed')();
     await h.advance(2999);
     assert.equal(h.calls.length,1);
@@ -177,7 +177,7 @@ test('首轮副接口慢时内联已保存，正文发送不等待，晚到开�
     await h.handlers.get('message_received')(2,'normal');
     await started.promise;
     await h.env.window.__haroMemory__.status();
-    await vm.runInNewContext('writeQueue',h.env);
+    await vm.runInNewContext('storeState.writeQueue',h.env);
     await flush();
     assert.equal(h.graph.getNpcProfile(name).status,'右臂已痊愈');
     h.ctx.chat.push(player());
@@ -250,7 +250,7 @@ test('已完成的内联只需补存，即便没有副接口也能重试，保�
     assert.equal(h.env.graphForSend('flow').facts.size,0);
     fail=false;
     assert.equal(h.ui.retrySilentFailures(),1);
-    await vm.runInNewContext('writeQueue',h.env);
+    await vm.runInNewContext('storeState.writeQueue',h.env);
     assert.equal(h.env.graphForSend('flow').facts.size,1);
     assert.equal(h.calls.length,0);
     assert.ok(h.timeline().some(e=>e.code==='resumeSave'));

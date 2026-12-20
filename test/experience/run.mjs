@@ -67,6 +67,7 @@ async function main() {
       '90822c275034122a323b0104397a6934249bfecbfea15ece583aa6d04c13bf79', // P35 rebuilt from 1.5.1.16
       '8654be8a5d0536d59ccd2a49d4ef614b42a392e650f890f361f9cf3f1db6f0a4', // 1.6.0.18-haro prior to tier fix
       '1a9b7d4f06135e25ef0ca066627f49c5d4b7be151475d2116c32e2e24d216c4c', // 1.6.0.18-haro P36
+      '9546991589b4a41982e89abd89326d91fc465b9d4d6258d9e519de9a61fe7916', // 1.6.0.18-haro with scoped task checks
       '16fd5882b0cd76b0d9293a79f976a92023a9b99a14670f8a21cbcafe91aa89da', // 1.6.0.18-haro with 2.1.0 role fields
     ].includes(digest)) {
       console.warn('预设与实测版本字节不同。请确认脚本内容和顺序未变。');

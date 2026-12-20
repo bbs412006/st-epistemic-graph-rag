@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -18,7 +19,7 @@ const row = mes => ({ name: '沈星', mes, is_user: false, extra: {} });
 
 // Exercise the normal generation preflight. No TRANS-AM invalidation event
 // arrives until the caller explicitly simulates the asynchronous notification.
-const entry = new vm.Script(readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+const entry = new vm.Script(runtimeSource()
     .replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, ''),
     { filename: 'index.js' });
 

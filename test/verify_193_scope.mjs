@@ -145,7 +145,7 @@ test('真实收楼队列的混合兜底和独立后台只看正文，下一轮�
             await handlers.get('chat_changed')();
             ctx.chat.push(assistant(mes));
             await handlers.get('message_received')(1);
-            await vm.runInNewContext('silentExtractChain',env);
+            await vm.runInNewContext('jobState.silentExtractChain',env);
             const positive = mes === story(secret);
             assert.ok(calls.length>0);
             assert.equal(calls.some(Boolean),positive,mes);

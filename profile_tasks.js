@@ -1,0 +1,445 @@
+// Haro runtime · Source-checked lore and NPC chapter tasks.
+import { analysisRoute, currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';
+import { archiveState, buildState, storeState, uiHooks } from './runtime_state.js';
+import { graph } from './runtime_session.js';
+import { getContext } from '../../../extensions.js';
+import { buildChapterConsolidationMessages, heuristicConsolidateChapter, parseChapterConsolidationResponse, planNpcChapterCandidates } from './chapter_consolidation.js';
+import { analysisProvider } from './judge_tasks.js';
+import { buildBackfillSystemPrompt, generateSummary } from './provider_api.js';
+import { recordMemoryOp, setTurnActivity, traceApiCall, traceFlow } from './diagnostics.js';
+import { backgroundSuspended, boundedTurnWait, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
+import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
+import { looksLikeCardTitleLabel, reconcileLiveTurnSource, silentSource, turnEvidence } from './turn_source.js';
+import { extractQueryFloorText, floorStamp, rowData, summaryBook } from './backfill.js';
+import { buildLoreProfileMessages, collectCharacterLoreEntries, heuristicExtractProfileFromLore, matchLoreEntriesForNpc, parseLoreProfileResponse, resolveLorePlaceholders } from './lore_profile_sync.js';
+import { inheritPaused } from './task_recovery.js';
+import { matchesTurn, realtimeEventAt } from './turn_identity.js';
+import { detectTransAmPresence } from './transam_bridge.js';
+import { awaitingOpeningReply } from './opening_turn.js';
+
+export async function consolidateChapters(npcId,{useLlm,minFactsPerChapter,keepRecentFloors},signal,valid) {
+        const chatId = currentChatId();
+        if (!npcId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) {
+            throw Error('请先打开聊天并结束当前记忆任务');
+        }
+        const resolved = graph.resolveNpcId(npcId);
+        if (!resolved || !graph.npcs.has(resolved)) throw Error('未找到指定角色');
+        const ctx = getContext();
+        const currentFloor = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat.length - 1 : null;
+        const candidates = planNpcChapterCandidates(graph, resolved, {
+            minFactsPerChapter,
+            keepRecentFloors,
+            currentFloor
+        });
+        if (!candidates.length) {
+            return {
+                ok: true,
+                npcId: resolved,
+                createdCount: 0,
+                totalChapters: graph.getNpcChapters(resolved).length,
+                usedLlm: false,
+                message: `「${resolved}」暂无需压缩的早期可见记忆（保留最近 ${keepRecentFloors} 楼，每章至少 ${minFactsPerChapter} 条）`
+            };
+        }
+
+        const s = getSettings();
+        const {kind, config:apiCfg} = analysisProvider(s);
+        const canUseLlm = Boolean(useLlm && (apiCfg.mode || 'tavern') !== 'tavern');
+        const builtEntries = [];
+        let usedLlmCount = 0;
+
+        for (const cand of candidates.slice(0, 6)) {
+            if (!valid() || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) break;
+            // 快照本章节依赖的事实可见文本与获知楼层，用于写入前防竞态二次校验（修复 #4）
+            const expectedSources = (cand.items || []).map(it => ({
+                factId: it.factId,
+                visibleText: it.visibleText,
+                sourceType: it.sourceType,
+                sourceNpc: it.sourceNpc,
+                distorted: it.distorted,
+                learnedAtMsg: it.learnedAtMsg
+            }));
+            let chapter = null;
+            if (canUseLlm) {
+                try {
+                    const msgs = buildChapterConsolidationMessages(resolved, cand);
+                    const chapSys = buildBackfillSystemPrompt(msgs[0].content, {
+                        mode: apiCfg.mode || 'tavern',
+                        customSystemPrefix: apiCfg.customSystemPrefix || ''
+                    });
+                    const raw = await traceApiCall('阶段结晶',ctx,diagnostics=>boundedTurnWait(generateSummary(apiCfg, {
+                        kind,
+                        systemPrompt: chapSys,
+                        prompt: msgs[1].content,
+                        diagnostics,
+                        responseLength: 512, signal,
+                        timeoutMs: 60000
+                    }, ctx),60000,signal));
+                    chapter = parseChapterConsolidationResponse(raw, cand);
+                    if (chapter) usedLlmCount++;
+                } catch (err) {
+                    if (signal?.aborted || err?.code==='TURN_TIMEOUT') throw err;
+                    log('阶段结晶 LLM 失败，降级本地启发式凝聚:', err?.message || err);
+                }
+            }
+            if (!chapter) chapter = heuristicConsolidateChapter(resolved, cand);
+            if (chapter) builtEntries.push({ chapter, expectedSources });
+        }
+
+        if (!builtEntries.length) {
+            return { ok: false, npcId: resolved, createdCount: 0, totalChapters: graph.getNpcChapters(resolved).length, usedLlm: false };
+        }
+
+        let committedCount = 0;
+        let skippedStaleCount = 0;
+        await enqueueGraphWrite(chatId, async () => {
+            if (!valid() || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId || !graph.npcs.has(resolved)) return;
+            const liveEdges = graph.knowledgeEdges.get(resolved);
+            for (const { chapter, expectedSources } of builtEntries) {
+                const stillValid = Boolean(liveEdges) && expectedSources.every(src => {
+                    const liveFact = graph.facts.get(src.factId);
+                    if (!liveFact || graph.isFactSourceDeleted(liveFact)) return false;
+                    const liveEdge = graph._evidenceAt(resolved, src.factId);
+                    if (!liveEdge || liveEdge.forgotten) return false;
+                    const liveText = String(liveEdge.distortedContent || liveFact.content || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+                    const liveLearned = Number.isInteger(liveEdge.learnedAtMsg) ? liveEdge.learnedAtMsg : (Number.isInteger(liveFact.messageId) ? liveFact.messageId : 0);
+                    return liveText === src.visibleText && liveLearned === src.learnedAtMsg &&
+                        (liveEdge.sourceType || 'WITNESS') === src.sourceType && (liveEdge.sourceNpc || null) === src.sourceNpc &&
+                        Boolean(liveEdge.distortedContent) === src.distorted;
+                });
+                if (!stillValid) {
+                    skippedStaleCount++;
+                    continue;
+                }
+                graph.upsertNpcChapter(resolved, chapter);
+                committedCount++;
+            }
+            if (committedCount > 0) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'chapter',
+                    title: `主观阶段结晶 · ${resolved}`,
+                    summary: `新凝聚 ${committedCount} 个阶段章节（${usedLlmCount > 0 ? `AI 选取原文 ${usedLlmCount}` : '本地凝聚'}${skippedStaleCount ? ` · 跳过已变更来源 ${skippedStaleCount} 章` : ''}）`,
+                    stats: { npcId: resolved, createdCount: committedCount, skippedStaleCount, usedLlmCount }
+                });
+                uiHooks.updateStatus();
+            }
+        });
+        return {
+            ok: committedCount > 0,
+            npcId: resolved,
+            createdCount: committedCount,
+            skippedStaleCount,
+            totalChapters: graph.getNpcChapters(resolved).length,
+            usedLlm: usedLlmCount > 0
+        };
+}
+
+export function collectUnseededParticipants(participantNames = [], targetGraph = graph) {
+    if (!Array.isArray(participantNames) || !participantNames.length) return [];
+    const out = [];
+    const seen = new Set();
+    for (const raw of participantNames) {
+        if (typeof raw !== 'string' || !raw.trim()) continue;
+        const resolved = targetGraph.resolveNpcId(raw);
+        if (!resolved || seen.has(resolved) || !targetGraph.npcs.has(resolved)) continue;
+        // Check the matched source hash, even for previously seeded roles.
+        seen.add(resolved);
+        out.push(resolved);
+    }
+    return out;
+}
+
+export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, floorIndex = null, force = false, expectedStamp = null, source = null, expectedProse = null, filter = null, pendingRefusedGrants = null, signal = null } = {}) {
+    if (!chatId || !npcId || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId) {
+        return { ok: false, reason: 'inactive_chat' };
+    }
+    const initSettings = getSettings();
+    const expectedRoute=analysisRoute(initSettings);
+    if (!force && !initSettings.enabled) {
+        return { ok: false, reason: 'disabled' };
+    }
+    const resolved = graph.resolveNpcId(npcId);
+    const npc = graph.npcs.get(resolved);
+    if (!npc) return { ok: false, reason: 'missing_npc' };
+    const ctx = getContext();
+    if (!ctx) return { ok: false, reason: 'no_context' };
+    const profileFilter = filter || currentStoryFilter(initSettings);
+    let liveStamp = expectedStamp;
+    let sourceRef = null;
+    let lockedProse = expectedProse;
+    if (!force && (expectedStamp || source) && Number.isInteger(floorIndex)) {
+        if (source) {
+            const ref = { ...source, chatId, floor: floorIndex, ...(expectedStamp ? { stamp: expectedStamp } : {}) };
+            const rec = reconcileLiveTurnSource(ctx, ref, { allowArchived: true, filter: profileFilter, expectedProse: lockedProse });
+            if (!rec.ok) {
+                traceFlow('rejected', floorIndex);
+                return { ok: false, reason: 'floor_changed' };
+            }
+            sourceRef = rec.live;
+            liveStamp = rec.live.stamp;
+            if (rec.rebound) traceFlow('rebound', floorIndex);
+        } else {
+            const liveFloor = ctx.chat?.[floorIndex];
+            if (!liveFloor || floorStamp(liveFloor) !== expectedStamp) {
+                traceFlow('rejected', floorIndex);
+                return { ok: false, reason: 'floor_changed' };
+            }
+            sourceRef = silentSource(ctx, floorIndex, true);
+        }
+        if (lockedProse == null && ctx.chat?.[floorIndex]) {
+            lockedProse = turnEvidence(rowData(ctx.chat[floorIndex]).text, floorIndex, profileFilter).prose;
+        }
+    }
+
+    traceFlow('checkProfile',floorIndex);
+    const load=()=>boundedTurnWait(collectCharacterLoreEntries(ctx,{excludeBooks:[summaryBook(ctx)]}),20000,signal);
+    let entries;
+    try { entries=await (shared ? (shared.promise ??= load()) : load()); }
+    catch { entries=[]; entries.incomplete=true; }
+    if (signal?.aborted || currentChatId() !== chatId) return {ok:false,reason:'chat_changed'};
+    const match = matchLoreEntriesForNpc(entries, npc.name || resolved, npc.aliases || []);
+    if (!match.matched.length) {
+        const state=entries.incomplete?'waiting':'missing';
+        traceFlow(state==='waiting'?'waitBook':'noMatch',floorIndex,{},state==='waiting');
+        if (!force && (npc.profile?.loreStatus!==state || (state==='missing' && entries.bookRead && npc.profile?.loreEntryHash))) await enqueueGraphWrite(chatId,async()=>{
+            const liveCtx = getContext();
+            if (signal?.aborted || storeState.activeGraphChatId!==chatId || graph.npcs.get(resolved)!==npc) return;
+            if (sourceRef) {
+                const rec = reconcileLiveTurnSource(liveCtx, sourceRef, { allowArchived: true, filter: profileFilter, expectedProse: lockedProse });
+                if (!rec.ok) { traceFlow('rejected', floorIndex); return; }
+                if (rec.rebound) { sourceRef = rec.live; liveStamp = rec.live.stamp; traceFlow('rebound', floorIndex); }
+            }
+            storeState.activeWriteContext.floor=floorIndex;
+            // Only a complete, readable book can establish that a former
+            // source is gone. Story and manual fields have independent owners.
+            const patch={};
+            if (state==='missing' && entries.bookRead && npc.profile?.loreEntryHash) {
+                const {fields}=graph.getNpcProfileHistory(resolved);
+                for (const [field,ref] of Object.entries(fields)) {
+                    if (ref.source==='lorebook' && npc.profile[field]) patch[field]=null;
+                }
+            }
+            const withdrawn=Object.keys(patch).length;
+            graph.updateNpcProfile(resolved,patch, {floor:floorIndex,source:'lorebook',loreStatus:state,
+                loreSeeded:false,...(state==='missing' && entries.bookRead ? {loreEntryHash:''}:{})});
+            if (withdrawn) traceFlow('withdrawn',floorIndex,{fields:withdrawn});
+            await persistCurrentGraph(chatId);
+        });
+        return {ok:false,reason:entries.incomplete?'lore_unavailable':'no_lore_match'};
+    }
+    if (!force && !entries.incomplete && npc.profile?.loreSeeded && npc.profile?.loreEntryHash === match.hash) {
+        traceFlow('unchanged',floorIndex);
+        return { ok: true, skipped: true, reason: 'already_seeded' };
+    }
+
+    const s = getSettings();
+    if (!force && !s.enabled) return { ok: false, reason: 'disabled' };
+    const rawMsg = Number.isInteger(floorIndex) && ctx.chat?.[floorIndex]
+        ? rowData(ctx.chat[floorIndex]).text
+        : '';
+    // 修复 #17：严格遵守正文提取规则；规则过滤结果为空时绝不回退发送被排除的原始正文
+    const encounterText = rawMsg
+        ? (extractQueryFloorText({ is_user: Boolean(ctx.chat?.[floorIndex]?.is_user), mes: rawMsg }, currentStoryFilter(s), floorIndex)?.text || '')
+        : '';
+
+    const loreUserName = String(ctx?.name1 || '').trim();
+    const rawLoreCharName = String(ctx?.name2 || '').trim();
+    const loreCharName = rawLoreCharName && !looksLikeCardTitleLabel(rawLoreCharName) ? rawLoreCharName : '';
+    const resolvedLoreText = resolveLorePlaceholders(match.combinedText, {
+        userName: loreUserName,
+        charName: loreCharName
+    });
+
+    let extracted = null;
+    const {kind, config} = analysisProvider(s);
+    const canUseSubApi = config.mode !== 'tavern';
+    if (!expectedRoute || expectedRoute!==analysisRoute(s)) return {ok:false,reason:'route_changed'};
+    if (canUseSubApi && (force || !inheritPaused(s))) {
+        if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
+        try {
+            const msgs = buildLoreProfileMessages(npc.name || resolved, npc.aliases || [], encounterText, resolvedLoreText);
+            const loreSys = buildBackfillSystemPrompt(msgs[0].content, {
+                mode: config.mode,
+                customSystemPrefix: config.customSystemPrefix || ''
+            });
+            const raw = await traceApiCall('世界书建档', ctx, diagnostics => boundedTurnWait(generateSummary(config, {
+                kind,
+                systemPrompt: loreSys,
+                prompt: msgs[1].content,
+                diagnostics,
+                responseLength: 512,
+                timeoutMs: 60000, signal
+            }, ctx), 60000, signal), floorIndex);
+            if (signal?.aborted || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId) return { ok: false, reason: 'chat_changed' };
+            if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
+            extracted = parseLoreProfileResponse(raw, npc.name || resolved);
+        } catch (err) {
+            if (signal?.aborted) return {ok:false,reason:'chat_changed'};
+            log('副 API 对齐世界书档案失败，回退本地启发式提取:', err?.message || err);
+        }
+    }
+    const partial = entries.incomplete || (canUseSubApi && !extracted);
+    if (!extracted) {
+        if (partial) traceFlow('fallback',floorIndex,{},true);
+        extracted = heuristicExtractProfileFromLore(npc.name || resolved, resolvedLoreText);
+    }
+    if (extracted && (loreUserName || loreCharName)) {
+        for (const field of ['role', 'appearance', 'status', 'publicTraits', 'privateTraits']) {
+            if (typeof extracted[field] === 'string' && extracted[field]) {
+                extracted[field] = resolveLorePlaceholders(extracted[field], {
+                    userName: loreUserName,
+                    charName: loreCharName
+                });
+            }
+        }
+    }
+
+    const res = await enqueueGraphWrite(chatId, async () => {
+        if (signal?.aborted || expectedRoute!==analysisRoute() || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId || !graph.npcs.has(resolved)) {
+            return { changed: false, npcId: resolved };
+        }
+        if (!force && !getSettings().enabled) {
+            return { changed: false, npcId: resolved };
+        }
+        const liveCtx = getContext();
+        let commitRec = null;
+        if (!force && sourceRef && Number.isInteger(floorIndex)) {
+            commitRec = reconcileLiveTurnSource(liveCtx, sourceRef, { allowArchived: true, filter: profileFilter, expectedProse: lockedProse });
+            if (!commitRec.ok) {
+                traceFlow('rejected', floorIndex);
+                return { changed: false, npcId: resolved, staleFloor: true };
+            }
+            if (commitRec.rebound) {
+                sourceRef = commitRec.live;
+                liveStamp = commitRec.live.stamp;
+                traceFlow('rebound', floorIndex);
+            }
+        }
+        storeState.activeWriteContext.floor=floorIndex;
+        const upd = graph.updateNpcProfile(resolved, extracted, {
+            floor: Number.isInteger(floorIndex) ? floorIndex : null,
+            source: 'lorebook',
+            // An existing dated seed must stay replayable after a refresh.
+            recordRevision: !force || Boolean(graph.npcs.get(resolved)?.profile?.revisions?.some(r => r.source === 'lorebook')),
+            onlyEmpty: false,
+            allowAbilities: true,
+            addAliases: extracted.aliases || [],
+            addAbilities: extracted.abilities || [],
+            loreSeeded: !partial,
+            loreStatus:partial?'partial':canUseSubApi?'ready':'local',
+            loreEntryHash: match.hash
+        });
+        if (upd.preservedFields?.length) traceFlow('protected',floorIndex,{fields:upd.preservedFields.length});
+        let retriedGranted = 0;
+        // 修复 #18：若世界书为首秀角色补入了新专长，且登场楼指纹未变（或仅脚本元信息改写），立即重审首秀楼因缺少专长而被拒的授权
+        if (upd.addedAbilities?.length > 0 && Array.isArray(pendingRefusedGrants) && pendingRefusedGrants.length > 0) {
+            const forThisNpc = pendingRefusedGrants.filter(g => g && graph.resolveNpcId(g.npcId) === resolved);
+            if (forThisNpc.length > 0) {
+                const stillRefused = graph.applyGrants(forThisNpc);
+                retriedGranted = Math.max(0, forThisNpc.length - stillRefused.length);
+                const turn = realtimeEventAt(graph, floorIndex);
+                if (turn?.refusedGrantCount && (turn.floorStamp === liveStamp || (commitRec?.ok && turn.floorStamp === expectedStamp))) {
+                    if (liveStamp && turn.floorStamp !== liveStamp) turn.floorStamp = liveStamp;
+                    turn.refusedGrantCount = Math.max(0, turn.refusedGrantCount - retriedGranted);
+                    if (!turn.refusedGrantCount && turn.coverageComplete &&
+                        matchesTurn(turn, silentSource(liveCtx, floorIndex, true))) {
+                        for (const floor of turn.coveredPairFloors || []) {
+                            if (liveCtx.chat[floor]) graph.coveredFloors.set(floor, floorStamp(liveCtx.chat[floor]));
+                        }
+                    }
+                }
+            }
+        }
+        if (upd.changed || retriedGranted > 0) {
+            traceFlow('profile',floorIndex,{profiles:1,grants:retriedGranted});
+            await persistCurrentGraph(chatId);
+            recordMemoryOp(chatId, {
+                opType: 'npc_profile',
+                floor: Number.isInteger(floorIndex) ? floorIndex : undefined,
+                title: `世界书角色建档 · ${resolved}`,
+                summary: `已从 ${match.matched.length} 条角色世界书对齐「${resolved}」的固有属性骨架${canUseSubApi ? '' : '（本地提取）'}${retriedGranted > 0 ? ` · 补授首秀专长记忆 ${retriedGranted} 条` : ''}`
+            });
+            uiHooks.updateStatus();
+        }
+        return { ...upd, retriedGranted, stamp: liveStamp, source: sourceRef };
+    });
+    return { ok: !res?.staleFloor, changed: Boolean(res?.changed || res?.retriedGranted > 0), matchedCount: match.matched.length,
+        profile: res?.profile, preservedFields: res?.preservedFields || [], stamp: res?.stamp || liveStamp, source: res?.source || sourceRef };
+}
+
+export function drainProfileBacklog() {
+    const ctx=getContext();
+    if (!ctx?.chatId || storeState.activeGraphChatId!==ctx.chatId || backgroundSuspended() || archiveState.backfillJob ||
+        detectTransAmPresence(ctx,globalThis).busy || rubyBusy(ctx.chatId)) return;
+    for (const [floor,pending] of buildState.profileBacklog) {
+        buildState.profileBacklog.delete(floor);
+        const rec = reconcileLiveTurnSource(ctx, pending.source, {
+            allowArchived: false, filter: pending.options?.filter, expectedProse: pending.options?.expectedProse ?? null
+        });
+        if (!rec.ok) continue;
+        const liveOptions = rec.rebound
+            ? { ...pending.options, expectedStamp: rec.live.stamp, source: rec.live }
+            : { ...pending.options, source: pending.options?.source || rec.live };
+        if (rec.rebound) traceFlow('rebound', floor);
+        enqueueNpcLoreProfileSync(ctx.chatId,pending.ids,floor,liveOptions);
+    }
+}
+export function recheckRecentProfiles() {
+    const ctx=getContext();
+    if (!getSettings().enabled || !getSettings().autoSeedProfileFromLore || !ctx?.chatId ||
+        storeState.activeGraphChatId!==ctx.chatId || awaitingOpeningReply(ctx.chat)) return;
+    const seen=new Set();
+    const filter = currentStoryFilter();
+    for (let i=ctx.chat.length-1;i>=Math.max(0,ctx.chat.length-16);i--) {
+        const event=realtimeEventAt(graph,i);
+        const source=silentSource(ctx,i);
+        if (!matchesTurn(event,source)) continue;
+        const ids=collectUnseededParticipants(event.participants).filter(id=>!seen.has(id));
+        if (!ids.length) continue;
+        for (const id of ids) seen.add(id);
+        const expectedProse = turnEvidence(rowData(ctx.chat[i]).text, i, filter).prose;
+        buildState.profileBacklog.set(i,{source,ids,options:{expectedStamp:source.stamp,source,expectedProse,filter,refusedGrants:[]}});
+    }
+    drainProfileBacklog();
+}
+
+export async function runTurnProfiles(chatId, npcIds, floorIndex, {route=analysisRoute(),expectedStamp, source = null, expectedProse = null, filter = null, refusedGrants}, signal) {
+    if (!signal?.aborted) setTurnActivity(chatId, 'profiles');
+    const shared={};
+    let liveStamp = expectedStamp;
+    let liveSource = source;
+    for (const nid of new Set(npcIds.filter(Boolean))) {
+        const settings = getSettings();
+        if (!route || route!==analysisRoute(settings)) {
+            traceFlow('profileRoute',floorIndex,{},true,chatId);
+            return;
+        }
+        if (signal?.aborted || !settings.enabled || settings.autoSeedProfileFromLore === false ||
+            currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) return;
+        if (backgroundSuspended() || archiveState.backfillJob || rubyBusy(chatId) || detectTransAmPresence(getContext(),globalThis).busy) {
+            const liveCtx = getContext();
+            const ref = liveSource || (Number.isInteger(floorIndex) && liveCtx?.chat?.[floorIndex]
+                ? { ...silentSource(liveCtx, floorIndex, true), ...(liveStamp ? { stamp: liveStamp } : {}) } : null);
+            const rec = ref ? reconcileLiveTurnSource(liveCtx, ref, { allowArchived: false, filter, expectedProse }) : { ok: false };
+            if (rec.ok) {
+                buildState.profileBacklog.set(floorIndex,{source:rec.live,ids:npcIds,options:{route,expectedStamp:rec.live.stamp,source:rec.live,expectedProse,filter,refusedGrants}});
+            }
+            return;
+        }
+        try {
+            const res = await syncNpcProfileFromLore(chatId, nid, {
+                shared, floorIndex, expectedStamp: liveStamp, source: liveSource, expectedProse, filter, pendingRefusedGrants: refusedGrants, signal
+            });
+            if (res?.stamp) liveStamp = res.stamp;
+            if (res?.source) liveSource = res.source;
+        } catch (err) { log('角色世界书建档异常:', nid, err?.message || err); }
+    }
+}
+
+export function enqueueNpcLoreProfileSync(chatId, npcIds = [], floorIndex = null, options = {}) {
+    if (!chatId || !npcIds.length || !getSettings().enabled || getSettings().autoSeedProfileFromLore === false) return;
+    const bound={route:analysisRoute(),...options};
+    queueTurnTask(chatId, 'profiles', signal => runTurnProfiles(chatId, npcIds, floorIndex, bound, signal),
+        options.refusedGrants?.length ? 0:1,null,floorIndex);
+}

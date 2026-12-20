@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -144,7 +145,7 @@ let syntheticConsole;
 
 // 5. 端到端沙箱集成：补丁版三红联调（规则拆分 H3、USER 深度1、K6 <ta_time>、H9 容错、H5 出站收口、F10 token 拆分、D2 不连续删楼、D3 截断重建、H7 & D5 事件、D7 忙态互斥）
 {
-    let source = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
+    let source = runtimeSource();
     source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 
     const prompts = new Map();
@@ -1180,7 +1181,7 @@ let syntheticConsole;
         assert.equal(sandbox.__haroMemory__.inlineBuildEnabled, true);
         cfg.summaryApi = { mode: 'profile', profileId: 'test' };
         mockBridge.modules.haroMemory = false;
-        const drain = () => vm.runInNewContext('silentExtractChain', sandbox);
+        const drain = () => vm.runInNewContext('jobState.silentExtractChain', sandbox);
         const failures = () => mountedActions.getState().inspector.silentFailures;
         let release;
         const request = new Promise(resolve => { release = resolve; });
@@ -2340,7 +2341,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
 
     // R2-#2(接收端), R2-#3(floorIdentity), R2-#8, R2-#9, R2-#10, R2-#14, R2-#15, R2-#18, R2-#20, R2-#21: 沙箱端到端回归
     {
-        let source = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
+        let source = runtimeSource();
         source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 
         const handlers = new Map();
@@ -2660,7 +2661,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
 
     // 8.2 端到端沙箱：GENERATION_ENDED / GENERATION_STOPPED / MESSAGE_RECEIVED 清提示 + 规则对齐 + 补丁版三红小幽灵红点降级 + mvuMode
     {
-        let source = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
+        let source = runtimeSource();
         source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
         const prompts = new Map();
         const handlers = new Map();
@@ -2940,7 +2941,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
 
     // R3-#1, R3-#3, R3-#4, R3-#7, R3-#10: index.js 端到端沙箱验证
     {
-        let source = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
+        let source = runtimeSource();
         source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 
         const handlers = new Map();
@@ -3599,7 +3600,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
 
     // 10.2 端到端沙箱：transam:summary-invalidated 触发后，epistemicGraphInterceptor 实际注入给模型的提示词不再包含「沈星拿到玉佩」
     {
-        let source = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
+        let source = runtimeSource();
         source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
         const prompts = new Map();
         const handlers = new Map();
@@ -3911,7 +3912,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
 
         // 11h) v1.0.0 三个副 API 任务必须通过 buildBackfillSystemPrompt 携带 [TRANS-AM GRAPH RAG MEMORY REQUEST] 与 customSystemPrefix
         {
-            const idxSrc = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+            const idxSrc = runtimeSource();
             const loreSlice = idxSrc.slice(idxSrc.indexOf('const msgs = buildLoreProfileMessages('), idxSrc.indexOf('extracted = parseLoreProfileResponse('));
             assert.ok(loreSlice.includes('buildBackfillSystemPrompt('), 'v1.0.0: 世界书遇人建档必须经 buildBackfillSystemPrompt 注入三红内核路由标记');
             const silentSlice = idxSrc.slice(idxSrc.indexOf('const msgs = buildSilentTurnExtractionMessages('), idxSrc.indexOf('parsed = parseSilentTurnDeltaResponse('));

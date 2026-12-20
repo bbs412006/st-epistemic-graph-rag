@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '2.1.0';
+const PANEL_VERSION = '2.2.0';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -4154,6 +4154,10 @@ async function handleClick(event) {
                         setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义调度。要按新版顺序执行归档、写作分析和评分，请使用配套 P34 预设。', 'warn', 10000);
                         return;
                     }
+                    if (result.scopeReady === false) {
+                        setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义联动脚本。要按楼层核对归档和写作分析，请使用配套的 1.6.0.18-haro 修订稿。', 'warn', 10000);
+                        return;
+                    }
                     if (!changed) {
                         setNotice(kept ? '历史脚本已经更新。正则未匹配或浏览器无法验证，已保留原设置。' : '历史脚本和正则均为新版，无需更新。', kept ? 'warn' : 'ok', 7000);
                         return;
@@ -5350,8 +5354,12 @@ function renderBridgeBanner(panel, inspector) {
     const flow=inspector?.workflow;
     if (flow) {
         const saved=({failed:'本地保存未确认',session:'仅本次会话',synced:'已同步',error:'后端同步异常',too_large:'备份超限',pending:'待同步'})[flow.saved] || (flow.revision?'已存本机':'');
-        const phase=({profiles:'角色建档',graph:'建图',judge:'召回评分',vector:'向量补齐'})[flow.phase];
-        const status=[flow.paused?'自动后台已暂停':phase?phase+'中':'',flow.pending?'待处理 '+flow.pending+' 楼':'',saved].filter(Boolean);
+        const tasks=flow.tasks || [];
+        const active=tasks.find(t=>t.status==='running' && !['ingest','write'].includes(t.phase));
+        const names={profiles:'角色建档',graph:'建图',judge:'召回评分',vector:'向量补齐',chapter:'阶段结晶',repair:'人物补缺',backfill:'回填',reindex:'向量索引'};
+        const phase=names[active?.phase || flow.phase];
+        const waiting=tasks.filter(t=>t.status==='queued').length;
+        const status=[flow.paused?'自动后台已暂停':phase?phase+'中'+(active?.floor>=0?' #'+active.floor:''):'',waiting?'排队 '+waiting+' 项':flow.pending?'待处理 '+flow.pending+' 楼':'',saved].filter(Boolean);
         const warnState = Boolean(flow.paused || ['failed', 'error', 'too_large'].includes(flow.saved));
         const tone = warnState ? 'warn'
             : (phase || flow.pending || flow.saved === 'pending') ? 'busy'

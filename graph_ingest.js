@@ -1,11 +1,11 @@
 // One evidence-checked writer for inline, continued and silent replies.
 // Host-dependent operations are supplied by the adapter for this turn.
-import {explicitUserAttitude} from './persona_link.js';
+import {applyTurnRoles} from './role_turn.js';
 import {pairedPlayer,matchesTurn,realtimeEventAt} from './turn_identity.js';
-import {extractTransAmTimeFromText,stripPrivatePanels,restoreTransAmLabels} from './transam_bridge.js';
+import {extractTransAmTimeFromText,restoreTransAmLabels} from './transam_bridge.js';
 import {findRealtimeCoveredFloors} from './ghost_hide.js';
 import {readTransAmCalendar,extractQueryFloorText,extractJsonPayload,extractLastJsonPayload,
-    npcGrantVerifier,findQuoteSpan,includesQuote,floorStamp,rowData,applyCommitmentChanges} from './backfill.js';
+    npcGrantVerifier,floorStamp,applyCommitmentChanges} from './backfill.js';
 
 // Check the original response before filling in omitted presence or merging
 // continuations. P29 explicitly asks for all four arrays on a quiet turn.
@@ -337,69 +337,9 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             if (scene) targetGraph.recordStoryStates(changes, scene.id, segment, prose);
         }
     }
-    let profileUpdatedCount = 0;
-    const rawProfilePatches = Array.isArray(payload.profilePatches)
-        ? payload.profilePatches
-        : (payload.profilePatches && typeof payload.profilePatches === 'object'
-            ? Object.entries(payload.profilePatches).map(([npc, patch]) => ({ npc, ...(patch || {}) }))
-            : []);
-    const acceptedProfiles=[];
-    const profileProse=sourceText && (normalizedFacts.length || rawProfilePatches.length)
-        ? turnEvidence(sourceText,messageId).prose : '';
-    if (rawProfilePatches.length && typeof targetGraph.updateNpcProfile === 'function') {
-        for (const item of rawProfilePatches) {
-            if (!item || typeof item !== 'object') continue;
-            const rawOwner = String(item.npc || item.npcId || item.name || '').trim();
-            if (!rawOwner || isFilteredCardTitle(rawOwner)) continue;
-            const resolvedOwner = targetGraph.resolveNpcId(rawOwner, { contextNpcs: deltaContext });
-            if (!targetGraph.npcs.has(resolvedOwner)) continue;
-            if (item.quote!=null) {
-                const quote=typeof item.quote==='string'?item.quote.trim():'';
-                const owner=targetGraph.npcs.get(resolvedOwner);
-                const span=quote?findQuoteSpan(profileProse,quote):null;
-                const matched=span?.matched||'';
-                if (!span || ![owner.name,rawOwner].some(name=>name&&includesQuote(matched,name)) ||
-                    /如果|假如|可能|梦见|谎称|听说|回忆|曾经|打算|[？?]/u.test(matched)) continue;
-            }
-            acceptedProfiles.push(item);
-            const res = targetGraph.updateNpcProfile(resolvedOwner, item, {
-                floor: messageId,
-                source: 'story',
-                recordRevision: true,
-                allowAbilities: false
-            });
-            if (res?.changed) profileUpdatedCount++;
-        }
-    }
-    if (normalizedFacts.length && targetGraph.projectProfileChanges && sourceText) {
-        profileUpdatedCount += targetGraph.projectProfileChanges(normalizedFacts,messageId,
-            profileProse,acceptedProfiles);
-    }
-    let relationUpdatedCount = 0;
-    const rawRelations = Array.isArray(payload.relations) ? payload.relations : [];
-    if (rawRelations.length && typeof targetGraph.updateNpcRelation === 'function') {
-        for (const rel of rawRelations) {
-            if (!rel || typeof rel !== 'object') continue;
-            const rawFrom = String(rel.from || rel.npc || rel.npcId || '').trim();
-            const rawTo = String(rel.to || rel.target || '').trim();
-            if (!rawFrom || !rawTo || isFilteredCardTitle(rawFrom) || isFilteredCardTitle(rawTo)) continue;
-            const fromPersona = asPersona(rawFrom);
-            const resolvedFrom = fromPersona || targetGraph.resolveNpcId(rawFrom, { contextNpcs: deltaContext });
-            const resolvedTo = asPersona(rawTo) || rawTo;
-            if (!fromPersona && !targetGraph.npcs.has(resolvedFrom)) continue;
-            if (resolvedTo !== protagonistId && targetGraph.personas?.has(resolvedTo)) continue;
-            let patch = {stance:rel.stance,trust:rel.trust,note:rel.note};
-            if (fromPersona) {
-                const user = rawChat?.[messageId - 1];
-                if (fromPersona !== protagonistId || !player.userStamp || !user?.is_user ||
-                    !targetGraph.npcs.has(targetGraph.resolveNpcId(rawTo))) continue;
-                patch = explicitUserAttitude(rel,rawTo,protagonist,stripPrivatePanels(rowData(user).text));
-                if (!patch) continue;
-            }
-            const res = targetGraph.updateNpcRelation(resolvedFrom, resolvedTo, patch, {floor:messageId,recordRevision:true});
-            if (res?.changed) relationUpdatedCount++;
-        }
-    }
+    const {profileUpdatedCount,relationUpdatedCount,profileProse}=applyTurnRoles(targetGraph,messageId,{
+        payload, normalizedFacts, sourceText, turnEvidence, player, rawChat, deltaContext, isFilteredCardTitle,
+    });
     let commitmentUpdatedCount = 0;
     for (const {i,changes,prose,ids} of commitments) {
         const contextNpcs = segments?.[i]?.participants || deltaContext;

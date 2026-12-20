@@ -46,7 +46,7 @@ async function setup({ mode = 'inline', reply = empty, input = '你好。', incl
 async function deliver(mes, action = 'received', swipe_id = 0) {
     ctx.chat[1] = { name: '沈星', is_user: false, mes, swipe_id };
     await handlers.get('message_' + action)(1);
-    await vm.runInNewContext('silentExtractChain', env);
+    await vm.runInNewContext('jobState.silentExtractChain', env);
 }
 
 function assertQuiet(graph) {
@@ -68,12 +68,12 @@ test('无标签开局的原文可用于实时授权和后台提取，不能把�
         assert.equal(requests.length, 0);
         ctx.chat.push(user('你好。'));
         await handlers.get('message_sent')(1);
-        await vm.runInNewContext('silentExtractChain', env);
+        await vm.runInNewContext('jobState.silentExtractChain', env);
         assert.equal(requests.length, 0);
         assert.equal(graph.events.size, 0);
         ctx.chat.push({ name:'沈星', is_user:false, mes:quiet + delta(explicit) });
         await handlers.get('message_received')(2);
-        await vm.runInNewContext('silentExtractChain', env);
+        await vm.runInNewContext('jobState.silentExtractChain', env);
         assert.equal(requests.length, inline ? 0 : 1);
         if (!inline) {
             assert.match(requests[0].prompt, /沈星交出了钥匙/);

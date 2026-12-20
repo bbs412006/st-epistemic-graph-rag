@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -11,7 +12,7 @@ import * as lore from '../lore_profile_sync.js';
 
 // Use the actual event handlers. A fixed reply can be held until after a deletion or swipe,
 // including a provider which ignores cancellation. No network, embeddings or model required.
-const source = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+const source = runtimeSource()
     .replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 const handlers = new Map();
 const cfg = { enabled: true, speakerMode: 'manual', activeSpeaker: '沈星', autoSeedProfileFromLore: false, autoHideCoveredFloors: false };
@@ -69,7 +70,7 @@ const remove = async floor => {
     ctx.chat.splice(floor, 1);
     await handlers.get('delete')(floor);
 };
-const drain = () => vm.runInNewContext('silentExtractChain', sandbox);
+const drain = () => vm.runInNewContext('jobState.silentExtractChain', sandbox);
 const facts = () => [...graph.facts.values()].map(f => f.content);
 const event = () => [...graph.events.values()][0];
 const hold = () => {

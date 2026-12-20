@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -25,7 +26,7 @@ const storage = cap => {
 };
 
 // Actual generation callbacks. Only in-memory storage and fictional rows.
-const source = readFileSync(new URL('../index.js', import.meta.url),'utf8')
+const source = runtimeSource()
     .replace(/^import[\s\S]*?;\r?\n/gm,'').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g,'');
 const cfg = {enabled:true,speakerMode:'manual',activeSpeaker:a,transamArchivePolicy:'strict',
     autoSeedProfileFromLore:false, autoHideCoveredFloors:false, summaryApi:{mode:'tavern'}};

@@ -5,7 +5,7 @@
  * 2. 结合登场楼层的实时语境提取当前阶段的静态固有属性骨架（非事件记忆），自动过滤 MVU/COT/状态栏机制条目；
  * 3. 后台静默建图复用同一套知情边界契约，输出可直接交给图谱引擎落库的标准增量对象。
  */
-import { isGenericTitleAlias } from './long_term_graph_rag.js';
+import { isGenericTitleAlias } from './graph_primitives.js';
 
 const MECHANISM_ZH_TITLE_RE = /(?:思维链|状态栏|变量(?:表|规则|初始化)?|大总结|阶段摘要|事件｜|未决定事项|抽签池|立绘(?:展示|触发)?|插图规则|前端美化|正则规则|格式规范|输出格式|系统指令|行动选项|合理性审查)/;
 const MECHANISM_EN_TITLE_RE = /(?:^|[\s·_\/\-【\[])(?:cot|mvu|initvar|system|prompt|rule|format|schema|script|style|css|html|ui|summary)(?:$|[\s·_\/\-】\]])/i;

@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -64,7 +65,7 @@ function createRealisticVectorEmbedder(topicRules) {
 }
 
 function createIndexHarness({ graph, chat, settingsOverride = {}, cardName = '沈仁县·世界线收束V14.10' }) {
-    const source = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+    const source = runtimeSource()
         .replace(/^import[\s\S]*?;\r?\n/gm, '')
         .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
     const prompts = new Map();

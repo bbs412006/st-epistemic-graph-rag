@@ -7,7 +7,7 @@ const haroURL = fromRoot(process.env.HARO_DIR);
 const rubyURL = fromRoot(process.env.RUBY_DIR);
 globalThis.fetch = async()=>{ throw Error('network disabled') };
 const { finalizeStoryContext } = await import(haroURL('story_context.js'));
-const { mountRubyWriting } = await import(haroURL('transam_ruby.js'));
+import {checkedWriter} from '../writer_fixture.mjs';
 
 class Element extends EventEmitter {
     classList = { add() {}, remove() {} };
@@ -45,8 +45,10 @@ const { LongTermEpistemicGraph } = await import(haroURL('long_term_graph_rag.js'
 const { floorStamp } = await import(haroURL('backfill.js'));
 const { analysisSnapshot } = await import(haroURL('analysis_snapshot.js'));
 const preset = process.env.TRANSAM_FILE;
-assert.ok(JSON.stringify(JSON.parse(readFileSync(preset,'utf8').replace(/^\uFEFF/,''))).includes(JSON.stringify(mountRubyWriting.toString().replaceAll('\r\n','\n')).slice(1,-1)));
-console.log('1.5.0.9-haro内嵌联动函数与dev一致');
+const scripts=JSON.parse(readFileSync(preset,'utf8').replace(/^\uFEFF/,'')).extensions.tavern_helper.scripts;
+const consoleScript=scripts.find(s=>s.content?.includes('function mountRubyWriting('));
+const mountRubyWriting=await checkedWriter(consoleScript.content,haroURL);
+console.log('内嵌联动函数与当前配套版本一致');
 const calls = [];
 let answer;
 globalThis.mockCall = async req => {calls.push(req); return typeof answer === 'function' ? answer(req) : answer;};
@@ -71,7 +73,7 @@ globalThis.__haroMemory__=host.__haroMemory__={enabled:true,status,getAnalysisSn
  if(trace)job.report(trace);
  return true;
 }};
-host.__rubyHaro__={writing:{version:1,protocol:2,analyze:engine.analyzeForWriting,status:engine.writingStatus,activeOutputs:engine.writingOutputs}};
+host.__rubyHaro__={writing:{version:1,protocol:2,scope:engine.writingScope,analyze:engine.analyzeForWriting,status:engine.writingStatus,activeOutputs:engine.writingOutputs}};
 let active='ruby',policy={auto:true,pace:'high'};
 engine.initEngine();
 let wasRunning = false;

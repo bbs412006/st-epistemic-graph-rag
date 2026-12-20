@@ -1,3 +1,4 @@
+import {patchScopedWorkflow} from '../transam_scoped.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -192,7 +193,7 @@ test('分档修复只修改唯一的已知开关函数，保持换行、业务�
 });
 
 const originalFile=process.env.HARO_16018_SOURCE;
-if (originalFile) test('原版 1.6.0.18-haro 只更新开关和固定规则，面板与生成工具一致，二次执行零变化',async()=>{
+if (originalFile) test('原版 1.6.0.18-haro 只更新分档开关、联动等待与固定规则，面板与生成工具一致，二次执行零变化',async()=>{
     const raw=readFileSync(originalFile,'utf8').replace(/^\uFEFF/,'');
     const original=JSON.parse(raw);
     assert.equal(original.extensions.transam_console.presetVersion,'1.6.0.18');
@@ -203,7 +204,11 @@ if (originalFile) test('原版 1.6.0.18-haro 只更新开关和固定规则，�
     assert.deepEqual(migrated.safetyMissing,[]);
     const expected=structuredClone(original);
     const consoleRow=expected.extensions.tavern_helper.scripts[4];
-    consoleRow.content=patchTierGate(consoleRow.content).source;
+    consoleRow.content=patchScopedWorkflow(patchTierGate(consoleRow.content).source);
+    assert.equal(migrated.scopeReady,true);
+    assert.equal(migrated.scopeChanged,true);
+    assert.match(consoleRow.content,/Haro scoped archive v1/);
+    assert.match(consoleRow.content,/Haro scoped analysis v1/);
     const getRule=p=>p.prompts.find(r=>r.identifier==='ta-haro-memory');
     const rule=getRule(expected);
     const old=rule.content;
@@ -223,6 +228,15 @@ if (originalFile) test('原版 1.6.0.18-haro 只更新开关和固定规则，�
     assert.ok(again.tierGateReady&&!again.tierGateChanged&&!again.promptsChanged&&!again.historyChanged);
     assert.ok(again.json===migrated.json);
     assert.deepEqual(patchTransAmPreset(built.preset).report.applied,[]);
+    const customWriter=structuredClone(original);
+    const controller=customWriter.extensions.tavern_helper.scripts[4];
+    controller.content=controller.content.replace('function graphBusy() {','function graphBusy() { /* customized */');
+    const kept=await upgradeHistoryFile(JSON.stringify(customWriter));
+    assert.equal(kept.scopeReady,false);
+    assert.equal(kept.scopeChanged,false);
+    const after=JSON.parse(kept.json).extensions.tavern_helper.scripts[4].content;
+    assert.match(after,/customized/);
+    assert.doesNotMatch(after,/Haro scoped (archive|analysis) v1/);
     const custom=structuredClone(original);
     custom.extensions.tavern_helper.scripts[4].content=custom.extensions.tavern_helper.scripts[4].content.replace(oldGate,oldGate.replace('ta-free-notice','author-notice'));
     getRule(custom).content=old.replace('原文事实短句','自定事实短句');

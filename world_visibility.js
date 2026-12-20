@@ -1,0 +1,175 @@
+// Narrator classification and verified public background.
+import { attributionKey, attributionRows, literalActor, literalSentences } from './narrator_memory.js';
+import { historyOf, rebuildKnowledge } from './knowledge_history.js';
+import { deniedWitnessInSource, npcGrantVerifier } from './npc_evidence.js';
+import { compareFactsChronologically, escapeXmlCloseTags, formatChronologicalLabel, words } from './graph_primitives.js';
+
+
+export function hasFactHolderAtFloor(graph, factId, currentMsgId = Infinity) {
+    for (const edges of graph.knowledgeEdges.values()) {
+        const edge = edges?.get?.(factId);
+        if (edge && !(edge.learnedAtMsg > currentMsgId)) return true;
+    }
+    for (const persona of graph.personas?.values?.() || []) {
+        const edge = persona?.knowledge?.get?.(factId);
+        if (edge && !(edge.learnedAtMsg > currentMsgId)) return true;
+    }
+    return false;
+}
+
+export function isSupersededAtFloor(graph, fact, currentMsgId = Infinity) {
+    if (!fact) return false;
+    const seen = new Set([fact.id]);
+    let next = graph.facts.get(fact.supersededBy);
+    while (next && !seen.has(next.id)) {
+        if (!(next.messageId > currentMsgId)) return true;
+        seen.add(next.id);
+        next = graph.facts.get(next.supersededBy);
+    }
+    return false;
+}
+
+export function listNarratorCandidates(graph) {
+    const candidates = attributionRows(graph);
+    candidates.sort((a, b) =>
+        (Number(b.enabled) - Number(a.enabled)) ||
+        ((b.messageId ?? -1) - (a.messageId ?? -1)) ||
+        ((b.orderIndex ?? 0) - (a.orderIndex ?? 0))
+    );
+    return candidates;
+}
+
+export function setNarratorBackground(graph, id, enabled, secretConfirmed = false) {
+    const fact = graph.resolveFactRef(id);
+    if (!fact) throw new Error('未找到事实 ' + id);
+    if (enabled) {
+        if (graph.hasFactHolderAtFloor(fact.id)) throw new Error('已存在角色知情边，无法标记为旁白背景');
+        if (fact.isSecret && secretConfirmed !== true) throw new Error('请先确认将这条秘密用于旁白');
+        if (!attributionRows(graph).some(f => f.id === fact.id)) throw new Error('事实已有归属或来源已失效，请刷新列表');
+    }
+    fact.narratorBackground = enabled === true;
+    fact.narratorChoice = enabled ? (fact.isSecret ? 'secret' : 'on') : 'off';
+    graph.graphVersion++;
+    graph._episodeCache?.clear?.();
+    return fact.narratorBackground;
+}
+
+// The caller supplies only the current branch's filtered prose, after
+// reconciling changed/deleted floors. No API, embedding or history replay.
+export function reconcileAttribution(graph, sourceFor, { floor = null, audit = true, disabled = null } = {}) {
+    const result = { corrected: 0, repaired: 0, activated: 0 };
+    const sources = new Map();
+    const source = fact => {
+        const event = graph.events.get(fact.eventId);
+        if (!event || event.sourceDeleted || graph.isFactSourceDeleted(fact) ||
+            event.npcRepair || event.backfill?.book || event.messageId !== fact.messageId) return null;
+        if (!sources.has(event.id)) {
+            const text = sourceFor(fact.messageId, event);
+            sources.set(event.id, text ? { text, mayDeny: /没|不|未|无|睡|昏|离场|无法|never|didn|couldn/iu.test(text) } : null);
+        }
+        return sources.get(event.id);
+    };
+    if (disabled?.size) {
+        for (const [shortId, summary] of disabled) {
+            const fact = graph.resolveFactRef(shortId);
+            if (!fact || fact.narratorChoice || fact.narratorBackground || (floor !== null && fact.messageId !== floor) ||
+                !summary || fact.content.slice(0, 80) !== summary) continue;
+            fact.narratorChoice = 'off';
+            result.preserved = (result.preserved || 0) + 1;
+        }
+    }
+    if (audit) {
+        const roster = [...graph.npcs.values()].flatMap(n => [n.name, ...(n.aliases || [])]);
+        for (const [npcId, edges] of graph.knowledgeEdges) {
+            const npc = graph.npcs.get(npcId);
+            if (!npc) continue;
+            const names = [npcId, npc.name, ...(npc.aliases || [])].filter(n => n && graph.resolveNpcId(n) === npcId);
+            for (const [id, edge] of edges) {
+                const fact = graph.facts.get(id);
+                if (!fact || (floor !== null && fact.messageId !== floor) || fact.manual || fact.authorOriginalContent ||
+                    edge.forgotten || edge.manual || fact.sourceDeleted) continue;
+                if (edge.sourceType !== 'WITNESS' && !edge.history?.some(r => r.sourceType === 'WITNESS')) continue;
+                const basis = source(fact);
+                if (!basis?.mayDeny) continue;
+                const history = historyOf(edge);
+                const keep = history.filter(r => r.sourceType !== 'WITNESS' || r.learnedAtMsg !== fact.messageId ||
+                    r.forgotten || r.manual || r.distortedContent);
+                if (keep.length === history.length || !deniedWitnessInSource(basis.text, names, fact.content, roster)) continue;
+                const changes = graph._correctionPlan(npcId, id, graph._knowledgeEntries(), [],
+                    keep.length ? rebuildKnowledge(keep) : null);
+                graph._applyKnowledgeCorrection(changes);
+                fact.evidenceIssue = true;
+                result.corrected++;
+            }
+        }
+    }
+    for (const row of attributionRows(graph, Infinity, { localFloor: floor })) {
+        if (!row.canActivate && (row.kind !== 'review' || row.isSecret)) continue;
+        const fact = graph.facts.get(row.id);
+        const event = graph.events.get(fact.eventId);
+        if (!event || event.partialDelta || event.incompleteExtraction || event.segmentOf ||
+            event.segmentIds?.length || event.backfill?.rejectedFactIds?.includes(fact.id)) continue;
+        const basis = source(fact);
+        if (!basis) continue;
+        basis.sentences ??= literalSentences(basis.text);
+        if (row.canActivate && basis.sentences.has(attributionKey(fact.content))) {
+            fact.worldVerified = true;
+            fact.narratorChoice = 'auto';
+            fact.narratorBackground = true;
+            result.activated++;
+            continue;
+        }
+        const npcId = literalActor(graph, fact, event, basis.sentences);
+        if (!npcId) continue;
+        const grant = { npcId, factId: fact.id, sourceType: 'ACTOR', sceneId: event.id,
+            learnedAtMsg: fact.messageId, quote: fact.content };
+        if (!npcGrantVerifier(basis.text, graph)(grant, fact) && graph.grantKnowledge(grant)) result.repaired++;
+    }
+    if (result.activated || result.preserved) graph.graphVersion++;
+    return result;
+}
+
+export function buildNarratorBlock(graph, query, currentMsgId = Infinity, budget = 0, { presetCalendar = false, visibleFullFloors = null } = {}) {
+    const opening = '<narrator_memory>\nNarration only. NPCs need independent knowledge.';
+    const closing = '</narrator_memory>';
+    let remaining = budget - opening.length - closing.length - 1;
+    if (remaining <= 0 || typeof query !== 'string' || !query.trim()) return '';
+    const queryTerms = words(query);
+    if (!queryTerms.size) return '';
+
+    const lowerQuery = query.toLowerCase();
+    const currentFacts = [];
+    if (!graph.hasEnabledNarration()) return '';
+    for (const row of attributionRows(graph, currentMsgId, { enabledOnly: true })) {
+        if (row.automatic && visibleFullFloors?.has?.(row.messageId)) continue;
+        const fact = graph.facts.get(row.id);
+        const metadata = [...new Set([...(fact.entities || []), ...(fact.keywords || [])]
+            .filter(term => typeof term === 'string' && term.trim())
+            .map(term => term.trim().toLowerCase()))];
+        const factTerms = words([fact.content, ...metadata].join(' '));
+        let score = 0;
+        for (const term of queryTerms) {
+            if (term.length >= 2 && factTerms.has(term) &&
+                !/^(?:今天|明天|昨天|刚才|这里|那里|现在|我们|他们|一个|什么|怎么|开始|全面|正式|即日起|一直|已经|仍然|the|this|that|and|with)$/iu.test(term)) score++;
+        }
+        for (const term of metadata) {
+            if (term.length >= 2 && lowerQuery.includes(term) && words(term).size && fact.content.toLowerCase().includes(term)) score += 0.5;
+        }
+        if (score > 0) currentFacts.push({ fact, score });
+    }
+    if (!currentFacts.length) return '';
+
+    currentFacts.sort((a, b) => b.score - a.score || compareFactsChronologically(a, b));
+    const lines = [];
+    const storyTime = graph.timeAnchor?.currentLabel || graph.timeAnchor?.baseLabel || '';
+    const floor = Number.isInteger(graph.timeAnchor?.currentFloor) ? graph.timeAnchor.currentFloor : null;
+    for (const { fact } of currentFacts) {
+        const time = formatChronologicalLabel(fact, null, storyTime, floor, presetCalendar);
+        const line = escapeXmlCloseTags(`- [${time} | 旁白背景 | id=${fact.shortId || fact.id}] ${fact.content}`);
+        if (line.length + 1 > remaining) continue;
+        lines.push(line);
+        remaining -= line.length + 1;
+        if (lines.length === 3) break;
+    }
+    return lines.length ? [opening, ...lines, closing].join('\n') : '';
+}

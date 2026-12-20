@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {LongTermEpistemicGraph, PROFILE_FIELDS} from '../long_term_graph_rag.js';
@@ -13,15 +14,15 @@ story(12,{status:'旅馆',appearance:'白衣'});
 const ctx = {chatId:'A',chat:Array.from({length:21},(_,n)=>({mes:String(n)}))};
 
 // Check the actual UI action's optimistic checks and reversible write.
-const entry = readFileSync(new URL('../index.js', import.meta.url),'utf8');
+const entry = runtimeSource();
 const range = (s, a, b) => {
     const start = s.indexOf(a), end = s.indexOf(b,start);
     assert.ok(start !== -1 && end > start);
     return s.slice(start,end);
 };
 const api = new Function('graph','getContext','floorStamp', `
-  const activeGraphChatId='A', backfillJob=null, currentChatId=()=>getContext().chatId;
-  const enqueueGraphWrite=(_id,fn)=>fn(), persistCurrentGraph=async()=>{},recordMemoryOp=()=>{},updateStatus=()=>{};
+  const storeState={activeGraphChatId:'A'}, archiveState={backfillJob:null}, currentChatId=()=>getContext().chatId;
+  const enqueueGraphWrite=(_id,fn)=>fn(), persistCurrentGraph=async()=>{},recordMemoryOp=()=>{},uiHooks={updateStatus(){}};
   ${range(entry,'function floorIdentity(', 'function initFloorSwipeMap(')}
   return ({${range(entry,'    inspectNpcProfileHistory(', '    async seedNpcProfileFromLore(')}});
 `)(graph,()=>ctx,floorStamp);

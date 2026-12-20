@@ -65,10 +65,10 @@ async function setupLive(t, respond, { withLore = false } = {}) {
     await handlers.get('chat_changed')();
     const drain = async () => {
         for (let i = 0; i < 16; i++) {
-            const chain = vm.runInNewContext('silentExtractChain', env);
+            const chain = vm.runInNewContext('jobState.silentExtractChain', env);
             await chain;
             await flush();
-            if (chain === vm.runInNewContext('silentExtractChain', env)) return;
+            if (chain === vm.runInNewContext('jobState.silentExtractChain', env)) return;
         }
         assert.fail('后台任务队列未收敛');
     };

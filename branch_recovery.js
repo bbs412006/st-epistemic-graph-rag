@@ -1,0 +1,715 @@
+// Rollback, selection of a swipe, deletion, truncation and dependent evidence.
+import { retractProfileSources } from './role_profiles.js';
+import { addEvidence, cloneEvidence, removeEvidence, shiftEvidence } from './knowledge_history.js';
+import { removePersonaEvidence, restorePersonaEvidence, shiftPersonaEvidence, snapshotPersonaEvidence } from './persona_knowledge.js';
+import { feedbackSnapshot, removeFeedback, restoreFeedback } from './recall_feedback.js';
+import { hasOwn } from './graph_primitives.js';
+import { readRelation } from './relation_history.js';
+import { copyBeliefs, updateAllBeliefs } from './perspective_beliefs.js';
+import { receiptSnapshot } from './recall_counts.js';
+import { appendCommitment, normalizeCommitment, rebaseCommitment, snapshotCommitments } from './commitment_history.js';
+import { profileEdits } from './role_engine.js';
+
+
+/**
+ * D5 / #10：三红某大总结批次因删楼失效后，保留已转换记忆记录供面板审计并标记 sourceDeleted（停用召回/注入），
+ * 同时释放恢复楼层的覆盖标记、清理失效事实的 recallLog 并失效事件段缓存。
+ */
+export function markTransamBatchInvalidated(graph, batchId, restoredFloors = [], currentStamp = null) {
+    let markedEvents = 0;
+    const invalidatedEventIds = new Set();
+    const needle = batchId ? JSON.stringify(String(batchId)) : '';
+    const restoredSet = new Set((Array.isArray(restoredFloors) ? restoredFloors : []).filter(Number.isInteger));
+    const hasOverlap = (refs) => restoredSet.size > 0 && Array.isArray(refs) &&
+        refs.some(([f, stamp]) => restoredSet.has(f) && (currentStamp === null || stamp !== currentStamp));
+    for (const ev of graph.events.values()) {
+        if (ev.backfill) {
+            // Retiring a summary does not retire a direct extraction of
+            // its unchanged original. Edits still check the row stamp.
+            if (batchId && currentStamp === null && !ev.backfill.book &&
+                String(ev.id).startsWith('eg-backfill:["chat",')) continue;
+            const hitBatch = (batchId && (
+                ev.backfill.batch === batchId ||
+                (Array.isArray(ev.backfill.contributingBatches) && ev.backfill.contributingBatches.includes(batchId)) ||
+                (needle && String(ev.id).includes(needle))
+            )) || hasOverlap(ev.backfill.refs);
+            if (hitBatch) {
+                ev.backfill.sourceDeleted = true;
+                invalidatedEventIds.add(ev.id);
+                markedEvents++;
+            }
+        }
+        if (ev.npcRepair?.sourceKind === 'summary') {
+            const hitRepair = (batchId && (
+                (Array.isArray(ev.npcRepair.contributingBatches) && ev.npcRepair.contributingBatches.includes(batchId)) ||
+                (needle && String(ev.npcRepair.sourceKey || '').includes(needle))
+            )) || hasOverlap(ev.npcRepair.refs);
+            if (hitRepair) {
+                ev.npcRepair.sourceDeleted = true;
+                invalidatedEventIds.add(ev.id);
+                markedEvents++;
+            }
+        }
+    }
+    if (invalidatedEventIds.size > 0) {
+        retractProfileSources(graph,invalidatedEventIds);
+        const invalidatedFactIds = new Set();
+        for (const fact of graph.facts.values()) {
+            if (invalidatedEventIds.has(fact.eventId)) invalidatedFactIds.add(fact.id);
+        }
+        if (invalidatedFactIds.size > 0) {
+            graph.pruneRecallLog({ factIds: invalidatedFactIds });
+            graph.removeCommitmentEvidence(v=>invalidatedFactIds.has(v.factId));
+            graph.invalidateChaptersByFactIds(invalidatedFactIds);
+        }
+    }
+    let releasedCoverage = 0;
+    for (const f of restoredSet) {
+        if (currentStamp !== null && graph.coveredFloors.get(f) === currentStamp) continue;
+        if (graph.coveredFloors.delete(f)) releasedCoverage++;
+        graph.invalidateChaptersAtFloor(f);
+    }
+    if (markedEvents > 0 || releasedCoverage > 0) {
+        graph.graphVersion++;
+        graph._episodeCache?.clear?.();
+    }
+    return { markedEvents, releasedCoverage };
+}
+
+export function rebuildDerivedIndexes(graph) {
+    graph.entities = new Map();
+    graph.factsByFloor = new Map();
+    graph.factsByStateKey = new Map();
+    for (const fact of graph.facts.values()) {
+        if (fact.supersededBy && !graph.facts.has(fact.supersededBy)) {
+            fact.supersededBy = null;
+        }
+        if (!graph.factsByFloor.has(fact.messageId)) graph.factsByFloor.set(fact.messageId, new Set());
+        graph.factsByFloor.get(fact.messageId).add(fact.id);
+        if (fact.state) graph._indexFactState(fact);
+        for (const ent of fact.entities || []) {
+            if (!graph.entities.has(ent)) graph.entities.set(ent, new Set());
+            graph.entities.get(ent).add(fact.id);
+        }
+    }
+    for (const fact of graph.facts.values()) {
+        if (fact.supersedesFactId && graph.facts.has(fact.supersedesFactId)) {
+            graph.facts.get(fact.supersedesFactId).supersededBy = fact.id;
+        }
+    }
+    graph.graphVersion++;
+    graph._episodeCache?.clear?.();
+}
+
+export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, keepVerifiedRecalls = false } = {}) {
+    const removedEventIds = new Set();
+    const pairedFloorsToClear = new Set();
+    for (const [evId, ev] of graph.events) {
+        if (!ev.backfill && (ev.messageId === floorIndex || ev.npcRepair?.refs?.some(([i])=>i===floorIndex))) {
+            removedEventIds.add(evId);
+            if (Array.isArray(ev.coveredPairFloors)) {
+                for (const pIdx of ev.coveredPairFloors) {
+                    if (Number.isInteger(pIdx)) pairedFloorsToClear.add(pIdx);
+                }
+            }
+            graph.events.delete(evId);
+        } else if (!ev.backfill && Array.isArray(ev.coveredPairFloors) && ev.coveredPairFloors.includes(floorIndex)) {
+            ev.coveredPairFloors = ev.coveredPairFloors.filter(idx => idx !== floorIndex);
+        }
+    }
+    const removedFactIds = new Set();
+    for (const [fId, fact] of graph.facts) {
+        const ev = graph.events.get(fact.eventId);
+        if (removedEventIds.has(fact.eventId) || (!ev?.backfill && fact.messageId === floorIndex)) {
+            removedFactIds.add(fId);
+            graph.facts.delete(fId);
+        }
+    }
+    const removedPairs = new Map();
+    for (const [npcId, npcEdges] of graph.knowledgeEdges) {
+        for (const [fId, edge] of npcEdges) {
+            if (removedFactIds.has(fId)) {
+                npcEdges.delete(fId);
+                continue;
+            }
+            const kept = removeEvidence(edge, at => at === floorIndex);
+            if (kept === edge) continue;
+            if (kept) {
+                npcEdges.set(fId, kept);
+                graph.invalidateChaptersByFactIds(new Set([fId]), npcId);
+            } else {
+                npcEdges.delete(fId);
+                if (!removedPairs.has(npcId)) removedPairs.set(npcId, new Set());
+                removedPairs.get(npcId).add(fId);
+            }
+        }
+    }
+    removePersonaEvidence(graph, removedFactIds, at => at === floorIndex);
+    graph.messagePresence.delete(floorIndex);
+    graph.coveredFloors.delete(floorIndex);
+    for (const pIdx of pairedFloorsToClear) {
+        graph.coveredFloors.delete(pIdx);
+    }
+    graph.beliefObservations = graph.beliefObservations.filter(row =>
+        row.observedAtMsg !== floorIndex && !removedFactIds.has(row.factId) &&
+        !removedPairs.get(row.npcId)?.has(row.factId));
+    graph.recallLog.delete(floorIndex);
+    // A continued reply can rebuild all earlier segments on this floor.
+    // Temporarily detach their receipts before pruning the old facts.
+    if (!keepVerifiedRecalls) removeFeedback(graph,r=>r.floor===floorIndex);
+    const retainedReceipts = [];
+    for (const [id, row] of graph.verifiedRecalls) {
+        if (row.floor !== floorIndex) continue;
+        if (keepVerifiedRecalls) retainedReceipts.push(row);
+        graph.verifiedRecalls.delete(id);
+    }
+    for (const npc of graph.npcs.values()) {
+        if (!npc?.aliasCandidates || typeof npc.aliasCandidates !== 'object') continue;
+        for (const [alias, info] of Object.entries(npc.aliasCandidates)) {
+            if (!Array.isArray(info?.floors)) continue;
+            const nextFloors = info.floors.filter(fl => fl !== floorIndex);
+            if (nextFloors.length === 0) delete npc.aliasCandidates[alias];
+            else {
+                info.floors = nextFloors;
+                info.count = nextFloors.length;
+                info.lastSeenMsg = nextFloors[nextFloors.length - 1];
+            }
+        }
+        if (Object.keys(npc.aliasCandidates).length === 0) delete npc.aliasCandidates;
+    }
+    if (removedFactIds.size > 0 || removedPairs.size > 0) {
+        graph.pruneRecallLog({ factIds: removedFactIds, removedPairs });
+        graph.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
+    }
+    for (const row of retainedReceipts) graph.verifiedRecalls.set(row.id, row);
+    if (!keepManualRelations) for (const p of graph.personas.values()) if (p.edits) p.edits=p.edits.filter(r=>r.floor!==floorIndex);
+    graph.rollbackProfileAtFloor(floorIndex);
+    graph.rollbackRelationsAtFloor(floorIndex, keepManualRelations);
+    graph.rollbackCommitmentsAtFloor(floorIndex);
+    graph.roleStates = graph.roleStates.filter(r => r.floor !== floorIndex);
+    if (removedFactIds.size > 0) graph.invalidateChaptersByFactIds(removedFactIds);
+    for (const [nid, fSet] of removedPairs) {
+        graph.invalidateChaptersByFactIds(fSet, nid);
+    }
+    graph.invalidateChaptersAtFloor(floorIndex);
+    graph.rebuildDerivedIndexes();
+    graph.recomputeCurrentStoryTime();
+}
+
+export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, canRestore = null, previousStamp = null) {
+    const oldKey = String(oldSwipeId ?? 0);
+    const newKey = String(newSwipeId ?? 0);
+
+    const snapEvents = [];
+    const snapEventIds = new Set();
+    const snapCoveredPairs = [];
+    const seenPairFloors = new Set();
+    for (const [evId, ev] of graph.events) {
+        if (!ev.backfill && !ev.npcRepair && ev.messageId === floorIndex) {
+            snapEventIds.add(evId);
+            snapEvents.push([
+                evId,
+                {
+                    ...ev,
+                    participants: Array.isArray(ev.participants) ? [...ev.participants] : ev.participants,
+                    ...(Array.isArray(ev.coveredPairFloors) ? { coveredPairFloors: [...ev.coveredPairFloors] } : {})
+                }
+            ]);
+            if (Array.isArray(ev.coveredPairFloors)) {
+                for (const pIdx of ev.coveredPairFloors) {
+                    if (pIdx !== floorIndex && !seenPairFloors.has(pIdx) && graph.coveredFloors.has(pIdx)) {
+                        seenPairFloors.add(pIdx);
+                        snapCoveredPairs.push([pIdx, graph.coveredFloors.get(pIdx)]);
+                    }
+                }
+            }
+        }
+    }
+    const snapFacts = [];
+    const snapFactIds = new Set();
+    for (const [fId, fact] of graph.facts) {
+        if (graph.events.get(fact.eventId)?.npcRepair) continue; // re-review edited/swiped sources, never restore stale repair
+        if (snapEventIds.has(fact.eventId) || (!graph.events.get(fact.eventId)?.backfill && fact.messageId === floorIndex)) {
+            snapFactIds.add(fId);
+            snapFacts.push([fId, { ...fact }]);
+        }
+    }
+    const personaEdges = snapshotPersonaEvidence(graph, floorIndex, snapFactIds);
+    const snapEdges = [];
+    for (const [npcId, npcEdges] of graph.knowledgeEdges) {
+        for (const [fId, edge] of npcEdges) {
+            if (graph.events.get(graph.facts.get(fId)?.eventId)?.npcRepair) continue;
+            // Facts born on this branch travel with the full edge. For a
+            // pre-existing fact, stash only evidence tied to this floor.
+            const saved = snapFactIds.has(fId) ? edge :
+                edge.history?.length || edge.conflictRumor
+                    ? removeEvidence(edge, at => at !== floorIndex)
+                    : edge.learnedAtMsg === floorIndex ? edge : null;
+            if (saved) snapEdges.push([npcId, fId, cloneEvidence(saved)]);
+        }
+    }
+    const snapBeliefs = graph.beliefObservations.filter(row =>
+        row.observedAtMsg === floorIndex || snapFactIds.has(row.factId) ||
+        graph.knowledgeEdges.get(row.npcId)?.get(row.factId)?.learnedAtMsg === floorIndex);
+    const snapPresence = graph.messagePresence.has(floorIndex) ? new Set(graph.messagePresence.get(floorIndex)) : null;
+    const snapCovered = graph.coveredFloors.has(floorIndex) ? graph.coveredFloors.get(floorIndex) : undefined;
+    const receipts = [...graph.verifiedRecalls.values()].filter(row => row.floor === floorIndex);
+    const snapRecallLog = graph.recallLog.has(floorIndex)
+        ? Array.from(graph.recallLog.get(floorIndex).entries()).map(([nid, set]) => [nid, Array.from(set)])
+        : null;
+    const snapProfileOps = [];
+    const snapRelationOps = [];
+    for (const [npcId, npc] of graph.npcs) {
+        const revs = npc?.profile?.revisions?.filter(r => r.floor === floorIndex);
+        // Preserve each source on a mixed story/lore/manual floor.
+        for (const rev of revs || []) {
+            const next = {};
+            for (const key of Object.keys(rev.prev || {})) {
+                next[key] = hasOwn(rev.next, key) ? rev.next[key] : (npc.profile[key] || null);
+            }
+            snapProfileOps.push([npcId, { ...rev, prev: { ...rev.prev }, next }]);
+        }
+    }
+    for (const [owner, person] of graph._relationOwners()) {
+        for (const [target, rel] of Object.entries(person?.relations || {})) {
+            const history = rel?.historyVersion === 2 ? rel : readRelation(rel);
+            for (const rev of history?.revisions || []) {
+                if (rev.floor !== floorIndex) continue;
+                // A later relation state never belongs to an older swipe.
+                snapRelationOps.push([owner, target, { ...rev, next: { ...rev.next } }]);
+            }
+        }
+    }
+    const snapStates = graph.roleStates.filter(r => r.floor === floorIndex).map(r => ({ ...r }));
+    if (!graph.swipeBranches.has(floorIndex)) {
+        graph.swipeBranches.set(floorIndex, new Map());
+    }
+    graph.swipeBranches.get(floorIndex).set(oldKey, {
+        events: snapEvents,
+        facts: snapFacts,
+        edges: snapEdges,
+        profileEdits:[...graph.personas].flatMap(([id,p])=>(p.edits||[]).filter(r=>r.floor===floorIndex).map(r=>[id,r])),
+        ...(personaEdges.length && { personaEdges }),
+        presence: snapPresence,
+        ...(snapBeliefs.length && { beliefObservations: copyBeliefs(snapBeliefs) }),
+        covered: snapCovered,
+        ...(snapCoveredPairs.length ? { coveredPairs: snapCoveredPairs } : {}),
+        ...feedbackSnapshot([...graph.judgeFeedback],floorIndex),
+        ...receiptSnapshot({verifiedRecalls:receipts,recallStamp:previousStamp},floorIndex),
+        ...(snapRecallLog && snapRecallLog.length ? { recallLog: snapRecallLog } : {}),
+        ...(snapProfileOps.length ? { profileOps: snapProfileOps } : {}),
+        ...(snapRelationOps.length ? { relationOps: snapRelationOps } : {}),
+        ...(previousStamp && !snapEvents.length && snapRelationOps.length && {relationStamp:previousStamp}),
+        ...(snapStates.length && {roleStates: snapStates}),
+        ...snapshotCommitments(graph.commitments,floorIndex)
+    });
+    while (graph.swipeBranches.size > 3) {
+        const oldestFloor = graph.swipeBranches.keys().next().value;
+        graph.swipeBranches.delete(oldestFloor);
+    }
+
+    graph.rollbackFloor(floorIndex);
+
+    const targetSnap = graph.swipeBranches.get(floorIndex)?.get(newKey);
+    if (!targetSnap || (canRestore && !canRestore(targetSnap))) return false;
+
+    for (const [evId, ev] of targetSnap.events) {
+        graph.events.set(evId, { ...ev });
+    }
+    for (const [fId, fact] of targetSnap.facts) {
+        graph.facts.set(fId, { ...fact });
+    }
+    for (const [id,r] of targetSnap.profileEdits||[]) {
+        const actor=graph.personas.get(id);
+        if (actor) actor.edits=[...(actor.edits||[]),...profileEdits([r])].sort((a,b)=>a.floor-b.floor);
+    }
+    restorePersonaEvidence(graph, targetSnap.personaEdges);
+    for (const [npcId, fId, edge] of targetSnap.edges) {
+        const fact = graph.facts.get(fId);
+        if (!fact || fact.authorRevoked?.includes(npcId) || !graph.ensureNpc(npcId)) continue;
+        const edges = graph.knowledgeEdges.get(npcId);
+        const base = edges.get(fId);
+        edges.set(fId, base ? addEvidence(base, edge) : cloneEvidence(edge));
+    }
+    // Legacy branches stored a separate rumor rather than testimony.
+    for (const [npcId, fId, rumor] of targetSnap.rumors || []) {
+        const edges = graph.knowledgeEdges.get(npcId);
+        const edge = edges?.get(fId);
+        if (edge && !graph.facts.get(fId)?.authorRevoked?.includes(npcId)) {
+            edges.set(fId, addEvidence(edge, { ...rumor, factId: fId }));
+        }
+    }
+    if (targetSnap.presence) {
+        graph.messagePresence.set(floorIndex, new Set(targetSnap.presence));
+    }
+    for (const belief of targetSnap.beliefObservations || []) graph.recordBelief(belief);
+    if (targetSnap.covered !== undefined) {
+        graph.coveredFloors.set(floorIndex, targetSnap.covered);
+    }
+    if (Array.isArray(targetSnap.coveredPairs)) {
+        for (const [pIdx, pStamp] of targetSnap.coveredPairs) {
+            if (Number.isInteger(pIdx)) {
+                graph.coveredFloors.set(pIdx, pStamp);
+            }
+        }
+    }
+    if (Array.isArray(targetSnap.recallLog) && targetSnap.recallLog.length) {
+        const restoredMap = new Map();
+        for (const [nid, ids] of targetSnap.recallLog) {
+            if (Array.isArray(ids) && ids.length) restoredMap.set(nid, new Set(ids));
+        }
+        if (restoredMap.size > 0) graph.recallLog.set(floorIndex, restoredMap);
+    }
+    if (Array.isArray(targetSnap.profileOps) && targetSnap.profileOps.length) {
+        for (const [nid, op] of targetSnap.profileOps) {
+            if (!nid || !op?.next) continue;
+            graph.updateNpcProfile(nid, op.next, {
+                floor: floorIndex,
+                source: op.source || 'story',
+                originEvent:op.originEvent??null,
+                recordRevision: true,
+                ...(op.loreSeeded ? { loreSeeded: true } : {})
+            });
+        }
+    }
+    if (Array.isArray(targetSnap.relationOps) && targetSnap.relationOps.length) {
+        for (const [nid, target, op] of targetSnap.relationOps) {
+            if (!nid || !target || !op) continue;
+            graph._writeRelation(nid, target, op.next || op, {
+                floor: floorIndex, source: op.source || 'story',
+                restore: true, remove: op.remove === true
+            });
+        }
+    }
+    graph.importRoleStates(targetSnap.roleStates);
+    for (const c of targetSnap.commitmentsCreated || []) {
+        const saved = normalizeCommitment(c);
+        if (saved) graph.commitments.set(saved.id,saved);
+    }
+    for (const row of targetSnap.commitmentsResolved || []) {
+        const prior = graph.commitments.get(row.id);
+        if (!prior) continue;
+        if (row.version) {
+            const restored = appendCommitment(prior,row.version);
+            if (restored) graph.commitments.set(row.id,restored);
+        } else graph.resolveCommitment(row.id,{status:row.status,floor:floorIndex});
+    }
+    restoreFeedback(graph,targetSnap,floorIndex);
+    graph.recordVerifiedRecalls(targetSnap.verifiedRecalls);
+    graph.recordCommitmentReminders(floorIndex,targetSnap.commitmentReminders);
+    graph.rebuildDerivedIndexes();
+    graph.recomputeCurrentStoryTime();
+    return true;
+}
+
+export function shiftFloorsAfterDelete(graph, deletedIndex) {
+    // A multi-floor summary cannot prove which sentences survived. Retire
+    // the affected receipts while refs still identify the deleted row,
+    // even when no TRANS-AM invalidation event follows the splice.
+    graph.markTransamBatchInvalidated('', [deletedIndex]);
+    graph.rollbackFloor(deletedIndex);
+    graph.swipeBranches.delete(deletedIndex);
+
+    updateAllBeliefs(graph, row => {
+        if (row.observedAtMsg === deletedIndex) return null;
+        if (row.observedAtMsg > deletedIndex) row.observedAtMsg--;
+        return row;
+    });
+    const orphanedEventIds = new Set();
+    for (const [evId, ev] of graph.events) {
+        if (typeof ev.messageId === 'number' && ev.messageId > deletedIndex) {
+            ev.messageId -= 1;
+        }
+        if (Array.isArray(ev.npcRepair?.refs)) {
+            const hadRefs = ev.npcRepair.refs.length > 0;
+            ev.npcRepair.refs = ev.npcRepair.refs
+                .filter(([idx]) => idx !== deletedIndex)
+                .map(([idx, stamp]) => [idx > deletedIndex ? idx - 1 : idx, stamp]);
+            if (ev.npcRepair.refs.length) {
+                const floors = ev.npcRepair.refs.map(([idx]) => idx);
+                ev.npcRepair.floorRange = [Math.min(...floors), Math.max(...floors)];
+            } else if (hadRefs) {
+                orphanedEventIds.add(evId);
+                graph.events.delete(evId);
+                continue;
+            }
+        }
+        if (Array.isArray(ev.backfill?.refs)) {
+            const hadRefs = ev.backfill.refs.length > 0;
+            ev.backfill.refs = ev.backfill.refs
+                .filter(([idx]) => idx !== deletedIndex)
+                .map(([idx, stamp]) => [idx > deletedIndex ? idx - 1 : idx, stamp]);
+            // #5: 若某回填事件的所有来源楼层都被删空（例如整段删尾），同步清理该事件与事实，避免残留孤儿事实
+            if (hadRefs && ev.backfill.refs.length === 0) {
+                orphanedEventIds.add(evId);
+                graph.events.delete(evId);
+                continue;
+            }
+            if (ev.backfill.refs.length > 0 && ev.messageId === deletedIndex) {
+                ev.messageId = Math.max(...ev.backfill.refs.map(([idx]) => idx));
+            }
+        }
+        if (Array.isArray(ev.coveredPairFloors)) {
+            ev.coveredPairFloors = ev.coveredPairFloors
+                .filter(idx => idx !== deletedIndex)
+                .map(idx => (idx > deletedIndex ? idx - 1 : idx));
+        }
+    }
+
+    const removedFactIds = new Set();
+    for (const [fId, fact] of graph.facts) {
+        if (orphanedEventIds.has(fact.eventId)) {
+            removedFactIds.add(fId);
+            graph.facts.delete(fId);
+            continue;
+        }
+        if (typeof fact.messageId === 'number' && fact.messageId > deletedIndex) {
+            fact.messageId -= 1;
+        } else if (typeof fact.messageId === 'number' && fact.messageId === deletedIndex) {
+            const ev = graph.events.get(fact.eventId);
+            if (ev?.backfill?.refs?.length) {
+                fact.messageId = Math.max(...ev.backfill.refs.map(([idx]) => idx));
+            }
+        }
+    }
+    for (const npcEdges of graph.knowledgeEdges.values()) {
+        for (const [fId, edge] of npcEdges) {
+            if (removedFactIds.has(fId)) {
+                npcEdges.delete(fId);
+                continue;
+            }
+            npcEdges.set(fId, shiftEvidence(edge, deletedIndex));
+        }
+    }
+
+    const shiftMapKeys = (map) => {
+        const next = new Map();
+        for (const [k, v] of map) {
+            if (k === deletedIndex) continue;
+            next.set(k > deletedIndex ? k - 1 : k, v);
+        }
+        return next;
+    };
+    shiftPersonaEvidence(graph, deletedIndex, removedFactIds);
+    for (const p of graph.personas.values()) if (p.edits)
+        p.edits=p.edits.filter(r=>r.floor!==deletedIndex).map(r=>({...r,floor:r.floor>deletedIndex?r.floor-1:r.floor}));
+    graph.personaFloors = shiftMapKeys(graph.personaFloors);
+    graph._personaCache = null;
+    graph.messagePresence = shiftMapKeys(graph.messagePresence);
+    graph.coveredFloors = shiftMapKeys(graph.coveredFloors);
+    graph.recallLog = shiftMapKeys(graph.recallLog);
+    removeFeedback(graph,r=>r.floor===deletedIndex);
+    for (const r of graph.judgeFeedback.values()) if (r.floor>deletedIndex) r.floor--;
+    for (const row of graph.verifiedRecalls.values()) if (row.floor > deletedIndex) row.floor--;
+    for (const npc of graph.npcs.values()) {
+        if (!npc?.aliasCandidates || typeof npc.aliasCandidates !== 'object') continue;
+        for (const [alias, info] of Object.entries(npc.aliasCandidates)) {
+            if (!Array.isArray(info?.floors)) continue;
+            const nextFloors = info.floors
+                .filter(fl => fl !== deletedIndex)
+                .map(fl => (fl > deletedIndex ? fl - 1 : fl));
+            if (!nextFloors.length) {
+                delete npc.aliasCandidates[alias];
+            } else {
+                info.floors = nextFloors;
+                info.count = nextFloors.length;
+                info.lastSeenMsg = nextFloors[nextFloors.length - 1];
+            }
+        }
+        if (Object.keys(npc.aliasCandidates).length === 0) delete npc.aliasCandidates;
+    }
+    if (removedFactIds.size > 0) {
+        graph.pruneRecallLog({ factIds: removedFactIds });
+        graph.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
+    }
+    graph.shiftProfileRevisionsAfterDelete(deletedIndex);
+    graph.shiftRelationsAfterDelete(deletedIndex);
+    graph.shiftCommitmentsAfterDelete(deletedIndex);
+    for (const row of graph.roleStates) if (row.floor > deletedIndex) row.floor--;
+    if (removedFactIds.size > 0) graph.invalidateChaptersByFactIds(removedFactIds);
+    graph.shiftChaptersAfterDelete(deletedIndex);
+    // 第三轮#2: 删楼后不仅平移 swipeBranches 键，还必须同步重算快照内部的 event/fact/edge/coveredPairs 楼层坐标
+    const shiftIdx = (idx) => (typeof idx === 'number' && idx > deletedIndex ? idx - 1 : idx);
+    const rebaseSwipeSnap = (snap) => {
+        if (!snap || typeof snap !== 'object') return snap;
+        const nextEvents = (Array.isArray(snap.events) ? snap.events : []).map(([evId, ev]) => {
+            const nextEv = { ...ev };
+            if (typeof nextEv.messageId === 'number') nextEv.messageId = shiftIdx(nextEv.messageId);
+            if (Array.isArray(nextEv.coveredPairFloors)) {
+                nextEv.coveredPairFloors = nextEv.coveredPairFloors
+                    .filter(idx => idx !== deletedIndex)
+                    .map(shiftIdx);
+            }
+            if (Array.isArray(nextEv.backfill?.refs)) {
+                nextEv.backfill = {
+                    ...nextEv.backfill,
+                    refs: nextEv.backfill.refs
+                        .filter(([idx]) => idx !== deletedIndex)
+                        .map(([idx, stamp]) => [shiftIdx(idx), stamp])
+                };
+            }
+            if (Array.isArray(nextEv.npcRepair?.refs)) {
+                const nextRefs = nextEv.npcRepair.refs
+                    .filter(([idx]) => idx !== deletedIndex)
+                    .map(([idx, stamp]) => [shiftIdx(idx), stamp]);
+                const fls = nextRefs.map(([idx]) => idx);
+                nextEv.npcRepair = {
+                    ...nextEv.npcRepair,
+                    refs: nextRefs,
+                    ...(fls.length ? { floorRange: [Math.min(...fls), Math.max(...fls)] } : {})
+                };
+            }
+            return [evId, nextEv];
+        });
+        const nextFacts = (Array.isArray(snap.facts) ? snap.facts : []).map(([fId, fact]) => [
+            fId,
+            {
+                ...fact,
+                ...(typeof fact?.messageId === 'number' ? { messageId: shiftIdx(fact.messageId) } : {})
+            }
+        ]);
+        const nextEdges = (snap.edges || []).map(([npcId, fId, edge]) =>
+            [npcId, fId, shiftEvidence(edge, deletedIndex)]).filter(([, , edge]) => edge);
+        const nextCoveredPairs = Array.isArray(snap.coveredPairs)
+            ? snap.coveredPairs
+                .filter(([pIdx]) => pIdx !== deletedIndex)
+                .map(([pIdx, pStamp]) => [shiftIdx(pIdx), pStamp])
+            : undefined;
+        const nextProfileOps = Array.isArray(snap.profileOps)
+            ? snap.profileOps.map(([nid, op]) => [nid, { ...op, floor: shiftIdx(op.floor) }])
+            : undefined;
+        const nextRelationOps = Array.isArray(snap.relationOps)
+            ? snap.relationOps.map(([nid, target, op]) => [nid, target, { ...op, floor: shiftIdx(op.floor) }])
+            : undefined;
+        const nextCommitmentsCreated = snap.commitmentsCreated?.map(normalizeCommitment).filter(Boolean)
+            .map(c=>rebaseCommitment(c,v=>v.floor===deletedIndex,shiftIdx,r=>r.floor===deletedIndex)).filter(Boolean);
+        const nextCommitmentsResolved = snap.commitmentsResolved?.map(r=>({...r,floor:shiftIdx(r.floor),
+            ...(r.version && {version:{...r.version,floor:shiftIdx(r.version.floor)}})}));
+        return {
+            ...snap,
+            events: nextEvents,
+            facts: nextFacts,
+            edges: nextEdges,
+            ...(snap.rumors && { rumors: snap.rumors.map(([npc, id, rumor]) =>
+                [npc, id, { ...rumor, learnedAtMsg: shiftIdx(rumor.learnedAtMsg) }]) }),
+            ...(nextCoveredPairs ? { coveredPairs: nextCoveredPairs } : {}),
+            ...(nextProfileOps ? { profileOps: nextProfileOps } : {}),
+            ...(nextRelationOps ? { relationOps: nextRelationOps } : {}),
+            ...(snap.roleStates && { roleStates: snap.roleStates.map(r => ({ ...r, floor: shiftIdx(r.floor) })) }),
+            ...(snap.profileEdits && {profileEdits:snap.profileEdits.map(([id,r])=>[id,{...r,floor:shiftIdx(r.floor)}])}),
+            ...(snap.contributions && {contributions:snap.contributions.map(([k,r])=>[k,{...r,floor:shiftIdx(r.floor)}])}),
+            ...(snap.verifiedRecalls && { verifiedRecalls:snap.verifiedRecalls.map(r=>({...r, floor:shiftIdx(r.floor)})) }),
+            ...(snap.commitmentReminders && {commitmentReminders:snap.commitmentReminders.map(r=>({...r,floor:shiftIdx(r.floor)}))}),
+            ...(nextCommitmentsCreated ? { commitmentsCreated: nextCommitmentsCreated } : {}),
+            ...(nextCommitmentsResolved ? { commitmentsResolved: nextCommitmentsResolved } : {})
+        };
+    };
+    const nextSwipes = new Map();
+    for (const [k, branchMap] of graph.swipeBranches) {
+        if (k === deletedIndex) continue;
+        const rebasedBranches = new Map();
+        for (const [swipeKey, snap] of branchMap) {
+            rebasedBranches.set(swipeKey, rebaseSwipeSnap(snap));
+        }
+        nextSwipes.set(k > deletedIndex ? k - 1 : k, rebasedBranches);
+    }
+    graph.swipeBranches = nextSwipes;
+    graph.rebuildDerivedIndexes();
+    if (graph.timeAnchor && Number.isInteger(graph.timeAnchor.baseFloor) && graph.timeAnchor.baseFloor > deletedIndex) {
+        graph.timeAnchor.baseFloor -= 1;
+    }
+    graph.recomputeCurrentStoryTime();
+}
+
+export function truncateFromFloor(graph, minFloor) {
+    const removedEventIds = new Set();
+    const pairedFloorsToClear = new Set();
+    for (const [evId, ev] of graph.events) {
+        if (ev.backfill && Array.isArray(ev.backfill.refs)) {
+            ev.backfill.refs = ev.backfill.refs.filter(([idx]) => idx < minFloor);
+            if (!ev.backfill.refs.length || ev.messageId >= minFloor) {
+                removedEventIds.add(evId);
+                graph.events.delete(evId);
+            }
+        } else if (ev.messageId >= minFloor) {
+            removedEventIds.add(evId);
+            if (Array.isArray(ev.coveredPairFloors)) {
+                for (const pIdx of ev.coveredPairFloors) {
+                    if (Number.isInteger(pIdx)) pairedFloorsToClear.add(pIdx);
+                }
+            }
+            graph.events.delete(evId);
+        } else if (Array.isArray(ev.coveredPairFloors)) {
+            ev.coveredPairFloors = ev.coveredPairFloors.filter(idx => idx < minFloor);
+        }
+    }
+    const removedFactIds = new Set();
+    for (const [fId, fact] of graph.facts) {
+        if (removedEventIds.has(fact.eventId) || fact.messageId >= minFloor) {
+            removedFactIds.add(fId);
+            graph.facts.delete(fId);
+        }
+    }
+    const removedPairs = new Map();
+    for (const [npcId, npcEdges] of graph.knowledgeEdges) {
+        for (const [fId, edge] of npcEdges) {
+            if (removedFactIds.has(fId)) {
+                npcEdges.delete(fId);
+                continue;
+            }
+            const kept = removeEvidence(edge, at => at >= minFloor);
+            if (kept === edge) continue;
+            if (kept) {
+                npcEdges.set(fId, kept);
+                graph.invalidateChaptersByFactIds(new Set([fId]), npcId);
+            } else {
+                npcEdges.delete(fId);
+                if (!removedPairs.has(npcId)) removedPairs.set(npcId, new Set());
+                removedPairs.get(npcId).add(fId);
+            }
+        }
+    }
+    removePersonaEvidence(graph, removedFactIds, at => at >= minFloor);
+    for (const p of graph.personas.values()) if (p.edits) p.edits=p.edits.filter(r=>r.floor<minFloor);
+    for (const at of graph.personaFloors.keys()) if (at >= minFloor) graph.personaFloors.delete(at);
+    graph._personaCache = null;
+    for (const k of [...graph.messagePresence.keys()]) {
+        if (k >= minFloor) graph.messagePresence.delete(k);
+    }
+    for (const k of [...graph.coveredFloors.keys()]) {
+        if (k >= minFloor || pairedFloorsToClear.has(k)) graph.coveredFloors.delete(k);
+    }
+    for (const [floor, branches] of graph.swipeBranches) {
+        if (floor >= minFloor) {
+            graph.swipeBranches.delete(floor);
+        } else {
+            for (const branch of branches.values()) {
+                if (branch.personaEdges) branch.personaEdges = branch.personaEdges.map(([id, fid, edge]) =>
+                    [id, fid, removeEvidence(edge, at => at >= minFloor)]).filter(([, , edge]) => edge);
+                branch.edges = (branch.edges || []).map(([npcId, id, edge]) =>
+                    [npcId, id, removeEvidence(edge, at => at >= minFloor)]).filter(([, , edge]) => edge);
+            }
+        }
+    }
+    removeFeedback(graph,r=>r.floor>=minFloor);
+    for (const [id,row] of graph.verifiedRecalls) if (row.floor >= minFloor) graph.verifiedRecalls.delete(id);
+    for (const k of [...graph.recallLog.keys()]) {
+        if (k >= minFloor) graph.recallLog.delete(k);
+    }
+    if (removedFactIds.size > 0 || removedPairs.size > 0) {
+        graph.pruneRecallLog({ factIds: removedFactIds, removedPairs });
+        graph.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
+    }
+    graph.rollbackProfileFromFloor(minFloor);
+    updateAllBeliefs(graph, row => row.observedAtMsg >= minFloor || removedFactIds.has(row.factId) ? null : row);
+    graph.rollbackRelationsFromFloor(minFloor);
+    graph.rollbackCommitmentsFromFloor(minFloor);
+    graph.roleStates = graph.roleStates.filter(r => r.floor < minFloor);
+    if (removedFactIds.size > 0) graph.invalidateChaptersByFactIds(removedFactIds);
+    for (const [nid, fSet] of removedPairs) {
+        graph.invalidateChaptersByFactIds(fSet, nid);
+    }
+    graph.invalidateChaptersFromFloor(minFloor);
+    graph.rebuildDerivedIndexes();
+    graph.recomputeCurrentStoryTime();
+}

@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -186,7 +187,7 @@ try {
 // 5. Integration: startBackfill auto-escaped retry, split-to-single fallback, and skipRefusedSources
 {
     const projectRoot = new URL('../', import.meta.url);
-    let source = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
+    let source = runtimeSource();
     source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 
     const makeChat = () => [
@@ -751,7 +752,7 @@ try {
         // 7g. Integration: startBackfill with real Google Native HTTP refusal (promptFeedback.blockReason=SAFETY) triggers escaped retry & succeeds
         {
             const projectRoot = new URL('../', import.meta.url);
-            let source = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
+            let source = runtimeSource();
             source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
             const gBackfillCfg = { mode: 'openai-compatible', baseUrl: gBaseV1Beta, apiFormat: 'google', model: 'gemini-bf-retry' };
             setSessionApiKey('summary', gBackfillCfg, 'goog-test-key');

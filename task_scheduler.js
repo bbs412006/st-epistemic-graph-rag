@@ -13,9 +13,13 @@ export async function dispatchTurns(batch,onIdle) {
             }
         }
         const [entry]=batch.queue.splice(index,1);
-        try { entry.resolve(await entry.run()); }
-        catch (err) { entry.reject(err); }
-        finally { entry.release?.(); }
+        // A failing cleanup must not strand the queue or skip the idle signal.
+        try {
+            let value;
+            try { value=await entry.run(); }
+            finally { entry.release?.(); }
+            entry.resolve(value);
+        } catch (err) { entry.reject(err); }
     }
     onIdle(batch);
     batch.finish();

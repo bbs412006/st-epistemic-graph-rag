@@ -1,3 +1,4 @@
+import { runtimeSource } from '../runtime_source.mjs';
 // Regression for 5207428. Run via the shared entry point.
 import {pathToFileURL} from 'node:url';
 // No model, service, file write or network. Fake local graph store and chat metadata persist across VM reloads.
@@ -5,7 +6,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
 const root = process.env.HARO_DIR;
-const index = fs.readFileSync(root + '/index.js','utf8').replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
+const index = runtimeSource(root).replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 const imports = Object.assign({}, ...(await Promise.all([
  'long_term_graph_rag','task_scheduler','turn_identity','graph_ingest','recall_pipeline','judge_tasks','backfill','ghost_hide','backend_sync','provider_api','lore_profile_sync','analysis_snapshot','story_context','transam_history_ui'
 ].map(name=>import(pathToFileURL(root+'/'+name+'.js'))))));
@@ -42,7 +43,7 @@ async function app(){
  generateSummary:async(api,params)=>{req.push({chatId:ctx.chatId,channel:api.profileId,prompt:params.prompt});return JSON.stringify(await fixed(params.prompt))}};
  env.globalThis=env;
  vm.runInNewContext(index,env,{filename:'index.js'});await ready;
- return {env,graph,prompts,events,fire:(type,...args)=>events.get(type)(...args),drain:async()=>{await vm.runInNewContext('silentExtractChain',env);await vm.runInNewContext('writeQueue',env)}};
+ return {env,graph,prompts,events,fire:(type,...args)=>events.get(type)(...args),drain:async()=>{await vm.runInNewContext('jobState.silentExtractChain',env);await vm.runInNewContext('storeState.writeQueue',env)}};
 }
 runtime=await app();
 const currentFacts=()=>[...runtime.graph.facts.values()].map(f=>[f.messageId,f.content]);
@@ -65,7 +66,7 @@ async function inspect(label,opts={}){
  ctx.chat.push(user('沈星，现在钥匙在哪里，暗号是什么？'));
  const {all,memory,body}=await prepare();
  ctx.chat.length=s;
- const result={label,chat:ctx.chatId,queued:vm.runInNewContext('silentExtractJobs.size+deferredSilentJobs.size',runtime.env),failed:vm.runInNewContext('failedSilentJobs.size',runtime.env),selected:ctx.chat.map(m=>m.mes.replace(/<ta_graph_delta>[\s\S]*?<\/ta_graph_delta>/gi,'')),facts:currentFacts(),sentTokens:['白桦七号','蓝钥匙藏进西塔','红钥匙交给药师','黑钥匙沉入井底'].filter(s=>all.includes(s)),
+ const result={label,chat:ctx.chatId,queued:vm.runInNewContext('buildState.silentExtractJobs.size+buildState.deferredSilentJobs.size',runtime.env),failed:vm.runInNewContext('buildState.failedSilentJobs.size',runtime.env),selected:ctx.chat.map(m=>m.mes.replace(/<ta_graph_delta>[\s\S]*?<\/ta_graph_delta>/gi,'')),facts:currentFacts(),sentTokens:['白桦七号','蓝钥匙藏进西塔','红钥匙交给药师','黑钥匙沉入井底'].filter(s=>all.includes(s)),
   covered:[...g.coveredFloors.keys()].sort(),verified:[...effectiveRealtimeFloors(g,ctx.chat)].sort(),memory:memory.split('\n').filter(l=>l.includes('id=')||l.includes('暗号')||l.includes('钥匙')).slice(-8),history:body.split('\n').slice(0,8),...opts};
  console.log(JSON.stringify(result));return result;
 }
@@ -115,7 +116,7 @@ if (typeof runtime.env.changedTurnConfig==='function') {
  // Haro 2.0 drops the old connection's result. A new destination must only
  // receive the turn after an explicit retry, including across a reload.
  assert.deepEqual(currentFacts(),[]);
- assert.equal(vm.runInNewContext("failedSilentJobs.get('provider:1')?.code",runtime.env),'switched');
+ assert.equal(vm.runInNewContext("buildState.failedSilentJobs.get('provider:1')?.code",runtime.env),'switched');
  assert.deepEqual(req.filter(r=>r.chatId==='provider').map(r=>r.channel),['demo']);
  await restart(); await runtime.drain();
  assert.deepEqual(currentFacts(),[]);

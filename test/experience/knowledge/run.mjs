@@ -1,3 +1,4 @@
+import { runtimeSource } from '../runtime_source.mjs';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import {pathToFileURL} from 'node:url';
@@ -10,7 +11,7 @@ const modules = Object.assign({}, ...(await Promise.all([
     'long_term_graph_rag','task_scheduler','turn_identity','graph_ingest','recall_pipeline','judge_tasks','backfill','memory_logs','story_context','analysis_snapshot','ghost_hide',
     'backend_sync','provider_api','lore_profile_sync','chapter_consolidation','recall_judge','transam_history_ui'
 ].map(name=>import(pathToFileURL(root+'/'+name+'.js'))))));
-const index = fs.readFileSync(root+'/index.js','utf8').replace(/^import[\s\S]*?;\r?\n/gm,'')
+const index = runtimeSource(root).replace(/^import[\s\S]*?;\r?\n/gm,'')
     .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 const handlers = new Map(), prompts = new Map(), owner = {};
 const cfg = { enabled:true,speakerMode:'manual',activeSpeaker:'沈星',autoSeedProfileFromLore:false,

@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -14,7 +15,7 @@ import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 
 // Exercise the real wand actions, including the read/validate/commit loop. The only
 // extraction "response" is a literal quote from the current batch of test rows.
-const script = new vm.Script(readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+const script = new vm.Script(runtimeSource()
     .replace(/^import[\s\S]*?;\r?\n/gm, '')
     .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, ''), { filename: 'index.js' });
 const quote = i => '阿宁在第' + i + '站取走信封。';
@@ -99,7 +100,7 @@ async function fixture(n, withPreset = true) {
     const graph = vm.runInContext('graph', sandbox);
     return {
         ctx, graph, settings, empty, actions, requested,
-        pending: vm.runInContext('silentExtractJobs', sandbox),
+        pending: vm.runInContext('buildState.silentExtractJobs', sandbox),
         reload: () => vm.runInContext('syncCurrentChatGraph()', sandbox),
         async preview(planned, covered) {
             const plan = await actions.previewBackfill();

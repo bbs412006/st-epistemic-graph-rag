@@ -45,7 +45,7 @@ async function setup(){
    await handlers.get('generation_ended')();
    await flush();
  };
- const drain=async()=>{await flush();await vm.runInNewContext('silentExtractChain',env);await flush()};
+ const drain=async()=>{await flush();await vm.runInNewContext('jobState.silentExtractChain',env);await flush()};
  const latest=()=>ui.getLogs().entries.find(e=>e.kind==='recall');
  const stats=()=>{const e=latest();return {log:!!e,delivery:e?.deliveryStatus,emitted:e?.emittedCount,score:e?.aiEval?.status||e?.autoJudgeStatus||null,requests:calls,noise:graph.knowledgeEdges.get(npc)?.get('key')?.noiseCount||0}};
  return {...h,chat,calls,env,ui,prep,finish,drain,stats,latest,bridge:env.window.__haroMemory__};

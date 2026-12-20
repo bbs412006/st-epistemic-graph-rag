@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +9,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 // 1. Verify index.js and memory_panel.js source code contracts
-const indexSrc = readFileSync(join(__dirname, '../index.js'), 'utf-8');
+const indexSrc = runtimeSource();
 const panelSrc = readFileSync(join(__dirname, '../memory_panel.js'), 'utf-8');
 
 // Four persisted text fields in index.js defaultSettings and saveConfig
@@ -20,7 +21,7 @@ assert.match(indexSrc, /'includeTags',\s*'includeRegex',\s*'excludeTags',\s*'exc
 
 // planSources options pass storyFilter and diagnostics in index.js
 assert.match(indexSrc, /planSources\([^,]+,[^,]+,[^,]+,\s*false,\s*\{[^}]*rawFirst:\s*true[^}]*storyFilter[^}]*diagnostics[^}]*\}\)/, 'gap extraction scans raw sources with the chosen filter and diagnostics');
-assert.match(indexSrc, /formatBackfillSkipSummary\(lastBackfillDiagnostics\)/, 'formatBackfillSkipSummary used in index.js');
+assert.match(indexSrc, /formatBackfillSkipSummary\(archiveState\.lastBackfillDiagnostics\)/, 'formatBackfillSkipSummary used in index.js');
 
 // wandActions exports previewFloor, previewBackfillFloor, formatBackfillSkipSummary
 assert.match(indexSrc, /previewFloor\(floorIndex,\s*storyFilter\s*=\s*null\)/, 'wandActions defines previewFloor');

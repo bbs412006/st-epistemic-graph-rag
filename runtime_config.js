@@ -1,0 +1,175 @@
+// Haro runtime · Settings, connection identity and host context.
+import { analysisProvider, destination } from './judge_tasks.js';
+import { extension_settings, getContext } from '../../../extensions.js';
+import { floorStamp } from './backfill.js';
+import { panelState, promptState } from './runtime_state.js';
+import { extension_prompt_types, getRequestHeaders, saveSettingsDebounced, setExtensionPrompt } from '../../../../script.js';
+
+export const MODULE = '[EpistemicGraphRAG]';
+export const EXTENSION_NAME = 'st-epistemic-graph-rag';
+export const PROMPT_TAG = 'epistemic_graph_rag';
+export const BUILD_PROMPT_TAG = 'epistemic_graph_rag_build';
+export const PERSPECTIVE_TAG = 'epistemic_graph_perspective';
+export const ASSISTANT_GENERATION_TYPES = new Set(['normal', 'continue', 'regenerate', 'swipe']);
+
+const defaultSettings = {
+    enabled: true,
+    speakerMode: 'follow',
+    activeSpeaker: '',
+    recentWindowSize: 16,
+    topK: 8,
+    vectorTimeoutMs: 2500,
+    maskAbsentHistory: true,
+    isolationMode: 'strict',
+    steppedWindow: true,
+    maxPromptChars: 3200,
+    hideUnresolvedLedger: false,
+    transamWindowOwner: 'auto',
+    transamArchivePolicy: 'compatible',
+    analysisAccess: 'public',
+    mergeAbsentPlaceholders: true,
+    autoHideFabWithTransam: true,
+    autoSeed: false,
+    debugLog: false,
+    backfillMode: 'gap',
+    backfillBatchTokens: 0,
+    autoHideCoveredFloors: true,
+    showHaroFab: true,
+    skipRefusedSources: false,
+    autoCommitments: true,
+    commitmentCooldown: 5,
+    pauseBackground:false,
+    autoJudgeRecall: false,
+    autoApplyJudgeFeedback: true,
+    realtimeBuildMode: 'hybrid',
+    autoSeedProfileFromLore: true,
+    memorySort: 'frequent',
+    uiTheme: 'auto',
+    includeTags: '',
+    includeRegex: '',
+    excludeTags: '',
+    excludeRegex: '',
+    recallV2: {},
+    summaryApi: { mode: 'tavern' },
+    analysisApi: { mode: 'inherit' },
+    vectorApi: { mode: 'disabled' },
+    providerProfiles: []
+};
+// Only in-memory tickets hold routing identity. Never persist provider URLs or credentials.
+export function analysisRoute(s=getSettings()) {
+    const {kind,config}=analysisProvider(s);
+    const route=destination(config,getContext());
+    return route && JSON.stringify([kind,...route]);
+}
+export function buildRoute(s=getSettings()) {
+    const api=s.summaryApi || {};
+    return floorStamp({mes:JSON.stringify(destination(api,getContext()))});
+}
+export function bindTurnConfig(source,s=getSettings()) {
+    return {...source,route:source.route ?? buildRoute(s),
+        rule:source.rule ?? floorStamp({mes:JSON.stringify(currentStoryFilter(s))})};
+}
+export function changedTurnConfig(item) {
+    return item.route!==buildRoute() || item.rule!==floorStamp({mes:JSON.stringify(currentStoryFilter())});
+}
+
+export function currentChatId() {
+    return getContext()?.chatId || '';
+}
+
+export function clearGenerationPrompts(retireTurn = true) {
+    if (retireTurn && promptState.lastInterceptorSnapshot) {
+        promptState.lastInterceptorSnapshot.recentRows = [];
+        promptState.lastInterceptorSnapshot.latestStory = null;
+    }
+    setExtensionPrompt(PERSPECTIVE_TAG, '', extension_prompt_types.IN_CHAT, 1);
+    setExtensionPrompt(PROMPT_TAG, '', extension_prompt_types.IN_CHAT, 1);
+    setExtensionPrompt(BUILD_PROMPT_TAG, '', extension_prompt_types.IN_CHAT, 1);
+}
+
+export function log(...args) {
+    if (getSettings().debugLog) console.log(MODULE, ...args);
+}
+
+export function toast(msg, level = 'info') {
+    try {
+        if (typeof toastr !== 'undefined' && toastr[level]) {
+            toastr[level](msg, '哈罗记忆库', { timeOut: level === 'error' ? 7000 : 4000 });
+        } else {
+            console.log(MODULE, msg);
+        }
+    } catch { /* ignore */ }
+}
+export function normalizeTopK(value) {
+    const n = Number(value);
+    return Number.isFinite(n) && n !== 0 ? Math.max(1, Math.min(24, Math.round(n))) : 8;
+}
+
+export function normalizeBackfillBatchTokens(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    return Math.min(200000, Math.max(1500, Math.round(num)));
+}
+
+export function normalizeVectorTimeoutMs(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num) || num <= 0) return 2500;
+    return Math.min(10000, Math.max(80, Math.round(num)));
+}
+
+export function getSettings() {
+    if (panelState.activeDuringProviderSave) return panelState.activeDuringProviderSave;
+    const settings = extension_settings[EXTENSION_NAME] ||= { ...defaultSettings };
+    // Keep the checkbox and the strict opt-in used by the worker in sync
+    // when an older host serialized this flag as a string.
+    if (typeof settings.autoJudgeRecall !== 'boolean') {
+        settings.autoJudgeRecall = [1,'1','true'].includes(settings.autoJudgeRecall);
+    }
+    // The next settings save persists this cleanup without writing on startup.
+    if (Object.hasOwn(settings, 'uiLayout')) delete settings.uiLayout;
+    if (!settings.analysisApi) {
+        // Preserve the two formerly shared settings on upgrade. Graph-only
+        // thinking overrides did not apply to analysis before the split.
+        settings.analysisApi = {mode:'inherit'};
+        for (const key of ['maxOutputTokens','customSystemPrefix']) {
+            if (settings.summaryApi?.[key] != null) settings.analysisApi[key] = settings.summaryApi[key];
+        }
+    }
+    settings.topK = normalizeTopK(settings.topK);
+    for (const k of Object.keys(defaultSettings)) {
+        if (settings[k] === undefined) settings[k] = defaultSettings[k];
+    }
+    settings.backfillBatchTokens = normalizeBackfillBatchTokens(settings.backfillBatchTokens);
+    settings.vectorTimeoutMs = normalizeVectorTimeoutMs(settings.vectorTimeoutMs);
+    return settings;
+}
+
+export function providerSettingsVerifier(expected) {
+    if (typeof window === 'undefined' || typeof fetch !== 'function') return undefined;
+    const canonical = v => Array.isArray(v) ? v.map(canonical) : (v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])) : v);
+    const wanted = JSON.stringify(canonical(expected));
+    return async () => {
+        try {
+            const response=await fetch('/api/settings/get',{method:'POST',headers:getRequestHeaders(),body:'{}',cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(5000)});
+            if(!response.ok) return false;
+            const payload=await response.json();
+            const settings=typeof payload.settings==='string'?JSON.parse(payload.settings):payload.settings;
+            const saved=settings?.extension_settings?.[EXTENSION_NAME];
+            if(!saved) return false;
+            return JSON.stringify(canonical(Object.fromEntries(Object.keys(expected).map(key=>[key,saved[key]]))))===wanted;
+        } catch { return false; }
+    };
+}
+
+export function persistSettings() {
+    try { saveSettingsDebounced?.(); } catch { /* ignore */ }
+}
+
+export function currentStoryFilter(settings = getSettings()) {
+    return {
+        includeTags: settings.includeTags || '',
+        includeRegex: settings.includeRegex || '',
+        excludeTags: settings.excludeTags || '',
+        excludeRegex: settings.excludeRegex || '',
+    };
+}

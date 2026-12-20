@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 /**
  * Recall v2（阶段 1–4）专项单元与边界隔离测试
@@ -459,7 +460,7 @@ import * as transamBridge from '../transam_bridge.js';
 
 // 5. 端到端沙箱：MESSAGE_RECEIVED 回复落定自动写 recallLog + TELL 记次 + saveConfig recallV2 + UI 开关契约
 {
-    let source = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+    let source = runtimeSource();
     source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
     const handlers = new Map();
     let readyPromise;
@@ -799,7 +800,7 @@ import * as transamBridge from '../transam_bridge.js';
 
     // Codex #3, #8, #9, #10, #11: index.js 沙箱端到端验证（实测同场、预算追踪、取消/禁用清空、群像发言人归因、排除 <ta_choices>）
     {
-        let source = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+        let source = runtimeSource();
         source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
         const handlers = new Map();
         let readyPromise;

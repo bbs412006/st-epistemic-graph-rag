@@ -14,6 +14,10 @@ const labels = {identity:'身份',role:'职业与职务',affiliation:'所属势�
     health:'伤势与健康',status:'当前处境',ability:'明确能力',items:'重要物品'};
 const physical=/((?:左|右)?(?:手腕|手臂|小臂|肩膀|大腿|小腿|手掌|脚踝|臂|肩|腿|膝|手|脚|腕|肘|眼|耳|伤口))(?:的)?(?:骨折|伤口|伤势)?(?:现已|已经|终于|完全|彻底|已|都)*(痊愈|康复|愈合|骨折|扭伤|受伤|脱臼)/u;
 const uncertain=/如果|要是|假如|也许|可能|仿佛|似乎|据说|听说|打算|计划|明天|希望|记得|回忆|当年|曾经|梦见|假装|冒充|假冒|误称|误叫|错认|误认|误以为|谎称|自称|声称|尝试|试图|试着|想要|准备|即将|将要|还没|并未|否认|没有|并非|未能|尚未|不曾|没能|[？?“”「」<>]/u;
+// Use the same uncertainty guard for the two projections and explicit patches.
+export function uncertainRoleEvidence(value) {
+    return typeof value!=='string' || !value.trim() || uncertain.test(value);
+}
 const objectFields=new Set(['holder','owner','location']);
 const generic=/^(?:玩家|主角|user|\{\s*user\s*\}|\{\{\s*user\s*\}\})$/i;
 const clean=v=>typeof v==='string'?v.trim():'';
@@ -58,7 +62,7 @@ function change(g,f,floor,prose,raw) {
     if (at<0 || prose.indexOf(q,at+1)>=0) return;
     const before=prose.slice(0,at).split(/[。！？\n]/u).at(-1);
     const rest=/[。！？\n]$/u.test(q)?'':prose.slice(at+q.length).split(/[。！\n]/u)[0];
-    if (uncertain.test(before+q+rest) || /(?:不|未|没)(?:曾|再|有|会|能)?(?:痊愈|康复|愈合|骨折|扭伤|受伤|脱臼)/u.test(q)) return;
+    if (uncertainRoleEvidence(before+q+rest) || /(?:不|未|没)(?:曾|再|有|会|能)?(?:痊愈|康复|愈合|骨折|扭伤|受伤|脱臼)/u.test(q)) return;
     const s=f.state, injuryLine=q.match(physical);
     const owners=[...names(g,id),'你'].filter(n=>q.startsWith(n) && !q.startsWith(n+'们'));
     let field=slot(s), value=clean(s?.value), detail='';

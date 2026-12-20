@@ -1332,6 +1332,8 @@ ${end}`;
             throw Error(`未完整接入 ${tc.presetVersion}，未输出半成品。` + (report.warning || '请核对新版盲抽脚本'));
         }
         if (nativeDice) mark('P35:native-dice',changes.nativeDiceChanged);
+        if (changes.scopeReady !== undefined) mark('Haro:scoped-workflow', changes.scopeChanged);
+        if (changes.scopeReady===false) report.warning ||= '已保留自定义流程，沿用兼容等待方式。';
         if (changes.tierGateReady !== undefined) mark('P36:per-tier-gate',changes.tierGateChanged);
         mark('P19:history-owner', changes.historyOwnerChanged);
         mark('P19:bracket-notes', changes.regex === 'updated');

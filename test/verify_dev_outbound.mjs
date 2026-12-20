@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -11,7 +12,7 @@ import * as lore from '../lore_profile_sync.js';
 import * as story from '../story_context.js';
 
 // Exercise both stages without a browser, preset script, or API request.
-const source = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+const source = runtimeSource()
     .replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 const cfg = {
     enabled: true, speakerMode: 'follow', transamArchivePolicy: 'strict', hideUnresolvedLedger: true,

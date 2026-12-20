@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -288,7 +289,7 @@ function makeMockStorage() {
 // =========================================================================
 {
     const projectRoot = new URL('../', import.meta.url);
-    let source = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
+    let source = runtimeSource();
     source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 
     const prompts = new Map();
@@ -877,7 +878,7 @@ function makeMockStorage() {
     assert.deepEqual(qLu.mustNotRecall, ['f_shared'], '#10: 陆离 leak attributed only to 陆离');
 
     // #1 [P1], #4 [P1], #6 [P2], #7 [P2], #9 [P2], #13 [P2] via index.js VM harness
-    const sourceIdx = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+    const sourceIdx = runtimeSource()
         .replace(/^import[\s\S]*?;\r?\n/gm, '')
         .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
     const handlers6 = new Map();

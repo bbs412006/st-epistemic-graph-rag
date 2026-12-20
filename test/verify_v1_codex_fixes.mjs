@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { applyCommitmentChanges } from '../commitment_extraction.js';
@@ -24,7 +25,7 @@ async function testP1Fixes() {
     );
 
     // #2: 承诺抽取必须显式提供 knowers，禁止回退到 deltaContext
-    const indexSrc = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+    const indexSrc = runtimeSource();
     const book = new LongTermEpistemicGraph();
     book.registerNpc('沈星');
     const context = {floor:3, contextNpcs:['沈星'],resolvePerson:name=>name};
@@ -312,7 +313,7 @@ function testRemainingContracts() {
     // #11: 双轨抽取规则契约对齐
     const silentMsgs = buildSilentTurnExtractionMessages({ floor: 5, assistantText: '测试正文' });
     assert.ok(silentMsgs[0].content.includes('basisFactIds') && silentMsgs[0].content.includes('noticedCue'), '#11: 静默建图提示词必须含证据字段');
-    const indexSrc = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+    const indexSrc = runtimeSource();
     assert.ok(indexSrc.includes('profilePatches:') && indexSrc.includes('commitments:'), '#11: 内联规则必须同步引导 v1.0 字段');
 
     // #7, #8, #9, #10, #12, #16, #17, #18, #27 in index.js

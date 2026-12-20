@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -10,7 +11,7 @@ import * as provider from '../provider_api.js';
 import * as lore from '../lore_profile_sync.js';
 
 // Recreate the extension on every reload. Only chat data and serialized snapshots survive.
-const source = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+const source = runtimeSource()
     .replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 const db = new Map();
 const settings = { enabled: true, autoSeedProfileFromLore: false, autoHideCoveredFloors: false,
@@ -62,7 +63,7 @@ async function boot() {
     Object.assign(env,runtimeModules);
     vm.runInNewContext(source, env, { filename: 'index.js' });
     await ready;
-    app = { graph, fire: (event, floor) => handlers.get(event)(floor), drain: () => vm.runInNewContext('silentExtractChain', env) };
+    app = { graph, fire: (event, floor) => handlers.get(event)(floor), drain: () => vm.runInNewContext('jobState.silentExtractChain', env) };
 }
 async function open(name, rows) {
     ctx = chat(name, rows);

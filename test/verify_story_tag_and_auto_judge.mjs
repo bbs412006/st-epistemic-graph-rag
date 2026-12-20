@@ -1,3 +1,4 @@
+import { runtimeSource } from './experience/runtime_source.mjs';
 import * as runtimeModules from './runtime_modules.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -112,7 +113,7 @@ const panelSrc = fs.readFileSync(new URL('memory_panel.js', projectRoot), 'utf8'
 // 3. End-to-end index.js autoJudgeRecall resilience & live full filtered reply
 // =========================================================================
 {
-    let sourceIdx = fs.readFileSync(new URL('index.js', projectRoot), 'utf8');
+    let sourceIdx = runtimeSource();
     sourceIdx = sourceIdx
         .replace(/^import[\s\S]*?;\r?\n/gm, '')
         .replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
