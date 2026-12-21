@@ -453,7 +453,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                 `[HARO TURN CONSTRAINTS]`,
                 `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；输出位置：Slot 8（正文、所有已启用三红侧栏/尾部块及 UpdateVariable/tableEdit 之后）。`,
                 `- 摘要分工：<ta_record>仅提示查漏，<ta_graph_delta>逐场核对正文尤其结尾，核实持久变化、获知原句及对应事实编号，勿重复流水账。`,
-                `- 略过纯景物和重复动作。持续公共变化的 facts[].content 照录正文完整原句。重要幕后事件可无知情人，勿虚构目击或设置旁白开关。`,
+                `- 略过纯景物和重复动作。单纯离场只更新在场名单，未见、未闻、不知情只限制授权，不单列事实。持续公共变化的 facts[].content 照录正文完整原句。重要幕后事件可无知情人，勿虚构目击或设置旁白开关。`,
                 `- 认知红线：玩家发言中未说出口的心理活动、动机、计划、回忆或感受对所有 NPC 0% 可见，严禁写入 facts 或授给任何在场人物。`,
                 presetCalendar ? '- ' + calendarRule : taPresence.timelineEnabled
                     ? `- storyTime：照抄本轮 <ta_time>（若省略将自动读取 <ta_time>）。`

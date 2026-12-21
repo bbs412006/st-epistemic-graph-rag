@@ -84,6 +84,15 @@ export function knowledgeView(graph, {chatId='',maxFloor=0,asOf=null,log=null} =
         const f=graph.facts.get(factId);
         if (!f || f.messageId > floor || (graph.personas?.has(npcId) && npcId !== protagonist)) return null;
         const fact=describe(f);
+        if (!npcId) {
+            const owners=[];
+            for (const n of graph.npcs.values()) {
+                if (graph.isNpcArchived?.(n.id)) continue;
+                const c=cell(n.id,f);
+                if (c && !['revoked','forgotten','invalid','unknown'].includes(c.status)) owners.push({id:n.id,name:n.name||n.id});
+            }
+            return {chatId,maxFloor,asOf:latest?null:floor,fact,owners};
+        }
         const c=cell(npcId,f);
         const history=historyOf(stored(graph,npcId,f.id)).filter(r=>r.learnedAtMsg<=floor).map(edgeFields);
         // Follow the sender's version at disclosure, never their later version.

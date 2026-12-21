@@ -41,7 +41,7 @@ export function scopedReadiness(request={}) {
         const event=realtimeEventAt(graph,floor);
         if (pendingSilentTurn(ctx,floor)) return stop('pending');
         if (silentFailureMatches(ctx,buildState.failedSilentJobs.get(chatId+':'+floor),true)
-            || event?.reviewPending || event?.partialDelta || event?.incompleteExtraction) return stop('gap');
+            || (event?.reviewPending && (purpose==='archive' || !event.reviewAttempted)) || event?.partialDelta || event?.incompleteExtraction) return stop('gap');
     }
     // Do not confuse the right to read a committed scope with an idle model.
     // A failed unrelated floor must not hold an otherwise valid scope.

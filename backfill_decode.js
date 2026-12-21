@@ -1,3 +1,4 @@
+import { routeSceneFacts } from './fact_policy.js';
 // Decode one batch against its supplied evidence without publishing graph changes.
 import { includesQuote, findQuoteSpan } from './quote_match.js';
 import { hasManualHideMark, missingFoldedOriginal, floorStamp, rowData } from './floor_source.js';
@@ -111,6 +112,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         if (!item || typeof item !== 'object' || !Array.isArray(item.facts)) throw Error('来源格式错误，当前批未保存');
         if (item.grants != null && !Array.isArray(item.grants)) throw Error('来源格式错误，当前批未保存');
         if (item.participants != null && !Array.isArray(item.participants)) throw Error('来源格式错误，当前批未保存');
+        item = routeSceneFacts(item,s.text,{archive:true});
         // Some compatible extractors reuse the inline "present" field. An
         // explicit archive roster (even []) wins. Both paths still require
         // a named participant and independently verified grant evidence.

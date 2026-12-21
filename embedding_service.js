@@ -96,18 +96,21 @@ export class EmbeddingService {
         return new Error('向量请求失败：' + redactAuth(error?.message));
     }
 
-    // Fresh connections start conservatively. Only actual foreground HTTP
-    // samples (including useful late results) influence future waits. Avoid
-    // lengthening every send when the server cannot meet the limit at all.
+    // Until there are three actual query samples, the user's ceiling is the
+    // only estimate. Cache hits, connection tests and indexing are not samples.
+    // A successful late response can improve the next turn, never the last.
     queryBudget(limit, mode = 'auto') {
         if (mode === 'fixed') return limit;
         if (mode === 'fast') return 0;
         const recent = this._latencies.slice(-12);
-        if (recent.length < 3) return Math.min(limit, 1500);
+        if (recent.length < 3) return limit;
         if (recent.slice(-3).every(ms => ms > limit)) return Math.min(400,limit);
         const useful = recent.filter(ms => ms <= limit).sort((a,b)=>a-b);
-        const p90 = useful[Math.max(0, Math.ceil(useful.length * .9) - 1)] ?? 1200;
-        return Math.min(limit, Math.max(600, Math.ceil(p90 * 1.18 + 100)));
+        const p90 = useful[Math.ceil(useful.length * .9) - 1];
+        // The slowest of 12 samples falls outside P90. Give a newly slower
+        // connection room immediately, including recovery after a slow streak.
+        const estimate = Math.max(p90, recent[recent.length - 1]);
+        return Math.min(limit, Math.max(600, Math.ceil(estimate * 1.18 + 100)));
     }
 
     get foregroundBusy() { return this._foreground.size > 0; }

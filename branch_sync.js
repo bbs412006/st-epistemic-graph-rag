@@ -288,6 +288,7 @@ export function reconcileAttributionInChat(ctx, floor = null) {
     recordMemoryOp(ctx.chatId, {
         opType: 'narrator_bg', title: '本地核验事实归属',
         summary: '纠正目击 ' + result.corrected + ' 条 · 补回亲历 ' + result.repaired + ' 条 · 启用世界背景 ' + result.activated + ' 条' +
+            (result.verified ? ' · 核实公共状态 ' + result.verified + ' 条' : '') +
             (result.preserved ? ' · 保留手动停用 ' + result.preserved + ' 条' : '')
     });
     return true;

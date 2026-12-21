@@ -1,7 +1,7 @@
 import { previousStorage, verifiedBodyChange } from './turn_proofs.js';
 import { acceptedPromise, soloAction, explicitLie } from './action_evidence.js';
 // Narrator classification and verified public background.
-import { attributionKey, attributionRows, literalActor, literalSentences } from './narrator_memory.js';
+import { attributionKey, attributionRows, literalActor, literalSentences, serviceNotice } from './narrator_memory.js';
 import { historyOf, rebuildKnowledge } from './knowledge_history.js';
 import { deniedWitnessInSource, npcGrantVerifier } from './npc_evidence.js';
 import { compareFactsChronologically, escapeXmlCloseTags, formatChronologicalLabel, words } from './graph_primitives.js';
@@ -152,6 +152,20 @@ export function reconcileAttribution(graph, sourceFor, { floor = null, audit = t
     const candidates=floor===null ? graph.facts.values() :
         [...(graph.factsByFloor.get(floor)||[])].map(id=>graph.facts.get(id));
     for (const fact of candidates) {
+        // A later public notice may already have a witness. Verify it to
+        // retire the earlier state without adding duplicate narrator text.
+        if (fact && !fact.worldVerified && serviceNotice(fact) &&
+            !fact.narratorChoice && graph.hasFactHolderAtFloor(fact.id)) {
+            const e=graph.events.get(fact.eventId);
+            if (e && !e.partialDelta && !e.incompleteExtraction && !e.segmentOf && !e.segmentIds?.length &&
+                !e.backfill?.rejectedFactIds?.includes(fact.id) && !e.rejectedPairs?.some(p=>p.factId===fact.id)) {
+                const basis=source(fact);
+                if (basis && (basis.sentences ??= literalSentences(basis.text)).has(attributionKey(fact.content))) {
+                    fact.worldVerified=true;
+                    result.verified=(result.verified||0)+1;
+                }
+            }
+        }
         if (audit && fact?.state && reconcileKnownChanges(graph,fact,graph.events.get(fact.eventId),source)) {
             result.repaired++;
             continue;
@@ -222,7 +236,7 @@ export function reconcileAttribution(graph, sourceFor, { floor = null, audit = t
             learnedAtMsg: fact.messageId, quote: fact.content };
         if (!npcGrantVerifier(basis.text, graph)(grant, fact) && graph.grantKnowledge(grant)) result.repaired++;
     }
-    if (result.activated || result.preserved) graph.graphVersion++;
+    if (result.activated || result.preserved || result.verified) graph.graphVersion++;
     return result;
 }
 

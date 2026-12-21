@@ -104,10 +104,10 @@ async function replay({hybrid=false,correctQuote=false,answers=null}={}) {
 
 test('P36 逐字获知与事实内伏笔规则只升级原厂内容',()=>{
     const sha = s => createHash('sha256').update(s).digest('hex');
-    assert.equal(sha(rule),'feb14d32a3abec214f3ee7e8379c301cea5b8b4286bc6fe9ac98d1f7a3c6d401');
+    assert.equal(sha(rule),'943ac50b6ece419af99e17d143b8f3d6d54e9e38aaeaf8cc79f1a3edc974d2d7');
     if (process.env.HARO_16018_PRESET) {
         const file=readFileSync(process.env.HARO_16018_PRESET);
-        assert.equal(sha(file),'2f389a880b516c9ffba544ca469a6c083c4e4ce9abc8882b6648b7a5ffbc04d9');
+        assert.equal(sha(file),'89c25a836189709514f65dc8c054d9f3fdf63387b322bbeda56e4f1f28790223');
         assert.equal(JSON.parse(file).prompts.find(r=>r.identifier==='ta-haro-memory').content,rule);
     }
     assert.ok(rule.length<=1559);
@@ -120,8 +120,13 @@ test('P36 逐字获知与事实内伏笔规则只升级原厂内容',()=>{
 test('18 轮原回包回放，核对独自行动、误信、换藏、伤势、约定、主角和删楼',async()=>{
     const {env,chat,g,ui,calls,received,handlers,drain,ctx}=await replay();
     assert.deepEqual(calls,['T16','T17','T18']);
-    for(const [floor,npc,index] of [[3,'苏晴',1],[7,'苏晴',1],[29,'林澈',0],[31,'苏晴',0]]) {
+    for(const [floor,npc,index] of [[3,'苏晴',0],[7,'苏晴',1],[29,'林澈',0],[31,'苏晴',0]]) {
         const fact=factsAt(g,floor)[index];
+        if (floor===3) {
+            assert.equal(factsAt(g,3).length,1);
+            assert.match(fact.content,/红色船票/);
+            assert.equal(fact.shortId,'f4');
+        }
         assert.equal(g.knowledgeAt(npc,fact.id)?.sourceType,'ACTOR',floor);
         assert.equal(g.floorEvidence(floor).gap,false);
     }
@@ -191,7 +196,10 @@ for (const hybrid of [false,true]) test('2.4 真实回包 · 18 轮知情、账�
     assert.match(question,/Current Query: 白色账本的约定怎么样了/);
     assert.doesNotMatch(question,/七号柜的纸条是谁留下的/);
     const [wound]=factsAt(g,11), [healed]=factsAt(g,21);
+    assert.equal(wound.supersededBy,healed.id);
     assert.equal(g.floorEvidence(21).gap,false);
+    assert.equal(g.facts.size,20);
+    assert.deepEqual(g.listNarratorCandidates().map(r=>[r.messageId,r.enabled]),[[23,true],[9,false]]);
     assert.equal(g.knowledgeAt('林澈',healed.id)?.sourceType,'ACTOR');
     assert.ok(!healed.content.includes('不知情'));
     assert.equal(g.knowledgeAt('苏晴',healed.id),null);

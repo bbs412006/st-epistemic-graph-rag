@@ -18,7 +18,7 @@ function revisionFields(ev) {
     for (const key of ['userStamp', 'deltaStamp', 'inlineStamp', 'proseStamp', 'segmentOf', 'reviewFilter']) {
         if (typeof ev[key] === 'string') result[key] = ev[key];
     }
-    for (const key of ['coverageComplete', 'silent', 'partialDelta', 'metadataOnly', 'presetCalendar', 'manual', 'noNewFacts', 'incompleteExtraction', 'reviewPending']) {
+    for (const key of ['coverageComplete', 'silent', 'partialDelta', 'metadataOnly', 'presetCalendar', 'manual', 'noNewFacts', 'incompleteExtraction', 'reviewPending', 'reviewAttempted']) {
         if (typeof ev[key] === 'boolean') result[key] = ev[key];
     }
     if (Array.isArray(ev.rejectedPairs)) result.rejectedPairs = ev.rejectedPairs

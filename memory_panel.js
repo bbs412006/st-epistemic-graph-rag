@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '2.5.1';
+const PANEL_VERSION = '2.6.0';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -281,8 +281,9 @@ function rememberDirectChecked(config) {
 function vectorPolicyNote(s, state) {
     const old = s.vectorPreviousLimit ? `原默认值 ${s.vectorPreviousLimit} ms 已迁移，可重新指定。` : '';
     if (s.vectorWaitMode==='fast') return '只读已有缓存，未命中时立即使用本地检索。'+old;
-    if (s.vectorWaitMode==='fixed') return '按设定上限等待。多位角色共用一次等待时间。'+old;
-    return `当前最多等 ${state.vectorBudget ?? 1500} ms。按近期响应自动调整，慢时使用本地检索。`+old;
+    const limit=s.vectorTimeoutMs || 3000;
+    if (s.vectorWaitMode==='fixed') return `每轮最多等 ${limit} ms，提前返回即继续。多位角色共用这个上限。`+old;
+    return `设置上限 ${limit} ms，当前最多等 ${state.vectorBudget ?? limit} ms。前 3 次查询按设置上限等待，之后自动调整。希望每轮都按设置上限等待，可选「固定上限」。`+old;
 }
 function vectorControls(state) {
     const s=state.settings || {};
@@ -1118,13 +1119,6 @@ function memoriesTabHtml() {
           <span class="egm-fold-sub">路人或退场角色不占活跃列表、不参与召回，保留历史与别名随时可恢复。</span>
         </summary>
         <div class="egm-fold-body egm-cmt-list" data-wb="archivedNpcList"></div>
-      </details>
-      <details class="egm-settings-card egm-fold-card" data-wb="narratorSection" hidden>
-        <summary class="egm-fold-summary">
-          <span class="egm-section-title">${egIcon('book')}<span data-wb="narratorTitle">世界背景（0）</span></span>
-          <span class="egm-fold-sub" data-wb="attributionHint"></span>
-        </summary>
-        <div class="egm-fold-body egm-cmt-list" data-wb="narratorList"></div>
       </details>
     </section>`;
 }
@@ -2668,71 +2662,6 @@ function syncRoster(select, track, npcs, countFor) {
     return changed;
 }
 
-const attributionGroups = [
-    ['world', '世界背景', '持续影响场景的变化与手动启用项'],
-    ['review', '待核实事实', '获知依据不足，核实前不参与召回'],
-    ['ordinary', '普通未归属事实', '仅保留在事实库，默认不参与召回']
-];
-
-function renderNarratorSection(panel, state = {}) {
-    const section = panel?.querySelector?.('[data-wb="narratorSection"]');
-    if (!section) return;
-    const inspector = state.inspector || {};
-    const chatId = inspector.chatId || '';
-    const counts = inspector.attribution || {};
-    section.hidden = !state.hasChat || !chatId || !inspector.narratorCandidateCount;
-    const titleEl = section.querySelector('[data-wb="narratorTitle"]');
-    if (titleEl) titleEl.textContent = `世界背景 ${counts.world || 0} · 已启用 ${counts.enabled || 0} · 待核实 ${counts.review || 0}`;
-    const hint = section.querySelector('[data-wb="attributionHint"]');
-    if (hint) hint.textContent = '普通未归属 ' + (counts.ordinary || 0) + ' 条。仅启用的背景供旁白参考，角色仍需独立获知。';
-    const list = section.querySelector('[data-wb="narratorList"]');
-    if (!list) return;
-    if (section.hidden || !section.open) {
-        if (list.firstChild) list.innerHTML = '';
-        return;
-    }
-    const candidates = actions.listNarratorCandidates?.(chatId) || [];
-    const activeNpcs = (inspector.npcs || []).filter(n => n?.id);
-    const defaultNpc = activeNpcs.some(n => n.id === selectedNpcId) ? selectedNpcId : (activeNpcs[0]?.id || '');
-    const options = activeNpcs.map(n => `<option value="${escapeHtml(n.id)}"${n.id === defaultNpc ? ' selected' : ''}>${escapeHtml(n.name || n.id)}</option>`).join('');
-    const disabled = state.running ? 'disabled' : '';
-    const render = fact => {
-        const id = escapeHtml(fact.id);
-        const floor = Number.isInteger(fact.messageId) ? `#${fact.messageId}` : '';
-        const badge = fact.enabled ? `<span class="egm-badge egm-badge-emitted">${egIcon('ok')}${fact.automatic ? '自动启用' : '已启用'}</span>` : '';
-        const secret = fact.isSecret ? `<span class="egm-badge egm-badge-secret">${egIcon('lock')}秘密</span>` : '';
-        const grant = !fact.enabled && options ? `<select class="text_pole" data-orphan-npc="${id}" aria-label="选择补授角色">${options}</select>
-            <select class="text_pole" data-orphan-type="${id}" aria-label="选择获知方式">
-              <option value="WITNESS">亲眼目击</option><option value="ACTOR">亲身经历</option>
-            </select>
-            <button type="button" class="menu_button egm-btn-sm" data-action="grantOrphanFact" data-chat-id="${escapeHtml(chatId)}" data-fact-id="${id}" ${disabled}>补授角色</button>` : '';
-        return `<div class="egm-cmt-row egm-attribution-row">
-          <div class="egm-attribution-meta"><span>${escapeHtml(floor)}</span>${secret}${badge}<span>${escapeHtml(fact.reason)}</span></div>
-          <div class="egm-attribution-text">${escapeHtml(fact.content)}</div>
-          <div class="egm-attribution-actions">
-            ${grant}
-            <button type="button" class="menu_button egm-btn-sm" data-action="toggleNarratorBackground"
-              data-chat-id="${escapeHtml(chatId)}" data-fact-id="${id}" data-enabled="${fact.enabled}" data-secret="${fact.isSecret}"
-              ${disabled}>${fact.enabled ? '停用背景' : '设为背景'}</button>
-          </div>
-        </div>`;
-    };
-    const same = list.dataset.chatId === chatId;
-    list.dataset.chatId = chatId;
-    list.innerHTML = attributionGroups.map(([kind, label, hint]) => {
-        const rows = candidates.filter(row => row.kind === kind);
-        if (!rows.length) return '';
-        const previous = same && list.querySelector(`[data-attribution="${kind}"]`);
-        const open = previous ? previous.open : kind !== 'ordinary';
-        const limit = Math.max(6, Number(previous?.dataset?.limit) || 6);
-        const more = rows.length > limit ? `<button type="button" class="menu_button egm-btn-sm" data-action="moreAttribution">再显示 ${Math.min(6,rows.length-limit)} 条</button>` : '';
-        return `<details class="egm-attribution-group" data-attribution="${kind}" data-limit="${limit}" ${open ? 'open' : ''}>
-          <summary><strong>${label} · ${rows.length}</strong><span>${hint}</span></summary>
-          <div class="egm-cmt-list">${rows.slice(0,limit).map(render).join('')}${more}</div>
-        </details>`;
-    }).join('');
-}
-
 function renderBackgroundSections(panel, state = {}) {
     const inspector = state.inspector || {};
     const archived = Array.isArray(inspector.archivedNpcs) ? inspector.archivedNpcs : [];
@@ -2758,7 +2687,6 @@ function renderBackgroundSections(panel, state = {}) {
             }).join('');
         }
     }
-    renderNarratorSection(panel, state);
 }
 
 function renderWorkbench(state = {}, { listOnly = false } = {}) {
@@ -3396,7 +3324,7 @@ function formatBackfillPlan(plan, html = false) {
     if (hasReplyFloorStatuses(plan)) {
         for (const [key, label, tone] of replyFloorStatuses) addFloors(plan[key], label, tone);
         if (plan.profileOnlyFloors?.length) addFloors(plan.profileOnlyFloors, '主角事实已核对 · 保留原文', 'muted');
-        if (plan.worldOnlyFloors?.length) addFloors(plan.worldOnlyFloors, '仅世界背景', 'muted');
+        if (plan.worldOnlyFloors?.length) addFloors(plan.worldOnlyFloors, '仅公共状态', 'muted');
         // Legacy coverage also includes user messages verified together with their replies.
         const verifiedReplies = new Set([...plan.completedFloors, ...plan.noFactsFloors, ...(plan.worldOnlyFloors || []), ...(plan.profileOnlyFloors || [])]);
         const paired = plan.coveredFloors.filter(floor => !verifiedReplies.has(floor));
@@ -3568,6 +3496,36 @@ function closeMatrixDetail({ keepEditor = false, detail = root()?.querySelector(
 function matrixDetailBar(title) {
     return `<div class="egm-mx-detail-bar"><div>${title}</div>
         <button class="egm-pill-btn" type="button" data-action="closeMatrixDetail">关闭</button></div>`;
+}
+
+function matrixFactInfo(detail,state,item) {
+    const f=item.fact, esc=escapeHtml;
+    const chatId=state.inspector.chatId;
+    const live=matrixFilters.asOf===null && !f.sourceDeleted;
+    const key='data-chat-id="'+esc(chatId)+'" data-fact-id="'+esc(f.factId)+'"';
+    const publicRow=live && actions.listNarratorCandidates?.(chatId)?.find(row=>row.id===f.factId);
+    const evidence=publicRow?.enabled ? (publicRow.automatic?'持续公共状态 · 仅旁白':'手动启用 · 仅旁白') :
+        publicRow?.reason || '';
+    const loc=[f.sourceKind,'第 '+f.messageId+' 楼',f.storyTime,f.location].filter(Boolean).join(' · ');
+    const owners=item.owners || [];
+    const ownerButtons=owners.map(n=>'<button type="button" class="egm-pill-btn" data-action="matrixCell" '+key+
+        ' data-npc-id="'+esc(n.id)+'">'+esc(n.name||n.id)+'</button>').join('');
+    const grant=live && state.inspector.npcs?.length ?
+        '<button class="menu_button egm-btn-sm" type="button" data-action="openMatrixGrant" '+key+'>授知情</button>' : '';
+    const background=publicRow && (publicRow.enabled || publicRow.manualOff || publicRow.kind==='world' || publicRow.isSecret) ?
+        '<button class="menu_button egm-btn-sm" type="button" data-action="toggleNarratorBackground" '+key+
+        ' data-enabled="'+publicRow.enabled+'" data-secret="'+publicRow.isSecret+'">'+(publicRow.enabled?'停用旁白':'设为旁白')+'</button>' : '';
+    detail.innerHTML='<div class="egm-mx-detail-inner">'+matrixDetailBar('<strong>事实详情</strong> · '+esc(f.shortId))+
+        '<div class="egm-mx-proof"><small>'+esc(loc)+'</small><p>'+esc(f.content)+'</p>'+
+        (f.anchor && f.anchor!==f.content ? '<p>原句 · '+esc(f.anchor)+'</p>':'')+
+        (evidence ? '<small>'+esc(evidence)+'</small>':'')+
+        (ownerButtons ? '<div class="egm-actions">知情角色 '+ownerButtons+'</div>':'')+
+        '</div><div class="egm-actions">'+grant+background+'</div></div>';
+    matrixEdits.set(detail,{factId:f.factId,stamp:knowledgeStamp(item)});
+    matrixDetailChatId=chatId;
+    detail.hidden=false;
+    detail.scrollTop=0;
+    detail.scrollIntoView?.({block:'nearest'});
 }
 
 function matrixGrantForm(detail, state, factId, requested, fallback) {
@@ -4532,7 +4490,7 @@ async function handleClick(event) {
             setNotice(onlyRated ? `✓ 已导出 ${qCount} 条评分召回用例` : `✓ 已导出日志（含 ${qCount} 条召回记录）`, 'ok');
             return;
         }
-        if (['matrixCell','openMatrixGrant','matrixGrant','matrixRevoke','matrixForget','saveMatrixBelief'].includes(action)) {
+        if (['matrixFactInfo','matrixCell','openMatrixGrant','matrixGrant','matrixRevoke','matrixForget','saveMatrixBelief'].includes(action)) {
             const factId = button.dataset.factId;
             const curState = actions.getState();
             const liveChatId = curState?.inspector?.chatId || '';
@@ -4550,6 +4508,11 @@ async function handleClick(event) {
             const historical = matrixFilters.asOf !== null;
             const persona = button.dataset.persona || (npcId && npcId === curState.inspector?.persona?.id ? curState.inspector.persona.name : '');
             const readOnly = historical || Boolean(persona);
+            if (action==='matrixFactInfo') {
+                const item=actions.inspectKnowledge?.('',factId,matrixFilters.asOf);
+                if (item?.fact && item.chatId===liveChatId) matrixFactInfo(detail,curState,item);
+                return;
+            }
             if (readOnly && action !== 'matrixCell') return;
             const item = actions.inspectKnowledge?.(npcId, factId, matrixFilters.asOf);
             if (action === 'matrixCell') {
@@ -4774,31 +4737,6 @@ async function handleClick(event) {
             setNotice('✓ 已将「'+(res.npcId || id)+'」恢复为活跃角色','ok');
             refreshMemoryPanel(); return;
         }
-        if (action === 'moreAttribution') {
-            const group = button.closest('[data-attribution]');
-            group.dataset.limit = String(Number(group.dataset.limit) + 6);
-            renderNarratorSection(panel, actions.getState());
-            return;
-        }
-        if (action === 'grantOrphanFact') {
-            if (button.dataset.chatId !== actions.getState()?.inspector?.chatId) throw Error('聊天已切换，请刷新列表');
-            const factId = button.dataset.factId || '';
-            const row = button.closest('.egm-cmt-row');
-            const select = row?.querySelector('select[data-orphan-npc]');
-            const npcId = select?.value || '';
-            if (!factId || !npcId || typeof actions?.grantManualKnowledge !== 'function') return;
-            button.disabled = true;
-            try {
-                const sourceType = row.querySelector('select[data-orphan-type]')?.value === 'ACTOR' ? 'ACTOR' : 'WITNESS';
-                const ok = await actions.grantManualKnowledge(npcId, factId, { sourceType });
-                if (!ok) throw Error('补授知情失败，聊天或事实可能已变化');
-                setNotice(`✓ 已将事实补授给「${npcId}」`, 'ok');
-                refreshMemoryPanel();
-            } finally {
-                if (button.isConnected) button.disabled = false;
-            }
-            return;
-        }
         if(action==='toggleNarratorBackground') {
             const chatId = button.dataset.chatId || '';
             const factId = button.dataset.factId || '';
@@ -4816,7 +4754,14 @@ async function handleClick(event) {
             }
             button.disabled = true;
             try {
-                await actions.setNarratorBackground(chatId, factId, enable, secretConfirmed);
+                const detail=panel.querySelector('[data-state="matrixDetail"]');
+                const edit=matrixEdits.get(detail);
+                const current=actions.inspectKnowledge?.('',factId);
+                if (matrixFilters.asOf!==null || edit?.factId!==factId || current?.chatId!==chatId ||
+                    edit.stamp!==knowledgeStamp(current)) throw Error('记录或分支已变化，请重新打开详情。');
+                await actions.setNarratorBackground(chatId, factId, enable, secretConfirmed, current.fact);
+                closeMatrixDetail();
+                renderMatrixTab();
                 setNotice(enable ? '✓ 已设为旁白背景（仅限旁白按需召回）' : '已撤销旁白背景标记', 'ok');
             } finally {
                 if (button.isConnected) button.disabled = false;
@@ -5151,11 +5096,6 @@ function bindPanel() {
     if (typeof mountScroll === 'function') scrollUI = mountScroll(panel);
     panel.addEventListener('click', handleClick);
     panel.addEventListener('toggle', openLogDetails, true);
-    panel.addEventListener('toggle', event => {
-        if (event.target?.matches?.('[data-wb="narratorSection"]')) {
-            renderNarratorSection(panel, actions?.getState?.());
-        }
-    }, true);
     panel.querySelector('[data-state="relationEditor"]')?.addEventListener?.('cancel', event => {
         event.preventDefault();
         closeRelationEditor();
@@ -5472,7 +5412,7 @@ function renderTransamProgress(panel, name, report) {
     if (floors) floors.innerHTML = hasReplyFloorStatuses(report)
         ? replyFloorStatuses.map(([key, label, tone]) => floorStatusHtml(label, report[key].length, tone)).join('') +
             (report.profileOnlyFloors?.length ? floorStatusHtml('主角事实已核对',report.profileOnlyFloors.length,'muted') : '') +
-            (report.worldOnlyFloors?.length ? floorStatusHtml('仅世界背景', report.worldOnlyFloors.length, 'muted') : '') : '';
+            (report.worldOnlyFloors?.length ? floorStatusHtml('仅公共状态', report.worldOnlyFloors.length, 'muted') : '') : '';
 }
 
 function renderTransamPillsHtml(ta, settings = null) {
@@ -6059,6 +5999,8 @@ function renderMatrixTab() {
         if (unknown && (!live || f.sourceDeleted || isPersona(n))) return `<span class="${cls} is-none" data-memory-kind="other" title="${esc(title)}">${mark}</span>`;
         return `<button type="button" class="${cls}${kind === 'other' ? ' is-none' : ''}${unknown ? ' egm-mx-grant-cell' : ''}" data-memory-kind="${kind}" data-action="${action}" ${attrs(f,n,c)} title="${esc(title)}" aria-label="${esc(title)}">${mark}</button>`;
     };
+    const detailsButton=f=>typeof actions.inspectKnowledge==='function'
+        ? '<button type="button" class="egm-pill-btn egm-mx-info" data-action="matrixFactInfo" '+attrs(f)+' aria-label="查看第 '+esc(f.messageId)+' 楼事实详情">详情</button>' : '';
     const caption = (f,card) => `<span class="egm-mx-floor" title="${esc(f.shortId || f.factId)}">第 ${esc(f.messageId)} 楼</span>` +
         (f.isSecret ? (card ? `<span class="egm-badge egm-badge-secret">${egIcon('lock')}秘密</span>` : `<span aria-label="秘密">${egIcon('lock')}</span> `) : '') +
         (f.sourceDeleted ? '<span class="egm-badge egm-badge-conflict">已失效</span> ' : '');
@@ -6082,7 +6024,7 @@ function renderMatrixTab() {
             kinds.delete('other');
             const kind = kinds.size === 1 ? [...kinds][0] : f.isSecret && !f.sourceDeleted ? 'secret' : '';
             return `<article class="egm-mx-card"${kind ? ` data-memory-kind="${kind}"` : ''}>
-              <div class="egm-mx-card-head">${caption(f,true)}</div>
+              <div class="egm-mx-card-head">${caption(f,true)}${detailsButton(f)}</div>
               <div class="egm-mx-card-text">${body(f,true)}</div>
               <div class="egm-mx-card-chips">
                 ${visible.map(n => cell(f, n, true)).join('')}
@@ -6095,7 +6037,7 @@ function renderMatrixTab() {
     }
     const personaColumn = n => isPersona(n) ? ' class="egm-mx-persona"' : '';
     const head = npcs.map(n => `<th scope="col"${personaColumn(n)}><span>${esc(n.name || n.id)}</span></th>`).join('');
-    const rows = facts.map(f => `<tr><td class="egm-mx-fact">${body(f,false)}</td>${
+    const rows = facts.map(f => `<tr><td class="egm-mx-fact">${body(f,false)}${detailsButton(f)}</td>${
         npcs.map(n => `<td${personaColumn(n)}>${cell(f,n,false)}</td>`).join('')}</tr>`).join('');
     wrap.innerHTML = `<table class="egm-matrix-table"><thead><tr><th scope="col" title="按${matrixFilters.sort === 'learned' ? '获知' : '发生'}楼倒序">事实记录</th>${head}</tr></thead><tbody>${rows}</tbody></table>`;
     anchorPersonaColumn(wrap, isPersona(npcs[0]));

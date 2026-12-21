@@ -55,18 +55,78 @@ test('旧设置一次升级，人工填写的时限与旧向量配置保留，�
 
 test('自适应按最近的接口耗时调整、持续慢时缩短，固定与极速不受历史影响',t=>{
     const {provider:p}=service(t);
-    assert.equal(p.queryBudget(3000),1500);
+    assert.equal(p.queryBudget(3000),3000);
+    p._latencies=[1900];
+    assert.equal(p.queryBudget(3000),3000);
+    p._latencies.push(2100);
+    assert.equal(p.queryBudget(6000),6000);
+    assert.equal(p.queryBudget(1200),1200);
     p._latencies=[170,220,210,180];
     assert.equal(p.queryBudget(3000),600);
     p._latencies=[1750,1920,2050];
     assert.ok(p.queryBudget(3000)>2050);
     assert.equal(p.queryBudget(90),90);
+    p._latencies=[...Array(11).fill(120),1950];
+    assert.ok(p.queryBudget(3000)>1950,'P90 之外刚到的慢样本也应影响下一轮');
     p._latencies=[3450,6000,3700];
     assert.equal(p.queryBudget(3000),400);
     assert.equal(p.queryBudget(3000,'fixed'),3000);
     assert.equal(p.queryBudget(3000,'fast'),0);
     p.invalidateConfig();
-    assert.equal(p.queryBudget(3000),1500);
+    assert.equal(p.queryBudget(3000),3000);
+});
+
+test('自动模式初次等满配置额度前可用的向量立即参与排序，保存或重读设置不损失额度',async t=>{
+    const {env,wandActions:actions}=await setup();
+    const gate=Promise.withResolvers();
+    const {provider,calls}=service(t,()=>gate.promise);
+    await actions.saveConfig({vectorTimeoutMs:3000, vectorWaitMode:'auto'});
+    env.extension_settings[app]=JSON.parse(JSON.stringify(env.getSettings()));
+    let clock=0,deadline;
+    env.performance.now=()=>clock;
+    env.setTimeout=(fn,ms)=>{deadline={fn,at:clock+ms};return deadline;};
+    env.clearTimeout=()=>{};
+    const trace={floor:8};
+    const lookup=env.turnVectorLookup(env.getSettings(),trace,'vector-test',()=>true);
+    const request=lookup.queryVector(provider,'第八楼测试内容');
+    await request.dispatched;
+    assert.equal(deadline.at,3000);
+    clock=1900;
+    if (clock>=deadline.at) deadline.fn();
+    gate.resolve();
+    const result=await request;
+    assert.ok(result?.length);
+    lookup.finish(true);
+    assert.equal(calls.length,1);
+    assert.match(trace.flowNote,/自动调节.*设置上限 3000 ms.*本轮共同上限 3000 ms.*等待 1900 ms.*向量已参与排序/);
+    assert.doesNotMatch(trace.flowNote,/未及时返回|第八楼测试内容/);
+});
+
+test('自动调节、固定和仅缓存使用同一套策略，自动缩短时说明实际回退原因',async t=>{
+    const {env}=await setup();
+    const gate=Promise.withResolvers();
+    const {provider}=service(t,()=>gate.promise);
+    void provider.spaceId;
+    provider._latencies=[120,170,180];
+    const plan=mode=>env.vectorWaitPlan({vectorWaitMode:mode,vectorTimeoutMs:3000},provider).budget;
+    assert.equal(plan('auto'),600);
+    assert.equal(plan('fixed'),3000);
+    assert.equal(plan('fast'),0);
+    const trace={floor:8};
+    const lookup=env.turnVectorLookup(env.getSettings(),trace,'vector-test',()=>true);
+    let timeout;
+    env.performance.now=()=>0;
+    env.setTimeout=(fn,ms)=>{timeout={fn,ms};return timeout;};
+    env.clearTimeout=()=>{};
+    const pending=lookup.queryVector(provider,'迟到的向量');
+    await pending.dispatched;
+    assert.equal(timeout.ms,600);
+    timeout.fn();
+    assert.equal(await pending,null);
+    lookup.finish(false);
+    assert.match(trace.flowNote,/自动调节.*设置上限 3000 ms.*本轮共同上限 600 ms.*使用本地检索.*固定上限/);
+    gate.resolve();
+    await provider.yieldToQueries();
 });
 
 test('多角色同轮先去重再批量请求，按原索引归还，缓存和日志不串用',async t=>{

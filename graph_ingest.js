@@ -1,3 +1,4 @@
+import { routeSceneFacts } from './fact_policy.js';
 import { previousStorage } from './turn_proofs.js';
 import { explicitLie, soloAction } from './action_evidence.js';
 // One evidence-checked writer for inline, continued and silent replies.
@@ -43,6 +44,29 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     const protagonistId = targetGraph.personaIdAtFloor?.(messageId);
     const protagonist = targetGraph.personas?.get(protagonistId);
     const asPersona = name => targetGraph.resolvePersonaId?.(name, messageId);
+    // Filter only after resolving all local IDs and checking the selected
+    // prose. Continue and legacy operations may refer back across segments.
+    const original=payload;
+    if (!options.segments && !options.operations?.length && !options.truncated && !options.partialDelta &&
+        payload.facts?.length && options.sourceText) {
+        payload=routeSceneFacts(payload,options.personaParts?.[0]?.evidence ?? turnEvidence(options.sourceText,messageId).prose);
+    }
+    // Replayed notifications for an older save should reproduce its old
+    // delta hash. Reclassifying it here would roll back author edits.
+    if (payload!==original && existing?.floorStamp && existing.floorStamp===options.stamp &&
+        existing.swipe===(row?.swipe_id??0)) {
+        const kept=new Set(payload.facts);
+        const skipped=new Set(original.facts.filter(f=>!kept.has(f)).map(f=>f.content));
+        for (const id of targetGraph.factsByFloor.get(messageId) || []) {
+            const fact=targetGraph.facts.get(id);
+            if (fact?.eventId===existing.id && skipped.has(fact.authorOriginalContent || fact.content)) {
+                payload=original;
+                break;
+            }
+        }
+    }
+    const routed=payload!==original;
+    const slots=routed ? new Map(original.facts.map((f,i)=>[f,i])) : null;
     const requestedGrants=Array.isArray(payload.grants) ? payload.grants : [];
     const rawGrants=requestedGrants.filter(g=>!asPersona(g?.npcId));
     const oldPersonaOnly = (payload.personaGrants?.length || requestedGrants.length>rawGrants.length) &&
@@ -54,14 +78,19 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     }
     const rawFacts = Array.isArray(payload.facts) ? payload.facts : [];
     const noNewFacts = (!oldPersonaOnly || payload.noNewFacts===true) && !options.partialDelta && !options.truncated &&
-        (options.personaParts ? options.personaParts.every(part => confirmsNoNewFacts(part.payload)) :
+        (options.personaParts && !routed ? options.personaParts.every(part => confirmsNoNewFacts(part.payload)) :
             confirmsNoNewFacts(payload, options.silent));
     const reviewFilter = noNewFacts ? options.reviewFilter ??
         extractQueryFloorText({ mes: options.sourceText || '' }, currentStoryFilter()).filterSignature : null;
     // A model can quote a whole paragraph (including an inner panel) as
     // witnessed evidence. Such a panel is never part of a shared fact.
+    const positions=[];
     const usableFacts = rawFacts.filter(f => typeof f?.content === 'string')
-        .map(f => ({ ...f, content: extractQueryFloorText({ mes:f.content }).text }))
+        .map(f => {
+            const content=extractQueryFloorText({mes:f.content}).text;
+            if (slots && content.trim()) positions.push(slots.get(f));
+            return {...f,content};
+        })
         .filter(f => f.content.trim());
     // An inline presence-only event may have already applied commitments, relations and
     // profile changes. Supplement it in place so these independent updates survive.
@@ -166,12 +195,11 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     const retainedBeliefs = retainedStates ? targetGraph.beliefObservations?.filter(r =>
         r.observedAtMsg === messageId && r.source === 'manual') : null;
     const retainedAuthorEdits = new Map();
-    let seq = 0;
-    const normalizedFacts = usableFacts.map(f => {
+    const normalizedFacts = usableFacts.map((f,seqIndex) => {
         const rawId = typeof f.id === 'string'
             ? f.id.trim()
             : (typeof f.id === 'number' && Number.isFinite(f.id) ? String(f.id) : '');
-        seq++;
+        const seq=(slots ? positions[seqIndex] : seqIndex)+1;
         const previous = priorFacts[seq - 1];
         const retained = previous && (previous.content === f.content || previous.authorOriginalContent === f.content) &&
             (previous.segmentIndex ?? 0) === f.segmentIndex && ![...idMap.values()].includes(previous.id);
@@ -307,6 +335,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         afterSegment: options.afterSegment,
         signal: options.signal,
         retainedAuthorEdits,
+        ...(routed && {factSlots:{positions,total:original.facts.length}}),
         beforeCommit: () => {
             if (options.canCommit && !options.canCommit()) return false;
             if (existing && !supplement) {
@@ -393,6 +422,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     if (options.report && typeof options.report === 'object') {
         const unbound=(options.personaParts || [{payload}]).reduce((sum,p)=>sum+(Number.isSafeInteger(p.payload?.unboundThreads)?p.payload.unboundThreads:0),0);
         if (unbound>0) options.report.unboundThreads=unbound;
+        if (routed) options.report.sceneFiltered=original.facts.length-rawFacts.length;
         options.report.noNewFacts = noNewFacts;
         // A rejected sibling does not license replacing already verified
         // claims. The review below can still request the specific omission.

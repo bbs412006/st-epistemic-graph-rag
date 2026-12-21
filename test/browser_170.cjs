@@ -920,6 +920,12 @@ async function scenario(browser, width) {
         assert.equal(await rewind.inputValue(),'80');
         assert.equal(await at('[data-mx="asOf"]').inputValue(),'80');
         await check('rewind');
+        const proof=at('[data-state="matrixDetail"]');
+        await click(act('matrixFactInfo'));
+        assert.match(await proof.innerText(),/事实详情/);
+        assert.equal(await proof.locator(act('openMatrixGrant')).count(),0);
+        assert.equal(await proof.locator(act('toggleNarratorBackground')).count(),0);
+        await click(act('closeMatrixDetail'));
         assert.equal(await rewind.getAttribute('aria-valuetext'),'第 80 楼');
         await click(act('matrixLatest'));
         assert.equal(await rewind.inputValue(),'81');
@@ -927,6 +933,10 @@ async function scenario(browser, width) {
         assert.equal(await page.locator(act('openMatrixGrant') + byPersona).count(), 0);
         assert.equal(await page.locator(act('matrixCell') + byPersona).count(),0);
         await check('matrix');
+        await click(act('matrixFactInfo'));
+        assert.ok(await proof.locator(act('openMatrixGrant')).isVisible());
+        await check('fact-detail');
+        await click(act('closeMatrixDetail'));
         await click(act('showRelations'));
         await pick('沈星');
         await edit(u, '沈星');

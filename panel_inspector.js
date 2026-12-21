@@ -61,12 +61,7 @@ function roleMemoryCounts(chatId) {
         }
         counts.set(npcId, count);
     }
-    const attribution = { world:0, review:0, ordinary:0, enabled:0 };
-    for (const row of graph.listNarratorCandidates()) {
-        attribution[row.kind]++;
-        if (row.enabled) attribution.enabled++;
-    }
-    rosterCounts = { chatId, version, factCount: graph.facts.size, npcCount: graph.npcs.size, counts, attribution };
+    rosterCounts = { chatId, version, factCount: graph.facts.size, npcCount: graph.npcs.size, counts };
     return counts;
 }
 
@@ -136,7 +131,6 @@ export function buildInspectorState(legacyVectorCount) {
     const curTokenBreakdown = promptState.lastTokenBreakdown?.chatId === cid ? promptState.lastTokenBreakdown : null;
     const protagonist = bindCurrentPersona(ctx);
     const counts = roleMemoryCounts(cid);
-    const attribution = rosterCounts.attribution;
 
     return {
         chatId: cid,
@@ -164,8 +158,6 @@ export function buildInspectorState(legacyVectorCount) {
                 aliases: n.aliases || []
             })),
         archivedNpcCount: graph.archivedNpcs?.size || 0,
-        attribution,
-        narratorCandidateCount: attribution.world + attribution.review + attribution.ordinary,
         npcs: Array.from(graph.npcs.values()).filter(n => !graph.isNpcArchived?.(n.id)).map(n => ({
             id: n.id,
             name: n.name,

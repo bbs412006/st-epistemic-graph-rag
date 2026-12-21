@@ -160,6 +160,8 @@
     padding:8px 9px; border-right:none;
 }
 #eg-memory-panel .egm-matrix-table td.egm-mx-fact { line-height:1.65 }
+#eg-memory-panel .egm-mx-card-head .egm-mx-info { margin-inline-start:auto }
+#eg-memory-panel .egm-mx-info { flex:none; white-space:nowrap }
 #eg-memory-panel .egm-matrix-table :is(th,td):not(:first-child) { box-sizing:border-box; min-width:40px; padding-inline:4px }
 #eg-memory-panel .egm-matrix-table td { vertical-align:middle }
 #eg-memory-panel .egm-matrix-table tr:last-child td { border-bottom:none }

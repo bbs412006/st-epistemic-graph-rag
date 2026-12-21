@@ -49,6 +49,7 @@ export function apiFlowFields(info={},error) {
 export function reportCounts(report = {}) {
     return {facts:report.ingestedFacts || 0, grants:(report.addedGrants || 0) + (report.acceptedGrants || 0),
         refused:report.refusedGrants || 0,
+        ...(report.sceneFiltered && {sceneFiltered:report.sceneFiltered}),
         ...(report.rejectedFacts ? {rejectedFacts:report.rejectedFacts} : {}),
         people:report.participants?.length,
         profiles:report.profileUpdatedCount,relations:report.relationUpdatedCount,commitments:report.commitmentUpdatedCount,
@@ -94,8 +95,9 @@ export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时�
             parts.push(`知情人 ${evidence.owners.length}${names ? '（'+names+'）' : ''}，有可用授权 ${evidence.held}/${evidence.facts} 条`);
             if (evidence.world) parts.push('已核验背景 '+evidence.world+' 条');
             if (evidence.profiles) parts.push('主角档案 '+evidence.profiles+' 条');
-            if (evidence.gap) parts.push('获知证据不足，保留原楼待补');
+            if (evidence.gap) parts.push('获知证据不足，保留原楼');
         }
+        if (report.sceneFiltered) parts.push('已略过场景描述 '+report.sceneFiltered+' 条');
         if (report.unboundThreads) parts.push('未绑定伏笔 '+report.unboundThreads+' 条，目标或引文不明确');
         if (report.partial) parts.push('提取不完整，见接口诊断');
         if (report.rejectedFacts > 0) parts.push(`过滤原句不符事实 ${report.rejectedFacts} 条`);
@@ -105,7 +107,7 @@ export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时�
         if (report.profileUpdatedCount) parts.push('档案变化 '+report.profileUpdatedCount+' 项');
         if (report.relationUpdatedCount) parts.push('单向关系变化 '+report.relationUpdatedCount+' 项');
         if (report.addedGrants) parts.push(`补齐 ${report.addedGrants} 条知情记录`);
-        if (report.reviewGaps) parts.push(`${report.reviewGaps} 项待核实`);
+        if (report.reviewGaps) parts.push(`${report.reviewGaps} 项证据不足，保留原文`);
         if (report.commitmentUpdatedCount) parts.push('更新约定 ' + report.commitmentUpdatedCount + ' 条');
         if (report.refusedGrants > 0) parts.push(`未通过知情核验 ${report.refusedGrants} 条`);
         if (report.refusedEvidence?.length) {
@@ -320,7 +322,7 @@ export function turnDiagnostics(job, reason, report) {
     if (report) {
         lines.push((report.partial ? '提取不完整' : '已保存')+' · 写入 '+(report.ingestedFacts || 0)+' 条事实'+
             (report.rejectedFacts ? ' · 过滤原句不符事实 '+report.rejectedFacts+' 条' : '')+' · 拒绝 '+
-            (report.refusedGrants || 0)+' 项授权 · 待核实 '+(report.reviewGaps || 0)+' 项');
+            (report.refusedGrants || 0)+' 项授权 · 未证实 '+(report.reviewGaps || 0)+' 项');
     }
     return [lines.join('\n'),...job.calls].join('\n\n');
 }

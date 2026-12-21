@@ -25,13 +25,24 @@ function legacyVectorLanes(provider, texts, limit, cacheOnly) {
     });
 }
 
+// One policy for the settings preview, simulated load and actual dispatch.
+export function vectorWaitPlan(settings, provider) {
+    const limit=normalizeVectorTimeoutMs(settings.vectorTimeoutMs);
+    const mode=settings.vectorWaitMode;
+    if (mode==='fast') return {mode,limit,budget:0};
+    if (mode==='fixed') return {mode,limit,budget:limit};
+    const estimate=provider.queryBudget?.(limit,'auto');
+    const budget=Number.isFinite(estimate) && estimate>0 ? Math.min(limit,Math.ceil(estimate)) : limit;
+    return {mode:'auto',limit,budget};
+}
+
 export function turnVectorLookup(settings, trace, scope, current, signal = null) {
-    const start=nowMs(), limit=normalizeVectorTimeoutMs(settings.vectorTimeoutMs);
-    const mode=settings.vectorWaitMode || 'auto';
+    const start=nowMs();
+    const policy={vectorWaitMode:settings.vectorWaitMode, vectorTimeoutMs:settings.vectorTimeoutMs};
     const shared=new Map(), pending=new Map();
     let loggedLate=false;
     const stats={calls:0,cached:0,joined:0,returned:0,ms:0,remote:0,local:0,failures:[]};
-    let first, deadline, budget;
+    let first, deadline, mode, limit, budget;
     const failure=(kind,http)=>{
         stats.failures.push({kind,http});
         return null;
@@ -84,7 +95,7 @@ export function turnVectorLookup(settings, trace, scope, current, signal = null)
             // query construction. All viewpoints share this one deadline.
             if (first==null) {
                 first=nowMs();
-                budget=provider.queryBudget?.(limit,mode) ?? (mode==='fast'?0:limit);
+                ({mode,limit,budget}=vectorWaitPlan(policy,provider));
                 deadline=first+budget;
             }
             const cacheOnly = mode==='fast' || nowMs()>=deadline;
@@ -135,7 +146,10 @@ export function turnVectorLookup(settings, trace, scope, current, signal = null)
         for (const kind of new Set(failures.map(f=>f.kind))) if (reasons[kind]) notes.push(reasons[kind]);
         if (http) notes.push('向量接口返回 HTTP '+http+(usedVector?'，部分角色使用本地检索':'，使用本地检索'));
         if (!usedVector && (cached||returned)) notes.push('结果未参与排序，已按当前视角复核');
-        const line=`向量查询 · 本地准备 ${prepare} ms · 共同上限 ${budget} ms · 等待 ${ms} ms（含并行评分）· 新发起 ${calls} 批`;
+        if (usedVector) notes.push('向量已参与排序');
+        if (timed && mode==='auto' && budget<limit) notes.push('本轮自动缩短了等待，可改用固定上限');
+        const policyName={auto:'自动调节',fixed:'固定上限',fast:'极速 · 仅缓存'}[mode];
+        const line=`向量查询 · ${policyName} · 设置上限 ${limit} ms · 本轮共同上限 ${budget} ms · 本地准备 ${prepare} ms · 等待 ${ms} ms（含并行评分）· 新发起 ${calls} 批`;
         trace.flowNote=[trace.flowNote,line,...notes].filter(Boolean).join(' · ');
         traceFlow(timed?'vectorBudget':failures.length?'vectorFailure':usedVector?'vectorReady':'vectorLocal',
             trace.floor,{prepare,ms,batches:calls,cached,joined,budget,remote,http},!!failures.length);

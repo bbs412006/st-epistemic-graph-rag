@@ -189,6 +189,9 @@ export async function applyTurnPatch(graph, {
             if (s.scene.id !== row.scene.id) return false;
             const span = quoteSpan(s, rawQuote);
             if (!span) return false;
+            if (s.gap.actorOnly && (!who || claim.sourceType!=='ACTOR' || !same(span.matched, fact.content) ||
+                !present(who,s.scene) || fact.authorRevoked?.length || fact.evidenceIssue || fact.subtle ||
+                fact.inferenceTarget || fact.requiresAbilities?.length || graph.hasFactHolderAtFloor(fact.id))) return false;
             if (who && s.gap.npcId && s.gap.npcId !== who) return false;
             const ok = s.known ? s.known.id === fact.id :
                 (includesQuote(s.passage, fact.anchor || fact.content) && (includesQuote(span.matched, clean(fact.content)) ||

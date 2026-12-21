@@ -1,5 +1,5 @@
 // Haro runtime · Panel commands. No DOM event subscription lives here.
-import { turnVectorLookup } from './vector_recall.js';
+import { turnVectorLookup, vectorWaitPlan } from './vector_recall.js';
 import { snapshotReviewState, snapshotExamples, exportSnapshotSide } from './sync_recovery.js';
 import { displayRegexHealth, ensureDisplayHideRegex } from './display_regex.js';
 import { fetchProviderModels, getSessionApiKey, graphThinkingPlan, normalizeProviderConfig, readTransAmSummaryApiConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
@@ -111,7 +111,7 @@ export const wandActions = {
                 {token:storeState.recoveryHistory.token,revisions:[...storeState.recoveryHistory.revisions]} : null,
             storageBlocked:Boolean(ctx?.chatId && storeState.blockedGraphChat===ctx.chatId),
             displayRegex:typeof displayRegexHealth==='function' ? displayRegexHealth(ctx) : null,
-            vectorBudget:embedder.queryBudget?.(s.vectorTimeoutMs,s.vectorWaitMode) ?? s.vectorTimeoutMs,
+            vectorBudget:vectorWaitPlan(s,embedder).budget,
             vectorCount, vectorMismatchCount, vectorRevision:embedder.revision,
             summaryApi: { ...s.summaryApi }, analysisApi: { ...s.analysisApi }, vectorApi: { ...s.vectorApi },
             providerProfiles: (Array.isArray(s.providerProfiles) ? s.providerProfiles : []).map(({name,kind})=>({name,kind})),
@@ -1098,13 +1098,20 @@ export const wandActions = {
         if (!cid || cid !== currentChatId() || cid !== storeState.activeGraphChatId) return [];
         return typeof graph.listNarratorCandidates === 'function' ? graph.listNarratorCandidates() : [];
     },
-    async setNarratorBackground(chatId, factId, enabled, secretConfirmed = false) {
+    async setNarratorBackground(chatId, factId, enabled, secretConfirmed = false, expected = null) {
         const cid = chatId || currentChatId();
-        if (!cid || cid !== currentChatId() || cid !== storeState.activeGraphChatId) throw Error('聊天已切换，请重新打开旁白背景');
+        if (!cid || cid !== currentChatId() || cid !== storeState.activeGraphChatId) throw Error('聊天已切换，请重新打开事实详情');
         const saved = await enqueueGraphWrite(cid, async () => {
             if (archiveState.backfillJob) throw Error('请等待当前回填完成');
             const fact = graph.resolveFactRef(factId);
             if (!fact) throw Error('这条事实已移除，请刷新列表');
+            if (expected) {
+                const event=graph.events.get(fact.eventId);
+                if (!event || graph.isFactSourceDeleted(fact) || fact.content!==expected.content ||
+                    fact.messageId!==expected.messageId || (event.swipe ?? event.backfill?.swipe)!==expected.swipe ||
+                    (event.floorStamp || event.backfill?.stamp || event.npcRepair?.stamp)!==expected.sourceStamp)
+                    throw Error('记录或分支已变化，请重新打开事实详情。');
+            }
             if (enabled && fact.isSecret && !secretConfirmed) {
                 throw Error('请先确认将这条秘密用于旁白');
             }
@@ -1118,7 +1125,7 @@ export const wandActions = {
             uiHooks.updateStatus();
             return { ok: true, factId: fact.id, enabled: next };
         });
-        if (!saved?.ok) throw Error('聊天已切换，请重新打开旁白背景');
+        if (!saved?.ok) throw Error('聊天已切换，请重新打开事实详情');
         refreshMemoryPanel();
         return saved;
     },
@@ -1469,8 +1476,10 @@ export const wandActions = {
             return Promise.resolve(testProviderApi(kind,config,ctx,key,info)).then(result=>{
                 if (!Number.isFinite(info.elapsedMs)) return result;
                 const outcome=loadTest ? '模拟召回' : '短文本';
-                const suffix=settings.vectorWaitMode==='fast'?' · 极速模式只读缓存':
-                    info.elapsedMs>settings.vectorTimeoutMs?' · 超出等待上限':'';
+                const {mode,budget,limit}=vectorWaitPlan(settings,embedder);
+                const suffix=mode==='fast'?' · 极速模式只读缓存':
+                    info.elapsedMs>limit?' · 超出设置上限 '+limit+' ms':
+                    info.elapsedMs>budget?' · 超出当前自动等待 '+budget+' ms，可改用固定上限':'';
                 return `${result} · ${outcome} ${info.inputChars} 字 · ${info.elapsedMs} ms${suffix}`;
             });
         }

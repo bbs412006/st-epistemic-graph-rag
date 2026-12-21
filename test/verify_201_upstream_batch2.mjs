@@ -448,17 +448,24 @@ test('Audit fixes: 旁白折叠卡 toggle 无异常、规范徽章/图标、opTy
     });
     assert.deepEqual(scenePg.sceneNpcs, ['沈星'], '群像沙盒手动名单应过滤已归档背景角色');
 
-    // 3. 面板 UI 规范检查：toggle 展开旁白折叠卡不抛 ReferenceError、使用规范样式与图标、opType 全中文化
+    // 3. 记忆页无需处理待办。矩阵可以查看来源、手动停用或复核秘密。
     h.uiSandbox.openMemoryCenter('memories');
     await new Promise(r => setTimeout(r, 0));
-    const narSec = h.panel.querySelector('[data-wb="narratorSection"]');
-    assert.ok(narSec && !narSec.hidden, '存在无归属事实时旁白背景折叠卡应可见');
-    narSec.open = true;
-    await h.panel.dispatch('toggle', narSec);
-    const narList = h.panel.querySelector('[data-wb="narratorList"]');
-    assert.ok(narList?.querySelector('.egm-cmt-row'), '旁白列表项应使用规范 .egm-cmt-row 容器');
-    assert.ok(narList?.querySelector('.egm-badge-secret'), '秘密旁白应使用跨页统一的 .egm-badge-secret');
-    assert.ok(narList?.querySelector('.egm-badge-emitted'), '已启用旁白应使用 .egm-badge-emitted');
+    assert.equal(h.panel.querySelector('[data-wb="narratorSection"]'), null);
+    await h.panel.dispatch('click', h.panel.querySelector('[role="tab"][data-tab="matrix"]'));
+    const detail=h.panel.querySelector('[data-state="matrixDetail"]');
+    const info=async id=>{
+        const button=h.panel.querySelector('[data-action="matrixFactInfo"][data-fact-id="'+id+'"]');
+        assert.ok(button,id);
+        await h.panel.dispatch('click',button);
+    };
+    await info('f_nb2');
+    assert.match(detail.textContent,/地下室备用阀门/);
+    assert.equal(detail.querySelector('[data-action="toggleNarratorBackground"]').dataset.secret,'true');
+    await info('f_nb1');
+    assert.match(detail.textContent,/手动启用/);
+    await h.panel.dispatch('click',detail.querySelector('[data-action="toggleNarratorBackground"]'));
+    assert.equal(h.graph.facts.get('f_nb1').narratorChoice,'off');
 
     assert.ok(panelIcon('stack').includes('egm-ico'), 'stack 图标应存在于 ui_art.js');
     assert.ok(panelIcon('hide').includes('egm-ico'), 'hide 图标应存在于 ui_art.js');

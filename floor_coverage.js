@@ -2,6 +2,7 @@
 import { hasManualHideMark, missingFoldedOriginal, floorStamp, rowData } from './floor_source.js';
 import { splitSource, resolveBackfillUnit, factSource, sameBackfillOrigin, buildRawFloorSource,
     invalidStoryFilterError } from './backfill_sources.js';
+import { sceneOnly } from './fact_policy.js';
 import { validHolder } from './floor_evidence.js';
 import { compileBackfillStoryFilter } from './story_filter.js';
 import { GRAPH_OPEN_RE } from './transam_bridge.js';
@@ -33,7 +34,7 @@ export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {})
             if (validHolder(graph,id,npc,edge)) known.add(id);
         }
     }
-    const usableEvents = new Set();
+    const usableEvents = new Set(), incidental=new Set(), substantive=new Set();
     // A supported personal action can settle extraction while the original
     // prose remains necessary. It never authorizes ghost hiding.
     const profileEvents=new Set(), unresolved=new Set();
@@ -42,6 +43,11 @@ export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {})
     const worldEvents = new Set(), otherEvents = new Set();
     for (const fact of graph?.facts?.values() || []) {
         if (!fact?.id || !fact.eventId || !fact.content?.trim() || fact.sourceDeleted) continue;
+        if (!known.has(fact.id) && sceneOnly(fact) && !graph.hasFactHolderAtFloor?.(fact.id)) {
+            incidental.add(fact.eventId);
+            continue;
+        }
+        substantive.add(fact.eventId);
         if (!known.has(fact.id)) {
             const actor=graph.personaIdAtFloor?.(fact.messageId);
             if (actor && (fact.personaAction===actor || fact.roleChange?.id===actor) &&
@@ -74,6 +80,13 @@ export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {})
             for (const [floor] of event.backfill.refs || []) rawFloors.add(floor);
         }
     }
+    for (const id of incidental) {
+        const e=graph.events.get(id);
+        if (substantive.has(id) || !e || e.npcRepair || e.sourceDeleted || e.segmentIds?.length || e.segmentOf ||
+            e.rejectedPairs?.length || e.reviewPending || e.partialDelta || e.incompleteExtraction || e.refusedGrantCount ||
+            e.backfill?.book || e.backfill?.sharedFactIds?.length || e.backfill?.refusedGrantCount ||
+            e.backfill?.rejectedFactIds?.length) incidental.delete(id);
+    }
     for (const id of worldEvents) {
         const event = graph.events.get(id);
         if (otherEvents.has(id) || !event || event.rejectedPairs?.length || event.segmentIds?.length ||
@@ -95,7 +108,7 @@ export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {})
             profileEvents.delete(event.id);
         }
     }
-    return { usableEvents, worldEvents, profileEvents, realtime, rawFloors };
+    return { usableEvents, worldEvents, profileEvents, incidental, realtime, rawFloors };
 }
 
 export function completeBackfillUnit(graph, unit, index = null) {
@@ -122,6 +135,7 @@ export function backfillUnitStatus(graph, unit, index = null) {
         if (!Array.isArray(receipt.refs) || !unit.refs?.length || receipt.refs.length !== unit.refs.length ||
             !receipt.refs.every((ref, i) => ref?.[0] === unit.refs[i][0] && ref?.[1] === unit.refs[i][1])) return 'unbuilt';
     }
+    if (!unit.book && index.incidental?.has(unit.key)) return 'noFacts';
     if (!unit.book && receipt.profileOnly && index.profileEvents?.has(unit.key)) return 'profileOnly';
     if (!unit.book && receipt.worldOnly && index.worldEvents?.has(unit.key)) return 'worldOnly';
     if (receipt.archiveComplete === false || receipt.refusedGrantCount > 0) return 'partial';
@@ -149,6 +163,10 @@ function verifiedRealtime(graph, chat, index, compiledFilter, stamps = null) {
         if (index.profileEvents?.has(event.id)) { profileOnly.add(floor); continue; }
         if (index.worldEvents?.has(event.id)) {
             worldOnly.add(floor);
+            continue;
+        }
+        if (index.incidental?.has(event.id) && (!event.reviewFilter || event.reviewFilter===compiledFilter.signature)) {
+            noFacts.add(floor);
             continue;
         }
         if (event.noNewFacts === true && event.metadataOnly && !event.partialDelta && !event.reviewPending &&

@@ -112,10 +112,13 @@ async function check(browser,width) {
         if (await vector.getAttribute('data-expanded')!=='true') await act(vector,'toggleApiCard');
         const limit=vector.locator('[data-config-field=vectorTimeoutMs]');
         assert.equal(await limit.inputValue(),'3000');
+        const policy=vector.locator('[data-state=vectorPolicy]');
+        assert.match(await policy.innerText(),/设置上限 3000 ms，当前最多等 3000 ms/);
         await pick(vector,'vectorWaitMode','fixed');
         await limit.fill('1750');
         await limit.blur();
         await page.waitForFunction(()=>host.extension_settings['st-epistemic-graph-rag'].vectorTimeoutMs===1750);
+        await page.waitForFunction(()=>document.querySelector('[data-state=vectorPolicy]').textContent.includes('每轮最多等 1750 ms'));
         await act(vector,'vectorLoad');
         const result=vector.locator('[data-api-result=vector]');
         await result.getByText(/模拟召回.*ms/).waitFor();
@@ -131,6 +134,7 @@ async function check(browser,width) {
         await pick(vector,'vectorWaitMode','fast');
         await page.waitForFunction(()=>host.extension_settings['st-epistemic-graph-rag'].vectorWaitMode==='fast');
         assert.ok(await limit.isDisabled());
+        assert.match(await policy.innerText(),/只读已有缓存/);
         await act(panel,'repairRegex');
         await panel.locator('[data-action=confirmAccept]').click();
         await page.waitForFunction(()=>host.extension_settings.regex[0].disabled===false);

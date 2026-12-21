@@ -1,5 +1,7 @@
 // A matching source stamp proves identity, never that a memory is usable.
 // Read live evidence so withdrawal, forgetting, edits and swipe changes are immediate.
+import { sceneOnly } from './fact_policy.js';
+
 export function validHolder(graph, id, owner, edge) {
     if (!owner || !edge || edge.forgotten || edge.confidence === 0 ||
         graph.excludedNpcs?.has(owner) || graph.archivedNpcs?.has(owner) ||
@@ -35,6 +37,9 @@ export function evidenceAtFloor(graph, floor, known = null, details = false) {
             }
         }
         if (has) { held++; continue; }
+        // Old saves retain their fact IDs and history. A lone absence is
+        // not missing evidence, and never authorizes hiding the source.
+        if (sceneOnly(f) && !graph.hasFactHolderAtFloor?.(id)) continue;
         const actor=graph.personaIdAtFloor?.(floor);
         if (actor && (f.personaAction===actor || f.roleChange?.id===actor) &&
             !f.evidenceIssue && !f.authorRevoked?.length && !f.authorOriginalContent) profiles++;

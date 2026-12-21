@@ -139,10 +139,10 @@ export function scopedGraphRule() {
     return `<ta_rule_haro_memory>
 <!-- haro-bridge v1 -->
 Slot 8: <ta_graph_delta>一次纯JSON</ta_graph_delta>。storyTime照抄<ta_time>，缺则略。
-约定伏笔仅归哈啰。按所知响应，勿强推。逐场核至结尾，小总结查漏。略纯景物和重复动作。持续公共变化用完整原句填content。
+约定伏笔仅归哈啰。按所知响应，勿强推。逐场核至结尾，小总结查漏。略纯景物和重复动作。离场改present，不知情限授权，不另记。持续公共变化用完整原句填content。
 {"present":["在场者"],"trackedNpcs":["要角"],"userPresent":["听到上条用户发言者"],"storyTime":"","location":"","aliases":{"真名":["别名"]},"facts":[{"id":"按前缀","content":"事实短句","entities":[],"keywords":[],"isSecret":false,"supersedesFactId":null}],"grants":[{"npcId":"","factId":"","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","quote":"具名逐字原句","sourceNpc":"转述者","distortedContent":"转述误信推断本人版","noticedCue":"subtle必填","basisFactIds":["本人线索"]}]}
-选项、假设、提及、玩家心声不入图。转述限所闻，沿用factId。在场≠知情，排除否定、离场，勿虚构知情人。迹象隐情分记。
-事实、知情均未增才填noNewFacts:true、facts:[]、grants:[]，仍记在场及听者。
+选项、假设、提及、玩家心声不入图。转述限所闻，沿用factId。在场≠知情，勿虚构知情人。迹象隐情分记。
+无新增才填noNewFacts:true、facts:[]、grants:[]，仍记在场及听者。
 facts可选importance=milestone|high|normal|low，主次数组focalEntities、secondaryEntities取自entities，均不授权。
 换藏授本人ACTOR。anchor、requiresAbilities禁编。facts可附state{entity,field,value}、"narrative":{"key":"七号柜","status":"open","importance":2}，progress|partial|resolved沿用旧f号，禁顶层。
 仅授NPC。主角user仅更新档案，facts附quote及state（含部位）。物名作entity，持有、所有、存放分记。独自履约附原句，knowers可空。
@@ -161,7 +161,7 @@ export function reviseHaroRule(content, version = '1.5.0.4') {
     const tiered = version === '1.6.0.9' || version === '1.6.0.18';
     const stock = ['1544:4691383b', '1557:c49e980a', '1559:6760603d', '1559:b9a1ba78', '1559:f6d2c995'];
     if (signature !== '2278:756defb0' && !(modernVersion(version) && stock.includes(signature)) &&
-        !(version==='1.6.0.18' && [compactGraph(true),compactGraph(true,true),previousScopedGraphRule(),scopedGraphRule()].includes(lf)) && !(tiered && lf === compactGraph(false))) return content;
+        !(version==='1.6.0.18' && (signature==='1550:ed717e1d' || [compactGraph(true),compactGraph(true,true),previousScopedGraphRule(),scopedGraphRule()].includes(lf))) && !(tiered && lf === compactGraph(false))) return content;
     const next = version==='1.6.0.18' ? scopedGraphRule() : modernVersion(version) ? compactGraph(tiered) : lf
         .replace(/4\. 严格知情授权：[^\n]+/, '4. 逐条授权：present 只说明在场，trackedNpcs 只供登记。只给确实亲历、看见、听见或有明确传递渠道的具名者 grants。可见迹象与隐情分开，看到手抖不代表知道原因。subtle:true 填实际察觉机会 noticedCue。INFERRED 用 basisFactIds 引用本人已有线索，保留不确定性。转述写 sourceNpc，distortedContent 只写听者收到的版本。玩家未说出口的内容不入图。')
         .replace(/5\. 状态演进与无事处理：[^\n]+/, '5. 物品易手、伤势变化等记录最新状态，有可核对的旧事实才填 supersedesFactId（如 f1）。重提约定不算履行。没有新事实时 facts 和 grants 为空数组，仍按实填 present 和 userPresent，别把被提及者算作在场。');

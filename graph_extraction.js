@@ -73,7 +73,7 @@ function inspectRealtimeResult(target, event, raw, report, prose = turnEvidence(
     event.coverageComplete = false;
     if (report) {
         report.noNewFacts = false;
-        report.hadDelta = false;
+        report.hadDelta = !!event.reviewAttempted;
         report.reviewGaps = gaps.length;
     }
     return gaps;
@@ -135,6 +135,7 @@ async function commitTurnRepair({source,raw,prose,gaps,parsed,report,canCommit,c
             }
         }
     }
+    event.reviewAttempted = true;
     const pending = inspectRealtimeResult(staged,event,raw,report,prose);
     const repaired = result.addedFacts || result.addedGrants || result.commitmentUpdatedCount || result.narrativeUpdatedCount;
     if (!pending.length && repaired && !parsed.incompleteExtraction && !result.refusedGrants) {
@@ -213,7 +214,7 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
         });
         const rules = [msgs[0].content];
         if (floor === 0) rules.push('这是角色卡开场白，没有上一条用户输入。userPresent 填 []，仅提取正文已发生的变化，不补写主角发言。省略空的可选字段，保留事实、授权和原句。');
-        if (gaps.length) rules.push('仅补指定缺项。已有事实沿用给出的 factId，只补 grants 或 commitments，勿重建。漏掉的事实 content 与 quote 均逐字照录本段简短完整原句。present 列真实在场者，所有授权及约定逐项附原句。无原文依据时留空。');
+        if (gaps.length) rules.push('仅补指定缺项。秘密仅可补具名当事人 ACTOR，须有完整原句。已有事实沿用给出的 factId，只补 grants 或 commitments，勿重建。漏掉的事实 content 与 quote 均逐字照录本段简短完整原句。present 列真实在场者，所有授权及约定逐项附原句。无原文依据时留空。');
         if (parts.length > 1) rules.push(`本轮第 ${part.partIndex + 1}/${parts.length} 段，前后可能重叠。仅据当前段提取，每条事实附 quote 照录原句，使用段内唯一编号。`);
         if (!part.assistantText) rules.push('本段仅为前置用户输入。不得推断在场和知情，不得生成事实或授权。仍须返回 facts:[] 和 grants:[]，可摘录已公开说出的带引号原句到 spoken 数组，禁止提取旁白、动机或心理活动。');
         const systemPrompt = buildBackfillSystemPrompt(rules.join('\n'), {
@@ -334,6 +335,8 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
     }
     const key = `${chatId}:${messageIndex}`;
     if (pendingSilentTurn(entryCtx, messageIndex)) return;
+    const prior=realtimeEventAt(graph,messageIndex);
+    if (!manualRetry && prior?.reviewAttempted && matchesTurn(prior,source)) return;
     source=bindTurnConfig(source);
     buildState.interruptedTurns.set(messageIndex, source);
     buildState.failedSilentJobs.delete(key);
@@ -517,7 +520,7 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
                 if (ok === 'duplicate') return;
                 recoveryHooks.scheduleTurnVectors(messageIndex);
                 report.partial = Boolean(parsed.incompleteExtraction);
-                traceFlow(report.partial ? 'partial' : patching ? 'repaired':'built',messageIndex,
+                traceFlow(report.partial ? 'partial' : patching ? (report.reviewGaps || report.refusedGrants ? 'preserved' : 'repaired'):'built',messageIndex,
                     {...reportCounts(report),...apiFlowFields(job.lastInfo),ms:Math.round(nowMs()-job.start),calls:job.callCount},report.partial);
                 report.diagnostics = turnDiagnostics(job,null,report);
                 appearingUnseeded.push(...profileHooks.collectUnseededParticipants(report.participants, graph));

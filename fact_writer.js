@@ -135,6 +135,11 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
         }
     }
 
+    // Replaying a stored delta must leave later f-numbers pointing at the
+    // same facts even when a scene-only row was omitted. Reserve positions
+    // only inside this committed write, never in a cancelled or duplicate job.
+    const slots=options.factSlots, base=graph.factSeq;
+    if (slots) graph.factSeq+=slots.total;
     for (let i = 0; i < validFacts.length; i++) {
         const { raw: f, reqAbilities } = validFacts[i];
         const scene = scenes.length ? scenes[f.segmentIndex] : eventRecord;
@@ -142,7 +147,7 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
         const rawVec = f.embedding || computedVectors.get(i) || null;
         const vec = rawVec ? new Float32Array(rawVec) : null;
 
-        let shortId = typeof f.shortId === 'string' && /^f\d+$/.test(f.shortId)
+        const shortId = slots ? 'f'+(base+slots.positions[i]+1) : typeof f.shortId === 'string' && /^f\d+$/.test(f.shortId)
             ? f.shortId
             : (/^f\d+$/.test(f.id) ? f.id : graph.nextShortId());
         const numMatch = /^f(\d+)$/.exec(shortId);

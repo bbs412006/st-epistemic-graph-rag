@@ -220,7 +220,7 @@ export function recordSilentFailure(source, reason, diagnostics, job={}, error={
     const retryable= ['network','limited'].includes(code) || (code==='length' && attempt===1 && job.bodyChars>700);
     const delay=code==='limited' ? Math.max(1000,Number(error?.retryAfterMs || job.retryAfterMs)||60000) :
         (attempt===1 ? 10000:60000)+Math.floor(Math.random()*1500);
-    const due=retryable && attempt<3 ? Date.now()+delay:0;
+    const due=!job.patching && retryable && attempt<3 ? Date.now()+delay:0;
     const route=job.route || buildRoute();
     const rule=job.rule || floorStamp({mes:JSON.stringify(currentStoryFilter())});
     if (['setup','limited','quota'].includes(code)) buildState.connectionHold={route,code,until:code==='limited'?Date.now()+delay:0};

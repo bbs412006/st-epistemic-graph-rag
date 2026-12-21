@@ -1,3 +1,5 @@
+import { sceneOnly } from './fact_policy.js';
+import { literalSentences, attributionKey } from './narrator_memory.js';
 import { ownChange } from './turn_proofs.js';
 import { paraphraseKey } from './memory_equivalence.js';
 
@@ -210,16 +212,43 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
                 .filter(Boolean).map(canonical).filter(s => s.length >= 4) });
     }
     const summaries = [...sentences(String(raw || ''), true)].map(s => ({ ...s, terms: topicWords(s.norm, names) }));
-    const add = (kind, sentence, fact, npcId) => {
+    const add = (kind, sentence, fact, npcId, actorOnly = false) => {
         const scene = fact ? scenes.get(fact.eventId) : scenes.size === 1 ? event : null;
         const signature=JSON.stringify([kind,sentence.start,fact?.id,npcId]);
         if (seenGaps.has(signature)) return;
         seenGaps.add(signature);
-        gaps.push({ kind, text: sentence.text, start: sentence.start, ...(fact && { factId: fact.id }),
+        gaps.push({ kind, ...(actorOnly && {actorOnly:true}), text: sentence.text, start: sentence.start, ...(fact && { factId: fact.id }),
             ...(npcId && { npcId }), ...(scene && { sceneId: scene.id }),
             ...(Number.isInteger(scene?.segmentIndex) && { segmentIndex: scene.segmentIndex }) });
     };
+    // A private action may be worth a second reading even when there is no
+    // public change. Ask only about a single identified actor in a complete
+    // sentence. The reviewer cannot add bystanders or reveal a hidden cause.
+    let literals;
+    for (const {fact} of facts) {
+        if (!(fact.isSecret || fact.isCore || fact.state || fact.narrative || ['high','milestone'].includes(fact.importance)) ||
+            fact.manual || fact.authorRevoked?.length || fact.authorOriginalContent || fact.supersededBy ||
+            fact.narratorChoice || fact.evidenceIssue || fact.subtle || fact.inferenceTarget || fact.requiresAbilities?.length ||
+            graph.isPersonaFact?.(fact) || graph.hasFactHolderAtFloor(fact.id)) continue;
+        const scene=scenes.get(fact.eventId);
+        if (scene.rejectedPairs?.some(p=>p.factId===fact.id)) continue;
+        const text=fact.content.trim(), start=prose.indexOf(text);
+        if (start<0 || start!==prose.lastIndexOf(text) || text.length>108 || uncertain.test(text) || negative.test(text) ||
+            future.test(text) || /[，,、：:“”「」]|声称|故意骗|佯装|试图|似乎|据称|暗示|只是想|谎|听闻|并不|假扮|从未|否认/u.test(text)) continue;
+        const actors=(scene.participants || []).filter(id=>{
+            const name=graph.npcs.get(id)?.name;
+            if (!people.has(id) || !name || name.length<2 || !text.startsWith(name) || graph.resolveNpcId(name)!==id ||
+                graph.archivedNpcs?.has(id) || (scene.trackedNpcs?.length && !scene.trackedNpcs.includes(id))) return false;
+            return /^(?:独自|亲手|亲自|悄悄|偷偷|秘密|暗中)?(?:(?:把|将)[\p{L}\d]{1,24}?(?:藏进|藏在|封入|锁进|转移到|移到|放进|存入)|藏起了|销毁了|锁上了|密封了|转移了|取出了|打开了|发现了)[\p{L}\d]{2,64}[。！!]?$/u.test(text.slice(name.length));
+        });
+        if (actors.length!==1) continue;
+        const rest=text.slice(graph.npcs.get(actors[0]).name.length);
+        if (names.some(n=>n.length>=2 && rest.includes(n)) || /交给|转交|委托|命令|要求|指示|让|请|打算|阻止|还未|拒绝|未把|不会|没能/u.test(rest)) continue;
+        literals ??= literalSentences(prose);
+        if (literals.has(attributionKey(text))) add('grant',{text,start},fact,actors[0],true);
+    }
     for (const s of sentences(prose)) {
+        if (sceneOnly({content:s.text}) && !facts.some(row=>row.norm===s.norm)) continue;
         // A rewritten quote may have been rejected on the resolution
         // while the initial "opened the box" matched a separate fact.
         // Request a fresh literal quote for the specifically rejected pair.
