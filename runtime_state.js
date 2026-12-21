@@ -1,6 +1,6 @@
 // Haro runtime · Live state is grouped by lifetime. Higher-layer callbacks are bound only at startup.
 import { createTaskRegistry } from './task_registry.js';
-import { createDeduplicatedLruCache } from './recall_reranker.js';
+import { createDeduplicatedLruCache } from './scoring_cache.js';
 
 export const storeState = {
     activeGraphChatId: '',

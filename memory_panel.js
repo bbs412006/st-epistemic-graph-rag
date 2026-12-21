@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '2.3.2';
+const PANEL_VERSION = '2.4.0';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -49,7 +49,7 @@ const apiKinds = ['summary', 'analysis', 'vector'];
 const apiExpandedState = { summary: false, analysis: false, vector: false };
 const apiScopes = {
     summary: '后台建图、局部补抽、失败重试、历史回填、三红归档补缺、单人物补缺',
-    analysis: '世界书建档与同步、角色阶段结晶、回复后的召回 AI 评分',
+    analysis: '世界书建档与同步、角色阶段结晶、回复后的召回 AI 评分、可选的正文前精排（仅副接口）',
     vector: '记忆与查询向量化、语义召回、历史向量补齐和校验'
 };
 const thinkingLevels = {default:'跟随模型', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'极高'};
@@ -1850,7 +1850,7 @@ function settingsTabHtml(state = {}) {
           </div>
         </details>
         <details class="egm-ta-raw-details" style="margin-top:8px;">
-          <summary>长篇精准召回（Recall v2，默认全开）</summary>
+          <summary>长篇精准召回（Recall v2）</summary>
           <div class="egm-settings-toggles" style="margin-top:6px;">
             <label class="egm-pref-row">
               <span>场景查询扩展<small>追问时补全可见的工作记忆与在场同伴</small></span>
@@ -1885,8 +1885,16 @@ function settingsTabHtml(state = {}) {
               <input type="checkbox" data-config-field="recallV2.rrfFusion" ${s.recallV2?.rrfFusion === true ? 'checked' : ''}>
             </label>
             <label class="egm-pref-row">
-              <span>精准模式：副 API 决策精排（可选）<small>默认关闭；0–3 分二次筛选，自动缓存去重，超时/失败回退本地；按本轮每个在场角色分别请求，单角色候选超 24 条时分粗排+细排 2 次请求</small></span>
+              <span>精准模式 · 副 API 精排<small>默认关闭。记忆分析副接口在正文前为每个在场角色单独评分，只接收该角色的查询和可见候选。超过 24 条分粗排、细排两次请求，最多两人并行。超时沿用本地结果。</small></span>
               <input type="checkbox" data-config-field="llmRerank" ${s.llmRerank === true ? 'checked' : ''}>
+            </label>
+            <label class="egm-pref-row" data-config="llmRerankSmart" ${s.llmRerank === true ? '' : 'hidden'}>
+              <span>按需精排<small>候选条数和估算篇幅都能放下时跳过。关闭后，非闲聊且有多条候选时也会精排。</small></span>
+              <input type="checkbox" data-config-field="llmRerankSmart" ${s.llmRerankSmart !== false ? 'checked' : ''}>
+            </label>
+            <label class="egm-pref-row" data-config="llmRerankTimeoutMs" ${s.llmRerank === true ? '' : 'hidden'}>
+              <span>精排等待上限（毫秒）<small>200–5000，默认 1500。全体角色和两阶段共享，扣除本轮检索已用时间。向量自身上限不变。</small></span>
+              <input class="text_pole" type="number" min="200" max="5000" step="50" data-config-field="llmRerankTimeoutMs" value="${escapeHtml(String(Number(s.llmRerankTimeoutMs) || 1500))}" style="max-width:86px;">
             </label>
             <label class="egm-pref-row" data-config="llmRerankMinScore" ${s.llmRerank === true ? '' : 'hidden'}>
               <span>精排入选阈值（0.1–3.0）<small>默认 1.5；修改阈值直接复用缓存，不额外请求副 API</small></span>
@@ -2019,7 +2027,7 @@ function logsTabHtml(state = {}) {
         <details class="egm-settings-card egm-fold-card egm-playground-card" data-fold="recallPlayground">
           <summary class="egm-fold-summary">
             <span class="egm-section-title">${egIcon('compass')}召回实时沙盒</span>
-            <span class="egm-fold-sub">输入测试台词与地点，零正文消耗实时预演单角色/群像召回、约定唤醒与注入提示词</span>
+            <span class="egm-fold-sub">用测试台词和地点预演召回与预算选入。按设置可能调用向量接口。跳过正文和精排模型，不计召回次数。</span>
           </summary>
           <div class="egm-fold-body">
             <div class="egm-pg-controls">
@@ -3315,9 +3323,15 @@ async function saveSettingsFromPanel(sourceEl = null) {
     const llmRerankEl = panel.querySelector('[data-config-field="llmRerank"]');
     if (llmRerankEl) {
         patch.llmRerank = Boolean(llmRerankEl.checked);
-        const minRow = panel.querySelector('[data-config="llmRerankMinScore"]');
-        if (minRow) minRow.hidden = !llmRerankEl.checked;
+        for (const key of ['llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore']) {
+            const row = panel.querySelector(`[data-config="${key}"]`);
+            if (row) row.hidden = !llmRerankEl.checked;
+        }
     }
+    const smart = panel.querySelector('[data-config-field="llmRerankSmart"]');
+    if (smart) patch.llmRerankSmart = smart.checked;
+    const timeout = panel.querySelector('[data-config-field="llmRerankTimeoutMs"]');
+    if (timeout?.value && Number.isFinite(Number(timeout.value))) patch.llmRerankTimeoutMs = Number(timeout.value);
     const llmMinScoreEl = panel.querySelector('[data-config-field="llmRerankMinScore"]');
     if (llmMinScoreEl) {
         const minNum = Number(llmMinScoreEl.value);
@@ -4038,7 +4052,7 @@ async function handleClick(event) {
             const woken = Array.isArray(res?.wokenCommitments) ? res.wokenCommitments : [];
             const summaryHtml = `<div class="egm-ta-pills" style="margin-bottom:6px;">
               <span class="egm-ta-pill is-accent">${res.isSceneMode ? `群像：${escapeHtml((res.sceneNpcs || []).join('、') || '空')}` : `单角色：${escapeHtml(res.speaker || '')}`}</span>
-              <span class="egm-ta-pill is-ok">命中 ${items.length} 条</span>
+              <span class="egm-ta-pill is-ok">命中 ${items.length} 条 · 预算选入 ${items.filter(it => it.emitted).length} 条</span>
               ${woken.length ? `<span class="egm-ta-pill is-warn">${egIcon('mark')}唤醒约定 ${woken.length} 条</span>` : ''}
               <span class="egm-ta-pill">${res.elapsedMs ?? 0} ms</span>
             </div>`;
@@ -6608,6 +6622,8 @@ function renderLogBody(entry, judgeBusy) {
             if (b.vector != null) breakdownChips.push(`向${b.vector}`);
             if (b.lexical != null) breakdownChips.push(`词${b.lexical}`);
             if (b.rrf != null && b.rrf > 0) breakdownChips.push(`RRF${b.rrf}`);
+            if (b.overviewLead) breakdownChips.push('独立线索');
+            if (b.llmRank) breakdownChips.push(`本地${b.localRank || '榜外'} → 精排${b.llmRank}`);
             if (b.llmScore != null) breakdownChips.push(`精排${b.llmScore}`);
             if (b.concept != null && b.concept > 0) breakdownChips.push(`概念${b.concept}`);
             if (b.coordBonus != null && b.coordBonus > 0) breakdownChips.push(`协同+${b.coordBonus}`);
@@ -7204,8 +7220,12 @@ function refreshPanel(panel, state) {
     syncField('recallV2.rrfFusion', s.recallV2?.rrfFusion === true, true);
     syncField('llmRerank', s.llmRerank === true, true);
     syncField('llmRerankMinScore', String(Number(s.llmRerankMinScore) || 1.5));
-    const llmMinRow = panel.querySelector('[data-config="llmRerankMinScore"]');
-    if (llmMinRow) llmMinRow.hidden = s.llmRerank !== true;
+    syncField('llmRerankSmart', s.llmRerankSmart !== false, true);
+    syncField('llmRerankTimeoutMs', String(Number(s.llmRerankTimeoutMs) || 1500));
+    for (const key of ['llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore']) {
+        const row = panel.querySelector(`[data-config="${key}"]`);
+        if (row) row.hidden = s.llmRerank !== true;
+    }
     for (const kind of apiKinds) {
         const status = panel.querySelector(`[data-api="${kind}"] [data-state="keyStatus"]`);
         if(status) status.textContent = state.keyStatus?.[kind] || '';

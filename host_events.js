@@ -249,6 +249,7 @@ export async function registerHostEvents() {
         }
         if (event_types.GENERATION_STOPPED) {
             eventSource.on(event_types.GENERATION_STOPPED, () => {
+                abortActiveRerank();
                 releaseForeground();
                 const reason = '收到酒馆停止事件，宿主未提供发起方或具体原因。';
                 const preparing = jobState.preparingGeneration;
@@ -525,6 +526,7 @@ export async function registerHostEvents() {
 
         if (event_types.MESSAGE_SWIPED) {
             eventSource.on(event_types.MESSAGE_SWIPED, trackHandler(async (rawIndex) => {
+                abortActiveRerank();
                 const messageIndex = Number(rawIndex);
                 if (!Number.isInteger(messageIndex) || messageIndex < 0) return;
                 const initCtx = getContext();
@@ -616,6 +618,7 @@ export async function registerHostEvents() {
 
         if (event_types.MESSAGE_EDITED) {
             eventSource.on(event_types.MESSAGE_EDITED, trackHandler(async (rawIndex) => {
+                abortActiveRerank();
                 const messageIndex = Number(rawIndex);
                 if (!Number.isInteger(messageIndex) || messageIndex < 0) return;
                 const initCtx = getContext();
@@ -683,6 +686,7 @@ export async function registerHostEvents() {
 
         if (event_types.MESSAGE_DELETED) {
             eventSource.on(event_types.MESSAGE_DELETED, trackHandler(async (arg) => {
+                abortActiveRerank();
                 const initCtx = getContext();
                 const chatId = initCtx?.chatId;
                 if (!chatId) return;

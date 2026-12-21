@@ -1,10 +1,8 @@
 // Haro runtime · Prepare the generation from committed evidence.
 import { turnVectorLookup } from './vector_recall.js';
 import { ASSISTANT_GENERATION_TYPES, BUILD_PROMPT_TAG, MODULE, PERSPECTIVE_TAG, PROMPT_TAG, analysisRoute, clearGenerationPrompts, currentChatId, currentStoryFilter, getSettings, log, toast } from './runtime_config.js';
-import { abortActiveRerank, archiveState, buildState, jobState, promptState, storeState } from './runtime_state.js';
-import { rerankCandidatesWithLlm } from './recall_reranker.js';
-import { analysisProvider } from './judge_tasks.js';
-import { buildBackfillSystemPrompt, generateSummary } from './provider_api.js';
+import { abortActiveRerank, buildState, jobState, promptState, storeState } from './runtime_state.js';
+import { createRerankTurn } from './rerank_turn.js';
 import { getContext } from '../../../extensions.js';
 import { enterGenerationPhase, generationStats, logFloorStamp, memoryLogStore, recordRecallLog, startGenerationTrace, stopBeforeRecall, traceFlow } from './diagnostics.js';
 import { latestStoryForTurn, openingChanged, recapOnly, recentNarrativeStart, recentWriterText, sceneHistoryText, sceneOmission, switchedOpening, writerBoundary } from './history_window.js';
@@ -16,7 +14,7 @@ import { reconcileFloors } from './branch_sync.js';
 import { bindCurrentPersona, looksLikeCardTitleLabel, personaStamp, usesTransAmCalendar } from './turn_source.js';
 import { graphForSend } from './graph_commit.js';
 import { checkLegacyFollowups } from './followup_tasks.js';
-import { buildCleanQuery, buildQuerySegments, computeVisibleFullFloors, currentQueryTurn, inferLatestSceneLocation, narrativeText, perspectiveChanged, resolveHostExtensionPrompt, resolveHostMacroLine, resolveLatestObservedPresence, resolveSceneNpcs, resolveVisiblePresentNpcsForNpc, samePerspective, transamWindowCoordinated, writingPerspective } from './writing_context.js';
+import { computeVisibleFullFloors, currentQueryTurn, inferLatestSceneLocation, narrativeText, perspectiveChanged, resolveHostExtensionPrompt, resolveHostMacroLine, resolveLatestObservedPresence, resolveSceneNpcs, resolveVisiblePresentNpcsForNpc, samePerspective, transamWindowCoordinated, writingPerspective } from './writing_context.js';
 import { eventSource, event_types, extension_prompt_types, setExtensionPrompt } from '../../../../script.js';
 import { filterOutgoingArchive } from './request_delivery.js';
 import { describeAssistantStoryBody, floorStamp, rowData, turnContinuityHint } from './backfill.js';
@@ -25,7 +23,7 @@ import { buildConnectionPaused } from './task_recovery.js';
 import { beliefRule, buildGraphRulesText } from './graph_extraction.js';
 import { applyGhostHideToFloors, computeSteppedHideTargets } from './ghost_hide.js';
 import { setDomMessageGhost } from './ghost_tasks.js';
-import { dedupSceneRunnerUps } from './recall_pipeline.js';
+import { recallWindow, dedupSceneRunnerUps } from './recall_pipeline.js';
 import { refreshMemoryPanel } from './memory_panel.js';
 
 export async function interceptGeneration(chat, contextSize, abort, type) {
@@ -59,7 +57,7 @@ export async function interceptGeneration(chat, contextSize, abort, type) {
     }
 }
 
-async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
+async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry = false) {
     const myEpoch = trace.epoch;
     const pause = reason => {
         stopBeforeRecall(trace, trace.waitTimeout ? 'wait_timeout' : 'haro', reason);
@@ -107,7 +105,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     if (myEpoch !== promptState.generationEpoch || startChatId !== currentChatId()) return;
     bindCurrentPersona(context);
     const graph = graphForSend(startChatId);
-    if (!background) void checkLegacyFollowups().catch(() => log('旧档核对稍后重试'));
+    if (!background && !localRetry) void checkLegacyFollowups().catch(() => log('旧档核对稍后重试'));
     if (myEpoch !== promptState.generationEpoch || startChatId !== currentChatId() || !getSettings().enabled) return;
     const rawChat = Array.isArray(context.chat) ? context.chat : [];
     const precomputedFloors = graph.sourceFloors(chat, rawChat);
@@ -134,7 +132,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     // Some clients keep the replaced answer in the generation copy. Exclude
     // only a verified trailing copy, before it can influence the recall query.
     const lastCopy = chat.at(-1);
-    if (replacing && tailIsAssistant && chat !== rawChat && lastCopy && !lastCopy.is_user &&
+    if (!localRetry && replacing && tailIsAssistant && chat !== rawChat && lastCopy && !lastCopy.is_user &&
         !lastCopy.is_system && precomputedFloors.at(-1) === lastRealIdx && lastCopy.mes === rawChat[lastRealIdx].mes) {
         chat.pop();
         precomputedFloors.pop();
@@ -150,8 +148,11 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     const retrievalMsgId = type === 'continue' ? targetFloor : Math.max(0, targetFloor - 1);
     const beforeFloorStamp = rawChat[targetFloor] ? floorStamp(rawChat[targetFloor]) : '';
 
-    const queryText = buildCleanQuery(chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter(s));
-    const querySegments = buildQuerySegments(chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter(s));
+    const { queryText, querySegments, rows: queryRows } = recallWindow(
+        chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter(s), (npc, floor) => {
+            const cast = graph.messagePresence.get(floor);
+            return cast?.size && !cast.has(npc);
+        });
     const turnText = currentQueryTurn(rawChat, queryText, retrievalMsgId);
     const topK = Number(s.topK) || 8;
     const maxPromptChars = Number(s.maxPromptChars) || 3200;
@@ -168,14 +169,6 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     const sceneMergedItems = [];
     const emittedHistoricalIds = [];
 
-    const lookup=turnVectorLookup(s,trace,startChatId,()=>myEpoch===promptState.generationEpoch &&
-        startChatId===currentChatId() && getSettings().enabled && graph.embedder?.spaceId);
-    const recallOpts = {
-        ...s.recallV2,
-        queryVector:lookup.queryVector,
-        autoCommitments: s.autoCommitments,
-        commitmentCooldown: s.commitmentCooldown
-    };
     const taPresence = detectTransAmPresence(context, globalThis);
     const presetCalendar = usesTransAmCalendar(taPresence);
     // 仅当补丁版三红预设处于活跃状态且替代认知规则模块启用时才精简页脚；旧聊天残留标记不得触发精简
@@ -204,77 +197,49 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     const visibleFullFloors = computeVisibleFullFloors(chat, precomputedFloors, rawChat, effectivePreCutoff, resolvedNpc, isSceneMode, s, graph, preFirstNarrative);
     const hasNarratorFacts = graph.hasEnabledNarration();
     let recallElapsedMs = 0;
-    // Codex #1 + P2 #10: 为本轮生成创建专属精排 AbortController，并在每次精排请求（含粗排+细排）前强校验发起聊天与生成轮次
-    const rerankController = typeof AbortController === 'function' ? new AbortController() : null;
-    promptState.activeRerankController = rerankController;
-    const rerankSignal = rerankController?.signal || null;
-    const isGenerationStillActive = () => Boolean(
-        myEpoch === promptState.generationEpoch &&
-        getSettings().enabled &&
-        getContext()?.chatId === startChatId &&
-        storeState.activeGraphChatId === startChatId &&
-        !rerankSignal?.aborted
-    );
-    const makeStaleAbortError = () => {
-        const err = new Error('Aborted');
-        err.name = 'AbortError';
-        return err;
+    const viewVersion = graph.graphVersion;
+    const published = storeState.published;
+    const revision = storeState.activeGraphRevision;
+    let invalidated = false;
+    const viewCurrent = () => !invalidated && graph.graphVersion === viewVersion && storeState.published === published &&
+        storeState.activeGraphRevision === revision;
+    const sourceStamps = s.llmRerank === true ? queryRows.filter(row => rawChat[row.floor]).map(({ floor }) => [floor, floorStamp(rawChat[floor])]) : [];
+    const sourcesCurrent = () => sourceStamps.every(([floor, stamp]) => getContext()?.chat?.[floor] && floorStamp(getContext().chat[floor]) === stamp);
+    const reranking = createRerankTurn({
+        chatId: startChatId, epoch: myEpoch, settings: s, context, background: background || localRetry, maxPromptChars,
+        isCurrent: () => viewCurrent() && sourcesCurrent() &&
+            samePerspective({ activeNpc: resolvedNpc, isSceneMode, personaStamp: expectedPersona }, getContext())
+    });
+    const { callback: llmRerankCb, signal: rerankSignal, active: isGenerationStillActive } = reranking;
+    const lookup = turnVectorLookup(s, trace, startChatId,
+        () => isGenerationStillActive() && graph.embedder?.spaceId, rerankSignal);
+    const recallOpts = {
+        ...s.recallV2,
+        queryVector: lookup.queryVector,
+        skipQueryVector: localRetry,
+        onInvalidated() { invalidated = true; },
+        autoCommitments: s.autoCommitments,
+        commitmentCooldown: s.commitmentCooldown
     };
-    const rerankProvider = analysisProvider(s);
-    const canRunLlmRerank = Boolean(
-        s.llmRerank === true &&
-        (rerankProvider?.config?.mode || 'tavern') !== 'tavern' &&
-        typeof rerankCandidatesWithLlm === 'function' &&
-        !archiveState.backfillJob &&
-        !background
-    );
-    const guardedGenerateSummaryForRerank = async (cfgArg, reqArg, ctxArg) => {
-        if (!isGenerationStillActive() || reqArg?.signal?.aborted) {
-            throw makeStaleAbortError();
-        }
-        return generateSummary(cfgArg, { ...reqArg, kind: rerankProvider.kind }, ctxArg);
-    };
-    const llmRerankCb = canRunLlmRerank
-        ? ({ npcId, queryText: qText, querySegments: qSegs, candidates, topK: kLim, signal }) => {
-            if (!isGenerationStillActive() || signal?.aborted) {
-                throw makeStaleAbortError();
-            }
-            return rerankCandidatesWithLlm({
-                chatId: startChatId,
-                npcId,
-                queryText: qText,
-                querySegments: qSegs,
-                candidates,
-                topK: kLim,
-                summaryApi: rerankProvider.config,
-                generateSummaryFn: guardedGenerateSummaryForRerank,
-                buildSystemPromptFn: typeof buildBackfillSystemPrompt === 'function' ? buildBackfillSystemPrompt : null,
-                ctx: context,
-                cache: promptState.rerankLruCache,
-                minScore: Number(s.llmRerankMinScore) || 1.5,
-                signal: signal || rerankSignal
-            });
-        }
-        : null;
     try {
         if (!skipOpeningRecall) {
             enterGenerationPhase(trace, 'recall');
             const recallStartMs = trace.since;
             if (isSceneMode) {
-                const observedPresent = resolveLatestObservedPresence(rawChat, retrievalMsgId);
+                const observedPresent = resolveLatestObservedPresence(rawChat, retrievalMsgId, graph);
                 if (Array.isArray(followState.targetNpcs)) {
                     sceneNpcs = followState.targetNpcs.slice(0, 4);
                     sceneFocusNpcs = sceneNpcs.slice();
                     usedPresentNpcs = observedPresent;
                 } else {
-                    const scenePick = resolveSceneNpcs(rawChat, { maxFloor: retrievalMsgId, queryText, observedPresent });
+                    const scenePick = resolveSceneNpcs(rawChat, { maxFloor: retrievalMsgId, queryText, observedPresent, view: graph });
                     sceneNpcs = scenePick.sceneNpcs;
                     sceneFocusNpcs = scenePick.focusNpcs;
                     usedPresentNpcs = observedPresent;
                 }
                 if (sceneNpcs.length || hasNarratorFacts) scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
                     turnText,
-                    querySegments,
+                    querySegments, queryRows,
                     rerankCandidates: llmRerankCb,
                     signal: rerankSignal,
                     topK,
@@ -295,7 +260,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
                     hiddenFloorCeiling
                 });
             } else {
-                const presentNpcs = resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, retrievalMsgId);
+                const presentNpcs = resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, retrievalMsgId, graph);
                 usedPresentNpcs = presentNpcs;
                 singleMeta = {};
                 const res = await graph.retrieveContextForNpc({
@@ -325,14 +290,23 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         if (err?.name === 'AbortError' || rerankSignal?.aborted || !isGenerationStillActive()) return;
         throw err;
     } finally {
-        if (promptState.activeRerankController === rerankController) promptState.activeRerankController = null;
+        reranking.release();
     }
 
     lookup.finish(isSceneMode ? sceneRecallDetails.some(detail=>detail.meta?.usedVector) : singleMeta?.usedVector);
     // Retrieval is asynchronous; never apply a result after the user switched chats or speakers.
-    if (myEpoch !== promptState.generationEpoch || !getSettings().enabled || getContext()?.chatId !== startChatId || storeState.activeGraphChatId !== startChatId) return;
+    if (!isGenerationStillActive() || !sourcesCurrent()) return;
     if (!samePerspective({ activeNpc: resolvedNpc, isSceneMode, personaStamp:expectedPersona }, getContext())) {
         return pause(perspectiveChanged);
+    }
+
+    if (!localRetry && !skipOpeningRecall) trace.precisionNote = reranking.note();
+    if (!viewCurrent()) {
+        // Another role may have completed before a concurrent graph publication.
+        // Rebuild the whole scene from one committed view, without more API calls.
+        if (localRetry) return;
+        trace.precisionNote = '图谱或知情权变化，本轮已按最新权限在本地重算';
+        return prepareWritingTurn(chat, abort, type, getSettings(), prior, trace, true);
     }
 
     const firstNarrative = recentNarrativeStart(detectTransAmPresence(context, globalThis), rawChat, historyType, s);

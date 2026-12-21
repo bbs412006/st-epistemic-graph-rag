@@ -25,7 +25,7 @@ function legacyVectorLanes(provider, texts, limit, cacheOnly) {
     });
 }
 
-export function turnVectorLookup(settings, trace, scope, current) {
+export function turnVectorLookup(settings, trace, scope, current, signal = null) {
     const start=nowMs(), limit=normalizeVectorTimeoutMs(settings.vectorTimeoutMs);
     const mode=settings.vectorWaitMode || 'auto';
     const shared=new Map(), pending=new Map();
@@ -50,15 +50,17 @@ export function turnVectorLookup(settings, trace, scope, current) {
         const wait=Math.ceil(deadline-nowMs());
         if (wait<=0) return failure('budget');
         try {
-            const result=await boundedTurnWait(lane.promise,wait);
+            const result=await boundedTurnWait(lane.promise,wait,signal);
             if (Number.isFinite(result.ms)) stats.remote=Math.max(stats.remote,result.ms);
             if (!result.vector) return failure(result.failure?.kind || 'network',result.failure?.status);
             stats.returned++;
             return result.vector;
         } catch (err) {
+            if (signal?.aborted) return null;
             if (err?.code!=='TURN_TIMEOUT') return failure('network');
             // Record a late completion separately. The original recall record,
             // its ranking and the pending prompt stay immutable.
+            if (!trace) return failure('timeout');
             lane.promise.then(result=>{
                 if (!result || loggedLate || !current() || result.failure?.kind==='changed') return;
                 loggedLate=true;
@@ -117,7 +119,7 @@ export function turnVectorLookup(settings, trace, scope, current) {
         return result;
     }
     function finish(usedVector) {
-        if (first==null || !current()) return;
+        if (!trace || first==null || !current()) return;
         const prepare=Math.max(0,Math.round(first-start));
         const {cached,joined,returned,ms,calls,remote,failures}=stats;
         const http=failures.find(f=>f.http)?.http;

@@ -68,6 +68,7 @@ async function main() {
       '8654be8a5d0536d59ccd2a49d4ef614b42a392e650f890f361f9cf3f1db6f0a4', // 1.6.0.18-haro prior to tier fix
       '1a9b7d4f06135e25ef0ca066627f49c5d4b7be151475d2116c32e2e24d216c4c', // 1.6.0.18-haro P36
       '9546991589b4a41982e89abd89326d91fc465b9d4d6258d9e519de9a61fe7916', // 1.6.0.18-haro with scoped task checks
+      '2f389a880b516c9ffba544ca469a6c083c4e4ce9abc8882b6648b7a5ffbc04d9', // P36 with fact importance and entity roles (2.4.0)
       '5c56c91c4d30f8c8d2c57bde50c55b1a1b2c00d61b72352b027283a0b50df514', // P36 with quoted grant and narrative rules (2.3.0)
       '16fd5882b0cd76b0d9293a79f976a92023a9b99a14670f8a21cbcafe91aa89da', // 1.6.0.18-haro with 2.1.0 role fields
     ].includes(digest)) {

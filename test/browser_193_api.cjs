@@ -136,6 +136,28 @@ async function check(browser,width) {
         await page.waitForFunction(()=>host.extension_settings.regex[0].disabled===false);
         await act(panel,'checkRegex');
         assert.match(await panel.locator('[data-state=regexHealth]').innerText(),/已启用/);
+        const advanced = panel.locator('details').filter({has:page.locator('[data-config-field="llmRerank"]')}).last();
+        await advanced.locator('summary').first().click();
+        const precision = panel.locator('[data-config-field="llmRerank"]');
+        const smart = panel.locator('[data-config-field="llmRerankSmart"]');
+        const deadline = panel.locator('[data-config-field="llmRerankTimeoutMs"]');
+        assert.equal(await precision.isChecked(),false);
+        assert.equal(await deadline.isVisible(),false);
+        await precision.check();
+        await smart.waitFor();
+        assert.ok(await smart.isChecked());
+        assert.equal(await deadline.inputValue(),'1500');
+        await deadline.fill('900');
+        await deadline.blur();
+        await page.waitForFunction(()=>host.extension_settings['st-epistemic-graph-rag'].llmRerankTimeoutMs===900);
+        await smart.uncheck();
+        await page.waitForFunction(()=>host.extension_settings['st-epistemic-graph-rag'].llmRerankSmart===false);
+        assert.ok(await advanced.evaluate(root=>[root,...root.querySelectorAll('label')].every(e=>e.scrollWidth<=e.clientWidth+2)));
+        await precision.uncheck();
+        await deadline.waitFor({state:'hidden'});
+        await precision.check();
+        assert.equal(await deadline.inputValue(),'900');
+        assert.equal(await smart.isChecked(),false);
         assert.deepEqual(errors,[]);
         console.log('PASS API scopes, isolation, persistence, vector wait, synthetic load, regex repair and thinking controls at '+width+'px');
     } finally {

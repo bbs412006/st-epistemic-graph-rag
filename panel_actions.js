@@ -1,11 +1,12 @@
 // Haro runtime · Panel commands. No DOM event subscription lives here.
+import { turnVectorLookup } from './vector_recall.js';
 import { snapshotReviewState, snapshotExamples, exportSnapshotSide } from './sync_recovery.js';
 import { displayRegexHealth, ensureDisplayHideRegex } from './display_regex.js';
 import { fetchProviderModels, getSessionApiKey, graphThinkingPlan, normalizeProviderConfig, readTransAmSummaryApiConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
-import { buildRoute, currentChatId, currentStoryFilter, getSettings, log, normalizeBackfillBatchTokens, normalizeTopK, normalizeVectorTimeoutMs, persistSettings } from './runtime_config.js';
+import { normalizeRerankTimeoutMs, buildRoute, currentChatId, currentStoryFilter, getSettings, log, normalizeBackfillBatchTokens, normalizeTopK, normalizeVectorTimeoutMs, persistSettings } from './runtime_config.js';
 import { detectTransAmPresence } from './transam_bridge.js';
 import { getContext } from '../../../extensions.js';
-import { archiveState, buildState, panelState, promptState, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { abortActiveRerank, archiveState, buildState, panelState, promptState, scoreState, storeState, uiHooks } from './runtime_state.js';
 import { syncCurrentChatGraph, ensureChatGraphSynced } from './graph_sync.js';
 import { embedder, graph, saveProviderChanges, storage } from './runtime_session.js';
 import { decryptProviderKey, encryptProviderKey, sameVaultBinding, validVault } from './provider_vault.js';
@@ -152,7 +153,9 @@ export const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'vectorWaitMode', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2', 'llmRerank', 'llmRerankMinScore'];
+        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'vectorWaitMode', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2', 'llmRerank', 'llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore'];
+        if (patch.enabled === false) abortActiveRerank();
+        if (patch.llmRerank === false && s.llmRerank) promptState.rerankLruCache?.clear();
         if (patch.enabled === false) pauseRealtimeBuild();
         if (patch.realtimeBuildMode === 'inline') abortSilentJobsForChat();
         if (patch.autoJudgeRecall === false) {
@@ -180,8 +183,12 @@ export const wandActions = {
                     }
                     continue;
                 }
-                if (key === 'llmRerank') {
-                    s.llmRerank = Boolean(patch[key]);
+                if (key === 'llmRerank' || key === 'llmRerankSmart') {
+                    if (typeof patch[key] === 'boolean') s[key] = patch[key];
+                    continue;
+                }
+                if (key === 'llmRerankTimeoutMs') {
+                    s[key] = normalizeRerankTimeoutMs(patch[key]);
                     continue;
                 }
                 if (key === 'llmRerankMinScore') {
@@ -666,7 +673,16 @@ export const wandActions = {
         const currentLocation = String(opts.currentLocation || '').trim() || inferLatestSceneLocation(rawChat, rawChat.length);
         const topK = normalizeTopK(Number(opts.topK) || s.topK);
         const maxPromptChars = Math.max(400, Math.min(20000, Number(opts.maxPromptChars) || Number(s.maxPromptChars) || 3200));
-        const recallOpts = {...s.recallV2, autoCommitments:s.autoCommitments, commitmentCooldown:s.commitmentCooldown};
+        // A sandbox query can use the configured vector policy, but never a
+        // paid language-model rerank or an actual turn's logs and counters.
+        const version = graph.graphVersion;
+        const current = () => currentChatId() === cid && storeState.activeGraphChatId === cid && graph.graphVersion === version;
+        const lookup = turnVectorLookup(s, null, cid, current);
+        const recallOpts = { ...s.recallV2, queryVector:lookup.queryVector,
+            autoCommitments:s.autoCommitments, commitmentCooldown:s.commitmentCooldown };
+        const checkView = () => {
+            if (!current()) throw Error('聊天或图谱已变化，请重新预演');
+        };
         const isSceneMode = Boolean(opts.isSceneMode);
         const playgroundSegments = queryText ? { currentText: queryText, recentTexts: [] } : null;
         const t0 = nowMs();
@@ -688,7 +704,7 @@ export const wandActions = {
                 maxPromptChars,
                 recallOptions: recallOpts,
                 presentNpcs: observed,
-                focusNpcs,
+                focusNpcs, turnText: queryText,
                 ...(playgroundSegments ? { querySegments: playgroundSegments } : {}),
                 currentLocation,
                 outInjectedByNpc: outInjected,
@@ -696,6 +712,7 @@ export const wandActions = {
                 outRecallDetails: outDetails,
                 outSceneMerged: outMerged
             });
+            checkView();
             return {
                 ok: true,
                 isSceneMode: true,
@@ -724,10 +741,11 @@ export const wandActions = {
             queryText,
             currentMsgId: rawChat.length,
             topK,
-            queryContext: { presentNpcs, ...(playgroundSegments ? { querySegments: playgroundSegments } : {}) },
+            queryContext: { presentNpcs, turnText: queryText, ...(playgroundSegments ? { querySegments: playgroundSegments } : {}) },
             recallOptions: recallOpts,
             outMeta: meta
         });
+        checkView();
         const emitted = [];
         const wokenCommitments = [];
         const prompt = graph.buildEpistemicPrompt({

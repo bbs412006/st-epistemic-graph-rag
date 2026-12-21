@@ -9,7 +9,7 @@ export function clipQueryRow(text, limit) {
 
 const STRUCTURED_STATUS_PANEL_RE = /<(?:magazine_status|status|hud|panel|location_bar|char_status)\b[^>]*>[\s\S]*?<\/(?:magazine_status|status|hud|panel|location_bar|char_status)\s*>/gi;
 
-export function queryFromWindow(chat, floors, npc, isSceneMode, storyFilter, isKnownAbsent) {
+export function recallWindow(chat, floors, npc, isSceneMode, storyFilter, isKnownAbsent) {
     const lines = [];
     const filter = storyFilter;
     for (let i = chat.length - 1; i >= 0 && lines.length < 2; i--) {
@@ -19,31 +19,48 @@ export function queryFromWindow(chat, floors, npc, isSceneMode, storyFilter, isK
         const cleaned = chat[i]?.is_user
             ? resolved.text
             : String(resolved.text || '').replace(STRUCTURED_STATUS_PANEL_RE, '').trim();
-        if (cleaned) lines.unshift(cleaned);
+        if (cleaned) lines.unshift({ floor: floors[i], text: cleaned, user: Boolean(chat[i]?.is_user) });
     }
-    // Keep the premise and the unfinished action. A long player message must
-    // leave some space for the previous scene, even with a very short reply.
-    if (lines.length < 2) return clipQueryRow(lines[0] || '', 1500);
-    const latest = clipQueryRow(lines[1], 1499 - Math.min(480, lines[0].length));
-    return clipQueryRow(lines[0], 1499 - latest.length) + '\n' + latest;
+    return { ...formatRecallWindow(lines), rows: lines };
 }
 
-export function querySegmentsFromWindow(chat, floors, npc, isSceneMode, storyFilter, isKnownAbsent) {
-    const lines = [];
-    for (let i = chat.length - 1; i >= 0 && lines.length < 2; i--) {
-        if (chat[i]?.is_system) continue;
-        if (!isSceneMode && npc && isKnownAbsent(npc, floors[i])) continue;
-        const resolved = extractQueryFloorText(chat[i], storyFilter, floors[i]);
-        const cleaned = chat[i]?.is_user
-            ? resolved.text
-            : String(resolved.text || '').replace(STRUCTURED_STATUS_PANEL_RE, '').trim();
-        if (cleaned) lines.unshift(clipQueryRow(cleaned, 1200));
-    }
-    if (!lines.length) return { currentText: '', recentTexts: [] };
-    return {
-        currentText: lines[lines.length - 1],
-        recentTexts: lines.slice(0, -1)
+export function queryFromWindow(...args) {
+    return recallWindow(...args).queryText;
+}
+
+export function querySegmentsFromWindow(...args) {
+    return recallWindow(...args).querySegments;
+}
+
+function formatRecallWindow(rows) {
+    const lines = rows.map(row => row.text);
+    const querySegments = {
+        currentText: clipQueryRow(lines.at(-1) || '', 1200),
+        recentTexts: lines.slice(0, -1).map(text => clipQueryRow(text, 1200))
     };
+    // Keep the premise and the unfinished action. A long player message must
+    // leave some space for the previous scene, even with a very short reply.
+    if (lines.length < 2) return { queryText: clipQueryRow(lines[0] || '', 1500), querySegments };
+    const latest = clipQueryRow(lines[1], 1499 - Math.min(480, lines[0].length));
+    return { queryText: clipQueryRow(lines[0], 1499 - latest.length) + '\n' + latest, querySegments };
+}
+
+// A scene is a list of recipients, not a shared grant to the previous scene.
+// Use only the verified player turn for an entrant, including a deliberately
+// empty turn on continue. Never recover it from an assistant's last paragraph.
+export function queryForRecipient(graph, npc, present, text, { turnText, queryRows, querySegments }) {
+    const allowed = row => {
+        const cast = graph.messagePresence?.get(row.floor);
+        return !cast?.size || cast.has(npc);
+    };
+    if (!present.includes(npc)) {
+        const standalone = turnText == null && !querySegments && !queryRows && !text.includes('\n');
+        const current = queryRows && (!queryRows.at(-1)?.user || !allowed(queryRows.at(-1)))
+            ? '' : (turnText ?? (standalone ? text : ''));
+        return { ...formatRecallWindow([{text: current}]), turnText: current, presentNpcs: [npc] };
+    }
+    const view = queryRows ? formatRecallWindow(queryRows.filter(allowed)) : { queryText: text, querySegments };
+    return { ...view, turnText: queryRows?.length && !allowed(queryRows.at(-1)) ? '' : turnText, presentNpcs: present };
 }
 
 export function visibleFullFloors(chat, precomputedFloors, rawChat, cutoff, resolvedNpc, isSceneMode, settings, targetGraph, firstNarrative = null) {

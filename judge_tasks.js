@@ -1,6 +1,6 @@
 import {buildBackfillSystemPrompt} from './provider_api.js';
 import {RECALL_JUDGE_RULES,buildRecallJudgePrompt,parseRecallJudgeResponse} from './recall_judge.js';
-import {stableDigestHex} from './recall_reranker.js';
+import {stableDigestHex} from './scoring_cache.js';
 
 // Destination binding is separate from the graph and display log. Keep the
 // original provider namespace so inherited connection secrets need no copying.

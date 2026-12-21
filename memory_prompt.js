@@ -1,4 +1,7 @@
 // Perspective-safe prompt composition for single speakers and ensembles.
+import { filterSceneEvidence, groupSceneEvidence } from './recall_scene.js';
+import { selectSpeakerBudget, selectSceneBudget } from './memory_budget.js';
+import { queryForRecipient } from './recall_pipeline.js';
 import { normalizeRecallV2Options } from './recall_signals.js';
 import { addMemoryReminder, compareFactsChronologically, escapeXmlCloseTags, focusFact, focusPromise, formatChronologicalLabel, questionGuard } from './graph_primitives.js';
 import { threadHint } from './narrative_threads.js';
@@ -166,36 +169,13 @@ export function buildEpistemicPrompt(graph, { npcId, activeFacts = [], coreFacts
     const baseOverhead = makeHeader([]).length + footer.length + 28;
     if (baseOverhead > maxPromptChars) return '';
     const totalAvail = Math.max(0, maxPromptChars - baseOverhead);
-    // 先选证据再按时间呈现。不能让第一条旧长文或人物档案挤掉整段当前线索。
-    // 将相近得分归到 0.05 一档，同档优先最近获知的楼层，同楼仍保留动作先后。
-    const rank = ({item}) => Math.round((item.score || 0) * 20);
-    const learned = ({edge, fact}) => edge?.learnedAtMsg ?? fact.messageId ?? 0;
-    const ranked = [...sortedActive].sort((a, b) =>
-        Number(Boolean(b.item.scoreBreakdown?.focusedPath)) - Number(Boolean(a.item.scoreBreakdown?.focusedPath)) ||
-        rank(b) - rank(a) || learned(b) - learned(a));
-    const lineCost = (entry, prefix = '') => formatLine(entry, Math.max(0, ranked.length - 1), prefix).length + 1;
-    const bestFit = ranked.find(entry => lineCost(entry) <= totalAvail) ||
-        sortedCore.find(entry => lineCost(entry, '⭐ ') <= totalAvail);
-    const suppCap = bestFit
-        ? Math.min(totalAvail - lineCost(bestFit), Math.floor(totalAvail * 0.45))
-        : totalAvail;
-    const profileLines = [];
-    let suppUsed = 0;
-    for (const line of rawSupplemental) {
-        if (suppUsed + line.length + 1 <= suppCap) {
-            profileLines.push(line);
-            suppUsed += line.length + 1;
-        } else if (privateStates.includes(line) || reminders.some(r=>r.line===line)) {
-            // A partial intention may contradict the complete one.
-            continue;
-        } else if (suppCap - suppUsed >= 64) {
-            const clipped = line.slice(0, Math.max(32, suppCap - suppUsed - 2)) + '…';
-            profileLines.push(clipped);
-            suppUsed += clipped.length + 1;
-            break;
-        }
-    }
-
+    const coreTitle = '【⭐ 核心记忆（常驻置顶）】：';
+    const selection = selectSpeakerBudget({
+        sortedActive, sortedCore, totalAvail, maxPromptChars, coreTitle, formatLine,
+        rawSupplemental, privateStates, reminders, visibleFullFloors, hiddenFloorCeiling
+    });
+    const { profileLines, picked, budget } = selection;
+    let used = selection.used;
     for (const [i, reminder] of reminders.entries()) {
         if (!profileLines.includes(reminder.line)) continue;
         if (Array.isArray(outCommitmentReminders)) outCommitmentReminders.push(reminder);
@@ -205,72 +185,11 @@ export function buildEpistemicPrompt(graph, { npcId, activeFacts = [], coreFacts
     const selectedCore = [];
     const selectedActive = [];
     const selectedHist = [];
-    const budget = Math.max(0, maxPromptChars - header.length - footer.length - 28);
-    let used = 0;
-
-    // 核心记忆常驻置顶（最多 4 条，预算上限 <= maxPromptChars 的 25% 且 <= 600 字）
-    const coreTitle = '【⭐ 核心记忆（常驻置顶）】：';
-    if (sortedCore.length > 0) {
-        const coreCap = Math.min(600, Math.floor(maxPromptChars * 0.25));
-        let coreUsed = coreTitle.length;
-        const cappedCore = sortedCore.slice(-4);
-        for (let i = 0; i < cappedCore.length; i++) {
-            const entry = cappedCore[i];
-            const line = formatLine(entry, i, '⭐ ');
-            if ((coreUsed + line.length + 1 <= coreCap || selectedCore.length === 0) && used + coreUsed + line.length + 1 <= budget) {
-                selectedCore.push(line);
-                coreUsed += line.length + 1;
-                outFocusLines?.push(focusFact(graph, line, [resolvedNpc], entry.item, threadHint(entry.item)));
-                if (Array.isArray(outEmittedFacts)) {
-                    outEmittedFacts.push({ factId: entry.item.factId, entities: entry.item.entities, rareTerms: entry.item.rareTerms });
-                }
-            } else {
-                break;
-            }
-        }
-        if (selectedCore.length > 0) {
-            used += coreUsed + 1;
-        }
-    }
-
-    // 遥远历史两阶段 45% 软上限（Pass-1 优先保留近中期主线，Pass-2 回填剩余预算）
-    const hasVisibleFilter = visibleFullFloors instanceof Set && visibleFullFloors.size > 0;
-    let latestHiddenFloor = -Infinity;
-    if (hasVisibleFilter) {
-        for (const entry of sortedActive) {
-            const fl = entry.fact?.messageId;
-            if (!visibleFullFloors.has(fl) && Number.isFinite(fl) && fl > latestHiddenFloor) latestHiddenFloor = fl;
-        }
-    } else if (Number.isInteger(hiddenFloorCeiling)) {
-        latestHiddenFloor = hiddenFloorCeiling;
-    }
-    const useAncientSoftCap = Number.isFinite(latestHiddenFloor) && latestHiddenFloor >= 35;
-    const ancientThreshold = latestHiddenFloor - 30;
-    const isAncientNonCore = (entry) => useAncientSoftCap && !entry.item.isCore &&
-        !entry.item.scoreBreakdown?.focusedPath &&
-        Number.isFinite(entry.fact?.messageId) && entry.fact.messageId < ancientThreshold;
-    const ancientCap = useAncientSoftCap ? Math.floor(Math.max(0, budget - used) * 0.45) : Infinity;
-    let ancientUsed = 0;
-
-    const picked = [];
-    const deferredAncient = [];
-    for (const entry of ranked) {
-        const cost = lineCost(entry);
-        if (used + cost > budget) continue;
-        if (isAncientNonCore(entry) && ancientUsed + cost > ancientCap) {
-            deferredAncient.push(entry);
-            continue;
-        }
-        used += cost;
-        if (isAncientNonCore(entry)) ancientUsed += cost;
-        picked.push(entry);
-    }
-    if (deferredAncient.length) {
-        for (const entry of deferredAncient) {
-            const cost = lineCost(entry);
-            if (used + cost > budget) continue;
-            used += cost;
-            picked.push(entry);
+    for (const { entry, line } of selection.core) {
+        selectedCore.push(line);
+        outFocusLines?.push(focusFact(graph, line, [resolvedNpc], entry.item, threadHint(entry.item)));
+        if (Array.isArray(outEmittedFacts)) {
+            outEmittedFacts.push({ factId: entry.item.factId, entities: entry.item.entities, rareTerms: entry.item.rareTerms });
         }
     }
     picked.sort(compareFactsChronologically);
@@ -350,7 +269,6 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         outSceneMerged = null,
         presentNpcs = null,
         focusNpcs = null,
-        querySegments = null,
         rerankCandidates = null,
         signal = null,
         presetCalendar = false,
@@ -382,22 +300,23 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             .filter(n => n && npcs.includes(n))
     );
 
+    const queries = new Map(npcs.map(npc => [npc, queryForRecipient(graph, npc, observedPresent, safeQueryText, options)]));
     const rawByNpc = await Promise.all(npcs.map(async (npc) => {
         if (signal?.aborted) {
             const abortErr = new Error('Aborted');
             abortErr.name = 'AbortError';
             throw abortErr;
         }
-        const npcPresentContext = observedPresent.includes(npc) ? observedPresent : [npc];
+        const { queryText: scopedText, ...scopedContext } = queries.get(npc);
         const isCompanion = npcs.length >= 2 && focusSet.size > 0 && !focusSet.has(npc);
         const npcTopK = isCompanion ? Math.min(topK, Math.max(2, Math.min(5, Math.ceil(topK * 0.45)))) : topK;
         const npcMeta = {};
         const res = await graph.retrieveContextForNpc({
             npcId: npc,
-            queryText: !observedPresent.includes(npc) && options.turnText ? options.turnText : queryText,
+            queryText: scopedText,
             currentMsgId,
             topK: npcTopK,
-            queryContext: { presentNpcs: npcPresentContext, focusNpcs: [...focusSet], turnText: options.turnText, ...(querySegments ? { querySegments } : {}) },
+            queryContext: { ...scopedContext, focusNpcs: [...focusSet].filter(id => scopedContext.presentNpcs.includes(id)) },
             recallOptions,
             rerankCandidates,
             signal,
@@ -427,305 +346,10 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         };
     }));
 
-    for (const rec of rawByNpc) {
-        const live = item => graph._liveRecall(rec.npc, item, currentMsgId ?? Infinity);
-        rec.activeFacts = rec.activeFacts.filter(live);
-        rec.historicalFacts = rec.historicalFacts.filter(live);
-    }
-
-    // 群像相关性噪声过滤：仅作用于真实打分条目（带 scoreBreakdown），绝不干扰单元测试 mock 或指代追问
-    let bestSceneScore = 0;
-    let bestSceneLexical = 0;
-    let anyAnaphora = false;
-    let anyUsedVector = false;
-    const itemTopicLex = (it) => {
-        const b = it?.scoreBreakdown;
-        if (!b) return 0;
-        return Number.isFinite(Number(b.topicLexical)) ? Number(b.topicLexical) : (Number(b.lexical) || 0);
-    };
-    for (const rec of rawByNpc) {
-        if (rec.meta?.isAnaphora) anyAnaphora = true;
-        if (rec.meta?.usedVector) anyUsedVector = true;
-        for (const item of rec.activeFacts) {
-            const sc = Number(item?.score);
-            if (Number.isFinite(sc) && sc > bestSceneScore) bestSceneScore = sc;
-            const lex = itemTopicLex(item);
-            if (Number.isFinite(lex) && lex > bestSceneLexical) bestSceneLexical = lex;
-            if (item?.scoreBreakdown?.isAnaphora) anyAnaphora = true;
-        }
-    }
-
-    const hasQueryText = typeof queryText === 'string' && queryText.trim().length > 0;
-    const filterNpcActiveFacts = (rec) => {
-        const list = rec.activeFacts;
-        if (!list.length || !hasQueryText || anyAnaphora) return list;
-        const hasScored = list.some(it => it && typeof it.scoreBreakdown === 'object' && it.scoreBreakdown !== null);
-        if (!hasScored) return list;
-
-        const usedVec = Boolean(rec.meta?.usedVector || anyUsedVector);
-        const seedOnlyList = list.filter(x => !x?.isHopExpanded);
-        const effectivePoolSize = Number.isFinite(Number(rec.meta?.candidatePoolCount))
-            ? Number(rec.meta.candidatePoolCount)
-            : (Number(rec.meta?.visibleCount) || seedOnlyList.length);
-        const minTopicLex = bestSceneLexical > 0
-            ? Math.min(usedVec ? 0.20 : 0.14, bestSceneLexical * (usedVec ? 0.24 : 0.18))
-            : 0;
-        const smallPoolLimit = usedVec ? 4 : 6;
-        const keptSeeds = [];
-        const keptSeedEntities = new Set();
-        const keptEventIds = new Set();
-        const deferredSeeds = [];
-        const hopCandidates = [];
-        const registerKept = (it) => {
-            keptSeeds.push(it);
-            const fObj = graph.facts.get(it.factId);
-            if (fObj?.eventId) keptEventIds.add(fObj.eventId);
-            if (Array.isArray(it.entities)) {
-                for (const ent of it.entities) {
-                    if (typeof ent === 'string' && ent.trim()) keptSeedEntities.add(ent.trim().toLowerCase());
-                }
-            }
-        };
-
-        for (const it of list) {
-            if (!it?.scoreBreakdown || it.isCore || it.isRecentSpine) {
-                registerKept(it);
-                continue;
-            }
-            if (it.scoreBreakdown.focusedPath) {
-                registerKept(it);
-                continue;
-            }
-            if (it.isHopExpanded && !it.isSiblingPulled) {
-                hopCandidates.push(it);
-                continue;
-            }
-            // Codex #8 修复：已由副 API 语义精排显式通过的种子直接保留，避免本地字面阈值反手推翻语义判断
-            const passedLlmRerank = Boolean(
-                rec.meta?.usedLlmRerank &&
-                Number.isFinite(Number(it.llmRerankScore ?? it.scoreBreakdown?.llmScore))
-            );
-            if (passedLlmRerank) {
-                registerKept(it);
-                continue;
-            }
-            const lex = itemTopicLex(it);
-            const sc = Number(it.score) || 0;
-            const sb = it.scoreBreakdown;
-            const hasDirectSignal = (sb.turnBoost || 0) > 0 || (sb.referenceBoost || 0) > 0 ||
-                Boolean(sb.learnedTriggerHit) || (sb.episodeBoost || 0) > 0;
-            const hasSalientThread = !rec.isCompanion && !usedVec && (sb.threadBoost || 0) > 0 && sc >= bestSceneScore * 0.65;
-            let keep = false;
-            if (rec.isCompanion) {
-                // 非本轮焦点的同场伴随角色：仅保留确实与本轮话题/焦点实体相关的高信噪比记忆，滤除无关早期噪音
-                keep = hasDirectSignal || (lex > 0 && lex >= minTopicLex) || (usedVec && sc >= Math.max(0.45, bestSceneScore * 0.82));
-            } else if (npcs.length >= 2) {
-                if (bestSceneLexical > 0) {
-                    // 小候选池保留非伴随角色记忆（避免裁掉开局私有秘密），进入多话题长聊后再滤除零相关尾随噪声
-                    keep = effectivePoolSize <= smallPoolLimit || hasDirectSignal || hasSalientThread ||
-                        (lex > 0 && lex >= minTopicLex) || (usedVec && sc >= Math.max(0.38, bestSceneScore * 0.74));
-                } else {
-                    keep = !usedVec || sc >= bestSceneScore * 0.72;
-                }
-            } else {
-                if (bestSceneLexical > 0) {
-                    keep = effectivePoolSize <= smallPoolLimit || hasDirectSignal || hasSalientThread ||
-                        (lex > 0 && lex >= minTopicLex) || (usedVec && sc >= Math.max(0.36, bestSceneScore * 0.70));
-                } else {
-                    keep = true;
-                }
-            }
-            if (keep) {
-                registerKept(it);
-            } else {
-                deferredSeeds.push(it);
-            }
-        }
-
-        // 同事件连贯性保护：若另一条候选与已命中的核心事实属于同一事件（同一场戏的先后动作），一并保留防止断章取义
-        if (keptEventIds.size > 0 && deferredSeeds.length > 0) {
-            for (const it of deferredSeeds) {
-                const fObj = graph.facts.get(it.factId);
-                if (fObj?.eventId && keptEventIds.has(fObj.eventId)) {
-                    registerKept(it);
-                }
-            }
-        }
-
-        // 对单角色场景或显式焦点角色做平滑保底；无向量时避免仅凭 1 条字面擦边命中就饿死召回量，同时绝不复活伴随角色的无关噪声
-        const shouldFloorNpc = npcs.length === 1 || focusSet.has(rec.npc);
-        if (shouldFloorNpc) {
-            const minKeep = !usedVec
-                ? (npcs.length === 1 ? Math.min(4, topK, seedOnlyList.length) : Math.min(3, topK, seedOnlyList.length))
-                : (keptSeeds.length === 0
-                    ? (npcs.length === 1 ? Math.min(3, seedOnlyList.length) : Math.min(2, seedOnlyList.length))
-                    : (npcs.length === 1 && bestSceneLexical === 0 ? Math.min(3, seedOnlyList.length) : 0));
-            if (keptSeeds.length < minKeep) {
-                const seedIds = new Set(keptSeeds.map(x => x.factId));
-                for (const it of seedOnlyList) {
-                    if (keptSeeds.length >= minKeep) break;
-                    if (!seedIds.has(it.factId)) {
-                        registerKept(it);
-                        seedIds.add(it.factId);
-                    }
-                }
-            }
-        }
-
-        const keptHops = [];
-        const maxHops = rec.isCompanion ? 1 : 4;
-        for (const hop of hopCandidates) {
-            if (keptHops.length >= maxHops) break;
-            const via = typeof hop.viaEntity === 'string' ? hop.viaEntity.trim().toLowerCase() : '';
-            const lex = itemTopicLex(hop);
-            if (hop.fromVisibleBridge || (keptSeeds.length > 0 && (lex > 0 || !via || keptSeedEntities.has(via)))) {
-                keptHops.push(hop);
-            }
-        }
-        return [...keptSeeds, ...keptHops];
-    };
-
-    const filteredByNpc = rawByNpc.map(rec => ({ rec, filteredActive: filterNpcActiveFacts(rec) }));
-    // 若整个多角色场景所有角色均被过滤为空，从全局最高分条目保底取前 2 条避免完全空白
-    if (filteredByNpc.every(x => x.filteredActive.length === 0)) {
-        const globalTop = rawByNpc
-            .flatMap(rec => rec.activeFacts.filter(x => !x?.isHopExpanded).map(it => ({ rec, it })))
-            .sort((a, b) => (Number(b.it?.score) || 0) - (Number(a.it?.score) || 0))
-            .slice(0, 2);
-        for (const { rec, it } of globalTop) {
-            const target = filteredByNpc.find(x => x.rec === rec);
-            if (target) target.filteredActive.push(it);
-        }
-    }
-    // 共知一致性同步：某条 factId 已在任意在场角色中保留，若同场其他角色本轮也召回了同一事实，一并归入共知，不拆成误导性的单人私有块
-    const survivedFactIds = new Set(filteredByNpc.flatMap(x => x.filteredActive.map(it => it.factId)));
-    if (survivedFactIds.size > 0 && filteredByNpc.length >= 2) {
-        for (const entry of filteredByNpc) {
-            const existing = new Set(entry.filteredActive.map(it => it.factId));
-            for (const rawItem of entry.rec.activeFacts) {
-                if (survivedFactIds.has(rawItem.factId) && !existing.has(rawItem.factId)) {
-                    entry.filteredActive.push(rawItem);
-                    existing.add(rawItem.factId);
-                }
-            }
-        }
-    }
-
-    const factHolders = new Map(); // factId -> { holders: Set<npc>, items: Map<npc, item> }
-    for (const { rec, filteredActive } of filteredByNpc) {
-        if (Array.isArray(outRecallDetails)) {
-            outRecallDetails.push({
-                npcId: rec.npc,
-                activeFacts: filteredActive,
-                historicalFacts: rec.historicalFacts,
-                meta: rec.meta
-            });
-        }
-        for (const item of filteredActive) {
-            if (!factHolders.has(item.factId)) {
-                factHolders.set(item.factId, { holders: new Set(), items: new Map() });
-            }
-            const entry = factHolders.get(item.factId);
-            entry.holders.add(rec.npc);
-            entry.items.set(rec.npc, item);
-        }
-    }
-
-    const sharedEntries = [];
-    const privateEntriesByNpc = new Map();
-    const pushPrivate = (npc, entry) => {
-        if (!privateEntriesByNpc.has(npc)) privateEntriesByNpc.set(npc, []);
-        privateEntriesByNpc.get(npc).push(entry);
-    };
-
-    for (const [factId, { holders, items }] of factHolders) {
-        const fact = graph.facts.get(factId);
-        // 仅将「无失真、无冲突传言、非虚假谣言/未证实推测且可见正文完全一致」的多角色合并为共有事实；
-        // 只合并亲历。即使转述与原文完全一致，也要保留听说者和消息来源。
-        const shareableGroups = new Map();
-        const strictlyPrivate = [];
-        for (const npc of holders) {
-            const item = items.get(npc);
-            const edge = graph._evidenceAt(npc, factId, currentMsgId);
-            const canShare = !edge?.distortedContent &&
-                !item.conflictRumor &&
-                // A's guess about B is private even when both saw the event.
-                !(item.injectSecondOrder && item.secondOrderAware?.some(a => a.stance)) &&
-                ['ACTOR', 'WITNESS'].includes(item.sourceType);
-            if (!canShare) {
-                strictlyPrivate.push({ npc, item, edge });
-                continue;
-            }
-            const shareKey = JSON.stringify([
-                String(item.effectiveText || '').trim(),
-                Boolean(item.globallyOutdatedButNpcUnaware)
-            ]);
-            if (!shareableGroups.has(shareKey)) shareableGroups.set(shareKey, []);
-            shareableGroups.get(shareKey).push(npc);
-        }
-
-        for (const group of shareableGroups.values()) {
-            // 组内按焦点角色优先、得分从高到低排序，取最具代表性的样本
-            const sortedGroup = [...group].sort((a, b) =>
-                (Number(focusSet.has(b)) - Number(focusSet.has(a))) ||
-                ((items.get(b)?.score || 0) - (items.get(a)?.score || 0))
-            );
-            const sample = items.get(sortedGroup[0]);
-            const chronologicalFact = fact || {
-                id: factId,
-                messageId: sample.messageId,
-                orderIndex: sample.orderIndex ?? 0,
-                timestamp: sample.timestamp
-            };
-            if (group.length >= 2) {
-                const maxScore = Math.max(...group.map(n => Number(items.get(n)?.score) || 0));
-                const hasFocus = group.some(n => focusSet.has(n));
-                const isCore = group.some(n => Boolean(items.get(n)?.isCore));
-                sharedEntries.push({
-                    factId,
-                    holders: new Set(group), // 保留 npcs 出现顺序（保证如 甲、丙 共知 顺序稳定）
-                    threadLabel: group.every(n => threadHint(items.get(n)) === threadHint(sample)) ? threadHint(sample) : '',
-                    sample,
-                    fact: chronologicalFact,
-                    edge: null,
-                    score: maxScore,
-                    isCore,
-                    hasFocus
-                });
-            } else {
-                const npc = group[0];
-                const item = items.get(npc);
-                const edge = graph._evidenceAt(npc, factId, currentMsgId) || { learnedAtMsg: item.learnedAtMsg };
-                pushPrivate(npc, {
-                    factId,
-                    item,
-                    fact: chronologicalFact,
-                    edge,
-                    score: Number(item?.score) || 0,
-                    isCore: Boolean(item?.isCore),
-                    hasFocus: focusSet.has(npc)
-                });
-            }
-        }
-
-        for (const { npc, item, edge } of strictlyPrivate) {
-            const chronologicalFact = fact || {
-                id: factId,
-                messageId: item.messageId,
-                orderIndex: item.orderIndex ?? 0,
-                timestamp: item.timestamp
-            };
-            pushPrivate(npc, {
-                factId,
-                item,
-                fact: chronologicalFact,
-                edge: edge || { learnedAtMsg: item.learnedAtMsg },
-                score: Number(item?.score) || 0,
-                isCore: Boolean(item?.isCore),
-                hasFocus: focusSet.has(npc)
-            });
-        }
-    }
+    const filteredByNpc = filterSceneEvidence({ graph, rawByNpc, queries, currentMsgId, npcs, topK, focusSet });
+    const { sharedEntries, privateEntriesByNpc, factHolders } = groupSceneEvidence({
+        graph, filteredByNpc, currentMsgId, focusSet, outRecallDetails
+    });
 
     const rawPublicProfileLines = [];
     const rawPrivateSuppByNpc = new Map();
@@ -738,16 +362,18 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         if (pInfo.privateText) {
             suppItems.push({ line: escapeXmlCloseTags(`- [内在固有底细（仅本人可见）] ${pInfo.privateText}`), priority: 1.05 });
         }
+        const { queryText, presentNpcs } = queries.get(npc);
+        const currentLocation = observedPresent.includes(npc) ? options.currentLocation || '' : '';
         const states = graph.roleStateLines(npc, {
-            currentMsgId: sceneCutoff, queryText, presentNpcs: observedPresent, currentLocation: options.currentLocation
+            currentMsgId: sceneCutoff, queryText, presentNpcs, currentLocation
         });
         for (const line of states) suppItems.push({ line: '- ' + line, priority: 0.74 });
         const npcCmts = graph.getProactiveCommitmentsForNpc(npc, {
             autoCommitments:recallOptions?.autoCommitments, commitmentCooldown:recallOptions?.commitmentCooldown,
             currentMsgId: sceneCutoff,
             queryText,
-            presentNpcs: observedPresent.includes(npc) ? observedPresent : [npc],
-            currentLocation: options.currentLocation || '',
+            presentNpcs,
+            currentLocation,
             currentStoryTime: sceneStoryTime
         });
         for (const hit of npcCmts) {
@@ -755,7 +381,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             suppItems.push({line:reminder.line,reminder,commitment:hit.commitment,priority:1.10+Math.min(hit.score,10)*0.04});
         }
         const npcRelPicked = selectSubjectiveRelations(graph.getPromptRelationsAtFloor(npc, sceneCutoff), {
-            presentNpcs: observedPresent,
+            presentNpcs,
             queryText,
             maxCount: 3
         });
@@ -913,37 +539,19 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         }
     }
 
-    budgetCandidates.sort((a, b) =>
-        (b.priority - a.priority) ||
-        ((b.entry.score || 0) - (a.entry.score || 0)) ||
-        ((b.entry.fact?.messageId ?? 0) - (a.entry.fact?.messageId ?? 0)) ||
-        String(a.entry.factId || '').localeCompare(String(b.entry.factId || ''))
-    );
-
-    // 人物底细和约定分值较高；至少先给本轮最相关且能完整放入的一条证据留位。
-    const anchor = budgetCandidates.findIndex(c => c.kind !== 'private_supp' &&
-        c.wrapperOverhead + c.line.length + 1 <= budget);
-    if (anchor > 0) budgetCandidates.unshift(...budgetCandidates.splice(anchor, 1));
-
-    const openedSections = new Set();
+    const { pickedCandidates, remaining } = selectSceneBudget(budgetCandidates, budget, visibleFullFloors, hiddenFloorCeiling);
+    budget = remaining;
     const selectedShared = [];
     const selectedPrivateByNpc = new Map();
     const selectedPrivateSuppByNpc = new Map();
     const selectedSharedSet = new Set();
     const selectedPrivateSet = new Set();
-    const pickedCandidates = new Set();
-
-    let remainingReminders = 4;
-    const acceptCandidate = (cand, cost) => {
-        budget -= cost;
-        openedSections.add(cand.sectionKey);
-        pickedCandidates.add(cand);
+    for (const cand of pickedCandidates) {
         if (cand.kind === 'shared') {
             selectedShared.push({ ...cand.entry, line: cand.line });
             selectedSharedSet.add(cand.entry);
         } else if (cand.kind === 'private_supp') {
             if (cand.reminder) {
-                remainingReminders--;
                 options.outCommitmentReminders?.push(cand.reminder);
                 options.outFocusLines?.push(focusPromise(cand.reminder, cand.commitment));
             }
@@ -953,81 +561,6 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             if (!selectedPrivateByNpc.has(cand.npc)) selectedPrivateByNpc.set(cand.npc, []);
             selectedPrivateByNpc.get(cand.npc).push({ ...cand.entry, line: cand.line });
             selectedPrivateSet.add(cand.entry);
-        }
-    };
-
-    // 1. 核心记忆最高优先级预选（占用最多 25% 预算，每区块最新 <= 4 条）
-    const coreBudgetCap = Math.floor(budget * 0.25);
-    let coreUsedChars = 0;
-    const coreCountBySection = new Map();
-    const coreCandidates = budgetCandidates
-        .filter(c => c.kind !== 'private_supp' && c.entry?.isCore)
-        .sort((a, b) =>
-            ((b.entry.fact?.messageId ?? 0) - (a.entry.fact?.messageId ?? 0)) ||
-            ((b.entry.fact?.orderIndex ?? 0) - (a.entry.fact?.orderIndex ?? 0)) ||
-            (b.priority - a.priority)
-        );
-    for (const cand of coreCandidates) {
-        const count = coreCountBySection.get(cand.sectionKey) || 0;
-        if (count >= 4) continue;
-        const extraWrap = openedSections.has(cand.sectionKey) ? 0 : cand.wrapperOverhead;
-        const cost = extraWrap + cand.line.length + 1;
-        if (cost <= budget && (coreUsedChars + cost <= coreBudgetCap || pickedCandidates.size === 0)) {
-            acceptCandidate(cand, cost);
-            coreUsedChars += cost;
-            coreCountBySection.set(cand.sectionKey, count + 1);
-        }
-    }
-
-    // 2. 遥远历史两阶段 45% 软上限判定（Pass-1 优先近中期线索，Pass-2 回填剩余预算）
-    const hasVisibleFilter = visibleFullFloors instanceof Set && visibleFullFloors.size > 0;
-    let latestHiddenFloor = -Infinity;
-    if (hasVisibleFilter) {
-        for (const e of sharedEntries) {
-            const fl = e.fact?.messageId;
-            if (!visibleFullFloors.has(fl) && Number.isFinite(fl) && fl > latestHiddenFloor) latestHiddenFloor = fl;
-        }
-        for (const list of privateEntriesByNpc.values()) {
-            for (const e of list) {
-                const fl = e.fact?.messageId;
-                if (!visibleFullFloors.has(fl) && Number.isFinite(fl) && fl > latestHiddenFloor) latestHiddenFloor = fl;
-            }
-        }
-    } else if (Number.isInteger(hiddenFloorCeiling)) {
-        latestHiddenFloor = hiddenFloorCeiling;
-    }
-    const useAncientSoftCap = Number.isFinite(latestHiddenFloor) && latestHiddenFloor >= 35;
-    const ancientThreshold = latestHiddenFloor - 30;
-    const isAncientNonCore = (cand) => useAncientSoftCap &&
-        cand.kind !== 'private_supp' && !cand.entry?.isCore &&
-        !cand.entry?.item?.scoreBreakdown?.focusedPath &&
-        !cand.entry?.sample?.scoreBreakdown?.focusedPath &&
-        Number.isFinite(cand.entry?.fact?.messageId) && cand.entry.fact.messageId < ancientThreshold;
-    const ancientCap = useAncientSoftCap ? Math.floor(Math.max(0, budget) * 0.45) : Infinity;
-    let ancientUsedChars = 0;
-    const deferredAncientCands = [];
-
-    for (const cand of budgetCandidates) {
-        if (pickedCandidates.has(cand)) continue;
-        if (cand.reminder && !remainingReminders) continue;
-        const extraWrap = openedSections.has(cand.sectionKey) ? 0 : cand.wrapperOverhead;
-        const cost = extraWrap + cand.line.length + 1;
-        if (cost <= budget) {
-            if (isAncientNonCore(cand) && ancientUsedChars + cost > ancientCap) {
-                deferredAncientCands.push(cand);
-                continue;
-            }
-            acceptCandidate(cand, cost);
-            if (isAncientNonCore(cand)) ancientUsedChars += cost;
-        }
-    }
-
-    // Pass 2: 回填被延迟的远期旧记忆
-    if (deferredAncientCands.length) {
-        for (const cand of deferredAncientCands) {
-            const extraWrap = openedSections.has(cand.sectionKey) ? 0 : cand.wrapperOverhead;
-            const cost = extraWrap + cand.line.length + 1;
-            if (cost <= budget) acceptCandidate(cand, cost);
         }
     }
 

@@ -187,6 +187,7 @@ export function generationStats(trace, source = '', reason = '') {
         reason,
         trace.openingNote,
         trace.flowNote,
+        trace.precisionNote,
         trace.verifyNote,
         ...(trace.timeouts || []),
         '已观察耗时 ' + duration(Math.max(0, now - trace.start)),

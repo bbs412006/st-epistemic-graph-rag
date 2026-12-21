@@ -51,6 +51,10 @@ function normalizeScoreBreakdown(b) {
         ...(Number.isFinite(Number(b.coordBonus)) && Number(b.coordBonus) > 0 ? { coordBonus: Number(b.coordBonus) } : {}),
         ...(Number.isFinite(Number(b.prfBoost)) && Number(b.prfBoost) > 0 ? { prfBoost: Number(b.prfBoost) } : {}),
         ...(Number.isFinite(Number(b.rrf)) && Number(b.rrf) > 0 ? { rrf: Number(b.rrf) } : {}),
+        ...(b.overviewLead ? { overviewLead: true } : {}),
+        ...(Number.isInteger(b.llmRank) && b.llmRank > 0 && b.llmRank <= 24 ? {
+            llmRank: b.llmRank, localRank: Number.isInteger(b.localRank) && b.localRank >= 0 && b.localRank <= 24 ? b.localRank : 0
+        } : {}),
         ...(b.llmScore != null && Number.isFinite(Number(b.llmScore)) ? { llmScore: Number(b.llmScore) } : {}),
         ...(b.isTemporal ? { isTemporal: true } : {}),
         fromEpisode: Boolean(b.fromEpisode),

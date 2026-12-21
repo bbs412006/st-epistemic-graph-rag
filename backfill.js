@@ -1570,6 +1570,10 @@ export function nextBatch(sources, graph, maxCountOrOptions = 2, maxChars = 3600
     return batch;
 }
 
+// Shared by inline extraction and archive repair. Never grant access or pin
+// a fact from a retrieval hint. Clue progress uses its own numeric scale.
+export const factRankingRule = 'Optional per fact: importance = milestone (turning point), high, normal or low. focalEntities (central) and secondaryEntities (incidental) are disjoint arrays drawn from entities. Omit uncertain hints. They never grant knowledge, pin facts or replace narrative.importance (1–3).';
+
 function makeExtractionRules(presetCalendar) {
     const timeExample = presetCalendar ? '' : 'concrete story time (e.g. 第1天·夜晚 / 2026年5月3日 21:30)';
     const timeRule = presetCalendar
@@ -1581,6 +1585,7 @@ ARCHIVE TASK SCOPE: This offline task indexes fictional story continuity and cha
 For mature, dark, or conflict-heavy fictional events, record facts in "content" using concise, objective, non-graphic archival phrasing, and pick the shortest clean identifying substring from the source for "quote" (no need to copy explicit prose).
 Output ONLY a single valid JSON object matching {"items":[{"source":0,"storyTime":"${timeExample}","facts":[{"id":"a","storyTime":"optional per-fact story time if different from source","content":"atomic fact in the source language","quote":"exact source substring","entities":["..."],"keywords":["..."],"subtle":false,"isSecret":false,"anchor":"","requiresAbilities":[],"narrative":{"key":"stable plot thread","status":"open|progress|partial|resolved","importance":1},"state":{"entity":"name","field":"durable attribute only (avoid casual character walks)","value":"explicit value"}}],"participants":[],"trackedNpcs":["significant named or recurring character explicitly named in source"],"aliases":{"exact character name":["distinctive nickname/codename explicitly used in source; NEVER generic titles like 大叔/老板/先生/uncle/boss"]},"grants":[{"npcId":"exact character name","factId":"a","sourceType":"ACTOR","quote":"exact source substring naming the character and supporting how they know"}]}]}.
 Omit incidental scenery and repeated gestures. For lasting public changes copy the complete source sentence verbatim into facts[].content. Keep important unseen events. Never invent a witness or assign narration flags.
+${factRankingRule}
 Optional narrative applies only to a concrete clue or its actual development. Reuse the clue key. Do not invent an answer or repeat a commitment as a clue.
 Only if you reviewed the entire source and found nothing new to record, include "noNewFacts":true alongside "facts":[] and "grants":[] in that item. Omit this flag for uncertain or incomplete results.
 For an accepted promise or explicit change, add commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":[],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"","factId":"a"}] to its source item. Use the same local fact as evidence and quote its exact sentence, omitting any speaker prefix added for indexing. List only NPCs with proof of learning the change. For the protagonist acting alone use knowers:[] and quote the full action. Reuse a matching commitment ID. For inform, reference the new communication fact. The recipient witnessed the communication, not the original act. Suggestions, plans, elapsed time and mere mention never prove acceptance, completion or breach.
@@ -1952,7 +1957,11 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         if (!item || typeof item !== 'object' || !Array.isArray(item.facts)) throw Error('来源格式错误，当前批未保存');
         if (item.grants != null && !Array.isArray(item.grants)) throw Error('来源格式错误，当前批未保存');
         if (item.participants != null && !Array.isArray(item.participants)) throw Error('来源格式错误，当前批未保存');
-        const rawParticipants = Array.isArray(item.participants) ? item.participants : [];
+        // Some compatible extractors reuse the inline "present" field. An
+        // explicit archive roster (even []) wins. Both paths still require
+        // a named participant and independently verified grant evidence.
+        const rawParticipants = Array.isArray(item.participants) ? item.participants
+            : (item.participants === undefined && Array.isArray(item.present) ? item.present : []);
         const rawGrants = Array.isArray(item.grants) ? item.grants : [];
         const supplied = item.storyTime || item.timestamp || item.time;
         const [floor, stamp] = presetCalendar && !s.book && s.refs?.length === 1 ? s.refs[0] : [];

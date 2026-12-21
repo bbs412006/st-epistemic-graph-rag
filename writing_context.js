@@ -390,24 +390,24 @@ function isKnownAbsent(npc, floor) {
  * Codex #3 修复：获取截至 maxFloor 时最新观测到的单一场景同场人员。
  * 一旦遇到最近一条有 messagePresence 记录的非系统楼层即停止，绝不跨越排除发言人的最新场景倒回旧场景，也不跨多楼拼凑或回退全名册。
  */
-export function resolveLatestObservedPresence(rawChat, maxFloor = Infinity) {
+export function resolveLatestObservedPresence(rawChat, maxFloor = Infinity, view = graph) {
     if (!Array.isArray(rawChat) || !rawChat.length) return [];
     const start = Math.min(rawChat.length - 1, Number.isFinite(maxFloor) ? maxFloor : rawChat.length - 1);
     let checked = 0;
     for (let i = start; i >= 0 && checked < 2; i--) {
         if (rawChat[i]?.is_system) continue;
         checked++;
-        const pres = graph.messagePresence.get(i);
+        const pres = view.messagePresence.get(i);
         if (pres?.size) {
-            return [...pres].filter(p => graph.npcs.has(p) && !graph.isNpcArchived?.(p));
+            return [...pres].filter(p => view.npcs.has(p) && !view.isNpcArchived?.(p));
         }
     }
     return [];
 }
 
-export function resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, maxFloor = Infinity) {
+export function resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, maxFloor = Infinity, view = graph) {
     if (!resolvedNpc) return [];
-    const latest = resolveLatestObservedPresence(rawChat, maxFloor);
+    const latest = resolveLatestObservedPresence(rawChat, maxFloor, view);
     if (latest.includes(resolvedNpc)) return latest;
     return [resolvedNpc];
 }
@@ -531,24 +531,24 @@ export function currentQueryTurn(rawChat, queryText, maxFloor) {
     return queryText === clipQueryRow(latest, 1500) ? queryText : '';
 }
 
-export function resolveSceneNpcs(rawChat, { maxFloor = Infinity, queryText = '', observedPresent = null, turnText } = {}) {
+export function resolveSceneNpcs(rawChat, { maxFloor = Infinity, queryText = '', observedPresent = null, turnText, view = graph } = {}) {
     const present = Array.isArray(observedPresent)
-        ? observedPresent.filter(p => graph.npcs.has(p) && !graph.findExcludedNpc?.(p) && !graph.isNpcArchived?.(p))
-        : resolveLatestObservedPresence(rawChat, maxFloor);
+        ? observedPresent.filter(p => view.npcs.has(p) && !view.findExcludedNpc?.(p) && !view.isNpcArchived?.(p))
+        : resolveLatestObservedPresence(rawChat, maxFloor, view);
     const latestUserText = turnText ?? getLatestUserMessageText(rawChat, maxFloor);
     const intents = new Map();
-    const mentions = extractMentionedNpcsFromText(latestUserText, graph, { presentNpcs: present, intents });
+    const mentions = extractMentionedNpcsFromText(latestUserText, view, { presentNpcs: present, intents });
     const intent = id => intents.get(id)?.kind;
     const userMentioned = mentions.filter(id => intent(id) === 'active' ||
-        (!intent(id) && (present.includes(id) || !present.length && !graph.messagePresence.size)));
-    const contextual = mentions.length ? [] : extractMentionedNpcsFromText(queryText, graph, {
+        (!intent(id) && (present.includes(id) || !present.length && !view.messagePresence.size)));
+    const contextual = mentions.length ? [] : extractMentionedNpcsFromText(queryText, view, {
         presentNpcs: present, intents: present.length ? null : intents
     });
     const queryMentioned = mentions.length ? userMentioned : contextual.filter(id => !intent(id) || intent(id) === 'active');
 
     const ordered = [];
     const addUnique = (id) => {
-        if (!id || !graph.npcs.has(id) || graph.findExcludedNpc?.(id) || graph.isNpcArchived?.(id) || intent(id) === 'absent' ||
+        if (!id || !view.npcs.has(id) || view.findExcludedNpc?.(id) || view.isNpcArchived?.(id) || intent(id) === 'absent' ||
             (!present.includes(id) && intent(id) === 'topic')) return;
         if (!ordered.includes(id) && ordered.length < 4) ordered.push(id);
     };
@@ -567,7 +567,7 @@ export function resolveSceneNpcs(rawChat, { maxFloor = Infinity, queryText = '',
         for (let i = start; i >= 0 && checked < 6; i--) {
             if (rawChat[i]?.is_system) continue;
             checked++;
-            const pres = graph.messagePresence.get(i);
+            const pres = view.messagePresence.get(i);
             if (pres?.size) {
                 for (const p of pres) addUnique(p);
                 break;
@@ -577,7 +577,7 @@ export function resolveSceneNpcs(rawChat, { maxFloor = Infinity, queryText = '',
 
     // 3. 兼容未记录 messagePresence 的纯导入图谱
     if (!ordered.length && !mentions.length && !contextual.length && !present.length) {
-        for (const id of graph.npcs.keys()) {
+        for (const id of view.npcs.keys()) {
             addUnique(id);
             if (ordered.length >= 4) break;
         }

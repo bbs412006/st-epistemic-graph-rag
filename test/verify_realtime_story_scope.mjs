@@ -192,7 +192,7 @@ assert.equal(typeof interceptor, 'function');
 /* Normal generation and both panel-preview branches must share the same filtered query builder. */
 assert.match(
     source,
-    /const queryText = buildCleanQuery\(chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter\(s\)\)/,
+    /const \{ queryText, querySegments, rows: queryRows \} = recallWindow\(\s*chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter\(s\)/,
     'live interceptor builds the query with the configured story filter',
 );
 assert.match(

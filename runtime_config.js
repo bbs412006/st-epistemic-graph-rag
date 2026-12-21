@@ -53,6 +53,8 @@ const defaultSettings = {
     excludeRegex: '',
     recallV2: {},
     llmRerank: false,
+    llmRerankSmart: true,
+    llmRerankTimeoutMs: 1500,
     llmRerankMinScore: 1.5,
     summaryApi: { mode: 'tavern' },
     analysisApi: { mode: 'inherit' },
@@ -115,6 +117,11 @@ export function normalizeBackfillBatchTokens(value) {
     return Math.min(200000, Math.max(1500, Math.round(num)));
 }
 
+export function normalizeRerankTimeoutMs(value) {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? Math.max(200, Math.min(5000, Math.round(n))) : 1500;
+}
+
 export function normalizeVectorTimeoutMs(value) {
     const num = Number(value);
     if (!Number.isFinite(num) || num <= 0) return 3000;
@@ -149,6 +156,9 @@ export function getSettings() {
         settings.vectorWaitMode = 'fixed';
     }
     if (!['auto','fixed','fast'].includes(settings.vectorWaitMode)) settings.vectorWaitMode = 'auto';
+    // An existing explicit opt-in keeps its original small-pool behavior.
+    if (settings.llmRerankSmart === undefined) settings.llmRerankSmart = settings.llmRerank !== true;
+    settings.llmRerankTimeoutMs = normalizeRerankTimeoutMs(settings.llmRerankTimeoutMs);
     for (const k of Object.keys(defaultSettings)) {
         if (settings[k] === undefined) settings[k] = defaultSettings[k];
     }
