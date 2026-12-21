@@ -3,7 +3,7 @@ import { explicitLie, soloAction } from './action_evidence.js';
 // Host-dependent operations are supplied by the adapter for this turn.
 import {applyTurnRoles} from './role_turn.js';
 import {pairedPlayer,matchesTurn,realtimeEventAt} from './turn_identity.js';
-import {extractTransAmTimeFromText,restoreTransAmLabels} from './transam_bridge.js';
+import {extractTransAmTimeFromText,restoreTransAmLabels,normalizeGraphMarkup,GRAPH_BLOCKS_RE} from './transam_bridge.js';
 import {findRealtimeCoveredFloors} from './ghost_hide.js';
 import {commitmentAnchor,readTransAmCalendar,extractQueryFloorText,extractJsonPayload,extractLastJsonPayload,
     npcGrantVerifier,floorStamp,applyCommitmentChanges} from './backfill.js';
@@ -492,13 +492,21 @@ export function joinTurnDeltas(parts,segments,presence,presetCalendar) {
 }
 
 export function readTurnDeltas(cleanedText) {
-    cleanedText = restoreTransAmLabels(cleanedText);
-    const parts = [];
+    // Both kinds of block use offsets in this exact string. Restore salted
+    // story labels only after slicing, never in the JSON payload.
+    cleanedText = normalizeGraphMarkup(cleanedText);
+    const parts = [], operations = [];
     let partial = false;
-    const pattern = /<ta_graph_delta\b[^>]*>([\s\S]*?)(<\/ta_graph_delta\s*>|(?=<(?:ta_graph_delta|graph_op|ta_resolve|ta_choices|ta_record|UpdateVariable)\b)|$)/gi;
-    for (const match of cleanedText.matchAll(pattern)) {
+    for (const match of cleanedText.matchAll(GRAPH_BLOCKS_RE)) {
+        if (match[0].startsWith('<graph_op>') && match[0].endsWith('</graph_op>')) {
+            operations.push({index:match.index,raw:match[0],json:match[0].slice('<graph_op>'.length,-'</graph_op>'.length)});
+            continue;
+        }
+        if (!match[0].startsWith('<ta_graph_delta>')) continue;
+        const closed = match[0].endsWith('</ta_graph_delta>');
+        const json = match[0].slice('<ta_graph_delta>'.length,closed ? -'</ta_graph_delta>'.length : undefined);
         try {
-            const payload = match[2] ? extractLastJsonPayload(match[1]) : extractJsonPayload(match[1]);
+            const payload = closed ? extractLastJsonPayload(json) : extractJsonPayload(json);
             // A prompt-filtered prefix retains JSON punctuation but replaces
             // the original keys with "". Its suffix is not a reliable delta.
             const valid = payload && typeof payload === 'object' && !Array.isArray(payload) &&
@@ -507,9 +515,9 @@ export function readTurnDeltas(cleanedText) {
                 (['facts','present','participants','grants','trackedNpcs','profilePatches','relations','commitments','roleStates']
                     .some(key => Array.isArray(payload[key])) || (payload.profilePatches && typeof payload.profilePatches === 'object'));
             if (!valid) { partial = true; continue; }
-            if (!match[2]) partial = true;
+            if (!closed) partial = true;
             const end = match.index + match[0].length;
-            const prose = cleanedText.slice(parts.at(-1)?.end || 0, match.index);
+            const prose = restoreTransAmLabels(cleanedText.slice(parts.at(-1)?.end || 0, match.index));
             parts.push({ payload, end, prose });
         } catch { partial = true; }
     }
@@ -533,5 +541,5 @@ export function readTurnDeltas(cleanedText) {
         if (extractQueryFloorText({ mes: tail }).text.replace(/<[^>]*>/g, '').trim()) partial = true;
         if (parts.length > 1 && parts.some(part => !part.payload.facts?.length && !confirmsNoNewFacts(part.payload))) partial = true;
     }
-    return { parts, partial };
+    return { parts, partial, operations };
 }

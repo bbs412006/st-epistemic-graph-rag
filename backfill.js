@@ -7,7 +7,7 @@ import { npcGrantVerifier as verifyNpcEvidence } from './npc_evidence.js';
 import { normalizeNarrative, projectThreads } from './narrative_threads.js';
 import { normalizeStoryTime } from './graph_primitives.js';
 import { foldedSummary, matchesFold } from './transam_history_repair.js';
-import { GRAPH_OPEN_RE, HARO_MEMORY_MARKER, isTransAmFloorHidden, normalizeTransAmTagsAndNotes, restoreTransAmLabels } from './transam_bridge.js';
+import { GRAPH_BLOCKS_RE, normalizeGraphMarkup, GRAPH_OPEN_RE, HARO_MEMORY_MARKER, isTransAmFloorHidden, normalizeTransAmTagsAndNotes, restoreTransAmLabels } from './transam_bridge.js';
 import { normalizeQuoteText, findQuoteSpan, includesQuote } from './quote_match.js';
 export * from './transam_bridge.js';
 export { normalizeQuoteText, findQuoteSpan, includesQuote };
@@ -573,7 +573,8 @@ function candidateBody(raw,compiled,floor) {
 }
 
 function assistantSource(rawText, excludeTags = []) {
-    const text = cleanDelimiters(rawText)
+    const raw=String(rawText ?? '');
+    const text = cleanDelimiters(GRAPH_OPEN_RE.test(raw) ? withoutMarkupExamples(raw).replace(GRAPH_BLOCKS_RE,'') : raw)
         // TRANS-AM uses [THINK] as a heading, not an opening [think] tag.
         // Only drop that heading inside a plan. Its outer block is still
         // excluded, including all remaining text if the closing tag is lost.
@@ -591,14 +592,14 @@ function assistantSource(rawText, excludeTags = []) {
 export function visibleGraphMarkup(raw, filter) {
     const compiled = compileBackfillStoryFilter(filter);
     if (!compiled.valid) return '';
-    const text = restoreTransAmLabels(withoutMarkupExamples(raw));
-    const blocks = /<(ta_graph_delta|graph_op)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|(?=<(?:ta_graph_delta|graph_op|ta_resolve|ta_choices|ta_record|UpdateVariable)\b)|$)/gi;
+    const text = normalizeGraphMarkup(withoutMarkupExamples(raw));
+    const blocks = GRAPH_BLOCKS_RE;
     let marker = '\u0000';
     while (text.includes(marker)) marker += marker;
-    const token = (_, _tag, offset) => marker + offset + marker;
+    const token = (_, offset) => marker + offset + marker;
     const visible = assistantSource(text.replace(blocks, token), compiled.excludeTags);
     const positions = new Set([...visible.matchAll(new RegExp(marker + '(\\d+)' + marker, 'g'))].map(m => Number(m[1])));
-    return text.replace(blocks, (block, _tag, offset) => positions.has(offset) ? block : '');
+    return text.replace(blocks, (block, offset) => positions.has(offset) ? block : '');
 }
 
 function hasStoryText(text) {

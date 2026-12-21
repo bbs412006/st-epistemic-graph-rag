@@ -18,8 +18,17 @@ async function check(browser,width) {
             const {host,story}=window;
             host.eventSource.removeListener=()=>{};
             window.calls=[];
+            window.vectorCalls=[];
+            const cfg=host.extension_settings['st-epistemic-graph-rag'];
+            Object.assign(cfg,{vectorApi:{mode:'openai-compatible',baseUrl:'https://adapter.invalid/v1',
+                model:'test-vector',apiFormat:'openai'}});
+            host.extension_settings.regex[0].disabled=true;
             window.fetch=async(url,opts)=>{
                 if (url==='/api/settings/get') return Response.json({settings:{extension_settings:host.extension_settings}});
+                if (url==='https://adapter.invalid/v1/embeddings') {
+                    window.vectorCalls.push(JSON.parse(opts.body).input);
+                    return Response.json({data:[{index:0,embedding:[1,2,3]}]});
+                }
                 if (url!=='https://adapter.invalid/v1/chat/completions') throw Error('unexpected request');
                 window.calls.push({body:JSON.parse(opts.body),key:new Headers(opts.headers).get('Authorization')});
                 return Response.json({choices:[{message:{content:'ok'}}]});
@@ -99,8 +108,36 @@ async function check(browser,width) {
         await save(review);
         await act(review,'test');
         assert.deepEqual(await page.evaluate(()=>window.calls.at(-1).body.reasoning),{enabled:false});
+        const vector=panel.locator('[data-api=vector]');
+        if (await vector.getAttribute('data-expanded')!=='true') await act(vector,'toggleApiCard');
+        const limit=vector.locator('[data-config-field=vectorTimeoutMs]');
+        assert.equal(await limit.inputValue(),'3000');
+        await pick(vector,'vectorWaitMode','fixed');
+        await limit.fill('1750');
+        await limit.blur();
+        await page.waitForFunction(()=>host.extension_settings['st-epistemic-graph-rag'].vectorTimeoutMs===1750);
+        await act(vector,'vectorLoad');
+        const result=vector.locator('[data-api-result=vector]');
+        await result.getByText(/模拟召回.*ms/).waitFor();
+        const samples=await page.evaluate(()=>window.vectorCalls);
+        assert.equal(samples.length,1);
+        assert.ok(samples[0][0].length>200);
+        assert.doesNotMatch(samples[0][0],/雾港|林舟|沈星/);
+        assert.ok(await vector.evaluate(root=>[root,...root.querySelectorAll('button,.egm-api-grid')].every(n=>!n.clientWidth || n.scrollWidth<=n.clientWidth+2)));
+        if (opts.screenshots) {
+            await vector.locator('[data-state=vectorPolicy]').evaluate(el=>el.scrollIntoView({block:'center'}));
+            await page.screenshot({path:opts.screenshots+'/'+width+'-vectors.png'});
+        }
+        await pick(vector,'vectorWaitMode','fast');
+        await page.waitForFunction(()=>host.extension_settings['st-epistemic-graph-rag'].vectorWaitMode==='fast');
+        assert.ok(await limit.isDisabled());
+        await act(panel,'repairRegex');
+        await panel.locator('[data-action=confirmAccept]').click();
+        await page.waitForFunction(()=>host.extension_settings.regex[0].disabled===false);
+        await act(panel,'checkRegex');
+        assert.match(await panel.locator('[data-state=regexHealth]').innerText(),/已启用/);
         assert.deepEqual(errors,[]);
-        console.log('PASS API scopes, isolation, persistence and thinking controls at '+width+'px');
+        console.log('PASS API scopes, isolation, persistence, vector wait, synthetic load, regex repair and thinking controls at '+width+'px');
     } finally {
         if (errors.length) console.error(errors);
         await page.close();

@@ -40,7 +40,8 @@ assert.equal(saveCalls, 1);
 // User disables the rule manually; even if outdated findRegex triggers update, disabled: true is preserved
 ctx.extensionSettings.regex[0].disabled = true;
 assert.equal(ensureDisplayHideRegex(ctx), false, 'manual disabled toggle alone does not trigger rewrite');
-ctx.extensionSettings.regex[0].findRegex = '/old/g';
+// Use the actual original stock pattern. A hand-edited rule must survive.
+ctx.extensionSettings.regex[0].findRegex = /\s*(?:<ta_graph_delta\b[^>]*>[\s\S]*?(?:<\/ta_graph_delta\s*>|$)|<graph_op\b[^>]*>[\s\S]*?(?:<\/graph_op\s*>|$))/gi.toString();
 assert.equal(ensureDisplayHideRegex(ctx), true, 'outdated findRegex updates in place');
 assert.equal(saveCalls, 2);
 assert.equal(ctx.extensionSettings.regex.length, 1);

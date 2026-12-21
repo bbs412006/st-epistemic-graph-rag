@@ -44,7 +44,7 @@ export function scheduleTurnVectors(floor) {
         jobState.vectorTimer=null;
         if (currentChatId()!==cid || jobState.turnQueueEpoch!==epoch || !getSettings().enabled || !jobState.vectorFloors.size ||
             space!==embedder.spaceId || revision!==embedder.revision) return;
-        if (turnBusy(cid) || judgeDeferred(cid) || rubyBusy(cid) || detectTransAmPresence(getContext(),globalThis).busy) {
+        if (jobState.preparingGeneration?.chatId===cid || embedder.foregroundBusy || turnBusy(cid) || judgeDeferred(cid) || rubyBusy(cid) || detectTransAmPresence(getContext(),globalThis).busy) {
             scheduleTurnVectors(jobState.vectorFloors.values().next().value);
             return;
         }
@@ -56,13 +56,17 @@ export function scheduleTurnVectors(floor) {
             const batch=graph.pendingEmbeddingTargets(space,embedder.dimension).filter(row=>
                 floors.has(row.npc ? row.target.learnedAtMsg:graph.facts.get(row.id)?.messageId));
             for(let i=0;active() && i<batch.length;i+=12) {
+                if (jobState.preparingGeneration?.chatId===cid || embedder.foregroundBusy) {
+                    for (const pending of floors) scheduleTurnVectors(pending);
+                    return;
+                }
                 const targets=batch.slice(i,i+12);
-                const vectors=await boundedTurnWait(embedder.embedTexts(targets.map(t=>t.text),{signal}),20000,signal);
+                const vectors=await boundedTurnWait(embedder.embedTexts(targets.map(t=>t.text),{signal,maintenance:true}),20000,signal);
                 if (!vectors?.length || !active()) return;
                 await enqueueGraphWrite(cid,()=>saveVectorUpdates(cid,
                     graph.embeddingUpdates(targets,vectors,space,embedder.dimension),active));
             }
-        }).catch(()=>traceFlow('vector',floor,{},true,cid));
+        }).catch(()=>traceFlow('vectorMaintenance',floor,{},true,cid));
     },900);
     jobState.vectorTimer?.unref?.();
 }
@@ -78,7 +82,7 @@ export async function reindexVectors() {
     let done = 0, rumors = 0, dimension = embedder.dimension;
     const active = () => archiveState.backfillJob === job && !job.stop && current() &&
         (!dimension || !embedder.dimension || dimension === embedder.dimension);
-    const options = {strict:true,batchSize:12,signal:controller.signal};
+    const options = {strict:true,batchSize:12,signal:controller.signal,maintenance:true};
     try {
         // On reload a matching model name alone does not establish its shape.
         if (!dimension && ([...graph.facts.values()].some(f => f.embeddingSpace === space && f.embedding?.length) ||

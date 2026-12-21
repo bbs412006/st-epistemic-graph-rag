@@ -19,11 +19,44 @@ export const HISTORY_NOTE_REGEX = historyNotes.toString();
 // always on a working copy. Signatures and swipe keys use the original.
 const transAmPrefix = /(?:ta|tw(?:[a-z0-9]{2,4})?)_/.source;
 const deltaName = transAmPrefix + 'graph_delta';
-const graphBlock = String.raw`<(?:${deltaName}(?=[\s/>])[^<>]*?(?:\/>|>[\s\S]*?(?:<\/${deltaName}\s*>|$))|graph_op(?=[\s/>])[^<>]*?(?:\/>|>[\s\S]*?(?:<\/graph_op\s*>|$)))`;
+// Share the same token boundaries between the host's display regex, outgoing
+// cleanup and the graph reader. A complete JSON string can contain literal
+// examples of any tag. A damaged graph must not swallow the next scene.
+const left = /(?:<{1,2}|＜{1,2}|&(?:amp;){0,4}(?:lt|it|#0*60|#x0*3c);)/.source;
+const right = /(?:>{1,2}|＞{1,2}|&(?:amp;){0,4}(?:gt|#0*62|#x0*3e);)/.source;
+const graphName = `(?:${deltaName}|graph_op)`;
+const startTag = name => String.raw`${left}${name}(?=[\s/]|${right})(?:\s[^<>＜＞\r\n]{0,512}?)?`;
+const endTag = name => String.raw`${left}\/${name}\s*${right}`;
+const boundary = String.raw`${left}(?:${graphName}|${transAmPrefix}(?:zh|source|record|resolve|choices|plan|hub|status|npc_inner|inner)|UpdateVariable|\/(?:${transAmPrefix}(?:plan|inner|npc_inner|record)|think|thinking|thought))(?=[\s/]|${right})`;
+const jsonString = /"(?:[^"\\\r\n]|\\[^\r\n])*"/.source;
+const brokenQuote = /"(?!(?:[^"\\\r\n]|\\[^\r\n])*")/.source;
+function graphPattern(name) {
+    const close=endTag(name);
+    // Disjoint branches keep long, truncated streams linear in size.
+    const body=String.raw`(?:${jsonString}|${brokenQuote}|(?!${close}|${boundary})[^"])*`;
+    return String.raw`${startTag(name)}(?:\/${right}|${right}${body}(?:${close}|(?=${boundary}|$)))`;
+}
+const graphBlock=`(?:${graphPattern(deltaName)}|${graphPattern('graph_op')})`;
 export const GRAPH_BLOCKS_RE = new RegExp(graphBlock, 'gi');
-export const GRAPH_STRIP_RE = new RegExp(String.raw`\s*` + graphBlock, 'gi');
-export const GRAPH_END_RE = new RegExp(String.raw`<\/${deltaName}\s*>`, 'gi');
-export const GRAPH_OPEN_RE = new RegExp(String.raw`<(?:${deltaName}|graph_op)(?=[\s/>])`, 'i');
+export const GRAPH_STRIP_RE = new RegExp(String.raw`\s{0,64}` + graphBlock, 'gi');
+export const GRAPH_END_RE = new RegExp(endTag(deltaName), 'gi');
+export const GRAPH_OPEN_RE = new RegExp(String.raw`${left}${graphName}(?=[\s/]|${right})`, 'i');
+const graphStart = new RegExp(String.raw`^${startTag('('+graphName+')')}(\/?)${right}`,'i');
+const graphEnd = new RegExp(endTag(graphName)+'$','i');
+
+// Only normalise the outside delimiters on a copy. Never decode entities
+// inside quotes, change a saved chat row, or invent a missing closing tag.
+export function normalizeGraphMarkup(text) {
+    if (typeof text !== 'string' || !GRAPH_OPEN_RE.test(text)) return text;
+    return text.replace(GRAPH_BLOCKS_RE,block=>{
+        const open=graphStart.exec(block);
+        if (!open) return block;
+        const name=open[1].toLowerCase()==='graph_op'?'graph_op':'ta_graph_delta';
+        if (open[2]) return '<'+name+'/>';
+        return '<'+name+'>'+block.slice(open[0].length).replace(graphEnd,'</'+name+'>');
+    });
+}
+
 const knownLabel = /<(\/?)tw(?:[a-z0-9]{2,4})?_(plan|zh|source|speech_src|speech_zh|speech_en|time|status|hub|record|user_record|npc_inner|inner|mind|choices|choice|roll_pool|dice_settled|plot|bond|fun|explore|resolve|noise_pad|graph_delta)(?=[\s/>])/gi;
 
 export function restoreTransAmLabels(text) {

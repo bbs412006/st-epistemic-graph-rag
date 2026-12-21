@@ -1,8 +1,9 @@
 // Haro runtime · Prepare the generation from committed evidence.
-import { ASSISTANT_GENERATION_TYPES, BUILD_PROMPT_TAG, MODULE, PERSPECTIVE_TAG, PROMPT_TAG, analysisRoute, clearGenerationPrompts, currentChatId, currentStoryFilter, getSettings, log, normalizeVectorTimeoutMs, toast } from './runtime_config.js';
+import { turnVectorLookup } from './vector_recall.js';
+import { ASSISTANT_GENERATION_TYPES, BUILD_PROMPT_TAG, MODULE, PERSPECTIVE_TAG, PROMPT_TAG, analysisRoute, clearGenerationPrompts, currentChatId, currentStoryFilter, getSettings, log, toast } from './runtime_config.js';
 import { buildState, jobState, promptState, storeState } from './runtime_state.js';
 import { getContext } from '../../../extensions.js';
-import { enterGenerationPhase, generationStats, logFloorStamp, memoryLogStore, nowMs, recordRecallLog, startGenerationTrace, stopBeforeRecall, traceFlow } from './diagnostics.js';
+import { enterGenerationPhase, generationStats, logFloorStamp, memoryLogStore, recordRecallLog, startGenerationTrace, stopBeforeRecall, traceFlow } from './diagnostics.js';
 import { latestStoryForTurn, openingChanged, recapOnly, recentNarrativeStart, recentWriterText, sceneHistoryText, sceneOmission, switchedOpening, writerBoundary } from './history_window.js';
 import { ensureChatGraphSynced } from './graph_sync.js';
 import { awaitingOpeningReply, browsingOpening, deferOpening } from './opening_turn.js';
@@ -161,73 +162,11 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     const sceneMergedItems = [];
     const emittedHistoricalIds = [];
 
-    const vectorTimeoutMs = normalizeVectorTimeoutMs(s.vectorTimeoutMs);
-    const untilVector = nowMs() + vectorTimeoutMs;
-    const turnVectorPromises = new Map();
-    let vectorNoteAdded = false;
-    const noteVectorFallback = (label, extra = { ms: vectorTimeoutMs }) => {
-        if (vectorNoteAdded) return;
-        vectorNoteAdded = true;
-        traceFlow('vector', targetFloor, extra);
-        trace.flowNote = [trace.flowNote, label].filter(Boolean).join(' · ');
-    };
-    const noteVectorTimeout = () => noteVectorFallback(`向量未及时返回（>${vectorTimeoutMs}ms），使用本地检索`, { ms: vectorTimeoutMs });
+    const lookup=turnVectorLookup(s,trace,startChatId,()=>myEpoch===promptState.generationEpoch &&
+        startChatId===currentChatId() && getSettings().enabled && graph.embedder?.spaceId);
     const recallOpts = {
         ...s.recallV2,
-        queryVector: async (provider, text) => {
-            const normalizedText = String(text || '').trim();
-            if (!normalizedText) return null;
-            const cacheKey = `${provider?.spaceId || ''}\0${normalizedText}`;
-            if (turnVectorPromises.has(cacheKey)) return await turnVectorPromises.get(cacheKey);
-            const remaining = Math.ceil(untilVector - nowMs());
-            if (remaining <= 0) {
-                noteVectorTimeout();
-                return null;
-            }
-            const callStartedAt = Date.now();
-            const req = (async () => {
-                const controller = typeof AbortController === 'function' ? new AbortController() : null;
-                let graceTimer = null;
-                const clearGrace = () => {
-                    if (graceTimer !== null && typeof clearTimeout === 'function') {
-                        clearTimeout(graceTimer);
-                        graceTimer = null;
-                    }
-                };
-                try {
-                    const embedPromise = Promise.resolve(provider.embedText(normalizedText, { signal: controller?.signal }));
-                    embedPromise.then(clearGrace, clearGrace);
-                    const vec = await boundedTurnWait(embedPromise, remaining, controller?.signal, () => {
-                        if (typeof setTimeout === 'function' && controller) {
-                            graceTimer = setTimeout(() => {
-                                graceTimer = null;
-                                try { controller.abort(); } catch { /* ignore */ }
-                            }, 3000);
-                            graceTimer?.unref?.();
-                        } else {
-                            try { controller?.abort(); } catch { /* ignore */ }
-                        }
-                    });
-                    if (!vec && provider?.lastFailure && provider.lastFailure.at >= callStartedAt) {
-                        const f = provider.lastFailure;
-                        const reason = f.kind === 'rate_limit'
-                            ? '向量接口限流，使用本地检索'
-                            : (f.kind === 'http' && f.status
-                                ? `向量接口返回 HTTP ${f.status}，使用本地检索`
-                                : (f.kind === 'dimension'
-                                    ? '向量维度不匹配，使用本地检索'
-                                    : '向量接口请求失败，使用本地检索'));
-                        noteVectorFallback(reason, f.status ? { http: f.status } : {});
-                    }
-                    return vec;
-                } catch {
-                    noteVectorTimeout();
-                    return null;
-                }
-            })();
-            turnVectorPromises.set(cacheKey, req);
-            return await req;
-        },
+        queryVector:lookup.queryVector,
         autoCommitments: s.autoCommitments,
         commitmentCooldown: s.commitmentCooldown
     };
@@ -319,6 +258,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
         enterGenerationPhase(trace, 'compose');
     }
 
+    lookup.finish(isSceneMode ? sceneRecallDetails.some(detail=>detail.meta?.usedVector) : singleMeta?.usedVector);
     // Retrieval is asynchronous; never apply a result after the user switched chats or speakers.
     if (myEpoch !== promptState.generationEpoch || !getSettings().enabled || getContext()?.chatId !== startChatId || storeState.activeGraphChatId !== startChatId) return;
     if (!samePerspective({ activeNpc: resolvedNpc, isSceneMode, personaStamp:expectedPersona }, getContext())) {

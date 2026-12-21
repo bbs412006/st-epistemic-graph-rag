@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '2.3.0';
+const PANEL_VERSION = '2.3.1';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -278,6 +278,41 @@ function rememberDirectChecked(config) {
     return Boolean(config.savedApiKey || config.rememberDirect === true || config.mode !== 'openai-compatible');
 }
 
+function vectorPolicyNote(s, state) {
+    const old = s.vectorPreviousLimit ? `原默认值 ${s.vectorPreviousLimit} ms 已迁移，可重新指定。` : '';
+    if (s.vectorWaitMode==='fast') return '只读已有缓存，未命中时立即使用本地检索。'+old;
+    if (s.vectorWaitMode==='fixed') return '按设定上限等待。多位角色共用一次等待时间。'+old;
+    return `当前最多等 ${state.vectorBudget ?? 1500} ms。按近期响应自动调整，慢时使用本地检索。`+old;
+}
+function vectorControls(state) {
+    const s=state.settings || {};
+    return `<div class="egm-api-grid">
+        <label class="egm-field"><span>召回等待方式</span>
+          <select class="text_pole" data-config-field="vectorWaitMode" aria-label="召回等待方式">
+            ${[['auto','自动调节（推荐）'],['fixed','固定上限'],['fast','极速 · 仅缓存']].map(([v,t])=>
+                `<option value="${v}" ${(s.vectorWaitMode || 'auto')===v?'selected':''}>${t}</option>`).join('')}
+          </select>
+        </label>
+        <label class="egm-field"><span>等待上限（毫秒）</span>
+          <input class="text_pole" data-config-field="vectorTimeoutMs" inputmode="numeric" type="number" min="80" max="10000" step="1"
+            value="${escapeHtml(String(s.vectorTimeoutMs || 3000))}" ${s.vectorWaitMode==='fast'?'disabled':''}>
+        </label>
+      </div>
+      <p class="egm-hint-text" data-state="vectorPolicy">${escapeHtml(vectorPolicyNote(s,state))}</p>
+      <div class="egm-actions">
+        <button class="menu_button egm-btn-sm" type="button" data-action="vectorLoad" data-kind="vector">模拟召回</button>
+        <span class="egm-hint-text">用虚构长文本请求一次接口，不发送聊天内容。</span>
+      </div>`;
+}
+
+function regexHealthText(info) {
+    const labels={ok:'助手消息隐藏规则已启用',old:'检测到旧版标准规则',disabled:'隐藏规则已停用',missing:'尚未注册隐藏规则',
+        off:'酒馆正则扩展已关闭，请先在宿主启用',changed:'检测到自定义隐藏规则，已保留',unavailable:'宿主暂未提供正则设置'};
+    if (!info) return labels.unavailable;
+    return [labels[info.state],info.paused && `已停用的同类副本 ${info.paused} 条`,
+        info.active && `重复启用 ${info.active} 条`,info.conflicts && `另有 ${info.conflicts} 条自定义规则涉及图谱标签，建议核对作用范围`].filter(Boolean).join(' · ');
+}
+
 function apiFields(kind, title, config = {}, snap = {}) {
     const vector = kind === 'vector';
     const analysis = kind === 'analysis';
@@ -387,6 +422,7 @@ function apiFields(kind, title, config = {}, snap = {}) {
         </div>
         <p class="egm-hint-text">永久保存会将密钥明文写入酒馆设置。另存配置档会保留独立副本，清除当前密钥不会删除副本。</p>
         <p class="egm-hint-text">${vector ? '自定义接口由浏览器直连，需接口服务端支持 CORS 跨域访问。' : '自定义接口由浏览器直连，若遇 CORS 跨域限制，可改用酒馆已保存连接档。'}</p>
+        ${vector ? vectorControls(snap) : ''}
         <div class="egm-actions" data-state="legacyVault" ${config.vault ? '' : 'hidden'}><label class="egm-field"><span>旧加密密钥密码（仅用于迁移）</span><input class="text_pole" data-field="vaultPassphrase" type="password" autocomplete="new-password" value=""></label><button class="menu_button" type="button" data-action="vault-unlock" data-kind="${kind}">解锁旧密钥</button></div>
         <div class="egm-actions"><span data-state="keyStatus">${escapeHtml(snap.keyStatus?.[kind] || '')}</span></div>
         <div class="egm-actions egm-api-actions">
@@ -1816,6 +1852,15 @@ function settingsTabHtml(state = {}) {
         </div>
       </section>
 
+      <section class="egm-settings-card">
+        <h3 class="egm-section-title">图谱标签隐藏</h3>
+        <p class="egm-hint-text" data-state="regexHealth">${escapeHtml(regexHealthText(state.displayRegex))}</p>
+        <div class="egm-actions">
+          <button type="button" class="menu_button egm-btn-sm" data-action="checkRegex">重新检查</button>
+          <button type="button" class="menu_button egm-btn-sm" data-action="repairRegex" ${['missing','disabled','old'].includes(state.displayRegex?.state)||state.displayRegex?.active?'':'hidden'}>启用并整理副本</button>
+        </div>
+      </section>
+
       <section class="egm-settings-card egm-backup-card">
         <h3 class="egm-section-title">数据备份与重置</h3>
         <div class="egm-hint-text" data-state="backendSync" style="margin-bottom:6px;font-size:12px;opacity:.88;">
@@ -3126,6 +3171,14 @@ async function saveNpcMetaFromPanel() {
 async function saveSettingsFromPanel(sourceEl = null) {
     const panel = root();
     if (!panel || !actions?.saveConfig || sourceEl?.disabled) return;
+    const field=sourceEl?.dataset?.configField;
+    if (field==='vectorTimeoutMs' || field==='vectorWaitMode') {
+        const value=field==='vectorWaitMode'?sourceEl.value:Math.max(80,Math.min(10000,Math.round(Number(sourceEl.value)||3000)));
+        sourceEl.value=String(value);
+        await actions.saveConfig({[field]:value});
+        setNotice('✓ 已保存召回等待设置','ok');
+        return;
+    }
     const speakerMode = panel.querySelector('[data-config-field="speakerMode"]')?.value || 'follow';
     const activeSpeaker = String(panel.querySelector('[data-config-field="activeSpeaker"]')?.value || '').trim();
     const isolationMode = panel.querySelector('[data-config-field="isolationMode"]')?.value || 'strict';
@@ -4812,21 +4865,28 @@ async function handleClick(event) {
                 }
             }
             return;
-        } else if (action === 'test') {
+        } else if (action==='checkRegex' || action==='repairRegex') {
+            if (action==='repairRegex') {
+                if (!await confirmChange('启用图谱隐藏？','只启用哈啰的显示规则并停用相同标准副本，保留自定义规则和三红预设。','启用',{danger:false})) return;
+                actions.repairDisplayRegex();
+            }
+            refreshMemoryPanel();
+            return;
+        } else if (action === 'test' || action==='vectorLoad') {
             const kind = button.dataset.kind;
             const resultNode = root()?.querySelector(`[data-api-result="${kind}"]`);
             button.disabled = true;
             button.textContent = '测试中…';
             if (resultNode) resultNode.textContent = '';
             try {
-                const result = await actions.testApi(kind, draft(kind));
+                const result = await actions.testApi(kind, draft(kind), action==='vectorLoad');
                 if (resultNode?.isConnected) resultNode.textContent = typeof result === 'string' ? result : (result?.message || '连接成功');
             } catch (error) {
                 if (resultNode?.isConnected) resultNode.textContent = error?.message || String(error);
             } finally {
                 if (button.isConnected) {
                     button.disabled = false;
-                    button.textContent = '测试连接';
+                    button.textContent = action==='vectorLoad'?'模拟召回':'测试连接';
                     updateApiVisibility(button.closest('.egm-api'));
                 }
             }
@@ -6901,6 +6961,17 @@ function refreshPanel(panel, state) {
             limitRange.setAttribute('aria-valuetext', limitRange.value + ' 条');
         }
     }
+    syncField('vectorWaitMode',s.vectorWaitMode || 'auto');
+    syncField('vectorTimeoutMs',s.vectorTimeoutMs || 3000);
+    const waitInput=panel.querySelector('[data-config-field="vectorTimeoutMs"]');
+    if (waitInput) waitInput.disabled=s.vectorWaitMode==='fast';
+    const policyNote=panel.querySelector('[data-state="vectorPolicy"]');
+    if (policyNote) policyNote.textContent=vectorPolicyNote(s,state);
+    const regexNote=panel.querySelector('[data-state="regexHealth"]');
+    if (regexNote) regexNote.textContent=regexHealthText(state.displayRegex);
+    const repairButton=panel.querySelector('[data-action="repairRegex"]');
+    if (repairButton) repairButton.hidden=!(['missing','disabled','old'].includes(state.displayRegex?.state) ||
+        (state.displayRegex?.active && state.displayRegex?.state==='ok'));
     syncField('maxPromptChars', Number(s.maxPromptChars) || 3200);
     const rawSyncBatch = Number(s.backfillBatchTokens);
     const syncBatchVal = Number.isFinite(rawSyncBatch) && rawSyncBatch > 0

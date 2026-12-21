@@ -1,4 +1,5 @@
 // Haro runtime · Panel commands. No DOM event subscription lives here.
+import { displayRegexHealth, ensureDisplayHideRegex } from './display_regex.js';
 import { fetchProviderModels, getSessionApiKey, graphThinkingPlan, normalizeProviderConfig, readTransAmSummaryApiConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
 import { buildRoute, currentChatId, currentStoryFilter, getSettings, log, normalizeBackfillBatchTokens, normalizeTopK, normalizeVectorTimeoutMs, persistSettings } from './runtime_config.js';
 import { detectTransAmPresence } from './transam_bridge.js';
@@ -61,6 +62,11 @@ export const wandActions = {
         });
         return true;
     },
+    repairDisplayRegex() {
+        const ctx=getContext();
+        ensureDisplayHideRegex(ctx,{enable:true});
+        return displayRegexHealth(ctx);
+    },
     getState() {
         const ctx = getContext();
         const s = getSettings();
@@ -92,6 +98,8 @@ export const wandActions = {
             backfillRevision: [promptState.generationEpoch, graph.graphVersion, buildState.silentExtractJobs.size, buildState.deferredSilentJobs.size].join('/'),
             running: !!archiveState.backfillJob, npcRepairTarget:archiveState.backfillJob?.kind==='npcRepair'?archiveState.backfillJob.npcId:'', mode: s.backfillMode, profiles,
             factCount: hasChat ? graph.facts.size : 0,
+            displayRegex:typeof displayRegexHealth==='function' ? displayRegexHealth(ctx) : null,
+            vectorBudget:embedder.queryBudget?.(s.vectorTimeoutMs,s.vectorWaitMode) ?? s.vectorTimeoutMs,
             vectorCount, vectorMismatchCount, vectorRevision:embedder.revision,
             summaryApi: { ...s.summaryApi }, analysisApi: { ...s.analysisApi }, vectorApi: { ...s.vectorApi },
             providerProfiles: (Array.isArray(s.providerProfiles) ? s.providerProfiles : []).map(({name,kind})=>({name,kind})),
@@ -138,7 +146,7 @@ export const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
+        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'vectorWaitMode', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
         if (patch.enabled === false) pauseRealtimeBuild();
         if (patch.realtimeBuildMode === 'inline') abortSilentJobsForChat();
         if (patch.autoJudgeRecall === false) {
@@ -146,6 +154,8 @@ export const wandActions = {
         }
         for (const key of allowed) {
             if (patch[key] !== undefined) {
+                if (key==='vectorWaitMode' && !['auto','fixed','fast'].includes(patch[key])) continue;
+                if (key==='vectorTimeoutMs' || key==='vectorWaitMode') delete s.vectorPreviousLimit;
                 if(key==='transamWindowOwner'&&!['auto','haro'].includes(patch[key]))continue;
                 if (key === 'analysisAccess' && !['off', 'public', 'npc', 'director'].includes(patch[key])) continue;
                 if(key==='transamArchivePolicy'&&!['compatible','annotated','strict'].includes(patch[key]))continue;
@@ -1381,7 +1391,7 @@ export const wandActions = {
         syncHaroBridgeState();
         return wandActions.getState();
     },
-    testApi(kind, draft) {
+    testApi(kind, draft, loadTest=false) {
         const normalized = normalizeProviderConfig(kind, draft);
         const settings = getSettings();
         const {kind:account, config} = kind === 'analysis'
@@ -1393,7 +1403,16 @@ export const wandActions = {
             if (key === undefined && validVault(saved.vault)) throw Error('旧加密密钥尚未解锁：请重新填写 API Key 后测试，或先解锁旧密钥');
         }
         const ctx = getContext();
-        if (kind === 'vector') return testProviderApi(kind, config, ctx, key);
+        if (kind === 'vector') {
+            const info={loadTest};
+            return Promise.resolve(testProviderApi(kind,config,ctx,key,info)).then(result=>{
+                if (!Number.isFinite(info.elapsedMs)) return result;
+                const outcome=loadTest ? '模拟召回' : '短文本';
+                const suffix=settings.vectorWaitMode==='fast'?' · 极速模式只读缓存':
+                    info.elapsedMs>settings.vectorTimeoutMs?' · 超出等待上限':'';
+                return `${result} · ${outcome} ${info.inputChars} 字 · ${info.elapsedMs} ms${suffix}`;
+            });
+        }
         const label = kind === 'analysis' ? '记忆分析接口测试' : '建图与回填接口测试';
         return traceApiCall(label,ctx,diagnostics=>testProviderApi(account,config,ctx,key,diagnostics),null,true);
     },

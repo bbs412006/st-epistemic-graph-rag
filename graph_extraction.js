@@ -605,7 +605,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
     const vectorSpace = provider?.spaceId, vectorRevision = provider?.revision, rateRevision = provider?.rateRevision;
     let updated = false;
     const cleanedText = visibleGraphMarkup(accepted, currentStoryFilter());
-    const { parts: candidates, partial } = readTurnDeltas(cleanedText);
+    const { parts: candidates, partial, operations: parsedOperations } = readTurnDeltas(cleanedText);
     if (options.supplemental?.facts?.length) {
         // The background request reviewed the filtered floor, including an
         // edited prefix whose stale delta was removed before a continuation.
@@ -620,7 +620,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
     if (!parts.length && (candidates.length || !turnEvidence(cleanedText, messageId).prose)) return false;
     const idMap = new Map();
     const operations = [];
-    for (const match of cleanedText.matchAll(/<graph_op\b[^>]*>([\s\S]*?)<\/graph_op\s*>/gi)) {
+    for (const match of parsedOperations) {
         const segment = candidates.findLast(part => part.end <= match.index);
         if (segment && !segment.evidence) continue;
         operations.push(match);
@@ -669,7 +669,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
             },
             partialDelta: Boolean(partial || missingPrefix || accepted !== messageText) && !options.supplemental?.facts?.length,
             sourceText: messageText,
-            operations: operations.map(match => match[0]).concat(beliefProofs)
+            operations: operations.map(match => match.raw).concat(beliefProofs)
         });
         if (ok === 'duplicate') return true;
         if (ok) updated = true;
@@ -698,7 +698,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
     }
     function applyOperation(match, segment, scene) {
         try {
-            const op = extractJsonPayload(match[1]);
+            const op = extractJsonPayload(match.json);
             if (op.type === 'TELL') {
                 const localId = segment?.ids?.get(String(op.factId)) ?? op.factId;
                 const resolvedFactId = idMap.get(localId) || localId;

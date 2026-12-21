@@ -3,7 +3,7 @@ import { ASSISTANT_GENERATION_TYPES, getSettings, log } from './runtime_config.j
 import { getContext } from '../../../extensions.js';
 import { browsingOpening } from './opening_turn.js';
 import { promptState, storeState } from './runtime_state.js';
-import { detectTransAmPresence, normalizeTransAmStoryMarkup, stripPrivatePanels } from './transam_bridge.js';
+import { GRAPH_BLOCKS_RE, detectTransAmPresence, normalizeTransAmStoryMarkup, stripPrivatePanels } from './transam_bridge.js';
 import { restoreRecentHaroHiddenFloors } from './ghost_hide.js';
 import { setDomMessageGhost } from './ghost_tasks.js';
 import { graph } from './runtime_session.js';
@@ -98,7 +98,8 @@ export function recentNarrativeRows(chatId) {
 export const recapOnly = /^\s*<(?:ta|tw)_record\b[^>]*>\s*【历史摘要】/i;
 export function recentWriterText(text, continuing = false) {
     // Keep normal prose and speech. Do not reintroduce recaps or private panels into the writer window.
-    return stripPrivatePanels(prepareWriterMarkup(text)).replace(/<((?:ta|tw)_(?:plan|record|hub|choices|resolve)|ta_graph_delta|graph_op|thinking|think|thought|cot)\b[^>]*>(?:[\s\S]*?<\/\1\s*>|(?:(?!<(?:ta|tw)_(?:zh|source)\b)[\s\S])*)/gi, (block, tag) => {
+    const prepared=prepareWriterMarkup(text);
+    return stripPrivatePanels(continuing ? prepared : prepared.replace(GRAPH_BLOCKS_RE,'')).replace(/<((?:ta|tw)_(?:plan|record|hub|choices|resolve)|ta_graph_delta|graph_op|thinking|think|thought|cot)\b[^>]*>(?:[\s\S]*?<\/\1\s*>|(?:(?!<(?:ta|tw)_(?:zh|source)\b)[\s\S])*)/gi, (block, tag) => {
         if (!continuing || !/^(?:ta_graph_delta|graph_op|(?:ta|tw)_record)$/i.test(tag)) return '';
         // P12 needs the open/closed state to resume generation. Preserve the
         // bracket/quote state of a partial JSON block without replaying facts.

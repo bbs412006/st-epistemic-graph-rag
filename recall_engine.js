@@ -173,19 +173,15 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
             ? (edge.distortedEmbedding && edge.distortedEmbeddingSpace === space)
             : (fact.embedding && fact.embeddingSpace === space)
     );
-    const rawVector = !canRankByVector ? null : typeof recallOptions?.queryVector === 'function'
-        ? await recallOptions.queryVector(provider,querySignals.vectorQueryText)
-        : await provider.embedText(querySignals.vectorQueryText);
-    // A pending vector lookup may outlive a correction, deletion or grant.
-    // Re-read permissions once, locally, without another paid lookup.
-    if (canRankByVector && (graph.graphVersion!==versionBeforeVector || graph.knowledgeEdges.get(resolvedNpc)!==npcEdges)) {
-        return retrieveContextForNpc(graph,{npcId,queryText,currentMsgId,topK,queryContext,outMeta,
-            recallOptions:{...(recallOptions ?? graph.recallOptions),skipQueryVector:true},
-            visibleFullFloors,hiddenFloorCeiling,fallbackToVisible});
-    }
-    const queryVec = rawVector && graph.embedder === provider && space === provider.spaceId &&
-        provider.revision === revision && validEmbedding(rawVector,provider.dimension) ? rawVector : null;
-    let vectorComparisons = 0, dimensionMismatch = false;
+    // Start the transport before lexical scoring. A scene queues all its
+    // queries in this tick, then runs the same local pass for each view.
+    const pendingVector = !canRankByVector ? null : typeof recallOptions?.queryVector === 'function'
+        ? recallOptions.queryVector(provider,querySignals.vectorQueryText,()=>
+            graph.embedder===provider && graph.graphVersion===versionBeforeVector && graph.knowledgeEdges.get(resolvedNpc)===npcEdges)
+        : provider.embedText(querySignals.vectorQueryText);
+    // Let the provider start fetch, not just queue its abort guard.
+    if (pendingVector?.dispatched) await pendingVector.dispatched;
+    const vectorRows = [];
     const candidateMap = new Map();
 
     // 阶段 2 - ③ 记忆强度索引（仅看 <= currentMsgId 且 >= 当前认知边 learnedAtMsg 的历史提及）+ ④ 自指名字集
@@ -212,6 +208,11 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
     const wRecency = (rOpts.salience && rOpts.strength) ? RECALL_V2_WEIGHTS.v2.recency : RECALL_V2_WEIGHTS.v1.recency * baseScale;
 
     const rarity = term => Math.log((1 + visible.size) / (byTerm.get(term)?.length || 1));
+    function combine(similarity, lexicalScore, base, salience, multiplier, adjustment) {
+        const directRel=Math.max(0,similarity,lexicalScore);
+        const gate=.25+.75*Math.min(1,directRel/.25);
+        return Math.max(0,(wVector*similarity + base + salience*gate)*multiplier + adjustment);
+    }
     for (const [factId, { fact, edge, text, terms, entities, thread }] of visible) {
         const isSupersededInNpcMind = supersededIds.has(factId);
 
@@ -228,22 +229,6 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
         const lexicalScore = overlap / (1 + overlap);
         const topicLexicalScore = topicOverlap / (1 + topicOverlap);
 
-        let similarity = lexicalScore, vectorScore;
-        if (queryVec) {
-            const stored = edge.distortedContent
-                ? (edge.distortedEmbeddingSpace === space && edge.distortedEmbedding)
-                : (fact.embeddingSpace === space && fact.embedding);
-            if (stored?.length === queryVec.length) {
-                const score = provider.cosineSimilarity(queryVec,stored);
-                if (Number.isFinite(score)) {
-                    similarity = vectorScore = score;
-                    vectorComparisons++;
-                }
-            } else if (stored) {
-                dimensionMismatch = true;
-            }
-        }
-
         const rawAge = Math.max(0, (currentMsgId ?? 0) - (edge.learnedAtMsg || 0));
         const stInfo = strengthIndex?.get(factId) || null;
         const rawStrength = stInfo ? stInfo.rawStrength : 0;
@@ -255,10 +240,6 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
             ? computeRoleSalience({ fact, edge, visibleText: text, selfNames, thread })
             : 0;
 
-        // 相关度门控：让 salience 与 strength 作为相关记忆的放大器，防止完全零相关的旧秘密挤占精确首位
-        const directRel = Math.max(0, similarity, lexicalScore);
-        const relevanceGate = 0.25 + 0.75 * Math.min(1, directRel / 0.25);
-
         const statusMultiplier = isSupersededInNpcMind ? 0.35 : 1.0;
         const priority = thread ? 0.05 * thread.importance : 0;
         const noisePenalty = Math.min(0.18, (Number(edge.noiseCount) || 0) * 0.045);
@@ -269,14 +250,10 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
         const feedbackBoost = learnedTriggerHit ? 0.12 : 0;
         const turnBoost = querySignals.turnBoost?.get(factId) || 0;
         const referenceBoost = querySignals.referenceBoost?.get(factId) || 0;
-        const finalScore = Math.max(0, (
-            wVector * similarity +
-            wLexical * lexicalScore +
-            wRecency * recencyScore +
-            turnBoost + referenceBoost +
-            (wSalience * salienceScore + wStrength * strengthNorm) * relevanceGate
-        ) * statusMultiplier + priority * statusMultiplier + feedbackBoost * statusMultiplier - noisePenalty);
-
+        const base=wLexical * lexicalScore + wRecency * recencyScore + turnBoost + referenceBoost;
+        const salience=wSalience * salienceScore + wStrength * strengthNorm;
+        const adjustment=priority * statusMultiplier + feedbackBoost * statusMultiplier - noisePenalty;
+        const finalScore=combine(lexicalScore,lexicalScore,base,salience,statusMultiplier,adjustment);
         candidateMap.set(factId, {
             factId,
             shortId: fact.shortId || factId,
@@ -297,7 +274,6 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
             viaEntity: null,
             score: finalScore,
             scoreBreakdown: {
-                ...(vectorScore !== undefined && {vector:Math.round(vectorScore * 1000) / 1000}),
                 lexical: Math.round(lexicalScore * 1000) / 1000,
                 topicLexical: Math.round(topicLexicalScore * 1000) / 1000,
                 recency: Math.round(recencyScore * 1000) / 1000,
@@ -314,6 +290,32 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
                 ...(noisePenalty > 0 ? { noisePenalty: Math.round(noisePenalty * 1000) / 1000 } : {})
             }
         });
+        if (canRankByVector) {
+            const stored = edge.distortedContent
+                ? (edge.distortedEmbeddingSpace === space && edge.distortedEmbedding)
+                : (fact.embeddingSpace === space && fact.embedding);
+            if (stored) vectorRows.push({candidate:candidateMap.get(factId),stored,lexicalScore,base,salience,statusMultiplier,adjustment});
+        }
+    }
+    const rawVector=canRankByVector ? await pendingVector : null;
+    // A pending vector lookup may outlive a correction, deletion or grant.
+    // Re-read permissions once, locally, without another paid lookup.
+    if (canRankByVector && (graph.graphVersion!==versionBeforeVector || graph.knowledgeEdges.get(resolvedNpc)!==npcEdges)) {
+        return retrieveContextForNpc(graph,{npcId,queryText,currentMsgId,topK,queryContext,outMeta,
+            recallOptions:{...(recallOptions ?? graph.recallOptions),skipQueryVector:true},
+            visibleFullFloors,hiddenFloorCeiling,fallbackToVisible});
+    }
+    const queryVec = rawVector && graph.embedder === provider && space === provider.spaceId &&
+        provider.revision === revision && validEmbedding(rawVector,provider.dimension) ? rawVector : null;
+    let vectorComparisons = 0, dimensionMismatch = false;
+
+    if (queryVec) for (const row of vectorRows) {
+        if (row.stored.length!==queryVec.length) { dimensionMismatch=true; continue; }
+        const score=provider.cosineSimilarity(queryVec,row.stored);
+        if (!Number.isFinite(score)) continue;
+        row.candidate.score=combine(score,row.lexicalScore,row.base,row.salience,row.statusMultiplier,row.adjustment);
+        row.candidate.scoreBreakdown.vector=Math.round(score*1000)/1000;
+        vectorComparisons++;
     }
 
     // 阶段 3 - ⑤ 角色视角事件段两阶段召回（仅在当前角色可见事实 > 400 时启用，同时保留全局直接路径兜底）

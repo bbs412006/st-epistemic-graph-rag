@@ -1281,8 +1281,19 @@ async function runProviderTest(kind, config, ctx = {}, keyOverride, diagnostics)
                 ? ' · 本次思考 ' + tokens + ' tokens' : ' · 接口未报告思考用量');
         }
     } else {
-        const vector = await runWithAbortAndTimeout(signal => embedText(normalized, 'SYNTHETIC_LOCAL_TEST', keyOverride, signal), {timeoutMs: 90000, timeoutMessage: '向量接口测试超时（90 秒）'});
+        // Same adapter and one input as real retrieval. Never transmit chat
+        // data, use the embedding cache, or train the foreground budget here.
+        const sample = diagnostics?.loadTest ?
+            ('港口的钟楼刚响过六次。值班员翻开旧登记簿，把最后一班渡船的时间写进空白栏。' +
+             '旅行者从口袋里拿出一张旧船票，和同伴核对票面的日期。').repeat(4) +
+            '上次说好的那件行李寄存在哪里，什么时候去取？' : 'SYNTHETIC_LOCAL_TEST';
+        const start=Date.now();
+        const vector = await runWithAbortAndTimeout(signal => embedText(normalized, sample, keyOverride, signal), {timeoutMs: 90000, timeoutMessage: '向量接口测试超时（90 秒）'});
         if (!vector) throw new Error('向量 API 未启用');
+        if (diagnostics) {
+            diagnostics.elapsedMs=Math.max(0,Date.now()-start);
+            diagnostics.inputChars=sample.length;
+        }
         return '连接成功（向量维数 ' + vector.length + '）';
     }
     return '连接成功';

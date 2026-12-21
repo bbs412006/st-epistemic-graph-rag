@@ -67,7 +67,7 @@ function createDelayedVectorEmbedder(delayMs = 220, rules = []) {
     };
 }
 
-test('1. 远程向量预算（默认 2500ms）支持真实延迟、群像并发去重与单次超时提示', { timeout: 10000 }, async () => {
+test('1. 远程向量预算（默认自动模式，3000ms 上限）支持真实延迟、群像并发去重与单次超时提示', { timeout: 10000 }, async () => {
     const embedder = createDelayedVectorEmbedder(180, [
         [/项圈|铭牌|丝绒盒|颈间礼物/, 2, 1.5],
         [/画室|水彩|颜料/, 4, 1.2]
@@ -108,11 +108,11 @@ test('1. 远程向量预算（默认 2500ms）支持真实延迟、群像并发�
     graph.messagePresence.set(0, new Set(['苏晴', '林雪']));
     embedder.calls.length = 0;
 
-    // 默认 2500ms 预算下：180ms 的远程向量请求成功命中，且两位同场 NPC 共享同一次请求（仅发 1 次 embedText）
+    // 默认自动模式，3000ms 上限 预算下：180ms 的远程向量请求成功命中，且两位同场 NPC 共享同一次请求（仅发 1 次 embedText）
     await idxSandbox.epistemicGraphInterceptor(chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
     const recallLog = wandActions.getLogs().entries.find(e => e.kind === 'recall');
     assert.ok(recallLog, '应记录召回日志');
-    assert.equal(recallLog.usedVector, true, '180ms 远程向量在默认 2500ms 预算内应成功生效，不再被 80ms 掐死');
+    assert.equal(recallLog.usedVector, true, '180ms 远程向量在默认自动模式，3000ms 上限 预算内应成功生效，不再被 80ms 掐死');
     assert.equal(embedder.calls.length, 1, '群像两位角色共享相同查询文本时应合并为 1 次远程向量请求');
     assert.ok(!String(recallLog.stats?.diagnostics || '').includes('向量未及时返回'), '向量成功返回时不应出现超时降级提示');
     assert.ok(recallLog.items.some(it => it.factId === 'f_collar'), '纯语义改写「颈间那份特别的礼物」应通过向量召回项圈记忆');

@@ -18,7 +18,9 @@ const defaultSettings = {
     activeSpeaker: '',
     recentWindowSize: 16,
     topK: 8,
-    vectorTimeoutMs: 2500,
+    vectorTimeoutMs: 3000,
+    vectorWaitMode: 'auto',
+    vectorWaitVersion: 1,
     maskAbsentHistory: true,
     isolationMode: 'strict',
     steppedWindow: true,
@@ -113,7 +115,7 @@ export function normalizeBackfillBatchTokens(value) {
 
 export function normalizeVectorTimeoutMs(value) {
     const num = Number(value);
-    if (!Number.isFinite(num) || num <= 0) return 2500;
+    if (!Number.isFinite(num) || num <= 0) return 3000;
     return Math.min(10000, Math.max(80, Math.round(num)));
 }
 
@@ -136,6 +138,15 @@ export function getSettings() {
         }
     }
     settings.topK = normalizeTopK(settings.topK);
+    // 1500 and 2500 were shipped defaults with no visible editor. Upgrade
+    // only those legacy defaults, once. Never reset an explicit new choice.
+    if (!settings.vectorWaitVersion && !settings.vectorWaitMode && [1500,2500].includes(Number(settings.vectorTimeoutMs))) {
+        settings.vectorPreviousLimit = Number(settings.vectorTimeoutMs);
+        settings.vectorTimeoutMs = defaultSettings.vectorTimeoutMs;
+    } else if (!settings.vectorWaitVersion && !settings.vectorWaitMode && Number(settings.vectorTimeoutMs)>0) {
+        settings.vectorWaitMode = 'fixed';
+    }
+    if (!['auto','fixed','fast'].includes(settings.vectorWaitMode)) settings.vectorWaitMode = 'auto';
     for (const k of Object.keys(defaultSettings)) {
         if (settings[k] === undefined) settings[k] = defaultSettings[k];
     }

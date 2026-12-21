@@ -19,6 +19,9 @@ export class EmbeddingService {
         this._shapeRevision = 0;
         this._retryAt = 0;
         this.rateRevision = 0;
+        this._queries = new Map();
+        this._latencies = [];
+        this._foreground = new Set();
         this._requests = new Set();
         this.lastFailure = null;
     }
@@ -30,6 +33,10 @@ export class EmbeddingService {
         this.dimension = 0;
         this._retryAt = 0;
         this.lastFailure = null;
+        this._queries.clear();
+        this._latencies.length = 0;
+        for (const job of this._foreground) job.cancel();
+        this._foreground.clear();
         this.cache.clear();
         for (const controller of this._requests) controller.abort();
         this._requests.clear();
@@ -89,7 +96,106 @@ export class EmbeddingService {
         return new Error('向量请求失败：' + redactAuth(error?.message));
     }
 
-    async embedTexts(texts, { strict = false, batchSize = 16, signal } = {}) {
+    // Fresh connections start conservatively. Only actual foreground HTTP
+    // samples (including useful late results) influence future waits. Avoid
+    // lengthening every send when the server cannot meet the limit at all.
+    queryBudget(limit, mode = 'auto') {
+        if (mode === 'fixed') return limit;
+        if (mode === 'fast') return 0;
+        const recent = this._latencies.slice(-12);
+        if (recent.length < 3) return Math.min(limit, 1500);
+        if (recent.slice(-3).every(ms => ms > limit)) return Math.min(400,limit);
+        const useful = recent.filter(ms => ms <= limit).sort((a,b)=>a-b);
+        const p90 = useful[Math.max(0, Math.ceil(useful.length * .9) - 1)] ?? 1200;
+        return Math.min(limit, Math.max(600, Math.ceil(p90 * 1.18 + 100)));
+    }
+
+    get foregroundBusy() { return this._foreground.size > 0; }
+
+    // A full query is identified by the authorised view's final text and
+    // connection revision. Share only the result, never a caller's deadline.
+    // A late result can populate the cache but cannot edit a submitted turn.
+    startQueries(texts, {scope = '', limit = 3000, cacheOnly = false} = {}) {
+        const space = this.spaceId, revision = this.revision;
+        const lanes = [], fresh = [];
+        for (const text of texts) {
+            const cached = this._cacheGet(space+'\0'+text);
+            if (space && cached?.length && cached.length===this.dimension) {
+                lanes.push({source:'cache', ready:cached});
+                continue;
+            }
+            if (cacheOnly) { lanes.push({source:'local'}); continue; }
+            const key = JSON.stringify([scope,space,text]);
+            const inflight = this._queries.get(key);
+            if (inflight) {
+                lanes.push({source:'joined', promise:inflight.promise});
+                continue;
+            }
+            if (!space || this._retryAt > Date.now()) {
+                lanes.push({source:space?'rate_limit':'disabled'});
+                continue;
+            }
+            let resolve;
+            const promise = new Promise(done=>{ resolve=done; });
+            const row = {text,key,promise,resolve};
+            fresh.push(row);
+            this._queries.set(key,row);
+            lanes.push({source:'request',promise});
+        }
+        if (!fresh.length) return lanes;
+        const controller = new AbortController();
+        const started = Date.now();
+        let release, timer, finished = false;
+        const done = new Promise(resolve=>{release=resolve;});
+        const finish = (rows, failure) => {
+            if (finished) return;
+            finished=true;
+            clearTimeout(timer);
+            this._foreground.delete(job);
+            release();
+            const elapsed=Math.max(0,Date.now()-started);
+            const current=revision===this.revision && space===this.spaceId;
+            if (current && (rows?.some(Boolean) || failure?.kind==='deadline')) {
+                this._latencies.push(elapsed);
+                if (this._latencies.length>12) this._latencies.shift();
+            }
+            fresh.forEach((row,i)=>{
+                if (this._queries.get(row.key)===row) this._queries.delete(row.key);
+                row.resolve({vector:current ? rows?.[i] || null : null, ms:elapsed,
+                    failure:current ? failure : {kind:'changed'}});
+            });
+        };
+        const job = {done, cancel:()=>{
+            controller.abort();
+            finish(null,{kind:'changed'});
+        }};
+        this._foreground.add(job);
+        // Bound even a transport that ignores abort. Consumers may stop
+        // waiting much earlier, with no extra retry or duplicate HTTP call.
+        timer=setTimeout(()=>{
+            controller.abort();
+            finish(null,{kind:'deadline'});
+        },limit+3000);
+        timer.unref?.();
+        const diagnostics={};
+        this.embedTexts(fresh.map(r=>r.text),{signal:controller.signal,diagnostics})
+            .then(rows=>finish(rows, diagnostics.failure),()=>finish(null,{kind:'network'}));
+        return lanes;
+    }
+
+    // Never put foreground lookups behind a maintenance batch. A batch
+    // already sent can finish. Defer the next one without polling.
+    async yieldToQueries(signal) {
+        while (this._foreground.size && !signal?.aborted) {
+            let onAbort;
+            const stop=new Promise(resolve=>{ onAbort=resolve; });
+            signal?.addEventListener('abort',onAbort,{once:true});
+            try { await Promise.race([stop,...Array.from(this._foreground,job=>job.done)]); }
+            finally { signal?.removeEventListener('abort',onAbort); }
+        }
+    }
+
+    async embedTexts(texts, { strict = false, batchSize = 16, signal, diagnostics, maintenance = false } = {}) {
         if (!Array.isArray(texts) || !texts.length) return [];
         const results = new Array(texts.length).fill(null);
         let config;
@@ -136,6 +242,7 @@ export class EmbeddingService {
             if (rateRevision !== this.rateRevision || this._retryAt > Date.now()) throw new Error('向量接口限流中，请稍后重试');
         };
         const request = async chunk => {
+            if (maintenance && this.foregroundBusy) await this.yieldToQueries(controller.signal);
             check();
             const rows = await requestEmbeddings(config,chunk,undefined,controller.signal);
             check();
@@ -192,6 +299,7 @@ export class EmbeddingService {
                 ? 'rate_limit'
                 : (status >= 400 ? 'http' : (String(err?.message || '').includes('维度') ? 'dimension' : 'network'));
             this.lastFailure = { at: Date.now(), status, kind };
+            if (diagnostics) diagnostics.failure = this.lastFailure;
             if (strict) throw this._formatError(err);
             this._warnThrottled(err);
             return results.fill(null);

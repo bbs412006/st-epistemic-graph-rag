@@ -1,7 +1,7 @@
 // Haro runtime · Speaker selection, scene visibility and query windows.
 import { graph } from './runtime_session.js';
 import { getContext } from '../../../extensions.js';
-import { HARO_MEMORY_MARKER, detectTransAmPresence, restoreTransAmLabels, stripPrivatePanels } from './transam_bridge.js';
+import { normalizeGraphMarkup, GRAPH_BLOCKS_RE, HARO_MEMORY_MARKER, detectTransAmPresence, restoreTransAmLabels, stripPrivatePanels } from './transam_bridge.js';
 import { NARRATIVE_STRIP_RE, outgoingText, rowData } from './backfill.js';
 import { clearGenerationPrompts, currentStoryFilter, getSettings, toast } from './runtime_config.js';
 import { personaStamp } from './turn_source.js';
@@ -349,7 +349,7 @@ export function diagnoseUnverifiedMemory(data, systems, parts, ownMemory) {
 // can otherwise consume the whole story between them. Recover only a
 // complete, plain narrative. A private panel never opens a new story.
 export function prepareWriterMarkup(text) {
-    text = restoreTransAmLabels(text).replace(/<((?:ta|tw)_(?:dice_settled|roll_pool))\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,'');
+    text = restoreTransAmLabels(normalizeGraphMarkup(text)).replace(/<((?:ta|tw)_(?:dice_settled|roll_pool))\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,'');
     if (!/<(?:thinking|think|thought)\b/i.test(text)) return text;
     return text
         .replace(/<(thinking|think|thought)\b[^>]*>[^<]*?(<((?:ta|tw)_zh)\b[^>]*>[^<]+<\/\3\s*>\s*)(?=<\1\b[^>]*>[^<]*<\/\1\s*>)/gi, '$2')
@@ -363,7 +363,7 @@ export function prepareWriterMarkup(text) {
 export function narrativeText(message, continuing = false) {
     if (typeof message?.mes !== 'string' || message.is_user || message.is_system) return message?.mes;
     const text = stripPrivatePanels(prepareWriterMarkup(message.mes));
-    if (!continuing) return text.replace(NARRATIVE_STRIP_RE, '');
+    if (!continuing) return text.replace(GRAPH_BLOCKS_RE, '').replace(NARRATIVE_STRIP_RE, '');
     // 三红续写护栏要区分未闭合、已闭合和尚未生成的建图块。
     return text.replace(NARRATIVE_STRIP_RE, (block, tag) =>
         /^(ta_graph_delta|graph_op)$/i.test(tag) ? block : '');

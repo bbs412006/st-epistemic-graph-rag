@@ -1,6 +1,6 @@
 import { floorStamp } from './backfill.js';
 import { atLabelBoundary } from './recall_paths.js';
-import { restoreTransAmLabels } from './transam_bridge.js';
+import { GRAPH_BLOCKS_RE, restoreTransAmLabels } from './transam_bridge.js';
 import { normalizeNarrative } from './narrative_threads.js';
 
 
@@ -307,7 +307,7 @@ export function normalizeStoryTime(raw, presetCalendar = false) {
 
 export function extractTimeAnchorFromOpeningText(text) {
     if (typeof text !== 'string' || !text.trim()) return '';
-    const stripped = restoreTransAmLabels(text)
+    const stripped = restoreTransAmLabels(text.replace(GRAPH_BLOCKS_RE,''))
         .replace(/<!--[\s\S]*?-->/g, ' ')
         .replace(/<(style|script|thinking|think|thought|ta_plan|ta_graph_delta|graph_op|ta_status|ta_hub|ta_record|ta_choices|UpdateVariable|JSONPatch)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ');
     const clean = stripped.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 1200);
