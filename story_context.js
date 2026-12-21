@@ -3,7 +3,7 @@
 import { evidenceKey, allowSummaryParaphrase } from './memory_equivalence.js';
 import { splitBalancedSentences } from './graph_primitives.js';
 import { estimateTokens, normalizeTransAmStoryMarkup } from './transam_bridge.js';
-import { isTransAmAuxiliaryMessage } from './backfill.js';
+import { isTransAmAuxiliaryMessage } from './outgoing_text.js';
 
 const normalize = s => s.trim().replace(/\s+/g, ' ');
 const marker = '[TA_RUBY_WRITING]';

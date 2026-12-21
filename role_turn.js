@@ -2,7 +2,8 @@
 // never award knowledge, enable a private viewpoint or modify the host card.
 import {explicitUserAttitude} from './persona_link.js';
 import {stripPrivatePanels} from './transam_bridge.js';
-import {findQuoteSpan,includesQuote,rowData} from './backfill.js';
+import { findQuoteSpan, includesQuote } from './quote_match.js';
+import { rowData } from './floor_source.js';
 import {uncertainRoleEvidence} from './role_engine.js';
 
 export function applyTurnRoles(targetGraph,messageId,{

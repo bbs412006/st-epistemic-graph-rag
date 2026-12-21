@@ -1,4 +1,4 @@
-import {floorStamp, rowData} from './backfill.js';
+import { floorStamp, rowData } from './floor_source.js';
 
 // Perform this after the writer pass has compressed any facts already present
 // in the recent story. Never rebuild a removed or redacted row from the graph.

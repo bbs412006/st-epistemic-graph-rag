@@ -1,6 +1,6 @@
-import { GRAPH_OPEN_RE } from './transam_bridge.js';
+import { GRAPH_OPEN_RE, isTransAmFloorHidden } from './transam_bridge.js';
 // 只返回可作为分析素材的文本。桥接调用不触发召回、评分或模型请求。
-import { floorStamp, isTransAmFloorHidden, rowData } from './backfill.js';
+import { floorStamp, rowData } from './floor_source.js';
 import { GHOST_HIDE_META_KEY } from './ghost_hide.js';
 import { visibleKnowledge } from './memory_equivalence.js';
 import { projectThreads } from './narrative_threads.js';

@@ -11,7 +11,7 @@ import { addStoryStates, importRoleStates, roleStatesAt, selectRoleStates, setRo
 import { editProfile, personaFact, projectPersonaChanges, readProfile, stateKey } from './role_engine.js';
 import { mergeRelationHistory } from './relation_history.js';
 import { knowledgeStatus, knowledgeView } from './knowledge_view.js';
-import { floorStamp } from './backfill.js';
+import { floorStamp } from './floor_source.js';
 import * as identityRegistry from './identity_registry.js';
 import * as worldVisibility from './world_visibility.js';
 import * as roleProfiles from './role_profiles.js';
@@ -545,8 +545,8 @@ export class LongTermEpistemicGraph {
 
 
     // 编辑和切换分支也会改变归档来源。不能等控制台异步读完世界书才停用旧记忆。
-    invalidateChangedSources(floor, stamp) {
-        return this.markTransamBatchInvalidated('', [floor], stamp);
+    invalidateChangedSources(floor, stamp, swipe = null) {
+        return this.markTransamBatchInvalidated('', [floor], stamp, swipe);
     }
     // Validate and index events and their associated evidence.
     ingestEvent(...args) { return factWriter.ingestEvent(this, ...args); }

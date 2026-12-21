@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '2.4.0';
+const PANEL_VERSION = '2.5.0';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;

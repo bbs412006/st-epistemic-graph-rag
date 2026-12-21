@@ -1,6 +1,6 @@
 // A belief is an owner's assessment of an audience member, never a grant
 // to either character. Keep evidence out of model-facing labels.
-import { floorStamp } from './backfill.js';
+import { floorStamp } from './floor_source.js';
 import { findQuoteSpan } from './quote_match.js';
 
 const stances = new Set(['knows', 'unaware', 'pretending', 'unsure', 'clear']);

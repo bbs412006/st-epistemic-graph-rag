@@ -11,7 +11,7 @@ import { findHaroHiddenBlockingTransAm } from './ghost_hide.js';
 import { prepareScope, acquireAnalysis, failedTail, hasSettledReply, prepareAnalysis, scopedReadiness } from './task_readiness.js';
 import { realtimeEventAt } from './turn_identity.js';
 import { pendingSilentTurn, silentFailureMatches, turnEvidence } from './turn_source.js';
-import { rowData } from './backfill.js';
+import { rowData } from './floor_source.js';
 import { applyFollowupReview, followupOverview, publicFollowups } from './followup_tasks.js';
 import { reconcileFloors } from './branch_sync.js';
 import { browsingOpening } from './opening_turn.js';

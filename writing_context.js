@@ -2,7 +2,9 @@
 import { graph } from './runtime_session.js';
 import { getContext } from '../../../extensions.js';
 import { normalizeGraphMarkup, GRAPH_BLOCKS_RE, HARO_MEMORY_MARKER, detectTransAmPresence, restoreTransAmLabels, stripPrivatePanels } from './transam_bridge.js';
-import { NARRATIVE_STRIP_RE, outgoingText, rowData } from './backfill.js';
+import { NARRATIVE_STRIP_RE } from './story_filter.js';
+import { outgoingText } from './outgoing_text.js';
+import { rowData } from './floor_source.js';
 import { clearGenerationPrompts, currentStoryFilter, getSettings, toast } from './runtime_config.js';
 import { personaStamp } from './turn_source.js';
 import { promptState } from './runtime_state.js';

@@ -1,5 +1,5 @@
 // Derive query inputs before any external vector call. Reused by sandbox and live writing.
-import {extractQueryFloorText,extractAssistantStoryText} from './backfill.js';
+import { extractQueryFloorText, extractAssistantStoryText } from './story_filter.js';
 
 export function clipQueryRow(text, limit) {
     if (text.length <= limit) return text;

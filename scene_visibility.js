@@ -1,5 +1,5 @@
 // Scene membership and original text visibility.
-import { floorStamp } from './backfill.js';
+import { floorStamp } from './floor_source.js';
 import { splitBalancedSentences } from './graph_primitives.js';
 
 

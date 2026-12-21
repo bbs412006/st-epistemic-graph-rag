@@ -15,15 +15,18 @@ import { profileEdits } from './role_engine.js';
  * D5 / #10：三红某大总结批次因删楼失效后，保留已转换记忆记录供面板审计并标记 sourceDeleted（停用召回/注入），
  * 同时释放恢复楼层的覆盖标记、清理失效事实的 recallLog 并失效事件段缓存。
  */
-export function markTransamBatchInvalidated(graph, batchId, restoredFloors = [], currentStamp = null) {
+export function markTransamBatchInvalidated(graph, batchId, restoredFloors = [], currentStamp = null, currentSwipe = null) {
     let markedEvents = 0;
     const invalidatedEventIds = new Set();
     const needle = batchId ? JSON.stringify(String(batchId)) : '';
     const restoredSet = new Set((Array.isArray(restoredFloors) ? restoredFloors : []).filter(Number.isInteger));
     const hasOverlap = (refs) => restoredSet.size > 0 && Array.isArray(refs) &&
         refs.some(([f, stamp]) => restoredSet.has(f) && (currentStamp === null || stamp !== currentStamp));
+    const wrongSwipe = source => currentSwipe != null && source.swipe != null &&
+        source.swipe !== currentSwipe && Array.isArray(source.refs) &&
+        source.refs.some(pair => restoredSet.has(pair?.[0]));
     for (const ev of graph.events.values()) {
-        if (ev.backfill) {
+        if (ev.backfill && (batchId || !ev.backfill.sourceDeleted)) {
             // Retiring a summary does not retire a direct extraction of
             // its unchanged original. Edits still check the row stamp.
             if (batchId && currentStamp === null && !ev.backfill.book &&
@@ -32,18 +35,20 @@ export function markTransamBatchInvalidated(graph, batchId, restoredFloors = [],
                 ev.backfill.batch === batchId ||
                 (Array.isArray(ev.backfill.contributingBatches) && ev.backfill.contributingBatches.includes(batchId)) ||
                 (needle && String(ev.id).includes(needle))
-            )) || hasOverlap(ev.backfill.refs);
+            )) || hasOverlap(ev.backfill.refs) ||
+                (!ev.backfill.book && wrongSwipe(ev.backfill));
             if (hitBatch) {
                 ev.backfill.sourceDeleted = true;
                 invalidatedEventIds.add(ev.id);
                 markedEvents++;
             }
         }
-        if (ev.npcRepair?.sourceKind === 'summary') {
-            const hitRepair = (batchId && (
+        if (ev.npcRepair && (batchId || !ev.npcRepair.sourceDeleted)) {
+            const hitRepair = (ev.npcRepair.sourceKind === 'summary' && batchId && (
                 (Array.isArray(ev.npcRepair.contributingBatches) && ev.npcRepair.contributingBatches.includes(batchId)) ||
                 (needle && String(ev.npcRepair.sourceKey || '').includes(needle))
-            )) || hasOverlap(ev.npcRepair.refs);
+            )) || ((currentStamp !== null || ev.npcRepair.sourceKind === 'summary') && hasOverlap(ev.npcRepair.refs)) ||
+                (ev.npcRepair.sourceKind !== 'summary' && wrongSwipe(ev.npcRepair));
             if (hitRepair) {
                 ev.npcRepair.sourceDeleted = true;
                 invalidatedEventIds.add(ev.id);
@@ -65,7 +70,12 @@ export function markTransamBatchInvalidated(graph, batchId, restoredFloors = [],
     }
     let releasedCoverage = 0;
     for (const f of restoredSet) {
-        if (currentStamp !== null && graph.coveredFloors.get(f) === currentStamp) continue;
+        if (currentStamp !== null && graph.coveredFloors.get(f) === currentStamp) {
+            // An equal-text swipe invalidates its old receipt, but must not
+            // remove independent coverage from the newly selected candidate.
+            if (!markedEvents || [...graph.events.values()].some(event => !event.backfill && !event.npcRepair &&
+                event.messageId === f && event.floorStamp === currentStamp && event.swipe === currentSwipe)) continue;
+        }
         if (graph.coveredFloors.delete(f)) releasedCoverage++;
         graph.invalidateChaptersAtFloor(f);
     }

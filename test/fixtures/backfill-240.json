@@ -1,0 +1,185 @@
+{
+  "chat": [
+    {
+      "name": "旁白",
+      "is_user": false,
+      "extra": {},
+      "mes": "<ta_zh>阿宁在第0站取走信封。</ta_zh><ta_record>站台有动静。</ta_record>"
+    }
+  ],
+  "save": {
+    "stateSchema": 2,
+    "roleSchema": 1,
+    "factSeq": 1,
+    "npcs": [
+      [
+        "阿宁",
+        {
+          "id": "阿宁",
+          "name": "阿宁",
+          "aliases": []
+        }
+      ],
+      [
+        "阿辰",
+        {
+          "id": "阿辰",
+          "name": "阿辰",
+          "aliases": []
+        }
+      ]
+    ],
+    "entities": [],
+    "events": [
+      [
+        "eg-backfill:[\"chat\",0]:0",
+        {
+          "id": "eg-backfill:[\"chat\",0]:0",
+          "messageId": 0,
+          "timestamp": "第1天·初始",
+          "participants": [
+            "阿宁"
+          ],
+          "backfill": {
+            "stamp": "b33c736e",
+            "refs": [
+              [
+                0,
+                "76:62c40fcb"
+              ]
+            ],
+            "book": "",
+            "swipe": 0,
+            "usable": true,
+            "refusedGrantCount": 0,
+            "archiveComplete": true
+          },
+          "floorStamp": null,
+          "userMsgPresent": null
+        }
+      ]
+    ],
+    "facts": [
+      [
+        "eg-backfill:[\"chat\",0]:0/0",
+        {
+          "id": "eg-backfill:[\"chat\",0]:0/0",
+          "shortId": "f1",
+          "eventId": "eg-backfill:[\"chat\",0]:0",
+          "messageId": 0,
+          "orderIndex": 0,
+          "timestamp": "第1天·初始",
+          "content": "阿宁已在车站取信。",
+          "anchor": "",
+          "entities": [],
+          "keywords": [],
+          "supersededBy": null,
+          "supersedesFactId": null,
+          "isSecret": false,
+          "isCore": false,
+          "narratorBackground": false,
+          "subtle": false,
+          "inferenceTarget": false,
+          "requiresAbilities": [],
+          "authorOriginalContent": "阿宁在第0站取走信封。",
+          "embedding": null
+        }
+      ]
+    ],
+    "knowledgeEdges": [
+      [
+        "阿宁",
+        [
+          [
+            "eg-backfill:[\"chat\",0]:0/0",
+            {
+              "factId": "eg-backfill:[\"chat\",0]:0/0",
+              "sourceType": "ACTOR",
+              "sourceNpc": null,
+              "learnedAtMsg": 0,
+              "confidence": 1,
+              "distortedContent": "我只看到信封上的红印。"
+            }
+          ]
+        ]
+      ],
+      [
+        "阿辰",
+        [
+          [
+            "eg-backfill:[\"chat\",0]:0/0",
+            {
+              "factId": "eg-backfill:[\"chat\",0]:0/0",
+              "sourceType": "WITNESS",
+              "sourceNpc": null,
+              "confidence": 1,
+              "learnedAtMsg": 0,
+              "manual": true
+            }
+          ]
+        ]
+      ]
+    ],
+    "messagePresence": [],
+    "coveredFloors": [
+      [
+        0,
+        "76:62c40fcb"
+      ]
+    ],
+    "verifiedRecalls": [],
+    "timeAnchor": {
+      "baseLabel": "第1天·初始",
+      "baseFloor": 0,
+      "currentLabel": "第1天·初始",
+      "currentFloor": 0,
+      "autoCreated": true
+    },
+    "commitments": [
+      [
+        "promise",
+        {
+          "id": "promise",
+          "status": "open",
+          "content": "阿宁约定明日寄回信件。",
+          "knowers": [
+            "阿宁"
+          ],
+          "withNpcs": [],
+          "condition": "",
+          "triggerTime": "",
+          "triggerLocation": "",
+          "createdStoryTime": "第1天·初始",
+          "triggerItems": [],
+          "factId": null,
+          "quote": "",
+          "source": "manual",
+          "createdAtMsg": 0,
+          "updatedAtMsg": 0,
+          "resolvedAtMsg": null,
+          "history": [
+            {
+              "floor": 0,
+              "status": "open",
+              "content": "阿宁约定明日寄回信件。",
+              "knowers": [
+                "阿宁"
+              ],
+              "withNpcs": [],
+              "condition": "",
+              "triggerTime": "",
+              "triggerLocation": "",
+              "createdStoryTime": "第1天·初始",
+              "triggerItems": [],
+              "factId": null,
+              "quote": "",
+              "source": "manual"
+            }
+          ],
+          "reminders": []
+        }
+      ]
+    ],
+    "swipeBranches": []
+  }
+}

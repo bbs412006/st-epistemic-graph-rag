@@ -1,8 +1,10 @@
 // Haro runtime · Reconcile edits, removed messages and selected swipes with graph history.
-import { extractQueryFloorText, floorStamp, rowData } from './backfill.js';
+import { reviseSelectedTurn } from './branch_revision.js';
+import { extractQueryFloorText } from './story_filter.js';
+import { floorStamp, rowData } from './floor_source.js';
 import { buildState, floorState, panelState, promptState, storeState, uiHooks } from './runtime_state.js';
 import { GRAPH_OPEN_RE, computeDeletedFloorIndices, detectTransAmPresence, dispatchBridgeEvent } from './transam_bridge.js';
-import { activeCardTitleForFilter, bindCurrentPersona, canReadRealtimeReply, inlineSignature, pendingSilentTurn, realtimeGuard, silentFailureMatches, silentSource, staleRevision, turnEvidence } from './turn_source.js';
+import { activeCardTitleForFilter, bindCurrentPersona, canReadRealtimeReply, inlineSignature, pendingSilentTurn, realtimeGuard, silentFailureMatches, silentSource, turnEvidence } from './turn_source.js';
 import { forgetPendingTurn, loadFailures, reconcileSilentJobs, recordSilentFailure, rejectInline, remapRealtimeSources, retryLabels, stageSilentRecovery } from './task_recovery.js';
 import { matchesTurn, pairedPlayer, realtimeEventAt } from './turn_identity.js';
 import { graph } from './runtime_session.js';
@@ -94,6 +96,7 @@ function rollbackPairedReply(ctx, floor) {
 export async function handlePlayerRevision(ctx, floor) {
     if (!ctx.chat[floor]?.is_user) return false;
     const stamp = floorStamp(ctx.chat[floor]);
+    const rows = ctx.chat, swipe = rows[floor].swipe_id ?? 0;
     if (floorState.lastChatFloorStamps[floor]?.split('#', 1)[0] === stamp &&
         floorState.floorSwipeMap.get(floor) === (ctx.chat[floor].swipe_id ?? 0)) return true;
     const chatId = ctx.chatId;
@@ -107,8 +110,10 @@ export async function handlePlayerRevision(ctx, floor) {
     if (wasPaired) forgetPendingTurn(next);
     let retry;
     await enqueueGraphWrite(chatId, async () => {
-        graph.invalidateChangedSources(floor, stamp);
-        graph.rollbackFloor(floor);
+        const live = getContext();
+        if (live?.chat !== rows || !rows[floor]?.is_user || floorStamp(rows[floor]) !== stamp ||
+            (rows[floor].swipe_id ?? 0) !== swipe) return;
+        reviseSelectedTurn(live,floor,'player',null);
         if (wasPaired) retry = rollbackPairedReply(ctx, next);
         await restoreUncoveredGhostFloors(ctx, [floor, next]);
         await persistCurrentGraph(chatId);
@@ -333,10 +338,21 @@ export async function reconcileStoredTurns(ctx, data, { branch = false } = {}) {
 
     const changed = new Set();
     const paired = new Set();
+    const staleReceipts = new Set();
     for (let i = 0; i < stamps.length; i++) {
         if (stamps[i] !== current[i]) changed.add(i);
     }
     for (const ev of graph.events.values()) {
+        // Two replies can have the same text. A raw receipt with a recorded
+        // swipe still belongs to exactly one candidate. Legacy receipts without
+        // a swipe keep their original fingerprint-only interpretation.
+        const receipt = ev.backfill || ev.npcRepair;
+        if (receipt && !receipt.sourceDeleted && !receipt.book && receipt.sourceKind !== 'summary' &&
+            receipt.swipe != null && receipt.refs?.length === 1) {
+            const floor = receipt.refs[0]?.[0];
+            if (Number.isInteger(floor) && rows[floor] && (rows[floor].swipe_id ?? 0) !== receipt.swipe)
+                staleReceipts.add(floor);
+        }
         if (!ev.deltaStamp || ev.backfill || ev.npcRepair || !Number.isInteger(ev.messageId)) continue;
         const floor = ev.messageId;
         if (ev.floorStamp && (ev.floorStamp !== current[floor] || (ev.swipe != null && ev.swipe !== (rows[floor]?.swipe_id ?? 0)))) {
@@ -357,18 +373,19 @@ export async function reconcileStoredTurns(ctx, data, { branch = false } = {}) {
         }
     }
     const requeue = new Map();
-    if (changed.size || paired.size) {
+    if (changed.size || paired.size || staleReceipts.size) {
         await enqueueGraphWrite(chatId, async () => {
+            for (const floor of staleReceipts) if (!changed.has(floor)) {
+                graph.invalidateChangedSources(floor, current[floor], rows[floor].swipe_id ?? 0);
+            }
             for (const floor of changed) {
                 const row = rows[floor];
                 const prior = realtimeEventAt(graph, floor);
                 const wasPending = buildState.interruptedTurns.has(floor);
                 const source = silentSource(ctx, floor, true);
                 const text = source && rowData(row).text;
-                if (source && staleRevision(prior, row, source, text)) rejectInline(floor, row);
                 forgetPendingTurn(floor);
-                graph.invalidateChangedSources(floor, current[floor] || null);
-                graph.rollbackFloor(floor,{keepManualRelations:!!row && !row.is_user && !!source && prior?.swipe === source.swipe});
+                reviseSelectedTurn(ctx,floor,'reopen',source);
                 if (row?.is_user && !changed.has(floor + 1) && rows[floor + 1] &&
                     (realtimeEventAt(graph, floor + 1)?.userStamp || buildState.interruptedTurns.get(floor + 1)?.userStamp)) paired.add(floor + 1);
                 if (!source || (floor === 0 && preview) || !getSettings().enabled || currentChatId() !== chatId) continue;

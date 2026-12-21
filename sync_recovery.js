@@ -2,7 +2,7 @@
 import { getContext } from '../../../extensions.js';
 import { graph, storage } from './runtime_session.js';
 import { storeState } from './runtime_state.js';
-import { floorStamp } from './backfill.js';
+import { floorStamp } from './floor_source.js';
 import { BACKEND_BACKUP_KEY, buildBackendBackupEnvelopeAsync, graphSnapshotCounts, reattachLocalEmbeddings, resolveBestGraphSnapshot, stripEmbeddingsFromSerialized, verifiedIndexDrift } from './backend_sync.js';
 import { generateGraphUid, graphSourceChanged, graphSyncIdentity, queueHostBackup } from './graph_commit.js';
 import { recordMemoryOp, traceFlow } from './diagnostics.js';

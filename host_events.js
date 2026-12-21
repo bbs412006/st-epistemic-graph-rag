@@ -3,31 +3,33 @@ import { ASSISTANT_GENERATION_TYPES, MODULE, bindTurnConfig, clearGenerationProm
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { getContext } from '../../../extensions.js';
 import { syncHaroBridgeState } from './integration_bridge.js';
-import { abortSilentJobsForChat, drainDeferredSilentJobs, forgetPendingTurn, recordSilentFailure, rejectInline, resumeRecovery, stageSilentRecovery } from './task_recovery.js';
+import { abortSilentJobsForChat, drainDeferredSilentJobs, forgetPendingTurn, recordSilentFailure, resumeRecovery, stageSilentRecovery } from './task_recovery.js';
 import { drainDeferredAutoJudge } from './judge_queue.js';
 import { detectTransAmPresence, subscribeTransAmEvents } from './transam_bridge.js';
-import { abortActiveRerank, archiveState, buildState, floorState, jobState, panelState, promptState, scoreState, storeState } from './runtime_state.js';
-import { findRealtimeGapFloorsSync } from './backfill_tasks.js';
+import { abortActiveRerank, archiveState, buildState, floorState, jobState, panelState, promptState, storeState } from './runtime_state.js';
+import { findRealtimeGapFloorsSync } from './backfill_inspection.js';
 import { graph, storage } from './runtime_session.js';
-import { generationStats, memoryLogStore, recordMarkupReport, recordMemoryOp, reportCounts, setMemoryProgress, startGenerationTrace, stopBeforeRecall, traceFlow } from './diagnostics.js';
+import { generationStats, memoryLogStore, recordMarkupReport, recordMemoryOp, reportCounts, startGenerationTrace, stopBeforeRecall, traceFlow } from './diagnostics.js';
 import { refreshMemoryPanel } from './memory_panel.js';
 import { syncHaroFab, tryMount, updateStatus } from './sidebar.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { eventSource, event_types } from '../../../../script.js';
 import { releaseRecentGhosts, switchedOpening } from './history_window.js';
 import { filterOutgoingArchive } from './request_delivery.js';
-import { activeCardTitleForFilter, bindCurrentPersona, canReadRealtimeReply, looksLikeCardTitleLabel, pendingSilentTurn, realtimeGuard, reconcileLiveTurnSource, silentFailureMatches, silentSource, staleRevision, turnEvidence, usesTransAmCalendar } from './turn_source.js';
-import { notifyTurnWaiters, releaseForeground, resetTurnQueue, watchTurnTask } from './turn_lifecycle.js';
+import { activeCardTitleForFilter, bindCurrentPersona, canReadRealtimeReply, looksLikeCardTitleLabel, pendingSilentTurn, realtimeGuard, reconcileLiveTurnSource, silentFailureMatches, silentSource, turnEvidence, usesTransAmCalendar } from './turn_source.js';
+import { notifyTurnWaiters, releaseForeground, watchTurnTask } from './turn_lifecycle.js';
 import { ensureChatGraphSynced, syncCurrentChatGraph } from './graph_sync.js';
 import { archiveGeneratedSwipe, bindRecallReply, captureGeneratedSwipe, finishRecallReply, persistFallbackRecall, recordCompletedRecall, resolvePendingRecallTarget, settlePendingRecallFallback } from './recall_receipts.js';
 import { awaitingOpeningReply, browsingOpening, deferOpening, forgetReceipt, ingestFirstReply, isOpeningResponse, receiptKey, saveReceipt, updateOpeningReply } from './opening_turn.js';
-import { extractQueryFloorText, floorStamp, rowData } from './backfill.js';
-import { handlePlayerRevision, initFloorSwipeMap, observeChatRemovals, reconcileAttributionInChat, reconcileFloors } from './branch_sync.js';
+import { extractQueryFloorText } from './story_filter.js';
+import { floorStamp, rowData } from './floor_source.js';
+import { initFloorSwipeMap, observeChatRemovals, reconcileFloors } from './branch_sync.js';
 import { matchesTurn, realtimeEventAt } from './turn_identity.js';
-import { readTurnDeltas } from './graph_ingest.js';
+import { handleBranchEvent, handleChatChange } from './branch_events.js';
+import { reviseSelectedTurn } from './branch_revision.js';
 import { enqueueSilentTurnExtraction, parseAndApplyGraphMarkup } from './graph_extraction.js';
 import { collectUnseededParticipants, enqueueNpcLoreProfileSync, recheckRecentProfiles } from './profile_tasks.js';
-import { restoreUncoveredGhostFloors, syncGhostHiddenFloors } from './ghost_tasks.js';
+import { syncGhostHiddenFloors } from './ghost_tasks.js';
 
 export async function registerHostEvents() {
     try {
@@ -165,56 +167,7 @@ export async function registerHostEvents() {
         }
 
         if (event_types.CHAT_CHANGED) {
-            eventSource.on(event_types.CHAT_CHANGED, async () => {
-                storeState.snapshotConflict = null;
-                storeState.recoveryHistory = null;
-                storeState.blockedGraphChat = '';
-                storeState.sessionEpoch++;
-                promptState.generationEpoch++;
-                abortActiveRerank();
-                promptState.rerankLruCache?.clear();
-                scoreState.judgeLruCache?.clear();
-                storeState.published = null;
-                storeState.unsavedGraph = '';
-                buildState.deferredOpeningChatId = '';
-                resetTurnQueue();
-                if (archiveState.backfillJob) {
-                    archiveState.backfillJob.stop = true;
-                    try { archiveState.backfillJob.controller?.abort(); } catch { /* ignore */ }
-                    archiveState.backfillJob = null;
-                }
-                if (scoreState.recallJudgeJob) {
-                    scoreState.recallJudgeJob.stop = true;
-                    try { scoreState.recallJudgeJob.controller?.abort(); } catch { /* ignore */ }
-                    scoreState.recallJudgeJob = null;
-                }
-                abortSilentJobsForChat();
-                buildState.interruptedTurns.clear();
-                buildState.staleInline.clear();
-                scoreState.settledRecallLogIds.clear();
-                storeState.activeGraphChatId = '';
-                panelState.profileCache = null;
-                storeState.activeGraphRevision = 0;
-                storeState.activeGraphUpdatedAt = 0;
-                storeState.backendSyncStatus = 'idle';
-                storeState.backendSyncBytes = 0;
-                storeState.backendSyncError = '';
-                panelState.lastProbeStatus = 'idle';
-                archiveState.transamReport=null;
-                archiveState.lastBackfillDiagnostics = null;
-                archiveState.pendingTransamSync = null;
-                promptState.lastTokenBreakdown = null;
-                promptState.lastInterceptorSnapshot = null;
-                promptState.pendingRecallContext = null;
-                floorState.floorSwipeMap.clear();
-                floorState.lastChatFloorStamps = [];
-                floorState.trackedFloors = [];
-                floorState.floorWrite = null;
-                setMemoryProgress('可开始或继续当前聊天的回填');
-                clearGenerationPrompts();
-                await storeState.writeQueue;
-                await syncCurrentChatGraph();
-            });
+            eventSource.on(event_types.CHAT_CHANGED, handleChatChange);
         }
 
         const trackHandler = handler => (...args) => watchTurnTask(currentChatId(), () => handler(...args));
@@ -290,6 +243,7 @@ export async function registerHostEvents() {
                 const msg = ctx.chat[messageIndex];
                 const messageText = rowData(msg).text;
                 if (!messageText) return;
+                const replacing = floorState.floorSwipeMap.has(messageIndex);
                 captureGeneratedSwipe(capturedRecall, messageIndex, msg.swipe_id ?? 0);
                 initFloorSwipeMap(ctx.chat);
                 let needSilentFallback = false;
@@ -332,8 +286,6 @@ export async function registerHostEvents() {
                         // play. Its calendar and archive must not follow a swipe.
                         if (graph.timeAnchor?.baseFloor === 0 && graph.timeAnchor.currentFloor === 0) graph.timeAnchor = null;
                         graph.ensureBaselineTimeAnchor(liveCtx?.chat || ctx.chat, usesTransAmCalendar());
-                        const invalidated = graph.invalidateChangedSources(0, msgStamp);
-                        changed ||= Boolean(invalidated.markedEvents || invalidated.releasedCoverage);
                     }
                     const continuing = capturedRecall?.triggerType === 'continue' && capturedRecall.expectedFloor === messageIndex;
                     // Some hosts replace the tail via MESSAGE_RECEIVED alone. Do not let a
@@ -341,14 +293,10 @@ export async function registerHostEvents() {
                     if (pending || ((prior?.silent || prior?.independentReply) && matchesTurn(prior, source))) {
                         markupReport.hadDelta = true;
                     } else {
-                        const stale = staleRevision(prior, msg, source, messageText);
-                        if (stale) rejectInline(messageIndex, msg);
-                        if (!opening && prior?.floorStamp && prior.floorStamp !== source.stamp) graph.invalidateChangedSources(messageIndex, source.stamp);
-                        if (prior && (stale || (prior.swipe !== undefined && prior.swipe !== source.swipe) ||
-                            (prior.floorStamp && prior.floorStamp !== source.stamp && !readTurnDeltas(messageText).parts.length))) {
-                            graph.rollbackFloor(messageIndex,{keepVerifiedRecalls:continuing && prior.swipe === source.swipe});
-                            changed = true;
-                        }
+                        const revision = reviseSelectedTurn(liveCtx,messageIndex,'received',source,{
+                            continuing, replacing:replacing || opening
+                        });
+                        changed ||= revision.changed;
                         changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, {
                             canCommit, stamp: msgStamp, rawChat: liveCtx?.chat || ctx.chat, cardTitle: activeCardTitleForFilter(liveCtx || ctx),
                             keepVerifiedRecalls:continuing, report: markupReport
@@ -524,180 +472,12 @@ export async function registerHostEvents() {
             });
         }
 
-        if (event_types.MESSAGE_SWIPED) {
-            eventSource.on(event_types.MESSAGE_SWIPED, trackHandler(async (rawIndex) => {
-                abortActiveRerank();
-                const messageIndex = Number(rawIndex);
-                if (!Number.isInteger(messageIndex) || messageIndex < 0) return;
-                const initCtx = getContext();
-                const chatId = initCtx?.chatId;
-                if (!chatId) return;
-                if (messageIndex === 0 && deferOpening(initCtx)) return;
-                if (storeState.activeGraphChatId !== chatId) {
-                    const synced = await ensureChatGraphSynced(chatId);
-                    if (!synced) return;
-                }
-                const ctx = getContext();
-                const msg = ctx?.chat?.[messageIndex];
-                if (!msg || ctx?.chatId !== chatId || storeState.activeGraphChatId !== chatId) return;
-                if (msg.is_user) return handlePlayerRevision(ctx, messageIndex);
-                if (updateOpeningReply(ctx, messageIndex)) return;
-                traceFlow('swipe',messageIndex);
-                const previousStamp = floorState.lastChatFloorStamps[messageIndex]?.split('#',1)[0];
-                const prevSwipeId = floorState.floorSwipeMap.get(messageIndex) ?? 0;
-                const nextSwipeId = msg?.swipe_id ?? 0;
-                if (prevSwipeId === nextSwipeId && pendingSilentTurn(ctx, messageIndex)) return;
-                forgetPendingTurn(messageIndex);
-                initFloorSwipeMap(ctx.chat);
-                let needSilentSwipeRebuild = false;
-                const swipeMsgStamp = floorStamp(msg);
-                const source = silentSource(ctx, messageIndex, true);
-                const canCommit = realtimeGuard(chatId, messageIndex, swipeMsgStamp, msg.swipe_id ?? 0);
-                await enqueueGraphWrite(chatId, async () => {
-                    const affectedFloors = new Set([messageIndex]);
-                    for (const ev of graph.events.values()) {
-                        if (!ev.backfill && ev.messageId === messageIndex && Array.isArray(ev.coveredPairFloors)) {
-                            for (const pIdx of ev.coveredPairFloors) affectedFloors.add(pIdx);
-                        }
-                    }
-                    // Capture coverage before invalidating the old source. A swipe ID can be
-                    // reused, and a cancelled or deferred extraction leaves an empty snapshot.
-                    const stale = prevSwipeId === nextSwipeId &&
-                        staleRevision(realtimeEventAt(graph, messageIndex), msg, source, rowData(msg).text);
-                    if (stale) rejectInline(messageIndex, msg);
-                    // A quiet reply may carry only a directed impression, an author's edit,
-                    // or a new version of an older fact. These snapshots need a matching
-                    // source too, but must not manufacture a fact just to survive a swipe.
-                    const restored = graph.switchSwipeBranch(messageIndex, prevSwipeId, nextSwipeId, snap => {
-                        if (stale || !source || !silentFailureMatches(ctx, source, true)) return false;
-                        if (!snap.events.length) {
-                            const manual = snap.relationStamp === source.stamp && snap.relationOps?.length > 0 &&
-                                snap.relationOps.every(([, , op]) => op.source === 'manual');
-                            const recalled = snap.recallStamp === source.stamp && snap.verifiedRecalls?.length > 0;
-                            return !snap.facts.length && (manual || recalled) &&
-                                (!snap.relationOps?.length || manual) && (!snap.verifiedRecalls?.length || recalled);
-                        }
-                        const quiet = snap.events.some(([, ev]) => ev.noNewFacts && !ev.partialDelta && !ev.incompleteExtraction &&
-                            ev.reviewFilter === extractQueryFloorText(msg, currentStoryFilter()).filterSignature);
-                        return Boolean(quiet || snap.facts.length || snap.relationOps?.length || snap.personaEdges?.length || snap.verifiedRecalls?.length) &&
-                            snap.events.every(([, ev]) => matchesTurn(ev, source)) &&
-                            (snap.coveredPairs || []).every(([floor, stamp]) =>
-                                ctx.chat[floor]?.is_user && floorStamp(ctx.chat[floor]) === stamp);
-                    },previousStamp);
-                    graph.invalidateChangedSources(messageIndex, swipeMsgStamp);
-                    if (restored && getSettings().enabled) reconcileAttributionInChat(ctx, messageIndex);
-                    const swipeReport = {};
-                    if (!restored) {
-                        const rawText = rowData(msg).text;
-                        if (rawText && getSettings().enabled && canReadRealtimeReply(msg, true)) {
-                            await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { canCommit, stamp: swipeMsgStamp, rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx), report: swipeReport });
-                        }
-                        const liveSettings = getSettings();
-                        const hasSubApi = (liveSettings.summaryApi?.mode || 'tavern') !== 'tavern';
-                        const bMode = ['hybrid', 'background', 'inline'].includes(liveSettings.realtimeBuildMode) ? liveSettings.realtimeBuildMode : 'hybrid';
-                        if (!msg.is_user && !msg.is_system && liveSettings.enabled && hasSubApi && !swipeReport.hadDelta && (bMode === 'background' || bMode === 'hybrid')) {
-                            needSilentSwipeRebuild = stageSilentRecovery(source);
-                        }
-                    }
-                    recordMemoryOp(chatId, {
-                        opType: 'swipe',
-                        floor: messageIndex,
-                        title: `换页切换 · 第 ${messageIndex} 楼`,
-                        summary: `分支 ${prevSwipeId} → ${nextSwipeId}（${restored ? '恢复已有快照' : (needSilentSwipeRebuild ? '已调度后台静默重建' : `重新解析 ${swipeReport.ingestedFacts || 0} 条事实`)}）`,
-                        stats: { prevSwipeId, nextSwipeId, restored: Boolean(restored), ingestedFacts: swipeReport.ingestedFacts || 0 }
-                    });
-                    await restoreUncoveredGhostFloors(ctx, [...affectedFloors]);
-                    await persistCurrentGraph(chatId);
-                    if (panelState.mounted && currentChatId() === chatId) updateStatus();
-                });
-                if (needSilentSwipeRebuild && source) {
-                    enqueueSilentTurnExtraction(chatId, messageIndex, source.stamp, source);
-                }
-            }));
-        }
-
-        if (event_types.MESSAGE_EDITED) {
-            eventSource.on(event_types.MESSAGE_EDITED, trackHandler(async (rawIndex) => {
-                abortActiveRerank();
-                const messageIndex = Number(rawIndex);
-                if (!Number.isInteger(messageIndex) || messageIndex < 0) return;
-                const initCtx = getContext();
-                const chatId = initCtx?.chatId;
-                if (!chatId) return;
-                if (messageIndex === 0 && deferOpening(initCtx)) return;
-                if (storeState.activeGraphChatId !== chatId) {
-                    const synced = await ensureChatGraphSynced(chatId);
-                    if (!synced) return;
-                }
-                const ctx = getContext();
-                const msg = ctx?.chat?.[messageIndex];
-                if (!msg || ctx?.chatId !== chatId || storeState.activeGraphChatId !== chatId) return;
-                if (msg.is_user) return handlePlayerRevision(ctx, messageIndex);
-                if (updateOpeningReply(ctx, messageIndex)) return;
-                const source = silentSource(ctx, messageIndex, true);
-                // Folding/restoring the same selected original is not a content edit.
-                if (pendingSilentTurn(ctx, messageIndex) ||
-                    (source && matchesTurn(realtimeEventAt(graph, messageIndex), source))) return;
-                forgetPendingTurn(messageIndex);
-                initFloorSwipeMap(ctx.chat);
-                let needSilentEditRebuild = false;
-                traceFlow('edited',messageIndex);
-                const editMsgStamp = floorStamp(msg);
-                const canCommit = realtimeGuard(chatId, messageIndex, editMsgStamp, msg.swipe_id ?? 0);
-                await enqueueGraphWrite(chatId, async () => {
-                    const affectedFloors = new Set([messageIndex]);
-                    for (const ev of graph.events.values()) {
-                        if (!ev.backfill && ev.messageId === messageIndex && Array.isArray(ev.coveredPairFloors)) {
-                            for (const pIdx of ev.coveredPairFloors) affectedFloors.add(pIdx);
-                        }
-                    }
-                    const rawText = rowData(msg).text;
-                    if (staleRevision(realtimeEventAt(graph, messageIndex), msg, source, rawText)) rejectInline(messageIndex, msg);
-                    graph.invalidateChangedSources(messageIndex, editMsgStamp);
-                    graph.rollbackFloor(messageIndex,{keepManualRelations:true});
-                    const editReport = {};
-                    if (rawText && getSettings().enabled && canReadRealtimeReply(msg, true)) {
-                        await parseAndApplyGraphMarkup(rawText, messageIndex, graph, { canCommit, stamp: editMsgStamp, rawChat: ctx.chat, cardTitle: activeCardTitleForFilter(ctx), report: editReport });
-                    }
-                    const liveSettings = getSettings();
-                    const hasSubApi = (liveSettings.summaryApi?.mode || 'tavern') !== 'tavern';
-                    const bMode = ['hybrid', 'background', 'inline'].includes(liveSettings.realtimeBuildMode) ? liveSettings.realtimeBuildMode : 'hybrid';
-                    if (!msg.is_user && !msg.is_system && liveSettings.enabled && hasSubApi && !editReport.hadDelta && (bMode === 'background' || bMode === 'hybrid')) {
-                        needSilentEditRebuild = stageSilentRecovery(source);
-                    }
-                    recordMemoryOp(chatId, {
-                        opType: 'edit_floor',
-                        floor: messageIndex,
-                        title: `编辑楼层 · 第 ${messageIndex} 楼`,
-                        summary: needSilentEditRebuild
-                            ? '已回滚旧图谱并调度后台静默重建'
-                            : `已回滚旧图谱并重新解析（写入 ${editReport.ingestedFacts || 0} 条事实）`,
-                        stats: { ingestedFacts: editReport.ingestedFacts || 0 }
-                    });
-                    await restoreUncoveredGhostFloors(ctx, [...affectedFloors]);
-                    await persistCurrentGraph(chatId);
-                    if (panelState.mounted && currentChatId() === chatId) updateStatus();
-                });
-                if (needSilentEditRebuild && source) {
-                    enqueueSilentTurnExtraction(chatId, messageIndex, source.stamp, source);
-                }
-            }));
-        }
-
-        if (event_types.MESSAGE_DELETED) {
-            eventSource.on(event_types.MESSAGE_DELETED, trackHandler(async (arg) => {
-                abortActiveRerank();
-                const initCtx = getContext();
-                const chatId = initCtx?.chatId;
-                if (!chatId) return;
-                if (storeState.activeGraphChatId !== chatId) {
-                    const synced = await ensureChatGraphSynced(chatId);
-                    if (!synced) return;
-                }
-                const ctx = getContext();
-                if (!ctx || ctx.chatId !== chatId || storeState.activeGraphChatId !== chatId || !Array.isArray(ctx.chat)) return;
-                await reconcileFloors(ctx, true, arg);
-            }));
+        for (const [event, kind] of [
+            [event_types.MESSAGE_SWIPED, 'swipe'],
+            [event_types.MESSAGE_EDITED, 'edit'],
+            [event_types.MESSAGE_DELETED, 'delete']
+        ]) {
+            if (event) eventSource.on(event, trackHandler(arg => handleBranchEvent(kind,arg)));
         }
 
         if (event_types.CHAT_DELETED) {

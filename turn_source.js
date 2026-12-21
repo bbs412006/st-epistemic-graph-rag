@@ -1,6 +1,7 @@
 // Haro runtime · Persona, message, selected response and story evidence identity.
 import { GRAPH_BLOCKS_RE, GRAPH_END_RE, detectTransAmPresence } from './transam_bridge.js';
-import { extractQueryFloorText, floorStamp, hasManualHideMark, rowData } from './backfill.js';
+import { extractQueryFloorText } from './story_filter.js';
+import { floorStamp, hasManualHideMark, rowData } from './floor_source.js';
 import { GHOST_HIDE_META_KEY } from './ghost_hide.js';
 import { pairedPlayer } from './turn_identity.js';
 import { clearGenerationPrompts, currentStoryFilter, getSettings } from './runtime_config.js';

@@ -1,4 +1,6 @@
 import { runtimeSource } from './experience/runtime_source.mjs';
+import { bootHarness } from './host_fixture.mjs';
+import { floorStamp } from '../floor_source.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { applyCommitmentChanges } from '../commitment_extraction.js';
@@ -309,6 +311,28 @@ async function testP2AndP3CoreEngineFixes() {
     assert.notEqual(idA, idB, '#34: 高密度同楼层不同事实批次必须拥有不同章节 ID');
 }
 
+// Check the requested recovery, not the names of the former per-event flags.
+async function testRevisionRebuilds() {
+    for (const event of ['message_edited','message_swiped']) {
+        const chat = [{name:'林舟',is_user:true,mes:'下一站呢？'},
+            {name:'沈星',is_user:false,mes:'船停在码头。',swipe_id:0}];
+        const {ctx,handlers,idxSandbox:env} = await bootHarness({chat,withBridge:false});
+        Object.assign(ctx,{async saveMetadata(){},async saveChat(){}});
+        Object.assign(env.getSettings(),{realtimeBuildMode:'background',autoSeedProfileFromLore:false,
+            autoHideCoveredFloors:false});
+        const jobs = [];
+        env.enqueueSilentTurnExtraction = (id,floor,stamp,source) => jobs.push([id,floor,stamp,source.swipe]);
+        const swipe = event === 'message_swiped' ? 1 : 0;
+        chat[1] = {...chat[1],mes:'沈星把船票递给了林舟。',swipe_id:swipe};
+        await handlers.get(event)(1);
+        assert.deepEqual(jobs,[[ctx.chatId,1,floorStamp(chat[1]),swipe]],'#8: 当前候选只调度一次后台重建');
+        env.getSettings().realtimeBuildMode = 'inline';
+        chat[1] = {...chat[1],mes:'沈星收起了船票。',swipe_id:swipe+Number(event==='message_swiped')};
+        await handlers.get(event)(1);
+        assert.equal(jobs.length,1,'#8: 仅内联模式不应调度后台重建');
+    }
+}
+
 function testRemainingContracts() {
     // #11: 双轨抽取规则契约对齐
     const silentMsgs = buildSilentTurnExtractionMessages({ floor: 5, assistantText: '测试正文' });
@@ -318,7 +342,6 @@ function testRemainingContracts() {
 
     // #7, #8, #9, #10, #12, #16, #17, #18, #27 in index.js
     assert.ok(indexSrc.includes('!markupReport.hadDelta && (bMode === \'background\' || bMode === \'hybrid\')'), '#7: background 模式有内联 delta 时不再重复后台抽取');
-    assert.ok(indexSrc.includes('needSilentSwipeRebuild') && indexSrc.includes('needSilentEditRebuild'), '#8: 编辑与未缓存换页支持后台模式重建');
     assert.ok(indexSrc.includes('overrideCoveredFloors: exactCoveredFloors'), '#9: 静默抽取按精确完整送审楼层写覆盖戳');
     assert.ok(indexSrc.includes('deferredSilentJobs.set(key') && indexSrc.includes('drainDeferredSilentJobs()'), '#10: 遇忙延迟重试静默建图');
     assert.ok(indexSrc.includes('collectUnseededParticipants('), '#12: 世界书建档按实际登场 participants 触发');
@@ -336,6 +359,7 @@ function testRemainingContracts() {
 async function main() {
     await testP1Fixes();
     await testP2AndP3CoreEngineFixes();
+    await testRevisionRebuilds();
     testRemainingContracts();
     console.log('✅ v1.0 Codex 35 项审查修复回归测试全部通过！');
 }

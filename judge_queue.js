@@ -4,7 +4,7 @@ import { refreshMemoryPanel } from './memory_panel.js';
 import { logFloorStamp, memoryLogStore, recordMemoryOp, traceApiCall, traceFlow } from './diagnostics.js';
 import { analysisRoute, currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';
 import { canReadRealtimeReply } from './turn_source.js';
-import { extractQueryFloorText } from './backfill.js';
+import { extractQueryFloorText } from './story_filter.js';
 import { judgePrefix } from './turn_identity.js';
 import { beginManualJob, finishManualJob, backgroundSuspended, boundedTurnWait, judgeDeferred, notifyTurnWaiters, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
 import { drainDeferredSilentJobs, inheritPaused } from './task_recovery.js';

@@ -1,0 +1,142 @@
+// Haro runtime · Run a manual one-person repair using the same commit guards as backfill.
+import { planSources } from './backfill_sources.js';
+import { summaryBook } from './floor_source.js';
+import { buildRoute, currentChatId, currentStoryFilter, getSettings } from './runtime_config.js';
+import { archiveState, jobState, panelState, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { recordMemoryOp, setMemoryProgress, traceApiCall } from './diagnostics.js';
+import { getContext } from '../../../extensions.js';
+import { detectTransAmPresence } from './transam_bridge.js';
+import { reconcileFloors } from './branch_sync.js';
+import { graph } from './runtime_session.js';
+import { beginManualJob, finishManualJob, rubyBusy } from './turn_lifecycle.js';
+import { syncHaroBridgeState } from './integration_bridge.js';
+import { buildBackfillSystemPrompt, generateSummary } from './provider_api.js';
+import { captureBackfillBatch, detachedBackfillGraph, saveBackfill } from './backfill_commit.js';
+import { drainDeferredSilentJobs } from './task_recovery.js';
+import { refreshMemoryPanel } from './memory_panel.js';
+import { drainDeferredAutoJudge } from './judge_queue.js';
+import { applyNpcRepair, buildNpcRepairPrompt, chooseNpcRepairSources, decodeNpcRepair, npcRepairRules } from './npc_repair.js';
+import { changedMemorySource, readBackfillBook } from './backfill_inspection.js';
+import { retireBackfillEvents } from './backfill_stage.js';
+
+export async function startNpcRepair(npcId, mode='smart') {
+    if (archiveState.backfillJob || jobState.turnTasks.size || rubyBusy(currentChatId()) || scoreState.recallJudgeJob) throw Error('请先结束当前记忆任务或分析');
+    const ctx=getContext(), chatId=ctx?.chatId, rows=ctx?.chat, epoch=storeState.sessionEpoch;
+    const target=graph.resolveNpcId(npcId), route=buildRoute();
+    if(!chatId||chatId!==storeState.activeGraphChatId||!Array.isArray(ctx.chat)||!graph.npcs.has(target)) throw Error('请先打开聊天并选择人物');
+    if(!['smart','full'].includes(mode)) throw Error('无效补缺范围');
+    if (detectTransAmPresence(ctx, globalThis).busy) throw Error('三红大总结正在运行，请稍后再执行单人物补缺');
+    const removal = reconcileFloors(ctx);
+    if (removal) await removal;
+    if (archiveState.backfillJob || chatId !== currentChatId() || chatId !== storeState.activeGraphChatId) throw Error('聊天或当前记忆任务已切换');
+    const controller=typeof AbortController==='function'?new AbortController():null;
+    const bookName=summaryBook(ctx), settings=getSettings(), filter=currentStoryFilter(settings);
+    const config={...settings.summaryApi};
+    const active=()=>storeState.sessionEpoch===epoch && getContext()?.chat===rows &&
+        route===buildRoute() && archiveState.backfillJob===job && !job.stop &&
+        currentChatId()===chatId && storeState.activeGraphChatId===chatId;
+    const progress=message=>{if(archiveState.backfillJob===job&&currentChatId()===chatId)setMemoryProgress(message);};
+    const total={added:0,reused:0,duplicates:0,rejected:0,scanned:0,sources:0};
+    async function readSources(checkpoint) {
+        const live=getContext();
+        if(!active()||summaryBook(live)!==bookName) throw Error('聊天或总结书已切换');
+        const book=await readBackfillBook(live,bookName,controller?.signal);
+        if(!active() || summaryBook(getContext())!==bookName ||
+            JSON.stringify(currentStoryFilter())!==JSON.stringify(filter)) throw Error('补缺已停止或聊天及来源已变化');
+        if(bookName&&!book)throw Error('无法读取当前聊天总结书');
+        checkpoint?.watchBook(book);
+        const current = getContext();
+        const sources = planSources(current,bookName,book,false,{tailReserve:0,storyFilter:filter,rawFirst:true});
+        for (const source of sources) {
+            if (!source.book) source.swipe = current.chat[source.refs[0][0]]?.swipe_id ?? 0;
+        }
+        return sources;
+    }
+    const job=beginManualJob('repair',{chatId,stop:false,controller,npcId:target,kind:'npcRepair'});
+    try {
+        syncHaroBridgeState();
+        progress('正在寻找「'+target+'」的历史记忆来源…');
+        const all=await readSources();
+        // Offline edits may remove a character from the text entirely.
+        // Retire invalid evidence before choosing sources or sending alreadyKnown.
+        const obsolete = new Set();
+        for (const [id,event] of graph.events) {
+            const source = event.npcRepair || event.backfill;
+            if (source && !source.sourceDeleted && changedMemorySource(source,ctx.chat)) obsolete.add(id);
+        }
+        if (obsolete.size) {
+            const checkpoint=captureBackfillBatch(ctx,active);
+            const staged=await detachedBackfillGraph(checkpoint);
+            retireBackfillEvents(staged,obsolete);
+            staged.rebuildDerivedIndexes();
+            await saveBackfill(checkpoint,staged);
+        }
+        if (!active()) throw Error('人物补缺来源或接口已变化');
+        const sources=chooseNpcRepairSources(all,graph,target,mode);
+        total.sources=sources.length;
+        if(!sources.length) {
+            progress('「'+target+'」未找到候选来源；可尝试完整扫描或补充人物别名');
+            return total;
+        }
+        for(let offset=0;offset<sources.length&&active();) {
+            const batch=[sources[offset++]];
+            if(offset<sources.length&&batch[0].text.length+sources[offset].text.length<=7000)batch.push(sources[offset++]);
+            progress('「'+target+'」智能补缺 '+total.scanned+'/'+sources.length+' · 新增 '+total.added+' · 补授 '+total.reused);
+            const taInfo = detectTransAmPresence(ctx, globalThis);
+            const sys = buildBackfillSystemPrompt(npcRepairRules, {
+                mode: config.mode, customSystemPrefix: config.customSystemPrefix, kernelDetected: taInfo.kernel.active
+            });
+            const legacyKernelHeader = taInfo.kernel.active && !taInfo.patched && (config.mode === 'tavern' || config.mode === 'profile');
+            const checkpoint=captureBackfillBatch(ctx,active);
+            const raw=await traceApiCall('单人物补缺',ctx,diagnostics=>generateSummary(config,{
+                systemPrompt:sys,prompt:buildNpcRepairPrompt(graph,target,batch,{legacyKernelHeader}),
+                diagnostics,graphBuild:true,signal:controller?.signal,timeoutMs:300000
+            },ctx),batch[0]?.refs?.[0]?.[0]);
+            if(!active())break;
+            const decoded=decodeNpcRepair(raw,batch,graph.npcs.get(target),getContext()?.chat);
+            const latest=await readSources(checkpoint);
+            const latestByKey=new Map(latest.map(s=>[s.key,s]));
+            if (batch.some(source=>{
+                const cur=latestByKey.get(source.key);
+                return !cur || cur.stamp!==source.stamp || cur.swipe!==source.swipe ||
+                    JSON.stringify(cur.refs)!==JSON.stringify(source.refs);
+            })) throw Error('剧情来源已编辑、删楼或换页，请重新补缺');
+            const staged=await detachedBackfillGraph(checkpoint);
+            const applied=await applyNpcRepair(staged,target,decoded);
+            if(!active())break;
+            checkpoint.check();
+            if(applied.added || applied.reused) await saveBackfill(checkpoint,staged);
+            for(const key of ['added','reused','duplicates','rejected'])total[key]+=applied[key];
+            total.scanned+=batch.length;
+            if(active()&&panelState.mounted)uiHooks.updateStatus();
+        }
+        if (!active() && !job.stop) throw Error('人物补缺来源或接口已变化，请重新核对');
+        progress('「'+target+'」'+(job.stop?'已停止':'补缺完成')+' · 扫描 '+total.scanned+'/'+total.sources+' · 新增 '+total.added+' · 补授 '+total.reused+' · 跳过重复 '+total.duplicates+' · 依据不足 '+total.rejected);
+        if (total.scanned > 0) {
+            recordMemoryOp(chatId, {
+                opType: 'npc_repair',
+                title: `单人物补缺 · ${target}${job.stop ? '（已停止）' : ''}`,
+                summary: `扫描 ${total.scanned}/${total.sources} 来源 · 新增 ${total.added} · 补授 ${total.reused} · 跳过重复 ${total.duplicates}`,
+                stats: { ...total, target, mode }
+            });
+        }
+        return total;
+    }catch(err){
+        if (!job.stop && currentChatId()===chatId && route!==buildRoute()) {
+            progress('「'+target+'」补缺暂停，接口已变化 · 已保存 '+(total.added+total.reused)+' 条');
+            throw Error('人物补缺接口已变化，请重新核对后再执行');
+        }
+        if(job.stop||!active()) {
+            progress('「'+target+'」补缺已停止 · 已保存 '+(total.added+total.reused)+' 条');
+            return total;
+        }
+        progress('「'+target+'」补缺暂停：'+(err?.message||String(err))+' · 已保存 '+(total.added+total.reused)+' 条');
+        throw err;
+    }finally{
+        finishManualJob(job);
+        syncHaroBridgeState();
+        refreshMemoryPanel();uiHooks.syncHaroFab();
+        drainDeferredSilentJobs();
+        drainDeferredAutoJudge();
+    }
+}

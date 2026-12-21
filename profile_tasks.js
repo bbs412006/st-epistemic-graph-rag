@@ -10,7 +10,8 @@ import { recordMemoryOp, setTurnActivity, traceApiCall, traceFlow } from './diag
 import { backgroundSuspended, boundedTurnWait, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { looksLikeCardTitleLabel, reconcileLiveTurnSource, silentSource, turnEvidence } from './turn_source.js';
-import { extractQueryFloorText, floorStamp, rowData, summaryBook } from './backfill.js';
+import { extractQueryFloorText } from './story_filter.js';
+import { floorStamp, rowData, summaryBook } from './floor_source.js';
 import { buildLoreProfileMessages, collectCharacterLoreEntries, heuristicExtractProfileFromLore, matchLoreEntriesForNpc, parseLoreProfileResponse, resolveLorePlaceholders } from './lore_profile_sync.js';
 import { inheritPaused } from './task_recovery.js';
 import { matchesTurn, realtimeEventAt } from './turn_identity.js';

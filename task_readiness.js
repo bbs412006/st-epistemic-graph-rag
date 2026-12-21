@@ -6,7 +6,7 @@ import { scoreHooks, profileHooks, archiveState, buildState, floorState, jobStat
 import { browsingOpening, isCardOpening } from './opening_turn.js';
 import { prepareFloors, reconcileFloors } from './branch_sync.js';
 import { resolveActiveNpc } from './writing_context.js';
-import { floorStamp } from './backfill.js';
+import { floorStamp } from './floor_source.js';
 import { logFloorStamp } from './diagnostics.js';
 import { realtimeEventAt } from './turn_identity.js';
 import { pendingSilentTurn, silentFailureMatches } from './turn_source.js';

@@ -1,4 +1,6 @@
-import {archiveEvidenceLocator, extractJsonPayload, explicitlyUnheard, includesQuote, npcGrantVerifier} from './backfill.js';
+import { archiveEvidenceLocator, explicitlyUnheard, npcGrantVerifier } from './backfill_evidence.js';
+import { extractJsonPayload } from './model_json.js';
+import { includesQuote } from './quote_match.js';
 import {forgottenPassages, visibleKnowledge} from './memory_equivalence.js';
 
 const canonical = value => String(value??'').normalize('NFKC').toLowerCase().replace(/[\s。！？；，、,.!?;:：]+/g,'');

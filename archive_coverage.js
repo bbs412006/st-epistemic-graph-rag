@@ -1,0 +1,275 @@
+// Determine which archive floors still require work, and which can hand off to Haro.
+import { TRANSAM_BIG_SUMMARY_KEY as META } from './transam_bridge.js';
+import { splitSource, buildRawFloorSource, invalidStoryFilterError, backfillAttemptId, resolveBackfillUnit,
+    formatBackfillSkipSummary } from './backfill_sources.js';
+import { buildFloorCoverageIndex, reviewRealtime, completeBackfillUnit, completeRawFloor, rawPartStatuses,
+    replyStatus, settledUnit, floorStatusLists, backfillUnitStatus } from './floor_coverage.js';
+import { floorStamp, hasManualHideMark, summaryBook } from './floor_source.js';
+import { bookSources } from './archive_sources.js';
+import { compileBackfillStoryFilter } from './story_filter.js';
+import { projectThreads } from './narrative_threads.js';
+
+export function assessTransamSourceCoverage(source, bookName, graph, chat = [], { requireKnowledge = true, index = null, storyFilter = null } = {}) {
+    const units = splitSource(source, bookName);
+    const idx = index || buildFloorCoverageIndex(graph, { requireKnowledge });
+    const branch = reviewRealtime(graph, chat, idx, storyFilter);
+    const { compiled, floors, empty } = branch;
+    const backfillConvertedUnits = units.filter(unit => completeBackfillUnit(graph, unit, idx)).length;
+    const backfillPartialUnits = units.filter(s => {
+        const r = graph?.events?.get(s.key)?.backfill;
+        return r?.stamp === s.stamp && r.usable && !r.sourceDeleted && r.archiveComplete === false;
+    }).length;
+    const archiveComplete = units.length > 0 && backfillConvertedUnits === units.length;
+    const refs = source?.refs || [];
+    const missingRefs = [];
+    const emptyRealtimeFloors = [], filteredFloors = [];
+    const states = new Map();
+    let needsOriginal = false;
+    // Inputs bind an archive to its original turn, but are not independent
+    // extraction targets. Never turn an input-only source into evidence by
+    // vacuous coverage of an empty set of replies.
+    let unverifiedInput = false;
+    for (const [floor, stamp] of refs) {
+        const msg = chat?.[floor];
+        if (!msg || stamp !== floorStamp(msg)) {
+            missingRefs.push([floor, stamp]);
+            continue;
+        }
+        if (msg.is_user) {
+            if (!floors.has(floor) && !completeRawFloor(floor, msg, stamp, graph, idx, compiled)) unverifiedInput = true;
+            continue;
+        }
+        const parts = floors.has(floor) ? [] : rawPartStatuses(floor, msg, stamp, graph, idx, compiled);
+        const state = replyStatus(branch, floor, parts);
+        states.set(floor, state);
+        if (settledUnit(state)) {
+            // Even one quiet part means we lack evidence to discard the summary.
+            if (state !== 'completed' || parts.some(part => part !== 'completed')) needsOriginal = true;
+            continue;
+        }
+        // The summary itself can be retired after it was converted, but its
+        // one fact cannot be used as proof of every available original floor.
+        if (archiveComplete || compiled.configured || hasManualHideMark(msg)) {
+            const raw = buildRawFloorSource(floor, msg, stamp, compiled);
+            if (archiveComplete && !raw.ok) {
+                states.delete(floor);
+                continue;
+            }
+            // Keep misses inspectable during manual diagnosis without
+            // advertising excluded text as an actionable gap in a new batch.
+            if (hasManualHideMark(msg) || raw.reason === 'invalid_filter' ||
+                (compiled.configured && raw.reason === 'filtered_empty')) {
+                states.delete(floor);
+                filteredFloors.push(floor);
+            }
+        }
+        if (empty.has(floor)) emptyRealtimeFloors.push(floor);
+        missingRefs.push([floor, stamp]);
+    }
+    const inputOnly = unverifiedInput && !archiveComplete && !missingRefs.length &&
+        refs.every(([floor]) => chat[floor]?.is_user);
+    const allFloors = !inputOnly && refs.length > 0 && missingRefs.length === 0;
+    const realtime = allFloors && !archiveComplete && !needsOriginal;
+    const reviewed = allFloors && !archiveComplete && needsOriginal;
+    return {
+        status: inputOnly ? 'input_only' : archiveComplete ? 'backfill_converted' : realtime ? 'realtime_covered' :
+            reviewed ? 'no_new_facts' : backfillPartialUnits > 0 ? 'partial' : 'pending',
+        complete: archiveComplete || realtime,
+        unitsCount: units.length,
+        backfillConvertedUnits: realtime ? 0 : backfillConvertedUnits,
+        backfillPartialUnits: realtime ? 0 : backfillPartialUnits,
+        realtimeCoveredUnits: realtime ? units.length : 0,
+        missingRefs,
+        filteredFloors,
+        ...floorStatusLists(states),
+        emptyRealtimeFloors
+    };
+}
+
+export function assessFloorsRealtimeCoverage(floors, chat, graph, { requireKnowledge = true, storyFilter = null } = {}) {
+    if (!Array.isArray(floors) || !floors.length || !Array.isArray(chat) || !graph) {
+        return { covered: false, gapFloors: Array.isArray(floors) ? [...floors] : [], emptyRealtimeFloors: [] };
+    }
+    const invalidFloors = [];
+    const refs = [];
+    for (const fl of floors) {
+        if (!Number.isInteger(fl) || fl < 0 || fl >= chat.length || !chat[fl]) {
+            invalidFloors.push(fl);
+        } else {
+            refs.push([fl, floorStamp(chat[fl])]);
+        }
+    }
+    if (!refs.length) {
+        return { covered: false, gapFloors: invalidFloors, emptyRealtimeFloors: [] };
+    }
+    const cov = assessTransamSourceCoverage(
+        { key: '__realtime_batch__', refs, text: '' },
+        '',
+        graph,
+        chat,
+        { requireKnowledge, storyFilter }
+    );
+    const gapSet = new Set(invalidFloors);
+    const filtered = new Set(cov.filteredFloors);
+    for (const [fl] of cov.missingRefs) if (!filtered.has(fl)) gapSet.add(fl);
+    return {
+        inputOnly: !invalidFloors.length && cov.status === 'input_only',
+        filteredOnly: !gapSet.size && filtered.size > 0,
+        reviewed: !invalidFloors.length && cov.status === 'no_new_facts',
+        completedFloors: cov.completedFloors,
+        noFactsFloors: cov.noFactsFloors,
+        ...(cov.profileOnlyFloors && {profileOnlyFloors:cov.profileOnlyFloors}),
+        ...(cov.worldOnlyFloors && { worldOnlyFloors: cov.worldOnlyFloors }),
+        partialFloors: cov.partialFloors,
+        unbuiltFloors: cov.unbuiltFloors,
+        covered: invalidFloors.length === 0 && cov.complete,
+        gapFloors: [...gapSet].sort((a, b) => a - b),
+        emptyRealtimeFloors: cov.emptyRealtimeFloors || []
+    };
+}
+
+/**
+ * 每楼优先补原文。一个来源为空或已尝试，不应挤掉同批其他可读原文。
+ * 本轮已尝试的分片不再请求，下次同步可重试未完成或已失效的回执。
+ */
+export function planTransamGapSources(ctx, bookName, book, graph, {
+    storyFilter = null, requireKnowledge = true, diagnostics = null, attemptedKeys = new Set(), index = null
+} = {}) {
+    if (!bookName || bookName !== summaryBook(ctx) || !book) return [];
+    const valid = bookSources(bookName, book, ctx.chat);
+    if (!valid.length) return [];
+
+    const idx = index || buildFloorCoverageIndex(graph, { requireKnowledge });
+    const compiledFilter = compileBackfillStoryFilter(storyFilter);
+    if (!compiledFilter.valid) throw invalidStoryFilterError(compiledFilter);
+
+    const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+    const planned = new Map();
+    // Different entries in the same batch can cite the same floor.
+    const rawByFloor = new Map();
+    const eligible = unit => !attemptedKeys.has(unit.key) && !attemptedKeys.has(backfillAttemptId(unit)) &&
+        !settledUnit(backfillUnitStatus(graph, unit, idx));
+    for (const source of valid) {
+        const cov = assessTransamSourceCoverage(source, bookName, graph, chat, { requireKnowledge, index: idx, storyFilter });
+        if (!cov.missingRefs.length) continue;
+        let hasRaw = false;
+        let fallback = false;
+        let excluded = false;
+        for (const [floor, stamp] of cov.missingRefs) {
+            if (!rawByFloor.has(floor)) {
+                rawByFloor.set(floor, buildRawFloorSource(floor, chat[floor], stamp, compiledFilter, diagnostics));
+            }
+            const raw = rawByFloor.get(floor);
+            if (!raw.ok) {
+                // A summary cannot be split into verified per-floor fragments.
+                // A single intentional exclusion disallows that whole fallback.
+                if (raw.reason === 'filtered_empty' && compiledFilter.configured) excluded = true;
+                else fallback = true;
+                continue;
+            }
+            let scheduled = false;
+            for (const part of splitSource(raw.source, '')) {
+                const unit = resolveBackfillUnit(graph, { ...part, swipe: chat[floor].swipe_id ?? 0 }, idx);
+                if (!eligible(unit)) continue;
+                planned.set(unit.key, unit);
+                scheduled = true;
+            }
+            if (scheduled) hasRaw = true;
+            else fallback = true;
+        }
+        if (!hasRaw && fallback && !excluded && !cov.complete) {
+            for (const unit of splitSource(source, bookName)) {
+                if (eligible(unit)) planned.set(unit.key, unit);
+            }
+        }
+    }
+    if (diagnostics) diagnostics.summary = formatBackfillSkipSummary(diagnostics);
+    return [...planned.values()].filter(s => s.text.trim()).sort((a, b) => a.refs[0][0] - b.refs[0][0]);
+}
+
+export function openGraphThreads(graph, atFloor = Infinity) {
+    const isSourceDeletedFact = f => { const ev = graph.events?.get(f?.eventId); return Boolean(ev?.backfill?.sourceDeleted || ev?.npcRepair?.sourceDeleted); };
+    const threadFacts = [];
+    for (const fact of graph.facts?.values() || []) {
+        if (fact.narrative && fact.messageId <= atFloor && !isSourceDeletedFact(fact)) threadFacts.push({fact});
+    }
+    const {heads} = projectThreads(graph, threadFacts);
+    return [...heads.values()].filter(t => t.status !== 'resolved' &&
+        !graph.facts.get(t.factId)?.supersededBy);
+}
+
+export function inspectTransamArchive(ctx, name, book, graph, { haroFollowups = false, requireKnowledge = true, storyFilter = null } = {}) {
+    const valid = bookSources(name, book, ctx.chat);
+    const units = valid.flatMap(s => splitSource(s, name));
+    const keys = new Map(units.map(s => [s.key, s.stamp]));
+    const idx = buildFloorCoverageIndex(graph, { requireKnowledge });
+    const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+
+    let backfillConverted = 0;
+    let realtimeCovered = 0;
+    let inputOnlyUnits = 0;
+    let noFactsUnits = 0;
+    const states = new Map();
+    let partial = 0;
+    const gapFloorSet = new Set();
+    const emptyRealtimeSet = new Set();
+
+    for (const source of valid) {
+        const cov = assessTransamSourceCoverage(source, name, graph, chat, { requireKnowledge, index: idx, storyFilter });
+        for (const status of ['completed', 'noFacts', 'worldOnly', 'profileOnly', 'partial', 'unbuilt']) {
+            for (const floor of cov[status + 'Floors'] || []) states.set(floor, status);
+        }
+        if (cov.status === 'input_only') {
+            inputOnlyUnits += cov.unitsCount;
+        } else if (cov.status === 'no_new_facts') {
+            noFactsUnits += cov.unitsCount;
+        } else if (cov.status === 'backfill_converted') {
+            backfillConverted += cov.unitsCount;
+        } else if (cov.status === 'realtime_covered') {
+            realtimeCovered += cov.unitsCount;
+        } else {
+            backfillConverted += cov.backfillConvertedUnits;
+            partial += cov.backfillPartialUnits;
+        }
+        for (const [fl] of cov.missingRefs) gapFloorSet.add(fl);
+        for (const fl of cov.emptyRealtimeFloors) emptyRealtimeSet.add(fl);
+    }
+
+    const converted = backfillConverted + realtimeCovered;
+    const pending = Math.max(0, units.length - inputOnlyUnits - noFactsUnits - converted - partial);
+    const gapFloors = [...gapFloorSet].sort((a, b) => a - b);
+    const emptyRealtimeFloors = [...emptyRealtimeSet].sort((a, b) => a - b);
+
+    // Retired records remain inspectable for audit, but are not work for the
+    // present book. Otherwise an old invalidation blocks all future batches.
+    const stale = [...graph.events.values()].filter(e => e.backfill?.book === name && !e.backfill.sourceDeleted && keys.get(e.id) !== e.backfill.stamp);
+    const staleRepair = [...graph.events.values()].filter(e => e.npcRepair?.sourceKind === 'summary' && !e.npcRepair.sourceDeleted && keys.get(e.npcRepair.sourceKey) !== e.npcRepair.stamp);
+    const entries = Object.values(book?.entries || {});
+    const ledger = haroFollowups ? [] : entries.filter(e => e.extra?.[META]?.isPending && typeof e.content === 'string').map(e => e.content.slice(0, 2000)).slice(0, 20);
+    const pendingThreads = openGraphThreads(graph).slice(0, 50);
+    const norm = s => String(s || '').replace(/\s+/g, '').toLowerCase();
+    const overlaps = pendingThreads.filter(t => ledger.some(line => norm(line).includes(norm(t.key)) || norm(line).includes(norm(t.content)))).map(t => t.key);
+    const verifiedBatches = [...new Set(valid.flatMap(s => Array.isArray(s.contributingBatches) ? s.contributingBatches : []).filter(Boolean))];
+    return {
+        book: name,
+        validSources: valid.length,
+        verifiedBatches,
+        units: units.length - inputOnlyUnits,
+        inputOnlyUnits,
+        noFactsUnits,
+        ...floorStatusLists(states),
+        converted,
+        backfillConverted,
+        realtimeCovered,
+        pending,
+        gapFloors,
+        emptyRealtimeFloors,
+        stale: stale.length,
+        stalePersonalRepair: staleRepair.length,
+        partial,
+        ledger,
+        openThreads: pendingThreads,
+        possibleOverlap: overlaps,
+        note: haroFollowups ? '约定与伏笔由哈啰管理，旧未决清单保留在原书。' : '作者视角诊断，未注入角色提示；伏笔匹配仅为字面线索，不自动改写三红数据。'
+    };
+}

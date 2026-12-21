@@ -1,5 +1,14 @@
 // Haro runtime · Real-time extraction, evidence checks, repair and inline ingestion.
-import { factRankingRule, applyTurnPatch, backfillTrackingHint, describeAssistantStoryBody, extractJsonPayload, extractQueryFloorText, findQuoteSpan, floorStamp, includesQuote, mergeTurnResponses, readTransAmCalendar, repairTurnReferences, reviewTurn, rowData, splitTurnSources, supportedPersonaGrant, turnContinuityHint, visibleGraphMarkup } from './backfill.js';
+import { factRankingRule, backfillTrackingHint } from './extraction_rules.js';
+import { applyTurnPatch } from './turn_patch.js';
+import { describeAssistantStoryBody, extractQueryFloorText, readTransAmCalendar, visibleGraphMarkup } from './story_filter.js';
+import { extractJsonPayload } from './model_json.js';
+import { findQuoteSpan, includesQuote } from './quote_match.js';
+import { floorStamp, rowData } from './floor_source.js';
+import { mergeTurnResponses, splitTurnSources } from './turn_chunks.js';
+import { repairTurnReferences, turnContinuityHint } from './turn_local.js';
+import { reviewTurn } from './turn_review.js';
+import { supportedPersonaGrant } from './backfill_evidence.js';
 import { GRAPH_BLOCKS_RE, GRAPH_OPEN_RE, detectTransAmPresence, restoreTransAmLabels } from './transam_bridge.js';
 import { activeCardTitleForFilter, bindCurrentPersona, canReadRealtimeReply, inlineSignature, looksLikeCardTitleLabel, pendingSilentTurn, proseSignature, reconcileLiveTurnSource, silentSource, turnEvidence, usesTransAmCalendar } from './turn_source.js';
 import { MODULE, bindTurnConfig, buildRoute, changedTurnConfig, currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';

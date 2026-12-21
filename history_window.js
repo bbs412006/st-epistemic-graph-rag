@@ -7,7 +7,8 @@ import { GRAPH_BLOCKS_RE, detectTransAmPresence, normalizeTransAmStoryMarkup, st
 import { restoreRecentHaroHiddenFloors } from './ghost_hide.js';
 import { setDomMessageGhost } from './ghost_tasks.js';
 import { graph } from './runtime_session.js';
-import { floorStamp, outgoingText, replaceOutgoingText, rowData } from './backfill.js';
+import { floorStamp, rowData } from './floor_source.js';
+import { outgoingText, replaceOutgoingText } from './outgoing_text.js';
 import { prepareWriterMarkup, resolveActiveNpc, resolveLatestObservedPresence, resolveSceneNpcs, writingPerspective } from './writing_context.js';
 
 // Recent narrative is visible to the writer. It never grants knowledge to an NPC.

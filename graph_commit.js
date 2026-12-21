@@ -6,7 +6,7 @@ import { getContext } from '../../../extensions.js';
 import { boundedTurnWait, notifyTurnWaiters } from './turn_lifecycle.js';
 import { nowMs, traceFlow } from './diagnostics.js';
 import { BACKEND_BACKUP_KEY, buildBackendBackupEnvelopeAsync, graphSnapshotCounts, resolveBestGraphSnapshot } from './backend_sync.js';
-import { floorStamp } from './backfill.js';
+import { floorStamp } from './floor_source.js';
 
 export function publishLocal(chatId, data) {
     if (!chatId || currentChatId() !== chatId) return;

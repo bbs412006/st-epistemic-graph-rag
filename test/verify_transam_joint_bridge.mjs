@@ -264,7 +264,14 @@ let syntheticConsole;
             async deleteGraph() {}
         },
         EmbeddingService: class { async embedText() { return null; } },
-        LongTermEpistemicGraph: class { constructor() { return graphInstance; } },
+        // Only the runtime session owns the live graph. Previews and staged writes must be detached.
+        LongTermEpistemicGraph: class {
+            constructor(embedder) {
+                if (this.constructor.created) return new LongTermEpistemicGraph(embedder);
+                this.constructor.created = true;
+                return graphInstance;
+            }
+        },
         importGraphJsonImpl: async () => ({}),
         exportGraphJsonImpl: () => '{}',
         document: { getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] },

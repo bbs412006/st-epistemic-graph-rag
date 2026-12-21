@@ -294,7 +294,14 @@ export async function bootHarness({ chatId = 'chat-A', bookName = '', bookData =
         getContext: () => ctx,
         GraphStorage: class { async loadGraph() { return null; } async saveGraph() {} async saveGraphWithUid() {} async deleteGraph() {} },
         EmbeddingService: class { constructor() { this.enabled = false; this.spaceId = ''; } async embedText() { return null; } },
-        LongTermEpistemicGraph: class { constructor() { return graphInstance; } },
+        // Only the runtime session owns the live graph. Previews and staged writes must be detached.
+        LongTermEpistemicGraph: class {
+            constructor(embedder) {
+                if (this.constructor.created) return new LongTermEpistemicGraph(embedder);
+                this.constructor.created = true;
+                return graphInstance;
+            }
+        },
         document: mockDocument,
         window: {
             __taBridge__: taBridgeObj,

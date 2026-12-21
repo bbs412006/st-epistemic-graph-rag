@@ -2,7 +2,10 @@
 import { currentSceneAudience, finalTurnCue, historySummary, latestStoryIssue, openingChanged, recapOnly, recentNarrativeRows, recentNarrativeStart, recentWriterText, sceneHistoryText, sceneOmission, scopeHistoryBackfill, switchedOpening } from './history_window.js';
 import { getContext } from '../../../extensions.js';
 import { archiveState, promptState, storeState } from './runtime_state.js';
-import { filterConvertedArchive, focusFollowups, isTransAmAuxiliaryMessage, outgoingText, replaceOutgoingText, rowData } from './backfill.js';
+import { filterConvertedArchive } from './archive_delivery.js';
+import { focusFollowups } from './followup_focus.js';
+import { isTransAmAuxiliaryMessage, outgoingText, replaceOutgoingText } from './outgoing_text.js';
+import { rowData } from './floor_source.js';
 import { ASSISTANT_GENERATION_TYPES, MODULE, currentChatId, currentStoryFilter, getSettings } from './runtime_config.js';
 import { browsingOpening } from './opening_turn.js';
 import { graphForSend } from './graph_commit.js';

@@ -1,6 +1,6 @@
 // Optional relevance scoring. The adapter sees only the recipient's text and
 // request-local IDs. Reranking policy and foreground deadlines live in rerank_turn.
-import { extractJsonPayload, extractLastJsonPayload } from './backfill.js';
+import { extractJsonPayload, extractLastJsonPayload } from './model_json.js';
 import { makeAbortError, stableDigestHex } from './scoring_cache.js';
 export { createDeduplicatedLruCache, stableDigestHex } from './scoring_cache.js';
 

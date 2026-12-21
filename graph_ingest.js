@@ -5,8 +5,11 @@ import {applyTurnRoles} from './role_turn.js';
 import {pairedPlayer,matchesTurn,realtimeEventAt} from './turn_identity.js';
 import {extractTransAmTimeFromText,restoreTransAmLabels,normalizeGraphMarkup,GRAPH_BLOCKS_RE} from './transam_bridge.js';
 import {findRealtimeCoveredFloors} from './ghost_hide.js';
-import {commitmentAnchor,readTransAmCalendar,extractQueryFloorText,extractJsonPayload,extractLastJsonPayload,
-    npcGrantVerifier,floorStamp,applyCommitmentChanges} from './backfill.js';
+import { commitmentAnchor, readTransAmCalendar, extractQueryFloorText } from './story_filter.js';
+import { extractJsonPayload, extractLastJsonPayload } from './model_json.js';
+import { npcGrantVerifier } from './backfill_evidence.js';
+import { floorStamp } from './floor_source.js';
+import { applyCommitmentChanges } from './commitment_extraction.js';
 
 // Check the original response before filling in omitted presence or merging
 // continuations. P29 explicitly asks for all four arrays on a quiet turn.

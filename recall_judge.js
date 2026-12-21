@@ -1,4 +1,4 @@
-import { extractJsonPayload, extractLastJsonPayload } from './backfill.js';
+import { extractJsonPayload, extractLastJsonPayload } from './model_json.js';
 
 const VALID_VERDICTS = new Set(['good', 'ok', 'bad']);
 const VALID_MARKS = new Set(['hit', 'noise', 'leak', 'stale']);
