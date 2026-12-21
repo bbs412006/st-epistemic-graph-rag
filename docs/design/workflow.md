@@ -2,11 +2,15 @@
 
 [设计目录](README.md) · [交互流程图](workflow.html) · [角色档案](characters.md) · [故障定位](recovery.md)
 
-以下行为以哈啰 v2.4.0、三红 TRANS-AM 1.6.0.18-haro（P36）为准。RUBY 指可选的 3.1.2-haro.7 联动。单独使用哈啰时，跳过三红和 RUBY 的步骤。
+以下行为以哈啰 v2.5.0、三红 TRANS-AM 1.6.0.18-haro（P36）为准。RUBY 指可选的 3.1.2-haro.7 联动。单独使用哈啰时，跳过三红和 RUBY 的步骤。
 
 **正文发送读取当前分支已确认的记忆。** 新回复中的可靠信息先在本地处理，缺口再进后台。下一句发得很快时，上一轮仍在补建的信息可能更晚才出现。还没有证据的内容保持未知。
 
 详见[四阶段重构与验证](refactor-2.2.md)。当前三红按归档批次、RUBY 按授权视角和读取范围核对。可读数据和可启动后台任务分别判断。老版本支持原有的等待接口。
+
+## 2.5 回填与分支
+
+选楼预览和正式回填共用来源检查。提取结果在独立图谱里做证据核验、合并和向量补齐。重新读取总结书并核对来源后，才进入图谱写入队列。中途改文、切换候选或更新存档时，旧批次不得覆盖新数据。具体实现和相关测试见[第六阶段模块地图](refactor-2.5.md)。
 
 ## 2.3 的核验顺序
 
@@ -162,7 +166,8 @@ flowchart TD
 - [召回步骤](../../recall_engine.js) · [精排等待](../../rerank_turn.js) · [群像核对](../../recall_scene.js) · [字符预算](../../memory_budget.js) · [提示组合](../../memory_prompt.js)。
 - [任务队列](../../task_scheduler.js) · [后台建图](../../graph_extraction.js) · [写入](../../graph_commit.js) · [人物任务](../../profile_tasks.js) · [评分](../../judge_queue.js)。
 - [联动入口](../../integration_bridge.js) · [范围及授权核对](../../task_readiness.js) · [P36 修订](../../transam_scoped.js) · [RUBY 升级工具](../../tools/upgrade_ruby_scope.mjs)。
-- [正文提取和回填](../../backfill.js) · [分片](../../turn_chunks.js) · [漏项复核](../../turn_review.js) · [局部修复](../../turn_patch.js) · [接口适配](../../provider_api.js)。
+- [正文提取](../../story_filter.js) · [回填调度](../../backfill_tasks.js) · [提交校验](../../backfill_commit.js) · [分片](../../turn_chunks.js) · [漏项复核](../../turn_review.js) · [局部修复](../../turn_patch.js) · [接口适配](../../provider_api.js)。
+- [分支事件](../../branch_events.js) · [撤回和恢复判定](../../branch_revision.js) · [删楼与重开](../../branch_sync.js) · [图谱变更](../../branch_recovery.js)。
 - [历史窗口](../../transam_history.js) · [盲抽隔离](../../transam_native_dice.js) · [提醒定位](../../followup_focus.js) · [归档查漏](../../transam_followup_review.js) · [三红和 RUBY 调度](../../transam_ruby.js) · [分析快照](../../analysis_snapshot.js)。
 
 下一步可用[恢复与诊断](recovery.md)区分提取失败、存储失败和宿主同步失败。

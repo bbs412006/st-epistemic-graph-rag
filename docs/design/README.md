@@ -1,6 +1,6 @@
 # 哈罗记忆库设计文档
 
-[插件使用说明](../../README.md)　·　**v2.4.0**　·　[代码基线 dev 8a5fccd](https://github.com/bbs412006/st-epistemic-graph-rag/commit/8a5fccdb941c8a4e6b06fc5e7624aec1ccb23d71)　·　三红 **1.6.0.18-haro（P36）**
+[插件使用说明](../../README.md)　·　**v2.5.0**　·　[代码基线 dev d8cf1a5](https://github.com/bbs412006/st-epistemic-graph-rag/commit/d8cf1a541818cf457ca11004a32e7e1e61267f19)　·　三红 **1.6.0.18-haro（P36）**
 
 这套文档说明当前版本如何展示、记录和使用记忆。示例沿用虚构聊天「雾港来信」。下图依次是角色记忆、双向关系和已兑现约定，点击可看原图。
 
@@ -15,6 +15,7 @@
 | 想确认的问题 | 对应文档 |
 | --- | --- |
 | 主题、渐变、字体、边框和按钮怎样统一？手机上用多大尺寸？ | [界面与交互规范](interface.md) · [实测设计参数](design-tokens.json) |
+| 调整正文提取、回填、三红归档或换页时，应修改哪个模块？ | [2.5 模块地图、旧档兼容与验收](refactor-2.5.md) |
 | 精排何时请求模型，为什么候选没有全部选入？ | [2.4 召回分工和对照测试](refactor-2.4.md) · [精排排查](recovery.md#精排与预算) |
 | 旧档两份图谱修订号相同却有差异时怎么办？ | [2.3.2 存档恢复与验证](qa-2.3.2.md) · [恢复步骤](recovery.md#同一修订的图谱不一致) |
 | 向量等待如何调节，旧隐藏正则如何处理？ | [2.3.1 对照测试与升级](qa-2.3.1.md) · [设置排查](recovery.md#向量等待与旧设置) |
@@ -68,6 +69,8 @@ npm run test:202
 npm run test:203
 HARO_16018_SOURCE="/old/TRANS-AM-v1.6.0.18-haro.json" HARO_16018_PRESET="/new/TRANS-AM-v1.6.0.18-haro.json" npm run test:203
 HARO_16018_PRESET="/new/TRANS-AM-v1.6.0.18-haro.json" npm run test:201
+npm run test:250
+npm run benchmark:backfill
 npm run test:240
 npm run test:browser
 HARO_AUTHOR_PRESET="/path/TRANS-AM-v1.5.1.16.json" HARO_15116_PRESET="/path/TRANS-AM-v1.5.1.16-haro.json" npm run test:201
