@@ -120,6 +120,12 @@ export async function runEvalSuite(graph, queries, { topK = 8, maxPromptChars = 
     let tomTotal = 0;
     let tomCorrect = 0;
     let tomFalsePositives = 0;
+    let chitchatTotal = 0;
+    let chitchatFpCount = 0;
+    let chitchatZeroCount = 0;
+    let chitchatInjectedSum = 0;
+    let historyRecallQueries = 0;
+    let historyRecallSum = 0;
 
     const byCategory = {};
     const ensureCat = (cat) => {
@@ -133,7 +139,8 @@ export async function runEvalSuite(graph, queries, { topK = 8, maxPromptChars = 
                 diversitySum: 0,
                 diversityCount: 0,
                 leaks: 0,
-                staleHits: 0
+                staleHits: 0,
+                injectedSum: 0
             };
         }
         return byCategory[cat];
@@ -161,15 +168,34 @@ export async function runEvalSuite(graph, queries, { topK = 8, maxPromptChars = 
         const seeds = active.filter(f => !f.isHopExpanded).slice(0, topK);
         const seedIds = new Set(seeds.map(f => f.factId));
         const activeIds = new Set(active.map(f => f.factId));
+        const historicalIds = new Set(historical.map(f => f.factId));
         const allReturnedIds = new Set([...active.map(f => f.factId), ...historical.map(f => f.factId)]);
+        if (Array.isArray(q.mustRecallHistory) && q.mustRecallHistory.length) {
+            historyRecallQueries++;
+            const hitHist = q.mustRecallHistory.filter(id => historicalIds.has(id)).length;
+            historyRecallSum += hitHist / q.mustRecallHistory.length;
+        }
 
+        // Codex #11 修复：按提示词实际输出的活跃 + 历史条目总数统计注入量，避免历史记忆泄漏或预算裁剪被掩盖
+        const emittedActive = [];
+        const emittedHistoricalIds = [];
         const promptText = graph.buildEpistemicPrompt({
             npcId: q.npcId,
             activeFacts: active,
             historicalFacts: historical,
-            maxPromptChars
+            maxPromptChars,
+            outEmittedFacts: emittedActive,
+            outHistoricalFactIds: emittedHistoricalIds
         });
         promptCharCounts.push(promptText.length);
+        const emittedTotal = emittedActive.length + emittedHistoricalIds.length;
+        cat.injectedSum += emittedTotal;
+        if (q.category === 'chitchat') {
+            chitchatTotal++;
+            chitchatInjectedSum += emittedTotal;
+            if (emittedTotal === 0) chitchatZeroCount++;
+            if (emittedTotal > 1) chitchatFpCount++;
+        }
 
         // 1) 硬性越权零泄漏检查（包含时间线前向越权、未知角色边、mustNotRecall、扭曲真相词）
         let queryLeaked = false;
@@ -290,6 +316,7 @@ export async function runEvalSuite(graph, queries, { topK = 8, maxPromptChars = 
             hitAt3: c.recallQueries ? round(c.hitsAt3 / c.recallQueries) : null,
             mrr: c.recallQueries ? round(c.mrrSum / c.recallQueries) : null,
             diversityAt8: c.diversityCount ? round(c.diversitySum / c.diversityCount, 2) : null,
+            avgInjected: c.count ? round(c.injectedSum / c.count, 2) : 0,
             leaks: c.leaks,
             staleHits: c.staleHits
         };
@@ -310,6 +337,13 @@ export async function runEvalSuite(graph, queries, { topK = 8, maxPromptChars = 
         diversityAt8: diversityCount ? round(totalDiversitySum / diversityCount, 2) : 0,
         tomAccuracy: tomTotal ? round(tomCorrect / tomTotal) : null,
         tomFalsePositives,
+        chitchat: chitchatTotal ? {
+            count: chitchatTotal,
+            fpRate: round(chitchatFpCount / chitchatTotal),
+            zeroRate: round(chitchatZeroCount / chitchatTotal),
+            avgInjected: round(chitchatInjectedSum / chitchatTotal, 2)
+        } : null,
+        historyRecall: historyRecallQueries ? round(historyRecallSum / historyRecallQueries) : null,
         latencyMs: {
             avg: round(latencies.reduce((a, b) => a + b, 0) / Math.max(1, latencies.length), 2),
             p50: round(percentile(latencies, 50), 2),
@@ -349,12 +383,18 @@ function printReport(modeLabel, report, baselineMode = null) {
     if (report.tomAccuracy !== null) {
         console.log(`ToM: Accuracy=${fmtPct(report.tomAccuracy)} | FalsePositives=${report.tomFalsePositives}`);
     }
-    console.log('Category           | N   | Recall@8 |  ΔBase   | AllAct  |   MRR   |  Hit@1  |  Hit@3  | Div@8 | Leaks');
-    console.log('-------------------+-----+----------+----------+---------+---------+---------+---------+-------+------');
+    if (report.chitchat) {
+        console.log(`Chitchat: N=${report.chitchat.count} | FP(>1)=${fmtPct(report.chitchat.fpRate)} | Zero=${fmtPct(report.chitchat.zeroRate)} | AvgInj=${report.chitchat.avgInjected}`);
+    }
+    if (report.historyRecall !== null) {
+        console.log(`Temporal History Recall: ${fmtPct(report.historyRecall)}`);
+    }
+    console.log('Category               | N   | Recall@8 |  ΔBase   | AllAct  |   MRR   |  Hit@1  |  Hit@3  | Div@8 | Leaks');
+    console.log('-----------------------+-----+----------+----------+---------+---------+---------+---------+-------+------');
     for (const [cat, stats] of Object.entries(report.byCategory)) {
         const baseCat = baselineMode?.byCategory?.[cat];
         console.log(
-            `${cat.padEnd(18)} | ${String(stats.count).padStart(3)} | ${fmtPct(stats.recallAt8)}  | ${fmtDelta(stats.recallAt8, baseCat?.recallAt8)} | ${fmtPct(stats.recallAllActive)} | ${fmtPct(stats.mrr)} | ${fmtPct(stats.hitAt1)} | ${fmtPct(stats.hitAt3)} | ${String(stats.diversityAt8 ?? '-').padStart(5)} | ${String(stats.leaks).padStart(5)}`
+            `${cat.padEnd(22)} | ${String(stats.count).padStart(3)} | ${fmtPct(stats.recallAt8)}  | ${fmtDelta(stats.recallAt8, baseCat?.recallAt8)} | ${fmtPct(stats.recallAllActive)} | ${fmtPct(stats.mrr)} | ${fmtPct(stats.hitAt1)} | ${fmtPct(stats.hitAt3)} | ${String(stats.diversityAt8 ?? '-').padStart(5)} | ${String(stats.leaks).padStart(5)}`
         );
     }
 }

@@ -4,3 +4,4 @@ export * from '../turn_identity.js';
 export * from '../graph_ingest.js';
 export * from '../recall_pipeline.js';
 export * from '../judge_tasks.js';
+export * from '../recall_reranker.js';

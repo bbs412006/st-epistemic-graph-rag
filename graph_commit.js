@@ -1,6 +1,6 @@
 // Haro runtime · Serialized writes, published readers, local revision checks and backup.
 import { MODULE, currentChatId, log, toast } from './runtime_config.js';
-import { taskRegistry, buildState, floorState, storeState, syncHooks } from './runtime_state.js';
+import { taskRegistry, buildState, floorState, promptState, storeState, syncHooks } from './runtime_state.js';
 import { graph, storage } from './runtime_session.js';
 import { getContext } from '../../../extensions.js';
 import { boundedTurnWait, notifyTurnWaiters } from './turn_lifecycle.js';
@@ -12,6 +12,7 @@ export function publishLocal(chatId, data) {
     if (!chatId || currentChatId() !== chatId) return;
     storeState.published = {chatId, data:typeof structuredClone === 'function' ? structuredClone(data) : JSON.parse(JSON.stringify(data))};
     storeState.unsavedGraph = '';
+    promptState.rerankLruCache?.clear(`${chatId}::`);
 }
 export function graphForSend(chatId) {
     if (!chatId || (storeState.activeWriteContext?.chatId !== chatId && storeState.unsavedGraph !== chatId)) return graph;

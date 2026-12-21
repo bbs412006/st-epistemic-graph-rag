@@ -6,7 +6,7 @@ import { syncHaroBridgeState } from './integration_bridge.js';
 import { abortSilentJobsForChat, drainDeferredSilentJobs, forgetPendingTurn, recordSilentFailure, rejectInline, resumeRecovery, stageSilentRecovery } from './task_recovery.js';
 import { drainDeferredAutoJudge } from './judge_queue.js';
 import { detectTransAmPresence, subscribeTransAmEvents } from './transam_bridge.js';
-import { archiveState, buildState, floorState, jobState, panelState, promptState, scoreState, storeState } from './runtime_state.js';
+import { abortActiveRerank, archiveState, buildState, floorState, jobState, panelState, promptState, scoreState, storeState } from './runtime_state.js';
 import { findRealtimeGapFloorsSync } from './backfill_tasks.js';
 import { graph, storage } from './runtime_session.js';
 import { generationStats, memoryLogStore, recordMarkupReport, recordMemoryOp, reportCounts, setMemoryProgress, startGenerationTrace, stopBeforeRecall, traceFlow } from './diagnostics.js';
@@ -171,6 +171,9 @@ export async function registerHostEvents() {
                 storeState.blockedGraphChat = '';
                 storeState.sessionEpoch++;
                 promptState.generationEpoch++;
+                abortActiveRerank();
+                promptState.rerankLruCache?.clear();
+                scoreState.judgeLruCache?.clear();
                 storeState.published = null;
                 storeState.unsavedGraph = '';
                 buildState.deferredOpeningChatId = '';

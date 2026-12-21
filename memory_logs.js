@@ -47,6 +47,12 @@ function normalizeScoreBreakdown(b) {
         ...(Number.isFinite(b.anchorBoost) && b.anchorBoost > 0 ? { anchorBoost: b.anchorBoost } : {}),
         ...(Number.isFinite(b.pathBoost) && b.pathBoost > 0 && ['episode', 'entity', 'chain'].includes(b.pathKind)
             ? { pathBoost: b.pathBoost, pathKind: b.pathKind } : {}),
+        ...(Number.isFinite(Number(b.concept)) && Number(b.concept) > 0 ? { concept: Number(b.concept) } : {}),
+        ...(Number.isFinite(Number(b.coordBonus)) && Number(b.coordBonus) > 0 ? { coordBonus: Number(b.coordBonus) } : {}),
+        ...(Number.isFinite(Number(b.prfBoost)) && Number(b.prfBoost) > 0 ? { prfBoost: Number(b.prfBoost) } : {}),
+        ...(Number.isFinite(Number(b.rrf)) && Number(b.rrf) > 0 ? { rrf: Number(b.rrf) } : {}),
+        ...(b.llmScore != null && Number.isFinite(Number(b.llmScore)) ? { llmScore: Number(b.llmScore) } : {}),
+        ...(b.isTemporal ? { isTemporal: true } : {}),
         fromEpisode: Boolean(b.fromEpisode),
         mmrSelected: Boolean(b.mmrSelected),
         expanded: Boolean(b.expanded),

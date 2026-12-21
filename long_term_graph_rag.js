@@ -30,7 +30,7 @@ import * as recallEngine from './recall_engine.js';
 import * as knowledgeCorrection from './knowledge_correction.js';
 import * as memoryPrompt from './memory_prompt.js';
 import * as graphSnapshot from './graph_snapshot.js';
-export { GENERIC_TITLE_ALIASES, isGenericTitleAlias, PROFILE_FIELDS, compileDictionary, words, splitBalancedSentences, isGenericFloorLabel, normalizeStoryTime, extractTimeAnchorFromOpeningText, parseStoryDayKey, formatRelativeTimeOffset, compareFactsChronologically, formatChronologicalLabel } from './graph_primitives.js';
+export { GENERIC_TITLE_ALIASES, isGenericTitleAlias, PROFILE_FIELDS, compileDictionary, words, splitBalancedSentences, isGenericFloorLabel, normalizeStoryTime, extractTimeAnchorFromOpeningText, parseStoryDayKey, formatRelativeTimeOffset, compareFactsChronologically, formatChronologicalLabel, normalizeFactImportance, parseEntityRoleAnnotations } from './graph_primitives.js';
 
 // Public compatibility surface. Domain operations receive this graph explicitly.
 export class LongTermEpistemicGraph {

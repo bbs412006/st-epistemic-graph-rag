@@ -10,7 +10,7 @@ import { syncCurrentChatGraph, ensureChatGraphSynced } from './graph_sync.js';
 import { embedder, graph, saveProviderChanges, storage } from './runtime_session.js';
 import { decryptProviderKey, encryptProviderKey, sameVaultBinding, validVault } from './provider_vault.js';
 import { analysisProvider } from './judge_tasks.js';
-import { applyFeedbackFromRecallEntry, clearDeferredAutoJudge, drainDeferredAutoJudge, judgeModelLabel, runRecallJudgeBatch, runRecallJudgeSingle, stopRecallJudgeJob, waitBeforeManualJudge } from './judge_queue.js';
+import { applyFeedbackFromRecallEntry, clearDeferredAutoJudge, drainDeferredAutoJudge, isRecallEntryAlreadyRated, judgeModelLabel, runRecallJudgeBatch, runRecallJudgeSingle, stopRecallJudgeJob, waitBeforeManualJudge } from './judge_queue.js';
 import { buildInspectorState, currentPersonaProfile, historyInspector, profileProgress, writeRelation } from './panel_inspector.js';
 import { bindCurrentPersona, pauseRealtimeBuild, relationStamp, silentFailureMatches, usesTransAmCalendar } from './turn_source.js';
 import { abortSilentJobsForChat, drainDeferredSilentJobs, recordSilentFailure, resumeRecovery } from './task_recovery.js';
@@ -152,7 +152,7 @@ export const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'vectorWaitMode', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2'];
+        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'vectorWaitMode', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2', 'llmRerank', 'llmRerankMinScore'];
         if (patch.enabled === false) pauseRealtimeBuild();
         if (patch.realtimeBuildMode === 'inline') abortSilentJobsForChat();
         if (patch.autoJudgeRecall === false) {
@@ -173,11 +173,20 @@ export const wandActions = {
                 if (key === 'recallV2') {
                     if (patch.recallV2 && typeof patch.recallV2 === 'object') {
                         const prev = s.recallV2 && typeof s.recallV2 === 'object' ? { ...s.recallV2 } : {};
-                        for (const k of ['queryExpansion', 'mmr', 'strength', 'salience', 'episodes', 'episodeHeaders', 'theoryOfMind', 'episodeLlmSummary']) {
+                        for (const k of ['queryExpansion', 'mmr', 'strength', 'salience', 'episodes', 'episodeHeaders', 'theoryOfMind', 'rrfFusion', 'episodeLlmSummary']) {
                             if (typeof patch.recallV2[k] === 'boolean') prev[k] = patch.recallV2[k];
                         }
                         s.recallV2 = prev;
                     }
+                    continue;
+                }
+                if (key === 'llmRerank') {
+                    s.llmRerank = Boolean(patch[key]);
+                    continue;
+                }
+                if (key === 'llmRerankMinScore') {
+                    const n = Number(patch[key]);
+                    if (Number.isFinite(n)) s.llmRerankMinScore = Math.min(3, Math.max(0.1, Math.round(n * 10) / 10));
                     continue;
                 }
                 s[key] = key === 'topK'
@@ -659,6 +668,7 @@ export const wandActions = {
         const maxPromptChars = Math.max(400, Math.min(20000, Number(opts.maxPromptChars) || Number(s.maxPromptChars) || 3200));
         const recallOpts = {...s.recallV2, autoCommitments:s.autoCommitments, commitmentCooldown:s.commitmentCooldown};
         const isSceneMode = Boolean(opts.isSceneMode);
+        const playgroundSegments = queryText ? { currentText: queryText, recentTexts: [] } : null;
         const t0 = nowMs();
 
         if (isSceneMode) {
@@ -679,6 +689,7 @@ export const wandActions = {
                 recallOptions: recallOpts,
                 presentNpcs: observed,
                 focusNpcs,
+                ...(playgroundSegments ? { querySegments: playgroundSegments } : {}),
                 currentLocation,
                 outInjectedByNpc: outInjected,
                 outCommitmentReminders:wokenCommitments,
@@ -713,7 +724,7 @@ export const wandActions = {
             queryText,
             currentMsgId: rawChat.length,
             topK,
-            queryContext: { presentNpcs },
+            queryContext: { presentNpcs, ...(playgroundSegments ? { querySegments: playgroundSegments } : {}) },
             recallOptions: recallOpts,
             outMeta: meta
         });
@@ -1544,6 +1555,7 @@ export const wandActions = {
         const ok = memoryLogStore.clearChat(cid);
         clearDeferredAutoJudge();
         scoreState.settledRecallLogIds.clear();
+        scoreState.judgeLruCache?.clear(`${cid}::`);
         refreshMemoryPanel();
         return ok;
     },
@@ -1559,11 +1571,12 @@ export const wandActions = {
         const cid = currentChatId();
         if (!cid) throw Error('请先打开聊天');
         if (detectTransAmPresence(getContext(), globalThis).busy) throw Error('三红大总结正在运行，请稍后再评分');
+        const forceRefresh = isRecallEntryAlreadyRated(memoryLogStore?.getEntry?.(cid, logId));
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
         const job = beginManualJob('judge',{ chatId: cid, route, stop: false, controller, total: 1, done: 0, currentLogId: logId, progress: '正在 AI 评分…', isAuto: false });
         refreshMemoryPanel();
         try {
-            return await runRecallJudgeSingle(cid, logId, { signal: controller?.signal, isAuto: false, ownedJob: job });
+            return await runRecallJudgeSingle(cid, logId, { signal: controller?.signal, isAuto: false, ownedJob: job, force: forceRefresh });
         } finally {
             finishManualJob(job);
             drainDeferredSilentJobs();

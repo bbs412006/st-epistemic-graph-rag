@@ -19,6 +19,7 @@ export const DEFAULT_RECALL_V2_OPTIONS = Object.freeze({
     episodes: true,
     episodeHeaders: true,
     theoryOfMind: true,
+    rrfFusion: false,
     episodeLlmSummary: false
 });
 
@@ -35,6 +36,13 @@ const SOURCE_SALIENCE_BASE = Object.freeze({
     RUMOR_FALSE: 0.5
 });
 
+export const IMPORTANCE_SALIENCE_DELTA = Object.freeze({
+    milestone: 0.45,
+    high: 0.22,
+    normal: 0,
+    low: -0.22
+});
+
 export function normalizeRecallV2Options(raw = null) {
     if (!raw || typeof raw !== 'object') return { ...DEFAULT_RECALL_V2_OPTIONS };
     const out = { ...DEFAULT_RECALL_V2_OPTIONS };
@@ -45,6 +53,115 @@ export function normalizeRecallV2Options(raw = null) {
 }
 
 const ANAPHORA_PATTERN = /那件事|上次|还记得|那个|那桩|说好的|约定的|这事|那次|那晚|刚才那个|之前.{0,6}(?:那|说|约|提)|咱们说|你答应|那位|[这那](?:东西|地方)|[这那](?:件|条|把|本|封)(?=呢|吗|[？?]|$)|(?:后来|然后|[它他她])呢|[它他她](?:又|现在|到底)?(?:在哪|怎么了|是谁)|刚(?:才|刚)(?:你|他|她)?(?:说|提)/i;
+const TEMPORAL_RETROSPECTIVE_PATTERN = /最早|当初|当年|始末|演变|来龙去脉|回溯|追溯|对比|从头|前因后果|前后.{0,4}(?:经过|始末|变化)|后来(?:怎么|怎样|如何)|经历.{0,4}(?:转移|变化|演变)|最初|一开始/i;
+
+// P1 #6: 10 个跨题材基础概念槽（纯本地正则匹配，零 LLM 成本，严格仅读取当前角色可见文本）
+export const BASE_CONCEPT_SLOTS = Object.freeze([
+    {
+        id: 'injury_medical',
+        label: '伤病救治',
+        re: /受伤|伤口|流血|出血|包扎|止血|诊所|药箱|医官|药师|解药|中毒|剧毒|昏迷|发烧|高烧|疼|痛|伤疤|治疗|诊治|抢救|急救|医院|病重|药剂|骨折|晕倒|愈合|虚弱|痊愈|外伤|内伤|伤势|药盒/i
+    },
+    {
+        id: 'conflict_combat',
+        label: '冲突战斗',
+        re: /打斗|交手|厮杀|冲突|袭击|伏击|枪声|拔刀|搏斗|决裂|争吵|对峙|追杀|围攻|暗算|防卫|武器|开火|击倒|血战|火拼|剑拔弩张|威胁|胁迫|殴打|抓捕|追捕|反抗|激战|动武/i
+    },
+    {
+        id: 'betrayal_suspicion',
+        label: '背叛猜忌',
+        re: /背叛|内鬼|叛徒|卧底|出卖|猜忌|怀疑|陷阱|圈套|栽赃|诬陷|假扮|伪装|两面派|泄密|勾结|反水|试探|起疑|不对劲|阴谋|幕后黑手|串通|欺骗|撒谎|谎言|破绽/i
+    },
+    {
+        id: 'trade_promise',
+        label: '交易承诺',
+        re: /交易|约定|承诺|答应|保证|密约|契约|签下|协议|报酬|欠债|条件|交换|交付|保管|委托|托付|发誓|立誓|担保|酬劳|租约|账簿|对账|买主|接头|买卖|酬金|定金|守约|违约/i
+    },
+    {
+        id: 'investigation_clue',
+        label: '探索线索',
+        re: /线索|调查|排查|勘查|查封|暗格|夹层|密道|证据|证物|痕迹|印鉴|密码|密信|暗号|破译|追踪|潜入|搜查|查出|对账凭证|封条|残片|地窖图|侦查|取证|线索链|脚印|指纹/i
+    },
+    {
+        id: 'supply_resource',
+        label: '资源补给',
+        re: /补给|干粮|粮食|水源|煤油|弹药|资金|盘缠|物资|库存|储备|货舱|货单|木材|提灯|行囊|装备|紧缺|筹集|清点|粮草|药品|军火|财物|银钱|存款/i
+    },
+    {
+        id: 'relationship_emotion',
+        label: '关系情感',
+        re: /喜欢|爱慕|告白|表白|拥抱|亲吻|牵手|吃醋|误会|道歉|原谅|信任|依赖|关心|安慰|心疼|重逢|分别|告别|羁绊|亲人|搭档|红绳|定情|婚约|愧疚|思念|发怒|崩溃|哭泣/i
+    },
+    {
+        id: 'faction_org',
+        label: '组织势力',
+        re: /组织|势力|帮派|商会|修道院|衙门|警署|协会|家族|长老|院长|头目|管事|副官|船长|走私|据点|堂口|分部|派系|调令|通行证|盟友|阵营|高层|委员会|公会/i
+    },
+    {
+        id: 'life_death_turn',
+        label: '生死转折',
+        re: /死亡|去世|身亡|临终|遗言|丧命|救命|活下来|失踪|生死|殉职|遇害|凶手|谋杀|葬礼|墓碑|绝境|逃生|转折|自杀|遇险|灭口|幸存|牺牲/i
+    },
+    {
+        id: 'secret_truth',
+        label: '秘密真相',
+        re: /秘密|真相|隐瞒|藏匿|暗室|伪造|幕后|绝密|密件|销毁|副本|偷听|偷看|不可告人|私下|悄悄|底细|真实身份|隐情|真相大白|封存|掩盖|假象|实情/i
+    }
+]);
+
+export function detectTemporalRetrospectiveQuery(queryText) {
+    if (typeof queryText !== 'string' || !queryText.trim()) return false;
+    return TEMPORAL_RETROSPECTIVE_PATTERN.test(queryText);
+}
+
+export function extractConceptSlots(text) {
+    const hits = new Set();
+    if (typeof text !== 'string' || !text.trim()) return hits;
+    for (const slot of BASE_CONCEPT_SLOTS) {
+        if (slot.re.test(text)) hits.add(slot.id);
+    }
+    return hits;
+}
+
+/**
+ * P1 #9: 分段指数 Hub 抑制曲线（平滑衰减主角/高频地点的枢纽泛洪，避免 0.45 硬截断抖动）
+ */
+export function computeHubDamp(df, visibleSize, { softRatio = 0.22, hardRatio = 0.45 } = {}) {
+    if (!Number.isFinite(df) || df <= 0 || !Number.isFinite(visibleSize) || visibleSize < 10) return 1;
+    const r = df / visibleSize;
+    if (r <= softRatio) return 1;
+    if (r <= hardRatio) {
+        const t = (r - softRatio) / Math.max(1e-6, hardRatio - softRatio);
+        return 1 - 0.72 * t;
+    }
+    return Math.max(0.03, 0.28 * Math.exp(-7.5 * (r - hardRatio)));
+}
+
+export const CHITCHAT_STOPWORDS = new Set([
+    '哈哈', '哈哈哈', '哈哈哈哈', '呵呵', '嘿嘿', '嘻嘻', '嗯嗯', '哦哦', '噢噢',
+    '好呀', '好的', '好吧', '好哒', '好嘞', '嗯呐', '行吧', '可以', '没问题', '没事', '没事儿', '辛苦', '辛苦了',
+    '谢谢', '多谢', '感谢', '不客气', '早安', '早上好', '午安', '晚安', '你好', '您好',
+    '再见', '拜拜', '明天见', '回头见', '待会儿', '待会', '稍等', '等下', '等一下',
+    '知道了', '收到', '明白', '了解', '确实', '是啊',
+    '对啊', '没错', '不错', '挺好', '很好', '还行', '还好', '都可以', '无所谓', '随便',
+    '天气', '休息', '歇歇', '一会儿', '一会', '慢点',
+    '走吧', '笑死', '笑死了', '我了', '哈哈笑', '怎么了', '干嘛', '加油', '注意', '保重',
+    'hi', 'hello', 'hey', 'ok', 'okay', 'yes', 'yeah', 'yep', 'nope', 'thanks', 'thx', 'bye',
+    'good', 'morning', 'night', 'welcome', 'sure', 'cool', 'fine', 'alright', 'great', 'nice'
+]);
+
+const CHITCHAT_SINGLE_CHAR_STOPWORDS = new Set([
+    '我', '你', '您', '他', '她', '它', '们', '这', '那', '的', '地', '得', '了',
+    '一', '会', '儿', '没', '有', '不', '也', '很', '太', '真', '挺', '蛮', '算',
+    '就', '才', '都', '还', '又', '把', '被', '让', '给', '跟', '和', '与', '在',
+    '行', '先', '慢', '点', '走', '嗯', '好', '对', '是', '啊', '吧', '呢', '哦', '噢',
+    '哈', '呵', '嘿', '嘻', '谢', '早', '晚', '再', '见', '笑', '吗', '呀', '哇',
+    '啦', '咯', '嘛', '呗', '呐', '唔', '呃', '额', '诶', '哎', '唉', '喂', '嗨', '乖',
+    '棒', '赞', '稳', '妥', '成', '中'
+]);
+
+const SINGLE_CJK_RE = /^[\u4e00-\u9fff]$/;
+const PURE_PUNCT_RE = /^[\s\p{P}\p{S}]+$/u;
 
 const GENERIC_EXPANSION_STOPWORDS = new Set([
     '今天', '昨天', '明天', '现在', '刚才', '之前', '以后', '时候', '这里', '那里',
@@ -198,43 +315,58 @@ export function buildRecallQuerySignals({
     queryContext = null,
     enabled = true
 }) {
-    const weightedTerms = new Map();
-    for (const t of baseQueryTerms) {
-        weightedTerms.set(t, 1.0);
-    }
-    if (!enabled || !visible || visible.size === 0) {
-        return { isAnaphora: detectAnaphoraQuery(queryText), weightedTerms, expandedTerms: [], vectorQueryText: queryText };
-    }
-
     const selfNames = buildSelfNameSet(graph, resolvedNpc);
-    const signals = turnSignals({ graph, resolvedNpc, queryText, queryContext, baseQueryTerms,
-        selfNames, visible, byTerm, supersededIds, currentMsgId });
-    const { isAnaphora, focusText, turnInput, priorRaw } = signals;
-    if (focusText) {
-        const lower = focusText.toLowerCase();
-        for (const t of baseQueryTerms) weightedTerms.set(t, containsLabel(lower, t) ? 1.35 : 0.22);
-    } else if (turnInput && priorRaw && priorRaw.length > Math.max(120, turnInput.length * 1.5)) {
-        // 长篇前文 + 本轮玩家输入：突出本轮动作与话题词，防止上一楼大量环境描写稀释词频排序
-        const turnLow = turnInput.toLowerCase();
-        let hasTurnTopicTerm = false;
-        for (const t of baseQueryTerms) {
-            if (t.length >= 2 && !selfNames.has(t) && !NON_TOPIC.test(t) &&
-                !GENERIC_EXPANSION_STOPWORDS.has(t) && containsLabel(turnLow, t)) {
-                hasTurnTopicTerm = true;
-                break;
-            }
-        }
-        if (hasTurnTopicTerm) {
-            for (const t of baseQueryTerms) {
-                weightedTerms.set(t, containsLabel(turnLow, t) ? 1.25 : 0.55);
-            }
-        }
-    }
-    const baseVectorQuery = buildFocusedVectorQuery(queryText, focusText, turnInput, priorRaw);
-    const rarity = (term) => Math.log((1 + visible.size) / (byTerm.get(term)?.length || 1));
-    const maxMsgId = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
+    const rarity = (term) => Math.log((1 + (visible?.size || 0)) / (byTerm?.get(term)?.length || 1));
 
-    // 1) 同场在场角色：仅当当前角色本人在当前场景中时才可见，绝不跨场景窥探他人行踪
+    const segs = queryContext?.querySegments && typeof queryContext.querySegments === 'object'
+        ? queryContext.querySegments
+        : null;
+    const rawCurrentText = typeof segs?.currentText === 'string' && segs.currentText.trim()
+        ? segs.currentText.trim()
+        : '';
+    const rawRecentTexts = Array.isArray(segs?.recentTexts)
+        ? segs.recentTexts.filter(t => typeof t === 'string' && t.trim())
+        : [];
+    const effectiveTurnContext = rawCurrentText
+        ? { ...(queryContext || {}), turnText: queryContext?.turnText ?? rawCurrentText }
+        : queryContext;
+
+    const signals = (enabled && visible && visible.size > 0)
+        ? turnSignals({ graph, resolvedNpc, queryText, queryContext: effectiveTurnContext, baseQueryTerms,
+            selfNames, visible, byTerm, supersededIds, currentMsgId })
+        : { isAnaphora: detectAnaphoraQuery(rawCurrentText || queryText), turnBoost: new Map(), referenceBoost: new Map(), turnInput: rawCurrentText, priorRaw: '' };
+    const { isAnaphora, focusText, turnInput, priorRaw } = signals;
+
+    const primaryText = rawCurrentText || String(turnInput || queryText || '').trim();
+    const primaryLower = primaryText.toLowerCase();
+    const isTemporalRetrospective = detectTemporalRetrospectiveQuery(primaryText) || (!rawCurrentText && detectTemporalRetrospectiveQuery(queryText));
+    const queryConcepts = extractConceptSlots(primaryText);
+
+    // 收集当前轮词项（供闲聊判定、当前轮学习触发词校验与分轮加权共用）
+    const currentTerms = new Set();
+    if (primaryText && (rawCurrentText || priorRaw) && typeof tokenizeFn === 'function') {
+        for (const t of tokenizeFn(primaryLower, dictionary)) currentTerms.add(t);
+        if (baseQueryTerms) {
+            for (const t of baseQueryTerms) {
+                if (t && containsLabel(primaryLower, t)) currentTerms.add(t);
+            }
+        }
+    } else if (baseQueryTerms) {
+        for (const t of baseQueryTerms) currentTerms.add(t);
+    }
+
+    const isFillerTerm = (t) => {
+        if (!t || PURE_PUNCT_RE.test(t) || selfNames.has(t) || CHITCHAT_STOPWORDS.has(t) || GENERIC_EXPANSION_STOPWORDS.has(t)) {
+            return true;
+        }
+        if (t.length < 2) {
+            // Codex #3 修复：保留有实质含义的单字中文名词/动词（如「钱呢？」中的「钱」），仅过滤寒暄/语气单字
+            return !SINGLE_CJK_RE.test(t) || CHITCHAT_SINGLE_CHAR_STOPWORDS.has(t);
+        }
+        return false;
+    };
+
+    // 1) 同场在场角色与房间内上下文别名映射：仅当当前角色本人在当前场景中时才可见，绝不跨场景窥探他人行踪
     const presentOtherIds = new Set();
     const presentOtherTerms = new Set();
     const rawPresent = Array.isArray(queryContext?.presentNpcs) ? queryContext.presentNpcs : null;
@@ -242,7 +374,6 @@ export function buildRecallQuerySignals({
         const resolvedPresent = rawPresent
             .map(n => graph?.resolveNpcId?.(n) || (typeof n === 'string' ? n.trim() : ''))
             .filter(Boolean);
-        // 隔离守门：只有当前角色自己就在该场景名单内，才允许看到同场其他人
         if (resolvedPresent.includes(resolvedNpc)) {
             for (const pid of resolvedPresent) {
                 if (pid === resolvedNpc) continue;
@@ -250,34 +381,157 @@ export function buildRecallQuerySignals({
                 const pLow = pid.toLowerCase();
                 if (!selfNames.has(pLow)) presentOtherTerms.add(pLow);
                 const pObj = graph?.npcs?.get(pid);
-                if (pObj?.name && !selfNames.has(pObj.name.toLowerCase())) {
-                    presentOtherTerms.add(pObj.name.toLowerCase());
+                if (typeof pObj?.name === 'string' && pObj.name.trim() && !selfNames.has(pObj.name.trim().toLowerCase())) {
+                    presentOtherTerms.add(pObj.name.trim().toLowerCase());
                 }
             }
         }
     }
 
+    const contextualOwnersInRoom = new Map(); // lowerAlias -> Set<npcId>
+    if (presentOtherIds.size > 0 && typeof graph?.getContextualAliasesForNpc === 'function') {
+        for (const pid of presentOtherIds) {
+            for (const ca of graph.getContextualAliasesForNpc(pid)) {
+                const key = ca.trim().toLowerCase();
+                if (!key) continue;
+                if (!contextualOwnersInRoom.has(key)) contextualOwnersInRoom.set(key, new Set());
+                contextualOwnersInRoom.get(key).add(pid);
+            }
+        }
+    }
+
+    // 评估本轮输入本身是否有直接有效信号（命中可见实词/单字实词/专名/同场消歧别名/指代）
+    let hasDirectVisibleHit = false;
+    let nonFillerTokenCount = 0;
+    for (const t of currentTerms) {
+        if (!t || PURE_PUNCT_RE.test(t)) continue;
+        if (!isFillerTerm(t)) nonFillerTokenCount++;
+        const df = byTerm?.get(t)?.length || 0;
+        if (df > 0 && !selfNames.has(t) && !CHITCHAT_STOPWORDS.has(t)) {
+            const r = rarity(t);
+            const isSubstantiveSingle = SINGLE_CJK_RE.test(t) && !CHITCHAT_SINGLE_CHAR_STOPWORDS.has(t);
+            if ((!GENERIC_EXPANSION_STOPWORDS.has(t) || r >= 2.5) && (t.length >= 2 || isSubstantiveSingle)) {
+                hasDirectVisibleHit = true;
+            }
+        }
+    }
+
+    let hasDirectNpcMention = false;
+    if (graph?.npcs?.size && primaryLower) {
+        for (const [npcId, npcObj] of graph.npcs) {
+            const idLow = String(npcId || '').trim().toLowerCase();
+            if (!idLow || selfNames.has(idLow)) continue;
+            if (idLow.length >= 2 && containsLabel(primaryLower, idLow)) { hasDirectNpcMention = true; break; }
+            const nameLow = typeof npcObj?.name === 'string' ? npcObj.name.trim().toLowerCase() : '';
+            if (nameLow.length >= 2 && !selfNames.has(nameLow) && containsLabel(primaryLower, nameLow)) { hasDirectNpcMention = true; break; }
+            const uniqueAliases = typeof graph.getUniqueAliasesForNpc === 'function'
+                ? graph.getUniqueAliasesForNpc(npcId)
+                : (Array.isArray(npcObj?.aliases) ? npcObj.aliases : []);
+            if (uniqueAliases.some(a => {
+                const low = String(a || '').trim().toLowerCase();
+                return low.length >= 2 && !selfNames.has(low) && containsLabel(primaryLower, low);
+            })) {
+                hasDirectNpcMention = true;
+                break;
+            }
+        }
+        if (!hasDirectNpcMention && contextualOwnersInRoom.size > 0) {
+            for (const [aliasKey, owners] of contextualOwnersInRoom) {
+                if (owners.size === 1 && (currentTerms.has(aliasKey) || containsLabel(primaryLower, aliasKey))) {
+                    hasDirectNpcMention = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    const hasDirectSignal = hasDirectVisibleHit || hasDirectNpcMention || isAnaphora || isTemporalRetrospective || queryConcepts.size > 0 || Boolean(focusText) || Boolean(signals.referenceBoost?.size);
+    const isPureAnaphora = isAnaphora && !hasDirectVisibleHit && !hasDirectNpcMention && !focusText;
+    // Codex #3 修复：硬性闲聊拦截严格限定为纯寒暄（无任何实质内容词 nonFillerTokenCount === 0）
+    const isChitchat = Boolean(
+        primaryText &&
+        !hasDirectSignal &&
+        nonFillerTokenCount === 0 &&
+        primaryText.length <= 36
+    );
+
+    const weightedTerms = new Map();
+    if (rawCurrentText && rawRecentTexts.length > 0 && typeof tokenizeFn === 'function') {
+        for (const t of currentTerms) weightedTerms.set(t, focusText ? 1.35 : 1.0);
+        const recentScale = hasDirectSignal ? 1.0 : 0.20;
+        const baseTurnWeights = isPureAnaphora
+            ? (rawRecentTexts.length === 1 ? [0.78] : [0.48, 0.78])
+            : (rawRecentTexts.length === 1 ? [0.45] : [0.25, 0.45]);
+        const recentSlice = rawRecentTexts.slice(-2);
+        for (let idx = 0; idx < recentSlice.length; idx++) {
+            const rText = recentSlice[idx];
+            const len = Math.max(1, rText.length);
+            const lenDecay = Math.max(0.15, Math.min(1, Math.sqrt(60 / Math.max(60, len))));
+            const baseW = baseTurnWeights[idx] ?? 0.35;
+            const turnW = baseW * recentScale * lenDecay;
+            if (turnW < 0.015) continue;
+            const rTerms = tokenizeFn(rText.toLowerCase(), dictionary);
+            for (const rt of rTerms) {
+                const prev = weightedTerms.get(rt) || 0;
+                if (turnW > prev) weightedTerms.set(rt, turnW);
+            }
+        }
+    } else {
+        for (const t of baseQueryTerms) {
+            weightedTerms.set(t, 1.0);
+        }
+        if (focusText) {
+            const lower = focusText.toLowerCase();
+            for (const t of baseQueryTerms) weightedTerms.set(t, containsLabel(lower, t) ? 1.35 : 0.22);
+        } else if (turnInput && priorRaw && priorRaw.length > Math.max(120, turnInput.length * 1.5)) {
+            const turnLow = turnInput.toLowerCase();
+            let hasTurnTopicTerm = false;
+            for (const t of baseQueryTerms) {
+                if (t.length >= 2 && !selfNames.has(t) && !NON_TOPIC.test(t) &&
+                    !GENERIC_EXPANSION_STOPWORDS.has(t) && containsLabel(turnLow, t)) {
+                    hasTurnTopicTerm = true;
+                    break;
+                }
+            }
+            if (hasTurnTopicTerm) {
+                for (const t of baseQueryTerms) {
+                    weightedTerms.set(t, containsLabel(turnLow, t) ? 1.25 : 0.55);
+                }
+            }
+        }
+    }
+
+    if (!enabled || !visible || visible.size === 0) {
+        return {
+            ...signals,
+            isAnaphora,
+            isTemporalRetrospective,
+            queryConcepts,
+            isChitchat,
+            hasDirectSignal,
+            currentTerms,
+            weightedTerms,
+            expandedTerms: [],
+            vectorQueryText: (primaryText && isChitchat) ? primaryText : queryText
+        };
+    }
+
+    // Codex #6 修复：纯闲聊轮的向量查询文本严格只看当前轮，不拼接上一轮故事文本防止被旧话题带高相似度
+    const baseVectorQuery = (primaryText && isChitchat)
+        ? primaryText
+        : buildFocusedVectorQuery(queryText, focusText, turnInput || rawCurrentText, priorRaw);
+    const maxMsgId = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
+
     // 0) 聚焦交互角色实体加权：
     // - 唯一真名/唯一专属别名可全局匹配并加权（含别名 -> 规范名映射）；
     // - 泛称/冲突共享别名（如「大叔」「老板」）仅在当前同场人员 presentOtherIds 中唯一锁定 1 人时消歧，绝不给不在场角色加权！
-    const queryLower = String(focusText || queryText || '').toLowerCase();
+    const queryLower = String(focusText || rawCurrentText || queryText || '').toLowerCase();
     const explicitFocusSet = new Set(
         (Array.isArray(queryContext?.focusNpcs) ? queryContext.focusNpcs : [])
             .map(n => graph?.resolveNpcId?.(n) || (typeof n === 'string' ? n.trim() : ''))
             .filter(Boolean)
     );
     if (graph?.npcs?.size && (queryLower || explicitFocusSet.size)) {
-        const contextualOwnersInRoom = new Map(); // lowerAlias -> Set<npcId>
-        if (presentOtherIds.size > 0 && typeof graph.getContextualAliasesForNpc === 'function') {
-            for (const pid of presentOtherIds) {
-                for (const ca of graph.getContextualAliasesForNpc(pid)) {
-                    const key = ca.trim().toLowerCase();
-                    if (!key) continue;
-                    if (!contextualOwnersInRoom.has(key)) contextualOwnersInRoom.set(key, new Set());
-                    contextualOwnersInRoom.get(key).add(pid);
-                }
-            }
-        }
 
         for (const [npcId, npcObj] of graph.npcs) {
             const idLow = String(npcId || '').trim().toLowerCase();
@@ -338,29 +592,34 @@ export function buildRecallQuerySignals({
 
     // 收集候选扩展词：term -> { score, weight }
     const expansionPool = new Map();
-    const addCandidateTerm = (rawTerm, score, weight) => {
+    const addCandidateTerm = (rawTerm, score, weight, { skipHubDamp = false } = {}) => {
         if (typeof rawTerm !== 'string') return;
         const t = rawTerm.trim().toLowerCase();
         if (t.length < 2) return;
-        if (weightedTerms.has(t) || selfNames.has(t) || GENERIC_EXPANSION_STOPWORDS.has(t)) return;
+        if (weightedTerms.has(t) || selfNames.has(t) || GENERIC_EXPANSION_STOPWORDS.has(t) || CHITCHAT_STOPWORDS.has(t)) return;
         // 必须是当前角色可见子图里真实出现过的词项，避免引入无效噪音
         const df = byTerm.get(t)?.length || 0;
         if (df === 0) return;
-        // 过度高频的泛化词不作为扩展词
-        if (visible.size >= 12 && df > visible.size * 0.45) return;
+        // P1 #9: 用平滑 Hub 抑制曲线替代硬阈值截断，仅淘汰极端泛词 (>65%)；当前在场同伴名豁免 Hub 衰减
+        if (!skipHubDamp && visible.size >= 12 && df > visible.size * 0.65) return;
+        const damp = skipHubDamp ? 1 : computeHubDamp(df, visible.size);
+        const dampedScore = score * damp;
+        const dampedWeight = Math.max(0.08, weight * Math.max(0.35, damp));
         const prev = expansionPool.get(t);
         if (!prev) {
-            expansionPool.set(t, { score, weight });
+            expansionPool.set(t, { score: dampedScore, weight: dampedWeight });
         } else {
-            prev.score += score;
-            if (weight > prev.weight) prev.weight = weight;
+            prev.score += dampedScore;
+            if (dampedWeight > prev.weight) prev.weight = dampedWeight;
         }
     };
 
-    // 精确查询（已有强直接锚点）时，仅加入极轻权重的同场人物作为 tie-breaker，不再注入无关剧情线词冲淡精确命中
+    // 精确查询（已有强直接锚点）或闲聊时，仅加入极轻权重的同场人物作为 tie-breaker，不再注入无关剧情线词冲淡精确命中
     if (!strongExpansion) {
-        for (const pTerm of presentOtherTerms) {
-            addCandidateTerm(pTerm, rarity(pTerm), 0.12);
+        if (!isChitchat) {
+            for (const pTerm of presentOtherTerms) {
+                addCandidateTerm(pTerm, rarity(pTerm), 0.12, { skipHubDamp: true });
+            }
         }
         const expandedTerms = [];
         const expandedWeights = new Map();
@@ -371,6 +630,11 @@ export function buildRecallQuerySignals({
         }
         return {
             ...signals,
+            isTemporalRetrospective,
+            queryConcepts,
+            isChitchat,
+            hasDirectSignal,
+            currentTerms,
             strongExpansion: false,
             hasStrongDirectAnchor,
             weightedTerms,
@@ -383,7 +647,7 @@ export function buildRecallQuerySignals({
     // 弱锚点指代查询：全功率从同场人物 + 最近 30 楼工作记忆 + 未完结剧情线提取当前角色可见锚点词
     const presenceBaseWeight = 0.65;
     for (const pTerm of presentOtherTerms) {
-        addCandidateTerm(pTerm, rarity(pTerm) * 2.2, presenceBaseWeight);
+        addCandidateTerm(pTerm, rarity(pTerm) * 2.2, presenceBaseWeight, { skipHubDamp: true });
     }
 
     // 2) 从当前角色可见子图中提取工作记忆（最近 30 楼）与未完结剧情线锚点词
@@ -460,6 +724,11 @@ export function buildRecallQuerySignals({
 
     return {
         ...signals,
+        isTemporalRetrospective,
+        queryConcepts,
+        isChitchat,
+        hasDirectSignal,
+        currentTerms,
         strongExpansion: true,
         hasStrongDirectAnchor,
         weightedTerms,
@@ -467,6 +736,160 @@ export function buildRecallQuerySignals({
         expandedTerms,
         vectorQueryText
     };
+}
+
+/**
+ * P1 #8: 叙事弧线伪相关反馈（Pre-MMR PRF，仅限当前角色可见子图）：
+ * 从初排高置信 Top-3 种子中提取高稀有度实体桥接与 ±3 楼跨事件时间近邻，
+ * 在 MMR 选取之前柔和提升深埋在远期或关联事件里的线索，且严格不越权、不超越 Top-1、不抬同事件簇。
+ */
+export function computeNarrativeArcPRF({
+    candidateMap,
+    visible,
+    byTerm,
+    rarityFn,
+    selfNames,
+    queryConcepts = null,
+    usedVector = false
+}) {
+    const boosts = new Map();
+    if (!candidateMap || candidateMap.size < 8 || !visible || visible.size < 8) return boosts;
+
+    const activeCands = [];
+    for (const c of candidateMap.values()) {
+        if (!c.isSupersededInNpcMind) activeCands.push(c);
+    }
+    if (activeCands.length < 4) return boosts;
+    activeCands.sort((a, b) => b.score - a.score || a.factId.localeCompare(b.factId));
+
+    const seeds = activeCands.slice(0, 3).filter(s => {
+        const b = s.scoreBreakdown || {};
+        const lex = (b.topicLexical || 0) > 0 ? b.topicLexical : (b.lexical || 0);
+        const vec = usedVector ? Math.max(0, b.vector || 0) : 0;
+        const con = b.concept || 0;
+        return lex >= 0.18 || vec >= 0.32 || con >= 0.35;
+    });
+    if (!seeds.length) return boosts;
+
+    const topScore = activeCands[0].score;
+    const seedIds = new Set(seeds.map(s => s.factId));
+    const seedEventIds = new Set(seeds.map(s => visible.get(s.factId)?.fact?.eventId).filter(Boolean));
+    const entityBridgeMap = new Map(); // term -> { weight, eventIds: Set<string> }
+
+    for (let idx = 0; idx < seeds.length; idx++) {
+        const s = seeds[idx];
+        const vEntry = visible.get(s.factId);
+        if (!vEntry || vEntry.edge?.distortedContent) continue;
+        const sEv = vEntry.fact?.eventId || '';
+        const rankDecay = idx === 0 ? 1.0 : (idx === 1 ? 0.65 : 0.45);
+        const rawEnts = Array.isArray(s.entities) ? s.entities : [];
+        for (const ent of rawEnts) {
+            const term = typeof ent === 'string' ? ent.trim().toLowerCase() : '';
+            if (term.length < 2 || selfNames?.has(term) || GENERIC_EXPANSION_STOPWORDS.has(term) || CHITCHAT_STOPWORDS.has(term)) continue;
+            const df = byTerm?.get(term)?.length || 0;
+            if (df < 2 || df > visible.size * 0.25) continue;
+            const r = rarityFn(term);
+            if (r < 1.8) continue;
+            const damp = computeHubDamp(df, visible.size, { softRatio: 0.08, hardRatio: 0.22 });
+            const w = Math.min(0.08, 0.018 * r * rankDecay * damp);
+            const prev = entityBridgeMap.get(term);
+            if (!prev) {
+                entityBridgeMap.set(term, { weight: w, eventIds: new Set(sEv ? [sEv] : []) });
+            } else {
+                if (w > prev.weight) prev.weight = w;
+                if (sEv) prev.eventIds.add(sEv);
+            }
+        }
+    }
+
+    const seedFloors = seeds.map((s, idx) => ({
+        floor: s.messageId,
+        eventId: visible.get(s.factId)?.fact?.eventId || '',
+        decay: idx === 0 ? 1.0 : (idx === 1 ? 0.6 : 0.4)
+    })).filter(x => Number.isFinite(x.floor));
+
+    const hasQueryConcepts = queryConcepts instanceof Set && queryConcepts.size > 0;
+    for (const cand of activeCands) {
+        if (seedIds.has(cand.factId)) continue;
+        const vEntry = visible.get(cand.factId);
+        if (!vEntry) continue;
+        const candEv = vEntry.fact?.eventId || '';
+        let gain = 0;
+
+        // 1) 稀有实体桥接（跳过与唯一源种子同 eventId 的候选，防止把同事件簇挤占多样性）
+        if (entityBridgeMap.size > 0 && !vEntry.edge?.distortedContent) {
+            for (const [term, info] of entityBridgeMap) {
+                if (!vEntry.terms?.has(term)) continue;
+                if (candEv && info.eventIds.size === 1 && info.eventIds.has(candEv)) continue;
+                gain += info.weight;
+            }
+        }
+
+        // 2) ±3 楼跨事件时间近邻（仅在长对话图谱或已有稀有实体桥接时给予柔和增益，防止小图谱中无关邻楼反超字面/高显著度命中）
+        if ((gain > 0 || visible.size >= 16) && Number.isFinite(cand.messageId) && !(candEv && seedEventIds.has(candEv))) {
+            let bestProx = 0;
+            for (const sf of seedFloors) {
+                const dist = Math.abs(cand.messageId - sf.floor);
+                if (dist >= 1 && dist <= 3) {
+                    const prox = (0.03 / dist) * sf.decay;
+                    if (prox > bestProx) bestProx = prox;
+                }
+            }
+            gain += bestProx;
+        }
+
+        // 3) 概念槽共振（若查询与候选命中相同概念槽且已有桥接/近邻证据，额外轻微增益）
+        if (gain > 0 && hasQueryConcepts && vEntry.concepts?.size) {
+            let cHit = false;
+            for (const cId of queryConcepts) {
+                if (vEntry.concepts.has(cId)) { cHit = true; break; }
+            }
+            if (cHit) gain += 0.015;
+        }
+
+        if (gain > 0) {
+            const capped = Math.min(0.11, gain);
+            // 严禁 PRF 让非种子反超 Top-1 精确命中
+            const maxSafe = Math.max(0, (topScore - 1e-4) - cand.score);
+            const finalBoost = Math.min(capped, maxSafe);
+            if (finalBoost >= 0.005) boosts.set(cand.factId, finalBoost);
+        }
+    }
+
+    return boosts;
+}
+
+/**
+ * P2 #12 + Codex #9: 可选 RRF（Reciprocal Rank Fusion）排名融合
+ * 仅在同时启用向量与词法通道且显式开启 rrfFusion 时使用，仅让具备真实向量的事实参与向量榜。
+ * 严格限定在当前角色可见的未过时事实子图内计算，返回归一化到 [0, 1] 的 Map<factId, number>。
+ */
+export function computeRrfScores(entries, { k = 60 } = {}) {
+    const out = new Map();
+    if (!Array.isArray(entries) || entries.length === 0) return out;
+    const vecRanked = entries
+        .filter(e => (e.hasRealVector !== undefined ? e.hasRealVector : true) && Number(e.rawVectorSimilarity ?? e.similarity) > 0)
+        .sort((a, b) => ((Number(b.rawVectorSimilarity ?? b.similarity) - Number(a.rawVectorSimilarity ?? a.similarity)) || a.factId.localeCompare(b.factId)));
+    const lexRanked = entries
+        .filter(e => Number(e.lexicalScore) > 0)
+        .sort((a, b) => (b.lexicalScore - a.lexicalScore) || a.factId.localeCompare(b.factId));
+
+    const vecRank = new Map();
+    for (let i = 0; i < vecRanked.length; i++) vecRank.set(vecRanked[i].factId, i + 1);
+    const lexRank = new Map();
+    for (let i = 0; i < lexRanked.length; i++) lexRank.set(lexRanked[i].factId, i + 1);
+
+    const maxPossible = (vecRanked.length > 0 ? 1 / (k + 1) : 0) + (lexRanked.length > 0 ? 1 / (k + 1) : 0);
+    if (maxPossible <= 0) return out;
+
+    for (const e of entries) {
+        const rv = vecRank.get(e.factId);
+        const rl = lexRank.get(e.factId);
+        if (!rv && !rl) continue;
+        const raw = (rv ? 1 / (k + rv) : 0) + (rl ? 1 / (k + rl) : 0);
+        out.set(e.factId, Math.min(1, raw / maxPossible));
+    }
+    return out;
 }
 
 /**
@@ -658,6 +1081,11 @@ export function computeRoleSalience({ fact, edge, visibleText, selfNames, thread
 
     if (!isDistorted && fact?.state && typeof fact.state === 'object') {
         raw += 0.10;
+    }
+
+    // P2 #11: 事实级四档重要度修正（严格受 !isDistorted 隔离约束，绝不从失真传闻背后的真相透漏重要度）
+    if (!isDistorted && typeof fact?.importance === 'string' && Object.prototype.hasOwnProperty.call(IMPORTANCE_SALIENCE_DELTA, fact.importance)) {
+        raw += IMPORTANCE_SALIENCE_DELTA[fact.importance];
     }
 
     return Math.min(1, Math.max(0, raw / 2.0));

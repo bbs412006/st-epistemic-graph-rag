@@ -1,5 +1,6 @@
 import {buildBackfillSystemPrompt} from './provider_api.js';
 import {RECALL_JUDGE_RULES,buildRecallJudgePrompt,parseRecallJudgeResponse} from './recall_judge.js';
+import {stableDigestHex} from './recall_reranker.js';
 
 // Destination binding is separate from the graph and display log. Keep the
 // original provider namespace so inherited connection secrets need no copying.
@@ -28,14 +29,45 @@ export function destination(api,ctx) {
         profile?.['api-url'],profile?.apiUrl,profile?.baseUrl,profile?.proxy,profile?.preset];
 }
 
-export async function evaluateRecall({entry,replyText,config,kind,model,signal,diagnostics,send}) {
+export async function evaluateRecall({entry,replyText,config,kind,model,signal,diagnostics,send,chatId='',cache=null,forceRefresh=false}) {
     const systemPrompt=buildBackfillSystemPrompt(RECALL_JUDGE_RULES,{
         mode:config.mode, customSystemPrefix:config.customSystemPrefix
     });
     const prompt=buildRecallJudgePrompt(entry,{replyText});
-    const raw=await send(config,{kind,systemPrompt,prompt,diagnostics,requireComplete:true,
-        responseLength:1024,signal,timeoutMs:120000});
-    diagnostics.responseChars=raw?.length;
-    diagnostics.decoding=true;
+    // Codex #4 修复：在缓存任务内部完成 parseRecallJudgeResponse 校验，确保畸形 JSON 绝不写入缓存毒化后续重试
+    const fetchAndValidateRaw=async (runSignal)=>{
+        const rawText=await send(config,{kind,systemPrompt,prompt,diagnostics,requireComplete:true,
+            responseLength:1024,signal:runSignal,timeoutMs:120000});
+        if (diagnostics) {
+            diagnostics.responseChars=rawText?.length;
+            diagnostics.decoding=true;
+        }
+        parseRecallJudgeResponse(rawText,entry,{model});
+        return rawText;
+    };
+    let raw;
+    if (cache && typeof cache.run === 'function') {
+        // Codex #13 修复：将实际生效的 systemPrompt（含 customSystemPrefix）纳入裁判缓存摘要
+        const digest=await stableDigestHex({
+            v:2,
+            kind,
+            mode:config.mode,
+            baseUrl:config.baseUrl||'',
+            model:config.model||'',
+            apiFormat:config.apiFormat||'auto',
+            profileId:config.profileId||'',
+            systemPrompt,
+            prompt
+        });
+        const cacheKey=`${chatId || entry?.chatId || 'global'}::${digest}`;
+        const res=await cache.run(cacheKey,fetchAndValidateRaw,{signal,forceRefresh:Boolean(forceRefresh)});
+        raw=res.value;
+    } else {
+        raw=await fetchAndValidateRaw(signal);
+    }
+    if (diagnostics) {
+        diagnostics.responseChars=raw?.length;
+        diagnostics.decoding=true;
+    }
     return parseRecallJudgeResponse(raw,entry,{model});
 }

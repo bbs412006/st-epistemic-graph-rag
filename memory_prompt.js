@@ -24,7 +24,7 @@ export function _liveRecall(graph, npc, item, floor) {
 /**
  * 将检索结果格式化为注入模型的双界认知边界 XML 提示词块
  */
-export function buildEpistemicPrompt(graph, { npcId, activeFacts = [], coreFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, outEmittedFacts = null, outHistoricalFactIds = null, outCommitmentReminders = null, outFocusLines = null, compactRules = false, queryContext = null, presetCalendar = false, visibleFullFloors = null, hiddenFloorCeiling = null, queryText = '' }) {
+export function buildEpistemicPrompt(graph, { npcId, activeFacts = [], coreFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, outEmittedFacts = null, outHistoricalFactIds = null, outEmittedHistorical = null, outCommitmentReminders = null, outFocusLines = null, compactRules = false, queryContext = null, presetCalendar = false, visibleFullFloors = null, hiddenFloorCeiling = null, queryText = '' }) {
     const rOpts = normalizeRecallV2Options(recallOptions ?? graph.recallOptions);
     const resolvedNpc = graph.resolveNpcId(npcId);
     if (graph.archivedNpcs.has(resolvedNpc)) return '';
@@ -312,6 +312,7 @@ export function buildEpistemicPrompt(graph, { npcId, activeFacts = [], coreFacts
             if (used + line.length + 1 <= budget) {
                 selectedHist.push(line);
                 if (Array.isArray(outHistoricalFactIds)) outHistoricalFactIds.push(item.factId);
+                if (Array.isArray(outEmittedHistorical)) outEmittedHistorical.push({ factId: item.factId, entities: item.entities });
                 used += line.length + 1;
             } else {
                 break;
@@ -349,6 +350,9 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         outSceneMerged = null,
         presentNpcs = null,
         focusNpcs = null,
+        querySegments = null,
+        rerankCandidates = null,
+        signal = null,
         presetCalendar = false,
         compactRules = false,
         visibleFullFloors = null,
@@ -379,6 +383,11 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
     );
 
     const rawByNpc = await Promise.all(npcs.map(async (npc) => {
+        if (signal?.aborted) {
+            const abortErr = new Error('Aborted');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+        }
         const npcPresentContext = observedPresent.includes(npc) ? observedPresent : [npc];
         const isCompanion = npcs.length >= 2 && focusSet.size > 0 && !focusSet.has(npc);
         const npcTopK = isCompanion ? Math.min(topK, Math.max(2, Math.min(5, Math.ceil(topK * 0.45)))) : topK;
@@ -388,13 +397,20 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             queryText: !observedPresent.includes(npc) && options.turnText ? options.turnText : queryText,
             currentMsgId,
             topK: npcTopK,
-            queryContext: { presentNpcs: npcPresentContext, focusNpcs: [...focusSet], turnText: options.turnText },
+            queryContext: { presentNpcs: npcPresentContext, focusNpcs: [...focusSet], turnText: options.turnText, ...(querySegments ? { querySegments } : {}) },
             recallOptions,
+            rerankCandidates,
+            signal,
             outMeta: npcMeta,
             visibleFullFloors,
             hiddenFloorCeiling,
             fallbackToVisible
         });
+        if (signal?.aborted) {
+            const abortErr = new Error('Aborted');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+        }
         const seenResFacts = new Set();
         const mergedActive = [];
         for (const item of [...(Array.isArray(res?.coreFacts) ? res.coreFacts : []), ...(Array.isArray(res?.activeFacts) ? res.activeFacts : [])]) {
@@ -482,6 +498,15 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             }
             if (it.isHopExpanded && !it.isSiblingPulled) {
                 hopCandidates.push(it);
+                continue;
+            }
+            // Codex #8 修复：已由副 API 语义精排显式通过的种子直接保留，避免本地字面阈值反手推翻语义判断
+            const passedLlmRerank = Boolean(
+                rec.meta?.usedLlmRerank &&
+                Number.isFinite(Number(it.llmRerankScore ?? it.scoreBreakdown?.llmScore))
+            );
+            if (passedLlmRerank) {
+                registerKept(it);
                 continue;
             }
             const lex = itemTopicLex(it);

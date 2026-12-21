@@ -1,7 +1,10 @@
 // Haro runtime · Prepare the generation from committed evidence.
 import { turnVectorLookup } from './vector_recall.js';
 import { ASSISTANT_GENERATION_TYPES, BUILD_PROMPT_TAG, MODULE, PERSPECTIVE_TAG, PROMPT_TAG, analysisRoute, clearGenerationPrompts, currentChatId, currentStoryFilter, getSettings, log, toast } from './runtime_config.js';
-import { buildState, jobState, promptState, storeState } from './runtime_state.js';
+import { abortActiveRerank, archiveState, buildState, jobState, promptState, storeState } from './runtime_state.js';
+import { rerankCandidatesWithLlm } from './recall_reranker.js';
+import { analysisProvider } from './judge_tasks.js';
+import { buildBackfillSystemPrompt, generateSummary } from './provider_api.js';
 import { getContext } from '../../../extensions.js';
 import { enterGenerationPhase, generationStats, logFloorStamp, memoryLogStore, recordRecallLog, startGenerationTrace, stopBeforeRecall, traceFlow } from './diagnostics.js';
 import { latestStoryForTurn, openingChanged, recapOnly, recentNarrativeStart, recentWriterText, sceneHistoryText, sceneOmission, switchedOpening, writerBoundary } from './history_window.js';
@@ -13,7 +16,7 @@ import { reconcileFloors } from './branch_sync.js';
 import { bindCurrentPersona, looksLikeCardTitleLabel, personaStamp, usesTransAmCalendar } from './turn_source.js';
 import { graphForSend } from './graph_commit.js';
 import { checkLegacyFollowups } from './followup_tasks.js';
-import { buildCleanQuery, computeVisibleFullFloors, currentQueryTurn, inferLatestSceneLocation, narrativeText, perspectiveChanged, resolveHostExtensionPrompt, resolveHostMacroLine, resolveLatestObservedPresence, resolveSceneNpcs, resolveVisiblePresentNpcsForNpc, samePerspective, transamWindowCoordinated, writingPerspective } from './writing_context.js';
+import { buildCleanQuery, buildQuerySegments, computeVisibleFullFloors, currentQueryTurn, inferLatestSceneLocation, narrativeText, perspectiveChanged, resolveHostExtensionPrompt, resolveHostMacroLine, resolveLatestObservedPresence, resolveSceneNpcs, resolveVisiblePresentNpcsForNpc, samePerspective, transamWindowCoordinated, writingPerspective } from './writing_context.js';
 import { eventSource, event_types, extension_prompt_types, setExtensionPrompt } from '../../../../script.js';
 import { filterOutgoingArchive } from './request_delivery.js';
 import { describeAssistantStoryBody, floorStamp, rowData, turnContinuityHint } from './backfill.js';
@@ -29,6 +32,7 @@ export async function interceptGeneration(chat, contextSize, abort, type) {
     const s = getSettings();
     clearGenerationPrompts(!s.enabled || ASSISTANT_GENERATION_TYPES.has(type));
     if (!s.enabled) {
+        abortActiveRerank();
         jobState.preparingGeneration = null;
         promptState.pendingRecallContext = null;
         promptState.generationEpoch++;
@@ -36,6 +40,7 @@ export async function interceptGeneration(chat, contextSize, abort, type) {
     }
     // 非助手生成请求（如 quiet / impersonate / 外部 MVU 更新）仅清空注入槽，绝不覆盖等待落定的 pendingRecallContext 或打断正在进行的生成轮次
     if (!ASSISTANT_GENERATION_TYPES.has(type) || !Array.isArray(chat) || chat.length === 0) return;
+    abortActiveRerank();
     promptState.pendingRecallContext = null;
     const myEpoch = ++promptState.generationEpoch;
     const prior = promptState.regenerationSource;
@@ -146,6 +151,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     const beforeFloorStamp = rawChat[targetFloor] ? floorStamp(rawChat[targetFloor]) : '';
 
     const queryText = buildCleanQuery(chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter(s));
+    const querySegments = buildQuerySegments(chat, precomputedFloors, resolvedNpc, isSceneMode, currentStoryFilter(s));
     const turnText = currentQueryTurn(rawChat, queryText, retrievalMsgId);
     const topK = Number(s.topK) || 8;
     const maxPromptChars = Number(s.maxPromptChars) || 3200;
@@ -198,64 +204,128 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace) {
     const visibleFullFloors = computeVisibleFullFloors(chat, precomputedFloors, rawChat, effectivePreCutoff, resolvedNpc, isSceneMode, s, graph, preFirstNarrative);
     const hasNarratorFacts = graph.hasEnabledNarration();
     let recallElapsedMs = 0;
-    if (!skipOpeningRecall) {
-        enterGenerationPhase(trace, 'recall');
-        const recallStartMs = trace.since;
-        if (isSceneMode) {
-            const observedPresent = resolveLatestObservedPresence(rawChat, retrievalMsgId);
-            if (Array.isArray(followState.targetNpcs)) {
-                sceneNpcs = followState.targetNpcs.slice(0, 4);
-                sceneFocusNpcs = sceneNpcs.slice();
-                usedPresentNpcs = observedPresent;
-            } else {
-                const scenePick = resolveSceneNpcs(rawChat, { maxFloor: retrievalMsgId, queryText, observedPresent });
-                sceneNpcs = scenePick.sceneNpcs;
-                sceneFocusNpcs = scenePick.focusNpcs;
-                usedPresentNpcs = observedPresent;
-            }
-            if (sceneNpcs.length || hasNarratorFacts) scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
-                turnText,
-                topK,
-                maxPromptChars,
-                recallOptions: recallOpts,
-                presentNpcs: observedPresent,
-                focusNpcs: sceneFocusNpcs,
-                currentLocation: currentSceneLocation,
-                outInjectedByNpc: injectedFactsByNpc,
-                outCommitmentReminders: emittedReminders,
-                outFocusLines: focusLines,
-                outRecallDetails: sceneRecallDetails,
-                outSceneMerged: sceneMergedItems,
-                presetCalendar,
-                compactRules,
-                visibleFullFloors,
-                fallbackToVisible: true,
-                hiddenFloorCeiling
-            });
-        } else {
-            const presentNpcs = resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, retrievalMsgId);
-            usedPresentNpcs = presentNpcs;
-            singleMeta = {};
-            const res = await graph.retrieveContextForNpc({
-                npcId: resolvedNpc,
-                queryText,
-                currentMsgId: retrievalMsgId,
-                topK,
-                queryContext: { presentNpcs, turnText },
-                recallOptions: recallOpts,
-                outMeta: singleMeta,
-                visibleFullFloors,
-                fallbackToVisible: true,
-                hiddenFloorCeiling
-            });
-            activeFacts = res.activeFacts;
-            coreFacts = Array.isArray(res.coreFacts) ? res.coreFacts : [];
-            historicalFacts = res.historicalFacts;
+    // Codex #1 + P2 #10: 为本轮生成创建专属精排 AbortController，并在每次精排请求（含粗排+细排）前强校验发起聊天与生成轮次
+    const rerankController = typeof AbortController === 'function' ? new AbortController() : null;
+    promptState.activeRerankController = rerankController;
+    const rerankSignal = rerankController?.signal || null;
+    const isGenerationStillActive = () => Boolean(
+        myEpoch === promptState.generationEpoch &&
+        getSettings().enabled &&
+        getContext()?.chatId === startChatId &&
+        storeState.activeGraphChatId === startChatId &&
+        !rerankSignal?.aborted
+    );
+    const makeStaleAbortError = () => {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        return err;
+    };
+    const rerankProvider = analysisProvider(s);
+    const canRunLlmRerank = Boolean(
+        s.llmRerank === true &&
+        (rerankProvider?.config?.mode || 'tavern') !== 'tavern' &&
+        typeof rerankCandidatesWithLlm === 'function' &&
+        !archiveState.backfillJob &&
+        !background
+    );
+    const guardedGenerateSummaryForRerank = async (cfgArg, reqArg, ctxArg) => {
+        if (!isGenerationStillActive() || reqArg?.signal?.aborted) {
+            throw makeStaleAbortError();
         }
-        enterGenerationPhase(trace, 'compose');
-        recallElapsedMs = Math.max(0, trace.since - recallStartMs);
-    } else {
-        enterGenerationPhase(trace, 'compose');
+        return generateSummary(cfgArg, { ...reqArg, kind: rerankProvider.kind }, ctxArg);
+    };
+    const llmRerankCb = canRunLlmRerank
+        ? ({ npcId, queryText: qText, querySegments: qSegs, candidates, topK: kLim, signal }) => {
+            if (!isGenerationStillActive() || signal?.aborted) {
+                throw makeStaleAbortError();
+            }
+            return rerankCandidatesWithLlm({
+                chatId: startChatId,
+                npcId,
+                queryText: qText,
+                querySegments: qSegs,
+                candidates,
+                topK: kLim,
+                summaryApi: rerankProvider.config,
+                generateSummaryFn: guardedGenerateSummaryForRerank,
+                buildSystemPromptFn: typeof buildBackfillSystemPrompt === 'function' ? buildBackfillSystemPrompt : null,
+                ctx: context,
+                cache: promptState.rerankLruCache,
+                minScore: Number(s.llmRerankMinScore) || 1.5,
+                signal: signal || rerankSignal
+            });
+        }
+        : null;
+    try {
+        if (!skipOpeningRecall) {
+            enterGenerationPhase(trace, 'recall');
+            const recallStartMs = trace.since;
+            if (isSceneMode) {
+                const observedPresent = resolveLatestObservedPresence(rawChat, retrievalMsgId);
+                if (Array.isArray(followState.targetNpcs)) {
+                    sceneNpcs = followState.targetNpcs.slice(0, 4);
+                    sceneFocusNpcs = sceneNpcs.slice();
+                    usedPresentNpcs = observedPresent;
+                } else {
+                    const scenePick = resolveSceneNpcs(rawChat, { maxFloor: retrievalMsgId, queryText, observedPresent });
+                    sceneNpcs = scenePick.sceneNpcs;
+                    sceneFocusNpcs = scenePick.focusNpcs;
+                    usedPresentNpcs = observedPresent;
+                }
+                if (sceneNpcs.length || hasNarratorFacts) scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
+                    turnText,
+                    querySegments,
+                    rerankCandidates: llmRerankCb,
+                    signal: rerankSignal,
+                    topK,
+                    maxPromptChars,
+                    recallOptions: recallOpts,
+                    presentNpcs: observedPresent,
+                    focusNpcs: sceneFocusNpcs,
+                    currentLocation: currentSceneLocation,
+                    outInjectedByNpc: injectedFactsByNpc,
+                    outCommitmentReminders: emittedReminders,
+                    outFocusLines: focusLines,
+                    outRecallDetails: sceneRecallDetails,
+                    outSceneMerged: sceneMergedItems,
+                    presetCalendar,
+                    compactRules,
+                    visibleFullFloors,
+                    fallbackToVisible: true,
+                    hiddenFloorCeiling
+                });
+            } else {
+                const presentNpcs = resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, retrievalMsgId);
+                usedPresentNpcs = presentNpcs;
+                singleMeta = {};
+                const res = await graph.retrieveContextForNpc({
+                    npcId: resolvedNpc,
+                    queryText,
+                    currentMsgId: retrievalMsgId,
+                    topK,
+                    queryContext: { presentNpcs, turnText, querySegments },
+                    recallOptions: recallOpts,
+                    rerankCandidates: llmRerankCb,
+                    signal: rerankSignal,
+                    outMeta: singleMeta,
+                    visibleFullFloors,
+                    fallbackToVisible: true,
+                    hiddenFloorCeiling
+                });
+                activeFacts = res.activeFacts;
+                coreFacts = Array.isArray(res.coreFacts) ? res.coreFacts : [];
+                historicalFacts = res.historicalFacts;
+            }
+            enterGenerationPhase(trace, 'compose');
+            recallElapsedMs = Math.max(0, trace.since - recallStartMs);
+        } else {
+            enterGenerationPhase(trace, 'compose');
+        }
+    } catch (err) {
+        if (err?.name === 'AbortError' || rerankSignal?.aborted || !isGenerationStillActive()) return;
+        throw err;
+    } finally {
+        if (promptState.activeRerankController === rerankController) promptState.activeRerankController = null;
     }
 
     lookup.finish(isSceneMode ? sceneRecallDetails.some(detail=>detail.meta?.usedVector) : singleMeta?.usedVector);

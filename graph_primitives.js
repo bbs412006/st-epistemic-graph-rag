@@ -560,6 +560,103 @@ export function formatChronologicalLabel(fact, edge, currentStoryTime = '', curr
     return floorLabel || '未知时间';
 }
 
+const FACT_IMPORTANCE_ALIASES = Object.freeze({
+    milestone: 'milestone', critical: 'milestone', major: 'milestone',
+    '里程碑': 'milestone', '转折': 'milestone', '关键转折': 'milestone', '核心': 'milestone',
+    high: 'high', important: 'high', '重要': 'high', '高': 'high',
+    normal: 'normal', medium: 'normal', standard: 'normal', '普通': 'normal', '常规': 'normal', '中': 'normal',
+    low: 'low', minor: 'low', trivial: 'low', '日常': 'low', '琐碎': 'low', '低': 'low'
+});
+
+/**
+ * 归一化事实级重要度四档：milestone | high | normal | low（未提供或非法返回 null，保留 v2.3.2 的 importance==='core' 给 isCore）
+ */
+export function normalizeFactImportance(raw) {
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+        if (raw >= 4) return 'milestone';
+        if (raw >= 3) return 'high';
+        if (raw >= 2) return 'normal';
+        if (raw >= 1) return 'low';
+        return null;
+    }
+    if (typeof raw !== 'string') return null;
+    const key = raw.trim().toLowerCase();
+    if (!key) return null;
+    return FACT_IMPORTANCE_ALIASES[key] || null;
+}
+
+/**
+ * 解析实体主/次角色标注（支持显式 focalEntities/secondaryEntities，以及实体名中的「[主]/[次]/主:/核心:/辅:/背景:」前缀后缀）。
+ */
+export function parseEntityRoleAnnotations(rawEntities, rawFocal = null, rawSecondary = null) {
+    const cleanList = [];
+    const focalList = [];
+    const secondaryList = [];
+    const seenClean = new Set();
+    const seenFocal = new Set();
+    const seenSecondary = new Set();
+
+    const pushUnique = (arr, seen, name) => {
+        const clean = typeof name === 'string' ? name.trim() : '';
+        if (!clean) return '';
+        const low = clean.toLowerCase();
+        if (!seen.has(low)) {
+            seen.add(low);
+            arr.push(clean);
+        }
+        return clean;
+    };
+
+    const parseOne = (item) => {
+        if (typeof item !== 'string') return { name: '', role: null };
+        let s = item.trim();
+        if (!s) return { name: '', role: null };
+        let role = null;
+        if (/^(?:主|核心|focal|primary)\s*[:：]\s*/i.test(s)) {
+            role = 'focal';
+            s = s.replace(/^(?:主|核心|focal|primary)\s*[:：]\s*/i, '').trim();
+        } else if (/^(?:次|辅|背景|secondary|minor)\s*[:：]\s*/i.test(s)) {
+            role = 'secondary';
+            s = s.replace(/^(?:次|辅|背景|secondary|minor)\s*[:：]\s*/i, '').trim();
+        }
+        if (/\s*[\[(（](?:主|核心|focal|primary)[\])）]\s*$/i.test(s)) {
+            role = 'focal';
+            s = s.replace(/\s*[\[(（](?:主|核心|focal|primary)[\])）]\s*$/i, '').trim();
+        } else if (/\s*[\[(（](?:次|辅|背景|secondary|minor)[\])）]\s*$/i.test(s)) {
+            role = 'secondary';
+            s = s.replace(/\s*[\[(（](?:次|辅|背景|secondary|minor)[\])）]\s*$/i, '').trim();
+        }
+        return { name: s, role };
+    };
+
+    if (Array.isArray(rawEntities)) {
+        for (const item of rawEntities) {
+            const { name, role } = parseOne(item);
+            if (!name) continue;
+            pushUnique(cleanList, seenClean, name);
+            if (role === 'focal') pushUnique(focalList, seenFocal, name);
+            else if (role === 'secondary') pushUnique(secondaryList, seenSecondary, name);
+        }
+    }
+    if (Array.isArray(rawFocal)) {
+        for (const item of rawFocal) {
+            const { name } = parseOne(item);
+            if (!name) continue;
+            pushUnique(cleanList, seenClean, name);
+            pushUnique(focalList, seenFocal, name);
+        }
+    }
+    if (Array.isArray(rawSecondary)) {
+        for (const item of rawSecondary) {
+            const { name } = parseOne(item);
+            if (!name) continue;
+            pushUnique(cleanList, seenClean, name);
+            if (!seenFocal.has(name.toLowerCase())) pushUnique(secondaryList, seenSecondary, name);
+        }
+    }
+    return { entities: cleanList, focalEntities: focalList, secondaryEntities: secondaryList };
+}
+
 export function normalizeNarrativeFields(f) {
     const out = {};
     const narrative = normalizeNarrative(f.narrative);
@@ -570,6 +667,8 @@ export function normalizeNarrativeFields(f) {
     if (s && ['entity', 'field', 'value'].every(k => typeof s[k] === 'string' && s[k].trim())) {
         out.state = { entity: s.entity.trim().slice(0, 120), field: s.field.trim().slice(0, 120), value: s.value.trim().slice(0, 500) };
     }
+    const imp = normalizeFactImportance(f.importance);
+    if (imp) out.importance = imp;
     return out;
 }
 

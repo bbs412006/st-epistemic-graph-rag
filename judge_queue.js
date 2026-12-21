@@ -140,7 +140,7 @@ export function drainDeferredAutoJudge() {
     }
 }
 
-export async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = false, ownedJob = null } = {}) {
+export async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = false, ownedJob = null, force = false } = {}) {
     if (!memoryLogStore || typeof evaluateRecall !== 'function') {
         throw Error('当前环境未加载召回裁判模块');
     }
@@ -174,10 +174,15 @@ export async function runRecallJudgeSingle(chatId, logId, { signal = null, isAut
     if (isAuto) traceFlow('judge',entry.floor);
     memoryLogStore.saveAiEval(cid, logId, { status: 'pending', model: modelLbl });
     refreshMemoryPanel();
+    let timedOut = false;
     try {
         const parsed=await traceApiCall('召回评分',ctx,diagnostics=>evaluateRecall({
             entry,replyText:liveReplyText,config:cfg,kind,model:modelLbl,signal,diagnostics,
-            send:(config,opts)=>boundedTurnWait(generateSummary(config,opts,ctx),120000,signal,()=>ownedJob?.controller?.abort())
+            chatId:cid,cache:scoreState.judgeLruCache,forceRefresh:Boolean(force),
+            send:(config,opts)=>boundedTurnWait(generateSummary(config,opts,ctx),120000,opts?.signal || signal,()=>{
+                timedOut = true;
+                ownedJob?.controller?.abort();
+            })
         }),entry.floor);
         if (expectedRoute!==analysisRoute()) {
             memoryLogStore.saveAiEval(cid,logId,null);
@@ -201,7 +206,7 @@ export async function runRecallJudgeSingle(chatId, logId, { signal = null, isAut
         refreshMemoryPanel();
         return saved;
     } catch (err) {
-        const timeout = err?.code === 'TURN_TIMEOUT' || err?.code === 'TIMEOUT' || err?.name === 'TimeoutError';
+        const timeout = timedOut || err?.code === 'TURN_TIMEOUT' || err?.code === 'TIMEOUT' || err?.name === 'TimeoutError';
         if (!timeout && (signal?.aborted || err?.name === 'AbortError')) {
             memoryLogStore.saveAiEval(cid, logId, entry.aiEval?.status === 'done' ? entry.aiEval : null);
             if (isAuto) markAutoJudge(cid,logId,'judgeInterrupted');
@@ -342,7 +347,7 @@ export async function runRecallJudgeBatch({ limit = 10 } = {}) {
             job.progress = `正在 AI 评分 ${i + 1}/${targets.length}（#${target.floor ?? '?'}楼）…`;
             refreshMemoryPanel();
             try {
-                const res = await runRecallJudgeSingle(cid, target.id, { signal: controller?.signal, isAuto: false, ownedJob: job });
+                const res = await runRecallJudgeSingle(cid, target.id, { signal: controller?.signal, isAuto: false, ownedJob: job, force: true });
                 if (res?.aiEval?.status === 'done') succeeded++;
             } catch {
                 failed++;

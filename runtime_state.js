@@ -1,5 +1,6 @@
 // Haro runtime · Live state is grouped by lifetime. Higher-layer callbacks are bound only at startup.
 import { createTaskRegistry } from './task_registry.js';
+import { createDeduplicatedLruCache } from './recall_reranker.js';
 
 export const storeState = {
     activeGraphChatId: '',
@@ -65,6 +66,7 @@ export const scoreState = {
     lastAutoJudgeNote: '',
     judgeTickets: new Map(),
     judgeWakeTimer: null,
+    judgeLruCache: typeof createDeduplicatedLruCache === 'function' ? createDeduplicatedLruCache({ maxEntries: 16 }) : null,
 };
 
 export const promptState = {
@@ -74,7 +76,16 @@ export const promptState = {
     regenerationSource: null,
     pendingRecallContext: null,
     storyPlans: new WeakMap(),
+    activeRerankController: null,
+    rerankLruCache: typeof createDeduplicatedLruCache === 'function' ? createDeduplicatedLruCache({ maxEntries: 16 }) : null,
 };
+
+export function abortActiveRerank() {
+    if (!promptState.activeRerankController) return;
+    const ctrl = promptState.activeRerankController;
+    promptState.activeRerankController = null;
+    try { ctrl.abort(); } catch { /* ignore */ }
+}
 
 export const archiveState = {
     backfillJob: null,

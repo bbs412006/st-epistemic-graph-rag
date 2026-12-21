@@ -1,5 +1,5 @@
 // Validate and index events and their associated evidence.
-import { GROUP_TERMS, normalizeFactAbilities, normalizeNarrativeFields } from './graph_primitives.js';
+import { GROUP_TERMS, normalizeFactAbilities, normalizeNarrativeFields, parseEntityRoleAnnotations } from './graph_primitives.js';
 import { isPersonaReference } from './persona_identity.js';
 import { narratorFields } from './narrator_memory.js';
 import { stateKey } from './role_engine.js';
@@ -158,6 +158,7 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
         // Only a matched local record can restore an author's decision.
         // Never take author fields from the inline model payload.
         const edit = options.retainedAuthorEdits?.get(f.id);
+        const parsedRoles = parseEntityRoleAnnotations(f.entities, f.focalEntities, f.secondaryEntities);
         const factRecord = {
             id: f.id,
             shortId,
@@ -170,7 +171,9 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
             timestamp: f.timestamp || scene.timestamp || `第${f.messageId ?? eventRecord.messageId ?? 0}楼`,
             content: f.content,
             anchor: typeof f.anchor === 'string' ? f.anchor.trim() : '',
-            entities: Array.isArray(f.entities) ? f.entities : [],
+            entities: parsedRoles.entities,
+            ...(parsedRoles.focalEntities.length ? { focalEntities: parsedRoles.focalEntities } : {}),
+            ...(parsedRoles.secondaryEntities.length ? { secondaryEntities: parsedRoles.secondaryEntities } : {}),
             keywords: Array.isArray(f.keywords) ? f.keywords : [],
             supersededBy: f.supersededBy || null,
             supersedesFactId,

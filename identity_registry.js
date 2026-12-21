@@ -476,6 +476,18 @@ export function mergeNpcs(graph, sourceNpcId, targetNpcId, { keepSourceAsAlias =
         if (Array.isArray(fact.entities) && fact.entities.includes(srcId)) {
             fact.entities = replaceList(fact.entities);
         }
+        // Codex #15 修复：同步迁移并去重 focalEntities 与 secondaryEntities，避免合并后旧名残留并在导出重导时复活
+        if (Array.isArray(fact.focalEntities) && fact.focalEntities.includes(srcId)) {
+            fact.focalEntities = replaceList(fact.focalEntities);
+        }
+        if (Array.isArray(fact.secondaryEntities) && fact.secondaryEntities.includes(srcId)) {
+            fact.secondaryEntities = replaceList(fact.secondaryEntities);
+        }
+        if (Array.isArray(fact.focalEntities) && Array.isArray(fact.secondaryEntities)) {
+            const focalLower = new Set(fact.focalEntities.map(x => String(x || '').trim().toLowerCase()));
+            fact.secondaryEntities = fact.secondaryEntities.filter(x => !focalLower.has(String(x || '').trim().toLowerCase()));
+            if (!fact.secondaryEntities.length) delete fact.secondaryEntities;
+        }
     }
 
     let updatedPresenceFloors = 0;

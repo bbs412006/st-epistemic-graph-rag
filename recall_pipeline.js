@@ -28,6 +28,24 @@ export function queryFromWindow(chat, floors, npc, isSceneMode, storyFilter, isK
     return clipQueryRow(lines[0], 1499 - latest.length) + '\n' + latest;
 }
 
+export function querySegmentsFromWindow(chat, floors, npc, isSceneMode, storyFilter, isKnownAbsent) {
+    const lines = [];
+    for (let i = chat.length - 1; i >= 0 && lines.length < 2; i--) {
+        if (chat[i]?.is_system) continue;
+        if (!isSceneMode && npc && isKnownAbsent(npc, floors[i])) continue;
+        const resolved = extractQueryFloorText(chat[i], storyFilter, floors[i]);
+        const cleaned = chat[i]?.is_user
+            ? resolved.text
+            : String(resolved.text || '').replace(STRUCTURED_STATUS_PANEL_RE, '').trim();
+        if (cleaned) lines.unshift(clipQueryRow(cleaned, 1200));
+    }
+    if (!lines.length) return { currentText: '', recentTexts: [] };
+    return {
+        currentText: lines[lines.length - 1],
+        recentTexts: lines.slice(0, -1)
+    };
+}
+
 export function visibleFullFloors(chat, precomputedFloors, rawChat, cutoff, resolvedNpc, isSceneMode, settings, targetGraph, firstNarrative = null) {
     const visibleFullFloors = new Set();
     if (!Array.isArray(chat) || chat.length === 0) return visibleFullFloors;

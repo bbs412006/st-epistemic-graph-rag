@@ -1880,6 +1880,18 @@ function settingsTabHtml(state = {}) {
               <span>二阶认知标注<small>仅对在场角色标注“你告诉过、对方告诉过、共同亲历”</small></span>
               <input type="checkbox" data-config-field="recallV2.theoryOfMind" ${s.recallV2?.theoryOfMind !== false ? 'checked' : ''}>
             </label>
+            <label class="egm-pref-row">
+              <span>RRF 排名融合（可选）<small>默认关闭；向量与词法双开时按排名倒数融合，适合余弦分值偏平的向量模型</small></span>
+              <input type="checkbox" data-config-field="recallV2.rrfFusion" ${s.recallV2?.rrfFusion === true ? 'checked' : ''}>
+            </label>
+            <label class="egm-pref-row">
+              <span>精准模式：副 API 决策精排（可选）<small>默认关闭；0–3 分二次筛选，自动缓存去重，超时/失败回退本地；按本轮每个在场角色分别请求，单角色候选超 24 条时分粗排+细排 2 次请求</small></span>
+              <input type="checkbox" data-config-field="llmRerank" ${s.llmRerank === true ? 'checked' : ''}>
+            </label>
+            <label class="egm-pref-row" data-config="llmRerankMinScore" ${s.llmRerank === true ? '' : 'hidden'}>
+              <span>精排入选阈值（0.1–3.0）<small>默认 1.5；修改阈值直接复用缓存，不额外请求副 API</small></span>
+              <input class="text_pole" type="number" min="0.1" max="3" step="0.1" data-config-field="llmRerankMinScore" value="${escapeHtml(String(Number(s.llmRerankMinScore) || 1.5))}" style="max-width:86px;">
+            </label>
           </div>
         </details>
       </section>
@@ -3292,7 +3304,7 @@ async function saveSettingsFromPanel(sourceEl = null) {
     if (excludeTagsEl) patch.excludeTags = String(excludeTagsEl.value || '');
     const excludeRegexEl = panel.querySelector('[data-config-field="excludeRegex"]');
     if (excludeRegexEl) patch.excludeRegex = String(excludeRegexEl.value || '');
-    const rv2Keys = ['queryExpansion', 'mmr', 'strength', 'salience', 'episodes', 'episodeHeaders', 'theoryOfMind'];
+    const rv2Keys = ['queryExpansion', 'mmr', 'strength', 'salience', 'episodes', 'episodeHeaders', 'theoryOfMind', 'rrfFusion'];
     const rv2Patch = {};
     let hasRv2El = false;
     for (const k of rv2Keys) {
@@ -3300,6 +3312,17 @@ async function saveSettingsFromPanel(sourceEl = null) {
         if (el) { rv2Patch[k] = Boolean(el.checked); hasRv2El = true; }
     }
     if (hasRv2El) patch.recallV2 = rv2Patch;
+    const llmRerankEl = panel.querySelector('[data-config-field="llmRerank"]');
+    if (llmRerankEl) {
+        patch.llmRerank = Boolean(llmRerankEl.checked);
+        const minRow = panel.querySelector('[data-config="llmRerankMinScore"]');
+        if (minRow) minRow.hidden = !llmRerankEl.checked;
+    }
+    const llmMinScoreEl = panel.querySelector('[data-config-field="llmRerankMinScore"]');
+    if (llmMinScoreEl) {
+        const minNum = Number(llmMinScoreEl.value);
+        if (Number.isFinite(minNum)) patch.llmRerankMinScore = Math.min(3, Math.max(0.1, Math.round(minNum * 10) / 10));
+    }
     const autoCommit = panel.querySelector('[data-config-field="autoCommitments"]');
     if (!sourceEl && autoCommit) patch.autoCommitments = autoCommit.checked;
     if (sourceEl?.dataset?.configField === 'autoCommitments') patch.autoCommitments = Boolean(sourceEl.checked);
@@ -6584,6 +6607,12 @@ function renderLogBody(entry, judgeBusy) {
             const breakdownChips = [];
             if (b.vector != null) breakdownChips.push(`向${b.vector}`);
             if (b.lexical != null) breakdownChips.push(`词${b.lexical}`);
+            if (b.rrf != null && b.rrf > 0) breakdownChips.push(`RRF${b.rrf}`);
+            if (b.llmScore != null) breakdownChips.push(`精排${b.llmScore}`);
+            if (b.concept != null && b.concept > 0) breakdownChips.push(`概念${b.concept}`);
+            if (b.coordBonus != null && b.coordBonus > 0) breakdownChips.push(`协同+${b.coordBonus}`);
+            if (b.prfBoost != null && b.prfBoost > 0) breakdownChips.push(`PRF+${b.prfBoost}`);
+            if (b.isTemporal) breakdownChips.push('回溯');
             if (b.recency != null) breakdownChips.push(`时${b.recency}`);
             if (b.salience != null && b.salience > 0) breakdownChips.push(`重${b.salience}`);
             if (b.strength != null && b.strength > 0) breakdownChips.push(`强${b.strength}`);
@@ -7172,6 +7201,11 @@ function refreshPanel(panel, state) {
     for (const k of ['queryExpansion', 'mmr', 'strength', 'salience', 'episodes', 'episodeHeaders', 'theoryOfMind']) {
         syncField(`recallV2.${k}`, s.recallV2?.[k] !== false, true);
     }
+    syncField('recallV2.rrfFusion', s.recallV2?.rrfFusion === true, true);
+    syncField('llmRerank', s.llmRerank === true, true);
+    syncField('llmRerankMinScore', String(Number(s.llmRerankMinScore) || 1.5));
+    const llmMinRow = panel.querySelector('[data-config="llmRerankMinScore"]');
+    if (llmMinRow) llmMinRow.hidden = s.llmRerank !== true;
     for (const kind of apiKinds) {
         const status = panel.querySelector(`[data-api="${kind}"] [data-state="keyStatus"]`);
         if(status) status.textContent = state.keyStatus?.[kind] || '';

@@ -52,6 +52,8 @@ const defaultSettings = {
     excludeTags: '',
     excludeRegex: '',
     recallV2: {},
+    llmRerank: false,
+    llmRerankMinScore: 1.5,
     summaryApi: { mode: 'tavern' },
     analysisApi: { mode: 'inherit' },
     vectorApi: { mode: 'disabled' },
