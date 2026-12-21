@@ -1,4 +1,5 @@
 // Haro runtime · Load, reconcile and publish a chat without crossing its UID.
+import { loadRecoveryHistory, reconcileSnapshotPair } from './sync_recovery.js';
 import { interruptedTasks } from './task_registry.js';
 import { getContext } from '../../../extensions.js';
 import { enqueueGraphWrite, freezeGraphSync, generateGraphUid, graphSourceChanged, graphSyncIdentity, persistCurrentGraph, persistSerializedData, publishLocal } from './graph_commit.js';
@@ -15,7 +16,8 @@ import { logFloorStamp, memoryLogStore, traceFlow } from './diagnostics.js';
 import { scheduleRecovery } from './task_recovery.js';
 import { checkLegacyFollowups } from './followup_tasks.js';
 
-async function syncCurrentChatGraphImpl(chatId) {
+async function syncCurrentChatGraphImpl(chatId,choice) {
+    const epoch=storeState.sessionEpoch;
     const context = getContext();
     if (!context || context.chatId !== chatId) return false;
     const original = graphSyncIdentity(context);
@@ -44,10 +46,24 @@ async function syncCurrentChatGraphImpl(chatId) {
     if (currentChatId() !== chatId) return false;
     if (graphSourceChanged(getContext(), original)) return freezeGraphSync(chatId,'载入期间聊天标识或快照已变化');
     const localRecord = metaRes || (legacyData ? { graph: legacyData } : null);
-    const resolved = resolveBestGraphSnapshot(localRecord, backendEnvelope, {chatId,uid:original.uid,mainChatId});
+    if (epoch!==storeState.sessionEpoch) return false;
+    let resolved = resolveBestGraphSnapshot(localRecord, backendEnvelope, {chatId,uid:original.uid,mainChatId});
+    if (resolved.differences) {
+        // An unresolved graph may be read for comparison only. Keep all
+        // ordinary saves disabled until the guarded replacement has committed.
+        storeState.activeGraphChatId='';
+        graph.deserialize({});
+        storeState.published=null;
+        storeState.blockedGraphChat=chatId;
+        resolved=await reconcileSnapshotPair(liveContext,original,localRecord,backendEnvelope,resolved,choice);
+        if (epoch!==storeState.sessionEpoch || currentChatId()!==chatId) return false;
+    } else {
+        storeState.snapshotConflict=null;
+        if (choice) return freezeGraphSync(chatId,'存档已变化，原选择已取消');
+    }
     if (resolved.source === 'blocked') return freezeGraphSync(chatId,resolved.reason);
     storeState.blockedGraphChat = '';
-    storeState.graphSyncBase = original;
+    if (resolved.source!=='recovered') storeState.graphSyncBase = original;
     if (storage.upgradeCopy) {
         const old=resolved.data;
         const migrate=old && !old.roleSchema && (old.facts?.length || old.personas?.length || old.commitments?.length);
@@ -120,7 +136,7 @@ async function syncCurrentChatGraphImpl(chatId) {
                 storeState.backendSyncBytes = utf8ByteLength(JSON.stringify(storedBackendEnvelope));
                 storeState.backendSyncError = '';
             }
-        } else if (backendEnvelope?.schema === 1) {
+        } else if (resolved.source!=='recovered' && backendEnvelope?.schema === 1) {
             storeState.backendSyncStatus = 'synced';
             storeState.backendSyncBytes = utf8ByteLength(JSON.stringify(storedBackendEnvelope));
             storeState.backendSyncError = '';
@@ -158,12 +174,14 @@ async function syncCurrentChatGraphImpl(chatId) {
     return true;
 }
 
-export async function syncCurrentChatGraph() {
+export async function syncCurrentChatGraph(choice=null) {
     const context = getContext();
     const chatId = context?.chatId;
     if (!chatId) { uiHooks.updateStatus('未打开聊天'); return false; }
 
-    if (storeState.syncInFlight && storeState.syncInFlight.chatId === chatId) {
+    const epoch=storeState.sessionEpoch;
+    if (storeState.syncInFlight?.epoch===epoch && storeState.syncInFlight.chatId === chatId) {
+        if (choice) return false;
         return storeState.syncInFlight.promise;
     }
 
@@ -174,8 +192,15 @@ export async function syncCurrentChatGraph() {
             if (getContext()?.chatId !== chatId) return false;
         }
         let loaded;
-        try { loaded = await syncCurrentChatGraphImpl(chatId); }
-        catch (err) { return freezeGraphSync(chatId, '图谱载入失败：' + (err?.message || String(err))); }
+        if (epoch!==storeState.sessionEpoch) return false;
+        storeState.recoveryHistory=null;
+        try { loaded = await syncCurrentChatGraphImpl(chatId,choice); }
+        catch (err) {
+            if (epoch!==storeState.sessionEpoch) return false;
+            return freezeGraphSync(chatId,storeState.snapshotConflict?.chatId===chatId ?
+                '当前副本未能通过恢复核验' : '图谱载入失败：' + (err?.message || String(err)));
+        }
+        if (epoch!==storeState.sessionEpoch) return false;
         if (loaded && currentChatId() === chatId) {
             for (const row of interruptedTasks(chatId)) {
                 traceFlow('interrupted_'+row.phase,row.floor,{},true,chatId);
@@ -184,22 +209,30 @@ export async function syncCurrentChatGraph() {
             catch { traceFlow('saveFailed',-1,{},true,chatId); }
             scheduleRecovery();
             if (storeState.published?.chatId !== chatId && !storeState.activeWriteContext) publishLocal(chatId,graph.serialize({binaryEmbeddings:true}));
+            // Read only backup keys, never historic vectors on the send path.
+            void loadRecoveryHistory(getContext()).then(()=>{
+                if (storeState.recoveryHistory?.chatId===chatId && epoch===storeState.sessionEpoch)
+                    uiHooks.updateStatus();
+            });
             void checkLegacyFollowups().catch(() => log('旧档核对延期'));
         }
         return loaded;
     })();
 
-    const entry = { chatId, promise: task };
+    const entry = { chatId, epoch, promise: task };
     storeState.syncInFlight = entry;
     try {
         return await task;
     } finally {
-        if (storeState.syncInFlight === entry) storeState.syncInFlight = null;
+        if (storeState.syncInFlight === entry) {
+            storeState.syncInFlight = null;
+            if (storeState.snapshotConflict?.chatId===chatId && epoch===storeState.sessionEpoch) uiHooks.updateStatus();
+        }
     }
 }
 
 export async function ensureChatGraphSynced(expectedChatId = currentChatId()) {
-    if (!expectedChatId) return false;
+    if (!expectedChatId || storeState.snapshotConflict?.chatId===expectedChatId) return false;
     if (storeState.activeGraphChatId === expectedChatId && currentChatId() === expectedChatId) return true;
     await storeState.writeQueue;
     if (currentChatId() !== expectedChatId) return false;

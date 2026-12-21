@@ -20,6 +20,15 @@ function guardedTransaction(db, mode, reject) {
     return tx;
 }
 
+// A conflict pair is scoped to its original chat and UID, separate from the
+// normal graph, its alias, and the first-upgrade snapshot.
+function pairPrefix(chatId,uid) {
+    return 'haro:pair:'+JSON.stringify(chatId)+':'+(uid ? JSON.stringify(uid)+':' : '');
+}
+function pairRange(prefix) {
+    return IDBKeyRange.bound(prefix,prefix+'\uffff');
+}
+
 export class GraphStorage {
     constructor() {
         this.db = null;
@@ -121,8 +130,9 @@ export class GraphStorage {
         });
     }
 
-    async saveGraphWithUid(chatId, uid, graphData, {guard=false}={}) {
+    async saveGraphWithUid(chatId, uid, graphData, {guard=false,patch,backup,valid}={}) {
         if (!chatId || !uid) return false;
+        if ((patch || backup) && !guard) throw Error('写入需要修订检查');
         const now = Date.now();
         const uidRec = { chatId: 'uid:' + uid, ownerChatId: chatId, updatedAt: now, graph: graphData };
         const aliasRec = { chatId: 'alias:' + chatId, targetUid: uid, updatedAt: now };
@@ -130,31 +140,61 @@ export class GraphStorage {
         const key=uidRec.chatId;
         const expected=this.observed.get(key) || '';
         const conflict=()=>Object.assign(Error('本机另一个窗口已写入此聊天'),{code:'GRAPH_CONFLICT'});
+        const pair = backup && {chatId:pairPrefix(chatId,uid)+String(backup.revision).padStart(16,'0'),
+            ownerChatId:chatId,uid,backup};
+        const prepare=record=>{
+            if (valid && !valid()) return false;
+            if (guard && this.sourceRevision(record)!==expected) throw conflict();
+            if ((patch || pair) && (!record?.graph || record.ownerChatId!==chatId)) throw conflict();
+            if (patch) {
+                uidRec.graph=patch(record.graph);
+                if (!uidRec.graph) return false;
+            }
+            return true;
+        };
         const db = await this.init();
         if (!db) {
-            if (guard && this.sourceRevision(this.memoryFallback.get(key))!==expected) throw conflict();
-            this.memoryFallback.set(uidRec.chatId, structuredClone(uidRec));
+            if (!prepare(this.memoryFallback.get(key))) return false;
+            if (pair && this.memoryFallback.has(pair.chatId)) throw conflict();
+            const next=structuredClone(uidRec);
+            if (pair) this.memoryFallback.set(pair.chatId,structuredClone(pair));
+            this.memoryFallback.set(uidRec.chatId,next);
             this.observed.set(key,this.sourceRevision(uidRec));
-            this.memoryFallback.set(aliasRec.chatId, aliasRec);
+            if (!patch) this.memoryFallback.set(aliasRec.chatId, aliasRec);
             return true;
         }
         return new Promise((resolve, reject) => {
             const tx = guardedTransaction(db, 'readwrite', reject);
             const store = tx.objectStore(STORE_NAME);
-            const put=()=>{store.put(uidRec);store.put(aliasRec);};
+            let written=false;
+            const put=record=>{
+                try {
+                    if (!prepare(record)) return;
+                    // One transaction: no graph change if either original
+                    // cannot be retained. Never overwrite an existing pair.
+                    if (pair) store.add(pair);
+                    const writtenGraph=store.put(uidRec);
+                    if (!patch) store.put(aliasRec);
+                    // A switch or cancellation while IndexedDB was preparing
+                    // the record can still abort before the commit boundary.
+                    if (valid) writtenGraph.onsuccess=()=>{
+                        if (!valid()) { try { tx.abort(); } catch { /* already closed */ } }
+                    };
+                    written=true;
+                } catch (err) {
+                    // A quota error or external abort can already have closed it.
+                    try { tx.abort(); } catch { /* already inactive */ }
+                    reject(err);
+                }
+            };
             if (!guard) put();
             else {
                 const probe=store.get(key);
-                probe.onsuccess=()=>{
-                    if (this.sourceRevision(probe.result)!==expected) {
-                        reject(conflict());
-                        tx.abort();
-                    } else put();
-                };
+                probe.onsuccess=()=>put(probe.result);
             }
-            tx.oncomplete = () => {
-                this.observed.set(key,this.sourceRevision(uidRec));
-                resolve(true);
+            tx.oncomplete=()=>{
+                if (written) this.observed.set(key,this.sourceRevision(uidRec));
+                resolve(written);
             };
             tx.onerror = (e) => reject(e.target.error);
             tx.onabort = () => reject(tx.error || new Error('IndexedDB 事务已中止'));
@@ -273,6 +313,30 @@ export class GraphStorage {
         });
     }
 
+    // With no revision, read only keys. Opening a chat never loads a second
+    // copy of all of its historical vectors.
+    async recoveryPairs(chatId,uid,{revision,remove=false}={}) {
+        if (!chatId || !uid) return [];
+        const prefix=pairPrefix(chatId,uid);
+        const db=await this.init();
+        const key=revision==null ? null : prefix+String(revision).padStart(16,'0');
+        const revisions=keys=>keys.map(k=>Number(k.slice(prefix.length))).filter(Number.isSafeInteger).reverse();
+        if (!db) {
+            if (key) return structuredClone(this.memoryFallback.get(key)?.backup);
+            const keys=[...this.memoryFallback.keys()].filter(k=>k.startsWith(prefix)).sort();
+            if (remove) for (const k of keys) this.memoryFallback.delete(k);
+            return revisions(keys);
+        }
+        return new Promise((resolve,reject)=>{
+            const tx=guardedTransaction(db,remove?'readwrite':'readonly',reject);
+            const store=tx.objectStore(STORE_NAME);
+            const req=remove ? store.delete(pairRange(prefix)) : key ? store.get(key) : store.getAllKeys(pairRange(prefix));
+            tx.oncomplete=()=>resolve(remove ? [] : key ? req.result?.backup : revisions(req.result));
+            tx.onabort=()=>reject(tx.error || Error('读取冲突副本失败'));
+            tx.onerror=()=>reject(tx.error || Error('冲突副本不可用'));
+        });
+    }
+
     async deleteGraph(chatId) {
         if (!chatId) return false;
         const db = await this.init();
@@ -285,6 +349,7 @@ export class GraphStorage {
                 }
             }
             this.memoryFallback.delete('haro:upgrade:210:'+chatId);
+            for (const key of this.memoryFallback.keys()) if (key.startsWith(pairPrefix(chatId))) this.memoryFallback.delete(key);
             const delAlias = this.memoryFallback.delete('alias:' + chatId);
             const delBare = this.memoryFallback.delete(chatId);
             return delAlias || delBare;
@@ -305,6 +370,7 @@ export class GraphStorage {
                         }
                     };
                 }
+                store.delete(pairRange(pairPrefix(chatId)));
                 store.delete('haro:upgrade:210:'+chatId);
                 store.delete(aliasKey);
                 store.delete(chatId);

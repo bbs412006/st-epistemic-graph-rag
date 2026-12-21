@@ -1,11 +1,12 @@
 // Haro runtime · Panel commands. No DOM event subscription lives here.
+import { snapshotReviewState, snapshotExamples, exportSnapshotSide } from './sync_recovery.js';
 import { displayRegexHealth, ensureDisplayHideRegex } from './display_regex.js';
 import { fetchProviderModels, getSessionApiKey, graphThinkingPlan, normalizeProviderConfig, readTransAmSummaryApiConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
 import { buildRoute, currentChatId, currentStoryFilter, getSettings, log, normalizeBackfillBatchTokens, normalizeTopK, normalizeVectorTimeoutMs, persistSettings } from './runtime_config.js';
 import { detectTransAmPresence } from './transam_bridge.js';
 import { getContext } from '../../../extensions.js';
 import { archiveState, buildState, panelState, promptState, scoreState, storeState, uiHooks } from './runtime_state.js';
-import { ensureChatGraphSynced } from './graph_sync.js';
+import { syncCurrentChatGraph, ensureChatGraphSynced } from './graph_sync.js';
 import { embedder, graph, saveProviderChanges, storage } from './runtime_session.js';
 import { decryptProviderKey, encryptProviderKey, sameVaultBinding, validVault } from './provider_vault.js';
 import { analysisProvider } from './judge_tasks.js';
@@ -70,7 +71,7 @@ export const wandActions = {
     getState() {
         const ctx = getContext();
         const s = getSettings();
-        if (ctx?.chatId && storeState.activeGraphChatId !== ctx.chatId && !storeState.syncInFlight) {
+        if (ctx?.chatId && storeState.activeGraphChatId !== ctx.chatId && !storeState.syncInFlight && storeState.blockedGraphChat!==ctx.chatId) {
             void ensureChatGraphSynced(ctx.chatId);
         }
         const hasChat = !!ctx?.chatId && ctx.chatId === storeState.activeGraphChatId;
@@ -98,6 +99,10 @@ export const wandActions = {
             backfillRevision: [promptState.generationEpoch, graph.graphVersion, buildState.silentExtractJobs.size, buildState.deferredSilentJobs.size].join('/'),
             running: !!archiveState.backfillJob, npcRepairTarget:archiveState.backfillJob?.kind==='npcRepair'?archiveState.backfillJob.npcId:'', mode: s.backfillMode, profiles,
             factCount: hasChat ? graph.facts.size : 0,
+            snapshotReview:snapshotReviewState(ctx?.chatId),
+            recoveryHistory:hasChat && storeState.recoveryHistory?.chatId===ctx.chatId ?
+                {token:storeState.recoveryHistory.token,revisions:[...storeState.recoveryHistory.revisions]} : null,
+            storageBlocked:Boolean(ctx?.chatId && storeState.blockedGraphChat===ctx.chatId),
             displayRegex:typeof displayRegexHealth==='function' ? displayRegexHealth(ctx) : null,
             vectorBudget:embedder.queryBudget?.(s.vectorTimeoutMs,s.vectorWaitMode) ?? s.vectorTimeoutMs,
             vectorCount, vectorMismatchCount, vectorRevision:embedder.revision,
@@ -137,7 +142,8 @@ export const wandActions = {
                     book: '', blockingHiddenFloors: [], blockingHiddenNeedsAction: false,
                     pendingSync: null, invalidatedBatches: [], report: null
                 },
-                backendSyncStatus: 'idle', backendSyncBytes: 0, backendSyncError: '',
+                backendSyncStatus: storeState.blockedGraphChat===ctx?.chatId?'error':'idle', backendSyncBytes: 0,
+                backendSyncError: storeState.blockedGraphChat===ctx?.chatId ? storeState.backendSyncError : '',
                 probeStatus: panelState.lastProbeStatus,
                 skipSummary
             }
@@ -1198,6 +1204,20 @@ export const wandActions = {
         if (!currentChatId() || currentChatId() !== storeState.activeGraphChatId) throw Error('当前聊天图谱尚未载入');
         return auditMemory(graph);
     },
+    snapshotExamples, exportSnapshotSide,
+    async restoreSnapshotSide(side,token) {
+        const chatId=currentChatId();
+        const allowed=()=>chatId && currentChatId()===chatId && storeState.blockedGraphChat===chatId &&
+            token && token===snapshotReviewState(chatId)?.token && storeState.snapshotConflict?.canChoose &&
+            !storeState.syncInFlight && !archiveState.backfillJob;
+        if (!['local','backend'].includes(side) || !allowed()) throw Error('当前冲突已变化，请重新核对');
+        await storeState.writeQueue;
+        if (!allowed()) throw Error('聊天已切换或存档已变化');
+        const ok=await syncCurrentChatGraph({side,token});
+        if (!ok || currentChatId()!==chatId || storeState.activeGraphChatId!==chatId)
+            throw Error(currentChatId()===chatId && storeState.backendSyncError || '恢复未完成，请重新核对');
+        return true;
+    },
     async exportUpgradeCopy() {
         const cid=currentChatId();
         if (!cid || storeState.activeGraphChatId!==cid || storeState.upgradeCopyChat!==cid) throw Error('当前聊天没有本机升级副本');
@@ -1208,6 +1228,8 @@ export const wandActions = {
         return {filename:'Haro-before-2.1.0.json',json:exportGraphJsonImpl(old,{includeEmbeddings:false})};
     },
     exportGraphFile({ includeEmbeddings = false } = {}) {
+        if (storeState.blockedGraphChat && storeState.blockedGraphChat===currentChatId())
+            throw Error('存档冲突时请分别导出本机和酒馆副本');
         const ctx = getContext() || {};
         const chatId = currentChatId() || 'epistemic-graph';
         const isGroup = Boolean(ctx.groupId);
@@ -1267,9 +1289,13 @@ export const wandActions = {
             buildState.staleInline.clear();
             for (const [key,item] of buildState.failedSilentJobs) if (item.chatId===chatId) buildState.failedSilentJobs.delete(key);
             try { globalThis.localStorage?.removeItem(receiptKey(chatId)); } catch { /* storage restricted */ }
+            const uid=getContext()?.chatMetadata?.epistemic_graph_uid;
             graph.deserialize({});
-            await persistCurrentGraph(chatId);
+            if (!await persistCurrentGraph(chatId)) throw Error('清空未能保存，已保留原副本');
             await storage.upgradeCopy?.(chatId,null,{remove:true});
+            if (uid) await storage.recoveryPairs?.(chatId,uid,{remove:true});
+            if (currentChatId()!==chatId) return;
+            storeState.recoveryHistory=null;
             storeState.upgradeCopyChat='';
             const ctx = getContext();
             if (Array.isArray(ctx?.chat)) {

@@ -1,3 +1,5 @@
+import { verifiedPersonaForRow } from './persona_identity.js';
+
 export const BACKEND_BACKUP_KEY = 'epistemic_graph_backup_v1';
 export const BACKEND_BACKUP_SCHEMA = 1;
 export const BACKEND_BACKUP_MAX_BYTES = 4 * 1024 * 1024;
@@ -319,14 +321,43 @@ function validGraph(g, meta, legacy = false) {
     return true;
 }
 
-function sameGraph(left,right) {
-    // Compare the actual shared fields, ignoring local-only vectors and queue
-    // state. Object property order and timestamps are not conflict resolution.
-    const a = stripEmbeddingsFromSerialized(left), b = stripEmbeddingsFromSerialized(right);
-    if (JSON.stringify(a) === JSON.stringify(b)) return true;
-    const canonical = value => JSON.stringify(value, (_,v) =>
+function sharedDifferences(left,right) {
+    // Object key order, local-only vectors and retry queues are not conflicts.
+    const a=stripEmbeddingsFromSerialized(left), b=stripEmbeddingsFromSerialized(right);
+    if (JSON.stringify(a)===JSON.stringify(b)) return [];
+    const canonical=value=>JSON.stringify(value,(_,v)=>
         record(v) ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v);
-    return canonical(a) === canonical(b);
+    return [...new Set([...Object.keys(a),...Object.keys(b)])].filter(k=>
+        JSON.stringify(a[k])!==JSON.stringify(b[k]) && canonical(a[k])!==canonical(b[k]));
+}
+
+// Older local vector saves could include a user turn appended after the
+// last shared save. The existing source prefix must still be exact. Never
+// infer an edit, deletion, changed speaker, assistant reply or swipe here.
+export function verifiedIndexDrift(local,remote,fields,rows,stamp) {
+    if (!fields?.length || fields.some(k=>!['personaFloors','_floorStamps'].includes(k)) ||
+        !rows?.length || !local._syncMeta?.updatedAt || local._syncMeta.updatedAt!==remote.updatedAt) return false;
+    const stored=remote.graph, a=local._floorStamps, b=stored._floorStamps;
+    if (!Array.isArray(a) || !Array.isArray(b) || !b.length || b.length>a.length || a.length>rows.length) return false;
+    for (let i=0;i<rows.length;i++) {
+        if (i<a.length && a[i]!==stamp(rows[i])) return false;
+        if (i<b.length && b[i]!==a[i]) return false;
+        if (i>=b.length && (!rows[i]?.is_user || rows[i].is_system)) return false;
+    }
+    const current=local.personaFloors || [], previous=stored.personaFloors || [];
+    if (!Array.isArray(current) || !Array.isArray(previous) || previous.length>current.length) return false;
+    let user=0;
+    for (let i=0;i<rows.length;i++) {
+        if (!rows[i]?.is_user || rows[i].is_system) continue;
+        const pair=current[user];
+        if (!Array.isArray(pair) || pair.length!==2 || pair[0]!==i || !pair[1]) return false;
+        if (user<previous.length) {
+            if (JSON.stringify(previous[user])!==JSON.stringify(pair)) return false;
+        } else if (i<b.length) return false;
+        if (pair[1]!==verifiedPersonaForRow(local.personas,rows[i])) return false;
+        user++;
+    }
+    return user===current.length && (current.length>previous.length || a.length>b.length);
 }
 
 /**
@@ -404,8 +435,15 @@ export function resolveBestGraphSnapshot(localRecord, backendEnvelope, {chatId, 
 
     // Equal revisions must agree, regardless of device clock skew. Neither
     // divergent copy is safe to overwrite or to use for a later implicit save.
-    if (backendRev === localRev && !sameGraph(local.data,backendEnvelope.graph))
-        return block('本地与后端修订号相同但内容不同');
+    if (backendRev===localRev) {
+        const differences=sharedDifferences(local.data,backendEnvelope.graph);
+        if (differences.length) {
+            const recoverable=Boolean(chatId && uid && owner===chatId && backendEnvelope.uid===uid &&
+                local.uid===uid && localRecord?.uid===uid && !localRecord.needsBranchClone && !localRecord.renamedFrom &&
+                !localRecord.legacyKey && localRev>0 && Number.isSafeInteger(localRev+1));
+            return {...block('本地与后端修订号相同但内容不同'),differences,recoverable};
+        }
+    }
     if (chatId && backendRev !== localRev) {
         const remoteWins = backendRev > localRev;
         const newer = remoteWins ? backendEnvelope.graph : local.data;

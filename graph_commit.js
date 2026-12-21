@@ -58,7 +58,9 @@ export function freezeGraphSync(chatId, reason) {
     storeState.blockedGraphChat = chatId;
     traceFlow('conflict',-1,{},true,chatId);
     storeState.backendSyncStatus = 'error';
-    storeState.backendSyncError = reason + '。已暂停本聊天图谱读写并保留原存档，请核对备份后重新打开聊天。';
+    const review=storeState.snapshotConflict?.chatId===chatId;
+    storeState.backendSyncError = reason + '。已暂停本聊天图谱读写并保留原存档，' +
+        (review ? '请到「设置 → 存档冲突」核对两份记录。' : '请核对备份后重新打开聊天。');
     toast(storeState.backendSyncError, 'error');
     return false;
 }
@@ -86,7 +88,7 @@ function backupIsCurrent(item) {
     return ctx?.chatId===item.chatId && storeState.blockedGraphChat!==item.chatId &&
         ctx.chatMetadata?.[BACKEND_BACKUP_KEY]===item.envelope && !graphSourceChanged(ctx,item.identity);
 }
-function queueHostBackup(ctx, envelope, revision, floor) {
+export function queueHostBackup(ctx, envelope, revision, floor) {
     const chatId=ctx.chatId;
     const queue=hostBackups.get(chatId) || {chatId};
     hostBackups.set(chatId,queue);

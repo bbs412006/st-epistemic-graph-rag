@@ -661,6 +661,8 @@ const flowLabels = {
     grantRejected:'获知证据未通过 · 保留原文',
     backfillApi:'回填与补缺接口', backfillDone:'回填核对完成', backfillStop:'回填暂停 · 查看操作记录',
     send:'准备发送 · 使用已提交记忆', fast:'后台仍在处理 · 本次发送未等待', vector:'向量查询未完成（旧版记录）',
+    indexRepaired:'已核验并修复楼层索引 · 保留双份原件', pairRestored:'已按选择恢复图谱 · 保留双份原件',
+    pairReadFailed:'无法读取修复前副本列表',
     vectorReady:'向量已参与排序', vectorLocal:'仅用本地检索', vectorBudget:'向量等待到期 · 详见召回记录',
     vectorLate:'向量稍后返回 · 未改写本轮召回', vectorLateFailure:'转用本地后向量请求失败',
     vectorExpired:'转用本地后向量请求仍无响应 · 已停止等待',

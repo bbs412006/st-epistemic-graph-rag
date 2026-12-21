@@ -35,9 +35,9 @@ const shell = '<!doctype html><html lang="zh-CN"><meta charset="utf-8">' +
     '.text_pole{box-sizing:border-box;width:100%}</style><body>' +
     '<div id="extensionsMenu"></div><div id="extensions_settings2" hidden></div></body></html>';
 
-async function bootstrap({ sources, legacyLayout }) {
+async function bootstrap({ sources, legacyLayout, nativeStorage=false }) {
     const store = new Map(), handlers = new Map(), prompts = new Map();
-    Object.defineProperty(window, 'indexedDB', { value: undefined });
+    if (!nativeStorage) Object.defineProperty(window, 'indexedDB', { value: undefined });
     Object.defineProperty(window, 'localStorage', { value: {
         getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value),
         removeItem: key => store.delete(key)

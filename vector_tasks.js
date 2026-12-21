@@ -1,9 +1,9 @@
 // Haro runtime · Yielding vector maintenance and legacy embedding import.
 import { getContext } from '../../../extensions.js';
-import { embedder, graph } from './runtime_session.js';
+import { embedder, graph, storage } from './runtime_session.js';
 import { archiveState, floorState, jobState, panelState, scoreState, storeState, uiHooks } from './runtime_state.js';
 import { currentChatId, getSettings, log } from './runtime_config.js';
-import { enqueueGraphWrite, commitStagedGraph } from './graph_commit.js';
+import { enqueueGraphWrite, commitStagedGraph, freezeGraphSync, graphSourceChanged } from './graph_commit.js';
 import { beginManualJob, finishManualJob, backgroundSuspended, boundedTurnWait, judgeDeferred, queueTurnTask, rubyBusy, turnBusy } from './turn_lifecycle.js';
 import { detectTransAmPresence } from './transam_bridge.js';
 import { recordMemoryOp, setMemoryProgress, traceFlow } from './diagnostics.js';
@@ -25,16 +25,81 @@ function vectorSession(chatId) {
     };
 }
 
-// Only the detached storage snapshot contains new vectors until the guarded
-// write succeeds. Stopping during an IndexedDB write restores the prior data.
+// The database record, not the live graph, is the source of truth for the
+// current revision. Keep all non-vector fields, including old schema and
+// source stamps, byte-for-byte intact. Never attach by array position.
+function patchStoredVectors(stored,updates) {
+    let count=0;
+    const facts=stored.facts.map(pair=>{
+        const [id,row]=pair;
+        const target=graph.facts.get(id);
+        const patch=updates.get(target);
+        if (!patch || !target || target.content!==row.content || !patch.embeddingSpace) return pair;
+        // A legacy binding must refer to the exact vector that was probed.
+        if (!patch.embedding && (row.embeddingSpace || !row.embedding?.length ||
+            row.embedding.length!==target.embedding?.length || row.embedding.some((n,i)=>n!==target.embedding[i]))) return pair;
+        count++;
+        return [id,{...row,embeddingSpace:patch.embeddingSpace,...(patch.embedding && {embedding:patch.embedding})}];
+    });
+    const knowledgeEdges=(stored.knowledgeEdges || []).map(([npc,edges])=>[npc,edges.map(pair=>{
+        const [id,row]=pair;
+        const target=graph.knowledgeEdges.get(npc)?.get(id);
+        const patch=updates.get(target);
+        if (!patch?.distortedEmbedding || !patch.distortedEmbeddingSpace || row.forgotten ||
+            row.distortedContent!==target?.distortedContent) return pair;
+        count++;
+        return [id,{...row,distortedEmbedding:patch.distortedEmbedding,distortedEmbeddingSpace:patch.distortedEmbeddingSpace}];
+    })]);
+    if (count!==updates.size) return null;
+    return {...stored,facts,...(stored.knowledgeEdges && {knowledgeEdges})};
+}
+
 async function saveVectorUpdates(chatId, updates, active) {
-    if (!updates.size || !active()) return 0;
-    const version = graph.graphVersion;
-    const data = graph.serialize({binaryEmbeddings:true,vectorUpdates:updates});
-    if (floorState.lastChatFloorStamps.length) data._floorStamps = floorState.lastChatFloorStamps.map(key=>key.split('#',1)[0]);
-    if (!await commitStagedGraph(chatId,data,{version,valid:active,syncBackend:false})) return 0;
+    const write=storeState.activeWriteContext;
+    const version=graph.graphVersion;
+    const current=()=>write?.chatId===chatId && storeState.activeWriteContext===write &&
+        write.owner===storeState.sessionEpoch && storeState.activeGraphChatId===chatId &&
+        !storeState.unsavedGraph && currentChatId()===chatId && version===graph.graphVersion &&
+        !graphSourceChanged(getContext(),storeState.graphSyncBase) && active();
+    if (!updates.size || !current()) return 0;
+    // Hosts without chat metadata have no UID-backed record to patch.
+    // Keep the cache in memory until their next ordinary graph save.
+    if (!write.uid && !getContext()?.chatMetadata) return graph.commitEmbeddingUpdates(updates);
+    // The first save of an in-memory graph needs an ordinary paired revision.
+    // Never create a local-only revision for a chat that has no original.
+    if (!write.uid && !write.revision && !storeState.graphSyncBase?.envelope) {
+        const data=graph.serialize({binaryEmbeddings:true});
+        if (floorState.lastChatFloorStamps.length) data._floorStamps=floorState.lastChatFloorStamps.map(k=>k.split('#',1)[0]);
+        if (!await commitStagedGraph(chatId,data,{version,valid:active}) || !current()) return 0;
+    }
+    const {uid,revision}=write;
+    if (!uid || !storage.saveGraphWithUid) return 0;
+    let before,after;
+    try {
+        const ok=await storage.saveGraphWithUid(chatId,uid,null,{guard:true,valid:current,patch:stored=>{
+            if (stored?._syncMeta?.uid!==uid || stored._syncMeta.revision!==revision) return null;
+            before=stored;
+            after=patchStoredVectors(stored,updates);
+            return after;
+        }});
+        if (ok===false) return 0;
+        if (!current()) {
+            // Cancellation after IndexedDB accepted the put. The guard rejects
+            // a concurrent writer instead of restoring over a newer record.
+            if (before) await storage.saveGraphWithUid(chatId,uid,null,{guard:true,patch:()=>before});
+            return 0;
+        }
+    } catch (err) {
+        if (err?.code==='GRAPH_CONFLICT') {
+            if (write.owner===storeState.sessionEpoch) freezeGraphSync(chatId,'其他窗口已保存更新的图谱');
+            return 0;
+        }
+        throw err;
+    }
+    if (after) storeState.published={chatId,data:after};
     return graph.commitEmbeddingUpdates(updates);
 }
+
 export function scheduleTurnVectors(floor) {
     if (!embedder.enabled || !embedder.spaceId || !Number.isInteger(floor) || typeof setTimeout!=='function') return;
     jobState.vectorFloors.add(floor);

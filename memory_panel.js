@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '2.3.1';
+const PANEL_VERSION = '2.3.2';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -1574,6 +1574,47 @@ function syncConfigStepper(stepper) {
     });
 }
 
+function renderSnapshotReview(panel,state) {
+    const info=state.snapshotReview;
+    const history=state.recoveryHistory;
+    const banner=panel.querySelector('[data-state="conflictBanner"]');
+    if (banner) banner.hidden=!info;
+    const card=panel.querySelector('[data-state="snapshotReview"]');
+    const backups=panel.querySelector('[data-state="recoveryPairs"]');
+    for (const action of ['exportCompact','importFile','clearChat']) {
+        const btn=panel.querySelector(`[data-action="${action}"]`);
+        if (btn) btn.disabled=!!state.storageBlocked;
+    }
+    const sides=[['local','本机'],['backend','酒馆']];
+    function exportsFor(token,revision) {
+        return sides.map(([side,label])=>`<button type="button" class="menu_button egm-btn-sm"
+            data-action="exportSnapshot" data-token="${escapeHtml(token)}" data-side="${side}"
+            ${revision==null?'':'data-revision="'+Number(revision)+'"'}>导出${label}副本</button>`).join('');
+    }
+    if (card && card.dataset.token!==(info?.token || '')) {
+        card.hidden=!info;
+        card.dataset.token=info?.token || '';
+        card.innerHTML=info ? `<h3 class="egm-section-title">存档冲突 · 修订 ${Number(info.revision)}</h3>
+          <p class="egm-hint-text">两份记录均已保留，当前聊天的记忆读写已暂停。</p>
+          <strong>差异涉及${escapeHtml(info.fields.join('、'))}</strong>
+          ${sides.map(([side,label])=>`<div class="egm-pair-row"><b>${label}</b><span>${escapeHtml(info[side])}</span></div>`).join('')}
+          <button type="button" class="menu_button egm-btn-sm" data-action="compareSnapshots" data-token="${escapeHtml(info.token)}">查看差异 · 含私密信息</button>
+          <div data-state="snapshotSamples" hidden></div>
+          <div class="egm-actions">${exportsFor(info.token)}</div>
+          ${info.canChoose ? `<p class="egm-hint-text">确认后会先保留两份原件，再将所选图谱同步到本机和酒馆。两份记忆不会混合。</p>
+          <div class="egm-actions">${sides.map(([side,label])=>`<button type="button" class="menu_button egm-btn-sm"
+            data-action="restoreSnapshot" data-side="${side}" data-token="${escapeHtml(info.token)}">采用${label}版</button>`).join('')}</div>` :
+          '<p class="egm-hint-text">存档归属或持久存储未通过核验。请先导出副本，确认当前聊天与分支。</p>'}` : '';
+    }
+    if (backups && backups.dataset.token!==(history?.token || '')) {
+        backups.hidden=!history;
+        backups.dataset.token=history?.token || '';
+        backups.innerHTML=history ? `<summary>修复前的双份备份 · ${history.revisions.length} 组</summary>
+          <p class="egm-hint-text">仅保存在此设备。导出的 JSON 可用于常规导入，不含向量。</p>
+          ${history.revisions.map(r=>`<div class="egm-actions"><span>修订 ${Number(r)}</span>${exportsFor(history.token,r)}</div>`).join('')}` : '';
+    }
+}
+
 function settingsTabHtml(state = {}) {
     const s = state.settings || {};
     const uiTheme = resolveUiTheme(state);
@@ -1593,6 +1634,7 @@ function settingsTabHtml(state = {}) {
     const pluginHiddenCount = Number(state.inspector?.pluginHiddenCount) || 0;
 
     return `<section class="egm-tabpanel" data-tabpanel="settings" role="tabpanel" hidden>
+      <section class="egm-settings-card egm-pair-card" data-state="snapshotReview" hidden></section>
       ${settingsHeading('界面与外观','palette')}
       <section class="egm-settings-card egm-pref-list egm-appearance-card" data-state="appearanceCard">
         <div class="egm-pref-row">
@@ -1867,8 +1909,9 @@ function settingsTabHtml(state = {}) {
           酒馆后端同步状态：${escapeHtml(formatBackendSyncText(state.inspector))}
         </div>
         <div class="egm-hint-text" style="margin-bottom:10px;font-size:12px;opacity:.75;">
-          每次记忆更新都会自动同步轻量正文到酒馆后端聊天存档，换设备/清浏览器不会丢；导出 .json 可额外保留完整向量。
+          记忆写入本机后会同步轻量备份到酒馆。换设备或清理本机数据前，请确认同步成功并另行导出备份。
         </div>
+        <details class="egm-pair-history" data-state="recoveryPairs" hidden></details>
         <div class="egm-audit-visual" data-state="auditVisual" hidden></div>
         <details class="egm-ta-raw-details" data-state="auditRawWrap" hidden>
           <summary>开发者原始体检 JSON</summary>
@@ -2046,6 +2089,7 @@ function panelHtml(state = {}) {
         <button class="egm-tab" type="button" role="tab" data-tab="settings" aria-selected="false">设置</button>
       </nav>
       <div class="egm-body">
+        <button type="button" class="menu_button egm-pair-banner" data-state="conflictBanner" data-action="reviewSnapshots" hidden>存档冲突 · 核对两份记忆</button>
         <div class="egm-bridge-banner" data-state="bridgeBanner" hidden></div>
         ${overviewTabHtml()}
         ${memoriesTabHtml()}
@@ -3598,6 +3642,43 @@ async function handleClick(event) {
         return;
     }
     try {
+        if (action==='reviewSnapshots') {
+            switchTab('settings');
+            panel.querySelector('[data-state="snapshotReview"]')?.scrollIntoView?.({block:'start'});
+            return;
+        }
+        if (action==='compareSnapshots') {
+            const samples=panel.querySelector('[data-state="snapshotSamples"]');
+            if (!samples) return;
+            const open=samples.hidden;
+            samples.innerHTML=open ? actions.snapshotExamples(button.dataset.token).map(row=>
+                `<div><b>${escapeHtml(row.path)}</b><p>本机 · ${escapeHtml(row.local)}</p><p>酒馆 · ${escapeHtml(row.backend)}</p></div>`
+            ).join('')+'<small>此处只预览前 6 处差异，每项最多 160 字。完整记录请分别导出。</small>' : '';
+            samples.hidden=!open;
+            button.textContent=open?'收起差异':'查看差异 · 含私密信息';
+            return;
+        }
+        if (action==='exportSnapshot') {
+            const {side,token,revision}=button.dataset;
+            const file=await actions.exportSnapshotSide(side,token,revision==null?null:Number(revision));
+            triggerJsonDownload(file.filename,file.json);
+            setNotice('已请求导出'+(side==='local'?'本机':'酒馆')+'副本，请妥善保管。','ok');
+            return;
+        }
+        if (action==='restoreSnapshot') {
+            const {side,token}=button.dataset;
+            const label=side==='local'?'本机':'酒馆';
+            if (!await confirmChange('采用'+label+'版记忆？','将保留两份修复前副本，再用'+label+'版更新当前聊天的记忆。另一份中的独有改动不会合并。','确认采用'+label+'版')) return;
+            button.disabled=true;
+            try {
+                await actions.restoreSnapshotSide(side,token);
+                setNotice('已采用'+label+'版，原件可在「数据备份与重置」导出。','ok');
+            } finally {
+                if (button.isConnected) button.disabled=false;
+                refreshMemoryPanel();
+            }
+            return;
+        }
         if (action === 'stepConfig') {
             const stepper = button.closest('.egm-stepper');
             const input = stepper?.querySelector('input');
@@ -4995,7 +5076,7 @@ async function handleClick(event) {
             const res = await actions.unhidePluginFloors();
             setNotice(res?.message || '✓ 已恢复插件隐藏的楼层', 'ok');
         } else if (action === 'clearChat') {
-            if (!await confirmChange('清空本聊记忆？','将移除当前聊天的记忆图谱及本机升级副本。建议先导出备份。','清空记忆')) return;
+            if (!await confirmChange('清空本聊记忆？','将移除当前聊天的记忆图谱、本机升级副本和修复前双份备份。建议先导出备份。','清空记忆')) return;
             if (!actions?.clearGraph) throw new Error('当前版本暂不支持清空记忆');
             await actions.clearGraph();
             clearAuditOutputs(root());
@@ -6827,6 +6908,7 @@ export function refreshMemoryPanel() {
 
 function refreshPanel(panel, state) {
     const inspector = state.inspector || {};
+    renderSnapshotReview(panel,state);
     const upgradeCopyBtn=panel.querySelector('[data-action="exportUpgradeCopy"]');
     if (upgradeCopyBtn) upgradeCopyBtn.hidden=!inspector.upgradeCopy;
 

@@ -166,6 +166,9 @@ export async function registerHostEvents() {
 
         if (event_types.CHAT_CHANGED) {
             eventSource.on(event_types.CHAT_CHANGED, async () => {
+                storeState.snapshotConflict = null;
+                storeState.recoveryHistory = null;
+                storeState.blockedGraphChat = '';
                 storeState.sessionEpoch++;
                 promptState.generationEpoch++;
                 storeState.published = null;

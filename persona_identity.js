@@ -41,6 +41,17 @@ function avatarKey(raw) {
     return key ? hash('avatar:' + key) : '';
 }
 
+// Conflict repair must not create, rename or guess a Persona. Only accept a
+// user row whose saved avatar or unique name identifies one existing entry.
+export function verifiedPersonaForRow(people,row) {
+    if (!row?.is_user || row.is_system || !Array.isArray(people)) return null;
+    const key=avatarKey(row.force_avatar || row.personaId);
+    const name=lower(nameOf(row.name));
+    const matches=people.filter(([id,p])=>p?.id===id && (key ? p.avatarKey===key :
+        name && [p.name,...(Array.isArray(p.aliases)?p.aliases:[])].some(n=>lower(n)===name)));
+    return matches.length===1 ? matches[0][0] : null;
+}
+
 function only(items) {
     return items.length === 1 ? items[0] : null;
 }

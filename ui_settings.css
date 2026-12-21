@@ -307,3 +307,36 @@
         padding-inline: 8px;
     }
 }
+
+/* Same-revision recovery reuses the panel's typography and compact controls. */
+#eg-memory-panel .egm-pair-banner:not([hidden]) {
+    display: flex;
+    width: 100%;
+    justify-content: center;
+    margin: 0 0 8px;
+    color: var(--egm-warn);
+    border-color: color-mix(in srgb, var(--egm-warn) 38%, var(--egm-border));
+}
+#eg-memory-panel .egm-pair-card:not([hidden]) {
+    display: grid;
+    gap: 9px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    background: linear-gradient(130deg, color-mix(in srgb,var(--egm-warn) 9%,transparent),transparent 80%),var(--egm-layer);
+    border-color: color-mix(in srgb,var(--egm-warn) 36%,var(--egm-border));
+    font-size: 13px;
+    line-height: 1.55;
+}
+#eg-memory-panel .egm-pair-card .egm-section-title { color: var(--egm-warn); }
+#eg-memory-panel .egm-pair-card p { margin: 0; }
+#eg-memory-panel .egm-pair-row { display: flex; align-items: baseline; gap: 10px; }
+#eg-memory-panel .egm-pair-row b { flex: none; color: var(--egm-accent); }
+#eg-memory-panel :is(.egm-pair-card,.egm-pair-history) .egm-actions { gap: 6px; flex-wrap: wrap; }
+#eg-memory-panel [data-state="snapshotSamples"] > div {
+    padding: 6px 0;
+    border-top: 1px solid var(--egm-border);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+#eg-memory-panel .egm-pair-history { margin-block: 8px; }
+#eg-memory-panel .egm-pair-history .egm-actions { margin-top: 8px; align-items: center; }

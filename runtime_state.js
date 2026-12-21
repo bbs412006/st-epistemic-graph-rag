@@ -15,6 +15,8 @@ export const storeState = {
     writeQueue: Promise.resolve(),
     activeWriteContext: null,
     graphWrites: new Set(),
+    snapshotConflict: null,
+    recoveryHistory: null,
     blockedGraphChat: '',
     graphSyncBase: null,
     syncInFlight: null,
