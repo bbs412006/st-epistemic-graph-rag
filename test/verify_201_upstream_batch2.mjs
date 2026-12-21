@@ -474,7 +474,7 @@ test('Audit fixes: 旁白折叠卡 toggle 无异常、规范徽章/图标、opTy
     assert.ok(logsHtml.includes('背景角色'), 'npc_archive 应渲染为「背景角色」');
     assert.ok(logsHtml.includes('旁白背景'), 'narrator_bg 应渲染为「旁白背景」');
     assert.ok(logsHtml.includes('首轮免召回'), '首轮跳过召回记录应渲染为「首轮免召回」而非误导性 0 条召回');
-    assert.ok(logsHtml.includes('首轮跳过召回（待回复后补建开场）'));
+    assert.ok(logsHtml.includes('待回复后补建开场'), '首轮免召回仍需说明回复后补建开场');
     assert.equal(h.panel.querySelector('[data-action="judgePendingLogs"]')?.textContent?.trim(), '批量评分', '首轮免召回不得计入批量评分数量');
     assert.doesNotMatch(logsHtml, /\b(fact_core|npc_archive|npc_restore|narrator_bg|followup_review)\b/);
 });

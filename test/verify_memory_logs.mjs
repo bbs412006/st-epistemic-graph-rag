@@ -634,6 +634,28 @@ let capturedWandActions = null;
     const logsPanel = panel.querySelector('[data-tabpanel="logs"]');
     assert.equal(logsPanel.hidden, false, 'logs tabpanel must be visible when opened');
 
+    // Only a complete, verified byte-for-byte match can share a disclosure.
+    const trace = { id: 'trace', traceVersion: 2, deliveryStatus: 'sent', items: [],
+        promptPreview: '甲<乙>', promptChars: 4, finalMemory: '甲<乙>', finalChars: 4 };
+    const stages = patch => uiSandbox.renderLogStages({ ...trace, ...patch });
+    const merged = stages({});
+    assert.match(merged, /预算与最终请求一致/);
+    assert.match(merged, /data-stage="final"/);
+    assert.doesNotMatch(merged, /data-stage="budget"/);
+    assert.equal(merged.split('甲&lt;乙&gt;').length, 2, 'render the escaped text once');
+    for (const patch of [{ finalMemory: '甲<丙>' }, { traceReduced: true }, { traceVersion: 1 },
+        { promptChars: 40 }, { finalChars: 40 }]) {
+        const html = stages(patch);
+        assert.match(html, /data-stage="budget"/);
+        assert.match(html, /data-stage="final"/);
+        assert.doesNotMatch(html, /预算与最终请求一致/);
+    }
+    for (const deliveryStatus of ['unverified', 'failed']) {
+        const html = stages({ deliveryStatus });
+        assert.match(html, /data-stage="budget"/);
+        assert.doesNotMatch(html, /data-stage="final"|预算与最终请求一致/);
+    }
+
     const initialCards = logsPanel.querySelectorAll('[data-log-card]');
     assert.ok(initialCards.length >= 6, 'logs tab should render both op cards and recall cards');
     assert.ok(logsPanel.querySelector('.egm-filter-bar .egm-filter-pills .egm-pill-btn[data-action="setLogFilter"]'), 'logs filter buttons must reuse project .egm-pill-btn styling');

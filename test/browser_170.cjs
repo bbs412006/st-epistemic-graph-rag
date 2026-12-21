@@ -333,8 +333,8 @@ async function verifyControls(page,touch,check,tap) {
     assert.ok(await page.evaluate(()=>story.g.facts.has('lantern')));
 
     await use('[data-tab="settings"]');
-    assert.equal(await page.locator('[data-state="appearanceCard"] .egm-pref-row').count(),1,
-        'the theme picker is the only appearance row');
+    assert.equal(await page.locator('[data-state="appearanceCard"] .egm-pref-row').count(),3,
+        'appearance groups the theme picker and both floating button preferences');
     await use('[data-state="appearanceCard"] '+action('toggleQuickTheme'));
     const picker=page.locator('[data-state="quickThemeMenu"]');
     const themes=picker.locator(action('setUiTheme')+':visible');
@@ -1135,8 +1135,18 @@ async function verifyFoldedLogs(page, tap) {
     const header = details.locator(':scope > summary');
     await tap(header);
     await body.waitFor();
+    assert.equal(await body.locator('[data-stage="budget"]').count(),0);
+    assert.match(await body.locator('[data-stage="final"] summary').textContent(),/预算与最终请求一致/);
     const final = body.locator('[data-stage="final"] .egm-log-prompt-pre');
     assert.equal(await final.textContent(),first);
+    const score = body.locator('details.egm-log-score').first();
+    const breakdown = score.locator('.egm-log-breakdown');
+    assert.equal(await breakdown.isVisible(),false);
+    await tap(score.locator('summary'));
+    assert.ok(await breakdown.isVisible());
+    await page.evaluate(()=>story.ui.refreshMemoryPanel());
+    assert.ok(await breakdown.isVisible(),'a refresh preserves the expanded score');
+    await tap(score.locator('summary'));
     await tap(header);
     await tap(header);
     assert.equal(await body.count(),1);
@@ -1179,6 +1189,29 @@ async function logScenario(browser) {
         assert.doesNotMatch(copied,/沈星|匿名信|旧船票/);
         assert.equal(await stopped.evaluate(el=>el.scrollWidth>el.clientWidth+1),false);
         console.log('PASS mobile generation diagnostics, source, timing and copy without chat content');
+        const grade=page.locator('.egm-logs-grading > summary');
+        await grade.tap();
+        await page.locator('[data-log-filter="unrated"]').tap();
+        await page.locator('[data-fold="recallPlayground"] > summary').tap();
+        assert.equal(await page.locator('[data-action="judgePendingLogs"]').isVisible(),false);
+        assert.equal(await grade.textContent(),'未评分');
+        await page.locator('[data-fold="recallPlayground"] > summary').tap();
+        await page.locator('[data-log-filter="all"]').tap();
+        assert.equal(await grade.textContent(),'AI 评分');
+        const more=page.locator('[data-action="toggleLogMore"]');
+        await more.tap();
+        assert.equal(await more.getAttribute('aria-expanded'),'true');
+        await page.locator('[data-action="refreshLogs"]').tap();
+        assert.equal(await more.getAttribute('aria-expanded'),'false');
+        assert.equal(await page.locator('[data-state="logMoreMenu"]').isVisible(),false);
+
+        await page.locator('[data-tab="settings"]').tap();
+        await page.locator('[data-action="openExtractRules"]').tap();
+        const rules=page.locator('[data-tabpanel="backfill"] [data-fold="extractRules"]');
+        await rules.locator('[data-config-field="includeTags"]').waitFor();
+        assert.equal(await rules.evaluate(el=>el.open),true);
+        assert.equal(await rules.locator('summary').evaluate(el=>el===document.activeElement),true);
+        console.log('PASS log menu disclosure and direct navigation to extraction rules');
         await page.locator('[data-tab="memories"]').tap();
         await page.locator('[data-action="selectNpc"][data-npc-id="沈星"]').tap();
         const list=page.locator('[data-wb="memoryList"]');

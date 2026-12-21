@@ -50,7 +50,7 @@ const apiExpandedState = { summary: false, analysis: false, vector: false };
 const apiScopes = {
     summary: '后台建图、局部补抽、失败重试、历史回填、三红归档补缺、单人物补缺',
     analysis: '世界书建档与同步、角色阶段结晶、回复后的召回 AI 评分、可选的正文前精排（仅副接口）',
-    vector: '记忆与查询向量化、语义召回、历史向量补齐和校验'
+    vector: '记忆和查询向量化、语义召回、补齐及校验旧向量'
 };
 const thinkingLevels = {default:'跟随模型', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'极高'};
 
@@ -79,7 +79,7 @@ function apiBriefText(kind, config = {}, state = {}) {
             : source === 'openai-compatible' ? model : '酒馆主模型';
         return '复用建图连接 · ' + label + limit;
     }
-    if (mode === 'disabled') return '未启用（免配置）';
+    if (mode === 'disabled') return '';
     if (mode === 'tavern') return '复用酒馆当前主模型' + limit;
     if (mode === 'profile') {
         const profiles = state?.profiles || [];
@@ -326,15 +326,13 @@ function apiFields(kind, title, config = {}, snap = {}) {
     const statusOk = mode !== 'disabled' && (mode !== 'openai-compatible' || Boolean(config.model || config.baseUrl));
     return `<section class="egm-api" data-api="${kind}" data-expanded="${expanded ? 'true' : 'false'}">
       <div class="egm-api-compact-summary">
-        <div class="egm-api-compact-meta">
-          <strong class="egm-api-compact-title">${title}</strong>
-          <span class="egm-api-compact-brief" data-state="apiBrief">${escapeHtml(brief)}</span>
-        </div>
+        <strong class="egm-api-compact-title">${title}</strong>
         <div class="egm-api-compact-right">
           <span class="egm-ta-pill ${statusOk ? 'is-ok' : ''}" data-state="apiPill">${mode === 'disabled' ? '已关闭' : (statusOk ? '就绪' : '待配')}</span>
           <button class="menu_button egm-btn-sm" type="button" data-action="toggleApiCard" data-kind="${kind}" data-state="apiToggleBtn" aria-expanded="${expanded}">${expanded ? '收起' : '配置'}</button>
         </div>
       </div>
+      <span class="egm-api-compact-brief" data-state="apiBrief">${escapeHtml(brief)}</span>
       <div class="egm-api-scope">${apiScopes[kind]}</div>
       <div class="egm-api-body">
       <div class="egm-api-head">
@@ -1205,26 +1203,26 @@ function backfillTabHtml(state = {}) {
       <details class="egm-settings-card egm-fold-card" data-fold="extractRules">
         <summary class="egm-fold-summary">
           <span class="egm-section-title">${egIcon('adjust')}正文提取规则（可选）</span>
-          <span class="egm-fold-sub">仅过滤助手回复。#0 开场白未命中包含规则时，仍按排除规则提取正文。</span>
+          <span class="egm-fold-sub">助手正文规则同时用于建图、回填、召回和评分。#0 开场白未命中包含规则时，仍按排除规则提取正文。</span>
         </summary>
         <div class="egm-fold-body">
           <div class="egm-settings-grid">
             <label class="egm-field">
-              <span>正文提取标签 (includeTags)</span>
-              <input class="text_pole" type="text" data-config-field="includeTags" value="${escapeHtml(s.includeTags || '')}" placeholder="如：story, 正文（填标签名自动匹配标签对）">
+              <span>正文提取标签（填标签名自动匹配标签对）</span>
+              <input class="text_pole" type="text" data-config-field="includeTags" value="${escapeHtml(s.includeTags || '')}" placeholder="如：ta_zh, story">
             </label>
             <label class="egm-field">
-              <span>排除标签 (excludeTags)</span>
-              <input class="text_pole" type="text" data-config-field="excludeTags" value="${escapeHtml(s.excludeTags || '')}" placeholder="如：ta_plan, ta_status（填标签名自动匹配标签对）">
+              <span>排除标签</span>
+              <input class="text_pole" type="text" data-config-field="excludeTags" value="${escapeHtml(s.excludeTags || '')}" placeholder="如：ta_plan, ta_status">
             </label>
           </div>
           <div class="egm-settings-grid" style="margin-top:8px;">
             <label class="egm-field">
-              <span>正文提取正则 (includeRegex)</span>
+              <span>正文提取正则</span>
               <textarea class="text_pole" rows="2" data-config-field="includeRegex" placeholder="每行一条正则，如 /&lt;story&gt;([\\s\\S]*?)&lt;\\/story&gt;/gi">${escapeHtml(s.includeRegex || '')}</textarea>
             </label>
             <label class="egm-field">
-              <span>删除正则 (excludeRegex)</span>
+              <span>删除正则</span>
               <textarea class="text_pole" rows="2" data-config-field="excludeRegex" placeholder="每行一条正则，如 /\\[第\\d+楼.*?\\]/g">${escapeHtml(s.excludeRegex || '')}</textarea>
             </label>
           </div>
@@ -1534,12 +1532,10 @@ function syncHistoryControls(panel, ta, s) {
     const card = find('historyControls');
     if (card) card.dataset.warning = String(ui.warn);
     toggle('localWindow', ui.local);
-    const managed = find('managedWindow');
-    if (managed) {
-        managed.hidden = ui.local;
-        const floors = ui.linked && !ui.warn && Number.isInteger(ta?.historyFloors) ? ta.historyFloors : null;
-        put('managedWindowValue', floors === null ? ui.owner : `${floors} 楼 · 三红管理`);
-    }
+    // Local history already has an editable window row. Managed windows
+    // show the effective count in the history title instead.
+    const title = find('historyTitle');
+    if (title) title.hidden = ui.local && !ui.warn;
     toggle('autoHideRow', ui.ghosts);
     toggle('windowCoordHint', ui.linked);
     toggle('historyOwnerOptions', ui.canSelectOwner);
@@ -1561,8 +1557,8 @@ function configStepper(key, name, value, min, max, step = 1, locked = false) {
     </div>`;
 }
 
-function settingsHeading(title, icon) {
-    return `<h3 class="egm-pref-heading">${egIcon(icon)}${title}</h3>`;
+function settingsHeading(title, icon, aside = '') {
+    return `<div class="egm-pref-heading"><h3>${egIcon(icon)}${title}</h3>${aside}</div>`;
 }
 
 function syncConfigStepper(stepper) {
@@ -1635,17 +1631,7 @@ function settingsTabHtml(state = {}) {
 
     return `<section class="egm-tabpanel" data-tabpanel="settings" role="tabpanel" hidden>
       <section class="egm-settings-card egm-pair-card" data-state="snapshotReview" hidden></section>
-      ${settingsHeading('界面与外观','palette')}
-      <section class="egm-settings-card egm-pref-list egm-appearance-card" data-state="appearanceCard">
-        <div class="egm-pref-row">
-          <span>主题配色</span>
-          <button type="button" class="egm-pref-theme" data-action="toggleQuickTheme" aria-haspopup="dialog" aria-expanded="false" title="切换主题配色">
-            <i aria-hidden="true"></i><span data-state="activeThemePill">${escapeHtml(themeLabelById(uiTheme))}</span>${egIcon('down')}
-          </button>
-        </div>
-      </section>
-
-      ${settingsHeading('记忆与防串戏','seal')}
+      ${settingsHeading('角色与建图', 'profile', `<button type="button" class="menu_button egm-btn-sm egm-pref-save" data-action="savePreferences" title="普通设置更改后自动保存，模型接口单独保存">${egIcon('ok')}保存设置</button>`)}
       <section class="egm-settings-card egm-pref-list">
         <div class="egm-pref-row">
           <span>视角模式</span>
@@ -1667,30 +1653,22 @@ function settingsTabHtml(state = {}) {
             <option value="inline" ${s.realtimeBuildMode === 'inline' ? 'selected' : ''} data-description="主模型随回复建图，哈罗本地校验。漏项保留供智能补缺，不发起后台建图请求。" data-icon="edit">主模型内联</option>
           </select>
         </div>
+        <label class="egm-pref-row" title="角色首次登场时按需从世界书提取档案">
+          <span>世界书档案对齐<small>初次登场时调用记忆分析接口</small></span>
+          <input type="checkbox" data-config-field="autoSeedProfileFromLore" ${s.autoSeedProfileFromLore !== false ? 'checked' : ''}>
+        </label>
         <label class="egm-pref-row">
           <span>自动跟进约定<small>根据角色已知的进展更新</small></span>
           <input type="checkbox" data-config-field="autoCommitments" ${s.autoCommitments !== false ? 'checked' : ''}>
         </label>
         <div class="egm-pref-row" data-state="commitmentDelay" title="同一约定提醒间隔的楼数，0 表示不限。进展有变化时可提前提醒。" ${s.autoCommitments === false ? 'hidden' : ''}>
-          <span>提醒间隔<small>同一约定间隔楼数，0 不限</small></span>
+          <span>提醒间隔<small>间隔楼数，0 不限</small></span>
           ${configStepper('commitmentCooldown', '提醒间隔', s.commitmentCooldown ?? 5, 0, 100)}
         </div>
-        <label class="egm-pref-row" title="角色首次登场时按需从世界书提取档案">
-          <span>世界书档案对齐<small>角色首次登场时使用记忆分析接口</small></span>
-          <input type="checkbox" data-config-field="autoSeedProfileFromLore" ${s.autoSeedProfileFromLore !== false ? 'checked' : ''}>
-        </label>
       </section>
 
-      ${settingsHeading('上下文预算','stack')}
+      ${settingsHeading('召回与预算', 'stack')}
       <section class="egm-settings-card egm-pref-list">
-        <div class="egm-pref-row" data-state="localWindow" hidden>
-          <span>最近正文楼数</span>
-          ${configStepper('recentWindowSize', '最近正文楼数', recentWindowSize, 4, 64, 1, true)}
-        </div>
-        <div class="egm-pref-row" data-state="managedWindow" hidden>
-          <span>最近正文楼数</span>
-          <span class="egm-pref-readonly" data-state="managedWindowValue"></span>
-        </div>
         <div class="egm-pref-budget">
           <label class="egm-pref-row">
             <span>每人普通记忆上限</span>
@@ -1699,15 +1677,85 @@ function settingsTabHtml(state = {}) {
             </span>
           </label>
           <input type="range" min="1" max="24" step="1" data-state="topKRange" value="${escapeHtml(topK)}" aria-label="每人普通记忆上限" aria-valuetext="${escapeHtml(topK)} 条">
-          <small class="egm-muted">含关联与同楼补充。每人另可置顶 4 条核心记忆，合计受提示词字数限制。</small>
+          <small class="egm-muted">含关联和同楼补充。另可置顶 4 条，也计字数。</small>
         </div>
+        <div class="egm-pref-row">
+          <span>注入字数上限</span>
+          ${configStepper('maxPromptChars', '注入字数上限', maxPromptChars, 400, 32000, 100)}
+        </div>
+        <details class="egm-pref-fold" data-fold="precision">
+          <summary>长篇精准召回<small>检索与精排</small></summary>
+          <div class="egm-settings-toggles">
+            <h4 class="egm-pref-caption">本地检索</h4>
+            <label class="egm-pref-row">
+              <span>场景查询扩展<small>追问时补全可见的工作记忆与在场同伴</small></span>
+              <input type="checkbox" data-config-field="recallV2.queryExpansion" ${s.recallV2?.queryExpansion !== false ? 'checked' : ''}>
+            </label>
+            <label class="egm-pref-row">
+              <span>MMR 多样性去重<small>避免同一事件的相似记录占满召回名额</small></span>
+              <input type="checkbox" data-config-field="recallV2.mmr" ${s.recallV2?.mmr !== false ? 'checked' : ''}>
+            </label>
+            <label class="egm-pref-row">
+              <span>角色记忆强度<small>反复提及或讲述的旧事衰减更慢</small></span>
+              <input type="checkbox" data-config-field="recallV2.strength" ${s.recallV2?.strength !== false ? 'checked' : ''}>
+            </label>
+            <label class="egm-pref-row">
+              <span>按角色判断重要度<small>优先召回亲历事件、秘密或涉及本人的事实</small></span>
+              <input type="checkbox" data-config-field="recallV2.salience" ${s.recallV2?.salience !== false ? 'checked' : ''}>
+            </label>
+            <h4 class="egm-pref-caption">事件与视角</h4>
+            <label class="egm-pref-row">
+              <span>按角色视角分层召回事件段<small>角色可见事实超过 400 条时启用</small></span>
+              <input type="checkbox" data-config-field="recallV2.episodes" ${s.recallV2?.episodes !== false ? 'checked' : ''}>
+            </label>
+            <label class="egm-pref-row">
+              <span>显示事件段标题<small>向模型注入记忆时按事件段分组</small></span>
+              <input type="checkbox" data-config-field="recallV2.episodeHeaders" ${s.recallV2?.episodeHeaders !== false ? 'checked' : ''}>
+            </label>
+            <label class="egm-pref-row">
+              <span>二阶认知标注<small>仅对在场角色标注“你告诉过、对方告诉过、共同亲历”</small></span>
+              <input type="checkbox" data-config-field="recallV2.theoryOfMind" ${s.recallV2?.theoryOfMind !== false ? 'checked' : ''}>
+            </label>
+            <h4 class="egm-pref-caption">向量与模型</h4>
+            <label class="egm-pref-row">
+              <span>RRF 排名融合（可选）<small>按名次合并向量与词法结果，默认关闭</small></span>
+              <input type="checkbox" data-config-field="recallV2.rrfFusion" ${s.recallV2?.rrfFusion === true ? 'checked' : ''}>
+            </label>
+            <label class="egm-pref-row">
+              <span>精准模式 · 副 API 精排<small>默认关闭。分析副接口按每个在场角色的可见候选评分。超过 24 条分两次请求，最多两人并行。超时用本地结果。</small></span>
+              <input type="checkbox" data-config-field="llmRerank" ${s.llmRerank === true ? 'checked' : ''}>
+            </label>
+            <label class="egm-pref-row" data-config="llmRerankSmart" ${s.llmRerank === true ? '' : 'hidden'}>
+              <span>按需精排<small>条数和预计字数都够时跳过精排</small></span>
+              <input type="checkbox" data-config-field="llmRerankSmart" ${s.llmRerankSmart !== false ? 'checked' : ''}>
+            </label>
+            <label class="egm-pref-row" data-config="llmRerankTimeoutMs" ${s.llmRerank === true ? '' : 'hidden'}>
+              <span>精排等待上限（毫秒）<small>200–5000，默认 1500。所有角色共享，含本轮检索用时。</small></span>
+              <input class="text_pole" type="number" min="200" max="5000" step="50" data-config-field="llmRerankTimeoutMs" value="${escapeHtml(String(Number(s.llmRerankTimeoutMs) || 1500))}" style="max-width:86px;">
+            </label>
+            <label class="egm-pref-row" data-config="llmRerankMinScore" ${s.llmRerank === true ? '' : 'hidden'}>
+              <span>精排入选阈值（0.1–3.0）<small>默认 1.5，修改可复用已缓存的评分</small></span>
+              <input class="text_pole" type="number" min="0.1" max="3" step="0.1" data-config-field="llmRerankMinScore" value="${escapeHtml(String(Number(s.llmRerankMinScore) || 1.5))}" style="max-width:86px;">
+            </label>
+          </div>
+        </details>
       </section>
-      <button type="button" class="menu_button egm-btn-primary egm-pref-save" data-action="savePreferences" title="常用设置更改时也会自动保存，模型接口单独保存">${egIcon('ok')}保存设置</button>
 
-      <section class="egm-settings-card egm-history-card" data-state="historyControls">
-        <div class="egm-ta-head">
-          <h3 class="egm-section-title" style="margin:0;">历史与角色知情</h3>
-          <span class="egm-ta-pill is-accent" data-state="historyOwner"></span>
+      ${settingsHeading('模型接口设置', 'adjust')}
+      <div class="egm-api-group">
+        <p class="egm-hint-text">酒馆主模型负责正文和内联建图。各接口单独保存，测试会发起请求。</p>
+        <div class="egm-apis">
+          ${apiFields('summary', '建图与回填接口', state.summaryApi, state)}
+          ${apiFields('analysis', '记忆分析接口', state.analysisApi, state)}
+          ${apiFields('vector', '向量增强（可选）', state.vectorApi, state)}
+        </div>
+      </div>
+
+      ${settingsHeading('历史与角色知情', 'seal', '<span class="egm-ta-pill is-accent" data-state="historyOwner"></span>')}
+      <section class="egm-settings-card egm-pref-list egm-history-card" data-state="historyControls">
+        <div class="egm-pref-row" data-state="localWindow" hidden>
+          <span>最近正文楼数</span>
+          ${configStepper('recentWindowSize', '最近正文楼数', recentWindowSize, 4, 64, 1, true)}
         </div>
         <div aria-live="polite" class="egm-history-summary">
           <strong data-state="historyTitle"></strong>
@@ -1719,15 +1767,14 @@ function settingsTabHtml(state = {}) {
         </div>
         <div data-state="autoHideRow" hidden>
           <label class="egm-pref-row">
-            <span>在酒馆中自动隐藏已入库旧楼</span>
+            <span>自动隐藏已入库的旧楼<small>关闭后保留原有隐藏标记</small></span>
             <input type="checkbox" data-config-field="autoHideCoveredFloors" ${autoHideCoveredFloors ? 'checked' : ''} disabled>
           </label>
-          <small>关闭后不再新增小幽灵。已有隐藏标记和手动隐藏保持不变。</small>
         </div>
-        <div class="egm-history-scope" data-state="historyScope"></div>
-        <details class="egm-ta-raw-details">
+        <details class="egm-pref-fold">
           <summary data-state="historyFilterTitle">历史记录的知情过滤</summary>
           <div class="egm-history-filters">
+            <div class="egm-history-scope" data-state="historyScope"></div>
             <label class="egm-field">
               <span>单角色视角的过滤方式</span>
               <select class="text_pole" data-config-field="isolationMode">
@@ -1746,190 +1793,113 @@ function settingsTabHtml(state = {}) {
             <small>这些规则只改变发送给模型的内容，不隐藏聊天界面的楼层。关闭缺席过滤后，私密事实仍受保护，群像仍按共同知情范围处理。</small>
           </div>
         </details>
+        <label class="egm-field" data-state="historyOwnerOptions" hidden>
+          <span>更换历史管理方</span>
+          <select class="text_pole" data-config-field="transamWindowOwner" disabled>
+            <option value="auto" ${s.transamWindowOwner !== 'haro' ? 'selected' : ''}>自动跟随三红（推荐）</option>
+            <option value="haro" ${s.transamWindowOwner === 'haro' ? 'selected' : ''}>手动交给哈啰</option>
+          </select>
+        </label>
       </section>
-      ${settingsHeading('正文与注入','book')}
-      <section class="egm-settings-card">
-        <div class="egm-pref-row">
-          <span>注入字数上限</span>
-          ${configStepper('maxPromptChars', '注入字数上限', maxPromptChars, 400, 32000, 100)}
+
+      ${settingsHeading('正文与回填', 'book')}
+      <section class="egm-settings-card egm-pref-list">
+        <button class="egm-pref-row egm-pref-link" type="button" data-action="openExtractRules">
+          <span>正文提取规则<small>与回填共用标签和正则</small></span>
+          <span>去编辑 ${egIcon('forward')}</span>
+        </button>
+        <label class="egm-pref-row">
+          <span>回填时自动跳过拒答来源<small>保留跳过项的显示</small></span>
+          <input type="checkbox" data-config-field="skipRefusedSources" ${skipRefusedSources ? 'checked' : ''}>
+        </label>
+      </section>
+
+      ${settingsHeading('三红与分析插件', 'chain', '<span class="egm-ta-tier-pill" data-state="transamTierBadge" hidden></span>')}
+      <section class="egm-settings-card egm-ta-card">
+        <div class="egm-ta-pills" data-state="transamPills"></div>
+        <div class="egm-ta-progress-wrap" data-state="transamProgressWrap" hidden>
+          <div class="egm-ta-progress-bar" data-state="transamProgressBar"></div>
+          <div class="egm-ta-progress-meta" data-state="transamProgressMeta"></div>
+          <div class="egm-floor-statuses" data-state="transamProgressFloors"></div>
         </div>
+        <div class="egm-hint-text" data-state="transamStatus"></div>
+        <div class="egm-ta-alert" data-state="transamConflictAlert" hidden></div>
         <div class="egm-settings-grid">
           <label class="egm-field">
-            <span>正文提取标签（填标签名自动匹配标签对 · 省 Token）</span>
-            <input class="text_pole" type="text" data-config-field="includeTags" value="${escapeHtml(s.includeTags || '')}" placeholder="如：story 或 正文（逗号分隔；也兼容 &lt;story&gt;&lt;/story&gt; / 【正文】）">
+            <span>RUBY 等分析插件的读取权限</span>
+            <select class="text_pole" data-config-field="analysisAccess">
+              <option value="off" ${s.analysisAccess === 'off' ? 'selected' : ''}>禁止读取</option>
+              <option value="public" ${(s.analysisAccess || 'public') === 'public' ? 'selected' : ''}>仅共同记忆（默认）</option>
+              <option value="npc" ${s.analysisAccess === 'npc' ? 'selected' : ''}>共同记忆和当前发言角色的认知</option>
+              <option value="director" ${s.analysisAccess === 'director' ? 'selected' : ''}>共同记忆和全知导演（含秘密）</option>
+            </select>
+            <small>全局权限。角色或导演资料可能由分析插件发给其配置的模型。请仅授权可信插件。</small>
           </label>
           <label class="egm-field">
-            <span>额外排除标签（可选）</span>
-            <input class="text_pole" type="text" data-config-field="excludeTags" value="${escapeHtml(s.excludeTags || '')}" placeholder="如：status, ooc（已默认过滤思维链/场景卡/状态栏/选项栏）">
-          </label>
-        </div>
-        <div class="egm-hint-text" style="font-size:12px;opacity:.78;margin-top:4px;">
-          只需填标签名（如 <code>story</code>），自动匹配 <code>&lt;story&gt;...&lt;/story&gt;</code>、<code>[story]...[/story]</code>、<code>【story】...【/story】</code>，同步作用于实时建图、回填、查询与 AI 评分。留空时仍会自动去噪。#0 开场白未命中包含规则时，仍按排除规则提取正文。
-        </div>
-
-      </section>
-
-      ${settingsHeading('三红联动与高级设置','chain')}
-      <section class="egm-settings-card egm-pref-advanced">
-        <div class="egm-settings-card egm-ta-card">
-          <div class="egm-ta-head">
-            <h4 style="margin:0;">三红 TRANS-AM 联动仪表盘</h4>
-            <span class="egm-ta-tier-pill" data-state="transamTierBadge" hidden></span>
-          </div>
-          <div class="egm-ta-pills" data-state="transamPills"></div>
-          <div class="egm-ta-progress-wrap" data-state="transamProgressWrap" hidden>
-            <div class="egm-ta-progress-bar" data-state="transamProgressBar"></div>
-            <div class="egm-ta-progress-meta" data-state="transamProgressMeta"></div>
-            <div class="egm-floor-statuses" data-state="transamProgressFloors"></div>
-          </div>
-          <div class="egm-hint-text" data-state="transamStatus" style="margin:6px 0;"></div>
-          <div class="egm-ta-alert" data-state="transamConflictAlert" hidden></div>
-          <div class="egm-settings-grid">
-            <label class="egm-field">
-              <span>RUBY 等分析插件的读取权限</span>
-              <select class="text_pole" data-config-field="analysisAccess">
-                <option value="off" ${s.analysisAccess === 'off' ? 'selected' : ''}>禁止读取</option>
-                <option value="public" ${(s.analysisAccess || 'public') === 'public' ? 'selected' : ''}>仅共同记忆（默认）</option>
-                <option value="npc" ${s.analysisAccess === 'npc' ? 'selected' : ''}>共同记忆和当前发言角色的认知</option>
-                <option value="director" ${s.analysisAccess === 'director' ? 'selected' : ''}>共同记忆和全知导演（含秘密）</option>
-              </select>
-              <small>全局权限。角色或导演资料可能由分析插件发给其配置的模型。请仅授权可信插件。</small>
-            </label>
-            <label class="egm-field">
-              <span>总结注入策略</span>
-              <select class="text_pole" data-config-field="transamArchivePolicy">
-                <option value="compatible" ${(!s.transamArchivePolicy || s.transamArchivePolicy === 'compatible') ? 'selected' : ''} data-icon="chain" data-description="实时建图或回填已覆盖的内容自动滤除，只用归档补缺。">智能交接（推荐）</option>
-                <option value="annotated" ${s.transamArchivePolicy === 'annotated' ? 'selected' : ''} data-icon="edit" data-description="自动滤除已覆盖的内容，并在缺口处加注作者视角提醒。">智能交接并加注</option>
-                <option value="strict" ${s.transamArchivePolicy === 'strict' ? 'selected' : ''} data-icon="seal" data-description="一律隐藏全局归档正文，只使用哈罗召回。">严格隔离</option>
-              </select>
-            </label>
-          </div>
-          <div class="egm-actions" style="margin-top:8px;">
-            <button class="menu_button" type="button" data-action="upgradeTransamHistory">升级三红预设文件</button>
-            <button class="menu_button" type="button" data-action="inspectTransam">检查联动状态</button>
-            <button class="menu_button egm-btn-primary" type="button" data-action="syncTransam">补齐缺口 / 同步三红</button>
-            <button class="menu_button egm-btn-warn" type="button" data-action="releaseBlockingFloors" hidden>一键释放阻塞楼层</button>
-          </div>
-          <p class="egm-hint-text">选择 1.5.0.4、1.5.0.9、1.5.1.16、1.6.0.9 或 1.6.0.18 的 Haro 版 JSON，在本机生成新版副本。导入并启用新版历史脚本后，近期正文完整提供给写作模型，由认知提示约束角色。旧楼摘要和长期记忆仍按知情权限筛选。</p>
-          <details class="egm-ta-raw-details" data-state="transamRawWrap" hidden>
-            <summary>开发者原始诊断 JSON</summary>
-            <pre data-state="transamReport" hidden style="white-space:pre-wrap;max-height:260px;overflow:auto"></pre>
-          </details>
-          <p class="egm-hint-text">已完整处理或无新增事实的回复无需重复提取。提取不完整或未建图的回复优先用原文补齐。只有已交接的归档才会自动从请求中滤除，三红世界书保持不变。</p>
-        </div>
-        <div class="egm-settings-toggles">
-          <label class="egm-pref-row">
-            <span>显示哈罗悬浮球<small>拖动后可吸附到屏幕边缘</small></span>
-            <input type="checkbox" data-config-field="showHaroFab" ${showHaroFab ? 'checked' : ''}>
-          </label>
-          <label class="egm-pref-row">
-            <span>三红控制台在线时收纳悬浮球<small>可从控制台或魔杖菜单进入</small></span>
-            <input type="checkbox" data-config-field="autoHideFabWithTransam" ${autoHideFabWithTransam ? 'checked' : ''}>
-          </label>
-        </div>
-        <details class="egm-ta-raw-details" style="margin-top:6px;">
-          <summary>高级联调与兼容选项</summary>
-          <label class="egm-field" data-state="historyOwnerOptions" hidden>
-            <span>更换历史管理方</span>
-            <select class="text_pole" data-config-field="transamWindowOwner" disabled>
-              <option value="auto" ${s.transamWindowOwner !== 'haro' ? 'selected' : ''}>自动跟随三红（推荐）</option>
-              <option value="haro" ${s.transamWindowOwner === 'haro' ? 'selected' : ''}>手动交给哈啰</option>
+            <span>总结注入策略</span>
+            <select class="text_pole" data-config-field="transamArchivePolicy">
+              <option value="compatible" ${(!s.transamArchivePolicy || s.transamArchivePolicy === 'compatible') ? 'selected' : ''} data-icon="chain" data-description="实时建图或回填已覆盖的内容自动滤除，只用归档补缺。">智能交接（推荐）</option>
+              <option value="annotated" ${s.transamArchivePolicy === 'annotated' ? 'selected' : ''} data-icon="edit" data-description="自动滤除已覆盖的内容，并在缺口处加注作者视角提醒。">智能交接并加注</option>
+              <option value="strict" ${s.transamArchivePolicy === 'strict' ? 'selected' : ''} data-icon="seal" data-description="一律隐藏全局归档正文，只使用哈罗召回。">严格隔离</option>
             </select>
-            <small>只在需要切换管理方时更改。切换后，在「历史与角色知情」查看生效的设置。</small>
           </label>
-          <div class="egm-settings-toggles" style="margin-top:6px;">
-            <small data-state="followupOwner" hidden></small>
-            <label class="egm-pref-row" data-state="legacyLedgerOption">
-              <span>隐藏旧版三红未决事项<small>仅用于未联动的历史归档</small></span>
-              <input type="checkbox" data-config-field="hideUnresolvedLedger" ${hideUnresolvedLedger ? 'checked' : ''}>
-            </label>
-            <label class="egm-pref-row">
-              <span>回填时自动跳过拒答来源<small>保留跳过项的显示</small></span>
-              <input type="checkbox" data-config-field="skipRefusedSources" ${skipRefusedSources ? 'checked' : ''}>
-            </label>
-          </div>
-        </details>
-        <details class="egm-ta-raw-details" style="margin-top:8px;">
-          <summary>长篇精准召回（Recall v2）</summary>
-          <div class="egm-settings-toggles" style="margin-top:6px;">
-            <label class="egm-pref-row">
-              <span>场景查询扩展<small>追问时补全可见的工作记忆与在场同伴</small></span>
-              <input type="checkbox" data-config-field="recallV2.queryExpansion" ${s.recallV2?.queryExpansion !== false ? 'checked' : ''}>
-            </label>
-            <label class="egm-pref-row">
-              <span>MMR 多样性去重<small>避免同一事件的相似记录占满召回名额</small></span>
-              <input type="checkbox" data-config-field="recallV2.mmr" ${s.recallV2?.mmr !== false ? 'checked' : ''}>
-            </label>
-            <label class="egm-pref-row">
-              <span>角色记忆强度<small>反复提及或讲述的旧事衰减更慢</small></span>
-              <input type="checkbox" data-config-field="recallV2.strength" ${s.recallV2?.strength !== false ? 'checked' : ''}>
-            </label>
-            <label class="egm-pref-row">
-              <span>按角色判断重要度<small>优先召回亲历事件、秘密或涉及本人的事实</small></span>
-              <input type="checkbox" data-config-field="recallV2.salience" ${s.recallV2?.salience !== false ? 'checked' : ''}>
-            </label>
-            <label class="egm-pref-row">
-              <span>按角色视角分层召回事件段<small>角色可见事实超过 400 条时启用</small></span>
-              <input type="checkbox" data-config-field="recallV2.episodes" ${s.recallV2?.episodes !== false ? 'checked' : ''}>
-            </label>
-            <label class="egm-pref-row">
-              <span>显示事件段标题<small>向模型注入记忆时按事件段分组</small></span>
-              <input type="checkbox" data-config-field="recallV2.episodeHeaders" ${s.recallV2?.episodeHeaders !== false ? 'checked' : ''}>
-            </label>
-            <label class="egm-pref-row">
-              <span>二阶认知标注<small>仅对在场角色标注“你告诉过、对方告诉过、共同亲历”</small></span>
-              <input type="checkbox" data-config-field="recallV2.theoryOfMind" ${s.recallV2?.theoryOfMind !== false ? 'checked' : ''}>
-            </label>
-            <label class="egm-pref-row">
-              <span>RRF 排名融合（可选）<small>默认关闭；向量与词法双开时按排名倒数融合，适合余弦分值偏平的向量模型</small></span>
-              <input type="checkbox" data-config-field="recallV2.rrfFusion" ${s.recallV2?.rrfFusion === true ? 'checked' : ''}>
-            </label>
-            <label class="egm-pref-row">
-              <span>精准模式 · 副 API 精排<small>默认关闭。记忆分析副接口在正文前为每个在场角色单独评分，只接收该角色的查询和可见候选。超过 24 条分粗排、细排两次请求，最多两人并行。超时沿用本地结果。</small></span>
-              <input type="checkbox" data-config-field="llmRerank" ${s.llmRerank === true ? 'checked' : ''}>
-            </label>
-            <label class="egm-pref-row" data-config="llmRerankSmart" ${s.llmRerank === true ? '' : 'hidden'}>
-              <span>按需精排<small>候选条数和估算篇幅都能放下时跳过。关闭后，非闲聊且有多条候选时也会精排。</small></span>
-              <input type="checkbox" data-config-field="llmRerankSmart" ${s.llmRerankSmart !== false ? 'checked' : ''}>
-            </label>
-            <label class="egm-pref-row" data-config="llmRerankTimeoutMs" ${s.llmRerank === true ? '' : 'hidden'}>
-              <span>精排等待上限（毫秒）<small>200–5000，默认 1500。全体角色和两阶段共享，扣除本轮检索已用时间。向量自身上限不变。</small></span>
-              <input class="text_pole" type="number" min="200" max="5000" step="50" data-config-field="llmRerankTimeoutMs" value="${escapeHtml(String(Number(s.llmRerankTimeoutMs) || 1500))}" style="max-width:86px;">
-            </label>
-            <label class="egm-pref-row" data-config="llmRerankMinScore" ${s.llmRerank === true ? '' : 'hidden'}>
-              <span>精排入选阈值（0.1–3.0）<small>默认 1.5；修改阈值直接复用缓存，不额外请求副 API</small></span>
-              <input class="text_pole" type="number" min="0.1" max="3" step="0.1" data-config-field="llmRerankMinScore" value="${escapeHtml(String(Number(s.llmRerankMinScore) || 1.5))}" style="max-width:86px;">
-            </label>
-          </div>
-        </details>
-      </section>
-
-      <section class="egm-settings-card">
-        <h3 class="egm-section-title">模型接口设置</h3>
-        <p class="egm-hint-text">正文与内联建图由酒馆主模型生成。三红大总结与 RUBY 分析沿用各自设置。测试连接会请求对应接口。</p>
-        <div class="egm-apis">
-          ${apiFields('summary', '建图与回填接口', state.summaryApi, state)}
-          ${apiFields('analysis', '记忆分析接口', state.analysisApi, state)}
-          ${apiFields('vector', '同义词向量增强（可选）', state.vectorApi, state)}
         </div>
-      </section>
-
-      <section class="egm-settings-card">
-        <h3 class="egm-section-title">图谱标签隐藏</h3>
-        <p class="egm-hint-text" data-state="regexHealth">${escapeHtml(regexHealthText(state.displayRegex))}</p>
         <div class="egm-actions">
-          <button type="button" class="menu_button egm-btn-sm" data-action="checkRegex">重新检查</button>
-          <button type="button" class="menu_button egm-btn-sm" data-action="repairRegex" ${['missing','disabled','old'].includes(state.displayRegex?.state)||state.displayRegex?.active?'':'hidden'}>启用并整理副本</button>
+          <button class="menu_button" type="button" data-action="upgradeTransamHistory">升级三红预设文件</button>
+          <button class="menu_button" type="button" data-action="inspectTransam">检查联动状态</button>
+          <button class="menu_button egm-btn-primary" type="button" data-action="syncTransam">补齐缺口 / 同步三红</button>
+          <button class="menu_button egm-btn-warn" type="button" data-action="releaseBlockingFloors" hidden>一键释放阻塞楼层</button>
+        </div>
+        <details class="egm-ta-raw-details" data-state="transamRawWrap" hidden>
+          <summary>开发者原始诊断 JSON</summary>
+          <pre data-state="transamReport" hidden style="white-space:pre-wrap;max-height:260px;overflow:auto"></pre>
+        </details>
+        <small data-state="followupOwner" hidden></small>
+        <label class="egm-pref-row" data-state="legacyLedgerOption">
+          <span>隐藏旧版三红未决事项<small>仅用于未联动的历史归档</small></span>
+          <input type="checkbox" data-config-field="hideUnresolvedLedger" ${hideUnresolvedLedger ? 'checked' : ''}>
+        </label>
+        <details class="egm-pref-fold">
+          <summary>联动与升级说明</summary>
+          <p class="egm-hint-text">支持三红 Haro 版 1.5.0.4、1.5.0.9、1.5.1.16、1.6.0.9 和 1.6.0.18。升级会在本机生成 JSON 副本。导入后请启用新版历史脚本。</p>
+          <p class="egm-hint-text">近期正文供写作接续，旧摘要与记忆按角色知情筛选。同步只补未建图或提取不完整的楼层。已交接的归档会从请求滤除，三红世界书保持不变。</p>
+        </details>
+      </section>
+
+      ${settingsHeading('界面与显示', 'palette')}
+      <section class="egm-settings-card egm-pref-list egm-appearance-card" data-state="appearanceCard">
+        <div class="egm-pref-row">
+          <span>主题配色</span>
+          <button type="button" class="egm-pref-theme" data-action="toggleQuickTheme" aria-haspopup="dialog" aria-expanded="false" title="切换主题配色">
+            <i aria-hidden="true"></i><span data-state="activeThemePill">${escapeHtml(themeLabelById(uiTheme))}</span>${egIcon('down')}
+          </button>
+        </div>
+        <label class="egm-pref-row">
+          <span>显示哈罗悬浮球<small>拖动后可吸附到屏幕边缘</small></span>
+          <input type="checkbox" data-config-field="showHaroFab" ${showHaroFab ? 'checked' : ''}>
+        </label>
+        <label class="egm-pref-row">
+          <span>三红在线时收起悬浮球<small>可从控制台或魔杖菜单进入</small></span>
+          <input type="checkbox" data-config-field="autoHideFabWithTransam" ${autoHideFabWithTransam ? 'checked' : ''}>
+        </label>
+        <div class="egm-regex-row">
+          <div>图谱标签隐藏
+            <p class="egm-hint-text" data-state="regexHealth">${escapeHtml(regexHealthText(state.displayRegex))}</p>
+          </div>
+          <div class="egm-actions">
+            <button type="button" class="menu_button egm-btn-sm" data-action="checkRegex">重新检查</button>
+            <button type="button" class="menu_button egm-btn-sm" data-action="repairRegex" ${['missing','disabled','old'].includes(state.displayRegex?.state)||state.displayRegex?.active?'':'hidden'}>启用并整理副本</button>
+          </div>
         </div>
       </section>
 
+      ${settingsHeading('数据备份与重置', 'history')}
       <section class="egm-settings-card egm-backup-card">
-        <h3 class="egm-section-title">数据备份与重置</h3>
-        <div class="egm-hint-text" data-state="backendSync" style="margin-bottom:6px;font-size:12px;opacity:.88;">
+        <div class="egm-hint-text" data-state="backendSync">
           酒馆后端同步状态：${escapeHtml(formatBackendSyncText(state.inspector))}
         </div>
-        <div class="egm-hint-text" style="margin-bottom:10px;font-size:12px;opacity:.75;">
-          记忆写入本机后会同步轻量备份到酒馆。换设备或清理本机数据前，请确认同步成功并另行导出备份。
+        <div class="egm-hint-text">
+          换设备或清理数据前，请确认同步成功并导出备份。
         </div>
         <details class="egm-pair-history" data-state="recoveryPairs" hidden></details>
         <div class="egm-audit-visual" data-state="auditVisual" hidden></div>
@@ -1939,11 +1909,11 @@ function settingsTabHtml(state = {}) {
         </details>
         <div class="egm-backup-bar">
           <div class="egm-actions">
-            <button class="menu_button" type="button" data-action="auditMemory">记忆体检 / 伏笔与状态</button>
+            <button class="menu_button" type="button" data-action="auditMemory">记忆体检</button>
             <button class="menu_button" type="button" data-action="exportUpgradeCopy" hidden>导出升级前副本</button>
-            <button class="menu_button" type="button" data-action="exportCompact">导出记忆备份 (.json)</button>
-            <button class="menu_button" type="button" data-action="importFile">导入记忆备份 (.json)</button>
-            <button class="menu_button" type="button" data-action="unhidePluginFloors" ${!state.hasChat || pluginHiddenCount === 0 ? 'disabled' : ''}>恢复插件隐藏的楼层</button>
+            <button class="menu_button" type="button" data-action="exportCompact">导出备份</button>
+            <button class="menu_button" type="button" data-action="importFile">导入备份</button>
+            <button class="menu_button" type="button" data-action="unhidePluginFloors" title="只恢复哈罗隐藏的楼层" ${!state.hasChat || pluginHiddenCount === 0 ? 'disabled' : ''}>恢复隐藏楼层</button>
             <input type="file" accept=".json" data-wb="importFileInput" hidden>
           </div>
           <button class="menu_button egm-btn-danger" type="button" data-action="clearChat">清空本聊记忆</button>
@@ -1952,20 +1922,32 @@ function settingsTabHtml(state = {}) {
     </section>`;
 }
 
+function judgeModelLabel(judge) {
+    const model = judge.modelLabel || '召回评分';
+    return judge.isTavernMain ? `${model} · 仅手动评分` : `记忆分析 · ${model}`;
+}
+
 function logsTabHtml(state = {}) {
     const s = state.settings || {};
     const judge = state.recallJudge || {};
     return `<section class="egm-tabpanel" role="tabpanel" data-tabpanel="logs" hidden>
-      <section class="egm-settings-card egm-logs-toolbar-card">
-        <div class="egm-logs-head">
-          <h3 class="egm-tab-title">记忆与召回日志</h3>
-          <div class="egm-actions egm-logs-actions">
-            <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="judgePendingLogs" ${judge.running ? 'hidden' : ''}>批量评分</button>
-            <button class="menu_button egm-btn-sm egm-btn-stop" type="button" data-action="stopJudgeLogs" ${judge.running ? '' : 'hidden'}>停止评分</button>
+      <section class="egm-logs-toolbar-card" aria-label="日志筛选与工具">
+        <div class="egm-filter-bar egm-logs-controls">
+          <div class="egm-filter-pills" role="group" aria-label="日志筛选">
+            <button class="egm-pill-btn is-active" type="button" data-action="setLogFilter" data-log-filter="all">全部<span class="egm-filter-count" data-log-count="total"></span></button>
+            <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="recall">生成日志<span class="egm-filter-count" data-log-count="recallCount"></span></button>
+            <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="op">操作记录<span class="egm-filter-count" data-log-count="opCount"></span></button>
+          </div>
+          <div class="egm-logs-search-row">
+            <label class="egm-lookup">
+              ${egIcon('search')}
+              <input class="text_pole egm-search-input egm-logs-search" type="search" data-logs="search" aria-label="搜索日志" placeholder="搜角色、#楼号或状态码" value="">
+            </label>
             <div class="egm-logs-more-wrap">
-              <button class="menu_button egm-btn-sm" type="button" data-action="toggleLogMore">更多${egIcon('down')}</button>
+              <button class="menu_button egm-btn-sm" type="button" data-action="toggleLogMore" aria-label="更多日志操作" aria-expanded="${logMoreOpen}">更多${egIcon('down')}</button>
               <div class="egm-logs-more-menu" data-state="logMoreMenu" data-open="${logMoreOpen ? 'true' : 'false'}">
                 <button class="menu_button egm-btn-sm" type="button" data-action="refreshLogs">刷新</button>
+                <p class="egm-log-note">导出可能包含剧情和角色隐私。</p>
                 <button class="menu_button egm-btn-sm" type="button" data-action="exportRatedLogs" title="仅导出已 AI 评分的召回记录（可直接喂给 verify_recall_quality.mjs --replay-queries）">导出已评分 (.json)</button>
                 <button class="menu_button egm-btn-sm" type="button" data-action="exportAllLogs">导出全部 (.json)</button>
                 <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="clearLogs">清空日志</button>
@@ -1973,79 +1955,73 @@ function logsTabHtml(state = {}) {
             </div>
           </div>
         </div>
-        <div class="egm-filter-bar egm-logs-controls">
-          <div class="egm-filter-pills" role="group" aria-label="日志筛选">
-            <button class="egm-pill-btn is-active" type="button" data-action="setLogFilter" data-log-filter="all">全部</button>
-            <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="recall">生成日志</button>
-            <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="op">操作记录</button>
-          </div>
-          <label class="egm-lookup">
-            ${egIcon('search')}
-            <input class="text_pole egm-search-input egm-logs-search" type="search" data-logs="search" aria-label="搜索日志" placeholder="搜索角色、查询词、事实或 AI 诊断" value="">
-          </label>
+        <div class="egm-log-tools">
+          <details class="egm-flow" data-fold="flow" name="egm-log-tool">
+            <summary>${egIcon('history')}处理时间线</summary>
+            <div class="egm-fold-body">
+              <span class="egm-flow-label" data-state="flowLabel"></span>
+              <div class="egm-actions">
+                <button type="button" class="menu_button egm-btn-sm" data-action="filterFlow" aria-pressed="false">只看异常</button>
+                <button type="button" class="menu_button egm-btn-sm" data-action="copyFlow">复制排障信息</button>
+                <button type="button" class="menu_button egm-btn-sm" data-action="retryFilteredFloor" hidden>重试本楼</button>
+                <button type="button" class="menu_button egm-btn-sm" data-action="toggleBackground">暂停后台</button>
+              </div>
+              <div class="egm-hint-text">保留最近 180 步。复制时不含剧情、角色名和连接信息。</div>
+              <ol data-state="flowSteps" class="egm-flow-steps"></ol>
+            </div>
+          </details>
+          <details class="egm-logs-grading" name="egm-log-tool">
+            <summary title="评分与筛选">${egIcon('star')}<span data-state="logFilterLabel">AI 评分</span></summary>
+            <div class="egm-fold-body">
+              <div class="egm-judge-controls">
+                <span class="egm-ta-pill is-info" data-state="judgeModelBadge">${escapeHtml(judgeModelLabel(judge))}</span>
+                <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="judgePendingLogs" ${judge.running ? 'hidden' : ''}>批量评分</button>
+              </div>
+              <div class="egm-logs-judge-bar">
+                <label class="egm-judge-option">
+                  <span>回复后自动 AI 评分</span>
+                  <input type="checkbox" data-config-field="autoJudgeRecall" ${s.autoJudgeRecall ? 'checked' : ''}>
+                </label>
+                <label class="egm-judge-option">
+                  <span>自动应用评分反馈<small>按角色补充触发词，给冗余记忆降权</small></span>
+                  <input type="checkbox" data-config-field="autoApplyJudgeFeedback" ${s.autoApplyJudgeFeedback !== false ? 'checked' : ''}>
+                </label>
+              </div>
+              <div class="egm-ta-pills egm-logs-summary" data-state="logsSummary"></div>
+              <div class="egm-filter-pills" role="group" aria-label="评分筛选">
+                <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="rated">已评分</button>
+                <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="unrated">未评分</button>
+                <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="low">低分待改进</button>
+              </div>
+            </div>
+          </details>
+          <details class="egm-playground-card" data-fold="recallPlayground" name="egm-log-tool">
+            <summary title="召回实时沙盒">${egIcon('compass')}召回沙盒</summary>
+            <div class="egm-fold-body">
+              <p class="egm-hint-text">仅预演召回和预算，按设置可能请求向量接口。跳过正文和精排模型，不计召回次数。</p>
+              <div class="egm-pg-controls">
+                <select class="text_pole" data-pg="mode" aria-label="测试模式">
+                  <option value="single">单角色视角</option>
+                  <option value="scene">群像同台</option>
+                </select>
+                <select class="text_pole" data-pg="speaker" aria-label="测试角色"></select>
+                <input class="text_pole" type="text" data-pg="location" aria-label="模拟地点" placeholder="地点（可选）">
+              </div>
+              <div class="egm-pg-query-row">
+                <input class="text_pole" type="text" data-pg="query" aria-label="测试台词或话题" placeholder="输入台词或话题">
+                <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="runPlayground">${egIcon('play')}模拟召回</button>
+              </div>
+              <div class="egm-pg-result" data-pg="result" hidden></div>
+            </div>
+          </details>
         </div>
-        <p class="egm-log-note">日志与导出可能含角色隐私。最终请求仅记录到插件处理完成，无法确认模型是否接收。</p>
-        <span class="egm-hint-text" data-state="judgeProgress" ${(judge.progress || judge.note) ? '' : 'hidden'}>${escapeHtml(judge.progress || judge.note || '')}</span>
+        <div class="egm-judge-progress">
+          <span class="egm-hint-text" data-state="judgeProgress" ${(judge.progress || judge.note) ? '' : 'hidden'}>${escapeHtml(judge.progress || judge.note || '')}</span>
+          <button class="menu_button egm-btn-sm egm-btn-stop" type="button" data-action="stopJudgeLogs" ${judge.running ? '' : 'hidden'}>停止评分</button>
+        </div>
+        <p class="egm-ta-pill is-warn" data-state="logsStorageWarning" hidden>本地空间受限，部分完整日志仅在本次会话保留。</p>
+        <p class="egm-log-note egm-log-privacy">${egIcon('lock')}日志可能含隐私。最终请求仅代表本地核验。</p>
       </section>
-      <details class="egm-settings-card egm-fold-card egm-flow" data-fold="flow">
-        <summary class="egm-fold-summary">
-          <span class="egm-section-title">${egIcon('history')}处理时间线</span>
-          <span class="egm-fold-sub" data-state="flowLabel"></span>
-        </summary>
-        <div class="egm-fold-body">
-          <div class="egm-actions">
-            <button type="button" class="menu_button egm-btn-sm" data-action="filterFlow" aria-pressed="false">只看异常</button>
-            <button type="button" class="menu_button egm-btn-sm" data-action="copyFlow">复制排障信息</button>
-            <button type="button" class="menu_button egm-btn-sm" data-action="retryFilteredFloor" hidden>重试本楼</button>
-            <button type="button" class="menu_button egm-btn-sm" data-action="toggleBackground">暂停后台</button>
-          </div>
-          <div class="egm-hint-text">上方搜索框可查 #楼号、任务编号或 HTTP 状态。最近 180 步，复制不含剧情、角色名和连接信息。</div>
-          <ol data-state="flowSteps" class="egm-flow-steps"></ol>
-        </div>
-      </details>
-      <div class="egm-log-tools">
-        <details class="egm-logs-grading">
-          <summary>${egIcon('adjust')}评分与筛选 <span data-state="logFilterLabel"></span>${egIcon('down')}</summary>
-          <div class="egm-logs-judge-bar">
-            <label class="egm-checkbox-inline">
-              <input type="checkbox" data-config-field="autoJudgeRecall" ${s.autoJudgeRecall ? 'checked' : ''}>
-              回复落定后后台自动 AI 评分
-            </label>
-            <label class="egm-checkbox-inline" title="自动将 AI 裁判识别出的漏召回候选学习为该角色私有触发词，并对冗余噪声温和降权">
-              <input type="checkbox" data-config-field="autoApplyJudgeFeedback" ${s.autoApplyJudgeFeedback !== false ? 'checked' : ''}>
-              评分后自动闭环反哺（学词+降噪）
-            </label>
-            <span class="egm-ta-pill is-info" data-state="judgeModelBadge">记忆分析接口 · ${escapeHtml(judge.modelLabel || '召回评分')}${judge.isTavernMain ? '（仅限手动评分）' : ''}</span>
-          </div>
-          <div class="egm-ta-pills egm-logs-summary" data-state="logsSummary"></div>
-          <div class="egm-filter-pills" role="group" aria-label="评分筛选">
-            <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="rated">已评分</button>
-            <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="unrated">未评分</button>
-            <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="low">低分待改进</button>
-          </div>
-        </details>
-        <details class="egm-settings-card egm-fold-card egm-playground-card" data-fold="recallPlayground">
-          <summary class="egm-fold-summary">
-            <span class="egm-section-title">${egIcon('compass')}召回实时沙盒</span>
-            <span class="egm-fold-sub">用测试台词和地点预演召回与预算选入。按设置可能调用向量接口。跳过正文和精排模型，不计召回次数。</span>
-          </summary>
-          <div class="egm-fold-body">
-            <div class="egm-pg-controls">
-              <select class="text_pole" data-pg="mode" aria-label="测试模式">
-                <option value="single">单角色视角</option>
-                <option value="scene">群像同台</option>
-              </select>
-              <select class="text_pole" data-pg="speaker" aria-label="测试角色"></select>
-              <input class="text_pole" type="text" data-pg="location" placeholder="模拟地点（可选，如：老茶馆）">
-            </div>
-            <div class="egm-pg-query-row">
-              <input class="text_pole" type="text" data-pg="query" placeholder="输入玩家测试台词或话题（如：那把青铜钥匙现在在哪？）">
-              <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="runPlayground">${egIcon('play')}模拟召回</button>
-            </div>
-            <div class="egm-pg-result" data-pg="result" hidden></div>
-          </div>
-        </details>
-      </div>
       <div class="egm-logs-list" data-state="logsList">
         <div class="egm-empty">暂无日志记录。发送对话或执行记忆操作后会在此自动记录。</div>
       </div>
@@ -3645,6 +3621,13 @@ function correctionWarning(npcId,factId) {
         (deps.length ? '\n将复核受影响的 '+deps.length+' 条记录。\n'+affected.join('\n') : '');
 }
 
+function setLogMoreOpen(panel, open) {
+    logMoreOpen = open;
+    const menu = panel?.querySelector('[data-state="logMoreMenu"]');
+    if (menu) menu.dataset.open = String(open);
+    panel?.querySelector('[data-action="toggleLogMore"]')?.setAttribute('aria-expanded', String(open));
+}
+
 async function handleClick(event) {
     const panel = root();
     if (panel) {
@@ -3652,9 +3635,7 @@ async function handleClick(event) {
             showThemePicker(panel,false);
         }
         if (logMoreOpen && !event.target.closest('.egm-logs-more-wrap')) {
-            logMoreOpen = false;
-            const lm = panel.querySelector('[data-state="logMoreMenu"]');
-            if (lm) lm.dataset.open = 'false';
+            setLogMoreOpen(panel, false);
         }
     }
     const tabBtn = event.target.closest('[role="tab"]');
@@ -4212,9 +4193,7 @@ async function handleClick(event) {
             return;
         }
         if (action === 'toggleLogMore') {
-            logMoreOpen = !logMoreOpen;
-            const lm = panel?.querySelector('[data-state="logMoreMenu"]');
-            if (lm) lm.dataset.open = logMoreOpen ? 'true' : 'false';
+            setLogMoreOpen(panel, !logMoreOpen);
             return;
         }
         if (action === 'vault-unlock' || action.startsWith('provider-')) {
@@ -4291,7 +4270,10 @@ async function handleClick(event) {
         if (action === 'showFlow') {
             switchTab('logs');
             const section=root()?.querySelector('[data-fold="flow"]');
-            if (section) {section.open=true;section.scrollIntoView?.({block:'nearest'});}
+            if (section) {
+                section.open = true;
+                section.querySelector('summary')?.scrollIntoView?.({ block: 'nearest' });
+            }
             return;
         }
         if (action === 'retrySilentFailures' || action === 'retryFilteredFloor') {
@@ -4521,13 +4503,13 @@ async function handleClick(event) {
             return;
         }
         if (action === 'refreshLogs') {
-            logMoreOpen = false;
+            setLogMoreOpen(panel, false);
             renderLogsTab();
             setNotice('✓ 日志已刷新', 'ok');
             return;
         }
         if (action === 'clearLogs') {
-            logMoreOpen = false;
+            setLogMoreOpen(panel, false);
             if (!await confirmChange('清空日志？','将清空当前聊天的记忆操作与召回评分日志。已记录的记忆和召回次数会保留。','清空日志')) return;
             actions?.clearLogs?.();
             logDetailOpenState.clear();
@@ -4537,7 +4519,7 @@ async function handleClick(event) {
             return;
         }
         if (action === 'exportRatedLogs' || action === 'exportAllLogs') {
-            logMoreOpen = false;
+            setLogMoreOpen(panel, false);
             const onlyRated = action === 'exportRatedLogs';
             if (!actions?.exportRecallLogs) throw new Error('当前版本暂不支持导出日志');
             const exported = actions.exportRecallLogs({ onlyRated });
@@ -4747,6 +4729,16 @@ async function handleClick(event) {
                 if (report) syncAuditOutputs(curPanel, report);
                 setNotice(`✓ 已一键串链 ${res.groupCount || 0} 组共 ${res.linkedCount} 处历史状态演进`, 'ok');
                 refreshMemoryPanel();
+            }
+            return;
+        }
+        if (action === 'openExtractRules') {
+            switchTab('backfill');
+            const rules = panel.querySelector('[data-fold="extractRules"]');
+            if (rules) {
+                rules.open = true;
+                rules.querySelector('summary')?.focus?.({ preventScroll: true });
+                rules.scrollIntoView?.({ block: 'start' });
             }
             return;
         }
@@ -5320,13 +5312,6 @@ function bindPanel() {
             matrixInput(target);
             return;
         }
-        if (target.matches('[data-config-field="includeTags"], [data-config-field="excludeTags"]')) {
-            const fieldName = target.dataset.configField;
-            panel.querySelectorAll(`[data-config-field="${fieldName}"]`).forEach(el => {
-                if (el !== target) el.value = target.value;
-            });
-            return;
-        }
         if(target.matches('[data-field="savedProvider"], [data-field="providerName"], [data-field="vaultPassphrase"]')) return;
         const api = target.closest('.egm-api');
         if (api) {
@@ -5406,13 +5391,6 @@ function bindPanel() {
                 matrixSearchTimer = null;
                 if (root() === panel && activeTab === 'matrix') matrixInput(target);
             }, 180);
-            return;
-        }
-        if (target.matches('[data-config-field="includeTags"], [data-config-field="excludeTags"]')) {
-            const fieldName = target.dataset.configField;
-            panel.querySelectorAll(`[data-config-field="${fieldName}"]`).forEach(el => {
-                if (el !== target) el.value = target.value;
-            });
             return;
         }
         if(target.matches('[data-field="savedProvider"], [data-field="providerName"], [data-field="vaultPassphrase"]')) return;
@@ -6475,16 +6453,20 @@ function renderLogStages(entry) {
     const full = entry.traceVersion === 2 && !entry.traceReduced;
     const title = full ? '预算选入的记忆' : '预算选入的记忆预览';
     const budget = entry.promptPreview || '';
-    if (budget) {
+    // Compare complete strings only. A matching excerpt or character count
+    // cannot establish equality. Keep the final anchor for matrix deep links.
+    const identical = full && entry.deliveryStatus === 'sent' && budget &&
+        budget.length === entry.promptChars && budget.length === entry.finalChars && budget === entry.finalMemory;
+    if (budget && !identical) {
         const length = budget.length < entry.promptChars ? `${budget.length} / ${entry.promptChars}` : budget.length;
-        sections.push(logStage(entry, 'budget', budget, `② ${title}（${length} 字）`));
+        sections.push(logStage(entry, 'budget', budget, `${title}（${length} 字）`));
     }
     if (entry.deliveryStatus === 'sent' && entry.finalMemory) {
         const length = full ? entry.finalMemory.length : `${entry.finalMemory.length} / ${entry.finalChars}`;
-        const refs = entry.items.filter(it => it.status === 'referenced').length;
+        const refs = (entry.items || []).filter(it => it.status === 'referenced').length;
         const refLabel = refs ? ` · ${refs} 条正文引用` : '';
         sections.push(logStage(entry, 'final', entry.finalMemory,
-            `③ 最终请求中的哈罗记忆${full ? '' : '预览'}（${length} 字${refLabel}）`));
+            `${identical ? '预算与最终请求一致' : '最终请求中的哈罗记忆'}${full ? '' : '预览'}（${length} 字${refLabel}）`));
     } else if (entry.deliveryStatus === 'failed') {
         sections.push('<p class="egm-log-note">生成中止，本轮不计入已使用记忆。</p>');
     } else if (entry.deliveryStatus === 'unverified') {
@@ -6493,7 +6475,9 @@ function renderLogStages(entry) {
     if (entry.deliveryStatus === 'sent' && entry.judgeEvidence) {
         const {reminders, inHistory, excerpts} = entry.judgeEvidence;
         const count = (Array.isArray(inHistory) ? inHistory.length : 0) + (Array.isArray(excerpts) ? excerpts.length : 0);
-        sections.push(`<p class="egm-log-note">可供评分核对的材料含 ${Array.isArray(reminders) ? reminders.length : 0} 条约定与伏笔提醒、${count} 条近期正文证据。</p>`);
+        const evidence = [Array.isArray(reminders) && reminders.length && `约定与伏笔 ${reminders.length} 条`,
+            count && `近期正文 ${count} 条`].filter(Boolean);
+        if (evidence.length) sections.push(`<p class="egm-log-note">评分依据 · ${evidence.join(' · ')}</p>`);
     }
     if (entry.replyFull) {
         sections.push(logStage(entry, 'reply', entry.replyFull, `查看本轮正文回复（${entry.replyFull.length} 字）`));
@@ -6606,10 +6590,12 @@ function renderLogBody(entry, judgeBusy) {
         </div>`;
     }
 
+    const allSent = !legacy && entry.deliveryStatus === 'sent' && items.length > 0 &&
+        items.every(item => item.status === 'sent');
     const stopped = entry.deliveryStatus === 'failed';
     const itemsHtml = items.length === 0
         ? (entry.recallSkipped
-            ? '<div class="egm-log-empty-items">首轮开场白尚未建图，本轮已按规则跳过记忆召回；仅保留请求核对与生成诊断。</div>'
+            ? '<div class="egm-log-empty-items">开场白尚未建图，本轮只保留请求核对和生成诊断。</div>'
             : '<div class="egm-log-empty-items">本轮未召回活跃事实。' + (stopped ? '' : '可用「AI 评分」结合落选候选池检查是否漏召回。') + '</div>')
         : items.map((it, idx) => {
             const markKey = entry.isSceneMode && it.npcId ? `${it.npcId}::${it.factId}` : it.factId;
@@ -6619,8 +6605,8 @@ function renderLogBody(entry, judgeBusy) {
                 : null;
             const b = it.scoreBreakdown || {};
             const breakdownChips = [];
-            if (b.vector != null) breakdownChips.push(`向${b.vector}`);
-            if (b.lexical != null) breakdownChips.push(`词${b.lexical}`);
+            if (b.vector != null) breakdownChips.push(`向量 ${b.vector}`);
+            if (b.lexical != null) breakdownChips.push(`词法 ${b.lexical}`);
             if (b.rrf != null && b.rrf > 0) breakdownChips.push(`RRF${b.rrf}`);
             if (b.overviewLead) breakdownChips.push('独立线索');
             if (b.llmRank) breakdownChips.push(`本地${b.localRank || '榜外'} → 精排${b.llmRank}`);
@@ -6629,10 +6615,10 @@ function renderLogBody(entry, judgeBusy) {
             if (b.coordBonus != null && b.coordBonus > 0) breakdownChips.push(`协同+${b.coordBonus}`);
             if (b.prfBoost != null && b.prfBoost > 0) breakdownChips.push(`PRF+${b.prfBoost}`);
             if (b.isTemporal) breakdownChips.push('回溯');
-            if (b.recency != null) breakdownChips.push(`时${b.recency}`);
-            if (b.salience != null && b.salience > 0) breakdownChips.push(`重${b.salience}`);
-            if (b.strength != null && b.strength > 0) breakdownChips.push(`强${b.strength}`);
-            if (b.fromEpisode && b.episodeBoost > 0) breakdownChips.push(`段+${b.episodeBoost}`);
+            if (b.recency != null) breakdownChips.push(`时效 ${b.recency}`);
+            if (b.salience != null && b.salience > 0) breakdownChips.push(`重要度 ${b.salience}`);
+            if (b.strength != null && b.strength > 0) breakdownChips.push(`强度 ${b.strength}`);
+            if (b.fromEpisode && b.episodeBoost > 0) breakdownChips.push(`事件段 +${b.episodeBoost}`);
             breakdownChips.push(...queryBoostLabels(b));
             if (b.anchorBoost > 0) breakdownChips.push('线索+' + b.anchorBoost);
             if (b.pathBoost > 0) {
@@ -6656,6 +6642,8 @@ function renderLogBody(entry, judgeBusy) {
                 ? `<div class="egm-log-fact-marks"><span class="egm-badge egm-ai-mark-badge ${aiMarkMeta.cls}" title="AI 裁判单条判定">${aiMarkMeta.lbl}</span></div>`
                 : '';
 
+            const score = `相关度 ${(Number(it.score) || 0).toFixed(3)}`;
+            const scoreKey = entry.id + '-score-' + idx;
             return `<div class="egm-log-fact ${it.emitted ? 'is-emitted' : 'is-dropped'} ${currentMark ? `is-marked-${currentMark}` : ''}" data-memory-kind="${memoryKind(it)}">
               <div class="egm-log-fact-top">
                 <div class="egm-log-fact-meta">
@@ -6666,23 +6654,28 @@ function renderLogBody(entry, judgeBusy) {
                   ${entry.isSceneMode && Array.isArray(it.sharedNpcs) && it.sharedNpcs.length >= 2
                       ? `<span class="egm-badge">${escapeHtml(it.sharedNpcs.join('、'))} 共知</span>`
                       : (entry.isSceneMode && it.npcId ? `<span class="egm-badge">${escapeHtml(it.npcId)}</span>` : '')}
-                  ${legacy ? `<span class="egm-badge">${it.emitted ? '曾选入预算' : '未选入预算'}</span>` : deliveryBadge(it.status || 'unverified')}
-                  <span class="egm-log-score">分 ${(Number(it.score) || 0).toFixed(3)}</span>
-                  ${breakdownChips.length ? `<span class="egm-log-breakdown">${escapeHtml(breakdownChips.join(' · '))}</span>` : ''}
+                  ${legacy ? `<span class="egm-badge">${it.emitted ? '曾选入预算' : '未选入预算'}</span>` : allSent ? '' : deliveryBadge(it.status || 'unverified')}
                 </div>
                 ${aiMarkHtml}
               </div>
               <div class="egm-log-fact-text">${escapeHtml(it.effectiveText || '')}</div>
-              ${matrixLinks(it)}
+              <div class="egm-log-fact-actions">
+                ${breakdownChips.length ? `<details class="egm-log-score" data-log-prompt="${escapeHtml(scoreKey)}" ${logPromptOpenState.get(scoreKey) ? 'open' : ''}>
+                  <summary>${score}${egIcon('down')}</summary>
+                  <span class="egm-log-breakdown">${breakdownChips.map(label => `<span>${escapeHtml(label)}</span>`).join('')}</span>
+                </details>` : `<span class="egm-log-score">${score}</span>`}
+                ${matrixLinks(it)}
+              </div>
               ${aiItemVerdict?.reason ? `<div class="egm-ai-item-reason">${escapeHtml(aiItemVerdict.reason)}</div>` : ''}
             </div>`;
         }).join('');
 
     return `<div class="egm-log-body">
           ${stopped && entry.stats?.stop ? `<div class="egm-log-op-summary"><strong>${escapeHtml(entry.stats.stop)}</strong><br>${escapeHtml(entry.stats.reason || '')}</div>` : ''}
+          <div class="egm-log-insights">
           ${entry.stats?.diagnostics ? logStage(entry, 'diagnostic', entry.stats.diagnostics, '生成诊断') : ''}
           <details class="egm-log-context" data-log-prompt="${escapeHtml(entry.id)}-query" ${logPromptOpenState.get(entry.id + '-query') ? 'open' : ''}>
-            <summary>${egIcon('search')}检索用查询与生成信息${egIcon('down')}</summary>
+            <summary>${egIcon('search')}检索信息${egIcon('down')}</summary>
             <div class="egm-log-metrics">
               <span>${escapeHtml(triggerTypeLabel(entry.triggerType))}</span>
               <span>· 预算后 ${entry.promptChars || 0} 字</span>
@@ -6697,10 +6690,11 @@ function renderLogBody(entry, judgeBusy) {
               ${entry.presentNpcs?.length ? `<span>在场：${escapeHtml(entry.presentNpcs.join('、'))}</span>` : ''}
             </div>` : ''}
           </details>
+          </div>
           ${aiEval ? aiBoxHtml : ''}
           ${entry.recallSkipped && !items.length && !entry.historicalCount
               ? `<div class="egm-log-facts">${itemsHtml}</div>`
-              : `<h4 class="egm-subhead">① 召回明细（${items.length} 条${entry.historicalCount ? `，旧状态 ${entry.historicalCount} 条` : ''}）</h4>
+              : `<h4 class="egm-subhead">召回明细${entry.historicalCount ? ` · 旧状态 ${entry.historicalCount} 条` : ''}</h4>
           <div class="egm-log-facts">${itemsHtml}${historicalHtml}</div>`}
           ${renderLogStages(entry)}
           ${aiEval ? '' : aiBoxHtml}
@@ -6760,6 +6754,9 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
     const entries = Array.isArray(data?.entries) ? data.entries : [];
     const summary = data?.summary || {};
 
+    for (const node of panel.querySelectorAll('[data-log-count]')) {
+        node.textContent = String(summary[node.dataset.logCount] || 0);
+    }
     const judgeBatchBtn = panel.querySelector('[data-action="judgePendingLogs"]');
     const judgeStopBtn = panel.querySelector('[data-action="stopJudgeLogs"]');
     const judgeModelBadge = panel.querySelector('[data-state="judgeModelBadge"]');
@@ -6773,7 +6770,7 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
     }
     if (judgeStopBtn) judgeStopBtn.hidden = !judgeBusy;
     if (judgeModelBadge) {
-        judgeModelBadge.textContent = `记忆分析接口 · ${judgeState.modelLabel || '召回评分'}${judgeState.isTavernMain ? '（仅限手动评分）' : ''}`;
+        judgeModelBadge.textContent = judgeModelLabel(judgeState);
     }
     if (judgeProgressNode) {
         const judgeProgressText = judgeState.progress || judgeState.note || '';
@@ -6787,7 +6784,7 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
         btn.setAttribute('aria-pressed', String(active));
     });
     const filterLabel = panel.querySelector('[data-state="logFilterLabel"]');
-    if (filterLabel) filterLabel.textContent = ({ rated: '已评分', unrated: '未评分', low: '低分待改进' })[logFilter] || '';
+    if (filterLabel) filterLabel.textContent = ({ rated: '已评分', unrated: '未评分', low: '低分待改进' })[logFilter] || 'AI 评分';
     const searchInput = panel.querySelector('[data-logs="search"]');
     if (searchInput && document.activeElement !== searchInput && searchInput.value !== logSearchQuery) {
         searchInput.value = logSearchQuery;
@@ -6801,9 +6798,10 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
             : '<option value="">暂无已登记角色</option>';
     }
 
+    const storageWarning = panel.querySelector('[data-state="logsStorageWarning"]');
+    if (storageWarning) storageWarning.hidden = !data.sessionOnly;
     if (summaryNode) {
         const pills = [
-            `<span class="egm-ta-pill">总计：${summary.total || 0} 条（召回 ${summary.recallCount || 0} · 操作 ${summary.opCount || 0}）</span>`,
             `<span class="egm-ta-pill ${summary.ratedCount ? 'is-ok' : ''}">AI 已评分：${summary.ratedCount || 0}${summary.avgScore != null ? ` · 均分 ★${summary.avgScore}` : ''}</span>`
         ];
         if ((summary.lowScoreCount || 0) > 0) {
@@ -6816,7 +6814,6 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
         if (marksTotal > 0) {
             pills.push(`<span class="egm-ta-pill is-info">事实判定：✓命中 ${summary.hitFactsCount || 0} · ○冗余 ${summary.noiseFactsCount || 0}${summary.staleFactsCount ? ` · ◷过期 ${summary.staleFactsCount}` : ''}${summary.leakFactsCount ? ` · ✕越权 ${summary.leakFactsCount}` : ''}</span>`);
         }
-        if (data.sessionOnly) pills.push('<span class="egm-ta-pill is-warn">本地空间受限，部分完整日志仅在本次会话保留。</span>');
         summaryNode.innerHTML = pills.join('');
     }
 
@@ -6880,12 +6877,12 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
               <div class="egm-log-head">
                 <div class="egm-log-head-left">
                   <span class="egm-ta-pill ${meta.cls}">${egIcon(meta.icon)} ${escapeHtml(meta.label)}</span>
-                  <strong class="egm-log-title">${escapeHtml(entry.title || meta.label)}</strong>
+                  ${entry.title && entry.title !== meta.label ? `<strong class="egm-log-title">${escapeHtml(entry.title)}</strong>` : ''}
                   ${floorBadge}
                 </div>
                 <span class="egm-log-time">${escapeHtml(timeStr)}</span>
               </div>
-              ${entry.summary ? `<div class="egm-log-op-summary">${escapeHtml(entry.summary)}</div>` : ''}
+              ${entry.summary && entry.summary !== (entry.title || meta.label) ? `<div class="egm-log-op-summary">${escapeHtml(entry.summary)}</div>` : ''}
               ${entry.stats?.diagnostics ? logStage(entry, 'diagnostic', entry.stats.diagnostics, entry.opType === 'generation_stop' ? '生成诊断' : '接口诊断') : ''}
             </article>`;
         }
@@ -6903,18 +6900,18 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
             : (entry.speaker || '未指定角色');
 
         const ratingBadgeHtml = effScore > 0
-            ? `<span class="egm-ta-pill ${effScore >= 4 ? 'is-ok' : (effScore <= 2 ? 'is-warn' : 'is-info')}">${egIcon('star')}${effScore}/5</span>`
+            ? `<span class="egm-ta-pill egm-log-rating ${effScore >= 4 ? 'is-ok' : (effScore <= 2 ? 'is-warn' : 'is-info')}">${egIcon('star')}${effScore}/5</span>`
             : (effVerdict === 'good'
                 ? '<span class="egm-ta-pill is-ok">准确</span>'
                 : (effVerdict === 'bad' ? '<span class="egm-ta-pill is-warn">待改进</span>' : ''));
         const recallPillHtml = isSkippedRecall
             ? `<span class="egm-ta-pill is-info">${egIcon('clock')} 首轮免召回</span>`
-            : `<span class="egm-ta-pill is-recall">${egIcon('compass')} 记忆召回</span>`;
+            : `<span class="egm-recall-icon" title="记忆召回">${egIcon('compass')}</span>`;
         const metricsHtml = isSkippedRecall
-            ? `<span>首轮跳过召回（待回复后补建开场）</span><span class="egm-log-time">${escapeHtml(timeStr)}</span>`
+            ? `<span>待回复后补建开场</span><span class="egm-log-time">${escapeHtml(timeStr)}</span>`
             : `<span>召回 ${entry.recalledCount || 0} 条</span>
-                <span>· 预算选入 ${entry.emittedCount || 0} 条</span>
-                <span>· 检索 ${entry.elapsedMs ?? 0} ms</span>
+                <span>预算选入 ${entry.emittedCount || 0} 条</span>
+                <span>${entry.elapsedMs ?? 0} ms</span>
                 <span class="egm-log-time">${escapeHtml(timeStr)}</span>`;
 
         // Only build full traces for open cards. Search, counts, export

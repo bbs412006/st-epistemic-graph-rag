@@ -467,12 +467,15 @@ async function scenario(browser,width) {
             // including its tail beyond the old 2,400-character preview.
             const budget=recall+' details[data-stage="budget"]';
             const final=recall+' details[data-stage="final"]';
-            for(const section of [budget,final]){
-                if(!await el(section).evaluate(e=>e.open)) await click(section+' summary');
-                const text=await el(section+' .egm-log-prompt-pre').textContent();
-                assert.ok(text.length>2400);
-                assert.equal(text,await page.evaluate(()=>demo.prompts.get('epistemic_graph_rag')));
+            // The old UI showed identical text twice. Keep a baseline run possible.
+            if (!opts.baseline) {
+                assert.equal(await page.locator(budget).count(),0);
+                assert.match(await el(final+' summary').textContent(),/预算与最终请求一致/);
             }
+            if(!await el(final).evaluate(e=>e.open)) await click(final+' summary');
+            const text=await el(final+' .egm-log-prompt-pre').textContent();
+            assert.ok(text.length>2400);
+            assert.equal(text,await page.evaluate(()=>demo.prompts.get('epistemic_graph_rag')));
             await scrollTo(final);
             await check('trace');
             if (testing('matrixFromLog')) {

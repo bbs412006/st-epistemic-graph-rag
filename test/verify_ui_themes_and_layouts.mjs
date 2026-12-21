@@ -326,7 +326,14 @@ for (const selector of ['[data-state="quickLayoutBtn"]', '[data-state="sheetLayo
     assert.equal(panel.querySelector(selector), null, selector);
 }
 assert.deepEqual(panel.querySelectorAll('[role="tab"]').map(t => t.textContent), ['总览','记忆','矩阵','日志','回填','设置']);
-assert.equal(panel.querySelectorAll('[data-state="appearanceCard"] .egm-pref-row').length, 1);
+assert.equal(panel.querySelectorAll('[data-state="appearanceCard"] .egm-pref-row').length, 3);
+for (const key of ['showHaroFab', 'autoHideFabWithTransam']) {
+    assert.ok(panel.querySelector(`[data-state="appearanceCard"] [data-config-field="${key}"]`));
+}
+for (const key of ['includeTags', 'excludeTags', 'includeRegex', 'excludeRegex']) {
+    assert.equal(panel.querySelectorAll(`[data-config-field="${key}"]`).length, 1);
+    assert.ok(panel.querySelector(`[data-fold="extractRules"] [data-config-field="${key}"]`));
+}
 assert.equal(panel.querySelector('[data-tab-dot="memories"]').hidden, false, '有疑似候选别名时记忆 Tab 应显示提示点');
 assert.equal(panel.querySelector('[data-tab-dot="logs"]').hidden, false, '有未评分召回时日志 Tab 应显示提示点');
 
