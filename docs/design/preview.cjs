@@ -280,7 +280,7 @@ async function verifyFlow(browser) {
         assert.ok(html.includes('v'+version) && html.includes('dev '+base), 'Check workflow baseline');
         await page.setContent(html);
         const buttons=page.locator('nav button');
-        assert.equal(await buttons.count(),7);
+        assert.equal(await buttons.count(),8);
         for (const width of [320,1024]) {
             await page.setViewportSize({width,height:840});
             for (const button of await buttons.all()) {

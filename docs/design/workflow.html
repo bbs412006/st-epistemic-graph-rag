@@ -39,7 +39,7 @@ header { padding:18px 0; border-bottom:1px solid var(--line) }
 code { font:12px/1.5 ui-monospace,monospace; color:var(--a); border:1px solid var(--line);
   border-radius:6px; padding:2px 6px; letter-spacing:0 }
 #theme { font-size:13px; padding:5px 12px }
-nav { display:grid; grid-template-columns:repeat(6,1fr); gap:7px; margin:22px 0 16px }
+nav { display:grid; grid-template-columns:repeat(4,1fr); gap:7px; margin:22px 0 16px }
 nav button { padding:9px 4px; font-weight:500 }
 nav button[aria-pressed=true] { color:var(--on); background:linear-gradient(110deg,var(--a),var(--b)); border-color:transparent; font-weight:700 }
 .title { flex-wrap:wrap; margin:8px 0 18px }
@@ -75,7 +75,7 @@ footer { color:var(--sub); font-size:12px; margin-top:16px; flex-wrap:wrap }
   main { padding-inline:16px }
   .layout { grid-template-columns:1fr; gap:16px }
   article { padding:14px }
-  nav { grid-template-columns:repeat(3,1fr); font-size:14px }
+  nav { grid-template-columns:repeat(2,1fr); font-size:14px }
   h1 { margin-top:16px }
   header { padding:13px 0 }
   .title { margin-top:0 }
@@ -102,7 +102,7 @@ footer { color:var(--sub); font-size:12px; margin-top:16px; flex-wrap:wrap }
     <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
       <path d="M9 25h14l-3-12h-8zm3-12V7h8v6M9 7l7-5 7 5zM9 14h14M3 29q3-2 6 0t7 0 7 0 6 0M2 7l7 3-7 2m28-5-7 3 7 2M15 22v-3h2v3"/>
     </svg>
-    哈罗记忆库 <code>v2.3.2</code>
+    哈罗记忆库 <code>v2.4.0</code>
   </div>
   <button id="theme" type="button"></button>
 </header>
@@ -122,7 +122,7 @@ footer { color:var(--sub); font-size:12px; margin-top:16px; flex-wrap:wrap }
     </aside>
   </div>
 </article>
-<footer><span>TRANS-AM 1.6.0.18-haro · P36　/　代码基线 dev bf86039</span><span>离线示例，未连接聊天或模型</span></footer>
+<footer><span>TRANS-AM 1.6.0.18-haro · P36　/　代码基线 dev 88cc211</span><span>离线示例，未连接聊天或模型</span></footer>
 <noscript>请启用 JavaScript 查看交互流程，或阅读同目录中的 workflow.md。</noscript>
 </main>
 <script>
@@ -158,6 +158,21 @@ const cases = [
       result:yes?'能发送，盲抽可能延后正文。':'能发送，不用等上一轮补完。',
       reason:'近期原文可帮助衔接。慢补建不会改写本次已经组好的提示，分支发生变化时仍会停止旧请求。',
       where:'在「日志 → 生成诊断」看检索和校验耗时。盲抽开关与渠道由三红管理。'
+    })
+  },
+  {
+    label:'群像精排', title:'陆离刚进门，能看到上一幕的暗号吗？', option:'粗排时撤销一条授权',
+    resolve:yes=>({
+      steps:[
+        ['前台','分开准备两份查询','沈星上一幕独自查看暗号。陆离刚进门，只收到本轮询问灯塔钥匙的台词。'],
+        ['前台','按人物挑选候选','本例已开启精排，沈星有 32 条竞争候选。提交粗排时用临时编号，陆离的候选单独计算。'],
+        yes?['核对','撤销沈星对一条事实的知情权','撤权前的请求已经发出。旧结果作废，不再将该记录发给细排。']:
+            ['核对','权限仍然有效','在本轮剩余额度内对沈星的入围记录细排。超时则保留本地排序。'],
+        ['前台','分配字符预算','综合梳理先保留来自不同事件的切题证据。按事发先后排列，私有内容标明所属角色。']
+      ],
+      result:yes?'本轮按最新权限在本地重算。':'可用精排结果参与预算选择。',
+      reason:'陆离的查询始终不含上一幕暗号。前台精排与回复后的 AI 评分分别开关。',
+      where:'在「设置 → 长篇精准召回」调整精排。到召回卡片的「生成诊断」看请求次数与降级原因。'
     })
   },
   {
