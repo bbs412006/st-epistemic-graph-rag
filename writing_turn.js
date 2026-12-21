@@ -463,12 +463,12 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                 compactLines.push(`- "${activeNpc}" 是卡名，禁止写入 present/grants。`);
             }
             compactLines.push('- 可选 roleStates:[{"npcId":"沈星","kind":"goal","content":"沈星决定找回信件。"}]。仅逐字照录本段正文以在场本人姓名开头的明确心境整句，限 goal/motivation/concern/question/intent/concealment/emotion。勿补写心理，勿用心声、猜测或盲区真相。');
-            compactLines.push('- 伤势痊愈、职务或持有者变化用 facts[].state 标明主体、字段和新值，档案仅填变动项及 quote 原句。回忆、传言、假设勿改现状。');
+            compactLines.push('- 伤势痊愈、职务或物品位置变化用 facts[].state 沿用实体和字段，填新值及 supersedesFactId。档案仅填变动项及 quote 原句。本人确知需另给 grants，旁人不知情勿合写。回忆、传言、假设勿改现状。');
             if (graph.activePersonaId) compactLines.push('- 主角用 user，持久变化写 facts[].state 并附 quote。只给 NPC 授权。主角主动关系只据用户原话。');
             if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}（若出现稳定专属昵称/代号可在可选字段 aliases:{"真名":["昵称"]} 中记录，勿填大叔/老板/先生等通用称谓）。`);
             if (hasArchivedNpcs) compactLines.push('- 非必要勿输出花名册；已移入背景的角色除非本轮明确重新登场，否则不要写入 present/grants。');
             if (excludedNames.length) compactLines.push(`- 排除记录名单（勿建档/授权）：${excludedNames.join('、')}`);
-            compactLines.push('- 已有线索的 narrative.key 可填本人获知的前序事实短编号。约定更新沿用提醒编号，quote 引本轮获知原句。');
+            compactLines.push('- 已有线索的 narrative.key 可填本人获知的前序事实短编号。约定更新沿用提醒编号，quote 引本轮获知原句，履约含交付者、物件与接收者。');
             if (s.recallV2?.theoryOfMind !== false) compactLines.push(beliefRule);
             const filter = currentStoryFilter(s);
             if (filter && (filter.includeTags || filter.includeRegex || filter.excludeTags || filter.excludeRegex)) {
@@ -731,6 +731,8 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
             sceneNpcs,
             presentNpcs: usedPresentNpcs,
             queryText,
+            // Preserve the boundary, not another copy of the player's text.
+            ...(turnText && queryText.endsWith(turnText) && {queryStart:queryText.length-turnText.length}),
             isAnaphora,
             expandedTerms,
             usedVector,

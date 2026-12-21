@@ -52,6 +52,7 @@ export function reportCounts(report = {}) {
         ...(report.rejectedFacts ? {rejectedFacts:report.rejectedFacts} : {}),
         people:report.participants?.length,
         profiles:report.profileUpdatedCount,relations:report.relationUpdatedCount,commitments:report.commitmentUpdatedCount,
+        promiseMatch:report.promiseMatch,promiseEvidence:report.promiseEvidence,promiseQuote:report.promiseQuote,
         persona:report.personaGrants,gaps:report.reviewGaps || 0};
 }
 export function logFloorStamp(row) {
@@ -263,7 +264,7 @@ export function apiDiagnosticLines(info) {
     if (info.thinking) lines.push(info.thinking);
     lines.push(usage.length ? '用量（tokens） '+usage.join(' · ') : '未取得 token 用量');
     if (info.result) lines.push(info.result);
-    if (info.finish === 'length' || info.finish === 'MAX_TOKENS' || info.finish === 'max_tokens') {
+    if (info.finish === 'length' || info.finish === 'MAX_TOKENS' || info.finish === 'max_tokens' || info.finish === 'max_output_tokens') {
         lines.push('检查单次最大输出与模型上限，思考也可能占用额度。');
     }
     return lines.join('\n');

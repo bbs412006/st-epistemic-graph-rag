@@ -314,34 +314,66 @@ function participatingPersona(g,floor,quote,fact,action,prose) {
     return id;
 }
 
+// A provider can send the item as the promise ID and quote only the receipt.
+// Rebind only an unambiguous, two-party delivery with its literal full passage.
+// Never redirect a real ID, a typo in a numbered ID, or an unrelated quote.
+function deliveryReceipt(graph, floor, prose, fact, change, id, quote) {
+    if (!fact || fact.manual || fact.authorOriginalContent || fact.authorRevoked?.length ||
+        fact.isSecret || fact.evidenceIssue || fact.subtle || fact.requiresAbilities?.length ||
+        !quote || !prose.includes(quote) || !/(?:已|确认|如约).{0,12}(?:履约|履行|兑现|交付)/u.test(quote)) return;
+    const pos = prose.indexOf(quote);
+    if (prose.indexOf(quote,pos+1)!==-1) return;
+    const lead = prose.slice(Math.max(pos-160,0),pos).match(/[^。！？\n]+。$/u)?.[0] || '';
+    const full = [quote,lead+quote].find(q=>canon(q)===canon(fact.content) && handover.test(q) && supportedAction('fulfill',q,prose));
+    if (!full || /[“”「」"'<>]|谎|骗|代交|转述|声称|假装|误认/u.test(full)) return;
+    const object = deliveryObject(full.split('。')[0]);
+    if (!object || !text(change.content).includes(object)) return;
+    const hasId = graph.commitments.has(id);
+    if (!hasId && id && ![object+'约定',object+'的约定',object+'交付'].includes(id)) return;
+    const matches = graph.listCommitments({atFloor:floor}).filter(c=>{
+        if ((hasId && id!==c.id) || !live(c) || c.createdAtMsg>=floor ||
+            c.condition || c.triggerItems?.length!==1 || c.triggerItems[0]!==object ||
+            (c.triggerLocation && !full.includes(c.triggerLocation))) return false;
+        const parties=unique([...c.knowers,...array(c.withNpcs)]);
+        return parties.length===2 && parties.every(n=>names(graph,n).some(name=>full.includes(name)) &&
+            groundedPerson(graph,n,full,fact,floor,parties,'fulfill'));
+    });
+    if (matches.length===1) return {id:matches[0].id,quote:full};
+}
+
 export function applyCommitmentChanges(graph, changes, {
-    floor, storyTime = '', prose = '', contextNpcs = [], resolvePerson, factIds = new Map(), source = 'realtime'
+    floor, storyTime = '', prose = '', contextNpcs = [], resolvePerson, factIds = new Map(), source = 'realtime', report = null
 } = {}) {
     if (!Number.isSafeInteger(floor) || floor < 0 || typeof resolvePerson !== 'function') return 0;
     const resolve = values => unique(array(values).map(text).filter(Boolean).map(n => resolvePerson(n)));
     const context = resolve(contextNpcs).filter(id => graph.npcs.has(id));
     let count = 0;
+    const note = key => { if (report) report[key]=(report[key] || 0)+1; };
     for (const change of array(changes)) {
         if (!change || typeof change !== 'object') continue;
         const raw = text(change.action).toLowerCase() || 'add';
         const action = Object.hasOwn(aliases, raw) ? aliases[raw] : raw;
         if (!Object.hasOwn(statusOf, action) && !['add','reschedule','inform'].includes(action)) continue;
         const rawId = text(change.id);
-        const id = action === 'add' || graph.commitments.has(rawId) ? rawId : rawId.replace(/^(?:#|id=)/i,'');
-        const quote = text(change.quote);
+        let id = action === 'add' || graph.commitments.has(rawId) ? rawId : rawId.replace(/^(?:#|id=)/i,'');
+        let quote = text(change.quote);
         const ref = typeof change.factId === 'number' ? String(change.factId) : text(change.factId);
         const fact = ref ? graph.facts.get(factIds.get(ref)) : null;
         if ((source === 'backfill' && !ref) || (ref && (!fact || fact.messageId !== floor || graph.isFactSourceDeleted(fact)))) continue;
         const factId = fact?.id || null;
+        if (action==='fulfill' && source==='realtime') {
+            const proof=deliveryReceipt(graph,floor,text(prose),fact,change,id,quote);
+            if (proof) ({id,quote}=proof);
+        }
         const fields = fieldsFor(change, resolve);
         // P28 did not request an excerpt for inline additions. This exception
         // never accepts a submitted but unverified quote, a backfill or an edit.
         const legacy = action === 'add' && change.quote == null && !ref && source === 'realtime';
-        if (!legacy && !supportedAction(action, quote, text(prose))) continue;
+        if (!legacy && !supportedAction(action, quote, text(prose))) { note('promiseQuote'); continue; }
         const actorId=legacy?null:participatingPersona(graph,floor,quote,fact,action,text(prose));
         let knowers = resolve(change.knowers).filter(n=>graph.npcs.has(n));
         if (!legacy) knowers = knowers.filter(n => groundedPerson(graph, n, quote, fact, floor, context, action));
-        if (!knowers.length && !actorId) continue;
+        if (!knowers.length && !actorId) { note('promiseEvidence'); continue; }
         const rows = graph.listCommitments({ atFloor:floor });
         if (action === 'add') {
             const label = canon(fields.content);
@@ -370,8 +402,11 @@ export function applyCommitmentChanges(graph, changes, {
         }
 
         const c = findTarget(graph, rows, action, id, actorId?[...knowers,actorId]:knowers, fields, quote, storyTime);
-        if (!c) continue;
-        if ((action === 'fulfill' || action === 'partial') && !matchesPerformance(graph,c,quote,context,action)) continue;
+        if (!c) { note('promiseMatch'); continue; }
+        if ((action === 'fulfill' || action === 'partial') && !matchesPerformance(graph,c,quote,context,action)) {
+            note('promiseQuote');
+            continue;
+        }
         let patch = {};
         if (action === 'inform') {
             knowers = informed(graph,c,knowers,floor,quote,fact);

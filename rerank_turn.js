@@ -71,7 +71,7 @@ export function createRerankTurn({ chatId, epoch, settings, context, background,
                 generateSummaryFn: (api, request, ctx) => {
                     const timeoutMs = remaining();
                     if (!valid() || request.signal?.aborted || !timeoutMs) throw Error('stale');
-                    return generateSummary(api, { ...request, kind, timeoutMs }, ctx);
+                    return generateSummary(api, { ...request, kind, timeoutMs, requireComplete:true }, ctx);
                 },
                 onStage(stage, count) {
                     if (stage === 'coarse') coarse++;

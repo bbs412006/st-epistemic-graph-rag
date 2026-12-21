@@ -1,3 +1,4 @@
+import { previousStorage } from './turn_proofs.js';
 import { explicitLie, soloAction } from './action_evidence.js';
 // One evidence-checked writer for inline, continued and silent replies.
 // Host-dependent operations are supplied by the adapter for this turn.
@@ -254,6 +255,11 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         for (const grant of cleanedGrants) {
             const fact=facts.get(grant.factId);
             if (!fact) continue;
+            if (!options.truncated && fact.state && !fact.supersedesFactId && grant.sourceType==='ACTOR' &&
+                cleanedParticipants.includes(grant.npcId) && /改藏|转移|改放/u.test(fact.content)) {
+                const previous=previousStorage(targetGraph,fact,cleanedGrants,evidence);
+                if (previous) fact.supersedesFactId=previous;
+            }
             if (explicitLie(grant,fact,cleanedParticipants,evidence)) grant.sourceType='RUMOR_FALSE';
             // Correct an empty roster only for an independently verified
             // actor on this floor. A witness can never bootstrap presence.
@@ -371,7 +377,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         const factIds = ids ? new Map([...ids].map(([k,v])=>[k,idMap.get(v) || v])) : idMap;
         commitmentUpdatedCount += applyCommitmentChanges(targetGraph,changes,{
             floor:messageId,storyTime:segments?.[i]?.timestamp || eventStoryTime || commitmentAnchor(options.personaParts?.[i]?.prose || sourceText),
-            contextNpcs,resolvePerson,prose,factIds,source:'realtime'
+            contextNpcs,resolvePerson,prose,factIds,source:'realtime',report:options.report
         });
     }
     if (protagonist && targetGraph.needsPersonaProse?.(messageId)) {

@@ -29,7 +29,7 @@ const prompt = async (g,npcId,currentMsgId) => {
     return g.buildEpistemicPrompt({npcId,...result,maxPromptChars:3200,queryText});
 };
 
-async function replay({hybrid=false,correctQuote=false}={}) {
+async function replay({hybrid=false,correctQuote=false,answers=null}={}) {
     const chat=[], calls=[], received=new Map();
     const {ctx,idxSandbox:env,graph:g,handlers,wandActions:ui,taBridgeObj:bridge}=await bootHarness({chatId:'qa-lantern',chat});
     const prompts=new Map();
@@ -65,7 +65,7 @@ async function replay({hybrid=false,correctQuote=false}={}) {
         assert.fail('建图队列未收敛');
     };
     for (const [i,row] of turns.entries()) {
-        turn=row;
+        turn=answers ? {...row,answer:answers[row.id]} : row;
         const {speaker,input,story,topic,tag,id}=turn;
         bridge.activeTier=row.tier;
         const mode=hybrid && row.mode==='inline'?'hybrid':row.mode;
@@ -80,7 +80,7 @@ async function replay({hybrid=false,correctQuote=false}={}) {
         })).filter(m=>m.content),{role:'user',content:input,__taFloor:p}];
         await handlers.get('chat_completion_settings_ready')({type:'normal',messages});
         const ts=i<9?'第1天·夜晚':'第2天·正午';
-        const markup=mode==='background'?'':row.answer;
+        const markup=mode==='background'?'':turn.answer;
         if (markup) assert.match(prompts.get('epistemic_graph_rag_build'),/HARO TURN CONSTRAINTS/);
         const mes=(`<ta_zh><ta_time>${ts}</ta_time>${story}</ta_zh><ta_record>第${i+1}轮：${topic}</ta_record>`+markup)
             .replace(/<(\/?)ta_/g,'<$1'+tag+'_');
@@ -176,4 +176,46 @@ test('混合模式只补确有缺口的原楼，接受新的逐字引文后才�
     assert.equal(clue.floor,17);
     assert.equal(listNpcThreads(g,'苏晴').length,0);
     assert.equal((await ui.previewBackfill()).partialFloors.length,0);
+});
+
+// Same fictional story, independently generated 2.4 responses. Keep the
+// malformed IDs, old location, missing grant and literal wording intact.
+for (const hybrid of [false,true]) test('2.4 真实回包 · 18 轮知情、账本、停航、换藏及回退 · '+(hybrid?'混合':'内联'),async()=>{
+    const answers=JSON.parse(readFileSync(new URL('./fixtures/qa-240-responses.json',import.meta.url)));
+    const {chat,g,calls,received,handlers,drain}=await replay({hybrid,answers});
+    assert.deepEqual(calls,['T16','T17','T18']);
+    assert.deepEqual(g.listCommitments().map(c=>[c.id,c.status]),[['c1','fulfilled']]);
+    assert.match(received.get('T10').memory,/待兑现约定/);
+    assert.doesNotMatch(received.get('T15').memory,/待兑现约定/);
+    const question=buildRecallJudgePrompt(received.get('T10').log);
+    assert.match(question,/Current Query: 白色账本的约定怎么样了/);
+    assert.doesNotMatch(question,/七号柜的纸条是谁留下的/);
+    const [wound]=factsAt(g,11), [healed]=factsAt(g,21);
+    assert.equal(g.floorEvidence(21).gap,false);
+    assert.equal(g.knowledgeAt('林澈',healed.id)?.sourceType,'ACTOR');
+    assert.ok(!healed.content.includes('不知情'));
+    assert.equal(g.knowledgeAt('苏晴',healed.id),null);
+    assert.ok(g.knowledgeAt('苏晴',wound.id));
+    const [world]=factsAt(g,23);
+    assert.equal(world.worldVerified,true);
+    assert.equal(g.hasFactHolderAtFloor(world.id),false);
+    assert.match(g.buildNarratorBlock('北港还能坐船吗？',24,800),/北港即日起全面停航/);
+    const [old]=factsAt(g,1), [moved]=factsAt(g,29);
+    assert.equal(old.supersededBy,moved.id);
+    const final=received.get('T18').log.finalMemory;
+    assert.match(final,/痊愈/);
+    assert.match(final,/旁白背景[^\n]*北港即日起全面停航/);
+    assert.match(final,/铁盒/);
+    for (const f of [wound,old]) assert.ok(!final.includes('id='+f.shortId+']'));
+    for (const f of [healed,moved]) assert.ok(final.includes('id='+f.shortId+']'));
+    const copy=new Graph();
+    copy.deserialize(JSON.parse(JSON.stringify(g.serialize())));
+    assert.equal(copy.facts.get(old.id).supersededBy,moved.id);
+    assert.ok(!copy.knowledgeAt('顾河',moved.id));
+    chat.splice(28);
+    await handlers.get('message_deleted')(28);
+    await drain();
+    assert.ok(!g.facts.get(old.id).supersededBy);
+    assert.match(await prompt(g,'林澈',28),/蓝色花盆/);
+    assert.doesNotMatch(await prompt(g,'林澈',28),/铁盒/);
 });

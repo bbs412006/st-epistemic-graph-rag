@@ -463,12 +463,14 @@ const WRITING_TYPES = new Set(['normal', 'continue', 'regenerate', 'swipe']);
 
 function reducedTrace(entry) {
     if (entry.kind !== 'recall' || entry.traceVersion !== 2 || entry.traceReduced) return entry;
-    const {replyFull, judgeEvidence, ...rest} = entry;
+    const {replyFull, judgeEvidence, queryStart, ...rest} = entry;
     const clipItems = rows => rows.slice(0, 24).map(item => ({...item, effectiveText: clipText(item.effectiveText, 280)}));
     return {
         ...rest, traceReduced: true, items: clipItems(entry.items),
         historicalItems: clipItems(entry.historicalItems),
-        queryText: clipText(entry.queryText, 600), promptPreview: clipText(entry.promptPreview, 2400),
+        queryText: clipText(entry.queryText, 600),
+        ...(Number.isInteger(queryStart) && entry.queryText?.length<=600 && {queryStart}),
+        promptPreview: clipText(entry.promptPreview, 2400),
         finalMemory: clipText(entry.finalMemory, 2400)
     };
 }
@@ -712,10 +714,11 @@ const flowLabels = {
 };
 const flowFields = {batches:'请求批数',prepare:'准备毫秒',cached:'缓存命中',joined:'合并复用',budget:'等待上限毫秒',remote:'接口返回毫秒',swipe:'候选',input:'用户字数',body:'正文字数',segment:'分片',parts:'共',facts:'事实',grants:'授权',
     prompt:'提示字数',output:'返回字数',thought:'思考 token',persona:'主角记忆',commitments:'约定变化',
+    promiseMatch:'原约或时间地点不符',promiseEvidence:'约定知情依据不足',promiseQuote:'约定引文或行动不符',
     fields:'字段数',visible:'可见',recalled:'召回',sources:'核验来源',profiles:'档案变化',people:'在场',relations:'关系变化',refused:'拒绝授权',rejectedFacts:'过滤事实',gaps:'缺项',tasks:'队列',attempt:'尝试次数',
     http:'HTTP',seconds:'等待秒数',ms:'耗时毫秒',wait:'排队毫秒',revision:'版本',selected:'选入',calls:'接口次数',tokens:'输出token',limit:'上限'};
 const finishLabels={
-    stop:'正常',STOP:'正常',length:'输出截断',MAX_TOKENS:'输出截断',max_tokens:'输出截断',
+    stop:'正常',STOP:'正常',length:'输出截断',max_output_tokens:'输出截断',MAX_TOKENS:'输出截断',max_tokens:'输出截断',
     content_filter:'内容限制',SAFETY:'安全拦截',RECITATION:'内容限制',error:'错误',
     tool_calls:'工具调用',function_call:'函数调用',MALFORMED_FUNCTION_CALL:'函数调用无效'
 };
@@ -1027,6 +1030,8 @@ export function createMemoryLogStore({
                 sceneNpcs,
                 presentNpcs,
                 queryText: String(payload.queryText || ''),
+                ...(Number.isInteger(payload.queryStart) && payload.queryStart>=0 &&
+                    payload.queryStart<payload.queryText?.length && {queryStart:payload.queryStart}),
                 traceVersion: 2,
                 branch: payload.branch, originalTarget: payload.originalTarget,
                 isAnaphora: Boolean(payload.isAnaphora),

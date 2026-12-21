@@ -610,8 +610,8 @@ function noteProviderReply(info, data) {
     const content = data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? data?.content;
     if (typeof content === 'string') info.responseChars = content.length;
     const reason = data?.choices?.[0]?.finish_reason ?? data?.candidates?.[0]?.finishReason ??
-        data?.promptFeedback?.blockReason ?? data?.finish_reason;
-    if (['stop','length','content_filter','tool_calls','function_call','max_tokens','error',
+        data?.promptFeedback?.blockReason ?? data?.finish_reason ?? data?.finishReason ?? data?.stop_reason;
+    if (['stop','length','content_filter','tool_calls','function_call','max_tokens','max_output_tokens','error',
         'STOP','MAX_TOKENS','OTHER','MALFORMED_FUNCTION_CALL'].includes(reason) || GOOGLE_REFUSAL_REASONS.has(reason)) {
         info.finish = reason;
     } else if (reason != null) info.finish = '其他';
@@ -685,6 +685,14 @@ function finalText(text, hasDraft = false) {
     return value;
 }
 
+function checkOutputLimit(data) {
+    const finish = data?.choices?.[0]?.finish_reason ?? data?.candidates?.[0]?.finishReason ??
+        data?.finish_reason ?? data?.finishReason ?? data?.stop_reason;
+    if (['length','max_tokens','MAX_TOKENS','max_output_tokens'].includes(finish)) {
+        throw Object.assign(Error('模型输出达到上限，请提高输出上限或调低思考等级后重试'), { code:'MODEL_OUTPUT_LIMIT' });
+    }
+}
+
 function extractChoiceText(data, requireComplete = false) {
     const choice = data?.choices?.[0];
     const msg = choice?.message;
@@ -694,9 +702,7 @@ function extractChoiceText(data, requireComplete = false) {
         if (choice?.finish_reason === 'content_filter' || msg?.refusal) {
             throw Object.assign(Error('副接口拒绝生成'), { code:'MODEL_REFUSAL' });
         }
-        if (choice?.finish_reason === 'length' || choice?.finish_reason === 'max_tokens') {
-            throw Object.assign(Error('模型输出达到上限'), { code:'MODEL_OUTPUT_LIMIT' });
-        }
+        checkOutputLimit(data);
         if (data?.error) {
             const status = Number(data.error.status ?? data.error.code);
             throw Object.assign(Error('副接口返回错误'), { code:'PROVIDER_ERROR', status });
@@ -1079,6 +1085,7 @@ export async function generateSummary(config, {
         }
         const content = typeof result === 'string' ? result : result?.content;
         noteProviderReply(diagnostics, result);
+        if (requireComplete) checkOutputLimit(result);
         if (typeof content !== 'string' || !content.trim()) throw Object.assign(new Error('连接档未返回文本'), { code: 'EMPTY_OUTPUT' });
         return finalText(content);
     }
@@ -1103,9 +1110,7 @@ export async function generateSummary(config, {
             effectiveSignal => googleRequest(account, normalized, endpointPath, payload, keyOverride, effectiveSignal, diagnostics),
             { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
         );
-        if (requireComplete && data?.candidates?.[0]?.finishReason === 'MAX_TOKENS') {
-            throw Object.assign(Error('模型输出达到上限'), { code:'MODEL_OUTPUT_LIMIT' });
-        }
+        if (requireComplete) checkOutputLimit(data);
         return extractGoogleText(data);
     }
 

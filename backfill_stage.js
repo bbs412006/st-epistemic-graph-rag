@@ -63,7 +63,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         if (priorReceipt?.sourceDeleted || priorReceipt?.attemptOnly) retireBackfillEvents(staged, new Set([id]));
         const previous = staged.events.has(id) ? staged.serialize({ binaryEmbeddings: true }) : null;
         item.event.backfill.usable = true;
-        const merged = mergeBackfillItem(staged, item, rows);
+        const merged = mergeBackfillItem(staged, item, rows, source.text);
         const refused = await staged.ingestEvent(merged,{signal,skipEmbedding:true});
         if (!active()) return null;
         for (const fact of merged.facts) vectorIds.add(fact.id);
@@ -79,6 +79,10 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         if (!receipt) throw Error('无法核对本批记忆的来源');
         if (approved) receipt.confirmedBody=true;
         receipt.refusedGrantCount = refusedCount;
+        // Only a partial first attempt needs the retry index.
+        const retrySpans=receipt.retrySpans, retryTextStamp=receipt.retryTextStamp;
+        delete receipt.retrySpans;
+        delete receipt.retryTextStamp;
         for (const fid of [...(receipt.rejectedFactIds || []), ...(refused || []).map(r => r.factId)]) {
             const rejected = staged.facts.get(fid);
             if (rejected && !staged.hasFactHolderAtFloor(fid)) rejected.evidenceIssue = true;
@@ -116,6 +120,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         } else {
             partial++;
             if (previous) staged.deserialize(previous);
+            else if (retrySpans) Object.assign(receipt,{retrySpans,retryTextStamp});
         }
     }
     return {vectorIds,confirmed,partial,empty,quiet};

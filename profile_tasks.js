@@ -70,7 +70,7 @@ export async function consolidateChapters(npcId,{useLlm,minFactsPerChapter,keepR
                     });
                     const raw = await traceApiCall('阶段结晶',ctx,diagnostics=>boundedTurnWait(generateSummary(apiCfg, {
                         kind,
-                        systemPrompt: chapSys,
+                        systemPrompt: chapSys, requireComplete:true,
                         prompt: msgs[1].content,
                         diagnostics,
                         responseLength: 512, signal,
@@ -266,7 +266,7 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
             });
             const raw = await traceApiCall('世界书建档', ctx, diagnostics => boundedTurnWait(generateSummary(config, {
                 kind,
-                systemPrompt: loreSys,
+                systemPrompt: loreSys, requireComplete:true,
                 prompt: msgs[1].content,
                 diagnostics,
                 responseLength: 512,

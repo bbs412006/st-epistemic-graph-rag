@@ -1,3 +1,4 @@
+import { ownChange } from './turn_proofs.js';
 import { paraphraseKey } from './memory_equivalence.js';
 
 // Review only the selected reply. A match here is a reason to ask for a
@@ -135,6 +136,7 @@ function namedAction(text, name, type) {
     if (pos < 0) return false;
     const before = text.slice(Math.max(0, pos - 12), pos);
     const after = text.slice(pos + name.length).split(/[，,：:]/u, 1)[0].trimStart();
+    if (type==='state' && ownChange(text,name)) return true;
     if (/^(?:的|离场|离开|离席|不在场|缺席|站在|在场|路过|听不见|看不见|在旁|不知道|不知情)/.test(after)) return false;
     if (type !== 'promise' && /(?:告诉|告知|转告|转述给|通知|交给|递给|交还给|还给|转交给|送给)了?$/.test(before)) return true;
     if (type === 'communication' && /(?:向|对)$/.test(before) && /^(?:透露|转述|传达|坦白)/.test(after)) return true;
@@ -254,6 +256,11 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
             facts.some(row=>row.fact.id===w.factId));
         if (witnessed && !matches.length) continue;
         if (!matches.length) {
+            // One verified transaction may span the handover and its receipt.
+            // Only suppress a repeated check for the exact settled passage.
+            if (s.type==='transfer' && facts.some(({fact,norm}) => norm.includes(s.norm) &&
+                [...graph.commitments.values()].some(c=>c.history?.some(h=>h.floor===floor &&
+                    h.factId===fact.id && h.status==='fulfilled' && h.quote?.includes(s.text))))) continue;
             // A weaker cue needs independently matching subject matter in the
             // companion summary. Its text and names never enter the result.
             if (s.type || summaryHint(s, summaries, names)) add('fact', s);

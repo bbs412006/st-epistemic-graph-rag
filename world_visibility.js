@@ -1,3 +1,4 @@
+import { previousStorage, verifiedBodyChange } from './turn_proofs.js';
 import { acceptedPromise, soloAction, explicitLie } from './action_evidence.js';
 // Narrator classification and verified public background.
 import { attributionKey, attributionRows, literalActor, literalSentences } from './narrator_memory.js';
@@ -55,6 +56,48 @@ export function setNarratorBackground(graph, id, enabled, secretConfirmed = fals
     return fact.narratorBackground;
 }
 
+// Revisit earlier versions' unambiguous omissions only when the host can
+// still verify the original selected row. Never rewrite fact text, IDs,
+// manually curated edges or a forgotten account.
+function reconcileKnownChanges(graph,fact,event,source) {
+    if (!event?.floorStamp || event.backfill || event.npcRepair || event.partialDelta ||
+        event.incompleteExtraction || event.segmentIds?.length || Number.isInteger(event.segmentIndex) ||
+        !fact.state || fact.manual || fact.authorOriginalContent || fact.narratorChoice ||
+        fact.sourceDeleted || fact.authorRevoked?.length || fact.evidenceIssue || fact.supersededBy ||
+        event.rejectedPairs?.some(p=>p.factId===fact.id)) return false;
+    const roster=event.participants || [];
+    const owner=fact.state.entity;
+    if (graph.npcs.has(owner) && roster.includes(owner) && !graph.hasFactHolderAtFloor(fact.id) &&
+        !graph.knowledgeEdges.get(owner)?.has(fact.id) && /痊愈|康复|愈合|扭伤|骨折|脱臼/u.test(fact.content)) {
+        const prose=source(fact)?.text;
+        if (!prose) return false;
+        const quote=fact.content.replace(/[，,](?=[^，,。]{2,36}不知情[。！!]?$)/u,'。');
+        const own=verifiedBodyChange(graph,{...fact,quote},prose,roster);
+        if (!own) return false;
+        const grant={npcId:owner,sourceType:'ACTOR',factId:fact.id,sceneId:event.id,learnedAtMsg:fact.messageId,quote:own,
+            ...(own!==fact.content && {distortedContent:own})};
+        if (!npcGrantVerifier(prose,graph)(grant,fact)) return graph.grantKnowledge(grant);
+    }
+    if (!fact.supersedesFactId && /改藏|转移|改放/u.test(fact.content)) {
+        const prose=source(fact)?.text;
+        if (!prose) return false;
+        const grants=[];
+        for (const npcId of roster) {
+            const known=graph.knowledgeAt(npcId,fact.id,fact.messageId);
+            if (known?.sourceType==='ACTOR' && !known.distortedContent && known.confidence!==0 &&
+                known.learnedAtMsg===fact.messageId) grants.push({npcId,sourceType:'ACTOR',factId:fact.id,quote:fact.content});
+        }
+        const prior=graph.facts.get(previousStorage(graph,fact,grants,prose));
+        if (!prior || !graph.events.get(prior.eventId)?.floorStamp || !source(prior)?.text.includes(prior.content)) return false;
+        prior.supersededBy=fact.id;
+        fact.supersedesFactId=prior.id;
+        graph.graphVersion++;
+        graph._episodeCache?.clear();
+        return true;
+    }
+    return false;
+}
+
 // The caller supplies only the current branch's filtered prose, after
 // reconciling changed/deleted floors. No API, embedding or history replay.
 export function reconcileAttribution(graph, sourceFor, { floor = null, audit = true, disabled = null } = {}) {
@@ -109,6 +152,10 @@ export function reconcileAttribution(graph, sourceFor, { floor = null, audit = t
     const candidates=floor===null ? graph.facts.values() :
         [...(graph.factsByFloor.get(floor)||[])].map(id=>graph.facts.get(id));
     for (const fact of candidates) {
+        if (audit && fact?.state && reconcileKnownChanges(graph,fact,graph.events.get(fact.eventId),source)) {
+            result.repaired++;
+            continue;
+        }
         if (!fact || fact.manual || fact.authorOriginalContent || fact.authorRevoked?.length ||
             fact.sourceDeleted || fact.narratorChoice || fact.narratorBackground || fact.subtle ||
             fact.requiresAbilities?.length || fact.inferenceTarget || !/独自|亲自|亲手|故意骗|当面(?:答应|应允)/u.test(fact.content)) continue;
@@ -179,6 +226,16 @@ export function reconcileAttribution(graph, sourceFor, { floor = null, audit = t
     return result;
 }
 
+// A generic facility question can identify one verified public notice,
+// never a secret, a thread title, or a character's individual observation.
+function facilityQuestion(query) {
+    const focus=query.trim().split('\n').at(-1).trim();
+    const noun=focus.match(/^(?:请问|现在|目前|最近|当地|这边的|这里的|咱们的|那边的|这个|那个|本地的)*(港口|航线|车站|铁路|公路|大桥|机场|渡口|码头|地铁|隧道)(?:现在|目前|最近)?(?:有何|有什[么麼]|怎么|如何|还能|能否|是否|可以|还在|还通|发生了|开了|封了)/u)?.[1];
+    if (!noun) return null;
+    if (noun==='港口' || noun==='航线') return /(?:[东西南北]港|港口|航线).*(?:停航|通航|封港|复航|封闭)/u;
+    return {test: text=>text.includes(noun)};
+}
+
 export function buildNarratorBlock(graph, query, currentMsgId = Infinity, budget = 0, { presetCalendar = false, visibleFullFloors = null } = {}) {
     const opening = '<narrator_memory>\nNarration only. NPCs need independent knowledge.';
     const closing = '</narrator_memory>';
@@ -190,6 +247,8 @@ export function buildNarratorBlock(graph, query, currentMsgId = Infinity, budget
     const lowerQuery = query.toLowerCase();
     const currentFacts = [];
     if (!graph.hasEnabledNarration()) return '';
+    const facility=facilityQuestion(query);
+    const localNotices=[];
     for (const row of attributionRows(graph, currentMsgId, { enabledOnly: true })) {
         if (row.automatic && visibleFullFloors?.has?.(row.messageId)) continue;
         const fact = graph.facts.get(row.id);
@@ -206,7 +265,9 @@ export function buildNarratorBlock(graph, query, currentMsgId = Infinity, budget
             if (term.length >= 2 && lowerQuery.includes(term) && words(term).size && fact.content.toLowerCase().includes(term)) score += 0.5;
         }
         if (score > 0) currentFacts.push({ fact, score });
+        else if (facility && row.automatic && fact.worldVerified && !fact.isSecret && facility.test(fact.content)) localNotices.push(fact);
     }
+    if (!currentFacts.length && localNotices.length===1) currentFacts.push({fact:localNotices[0],score:1});
     if (!currentFacts.length) return '';
 
     currentFacts.sort((a, b) => b.score - a.score || compareFactsChronologically(a, b));

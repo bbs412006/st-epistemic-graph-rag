@@ -1,6 +1,6 @@
 # 哈罗记忆库设计文档
 
-[插件使用说明](../../README.md)　·　**v2.5.0**　·　[代码基线 dev d8cf1a5](https://github.com/bbs412006/st-epistemic-graph-rag/commit/d8cf1a541818cf457ca11004a32e7e1e61267f19)　·　三红 **1.6.0.18-haro（P36）**
+[插件使用说明](../../README.md)　·　**v2.5.1**　·　[第六阶段基线 dev d8cf1a5](https://github.com/bbs412006/st-epistemic-graph-rag/commit/d8cf1a541818cf457ca11004a32e7e1e61267f19)　·　三红 **1.6.0.18-haro（P36）**
 
 这套文档说明当前版本如何展示、记录和使用记忆。示例沿用虚构聊天「雾港来信」。下图依次是角色记忆、双向关系和已兑现约定，点击可看原图。
 

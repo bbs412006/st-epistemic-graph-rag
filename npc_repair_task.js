@@ -78,9 +78,10 @@ export async function startNpcRepair(npcId, mode='smart') {
             progress('「'+target+'」未找到候选来源；可尝试完整扫描或补充人物别名');
             return total;
         }
+        let single=false;
         for(let offset=0;offset<sources.length&&active();) {
             const batch=[sources[offset++]];
-            if(offset<sources.length&&batch[0].text.length+sources[offset].text.length<=7000)batch.push(sources[offset++]);
+            if(!single&&offset<sources.length&&batch[0].text.length+sources[offset].text.length<=7000)batch.push(sources[offset++]);
             progress('「'+target+'」智能补缺 '+total.scanned+'/'+sources.length+' · 新增 '+total.added+' · 补授 '+total.reused);
             const taInfo = detectTransAmPresence(ctx, globalThis);
             const sys = buildBackfillSystemPrompt(npcRepairRules, {
@@ -88,12 +89,29 @@ export async function startNpcRepair(npcId, mode='smart') {
             });
             const legacyKernelHeader = taInfo.kernel.active && !taInfo.patched && (config.mode === 'tavern' || config.mode === 'profile');
             const checkpoint=captureBackfillBatch(ctx,active);
-            const raw=await traceApiCall('单人物补缺',ctx,diagnostics=>generateSummary(config,{
-                systemPrompt:sys,prompt:buildNpcRepairPrompt(graph,target,batch,{legacyKernelHeader}),
-                diagnostics,graphBuild:true,signal:controller?.signal,timeoutMs:300000
-            },ctx),batch[0]?.refs?.[0]?.[0]);
-            if(!active())break;
-            const decoded=decodeNpcRepair(raw,batch,graph.npcs.get(target),getContext()?.chat);
+            let decoded;
+            try {
+                decoded=await traceApiCall('单人物补缺',ctx,async diagnostics=>{
+                    const raw=await generateSummary(config,{
+                        systemPrompt:sys,prompt:buildNpcRepairPrompt(graph,target,batch,{legacyKernelHeader}),
+                        diagnostics,graphBuild:true,requireComplete:true,signal:controller?.signal,timeoutMs:300000
+                    },ctx);
+                    if(!active())return null;
+                    diagnostics.responseChars=raw.length;
+                    diagnostics.decoding=true;
+                    return decodeNpcRepair(raw,batch,graph.npcs.get(target),getContext()?.chat,graph);
+                },batch[0]?.refs?.[0]?.[0]);
+            } catch (err) {
+                if (active() && batch.length>1 && err?.code==='MODEL_OUTPUT_LIMIT') {
+                    checkpoint.check();
+                    single=true;
+                    offset-=batch.length;
+                    progress('输出达到上限，改为逐个来源补缺');
+                    continue;
+                }
+                throw err;
+            }
+            if(!active() || !decoded)break;
             const latest=await readSources(checkpoint);
             const latestByKey=new Map(latest.map(s=>[s.key,s]));
             if (batch.some(source=>{
@@ -116,7 +134,7 @@ export async function startNpcRepair(npcId, mode='smart') {
             recordMemoryOp(chatId, {
                 opType: 'npc_repair',
                 title: `单人物补缺 · ${target}${job.stop ? '（已停止）' : ''}`,
-                summary: `扫描 ${total.scanned}/${total.sources} 来源 · 新增 ${total.added} · 补授 ${total.reused} · 跳过重复 ${total.duplicates}`,
+                summary: `扫描 ${total.scanned}/${total.sources} 来源 · 新增 ${total.added} · 补授 ${total.reused} · 跳过重复 ${total.duplicates} · 依据不足 ${total.rejected}`,
                 stats: { ...total, target, mode }
             });
         }

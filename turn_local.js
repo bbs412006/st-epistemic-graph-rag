@@ -1,3 +1,4 @@
+import { groundedTurn } from './turn_proofs.js';
 import { npcGrantVerifier } from './npc_evidence.js';
 import { knowledgeStatus } from './knowledge_view.js';
 import { listNpcThreads, normalizeNarrative } from './narrative_threads.js';
@@ -120,7 +121,7 @@ export function repairTurnReferences(payload, prose, graph, priorIds = null) {
             return ids.some((id,j) => id !== item.basisFactIds[j]) ? { ...item, basisFactIds: ids } : item;
         });
     }
-    return bindThreadHints(result,prose,graph);
+    return bindThreadHints(groundedTurn(result,prose,graph),prose,graph);
 }
 
 // Some providers return detached narrative rows. Only bind an unambiguous,

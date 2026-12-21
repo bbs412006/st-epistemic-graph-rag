@@ -8,6 +8,16 @@ const ongoing = /(?:即日起|自.{1,10}起|未来.{1,6}[天周月年]|持续|�
 const privateOrUncertain = /(?:反悔|并不|并无|未曾|并没有|无意|不曾|也许|想象|有人说|似乎|未必|或许|秘密|暗中|偷偷|私下|隐瞒|悄悄|不知情|不知晓|无人知|没有人知道|未公开|据说|听说|谣传|可能|猜测|如果|假如|假设|即将|打算|准备|计划|尚未|并未|并非|没有|不会|取消了原定|传闻|梦见|“|”|「|」|[?？])/u;
 const personal = /(?:^|[，。])(?:你|我|他|她|对方)(?:亲手|亲眼|将|把|看|听|决定|拿|收|藏|发现|答应|承诺|得知|记得|想起|告诉)/u;
 
+// A clue may also describe a public change. Only the literal public clause
+// can reach the narrator. The thread's key and private evidence stay scoped.
+function publicNotice(fact) {
+    const t=key(fact.content);
+    return !fact.isSecret && !fact.manual && !fact.authorOriginalContent && !fact.evidenceIssue &&
+        !fact.authorRevoked?.length && !fact.subtle && !fact.inferenceTarget && !fact.requiresAbilities?.length &&
+        !privateOrUncertain.test(t) && region.test(t) && ongoing.test(t) &&
+        /^[\p{L}\d]{2,24}(?:即日起|从此|正式|长期|永久|全面|无限期)(?:全面|正式|停止|恢复)?(?:停航|停运|封闭|封锁|封港|禁行|通车|通航|停电|停水|停课|停业|恢复通航|恢复通行)$/u.test(t);
+}
+
 function classify(fact, event, named) {
     if (fact.authorRevoked?.length) return ['review', '已手动撤知情，不自动补授'];
     if (fact.evidenceIssue || event?.rejectedPairs?.some(p => p.factId === fact.id)) return ['review', '获知证据未通过核验'];
@@ -79,7 +89,7 @@ export function attributionRows(graph, floor = Infinity, { enabledOnly = false, 
             graph.isSupersededAtFloor(fact, floor)) continue;
         const event = graph.events.get(fact.eventId);
         if (event?.sourceDeleted) continue;
-        if (held.has(fact.id) || covered.has(fact.id) || fact.narrative || graph.isPersonaFact?.(fact)) {
+        if (held.has(fact.id) || covered.has(fact.id) || (fact.narrative && !publicNotice(fact)) || graph.isPersonaFact?.(fact)) {
             coveredText.add(key(fact.content));
             continue;
         }
@@ -90,6 +100,7 @@ export function attributionRows(graph, floor = Infinity, { enabledOnly = false, 
         const text = key(fact.content);
         if (!text || coveredText.has(text)) continue;
         const named = fact.entities?.some(e => names.has(e)) || labels.some(name => text.includes(name));
+        if (fact.narrative && named) continue;
         let [kind, reason] = classify(fact, event, named);
         const choice = narratorChoice(fact);
         const auto = choice === 'auto' && kind === 'world' && ongoing.test(text) && region.test(text) && !fact.authorOriginalContent;

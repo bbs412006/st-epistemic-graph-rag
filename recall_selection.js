@@ -31,6 +31,27 @@ function overviewLead(pool, query, visible, selfNames) {
     return pool.indexOf(independent);
 }
 
+// A retrospective question about an outcome can match the lead-in more
+// literally than the discovery. Break a near tie only on an existing
+// episode link from this speaker, keeping the setup for context.
+function outcomeLead(pool,query) {
+    const focus=query.trim().split('\n').at(-1);
+    if (pool.length<2 || !/当年|当时|当初|那晚|那次|后来|最终|最后|当晚|当日|那天|往事|曾经/u.test(focus) ||
+        !/查出|查明|揭开|揭晓|结果|真相|结论|发现了什么|究竟|到底|幕后|真凶/u.test(focus) ||
+        /最先|最早|开头|起初|最初|第一次/u.test(focus)) return 0;
+    const lead=pool[0];
+    const resolved=text=>/确认|证实|查明|查出|揭晓|揭开|弄清|破获|真相是|原来是|最终发现|查清/.test(text) &&
+        !/没|未|猜|据说|或许|怀疑|假如|如果|以为|可能|并非|似乎|听说|传闻|[?？]/.test(text);
+    if (!lead.score || resolved(lead.effectiveText)) return 0;
+    const matches=pool.slice(1,5).filter(c=>{
+        const path=c.scoreBreakdown;
+        return path?.pathKind==='episode' && path.pathOrigin===lead.factId &&
+            c.score>=lead.score*.93 && c.messageId>lead.messageId && c.messageId-lead.messageId<=3 &&
+            path.pathTerm && containsLabel(focus,path.pathTerm) && resolved(c.effectiveText);
+    });
+    return matches.length===1 ? pool.indexOf(matches[0]) : 0;
+}
+
 export function selectRecallSeeds(view, evidence, vector, local, fused) {
     const { graph, queryText, currentMsgId, topK, visibleFullFloors, hiddenFloorCeiling, fallbackToVisible, resolvedNpc, rOpts } = view;
     const { visible, byTerm, supersededIds, querySignals, weightedTerms, topicQuery } = evidence;
@@ -206,7 +227,7 @@ export function selectRecallSeeds(view, evidence, vector, local, fused) {
     // 阶段 1 - ② MMR 多样性去重选取（时间回溯意图下适当放宽 lambda 保留同线关键节点）
     let sortedSeeds = rOpts.mmr
         ? selectWithMMR(seedPool, {
-            leadIndex: overviewLead(seedPool, topicQuery, visible, selfNames),
+            leadIndex: overviewLead(seedPool, topicQuery, visible, selfNames) || outcomeLead(seedPool,topicQuery),
             topK,
             visible,
             embedder: graph.embedder,

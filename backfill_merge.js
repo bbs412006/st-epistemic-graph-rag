@@ -11,10 +11,62 @@ export function shareBackfillFact(event, factId) {
     return { ...event, [event.backfill ? 'backfill' : 'npcRepair']: { ...source, sharedFactIds } };
 }
 
-// Retry IDs reflect response order, not fact identity. Reuse only an exact
+// Store offsets only while a raw source is incomplete. A changed filter,
+// swipe or split must not allow two unrelated passages to match.
+function quoteRange(source, quote) {
+    if (typeof quote!=='string' || quote.length<7 || quote.length>500) return null;
+    const start=source.indexOf(quote);
+    return start>=0 && source.indexOf(quote,start+1)<0 ? [start,start+quote.length] : null;
+}
+function nestedRange(a,b) {
+    return a && b && ((a[0]<=b[0] && a[1]>=b[1]) || (b[0]<=a[0] && b[1]>=a[1]));
+}
+const sortedNames = f => [...new Set((Array.isArray(f.entities)?f.entities:[]).filter(x=>typeof x==='string' && x))].sort();
+const grams = text => new Set([...text.matchAll(/(?=([\p{L}\p{N}]{2}))/gu)].map(m=>m[1]));
+const markers = text => (text.match(/(?:不知|未曾|并非|没有|尚未|已无|没事|无碍|未|不|没|无|否认|可能|据说|传闻|猜测|假装|如果|打算|希望|想要|拒绝|取消|失去|死亡|受伤|骨折|痊愈|康复|[左右]|[0-9一二三四五六七八九十]+)/gu)||[])
+    .map(t=>/^(?:已无|没事|无碍)$/.test(t)?'无碍':t).join('|');
+
+function sameRetryClaim(prior,next,passage,source,unassigned) {
+    const a=prior.authorOriginalContent || prior.content, b=next.content;
+    if (!a || !b || a.length>320 || b.length>320 ||
+        prior.isSecret || next.isSecret || prior.inferenceTarget || next.inferenceTarget ||
+        prior.subtle || next.subtle || prior.requiresAbilities?.length || next.requiresAbilities?.length ||
+        prior.isCore || next.isCore || prior.supersedesFactId || next.supersedesFactId ||
+        (prior.timestamp && next.timestamp && prior.timestamp!==next.timestamp)) return false;
+    const names=sortedNames(prior);
+    if (!names.length || JSON.stringify(names)!==JSON.stringify(sortedNames(next))) return false;
+    // An account of someone else's ignorance can be restated by another
+    // narrator, but must never confer the narrator's knowledge on anyone.
+    const negative=unassigned && /不知(?:道|情)/u.test(passage) && /不知(?:道|情)/u.test(a) && /不知(?:道|情)/u.test(b);
+    if (!negative && !a.startsWith(b.slice(0,2))) return false;
+    if (prior.state && next.state) {
+        if (prior.state.entity!==next.state.entity) return false;
+        const left=String(prior.state.value||''), right=String(next.state.value||'');
+        if (!left || !right || !(left.endsWith(right)||right.endsWith(left))) return false;
+    }
+    if (prior.narrative && next.narrative && (prior.narrative.key!==next.narrative.key ||
+        prior.narrative.status!==next.narrative.status)) return false;
+    const sides=/([左右])(?=肩|臂|手|脚|腿|腕|踝|膝|肘|眼|耳)/gu;
+    const sideLabels=source.match(sides) || [];
+    // Keep a more specific side only if the source has no competing side.
+    const flags=text=>markers(sideLabels.length===1 ? text.replace(sides,side=>side===sideLabels[0]?'':side) : text);
+    if (flags(a)!==flags(b) || /交给|交付|递给|归还|承诺|约定|转交|交还|借给|告诉|转述|听说|猜测|谎|假装/u.test(a+b)) return false;
+    const normalize=text=>text.replace(/已经无碍|已无碍|没事(?:了)?/gu,'无碍');
+    const left=grams(normalize(a)),right=grams(normalize(b));
+    const evidence=normalize(passage);
+    const shared=[...left].filter(t=>right.has(t));
+    // A long prefix can describe two different actions in the very same
+    // quotation. Distinct literal details on both sides are conflicting proof.
+    const exclusive=(one,other)=>[...one].some(t=>!other.has(t) && evidence.includes(t));
+    if (exclusive(left,right) && exclusive(right,left)) return false;
+    return shared.length>=Math.max(6, Math.min(left.size,right.size)*.6) &&
+        shared.filter(t=>evidence.includes(t) && !names.includes(t)).length>=2;
+}
+
+// Retry IDs reflect response order, not fact identity. Prefer an exact
 // fact on the same source/branch, and never replace previous facts or edges
 // simply because the extractor omitted them on a later pass.
-export function mergeBackfillItem(graph, item, chat = null) {
+export function mergeBackfillItem(graph, item, chat = null, sourceText = '') {
     let { event } = item;
     const receipt = event.backfill;
     const prior = graph.events.get(event.id);
@@ -44,12 +96,43 @@ export function mergeBackfillItem(graph, item, chat = null) {
         byFloor.set(floor, candidates);
         return candidates;
     }
+    const raw= !receipt.book && receipt.refs?.length===1 && typeof sourceText==='string' && sourceText;
+    const signature=raw && floorStamp({mes:raw});
+    const ranges=raw ? item.facts.map(f=>quoteRange(raw,f.quote)) : [];
+    const previous=prior?.backfill;
+    const retry=raw && previous?.archiveComplete===false && previous.stamp===receipt.stamp &&
+        previous.retryTextStamp===signature && Array.isArray(previous.retrySpans);
+    const priorRanges=new Map();
+    if (retry) {
+        for (const span of previous.retrySpans) {
+            if (!Array.isArray(span)) continue;
+            const [id,start,end]=span;
+            if (Number.isInteger(start) && Number.isInteger(end) && start>=0 && end<=raw.length && end-start>=7)
+                priorRanges.set(id,[start,end]);
+        }
+    }
     const remap = new Map(), facts = [], reserved = new Set(), blocked = new Set();
-    for (const incoming of item.facts) {
+    for (const [index,incoming] of item.facts.entries()) {
         const content = text(incoming.content);
         const candidates = candidatesFor(incoming.messageId ?? event.messageId);
         const sameStatement = fact => text(fact.content) === content || text(fact.authorOriginalContent) === content;
         let matches = candidates.filter(sameStatement);
+        const range=ranges[index];
+        if (!matches.length && retry && range && !ranges.some((other,j)=>j!==index && nestedRange(other,range))) {
+            const anchored=candidates.filter(f=>f.eventId===event.id && graph.facts.has(f.id) &&
+                nestedRange(priorRanges.get(f.id),range));
+            if (anchored.length===1) {
+                const previous=anchored[0], [start,end]=priorRanges.get(previous.id);
+                const proof=raw.slice(Math.max(start,range[0]),Math.min(end,range[1]));
+                const claims=item.epistemicGrants.filter(g=>g.factId===incoming.id);
+                if (!claims.some(g=>g.distortedContent || !['ACTOR','WITNESS'].includes(g.sourceType)) &&
+                    sameRetryClaim(previous,incoming,proof,raw, !claims.length && !graph.hasFactHolderAtFloor(previous.id))) {
+                    matches=anchored;
+                    if (previous.manual || previous.authorOriginalContent || previous.authorRevoked?.length ||
+                        previous.supersededBy || previous.narratorChoice) blocked.add(incoming.id);
+                }
+            }
+        }
         // An extractor may summarize the same action using identical wording
         // in two passes even when neither repeats the underlying prose. Only
         // trust an unambiguous existing fact inside the verified archive.
@@ -138,6 +221,10 @@ export function mergeBackfillItem(graph, item, chat = null) {
         if (existing && (existing.messageId !== row.floor ||
             text(existing.content) !== text(incomingById.get(local)?.content))) continue;
         commitmentChanges.push({ ...row, change: { ...row.change, factId } });
+    }
+    if (raw && !previous && ranges.some(Boolean)) {
+        receipt.retryTextStamp=signature;
+        receipt.retrySpans=ranges.flatMap((range,i)=>range ? [[remap.get(item.facts[i].id),...range]] : []);
     }
     if (receipt.rejectedFactIds) receipt.rejectedFactIds = receipt.rejectedFactIds.map(id => remap.get(id)).filter(Boolean);
     return { event, facts, epistemicGrants,

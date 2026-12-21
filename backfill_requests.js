@@ -67,7 +67,7 @@ export function createBackfillRequests(ctx,settings,{controller,active,abortErr,
         const prompt = `${anchorHeader}${trackingHint}${graph.activePersonaId ? backfillPersonaHint(graph,targetBatch) : ''}\nKnown memory owners (reuse names, do not invent knowledge): ${JSON.stringify(roster)}\nAuthor-excluded memory owners (do not register or grant): ${JSON.stringify(excluded)}\n\n${rawPrompt}`;
         return traceApiCall(escaped ? '回填重试' : '回填提取', ctx, async diagnostics => {
             const raw = await generateSummary(apiCfg, {
-                systemPrompt: attemptSysPrompt, prompt, diagnostics, graphBuild:true,
+                systemPrompt: attemptSysPrompt, prompt, diagnostics, graphBuild:true, requireComplete:true,
                 signal: controller?.signal, timeoutMs: 300000,
                 ...(bypassTransAmFetch !== undefined ? { bypassTransAmFetch } : {})
             }, ctx);
@@ -175,7 +175,7 @@ export function createBackfillRequests(ctx,settings,{controller,active,abortErr,
                     setProgress(`检测到截断/超限或格式异常，本批二分拆分为 ${activeBatch.length} 条继续…`);
                     continue;
                 }
-                if (activeBatch.length === 1 && isRecoverableDecodeError(err)) {
+                if (activeBatch.length === 1 && !['MODEL_OUTPUT_LIMIT','MAX_TOKENS'].includes(err?.code) && isRecoverableDecodeError(err)) {
                     setProgress('检测到格式异常，正在切换编码防拒答模式重试…');
                     try {
                         attemptRes = await runAttemptWithBackoff(activeBatch, { escaped: true, check });
