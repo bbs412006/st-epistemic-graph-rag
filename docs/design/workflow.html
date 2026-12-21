@@ -102,7 +102,7 @@ footer { color:var(--sub); font-size:12px; margin-top:16px; flex-wrap:wrap }
     <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
       <path d="M9 25h14l-3-12h-8zm3-12V7h8v6M9 7l7-5 7 5zM9 14h14M3 29q3-2 6 0t7 0 7 0 6 0M2 7l7 3-7 2m28-5-7 3 7 2M15 22v-3h2v3"/>
     </svg>
-    哈罗记忆库 <code>v2.5.1</code>
+    哈罗记忆库 <code>v2.6.0</code>
   </div>
   <button id="theme" type="button"></button>
 </header>
@@ -122,7 +122,7 @@ footer { color:var(--sub); font-size:12px; margin-top:16px; flex-wrap:wrap }
     </aside>
   </div>
 </article>
-<footer><span>TRANS-AM 1.6.0.18-haro · P36　/　代码基线 dev d8cf1a5</span><span>离线示例，未连接聊天或模型</span></footer>
+<footer><span>TRANS-AM 1.6.0.18-haro · P36　/　代码基线 dev ee77e4f</span><span>离线示例，未连接聊天或模型</span></footer>
 <noscript>请启用 JavaScript 查看交互流程，或阅读同目录中的 workflow.md。</noscript>
 </main>
 <script>
@@ -222,18 +222,18 @@ const cases = [
     })
   },
   {
-    label:'世界背景', title:'北港停航，谁知道这件事？', option:'正文明确写出长期停航公告',
+    label:'公共状态', title:'北港停航，谁知道这件事？', option:'正文明确写出长期停航公告',
     resolve:yes=>({
       steps:[
         ['核对','检查当前候选',yes?'原楼有完整原句「北港即日起全面停航。」':'原楼只有「北港的灯光映在水面上。」'],
         ['核对','查看事实归属','NPC 各自需要获知证据。主角只更新有原句支持的档案字段。'],
-        yes?['保存','按需启用世界背景','场所、变化、持续影响和原句均可核实。只有这条背景时，智能补缺跳过本楼，原文及摘要保留。']:
-            ['保存','折叠普通未归属事实','临时景物仍可在事实库查看，默认不注入。'],
+        yes?['保存','核实公共状态','场所、变化、持续影响和原句均可核实。只有这条背景时，智能补缺跳过本楼，原文及摘要保留。']:
+            ['保存','略过纯景物','原文保留，灯光描写无需单独建图。'],
         ['前台','离开近期正文窗口后询问北港',yes?'相关且有预算时，旁白可以参考停航公告。':'没有已启用的背景可注入。']
       ],
-      result:yes?'旁白可参考停航公告，角色需要另有获知证据。':'灯光描写不进入世界背景。',
+      result:yes?'旁白可参考停航公告，角色需要另有获知证据。':'灯光描写不用于召回。',
       reason:'人物获知、事实价值与旁白启用状态分开判断。秘密、证据冲突和有观察条件的事实不会自动启用。',
-      where:'打开「记忆」底部的「世界背景」，查看每项判定原因。已手动停用的条目可再次启用。'
+      where:'在「矩阵 → 知情矩阵 → 详情」检查来源、知情人和旁白状态。后续复航后，旧停航公告自动退出旁白。'
     })
   },
   {

@@ -37,14 +37,13 @@ async function sample() {
     },{skipEmbedding:true});
     g.reconcileAttribution(()=>port,{floor:75,audit:false});
     const open = async view => {
-        ui.openMemoryCenter(view === 'relations' ? 'matrix' : 'memories');
+        ui.openMemoryCenter(['relations','world'].includes(view) ? 'matrix' : 'memories');
         await new Promise(resolve => requestAnimationFrame(resolve));
         const click = action => document.querySelector('#eg-memory-panel [data-action="'+action+'"]').click();
         if (view === 'relations') click('showRelations');
         if (view === 'world') {
-            const group = document.querySelector('[data-wb="narratorSection"]');
-            group.open = true;
-            requestAnimationFrame(()=>group.scrollIntoView({block:'start'}));
+            document.querySelector('[data-action="showKnowledge"]').click();
+            document.querySelector('[data-action="matrixFactInfo"][data-fact-id="closure"]').click();
         }
         if (view === 'persona') click('selectPersona');
         if (view === 'promises') {
@@ -89,7 +88,7 @@ body:has(.popup[open]) main{visibility:hidden}
 <main><small>离线交互稿　v${version} · ${base}</small><h1>${title}</h1>
 <p>选择入口，或从面板顶栏切换页面。示例使用虚构人物，修改仅在本页生效。刷新即可重置。请勿输入真实凭据或导入私人存档。</p>
 <button data-view="memories">角色记忆</button><button data-view="persona">主角档案</button>
-<button data-view="world">世界背景</button><button data-view="promises">约定与伏笔</button><button data-view="relations">关系图</button></main>
+<button data-view="world">事实详情</button><button data-view="promises">约定与伏笔</button><button data-view="relations">关系图</button></main>
 <script type="module">
 const seedMemoryCards = ${seedMemoryCards};
 window.fetch = async () => { throw new Error('离线设计稿不发送请求'); };
@@ -248,16 +247,12 @@ async function verify(browser, output, width) {
         await snap('settings');
         await click('.egm-close');
         await page.locator('main [data-view="world"]').click();
-        const world = panel.locator('[data-wb="narratorSection"]');
-        await world.locator('[data-attribution="world"] .egm-attribution-row').first().waitFor();
-        await world.evaluate(el => el.scrollIntoView({block:'start'}));
-        assert.equal(await world.locator('[data-attribution="ordinary"]').evaluate(el=>el.open),false);
-        assert.ok(await world.locator('[data-attribution="review"] .egm-badge-secret').count());
-        assert.ok(await world.locator('[data-attribution="world"] [data-enabled="true"]').count());
+        const world = panel.locator('[data-state="matrixDetail"]');
+        await world.locator('[data-action="toggleNarratorBackground"][data-enabled="true"]').waitFor();
+        assert.match(await world.innerText(),/持续公共状态/);
+        assert.equal(await panel.locator('[data-wb="narratorSection"]').count(),0);
         await snap('world');
-        await world.locator('[data-attribution="ordinary"] > summary').click();
-        await world.locator('[data-attribution="ordinary"] .egm-choice-trigger').first().waitFor();
-        assert.ok(await world.evaluate(el=>[el,...el.querySelectorAll('.egm-attribution-row,button')]
+        assert.ok(await world.evaluate(el=>[el,...el.querySelectorAll('button')]
             .every(n=>!n.clientWidth || n.scrollWidth<=n.clientWidth+2)));
         for (const [view,selector] of [['relations','.egm-rc-node.is-center'],['persona','.egm-persona-name']]) {
             await click('.egm-close');
