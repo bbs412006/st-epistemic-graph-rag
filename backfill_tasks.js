@@ -20,7 +20,7 @@ import { refreshMemoryPanel } from './memory_panel.js';
 import { drainDeferredAutoJudge } from './judge_queue.js';
 import { readBackfillBook, inspectBackfillSources } from './backfill_inspection.js';
 import { stageBackfill } from './backfill_stage.js';
-import { supplementBackfillProfiles } from './profile_tasks.js';
+import { applyLocalLoreToNpc, loadSharedLoreEntries, supplementBackfillProfiles } from './profile_tasks.js';
 import { createBackfillRequests } from './backfill_requests.js';
 
 export function stopMemoryJob() {
@@ -123,7 +123,21 @@ export async function startBackfill(mode = 'gap', approved = null) {
     const bookSignature = sources => JSON.stringify(sources.filter(s => s.book).map(s => [s.key, s.stamp]));
     let emptyCount = 0, partialCount = 0, noFactsCount = 0;
     let profileReview;
+    const sharedLore = { promise: null, books: [] };
     let skippedRefusedCount = 0, profileUpdatedCount = 0, restoredGrants = 0;
+    const collectBackfillCandidateNpcs = items => {
+        const names = [];
+        for (const item of items || []) {
+            for (const n of item?.event?.participants || []) if (typeof n === 'string' && n.trim()) names.push(n.trim());
+            for (const n of item?.event?.trackedNpcs || []) if (typeof n === 'string' && n.trim()) names.push(n.trim());
+            for (const g of item?.epistemicGrants || []) if (typeof g?.npcId === 'string' && g.npcId.trim()) names.push(g.npcId.trim());
+            for (const p of Array.isArray(item?.profilePatches) ? item.profilePatches : []) {
+                const owner = p?.npc || p?.npcId || p?.name;
+                if (typeof owner === 'string' && owner.trim()) names.push(owner.trim());
+            }
+        }
+        return [...new Set(names)];
+    };
     const requests = createBackfillRequests(ctx,s,{controller,active,abortErr,setProgress,approved});
     const job = beginManualJob('backfill',{ stop: false, chatId, controller });
     try {
@@ -201,9 +215,33 @@ export async function startBackfill(mode = 'gap', approved = null) {
             if (regroup) decoded = [...replacementItems.values()];
             if (!active()) break;
             const staged = await detachedBackfillGraph(checkpoint);
+            let onNewNpcs = null;
+            if (getSettings().autoSeedProfileFromLore !== false) {
+                const candidates = collectBackfillCandidateNpcs(decoded);
+                const hasNew = candidates.some(name => {
+                    const resolved = staged.resolveNpcId(name);
+                    return !staged.npcs.has(resolved) && !staged.isPersonaReference(name) &&
+                        !staged.findExcludedNpc(name) && !staged.isContextualAlias(name);
+                });
+                if (hasNew) {
+                    const loreEntries = await loadSharedLoreEntries(getContext(), {
+                        shared: sharedLore, watchLore: checkpoint.watchLore, signal: controller?.signal
+                    });
+                    if (!active()) break;
+                    onNewNpcs = (ids, floor, originEvent) => {
+                        let count = 0;
+                        for (const id of ids) {
+                            count += applyLocalLoreToNpc(staged, getContext(), id, loreEntries, {
+                                floor, originEvent, allowAbilities: true
+                            });
+                        }
+                        return count;
+                    };
+                }
+            }
             const changes = await stageBackfill(staged,decoded,{
                 rows, sources:regroup ? replacementSources : new Map(activeBatch.map(src=>[src.key,src])),
-                obsolete,approved,autoCommitments:s.autoCommitments !== false,signal:controller?.signal,active
+                obsolete,approved,autoCommitments:s.autoCommitments !== false,signal:controller?.signal,active,onNewNpcs
             });
             if (!changes) break;
             const {vectorIds,confirmed,partial,empty,quiet}=changes;
@@ -250,7 +288,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             let updated=repaired.profiles;
             if (enabled) {
                 profileReview=await supplementBackfillProfiles(copy,getContext(),{
-                    check:checkpoint.check,watchLore:checkpoint.watchLore,signal:controller?.signal,setProgress,route:profileRoute
+                    check:checkpoint.check,watchLore:checkpoint.watchLore,signal:controller?.signal,setProgress,route:profileRoute,shared:sharedLore
                 });
                 updated+=profileReview.local+profileReview.fields;
             }

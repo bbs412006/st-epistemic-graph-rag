@@ -81,14 +81,14 @@ export function applyNpcRelations(graph, {
 
 
 export function applyTurnRoles(targetGraph,messageId,{
-    payload,normalizedFacts,sourceText,turnEvidence,player,rawChat,deltaContext,isFilteredCardTitle=()=>false,parts,idMap,eventId,
+    payload,normalizedFacts,sourceText,turnEvidence,player,rawChat,deltaContext,isFilteredCardTitle=()=>false,parts,idMap,eventId,onNewNpc=null
 }) {
     const protagonistId=targetGraph.personaIdAtFloor?.(messageId);
     const protagonist=targetGraph.personas?.get(protagonistId);
     const asPersona=name=>targetGraph.resolvePersonaId?.(name,messageId);
     const profileProse=sourceText ? turnEvidence(sourceText,messageId).prose : '';
     const acceptedProfiles=targetGraph.applyStoryProfiles({
-        floor:messageId,prose:profileProse,roster:deltaContext,patches:payload.profilePatches,skip:isFilteredCardTitle
+        floor:messageId,prose:profileProse,roster:deltaContext,patches:payload.profilePatches,skip:isFilteredCardTitle,onNewNpc
     });
     let profileUpdatedCount=acceptedProfiles.length;
     if (normalizedFacts.length && targetGraph.projectProfileChanges && sourceText) {

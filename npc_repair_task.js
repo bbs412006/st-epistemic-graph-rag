@@ -18,6 +18,7 @@ import { drainDeferredAutoJudge } from './judge_queue.js';
 import { applyNpcRepair, buildNpcRepairPrompt, chooseNpcRepairSources, decodeNpcRepair, npcRepairRules } from './npc_repair.js';
 import { changedMemorySource, readBackfillBook } from './backfill_inspection.js';
 import { retireBackfillEvents } from './backfill_stage.js';
+import { seedBackfillNpcsLocally } from './profile_tasks.js';
 
 export async function startNpcRepair(npcId, mode='smart') {
     if (archiveState.backfillJob || jobState.turnTasks.size || rubyBusy(currentChatId()) || scoreState.recallJudgeJob) throw Error('请先结束当前记忆任务或分析');
@@ -72,10 +73,24 @@ export async function startNpcRepair(npcId, mode='smart') {
             await saveBackfill(checkpoint,staged);
         }
         if (!active()) throw Error('人物补缺来源或接口已变化');
+        if (getSettings().autoSeedProfileFromLore !== false &&
+            !graph.npcs.get(target)?.profile?.loreSeeded && !graph.npcs.get(target)?.profile?.loreEntryHash) {
+            const seedCheckpoint=captureBackfillBatch(getContext(),active,{profiles:true});
+            const seedStaged=await detachedBackfillGraph(seedCheckpoint);
+            const seeded=await seedBackfillNpcsLocally(seedStaged,getContext(),[target],{
+                watchLore:seedCheckpoint.watchLore,signal:controller?.signal
+            });
+            if (!active()) throw Error('人物补缺来源或接口已变化');
+            if (seeded>0) {
+                seedCheckpoint.check();
+                await saveBackfill(seedCheckpoint,seedStaged);
+                total.profiles=(total.profiles||0)+seeded;
+            }
+        }
         const sources=chooseNpcRepairSources(all,graph,target,mode);
         total.sources=sources.length;
         if(!sources.length) {
-            progress('「'+target+'」未找到候选来源；可尝试完整扫描或补充人物别名');
+            progress(total.profiles ? '「'+target+'」已从世界书补齐基础档案，未找到更多候选剧情来源' : '「'+target+'」未找到候选来源；可尝试完整扫描或补充人物别名');
             return total;
         }
         // Only fields empty at the start are in scope. An earlier batch may

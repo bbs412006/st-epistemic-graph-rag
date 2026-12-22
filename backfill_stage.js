@@ -31,7 +31,7 @@ export function retireBackfillEvents(staged, ids) {
     staged.invalidateChaptersByFactIds(removed);
 }
 
-export async function stageBackfill(staged, decoded, {rows,sources,obsolete,approved,autoCommitments,signal,active}) {
+export async function stageBackfill(staged, decoded, {rows,sources,obsolete,approved,autoCommitments,signal,active,onNewNpcs=null}) {
     const vectorIds = new Set();
     const preservedCoreIds = new Set();
     const preservedCoreByContent = new Set();
@@ -89,11 +89,13 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         const prose=sourceProse(source,event);
         if (!prose) return 0;
         const roster=item.event.participants || [];
+        let seeded=0;
         const explicit=staged.applyStoryProfiles({
-            floor,prose,roster,patches:item.profilePatches,originEvent:event.id
+            floor,prose,roster,patches:item.profilePatches,originEvent:event.id,
+            onNewNpc: onNewNpcs ? (npcId => { seeded += Number(onNewNpcs([npcId], floor, event.id)) || 0; }) : null
         });
         const count=facts.length ? staged.projectProfileChanges(facts,floor,prose,explicit,event.id) : 0;
-        return explicit.length+count;
+        return seeded+explicit.length+count;
     }
     for (const item of decoded) {
         const id = item.event.id;
@@ -108,9 +110,14 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
                 if (prior?.sourceDeleted) retireBackfillEvents(staged, new Set([id]));
                 const receipt = item.event.backfill;
                 if (!item.skippedCount && (receipt.noNewFacts || item.profilePatches?.length)) {
+                    const beforeZero = onNewNpcs ? new Set(staged.npcs.keys()) : null;
                     for (const name of new Set([...item.event.participants,...(item.event.trackedNpcs||[])])) {
                         if (item.event.trackedNpcs?.length && !item.event.trackedNpcs.includes(name)) continue;
                         if (item.event.trackedNpcs?.includes(name) && !staged.isContextualAlias(name)) staged.ensureNpc(name);
+                    }
+                    if (onNewNpcs && beforeZero) {
+                        const created = [...staged.npcs.keys()].filter(nid => !beforeZero.has(nid));
+                        if (created.length) profiles += Number(onNewNpcs(created, item.event.messageId, id)) || 0;
                     }
                     staged.recordIntroductions(item.event,sourceProse(source,item.event),item);
                     const added=project(item,source,item.event,[]);
@@ -142,8 +149,13 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         const previous = staged.events.has(id) ? staged.serialize({ binaryEmbeddings: true }) : null;
         item.event.backfill.usable = true;
         const merged = mergeBackfillItem(staged, item, rows, source.text);
-        const refused = await staged.ingestEvent(merged,{signal,skipEmbedding:true,identityProse:sourceProse(source,item.event)});
+        let seededInIngest = 0;
+        const refused = await staged.ingestEvent(merged,{
+            signal,skipEmbedding:true,identityProse:sourceProse(source,item.event),
+            onNewNpcs: onNewNpcs ? ((ids, ev) => { seededInIngest += Number(onNewNpcs(ids, ev.messageId, ev.id)) || 0; }) : null
+        });
         if (!active()) return null;
+        profiles += seededInIngest;
         for (const fact of merged.facts) vectorIds.add(fact.id);
         for (const grant of merged.epistemicGrants) vectorIds.add(grant.factId);
         if (autoCommitments && merged.commitmentChanges?.length) applyBackfillCommitments(staged,merged);

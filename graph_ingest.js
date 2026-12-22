@@ -347,6 +347,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         }
     }
 
+    const beforeNpcs = new Set(targetGraph.npcs.keys());
     const identityProse = options.personaParts?.length > 1
         ? options.personaParts.map(part=>part.evidence || '') : single?.evidence ?? turnEvidence(sourceText,messageId).prose;
     const refused = await targetGraph.ingestEvent({
@@ -385,6 +386,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         // Interactive turns commit source evidence before contacting embeddings.
         skipEmbedding,
         afterSegment: options.afterSegment,
+        onNewNpcs: options.onNewNpcs,
         signal: options.signal,
         retainedAuthorEdits,
         ...(routed && {factSlots:{positions,total:original.facts.length}}),
@@ -449,6 +451,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     const {profileUpdatedCount,relationUpdatedCount,profileProse}=applyTurnRoles(targetGraph,messageId,{
         payload, normalizedFacts, sourceText, turnEvidence, player, rawChat, deltaContext, isFilteredCardTitle,
         idMap, eventId, parts:options.roleParts || options.personaParts,
+        onNewNpc: options.onNewNpcs ? (id => options.onNewNpcs([id], events.get(eventId))) : null
     });
     let commitmentUpdatedCount = 0;
     for (const {i,changes,prose,ids} of commitments) {
@@ -499,6 +502,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         options.report.eventId = eventId;
         options.report.storyTime = eventStoryTime;
         options.report.participants = cleanedParticipants.filter(p => typeof p === 'string' && p.trim());
+        options.report.createdNpcs = [...targetGraph.npcs.keys()].filter(id => !beforeNpcs.has(id));
         options.report.factSamples = normalizedFacts.slice(0, 3).map(f => f?.content).filter(Boolean);
         if (promotedAliases.length) options.report.promotedAliases = promotedAliases;
         if (profileUpdatedCount > 0) options.report.profileUpdatedCount = (options.report.profileUpdatedCount || 0) + profileUpdatedCount;

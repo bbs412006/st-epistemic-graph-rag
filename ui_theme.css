@@ -116,6 +116,7 @@
     --egm-elevation:0 14px 42px #0004,0 4px 14px #0002;
     --egm-memory-start:21%; --egm-memory-end:5%;
     --egm-done-start:34%; --egm-done-end:10%;
+    --egm-block-gap:10px; --egm-inner-gap:8px; --egm-row-gap:6px; --egm-card-pad:10px 12px;
     color-scheme:dark;
 }
 :is(#eg-memory-panel, #eg_panel_root):is([data-ui-theme="paper-light"], [data-host-light="true"][data-ui-theme="auto"]) {
@@ -171,7 +172,7 @@
     -webkit-appearance:none; appearance:none;
     background:var(--egm-field) !important; border:1px solid var(--egm-outline) !important;
     box-shadow:none; border-radius:9px; min-width:0; max-width:100%; color:var(--egm-ink) !important;
-    margin:0; padding:7px 10px; font-size:13px; line-height:1.55; caret-color:var(--egm-accent);
+    margin:0; padding:5px 9px; font-size:13px; line-height:1.45; caret-color:var(--egm-accent);
 }
 #eg-memory-panel :is(input,textarea)::placeholder { color:var(--egm-muted); opacity:.92 }
 #eg-memory-panel input[type="number"] { -moz-appearance:textfield; appearance:textfield }
@@ -185,7 +186,7 @@
     display:inline-flex; align-items:center; justify-content:center; gap:5px;
     color:var(--egm-ink) !important; background:var(--egm-field) !important;
     border:1px solid var(--egm-outline) !important; border-radius:8px;
-    line-height:1.4; font-size:12.5px; text-shadow:none; box-shadow:none;
+    line-height:1.35; font-size:12.5px; text-shadow:none; box-shadow:none;
     max-width:100%; transition:background-color .15s, border-color .15s, box-shadow .15s;
 }
 #eg-memory-panel .menu_button:not(.egm-btn-lg) { white-space:normal; overflow-wrap:anywhere; min-width:0 }
@@ -235,12 +236,15 @@
 }
 #eg-memory-panel :where(.egm-settings-card,.egm-api,.egm-progress-card,.egm-rel-editor,.egm-radio-card) {
     background:var(--egm-glass); border:1px solid var(--egm-line); border-radius:11px;
-    color:var(--egm-ink); min-width:0; padding:12px;
+    color:var(--egm-ink); min-width:0; gap:var(--egm-inner-gap); padding:var(--egm-card-pad);
 }
-#eg-memory-panel .egm-section-title { color:var(--egm-ink); letter-spacing:.02em; font-size:14px; font-weight:700 }
+#eg-memory-panel .egm-section-title {
+    display:inline-flex; align-items:center; gap:6px;
+    color:var(--egm-ink); letter-spacing:.02em; font-size:14px; line-height:1.35; font-weight:700;
+}
 #eg-memory-panel .egm-radio-card.is-selected { background:var(--egm-selected); border-color:var(--egm-accent) }
 #eg-memory-panel .egm-body { flex:1 1 auto; padding:12px 17px 18px 14px; scroll-padding:10px }
-#eg-memory-panel .egm-tabpanel { grid-template-columns:minmax(0,1fr); min-width:0; gap:10px }
+#eg-memory-panel .egm-tabpanel { grid-template-columns:minmax(0,1fr); min-width:0; gap:var(--egm-block-gap) }
 #eg-memory-panel .egm-tabpanel[hidden] { display:none !important }
 #eg-memory-panel [data-memory-kind] {
     --egm-kind-ink:var(--egm-kind);
@@ -259,27 +263,27 @@
 }
 #eg-memory-panel .egm-memory-kind {
     display:inline-flex; align-items:center; gap:4px; padding:2px 7px;
-    font-size:11.5px; font-weight:500; line-height:1.55;
+    font-size:11.5px; font-weight:500; line-height:1.35;
 }
 #eg-memory-panel .egm-memory-kind .egm-ico { font-size:13px; stroke-width:1.9 }
 #eg-memory-panel .egm-follow-stamp { color:var(--egm-settled) }
 #eg-memory-panel .egm-bridge-banner {
-    display:flex; flex-direction:column; gap:8px; min-width:0;
-    margin:0 0 10px; padding:0; border:0; background:none; overflow-wrap:anywhere;
+    display:flex; flex-direction:column; gap:var(--egm-inner-gap); min-width:0;
+    margin:0 0 var(--egm-block-gap); padding:0; border:0; background:none; overflow-wrap:anywhere;
 }
 #eg-memory-panel .egm-bridge-banner:empty { display:none }
 #eg-memory-panel .egm-banner-row {
     display:flex; align-items:center; justify-content:space-between; gap:8px 10px; flex-wrap:wrap;
-    min-width:0; padding:8px 10px 8px 12px; border-radius:11px;
-    font-size:12.5px; line-height:1.5; color:var(--egm-ink);
+    min-width:0; min-height:0; padding:6px 10px 6px 12px; border-radius:11px;
+    font-size:12.5px; line-height:1.45; color:var(--egm-ink);
     background:var(--egm-glass); border:1px solid var(--egm-line);
 }
 #eg-memory-panel .egm-banner-row > span:not(.egm-banner-status) { flex:1 1 180px; min-width:0 }
 #eg-memory-panel .egm-banner-row > button,
 #eg-memory-panel .egm-banner-row > .egm-actions { flex:none }
 #eg-memory-panel .egm-banner-row.is-flow:not(.is-warn) {
-    padding:4px 6px 4px 12px; min-height:34px; border-radius:10px;
-    color:var(--egm-sub);
+    padding:5px 6px 5px 12px; min-height:0; border-radius:10px;
+    color:var(--egm-sub); line-height:1.4;
     background:color-mix(in srgb,var(--egm-layer) 56%,var(--egm-panel-bg));
     border-color:color-mix(in srgb,var(--egm-line) 82%,transparent);
 }
@@ -408,7 +412,7 @@
 }
 #eg-memory-panel .egm-tabs .egm-tab {
     position:relative;min-width:0;display:inline-flex;align-items:center;justify-content:center;gap:0;
-    color:var(--egm-sub);font-size:13px;line-height:1.4;font-weight:400;letter-spacing:.045em;
+    color:var(--egm-sub);font-size:13px;line-height:1;font-weight:400;letter-spacing:.045em;
     padding:0;background:none;border:0;border-radius:0;box-shadow:none;opacity:1;white-space:nowrap;
 }
 #eg-memory-panel .egm-tabs .egm-tab.is-active {
@@ -432,7 +436,7 @@
 }
 #eg-memory-panel .egm-notice:not(:empty) {
     flex:1;max-width:none;max-height:20vh;overflow:auto;overscroll-behavior:contain;
-    font-size:12.5px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;
+    font-size:12.5px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;
 }
 #eg-memory-panel .egm-notice[data-kind="ok"] {color:var(--egm-ok)}
 #eg-memory-panel .egm-notice[data-kind="warn"] {color:var(--egm-warn)}
@@ -457,7 +461,10 @@
     #eg-memory-panel .egm-quick-tools {gap:2px}
     #eg-memory-panel .egm-quick-tools :is(.egm-icon-btn,.egm-close) {width:29px;min-width:29px;height:29px;font-size:16px}
     #eg-memory-panel .egm-harbor {mask-image:linear-gradient(90deg,transparent 58%,black 64%,black 72%,transparent 85%)}
-    #eg-memory-panel .egm-body {padding-inline:11px 16px}
+    #eg-memory-panel .egm-body {
+        --egm-block-gap:8px; --egm-inner-gap:7px; --egm-row-gap:5px; --egm-card-pad:9px 10px;
+        padding-inline:11px 16px;
+    }
     #eg-memory-panel .egm-tabs {padding-inline:4px}
     #eg-memory-panel .egm-subtitle {max-width:151px;gap:5px}
 }
@@ -502,7 +509,7 @@
 #eg-memory-panel .egm-theme-pop-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
 #eg-memory-panel .egm-theme-chip {
     display:flex;align-items:center;justify-content:flex-start;gap:7px;min-width:0;
-    font-size:12.5px;padding:9px;color:var(--egm-ink);background:var(--egm-field);
+    font-size:12.5px;padding:8px 9px;line-height:1.35;color:var(--egm-ink);background:var(--egm-field);
     border:1px solid var(--egm-line);border-radius:9px;white-space:nowrap;
 }
 #eg-memory-panel .egm-theme-chip .egm-ico {margin-left:auto;opacity:0;font-size:15px}
@@ -520,14 +527,14 @@
 #eg-memory-panel .egm-theme-chip .egm-theme-dot::after {content:none}
 :is(#eg-memory-panel,#eg_panel_root) .egm-confirm {width:min(376px,calc(100vw - 40px))}
 :is(#eg-memory-panel,#eg_panel_root) .egm-confirm-quote {
-    margin-top:14px;padding:10px;border-radius:8px;background:var(--egm-field);
+    margin-top:12px;padding:10px;border-radius:8px;background:var(--egm-field);
     border:1px solid var(--egm-line);white-space:pre-wrap;font-size:14px;max-height:26dvh;overflow:auto;
 }
-:is(#eg-memory-panel,#eg_panel_root) .egm-confirm p {margin:12px 0 16px;white-space:pre-wrap;line-height:1.7;color:var(--egm-sub)}
-:is(#eg-memory-panel,#eg_panel_root) .egm-confirm-actions {display:flex;gap:9px}
+:is(#eg-memory-panel,#eg_panel_root) .egm-confirm p {margin:10px 0 14px;white-space:pre-wrap;line-height:1.65;color:var(--egm-sub)}
+:is(#eg-memory-panel,#eg_panel_root) .egm-confirm-actions {display:flex;gap:8px}
 :is(#eg-memory-panel,#eg_panel_root) .egm-confirm-actions button.menu_button {
     display:flex;justify-content:center;align-items:center;min-width:0;flex:1;margin:0;
-    padding:7px 10px;min-height:38px;border-radius:9px;font-size:13px;cursor:pointer;
+    padding:6px 10px;min-height:34px;line-height:1.35;border-radius:9px;font-size:13px;cursor:pointer;
 }
 @media(max-width:540px){
     #eg-memory-panel :is(.egm-theme-sheet, .egm-rel-editor) {

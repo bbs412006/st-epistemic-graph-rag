@@ -39,7 +39,7 @@ import { startBackfill, stopMemoryJob } from './backfill_tasks.js';
 import { startNpcRepair } from './npc_repair_task.js';
 import { currentRelations, listNpcThreads, personaDetails, relationView } from './persona_link.js';
 import { beginManualJob, finishManualJob, manualTask, notifyTurnWaiters, resetTurnQueue, rubyBusy } from './turn_lifecycle.js';
-import { consolidateChapters, syncNpcProfileFromLore } from './profile_tasks.js';
+import { applyLoreSeedToNpc, consolidateChapters, prepareTurnLoreSeeds, syncNpcProfileFromLore } from './profile_tasks.js';
 import { floorIdentity } from './branch_sync.js';
 import { bindLegacyVectors, reindexVectors } from './vector_tasks.js';
 import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
@@ -185,7 +185,7 @@ export const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'vectorWaitMode', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'autoSeedProfileFromLore', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2', 'llmRerank', 'llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore'];
+        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'vectorWaitMode', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2', 'llmRerank', 'llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore'];
         if (patch.enabled === false) abortActiveRerank();
         if (patch.llmRerank === false && s.llmRerank) promptState.rerankLruCache?.clear();
         if (patch.enabled === false) pauseRealtimeBuild();
@@ -1082,9 +1082,35 @@ export const wandActions = {
     async addNpc(name) {
         const chatId = currentChatId();
         if (!chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) throw Error('请先打开聊天并结束记忆任务');
+        const cleanName = typeof name === 'string' ? name.trim() : '';
+        let preloadedLore = null;
+        if (cleanName && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
+            const resolvedBefore = graph.resolveNpcId(cleanName);
+            if (!graph.npcs.has(resolvedBefore)) {
+                try {
+                    preloadedLore = await prepareTurnLoreSeeds(getContext(), chatId, [cleanName], {
+                        floorIndex: null,
+                        encounterText: '',
+                        allowLlm: true,
+                        allowExcluded: true,
+                        targetGraph: graph
+                    });
+                } catch (err) {
+                    log('新增角色世界书预拉取失败，继续登记角色:', cleanName, err?.message || err);
+                }
+            }
+        }
         return enqueueGraphWrite(chatId, async()=>{
+            if (currentChatId() !== chatId || storeState.activeGraphChatId !== chatId || archiveState.backfillJob) {
+                throw Error('请先打开聊天并结束记忆任务');
+            }
+            const resolvedBefore = graph.resolveNpcId(name);
+            const existed = graph.npcs.has(resolvedBefore);
             const id=graph.addTrackedNpc(name);
             if (!id) throw Error('角色添加失败');
+            if (!existed && preloadedLore) {
+                applyLoreSeedToNpc(graph, id, preloadedLore, { floor: null, recordRevision: false, chatId });
+            }
             await persistCurrentGraph(chatId);
             recordMemoryOp(chatId, { opType: 'npc_add', title: `新增跟踪角色 · ${id}`, summary: `已登记角色「${id}」` });
             uiHooks.updateStatus();

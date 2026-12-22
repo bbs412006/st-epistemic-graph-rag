@@ -146,13 +146,13 @@ test('智能补缺已完整的旧楼本地补齐遗漏当事人和档案，不�
     assert.equal(h.calls.length,0);
 });
 
-test('回填从精确匹配的角色书补静态字段，一轮只读取一次且不覆盖剧情',async()=>{
+test('回填从精确匹配的角色书优先补基础资料与本人专长，一轮只读取一次且允许剧情更新',async()=>{
     const h=await harness([user(),ai(intro+give)],{seed:true});
     h.ctx.characters[0].data.extensions={world:'人物'};
     let reads=0;
     h.ctx.loadWorldInfo=async()=>{reads++;return {entries:{
         1:{key:[a],comment:a,content:a+'\n职业：无效旧职业\n外貌：短发'},
-        2:{key:[b],comment:b,content:b+'\n职业：北港船长\n外貌：银发\n性格：开朗\n专长：透视'}
+        2:{key:[b],comment:b,content:b+'\n职业：北港船长\n外貌：银发\n性格：开朗\n专长：透视\n【阶段二】\n专长：读心'}
     }}};
     h.reply(()=>({items:[{source:0,...packet(),facts:[fact(give)]}]}));
     await h.ui.start('gap');
@@ -161,7 +161,9 @@ test('回填从精确匹配的角色书补静态字段，一轮只读取一次�
     assert.equal(h.g.getNpcProfile(a).role,'北港医生');
     assert.equal(h.g.getNpcProfile(b).role,'北港船长');
     assert.equal(h.g.getNpcProfile(b).publicTraits,'开朗');
-    assert.ok(!h.g.npcs.get(b).abilities?.length);
+    assert.deepEqual(h.g.npcs.get(b).abilities,['透视']);
+    assert.ok(!h.g.npcs.get(a)?.abilities?.length);
+    assert.ok(!h.g.npcs.get(c)?.abilities?.length);
     assert.equal(h.g.getNpcProfile(c).role,'');
 });
 

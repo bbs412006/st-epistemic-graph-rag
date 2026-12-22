@@ -134,6 +134,7 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
             tracked.add(resolved);
         }
     }
+    const priorNpcs = options.onNewNpcs ? new Set(graph.npcs.keys()) : null;
     if (tracked) {
         eventRecord.trackedNpcs = [...tracked].filter(id => !isPersonaReference(graph, id));
         for (const id of tracked) graph.ensureNpc(id);
@@ -290,6 +291,16 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
         }
         return true;
     });
+    if (options.onNewNpcs && priorNpcs) {
+        if (!explicitTracking) {
+            for (const g of grants) {
+                const resolved = typeof g?.npcId === 'string' ? graph.resolveNpcId(g.npcId, { contextNpcs: expandedParticipants }) : '';
+                if (resolved && canTrack(resolved) && !graph.findExcludedNpc(resolved)) graph.ensureNpc(resolved);
+            }
+        }
+        const createdIds = [...graph.npcs.keys()].filter(id => !priorNpcs.has(id));
+        if (createdIds.length) options.onNewNpcs(createdIds, eventRecord);
+    }
     if (scenes.length) {
         for (const [index, scene] of scenes.entries()) {
             const local = grants.filter(g => g.segmentIndex === index);

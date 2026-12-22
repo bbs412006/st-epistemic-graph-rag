@@ -10,5 +10,6 @@ export {identityTimeline} from '../character_identity.js';
 export {applyStoryBeliefs} from '../perspective_beliefs.js';
 export {applyNpcRelations} from '../role_turn.js';
 export * from '../profile_review.js';
-export {collectCharacterLoreEntries,matchLoreEntriesForNpc,localBackfillProfile,profileSettingSources} from '../lore_profile_sync.js';
+export {collectCharacterLoreEntries,matchLoreEntriesForNpc,localBackfillProfile,profileSettingSources,extractLocalLoreSeed} from '../lore_profile_sync.js';
+export {GROUP_TERMS,isGenericTitleAlias} from '../graph_primitives.js';
 export {reconcileRejectedPairs} from '../floor_evidence.js';

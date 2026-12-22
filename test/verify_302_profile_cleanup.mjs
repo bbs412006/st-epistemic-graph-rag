@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { setImmediate as tick } from 'node:timers/promises';
 import { bootHarness } from './host_fixture.mjs';
 import { LongTermEpistemicGraph as Graph } from '../long_term_graph_rag.js';
@@ -8,7 +9,7 @@ import { characterRules } from '../character_contract.js';
 
 const a = '沈星', b = '陆离', u = '林舟';
 
-test('小名/外号与角色专长位于角色档案栏内，档案无任何默认占位信息且移除角色心境与目标', async () => {
+test('小名/外号与角色专长位于角色档案栏内，档案无默认占位且合并删除/归档并移除世界书对齐开关', async () => {
     const chat = [{ is_user: true, name: u, mes: '你好。', swipe_id: 0 }];
     const h = await bootHarness({ chatId: 'profile-cleanup', chat, withBridge: false });
     const { uiSandbox, panel, graph: g, wandActions: ui, ctx } = h;
@@ -32,20 +33,24 @@ test('小名/外号与角色专长位于角色档案栏内，档案无任何默�
     assert.equal(g.roleStateLines, undefined);
     assert.doesNotMatch(characterRules(), /roleStates:\[/);
 
-    // 2. 小名/外号和角色专长在 npcProfileCard 内，不在 .egm-npc-meta 内
+    // 2. 不再有独立的 .egm-npc-meta 删除块；小名/外号、角色专长、移入背景、删除人物与合并角色均位于 npcProfileCard 内
     const card = panel.querySelector('[data-wb="npcProfileCard"]');
-    const metaBar = panel.querySelector('.egm-npc-meta');
     assert.ok(card);
-    assert.ok(metaBar);
+    assert.equal(panel.querySelector('.egm-npc-meta'), null, '角色删除/归档不应独立成一个块');
     const aliasesInput = card.querySelector('[data-wb="aliases"]');
     const abilitiesInput = card.querySelector('[data-wb="abilities"]');
     assert.ok(aliasesInput, '小名/外号应位于角色档案栏内');
     assert.ok(abilitiesInput, '角色专长应位于角色档案栏内');
-    assert.equal(metaBar.querySelector('[data-wb="aliases"]'), null);
-    assert.equal(metaBar.querySelector('[data-wb="abilities"]'), null);
-    assert.equal(metaBar.querySelector('[data-action="saveNpcMeta"]'), null);
-    assert.ok(metaBar.querySelector('[data-action="archiveNpc"]'));
-    assert.ok(metaBar.querySelector('[data-action="deleteNpc"]'));
+    assert.equal(panel.querySelector('[data-action="saveNpcMeta"]'), null);
+    assert.ok(card.querySelector('[data-action="archiveNpc"]'), '移入背景应位于角色档案卡内');
+    assert.ok(card.querySelector('[data-action="deleteNpc"]'), '删除人物应位于角色档案卡内');
+    assert.ok(card.querySelector('[data-wb="mergeRow"]'), '合并角色应位于角色档案卡内');
+
+    // 2b. 设置页不再暴露「世界书档案对齐」开关，saveConfig 也不允许关闭该行为
+    assert.equal(panel.querySelector('[data-config-field="autoSeedProfileFromLore"]'), null, '设置中不应再显示世界书档案对齐开关');
+    assert.doesNotMatch(panel.querySelector('[data-tabpanel="settings"]').textContent, /世界书档案对齐/);
+    await ui.saveConfig({ autoSeedProfileFromLore: false });
+    assert.equal(h.idxSandbox.getSettings().autoSeedProfileFromLore, true, 'saveConfig 不应允许关闭世界书档案对齐');
 
     // 3. 所有角色档案输入项没有任何 placeholder 默认示例，空角色无默认文案
     const profileControls = card.querySelectorAll('textarea[data-profile-field], input[data-wb="aliases"], input[data-wb="abilities"]');
@@ -101,6 +106,36 @@ test('小名/外号与角色专长位于角色档案栏内，档案无任何默�
     assert.equal(g.getNpcProfile(a).role, '雾港档案员');
     assert.deepEqual([...g.npcs.get(a).aliases], ['阿星']);
     assert.deepEqual([...g.npcs.get(a).abilities], ['辨音', '速记']);
+});
+
+test('旧版已持久化 autoSeedProfileFromLore=false 在启动时自动迁移为 true', async () => {
+    const h = await bootHarness({
+        chatId: 'migrate-lore-toggle',
+        chat: [{ is_user: true, name: u, mes: '你好。', swipe_id: 0 }],
+        settings: { autoSeedProfileFromLore: false },
+        withBridge: false
+    });
+    assert.equal(h.idxSandbox.getSettings().autoSeedProfileFromLore, true);
+});
+
+test('界面样式统一块间距变量、垂直居中与文字自适应块高且清理 .egm-npc-meta', () => {
+    const read = name => fs.readFileSync(new URL('../' + name, import.meta.url), 'utf8');
+    const themeCss = read('ui_theme.css');
+    const memCss = read('ui_memories.css');
+    const settingsCss = read('ui_settings.css');
+    const sectionsCss = read('ui_sections.css');
+    const baseCss = read('style.css');
+
+    assert.match(themeCss, /--egm-block-gap:\s*10px/);
+    assert.match(themeCss, /--egm-inner-gap:\s*8px/);
+    assert.match(themeCss, /--egm-row-gap:\s*6px/);
+    assert.match(themeCss, /--egm-card-pad:\s*10px 12px/);
+    assert.doesNotMatch(baseCss, /\.egm-npc-meta\b/, 'style.css 不应残留独立的 .egm-npc-meta 规则');
+    assert.match(memCss, /textarea\[data-profile-field\][^}]*min-height:\s*0/);
+    assert.match(memCss, /\.egm-memory-meta\.egm-memory-foot\s*\{[^}]*align-items:\s*center/);
+    assert.match(settingsCss, /--pref-row-height:\s*0\b/);
+    assert.match(settingsCss, /\[data-tabpanel="settings"\]\s*\{[^}]*gap:\s*var\(--egm-block-gap\)/);
+    assert.match(sectionsCss, /\.egm-ov-row\s*\{[^}]*min-height:\s*0/);
 });
 
 test('载入含旧版 roleStates 的存档（含 swipeBranches）平滑兼容且不丢失二阶知情与档案', async () => {

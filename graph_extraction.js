@@ -478,6 +478,7 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
         // the same deadline. Never enqueue another repair from a repair.
         const deadline = Date.now() + 105000;
         let appearingUnseeded = [], refusedGrantObjects = [];
+        const sharedLore = {};
         const extract = async (gaps) => {
             const patching = gaps.length > 0;
             job.start = nowMs();
@@ -495,6 +496,41 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
                     if (!noteStaleProse(getContext())) traceFlow('rejected', messageIndex);
                 }
                 return;
+            }
+            let preloadedLore = null;
+            if (!patching && active() && !getContext()?.chat?.[messageIndex]?.is_system &&
+                getSettings().enabled && getSettings().autoSeedProfileFromLore !== false &&
+                profileHooks.prepareTurnLoreSeeds) {
+                const candidates = [...new Set([
+                    ...collectPayloadNpcNames(parsed),
+                    ...peekInlineCandidateNpcs(rawAssistant, messageIndex, getContext()?.chat)
+                ])];
+                if (candidates.length) {
+                    const hasQueuedReply = messageIndex === 0 && [...buildState.silentExtractJobs.values()]
+                        .some(other => other !== job && other.chatId === chatId);
+                    try {
+                        preloadedLore = await profileHooks.prepareTurnLoreSeeds(getContext(), chatId, candidates, {
+                            floorIndex: messageIndex,
+                            encounterText: assistantProse,
+                            shared: sharedLore,
+                            allowLlm: !hasQueuedReply,
+                            signal,
+                            targetGraph: graph,
+                            canCommit: active,
+                            cardTitle: activeCardTitleForFilter(getContext())
+                        });
+                    } catch (err) {
+                        if (signal?.aborted) return;
+                        log('新角色建图前世界书预拉取失败，继续建图:', err?.message || err);
+                    }
+                    if (!active()) {
+                        if (!controller?.signal?.aborted && !signal?.aborted &&
+                            currentChatId() === chatId && storeState.activeGraphChatId === chatId && getSettings().enabled) {
+                            traceFlow('rejected', messageIndex);
+                        }
+                        return;
+                    }
+                }
             }
             return enqueueGraphWrite(chatId, async () => {
                 job.stage = 'write';
@@ -527,6 +563,15 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
                 const previous = realtimeEventAt(graph, messageIndex);
                 const supplement = previous?.partialDelta && matchesTurn(previous, source);
                 const apply = supplement ? parseAndApplyGraphMarkup : applyDeltaPayloadToGraph;
+                const seededDone = new Set();
+                const onNewNpcs = preloadedLore ? (ids => {
+                    for (const id of ids) {
+                        const r = profileHooks.applyLoreSeedToNpc?.(graph, id, preloadedLore, {
+                            floor: messageIndex, recordRevision: true, chatId
+                        });
+                        if (r?.applied && !r.hasStages && !r.needsLlm && (!r.partial || r.llmAttempted)) seededDone.add(id);
+                    }
+                }) : null;
                 const ok = patching ? await commitTurnRepair({
                     source,raw:rawAssistant,prose:assistantProse,gaps,parsed,report,canCommit:active,covered:exactCoveredFloors
                 }) : await apply(supplement ? rawAssistant : parsed, messageIndex, graph, {
@@ -535,7 +580,8 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
                     stamp: expectedStamp, rawChat: liveCtx.chat,
                     overrideCoveredFloors: exactCoveredFloors, reviewFilter:signature,
                     truncated: Boolean(parsed.incompleteExtraction), silent: true, source,
-                    cardTitle: activeCardTitleForFilter(liveCtx), sourceText: rawAssistant, report, canCommit:active
+                    cardTitle: activeCardTitleForFilter(liveCtx), sourceText: rawAssistant, report, canCommit:active,
+                    onNewNpcs
                 });
                 if (!ok) return;
                 let missing = [];
@@ -562,7 +608,10 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
                 traceFlow(report.partial ? 'partial' : patching ? (report.reviewGaps || report.refusedGrants ? 'preserved' : 'repaired'):'built',messageIndex,
                     {...reportCounts(report),...apiFlowFields(job.lastInfo),ms:Math.round(nowMs()-job.start),calls:job.callCount},report.partial);
                 report.diagnostics = turnDiagnostics(job,null,report);
-                appearingUnseeded.push(...profileHooks.collectUnseededParticipants(report.participants, graph));
+                const refusedIds = new Set((report.refusedGrantObjects || []).map(g => graph.resolveNpcId(g?.npcId)).filter(Boolean));
+                const touched = [...(report.participants || []), ...(report.createdNpcs || [])];
+                appearingUnseeded.push(...profileHooks.collectUnseededParticipants(touched, graph)
+                    .filter(id => !seededDone.has(id) || refusedIds.has(id)));
                 if (Array.isArray(report.refusedGrantObjects)) refusedGrantObjects.push(...report.refusedGrantObjects);
                 recordMarkupReport(chatId, messageIndex, report, patching ? '本轮局部补缺' : '后台静默建图');
                 // A display error must not request a second extraction of a saved turn.
@@ -598,7 +647,7 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
             }
             if (changedTurnConfig(job)) { await retireChangedConfig(); return; }
             if (active() && !getContext()?.chat?.[messageIndex]?.is_system && appearingUnseeded.length && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
-                const options = {expectedStamp, source, expectedProse:assistantProse, filter, refusedGrants:refusedGrantObjects};
+                const options = {expectedStamp, source, expectedProse:assistantProse, filter, refusedGrants:refusedGrantObjects, shared:sharedLore};
                 if (messageIndex === 0 && [...buildState.silentExtractJobs.values()].some(other=>other!==job && other.chatId===chatId)) {
                     profileHooks.enqueueNpcLoreProfileSync(chatId,appearingUnseeded,messageIndex,options);
                 } else await profileHooks.runTurnProfiles(chatId, appearingUnseeded, messageIndex, options, signal);
@@ -654,6 +703,41 @@ async function applyDeltaPayloadToGraph(payload,messageId,targetGraph=graph,opti
         currentStoryFilter,turnEvidence,inlineSignature,proseSignature,canReadRealtimeReply,looksLikeCardTitleLabel,
         skipEmbedding:targetGraph===graph && !!options.rawChat && targetGraph.embedder===embedder,log
     });
+}
+
+function collectPayloadNpcNames(payload) {
+    if (!payload || typeof payload !== 'object') return [];
+    const names = [];
+    const push = value => {
+        if (typeof value === 'string' && value.trim()) names.push(value.trim());
+    };
+    for (const list of [payload.present, payload.participants, payload.trackedNpcs]) {
+        if (Array.isArray(list)) for (const item of list) push(item);
+    }
+    for (const list of [payload.grants, payload.epistemicGrants]) {
+        if (Array.isArray(list)) for (const g of list) push(g?.npcId);
+    }
+    const patches = payload.profilePatches;
+    if (Array.isArray(patches)) {
+        for (const p of patches) push(p?.npc || p?.npcId || p?.name);
+    } else if (patches && typeof patches === 'object') {
+        for (const key of Object.keys(patches)) push(key);
+    }
+    return [...new Set(names)];
+}
+
+export function peekInlineCandidateNpcs(messageText, messageId = null, rawChat = null) {
+    if (!messageText || typeof messageText !== 'string' || (Number.isInteger(messageId) && rawChat?.[messageId]?.is_user)) return [];
+    const rejected = rawChat && Number.isInteger(messageId) ? buildState.staleInline.get(messageId) : null;
+    if (rejected?.has(inlineSignature(messageText))) return [];
+    const accepted = rejected ? messageText.replace(GRAPH_BLOCKS_RE, block =>
+        rejected.has(floorStamp({ mes: block })) ? '' : block) : messageText;
+    if (!GRAPH_OPEN_RE.test(accepted)) return [];
+    const cleanedText = visibleGraphMarkup(accepted, currentStoryFilter());
+    const { parts } = readTurnDeltas(cleanedText);
+    const names = [];
+    for (const part of parts) names.push(...collectPayloadNpcNames(part.payload));
+    return [...new Set(names)];
 }
 
 export async function parseAndApplyGraphMarkup(messageText, messageId, targetGraph = graph, options = {}) {

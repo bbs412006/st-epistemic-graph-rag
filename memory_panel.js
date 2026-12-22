@@ -1003,9 +1003,16 @@ function memoriesTabHtml() {
             <div class="egm-hint-text" data-wb="loreState"></div>
             <div class="egm-actions" data-wb="profileLocks"></div>
             <div class="egm-profile-preview" data-wb="profilePreview" aria-live="polite" hidden></div>
-            <div class="egm-actions">
+            <div class="egm-actions egm-profile-actions">
               <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="saveNpcProfile">保存档案</button>
               <button class="menu_button egm-btn-sm" type="button" data-action="seedNpcProfileFromLore" title="通过记忆分析接口读取角色世界书，未配置副模型时在本地处理。保留手动修订和剧情变化">从世界书同步</button>
+              <button class="menu_button egm-btn-sm" type="button" data-action="archiveNpc" title="移入背景区：不占活跃列表、不参与召回，保留历史随时可恢复">移入背景</button>
+              <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteNpc" title="删除当前角色及个人记忆，保留其他角色记忆">删除人物</button>
+            </div>
+            <div class="egm-npc-merge-row" data-wb="mergeRow" hidden>
+              <span class="egm-merge-label">将当前角色无损并入：</span>
+              <select class="text_pole egm-merge-select" data-wb="mergeTarget" aria-label="合并目标角色"></select>
+              <button class="menu_button egm-btn-sm" type="button" data-action="mergeNpc" title="把当前角色的事件、事实与认知边无损并入目标角色，非泛称原名自动收为别名">合并角色</button>
             </div>
             <details class="egm-profile-history" data-wb="profileHistoryBox" hidden>
               <summary>查看档案变更记录</summary>
@@ -1033,16 +1040,6 @@ function memoriesTabHtml() {
               <button class="menu_button egm-btn-sm" type="button" data-action="consolidateNpcChapters" title="通过记忆分析接口整理角色已知的早期记忆，未配置副模型时在本地处理">${egIcon('star')}结晶旧记忆</button>
             </div>
             <div class="egm-cmt-list" data-wb="npcChaptersList"></div>
-          </div>
-
-          <div class="egm-npc-meta">
-            <button class="menu_button egm-btn-sm" type="button" data-action="archiveNpc" title="移入背景区：不占活跃列表、不参与召回，保留历史随时可恢复">移入背景</button>
-            <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteNpc" title="删除当前角色及个人记忆，保留其他角色记忆">删除人物</button>
-          </div>
-          <div class="egm-npc-merge-row" data-wb="mergeRow" hidden>
-            <span class="egm-merge-label">将当前角色无损并入：</span>
-            <select class="text_pole egm-merge-select" data-wb="mergeTarget" aria-label="合并目标角色"></select>
-            <button class="menu_button egm-btn-sm" type="button" data-action="mergeNpc" title="把当前角色的事件、事实与认知边无损并入目标角色，非泛称原名自动收为别名">合并角色</button>
           </div>
 
           <div class="egm-settings-card" data-wb="npcRepair">
@@ -1148,7 +1145,7 @@ function backfillTabHtml(state = {}) {
           <input type="radio" name="egm-mode" value="gap" ${mode === 'gap' ? 'checked' : ''}>
           <div class="egm-radio-body">
             <strong>智能补缺（推荐）</strong>
-            <span>优先用回复原文补缺，包括最近楼层和可核验的折叠楼，原文缺失时再用归档。用户输入不单独回填。开启「世界书档案对齐」后，待补 0 楼也会核对角色档案，必要时分批调用记忆分析接口。</span>
+            <span>优先用回复原文补缺，包括最近楼层和可核验的折叠楼，原文缺失时再用归档。用户输入不单独回填。待补 0 楼也会自动核对角色档案与世界书，必要时分批调用记忆分析接口。</span>
           </div>
         </label>
         <label class="egm-radio-card ${mode === 'book' ? 'is-selected' : ''}">
@@ -1639,10 +1636,6 @@ function settingsTabHtml(state = {}) {
             <option value="inline" ${s.realtimeBuildMode === 'inline' ? 'selected' : ''} data-description="主模型随回复建图，哈罗本地校验。漏项保留供智能补缺，不发起后台建图请求。" data-icon="edit">主模型内联</option>
           </select>
         </div>
-        <label class="egm-pref-row" title="自动建档会调用记忆分析接口，手动修订和主动清空受保护">
-          <span>世界书档案对齐<small>登场时核对设定。智能补缺会将相关原文和角色设定发给记忆分析接口补档</small></span>
-          <input type="checkbox" data-config-field="autoSeedProfileFromLore" ${s.autoSeedProfileFromLore !== false ? 'checked' : ''}>
-        </label>
         <label class="egm-pref-row">
           <span>自动跟进约定<small>根据角色已知的进展更新</small></span>
           <input type="checkbox" data-config-field="autoCommitments" ${s.autoCommitments !== false ? 'checked' : ''}>
@@ -2355,7 +2348,10 @@ function renderProfileEditor(panel, profile, chatId, npcId, meta = null) {
             if (event?.target?.dataset?.profileField) editor.fit?.(event.target);
             readProfileEdits(card, editor);
         });
-        card.addEventListener('change', () => readProfileEdits(card, editor));
+        card.addEventListener('change', event => {
+            if (event?.target?.dataset?.wb === 'mergeTarget') return;
+            readProfileEdits(card, editor);
+        });
         bindProfileSizing(card, editor);
         card.querySelector('[data-wb="profileHistoryMore"]')?.addEventListener('click', () => {
             editor.limit += 20;
@@ -3230,7 +3226,6 @@ async function saveSettingsFromPanel(sourceEl = null) {
     const autoJudgeRecallEl = panel.querySelector('[data-config-field="autoJudgeRecall"]');
     const autoApplyJudgeFeedbackEl = panel.querySelector('[data-config-field="autoApplyJudgeFeedback"]');
     const realtimeBuildModeEl = panel.querySelector('[data-config-field="realtimeBuildMode"]');
-    const autoSeedProfileEl = panel.querySelector('[data-config-field="autoSeedProfileFromLore"]');
 
     const patch = {
         speakerMode,
@@ -3251,8 +3246,7 @@ async function saveSettingsFromPanel(sourceEl = null) {
         skipRefusedSources,
         ...(autoJudgeRecallEl ? { autoJudgeRecall: Boolean(autoJudgeRecallEl.checked) } : {}),
         ...(autoApplyJudgeFeedbackEl ? { autoApplyJudgeFeedback: Boolean(autoApplyJudgeFeedbackEl.checked) } : {}),
-        ...(realtimeBuildModeEl ? { realtimeBuildMode: realtimeBuildModeEl.value || 'hybrid' } : {}),
-        ...(autoSeedProfileEl ? { autoSeedProfileFromLore: Boolean(autoSeedProfileEl.checked) } : {})
+        ...(realtimeBuildModeEl ? { realtimeBuildMode: realtimeBuildModeEl.value || 'hybrid' } : {})
     };
     const backfillBatchEl = panel.querySelector('[data-config-field="backfillBatchTokens"]');
     if (backfillBatchEl) {
@@ -7276,7 +7270,6 @@ function refreshPanel(panel, state) {
     syncField('autoHideFabWithTransam', s.autoHideFabWithTransam !== false, true);
     syncField('skipRefusedSources', Boolean(s.skipRefusedSources), true);
     syncField('realtimeBuildMode', ['hybrid', 'background', 'inline'].includes(s.realtimeBuildMode) ? s.realtimeBuildMode : 'hybrid');
-    syncField('autoSeedProfileFromLore', s.autoSeedProfileFromLore !== false, true);
     syncField('includeTags', s.includeTags || '');
     syncField('includeRegex', s.includeRegex || '');
     syncField('excludeTags', s.excludeTags || '');

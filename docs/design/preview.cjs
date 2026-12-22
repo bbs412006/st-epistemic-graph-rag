@@ -165,12 +165,16 @@ function measure(panel, info) {
         elRail.classList.remove('is-grabbing');
         return {rest,drag};
     };
+    const bodyCs = getComputedStyle(el('.egm-body'));
+    const spacing = Object.fromEntries(['block-gap','inner-gap','row-gap','card-pad'].map(k =>
+        [k, bodyCs.getPropertyValue('--egm-'+k).trim()]));
     return {
         ...info, themePrefix:'--egm-', themes, auto, semantic, classification, gradients, cardAngle,
         typography:{
             title:style('.egm-title',type), version:style('.egm-version',type),
             memory:style('.egm-memory-text',type), meta:style('.egm-memory-meta',type),
         },
+        spacing,
         controls:{
             role:style('.egm-npc-pill',dims),
             card:style('.egm-memory-card','borderRadius padding gap'),
@@ -314,7 +318,7 @@ async function verifyFlow(browser) {
     try {
         const tokens=await verify(browser,output,390);
         const compact=await verify(browser,output,320);
-        tokens.compact = {viewport:compact.viewport,typography:compact.typography,controls:compact.controls};
+        tokens.compact = {viewport:compact.viewport,typography:compact.typography,spacing:compact.spacing,controls:compact.controls};
         await verify(browser,output,1024);
         await verifyFlow(browser);
         const file=path.join(__dirname,'design-tokens.json');

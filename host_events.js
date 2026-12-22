@@ -27,13 +27,15 @@ import { initFloorSwipeMap, observeChatRemovals, reconcileFloors } from './branc
 import { matchesTurn, realtimeEventAt } from './turn_identity.js';
 import { handleBranchEvent, handleChatChange } from './branch_events.js';
 import { reviseSelectedTurn } from './branch_revision.js';
-import { enqueueSilentTurnExtraction, parseAndApplyGraphMarkup } from './graph_extraction.js';
-import { collectUnseededParticipants, enqueueNpcLoreProfileSync, recheckRecentProfiles } from './profile_tasks.js';
+import { enqueueSilentTurnExtraction, parseAndApplyGraphMarkup, peekInlineCandidateNpcs } from './graph_extraction.js';
+import { applyLoreSeedToNpc, collectUnseededParticipants, enqueueNpcLoreProfileSync, prepareTurnLoreSeeds, recheckRecentProfiles } from './profile_tasks.js';
 import { syncGhostHiddenFloors } from './ghost_tasks.js';
 
 export async function registerHostEvents() {
     try {
         console.log(MODULE, 'jQuery ready，开始初始化');
+        const bootSettings = getSettings();
+        if (bootSettings.autoSeedProfileFromLore === false) bootSettings.autoSeedProfileFromLore = true;
         try { ensureDisplayHideRegex(getContext()); } catch (err) { log('自动注册显示正则失败:', err); }
         syncHaroBridgeState();
         globalThis.addEventListener?.('transam:ruby-settled', ({detail}) => {
@@ -265,6 +267,27 @@ export async function registerHostEvents() {
                 const pending = pendingSilentTurn(ctx, messageIndex);
                 if (!pending) forgetPendingTurn(messageIndex);
                 buildState.failedSilentJobs.delete(`${chatId}:${messageIndex}`);
+                const sharedLore = {};
+                const seededDone = new Set();
+                let preloadedLore = null;
+                if (!pending && !msg.is_system && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
+                    const inlineCandidates = peekInlineCandidateNpcs(messageText, messageIndex, ctx.chat);
+                    if (inlineCandidates.length) {
+                        try {
+                            preloadedLore = await prepareTurnLoreSeeds(ctx, chatId, inlineCandidates, {
+                                floorIndex: messageIndex,
+                                encounterText: receipt.prose,
+                                shared: sharedLore,
+                                allowLlm: !opening,
+                                targetGraph: graph,
+                                canCommit,
+                                cardTitle: activeCardTitleForFilter(ctx)
+                            });
+                        } catch (err) {
+                            log('新角色建图前世界书预拉取失败，继续建图:', err?.message || err);
+                        }
+                    }
+                }
                 await enqueueGraphWrite(chatId, async () => {
                     if (!canCommit()) {
                         if (currentChatId() === chatId && storeState.activeGraphChatId === chatId && getSettings().enabled) traceFlow('rejected', messageIndex);
@@ -297,9 +320,18 @@ export async function registerHostEvents() {
                             continuing, replacing:replacing || opening
                         });
                         changed ||= revision.changed;
+                        const onNewNpcs = preloadedLore ? (ids => {
+                            for (const id of ids) {
+                                const r = applyLoreSeedToNpc(graph, id, preloadedLore, {
+                                    floor: messageIndex, recordRevision: true, chatId
+                                });
+                                if (r?.changed) changed = true;
+                                if (r?.applied && !r.hasStages && !r.needsLlm && (!r.partial || r.llmAttempted)) seededDone.add(id);
+                            }
+                        }) : null;
                         changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, {
                             canCommit, stamp: msgStamp, rawChat: liveCtx?.chat || ctx.chat, cardTitle: activeCardTitleForFilter(liveCtx || ctx),
-                            keepVerifiedRecalls:continuing, report: markupReport
+                            keepVerifiedRecalls:continuing, report: markupReport, onNewNpcs
                         }) || changed;
                     }
                     if (!canCommit()) {
@@ -310,9 +342,11 @@ export async function registerHostEvents() {
                     const evidence = graph.floorEvidence?.(messageIndex);
                     if (evidence?.gap) traceFlow(evidence.reason,messageIndex,{facts:evidence.facts,grants:evidence.held},true);
                     const liveSettings = getSettings();
-                    // 修复 #12：按本楼实际登场参与者（participants）触发世界书建档，避免场外 trackedNpcs 提前建档或跳过已回填角色
-                    appearingUnseededNpcs = collectUnseededParticipants(markupReport.participants, graph);
                     refusedGrantObjects = Array.isArray(markupReport.refusedGrantObjects) ? markupReport.refusedGrantObjects : [];
+                    const refusedIds = new Set(refusedGrantObjects.map(g => graph.resolveNpcId(g?.npcId)).filter(Boolean));
+                    const touchedNpcs = [...(markupReport.participants || []), ...(markupReport.createdNpcs || [])];
+                    appearingUnseededNpcs = collectUnseededParticipants(touchedNpcs, graph)
+                        .filter(id => !seededDone.has(id) || refusedIds.has(id));
                     const hasSubApi = (liveSettings.summaryApi?.mode || 'tavern') !== 'tavern';
                     const bMode = ['hybrid', 'background', 'inline'].includes(liveSettings.realtimeBuildMode) ? liveSettings.realtimeBuildMode : 'hybrid';
                     // 修复 #7：若回复已含合法内联 <ta_graph_delta>（如三红输出），background 模式下也不再重复触发后台静默抽取
@@ -384,7 +418,7 @@ export async function registerHostEvents() {
                 }
                 const seedFirst = refusedGrantObjects.length > 0;
                 if (!msg.is_system && (seedFirst || !needSilentFallback) && appearingUnseededNpcs.length && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
-                    const options = {expectedStamp:msgStamp, source, expectedProse:receipt.prose, filter, refusedGrants:refusedGrantObjects};
+                    const options = {expectedStamp:msgStamp, source, expectedProse:receipt.prose, filter, refusedGrants:refusedGrantObjects, shared:sharedLore};
                     if (opening) batch.profiles.push({ids:appearingUnseededNpcs, options});
                     else enqueueNpcLoreProfileSync(chatId, appearingUnseededNpcs, messageIndex, options);
                 }

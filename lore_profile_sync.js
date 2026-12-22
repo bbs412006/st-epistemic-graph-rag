@@ -89,22 +89,28 @@ export async function collectCharacterLoreEntries(ctx, { excludeBooks = [], watc
     const charObj = (chid !== undefined && chid !== null && Array.isArray(ctx.characters))
         ? ctx.characters[chid]
         : null;
-    if (!charObj) return [];
 
     const bookNames = new Set();
-    const primaryWorld = String(charObj?.data?.extensions?.world || '').trim();
-    if (primaryWorld && !excluded.has(primaryWorld)) bookNames.add(primaryWorld);
+    const addBook = (name) => {
+        const bn = String(name || '').trim();
+        if (bn && !excluded.has(bn)) bookNames.add(bn);
+    };
+    addBook(charObj?.data?.extensions?.world);
 
     const charAvatar = String(charObj?.avatar || '').trim();
     const charLoreList = ctx.world_info?.charLore || ctx.extensionSettings?.world_info?.charLore || [];
     if (charAvatar && Array.isArray(charLoreList)) {
         for (const item of charLoreList) {
             if (!item || (item.name !== charAvatar && item.name !== charAvatar.replace(/\.[^.]+$/u,''))) continue;
-            for (const extraName of (Array.isArray(item.extraBooks) ? item.extraBooks : [])) {
-                const bn = String(extraName || '').trim();
-                if (bn && !excluded.has(bn)) bookNames.add(bn);
-            }
+            for (const extraName of (Array.isArray(item.extraBooks) ? item.extraBooks : [])) addBook(extraName);
         }
+    }
+    addBook(ctx.chatMetadata?.world_info);
+    const globalBooks = ctx.world_info?.selected_world_info
+        || ctx.extensionSettings?.world_info?.selected_world_info
+        || (Array.isArray(globalThis.selected_world_info) ? globalThis.selected_world_info : []);
+    if (Array.isArray(globalBooks)) {
+        for (const name of globalBooks) addBook(name);
     }
 
     const collected = [];
@@ -160,7 +166,7 @@ export async function collectCharacterLoreEntries(ctx, { excludeBooks = [], watc
 /**
  * 针对单个刚登场的角色，从设定世界书中定向筛选最匹配的 1~3 条人物条目。
  */
-export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [], { maxEntries = 3, maxChars = 3200, matchNames = false } = {}) {
+export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [], { maxEntries = 3, maxChars = 3200, matchNames = true } = {}) {
     const cleanName = String(npcName || '').trim();
     if (!cleanName || !Array.isArray(entries) || !entries.length) {
         return { matched: [], combinedText: '', hash: '' };
@@ -297,7 +303,9 @@ function stripStageGatedLoreSections(rawText) {
 export function heuristicExtractProfileFromLore(npcName, combinedText) {
     const text = stripStageGatedLoreSections(combinedText);
     const out = {
+        identity: '',
         role: '',
+        affiliation: '',
         appearance: '',
         status: '',
         publicTraits: '',
@@ -373,6 +381,31 @@ export function localBackfillProfile(ctx,npcName,match) {
     return out;
 }
 
+export function extractLocalLoreSeed(ctx, npcName, aliases = [], entries = [], { allowAbilities = true, charName = '' } = {}) {
+    const cleanName = String(npcName || '').trim();
+    const match = matchLoreEntriesForNpc(entries, cleanName, aliases, { matchNames: true });
+    const userName = String(ctx?.name1 || '').trim();
+    const resolvedLoreText = resolveLorePlaceholders(match.combinedText, { userName, charName });
+    const extracted = heuristicExtractProfileFromLore(cleanName, resolvedLoreText);
+    const cardFields = localBackfillProfile(ctx, cleanName, match);
+    const fields = ['identity', 'role', 'affiliation', 'appearance', 'status', 'publicTraits', 'privateTraits'];
+    const usedVals = () => fields.map(k => extracted[k]).filter(Boolean);
+    for (const key of ['role', 'identity', 'affiliation', 'appearance', 'publicTraits']) {
+        if (!extracted[key] && cardFields[key] && !usedVals().includes(cardFields[key])) extracted[key] = cardFields[key];
+    }
+    extracted.abilities = allowAbilities ? (match.abilities || []) : [];
+    if (userName || charName) {
+        for (const field of fields) {
+            if (typeof extracted[field] === 'string' && extracted[field]) {
+                extracted[field] = resolveLorePlaceholders(extracted[field], { userName, charName });
+            }
+        }
+    }
+    const hasProfile = fields.some(k => extracted[k]) || extracted.aliases.length > 0 || extracted.abilities.length > 0;
+    const fromCardOnly = !match.matched.length && hasProfile;
+    return { match, resolvedLoreText, extracted, hasProfile, fromCardOnly };
+}
+
 // Use only material attributable to this person. An exact named card can
 // supply prose when the linked world book is empty or uses no field labels.
 export function profileSettingSources(ctx,name,match) {
@@ -418,9 +451,9 @@ export function buildLoreProfileMessages(npcName, aliases = [], encounterText = 
         '1. 必须以登场语境为当前阶段锚点！凡是属于未来阶段、高好感条件分支、尚未触发的黑化/结局路线或具体往事流水账，一律禁止写入。',
         '2. 严格区分公开表征（同场他人可见）与内在底细（仅该角色本人视角可见，防泄密）。',
         '3. aliases 仅填稳定的专属昵称/小名/代号，绝不填「大叔/老板/学姐/警官/先生」等通用泛称。',
-        '4. 每个文本字段保持精炼（<= 60 字），没明确依据的留空字符串 ""，绝不脑补。',
+        '4. 每个文本字段保持精炼（<= 60 字），没明确依据的留空字符串 ""，绝不脑补。同一内容只填最合适的一个字段。',
         '5. 仅输出一个纯 JSON 对象，不要 Markdown 代码块或多余解释：',
-        '{"role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","aliases":[],"abilities":[]}'
+        '{"identity":"","role":"","affiliation":"","appearance":"","status":"","publicTraits":"","privateTraits":"","aliases":[],"abilities":[]}'
     ].join('\n');
 
     const user = [
@@ -490,7 +523,7 @@ function extractBestJsonObject(raw, predicate = null) {
 }
 
 export function parseLoreProfileResponse(rawText, npcName = '') {
-    const isProfileObj = (obj) => ['role', 'appearance', 'status', 'publicTraits', 'privateTraits', 'aliases', 'abilities']
+    const isProfileObj = (obj) => ['identity', 'role', 'affiliation', 'appearance', 'status', 'publicTraits', 'privateTraits', 'aliases', 'abilities']
         .some(k => Object.hasOwn(obj, k));
     const parsed = extractBestJsonObject(rawText, isProfileObj);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
@@ -500,7 +533,9 @@ export function parseLoreProfileResponse(rawText, npcName = '') {
         .filter(v => v && v.length <= 24 && v.toLowerCase() !== String(npcName || '').trim().toLowerCase() && (!filterGeneric || !isGenericTitleAlias(v)))
         .slice(0, 8);
     return {
+        identity: cleanStr(parsed.identity),
         role: cleanStr(parsed.role),
+        affiliation: cleanStr(parsed.affiliation),
         appearance: cleanStr(parsed.appearance),
         status: cleanStr(parsed.status),
         publicTraits: cleanStr(parsed.publicTraits),

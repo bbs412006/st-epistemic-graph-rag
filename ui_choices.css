@@ -61,8 +61,9 @@
     gap: 7px;
     justify-content: space-between;
     border-radius: 9px;
-    padding: 0 10px;
-    min-height: 38px;
+    padding: 4px 10px;
+    min-height: 32px;
+    line-height: 1.4;
     background: var(--egm-field);
     border: 1px solid var(--egm-outline);
 }
@@ -107,7 +108,7 @@
     transform: rotate(180deg);
     color: inherit;
 }
-#eg-memory-panel .egm-choice-trigger[data-choice="memorySort"] { width: 120px; }
+#eg-memory-panel .egm-choice-trigger[data-choice="memorySort"] { width: 120px; min-height: 38px; padding: 0 10px; }
 #eg-memory-panel .egm-choice-trigger[data-choice="personaSort"] {
     width: 100px;
     min-height: 30px;
@@ -195,15 +196,16 @@
 :is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-menu button {
     gap: 10px;
     justify-content: space-between;
-    align-items: flex-start;
-    min-height: 40px;
-    padding: 9px 10px;
+    align-items: center;
+    min-height: 34px;
+    padding: 6px 10px;
+    line-height: 1.45;
     word-break: normal;
     overflow-wrap: anywhere;
     border-radius: 7px;
 }
 .egm-choice-menu button span { flex: 1; min-width: 0; }
-.egm-choice-menu .egm-ico { margin-top: 2px; color: var(--egm-sub); }
+.egm-choice-menu .egm-ico { margin-top: 0; color: var(--egm-sub); }
 :is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-menu .egm-ico:last-child { opacity: 0; color: var(--egm-accent); stroke-width: 2.2; }
 :is(#eg-memory-panel,.epistemic-graph-settings) .egm-choice-menu [aria-selected=true] {
     background: var(--egm-selected);

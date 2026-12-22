@@ -11,8 +11,9 @@ import { backgroundSuspended, boundedTurnWait, queueTurnTask, rubyBusy } from '.
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { looksLikeCardTitleLabel, reconcileLiveTurnSource, silentSource, turnEvidence } from './turn_source.js';
 import { extractQueryFloorText } from './story_filter.js';
-import { floorStamp, rowData, summaryBook } from './floor_source.js';
-import { profileSettingSources, localBackfillProfile, buildLoreProfileMessages, collectCharacterLoreEntries, heuristicExtractProfileFromLore, matchLoreEntriesForNpc, parseLoreProfileResponse, resolveLorePlaceholders } from './lore_profile_sync.js';
+import { floorStamp, rowData } from './floor_source.js';
+import { profileSettingSources, localBackfillProfile, extractLocalLoreSeed, buildLoreProfileMessages, collectCharacterLoreEntries, heuristicExtractProfileFromLore, matchLoreEntriesForNpc, parseLoreProfileResponse, resolveLorePlaceholders } from './lore_profile_sync.js';
+import { GROUP_TERMS, isGenericTitleAlias } from './graph_primitives.js';
 import { inheritPaused } from './task_recovery.js';
 import { matchesTurn, realtimeEventAt } from './turn_identity.js';
 import { detectTransAmPresence } from './transam_bridge.js';
@@ -183,6 +184,330 @@ function verifiedLoreStage(graph, id, stages, floor, row, filter) {
     }
 }
 
+const LORE_PROFILE_FIELDS = ['identity', 'role', 'affiliation', 'appearance', 'status', 'publicTraits', 'privateTraits'];
+
+function loreCharNameFor(ctx) {
+    const raw = String(ctx?.name2 || '').trim();
+    return raw && !looksLikeCardTitleLabel(raw) ? raw : '';
+}
+
+export async function loadSharedLoreEntries(ctx, { shared = null, watchLore = null, signal = null } = {}) {
+    const track = book => {
+        if (shared) (shared.books ??= []).push(book);
+        watchLore?.(book);
+    };
+    const explicitSummaryBook = String(ctx?.chatMetadata?.ta_big_summary_v1?.book || '').trim();
+    const load = () => boundedTurnWait(collectCharacterLoreEntries(ctx, {
+        excludeBooks: explicitSummaryBook ? [explicitSummaryBook] : [],
+        watchLore: track
+    }), 20000, signal);
+    let entries;
+    try {
+        if (shared) {
+            if (!shared.promise) shared.promise = load();
+            entries = await shared.promise;
+            if (watchLore && Array.isArray(shared.books)) {
+                for (const book of shared.books) watchLore(book);
+            }
+        } else {
+            entries = await load();
+        }
+    } catch {
+        entries = [];
+        entries.incomplete = true;
+    }
+    return entries;
+}
+
+export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
+    floorIndex = null,
+    encounterText = '',
+    shared = null,
+    allowLlm = true,
+    allowExcluded = false,
+    signal = null,
+    targetGraph = graph,
+    canCommit = null,
+    cardTitle = ''
+} = {}) {
+    if (!ctx || !chatId || !Array.isArray(candidateNames) || !candidateNames.length) return null;
+    const initSettings = getSettings();
+    if (!initSettings.enabled || initSettings.autoSeedProfileFromLore === false) return null;
+    const expectedRoute = analysisRoute(initSettings);
+    const filterCard = typeof cardTitle === 'string' && looksLikeCardTitleLabel(cardTitle) ? cardTitle.trim().toLowerCase() : '';
+    const candidates = [];
+    const seenKeys = new Set();
+    for (const rawName of candidateNames) {
+        if (typeof rawName !== 'string') continue;
+        const cleanName = rawName.trim();
+        const lower = cleanName.toLowerCase();
+        if (!cleanName || cleanName.length < 2 || GROUP_TERMS.has(lower) || isGenericTitleAlias(cleanName)) continue;
+        if (filterCard && lower === filterCard) continue;
+        if (targetGraph.isPersonaReference?.(cleanName) || (!allowExcluded && targetGraph.findExcludedNpc?.(cleanName))) continue;
+        const resolved = targetGraph.resolveNpcId?.(cleanName) || cleanName;
+        if (targetGraph.npcs.has(resolved)) continue;
+        if (targetGraph.isContextualAlias?.(cleanName)) continue;
+        const dedup = resolved.toLowerCase();
+        if (seenKeys.has(dedup)) continue;
+        seenKeys.add(dedup);
+        candidates.push({
+            raw: cleanName,
+            resolved,
+            aliases: []
+        });
+    }
+    if (!candidates.length) return null;
+    const cache = shared || {};
+    const entries = await loadSharedLoreEntries(ctx, { shared: cache, signal });
+    if (signal?.aborted || (canCommit && !canCommit()) || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) return null;
+
+    const loreUserName = String(ctx?.name1 || '').trim();
+    const loreCharName = loreCharNameFor(ctx);
+    const seeds = new Map();
+    const hasCard = Boolean(ctx.characters?.[ctx.characterId]);
+    for (const cand of candidates) {
+        const s = getSettings();
+        if (signal?.aborted || !s.enabled || s.autoSeedProfileFromLore === false ||
+            (canCommit && !canCommit()) || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) return null;
+        const localSeed = extractLocalLoreSeed(ctx, cand.raw, cand.aliases, entries, { allowAbilities: true, charName: loreCharName });
+        const { match, resolvedLoreText, fromCardOnly } = localSeed;
+        if (!match.matched.length && !match.stages?.length && !fromCardOnly) {
+            const record = {
+                matched: false,
+                incomplete: Boolean(entries.incomplete),
+                bookRead: Boolean(entries.bookRead),
+                hasCard,
+                match,
+                extracted: null,
+                stages: []
+            };
+            seeds.set(cand.raw.toLowerCase(), record);
+            seeds.set(cand.resolved.toLowerCase(), record);
+            continue;
+        }
+        let extracted = null;
+        let llmAttempted = false;
+        const { kind, config } = analysisProvider(s);
+        const canUseSubApi = config.mode !== 'tavern';
+        if (!expectedRoute || expectedRoute !== analysisRoute(s)) return null;
+        if (allowLlm && !fromCardOnly && match.combinedText && canUseSubApi && !inheritPaused(s)) {
+            llmAttempted = true;
+            try {
+                const msgs = buildLoreProfileMessages(cand.raw, cand.aliases, encounterText, resolvedLoreText);
+                const loreSys = buildBackfillSystemPrompt(msgs[0].content, {
+                    mode: config.mode,
+                    customSystemPrefix: config.customSystemPrefix || ''
+                });
+                const raw = await traceApiCall('世界书建档', ctx, diagnostics => boundedTurnWait(generateSummary(config, {
+                    kind,
+                    systemPrompt: loreSys,
+                    requireComplete: true,
+                    prompt: msgs[1].content,
+                    diagnostics,
+                    responseLength: 512,
+                    timeoutMs: 60000,
+                    signal
+                }, ctx), 60000, signal), floorIndex);
+                if (signal?.aborted || (canCommit && !canCommit()) || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId) return null;
+                if (!getSettings().enabled) return null;
+                extracted = parseLoreProfileResponse(raw, cand.raw);
+            } catch (err) {
+                if (signal?.aborted) return null;
+                log('副 API 对齐世界书档案失败，回退本地启发式提取:', err?.message || err);
+            }
+        }
+        const emptyReply = Boolean(extracted && !LORE_PROFILE_FIELDS.some(key => extracted[key]));
+        const deferredLlm = Boolean(!allowLlm && !fromCardOnly && canUseSubApi && match.combinedText && !inheritPaused(s));
+        const partial = Boolean(entries.incomplete || (allowLlm && !fromCardOnly && canUseSubApi && !extracted && match.combinedText));
+        const local = localSeed.extracted;
+        if (!extracted) {
+            if (partial && match.combinedText) traceFlow('fallback', floorIndex, {}, true);
+            extracted = local;
+        } else {
+            if (local.identity && extracted.role === local.identity) extracted.role = local.role;
+            for (const k of ['role', 'identity', 'affiliation', 'appearance', 'publicTraits']) {
+                if (!extracted[k] && local[k]) extracted[k] = local[k];
+            }
+            if (!extracted.aliases?.length && local.aliases?.length) extracted.aliases = [...local.aliases];
+        }
+        extracted.abilities = match.abilities || [];
+        if (loreUserName || loreCharName) {
+            for (const field of LORE_PROFILE_FIELDS) {
+                if (typeof extracted[field] === 'string' && extracted[field]) {
+                    extracted[field] = resolveLorePlaceholders(extracted[field], { userName: loreUserName, charName: loreCharName });
+                }
+            }
+        }
+        const hasProfile = LORE_PROFILE_FIELDS.some(k => extracted?.[k]) || extracted.aliases?.length > 0 || extracted.abilities.length > 0;
+        const record = {
+            matched: true,
+            match,
+            extracted,
+            hasProfile,
+            partial,
+            deferredLlm,
+            llmAttempted,
+            canUseSubApi: Boolean(allowLlm && canUseSubApi && !fromCardOnly),
+            emptyReply,
+            incomplete: Boolean(entries.incomplete),
+            bookRead: Boolean(entries.bookRead),
+            hasCard,
+            fromCardOnly,
+            stages: match.stages || []
+        };
+        seeds.set(cand.raw.toLowerCase(), record);
+        seeds.set(cand.resolved.toLowerCase(), record);
+    }
+    return { shared: cache, entries, seeds };
+}
+
+export function applyLoreSeedToNpc(targetGraph, npcId, loreResult, {
+    floor = null,
+    originEvent = null,
+    recordRevision = true,
+    chatId = null
+} = {}) {
+    if (!loreResult?.seeds?.size || !npcId) return { applied: false };
+    const resolved = targetGraph.npcs.has(npcId) ? npcId : targetGraph.resolveNpcId(npcId);
+    const npc = targetGraph.npcs.get(resolved);
+    if (!npc || targetGraph.isNpcArchived?.(resolved)) return { applied: false };
+    const seed = loreResult.seeds.get(resolved.toLowerCase()) || loreResult.seeds.get(String(npc.name || '').toLowerCase());
+    if (!seed) return { applied: false };
+    if (!seed.matched) {
+        if (!seed.hasCard && !seed.bookRead && !seed.incomplete) return { applied: false };
+        const state = seed.incomplete ? 'waiting' : 'missing';
+        if (npc.profile?.loreStatus !== state) {
+            targetGraph.updateNpcProfile(resolved, {}, {
+                floor: Number.isInteger(floor) ? floor : null,
+                originEvent,
+                source: 'lorebook',
+                recordRevision: false,
+                loreStatus: state,
+                loreSeeded: false
+            });
+        }
+        return { applied: true, changed: false, matched: false, hasStages: false, partial: Boolean(seed.incomplete), needsLlm: false, llmAttempted: false };
+    }
+    const dated = recordRevision && Number.isInteger(floor);
+    const needsLlm = Boolean(seed.deferredLlm);
+    const loreStatus = seed.fromCardOnly
+        ? (seed.incomplete ? 'partial' : 'local')
+        : (seed.partial || (!seed.hasProfile && !needsLlm) ? 'partial' : (seed.canUseSubApi && !seed.emptyReply ? 'ready' : 'local'));
+    const upd = targetGraph.updateNpcProfile(resolved, seed.extracted, {
+        floor: Number.isInteger(floor) ? floor : null,
+        originEvent,
+        source: 'lorebook',
+        recordRevision: dated,
+        onlyEmpty: false,
+        allowAbilities: true,
+        replaceAbilities: !seed.incomplete,
+        addAliases: seed.extracted.aliases || [],
+        addAbilities: seed.extracted.abilities || [],
+        loreSeeded: !seed.partial && !needsLlm && seed.hasProfile && !seed.fromCardOnly,
+        loreStatus,
+        ...(seed.match?.hash && !needsLlm ? { loreEntryHash: seed.match.hash } : {})
+    });
+    if (chatId && upd.changed) {
+        traceFlow('profile', floor, { profiles: 1, grants: 0 });
+        recordMemoryOp(chatId, {
+            opType: 'npc_profile',
+            floor: Number.isInteger(floor) ? floor : undefined,
+            title: `世界书角色建档 · ${resolved}`,
+            summary: seed.fromCardOnly
+                ? `已从角色卡设定对齐「${resolved}」的基础档案（本地提取）`
+                : `已从 ${seed.match.matched.length} 条角色世界书对齐「${resolved}」的固有属性骨架${seed.canUseSubApi ? '' : '（本地提取）'}`
+        });
+    }
+    return {
+        applied: true,
+        changed: Boolean(upd.changed),
+        matched: true,
+        hasStages: Boolean(seed.stages?.length),
+        partial: Boolean(seed.partial),
+        needsLlm,
+        llmAttempted: Boolean(seed.llmAttempted)
+    };
+}
+
+export function applyLocalLoreToNpc(targetGraph, ctx, npcId, entries, {
+    floor = null,
+    originEvent = null,
+    recordRevision = true,
+    allowAbilities = true,
+    updateMissingStatus = false
+} = {}) {
+    if (!targetGraph || !ctx || !npcId || !Array.isArray(entries)) return 0;
+    const resolved = targetGraph.npcs.has(npcId) ? npcId : targetGraph.resolveNpcId(npcId);
+    const npc = targetGraph.npcs.get(resolved);
+    if (!npc || targetGraph.isNpcArchived?.(resolved) || targetGraph.findExcludedNpc?.(resolved) || targetGraph.isPersonaReference?.(resolved)) return 0;
+    const { match, extracted, hasProfile, fromCardOnly } = extractLocalLoreSeed(
+        ctx,
+        npc.name || resolved,
+        npc.aliases || [],
+        entries,
+        { allowAbilities, charName: loreCharNameFor(ctx) }
+    );
+    const p = targetGraph.getNpcProfile(resolved);
+    if (!hasProfile) {
+        if (updateMissingStatus && !match.matched.length && entries.bookRead && !entries.incomplete && !p.loreSeeded && !p.loreEntryHash) {
+            targetGraph.updateNpcProfile(resolved, {}, {
+                floor: Number.isInteger(floor) ? floor : null,
+                originEvent,
+                source: 'lorebook',
+                recordRevision: false,
+                loreStatus: 'missing',
+                loreSeeded: false
+            });
+        }
+        return 0;
+    }
+    const patch = {};
+    const existingVals = LORE_PROFILE_FIELDS.map(k => p[k]).filter(Boolean);
+    for (const k of ['role', 'identity', 'affiliation', 'appearance', 'publicTraits']) {
+        if (!extracted[k] || p.protectedFields.includes(k)) continue;
+        if (p[k]) continue;
+        if (existingVals.includes(extracted[k]) || Object.values(patch).includes(extracted[k])) continue;
+        patch[k] = extracted[k];
+    }
+    const newAliases = (extracted.aliases || []).filter(a => !(npc.aliases || []).includes(a));
+    const newAbilities = allowAbilities ? (extracted.abilities || []) : [];
+    const needsAbilitySync = allowAbilities && newAbilities.some(a => !(npc.abilities || []).includes(a));
+    const needsHashUpdate = Boolean(match.hash && npc.profile?.loreEntryHash !== match.hash);
+    if (!Object.keys(patch).length && !newAliases.length && !needsAbilitySync && !needsHashUpdate && p.loreStatus) return 0;
+    const upd = targetGraph.updateNpcProfile(resolved, patch, {
+        floor: Number.isInteger(floor) ? floor : null,
+        originEvent,
+        source: 'lorebook',
+        recordRevision: recordRevision && Number.isInteger(floor),
+        onlyEmpty: true,
+        allowAbilities,
+        replaceAbilities: false,
+        addAliases: newAliases,
+        addAbilities: newAbilities,
+        ...(!p.loreSeeded && { loreStatus: entries.incomplete ? 'partial' : 'local' }),
+        ...(match.hash && !entries.incomplete && !fromCardOnly && !p.loreSeeded ? { loreEntryHash: match.hash } : {})
+    });
+    if (!upd.changed) return 0;
+    return Object.keys(patch).length + (upd.addedAbilities?.length ? 1 : 0) + (newAliases.length ? 1 : 0);
+}
+
+export async function seedBackfillNpcsLocally(targetGraph, ctx, npcIds, {
+    shared = null,
+    floor = null,
+    originEvent = null,
+    watchLore = null,
+    signal = null
+} = {}) {
+    if (!targetGraph || !ctx || !Array.isArray(npcIds) || !npcIds.length || signal?.aborted) return 0;
+    const entries = await loadSharedLoreEntries(ctx, { shared, watchLore, signal });
+    if (signal?.aborted) return 0;
+    let total = 0;
+    for (const id of new Set(npcIds.filter(Boolean))) {
+        total += applyLocalLoreToNpc(targetGraph, ctx, id, entries, { floor, originEvent, allowAbilities: true });
+    }
+    return total;
+}
+
 export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, floorIndex = null, force = false, expectedStamp = null, source = null, expectedProse = null, filter = null, pendingRefusedGrants = null, signal = null } = {}) {
     if (!chatId || !npcId || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId) {
         return { ok: false, reason: 'inactive_chat' };
@@ -226,17 +551,17 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
     }
 
     traceFlow('checkProfile',floorIndex);
-    const load=()=>boundedTurnWait(collectCharacterLoreEntries(ctx,{excludeBooks:[summaryBook(ctx)]}),20000,signal);
-    let entries;
-    try { entries=await (shared ? (shared.promise ??= load()) : load()); }
-    catch { entries=[]; entries.incomplete=true; }
+    const entries = await loadSharedLoreEntries(ctx, { shared, signal });
     if (signal?.aborted || currentChatId() !== chatId) return {ok:false,reason:'chat_changed'};
     // A temporarily absent card is not evidence that its book was
     // removed. Avoid publishing a spurious empty profile during generation.
     if (!entries.length && !entries.bookRead && !entries.incomplete && !ctx.characters?.[ctx.characterId])
         return {ok:false,reason:'no_lore_match'};
-    const match = matchLoreEntriesForNpc(entries, npc.name || resolved, npc.aliases || []);
-    if (!match.matched.length && !match.stages?.length) {
+    const loreUserName = String(ctx?.name1 || '').trim();
+    const loreCharName = loreCharNameFor(ctx);
+    const localSeed = extractLocalLoreSeed(ctx, npc.name || resolved, npc.aliases || [], entries, { allowAbilities: true, charName: loreCharName });
+    const { match, resolvedLoreText, fromCardOnly } = localSeed;
+    if (!match.matched.length && !match.stages?.length && !fromCardOnly) {
         const state=entries.incomplete?'waiting':'missing';
         traceFlow(state==='waiting'?'waitBook':'noMatch',floorIndex,{},state==='waiting');
         if (!force && (npc.profile?.loreStatus!==state || (state==='missing' && entries.bookRead && npc.profile?.loreEntryHash))) await enqueueGraphWrite(chatId,async()=>{
@@ -266,10 +591,10 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
         });
         return {ok:false,reason:entries.incomplete?'lore_unavailable':'no_lore_match'};
     }
-    const unchanged=!force && !entries.incomplete && npc.profile?.loreSeeded && npc.profile?.loreEntryHash === match.hash &&
+    const unchanged=!force && !entries.incomplete && !fromCardOnly && npc.profile?.loreSeeded && npc.profile?.loreEntryHash === match.hash &&
         (graph.formatNpcProfileText(resolved).hasAny || npc.profile?.abilityBase);
-    const localOnly=unchanged || !match.combinedText;
-    if (localOnly && !verifiedLoreStage(graph,resolved,match.stages,floorIndex,ctx.chat?.[floorIndex],profileFilter)) {
+    const localOnly=unchanged || fromCardOnly || !match.combinedText;
+    if (unchanged && !verifiedLoreStage(graph,resolved,match.stages,floorIndex,ctx.chat?.[floorIndex],profileFilter)) {
         traceFlow('unchanged',floorIndex);
         return { ok: true, skipped: true, reason: 'already_seeded' };
     }
@@ -283,14 +608,6 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
     const encounterText = rawMsg
         ? (extractQueryFloorText({ is_user: Boolean(ctx.chat?.[floorIndex]?.is_user), mes: rawMsg }, currentStoryFilter(s), floorIndex)?.text || '')
         : '';
-
-    const loreUserName = String(ctx?.name1 || '').trim();
-    const rawLoreCharName = String(ctx?.name2 || '').trim();
-    const loreCharName = rawLoreCharName && !looksLikeCardTitleLabel(rawLoreCharName) ? rawLoreCharName : '';
-    const resolvedLoreText = resolveLorePlaceholders(match.combinedText, {
-        userName: loreUserName,
-        charName: loreCharName
-    });
 
     let extracted = null;
     const {kind, config} = analysisProvider(s);
@@ -322,21 +639,22 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
     }
     // Empty strings are a valid model response shape but cannot complete
     // an NPC file. Keep real fields and salvage labeled book values locally.
-    const fields=['role','identity','affiliation','appearance','status','publicTraits','privateTraits'];
+    const fields=LORE_PROFILE_FIELDS;
     const emptyReply=extracted && !fields.some(key=>extracted[key]);
     const partial = entries.incomplete || (canUseSubApi && !extracted && !localOnly);
-    const local=heuristicExtractProfileFromLore(npc.name || resolved,resolvedLoreText);
+    const local=localSeed.extracted;
     if (!extracted) {
         if (partial && !localOnly) traceFlow('fallback',floorIndex,{},true);
         extracted = local;
     } else {
         if (local.identity && extracted.role===local.identity) extracted.role=local.role;
         for (const k of ['role','identity','affiliation','appearance','publicTraits']) if (!extracted[k] && local[k]) extracted[k]=local[k];
+        if (!extracted.aliases?.length && local.aliases?.length) extracted.aliases = [...local.aliases];
     }
     // A profile response cannot introduce powers from the encounter, a
     // later route or unsupported free text. Use only labeled book entries.
     extracted.abilities=match.abilities || [];
-    const hasProfile=fields.some(k=>extracted?.[k]) || extracted.abilities.length>0;
+    const hasProfile=fields.some(k=>extracted?.[k]) || extracted.aliases?.length>0 || extracted.abilities.length>0;
     if (extracted && (loreUserName || loreCharName)) {
         for (const field of fields) {
             if (typeof extracted[field] === 'string' && extracted[field]) {
@@ -370,19 +688,19 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
             }
         }
         storeState.activeWriteContext.floor=floorIndex;
-        const upd = localOnly ? {changed:false,addedAbilities:[]} : graph.updateNpcProfile(resolved, extracted, {
+        const upd = unchanged ? {changed:false,addedAbilities:[]} : graph.updateNpcProfile(resolved, extracted, {
             floor: Number.isInteger(floorIndex) ? floorIndex : null,
             source: 'lorebook',
             // An existing dated seed must stay replayable after a refresh.
-            recordRevision: !force || extracted.abilities.length>0 || Boolean(graph.npcs.get(resolved)?.profile?.revisions?.some(r => r.source === 'lorebook')),
+            recordRevision: (!force || extracted.abilities.length>0 || Boolean(graph.npcs.get(resolved)?.profile?.revisions?.some(r => r.source === 'lorebook'))) && Number.isInteger(floorIndex),
             onlyEmpty: false,
             allowAbilities: true,
-            replaceAbilities: !entries.incomplete,
+            replaceAbilities: !entries.incomplete && !fromCardOnly,
             addAliases: extracted.aliases || [],
             addAbilities: extracted.abilities || [],
-            loreSeeded: !partial && hasProfile,
-            loreStatus:partial || !hasProfile?'partial':canUseSubApi && !emptyReply?'ready':'local',
-            loreEntryHash: match.hash
+            loreSeeded: !partial && hasProfile && !fromCardOnly,
+            loreStatus: fromCardOnly ? (entries.incomplete ? 'partial' : 'local') : (partial || !hasProfile?'partial':canUseSubApi && !emptyReply?'ready':'local'),
+            ...(match.hash ? { loreEntryHash: match.hash } : {})
         });
         const stage=verifiedLoreStage(graph,resolved,match.stages,floorIndex,liveCtx.chat?.[floorIndex],profileFilter);
         if (stage) {
@@ -447,13 +765,15 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
                 opType: 'npc_profile',
                 floor: Number.isInteger(floorIndex) ? floorIndex : undefined,
                 title: `世界书角色建档 · ${resolved}`,
-                summary: `已从 ${match.matched.length} 条角色世界书对齐「${resolved}」的固有属性骨架${canUseSubApi ? '' : '（本地提取）'}${retriedGranted > 0 ? ` · 补授首秀专长记忆 ${retriedGranted} 条` : ''}`
+                summary: fromCardOnly
+                    ? `已从角色卡设定对齐「${resolved}」的基础档案（本地提取）`
+                    : `已从 ${match.matched.length} 条角色世界书对齐「${resolved}」的固有属性骨架${canUseSubApi ? '' : '（本地提取）'}${retriedGranted > 0 ? ` · 补授首秀专长记忆 ${retriedGranted} 条` : ''}`
             });
             uiHooks.updateStatus();
         }
         return { ...upd, retriedGranted, stamp: liveStamp, source: sourceRef };
     });
-    return { ok: !res?.staleFloor, changed: Boolean(res?.changed || res?.retriedGranted > 0), matchedCount: match.matched.length,
+    return { ok: !res?.staleFloor, changed: Boolean(res?.changed || res?.retriedGranted > 0), matchedCount: match.matched.length || (fromCardOnly ? 1 : 0),
         profile: res?.profile, preservedFields: res?.preservedFields || [], stamp: res?.stamp || liveStamp, source: res?.source || sourceRef };
 }
 
@@ -493,9 +813,9 @@ export function recheckRecentProfiles() {
     drainProfileBacklog();
 }
 
-export async function runTurnProfiles(chatId, npcIds, floorIndex, {route=analysisRoute(),expectedStamp, source = null, expectedProse = null, filter = null, refusedGrants}, signal) {
+export async function runTurnProfiles(chatId, npcIds, floorIndex, {route=analysisRoute(),expectedStamp, source = null, expectedProse = null, filter = null, refusedGrants, shared = null}, signal) {
     if (!signal?.aborted) setTurnActivity(chatId, 'profiles');
-    const shared={};
+    const sharedCache = shared || {};
     let liveStamp = expectedStamp;
     let liveSource = source;
     for (const nid of new Set(npcIds.filter(Boolean))) {
@@ -518,7 +838,7 @@ export async function runTurnProfiles(chatId, npcIds, floorIndex, {route=analysi
         }
         try {
             const res = await syncNpcProfileFromLore(chatId, nid, {
-                shared, floorIndex, expectedStamp: liveStamp, source: liveSource, expectedProse, filter, pendingRefusedGrants: refusedGrants, signal
+                shared: sharedCache, floorIndex, expectedStamp: liveStamp, source: liveSource, expectedProse, filter, pendingRefusedGrants: refusedGrants, signal
             });
             if (res?.stamp) liveStamp = res.stamp;
             if (res?.source) liveSource = res.source;
@@ -536,37 +856,40 @@ export function enqueueNpcLoreProfileSync(chatId, npcIds = [], floorIndex = null
 // Executed only by the user's smart backfill, never by opening a chat,
 // writing a reply or the automatic TRANS-AM summary handoff. Analyze a
 // detached graph while the writer stays available to other operations.
-export async function supplementBackfillProfiles(target,ctx,{signal,check,setProgress,route,watchLore}) {
+export async function supplementBackfillProfiles(target,ctx,{signal,check,setProgress,route,watchLore,shared=null}) {
     const stats={checked:0,local:0,fields:0,batches:0,failed:0,refused:0,empty:0};
     const roster=profileCandidates(target,ctx,selectedRoleReader(ctx.chat));
-    stats.checked=roster.length;
-    stats.unmatched=roster.unmatched;
-    if (!roster.length || signal?.aborted) return stats;
-    let entries=[];
-    try {
-        entries=await boundedTurnWait(collectCharacterLoreEntries(ctx,{excludeBooks:[summaryBook(ctx)],watchLore}),20000,signal);
-    } catch {
-        entries=[];entries.incomplete=true;
-    }
+    const entries=await loadSharedLoreEntries(ctx,{shared,watchLore,signal});
     if (signal?.aborted) return stats;
     check();
     stats.incomplete=Boolean(entries.incomplete);
-    const plans=[];
-    for(const person of roster) {
-        const {id,name,first:floor,originEvent}=person;
-        const match=matchLoreEntriesForNpc(entries,name,target.npcs.get(id).aliases,{matchNames:true});
-        const local=localBackfillProfile(ctx,name,match);
-        const p=target.getNpcProfile(id);
-        const patch={};
-        for (const k of ['role','identity','affiliation','appearance','publicTraits']) {
-            if (local[k] && !p[k] && !p.protectedFields.includes(k) &&
-                !Object.values(p).includes(local[k]) && !Object.values(patch).includes(local[k])) patch[k]=local[k];
+    const inRoster=new Set(roster.map(p=>p.id));
+    const settingOnly=[];
+    for (const [id,npc] of target.npcs) {
+        if (inRoster.has(id) || target.isNpcArchived(id) || target.findExcludedNpc(id) ||
+            target.isPersonaReference(id) || !npc?.name || npc.name.length<2) continue;
+        const added=applyLocalLoreToNpc(target,ctx,id,entries,{floor:null,originEvent:null,recordRevision:false,allowAbilities:true});
+        stats.local+=added;
+        const match=matchLoreEntriesForNpc(entries,npc.name,npc.aliases||[],{matchNames:true});
+        const settings=profileSettingSources(ctx,npc.name,match);
+        if (settings.length) {
+            settingOnly.push({id,name:npc.name,first:null,originEvent:null,samples:[],settings});
         }
-        if (Object.keys(patch).length && target.updateNpcProfile(id,patch,{
-            floor,originEvent,source:'lorebook',onlyEmpty:true,
-            ...(!p.loreSeeded && {loreStatus:entries.incomplete?'partial':'local'})
-        }).changed) stats.local+=Object.keys(patch).length;
-        const plan=profileReviewPlan(target,person,profileSettingSources(ctx,name,match),route);
+    }
+    const allPeople=[...roster,...settingOnly];
+    stats.checked=allPeople.length;
+    stats.unmatched=Math.max(0,(roster.unmatched||0)-settingOnly.length);
+    if (!allPeople.length || signal?.aborted) return stats;
+    const plans=[];
+    for(const person of allPeople) {
+        const {id,name,first:floor,originEvent}=person;
+        const npc=target.npcs.get(id);
+        const match=matchLoreEntriesForNpc(entries,name,npc?.aliases||[],{matchNames:true});
+        if (inRoster.has(id)) {
+            stats.local+=applyLocalLoreToNpc(target,ctx,id,entries,{floor,originEvent,allowAbilities:true});
+        }
+        const settings=person.settings || profileSettingSources(ctx,name,match);
+        const plan=profileReviewPlan(target,person,settings,route);
         if (plan) plans.push(plan);
     }
     const batches=profileBatches(plans);
@@ -609,6 +932,6 @@ export async function supplementBackfillProfiles(target,ctx,{signal,check,setPro
             }
         }
     }
-    for (const {id} of roster) if (!target.formatNpcProfileText(id).hasAny && !target.getNpcProfile(id).items) stats.empty++;
+    for (const {id} of allPeople) if (!target.formatNpcProfileText(id).hasAny && !target.getNpcProfile(id).items) stats.empty++;
     return stats;
 }

@@ -163,7 +163,7 @@ async function scenario(browser,width) {
                     if (b.matches('.egm-choice-trigger[data-choice="memorySort"]') && b.offsetHeight!==38)
                         issues.push([key,'sort',b.offsetHeight]);
                 }
-                for (const g of tab.querySelectorAll('.egm-memory-actions,.egm-npc-meta,[data-wb="npcProfileCard"] .egm-actions')) {
+                for (const g of tab.querySelectorAll('.egm-memory-actions,[data-wb="npcProfileCard"] .egm-actions')) {
                     const widths=[...g.querySelectorAll('button:not(.egm-choice-trigger)')].map(b=>b.offsetWidth).filter(Boolean);
                     if (Math.max(...widths)-Math.min(...widths)>1) issues.push([g.className,'uneven',widths]);
                 }
