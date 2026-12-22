@@ -85,7 +85,7 @@ function profileRows(graph,id,limit) {
             if (!value) continue;
             const part=r.key==='status' && bodyPart(value);
             const field=part?'health':sheetSlot(r.key,value,quote,source?.state?.field);
-            out.push({field,value,detail:part||'',floor:r.floor,timestamp:source?.timestamp,quote:part && !quote.includes(part)?'':quote});
+            out.push({field,value,detail:part||'',floor:r.floor,source:r.source,timestamp:source?.timestamp,quote:part && !quote.includes(part)?'':quote});
         }
     }
     return out;
@@ -150,7 +150,7 @@ export function characterSheet(graph,id,floor=Infinity) {
                 value=item;
             }
         }
-        out.push({label:labels[field],value,floor,quote});
+        out.push({label:labels[field],value,floor,quote,...(row.source==='lorebook' && !quote && {setting:true})});
     }
     return out;
 }

@@ -2,6 +2,7 @@
  * 图谱导入 / 导出（与 SillyTavern 无关的纯逻辑，便于离线测试）
  */
 
+import { repairProfileHeadings } from './graph_primitives.js';
 import { identityProof, identityNotes } from './character_identity.js';
 import { restoreAliasSources } from './alias_sources.js';
 import { sheetEvidence } from './character_sheet.js';
@@ -552,7 +553,7 @@ export async function importGraphJson(text, targetGraph) {
                 const npcObj = targetGraph.npcs.get(resolved);
                 restoreAliasSources(npcObj,n,priorAliases);
                 if (n?.profile && typeof n.profile === 'object') {
-                    npcObj.profile = JSON.parse(JSON.stringify(n.profile));
+                    npcObj.profile = repairProfileHeadings(JSON.parse(JSON.stringify(n.profile)));
                 }
                 if (n?.relations) pendingRelations.push([npcObj, n.relations]);
                 if (Array.isArray(n?.chapters) && n.chapters.length) {

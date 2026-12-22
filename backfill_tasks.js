@@ -245,8 +245,9 @@ export async function startBackfill(mode = 'gap', approved = null) {
             if (getSettings().autoSeedProfileFromLore!==false) {
                 const additions=await supplementBackfillProfiles(copy,getContext(),controller?.signal);
                 if (getSettings().autoSeedProfileFromLore!==false && active()) {
-                    for (const {id,floor,originEvent,patch} of additions) {
-                        if (copy.updateNpcProfile(id,patch,{floor,originEvent,source:'lorebook',onlyEmpty:true}).changed) updated++;
+                    for (const {id,floor,originEvent,patch,partial} of additions) {
+                        if (copy.updateNpcProfile(id,patch,{floor,originEvent,source:'lorebook',onlyEmpty:true,
+                            ...(!copy.getNpcProfile(id).loreSeeded && {loreStatus:partial?'partial':'local'})}).changed) updated++;
                     }
                 }
             }

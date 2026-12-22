@@ -17,6 +17,7 @@ import * as identityRegistry from './identity_registry.js';
 import {identityLinks, identityTimeline, isDisguise, recordIntroductions} from './character_identity.js';
 import * as worldVisibility from './world_visibility.js';
 import { applyStoryProfiles, repairStoryRoles } from './story_roles.js';
+import { characterActivity } from './character_chronicle.js';
 import * as roleProfiles from './role_profiles.js';
 import * as factEditor from './fact_editor.js';
 import * as stateHistory from './state_history.js';
@@ -348,6 +349,7 @@ export class LongTermEpistemicGraph {
     }
     // NPC profile projection, lore/author precedence and reversible field history.
     getNpcProfile(npcId) { return roleProfiles.getNpcProfile(this, npcId); }
+    getNpcActivity(npcId, floor=Infinity) { return characterActivity(this,npcId,floor); }
     getNpcProfileHistory(npcId) { return roleProfiles.getNpcProfileHistory(this, npcId); }
 
 

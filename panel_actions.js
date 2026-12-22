@@ -833,7 +833,8 @@ export const wandActions = {
         const floor = (ctx.chat?.length || 0) - 1;
         const read=selectedRoleReader(ctx.chat);
         return {
-            sheet:[...characterSheet(graph,npcId,floor), ...characterDisposition(graph,npcId,floor)],
+            sheet:[...characterSheet(graph,npcId,floor), ...characterDisposition(graph,npcId,floor),
+                ...graph.getNpcActivity(npcId,floor)],
             timeline:characterChronicle(graph,npcId,floor),
             identities:identityTimeline(graph,npcId,floor,read),
             voice:characterVoice(graph,npcId,floor,read),
@@ -846,6 +847,7 @@ export const wandActions = {
         const row = ctx.chat?.[floor];
         return {
             ...graph.getNpcProfileHistory(npcId),
+            activity:graph.getNpcActivity(npcId,floor),
             floor, chatId: ctx.chatId, stamp: floorIdentity(row), swipe: row?.swipe_id ?? 0
         };
     },

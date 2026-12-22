@@ -1,3 +1,4 @@
+import { isProfileHeading } from './profile_fields.js';
 import { isDisguise } from './character_identity.js';
 import { refreshSkills, skillChanges } from './ability_history.js';
 // NPC profile projection, lore/author precedence and reversible field history.
@@ -133,7 +134,7 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
             const isExplicitClear = patch[key] === null;
             const nextVal = isExplicitClear ? '' : sanitizeProfileText(patch[key]);
             // 非手动模式不以空串清空已有槽位（除非显式 null 要求清除）
-            if (source !== 'manual' && !isExplicitClear && !nextVal) continue;
+            if (source !== 'manual' && !isExplicitClear && (!nextVal || isProfileHeading(nextVal))) continue;
             const oldVal = sanitizeProfileText(earlier ? earlier[key] : prof[key]);
             const originAtFloor=prof.revisions.findLast(rev=>(!late||rev.floor<=floor) &&
                 (hasOwn(rev.prev,key)||hasOwn(rev.next,key)))?.source || prof.baselineSources?.[key];

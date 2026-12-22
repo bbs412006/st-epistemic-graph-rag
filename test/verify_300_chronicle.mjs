@@ -131,7 +131,8 @@ test('对他人是否知情的判断只来自本人的历史，支持撤楼和�
     assert.ok(!characterChronicle(g,a,1).some(r=>r.value===claim));
     const h=load(g);
     h.rollbackFloor(3);
-    assert.deepEqual(characterChronicle(h,a),[]);
+    // Undoing the later judgment leaves the ordinary firsthand event.
+    assert.deepEqual(characterChronicle(h,a).map(r=>[r.floor,r.label,r.value]),[[1,'亲历',text]]);
     g.revokeKnowledge(a,'letter');
     assert.deepEqual(characterChronicle(g,a),[]);
 });

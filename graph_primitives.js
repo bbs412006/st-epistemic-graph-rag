@@ -1,3 +1,4 @@
+import { isProfileHeading } from './profile_fields.js';
 import { abilityRevision } from './ability_history.js';
 import { floorStamp } from './floor_source.js';
 import { atLabelBoundary } from './recall_paths.js';
@@ -137,7 +138,51 @@ export function cloneNpcProfile(raw) {
                 ...(r.loreSeeded ? { loreSeeded: true } : {})
             }))
         : [];
-    return out;
+    return repairProfileHeadings(out);
+}
+
+// Older extractors could consume the next Markdown heading as the value of
+// a blank lore field. Remove just that automatic operation. Replay each key
+// independently so rollback never resurrects it or drops a manual edit.
+export function repairProfileHeadings(profile) {
+    const revisions=Array.isArray(profile.revisions)?profile.revisions:[];
+    const automatic=source=>source==='story' || source==='lorebook';
+    let repaired=false;
+    for (const field of PROFILE_FIELDS) {
+        if (!isProfileHeading(profile[field]) && !revisions.some(r=>
+            isProfileHeading(r?.next?.[field]) || isProfileHeading(r?.prev?.[field]))) continue;
+        const history=revisions.filter(r=>r && (hasOwn(r.prev,field) || hasOwn(r.next,field)))
+            .sort((a,b)=>a.floor-b.floor);
+        const baseline=profile.baselineSources?.[field] || (!history.length && profile.source);
+        let value=history[0]?.prev?.[field] ?? (history.length ? '' : profile[field]);
+        let changed=automatic(baseline) && isProfileHeading(value);
+        if (changed) value='';
+        for (const [i,row] of history.entries()) {
+            const next=resolveProfileRevisionNext(history,i,field,profile[field]);
+            if (automatic(row.source) && isProfileHeading(next)) {
+                if (row.prev) delete row.prev[field];
+                if (row.next) delete row.next[field];
+                if (row.proofs) delete row.proofs[field];
+                changed=true;
+                continue;
+            }
+            if (changed) (row.prev ??= {})[field]=value;
+            value=next;
+        }
+        if (changed) {
+            profile[field]=value;
+            repaired=true;
+        }
+    }
+    if (repaired) {
+        profile.revisions=revisions.filter(r=>r && (r.abilityOps?.length ||
+            Object.keys(r.next || {}).length || Object.keys(r.prev || {}).length));
+        profile.updatedAtMsg=profile.revisions.at(-1)?.floor ?? null;
+        profile.loreSeeded=false;
+        profile.loreStatus='waiting';
+        profile.loreEntryHash='';
+    }
+    return profile;
 }
 
 /**

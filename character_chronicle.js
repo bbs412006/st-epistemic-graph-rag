@@ -3,12 +3,43 @@
 import { visibleCommitmentAt } from './commitment_ledger.js';
 import { isGenericTitleAlias } from './graph_primitives.js';
 import { verifiedObservation } from './perspective_beliefs.js';
+import { knowledgeStatus } from './knowledge_view.js';
 import { validRelationRevision } from './role_relations.js';
 
-const profileLabels = {role:'职务', appearance:'外貌', status:'处境', publicTraits:'性格', privateTraits:'内在'};
+const profileLabels = {role:'身份与职业', appearance:'外貌', status:'处境', publicTraits:'性格', privateTraits:'内在'};
 const promiseLabels = {open:'约定', progress:'约定进展', partial:'部分履约', fulfilled:'已兑现', cancelled:'已取消', breached:'已失约'};
 const endings = {goal:'目标结束', motivation:'动机结束', question:'疑问结束', intent:'意图结束', concern:'顾虑结束', concealment:'隐瞒结束', emotion:'情绪结束'};
 const learning = {ACTOR:'亲历', WITNESS:'目击', INFERRED:'本人推测', RUMOR_FALSE:'传闻', HEARSAY:'听说'};
+
+// The author can see recent activity even before a static profile exists.
+// This read-only view is never stored in status or fed back into a prompt.
+function knownText(fact,edge) {
+    if (!edge || edge.forgotten || edge.confidence===0) return '';
+    if (edge.distortedContent) return edge.distortedContent;
+    if (['INFERRED','RUMOR_FALSE'].includes(edge.sourceType)) return '';
+    return fact.content;
+}
+
+export function characterActivity(graph,id,floor) {
+    if (!graph.npcs.has(id) || graph.excludedNpcs.has(id)) return [];
+    const latest=new Map();
+    for (const [fid] of graph.knowledgeEdges.get(id) || []) {
+        const fact=graph.facts.get(fid);
+        if (!fact || fact.evidenceIssue || fact.sourceDeleted || fact.messageId>floor) continue;
+        const edge=graph._evidenceAt(id,fid,floor);
+        const value=knownText(fact,edge);
+        if (!value || edge.conflictRumor || knowledgeStatus(graph,id,fact,edge,floor)==='historical') continue;
+        const date=edge.learnedAtMsg;
+        if (!Number.isSafeInteger(date) || date<0 || date>floor) continue;
+        const kind=edge.sourceType;
+        if (!Object.hasOwn(learning,kind)) continue;
+        const prev=latest.get(kind);
+        const order=fact.orderIndex || 0;
+        if (prev && (prev.floor>date || (prev.floor===date && prev.order>order))) continue;
+        latest.set(kind,{label:'最近'+learning[kind],floor:date,value,factId:fid,order});
+    }
+    return [...latest.values()].sort((a,b)=>b.floor-a.floor || b.order-a.order).slice(0,2);
+}
 
 function changesOfKnowledge(graph,id,floor,add) {
     for (const [key,stored] of graph.knowledgeEdges.get(id) || []) {
@@ -16,9 +47,14 @@ function changesOfKnowledge(graph,id,floor,add) {
         if (!fact || fact.sourceDeleted || fact.evidenceIssue || fact.messageId > floor) continue;
         const notable = fact.isCore || fact.isSecret || fact.state || fact.narrative || fact.supersedesFactId ||
             ['milestone','high'].includes(fact.importance);
-        if (!notable && !stored.history?.length && !stored.conflictRumor && !stored.distortedContent) continue;
         const final = graph._evidenceAt(id,key,floor);
-        if (!final || final.confidence===0) continue;
+        if (!final || final.forgotten || final.confidence===0) continue;
+        // Most raw backfills have no ranking hint or revision history. Include
+        // the first valid account, even when nothing dramatic changed.
+        if (!stored.history?.length && !stored.conflictRumor) {
+            add(learning[final.sourceType] || '获知',knownText(fact,final),final.learnedAtMsg,'',key);
+            continue;
+        }
 
         // The source floor may predate the revelation by hundreds of turns.
         // Ask the graph for its valid projection, not every stored claim.
@@ -37,9 +73,10 @@ function changesOfKnowledge(graph,id,floor,add) {
             const changed = direct && previous && (previous.distortedContent || !['ACTOR','WITNESS'].includes(previous.sourceType));
             const label = (learning[edge.sourceType] || '获知') + (changed ? '核实' : '');
             // Never substitute the full truth as the quote behind a rumor.
-            if (!edge.distortedContent && ['RUMOR_FALSE','INFERRED'].includes(edge.sourceType)) continue;
-            const value = edge.distortedContent || fact.content;
-            if (notable || !direct || changed) add(label, value, date, '', key);
+            const value=knownText(fact,edge);
+            if (!value) continue;
+            if (!previous || notable || !direct || changed || previous.sourceType!==edge.sourceType)
+                add(label,value,date,'',key);
             previous = edge;
         }
     }
@@ -49,18 +86,18 @@ export function characterChronicle(graph, id, floor=Infinity) {
     const npc = graph.npcs.get(id);
     if (!npc || graph.excludedNpcs.has(id)) return [];
     const rows=[], anchors=new Map();
-    function add(label,value,at,quote='',factId) {
+    function add(label,value,at,quote='',factId,setting=false) {
         if (!value || !Number.isSafeInteger(at) || at<0 || at>floor) return;
-        const key = JSON.stringify([at, factId || '', factId ? '' : (quote || value)]);
+        const key = JSON.stringify([at, factId || '', setting ? 'setting' : factId ? '' : (quote || value)]);
         const prev = anchors.get(key);
         if (prev) {
             // Don't repeat the same moment just because an update, a promise
             // and an important fact point to it. Keep distinct role fields.
             if (!prev.quote && quote) prev.quote=quote;
-            if (label==='档案变化' && prev.label===label && !prev.value.includes(value)) prev.value+='；'+value;
+            if ((setting || label==='档案变化') && prev.label===label && !prev.value.includes(value)) prev.value+='；'+value;
             return;
         }
-        const row={label,value,floor:at,quote,...(factId && {factId})};
+        const row={label,value,floor:at,quote,...(factId && {factId}),...(setting && {setting:true})};
         rows.push(row);
         anchors.set(key,row);
     }
@@ -105,10 +142,11 @@ export function characterChronicle(graph, id, floor=Infinity) {
     }
     for (const row of graph.getNpcProfileHistory(id).changes) {
         if (!profileLabels[row.key] || row.previous===row.value) continue;
-        add('档案变化',profileLabels[row.key]+' · '+(row.value || '已清空'),row.floor,row.quote,row.factId);
+        const setting=row.source==='lorebook' && !row.quote;
+        add('档案变化',profileLabels[row.key]+' · '+(row.value || '已清空'),row.floor,row.quote,row.factId,setting);
     }
     changesOfKnowledge(graph,id,floor,add);
-    return rows.sort((a,b)=>b.floor-a.floor);
+    return rows.sort((a,b)=>b.floor-a.floor || Number(!!a.setting)-Number(!!b.setting));
 }
 
 // Match only unambiguous, attributed speech. Every token that can reach

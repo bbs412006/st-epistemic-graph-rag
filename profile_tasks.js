@@ -12,7 +12,7 @@ import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { looksLikeCardTitleLabel, reconcileLiveTurnSource, silentSource, turnEvidence } from './turn_source.js';
 import { extractQueryFloorText } from './story_filter.js';
 import { floorStamp, rowData, summaryBook } from './floor_source.js';
-import { buildLoreProfileMessages, collectCharacterLoreEntries, heuristicExtractProfileFromLore, matchLoreEntriesForNpc, parseLoreProfileResponse, resolveLorePlaceholders } from './lore_profile_sync.js';
+import { localBackfillProfile, buildLoreProfileMessages, collectCharacterLoreEntries, heuristicExtractProfileFromLore, matchLoreEntriesForNpc, parseLoreProfileResponse, resolveLorePlaceholders } from './lore_profile_sync.js';
 import { inheritPaused } from './task_recovery.js';
 import { matchesTurn, realtimeEventAt } from './turn_identity.js';
 import { detectTransAmPresence } from './transam_bridge.js';
@@ -528,22 +528,21 @@ export async function supplementBackfillProfiles(target,ctx,signal) {
     try {
         entries=await boundedTurnWait(collectCharacterLoreEntries(ctx,{excludeBooks:[summaryBook(ctx)]}),20000,signal);
     } catch { return []; }
-    if (!entries?.length || entries.incomplete || signal?.aborted) return [];
+    // A failed auxiliary read prevents withdrawals and a "ready" status,
+    // but cannot erase usable evidence from other successfully read books.
+    if (!entries || signal?.aborted) return [];
     const result=[];
     for(const record of first.values()) {
         const n=target.npcs.get(record.id);
         if (!n) continue;
         const match=matchLoreEntriesForNpc(entries,n.name,n.aliases);
-        if (!match.matched.length) continue;
-        const resolved=resolveLorePlaceholders(match.combinedText,{userName:ctx.name1,
-            charName:looksLikeCardTitleLabel(ctx.name2)?'':ctx.name2});
-        const local=heuristicExtractProfileFromLore(n.name,resolved);
+        const local=localBackfillProfile(ctx,n.name,match);
         const patch={};
         const p=target.getNpcProfile(record.id);
         for (const k of ['role','appearance','publicTraits']) {
             if (!p[k] && !p.protectedFields.includes(k) && local[k]) patch[k]=local[k];
         }
-        if (Object.keys(patch).length) result.push({...record,patch});
+        if (Object.keys(patch).length) result.push({...record,patch,partial:!!entries.incomplete});
     }
     return result;
 }

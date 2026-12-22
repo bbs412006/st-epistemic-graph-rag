@@ -4,7 +4,7 @@ import { icon } from './ui_art.js';
 import { findQuoteSpan } from './quote_match.js';
 
 const views = {
-    timeline: ['年表','重要经历、关系变化和目标进展会出现在这里。'],
+    timeline: ['年表','核实的亲历、目击、听闻和人物变化会出现在这里。'],
     sheet: ['档案','尚无能核实的分项资料。'],
     identities: ['身份','尚无登场、化名或身份揭晓记录。'],
     voice: ['口吻','本人在不同楼层反复使用的称呼和表达会出现在这里。'],
@@ -13,7 +13,9 @@ const pageSize = 10;
 const esc = value => String(value ?? '').replace(/[&<>"']/g,
     ch => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[ch]);
 
-export function storySource({floor, quote, value}) {
+export function storySource({floor, quote, value, setting}) {
+    if (setting) return '<small class="egm-story-setting">角色设定'+
+        (Number.isSafeInteger(floor) ? ' · #'+floor+' 起' : '')+'</small>';
     const linked = Number.isSafeInteger(floor) && floor >= 0;
     if (!linked && !quote) return '';
     return `<div class="egm-story-origin">

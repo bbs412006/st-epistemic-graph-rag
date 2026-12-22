@@ -9,7 +9,7 @@ import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 import { createCharacterStory, storySource } from './ui_character_story.js';
 
-const PANEL_VERSION = '3.0.0';
+const PANEL_VERSION = '3.0.1';
 let characterStory = null;
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
@@ -957,6 +957,7 @@ function memoriesTabHtml() {
               <strong class="egm-section-title">角色档案</strong>
               <span class="egm-hint-text" data-wb="npcProfileMeta" style="margin:0;font-size:11.5px;"></span>
             </div>
+            <div class="egm-profile-activity" data-wb="profileActivity" hidden></div>
             <div class="egm-settings-grid egm-profile-grid">
               <label class="egm-meta-field">
                 <span>身份 / 职业（公开）</span>
@@ -1671,8 +1672,8 @@ function settingsTabHtml(state = {}) {
             <option value="inline" ${s.realtimeBuildMode === 'inline' ? 'selected' : ''} data-description="主模型随回复建图，哈罗本地校验。漏项保留供智能补缺，不发起后台建图请求。" data-icon="edit">主模型内联</option>
           </select>
         </div>
-        <label class="egm-pref-row" title="角色首次登场时按需从世界书提取档案">
-          <span>世界书档案对齐<small>初次登场时调用记忆分析接口</small></span>
+        <label class="egm-pref-row" title="登场时按需从世界书提取，智能补缺时也在本机核对同名角色卡">
+          <span>世界书档案对齐<small>登场时按设置分析，智能补缺在本机核对设定与同名角色卡</small></span>
           <input type="checkbox" data-config-field="autoSeedProfileFromLore" ${s.autoSeedProfileFromLore !== false ? 'checked' : ''}>
         </label>
         <label class="egm-pref-row">
@@ -2279,7 +2280,7 @@ function bindProfileSizing(card, editor) {
 
 function profileOrigin(change) {
     if (!change) return '';
-    const label = ({ story: '剧情', lorebook: '世界书', manual: '手动' })[change.source] || '来源未记录';
+    const label = ({ story: '剧情', lorebook: '角色设定', manual: '手动' })[change.source] || '来源未记录';
     return Number.isInteger(change.floor) ? `第 ${change.floor} 楼 · ${label}` : `初始档案 · ${label}`;
 }
 
@@ -2375,6 +2376,13 @@ function renderProfileEditor(panel, profile, chatId, npcId) {
     const count = editor.timeline?.changes?.length || 0;
     const meta = card.querySelector('[data-wb="npcProfileMeta"]');
     if (meta) meta.textContent = count ? `${count} 条字段记录` : '可手动填写或从世界书同步';
+    const activity=card.querySelector('[data-wb="profileActivity"]');
+    const recent=editor.timeline?.activity?.[0];
+    if (activity) {
+        activity.hidden=!recent;
+        activity.innerHTML=recent ? '<strong>'+escapeHtml(recent.label)+' · #'+recent.floor+
+            '</strong>'+escapeHtml(recent.value) : '';
+    }
     const history = card.querySelector('[data-wb="profileHistoryBox"]');
     if (history) {
         if (switched) history.open = false;

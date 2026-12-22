@@ -5,6 +5,7 @@
  * 2. 结合登场楼层的实时语境提取当前阶段的静态固有属性骨架（非事件记忆），自动过滤 MVU/COT/状态栏机制条目；
  * 3. 后台静默建图复用同一套知情边界契约，输出可直接交给图谱引擎落库的标准增量对象。
  */
+import { personSection, isProfileHeading, staticProfileFields, plainProfileField } from './profile_fields.js';
 import { characterRules } from './character_contract.js';
 import { isGenericTitleAlias } from './graph_primitives.js';
 
@@ -61,7 +62,7 @@ export function isMechanismLoreEntry(entry) {
     if (entry.extra?.ta_big_summary_v1) return true;
     const comment = String(entry.comment || entry.name || '').trim();
     const content = String(entry.content || '').trim();
-    if (!content || content.length < 8) return true;
+    if (!content || (content.length < 8 && !Object.keys(staticProfileFields(content)).length)) return true;
     if (comment && (MECHANISM_ZH_TITLE_RE.test(comment) || MECHANISM_EN_TITLE_RE.test(comment))) return true;
     if (MECHANISM_BODY_RE.test(content)) return true;
     const tagDensity = (content.match(/<\/?[a-zA-Z][^>]*>/g) || []).length;
@@ -98,7 +99,7 @@ export async function collectCharacterLoreEntries(ctx, { excludeBooks = [] } = {
     const charLoreList = ctx.world_info?.charLore || ctx.extensionSettings?.world_info?.charLore || [];
     if (charAvatar && Array.isArray(charLoreList)) {
         for (const item of charLoreList) {
-            if (!item || item.name !== charAvatar) continue;
+            if (!item || (item.name !== charAvatar && item.name !== charAvatar.replace(/\.[^.]+$/u,''))) continue;
             for (const extraName of (Array.isArray(item.extraBooks) ? item.extraBooks : [])) {
                 const bn = String(extraName || '').trim();
                 if (bn && !excluded.has(bn)) bookNames.add(bn);
@@ -147,7 +148,7 @@ export async function collectCharacterLoreEntries(ctx, { excludeBooks = [] } = {
     if (bookNames.size && typeof ctx.loadWorldInfo !== 'function') collected.incomplete = true;
     // V2 角色卡内嵌 character_book 兜底（当尚未导出为独立世界书或未命中时）
     const embeddedBook = charObj?.data?.character_book;
-    if (embeddedBook) {
+    if (embeddedBook && !excluded.has(embeddedBook.name)) {
         pushEntries(embeddedBook.name || '(embedded)', normalizeEntryList(embeddedBook));
         if (embeddedBook.entries && typeof embeddedBook.entries==='object') collected.bookRead=true;
     }
@@ -204,10 +205,13 @@ export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [],
         // Do not even expose gated text as a title, prompt or cache key.
         const title=entry.comment || entry.keys?.slice(0, 3).join('/') || '未命名';
         const gated=STAGE_GATED_HEADING_RE.test(title);
-        const clean=partitionLore(entry.content,gated);
         const own=entry.comment===cleanName || entry.keys?.includes(cleanName);
+        const clean=partitionLore(entry.content,gated);
+        // Scope both the heuristic and the optional model's input. A single
+        // named character entry may still include the name as its first line.
+        const scoped=personSection(clean.text,cleanName,entry.keys,aliases);
         if (own && stages.length<16) stages.push(...clean.stages.slice(0,16-stages.length));
-        const snippet = clean.text.slice(0, Math.max(300, maxChars - used));
+        const snippet = scoped.slice(0, Math.max(300, maxChars - used));
         if (!snippet) continue;
         // Mention count and aliases can help find context but cannot give
         // the target a different character’s labeled ability.
@@ -218,7 +222,7 @@ export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [],
         // UIDs. An implicit UID must not fingerprint a hidden stage.
         const uid=entry.uid===entry.comment+'|'+fnv1aHex(entry.content)
             ? entry.comment+'|'+fnv1aHex(clean.text) : entry.uid;
-        picked.push({ ...entry, uid, content:snippet, snippet });
+        picked.push({ ...entry, uid, content:snippet, snippet, own });
         used += snippet.length + 32;
         if (used >= maxChars) break;
     }
@@ -296,21 +300,16 @@ export function heuristicExtractProfileFromLore(npcName, combinedText) {
     if (!text.trim()) return out;
 
     const findField = (labels) => {
-        const re = new RegExp(`(?:^|[\\n\\r•\\-*·【\\[])\\s*(?:${labels})\\s*[：:】\\]]\\s*([^\\n\\r]{2,140})`, 'i');
+        const re = new RegExp(`(?:^|[\\n\\r•\\-*·【\\[])\\s*(?:${labels})\\s*[：:】\\]][ \\t]*([^\\n\\r]{2,140})`, 'i');
         const m = re.exec(text);
         if (!m) return '';
         const val = m[1].replace(/[*_`]/g, '').trim().slice(0, 140);
-        if (!val || STAGE_GATED_LINE_RE.test(val)) return '';
+        if (!val || /^[#＃【\[]/u.test(val) || STAGE_GATED_LINE_RE.test(val)) return '';
         return val;
     };
 
-    out.role = findField('身份|职业|定位|职务|头衔|年级|所属|Role|Occupation');
-    out.appearance = findField('外貌|外形|特征|装束|穿着|外观|Appearance');
-    // 无副模型无法结合登场语境校验阶段，保守跳过易剧透的未来现状与隐藏暗线，只抽稳定基础骨架
-    out.status = '';
-    out.publicTraits = findField('性格|表象|公开印象|人设|个性|Personality|Traits');
-    out.privateTraits = '';
-
+    Object.assign(out, staticProfileFields(text));
+    // Alias and ability evidence keeps the stricter single-line syntax.
     const rawAliases = findField('别名|外号|小名|称呼|昵称|代号|Alias|Nickname');
     if (rawAliases) {
         out.aliases = rawAliases
@@ -329,6 +328,32 @@ export function heuristicExtractProfileFromLore(npcName, combinedText) {
             .slice(0, 6);
     }
 
+    return out;
+}
+
+// Read public details from a matching card locally. Never send the card to
+// a model or apply a card pack's description to an individual in its cast.
+export function localBackfillProfile(ctx,npcName,match) {
+    const card=ctx.characters?.[ctx.characterId];
+    const out={};
+    for (const entry of match.matched) {
+        if (!entry.own && !entry.comment?.includes(npcName)) continue;
+        const snippet=resolveLorePlaceholders(entry.snippet,{userName:ctx.name1,charName:npcName});
+        const fields=staticProfileFields(snippet);
+        for (const [key,value] of Object.entries(fields)) out[key] ??= value;
+    }
+    if (card && String(card.data?.name || card.name || '').trim()===npcName) {
+        const desc=card.data?.description || card.description;
+        const traits=card.data?.personality || card.personality;
+        if (typeof desc==='string' && !MECHANISM_BODY_RE.test(desc)) {
+            const fields=staticProfileFields(personSection(stripStageGatedLoreSections(desc),npcName));
+            for (const [key,value] of Object.entries(fields)) out[key] ??= value;
+        }
+        if (!out.publicTraits && typeof traits==='string' && !MECHANISM_BODY_RE.test(traits)) {
+            const text=stripStageGatedLoreSections(traits);
+            out.publicTraits=staticProfileFields(text).publicTraits || plainProfileField(text);
+        }
+    }
     return out;
 }
 
@@ -415,7 +440,7 @@ export function parseLoreProfileResponse(rawText, npcName = '') {
         .some(k => Object.hasOwn(obj, k));
     const parsed = extractBestJsonObject(rawText, isProfileObj);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const cleanStr = (v) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, 140) : '');
+    const cleanStr = (v) => (typeof v === 'string' && !isProfileHeading(v) ? v.replace(/\s+/g, ' ').trim().slice(0, 140) : '');
     const cleanList = (arr, filterGeneric = false) => (Array.isArray(arr) ? arr : [])
         .map(v => (typeof v === 'string' ? v.trim() : ''))
         .filter(v => v && v.length <= 24 && v.toLowerCase() !== String(npcName || '').trim().toLowerCase() && (!filterGeneric || !isGenericTitleAlias(v)))
