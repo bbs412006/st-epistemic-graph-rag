@@ -22,7 +22,7 @@ export { formatBackfillSkipSummary, formatEmptySmartBackfillMessage, planSources
     backfillAttemptId, resolveBackfillUnit } from './backfill_sources.js';
 export { estimateBackfillTokens, resolveBackfillBudget, estimateBatchTokens, nextBatch } from './backfill_budget.js';
 export { factRankingRule, extractionRules, calendarExtractionRules, backfillTrackingHint } from './extraction_rules.js';
-export { archiveEvidenceLocator, backfillPersonaHint, supportedPersonaGrant, npcGrantVerifier,
+export { rawPartProse, archiveEvidenceLocator, backfillPersonaHint, supportedPersonaGrant, npcGrantVerifier,
     explicitlyUnheard } from './backfill_evidence.js';
 export { decodeBatch } from './backfill_decode.js';
 export { shareBackfillFact, mergeBackfillItem, applyBackfillPersonaGrants, applyBackfillCommitments } from './backfill_merge.js';

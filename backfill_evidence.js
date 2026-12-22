@@ -1,8 +1,58 @@
 // Require literal source evidence for grants, persona accounts and archive references.
 import { includesQuote, findQuoteSpan } from './quote_match.js';
-import { floorStamp, missingFoldedOriginal, rowData } from './floor_source.js';
+import { floorStamp, hasManualHideMark, missingFoldedOriginal, rowData } from './floor_source.js';
 import { extractAssistantStoryText, escapeRegExpLiteral, stripTagBlocks, DEFAULT_ASSISTANT_NOISE_TAGS } from './story_filter.js';
 import { npcGrantVerifier as verifyNpcEvidence } from './npc_evidence.js';
+
+// Source offsets and lengths count the displayed speaker prefix once per
+// floor. Never turn the tail of a denial, quote or condition into new proof.
+// Only the selected, filtered assistant body may provide role information.
+export function rawPartProse(source, row, full) {
+    if (!source || !row || row.is_user || row.is_system || source.book || source.refs?.length !== 1 ||
+        hasManualHideMark(row) || missingFoldedOriginal(row) || rowData(row).role !== 'assistant' ||
+        (source.refs[0][1] && source.refs[0][1] !== floorStamp(row)) ||
+        !full || typeof source.text !== 'string' || (source.swipe != null && source.swipe !== (row.swipe_id ?? 0))) return '';
+    const prefix = (row.name || 'assistant') + '：';
+    const index = source.partIndex || 0;
+    const part = !index && source.text.startsWith(prefix) ? source.text.slice(prefix.length) : source.text;
+    if (!part) return '';
+    const start = Math.max(0, index * 6000 - prefix.length);
+    // Accept an unprefixed legacy source only when its position is unique.
+    let offset = start;
+    if (!full.startsWith(part, offset)) {
+        offset = full.indexOf(part);
+        if (offset < 0 || full.indexOf(part,offset+1) >= 0) return '';
+    }
+    return wholeRolePassage(full, offset, part.length);
+}
+
+export function wholeRolePassage(full, offset, length) {
+    const part=full.slice(offset,offset+length);
+    let prose = part;
+    if (offset) {
+        let cut = 0;
+        // A quoted anecdote can span several complete sentences.
+        for (const [open,close] of [['“','”'],['「','」'],['『','』'],['‘','’'],['"','"']]) {
+            const inside = open===close ? (full.slice(0,offset).match(/"/g)?.length || 0)%2
+                : full.lastIndexOf(open,offset-1) > full.lastIndexOf(close,offset-1);
+            if (!inside) continue;
+            const end = part.indexOf(close);
+            if (end < 0) return '';
+            cut = Math.max(cut,end+1);
+        }
+        if (!cut && !/[。！？!\n]/u.test(full[offset-1])) {
+            const stop=part.search(/[。！？!\n]/u);
+            if (stop < 0) return '';
+            cut=stop+1;
+        }
+        prose=prose.slice(cut);
+    }
+    if (offset+part.length < full.length) {
+        const stop=Math.max(...Array.from('。！？!?\n',c=>prose.lastIndexOf(c)));
+        prose=prose.slice(0,stop+1);
+    }
+    return prose.replace(/<\/?[\p{L}_][^<>]*>/gu,'\n').trim();
+}
 
 function normalizeBackfillQuote(str) {
     return String(str || '')

@@ -82,6 +82,8 @@ async function seed(page) {
         ok(g.updateRoleState(a,{kind:'goal',content:'打听信封主人',ttl:5},{floor:7}),'alternate goal');
         ok(await store.upgradeCopy('old-role',{facts:[['old','only original']]}),'pre-upgrade snapshot');
         ok(await store.upgradeCopy('old-role',{facts:[]}),'never overwrite first snapshot');
+        ok(await store.upgradeCopy('old-role',{roleSchema:1,facts:[['v2','before']]},{version:300}),'v3 copy');
+        await store.upgradeCopy('old-role',{roleSchema:2,facts:[]},{version:300});
         ok(await store.saveGraphWithUid('source','original-uid',g.serialize()),'save original');
         ok(await store.saveGraph('legacy',{graph:makeGraph().serialize()}),'legacy graph');
         const entry=logs.appendRecall('source',{floor:8,speaker:a,queryText:'问'.repeat(1400)+'查询末尾',
@@ -102,7 +104,10 @@ async function verifyAndClone(page) {
         const {store,makeGraph,ok,logs,a,b,c,factId,prompt,final,item}=window.haro;
         const saved=await store.upgradeCopy('old-role',null,{read:true});
         ok(saved.facts[0][0]==='old' && !await store.upgradeCopy('other-role'),'isolated pre-upgrade snapshot after reload');
+        const v3=await store.upgradeCopy('old-role',null,{read:true,version:300});
+        ok(v3.roleSchema===1 && v3.facts[0][0]==='v2','v3 copy must not overwrite or replace oldest copy');
         await store.deleteGraph('old-role');
+        ok(!await store.upgradeCopy('old-role',null,{version:300}),'remove v3 copy when clearing a chat');
         ok(!await store.upgradeCopy('old-role'),'remove upgrade copy when clearing a chat');
         const original=await store.loadGraphByMeta('source');
         ok(original.uid==='original-uid','UID alias after reload');

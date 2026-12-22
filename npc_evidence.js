@@ -1,3 +1,4 @@
+import { handoverRefused } from './encounter_action.js';
 import { findQuoteSpan, includesQuote, normalizeQuoteText } from './quote_match.js';
 
 // Only for model-generated grants. Imports, author edits, and existing knowledge
@@ -66,6 +67,97 @@ function overlaps(text, topic) {
         }
     }
     return false;
+}
+
+// Sharing a noun (the envelope) proves neither its contents nor who hid
+// them. Compare the proposition within the observer's own perceptual scope.
+const concealed = /藏进|藏入|暗藏|内藏|藏好|藏起|藏到|藏在|藏着|藏有|锁进|封入|塞进|塞入|装有|装着|内有|里面有|里有|暗格|暗袋|暗中|偷偷|悄悄|真实身份|化名|假名|内心|动机|故意骗|密令|密码|暗号|秘密|隐私|隐情|私密|\b(?:hid|hidden|secret|password|concealed)\b/iu;
+const observation = /亲眼看见|亲眼看到|看见|看到|看清|瞧见|望见|目击|目睹|见到|注意到|察觉|发现|认出|听见|听清|听到|读到|读出|读完|翻阅|查明|\b(?:saw|witnessed|noticed|observed|heard|read|discovered)\b/u;
+const uncertainObservation = /怀疑|猜|认为|以为|据说|听说|传言|传闻|仿佛|似乎|好像|可能|假装|假设|设想|想象|梦见|如果|假如|倘若|并非|声称|据称|并未|否认|不曾|未曾|没有|不知|不会|无法|没能|没看|没听|未看|未听|看不|听不|\b(?:if|not|never|pretend\w*|thought|perhaps|maybe)\b/u;
+const reported = /说|声称|宣称|转述|声言|提到|提起|告诉|转告|据称|\b(?:said|say|told)\b/u;
+const containing = /^([^,.;!?]{2,28}?)(?:里面|里|内|中)(?:装着|装有|藏着|藏有|放着|有|是)([^,.;!?]{2,50})$/u;
+const opening = /(?:打开|拆开|翻开|拉开|揭开)/u;
+const delegated = /让|请|叫|命令|托|帮忙|想要|准备|打算|未(?:能|曾)?|没|并不|不肯|拒绝/u;
+const sameItem = (seen, item) => seen === item || seen.replace(/^一[个张枚把本条封只份]/u, '') === item;
+const contents = /^(?:里面|里头|其中|内)(?:装的|装着的|装着|装有|放的|放着|有|竟)?(?:是)?/u;
+const hiddenAction = /^([^,.;!?"\n]{1,20}?)(?:把|将)([^,.;!?"\n]{2,30}?)(?:藏进|藏入|塞入|封入|塞进)了?([^,.;!?"\n]{2,30})$/u;
+
+// Keep names, colours, numbers, negations and attribution intact.
+function proposition(text) {
+    return text.replace(/\s+/gu, '').replace(/[.!]+$/u, '')
+        .replace(/(藏进|藏入|藏起|塞入|塞进|打开|拆开|发现|看到|看见)了/gu, '$1')
+        .replace(/藏入/gu, '藏进').replace(/将(?=[^,.;!?]{1,40}(?:藏进|塞入|塞进))/gu,'把');
+}
+
+// Opening a container can establish the item, never the earlier action.
+function provesContent(prefix, seen, target) {
+    const parts = containing.exec(target);
+    if (!parts) return false;
+    const [, container, item] = parts;
+    const visible = containing.exec(seen);
+    if (visible) return visible[1] === container && sameItem(visible[2], item);
+    return opening.test(prefix) && !uncertainObservation.test(prefix) && !delegated.test(prefix) &&
+        prefix.endsWith(container) && contents.test(seen) && sameItem(seen.replace(contents, ''), item);
+}
+
+function witnessed(prose, names, content, others) {
+    const target = proposition(content);
+    if (!target) return false;
+    const narrative = prose.replace(/"[^"]*(?:"|$)/gu, '…');
+    for (const sentence of narrative.split(/[.!?;\n]/u)) {
+        for (const name of names) {
+            if (!name) continue;
+            for (let i = sentence.indexOf(name); i >= 0; i = sentence.indexOf(name, i + name.length)) {
+                const before = sentence.slice(Math.max(0, i - 80), i).split(',').at(-1);
+                if (uncertainObservation.test(before) || reported.test(before) || observation.test(before)) continue;
+                const clauses = sentence.slice(i + name.length, i + name.length + 1800).trimStart().split(',', 3);
+                const [first, next = ''] = clauses;
+                if (opening.test(first) && contents.test(next) && !others.some(n => first.includes(n)) &&
+                    provesContent(proposition(first), proposition(next), target)) return true;
+                for (let k = 0; k < Math.min(clauses.length, 2); k++) {
+                    // The first clause may describe opening an object, or
+                    // an unrelated failed observation followed by 但.
+                    if (k && !/^(?:却|但|又|后来|随后|亲眼|亲耳|看见|看到|发现|认出|听到|读到)/u.test(clauses[k])) break;
+                    const clause = clauses[k];
+                    const sense = observation.exec(clause);
+                    if (!sense) continue;
+                    const prefix = clause.slice(0, sense.index);
+                    if (uncertainObservation.test(prefix) || others.some(n => prefix.includes(n))) continue;
+                    const seen = proposition(clause.slice(sense.index + sense[0].length).replace(/^了/u,''));
+                    if (!seen || reported.test(seen)) continue;
+                    if (seen === target) return true;
+                    if (uncertainObservation.test(seen)) continue;
+                    if (provesContent(proposition(k ? clauses[0] : prefix), seen, target)) return true;
+                    // A fact may itself name the observer. Do not include
+                    // a narrator's subsequent clause in what they saw.
+                    const own = proposition(name + clause);
+                    if (!k && (target === own || (/^(?:认出|看清|发现)/u.test(clauses[1]) &&
+                        target === own + ',' + proposition(clauses[1]) && !uncertainObservation.test(clauses[1])))) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Old edges do not preserve their quote. Correct only an unambiguous
+// container-only observation on a selected, verbatim hiding event. Further
+// sightings or other possible evidence leave the older account untouched.
+export function surfaceWitnessInSource(prose, names, content) {
+    const target = clean(content).replace(/[.!]$/u, '');
+    const parts = hiddenAction.exec(target);
+    if (!parts) return false;
+    const [, actor, item, container] = parts;
+    const own = names.map(clean).filter(Boolean);
+    const body = clean(prose);
+    if (own.some(n => target.includes(n)) || /["?]|他|她|对方|转告|告诉|听说|得知|发现|原来|打开|拆开|揭开/u.test(body)) return false;
+    const lines = body.split(/[.!;\n]/u).map(s => s.trim()).filter(Boolean);
+    const observations = lines.filter(s => own.some(n => s.includes(n)));
+    if (observations.length !== 1 || !lines.includes(target)) return false;
+    const s = observations[0];
+    if (!s.endsWith(container) || s.includes(actor) || s.includes(item)) return false;
+    return own.some(n => s.startsWith(n) && /^(?:只|仅|只是|仅仅|亲眼)?(?:看见|看到|瞧见|望见)了?(?:[^,.;!?"\n]{1,12}?(?:有|放着|摆着|搁着))?(?:一?个|一?只|一?封)?$/u.test(
+        s.slice(n.length, -container.length)));
 }
 
 function contradiction(body, start, quote, names, topic, { speaker = false, type, heard = '' }) {
@@ -191,7 +283,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
         const start = span.start;
         const quote = span.matched;
         const names = namesFor(grant.npcId, owner);
-        const type = grant.sourceType;
+        const type = grant.sourceType ?? 'WITNESS';
         let pronounInfo = null;
         if (quote && !names.some(n => quote.includes(n))) {
             pronounInfo = resolvePronounAntecedent(quote, start, names, type);
@@ -218,6 +310,46 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
         for (const name of names) topic = topic.replaceAll(name, ' ');
         topic = topic.replace(/[.,;!?"]/gu, ' ').trim();
         const subjectNames = pronounInfo ? pronounInfo.pronounNames : names;
+        if (type === 'WITNESS' || type === 'ACTOR') {
+            const content = clean(fact?.content);
+            const restricted = content && (fact?.isSecret || concealed.test(content));
+            if (version && (!quote || !includesQuote(quote, version))) {
+                // Older models sometimes quote the listener's reaction to
+                // the immediately preceding direct speech, not the speech.
+                const received = type === 'WITNESS' && !restricted &&
+                    body.slice(0, start).endsWith('"' + version + '"') &&
+                    names.some(n => quote.startsWith(n) && /^(?:只|也|亲耳)?听到(?:了)?这句话(?:[,.]|$)/u.test(quote.slice(n.length)));
+                if (!received) return '直接获知的版本须有原句';
+            }
+            // Compatible with older public observations such as the light
+            // coming on. A roster alone cannot witness another person's act.
+            if (type === 'WITNESS' && !quote && !restricted && !names.some(n => body.includes(n)) &&
+                otherNamesFor(names).some(n => content.includes(n))) return '未在原文找到该行为的目击者';
+            if (restricted && type === 'WITNESS') {
+                const prefix = body.slice(0, start);
+                if (quote && ((prefix.match(/"/g)?.length || 0) % 2 ||
+                    uncertainObservation.test(prefix.split(/[.!?;,\n]/u).at(-1)))) return '引文位于对话或非实述语境';
+                if (!witnessed(quote || body, subjectNames, content, otherNamesFor(names))) return '目击原句未证实完整事实';
+            }
+            if (type === 'ACTOR' && quote && subjectNames.some(n => handoverRefused(body, quote, n))) {
+                return '原文明确拒收，不能记为已收到';
+            }
+            if (restricted && type === 'ACTOR') {
+                if (names.some(n => {
+                    const at = content.indexOf(n);
+                    return at > 0 && /(?:装有|藏有|暗藏|装着|内藏)[^.,;!?]*(?:交给|递给|送给|还给|交到|递到)了?$/u.test(content.slice(0, at));
+                })) return '收到容器不能证明知道隐藏内容';
+                const hiding = hiddenAction.exec(content.replace(/[.!]$/u, ''));
+                if (hiding && ![...names, ...subjectNames].some(n => hiding[1].includes(n))) return '不能把他人隐藏的动作记作本人亲历';
+                if (quote && ![...names, ...subjectNames].some(n => content.includes(n))) {
+                    if (containing.test(proposition(content))) {
+                        if (!witnessed(quote, subjectNames, content, otherNamesFor(names))) return '原文未证实本人获知容器内的物件';
+                    } else if (!includesQuote(quote, content.replace(/[.!]$/u, '')) && perceived.test(quote)) {
+                        return '不能据观察线索认定本人做过此事';
+                    }
+                }
+            }
+        }
         if (quote && (type === 'WITNESS' || type === 'ACTOR')) {
             const cue = clean(grant.noticedCue);
             if (type === 'WITNESS' && (fact?.subtle || fact?.requiresAbilities?.length) && (!cue || !includesQuote(quote, cue))) {

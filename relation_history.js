@@ -9,6 +9,22 @@ const meaningful = v => Boolean(v?.stance || v?.trust || v?.note);
 const filled = obj => Object.keys(obj).length > 0;
 const stored = raw => raw && typeof raw === 'object' && !Array.isArray(raw);
 
+// Separate attestations on the same floor can belong to different backfill
+// sources. A retraction must remove only the change grounded in that source.
+function proof(row) {
+    if (!row || manual(row)) return {};
+    const {evidence,originEvent} = row;
+    return {
+        ...(typeof evidence === 'string' && evidence && evidence.length <= 240 && {evidence}),
+        ...(typeof originEvent === 'string' && originEvent && {originEvent})
+    };
+}
+
+function sameSource(a,b) {
+    return !order(a,b) && a.originEvent === b.originEvent && a.evidence === b.evidence &&
+        (!a.evidence || a.next?.evidenceFactId === b.next?.evidenceFactId);
+}
+
 function clean(raw, acceptBlank = true) {
     const out = {};
     for (const k of fields) {
@@ -28,12 +44,24 @@ function changes(prev, next) {
     return patch;
 }
 
-function replay(baseline, revisions, floor = Infinity) {
-    let state = { ...blank(), ...baseline }, updatedAtMsg = null;
+function replay(baseline, revisions, floor = Infinity, project = null) {
+    let state = { ...blank(), ...baseline }, updatedAtMsg = null, noteField;
     for (const rev of revisions) {
         if (rev.floor > floor) break;
-        if (rev.remove) state = blank();
-        Object.assign(state, rev.next);
+        const patch = project ? project(rev) : rev.next;
+        if (!patch) continue;
+        if (rev.remove) {
+            state = blank();
+            noteField = null;
+        }
+        // Generated notes quote one particular stance or trust level.
+        // Never carry that sentence across a reversal of the same field.
+        if (noteField && patch[noteField] != null && patch[noteField] !== state[noteField]) {
+            state.note = '';
+            noteField = null;
+        }
+        if (patch.note != null) noteField = rev.evidence ? (patch.stance ? 'stance' : 'trust') : null;
+        Object.assign(state, patch);
         updatedAtMsg = rev.floor;
     }
     return { ...state, updatedAtMsg };
@@ -58,7 +86,7 @@ function compact(rows) {
     const revisions = [];
     for (const rev of rows.sort(order)) {
         const last = revisions.at(-1);
-        if (!last || order(rev, last)) revisions.push(rev);
+        if (!last || !sameSource(rev,last)) revisions.push(rev);
         else if (rev.remove) revisions[revisions.length - 1] = rev;
         else Object.assign(last.next, rev.next);
     }
@@ -71,7 +99,7 @@ export function readRelation(raw) {
         .filter(r => validFloor(r?.floor)).sort(order);
     if (raw.historyVersion === 2) {
         const revisions = rows.map(r => ({
-            floor: r.floor, source: manual(r) ? 'manual' : 'story',
+            floor: r.floor, source: manual(r) ? 'manual' : 'story', ...proof(r),
             ...(r.remove === true && { remove: true }), next: clean(r.next)
         })).filter(r => r.remove || filled(r.next));
         return materialize(clean(raw.baseline), compact(revisions), !!raw.incompleteHistory);
@@ -108,11 +136,11 @@ export function readRelation(raw) {
     return materialize(null, compact(revisions), incomplete);
 }
 
-export function relationAt(raw, floor = Infinity) {
+export function relationAt(raw, floor = Infinity, project = null) {
     const rel = raw?.historyVersion === 2 ? raw : readRelation(raw);
     if (!rel) return null;
-    const state = !Number.isFinite(floor) || floor >= rel.updatedAtMsg
-        ? rel : replay(rel.baseline, rel.revisions, floor);
+    const state = !project && (!Number.isFinite(floor) || floor >= rel.updatedAtMsg)
+        ? rel : replay(rel.baseline, rel.revisions, floor, project);
     if (!meaningful(state)) return null;
     return { stance: state.stance, trust: state.trust, note: state.note, updatedAtMsg: state.updatedAtMsg };
 }
@@ -123,7 +151,10 @@ export function mergeRelationHistory(existing, incoming) {
     const a = readRelation(existing), b = readRelation(incoming);
     if (!a || !b) return a || b;
     const own = new Map(a.revisions.map(r => [r.floor + r.source, r]));
+    const key = r => JSON.stringify([r.floor, r.source, r.originEvent, r.evidence, r.next.evidenceFactId, r.next]);
+    const seen = new Set(a.revisions.filter(r=>r.evidence).map(key));
     const other = b.revisions.filter(r => {
+        if (r.evidence && seen.has(key(r))) return false;
         const match = own.get(r.floor + r.source);
         return !match || (!r.remove && !match.remove);
     });
@@ -131,7 +162,7 @@ export function mergeRelationHistory(existing, incoming) {
     return materialize(baseline, compact([...other, ...a.revisions]), a.incompleteHistory || b.incompleteHistory);
 }
 
-export function writeRelation(raw, patch, { floor, source, remove = false, restore = false } = {}) {
+export function writeRelation(raw, patch, { floor, source, remove = false, restore = false, evidence, originEvent, projectBefore } = {}) {
     const previous = readRelation(raw), rows = previous?.revisions || [];
     const isManual = source === 'manual';
     const value = clean(patch, isManual || restore);
@@ -146,8 +177,9 @@ export function writeRelation(raw, patch, { floor, source, remove = false, resto
         }
         floor = rows.at(-1).floor;
     }
-    const sameFloor = rows.find(r => r.floor === floor && manual(r) === isManual);
-    const before = replay(previous?.baseline, rows, floor);
+    const revisionProof = proof({source, evidence, originEvent});
+    const sameFloor = rows.findLast(r => sameSource(r, {floor, source:isManual?'manual':'story', ...revisionProof, next:value}));
+    const before = replay(previous?.baseline, rows, floor, projectBefore);
     const delta = restore ? value : changes(before, value);
     if (remove && !restore && !meaningful(before)) return { changed: false };
     if (!remove && !filled(delta)) return { changed: false };
@@ -159,8 +191,11 @@ export function writeRelation(raw, patch, { floor, source, remove = false, resto
             if (!filled(delta)) return { changed: false };
         }
     }
+    // A protected field cannot be overridden indirectly via a new reference.
+    if (revisionProof.evidence && !meaningful(delta)) return { changed: false };
+    if (revisionProof.evidence && value.evidenceFactId) delta.evidenceFactId = value.evidenceFactId;
     const revision = {
-        floor, source: isManual ? 'manual' : 'story',
+        floor, source: isManual ? 'manual' : 'story', ...revisionProof,
         ...((remove || sameFloor?.remove) && { remove: true }),
         next: remove ? delta : { ...sameFloor?.next, ...delta }
     };

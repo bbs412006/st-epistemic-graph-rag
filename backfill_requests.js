@@ -1,17 +1,18 @@
 // Haro runtime · Provider budget, bounded retries and adaptive batch splitting.
+import { characterRoster, beliefRule } from './character_contract.js';
 import { backfillPersonaHint } from './backfill_evidence.js';
 import { backfillTrackingHint, calendarExtractionRules, extractionRules } from './extraction_rules.js';
 import { buildEscapedBackfillPrompt } from './model_json.js';
 import { decodeBatch } from './backfill_decode.js';
 import { estimateBackfillTokens, estimateBatchTokens, nextBatch, resolveBackfillBudget } from './backfill_budget.js';
-import { getSettings } from './runtime_config.js';
+import { getSettings, currentStoryFilter } from './runtime_config.js';
 import { traceApiCall } from './diagnostics.js';
 import { usesTransAmCalendar } from './turn_source.js';
 import { getContext } from '../../../extensions.js';
 import { graph } from './runtime_session.js';
 import { buildBackfillSystemPrompt, detectProviderModelInfo, detectTransAmKernel, generateSummary } from './provider_api.js';
 
-export function createBackfillRequests(ctx,settings,{controller,active,abortErr,setProgress}) {
+export function createBackfillRequests(ctx,settings,{controller,active,abortErr,setProgress,approved}) {
     const presetCalendar = usesTransAmCalendar();
     const timeAnchor = graph.ensureBaselineTimeAnchor(getContext()?.chat || [], presetCalendar);
     const initialApiCfg = {...(getSettings().summaryApi || { mode: 'tavern' })};
@@ -32,7 +33,7 @@ export function createBackfillRequests(ctx,settings,{controller,active,abortErr,
     const decodeWithKnown = (rawOut, targetBatch) => {
         const liveAnchor = graph.timeAnchor || timeAnchor;
         return decodeBatch(rawOut, targetBatch, {
-            graph, presetCalendar,
+            graph, presetCalendar, storyFilter: currentStoryFilter(settings), approved,
             chat: getContext()?.chat,
             fallbackStoryTime: liveAnchor?.currentLabel || liveAnchor?.baseLabel || '',
             hasKnownFact: (npc, id) => {
@@ -60,14 +61,15 @@ export function createBackfillRequests(ctx,settings,{controller,active,abortErr,
             : targetBatch.map((s, i) => 'SOURCE ' + i + '\n' + s.text).join('\n\n');
         const liveAnchor = graph.timeAnchor || timeAnchor;
         const anchorHeader = presetCalendar ? 'Use the time of each source only.' : `TIMELINE ANCHOR: baseline="${liveAnchor.baseLabel}", latest="${liveAnchor.currentLabel}"`;
-        const roster = [...graph.npcs.keys()].filter(id => !graph.isNpcArchived?.(id)).slice(0,50);
+        const roster = characterRoster(graph, targetBatch.map(row=>row.text).join('\n'),
+            Math.min(...targetBatch.flatMap(row=>row.refs.map(([floor])=>floor))), [], 50);
         const excluded = [...graph.excludedNpcs.values()].map(n=>n.name).slice(0,50);
         const trackingHint = settings.autoCommitments !== false && (graph.commitments?.size || graph.facts?.size)
             ? backfillTrackingHint(graph,targetBatch) : '';
         const prompt = `${anchorHeader}${trackingHint}${graph.activePersonaId ? backfillPersonaHint(graph,targetBatch) : ''}\nKnown memory owners (reuse names, do not invent knowledge): ${JSON.stringify(roster)}\nAuthor-excluded memory owners (do not register or grant): ${JSON.stringify(excluded)}\n\n${rawPrompt}`;
         return traceApiCall(escaped ? '回填重试' : '回填提取', ctx, async diagnostics => {
             const raw = await generateSummary(apiCfg, {
-                systemPrompt: attemptSysPrompt, prompt, diagnostics, graphBuild:true, requireComplete:true,
+                systemPrompt: settings.recallV2?.theoryOfMind===false ? attemptSysPrompt.replace(beliefRule,'') : attemptSysPrompt, prompt, diagnostics, graphBuild:true, requireComplete:true,
                 signal: controller?.signal, timeoutMs: 300000,
                 ...(bypassTransAmFetch !== undefined ? { bypassTransAmFetch } : {})
             }, ctx);

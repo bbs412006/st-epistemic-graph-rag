@@ -66,9 +66,11 @@ async function syncCurrentChatGraphImpl(chatId,choice) {
     if (resolved.source!=='recovered') storeState.graphSyncBase = original;
     if (storage.upgradeCopy) {
         const old=resolved.data;
-        const migrate=old && !old.roleSchema && (old.facts?.length || old.personas?.length || old.commitments?.length);
+        const migrate=old && (old.roleSchema??0)<2 &&
+            (old.facts?.length || old.npcs?.length || old.personas?.length || old.commitments?.length);
         try {
-            const exists=await storage.upgradeCopy(chatId,migrate?old:null);
+            const exists=await storage.upgradeCopy(chatId,migrate?old:null,{version:300}) ||
+                await storage.upgradeCopy(chatId);
             if (currentChatId()!==chatId) return false;
             storeState.upgradeCopyChat=exists?chatId:'';
         } catch {

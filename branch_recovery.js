@@ -1,4 +1,5 @@
 // Rollback, selection of a swipe, deletion, truncation and dependent evidence.
+import {aliasSnapshot, updateAliasSources} from './alias_sources.js';
 import { retractProfileSources } from './role_profiles.js';
 import { addEvidence, cloneEvidence, removeEvidence, shiftEvidence } from './knowledge_history.js';
 import { removePersonaEvidence, restorePersonaEvidence, shiftPersonaEvidence, snapshotPersonaEvidence } from './persona_knowledge.js';
@@ -173,20 +174,7 @@ export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, 
         if (keepVerifiedRecalls) retainedReceipts.push(row);
         graph.verifiedRecalls.delete(id);
     }
-    for (const npc of graph.npcs.values()) {
-        if (!npc?.aliasCandidates || typeof npc.aliasCandidates !== 'object') continue;
-        for (const [alias, info] of Object.entries(npc.aliasCandidates)) {
-            if (!Array.isArray(info?.floors)) continue;
-            const nextFloors = info.floors.filter(fl => fl !== floorIndex);
-            if (nextFloors.length === 0) delete npc.aliasCandidates[alias];
-            else {
-                info.floors = nextFloors;
-                info.count = nextFloors.length;
-                info.lastSeenMsg = nextFloors[nextFloors.length - 1];
-            }
-        }
-        if (Object.keys(npc.aliasCandidates).length === 0) delete npc.aliasCandidates;
-    }
+    updateAliasSources(graph,at=>at===floorIndex?null:at);
     if (removedFactIds.size > 0 || removedPairs.size > 0) {
         graph.pruneRecallLog({ factIds: removedFactIds, removedPairs });
         graph.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
@@ -267,6 +255,7 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
     const snapRecallLog = graph.recallLog.has(floorIndex)
         ? Array.from(graph.recallLog.get(floorIndex).entries()).map(([nid, set]) => [nid, Array.from(set)])
         : null;
+    const aliasOps=aliasSnapshot(graph,floorIndex);
     const snapProfileOps = [];
     const snapRelationOps = [];
     for (const [npcId, npc] of graph.npcs) {
@@ -307,6 +296,7 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
         ...feedbackSnapshot([...graph.judgeFeedback],floorIndex),
         ...receiptSnapshot({verifiedRecalls:receipts,recallStamp:previousStamp},floorIndex),
         ...(snapRecallLog && snapRecallLog.length ? { recallLog: snapRecallLog } : {}),
+        ...(aliasOps.length && {aliasOps}),
         ...(snapProfileOps.length ? { profileOps: snapProfileOps } : {}),
         ...(snapRelationOps.length ? { relationOps: snapRelationOps } : {}),
         ...(previousStamp && !snapEvents.length && snapRelationOps.length && {relationStamp:previousStamp}),
@@ -323,6 +313,9 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
     const targetSnap = graph.swipeBranches.get(floorIndex)?.get(newKey);
     if (!targetSnap || (canRestore && !canRestore(targetSnap))) return false;
 
+    for (const [owner,alias,min,verified] of targetSnap.aliasOps || []) {
+        if (graph.npcs.has(owner)) graph.recordAliasCandidate(owner,alias,floorIndex,{minFloorsToPromote:min,verified});
+    }
     for (const [evId, ev] of targetSnap.events) {
         graph.events.set(evId, { ...ev });
     }
@@ -377,7 +370,9 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
                 floor: floorIndex,
                 source: op.source || 'story',
                 originEvent:op.originEvent??null,
+                proofs:op.proofs,
                 recordRevision: true,
+                ...(op.abilityOps && {allowAbilities:true, abilityOps:op.abilityOps}),
                 ...(op.loreSeeded ? { loreSeeded: true } : {})
             });
         }
@@ -387,6 +382,7 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
             if (!nid || !target || !op) continue;
             graph._writeRelation(nid, target, op.next || op, {
                 floor: floorIndex, source: op.source || 'story',
+                evidence: op.evidence, originEvent: op.originEvent,
                 restore: true, remove: op.remove === true
             });
         }
@@ -511,23 +507,7 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
     removeFeedback(graph,r=>r.floor===deletedIndex);
     for (const r of graph.judgeFeedback.values()) if (r.floor>deletedIndex) r.floor--;
     for (const row of graph.verifiedRecalls.values()) if (row.floor > deletedIndex) row.floor--;
-    for (const npc of graph.npcs.values()) {
-        if (!npc?.aliasCandidates || typeof npc.aliasCandidates !== 'object') continue;
-        for (const [alias, info] of Object.entries(npc.aliasCandidates)) {
-            if (!Array.isArray(info?.floors)) continue;
-            const nextFloors = info.floors
-                .filter(fl => fl !== deletedIndex)
-                .map(fl => (fl > deletedIndex ? fl - 1 : fl));
-            if (!nextFloors.length) {
-                delete npc.aliasCandidates[alias];
-            } else {
-                info.floors = nextFloors;
-                info.count = nextFloors.length;
-                info.lastSeenMsg = nextFloors[nextFloors.length - 1];
-            }
-        }
-        if (Object.keys(npc.aliasCandidates).length === 0) delete npc.aliasCandidates;
-    }
+    updateAliasSources(graph,at=>at>deletedIndex?at-1:at);
     if (removedFactIds.size > 0) {
         graph.pruneRecallLog({ factIds: removedFactIds });
         graph.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
@@ -710,6 +690,7 @@ export function truncateFromFloor(graph, minFloor) {
         graph.pruneRecallLog({ factIds: removedFactIds, removedPairs });
         graph.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
     }
+    updateAliasSources(graph,at=>at>=minFloor?null:at);
     graph.rollbackProfileFromFloor(minFloor);
     updateAllBeliefs(graph, row => row.observedAtMsg >= minFloor || removedFactIds.has(row.factId) ? null : row);
     graph.rollbackRelationsFromFloor(minFloor);

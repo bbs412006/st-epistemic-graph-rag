@@ -1,3 +1,4 @@
+import { availableSkills } from './ability_history.js';
 // Per-NPC evidence, propagation and testimony.
 import { addEvidence, historyOf, knowledgeAsOf, rebuildKnowledge } from './knowledge_history.js';
 import { dependsOnEvidence, sourceStamp } from './graph_primitives.js';
@@ -9,13 +10,18 @@ import { dependsOnEvidence, sourceStamp } from './graph_primitives.js';
 export function _evidenceAt(graph, npc, id, floor = Infinity, stamp = null, trace = null, privateEdges = null) {
     const fact = graph.facts.get(id);
     const stored = (privateEdges || graph.knowledgeEdges.get(npc))?.get(id);
-    if (!stored || !fact || fact.messageId > floor || fact.authorRevoked?.includes(npc) ||
+    if (!stored || !fact || fact.identityQuote === false || fact.messageId > floor || fact.authorRevoked?.includes(npc) ||
         graph.isFactSourceDeleted(fact)) return null;
     const selected = knowledgeAsOf(stored, floor);
+    // An earlier capability-granting branch can be undone without deleting
+    // this later observation. Check the ability at acquisition, not today.
+    const skillsOK=r=>!fact.requiresAbilities?.length || r.manual ||
+        !(r.sourceType==='WITNESS' || r.sourceType==='INFERRED' || (r.sourceType==='ACTOR' && fact.inferenceTarget)) ||
+        fact.requiresAbilities.every(a=>availableSkills(graph.npcs.get(npc),r.learnedAtMsg).includes(a));
     // The common direct evidence case needs no history scan. When checking
     // a sender only its own version matters, never its subsequent rumors.
-    if (!stamp && (!selected || (!dependsOnEvidence(selected) && !selected.conflictRumor))) return selected;
-    if (stamp && selected && !dependsOnEvidence(selected) && sourceStamp(selected) === stamp) return selected;
+    if (!stamp && (!selected || (!dependsOnEvidence(selected) && !selected.conflictRumor && skillsOK(selected)))) return selected;
+    if (stamp && selected && skillsOK(selected) && !dependsOnEvidence(selected) && sourceStamp(selected) === stamp) return selected;
 
     // Cache during this one read only. A missing premise must not make
     // verification of a chain revisit its earlier links exponentially.
@@ -26,6 +32,7 @@ export function _evidenceAt(graph, npc, id, floor = Infinity, stamp = null, trac
     if (path.has(key) || path.size >= 64) return null;
     path.add(key);
     const supported = r => {
+        if (!skillsOK(r)) return false;
         if (!dependsOnEvidence(r)) return true;
         if (r.verifiedSource) {
             return graph.excludedNpcs?.has(r.sourceNpc) ||
@@ -113,7 +120,7 @@ export function grantKnowledge(graph, {
     if (!fact || !resolvedNpc || !Number.isFinite(learnedAtMsg) || fact.messageId > learnedAtMsg) return false;
     if (graph.archivedNpcs.has(resolvedNpc)) return false;
     // An author correction remains in force across replays and later TELLs.
-    if (fact.authorRevoked?.includes(resolvedNpc)) return false;
+    if (fact.authorRevoked?.includes(resolvedNpc) || fact.identityQuote === false) return false;
     if (scene && Number.isInteger(scene.segmentIndex)) {
         if (scene.messageId !== learnedAtMsg || !scene.participants.includes(resolvedNpc)) return false;
         if (ev?.messageId === learnedAtMsg && fact.segmentIndex > segmentIndex) return false;
@@ -137,11 +144,15 @@ export function grantKnowledge(graph, {
         if (!isBackfill) {
             if (!ev?.participants?.includes(resolvedNpc) || learnedAtMsg !== fact.messageId) return false;
         }
-        if (fact.inferenceTarget && !required.every(a => graph.npcs.get(resolvedNpc).abilities?.includes(a))) {
+        if (fact.inferenceTarget && !required.every(a => availableSkills(graph.npcs.get(resolvedNpc),learnedAtMsg).includes(a))) {
             return false;
         }
     } else if (sourceType === 'WITNESS') {
-        if (!required.every(a => graph.npcs.get(resolvedNpc).abilities?.includes(a))) return false;
+        // Tracking a person in an inline or background response never
+        // proves attendance. Backfill validates each original independently.
+        if (!isBackfill && (ev?.deltaStamp || Array.isArray(ev?.trackedNpcs)) &&
+            learnedAtMsg === fact.messageId && !ev.participants?.includes(resolvedNpc)) return false;
+        if (!required.every(a => availableSkills(graph.npcs.get(resolvedNpc),learnedAtMsg).includes(a))) return false;
         if (needsPresenceOrSource && !isBackfill) {
             if (learnedAtMsg === fact.messageId) {
                 if (!ev?.participants?.includes(resolvedNpc)) return false;
@@ -188,7 +199,7 @@ export function grantKnowledge(graph, {
             }
         }
     } else if (sourceType === 'INFERRED') {
-        if (!required.every(a => graph.npcs.get(resolvedNpc).abilities?.includes(a))) return false;
+        if (!required.every(a => availableSkills(graph.npcs.get(resolvedNpc),learnedAtMsg).includes(a))) return false;
         if (!resolvedBasisIds.length ||
             !resolvedBasisIds.every(id => id !== resolvedFactId && graph._evidenceAt(resolvedNpc, id, learnedAtMsg))) {
             return false;

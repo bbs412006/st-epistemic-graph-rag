@@ -1,0 +1,156 @@
+// Author-only projection. The same fact may move an item, establish an
+// occupation or show a skill. None of these rows creates a grant or an ability.
+import { isDisguise } from './character_identity.js';
+import { characterChange, roleClause, sheetSlot, asItemHolder } from './role_engine.js';
+
+const labels = {
+    identity:'身份', role:'职业', office:'职务', affiliation:'所属势力',
+    appearance:'外貌', outfit:'穿戴', health:'伤势与健康', status:'当前处境',
+    owner:'所有物品', holder:'持有物品', location:'存放位置', ability:'能力表现',
+    publicTraits:'公开性格', privateTraits:'内在底细',
+};
+const hidden = /暗中|秘密|隐瞒|瞒着|伪装|真实身份|私下|偷偷|未公开|不知情|心想|不为人知|私密|隐藏/u;
+const blocked = (graph, f) => !f || f.manual || f.authorRevoked?.length || f.authorOriginalContent ||
+    f.sourceDeleted || f.isSecret || f.subtle || f.inferenceTarget || f.evidenceIssue || f.isFalseRumor ||
+    f.requiresAbilities?.length || graph.isFactSourceDeleted(f) || graph.events.get(f.eventId)?.backfill?.book;
+
+// Revalidate imported quotes too. Store only a short, single-source passage;
+// never persist unverified model metadata or an entire neighbouring exchange.
+export function sheetEvidence(graph, f, quote, prose) {
+    if (blocked(graph,f) || f.identityQuote || typeof quote!=='string' || !quote || quote.length>180 ||
+        hidden.test(quote) || /[<>“”「」『』"\n；;]/u.test(quote)) return;
+    const endOnly=!f.state && /辞去|卸任|辞任|不再担任/u.test(quote);
+    if (!f.state && !endOnly) return;
+    const line=roleClause(quote);
+    const name=endOnly?[...graph.npcs.values()].find(n=>line.startsWith(n.name))?.name:f.state.entity;
+    if (!name) return;
+    const npcId=graph.npcs.has(name)?name:graph.resolveNpcId(name);
+    const npc=graph.npcs.get(npcId);
+    if (npc && (npc.name!==name || graph.findExcludedNpc(name) ||
+        graph.resolvePersonaId(name,f.messageId) || graph.personas.get(graph.personaIdAtFloor(f.messageId))?.name===name)) return;
+    if (!npc && graph.resolvePersonaId(name,f.messageId)) return;
+    if (npc && (!line.startsWith(name) || /[，,：:]/u.test(line))) return;
+    const change=characterChange(graph,f,f.messageId,prose,{quote},npc?npcId:'');
+    if (endOnly && !change?.ended) return;
+    if (isDisguise(name) && ['identity','role','affiliation'].includes(change?.field)) return;
+    return change;
+}
+
+const bodyPart = value => value.match(/^((?:左|右)?(?:手腕|手臂|小臂|肩膀|大腿|小腿|手掌|脚踝|踝|臂|肩|腿|膝|手|脚|腕|肘|眼|耳|伤口)).*(?:受伤|扭伤|骨折|脱臼|痊愈|愈合|康复)/u)?.[1];
+const families={role:['identity','role','office'],appearance:['appearance','outfit'],status:['health','status']};
+const fieldFor=kind=>Object.keys(families).find(k=>families[k].includes(kind))||kind;
+
+// The old editor has one appearance field. If a single named introduction
+// contains both kinds of detail, retain the other literal clause as well.
+function otherLook(r,name) {
+    const quote=roleClause(r.quote);
+    if (!name || !quote.startsWith(name) || r.source!=='story' || !r.value || hidden.test(quote) ||
+        /[。！？].+|[他她你我“”]|似乎|原来|曾经|打算|没有|假如|如果/u.test(quote)) return;
+    const current=sheetSlot('appearance',r.value,quote);
+    const clauses=quote.slice(name.length).replace(/[。！]$/u,'').split(/[，,]/u);
+    for (const clause of clauses) {
+        const m=clause.match(/^(?:留着|有着|长着|穿着|戴着|身穿|披着)([\p{L}\d]{1,20}(?:发|辫子|眼睛|眼眸|疤痕|纹身|外套|制服|长袍|西装|长裙|眼镜|大褂|衬衫))$/u);
+        if (!m) continue;
+        const field=sheetSlot('appearance',m[1],clause);
+        if (field!==current) return {field,value:m[1],floor:r.floor,quote:r.quote};
+    }
+}
+
+// A profile revision may contain several body parts in one legacy field.
+// Replay source changes rather than treating the latest combined value as
+// fresh evidence for an older injury or for the person's stable appearance.
+function profileRows(graph,id,limit) {
+    const history=graph.getNpcProfileHistory(id).changes;
+    const out=[];
+    for (const r of history.reverse()) {
+        if (r.floor>limit || r.key==='privateTraits') continue;
+        const quote=r.quote||'';
+        const source=r.factId&&graph.facts.get(r.factId);
+        if (r.factId && blocked(graph,source)) continue;
+        if (source?.sheetProof && (r.key==='role' || r.key==='status')) {
+            // The compact editor folds identity into role and health into
+            // status. Their dedicated rows below already carry that evidence.
+            const claim=sheetEvidence(graph,source,quote,quote);
+            if (claim?.ended || claim?.field==='identity' || (claim?.field==='health' && !claim.detail)) continue;
+        }
+        if (r.source==='manual'||!r.value) out.push({reset:r.key,floor:r.floor});
+        if (!r.value) continue;
+        if (r.key==='appearance') {
+            const detail=otherLook(r,graph.npcs.get(id).name);
+            if (detail) out.push(detail);
+        }
+        const parts=r.key==='status' ? r.value.split(/[；;]/u) : [r.value];
+        for (const piece of parts) {
+            const value=piece.trim();
+            if (!value) continue;
+            const part=r.key==='status' && bodyPart(value);
+            const field=part?'health':sheetSlot(r.key,value,quote,source?.state?.field);
+            out.push({field,value,detail:part||'',floor:r.floor,timestamp:source?.timestamp,quote:part && !quote.includes(part)?'':quote});
+        }
+    }
+    return out;
+}
+
+function personaRows(graph,id,limit) {
+    const {entries,history}=graph.personaProfile(id,limit);
+    return entries.filter(r=>r.value).map(r=>{
+        const evidence=!r.locked && history.find(c=>c.floor===r.floor &&
+            (c.field===r.key || (r.key==='items' && c.item)));
+        return {label:r.label,value:r.value,floor:r.floor,quote:evidence?.quote||''};
+    });
+}
+
+export function characterSheet(graph,id,floor=Infinity) {
+    if (graph.personas.has(id)) return personaRows(graph,id,floor);
+    if (!graph.npcs.has(id) || graph.findExcludedNpc(id)) return [];
+    const rows=profileRows(graph,id,floor);
+    const locks=new Set(graph.getNpcProfileAtFloor(id,floor).protectedFields);
+    for (const f of graph.facts.values()) {
+        if (f.messageId>floor) continue;
+        const itemOnPersona=f.roleChange?.field==='items' && !blocked(graph,f);
+        // Older saves retain a verified transfer on the Persona projection.
+        // Check the quote again before showing it on the recipient's sheet.
+        const proof=f.sheetProof || (f.roleChange?.item && f.roleChange.quote);
+        if (!itemOnPersona && !proof) continue;
+        const c=asItemHolder(itemOnPersona?f.roleChange:sheetEvidence(graph,f,proof,proof));
+        if (!c || (!c.item && c.id!==id) || locks.has(fieldFor(c.field))) continue;
+        rows.push({...c,field:c.field==='role'||c.field==='appearance'?c.detail:c.field,floor:f.messageId,timestamp:f.timestamp});
+    }
+    // Profile changes are already chronological. Same-floor fact order is
+    // stable across restores and independent of the order of backfill jobs.
+    rows.sort((a,b)=>graph._compareStoryTimes(a,b)||(a.floor??-1)-(b.floor??-1));
+    const slots=new Map();
+    for (const r of rows) {
+        if (r.reset) {
+            for (const [key,prev] of slots) if (fieldFor(prev.field)===r.reset) slots.delete(key);
+            continue;
+        }
+        const key=r.field+'/'+(r.item || (r.field==='health'||r.field==='ability'?r.detail:''));
+        const prev=slots.get(key);
+        if (r.ended) {
+            for (const [k,p] of slots) if (['role','office'].includes(p.field) && p.value===r.value) slots.delete(k);
+            continue;
+        }
+        if (r.releasedBy && prev?.value!==r.releasedBy) continue;
+        if (r.item && r.field==='holder' && prev?.value!==r.value) slots.delete('location/'+r.item);
+        if (prev?.value===r.value && (prev.quote||!r.quote)) continue;
+        slots.set(key,r);
+    }
+    const out=[];
+    for (const row of slots.values()) {
+        const {field,item,floor,quote}=row;
+        if (!Object.hasOwn(labels,field)) continue;
+        let value=row.value;
+        if (item) {
+            if (field==='location') {
+                if (!['owner','holder'].some(k=>slots.get(k+'/'+item)?.value===id)) continue;
+                value=item+' · '+value;
+            } else {
+                if (value!==id) continue;
+                value=item;
+            }
+        }
+        out.push({label:labels[field],value,floor,quote});
+    }
+    return out;
+}

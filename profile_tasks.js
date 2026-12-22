@@ -151,6 +151,34 @@ export function collectUnseededParticipants(participantNames = [], targetGraph =
     return out;
 }
 
+// This path never starts a request. Verify the live, named action rather
+// than letting a model, summary, alias, affinity counter or quoted plan
+// operate a gate. The stage revision travels with the event on a swipe.
+function verifiedLoreStage(graph, id, stages, floor, row, filter) {
+    if (!stages?.length || !row || row.is_user || row.is_system || !Number.isInteger(floor)) return;
+    const name=graph.npcs.get(id)?.name;
+    if (!name || graph.resolveNpcId(name)!==id) return;
+    const prose=turnEvidence(rowData(row).text,floor,filter).prose;
+    const lines=prose.replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu,'…')
+        .split(/[。！\n]/u).map(t=>t.trim());
+    const matches=stages.filter(({trigger})=>trigger.startsWith(name) &&
+        /^(?:已|已经|正式|亲自|亲手)?(?:接任|就任|出任|升任|成为|加入|取得|完成|通过|离开|归还|交还|摘下|签署|签收|领到|抵达|返回|找回|转任|当选|辞去|进入)了?[\p{L}\d·]{2,48}$/u.test(trigger.slice(name.length)) &&
+        !/如果|以为|似乎|准备|打算|之后|传闻|假装|假冒|冒充|计划|将要|尚未|宣布|谎称/.test(trigger) &&
+        lines.filter(line=>line===trigger).length===1);
+    if(matches.length!==1) return;
+    const {trigger,fields}=matches[0];
+    for(const fid of graph.factsByFloor.get(floor)||[]) {
+        const f=graph.facts.get(fid), e=graph.events.get(f?.eventId);
+        if (!e || e.backfill || e.npcRepair || e.floorStamp!==floorStamp(row) || (e.swipe??0)!==(row.swipe_id??0) ||
+            !e.participants?.includes(id) || e.partialDelta || e.incompleteExtraction ||
+            f.isSecret || f.isFalseRumor || f.inferenceTarget || f.manual || f.authorOriginalContent || graph._isUnnumberedFlashback?.(f) ||
+            f.subtle || f.requiresAbilities?.length || f.evidenceIssue || f.content?.replace(/[。！]$/u,'')!==trigger) continue;
+        const edge=graph.knowledgeAt(id,fid,floor);
+        if (edge?.sourceType!=='ACTOR' || edge.manual || edge.forgotten || edge.confidence===0 || edge.distortedContent) continue;
+        return {fields,originEvent:e.id,fid,trigger};
+    }
+}
+
 export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, floorIndex = null, force = false, expectedStamp = null, source = null, expectedProse = null, filter = null, pendingRefusedGrants = null, signal = null } = {}) {
     if (!chatId || !npcId || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId) {
         return { ok: false, reason: 'inactive_chat' };
@@ -200,7 +228,7 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
     catch { entries=[]; entries.incomplete=true; }
     if (signal?.aborted || currentChatId() !== chatId) return {ok:false,reason:'chat_changed'};
     const match = matchLoreEntriesForNpc(entries, npc.name || resolved, npc.aliases || []);
-    if (!match.matched.length) {
+    if (!match.matched.length && !match.stages?.length) {
         const state=entries.incomplete?'waiting':'missing';
         traceFlow(state==='waiting'?'waitBook':'noMatch',floorIndex,{},state==='waiting');
         if (!force && (npc.profile?.loreStatus!==state || (state==='missing' && entries.bookRead && npc.profile?.loreEntryHash))) await enqueueGraphWrite(chatId,async()=>{
@@ -223,14 +251,17 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
             }
             const withdrawn=Object.keys(patch).length;
             graph.updateNpcProfile(resolved,patch, {floor:floorIndex,source:'lorebook',loreStatus:state,
-                loreSeeded:false,...(state==='missing' && entries.bookRead ? {loreEntryHash:''}:{})});
+                loreSeeded:false,...(state==='missing' && entries.bookRead ?
+                    {loreEntryHash:'',allowAbilities:true,addAbilities:[],replaceAbilities:true}:{})});
             if (withdrawn) traceFlow('withdrawn',floorIndex,{fields:withdrawn});
             await persistCurrentGraph(chatId);
         });
         return {ok:false,reason:entries.incomplete?'lore_unavailable':'no_lore_match'};
     }
-    if (!force && !entries.incomplete && npc.profile?.loreSeeded && npc.profile?.loreEntryHash === match.hash &&
-        graph.formatNpcProfileText(resolved).hasAny) {
+    const unchanged=!force && !entries.incomplete && npc.profile?.loreSeeded && npc.profile?.loreEntryHash === match.hash &&
+        (graph.formatNpcProfileText(resolved).hasAny || npc.profile?.abilityBase);
+    const localOnly=unchanged || !match.combinedText;
+    if (localOnly && !verifiedLoreStage(graph,resolved,match.stages,floorIndex,ctx.chat?.[floorIndex],profileFilter)) {
         traceFlow('unchanged',floorIndex);
         return { ok: true, skipped: true, reason: 'already_seeded' };
     }
@@ -257,7 +288,7 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
     const {kind, config} = analysisProvider(s);
     const canUseSubApi = config.mode !== 'tavern';
     if (!expectedRoute || expectedRoute!==analysisRoute(s)) return {ok:false,reason:'route_changed'};
-    if (canUseSubApi && (force || !inheritPaused(s))) {
+    if (!localOnly && canUseSubApi && (force || !inheritPaused(s))) {
         if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
         try {
             const msgs = buildLoreProfileMessages(npc.name || resolved, npc.aliases || [], encounterText, resolvedLoreText);
@@ -285,16 +316,18 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
     // an NPC file. Keep real fields and salvage labeled book values locally.
     const fields=['role','appearance','status','publicTraits','privateTraits'];
     const emptyReply=extracted && !fields.some(key=>extracted[key]);
-    const partial = entries.incomplete || (canUseSubApi && !extracted);
+    const partial = entries.incomplete || (canUseSubApi && !extracted && !localOnly);
+    const local=heuristicExtractProfileFromLore(npc.name || resolved,resolvedLoreText);
     if (!extracted) {
-        if (partial) traceFlow('fallback',floorIndex,{},true);
-        extracted = heuristicExtractProfileFromLore(npc.name || resolved, resolvedLoreText);
-    }
-    if (canUseSubApi && extracted) {
-        const local=heuristicExtractProfileFromLore(npc.name || resolved,resolvedLoreText);
+        if (partial && !localOnly) traceFlow('fallback',floorIndex,{},true);
+        extracted = local;
+    } else {
         for (const k of ['role','appearance','publicTraits']) if (!extracted[k] && local[k]) extracted[k]=local[k];
     }
-    const hasProfile=fields.some(k=>extracted?.[k]);
+    // A profile response cannot introduce powers from the encounter, a
+    // later route or unsupported free text. Use only labeled book entries.
+    extracted.abilities=match.abilities || [];
+    const hasProfile=fields.some(k=>extracted?.[k]) || extracted.abilities.length>0;
     if (extracted && (loreUserName || loreCharName)) {
         for (const field of ['role', 'appearance', 'status', 'publicTraits', 'privateTraits']) {
             if (typeof extracted[field] === 'string' && extracted[field]) {
@@ -328,19 +361,31 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
             }
         }
         storeState.activeWriteContext.floor=floorIndex;
-        const upd = graph.updateNpcProfile(resolved, extracted, {
+        const upd = localOnly ? {changed:false,addedAbilities:[]} : graph.updateNpcProfile(resolved, extracted, {
             floor: Number.isInteger(floorIndex) ? floorIndex : null,
             source: 'lorebook',
             // An existing dated seed must stay replayable after a refresh.
-            recordRevision: !force || Boolean(graph.npcs.get(resolved)?.profile?.revisions?.some(r => r.source === 'lorebook')),
+            recordRevision: !force || extracted.abilities.length>0 || Boolean(graph.npcs.get(resolved)?.profile?.revisions?.some(r => r.source === 'lorebook')),
             onlyEmpty: false,
             allowAbilities: true,
+            replaceAbilities: !entries.incomplete,
             addAliases: extracted.aliases || [],
             addAbilities: extracted.abilities || [],
             loreSeeded: !partial && hasProfile,
             loreStatus:partial || !hasProfile?'partial':canUseSubApi && !emptyReply?'ready':'local',
             loreEntryHash: match.hash
         });
+        const stage=verifiedLoreStage(graph,resolved,match.stages,floorIndex,liveCtx.chat?.[floorIndex],profileFilter);
+        if (stage) {
+            const change=graph.updateNpcProfile(resolved,stage.fields,{
+                source:'lorebook',floor:floorIndex,originEvent:stage.originEvent,
+                proofs:Object.fromEntries(Object.keys(stage.fields).map(key=>[key,{quote:stage.trigger,factId:stage.fid}]))
+            });
+            if (change.changed) {
+                upd.changed=true;
+                upd.profile=change.profile;
+            }
+        }
         if (upd.preservedFields?.length) traceFlow('protected',floorIndex,{fields:upd.preservedFields.length});
         let retriedGranted = 0;
         // 修复 #18：若世界书为首秀角色补入了新专长，且登场楼指纹未变（或仅脚本元信息改写），立即重审首秀楼因缺少专长而被拒的授权

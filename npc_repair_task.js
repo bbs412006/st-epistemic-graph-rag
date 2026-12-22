@@ -78,6 +78,9 @@ export async function startNpcRepair(npcId, mode='smart') {
             progress('「'+target+'」未找到候选来源；可尝试完整扫描或补充人物别名');
             return total;
         }
+        // Only fields empty at the start are in scope. An earlier batch may
+        // fill a job title and a later batch may then establish a promotion.
+        const initialProfile=graph.getNpcProfile(target);
         let single=false;
         for(let offset=0;offset<sources.length&&active();) {
             const batch=[sources[offset++]];
@@ -99,7 +102,7 @@ export async function startNpcRepair(npcId, mode='smart') {
                     if(!active())return null;
                     diagnostics.responseChars=raw.length;
                     diagnostics.decoding=true;
-                    return decodeNpcRepair(raw,batch,graph.npcs.get(target),getContext()?.chat,graph);
+                    return decodeNpcRepair(raw,batch,graph.npcs.get(target),getContext()?.chat,graph,filter);
                 },batch[0]?.refs?.[0]?.[0]);
             } catch (err) {
                 if (active() && batch.length>1 && err?.code==='MODEL_OUTPUT_LIMIT') {
@@ -120,7 +123,7 @@ export async function startNpcRepair(npcId, mode='smart') {
                     JSON.stringify(cur.refs)!==JSON.stringify(source.refs);
             })) throw Error('剧情来源已编辑、删楼或换页，请重新补缺');
             const staged=await detachedBackfillGraph(checkpoint);
-            const applied=await applyNpcRepair(staged,target,decoded);
+            const applied=await applyNpcRepair(staged,target,decoded,initialProfile);
             if(!active())break;
             checkpoint.check();
             if(applied.added || applied.reused || applied.profiles) await saveBackfill(checkpoint,staged);

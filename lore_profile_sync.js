@@ -5,6 +5,7 @@
  * 2. 结合登场楼层的实时语境提取当前阶段的静态固有属性骨架（非事件记忆），自动过滤 MVU/COT/状态栏机制条目；
  * 3. 后台静默建图复用同一套知情边界契约，输出可直接交给图谱引擎落库的标准增量对象。
  */
+import { characterRules } from './character_contract.js';
 import { isGenericTitleAlias } from './graph_primitives.js';
 
 const MECHANISM_ZH_TITLE_RE = /(?:思维链|状态栏|变量(?:表|规则|初始化)?|大总结|阶段摘要|事件｜|未决定事项|抽签池|立绘(?:展示|触发)?|插图规则|前端美化|正则规则|格式规范|输出格式|系统指令|行动选项|合理性审查)/;
@@ -196,52 +197,85 @@ export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [],
     }
 
     scored.sort((a, b) => (b.score - a.score) || (a.entry.content.length - b.entry.content.length));
-    const picked = [];
+    const picked = [], stages = [], abilities = new Set();
     let used = 0;
     for (const { entry } of scored) {
         if (picked.length >= maxEntries) break;
-        const snippet = entry.content.slice(0, Math.max(300, maxChars - used));
-        if (!snippet) break;
-        picked.push({ ...entry, snippet });
+        // Do not even expose gated text as a title, prompt or cache key.
+        const title=entry.comment || entry.keys?.slice(0, 3).join('/') || '未命名';
+        const gated=STAGE_GATED_HEADING_RE.test(title);
+        const clean=partitionLore(entry.content,gated);
+        const own=entry.comment===cleanName || entry.keys?.includes(cleanName);
+        if (own && stages.length<16) stages.push(...clean.stages.slice(0,16-stages.length));
+        const snippet = clean.text.slice(0, Math.max(300, maxChars - used));
+        if (!snippet) continue;
+        // Mention count and aliases can help find context but cannot give
+        // the target a different character’s labeled ability.
+        if (own) {
+            for (const a of heuristicExtractProfileFromLore(cleanName,snippet).abilities) abilities.add(a);
+        }
+        // Preserve v2 cache keys for unchanged sources, including implicit
+        // UIDs. An implicit UID must not fingerprint a hidden stage.
+        const uid=entry.uid===entry.comment+'|'+fnv1aHex(entry.content)
+            ? entry.comment+'|'+fnv1aHex(clean.text) : entry.uid;
+        picked.push({ ...entry, uid, content:snippet, snippet });
         used += snippet.length + 32;
         if (used >= maxChars) break;
     }
 
     const combinedText = picked
-        .map(e => `【世界书条目：${e.comment || e.keys.slice(0, 3).join('/') || '未命名'}】\n${e.snippet}`)
+        .map(e => '【世界书条目：'+(e.comment || e.keys?.slice(0, 3).join('/') || '未命名')+'】\n'+e.snippet)
         .join('\n\n');
     const hash = picked.length
-        ? fnv1aHex(picked.map(e => `${e.book}:${e.uid}:${e.snippet}`).join('\n---\n'))
+        ? fnv1aHex(picked.map(e => [e.book,e.uid,e.snippet].join(':')).join('\n---\n'))
         : '';
 
-    return { matched: picked, combinedText, hash };
+    return { matched: picked, combinedText, hash, stages, abilities:[...abilities].slice(0,6) };
 }
 
-const STAGE_GATED_HEADING_RE = /(?:阶段\s*[2-9二三四五六七八九]|第\s*[2-9二三四五六七八九]\s*(?:阶段|章|幕|部)|后期|中后期|终局|结局|黑化|觉醒后|高好感|好感\s*[>=≥]|恋爱线|攻略后|隐藏线|分歧路线|分支|未来|成年后|变故后|真相揭晓|phase\s*[2-9]|stage\s*[2-9]|ending|bad\s*end|true\s*end|route|after\s+timeskip)/i;
-const STAGE_GATED_LINE_RE = /(?:阶段\s*[2-9二三四五六七八九]|后期|结局|黑化|高好感|好感\s*[>=≥]|条件[：:]|解锁|触发后|变故后|未来|未来会|最终会|将(?:来)?会)/i;
+const STAGE_GATED_HEADING_RE = /(?:阶段\s*(?:[2-9二三四五六七八九十]|\d{2,})|第\s*(?:[2-9二三四五六七八九十]|\d{2,})\s*(?:阶段|章|幕|部)|后期|中后期|终局|结局|黑化|觉醒后|高好感|好感(?:度)?\s*[>=≥＞＝]|恋爱线|攻略后|隐藏线|分歧路线|分支|未来|成年后|变故后|真相揭晓|(?:phase|stage)\s*(?:[2-9]|\d{2,})|\bending\b|bad\s*end|true\s*end|\broute\b|after\s+timeskip)/i;
+const STAGE_GATED_LINE_RE = /(?:条件[：:]|解锁|触发后|最终会|将(?:来)?会)/i;
+
+// Future material is local only. An explicit, literal unlock clause is
+// eligible for a second, independent check against the character's action.
+// Even after activation a stage cannot grant an alias or an ability.
+function partitionLore(rawText, gatedEntry=false) {
+    const kept=[], stages=[];
+    let stage=gatedEntry ? [] : null, explicit=false;
+    const finish=()=>{
+        if (!explicit || !stage?.length) return;
+        const trigger=stage[0].match(/^(?:解锁条件|触发条件)[：:]\s*([^，,；;。！？<>“”「」]{4,88})[。！]?$/u)?.[1];
+        if (!trigger || stage.slice(1).some(line=>STAGE_GATED_LINE_RE.test(line))) return;
+        const fields={};
+        for (const row of stage.slice(1)) {
+            const m=/^(职业|职务|外貌|性格|公开印象|处境|状态)[：:]\s*([^<>{}]{2,80})$/u.exec(row);
+            if(!m || /秘密|私下|隐藏|暗中|底细|隐瞒|真实身份|尚未|将会|也许|可能|如果/.test(m[2])) continue;
+            fields[({职业:'role',职务:'role',外貌:'appearance',性格:'publicTraits',公开印象:'publicTraits',处境:'status',状态:'status'})[m[1]]]=m[2];
+        }
+        if (Object.keys(fields).length) stages.push({trigger,fields});
+    };
+    for (const line of String(rawText || '').split(/\r?\n/)) {
+        const value=line.trim();
+        if(!value) {if (!stage) kept.push(line); continue;}
+        // A nested heading such as “### 技能” is still part of the gate.
+        const heading=/^(?:【世界书条目[：:]|(?:#{1,6}\s*|【|\[)(?:基础设定|常态|初始设定|通用设定|初始阶段|阶段一|第一阶段)(?:】|\]|$))/u.test(value);
+        if (STAGE_GATED_HEADING_RE.test(value) || (!stage && /^(?:解锁|触发)?条件[：:]/u.test(value))) {
+            finish();
+            stage=[];
+            explicit=!gatedEntry && /^(?:#{1,6}\s*|【|\[)?(?:阶段\s*(?:[二三四五六七八九十]|[2-9]|\d{2,})|第(?:[二三四五六七八九十]|[2-9]|\d{2,})阶段)(?:】|\]|[：:])?$/u.test(value);
+        } else if (stage && (!heading || gatedEntry)) {
+            stage.push(value);
+        } else {
+            if (heading && stage) {finish();stage=null;}
+            if (!STAGE_GATED_LINE_RE.test(value)) kept.push(line);
+        }
+    }
+    finish();
+    return {text:kept.join('\n').trim(),stages};
+}
 
 function stripStageGatedLoreSections(rawText) {
-    const lines = String(rawText || '').split(/\r?\n/);
-    const kept = [];
-    let skippingSection = false;
-    for (const line of lines) {
-        const trimmed = line.trim();
-        const isHeading = /^(?:#{1,6}\s+|【[^】]{1,40}】|\[[^\]]{1,40}\]$|[-=]{3,})/.test(trimmed);
-        if (isHeading) {
-            if (STAGE_GATED_HEADING_RE.test(trimmed)) {
-                skippingSection = true;
-                continue;
-            }
-            // 新章节标题若不含阶段条件，则恢复读取（排除仅作分隔线的 ---）
-            if (!/^[-=]{3,}$/.test(trimmed)) {
-                skippingSection = false;
-            }
-        }
-        if (skippingSection) continue;
-        if (STAGE_GATED_LINE_RE.test(trimmed)) continue;
-        kept.push(line);
-    }
-    return kept.join('\n');
+    return partitionLore(rawText).text;
 }
 
 /**
@@ -313,7 +347,7 @@ export function buildLoreProfileMessages(npcName, aliases = [], encounterText = 
     const user = [
         `目标角色：${npcName}${aliases.length ? `（已知别名：${aliases.join('、')}）` : ''}`,
         encounterText ? `\n【本局首次登场楼层语境（用于对齐当前阶段）】：\n${String(encounterText).slice(0, 900)}` : '',
-        `\n【角色卡附带世界书相关条目】：\n${String(combinedLoreText).slice(0, 3200)}`
+        `\n【角色卡附带世界书相关条目】：\n${stripStageGatedLoreSections(combinedLoreText).slice(0, 3200)}`
     ].filter(Boolean).join('\n');
 
     return [
@@ -410,6 +444,7 @@ export function buildSilentTurnExtractionMessages({
     presetCalendar = false,
     cardTitle = '',
     personaName = '',
+    allowBeliefs = true,
     storyScopeDesc = ''
 } = {}) {
     const sys = [
@@ -428,6 +463,7 @@ export function buildSilentTurnExtractionMessages({
         ...(personaName ? ['主角用 user，勿作为 NPC。只给 NPC 授权。主角身份、职业、伤势、能力和重要物品变化写入 facts[].state={entity,field,value}，附正文 quote，分清物主与持有人。relations 用 user 指主角，主角发出的态度只取上条用户原话，附 evidence 原句，stance 照录原词。'] : []),
         '略过纯景物与重复动作。单纯离场只更新在场名单，未见、未闻、不知情只限制授权，不单列事实。持续公共变化的 facts[].content 照录正文完整原句。重要幕后事实可以没有知情人，逐人核对谁真的看到、听到或参与，禁止填旁白开关。',
         '逐场复核直到最后一句，检查物品易手、身份伤势、约定变更与结果、信息传递、关系变化和伏笔揭晓。转述只记当事人实际收到的版本。每条事实附 quote 原文，逐项核对编号。核对完确实无新增时填 noNewFacts:true、facts:[] 和 grants:[]。',
+        characterRules({allowBeliefs}),
         '9. 仅输出一个严格合法的 JSON 对象，不要代码块或额外说明：',
         '{"storyTime":"","location":"","present":[],"trackedNpcs":["本轮重要具名角色"],"userPresent":[],"facts":[{"id":"f1","content":"","quote":"正文原句","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"","factId":"f1","sourceType":"ACTOR","quote":"本人获知原句","sourceNpc":null,"distortedContent":null,"noticedCue":"","basisFactIds":[]}],"aliases":{},"profilePatches":[{"npc":"","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quote":"具名原句"}],"relations":[],"commitments":[]}'
     ].join('\n');

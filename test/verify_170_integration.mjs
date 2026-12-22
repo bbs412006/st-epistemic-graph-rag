@@ -7,6 +7,7 @@ import {buildFloorCoverageIndex, floorStamp} from '../backfill.js';
 import {buildSilentTurnExtractionMessages,parseSilentTurnDeltaResponse} from '../lore_profile_sync.js';
 
 const user = '林舟', npc = '沈星', claim = '林舟亲眼看见沈星藏起信封。', content = '沈星藏起信封。';
+const attitude = '沈星对林舟保持警惕。';
 const assistant = mes => ({name:npc,is_user:false,mes,swipe_id:0});
 const player = mes => ({name:user,is_user:true,mes,force_avatar:'lin.png'});
 const mark = (prose,d) => '<ta_zh>'+prose+'</ta_zh><ta_graph_delta>'+JSON.stringify(d)+'</ta_graph_delta>';
@@ -14,7 +15,7 @@ const delta = () => ({
     present:[user,npc,'{user}'],trackedNpcs:[npc,user,'玩家'],userPresent:[npc,user],
     facts:[{id:'a',content}], grants:[{npcId:npc,factId:'a',sourceType:'ACTOR'}],
     personaGrants:[{factId:'a',sourceType:'WITNESS',quote:claim}],
-    relations:[{from:npc,to:'{{user}}',stance:'警惕',note:'林舟问过名册'},
+    relations:[{from:npc,to:'{{user}}',stance:'警惕',evidence:attitude,note:'林舟问过名册'},
         {from:'user',to:npc,stance:'信任',trust:'凭空编造',evidence:'我信任沈星。'}],
     commitments:[{action:'add',content:'明天到渡口',knowers:['user',npc],withNpcs:['{user}']}]
 });
@@ -34,7 +35,7 @@ async function setup(text='我信任沈星。'){
 }
 test('同一事实保留 NPC 授权与双向关系，主角不再有独立知情列',async()=>{
     const {a,g,id,ingest}=await setup();
-    const source=mark(claim,delta());
+    const source=mark(claim+attitude,delta());
     const report=await ingest(source);
     assert.equal(report.personaGrants??0,0);
     assert.equal(report.relationUpdatedCount,2);
@@ -62,6 +63,7 @@ test('同一事实保留 NPC 授权与双向关系，主角不再有独立知情
     assert.equal(a.inspectRelations({asOf:0}).relations.length,0);
     const out=g.getPromptRelationsAtFloor(npc,1);
     assert.equal(out['主角'].stance,'警惕');
+    assert.equal(out['主角'].note,'','无依据的备注不能借已核实的态度进入提示');
     assert.doesNotMatch(JSON.stringify(out),/@user:|林舟|我信任沈星|私有说明|凭空编造/);
     assert.equal(g.knowledgeEdges.has(id),false);
 });
@@ -72,7 +74,7 @@ test('未给证据、AI 代写、旧规则、重复在场和秘密引用均不�
     await ingest(mark('沈星藏起信封。林舟在场。',d));
     assert.equal(a.inspectPersona().memories.length,0);
     assert.equal(g.getNpcRelations(id).length,0);
-    assert.equal(g.getNpcRelations(npc).length,1);
+    assert.equal(g.getNpcRelations(npc).length,0,'正文没有警惕的依据，也不能写入 NPC 对主角的看法');
     assert.equal(g.knowledgeEdges.has(id),false);
     assert.equal(buildFloorCoverageIndex(g).usableEvents.size,0);
     delete d.personaGrants;
@@ -92,7 +94,7 @@ test('主角主动关系要求用户自己的明确陈述，限定目标、方�
 });
 test('图和档案按楼回看、拒绝已过期的编辑、删除方向和分支隔离',async()=>{
     const {a,ctx,g,id,ingest}=await setup();
-    const original=mark(claim,delta());
+    const original=mark(claim+attitude,delta());
     await ingest(original);
     const prior=a.inspectRelations();
     ctx.chat.push(player('我回去了。'));

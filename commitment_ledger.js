@@ -2,6 +2,7 @@
 import { escapeXmlCloseTags, sanitizeProfileText } from './graph_primitives.js';
 import { appendCommitment, commitmentAt, normalizeCommitment, pendingCommitment, rebaseCommitment } from './commitment_history.js';
 import { matchProactiveCommitments } from './epistemic_feedback.js';
+import { recognizedPresent } from './recall_character.js';
 
 
 // ==================== v1.0 Phase 2A：承诺与伏笔主动唤醒账本 ====================
@@ -99,9 +100,9 @@ export function resolveCommitment(graph, commitmentId, {status = 'fulfilled', fl
     return true;
 }
 
-export function listCommitments(graph, {status = 'all', npcId = '', atFloor = Infinity} = {}) {
-    const owner = npcId ? graph._relationOwner(npcId) : '';
-    if (npcId && !owner) return [];
+// The author-facing chronicle and the live reminders must agree about
+// which progress an individual actually learned at each floor.
+export function visibleCommitmentAt(graph, c, owner, atFloor) {
     const allowed = v => {
         if (!v.factId) return true;
         const fact = graph.facts.get(v.factId);
@@ -120,10 +121,16 @@ export function listCommitments(graph, {status = 'all', npcId = '', atFloor = In
         }
         return !edge.distortedContent && ['ACTOR','WITNESS'].includes(edge.sourceType);
     };
+    return commitmentAt(c,atFloor,owner,allowed);
+}
+
+export function listCommitments(graph, {status = 'all', npcId = '', atFloor = Infinity} = {}) {
+    const owner = npcId ? graph._relationOwner(npcId) : '';
+    if (npcId && !owner) return [];
     const rows = [];
     for (const c of graph.commitments.values()) {
         if (owner && !c.knowers.includes(owner)) continue;
-        const row = commitmentAt(c,atFloor,owner,allowed);
+        const row = visibleCommitmentAt(graph,c,owner,atFloor);
         if (row && (status === 'all' || row.status === status)) rows.push(row);
     }
     return rows.sort((a,b)=>b.updatedAtMsg-a.updatedAtMsg || a.id.localeCompare(b.id));
@@ -152,7 +159,7 @@ export function getProactiveCommitmentsForNpc(graph, npcId, context = {}) {
         personaNames: persona ? [persona.name,...persona.aliases].filter(n=>n&&!graph.npcs.has(n)) : [],
         currentMsgId: atFloor,
         queryText: context.queryText || '',
-        presentNpcs: context.presentNpcs || [],
+        presentNpcs: recognizedPresent(graph,resolved,atFloor,context),
         currentLocation: context.currentLocation || '',
         currentStoryTime: context.currentStoryTime ?? graph.calendarAt(atFloor,false),
         availableFacts, maxResults:pending.length

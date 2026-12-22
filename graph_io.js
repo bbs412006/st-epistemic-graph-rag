@@ -2,6 +2,9 @@
  * 图谱导入 / 导出（与 SillyTavern 无关的纯逻辑，便于离线测试）
  */
 
+import { identityProof, identityNotes } from './character_identity.js';
+import { restoreAliasSources } from './alias_sources.js';
+import { sheetEvidence } from './character_sheet.js';
 import { narratorFields } from './narrator_memory.js';
 import { addEvidence, historyOf, sameAccount, rebuildKnowledge, EDGE_PRIORITY } from './knowledge_history.js';
 import { mergePersonas, migrateTargets, plainPersonaName } from './persona_identity.js';
@@ -21,6 +24,12 @@ function revisionFields(ev) {
     for (const key of ['coverageComplete', 'silent', 'partialDelta', 'metadataOnly', 'presetCalendar', 'manual', 'noNewFacts', 'incompleteExtraction', 'reviewPending', 'reviewAttempted']) {
         if (typeof ev[key] === 'boolean') result[key] = ev[key];
     }
+    if (Array.isArray(ev.identityNotes) && Array.isArray(ev.participants)) {
+        // Re-derive claims from the quoted introduction, not a saved display value.
+        const notes = ev.identityNotes.flatMap(note => typeof note?.quote === 'string' && note.quote.length <= 160
+            ? identityNotes(note.quote, ev.participants) : []);
+        if (notes.length) result.identityNotes = notes;
+    }
     if (Array.isArray(ev.rejectedPairs)) result.rejectedPairs = ev.rejectedPairs
         .filter(pair => typeof pair?.npcId === 'string' && typeof pair.factId === 'string')
         .map(({npcId,factId}) => ({npcId,factId}));
@@ -37,6 +46,7 @@ function authorFields(fact, previous) {
     const original = [fact.authorOriginalContent, previous?.authorOriginalContent]
         .find(value => typeof value === 'string' && value.trim());
     return {
+        ...((fact.identityQuote === false || previous?.identityQuote === false) && {identityQuote:false}),
         ...(revoked.length && { authorRevoked: [...new Set(revoked)] }),
         ...(original && { authorOriginalContent: original })
     };
@@ -313,6 +323,11 @@ function prepareImport(payload, graph, incomingShortIds) {
         }
     }
     for (const actor of [...list(copy.npcs), ...list(copy.personas)]) {
+        for (const dict of [actor?.autoAliases,actor?.aliasCandidates]) {
+            for (const info of Object.values(dict || {})) {
+                for (const row of list(info?.observations)) if (Array.isArray(row) && row[1]) row[1] = eventId(row[1]);
+            }
+        }
         for (const [from, to] of personaIds) {
             if (actor?.relations?.[from]) {
                 actor.relations[to] = graph.mergeRelationHistory(actor.relations[to], actor.relations[from]);
@@ -323,6 +338,7 @@ function prepareImport(payload, graph, incomingShortIds) {
             remapEvidence(rel);
             remapEvidence(rel?.baseline);
             for (const change of list(rel?.revisions)) {
+                if (change?.originEvent) change.originEvent = eventId(change.originEvent);
                 remapEvidence(change?.prev);
                 remapEvidence(change?.next);
             }
@@ -524,7 +540,9 @@ export async function importGraphJson(text, targetGraph) {
     for (const n of npcs) {
         const name = typeof n === 'string' ? n : (n?.name || n?.id);
         if (name) {
-            const aliases = Array.isArray(n?.aliases) ? n.aliases : [];
+            const previous = targetGraph.npcs?.get(targetGraph.resolveNpcId?.(name) ?? name);
+            const priorAliases = previous?.aliases;
+            const aliases = Array.isArray(n?.aliases) ? n.aliases.filter(a => !previous?.rejectedAliases?.includes(a)) : [];
             const resolved = typeof targetGraph.registerNpc === 'function'
                 ? targetGraph.registerNpc(name, name, aliases)
                 : targetGraph.ensureNpc(name, name, aliases);
@@ -532,6 +550,7 @@ export async function importGraphJson(text, targetGraph) {
             if (n?.archived === true && resolved) pendingArchived.add(resolved);
             if (resolved && targetGraph.npcs?.has(resolved)) {
                 const npcObj = targetGraph.npcs.get(resolved);
+                restoreAliasSources(npcObj,n,priorAliases);
                 if (n?.profile && typeof n.profile === 'object') {
                     npcObj.profile = JSON.parse(JSON.stringify(n.profile));
                 }
@@ -579,7 +598,7 @@ export async function importGraphJson(text, targetGraph) {
             const sameFact = previous && previous.eventId === ev.id &&
                 previous.messageId === (f.messageId ?? Number(ev.messageId ?? 0));
             const segmented = Number.isInteger(ev.segmentIndex) && Number.isInteger(f.segmentIndex) && f.segmentIndex >= 0;
-            if (f.authorRevoked || f.authorOriginalContent || sameFact || segmented || f.manual || f.narratorBackground === true || f.narratorChoice || f.evidenceIssue === true) {
+            if (f.identityQuote === false || f.authorRevoked || f.authorOriginalContent || sameFact || segmented || f.manual || f.narratorBackground === true || f.narratorChoice || f.evidenceIssue === true) {
                 edits.set(f.id, {
                     ...authorFields(f, sameFact ? previous : null),
                     ...narratorFields(sameFact && f.narratorBackground == null && !f.narratorChoice ? previous : f),
@@ -635,6 +654,10 @@ export async function importGraphJson(text, targetGraph) {
             if (!fact) continue;
             if (edit.segmentIndex != null) fact.segmentIndex = edit.segmentIndex;
             Object.assign(fact, narratorFields({ ...edit, isSecret: fact.isSecret }));
+            if (edit.identityQuote === false) {
+                fact.identityQuote = false;
+                fact.evidenceIssue = true;
+            }
             if (edit.manual) fact.manual = true;
             if (edit.authorOriginalContent) fact.authorOriginalContent = edit.authorOriginalContent;
             if (edit.authorRevoked) {
@@ -647,9 +670,15 @@ export async function importGraphJson(text, targetGraph) {
         // A portable file can contain stale or fabricated derived values.
         // Recreate each profile fact from the recorded quote, never copy actor IDs.
         for (const f of cleanFacts) {
-            if (typeof f.profileQuote!=='string' || !f.profileQuote.trim() || f.profileQuote.length>240) continue;
             const stored=targetGraph.facts.get(f.id);
             if (!stored || stored.content!==f.content || stored.authorOriginalContent) continue;
+            if (stored.identityQuote !== false && typeof f.identityQuote === 'string' && f.identityQuote.length <= 220) {
+                const proof = identityProof(targetGraph,stored,f.identityQuote);
+                if (proof !== null) stored.identityQuote = proof;
+                if (proof === false) stored.evidenceIssue = true;
+            }
+            if (f.sheetProof && sheetEvidence(targetGraph,stored,f.sheetProof,f.sheetProof)) stored.sheetProof=f.sheetProof;
+            if (typeof f.profileQuote!=='string' || !f.profileQuote.trim() || f.profileQuote.length>240) continue;
             targetGraph.projectPersonaChanges([{id:f.id,quote:f.profileQuote}],stored.messageId,f.profileQuote);
         }
         for (const fact of cleanFacts) if (fact.narrative) threadIds.add(fact.id);
@@ -826,10 +855,13 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
             ));
             const hasRelations = Boolean(v?.relations && typeof v.relations === 'object' && Object.keys(v.relations).length > 0);
             const hasChapters = Boolean(Array.isArray(v?.chapters) && v.chapters.length > 0);
-            if (!hasAbilities && !hasAliases && !hasArchived && !hasProfile && !hasRelations && !hasChapters) return id;
+            if (!hasAbilities && !hasAliases && !v?.aliasCandidates && !v?.rejectedAliases?.length && !hasArchived && !hasProfile && !hasRelations && !hasChapters) return id;
             return {
                 name: id,
                 ...(hasAliases && { aliases: v.aliases }),
+                ...(v?.autoAliases && {autoAliases:v.autoAliases}),
+                ...(v?.aliasCandidates && {aliasCandidates:v.aliasCandidates}),
+                ...(v?.rejectedAliases?.length && {rejectedAliases:v.rejectedAliases}),
                 ...(hasAbilities && { abilities: v.abilities }),
                 ...(hasArchived && { archived: true }),
                 ...(hasProfile && { profile: v.profile }),
@@ -862,6 +894,8 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                 timestamp: f.timestamp,
                 ...(f.narrative && { narrative: f.narrative }),
                 ...(f.roleChange?.quote && {profileQuote:f.roleChange.quote}),
+                ...(typeof f.identityQuote === 'string' && !f.authorOriginalContent && {identityQuote:f.identityQuote}),
+                ...(f.sheetProof && !f.isSecret && !f.authorOriginalContent && {sheetProof:f.sheetProof}),
                 ...(f.state && { state: f.state }),
                 entities: f.entities,
                 ...(Array.isArray(f.focalEntities) && f.focalEntities.length ? { focalEntities: f.focalEntities } : {}),

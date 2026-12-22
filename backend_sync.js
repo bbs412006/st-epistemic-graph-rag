@@ -52,7 +52,7 @@ export function stripEmbeddingsFromSerialized(serialized) {
     if (!serialized || typeof serialized !== 'object') return {};
     const out = {
         ...(serialized.stateSchema===2 && {stateSchema:2}),
-        ...(serialized.roleSchema===1 && {roleSchema:1}),
+        ...([1,2].includes(serialized.roleSchema) && {roleSchema:serialized.roleSchema}),
         ...(Array.isArray(serialized._floorStamps) ? { _floorStamps: [...serialized._floorStamps] } : {}),
         ...(Array.isArray(serialized._staleInline) && serialized._staleInline.length
             ? { _staleInline: serialized._staleInline.map(([floor, hashes]) => [floor, [...hashes]]) } : {}),

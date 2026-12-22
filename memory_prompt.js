@@ -1,4 +1,6 @@
 // Perspective-safe prompt composition for single speakers and ensembles.
+import { characterVoiceHint } from './character_chronicle.js';
+import { profileForSpeaker, relationAudience } from './recall_character.js';
 import { filterSceneEvidence, groupSceneEvidence } from './recall_scene.js';
 import { selectSpeakerBudget, selectSceneBudget } from './memory_budget.js';
 import { queryForRecipient } from './recall_pipeline.js';
@@ -27,7 +29,7 @@ export function _liveRecall(graph, npc, item, floor) {
 /**
  * 将检索结果格式化为注入模型的双界认知边界 XML 提示词块
  */
-export function buildEpistemicPrompt(graph, { npcId, activeFacts = [], coreFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, outEmittedFacts = null, outHistoricalFactIds = null, outEmittedHistorical = null, outCommitmentReminders = null, outFocusLines = null, compactRules = false, queryContext = null, presetCalendar = false, visibleFullFloors = null, hiddenFloorCeiling = null, queryText = '' }) {
+export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=false, activeFacts = [], coreFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, outEmittedFacts = null, outHistoricalFactIds = null, outEmittedHistorical = null, outCommitmentReminders = null, outFocusLines = null, compactRules = false, queryContext = null, presetCalendar = false, visibleFullFloors = null, hiddenFloorCeiling = null, queryText = '' }) {
     const rOpts = normalizeRecallV2Options(recallOptions ?? graph.recallOptions);
     const resolvedNpc = graph.resolveNpcId(npcId);
     if (graph.archivedNpcs.has(resolvedNpc)) return '';
@@ -95,16 +97,15 @@ export function buildEpistemicPrompt(graph, { npcId, activeFacts = [], coreFacts
         : '';
 
     const retrievalCutoff = Number.isFinite(queryContext?.currentMsgId) ? queryContext.currentMsgId : Infinity;
-    const profInfo = graph.formatNpcProfileText(resolvedNpc, { includePrivate: true, maxFloor: retrievalCutoff });
+    const profInfo = profileForSpeaker(graph, resolvedNpc, retrievalCutoff);
     const rawSupplemental = [];
-    if (profInfo.publicText) {
-        rawSupplemental.push(`【当前角色固有档案（公开表征）】：${escapeXmlCloseTags(profInfo.publicText)}`);
-    }
-    if (profInfo.privateText) {
-        rawSupplemental.push(`【当前角色内在底细（仅本人可见）】：${escapeXmlCloseTags(profInfo.privateText)}`);
-    }
+    const cardLines = [];
+    if (profInfo.publicText) cardLines.push(`【当前角色固有档案】：${escapeXmlCloseTags(profInfo.publicText)}`);
+    if (profInfo.privateText) cardLines.push(`【当前角色内在底细（仅本人可见）】：${escapeXmlCloseTags(profInfo.privateText)}`);
+    const voice = characterVoiceHint(graph, resolvedNpc, retrievalCutoff, readVoiceSource);
+    if (voice) cardLines.push(escapeXmlCloseTags(voice));
     const privateStates = graph.roleStateLines(resolvedNpc, queryContext);
-    rawSupplemental.push(...privateStates);
+    rawSupplemental.push(...privateStates, ...cardLines);
     const wokenCommitments = graph.getProactiveCommitmentsForNpc(resolvedNpc, {
         autoCommitments:recallOptions?.autoCommitments, commitmentCooldown:recallOptions?.commitmentCooldown,
         currentMsgId: retrievalCutoff,
@@ -115,9 +116,9 @@ export function buildEpistemicPrompt(graph, { npcId, activeFacts = [], coreFacts
     });
     const reminders = wokenCommitments.map(hit=>graph._commitmentHint(resolvedNpc,hit));
     rawSupplemental.unshift(...reminders.map(r=>r.line));
-    const relsAtCutoff = graph.getPromptRelationsAtFloor(resolvedNpc, retrievalCutoff);
+    const relsAtCutoff = graph.getPromptRelationsAtFloor(resolvedNpc, retrievalCutoff, readVoiceSource);
     const pickedRelations = selectSubjectiveRelations(relsAtCutoff, {
-        presentNpcs: queryContext?.presentNpcs || [],
+        presentNpcs: relationAudience(graph, resolvedNpc, retrievalCutoff, queryContext?.queryText || queryText, queryContext?.presentNpcs || []),
         queryText: queryContext?.queryText || '',
         maxCount: 4
     });
@@ -172,7 +173,7 @@ export function buildEpistemicPrompt(graph, { npcId, activeFacts = [], coreFacts
     const coreTitle = '【⭐ 核心记忆（常驻置顶）】：';
     const selection = selectSpeakerBudget({
         sortedActive, sortedCore, totalAvail, maxPromptChars, coreTitle, formatLine,
-        rawSupplemental, privateStates, reminders, visibleFullFloors, hiddenFloorCeiling
+        rawSupplemental, cardLines, visibleFullFloors, hiddenFloorCeiling
     });
     const { profileLines, picked, budget } = selection;
     let used = selection.used;
@@ -250,6 +251,10 @@ export function buildEpistemicPrompt(graph, { npcId, activeFacts = [], coreFacts
         ? graph.buildNarratorBlock(narratorQuery, queryContext?.currentMsgId ?? Infinity, Math.max(0, maxPromptChars - basePrompt.length - 1), { presetCalendar, visibleFullFloors })
         : '';
 
+    // Decide once after perspective checks and budgeting. Voice-only roles
+    // may have context even when the current turn recalls no individual fact.
+    if (skipEmpty && !profileLines.length && !selectedCore.length && !selectedActive.length &&
+        !selectedHist.length && !narratorBlock) return '';
     const prompt = [header, coreBlock, activeBlock, historyBlock, narratorBlock, footer].filter(Boolean).join('\n');
     const path = picked.filter(({item}) => item.scoreBreakdown?.focusedPath)
         .sort((a,b) => a.item.scoreBreakdown.focusedPath - b.item.scoreBreakdown.focusedPath)
@@ -351,17 +356,23 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         graph, filteredByNpc, currentMsgId, focusSet, outRecallDetails
     });
 
-    const rawPublicProfileLines = [];
     const rawPrivateSuppByNpc = new Map();
     const sceneCutoff = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
     const sceneStoryTime = graph.calendarAt(sceneCutoff,presetCalendar);
     for (const npc of npcs) {
-        const pInfo = graph.formatNpcProfileText(npc, { includePrivate: true, maxFloor: sceneCutoff });
-        if (pInfo.publicText) rawPublicProfileLines.push({ npc, line: `- ${escapeXmlCloseTags(npc)}：${escapeXmlCloseTags(pInfo.publicText)}`, hasFocus: focusSet.has(npc) });
+        // The owner may know their profession, injuries and location; an
+        // observer must obtain these through their own observations. Even a
+        // formerly "public" field must not unmask someone to the entire cast.
+        const pInfo = profileForSpeaker(graph, npc, sceneCutoff);
         const suppItems = [];
-        if (pInfo.privateText) {
-            suppItems.push({ line: escapeXmlCloseTags(`- [内在固有底细（仅本人可见）] ${pInfo.privateText}`), priority: 1.05 });
+        if (pInfo.publicText) {
+            suppItems.push({ line: escapeXmlCloseTags(`- [本人档案] ${pInfo.publicText}`), priority: 0.82, card:true });
         }
+        if (pInfo.privateText) {
+            suppItems.push({ line: escapeXmlCloseTags(`- [内在固有底细（仅本人可见）] ${pInfo.privateText}`), priority: 0.86, card:true });
+        }
+        const voice = characterVoiceHint(graph, npc, sceneCutoff, options.readVoiceSource);
+        if (voice) suppItems.push({ line:'- ' + escapeXmlCloseTags(voice), priority:0.45, card:true });
         const { queryText, presentNpcs } = queries.get(npc);
         const currentLocation = observedPresent.includes(npc) ? options.currentLocation || '' : '';
         const states = graph.roleStateLines(npc, {
@@ -380,8 +391,8 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             const reminder = graph._commitmentHint(npc,hit,true);
             suppItems.push({line:reminder.line,reminder,commitment:hit.commitment,priority:1.10+Math.min(hit.score,10)*0.04});
         }
-        const npcRelPicked = selectSubjectiveRelations(graph.getPromptRelationsAtFloor(npc, sceneCutoff), {
-            presentNpcs,
+        const npcRelPicked = selectSubjectiveRelations(graph.getPromptRelationsAtFloor(npc, sceneCutoff, options.readVoiceSource), {
+            presentNpcs: relationAudience(graph, npc, sceneCutoff, queryText, presentNpcs),
             queryText,
             maxCount: 3
         });
@@ -403,7 +414,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         }
         if (suppItems.length) rawPrivateSuppByNpc.set(npc, suppItems);
     }
-    const hasAnySceneProfile = rawPublicProfileLines.length > 0 || rawPrivateSuppByNpc.size > 0;
+    const hasAnySceneProfile = rawPrivateSuppByNpc.size > 0;
     const hasNarratorCandidates = graph.hasEnabledNarration();
     if (!sharedEntries.length && !privateEntriesByNpc.size && !hasAnySceneProfile && !hasNarratorCandidates) return '';
 
@@ -455,38 +466,13 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             `</epistemic_long_term_memory>`
         ]).join('\n');
 
-    // 预算硬控制（修复 #22）：先按固定头尾扣除框架长度，再在总预算内分配公开档案、共知事实与各角色私有记忆/补充区块
-    const baseHeader = [
-        `[HARO CHARACTER KNOWLEDGE]`,
-        `<epistemic_long_term_memory scene_npcs="${escapeXmlCloseTags(npcs.join(','))}">`,
-        ...(timelineHeader ? [timelineHeader] : [])
-    ].join('\n');
-    let budget = Math.max(0, maxPromptChars - baseHeader.length - footer.length - 16);
-
-    const PUBLIC_PROFILE_TITLE = '【在场角色固有公开表征（动态演化）】：';
-    const publicProfileLines = [];
-    const hasFacts = sharedEntries.length > 0 || privateEntriesByNpc.size > 0;
-    if (rawPublicProfileLines.length && budget > PUBLIC_PROFILE_TITLE.length + 20) {
-        const pubCap = hasFacts || rawPrivateSuppByNpc.size ? Math.floor(budget * 0.25) : budget;
-        const orderedPub = [...rawPublicProfileLines].sort((a, b) => Number(b.hasFocus) - Number(a.hasFocus));
-        let pubUsed = PUBLIC_PROFILE_TITLE.length + 1;
-        for (const item of orderedPub) {
-            if (pubUsed + item.line.length + 1 <= pubCap) {
-                publicProfileLines.push(item.line);
-                pubUsed += item.line.length + 1;
-            }
-        }
-        if (publicProfileLines.length) {
-            budget = Math.max(0, budget - pubUsed);
-        }
-    }
-
+    // Only independently verified common facts may leave a private block.
     const header = [
         `[HARO CHARACTER KNOWLEDGE]`,
         `<epistemic_long_term_memory scene_npcs="${escapeXmlCloseTags(npcs.join(','))}">`,
-        ...(publicProfileLines.length ? [PUBLIC_PROFILE_TITLE, ...publicProfileLines] : []),
         ...(timelineHeader ? [timelineHeader] : [])
     ].join('\n');
+    let budget = Math.max(0, maxPromptChars - header.length - footer.length - 16);
 
     // 阶段 A：共知事实 + 私有事实 + 私有补充区块（内在底细/约定/关系/结晶）全部在同一 budget 池内按优先级竞争
     const SHARED_HEADER = '【同场角色共有事实（按发生先后从早到晚排列）】：';
@@ -531,7 +517,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
                 sectionKey: npc,
                 npc,
                 wrapperOverhead,
-                line: si.line, reminder:si.reminder, commitment:si.commitment,
+                line: si.line, card:si.card, reminder:si.reminder, commitment:si.commitment,
                 orderIdx: idx,
                 entry: { score: si.priority, factId: `~supp_${npc}_${idx}` },
                 priority: si.priority + focusBonus
@@ -539,7 +525,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         }
     }
 
-    const { pickedCandidates, remaining } = selectSceneBudget(budgetCandidates, budget, visibleFullFloors, hiddenFloorCeiling);
+    const { pickedCandidates, remaining } = selectSceneBudget(budgetCandidates, budget, visibleFullFloors, hiddenFloorCeiling, maxPromptChars);
     budget = remaining;
     const selectedShared = [];
     const selectedPrivateByNpc = new Map();
@@ -651,7 +637,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
     const narratorBlock = graph.buildNarratorBlock(safeQueryText, currentMsgId ?? Infinity, Math.min(budget, maxPromptChars - occupied - 1), { presetCalendar, visibleFullFloors });
     if (narratorBlock) bodyParts.push(narratorBlock);
 
-    if (!bodyParts.length && !publicProfileLines.length) return '';
+    if (!bodyParts.length) return '';
     const prompt = [header, ...bodyParts, footer].filter(Boolean).join('\n');
     if (!prompt.includes('<private_memory of=')) return prompt;
     const sharedOnly = npcs.filter(id => !selectedPrivateByNpc.get(id)?.length &&

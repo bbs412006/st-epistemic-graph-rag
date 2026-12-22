@@ -1,0 +1,67 @@
+{
+  "base": "f542536355615cd6e64805147afefcd43d246225",
+  "version": "2.6.2",
+  "report": {
+    "floors": 1201,
+    "turns": 600,
+    "roles": 60,
+    "repeat": 10,
+    "probes": 60,
+    "ownerHits": 60,
+    "leaks": 60,
+    "duplicates": 0,
+    "stale": 0,
+    "events": {
+      "tp": 620,
+      "fp": 0,
+      "fn": 40,
+      "precision": 1,
+      "recall": 0.93939
+    },
+    "edges": {
+      "tp": 710,
+      "fp": 60,
+      "fn": 70,
+      "precision": 0.92208,
+      "recall": 0.91026
+    },
+    "profiles": {
+      "tp": 200,
+      "fp": 0,
+      "fn": 40,
+      "precision": 1,
+      "recall": 0.83333
+    },
+    "relations": {
+      "tp": 60,
+      "fp": 60,
+      "fn": 0,
+      "precision": 0.5,
+      "recall": 1
+    },
+    "mind": {
+      "tp": 120,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1,
+      "recall": 1
+    }
+  },
+  "rosters": [
+    {
+      "mode": "inline",
+      "size": 20,
+      "has60th": false
+    },
+    {
+      "mode": "background",
+      "size": 24,
+      "has60th": false
+    },
+    {
+      "mode": "gap",
+      "size": 50,
+      "has60th": false
+    }
+  ]
+}

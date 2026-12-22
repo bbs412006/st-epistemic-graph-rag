@@ -1,3 +1,4 @@
+import { retractLoreStage } from './role_profiles.js';
 // Explicit author corrections, manual evidence and deduplication.
 import { EDGE_PRIORITY, addEvidence, historyOf, rebuildKnowledge } from './knowledge_history.js';
 import { redirectPersonaEvidence } from './persona_knowledge.js';
@@ -34,6 +35,7 @@ export function updateFact(graph, factId, patch = {}) {
     if (typeof patch.content === 'string') {
         const nextText = patch.content.trim();
         if (nextText && nextText !== fact.content) {
+            retractLoreStage(graph, fact);
             fact.content = nextText;
             delete fact._termsCache;
             fact.embedding = null;
@@ -43,6 +45,7 @@ export function updateFact(graph, factId, patch = {}) {
         }
     }
     if (typeof patch.isSecret === 'boolean' && patch.isSecret !== Boolean(fact.isSecret)) {
+        if (patch.isSecret) retractLoreStage(graph, fact);
         fact.isSecret = patch.isSecret;
         changed = true;
     }

@@ -1,4 +1,5 @@
 // Validate and index events and their associated evidence.
+import { identityProof, identityNotes, isDisguise, canObserveIdentity } from './character_identity.js';
 import { GROUP_TERMS, normalizeFactAbilities, normalizeNarrativeFields, parseEntityRoleAnnotations } from './graph_primitives.js';
 import { isPersonaReference } from './persona_identity.js';
 import { narratorFields } from './narrator_memory.js';
@@ -106,8 +107,20 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
         scenes.push(scene);
     }
 
+    // A title is not a person. A recurring mask may own its own history
+    // only with scene evidence. A name merely present in trackedNpcs does
+    // not justify creating an anonymous speaker.
+    const sourceAt = i => Array.isArray(options.identityProse) ? options.identityProse[i] : options.identityProse;
+    const canTrack = id => {
+        if (!id || isPersonaReference(graph,id)) return false;
+        if (graph.npcs.has(id) || !graph.isContextualAlias(id)) return true;
+        if (!isDisguise(id) || !expandedParticipants?.includes(id) || event.backfill?.book) return false;
+        return validFacts.some(({raw}) => raw.content.includes(id) &&
+            (sourceAt(raw.segmentIndex ?? 0) ?? raw.content).includes(id) &&
+            ((Array.isArray(raw.entities) && raw.entities.includes(id)) || epistemicGrants.some(g=>g?.npcId===id && g.factId===raw.id)));
+    };
     const explicitTracking = Array.isArray(event.trackedNpcs);
-    const tracked = explicitTracking ? new Set(event.trackedNpcs.filter(n=>typeof n==='string'&&n.trim()&&!GROUP_TERMS.has(n.trim().toLowerCase())).map(n=>graph.resolveNpcId(n, { contextNpcs: expandedParticipants })).filter(id => id && !isPersonaReference(graph, id))) : null;
+    const tracked = explicitTracking ? new Set(event.trackedNpcs.filter(n=>typeof n==='string'&&n.trim()&&!GROUP_TERMS.has(n.trim().toLowerCase())).map(n=>graph.resolveNpcId(n, { contextNpcs: expandedParticipants })).filter(canTrack)) : null;
     // 兜底保护：若模型照抄模板留空 trackedNpcs:[] 却给出了明确的角色 grants，自动将已获授权的非泛称具名角色纳入 tracked，
     // 避免新登场角色的整批授权被静默过滤成 0 边孤儿事实（仍严格拦截已排除角色、主角与通用泛称）
     if (explicitTracking && tracked.size === 0 && epistemicGrants.length > 0) {
@@ -117,7 +130,7 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
             if (GROUP_TERMS.has(cleanName.toLowerCase()) || graph.findExcludedNpc(cleanName)) continue;
             const resolved = graph.resolveNpcId(cleanName, { contextNpcs: expandedParticipants });
             if (!resolved || isPersonaReference(graph, resolved) || graph.findExcludedNpc(resolved)) continue;
-            if (!graph.npcs.has(resolved) && graph.isContextualAlias(resolved)) continue;
+            if (!canTrack(resolved)) continue;
             tracked.add(resolved);
         }
     }
@@ -125,13 +138,17 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
         eventRecord.trackedNpcs = [...tracked].filter(id => !isPersonaReference(graph, id));
         for (const id of tracked) graph.ensureNpc(id);
     }
+    for (const [i,scene] of (scenes.length ? scenes : [eventRecord]).entries()) {
+        const notes = identityNotes(sourceAt(i),scene.participants);
+        if (notes.length) (scene.identityNotes ??= []).push(...notes);
+    }
     graph.events.set(eventRecord.id, eventRecord);
     if (typeof eventRecord.messageId === 'number' && Array.isArray(eventRecord.participants)) {
         if (!eventRecord.backfill && !eventRecord.npcRepair) {
             graph.messagePresence.set(eventRecord.messageId, new Set(eventRecord.participants));
         }
         for (const p of expandedParticipants) {
-            if (!explicitTracking || tracked.has(p) || graph.npcs.has(p)) graph.ensureNpc(p);
+            if (canTrack(p) && (!explicitTracking || tracked.has(p) || graph.npcs.has(p))) graph.ensureNpc(p);
         }
     }
 
@@ -193,6 +210,12 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
             embedding: vec,
             embeddingSpace: vec ? embeddingSpace : null
         };
+        const identityQuote = identityProof(graph,factRecord,sourceAt(f.segmentIndex ?? 0));
+        if (identityQuote !== null) {
+            factRecord.isSecret = true;
+            factRecord.identityQuote = identityQuote;
+            if (identityQuote === false) factRecord.evidenceIssue = true;
+        }
         graph.facts.set(f.id, factRecord);
         if (!graph.factsByFloor.has(factRecord.messageId)) {
             graph.factsByFloor.set(factRecord.messageId, new Set());
@@ -257,9 +280,17 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
     graph._episodeCache?.clear?.();
     graph.recomputeCurrentStoryTime();
     // An explicit tracked roster separates scene extras from memory owners.
-    const grants = epistemicGrants.filter(g => g && !graph.findExcludedNpc(g.npcId) && (!explicitTracking || graph.npcs.has(graph.resolveNpcId(g.npcId, { contextNpcs: expandedParticipants }))));
+    const refused = [];
+    const grants = epistemicGrants.filter(g => {
+        if (!g || graph.findExcludedNpc(g.npcId) ||
+            (explicitTracking && !graph.npcs.has(graph.resolveNpcId(g.npcId,{contextNpcs:expandedParticipants})))) return false;
+        if (options.identityProse != null && !canObserveIdentity(graph,g,eventRecord.id)) {
+            refused.push(g);
+            return false;
+        }
+        return true;
+    });
     if (scenes.length) {
-        const refused = [];
         for (const [index, scene] of scenes.entries()) {
             const local = grants.filter(g => g.segmentIndex === index);
             refused.push(...graph.applyGrants(local.map(g => ({ ...g, learnedAtMsg: event.messageId, sceneId: scene.id }))));
@@ -269,5 +300,5 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
         }
         return refused;
     }
-    return graph.applyGrants(grants.map(g => ({ learnedAtMsg: eventRecord.messageId, ...g })));
+    return refused.concat(graph.applyGrants(grants.map(g => ({ learnedAtMsg: eventRecord.messageId, ...g }))));
 }

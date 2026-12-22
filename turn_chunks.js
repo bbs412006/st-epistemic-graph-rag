@@ -1,3 +1,5 @@
+import { remapRoleReferences } from './perspective_beliefs.js';
+import { wholeRolePassage } from './backfill_evidence.js';
 import { npcGrantVerifier } from './npc_evidence.js';
 import { findQuoteSpan, includesQuote } from './quote_match.js';
 
@@ -161,7 +163,7 @@ function appendUnique(target, key, items, seen, prior) {
 // Reuse the ordinary ingestion path after a *single* merge. No facts are
 // committed between calls. Local IDs restart in each answer and may collide
 // with persistent short IDs, so never fall through to a different part's map.
-export function mergeTurnResponses(parts, { knownFactIds = [], graph = null } = {}) {
+export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, roleParts, fullProse } = {}) {
     const ordered = Array.from(parts, (part,index) => part ?? { partIndex:index })
         .sort((a,b) => (a.partIndex ?? 0) - (b.partIndex ?? 0));
     if (ordered.length === 1 && ordered[0]?.payload && (ordered[0].partCount ?? 1) === 1 &&
@@ -224,16 +226,16 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null } = 
         for (const [name, names] of Object.entries(p.aliases || {})) {
             aliases.set(name, unique([...(aliases.get(name) || []), ...[names].flat()]));
         }
+        const evidence = fullProse && Number.isInteger(part.assistantStart)
+            ? wholeRolePassage(fullProse, part.assistantStart, prose.length) : prose;
         const patches = p.profilePatches || [];
         // Only remove adjacent repetitions. A change back to an earlier
         // stance or profile after a distinct one is a real update.
         const metadata = new Set();
-        appendUnique(result, 'profilePatches', Array.isArray(patches) ? patches :
-            Object.entries(patches).map(([npc,patch]) => ({npc, ...patch})), metadata, previousMetadata);
-        for (const key of ['relations','roleStates','beliefs']) {
-            appendUnique(result, key, list(p[key]), metadata, previousMetadata);
-        }
-        previousMetadata = metadata;
+        const profiles = Array.isArray(patches) ? patches :
+            Object.entries(patches).map(([npc,patch]) => ({npc, ...patch}));
+        appendUnique(result, 'profilePatches', profiles.filter(row=>!row?.quote || includesQuote(evidence,row.quote)),
+            metadata, previousMetadata);
 
         const ids = new Map(), local = new Map(), duplicates = new Set(), currentFacts = new Map();
         const used = new Set();
@@ -301,6 +303,22 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null } = 
             if (id) ids.set(id, target.id);
             local.set(target.id, target);
         }
+        // Keep role evidence in its own numbered passage. A later scene
+        // may repeat a local ID, name or quote without sharing the evidence.
+        const owns = row => present.includes(row?.npcId) ||
+            present.includes(graph?.resolveNpcId?.(row?.npcId,{contextNpcs:present}));
+        const roles = { present };
+        for (const key of ['relations','roleStates','beliefs']) {
+            let rows = remapRoleReferences(p[key],resolve);
+            if (key !== 'relations') rows = rows.filter(row=>owns(row) &&
+                includesQuote(evidence, text(key==='beliefs' ? row.evidence : row.content).trim()));
+            const start = result[key]?.length || 0;
+            appendUnique(result, key, rows, metadata, previousMetadata);
+            if (result[key]?.length > start) roles[key] = result[key].slice(start);
+        }
+        previousMetadata = metadata;
+        if (roles.beliefs || roles.relations || roles.roleStates)
+            roleParts?.push({ payload:roles, evidence, segment:i });
         const verify = npcGrantVerifier(prose, graph);
         for (const key of ['grants','commitments']) {
             for (const item of (key==='grants'?grants:list(p[key]))) {

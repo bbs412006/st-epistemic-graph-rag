@@ -283,11 +283,11 @@ export class GraphStorage {
         return null;
     }
 
-    // Single pre-upgrade copy per local chat. Never follows the live UID alias
+    // One copy per migration per local chat. Never follows the live UID alias
     // to another chat, never uploaded to the host's synchronised metadata.
-    async upgradeCopy(chatId, graph = null, {remove=false,read=false}={}) {
+    async upgradeCopy(chatId, graph = null, {remove=false,read=false,version=210}={}) {
         if (!chatId) return null;
-        const key='haro:upgrade:210:'+chatId;
+        const key=(version===300?'haro:upgrade:300:':'haro:upgrade:210:')+chatId;
         const db=await this.init();
         const record={chatId:key,ownerChatId:chatId,graph};
         if (!db) {
@@ -349,6 +349,7 @@ export class GraphStorage {
                 }
             }
             this.memoryFallback.delete('haro:upgrade:210:'+chatId);
+            this.memoryFallback.delete('haro:upgrade:300:'+chatId);
             for (const key of this.memoryFallback.keys()) if (key.startsWith(pairPrefix(chatId))) this.memoryFallback.delete(key);
             const delAlias = this.memoryFallback.delete('alias:' + chatId);
             const delBare = this.memoryFallback.delete(chatId);
@@ -372,6 +373,7 @@ export class GraphStorage {
                 }
                 store.delete(pairRange(pairPrefix(chatId)));
                 store.delete('haro:upgrade:210:'+chatId);
+                store.delete('haro:upgrade:300:'+chatId);
                 store.delete(aliasKey);
                 store.delete(chatId);
             };

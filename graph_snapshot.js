@@ -1,3 +1,4 @@
+import { refreshSkills } from './ability_history.js';
 import {repairStateLinks} from './role_engine.js';
 // Serialize and restore compatible graph snapshots.
 import { cloneEvidence } from './knowledge_history.js';
@@ -37,7 +38,7 @@ export function serialize(graph, { binaryEmbeddings = false, includeEmbeddings =
     };
     return {
         ...(graph.beliefObservations.length && { beliefObservations: copyBeliefs(graph.beliefObservations) }),
-        stateSchema: 2, roleSchema: 1, factSeq: graph.factSeq,
+        stateSchema: 2, roleSchema: 2, factSeq: graph.factSeq,
         ...serializePersonas(graph),
         ...(graph.followupImport && { followupImport:{...graph.followupImport} }),
         ...(graph.excludedNpcs.size ? {excludedNpcs:[...graph.excludedNpcs.values()].map(n=>({...n,aliases:[...n.aliases]}))} : {}),
@@ -89,6 +90,7 @@ export function serialize(graph, { binaryEmbeddings = false, includeEmbeddings =
                     ...(snap.profileEdits?.length && {profileEdits:snap.profileEdits}),
                     ...receiptSnapshot(snap,floor), ...feedbackSnapshot(snap.contributions,floor),
                     ...(Array.isArray(snap.recallLog) && snap.recallLog.length ? { recallLog: snap.recallLog } : {}),
+                    ...(snap.aliasOps?.length && {aliasOps:snap.aliasOps.map(row=>[...row])}),
                     ...(Array.isArray(snap.profileOps) && snap.profileOps.length ? { profileOps: snap.profileOps } : {}),
                     ...(Array.isArray(snap.relationOps) && snap.relationOps.length ? { relationOps: snap.relationOps } : {}),
                     ...(snap.roleStates?.length && {roleStates: snap.roleStates.map(row => ({ ...row }))}),
@@ -125,6 +127,8 @@ export function deserialize(graph, data) {
             ? {
                 ...v,
                 ...(v.archived ? { archived: true } : {}),
+                ...(v.aliasCandidates && {aliasCandidates:Object.assign(Object.create(null),v.aliasCandidates)}),
+                ...(v.autoAliases && {autoAliases:Object.assign(Object.create(null),v.autoAliases)}),
                 ...(Array.isArray(v.aliases) ? { aliases: [...v.aliases] } : {}),
                 ...(Array.isArray(v.abilities) ? { abilities: [...v.abilities] } : {}),
                 ...(v.profile ? { profile: cloneNpcProfile(v.profile) } : {}),
@@ -146,6 +150,7 @@ export function deserialize(graph, data) {
         if (typeof resolved === 'string' && resolved.trim()) graph.archivedNpcs.add(resolved);
     }
     for (const [npcId, npc] of graph.npcs) {
+        refreshSkills(npc);
         if (npc?.archived) graph.archivedNpcs.add(npcId);
     }
     for (const npcId of graph.archivedNpcs) {
@@ -194,6 +199,7 @@ export function deserialize(graph, data) {
     graph._personaCache = null;
     graph._personaMigrationVersion = null;
     graph._checkLegacyRoles=!data.roleSchema;
+    graph._checkLegacyEncounters=(data.roleSchema ?? 0)<2 && graph.events.size>0;
     mergePersonas(graph, data);
     graph.messagePresence = new Map((data.messagePresence || []).map(([msgId, arr]) => [
         Number(msgId),
@@ -265,6 +271,8 @@ export function deserialize(graph, data) {
                 ...(Array.isArray(snap.recallLog) && snap.recallLog.length
                     ? { recallLog: snap.recallLog.map(([nid, ids]) => [nid, Array.isArray(ids) ? [...ids] : []]) }
                     : {}),
+                ...(Array.isArray(snap.aliasOps) && {aliasOps:snap.aliasOps.filter(r=>Array.isArray(r) &&
+                    typeof r[0]==='string' && typeof r[1]==='string' && Number.isSafeInteger(r[2]) && r[2]>0).map(r=>[...r])}),
                 ...(Array.isArray(snap.profileOps) && snap.profileOps.length
                     ? { profileOps: snap.profileOps.map(([nid, op]) => [nid, { ...op, prev: { ...(op?.prev || {}) }, next: { ...(op?.next || {}) } }]) }
                     : {}),

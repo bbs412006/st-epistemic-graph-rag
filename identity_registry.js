@@ -1,4 +1,7 @@
+import { refreshSkills } from './ability_history.js';
 // Role registration, alias ownership, merges and exclusions.
+import {noteAlias, protectAlias, provenCount, mergeAliasProofs, mergeObservations} from './alias_sources.js';
+import {isDisguise} from './character_identity.js';
 import { GROUP_TERMS, MAX_REJECTED_ALIASES, PROFILE_FIELDS, cloneNpcProfile, createNullDict, emptyNpcProfile, hasOwn, isGenericTitleAlias, sanitizeProfileText } from './graph_primitives.js';
 import { mergeRelationHistory } from './relation_history.js';
 import { remapCommitmentBranch, remapCommitmentPeople } from './commitment_history.js';
@@ -36,7 +39,7 @@ export function inspectNpcAliases(graph, npcId) {
     const aliases = Array.isArray(npc.aliases) ? npc.aliases : [];
     const aliasMeta = aliases.map(raw => {
         const alias = String(raw || '').trim();
-        const isGeneric = isGenericTitleAlias(alias);
+        const isGeneric = isGenericTitleAlias(alias) || isDisguise(alias);
         const owners = graph.getAliasOwners(alias).filter(id => id !== resolved);
         const isShared = owners.length > 0;
         return {
@@ -82,7 +85,7 @@ export function resolveNpcId(graph, nameOrAlias, options = null) {
     const trimmed = nameOrAlias.trim();
     if (!trimmed) return trimmed;
     // 1. 精确规范 ID 永远优先
-    if (graph.npcs.has(trimmed)) return trimmed;
+    if (graph.npcs.has(trimmed) || isDisguise(trimmed)) return trimmed;
 
     const lower = trimmed.toLowerCase();
     const rawCtx = options && typeof options === 'object' ? options.contextNpcs : null;
@@ -137,7 +140,21 @@ export function resolveNpcId(graph, nameOrAlias, options = null) {
     return trimmed;
 }
 
-export function recordAliasCandidate(graph, npcId, rawAlias, floor = 0, { minFloorsToPromote = 2 } = {}) {
+// Repetition of the same two actors in a scene does not establish an alias.
+// For automatic promotion require the nickname to be attached to its owner.
+function observedNickname(line, owner, alias) {
+    const at = line.indexOf(owner);
+    if (at < 0 || /不叫|没人|并非|没有|未曾|并不|并没|不再|否认|如果|假如|[?？]/u.test(line)) return false;
+    const after = at + owner.length;
+    const start = line.indexOf(alias,after);
+    if (start < 0 || !/^(?:[，、；：”」』"\s]|$)/u.test(line.slice(start+alias.length))) return false;
+    const between = line.slice(after,start).replace(/[“「『"\s]/gu,'');
+    return /^(?:的)?(?:昵称|绰号|别名|小名|外号|爱称|别称|乳名|人称|又名|又叫|也叫)(?:是|为|叫|叫做|叫作|：)?$/u.test(between) ||
+        (/(?:称呼|称|叫|喊|唤|昵称|叫作|叫做)$/u.test(line.slice(0,at)) && /^(?:为|作|做)?$/u.test(between)) ||
+        /^[，,](?:大家|大伙儿?|同事|朋友|家里人)(?:都|平时都)?(?:称呼|叫|喊|唤)[他她]$/u.test(between);
+}
+
+export function recordAliasCandidate(graph, npcId, rawAlias, floor = 0, { minFloorsToPromote = 2, prose, originEvent = '', verified = true } = {}) {
     const resolved = graph.npcs.has(npcId) ? npcId : graph.resolveNpcId(npcId);
     const npc = graph.npcs.get(resolved);
     if (!npc || typeof rawAlias !== 'string') return { status: 'ignored' };
@@ -147,37 +164,44 @@ export function recordAliasCandidate(graph, npcId, rawAlias, floor = 0, { minFlo
     if (lower === resolved.toLowerCase() || (typeof npc.name === 'string' && lower === npc.name.trim().toLowerCase())) {
         return { status: 'ignored' };
     }
-    if (isGenericTitleAlias(trimmed)) {
+    if (isGenericTitleAlias(trimmed) || isDisguise(trimmed) || isDisguise(resolved)) {
         return { status: 'generic_skipped', npcId: resolved, alias: trimmed };
     }
+    const proseParts=Array.isArray(prose)?prose:prose==null?null:[prose];
+    if (proseParts) {
+        // Keep unquoted suggestions available for explicit confirmation but
+        // never let a self-claim, disguise or identity reveal become an alias.
+        const mentioned=proseParts.flatMap(body=>String(body||'').split(/[。！？!\n]/u)).filter(s=>s.includes(trimmed));
+        if (mentioned.some(s=>/我叫|我的名字是|自称|我是|我名叫|化名|假名|假扮|冒充|伪装|代替|真实身份|面具|疑似|听说|以为|怀疑|可能|谎称|据说/u.test(s))) {
+            return { status:'unverified' };
+        }
+        verified=mentioned.some(line=>observedNickname(line,resolved,trimmed));
+    }
+    const existingAuto=Object.keys(npc.autoAliases || {}).find(a=>a.toLowerCase()===lower);
     if (Array.isArray(npc.aliases) && npc.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lower)) {
+        if (existingAuto && verified) {
+            const history=npc.autoAliases[existingAuto];
+            npc.autoAliases[existingAuto]=noteAlias(history,floor,originEvent,history.min,true);
+        }
         return { status: 'already_alias', npcId: resolved, alias: trimmed };
     }
     if (Array.isArray(npc.rejectedAliases) && npc.rejectedAliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lower)) {
         return { status: 'rejected_before', npcId: resolved, alias: trimmed };
     }
-    if (!npc.aliasCandidates || typeof npc.aliasCandidates !== 'object') {
-        npc.aliasCandidates = {};
+    if (!npc.aliasCandidates || Object.getPrototypeOf(npc.aliasCandidates)!==null) {
+        npc.aliasCandidates = Object.assign(createNullDict(),npc.aliasCandidates || {});
     }
     const existingKey = Object.keys(npc.aliasCandidates).find(k => k.trim().toLowerCase() === lower) || trimmed;
-    const prev = npc.aliasCandidates[existingKey] || { count: 0, floors: [], lastSeenMsg: 0 };
-    const floors = Array.isArray(prev.floors) ? [...prev.floors] : [];
-    const hasFloor = Number.isInteger(floor) && floor >= 0;
-    if (hasFloor) {
-        if (!floors.includes(floor)) floors.push(floor);
-    }
-    const nextCount = hasFloor ? Math.max(prev.count || 0, floors.length) : (prev.count || 0) + 1;
-    npc.aliasCandidates[existingKey] = {
-        count: nextCount,
-        floors: floors.sort((a, b) => a - b),
-        lastSeenMsg: hasFloor ? Math.max(Number(prev.lastSeenMsg) || 0, floor) : (Number(prev.lastSeenMsg) || 0)
-    };
+    const next = noteAlias(npc.aliasCandidates[existingKey],floor,originEvent,minFloorsToPromote,verified);
+    const nextCount=next.count;
+    npc.aliasCandidates[existingKey] = next;
 
     const conflicted = graph.hasAliasConflictForCandidate(resolved, existingKey);
     if (conflicted) {
         return { status: 'conflicted', npcId: resolved, alias: existingKey, count: nextCount };
     }
-    if (nextCount >= minFloorsToPromote) {
+    if (provenCount(next) >= minFloorsToPromote) {
+        (npc.autoAliases ??= createNullDict())[existingKey]=next;
         npc.aliases = [...new Set([...(npc.aliases || []), existingKey])];
         delete npc.aliasCandidates[existingKey];
         if (Object.keys(npc.aliasCandidates).length === 0) delete npc.aliasCandidates;
@@ -194,6 +218,7 @@ export function acceptAliasCandidate(graph, npcId, rawAlias) {
     const trimmed = typeof rawAlias === 'string' ? rawAlias.trim() : '';
     if (!npc || !trimmed) return false;
     const lower = trimmed.toLowerCase();
+    protectAlias(npc,trimmed);
     if (!Array.isArray(npc.aliases)) npc.aliases = [];
     if (!npc.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lower)) {
         npc.aliases.push(trimmed);
@@ -286,6 +311,8 @@ export function mergeNpcs(graph, sourceNpcId, targetNpcId, { keepSourceAsAlias =
     };
 
     // 1. 合并能力、别名与候选别名
+    const combineSkills=srcNpc.profile?.abilityBase || dstNpc.profile?.abilityBase;
+    const mergedBase=combineSkills && [...new Set([dstNpc,srcNpc].flatMap(n=>n.profile?.abilityBase || n.abilities || []))];
     const mergedAbilities = [...new Set([...(dstNpc.abilities || []), ...(srcNpc.abilities || [])])];
     if (mergedAbilities.length) dstNpc.abilities = mergedAbilities;
 
@@ -321,6 +348,7 @@ export function mergeNpcs(graph, sourceNpcId, targetNpcId, { keepSourceAsAlias =
             addAliasIfValid(srcId);
         }
     }
+    mergeAliasProofs(dstNpc,srcNpc,nextAliases);
     dstNpc.aliases = nextAliases;
     for (const name of nextAliases) dstNamesLower.add(name.trim().toLowerCase());
     for (const key of dstNamesLower) rejected.delete(key);
@@ -336,12 +364,10 @@ export function mergeNpcs(graph, sourceNpcId, targetNpcId, { keepSourceAsAlias =
             const name = spellings.get(key) || alias;
             spellings.set(key, name);
             const prev = candidates[name];
-            const floors = [...new Set([...(prev?.floors || []), ...(info?.floors || [])])].sort((a, b) => a - b);
-            candidates[name] = {
-                count: Math.max(floors.length, prev?.count || 0, info?.count || 0),
-                floors,
-                lastSeenMsg: Math.max(Number(prev?.lastSeenMsg) || 0, Number(info?.lastSeenMsg) || 0)
-            };
+            const combined = mergeObservations(prev,info);
+            combined.count = Math.max(combined.count, prev?.count || 0, info?.count || 0);
+            combined.lastSeenMsg = Math.max(combined.lastSeenMsg || 0, Number(prev?.lastSeenMsg) || 0, Number(info?.lastSeenMsg) || 0);
+            candidates[name] = combined;
         }
     }
     if (spellings.size) dstNpc.aliasCandidates = candidates;
@@ -370,6 +396,11 @@ export function mergeNpcs(graph, sourceNpcId, targetNpcId, { keepSourceAsAlias =
                 : srcNpc.profile.updatedAtMsg;
         }
         dstNpc.profile = dstProf;
+    }
+    if (combineSkills) {
+        const blocked=[...new Set([dstNpc,srcNpc].flatMap(n=>n.profile?.blockedAbilities || []))];
+        Object.assign(dstNpc.profile,{abilityBase:mergedBase,blockedAbilities:blocked});
+        refreshSkills(dstNpc);
     }
 
     // Merge each direction separately. Later changes on either character
@@ -512,6 +543,7 @@ export function mergeNpcs(graph, sourceNpcId, targetNpcId, { keepSourceAsAlias =
 
     for (const branches of graph.swipeBranches.values()) {
         for (const snap of branches.values()) {
+            for (const row of snap.aliasOps || []) if (row[0]===srcId) row[0]=dstId;
             for (const row of snap.roleStates || []) if (row.npcId === srcId) row.npcId = dstId;
             if (Array.isArray(snap.relationOps)) {
                 // Restore remapped records first so the destination wins ties.

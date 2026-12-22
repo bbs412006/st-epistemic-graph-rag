@@ -1,4 +1,7 @@
-import { archiveEvidenceLocator, explicitlyUnheard, npcGrantVerifier } from './backfill_evidence.js';
+import { availableSkills } from './ability_history.js';
+import { rowData } from './floor_source.js';
+import { extractAssistantStoryText } from './story_filter.js';
+import { rawPartProse, archiveEvidenceLocator, explicitlyUnheard, npcGrantVerifier } from './backfill_evidence.js';
 import { extractJsonPayload } from './model_json.js';
 import { profileRows } from './story_roles.js';
 import { includesQuote } from './quote_match.js';
@@ -9,6 +12,18 @@ const namesFor = npc => [...new Set([npc.id,npc.name,...(npc.aliases||[])].filte
 const hasName = (text,names) => names.some(name=>String(text).toLowerCase().includes(name.toLowerCase()));
 const floorOf = source => Math.max(...source.refs.map(([floor])=>floor));
 const floorRange = source => [Math.min(...source.refs.map(([floor])=>floor)),floorOf(source)];
+// A summary spanning multiple floors may not have a precise source.
+// Advertise only skills in force for every possible observation floor.
+function repairSkills(npc, floors) {
+    if (!floors.length || !npc.profile?.abilityBase) return npc.abilities || [];
+    let skills=availableSkills(npc,floors[0]);
+    for(const floor of floors.slice(1)) {
+        if (!skills.length) break;
+        const here=availableSkills(npc,floor);
+        skills=skills.filter(a=>here.includes(a));
+    }
+    return skills;
+}
 const isDirect = type => type==='ACTOR'||type==='WITNESS';
 const retired = (graph,fact) => {
     if (!fact || fact.sourceDeleted) return true;
@@ -63,7 +78,13 @@ export function buildNpcRepairPrompt(graph, npcId, batch, { legacyKernelHeader =
         if(!edge||retired(graph,fact)||(!floors.has(fact.messageId)&&!floors.has(edge.learnedAtMsg))) continue;
         known.push({floor:edge.learnedAtMsg,content:String(edge.distortedContent||fact.content).slice(0,360)});
     }
-    const payload = JSON.stringify({target:{name:npc.name||npcId,aliases:namesFor(npc),abilities:npc.abilities||[]},alreadyKnown:known.slice(0,30),sources:batch.map((s,i)=>({source:i,floors:s.refs.map(([floor])=>floor),text:s.text}))});
+    const abilities=repairSkills(npc,[...floors]);
+    const sources=batch.map((s,source)=>{
+        const refs=s.refs.map(([floor])=>floor);
+        const here=repairSkills(npc,refs);
+        return {source,floors:refs,...(here.length>abilities.length && {abilities:here}),text:s.text};
+    });
+    const payload = JSON.stringify({target:{name:npc.name||npcId,aliases:namesFor(npc),abilities},alreadyKnown:known.slice(0,30),sources});
     return legacyKernelHeader ? `SOURCE 0\n${payload}` : payload;
 }
 
@@ -84,7 +105,7 @@ function directExcerpt(source,quote,names,graph,type) {
     return action.test(quote) ? before+quote : quote;
 }
 
-export function decodeNpcRepair(raw,batch,npc,chat=null,graph=null) {
+export function decodeNpcRepair(raw,batch,npc,chat=null,graph=null,storyFilter=null) {
     const payload=extractJsonPayload(raw);
     if(!Array.isArray(payload?.items)||payload.items.length!==batch.length) throw Error('人物补缺结果缺少来源，请重试');
     const seen=new Set(), names=namesFor(npc), results=[];
@@ -105,28 +126,32 @@ export function decodeNpcRepair(raw,batch,npc,chat=null,graph=null) {
             if(!content||content.length>1200||quote.length<5||quote.length>1800||!includesQuote(source.text,quote)||!hasName(quote,names)||(!isDirect(type)&&type!=='HEARSAY')) {rejected++;continue;}
             const required=Array.isArray(m.requiresAbilities)?m.requiresAbilities.filter(a=>typeof a==='string'&&a.trim()).map(a=>a.trim()):[];
             const cue=typeof m.noticedCue==='string'?m.noticedCue.trim():'';
-            if(required.some(a=>!(npc.abilities||[]).includes(a))||((m.subtle===true||required.length)&&(!cue||!quote.includes(cue)))) {rejected++;continue;}
+            const messageId=locate(quote);
+            const skills=required.length && repairSkills(npc,messageId==null ? source.refs.map(([i])=>i) : [messageId]);
+            if(required.some(a=>!skills.includes(a))||((m.subtle===true||required.length)&&(!cue||!quote.includes(cue)))) {rejected++;continue;}
             const teller=typeof m.sourceNpc==='string'?m.sourceNpc.trim():'';
             const heard=typeof m.heard==='string'?m.heard.trim():'';
             if(type==='HEARSAY'&&(!teller||hasName(teller,names)||!hasName(quote,[teller])||heard.length<2||!quote.includes(heard)||heard===quote||explicitlyUnheard(quote,names,heard))) {rejected++;continue;}
             if(verifyGrant({npcId:npc.id,quote,sourceType:type,sourceNpc:teller,distortedContent:heard,noticedCue:cue},m,npc)) {rejected++;continue;}
-            const messageId=locate(quote);
             candidates.push({...(messageId!==undefined&&{messageId}),content:type==='HEARSAY'?heard:content,quote,sourceType:type,sourceNpc:type==='HEARSAY'?teller:null,heard:type==='HEARSAY'?heard:null,subtle:m.subtle===true,requiresAbilities:required,noticedCue:cue,isSecret:m.isSecret===true});
         }
         const patches=source.book || source.refs.length!==1 ? [] : profileRows(item.profilePatches)
             .filter(p=>names.includes(p.npc || p.npcId || p.name) && typeof p.quote==='string' && p.quote.trim() &&
                 includesQuote(source.text,p.quote));
-        const original=!source.book && source.refs.length===1 && chat?.[source.refs[0][0]];
-        const prefix=(original?.name || 'assistant')+'：';
-        const prose=original && !original.is_user && !original.is_system && source.text.startsWith(prefix) ?
-            source.text.slice(prefix.length) : '';
+        // The speaker prefix occurs only once on the full floor. Verify
+        // each fragment against exactly the filtered prose used for planning.
+        const floor=source.refs[0][0];
+        const original=!source.book && source.refs.length===1 && chat?.[floor];
+        const body=original && !original.is_user && !original.is_system &&
+            extractAssistantStoryText(rowData(original).text,storyFilter,floor);
+        const prose=body?.ok ? rawPartProse(source,original,body.text) : '';
         results.push({source,candidates,...(prose && {prose,patches}),rejected:rejected+Math.max(0,item.memories.length-50)});
     }
-    return results.sort((a,b)=>floorOf(a.source)-floorOf(b.source));
+    return results.sort((a,b)=>floorOf(a.source)-floorOf(b.source) || (a.source.partIndex||0)-(b.source.partIndex||0));
 }
 
 // Append-only. Never replace an existing grant/fact or change another character's knowledge.
-export async function applyNpcRepair(graph,npcId,decoded) {
+export async function applyNpcRepair(graph,npcId,decoded,initialProfile=graph.getNpcProfile(npcId)) {
     if(!graph.npcs.has(npcId)||graph.findExcludedNpc(npcId)) throw Error('人物已删除或不在当前图谱');
     const result={added:0,reused:0,duplicates:0,rejected:0};
     const known=graph.knowledgeEdges.get(npcId);
@@ -175,7 +200,7 @@ export async function applyNpcRepair(graph,npcId,decoded) {
             if(existing) {
                 if(known.has(existing.id)){result.duplicates++;continue;}
                 const required=existing.requiresAbilities||[];
-                if(required.some(a=>!graph.npcs.get(npcId).abilities?.includes(a))||((existing.subtle||required.length)&&!m.noticedCue)){result.rejected++;continue;}
+                if(required.some(a=>!availableSkills(graph.npcs.get(npcId),floor).includes(a))||((existing.subtle||required.length)&&!m.noticedCue)){result.rejected++;continue;}
                 if(graph.grantKnowledge({npcId,factId:existing.id,sourceType:m.sourceType,learnedAtMsg:floor,noticedCue:m.noticedCue})) {result.reused++;addKnown(floor,m.content);}
                 else result.rejected++;
                 continue;
@@ -196,6 +221,7 @@ export async function applyNpcRepair(graph,npcId,decoded) {
         if (prose && !source.book && source.refs.length===1) {
             const updated=graph.applyStoryProfiles({
                 floor:lastFloor,prose,roster:[npcId],patches,originEvent:eventId,onlyEmpty:true,
+                initialProfiles:new Map([[npcId,initialProfile]]),
                 skip:name=>graph.resolveNpcId(name)!==npcId
             });
             if (updated.length) {

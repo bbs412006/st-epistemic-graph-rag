@@ -1,5 +1,6 @@
 // One-way relationship projection and rollback for both actor kinds.
 import { createNullDict, hasOwn } from './graph_primitives.js';
+import { relationLabels, relationSentences, verifiedAttitude } from './relation_evidence.js';
 import { isPersonaReference } from './persona_identity.js';
 import { readRelation, rebaseRelation, relationAt, writeRelation } from './relation_history.js';
 
@@ -47,6 +48,12 @@ export function _writeRelation(graph, fromNpcId, targetName, patch, options) {
     if (manual && !literal && !graph.personas.has(target) && isPersonaReference(graph, target)) return { changed: false };
     if (!owner || owner === target) return { changed: false };
     const existing = hasOwn(rels, target) ? rels[target] : null;
+    // A revoked or unsubstantiated claim cannot deduplicate the first
+    // independent confirmation of the same attitude on a later floor.
+    if (existing && options.evidence && !options.restore) {
+        options = {...options, projectBefore: rev =>
+            (rev.source==='manual' || rev.evidence) && validRelationRevision(graph,owner,rev,floor) ? rev.next : null};
+    }
     const { changed, relation } = writeRelation(existing, patch, options);
     if (changed) {
         if (!rels || Object.getPrototypeOf(rels) !== null) {
@@ -59,13 +66,60 @@ export function _writeRelation(graph, fromNpcId, targetName, patch, options) {
     return { changed, npcId: owner, owner, target, relation: readRelation(changed ? relation : existing) };
 }
 
-export function getNpcRelationsAtFloor(graph, npcId, maxFloor = Infinity) {
+// Read against the owner at the original floor. Later disclosures cannot
+// justify a change in the past. Revocation and invalidated sources also apply
+// to old relationships restored from a swipe snapshot or merged backup.
+export function validRelationRevision(graph,ownerId,rev,maxFloor=Infinity) {
+    if (!rev || rev.floor>maxFloor) return false;
+    if (rev.source==='manual') return true;
+    if (rev.originEvent) {
+        const ev=graph.events.get(rev.originEvent);
+        if (!ev || ev.messageId!==rev.floor || ev.sourceDeleted || graph.isEventSourceDeleted(ev)) return false;
+    }
+    const id=rev.next?.evidenceFactId;
+    if (!rev.evidence || !id) return true;
+    const f=graph.facts.get(id);
+    if (!f || f.authorOriginalContent || f.evidenceIssue || f.sourceDeleted) return false;
+    const edge=graph._evidenceAt(ownerId,id,rev.floor);
+    if (!edge || edge.forgotten || edge.confidence===0) return false;
+    if (rev.floor===maxFloor) return true;
+    const live=graph._evidenceAt(ownerId,id,maxFloor);
+    return !!live && !live.forgotten && live.confidence!==0;
+}
+
+// Pre-v3 generated suggestions had no per-field proof. Verify them only
+// in the selected single scene, without modifying the author's old save.
+function legacyProjection(graph,owner,readSource) {
+    const turns=new Map(), checked=new Map();
+    for (const e of graph.events.values()) {
+        if (!e.deltaStamp || e.segmentOf) continue;
+        turns.set(e.messageId, turns.has(e.messageId) ? null : e);
+    }
+    return (rev,target) => {
+        if (!turns.has(rev.floor)) return rev.next; // Standalone author/API records.
+        const ev=turns.get(rev.floor);
+        if (!readSource || !ev || ev.segmentIds?.length || Number.isInteger(ev.segmentIndex) ||
+            ev.partialDelta || ev.incompleteExtraction || ev.reviewPending || ev.sourceDeleted ||
+            !ev.participants?.includes(owner) || graph.isEventSourceDeleted(ev)) return null;
+        if (!checked.has(ev)) checked.set(ev,relationSentences(readSource(ev) || ''));
+        const hit=verifiedAttitude(checked.get(ev),rev.next,relationLabels(graph,owner),relationLabels(graph,target));
+        return hit && Object.assign({},...hit.map(change=>change.patch));
+    };
+}
+
+export function getNpcRelationsAtFloor(graph, npcId, maxFloor = Infinity, forPrompt = false, readSource) {
     const id = graph._relationOwner(npcId, Number.isFinite(maxFloor) ? maxFloor : null);
     const person = graph.personas.get(id) || graph.npcs.get(id);
     const out = createNullDict();
+    let legacy;
     for (const [target, rel] of Object.entries(person?.relations || {})) {
         if (graph.findExcludedNpc(target)) continue;
-        const state = relationAt(rel, maxFloor);
+        const state = relationAt(rel, maxFloor, rev => {
+            if (!validRelationRevision(graph,id,rev,maxFloor)) return null;
+            if (!forPrompt || rev.evidence || rev.source==='manual') return rev.next;
+            legacy ??= legacyProjection(graph,id,readSource);
+            return legacy(rev,target);
+        });
         if (state) out[target] = state;
     }
     return out;
@@ -73,10 +127,10 @@ export function getNpcRelationsAtFloor(graph, npcId, maxFloor = Infinity) {
 
 // The author can inspect all identities. A character must see only
 // their own outgoing impressions, without author-only persona labels.
-export function getPromptRelationsAtFloor(graph, npcId, maxFloor = Infinity) {
+export function getPromptRelationsAtFloor(graph, npcId, maxFloor = Infinity, readSource) {
     const out = createNullDict();
     if (!graph.npcs.has(npcId)) return out;
-    const relations = graph.getNpcRelationsAtFloor(npcId, maxFloor);
+    const relations = getNpcRelationsAtFloor(graph,npcId,maxFloor,true,readSource);
     for (const [target, row] of Object.entries(relations)) {
         const isPersona = graph.personas.has(target);
         if (isPersona && target !== graph.activePersonaId) continue;

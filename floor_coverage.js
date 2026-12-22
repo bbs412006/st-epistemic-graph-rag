@@ -135,6 +135,7 @@ export function backfillUnitStatus(graph, unit, index = null) {
         if (!Array.isArray(receipt.refs) || !unit.refs?.length || receipt.refs.length !== unit.refs.length ||
             !receipt.refs.every((ref, i) => ref?.[0] === unit.refs[i][0] && ref?.[1] === unit.refs[i][1])) return 'unbuilt';
     }
+    if (event.reviewPending) return 'partial';
     if (!unit.book && index.incidental?.has(unit.key)) return 'noFacts';
     if (!unit.book && receipt.profileOnly && index.profileEvents?.has(unit.key)) return 'profileOnly';
     if (!unit.book && receipt.worldOnly && index.worldEvents?.has(unit.key)) return 'worldOnly';

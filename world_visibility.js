@@ -3,7 +3,7 @@ import { acceptedPromise, soloAction, explicitLie } from './action_evidence.js';
 // Narrator classification and verified public background.
 import { attributionKey, attributionRows, literalActor, literalSentences, serviceNotice } from './narrator_memory.js';
 import { historyOf, rebuildKnowledge } from './knowledge_history.js';
-import { deniedWitnessInSource, npcGrantVerifier } from './npc_evidence.js';
+import { deniedWitnessInSource, npcGrantVerifier, surfaceWitnessInSource } from './npc_evidence.js';
 import { compareFactsChronologically, escapeXmlCloseTags, formatChronologicalLabel, words } from './graph_primitives.js';
 
 
@@ -134,11 +134,15 @@ export function reconcileAttribution(graph, sourceFor, { floor = null, audit = t
                     edge.forgotten || edge.manual || fact.sourceDeleted) continue;
                 if (edge.sourceType !== 'WITNESS' && !edge.history?.some(r => r.sourceType === 'WITNESS')) continue;
                 const basis = source(fact);
-                if (!basis?.mayDeny) continue;
+                if (!basis) continue;
+                const event = graph.events.get(fact.eventId);
+                const surfaceOnly = fact.isSecret && event?.floorStamp && !event.segmentOf && !event.segmentIds?.length &&
+                    surfaceWitnessInSource(basis.text, names, fact.content);
+                if (!basis.mayDeny && !surfaceOnly) continue;
                 const history = historyOf(edge);
                 const keep = history.filter(r => r.sourceType !== 'WITNESS' || r.learnedAtMsg !== fact.messageId ||
                     r.forgotten || r.manual || r.distortedContent);
-                if (keep.length === history.length || !deniedWitnessInSource(basis.text, names, fact.content, roster)) continue;
+                if (keep.length === history.length || !(surfaceOnly || deniedWitnessInSource(basis.text, names, fact.content, roster))) continue;
                 const changes = graph._correctionPlan(npcId, id, graph._knowledgeEntries(), [],
                     keep.length ? rebuildKnowledge(keep) : null);
                 graph._applyKnowledgeCorrection(changes);

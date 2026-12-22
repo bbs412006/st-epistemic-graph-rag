@@ -1,3 +1,4 @@
+import { abilityRevision } from './ability_history.js';
 import { floorStamp } from './floor_source.js';
 import { atLabelBoundary } from './recall_paths.js';
 import { GRAPH_BLOCKS_RE, restoreTransAmLabels } from './transam_bridge.js';
@@ -88,11 +89,28 @@ export function emptyNpcProfile() {
     };
 }
 
+// Field evidence is local audit data, not part of a model-facing profile.
+// Never let a backup add arbitrary keys to a revision or retain a stale proof.
+export function profileProofs(input, fields) {
+    if (!input || typeof input !== 'object') return {};
+    const proofs = {};
+    for (const key of PROFILE_FIELDS) {
+        if (!hasOwn(fields,key) || !hasOwn(input,key)) continue;
+        const {quote, factId} = input[key] || {};
+        if (typeof quote !== 'string' || !quote.trim() || quote.length > 600 || /[<>\0]/u.test(quote)) continue;
+        proofs[key] = {quote, ...(typeof factId==='string' && factId && factId.length <= 512 && {factId})};
+    }
+    return Object.keys(proofs).length ? {proofs} : {};
+}
+
 export function cloneNpcProfile(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const out = emptyNpcProfile();
     for (const k of PROFILE_FIELDS) out[k] = sanitizeProfileText(raw[k]);
     out.loreSeeded = Boolean(raw.loreSeeded);
+    for (const field of ['abilityBase','blockedAbilities']) if (Array.isArray(raw[field])) {
+        out[field]=raw[field].filter(v=>typeof v==='string' && v.trim());
+    }
     if (['ready','missing','waiting','partial','local'].includes(raw.loreStatus)) out.loreStatus=raw.loreStatus;
     if (Array.isArray(raw.allowUpdates)) out.allowUpdates=raw.allowUpdates.filter(k=>PROFILE_FIELDS.includes(k));
     out.loreEntryHash = typeof raw.loreEntryHash === 'string' ? raw.loreEntryHash : '';
@@ -113,7 +131,9 @@ export function cloneNpcProfile(raw) {
                 prev: { ...r.prev },
                 ...(r.next && typeof r.next === 'object' ? { next: { ...r.next } } : {}),
                 ...(r.source ? { source: String(r.source) } : {}),
+                ...profileProofs(r.proofs, r.next),
                 ...(typeof r.originEvent==='string' && r.originEvent && {originEvent:r.originEvent}),
+                ...abilityRevision(r),
                 ...(r.loreSeeded ? { loreSeeded: true } : {})
             }))
         : [];
@@ -164,7 +184,9 @@ export function computeProfileStateFromRevisions(prof, survivingRevs, { rebase =
                 prev: nextPrev,
                 next: nextNext,
                 ...(rev.source ? { source: rev.source } : {}),
+                ...profileProofs(rev.proofs, nextNext),
                 ...(typeof rev.originEvent==='string' && rev.originEvent && {originEvent:rev.originEvent}),
+                ...abilityRevision(rev),
                 ...(rev.loreSeeded ? { loreSeeded: true } : {})
             });
         }

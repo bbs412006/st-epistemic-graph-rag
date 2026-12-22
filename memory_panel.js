@@ -7,8 +7,10 @@ import { askConfirmation, dismissConfirmation } from './ui_dialogs.js';
 import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
+import { createCharacterStory, storySource } from './ui_character_story.js';
 
-const PANEL_VERSION = '2.6.2';
+const PANEL_VERSION = '3.0.0';
+let characterStory = null;
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -219,7 +221,7 @@ function releasePanel() {
     if (mountedPanel && typeof dismissConfirmation === 'function') dismissConfirmation(mountedPanel);
     choices?.destroy();
     scrollUI?.destroy();
-    choices = scrollUI = mountedPanel = null;
+    choices = scrollUI = mountedPanel = characterStory = null;
     if (noticeTimer) clearTimeout(noticeTimer);
     noticeTimer = null;
 }
@@ -929,6 +931,27 @@ function memoriesTabHtml() {
         <div class="egm-alias-insights" data-wb="aliasInsights" hidden></div>
 
         <div class="egm-npc-manage-drawer" data-wb="npcManageDrawer" data-open="${npcManageOpen ? 'true' : 'false'}">
+          <section class="egm-story" data-wb="characterStory" hidden>
+            <button type="button" data-action="toggleCharacterStory" aria-expanded="false" aria-controls="egm-story-body">
+              ${egIcon('history')}<strong>人物年表</strong><small>档案 · 身份 · 口吻</small>${egIcon('down')}
+            </button>
+            <div id="egm-story-body" class="egm-story-body" hidden>
+              <div class="egm-story-nav" role="group" aria-label="人物资料">
+                <button type="button" data-action="storyView" data-story-view="timeline">年表</button>
+                <button type="button" data-action="storyView" data-story-view="sheet">档案</button>
+                <button type="button" data-action="storyView" data-story-view="identities">身份</button>
+                <button type="button" data-action="storyView" data-story-view="voice">口吻</button>
+              </div>
+              <div class="egm-story-sub"><span class="egm-story-count" tabindex="-1" role="status"></span><small>仅供作者查看</small></div>
+              <ol></ol>
+              <p class="egm-story-empty" hidden></p>
+              <div class="egm-story-pager" hidden>
+                <button type="button" class="egm-pill-btn" data-action="storyPrev">上一页</button>
+                <span></span>
+                <button type="button" class="egm-pill-btn" data-action="storyNext">下一页</button>
+              </div>
+            </div>
+          </section>
           <div class="egm-settings-card egm-profile-card" data-wb="npcProfileCard">
             <div class="egm-profile-head">
               <strong class="egm-section-title">角色档案</strong>
@@ -992,10 +1015,10 @@ function memoriesTabHtml() {
               <strong class="egm-section-title">角色心境与目标</strong>
               <span class="egm-ta-pill is-info">仅本人视角</span>
             </div>
-            <div class="egm-hint-text">同类新记录从本楼起生效。只在相关场景提示，认知盲区仅供作者核对，永不发送。</div>
+            <div class="egm-hint-text">自动记录的目标和疑问会分别追踪，直到有明确结果或手动结束。认知盲区仅供作者核对。</div>
             <div class="egm-role-state-list" data-wb="npcRoleStatesList"></div>
             <div class="egm-role-state-form">
-              <label class="egm-meta-field"><span>类别 · 默认有效楼数</span>
+              <label class="egm-meta-field"><span>手动记录 · 默认楼数</span>
                 <select class="text_pole" data-role-state="kind">
                   <option value="goal">当前目标 · 30</option>
                   <option value="motivation">长期动机 · 120</option>
@@ -1004,6 +1027,7 @@ function memoriesTabHtml() {
                   <option value="intent">行动意图 · 6</option>
                   <option value="concealment">隐瞒事项 · 24</option>
                   <option value="emotion">情绪余波 · 6</option>
+                  <option value="principle">原则与底线 · 长期</option>
                   <option value="blindspot">认知盲区 · 长期</option>
                 </select>
               </label>
@@ -2259,10 +2283,13 @@ function profileOrigin(change) {
     return Number.isInteger(change.floor) ? `第 ${change.floor} 楼 · ${label}` : `初始档案 · ${label}`;
 }
 
-function profileDiffRow(key, previous, value, origin = '') {
+function profileDiffRow(key, previous, value, origin = '', change = null) {
+    const evidence = change?.source === 'story' && typeof storySource === 'function' ? storySource(change) : '';
+    if (evidence && Number.isInteger(change.floor)) origin = '剧情';
     return `<li><strong>${escapeHtml(profileLabels[key])}</strong>
       <small>${escapeHtml(origin)}</small>
-      <div>${escapeHtml(previous || '（空）')} → ${escapeHtml(value || '（清空）')}</div></li>`;
+      <div>${escapeHtml(previous || '（空）')} → ${escapeHtml(value || '（清空）')}</div>
+      ${evidence}</li>`;
 }
 
 function renderProfileChanges(card, editor) {
@@ -2270,7 +2297,7 @@ function renderProfileChanges(card, editor) {
     if (!history) return;
     const changes = editor.timeline?.changes || [];
     history.innerHTML = changes.slice(0, editor.limit).map(item =>
-        profileDiffRow(item.key, item.previous, item.value, profileOrigin(item))
+        profileDiffRow(item.key, item.previous, item.value, profileOrigin(item), item)
     ).join('');
     const more = card.querySelector('[data-wb="profileHistoryMore"]');
     if (more) more.hidden = editor.limit >= changes.length;
@@ -2569,7 +2596,7 @@ function renderPersona(panel, state) {
             <button type="button" class="egm-pill-btn" data-action="editPersonaField" data-field="${esc(f.key)}">修改并锁定</button>
             ${f.locked?`<button type="button" class="egm-pill-btn" data-action="autoPersonaField" data-field="${esc(f.key)}">恢复自动</button>`:''}
           </div>
-          ${history.slice(0,20).map(r=>`<div class="egm-persona-text"><small>#${esc(r.floor)} · ${esc(r.ref)}</small> ${esc(r.quote)}</div>`).join('')}
+          ${history.slice(0,20).map(r=>`<div class="egm-persona-text"><small>${esc(r.ref)}</small>${typeof storySource === 'function' ? storySource(r) : esc(r.quote)}</div>`).join('')}
           ${history.length>20?'<small>列出最近 20 次变化，早期原句可在事实矩阵查询。</small>':''}
         </details>`;
     };
@@ -2719,6 +2746,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     }
     if (npcBox) npcBox.hidden = Boolean(selectedPersonaId);
     if (!npcs.length) {
+        characterStory?.sync(inspector, '');
         rosters.delete(npcSelect);
         changeRoleDraft(panel, '', '');
     }
@@ -2820,6 +2848,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
 
     if (!listOnly) {
         const rosterChanged = syncRoster(npcSelect, pillsNode, npcs, countFor);
+        characterStory?.sync(inspector, selectedNpcId);
 
         if (selectedPersonaId) {
             renderPersona(panel, state);
@@ -2868,8 +2897,8 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             const source = row => row.source === 'story' ? '正文' + (row.segment ? ' · 段 ' + (row.segment + 1) : '') : '手动';
             stateList.innerHTML = records.length ? records.map(row => {
                 const active = row.status === 'active';
-                const status = active ? (row.expiresAt ? '至第 ' + (row.expiresAt - 1) + ' 楼' : '长期')
-                    : row.status === 'expired' ? '已到期' : '已结束';
+                const status = active ? (row.persistent ? '持续追踪' : row.expiresAt ? '至第 ' + (row.expiresAt - 1) + ' 楼' : '长期')
+                    : row.status === 'expired' ? '已到期' : Number.isInteger(row.resolvedAt) ? '第 ' + row.resolvedAt + ' 楼已结束' : '已结束';
                 const prior = row.history || [];
                 return `<div class="egm-role-state-row">
                   <div><strong>${escapeHtml(row.label)}</strong>
@@ -2879,7 +2908,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
                         `<div>第 ${p.floor} 楼 · ${source(p)} · ${p.resolved ? '结束' : escapeHtml(p.content)}</div>`
                     ).join('')}</details>` : ''}
                   </div>
-                  ${active ? `<button type="button" class="menu_button egm-btn-sm" data-action="resolveRoleState" data-kind="${escapeHtml(row.kind)}" ${blocked ? 'disabled' : ''}>结束</button>` : ''}
+                  ${active ? `<button type="button" class="menu_button egm-btn-sm" data-action="resolveRoleState" data-kind="${escapeHtml(row.kind)}" data-topic-key="${escapeHtml(row.topicKey || '')}" ${blocked ? 'disabled' : ''}>结束</button>` : ''}
                 </div>`;
             }).join('') : '<div class="egm-hint-text">尚无心境记录。</div>';
         }
@@ -3693,6 +3722,14 @@ async function handleClick(event) {
         return;
     }
     try {
+        if (action === 'toggleCharacterStory' || action === 'storyView' || action === 'storyNext' ||
+            action === 'storyPrev' || action === 'storySource') {
+            if (!memoryState?.inspector || !characterStory?.handle(action, button, memoryState.inspector)) {
+                refreshMemoryPanel();
+                setNotice('当前人物或楼层已变化，请重新查看。','warn');
+            }
+            return;
+        }
         if (action === 'extensionUpdate') {
             await updateVersion(panel, true);
             return;
@@ -3958,8 +3995,8 @@ async function handleClick(event) {
             button.disabled = true;
             try {
                 const ok = await actions.saveRoleState(npcId, resolve
-                    ? { kind, action:'resolve' }
-                    : { kind, content, ...(rawTtl && { ttl:Number(rawTtl) }) });
+                    ? { kind, action:'resolve', topicKey:button.dataset.topicKey || undefined }
+                    : { kind, content, separate:true, ...(rawTtl && { ttl:Number(rawTtl) }) });
                 if (chatId !== actions.getState()?.inspector?.chatId || npcId !== selectedNpcId) return;
                 if (!ok) {
                     setNotice('心境未保存，请检查当前楼层和记忆任务。','warn');
@@ -4209,6 +4246,7 @@ async function handleClick(event) {
             const drawer = panel?.querySelector('[data-wb="npcManageDrawer"]');
             if (drawer) drawer.dataset.open = npcManageOpen ? 'true' : 'false';
             if (npcManageOpen) profileEditors.get(panel?.querySelector('[data-wb="npcProfileCard"]'))?.fit?.();
+            else characterStory?.close();
             syncManageControl(panel, npcManageOpen);
             return;
         }
@@ -5149,6 +5187,7 @@ function bindPanel() {
     if (mountedPanel === panel) return;
     if (mountedPanel) releasePanel();
     mountedPanel = panel;
+    if (typeof createCharacterStory === 'function') characterStory = createCharacterStory(panel, actions);
     void updateVersion(panel);
     // Android back can send a dialog cancel without a keyboard event. Only
     // consume it for the visible editor, leaving nested dialogs to handle it.

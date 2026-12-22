@@ -1,3 +1,4 @@
+import { editSkills } from './ability_history.js';
 import { evidenceAtFloor } from './floor_evidence.js';
 import { abilityNames, isGenericTitleAlias, normalizeStoryTime, parseStoryDayKey, sourceStamp, splitBalancedSentences, words } from './graph_primitives.js';
 import { bindPersona, isPersonaReference, personaIdAtFloor, resolvePersonaId } from './persona_identity.js';
@@ -13,6 +14,7 @@ import { mergeRelationHistory } from './relation_history.js';
 import { knowledgeStatus, knowledgeView } from './knowledge_view.js';
 import { floorStamp } from './floor_source.js';
 import * as identityRegistry from './identity_registry.js';
+import {identityLinks, identityTimeline, isDisguise, recordIntroductions} from './character_identity.js';
 import * as worldVisibility from './world_visibility.js';
 import { applyStoryProfiles, repairStoryRoles } from './story_roles.js';
 import * as roleProfiles from './role_profiles.js';
@@ -239,11 +241,14 @@ export class LongTermEpistemicGraph {
         return 'f' + (++this.factSeq);
     }
     // Role registration, alias ownership, merges and exclusions.
+    identityLinks(...args) { return identityLinks(this,...args); }
+    recordIntroductions(...args) { return recordIntroductions(this,...args); }
+    identityTimeline(...args) { return identityTimeline(this,...args); }
     getAliasOwners(nameOrAlias) { return identityRegistry.getAliasOwners(this, nameOrAlias); }
 
 
     isContextualAlias(alias) {
-        if (isGenericTitleAlias(alias)) return true;
+        if (isGenericTitleAlias(alias) || isDisguise(alias)) return true;
         return this.getAliasOwners(alias).length >= 2;
     }
 
@@ -336,7 +341,10 @@ export class LongTermEpistemicGraph {
     setAbilities(npcId, values) {
         const abilities = abilityNames(values);
         const resolved = this.ensureNpc(npcId);
-        if (resolved) this.npcs.get(resolved).abilities = abilities;
+        if (resolved) {
+            editSkills(this.npcs.get(resolved),abilities);
+            this.graphVersion++;
+        }
     }
     // NPC profile projection, lore/author precedence and reversible field history.
     getNpcProfile(npcId) { return roleProfiles.getNpcProfile(this, npcId); }
@@ -361,8 +369,9 @@ export class LongTermEpistemicGraph {
     }
 
     recordStoryStates(changes, eventId, segment, prose) {
-        const sentences = splitBalancedSentences(prose).map(t => t.trim()).filter(Boolean);
-        return addStoryStates(this, changes, eventId, segment, new Set(sentences));
+        // Empty sentence boundaries must survive for local pronoun attribution.
+        const sentences = splitBalancedSentences(prose).map(t => t.trim());
+        return addStoryStates(this, changes, eventId, segment, sentences);
     }
 
     roleStateLines(npcId, context) {
@@ -371,7 +380,7 @@ export class LongTermEpistemicGraph {
     formatNpcProfileText(...args) { return roleProfiles.formatNpcProfileText(this, ...args); }
     updateNpcProfile(...args) { return roleProfiles.updateNpcProfile(this, ...args); }
     retractProfileSources(events) { return roleProfiles.retractProfileSources(this,events); }
-    repairStoryRoles(read, floor) { return repairStoryRoles(this,read,floor); }
+    repairStoryRoles(read, floor, removedClaim) { return repairStoryRoles(this,read,floor,removedClaim); }
     applyStoryProfiles(options) { return applyStoryProfiles(this,options); }
     projectProfileChanges(...args) { return roleProfiles.projectProfileChanges(this, ...args); }
     rollbackProfileAtFloor(floorIndex) { return roleProfiles.rollbackProfileAtFloor(this, floorIndex); }

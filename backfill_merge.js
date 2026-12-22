@@ -1,3 +1,5 @@
+import { remapRoleReferences } from './perspective_beliefs.js';
+import { literalAction } from './encounter_action.js';
 // Merge verified sources without replacing user edits or reviving revoked knowledge.
 import { factSource, sameBackfillOrigin } from './backfill_sources.js';
 import { floorStamp } from './floor_source.js';
@@ -74,7 +76,14 @@ export function mergeBackfillItem(graph, item, chat = null, sourceText = '') {
         event.participants = [...new Set([...(prior.participants || []), ...event.participants])];
         if (prior.backfill?.sharedFactIds) receipt.sharedFactIds = prior.backfill.sharedFactIds;
     }
-    const text = s => String(s || '').trim().replace(/\s+/g, ' ');
+    const raw= !receipt.book && receipt.refs?.length===1 && typeof sourceText==='string' && sourceText;
+    // v2 local action recovery omitted the sentence-ending punctuation.
+    // Keep the old ID and all its revocations when that sentence returns.
+    const text = s => {
+        const value=String(s || '').trim().replace(/\s+/g, ' ');
+        return raw && /[。！!.]$/u.test(value) && literalAction(value,event.participants || [])
+            ? value.slice(0,-1) : value;
+    };
     const byFloor = new Map();
     function candidatesFor(floor) {
         if (byFloor.has(floor)) return byFloor.get(floor);
@@ -96,7 +105,6 @@ export function mergeBackfillItem(graph, item, chat = null, sourceText = '') {
         byFloor.set(floor, candidates);
         return candidates;
     }
-    const raw= !receipt.book && receipt.refs?.length===1 && typeof sourceText==='string' && sourceText;
     const signature=raw && floorStamp({mes:raw});
     const ranges=raw ? item.facts.map(f=>quoteRange(raw,f.quote)) : [];
     const previous=prior?.backfill;
@@ -227,7 +235,21 @@ export function mergeBackfillItem(graph, item, chat = null, sourceText = '') {
         receipt.retrySpans=ranges.flatMap((range,i)=>range ? [[remap.get(item.facts[i].id),...range]] : []);
     }
     if (receipt.rejectedFactIds) receipt.rejectedFactIds = receipt.rejectedFactIds.map(id => remap.get(id)).filter(Boolean);
-    return { event, facts, epistemicGrants,
+    // The same raw occurrence may now belong to a pre-existing fact.
+    // Do not attach observations to a mismatched or author-edited account.
+    const roles = {};
+    if (raw) for (const key of ['beliefs','relations','roleStates']) {
+        const rows = remapRoleReferences(item[key],id=>{
+            if (blocked.has(id) || !remap.has(id)) return null;
+            const finalId=remap.get(id);
+            const fact=graph.facts.get(finalId);
+            if (fact && (fact.messageId!==event.messageId || fact.authorOriginalContent ||
+                text(fact.content)!==text(incomingById.get(id)?.content))) return null;
+            return finalId;
+        });
+        if (rows.length) roles[key]=rows;
+    }
+    return { event, facts, epistemicGrants, ...roles,
         ...(commitmentChanges.length && { commitmentChanges }) };
 }
 

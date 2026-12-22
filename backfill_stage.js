@@ -1,8 +1,15 @@
 // Haro runtime · Merge accepted evidence into a private copy. No host writes or provider calls.
+import { reviewTurn } from './turn_review.js';
+import { matchesTurn, pairedPlayer, realtimeEventAt } from './turn_identity.js';
 import { buildFloorCoverageIndex } from './floor_coverage.js';
 import { applyBackfillCommitments, mergeBackfillItem } from './backfill_merge.js';
 import { rowData } from './floor_source.js';
 import { turnEvidence } from './turn_source.js';
+import { currentStoryFilter, getSettings } from './runtime_config.js';
+import { extractAssistantStoryText } from './story_filter.js';
+import { rawPartProse } from './backfill_evidence.js';
+import { applyStoryBeliefs } from './perspective_beliefs.js';
+import { applyNpcRelations } from './role_turn.js';
 
 export function retireBackfillEvents(staged, ids) {
     if (!ids.size) return;
@@ -16,6 +23,8 @@ export function retireBackfillEvents(staged, ids) {
         for (const edges of staged.knowledgeEdges.values()) edges.delete(id);
         for (const p of staged.personas?.values() || []) p.knowledge.delete(id);
     }
+    staged.roleStates = staged.roleStates.filter(r=>!ids.has(r.eventId));
+    staged.beliefObservations = staged.beliefObservations.filter(r=>!ids.has(r.sceneId) && !removed.has(r.factId));
     for (const id of ids) staged.events.delete(id);
     staged.pruneRecallLog({ factIds: removed });
     staged.removeCommitmentEvidence(v=>removed.has(v.factId));
@@ -36,26 +45,50 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
     let confirmed = 0, partial = 0, empty = 0, quiet = 0, profiles = 0;
     // Prove fields against the selected raw source, never a recap or a
     // neighbouring chunk. A profile-only item is valid without new facts.
-    function project(item,source,event,facts) {
+    const passages = new Map(), wholeSources = new Set();
+    function sourceProse(source,event) {
+        if (passages.has(source)) return passages.get(source);
         const floor=event.messageId, row=rows[floor];
-        if (source.book || source.refs?.length!==1 || !row || row.is_user || row.is_system) return 0;
-        const full=approved?.text || turnEvidence(rowData(row).text,floor).prose;
-        if (!full) return 0;
-        const prefix=(row.name || 'assistant')+'：';
-        const part=source.text.startsWith(prefix)?source.text.slice(prefix.length):source.text;
-        if (!part || !full.includes(part)) return 0;
-        // Keep full sentence boundaries around a matching chunk. A piece
-        // starting halfway through a denial must not become an assertion.
-        const offset=full.indexOf(part);
-        // An adjacent chunk cannot supply a profile or complete a clipped
-        // conditional. Keep only sentences whose boundaries are in this part.
-        let prose=part;
-        if (offset>0 && !/[。！？!\n]/u.test(full[offset-1])) {
-            const i=prose.search(/[。！？!\n]/u);
-            if (i<0) return 0;
-            prose=prose.slice(i+1);
+        if (source.book || source.refs?.length!==1 || !row || row.is_user || row.is_system) return '';
+        const full=approved?.text || extractAssistantStoryText(rowData(row).text,currentStoryFilter(),floor).text;
+        if (!approved && !source.partIndex && (source.text===full ||
+            source.text===(row.name || 'assistant')+'：'+full)) wholeSources.add(source);
+        const prose=rawPartProse(source,row,full);
+        passages.set(source,prose);
+        return prose;
+    }
+    // Use the same per-action audit after merging raw evidence. An
+    // incomplete source can keep its confirmed facts without certifying
+    // the original for hiding. A recap can never prove what a person saw.
+    function pendingEvidence(source,id) {
+        const event=staged.events.get(id);
+        if (!event || source.book) return false;
+        const prose=sourceProse(source,event);
+        if (!prose) return false;
+        const {gaps}=reviewTurn({graph:staged,event,prose,floor:event.messageId,
+            autoCommitments,rawBackfill:true});
+        if (!gaps.length) return false;
+        event.reviewPending=true;
+        event.backfill.archiveComplete=false;
+        return true;
+    }
+    function projectRoles(roles,source,event) {
+        if (!event || source.book || (!roles.roleStates && !roles.beliefs && !roles.relations)) return;
+        const floor=event.messageId, prose=sourceProse(source,event);
+        if (!prose) return;
+        const participants=event.participants || [];
+        if (roles.roleStates) staged.recordStoryStates(roles.roleStates,event.id,source.partIndex || 0,prose);
+        if (roles.beliefs && getSettings().recallV2?.theoryOfMind!==false) {
+            applyStoryBeliefs(staged,roles.beliefs,{floor,prose,participants,sceneId:event.id});
         }
-        if (offset+part.length<full.length) prose=prose.replace(/[^。！？!\n]+$/u,'');
+        if (roles.relations) applyNpcRelations(staged,{
+            floor,prose,contextNpcs:participants,relations:roles.relations,originEvent:event.id
+        });
+    }
+    function project(item,source,event,facts) {
+        const floor=event.messageId;
+        const prose=sourceProse(source,event);
+        if (!prose) return 0;
         const roster=item.event.participants || [];
         const explicit=staged.applyStoryProfiles({
             floor,prose,roster,patches:item.profilePatches,originEvent:event.id
@@ -78,16 +111,23 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
                 if (!item.skippedCount && (receipt.noNewFacts || item.profilePatches?.length)) {
                     for (const name of new Set([...item.event.participants,...(item.event.trackedNpcs||[])])) {
                         if (item.event.trackedNpcs?.length && !item.event.trackedNpcs.includes(name)) continue;
-                        if (item.event.trackedNpcs?.includes(name)) staged.ensureNpc(name);
+                        if (item.event.trackedNpcs?.includes(name) && !staged.isContextualAlias(name)) staged.ensureNpc(name);
                     }
+                    staged.recordIntroductions(item.event,sourceProse(source,item.event),item);
                     const added=project(item,source,item.event,[]);
                     profiles+=added;
                     if (added && item.profileOnlyReply) receipt.noNewFacts=true;
                 }
-                if (receipt.noNewFacts) quiet++;
-                else { receipt.attemptOnly = true; empty++; }
                 staged.events.set(id, { id, messageId: item.event.messageId, backfill: receipt,
+                    ...(item.event.identityNotes?.length && {identityNotes:item.event.identityNotes}),
                     participants:item.event.participants.filter(name=>staged.npcs.has(name)) });
+                if (receipt.noNewFacts && !item.skippedCount) projectRoles(item,source,staged.events.get(id));
+                if (receipt.noNewFacts && pendingEvidence(source,id)) {
+                    delete receipt.noNewFacts;
+                    receipt.attemptOnly=true;
+                    partial++;
+                } else if (receipt.noNewFacts) quiet++;
+                else { receipt.attemptOnly = true; empty++; }
             } else empty++;
             continue;
         }
@@ -103,7 +143,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         const previous = staged.events.has(id) ? staged.serialize({ binaryEmbeddings: true }) : null;
         item.event.backfill.usable = true;
         const merged = mergeBackfillItem(staged, item, rows, source.text);
-        const refused = await staged.ingestEvent(merged,{signal,skipEmbedding:true});
+        const refused = await staged.ingestEvent(merged,{signal,skipEmbedding:true,identityProse:sourceProse(source,item.event)});
         if (!active()) return null;
         for (const fact of merged.facts) vectorIds.add(fact.id);
         for (const grant of merged.epistemicGrants) vectorIds.add(grant.factId);
@@ -111,7 +151,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         const refusedCount = Array.isArray(refused) ? refused.length : 0;
         if (Array.isArray(item.aliasSuggestions) && typeof staged.recordAliasCandidate === 'function') {
             for (const sug of item.aliasSuggestions) {
-                staged.recordAliasCandidate(sug.npcId, sug.alias, item.event.messageId);
+                if (!source.book) staged.recordAliasCandidate(sug.npcId, sug.alias, item.event.messageId, { prose:sourceProse(source,item.event), originEvent:id });
             }
         }
         const receipt = staged.events.get(id)?.backfill;
@@ -135,7 +175,9 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         }
         const changes=project(item,source,merged.event,!refusedCount && !item.skippedCount ? merged.facts : []);
         profiles+=changes;
-        if (!receipt.book && !refusedCount && !item.skippedCount) {
+        projectRoles(merged,source,staged.events.get(id));
+        const pending=!refusedCount && !item.skippedCount && pendingEvidence(source,id);
+        if (!pending && !receipt.book && !refusedCount && !item.skippedCount) {
             if (staged.personas.size && buildFloorCoverageIndex(staged).profileEvents.has(id)) {
                 receipt.profileOnly=true;
                 receipt.archiveComplete=false;
@@ -143,17 +185,27 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
                 continue;
             }
         }
-        if (local?.activated && buildFloorCoverageIndex(staged).worldEvents.has(id)) {
+        if (!pending && local?.activated && buildFloorCoverageIndex(staged).worldEvents.has(id)) {
             receipt.worldOnly = true;
             receipt.archiveComplete = false;
             confirmed++;
             continue;
         }
-        receipt.archiveComplete = item.skippedCount === 0 && refusedCount === 0 && (item.epistemicGrants.length > 0 || local?.repaired > 0) &&
+        receipt.archiveComplete = !pending && item.skippedCount === 0 && refusedCount === 0 && (item.epistemicGrants.length > 0 || local?.repaired > 0) &&
             buildFloorCoverageIndex(staged).usableEvents.has(id);
         // Verified raw facts were projected once above with their
         // event ID. An archive alone never changes a profile.
         if (receipt.archiveComplete) {
+            // A successful raw retry can settle a live omission. Never
+            // certify the original receipt itself; the raw facts are still
+            // required, and invalidating their branch removes coverage.
+            const floor=merged.event.messageId;
+            const live=wholeSources.has(source) && realtimeEventAt(staged,floor);
+            if (live?.reviewPending && !live.sourceDeleted && !live.partialDelta && !live.incompleteExtraction &&
+                !live.segmentIds?.length && !live.refusedGrantCount && !live.rejectedPairs?.length &&
+                matchesTurn(live,{stamp:source.refs[0][1],swipe:rows[floor].swipe_id??0,...pairedPlayer(rows[floor-1])}) &&
+                !reviewTurn({graph:staged,event:live,floor,prose:sourceProse(source,live),autoCommitments,
+                    supplement:staged.events.get(id)}).gaps.length) delete live.reviewPending;
             confirmed++;
         } else {
             partial++;

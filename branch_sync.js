@@ -11,6 +11,7 @@ import { graph } from './runtime_session.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { restoreUncoveredGhostFloors } from './ghost_tasks.js';
 import { enqueueSilentTurnExtraction, parseAndApplyGraphMarkup } from './graph_extraction.js';
+import { readTurnDeltas } from './graph_ingest.js';
 import { awaitingOpeningReply, browsingOpening, deferOpening, finishOpeningWork, isCardOpening, isOpeningResponse } from './opening_turn.js';
 import { changedTurnConfig, currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';
 import { memoryLogStore, recordMemoryOp, traceFlow } from './diagnostics.js';
@@ -268,19 +269,50 @@ function restoredDeletionPlan(stamps, current) {
 
 // A profile check has the same branch and privacy boundary on load and
 // manual smart backfill. Never use the unfiltered text as a fallback.
-export function repairSelectedRoles(target,ctx,floor=null) {
-    const filter=currentStoryFilter();
-    return target.repairStoryRoles(event=>{
-        const at=event.messageId, row=ctx.chat?.[at];
-        if (!row || row.is_user || row.is_system || (event.swipe??event.backfill?.swipe??0)!==(row.swipe_id??0)) return '';
+export function selectedRoleReader(chat, filter=currentStoryFilter()) {
+    // A short-lived cache shared by speakers on one pass. Recheck the
+    // branch and player pair even when several events point at one floor.
+    const cache = new Map();
+    return event => {
+        const at=event.messageId, row=chat?.[at];
+        if (!row || row.is_user || row.is_system || event.sourceDeleted || event.backfill?.book ||
+            (event.swipe??event.backfill?.swipe??0)!==(row.swipe_id??0)) return '';
         const stamp=event.floorStamp || event.backfill?.refs?.find(([idx])=>idx===at)?.[1];
         if (!stamp || stamp!==floorStamp(row)) return '';
         if (event.userStamp!=null) {
-            const prev=pairedPlayer(ctx.chat[at-1]);
+            const prev=pairedPlayer(chat[at-1]);
             if (event.userStamp!==prev.userStamp || (event.userSwipe!=null && event.userSwipe!==prev.userSwipe)) return '';
         }
-        return turnEvidence(rowData(row).text,at,filter).prose;
-    },floor);
+        const hit=cache.get(at);
+        if (hit?.stamp===stamp) return hit.prose;
+        const prose=turnEvidence(rowData(row).text,at,filter).prose;
+        if (cache.size>=32) cache.delete(cache.keys().next().value);
+        cache.set(at,{stamp,prose});
+        return prose;
+    };
+}
+
+export function repairSelectedRoles(target,ctx,floor=null) {
+    const deleted=new Set();
+    if (target._checkLegacyEncounters) {
+        for (const op of memoryLogStore?.getLogs?.(ctx.chatId) || []) {
+            if (op.opType==='fact_delete') deleted.add(Number.isInteger(op.floor) ? op.floor : null);
+        }
+    }
+    // A missing row from a *complete* original delta might have been
+    // removed intentionally. A short operation log is not the only veto.
+    function removedClaim(event) {
+        if (deleted.has(null) || deleted.has(event.messageId)) return true;
+        const raw=rowData(ctx.chat[event.messageId]).text;
+        if (!GRAPH_OPEN_RE.test(raw)) return false;
+        const {parts,partial,operations}=readTurnDeltas(raw);
+        if (partial || operations.length || parts.length!==1) return true;
+        const original=parts[0].payload.facts;
+        if (!original?.length) return true;
+        const kept=new Set(Array.from(target.factsByFloor.get(event.messageId)||[],id=>target.facts.get(id)?.content));
+        return original.some(f=>!kept.has(f?.content));
+    }
+    return target.repairStoryRoles(selectedRoleReader(ctx.chat),floor,removedClaim);
 }
 
 export function reconcileAttributionInChat(ctx, floor = null) {
@@ -302,6 +334,7 @@ export function reconcileAttributionInChat(ctx, floor = null) {
         return turnEvidence(rowData(row).text, idx, filter).prose;
     }, { floor, disabled });
     const roles=repairSelectedRoles(graph,ctx,floor);
+    if (roles.pending) result.pending=roles.pending;
     if (roles.profiles) result.profiles=roles.profiles;
     result.repaired+=roles.grants;
     if (!Object.values(result).some(Boolean)) return false;
@@ -309,6 +342,7 @@ export function reconcileAttributionInChat(ctx, floor = null) {
         opType: 'narrator_bg', title: '本地核验事实归属',
         summary: '纠正目击 ' + result.corrected + ' 条 · 补回亲历 ' + result.repaired + ' 条 · 启用世界背景 ' + result.activated + ' 条' +
             (result.profiles ? ' · 补齐人物档案 ' + result.profiles + ' 项' : '') +
+            (result.pending ? ' · 旧档漏记关键动作 ' + result.pending + ' 楼，保留原文待补缺' : '') +
             (result.verified ? ' · 核实公共状态 ' + result.verified + ' 条' : '') +
             (result.preserved ? ' · 保留手动停用 ' + result.preserved + ' 条' : '')
     });

@@ -85,7 +85,7 @@ function fillBudget(rows, available, cutoff, entryFor, costOf, accept) {
 
 export function selectSpeakerBudget({
     sortedActive, sortedCore, totalAvail, maxPromptChars, coreTitle, formatLine,
-    rawSupplemental, privateStates, reminders, visibleFullFloors, hiddenFloorCeiling
+    rawSupplemental, cardLines = [], visibleFullFloors, hiddenFloorCeiling
 }) {
     // 先选证据再按时间呈现。不能让第一条旧长文或人物档案挤掉整段当前线索。
     // 将相近得分归到 0.05 一档，同档优先最近获知的楼层，同楼仍保留动作先后。
@@ -100,24 +100,21 @@ export function selectSpeakerBudget({
     const suppCap = bestFit
         ? Math.min(totalAvail - lineCost(bestFit), Math.floor(totalAvail * 0.45))
         : totalAvail;
-    const profileLines = [];
-    let suppUsed = 0;
+    const profileLines = [], deferred = [];
+    let suppUsed = 0, cardLeft = Math.floor(maxPromptChars * .15);
     for (const line of rawSupplemental) {
-        if (suppUsed + line.length + 1 <= suppCap) {
-            profileLines.push(line);
-            suppUsed += line.length + 1;
-        } else if (privateStates.includes(line) || reminders.some(r=>r.line===line)) {
-            // A partial intention may contradict the complete one.
-            continue;
-        } else if (suppCap - suppUsed >= 64) {
-            const clipped = line.slice(0, Math.max(32, suppCap - suppUsed - 2)) + '…';
-            profileLines.push(clipped);
-            suppUsed += clipped.length + 1;
-            break;
+        const cost = line.length + 1;
+        // Do not split negations, conditions or the owner of a claim.
+        if (suppUsed + cost > suppCap) continue;
+        if (cardLines.includes(line)) {
+            if (cost > cardLeft) { deferred.push(line); continue; }
+            cardLeft -= cost;
         }
+        profileLines.push(line);
+        suppUsed += cost;
     }
 
-    const budget = Math.max(0, totalAvail - suppUsed);
+    let budget = Math.max(0, totalAvail - suppUsed);
     const core = [];
     let used = 0;
     if (sortedCore.length > 0) {
@@ -142,10 +139,16 @@ export function selectSpeakerBudget({
     const picked = [];
     const cutoff = ancientCutoff(sortedActive, visibleFullFloors, hiddenFloorCeiling);
     const remaining = fillBudget(ranked, budget - used, cutoff, row => row, lineCost, row => picked.push(row));
-    return { budget, used: budget - remaining, core, picked, profileLines };
+    used = budget - remaining;
+    for (const line of deferred) {
+        if (used + line.length + 1 > budget) continue;
+        profileLines.push(line);
+        budget -= line.length + 1;
+    }
+    return { budget, used, core, picked, profileLines };
 }
 
-export function selectSceneBudget(candidates, available, visibleFullFloors, hiddenFloorCeiling) {
+export function selectSceneBudget(candidates, available, visibleFullFloors, hiddenFloorCeiling, maxPromptChars=available) {
     let budget = available;
     let budgetCandidates = candidates.slice();
     budgetCandidates.sort((a, b) =>
@@ -164,14 +167,18 @@ export function selectSceneBudget(candidates, available, visibleFullFloors, hidd
     const openedSections = new Set();
     const pickedCandidates = new Set();
     let remainingReminders = 4;
+    // One soft quota for the entire ensemble, not for every attendee.
+    let cardLeft = Math.floor(maxPromptChars * .15);
     const costOf = cand => {
-        if (pickedCandidates.has(cand) || (cand.reminder && !remainingReminders)) return Infinity;
+        if (pickedCandidates.has(cand) || (cand.reminder && !remainingReminders) ||
+            (cand.card && cand.line.length + 1 > cardLeft)) return Infinity;
         return (openedSections.has(cand.sectionKey) ? 0 : cand.wrapperOverhead) + cand.line.length + 1;
     };
     const acceptCandidate = cand => {
         openedSections.add(cand.sectionKey);
         pickedCandidates.add(cand);
         if (cand.reminder) remainingReminders--;
+        if (cand.card) cardLeft -= cand.line.length + 1;
     };
 
     // 1. 核心记忆最高优先级预选（占用最多 25% 预算，每区块最新 <= 4 条）
@@ -199,5 +206,14 @@ export function selectSceneBudget(candidates, available, visibleFullFloors, hidd
 
     const cutoff = ancientCutoff(candidates.map(c => c.entry), visibleFullFloors, hiddenFloorCeiling);
     budget = fillBudget(budgetCandidates, budget, cutoff, row => row.entry, costOf, acceptCandidate);
+    if (budget > 0) {
+        cardLeft = Infinity;
+        for (const cand of budgetCandidates) if (cand.card) {
+            const cost = costOf(cand);
+            if (cost > budget) continue;
+            acceptCandidate(cand);
+            budget -= cost;
+        }
+    }
     return { pickedCandidates, remaining: budget };
 }

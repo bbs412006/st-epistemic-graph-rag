@@ -297,3 +297,29 @@ test('酒馆保存未确认时保留本机修复和双份原件，重新打开�
     assert.equal(await agree(reload),8);
     assert.deepEqual((await reload.db.recoveryPairs(id,uid,{revision:7})).local,p.local);
 });
+
+test('3.0 重开同版旧档保留原始副本和旧修订，首次正常写入后两端一致',async()=>{
+    const source=await pair('plain');
+    source.local.roleSchema=source.remote.graph.roleSchema=1;
+    const h=await host(source);
+    await h.db.upgradeCopy(id,{facts:[]});
+    const copy=()=>h.db.upgradeCopy(id,null,{version:300,read:true});
+    assert.equal(await h.sync(),true);
+    assert.equal(await agree(h),7);
+    assert.deepEqual(await copy(),source.local);
+    assert.equal(h.saves.length,0);
+    assert.equal(h.ui.getState().snapshotReview,null);
+    const file=await h.ui.exportUpgradeCopy();
+    assert.equal(file.filename,'Haro-before-3.0.0.json');
+    assert.ok(JSON.stringify(file.json).includes(original));
+    assert.equal(await h.e.persistCurrentGraph(id),true);
+    assert.equal(await agree(h),8);
+    assert.equal((await h.local()).roleSchema,2);
+    const again=await host({rows:source.rows,remote:h.ctx.chatMetadata[key]},h.db);
+    assert.equal(await again.sync(),true);
+    assert.equal(await agree(again),8);
+    assert.equal(again.g.facts.get('F').content,original);
+    assert.deepEqual(await copy(),source.local);
+    assert.deepEqual(await h.db.upgradeCopy(id,null,{read:true}),{facts:[]});
+    assert.equal(again.saves.length,0);
+});

@@ -1,3 +1,4 @@
+import { retractLoreStage } from './role_profiles.js';
 // Invalidate evidence and any dependent testimony and inferences.
 import { updateAllBeliefs } from './perspective_beliefs.js';
 import { forgetFeedback } from './recall_feedback.js';
@@ -10,6 +11,7 @@ export function removeFact(graph, factId) {
     if (!fact) return false;
     updateAllBeliefs(graph, row => row.factId === fact.id ? null : row);
     forgetFeedback(graph,null,fact.id);
+    retractLoreStage(graph, fact);
     graph.facts.delete(fact.id);
     for (const person of graph.personas.values()) person.knowledge.delete(fact.id);
     for (const branches of graph.swipeBranches.values()) for (const snap of branches.values()) {
@@ -137,6 +139,7 @@ export function revokeKnowledge(graph, npcId, factId) {
     const fact = graph.resolveFactRef(factId);
     const id = fact?.id ?? factId;
     if (!graph.knowledgeEdges.get(npc)?.has(id)) return false;
+    retractLoreStage(graph, fact, npc);
     forgetFeedback(graph,npc,id);
     const changes = graph._correctionPlan(npc, id, graph._knowledgeEntries());
     graph._applyKnowledgeCorrection(changes);

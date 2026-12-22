@@ -240,6 +240,7 @@ assert.equal(unknownAudience[0].mes, lastAssistant.mes, 'unspecified attendance 
     settings['st-epistemic-graph-rag'].topK = 8;
     context.chatId = 'fresh-pack-title-chat';
     context.groupId = null;
+    context.name1 = 'User';
     context.name2 = 'CardPack · 单人版';
     context.chat = [
         { mes_id: 0, is_user: false, name: 'CardPack · 单人版', mes: '开场白。' },
@@ -256,15 +257,17 @@ assert.equal(unknownAudience[0].mes, lastAssistant.mes, 'unspecified attendance 
     assert.match(prompts.get('epistemic_graph_rag_build'), /turn_2_scene/, 'Turn 1 with card pack title must use scene turnTag instead of encoding card title');
     assert.match(prompts.get('epistemic_graph_rag_build'), /NEVER output "CardPack · 单人版"/, 'Turn 1 build prompt must explicitly warn against outputting card pack title as npcId/present');
 
-    // Turn 1 reply arrives with real in-story characters (沈星 + User) AND LLM mistakenly also emits card title in present/grants
+    // Turn 1 reply arrives with real in-story characters (沈星 + 陆离 + User) AND LLM mistakenly also emits card title in present/grants
     context.chat.push({
         mes_id: 2,
         is_user: false,
         name: 'CardPack · 单人版',
-        mes: '沈星收下钥匙。<ta_graph_delta>{"present":["沈星","User","CardPack · 单人版"],"storyTime":"第1天·傍晚","facts":[{"id":"f1","content":"User 把 K-19 钥匙交给沈星","entities":["沈星","User","K-19"],"keywords":["K-19","钥匙"]},{"id":"f2","content":"沈星暗中记下了暗格密码 9912","entities":["沈星","暗格密码"],"keywords":["暗格密码","9912"],"isSecret":true}],"grants":[{"npcId":"沈星","factId":"f1","sourceType":"ACTOR"},{"npcId":"User","factId":"f1","sourceType":"ACTOR"},{"npcId":"CardPack · 单人版","factId":"f1","sourceType":"WITNESS"},{"npcId":"沈星","factId":"f2","sourceType":"ACTOR"}]}</ta_graph_delta>'
+        mes: '陆离走进房间。沈星收下钥匙。沈星暗中记下了暗格密码 9912。<ta_graph_delta>{"present":["沈星","陆离","User","CardPack · 单人版"],"storyTime":"第1天·傍晚","facts":[{"id":"f1","content":"User 把 K-19 钥匙交给沈星","entities":["沈星","User","K-19"],"keywords":["K-19","钥匙"]},{"id":"f2","content":"沈星暗中记下了暗格密码 9912","entities":["沈星","暗格密码"],"keywords":["暗格密码","9912"],"isSecret":true}],"grants":[{"npcId":"沈星","factId":"f1","sourceType":"ACTOR"},{"npcId":"User","factId":"f1","sourceType":"ACTOR"},{"npcId":"CardPack · 单人版","factId":"f1","sourceType":"WITNESS"},{"npcId":"沈星","factId":"f2","sourceType":"ACTOR","quote":"沈星暗中记下了暗格密码 9912。"}]}</ta_graph_delta>'
     });
     await handlers.get('message_received')(2);
     assert.equal(graphInstance.npcs.has('CardPack · 单人版'), false, 'phantom card pack name2 must be filtered out when real in-story characters exist');
+    assert.equal(graphInstance.npcs.has('User'), false, 'the protagonist must not become an NPC');
+    assert.ok(graphInstance.npcs.has('沈星') && graphInstance.npcs.has('陆离'));
     assert.equal(graphInstance.npcs.size, 2, 'only real in-story characters should exist in graph.npcs');
 
     // Verify normal personal name with middle dot is NOT mistaken for a card pack title
@@ -277,7 +280,7 @@ assert.equal(unknownAudience[0].mes, lastAssistant.mes, 'unspecified attendance 
         mes_id: 4,
         is_user: false,
         name: 'CardPack · 单人版',
-        mes: '沈星看见抽屉被锁上。<ta_graph_delta>{"present":["沈星","User"],"storyTime":"第2天·上午","facts":[{"id":"f3","content":"User 把 4850 纸条锁进书桌抽屉","entities":["沈星","User","4850","抽屉"],"keywords":["4850","纸条","抽屉"]}],"grants":[{"npcId":"沈星","factId":"f3","sourceType":"WITNESS"},{"npcId":"User","factId":"f3","sourceType":"ACTOR"}]}</ta_graph_delta>'
+        mes: '陆离在房间里看书。沈星亲眼看见 User 把 4850 纸条锁进书桌抽屉。<ta_graph_delta>{"present":["沈星","陆离","User"],"storyTime":"第2天·上午","facts":[{"id":"f3","content":"User 把 4850 纸条锁进书桌抽屉","entities":["沈星","User","4850","抽屉"],"keywords":["4850","纸条","抽屉"]}],"grants":[{"npcId":"沈星","factId":"f3","sourceType":"WITNESS","quote":"沈星亲眼看见 User 把 4850 纸条锁进书桌抽屉。"},{"npcId":"User","factId":"f3","sourceType":"ACTOR"}]}</ta_graph_delta>'
     });
     await handlers.get('message_received')(4);
 

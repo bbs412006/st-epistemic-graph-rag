@@ -121,7 +121,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
     const bookSignature = sources => JSON.stringify(sources.filter(s => s.book).map(s => [s.key, s.stamp]));
     let emptyCount = 0, partialCount = 0, noFactsCount = 0;
     let skippedRefusedCount = 0, profileUpdatedCount = 0, restoredGrants = 0;
-    const requests = createBackfillRequests(ctx,s,{controller,active,abortErr,setProgress});
+    const requests = createBackfillRequests(ctx,s,{controller,active,abortErr,setProgress,approved});
     const job = beginManualJob('backfill',{ stop: false, chatId, controller });
     try {
         traceFlow('backfill',-1);

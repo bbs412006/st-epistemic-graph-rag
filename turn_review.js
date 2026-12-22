@@ -1,3 +1,4 @@
+import { handoverRefused, literalAction } from './encounter_action.js';
 import { sceneOnly } from './fact_policy.js';
 import { literalSentences, attributionKey } from './narrator_memory.js';
 import { ownChange } from './turn_proofs.js';
@@ -30,20 +31,20 @@ function* passages(text, summaries = false) {
 }
 
 const uncertain = /[?？]|假如|假设|如果|倘若|要是|若是|或许|也许|可能|据说|据传|听说|回忆|记得|重提|提到|提起|复述|曾经|当初|打算|准备|计划|想要|希望|提议|建议|是否|以为|猜想|几乎|差点|险些|假装|梦见|梦到|想象|心想|暗想|心里|独白|无人(?:知|见|发现)|没人(?:知道|看见)|\b(?:if|maybe|might|would|planned|imagined|dreamed|thought|pretended)\b/iu;
-const negative = /没(?!收)|并非|尚未|拒绝|从未|不曾|不再|未能|不会|不能|不肯|未(?:交|还|收|答应|约定|履行|兑现|告知|通知|告诉|看到|听到)|不(?:答应|同意|交给|愿意|打算)|\b(?:not|never|didn't)\b/iu;
-const requested = /(?:要求|请求|建议|决定|请你?|务必|必须|赶快|不要|不许|别再).{0,16}(?:交给|交出|归还|交付|告诉|告知|转告|通知|取消|承诺|答应|透露|泄露)/u;
+const negative = /没(?!收)|并非|尚未|拒绝|拒收|拒接|从未|不曾|不再|未能|不会|不能|不肯|未(?:交|还|收|接|递|签|答应|约定|履行|兑现|告知|通知|告诉|看到|听到)|不(?:答应|同意|交给|接|签|愿意|打算)|\b(?:not|never|didn't)\b/iu;
+const requested = /(?:要求|请求|建议|决定|请你?|务必|必须|赶快|不要|不许|别再).{0,16}(?:交给|交出|交到|递到|签署|签收|归还|交付|告诉|告知|转告|通知|取消|承诺|答应|透露|泄露)/u;
 const future = /明[天日早晚]|后天|下周|到时|将会|将要|即将|待会|以后|届时|明年|\b(?:will|tomorrow)\b/iu;
 const promised = /约好|说好|约定|相约|承诺|许诺|答应|保证|发誓|签约|一言为定|\b(?:promised|agreed|pledged)\b/iu;
 const revised = /改期|改约|推迟|延期|违约|爽约|失约|毁约|食言|兑现|履约|如约|履行|(?:取消|解除|撤销|改为|改到).{0,10}(?:约定|承诺|婚约|约会)|(?:约定|承诺|婚约|约会).{0,14}(?:取消|作废|改为|改到)|\b(?:rescheduled|cancelled|fulfilled)\b/iu;
 const actions = {
-    transfer: /交给|交出|归还|交付|还给|移交|交还|递交|转交|转让|丢失|缴获|没收|夺走|取走|领走|收下|易主|\b(?:gave|returned|handed|lost|delivered)\b/iu,
-    state: /受伤|负伤|骨折|重伤|昏迷|失明|失忆|痊愈|康复|中毒|伤势(?:加重|恶化)|任命|辞去|辞职|晋升|被开除|被捕|获释|加入了|脱离了|\b(?:injured|arrested|promoted|resigned)\b/iu,
+    transfer: /交给|交出|交到|递到|签收|归还|交付|还给|移交|交还|递交|转交|转让|丢失|缴获|没收|夺走|取走|领走|收下|易主|\b(?:gave|returned|handed|lost|delivered)\b/iu,
+    state: /签署|接任|升任|就任|当选|受伤|负伤|骨折|重伤|昏迷|失明|失忆|痊愈|康复|中毒|伤势(?:加重|恶化)|任命|辞去|辞职|晋升|被开除|被捕|获释|加入了|脱离了|\b(?:injured|arrested|promoted|resigned)\b/iu,
     communication: /告诉|告知|转告|转述|通知|透露|泄露|传达|坦白|供认|获悉|得知|\b(?:told|informed|revealed|learned)\b/iu,
     relationship: /决裂|绝交|断绝关系|和解|结盟|解除婚约|订婚|结婚|离婚|分手|正式交往|认作.{0,6}(?:亲人|兄弟|姐妹)/u,
     revelation: /查明|揭晓|证实|揭穿|识破|揭开|破译|破解|(?:发现|找到).{0,16}(?:线索|密信|证据|暗号|密码|真相)|(?:真实身份|真凶|幕后主使)(?:竟|原来|就)?是/u
 };
 const subtleChange = /接过|收好|收起|拿走|递给|交到|落入|换手|归属|归了|藏进|藏在|签下|取出|打开|交接|改到|改在|摔伤|唤醒|苏醒|听见|看见|认出|获知|发现|得到了|成为了/u;
-const direct = /交|收|递|接过|保管|保存|送给|还给|归还|拿|夺|取|带走|领走|拾起|放进|藏|打开|说好|答应|约好|约定|承诺|许诺|改期|履行|兑现|告知|告诉|转告|透露|通知|得知|看见|看到|听见|听到|听清|目睹|发现|读到|认出|抵达|受伤|负伤|签下|写下|\b(?:gave|told|promised|heard|saw|handed|received|returned)\b/iu;
+const direct = /交|收|递|签署|签收|接任|升任|就任|当选|接过|保管|保存|送给|还给|归还|拿|夺|取|带走|领走|拾起|放进|藏|打开|说好|答应|约好|约定|承诺|许诺|改期|履行|兑现|告知|告诉|转告|透露|通知|得知|看见|看到|听见|听到|听清|目睹|发现|读到|认出|抵达|受伤|负伤|签下|写下|\b(?:gave|told|promised|heard|saw|handed|received|returned)\b/iu;
 const cue = new RegExp([direct, subtleChange, promised, revised, ...Object.values(actions)].map(re => re.source).join('|'), 'giu');
 
 function action(text) {
@@ -139,6 +140,8 @@ function namedAction(text, name, type) {
     const before = text.slice(Math.max(0, pos - 12), pos);
     const after = text.slice(pos + name.length).split(/[，,：:]/u, 1)[0].trimStart();
     if (type==='state' && ownChange(text,name)) return true;
+    if (type==='transfer' && /(?:交到|递到)了?$/.test(before) && /^的?手(?:中|里|上)/.test(after)) return true;
+    if (type==='transfer' && /从$/.test(before) && /^的?手(?:中|里)接过/.test(after)) return true;
     if (/^(?:的|离场|离开|离席|不在场|缺席|站在|在场|路过|听不见|看不见|在旁|不知道|不知情)/.test(after)) return false;
     if (type !== 'promise' && /(?:告诉|告知|转告|转述给|通知|交给|递给|交还给|还给|转交给|送给)了?$/.test(before)) return true;
     if (type === 'communication' && /(?:向|对)$/.test(before) && /^(?:透露|转述|传达|坦白)/.test(after)) return true;
@@ -178,13 +181,18 @@ function currentScenes(graph, floor, event) {
     return scenes;
 }
 
-export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoCommitments = true }) {
+export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoCommitments = true, rawBackfill = false, supplement }) {
     const gaps = [], seenGaps = new Set();
     event ??= graph?.events?.get(report?.eventId);
-    if (!graph || !event || event.messageId !== floor || event.sourceDeleted || event.backfill || event.npcRepair ||
+    if (!graph || !event || event.messageId !== floor || event.sourceDeleted || event.npcRepair ||
+        (event.backfill && (!rawBackfill || event.backfill.book || event.backfill.refs?.length!==1)) ||
         typeof prose !== 'string' || !prose.trim()) return { gaps };
 
     const scenes = currentScenes(graph, floor, event);
+    if (supplement && supplement.messageId===floor && !supplement.sourceDeleted && !supplement.backfill?.book &&
+        !supplement.backfill?.sourceDeleted && supplement.backfill?.archiveComplete &&
+        supplement.backfill.refs?.length===1 && supplement.backfill.refs[0][0]===floor &&
+        supplement.backfill.refs[0][1]===event.floorStamp) scenes.set(supplement.id,supplement);
     const people = new Map(), candidates = new Map();
     for (const scene of scenes.values()) {
         const ids = new Set([...(scene.participants || []), ...(scene.trackedNpcs || [])]);
@@ -202,13 +210,21 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
     const owner = graph.personas?.get(graph.personaIdAtFloor?.(floor));
     const names = [...people.values(), owner?.name, ...(owner?.aliases || [])].flat().map(canonical)
         .filter(Boolean).sort((a,b) => b.length - a.length);
+    const roster=[...new Set([...people.values()].flat())];
+    // An omitted speaker may still sign a different document. The subject
+    // is used solely to distinguish sentences, never as a roster entry.
+    const identify=line=>{
+        const signing=line.match(/^([\p{L}·]{2,12}?)(?:亲手|亲自|当场|正式|已经|刚刚)?(?:签署|签收|签下)/u);
+        return literalAction(line,roster) || (signing && literalAction(line,[signing[1]]));
+    };
+    const shared=new Set(event.backfill?.sharedFactIds || []);
     const facts = [];
     for (const id of graph.factsByFloor?.get(floor) || []) {
         const fact = graph.facts.get(id);
-        if (!fact?.content || fact.messageId !== floor || !scenes.has(fact.eventId) || fact.sourceDeleted) continue;
+        if (!fact?.content || fact.messageId !== floor || (!scenes.has(fact.eventId) && !shared.has(id)) || fact.sourceDeleted) continue;
         const norm = canonical(fact.content);
         facts.push({ fact, norm, type: action(fact.content), terms: topicWords(norm, names),
-            key:paraphraseKey(fact.content), quotes: [fact.anchor, fact.authorOriginalContent, fact.content]
+            exactAction:identify(fact.content), key:paraphraseKey(fact.content), quotes: [fact.anchor, fact.authorOriginalContent, fact.content]
                 .filter(Boolean).map(canonical).filter(s => s.length >= 4) });
     }
     const summaries = [...sentences(String(raw || ''), true)].map(s => ({ ...s, terms: topicWords(s.norm, names) }));
@@ -230,7 +246,7 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
             fact.manual || fact.authorRevoked?.length || fact.authorOriginalContent || fact.supersededBy ||
             fact.narratorChoice || fact.evidenceIssue || fact.subtle || fact.inferenceTarget || fact.requiresAbilities?.length ||
             graph.isPersonaFact?.(fact) || graph.hasFactHolderAtFloor(fact.id)) continue;
-        const scene=scenes.get(fact.eventId);
+        const scene=scenes.get(fact.eventId) ?? event;
         if (scene.rejectedPairs?.some(p=>p.factId===fact.id)) continue;
         const text=fact.content.trim(), start=prose.indexOf(text);
         if (start<0 || start!==prose.lastIndexOf(text) || text.length>108 || uncertain.test(text) || negative.test(text) ||
@@ -264,10 +280,15 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
         }
         const terms = topicWords(s.norm, names);
         const key = paraphraseKey(s.text);
-        const exact = facts.filter(row => (key && key === row.key) || row.quotes.some(q => s.norm.includes(q)) ||
-            (s.norm.length>=6 && row.norm.includes(s.norm) && prose.includes(row.fact.content)));
+        const eventAction=identify(s.text);
+        if (eventAction?.to && handoverRefused(prose,s.text,eventAction.to)) continue;
+        const exact = facts.filter(row => {
+            if (eventAction && row.exactAction) return row.exactAction.key===eventAction.key;
+            return (key && key === row.key) || row.quotes.some(q => s.norm.includes(q)) ||
+                (s.norm.length>=6 && row.norm.includes(s.norm) && prose.includes(row.fact.content));
+        });
         const matches = exact.length ? exact : facts.filter(row => {
-            if (key && row.key) return false;
+            if ((key && row.key) || (eventAction && row.exactAction)) return false;
             if (s.type && row.type && s.type !== row.type) return false;
             // A fact about possessing the ledger is not the later promise
             // to deliver it, even when both involve exactly the same names.
@@ -292,13 +313,13 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
                     h.factId===fact.id && h.status==='fulfilled' && h.quote?.includes(s.text))))) continue;
             // A weaker cue needs independently matching subject matter in the
             // companion summary. Its text and names never enter the result.
-            if (s.type || summaryHint(s, summaries, names)) add('fact', s);
+            if (s.type || eventAction?.to || summaryHint(s, summaries, names)) add('fact', s);
             continue;
         }
         for (const { fact, norm } of matches) {
             if (fact.authorOriginalContent || fact.manual || fact.supersededBy || fact.isSecret || fact.subtle || fact.inferenceTarget ||
                 fact.requiresAbilities?.length) continue;
-            for (const id of candidates.get(fact.eventId)) {
+            for (const id of candidates.get(fact.eventId) || candidates.get(event.id)) {
                 if (witnessed?.npcId===id || fact.authorRevoked?.includes(id) || graph.knowledgeEdges?.get(id)?.has(fact.id)) continue;
                 if (people.get(id)?.some(name => (matches.length === 1 || norm.includes(canonical(name))) &&
                     namedAction(s.text, name, s.type))) add('grant', s, fact, id);

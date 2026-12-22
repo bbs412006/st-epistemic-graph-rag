@@ -10,7 +10,7 @@ import { ensureChatGraphSynced } from './graph_sync.js';
 import { awaitingOpeningReply, browsingOpening, deferOpening } from './opening_turn.js';
 import { boundedTurnWait, rubyBusy, turnBusy } from './turn_lifecycle.js';
 import { detectTransAmPresence, estimateTokens, mergeConsecutiveAbsentPlaceholders, stripPrivatePanels } from './transam_bridge.js';
-import { reconcileFloors } from './branch_sync.js';
+import { reconcileFloors, selectedRoleReader } from './branch_sync.js';
 import { bindCurrentPersona, looksLikeCardTitleLabel, personaStamp, usesTransAmCalendar } from './turn_source.js';
 import { graphForSend } from './graph_commit.js';
 import { checkLegacyFollowups } from './followup_tasks.js';
@@ -22,7 +22,8 @@ import { floorStamp, rowData } from './floor_source.js';
 import { turnContinuityHint } from './turn_local.js';
 import { realtimeEventAt } from './turn_identity.js';
 import { buildConnectionPaused } from './task_recovery.js';
-import { beliefRule, buildGraphRulesText } from './graph_extraction.js';
+import { characterRules, characterRoster } from './character_contract.js';
+import { buildGraphRulesText } from './graph_extraction.js';
 import { applyGhostHideToFloors, computeSteppedHideTargets } from './ghost_hide.js';
 import { setDomMessageGhost } from './ghost_tasks.js';
 import { recallWindow, dedupSceneRunnerUps } from './recall_pipeline.js';
@@ -155,6 +156,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
             const cast = graph.messagePresence.get(floor);
             return cast?.size && !cast.has(npc);
         });
+    const readVoiceSource = selectedRoleReader(rawChat,currentStoryFilter(s));
     const turnText = currentQueryTurn(rawChat, queryText, retrievalMsgId);
     const topK = Number(s.topK) || 8;
     const maxPromptChars = Number(s.maxPromptChars) || 3200;
@@ -240,7 +242,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                     usedPresentNpcs = observedPresent;
                 }
                 if (sceneNpcs.length || hasNarratorFacts) scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
-                    turnText,
+                    turnText, readVoiceSource,
                     querySegments, queryRows,
                     rerankCandidates: llmRerankCb,
                     signal: rerankSignal,
@@ -434,7 +436,8 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
         const useSceneTurnTag = isSceneMode || !graph.npcs.has(resolvedNpc) || looksLikeCardTitleLabel(activeNpc);
         const turnTag = useSceneTurnTag ? 'scene' : Array.from(activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
         const anchor = graph.ensureBaselineTimeAnchor(rawChat, presetCalendar);
-        const knownNames = replacing ? '' : [...graph.npcs.keys()].filter(id => !graph.isNpcArchived?.(id)).slice(0, 20).join(', ');
+        const knownNames = replacing ? '' : characterRoster(graph,turnText || queryText,targetFloor,
+            isSceneMode ? sceneAudience : [resolvedNpc,...usedPresentNpcs],20).join(', ');
         const excludedNames = [...graph.excludedNpcs.values()].map(n => n.name).slice(0, 50);
         const hasArchivedNpcs = graph.archivedNpcs?.size > 0;
         const calendarRule = taPresence.timelineEnabled
@@ -462,14 +465,13 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
             if (activeNpc && !context.groupId && s.speakerMode === 'follow' && looksLikeCardTitleLabel(activeNpc)) {
                 compactLines.push(`- "${activeNpc}" 是卡名，禁止写入 present/grants。`);
             }
-            compactLines.push('- 可选 roleStates:[{"npcId":"沈星","kind":"goal","content":"沈星决定找回信件。"}]。仅逐字照录本段正文以在场本人姓名开头的明确心境整句，限 goal/motivation/concern/question/intent/concealment/emotion。勿补写心理，勿用心声、猜测或盲区真相。');
+            compactLines.push(characterRules({allowBeliefs:s.recallV2?.theoryOfMind!==false}));
             compactLines.push('- 伤势痊愈、职务或物品位置变化用 facts[].state 沿用实体和字段，填新值及 supersedesFactId。profilePatches 填首次明确或有变化的身份、外貌、处境、性格，附具名 quote 原句，值摘原词，未知略。逐人核对亲历、接收和目击，确知者各给 grants，旁人不知情勿合写。回忆、传言、假设勿改现状。');
             if (graph.activePersonaId) compactLines.push('- 主角用 user，持久变化写 facts[].state 并附 quote。只给 NPC 授权。主角主动关系只据用户原话。');
-            if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}（若出现稳定专属昵称/代号可在可选字段 aliases:{"真名":["昵称"]} 中记录，勿填大叔/老板/先生等通用称谓）。`);
+            if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}（若出现稳定公开昵称可在可选字段 aliases:{"真名":["昵称"]} 中记录，勿填大叔/老板/先生等通用称谓）。`);
             if (hasArchivedNpcs) compactLines.push('- 非必要勿输出花名册；已移入背景的角色除非本轮明确重新登场，否则不要写入 present/grants。');
             if (excludedNames.length) compactLines.push(`- 排除记录名单（勿建档/授权）：${excludedNames.join('、')}`);
             compactLines.push('- 已有线索的 narrative.key 可填本人获知的前序事实短编号。约定更新沿用提醒编号，quote 引本轮获知原句，履约含交付者、物件与接收者。');
-            if (s.recallV2?.theoryOfMind !== false) compactLines.push(beliefRule);
             const filter = currentStoryFilter(s);
             if (filter && (filter.includeTags || filter.includeRegex || filter.excludeTags || filter.excludeRegex)) {
                 compactLines.push(`- 正文范围：${describeAssistantStoryBody(filter)}`);
@@ -486,7 +488,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                 extraConstraints.push(`- Note: "${activeNpc}" is a card/edition title, NOT a character name. NEVER output "${activeNpc}" in "present", "userPresent", or "grants[].npcId"; always use each character's actual in-story name.`);
             }
             if (knownNames) {
-                extraConstraints.push(`- Known NPCs already in this graph: ${knownNames}. Reuse these exact names for returning characters instead of inventing aliases or using card titles. If a distinctive nickname or codename explicitly appears, optionally record it in "aliases":{"CanonicalName":["Nickname"]} (NEVER generic titles like 大叔/老板/先生/uncle/boss).`);
+                extraConstraints.push(`- Known NPCs already in this graph: ${knownNames}. Reuse these exact names for returning characters instead of inventing aliases or using card titles. If a stable public nickname explicitly appears, optionally record it in "aliases":{"CanonicalName":["Nickname"]} (NEVER generic titles like 大叔/老板/先生/uncle/boss).`);
             }
             if (hasArchivedNpcs) {
                 extraConstraints.push('- Do not generate or inject a cast/roster list. Only name characters who are actually present in this turn; archived/background characters must stay out unless the scene explicitly brings them back.');
@@ -520,29 +522,10 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
             injectedMemoryText = resolveHostExtensionPrompt(stripPrivatePanels(scenePrompt), context);
             setExtensionPrompt(PROMPT_TAG, injectedMemoryText, extension_prompt_types.IN_CHAT, 1);
         }
-    } else if (
-        !activeFacts.length &&
-        !coreFacts.length &&
-        !historicalFacts.length &&
-        !graph.formatNpcProfileText(resolvedNpc).hasAny &&
-        !graph.getNpcRelations(resolvedNpc).length &&
-        !graph.getNpcChapters(resolvedNpc).length &&
-        !graph.roleStateLines?.(resolvedNpc, {currentMsgId:retrievalMsgId, queryText, presentNpcs:usedPresentNpcs, currentLocation:currentSceneLocation})?.length &&
-        !graph.getProactiveCommitmentsForNpc(resolvedNpc, {
-            ...recallOpts,
-            currentMsgId: retrievalMsgId,
-            currentStoryTime: presetCalendar ? graph.calendarAt(retrievalMsgId) : undefined,
-            queryText,
-            presentNpcs: usedPresentNpcs,
-            currentLocation: currentSceneLocation
-        }).length &&
-        !(hasNarratorFacts && graph.buildNarratorBlock(queryText, retrievalMsgId, Math.max(0, maxPromptChars - 240), { presetCalendar, visibleFullFloors }))
-    ) {
-        log(`拦截器：${resolvedNpc} 无可召回的图谱记忆`);
     } else {
         const emittedFacts = [];
         const prompt = graph.buildEpistemicPrompt({
-            npcId: resolvedNpc,
+            npcId: resolvedNpc, readVoiceSource, skipEmpty:true,
             activeFacts,
             coreFacts,
             historicalFacts,

@@ -1,6 +1,7 @@
 import { buildNpcEpisodes, computeNarrativeArcPRF, scoreNpcEpisodes, selectWithMMR } from './recall_signals.js';
 import { parseStoryDayKey } from './graph_primitives.js';
 import { containsLabel, rankEvidencePaths, retainFocusedPath } from './recall_paths.js';
+import { rankCharacterEvidence } from './recall_character.js';
 import { redundantEvidence } from './memory_equivalence.js';
 
 // In a broad recap, a burst of similarly labelled details from one
@@ -129,6 +130,7 @@ export function selectRecallSeeds(view, evidence, vector, local, fused) {
         }
     }
 
+    if (!effectiveIsChitchat) rankCharacterEvidence(view,evidence,candidateMap);
     const focusedPath = rankEvidencePaths({ query: topicQuery, visible, candidateMap, selfNames, options: rOpts });
     const ranked = Array.from(candidateMap.values())
         .filter(c => !c.isSupersededInNpcMind)
@@ -145,7 +147,7 @@ export function selectRecallSeeds(view, evidence, vector, local, fused) {
     const passesDirectRelevanceGate = (c) => {
         if (c.isCore) return true;
         const b = c.scoreBreakdown || {};
-        if (b.focusedPath || b.learnedTriggerHit || (b.turnBoost || 0) > 0 || (b.referenceBoost || 0) > 0 ||
+        if (b.focusedPath || b.identityBoost || b.reunionBoost || b.learnedTriggerHit || (b.turnBoost || 0) > 0 || (b.referenceBoost || 0) > 0 ||
             (b.threadBoost || 0) > 0 || (b.anchorBoost || 0) > 0 || (b.pathBoost || 0) > 0 ||
             (b.episodeBoost || 0) > 0) return true;
         const vEntry = visible.get(c.factId);

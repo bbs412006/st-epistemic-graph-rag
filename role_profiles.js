@@ -1,6 +1,10 @@
+import { isDisguise } from './character_identity.js';
+import { refreshSkills, skillChanges } from './ability_history.js';
 // NPC profile projection, lore/author precedence and reversible field history.
-import { PROFILE_FIELDS, computeProfileStateFromRevisions, emptyNpcProfile, hasOwn, resolveProfileRevisionNext, sanitizeProfileText } from './graph_primitives.js';
-import { projectPersonaChanges, repairStateLinks, uncertainRoleEvidence } from './role_engine.js';
+import {updateAliasSources, protectAlias} from './alias_sources.js';
+import { PROFILE_FIELDS, profileProofs, computeProfileStateFromRevisions, emptyNpcProfile, hasOwn, resolveProfileRevisionNext, sanitizeProfileText } from './graph_primitives.js';
+import { sheetEvidence } from './character_sheet.js';
+import { projectPersonaChanges, repairStateLinks, uncertainRoleEvidence, sheetSlot } from './role_engine.js';
 
 
 export function getNpcProfile(graph, npcId) {
@@ -47,7 +51,7 @@ export function getNpcProfileHistory(graph, npcId) {
             const value = resolveProfileRevisionNext(revisions, i, key, profile[key]);
             const previous = sanitizeProfileText(rev.prev?.[key]);
             fields[key] = { floor: rev.floor, source: rev.source || '' };
-            changes.push({ key, ...fields[key], previous, value });
+            changes.push({ key, ...fields[key], previous, value, ...rev.proofs?.[key] });
         }
     }
     return { fields, changes: changes.reverse() };
@@ -102,8 +106,6 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
         originEvent = null,
         onlyEmpty = false,
         addAliases = null,
-        addAbilities = null,
-        allowAbilities = false,
         loreSeeded = null,
         loreStatus = null,
         loreEntryHash = null
@@ -180,6 +182,8 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
         if (!Array.isArray(npc.aliases)) npc.aliases = [];
         for (const raw of addAliases) {
             const a = typeof raw === 'string' ? raw.trim() : '';
+            if (source==='lorebook' && isDisguise(a)) continue;
+            if (a && (source==='manual' || source==='lorebook')) protectAlias(npc,a);
             if (!a || a.length > 32 || existing.has(a.toLowerCase())) continue;
             npc.aliases.push(a);
             existing.add(a.toLowerCase());
@@ -187,18 +191,9 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
         }
     }
 
-    const addedAbilities = [];
-    if ((source === 'manual' || allowAbilities) && Array.isArray(addAbilities) && addAbilities.length) {
-        const cur = new Set(Array.isArray(npc.abilities) ? npc.abilities : []);
-        for (const raw of addAbilities) {
-            const ab = typeof raw === 'string' ? raw.trim() : '';
-            if (!ab || cur.has(ab)) continue;
-            cur.add(ab);
-            addedAbilities.push(ab);
-            changed = true;
-        }
-        npc.abilities = [...cur];
-    }
+    const oldSkills=npc.abilities || [];
+    const abilityOps=skillChanges(npc,source,options);
+    if (abilityOps.length || (npc.abilities?.length||0)!==oldSkills.length) changed=true;
 
     if (loreStatus && prof.loreStatus!==loreStatus) {
         prof.loreStatus=loreStatus;
@@ -226,8 +221,9 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
                 for (const key of touched) {
                     if (rev.prev) delete rev.prev[key];
                     if (rev.next) delete rev.next[key];
+                    if (rev.proofs) delete rev.proofs[key];
                 }
-                return Object.keys(rev.prev || {}).length || Object.keys(rev.next || {}).length || rev.loreSeeded;
+                return Object.keys(rev.prev || {}).length || Object.keys(rev.next || {}).length || rev.loreSeeded || rev.abilityOps?.length;
             };
             prof.revisions = prof.revisions.filter(strip);
             for (const branches of graph.swipeBranches.values()) {
@@ -240,10 +236,16 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
         if (source && (source !== 'lorebook' || !prof.source)) prof.source = source;
         if (Number.isInteger(floor) && floor >= 0 && (source !== 'manual' || dated)) {
             prof.updatedAtMsg = Number.isInteger(prof.updatedAtMsg) ? Math.max(prof.updatedAtMsg, floor) : floor;
-            if (dated && (touched.length || loreSeededApplied)) {
+            if (dated && (touched.length || loreSeededApplied || abilityOps.length)) {
                 // Do not coalesce across a manual edit or another source on the same floor.
                 const latest = prof.revisions.findLast(r => r.floor === floor);
-                const sameFloor = source !== 'manual' && latest?.source === source && (latest.originEvent??null)===originEvent ? latest : null;
+                const evidence = source === 'story' || (source==='lorebook' && originEvent) ? profileProofs(options.proofs,nextChanged) : {};
+                // A same-floor promotion after a job introduction is a separate
+                // dated change. Other fields may still share the same revision.
+                const separate = touched.some(key=>latest?.proofs?.[key] ||
+                    (evidence.proofs?.[key] && hasOwn(latest?.next,key)));
+                const sameFloor = !separate && source !== 'manual' && latest?.source === source &&
+                    (latest.originEvent??null)===originEvent ? latest : null;
                 if (sameFloor) {
                     for (const [k, v] of Object.entries(prevChanged)) {
                         if (!hasOwn(sameFloor.prev, k)) sameFloor.prev[k] = v;
@@ -252,14 +254,18 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
                     for (const [k, v] of Object.entries(nextChanged)) {
                         sameFloor.next[k] = v;
                     }
+                    if (evidence.proofs) Object.assign(sameFloor.proofs ??= {},evidence.proofs);
+                    if (abilityOps.length) (sameFloor.abilityOps ??= []).push(...abilityOps);
                     if (loreSeededApplied) sameFloor.loreSeeded = true;
                 } else {
                     prof.revisions.push({
                         floor,
                         prev: prevChanged,
                         next: nextChanged,
+                        ...evidence,
                         source,
                         ...(originEvent && {originEvent}),
+                        ...(abilityOps.length && {abilityOps}),
                         ...(loreSeededApplied ? { loreSeeded: true } : {})
                     });
                     prof.revisions.sort((a, b) => a.floor - b.floor);
@@ -272,6 +278,8 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
         }
         graph.graphVersion++;
     }
+    if (abilityOps.length) refreshSkills(npc);
+    const addedAbilities=(npc.abilities || []).filter(n=>!oldSkills.includes(n));
     return { changed, npcId: resolved, addedAbilities, profile: graph.getNpcProfile(resolved),
         ...(preservedFields.length && { preservedFields }) };
 }
@@ -281,9 +289,8 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
 export function projectProfileChanges(graph, facts, floor, prose, explicit = [], originEvent = null) {
     if (!Number.isInteger(floor) || floor<0 || !prose || !Array.isArray(facts)) return 0;
     let count=projectPersonaChanges(graph,facts,floor,prose);
-    const fields={职业:'role',职务:'role',身份:'role',role:'role',occupation:'role',
-        当前处境:'status',伤势:'status',身体状态:'status',健康:'status',status:'status',health:'status',condition:'status',
-        外貌:'appearance',外观:'appearance',appearance:'appearance'};
+    let addedEvidence=false;
+    const projected={role:'role',identity:'role',appearance:'appearance',health:'status',status:'status'};
     const seen=new Map();
     for(const fact of facts) {
         if (!fact?.content || fact.isSecret || fact.sourceDeleted || fact.isFalseRumor || fact.inferenceTarget || fact.subtle) continue;
@@ -293,7 +300,12 @@ export function projectProfileChanges(graph, facts, floor, prose, explicit = [],
         const start=Math.max(...['。','！','？','\n'].map(s=>prose.lastIndexOf(s,at-1)))+1;
         const line=prose.slice(start,at+literal.length);
         if (uncertainRoleEvidence(line)) continue;
-        const state=fact.state;
+        const stored=graph.facts.get(fact.id);
+        const claim=sheetEvidence(graph,stored||{...fact,messageId:floor},literal,prose);
+        if (stored && claim && stored.messageId===floor && stored.sheetProof!==literal) {
+            stored.sheetProof=literal;
+            addedEvidence=true;
+        }
         const owners=[...graph.npcs.values()].filter(n=>n.name?.length>=2 && literal.includes(n.name));
         if (owners.length!==1) continue;
         const owner=owners[0],id=owner.id;
@@ -301,14 +313,25 @@ export function projectProfileChanges(graph, facts, floor, prose, explicit = [],
         if (graph.personas.size && (graph.isPersonaReference(owner.name) ||
             graph.personas.get(graph.personaIdAtFloor(floor))?.name===owner.name)) continue;
         if (graph.excludedNpcs.has(id)) continue;
-        const patch=seen.get(id)||{};
-        const attr=state && Object.hasOwn(fields,state.field) ? fields[state.field]:null;
-        const val=typeof state?.value==='string' ? state.value.trim() : '';
-        if (attr && state.entity===owner.name && val && val.length<=100 && literal.includes(val) &&
-            !/[<>]|不是|不再|未能|尚未|不曾|并不|没|未/.test(line)) patch[attr]=val;
+        const {patch,proofs}=seen.get(id)||{patch:{},proofs:{}};
+        const set=(k,v)=>{
+            patch[k]=v;
+            proofs[k]={quote:literal,...(stored && {factId:stored.id})};
+        };
+        const attr=claim?.id===id && projected[claim.field];
+        if (claim?.ended && attr==='role') {
+            const current=patch.role??graph.getNpcProfileAtFloor(id,floor).role;
+            if (current!==claim.value) continue;
+            // Leaving an appointment does not erase an established occupation.
+            const prior=graph.getNpcProfileHistory(id).changes.find(r=>r.key==='role' && r.floor<=floor &&
+                r.value!==current && sheetSlot('role',r.value,r.quote)==='role');
+            set('role',prior?.value||null);
+        } else if (attr && claim.value.length<=100 && (claim.field!=='health' || !claim.detail)) {
+            set(attr,claim.value);
+        }
         const after=literal.slice(literal.indexOf(owner.name)+owner.name.length);
         const injury=after.match(/^(?:的)?((?:左|右)?(?:手臂|小臂|肩膀|大腿|小腿|手腕|手掌|脚踝|臂|肩|腿|膝|手|脚|腕|肘|眼|耳|伤口|伤势))(?:的)?(?:骨折|伤口|伤势)?(?:现已|已经|终于|完全|彻底|已|基本|都){0,3}(痊愈|康复|愈合|骨折|扭伤|受伤|脱臼)(?:了)?[。！,， ]?$/u);
-        if (injury && !/未|没|不|基本/.test(after)) {
+        if (injury && (!fact.state || claim?.id===id) && !/未|没|不|基本/.test(after)) {
             const [,part,change]=injury;
             const old=patch.status || graph.getNpcProfileAtFloor(id,floor).status;
             const next=part+(/痊愈|康复|愈合/.test(change)?'已':'')+change;
@@ -316,15 +339,16 @@ export function projectProfileChanges(graph, facts, floor, prose, explicit = [],
             const n=items.findIndex(x=>x.startsWith(part) && /骨折|扭伤|受伤|脱臼|痊愈|康复|愈合/.test(x));
             if (n>=0) items[n]=next;
             else items.push(next);
-            if (items.join('；').length<=160) patch.status=items.join('；');
+            if (items.join('；').length<=160) set('status',items.join('；'));
         }
-        if (Object.keys(patch).length) seen.set(id,patch);
+        if (Object.keys(patch).length) seen.set(id,{patch,proofs});
     }
-    for(const [id,patch] of seen) {
+    if (addedEvidence) graph.graphVersion++;
+    for(const [id,{patch,proofs}] of seen) {
         for(const row of explicit) if (row && graph.resolveNpcId(row.npc||row.npcId||row.name||'')===id) {
             for(const k of Object.keys(patch)) if(row[k]!=null && row[k]!=='') delete patch[k];
         }
-        if(Object.keys(patch).length && graph.updateNpcProfile(id,patch,{floor,source:'story',originEvent}).changed) count++;
+        if(Object.keys(patch).length && graph.updateNpcProfile(id,patch,{floor,source:'story',originEvent,proofs}).changed) count++;
     }
     return count;
 }
@@ -332,14 +356,34 @@ export function projectProfileChanges(graph, facts, floor, prose, explicit = [],
 // A retired raw backfill can share its floor with a manual edit or a
 // second source. Remove only its attributed changes and replay later edits.
 export function retractProfileSources(graph, eventIds) {
+    if (eventIds?.size) updateAliasSources(graph,(at,source)=>source && eventIds.has(source)?null:at);
     if (!eventIds?.size) return;
-    for (const npc of graph.npcs.values()) {
+    graph._rebaseRelations(r=>!r.originEvent || !eventIds.has(r.originEvent));
+    retractRevisions(graph,(_id,rev)=>rev.originEvent && eventIds.has(rev.originEvent));
+}
+
+// Revoke only the phase that used this action, not unrelated changes to
+// this character, other actors or the independent static book baseline.
+export function retractLoreStage(graph, fact, owner=null) {
+    if (!fact?.eventId) return;
+    const affected=(id,r)=>(!owner || id===owner) && r?.source==='lorebook' &&
+        r.originEvent===fact.eventId && Object.values(r.proofs||{}).some(v=>v?.factId===fact.id);
+    retractRevisions(graph,affected);
+    for(const snap of graph.swipeBranches.get(fact.messageId)?.values() || []) {
+        if(!snap.profileOps?.length || !snap.facts?.some(([fid,v])=>fid===fact.id && v.content===fact.content)) continue;
+        snap.profileOps=snap.profileOps.filter(([id,r])=>!affected(id,r));
+    }
+}
+
+function retractRevisions(graph, matches) {
+    for (const [id,npc] of graph.npcs) {
         const prof=npc.profile;
-        if (!prof?.revisions?.some(r=>r.originEvent && eventIds.has(r.originEvent))) continue;
-        const keep=prof.revisions.filter(r=>!r.originEvent || !eventIds.has(r.originEvent));
+        if (!prof?.revisions?.some(r=>matches(id,r))) continue;
+        const keep=prof.revisions.filter(r=>!matches(id,r));
         const {values,rebased}=computeProfileStateFromRevisions(prof,keep,{rebase:true});
         Object.assign(prof,values,{revisions:rebased,updatedAtMsg:rebased.at(-1)?.floor??null,
             source:rebased.at(-1)?.source || Object.values(prof.baselineSources || {})[0] || ''});
+        refreshSkills(npc);
         graph.graphVersion++;
     }
 }
@@ -355,6 +399,8 @@ export function rollbackProfileAtFloor(graph, floorIndex) {
         const { values, rebased } = computeProfileStateFromRevisions(prof, surviving, { rebase: true });
         for (const k of PROFILE_FIELDS) prof[k] = values[k];
         prof.revisions = rebased;
+        refreshSkills(npc);
+        if (removed.some(r=>r.abilityOps)) prof.loreEntryHash='';
         prof.updatedAtMsg = rebased.length ? rebased[rebased.length - 1].floor : null;
         prof.source = rebased.at(-1)?.source || Object.values(prof.baselineSources || {})[0] || '';
         if (removed.some(r => r.loreSeeded) && !rebased.some(r => r.loreSeeded)) {
@@ -376,6 +422,8 @@ export function rollbackProfileFromFloor(graph, minFloor) {
         const { values, rebased } = computeProfileStateFromRevisions(prof, surviving, { rebase: true });
         for (const k of PROFILE_FIELDS) prof[k] = values[k];
         prof.revisions = rebased;
+        refreshSkills(npc);
+        if (removed.some(r=>r.abilityOps)) prof.loreEntryHash='';
         prof.updatedAtMsg = rebased.length ? rebased[rebased.length - 1].floor : null;
         prof.source = rebased.at(-1)?.source || Object.values(prof.baselineSources || {})[0] || '';
         if (removed.some(r => r.loreSeeded) && !rebased.some(r => r.loreSeeded)) {
@@ -395,6 +443,7 @@ export function shiftProfileRevisionsAfterDelete(graph, deletedIndex) {
             prof.revisions = prof.revisions
                 .filter(r => r.floor !== deletedIndex)
                 .map(r => ({ ...r, floor: r.floor > deletedIndex ? r.floor - 1 : r.floor }));
+            refreshSkills(npc);
         }
         if (Number.isInteger(prof.updatedAtMsg)) {
             if (prof.updatedAtMsg === deletedIndex) {

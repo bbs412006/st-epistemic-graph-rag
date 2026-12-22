@@ -1,4 +1,5 @@
 // Haro runtime · Real-time extraction, evidence checks, repair and inline ingestion.
+import { characterRules, characterRoster } from './character_contract.js';
 import { factRankingRule, backfillTrackingHint } from './extraction_rules.js';
 import { applyTurnPatch } from './turn_patch.js';
 import { describeAssistantStoryBody, extractQueryFloorText, readTransAmCalendar, visibleGraphMarkup } from './story_filter.js';
@@ -12,6 +13,7 @@ import { supportedPersonaGrant } from './backfill_evidence.js';
 import { GRAPH_BLOCKS_RE, GRAPH_OPEN_RE, detectTransAmPresence, restoreTransAmLabels } from './transam_bridge.js';
 import { activeCardTitleForFilter, bindCurrentPersona, canReadRealtimeReply, inlineSignature, looksLikeCardTitleLabel, pendingSilentTurn, proseSignature, reconcileLiveTurnSource, silentSource, turnEvidence, usesTransAmCalendar } from './turn_source.js';
 import { MODULE, bindTurnConfig, buildRoute, changedTurnConfig, currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';
+import { applyStoryBeliefs } from './perspective_beliefs.js';
 import { ingestGraphDelta, joinTurnDeltas, readTurnDeltas } from './graph_ingest.js';
 import { matchesTurn, realtimeEventAt } from './turn_identity.js';
 import { embedder, graph } from './runtime_session.js';
@@ -53,9 +55,9 @@ function validateTurnClaims(input, prose, target, priorIds, original = '') {
     });
     if (!rejected.size) return payload;
     const checked = {...payload, facts, _rejectedFactCount: (payload._rejectedFactCount || 0) + rejected.size};
-    for (const key of ['grants','commitments','beliefs']) {
+    for (const key of ['grants','commitments','beliefs','relations','roleStates']) {
         if (Array.isArray(checked[key])) checked[key] = checked[key].filter(item =>
-            !rejected.has(String(item?.factId ?? '')) &&
+            !rejected.has(String(item?.factId ?? item?.evidenceFactId ?? '')) &&
             !(Array.isArray(item?.basisFactIds) && item.basisFactIds.some(id => rejected.has(String(id)))));
     }
     return checked;
@@ -179,7 +181,7 @@ function validSilentFact(fact) {
     return required == null || (Array.isArray(required) && required.every(name => typeof name === 'string'));
 }
 
-async function extractTurnParts({floor, assistantText, userText, gaps, raw, settings, ctx, job, active, deadline}) {
+async function extractTurnParts({floor, assistantText, userText, gaps, raw, settings, ctx, job, active, deadline, roleParts}) {
     const { controller } = job;
     // Reasoning and visible JSON share the OpenAI-compatible output budget.
     // Keep one request per part and the same cumulative turn deadline.
@@ -210,7 +212,8 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
         const msgs = buildSilentTurnExtractionMessages({
             floor, userText:part.userText, assistantText:part.assistantText,
             personaName: graph.personas?.get(graph.personaIdAtFloor?.(floor))?.name || '',
-            knownNpcs: [...graph.npcs.keys()].filter(id => !graph.isNpcArchived?.(id)), excludedNpcs: [...graph.excludedNpcs.values()].map(n => n.name),
+            knownNpcs: characterRoster(graph,part.assistantText || part.userText,floor,resolveLatestObservedPresence(ctx.chat, floor-1),24),
+            allowBeliefs:settings.recallV2?.theoryOfMind!==false, excludedNpcs: [...graph.excludedNpcs.values()].map(n => n.name),
             storyTimeHint: presetCalendar ? readTransAmCalendar(raw) : anchor?.currentLabel || anchor?.baseLabel || '',
             presetCalendar, cardTitle: activeCardTitleForFilter(ctx),
             storyScopeDesc: '下方正文已清理，直接以本段为证据。只返回纯 JSON，不要输出标签。'
@@ -322,7 +325,7 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
         throw lastError || Object.assign(Error('无有效增量'),{code:'SILENT_INVALID'});
     }
     job.stage = 'validate';
-    return mergeTurnResponses(answered,{knownFactIds,graph});
+    return mergeTurnResponses(answered,{knownFactIds,graph,roleParts,fullProse:assistantText});
 }
 
 export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source = silentSource(getContext(), messageIndex), manualRetry = false) {
@@ -452,7 +455,8 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
             job.patching = patching;
             job.received = false;
             job.stage = 'prepare';
-            const parsed = await extractTurnParts({floor:messageIndex,assistantText:assistantProse,
+            const roleParts = [];
+            const parsed = await extractTurnParts({floor:messageIndex,assistantText:assistantProse,roleParts,
                 userText,gaps,raw:rawAssistant,settings:s,ctx,job,active,deadline});
             if (!parsed || !active()) {
                 if (!active() && !controller?.signal?.aborted && !signal?.aborted &&
@@ -496,6 +500,7 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
                     source,raw:rawAssistant,prose:assistantProse,gaps,parsed,report,canCommit:active,covered:exactCoveredFloors
                 }) : await apply(supplement ? rawAssistant : parsed, messageIndex, graph, {
                     supplemental: supplement ? parsed : null,
+                    roleParts: supplement ? undefined : (roleParts.length ? roleParts : [{payload:parsed,evidence:assistantProse}]),
                     stamp: expectedStamp, rawChat: liveCtx.chat,
                     overrideCoveredFloors: exactCoveredFloors, reviewFilter:signature,
                     truncated: Boolean(parsed.incompleteExtraction), silent: true, source,
@@ -602,6 +607,7 @@ async function applyDeltaPayloadToGraph(payload,messageId,targetGraph=graph,opti
     const taPresence=detectTransAmPresence(ctx,globalThis);
     return ingestGraphDelta(payload,messageId,targetGraph,options,{
         taPresence,presetCalendar:usesTransAmCalendar(taPresence),autoCommitments:getSettings().autoCommitments!==false,
+        allowBeliefs:getSettings().recallV2?.theoryOfMind !== false,
         currentStoryFilter,turnEvidence,inlineSignature,proseSignature,canReadRealtimeReply,looksLikeCardTitleLabel,
         skipEmbedding:targetGraph===graph && !!options.rawChat && targetGraph.embedder===embedder,log
     });
@@ -696,20 +702,12 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
         if (updated && parts[0]) applyBeliefs(parts[0]);
     }
     function applyBeliefs(part, scene) {
-        const raw = part.payload?.beliefs;
-        if (!part.beliefBody || !targetGraph.recordBelief) return;
-        const participants = scene?.participants || [...(targetGraph.messagePresence.get(messageId) || [])];
-        const text = part.beliefBody;
-        for (const item of raw.slice(0, 6)) {
-            if (!item || item.stance === 'clear') continue;
-            const ref = String(item.factId || '').trim();
-            const local = part.ids?.get(ref) || ref;
-            const factId = idMap.get(local) || local;
-            targetGraph.recordBelief({
-                factId, npcId: item.npcId, targetNpcId: item.targetNpcId, stance: item.stance,
-                evidence: item.evidence, observedAtMsg: messageId, source: 'inline'
-            }, { participants, text });
-        }
+        if (!part.beliefBody) return;
+        const beliefs=applyStoryBeliefs(targetGraph,part.payload.beliefs,{
+            floor:messageId,participants:scene?.participants || [...(targetGraph.messagePresence.get(messageId) || [])],
+            prose:part.beliefBody,ids:part.ids,idMap,sceneId:scene?.id ?? realtimeEventAt(targetGraph,messageId)?.id
+        });
+        if (beliefs && options.report) options.report.beliefChanges=(options.report.beliefChanges||0)+beliefs;
     }
     function applyOperation(match, segment, scene) {
         try {
@@ -767,7 +765,6 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
 }
 
 /* ---------------------------- 建图规则 ---------------------------- */
-export const beliefRule = '- 可选 beliefs:[{npcId,factId,targetNpcId,stance,evidence}]。只在正文明确写出本人对他人知情的判断时记录，stance=knows|unaware|pretending|unsure。evidence 原句须含双方姓名和事物。判断可错，禁止据此授权。';
 function graphRulesText(presetCalendar, allowBeliefs = true) {
     const timeRule = presetCalendar ? '' : ` Always fill concrete "storyTime" with an explicit day count or date (e.g. "第1天·雨夜" -> "第2天·清晨" or "2026年5月3日·夜", never just "晚上" or "第X楼"); if the opening turn did not specify a date or time of day, establish a clear baseline anchor on turn 1 (e.g. 第1天·开场 or 第1天·雨夜) and advance it chronologically without going backwards (unless an explicit flashback).`;
     const timeExample = presetCalendar ? '' : '<concrete story time (e.g. 第1天·夜晚 / 2026年5月3日 21:30)>';
@@ -798,12 +795,12 @@ Rules:
 <graph_op>{"type":"TELL","from":"<speaker>","to":"<listener>","factId":"<fact id or shortId>","text":"<what was actually said>","isFalseRumor":<true|false>}</graph_op>
 6. For any setting, split a plainly perceptible cue from its interpretation. On a fact, mark easy-to-miss cues with "subtle":true and set "requiresAbilities" to the exact established ability names needed to perceive or interpret it. Ordinary observations need no ability. Names are story-specific. Never invent a skill or grant everyone a detail just because they share a scene.
 7. For a subtle or skilled direct observation, include "noticedCue" on the grant: the concrete opportunity, access and attention during this scene. For INFERRED, list the IDs (or shortIds like "f1") of clues already known to that character in "basisFactIds". Keep uncertain interpretations as guesses in prose. Mere presence, profession, a narrator's statement or the correct answer itself cannot supply a premise. Grant testimony separately as what the listener heard.
-${allowBeliefs ? beliefRule + '\n' : ''}8. If nothing graph-worthy happened, still emit the block with empty arrays.
+8. If nothing graph-worthy happened, still emit the block with empty arrays.
 ${factRankingRule}
 9. Optional fact metadata: narrative={"key":"stable plot thread identifier","status":"open|progress|partial|resolved","importance":1} only for established clues and concrete changes. Reuse a visible prior clue fact short ID as key when following it up; state={"entity":"name","field":"condition|owner|relationship|location|other","value":"explicit current value"} ONLY for durable state changes (e.g. key item relocation, injury/captivity/departure/faction shift; do NOT emit state.field="location" for casual character walks or temporary room transitions). Keep the same entity and field. In supersedesFactId cite the old fact ID. For a change directly experienced by an NPC include their own verbatim grant, never combine it with another person’s knowledge or ignorance. For fulfilment cite the commitment ID and the whole literal performance including actor, item and recipient; never add hypothetical future outcomes.
-10. Optional v1.0 dynamic fields (only when explicitly established this turn): profilePatches:[{"npc":"<name>","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quote":"exact supporting sentence"}] (record first-established attributes too, quote exact values and name the NPC, omit unknowns, never invent abilities); relations:[{"from":"<npcA>","to":"<target>","stance":"","trust":"","note":""}]; commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":["only those who actually learned THIS change"],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","factId":"supporting fact this turn","quote":"exact supporting sentence"}]. Use the reminder ID (without #) for changes. Only register accepted promises, never mere plans. A reminder, mention or deadline is not an outcome. Use inform only when someone learns an existing update. Respect character agency, do not force fulfillment.
+10. Optional v1.0 dynamic fields (only when explicitly established this turn): profilePatches:[{"npc":"<name>","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quote":"exact supporting sentence"}] (record first-established attributes too, quote exact values and name the NPC, omit unknowns, never invent abilities); commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":["only those who actually learned THIS change"],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","factId":"supporting fact this turn","quote":"exact supporting sentence"}]. Use the reminder ID (without #) for changes. Only register accepted promises, never mere plans. A reminder, mention or deadline is not an outcome. Use inform only when someone learns an existing update. Respect character agency, do not force fulfillment.
 11. Use "user" for the protagonist. Record durable profile changes in facts[].state with an exact quote. Grants are for NPCs only. For relations from user require evidence quoting the player's latest explicit statement about a named character and copy the attitude verbatim into stance. Never infer it from assistant prose.
-12. Optional roleStates:[{"npcId":"沈星","kind":"goal","content":"沈星决定找回信件。"}]. Only quote a full verbatim sentence of this segment's narrative starting with the present NPC's name and expressing their own goal, motivation, concern, question, intent, concealment or emotion. Omit uncertain attributions, private panels, unknown facts, player thoughts and invented motives.`;
+12. ${characterRules({allowBeliefs})}`;
 }
 
 export function buildGraphRulesText(settings = getSettings(), presetCalendar = usesTransAmCalendar()) {

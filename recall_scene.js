@@ -70,7 +70,7 @@ export function filterSceneEvidence({ graph, rawByNpc, queries, currentMsgId, np
                 registerKept(it);
                 continue;
             }
-            if (it.scoreBreakdown.focusedPath) {
+            if (it.scoreBreakdown.focusedPath || it.scoreBreakdown.identityBoost || it.scoreBreakdown.reunionBoost) {
                 registerKept(it);
                 continue;
             }

@@ -1,3 +1,4 @@
+import { hasIdentityEvidence } from './character_identity.js';
 import { completeEncounter } from './story_roles.js';
 import { routeSceneFacts } from './fact_policy.js';
 import { previousStorage } from './turn_proofs.js';
@@ -5,13 +6,15 @@ import { explicitLie, soloAction } from './action_evidence.js';
 // One evidence-checked writer for inline, continued and silent replies.
 // Host-dependent operations are supplied by the adapter for this turn.
 import {applyTurnRoles} from './role_turn.js';
+import { applyStoryBeliefs } from './perspective_beliefs.js';
 import {pairedPlayer,matchesTurn,realtimeEventAt} from './turn_identity.js';
 import {extractTransAmTimeFromText,restoreTransAmLabels,normalizeGraphMarkup,GRAPH_BLOCKS_RE} from './transam_bridge.js';
 import {findRealtimeCoveredFloors} from './ghost_hide.js';
 import { commitmentAnchor, readTransAmCalendar, extractQueryFloorText } from './story_filter.js';
 import { extractJsonPayload, extractLastJsonPayload } from './model_json.js';
 import { npcGrantVerifier } from './backfill_evidence.js';
-import { floorStamp } from './floor_source.js';
+import { floorStamp, rowData } from './floor_source.js';
+import { includesQuote } from './quote_match.js';
 import { applyCommitmentChanges } from './commitment_extraction.js';
 
 // Check the original response before filling in omitted presence or merging
@@ -49,11 +52,13 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     // prose. Continue and legacy operations may refer back across segments.
     const single=options.personaParts?.[0];
     const originalGrants=payload.grants?.length || 0;
+    let localSupplement=false;
     if (!options.segments && !options.operations?.length && !options.truncated && !options.partialDelta &&
         options.sourceText && Array.isArray(payload.facts)) {
         const body=single?.evidence ?? turnEvidence(options.sourceText,messageId).prose;
         const completed=completeEncounter(targetGraph,payload,body,{cardTitle:looksLikeCardTitleLabel(options.cardTitle)?options.cardTitle:''});
         if (completed!==payload) {
+            localSupplement=completed.facts.length>payload.facts.length || completed.grants.length>originalGrants;
             payload=completed;
             if (single) options={...options,personaParts:[{...single,payload}]};
         }
@@ -119,7 +124,12 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     const sceneTime = presetCalendar ? readTransAmCalendar(sourceText, taPresence.timelineEnabled ? '' : supplied) : '';
     const segments = options.segments;
     // 续写仅补全尾标签时更新楼层指纹，不重复写入同一分支的事实和转述。
-    const stateParts = options.stateParts || [];
+    // Plain silent extraction has no graph markup callback. Keep its
+    // evidence tied to the raw part, including when local IDs restart.
+    const silentParts = options.roleParts || [];
+    const stateParts = options.stateParts || silentParts.flatMap(({payload:part,evidence,segment=0})=>
+        evidence && Array.isArray(part.roleStates) && part.roleStates.length
+            ? [{segment,changes:part.roleStates,prose:evidence}] : []);
     // Bind each claim to the body of its own continuation segment. A quote in an
     // embedded JSON block, summary, private panel or neighbouring scene is not proof.
     const verifyGrant = [], commitments = [];
@@ -153,17 +163,48 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         const issue = verifyGrant[segments ? g.segmentIndex : 0](g, fact);
         if (issue) conflicts.set(i, {npcId:g.npcId, factId:ref, issue});
     }
-    const personalStamps = protagonist ? [protagonistId,pairedPlayer(rawChat?.[messageId - 1]).userStamp] : [];
+    const player = pairedPlayer(rawChat?.[messageId - 1]);
+    const personalStamps = protagonist ? [protagonistId,player.userStamp] : [];
+    if (payload.relations?.length) {
+        // An unchanged model payload cannot keep a relationship after the
+        // supporting sentence changes or moves across continuation segments.
+        const passages=options.roleParts?.length ? options.roleParts : options.personaParts || [{prose:sourceText}];
+        personalStamps.push(['relations',...passages.map(part=>floorStamp({
+            mes:part.evidence ?? turnEvidence(part.prose || '',messageId).prose
+        }))]);
+    }
+    if (adapter.allowBeliefs) for (const part of silentParts) {
+        if (part.payload.beliefs?.length) personalStamps.push(['belief',part.segment || 0,floorStamp({mes:part.evidence})]);
+    }
     for (const {i,prose} of commitments) personalStamps.push(['promise',i,floorStamp({mes:prose})]);
-    const deltaStamp = floorStamp({
+    const stampWith = stamps => floorStamp({
         name: String(row?.swipe_id ?? 0),
         // An edit can negate a witness without changing the model's JSON.
         // Keep the original signature when no grants contradict their source.
-        mes: JSON.stringify([payload, options.operations || [], ...(sceneTime ? [sceneTime] : []), ...(segments || []), ...stateParts, ...personalStamps,
+        mes: JSON.stringify([payload, options.operations || [], ...(sceneTime ? [sceneTime] : []), ...(segments || []), ...stateParts, ...stamps,
             ...(conflicts.size ? [[...conflicts.keys()]] : []),
             ...(noNewFacts ? [{ reviewFilter, silent: !!options.silent, stamp: options.stamp }] : [])])
     });
-    if (existing?.deltaStamp === deltaStamp) {
+    const deltaStamp = stampWith(personalStamps);
+    // A duplicate notification for a pre-v3 turn has no relation stamp.
+    // Accept the old hash only for the exact selected body and player pair.
+    const sameSelection = () => row && options.stamp === floorStamp(row) && sourceText === rowData(row).text &&
+        matchesTurn(existing,{stamp:options.stamp,swipe:row.swipe_id??0,...player});
+    const sameLegacy = existing?.deltaStamp && existing.deltaStamp !== deltaStamp &&
+        payload.relations?.length && !existing.sourceDeleted && sameSelection() &&
+        existing.deltaStamp === stampWith(personalStamps.filter(s=>!Array.isArray(s) || s[0]!=='relations'));
+    // New local evidence rules can change the computed delta while the
+    // stored inline reply itself is byte-for-byte unchanged. A replay is
+    // not permission to rebuild its floor and lose deletions or manual
+    // knowledge. Upgraded saves are checked separately against the prose.
+    const replay=localSupplement && !options.silent && !existing?.silent && existing?.deltaStamp && existing.deltaStamp!==deltaStamp &&
+        !existing.sourceDeleted && !existing.partialDelta && !existing.incompleteExtraction &&
+        !existing.refusedGrantCount && !existing.rejectedPairs?.length && !conflicts.size &&
+        (existing.coverageComplete || existing.reviewPending || existing.noNewFacts) && options.stamp &&
+        sameSelection() && inlineSignature(sourceText);
+    const changedIdentity = existing?.proseStamp && existing.deltaStamp === deltaStamp &&
+        existing.proseStamp !== proseSignature(sourceText) && hasIdentityEvidence(targetGraph,existing,payload,sourceText);
+    if ((existing?.deltaStamp === deltaStamp && !changedIdentity) || sameLegacy || replay) {
         if (options.partialDelta && !existing.silent) {
             existing.partialDelta = true;
             delete existing.noNewFacts;
@@ -192,7 +233,6 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             || anchor?.currentLabel || anchor?.baseLabel || '';
     // The original delta may already have been indexed before Continue. Its
     // public references (including short IDs) remain valid across the rebuild.
-    const player = pairedPlayer(rawChat?.[messageId - 1]);
     const priorFacts = segments && existing && existing.swipe === (row?.swipe_id ?? 0) &&
         existing.userStamp === player.userStamp && existing.userSwipe === player.userSwipe
         ? [...(targetGraph.factsByFloor.get(messageId) || [])].map(id => targetGraph.facts.get(id))
@@ -310,6 +350,8 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         }
     }
 
+    const identityProse = options.personaParts?.length > 1
+        ? options.personaParts.map(part=>part.evidence || '') : single?.evidence ?? turnEvidence(sourceText,messageId).prose;
     const refused = await targetGraph.ingestEvent({
         event: {
             id: eventId,
@@ -338,6 +380,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         facts: normalizedFacts,
         epistemicGrants: cleanedGrants
     }, {
+        identityProse,
         segments: segments?.map(s => ({
             ...s,
             participants: s.participants.filter(p => keepNpc(p) && !isFilteredCardTitle(p))
@@ -389,7 +432,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             const list = Array.isArray(rawAliasVal) ? rawAliasVal : (typeof rawAliasVal === 'string' ? [rawAliasVal] : []);
             for (const rawAlias of list) {
                 if (typeof rawAlias !== 'string' || !rawAlias.trim() || isFilteredCardTitle(rawAlias) || asPersona(rawAlias)) continue;
-                const res = targetGraph.recordAliasCandidate(resolvedOwner, rawAlias.trim(), messageId);
+                const res = targetGraph.recordAliasCandidate(resolvedOwner, rawAlias.trim(), messageId, { prose:identityProse });
                 if (res?.status === 'promoted') promotedAliases.push({ npcId: resolvedOwner, alias: res.alias });
             }
         }
@@ -401,11 +444,24 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         const scenes = [main, ...(main?.segmentIds || []).map(id => events.get(id))];
         for (const { segment, changes, prose } of stateParts) {
             const scene = segments ? scenes.find(s => s?.segmentIndex === segments[segment].sceneIndex) : main;
-            if (scene) targetGraph.recordStoryStates(changes, scene.id, segment, prose);
+            if (!scene) continue;
+            const states=targetGraph.recordStoryStates(changes, scene.id, segment, prose);
+            if (states && options.report) options.report.stateChanges=(options.report.stateChanges||0)+states;
         }
+    }
+    if (adapter.allowBeliefs) for (const part of silentParts) {
+        if (!part.payload.beliefs?.length) continue;
+        const present=part.payload.present || part.payload.participants;
+        const participants=Array.isArray(present) ? present.filter(name=>cleanedParticipants.includes(name))
+            .map(name=>targetGraph.resolveNpcId(name,{contextNpcs:deltaContext})) : [];
+        const beliefs=applyStoryBeliefs(targetGraph,part.payload.beliefs,{
+            floor:messageId,participants,prose:part.evidence,idMap,sceneId:eventId
+        });
+        if (beliefs && options.report) options.report.beliefChanges=(options.report.beliefChanges||0)+beliefs;
     }
     const {profileUpdatedCount,relationUpdatedCount,profileProse}=applyTurnRoles(targetGraph,messageId,{
         payload, normalizedFacts, sourceText, turnEvidence, player, rawChat, deltaContext, isFilteredCardTitle,
+        idMap, eventId, parts:options.roleParts || options.personaParts,
     });
     let commitmentUpdatedCount = 0;
     for (const {i,changes,prose,ids} of commitments) {
@@ -509,8 +565,8 @@ export function joinTurnDeltas(parts,segments,presence,presetCalendar) {
             combined.aliases[name] = [combined.aliases[name], value].flat().filter(Boolean);
         }
         const patches = p.profilePatches || [];
-        combined.profilePatches.push(...(Array.isArray(patches) ? patches :
-            Object.entries(patches).map(([npc, patch]) => ({ npc, ...patch }))));
+        const profiles=Array.isArray(patches) ? patches : Object.entries(patches).map(([npc, patch])=>({ npc, ...patch }));
+        combined.profilePatches.push(...profiles.filter(row=>!row?.quote || includesQuote(part.evidence,row.quote)));
         const facts = p.facts || [];
         for (const [seq, fact] of facts.entries()) {
             const id = String(fact?.id ?? '').trim();

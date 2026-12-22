@@ -1,12 +1,13 @@
+import { remapRoleReferences } from './perspective_beliefs.js';
 import { completeEncounter, profileRows } from './story_roles.js';
 import { routeSceneFacts } from './fact_policy.js';
 // Decode one batch against its supplied evidence without publishing graph changes.
 import { includesQuote, findQuoteSpan } from './quote_match.js';
 import { hasManualHideMark, missingFoldedOriginal, floorStamp, rowData } from './floor_source.js';
-import { stripTagBlocks, DEFAULT_ASSISTANT_NOISE_TAGS, readTransAmCalendar, commitmentAnchor } from './story_filter.js';
+import { extractAssistantStoryText, stripTagBlocks, DEFAULT_ASSISTANT_NOISE_TAGS, readTransAmCalendar, commitmentAnchor } from './story_filter.js';
 import { extractJsonPayload } from './model_json.js';
 import { normalizeStoryTime } from './graph_primitives.js';
-import { archiveEvidenceLocator, quoteMatches, sourcePersona, npcGrantVerifier, explicitlyUnheard } from './backfill_evidence.js';
+import { rawPartProse, archiveEvidenceLocator, quoteMatches, sourcePersona, npcGrantVerifier, explicitlyUnheard } from './backfill_evidence.js';
 import { normalizeNarrative } from './narrative_threads.js';
 
 function parseItemSourceIndex(item) {
@@ -67,7 +68,7 @@ function decodeCommitmentChanges(item, evidenceFor, evidenceById, ids) {
     return out.sort((a,b) => a.floor - b.floor || posOf(a) - posOf(b));
 }
 
-export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, presetCalendar = false, chat = null, graph = null } = {}) {
+export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, presetCalendar = false, chat = null, graph = null, storyFilter = null, approved = null } = {}) {
     let json = extractJsonPayload(raw);
     if (Array.isArray(json)) {
         json = { items: json };
@@ -114,12 +115,16 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         if (item.grants != null && !Array.isArray(item.grants)) throw Error('来源格式错误，当前批未保存');
         if (item.participants != null && !Array.isArray(item.participants)) throw Error('来源格式错误，当前批未保存');
         const rawRow=!s.book && s.refs?.length===1 ? chat?.[s.refs[0][0]] : null;
-        const prefix=(rawRow?.name || 'assistant')+'：';
-        const rawBody=s.text.startsWith(prefix) ? s.text.slice(prefix.length) : s.text;
-        const profiles=rawRow && !rawRow.is_user && !rawRow.is_system
-            ? profileRows(item.profilePatches).filter(p=>typeof p.quote==='string' && p.quote.trim() && quoteMatches(rawBody,p.quote)) : [];
-        if (graph && rawRow && !rawRow.is_user && !rawRow.is_system && !s.partIndex && s.text.length<6000)
-            item=completeEncounter(graph,item,rawBody,{backfill:true});
+        // An explicitly approved unclosed-plan candidate is already bound
+        // to one stamped floor and swipe by planSources.
+        const confirmed=rawRow && approved?.floor===s.refs[0][0] && approved.stamp===floorStamp(rawRow) &&
+            approved.swipe===(rawRow.swipe_id??0);
+        const whole=rawRow && !rawRow.is_user && !rawRow.is_system
+            ? (confirmed ? approved.text : extractAssistantStoryText(rowData(rawRow).text,storyFilter,s.refs[0][0]).text) : '';
+        const rawBody=whole ? rawPartProse(s,rawRow,whole) : '';
+        const profiles=rawBody ? profileRows(item.profilePatches)
+            .filter(p=>typeof p.quote==='string' && p.quote.trim() && includesQuote(rawBody,p.quote)) : [];
+        if (graph && rawBody) item=completeEncounter(graph,item,rawBody,{backfill:true});
         item = routeSceneFacts(item,s.text,{archive:true});
         // Some compatible extractors reuse the inline "present" field. An
         // explicit archive roster (even []) wins. Both paths still require
@@ -135,7 +140,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 ? readTransAmCalendar(rowData(row).text, supplied)
                 : readTransAmCalendar(s.text, supplied))
             : normalizeStoryTime(supplied) || normalizeStoryTime(fallbackStoryTime);
-        const ids = new Map();
+        const ids = new Map(), ambiguousIds = new Set();
         const locate = archiveEvidenceLocator(s, chat);
         const evidenceFor = trackingEvidenceLocator(s, chat, locate);
         const tracking = new Map();
@@ -147,6 +152,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         for (const f of item.facts) {
             totalAttemptedFacts++;
             const localId = normalizeLocalFactId(f?.id);
+            if (ids.has(localId)) ambiguousIds.add(localId);
             if (!localId || ids.has(localId) || !f.content?.trim() || !f.quote?.trim() || !quoteMatches(s.text, f.quote)) {
                 skippedFacts++;
                 warnings.push(`source ${i}: skipped fact ${localId || '(unnamed)'} (missing or unmatched quote)`);
@@ -284,6 +290,13 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             }
         }
         const skippedCount = skippedFacts + skippedGrants;
+        // Only accept role metadata from a scoped assistant passage.
+        // A summary, a user row or an adjacent piece never supplies proof.
+        const roles = {};
+        if (rawBody) for (const key of ['roleStates','beliefs','relations']) {
+            const rows = remapRoleReferences(item[key],id=>ambiguousIds.has(id) ? null : ids.get(id));
+            if (rows.length) roles[key]=rows;
+        }
         const commitmentChanges = decodeCommitmentChanges(item, evidenceFor, tracking, ids);
         return {
             event: {
@@ -306,6 +319,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             },
             facts,
             epistemicGrants: grants,
+            ...roles,
             ...(profiles.length && {profilePatches:profiles,
                 profileOnlyReply:item.noNewFacts!==false && !item.facts.length && !rawGrants.length &&
                     !item.commitments?.length && !item.incompleteExtraction && !item.partialDelta}),

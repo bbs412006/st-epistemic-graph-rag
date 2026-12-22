@@ -715,7 +715,7 @@ const flowLabels = {
 const flowFields = {batches:'请求批数',prepare:'准备毫秒',cached:'缓存命中',joined:'合并复用',budget:'等待上限毫秒',remote:'接口返回毫秒',swipe:'候选',input:'用户字数',body:'正文字数',segment:'分片',parts:'共',facts:'事实',grants:'授权',
     prompt:'提示字数',output:'返回字数',thought:'思考 token',persona:'主角记忆',commitments:'约定变化',
     promiseMatch:'原约或时间地点不符',promiseEvidence:'约定知情依据不足',promiseQuote:'约定引文或行动不符',
-    fields:'字段数',visible:'可见',recalled:'召回',sources:'核验来源',profiles:'档案变化',people:'在场',relations:'关系变化',refused:'拒绝授权',rejectedFacts:'过滤事实',sceneFiltered:'略过场景描述',gaps:'缺项',tasks:'队列',attempt:'尝试次数',
+    fields:'字段数',visible:'可见',recalled:'召回',sources:'核验来源',profiles:'档案变化',states:'人物心境',beliefs:'知情判断',people:'在场',relations:'关系变化',refused:'拒绝授权',rejectedFacts:'过滤事实',sceneFiltered:'略过场景描述',gaps:'缺项',tasks:'队列',attempt:'尝试次数',
     http:'HTTP',seconds:'等待秒数',ms:'耗时毫秒',wait:'排队毫秒',revision:'版本',selected:'选入',calls:'接口次数',tokens:'输出token',limit:'上限'};
 const finishLabels={
     stop:'正常',STOP:'正常',length:'输出截断',max_output_tokens:'输出截断',MAX_TOKENS:'输出截断',max_tokens:'输出截断',

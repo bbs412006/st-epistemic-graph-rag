@@ -104,10 +104,10 @@ async function replay({hybrid=false,correctQuote=false,answers=null}={}) {
 
 test('P36 逐字获知与事实内伏笔规则只升级原厂内容',()=>{
     const sha = s => createHash('sha256').update(s).digest('hex');
-    assert.equal(sha(rule),'943ac50b6ece419af99e17d143b8f3d6d54e9e38aaeaf8cc79f1a3edc974d2d7');
+    assert.equal(sha(rule),'73f0be76d7d272ea49df0202c7d6b1970aa305a602ed02f157527f36a3931560');
     if (process.env.HARO_16018_PRESET) {
         const file=readFileSync(process.env.HARO_16018_PRESET);
-        assert.equal(sha(file),'89c25a836189709514f65dc8c054d9f3fdf63387b322bbeda56e4f1f28790223');
+        assert.equal(sha(file),'74a5daabd37eb393134f016e82169f4a3cb15244b21920c704ce7093373a6de1');
         assert.equal(JSON.parse(file).prompts.find(r=>r.identifier==='ta-haro-memory').content,rule);
     }
     assert.ok(rule.length<=1559);

@@ -40,7 +40,11 @@ import { startNpcRepair } from './npc_repair_task.js';
 import { currentRelations, listNpcThreads, personaDetails, relationView } from './persona_link.js';
 import { beginManualJob, finishManualJob, manualTask, notifyTurnWaiters, resetTurnQueue, rubyBusy } from './turn_lifecycle.js';
 import { consolidateChapters, syncNpcProfileFromLore } from './profile_tasks.js';
-import { floorIdentity } from './branch_sync.js';
+import { floorIdentity, selectedRoleReader } from './branch_sync.js';
+import { characterChronicle, characterVoice } from './character_chronicle.js';
+import { characterSheet } from './character_sheet.js';
+import { characterDisposition } from './role_states.js';
+import { identityTimeline } from './character_identity.js';
 import { bindLegacyVectors, reindexVectors } from './vector_tasks.js';
 import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
 import { buildExportFilename, exportGraphJson as exportGraphJsonImpl } from './graph_io.js';
@@ -823,6 +827,18 @@ export const wandActions = {
             elapsedMs: Math.round(Math.max(0, nowMs() - t0))
         };
     },
+    characterStory(npcId) {
+        const ctx = getContext();
+        if (!ctx?.chatId || ctx.chatId !== storeState.activeGraphChatId || !graph.npcs.has(npcId)) return null;
+        const floor = (ctx.chat?.length || 0) - 1;
+        const read=selectedRoleReader(ctx.chat);
+        return {
+            sheet:[...characterSheet(graph,npcId,floor), ...characterDisposition(graph,npcId,floor)],
+            timeline:characterChronicle(graph,npcId,floor),
+            identities:identityTimeline(graph,npcId,floor,read),
+            voice:characterVoice(graph,npcId,floor,read),
+        };
+    },
     inspectNpcProfileHistory(npcId) {
         const ctx = getContext();
         if (!ctx?.chatId || ctx.chatId !== storeState.activeGraphChatId || !graph.npcs.has(npcId)) return null;
@@ -1177,7 +1193,9 @@ export const wandActions = {
             if (!resolved) return false;
             const npcObj = graph.npcs.get(resolved);
             if (npcObj) {
-                npcObj.aliases = Array.isArray(aliases) ? [...new Set(aliases.map(a => String(a).trim()).filter(Boolean))] : [];
+                const next=Array.isArray(aliases) ? [...new Set(aliases.map(a => String(a).trim()).filter(Boolean))] : [];
+                for (const alias of Object.keys(npcObj.autoAliases || {})) if (!next.includes(alias)) delete npcObj.autoAliases[alias];
+                npcObj.aliases = next;
             }
             graph.setAbilities(resolved, Array.isArray(abilities) ? abilities : []);
             await persistCurrentGraph(chatId);
@@ -1303,11 +1321,12 @@ export const wandActions = {
     async exportUpgradeCopy() {
         const cid=currentChatId();
         if (!cid || storeState.activeGraphChatId!==cid || storeState.upgradeCopyChat!==cid) throw Error('当前聊天没有本机升级副本');
-        const before=await storage.upgradeCopy(cid,null,{read:true});
+        const recent=await storage.upgradeCopy(cid,null,{read:true,version:300});
+        const before=recent || await storage.upgradeCopy(cid,null,{read:true});
         if (!before || cid!==currentChatId() || storeState.activeGraphChatId!==cid) throw Error('聊天已变化，未导出');
         const old=new LongTermEpistemicGraph();
         old.deserialize(before);
-        return {filename:'Haro-before-2.1.0.json',json:exportGraphJsonImpl(old,{includeEmbeddings:false})};
+        return {filename:recent?'Haro-before-3.0.0.json':'Haro-before-2.1.0.json',json:exportGraphJsonImpl(old,{includeEmbeddings:false})};
     },
     exportGraphFile({ includeEmbeddings = false } = {}) {
         if (storeState.blockedGraphChat && storeState.blockedGraphChat===currentChatId())
@@ -1374,6 +1393,7 @@ export const wandActions = {
             const uid=getContext()?.chatMetadata?.epistemic_graph_uid;
             graph.deserialize({});
             if (!await persistCurrentGraph(chatId)) throw Error('清空未能保存，已保留原副本');
+            await storage.upgradeCopy?.(chatId,null,{remove:true,version:300});
             await storage.upgradeCopy?.(chatId,null,{remove:true});
             if (uid) await storage.recoveryPairs?.(chatId,uid,{remove:true});
             if (currentChatId()!==chatId) return;
