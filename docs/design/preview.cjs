@@ -45,6 +45,12 @@ async function sample() {
             document.querySelector('[data-action="showKnowledge"]').click();
             document.querySelector('[data-action="matrixFactInfo"][data-fact-id="closure"]').click();
         }
+        if (view === 'chronicle') {
+            for (const action of ['toggleNpcManage','toggleCharacterStory']) {
+                const button = document.querySelector('[data-action="'+action+'"]');
+                if (button.getAttribute('aria-expanded') !== 'true') click(action);
+            }
+        }
         if (view === 'persona') click('selectPersona');
         if (view === 'promises') {
             click('openFollowups');
@@ -87,7 +93,7 @@ body:has(.popup[open]) main{visibility:hidden}
     const html = shell.replace('<style>', () => intro+'<style>').replace('</body>', () => `
 <main><small>离线交互稿　v${version} · ${base}</small><h1>${title}</h1>
 <p>选择入口，或从面板顶栏切换页面。示例使用虚构人物，修改仅在本页生效。刷新即可重置。请勿输入真实凭据或导入私人存档。</p>
-<button data-view="memories">角色记忆</button><button data-view="persona">主角档案</button>
+<button data-view="memories">角色记忆</button><button data-view="chronicle">人物年表</button><button data-view="persona">主角档案</button>
 <button data-view="world">事实详情</button><button data-view="promises">约定与伏笔</button><button data-view="relations">关系图</button></main>
 <script type="module">
 const seedMemoryCards = ${seedMemoryCards};
@@ -217,6 +223,13 @@ async function verify(browser, output, width) {
         await click('[data-action="toggleQuickTheme"]');
         await snap('themes');
         await page.keyboard.press('Escape');
+        await click('[data-action="toggleNpcManage"]');
+        await click('[data-action="toggleCharacterStory"]');
+        const story=panel.locator('[data-wb=characterStory]');
+        await story.locator('li').first().waitFor();
+        await story.evaluate(el=>el.scrollIntoView({block:'start'}));
+        await snap('chronicle');
+        await click('[data-action="toggleNpcManage"]');
         await click('[data-action="selectPersona"]');
         const role = panel.locator('[data-role-field="role"]');
         await role.locator('.egm-role-value').filter({hasText:'渡口主管'}).waitFor();
