@@ -18,6 +18,8 @@ async function sample() {
     await seedMemoryCards({ evaluate: run => run() });
     const { g, u, ui, ctx } = window.story;
     ctx.extensionSettings['st-epistemic-graph-rag'].uiTheme = 'haro-blue';
+    g.updateNpcProfile('沈星',{identity:'驻港观察员',affiliation:'北港公会',appearance:'短发，常穿灰色外套',
+        health:'左手腕扭伤',items:'旧船票；档案室钥匙',publicTraits:'沉稳，熟悉航运记录'},{floor:41});
     const key = g.addCommitment({content:'归还借来的铜钥匙。', createdAtMsg:72, knowers:['沈星'], withNpcs:[u]});
     g.resolveCommitment(key.id, {status:'fulfilled',floor:79});
     const prose = '林舟正式接任渡口主管。';
@@ -45,11 +47,9 @@ async function sample() {
             document.querySelector('[data-action="showKnowledge"]').click();
             document.querySelector('[data-action="matrixFactInfo"][data-fact-id="closure"]').click();
         }
-        if (view === 'chronicle') {
-            for (const action of ['toggleNpcManage','toggleCharacterStory']) {
-                const button = document.querySelector('[data-action="'+action+'"]');
-                if (button.getAttribute('aria-expanded') !== 'true') click(action);
-            }
+        if (view === 'profile') {
+            if (document.querySelector('[data-wb="npcManageDrawer"]').dataset.open!=='true') click('toggleNpcManage');
+            document.querySelector('[data-wb="npcProfileCard"]').scrollIntoView({block:'start'});
         }
         if (view === 'persona') click('selectPersona');
         if (view === 'promises') {
@@ -81,7 +81,9 @@ body:has(.popup[open]) main{visibility:hidden}
     const files = git('ls-files', '--', ':(top,glob)*.js').split('\n');
     // During development a tracked module can import a new sibling before
     // it is staged. Follow just those imports and keep unrelated files out.
-    const bundled = new Set(files);
+    // A removed module can still be in the index before staging. Missing
+    // live imports are still caught by the dependency walk below.
+    const bundled = new Set(files.filter(file=>Object.hasOwn(modules,file)));
     for (const file of bundled) {
         const code = modules[file];
         assert.ok(code, 'Missing design module '+file);
@@ -93,7 +95,7 @@ body:has(.popup[open]) main{visibility:hidden}
     const html = shell.replace('<style>', () => intro+'<style>').replace('</body>', () => `
 <main><small>离线交互稿　v${version} · ${base}</small><h1>${title}</h1>
 <p>选择入口，或从面板顶栏切换页面。示例使用虚构人物，修改仅在本页生效。刷新即可重置。请勿输入真实凭据或导入私人存档。</p>
-<button data-view="memories">角色记忆</button><button data-view="chronicle">人物年表</button><button data-view="persona">主角档案</button>
+<button data-view="memories">角色记忆</button><button data-view="profile">角色档案</button><button data-view="persona">主角档案</button>
 <button data-view="world">事实详情</button><button data-view="promises">约定与伏笔</button><button data-view="relations">关系图</button></main>
 <script type="module">
 const seedMemoryCards = ${seedMemoryCards};
@@ -224,11 +226,12 @@ async function verify(browser, output, width) {
         await snap('themes');
         await page.keyboard.press('Escape');
         await click('[data-action="toggleNpcManage"]');
-        await click('[data-action="toggleCharacterStory"]');
-        const story=panel.locator('[data-wb=characterStory]');
-        await story.locator('li').first().waitFor();
-        await story.evaluate(el=>el.scrollIntoView({block:'start'}));
-        await snap('chronicle');
+        const card=panel.locator('[data-wb=npcProfileCard]');
+        await card.waitFor();
+        assert.equal(await card.locator('[data-profile-field]').count(),9);
+        assert.equal(await card.locator('[data-profile-field=affiliation]').inputValue(),'北港公会');
+        await card.evaluate(el=>el.scrollIntoView({block:'start'}));
+        await snap('profile');
         await click('[data-action="toggleNpcManage"]');
         await click('[data-action="selectPersona"]');
         const role = panel.locator('[data-role-field="role"]');
