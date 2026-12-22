@@ -14,6 +14,7 @@ import { knowledgeStatus, knowledgeView } from './knowledge_view.js';
 import { floorStamp } from './floor_source.js';
 import * as identityRegistry from './identity_registry.js';
 import * as worldVisibility from './world_visibility.js';
+import { applyStoryProfiles, repairStoryRoles } from './story_roles.js';
 import * as roleProfiles from './role_profiles.js';
 import * as factEditor from './fact_editor.js';
 import * as stateHistory from './state_history.js';
@@ -370,6 +371,8 @@ export class LongTermEpistemicGraph {
     formatNpcProfileText(...args) { return roleProfiles.formatNpcProfileText(this, ...args); }
     updateNpcProfile(...args) { return roleProfiles.updateNpcProfile(this, ...args); }
     retractProfileSources(events) { return roleProfiles.retractProfileSources(this,events); }
+    repairStoryRoles(read, floor) { return repairStoryRoles(this,read,floor); }
+    applyStoryProfiles(options) { return applyStoryProfiles(this,options); }
     projectProfileChanges(...args) { return roleProfiles.projectProfileChanges(this, ...args); }
     rollbackProfileAtFloor(floorIndex) { return roleProfiles.rollbackProfileAtFloor(this, floorIndex); }
     rollbackProfileFromFloor(minFloor) { return roleProfiles.rollbackProfileFromFloor(this, minFloor); }

@@ -534,6 +534,19 @@ export const wandActions = {
                 if (!edge || edge.forgotten || edge.distortedContent || edge.learnedAtMsg > fact.messageId) unauthorizedSecretCount++;
             }
         }
+        let emptyReason='';
+        if (!items.length && resolved) {
+            let seen=false, mentioned=false, rejected=false;
+            for (const e of graph.events.values()) {
+                if (e.sourceDeleted || e.backfill?.sourceDeleted || e.npcRepair?.sourceDeleted) continue;
+                if (e.rejectedPairs?.some(p=>p.npcId===resolved)) { rejected=true; break; }
+                if (e.participants?.includes(resolved)) seen=true;
+                if (e.trackedNpcs?.includes(resolved)) mentioned=true;
+            }
+            emptyReason=rejected?'有获知引文未通过核验，可在日志中查看原因。':
+                seen?'已有出场记录，暂未核实本人亲历、目击或听闻的事件。':
+                mentioned?'正文曾提到这个角色，暂未找到本人获知事件的证据。':'暂无已核实的角色记忆。';
+        }
         const aliasInfo = typeof graph.inspectNpcAliases === 'function'
             ? graph.inspectNpcAliases(resolved)
             : { aliasMeta: [], aliasCandidates: [] };
@@ -551,6 +564,7 @@ export const wandActions = {
             commitments: typeof graph.listCommitments === 'function' ? graph.listCommitments({ npcId: resolved }) : [],
             chapters: typeof graph.getNpcChapters === 'function' ? graph.getNpcChapters(resolved) : [],
             items,
+            ...(emptyReason && {emptyReason}),
             ...(!forMemoryList && { unauthorizedSecretCount })
         };
     },

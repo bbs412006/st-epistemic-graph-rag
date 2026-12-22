@@ -1,3 +1,4 @@
+import { completeEncounter, profileRows } from './story_roles.js';
 import { routeSceneFacts } from './fact_policy.js';
 // Decode one batch against its supplied evidence without publishing graph changes.
 import { includesQuote, findQuoteSpan } from './quote_match.js';
@@ -112,6 +113,13 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         if (!item || typeof item !== 'object' || !Array.isArray(item.facts)) throw Error('来源格式错误，当前批未保存');
         if (item.grants != null && !Array.isArray(item.grants)) throw Error('来源格式错误，当前批未保存');
         if (item.participants != null && !Array.isArray(item.participants)) throw Error('来源格式错误，当前批未保存');
+        const rawRow=!s.book && s.refs?.length===1 ? chat?.[s.refs[0][0]] : null;
+        const prefix=(rawRow?.name || 'assistant')+'：';
+        const rawBody=s.text.startsWith(prefix) ? s.text.slice(prefix.length) : s.text;
+        const profiles=rawRow && !rawRow.is_user && !rawRow.is_system
+            ? profileRows(item.profilePatches).filter(p=>typeof p.quote==='string' && p.quote.trim() && quoteMatches(rawBody,p.quote)) : [];
+        if (graph && rawRow && !rawRow.is_user && !rawRow.is_system && !s.partIndex && s.text.length<6000)
+            item=completeEncounter(graph,item,rawBody,{backfill:true});
         item = routeSceneFacts(item,s.text,{archive:true});
         // Some compatible extractors reuse the inline "present" field. An
         // explicit archive roster (even []) wins. Both paths still require
@@ -298,6 +306,9 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             },
             facts,
             epistemicGrants: grants,
+            ...(profiles.length && {profilePatches:profiles,
+                profileOnlyReply:item.noNewFacts!==false && !item.facts.length && !rawGrants.length &&
+                    !item.commitments?.length && !item.incompleteExtraction && !item.partialDelta}),
             ...(commitmentChanges.length && { commitmentChanges }),
             ...(aliasSuggestions.length ? { aliasSuggestions } : {}),
             skipped: skippedCount,

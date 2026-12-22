@@ -8,7 +8,7 @@ import { recordMemoryOp, setMemoryProgress, traceFlow } from './diagnostics.js';
 import { bindCurrentPersona, personaStamp } from './turn_source.js';
 import { getContext } from '../../../extensions.js';
 import { detectTransAmPresence } from './transam_bridge.js';
-import { reconcileFloors, unreportedDeletion } from './branch_sync.js';
+import { reconcileFloors, unreportedDeletion, repairSelectedRoles } from './branch_sync.js';
 import { embedder, graph } from './runtime_session.js';
 import { ensureChatGraphSynced } from './graph_sync.js';
 import { beginManualJob, finishManualJob, rubyBusy } from './turn_lifecycle.js';
@@ -20,6 +20,7 @@ import { refreshMemoryPanel } from './memory_panel.js';
 import { drainDeferredAutoJudge } from './judge_queue.js';
 import { readBackfillBook, inspectBackfillSources } from './backfill_inspection.js';
 import { stageBackfill } from './backfill_stage.js';
+import { supplementBackfillProfiles } from './profile_tasks.js';
 import { createBackfillRequests } from './backfill_requests.js';
 
 export function stopMemoryJob() {
@@ -119,7 +120,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
     let replacementPlan, replacementBatch;
     const bookSignature = sources => JSON.stringify(sources.filter(s => s.book).map(s => [s.key, s.stamp]));
     let emptyCount = 0, partialCount = 0, noFactsCount = 0;
-    let skippedRefusedCount = 0;
+    let skippedRefusedCount = 0, profileUpdatedCount = 0, restoredGrants = 0;
     const requests = createBackfillRequests(ctx,s,{controller,active,abortErr,setProgress});
     const job = beginManualJob('backfill',{ stop: false, chatId, controller });
     try {
@@ -147,7 +148,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             );
             const batch = requests.select(eligible,index);
             if (!batch.length && !obsolete.size && !replacementItems.size) {
-                if (!approved && !sources.length && completed === 0 && !onlyBook && archiveState.lastBackfillDiagnostics?.skippedFloors?.length) {
+                if (!approved && !sources.length && completed === 0 && !graph.npcs.size && !onlyBook && archiveState.lastBackfillDiagnostics?.skippedFloors?.length) {
                     const liveSettings = getSettings();
                     const tailReserve = Number(liveSettings.recentWindowSize) || 16;
                     setProgress(formatEmptySmartBackfillMessage({ tailReserve, diagnostics: archiveState.lastBackfillDiagnostics }));
@@ -221,6 +222,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             if (pruneCoveredSilentFailures(graph, getContext(), chatId)) scheduleRecovery();
             for (const { event } of decoded) attemptedKeys.add(backfillAttemptId(verifiedByKey.get(event.id)));
             completed += confirmed;
+            profileUpdatedCount+=changes.profiles;
             noFactsCount += quiet;
             emptyCount += empty;
             partialCount += partial;
@@ -232,6 +234,27 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 replacementBatch = undefined;
             }
             if (!approved) await syncGhostHiddenFloors(getContext());
+        }
+        // Keep the verified extraction plan identical to the preview. Then
+        // fill holes on settled old floors in one detached transaction.
+        if (mode==='gap' && !approved && active() && graph.npcs.size) {
+            const checkpoint=captureBackfillBatch(getContext(),active);
+            const copy=await detachedBackfillGraph(checkpoint);
+            const repaired=repairSelectedRoles(copy,getContext());
+            let updated=repaired.profiles;
+            if (getSettings().autoSeedProfileFromLore!==false) {
+                const additions=await supplementBackfillProfiles(copy,getContext(),controller?.signal);
+                if (getSettings().autoSeedProfileFromLore!==false && active()) {
+                    for (const {id,floor,originEvent,patch} of additions) {
+                        if (copy.updateNpcProfile(id,patch,{floor,originEvent,source:'lorebook',onlyEmpty:true}).changed) updated++;
+                    }
+                }
+            }
+            if ((updated || repaired.grants) && active()) {
+                await saveBackfill(checkpoint,copy);
+                profileUpdatedCount+=updated;
+                restoredGrants+=repaired.grants;
+            }
         }
         if (!job.stop && (!active() || epoch !== storeState.sessionEpoch) && samePreview() && route===buildRoute())
             throw Error('聊天已切换，回填已停止');
@@ -257,20 +280,22 @@ export async function startBackfill(mode = 'gap', approved = null) {
         ].filter(Boolean);
         const summary = `已核验 ${completed + noFactsCount} 个来源` +
             (noFactsCount ? `，其中 ${noFactsCount} 个确认无新增事实` : '') +
+            (restoredGrants ? ' · 补回知情 '+restoredGrants+' 条' : '') +
+            (profileUpdatedCount ? ' · 档案更新 '+profileUpdatedCount+' 项' : '') +
             (details.length ? '，' + details.join('，') + '，可再次补缺' : '');
         setProgress(onlyBook && !bookName ? '当前聊天没有绑定大总结世界书，可选择智能补缺' : '回填结束，' + summary);
-        if (completed || noFactsCount || details.length) {
-            traceFlow('backfillDone',approved?.floor ?? -1,{sources:completed+noFactsCount,gaps:partialCount+skippedRefusedCount+emptyCount},
+        if (completed || noFactsCount || details.length || profileUpdatedCount || restoredGrants) {
+            traceFlow('backfillDone',approved?.floor ?? -1,{sources:completed+noFactsCount,profiles:profileUpdatedCount,grants:restoredGrants,gaps:partialCount+skippedRefusedCount+emptyCount},
                 !!(partialCount+skippedRefusedCount+emptyCount),chatId);
             recordMemoryOp(chatId, {
                 opType: 'backfill',
                 title: approved ? '候选正文补提完成' : `老存档回填完成（${mode}）`,
                 ...(approved && {floor:approved.floor}),
                 summary: summary + finalSkipSuffix,
-                stats: { mode, completed, noFactsCount, emptyCount, partialCount, skippedRefusedCount, aborted: false }
+                stats: { mode, completed, profileUpdatedCount, restoredGrants, noFactsCount, emptyCount, partialCount, skippedRefusedCount, aborted: false }
             });
         }
-        return { succeeded: true, aborted: false, completed, noFactsCount, emptyCount, partialCount, skippedRefusedCount, remainingSources: lastPlannedCount };
+        return { succeeded: true, aborted: false, completed, ...(profileUpdatedCount && {profileUpdatedCount}), ...(restoredGrants && {restoredGrants}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, remainingSources: lastPlannedCount };
     } catch (e) {
         if (job.stop) {
             setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');

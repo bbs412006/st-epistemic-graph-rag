@@ -33,7 +33,36 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         preservedCoreByContent.add(`${fact.eventId}::${String(fact.content || '').trim()}`);
     }
     retireBackfillEvents(staged, obsolete);
-    let confirmed = 0, partial = 0, empty = 0, quiet = 0;
+    let confirmed = 0, partial = 0, empty = 0, quiet = 0, profiles = 0;
+    // Prove fields against the selected raw source, never a recap or a
+    // neighbouring chunk. A profile-only item is valid without new facts.
+    function project(item,source,event,facts) {
+        const floor=event.messageId, row=rows[floor];
+        if (source.book || source.refs?.length!==1 || !row || row.is_user || row.is_system) return 0;
+        const full=approved?.text || turnEvidence(rowData(row).text,floor).prose;
+        if (!full) return 0;
+        const prefix=(row.name || 'assistant')+'：';
+        const part=source.text.startsWith(prefix)?source.text.slice(prefix.length):source.text;
+        if (!part || !full.includes(part)) return 0;
+        // Keep full sentence boundaries around a matching chunk. A piece
+        // starting halfway through a denial must not become an assertion.
+        const offset=full.indexOf(part);
+        // An adjacent chunk cannot supply a profile or complete a clipped
+        // conditional. Keep only sentences whose boundaries are in this part.
+        let prose=part;
+        if (offset>0 && !/[。！？!\n]/u.test(full[offset-1])) {
+            const i=prose.search(/[。！？!\n]/u);
+            if (i<0) return 0;
+            prose=prose.slice(i+1);
+        }
+        if (offset+part.length<full.length) prose=prose.replace(/[^。！？!\n]+$/u,'');
+        const roster=item.event.participants || [];
+        const explicit=staged.applyStoryProfiles({
+            floor,prose,roster,patches:item.profilePatches,originEvent:event.id
+        });
+        const count=facts.length ? staged.projectProfileChanges(facts,floor,prose,explicit,event.id) : 0;
+        return explicit.length+count;
+    }
     for (const item of decoded) {
         const id = item.event.id;
         const source = sources.get(id);
@@ -46,9 +75,19 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             if (!source.book && (!prior || prior.attemptOnly || prior.sourceDeleted)) {
                 if (prior?.sourceDeleted) retireBackfillEvents(staged, new Set([id]));
                 const receipt = item.event.backfill;
+                if (!item.skippedCount && (receipt.noNewFacts || item.profilePatches?.length)) {
+                    for (const name of new Set([...item.event.participants,...(item.event.trackedNpcs||[])])) {
+                        if (item.event.trackedNpcs?.length && !item.event.trackedNpcs.includes(name)) continue;
+                        if (item.event.trackedNpcs?.includes(name)) staged.ensureNpc(name);
+                    }
+                    const added=project(item,source,item.event,[]);
+                    profiles+=added;
+                    if (added && item.profileOnlyReply) receipt.noNewFacts=true;
+                }
                 if (receipt.noNewFacts) quiet++;
                 else { receipt.attemptOnly = true; empty++; }
-                staged.events.set(id, { id, messageId: item.event.messageId, backfill: receipt });
+                staged.events.set(id, { id, messageId: item.event.messageId, backfill: receipt,
+                    participants:item.event.participants.filter(name=>staged.npcs.has(name)) });
             } else empty++;
             continue;
         }
@@ -94,10 +133,9 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             if (row && !row.is_user && !row.is_system) local = staged.reconcileAttribution(
                 () => approved?.text || turnEvidence(rowData(row).text, floor).prose, { floor, audit: false });
         }
+        const changes=project(item,source,merged.event,!refusedCount && !item.skippedCount ? merged.facts : []);
+        profiles+=changes;
         if (!receipt.book && !refusedCount && !item.skippedCount) {
-            const floor=merged.event.messageId, original=rows[floor];
-            if (original && !original.is_user && !original.is_system)
-                staged.projectProfileChanges(merged.facts,floor,approved?.text || turnEvidence(rowData(original).text,floor).prose,[],id);
             if (staged.personas.size && buildFloorCoverageIndex(staged).profileEvents.has(id)) {
                 receipt.profileOnly=true;
                 receipt.archiveComplete=false;
@@ -119,9 +157,9 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             confirmed++;
         } else {
             partial++;
-            if (previous) staged.deserialize(previous);
+            if (previous) { staged.deserialize(previous); profiles-=changes; }
             else if (retrySpans) Object.assign(receipt,{retrySpans,retryTextStamp});
         }
     }
-    return {vectorIds,confirmed,partial,empty,quiet};
+    return {vectorIds,confirmed,partial,empty,quiet,profiles};
 }

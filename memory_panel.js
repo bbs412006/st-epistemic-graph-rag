@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '2.6.0';
+const PANEL_VERSION = '2.6.1';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -2836,9 +2836,12 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             const pieces = [];
             if (profile.role) pieces.push(profile.role);
             if (profile.status) pieces.push(profile.status);
+            if (!pieces.length && profile.appearance) pieces.push(profile.appearance);
+            if (!pieces.length && profile.publicTraits) pieces.push(profile.publicTraits);
+            if (!pieces.length && profile.privateTraits) pieces.push('已记录私密信息');
             if (aliases.length) pieces.push('别名 ' + aliases.join('、'));
             if (abilities.length) pieces.push('专长 ' + abilities.join('、'));
-            compactSub.textContent = pieces.length ? pieces.join(' · ') : '暂无档案，点「管理」填写';
+            compactSub.textContent = pieces.length ? pieces.join(' · ') : '暂未找到可核实的档案信息';
         }
         renderProfileEditor(panel, profile, inspector.chatId || '', selectedNpcId);
         const loreState=panel.querySelector('[data-wb="loreState"]');
@@ -3009,7 +3012,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
           <button type="button" class="menu_button egm-btn-sm" data-action="memoryPage" data-step="1" ${memoryPage + 1 === pages ? 'disabled' : ''}>下一页</button>`;
     });
     if (!rawItems.length) {
-        listNode.innerHTML = '<div class="egm-empty">该角色暂无已登记的主观认知记忆。</div>';
+        listNode.innerHTML = '<div class="egm-empty">'+escapeHtml(inspected?.emptyReason || '暂无已核实的角色记忆。')+'</div>';
         return;
     }
     if (!items.length) {

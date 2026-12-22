@@ -2,9 +2,7 @@
 // never award knowledge, enable a private viewpoint or modify the host card.
 import {explicitUserAttitude} from './persona_link.js';
 import {stripPrivatePanels} from './transam_bridge.js';
-import { findQuoteSpan, includesQuote } from './quote_match.js';
 import { rowData } from './floor_source.js';
-import {uncertainRoleEvidence} from './role_engine.js';
 
 export function applyTurnRoles(targetGraph,messageId,{
     payload,normalizedFacts,sourceText,turnEvidence,player,rawChat,deltaContext,isFilteredCardTitle,
@@ -12,40 +10,11 @@ export function applyTurnRoles(targetGraph,messageId,{
     const protagonistId=targetGraph.personaIdAtFloor?.(messageId);
     const protagonist=targetGraph.personas?.get(protagonistId);
     const asPersona=name=>targetGraph.resolvePersonaId?.(name,messageId);
-    let profileUpdatedCount = 0;
-    const rawProfilePatches = Array.isArray(payload.profilePatches)
-        ? payload.profilePatches
-        : (payload.profilePatches && typeof payload.profilePatches === 'object'
-            ? Object.entries(payload.profilePatches).map(([npc, patch]) => ({ npc, ...(patch || {}) }))
-            : []);
-    const acceptedProfiles=[];
-    const profileProse=sourceText && (normalizedFacts.length || rawProfilePatches.length)
-        ? turnEvidence(sourceText,messageId).prose : '';
-    if (rawProfilePatches.length && typeof targetGraph.updateNpcProfile === 'function') {
-        for (const item of rawProfilePatches) {
-            if (!item || typeof item !== 'object') continue;
-            const rawOwner = String(item.npc || item.npcId || item.name || '').trim();
-            if (!rawOwner || asPersona(rawOwner) || isFilteredCardTitle(rawOwner)) continue;
-            const resolvedOwner = targetGraph.resolveNpcId(rawOwner, { contextNpcs: deltaContext });
-            if (!targetGraph.npcs.has(resolvedOwner)) continue;
-            if (item.quote!=null) {
-                const quote=typeof item.quote==='string'?item.quote.trim():'';
-                const owner=targetGraph.npcs.get(resolvedOwner);
-                const span=quote?findQuoteSpan(profileProse,quote):null;
-                const matched=span?.matched||'';
-                if (!span || ![owner.name,rawOwner].some(name=>name&&includesQuote(matched,name)) ||
-                    uncertainRoleEvidence(matched)) continue;
-            }
-            acceptedProfiles.push(item);
-            const res = targetGraph.updateNpcProfile(resolvedOwner, item, {
-                floor: messageId,
-                source: 'story',
-                recordRevision: true,
-                allowAbilities: false
-            });
-            if (res?.changed) profileUpdatedCount++;
-        }
-    }
+    const profileProse=sourceText ? turnEvidence(sourceText,messageId).prose : '';
+    const acceptedProfiles=targetGraph.applyStoryProfiles({
+        floor:messageId,prose:profileProse,roster:deltaContext,patches:payload.profilePatches,skip:isFilteredCardTitle
+    });
+    let profileUpdatedCount=acceptedProfiles.length;
     if (normalizedFacts.length && targetGraph.projectProfileChanges && sourceText) {
         profileUpdatedCount += targetGraph.projectProfileChanges(normalizedFacts,messageId,
             profileProse,acceptedProfiles);

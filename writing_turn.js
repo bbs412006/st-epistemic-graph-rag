@@ -463,7 +463,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                 compactLines.push(`- "${activeNpc}" 是卡名，禁止写入 present/grants。`);
             }
             compactLines.push('- 可选 roleStates:[{"npcId":"沈星","kind":"goal","content":"沈星决定找回信件。"}]。仅逐字照录本段正文以在场本人姓名开头的明确心境整句，限 goal/motivation/concern/question/intent/concealment/emotion。勿补写心理，勿用心声、猜测或盲区真相。');
-            compactLines.push('- 伤势痊愈、职务或物品位置变化用 facts[].state 沿用实体和字段，填新值及 supersedesFactId。档案仅填变动项及 quote 原句。本人确知需另给 grants，旁人不知情勿合写。回忆、传言、假设勿改现状。');
+            compactLines.push('- 伤势痊愈、职务或物品位置变化用 facts[].state 沿用实体和字段，填新值及 supersedesFactId。profilePatches 填首次明确或有变化的身份、外貌、处境、性格，附具名 quote 原句，值摘原词，未知略。逐人核对亲历、接收和目击，确知者各给 grants，旁人不知情勿合写。回忆、传言、假设勿改现状。');
             if (graph.activePersonaId) compactLines.push('- 主角用 user，持久变化写 facts[].state 并附 quote。只给 NPC 授权。主角主动关系只据用户原话。');
             if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}（若出现稳定专属昵称/代号可在可选字段 aliases:{"真名":["昵称"]} 中记录，勿填大叔/老板/先生等通用称谓）。`);
             if (hasArchivedNpcs) compactLines.push('- 非必要勿输出花名册；已移入背景的角色除非本轮明确重新登场，否则不要写入 present/grants。');

@@ -229,7 +229,8 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
         });
         return {ok:false,reason:entries.incomplete?'lore_unavailable':'no_lore_match'};
     }
-    if (!force && !entries.incomplete && npc.profile?.loreSeeded && npc.profile?.loreEntryHash === match.hash) {
+    if (!force && !entries.incomplete && npc.profile?.loreSeeded && npc.profile?.loreEntryHash === match.hash &&
+        graph.formatNpcProfileText(resolved).hasAny) {
         traceFlow('unchanged',floorIndex);
         return { ok: true, skipped: true, reason: 'already_seeded' };
     }
@@ -280,11 +281,20 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
             log('副 API 对齐世界书档案失败，回退本地启发式提取:', err?.message || err);
         }
     }
+    // Empty strings are a valid model response shape but cannot complete
+    // an NPC file. Keep real fields and salvage labeled book values locally.
+    const fields=['role','appearance','status','publicTraits','privateTraits'];
+    const emptyReply=extracted && !fields.some(key=>extracted[key]);
     const partial = entries.incomplete || (canUseSubApi && !extracted);
     if (!extracted) {
         if (partial) traceFlow('fallback',floorIndex,{},true);
         extracted = heuristicExtractProfileFromLore(npc.name || resolved, resolvedLoreText);
     }
+    if (canUseSubApi && extracted) {
+        const local=heuristicExtractProfileFromLore(npc.name || resolved,resolvedLoreText);
+        for (const k of ['role','appearance','publicTraits']) if (!extracted[k] && local[k]) extracted[k]=local[k];
+    }
+    const hasProfile=fields.some(k=>extracted?.[k]);
     if (extracted && (loreUserName || loreCharName)) {
         for (const field of ['role', 'appearance', 'status', 'publicTraits', 'privateTraits']) {
             if (typeof extracted[field] === 'string' && extracted[field]) {
@@ -327,8 +337,8 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
             allowAbilities: true,
             addAliases: extracted.aliases || [],
             addAbilities: extracted.abilities || [],
-            loreSeeded: !partial,
-            loreStatus:partial?'partial':canUseSubApi?'ready':'local',
+            loreSeeded: !partial && hasProfile,
+            loreStatus:partial || !hasProfile?'partial':canUseSubApi && !emptyReply?'ready':'local',
             loreEntryHash: match.hash
         });
         if (upd.preservedFields?.length) traceFlow('protected',floorIndex,{fields:upd.preservedFields.length});
@@ -443,4 +453,52 @@ export function enqueueNpcLoreProfileSync(chatId, npcIds = [], floorIndex = null
     const bound={route:analysisRoute(),...options};
     queueTurnTask(chatId, 'profiles', signal => runTurnProfiles(chatId, npcIds, floorIndex, bound, signal),
         options.refusedGrants?.length ? 0:1,null,floorIndex);
+}
+
+// Smart backfill reads the character book once, locally. Only copy labeled,
+// stable public fields to characters with a proven raw appearance. Analysis
+// can still refresh these provisional values the next time the NPC appears.
+export async function supplementBackfillProfiles(target,ctx,signal) {
+    if (typeof collectCharacterLoreEntries!=='function' || signal?.aborted) return [];
+    const first=new Map(), filter=currentStoryFilter();
+    for (const e of target.events.values()) {
+        if (!e.participants?.length || e.sourceDeleted || e.npcRepair || e.backfill?.book || e.backfill?.sourceDeleted ||
+            e.backfill?.attemptOnly || e.backfill?.confirmedBody || e.partialDelta || e.incompleteExtraction) continue;
+        const floor=e.messageId, row=ctx.chat?.[floor];
+        const stamp=e.floorStamp || e.backfill?.refs?.find(([i])=>i===floor)?.[1];
+        if (!row || row.is_user || row.is_system || !stamp || (e.swipe??e.backfill?.swipe??0)!==(row.swipe_id??0)) continue;
+        let body;
+        for (const id of e.participants) {
+            const n=target.npcs.get(id);
+            if (!n || target.isNpcArchived(id) || target.findExcludedNpc(id) || target.isPersonaReference(id) ||
+                (first.get(id)?.floor??Infinity)<=floor) continue;
+            const p=target.getNpcProfile(id);
+            if (p.role && p.appearance && p.publicTraits) continue;
+            if (body===undefined) body=stamp===floorStamp(row) ? turnEvidence(rowData(row).text,floor,filter).prose : '';
+            if (body && n.name?.length>=2 && body.includes(n.name)) first.set(id,{id,floor,originEvent:e.backfill?e.id:null});
+        }
+    }
+    if (!first.size) return [];
+    let entries;
+    try {
+        entries=await boundedTurnWait(collectCharacterLoreEntries(ctx,{excludeBooks:[summaryBook(ctx)]}),20000,signal);
+    } catch { return []; }
+    if (!entries?.length || entries.incomplete || signal?.aborted) return [];
+    const result=[];
+    for(const record of first.values()) {
+        const n=target.npcs.get(record.id);
+        if (!n) continue;
+        const match=matchLoreEntriesForNpc(entries,n.name,n.aliases);
+        if (!match.matched.length) continue;
+        const resolved=resolveLorePlaceholders(match.combinedText,{userName:ctx.name1,
+            charName:looksLikeCardTitleLabel(ctx.name2)?'':ctx.name2});
+        const local=heuristicExtractProfileFromLore(n.name,resolved);
+        const patch={};
+        const p=target.getNpcProfile(record.id);
+        for (const k of ['role','appearance','publicTraits']) {
+            if (!p[k] && !p.protectedFields.includes(k) && local[k]) patch[k]=local[k];
+        }
+        if (Object.keys(patch).length) result.push({...record,patch});
+    }
+    return result;
 }

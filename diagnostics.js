@@ -97,6 +97,7 @@ export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时�
             if (evidence.profiles) parts.push('主角档案 '+evidence.profiles+' 条');
             if (evidence.gap) parts.push('获知证据不足，保留原楼');
         }
+        if (report.directProofs) parts.push('按原句补核知情 '+report.directProofs+' 条');
         if (report.sceneFiltered) parts.push('已略过场景描述 '+report.sceneFiltered+' 条');
         if (report.unboundThreads) parts.push('未绑定伏笔 '+report.unboundThreads+' 条，目标或引文不明确');
         if (report.partial) parts.push('提取不完整，见接口诊断');

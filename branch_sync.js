@@ -266,8 +266,25 @@ function restoredDeletionPlan(stamps, current) {
     return null;
 }
 
+// A profile check has the same branch and privacy boundary on load and
+// manual smart backfill. Never use the unfiltered text as a fallback.
+export function repairSelectedRoles(target,ctx,floor=null) {
+    const filter=currentStoryFilter();
+    return target.repairStoryRoles(event=>{
+        const at=event.messageId, row=ctx.chat?.[at];
+        if (!row || row.is_user || row.is_system || (event.swipe??event.backfill?.swipe??0)!==(row.swipe_id??0)) return '';
+        const stamp=event.floorStamp || event.backfill?.refs?.find(([idx])=>idx===at)?.[1];
+        if (!stamp || stamp!==floorStamp(row)) return '';
+        if (event.userStamp!=null) {
+            const prev=pairedPlayer(ctx.chat[at-1]);
+            if (event.userStamp!==prev.userStamp || (event.userSwipe!=null && event.userSwipe!==prev.userSwipe)) return '';
+        }
+        return turnEvidence(rowData(row).text,at,filter).prose;
+    },floor);
+}
+
 export function reconcileAttributionInChat(ctx, floor = null) {
-    if (!ctx?.chat?.length || !graph.facts.size || browsingOpening(ctx.chat)) return false;
+    if (!ctx?.chat?.length || !graph.events.size || browsingOpening(ctx.chat)) return false;
     const filter = currentStoryFilter();
     // v2.0.1 wrote false for both untouched and explicitly disabled rows.
     // A matching author cancellation still in local history takes precedence.
@@ -284,10 +301,14 @@ export function reconcileAttributionInChat(ctx, floor = null) {
         if (expected && expected !== floorStamp(row)) return '';
         return turnEvidence(rowData(row).text, idx, filter).prose;
     }, { floor, disabled });
+    const roles=repairSelectedRoles(graph,ctx,floor);
+    if (roles.profiles) result.profiles=roles.profiles;
+    result.repaired+=roles.grants;
     if (!Object.values(result).some(Boolean)) return false;
     recordMemoryOp(ctx.chatId, {
         opType: 'narrator_bg', title: '本地核验事实归属',
         summary: '纠正目击 ' + result.corrected + ' 条 · 补回亲历 ' + result.repaired + ' 条 · 启用世界背景 ' + result.activated + ' 条' +
+            (result.profiles ? ' · 补齐人物档案 ' + result.profiles + ' 项' : '') +
             (result.verified ? ' · 核实公共状态 ' + result.verified + ' 条' : '') +
             (result.preserved ? ' · 保留手动停用 ' + result.preserved + ' 条' : '')
     });

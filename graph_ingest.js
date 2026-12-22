@@ -1,3 +1,4 @@
+import { completeEncounter } from './story_roles.js';
 import { routeSceneFacts } from './fact_policy.js';
 import { previousStorage } from './turn_proofs.js';
 import { explicitLie, soloAction } from './action_evidence.js';
@@ -46,6 +47,17 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     const asPersona = name => targetGraph.resolvePersonaId?.(name, messageId);
     // Filter only after resolving all local IDs and checking the selected
     // prose. Continue and legacy operations may refer back across segments.
+    const single=options.personaParts?.[0];
+    const originalGrants=payload.grants?.length || 0;
+    if (!options.segments && !options.operations?.length && !options.truncated && !options.partialDelta &&
+        options.sourceText && Array.isArray(payload.facts)) {
+        const body=single?.evidence ?? turnEvidence(options.sourceText,messageId).prose;
+        const completed=completeEncounter(targetGraph,payload,body,{cardTitle:looksLikeCardTitleLabel(options.cardTitle)?options.cardTitle:''});
+        if (completed!==payload) {
+            payload=completed;
+            if (single) options={...options,personaParts:[{...single,payload}]};
+        }
+    }
     const original=payload;
     if (!options.segments && !options.operations?.length && !options.truncated && !options.partialDelta &&
         payload.facts?.length && options.sourceText) {
@@ -422,6 +434,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     if (options.report && typeof options.report === 'object') {
         const unbound=(options.personaParts || [{payload}]).reduce((sum,p)=>sum+(Number.isSafeInteger(p.payload?.unboundThreads)?p.payload.unboundThreads:0),0);
         if (unbound>0) options.report.unboundThreads=unbound;
+        if (payload.grants?.length>originalGrants) options.report.directProofs=payload.grants.length-originalGrants;
         if (routed) options.report.sceneFiltered=original.facts.length-rawFacts.length;
         options.report.noNewFacts = noNewFacts;
         // A rejected sibling does not license replacing already verified

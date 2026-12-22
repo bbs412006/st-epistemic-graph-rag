@@ -123,18 +123,19 @@ export async function startNpcRepair(npcId, mode='smart') {
             const applied=await applyNpcRepair(staged,target,decoded);
             if(!active())break;
             checkpoint.check();
-            if(applied.added || applied.reused) await saveBackfill(checkpoint,staged);
+            if(applied.added || applied.reused || applied.profiles) await saveBackfill(checkpoint,staged);
+            if (applied.profiles) total.profiles=(total.profiles||0)+applied.profiles;
             for(const key of ['added','reused','duplicates','rejected'])total[key]+=applied[key];
             total.scanned+=batch.length;
             if(active()&&panelState.mounted)uiHooks.updateStatus();
         }
         if (!active() && !job.stop) throw Error('人物补缺来源或接口已变化，请重新核对');
-        progress('「'+target+'」'+(job.stop?'已停止':'补缺完成')+' · 扫描 '+total.scanned+'/'+total.sources+' · 新增 '+total.added+' · 补授 '+total.reused+' · 跳过重复 '+total.duplicates+' · 依据不足 '+total.rejected);
+        progress('「'+target+'」'+(job.stop?'已停止':'补缺完成')+' · 扫描 '+total.scanned+'/'+total.sources+' · 新增 '+total.added+' · 补授 '+total.reused+(total.profiles?' · 档案补充 '+total.profiles+' 项':'')+' · 跳过重复 '+total.duplicates+' · 依据不足 '+total.rejected);
         if (total.scanned > 0) {
             recordMemoryOp(chatId, {
                 opType: 'npc_repair',
                 title: `单人物补缺 · ${target}${job.stop ? '（已停止）' : ''}`,
-                summary: `扫描 ${total.scanned}/${total.sources} 来源 · 新增 ${total.added} · 补授 ${total.reused} · 跳过重复 ${total.duplicates} · 依据不足 ${total.rejected}`,
+                summary: `扫描 ${total.scanned}/${total.sources} 来源 · 新增 ${total.added} · 补授 ${total.reused}${total.profiles?' · 档案补充 '+total.profiles+' 项':''} · 跳过重复 ${total.duplicates} · 依据不足 ${total.rejected}`,
                 stats: { ...total, target, mode }
             });
         }
