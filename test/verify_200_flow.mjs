@@ -83,16 +83,16 @@ test('没有档案补丁也能更新痊愈状态，否定、回忆和假引文�
     const h=await make();
     const p=()=>h.graph.getNpcProfile(name);
     await h.receive(inline('沈星右臂骨折了。'));
-    assert.equal(p().status,'右臂骨折');
+    assert.equal(p().health,'右臂骨折');
     await h.receive(inline('沈星的右臂还没有痊愈。',{profilePatches:[{npc:name,quote:'他已经痊愈。',status:'虚假痊愈'}]}));
-    assert.equal(p().status,'右臂骨折');
+    assert.equal(p().health,'右臂骨折');
     await h.receive(inline('沈星的右臂已经痊愈。'));
-    assert.equal(p().status,'右臂已痊愈');
+    assert.equal(p().health,'右臂已痊愈');
     await h.receive(inline('回忆里沈星右臂骨折了。'));
-    assert.equal(p().status,'右臂已痊愈');
+    assert.equal(p().health,'右臂已痊愈');
     h.ctx.chat.splice(4);
     await h.handlers.get('message_deleted')(4);
-    assert.equal(p().status,'右臂骨折');
+    assert.equal(p().health,'右臂骨折');
 });
 
 test('迟到变更按剧情顺序重算，手工字段受保护，恢复自动更新不覆盖其他字段',()=>{
@@ -179,13 +179,13 @@ test('首轮副接口慢时内联已保存，正文发送不等待，晚到开�
     await h.env.window.__haroMemory__.status();
     await vm.runInNewContext('storeState.writeQueue',h.env);
     await flush();
-    assert.equal(h.graph.getNpcProfile(name).status,'右臂已痊愈');
+    assert.equal(h.graph.getNpcProfile(name).health,'右臂已痊愈');
     h.ctx.chat.push(player());
     await h.env.epistemicGraphInterceptor(structuredClone(h.ctx.chat),8192,assert.fail,'normal');
     assert.ok(h.timeline().some(r=>r.code==='fast'));
     release.resolve(claim(open));await h.drain();
-    assert.equal(h.graph.getNpcProfile(name).status,'右臂已痊愈');
-    assert.equal(h.graph.getNpcProfileAtFloor(name,0).status,'右臂骨折');
+    assert.equal(h.graph.getNpcProfile(name).health,'右臂已痊愈');
+    assert.equal(h.graph.getNpcProfileAtFloor(name,0).health,'右臂骨折');
 });
 
 test('诊断只保存白名单数值，聊天隔离，持久化、上限、清空及损坏数据',()=>{

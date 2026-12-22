@@ -86,7 +86,7 @@ function episode(chapter,i) {
         }
         case 5: {
             prose=main(a+'左臂受伤。',{state:{entity:a,field:'伤势',value:'左臂受伤'}});
-            truth.profiles.push([a,'status','左臂受伤']);
+            truth.profiles.push([a,'health','左臂受伤']);
             break;
         }
         case 6: {
@@ -103,7 +103,7 @@ function episode(chapter,i) {
         }
         case 7: {
             prose=main(a+'左臂已经痊愈。',{state:{entity:a,field:'伤势',value:'左臂已经痊愈'}});
-            truth.profiles.push([a,'status','左臂已痊愈']);
+            truth.profiles.push([a,'health','左臂已痊愈']);
             break;
         }
         case 8: {

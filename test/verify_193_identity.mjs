@@ -119,7 +119,7 @@ test('手工同步在读取期间遇到档案修改，按最新档案处理并�
     entry.content = '身份：驿站抄写员\n外貌：棕发蓝衣';
     finish({ entries: [entry] });
     await pending;
-    assert.match(panel.querySelector('[data-state="notice"]').textContent, /保留.*身份/);
+    assert.match(panel.querySelector('[data-state="notice"]').textContent, /保留.*职业与职务/);
     const r = reload(g);
     assert.equal(r.getNpcProfile(name).role, '城南医师');
     assert.equal(r.getNpcProfile(name).appearance, '棕发蓝衣');

@@ -75,7 +75,7 @@ export function isMechanismLoreEntry(entry) {
 /**
  * 仅收集当前角色卡附带的设定世界书条目（严格排除聊天动态大总结书）。
  */
-export async function collectCharacterLoreEntries(ctx, { excludeBooks = [] } = {}) {
+export async function collectCharacterLoreEntries(ctx, { excludeBooks = [], watchLore } = {}) {
     if (!ctx || typeof ctx !== 'object') return [];
     const excluded = new Set(
         (Array.isArray(excludeBooks) ? excludeBooks : [])
@@ -136,6 +136,7 @@ export async function collectCharacterLoreEntries(ctx, { excludeBooks = [] } = {
             try {
                 const book = await ctx.loadWorldInfo(name);
                 if (Array.isArray(book) || (book?.entries && typeof book.entries==='object')) {
+                    watchLore?.(book);
                     pushEntries(name,Array.isArray(book) ? book : normalizeEntryList(book));
                     collected.bookRead=true;
                 } else collected.incomplete = true;
@@ -159,7 +160,7 @@ export async function collectCharacterLoreEntries(ctx, { excludeBooks = [] } = {
 /**
  * 针对单个刚登场的角色，从设定世界书中定向筛选最匹配的 1~3 条人物条目。
  */
-export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [], { maxEntries = 3, maxChars = 3200 } = {}) {
+export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [], { maxEntries = 3, maxChars = 3200, matchNames = false } = {}) {
     const cleanName = String(npcName || '').trim();
     if (!cleanName || !Array.isArray(entries) || !entries.length) {
         return { matched: [], combinedText: '', hash: '' };
@@ -192,15 +193,22 @@ export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [],
             if (hits >= 3) score += Math.min(28, 12 + hits * 3);
         }
 
+        // A generic cast book often uses only "姓名" and no activation
+        // keys. Admit the matching section for profile backfill only.
+        const named=matchNames && contentLower.includes(nameLower) &&
+            partitionLore(entry.content).text.split(/\r?\n/u).some(line=>
+                line.replace(/[*_\x60]/gu,'').trim().replace(/^[-•]\s*/u,'')
+                    .replace(/^(?:姓名|角色名|人物姓名|名字|name)[：:]\s*/iu,'')===cleanName);
+        if (named) score=Math.max(score,80);
         if (score > 0) {
-            scored.push({ entry, score });
+            scored.push({ entry, score, named });
         }
     }
 
     scored.sort((a, b) => (b.score - a.score) || (a.entry.content.length - b.entry.content.length));
     const picked = [], stages = [], abilities = new Set();
     let used = 0;
-    for (const { entry } of scored) {
+    for (const { entry, named } of scored) {
         if (picked.length >= maxEntries) break;
         // Do not even expose gated text as a title, prompt or cache key.
         const title=entry.comment || entry.keys?.slice(0, 3).join('/') || '未命名';
@@ -222,7 +230,7 @@ export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [],
         // UIDs. An implicit UID must not fingerprint a hidden stage.
         const uid=entry.uid===entry.comment+'|'+fnv1aHex(entry.content)
             ? entry.comment+'|'+fnv1aHex(clean.text) : entry.uid;
-        picked.push({ ...entry, uid, content:snippet, snippet, own });
+        picked.push({ ...entry, uid, content:snippet, snippet, own, ...(named && {named:true}) });
         used += snippet.length + 32;
         if (used >= maxChars) break;
     }
@@ -309,6 +317,14 @@ export function heuristicExtractProfileFromLore(npcName, combinedText) {
     };
 
     Object.assign(out, staticProfileFields(text));
+    // Preserve the old role alias on cards with only one generic label.
+    // When both are present the occupation must not replace the identity.
+    const structured=staticProfileFields(text,{structured:true});
+    if (structured.identity && structured.role) {
+        out.identity=structured.identity;
+        out.role=structured.role;
+    }
+    if (structured.affiliation) out.affiliation=structured.affiliation;
     // Alias and ability evidence keeps the stricter single-line syntax.
     const rawAliases = findField('别名|外号|小名|称呼|昵称|代号|Alias|Nickname');
     if (rawAliases) {
@@ -331,22 +347,22 @@ export function heuristicExtractProfileFromLore(npcName, combinedText) {
     return out;
 }
 
-// Read public details from a matching card locally. Never send the card to
-// a model or apply a card pack's description to an individual in its cast.
+// Read public details locally before deciding whether analysis is needed.
+// Never apply a card pack's description to an individual in its cast.
 export function localBackfillProfile(ctx,npcName,match) {
     const card=ctx.characters?.[ctx.characterId];
     const out={};
     for (const entry of match.matched) {
-        if (!entry.own && !entry.comment?.includes(npcName)) continue;
+        if (!entry.own && !entry.named && !entry.comment?.includes(npcName)) continue;
         const snippet=resolveLorePlaceholders(entry.snippet,{userName:ctx.name1,charName:npcName});
-        const fields=staticProfileFields(snippet);
+        const fields=staticProfileFields(snippet,{structured:true});
         for (const [key,value] of Object.entries(fields)) out[key] ??= value;
     }
     if (card && String(card.data?.name || card.name || '').trim()===npcName) {
         const desc=card.data?.description || card.description;
         const traits=card.data?.personality || card.personality;
         if (typeof desc==='string' && !MECHANISM_BODY_RE.test(desc)) {
-            const fields=staticProfileFields(personSection(stripStageGatedLoreSections(desc),npcName));
+            const fields=staticProfileFields(personSection(stripStageGatedLoreSections(desc),npcName),{structured:true});
             for (const [key,value] of Object.entries(fields)) out[key] ??= value;
         }
         if (!out.publicTraits && typeof traits==='string' && !MECHANISM_BODY_RE.test(traits)) {
@@ -355,6 +371,44 @@ export function localBackfillProfile(ctx,npcName,match) {
         }
     }
     return out;
+}
+
+// Use only material attributable to this person. An exact named card can
+// supply prose when the linked world book is empty or uses no field labels.
+export function profileSettingSources(ctx,name,match) {
+    const samples=[];
+    const add=(text,card=false)=>{
+        if (typeof text!=='string' || MECHANISM_BODY_RE.test(text)) return;
+        const scoped=personSection(stripStageGatedLoreSections(resolveLorePlaceholders(text,
+            {userName:ctx.name1,charName:name})),name);
+        const lines=scoped.split(/\r?\n/u).map(s=>s.trim()).filter(line=>line && line.length<=480 &&
+            !/[<>{}]|系统指令|提示词|剧情规则|输出格式|好感度|行动选项|(?:^|\s)(?:system|assistant|user)\s*:/iu.test(line));
+        let current='',privateDepth=0;
+        for (const line of lines) {
+            const depth=line.match(/^[#＃]{1,6}/u)?.[0].length || (/^[【\[]/u.test(line)?1:0);
+            if (privateDepth && depth && depth<=privateDepth) privateDepth=0;
+            if (privateDepth) continue;
+            // Keep a secret heading from being stripped off its contents
+            // and accidentally turning the next line into a public fact.
+            if (depth && /秘密|私密|隐藏|私下|未公开|内心|真相|真实身份|底细|隐私/u.test(line)) {
+                privateDepth=depth;
+                continue;
+            }
+            if (current.length+line.length>2100) break;
+            current+=(current?'\n':'')+line;
+        }
+        if (current && !samples.some(s=>s.text===current)) samples.push({text:current,card});
+    };
+    for (const entry of match.matched) {
+        if (entry.own || entry.named || entry.comment?.includes(name)) add(entry.snippet);
+    }
+    const card=ctx.characters?.[ctx.characterId];
+    if (String(card?.data?.name || card?.name || '').trim()===name) {
+        add(card.data?.description || card.description,true);
+        add(card.data?.personality || card.personality,true);
+    }
+    let budget=3800;
+    return samples.filter(s=>{if(s.text.length>budget)return false;budget-=s.text.length;return true;});
 }
 
 export function buildLoreProfileMessages(npcName, aliases = [], encounterText = '', combinedLoreText = '') {

@@ -97,7 +97,7 @@ async function replay({hybrid=false,correctQuote=false,answers=null}={}) {
         if(id==='T04') assert.equal(g.listCommitments().at(0).status,'open');
         if(id==='T08') assert.equal(listNpcThreads(g,'顾河').find(t=>t.key==='七号柜').status,'open');
         if(id==='T10') assert.equal(g.listCommitments().at(0).status,'fulfilled');
-        if(id==='T06') assert.equal(g.getNpcProfile('林澈').status,'右臂骨折');
+        if(id==='T06') assert.equal(g.getNpcProfile('林澈').health,'右臂骨折');
     }
     return {env,chat,g,ui,calls,received,handlers,drain,ctx};
 }
@@ -137,7 +137,7 @@ test('18 轮原回包回放，核对独自行动、误信、换藏、伤势、�
     const current=await prompt(g,'林澈',36);
     assert.match(current,/铁盒/);
     assert.doesNotMatch(current,/id=f1\]/);
-    assert.equal(g.getNpcProfile('林澈').status,'右臂已痊愈');
+    assert.equal(g.getNpcProfile('林澈').health,'右臂已痊愈');
     assert.equal(g.facts.get(factsAt(g,11)[0].id).supersededBy,factsAt(g,21)[0].id);
     assert.equal(g.knowledgeAt('苏晴',factsAt(g,21)[0].id),null);
     assert.equal(ui.inspectPersona({profileOnly:true}).profile.role,'渡口主管');

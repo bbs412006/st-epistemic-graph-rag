@@ -40,7 +40,7 @@ function archiveReadVersion(book) {
 
 // Each batch owns a read snapshot. Unlike a graph version the persisted revision
 // advances *inside* commitStagedGraph. Check it on admission, never on our own save.
-export function captureBackfillBatch(ctx, active) {
+export function captureBackfillBatch(ctx, active, {profiles=false}={}) {
     const { chat: rows, chatId } = ctx;
     const { sessionEpoch, activeGraphRevision, published } = storeState;
     const version = graph.graphVersion;
@@ -48,6 +48,36 @@ export function captureBackfillBatch(ctx, active) {
     const book = summaryBook(ctx);
     const filter = JSON.stringify(currentStoryFilter());
     const keys = rows.map(captureBackfillRow);
+    // A card or a returned lore entry may be edited in place while the
+    // analysis model is working. Keep references to the original strings
+    // for this batch only. No extra requests in the storage transaction.
+    const loreChecks=[];
+    function watchLore(book) {
+        if (!book) return;
+        const entries=()=>Object.values((Array.isArray(book)?book:book.entries) || {});
+        const original=entries().map(row=>[row?.content,loreHeader(row)]);
+        loreChecks.push(()=>{
+            const now=entries();
+            return now.length===original.length && now.every((row,i)=>
+                row?.content===original[i][0] && loreHeader(row)===original[i][1]);
+        });
+    }
+    function loreHeader(row) {
+        return JSON.stringify([row?.disable,row?.enabled,row?.name,row?.comment,row?.key,row?.keys,
+            row?.keysecondary,row?.secondary_keys,!!row?.extra?.ta_big_summary_v1]);
+    }
+    function cardSource(c) {
+        const card=c?.characters?.[c.characterId], data=card?.data;
+        return [c?.characterId,c?.name2,card?.avatar,card?.name,data?.name,
+            data?.description || card?.description,data?.personality || card?.personality,
+            data?.extensions?.world,data?.character_book,data?.character_book?.name,
+            JSON.stringify(c?.world_info?.charLore || c?.extensionSettings?.world_info?.charLore)];
+    }
+    if (profiles) {
+        const source=cardSource(ctx);
+        loreChecks.push(()=>cardSource(getContext()).every((v,i)=>v===source[i]));
+        watchLore(ctx.characters?.[ctx.characterId]?.data?.character_book);
+    }
     let sameBook = () => true;
     function watchBook(loaded) {
         if (!loaded) return;
@@ -63,14 +93,14 @@ export function captureBackfillBatch(ctx, active) {
             live?.chatId === chatId && live.chat === rows && !floorState.floorWrite &&
             summaryBook(live) === book && personaStamp(live) === persona &&
             JSON.stringify(currentStoryFilter()) === filter && !detectTransAmPresence(live, globalThis).busy &&
-            rows.length === keys.length && keys.every((key,i) => sameBackfillRow(rows[i],key)) && sameBook();
+            rows.length === keys.length && keys.every((key,i) => sameBackfillRow(rows[i],key)) && sameBook() && loreChecks.every(test=>test());
     }
     function check() {
         if (personaStamp(getContext()) !== persona) throw Error('主角身份已变化，请重新回填');
         if (!current() || storeState.activeGraphRevision !== activeGraphRevision || storeState.published !== published)
             throw Error('回填来源或图谱版本已变化，未覆盖已有记录，请重新核对');
     }
-    return { chatId, version, current, check, watchBook };
+    return { chatId, version, current, check, watchBook, watchLore };
 }
 
 // Do not hold a write permit while reading the summary book or calling a provider.

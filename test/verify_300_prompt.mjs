@@ -90,15 +90,15 @@ test('小预算优先完整证据，角色资料不截成半句，群像总长�
         }
     }
 });
-test('用语只进本人区，删去关键楼后消失，原始台词不随口吻注入',async()=>{
+test('年表和口吻已移除，单人与群像都不再注入重复用语与原始台词',async()=>{
     const g=story();
     for (let n=1;n<=3;n++) await g.ingestEvent({event:{id:'v'+n,messageId:n,participants:[name],floorStamp:'v'+n}});
     const readVoiceSource=e=>'沈星说：“在下要去第'+e.messageId+'号船坞办秘密差事。”';
     const prompt=id=>g.buildEpistemicPrompt({npcId:id,queryContext:{currentMsgId:5},readVoiceSource});
-    assert.match(prompt(name),/在下/);
+    assert.doesNotMatch(prompt(name),/在下|本人用语/);
     assert.doesNotMatch(prompt(other),/在下/);
     const scene=await g.buildSceneEpistemicPrompt([name,other],5,'码头',{readVoiceSource});
-    assert.match(owned(scene,name),/在下/);
+    assert.doesNotMatch(owned(scene,name),/在下|本人用语/);
     assert.doesNotMatch(scene,/秘密差事/);
     assert.doesNotMatch(shared(scene),/在下/);
     assert.doesNotMatch(owned(scene,other),/在下/);

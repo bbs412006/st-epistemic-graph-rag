@@ -14,14 +14,32 @@ const blocked = (graph, f) => !f || f.manual || f.authorRevoked?.length || f.aut
     f.sourceDeleted || f.isSecret || f.subtle || f.inferenceTarget || f.evidenceIssue || f.isFalseRumor ||
     f.requiresAbilities?.length || graph.isFactSourceDeleted(f) || graph.events.get(f.eventId)?.backfill?.book;
 
+// An older fact may lack a state tag. Only reconstruct a literal named
+// handoff; never count a request or a reference to someone else's item.
+function itemState(graph,line) {
+    const recipient=who=>graph.npcs.get(who)?.name===who && !graph.findExcludedNpc(who) &&
+        !graph.isPersonaReference(who) && !isDisguise(who);
+    const held=/^([\p{L}·]{2,16}?)(?:亲手|已经|已)?(?:拿到|接过|取得|领回|持有|保管|取走|归还|交还|交出|丢失|遗失)(?:了)?([\p{L}\d·]{2,24})[。！.]?$/u.exec(line);
+    const transfer=/^([\p{L}·]{2,16}?)(?:把|将)([\p{L}\d·]{2,24}?)(?:交给|还给|借给|递给|交还给|转交给)([\p{L}·]{2,16})[。！.]?$/u.exec(line);
+    if (!held && !transfer) return;
+    const [,actor,item,to]=held||transfer;
+    if (!recipient(actor) || (to && !recipient(to)) || graph.npcs.has(item) ||
+        !/(?:钥匙|信封|信件|文书|文件|印章|账簿|证件|令牌|戒指|项链|手表|手机|书本|笔记本|日记本|船票|车票|卡片|药瓶|背包|行李|护照|铜牌|匕首|长剑|玉佩)$/u.test(item)) return;
+    return to ? {entity:item,field:'持有人',value:to} : {entity:actor,field:'重要物品',value:item};
+}
+
 // Revalidate imported quotes too. Store only a short, single-source passage;
 // never persist unverified model metadata or an entire neighbouring exchange.
 export function sheetEvidence(graph, f, quote, prose) {
     if (blocked(graph,f) || f.identityQuote || typeof quote!=='string' || !quote || quote.length>180 ||
         hidden.test(quote) || /[<>“”「」『』"\n；;]/u.test(quote)) return;
     const endOnly=!f.state && /辞去|卸任|辞任|不再担任/u.test(quote);
-    if (!f.state && !endOnly) return;
     const line=roleClause(quote);
+    if (!f.state && !endOnly) {
+        const state=itemState(graph,line);
+        if (!state) return;
+        f={...f,state};
+    }
     const name=endOnly?[...graph.npcs.values()].find(n=>line.startsWith(n.name))?.name:f.state.entity;
     if (!name) return;
     const npcId=graph.npcs.has(name)?name:graph.resolveNpcId(name);
@@ -36,8 +54,8 @@ export function sheetEvidence(graph, f, quote, prose) {
     return change;
 }
 
-const bodyPart = value => value.match(/^((?:左|右)?(?:手腕|手臂|小臂|肩膀|大腿|小腿|手掌|脚踝|踝|臂|肩|腿|膝|手|脚|腕|肘|眼|耳|伤口)).*(?:受伤|扭伤|骨折|脱臼|痊愈|愈合|康复)/u)?.[1];
-const families={role:['identity','role','office'],appearance:['appearance','outfit'],status:['health','status']};
+export const injuryPart = value => value.match(/^((?:左|右)?(?:手腕|手臂|小臂|肩膀|大腿|小腿|手掌|脚踝|踝|臂|肩|腿|膝|手|脚|腕|肘|眼|耳|伤口)).*(?:受伤|扭伤|骨折|脱臼|痊愈|愈合|康复|缠着绷带|包扎|拉伤|挫伤|烧伤|擦伤)/u)?.[1];
+const families={role:['role','office'],appearance:['appearance','outfit'],items:['holder']};
 const fieldFor=kind=>Object.keys(families).find(k=>families[k].includes(kind))||kind;
 
 // The old editor has one appearance field. If a single named introduction
@@ -79,11 +97,16 @@ function profileRows(graph,id,limit) {
             const detail=otherLook(r,graph.npcs.get(id).name);
             if (detail) out.push(detail);
         }
-        const parts=r.key==='status' ? r.value.split(/[；;]/u) : [r.value];
+        const parts=r.key==='items' ? r.value.split(/[；;、]/u) :
+            ['status','health'].includes(r.key) ? r.value.split(/[；;]/u) : [r.value];
         for (const piece of parts) {
             const value=piece.trim();
             if (!value) continue;
-            const part=r.key==='status' && bodyPart(value);
+            if (r.key==='items') {
+                out.push({field:'holder',item:value,value:id,floor:r.floor,source:r.source,quote});
+                continue;
+            }
+            const part=(r.key==='health' || (r.key==='status' && r.source!=='manual')) && injuryPart(value);
             const field=part?'health':sheetSlot(r.key,value,quote,source?.state?.field);
             out.push({field,value,detail:part||'',floor:r.floor,source:r.source,timestamp:source?.timestamp,quote:part && !quote.includes(part)?'':quote});
         }
@@ -125,6 +148,7 @@ export function characterSheet(graph,id,floor=Infinity) {
             for (const [key,prev] of slots) if (fieldFor(prev.field)===r.reset) slots.delete(key);
             continue;
         }
+        if (locks.has(fieldFor(r.field)) && r.source!=='manual') continue;
         const key=r.field+'/'+(r.item || (r.field==='health'||r.field==='ability'?r.detail:''));
         const prev=slots.get(key);
         if (r.ended) {
@@ -150,7 +174,49 @@ export function characterSheet(graph,id,floor=Infinity) {
                 value=item;
             }
         }
-        out.push({label:labels[field],value,floor,quote,...(row.source==='lorebook' && !quote && {setting:true})});
+        out.push({field,label:labels[field],value,floor,quote,
+            ...(item && {item,...(field==='location' && {location:row.value})}),
+            ...(field==='health' && {part:row.detail || ''}),
+            ...(row.source==='lorebook' && !quote && {setting:true})});
     }
     return out;
+}
+
+// A typed, reversible view of one character, computed only for the editor.
+// Keep transfers in the fact ledger. A second inventory snapshot would go
+// stale on a handoff or a swipe. Legacy composite fields remain readable.
+export function characterProfile(graph,id,floor=Infinity) {
+    const base=graph.getNpcProfileAtFloor(id,floor);
+    const rows=characterSheet(graph,id,floor);
+    const byKind=kind=>rows.filter(r=>r.field===kind);
+    const items=new Map();
+    for (const r of rows) {
+        if (!r.item) continue;
+        const item=items.get(r.item) || {name:r.item,held:false,owned:false,location:''};
+        if (r.field==='holder') item.held=true;
+        if (r.field==='owner') item.owned=true;
+        if (r.field==='location') item.location=r.location;
+        items.set(item.name,item);
+    }
+    const injuries=byKind('health').map(({part,value,floor,quote})=>({part,value,floor,quote}));
+    const fields=Object.fromEntries(['identity','role','affiliation','appearance','status','health','items',
+        'publicTraits','privateTraits'].map(key=>[key,base[key]]));
+    const origins={};
+    for (const key of ['identity','affiliation','health','items']) {
+        const sources=byKind(key==='items'?'holder':key);
+        fields[key]=sources.map(r=>r.value).join('；');
+        const latest=sources.sort((a,b)=>b.floor-a.floor)[0];
+        if (latest) origins[key]={floor:latest.floor,source:latest.setting?'lorebook':'story'};
+    }
+    // Classify only proven legacy values, never split free-form author edits.
+    if (!base.protectedFields.includes('status') && base.status) {
+        fields.status=base.status.split(/[；;]/u).filter(v=>!injuryPart(v) &&
+            !injuries.some(r=>r.value===v)).join('；');
+    }
+    if (!base.protectedFields.includes('role') && base.role && base.role===fields.identity) fields.role='';
+    const shown=new Set([fields.role??base.role,base.appearance,base.publicTraits,fields.status??base.status,
+        fields.identity,fields.affiliation, ...byKind('status').map(r=>r.value)]);
+    const details=rows.filter(r=>!['identity','affiliation','health','holder','status'].includes(r.field) &&
+        (r.item || !shown.has(r.value)));
+    return {fields,origins,injuries,inventory:[...items.values()],details};
 }

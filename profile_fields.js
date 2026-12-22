@@ -2,6 +2,8 @@
 // a neighbouring heading, trigger or instruction.
 const columns = {
     role:['身份','职业','职业身份','身份职业','身份定位','定位','职务','职位','头衔','年级','所属','role','occupation'],
+    identity:['社会身份','公开身份','人物身份','identity'],
+    affiliation:['所属势力','所属组织','所属阵营','势力','阵营','组织','门派','宗门','隶属','affiliation','faction'],
     appearance:['外貌','外貌特征','外形','外形特征','外显特征','特征','装束','穿着','衣着','外观','外观特征','容貌','appearance'],
     publicTraits:['性格','核心性格','性格特征','性格特点','性格描述','外在性格','公开性格','表象','公开印象','人设','个性','personality','traits']
 };
@@ -26,7 +28,7 @@ export function plainProfileField(text) {
     return value;
 }
 
-export function staticProfileFields(text) {
+export function staticProfileFields(text,{structured=false}={}) {
     const result={};
     let pending='', privateDepth=0;
     for (const raw of text.split(/\r?\n/u)) {
@@ -46,7 +48,9 @@ export function staticProfileFields(text) {
         const bare=line.replace(/^[#＃]{1,6}\s*/u,'');
         const split=bare.match(/^(?:【([^】]{1,24})】|\[([^\]]{1,24})\])\s*[：:]?\s*(.*)$/u) ||
             bare.match(/^([^：:]{1,24})[：:]\s*(.*)$/u);
-        const key=keys.get(name(split ? split[1]||split[2] : bare));
+        const title=name(split ? split[1]||split[2] : bare);
+        const key=structured && title==='身份'?'identity':
+            structured && title==='所属'?'affiliation':keys.get(title);
         if (!key && (split || heading || /^[【\[]/u.test(bare))) continue;
         const field=key || prior;
         if (!field || result[field]) continue;

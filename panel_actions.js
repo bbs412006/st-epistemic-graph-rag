@@ -40,11 +40,8 @@ import { startNpcRepair } from './npc_repair_task.js';
 import { currentRelations, listNpcThreads, personaDetails, relationView } from './persona_link.js';
 import { beginManualJob, finishManualJob, manualTask, notifyTurnWaiters, resetTurnQueue, rubyBusy } from './turn_lifecycle.js';
 import { consolidateChapters, syncNpcProfileFromLore } from './profile_tasks.js';
-import { floorIdentity, selectedRoleReader } from './branch_sync.js';
-import { characterChronicle, characterVoice } from './character_chronicle.js';
-import { characterSheet } from './character_sheet.js';
+import { floorIdentity } from './branch_sync.js';
 import { characterDisposition } from './role_states.js';
-import { identityTimeline } from './character_identity.js';
 import { bindLegacyVectors, reindexVectors } from './vector_tasks.js';
 import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
 import { buildExportFilename, exportGraphJson as exportGraphJsonImpl } from './graph_io.js';
@@ -827,18 +824,13 @@ export const wandActions = {
             elapsedMs: Math.round(Math.max(0, nowMs() - t0))
         };
     },
-    characterStory(npcId) {
-        const ctx = getContext();
-        if (!ctx?.chatId || ctx.chatId !== storeState.activeGraphChatId || !graph.npcs.has(npcId)) return null;
-        const floor = (ctx.chat?.length || 0) - 1;
-        const read=selectedRoleReader(ctx.chat);
-        return {
-            sheet:[...characterSheet(graph,npcId,floor), ...characterDisposition(graph,npcId,floor),
-                ...graph.getNpcActivity(npcId,floor)],
-            timeline:characterChronicle(graph,npcId,floor),
-            identities:identityTimeline(graph,npcId,floor,read),
-            voice:characterVoice(graph,npcId,floor,read),
-        };
+    inspectNpcDetails(npcId) {
+        const ctx=getContext();
+        if (!ctx?.chatId || ctx.chatId!==storeState.activeGraphChatId || !graph.npcs.has(npcId)) return null;
+        const floor=(ctx.chat?.length || 0)-1;
+        const data=graph.getStructuredNpcProfile(npcId,floor);
+        data.details.push(...characterDisposition(graph,npcId,floor));
+        return data;
     },
     inspectNpcProfileHistory(npcId) {
         const ctx = getContext();
@@ -847,7 +839,7 @@ export const wandActions = {
         const row = ctx.chat?.[floor];
         return {
             ...graph.getNpcProfileHistory(npcId),
-            activity:graph.getNpcActivity(npcId,floor),
+            activity:graph.getNpcActivity(npcId,floor), revision:graph.graphVersion,
             floor, chatId: ctx.chatId, stamp: floorIdentity(row), swipe: row?.swipe_id ?? 0
         };
     },
@@ -866,8 +858,10 @@ export const wandActions = {
                 edit.floor !== floor || edit.stamp !== floorIdentity(row) || edit.swipe !== (row?.swipe_id ?? 0)
             )))) return false;
             const current = graph.getNpcProfile(npcId);
-            if (edit && Object.keys(fields).some(key => current[key] !== edit.before?.[key])) return false;
+            const view = edit?.structured ? {...current,...graph.getStructuredNpcProfile(npcId,floor).fields} : current;
+            if (edit && Object.keys(fields).some(key => view[key] !== edit.before?.[key])) return false;
             const res = graph.updateNpcProfile(npcId, fields, {
+                projected:Object.keys(fields).filter(key=>view[key]!==current[key]),
                 floor: allHistory ? null : floor,
                 source: 'manual',
                 recordRevision: !allHistory

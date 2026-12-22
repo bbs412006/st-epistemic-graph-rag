@@ -81,8 +81,11 @@ export async function evaluate() {
             note('多余事件',{floor,content:row.content});
         }
         for(const [npc,key,value] of truth.profiles) {
-            const actual=g.getNpcProfile(npc)[key];
-            if(!profiles.check(actual,value))note('档案 '+key,{floor,npc,actual,value});
+            // Older builds stored injuries in status. Compare the same
+            // story and expected values through their original API there.
+            const field=key==='health' && !g.getStructuredNpcProfile ? 'status' : key;
+            const actual=g.getNpcProfile(npc)[field];
+            if(!profiles.check(actual,value))note('档案 '+field,{floor,npc,actual,value});
         }
         if(truth.preserved) {
             const [npc,key,value]=truth.preserved;

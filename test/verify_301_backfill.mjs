@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {bootHarness} from './host_fixture.mjs';
 import {LongTermEpistemicGraph as Graph} from '../long_term_graph_rag.js';
-import {characterChronicle} from '../character_chronicle.js';
 import * as lore from '../lore_profile_sync.js';
 import {floorStamp} from '../backfill.js';
 
@@ -23,31 +22,32 @@ async function backfill(text=[action], {data={},name='雾港纪事',seed=true,it
     const calls=[];
     Object.assign(e,lore,{LongTermEpistemicGraph:Graph,structuredClone,clearTimeout,refreshMemoryPanel(){},
         async generateSummary(cfg,req){calls.push(req);assert.equal(calls.length,1,'重复请求');return JSON.stringify({items});}});
-    return {ctx,g,e,ui,calls,run:()=>ui.start('gap'),story:()=>ui.characterStory(npc),profile:()=>g.getNpcProfile(npc)};
+    return {ctx,g,e,ui,calls,run:()=>ui.start('gap'),story:()=>({profile:g.getNpcProfile(npc),activity:g.getNpcActivity(npc),details:ui.inspectNpcDetails(npc)}),profile:()=>g.getNpcProfile(npc)};
 }
 const book=content=>({character_book:{entries:[{keys:[npc],comment:npc,content}]}});
 const legacy='沈星\n性格：\n#核心性格\n沉稳细致';
 const markdown='沈星\n## 职业\n北港医生\n## 外貌特征\n黑色短发\n## 核心性格\n沉稳细致';
 const fields=p=>[p.role,p.appearance,p.publicTraits];
 
-test('智能补缺只返回普通亲历，年表与档案近况均有内容，撤权和重开同步，近况不写入永久字段',async()=>{
+test('智能补缺只返回普通亲历，只在档案显示一条最近经历，撤权和重开同步，近况不写入永久字段',async()=>{
     const h=await backfill([action,second]);
     assert.equal((await h.run()).completed,2);
     assert.equal(h.g.knowledgeEdges.get(npc).size,2);
     for(let pass=0;pass<2;pass++){
         const story=h.story();
-        assert.deepEqual(Array.from(story.timeline,r=>r.value),[second,action]);
-        assert.ok(story.sheet.some(r=>r.label==='最近亲历' && r.floor===3 && r.value===second));
+        assert.deepEqual(story.activity.map(r=>r.value),[second]);
+        assert.equal(h.ui.characterStory,undefined);
+        assert.ok(h.ui.inspectNpcProfileHistory(npc).activity.some(r=>r.label==='最近亲历' && r.floor===3 && r.value===second));
         assert.equal(h.ui.inspectNpcProfileHistory(npc).activity[0].value,second);
         assert.equal(h.profile().status,'');
         assert.equal(h.g.formatNpcProfileText(npc).hasAny,false);
         reload(h.g);
         assert.equal((await h.run()).completed,0);
     }
-    const last=h.story().timeline[0];
+    const last=h.story().activity[0];
     h.g.revokeKnowledge(npc,last.factId);
     reload(h.g);
-    assert.doesNotMatch(JSON.stringify(h.story().timeline),/旧船票/);
+    assert.doesNotMatch(JSON.stringify(h.story().activity),/旧船票/);
     assert.equal(h.ui.inspectNpcProfileHistory(npc).activity[0].value,action);
     assert.equal(h.calls.length,1);
 });
@@ -125,7 +125,7 @@ test('没有卡片资料或世界书，回填及零待补复核都能从带动�
         }
         await h.run();
         assert.match(h.profile().role,/急诊科主任/);
-        const info=JSON.stringify(h.story().sheet);
+        const info=JSON.stringify([h.profile().appearance,h.ui.inspectNpcDetails(npc)]);
         assert.match(info,/白衬衫/);
         assert.match(info,/黑色长发/);
         assert.doesNotMatch(info,/幕后首领|市长/);
@@ -143,12 +143,12 @@ test('普通转述显示本人听到的版本和获知楼，不泄露事实原�
         facts:[{id:'ticket',content:'陆离把船票放进保险箱。'}],
         epistemicGrants:[{npcId:other,factId:'ticket',sourceType:'ACTOR'}]});
     assert.ok(g.grantKnowledge({npcId:npc,factId:'ticket',sourceType:'HEARSAY',sourceNpc:other,distortedContent:'船票在前台。',learnedAtMsg:4}));
-    assert.deepEqual(characterChronicle(g,npc,3),[]);
-    const rows=characterChronicle(g,npc);
+    assert.deepEqual(g.getNpcActivity(npc,3),[]);
+    const rows=g.getNpcActivity(npc);
     assert.equal(rows[0].floor,4);
     assert.doesNotMatch(JSON.stringify(rows),/保险箱/);
     assert.ok(g.forgetKnowledge(npc,'ticket',5));
-    assert.deepEqual(characterChronicle(g,npc),[]);
+    assert.deepEqual(g.getNpcActivity(npc),[]);
 });
 
 test('同一本人物设定中的多位角色按姓名分段，禁止把别人的职业或隐藏字段写入本人的档案',async()=>{
@@ -211,7 +211,7 @@ test('便携备份同一条修订中只有自动占位标题失效，手改、�
     const {exportGraphJson,importGraphJson}=await import('../graph_io.js');
     const h=await backfill([action],{data:book(markdown)});
     await h.run();
-    const f=h.story().timeline.find(row=>row.label==='亲历').factId;
+    const f=h.story().activity.find(row=>row.label==='最近亲历').factId;
     h.g.revokeKnowledge(npc,f);
     h.g.updateNpcProfile(npc,{role:'手改职业',appearance:''},{source:'manual',floor:2});
     const file=JSON.parse(exportGraphJson(h.g));
@@ -222,7 +222,7 @@ test('便携备份同一条修订中只有自动占位标题失效，手改、�
     const current=copy.getNpcProfile(npc);
     assert.deepEqual(fields(current),['手改职业','','']);
     assert.ok(current.protectedFields.includes('appearance'));
-    assert.doesNotMatch(JSON.stringify(characterChronicle(copy,npc)),/核心性格|签收/);
+    assert.doesNotMatch(JSON.stringify(copy.getStructuredNpcProfile(npc)),/核心性格|签收/);
     assert.deepEqual(copy.getNpcActivity(npc),[]);
     copy.rollbackFloor(2);
     assert.deepEqual(fields(copy.getNpcProfile(npc)),['北港医生','黑色短发','']);
@@ -231,7 +231,7 @@ test('便携备份同一条修订中只有自动占位标题失效，手改、�
     assert.deepEqual(fields(copy.getNpcProfile(npc)),['','','']);
 });
 
-test('未授权、已撤销、已失效的角色证据不会出现在近况和年表，两个投影不改图或累加召回',async()=>{
+test('未授权、已撤销、已失效的角色证据不会出现在近况，读取档案不改图或累加召回',async()=>{
     const h=await backfill();
     await h.run();
     const {g}=h;
@@ -239,9 +239,9 @@ test('未授权、已撤销、已失效的角色证据不会出现在近况和�
     const before=JSON.stringify(g.serialize());
     assert.equal(g.getNpcActivity(npc)[0].factId,fid);
     assert.deepEqual(g.getNpcActivity(other),[]);
-    assert.equal(characterChronicle(g,npc).length,1);
+    assert.equal(g.getNpcActivity(npc).length,1);
     assert.equal(JSON.stringify(g.serialize()),before);
     g.events.get(g.facts.get(fid).eventId).backfill.sourceDeleted=true;
     assert.deepEqual(g.getNpcActivity(npc),[]);
-    assert.deepEqual(characterChronicle(g,npc),[]);
+    assert.doesNotMatch(JSON.stringify(g.getStructuredNpcProfile(npc)),/签收/);
 });

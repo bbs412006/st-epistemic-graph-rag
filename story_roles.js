@@ -218,6 +218,11 @@ function descriptors(tail) {
     if (/[他她你我]|有人|同伴|旁人|告知|想起|亲眼|亲耳|看着|看见|听到|面前|遇见|却|还以为|说过|后者|前者|旁边/u.test(tail)) return patch;
     for (const clause of tail.split(/[，,]/u)) {
         if (hidden.test(clause) || /不|没|未|被称|据|说|告诉|要求|自认|以为|以前|申请|曾|辞去|声称|假|打算|准备|认为/u.test(clause)) continue;
+        const group=clause.match(/^(?:已经|现已|目前|现|正式|已)?(?:正式)?(?:加入了?|隶属于?|效力于|加盟|投靠)([\p{L}\d·]{2,26})$/u);
+        if (group && !/任务|行动|讨论|对话|训练|会议|战斗|队伍中|行列|行程|游戏|阵营的/u.test(group[1]) &&
+            /(?:局|队|团|院|门|宗|派|会|部|社|盟|堂|阁|帮|寨|派系|阵营|组织|势力|公司|分校|学校|大学|商行|王国|公国|帝国|教廷)$/u.test(group[1])) patch.affiliation=group[1];
+        const identity=clause.match(/^(?:的)?(?:社会身份|公开身份|身份)(?:是|为)([\p{L}\d·]{2,26})$/u);
+        if (identity) {patch.identity=identity[1];continue;}
         const assigned=assignment.exec(clause);
         if (assigned && jobEnding.test(assigned[1]) && !/让|请|取代|代替|以前|曾|要求|的(?:父|母|女儿|儿子|哥哥|朋友|姐姐)/u.test(clause))
             patch.role=assigned[1];
@@ -254,6 +259,10 @@ const rolePredicate=/^(?:已经|目前|现已|现|已|正式|刚刚)?(?:正式)?
 
 function inFieldClause(key,value,tail) {
     if (!includesQuote(tail,value)) return false;
+    if (key==='identity') return descriptors(tail).identity===value;
+    if (key==='affiliation') return descriptors(tail).affiliation===value;
+    // Transfers and injury changes need a dedicated state and its evidence.
+    if (key==='health'||key==='items') return false;
     if (key!=='role') return true;
     if (assignment.exec(tail)?.[1]===value && jobEnding.test(value) && descriptors(tail).role===value) return true;
     // “沈星是北港医生的姐姐” does not establish her own profession.
@@ -292,7 +301,7 @@ function profileStatements(prose, names) {
                 const prefix=clause.slice(0,at).trim(),tail=clause.slice(at+name.length).trim();
                 group=null;
                 if ((prefix && !profilePrefix.test(prefix)) || !tail ||
-                    (/^的/u.test(tail) && !/^的(?:职业|外貌|身份|性格)是/u.test(tail) && !visibleLook.test(tail)) ||
+                    (/^的/u.test(tail) && !/^的(?:职业|外貌|身份|公开身份|社会身份|性格)(?:是|为)/u.test(tail) && !visibleLook.test(tail)) ||
                     /[他她你我]|命令|他人|同伴|另一位|陌生人|招呼|吩咐|听见|目睹|假设/u.test(tail)) continue;
                 // Include “翌日，” and similar context when there is no other
                 // named subject. Never borrow another person's adjacent fields.
@@ -473,7 +482,7 @@ export function repairStoryRoles(graph, read, floor=null, removedClaim) {
     const wanted=new Map();
     for (const id of graph.npcs.keys()) {
         const p=graph.getNpcProfile(id);
-        if (['role','appearance','publicTraits','status'].some(k=>!p[k] && !p.protectedFields.includes(k))) wanted.set(id,p);
+        if (['role','appearance','publicTraits','status','identity','affiliation'].some(k=>!p[k] && !p.protectedFields.includes(k))) wanted.set(id,p);
     }
     const events=[...graph.events.values()].filter(e=>e && (floor==null || floor===e.messageId) &&
         e.participants?.length && !e.sourceDeleted && !e.npcRepair && !e.manual && !e.backfill?.book &&
@@ -508,7 +517,7 @@ export function repairStoryRoles(graph, read, floor=null, removedClaim) {
             graph.coveredFloors.delete(e.messageId);
             pending++;
         }
-        if (needProfile && /职业|身份|接任|就任|担任|升任|成为|出任|受聘|被任命|是|留着|留有|长着|有|身穿|穿着|戴着|身披|披着|换上|穿上|外貌|性格|为人|现任|长发|短发|眼眸|疤痕|住院|停职|昏迷|入狱|出狱|失去意识|休养/u.test(prose)) {
+        if (needProfile && /职业|身份|加入|加盟|隶属|投靠|效力于|接任|就任|担任|升任|成为|出任|受聘|被任命|是|留着|留有|长着|有|身穿|穿着|戴着|身披|披着|换上|穿上|外貌|性格|为人|现任|长发|短发|眼眸|疤痕|住院|停职|昏迷|入狱|出狱|失去意识|休养/u.test(prose)) {
             profiles+=applyStoryProfiles(graph,{floor:e.messageId,prose,roster,onlyEmpty:true,initialProfiles:wanted,
                 originEvent:e.backfill?e.id:null}).length;
         }

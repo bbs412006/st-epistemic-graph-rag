@@ -4,7 +4,7 @@ import { refreshSkills, skillChanges } from './ability_history.js';
 // NPC profile projection, lore/author precedence and reversible field history.
 import {updateAliasSources, protectAlias} from './alias_sources.js';
 import { PROFILE_FIELDS, profileProofs, computeProfileStateFromRevisions, emptyNpcProfile, hasOwn, resolveProfileRevisionNext, sanitizeProfileText } from './graph_primitives.js';
-import { sheetEvidence } from './character_sheet.js';
+import { sheetEvidence, injuryPart } from './character_sheet.js';
 import { projectPersonaChanges, repairStateLinks, uncertainRoleEvidence, sheetSlot } from './role_engine.js';
 
 
@@ -14,11 +14,7 @@ export function getNpcProfile(graph, npcId) {
     const p = npc?.profile;
     return {
         npcId: resolved || npcId || '',
-        role: sanitizeProfileText(p?.role),
-        appearance: sanitizeProfileText(p?.appearance),
-        status: sanitizeProfileText(p?.status),
-        publicTraits: sanitizeProfileText(p?.publicTraits),
-        privateTraits: sanitizeProfileText(p?.privateTraits),
+        ...Object.fromEntries(PROFILE_FIELDS.map(key=>[key,sanitizeProfileText(p?.[key])])),
         loreSeeded: Boolean(p?.loreSeeded),
         loreStatus:p?.loreStatus || (p?.loreEntryHash ? 'ready':'waiting'),
         protectedFields:PROFILE_FIELDS.filter(key=> !p?.allowUpdates?.includes(key) &&
@@ -74,6 +70,9 @@ export function getNpcProfileAtFloor(graph, npcId, maxFloor = Infinity) {
     return {
         ...graph.getNpcProfile(resolved),
         ...values,
+        protectedFields:PROFILE_FIELDS.filter(key=>!prof.allowUpdates?.includes(key) &&
+            (surviving.findLast(rev=>hasOwn(rev.next,key)||hasOwn(rev.prev,key))?.source ||
+                prof.baselineSources?.[key])==='manual'),
         source: surviving.at(-1)?.source || '',
         updatedAtMsg: surviving.at(-1)?.floor ?? null,
         revisionCount: surviving.length
@@ -83,9 +82,21 @@ export function getNpcProfileAtFloor(graph, npcId, maxFloor = Infinity) {
 export function formatNpcProfileText(graph, npcId, { includePrivate = true, maxFloor = Infinity } = {}) {
     const p = Number.isFinite(maxFloor) ? graph.getNpcProfileAtFloor(npcId, maxFloor) : graph.getNpcProfile(npcId);
     const pub = [];
-    if (p.role) pub.push(`身份：${p.role}`);
+    if (p.identity && p.identity!==p.role) pub.push('身份：'+p.identity);
+    if (p.affiliation && ![p.identity,p.role].includes(p.affiliation)) pub.push('势力：'+p.affiliation);
+    if (p.identity && p.role && p.identity!==p.role) pub.push('职业：'+p.role);
+    else if (p.role) pub.push(`身份：${p.role}`);
     if (p.appearance) pub.push(`外显：${p.appearance}`);
-    if (p.status) pub.push(`处境：${p.status}`);
+    const overridden=p.protectedFields.includes('health');
+    const parts=new Set(p.health.split(/[；;]/u).map(injuryPart).filter(Boolean));
+    const status=p.status.split(/[；;]/u).filter(v=>{
+        const part=injuryPart(v);
+        return v && !(p.health && p.health.includes(v)) && !(part && (overridden || parts.has(part)));
+    }).join('；');
+    if (status) pub.push('处境：'+status);
+    if (p.health) pub.push('伤势：'+p.health);
+    // Inventory belongs to the evidence ledger. Its transfers and hidden
+    // locations must never become free knowledge through the profile.
     if (p.publicTraits) pub.push(`公开印象：${p.publicTraits}`);
     const publicText = pub.join(' ｜ ');
     const privateText = includePrivate && p.privateTraits ? p.privateTraits : '';
@@ -149,7 +160,7 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
             if (onlyEmpty && oldVal) continue;
             // Reaffirming an existing book value in the story supplies
             // independent evidence even if the displayed value is equal.
-            if (nextVal !== oldVal || (source==='story' && originAtFloor==='lorebook' && nextVal)) {
+            if (nextVal !== oldVal || (source==='manual' && options.projected?.includes(key)) || (source==='story' && originAtFloor==='lorebook' && nextVal)) {
                 // Read provenance at write time, including edits made while
                 // the lorebook was loading. A deliberate clear is an edit.
                 if (source === 'lorebook') {
@@ -291,7 +302,7 @@ export function projectProfileChanges(graph, facts, floor, prose, explicit = [],
     if (!Number.isInteger(floor) || floor<0 || !prose || !Array.isArray(facts)) return 0;
     let count=projectPersonaChanges(graph,facts,floor,prose);
     let addedEvidence=false;
-    const projected={role:'role',identity:'role',appearance:'appearance',health:'status',status:'status'};
+    const projected={role:'role',identity:'identity',affiliation:'affiliation',appearance:'appearance',health:'health',status:'status'};
     const seen=new Map();
     for(const fact of facts) {
         if (!fact?.content || fact.isSecret || fact.sourceDeleted || fact.isFalseRumor || fact.inferenceTarget || fact.subtle) continue;
@@ -334,13 +345,18 @@ export function projectProfileChanges(graph, facts, floor, prose, explicit = [],
         const injury=after.match(/^(?:的)?((?:左|右)?(?:手臂|小臂|肩膀|大腿|小腿|手腕|手掌|脚踝|臂|肩|腿|膝|手|脚|腕|肘|眼|耳|伤口|伤势))(?:的)?(?:骨折|伤口|伤势)?(?:现已|已经|终于|完全|彻底|已|基本|都){0,3}(痊愈|康复|愈合|骨折|扭伤|受伤|脱臼)(?:了)?[。！,， ]?$/u);
         if (injury && (!fact.state || claim?.id===id) && !/未|没|不|基本/.test(after)) {
             const [,part,change]=injury;
-            const old=patch.status || graph.getNpcProfileAtFloor(id,floor).status;
+            const profile=graph.getNpcProfileAtFloor(id,floor);
+            // Migrate only recognized, automatic injury phrases when an
+            // old save first gets a new injury. Preserve the raw old revision.
+            const previous=profile.protectedFields.includes('status') ? '' :
+                profile.status.split(/[；;]/u).filter(injuryPart).join('；');
+            const old=patch.health || profile.health || previous;
             const next=part+(/痊愈|康复|愈合/.test(change)?'已':'')+change;
             const items=old.split(/[；;，,]/u).map(v=>v.trim()).filter(Boolean);
             const n=items.findIndex(x=>x.startsWith(part) && /骨折|扭伤|受伤|脱臼|痊愈|康复|愈合/.test(x));
             if (n>=0) items[n]=next;
             else items.push(next);
-            if (items.join('；').length<=160) set('status',items.join('；'));
+            if (items.join('；').length<=160) set('health',items.join('；'));
         }
         if (Object.keys(patch).length) seen.set(id,{patch,proofs});
     }

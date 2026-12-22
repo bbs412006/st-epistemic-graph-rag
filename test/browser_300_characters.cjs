@@ -42,8 +42,9 @@ async function inspect(browser, width) {
             const q=['沈星怀疑有人调包了船票','沈星想知道船长去了哪里'];
             for(const content of q)g.updateRoleState('沈星',{kind:'question',content,separate:true,ttl:0},{floor:69});
             window.storyCalls=[];
-            const original=wandActions.characterStory;
-            wandActions.characterStory=id=>{storyCalls.push(id);return original(id);};
+            const original=wandActions.inspectNpcDetails;
+            if (wandActions.characterStory) throw Error('年表接口仍存在');
+            wandActions.inspectNpcDetails=id=>{storyCalls.push(id);return original(id);};
             ui.openMemoryCenter('memories');
         },width===390);
         const panel=page.locator('#eg-memory-panel');
@@ -52,58 +53,36 @@ async function inspect(browser, width) {
             return touch?b.tap():b.click();
         };
         const act=name=>click('[data-action="'+name+'"]');
-        const drawer=panel.locator('[data-wb=characterStory]');
-        const choose=key=>click('[data-story-view="'+key+'"]');
+        const drawer=panel.locator('[data-wb=npcProfileCard]');
+        assert.equal(await panel.locator('[data-wb=characterStory],[data-story-view]').count(),0);
         const assertFits=async()=>assert.deepEqual(await drawer.evaluate(box=>[box,...box.querySelectorAll('ol,li,button,span,blockquote')].filter(n=>
             n.clientWidth && n.scrollWidth>n.clientWidth+2).map(n=>[n.tagName,n.className,n.clientWidth,n.scrollWidth])),[]);
-        await act('toggleNpcManage');
-        await page.evaluate(()=>story.ui.refreshMemoryPanel());
         assert.deepEqual(await page.evaluate(()=>storyCalls),[]);
+        await act('toggleNpcManage');
         const version=await page.evaluate(()=>story.g.graphVersion);
-        await act('toggleCharacterStory');
+        const role=panel.locator('[data-profile-field=role]');
+        assert.equal(await role.inputValue(),'雾港档案员');
+        assert.match(await panel.locator('[data-profile-field=appearance]').inputValue(),/末尾/);
+        assert.equal(await drawer.locator('img').count(),0);
+        await page.evaluate(()=>story.ui.refreshMemoryPanel());
         assert.deepEqual(await page.evaluate(()=>storyCalls),['沈星']);
-        assert.match(await drawer.innerText(),/雾港档案员/);
-        assert.doesNotMatch(await drawer.innerText(),/初到港口/);
-        const source=floor=>click('[data-wb=characterStory] [data-action=storySource][data-floor="'+floor+'"]');
-        await source(81);
-        assert.match(await drawer.locator('mark').innerText(),/匿名信/);
-        await source(81);
-        await choose('sheet');
-        await source(75);
+        assert.equal(await page.evaluate(()=>story.g.graphVersion),version);
+        await assertFits();
+        if(opts.screenshots)await page.screenshot({path:path.join(opts.screenshots,width+'-character.png')});
+        await role.fill('代班馆长');
+        await click('[data-wb=profileHistoryBox] summary');
+        const source=()=>click('[data-wb=profileHistory] [data-action=storySource][data-floor="75"]');
+        await source();
         assert.match(await drawer.locator('mark').innerText(),/雾港的档案员/);
         assert.match(await drawer.innerText(),/他推开窗/);
         assert.doesNotMatch(await drawer.innerText(),/不可见计划|私密信息|摘要噪音|ta_zh/);
-        assert.match(await drawer.innerText(),/末尾/);
-        assert.equal(await drawer.locator('img').count(),0);
-        await assertFits();
-        await choose('timeline');
-        await source(75);
-        if(opts.screenshots)await page.screenshot({path:path.join(opts.screenshots,width+'-character.png')});
-        const next=drawer.locator('[data-action=storyNext]');
-        for(let page=0;page<4&&await next.isEnabled();page++)await act('storyNext');
-        assert.match(await drawer.innerText(),/初到港口/);
-        await source(0);
-        assert.match(await drawer.innerText(),/雾港的第一场雨/);
-        await act('storyPrev');
-        await choose('identities');
-        assert.match(await drawer.innerText(),/首次登场/);
-        await choose('voice');
-        assert.match(await drawer.innerText(),/在下/);
-        await page.evaluate(()=>story.ui.refreshMemoryPanel());
-        assert.match(await drawer.innerText(),/在下/);
-        assert.deepEqual(await page.evaluate(()=>storyCalls),['沈星']);
-        assert.equal(await page.evaluate(()=>story.g.graphVersion),version);
-        await page.evaluate(()=>story.ctx.chat[65].mes='已换成新的回复。');
-        await source(65);
+        assert.equal(await role.inputValue(),'代班馆长');
+        await source();
+        await page.evaluate(()=>story.ctx.chat[75].mes='已换成新的回复。');
+        await source();
         assert.match(await drawer.innerText(),/未找到这句引文/);
         assert.doesNotMatch(await drawer.innerText(),/已换成新的回复/);
-        await act('toggleCharacterStory');
-        const role=panel.locator('[data-profile-field=role]');
-        await role.fill('代班馆长');
         await click('[data-wb=profileHistoryBox] summary');
-        await click('[data-wb=profileHistory] [data-action=storySource][data-floor="75"]');
-        assert.match(await panel.locator('[data-wb=profileHistory] mark').innerText(),/雾港的档案员/);
-        assert.equal(await role.inputValue(),'代班馆长');
         await click('[data-action=selectNpc][data-npc-id="陆离"]');
         assert.doesNotMatch(await drawer.innerText(),/在下|船票/);
         await click('[data-action=selectNpc][data-npc-id="沈星"]');
@@ -119,10 +98,9 @@ async function inspect(browser, width) {
         await rule.waitFor();
         assert.match(await rule.innerText(),/原则与底线/);
         assert.match(await rule.innerText(),/长期/);
-        await act('toggleCharacterStory');
-        await choose('sheet');
-        assert.match(await drawer.innerText(),/绝不伪造航运档案/);
-        // The open sheet must track a new turn without another click.
+        const details=panel.locator('[data-wb=profileDetails]');
+        assert.match(await details.innerText(),/绝不伪造航运档案/);
+        // The unified profile must track a new turn without another click.
         await page.evaluate(async()=>{
             const {ctx,g,ui}=story;
             const {floorStamp}=await import('haro/floor_source.js');
@@ -140,9 +118,9 @@ async function inspect(browser, width) {
                 ui.refreshMemoryPanel();
             }
         });
-        assert.match(await drawer.innerText(),/情绪基调/);
-        await source(85);
-        assert.match(await drawer.locator('mark').innerText(),/感到焦虑/);
+        assert.match(await details.innerText(),/情绪基调/);
+        await click('[data-wb=profileDetails] [data-action=storySource][data-floor="85"]');
+        assert.match(await details.locator('mark').innerText(),/感到焦虑/);
         const goal=panel.locator('.egm-role-state-row').filter({hasText:'蓝信封'});
         assert.match(await goal.innerText(),/第 85 楼已结束/);
         assert.equal(await goal.locator('[data-action=resolveRoleState]').count(),0);
@@ -152,7 +130,7 @@ async function inspect(browser, width) {
         await click('[data-wb=personaProfile] [data-action=storySource][data-floor="67"]');
         assert.match(await panel.locator('[data-wb=personaProfile] mark').innerText(),/左手腕扭伤/);
         assert.deepEqual(errors,[]);
-        console.log('PASS character story, source privacy, paging, independent questions and role switches at '+width+'px');
+        console.log('PASS unified profile, source privacy, draft preservation, independent questions and role switches at '+width+'px');
     } finally { await page.close(); }
 }
 (async()=>{

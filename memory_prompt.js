@@ -1,5 +1,4 @@
 // Perspective-safe prompt composition for single speakers and ensembles.
-import { characterVoiceHint } from './character_chronicle.js';
 import { profileForSpeaker, relationAudience } from './recall_character.js';
 import { filterSceneEvidence, groupSceneEvidence } from './recall_scene.js';
 import { selectSpeakerBudget, selectSceneBudget } from './memory_budget.js';
@@ -102,8 +101,6 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     const cardLines = [];
     if (profInfo.publicText) cardLines.push(`【当前角色固有档案】：${escapeXmlCloseTags(profInfo.publicText)}`);
     if (profInfo.privateText) cardLines.push(`【当前角色内在底细（仅本人可见）】：${escapeXmlCloseTags(profInfo.privateText)}`);
-    const voice = characterVoiceHint(graph, resolvedNpc, retrievalCutoff, readVoiceSource);
-    if (voice) cardLines.push(escapeXmlCloseTags(voice));
     const privateStates = graph.roleStateLines(resolvedNpc, queryContext);
     rawSupplemental.push(...privateStates, ...cardLines);
     const wokenCommitments = graph.getProactiveCommitmentsForNpc(resolvedNpc, {
@@ -371,8 +368,6 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         if (pInfo.privateText) {
             suppItems.push({ line: escapeXmlCloseTags(`- [内在固有底细（仅本人可见）] ${pInfo.privateText}`), priority: 0.86, card:true });
         }
-        const voice = characterVoiceHint(graph, npc, sceneCutoff, options.readVoiceSource);
-        if (voice) suppItems.push({ line:'- ' + escapeXmlCloseTags(voice), priority:0.45, card:true });
         const { queryText, presentNpcs } = queries.get(npc);
         const currentLocation = observedPresent.includes(npc) ? options.currentLocation || '' : '';
         const states = graph.roleStateLines(npc, {

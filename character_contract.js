@@ -5,6 +5,7 @@ export function characterRules({archive=false,allowBeliefs=true}={}) {
     return [
         archive ? '以下人物变化仅从各自的原始助手正文提取，按来源单列，禁用归档摘要、其他片段和索引前缀作证。' : '',
         '逐场核对每个动作和实际接收者。同一交接共用事实，逐人引用。看到容器不等于目睹藏入或知道内容。自述只证明说过，面具揭晓用独立秘密事实附原句和双方称呼，仅授实际获知者，假名不写进全局 aliases。',
+        '人物变化只记一次。身份、职业、势力、伤势等持久变化附 facts[].state={entity,field,value} 和具名原句。物品以物名为 entity，持有人、所有者和存放位置分别更新。',
         '可选 relations:[{from,to,stance,trust,note,evidence,factId}]。NPC 单向态度、信任和备注只填 evidence 具名原句中明示的短语，factId 可引本人已知依据。无据省略。',
         '可选 roleStates:[{"npcId":"在场角色名","kind":"goal","content":"具名目标原句"}]。同类多项分列，仅照录本段在场本人完整原句，主语须明确，限 goal/motivation/concern/question/intent/concealment/emotion/principle。原则仅录本人明确声明或正文具名写明的准则。意图猜测用 question 保留本人说法。禁抄私密面板、代写心理或泄露真相。',
         allowBeliefs ? beliefRule : '',

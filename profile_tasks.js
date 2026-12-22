@@ -12,11 +12,13 @@ import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { looksLikeCardTitleLabel, reconcileLiveTurnSource, silentSource, turnEvidence } from './turn_source.js';
 import { extractQueryFloorText } from './story_filter.js';
 import { floorStamp, rowData, summaryBook } from './floor_source.js';
-import { localBackfillProfile, buildLoreProfileMessages, collectCharacterLoreEntries, heuristicExtractProfileFromLore, matchLoreEntriesForNpc, parseLoreProfileResponse, resolveLorePlaceholders } from './lore_profile_sync.js';
+import { profileSettingSources, localBackfillProfile, buildLoreProfileMessages, collectCharacterLoreEntries, heuristicExtractProfileFromLore, matchLoreEntriesForNpc, parseLoreProfileResponse, resolveLorePlaceholders } from './lore_profile_sync.js';
 import { inheritPaused } from './task_recovery.js';
 import { matchesTurn, realtimeEventAt } from './turn_identity.js';
 import { detectTransAmPresence } from './transam_bridge.js';
 import { awaitingOpeningReply } from './opening_turn.js';
+import { selectedRoleReader } from './branch_sync.js';
+import { profileCandidates, profileReviewPlan, profileBatches, profilePacket, PROFILE_REVIEW_RULES, decodeProfileReview, applyProfileReview } from './profile_review.js';
 
 export async function consolidateChapters(npcId,{useLlm,minFactsPerChapter,keepRecentFloors},signal,valid) {
         const chatId = currentChatId();
@@ -227,6 +229,10 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
     try { entries=await (shared ? (shared.promise ??= load()) : load()); }
     catch { entries=[]; entries.incomplete=true; }
     if (signal?.aborted || currentChatId() !== chatId) return {ok:false,reason:'chat_changed'};
+    // A temporarily absent card is not evidence that its book was
+    // removed. Avoid publishing a spurious empty profile during generation.
+    if (!entries.length && !entries.bookRead && !entries.incomplete && !ctx.characters?.[ctx.characterId])
+        return {ok:false,reason:'no_lore_match'};
     const match = matchLoreEntriesForNpc(entries, npc.name || resolved, npc.aliases || []);
     if (!match.matched.length && !match.stages?.length) {
         const state=entries.incomplete?'waiting':'missing';
@@ -314,7 +320,7 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
     }
     // Empty strings are a valid model response shape but cannot complete
     // an NPC file. Keep real fields and salvage labeled book values locally.
-    const fields=['role','appearance','status','publicTraits','privateTraits'];
+    const fields=['role','identity','affiliation','appearance','status','publicTraits','privateTraits'];
     const emptyReply=extracted && !fields.some(key=>extracted[key]);
     const partial = entries.incomplete || (canUseSubApi && !extracted && !localOnly);
     const local=heuristicExtractProfileFromLore(npc.name || resolved,resolvedLoreText);
@@ -322,14 +328,15 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
         if (partial && !localOnly) traceFlow('fallback',floorIndex,{},true);
         extracted = local;
     } else {
-        for (const k of ['role','appearance','publicTraits']) if (!extracted[k] && local[k]) extracted[k]=local[k];
+        if (local.identity && extracted.role===local.identity) extracted.role=local.role;
+        for (const k of ['role','identity','affiliation','appearance','publicTraits']) if (!extracted[k] && local[k]) extracted[k]=local[k];
     }
     // A profile response cannot introduce powers from the encounter, a
     // later route or unsupported free text. Use only labeled book entries.
     extracted.abilities=match.abilities || [];
     const hasProfile=fields.some(k=>extracted?.[k]) || extracted.abilities.length>0;
     if (extracted && (loreUserName || loreCharName)) {
-        for (const field of ['role', 'appearance', 'status', 'publicTraits', 'privateTraits']) {
+        for (const field of fields) {
             if (typeof extracted[field] === 'string' && extracted[field]) {
                 extracted[field] = resolveLorePlaceholders(extracted[field], {
                     userName: loreUserName,
@@ -500,49 +507,82 @@ export function enqueueNpcLoreProfileSync(chatId, npcIds = [], floorIndex = null
         options.refusedGrants?.length ? 0:1,null,floorIndex);
 }
 
-// Smart backfill reads the character book once, locally. Only copy labeled,
-// stable public fields to characters with a proven raw appearance. Analysis
-// can still refresh these provisional values the next time the NPC appears.
-export async function supplementBackfillProfiles(target,ctx,signal) {
-    if (typeof collectCharacterLoreEntries!=='function' || signal?.aborted) return [];
-    const first=new Map(), filter=currentStoryFilter();
-    for (const e of target.events.values()) {
-        if (!e.participants?.length || e.sourceDeleted || e.npcRepair || e.backfill?.book || e.backfill?.sourceDeleted ||
-            e.backfill?.attemptOnly || e.backfill?.confirmedBody || e.partialDelta || e.incompleteExtraction) continue;
-        const floor=e.messageId, row=ctx.chat?.[floor];
-        const stamp=e.floorStamp || e.backfill?.refs?.find(([i])=>i===floor)?.[1];
-        if (!row || row.is_user || row.is_system || !stamp || (e.swipe??e.backfill?.swipe??0)!==(row.swipe_id??0)) continue;
-        let body;
-        for (const id of e.participants) {
-            const n=target.npcs.get(id);
-            if (!n || target.isNpcArchived(id) || target.findExcludedNpc(id) || target.isPersonaReference(id) ||
-                (first.get(id)?.floor??Infinity)<=floor) continue;
-            const p=target.getNpcProfile(id);
-            if (p.role && p.appearance && p.publicTraits) continue;
-            if (body===undefined) body=stamp===floorStamp(row) ? turnEvidence(rowData(row).text,floor,filter).prose : '';
-            if (body && n.name?.length>=2 && body.includes(n.name)) first.set(id,{id,floor,originEvent:e.backfill?e.id:null});
-        }
-    }
-    if (!first.size) return [];
-    let entries;
+// Executed only by the user's smart backfill, never by opening a chat,
+// writing a reply or the automatic TRANS-AM summary handoff. Analyze a
+// detached graph while the writer stays available to other operations.
+export async function supplementBackfillProfiles(target,ctx,{signal,check,setProgress,route,watchLore}) {
+    const stats={checked:0,local:0,fields:0,batches:0,failed:0,refused:0,empty:0};
+    const roster=profileCandidates(target,ctx,selectedRoleReader(ctx.chat));
+    stats.checked=roster.length;
+    stats.unmatched=roster.unmatched;
+    if (!roster.length || signal?.aborted) return stats;
+    let entries=[];
     try {
-        entries=await boundedTurnWait(collectCharacterLoreEntries(ctx,{excludeBooks:[summaryBook(ctx)]}),20000,signal);
-    } catch { return []; }
-    // A failed auxiliary read prevents withdrawals and a "ready" status,
-    // but cannot erase usable evidence from other successfully read books.
-    if (!entries || signal?.aborted) return [];
-    const result=[];
-    for(const record of first.values()) {
-        const n=target.npcs.get(record.id);
-        if (!n) continue;
-        const match=matchLoreEntriesForNpc(entries,n.name,n.aliases);
-        const local=localBackfillProfile(ctx,n.name,match);
-        const patch={};
-        const p=target.getNpcProfile(record.id);
-        for (const k of ['role','appearance','publicTraits']) {
-            if (!p[k] && !p.protectedFields.includes(k) && local[k]) patch[k]=local[k];
-        }
-        if (Object.keys(patch).length) result.push({...record,patch,partial:!!entries.incomplete});
+        entries=await boundedTurnWait(collectCharacterLoreEntries(ctx,{excludeBooks:[summaryBook(ctx)],watchLore}),20000,signal);
+    } catch {
+        entries=[];entries.incomplete=true;
     }
-    return result;
+    if (signal?.aborted) return stats;
+    check();
+    stats.incomplete=Boolean(entries.incomplete);
+    const plans=[];
+    for(const person of roster) {
+        const {id,name,first:floor,originEvent}=person;
+        const match=matchLoreEntriesForNpc(entries,name,target.npcs.get(id).aliases,{matchNames:true});
+        const local=localBackfillProfile(ctx,name,match);
+        const p=target.getNpcProfile(id);
+        const patch={};
+        for (const k of ['role','identity','affiliation','appearance','publicTraits']) {
+            if (local[k] && !p[k] && !p.protectedFields.includes(k) &&
+                !Object.values(p).includes(local[k]) && !Object.values(patch).includes(local[k])) patch[k]=local[k];
+        }
+        if (Object.keys(patch).length && target.updateNpcProfile(id,patch,{
+            floor,originEvent,source:'lorebook',onlyEmpty:true,
+            ...(!p.loreSeeded && {loreStatus:entries.incomplete?'partial':'local'})
+        }).changed) stats.local+=Object.keys(patch).length;
+        const plan=profileReviewPlan(target,person,profileSettingSources(ctx,name,match),route);
+        if (plan) plans.push(plan);
+    }
+    const batches=profileBatches(plans);
+    const s=getSettings();
+    const {kind,config}=analysisProvider(s);
+    if (batches.length && (!route || inheritPaused(s))) stats.failed=batches.length;
+    else for (const [i,batch] of batches.entries()) {
+        if (signal?.aborted) break;
+        check();
+        setProgress('正在补齐角色档案 · 第 '+(i+1)+' / '+batches.length+' 批 · '+batch.length+' 人');
+        const packet=profilePacket(batch);
+        const systemPrompt=buildBackfillSystemPrompt(PROFILE_REVIEW_RULES,{
+            mode:config.mode,customSystemPrefix:config.customSystemPrefix
+        });
+        stats.batches++;
+        try {
+            const answers=await traceApiCall('智能补档',ctx,async diagnostics=>{
+                const raw=await boundedTurnWait(generateSummary(config,{
+                    kind,systemPrompt,prompt:packet.prompt,requireComplete:true,signal,diagnostics,
+                    responseLength:Math.max(1536,batch.length*1300),timeoutMs:90000
+                },ctx),90000,signal);
+                diagnostics.responseChars=raw?.length;
+                diagnostics.decoding=true;
+                return decodeProfileReview(raw);
+            });
+            if (signal?.aborted) break;
+            check();
+            const result=applyProfileReview(target,packet,answers,route);
+            stats.fields+=result.count;
+            stats.refused+=result.refused;
+        } catch (err) {
+            if (signal?.aborted) break;
+            check();
+            stats.failed++;
+            // Never start a second request while an unresponsive host may
+            // still be running the previous batch.
+            if (err?.code==='TURN_TIMEOUT'||err?.name==='AbortError'||[401,403,429].includes(err?.status)) {
+                stats.failed+=batches.length-i-1;
+                break;
+            }
+        }
+    }
+    for (const {id} of roster) if (!target.formatNpcProfileText(id).hasAny && !target.getNpcProfile(id).items) stats.empty++;
+    return stats;
 }

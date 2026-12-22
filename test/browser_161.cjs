@@ -257,6 +257,7 @@ async function scenario(browser,width) {
             // A stored profile must wrap before the first keystroke, even when
             // its management drawer was hidden at the time of the initial load.
             const loaded={
+                identity:"驻港观察员",affiliation:"北港公会",health:"左腕扭伤；右腿骨折",items:"铜钥匙；票据",
                 role:'航运档案管理员，平日负责收集沿岸的水文记录，遇到雾天还要跟随领航员登船，核对每艘渔船的航线和靠岸时间。'.repeat(2),
                 appearance:'右手总握着一本旧航海簿，封面印着编号 '+ 'WX37'.repeat(32) + '。尾',
                 status:'暂住南街的旅店，等下一趟船。'.repeat(8),

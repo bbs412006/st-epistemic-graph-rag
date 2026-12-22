@@ -36,7 +36,7 @@ test('角色建图升级快照独立保留最早版本和3.0之前的副本，�
     assert.ok(!await db.upgradeCopy('旧聊天'));
 });
 
-test('口吻只读有效正文，拒绝改文、切候选和不匹配的前置用户轮',async()=>{
+test('人物核对只读有效正文，拒绝改文、切候选和不匹配的前置用户轮',async()=>{
     const chat=[{is_user:true,mes:'怎么了？'},{is_user:false,mes:'<ta_plan>私密计划</ta_plan><ta_zh>沈星说：“在下明白。”</ta_zh><ta_record>摘要</ta_record>',swipe_id:1}];
     const {idxSandbox:e}=await bootHarness({chat});
     const ev={messageId:1,floorStamp:floorStamp(chat[1]),swipe:1,userStamp:floorStamp(chat[0])};
@@ -62,7 +62,7 @@ test('回填较早楼时，未来揭晓的真名不能从登记名单泄露',asy
     assert.deepEqual(list('长风就是沈星。',12),['沈星','长风','陆离']);
 });
 
-test('只有已验证的反复用语也能进入本人请求，空白人物不注入空块',async()=>{
+test('移除人物年表后，重复口吻不再占用提示词，空白人物不注入空块',async()=>{
     const {host,ingest}=await import('./character_eval/evaluate.mjs');
     const {ask,reply}=await import('./character_eval/story.mjs');
     const h=await host([]), {ctx,env,g}=h;
@@ -80,10 +80,8 @@ test('只有已验证的反复用语也能进入本人请求，空白人物不�
         Object.assign(env.getSettings(),{activeSpeaker:name,speakerMode:'manual',summaryApi:{mode:'tavern'}});
         await env.epistemicGraphInterceptor(structuredClone(ctx.chat),8192,assert.fail,'normal');
         const text=prompts.get('epistemic_graph_rag')||'';
-        if(name==='沈星'){
-            assert.match(text,/本人用语.*在下/);
-            assert.doesNotMatch(text,/路过|转转|走走/);
-        }else assert.equal(text,'');
+        assert.doesNotMatch(text,/本人用语|在下|路过|转转|走走/);
+        assert.equal(text,'');
     }
 });
 

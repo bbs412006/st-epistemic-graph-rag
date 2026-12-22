@@ -292,7 +292,7 @@ export async function traceApiCall(task, ctx, run, floor = null, probe = false) 
         throw err;
     } finally {
         if (chatId && chatId===currentChatId() && failure?.name!=='AbortError' && !probe) {
-            const stage=({'世界书建档':'loreApi','召回评分':'judgeApi','阶段结晶':'episodeApi'})[task] || 'backfillApi';
+            const stage=({'智能补档':'profileReviewApi','世界书建档':'loreApi','召回评分':'judgeApi','阶段结晶':'episodeApi'})[task] || 'backfillApi';
             info.elapsed=Math.round(nowMs()-start);
             traceFlow(stage,floor,apiFlowFields(info,failure),!!failure,chatId);
         }

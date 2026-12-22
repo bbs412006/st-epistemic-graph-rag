@@ -2,7 +2,7 @@
  * 图谱导入 / 导出（与 SillyTavern 无关的纯逻辑，便于离线测试）
  */
 
-import { repairProfileHeadings } from './graph_primitives.js';
+import { PROFILE_FIELDS, repairProfileHeadings } from './graph_primitives.js';
 import { identityProof, identityNotes } from './character_identity.js';
 import { restoreAliasSources } from './alias_sources.js';
 import { sheetEvidence } from './character_sheet.js';
@@ -852,7 +852,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
             const hasAliases = Boolean(v?.aliases?.length);
             const hasArchived = Boolean(v?.archived);
             const hasProfile = Boolean(v?.profile && typeof v.profile === 'object' && (
-                v.profile.role || v.profile.appearance || v.profile.status || v.profile.publicTraits || v.profile.privateTraits || v.profile.loreSeeded || (Array.isArray(v.profile.revisions) && v.profile.revisions.length)
+                PROFILE_FIELDS.some(field=>v.profile[field]) || v.profile.loreSeeded || (Array.isArray(v.profile.revisions) && v.profile.revisions.length)
             ));
             const hasRelations = Boolean(v?.relations && typeof v.relations === 'object' && Object.keys(v.relations).length > 0);
             const hasChapters = Boolean(Array.isArray(v?.chapters) && v.chapters.length > 0);

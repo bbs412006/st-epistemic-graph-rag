@@ -7,10 +7,9 @@ import { askConfirmation, dismissConfirmation } from './ui_dialogs.js';
 import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
-import { createCharacterStory, storySource } from './ui_character_story.js';
+import { showSource, storySource } from './ui_profile_source.js';
 
-const PANEL_VERSION = '3.0.1';
-let characterStory = null;
+const PANEL_VERSION = '3.0.2';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -51,7 +50,7 @@ const apiKinds = ['summary', 'analysis', 'vector'];
 const apiExpandedState = { summary: false, analysis: false, vector: false };
 const apiScopes = {
     summary: '后台建图、局部补抽、失败重试、历史回填、三红归档补缺、单人物补缺',
-    analysis: '世界书建档与同步、角色阶段结晶、回复后的召回 AI 评分、可选的正文前精排（仅副接口）',
+    analysis: '智能补缺时的角色补档、世界书建档与同步、角色阶段结晶、回复后的召回 AI 评分、可选的正文前精排（仅副接口）',
     vector: '记忆和查询向量化、语义召回、补齐及校验旧向量'
 };
 const thinkingLevels = {default:'跟随模型', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'极高'};
@@ -221,7 +220,7 @@ function releasePanel() {
     if (mountedPanel && typeof dismissConfirmation === 'function') dismissConfirmation(mountedPanel);
     choices?.destroy();
     scrollUI?.destroy();
-    choices = scrollUI = mountedPanel = characterStory = null;
+    choices = scrollUI = mountedPanel = null;
     if (noticeTimer) clearTimeout(noticeTimer);
     noticeTimer = null;
 }
@@ -931,60 +930,60 @@ function memoriesTabHtml() {
         <div class="egm-alias-insights" data-wb="aliasInsights" hidden></div>
 
         <div class="egm-npc-manage-drawer" data-wb="npcManageDrawer" data-open="${npcManageOpen ? 'true' : 'false'}">
-          <section class="egm-story" data-wb="characterStory" hidden>
-            <button type="button" data-action="toggleCharacterStory" aria-expanded="false" aria-controls="egm-story-body">
-              ${egIcon('history')}<strong>人物年表</strong><small>档案 · 身份 · 口吻</small>${egIcon('down')}
-            </button>
-            <div id="egm-story-body" class="egm-story-body" hidden>
-              <div class="egm-story-nav" role="group" aria-label="人物资料">
-                <button type="button" data-action="storyView" data-story-view="timeline">年表</button>
-                <button type="button" data-action="storyView" data-story-view="sheet">档案</button>
-                <button type="button" data-action="storyView" data-story-view="identities">身份</button>
-                <button type="button" data-action="storyView" data-story-view="voice">口吻</button>
-              </div>
-              <div class="egm-story-sub"><span class="egm-story-count" tabindex="-1" role="status"></span><small>仅供作者查看</small></div>
-              <ol></ol>
-              <p class="egm-story-empty" hidden></p>
-              <div class="egm-story-pager" hidden>
-                <button type="button" class="egm-pill-btn" data-action="storyPrev">上一页</button>
-                <span></span>
-                <button type="button" class="egm-pill-btn" data-action="storyNext">下一页</button>
-              </div>
-            </div>
-          </section>
           <div class="egm-settings-card egm-profile-card" data-wb="npcProfileCard">
             <div class="egm-profile-head">
               <strong class="egm-section-title">角色档案</strong>
               <span class="egm-hint-text" data-wb="npcProfileMeta" style="margin:0;font-size:11.5px;"></span>
             </div>
             <div class="egm-profile-activity" data-wb="profileActivity" hidden></div>
-            <div class="egm-settings-grid egm-profile-grid">
+            <div class="egm-profile-grid">
               <label class="egm-meta-field">
-                <span>身份 / 职业（公开）</span>
-                <textarea class="text_pole" rows="1" data-profile-field="role" placeholder="如：县高中高二转学生" maxlength="160"></textarea>
+                <span>身份</span>
+                <textarea class="text_pole" rows="1" data-profile-field="identity" placeholder="特派调查员" maxlength="160"></textarea>
+                <small class="egm-profile-origin" data-profile-origin="identity"></small>
+              </label>
+              <label class="egm-meta-field">
+                <span>职业与职务</span>
+                <textarea class="text_pole" rows="1" data-profile-field="role" placeholder="急诊科医生" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="role"></small>
               </label>
               <label class="egm-meta-field">
-                <span>外显特征 / 伤势装束（公开）</span>
-                <textarea class="text_pole" rows="1" data-profile-field="appearance" placeholder="如：左腕系红绳、右肩缠绷带" maxlength="160"></textarea>
+                <span>所属势力</span>
+                <textarea class="text_pole" rows="1" data-profile-field="affiliation" placeholder="北港公会" maxlength="160"></textarea>
+                <small class="egm-profile-origin" data-profile-origin="affiliation"></small>
+              </label>
+              <label class="egm-meta-field">
+                <span>外貌与穿戴</span>
+                <textarea class="text_pole" rows="1" data-profile-field="appearance" placeholder="短发、灰外套" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="appearance"></small>
               </label>
               <label class="egm-meta-field">
-                <span>当前处境（公开）</span>
-                <textarea class="text_pole" rows="1" data-profile-field="status" placeholder="如：借住在老茶馆后院" maxlength="160"></textarea>
+                <span>当前处境</span>
+                <textarea class="text_pole" rows="1" data-profile-field="status" placeholder="暂住港区" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="status"></small>
               </label>
               <label class="egm-meta-field">
-                <span>公开性格 / 社交印象</span>
-                <textarea class="text_pole" rows="1" data-profile-field="publicTraits" placeholder="如：话少警觉、随身带旧相机" maxlength="160"></textarea>
+                <span>伤势与健康</span>
+                <textarea class="text_pole" rows="1" data-profile-field="health" placeholder="左臂扭伤" maxlength="160"></textarea>
+                <small class="egm-profile-origin" data-profile-origin="health"></small>
+              </label>
+              <label class="egm-meta-field">
+                <span>持有物品</span>
+                <textarea class="text_pole" rows="1" data-profile-field="items" placeholder="多件用顿号分隔" maxlength="160"></textarea>
+                <small class="egm-profile-origin" data-profile-origin="items"></small>
+              </label>
+              <label class="egm-meta-field">
+                <span>公开印象</span>
+                <textarea class="text_pole" rows="1" data-profile-field="publicTraits" placeholder="沉稳、有耐心" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="publicTraits"></small>
               </label>
+              <label class="egm-meta-field egm-profile-private">
+                <span>${egIcon('lock')} 内在底细 · 仅本人视角</span>
+                <textarea class="text_pole" rows="1" data-profile-field="privateTraits" placeholder="正在暗中调查失踪案" maxlength="160"></textarea>
+                <small class="egm-profile-origin" data-profile-origin="privateTraits"></small>
+              </label>
             </div>
-            <label class="egm-meta-field">
-              <span>${egIcon('lock')} 内在底细 / 隐藏身份（仅本人视角）</span>
-              <textarea class="text_pole" rows="1" data-profile-field="privateTraits" placeholder="如：暗中调查三年前失踪案真相" maxlength="160"></textarea>
-              <small class="egm-profile-origin" data-profile-origin="privateTraits"></small>
-            </label>
+            <ul data-wb="profileDetails" class="egm-profile-details" hidden></ul>
             <label class="egm-meta-field egm-profile-scope">
               <span>生效范围</span>
               <select class="text_pole" data-wb="profileScope">
@@ -1181,7 +1180,7 @@ function backfillTabHtml(state = {}) {
           <input type="radio" name="egm-mode" value="gap" ${mode === 'gap' ? 'checked' : ''}>
           <div class="egm-radio-body">
             <strong>智能补缺（推荐）</strong>
-            <span>优先用回复原文补缺，包括最近楼层和可核验的折叠楼。用户输入不单独回填。原文缺失时再用归档。</span>
+            <span>优先用回复原文补缺，包括最近楼层和可核验的折叠楼，原文缺失时再用归档。用户输入不单独回填。开启「世界书档案对齐」后，待补 0 楼也会核对角色档案，必要时分批调用记忆分析接口。</span>
           </div>
         </label>
         <label class="egm-radio-card ${mode === 'book' ? 'is-selected' : ''}">
@@ -1672,8 +1671,8 @@ function settingsTabHtml(state = {}) {
             <option value="inline" ${s.realtimeBuildMode === 'inline' ? 'selected' : ''} data-description="主模型随回复建图，哈罗本地校验。漏项保留供智能补缺，不发起后台建图请求。" data-icon="edit">主模型内联</option>
           </select>
         </div>
-        <label class="egm-pref-row" title="登场时按需从世界书提取，智能补缺时也在本机核对同名角色卡">
-          <span>世界书档案对齐<small>登场时按设置分析，智能补缺在本机核对设定与同名角色卡</small></span>
+        <label class="egm-pref-row" title="自动建档会调用记忆分析接口，手动修订和主动清空受保护">
+          <span>世界书档案对齐<small>登场时核对设定。智能补缺会将相关原文和角色设定发给记忆分析接口补档</small></span>
           <input type="checkbox" data-config-field="autoSeedProfileFromLore" ${s.autoSeedProfileFromLore !== false ? 'checked' : ''}>
         </label>
         <label class="egm-pref-row">
@@ -2249,7 +2248,8 @@ function updateApiVisibility(section, preferred) {
 
 // Author-only UI. Keep the full history out of every NPC pill and model prompt.
 const profileLabels = {
-    role: '身份', appearance: '外显特征', status: '当前处境', publicTraits: '公开印象', privateTraits: '内在底细'
+    identity: '身份', role: '职业与职务', affiliation: '所属势力', appearance: '外貌与穿戴',
+    status: '当前处境', health: '伤势与健康', items: '持有物品', publicTraits: '公开印象', privateTraits: '内在底细'
 };
 const profileEditors = new WeakMap();
 
@@ -2331,6 +2331,22 @@ function readProfileEdits(card, editor) {
     return patch;
 }
 
+// Render only evidence not already present in an editable field.
+// The projection scans the fact history, so keep it out of the closed drawer.
+function renderProfileDetails(card,editor) {
+    const box=card?.querySelector('[data-wb="profileDetails"]');
+    if (!box || !editor || !actions?.inspectNpcDetails || !npcManageOpen) return;
+    const stamp=JSON.stringify([editor.key,editor.timeline?.revision,editor.timeline?.floor]);
+    if (editor.detailsStamp===stamp) return editor.details;
+    editor.details=actions.inspectNpcDetails(editor.npcId);
+    const rows=editor.details?.details || [];
+    editor.detailsStamp=stamp;
+    box.hidden=!rows.length;
+    box.innerHTML=rows.map(row=>'<li><strong>'+escapeHtml(row.label)+'</strong>'+
+        '<span class="egm-story-value">'+escapeHtml(row.value)+'</span>'+storySource(row)+'</li>').join('');
+    return editor.details;
+}
+
 function renderProfileEditor(panel, profile, chatId, npcId) {
     const card = panel.querySelector('[data-wb="npcProfileCard"]');
     if (!card) return;
@@ -2359,23 +2375,37 @@ function renderProfileEditor(panel, profile, chatId, npcId) {
     const draft = editor.drafts.get(key);
     editor.timeline = actions?.inspectNpcProfileHistory?.(npcId);
     editor.key = key;
-    editor.profile = profile;
+    editor.original = profile;
+    editor.npcId=npcId;
+    const details=renderProfileDetails(card,editor);
+    editor.structured=Boolean(details);
+    editor.profile = {...profile,...details?.fields};
     if (switched) editor.limit = 20;
     editor.scope.value = draft?.scope || 'current';
     let changed = switched;
+    const origins=[];
     for (const [field, input] of Object.entries(editor.inputs)) {
-        const value = draft?.patch[field] ?? profile[field] ?? '';
+        const value = draft?.patch[field] ?? editor.profile[field] ?? '';
         if (input.value !== value) {
             input.value = value;
             changed = true;
         }
         const source = card.querySelector(`[data-profile-origin="${field}"]`);
-        if (source) source.textContent = profileOrigin(editor.timeline?.fields?.[field]);
+        if (source) {
+            const saved=editor.timeline?.fields?.[field];
+            const origin=saved?.source==='manual' ? saved : details?.origins?.[field] || saved;
+            source.textContent=value || saved?.source==='manual' ? profileOrigin(origin) : '';
+            if (value) origins.push(source);
+        }
     }
     if (changed) editor.fit?.();
     const count = editor.timeline?.changes?.length || 0;
     const meta = card.querySelector('[data-wb="npcProfileMeta"]');
-    if (meta) meta.textContent = count ? `${count} 条字段记录` : '可手动填写或从世界书同步';
+    const filled=Object.keys(profileLabels).filter(k=>editor.profile[k]).length;
+    const common=origins.length>1 && origins[0].textContent && origins.every(node=>node.textContent===origins[0].textContent)
+        ? origins[0].textContent : '';
+    if (common) for(const node of origins) node.textContent='';
+    if (meta) meta.textContent = filled ? '已记录 '+filled+' 项'+(common?' · '+common:'') : '可在「回填」运行智能补缺';
     const activity=card.querySelector('[data-wb="profileActivity"]');
     const recent=editor.timeline?.activity?.[0];
     if (activity) {
@@ -2754,7 +2784,6 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     }
     if (npcBox) npcBox.hidden = Boolean(selectedPersonaId);
     if (!npcs.length) {
-        characterStory?.sync(inspector, '');
         rosters.delete(npcSelect);
         changeRoleDraft(panel, '', '');
     }
@@ -2856,7 +2885,6 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
 
     if (!listOnly) {
         const rosterChanged = syncRoster(npcSelect, pillsNode, npcs, countFor);
-        characterStory?.sync(inspector, selectedNpcId);
 
         if (selectedPersonaId) {
             renderPersona(panel, state);
@@ -2871,8 +2899,11 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         const compactSub = panel.querySelector('[data-wb="npcCompactSub"]');
         if (compactSub) {
             const pieces = [];
+            if (profile.identity && profile.identity!==profile.role) pieces.push(profile.identity);
             if (profile.role) pieces.push(profile.role);
+            if (profile.affiliation) pieces.push(profile.affiliation);
             if (profile.status) pieces.push(profile.status);
+            if (!pieces.length && profile.health) pieces.push(profile.health);
             if (!pieces.length && profile.appearance) pieces.push(profile.appearance);
             if (!pieces.length && profile.publicTraits) pieces.push(profile.publicTraits);
             if (!pieces.length && profile.privateTraits) pieces.push('已记录私密信息');
@@ -3730,12 +3761,15 @@ async function handleClick(event) {
         return;
     }
     try {
-        if (action === 'toggleCharacterStory' || action === 'storyView' || action === 'storyNext' ||
-            action === 'storyPrev' || action === 'storySource') {
-            if (!memoryState?.inspector || !characterStory?.handle(action, button, memoryState.inspector)) {
+        if (action === 'storySource') {
+            const inspector=memoryState?.inspector;
+            const card=button.closest('[data-wb="npcProfileCard"]');
+            const editor=card && profileEditors.get(card);
+            if (!inspector || (card && (editor?.npcId!==selectedNpcId ||
+                editor?.timeline?.revision!==inspector.graphVersion))) {
                 refreshMemoryPanel();
                 setNotice('当前人物或楼层已变化，请重新查看。','warn');
-            }
+            } else showSource(button,actions);
             return;
         }
         if (action === 'extensionUpdate') {
@@ -3856,7 +3890,7 @@ async function handleClick(event) {
             const model = editor.timeline;
             if (model) patch.__profileEdit = {
                 chatId: model.chatId, npcId: targetNpc, floor: model.floor, stamp: model.stamp, swipe: model.swipe,
-                scope: all ? 'all' : 'current',
+                scope: all ? 'all' : 'current', structured:editor.structured,
                 before: Object.fromEntries(fields.map(f => [f, editor.profile[f] || '']))
             };
             const draft = editor.drafts.get(key);
@@ -4253,8 +4287,12 @@ async function handleClick(event) {
             npcManageOpen = !npcManageOpen;
             const drawer = panel?.querySelector('[data-wb="npcManageDrawer"]');
             if (drawer) drawer.dataset.open = npcManageOpen ? 'true' : 'false';
-            if (npcManageOpen) profileEditors.get(panel?.querySelector('[data-wb="npcProfileCard"]'))?.fit?.();
-            else characterStory?.close();
+            if (npcManageOpen) {
+                const card=panel?.querySelector('[data-wb="npcProfileCard"]');
+                const editor=profileEditors.get(card);
+                if (editor) renderProfileEditor(panel,editor.original,roleChat,selectedNpcId);
+                editor?.fit?.();
+            }
             syncManageControl(panel, npcManageOpen);
             return;
         }
@@ -4961,6 +4999,11 @@ async function handleClick(event) {
             renderWorkbench(actions?.getState?.(), { listOnly: true });
             return;
         }
+        if (action==='start' && root().querySelector('[name="egm-mode"]:checked')?.value!=='book' &&
+            actions.getState().settings?.autoSeedProfileFromLore!==false && analysisApiDirty()) {
+            setNotice('请先保存记忆分析所用的接口设置','warn');
+            return;
+        }
         if ((action === 'start' || action === 'reindex' || action==='repairNpc') && graphApiDirty()) {
             setNotice('请先保存自定义接口设置再运行', 'error', 0);
             return;
@@ -5195,7 +5238,6 @@ function bindPanel() {
     if (mountedPanel === panel) return;
     if (mountedPanel) releasePanel();
     mountedPanel = panel;
-    if (typeof createCharacterStory === 'function') characterStory = createCharacterStory(panel, actions);
     void updateVersion(panel);
     // Android back can send a dialog cancel without a keyboard event. Only
     // consume it for the visible editor, leaving nested dialogs to handle it.

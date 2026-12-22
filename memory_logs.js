@@ -667,7 +667,7 @@ const flowLabels = {
     switched:'连接或正文规则已变化 · 核对后手动重试', excluded:'正文已按规则排除', emptyBody:'清理后无有效正文', compact:'只有折叠摘要 · 原文不可用',
     withdrawn:'世界书不再匹配 · 已撤回仅来自该书的字段', protected:'已保留手改或剧情字段',
     inlineFallback:'后台建图暂不可用 · 已启用内联规则', recall:'已完成召回与预算筛选', skipRecall:'首轮跳过召回（待回复后建图）', running:'恢复后台任务', quota:'接口额度不足 · 已暂停该连接',
-    fragment:'分片请求结束', loreApi:'世界书建档接口', judgeApi:'召回评分接口', episodeApi:'阶段结晶接口',
+    fragment:'分片请求结束', loreApi:'世界书建档接口', profileReviewApi:'智能补档接口', judgeApi:'召回评分接口', episodeApi:'阶段结晶接口',
     planOpen:'计划块缺少结束标签 · 请到回填预览此楼',
     noHolder:'事实缺少有效知情人 · 保留原文', missingEvidence:'秘密或线索没有可用证据 · 保留原文',
     grantRejected:'获知证据未通过 · 保留原文',

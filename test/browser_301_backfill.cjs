@@ -1,4 +1,4 @@
-// Exercise the actual smart-backfill button, IndexedDB, and both profile views.
+// Exercise the actual smart-backfill button, IndexedDB, and role activity.
 const {chromium}=require('playwright');
 const fs=require('node:fs');
 const path=require('node:path');
@@ -49,35 +49,29 @@ async function verify(browser,width){
             story.g.getNpcProfile('沈星').publicTraits==='沉稳细致');
         await click('[data-tab="memories"]');
         await act('toggleNpcManage');
-        const drawer=panel.locator('[data-wb="characterStory"]');
         const card=panel.locator('[data-wb="npcProfileCard"]');
         for(const [field,value] of Object.entries({role:'北港医生',appearance:'黑色短发',publicTraits:'沉稳细致'})){
             assert.equal(await card.locator('[data-profile-field="'+field+'"]').inputValue(),value);
         }
         assert.match(await card.locator('[data-wb=profileActivity]').innerText(),/最近亲历.*#1.*签收/);
-        await act('toggleCharacterStory');
-        assert.match(await drawer.innerText(),/沈星签收了蓝色信封/);
-        assert.doesNotMatch(await drawer.innerText(),/#核心性格/);
-        await drawer.getByText('沈星签收了蓝色信封。',{exact:true}).locator('..').locator('[data-action=storySource]').tap();
-        assert.match(await drawer.locator('mark').innerText(),/签收/);
-        await click('[data-story-view="sheet"]');
-        assert.match(await drawer.innerText(),/最近亲历/);
-        assert.equal(await drawer.locator('.egm-story-setting').count(),3);
-        assert.equal(await drawer.locator('[data-action=storySource]').count(),1);
-        for (const box of [card,drawer]) assert.ok(await box.evaluate(el=>el.scrollWidth<=el.clientWidth+2));
+        assert.equal(await panel.locator('[data-wb=characterStory],[data-story-view]').count(),0);
+        assert.doesNotMatch(await card.innerText(),/#核心性格/);
+        assert.equal(await card.locator('[data-profile-field]').count(),9);
+        assert.equal(await card.locator('[data-wb=profileDetails] li').count(),0);
+        assert.ok(await card.evaluate(el=>el.scrollWidth<=el.clientWidth+2));
         if (opts.screenshots) {
-            await drawer.evaluate(el=>el.scrollIntoView({block:'start',behavior:'instant'}));
+            await card.evaluate(el=>el.scrollIntoView({block:'start',behavior:'instant'}));
             await page.screenshot({path:path.join(opts.screenshots,width+'-backfill.png')});
         }
         const again=await page.evaluate(async()=>{
             await story.handlers.get('CHAT_CHANGED')();
             const result=await wand.start('gap');
             return [window.calls,result.completed,story.g.facts.size,story.g.getNpcProfile('沈星').publicTraits,
-                wand.characterStory('沈星').timeline.filter(row=>row.label==='亲历').length];
+                wand.inspectNpcProfileHistory('沈星').activity.filter(row=>row.label==='最近亲历').length];
         });
         assert.deepEqual(again,[1,0,1,'沉稳细致',1]);
         assert.deepEqual(errors,[]);
-        console.log('PASS smart backfill, activity, both profiles, timeline, IndexedDB reopen and replay at '+width+'px');
+        console.log('PASS smart backfill, activity, saved fields, IndexedDB reopen and replay at '+width+'px');
     } catch(err) {
         console.error(errors,await page.evaluate(()=>[window.calls,window.story?.g.getNpcProfile('沈星'),document.querySelector('#eg-memory-panel')?.innerText?.slice(0,320)]));
         throw err;

@@ -59,7 +59,7 @@ export function isGenericTitleAlias(alias) {
     return GENERIC_TITLE_PATTERN.test(trimmed);
 }
 
-export const PROFILE_FIELDS = ['role', 'appearance', 'status', 'publicTraits', 'privateTraits'];
+export const PROFILE_FIELDS = ['role', 'appearance', 'status', 'publicTraits', 'privateTraits', 'identity', 'affiliation', 'health', 'items'];
 export const MAX_REJECTED_ALIASES = 50;
 
 export function sanitizeProfileText(val, maxLen = 160) {
@@ -77,6 +77,10 @@ export function hasOwn(obj, key) {
 
 export function emptyNpcProfile() {
     return {
+        identity: '',
+        affiliation: '',
+        health: '',
+        items: '',
         role: '',
         appearance: '',
         status: '',
@@ -109,6 +113,8 @@ export function cloneNpcProfile(raw) {
     const out = emptyNpcProfile();
     for (const k of PROFILE_FIELDS) out[k] = sanitizeProfileText(raw[k]);
     out.loreSeeded = Boolean(raw.loreSeeded);
+    if (typeof raw.reviewStamp==='string' && /^\d+:[0-9a-f]{1,8}$/u.test(raw.reviewStamp))
+        out.reviewStamp=raw.reviewStamp;
     for (const field of ['abilityBase','blockedAbilities']) if (Array.isArray(raw[field])) {
         out[field]=raw[field].filter(v=>typeof v==='string' && v.trim());
     }
