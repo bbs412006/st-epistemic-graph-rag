@@ -41,7 +41,6 @@ import { currentRelations, listNpcThreads, personaDetails, relationView } from '
 import { beginManualJob, finishManualJob, manualTask, notifyTurnWaiters, resetTurnQueue, rubyBusy } from './turn_lifecycle.js';
 import { consolidateChapters, syncNpcProfileFromLore } from './profile_tasks.js';
 import { floorIdentity } from './branch_sync.js';
-import { characterDisposition } from './role_states.js';
 import { bindLegacyVectors, reindexVectors } from './vector_tasks.js';
 import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
 import { buildExportFilename, exportGraphJson as exportGraphJsonImpl } from './graph_io.js';
@@ -586,7 +585,6 @@ export const wandActions = {
             abilities: npcObj?.abilities || [],
             profile: typeof graph.getNpcProfile === 'function' ? graph.getNpcProfile(resolved) : null,
             relations: graph.activePersonaId ? currentRelations(graph,resolved) : graph.getNpcRelations?.(resolved) || [],
-            roleStates: graph.roleStatesAt?.(resolved, Math.max(0, (getContext()?.chat?.length || 1) - 1), true) || [],
             threads: listNpcThreads(graph,resolved,Math.max(0,(getContext()?.chat?.length || 0)-1)),
             commitments: typeof graph.listCommitments === 'function' ? graph.listCommitments({ npcId: resolved }) : [],
             chapters: typeof graph.getNpcChapters === 'function' ? graph.getNpcChapters(resolved) : [],
@@ -616,27 +614,6 @@ export const wandActions = {
     },
     async deleteNpcRelation(fromNpc, targetName, stamp = null) {
         return writeRelation(fromNpc,targetName,null,stamp);
-    },
-    async saveRoleState(npcId, patch = {}) {
-        const ctx = getContext();
-        const chatId = currentChatId();
-        const floor = (ctx?.chat?.length || 0) - 1;
-        if (!npcId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob || floor < 0) return false;
-        const stamp = floorStamp(ctx.chat[floor]);
-        const swipe = ctx.chat[floor].swipe_id ?? 0;
-        return enqueueGraphWrite(chatId, async () => {
-            const live = getContext();
-            if (archiveState.backfillJob || chatId !== currentChatId() || chatId !== storeState.activeGraphChatId ||
-                live?.chat?.length !== floor + 1 || floorStamp(live.chat[floor]) !== stamp ||
-                (live.chat[floor].swipe_id ?? 0) !== swipe || !graph.npcs.has(npcId)) return false;
-            const ok = graph.updateRoleState(npcId, patch, { floor });
-            if (!ok) return false;
-            await persistCurrentGraph(chatId);
-            recordMemoryOp(chatId, { opType:'npc_profile', floor,
-                title: (patch.action === 'resolve' ? '结束心境 · ' : '更新心境 · ') + npcId });
-            uiHooks.updateStatus();
-            return true;
-        });
     },
     commitmentStamp() { return relationStamp(getContext()); },
     listCommitments(opts = {}) {
@@ -832,9 +809,7 @@ export const wandActions = {
         const ctx=getContext();
         if (!ctx?.chatId || ctx.chatId!==storeState.activeGraphChatId || !graph.npcs.has(npcId)) return null;
         const floor=(ctx.chat?.length || 0)-1;
-        const data=graph.getStructuredNpcProfile(npcId,floor);
-        data.details.push(...characterDisposition(graph,npcId,floor));
-        return data;
+        return graph.getStructuredNpcProfile(npcId,floor);
     },
     inspectNpcProfileHistory(npcId) {
         const ctx = getContext();

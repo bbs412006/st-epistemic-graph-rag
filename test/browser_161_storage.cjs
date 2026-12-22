@@ -76,10 +76,8 @@ async function seed(page) {
         ok(tell(7,'信封在书桌里。'),'relearn');
         ok(g.recordBelief({npcId:a,factId,targetNpcId:c,stance:'unaware',observedAtMsg:7,
             evidence:'沈星认为乔雨不知情。',source:'manual'}),'manual belief');
-        ok(g.updateRoleState(a,{kind:'goal',content:'找回旧信封',ttl:10},{floor:7}),'goal');
         ok(!g.switchSwipeBranch(7,0,1),'empty swipe');
         ok(tell(7,'信封被人拿走了。'),'alternate disclosure');
-        ok(g.updateRoleState(a,{kind:'goal',content:'打听信封主人',ttl:5},{floor:7}),'alternate goal');
         ok(await store.upgradeCopy('old-role',{facts:[['old','only original']]}),'pre-upgrade snapshot');
         ok(await store.upgradeCopy('old-role',{facts:[]}),'never overwrite first snapshot');
         ok(await store.upgradeCopy('old-role',{roleSchema:1,facts:[['v2','before']]},{version:300}),'v3 copy');
@@ -119,11 +117,10 @@ async function verifyAndClone(page) {
         ok(g.knowledgeAt(b,factId,3)?.distortedContent==='有一个信封。','early knowledge');
         ok(g.knowledgeAt(b,factId,6)===null,'forgotten interval');
         ok(g.knowledgeAt(b,factId)?.distortedContent==='信封被人拿走了。','alternate after reload');
-        ok(g.roleStatesAt(a,8)[0]?.content==='打听信封主人' && !g.beliefsFor(a,factId).length,'swipe isolation');
+        ok(!g.beliefsFor(a,factId).length,'swipe isolation');
         ok(g.switchSwipeBranch(7,1,0),'restored swipe');
         ok(g.knowledgeAt(b,factId)?.distortedContent==='信封在书桌里。','prior testimony');
         ok(g.beliefsFor(a,factId)[0]?.stance==='unaware' && !g.knowledgeAt(c,factId),'private belief');
-        ok(g.roleStatesAt(a,8)[0]?.content==='找回旧信封','goal restored');
         ok(await store.saveGraphWithUid('branch','child-uid',g.serialize()),'save independent child');
         const record=logs.getLogs('source')[0];
         ok(record.deliveryStatus==='sent' && record.promptPreview===prompt && record.finalMemory===final,'budget and final text');
@@ -166,7 +163,7 @@ async function verifyReload(page,expected) {
         const branch=makeGraph((await store.loadGraphByMeta('branch')).graph);
         ok(parent.knowledgeAt(b,factId).distortedContent==='信封被人拿走了。','child write changed parent');
         ok(branch.knowledgeAt(b,factId).distortedContent==='信封在书桌里。','child lost own swipe');
-        ok(branch.roleStatesAt(a,8)[0]?.content==='找回旧信封' && branch.beliefsFor(a,factId).length===1,'child private state');
+        ok(branch.beliefsFor(a,factId).length===1,'child private state');
         const compact=logs.getLogs('quota')[0];
         ok(compact?.traceReduced && compact.promptPreview.length===2400 && compact.promptChars===len,'native reduced trace after reload');
         ok(logs.getLogs('source')[0].finalMemory===window.haro.final,'unrelated log changed under quota');

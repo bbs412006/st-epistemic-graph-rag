@@ -158,7 +158,6 @@ export function recordIntroductions(graph,event,prose,item) {
         if (!nameLike(id) || graph.isPersonaReference(id) || graph.isContextualAlias(id) || graph.findExcludedNpc(id)) continue;
         if (item.event.trackedNpcs?.length && !item.event.trackedNpcs.includes(id)) continue;
         if (notes.some(note=>note.speaker===id) ||
-            item.roleStates?.some?.(r=>r?.npcId===id && typeof r.content==='string' && r.content.startsWith(id) && prose.includes(r.content)) ||
             item.profilePatches?.some?.(r=>(r?.npc || r?.npcId || r?.name)===id && typeof r.quote==='string' && r.quote.includes(id) && prose.includes(r.quote))) {
             graph.ensureNpc(id);
         }

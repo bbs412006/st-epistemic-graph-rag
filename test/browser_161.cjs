@@ -311,20 +311,6 @@ async function scenario(browser,width) {
             await selectNpc('沈星');
             assert.ok(await el(field('profile','role')).evaluate(n=>n.clientHeight<50),'short profile shrinks again');
         }
-        if(testing('saveRoleState')){
-            const list=wb('npcRoleStatesList');
-            for (const [kind,text] of [['goal','想找回旅店丢失的蓝信封'],['emotion','仍为蓝信封的去向焦虑'],['blindspot','不知蓝信封里藏着荷花印章']]){
-                await el('[data-role-state="kind"]').selectOption(kind);
-                await el('[data-role-state="content"]').fill(text);
-                await act('saveRoleState');
-                await page.waitForFunction(s=>document.querySelector('[data-wb="npcRoleStatesList"]').textContent.includes(s),text);
-            }
-            await scrollTo(list);
-            await check('states');
-            await click(action('resolveRoleState')+'[data-kind="emotion"]');
-            await page.waitForFunction(()=>document.querySelector('[data-wb="npcRoleStatesList"]').textContent.includes('已结束'));
-            assert.match(await el(list).innerText(),/想找回/);
-        }
         await tab('matrix');
         // An immediate assertion and a settled screenshot can both miss the
         // frame when the matrix first reserves space for a vertical rail.

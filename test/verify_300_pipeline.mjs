@@ -9,14 +9,13 @@ import { mergeTurnResponses } from '../turn_chunks.js';
 import * as lore from '../lore_profile_sync.js';
 
 const a='沈星', b='陆离', c='唐宁';
-const give='沈星把蓝色信封交给陆离。', goal='沈星决定找回信件。', belief='沈星以为唐宁还不知道蓝色信封的事。';
+const give='沈星把蓝色信封交给陆离。', belief='沈星以为唐宁还不知道蓝色信封的事。';
 const stance='沈星信任陆离。';
-const prose=give+goal+belief+stance;
+const prose=give+belief+stance;
 const packet=()=>({
     present:[a,b,c],trackedNpcs:[a,b,c],userPresent:[],
     facts:[{id:'a',content:give,quote:give}],
     grants:[a,b].map(npcId=>({npcId,factId:'a',quote:give,sourceType:'ACTOR'})),
-    roleStates:[{npcId:a,kind:'goal',content:goal}],
     beliefs:[{npcId:a,targetNpcId:c,factId:'a',stance:'unaware',evidence:belief}],
     relations:[{from:a,to:b,stance:'信任',quote:stance,evidence:stance},{from:b,to:a,stance:'敌视',note:'沈星是叛徒'}]
 });
@@ -55,14 +54,14 @@ async function replay(mode, {body=prose,data=packet(),enabled=true,raw}={}) {
     }
     return {g,calls,env,chat};
 }
-for (const mode of ['inline','hybrid','background','gap']) test(mode+' 心境、知情判断和有据关系沿同一来源写入并回滚',async()=>{
+for (const mode of ['inline','hybrid','background','gap']) test(mode+' 知情判断和有据关系沿同一来源写入并回滚',async()=>{
     const {g,calls}=await replay(mode);
     assert.equal(g.facts.size,1);
     assert.equal(calls.length,mode==='inline'?0:1);
     const f=[...g.facts.values()][0];
     const copy=new Graph();copy.deserialize(JSON.parse(JSON.stringify(g.serialize())));
     for (const world of [g,copy]){
-        assert.equal(world.roleStatesAt(a,1).some(s=>s.content===goal),true);
+        assert.equal(world.roleStates,undefined);
         assert.equal(world.beliefObservations.length,1);
         assert.equal(world.beliefObservations[0].factId,f.id);
         assert.equal(world.beliefObservations[0].stance,'unaware');
@@ -73,16 +72,14 @@ for (const mode of ['inline','hybrid','background','gap']) test(mode+' 心境、
         assert.deepEqual(world.getNpcRelations(b),[]);
     }
     copy.rollbackFloor(1);
-    assert.deepEqual(copy.roleStatesAt(a,1),[]);
     assert.deepEqual(copy.beliefObservations,[]);
     assert.deepEqual(copy.getNpcRelations(a),[]);
 });
-for(const mode of ['hybrid','gap']) test(mode+' 禁用他人知情判断不留记录，标签外的心境不写入',async()=>{
-    const raw=row(give+belief);raw.mes+='<ta_record>'+goal+stance+'</ta_record>';
+for(const mode of ['hybrid','gap']) test(mode+' 禁用他人知情判断不留记录，标签外的关系不写入',async()=>{
+    const raw=row(give+belief);raw.mes+='<ta_record>'+stance+'</ta_record>';
     const {g}=await replay(mode,{raw,enabled:false});
     assert.equal(g.facts.size,1);
     assert.equal(g.beliefObservations.length,0);
-    assert.deepEqual(g.roleStatesAt(a,1),[]);
     assert.deepEqual(g.getNpcRelations(a),[]);
 });
 test('后台分片重新映射判断、关系和授权引用，不串入邻段的人或证据',()=>{
@@ -96,14 +93,14 @@ test('后台分片重新映射判断、关系和授权引用，不串入邻段�
     parts[1].payload.present=[b,c];
     const wrong=mergeTurnResponses(parts);
     assert.ok(!wrong.beliefs?.length);
-    assert.ok(!wrong.roleStates?.length);
+    assert.equal(wrong.roleStates,undefined);
 });
-test('纯后台与智能回填无新事实楼保留心境且不生成知情',async()=>{
+test('纯后台与智能回填无新事实楼忽略旧 roleStates 且不生成知情',async()=>{
     for(const mode of ['background','gap']){
-        const data={...packet(),facts:[],grants:[],beliefs:[],relations:[],noNewFacts:true};
+        const data={...packet(),facts:[],grants:[],beliefs:[],relations:[],roleStates:[{npcId:a,kind:'goal',content:'沈星决定找回信件。'}],noNewFacts:true};
         if(mode==='gap') delete data.trackedNpcs;
-        const {g}=await replay(mode,{body:goal,data});
-        assert.equal(g.roleStatesAt(a,1).length,1,mode);
+        const {g}=await replay(mode,{body:'沈星决定找回信件。',data});
+        assert.equal(g.roleStates,undefined,mode);
         assert.equal(g.facts.size,0);
     }
 });
@@ -114,7 +111,6 @@ test('来源撤销时一并撤销原文回填判断，归档摘要没有写入�
     assert.equal(g.beliefObservations.length,1);
     env.retireBackfillEvents(g,new Set([event.id]));
     assert.equal(g.beliefObservations.length,0);
-    assert.equal(g.roleStates.length,0);
     assert.deepEqual(g.getNpcRelations(a),[]);
     const chat=[row(prose)];
     const unit={key:'archive',book:'book',refs:[[0,floorStamp(chat[0])]],text:prose};
@@ -146,15 +142,15 @@ test('跨片的条件句、转述、手动隐藏、旧分支与被改过的原�
         assert.equal(rawPartProse(source,invalid,prose),'');
     }
     for(const [start,end] of [['如果',''],['陆离说：“先等等。','”'],['陆离说："先等等。','"']]){
-        const body=start+goal+end+give;
+        const body=start+belief+end+give;
         const raw=row(body);
-        const later={refs:[[0,floorStamp(raw)]],text:goal+end+give};
+        const later={refs:[[0,floorStamp(raw)]],text:belief+end+give};
         assert.equal(rawPartProse(later,raw,body),give);
         const pieces=[
             {assistantStart:0,assistantText:start,payload:{facts:[],grants:[]}},
             {assistantStart:start.length,assistantText:later.text,payload:packet()}
         ];
-        assert.ok(!mergeTurnResponses(pieces,{fullProse:body}).roleStates?.length);
+        assert.ok(!mergeTurnResponses(pieces,{fullProse:body}).beliefs?.length);
     }
 });
 test('知情判断拒绝假设、转述、否定与跨句拼接，绝不覆盖同楼手动修改',async()=>{
@@ -178,24 +174,19 @@ test('真实超长后台消息中同名局部事实 ID 重启，两个判断各�
     assert.equal(calls.length,2);
     assert.equal(g.beliefObservations.length,2);
     assert.deepEqual(g.beliefObservations.map(r=>g.facts.get(r.factId)?.content),[give,give.replaceAll('蓝色','绿色')]);
-    assert.equal(g.roleStatesAt(a,1).length,1);
 });
 test('智能回填超过 6000 字时允许后片真凭据，丢弃前片虚报，撤除后片同步失效', async()=>{
     const quiet={facts:[],grants:[],present:[a,b,c],trackedNpcs:[a,b,c],noNewFacts:true,
-        roleStates:packet().roleStates,relations:packet().relations};
+        relations:packet().relations};
     const valid=packet();
     valid.relations[0].factId='a';
     const {g,env}=await replay('gap',{body:'雨。'.repeat(3200)+prose,data:prompt=>
         prompt.split(/\nSOURCE \d+\n/).slice(1).map(source=>source.includes(give)?valid:quiet)});
     assert.equal(g.facts.size,1);
     const eventId=[...g.facts.values()][0].eventId;
-    assert.equal(g.roleStates.length,1);
-    assert.equal(g.roleStates[0].segment,1);
-    assert.equal(g.roleStates[0].eventId,eventId);
     assert.equal(g.beliefObservations[0].sceneId,eventId);
     assert.equal(g.getNpcRelations(a)[0]?.stance,'信任');
     env.retireBackfillEvents(g,new Set([eventId]));
     assert.equal(g.beliefObservations.length,0);
-    assert.deepEqual(g.roleStatesAt(a,1),[]);
     assert.deepEqual(g.getNpcRelations(a),[]);
 });

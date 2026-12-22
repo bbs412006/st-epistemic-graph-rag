@@ -16,7 +16,7 @@ function copyRecoveryData(data) {
 const snapshotLabels={
     facts:'事实',events:'事件',npcs:'角色档案',knowledgeEdges:'角色知情权',personas:'主角档案',
     activePersonaId:'当前主角',personaFloors:'主角楼层归属',_floorStamps:'楼层指纹',_staleInline:'失效建图标记',
-    commitments:'约定与伏笔',swipeBranches:'候选分支',roleStates:'角色状态',beliefObservations:'角色认知',
+    commitments:'约定与伏笔',swipeBranches:'候选分支',beliefObservations:'角色认知',
     verifiedRecalls:'召回次数',judgeFeedback:'评分反馈',recallLog:'提及记录',entities:'实体索引',
     messagePresence:'在场记录',coveredFloors:'覆盖楼层',archivedNpcs:'背景角色',excludedNpcs:'排除角色',
     stateSchema:'状态格式',roleSchema:'档案格式',factSeq:'事实序号',timeAnchor:'时间基准',followupImport:'约定迁移'

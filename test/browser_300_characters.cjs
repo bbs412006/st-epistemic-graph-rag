@@ -39,11 +39,10 @@ async function inspect(browser, width) {
             const facts=[{id:'hurt',content:injury,quote:injury,entities:['user'],state:{entity:'user',field:'伤势',value:'左手腕扭伤'}}];
             await g.ingestEvent({event:{id:'ev67',messageId:67,participants:[],floorStamp:floorStamp(ctx.chat[67])},facts});
             g.projectPersonaChanges(facts,67,injury);
-            const q=['沈星怀疑有人调包了船票','沈星想知道船长去了哪里'];
-            for(const content of q)g.updateRoleState('沈星',{kind:'question',content,separate:true,ttl:0},{floor:69});
             window.storyCalls=[];
             const original=wandActions.inspectNpcDetails;
             if (wandActions.characterStory) throw Error('年表接口仍存在');
+            if (wandActions.saveRoleState) throw Error('心境接口仍存在');
             wandActions.inspectNpcDetails=id=>{storyCalls.push(id);return original(id);};
             ui.openMemoryCenter('memories');
         },width===390);
@@ -54,7 +53,9 @@ async function inspect(browser, width) {
         };
         const act=name=>click('[data-action="'+name+'"]');
         const drawer=panel.locator('[data-wb=npcProfileCard]');
-        assert.equal(await panel.locator('[data-wb=characterStory],[data-story-view]').count(),0);
+        assert.equal(await panel.locator('[data-wb=characterStory],[data-story-view],[data-wb=npcRoleStatesBox],[data-action=saveRoleState]').count(),0);
+        assert.equal(await drawer.locator('[data-wb=aliases],[data-wb=abilities]').count(),2);
+        assert.equal(await drawer.locator('[placeholder]').count(),0);
         const assertFits=async()=>assert.deepEqual(await drawer.evaluate(box=>[box,...box.querySelectorAll('ol,li,button,span,blockquote')].filter(n=>
             n.clientWidth && n.scrollWidth>n.clientWidth+2).map(n=>[n.tagName,n.className,n.clientWidth,n.scrollWidth])),[]);
         assert.deepEqual(await page.evaluate(()=>storyCalls),[]);
@@ -84,53 +85,22 @@ async function inspect(browser, width) {
         assert.doesNotMatch(await drawer.innerText(),/已换成新的回复/);
         await click('[data-wb=profileHistoryBox] summary');
         await click('[data-action=selectNpc][data-npc-id="陆离"]');
-        assert.doesNotMatch(await drawer.innerText(),/在下|船票/);
+        assert.doesNotMatch(await drawer.innerText(),/在下/);
         await click('[data-action=selectNpc][data-npc-id="沈星"]');
-        const rows = panel.locator('.egm-role-state-row').filter({hasText:'船票'});
-        await rows.locator('[data-action=resolveRoleState]').click();
-        await page.waitForFunction(()=>[...document.querySelectorAll('.egm-role-state-row')].some(row=>row.textContent.includes('船票')&&row.textContent.includes('已结束')));
-        assert.equal(await panel.locator('.egm-role-state-row').filter({hasText:'船长'}).locator('[data-action=resolveRoleState]').count(),1);
-        await click('[data-role-state=kind] + .egm-choice-trigger');
-        await page.locator('.egm-choice-menu [role=option][data-value=principle]').click();
-        await panel.locator('[data-role-state=content]').fill('绝不伪造航运档案');
-        await act('saveRoleState');
-        const rule=panel.locator('.egm-role-state-row').filter({hasText:'绝不伪造航运档案'});
-        await rule.waitFor();
-        assert.match(await rule.innerText(),/原则与底线/);
-        assert.match(await rule.innerText(),/长期/);
-        const details=panel.locator('[data-wb=profileDetails]');
-        assert.match(await details.innerText(),/绝不伪造航运档案/);
-        // The unified profile must track a new turn without another click.
-        await page.evaluate(async()=>{
-            const {ctx,g,ui}=story;
-            const {floorStamp}=await import('haro/floor_source.js');
-            const goal='沈星决定找回蓝信封。';
-            const found='沈星终于找回了蓝信封。';
-            for (const [i,content] of [[83,'沈星感到紧张。'],[85,'沈星感到焦虑。']]) {
-                const mes=content+(i===83?goal:found);
-                ctx.chat.push({is_user:true,name:'林舟',mes:'继续。'},{is_user:false,name:'沈星',mes});
-                const event={id:'ev'+i,messageId:i,participants:['沈星'],floorStamp:floorStamp(ctx.chat[i])};
-                await g.ingestEvent({event,facts:i===83?[]:[{id:'found',content:found}],
-                    epistemicGrants:i===83?[]:[{npcId:'沈星',factId:'found',sourceType:'ACTOR'}]});
-                const rows=[{npcId:'沈星',kind:'emotion',content}];
-                if (i===83)rows.push({npcId:'沈星',kind:'goal',content:goal});
-                g.recordStoryStates(rows,event.id,0,mes);
-                ui.refreshMemoryPanel();
-            }
-        });
-        assert.match(await details.innerText(),/情绪基调/);
-        await click('[data-wb=profileDetails] [data-action=storySource][data-floor="85"]');
-        assert.match(await details.locator('mark').innerText(),/感到焦虑/);
-        const goal=panel.locator('.egm-role-state-row').filter({hasText:'蓝信封'});
-        assert.match(await goal.innerText(),/第 85 楼已结束/);
-        assert.equal(await goal.locator('[data-action=resolveRoleState]').count(),0);
+        await drawer.locator('[data-wb=aliases]').fill('阿星、星哥');
+        await drawer.locator('[data-wb=abilities]').fill('辨音、速记');
+        await act('saveNpcProfile');
+        await page.waitForFunction(()=>story.g.npcs.get('沈星')?.aliases?.includes('阿星') && story.g.npcs.get('沈星')?.abilities?.includes('辨音'));
+        assert.equal(await role.inputValue(),'代班馆长');
+        assert.equal(await drawer.locator('[data-wb=aliases]').inputValue(),'阿星, 星哥');
+        assert.equal(await drawer.locator('[data-wb=abilities]').inputValue(),'辨音, 速记');
         await act('selectPersona');
         assert.equal(await drawer.isVisible(),false);
         await click('[data-role-field=health] > summary');
         await click('[data-wb=personaProfile] [data-action=storySource][data-floor="67"]');
         assert.match(await panel.locator('[data-wb=personaProfile] mark').innerText(),/左手腕扭伤/);
         assert.deepEqual(errors,[]);
-        console.log('PASS unified profile, source privacy, draft preservation, independent questions and role switches at '+width+'px');
+        console.log('PASS unified profile, moved aliases/abilities, zero placeholders, source privacy and role switches at '+width+'px');
     } finally { await page.close(); }
 }
 (async()=>{

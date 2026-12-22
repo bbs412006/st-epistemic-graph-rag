@@ -127,9 +127,6 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     // Plain silent extraction has no graph markup callback. Keep its
     // evidence tied to the raw part, including when local IDs restart.
     const silentParts = options.roleParts || [];
-    const stateParts = options.stateParts || silentParts.flatMap(({payload:part,evidence,segment=0})=>
-        evidence && Array.isArray(part.roleStates) && part.roleStates.length
-            ? [{segment,changes:part.roleStates,prose:evidence}] : []);
     // Bind each claim to the body of its own continuation segment. A quote in an
     // embedded JSON block, summary, private panel or neighbouring scene is not proof.
     const verifyGrant = [], commitments = [];
@@ -181,7 +178,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         name: String(row?.swipe_id ?? 0),
         // An edit can negate a witness without changing the model's JSON.
         // Keep the original signature when no grants contradict their source.
-        mes: JSON.stringify([payload, options.operations || [], ...(sceneTime ? [sceneTime] : []), ...(segments || []), ...stateParts, ...stamps,
+        mes: JSON.stringify([payload, options.operations || [], ...(sceneTime ? [sceneTime] : []), ...(segments || []), ...stamps,
             ...(conflicts.size ? [[...conflicts.keys()]] : []),
             ...(noNewFacts ? [{ reviewFilter, silent: !!options.silent, stamp: options.stamp }] : [])])
     });
@@ -241,10 +238,9 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         : [];
     // A continued reply rebuilds the same branch. Keep author changes made
     // on its original floor while rechecking all generated state changes.
-    const retainedStates = segments && existing && existing.swipe === (row?.swipe_id ?? 0) &&
-        existing.userStamp === player.userStamp && existing.userSwipe === player.userSwipe
-        ? targetGraph.roleStates?.filter(r => r.floor === messageId && r.source === 'manual') : null;
-    const retainedBeliefs = retainedStates ? targetGraph.beliefObservations?.filter(r =>
+    const sameContinuedBranch = Boolean(segments && existing && existing.swipe === (row?.swipe_id ?? 0) &&
+        existing.userStamp === player.userStamp && existing.userSwipe === player.userSwipe);
+    const retainedBeliefs = sameContinuedBranch ? targetGraph.beliefObservations?.filter(r =>
         r.observedAtMsg === messageId && r.source === 'manual') : null;
     const retainedAuthorEdits = new Map();
     const normalizedFacts = usableFacts.map((f,seqIndex) => {
@@ -439,18 +435,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             }
         }
     }
-    if (retainedStates?.length) targetGraph.importRoleStates(retainedStates);
     for (const row of retainedBeliefs || []) targetGraph.recordBelief(row);
-    if (stateParts.length && targetGraph.recordStoryStates) {
-        const main = events.get(eventId);
-        const scenes = [main, ...(main?.segmentIds || []).map(id => events.get(id))];
-        for (const { segment, changes, prose } of stateParts) {
-            const scene = segments ? scenes.find(s => s?.segmentIndex === segments[segment].sceneIndex) : main;
-            if (!scene) continue;
-            const states=targetGraph.recordStoryStates(changes, scene.id, segment, prose);
-            if (states && options.report) options.report.stateChanges=(options.report.stateChanges||0)+states;
-        }
-    }
     if (adapter.allowBeliefs) for (const part of silentParts) {
         if (!part.payload.beliefs?.length) continue;
         const present=part.payload.present || part.payload.participants;
@@ -622,7 +607,7 @@ export function readTurnDeltas(cleanedText) {
             const valid = payload && typeof payload === 'object' && !Array.isArray(payload) &&
                 !Object.keys(payload).some(key => !key.trim()) &&
                 typeof payload.type !== 'string' && (payload.facts === undefined || Array.isArray(payload.facts)) &&
-                (['facts','present','participants','grants','trackedNpcs','profilePatches','relations','commitments','roleStates']
+                (['facts','present','participants','grants','trackedNpcs','profilePatches','relations','commitments']
                     .some(key => Array.isArray(payload[key])) || (payload.profilePatches && typeof payload.profilePatches === 'object'));
             if (!valid) { partial = true; continue; }
             if (!closed) partial = true;

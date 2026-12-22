@@ -52,7 +52,7 @@ export function reportCounts(report = {}) {
         ...(report.sceneFiltered && {sceneFiltered:report.sceneFiltered}),
         ...(report.rejectedFacts ? {rejectedFacts:report.rejectedFacts} : {}),
         people:report.participants?.length,
-        states:report.stateChanges,beliefs:report.beliefChanges,
+        beliefs:report.beliefChanges,
         profiles:report.profileUpdatedCount,relations:report.relationUpdatedCount,commitments:report.commitmentUpdatedCount,
         promiseMatch:report.promiseMatch,promiseEvidence:report.promiseEvidence,promiseQuote:report.promiseQuote,
         persona:report.personaGrants,gaps:report.reviewGaps || 0};
@@ -88,7 +88,7 @@ export function recordRecallLog(chatId, payload) {
 
 export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时建图') {
     if (!memoryLogStore || !report) return;
-    if (report.unboundThreads || report.diagnostics || report.ingestedFacts || report.refusedGrants || report.rejectedFacts || report.commitmentUpdatedCount || report.noNewFacts || report.addedGrants || report.reviewGaps || report.profileUpdatedCount || report.relationUpdatedCount || report.stateChanges || report.beliefChanges) {
+    if (report.unboundThreads || report.diagnostics || report.ingestedFacts || report.refusedGrants || report.rejectedFacts || report.commitmentUpdatedCount || report.noNewFacts || report.addedGrants || report.reviewGaps || report.profileUpdatedCount || report.relationUpdatedCount || report.beliefChanges) {
         const parts = [report.noNewFacts ? '无新增事实' : `写入 ${report.ingestedFacts || 0} 条事实`];
         const evidence = graph.floorEvidence?.(floor, null, true);
         if (evidence?.facts) {
@@ -106,7 +106,6 @@ export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时�
         if (Array.isArray(report.participants) && report.participants.length) {
             parts.push(`在场：${report.participants.slice(0, 5).join('、')}`);
         }
-        if (report.stateChanges) parts.push('人物心境 '+report.stateChanges+' 项');
         if (report.beliefChanges) parts.push('知情判断 '+report.beliefChanges+' 项');
         if (report.profileUpdatedCount) parts.push('档案变化 '+report.profileUpdatedCount+' 项');
         if (report.relationUpdatedCount) parts.push('单向关系变化 '+report.relationUpdatedCount+' 项');

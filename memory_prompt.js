@@ -101,8 +101,7 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     const cardLines = [];
     if (profInfo.publicText) cardLines.push(`【当前角色固有档案】：${escapeXmlCloseTags(profInfo.publicText)}`);
     if (profInfo.privateText) cardLines.push(`【当前角色内在底细（仅本人可见）】：${escapeXmlCloseTags(profInfo.privateText)}`);
-    const privateStates = graph.roleStateLines(resolvedNpc, queryContext);
-    rawSupplemental.push(...privateStates, ...cardLines);
+    rawSupplemental.push(...cardLines);
     const wokenCommitments = graph.getProactiveCommitmentsForNpc(resolvedNpc, {
         autoCommitments:recallOptions?.autoCommitments, commitmentCooldown:recallOptions?.commitmentCooldown,
         currentMsgId: retrievalCutoff,
@@ -370,10 +369,6 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         }
         const { queryText, presentNpcs } = queries.get(npc);
         const currentLocation = observedPresent.includes(npc) ? options.currentLocation || '' : '';
-        const states = graph.roleStateLines(npc, {
-            currentMsgId: sceneCutoff, queryText, presentNpcs, currentLocation
-        });
-        for (const line of states) suppItems.push({ line: '- ' + line, priority: 0.74 });
         const npcCmts = graph.getProactiveCommitmentsForNpc(npc, {
             autoCommitments:recallOptions?.autoCommitments, commitmentCooldown:recallOptions?.commitmentCooldown,
             currentMsgId: sceneCutoff,

@@ -7,7 +7,7 @@ let sequence = 0;
 const fieldName = s => {
     const d = s.dataset;
     return d.configField || d.wb || d.mx || d.pg || d.field || d.addFact || d.relField ||
-        d.cmtField || d.roleState || d.beliefField || d.grantField || s.id || s.name || '';
+        d.cmtField || d.beliefField || d.grantField || s.id || s.name || '';
 };
 const titleOf = s => {
     const title = s.getAttribute('aria-label');

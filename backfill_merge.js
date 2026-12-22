@@ -238,7 +238,7 @@ export function mergeBackfillItem(graph, item, chat = null, sourceText = '') {
     // The same raw occurrence may now belong to a pre-existing fact.
     // Do not attach observations to a mismatched or author-edited account.
     const roles = {};
-    if (raw) for (const key of ['beliefs','relations','roleStates']) {
+    if (raw) for (const key of ['beliefs','relations']) {
         const rows = remapRoleReferences(item[key],id=>{
             if (blocked.has(id) || !remap.has(id)) return null;
             const finalId=remap.get(id);

@@ -7,7 +7,6 @@ const regions = [
     ['.egm-choice-pop .egm-choice-menu', 'choices', '选项', 'y'],
     ['.egm-mx-people', 'people', '人物筛选', 'y'],
     ['.egm-backfill-check [data-state="backfillPlan"]', 'backfill', '补缺预览', 'y'],
-    ['.egm-role-state-list', 'states', '角色心境', 'y'],
     ['.egm-rc-results', 'results', '关系搜索', 'y'],
     ['.egm-rc-people', 'islands', '游离角色', 'y'],
     ['.egm-rc-pending', 'pending', '待核对角色', 'y']

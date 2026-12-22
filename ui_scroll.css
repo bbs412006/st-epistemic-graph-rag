@@ -3,13 +3,13 @@
 #eg-memory-panel .egm-scroll-view { scrollbar-width:none; }
 #eg-memory-panel .egm-scroll-view::-webkit-scrollbar { display:none; }
 #eg-memory-panel :where(.egm-npc-pills,.egm-mx-workspace,[data-state="matrixCompare"],
-        .egm-backfill-check,[data-wb="npcRoleStatesBox"],.egm-rc-filter,.egm-rc-islands) {
+        .egm-backfill-check,.egm-rc-filter,.egm-rc-islands) {
     position:relative;
 }
 #eg-memory-panel .egm-npc-track.egm-overflow-x { margin-bottom:12px; padding-bottom:4px; }
 #eg-memory-panel .egm-matrix-wrap.egm-overflow-x { margin-bottom:16px; }
 #eg-memory-panel .egm-matrix-wrap.egm-overflow-y { margin-right:16px; }
-#eg-memory-panel :is(.egm-mx-people,.egm-role-state-list,.egm-rc-results,
+#eg-memory-panel :is(.egm-mx-people,.egm-rc-results,
         .egm-rc-people,.egm-rc-pending,[data-state="backfillPlan"]).egm-overflow-y {
     padding-right:16px;
 }

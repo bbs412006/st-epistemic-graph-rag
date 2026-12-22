@@ -550,7 +550,7 @@
 #eg-memory-panel .egm-profile-grid .egm-meta-field>span {
     color:var(--egm-sub); font:500 12px/1.45 var(--egm-sans);
 }
-#eg-memory-panel .egm-profile-grid textarea[data-profile-field] {
+#eg-memory-panel .egm-profile-grid :is(textarea[data-profile-field], input[data-wb="aliases"], input[data-wb="abilities"]) {
     font:400 13px/1.55 var(--egm-sans); min-width:0; padding:6px 8px;
 }
 #eg-memory-panel .egm-profile-grid .egm-profile-origin {
@@ -590,9 +590,6 @@
     background:color-mix(in srgb,var(--egm-accent) 23%,transparent);
     color:var(--egm-ink); border-radius:3px;
 }
-#eg-memory-panel .egm-role-state-row > div { min-width:0; }
-#eg-memory-panel .egm-role-state-row small { display:block; color:var(--egm-sub); font-size:11.5px; opacity:1; }
-#eg-memory-panel .egm-role-state-row small + div { margin-top:3px; }
 
 #eg-memory-panel .egm-profile-details {
     margin:2px 0 6px; padding:0; list-style:none; min-width:0;

@@ -121,7 +121,7 @@ const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&':
 
 function parseTagList(raw) {
     return String(raw || '')
-        .split(/[,，]/)
+        .split(/[,，、]/)
         .map(s => s.trim())
         .filter(Boolean);
 }
@@ -939,47 +939,55 @@ function memoriesTabHtml() {
             <div class="egm-profile-grid">
               <label class="egm-meta-field">
                 <span>身份</span>
-                <textarea class="text_pole" rows="1" data-profile-field="identity" placeholder="特派调查员" maxlength="160"></textarea>
+                <textarea class="text_pole" rows="1" data-profile-field="identity" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="identity"></small>
               </label>
               <label class="egm-meta-field">
                 <span>职业与职务</span>
-                <textarea class="text_pole" rows="1" data-profile-field="role" placeholder="急诊科医生" maxlength="160"></textarea>
+                <textarea class="text_pole" rows="1" data-profile-field="role" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="role"></small>
               </label>
               <label class="egm-meta-field">
                 <span>所属势力</span>
-                <textarea class="text_pole" rows="1" data-profile-field="affiliation" placeholder="北港公会" maxlength="160"></textarea>
+                <textarea class="text_pole" rows="1" data-profile-field="affiliation" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="affiliation"></small>
               </label>
               <label class="egm-meta-field">
                 <span>外貌与穿戴</span>
-                <textarea class="text_pole" rows="1" data-profile-field="appearance" placeholder="短发、灰外套" maxlength="160"></textarea>
+                <textarea class="text_pole" rows="1" data-profile-field="appearance" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="appearance"></small>
               </label>
               <label class="egm-meta-field">
                 <span>当前处境</span>
-                <textarea class="text_pole" rows="1" data-profile-field="status" placeholder="暂住港区" maxlength="160"></textarea>
+                <textarea class="text_pole" rows="1" data-profile-field="status" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="status"></small>
               </label>
               <label class="egm-meta-field">
                 <span>伤势与健康</span>
-                <textarea class="text_pole" rows="1" data-profile-field="health" placeholder="左臂扭伤" maxlength="160"></textarea>
+                <textarea class="text_pole" rows="1" data-profile-field="health" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="health"></small>
               </label>
               <label class="egm-meta-field">
                 <span>持有物品</span>
-                <textarea class="text_pole" rows="1" data-profile-field="items" placeholder="多件用顿号分隔" maxlength="160"></textarea>
+                <textarea class="text_pole" rows="1" data-profile-field="items" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="items"></small>
               </label>
               <label class="egm-meta-field">
                 <span>公开印象</span>
-                <textarea class="text_pole" rows="1" data-profile-field="publicTraits" placeholder="沉稳、有耐心" maxlength="160"></textarea>
+                <textarea class="text_pole" rows="1" data-profile-field="publicTraits" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="publicTraits"></small>
+              </label>
+              <label class="egm-meta-field">
+                <span>小名/外号</span>
+                <input class="text_pole" type="text" data-wb="aliases">
+              </label>
+              <label class="egm-meta-field">
+                <span>角色专长</span>
+                <input class="text_pole" type="text" data-wb="abilities">
               </label>
               <label class="egm-meta-field egm-profile-private">
                 <span>${egIcon('lock')} 内在底细 · 仅本人视角</span>
-                <textarea class="text_pole" rows="1" data-profile-field="privateTraits" placeholder="正在暗中调查失踪案" maxlength="160"></textarea>
+                <textarea class="text_pole" rows="1" data-profile-field="privateTraits" maxlength="160"></textarea>
                 <small class="egm-profile-origin" data-profile-origin="privateTraits"></small>
               </label>
             </div>
@@ -1010,37 +1018,6 @@ function memoriesTabHtml() {
             <div class="egm-rel-list" data-wb="npcRelationsList"></div>
           </div>
 
-          <div class="egm-settings-card egm-profile-card" data-wb="npcRoleStatesBox">
-            <div class="egm-profile-head">
-              <strong class="egm-section-title">角色心境与目标</strong>
-              <span class="egm-ta-pill is-info">仅本人视角</span>
-            </div>
-            <div class="egm-hint-text">自动记录的目标和疑问会分别追踪，直到有明确结果或手动结束。认知盲区仅供作者核对。</div>
-            <div class="egm-role-state-list" data-wb="npcRoleStatesList"></div>
-            <div class="egm-role-state-form">
-              <label class="egm-meta-field"><span>手动记录 · 默认楼数</span>
-                <select class="text_pole" data-role-state="kind">
-                  <option value="goal">当前目标 · 30</option>
-                  <option value="motivation">长期动机 · 120</option>
-                  <option value="concern">顾虑 · 16</option>
-                  <option value="question">未解疑点 · 48</option>
-                  <option value="intent">行动意图 · 6</option>
-                  <option value="concealment">隐瞒事项 · 24</option>
-                  <option value="emotion">情绪余波 · 6</option>
-                  <option value="principle">原则与底线 · 长期</option>
-                  <option value="blindspot">认知盲区 · 长期</option>
-                </select>
-              </label>
-              <label class="egm-meta-field"><span>楼数 · 0 为长期</span>
-                <input type="number" min="0" max="9999" step="1" class="text_pole" data-role-state="ttl" placeholder="使用默认">
-              </label>
-              <label class="egm-meta-field egm-role-state-wide"><span>此刻的想法或目标</span>
-                <input type="text" class="text_pole" maxlength="120" data-role-state="content" placeholder="例如，想在离站前找回车票">
-              </label>
-              <button type="button" class="menu_button egm-btn-sm egm-btn-primary egm-role-state-wide" data-action="saveRoleState">从本楼起更新</button>
-            </div>
-          </div>
-
           <div class="egm-settings-card egm-profile-card" data-wb="npcCommitmentsBox">
             <div class="egm-profile-head">
               <button class="egm-pill-btn" type="button" data-action="backFromFollowups" aria-label="返回角色记忆" hidden>${egIcon('left')}</button>
@@ -1059,15 +1036,6 @@ function memoriesTabHtml() {
           </div>
 
           <div class="egm-npc-meta">
-            <label class="egm-meta-field">
-              <span>小名/外号</span>
-              <input class="text_pole" type="text" data-wb="aliases" placeholder="逗号分隔，如：阿明, 明哥（泛称仅作同场消歧）">
-            </label>
-            <label class="egm-meta-field">
-              <span>角色专长</span>
-              <input class="text_pole" type="text" data-wb="abilities" placeholder="逗号分隔，如：辨音, 开锁">
-            </label>
-            <button class="menu_button egm-btn-sm egm-meta-save" type="button" data-action="saveNpcMeta" title="保存角色信息">保存</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="archiveNpc" title="移入背景区：不占活跃列表、不参与召回，保留历史随时可恢复">移入背景</button>
             <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteNpc" title="删除当前角色及个人记忆，保留其他角色记忆">删除人物</button>
           </div>
@@ -2251,6 +2219,8 @@ const profileLabels = {
     identity: '身份', role: '职业与职务', affiliation: '所属势力', appearance: '外貌与穿戴',
     status: '当前处境', health: '伤势与健康', items: '持有物品', publicTraits: '公开印象', privateTraits: '内在底细'
 };
+const profileMetaLabels = { aliases: '小名/外号', abilities: '角色专长' };
+const splitProfileTags = raw => [...new Set(String(raw || '').split(/[,，、]/).map(s => s.trim()).filter(Boolean))];
 const profileEditors = new WeakMap();
 
 // Older Android WebViews lack field-sizing:content. Only measure visible
@@ -2287,7 +2257,7 @@ function profileOrigin(change) {
 function profileDiffRow(key, previous, value, origin = '', change = null) {
     const evidence = change?.source === 'story' && typeof storySource === 'function' ? storySource(change) : '';
     if (evidence && Number.isInteger(change.floor)) origin = '剧情';
-    return `<li><strong>${escapeHtml(profileLabels[key])}</strong>
+    return `<li><strong>${escapeHtml(profileLabels[key] || profileMetaLabels[key] || key)}</strong>
       <small>${escapeHtml(origin)}</small>
       <div>${escapeHtml(previous || '（空）')} → ${escapeHtml(value || '（清空）')}</div>
       ${evidence}</li>`;
@@ -2306,6 +2276,8 @@ function renderProfileChanges(card, editor) {
 
 function readProfileEdits(card, editor) {
     const patch = {};
+    const metaPatch = {};
+    const metaDraft = {};
     const preview = [];
     for (const [key, input] of Object.entries(editor.inputs)) {
         const value = input.value.replace(/\s+/g, ' ').trim();
@@ -2314,6 +2286,18 @@ function readProfileEdits(card, editor) {
         patch[key] = value;
         preview.push(profileDiffRow(key, previous, value));
     }
+    if (editor.meta) {
+        for (const [key, input] of Object.entries(editor.metaInputs || {})) {
+            if (!input) continue;
+            const list = splitProfileTags(input.value);
+            const prevList = editor.meta[key] || [];
+            if (list.join('\u0001') === prevList.join('\u0001')) continue;
+            metaPatch[key] = list;
+            metaDraft[key] = input.value;
+            preview.push(profileDiffRow(key, prevList.join('、'), list.join('、')));
+        }
+    }
+    editor.metaPatch = metaPatch;
     const all = editor.scope.value === 'all';
     const floor = editor.timeline?.floor;
     const label = Number.isInteger(floor) ? `从第 ${floor} 楼起` : '从本楼起';
@@ -2326,7 +2310,7 @@ function readProfileEdits(card, editor) {
         view.hidden = preview.length === 0;
         view.innerHTML = preview.length ? '<strong>保存前对照</strong><ul>' + preview.join('') + '</ul>' : '';
     }
-    if (preview.length) editor.drafts.set(editor.key, { patch, scope: editor.scope.value });
+    if (preview.length) editor.drafts.set(editor.key, { patch, meta: metaDraft, scope: editor.scope.value });
     else editor.drafts.delete(editor.key);
     return patch;
 }
@@ -2347,12 +2331,20 @@ function renderProfileDetails(card,editor) {
     return editor.details;
 }
 
-function renderProfileEditor(panel, profile, chatId, npcId) {
+function renderProfileEditor(panel, profile, chatId, npcId, meta = null) {
     const card = panel.querySelector('[data-wb="npcProfileCard"]');
     if (!card) return;
     let editor = profileEditors.get(card);
     if (!editor) {
-        editor = { drafts: new Map(), inputs: {}, scope: card.querySelector('[data-wb="profileScope"]') };
+        editor = {
+            drafts: new Map(),
+            inputs: {},
+            metaInputs: {
+                aliases: card.querySelector('[data-wb="aliases"]'),
+                abilities: card.querySelector('[data-wb="abilities"]')
+            },
+            scope: card.querySelector('[data-wb="profileScope"]')
+        };
         if (!editor.scope) return;
         for (const key of Object.keys(profileLabels)) {
             const input = card.querySelector(`[data-profile-field="${key}"]`);
@@ -2380,12 +2372,14 @@ function renderProfileEditor(panel, profile, chatId, npcId) {
     const details=renderProfileDetails(card,editor);
     editor.structured=Boolean(details);
     editor.profile = {...profile,...details?.fields};
+    const normList = list => [...new Set((Array.isArray(list) ? list : []).map(s => String(s || '').trim()).filter(Boolean))];
+    editor.meta = meta ? { aliases: normList(meta.aliases), abilities: normList(meta.abilities) } : null;
     if (switched) editor.limit = 20;
     editor.scope.value = draft?.scope || 'current';
     let changed = switched;
     const origins=[];
     for (const [field, input] of Object.entries(editor.inputs)) {
-        const value = draft?.patch[field] ?? editor.profile[field] ?? '';
+        const value = draft?.patch?.[field] ?? editor.profile[field] ?? '';
         if (input.value !== value) {
             input.value = value;
             changed = true;
@@ -2398,14 +2392,25 @@ function renderProfileEditor(panel, profile, chatId, npcId) {
             if (value) origins.push(source);
         }
     }
+    if (editor.meta) {
+        for (const [field, input] of Object.entries(editor.metaInputs || {})) {
+            if (!input) continue;
+            const value = draft?.meta?.[field] ?? editor.meta[field].join(', ');
+            if ((switched || document.activeElement !== input) && input.value !== value) {
+                input.value = value;
+            }
+        }
+    }
     if (changed) editor.fit?.();
     const count = editor.timeline?.changes?.length || 0;
-    const meta = card.querySelector('[data-wb="npcProfileMeta"]');
-    const filled=Object.keys(profileLabels).filter(k=>editor.profile[k]).length;
+    const metaNode = card.querySelector('[data-wb="npcProfileMeta"]');
+    const filled = Object.keys(profileLabels).filter(k => editor.profile[k]).length
+        + (editor.meta?.aliases?.length ? 1 : 0)
+        + (editor.meta?.abilities?.length ? 1 : 0);
     const common=origins.length>1 && origins[0].textContent && origins.every(node=>node.textContent===origins[0].textContent)
         ? origins[0].textContent : '';
     if (common) for(const node of origins) node.textContent='';
-    if (meta) meta.textContent = filled ? '已记录 '+filled+' 项'+(common?' · '+common:'') : '可在「回填」运行智能补缺';
+    if (metaNode) metaNode.textContent = filled ? '已记录 '+filled+' 项'+(common?' · '+common:'') : '';
     const activity=card.querySelector('[data-wb="profileActivity"]');
     const recent=editor.timeline?.activity?.[0];
     if (activity) {
@@ -2524,15 +2529,15 @@ function changeRoleDraft(panel, chatId, npcId) {
     if (npcId && !roleDrafts.has(key)) roleDrafts.set(key, { key, chatId, npcId, fields: new Map(), edits: new Map() });
     shownRole = npcId ? roleDrafts.get(key) : null;
     addFactOpen = Boolean(shownRole?.addOpen);
-    panel.querySelectorAll('[data-add-fact], [data-rel-field], [data-role-state]').forEach(el => {
-        const attr = ['addFact', 'relField', 'roleState'].find(k => el.dataset[k]);
+    panel.querySelectorAll('[data-add-fact], [data-rel-field]').forEach(el => {
+        const attr = ['addFact', 'relField'].find(k => el.dataset[k]);
         if (!attr) return;
         const id = attr + '/' + el.dataset[attr];
         const checked = id === 'addFact/isSecret';
         const field = checked ? 'checked' : 'value';
         prev?.fields.set(id, el[field]);
         el[field] = shownRole?.fields.get(id) ??
-            (checked ? false : id === 'addFact/sourceType' ? 'ACTOR' : id === 'roleState/kind' ? 'goal' : '');
+            (checked ? false : id === 'addFact/sourceType' ? 'ACTOR' : '');
     });
     memoryPage = 0;
     return true;
@@ -2629,7 +2634,7 @@ function renderPersona(panel, state) {
         const status=[f.locked?'手动锁定':'',f.waiting?'待核实':'',f.floor!=null?'#'+f.floor:''].filter(Boolean).join(' · ');
         return `<details class="egm-persona-floor egm-role-field" data-role-field="${esc(f.key)}">
           <summary><strong>${esc(f.label)}</strong><small>${esc(status)}</small>
-            <span class="egm-role-value">${esc(f.value || (f.locked?'已清空':'尚无确认记录'))}</span></summary>
+            <span class="egm-role-value">${esc(f.value || (f.locked?'已清空':''))}</span></summary>
           <div class="egm-profile-head">
             <button type="button" class="egm-pill-btn" data-action="editPersonaField" data-field="${esc(f.key)}">修改并锁定</button>
             ${f.locked?`<button type="button" class="egm-pill-btn" data-action="autoPersonaField" data-field="${esc(f.key)}">恢复自动</button>`:''}
@@ -2645,11 +2650,11 @@ function renderPersona(panel, state) {
         data.unsaved?'本机保存待重试':''].filter(Boolean).join(' · ');
     const opened=new Set([...profile.querySelectorAll('[data-role-field]')].filter(e=>e.open).map(e=>e.dataset.roleField));
     profile.innerHTML=`<div class="egm-profile-head"><strong class="egm-section-title">人物档案</strong>
-        <small>${changes.length?'最近变化 #'+esc(changes[0].floor):'暂无剧情变化'}</small></div>
+        <small>${changes.length?'最近变化 #'+esc(changes[0].floor):''}</small></div>
         ${progress?`<div class="egm-hint-text">${progress}</div>`:''}
         <div class="egm-persona-bio">
           <strong class="egm-persona-name">${esc(data.name)}</strong>
-          <div class="egm-persona-text">${esc(data.description||'可在酒馆的用户角色设置中填写人物介绍。')}</div>
+          ${data.description?`<div class="egm-persona-text">${esc(data.description)}</div>`:''}
         </div>
         ${current.map(fieldHtml).join('')}
         ${rest.length?`<details class="egm-persona-floor" data-role-field="more"><summary>补充档案</summary>${rest.map(fieldHtml).join('')}</details>`:''}
@@ -2909,9 +2914,9 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             if (!pieces.length && profile.privateTraits) pieces.push('已记录私密信息');
             if (aliases.length) pieces.push('别名 ' + aliases.join('、'));
             if (abilities.length) pieces.push('专长 ' + abilities.join('、'));
-            compactSub.textContent = pieces.length ? pieces.join(' · ') : '暂未找到可核实的档案信息';
+            compactSub.textContent = pieces.join(' · ');
         }
-        renderProfileEditor(panel, profile, inspector.chatId || '', selectedNpcId);
+        renderProfileEditor(panel, profile, inspector.chatId || '', selectedNpcId, { aliases, abilities });
         const loreState=panel.querySelector('[data-wb="loreState"]');
         if (loreState) loreState.textContent='世界书 · '+(({ready:'已核对',waiting:'待加载或复核',missing:'未匹配，下次登场复查',local:'本地核对',partial:'已补部分，待复核'})[profile.loreStatus]||'待核对');
         const locks=panel.querySelector('[data-wb="profileLocks"]');
@@ -2927,30 +2932,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         if (relListNode) {
             relListNode.innerHTML = roleRelationsHtml(inspector, selectedNpcId, inspected?.relations, state.running);
         }
-        const stateList = panel.querySelector('[data-wb="npcRoleStatesList"]');
         const blocked = !state.hasChat || state.running || !selectedNpcId;
-        const stateButton = panel.querySelector('[data-action="saveRoleState"]');
-        if (stateButton) stateButton.disabled = Boolean(blocked);
-        if (stateList) {
-            const records = Array.isArray(inspected?.roleStates) ? inspected.roleStates : [];
-            const source = row => row.source === 'story' ? '正文' + (row.segment ? ' · 段 ' + (row.segment + 1) : '') : '手动';
-            stateList.innerHTML = records.length ? records.map(row => {
-                const active = row.status === 'active';
-                const status = active ? (row.persistent ? '持续追踪' : row.expiresAt ? '至第 ' + (row.expiresAt - 1) + ' 楼' : '长期')
-                    : row.status === 'expired' ? '已到期' : Number.isInteger(row.resolvedAt) ? '第 ' + row.resolvedAt + ' 楼已结束' : '已结束';
-                const prior = row.history || [];
-                return `<div class="egm-role-state-row">
-                  <div><strong>${escapeHtml(row.label)}</strong>
-                    <small>第 ${row.floor} 楼 · ${source(row)} · ${status}</small>
-                    <div>${escapeHtml(row.content)}</div>
-                    ${prior.length ? `<details><summary>前 ${prior.length} 次变更</summary>${prior.slice().reverse().map(p =>
-                        `<div>第 ${p.floor} 楼 · ${source(p)} · ${p.resolved ? '结束' : escapeHtml(p.content)}</div>`
-                    ).join('')}</details>` : ''}
-                  </div>
-                  ${active ? `<button type="button" class="menu_button egm-btn-sm" data-action="resolveRoleState" data-kind="${escapeHtml(row.kind)}" data-topic-key="${escapeHtml(row.topicKey || '')}" ${blocked ? 'disabled' : ''}>结束</button>` : ''}
-                </div>`;
-            }).join('') : '<div class="egm-hint-text">尚无心境记录。</div>';
-        }
         const cmtListNode = panel.querySelector('[data-wb="npcCommitmentsList"]');
         const addPromise = panel.querySelector('[data-action="addCommitment"]');
         if (addPromise) addPromise.disabled = Boolean(blocked);
@@ -2979,12 +2961,6 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
 
         const addFactDrawer = panel.querySelector('[data-wb="addFactDrawer"]');
         if (addFactDrawer) addFactDrawer.hidden = !addFactOpen || !state.hasChat;
-        if (aliasesInput && (changedRole || document.activeElement !== aliasesInput)) {
-            aliasesInput.value = aliases.join(', ');
-        }
-        if (abilitiesInput && (changedRole || document.activeElement !== abilitiesInput)) {
-            abilitiesInput.value = abilities.join(', ');
-        }
 
         const insightsNode = panel.querySelector('[data-wb="aliasInsights"]');
         if (insightsNode) {
@@ -3179,29 +3155,41 @@ function triggerJsonDownload(filename, jsonText) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-async function saveNpcMetaFromPanel() {
+async function saveNpcMetaFromPanel({ silent = false } = {}) {
     if (!selectedNpcId) return false;
     if (!actions?.saveNpcMeta) throw new Error('当前版本暂不支持保存角色信息');
     const panel = root();
-    const aliases = parseTagList(panel?.querySelector('[data-wb="aliases"]')?.value);
-    const abilities = parseTagList(panel?.querySelector('[data-wb="abilities"]')?.value);
+    const aliases = [...new Set(parseTagList(panel?.querySelector('[data-wb="aliases"]')?.value))];
+    const abilities = [...new Set(parseTagList(panel?.querySelector('[data-wb="abilities"]')?.value))];
     const key = `${roleChat}|${selectedNpcId}|${aliases.join('\u0001')}|${abilities.join('\u0001')}`;
     if (pendingMetaSave?.key === key) {
-        await pendingMetaSave.promise;
-        return false;
+        const res = await pendingMetaSave.promise;
+        return res !== false;
     }
     const inspected = actions?.inspectNpc?.(selectedNpcId);
     const prevKey = `${roleChat}|${selectedNpcId}|${(inspected?.aliases || []).join('\u0001')}|${(inspected?.abilities || []).join('\u0001')}`;
     if (inspected && prevKey === key) {
-        setNotice('✓ 已保存角色信息', 'ok');
-        return false;
+        if (!silent) setNotice('✓ 已保存角色信息', 'ok');
+        return true;
     }
     const promise = actions.saveNpcMeta(selectedNpcId, { aliases, abilities });
     pendingMetaSave = { key, promise };
     try {
-        await promise;
-        setNotice('✓ 已保存角色信息', 'ok');
-        return true;
+        const res = await promise;
+        const ok = res !== false;
+        if (ok) {
+            const card = panel?.querySelector('[data-wb="npcProfileCard"]');
+            const editor = card && profileEditors.get(card);
+            const draft = editor?.drafts?.get(editor.key);
+            if (draft?.meta) {
+                delete draft.meta;
+                if (!Object.keys(draft.patch || {}).length) editor.drafts.delete(editor.key);
+            }
+            if (!silent) setNotice('✓ 已保存角色信息', 'ok');
+        } else if (!silent) {
+            setNotice('角色信息未保存，请检查当前楼层和记忆任务。', 'warn');
+        }
+        return ok;
     } finally {
         if (pendingMetaSave?.promise === promise) pendingMetaSave = null;
     }
@@ -3686,11 +3674,11 @@ function updateBlockReason(panel) {
     }
     if (panel) {
         const drafts = profileEditors.get(panel.querySelector('[data-wb="npcProfileCard"]'))?.drafts;
-        const fields = ['addFact/content', 'addFact/distortedContent', 'roleState/content'];
+        const fields = ['addFact/content', 'addFact/distortedContent'];
         if (drafts?.size || relationEdit || commitmentEdit || visibleEditor ||
             [...roleDrafts.values()].some(role => role.edits.size ||
                 (role !== shownRole && fields.some(key => role.fields.get(key)?.trim()))) ||
-            [...panel.querySelectorAll('[data-wb="newNpcName"],textarea[data-add-fact],[data-add-fact="distortedContent"],[data-role-state="content"]')]
+            [...panel.querySelectorAll('[data-wb="newNpcName"],textarea[data-add-fact],[data-add-fact="distortedContent"]')]
                 .some(field => field.value.trim())) return '请先保存或取消正在编辑的人物和记忆。';
     }
     return actions.updateBlockReason();
@@ -3881,26 +3869,45 @@ async function handleClick(event) {
             const key = editor.key;
             const patch = readProfileEdits(card, editor);
             const fields = Object.keys(patch);
-            if (!fields.length) {
+            const metaFields = Object.keys(editor.metaPatch || {});
+            if (!fields.length && !metaFields.length) {
                 setNotice('档案没有变化', 'muted');
                 return;
             }
             const all = editor.scope.value === 'all';
-            if (all && !await confirmChange('修正全部历史？', `将「${targetNpc}」的${fields.map(f => profileLabels[f]).join('、')}修正到全部历史？这些字段原来的分楼记录将被移除。`, '修正历史')) return;
-            const model = editor.timeline;
-            if (model) patch.__profileEdit = {
-                chatId: model.chatId, npcId: targetNpc, floor: model.floor, stamp: model.stamp, swipe: model.swipe,
-                scope: all ? 'all' : 'current', structured:editor.structured,
-                before: Object.fromEntries(fields.map(f => [f, editor.profile[f] || '']))
-            };
+            if (fields.length && all && !await confirmChange('修正全部历史？', `将「${targetNpc}」的${fields.map(f => profileLabels[f]).join('、')}修正到全部历史？这些字段原来的分楼记录将被移除。`, '修正历史')) return;
             const draft = editor.drafts.get(key);
-            const ok = await actions.saveNpcProfile(targetNpc, patch);
-            if (!ok) {
-                setNotice('档案、聊天或楼层已变化，或记忆任务正在运行。草稿已保留，请核对后再保存。', 'warn');
-                return;
+            if (fields.length) {
+                const model = editor.timeline;
+                if (model) patch.__profileEdit = {
+                    chatId: model.chatId, npcId: targetNpc, floor: model.floor, stamp: model.stamp, swipe: model.swipe,
+                    scope: all ? 'all' : 'current', structured:editor.structured,
+                    before: Object.fromEntries(fields.map(f => [f, editor.profile[f] || '']))
+                };
+                const ok = await actions.saveNpcProfile(targetNpc, patch);
+                if (!ok) {
+                    setNotice('档案、聊天或楼层已变化，或记忆任务正在运行。草稿已保留，请核对后再保存。', 'warn');
+                    return;
+                }
+                if (editor.drafts.get(key) === draft && draft?.patch) {
+                    draft.patch = {};
+                    if (!metaFields.length) editor.drafts.delete(key);
+                }
             }
-            if (editor.drafts.get(key) === draft) editor.drafts.delete(key);
-            setNotice(`✓ 已保存「${targetNpc}」的档案 · ${all ? '已修正全部历史' : '从本楼起生效'}`, 'ok');
+            if (metaFields.length) {
+                const metaOk = typeof actions?.saveNpcMeta === 'function' ? await saveNpcMetaFromPanel({ silent: true }) : false;
+                if (!metaOk) {
+                    setNotice(fields.length
+                        ? '档案字段已保存，但小名/外号或角色专长未能保存。草稿已保留，请核对后再保存。'
+                        : '档案、聊天或楼层已变化，或记忆任务正在运行。草稿已保留，请核对后再保存。', 'warn');
+                    if (fields.length) refreshMemoryPanel();
+                    return;
+                }
+                if (editor.drafts.get(key) === draft) editor.drafts.delete(key);
+            }
+            setNotice(fields.length
+                ? `✓ 已保存「${targetNpc}」的档案 · ${all ? '已修正全部历史' : '从本楼起生效'}`
+                : `✓ 已保存「${targetNpc}」的档案`, 'ok');
             refreshMemoryPanel();
             return;
         }
@@ -4013,45 +4020,6 @@ async function handleClick(event) {
                 switchTab('matrix');
             } else {
                 renderMatrixTab();
-            }
-            return;
-        }
-        if (action === 'saveRoleState' || action === 'resolveRoleState') {
-            if (!selectedNpcId || !actions?.saveRoleState) return;
-            const npcId = selectedNpcId;
-            const chatId = actions.getState()?.inspector?.chatId;
-            const resolve = action === 'resolveRoleState';
-            const contentEl = panel.querySelector('[data-role-state="content"]');
-            const ttlEl = panel.querySelector('[data-role-state="ttl"]');
-            const kind = resolve ? button.dataset.kind : panel.querySelector('[data-role-state="kind"]').value;
-            const content = contentEl.value.trim();
-            const rawTtl = ttlEl.value.trim();
-            if (!resolve && (!content || content.length > 120 || /[<>{}]/.test(content))) {
-                setNotice('请填写 1–120 字的纯文本心境，避免使用尖括号和大括号。','warn');
-                return;
-            }
-            if (!resolve && (ttlEl.validity?.badInput || (rawTtl && !/^\d{1,4}$/.test(rawTtl)))) {
-                setNotice('楼数请留空或填 0 至 9999 的整数。','warn');
-                return;
-            }
-            button.disabled = true;
-            try {
-                const ok = await actions.saveRoleState(npcId, resolve
-                    ? { kind, action:'resolve', topicKey:button.dataset.topicKey || undefined }
-                    : { kind, content, separate:true, ...(rawTtl && { ttl:Number(rawTtl) }) });
-                if (chatId !== actions.getState()?.inspector?.chatId || npcId !== selectedNpcId) return;
-                if (!ok) {
-                    setNotice('心境未保存，请检查当前楼层和记忆任务。','warn');
-                    return;
-                }
-                if (!resolve && contentEl.value.trim() === content && ttlEl.value.trim() === rawTtl) {
-                    contentEl.value = '';
-                    ttlEl.value = '';
-                }
-                setNotice(resolve ? '心境已结束，保留之前的记录。' : '心境已保存。','ok');
-            } finally {
-                button.disabled = false;
-                refreshMemoryPanel();
             }
             return;
         }
@@ -5343,15 +5311,6 @@ function bindPanel() {
         if (target.matches('[data-wb="npcSelect"]')) {
             selectPanelRole(target.value);
             renderWorkbench(actions?.getState?.());
-            return;
-        }
-        if (target.matches('[data-wb="aliases"], [data-wb="abilities"]')) {
-            try {
-                await saveNpcMetaFromPanel();
-                refreshMemoryPanel();
-            } catch (err) {
-                setNotice(err?.message || String(err), 'error', 0);
-            }
             return;
         }
         if (target.matches('[data-wb="importFileInput"]')) {

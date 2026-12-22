@@ -350,7 +350,6 @@ function prepareImport(payload, graph, incomingShortIds) {
             list(edge?.history).forEach(remapEvidence);
         }
     }
-    for (const item of list(copy.roleStates)) if (item?.eventId) item.eventId = eventId(item.eventId);
     for (const c of list(copy.commitments)) {
         for (const row of [c, ...list(c?.history)]) {
             remapEvidence(row);
@@ -759,7 +758,6 @@ export async function importGraphJson(text, targetGraph) {
         edges = grantsToApply.length - refused.size;
     }
 
-    if (Array.isArray(payload.roleStates)) targetGraph.importRoleStates?.(payload.roleStates);
     if (Array.isArray(payload.beliefObservations)) {
         for (const obs of payload.beliefObservations) targetGraph.recordBelief?.(obs);
     }
@@ -842,7 +840,6 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                 knowledge: p.knowledge.map(([factId, edge]) => ({...edge, factId}))
             }))
         }),
-        ...(data.roleStates?.length && { roleStates: data.roleStates }),
         ...(data.beliefObservations?.length && { beliefObservations: data.beliefObservations }),
         factSeq: data.factSeq ?? 0,
         ...(data.excludedNpcs?.length && {excludedNpcs:data.excludedNpcs}),

@@ -131,7 +131,7 @@ export function completeEncounter(graph,payload,prose,{backfill=false,cardTitle=
         // target just because the generated local ID happened to match it.
         const reserved=new Set(facts.flatMap(f=>[f.id,f.supersedesFactId]).map(String));
         for (const r of [...grants,...rows(payload.personaGrants),...rows(payload.commitments),...rows(payload.beliefs),
-            ...rows(payload.relations),...rows(payload.roleStates)]) {
+            ...rows(payload.relations)]) {
             for (const ref of [r?.factId,...rows(r?.basisFactIds)]) reserved.add(String(ref));
         }
         const positions=anchors.map(s=>prose.indexOf(s));

@@ -184,7 +184,6 @@ export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, 
     graph.rollbackProfileAtFloor(floorIndex);
     graph.rollbackRelationsAtFloor(floorIndex, keepManualRelations);
     graph.rollbackCommitmentsAtFloor(floorIndex);
-    graph.roleStates = graph.roleStates.filter(r => r.floor !== floorIndex);
     if (removedFactIds.size > 0) graph.invalidateChaptersByFactIds(removedFactIds);
     for (const [nid, fSet] of removedPairs) {
         graph.invalidateChaptersByFactIds(fSet, nid);
@@ -279,7 +278,6 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
             }
         }
     }
-    const snapStates = graph.roleStates.filter(r => r.floor === floorIndex).map(r => ({ ...r }));
     if (!graph.swipeBranches.has(floorIndex)) {
         graph.swipeBranches.set(floorIndex, new Map());
     }
@@ -300,7 +298,6 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
         ...(snapProfileOps.length ? { profileOps: snapProfileOps } : {}),
         ...(snapRelationOps.length ? { relationOps: snapRelationOps } : {}),
         ...(previousStamp && !snapEvents.length && snapRelationOps.length && {relationStamp:previousStamp}),
-        ...(snapStates.length && {roleStates: snapStates}),
         ...snapshotCommitments(graph.commitments,floorIndex)
     });
     while (graph.swipeBranches.size > 3) {
@@ -387,7 +384,6 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
             });
         }
     }
-    graph.importRoleStates(targetSnap.roleStates);
     for (const c of targetSnap.commitmentsCreated || []) {
         const saved = normalizeCommitment(c);
         if (saved) graph.commitments.set(saved.id,saved);
@@ -515,7 +511,6 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
     graph.shiftProfileRevisionsAfterDelete(deletedIndex);
     graph.shiftRelationsAfterDelete(deletedIndex);
     graph.shiftCommitmentsAfterDelete(deletedIndex);
-    for (const row of graph.roleStates) if (row.floor > deletedIndex) row.floor--;
     if (removedFactIds.size > 0) graph.invalidateChaptersByFactIds(removedFactIds);
     graph.shiftChaptersAfterDelete(deletedIndex);
     // 第三轮#2: 删楼后不仅平移 swipeBranches 键，还必须同步重算快照内部的 event/fact/edge/coveredPairs 楼层坐标
@@ -585,7 +580,6 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
             ...(nextCoveredPairs ? { coveredPairs: nextCoveredPairs } : {}),
             ...(nextProfileOps ? { profileOps: nextProfileOps } : {}),
             ...(nextRelationOps ? { relationOps: nextRelationOps } : {}),
-            ...(snap.roleStates && { roleStates: snap.roleStates.map(r => ({ ...r, floor: shiftIdx(r.floor) })) }),
             ...(snap.profileEdits && {profileEdits:snap.profileEdits.map(([id,r])=>[id,{...r,floor:shiftIdx(r.floor)}])}),
             ...(snap.contributions && {contributions:snap.contributions.map(([k,r])=>[k,{...r,floor:shiftIdx(r.floor)}])}),
             ...(snap.verifiedRecalls && { verifiedRecalls:snap.verifiedRecalls.map(r=>({...r, floor:shiftIdx(r.floor)})) }),
@@ -695,7 +689,6 @@ export function truncateFromFloor(graph, minFloor) {
     updateAllBeliefs(graph, row => row.observedAtMsg >= minFloor || removedFactIds.has(row.factId) ? null : row);
     graph.rollbackRelationsFromFloor(minFloor);
     graph.rollbackCommitmentsFromFloor(minFloor);
-    graph.roleStates = graph.roleStates.filter(r => r.floor < minFloor);
     if (removedFactIds.size > 0) graph.invalidateChaptersByFactIds(removedFactIds);
     for (const [nid, fSet] of removedPairs) {
         graph.invalidateChaptersByFactIds(fSet, nid);

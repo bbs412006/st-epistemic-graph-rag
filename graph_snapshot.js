@@ -9,7 +9,6 @@ import { receiptSnapshot, recordVerifiedRecalls } from './recall_counts.js';
 import { cloneNpcProfile, createNullDict } from './graph_primitives.js';
 import { readRelation } from './relation_history.js';
 import { narratorFields } from './narrator_memory.js';
-import { readRoleStates } from './role_states.js';
 import { normalizeCommitment } from './commitment_history.js';
 import { readPersonaEdge } from './persona_knowledge.js';
 
@@ -69,7 +68,6 @@ export function serialize(graph, { binaryEmbeddings = false, includeEmbeddings =
             ])
         } : {}),
         ...(graph.timeAnchor ? { timeAnchor: { ...graph.timeAnchor } } : {}),
-        ...(graph.roleStates.length && { roleStates: graph.roleStates.map(row => ({ ...row })) }),
         ...(graph.commitments.size ? { commitments: Array.from(graph.commitments.entries()) } : {}),
         swipeBranches: Array.from(graph.swipeBranches.entries()).map(([floor, branchMap]) => [
             floor,
@@ -93,7 +91,6 @@ export function serialize(graph, { binaryEmbeddings = false, includeEmbeddings =
                     ...(snap.aliasOps?.length && {aliasOps:snap.aliasOps.map(row=>[...row])}),
                     ...(Array.isArray(snap.profileOps) && snap.profileOps.length ? { profileOps: snap.profileOps } : {}),
                     ...(Array.isArray(snap.relationOps) && snap.relationOps.length ? { relationOps: snap.relationOps } : {}),
-                    ...(snap.roleStates?.length && {roleStates: snap.roleStates.map(row => ({ ...row }))}),
                     ...(snap.commitmentReminders?.length && {commitmentReminders:snap.commitmentReminders}),
                     ...(Array.isArray(snap.commitmentsCreated) && snap.commitmentsCreated.length ? { commitmentsCreated: snap.commitmentsCreated } : {}),
                     ...(Array.isArray(snap.commitmentsResolved) && snap.commitmentsResolved.length ? { commitmentsResolved: snap.commitmentsResolved } : {})
@@ -237,7 +234,6 @@ export function deserialize(graph, data) {
     graph.timeAnchor = data.timeAnchor && typeof data.timeAnchor === 'object'
         ? { ...data.timeAnchor }
         : null;
-    graph.roleStates = readRoleStates(data.roleStates).filter(row => graph.npcs.has(row.npcId));
     graph.commitments = new Map();
     for (const [id,raw] of (Array.isArray(data.commitments) ? data.commitments : [])) {
         const c = normalizeCommitment({...raw,id});
@@ -279,7 +275,6 @@ export function deserialize(graph, data) {
                 ...(Array.isArray(snap.relationOps) && snap.relationOps.length
                     ? { relationOps: snap.relationOps.map(([nid, target, op]) => [nid, target, { ...op, ...(op?.next && { next: { ...op.next } }) }]) }
                     : {}),
-                ...(Array.isArray(snap.roleStates) && {roleStates: readRoleStates(snap.roleStates).filter(r => r.floor === Number(floor))}),
                 ...(snap.commitmentReminders?.length && {commitmentReminders:snap.commitmentReminders.map(r=>({...r}))}),
                 ...(Array.isArray(snap.commitmentsCreated) && snap.commitmentsCreated.length
                     ? { commitmentsCreated: snap.commitmentsCreated.map(c => ({ ...c, knowers: [...(c?.knowers || [])], withNpcs: [...(c?.withNpcs || [])], triggerItems: [...(c?.triggerItems || [])] })) }

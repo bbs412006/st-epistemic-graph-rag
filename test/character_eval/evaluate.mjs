@@ -96,10 +96,9 @@ export async function evaluate() {
             if(!relations.check(actual,expected))note('关系',{floor,subject,target,actual,expected});
         }
         if (truth.mind) {
-            const {a,c,goal}=truth.mind;
+            const {a,c}=truth.mind;
             const target=g.beliefObservations.find(b=>b.npcId===a&&b.targetNpcId===c&&b.observedAtMsg===floor);
             if(!beliefs.check(target?.factId===rows[0]?.id?target?.stance:'','unaware'))note('判断',{floor,a});
-            if(!beliefs.check(g.roleStatesAt(a,floor).find(s=>s.kind==='goal')?.content||'',goal))note('目标',{floor,a});
         }
         if (truth.private) probes.push({...truth.private,floor});
         if (turns%crew.length===0){

@@ -90,15 +90,14 @@ function episode(chapter,i) {
             break;
         }
         case 6: {
-            const goal=a+'决定找回'+tag+'船票。',stance=a+'信任'+b+'。';
+            const stance=a+'信任'+b+'。';
             const belief=a+'以为'+c+'还不知道'+tag+'账本的事。';
-            prose=main(a+'收到'+tag+'账本。')+goal+belief+stance;
-            delta.roleStates=[{npcId:a,kind:'goal',content:goal}];
+            prose=main(a+'收到'+tag+'账本。')+belief+stance;
             delta.beliefs=[{npcId:a,targetNpcId:c,factId:'a',evidence:belief,stance:'unaware'}];
             delta.relations=[{from:a,to:b,stance:'信任',evidence:stance},
                 {from:b,to:a,stance:'敌视',note:'认定对方是叛徒'}];
             truth.relations=[[a,b,'信任'],[b,a,'']];
-            truth.mind={a,c,goal};
+            truth.mind={a,c};
             break;
         }
         case 7: {

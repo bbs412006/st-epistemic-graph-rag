@@ -13,26 +13,21 @@ await g.ingestEvent({
 assert.ok(g.propagateFact({ fromNpcId:source, toNpcId:actor, factId:'letter', learnedAtMsg:2, partialOrDistortedText:'信封已取走。' }));
 assert.ok(g.recordBelief({npcId:actor,targetNpcId:subject,factId:'letter',observedAtMsg:3,
     stance:'unsure',evidence:'乔雨反复问起信封。',source:'manual'}));
-assert.ok(g.updateRoleState(actor, {kind:'goal',content:'找回信封',ttl:9},{floor:3}));
-assert.ok(g.updateRoleState(actor, {kind:'goal',content:'送还信封',ttl:6},{floor:6}));
-assert.ok(g.updateRoleState(actor, {kind:'blindspot',content:'不知蓝信封在北仓。'},{floor:6}));
 assert.ok(g.propagateFact({fromNpcId:source,toNpcId:actor,factId:'letter',learnedAtMsg:7,partialOrDistortedText:'信封在仓库。'}));
 const data = JSON.parse(exportGraphJson(g));
-assert.equal(data.roleStates.length,3);
+assert.equal(data.roleStates, undefined);
 assert.equal(data.beliefObservations.length,1);
-// Even editing the archive can't grant the subject knowledge of this secret.
-data.roleStates.push({...data.roleStates[0],kind:'invalid'});
+// Legacy saves with roleStates should still import cleanly and ignore them;
+// editing the archive still can't grant the subject knowledge of this secret.
+data.roleStates = [{ npcId: actor, kind: 'goal', floor: 3, segment: 0, source: 'manual', content: '找回信封', ttl: 9 }];
 data.beliefObservations.push({...data.beliefObservations[0],npcId:subject,targetNpcId:actor});
 const restored = new LongTermEpistemicGraph();
 for (let n=0;n<2;n++) {
     await importGraphJson(data,restored);
-    assert.deepEqual(restored.roleStates,g.roleStates);
+    assert.equal(restored.roleStates, undefined);
     assert.deepEqual(restored.beliefObservations,g.beliefObservations);
     assert.equal(restored.beliefsFor(actor,'letter',3)[0]?.stance,'unsure');
     assert.deepEqual(restored.beliefsFor(actor,'letter',7),[]);
     assert.equal(restored.knowledgeAt(subject,'letter',7),null);
-    assert.equal(restored.roleStatesAt(actor,3)[0]?.content,'找回信封');
-    assert.deepEqual(restored.roleStatesAt(actor,6,true),g.roleStatesAt(actor,6,true));
-    assert.deepEqual(restored.roleStatesAt(subject,6),[]);
 }
-console.log('[PASS] 角色目标、盲区与二阶认知通过手动图谱往返，保持历史隔离且不向被观察者授权。');
+console.log('[PASS] 二阶认知通过手动图谱往返，旧档 roleStates 平滑忽略，保持历史隔离且不向被观察者授权。');

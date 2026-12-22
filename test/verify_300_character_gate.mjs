@@ -15,7 +15,7 @@ test('600 次内联解析逐人评测，错误证据不能随存档重载进入�
     const {report:r,examples}=await evaluate();
     const before=baseline.report;
     console.log('人物评测 · 合成剧情 固定回包',r.floors,'楼',r.turns,'次解析',r.roles,'人');
-    const truth={events:660,edges:780,profiles:240,relations:60,mind:120};
+    const truth={events:660,edges:780,profiles:240,relations:60,mind:60};
     for(const [name,expected] of Object.entries(truth)){
         const row=r[name];
         assert.equal(row.tp+row.fn,expected,'真值样本数 '+name);

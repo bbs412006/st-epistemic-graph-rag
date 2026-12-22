@@ -419,7 +419,6 @@ export function mergeNpcs(graph, sourceNpcId, targetNpcId, { keepSourceAsAlias =
         delete owner.relations[srcId];
     }
 
-    for (const row of graph.roleStates) if (row.npcId === srcId) row.npcId = dstId;
     // 1.7 合并承诺/伏笔账本中的知情者与立约对象引用
     for (const cmt of graph.commitments.values()) remapCommitmentPeople(cmt,id=>id===srcId ? dstId : id);
 
@@ -544,7 +543,6 @@ export function mergeNpcs(graph, sourceNpcId, targetNpcId, { keepSourceAsAlias =
     for (const branches of graph.swipeBranches.values()) {
         for (const snap of branches.values()) {
             for (const row of snap.aliasOps || []) if (row[0]===srcId) row[0]=dstId;
-            for (const row of snap.roleStates || []) if (row.npcId === srcId) row.npcId = dstId;
             if (Array.isArray(snap.relationOps)) {
                 // Restore remapped records first so the destination wins ties.
                 snap.relationOps = snap.relationOps
@@ -687,7 +685,6 @@ export function excludeNpcRecord(graph, record) {
     for (const npcId of [...graph.knowledgeEdges.keys()]) {
         if (isSelectedNpc(npcId, null)) graph.knowledgeEdges.delete(npcId);
     }
-    graph.roleStates = graph.roleStates.filter(row => !isSelectedNpc(row.npcId));
     const keepPerson = id=>isSelectedNpc(id,null) ? null : id;
     for (const [cid,cmt] of graph.commitments) {
         remapCommitmentPeople(cmt,keepPerson);
@@ -697,7 +694,6 @@ export function excludeNpcRecord(graph, record) {
         for (const snap of branches.values()) {
             snap.edges = snap.edges.filter(([npcId]) => !isSelectedNpc(npcId, null));
             if (snap.rumors) snap.rumors = snap.rumors.filter(([nid]) => !isSelectedNpc(nid, null));
-            if (snap.roleStates) snap.roleStates = snap.roleStates.filter(row => !isSelectedNpc(row.npcId));
             if (Array.isArray(snap.relationOps)) {
                 snap.relationOps = snap.relationOps.filter(([a, b]) => !isSelectedNpc(a) && !isSelectedNpc(b));
             }

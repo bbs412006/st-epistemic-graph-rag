@@ -7,11 +7,12 @@ import { bootHarness } from './host_fixture.mjs';
 import { buildSilentTurnExtractionMessages } from '../lore_profile_sync.js';
 import { extractionRules, calendarExtractionRules, floorStamp } from '../backfill.js';
 
-test('各条原文入口共用关系与心境证据约束，二阶判断可关闭', async()=>{
+test('各条原文入口共用关系与二阶知情证据约束，不包含已移除的心境字段，二阶判断可关闭', async()=>{
     const {idxSandbox:e}=await bootHarness();
     const silent = options => buildSilentTurnExtractionMessages(options)[0].content;
     for (const text of [e.buildGraphRulesText(), silent({}), extractionRules, calendarExtractionRules]) {
-        for(const key of ['relations:[','roleStates:[','beliefs:[','targetNpcId','principle','evidence','quote']) assert.ok(text.includes(key),key);
+        for(const key of ['relations:[','beliefs:[','targetNpcId','evidence','quote']) assert.ok(text.includes(key),key);
+        assert.doesNotMatch(text,/roleStates:\[/);
         assert.match(text,/面具/);
         assert.doesNotMatch(text,/沈星决定找回信件/);
     }
@@ -85,7 +86,7 @@ test('移除人物年表后，重复口吻不再占用提示词，空白人物�
     }
 });
 
-test('建图日志分别统计心境和知情判断，统计字段不复制心理原文',async()=>{
+test('建图日志统计知情判断并忽略旧 roleStates，统计字段不复制心理原文',async()=>{
     const {host}=await import('./character_eval/evaluate.mjs');
     const {ask,reply}=await import('./character_eval/story.mjs');
     const {env,ctx,g}=await host([ask('沈星')]);
@@ -100,7 +101,7 @@ test('建图日志分别统计心境和知情判断，统计字段不复制心�
     const report={};
     assert.ok(await env.parseAndApplyGraphMarkup(row.mes,1,g,{rawChat:ctx.chat,stamp:floorStamp(row),report}));
     const fields=env.reportCounts(report);
-    assert.equal(fields.states,1);
+    assert.equal(fields.states,undefined);
     assert.equal(fields.beliefs,1);
     assert.doesNotMatch(JSON.stringify(fields),/找回信件|蓝色信封/);
 });

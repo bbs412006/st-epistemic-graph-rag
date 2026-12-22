@@ -602,9 +602,10 @@
 
 .egm-npc-meta {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr)) repeat(3, var(--egm-memory-button));
+    grid-template-columns: repeat(2, var(--egm-memory-button));
+    justify-content: start;
     gap: 8px;
-    align-items: end;
+    align-items: center;
     padding: 10px 12px;
     border: 1px solid var(--egm-border);
     border-radius: 10px;
@@ -894,7 +895,7 @@
     display: grid;
     grid-template-columns: repeat(2, minmax(0, var(--egm-memory-submit)));
 }
-.eg-memory-panel [data-tabpanel="memories"] :is(.egm-rel-form,.egm-role-state-form) button {
+.eg-memory-panel [data-tabpanel="memories"] .egm-rel-form button {
     grid-column: 1 / -1;
     justify-self: start;
     min-width: var(--egm-memory-submit);
@@ -3487,36 +3488,6 @@
     .egm-mx-workspace .egm-mx-view-switch .egm-pill-btn { padding-inline: 6px; }
     .egm-mx-workspace .egm-matrix-controls { gap: 4px; }
 }
-/* Per-role motivations and private, dated states. */
-.egm-role-state-list {
-    max-height: 260px;
-    overflow: auto;
-}
-.egm-role-state-row {
-    display: flex;
-    gap: 8px;
-    justify-content: space-between;
-    align-items: flex-start;
-    padding: 9px 0;
-    border-top: 1px solid var(--egm-border);
-    overflow-wrap: anywhere;
-}
-.egm-role-state-row small,
-.egm-role-state-row details {
-    font-size: 12px;
-    opacity: .85;
-}
-.egm-role-state-row summary { cursor: pointer; }
-.egm-role-state-row button { flex: none; }
-.egm-role-state-form {
-    display: grid;
-    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-    gap: 8px;
-    margin-top: 8px;
-}
-.egm-role-state-form .egm-meta-field,
-.egm-role-state-form .text_pole { min-width: 0; width: 100%; }
-.egm-role-state-wide { grid-column: 1 / -1; }
 /* Keep mobile browsing bounded even on very long chats. */
 .eg-memory-panel .egm-memory-paging {
     display: flex;
@@ -3532,8 +3503,7 @@
     .eg-memory-panel [data-tabpanel="memories"] {
         --egm-memory-field-height: 38px;
     }
-    .eg-memory-panel .egm-npc-meta { grid-template-columns: repeat(3, var(--egm-memory-button)) minmax(0,1fr); }
-    .eg-memory-panel .egm-npc-meta label { grid-column: 1 / -1; }
+    .eg-memory-panel .egm-npc-meta { grid-template-columns: repeat(2, var(--egm-memory-button)); }
     .eg-memory-panel .egm-npc-merge-row { gap: var(--egm-memory-gap); }
     .eg-memory-panel .egm-merge-label { flex-basis: 100%; }
     .eg-memory-panel .egm-merge-select { flex-basis: 0; max-width: none; }

@@ -56,7 +56,7 @@ function validateTurnClaims(input, prose, target, priorIds, original = '') {
     });
     if (!rejected.size) return payload;
     const checked = {...payload, facts, _rejectedFactCount: (payload._rejectedFactCount || 0) + rejected.size};
-    for (const key of ['grants','commitments','beliefs','relations','roleStates']) {
+    for (const key of ['grants','commitments','beliefs','relations']) {
         if (Array.isArray(checked[key])) checked[key] = checked[key].filter(item =>
             !rejected.has(String(item?.factId ?? item?.evidenceFactId ?? '')) &&
             !(Array.isArray(item?.basisFactIds) && item.basisFactIds.some(id => rejected.has(String(id)))));
@@ -707,14 +707,6 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
         }
         const segments = [];
         const payload = combineTurnDeltas(parts, segments);
-        // Preserve per-segment evidence; never match the JSON block itself,
-        // an embedded recap, someone else's thoughts or an adjacent scene.
-        const stateParts = [];
-        for (const [segment, part] of parts.entries()) {
-            const changes = part.payload.roleStates;
-            if (!Array.isArray(changes) || !changes.length || !part.prose) continue;
-            stateParts.push({ segment, changes, prose:part.evidence });
-        }
         const backup = options.rawChat?.[messageId]?.extra?.transam_continue_backup;
         const original = restoreTransAmLabels(backup?.original);
         const originalBody = typeof original === 'string' && original.match(/<((?:ta|tw)_zh)\b[^>]*>[\s\S]*?<\/\1\s*>/i)?.[0];
@@ -724,7 +716,6 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
         const ok = await applyDeltaPayloadToGraph(payload, messageId, targetGraph, {
             ...options,
             idMap,
-            stateParts,
             personaParts:parts,
             segments: segments.length ? segments : undefined,
             afterSegment: (i, scene) => {

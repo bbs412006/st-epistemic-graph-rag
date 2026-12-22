@@ -112,7 +112,7 @@ test('新旧 P36 四档最终请求只含一份 Slot 8，角色状态与可选�
         const text=data.messages.map(m=>m.content).join('\n');
         assert.ok(text.includes(rule));
         assert.equal(text.match(/<ta_rule_haro_memory>/gu)?.length,1);
-        assert.equal(text.match(/roleStates:\[/gu)?.length,1);
+        assert.equal(text.match(/roleStates:\[/gu)?.length??0,0);
         assert.equal(text.match(/beliefs:\[/gu)?.length??0,Number(allow));
         assert.match(text,/relations:.*evidence.*factId/);
         assert.match(text,/面具/);

@@ -366,7 +366,7 @@ function bindPanel() {
         const elapsedMs = Math.max(0, nowMs() - t0);
         const previewContext = { ...recallOpts, currentMsgId: Math.max(0, chat.length - 1), queryText: query,
             currentLocation:inferLatestSceneLocation(chat,chat.length-1),presentNpcs };
-        if (!res.activeFacts.length && !res.historicalFacts.length && !graph.roleStateLines?.(resolvedNpc,previewContext)?.length &&
+        if (!res.activeFacts.length && !res.historicalFacts.length &&
             !graph.getProactiveCommitmentsForNpc(resolvedNpc,previewContext).length) {
             if (memoryLogStore && ctx?.chatId) {
                 recordRecallLog(ctx.chatId, {

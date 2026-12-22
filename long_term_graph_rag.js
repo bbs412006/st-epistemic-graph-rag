@@ -8,7 +8,6 @@ import { mapReceipts, recallCounts, recordVerifiedRecalls, updateReceipts } from
 import { removeFeedback, stageFeedback } from './recall_feedback.js';
 import { detectMentionedFactIds } from './recall_signals.js';
 import { beliefsFor, recordBelief, updateAllBeliefs } from './perspective_beliefs.js';
-import { addStoryStates, importRoleStates, roleStatesAt, selectRoleStates, setRoleState } from './role_states.js';
 import { editProfile, personaFact, projectPersonaChanges, readProfile, stateKey } from './role_engine.js';
 import { mergeRelationHistory } from './relation_history.js';
 import { knowledgeStatus, knowledgeView } from './knowledge_view.js';
@@ -70,7 +69,6 @@ export class LongTermEpistemicGraph {
         this._episodeCache = new Map();    // npcId -> { cacheKey, episodes }
         this.timeAnchor = null;            // { baseLabel, baseFloor, currentLabel, currentFloor, autoCreated }
         this.commitments = new Map();      // commitmentId -> { id, content, knowers[], withNpcs[], triggerLocation, triggerTime, triggerItems[], status, createdAtMsg, resolvedAtMsg, factId }
-        this.roleStates = [];
         this.commitmentSeq = 0;            // 单调递增承诺序号（防模型复用短 ID 覆盖旧约定）
     }
 
@@ -360,27 +358,7 @@ export class LongTermEpistemicGraph {
         return Boolean(p.role || p.appearance || p.status || p.publicTraits);
     }
 
-    roleStatesAt(npcId, floor = Infinity, withHistory = false) {
-        return roleStatesAt(this, this.resolveNpcId(npcId), floor, withHistory);
-    }
-
-    updateRoleState(npcId, patch, { floor } = {}) {
-        return setRoleState(this, this.resolveNpcId(npcId), patch, floor);
-    }
-
-    importRoleStates(rows) {
-        return importRoleStates(this, rows);
-    }
-
-    recordStoryStates(changes, eventId, segment, prose) {
-        // Empty sentence boundaries must survive for local pronoun attribution.
-        const sentences = splitBalancedSentences(prose).map(t => t.trim());
-        return addStoryStates(this, changes, eventId, segment, sentences);
-    }
-
-    roleStateLines(npcId, context) {
-        return selectRoleStates(this, this.resolveNpcId(npcId), context, words);
-    }    getNpcProfileAtFloor(...args) { return roleProfiles.getNpcProfileAtFloor(this, ...args); }
+    getNpcProfileAtFloor(...args) { return roleProfiles.getNpcProfileAtFloor(this, ...args); }
     formatNpcProfileText(...args) { return roleProfiles.formatNpcProfileText(this, ...args); }
     updateNpcProfile(...args) { return roleProfiles.updateNpcProfile(this, ...args); }
     retractProfileSources(events) { return roleProfiles.retractProfileSources(this,events); }

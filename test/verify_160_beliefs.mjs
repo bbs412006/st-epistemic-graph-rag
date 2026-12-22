@@ -152,7 +152,7 @@ test('Inline claims use literal story proof, same-segment owner and local IDs', 
     assert.equal(g.beliefObservations.length,1);
 });
 
-test('Plain and compressed chat metadata retain independent private state records', async () => {
+test('Plain and compressed chat metadata retain independent belief records and ignore legacy roleStates', async () => {
     const g = await build();
     assert.ok(g.recordBelief(sample));
     const serialized = g.serialize();
@@ -160,8 +160,9 @@ test('Plain and compressed chat metadata retain independent private state record
     for (const pack of [buildBackendBackupEnvelope, buildBackendBackupEnvelopeAsync]) {
         const backup = await pack(serialized, {uid:'test'});
         const { graph } = await decodeBackendBackupEnvelope(backup.envelope);
-        assert.deepEqual(graph.roleStates, serialized.roleStates);
-        assert.notEqual(graph.roleStates[0], serialized.roleStates[0]);
+        assert.equal(graph.roleStates, undefined);
+        assert.deepEqual(graph.beliefObservations, serialized.beliefObservations);
+        assert.notEqual(graph.beliefObservations[0], serialized.beliefObservations[0]);
         const saved = new LongTermEpistemicGraph();
         saved.deserialize(graph);
         assert.deepEqual(view(saved), view(g));

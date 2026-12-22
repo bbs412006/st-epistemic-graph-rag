@@ -37,14 +37,11 @@ test('近况只显示本人当时获知的版本，传言和后来验证的证�
     assert.deepEqual(h.getNpcActivity(b),[]);
 });
 
-test('个人档案、手工单向关系、目标与约定仍各自保留，未被告知的履约进度不会提前出现',async()=>{
+test('个人档案、手工单向关系与约定仍各自保留，未被告知的履约进度不会提前出现',async()=>{
     const g=setup();
     g.updateNpcProfile(a,{role:'北港医生',appearance:'短发'},{source:'manual',floor:1});
     g.updateNpcRelation(a,b,{stance:'警惕',trust:'尚未确定'},{floor:3,source:'manual'});
     g.updateNpcRelation(b,a,{stance:'敬重'},{floor:4,source:'manual'});
-    const goal='沈星决定找回信件。';
-    await g.ingestEvent({event:event(5)});
-    assert.equal(g.recordStoryStates([{kind:'goal',content:goal,npcId:a}],'e5',0,goal),1);
     const quote='沈星答应明日送还铜钥匙。';
     await g.ingestEvent({event:event(6),facts:[{id:'promise',content:quote,isCore:true}],
         epistemicGrants:[{factId:'promise',npcId:a,sourceType:'ACTOR'}]});
@@ -53,14 +50,13 @@ test('个人档案、手工单向关系、目标与约定仍各自保留，未�
     const h=load(g),before=JSON.stringify(h.serialize());
     assert.equal(h.getNpcActivity(a).length,1);
     assert.equal(h.getNpcRelations(a)[0].stance,'警惕');
-    assert.match(JSON.stringify(h.roleStatesAt(a)),/找回信件/);
     assert.equal(h.getNpcProfileAtFloor(a,1).role,'北港医生');
     const item=h.commitments.get('return');
     assert.equal(visibleCommitmentAt(h,item,a,9).status,'open');
     assert.equal(visibleCommitmentAt(h,item,b,9).status,'fulfilled');
     assert.equal(JSON.stringify(h.serialize()),before);
-    h.rollbackFloor(5);
-    assert.doesNotMatch(JSON.stringify(h.roleStatesAt(a)),/找回信件/);
+    h.rollbackFloor(6);
+    assert.deepEqual(h.getNpcActivity(a),[]);
 });
 
 test('对他人是否知情的判断只来自本人的历史，支持撤楼和撤销依据',async()=>{

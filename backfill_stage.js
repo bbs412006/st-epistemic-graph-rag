@@ -24,7 +24,6 @@ export function retireBackfillEvents(staged, ids) {
         for (const edges of staged.knowledgeEdges.values()) edges.delete(id);
         for (const p of staged.personas?.values() || []) p.knowledge.delete(id);
     }
-    staged.roleStates = staged.roleStates.filter(r=>!ids.has(r.eventId));
     staged.beliefObservations = staged.beliefObservations.filter(r=>!ids.has(r.sceneId) && !removed.has(r.factId));
     for (const id of ids) staged.events.delete(id);
     staged.pruneRecallLog({ factIds: removed });
@@ -74,11 +73,10 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         return true;
     }
     function projectRoles(roles,source,event) {
-        if (!event || source.book || (!roles.roleStates && !roles.beliefs && !roles.relations)) return;
+        if (!event || source.book || (!roles.beliefs && !roles.relations)) return;
         const floor=event.messageId, prose=sourceProse(source,event);
         if (!prose) return;
         const participants=event.participants || [];
-        if (roles.roleStates) staged.recordStoryStates(roles.roleStates,event.id,source.partIndex || 0,prose);
         if (roles.beliefs && getSettings().recallV2?.theoryOfMind!==false) {
             applyStoryBeliefs(staged,roles.beliefs,{floor,prose,participants,sceneId:event.id});
         }

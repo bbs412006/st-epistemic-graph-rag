@@ -308,16 +308,16 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, rol
         const owns = row => present.includes(row?.npcId) ||
             present.includes(graph?.resolveNpcId?.(row?.npcId,{contextNpcs:present}));
         const roles = { present };
-        for (const key of ['relations','roleStates','beliefs']) {
+        for (const key of ['relations','beliefs']) {
             let rows = remapRoleReferences(p[key],resolve);
-            if (key !== 'relations') rows = rows.filter(row=>owns(row) &&
-                includesQuote(evidence, text(key==='beliefs' ? row.evidence : row.content).trim()));
+            if (key === 'beliefs') rows = rows.filter(row=>owns(row) &&
+                includesQuote(evidence, text(row.evidence).trim()));
             const start = result[key]?.length || 0;
             appendUnique(result, key, rows, metadata, previousMetadata);
             if (result[key]?.length > start) roles[key] = result[key].slice(start);
         }
         previousMetadata = metadata;
-        if (roles.beliefs || roles.relations || roles.roleStates)
+        if (roles.beliefs || roles.relations)
             roleParts?.push({ payload:roles, evidence, segment:i });
         const verify = npcGrantVerifier(prose, graph);
         for (const key of ['grants','commitments']) {

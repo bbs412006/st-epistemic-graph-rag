@@ -60,8 +60,6 @@ export function stripEmbeddingsFromSerialized(serialized) {
         ...(serialized.followupImport && { followupImport: { ...serialized.followupImport } }),
         ...(Array.isArray(serialized.beliefObservations) && serialized.beliefObservations.length
             ? { beliefObservations: serialized.beliefObservations.map(r => ({ ...r })) } : {}),
-        ...(Array.isArray(serialized.roleStates) && serialized.roleStates.length
-            ? { roleStates: serialized.roleStates.map(r => ({ ...r })) } : {}),
         ...(Array.isArray(serialized.excludedNpcs) && serialized.excludedNpcs.length ? {excludedNpcs:serialized.excludedNpcs.map(n=>({...n,aliases:[...(n.aliases||[])]}))} : {}),
         ...(Array.isArray(serialized.archivedNpcs) && serialized.archivedNpcs.length ? { archivedNpcs: [...serialized.archivedNpcs] } : {}),
         ...(Array.isArray(serialized.personas) && serialized.personas.length ? {
@@ -118,7 +116,6 @@ export function stripEmbeddingsFromSerialized(serialized) {
                                 ...snap,
                                 ...(Array.isArray(snap.beliefObservations)
                                     ? { beliefObservations: snap.beliefObservations.map(r => ({ ...r })) } : {}),
-                                ...(Array.isArray(snap.roleStates) ? { roleStates: snap.roleStates.map(r => ({ ...r })) } : {}),
                                 events: Array.isArray(snap.events) ? snap.events.map(([k, v]) => [k, v ? { ...v } : v]) : [],
                                 facts: Array.isArray(snap.facts) ? snap.facts.map(([fid, f]) => [fid, stripFactEmbeddings(f)]) : [],
                                 edges: Array.isArray(snap.edges) ? snap.edges.map(([nid, fid, e]) => [nid, fid, stripEdgeEmbeddings(e)]) : [],

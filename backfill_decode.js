@@ -293,7 +293,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         // Only accept role metadata from a scoped assistant passage.
         // A summary, a user row or an adjacent piece never supplies proof.
         const roles = {};
-        if (rawBody) for (const key of ['roleStates','beliefs','relations']) {
+        if (rawBody) for (const key of ['beliefs','relations']) {
             const rows = remapRoleReferences(item[key],id=>ambiguousIds.has(id) ? null : ids.get(id));
             if (rows.length) roles[key]=rows;
         }
