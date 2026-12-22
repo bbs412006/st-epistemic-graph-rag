@@ -35,7 +35,7 @@ const shell = '<!doctype html><html lang="zh-CN"><meta charset="utf-8">' +
     '.text_pole{box-sizing:border-box;width:100%}</style><body>' +
     '<div id="extensionsMenu"></div><div id="extensions_settings2" hidden></div></body></html>';
 
-async function bootstrap({ sources, legacyLayout, nativeStorage=false }) {
+async function bootstrap({ sources, legacyLayout, nativeStorage=false, extensionTypes }) {
     const store = new Map(), handlers = new Map(), prompts = new Map();
     if (!nativeStorage) Object.defineProperty(window, 'indexedDB', { value: undefined });
     Object.defineProperty(window, 'localStorage', { value: {
@@ -84,7 +84,7 @@ async function bootstrap({ sources, legacyLayout, nativeStorage=false }) {
             prop() { return this; }, attr() { return this; } };
     };
     window.host = {
-        Popup, POPUP_TYPE: { DISPLAY: 'display' }, extension_settings, getContext: () => ctx,
+        extensionTypes, Popup, POPUP_TYPE: { DISPLAY: 'display' }, extension_settings, getContext: () => ctx,
         user_avatar: ctx.user_avatar, event_types: new Proxy({}, { get: (_, key) => key }),
         eventSource: { on: (key, fn) => handlers.set(key, fn), makeLast() {} },
         extension_prompt_types: { IN_CHAT: 1 }, setExtensionPrompt:(key,text)=>prompts.set(key,text),

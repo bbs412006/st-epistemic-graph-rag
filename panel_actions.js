@@ -3,10 +3,13 @@ import { turnVectorLookup, vectorWaitPlan } from './vector_recall.js';
 import { snapshotReviewState, snapshotExamples, exportSnapshotSide } from './sync_recovery.js';
 import { displayRegexHealth, ensureDisplayHideRegex } from './display_regex.js';
 import { fetchProviderModels, getSessionApiKey, graphThinkingPlan, normalizeProviderConfig, readTransAmSummaryApiConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
-import { normalizeRerankTimeoutMs, buildRoute, currentChatId, currentStoryFilter, getSettings, log, normalizeBackfillBatchTokens, normalizeTopK, normalizeVectorTimeoutMs, persistSettings } from './runtime_config.js';
+import { EXTENSION_NAME, normalizeRerankTimeoutMs, buildRoute, currentChatId, currentStoryFilter, getSettings, log, normalizeBackfillBatchTokens, normalizeTopK, normalizeVectorTimeoutMs, persistSettings } from './runtime_config.js';
 import { detectTransAmPresence } from './transam_bridge.js';
 import { getContext } from '../../../extensions.js';
-import { abortActiveRerank, archiveState, buildState, panelState, promptState, scoreState, storeState, uiHooks } from './runtime_state.js';
+import * as extensionHost from '../../../extensions.js';
+import * as hostScript from '../../../../script.js';
+import { createExtensionUpdater, installedExtension } from './extension_update.js';
+import { abortActiveRerank, floorState, jobState, archiveState, buildState, panelState, promptState, scoreState, storeState, uiHooks } from './runtime_state.js';
 import { syncCurrentChatGraph, ensureChatGraphSynced } from './graph_sync.js';
 import { embedder, graph, saveProviderChanges, storage } from './runtime_session.js';
 import { decryptProviderKey, encryptProviderKey, sameVaultBinding, validVault } from './provider_vault.js';
@@ -35,7 +38,7 @@ import { previewBackfill } from './backfill_inspection.js';
 import { startBackfill, stopMemoryJob } from './backfill_tasks.js';
 import { startNpcRepair } from './npc_repair_task.js';
 import { currentRelations, listNpcThreads, personaDetails, relationView } from './persona_link.js';
-import { beginManualJob, finishManualJob, manualTask, notifyTurnWaiters, resetTurnQueue } from './turn_lifecycle.js';
+import { beginManualJob, finishManualJob, manualTask, notifyTurnWaiters, resetTurnQueue, rubyBusy } from './turn_lifecycle.js';
 import { consolidateChapters, syncNpcProfileFromLore } from './profile_tasks.js';
 import { floorIdentity } from './branch_sync.js';
 import { bindLegacyVectors, reindexVectors } from './vector_tasks.js';
@@ -46,7 +49,30 @@ import { receiptKey } from './opening_turn.js';
 import { checkLegacyFollowups } from './followup_tasks.js';
 import { enqueueProviderSave } from './provider_settings_save.js';
 
+let extensionUpdater;
+
 export const wandActions = {
+    extensionUpdater() {
+        if (typeof extensionHost === 'undefined' || !extensionHost.extensionTypes) return null;
+        return extensionUpdater ??= createExtensionUpdater({
+            target: () => installedExtension(extensionHost.extensionTypes, EXTENSION_NAME),
+            headers: () => hostScript.getRequestHeaders(),
+        });
+    },
+    updateBlockReason() {
+        if (hostScript.isGenerating?.() || hostScript.is_send_press || jobState.foregroundChat || jobState.preparingGeneration) {
+            return '正文正在生成，请等本轮结束。';
+        }
+        if (storeState.unsavedGraph || (storage.memoryOnly && storeState.activeGraphRevision > 0 && storeState.backendSyncStatus !== 'synced')) {
+            return '记忆尚未保存，请先检查存储状态。';
+        }
+        if (storeState.graphWrites.size || storeState.syncInFlight || floorState.floorWrite || panelState.activeDuringProviderSave ||
+            archiveState.backfillJob || scoreState.recallJudgeJob || jobState.turnTasks.size || buildState.silentExtractJobs.size ||
+            jobState.linkedStages.size || rubyBusy(currentChatId()) || detectTransAmPresence(getContext(), globalThis).busy) {
+            return '正在处理记忆或联动任务，请等任务结束。';
+        }
+        return '';
+    },
     graphThinkingPlan(config) { return graphThinkingPlan(config); },
     graphConnection() {
         const {mode, model, baseUrl, apiFormat} = getSettings().summaryApi;

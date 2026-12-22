@@ -8,7 +8,7 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 
-const PANEL_VERSION = '2.6.1';
+const PANEL_VERSION = '2.6.2';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -2051,7 +2051,7 @@ function panelHtml(state = {}) {
           <div class="egm-title-group">
             <div class="egm-title-line">
               <strong class="egm-title">哈罗记忆库</strong>
-              <span class="egm-version" aria-label="插件版本 ${PANEL_VERSION}">v${PANEL_VERSION}</span>
+              <button type="button" class="egm-version" data-action="extensionUpdate" aria-label="哈罗 v${PANEL_VERSION}，检查更新" title="检查哈罗更新">v${PANEL_VERSION}<span aria-hidden="true"></span></button>
               <span class="egm-ta-tier-pill" data-state="headerTaBadge" ${taOn ? '' : 'hidden'}>${taOn ? escapeHtml(`TRANS-AM ${ta.activeTier || ta.presetVersion || ''}`.trim()) : ''}</span>
             </div>
             <div class="egm-subtitle">
@@ -3589,6 +3589,78 @@ function setLogMoreOpen(panel, open) {
     panel?.querySelector('[data-action="toggleLogMore"]')?.setAttribute('aria-expanded', String(open));
 }
 
+const updateLabels = {
+    checking: ['检查中', '正在检查哈罗更新'],
+    current: ['✓', '当前分支已是最新，点击重新检查'],
+    available: ['有更新', '有更新，点击安装并自动刷新页面'],
+    installing: ['更新中', '正在更新哈罗，完成后将刷新页面'],
+    ready: ['刷新', '哈罗已更新，点击刷新页面使其生效'],
+    unmanaged: ['手动', '酒馆未记录此安装的仓库来源。请手动更新，或通过扩展管理从 Git 仓库安装。'],
+    error: ['!', '检查失败，点击重试'],
+};
+
+function renderUpdateBadge(panel, {status, message}) {
+    const button = panel?.querySelector('.egm-version');
+    if (!button) return;
+    const [label, hint] = updateLabels[status];
+    button.dataset.update = status;
+    button.querySelector('span').textContent = label;
+    button.title = message || hint;
+    button.setAttribute('aria-label', '哈罗 v' + PANEL_VERSION + '，' + button.title);
+    button.disabled = status === 'checking' || status === 'installing';
+    button.setAttribute('aria-busy', String(button.disabled));
+}
+
+function updateBlockReason(panel) {
+    if (isApiDirty() || pendingMetaSave) return '请先保存接口设置。';
+    if (document.querySelector('#send_textarea')?.value?.trim() || document.querySelector('.mes .edit_textarea, .mes .reasoning_edit_textarea')) {
+        return '聊天中还有未发送或正在编辑的内容，请先处理。';
+    }
+    if (panel) {
+        const drafts = profileEditors.get(panel.querySelector('[data-wb="npcProfileCard"]'))?.drafts;
+        const fields = ['addFact/content', 'addFact/distortedContent', 'roleState/content'];
+        if (drafts?.size || relationEdit || commitmentEdit || visibleEditor ||
+            [...roleDrafts.values()].some(role => role.edits.size ||
+                (role !== shownRole && fields.some(key => role.fields.get(key)?.trim()))) ||
+            [...panel.querySelectorAll('[data-wb="newNpcName"],textarea[data-add-fact],[data-add-fact="distortedContent"],[data-role-state="content"]')]
+                .some(field => field.value.trim())) return '请先保存或取消正在编辑的人物和记忆。';
+    }
+    return actions.updateBlockReason();
+}
+
+// Run only on mount or intentional interaction, never inside a graph repaint.
+async function updateVersion(panel, manual = false) {
+    const updater = actions?.extensionUpdater?.();
+    if (!updater) {
+        if (manual) setNotice('当前环境无法检查更新，请使用酒馆的扩展管理。', 'warn');
+        return;
+    }
+    const { status } = updater.state;
+    if (manual && (status === 'checking' || status === 'installing')) return;
+    const install = manual && status === 'available';
+    const refresh = manual && status === 'ready';
+    if (install || refresh) {
+        const reason = updateBlockReason(panel);
+        if (reason) return setNotice(reason, 'warn');
+        if (refresh) return window.location.reload();
+        setNotice(updateLabels.installing[1], 'muted');
+    }
+    const pending = install ? updater.install() : updater.check(manual);
+    renderUpdateBadge(panel, updater.state);
+    const result = await pending;
+    if (panel === root()) renderUpdateBadge(panel, updater.state);
+    if (!manual) return;
+    if (install && result.status === 'ready') {
+        // Generation or an edit can start while the host is downloading.
+        const reason = updateBlockReason(root());
+        if (!reason) return window.location.reload();
+        return setNotice('哈罗已更新。' + reason + '处理后点击版本号刷新。', 'warn');
+    }
+    if (panel !== root()) return;
+    const warn = result.status === 'unmanaged' || result.status === 'error';
+    setNotice(result.message || updateLabels[result.status][1], warn ? 'warn' : 'ok');
+}
+
 async function handleClick(event) {
     const panel = root();
     if (panel) {
@@ -3621,6 +3693,10 @@ async function handleClick(event) {
         return;
     }
     try {
+        if (action === 'extensionUpdate') {
+            await updateVersion(panel, true);
+            return;
+        }
         if (action==='reviewSnapshots') {
             switchTab('settings');
             panel.querySelector('[data-state="snapshotReview"]')?.scrollIntoView?.({block:'start'});
@@ -5073,6 +5149,7 @@ function bindPanel() {
     if (mountedPanel === panel) return;
     if (mountedPanel) releasePanel();
     mountedPanel = panel;
+    void updateVersion(panel);
     // Android back can send a dialog cancel without a keyboard event. Only
     // consume it for the visible editor, leaving nested dialogs to handle it.
     const host = popup.dlg;
