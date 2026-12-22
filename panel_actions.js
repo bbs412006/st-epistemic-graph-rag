@@ -25,7 +25,7 @@ import { syncHaroBridgeState } from './integration_bridge.js';
 import { refreshMemoryPanel } from './memory_panel.js';
 import { matchesTurn, realtimeEventAt } from './turn_identity.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
-import { enqueueSilentTurnExtraction } from './graph_extraction.js';
+import { enqueueSilentTurnExtraction, settlePendingFloor } from './graph_extraction.js';
 import { confirmedCandidate } from './floor_coverage.js';
 import { hasManualHideMark, floorStamp, summaryBook } from './floor_source.js';
 import { formatBackfillSkipSummary, previewBackfillFloor } from './backfill_sources.js';
@@ -651,7 +651,9 @@ export const wandActions = {
             const added = graph.addCommitment({...opts, createdAtMsg:floor, source:'manual',
                 createdStoryTime:graph.calendarAt(floor,usesTransAmCalendar())});
             if (!added) throw Error('请填写约定内容并指定至少一位知情角色');
+            const settled = settlePendingFloor(graph, floor, ctx);
             await persistCurrentGraph(chatId);
+            if (settled) await syncGhostHiddenFloors(getContext());
             recordMemoryOp(chatId, {
                 opType: 'commitment',
                 floor,
@@ -678,7 +680,9 @@ export const wandActions = {
                 status,floor,knowers:npcId ? [npcId] : null,patch:update,source:'manual'
             });
             if (ok) {
+                const settled = Number.isInteger(floor) && settlePendingFloor(graph, floor, ctx);
                 await persistCurrentGraph(chatId);
+                if (settled) await syncGhostHiddenFloors(getContext());
                 recordMemoryOp(chatId, {
                     opType: 'commitment',
                     floor,
@@ -909,7 +913,9 @@ export const wandActions = {
             const ok = graph.updateFact(factId, patch);
             if (ok) {
                 if (fact) fact.authorOriginalContent ??= original;
+                const settled = Number.isInteger(fact?.messageId) && settlePendingFloor(graph, fact.messageId, getContext());
                 await persistCurrentGraph(chatId);
+                if (settled) await syncGhostHiddenFloors(getContext());
                 recordMemoryOp(chatId, {
                     opType: 'fact_edit',
                     title: `精修记忆 · ${factId}`,
@@ -949,7 +955,9 @@ export const wandActions = {
             const res = graph.editFactAndNpcEdge(factId, npcId, patch);
             if (res?.changed) {
                 if (fact) fact.authorOriginalContent ??= original;
+                const settled = Number.isInteger(fact?.messageId) && settlePendingFloor(graph, fact.messageId, getContext());
                 await persistCurrentGraph(chatId);
+                if (settled) await syncGhostHiddenFloors(getContext());
                 recordMemoryOp(chatId, {
                     opType: 'fact_edit',
                     title: `精修记忆 · ${factId}`,
@@ -966,11 +974,14 @@ export const wandActions = {
         return enqueueGraphWrite(chatId, async () => {
             const ctx = getContext();
             const defaultFloor = Array.isArray(ctx?.chat) && ctx.chat.length ? Math.max(0, ctx.chat.length - 1) : 0;
+            const floor = Number.isInteger(Number(opts.messageId)) ? Number(opts.messageId) : defaultFloor;
             const res = graph.addManualFact({ messageId: defaultFloor, ...opts });
+            const settled = settlePendingFloor(graph, floor, ctx);
             await persistCurrentGraph(chatId);
+            if (settled) await syncGhostHiddenFloors(getContext());
             recordMemoryOp(chatId, {
                 opType: 'fact_add',
-                floor: Number.isInteger(Number(opts.messageId)) ? Number(opts.messageId) : defaultFloor,
+                floor,
                 title: `手动添加记忆 · ${res.shortId}`,
                 summary: String(opts.content || '').slice(0, 60)
             });
@@ -982,11 +993,14 @@ export const wandActions = {
         const chatId = currentChatId();
         if (!npcId || !factId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
         return enqueueGraphWrite(chatId, async () => {
+            const fact = graph.resolveFactRef(factId);
             const ok = graph.grantManualKnowledge(npcId, factId, opts);
             if (ok) {
                 const date = opts.learnedAtMsg != null && opts.learnedAtMsg !== ''
                     ? Number(opts.learnedAtMsg) : graph.knowledgeAt(npcId, factId)?.learnedAtMsg;
+                const settled = Number.isInteger(fact?.messageId) && settlePendingFloor(graph, fact.messageId, getContext());
                 await persistCurrentGraph(chatId);
+                if (settled) await syncGhostHiddenFloors(getContext());
                 recordMemoryOp(chatId, {
                     opType: 'tell',
                     floor: Number.isInteger(date) ? date : null,
@@ -1256,7 +1270,9 @@ export const wandActions = {
             const targetFact = graph.resolveFactRef(factId);
             const ok = graph.removeFact(factId);
             if (ok) {
+                const settled = Number.isInteger(targetFact?.messageId) && settlePendingFloor(graph, targetFact.messageId, getContext());
                 await persistCurrentGraph(chatId);
+                if (settled) await syncGhostHiddenFloors(getContext());
                 recordMemoryOp(chatId, {
                     opType: 'fact_delete',
                     floor: Number.isInteger(targetFact?.messageId) ? targetFact.messageId : null,
@@ -1281,7 +1297,9 @@ export const wandActions = {
                 ? graph.forgetKnowledge(npcId, factId, floor)
                 : mode === 'correct' && graph.revokeKnowledge(npcId, factId);
             if (ok) {
+                const settled = Number.isInteger(targetFact?.messageId) && settlePendingFloor(graph, targetFact.messageId, getContext());
                 await persistCurrentGraph(chatId);
+                if (settled) await syncGhostHiddenFloors(getContext());
                 recordMemoryOp(chatId, {
                     opType: mode === 'forget' ? 'fact_forget' : 'fact_revoke',
                     floor: mode === 'forget' ? floor : (Number.isInteger(targetFact?.messageId) ? targetFact.messageId : null),

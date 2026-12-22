@@ -1,12 +1,76 @@
 // A matching source stamp proves identity, never that a memory is usable.
 // Read live evidence so withdrawal, forgetting, edits and swipe changes are immediate.
 import { sceneOnly } from './fact_policy.js';
+import { deniedWitnessInSource, surfaceWitnessInSource } from './npc_evidence.js';
 
 export function validHolder(graph, id, owner, edge) {
     if (!owner || !edge || edge.forgotten || edge.confidence === 0 ||
         graph.excludedNpcs?.has(owner) || graph.archivedNpcs?.has(owner) ||
         (edge.factId && edge.factId !== id)) return false;
     return !graph._evidenceAt || !!graph._evidenceAt(owner,id);
+}
+
+function deniedInProse(graph, npcId, fact, prose) {
+    if (!prose || !fact?.content) return false;
+    const npc = graph.npcs?.get(npcId);
+    const allNames = [npcId, npc?.name, ...(npc?.aliases || [])].filter(Boolean);
+    if (!allNames.length) return false;
+    const norm = prose.normalize('NFKC').toLowerCase();
+    if (!allNames.some(n => norm.includes(String(n).normalize('NFKC').toLowerCase()))) return true;
+    const names = allNames.filter(n => !graph.resolveNpcId || graph.resolveNpcId(n) === npcId);
+    if (!names.length) return false;
+    const roster = [...(graph.npcs?.values() || [])].flatMap(n => [n.name, ...(n.aliases || [])]);
+    return deniedWitnessInSource(prose, names, fact.content, roster) ||
+        (fact.isSecret && surfaceWitnessInSource(prose, names, fact.content));
+}
+
+// Clear rejected pairs that have since been granted, author-revoked, removed,
+// or proven to be false-positive over-grants during a clean full-prose pass.
+export function reconcileRejectedPairs(graph, event, { pairs = null, factId = '', prose = '', floor = event?.messageId, pruneDenied = false, pruneUnconfirmed = false, clearIncomplete = false } = {}) {
+    if (!event?.rejectedPairs?.length) return 0;
+    const explicit = Array.isArray(pairs) ? pairs : null;
+    const resolvedFactIds = new Set();
+    const unresolved = event.rejectedPairs.filter(pair => {
+        if (!pair) return false;
+        const matched = (factId && pair.factId === factId) ||
+            (explicit && explicit.some(g => g?.factId === pair.factId && g?.npcId === pair.npcId));
+        const fact = graph.facts?.get(pair.factId);
+        const gone = Boolean(fact && graph.isFactSourceDeleted?.(fact));
+        const held = Boolean(fact && !gone && validHolder(graph, pair.factId, pair.npcId, graph.knowledgeEdges?.get(pair.npcId)?.get(pair.factId)));
+        const revoked = Boolean(fact && !gone && fact.authorRevoked?.includes(pair.npcId));
+        const falseGrant = Boolean(!gone && (
+            (pruneUnconfirmed && (!fact || graph.hasFactHolderAtFloor?.(pair.factId))) ||
+            (pruneDenied && fact && graph.hasFactHolderAtFloor?.(pair.factId) && (
+                graph.resolvePersonaId?.(pair.npcId, floor) || graph.findExcludedNpc?.(pair.npcId) ||
+                deniedInProse(graph, pair.npcId, fact, prose)
+            ))
+        ));
+        if (matched || gone || held || revoked || falseGrant) {
+            if (pair.factId) resolvedFactIds.add(pair.factId);
+            return false;
+        }
+        return true;
+    });
+    const resolvedCount = event.rejectedPairs.length - unresolved.length;
+    if (!resolvedCount) return 0;
+    if (!unresolved.length) {
+        delete event.rejectedPairs;
+        delete event.refusedGrantCount;
+        if (clearIncomplete) delete event.incompleteExtraction;
+    } else {
+        event.rejectedPairs = unresolved;
+        if (event.refusedGrantCount > 0) {
+            event.refusedGrantCount = Math.max(0, event.refusedGrantCount - resolvedCount);
+            if (!event.refusedGrantCount) delete event.refusedGrantCount;
+        }
+    }
+    for (const fid of resolvedFactIds) {
+        const fact = graph.facts?.get(fid);
+        if (fact?.evidenceIssue && !unresolved.some(p => p.factId === fid) && graph.hasFactHolderAtFloor?.(fid)) {
+            delete fact.evidenceIssue;
+        }
+    }
+    return resolvedCount;
 }
 
 function knownFact(graph, id, holders) {

@@ -10,7 +10,7 @@ import { matchesTurn, pairedPlayer, realtimeEventAt } from './turn_identity.js';
 import { graph } from './runtime_session.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { restoreUncoveredGhostFloors } from './ghost_tasks.js';
-import { enqueueSilentTurnExtraction, parseAndApplyGraphMarkup } from './graph_extraction.js';
+import { enqueueSilentTurnExtraction, parseAndApplyGraphMarkup, settlePendingFloor } from './graph_extraction.js';
 import { readTurnDeltas } from './graph_ingest.js';
 import { awaitingOpeningReply, browsingOpening, deferOpening, finishOpeningWork, isCardOpening, isOpeningResponse } from './opening_turn.js';
 import { changedTurnConfig, currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';
@@ -337,6 +337,14 @@ export function reconcileAttributionInChat(ctx, floor = null) {
     if (roles.pending) result.pending=roles.pending;
     if (roles.profiles) result.profiles=roles.profiles;
     result.repaired+=roles.grants;
+    if (result.repaired > 0) {
+        for (const ev of graph.events.values()) {
+            if (ev?.reviewPending && !ev.backfill && !ev.npcRepair && !ev.segmentOf &&
+                (floor === null || ev.messageId === floor)) {
+                if (settlePendingFloor(graph, ev.messageId, ctx)) result.settled = (result.settled || 0) + 1;
+            }
+        }
+    }
     if (!Object.values(result).some(Boolean)) return false;
     recordMemoryOp(ctx.chatId, {
         opType: 'narrator_bg', title: '本地核验事实归属',

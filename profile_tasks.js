@@ -18,6 +18,8 @@ import { matchesTurn, realtimeEventAt } from './turn_identity.js';
 import { detectTransAmPresence } from './transam_bridge.js';
 import { awaitingOpeningReply } from './opening_turn.js';
 import { selectedRoleReader } from './branch_sync.js';
+import { reconcileRejectedPairs } from './floor_evidence.js';
+import { reviewTurn } from './turn_review.js';
 import { profileCandidates, profileReviewPlan, profileBatches, profilePacket, PROFILE_REVIEW_RULES, decodeProfileReview, applyProfileReview } from './profile_review.js';
 
 export async function consolidateChapters(npcId,{useLlm,minFactsPerChapter,keepRecentFloors},signal,valid) {
@@ -402,11 +404,35 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
                 const stillRefused = graph.applyGrants(forThisNpc);
                 retriedGranted = Math.max(0, forThisNpc.length - stillRefused.length);
                 const turn = realtimeEventAt(graph, floorIndex);
-                if (turn?.refusedGrantCount && (turn.floorStamp === liveStamp || (commitRec?.ok && turn.floorStamp === expectedStamp))) {
+                if (turn && (turn.refusedGrantCount || turn.rejectedPairs?.length || turn.reviewPending) &&
+                    (turn.floorStamp === liveStamp || (commitRec?.ok && turn.floorStamp === expectedStamp))) {
                     if (liveStamp && turn.floorStamp !== liveStamp) turn.floorStamp = liveStamp;
-                    turn.refusedGrantCount = Math.max(0, turn.refusedGrantCount - retriedGranted);
-                    if (!turn.refusedGrantCount && turn.coverageComplete &&
-                        matchesTurn(turn, silentSource(liveCtx, floorIndex, true))) {
+                    const resolvedPairs = reconcileRejectedPairs(graph, turn, { floor: floorIndex });
+                    if (!resolvedPairs && turn.refusedGrantCount > 0) {
+                        turn.refusedGrantCount = Math.max(0, turn.refusedGrantCount - retriedGranted);
+                        if (!turn.refusedGrantCount) delete turn.refusedGrantCount;
+                    }
+                    const turnMatches = matchesTurn(turn, silentSource(liveCtx, floorIndex, true));
+                    const evidence = graph.floorEvidence?.(floorIndex);
+                    if (turn.reviewPending && turnMatches && !turn.partialDelta && !turn.incompleteExtraction &&
+                        !turn.refusedGrantCount && !turn.rejectedPairs?.length && !evidence?.gap) {
+                        const row = liveCtx.chat?.[floorIndex];
+                        const raw = row ? rowData(row).text : '';
+                        const prose = lockedProse || (raw ? turnEvidence(raw, floorIndex, profileFilter).prose : '');
+                        if (prose && !reviewTurn({ graph, event: turn, floor: floorIndex, prose, raw,
+                            autoCommitments: getSettings().autoCommitments !== false }).gaps.length) {
+                            delete turn.reviewPending;
+                            if (!turn.metadataOnly && evidence?.held > 0 && !graph.needsPersonaProse(floorIndex)) {
+                                const covered = [floorIndex];
+                                const prev = liveCtx.chat?.[floorIndex - 1];
+                                if (turn.userStamp && prev?.is_user && floorStamp(prev) === turn.userStamp) covered.unshift(floorIndex - 1);
+                                turn.coveredPairFloors = covered;
+                                turn.coverageComplete = true;
+                            }
+                        }
+                    }
+                    if (!turn.refusedGrantCount && !turn.rejectedPairs?.length && !turn.reviewPending &&
+                        turn.coverageComplete && turnMatches && !evidence?.gap && evidence?.held > 0) {
                         for (const floor of turn.coveredPairFloors || []) {
                             if (liveCtx.chat[floor]) graph.coveredFloors.set(floor, floorStamp(liveCtx.chat[floor]));
                         }

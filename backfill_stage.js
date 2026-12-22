@@ -2,6 +2,7 @@
 import { reviewTurn } from './turn_review.js';
 import { matchesTurn, pairedPlayer, realtimeEventAt } from './turn_identity.js';
 import { buildFloorCoverageIndex } from './floor_coverage.js';
+import { reconcileRejectedPairs } from './floor_evidence.js';
 import { applyBackfillCommitments, mergeBackfillItem } from './backfill_merge.js';
 import { rowData } from './floor_source.js';
 import { turnEvidence } from './turn_source.js';
@@ -201,11 +202,25 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             // required, and invalidating their branch removes coverage.
             const floor=merged.event.messageId;
             const live=wholeSources.has(source) && realtimeEventAt(staged,floor);
-            if (live?.reviewPending && !live.sourceDeleted && !live.partialDelta && !live.incompleteExtraction &&
-                !live.segmentIds?.length && !live.refusedGrantCount && !live.rejectedPairs?.length &&
-                matchesTurn(live,{stamp:source.refs[0][1],swipe:rows[floor].swipe_id??0,...pairedPlayer(rows[floor-1])}) &&
-                !reviewTurn({graph:staged,event:live,floor,prose:sourceProse(source,live),autoCommitments,
-                    supplement:staged.events.get(id)}).gaps.length) delete live.reviewPending;
+            if (live && !live.sourceDeleted && !live.partialDelta &&
+                !live.segmentIds?.length &&
+                matchesTurn(live,{stamp:source.refs[0][1],swipe:rows[floor].swipe_id??0,...pairedPlayer(rows[floor-1])})) {
+                const liveProse=sourceProse(source,live);
+                reconcileRejectedPairs(staged,live,{prose:liveProse,floor,pruneDenied:true,clearIncomplete:true});
+                const liveGaps=reviewTurn({graph:staged,event:live,floor,prose:liveProse,autoCommitments,
+                    supplement:staged.events.get(id)}).gaps;
+                if (!liveGaps.length && live.rejectedPairs?.length) {
+                    reconcileRejectedPairs(staged,live,{prose:liveProse,floor,pruneUnconfirmed:true,clearIncomplete:true});
+                }
+                if (!liveGaps.length && !live.refusedGrantCount && !live.rejectedPairs?.length) {
+                    if (live.incompleteExtraction) {
+                        delete live.incompleteExtraction;
+                        live.coverageComplete=false;
+                        live.coveredPairFloors=[];
+                    }
+                    if (live.reviewPending) delete live.reviewPending;
+                }
+            }
             confirmed++;
         } else {
             partial++;

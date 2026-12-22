@@ -4,6 +4,7 @@ import { EDGE_PRIORITY, addEvidence, historyOf, rebuildKnowledge } from './knowl
 import { redirectPersonaEvidence } from './persona_knowledge.js';
 import { mapReceipts, updateReceipts } from './recall_counts.js';
 import { updateAllBeliefs } from './perspective_beliefs.js';
+import { reconcileRejectedPairs } from './floor_evidence.js';
 
 
 export function _normalizeFactTagList(graph, raw, { resolveNpc = false } = {}) {
@@ -304,6 +305,7 @@ export function grantManualKnowledge(graph, npcId, factId, options = {}) {
     graph.knowledgeEdges.get(resolvedNpc).set(fact.id, updated);
     if (fact.narratorBackground) { fact.narratorBackground = false; fact.narratorChoice = 'off'; }
     if (fact.authorRevoked) fact.authorRevoked = fact.authorRevoked.filter(id => id !== resolvedNpc);
+    reconcileRejectedPairs(graph, graph.events.get(fact.eventId), { pairs: [{ npcId: resolvedNpc, factId: fact.id }], floor: factFloor });
     if (prevEdge) graph.invalidateChaptersByFactIds(new Set([fact.id]), resolvedNpc);
     graph.graphVersion++;
     graph._episodeCache?.clear?.();

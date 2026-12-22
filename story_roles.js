@@ -5,6 +5,7 @@ import { npcGrantVerifier } from './npc_evidence.js';
 import { PROFILE_FIELDS, isGenericTitleAlias } from './graph_primitives.js';
 import { uncertainRoleEvidence } from './role_engine.js';
 import { findQuoteSpan, includesQuote } from './quote_match.js';
+import { reviewTurn } from './turn_review.js';
 
 const text=v=>typeof v==='string'?v.trim():'';
 const rows=v=>Array.isArray(v)?v:[];
@@ -338,7 +339,7 @@ function profileStatements(prose, names) {
 // Read only the current source. Never put a whole story sentence into a
 // public profile slot, or turn a profile into evidence for a grant.
 export function applyStoryProfiles(graph,{floor,prose,roster=[],patches=[],originEvent=null,
-    onlyEmpty=false,initialProfiles=null,skip=()=>false}) {
+    onlyEmpty=false,initialProfiles=null,skip=()=>false,excludeSpans=null,rejectedFactIds=null}) {
     if (!prose || !Number.isInteger(floor)) return [];
     const proposals=profileRows(patches);
     const names=new Map();
@@ -357,7 +358,8 @@ export function applyStoryProfiles(graph,{floor,prose,roster=[],patches=[],origi
         }
     }
     if (!names.size) return [];
-    const statements=profileStatements(prose,names);
+    const statements=profileStatements(prose,names).filter(s=>
+        !excludeSpans?.some(span=>s.start<span.end && s.end>span.start));
     if (!statements.length) return [];
     // Even literal, named evidence can be secret. A private claim in one
     // field may never become another field's public text.
@@ -367,9 +369,9 @@ export function applyStoryProfiles(graph,{floor,prose,roster=[],patches=[],origi
         const fact=graph.facts.get(fid);
         if (!fact || fact.sourceDeleted || graph.isFactSourceDeleted(fact)) continue;
         if (fact.isSecret || fact.inferenceTarget || fact.subtle || fact.requiresAbilities?.length ||
-            fact.isFalseRumor || fact.authorRevoked?.length || fact.authorOriginalContent) {
+            fact.isFalseRumor || fact.evidenceIssue || rejectedFactIds?.has(fid) || fact.authorRevoked?.length || fact.authorOriginalContent) {
             restricted.push(...[fact.content,fact.authorOriginalContent,fact.anchor,fact.quote,fact.state?.value].map(clean).filter(Boolean));
-        } else if (fact.content && !fact.manual && !fact.evidenceIssue) {
+        } else if (fact.content && !fact.manual) {
             const quote=clean(fact.quote || fact.content);
             // A proposed ID alone is never evidence. Link only a unique
             // local fact whose own literal supports this particular field.
@@ -488,25 +490,28 @@ export function repairStoryRoles(graph, read, floor=null, removedClaim) {
         e.participants?.length && !e.sourceDeleted && !e.npcRepair && !e.manual && !e.backfill?.book &&
         !e.backfill?.sourceDeleted && !e.backfill?.attemptOnly && !e.backfill?.confirmedBody && !e.segmentOf &&
         !e.segmentIds?.length && !Number.isInteger(e.segmentIndex) && !e.partialDelta && !e.incompleteExtraction &&
-        !e.refusedGrantCount && !e.reviewPending && (e.floorStamp || e.backfill?.refs?.length===1));
+        (e.floorStamp || e.backfill?.refs?.length===1));
     events.sort((a,b)=>a.messageId-b.messageId);
     for (const e of events) {
+        const unsettled=Boolean(e.refusedGrantCount || e.reviewPending);
         const roster=e.participants.filter(id=>graph.npcs.has(id) && validName(graph,id) &&
             (!e.trackedNpcs?.length || e.trackedNpcs.includes(id)));
         if (!roster.length) continue;
         const facts=[];
-        for (const id of graph.factsByFloor.get(e.messageId)||[]) {
-            const f=graph.facts.get(id);
-            if (!f || f.eventId!==e.id || f.supersededBy || graph.isFactSourceDeleted(f) ||
-                e.rejectedPairs?.some(p=>p.factId===id) || e.backfill?.rejectedFactIds?.includes(id) ||
-                roster.every(n=>graph.knowledgeEdges.get(n)?.has(id))) continue;
-            facts.push(f);
+        if (!unsettled) {
+            for (const id of graph.factsByFloor.get(e.messageId)||[]) {
+                const f=graph.facts.get(id);
+                if (!f || f.eventId!==e.id || f.supersededBy || graph.isFactSourceDeleted(f) ||
+                    e.rejectedPairs?.some(p=>p.factId===id) || e.backfill?.rejectedFactIds?.includes(id) ||
+                    roster.every(n=>graph.knowledgeEdges.get(n)?.has(id))) continue;
+                facts.push(f);
+            }
         }
         const needProfile=roster.some(n=>wanted.has(n));
-        if (!facts.length && !needProfile && !legacy) continue;
+        if (!facts.length && !needProfile && (!legacy || unsettled)) continue;
         const prose=read(e);
         if (!prose) continue;
-        if (legacy && legacyActionGap(graph,e,roster,prose) && !removedClaim?.(e)) {
+        if (legacy && !unsettled && legacyActionGap(graph,e,roster,prose) && !removedClaim?.(e)) {
             e.reviewPending=true;
             if (e.backfill) e.backfill.archiveComplete=false;
             else {
@@ -517,11 +522,20 @@ export function repairStoryRoles(graph, read, floor=null, removedClaim) {
             graph.coveredFloors.delete(e.messageId);
             pending++;
         }
-        if (needProfile && /职业|身份|加入|加盟|隶属|投靠|效力于|接任|就任|担任|升任|成为|出任|受聘|被任命|是|留着|留有|长着|有|身穿|穿着|戴着|身披|披着|换上|穿上|外貌|性格|为人|现任|长发|短发|眼眸|疤痕|住院|停职|昏迷|入狱|出狱|失去意识|休养/u.test(prose)) {
+        const canProfile=needProfile && !(e.refusedGrantCount && !e.rejectedPairs?.length && !e.backfill?.rejectedFactIds?.length);
+        if (canProfile && /职业|身份|加入|加盟|隶属|投靠|效力于|接任|就任|担任|升任|成为|出任|受聘|被任命|是|留着|留有|长着|有|身穿|穿着|戴着|身披|披着|换上|穿上|外貌|性格|为人|现任|长发|短发|眼眸|疤痕|住院|停职|昏迷|入狱|出狱|失去意识|休养/u.test(prose)) {
+            const excludeSpans=e.reviewPending ? reviewTurn({graph,event:e,floor:e.messageId,prose,
+                autoCommitments:false,rawBackfill:Boolean(e.backfill)}).gaps
+                .filter(g=>Number.isInteger(g.start) && g.text)
+                .map(g=>({start:g.start,end:g.start+g.text.length})) : null;
+            const rejectedFactIds=new Set([
+                ...(e.rejectedPairs||[]).map(p=>p?.factId),
+                ...(e.backfill?.rejectedFactIds||[])
+            ].filter(Boolean));
             profiles+=applyStoryProfiles(graph,{floor:e.messageId,prose,roster,onlyEmpty:true,initialProfiles:wanted,
-                originEvent:e.backfill?e.id:null}).length;
+                originEvent:e.backfill?e.id:null,excludeSpans,rejectedFactIds:rejectedFactIds.size?rejectedFactIds:null}).length;
         }
-        if (!facts.length) continue;
+        if (unsettled || !facts.length) continue;
         const patch=completeEncounter(graph,{present:roster,facts,grants:[]},prose,{allowCreate:false});
         if (!patch.grants.length) continue;
         const verify=npcGrantVerifier(prose,graph,roster);

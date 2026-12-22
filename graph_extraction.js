@@ -9,6 +9,7 @@ import { floorStamp, rowData } from './floor_source.js';
 import { mergeTurnResponses, splitTurnSources } from './turn_chunks.js';
 import { repairTurnReferences, turnContinuityHint } from './turn_local.js';
 import { reviewTurn } from './turn_review.js';
+import { reconcileRejectedPairs } from './floor_evidence.js';
 import { supportedPersonaGrant } from './backfill_evidence.js';
 import { GRAPH_BLOCKS_RE, GRAPH_OPEN_RE, detectTransAmPresence, restoreTransAmLabels } from './transam_bridge.js';
 import { activeCardTitleForFilter, bindCurrentPersona, canReadRealtimeReply, inlineSignature, looksLikeCardTitleLabel, pendingSilentTurn, proseSignature, reconcileLiveTurnSource, silentSource, turnEvidence, usesTransAmCalendar } from './turn_source.js';
@@ -140,29 +141,18 @@ async function commitTurnRepair({source,raw,prose,gaps,parsed,report,canCommit,c
             }
         }
     }
+    if (event.rejectedPairs?.length) {
+        reconcileRejectedPairs(staged,event,{pairs:result.grantedPairs,prose,floor,pruneDenied:true,clearIncomplete:true});
+    }
     event.reviewAttempted = true;
     const pending = inspectRealtimeResult(staged,event,raw,report,prose);
-    const repaired = result.addedFacts || result.addedGrants || result.commitmentUpdatedCount || result.narrativeUpdatedCount;
-    if (!pending.length && repaired && !parsed.incompleteExtraction && !result.refusedGrants) {
+    const unheldNewFact = result.refusedGrants > 0 && (result.addedFactIds || []).some(fid => {
+        const f = staged.facts.get(fid);
+        return f && !staged.hasFactHolderAtFloor(fid) && !staged.isPersonaFact?.(f) && !f.worldVerified;
+    });
+    if (!pending.length && !parsed.incompleteExtraction && !unheldNewFact) {
         delete event.reviewPending;
-        if (event.rejectedPairs?.length) {
-            const unresolved = event.rejectedPairs.filter(pair => !result.grantedPairs.some(g =>
-                pair.factId === g.factId && pair.npcId === g.npcId));
-            if (!unresolved.length) {
-                delete event.rejectedPairs;
-                delete event.refusedGrantCount;
-                delete event.incompleteExtraction;
-            } else event.rejectedPairs = unresolved;
-        }
-        if (!event.partialDelta && !event.incompleteExtraction && !event.refusedGrantCount && !event.metadataOnly) {
-            const preserve=staged.needsPersonaProse(floor);
-            event.coveredPairFloors = preserve ? [] : covered;
-            event.coverageComplete = event.coveredPairFloors.includes(floor);
-            for (const i of covered) {
-                if (preserve) staged.coveredFloors.delete(i);
-                else staged.coveredFloors.set(i, floorStamp(getContext().chat[i]));
-            }
-        }
+        restoreFloorCoverage(staged,event,floor,covered,getContext().chat);
     }
     report.ingestedFacts = result.addedFacts;
     report.addedGrants = result.addedGrants;
@@ -172,6 +162,47 @@ async function commitTurnRepair({source,raw,prose,gaps,parsed,report,canCommit,c
     report.reviewGaps = pending.length;
     staged.rebuildDerivedIndexes();
     graph.deserialize(staged.serialize({binaryEmbeddings:true}));
+    return true;
+}
+
+function restoreFloorCoverage(targetGraph, event, floor, covered, chat) {
+    const evidence = targetGraph.floorEvidence?.(floor);
+    if (!event || event.partialDelta || event.incompleteExtraction || event.refusedGrantCount ||
+        event.rejectedPairs?.length || event.metadataOnly || !evidence || evidence.gap || !evidence.held) return false;
+    const preserve = targetGraph.needsPersonaProse(floor);
+    event.coveredPairFloors = preserve ? [] : covered;
+    event.coverageComplete = event.coveredPairFloors.includes(floor);
+    for (const i of covered) {
+        if (preserve) targetGraph.coveredFloors.delete(i);
+        else if (chat?.[i]) targetGraph.coveredFloors.set(i, floorStamp(chat[i]));
+    }
+    return true;
+}
+
+export function settlePendingFloor(targetGraph, floor, ctx = getContext(), { allowCoverage = true } = {}) {
+    if (!targetGraph || !Number.isInteger(floor) || floor < 0) return false;
+    const event = realtimeEventAt(targetGraph, floor);
+    if (!event?.reviewPending || event.sourceDeleted || event.partialDelta || event.incompleteExtraction ||
+        event.refusedGrantCount || event.rejectedPairs?.length || targetGraph.floorEvidence?.(floor).gap) return false;
+    const row = ctx?.chat?.[floor];
+    if (!row || row.is_user || row.is_system) return false;
+    if (!matchesTurn(event, silentSource(ctx, floor, true))) return false;
+    const raw = rowData(row).text;
+    const prose = turnEvidence(raw, floor).prose;
+    if (!prose.trim()) return false;
+    const { gaps } = reviewTurn({
+        graph: targetGraph, event, floor, prose, raw,
+        autoCommitments: getSettings().autoCommitments !== false
+    });
+    if (gaps.length) return false;
+    delete event.reviewPending;
+    if (allowCoverage) {
+        const covered = [floor];
+        const prev = ctx.chat?.[floor - 1];
+        if (event.userStamp && prev?.is_user && floorStamp(prev) === event.userStamp) covered.unshift(floor - 1);
+        restoreFloorCoverage(targetGraph, event, floor, covered, ctx.chat);
+    }
+    targetGraph.graphVersion++;
     return true;
 }
 
@@ -548,7 +579,19 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
                 const {gaps} = reviewTurn({graph,event:current,floor:messageIndex,prose:assistantProse,
                     raw:rawAssistant,autoCommitments:s.autoCommitments !== false});
                 if (gaps.length) await extract(gaps);
-                else buildState.interruptedTurns.delete(messageIndex);
+                else {
+                    await enqueueGraphWrite(chatId, async () => {
+                        if (!active()) return;
+                        const settled = settlePendingFloor(graph, messageIndex, getContext());
+                        buildState.interruptedTurns.delete(messageIndex);
+                        if (!settled) return;
+                        await persistCurrentGraph(chatId);
+                        try {
+                            await syncGhostHiddenFloors(getContext());
+                            if (panelState.mounted && currentChatId() === chatId) uiHooks.updateStatus();
+                        } catch (err) { log('建图已保存，界面刷新失败', err?.name); }
+                    });
+                }
             } else {
                 const gaps = await extract([]);
                 if (gaps?.length && active()) await extract(gaps);

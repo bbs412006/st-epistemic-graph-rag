@@ -117,7 +117,7 @@ export async function applyTurnPatch(graph, {
     const main = graph.events.get(event?.id);
     if (!sameReply(main, event) || main.messageId !== floor || main.sourceDeleted || main.segmentOf ||
         main.backfill || main.npcRepair || canCommit?.() === false) return null;
-    const result = { addedFacts:0, addedGrants:0, commitmentUpdatedCount:0, refusedGrants:0,
+    const result = { addedFacts:0, addedFactIds:[], addedGrants:0, commitmentUpdatedCount:0, refusedGrants:0,
         narrativeUpdatedCount:0, grantedPairs:[] };
     const scopes = reviewScope(graph, main, text(prose), gaps, segmentTexts);
     if (!scopes.length || !payload) return result;
@@ -174,7 +174,10 @@ export async function applyTurnPatch(graph, {
         graph.events.set(scene.id, scene);
         if (presence) graph.messagePresence.set(floor, presence);
         else graph.messagePresence.delete(floor);
-        for (const f of facts) if (Number.isInteger(f.segmentIndex)) graph.facts.get(f.id).segmentIndex = f.segmentIndex;
+        for (const f of facts) {
+            if (Number.isInteger(f.segmentIndex)) graph.facts.get(f.id).segmentIndex = f.segmentIndex;
+            result.addedFactIds.push(f.id);
+        }
         result.addedFacts += facts.length;
     }
 

@@ -213,8 +213,10 @@ export function reconcileAttribution(graph, sourceFor, { floor = null, audit = t
         if (recoverPresence) graph.messagePresence.set(fact.messageId,new Set(event.participants));
         if (rejected.length) {
             event.rejectedPairs=event.rejectedPairs.filter(p=>p.factId!==fact.id || p.npcId!==grant.npcId);
+            if (!event.rejectedPairs.length) delete event.rejectedPairs;
             if (event.refusedGrantCount>0) event.refusedGrantCount--;
-            delete fact.evidenceIssue;
+            if (!event.refusedGrantCount) delete event.refusedGrantCount;
+            if (!event.rejectedPairs?.some(p=>p.factId===fact.id)) delete fact.evidenceIssue;
         }
         result.repaired++;
     }

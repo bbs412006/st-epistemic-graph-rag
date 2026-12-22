@@ -305,8 +305,9 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     // Presence, commitments and profiles still matter on a quiet turn. They are not evidence
     // that the narrative and the preceding player input can now be omitted.
     const complete = !options.partialDelta && normalizedFacts.length > 0 && normalizedFacts.length === rawFacts.length;
-    const invalidGrants = rawGrants.length !== normalizedGrants.length ||
-        (payload.grants !== undefined && !Array.isArray(payload.grants));
+    const malformedGrants = (payload.grants !== undefined && !Array.isArray(payload.grants)) ||
+        rawGrants.some(g => !g || typeof g !== 'object');
+    const invalidGrants = malformedGrants || conflicts.size > 0;
     const coveredPairFloors = !complete || invalidGrants ? [] : Array.isArray(options.overrideCoveredFloors)
         ? [...options.overrideCoveredFloors]
         : (row?.is_system && canReadRealtimeReply(row, true) ? [messageId]
@@ -367,7 +368,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             proseStamp: proseSignature(sourceText),
             ...(options.partialDelta && { partialDelta: true }),
             ...(noNewFacts && { noNewFacts: true, reviewFilter }),
-            ...((options.truncated || invalidGrants) && { incompleteExtraction: true }),
+            ...((options.truncated || malformedGrants) && { incompleteExtraction: true }),
             swipe: row?.swipe_id ?? 0,
             ...player,
             ...(options.silent && { silent: true }),
@@ -406,8 +407,9 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         }
     });
     if (refused === null) return false;
-    if (refused.length) events.get(eventId).refusedGrantCount = refused.length;
-    if (refused.length || conflicts.size) {
+    const totalRefused = refused.length + conflicts.size;
+    if (totalRefused) events.get(eventId).refusedGrantCount = totalRefused;
+    if (totalRefused) {
         events.get(eventId).rejectedPairs = [...refused,...conflicts.values()].map(g => ({
             npcId:targetGraph.resolveNpcId(g.npcId),
             factId:idMap.get(String(g.factId)) || g.factId

@@ -7,6 +7,7 @@ import { isProfileHeading, staticProfileFields } from './profile_fields.js';
 import { floorStamp, hasManualHideMark } from './floor_source.js';
 import { findQuoteSpan, includesQuote } from './quote_match.js';
 import { extractJsonPayload } from './model_json.js';
+import { reviewTurn } from './turn_review.js';
 
 const hidden=/私藏|暗藏|私有|未公开|隐秘|隐私|藏着|瞒住|悄悄|偷偷|无人知|隐瞒|暗中|秘密|真实身份|不知情|私下|只在心里|暗恋|隐藏|真名|卧底|瞒着|内心|不为人知|心想|私密|底细|暗自/u;
 const uncertain=/误认|猜想|误会|梦里|不曾|没能|听到|回忆|提到|昔日|说过|以往|假设|计划|若是|打算|如果|假如|仿佛|计划|准备|想要|希望|以为|猜测|假装|装作|假扮|自称|伪装|似乎|传闻|传言|据说|听说|听闻|告诉|声称|谎称|否认|冒充|怀疑|或许|可能|想象|梦见|原本|曾经|曾是|曾任|不再|并非|并不|没有|未曾|从未|尚未|不是|将会|将要|[？?]/u;
@@ -67,13 +68,17 @@ export function profileCandidates(graph,ctx,read) {
         const floor=event.messageId, row=ctx.chat?.[floor], bf=event.backfill;
         if (!row || row.is_user || row.is_system || hasManualHideMark(row) || event.sourceDeleted ||
             event.npcRepair || event.manual || event.partialDelta || event.incompleteExtraction || event.segmentOf ||
-            event.segmentIds?.length || Number.isInteger(event.segmentIndex) || event.reviewPending ||
+            event.segmentIds?.length || Number.isInteger(event.segmentIndex) ||
+            (event.refusedGrantCount && !event.rejectedPairs?.length && !bf?.rejectedFactIds?.length) ||
             bf?.book || bf?.sourceDeleted || bf?.attemptOnly || bf?.confirmedBody ||
             (bf && bf.refs?.length!==1)) continue;
         const actors=new Set([...(event.participants || []),...(direct.get(event.id)||[])]);
         if (!actors.size) continue;
         const prose=read(event);
         if (!prose) continue;
+        const stripEnd=s=>s.replace(/[。！？；.!?;”」』"]+$/u,'');
+        const gapTexts=event.reviewPending ? reviewTurn({graph,event,floor,prose,
+            autoCommitments:false,rawBackfill:Boolean(bf)}).gaps.map(g=>stripEnd(clean(g.text))).filter(t=>t.length>=2) : [];
         const lines=sentences(prose);
         for (const actor of actors) {
             const id=graph.resolveNpcId(actor);
@@ -97,6 +102,8 @@ export function profileCandidates(graph,ctx,read) {
                     /^(?:推门进来|走了进来|停下脚步|站起身|抬起头|(?:站|坐|靠)在(?:门口|窗边|桌前|柜台后))。$/u.test(prev.slice(npc.name.length)) &&
                     prev.length+line.length<=limit && prose.includes(prev+line)) line=prev+line;
                 if (!eligible(graph,id,line)) continue;
+                const trimmedLine=stripEnd(line);
+                if (gapTexts.some(t=>line.includes(t) || (trimmedLine.length>=2 && t.includes(trimmedLine)))) continue;
                 const score=Object.values(hints).filter(re=>re.test(line)).length;
                 if (!score && line.length<20) continue;
                 if (entry.samples.some(s=>s.floor===floor && s.text===line)) continue;
@@ -109,6 +116,7 @@ export function profileCandidates(graph,ctx,read) {
                         v && v.length>=2 && (line.includes(v) || v.includes(line)))) continue;
                     if (f.evidenceIssue || f.authorOriginalContent || f.authorRevoked?.length ||
                         graph.isFactSourceDeleted(f) || f.inferenceTarget || f.isFalseRumor ||
+                        event.rejectedPairs?.some(p=>p.factId===fid) || bf?.rejectedFactIds?.includes(fid) ||
                         graph.knowledgeEdges.get(id)?.get(fid)?.forgotten) veto=true;
                     if (f.isSecret || f.subtle || f.requiresAbilities?.length) privateOnly=true;
                 }

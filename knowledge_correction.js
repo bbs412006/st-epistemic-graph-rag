@@ -4,6 +4,7 @@ import { updateAllBeliefs } from './perspective_beliefs.js';
 import { forgetFeedback } from './recall_feedback.js';
 import { historyOf, knowledgeAsOf, rebuildKnowledge } from './knowledge_history.js';
 import { mapReceipts } from './recall_counts.js';
+import { reconcileRejectedPairs } from './floor_evidence.js';
 
 
 export function removeFact(graph, factId) {
@@ -13,6 +14,7 @@ export function removeFact(graph, factId) {
     forgetFeedback(graph,null,fact.id);
     retractLoreStage(graph, fact);
     graph.facts.delete(fact.id);
+    reconcileRejectedPairs(graph, graph.events.get(fact.eventId), { factId: fact.id, floor: fact.messageId });
     for (const person of graph.personas.values()) person.knowledge.delete(fact.id);
     for (const branches of graph.swipeBranches.values()) for (const snap of branches.values()) {
         if (snap.personaEdges) snap.personaEdges = snap.personaEdges.filter(([, fid]) => fid !== fact.id);
@@ -143,7 +145,10 @@ export function revokeKnowledge(graph, npcId, factId) {
     forgetFeedback(graph,npc,id);
     const changes = graph._correctionPlan(npc, id, graph._knowledgeEntries());
     graph._applyKnowledgeCorrection(changes);
-    if (fact) fact.authorRevoked = [...new Set([...(fact.authorRevoked || []), npc])];
+    if (fact) {
+        fact.authorRevoked = [...new Set([...(fact.authorRevoked || []), npc])];
+        reconcileRejectedPairs(graph, graph.events.get(fact.eventId), { pairs: [{ npcId: npc, factId: id }], floor: fact.messageId });
+    }
     // A cached alternative can include its own later testimony, or even a
     // different event reusing the same turn-local ID. Respect that boundary.
     for (const branches of graph.swipeBranches.values()) for (const snap of branches.values()) {

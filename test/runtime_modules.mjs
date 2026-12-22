@@ -12,3 +12,4 @@ export {applyStoryBeliefs} from '../perspective_beliefs.js';
 export {applyNpcRelations} from '../role_turn.js';
 export * from '../profile_review.js';
 export {collectCharacterLoreEntries,matchLoreEntriesForNpc,localBackfillProfile,profileSettingSources} from '../lore_profile_sync.js';
+export {reconcileRejectedPairs} from '../floor_evidence.js';
