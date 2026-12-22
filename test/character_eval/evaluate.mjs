@@ -126,7 +126,7 @@ export async function evaluate() {
         }
     }
     const report={
-        floors:chat.length,turns,roles:saved.npcs.size,repeat,probes:probes.length,ownerHits,leaks,duplicates,stale,
+        floors:chat.length,turns,roles:[...saved.npcs.values()].filter(n=>!n.isProtagonist).length,repeat,probes:probes.length,ownerHits,leaks,duplicates,stale,
         events:events.score(),edges:edges.score(),profiles:profiles.score(),relations:relations.score(),mind:beliefs.score()
     };
     return {report,examples:Object.fromEntries(errors)};

@@ -458,31 +458,32 @@ export const wandActions = {
         if (!persona) return null;
         const desc = ctx.powerUserSettings?.persona_description ?? ctx.personaDescription;
         const description = typeof desc === 'string' ? desc : '';
-        const card=currentPersonaProfile(persona);
-        const profile=Object.fromEntries(card.entries.map(item=>[item.key,item.value]));
-        const lastFloor=(ctx.chat?.length||0)-1;
-        const pending=[...buildState.failedSilentJobs.values(),...buildState.silentExtractJobs.values(),...buildState.deferredSilentJobs.values()]
-            .filter(r=>r.chatId===ctx.chatId && Number.isInteger(r.floor)).map(r=>r.floor);
-        const stamp=relationStamp(ctx);
-        return {...(profileOnly ? {id:persona.id,name:persona.name,description,relations:currentRelations(graph,persona.id)}
-                : personaDetails(graph,description,{specialOnly})),
-            stamp,profile,fields:card.entries,changes:card.history,
-            ...(profileOnly && profileProgress(ctx,stamp,pending)),
-            unsaved:storeState.unsavedGraph===ctx.chatId,
-            legacyCount:persona.knowledge.size, pending:pending.length?Math.min(...pending):null,lastFloor};
+        const card = currentPersonaProfile(persona);
+        const profile = Object.fromEntries((card?.entries || []).map(item => [item.key, item.value]));
+        const lastFloor = (ctx.chat?.length || 0) - 1;
+        const pending = [...buildState.failedSilentJobs.values(), ...buildState.silentExtractJobs.values(), ...buildState.deferredSilentJobs.values()]
+            .filter(r => r.chatId === ctx.chatId && Number.isInteger(r.floor)).map(r => r.floor);
+        const stamp = relationStamp(ctx);
+        const edgeCount = graph.knowledgeEdges.get(persona.id)?.size || 0;
+        return {
+            ...(profileOnly ? { id: persona.id, name: persona.name, description, relations: currentRelations(graph, persona.id) }
+                : personaDetails(graph, description, { specialOnly })),
+            stamp, profile, fields: card?.entries || [], changes: card?.history || [],
+            ...(profileOnly && profileProgress(ctx, stamp, pending)),
+            unsaved: storeState.unsavedGraph === ctx.chatId,
+            legacyCount: edgeCount, pending: pending.length ? Math.min(...pending) : null, lastFloor
+        };
     },
-    async editPersonaField(id,key,value,stamp) {
-        const cid=currentChatId();
-        if (!cid || cid!==storeState.activeGraphChatId || archiveState.backfillJob) return false;
-        return enqueueGraphWrite(cid,async()=>{
-            const ctx=getContext();
-            if (ctx?.chatId!==cid || !id || bindCurrentPersona(ctx)?.id!==id || archiveState.backfillJob || relationStamp(ctx)!==stamp) return false;
-            const floor=Math.max(0,ctx.chat.length-1);
-            const p=graph.personas.get(id), prior=p.edits;
-            if (!graph.editPersonaProfile(id,key,value,floor)) return false;
-            try { await persistCurrentGraph(cid); }
-            catch(e) { p.edits=prior; graph.graphVersion++; throw e; }
-            recordMemoryOp(cid,{opType:'profile',floor,title:value===null?'档案已恢复自动更新':'档案字段已锁定'});
+    async editPersonaField(id, key, value, stamp) {
+        const cid = currentChatId();
+        if (!cid || cid !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(cid, async () => {
+            const ctx = getContext();
+            if (ctx?.chatId !== cid || !id || bindCurrentPersona(ctx)?.id !== id || archiveState.backfillJob || relationStamp(ctx) !== stamp) return false;
+            const floor = Math.max(0, (ctx.chat?.length || 1) - 1);
+            if (!graph.editPersonaProfile(id, key, value, floor)) return false;
+            await persistCurrentGraph(cid);
+            recordMemoryOp(cid, { opType: 'profile', floor, title: value === null ? '档案已恢复自动更新' : '档案字段已锁定' });
             return true;
         });
     },
@@ -510,7 +511,8 @@ export const wandActions = {
             log:asOf == null ? wandActions.getMatrixLogState?.() : null}).inspect(npcId, factId);
     },
     inspectNpc(npcId, { forMemoryList = false } = {}) {
-        const firstActiveNpc = Array.from(graph.npcs.keys()).find(id => !graph.isNpcArchived?.(id)) || graph.npcs.keys().next().value || '';
+        const activeProtag = graph.activePersonaId && graph.npcs.has(graph.activePersonaId) && !graph.isNpcArchived?.(graph.activePersonaId) ? graph.activePersonaId : '';
+        const firstActiveNpc = activeProtag || Array.from(graph.npcs.keys()).find(id => !graph.isNpcArchived?.(id)) || graph.npcs.keys().next().value || '';
         const target = npcId || resolveActiveNpc() || firstActiveNpc;
         if (!target) return { npcId: '', name: '', aliases: [], abilities: [], items: [], unauthorizedSecretCount: 0 };
         const resolved = graph.resolveNpcId(target);
@@ -584,7 +586,7 @@ export const wandActions = {
             aliasCandidates: aliasInfo.aliasCandidates,
             abilities: npcObj?.abilities || [],
             profile: typeof graph.getNpcProfile === 'function' ? graph.getNpcProfile(resolved) : null,
-            relations: graph.activePersonaId ? currentRelations(graph,resolved) : graph.getNpcRelations?.(resolved) || [],
+            relations: currentRelations(graph,resolved),
             threads: listNpcThreads(graph,resolved,Math.max(0,(getContext()?.chat?.length || 0)-1)),
             commitments: typeof graph.listCommitments === 'function' ? graph.listCommitments({ npcId: resolved }) : [],
             chapters: typeof graph.getNpcChapters === 'function' ? graph.getNpcChapters(resolved) : [],
@@ -634,7 +636,7 @@ export const wandActions = {
             recordMemoryOp(chatId, {
                 opType: 'commitment',
                 floor,
-                title: `新增约定/伏笔 · ${added.knowers.map(id=>graph.personas?.has(id)?graph.personaLabel(id):id).join('、')}`,
+                title: `新增约定/伏笔 · ${added.knowers.map(id=>graph.npcs.get(id)?.name || id).join('、')}`,
                 summary: added.content.slice(0, 70)
             });
             uiHooks.updateStatus();
@@ -648,7 +650,7 @@ export const wandActions = {
             const ctx = getContext();
             const floor = Array.isArray(ctx?.chat) && ctx.chat.length ? Math.max(0, ctx.chat.length - 1) : null;
             const own = graph.listCommitments({npcId,atFloor:floor}).find(c=>c.id===commitmentId);
-            if (!own || (npcId?.startsWith('@user:') && npcId !== graph.activePersonaId)) return false;
+            if (!own) return false;
             const update = {...patch};
             if (update.triggerTime !== undefined && update.triggerTime !== own.triggerTime) {
                 update.createdStoryTime = graph.calendarAt(floor,usesTransAmCalendar());
@@ -754,7 +756,8 @@ export const wandActions = {
             };
         }
 
-        const firstActiveNpc = Array.from(graph.npcs.keys()).find(id => !graph.isNpcArchived?.(id)) || '';
+        const activeProtag = graph.activePersonaId && graph.npcs.has(graph.activePersonaId) && !graph.isNpcArchived?.(graph.activePersonaId) ? graph.activePersonaId : '';
+        const firstActiveNpc = activeProtag || Array.from(graph.npcs.keys()).find(id => !graph.isNpcArchived?.(id)) || '';
         const rawSpeaker = String(opts.speaker || '').trim() || resolveActiveNpc() || firstActiveNpc;
         const resolvedNpc = graph.resolveNpcId(rawSpeaker);
         if (!resolvedNpc || !graph.npcs.has(resolvedNpc) || graph.isNpcArchived?.(resolvedNpc)) {
@@ -800,7 +803,7 @@ export const wandActions = {
             items: items.map(recallDisplayItem),
             runnerUpCandidates: meta.runnerUpCandidates || [],
             wokenCommitments,
-            relations: graph.activePersonaId ? currentRelations(graph,resolvedNpc) : graph.getNpcRelations(resolvedNpc),
+            relations: currentRelations(graph, resolvedNpc),
             profile: graph.getNpcProfile(resolvedNpc),
             elapsedMs: Math.round(Math.max(0, nowMs() - t0))
         };

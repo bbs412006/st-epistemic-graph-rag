@@ -221,6 +221,50 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
         changed = true;
     }
 
+    const unlocked = Array.isArray(options.unlockFields)
+        ? [...new Set(options.unlockFields.filter(k => PROFILE_FIELDS.includes(k)))]
+        : [];
+    if (unlocked.length) {
+        let strippedManual = false;
+        for (const key of unlocked) {
+            if (!prof.allowUpdates?.includes(key)) {
+                (prof.allowUpdates ??= []).push(key);
+                changed = true;
+            }
+            if (prof.baselineSources?.[key] === 'manual') {
+                delete prof.baselineSources[key];
+                changed = true;
+            }
+        }
+        const stripKey = rev => {
+            if (rev.source !== 'manual') return true;
+            let hit = false;
+            for (const key of unlocked) {
+                if (hasOwn(rev.prev, key)) { delete rev.prev[key]; hit = true; }
+                if (hasOwn(rev.next, key)) { delete rev.next[key]; hit = true; }
+                if (rev.proofs && hasOwn(rev.proofs, key)) { delete rev.proofs[key]; hit = true; }
+            }
+            if (hit) strippedManual = true;
+            return Object.keys(rev.prev || {}).length || Object.keys(rev.next || {}).length || rev.loreSeeded || rev.abilityOps?.length;
+        };
+        prof.revisions = prof.revisions.filter(stripKey);
+        if (strippedManual) {
+            const { values, rebased } = computeProfileStateFromRevisions(prof, prof.revisions, { rebase: true });
+            for (const key of unlocked) prof[key] = values[key] ?? '';
+            prof.revisions = rebased;
+            prof.updatedAtMsg = rebased.at(-1)?.floor ?? null;
+            changed = true;
+        }
+        if (changed) {
+            const structured = graph.getStructuredNpcProfile?.(resolved);
+            if (structured?.fields) {
+                for (const key of unlocked) {
+                    if (Object.hasOwn(structured.fields, key)) prof[key] = structured.fields[key];
+                }
+            }
+        }
+    }
+
     if (changed) {
         const dated = recordRevision && Number.isInteger(floor) && floor >= 0;
         const touched = Object.keys(prevChanged);
@@ -319,11 +363,15 @@ export function projectProfileChanges(graph, facts, floor, prose, explicit = [],
             addedEvidence=true;
         }
         const owners=[...graph.npcs.values()].filter(n=>n.name?.length>=2 && literal.includes(n.name));
-        if (owners.length!==1) continue;
-        const owner=owners[0],id=owner.id;
-        // Never reinterpret a same-name Persona as an NPC in the other direction.
-        if (graph.personas.size && (graph.isPersonaReference(owner.name) ||
-            graph.personas.get(graph.personaIdAtFloor(floor))?.name===owner.name)) continue;
+        let owner=owners.length===1 ? owners[0] : null;
+        let subjectLabel=owner?.name || '';
+        if (!owner && !owners.length && /你(?!们)/u.test(literal)) {
+            const pid=graph.personaIdAtFloor?.(floor) || graph.activePersonaId;
+            const pNpc=pid ? graph.npcs.get(pid) : null;
+            if (pNpc) { owner=pNpc; subjectLabel='你'; }
+        }
+        if (!owner) continue;
+        const id=owner.id;
         if (graph.excludedNpcs.has(id)) continue;
         const {patch,proofs}=seen.get(id)||{patch:{},proofs:{}};
         const set=(k,v)=>{
@@ -341,7 +389,8 @@ export function projectProfileChanges(graph, facts, floor, prose, explicit = [],
         } else if (attr && claim.value.length<=100 && (claim.field!=='health' || !claim.detail)) {
             set(attr,claim.value);
         }
-        const after=literal.slice(literal.indexOf(owner.name)+owner.name.length);
+        const labelAt=subjectLabel==='你' ? literal.search(/你(?!们)/u) : literal.indexOf(subjectLabel);
+        const after=labelAt>=0 ? literal.slice(labelAt+subjectLabel.length) : '';
         const injury=after.match(/^(?:的)?((?:左|右)?(?:手臂|小臂|肩膀|大腿|小腿|手腕|手掌|脚踝|臂|肩|腿|膝|手|脚|腕|肘|眼|耳|伤口|伤势))(?:的)?(?:骨折|伤口|伤势)?(?:现已|已经|终于|完全|彻底|已|基本|都){0,3}(痊愈|康复|愈合|骨折|扭伤|受伤|脱臼)(?:了)?[。！,， ]?$/u);
         if (injury && (!fact.state || claim?.id===id) && !/未|没|不|基本/.test(after)) {
             const [,part,change]=injury;
@@ -471,39 +520,17 @@ export function shiftProfileRevisionsAfterDelete(graph, deletedIndex) {
         }
     }
 }
-export function needsPersonaProse(graph, floor) {
-    const actor=graph.personaIdAtFloor(floor);
-    if (!actor) return false;
-    for (const id of graph.factsByFloor.get(floor) || []) {
-        const fact=graph.facts.get(id);
-        if (!fact || (fact.roleChange?.id!==actor && fact.personaAction!==actor) || graph._isFactSourceDeleted(fact)) continue;
-        let witnessed=false;
-        for (const [npc,edges] of graph.knowledgeEdges) {
-            const edge=edges.get(id);
-            if (!graph.excludedNpcs.has(npc) && edge && !edge.forgotten && edge.confidence!==0) {
-                witnessed=true;
-                break;
-            }
-        }
-        if (!witnessed) return true;
-    }
+export function needsPersonaProse() {
     return false;
 }
 
-export function restoreRoleSources(graph, ctx, extract) {
-    if (!graph.personas.size || !Array.isArray(ctx?.chat) || graph._roleSources===graph.facts) return;
+export function restoreRoleSources(graph, ctx) {
+    if (!Array.isArray(ctx?.chat) || graph._roleSources===graph.facts) return;
     graph._roleSources=graph.facts;
     if (graph._checkLegacyRoles) repairStateLinks(graph);
     graph._checkLegacyRoles=false;
     graph.factsByStateKey=new Map();
-    const byFloor=new Map();
     for (const f of graph.facts.values()) {
         if (f.state) graph._indexFactState(f);
-        if (f.roleChange || (!f.state && !graph.isPersonaFact(f)) || graph._isFactSourceDeleted(f)) continue;
-        const floor=f.messageId, row=ctx.chat[floor], event=graph.events.get(f.eventId);
-        if (!row || row.is_user || !event || (event.swipe??0)!==(row.swipe_id??0)) continue;
-        if (!byFloor.has(floor)) byFloor.set(floor,[]);
-        byFloor.get(floor).push(f);
     }
-    for (const [floor,rows] of byFloor) projectPersonaChanges(graph,rows,floor,extract(ctx.chat[floor],floor));
 }

@@ -11,12 +11,13 @@ const promise = (history, reminders = []) => normalizeCommitment({ id: 'meet', c
 test('增量备份重映射每次约定的证据、知情人和提醒，不把进展提前给其他人', async () => {
     const source = new Graph(), target = new Graph();
     const ctx = { name1: '林舟', user_avatar: 'a.png' };
+    source.registerNpc(ctx.name1);
     const sender = source.bindPersona(ctx).id;
+    target.registerNpc(ctx.name1);
     const local = target.bindPersona({ name1: ctx.name1 }).id;
     target.bindPersona(ctx);
     assert.notEqual(local, sender);
     const second = target.bindPersona({ ...ctx, user_avatar: 'b.png' }).id;
-    source.registerNpc(ctx.name1);
     for (const [floor, id] of [[2, 'initial'], [5, 'later']]) {
         for (const g of [source, target]) {
             await g.ingestEvent({

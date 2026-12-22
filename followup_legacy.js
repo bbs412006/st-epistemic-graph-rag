@@ -71,7 +71,7 @@ function readLedger(entries, sources) {
 }
 
 function directWitness(graph, id, fact, at = fact.messageId) {
-    const edge = graph.personas.has(id) ? graph.personaEvidenceAt(id, fact.id, at) : graph.knowledgeAt(id, fact.id, at);
+    const edge = graph.knowledgeAt(id, fact.id, at);
     return edge && edge.learnedAtMsg === fact.messageId && ['WITNESS','ACTOR'].includes(edge.sourceType) &&
         !edge.forgotten && !edge.distortedContent && edge.confidence !== 0 && !edge.conflictRumor;
 }

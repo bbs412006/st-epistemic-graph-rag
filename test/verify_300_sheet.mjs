@@ -36,7 +36,7 @@ test('C4 主角在时间前缀后接任，辞任解绑本职，手改及撤楼�
     assert.equal(read('role'),'自定');
     g.editPersonaProfile(id,'role',null,5);
     assert.equal(read('role'),'');
-    assert.equal(g.personas.get(id).knowledge.size,0);
+    assert.equal(g.knowledgeEdges.get(id)?.size || 0,0);
 });
 
 test('计划、转述、命令、否定与他人任免不可改主角职务',async()=>{
@@ -229,6 +229,7 @@ test('身份与非部位健康只显示一次，不能把代办和转交对象�
 test('2.x 旧档仅保留 roleChange 的物品重新核验，可在面板查看，无需重建',async()=>{
     const {g,put,field}=story();
     const f=await put(1,'林舟把铜钥匙交给沈星。','铜钥匙','持有人',npc);
+    f.roleChange={item:'铜钥匙',field:'holder',value:npc,quote:'林舟把铜钥匙交给沈星。',at:0};
     delete f.sheetProof;
     g.deserialize(structuredClone(g.serialize()));
     assert.equal(field('持有物品'),'铜钥匙');

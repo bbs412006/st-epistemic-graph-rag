@@ -8,12 +8,13 @@ import { readRelation, rebaseRelation, relationAt, writeRelation } from './relat
 export function resolveRelationTarget(graph, name, floor = null, { legacy = false } = {}) {
     const raw = typeof name === 'string' ? name.trim() : '';
     if (!raw) return '';
-    if (graph.personas.has(raw) || graph.npcs.has(raw)) return raw;
+    if (graph.npcs.has(raw)) return raw;
     // A legacy generic label in a multi-persona chat needs independent
     // confirmation. Never guess its owner from the currently selected user.
-    const ambiguous = legacy && graph.personas.size > 1 && !Number.isInteger(floor);
+    const protagCount = [...graph.npcs.values()].filter(n => n?.isProtagonist).length;
+    const ambiguous = legacy && protagCount > 1 && !Number.isInteger(floor);
     const id = !ambiguous && graph.resolvePersonaId(raw, floor);
-    if (id && graph.personas.has(id)) return id;
+    if (id && graph.npcs.has(id)) return id;
     if (/^(?:玩家|主角|\{\{user\}\}|\{user\}|user)$/i.test(raw)) return ambiguous ? raw : '玩家';
     if (/^@user:/i.test(raw)) return '';
     return graph.resolveNpcId(raw) || raw;
@@ -22,7 +23,7 @@ export function resolveRelationTarget(graph, name, floor = null, { legacy = fals
 export function _relationOwner(graph, name, floor = null, create = false) {
     const id = graph.resolveRelationTarget(name, floor);
     if (!id) return null;
-    if (graph.personas.has(id) || graph.npcs.has(id)) return id;
+    if (graph.npcs.has(id)) return id;
     if (!create || id === '玩家') return null;
     return graph.ensureNpc(id);
 }
@@ -35,7 +36,7 @@ export function _writeRelation(graph, fromNpcId, targetName, patch, options) {
     // effective floor was written by a different user before switching.
     const floor = manual ? null : options.floor;
     const owner = graph._relationOwner(fromNpcId, floor, !options.remove && !options.restore);
-    const person = graph.personas.get(owner) || graph.npcs.get(owner);
+    const person = graph.npcs.get(owner);
     const rels = person?.relations;
     // Unresolved legacy keys can coexist with an identified Persona.
     // A form editing the former must never change or delete the latter.
@@ -45,7 +46,7 @@ export function _writeRelation(graph, fromNpcId, targetName, patch, options) {
     if (!manual && !options.restore && !options.remove && (graph.archivedNpcs.has(owner) || graph.archivedNpcs.has(target))) {
         return { changed: false };
     }
-    if (manual && !literal && !graph.personas.has(target) && isPersonaReference(graph, target)) return { changed: false };
+    if (manual && !literal && !graph.npcs.has(target) && isPersonaReference(graph, target)) return { changed: false };
     if (!owner || owner === target) return { changed: false };
     const existing = hasOwn(rels, target) ? rels[target] : null;
     // A revoked or unsubstantiated claim cannot deduplicate the first
@@ -109,7 +110,7 @@ function legacyProjection(graph,owner,readSource) {
 
 export function getNpcRelationsAtFloor(graph, npcId, maxFloor = Infinity, forPrompt = false, readSource) {
     const id = graph._relationOwner(npcId, Number.isFinite(maxFloor) ? maxFloor : null);
-    const person = graph.personas.get(id) || graph.npcs.get(id);
+    const person = graph.npcs.get(id);
     const out = createNullDict();
     let legacy;
     for (const [target, rel] of Object.entries(person?.relations || {})) {
@@ -125,17 +126,14 @@ export function getNpcRelationsAtFloor(graph, npcId, maxFloor = Infinity, forPro
     return out;
 }
 
-// The author can inspect all identities. A character must see only
-// their own outgoing impressions, without author-only persona labels.
+// A character sees only their own outgoing impressions.
 export function getPromptRelationsAtFloor(graph, npcId, maxFloor = Infinity, readSource) {
     const out = createNullDict();
     if (!graph.npcs.has(npcId)) return out;
     const relations = getNpcRelationsAtFloor(graph,npcId,maxFloor,true,readSource);
     for (const [target, row] of Object.entries(relations)) {
-        const isPersona = graph.personas.has(target);
-        if (isPersona && target !== graph.activePersonaId) continue;
-        if (!isPersona && (/^@user:/i.test(target) || isPersonaReference(graph, target))) continue;
-        const display = isPersona ? '主角' : target;
+        if (/^@user:/i.test(target)) continue;
+        const display = graph.npcs.get(target)?.name || target;
         out[display] = {
             ...row,
             stance: graph._safeRelationText(row.stance),
@@ -147,19 +145,10 @@ export function getPromptRelationsAtFloor(graph, npcId, maxFloor = Infinity, rea
 }
 
 export function _safeRelationText(graph, raw) {
-    let text = String(raw || '').replace(/@user:[\da-f]+|\{\{\s*user\s*\}\}|\{\s*user\s*\}/gi, '主角');
-    for (const p of graph.personas.values()) {
-        for (const name of [p.name, ...(p.aliases || [])]) {
-            if (!name) continue;
-            // Mask legacy labels before matching bare names, even for a homonymous NPC.
-            if (/[（(]\s*user\s*[）)]/i.test(text)) {
-                const literal = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                text = text.replace(new RegExp(literal + '[（(]\\s*user\\s*[）)]', 'gi'), '主角');
-            }
-            if (name.length >= 2 && !graph.npcs.has(name)) text = text.replaceAll(name, '主角');
-        }
-    }
-    return text;
+    const label = graph.npcs.get(graph.activePersonaId)?.name || '主角';
+    let text = String(raw || '').replace(/@user:[\da-f]+|\{\{\s*user\s*\}\}|\{\s*user\s*\}/gi, label);
+    text = text.replace(/[（(]\s*user\s*[）)]/gi, '');
+    return text.trim();
 }
 
 export function _rebaseRelations(graph, keep, shiftAfter = Infinity) {

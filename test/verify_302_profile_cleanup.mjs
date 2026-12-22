@@ -62,12 +62,17 @@ test('小名/外号与角色专长位于角色档案栏内，档案无默认占�
     assert.equal(panel.querySelector('[data-wb="npcCompactSub"]').textContent, '');
     assert.equal(panel.querySelector('[data-wb="npcProfileMeta"]').textContent, '');
 
-    // 4. 主角档案同样不展示默认占位文案
+    // 4. 主角进入统一角色档案面板，同样不展示默认占位文案，不再保留独立的 personaWorkspace / personaProfile
     await panel.dispatch('click', panel.querySelector('[data-action="selectPersona"]'));
     await tick();
-    const personaText = panel.querySelector('[data-wb="personaProfile"]').textContent;
-    assert.match(personaText, /人物档案/);
-    assert.doesNotMatch(personaText, /尚无确认记录|暂无剧情变化|可在酒馆的用户角色设置中填写人物介绍/);
+    assert.equal(panel.querySelector('[data-wb="personaWorkspace"]'), null);
+    assert.equal(panel.querySelector('[data-wb="personaProfile"]'), null);
+    assert.equal(panel.querySelector('[data-wb="npcProfileCard"]').hidden, false);
+    for (const control of profileControls) {
+        assert.equal(control.getAttribute('placeholder'), null);
+        assert.equal(control.value, '');
+    }
+    assert.doesNotMatch(card.textContent, /尚无确认记录|暂无剧情变化|可在酒馆的用户角色设置中填写人物介绍/);
 
     // 5. 切回 NPC：仅修改小名/外号和专长并点击保存档案，可正常预览、保留草稿并保存
     await panel.dispatch('click', panel.querySelector('[data-npc-id="沈星"][data-action="selectNpc"]'));

@@ -13,15 +13,21 @@ export function validHolder(graph, id, owner, edge) {
 function deniedInProse(graph, npcId, fact, prose) {
     if (!prose || !fact?.content) return false;
     const npc = graph.npcs?.get(npcId);
+    const isProtag = Boolean(npc?.isProtagonist || graph.isProtagonistId?.(npcId));
     const allNames = [npcId, npc?.name, ...(npc?.aliases || [])].filter(Boolean);
     if (!allNames.length) return false;
     const norm = prose.normalize('NFKC').toLowerCase();
-    if (!allNames.some(n => norm.includes(String(n).normalize('NFKC').toLowerCase()))) return true;
+    const hasName = allNames.some(n => norm.includes(String(n).normalize('NFKC').toLowerCase()));
+    const masked = isProtag ? prose.replace(/“[^”]*”|"[^"]*"|「[^」]*」|『[^』]*』/g, m => ' '.repeat(m.length)) : '';
+    const hasSecondPerson = isProtag && /(?:你(?!们)|\byou\b)/iu.test(masked);
+    if (!hasName && !hasSecondPerson) return true;
     const names = allNames.filter(n => !graph.resolveNpcId || graph.resolveNpcId(n) === npcId);
-    if (!names.length) return false;
+    if (!names.length && !hasSecondPerson) return false;
     const roster = [...(graph.npcs?.values() || [])].flatMap(n => [n.name, ...(n.aliases || [])]);
-    return deniedWitnessInSource(prose, names, fact.content, roster) ||
-        (fact.isSecret && surfaceWitnessInSource(prose, names, fact.content));
+    const checkNames = hasSecondPerson ? [...names, '你'] : names;
+    const checkProse = hasSecondPerson && !hasName ? masked.replace(/你们/g, '  ') : prose;
+    return deniedWitnessInSource(checkProse, checkNames, fact.content, roster) ||
+        (fact.isSecret && surfaceWitnessInSource(checkProse, checkNames, fact.content));
 }
 
 // Clear rejected pairs that have since been granted, author-revoked, removed,
@@ -41,7 +47,7 @@ export function reconcileRejectedPairs(graph, event, { pairs = null, factId = ''
         const falseGrant = Boolean(!gone && (
             (pruneUnconfirmed && (!fact || graph.hasFactHolderAtFloor?.(pair.factId))) ||
             (pruneDenied && fact && graph.hasFactHolderAtFloor?.(pair.factId) && (
-                graph.resolvePersonaId?.(pair.npcId, floor) || graph.findExcludedNpc?.(pair.npcId) ||
+                graph.findExcludedNpc?.(pair.npcId) ||
                 deniedInProse(graph, pair.npcId, fact, prose)
             ))
         ));
@@ -104,9 +110,7 @@ export function evidenceAtFloor(graph, floor, known = null, details = false) {
         // Old saves retain their fact IDs and history. A lone absence is
         // not missing evidence, and never authorizes hiding the source.
         if (sceneOnly(f) && !graph.hasFactHolderAtFloor?.(id)) continue;
-        const actor=graph.personaIdAtFloor?.(floor);
-        if (actor && (f.personaAction===actor || f.roleChange?.id===actor) &&
-            !f.evidenceIssue && !f.authorRevoked?.length && !f.authorOriginalContent) profiles++;
+        if (!f.isSecret && f.sheetProof && !f.evidenceIssue && !f.authorRevoked?.length) profiles++;
         else if (!f.isSecret && f.worldVerified && !f.evidenceIssue && !f.authorRevoked?.length) world++;
         else {
             unresolved++;

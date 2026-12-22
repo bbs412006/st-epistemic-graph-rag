@@ -114,8 +114,8 @@ export function grantKnowledge(graph, {
         ...(Array.isArray(ev?.participants) ? ev.participants : []),
         ...(presenceAtLearn ? [...presenceAtLearn] : [])
     ];
-    const resolvedNpc = graph.resolveNpcId(npcId, { contextNpcs: grantContextNpcs });
-    const resolvedSourceNpc = sourceNpc ? graph.resolveNpcId(sourceNpc, { contextNpcs: grantContextNpcs }) : null;
+    const resolvedNpc = graph.resolveNpcId(npcId, { contextNpcs: grantContextNpcs, floor: learnedAtMsg });
+    const resolvedSourceNpc = sourceNpc ? graph.resolveNpcId(sourceNpc, { contextNpcs: grantContextNpcs, floor: learnedAtMsg }) : null;
 
     if (!fact || !resolvedNpc || !Number.isFinite(learnedAtMsg) || fact.messageId > learnedAtMsg) return false;
     if (graph.archivedNpcs.has(resolvedNpc)) return false;

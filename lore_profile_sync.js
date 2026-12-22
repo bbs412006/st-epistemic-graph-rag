@@ -166,7 +166,7 @@ export async function collectCharacterLoreEntries(ctx, { excludeBooks = [], watc
 /**
  * 针对单个刚登场的角色，从设定世界书中定向筛选最匹配的 1~3 条人物条目。
  */
-export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [], { maxEntries = 3, maxChars = 3200, matchNames = true } = {}) {
+export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [], { maxEntries = 3, maxChars = 3200, matchNames = true, userName = '', charName = '' } = {}) {
     const cleanName = String(npcName || '').trim();
     if (!cleanName || !Array.isArray(entries) || !entries.length) {
         return { matched: [], combinedText: '', hash: '' };
@@ -176,12 +176,16 @@ export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [],
         .map(a => String(a || '').trim())
         .filter(a => a && a.length >= 2 && !isGenericTitleAlias(a))
         .map(a => a.toLowerCase());
+    const resolveMeta = s => (userName || charName) ? resolveLorePlaceholders(s, { userName, charName }) : String(s || '');
 
     const scored = [];
     for (const entry of entries) {
-        const commentLower = String(entry.comment || '').toLowerCase();
-        const keysLower = (entry.keys || []).map(k => k.toLowerCase());
-        const contentLower = String(entry.content || '').toLowerCase();
+        const resolvedComment = resolveMeta(entry.comment || '');
+        const resolvedKeys = (entry.keys || []).map(resolveMeta);
+        const resolvedContent = resolveMeta(entry.content || '');
+        const commentLower = resolvedComment.toLowerCase();
+        const keysLower = resolvedKeys.map(k => k.toLowerCase());
+        const contentLower = resolvedContent.toLowerCase();
         let score = 0;
 
         if (commentLower === nameLower || keysLower.includes(nameLower)) score += 100;
@@ -202,28 +206,28 @@ export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [],
         // A generic cast book often uses only "姓名" and no activation
         // keys. Admit the matching section for profile backfill only.
         const named=matchNames && contentLower.includes(nameLower) &&
-            partitionLore(entry.content).text.split(/\r?\n/u).some(line=>
+            partitionLore(resolvedContent).text.split(/\r?\n/u).some(line=>
                 line.replace(/[*_\x60]/gu,'').trim().replace(/^[-•]\s*/u,'')
                     .replace(/^(?:姓名|角色名|人物姓名|名字|name)[：:]\s*/iu,'')===cleanName);
         if (named) score=Math.max(score,80);
         if (score > 0) {
-            scored.push({ entry, score, named });
+            scored.push({ entry, resolvedComment, resolvedKeys, resolvedContent, score, named });
         }
     }
 
     scored.sort((a, b) => (b.score - a.score) || (a.entry.content.length - b.entry.content.length));
     const picked = [], stages = [], abilities = new Set();
     let used = 0;
-    for (const { entry, named } of scored) {
+    for (const { entry, resolvedComment, resolvedKeys, resolvedContent, named } of scored) {
         if (picked.length >= maxEntries) break;
         // Do not even expose gated text as a title, prompt or cache key.
-        const title=entry.comment || entry.keys?.slice(0, 3).join('/') || '未命名';
+        const title=resolvedComment || resolvedKeys?.slice(0, 3).join('/') || '未命名';
         const gated=STAGE_GATED_HEADING_RE.test(title);
-        const own=entry.comment===cleanName || entry.keys?.includes(cleanName);
-        const clean=partitionLore(entry.content,gated);
+        const own=resolvedComment===cleanName || resolvedKeys?.includes(cleanName);
+        const clean=partitionLore(resolvedContent,gated);
         // Scope both the heuristic and the optional model's input. A single
         // named character entry may still include the name as its first line.
-        const scoped=personSection(clean.text,cleanName,entry.keys,aliases);
+        const scoped=personSection(clean.text,cleanName,resolvedKeys,aliases);
         if (own && stages.length<16) stages.push(...clean.stages.slice(0,16-stages.length));
         const snippet = scoped.slice(0, Math.max(300, maxChars - used));
         if (!snippet) continue;
@@ -236,7 +240,7 @@ export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [],
         // UIDs. An implicit UID must not fingerprint a hidden stage.
         const uid=entry.uid===entry.comment+'|'+fnv1aHex(entry.content)
             ? entry.comment+'|'+fnv1aHex(clean.text) : entry.uid;
-        picked.push({ ...entry, uid, content:snippet, snippet, own, ...(named && {named:true}) });
+        picked.push({ ...entry, comment: resolvedComment || entry.comment, keys: resolvedKeys, uid, content:snippet, snippet, own, ...(named && {named:true}) });
         used += snippet.length + 32;
         if (used >= maxChars) break;
     }
@@ -383,8 +387,8 @@ export function localBackfillProfile(ctx,npcName,match) {
 
 export function extractLocalLoreSeed(ctx, npcName, aliases = [], entries = [], { allowAbilities = true, charName = '' } = {}) {
     const cleanName = String(npcName || '').trim();
-    const match = matchLoreEntriesForNpc(entries, cleanName, aliases, { matchNames: true });
     const userName = String(ctx?.name1 || '').trim();
+    const match = matchLoreEntriesForNpc(entries, cleanName, aliases, { matchNames: true, userName, charName });
     const resolvedLoreText = resolveLorePlaceholders(match.combinedText, { userName, charName });
     const extracted = heuristicExtractProfileFromLore(cleanName, resolvedLoreText);
     const cardFields = localBackfillProfile(ctx, cleanName, match);
@@ -564,17 +568,17 @@ export function buildSilentTurnExtractionMessages({
     const sys = [
         '你是多角色知情边界图谱抽取器（Epistemic GraphRAG）。请阅读本轮「玩家输入」与「助手剧情正文」，仅提取实际发生的持久原子事实、精确知情权限边以及角色固有属性变化。',
         '铁律：',
-        '1. 玩家发言中未说出口的心理活动、计划、动机、感受对所有 NPC 0% 可见，严禁写入 facts 或授权给任何角色。',
+        '1. 玩家发言中未说出口的心理活动、计划、动机、感受对其他角色 0% 可见，严禁授权给任何未获知的角色。',
         '2. 行动选项、状态面板、思考块、单纯路过/提及不算「发生」，勿抽流水账。',
         '即使没有新增事实，仍按实填 present 和直接听到上条玩家发言的 userPresent。在场不自动知情。分开记录可见迹象与隐情，转述记 sourceNpc 和实际听到的版本 distortedContent，重提约定不算兑现。',
-        '3. 严禁把卡名/标题当作角色名；尽量复用已知角色名。trackedNpcs 须列出本轮出场或被提及的重要具名/常驻角色（不含主角与无名路人，不可留空数组屏蔽已授权角色）；若出现稳定专属昵称可填 aliases:{"真名":["昵称"]}（绝不填大叔/老板/先生等通用泛称）。',
-        '4. grants 逐人用 quote 照录能证明本人获知的完整原句（尽量包含角色名；若紧接前句以「他/她」指代，可连同含角色名的前句一起照录），排除否定、假设、离场和听不见的情况。仅授权 ACTOR(亲历) / WITNESS(目击) / HEARSAY(听闻) / INFERRED(推断，附该角色已知线索的 basisFactIds) / RUMOR_FALSE(谣言)。听闻、推断、谣言必须填本人版本 distortedContent。若事实标记 subtle:true 或 requiresAbilities 非空，直接目击的 grant 必须填写具体观察机会 noticedCue；替代旧状态时填写 supersedesFactId。',
-        '5. 首次明确的身份、外貌、处境、性格也要建档。profilePatches 按人附具名 quote 原句，字段值摘录原词，未知省略。无新增事实也可建档。逐人检查亲历、接收和明确目击，按同一事实分别给出 grants，不把在场当知情。康复、调职和易手同步写入事实的 state，回忆和假设不能改写现状（勿给角色私自编造 abilities）。',
-        '6. 可选字段：若本轮出现明确的单向主观态度变化，可填 relations:[{"from":"角色A","to":"目标B或玩家","stance":"警戒/信任/敌视/暗恋","trust":"低/中/高","note":"一句话印象"}]。',
+        '3. 严禁把卡名/标题当作角色名；尽量复用已知角色名。trackedNpcs 须列出本轮出场或被提及的重要具名/常驻角色（含主角，不含无名路人，不可留空数组屏蔽已授权角色）；若出现稳定专属昵称可填 aliases:{"真名":["昵称"]}（绝不填大叔/老板/先生等通用泛称）。',
+        '4. grants 逐人用 quote 照录能证明本人获知的完整原句（尽量包含角色名，主角正文可用第二人称「你」；若紧接前句以「他/她」指代，可连同含角色名的前句一起照录），排除否定、假设、离场和听不见的情况。仅授权 ACTOR(亲历) / WITNESS(目击) / HEARSAY(听闻) / INFERRED(推断，附该角色已知线索的 basisFactIds) / RUMOR_FALSE(谣言)。听闻、推断、谣言必须填本人版本 distortedContent。若事实标记 subtle:true 或 requiresAbilities 非空，直接目击的 grant 必须填写具体观察机会 noticedCue；替代旧状态时填写 supersedesFactId。',
+        '5. 首次明确的身份、外貌、处境、性格也要建档。profilePatches 按人附具名 quote 原句（主角可用「你」），字段值摘录原词，未知省略。无新增事实也可建档。逐人检查亲历、接收和明确目击，按同一事实分别给出 grants，不把在场当知情。康复、调职和易手同步写入事实的 state，回忆和假设不能改写现状（勿给角色私自编造 abilities）。',
+        '6. 可选字段：若本轮出现明确的单向主观态度变化，可填 relations:[{"from":"角色A","to":"目标B","stance":"警戒/信任/敌视/暗恋","trust":"低/中/高","note":"一句话印象"}]。',
         '每条事实可附 importance（milestone 仅重大转折，其次 high、normal、low），focalEntities 和 secondaryEntities 数组填 entities 中的主次实体，互斥，不确定省略。仅用于检索，不授权、不置顶，勿与伏笔重要度混用。',
         '7. 只给实际出现或进展的伏笔在对应 facts 项内加 narrative:{"key":"同一线索沿用稳定名称","status":"open|progress|partial|resolved","importance":1}。重要度1至3。线索和真相分开，未证实的推测不能算揭晓。',
         '8. 明确成立或有变化的约定写 commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"沿用原编号，不明留空","content":"具体事由","knowers":["仅本次实际获知者"],"withNpcs":["约定对象"],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"含知情者和具体事项的完整原句","factId":"本轮来源事实编号"}]。已有约定勿重建，保留当事人和事由。改期或更改条件用 reschedule，向他人告知已有进展用 inform。提议未必成立，重提、计划、到期不算履约或失约。无获知依据时不登记。',
-        ...(personaName ? ['主角用 user，勿作为 NPC。只给 NPC 授权。主角身份、职业、伤势、能力和重要物品变化写入 facts[].state={entity,field,value}，附正文 quote，分清物主与持有人。relations 用 user 指主角，主角发出的态度只取上条用户原话，附 evidence 原句，stance 照录原词。'] : []),
+        ...(personaName ? [`主角「${personaName}」与其他角色完全一致：正文中的第二人称「你」或玩家输入中的第一人称「我」均指主角「${personaName}」，请统一用真名「${personaName}」记录 present、trackedNpcs、grants、profilePatches、relations、commitments 与 aliases。主角身份、职业、伤势和重要物品变化同步写入 facts[].state 与 profilePatches，附正文 quote，分清物主与持有人；relations 中主角态度可据上条用户原话或正文明确描写并附 evidence 原句。`] : []),
         '略过纯景物与重复动作。单纯离场只更新在场名单，未见、未闻、不知情只限制授权，不单列事实。持续公共变化的 facts[].content 照录正文完整原句。重要幕后事实可以没有知情人，逐人核对谁真的看到、听到或参与，禁止填旁白开关。',
         '逐场复核直到最后一句，检查物品易手、身份伤势、约定变更与结果、信息传递、关系变化和伏笔揭晓。转述只记当事人实际收到的版本。每条事实附 quote 原文，逐项核对编号。核对完确实无新增时填 noNewFacts:true、facts:[] 和 grants:[]。',
         characterRules({allowBeliefs}),
@@ -586,7 +590,7 @@ export function buildSilentTurnExtractionMessages({
         `当前楼层：第 ${floor} 楼`,
         presetCalendar ? 'storyTime 只照录本轮已经确立的现场时间，保留原历法。时间不明留空，回忆、计划不改变现场时间。' : '',
         storyTimeHint ? `剧情时间基准：${storyTimeHint}` : '',
-        personaName ? '用户扮演的主角名 ' + JSON.stringify(personaName) : '',
+        personaName ? '当前主角名（与其他角色同等参与建图与授权）：' + JSON.stringify(personaName) : '',
         cardTitle ? `当前卡标题（禁止当作角色名写入 present/grants）：${cardTitle}` : '',
         knownNpcs.length ? `已登记角色名（请优先复用）：${knownNpcs.slice(0, 24).join('、')}` : '',
         excludedNpcs.length ? `排除记录名单（勿建档/授权）：${excludedNpcs.slice(0, 30).join('、')}` : '',

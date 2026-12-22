@@ -82,9 +82,9 @@ function reunionPartners(graph, observer, floor, turn, present) {
     const cast = present.includes(observer) ? present.filter(name => name!==observer && graph.npcs.has(name)) : [];
     const explicit = cast.filter(name => turn.includes(name) && nameMatcher(graph,name)(turn));
     if (explicit.length) return explicit;
-    const actor = graph.personas.get(graph.personaIdAtFloor?.(floor));
+    const actor = graph.npcs.get(graph.personaIdAtFloor?.(floor));
     // A greeting from the user can look back at their own earlier meeting.
-    return actor?.name && !graph.npcs.has(actor.name) ? [actor.name] : cast.length===1 ? cast : [];
+    return actor?.id && actor.id !== observer ? [actor.id] : cast.length===1 ? cast : [];
 }
 
 function jointExperience(graph, observer, partners, row) {
@@ -93,11 +93,18 @@ function jointExperience(graph, observer, partners, row) {
         fact.isFalseRumor || fact.inferenceTarget || !jointAction.test(text) ||
         /提到|听说|据说|如果|假如|打算|计划|曾听|梦见|照片|肖像|请求|安排|未曾|没有|拒绝|未能/u.test(text)) return false;
     const event = graph.events.get(fact.eventId);
-    if (!event?.participants?.includes(observer) || !containsLabel(text,observer)) return false;
+    const observerProtag = Boolean(graph.isProtagonistId?.(observer));
+    const hasObserver = containsLabel(text,observer) || (observerProtag && /你(?!们)/u.test(text));
+    if (!event?.participants?.includes(observer) || !hasObserver) return false;
     return partners.some(name => {
-        if (graph.npcs.has(name)) return event.participants.includes(name) && containsLabel(text,name);
-        const actor = graph.personaIdAtFloor(fact.messageId);
-        return graph.personas.get(actor)?.name===name && (containsLabel(text,name) || /你(?!们)/u.test(text));
+        const isProtag = Boolean(graph.isProtagonistId?.(name)) || name === graph.personaIdAtFloor?.(fact.messageId);
+        const npc = graph.npcs.get(name);
+        const label = npc?.name || name;
+        if (isProtag) {
+            return (event.participants.includes(name) || graph.personaIdAtFloor?.(fact.messageId) === name) &&
+                (containsLabel(text, name) || containsLabel(text, label) || /你(?!们)/u.test(text));
+        }
+        return graph.npcs.has(name) && event.participants.includes(name) && containsLabel(text, name);
     });
 }
 

@@ -109,7 +109,7 @@ export function visibleCommitmentAt(graph, c, owner, atFloor) {
         if (!fact || graph.isFactSourceDeleted(fact) || fact.messageId > atFloor) return false;
         if (!owner) return true;
         if (fact.authorRevoked?.includes(owner)) return false;
-        const evidence = graph.personas.get(owner)?.knowledge ?? graph.knowledgeEdges.get(owner);
+        const evidence = graph.knowledgeEdges.get(owner);
         if (!evidence?.has(v.factId)) return v.source === 'manual' || v.source === 'legacy';
         const edge = graph._evidenceAt(owner,v.factId,atFloor,null,null,evidence);
         if (!edge || edge.confidence===0 || edge.conflictRumor || edge.forgotten) return false;
@@ -142,7 +142,7 @@ export function getProactiveCommitmentsForNpc(graph, npcId, context = {}) {
     const atFloor = context.currentMsgId ?? Infinity;
     const pending = graph.listCommitments({npcId:resolved,atFloor}).filter(c=>pendingCommitment(c.status));
     if (!pending.length) return [];
-    const persona = graph.personas.get(graph.activePersonaId);
+    const persona = graph.activePersonaId ? graph.npcs.get(graph.activePersonaId) : null;
     const availableFacts = [];
     // Conditions use the role's own active evidence, never all world facts.
     if (pending.some(c=>c.condition)) {
@@ -156,7 +156,7 @@ export function getProactiveCommitmentsForNpc(graph, npcId, context = {}) {
     const results = matchProactiveCommitments(pending, {
         resolvedNpc: resolved,
         activePersonaId: persona?.id,
-        personaNames: persona ? [persona.name,...persona.aliases].filter(n=>n&&!graph.npcs.has(n)) : [],
+        personaNames: persona ? [persona.name,...(persona.aliases || [])].filter(Boolean) : [],
         currentMsgId: atFloor,
         queryText: context.queryText || '',
         presentNpcs: recognizedPresent(graph,resolved,atFloor,context),

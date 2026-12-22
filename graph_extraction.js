@@ -148,7 +148,7 @@ async function commitTurnRepair({source,raw,prose,gaps,parsed,report,canCommit,c
     const pending = inspectRealtimeResult(staged,event,raw,report,prose);
     const unheldNewFact = result.refusedGrants > 0 && (result.addedFactIds || []).some(fid => {
         const f = staged.facts.get(fid);
-        return f && !staged.hasFactHolderAtFloor(fid) && !staged.isPersonaFact?.(f) && !f.worldVerified;
+        return f && !staged.hasFactHolderAtFloor(fid) && !f.worldVerified;
     });
     if (!pending.length && !parsed.incompleteExtraction && !unheldNewFact) {
         delete event.reviewPending;
@@ -169,7 +169,7 @@ function restoreFloorCoverage(targetGraph, event, floor, covered, chat) {
     const evidence = targetGraph.floorEvidence?.(floor);
     if (!event || event.partialDelta || event.incompleteExtraction || event.refusedGrantCount ||
         event.rejectedPairs?.length || event.metadataOnly || !evidence || evidence.gap || !evidence.held) return false;
-    const preserve = targetGraph.needsPersonaProse(floor);
+    const preserve = targetGraph.needsPersonaProse?.(floor);
     event.coveredPairFloors = preserve ? [] : covered;
     event.coverageComplete = event.coveredPairFloors.includes(floor);
     for (const i of covered) {
@@ -242,7 +242,7 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
         });
         const msgs = buildSilentTurnExtractionMessages({
             floor, userText:part.userText, assistantText:part.assistantText,
-            personaName: graph.personas?.get(graph.personaIdAtFloor?.(floor))?.name || '',
+            personaName: graph.npcs?.get(graph.personaIdAtFloor?.(floor))?.name || '',
             knownNpcs: characterRoster(graph,part.assistantText || part.userText,floor,resolveLatestObservedPresence(ctx.chat, floor-1),24),
             allowBeliefs:settings.recallV2?.theoryOfMind!==false, excludedNpcs: [...graph.excludedNpcs.values()].map(n => n.name),
             storyTimeHint: presetCalendar ? readTransAmCalendar(raw) : anchor?.currentLabel || anchor?.baseLabel || '',
@@ -501,7 +501,9 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
             if (!patching && active() && !getContext()?.chat?.[messageIndex]?.is_system &&
                 getSettings().enabled && getSettings().autoSeedProfileFromLore !== false &&
                 profileHooks.prepareTurnLoreSeeds) {
+                const activeProtag = graph.activePersonaId;
                 const candidates = [...new Set([
+                    ...(activeProtag && graph.npcs.has(activeProtag) ? [activeProtag] : []),
                     ...collectPayloadNpcNames(parsed),
                     ...peekInlineCandidateNpcs(rawAssistant, messageIndex, getContext()?.chat)
                 ])];
@@ -564,6 +566,13 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
                 const supplement = previous?.partialDelta && matchesTurn(previous, source);
                 const apply = supplement ? parseAndApplyGraphMarkup : applyDeltaPayloadToGraph;
                 const seededDone = new Set();
+                const activeProtag = graph.activePersonaId;
+                if (preloadedLore && activeProtag && graph.npcs.has(activeProtag) && !graph.npcs.get(activeProtag)?.profile?.loreSeeded) {
+                    const r = profileHooks.applyLoreSeedToNpc?.(graph, activeProtag, preloadedLore, {
+                        floor: messageIndex, recordRevision: true, chatId
+                    });
+                    if (r?.applied && !r.hasStages && !r.needsLlm && (!r.partial || r.llmAttempted)) seededDone.add(activeProtag);
+                }
                 const onNewNpcs = preloadedLore ? (ids => {
                     for (const id of ids) {
                         const r = profileHooks.applyLoreSeedToNpc?.(graph, id, preloadedLore, {
@@ -917,7 +926,7 @@ Rules:
 ${factRankingRule}
 9. Optional fact metadata: narrative={"key":"stable plot thread identifier","status":"open|progress|partial|resolved","importance":1} only for established clues and concrete changes. Reuse a visible prior clue fact short ID as key when following it up; state={"entity":"name","field":"condition|owner|relationship|location|other","value":"explicit current value"} ONLY for durable state changes (e.g. key item relocation, injury/captivity/departure/faction shift; do NOT emit state.field="location" for casual character walks or temporary room transitions). Keep the same entity and field. In supersedesFactId cite the old fact ID. For a change directly experienced by an NPC include their own verbatim grant, never combine it with another person’s knowledge or ignorance. For fulfilment cite the commitment ID and the whole literal performance including actor, item and recipient; never add hypothetical future outcomes.
 10. Optional v1.0 dynamic fields (only when explicitly established this turn): profilePatches:[{"npc":"<name>","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quote":"exact supporting sentence"}] (record first-established attributes too, quote exact values and name the NPC, omit unknowns, never invent abilities); commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":["only those who actually learned THIS change"],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","factId":"supporting fact this turn","quote":"exact supporting sentence"}]. Use the reminder ID (without #) for changes. Only register accepted promises, never mere plans. A reminder, mention or deadline is not an outcome. Use inform only when someone learns an existing update. Respect character agency, do not force fulfillment.
-11. Use "user" for the protagonist. Record durable profile changes in facts[].state with an exact quote. Grants are for NPCs only. For relations from user require evidence quoting the player's latest explicit statement about a named character and copy the attitude verbatim into stance. Never infer it from assistant prose.
+11. Treat the protagonist identically to every other character (use their name or "user"): include them in present, trackedNpcs, grants, profilePatches, commitments, and relations with the same evidence rules. Record durable profile changes in profilePatches and/or facts[].state with an exact quote. For relations from the protagonist, quote explicit prose evidence or the player's latest explicit statement about a named character.
 12. ${characterRules({allowBeliefs})}`;
 }
 

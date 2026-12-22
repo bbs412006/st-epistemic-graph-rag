@@ -7,7 +7,7 @@ export function soloAction(graph, fact, name, prose) {
     if (typeof name!=='string' || name.length<2 || !fact?.content || !prose || fact.manual ||
         fact.authorRevoked?.length || fact.authorOriginalContent || fact.narratorChoice || fact.narratorBackground ||
         fact.subtle || fact.inferenceTarget || fact.requiresAbilities?.length || fact.isFalseRumor ||
-        graph.isPersonaReference(name) || graph.findExcludedNpc(name) || graph.archivedNpcs.has(name) ||
+        graph.findExcludedNpc(name) || graph.archivedNpcs.has(name) ||
         graph.resolveNpcId(name)!==name || graph.isContextualAlias(name)) return false;
     const text=clean(fact.content);
     if (!text.startsWith(name) || text.length>120 || uncertain.test(text) ||

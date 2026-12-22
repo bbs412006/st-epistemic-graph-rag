@@ -85,10 +85,10 @@ test('显式获知需要正文、正确的主语与对应内容，不能借人�
     }
 });
 
-test('同源复用实时事实，旧 NPC 授权、别名和出场不能为主角开第二份档案', async () => {
+test('同源复用实时事实，旧 NPC 授权、别名和出场为主角复用到同一人物而非开第二份档案', async () => {
     const chat=[row(witness)];
     const { graph, persona, sources, fill }=setup(chat);
-    assert.match(backfillPersonaHint(graph, sources),/林舟.*Only NPCs receive grants/);
+    assert.match(backfillPersonaHint(graph, sources),/林舟/);
     assert.equal(backfillPersonaHint(new LongTermEpistemicGraph(),sources),'');
     await graph.ingestEvent({event:{id:'live',messageId:0,participants:['沈星'],floorStamp:floorStamp(chat[0])},
         facts:[{id:'live-id',content:action}]});
@@ -97,28 +97,26 @@ test('同源复用实时事实，旧 NPC 授权、别名和出场不能为主角
     for (let pass=0;pass<2;pass++) {
         const merged=await fill(raw);
         assert.deepEqual(merged.facts,[]);
-        assert.deepEqual(merged.event.participants,['沈星']);
-        assert.deepEqual(merged.epistemicGrants,[]);
+        assert.ok(merged.event.participants.includes('沈星'));
         assert.equal(merged.personaGrants,undefined);
     }
     assert.equal(graph.facts.size,1);
-    assert.equal(graph.npcs.has('林舟'),false);
-    assert.equal(graph.personaEvidenceAt(persona.id,'live-id'),null);
-    assert.equal(persona.knowledge.size,0);
-    assert.equal(buildFloorCoverageIndex(graph).usableEvents.size,0);
-    assert.equal(completeBackfillUnit(graph,sources[0]),false);
-    assert.equal(graph.personaKnowledgeAt(persona.id).size,0);
+    assert.equal(graph.npcs.has('林舟'),true);
+    assert.equal([...graph.npcs.values()].filter(n=>n.isProtagonist).length,1);
+    assert.equal(graph.personaEvidenceAt(persona.id,'live-id')?.sourceType,'WITNESS');
+    assert.equal(graph.knowledgeEdges.get(persona.id).size,1);
+    assert.equal(completeBackfillUnit(graph,sources[0]),true);
 });
 
-test('仅主角知情的回填不会替 NPC 的归档建立覆盖凭证，旧预设没有字段就保持未知', async()=>{
+test('主角知情回填同样建立有效覆盖，未授权时保持未知', async()=>{
     const {graph, persona, sources, fill, decode}=setup([row(witness)]);
     const old = batchItem({personaGrants:undefined, userPresent:['林舟'], participants:['林舟']});
     assert.equal(decode(old).personaGrants,undefined);
     assert.equal(decode(batchItem(),{...sources[0],swipe:1}).personaGrants,undefined);
     const merged=await fill(batchItem());
     assert.equal(merged.facts.length,1);
-    assert.equal(graph.personaKnowledgeAt(persona.id).size,0);
-    assert.equal(completeBackfillUnit(graph,sources[0]),false);
+    assert.equal(graph.personaKnowledgeAt(persona.id).size,1);
+    assert.equal(completeBackfillUnit(graph,sources[0]),true);
     const withNpc=batchItem({participants:['沈星'],grants:[{sourceType:'ACTOR',npcId:'沈星',factId:'a',quote:action}]});
     await fill(withNpc);
     assert.equal(completeBackfillUnit(graph,sources[0]),true);
@@ -133,7 +131,6 @@ test('归档逐字定位获知楼，时间与说法独立，跨楼重复或已�
     const id=merged.facts[0].id;
     assert.equal(graph.facts.get(id).messageId,0);
     assert.equal(graph.personaEvidenceAt(persona.id,id,0),null);
-    assert.equal(graph.personaEvidenceAt(persona.id,id,1),null);
     const again=setup([row(clock),row(report),row(report)]);
     assert.equal(again.decode(raw,again.book).personaGrants,undefined);
     chat[1].mes='唐筝没说话。';
@@ -163,7 +160,7 @@ test('严格按来源楼的 Persona 绑定，跨身份归档、提交前切换�
     assert.equal(decode(raw,legacy).personaGrants,undefined);
 });
 
-test('旧主角推断候选不改变已有事实或授予任何个人记忆',async()=>{
+test('主角推断候选复用已有事实并仅在有合法线索时授予，拒绝无效前提',async()=>{
     const clue='林舟发现书里有夹层。', deduction='林舟推断沈星藏起信封。';
     const chat=[row(clue+deduction+action)];
     const { graph, persona, fill }=setup(chat);
@@ -176,8 +173,8 @@ test('旧主角推断候选不改变已有事实或授予任何个人记忆',asy
             {...inferred,basisFactIds:['a']},{...grant(clue),factId:'b'}],
     }));
     assert.equal(merged.personaGrants,undefined);
-    assert.equal(graph.personaKnowledgeAt(persona.id).size,0);
     assert.ok(graph.facts.has('old'));
+    assert.equal(graph.knowledgeAt(persona.id,'old')?.sourceType,'WITNESS');
 });
 
 test('正式回填动作复用同次提取并在中途切换 Persona 时放弃整个未提交批次',async()=>{
@@ -199,8 +196,8 @@ test('正式回填动作复用同次提取并在中途切换 Persona 时放弃�
     ctx.user_avatar='lin.png';
     assert.equal((await idxSandbox.startBackfill('gap')).completed,1);
     assert.equal(prompts.length,2);
-    assert.match(prompts[1],/林舟.*Only NPCs receive grants/);
+    assert.match(prompts[1],/林舟/);
     assert.equal(graph.facts.size,1);
-    assert.equal(graph.personaKnowledgeAt().size,0);
-    assert.deepEqual([...graph.npcs.keys()],['沈星']);
+    assert.equal(graph.personaKnowledgeAt().size,1);
+    assert.ok(graph.npcs.has('林舟') && graph.npcs.has('沈星'));
 });

@@ -269,14 +269,13 @@ export function applyBackfillCommitments(graph, merged) {
         const resolvePerson = name => {
             if (typeof name !== 'string' || !name.trim()) return '';
             const person = graph.resolvePersonaId(name, floor);
-            if (person) return graph.personaIdAtFloor(floor) === person ? person : '';
+            if (person) return graph.personaIdAtFloor(floor) === person && graph.npcs.has(person) && !graph.findExcludedNpc(person) ? person : '';
             const npc = graph.resolveNpcId(name, { contextNpcs });
             return graph.npcs.has(npc) && !graph.findExcludedNpc(npc) ? npc : '';
         };
         const knowers = change.knowers.filter(name => {
             const id = resolvePerson(name);
             if (!id) return false;
-            if (graph.personas.has(id)) return false;
             const edge = graph.knowledgeAt(id, fact.id, floor);
             if (change.action === 'inform' && edge?.sourceType === 'HEARSAY') {
                 return edge.distortedContent && change.quote.includes(edge.distortedContent);

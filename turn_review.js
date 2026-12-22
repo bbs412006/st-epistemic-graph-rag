@@ -135,7 +135,14 @@ function summaryHint(sentence, summaries, names) {
 function namedAction(text, name, type) {
     // A name inside a message is not one of the parties to its delivery.
     if (type === 'communication') text = text.split(/[：:“「『，,]/u, 1)[0];
-    const pos = text.lastIndexOf(name);
+    let pos;
+    if (name === '你') {
+        const narrative = text.replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu, m => ' '.repeat(m.length));
+        const m = [...narrative.matchAll(/你(?!们)/gu)].at(-1);
+        pos = m ? m.index : -1;
+    } else {
+        pos = text.lastIndexOf(name);
+    }
     if (pos < 0) return false;
     const before = text.slice(Math.max(0, pos - 12), pos);
     const after = text.slice(pos + name.length).split(/[，,：:]/u, 1)[0].trimStart();
@@ -202,15 +209,18 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
         }
         candidates.set(scene.id, ids);
         for (const id of ids) {
-            if (people.has(id) || !graph.npcs?.has(id) || graph.excludedNpcs?.has(id) || graph.resolvePersonaId?.(id, floor)) continue;
+            if (people.has(id) || !graph.npcs?.has(id) || graph.excludedNpcs?.has(id)) continue;
             const person = graph.npcs.get(id);
-            people.set(id, [...new Set([id, person.name, ...(graph.getUniqueAliasesForNpc?.(id) || [])].filter(Boolean))]);
+            const labels = [...new Set([id, person.name, ...(graph.getUniqueAliasesForNpc?.(id) || [])].filter(Boolean))];
+            if (graph.isProtagonistId?.(id) && !labels.includes('你')) labels.push('你');
+            people.set(id, labels);
         }
     }
-    const owner = graph.personas?.get(graph.personaIdAtFloor?.(floor));
+    const ownerId = graph.personaIdAtFloor?.(floor);
+    const owner = ownerId ? graph.npcs?.get(ownerId) : null;
     const names = [...people.values(), owner?.name, ...(owner?.aliases || [])].flat().map(canonical)
-        .filter(Boolean).sort((a,b) => b.length - a.length);
-    const roster=[...new Set([...people.values()].flat())];
+        .filter(n => n && n !== '你').sort((a,b) => b.length - a.length);
+    const roster=[...new Set([...people.values()].flat().filter(n => n !== '你'))];
     // An omitted speaker may still sign a different document. The subject
     // is used solely to distinguish sentences, never as a roster entry.
     const identify=line=>{
@@ -245,7 +255,7 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
         if (!(fact.isSecret || fact.isCore || fact.state || fact.narrative || ['high','milestone'].includes(fact.importance)) ||
             fact.manual || fact.authorRevoked?.length || fact.authorOriginalContent || fact.supersededBy ||
             fact.narratorChoice || fact.evidenceIssue || fact.subtle || fact.inferenceTarget || fact.requiresAbilities?.length ||
-            graph.isPersonaFact?.(fact) || graph.hasFactHolderAtFloor(fact.id)) continue;
+            graph.hasFactHolderAtFloor(fact.id)) continue;
         const scene=scenes.get(fact.eventId) ?? event;
         if (scene.rejectedPairs?.some(p=>p.factId===fact.id)) continue;
         const text=fact.content.trim(), start=prose.indexOf(text);
@@ -272,7 +282,8 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
             const fact = graph.facts.get(pair.factId);
             const prior = fact?.supersedesFactId && graph.facts.get(fact.supersedesFactId);
             const topic = prior?.narrative?.key;
-            if (!topic || !s.text.includes(topic) || !s.text.includes(pair.npcId) ||
+            const mentionsPair = s.text.includes(pair.npcId) || (graph.isProtagonistId?.(pair.npcId) && /你(?!们)/u.test(s.text));
+            if (!topic || !s.text.includes(topic) || !mentionsPair ||
                 fact.eventId!==event.id || fact.authorRevoked?.includes(pair.npcId) ||
                 !graph.knowledgeAt(pair.npcId,prior.id,floor-1) || graph.knowledgeAt(pair.npcId,fact.id,floor) ||
                 !/确认|查明|揭晓|证实|揭开|破解|解开|发现/u.test(s.text)) continue;

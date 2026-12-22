@@ -155,7 +155,7 @@ export function recordIntroductions(graph,event,prose,item) {
     const notes=identityNotes(prose,event.participants);
     if (notes.length) event.identityNotes=notes;
     for (const id of event.participants || []) {
-        if (!nameLike(id) || graph.isPersonaReference(id) || graph.isContextualAlias(id) || graph.findExcludedNpc(id)) continue;
+        if (!nameLike(id) || graph.isContextualAlias(id) || graph.findExcludedNpc(id)) continue;
         if (item.event.trackedNpcs?.length && !item.event.trackedNpcs.includes(id)) continue;
         if (notes.some(note=>note.speaker===id) ||
             item.profilePatches?.some?.(r=>(r?.npc || r?.npcId || r?.name)===id && typeof r.quote==='string' && r.quote.includes(id) && prose.includes(r.quote))) {

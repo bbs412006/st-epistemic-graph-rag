@@ -31,7 +31,7 @@ function acceptsBranchSnapshot(ctx, source, snapshot) {
     }
     const quiet = snapshot.events.some(([, ev]) => ev.noNewFacts && !ev.partialDelta && !ev.incompleteExtraction &&
         ev.reviewFilter === extractQueryFloorText(ctx.chat[source.floor],currentStoryFilter(),source.floor).filterSignature);
-    return Boolean(quiet || snapshot.facts.length || snapshot.relationOps?.length || snapshot.personaEdges?.length ||
+    return Boolean(quiet || snapshot.facts.length || snapshot.relationOps?.length || snapshot.edges?.length ||
         snapshot.verifiedRecalls?.length) && snapshot.events.every(([, ev]) => matchesTurn(ev,source)) &&
         (snapshot.coveredPairs || []).every(([floor,stamp]) => ctx.chat[floor]?.is_user && floorStamp(ctx.chat[floor]) === stamp);
 }

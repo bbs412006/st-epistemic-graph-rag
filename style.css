@@ -546,7 +546,7 @@
 .egm-npc-pills,
 .egm-npc-track {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     min-width: 0;
     gap: 6px;
 }
@@ -772,7 +772,7 @@
 .eg-memory-panel[data-ui-theme="auto"] [data-memory-kind] {
     --egm-kind-ink: color-mix(in srgb, var(--egm-kind) 58%, var(--egm-tone-text));
 }
-.eg-memory-panel :is(.egm-memory-card, .egm-persona-record, .egm-follow-entry,
+.eg-memory-panel :is(.egm-memory-card, .egm-follow-entry,
         .egm-mx-card, .egm-log-fact, .egm-pg-item, .egm-pg-woken)[data-memory-kind] {
     border-color: var(--egm-kind);
     border-color: var(--egm-kind-line);
@@ -781,7 +781,7 @@
         color-mix(in srgb, var(--egm-kind) var(--egm-wash), transparent),
         color-mix(in srgb, var(--egm-kind) var(--egm-wash-end), transparent) 82%);
 }
-.eg-memory-panel :is(.egm-memory-card, .egm-persona-record)[data-memory-kind]:is(:focus-within,.is-editing) {
+.eg-memory-panel .egm-memory-card[data-memory-kind]:is(:focus-within,.is-editing) {
     border-color: var(--egm-kind);
 }
 .egm-memory-kind {
@@ -3543,54 +3543,14 @@
 }
 .egm-log-recall summary { overflow-wrap: anywhere; }
 
-.egm-persona-name {
-    min-width: 0;
-    font-size: 12px;
-    color: inherit;
-    opacity: .85;
-    overflow-wrap: anywhere;
-}
-.eg-memory-panel [data-wb="personaWorkspace"] .egm-hint-text { margin: 0; }
-.egm-persona-backfill { justify-self: start; }
-.egm-persona-text, .egm-rel-note {
+.egm-rel-note {
     display: block;
     font-size: 13px;
     line-height: 1.6;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
 }
-.egm-persona-floor {
-    border: 1px solid var(--egm-border);
-    background: var(--egm-card);
-    padding: 0 10px;
-    border-radius: 10px;
-    font-size: 13px;
-}
-.egm-persona-floor summary {
-    -webkit-tap-highlight-color: transparent;
-    cursor: pointer;
-    padding: 8px 0;
-}
-.egm-persona-floor summary span,
-.egm-persona-memory small,
 .egm-rel-row small { font-size: 12px; opacity: .78; }
-.egm-persona-floor summary span { margin-left: 8px; }
-.egm-persona-memory {
-    display: grid;
-    border-top: 1px solid var(--egm-border);
-    gap: 5px;
-    padding: 8px 0;
-}
-.egm-persona-record {
-    min-width: 0;
-    grid-template-columns: minmax(0, 1fr);
-    margin-bottom: 8px;
-    padding: 8px 10px;
-    border: 1px solid var(--egm-border);
-    border-radius: 8px;
-}
-.egm-persona-record .egm-memory-foot small { flex: 1 1 56px; }
-.eg-memory-panel .egm-persona-record .egm-memory-foot button { margin-inline-start: auto; }
 .eg-memory-panel .egm-rel-row > span { flex: 1 1 144px; min-width: 0; }
 .eg-memory-panel .egm-rel-row small { display: block; margin-top: 3px; }
 .eg-memory-panel .egm-rel-row button { flex: 0 0 auto; }

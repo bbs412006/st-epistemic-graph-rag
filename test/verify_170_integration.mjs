@@ -33,22 +33,21 @@ async function setup(text='我信任沈星。'){
     };
     return {ctx,g,env,a,id,ingest,handlers};
 }
-test('同一事实保留 NPC 授权与双向关系，主角不再有独立知情列',async()=>{
+test('同一事实同时保留主角与 NPC 授权、双向关系与主角首列矩阵',async()=>{
     const {a,g,id,ingest}=await setup();
     const source=mark(claim+attitude,delta());
     const report=await ingest(source);
-    assert.equal(report.personaGrants??0,0);
     assert.equal(report.relationUpdatedCount,2);
     await ingest(source);
-    assert.deepEqual([...g.npcs.keys()],[npc]);
-    assert.deepEqual([...g.messagePresence.get(1)],[npc]);
+    assert.deepEqual([...g.npcs.keys()].sort(),[id,npc].sort());
+    assert.deepEqual([...g.messagePresence.get(1)].sort(),[id,npc].sort());
     assert.equal(g.facts.size,1);
     assert.equal(g.commitments.size,1);
     const card=a.inspectPersona();
     assert.equal(card.name,'林舟');
     assert.equal(card.description,'主角私有说明');
-    assert.equal(card.memories.length,0);
-    assert.equal(card.commitments.length,0);
+    assert.equal(card.memories.length,1);
+    assert.equal(card.commitments.length,1);
     assert.equal(card.relations[0].stance,'信任');
     assert.notEqual(card.relations[0].trust,'凭空编造');
     assert.equal(a.inspectRelations().relations.length,2);
@@ -56,18 +55,18 @@ test('同一事实保留 NPC 授权与双向关系，主角不再有独立知情
     assert.equal(a.inspectRelations({asOf:1}).people.find(person=>person.id===id).name, user);
     assert.equal(a.inspectNpc(npc).relations[0].target,id);
     const first=a.inspectMatrix();
-    assert.equal(first.allNpcs.some(n=>n.kind==='persona'),false);
-    assert.equal(first.npcs[0].id,npc);
-    assert.equal(first.facts[0].cells[id],undefined);
+    assert.equal(first.npcs[0].id,id);
+    assert.equal(first.npcs[0].isProtagonist,true);
+    assert.equal(first.facts[0].cells[id].sourceType,'WITNESS');
     assert.equal(first.facts[0].cells[npc].sourceType,'ACTOR');
     assert.equal(a.inspectRelations({asOf:0}).relations.length,0);
     const out=g.getPromptRelationsAtFloor(npc,1);
-    assert.equal(out['主角'].stance,'警惕');
-    assert.equal(out['主角'].note,'','无依据的备注不能借已核实的态度进入提示');
-    assert.doesNotMatch(JSON.stringify(out),/@user:|林舟|我信任沈星|私有说明|凭空编造/);
-    assert.equal(g.knowledgeEdges.has(id),false);
+    assert.equal(out[user].stance,'警惕');
+    assert.equal(out[user].note,'','无依据的备注不能借已核实的态度进入提示');
+    assert.doesNotMatch(JSON.stringify(out),/@user:|我信任沈星|私有说明|凭空编造/);
+    assert.equal(g.knowledgeEdges.has(id),true);
 });
-test('未给证据、AI 代写、旧规则、重复在场和秘密引用均不自动授予主角',async()=>{
+test('未给证据、AI 代写、重复在场和无引文秘密 ACTOR 均不自动授予主角',async()=>{
     const {g,a,id,ingest}=await setup('我走开。');
     const d=delta();
     d.grants=[{npcId:'user',sourceType:'ACTOR',factId:'a'}];
@@ -75,11 +74,14 @@ test('未给证据、AI 代写、旧规则、重复在场和秘密引用均不�
     assert.equal(a.inspectPersona().memories.length,0);
     assert.equal(g.getNpcRelations(id).length,0);
     assert.equal(g.getNpcRelations(npc).length,0,'正文没有警惕的依据，也不能写入 NPC 对主角的看法');
-    assert.equal(g.knowledgeEdges.has(id),false);
+    assert.equal(g.knowledgeEdges.get(id).size,0);
     assert.equal(buildFloorCoverageIndex(g).usableEvents.size,0);
     delete d.personaGrants;
-    await ingest(mark(claim,d));
+    d.grants=[];
+    await ingest(mark('沈星藏起信封。林舟在场。',d));
     assert.equal(a.inspectPersona().memories.length,0);
+    await ingest(mark(claim,d));
+    assert.equal(a.inspectPersona().memories.length,1);
 });
 test('主角主动关系要求用户自己的明确陈述，限定目标、方向和否定语义',()=>{
     const check=(line,stance='信任',evidence=line)=>explicitUserAttitude({stance,evidence},npc,{name:user},line);
@@ -101,7 +103,7 @@ test('图和档案按楼回看、拒绝已过期的编辑、删除方向和分�
     assert.equal(await a.saveNpcRelation(npc,id,{stance:'过期'},prior.stamp),false);
     assert.equal(await a.saveNpcRelation(npc,id,{stance:'疑惑'},a.inspectRelations().stamp),true);
     assert.equal(a.inspectRelations({asOf:1}).relations.find(r=>r.from===npc).stance,'警惕');
-    assert.equal(g.getPromptRelationsAtFloor(npc,2)['主角'].stance,'疑惑');
+    assert.equal(g.getPromptRelationsAtFloor(npc,2)[user].stance,'疑惑');
     assert.equal(a.inspectNpc(npc).relations[0].stance,'疑惑');
     assert.equal(a.getLogs().entries.find(e=>e.opType==='relation').title, '主观关系 · 沈星 → 林舟');
     assert.equal(await a.deleteNpcRelation(npc,id,a.inspectRelations().stamp),true);
@@ -116,7 +118,8 @@ test('图和档案按楼回看、拒绝已过期的编辑、删除方向和分�
     assert.equal(a.inspectPersona().memories.length,0);
     assert.equal(a.inspectNpc(npc).relations.length,0);
     assert.equal(a.inspectRelations({asOf:1}).centerId,id);
-    assert.equal(a.inspectMatrix(40,{asOf:1}).npcs[0].id,npc);
+    assert.equal(a.inspectMatrix(40,{asOf:1}).npcs[0].id,id);
+    assert.equal(a.inspectMatrix(40).npcs[0].id,a.inspectPersona().id);
     assert.equal(a.inspectRelations().relations.length,0);
 });
 test('多段续写局部编号重复，拒绝跨段引用，单独撤回听传保留原始事件',async()=>{
@@ -126,19 +129,19 @@ test('多段续写局部编号重复，拒绝跨段引用，单独撤回听传�
         personaGrants:[{factId:'a',sourceType:'WITNESS',quote:claim}]};
     await ingest(mark(claim,first)+mark('陆离拨动了钟表铺的钟。',second));
     assert.equal(g.facts.size,2);
-    assert.equal(a.inspectPersona().memories.length,0);
+    assert.equal(a.inspectPersona().memories.length,1);
     const clock=[...g.facts.values()].find(f=>f.content.includes('钟'));
     assert.ok(!g.personaEvidenceAt(id,clock.id));
     const quote='唐筝告诉林舟，钟表铺的人动过钟。';
     ctx.chat.push(player('钟怎么了？'),assistant(''));
-    const told={present:['唐筝'],facts:[],grants:[],personaGrants:[{
+    const told={present:['唐筝',user],facts:[],grants:[],personaGrants:[{
         factId:clock.shortId,sourceType:'HEARSAY',sourceNpc:'唐筝',quote,distortedContent:'钟表铺的人动过钟'}]};
     await ingest(mark(quote,told),3);
     assert.equal(g.personaEvidenceAt(id,clock.id,2),null);
-    assert.equal(g.personaEvidenceAt(id,clock.id,3),null);
-    assert.equal(a.inspectPersona().memories.length,0);
+    assert.equal(g.personaEvidenceAt(id,clock.id,3)?.distortedContent,'钟表铺的人动过钟');
+    assert.equal(a.inspectPersona().memories.length,2);
     g.rollbackFloor(3);
-    assert.equal(a.inspectPersona().memories.length,0);
+    assert.equal(a.inspectPersona().memories.length,1);
     assert.equal(g.facts.size,2);
 });
 test('静默建图去除主角知情字段，用户身份变化使原请求失效',async()=>{
@@ -182,7 +185,7 @@ test('没有新事实的回复也能在切换候选后恢复关系，重用候�
         assert.equal(g.facts.size,0);
     }
 });
-test('旧档兼容只读查询，主角栏始终没有记忆计数',async()=>{
+test('主角统一展示记忆计数，支持按分类检索与回滚',async()=>{
     const {g,a,id,ctx}=await setup();
     const facts=[
         {id:'walk',content:'林舟走到渡口。'},
@@ -205,7 +208,7 @@ test('旧档兼容只读查询，主角栏始终没有记忆计数',async()=>{
     const promise=g.addCommitment({content:facts.at(-1).content,knowers:[id],createdAtMsg:1});
     const highlights=()=>a.inspectPersona({specialOnly:true});
     const count=()=>a.getState().inspector.persona.memoryCount;
-    assert.equal(count(),undefined);
+    assert.equal(count(),8);
     const profile=highlights();
     assert.deepEqual(new Set(profile.memories.map(m=>m.kind)),new Set(['秘密','重要线索','误信','推断']));
     assert.equal(profile.commitments.length,1);
@@ -214,12 +217,12 @@ test('旧档兼容只读查询，主角栏始终没有记忆计数',async()=>{
     assert.equal(a.inspectKnowledge(id,'walk').cell.sourceType,'WITNESS');
     assert.deepEqual(a.inspectKnowledge(id,'guess').cell.basisFactIds,['walk']);
     assert.ok(g.resolveCommitment(promise.id,{status:'fulfilled',floor:2}));
-    assert.equal(count(),undefined);
+    assert.equal(count(),8);
     assert.equal(highlights().commitments.length,0);
     ctx.powerUserSettings.persona_description='新设定';
     assert.equal(highlights().description,'新设定');
     g.rollbackFloor(1);
-    assert.equal(count(),undefined);
+    assert.equal(count(),0);
     assert.equal(highlights().memories.length,0);
 });
 

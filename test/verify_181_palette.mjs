@@ -53,7 +53,7 @@ test('仅已兑现的约定和已揭晓的线索盖章，部分履行、取消�
     }
 });
 
-test('本人兑现后自动展开，重开去印，隐藏主角计数并保留 NPC 独立版本',async()=>{
+test('本人兑现后自动展开，重开去印，主角显示记忆计数并保留各自独立版本',async()=>{
     const {g,actions,persona,find,click,open} = await fixture();
     const add = (id,content,knowers) => g.addCommitment({id,content,knowers,createdAtMsg:1});
     add('key','归还藏书室的钥匙',[persona,actor,other]);
@@ -65,17 +65,18 @@ test('本人兑现后自动展开，重开去印，隐藏主角计数并保留 N
     const stamp = selector => find(key(selector)).closest('.egm-follow-entry').querySelector('.egm-follow-stamp');
     await open();
     assert.equal(find(npcList+' .egm-follow-closed').open,false);
-    assert.equal(count(),undefined);
+    assert.equal(count(),0);
     await click(key(npcList));
     assert.equal(find(npcList+' .egm-follow-closed').open,true);
     assert.equal(stamp(npcList)?.textContent.trim(),'已兑现');
     assert.equal(status(actor),'fulfilled');
     assert.equal(status(persona),'open');
-    assert.equal(count(),undefined);
+    assert.equal(count(),0);
     await click('[data-action="selectPersona"]');
     assert.equal(find(personal),null);
     assert.equal(status(other),'open');
     assert.equal(status(actor),'fulfilled');
+    assert.equal(status(persona),'open');
     await click('[data-action="selectNpc"][data-npc-id="沈星"]');
     assert.equal(stamp(npcList)?.textContent.trim(),'已兑现');
     await click(key(npcList));
@@ -99,13 +100,14 @@ test('个人记忆、矩阵两种视图和召回日志使用同一分类，混�
     assert.ok(g.grantManualKnowledge(other,'actor',{sourceType:'WITNESS',learnedAtMsg:1}));
     assert.ok(g.grantPersonaKnowledge(persona,'secret',{sourceType:'ACTOR',learnedAtMsg:1}));
     await open();
+    await click('[data-action="selectNpc"][data-npc-id="沈星"]');
     for (const kind of Object.keys(kinds)) {
         assert.equal(find('.egm-memory-card[data-fact-card="'+kind+'"]').dataset.memoryKind,kind);
     }
     await click('[data-action="selectPersona"]');
-    assert.equal(find('.egm-persona-record[data-fact-card="secret"]'),null);
-    await click('[data-action="legacyPersona"]');
-    assert.ok(find('[data-wb="legacyPersona"]').textContent.includes(g.facts.get('secret').content));
+    assert.equal(find('[data-action="legacyPersona"]'),null);
+    assert.equal(find('.egm-memory-card[data-fact-card="secret"]').dataset.memoryKind,'secret');
+    assert.ok(find('.egm-memory-card[data-fact-card="secret"]').textContent.includes(g.facts.get('secret').content));
     await click('[data-tab="matrix"]');
     for (const view of ['cards','table']) {
         await click('[data-action="setMatrixView"][data-matrix-view="'+view+'"]');

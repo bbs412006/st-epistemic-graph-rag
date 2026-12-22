@@ -197,7 +197,6 @@ export function deserialize(graph, data) {
     graph._personaMigrationVersion = null;
     graph._checkLegacyRoles=!data.roleSchema;
     graph._checkLegacyEncounters=(data.roleSchema ?? 0)<2 && graph.events.size>0;
-    mergePersonas(graph, data);
     graph.messagePresence = new Map((data.messagePresence || []).map(([msgId, arr]) => [
         Number(msgId),
         new Set(arr)
@@ -253,7 +252,7 @@ export function deserialize(graph, data) {
                 edges: (snap.edges || []).map(([nid, fid, e]) => [nid, fid, restoreEdge(e)]),
                 ...(Array.isArray(snap.personaEdges) && { personaEdges: snap.personaEdges.filter(Array.isArray)
                     .map(([id, fid, edge]) => [id, fid, readPersonaEdge(fid, edge)])
-                    .filter(([id, , edge]) => graph.personas.has(id) && edge) }),
+                    .filter(([, , edge]) => edge) }),
                 ...(Array.isArray(snap.rumors) && { rumors: snap.rumors.filter(row =>
                     Array.isArray(row) && row[2]?.learnedAtMsg === Number(floor)) }),
                 ...(snap.beliefObservations?.length && { beliefObservations: copyBeliefs(snap.beliefObservations) }),
@@ -286,6 +285,7 @@ export function deserialize(graph, data) {
         ]))
     ]));
     graph.beliefObservations = copyBeliefs(data.beliefObservations);
+    mergePersonas(graph, data);
     for (const record of Array.isArray(data.excludedNpcs) ? data.excludedNpcs : []) graph.excludeNpcRecord(record);
     graph.factsByStateKey=new Map();
     for (const f of graph.facts.values()) if (f.state) graph._indexFactState(f);

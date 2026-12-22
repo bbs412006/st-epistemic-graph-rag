@@ -134,9 +134,7 @@ function previousScopedGraphRule() {
             '换藏须授本人ACTOR。anchor、requiresAbilities禁编。facts可附state{entity,field,value}、"narrative":{"key":"七号柜","status":"open","importance":2}，progress|partial|resolved沿用旧f号，禁顶层。主角用user。');
 }
 
-// P36 shares this Slot 8 contract across all four tiers. Only the normative
-// fields are static; per-turn role states and optional beliefs stay dynamic.
-export function scopedGraphRule() {
+function previousP36GraphRule() {
     return `<ta_rule_haro_memory>
 <!-- haro-bridge v1 -->
 Slot 8: <ta_graph_delta>一次纯JSON</ta_graph_delta>。storyTime照抄<ta_time>，缺则略。
@@ -153,6 +151,25 @@ commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|in
 </ta_rule_haro_memory>`;
 }
 
+// P36 shares this Slot 8 contract across all four tiers. Only the normative
+// fields are static; per-turn role states and optional beliefs stay dynamic.
+export function scopedGraphRule() {
+    return `<ta_rule_haro_memory>
+<!-- haro-bridge v1 -->
+Slot 8: <ta_graph_delta>一次纯JSON</ta_graph_delta>。storyTime照抄<ta_time>，缺则略。
+约定伏笔仅归哈啰，勿强推。逐场核对，小总结仅查漏。略纯景物、重复动作。离场改present。持续公共变化用完整原句填content。
+{"present":["在场者"],"trackedNpcs":["具名要角"],"userPresent":["上条用户发言听者"],"storyTime":"","location":"","aliases":{"真名":["专属别名"]},"facts":[{"id":"按前缀","content":"事实短句","entities":[],"keywords":[],"isSecret":false,"supersedesFactId":null}],"grants":[{"npcId":"","factId":"","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","quote":"具名逐字原句","sourceNpc":"转述者","distortedContent":"转述误信推断本人版","noticedCue":"subtle必填","basisFactIds":["本人线索"]}]}
+选项、假设、仅提及、玩家心声不入图。转述限所闻，沿用factId。在场≠知情，勿虚构知情人。逐人核对交接，迹象隐情分记。身份揭晓独立记秘密事实，仅授获知者。面具、自述禁入aliases。
+无新增才填noNewFacts:true及空facts、grants，仍记在场听者。
+facts可选importance=milestone|high|normal|low，主次数组focalEntities、secondaryEntities取自entities，不授权。
+换藏授本人ACTOR。anchor、requiresAbilities禁编。facts可附state{entity,field,value}、"narrative":{"key":"旧照","status":"open","importance":2}，progress|partial|resolved沿用旧f号，禁顶层。
+主角与NPC同等建图授权（可用真名或user），档案变化附quote、state含部位。物名作entity，持有/所有/存放分记。
+profilePatches:[{npc,role,appearance,status,publicTraits,privateTraits,quote}]
+relations:[{from,to,stance,trust,note,evidence:本人原句,factId:可选}]。逐项照录，主角亦同。
+commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"沿用","content":"","knowers":["本次知情人"],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"人事原句","factId":""}]。inform告知进展，重提/计划/到期≠履约或失约。
+</ta_rule_haro_memory>`;
+}
+
 export function reviseHaroRule(content, version = '1.5.0.4') {
     if (typeof content !== 'string' || version !== '1.5.0.4' && !modernVersion(version)) return content;
     const lf = content.replace(/\r\n/g, '\n');
@@ -165,7 +182,7 @@ export function reviseHaroRule(content, version = '1.5.0.4') {
     // fingerprint to stock: earlier releases use a different contract.
     const priorP36 = signature==='1550:ed717e1d' || signature==='1559:504a9c7c';
     if (signature !== '2278:756defb0' && !(modernVersion(version) && stock.includes(signature)) &&
-        !(version==='1.6.0.18' && (priorP36 || [compactGraph(true),compactGraph(true,true),previousScopedGraphRule(),scopedGraphRule()].includes(lf))) && !(tiered && lf === compactGraph(false))) return content;
+        !(version==='1.6.0.18' && (priorP36 || [compactGraph(true),compactGraph(true,true),previousScopedGraphRule(),previousP36GraphRule(),scopedGraphRule()].includes(lf))) && !(tiered && lf === compactGraph(false))) return content;
     const next = version==='1.6.0.18' ? scopedGraphRule() : modernVersion(version) ? compactGraph(tiered) : lf
         .replace(/4\. 严格知情授权：[^\n]+/, '4. 逐条授权：present 只说明在场，trackedNpcs 只供登记。只给确实亲历、看见、听见或有明确传递渠道的具名者 grants。可见迹象与隐情分开，看到手抖不代表知道原因。subtle:true 填实际察觉机会 noticedCue。INFERRED 用 basisFactIds 引用本人已有线索，保留不确定性。转述写 sourceNpc，distortedContent 只写听者收到的版本。玩家未说出口的内容不入图。')
         .replace(/5\. 状态演进与无事处理：[^\n]+/, '5. 物品易手、伤势变化等记录最新状态，有可核对的旧事实才填 supersedesFactId（如 f1）。重提约定不算履行。没有新事实时 facts 和 grants 为空数组，仍按实填 present 和 userPresent，别把被提及者算作在场。');

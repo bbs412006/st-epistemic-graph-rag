@@ -180,7 +180,15 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
         taPresence.patched &&
         (taPresence.haroRuleEnabled || taPresence.epistemicGateEnabled || taPresence.characterContinuityEnabled)
     );
-    const skipOpeningRecall = awaitingOpening && !realtimeEventAt(graph, 0) && !graph.facts.size && !graph.npcs.size;
+    const hasMeaningfulNpc = [...graph.npcs.values()].some(n => {
+        if (!n) return false;
+        if (!n.isProtagonist) return true;
+        const p = n.profile;
+        return Boolean(p && (p.loreSeeded || p.identity || p.role || p.affiliation || p.appearance || p.health || p.status || p.items || p.publicTraits || p.privateTraits || p.abilities?.length)) ||
+            Boolean(n.relations && Object.keys(n.relations).length) ||
+            Boolean(n.chapters?.length);
+    });
+    const skipOpeningRecall = awaitingOpening && !realtimeEventAt(graph, 0) && !graph.facts.size && !hasMeaningfulNpc;
     const injectedFactsByNpc = new Map();
     const emittedReminders = [];
     const focusLines = taPresence.patched ? [] : undefined;
@@ -467,7 +475,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
             }
             compactLines.push(characterRules({allowBeliefs:s.recallV2?.theoryOfMind!==false}));
             compactLines.push('- 伤势痊愈、职务或物品位置变化用 facts[].state 沿用实体和字段，填新值及 supersedesFactId。profilePatches 填首次明确或有变化的身份、外貌、处境、性格，附具名 quote 原句，值摘原词，未知略。逐人核对亲历、接收和目击，确知者各给 grants，旁人不知情勿合写。回忆、传言、假设勿改现状。');
-            if (graph.activePersonaId) compactLines.push('- 主角用 user，持久变化写 facts[].state 并附 quote。只给 NPC 授权。主角主动关系只据用户原话。');
+            if (graph.activePersonaId) compactLines.push(`- 主角「${graph.npcs.get(graph.activePersonaId)?.name || graph.activePersonaId}」（可用真名或 user）与其他角色同等建图与授权，持久变化写 profilePatches / facts[].state 并附 quote，主角主动关系据正文或用户原话。`);
             if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}（若出现稳定公开昵称可在可选字段 aliases:{"真名":["昵称"]} 中记录，勿填大叔/老板/先生等通用称谓）。`);
             if (hasArchivedNpcs) compactLines.push('- 非必要勿输出花名册；已移入背景的角色除非本轮明确重新登场，否则不要写入 present/grants。');
             if (excludedNames.length) compactLines.push(`- 排除记录名单（勿建档/授权）：${excludedNames.join('、')}`);

@@ -1,8 +1,8 @@
 import { editSkills } from './ability_history.js';
 import { evidenceAtFloor } from './floor_evidence.js';
 import { abilityNames, isGenericTitleAlias, normalizeStoryTime, parseStoryDayKey, sourceStamp, splitBalancedSentences, words } from './graph_primitives.js';
-import { bindPersona, isPersonaReference, personaIdAtFloor, resolvePersonaId } from './persona_identity.js';
-import { grantPersonaKnowledge } from './persona_knowledge.js';
+import { bindPersona, isPersonaReference, isProtagonistId, personaIdAtFloor, resolvePersonaId } from './persona_identity.js';
+import { grantPersonaKnowledge as grantUnifiedPersonaKnowledge } from './persona_knowledge.js';
 import { cloneEvidence, historyOf } from './knowledge_history.js';
 import { mapReceipts, recallCounts, recordVerifiedRecalls, updateReceipts } from './recall_counts.js';
 import { removeFeedback, stageFeedback } from './recall_feedback.js';
@@ -74,28 +74,30 @@ export class LongTermEpistemicGraph {
 
     bindPersona(ctx, options) { return bindPersona(this, ctx, options); }
     isPersonaReference(raw) { return isPersonaReference(this, raw); }
+    isProtagonistId(id) { return isProtagonistId(this, id); }
     resolvePersonaId(raw, floor = null) { return resolvePersonaId(this, raw, floor); }
     personaIdAtFloor(floor) { return personaIdAtFloor(this, floor); }
 
     personaLabel(id = this.activePersonaId) {
-        return this.personas.get(id)?.name || '';
+        return this.npcs.get(id)?.name || '';
     }
 
     grantPersonaKnowledge(id, factId, edge) {
-        return grantPersonaKnowledge(this, id, factId, edge, sourceStamp);
+        return grantUnifiedPersonaKnowledge(this, id, factId, edge, sourceStamp);
     }
 
     personaEvidenceAt(id, factId, floor = Infinity) {
-        const knowledge = this.personas.get(id)?.knowledge;
-        if (!knowledge) return null;
+        const resolved = this.resolveNpcId(id);
+        if (!resolved || !this.npcs.has(resolved)) return null;
         const fid = this.resolveFactRef(factId)?.id;
-        return fid ? cloneEvidence(this._evidenceAt(id, fid, floor, null, null, knowledge)) : null;
+        return fid ? cloneEvidence(this._evidenceAt(resolved, fid, floor)) : null;
     }
 
     personaKnowledgeAt(id = this.activePersonaId, floor = Infinity) {
+        const resolved = this.resolveNpcId(id);
         const out = new Map();
-        for (const fid of this.personas.get(id)?.knowledge.keys() || []) {
-            const edge = this.personaEvidenceAt(id, fid, floor);
+        for (const fid of this.knowledgeEdges.get(resolved)?.keys() || []) {
+            const edge = this.personaEvidenceAt(resolved, fid, floor);
             if (edge) out.set(fid, edge);
         }
         return out;
@@ -334,7 +336,6 @@ export class LongTermEpistemicGraph {
 
 
     ensureNpc(npcId, name = npcId, aliases = []) {
-        if (isPersonaReference(this, npcId)) return null;
         return this.registerNpc(npcId, name, aliases);
     }
 

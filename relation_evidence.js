@@ -13,10 +13,12 @@ const trust = /^(?:很高|极高|较高|偏高|高|很低|极低|较低|偏低|�
 
 // A generic title or a shared nickname cannot identify either endpoint.
 export function relationLabels(graph,id) {
-    if (graph.personas.has(id)) return [graph.personas.get(id).name,'你'].filter(n=>n && !graph.npcs.has(n));
-    const name=graph.npcs.get(id)?.name;
-    return [...new Set([name,id,...(graph.getUniqueAliasesForNpc(id)||[])])]
+    const npc=graph.npcs.get(id);
+    const name=npc?.name;
+    const labels=[...new Set([name,id,...(graph.getUniqueAliasesForNpc(id)||[])])]
         .filter(n=>text(n) && graph.resolveNpcId(n)===id && (!graph.isContextualAlias(n) || (n===id && isDisguise(n))));
+    if (graph.isProtagonistId?.(id) && !labels.includes('你')) labels.push('你');
+    return labels;
 }
 
 // Retain grammatical polarity and direction. "不信任" must never become

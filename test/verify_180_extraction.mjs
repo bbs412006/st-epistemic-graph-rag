@@ -157,7 +157,7 @@ test('双人对话明确你我可核对，群像无姓名时不可扩散',()=>{
     const line = {...deliver,knowers:people,quote:'我把铜钥匙还给你了。'};
     assert.equal(apply(2,line,{contextNpcs:[a,b]}),0);
     assert.equal(apply(2,line,{contextNpcs:[a]}),1);
-    assert.equal(row(p.id),undefined);
+    assert.equal(row(p.id).status,'fulfilled');
     assert.equal(row(a).status,'fulfilled');
 });
 

@@ -113,9 +113,12 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     const reminders = wokenCommitments.map(hit=>graph._commitmentHint(resolvedNpc,hit));
     rawSupplemental.unshift(...reminders.map(r=>r.line));
     const relsAtCutoff = graph.getPromptRelationsAtFloor(resolvedNpc, retrievalCutoff, readVoiceSource);
+    const activeProtag = graph.activePersonaId ? graph.npcs.get(graph.activePersonaId) : null;
+    const priorityTargets = activeProtag ? [activeProtag.id, activeProtag.name].filter(Boolean) : [];
     const pickedRelations = selectSubjectiveRelations(relsAtCutoff, {
         presentNpcs: relationAudience(graph, resolvedNpc, retrievalCutoff, queryContext?.queryText || queryText, queryContext?.presentNpcs || []),
         queryText: queryContext?.queryText || '',
+        priorityTargets,
         maxCount: 4
     });
     if (pickedRelations.length) {
@@ -381,9 +384,12 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             const reminder = graph._commitmentHint(npc,hit,true);
             suppItems.push({line:reminder.line,reminder,commitment:hit.commitment,priority:1.10+Math.min(hit.score,10)*0.04});
         }
+        const activeProtagScene = graph.activePersonaId ? graph.npcs.get(graph.activePersonaId) : null;
+        const scenePriorityTargets = activeProtagScene ? [activeProtagScene.id, activeProtagScene.name].filter(Boolean) : [];
         const npcRelPicked = selectSubjectiveRelations(graph.getPromptRelationsAtFloor(npc, sceneCutoff, options.readVoiceSource), {
             presentNpcs: relationAudience(graph, npc, sceneCutoff, queryText, presentNpcs),
             queryText,
+            priorityTargets: scenePriorityTargets,
             maxCount: 3
         });
         if (npcRelPicked.length) {

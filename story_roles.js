@@ -18,7 +18,7 @@ const saw=/^(?:亲眼(?:看见|看到|目睹)|亲耳(?:听到|听见)|亲手读�
 const uncertain=s=>uncertainRoleEvidence(s)||doubtful.test(s);
 const validName=(graph,name)=>name.length>=2 && name.length<=40 && !generic.test(name) &&
     !isGenericTitleAlias(name) && !/[<>\[\]{}，。！？\n]/u.test(name) &&
-    !graph?.isPersonaReference?.(name) && !graph?.findExcludedNpc?.(name) && !graph?.archivedNpcs?.has(name) &&
+    !graph?.findExcludedNpc?.(name) && !graph?.archivedNpcs?.has(name) &&
     !graph?.isContextualAlias?.(name);
 
 export function profileRows(input) {
@@ -280,6 +280,8 @@ function profileStatements(prose, names) {
     const out=[];
     let previous=null;
     const labels=[...names.keys()];
+    const hasLabel=(hay,n)=>n==='你' ? /你(?!们)/u.test(hay) : hay.includes(n);
+    const labelPos=(hay,n)=>n==='你' ? hay.search(/你(?!们)/u) : hay.indexOf(n);
     for (const m of masked.matchAll(/[^。！？!?\n\r]+[。！？!?]?/gu)) {
         const line=m[0].trim().replace(/[，,](?:她|他)?(?:笑着|轻声|低声|随口|平静地)?(?:说|问|答|道|说道|问道|开口道|笑道|回答)[：:,，]?…+$/u,'');
         const start=m.index+m[0].indexOf(line);
@@ -287,7 +289,7 @@ function profileStatements(prose, names) {
             !/\n\s*\n/u.test(prose.slice(previous.end,start)) ? previous : null;
         previous=null;
         if (!line || line.length>240 || uncertain(line) || notProfile.test(line)) continue;
-        const subjectNames=labels.filter(n=>line.includes(n));
+        const subjectNames=labels.filter(n=>hasLabel(line,n));
         if (!subjectNames.length && !preceding) continue;
         const singleOwner=new Set(subjectNames.map(n=>names.get(n))).size===1;
         let group=null;
@@ -295,10 +297,10 @@ function profileStatements(prose, names) {
         for (const part of parts) {
             const clause=part[0].trim();
             if (!clause) continue;
-            const matches=subjectNames.filter(n=>clause.includes(n));
+            const matches=subjectNames.filter(n=>hasLabel(clause,n));
             const pos=start+part.index+part[0].indexOf(clause);
             if (matches.length===1) {
-                const name=matches[0],at=clause.indexOf(name);
+                const name=matches[0],at=labelPos(clause,name);
                 const prefix=clause.slice(0,at).trim(),tail=clause.slice(at+name.length).trim();
                 group=null;
                 if ((prefix && !profilePrefix.test(prefix)) || !tail ||
@@ -322,7 +324,7 @@ function profileStatements(prose, names) {
                 group=null;
                 continue;
             }
-            const tail=matches.length ? clause.slice(clause.indexOf(group.name)+group.name.length).trim() :
+            const tail=matches.length ? clause.slice(labelPos(clause,group.name)+group.name.length).trim() :
                 clause.replace(linkedSubject,'');
             const end=pos+clause.length;
             group.end=end+Number(/[。！!]/u.test(prose[end]||''));
@@ -343,19 +345,24 @@ export function applyStoryProfiles(graph,{floor,prose,roster=[],patches=[],origi
     if (!prose || !Number.isInteger(floor)) return [];
     const proposals=profileRows(patches);
     const names=new Map();
-    for(const name of new Set([...roster,...proposals.map(owner)])) {
-        if (typeof name!=='string' || skip(name) || !validName(graph,name)) continue;
-        const id=graph.resolveNpcId(name,{contextNpcs:roster});
+    const protagonistId=graph.personaIdAtFloor?.(floor) || graph.activePersonaId || '';
+    for(const rawName of new Set([...roster,...proposals.map(owner)])) {
+        if (typeof rawName!=='string' || skip(rawName)) continue;
+        const id=graph.resolveNpcId(rawName,{contextNpcs:roster});
         if (!id || !validName(graph,id)) continue;
+        const name=validName(graph,rawName) ? rawName : (graph.npcs.get(id)?.name || id);
         if (!graph.npcs.has(id)) {
             // A model may omit the roster when providing only a profile.
-            if (!onlyEmpty && (roster.includes(name) || proposals.some(row=>owner(row)===name && text(row.quote).includes(name) &&
+            if (!onlyEmpty && (roster.includes(rawName) || proposals.some(row=>owner(row)===rawName && text(row.quote).includes(name) &&
                 includesQuote(prose,text(row.quote)) && !uncertain(row.quote)))) names.set(name,id);
             continue;
         }
         for (const label of [name,graph.npcs.get(id).name]) {
             if (label && graph.resolveNpcId(label)===id && validName(graph,label)) names.set(label,id);
         }
+    }
+    if (protagonistId && [...names.values()].includes(protagonistId)) {
+        names.set('你',protagonistId);
     }
     if (!names.size) return [];
     const statements=profileStatements(prose,names).filter(s=>
@@ -380,10 +387,15 @@ export function applyStoryProfiles(graph,{floor,prose,roster=[],patches=[],origi
     }
     for (const s of statements) s.fields=descriptors(s.parts.join('，'));
     for (const row of proposals) {
-        const name=owner(row),id=names.get(name),q=text(row.quote);
-        if (!id || (!q && (originEvent || row.quote!=null)) || q.length>300 || (q && uncertain(q))) continue;
+        const rawOwner=owner(row);
+        const id=names.get(rawOwner) || graph.resolveNpcId(rawOwner,{contextNpcs:roster});
+        const name=graph.npcs.get(id)?.name || rawOwner;
+        const q=text(row.quote);
+        if (!id || ![...names.values()].includes(id) || (!q && (originEvent || row.quote!=null)) || q.length>300 || (q && uncertain(q))) continue;
         const span=q ? findQuoteSpan(prose,q) : null;
-        if (q && (!span || prose.indexOf(span.matched,span.start+1)!==-1 || !includesQuote(span.matched,name))) continue;
+        const quoteNamesOwner=span && (includesQuote(span.matched,name) || includesQuote(span.matched,rawOwner) ||
+            (graph.isProtagonistId?.(id) && /你(?!们)/u.test(span.matched)));
+        if (q && (!span || prose.indexOf(span.matched,span.start+1)!==-1 || !quoteNamesOwner)) continue;
         for(const key of PROFILE_FIELDS) {
             const value=text(row[key]);
             if (!value || value.length>140 || value===name || (span && !includesQuote(span.matched,value)) ||

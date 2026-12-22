@@ -16,6 +16,7 @@ async function prepare({scene=false, linked=true, auto=true, withClue=true, with
     const h=await bootHarness({chat, withBridge:linked});
     const {graph,idxSandbox:env,handlers,ctx,taBridgeObj,wandActions:actions}=h;
     Object.assign(ctx,{name1:'林舟',async saveMetadata(){}});
+    graph.bindPersona(ctx);
     Object.assign(env.getSettings(),{
         autoSeedProfileFromLore:false, summaryApi:{mode:'tavern'}, realtimeBuildMode:'inline', autoCommitments:auto,
         speakerMode:scene?'scene':'manual', activeSpeaker:a, maxPromptChars:3200
@@ -34,9 +35,9 @@ async function prepare({scene=false, linked=true, auto=true, withClue=true, with
     if (withClue) facts.push({id:'clue',content:clue,isSecret:true,entities:['靴印'],narrative:{key:'作者线索名',status:'open',importance:3}});
     if (withBasis) facts.push({id:'basis',content:oath,isSecret:true});
     assert.deepEqual(await graph.ingestEvent({
-        event:{id:'inn',messageId:1,participants:[a,b],floorStamp:floorStamp(chat[1])},
+        event:{id:'inn',messageId:1,participants:[a,b,'林舟'],floorStamp:floorStamp(chat[1])},
         facts,
-        epistemicGrants:facts.flatMap(({id})=>(id==='ordinary'?[a,b]:[a]).map(npcId=>({npcId,factId:id,sourceType:'WITNESS'})))
+        epistemicGrants:facts.flatMap(({id})=>(id==='ordinary'?[a,b,'林舟']:[a]).map(npcId=>({npcId,factId:id,sourceType:'WITNESS'})))
     },{skipEmbedding:true}),[]);
     const add=(id,content,knowers,factId)=>assert.ok(graph.addCommitment({id,content,knowers,factId,triggerItems:['钥匙'],createdAtMsg:1}));
     add('key',oath,[a],withBasis?'basis':null);

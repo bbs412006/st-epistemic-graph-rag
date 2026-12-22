@@ -37,24 +37,25 @@ export function readPersonaEdge(fid, raw) {
 }
 
 export function grantPersonaKnowledge(graph, id, ref, data, sourceStamp) {
-    const owner = graph.personas.get(id);
+    const resolved = graph.npcs.has(id) ? id : graph.resolveNpcId(id);
+    const owner = graph.npcs.get(resolved);
     const fact = graph.resolveFactRef(ref);
-    if (!owner || !fact || graph.isFactSourceDeleted(fact) || fact.authorRevoked?.includes(id)) return false;
+    if (!owner || !fact || graph.isFactSourceDeleted(fact) || fact.authorRevoked?.includes(resolved)) return false;
     const item = record(fact.id, { ...data, learnedAtMsg: data?.learnedAtMsg ?? fact.messageId, verifiedSource: null });
     if (!item || item.learnedAtMsg < fact.messageId || item.confidence <= 0) return false;
     const { sourceType, learnedAtMsg } = item;
-    if (graph.personaIdAtFloor(learnedAtMsg) !== id) return false;
+    if (owner.isProtagonist && graph.personaFloors?.size && graph.personaIdAtFloor(learnedAtMsg) !== resolved) return false;
     if (sourceType === 'ACTOR' && learnedAtMsg !== fact.messageId) return false;
     if (sourceType === 'WITNESS' && (fact.subtle || fact.requiresAbilities?.length) && !item.noticedCue) return false;
     if (relayed(sourceType)) {
         const from = graph.resolveNpcId(item.sourceNpc);
-        if (!from || graph.resolvePersonaId(from, learnedAtMsg)) return false;
+        if (!from || from === resolved || !graph.npcs.has(from)) return false;
         const source = graph._evidenceAt(from, fact.id, learnedAtMsg);
         if (!source && (fact.isSecret || fact.subtle || fact.requiresAbilities?.length ||
             graph.knowledgeEdges.get(from)?.has(fact.id))) return false;
         item.sourceNpc = from;
         if (source) {
-            item.verifiedSource = sourceStamp(source);
+            item.verifiedSource = sourceStamp ? sourceStamp(source) : '';
             if (source.distortedContent && item.distortedContent === text(fact.content)) {
                 item.distortedContent = source.distortedContent;
             }
@@ -62,14 +63,17 @@ export function grantPersonaKnowledge(graph, id, ref, data, sourceStamp) {
     }
     if (sourceType === 'INFERRED') {
         item.basisFactIds = item.basisFactIds.map(f => graph.resolveFactRef(f)?.id);
-        if (item.basisFactIds.some(fid => !fid || fid === fact.id || !graph.personaEvidenceAt(id, fid, learnedAtMsg))) return false;
+        if (item.basisFactIds.some(fid => !fid || fid === fact.id || !graph.personaEvidenceAt(resolved, fid, learnedAtMsg))) return false;
     }
-    const previous = owner.knowledge.get(fact.id);
+    if (!graph.knowledgeEdges.has(resolved)) graph.knowledgeEdges.set(resolved, new Map());
+    const edges = graph.knowledgeEdges.get(resolved);
+    const previous = edges.get(fact.id);
     if (previous && historyOf(previous).some(row => row.learnedAtMsg === learnedAtMsg && sameAccount(row, item))) return true;
     const edge = addEvidence(previous, item);
     if (previous && JSON.stringify(previous) === JSON.stringify(edge)) return true;
-    owner.knowledge.set(fact.id, edge);
+    edges.set(fact.id, edge);
     graph.graphVersion++;
+    graph._episodeCache?.clear?.();
     return true;
 }
 

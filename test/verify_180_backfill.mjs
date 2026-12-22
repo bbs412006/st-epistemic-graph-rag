@@ -138,21 +138,21 @@ test('归档保留了真实约定却擅自增加一个目击者时，矩阵和�
     assert.equal(graph.knowledgeAt('陆离',graph.commitments.get(id).factId),null);
 });
 
-test('主角需有原楼本人证据，不能只凭知情名单和当前 Persona 获知约定', async () => {
+test('主角需有原楼本人证据，具名亲历后可正常获知约定，未获知时不越权', async () => {
     const quote = '林舟答应明晚在渡口交付密信。';
     const {chat,graph,fill} = setup(quote);
     const person = graph.bindPersona({name1:'林舟',user_avatar:'lin.png',chat});
     const item = entry(quote,'add',[]);
+    item.participants = ['林舟'];
+    item.grants = [{npcId:'林舟',factId:'a',sourceType:'ACTOR',quote}];
     item.commitments[0].knowers = ['user'];
     assert.equal(await fill(item), 1);
     const row=graph.listCommitments()[0];
     assert.equal(row.actorId,person.id);
     assert.equal(row.id,id);
-    assert.deepEqual(row.knowers,[]);
-    item.personaGrants = [{factId:'a',sourceType:'ACTOR',quote}];
-    assert.equal(await fill(item), 0);
-    assert.equal(graph.listCommitments({npcId:person.id}).length,0);
-    assert.equal(graph.npcs.size,0);
+    assert.deepEqual(row.knowers,[person.id]);
+    assert.equal(graph.listCommitments({npcId:person.id}).length,1);
+    assert.equal(graph.npcs.has(person.id),true);
 });
 
 test('重试可以补齐原文旧事实的线索标记，但不能重写原有线索进展',async () => {

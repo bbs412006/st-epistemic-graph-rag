@@ -253,7 +253,7 @@
     --egm-tag-bg:linear-gradient(110deg,color-mix(in srgb,var(--egm-kind) 17%,transparent),color-mix(in srgb,var(--egm-kind) 6%,transparent));
 }
 #eg-memory-panel [data-memory-kind="settled"] { --egm-wash:var(--egm-done-start); --egm-wash-end:var(--egm-done-end) }
-#eg-memory-panel :is(.egm-memory-card,.egm-persona-record,.egm-follow-entry,.egm-mx-card,.egm-log-fact,.egm-pg-item,.egm-pg-woken)[data-memory-kind] {
+#eg-memory-panel :is(.egm-memory-card,.egm-follow-entry,.egm-mx-card,.egm-log-fact,.egm-pg-item,.egm-pg-woken)[data-memory-kind] {
     background:linear-gradient(132deg,color-mix(in srgb,var(--egm-kind) var(--egm-wash),transparent),color-mix(in srgb,var(--egm-kind) var(--egm-wash-end),transparent) 94%),color-mix(in srgb,var(--egm-layer) 58%,var(--egm-panel-bg));
     border-color:var(--egm-kind-line);
 }

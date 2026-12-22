@@ -70,10 +70,13 @@ function supportedAction(action, quote, prose) {
 }
 
 function names(graph, id) {
-    const p = graph.personas.get(id);
-    if (p) return [p.name, ...array(p.aliases)].filter(n => n && !graph.npcs.has(n));
-    return unique([id, graph.npcs.get(id)?.name, ...array(graph.getUniqueAliasesForNpc?.(id))]);
+    const list = unique([id, graph.npcs.get(id)?.name, ...array(graph.getUniqueAliasesForNpc?.(id))]);
+    if (graph.isProtagonistId?.(id) && !list.includes('你')) list.push('你');
+    return list;
 }
+
+const namePos = (hay, n) => n === '你' ? hay.search(/你(?!们)/u) : hay.indexOf(n);
+const hasName = (hay, n) => namePos(hay, n) >= 0;
 
 const handover = /交还|归还|送还|还给|交给|交到|交付|交出|递给|递交|送到|送给|送达|送回|\b(?:delivered|returned|gave|handed)\b/iu;
 const observing = /目击|目睹|看着|看到|看见|发现|听见|听到|得知|注意到|确认|见证|获悉|旁观|见到|\b(?:saw|watched|witnessed)\b/iu;
@@ -114,14 +117,16 @@ function matchesPerformance(graph, commitment, quote, context, action) {
     const speakers = start.split(/当着|[向对给把将]/u)[0];
     const named = unique([...origin.knowers, ...array(origin.withNpcs), ...(origin.actorId?[origin.actorId]:[])].flatMap(id=>names(graph,id))
         .concat([...graph.npcs.keys()].filter(name=>speakers.includes(name))));
-    const actors = named.filter(n => speakers.includes(n));
+    const actors = named.filter(n => hasName(speakers, n));
     const transfer = handover.test(origin.content) || handover.test(prior);
     const predicate = transfer ? handover : done;
     const position = quote.search(predicate);
     if (position < 0) return false;
     const performer = clause(quote.slice(0,position)).split(/把|将|向|替|让|请/u)[0];
-    const dialogue = (origin.actorId && /^你(?!们)/u.test(performer)) || context.length === 1 && graph.activePersonaId && /^我/.test(performer) && quote.includes('你');
-    if (actors.length && !actors.some(name=>performer.includes(name)) && !dialogue) return false;
+    const nonProtagContext = context.filter(cid => cid !== graph.activePersonaId);
+    const dialogue = (origin.actorId && /^你(?!们)/u.test(performer)) ||
+        (nonProtagContext.length === 1 && graph.activePersonaId && /^我/.test(performer) && quote.includes('你'));
+    if (actors.length && !actors.some(name=>hasName(performer, name)) && !dialogue) return false;
     if (quote.includes('放回')) {
         if (!/(放回|归还|还回|送回)/.test(prior)) return false;
         const location=origin.triggerLocation;
@@ -147,17 +152,20 @@ function matchesPerformance(graph, commitment, quote, context, action) {
     const intended = named.filter(n=> !actors.includes(n) &&
         (terms.includes('向'+n) || terms.includes('交给'+n) || terms.includes('还给'+n) ||
         (terms.includes('当着'+n+'的面') && /向[他她]/u.test(terms))));
-    if (intended.length && /给|向/.test(hand) &&
-        !intended.some(n=>['给','给了','向'].some(prefix=>hand.includes(prefix+n)))) return false;
+    const intendedChecks = dialogue && intended.some(n => graph.resolvePersonaId?.(n) === graph.activePersonaId)
+        ? [...intended, '你'] : intended;
+    if (intendedChecks.length && /给|向/.test(hand) &&
+        !intendedChecks.some(n=>['给','给了','向'].some(prefix=>hand.includes(prefix+n)))) return false;
     const recipient = prior.match(/(?:交给|还给|给|递给|送给)了?([\p{L}·]{1,12}?)(?:了)?[。！？.!?]?$/u)?.[1];
     if (recipient && !quote.includes('给'+recipient) && !quote.includes('给了'+recipient)) return false;
     return true;
 }
 
 function groundedPerson(graph, id, quote, fact, floor, context, action) {
-    const persona = graph.personas.has(id);
+    const protagAtFloor = graph.personaIdAtFloor(floor);
+    const isProtag = id === protagAtFloor || graph.isProtagonistId?.(id);
     if (fact) {
-        const edge = persona ? graph.personaEvidenceAt(id, fact.id, floor) : graph.knowledgeAt(id, fact.id, floor);
+        const edge = graph.knowledgeAt(id, fact.id, floor);
         if (!edge || fact.authorRevoked?.includes(id) || edge.forgotten || edge.confidence === 0 || edge.conflictRumor ||
             edge.learnedAtMsg !== floor) return false;
         if (action === 'inform' && edge.sourceType === 'HEARSAY') {
@@ -165,24 +173,25 @@ function groundedPerson(graph, id, quote, fact, floor, context, action) {
         }
         return !edge.distortedContent && ['ACTOR','WITNESS'].includes(edge.sourceType);
     }
-    const named = names(graph, id).find(n => quote.includes(n));
+    const named = names(graph, id).find(n => hasName(quote, n));
     if (named) {
-        const after = quote.slice(quote.indexOf(named) + named.length);
+        const after = quote.slice(namePos(quote, named) + named.length);
         return !/^(?:当时|还|仍|却|已|已经|早已|并|根本|完全)*(?:不在场|不在这里|缺席|不知情|不知此事|不知道|不清楚|一无所知|离开|离场|毫不知情|听不见|听不到|没[有能]?听)/u.test(after);
     }
     // In clear two-party dialogue allow a named speaker and a single addressee.
     // Never map an ambiguous pronoun to an entire cast.
-    if (context.length !== 1 || !graph.personaIdAtFloor(floor) || !/[我你](?!们)/u.test(quote)) return false;
-    if (persona) return id === graph.personaIdAtFloor(floor) &&
-        (names(graph,context[0]).some(n => quote.includes(n)) || (/我/.test(quote) && /你/.test(quote)));
-    return id === context[0] && /我/.test(quote) && /你/.test(quote);
+    const nonProtag = context.filter(cid => cid !== protagAtFloor);
+    if (nonProtag.length !== 1 || !protagAtFloor || !/[我你](?!们)/u.test(quote)) return false;
+    if (isProtag) return id === protagAtFloor &&
+        (names(graph,nonProtag[0]).some(n => hasName(quote, n)) || (/我/.test(quote) && /你/.test(quote)));
+    return id === nonProtag[0] && /我/.test(quote) && /你/.test(quote);
 }
 
 // Match a concrete subject, never just the name of a participant or "约定".
 function sharedSubject(record, quote, omit) {
     if (array(record.triggerItems).some(item => quote.includes(item))) return true;
     let subject = text(record.content);
-    for (const n of omit) subject = subject.replaceAll(n, ' ');
+    for (const n of omit) if (n.length >= 2) subject = subject.replaceAll(n, ' ');
     subject = subject.replace(/承诺|约定|约好|如约|兑现|履行|完成|答应|取消|明天|明日|明晚|今日|今天|已经|到了|时候|改期|交给|还给|归还|交付|送到|这件事|之前|当初|延期|改到|改在/g, ' ');
     const target = canon(quote);
     for (const [word] of subject.toLowerCase().matchAll(/[\p{L}\p{N}]{2,}/gu)) {
@@ -220,7 +229,7 @@ function findTarget(graph, rows, action, id, knowers, fields, quote, storyTime) 
             // The same location, object, or two characters of a name do not
             // identify an undertaking. Require the actual terms as well.
             if (!concrete || !fields.content) return false;
-            const terms = s => canon(omit.reduce((v,n) => v.replaceAll(n,''), s));
+            const terms = s => canon(omit.reduce((v,n) => n.length >= 2 ? v.replaceAll(n,'') : v, s));
             const before = terms(c.content), after = terms(fields.content);
             if (Math.min(before.length,after.length) < 2 || !(before.includes(after) || after.includes(before))) return false;
             if (c.triggerItems?.length && !c.triggerItems.some(item => quote.includes(item))) return false;
@@ -255,16 +264,16 @@ function informed(graph, c, knowers, floor, quote, fact) {
             own.createdStoryTime === c.createdStoryTime &&
             own.triggerLocation === c.triggerLocation && own.condition === c.condition;
     };
-    const senders = c.knowers.filter(current).flatMap(id => names(graph,id)).filter(n => quote.includes(n));
+    const senders = c.knowers.filter(current).flatMap(id => names(graph,id)).filter(n => hasName(quote, n));
     if (c.actorId && graph.personaIdAtFloor(floor)===c.actorId)
-        senders.push(...[...names(graph,c.actorId),'你'].filter(n=>quote.startsWith(n)));
+        senders.push(...names(graph,c.actorId).filter(n=>quote.startsWith(n) && !(n==='你' && quote.startsWith('你们'))));
     if (!senders.length) return [];
     const proof = { fulfilled:done, cancelled, breached, partial, progress:progressing };
     if (proof[c.status] && !proof[c.status].test(quote)) return [];
     if (c.status === 'open' && c.triggerTime && !quote.includes(c.triggerTime)) return [];
     return knowers.filter(id => {
         if (current(id) || !graph.listCommitments({atFloor:floor,npcId:id}).some(r=>r.id===c.id)) return false;
-        const edge = fact && (graph.personas.has(id) ? graph.personaEvidenceAt(id,fact.id,floor) : graph.knowledgeAt(id,fact.id,floor));
+        const edge = fact && graph.knowledgeAt(id,fact.id,floor);
         let speakers = senders;
         if (edge?.sourceType === 'HEARSAY') {
             if (!current(edge.sourceNpc) && !(c.actorId && graph.resolvePersonaId(edge.sourceNpc,floor)===c.actorId)) return false;
@@ -276,13 +285,13 @@ function informed(graph, c, knowers, floor, quote, fact) {
             if (c.status === 'open' && c.triggerTime && !heard.includes(c.triggerTime)) return false;
         }
         return names(graph,id).some(n => {
-            const at = quote.indexOf(n);
+            const at = namePos(quote, n);
             if (at < 0) return false;
             const prefix = quote.slice(0,at), tail = quote.slice(at+n.length);
-            return speakers.some(s => (prefix.includes(s) &&
+            return speakers.some(s => (hasName(prefix, s) &&
                 (/(?:告诉|告知|转告|通知|转述给|\btold|\binformed|\bnotified)了?\s*$/iu.test(prefix) ||
                 (/(?:对|向|给)$/.test(prefix) && /^(?:说|讲|转述|发来)/.test(tail)))) ||
-                (tail.includes(s) && /^(?:从|听到|听见|收到)/.test(tail)));
+                (hasName(tail, s) && /^(?:从|听到|听见|收到)/.test(tail)));
         });
     });
 }

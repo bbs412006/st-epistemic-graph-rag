@@ -307,5 +307,5 @@ test('回填同一楼的主角与 NPC 时只核对一次档案，重跑不追加
     assert.equal(requests,1);
     assert.equal(g.facts.size,2);
     assert.equal(g.knowledgeEdges.get(speaker).size,1);
-    assert.equal(g.personas.get(g.activePersonaId).knowledge.size,0);
+    assert.equal(g.knowledgeEdges.get(g.activePersonaId)?.size||0,0);
 });

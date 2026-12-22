@@ -30,22 +30,22 @@ async function scene() {
 }
 const at = (g, a, b, floor) => g.getNpcRelationsAtFloor(a, floor)[b];
 
-test('手动图谱保留主角私有知情、同楼更正、反向关系及单向删除',async()=>{
+test('手动图谱保留主角知情、同楼更正、反向关系及单向删除',async()=>{
     const src = await scene(), id = src.activePersonaId;
     src.removeNpcRelation(id,npc,{source:'manual',floor:6});
     const json = exportGraphJson(src);
     assert.ok(!json.includes('boat.png'));
-    assert.equal(JSON.parse(json).events[0].grants.length,1);
+    assert.equal(JSON.parse(json).events[0].grants.length,2);
     const g = new Graph();
     for (let i=0;i<2;i++) {
         assert.deepEqual((await importGraphJson(json,g)).warnings,[]);
         assert.equal(g.activePersonaId,id);
         assert.equal(g.personaFloors.get(1),id);
-        assert.equal(g.npcs.size,1);
-        assert.equal(g.knowledgeEdges.has(id),false);
+        assert.equal(g.npcs.size,2);
+        assert.equal(g.knowledgeEdges.has(id),true);
         assert.equal(g.personaEvidenceAt(id,'letter',3),null);
         assert.equal(g.personaEvidenceAt(id,'letter',4).distortedContent,'在书架上。');
-        assert.equal(historyOf(g.personas.get(id).knowledge.get('letter')).length,2);
+        assert.equal(historyOf(g.knowledgeEdges.get(id).get('letter')).length,2);
         assert.equal(at(g,npc,id,3).trust,'');
         assert.equal(at(g,npc,id,6).trust,'偏低');
         assert.equal(at(g,id,npc,5).stance,'信赖');
@@ -62,6 +62,7 @@ test('手动图谱保留主角私有知情、同楼更正、反向关系及单�
 test('增量合并保留既有方向并同步改写重号事件、事实、约定、身份和证据引用',async()=>{
     const src = await scene();
     const g = new Graph();
+    g.registerNpc('林舟');
     const local = g.bindPersona({name1:'林舟'});
     g.bindPersona(person);
     assert.notEqual(src.activePersonaId,local.id);
@@ -75,7 +76,7 @@ test('增量合并保留既有方向并同步改写重号事件、事实、约�
     for (let n=0;n<2;n++) {
         assert.deepEqual((await importGraphJson(data,g)).warnings,[]);
         assert.deepEqual(data,original);
-        assert.equal(g.personas.size,1);
+        assert.equal([...g.npcs.values()].filter(p=>p.isProtagonist).length,1);
         assert.equal(g.personaFloors.get(1),local.id);
         assert.equal(g.events.size,2);
         assert.equal(g.facts.size,2);
@@ -91,7 +92,7 @@ test('增量合并保留既有方向并同步改写重号事件、事实、约�
         assert.equal(at(g,npc,local.id).stance,'戒备');
         assert.equal(at(g,npc,local.id).trust,'保留手改');
         assert.equal(g.npcs.get(npc).relations[local.id].revisions[0].next.evidenceFactId,fid);
-        assert.equal(g.personas.get(local.id).relations[npc].evidenceFactId,fid);
+        assert.equal(g.npcs.get(local.id).relations[npc].evidenceFactId,fid);
         assert.equal(g.commitments.size,2);
         const second = [...g.commitments.values()].find(c => c.factId===fid);
         assert.deepEqual(second.knowers,[local.id]);
@@ -101,11 +102,12 @@ test('增量合并保留既有方向并同步改写重号事件、事实、约�
 
 test('同名角色、不同头像和旧通用称呼保持可区分，不凭当前身份猜测旧数据',async()=>{
     const g = new Graph();
+    g.registerNpc('林舟');
     const a = g.bindPersona(person);
     const b = g.bindPersona({...person,user_avatar:'other.png'});
     const legacy = {npcs:[{name:npc,relations:{'玩家':{stance:'仅知有人'},'林舟':{stance:'认识同名者'}}},'林舟']};
     await importGraphJson(legacy,g);
-    assert.equal(g.personas.size,2);
+    assert.equal([...g.npcs.values()].filter(p=>p.isProtagonist).length,2);
     assert.ok(g.npcs.has('林舟'));
     assert.ok(!g.npcs.has('玩家'));
     assert.equal(at(g,npc,'林舟').stance,'认识同名者');
@@ -164,17 +166,20 @@ test('主角单独备份可恢复，错绑、跨候选覆盖和提前获知不�
     await importGraphJson(exportGraphJson(src),g);
     assert.equal(g.activePersonaId,self.id);
     const data = JSON.parse(exportGraphJson(await scene()));
-    const p = data.personas[0], key=p.avatarKey;
+    const p = data.npcs.find(n => n?.isProtagonist), pid = p.id || p.name, key = p.avatarKey;
     p.avatarKey='another';
     await assert.rejects(importGraphJson(data,g),/身份标识冲突/);
     assert.equal(g.facts.size,0);
     p.avatarKey=key;
-    p.knowledge = [{factId:'missing',sourceType:'WITNESS',learnedAtMsg:9},
-        {factId:'letter',sourceType:'WITNESS',learnedAtMsg:0,
-            history:[{factId:'unrelated',sourceType:'WITNESS',learnedAtMsg:3}]}];
+    data.events[0].grants = data.events[0].grants.filter(gr => gr.npcId !== pid);
+    data.events[0].grants.push(
+        {npcId:pid,factId:'missing',sourceType:'WITNESS',learnedAtMsg:9},
+        {npcId:pid,factId:'letter',sourceType:'WITNESS',learnedAtMsg:0}
+    );
     const {warnings} = await importGraphJson(data,g);
     assert.equal(warnings.length,2);
-    for (const warning of warnings) assert.ok(warning.startsWith('林舟 → '), warning);
+    assert.ok(warnings.some(w => w.includes('missing')));
+    assert.ok(warnings.some(w => w.startsWith('林舟 → letter')));
     assert.equal(g.personaKnowledgeAt(self.id).size,0);
     data.events[0].swipe=1;
     await assert.rejects(importGraphJson(data,g),/候选回复/);

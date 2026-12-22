@@ -11,7 +11,7 @@ function readVersion(v) {
     if (!validFloor(v?.floor) || !states.has(v.status) || !text(v.content,180)) return null;
     return {
         floor:v.floor, status:v.status, content:text(v.content,180),
-        ...(/^@user:[0-9a-f]{8}$/.test(v.actorId) && v.factId && text(v.quote,1200) && {actorId:v.actorId}),
+        ...(text(v.actorId,120) && v.factId && text(v.quote,1200) && {actorId:text(v.actorId,120)}),
         knowers:ids(v.knowers), withNpcs:ids(v.withNpcs),
         condition:text(v.condition,120), triggerTime:text(v.triggerTime,48),
         triggerLocation:text(v.triggerLocation,48), createdStoryTime:text(v.createdStoryTime,100),

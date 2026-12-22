@@ -159,12 +159,19 @@ export async function registerHostEvents() {
             eventSource.on(type, async () => {
                 const chatId = currentChatId();
                 if (!chatId || chatId !== storeState.activeGraphChatId) return;
+                let seedProtagId = '';
                 await enqueueGraphWrite(chatId,async () => {
                     const before = graph.graphVersion;
-                    bindCurrentPersona(getContext(),true);
+                    const person = bindCurrentPersona(getContext(),true);
+                    if (person?.id && !person.profile?.loreSeeded && !person.profile?.loreEntryHash && !person.profile?.loreStatus) {
+                        seedProtagId = person.id;
+                    }
                     if (graph.graphVersion !== before) await persistCurrentGraph(chatId);
                     refreshMemoryPanel();
                 });
+                if (seedProtagId && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
+                    enqueueNpcLoreProfileSync(chatId, [seedProtagId], null);
+                }
             });
         }
 
@@ -272,6 +279,10 @@ export async function registerHostEvents() {
                 let preloadedLore = null;
                 if (!pending && !msg.is_system && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
                     const inlineCandidates = peekInlineCandidateNpcs(messageText, messageIndex, ctx.chat);
+                    const protag = graph.activePersonaId ? graph.npcs.get(graph.activePersonaId) : null;
+                    if (protag && !protag.profile?.loreSeeded && !protag.profile?.loreEntryHash && !protag.profile?.loreStatus) {
+                        if (!inlineCandidates.includes(protag.id)) inlineCandidates.unshift(protag.id);
+                    }
                     if (inlineCandidates.length) {
                         try {
                             preloadedLore = await prepareTurnLoreSeeds(ctx, chatId, inlineCandidates, {
@@ -320,15 +331,20 @@ export async function registerHostEvents() {
                             continuing, replacing:replacing || opening
                         });
                         changed ||= revision.changed;
-                        const onNewNpcs = preloadedLore ? (ids => {
-                            for (const id of ids) {
-                                const r = applyLoreSeedToNpc(graph, id, preloadedLore, {
-                                    floor: messageIndex, recordRevision: true, chatId
-                                });
-                                if (r?.changed) changed = true;
-                                if (r?.applied && !r.hasStages && !r.needsLlm && (!r.partial || r.llmAttempted)) seededDone.add(id);
+                        const applySeed = id => {
+                            const r = applyLoreSeedToNpc(graph, id, preloadedLore, {
+                                floor: messageIndex, recordRevision: true, chatId
+                            });
+                            if (r?.changed) changed = true;
+                            if (r?.applied && !r.hasStages && !r.needsLlm && (!r.partial || r.llmAttempted)) seededDone.add(id);
+                        };
+                        if (preloadedLore && graph.activePersonaId) {
+                            const protag = graph.npcs.get(graph.activePersonaId);
+                            if (protag && !protag.profile?.loreSeeded && !protag.profile?.loreEntryHash && !protag.profile?.loreStatus) {
+                                applySeed(protag.id);
                             }
-                        }) : null;
+                        }
+                        const onNewNpcs = preloadedLore ? (ids => { for (const id of ids) applySeed(id); }) : null;
                         changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, {
                             canCommit, stamp: msgStamp, rawChat: liveCtx?.chat || ctx.chat, cardTitle: activeCardTitleForFilter(liveCtx || ctx),
                             keepVerifiedRecalls:continuing, report: markupReport, onNewNpcs

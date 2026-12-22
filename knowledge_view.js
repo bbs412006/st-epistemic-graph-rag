@@ -12,11 +12,10 @@ function edgeFields(edge) {
 }
 
 function evidence(graph, id, factId, floor, source) {
-    return graph.personas?.has(id) ? graph.personaEvidenceAt(id, factId, floor)
-        : graph._evidenceAt(id, factId, floor, source);
+    return graph._evidenceAt(id, factId, floor, source);
 }
 function stored(graph, id, factId) {
-    return (graph.personas?.get(id)?.knowledge ?? graph.knowledgeEdges.get(id))?.get(factId);
+    return graph.knowledgeEdges.get(id)?.get(factId);
 }
 
 export function knowledgeStatus(graph, npcId, fact, edge, floor = Infinity) {
@@ -80,16 +79,28 @@ export function knowledgeView(graph, {chatId='',maxFloor=0,asOf=null,log=null} =
         }
         return item;
     }
+    function orderedActiveNpcs() {
+        const active = Array.from(graph.npcs.values()).filter(n => !graph.isNpcArchived?.(n.id));
+        const list = [];
+        if (protagonist) {
+            const p = active.find(n => n.id === protagonist);
+            if (p) list.push({ id: p.id, name: p.name || p.id, isProtagonist: true });
+        }
+        for (const n of active) {
+            if (n.id === protagonist || n.isProtagonist) continue;
+            list.push({ id: n.id, name: n.name || n.id });
+        }
+        return list;
+    }
     function inspect(npcId,factId) {
         const f=graph.facts.get(factId);
-        if (!f || f.messageId > floor || (graph.personas?.has(npcId) && npcId !== protagonist)) return null;
+        if (!f || f.messageId > floor) return null;
         const fact=describe(f);
         if (!npcId) {
             const owners=[];
-            for (const n of graph.npcs.values()) {
-                if (graph.isNpcArchived?.(n.id)) continue;
+            for (const n of orderedActiveNpcs()) {
                 const c=cell(n.id,f);
-                if (c && !['revoked','forgotten','invalid','unknown'].includes(c.status)) owners.push({id:n.id,name:n.name||n.id});
+                if (c && !['revoked','forgotten','invalid','unknown'].includes(c.status)) owners.push({id:n.id,name:n.name});
             }
             return {chatId,maxFloor,asOf:latest?null:floor,fact,owners};
         }
@@ -101,7 +112,8 @@ export function knowledgeView(graph, {chatId='',maxFloor=0,asOf=null,log=null} =
         let id=npcId, edge=evidence(graph,npcId,f.id,floor);
         while (id && edge && edge.sourceType && !edge.forgotten && !fact.sourceDeleted && !seen.has(id)) {
             seen.add(id);
-            chain.unshift({npcId:id,...(graph.personas?.has(id) && {name:graph.personaLabel(id)}),...edgeFields(edge)});
+            const display = graph.npcs.get(id)?.name;
+            chain.unshift({npcId:id,...(display && display !== id && {name:display}),...edgeFields(edge)});
             id=edge.sourceNpc;
             if (!id) break;
             edge=evidence(graph,id,f.id,edge.learnedAtMsg,edge.verifiedSource);
@@ -110,9 +122,7 @@ export function knowledgeView(graph, {chatId='',maxFloor=0,asOf=null,log=null} =
         return {chatId,maxFloor,asOf:latest?null:floor,fact,cell:c,history,chain};
     }
     function page(limit, {onlySecret=false, offset=0, npcIds=[], query='', status='', sort='event'}={}) {
-        const allNpcs=Array.from(graph.npcs.values())
-            .filter(n => !graph.isNpcArchived?.(n.id))
-            .map(n=>({id:n.id,name:n.name||n.id}));
+        const allNpcs=orderedActiveNpcs();
         const ids=new Set(npcIds);
         const npcs=ids.size?allNpcs.filter(n=>ids.has(n.id)):allNpcs;
         const q=String(query).trim().toLowerCase();

@@ -38,7 +38,7 @@ async function inspect(browser, width) {
             ctx.chat[67].mes='<ta_zh>'+injury+'</ta_zh>';
             const facts=[{id:'hurt',content:injury,quote:injury,entities:['user'],state:{entity:'user',field:'伤势',value:'左手腕扭伤'}}];
             await g.ingestEvent({event:{id:'ev67',messageId:67,participants:[],floorStamp:floorStamp(ctx.chat[67])},facts});
-            g.projectPersonaChanges(facts,67,injury);
+            g.projectProfileChanges(facts,67,injury);
             window.storyCalls=[];
             const original=wandActions.inspectNpcDetails;
             if (wandActions.characterStory) throw Error('年表接口仍存在');
@@ -95,10 +95,11 @@ async function inspect(browser, width) {
         assert.equal(await drawer.locator('[data-wb=aliases]').inputValue(),'阿星, 星哥');
         assert.equal(await drawer.locator('[data-wb=abilities]').inputValue(),'辨音, 速记');
         await act('selectPersona');
-        assert.equal(await drawer.isVisible(),false);
-        await click('[data-role-field=health] > summary');
-        await click('[data-wb=personaProfile] [data-action=storySource][data-floor="67"]');
-        assert.match(await panel.locator('[data-wb=personaProfile] mark').innerText(),/左手腕扭伤/);
+        assert.equal(await drawer.isVisible(),true);
+        assert.match(await drawer.locator('[data-profile-field=health]').inputValue(),/左手腕扭伤/);
+        await click('[data-wb=profileHistoryBox] summary');
+        await click('[data-wb=profileHistory] [data-action=storySource][data-floor="67"]');
+        assert.match(await drawer.locator('mark').innerText(),/左手腕扭伤/);
         assert.deepEqual(errors,[]);
         console.log('PASS unified profile, moved aliases/abilities, zero placeholders, source privacy and role switches at '+width+'px');
     } finally { await page.close(); }

@@ -243,17 +243,18 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
         const lower = cleanName.toLowerCase();
         if (!cleanName || cleanName.length < 2 || GROUP_TERMS.has(lower) || isGenericTitleAlias(cleanName)) continue;
         if (filterCard && lower === filterCard) continue;
-        if (targetGraph.isPersonaReference?.(cleanName) || (!allowExcluded && targetGraph.findExcludedNpc?.(cleanName))) continue;
+        if (!allowExcluded && targetGraph.findExcludedNpc?.(cleanName)) continue;
         const resolved = targetGraph.resolveNpcId?.(cleanName) || cleanName;
-        if (targetGraph.npcs.has(resolved)) continue;
+        const existingNpc = targetGraph.npcs.get(resolved);
+        if (existingNpc && (!existingNpc.isProtagonist || existingNpc.profile?.loreSeeded || existingNpc.profile?.loreEntryHash || existingNpc.profile?.loreStatus)) continue;
         if (targetGraph.isContextualAlias?.(cleanName)) continue;
         const dedup = resolved.toLowerCase();
         if (seenKeys.has(dedup)) continue;
         seenKeys.add(dedup);
         candidates.push({
-            raw: cleanName,
+            raw: existingNpc?.name || cleanName,
             resolved,
-            aliases: []
+            aliases: existingNpc?.aliases || []
         });
     }
     if (!candidates.length) return null;
@@ -439,7 +440,7 @@ export function applyLocalLoreToNpc(targetGraph, ctx, npcId, entries, {
     if (!targetGraph || !ctx || !npcId || !Array.isArray(entries)) return 0;
     const resolved = targetGraph.npcs.has(npcId) ? npcId : targetGraph.resolveNpcId(npcId);
     const npc = targetGraph.npcs.get(resolved);
-    if (!npc || targetGraph.isNpcArchived?.(resolved) || targetGraph.findExcludedNpc?.(resolved) || targetGraph.isPersonaReference?.(resolved)) return 0;
+    if (!npc || targetGraph.isNpcArchived?.(resolved) || targetGraph.findExcludedNpc?.(resolved)) return 0;
     const { match, extracted, hasProfile, fromCardOnly } = extractLocalLoreSeed(
         ctx,
         npc.name || resolved,
@@ -740,7 +741,7 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
                         if (prose && !reviewTurn({ graph, event: turn, floor: floorIndex, prose, raw,
                             autoCommitments: getSettings().autoCommitments !== false }).gaps.length) {
                             delete turn.reviewPending;
-                            if (!turn.metadataOnly && evidence?.held > 0 && !graph.needsPersonaProse(floorIndex)) {
+                            if (!turn.metadataOnly && evidence?.held > 0) {
                                 const covered = [floorIndex];
                                 const prev = liveCtx.chat?.[floorIndex - 1];
                                 if (turn.userStamp && prev?.is_user && floorStamp(prev) === turn.userStamp) covered.unshift(floorIndex - 1);
@@ -810,6 +811,9 @@ export function recheckRecentProfiles() {
         const expectedProse = turnEvidence(rowData(ctx.chat[i]).text, i, filter).prose;
         buildState.profileBacklog.set(i,{source,ids,options:{expectedStamp:source.stamp,source,expectedProse,filter,refusedGrants:[]}});
     }
+    if (graph.activePersonaId && graph.npcs.has(graph.activePersonaId) && !seen.has(graph.activePersonaId)) {
+        enqueueNpcLoreProfileSync(ctx.chatId, [graph.activePersonaId], null);
+    }
     drainProfileBacklog();
 }
 
@@ -863,14 +867,16 @@ export async function supplementBackfillProfiles(target,ctx,{signal,check,setPro
     if (signal?.aborted) return stats;
     check();
     stats.incomplete=Boolean(entries.incomplete);
+    const loreUserName = String(ctx?.name1 || '').trim();
+    const loreCharName = loreCharNameFor(ctx);
     const inRoster=new Set(roster.map(p=>p.id));
     const settingOnly=[];
     for (const [id,npc] of target.npcs) {
         if (inRoster.has(id) || target.isNpcArchived(id) || target.findExcludedNpc(id) ||
-            target.isPersonaReference(id) || !npc?.name || npc.name.length<2) continue;
+            !npc?.name || npc.name.length<2) continue;
         const added=applyLocalLoreToNpc(target,ctx,id,entries,{floor:null,originEvent:null,recordRevision:false,allowAbilities:true});
         stats.local+=added;
-        const match=matchLoreEntriesForNpc(entries,npc.name,npc.aliases||[],{matchNames:true});
+        const match=matchLoreEntriesForNpc(entries,npc.name,npc.aliases||[],{matchNames:true,userName:loreUserName,charName:loreCharName});
         const settings=profileSettingSources(ctx,npc.name,match);
         if (settings.length) {
             settingOnly.push({id,name:npc.name,first:null,originEvent:null,samples:[],settings});
@@ -884,7 +890,7 @@ export async function supplementBackfillProfiles(target,ctx,{signal,check,setPro
     for(const person of allPeople) {
         const {id,name,first:floor,originEvent}=person;
         const npc=target.npcs.get(id);
-        const match=matchLoreEntriesForNpc(entries,name,npc?.aliases||[],{matchNames:true});
+        const match=matchLoreEntriesForNpc(entries,name,npc?.aliases||[],{matchNames:true,userName:loreUserName,charName:loreCharName});
         if (inRoster.has(id)) {
             stats.local+=applyLocalLoreToNpc(target,ctx,id,entries,{floor,originEvent,allowAbilities:true});
         }

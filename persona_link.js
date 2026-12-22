@@ -4,10 +4,18 @@ export { listNpcThreads };
 
 // Author views. Never use the whole graph, private Persona notes or real names as NPC prompts.
 export function currentRelations(graph,id) {
-    return graph.getNpcRelations(id).filter(r =>
-        !(graph.personas?.has(r.target) || r.target.startsWith('@user:')) || r.target === graph.activePersonaId)
-        .map(r => graph.personas.has(r.target) || graph.npcs.has(r.target)
-            ? r : {...r, targetLabel: plainPersonaName(r.target)});
+    return graph.getNpcRelations(id)
+        .filter(r => {
+            if (r.target.startsWith('@user:')) return false;
+            const npc = graph.npcs.get(r.target);
+            if (npc?.isProtagonist && graph.activePersonaId && r.target !== graph.activePersonaId) return false;
+            return true;
+        })
+        .map(r => {
+            const npc = graph.npcs.get(r.target);
+            if (npc) return npc.name && npc.name !== r.target ? {...r, targetLabel: npc.name} : r;
+            return {...r, targetLabel: plainPersonaName(r.target)};
+        });
 }
 
 // The profile is a filtered view. A routine observation still belongs in the
@@ -26,11 +34,9 @@ function specialKind(fact, edge, importantThreads) {
 
 export function personaDetails(graph, description = '', {specialOnly = false} = {}) {
     const id = graph.activePersonaId;
-    const persona = graph.personas.get(id);
+    const persona = id ? graph.npcs.get(id) : null;
     if (!persona) return null;
     const known = graph.listCommitments({npcId:id});
-    // Only the current Persona's own known outcomes belong in the collapsed
-    // history. Keep them out of the pending count and the memory list.
     const commitments = [], closedCommitments = [];
     for (const c of known) {
         if (specialOnly && !['open','partial','progress'].includes(c.status)) closedCommitments.push(c);
@@ -41,12 +47,12 @@ export function personaDetails(graph, description = '', {specialOnly = false} = 
     const threads = listNpcThreads(graph,id).filter(t=>t.status!=='resolved' && t.importance>=2);
     const importantThreads = new Set(threads.map(t=>t.factId));
     const memories = [];
-    for (const [factId, stored] of persona.knowledge) {
+    const edges = graph.knowledgeEdges.get(id) || new Map();
+    for (const [factId, stored] of edges) {
         const fact = graph.facts.get(factId);
         if (!fact || graph.isFactSourceDeleted(fact)) continue;
-        // Avoid walking routine testimony when only preparing the profile.
         if (specialOnly && !stored.history?.length && !specialKind(fact, stored, importantThreads)) continue;
-        const edge = graph.personaEvidenceAt(id, factId);
+        const edge = graph._evidenceAt(id, factId);
         if (!edge || edge.forgotten) continue;
         const status = graph.knowledgeStatus(id, fact, edge);
         const kind = specialKind(fact, edge, importantThreads);
@@ -62,7 +68,7 @@ export function personaDetails(graph, description = '', {specialOnly = false} = 
         });
     }
     memories.sort((a,b) => b.learnedAtMsg - a.learnedAtMsg || b.messageId - a.messageId || b.orderIndex - a.orderIndex);
-    return { id, name: graph.personaLabel(id), description, memories, commitments, ...(specialOnly && {closedCommitments}), threads, relations: currentRelations(graph,id) };
+    return { id, name: persona.name || id, description, memories, commitments, ...(specialOnly && {closedCommitments}), threads, relations: currentRelations(graph,id) };
 }
 
 // Connectivity is derived on demand. Never manufacture a reciprocal record or register an NPC
@@ -70,19 +76,20 @@ export function personaDetails(graph, description = '', {specialOnly = false} = 
 export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {
     const floor = asOf == null || asOf === '' ? null : Math.min(maxFloor,Math.max(0,Math.floor(Number(asOf)||0)));
     const centerId = floor == null ? graph.activePersonaId : graph.personaIdAtFloor(floor);
-    const center = centerId || '玩家';
-    const people = new Map([[center,{id:center, name:centerId ? graph.personaLabel(centerId) : '主角',kind:'persona'}]]);
+    const centerNpc = centerId ? graph.npcs.get(centerId) : null;
+    const center = centerNpc ? centerNpc.id : '玩家';
+    const people = new Map([[center,{id:center, name:centerNpc ? (centerNpc.name || centerNpc.id) : '主角',kind:'persona'}]]);
     for (const [id,n] of graph.npcs) {
-        if (id === center || graph.excludedNpcs.has(id) || graph.isNpcArchived?.(id)) continue;
+        if (id === center || n?.isProtagonist || graph.excludedNpcs.has(id) || graph.isNpcArchived?.(id)) continue;
         people.set(id, {id,name:n.name || id,kind:'npc'});
     }
     const relations = [];
     for (const from of [...people.keys()]) {
-        if (!centerId && from === center) continue;
+        if (!centerNpc && from === center) continue;
         const edges = graph.getNpcRelationsAtFloor(from, floor ?? Infinity);
         for (const [to,r] of Object.entries(edges)) {
-            if (!to || to === from || graph.excludedNpcs.has(to) || graph.isNpcArchived?.(to)) continue;
-            if (to !== center && (graph.personas.has(to) || to.startsWith('@user:'))) continue;
+            const toNpc = graph.npcs.get(to);
+            if (!to || to === from || to.startsWith('@user:') || (toNpc?.isProtagonist && to !== center) || graph.excludedNpcs.has(to) || graph.isNpcArchived?.(to)) continue;
             if (!people.has(to)) people.set(to,{id:to,name:plainPersonaName(to) || '待核对',kind:'unresolved'});
             relations.push({from,to,stance:r.stance,trust:r.trust,note:r.note,updatedAtMsg:r.updatedAtMsg});
         }

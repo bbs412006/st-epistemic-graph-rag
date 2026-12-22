@@ -72,10 +72,13 @@ function supportsFact(scope, quote, content) {
 function explicitRole(graph, npc, quote, type) {
     if (!direct(type)) return true;
     const names = [npc, graph.npcs.get(npc)?.name, ...graph.getUniqueAliasesForNpc(npc)];
+    if (graph.isProtagonistId?.(npc) && !names.includes('你')) names.push('你');
     return names.some(name => {
-        if (!name || !quote.includes(name)) return false;
-        const before = quote.slice(0, quote.indexOf(name));
-        const after = quote.slice(before.length + name.length).trimStart();
+        if (!name) return false;
+        const at = name === '你' ? quote.search(/你(?!们)/u) : quote.indexOf(name);
+        if (at < 0) return false;
+        const before = quote.slice(0, at);
+        const after = quote.slice(at + name.length).trimStart();
         if (type === 'WITNESS') return /^打开[^，。！？]{1,20}，亲眼(?:看见|读到)/u.test(after) || /^(?:亲眼|亲耳|清楚地|当场|也|终于|恰好)*(?:看见|看到|看清|目睹|听到|听见|听清|察觉|发现|认出|读到|saw\b|heard\b)/iu.test(after);
         if (/答应|承诺|约好|计划|提议|打算|准备|明天|将会/u.test(before)) return false;
         if (/(?:交给|还给|递给|交到|送给|递交给|转交给|交还给)了?$/u.test(before)) return true;
@@ -89,8 +92,13 @@ function actualSpeaker(graph, scene, npcId, quote, edge) {
     if (!from || from === npcId || !present(from, scene) || !edge.distortedContent) return false;
     const lead = quote.slice(0, quote.indexOf(edge.distortedContent));
     const names = [from, graph.npcs.get(from)?.name, ...graph.getUniqueAliasesForNpc(from)];
-    return names.some(name => name && lead.includes(name) && /^(?:对|向|给|跟|告诉|转告|通知|告知|提醒|警告|解释|说|骗|透露|told\b|informed\b)/iu
-        .test(lead.slice(lead.indexOf(name) + name.length).trimStart()));
+    if (graph.isProtagonistId?.(from) && !names.includes('你')) names.push('你');
+    return names.some(name => {
+        if (!name) return false;
+        const at = name === '你' ? lead.search(/你(?!们)/u) : lead.indexOf(name);
+        return at >= 0 && /^(?:对|向|给|跟|告诉|转告|通知|告知|提醒|警告|解释|说|骗|透露|told\b|informed\b)/iu
+            .test(lead.slice(at + name.length).trimStart());
+    });
 }
 
 function newFact(input, id, floor, scene, orderIndex, quote) {
@@ -217,9 +225,9 @@ export async function applyTurnPatch(graph, {
     for (const claim of grants) {
         const row = known.get(ref(claim?.factId));
         if (!row) continue;
-        const npcId = graph.resolveNpcId(text(claim.npcId), {contextNpcs:row.scene.participants});
+        const npcId = graph.resolvePersonaId(text(claim.npcId), floor) || graph.resolveNpcId(text(claim.npcId), {contextNpcs:row.scene.participants});
         const t = npcId && target(claim, npcId);
-        if (!t || graph.resolvePersonaId(npcId, floor) || graph.findExcludedNpc(npcId)) {
+        if (!t || graph.findExcludedNpc(npcId)) {
             result.refusedGrants++;
             continue;
         }
@@ -231,7 +239,7 @@ export async function applyTurnPatch(graph, {
         const edge = edgeFor(claim, fact);
         const onStage = present(npcId, scene);
         const namedHere = list(payload.present || payload.participants).some(name =>
-            graph.resolveNpcId(text(name), {contextNpcs:scene.participants}) === npcId);
+            (graph.resolvePersonaId(text(name), floor) || graph.resolveNpcId(text(name), {contextNpcs:scene.participants})) === npcId);
         if (fact.authorRevoked?.includes(npcId) || forgotten.get(npcId)(receipt, fact.content, floor) ||
             forgotten.get(npcId)(receipt, edge.distortedContent, floor) ||
             (!onStage && (!namedHere || !direct(claim.sourceType))) ||
@@ -272,7 +280,7 @@ export async function applyTurnPatch(graph, {
         const contextNpcs = list(t.scene.participants);
         const resolvePerson = value => {
             const person = graph.resolvePersonaId(value, floor);
-            if (person) return person === personaId ? person : '';
+            if (person) return person === personaId && graph.npcs.has(person) ? person : '';
             const npcId = graph.resolveNpcId(value, {contextNpcs});
             return graph.npcs.has(npcId) ? npcId : '';
         };

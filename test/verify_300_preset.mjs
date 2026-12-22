@@ -39,8 +39,8 @@ test('角色版 P36 将交接、身份及关系按人核实，保留档位、主
     assert.match(next, /身份揭晓.*独立.*秘密|身份揭晓.*独立.*isSecret/);
     assert.match(next, /aliases.*(?:假名|面具).*自述|(?:假名|面具).*自述.*aliases/);
     assert.match(next, /relations:.*stance.*trust.*note.*evidence.*factId/);
-    assert.match(next, /from为user.*用户.*明示/);
-    assert.match(next, /仅授NPC.*主角.*档案/);
+    assert.match(next, /逐项照录，主角亦同/);
+    assert.match(next, /主角与NPC同等建图授权（可用真名或user）/);
     assert.match(next, /commitments:.*reschedule.*inform.*knowers.*triggerItems/);
     assert.match(next, /逐场.*小总结.*查漏/);
 });

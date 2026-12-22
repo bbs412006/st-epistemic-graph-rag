@@ -2,14 +2,12 @@
 import {aliasSnapshot, updateAliasSources} from './alias_sources.js';
 import { retractProfileSources } from './role_profiles.js';
 import { addEvidence, cloneEvidence, removeEvidence, shiftEvidence } from './knowledge_history.js';
-import { removePersonaEvidence, restorePersonaEvidence, shiftPersonaEvidence, snapshotPersonaEvidence } from './persona_knowledge.js';
 import { feedbackSnapshot, removeFeedback, restoreFeedback } from './recall_feedback.js';
 import { hasOwn } from './graph_primitives.js';
 import { readRelation } from './relation_history.js';
 import { copyBeliefs, updateAllBeliefs } from './perspective_beliefs.js';
 import { receiptSnapshot } from './recall_counts.js';
 import { appendCommitment, normalizeCommitment, rebaseCommitment, snapshotCommitments } from './commitment_history.js';
-import { profileEdits } from './role_engine.js';
 
 
 /**
@@ -155,7 +153,6 @@ export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, 
             }
         }
     }
-    removePersonaEvidence(graph, removedFactIds, at => at === floorIndex);
     graph.messagePresence.delete(floorIndex);
     graph.coveredFloors.delete(floorIndex);
     for (const pIdx of pairedFloorsToClear) {
@@ -180,7 +177,6 @@ export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, 
         graph.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
     }
     for (const row of retainedReceipts) graph.verifiedRecalls.set(row.id, row);
-    if (!keepManualRelations) for (const p of graph.personas.values()) if (p.edits) p.edits=p.edits.filter(r=>r.floor!==floorIndex);
     graph.rollbackProfileAtFloor(floorIndex);
     graph.rollbackRelationsAtFloor(floorIndex, keepManualRelations);
     graph.rollbackCommitmentsAtFloor(floorIndex);
@@ -231,7 +227,6 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
             snapFacts.push([fId, { ...fact }]);
         }
     }
-    const personaEdges = snapshotPersonaEvidence(graph, floorIndex, snapFactIds);
     const snapEdges = [];
     for (const [npcId, npcEdges] of graph.knowledgeEdges) {
         for (const [fId, edge] of npcEdges) {
@@ -285,8 +280,6 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
         events: snapEvents,
         facts: snapFacts,
         edges: snapEdges,
-        profileEdits:[...graph.personas].flatMap(([id,p])=>(p.edits||[]).filter(r=>r.floor===floorIndex).map(r=>[id,r])),
-        ...(personaEdges.length && { personaEdges }),
         presence: snapPresence,
         ...(snapBeliefs.length && { beliefObservations: copyBeliefs(snapBeliefs) }),
         covered: snapCovered,
@@ -319,11 +312,6 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
     for (const [fId, fact] of targetSnap.facts) {
         graph.facts.set(fId, { ...fact });
     }
-    for (const [id,r] of targetSnap.profileEdits||[]) {
-        const actor=graph.personas.get(id);
-        if (actor) actor.edits=[...(actor.edits||[]),...profileEdits([r])].sort((a,b)=>a.floor-b.floor);
-    }
-    restorePersonaEvidence(graph, targetSnap.personaEdges);
     for (const [npcId, fId, edge] of targetSnap.edges) {
         const fact = graph.facts.get(fId);
         if (!fact || fact.authorRevoked?.includes(npcId) || !graph.ensureNpc(npcId)) continue;
@@ -492,9 +480,6 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
         }
         return next;
     };
-    shiftPersonaEvidence(graph, deletedIndex, removedFactIds);
-    for (const p of graph.personas.values()) if (p.edits)
-        p.edits=p.edits.filter(r=>r.floor!==deletedIndex).map(r=>({...r,floor:r.floor>deletedIndex?r.floor-1:r.floor}));
     graph.personaFloors = shiftMapKeys(graph.personaFloors);
     graph._personaCache = null;
     graph.messagePresence = shiftMapKeys(graph.messagePresence);
@@ -580,7 +565,6 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
             ...(nextCoveredPairs ? { coveredPairs: nextCoveredPairs } : {}),
             ...(nextProfileOps ? { profileOps: nextProfileOps } : {}),
             ...(nextRelationOps ? { relationOps: nextRelationOps } : {}),
-            ...(snap.profileEdits && {profileEdits:snap.profileEdits.map(([id,r])=>[id,{...r,floor:shiftIdx(r.floor)}])}),
             ...(snap.contributions && {contributions:snap.contributions.map(([k,r])=>[k,{...r,floor:shiftIdx(r.floor)}])}),
             ...(snap.verifiedRecalls && { verifiedRecalls:snap.verifiedRecalls.map(r=>({...r, floor:shiftIdx(r.floor)})) }),
             ...(snap.commitmentReminders && {commitmentReminders:snap.commitmentReminders.map(r=>({...r,floor:shiftIdx(r.floor)}))}),
@@ -653,8 +637,6 @@ export function truncateFromFloor(graph, minFloor) {
             }
         }
     }
-    removePersonaEvidence(graph, removedFactIds, at => at >= minFloor);
-    for (const p of graph.personas.values()) if (p.edits) p.edits=p.edits.filter(r=>r.floor<minFloor);
     for (const at of graph.personaFloors.keys()) if (at >= minFloor) graph.personaFloors.delete(at);
     graph._personaCache = null;
     for (const k of [...graph.messagePresence.keys()]) {
@@ -668,8 +650,6 @@ export function truncateFromFloor(graph, minFloor) {
             graph.swipeBranches.delete(floor);
         } else {
             for (const branch of branches.values()) {
-                if (branch.personaEdges) branch.personaEdges = branch.personaEdges.map(([id, fid, edge]) =>
-                    [id, fid, removeEvidence(edge, at => at >= minFloor)]).filter(([, , edge]) => edge);
                 branch.edges = (branch.edges || []).map(([npcId, id, edge]) =>
                     [npcId, id, removeEvidence(edge, at => at >= minFloor)]).filter(([, , edge]) => edge);
             }

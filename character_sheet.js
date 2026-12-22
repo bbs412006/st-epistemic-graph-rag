@@ -17,8 +17,7 @@ const blocked = (graph, f) => !f || f.manual || f.authorRevoked?.length || f.aut
 // An older fact may lack a state tag. Only reconstruct a literal named
 // handoff; never count a request or a reference to someone else's item.
 function itemState(graph,line) {
-    const recipient=who=>graph.npcs.get(who)?.name===who && !graph.findExcludedNpc(who) &&
-        !graph.isPersonaReference(who) && !isDisguise(who);
+    const recipient=who=>graph.npcs.get(who)?.name===who && !graph.findExcludedNpc(who) && !isDisguise(who);
     const held=/^([\p{L}·]{2,16}?)(?:亲手|已经|已)?(?:拿到|接过|取得|领回|持有|保管|取走|归还|交还|交出|丢失|遗失)(?:了)?([\p{L}\d·]{2,24})[。！.]?$/u.exec(line);
     const transfer=/^([\p{L}·]{2,16}?)(?:把|将)([\p{L}\d·]{2,24}?)(?:交给|还给|借给|递给|交还给|转交给)([\p{L}·]{2,16})[。！.]?$/u.exec(line);
     if (!held && !transfer) return;
@@ -34,20 +33,25 @@ export function sheetEvidence(graph, f, quote, prose) {
     if (blocked(graph,f) || f.identityQuote || typeof quote!=='string' || !quote || quote.length>180 ||
         hidden.test(quote) || /[<>“”「」『』"\n；;]/u.test(quote)) return;
     const endOnly=!f.state && /辞去|卸任|辞任|不再担任/u.test(quote);
+    const plainRole=!f.state && /(?:接任|担任|就任|被任命为|升任|正式加入)/u.test(quote);
     const line=roleClause(quote);
-    if (!f.state && !endOnly) {
+    if (!f.state && !endOnly && !plainRole) {
         const state=itemState(graph,line);
         if (!state) return;
         f={...f,state};
     }
-    const name=endOnly?[...graph.npcs.values()].find(n=>line.startsWith(n.name))?.name:f.state.entity;
+    const name=(endOnly || plainRole)
+        ? ([...graph.npcs.values()].find(n=>line.startsWith(n.name))?.name ||
+            (/^你(?!们)/u.test(line) ? (graph.npcs.get(graph.personaIdAtFloor?.(f.messageId) || graph.activePersonaId)?.name || '') : ''))
+        : f.state.entity;
     if (!name) return;
-    const npcId=graph.npcs.has(name)?name:graph.resolveNpcId(name);
+    const npcId=graph.resolvePersonaId?.(name,f.messageId) || (graph.npcs.has(name)?name:graph.resolveNpcId(name));
     const npc=graph.npcs.get(npcId);
-    if (npc && (npc.name!==name || graph.findExcludedNpc(name) ||
-        graph.resolvePersonaId(name,f.messageId) || graph.personas.get(graph.personaIdAtFloor(f.messageId))?.name===name)) return;
-    if (!npc && graph.resolvePersonaId(name,f.messageId)) return;
-    if (npc && (!line.startsWith(name) || /[，,：:]/u.test(line))) return;
+    const isProtagAlias=npc && graph.isProtagonistId?.(npcId) && graph.resolvePersonaId?.(name,f.messageId)===npcId;
+    if (npc && ((npc.name!==name && !isProtagAlias) || graph.findExcludedNpc(npcId))) return;
+    const isProtagSecondPerson=npc && graph.isProtagonistId?.(npcId) && /^你(?!们)/u.test(line);
+    if (npc && !isProtagSecondPerson && (!line.startsWith(npc.name) || /[，,：:]/u.test(line))) return;
+    if (npc && isProtagSecondPerson && /[，,：:]/u.test(line)) return;
     const change=characterChange(graph,f,f.messageId,prose,{quote},npc?npcId:'');
     if (endOnly && !change?.ended) return;
     if (isDisguise(name) && ['identity','role','affiliation'].includes(change?.field)) return;
@@ -114,17 +118,7 @@ function profileRows(graph,id,limit) {
     return out;
 }
 
-function personaRows(graph,id,limit) {
-    const {entries,history}=graph.personaProfile(id,limit);
-    return entries.filter(r=>r.value).map(r=>{
-        const evidence=!r.locked && history.find(c=>c.floor===r.floor &&
-            (c.field===r.key || (r.key==='items' && c.item)));
-        return {label:r.label,value:r.value,floor:r.floor,quote:evidence?.quote||''};
-    });
-}
-
 export function characterSheet(graph,id,floor=Infinity) {
-    if (graph.personas.has(id)) return personaRows(graph,id,floor);
     if (!graph.npcs.has(id) || graph.findExcludedNpc(id)) return [];
     const rows=profileRows(graph,id,floor);
     const locks=new Set(graph.getNpcProfileAtFloor(id,floor).protectedFields);
@@ -213,7 +207,13 @@ export function characterProfile(graph,id,floor=Infinity) {
         fields.status=base.status.split(/[；;]/u).filter(v=>!injuryPart(v) &&
             !injuries.some(r=>r.value===v)).join('；');
     }
-    if (!base.protectedFields.includes('role') && base.role && base.role===fields.identity) fields.role='';
+    if (!base.protectedFields.includes('role') && base.role) {
+        const roleRows=[...byKind('role'),...byKind('office')];
+        if (!roleRows.some(r=>r.value===base.role)) {
+            fields.role=roleRows.map(r=>r.value).join('；');
+        }
+    }
+    if (!base.protectedFields.includes('role') && fields.role && fields.role===fields.identity) fields.role='';
     const shown=new Set([fields.role??base.role,base.appearance,base.publicTraits,fields.status??base.status,
         fields.identity,fields.affiliation, ...byKind('status').map(r=>r.value)]);
     const details=rows.filter(r=>!['identity','affiliation','health','holder','status'].includes(r.field) &&

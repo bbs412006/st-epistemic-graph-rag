@@ -1,7 +1,6 @@
 // Validate and index events and their associated evidence.
 import { identityProof, identityNotes, isDisguise, canObserveIdentity } from './character_identity.js';
 import { GROUP_TERMS, normalizeFactAbilities, normalizeNarrativeFields, parseEntityRoleAnnotations } from './graph_primitives.js';
-import { isPersonaReference } from './persona_identity.js';
 import { narratorFields } from './narrator_memory.js';
 import { stateKey } from './role_engine.js';
 
@@ -112,7 +111,7 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
     // not justify creating an anonymous speaker.
     const sourceAt = i => Array.isArray(options.identityProse) ? options.identityProse[i] : options.identityProse;
     const canTrack = id => {
-        if (!id || isPersonaReference(graph,id)) return false;
+        if (!id) return false;
         if (graph.npcs.has(id) || !graph.isContextualAlias(id)) return true;
         if (!isDisguise(id) || !expandedParticipants?.includes(id) || event.backfill?.book) return false;
         return validFacts.some(({raw}) => raw.content.includes(id) &&
@@ -122,21 +121,21 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
     const explicitTracking = Array.isArray(event.trackedNpcs);
     const tracked = explicitTracking ? new Set(event.trackedNpcs.filter(n=>typeof n==='string'&&n.trim()&&!GROUP_TERMS.has(n.trim().toLowerCase())).map(n=>graph.resolveNpcId(n, { contextNpcs: expandedParticipants })).filter(canTrack)) : null;
     // 兜底保护：若模型照抄模板留空 trackedNpcs:[] 却给出了明确的角色 grants，自动将已获授权的非泛称具名角色纳入 tracked，
-    // 避免新登场角色的整批授权被静默过滤成 0 边孤儿事实（仍严格拦截已排除角色、主角与通用泛称）
+    // 避免新登场角色的整批授权被静默过滤成 0 边孤儿事实（仍严格拦截已排除角色与通用泛称）
     if (explicitTracking && tracked.size === 0 && epistemicGrants.length > 0) {
         for (const g of epistemicGrants) {
             if (!g || typeof g.npcId !== 'string' || !g.npcId.trim()) continue;
             const cleanName = g.npcId.trim();
             if (GROUP_TERMS.has(cleanName.toLowerCase()) || graph.findExcludedNpc(cleanName)) continue;
             const resolved = graph.resolveNpcId(cleanName, { contextNpcs: expandedParticipants });
-            if (!resolved || isPersonaReference(graph, resolved) || graph.findExcludedNpc(resolved)) continue;
+            if (!resolved || graph.findExcludedNpc(resolved)) continue;
             if (!canTrack(resolved)) continue;
             tracked.add(resolved);
         }
     }
     const priorNpcs = options.onNewNpcs ? new Set(graph.npcs.keys()) : null;
     if (tracked) {
-        eventRecord.trackedNpcs = [...tracked].filter(id => !isPersonaReference(graph, id));
+        eventRecord.trackedNpcs = [...tracked];
         for (const id of tracked) graph.ensureNpc(id);
     }
     for (const [i,scene] of (scenes.length ? scenes : [eventRecord]).entries()) {

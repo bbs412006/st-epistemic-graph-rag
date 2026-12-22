@@ -16,6 +16,7 @@ import { npcGrantVerifier } from './backfill_evidence.js';
 import { floorStamp, rowData } from './floor_source.js';
 import { includesQuote } from './quote_match.js';
 import { applyCommitmentChanges } from './commitment_extraction.js';
+import { reservedPersonaId } from './persona_identity.js';
 
 // Check the original response before filling in omitted presence or merging
 // continuations. P29 explicitly asks for all four arrays on a quiet turn.
@@ -46,8 +47,14 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     const row = rawChat?.[messageId];
     if (row?.is_user || (options.canCommit && !options.canCommit())) return false;
     const protagonistId = targetGraph.personaIdAtFloor?.(messageId);
-    const protagonist = targetGraph.personas?.get(protagonistId);
+    const protagonist = protagonistId ? targetGraph.npcs?.get(protagonistId) : null;
     const asPersona = name => targetGraph.resolvePersonaId?.(name, messageId);
+    const normalizeRoleName = name => {
+        if (typeof name !== 'string' || !name.trim()) return '';
+        const persona = asPersona(name);
+        if (persona) return persona;
+        return reservedPersonaId(name) ? '' : name.trim();
+    };
     // Filter only after resolving all local IDs and checking the selected
     // prose. Continue and legacy operations may refer back across segments.
     const single=options.personaParts?.[0];
@@ -84,17 +91,25 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     }
     const routed=payload!==original;
     const slots=routed ? new Map(original.facts.map((f,i)=>[f,i])) : null;
-    const requestedGrants=Array.isArray(payload.grants) ? payload.grants : [];
-    const rawGrants=requestedGrants.filter(g=>!asPersona(g?.npcId));
-    const oldPersonaOnly = (payload.personaGrants?.length || requestedGrants.length>rawGrants.length) &&
-        !payload.facts?.length && !payload.commitments?.length && !rawGrants.length;
-    if (payload.personaGrants!==undefined || requestedGrants.length!==rawGrants.length) {
-        payload={...payload};
+    const legacyPersonaGrants = Array.isArray(payload.personaGrants) && protagonistId
+        ? payload.personaGrants.filter(g => g && typeof g === 'object').map(g => ({ ...g, npcId: g.npcId || protagonistId }))
+        : [];
+    const requestedGrants = [
+        ...(Array.isArray(payload.grants) ? payload.grants : []),
+        ...legacyPersonaGrants
+    ];
+    const rawGrants = requestedGrants.map(g => {
+        if (!g || typeof g !== 'object') return g;
+        const resolved = normalizeRoleName(g.npcId);
+        return resolved && resolved !== g.npcId ? { ...g, npcId: resolved } : g;
+    });
+    if (payload.personaGrants !== undefined) {
+        payload = { ...payload };
         delete payload.personaGrants;
-        if (Array.isArray(payload.grants)) payload.grants=rawGrants;
+        if (legacyPersonaGrants.length) payload.grants = rawGrants;
     }
     const rawFacts = Array.isArray(payload.facts) ? payload.facts : [];
-    const noNewFacts = (!oldPersonaOnly || payload.noNewFacts===true) && !options.partialDelta && !options.truncated &&
+    const noNewFacts = !options.partialDelta && !options.truncated &&
         (options.personaParts && !routed ? options.personaParts.every(part => confirmsNoNewFacts(part.payload)) :
             confirmsNoNewFacts(payload, options.silent));
     const reviewFilter = noNewFacts ? options.reviewFilter ??
@@ -135,7 +150,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         ...(Array.isArray(payload.present) ? payload.present : []),
         ...(Array.isArray(payload.participants) ? payload.participants : []),
         ...(Array.isArray(payload.trackedNpcs) ? payload.trackedNpcs : [])
-    ].filter(n => typeof n === 'string' && n.trim() && !asPersona(n));
+    ].map(normalizeRoleName).filter(Boolean);
     for (const [i,part] of (options.personaParts || [{payload,prose:sourceText}]).entries()) {
         const changes = collectCommitments && part.payload?.commitments;
         const hasChanges = Array.isArray(changes) && changes.length;
@@ -147,17 +162,18 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
                 ...turnRoster,
                 ...(Array.isArray(part.payload?.present) ? part.payload.present : []),
                 ...(Array.isArray(part.payload?.participants) ? part.payload.participants : [])
-            ].filter(n => typeof n === 'string' && n.trim() && !asPersona(n));
+            ].map(normalizeRoleName).filter(Boolean);
             verifyGrant[i] = npcGrantVerifier(prose, targetGraph, partRoster);
         }
     }
     const factByRef = new Map(usableFacts.map(f => [String(f.id ?? '').trim(), f]));
     const conflicts = new Map();
     for (const [i, g] of rawGrants.entries()) {
-        if (!g || typeof g !== 'object' || asPersona(g.npcId)) continue;
+        if (!g || typeof g !== 'object') continue;
+        if (!normalizeRoleName(g.npcId)) continue;
         const ref = String(g.factId ?? '').trim();
         const fact = factByRef.get(ref) || targetGraph.resolveFactRef(ref);
-        const issue = verifyGrant[segments ? g.segmentIndex : 0](g, fact);
+        const issue = verifyGrant[segments ? g.segmentIndex : 0]?.(g, fact);
         if (issue) conflicts.set(i, {npcId:g.npcId, factId:ref, issue});
     }
     const player = pairedPlayer(rawChat?.[messageId - 1]);
@@ -319,16 +335,24 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     const rawUserPresent = Array.isArray(payload.userPresent || payload.userMsgPresent)
         ? (payload.userPresent || payload.userMsgPresent)
         : null;
-    const keepNpc = name => typeof name === 'string' && name.trim() && !asPersona(name);
+    const keepNpc = name => Boolean(normalizeRoleName(name));
     const hasRealOtherNpc = rawParticipants.some(p => keepNpc(p) && !isFilteredCardTitle(p))
         || normalizedGrants.some(g => keepNpc(g?.npcId) && !isFilteredCardTitle(g.npcId));
-    const cleanedParticipants = rawParticipants.filter(p => keepNpc(p) && (!hasRealOtherNpc || !isFilteredCardTitle(p)));
-    const cleanedUserPresent = rawUserPresent?.filter(p => keepNpc(p) && (!hasRealOtherNpc || !isFilteredCardTitle(p))) ?? null;
-    const cleanedGrants = normalizedGrants.filter(g => !asPersona(g.npcId) && (!hasRealOtherNpc || !isFilteredCardTitle(g.npcId)));
+    const cleanedParticipants = [...new Set(rawParticipants.map(normalizeRoleName).filter(p => p && (!hasRealOtherNpc || !isFilteredCardTitle(p))))];
+    const cleanedUserPresent = rawUserPresent
+        ? [...new Set(rawUserPresent.map(normalizeRoleName).filter(p => p && (!hasRealOtherNpc || !isFilteredCardTitle(p))))]
+        : null;
+    const cleanedGrants = normalizedGrants
+        .filter(g => keepNpc(g.npcId) && (!hasRealOtherNpc || !isFilteredCardTitle(g.npcId)))
+        .map(g => {
+            const normalized = normalizeRoleName(g.npcId);
+            return normalized && normalized !== g.npcId ? { ...g, npcId: normalized } : g;
+        });
 
     if (!segments?.length && !options.partialDelta && sourceText && cleanedGrants.length) {
         const evidence=turnEvidence(sourceText,messageId).prose;
         const facts=new Map(normalizedFacts.map(f=>[f.id,f]));
+        const normalizedTracked = Array.isArray(payload.trackedNpcs) ? payload.trackedNpcs.map(normalizeRoleName).filter(Boolean) : null;
         for (const grant of cleanedGrants) {
             const fact=facts.get(grant.factId);
             if (!fact) continue;
@@ -341,9 +365,10 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             // Correct an empty roster only for an independently verified
             // actor on this floor. A witness can never bootstrap presence.
             if (!rawParticipants.length && grant.sourceType==='ACTOR' &&
-                Array.isArray(payload.trackedNpcs) && payload.trackedNpcs.includes(grant.npcId) &&
-                grant.quote===fact.content && soloAction(targetGraph,fact,grant.npcId,evidence) &&
-                !cleanedParticipants.includes(grant.npcId)) cleanedParticipants.push(grant.npcId);
+                !cleanedParticipants.includes(grant.npcId) && (
+                    (normalizedTracked?.includes(grant.npcId) && grant.quote===fact.content && soloAction(targetGraph,fact,grant.npcId,evidence)) ||
+                    (grant.npcId===protagonistId && grant.quote && grant.quote===fact.content && !conflicts.size && evidence.includes(grant.quote))
+                )) cleanedParticipants.push(grant.npcId);
         }
     }
 
@@ -358,7 +383,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             ...(presetCalendar && { presetCalendar: true }),
             location: payload.location || '',
             participants: cleanedParticipants,
-            ...(Array.isArray(payload.trackedNpcs) && {trackedNpcs:payload.trackedNpcs.filter(n=>keepNpc(n) && !isFilteredCardTitle(n))}),
+            ...(Array.isArray(payload.trackedNpcs) && {trackedNpcs:[...new Set(payload.trackedNpcs.map(normalizeRoleName).filter(n=>n && !isFilteredCardTitle(n)))]}),
             summary: payload.summary || '',
             floorStamp: options.stamp ?? null,
             inlineStamp: inlineSignature(sourceText),
@@ -381,7 +406,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         identityProse,
         segments: segments?.map(s => ({
             ...s,
-            participants: s.participants.filter(p => keepNpc(p) && !isFilteredCardTitle(p))
+            participants: [...new Set(s.participants.map(normalizeRoleName).filter(p => p && !isFilteredCardTitle(p)))]
         })),
         // Interactive turns commit source evidence before contacting embeddings.
         skipEmbedding,
@@ -431,7 +456,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             if (!targetGraph.npcs.has(resolvedOwner)) continue;
             const list = Array.isArray(rawAliasVal) ? rawAliasVal : (typeof rawAliasVal === 'string' ? [rawAliasVal] : []);
             for (const rawAlias of list) {
-                if (typeof rawAlias !== 'string' || !rawAlias.trim() || isFilteredCardTitle(rawAlias) || asPersona(rawAlias)) continue;
+                if (typeof rawAlias !== 'string' || !rawAlias.trim() || isFilteredCardTitle(rawAlias) || reservedPersonaId(rawAlias)) continue;
                 const res = targetGraph.recordAliasCandidate(resolvedOwner, rawAlias.trim(), messageId, { prose:identityProse });
                 if (res?.status === 'promoted') promotedAliases.push({ npcId: resolvedOwner, alias: res.alias });
             }
@@ -441,7 +466,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     if (adapter.allowBeliefs) for (const part of silentParts) {
         if (!part.payload.beliefs?.length) continue;
         const present=part.payload.present || part.payload.participants;
-        const participants=Array.isArray(present) ? present.filter(name=>cleanedParticipants.includes(name))
+        const participants=Array.isArray(present) ? present.map(normalizeRoleName).filter(name=>cleanedParticipants.includes(name))
             .map(name=>targetGraph.resolveNpcId(name,{contextNpcs:deltaContext})) : [];
         const beliefs=applyStoryBeliefs(targetGraph,part.payload.beliefs,{
             floor:messageId,participants,prose:part.evidence,idMap,sceneId:eventId
@@ -459,19 +484,13 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         const resolvePerson = name => {
             if (!name || isFilteredCardTitle(name)) return '';
             const key = asPersona(name) || targetGraph.resolveNpcId(name,{contextNpcs});
-            return key && (key===protagonistId || targetGraph.npcs.has(key)) ? key : '';
+            return key && targetGraph.npcs.has(key) ? key : '';
         };
         const factIds = ids ? new Map([...ids].map(([k,v])=>[k,idMap.get(v) || v])) : idMap;
         commitmentUpdatedCount += applyCommitmentChanges(targetGraph,changes,{
             floor:messageId,storyTime:segments?.[i]?.timestamp || eventStoryTime || commitmentAnchor(options.personaParts?.[i]?.prose || sourceText),
             contextNpcs,resolvePerson,prose,factIds,source:'realtime',report:options.report
         });
-    }
-    if (protagonist && targetGraph.needsPersonaProse?.(messageId)) {
-        for (const idx of coveredPairFloors) targetGraph.coveredFloors.delete(idx);
-        const saved=events.get(eventId);
-        saved.coverageComplete=false;
-        saved.coveredPairFloors=[];
     }
     if (profileProse && normalizedFacts.length && !options.partialDelta && !segments?.length) {
         const local=targetGraph.reconcileAttribution(() => profileProse, { floor: messageId, audit: false });
@@ -578,7 +597,13 @@ export function joinTurnDeltas(parts,segments,presence,presetCalendar) {
             }
             if (id) ids.set(id, next);
         }
-        for (const g of Array.isArray(p.grants) ? p.grants : []) {
+        const segmentGrants = [
+            ...(Array.isArray(p.grants) ? p.grants : []),
+            ...(Array.isArray(p.personaGrants)
+                ? p.personaGrants.filter(g => g && typeof g === 'object').map(g => ({ ...g, npcId: g.npcId || 'user' }))
+                : [])
+        ];
+        for (const g of segmentGrants) {
             if (!g) continue;
             const factId = ids.get(String(g.factId)) ?? g.factId;
             combined.grants.push({ ...g, factId, segmentIndex: i,

@@ -73,11 +73,10 @@ function partyMatch(cmt, resolvedNpc, present, scene, query, activePersonaId, pe
     for (const raw of Array.isArray(cmt.withNpcs) ? cmt.withNpcs : []) {
         const person = typeof raw === 'string' ? raw.trim() : '';
         if (!person || person === resolvedNpc) continue;
-        const isPersona = person === activePersonaId;
+        const isPersona = Boolean(activePersonaId && person === activePersonaId);
         if (!isPersona && person.startsWith('@user:')) continue;
-        // Do not expose a hidden Persona name in a reason, even if it occurred
-        // verbatim in the user's message.
-        const labels = isPersona ? [...(Array.isArray(personaNames) ? personaNames : []), '主角', '玩家'] : [person];
+        const labels = isPersona ? [...new Set([person, ...(Array.isArray(personaNames) ? personaNames : []), '主角', '玩家'])] : [person];
+        const displayName = isPersona ? (personaNames?.[0] || person) : person;
         for (const label of labels) {
             const name = clean(label);
             if (!name) continue;
@@ -91,7 +90,7 @@ function partyMatch(cmt, resolvedNpc, present, scene, query, activePersonaId, pe
                 if (at < 0 || /缺席|已离开|没来|没到|未到|未出现|还在外地/.test(part)) return false;
                 return /^(?:刚刚?|已经|又|终于)?(?:来访|到场|现身|出现|走进|进来|来了|回来了|到了)/.test(part.slice(at + name.length)) ||
                     /(?:见到|碰到|遇到|遇见|碰见|见到了|遇见了)$/.test(part.slice(0, at));
-            })) return { name: isPersona ? '主角' : person, mentioned };
+            })) return { name: displayName, mentioned };
         }
     }
     return { name: '', mentioned };
@@ -181,10 +180,11 @@ export function matchProactiveCommitments(commitmentsMap, {
 /**
  * 格式化某角色的单向主观关系列表（仅展示该角色自己的主观判断，严禁跨角色共享）。
  */
-export function selectSubjectiveRelations(relationsObj, { presentNpcs = [], queryText = '', maxCount = 4 } = {}) {
+export function selectSubjectiveRelations(relationsObj, { presentNpcs = [], queryText = '', maxCount = 4, priorityTargets = [] } = {}) {
     if (!relationsObj || typeof relationsObj !== 'object') return [];
     const qLower = String(queryText || '').toLowerCase();
     const presentSet = new Set((Array.isArray(presentNpcs) ? presentNpcs : []).map(n => String(n || '').trim()));
+    const prioritySet = new Set((Array.isArray(priorityTargets) ? priorityTargets : []).map(n => String(n || '').trim()).filter(Boolean));
     const list = [];
     for (const [target, rel] of Object.entries(relationsObj)) {
         if (!target || target.startsWith('@user:') || !rel || typeof rel !== 'object') continue;
@@ -192,7 +192,7 @@ export function selectSubjectiveRelations(relationsObj, { presentNpcs = [], quer
         let priority = 0;
         if (presentSet.has(target)) priority += 3;
         if (target.length >= 2 && qLower.includes(target.toLowerCase())) priority += 2;
-        if (/^(?:玩家|主角|\{\{user\}\}|\{user\}|user)$/i.test(target)) priority += 1.5;
+        if (prioritySet.has(target) || /^(?:玩家|主角|\{\{user\}\}|\{user\}|user)$/i.test(target)) priority += 1.5;
         list.push({ target, ...rel, priority });
     }
     list.sort((a, b) => (b.priority - a.priority) || ((b.updatedAtMsg ?? -1) - (a.updatedAtMsg ?? -1)));

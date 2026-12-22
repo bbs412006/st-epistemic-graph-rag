@@ -33,7 +33,7 @@ async function pair(kind='index') {
     if (kind==='index' || kind==='both') local.personaFloors.push([3,local.activePersonaId]);
     if (kind==='both') local._floorStamps=rows.map(floorStamp);
     if (kind==='fact') remote.graph.facts[0][1].content=other;
-    if (kind==='grant') remote.graph.knowledgeEdges[0][1][0][1].forgotten=true;
+    if (kind==='grant') remote.graph.knowledgeEdges.find(([k])=>k===npc)[1][0][1].forgotten=true;
     if (kind!=='plain') Object.assign(local.facts[0][1],{embedding:new Float32Array([1,2,3]),embeddingSpace:'model'});
     return {local,remote,rows};
 }
@@ -120,7 +120,7 @@ test('不自动替换旧楼身份、隐匿改文、推断未知头像，或按�
         (l,r)=>{r.updatedAt++;},
         (l,r)=>{r.graph.npcs[0][1].name='新名字';},
         (l,r)=>{l.facts[0][1].content=other;},
-        (l,r)=>{r.graph.knowledgeEdges[0][1][0][1].forgotten=true;},
+        (l,r)=>{r.graph.knowledgeEdges.find(([k])=>k===npc)[1][0][1].forgotten=true;},
         (l,r)=>{r.graph._floorStamps[1]='伪造';},
         (l,r)=>{r.graph.personaFloors.push([3,null]);}
     ]) {

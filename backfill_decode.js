@@ -9,6 +9,7 @@ import { extractJsonPayload } from './model_json.js';
 import { normalizeStoryTime } from './graph_primitives.js';
 import { rawPartProse, archiveEvidenceLocator, quoteMatches, sourcePersona, npcGrantVerifier, explicitlyUnheard } from './backfill_evidence.js';
 import { normalizeNarrative } from './narrative_threads.js';
+import { reservedPersonaId } from './persona_identity.js';
 
 function parseItemSourceIndex(item) {
     const rawIdx = item?.source ?? item?.sourceIndex ?? item?.index;
@@ -196,8 +197,30 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             });
         }
         const persona = sourcePersona(graph, s);
-        const isPlayer = name => Boolean(graph?.personas?.size && graph.resolvePersonaId(name, s.refs[0][0]));
-        const participants = rawParticipants.filter(n => typeof n === 'string' && n.trim() && !isPlayer(n) && quoteMatches(s.text, n));
+        const personaId = persona?.id || '';
+        const normalizeRole = name => {
+            if (typeof name !== 'string' || !name.trim()) return '';
+            const trimmed = name.trim();
+            const pId = graph?.resolvePersonaId?.(trimmed, s.refs[0][0]);
+            if (pId) return pId;
+            return reservedPersonaId(trimmed) ? '' : trimmed;
+        };
+        const matchesSourceRole = (haystack, name, allowFirstPerson = false) => {
+            if (quoteMatches(haystack, name)) return true;
+            if (persona && name === personaId) {
+                const protagNames = [persona.name, ...(persona.aliases || [])].filter(Boolean);
+                if (protagNames.some(n => quoteMatches(haystack, n))) return true;
+                const nonDialogue = String(haystack || '').replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu, ' ');
+                if (/(?:你(?!们)|\byou\b)/iu.test(nonDialogue)) return true;
+                if (allowFirstPerson && /(?:我(?!们)|\bI\b)/u.test(haystack)) return true;
+            }
+            return false;
+        };
+        const participants = [...new Set(rawParticipants.map(normalizeRole).filter(n => n && matchesSourceRole(s.text, n, true)))];
+        const legacyPersonaGrants = Array.isArray(item.personaGrants) && personaId
+            ? item.personaGrants.filter(g => g && typeof g === 'object').map(g => ({ ...g, npcId: g.npcId || personaId, _fromPersonaGrants: true }))
+            : [];
+        const allGrants = [...rawGrants, ...legacyPersonaGrants];
         const rejectedFactIds = new Set();
         const grants = [];
         const grantFacts = new Map(facts.map(f => [f.id, f]));
@@ -207,16 +230,18 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             if (ids.has(key)) rejectedFactIds.add(ids.get(key));
             skippedGrants++;
         };
-        for (const g of rawGrants) {
-            if (isPlayer(g?.npcId)) continue;
-            const grantFactKey = normalizeLocalFactId(g?.factId);
-            if (!ids.has(grantFactKey) || typeof g?.npcId !== 'string' || !g.npcId.trim() ||
-                typeof g.quote !== 'string' || !g.quote.trim() ||
-                (!['ACTOR', 'WITNESS'].includes(g.sourceType) && !quoteMatches(g.quote, g.npcId))) {
+        for (const rawGrant of allGrants) {
+            const grantFactKey = normalizeLocalFactId(rawGrant?.factId);
+            const grantNpc = normalizeRole(rawGrant?.npcId);
+            if (!ids.has(grantFactKey) || !grantNpc ||
+                typeof rawGrant?.quote !== 'string' || !rawGrant.quote.trim() ||
+                (!['ACTOR', 'WITNESS'].includes(rawGrant.sourceType) && !matchesSourceRole(rawGrant.quote, grantNpc, false))) {
                 rejectGrant(grantFactKey);
-                warnings.push(`source ${i}: skipped grant for ${g?.npcId || '?'} (unmatched quote or npcId)`);
+                warnings.push(`source ${i}: skipped grant for ${rawGrant?.npcId || '?'} (unmatched quote or npcId)`);
                 continue;
             }
+            const grantSourceNpc = rawGrant.sourceNpc ? (normalizeRole(rawGrant.sourceNpc) || rawGrant.sourceNpc) : rawGrant.sourceNpc;
+            const g = { ...rawGrant, npcId: grantNpc, sourceNpc: grantSourceNpc };
             const fact = grantFacts.get(ids.get(grantFactKey));
             let issue = verifyGrant(g, fact);
             // A summary may reproduce the promise but embellish who saw it.
@@ -238,19 +263,24 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 warnings.push(`source ${i}: skipped grant with unsupported sourceType ${g.sourceType}`);
                 continue;
             }
+            const listenerNames = persona && g.npcId === personaId ? [g.npcId, persona.name, ...(persona.aliases || []), '你'] : [g.npcId];
             if (['HEARSAY', 'RUMOR_FALSE'].includes(g.sourceType) && (
-                !g.sourceNpc || !quoteMatches(g.quote, g.sourceNpc) ||
+                !g.sourceNpc || !matchesSourceRole(g.quote, g.sourceNpc, false) ||
                 !g.distortedContent?.trim() || !quoteMatches(g.quote, g.distortedContent) ||
-                explicitlyUnheard(g.quote, [g.npcId], g.distortedContent)
+                explicitlyUnheard(g.quote, listenerNames, g.distortedContent)
             )) {
                 rejectGrant(grantFactKey);
                 warnings.push(`source ${i}: skipped ${g.sourceType} grant for ${g.npcId} (missing teller or distortedContent)`);
                 continue;
             }
             if (['WITNESS', 'ACTOR'].includes(g.sourceType) && !participants.includes(g.npcId)) {
-                rejectGrant(grantFactKey);
-                warnings.push(`source ${i}: skipped ${g.sourceType} grant for ${g.npcId} (not in participants)`);
-                continue;
+                if (rawGrant._fromPersonaGrants && g.npcId === personaId && matchesSourceRole(s.text, personaId, true)) {
+                    participants.push(personaId);
+                } else {
+                    rejectGrant(grantFactKey);
+                    warnings.push(`source ${i}: skipped ${g.sourceType} grant for ${g.npcId} (not in participants)`);
+                    continue;
+                }
             }
             const basisFactIds = (Array.isArray(g.basisFactIds) ? g.basisFactIds : []).map(id => {
                 const key = normalizeLocalFactId(id);
@@ -278,12 +308,12 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const aliasSuggestions = [];
         if (item.aliases && typeof item.aliases === 'object' && !Array.isArray(item.aliases)) {
             for (const [npcKey, rawList] of Object.entries(item.aliases)) {
-                const cleanNpc = String(npcKey || '').trim();
-                if (!cleanNpc || isPlayer(cleanNpc)) continue;
+                const cleanNpc = normalizeRole(npcKey);
+                if (!cleanNpc) continue;
                 const list = Array.isArray(rawList) ? rawList : (typeof rawList === 'string' ? [rawList] : []);
                 for (const rawAlias of list) {
                     const cleanAlias = String(rawAlias || '').trim();
-                    if (cleanAlias.length >= 2 && cleanAlias.length <= 40 && !isPlayer(cleanAlias) && quoteMatches(s.text, cleanAlias)) {
+                    if (cleanAlias.length >= 2 && cleanAlias.length <= 40 && !reservedPersonaId(cleanAlias) && quoteMatches(s.text, cleanAlias)) {
                         aliasSuggestions.push({ npcId: cleanNpc, alias: cleanAlias });
                     }
                 }
@@ -305,13 +335,13 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 ...(itemTime ? { timestamp: itemTime } : {}),
                 ...(presetCalendar && { presetCalendar: true }),
                 participants,
-                ...(Array.isArray(item.trackedNpcs) && {trackedNpcs:item.trackedNpcs.filter(n=>typeof n==='string'&&n.trim()&&!isPlayer(n)&&quoteMatches(s.text,n))}),
+                ...(Array.isArray(item.trackedNpcs) && {trackedNpcs:[...new Set(item.trackedNpcs.map(normalizeRole).filter(n=>n && matchesSourceRole(s.text, n, true)))]}),
                 backfill: {
                     stamp: s.stamp,
                     ...(rejectedFactIds.size && { rejectedFactIds: [...rejectedFactIds] }),
                     refs: s.refs,
                     book: s.book,
-                    ...(!s.book && item.noNewFacts === true && !item.facts.length && !rawGrants.length &&
+                    ...(!s.book && item.noNewFacts === true && !item.facts.length && !allGrants.length &&
                         [item.commitments].every(list => list === undefined ||
                             (Array.isArray(list) && !list.length)) && { noNewFacts: true }),
                     ...(Array.isArray(s.contributingBatches) && s.contributingBatches.length ? { contributingBatches: [...s.contributingBatches] } : {})
@@ -321,7 +351,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             epistemicGrants: grants,
             ...roles,
             ...(profiles.length && {profilePatches:profiles,
-                profileOnlyReply:item.noNewFacts!==false && !item.facts.length && !rawGrants.length &&
+                profileOnlyReply:item.noNewFacts!==false && !item.facts.length && !allGrants.length &&
                     !item.commitments?.length && !item.incompleteExtraction && !item.partialDelta}),
             ...(commitmentChanges.length && { commitmentChanges }),
             ...(aliasSuggestions.length ? { aliasSuggestions } : {}),

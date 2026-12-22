@@ -17,7 +17,7 @@ function sentence(prose, quote) {
 }
 function active(graph, id, roster) {
     return typeof id==='string' && id.length >= 2 && roster.includes(id) && graph.npcs.has(id) && !graph.archivedNpcs.has(id) &&
-        !graph.findExcludedNpc(id) && !graph.isPersonaReference(id) && !graph.isContextualAlias(id) &&
+        !graph.findExcludedNpc(id) && !graph.isContextualAlias(id) &&
         graph.resolveNpcId(id) === id;
 }
 

@@ -73,16 +73,16 @@ export async function writeRelation(from, to, patch, stamp) {
     return enqueueGraphWrite(chatId, async () => {
         const live = getContext();
         bindCurrentPersona(live);
-        if (archiveState.backfillJob || expected !== relationStamp(live) || (!graph.npcs.has(from) && from !== graph.activePersonaId)) return false;
+        if (archiveState.backfillJob || expected !== relationStamp(live) || !graph.npcs.has(from)) return false;
         const resolved = graph.resolveRelationTarget(to);
-        if (!resolved || (graph.personas.has(resolved) && resolved !== graph.activePersonaId)) return false;
+        if (!resolved) return false;
         const floor = Math.max(0, (live.chat?.length || 0) - 1);
         const opts = {floor,source:'manual',recordRevision:true};
         const result = patch == null ? {changed:graph.removeNpcRelation(from,to,opts)}
             : graph.updateNpcRelation(from,to,patch,opts);
         if (!result.changed) return Boolean(result.npcId);
         await persistCurrentGraph(chatId);
-        const label = id => graph.personas.has(id) ? graph.personaLabel(id) : id;
+        const label = id => graph.npcs.get(id)?.name || id;
         recordMemoryOp(chatId, {opType:'relation',title:'主观关系 · '+label(from)+' → '+label(result.target || to),
             summary:patch == null ? '已删除单向关系' : [patch.stance,patch.trust,patch.note].filter(Boolean).join(' / ') || '已更新单向关系'});
         uiHooks.updateStatus();
@@ -130,13 +130,21 @@ export function buildInspectorState(legacyVectorCount) {
     const curInvalidated = archiveState.invalidatedTransamBatches.filter(b => b.chatId === cid);
     const curTokenBreakdown = promptState.lastTokenBreakdown?.chatId === cid ? promptState.lastTokenBreakdown : null;
     const protagonist = bindCurrentPersona(ctx);
+    const activeProtag = protagonist && graph.npcs.has(protagonist.id) && !graph.isNpcArchived?.(protagonist.id) ? protagonist : null;
     const counts = roleMemoryCounts(cid);
+    const activeList = Array.from(graph.npcs.values()).filter(n => !graph.isNpcArchived?.(n.id));
+    const orderedNpcs = [];
+    if (activeProtag) orderedNpcs.push(activeProtag);
+    for (const n of activeList) {
+        if ((activeProtag && n.id === activeProtag.id) || n.isProtagonist) continue;
+        orderedNpcs.push(n);
+    }
 
     return {
         chatId: cid,
         graphVersion: graph.graphVersion,
         upgradeCopy:Boolean(cid && cid===storeState.upgradeCopyChat),
-        persona: protagonist ? {id:protagonist.id,name:protagonist.name} : null,
+        persona: activeProtag ? {id:activeProtag.id,name:activeProtag.name || activeProtag.id,memoryCount:counts.get(activeProtag.id) || 0} : null,
         roleFloor: (rawChat?.length || 0) - 1,
         activeSpeaker: resolveActiveNpc(),
         workflow: {
@@ -158,9 +166,10 @@ export function buildInspectorState(legacyVectorCount) {
                 aliases: n.aliases || []
             })),
         archivedNpcCount: graph.archivedNpcs?.size || 0,
-        npcs: Array.from(graph.npcs.values()).filter(n => !graph.isNpcArchived?.(n.id)).map(n => ({
+        npcs: Array.from(orderedNpcs, n => ({
             id: n.id,
-            name: n.name,
+            name: n.name || n.id,
+            ...(n.isProtagonist || (activeProtag && n.id === activeProtag.id) ? { isProtagonist: true } : {}),
             memoryCount: counts.get(n.id) || 0,
             hasAliasCandidates: Object.values(n.aliasCandidates || {}).some(c => c?.count || c?.floors?.length),
             // Candidate-only edits need not bump the retrieval graph revision.

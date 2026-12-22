@@ -1,7 +1,6 @@
 import { retractLoreStage } from './role_profiles.js';
 // Explicit author corrections, manual evidence and deduplication.
 import { EDGE_PRIORITY, addEvidence, historyOf, rebuildKnowledge } from './knowledge_history.js';
-import { redirectPersonaEvidence } from './persona_knowledge.js';
 import { mapReceipts, updateReceipts } from './recall_counts.js';
 import { updateAllBeliefs } from './perspective_beliefs.js';
 import { reconcileRejectedPairs } from './floor_evidence.js';
@@ -353,7 +352,6 @@ export function resolveAuditDuplicate(graph, keepFactId, dropFactId) {
             }
         }
     }
-    redirectPersonaEvidence(graph, drop.id, keep.id);
     // The retained duplicate is now the source of every affected version.
     const receiptMerge = {fact: id => id === drop.id ? keep.id : id};
     updateReceipts(graph, receiptMerge);

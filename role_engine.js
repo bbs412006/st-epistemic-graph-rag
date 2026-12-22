@@ -32,18 +32,22 @@ function injury(s) {
     return match?.[0]===field+value ? match : null;
 }
 const slot=s=>injury(s)?'health':kind(s);
-const names=(g,id)=>[g.personas.get(id)?.name,...(g.personas.get(id)?.aliases||[])].filter(n=>n&&!g.npcs.has(n));
+const names=(g,id)=>{
+    const npc=g.npcs.get(id);
+    if (!npc) return [];
+    return [...new Set([npc.name,npc.id,...(npc.aliases||[])].filter(Boolean))];
+};
 function subject(g,value,floor) {
-    const id=g.resolvePersonaId(value,floor);
-    if (id && id===g.personaIdAtFloor(floor)) return id;
+    const id=g.resolvePersonaId?.(value,floor);
+    if (id && id===g.personaIdAtFloor?.(floor)) return id;
     return null;
 }
 export function stateKey(g,s,floor) {
     const entity=clean(s?.entity), field=clean(s?.field).toLowerCase();
     if (!entity || !field) return '';
     const id=subject(g,entity,floor);
-    if (!id && (generic.test(entity) || g.personas.has(entity) || g.resolvePersonaId(entity,floor))) return '';
-    const who=id || g.resolveNpcId(entity) || entity;
+    if (!id && generic.test(entity) && g.activePersonaId) return '';
+    const who=id || g.resolveNpcId(entity,{floor}) || entity;
     const part=injury(s)?.[1]?.replace('脚踝','踝');
     if ((part || slot(s)==='health' || /伤势|骨折|痊愈|扭伤|康复/.test(field+s.value)) && /未|没有|并非|尚未|可能|疑似|似乎|假装|并不|据说|听说|猜测/.test(s.value)) return '';
     const key=part?'health:'+part:sheetSlot(slot(s)||field,clean(s.value),'',field);
@@ -53,7 +57,7 @@ export function stateKey(g,s,floor) {
 }
 
 export function personaFact(g,f) {
-    if (!g.personas.size || !f) return false;
+    if (!g.activePersonaId || !f) return false;
     const at=f.messageId;
     return Boolean(f.roleChange || f.personaAction || [f.state?.entity,...(f.entities||[])].some(n=>n &&
         (generic.test(n)||subject(g,n,at))));
@@ -78,7 +82,7 @@ function namedRoleEnd(tail) {
 // This predicate is deliberately stricter than identification for display.
 // Never allow a claimed model field or an unverified summary to update a card.
 export function characterChange(g,f,floor,prose,raw,npcId='') {
-    const id=npcId||g.personaIdAtFloor(floor);
+    const id=npcId||g.personaIdAtFloor?.(floor);
     if (!f || f.sourceDeleted || f.isFalseRumor || f.inferenceTarget || f.subtle ||
         f.authorOriginalContent || g._isUnnumberedFlashback(f) || g.isFactSourceDeleted(f)) return;
     const quote=clean(raw?.quote) || (prose.includes(f.content)?f.content:clean(f.anchor));
@@ -93,7 +97,8 @@ export function characterChange(g,f,floor,prose,raw,npcId='') {
         /猜测|传闻|建议|请求|命令|下令|假扮|委托|据传|险些|差点|拒绝|未曾|不肯|禁止|当初|昔日|多年前|[「『"<>]/u.test(sentence) ||
         /(?:不|未|没)(?:曾|再|有|会|能)?(?:痊愈|康复|愈合|骨折|扭伤|受伤|脱臼)/u.test(q)) return;
     const s=f.state, injuryLine=q.match(physical);
-    const self=npcId ? [g.npcs.get(npcId)?.name] : [...names(g,id),'你'];
+    const isProtag=Boolean(id && g.isProtagonistId?.(id));
+    const self=npcId ? (isProtag ? [...names(g,id),'你'] : [g.npcs.get(npcId)?.name]) : [...names(g,id),'你'];
     const owners=self.filter(n=>n && q.startsWith(n) && !q.startsWith(n+'们'));
     let field=slot(s), value=clean(s?.value), detail='';
     if (objectFields.has(field) || field==='items') {
@@ -101,22 +106,24 @@ export function characterChange(g,f,floor,prose,raw,npcId='') {
     }
     if (objectFields.has(field)) {
         const item=clean(s.entity);
-        if (!item || subject(g,item,floor) || g.npcs.has(item) || !q.includes(item) || !value) return;
-        const person=subject(g,value,floor);
-        if (person ? ![...names(g,id),'你'].some(n=>q.includes(n)) : !q.includes(value)) return;
+        if (!item || g.npcs.has(item) || !q.includes(item) || !value) return;
+        const resolvedVal=subject(g,value,floor) || g.resolveNpcId(value,{floor});
+        const person=g.npcs.has(resolvedVal) ? resolvedVal : null;
+        const valLabels=person ? (g.isProtagonistId?.(person) ? [...names(g,person),'你'] : names(g,person)) : [value];
+        if (!valLabels.some(n=>q.includes(n))) return;
         // Seeing both parties' names in a transfer does not identify the
         // recipient. An ambiguous item or a contradictory target cannot
         // change the inventory, even if the model supplied a state value.
         if (prose.split(/[。！？\n]/u).some(line=>line.includes(item) && /同名|一模一样|两把|另一把|第二把/u.test(line))) return;
         if (field==='holder') {
-            const recipients=person ? [...names(g,id),'你'] : [value];
+            const recipients=valLabels;
             const transfer=/(?:交还给?|交给|递给|还给|归还给?|借给|转交给?|递到|交到)([^，。！\n]+)/u.exec(q);
             if (transfer && !transfer[1].startsWith(item)) {
                 if (!recipients.some(n=>transfer[1].startsWith(n) && /^(?:的?(?:手里|手中|掌心))?$/u.test(transfer[1].slice(n.length)))) return;
             } else if (!recipients.some(n=>q.startsWith(n) && /持有|接过|拿到|保管|带走|取走|收下|收到|领回/u.test(q.slice(n.length)))) return;
         }
         if (field==='owner') {
-            const holders=person ? [...names(g,id),'你'] : [value];
+            const holders=valLabels;
             if (!holders.some(n=>['属于','赠予','转让给','归属','物主是','所有者是'].some(v=>q.includes(v+n)) ||
                 q.includes(n+'所有') || q.includes(n+'是'+item+'的物主') || q.includes(n+'拥有'+item))) return;
         }
@@ -124,7 +131,10 @@ export function characterChange(g,f,floor,prose,raw,npcId='') {
         return {item,field,value:person||value,quote,at};
     }
     if (!id || !owners.length) return;
-    if (s && (npcId ? s.entity!==owners[0] : subject(g,s.entity,floor)!==id)) return;
+    if (s) {
+        const stateOwner=subject(g,s.entity,floor) || g.resolveNpcId(s.entity,{floor});
+        if (stateOwner!==id) return;
+    }
     const tail=q.slice(owners[0].length).trim();
     const ended=namedRoleEnd(tail);
     if (ended && (!field || field==='role')) return {id,field:'role',detail:'office',value:ended,ended:true,quote,at};
@@ -160,24 +170,8 @@ export function characterChange(g,f,floor,prose,raw,npcId='') {
     return {id,field,detail,value,quote,at};
 }
 
-export function projectPersonaChanges(g,rawFacts,floor,prose) {
-    if (!g.personas.size || !prose) return 0;
-    let count=0;
-    for (const row of rawFacts) {
-        const f=g.facts.get(row.id);
-        if (!f || f.messageId!==floor) continue;
-        const q=clean(row.quote)||clean(f.content);
-        const id=g.personaIdAtFloor(floor);
-        if (id && !f.personaAction && q && prose.includes(q) && !uncertain.test(q) &&
-            [...names(g,id),'你'].some(n=>q.startsWith(n)&&!q.startsWith(n+'们')) &&
-            (personaFact(g,f) || f.isSecret || q.includes(f.content))) f.personaAction=id;
-        const c=id && characterChange(g,f,floor,prose,row);
-        if (!c || JSON.stringify(c)===JSON.stringify(f.roleChange)) continue;
-        f.roleChange=c;
-        count++;
-    }
-    if (count) g.graphVersion++;
-    return count;
+export function projectPersonaChanges() {
+    return 0;
 }
 
 export function profileEdits(raw) {
@@ -186,12 +180,17 @@ export function profileEdits(raw) {
         ({floor,key,value:value===null?null:value.trim().slice(0,500)}));
 }
 export function editProfile(g,id,key,value,floor) {
-    const actor=g.personas.get(id);
-    const edit=profileEdits([{floor,key,value}])[0];
-    if (!actor || !edit || id!==g.activePersonaId) return false;
-    actor.edits=[...(actor.edits||[]).filter(r=>r.key!==key || r.floor!==floor),edit].sort((a,b)=>a.floor-b.floor);
-    g.graphVersion++;
-    return true;
+    const resolved=g.resolveNpcId(id);
+    if (!resolved || !g.npcs.has(resolved) || !Object.hasOwn(labels,key)) return false;
+    if (key==='ability') {
+        const list=value===null ? [] : String(value).split(/[；;、,，]/u).map(s=>s.trim()).filter(Boolean);
+        g.setAbilities?.(resolved,list);
+        return true;
+    }
+    if (value===null) {
+        return Boolean(g.updateNpcProfile?.(resolved,{},{floor,source:'manual',unlockFields:[key],recordRevision:false})?.changed);
+    }
+    return Boolean(g.updateNpcProfile?.(resolved,{[key]:value},{floor,source:'manual',recordRevision:true})?.changed);
 }
 
 export function asItemHolder(change) {
@@ -201,69 +200,35 @@ export function asItemHolder(change) {
 }
 
 export function readProfile(g,id,asOf=Infinity) {
-    const current=new Map(), history=[], pending=new Set(), previousBySlot=new Map();
-    const candidates=[];
-    for (const f of g.facts.values()) {
-        let c=f.roleChange;
-        if (!c && f.sheetProof && kind(f.state)==='items' && g.npcs.has(f.state.entity) &&
-            !f.isSecret && !f.manual && !f.authorRevoked?.length) {
-            // An NPC taking this item can also end the user's possession.
-            // Do not mark the underlying event as a Persona fact.
-            c=asItemHolder(characterChange(g,f,f.messageId,f.sheetProof,{quote:f.sheetProof},f.state.entity));
-            if (c) c={...c,id:undefined};
-        }
-        if (!c || (c.id!==id && !c.item) || f.messageId>asOf || g.isFactSourceDeleted(f) || f.authorOriginalContent ||
-            typeof c.value!=='string' || typeof c.quote!=='string' || (c.id && c.id!==g.personaIdAtFloor(f.messageId))) continue;
-        candidates.push(c===f.roleChange ? f : {...f,roleChange:c});
+    const resolved=g.resolveNpcId(id);
+    if (!resolved || !g.npcs.has(resolved)) {
+        return {entries:Object.entries(labels).map(([key,label])=>({key,label,value:'',locked:false,waiting:false,floor:null})),history:[]};
     }
-    candidates.sort((a,b)=>g._compareStoryTimes(a,b)||a.messageId-b.messageId||
-        a.roleChange.at-b.roleChange.at||a.orderIndex-b.orderIndex);
-    for (const f of candidates) {
-        // Older producers describe inventory on the person, newer ones on
-        // the object. Compare both under the same holder slot, never owner.
-        const c=asItemHolder(f.roleChange);
-        const slot = ['role','appearance'].includes(c.field) ? c.detail||sheetSlot(c.field,c.value,c.quote) : c.detail||c.item||'';
-        const key=JSON.stringify([c.field,slot]);
-        const r={...c,floor:f.messageId,ref:f.shortId||f.id};
-        const previous=current.get(key);
-        if (c.ended) {
-            // Only end the named appointment. A departure from a different
-            // post must not clear the current occupation.
-            const ended=[...current].find(([k,row])=>row.field===c.field && row.value===c.value);
-            if (ended) { current.delete(ended[0]); pending.delete(ended[0]); history.push(r); }
-            continue;
-        }
-        if (c.releasedBy && previous?.value!==c.releasedBy) continue;
-        if (previous?.floor===r.floor && previous.at===r.at && previous.value!==r.value) {
-            pending.add(key);
-            const stable=previousBySlot.get(key);
-            if (stable) current.set(key,stable);
-            else current.set(key,{...r,value:'',floor:null});
-            continue;
-        }
-        if (previous?.value===r.value) continue;
-        pending.delete(key);
-        previousBySlot.set(key,previous);
-        current.set(key,r);
-        if (c.id===id || (c.item && (c.value===id||previous?.value===id))) history.push(r);
-    }
+    const structured=g.getStructuredNpcProfile?.(resolved,asOf);
+    const base=g.getNpcProfileAtFloor?.(resolved,asOf) || {};
+    const hist=g.getNpcProfileHistory?.(resolved)?.changes || [];
     const entries=Object.entries(labels).map(([key,label])=>{
-        const values=[];
-        let waiting=false;
-        for (const [slot,r] of current) {
-            if (r.item) {
-                if (key!=='items'||r.value!==id||!['holder','owner'].includes(r.field)) continue;
-                values.push({...r,value:r.item+(r.field==='holder'?'（持有）':'（所有）')});
-            } else if (r.field===key) values.push(r);
-            else continue;
-            waiting ||= pending.has(slot);
+        if (key==='ability') {
+            const val=(g.npcs.get(resolved)?.abilities || []).join('；');
+            return {key,label,value:val,locked:false,waiting:false,floor:null};
         }
-        const edit=g.personas.get(id)?.edits?.findLast(x=>x.floor<=asOf && x.key===key);
-        const locked=typeof edit?.value==='string';
-        return {key,label,value:locked?edit.value:values.map(r=>r.value).join('；'),locked,waiting,
-            floor:locked?edit.floor:values.length?Math.max(...values.map(v=>v.floor)):null};
+        const locked=Boolean(base.protectedFields?.includes(key));
+        const latest=hist.find(r=>r.key===key && (r.floor??-1)<=asOf);
+        if (key==='items' && !locked && Array.isArray(structured?.inventory)) {
+            const parts=[];
+            for (const item of structured.inventory) {
+                if (item.held) parts.push(`${item.name}（持有）`);
+                if (item.owned) parts.push(`${item.name}（所有）`);
+            }
+            return {key,label,value:parts.join('；'),locked,waiting:false,floor:latest?.floor ?? null};
+        }
+        const val=structured?.fields?.[key] ?? base[key] ?? '';
+        return {key,label,value:val,locked,waiting:false,floor:latest?.floor ?? null};
     });
-    return {entries,history:history.reverse()};
+    const history=hist.filter(r=>(r.floor??-1)<=asOf).map(r=>({
+        id:resolved,field:r.key,value:r.value,floor:r.floor,quote:r.quote||'',ref:r.factId||''
+    }));
+    return {entries,history};
 }
 
 // Rebuild only links supported by a stable subject and an unambiguous chronology.

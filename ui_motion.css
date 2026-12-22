@@ -66,7 +66,6 @@
     }
     #eg-memory-panel :is(.egm-fold-summary .egm-section-title,.egm-log-prompt-details > summary,
         [data-tabpanel=settings] summary,[data-state=apiToggleBtn])::after,
-    #eg-memory-panel .egm-persona-floor > summary::before,
     #eg-memory-panel :is(.egm-follow-closed,.egm-log-details,.egm-log-context,
         .egm-logs-grading,[data-state=matrixCompare]) > summary > .egm-ico:last-child,
     #eg-memory-panel .egm-follow-closed > summary > .egm-ico:first-child {

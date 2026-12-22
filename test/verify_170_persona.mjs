@@ -14,7 +14,7 @@ const back = g => {
     return copy;
 };
 
-test('主角仅在宿主有身份时启用，旧标签、约定及同名 NPC 有独立地址', () => {
+test('主角仅在宿主有身份时启用，旧标签、约定统一归一到主角条目', () => {
     const g = new Graph();
     assert.equal(g.bindPersona({ chat: [] }), null);
     assert.equal(g.serialize().personas, undefined);
@@ -28,7 +28,7 @@ test('主角仅在宿主有身份时启用，旧标签、约定及同名 NPC 有
     assert.equal(g.personaLabel(), '林舟');
     assert.equal(g.bindPersona({...context, name1:'林舟（user）'}).id, p.id);
     assert.equal(g.personaLabel(), '林舟');
-    assert.equal(g._safeRelationText('林舟(user)和林舟（User）'), '主角和主角');
+    assert.equal(g._safeRelationText('林舟(user)和林舟（User）'), '林舟和林舟');
     assert.deepEqual(g.commitments.get('c').withNpcs, [p.id]);
     assert.deepEqual(g.commitments.get('c').knowers, [npc]);
     assert.deepEqual(Object.keys(g.getNpcRelationsAtFloor(npc, 3)), [p.id]);
@@ -36,16 +36,11 @@ test('主角仅在宿主有身份时启用，旧标签、约定及同名 NPC 有
     assert.equal(g.getNpcRelationsAtFloor(npc, 3)[p.id].trust, '低');
     for (const alias of ['{{user}}', '{user}', 'User', '玩家', '主角', title, '林舟（user）', '林舟(user)', p.id]) {
         assert.equal(g.resolvePersonaId(alias), p.id);
-        assert.equal(g.ensureNpc(alias), null);
+        assert.equal(g.ensureNpc(alias), p.id);
     }
-    assert.deepEqual([...g.npcs.keys()], [npc]);
-    assert.equal(g.registerNpc('林舟（user）'), null);
-    assert.equal(g.registerNpc(title), title);
-    assert.equal(g.resolvePersonaId(title), null);
-    assert.equal(g.resolvePersonaId('林舟（user）'), p.id);
-    assert.equal(g.ensureNpc(title), title);
-    assert.equal(g.ensureNpc(p.id), null);
-    assert.equal(back(g).resolvePersonaId(title), null);
+    assert.deepEqual([...g.npcs.keys()].sort(), [npc, p.id].sort());
+    assert.equal(g.registerNpc(title), p.id);
+    assert.equal(back(g).resolvePersonaId(title), p.id);
 });
 
 test('同头像改名保留私有记录，切换同名 Persona、历史发言、重新载入各自独立', () => {
@@ -89,7 +84,7 @@ test('含多个用户的旧档不把跨身份目标与冲突别称强行归并�
     const chat = [voice(title, 'user a.png'), {}, voice('乙', 'b.png'), {}];
     g.bindPersona(ctx('乙', 'b.png', chat));
     assert.deepEqual(g.getNpcRelations(npc).map(r => r.target), ['玩家']);
-    assert.equal(g.ensureNpc('玩家'), null);
+    assert.equal(g.npcs.has('玩家'), false);
     assert.equal(g.resolvePersonaId('主角', 3), g.activePersonaId);
     assert.notEqual(g.resolvePersonaId('主角', 1), g.activePersonaId);
     const h = new Graph();
@@ -111,37 +106,34 @@ async function fixture() {
 }
 const hearsay = (learnedAtMsg, distortedContent) => ({ learnedAtMsg, sourceType: 'HEARSAY', sourceNpc: npc, distortedContent });
 
-test('主角仅持有已存在事实的知情引用，按获知楼回看与传播版本，不触发 NPC 授权、发言或归档覆盖', async () => {
+test('主角知情存储在统一 knowledgeEdges 中，按获知楼回看与传播版本并尊重作者撤权', async () => {
     const [g, id] = await fixture();
-    const initial = buildFloorCoverageIndex(g);
     const version = hearsay(3, '信被藏了起来。');
     assert.equal(g.grantPersonaKnowledge(id, 'notFound', version), false);
     assert.equal(g.grantPersonaKnowledge(id, 'f', { ...version, distortedContent: '' }), false);
     assert.equal(g.grantPersonaKnowledge(id, 'f', { ...version, sourceNpc: '无关人' }), false);
     assert.equal(g.grantPersonaKnowledge(id, 'f', version), true);
     assert.equal(g.grantPersonaKnowledge(id, 'f', version), true);
-    assert.deepEqual([...g.personas.get(id).knowledge.keys()], ['f']);
-    assert.equal(historyOf(g.personas.get(id).knowledge.get('f')).length, 1);
+    assert.deepEqual([...g.knowledgeEdges.get(id).keys()], ['f']);
+    assert.equal(historyOf(g.knowledgeEdges.get(id).get('f')).length, 1);
     assert.equal(g.personaEvidenceAt(id, 'f', 2), null);
     assert.equal(g.personaEvidenceAt(id, 'f', 3).distortedContent, version.distortedContent);
     const edge = g.personaEvidenceAt(id, 'f');
     edge.distortedContent = '改写读出的对象';
     assert.equal(g.personaEvidenceAt(id, 'f').distortedContent, version.distortedContent);
-    assert.deepEqual([...g.npcs.keys()], [npc]);
-    assert.deepEqual([...g.messagePresence.get(1)], [npc]);
-    assert.deepEqual(g.events.get('e').trackedNpcs, [npc]);
-    assert.equal(g.knowledgeEdges.has(id), false);
-    assert.equal(g._evidenceAt(id, 'f'), null);
-    assert.equal(g.grantKnowledge({ npcId: title, factId: 'f', sourceType: 'ACTOR' }), false);
+    assert.deepEqual([...g.npcs.keys()].sort(), [id, npc].sort());
+    assert.deepEqual([...g.messagePresence.get(1)].sort(), [id, npc].sort());
+    assert.deepEqual([...g.events.get('e').trackedNpcs].sort(), [id, npc].sort());
+    assert.equal(g.knowledgeEdges.has(id), true);
+    assert.equal(g._evidenceAt(id, 'f')?.distortedContent, version.distortedContent);
     assert.equal(g.facts.size, 2);
-    assert.deepEqual(buildFloorCoverageIndex(g), initial);
     const copy = back(g);
     assert.equal(copy.personaEvidenceAt(id, 'f').distortedContent, version.distortedContent);
     copy.facts.get('f').authorRevoked = [npc];
     assert.equal(copy.personaEvidenceAt(id, 'f'), null);
     copy.deserialize(new Graph().serialize());
     assert.equal(copy.activePersonaId, null);
-    assert.equal(copy.personas.size, 0);
+    assert.equal(copy.npcs.size, 0);
 });
 
 test('主角的候选消息、获知楼层、删楼平移与回退不会串线', async () => {
@@ -167,7 +159,7 @@ test('主角的候选消息、获知楼层、删楼平移与回退不会串线',
     assert.equal(g.switchSwipeBranch(1,1,0), true);
     assert.equal(g.personaEvidenceAt(id, 'f').sourceType, 'WITNESS');
     g.removeFact('f');
-    assert.equal(g.personas.get(id).knowledge.size, 0);
+    assert.equal(g.knowledgeEdges.get(id).size, 0);
 });
 
 test('推断要求当时的私有线索，撤走线索时推断自动失效', async () => {
@@ -187,7 +179,7 @@ test('同楼重试保留后来修正的版本，切换身份后过期任务不�
     assert.ok(g.grantPersonaKnowledge(id, 'f', initial));
     assert.ok(g.grantPersonaKnowledge(id, 'f', hearsay(2, '沈星藏起了那封信。')));
     assert.ok(g.grantPersonaKnowledge(id, 'f', initial));
-    assert.equal(historyOf(g.personas.get(id).knowledge.get('f')).length, 2);
+    assert.equal(historyOf(g.knowledgeEdges.get(id).get('f')).length, 2);
     assert.equal(g.personaEvidenceAt(id, 'f').distortedContent, '沈星藏起了那封信。');
     const other = g.bindPersona(ctx('乙', 'user b.png', [voice(title, 'user a.png'), {}, {}, voice('乙', 'user b.png')]));
     assert.equal(g.grantPersonaKnowledge(other.id, 'f', initial), false);

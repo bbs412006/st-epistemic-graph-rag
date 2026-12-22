@@ -14,7 +14,7 @@ function state(graph, owner, target, floor = Infinity) {
     return graph.getNpcRelationsAtFloor(owner, floor)[target];
 }
 
-test('主角占独立身份，旧称呼与当前显示名归一，换名后保持两方向隔离', async () => {
+test('主角统一存放在 npcs，旧称呼与当前显示名归一，换名后保持两方向隔离', async () => {
     const g = new Graph();
     const { id } = g.bindPersona(user);
     for (const token of ['玩家', '主角', '{{user}}', '{user}', 'user', '林舟（user）', '林舟']) {
@@ -22,8 +22,8 @@ test('主角占独立身份，旧称呼与当前显示名归一，换名后保�
         g.updateNpcRelation(A, token, { stance: '戒备', note: '林舟（user）私下提起过林舟的名字' }, { floor: 2 });
     }
     g.updateNpcRelation('主角', A, { stance: '信赖', note: '反向的私密想法' }, { floor: 3, source: 'manual' });
-    assert.deepEqual([...g.npcs.keys()], [A]);
-    assert(!g.knowledgeEdges.has(id));
+    assert.deepEqual([...g.npcs.keys()].sort(), [A, id].sort());
+    assert.equal(g.knowledgeEdges.get(id).size, 0);
     assert.equal(g.getNpcRelations(A).length, 1);
     assert.equal(g.getNpcRelations(id).length, 1);
     assert.equal(g.getNpcRelations(A)[0].target, id);
@@ -35,7 +35,7 @@ test('主角占独立身份，旧称呼与当前显示名归一，换名后保�
     const h = restored(g);
     assert.deepEqual(h.getNpcRelations(id), g.getNpcRelations(id));
     assert.deepEqual(h.getNpcRelations(A), g.getNpcRelations(A));
-    assert.equal(Object.keys(h.getPromptRelationsAtFloor(id, 5)).length, 0);
+    assert.equal(h.getPromptRelationsAtFloor(id, 5)[A].stance, '信赖');
     h.registerNpc(B);
     const one = h.buildEpistemicPrompt({
         npcId: A, activeFacts: [], historicalFacts: [], queryContext: { currentMsgId: 5 }
@@ -43,9 +43,9 @@ test('主角占独立身份，旧称呼与当前显示名归一，换名后保�
     const scene = await h.buildSceneEpistemicPrompt([A, B], 5, '', { presentNpcs: [A, B] });
     for (const text of [one, scene]) {
         assert.match(text, /戒备/);
-        assert.doesNotMatch(text, /信赖|反向的私密想法|@user:|林舟|舟舟|（user）/);
+        assert.doesNotMatch(text, /信赖|反向的私密想法|@user:|（user）/);
     }
-    assert.deepEqual([...h.personas.get(id).knowledge], []);
+    assert.equal(h.knowledgeEdges.get(id).size, 0);
     assert.equal(h.removeNpcRelation(A, '{user}', { floor: 5 }), true);
     assert(!state(h, A, id));
     assert.equal(state(h, id, A).stance, '信赖');
@@ -54,6 +54,7 @@ test('主角占独立身份，旧称呼与当前显示名归一，换名后保�
 
 test('同名 NPC、同名不同 Persona 并存，历史关系按发送者绑定', () => {
     const g = new Graph();
+    g.registerNpc('林舟');
     const p = g.bindPersona(user).id;
     g.updateNpcRelation(A, '主角', { stance: '前身态度' }, { floor: 1 });
     const later = { name1: user.name1, personaId: 'p2', chat: [...user.chat, {}, {name: '林舟', is_user:true, personaId:'p2'}] };
@@ -67,9 +68,7 @@ test('同名 NPC、同名不同 Persona 并存，历史关系按发送者绑定'
     assert.equal(state(g, A, p).trust, '较高');
     assert.equal(state(g, A, q).trust, '');
     const prompt = g.getPromptRelationsAtFloor(A, 3);
-    assert.deepEqual(Object.keys(prompt), ['主角']);
-    assert.equal(prompt.主角.stance, '现任态度');
-    g.registerNpc('林舟');
+    assert.equal(prompt['林舟'].stance, '现任态度');
     assert.equal(g.resolveRelationTarget('林舟'), '林舟');
     assert.equal(g.resolveRelationTarget('林舟（user）', 3), q);
     g.updateNpcRelation(A, '林舟', { stance: '只是同事' }, { floor: 3 });
@@ -102,7 +101,7 @@ test('主角与 NPC 相互独立的修订跟随候选和楼层，移除 NPC 不�
     assert.deepEqual(h.getNpcRelations(id), []);
 });
 
-test('约定双方不自动授予知情，主角可单独知情，触发原因不输出内部 ID', () => {
+test('约定双方不自动授予知情，主角与 NPC 同样触发主动提醒且不输出内部 ID', () => {
     const g = new Graph(), p = g.bindPersona(user).id;
     const first = g.addCommitment({ content: '交付原件', knowers:[A], withNpcs:['玩家', '林舟'], createdAtMsg:1 });
     assert.deepEqual(first.withNpcs, [p]);
@@ -110,13 +109,13 @@ test('约定双方不自动授予知情，主角可单独知情，触发原因�
     assert.deepEqual(g.listCommitments({npcId:p}), []);
     const cue = g.getProactiveCommitmentsForNpc(A, { currentMsgId: 40, queryText:'林舟来访' });
     assert.equal(cue.length, 1);
-    assert.match(cue[0].reasons[0], /主角/);
-    assert.doesNotMatch(cue[0].reasons[0], /@user|林舟/);
+    assert.match(cue[0].reasons[0], /林舟/);
+    assert.doesNotMatch(cue[0].reasons[0], /@user/);
     const secret = g.addCommitment({ content: '密约', knowers:[p, '{user}'], withNpcs:[A], createdAtMsg:2 });
     assert.deepEqual(secret.knowers, [p]);
     assert.deepEqual(g.listCommitments({npcId:p}), [secret]);
-    assert.deepEqual(g.getProactiveCommitmentsForNpc(p, {currentMsgId:3}), []);
-    assert(!g.npcs.has(p));
+    assert.equal(g.getProactiveCommitmentsForNpc(p, {currentMsgId:40, queryText:'沈星来访'}).length, 1);
+    assert.ok(g.npcs.has(p));
     assert.deepEqual(g.listCommitments({npcId:A}), [first]);
 });
 

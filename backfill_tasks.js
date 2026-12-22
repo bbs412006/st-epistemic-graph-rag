@@ -165,7 +165,8 @@ export async function startBackfill(mode = 'gap', approved = null) {
             );
             const batch = requests.select(eligible,index);
             if (!batch.length && !obsolete.size && !replacementItems.size) {
-                if (!approved && !sources.length && completed === 0 && !graph.npcs.size && !onlyBook && archiveState.lastBackfillDiagnostics?.skippedFloors?.length) {
+                const hasOtherNpc = [...graph.npcs.keys()].some(id => !graph.isProtagonistId?.(id));
+                if (!approved && !sources.length && completed === 0 && !graph.facts.size && !hasOtherNpc && !onlyBook && archiveState.lastBackfillDiagnostics?.skippedFloors?.length) {
                     const liveSettings = getSettings();
                     const tailReserve = Number(liveSettings.recentWindowSize) || 16;
                     setProgress(formatEmptySmartBackfillMessage({ tailReserve, diagnostics: archiveState.lastBackfillDiagnostics }));
@@ -220,7 +221,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 const candidates = collectBackfillCandidateNpcs(decoded);
                 const hasNew = candidates.some(name => {
                     const resolved = staged.resolveNpcId(name);
-                    return !staged.npcs.has(resolved) && !staged.isPersonaReference(name) &&
+                    return !staged.npcs.has(resolved) &&
                         !staged.findExcludedNpc(name) && !staged.isContextualAlias(name);
                 });
                 if (hasNew) {

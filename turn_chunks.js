@@ -171,16 +171,15 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, rol
         const p=ordered[0].payload;
         if (typeof p!=='object' || Array.isArray(p)) return p;
         const {personaGrants,...clean}=p;
-        if (Array.isArray(p.grants)) clean.grants=p.grants.filter(g=>!graph?.resolvePersonaId?.(g?.npcId));
-        const old=personaGrants?.length || p.grants?.length>clean.grants?.length;
-        if (old && !p.facts?.length && !clean.grants?.length && !p.commitments?.length && p.noNewFacts!==true)
-            clean.noNewFacts=false;
+        const legacy = Array.isArray(personaGrants) && graph?.activePersonaId
+            ? personaGrants.filter(g => g && typeof g === 'object').map(g => ({ ...g, npcId: g.npcId || graph.activePersonaId }))
+            : [];
+        if (legacy.length) clean.grants = [...(Array.isArray(p.grants) ? p.grants : []), ...legacy];
         return clean;
     }
     const result = { facts: [], grants: [], present: [], userPresent: [] };
     const known = new Set([...knownFactIds].map(ref).filter(Boolean));
     const aliases = new Map(), seen = new Set(), tracked = [];
-    let legacyClaimsOnly = false;
     let explicitTracking = false, previous, previousFacts = new Map(), previousMetadata;
     const fail = () => { result.incompleteExtraction = true; };
     let lastIndex = -1;
@@ -191,10 +190,12 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, rol
         lastIndex = part.partIndex ?? i;
         const p = part.payload;
         if (!p || typeof p !== 'object') { fail(); continue; }
-        const facts = list(p.facts), grants = list(p.grants).filter(g=>!graph?.resolvePersonaId?.(g?.npcId));
+        const facts = list(p.facts);
+        const legacyPersona = Array.isArray(p.personaGrants) && graph?.activePersonaId
+            ? p.personaGrants.filter(g => g && typeof g === 'object').map(g => ({ ...g, npcId: g.npcId || graph.activePersonaId }))
+            : [];
+        const grants = [...list(p.grants), ...legacyPersona];
         const hasUpdates = !!(facts.length || grants.length || p.commitments?.length);
-        if (!hasUpdates && p.noNewFacts!==true && (p.personaGrants?.length || grants.length<list(p.grants).length))
-            legacyClaimsOnly = true;
         // A targeted patch may return only grants or commitment updates to
         // an existing fact. Its original scene will be checked at commit.
         const referencesOnly = part.targeted && hasUpdates && !facts.length &&
@@ -337,8 +338,10 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, rol
                     if (grant.basisFactIds.some(id => !id || id === factId)) { fail(); continue; }
                 }
                 const patch = part.targeted && !fact;
+                const presentMatch = present.includes(grant.npcId) || (graph && present.some(n =>
+                    graph.resolveNpcId?.(n) === graph.resolveNpcId?.(grant.npcId)));
                 if (key === 'grants' && (!text(grant.npcId).trim() || !grant.sourceType || verify(grant, fact) ||
-                    (!patch && ['ACTOR','WITNESS'].includes(grant.sourceType) && !present.includes(grant.npcId)))) {
+                    (!patch && ['ACTOR','WITNESS'].includes(grant.sourceType) && !presentMatch))) {
                     fail();
                     continue;
                 }
@@ -353,7 +356,7 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, rol
     if (aliases.size) result.aliases = Object.fromEntries(aliases);
     if (!previous) fail();
     if (!result.facts.length && !result.grants.length && !result.commitments?.length) {
-        result.noNewFacts = !result.incompleteExtraction && !legacyClaimsOnly;
+        result.noNewFacts = !result.incompleteExtraction;
     }
     return result;
 }

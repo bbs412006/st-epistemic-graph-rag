@@ -24,7 +24,7 @@ function completeAccount(edge) {
 
 const shortRef = /^f\d+$/;
 function evidenceAt(graph, id, fid, floor) {
-    return graph.personas?.has(id) ? graph.personaEvidenceAt(id, fid, floor) : graph.knowledgeAt(id, fid, floor);
+    return graph.knowledgeAt(id, fid, floor);
 }
 
 // A generated short reference never grants access. It can continue a thread
@@ -82,9 +82,8 @@ function recentlyUsed(graph, npcId, head, floor) {
 // The current branch is the only source of truth. No additional persistent ledger
 // or invalidation logic on edits, swipes, rewinds and changes to a grant.
 export function listNpcThreads(graph, npcId, currentMsgId = Infinity) {
-    const persona = graph.personas?.get(npcId);
-    const id = persona ? npcId : graph.resolveNpcId(npcId);
-    const records = persona?.knowledge ?? graph.knowledgeEdges.get(id);
+    const id = graph.npcs.has(npcId) ? npcId : graph.resolveNpcId(npcId);
+    const records = graph.knowledgeEdges.get(id);
     if (!records?.size) return [];
     const evidence = fid => evidenceAt(graph, id, fid, currentMsgId);
     const rows = [];

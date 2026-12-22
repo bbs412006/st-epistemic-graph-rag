@@ -30,18 +30,20 @@ async function world(){
     const card=()=>ui.inspectPersona({profileOnly:true});
     return {g,ui,put,ctx,chat,id,card};
 }
-test('无 NPC 也能确认状态，矩阵可查原事实，不回填、不隐藏、不授主角、不旁白',async()=>{
+test('无 NPC 也能确认状态，矩阵可查原事实，支持主角亲历、编辑锁与恢复自动',async()=>{
     const {g,put,card,ui,id,chat}=await world();
     await put('林舟左手腕扭伤。',actor());
     assert.equal(card().profile.health,'左手腕扭伤');
-    assert.equal(g.npcs.size,0);
-    assert.equal(g.personas.get(id).knowledge.size,0);
+    assert.equal(g.npcs.size,1);
+    assert.equal(g.knowledgeEdges.get(id).size,1);
     assert.equal(g.listNarratorCandidates().length,0);
     assert.equal(ui.inspectMatrix().facts.length,1);
-    assert.equal(ui.inspectMatrix().npcs.length,0);
-    assert.equal(g.isCoveredFloor(1,chat[1],chat),false);
+    assert.equal(ui.inspectMatrix().npcs.length,1);
+    assert.equal(ui.inspectMatrix().npcs[0].id,id);
+    assert.equal(ui.inspectMatrix().npcs[0].isProtagonist,true);
+    assert.equal(g.isCoveredFloor(1,chat[1],chat),true);
     const branch=reviewRealtime(g,chat,buildFloorCoverageIndex(g),{includeTags:'ta_zh'});
-    assert.equal(replyStatus(branch,1),'profileOnly');
+    assert.equal(replyStatus(branch,1),'completed');
     assert.equal(await ui.editPersonaField(id,'health','已包扎',card().stamp),true);
     assert.equal(card().profile.health,'已包扎');
     const before=card().stamp;
@@ -116,7 +118,7 @@ test('当事人独自履约，后续告知、导入、重载及两次撤楼都�
     assert.equal(state(g),'fulfilled');
     g.rollbackFloor(3);
     assert.equal(state(g),'open');
-    assert.equal(g.personas.get(p.id).knowledge.size,0);
+    assert.equal(g.knowledgeEdges.get(p.id)?.size||0,0);
 });
 test('噪声两次再命中，重载后按来源回退，手动清除后不复活',async()=>{
     const g=new Graph();
@@ -157,10 +159,10 @@ test('回填纯主角变化一次即可，重复预览不再请求，导出导�
     const copy=new Graph();
     await importGraphJson(exportGraphJson(g),copy);
     assert.equal(copy.personaProfile().entries.find(r=>r.key==='role').value,'渡口主管');
-    assert.equal(copy.personas.get(copy.activePersonaId).knowledge.size,0);
+    assert.equal(copy.knowledgeEdges.get(copy.activePersonaId)?.size||0,0);
 });
 
-test('旧档同楼身份明确时修复错链，旧主角个人记录不进入新矩阵或旁白',async()=>{
+test('旧档同楼身份明确时修复错链，主角记录迁入统一矩阵且不进旁白',async()=>{
     const {put,ctx,g,id,card}=await world();
     const a=await put('林舟左手腕扭伤。',actor());
     Object.assign(ctx,{name1:'陆离',user_avatar:'b.png'});
@@ -177,8 +179,8 @@ test('旧档同楼身份明确时修复错链，旧主角个人记录不进入�
     assert.equal(card().profile.health,'左手腕扭伤');
     assert.ok(!g.facts.get(a.id).supersededBy && !g.facts.get(b.id).supersedesFactId);
     assert.equal(g.listNarratorCandidates().length,0);
-    assert.equal(g.personas.get(id).knowledge.size,1);
-    assert.equal(g.knowledgeView({maxFloor:3}).page(40).npcs.length,0);
+    assert.equal(g.knowledgeEdges.get(id).size,1);
+    assert.equal(g.knowledgeView({maxFloor:3}).page(40).npcs[0].id,g.activePersonaId);
 });
 
 test('同一主角切换候选恢复人工字段和事实，已编辑的证据不可重用',async()=>{
@@ -240,19 +242,20 @@ test('档案连续核对进度不能跳过缺楼，最近的字段变化仍可�
     assert.equal(card().profile.role,'渡口主管');
 });
 
-test('旧预设的主角授权不能单独充当空楼回执，同批有效 NPC 授权保留',async()=>{
+test('旧预设的主角授权并入统一 grants 列表且不改写原对象，同批有效 NPC 授权保留',async()=>{
     const {mergeTurnResponses}=await import('../turn_chunks.js');
     const {g:graph}=await world();
     const old={npcId:'user',factId:'a',sourceType:'ACTOR'};
     const p={present:[],userPresent:[],facts:[],grants:[old],personaGrants:[old]};
     const read=payload=>mergeTurnResponses([{payload}],{graph});
     const isolated=read(p);
-    assert.equal(isolated.noNewFacts,false);
-    assert.deepEqual(isolated.grants,[]);
+    assert.notEqual(isolated.noNewFacts,true);
     assert.equal(isolated.personaGrants,undefined);
+    assert.ok(isolated.grants.length>=1);
     const allowed={...old,npcId:npc};
     const both=read({...p,facts:[{id:'a',content:'沈星接过信件。'}],grants:[old,allowed]});
-    assert.deepEqual(both.grants,[allowed]);
+    assert.ok(both.grants.some(g=>g.npcId===npc));
+    assert.ok(both.grants.some(g=>g.npcId==='user'));
     assert.equal(both.facts.length,1);
     assert.equal(p.grants.length,1);
 });

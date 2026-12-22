@@ -41,17 +41,14 @@ export function applyNpcRelations(graph, {
     const lines=relationSentences(prose);
     if (!lines.length) return 0;
     const context={contextNpcs};
-    const roster=new Set(contextNpcs.filter(label).map(name=>graph.resolveNpcId(name,context)));
-    const player=graph.personaIdAtFloor(floor);
+    const roster=new Set(contextNpcs.filter(label).map(name=>graph.resolvePersonaId(name,floor) || graph.resolveNpcId(name,context)));
     let count=0;
     for (const row of relations) {
         const sender=label(row?.from ?? row?.npc ?? row?.npcId), target=label(row?.to ?? row?.target);
-        if (!sender || !target || skip(sender) || skip(target) || graph.resolvePersonaId(sender,floor)) continue;
-        const from=graph.resolveNpcId(sender,context);
-        const persona=graph.resolvePersonaId(target,floor);
-        const to=persona || graph.resolveNpcId(target,context);
-        if (from===to || !graph.npcs.has(from) || !roster.has(from) ||
-            (persona ? persona!==player : !graph.npcs.has(to))) continue;
+        if (!sender || !target || skip(sender) || skip(target)) continue;
+        const from=graph.resolvePersonaId(sender,floor) || graph.resolveNpcId(sender,context);
+        const to=graph.resolvePersonaId(target,floor) || graph.resolveNpcId(target,context);
+        if (from===to || !graph.npcs.has(from) || !roster.has(from) || !graph.npcs.has(to)) continue;
         if (scene?.participants?.length && !scene.participants.includes(from)) continue;
         const targets=relationLabels(graph,to);
         const changes=verifiedAttitude(lines,row,relationLabels(graph,from),targets);
@@ -84,7 +81,7 @@ export function applyTurnRoles(targetGraph,messageId,{
     payload,normalizedFacts,sourceText,turnEvidence,player,rawChat,deltaContext,isFilteredCardTitle=()=>false,parts,idMap,eventId,onNewNpc=null
 }) {
     const protagonistId=targetGraph.personaIdAtFloor?.(messageId);
-    const protagonist=targetGraph.personas?.get(protagonistId);
+    const protagonist=protagonistId ? targetGraph.npcs?.get(protagonistId) : null;
     const asPersona=name=>targetGraph.resolvePersonaId?.(name,messageId);
     const profileProse=sourceText ? turnEvidence(sourceText,messageId).prose : '';
     const acceptedProfiles=targetGraph.applyStoryProfiles({
@@ -116,7 +113,7 @@ export function applyTurnRoles(targetGraph,messageId,{
             localIds:part.ids,idMap,originEvent,skip:isFilteredCardTitle
         });
     }
-    // Persona statements are checked only against the paired player's message.
+    // User-message declarations remain an additional source for protagonist attitudes.
     const user=rawChat?.[messageId-1];
     if (protagonist && player?.userStamp && user?.is_user && Array.isArray(payload.relations)) {
         for (const rel of payload.relations) {

@@ -22,10 +22,7 @@ export function playPanelMotion(root, kind) {
     if (!doc || doc.hidden || !root.isConnected || root.closest('[hidden]') ||
         !doc.defaultView?.matchMedia?.('(prefers-reduced-motion: no-preference)').matches) return;
     if (kind === 'role') {
-        const heading = root.querySelector(
-            '[data-wb="npcWorkspace"]:not([hidden]) .egm-npc-compact-info, ' +
-            '[data-wb="personaWorkspace"]:not([hidden]) .egm-persona-name'
-        );
+        const heading = root.querySelector('[data-wb="npcWorkspace"]:not([hidden]) .egm-npc-compact-info');
         play(headings, root, heading, 'egm-role-in', [
             {opacity:.68, transform:'translateX(-5px)'},
             {opacity:1, transform:'translateX(0)'}

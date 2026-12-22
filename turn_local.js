@@ -24,11 +24,14 @@ export function repairTurnReferences(payload, prose, graph, priorIds = null) {
         (/^f\d+$/.test(id) && graph?.resolveFactRef?.(id));
     const person = (raw, quote) => {
         const name = text(raw);
-        if (!name || graph?.npcs?.has(name) || graph?.isPersonaReference?.(name) || graph?.findExcludedNpc?.(name)) return raw;
+        if (!name || graph?.npcs?.has(name) || graph?.findExcludedNpc?.(name)) return raw;
         const id = graph?.resolveNpcId?.(name);
         if (!id || name === id || !graph.npcs?.has(id) || graph.isContextualAlias?.(name) ||
-            graph.findExcludedNpc?.(id) || graph.isPersonaReference?.(id)) return raw;
-        return [name, id, graph.npcs.get(id).name].some(n => containsLabel(quote, text(n))) ? id : raw;
+            graph.findExcludedNpc?.(id)) return raw;
+        const isProtag = Boolean(graph.isProtagonistId?.(id));
+        const matchesQuote = [name, id, graph.npcs.get(id).name].some(n => containsLabel(quote, text(n))) ||
+            (isProtag && /你(?!们)|\byou\b/iu.test(quote));
+        return matchesQuote ? id : raw;
     };
     const uniqueQuote = row => {
         const q = text(row?.quote);
@@ -60,16 +63,18 @@ export function repairTurnReferences(payload, prose, graph, priorIds = null) {
     function supported(item, fact, quote) {
         const npc = text(item.npcId);
         if (!npc || graph?.findExcludedNpc?.(npc) || graph?.isContextualAlias?.(npc) ||
-            graph?.isPersonaReference?.(npc) || verify(item, fact)) return false;
+            verify(item, fact)) return false;
         if (!direct(item.sourceType)) return ['HEARSAY','RUMOR_FALSE','INFERRED'].includes(item.sourceType);
         const names = [npc,graph?.npcs?.get(npc)?.name,...(graph?.getUniqueAliasesForNpc?.(npc) || [])];
+        if (graph?.isProtagonistId?.(npc) && !names.includes('你')) names.push('你');
         // Finding a name elsewhere in the sentence does not prove receipt.
         return names.some(name => {
-            if (!name || !quote.startsWith(name)) return false;
+            if (!name || !quote.startsWith(name) || (name === '你' && quote.startsWith('你们'))) return false;
             const action = quote.slice(name.length).trimStart();
             if (item.sourceType === 'ACTOR') {
                 return !/^[，,、；;：:]/u.test(action) &&
-                    (fact.content.includes(name) || action.startsWith(text(fact.content).replace(/[。.!！]$/u,'')));
+                    (fact.content.includes(name) || (name === '你' && fact.content.includes(graph?.npcs?.get(npc)?.name || npc)) ||
+                        action.startsWith(text(fact.content).replace(/[。.!！]$/u,'')));
             }
             return /^(?:亲眼|亲耳|清楚地|当场|也|终于|恰好)*(?:看见|看到|看清|目睹|听到|听见|听清|察觉|发现|认出|读到|saw\b|heard\b)/iu.test(action);
         });

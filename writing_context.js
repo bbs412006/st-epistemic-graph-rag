@@ -38,13 +38,12 @@ function collectUserNames(context = getContext(), rawChat = [], extraChat = null
         userNames.add(rawU);
         userNames.add(graph.resolveNpcId(rawU));
     }
-    if (graph?.personas?.size) {
-        for (const [pid, person] of graph.personas) {
-            if (pid) userNames.add(pid);
-            if (person?.name && String(person.name).trim()) userNames.add(String(person.name).trim());
-            for (const alias of person?.aliases || []) {
-                if (typeof alias === 'string' && alias.trim()) userNames.add(alias.trim());
-            }
+    for (const [id, npc] of graph?.npcs || []) {
+        if (!npc?.isProtagonist && id !== graph?.activePersonaId) continue;
+        if (id) userNames.add(id);
+        if (npc?.name && String(npc.name).trim()) userNames.add(String(npc.name).trim());
+        for (const alias of npc?.aliases || []) {
+            if (typeof alias === 'string' && alias.trim()) userNames.add(alias.trim());
         }
     }
     const lists = extraChat && extraChat !== rawChat ? [rawChat, extraChat] : [rawChat];
@@ -62,7 +61,7 @@ function collectUserNames(context = getContext(), rawChat = [], extraChat = null
 }
 
 function isExcludedFollowNpc(id) {
-    return !id || Boolean(graph?.findExcludedNpc?.(id)) || Boolean(graph?.isNpcArchived?.(id)) || Boolean(graph?.personas?.has?.(id));
+    return !id || Boolean(graph?.findExcludedNpc?.(id)) || Boolean(graph?.isNpcArchived?.(id));
 }
 
 // Resolve the latest explicit user action, ignoring quoted dialogue or casual mentions.
@@ -95,6 +94,7 @@ function followAction(text, userNames) {
     const namePattern = new RegExp(pattern, 'gu');
     const addressed = new Set();
     let solo = false;
+    let cutaway = false;
     // Quoted dialogue is not a second instruction to switch viewpoints.
     const routingText = text.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"\r\n]*"/g, ' ').trim();
     const clauses = routingText.split(/[，。；！？\n]|然后|随后|接着/);
@@ -102,6 +102,7 @@ function followAction(text, userNames) {
     for (const [index, clause] of clauses.entries()) {
         if (/(?:独自|独处|一个人(?:在|去|回|留|坐|走|看|写|整理|洗|睡)|自己整理|关灯休息|挂断(?:了)?(?:电话|通话)|结束(?:了)?通话|放下(?:了)?(?:手机|听筒))/.test(clause)) {
             solo = true;
+            cutaway = false;
             addressed.clear();
         }
         if (/(?:没有|并未|不想|不再|没打算|不打算|不准备|不接|别给|不要|想起|回忆|如果|假如|要是|打算明天)/.test(clause)) continue;
@@ -118,7 +119,8 @@ function followAction(text, userNames) {
             const rest = incoming?.[1].trim();
             const returnsContact = incoming && (callback.test(rest)
                 || !rest && callback.test((clauses[index + 1] || '').trimStart()));
-            const direct = returnsContact || /(?:告诉|询问|问问|追问|叫住|喊住|联系|回复|回应|回拨|致电|打电话给|发短信给|发消息给|打给|拨给|发给|递给|走向|走到|找到|敲开|去见|去找|约见|看向|切到|切换到|转到|转向|镜头转至|拨通|拨打|接听|接起|问)$/.test(left)
+            const isCutaway = /(?:切到|切换到|转到|转向|镜头转至)$/.test(left);
+            const direct = returnsContact || isCutaway || /(?:告诉|询问|问问|追问|叫住|喊住|联系|回复|回应|回拨|致电|打电话给|发短信给|发消息给|打给|拨给|发给|递给|走向|走到|找到|敲开|去见|去找|约见|看向|拨通|拨打|接听|接起|问)$/.test(left)
                 || /(?:给|向|对|跟|和|与|找|叫|朝|冲|对着|朝着|转身对)$/.test(left)
                     && /^(?:哥|姐|先生|小姐)?(?:补发|发|打|回|拨|说|道|讲|聊|通话|对话|互动|联系|交谈|商量|见面|开口|打招呼|笑|挥手|点头|问|确认|约|叮嘱|解释|提|：|:)/.test(right)
                 || /等$/.test(left) && /^(?:回来|下班|回家|进门).{0,10}(?:说|聊|问|谈|提起|试探)/.test(right)
@@ -126,10 +128,14 @@ function followAction(text, userNames) {
                 || !left && /^(?:哥|姐)?[：:，,]/.test(routingText.slice(match[0].length)) && routingText.startsWith(match[0]);
             if (!direct) continue;
             solo = false;
+            cutaway = isCutaway;
             addressed.add([...ids][0]);
         }
     }
-    return addressed.size || solo ? [...addressed] : null;
+    if (!addressed.size && !solo) return null;
+    const result = [...addressed];
+    result.cutaway = cutaway;
+    return result;
 }
 
 function continuingListener(previous, input, floor, userNames) {
@@ -146,7 +152,7 @@ function continuingListener(previous, input, floor, userNames) {
         if (ev.messageId !== floor || ev.backfill) continue;
         for (const name of ev.userMsgPresent || []) {
             const id = graph.resolveNpcId(name);
-            if (graph.npcs.has(id) && !userNames.has(id) && !isExcludedFollowNpc(id)) listeners.add(id);
+            if (graph.npcs.has(id) && !userNames.has(id) && !graph.isProtagonistId?.(id) && !isExcludedFollowNpc(id)) listeners.add(id);
         }
     }
     return listeners.size === 1 ? [...listeners] : [];
@@ -170,13 +176,16 @@ function resolveFollowState(context = getContext(), chatOverride = null, setting
     const rawCardName = String(context?.name2 || context?.characters?.[context.characterId]?.name || '').trim();
     const resolvedCardName = rawCardName ? graph.resolveNpcId(rawCardName) : '';
 
-    if (context?.groupId || graph.npcs.size === 0) {
+    const hasStoryNpcs = Array.from(graph.npcs.values()).some(n => !n?.isProtagonist);
+    if (context?.groupId || (!hasStoryNpcs && graph.facts.size === 0)) {
         return { activeNpc: rawCardName, resolvedNpc: resolvedCardName, isSceneMode: false, presentNpcs: [], mentionedNpcs: [] };
     }
 
     const rawChat = Array.isArray(context?.chat) ? context.chat : [];
     const scanChat = Array.isArray(chatOverride) && chatOverride.length > 0 ? chatOverride : rawChat;
     const userNames = collectUserNames(context, rawChat, scanChat);
+    const activeProtag = graph.activePersonaId && graph.npcs.has(graph.activePersonaId) && !isExcludedFollowNpc(graph.activePersonaId)
+        ? graph.activePersonaId : '';
 
     const maxFloor = rawChat.length > 0
         ? rawChat.length - 1
@@ -190,7 +199,7 @@ function resolveFollowState(context = getContext(), chatOverride = null, setting
             const seen = new Set();
             for (const p of pres) {
                 const resolved = graph.resolveNpcId(p);
-                if (!resolved || seen.has(resolved) || userNames.has(resolved) || userNames.has(p)) continue;
+                if (!resolved || seen.has(resolved)) continue;
                 if (isExcludedFollowNpc(resolved) || !graph.npcs.has(resolved)) continue;
                 seen.add(resolved);
                 presentNpcs.push(resolved);
@@ -204,35 +213,54 @@ function resolveFollowState(context = getContext(), chatOverride = null, setting
     const input = latest?.is_user ? String(rowData(latest).text || '').trim() : '';
     const action = input ? followAction(input, userNames) : null;
     const select = (targetNpcs, mentionedNpcs = []) => {
-        const activeNpc = targetNpcs.length === 1 ? targetNpcs[0] : '';
-        return { activeNpc, resolvedNpc: activeNpc, isSceneMode: !activeNpc, targetNpcs, presentNpcs, mentionedNpcs, userNames };
+        const unique = [...new Set(targetNpcs.filter(Boolean))];
+        const activeNpc = unique.length === 1 ? unique[0] : '';
+        return { activeNpc, resolvedNpc: activeNpc, isSceneMode: !activeNpc, targetNpcs: unique, presentNpcs, mentionedNpcs, userNames };
+    };
+    const withProtag = (targets, includeProtag = Boolean(activeProtag)) => {
+        if (!includeProtag || !activeProtag || targets.includes(activeProtag)) return targets;
+        return [activeProtag, ...targets];
     };
     const isWorldEnsembleCard = !resolvedCardName || !graph.npcs.has(resolvedCardName);
-    const soloPresenceFloor = latestPresenceFloor >= 0 && !presentNpcs.length
-        && [...graph.messagePresence.get(latestPresenceFloor)].every(p => userNames.has(p) || userNames.has(graph.resolveNpcId(p)));
+    const nonProtagPresent = presentNpcs.filter(id => !graph.isProtagonistId?.(id) && !userNames.has(id));
+    const soloPresenceFloor = latestPresenceFloor >= 0 && !nonProtagPresent.length
+        && [...graph.messagePresence.get(latestPresenceFloor)].every(p => {
+            const id = graph.resolveNpcId(p);
+            return userNames.has(p) || userNames.has(id) || Boolean(graph.isProtagonistId?.(id));
+        });
 
     if (isWorldEnsembleCard) {
         // World/ensemble card: keep 2.0.1 resolveSceneNpcs for normal on-stage interactions,
         // while honoring explicit solo/hangup, remote off-stage callback, and ongoing phone listeners.
         if (action) {
-            if (!action.length) return { activeNpc: '', resolvedNpc: '', isSceneMode: true, targetNpcs: [], presentNpcs, mentionedNpcs: [], userNames };
-            if (action.every(id => !presentNpcs.includes(id))) return select(action, action);
+            if (!action.length) return select(activeProtag ? [activeProtag] : []);
+            if (action.every(id => !presentNpcs.includes(id))) {
+                return select(action.cutaway ? action : withProtag(action, Boolean(activeProtag && presentNpcs.includes(activeProtag))), action);
+            }
         } else if (soloPresenceFloor) {
             const lastAssistant = rawChat.findLastIndex(m => m && !m.is_system && !m.is_user);
             const listeners = lastAssistant === latestPresenceFloor
                 ? continuingListener(rawChat[lastAssistant], input, latestPresenceFloor, userNames) : [];
+            const protagHere = Boolean(activeProtag && presentNpcs.includes(activeProtag));
             return listeners.length
-                ? select(listeners)
-                : { activeNpc: '', resolvedNpc: '', isSceneMode: true, targetNpcs: [], presentNpcs, mentionedNpcs: [], userNames };
+                ? select(withProtag(listeners, protagHere))
+                : select(protagHere ? [activeProtag] : []);
         }
         return { activeNpc: rawCardName, resolvedNpc: resolvedCardName, isSceneMode: true, presentNpcs, mentionedNpcs: [], userNames };
     }
 
-    if (action) return select(action, action);
+    if (action) {
+        if (!action.length) return select(activeProtag ? [activeProtag] : []);
+        return select(action.cutaway ? action : withProtag(action, Boolean(activeProtag && presentNpcs.includes(activeProtag))), action);
+    }
     if (soloPresenceFloor) {
         const lastAssistant = rawChat.findLastIndex(m => m && !m.is_system && !m.is_user);
-        return select(lastAssistant === latestPresenceFloor
-            ? continuingListener(rawChat[lastAssistant], input, latestPresenceFloor, userNames) : []);
+        const listeners = lastAssistant === latestPresenceFloor
+            ? continuingListener(rawChat[lastAssistant], input, latestPresenceFloor, userNames) : [];
+        const protagHere = Boolean(activeProtag && presentNpcs.includes(activeProtag));
+        return listeners.length
+            ? select(withProtag(listeners, protagHere))
+            : select(protagHere ? [activeProtag] : []);
     }
 
     let cardEverPresent = false;

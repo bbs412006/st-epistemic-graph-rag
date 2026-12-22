@@ -14,10 +14,11 @@
 #eg-memory-panel .egm-npc-pills,
 #eg-memory-panel .egm-npc-track {
     display:flex;
-    align-items:center;
+    align-items:flex-start;
     min-width:0;
     gap:var(--egm-memory-gap);
 }
+#eg-memory-panel .egm-npc-track { align-items:center; }
 #eg-memory-panel .egm-npc-pills,
 #eg-memory-panel .egm-npc-track { flex:1 1 auto; position:relative; }
 #eg-memory-panel .egm-npc-track { overflow-x:auto; padding-bottom:0; }
@@ -162,8 +163,7 @@
     align-items:stretch;
 }
 #eg-memory-panel [data-tabpanel="memories"] .egm-filter-pills { min-width:0; }
-#eg-memory-panel .egm-memory-card,
-#eg-memory-panel .egm-persona-record {
+#eg-memory-panel .egm-memory-card {
     display:grid;
     grid-template-columns:minmax(0,1fr);
     align-items:stretch;
@@ -191,8 +191,7 @@
 }
 #eg-memory-panel .egm-memory-origin>span { min-width:0; overflow-wrap:anywhere; }
 #eg-memory-panel .egm-memory-kind .egm-ico { width:13px; height:13px; stroke-width:1.9; }
-#eg-memory-panel .egm-memory-text,
-#eg-memory-panel .egm-persona-record .egm-persona-text {
+#eg-memory-panel .egm-memory-text {
     overflow-wrap:anywhere;
     font-size:14px;
     line-height:1.65;
@@ -406,8 +405,7 @@
     color:var(--egm-kind-ink) !important;
     border-color:var(--egm-kind-line) !important;
 }
-#eg-memory-panel .egm-follow-closed>summary,
-#eg-memory-panel .egm-persona-floor>summary {
+#eg-memory-panel .egm-follow-closed>summary {
     display:flex;
     align-items:center;
     gap:8px;
@@ -416,78 +414,17 @@
     color:var(--egm-sub);
     font-size:13px;
     line-height:1.4;
+    padding:5px 0 8px;
 }
-#eg-memory-panel .egm-follow-closed>summary { padding:5px 0 8px; }
 #eg-memory-panel .egm-follow-closed>summary::after {
     content:"";
     height:1px;
     flex:1;
     background:var(--egm-line);
 }
-#eg-memory-panel :is(.egm-follow-closed,.egm-persona-floor)>summary::-webkit-details-marker { display:none; }
+#eg-memory-panel .egm-follow-closed>summary::-webkit-details-marker { display:none; }
 #eg-memory-panel .egm-follow-closed>summary .egm-ico { color:var(--egm-accent); width:15px; height:15px; }
 #eg-memory-panel .egm-follow-closed:not([open])>summary .egm-ico { transform:rotate(-90deg); }
-#eg-memory-panel .egm-persona-floor>summary { flex-wrap:wrap; }
-#eg-memory-panel .egm-persona-floor>summary::before {
-    content:"";
-    width:6px;
-    height:6px;
-    border-bottom:1.5px solid var(--egm-accent);
-    border-right:1.5px solid var(--egm-accent);
-    transform:rotate(-45deg);
-}
-#eg-memory-panel .egm-persona-floor[open]>summary::before { transform:rotate(45deg); }
-#eg-memory-panel [data-wb="personaWorkspace"] { gap:var(--egm-block-gap); }
-#eg-memory-panel [data-wb="personaWorkspace"]>.egm-settings-card {
-    min-width:0;
-    grid-template-columns:minmax(0,1fr);
-    padding:0;
-    border:0;
-    background:none;
-    box-shadow:none;
-    gap:var(--egm-inner-gap);
-}
-#eg-memory-panel [data-wb="personaWorkspace"] .egm-section-title {
-    display:flex;
-    align-items:center;
-    gap:8px;
-    flex:1 1 auto;
-    color:var(--egm-sub);
-    font-size:13.5px;
-}
-#eg-memory-panel [data-wb="personaWorkspace"] .egm-section-title .egm-ico {
-    width:15px;
-    height:15px;
-    color:var(--egm-accent);
-}
-#eg-memory-panel :is([data-wb="roleRelations"],[data-wb="personaMemories"]) .egm-section-title::after {
-    content:"";
-    height:1px;
-    flex:1;
-    background:var(--egm-line);
-}
-#eg-memory-panel [data-wb="personaProfile"] .egm-section-title { font-size:16.5px; color:var(--egm-ink); }
-#eg-memory-panel [data-wb="personaWorkspace"] :is(.egm-persona-bio,.egm-rel-row) {
-    min-width:0;
-    padding:var(--egm-card-pad);
-    border:1px solid var(--egm-line);
-    border-radius:11px;
-    background:var(--egm-glass);
-}
-#eg-memory-panel .egm-persona-bio { display:grid; gap:6px; }
-#eg-memory-panel .egm-persona-bio .egm-persona-name { font-size:14px; font-weight:700; opacity:1; }
-#eg-memory-panel .egm-persona-bio .egm-persona-text { font-size:13px; color:var(--egm-ink); }
-#eg-memory-panel [data-wb="personaWorkspace"] .egm-rel-row { font-size:13px; line-height:1.5; }
-#eg-memory-panel [data-wb="personaWorkspace"] .egm-rel-row :is(.egm-rel-note,small) { color:var(--egm-sub); }
-#eg-memory-panel [data-wb="personaWorkspace"] .egm-rel-note { margin-top:3px; }
-#eg-memory-panel [data-wb="personaCommitments"] { margin-bottom:0; }
-#eg-memory-panel .egm-persona-floor { min-width:0; border-color:var(--egm-line); }
-#eg-memory-panel .egm-persona-floor[open] { padding:0; background:none; border:none; }
-#eg-memory-panel .egm-persona-floor[open] summary { color:var(--egm-accent); padding-inline-start:4px; }
-#eg-memory-panel .egm-persona-record:last-child { margin-bottom:0; }
-#eg-memory-panel .egm-persona-record .egm-profile-head { gap:4px; }
-#eg-memory-panel .egm-persona-record .egm-profile-head button { margin-inline-start:auto; gap:4px; }
-#eg-memory-panel .egm-persona-record .egm-profile-head small { flex:1 1 60px; }
 @container (max-width:363px) {
     #eg-memory-panel [data-tabpanel="memories"] { --egm-memory-pad:10px; --egm-memory-gap:4px; }
     #eg-memory-panel .egm-npc-picker .egm-npc-pill { padding-inline:8px !important; gap:4px; font-size:12px !important; }
@@ -519,34 +456,7 @@
     color:var(--egm-muted);
 }
 
-#eg-memory-panel .egm-role-field .egm-role-value {
-    flex:1 0 100%;
-    max-width:100%;
-    color:var(--egm-ink);
-    white-space:pre-wrap;
-    overflow-wrap:anywhere;
-    font-size:13px;
-    font-weight:400;
-    line-height:1.5;
-}
-#eg-memory-panel .egm-role-field .egm-persona-text,
-#eg-memory-panel [data-wb="legacyPersona"] .egm-persona-text {
-    margin-block:6px;
-    padding:7px 10px;
-    border-inline-start:2px solid var(--egm-accent);
-    color:var(--egm-sub);
-    white-space:pre-wrap;
-    overflow-wrap:anywhere;
-    font-size:13px;
-}
-#eg-memory-panel [data-persona-edit] { width:100%; resize:vertical; }
-#eg-memory-panel .egm-role-field summary .egm-role-value { margin-inline:0; }
-#eg-memory-panel .egm-role-field { margin-block-start:0; }
-#eg-memory-panel [data-role-field="more"] .egm-role-field:not([open]) { background:none; padding:5px 2px; border:0; border-bottom:1px solid var(--egm-line); border-radius:0; }
-#eg-memory-panel [data-role-field="more"] .egm-role-field .egm-role-value { display:none; }
-#eg-memory-panel [data-wb="personaProfile"]>.egm-profile-head small { color:var(--egm-sub); font-size:11px; }
-
-/* Source links are shared by the protagonist and the NPC profile. */
+/* Source links are shared across all character profiles. */
 #eg-memory-panel [data-wb="npcProfileCard"] {
     gap:var(--egm-inner-gap);
 }

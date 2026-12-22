@@ -8,7 +8,7 @@ import { remapCommitmentBranch, remapCommitmentPeople } from './commitment_histo
 import { addEvidence, cloneEvidence } from './knowledge_history.js';
 import { mapReceipts, updateReceipts } from './recall_counts.js';
 import { updateAllBeliefs } from './perspective_beliefs.js';
-import { isPersonaReference, reservedPersonaId } from './persona_identity.js';
+import { reservedPersonaId, resolvePersonaId } from './persona_identity.js';
 
 
 export function getAliasOwners(graph, nameOrAlias) {
@@ -86,6 +86,12 @@ export function resolveNpcId(graph, nameOrAlias, options = null) {
     if (!trimmed) return trimmed;
     // 1. 精确规范 ID 永远优先
     if (graph.npcs.has(trimmed) || isDisguise(trimmed)) return trimmed;
+
+    const floor = options && typeof options === 'object' ? (options.floor ?? null) : null;
+    if (/^(?:玩家|主角|user|\{\s*user\s*\}|\{\{\s*user\s*\}\})$/i.test(trimmed) || /\s*[（(]\s*user\s*[）)]$/i.test(trimmed)) {
+        const personaId = resolvePersonaId(graph, trimmed, floor);
+        if (personaId && graph.npcs.has(personaId)) return personaId;
+    }
 
     const lower = trimmed.toLowerCase();
     const rawCtx = options && typeof options === 'object' ? options.contextNpcs : null;
@@ -596,6 +602,14 @@ export function mergeNpcs(graph, sourceNpcId, targetNpcId, { keepSourceAsAlias =
         npcId: row.npcId === srcId ? dstId : row.npcId,
         targetNpcId: row.targetNpcId === srcId ? dstId : row.targetNpcId
     }));
+    if (srcNpc.isProtagonist) dstNpc.isProtagonist = true;
+    if (srcNpc.avatarKey && !dstNpc.avatarKey) dstNpc.avatarKey = srcNpc.avatarKey;
+    if (graph.activePersonaId === srcId) graph.activePersonaId = dstId;
+    if (graph.personaFloors?.size) {
+        for (const [fl, pid] of graph.personaFloors) {
+            if (pid === srcId) graph.personaFloors.set(fl, dstId);
+        }
+    }
     graph.npcs.delete(srcId);
     graph.rebuildDerivedIndexes();
     return {
@@ -630,7 +644,7 @@ export function expandParticipants(graph, participants, sceneFallback = null) {
             result.add(graph.resolveNpcId(trimmed, ctxOpts));
         }
     }
-    return [...result].filter(id => !isPersonaReference(graph, id));
+    return [...result];
 }
 
 export function excludeNpcRecord(graph, record) {
@@ -679,6 +693,12 @@ export function excludeNpcRecord(graph, record) {
             graph.knowledgeEdges.delete(npcId);
         }
     }
+    if (isSelectedNpc(graph.activePersonaId, null)) graph.activePersonaId = null;
+    if (graph.personaFloors?.size) {
+        for (const [fl, pid] of [...graph.personaFloors.entries()]) {
+            if (isSelectedNpc(pid, null)) graph.personaFloors.delete(fl);
+        }
+    }
     for (const archivedId of [...graph.archivedNpcs]) {
         if (isSelectedNpc(archivedId, null)) graph.archivedNpcs.delete(archivedId);
     }
@@ -722,7 +742,7 @@ export function addTrackedNpc(graph, name) {
  * 因而共同历史、别名占用与其他角色的授权保持原样。
  */
 export function archiveNpc(graph, npcId) {
-    if (isPersonaReference(graph, npcId) || reservedPersonaId(graph, npcId)) return null;
+    if (reservedPersonaId(graph, npcId)) return null;
     const resolved = graph.resolveNpcId(npcId);
     if (typeof resolved !== 'string' || !resolved.trim() || graph.findExcludedNpc(resolved)) return null;
     graph.archivedNpcs.add(resolved);
@@ -756,11 +776,13 @@ export function registerNpc(graph, npcId, name = npcId, aliases = []) {
         ? [...new Set(aliases.filter(a => typeof a === 'string' && a.trim()).map(a => a.trim()))]
         : [];
     if (!graph.npcs.has(resolved)) {
-        graph.npcs.set(resolved, { id: resolved, name: name || resolved, aliases: cleanAliases });
+        const displayName = (typeof name === 'string' && name.trim() && resolved === npcId) ? name.trim() : resolved;
+        graph.npcs.set(resolved, { id: resolved, name: displayName, aliases: cleanAliases });
         graph.knowledgeEdges.set(resolved, new Map());
     } else {
         const npc = graph.npcs.get(resolved);
-        if (name && name !== resolved) npc.name = name;
+        // Never overwrite an existing display name when called via an alias or user token default argument.
+        if (name && name !== resolved && name !== npcId) npc.name = name;
         if (cleanAliases.length) {
             npc.aliases = [...new Set([...(npc.aliases || []), ...cleanAliases])];
         }

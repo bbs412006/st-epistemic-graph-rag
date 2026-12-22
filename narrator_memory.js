@@ -92,14 +92,13 @@ export function attributionRows(graph, floor = Infinity, { enabledOnly = false, 
         for (const [id, edge] of edges || []) if (!(edge.learnedAtMsg > floor)) held.add(id);
     };
     for (const edges of graph.knowledgeEdges.values()) collect(edges);
-    for (const persona of graph.personas.values()) collect(persona.knowledge);
     for (const c of graph.commitments.values()) {
         if (c.createdAtMsg > floor) continue;
         if (c.factId) covered.add(c.factId);
         if (c.content) coveredText.add(key(c.content));
     }
     const rows = new Map(), restricted = new Set(), latest = new Map();
-    const names = new Set([...graph.npcs.keys(), ...[...graph.personas.values()].map(p => p.name)]);
+    const names = new Set(graph.npcs.keys());
     for (const npc of graph.npcs.values()) {
         if (npc.name) names.add(npc.name);
         for (const alias of npc.aliases || []) names.add(alias);
@@ -117,7 +116,7 @@ export function attributionRows(graph, floor = Infinity, { enabledOnly = false, 
             if (group && (!prev || fact.messageId>prev.messageId || (fact.messageId===prev.messageId &&
                 (fact.orderIndex??0)>(prev.orderIndex??0)))) latest.set(group,fact);
         }
-        if (held.has(fact.id) || covered.has(fact.id) || (fact.narrative && !publicNotice(fact)) || graph.isPersonaFact?.(fact)) {
+        if (held.has(fact.id) || covered.has(fact.id) || (fact.narrative && !publicNotice(fact))) {
             coveredText.add(key(fact.content));
             continue;
         }
@@ -171,7 +170,7 @@ export function literalActor(graph, fact, event, sentences) {
     const text = key(fact.content);
     if (!sentences.has(text) || privateOrUncertain.test(text) || /[，,：:、]|据称|故意谎称|可能|并没|试图|以为|声称|其实没|并不|不曾|假装|并没有|否认|只是想/u.test(text)) return '';
     const actors = (event.participants || []).filter(id => {
-        if (!graph.npcs.has(id) || graph.archivedNpcs.has(id) || graph.isPersonaReference(id)) return false;
+        if (!graph.npcs.has(id) || graph.archivedNpcs.has(id)) return false;
         const name = graph.npcs.get(id).name;
         if (!name || name.length < 2 || !text.startsWith(name) || graph.resolveNpcId(name) !== id) return false;
         if (event.trackedNpcs?.length && !event.trackedNpcs.includes(id)) return false;

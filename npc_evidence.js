@@ -108,6 +108,8 @@ function witnessed(prose, names, content, others) {
         for (const name of names) {
             if (!name) continue;
             for (let i = sentence.indexOf(name); i >= 0; i = sentence.indexOf(name, i + name.length)) {
+                if (name === '你' && sentence[i + 1] === '们') continue;
+                if (name === 'you' && (/[\p{L}\p{N}_]/u.test(sentence[i - 1] || '') || /[\p{L}\p{N}_]/u.test(sentence[i + 3] || ''))) continue;
                 const before = sentence.slice(Math.max(0, i - 80), i).split(',').at(-1);
                 if (uncertainObservation.test(before) || reported.test(before) || observation.test(before)) continue;
                 const clauses = sentence.slice(i + name.length, i + name.length + 1800).trimStart().split(',', 3);
@@ -172,6 +174,8 @@ function contradiction(body, start, quote, names, topic, { speaker = false, type
     }
     for (const name of names) {
         for (let pos = body.indexOf(name, start); pos >= 0 && pos < end; pos = body.indexOf(name, pos + name.length)) {
+            if (name === '你' && body[pos + 1] === '们') continue;
+            if (name === 'you' && (/[\p{L}\p{N}_]/u.test(body[pos - 1] || '') || /[\p{L}\p{N}_]/u.test(body[pos + 3] || ''))) continue;
             if (wordsAt >= 0 && pos >= wordsAt && pos < wordsAt + heard.length) continue;
             const before = body.slice(Math.max(0, pos - 60), pos);
             const tail = body.slice(pos + name.length, pos + name.length + 240).trimStart();
@@ -212,17 +216,33 @@ function contradiction(body, start, quote, names, topic, { speaker = false, type
     return false;
 }
 
+const PROTAG_TOKENS = new Set(['user', '{{user}}', '{user}', '主角', '玩家']);
+const protagSecondPerson = (slice) => {
+    const out = [];
+    if (/你(?!们)/u.test(slice)) out.push('你');
+    if (/\byou\b/i.test(slice)) out.push('you');
+    return out;
+};
+const indexOfRef = (text, ref) => {
+    if (ref === '你') return text.search(/你(?!们)/u);
+    if (ref === 'you') return text.search(/\byou\b/i);
+    return text.indexOf(ref);
+};
+
 // One verifier per filtered scene/source. Never use approximate n-gram quote
 // matching here: losing a single 没 can reverse the entire observation.
 export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
     const body = clean(prose);
+    const narrativeBody = body.replace(/"[^"]*(?:"|$)/gu, m => ' '.repeat(m.length));
     const people = new Map();
     const namesFor = (raw, known) => {
         if (people.has(raw)) return people.get(raw);
         const id = graph?.resolveNpcId?.(raw);
         const npc = known || graph?.npcs?.get(id);
         const aliases = [npc?.name, ...(npc?.aliases || [])].filter(n => n && (!graph || graph.resolveNpcId?.(n) === id));
-        const names = [...new Set([raw, id, ...aliases].map(clean).filter(Boolean))];
+        const rawClean = clean(raw);
+        const includeRaw = rawClean && !(id && id !== raw && PROTAG_TOKENS.has(rawClean));
+        const names = [...new Set([includeRaw ? raw : '', id, ...aliases].map(clean).filter(Boolean))];
         people.set(raw, names);
         return names;
     };
@@ -231,7 +251,10 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
         const out = new Set();
         const add = (raw) => {
             const c = clean(raw);
-            if (c && c.length >= 2 && !own.has(c) && !names.some(n => n.includes(c))) out.add(c);
+            if (!c || c.length < 2 || PROTAG_TOKENS.has(c)) return;
+            const resolved = graph?.resolveNpcId?.(raw);
+            if (resolved && own.has(clean(resolved))) return;
+            if (!own.has(c) && !names.some(n => n.includes(c))) out.add(c);
         };
         if (graph?.npcs?.size) {
             for (const [id, npc] of graph.npcs) {
@@ -282,26 +305,43 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
         if (!span || rawQuote.length > 1800 || /[<>]/u.test(rawQuote)) return '本段正文没有这句引文';
         const start = span.start;
         const quote = span.matched;
+        const narrativeQuote = quote ? narrativeBody.slice(start, start + quote.length) : narrativeBody;
+        const ownerId = owner?.id || graph?.resolveNpcId?.(grant.npcId) || '';
+        const isProtag = Boolean(ownerId && graph?.isProtagonistId?.(ownerId));
         const names = namesFor(grant.npcId, owner);
+        const protagRefs = isProtag ? protagSecondPerson(narrativeQuote) : [];
         const type = grant.sourceType ?? 'WITNESS';
         let pronounInfo = null;
         if (quote && !names.some(n => quote.includes(n))) {
-            pronounInfo = resolvePronounAntecedent(quote, start, names, type);
-            if (!pronounInfo) return '引文未包含获知者';
+            if (protagRefs.length) {
+                pronounInfo = { contextStart: start, pronounNames: protagRefs, secondPerson: true };
+            } else {
+                pronounInfo = resolvePronounAntecedent(quote, start, names, type);
+                if (!pronounInfo) return '引文未包含获知者';
+            }
         }
         const told = type === 'HEARSAY' || type === 'RUMOR_FALSE';
         const version = clean(grant.distortedContent);
         const heard = told ? version : '';
         const speakers = told ? namesFor(grant.sourceNpc) : [];
-        if (quote && told && (!speakers.some(n => quote.includes(n)) || !heard || !includesQuote(quote, heard) || normalizeQuoteText(heard) === normalizeQuoteText(quote))) {
+        const sourceId = told ? graph?.resolveNpcId?.(grant.sourceNpc) : '';
+        const sourceProtagRefs = told && sourceId && graph?.isProtagonistId?.(sourceId) ? protagSecondPerson(narrativeQuote) : [];
+        const hasSpeakerInQuote = speakers.some(n => quote.includes(n)) || sourceProtagRefs.length > 0;
+        if (quote && told && (!hasSpeakerInQuote || !heard || !includesQuote(quote, heard) || normalizeQuoteText(heard) === normalizeQuoteText(quote))) {
             return '引文缺少传话者或实际听到的内容';
         }
-        if (quote && told && names.some(n => {
-            const at = quote.indexOf(n);
+        const effectiveSpeakers = sourceProtagRefs.length ? [...speakers, ...sourceProtagRefs] : speakers;
+        const listenerRefs = protagRefs.length ? [...names, ...protagRefs] : names;
+        if (quote && told && listenerRefs.some(n => {
+            const hay = protagRefs.includes(n) ? narrativeQuote : quote;
+            const at = indexOfRef(hay, n);
             if (at < 0) return false;
             const after = quote.slice(at + n.length).trimStart();
             const match = after.match(/^(?:告诉|转告|通知|告知|提醒|叮嘱|told\b|informed\b)了?\s*/u);
-            return match && speakers.some(s => after.slice(match[0].length).startsWith(s));
+            return match && effectiveSpeakers.some(s => {
+                const rest = after.slice(match[0].length);
+                return s === '你' ? /^你(?!们)/u.test(rest) : s === 'you' ? /^you\b/i.test(rest) : rest.startsWith(s);
+            });
         })) return '引文中的传话方向相反';
         if (quote && type === 'INFERRED' && (!version || !includesQuote(quote, version) || normalizeQuoteText(version) === normalizeQuoteText(quote))) {
             return '引文缺少角色实际推断的内容';
@@ -309,7 +349,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
         let topic = heard || (type === 'INFERRED' && version) || clean(fact?.content);
         for (const name of names) topic = topic.replaceAll(name, ' ');
         topic = topic.replace(/[.,;!?"]/gu, ' ').trim();
-        const subjectNames = pronounInfo ? pronounInfo.pronounNames : names;
+        const subjectNames = pronounInfo ? pronounInfo.pronounNames : (protagRefs.length ? [...names, ...protagRefs] : names);
         if (type === 'WITNESS' || type === 'ACTOR') {
             const content = clean(fact?.content);
             const restricted = content && (fact?.isSecret || concealed.test(content));
@@ -318,13 +358,19 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
                 // the immediately preceding direct speech, not the speech.
                 const received = type === 'WITNESS' && !restricted &&
                     body.slice(0, start).endsWith('"' + version + '"') &&
-                    names.some(n => quote.startsWith(n) && /^(?:只|也|亲耳)?听到(?:了)?这句话(?:[,.]|$)/u.test(quote.slice(n.length)));
+                    listenerRefs.some(n => {
+                        const hay = protagRefs.includes(n) ? narrativeQuote : quote;
+                        return (n === '你' ? /^你(?!们)/u.test(hay) : n === 'you' ? /^you\b/i.test(hay) : hay.startsWith(n)) &&
+                            /^(?:只|也|亲耳)?听到(?:了)?这句话(?:[,.]|$)/u.test(quote.slice(n.length));
+                    });
                 if (!received) return '直接获知的版本须有原句';
             }
             // Compatible with older public observations such as the light
             // coming on. A roster alone cannot witness another person's act.
-            if (type === 'WITNESS' && !quote && !restricted && !names.some(n => body.includes(n)) &&
+            if (type === 'WITNESS' && !quote && !restricted && !names.some(n => body.includes(n)) && !protagRefs.length &&
                 otherNamesFor(names).some(n => content.includes(n))) return '未在原文找到该行为的目击者';
+            if (restricted && type === 'ACTOR' && !quote && !names.some(n => content.includes(n)) &&
+                otherNamesFor(names).some(n => content.includes(n))) return '未在原文找到该行为的亲历者';
             if (restricted && type === 'WITNESS') {
                 const prefix = body.slice(0, start);
                 if (quote && ((prefix.match(/"/g)?.length || 0) % 2 ||
@@ -335,8 +381,8 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
                 return '原文明确拒收，不能记为已收到';
             }
             if (restricted && type === 'ACTOR') {
-                if (names.some(n => {
-                    const at = content.indexOf(n);
+                if (listenerRefs.some(n => {
+                    const at = indexOfRef(content, n);
                     return at > 0 && /(?:装有|藏有|暗藏|装着|内藏)[^.,;!?]*(?:交给|递给|送给|还给|交到|递到)了?$/u.test(content.slice(0, at));
                 })) return '收到容器不能证明知道隐藏内容';
                 const hiding = hiddenAction.exec(content.replace(/[.!]$/u, ''));
@@ -357,7 +403,8 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
             }
             if (fact?.isSecret && !overlaps(quote, topic)) return '引文没有对应的秘密';
             if (!perceived.test(quote) && subjectNames.some(n => {
-                const at = quote.indexOf(n);
+                const hay = protagRefs.includes(n) ? narrativeQuote : quote;
+                const at = indexOfRef(hay, n);
                 return at >= 0 && onlyPresence.test(quote.slice(at + n.length).split(/[,.!?\n;]/u)[0]);
             })) return '仅在场不能证明亲历或目击';
         }
@@ -377,6 +424,15 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
         // Older realtime deltas have no quote. Keep them unless the narrative
         // itself explicitly contradicts the proposed acquisition.
         if (pronounInfo) {
+            if (pronounInfo.secondPerson) {
+                if (contradiction(narrativeBody, start, narrativeQuote, pronounInfo.pronounNames, topic, {type, heard}) ||
+                    contradiction(body, start, quote, names, topic, {type, heard}) ||
+                    (told && contradiction(body, start, quote, speakers, topic, {speaker:true, type, heard})) ||
+                    (told && sourceProtagRefs.length && contradiction(narrativeBody, start, narrativeQuote, sourceProtagRefs, topic, {speaker:true, type, heard}))) {
+                    return '正文与获知方式冲突';
+                }
+                return '';
+            }
             const contextQuote = body.slice(pronounInfo.contextStart, start + quote.length);
             if (contradiction(body, pronounInfo.contextStart, contextQuote, names, topic, {type, heard}) ||
                 contradiction(body, start, quote, pronounInfo.pronounNames, topic, {type, heard})) {
@@ -385,7 +441,9 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
             return '';
         }
         if (contradiction(body, start, quote, names, topic, {type, heard}) ||
-            (told && contradiction(body, start, quote, speakers, topic, {speaker:true, type, heard}))) {
+            (protagRefs.length && contradiction(narrativeBody, start, narrativeQuote, protagRefs, topic, {type, heard})) ||
+            (told && contradiction(body, start, quote, speakers, topic, {speaker:true, type, heard})) ||
+            (told && sourceProtagRefs.length && contradiction(narrativeBody, start, narrativeQuote, sourceProtagRefs, topic, {speaker:true, type, heard}))) {
             return '正文与获知方式冲突';
         }
         return '';

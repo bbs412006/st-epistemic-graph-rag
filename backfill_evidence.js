@@ -120,23 +120,23 @@ export function archiveEvidenceLocator(source, chat) {
 // The host's display name is only a hint for extraction. The binding and the
 // acquisition floor always come from the verified source, never the model.
 export function sourcePersona(graph, source) {
-    if (!graph?.personas?.size || !source.refs?.length) return null;
-    const ids = new Set(source.refs.map(([floor]) => graph.personaIdAtFloor(floor)));
+    if (!graph?.npcs?.size || !source.refs?.length) return null;
+    const ids = new Set(source.refs.map(([floor]) => graph.personaIdAtFloor?.(floor)).filter(Boolean));
     if (ids.size !== 1) return null;
     const id = [...ids][0];
-    const person = graph.personas.get(id);
+    const person = graph.npcs.get(id);
     if (!person) return null;
     const names = [person.name, ...(person.aliases || [])].filter(n => graph.resolvePersonaId(n, source.refs[0][0]) === id);
     // Prefer the original name in a historical passage after a rename.
     names.sort((a,b) => Number(source.text.includes(b)) - Number(source.text.includes(a)));
-    return { id, name: names.shift() || '', aliases: names };
+    return { id, name: names.shift() || person.name || id, aliases: names };
 }
 
 export function backfillPersonaHint(graph, batch) {
     const owners = batch.map(source => sourcePersona(graph, source)?.name || null);
     if (!owners.some(Boolean)) return '';
-    return '\nPlayer name by SOURCE index (null means unknown): ' + JSON.stringify(owners) + '. ' +
-        'Use user for durable player state. Only NPCs receive grants. Quote the full sentence supporting each change. Do not add the player to trackedNpcs or aliases.\n';
+    return '\nProtagonist name by SOURCE index (null means unknown): ' + JSON.stringify(owners) + '. ' +
+        'Treat the protagonist identically to every other character: use their actual name (mapping second-person "你"/"you" in narration or "我"/"I" in user lines to that name) in participants, trackedNpcs, grants, profilePatches, relations, commitments, and aliases. Quote the full sentence supporting each change.\n';
 }
 
 // Require a shared subject matter beyond the observer and the reporting

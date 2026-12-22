@@ -13,3 +13,4 @@ export * from '../profile_review.js';
 export {collectCharacterLoreEntries,matchLoreEntriesForNpc,localBackfillProfile,profileSettingSources,extractLocalLoreSeed} from '../lore_profile_sync.js';
 export {GROUP_TERMS,isGenericTitleAlias} from '../graph_primitives.js';
 export {reconcileRejectedPairs} from '../floor_evidence.js';
+export {currentRelations} from '../persona_link.js';

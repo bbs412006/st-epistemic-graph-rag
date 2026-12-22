@@ -17,8 +17,7 @@ const generic = /^(?:承诺|约定|约在|答应|履行|如约|约好|相约|保
 
 function direct(graph, id, fact, at) {
     if (fact.authorRevoked?.includes(id)) return false;
-    const edge = graph.personas.has(id) ? graph.personaEvidenceAt(id,fact.id,at)
-        : graph.knowledgeAt(id,fact.id,at);
+    const edge = graph.knowledgeAt(id,fact.id,at);
     return edge && !edge.distortedContent && !edge.forgotten && !edge.conflictRumor &&
         edge.confidence !== 0 && ['ACTOR','WITNESS'].includes(edge.sourceType) &&
         edge.learnedAtMsg === fact.messageId;
@@ -243,7 +242,7 @@ export function applyFollowupEvidence({graph,items,proseAt,autoCommitments=true,
         return event && !event.manual && !event.npcRepair && !event.sourceDeleted &&
             !graph.isFactSourceDeleted(fact) && validFact(fact);
     };
-    const subjectsOf = subjectLookup(new Set([...graph.npcs.keys(), ...Array.from(graph.personas.values(),p=>p.name)].filter(Boolean)));
+    const subjectsOf = subjectLookup(new Set([...graph.npcs.keys(), ...Array.from(graph.npcs.values(), p => p.name)].filter(Boolean)));
     let heads;
     const sources = new Map();
     for (const choices of groupedCandidates(candidates)) {

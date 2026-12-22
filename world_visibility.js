@@ -12,10 +12,6 @@ export function hasFactHolderAtFloor(graph, factId, currentMsgId = Infinity) {
         const edge = edges?.get?.(factId);
         if (edge && !(edge.learnedAtMsg > currentMsgId)) return true;
     }
-    for (const persona of graph.personas?.values?.() || []) {
-        const edge = persona?.knowledge?.get?.(factId);
-        if (edge && !(edge.learnedAtMsg > currentMsgId)) return true;
-    }
     return false;
 }
 

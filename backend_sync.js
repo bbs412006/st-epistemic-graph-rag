@@ -63,9 +63,11 @@ export function stripEmbeddingsFromSerialized(serialized) {
         ...(Array.isArray(serialized.excludedNpcs) && serialized.excludedNpcs.length ? {excludedNpcs:serialized.excludedNpcs.map(n=>({...n,aliases:[...(n.aliases||[])]}))} : {}),
         ...(Array.isArray(serialized.archivedNpcs) && serialized.archivedNpcs.length ? { archivedNpcs: [...serialized.archivedNpcs] } : {}),
         ...(Array.isArray(serialized.personas) && serialized.personas.length ? {
-            personas: serialized.personas.map(([id, actor]) => [id, snapshotActor(actor)]),
-            activePersonaId: serialized.activePersonaId || null,
-            personaFloors: (serialized.personaFloors || []).map(([floor, id]) => [floor, id])
+            personas: serialized.personas.map(([id, actor]) => [id, snapshotActor(actor)])
+        } : {}),
+        ...(serialized.activePersonaId ? { activePersonaId: serialized.activePersonaId } : {}),
+        ...(Array.isArray(serialized.personaFloors) && serialized.personaFloors.length ? {
+            personaFloors: serialized.personaFloors.map(([floor, id]) => [floor, id])
         } : {}),
         npcs: Array.isArray(serialized.npcs) ? serialized.npcs.map(([k, v]) => [k, snapshotActor(v)]) : [],
         entities: Array.isArray(serialized.entities) ? serialized.entities.map(([k, arr]) => [k, Array.isArray(arr) ? [...arr] : []]) : [],
@@ -351,7 +353,7 @@ export function verifiedIndexDrift(local,remote,fields,rows,stamp) {
         if (user<previous.length) {
             if (JSON.stringify(previous[user])!==JSON.stringify(pair)) return false;
         } else if (i<b.length) return false;
-        if (pair[1]!==verifiedPersonaForRow(local.personas,rows[i])) return false;
+        if (pair[1]!==verifiedPersonaForRow(local.personas?.length ? local.personas : local.npcs,rows[i])) return false;
         user++;
     }
     return user===current.length && (current.length>previous.length || a.length>b.length);

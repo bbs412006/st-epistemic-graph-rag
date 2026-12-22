@@ -22,7 +22,6 @@ export function retireBackfillEvents(staged, ids) {
         staged.facts.delete(id);
         for (const entity of fact.entities || []) staged.entities.get(entity)?.delete(id);
         for (const edges of staged.knowledgeEdges.values()) edges.delete(id);
-        for (const p of staged.personas?.values() || []) p.knowledge.delete(id);
     }
     staged.beliefObservations = staged.beliefObservations.filter(r=>!ids.has(r.sceneId) && !removed.has(r.factId));
     for (const id of ids) staged.events.delete(id);
@@ -189,7 +188,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         projectRoles(merged,source,staged.events.get(id));
         const pending=!refusedCount && !item.skippedCount && pendingEvidence(source,id);
         if (!pending && !receipt.book && !refusedCount && !item.skippedCount) {
-            if (staged.personas.size && buildFloorCoverageIndex(staged).profileEvents.has(id)) {
+            if (buildFloorCoverageIndex(staged).profileEvents.has(id)) {
                 receipt.profileOnly=true;
                 receipt.archiveComplete=false;
                 confirmed++;

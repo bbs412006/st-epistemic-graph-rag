@@ -48,13 +48,10 @@ export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {})
             continue;
         }
         substantive.add(fact.eventId);
-        if (!known.has(fact.id)) {
-            const actor=graph.personaIdAtFloor?.(fact.messageId);
-            if (actor && (fact.personaAction===actor || fact.roleChange?.id===actor) &&
-                !fact.evidenceIssue && !fact.authorRevoked?.length && !fact.authorOriginalContent)
-                profileEvents.add(fact.eventId);
-            else unresolved.add(fact.eventId);
-        }
+        const profileBacked = Boolean(fact.sheetProof && !fact.isSecret && !fact.evidenceIssue && !fact.authorRevoked?.length &&
+            !fact.authorOriginalContent);
+        if (!known.has(fact.id) && !profileBacked) unresolved.add(fact.eventId);
+        if (profileBacked && !known.has(fact.id)) profileEvents.add(fact.eventId);
         if (fact.worldVerified === true && !fact.isSecret && !fact.evidenceIssue && !fact.authorRevoked?.length &&
             !fact.authorOriginalContent && !known.has(fact.id)) worldEvents.add(fact.eventId);
         else otherEvents.add(fact.eventId);
@@ -95,10 +92,11 @@ export function buildFloorCoverageIndex(graph, { requireKnowledge = true } = {})
             event.backfill?.rejectedFactIds?.length) worldEvents.delete(id);
     }
     for (const id of profileEvents) {
-        const e=graph.events.get(id);
-        if (unresolved.has(id)||!e||e.backfill?.book||e.backfill?.refusedGrantCount||e.rejectedPairs?.length||
-            e.refusedGrantCount||e.incompleteExtraction||e.partialDelta||e.reviewPending||e.segmentIds?.length) profileEvents.delete(id);
-        else usableEvents.delete(id);
+        const event = graph.events.get(id);
+        if (unresolved.has(id) || usableEvents.has(id) || !event || event.rejectedPairs?.length || event.segmentIds?.length ||
+            event.partialDelta || event.incompleteExtraction || event.reviewPending || event.refusedGrantCount ||
+            event.backfill?.book || event.backfill?.sharedFactIds?.length || event.backfill?.refusedGrantCount ||
+            event.backfill?.rejectedFactIds?.length) profileEvents.delete(id);
     }
     if (requireKnowledge) {
         for (const event of realtime) {

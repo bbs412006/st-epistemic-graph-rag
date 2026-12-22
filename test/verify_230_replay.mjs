@@ -104,7 +104,7 @@ async function replay({hybrid=false,correctQuote=false,answers=null}={}) {
 
 test('P36 逐字获知与事实内伏笔规则只升级原厂内容',()=>{
     const sha = s => createHash('sha256').update(s).digest('hex');
-    assert.equal(sha(rule),'73f0be76d7d272ea49df0202c7d6b1970aa305a602ed02f157527f36a3931560');
+    assert.equal(sha(rule),'b86c91ae7d2dc72b50d91d77fdb3b670196896a830151e705c356710c12a7702');
     if (process.env.HARO_16018_PRESET) {
         const file=readFileSync(process.env.HARO_16018_PRESET);
         assert.equal(sha(file),'74a5daabd37eb393134f016e82169f4a3cb15244b21920c704ce7093373a6de1');

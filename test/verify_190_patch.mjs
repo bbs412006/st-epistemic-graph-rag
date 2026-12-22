@@ -122,7 +122,7 @@ test('手工编辑、撤销、遗忘、排除名单都不得被后到的增补�
     }
 });
 
-test('仅对明示 NPC 授予，不接受捏造的主角目击', async () => {
+test('仅对明示当事人授予，接受具名本人行动并拒绝捏造的主角目击', async () => {
     const { graph, patch } = await setup({participants:['沈星']});
     const personal = '林舟答应明晚在渡口交付密信。';
     const player = graph.bindPersona({ name1:'林舟', user_avatar:'lin.png', chat:[{}, {}, {mes:personal}] });
@@ -135,9 +135,9 @@ test('仅对明示 NPC 授予，不接受捏造的主角目击', async () => {
     });
     const own = [...graph.facts.values()].find(f => f.content === personal);
     const other = [...graph.facts.values()].find(f => f.content === promise);
-    assert.equal(graph.personaEvidenceAt(player.id,own.id,2),null);
-    assert.equal(graph.personaEvidenceAt(player.id,other.id,2),null);
-    assert.equal(graph.npcs.has('林舟'),false);
+    assert.equal(graph.npcs.has('林舟'),true);
+    assert.equal(graph.knowledgeAt(player.id,own.id,2)?.sourceType,'ACTOR');
+    assert.equal(graph.knowledgeAt(player.id,other.id,2),null);
     assert.ok(graph.knowledgeAt('陆离',other.id));
     assert.equal(graph.knowledgeAt('沈星',other.id),null);
 });

@@ -72,9 +72,11 @@ test('约定与线索按本人版本显示，完成默认折叠，改期、部�
     await click(quick);
     assert.equal(tea(actor).status,'open');
     await click('[data-action="selectPersona"]');
+    assert.equal(find('[data-wb="personaWorkspace"]'),null);
     assert.equal(find('[data-wb="personaMemories"]'),null);
     assert.equal(find('[data-wb="personaCommitments"]'),null);
-    assert.doesNotMatch(find('[data-wb="personaWorkspace"]').textContent,/密函|明晚|后天下午|寄明信片|@user:/);
+    assert.match(find(list).textContent,/明晚/);
+    assert.doesNotMatch(find(list).textContent,/后天下午|寄明信片|@user:/);
     assert.equal(tea(persona).status,'open');
     assert.equal(tea(actor).status,'open');
 });

@@ -16,7 +16,7 @@ export async function rosterProbe(mode) {
         await ingest(h,turn.message);
     }
     const target=crew.at(-1);
-    assert.equal(g.npcs.size,crew.length);
+    assert.equal([...g.npcs.values()].filter(n=>!n.isProtagonist).length,crew.length);
     assert.equal([...g.npcs.keys()].at(-1),target);
     chat.push(ask(target));
     Object.assign(env.getSettings(),{speakerMode:'manual',activeSpeaker:target});

@@ -109,12 +109,6 @@
     color: inherit;
 }
 #eg-memory-panel .egm-choice-trigger[data-choice="memorySort"] { width: 120px; min-height: 38px; padding: 0 10px; }
-#eg-memory-panel .egm-choice-trigger[data-choice="personaSort"] {
-    width: 100px;
-    min-height: 30px;
-    padding-inline: 8px;
-    font-size: 12px;
-}
 #eg-memory-panel .egm-choice-trigger[data-choice="mergeTarget"] { flex: 1 1 0; }
 #eg-memory-panel .egm-choice-trigger[data-choice="npcRepairMode"] { flex: 1 1 154px; }
 #eg-memory-panel .egm-choice-trigger.egm-api-mode { width: min(100%,300px); }
@@ -122,7 +116,6 @@
 @media (max-width:363px) {
     #eg-memory-panel .egm-choice-trigger { padding-inline: 7px; font-size: 12px; gap: 5px; }
     #eg-memory-panel .egm-choice-trigger[data-choice="memorySort"] { width: 106px; }
-    #eg-memory-panel .egm-choice-trigger[data-choice="personaSort"] { width: 86px; }
 }
 
 /* The dialog lives in the same theme scope and rises above nested editors,
