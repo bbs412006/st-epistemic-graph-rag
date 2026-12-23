@@ -202,7 +202,12 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
                     if (candidates.length) extraAliases.set(owner, [...new Set(candidates)]);
                 }
             }
-            verifyGrant[i] = npcGrantVerifier(prose, targetGraph, partRoster, { presentRoster, speakerNpc, extraAliases });
+            verifyGrant[i] = npcGrantVerifier(prose, targetGraph, partRoster, {
+                presentRoster,
+                speakerNpc,
+                extraAliases,
+                isUserMessage: Boolean(row?.is_user)
+            });
         }
     }
     const factByRef = new Map(usableFacts.map(f => [String(f.id ?? '').trim(), f]));

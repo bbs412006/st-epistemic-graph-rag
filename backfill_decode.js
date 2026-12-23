@@ -297,6 +297,17 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             if (given) forms.push(given);
             return [...new Set(forms.filter(Boolean))];
         };
+        const rawSpeaker = rawRow && !rawRow.is_user && !rawRow.is_system && typeof rawRow.name === 'string'
+            ? normalizeRole(rawRow.name)
+            : '';
+        const speakerNpc = rawSpeaker && rawSpeaker !== personaId &&
+            !/^(?:旁白|assistant|system|narrator)$/iu.test(rawSpeaker) ? rawSpeaker : '';
+        const personaProfileText = personaId && graph?.npcs?.get(personaId)?.profile
+            ? Object.values(graph.npcs.get(personaId).profile).filter(v => typeof v === 'string').join(' ')
+            : '';
+        const protagFemaleCue = /(?:^|[^\p{L}])她(?!们)|少女|女子|女性|姑娘|师姐|师妹|姐姐|妹妹|小姐|夫人|公主|女王|魔女|妖女|圣女|仙子|女修|长裙/u.test(personaProfileText);
+        const protagMaleCue = /(?:^|[^\p{L}])他(?!们)|少年|男子|男性|公子|师兄|师弟|哥哥|弟弟|先生|少爷|皇子|王爷|男修|男子常服/u.test(personaProfileText);
+        const protagProfileGender = protagFemaleCue && !protagMaleCue ? '她' : (protagMaleCue && !protagFemaleCue ? '他' : '');
         const matchesSourceRole = (haystack, name, allowFirstPerson = false) => {
             if (quoteMatches(haystack, name)) return true;
             const forms = npcSurfaceForms(name);
@@ -305,15 +316,36 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 const protagNames = [persona.name, ...(persona.aliases || [])].filter(Boolean);
                 if (protagNames.some(n => quoteMatches(haystack, n))) return true;
                 const nonDialogue = String(haystack || '').replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu, ' ');
+                // 2nd person ("你" / "you")
                 if (/(?:你(?!们)|\byou\b)/iu.test(nonDialogue)) return true;
-                if (allowFirstPerson && rawRow?.is_user && /(?:我(?!们)|\bI\b)/u.test(nonDialogue)) return true;
-                // In 1-on-1 / dialogue-heavy assistant replies, the protagonist is often
-                // addressed as "你" only inside spoken dialogue (e.g. "苏晴笑道：‘你回来了？’").
-                // Accept as floor-level presence when no other NPC is explicitly addressed before speech.
+                // 1st person ("我" / "I"): user messages OR 1st-person protagonist assistant narration
+                // (when assistant narration is not a 1st-person NPC card and does not use "你" in narration).
+                if (allowFirstPerson && /(?:我(?!们)|\bI\b)/u.test(nonDialogue)) {
+                    if (rawRow?.is_user) return true;
+                    const bodyAfterHeader = nonDialogue.replace(/^[^：:\n]{1,24}[：:]/u, '');
+                    const cardFirstPerson = Boolean(speakerNpc && !quoteMatches(bodyAfterHeader, speakerNpc));
+                    if (!cardFirstPerson && !/(?:你(?!们)|\byou\b)/iu.test(bodyAfterHeader)) return true;
+                }
+                // 1v1 / dialogue-heavy 2nd person ("你" inside spoken dialogue when no other NPC addressed)
                 if (allowFirstPerson && /(?:你(?!们)|\byou\b)/iu.test(String(haystack || ''))) {
                     const otherNpcs = allBatchPeople.map(normalizeRole).filter(n => n && n !== personaId && n.length >= 2);
                     const addressedOther = otherNpcs.some(o => new RegExp(`(?:对|向|跟|给|朝|问)${o.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'u').test(nonDialogue));
                     if (!addressedOther) return true;
+                }
+                // 3rd person ("他" / "她") for protagonist in continuous 3rd-person RP floors
+                // (e.g., mixed-gender 2-person scene with both 她 & 他, or known protagonist gender,
+                // or sole other participant acting directly on 他/她).
+                if (allowFirstPerson && /(?:他(?!们)|她(?!们))/u.test(nonDialogue)) {
+                    const hasHe = /他(?!们)/u.test(nonDialogue);
+                    const hasShe = /她(?!们)/u.test(nonDialogue);
+                    const namedOthersInFloor = [...new Set(rawParticipants.map(normalizeRole).filter(n => n && n !== personaId && quoteMatches(nonDialogue, n)))];
+                    if (protagProfileGender === '他' && hasHe) return true;
+                    if (protagProfileGender === '她' && hasShe) return true;
+                    if (hasHe && hasShe && namedOthersInFloor.length <= 1) return true;
+                    if (namedOthersInFloor.length === 1 && rawParticipants.length <= 2 &&
+                        /(?:将|把|对|向|给|跟|朝|冲|替|为|帮|带|扶|抱|压|吻|推|拉|拽|按住|游近|跨坐在|坐在|叫|让|问|告诉|通知|提醒|望着|看着|盯着|不等|剥|脱|解开|抵在)[^。！？!?\n；;，,]{0,8}(?:她|他)(?!们)/u.test(nonDialogue)) {
+                        return true;
+                    }
                 }
             }
             return false;
@@ -323,11 +355,6 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             : [];
         const participants = [...new Set(rawParticipants.map(normalizeRole).filter(n => n && matchesSourceRole(s.text, n, true)))];
         const earlierParticipants = [...new Set(rawEarlier.map(normalizeRole).filter(n => n && !participants.includes(n) && matchesSourceRole(s.text, n, true)))];
-        const rawSpeaker = rawRow && !rawRow.is_user && !rawRow.is_system && typeof rawRow.name === 'string'
-            ? normalizeRole(rawRow.name)
-            : '';
-        const speakerNpc = rawSpeaker && rawSpeaker !== personaId &&
-            !/^(?:旁白|assistant|system|narrator)$/iu.test(rawSpeaker) ? rawSpeaker : '';
         const legacyPersonaGrants = Array.isArray(item.personaGrants) && personaId
             ? item.personaGrants.filter(g => g && typeof g === 'object').map(g => ({ ...g, npcId: g.npcId || personaId, _fromPersonaGrants: true }))
             : [];
@@ -338,7 +365,8 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const verifyGrant = npcGrantVerifier(s.text, graph, [...participants, ...earlierParticipants], {
             presentRoster: participants,
             speakerNpc,
-            extraAliases
+            extraAliases,
+            isUserMessage: Boolean(rawRow?.is_user)
         });
         let skippedGrants = 0;
         const rejectGrant = (key,grant,reason) => {
@@ -362,10 +390,9 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             const rawGrantQuote = typeof rawGrant?.quote === 'string' && rawGrant.quote.trim()
                 ? rawGrant.quote
                 : (isPublicDirect && typeof fact?.quote === 'string' && fact.quote.trim() ? fact.quote : '');
-            if (!ids.has(grantFactKey) || !grantNpc || !rawGrantQuote ||
-                (!['ACTOR', 'WITNESS'].includes(rawGrant.sourceType) && !matchesSourceRole(rawGrantQuote, grantNpc, false))) {
+            if (!ids.has(grantFactKey) || !grantNpc || !rawGrantQuote) {
                 rejectGrant(grantFactKey,rawGrant,!ids.has(grantFactKey) ? '引用的事实未通过核验或编号不存在' :
-                    !grantNpc ? '未识别获知角色' : !rawGrantQuote ? '缺少授权引文' : '引文中未找到获知者');
+                    !grantNpc ? '未识别获知角色' : '缺少授权引文');
                 warnings.push(`source ${i}: skipped grant for ${rawGrant?.npcId || '?'} (unmatched quote or npcId)`);
                 continue;
             }
@@ -391,13 +418,15 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 warnings.push(`source ${i}: skipped grant with unsupported sourceType ${g.sourceType}`);
                 continue;
             }
-            const listenerNames = persona && g.npcId === personaId ? [g.npcId, persona.name, ...(persona.aliases || []), '你'] : npcSurfaceForms(g.npcId);
+            const listenerNames = persona && g.npcId === personaId
+                ? [g.npcId, persona.name, ...(persona.aliases || []), '你', '我', ...(protagProfileGender ? [protagProfileGender] : [])]
+                : npcSurfaceForms(g.npcId);
             if (['HEARSAY', 'RUMOR_FALSE'].includes(g.sourceType) && (
-                !g.sourceNpc || !matchesSourceRole(g.quote, g.sourceNpc, false) ||
+                !g.sourceNpc ||
                 !g.distortedContent?.trim() || !quoteMatches(g.quote, g.distortedContent) ||
                 explicitlyUnheard(g.quote, listenerNames, g.distortedContent)
             )) {
-                rejectGrant(grantFactKey,g,!g.sourceNpc || !matchesSourceRole(g.quote,g.sourceNpc,false) ?
+                rejectGrant(grantFactKey,g,!g.sourceNpc ?
                     '未找到传话者' : !g.distortedContent?.trim() || !quoteMatches(g.quote,g.distortedContent) ?
                         '实际听闻内容缺失或与引文不符' : '原文明示角色未听到');
                 warnings.push(`source ${i}: skipped ${g.sourceType} grant for ${g.npcId} (missing teller or distortedContent)`);

@@ -1328,5 +1328,131 @@ test('17. 分层核验：常规动作/后置反应/绑定主语感知阻断/在�
     assert.ok((hLive.graph.knowledgeEdges.get('苏晴')?.size || 0) >= 1, '实时建图应写入同场苏晴的角色记忆');
 });
 
+// ----------------------------------------------------------------------------
+// 18. 主角三种人称（第一人称“我”/第二人称“你”/第三人称“他/她”）+ 性别区分代词跨段/对话/转述归属与反泄密底线
+// ----------------------------------------------------------------------------
+test('18. 主角第一/二/三人称全识别、性别区分代词（她/他）跨段与对白说话人/转述归属，且严守同性消歧与休眠离场反泄密底线', () => {
+    // 18a. 主角第一人称（“我”）在助手正文中的 ACTOR / WITNESS / HEARSAY（同时保持第一人称 NPC 角色卡不串位）
+    const firstPersonProse = '洛玉衡身着素白长裙进入房间，将我从床上抱起。我自行脱下寝衣。\n她轻笑道：“今日轮到我照顾你，我要带你回昆仑。”';
+    const firstChat = [{ is_user: false, name: '旁白', mes: firstPersonProse, swipe_id: 0 }];
+    const gFirst = new LongTermEpistemicGraph(null);
+    gFirst.bindPersona({ name1: '萧既白', chat: firstChat });
+    gFirst.registerNpc('洛玉衡');
+    const [unitFirst] = planSources({ chat: firstChat }, '', null);
+    const decFirst = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['洛玉衡', '萧既白'],
+            trackedNpcs: ['洛玉衡', '萧既白'],
+            facts: [
+                { id: 'f1', content: '洛玉衡进入房间将萧既白从床上抱起。', quote: '洛玉衡身着素白长裙进入房间，将我从床上抱起。' },
+                { id: 'f2', content: '萧既白自行脱下寝衣。', quote: '我自行脱下寝衣。' },
+                { id: 'f3', content: '洛玉衡称今日轮到她照顾萧既白并要带他回昆仑。', quote: '她轻笑道：“今日轮到我照顾你，我要带你回昆仑。”' }
+            ],
+            grants: [
+                { npcId: '洛玉衡', factId: 'f1', sourceType: 'ACTOR', quote: '洛玉衡身着素白长裙进入房间，将我从床上抱起。' },
+                { npcId: '萧既白', factId: 'f1', sourceType: 'WITNESS', quote: '洛玉衡身着素白长裙进入房间，将我从床上抱起。' },
+                { npcId: '萧既白', factId: 'f2', sourceType: 'ACTOR', quote: '我自行脱下寝衣。' },
+                { npcId: '洛玉衡', factId: 'f3', sourceType: 'ACTOR', quote: '她轻笑道：“今日轮到我照顾你，我要带你回昆仑。”' },
+                { npcId: '萧既白', factId: 'f3', sourceType: 'HEARSAY', sourceNpc: '洛玉衡', distortedContent: '今日轮到我照顾你，我要带你回昆仑。', quote: '她轻笑道：“今日轮到我照顾你，我要带你回昆仑。”' }
+            ]
+        }]
+    }), [unitFirst], { chat: firstChat, graph: gFirst });
+    assert.equal(decFirst[0].epistemicGrants.length, 5, '第一人称主角正文中的 ACTOR / WITNESS / HEARSAY 与洛玉衡“她”说话均应全部写入');
+
+    // 18b. 主角第三人称（“他”）+ 唯一女角（“她”）全程无重复全名的双人连续楼层（复现真实线上日志 f2~f19 模式）
+    const thirdPersonProse = [
+        '洛玉衡身着素白长裙进入房间，将他从床上抱起。',
+        '“今日轮到我照顾你，我要带你回昆仑。”她垂眸看着他轻声说道。',
+        '随后她游近他，以替他揉出魔气为由将他抵在池壁玉阶上。',
+        '他主动亲吻洛玉衡，二人水下纠缠。',
+        '她微喘着低声道：\n\n“后殿灵泉已经温好，你自己脱掉脏衣裳随我入池。”'
+    ].join('\n');
+    const thirdChat = [{ is_user: false, name: '旁白', mes: thirdPersonProse, swipe_id: 0 }];
+    const gThird = new LongTermEpistemicGraph(null);
+    gThird.bindPersona({ name1: '萧既白', chat: thirdChat });
+    gThird.registerNpc('洛玉衡');
+    const [unitThird] = planSources({ chat: thirdChat }, '', null);
+    const decThird = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['洛玉衡', '萧既白'],
+            trackedNpcs: ['洛玉衡', '萧既白'],
+            facts: [
+                { id: 'a', content: '洛玉衡身着素白长裙进入房间，将萧既白从床上抱起。', quote: '洛玉衡身着素白长裙进入房间，将他从床上抱起。' },
+                { id: 'b', content: '洛玉衡称今日轮到她照顾萧既白并要带他回昆仑。', quote: '“今日轮到我照顾你，我要带你回昆仑。”她垂眸看着他轻声说道。' },
+                { id: 'c', content: '洛玉衡游近萧既白并将他抵在池壁玉阶上。', quote: '随后她游近他，以替他揉出魔气为由将他抵在池壁玉阶上。' },
+                { id: 'd', content: '萧既白主动亲吻洛玉衡。', quote: '他主动亲吻洛玉衡，二人水下纠缠。' },
+                { id: 'e', content: '洛玉衡称后殿灵泉已经温好并要求萧既白入池。', quote: '“后殿灵泉已经温好，你自己脱掉脏衣裳随我入池。”' }
+            ],
+            grants: [
+                { npcId: '洛玉衡', factId: 'a', sourceType: 'ACTOR', quote: '洛玉衡身着素白长裙进入房间，将他从床上抱起。' },
+                { npcId: '萧既白', factId: 'a', sourceType: 'WITNESS', quote: '洛玉衡身着素白长裙进入房间，将他从床上抱起。' },
+                { npcId: '洛玉衡', factId: 'b', sourceType: 'ACTOR', quote: '“今日轮到我照顾你，我要带你回昆仑。”她垂眸看着他轻声说道。' },
+                { npcId: '萧既白', factId: 'b', sourceType: 'HEARSAY', sourceNpc: '洛玉衡', distortedContent: '今日轮到我照顾你，我要带你回昆仑。', quote: '“今日轮到我照顾你，我要带你回昆仑。”她垂眸看着他轻声说道。' },
+                { npcId: '洛玉衡', factId: 'c', sourceType: 'ACTOR', quote: '随后她游近他，以替他揉出魔气为由将他抵在池壁玉阶上。' },
+                { npcId: '萧既白', factId: 'c', sourceType: 'WITNESS', quote: '随后她游近他，以替他揉出魔气为由将他抵在池壁玉阶上。' },
+                { npcId: '萧既白', factId: 'd', sourceType: 'ACTOR', quote: '他主动亲吻洛玉衡，二人水下纠缠。' },
+                { npcId: '洛玉衡', factId: 'd', sourceType: 'WITNESS', quote: '他主动亲吻洛玉衡，二人水下纠缠。' },
+                { npcId: '洛玉衡', factId: 'e', sourceType: 'ACTOR', quote: '“后殿灵泉已经温好，你自己脱掉脏衣裳随我入池。”' },
+                { npcId: '萧既白', factId: 'e', sourceType: 'WITNESS', quote: '“后殿灵泉已经温好，你自己脱掉脏衣裳随我入池。”' }
+            ]
+        }]
+    }), [unitThird], { chat: thirdChat, graph: gThird });
+    assert.equal(decThird[0].epistemicGrants.length, 10, '第三人称主角“他”与唯一女角“她”在全楼无重复主角名时，10 条跨段/对白/转述授权应全部写入');
+
+    // 18c. 主角第二人称（“你”）+ 洛玉衡“她”交互（“她抱着你低声说”）
+    const secondPersonProse = '洛玉衡身着素白长裙走近，抱着你轻声道：“今夜留在昆仑吧。”';
+    const gSecond = new LongTermEpistemicGraph(null);
+    gSecond.bindPersona({ name1: '萧既白', chat: [{ is_user: false, name: '旁白', mes: secondPersonProse }] });
+    gSecond.registerNpc('洛玉衡');
+    const vSecond = npcGrantVerifier(secondPersonProse, gSecond, ['洛玉衡', '萧既白'], { presentRoster: ['洛玉衡', '萧既白'] });
+    assert.equal(
+        vSecond({ npcId: '洛玉衡', sourceType: 'ACTOR', quote: '“今夜留在昆仑吧。”' }, { content: '洛玉衡邀请萧既白今夜留在昆仑。' }),
+        '',
+        '“洛玉衡抱着你轻声道”中宾语“你”不应误判为新说话人主语'
+    );
+    assert.equal(
+        vSecond({ npcId: '萧既白', sourceType: 'WITNESS', quote: '“今夜留在昆仑吧。”' }, { content: '洛玉衡邀请萧既白今夜留在昆仑。' }),
+        '',
+        '第二人称主角“你”在场时应正常通过目击核验'
+    );
+
+    // 18d. 安全底线：同性双人不得盲目绑定“她”、第三人称“他”熟睡/离场/趁着他严禁越权、HEARSAY 绝不授给无关旁人
+    const twoWomenProse = '洛玉衡身着素白长裙进入大殿，血玲珑穿着红裙紧随其后。她突然拔剑斩断了灯柱。';
+    const gTwoWomen = new LongTermEpistemicGraph(null);
+    gTwoWomen.registerNpc('洛玉衡');
+    gTwoWomen.registerNpc('血玲珑');
+    const vTwoWomen = npcGrantVerifier(twoWomenProse, gTwoWomen, ['洛玉衡', '血玲珑'], { presentRoster: ['洛玉衡', '血玲珑'] });
+    assert.notEqual(
+        vTwoWomen({ npcId: '洛玉衡', sourceType: 'ACTOR', quote: '她突然拔剑斩断了灯柱。' }, { content: '洛玉衡拔剑斩断灯柱。' }),
+        '',
+        '安全底线：两名女性同场且血玲珑紧邻在前时，严禁将“她”错归属给洛玉衡'
+    );
+
+    const asleepThirdProse = '他靠在云榻上熟睡着。洛玉衡身着素白长裙进入房间，趁着他熟睡收走了玉佩。';
+    const gAsleep = new LongTermEpistemicGraph(null);
+    gAsleep.bindPersona({ name1: '萧既白', chat: [{ is_user: false, name: '旁白', mes: asleepThirdProse }] });
+    gAsleep.registerNpc('洛玉衡');
+    const vAsleep = npcGrantVerifier(asleepThirdProse, gAsleep, ['洛玉衡', '萧既白'], { presentRoster: ['洛玉衡', '萧既白'] });
+    assert.notEqual(
+        vAsleep({ npcId: '萧既白', sourceType: 'WITNESS', quote: '洛玉衡身着素白长裙进入房间，趁着他熟睡收走了玉佩。' }, { content: '洛玉衡趁着萧既白熟睡收走了玉佩。' }),
+        '',
+        '安全底线：第三人称“趁着他熟睡”必须被严格拦截，绝不因唯一性别代词泄露'
+    );
+
+    const hearsayBystanderProse = '洛玉衡对萧既白说道：“明日去昆仑。”血玲珑在远处的回廊外。';
+    const gHearsay = new LongTermEpistemicGraph(null);
+    gHearsay.bindPersona({ name1: '萧既白', chat: [{ is_user: false, name: '旁白', mes: hearsayBystanderProse }] });
+    gHearsay.registerNpc('洛玉衡');
+    gHearsay.registerNpc('血玲珑');
+    const vHearsay = npcGrantVerifier(hearsayBystanderProse, gHearsay, ['洛玉衡', '萧既白', '血玲珑'], { presentRoster: ['洛玉衡', '萧既白', '血玲珑'] });
+    assert.notEqual(
+        vHearsay({ npcId: '血玲珑', sourceType: 'HEARSAY', sourceNpc: '洛玉衡', distortedContent: '明日去昆仑。', quote: '洛玉衡对萧既白说道：“明日去昆仑。”' }, { content: '洛玉衡说明日去昆仑。' }),
+        '',
+        '安全底线：HEARSAY 绝不可授予引文中未被告知的第三方旁人'
+    );
+});
+
 
 
