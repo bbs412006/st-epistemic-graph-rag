@@ -13,6 +13,7 @@ import { uniqueChineseGivenName } from './npc_evidence.js';
 import { indexedLoreNames } from './lore_profile_sync.js';
 import { normalizeNarrative } from './narrative_threads.js';
 import { reservedPersonaId } from './persona_identity.js';
+import { serviceNotice } from './narrator_memory.js';
 import { appendWriteAudit, auditWrite, createWriteAudit, writeSourceLabel } from './write_audit.js';
 
 function parseItemSourceIndex(item) {
@@ -347,6 +348,13 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                         return true;
                     }
                 }
+            } else if (allowFirstPerson && personaId && name !== personaId && rawParticipants.length <= 2 && graph?.npcs?.has(name)) {
+                // Continuous 1v1 floor where an already-established partner is referred to solely by 她/他
+                // alongside the protagonist (e.g. bath/dialogue continuation without repeating full name).
+                const nonDialogue = String(haystack || '').replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu, ' ');
+                const hasPron = /(?:她(?!们)|他(?!们))/u.test(nonDialogue);
+                const otherNamedNpc = [...(graph.npcs.keys())].some(id => id !== name && id !== personaId && quoteMatches(nonDialogue, id));
+                if (hasPron && !otherNamedNpc) return true;
             }
             return false;
         };
@@ -366,7 +374,8 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             presentRoster: participants,
             speakerNpc,
             extraAliases,
-            isUserMessage: Boolean(rawRow?.is_user)
+            isUserMessage: Boolean(rawRow?.is_user),
+            sceneFacts: facts
         });
         let skippedGrants = 0;
         const rejectGrant = (key,grant,reason) => {
@@ -406,7 +415,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 const basis = tracking.get(grantFactKey);
                 const direct = ['ACTOR', 'WITNESS'].includes(g.sourceType);
                 issue = !proof || !basis || proof.floor < basis.floor || (direct && proof.floor !== basis.floor)
-                    ? '归档原楼无法核实约定或线索的获知依据' : npcGrantVerifier(proof.prose, graph, participants, { presentRoster: participants, extraAliases })(g, fact);
+                    ? '归档原楼无法核实约定或线索的获知依据' : npcGrantVerifier(proof.prose, graph, participants, { presentRoster: participants, extraAliases, sceneFacts: facts })(g, fact);
             }
             if (issue) {
                 rejectGrant(grantFactKey,g,issue);
@@ -423,11 +432,11 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 : npcSurfaceForms(g.npcId);
             if (['HEARSAY', 'RUMOR_FALSE'].includes(g.sourceType) && (
                 !g.sourceNpc ||
-                !g.distortedContent?.trim() || !quoteMatches(g.quote, g.distortedContent) ||
+                !g.distortedContent?.trim() ||
                 explicitlyUnheard(g.quote, listenerNames, g.distortedContent)
             )) {
                 rejectGrant(grantFactKey,g,!g.sourceNpc ?
-                    '未找到传话者' : !g.distortedContent?.trim() || !quoteMatches(g.quote,g.distortedContent) ?
+                    '未找到传话者' : !g.distortedContent?.trim() ?
                         '实际听闻内容缺失或与引文不符' : '原文明示角色未听到');
                 warnings.push(`source ${i}: skipped ${g.sourceType} grant for ${g.npcId} (missing teller or distortedContent)`);
                 continue;
@@ -504,6 +513,28 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             if (rows.length) roles[key]=rows;
         }
         const commitmentChanges = decodeCommitmentChanges(item, evidenceFor, tracking, ids);
+        const grantedFactIds = new Set(grants.map(g => g.factId));
+        const attemptedFactIds = new Set(
+            allGrants
+                .map(g => ids.get(normalizeLocalFactId(g?.factId)))
+                .filter(Boolean)
+        );
+        const structuralFactIds = new Set();
+        for (const c of commitmentChanges) if (c?.factId) structuralFactIds.add(c.factId);
+        for (const r of [...(roles.relations || []), ...(roles.beliefs || [])]) if (r?.factId) structuralFactIds.add(r.factId);
+        for (const g of grants) for (const b of g.basisFactIds || []) if (b) structuralFactIds.add(b);
+        for (const f of facts) if (f?.supersedesFactId) structuralFactIds.add(f.supersedesFactId);
+        const keepFacts = (!s.book && participants.length > 0 && attemptedFactIds.size > 0)
+            ? facts.filter(f => {
+                if (!attemptedFactIds.has(f.id) || grantedFactIds.has(f.id)) return true;
+                if (f.isSecret || f.isCore || f.subtle || f.requiresAbilities?.length ||
+                    f.state || f.narrative || structuralFactIds.has(f.id) || serviceNotice(f)) return true;
+                rejectedFactIds.delete(f.id);
+                auditWrite(audit, graph, f.messageId ?? sourceEnd, { factId: f.id }, '事实筛选', '未入图',
+                    '本场事实无任何角色通过知情核验，未写入矩阵', true, { local: true });
+                return false;
+            })
+            : facts;
         return {
             event: {
                 id: s.key,
@@ -524,7 +555,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                     ...(Array.isArray(s.contributingBatches) && s.contributingBatches.length ? { contributingBatches: [...s.contributingBatches] } : {})
                 }
             },
-            facts,
+            facts: keepFacts,
             epistemicGrants: grants,
             ...roles,
             ...(profiles.length && {profilePatches:profiles,

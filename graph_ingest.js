@@ -206,7 +206,8 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
                 presentRoster,
                 speakerNpc,
                 extraAliases,
-                isUserMessage: Boolean(row?.is_user)
+                isUserMessage: Boolean(row?.is_user),
+                sceneFacts: usableFacts
             });
         }
     }

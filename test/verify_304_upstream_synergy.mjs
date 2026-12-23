@@ -11,6 +11,9 @@ import { buildInlineConsolidationPrompt, parseEpisodeConsolidationResponse } fro
 import { npcGrantVerifier } from '../npc_evidence.js';
 import { mergeTurnResponses } from '../turn_chunks.js';
 import { applyCommitmentChanges } from '../commitment_extraction.js';
+import { missingKnowledge, completePlayerEvidence } from '../grant_review.js';
+import { applyTurnPatch } from '../turn_patch.js';
+import { buildSilentTurnExtractionMessages } from '../lore_profile_sync.js';
 import { bootHarness } from './host_fixture.mjs';
 
 function makeFact(id, content, messageId, extra = {}) {
@@ -1453,6 +1456,316 @@ test('18. 主角第一/二/三人称全识别、性别区分代词（她/他）�
         '安全底线：HEARSAY 绝不可授予引文中未被告知的第三方旁人'
     );
 });
+
+// ----------------------------------------------------------------------------
+// 19. 16:13:17 线上日志回归：同场公开互动 ACTOR、无全名续场 1v1 唯代词+sceneFacts、同源 fact.quote 文学同义改写、非秘密 HEARSAY 轻度措辞匹配与反泄密底线
+// ----------------------------------------------------------------------------
+test('19. 16:13:17 线上回归：同场公开互动 ACTOR、无全名续场 1v1 代词绑定、文学同义 fact.quote 与非秘密 HEARSAY 容错，且严守反泄密与极性底线', () => {
+    // 19a. Tier-1 公开双人互动同场 ACTOR（引文用别称/泛指未写全名，但双方在场且事实明确涉及双方）
+    const interactProse = [
+        '洛玉衡推开房门，见萧既白正倚在榻上，便俯身将人从床上公主抱起来，低声笑道：“今日轮到我照顾帮主大人了。”',
+        '窗外风声渐紧，远在魔教总坛的血玲珑此刻浑然不知。'
+    ].join('\n');
+    const gInteract = new LongTermEpistemicGraph(null);
+    gInteract.bindPersona({ name1: '萧既白', chat: [{ is_user: false, name: '旁白', mes: interactProse }] });
+    gInteract.registerNpc('洛玉衡');
+    gInteract.registerNpc('血玲珑');
+    const vInteract = npcGrantVerifier(interactProse, gInteract, ['洛玉衡', '萧既白', '血玲珑'], { presentRoster: ['洛玉衡', '萧既白'] });
+    assert.equal(
+        vInteract(
+            { npcId: '萧既白', sourceType: 'ACTOR', quote: '俯身将人从床上公主抱起来，低声笑道：“今日轮到我照顾帮主大人了。”' },
+            { content: '洛玉衡将萧既白从床上公主抱起来，并称今日轮到她照顾他。' }
+        ),
+        '',
+        'Tier-1 公开双人互动中，引文以“人/帮主大人”泛指在场主角且事实明确涉及主角时，同场 ACTOR 应放行'
+    );
+    // 安全底线：秘密事件、场外角色、与事实无关的旁观者均不可通过同场 ACTOR 越权
+    assert.notEqual(
+        vInteract(
+            { npcId: '萧既白', sourceType: 'ACTOR', quote: '俯身将人从床上公主抱起来，低声笑道：“今日轮到我照顾帮主大人了。”' },
+            { content: '洛玉衡暗中将萧既白的玉佩调包。', isSecret: true }
+        ),
+        '',
+        '安全底线：isSecret 事实严禁通过同场 ACTOR 回退放行'
+    );
+    assert.notEqual(
+        vInteract(
+            { npcId: '血玲珑', sourceType: 'ACTOR', quote: '俯身将人从床上公主抱起来，低声笑道：“今日轮到我照顾帮主大人了。”' },
+            { content: '洛玉衡和血玲珑将萧既白抱起来。' }
+        ),
+        '',
+        '安全底线：不在本场名单的场外角色血玲珑绝不可通过同场 ACTOR 越权'
+    );
+    assert.notEqual(
+        npcGrantVerifier('苏晴在旁泡茶。洛玉衡把茶杯递给萧既白。', gInteract, ['洛玉衡', '萧既白', '苏晴'], { presentRoster: ['洛玉衡', '萧既白', '苏晴'] })(
+            { npcId: '苏晴', sourceType: 'ACTOR', quote: '洛玉衡把茶杯递给萧既白。' },
+            { content: '洛玉衡把茶杯递给萧既白。' }
+        ),
+        '',
+        '安全底线：未参与该事实的在场旁观者不得被授予 ACTOR'
+    );
+
+    // 19b. 无全名续场 1v1（#6/#10 模式）：仅用“她”+“你”（或“她”+“他”+sceneFacts 性别线索），双方均为已知图谱成员
+    const cont2ndProse = '她俯身贴近，水波轻晃，低声笑道：“不松口可不许起来。”你伸手按住她的肩头，反问她意欲何为。';
+    const cont2ndChat = [{ is_user: false, name: '旁白', mes: cont2ndProse, swipe_id: 0 }];
+    const gCont2nd = new LongTermEpistemicGraph(null);
+    gCont2nd.bindPersona({ name1: '萧既白', chat: cont2ndChat });
+    gCont2nd.registerNpc('洛玉衡');
+    const [unitCont2nd] = planSources({ chat: cont2ndChat }, '', null);
+    const decCont2nd = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['洛玉衡', '萧既白'],
+            trackedNpcs: ['洛玉衡', '萧既白'],
+            facts: [
+                { id: 'f1', content: '洛玉衡俯身贴近并笑道不松口不许萧既白起来。', quote: '她俯身贴近，水波轻晃，低声笑道：“不松口可不许起来。”' },
+                { id: 'f2', content: '萧既白伸手按住洛玉衡的肩头并反问她意欲何为。', quote: '你伸手按住她的肩头，反问她意欲何为。' }
+            ],
+            grants: [
+                { npcId: '洛玉衡', factId: 'f1', sourceType: 'ACTOR', quote: '她俯身贴近，水波轻晃，低声笑道：“不松口可不许起来。”' },
+                { npcId: '萧既白', factId: 'f1', sourceType: 'WITNESS', quote: '她俯身贴近，水波轻晃，低声笑道：“不松口可不许起来。”' },
+                { npcId: '萧既白', factId: 'f2', sourceType: 'ACTOR', quote: '你伸手按住她的肩头，反问她意欲何为。' },
+                { npcId: '洛玉衡', factId: 'f2', sourceType: 'WITNESS', quote: '你伸手按住她的肩头，反问她意欲何为。' }
+            ]
+        }]
+    }), [unitCont2nd], { chat: cont2ndChat, graph: gCont2nd });
+    assert.equal(decCont2nd[0].epistemicGrants.length, 4, '无全名 1v1 续场（你+她）中已建档搭档与主角的 4 条 ACTOR/WITNESS 应全部写入');
+
+    // 无全名 1v1 第三人称续场（他+她），通过 sceneFacts 性别线索稳定绑定
+    const cont3rdProse = '她靠在池边玉阶上轻声调笑，指尖拂过他的下颌。他没有退让，反手扣住她的腰身。';
+    const cont3rdChat = [{ is_user: false, name: '旁白', mes: cont3rdProse, swipe_id: 0 }];
+    const gCont3rd = new LongTermEpistemicGraph(null);
+    gCont3rd.bindPersona({ name1: '萧既白', chat: cont3rdChat });
+    gCont3rd.registerNpc('洛玉衡');
+    const [unitCont3rd] = planSources({ chat: cont3rdChat }, '', null);
+    const decCont3rd = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['洛玉衡', '萧既白'],
+            trackedNpcs: ['洛玉衡', '萧既白'],
+            facts: [
+                { id: 'g1', content: '洛玉衡称她只是在替萧既白驱散寒气，指尖拂过他的下颌。', quote: '她靠在池边玉阶上轻声调笑，指尖拂过他的下颌。' },
+                { id: 'g2', content: '萧既白没有退让，反手扣住洛玉衡的腰身。', quote: '他没有退让，反手扣住她的腰身。' }
+            ],
+            grants: [
+                { npcId: '洛玉衡', factId: 'g1', sourceType: 'ACTOR', quote: '她靠在池边玉阶上轻声调笑，指尖拂过他的下颌。' },
+                { npcId: '萧既白', factId: 'g1', sourceType: 'WITNESS', quote: '她靠在池边玉阶上轻声调笑，指尖拂过他的下颌。' },
+                { npcId: '萧既白', factId: 'g2', sourceType: 'ACTOR', quote: '他没有退让，反手扣住她的腰身。' },
+                { npcId: '洛玉衡', factId: 'g2', sourceType: 'WITNESS', quote: '他没有退让，反手扣住她的腰身。' }
+            ]
+        }]
+    }), [unitCont3rd], { chat: cont3rdChat, graph: gCont3rd });
+    assert.equal(decCont3rd[0].epistemicGrants.length, 4, '无全名 1v1 第三人称续场（他+她）结合 sceneFacts 性别线索后双方授权应全部写入');
+
+    // 安全底线：若叙事中出现了未入名单的第三人全名，绝不可盲目做 1v1 唯代词绑定
+    const thirdNamedProse = '血玲珑靠在门外冷笑。她转身关上了木门。你皱眉看向门口。';
+    const gThirdNamed = new LongTermEpistemicGraph(null);
+    gThirdNamed.bindPersona({ name1: '萧既白', chat: [{ is_user: false, name: '旁白', mes: thirdNamedProse }] });
+    gThirdNamed.registerNpc('洛玉衡');
+    gThirdNamed.registerNpc('血玲珑');
+    const vThirdNamed = npcGrantVerifier(thirdNamedProse, gThirdNamed, ['洛玉衡', '萧既白', '血玲珑'], { presentRoster: ['洛玉衡', '萧既白'] });
+    assert.notEqual(
+        vThirdNamed({ npcId: '洛玉衡', sourceType: 'ACTOR', quote: '她转身关上了木门。' }, { content: '洛玉衡转身关上了木门。' }),
+        '',
+        '安全底线：叙事出现未入 presentRoster 的第三人（血玲珑）时，严禁把“她”盲目绑定给洛玉衡'
+    );
+
+    // 19c. #8 · f22 文学同义摘要：grant.quote 与 fact.quote 同源时放行，但错贴无关句仍拦截
+    const synProse = '洛玉衡立在灵泉池畔，微眯双眸。萧既白倾身迎上，两人唇齿相缠，寸步不让。窗外山风掠过竹林。';
+    const gSyn = new LongTermEpistemicGraph(null);
+    gSyn.bindPersona({ name1: '萧既白', chat: [{ is_user: false, name: '旁白', mes: synProse }] });
+    gSyn.registerNpc('洛玉衡');
+    const vSyn = npcGrantVerifier(synProse, gSyn, ['洛玉衡', '萧既白'], { presentRoster: ['洛玉衡', '萧既白'] });
+    const synFact = {
+        content: '萧既白主动封住洛玉衡的嘴深吻，二人唇舌纠缠争强。',
+        quote: '萧既白倾身迎上，两人唇齿相缠，寸步不让。'
+    };
+    assert.equal(
+        vSyn({ npcId: '洛玉衡', sourceType: 'WITNESS', quote: '萧既白倾身迎上，两人唇齿相缠，寸步不让。' }, synFact),
+        '',
+        'grant.quote 与已核验 fact.quote 一致时，文学同义改写（唇齿相缠 vs 唇舌纠缠）不应被 2 字重合误杀'
+    );
+    assert.equal(
+        vSyn({ npcId: '洛玉衡', sourceType: 'WITNESS', quote: '窗外山风掠过竹林。' }, synFact),
+        '同场引文未覆盖该事实的内容',
+        '安全底线：错贴同楼无关景物句作为引文仍须返回“同场引文未覆盖该事实的内容”'
+    );
+
+    // 19d. #2 · f7/f12 非秘密 HEARSAY 轻度措辞微调放行 + 严拒否定极性翻转与秘密转述改写
+    const hsProse = '洛玉衡皱眉对萧既白说道：“昨日血玲珑在你房里折腾一宿，寝衣都沾着她的血腥甜腻味。”\n洛玉衡低声对萧既白道：“我昨晚并没有把密室钥匙交给血玲珑。”';
+    const gHs = new LongTermEpistemicGraph(null);
+    gHs.bindPersona({ name1: '萧既白', chat: [{ is_user: false, name: '旁白', mes: hsProse }] });
+    gHs.registerNpc('洛玉衡');
+    gHs.registerNpc('血玲珑');
+    const vHs = npcGrantVerifier(hsProse, gHs, ['洛玉衡', '萧既白', '血玲珑'], { presentRoster: ['洛玉衡', '萧既白'] });
+    assert.equal(
+        vHs(
+            {
+                npcId: '萧既白',
+                sourceType: 'HEARSAY',
+                sourceNpc: '洛玉衡',
+                distortedContent: '昨日血玲珑在你房里折腾了一宿，寝衣都沾了血腥甜腻味',
+                quote: '洛玉衡皱眉对萧既白说道：“昨日血玲珑在你房里折腾一宿，寝衣都沾着她的血腥甜腻味。”'
+            },
+            { content: '洛玉衡说昨日血玲珑在萧既白房里折腾一宿，寝衣沾了她的血腥甜腻味。' }
+        ),
+        '',
+        '非秘密 HEARSAY 在否定极性完全一致且核心词高度重合时，允许助词/轻度措辞微调'
+    );
+    // decodeBatch 端到端同样放行非秘密 HEARSAY 轻度微调，且继续拦截否定极性翻转
+    const hsChat = [{ is_user: false, name: '旁白', mes: hsProse, swipe_id: 0 }];
+    const [unitHs] = planSources({ chat: hsChat }, '', null);
+    const decHs = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['洛玉衡', '萧既白'],
+            trackedNpcs: ['洛玉衡', '萧既白'],
+            facts: [
+                { id: 'h1', content: '洛玉衡说昨日血玲珑在萧既白房里折腾一宿，寝衣沾了血腥甜腻味。', quote: '洛玉衡皱眉对萧既白说道：“昨日血玲珑在你房里折腾一宿，寝衣都沾着她的血腥甜腻味。”' },
+                { id: 'h2', content: '洛玉衡说昨晚并没有把密室钥匙交给血玲珑。', quote: '洛玉衡低声对萧既白道：“我昨晚并没有把密室钥匙交给血玲珑。”' }
+            ],
+            grants: [
+                { npcId: '萧既白', factId: 'h1', sourceType: 'HEARSAY', sourceNpc: '洛玉衡', distortedContent: '昨日血玲珑在你房里折腾了一宿，寝衣都沾了血腥甜腻味', quote: '洛玉衡皱眉对萧既白说道：“昨日血玲珑在你房里折腾一宿，寝衣都沾着她的血腥甜腻味。”' },
+                { npcId: '萧既白', factId: 'h2', sourceType: 'HEARSAY', sourceNpc: '洛玉衡', distortedContent: '我昨晚把密室钥匙交给血玲珑了', quote: '洛玉衡低声对萧既白道：“我昨晚并没有把密室钥匙交给血玲珑。”' }
+            ]
+        }]
+    }), [unitHs], { chat: hsChat, graph: gHs });
+    assert.deepEqual(
+        decHs[0].epistemicGrants.map(x => x.factId),
+        [decHs[0].facts[0].id],
+        'decodeBatch 应放行极性一致的非秘密 HEARSAY 轻度措辞微调（h1），同时严拒略去“并没有”的极性翻转（h2）'
+    );
+    // 安全底线：isSecret:true 的 HEARSAY 仍要求严格逐字包含，严禁模糊改写
+    assert.equal(
+        vHs(
+            {
+                npcId: '萧既白',
+                sourceType: 'HEARSAY',
+                sourceNpc: '洛玉衡',
+                distortedContent: '昨日血玲珑在你房里折腾了一宿，寝衣都沾了血腥甜腻味',
+                quote: '洛玉衡皱眉对萧既白说道：“昨日血玲珑在你房里折腾一宿，寝衣都沾着她的血腥甜腻味。”'
+            },
+            { content: '洛玉衡私下透露血玲珑昨夜在房里留下的痕迹。', isSecret: true }
+        ),
+        '引文缺少传话者或实际听到的内容',
+        '安全底线：Tier-2 秘密 HEARSAY 严禁放宽为模糊措辞匹配'
+    );
+});
+
+// ----------------------------------------------------------------------------
+// 20. 关键事件粒度、0 知情人在场孤立事实过滤与主语漏授/第一人称主角补齐回归
+// ----------------------------------------------------------------------------
+test('20. 关键事件粒度提示词收紧、0 知情人在场孤立事实不污染矩阵、漏授主语与第一人称主角自动识别补齐', async () => {
+    // 20a. 三处抽取提示词均明确“关键事件 + 常规 0~2 条 + 合并同场互动”且守住字数预算
+    const hPrompt = await bootHarness({
+        chatId: 'key-event-granularity-prompt',
+        withBridge: false,
+        chat: [{ is_user: false, name: '旁白', mes: '开场。' }]
+    });
+    const fullRules = hPrompt.idxSandbox.buildGraphRulesText(hPrompt.idxSandbox.getSettings(), false, { protagonistName: '萧既白' });
+    const lightRules = hPrompt.idxSandbox.buildGraphRulesText(hPrompt.idxSandbox.getSettings(), false, { hybridLight: true, protagonistName: '萧既白' });
+    const silentSys = buildSilentTurnExtractionMessages({ floor: 2, userText: '继续', assistantText: '正文', personaName: '萧既白' })[0].content;
+    for (const [label, text] of [
+        ['extractionRules', extractionRules],
+        ['calendarExtractionRules', calendarExtractionRules],
+        ['fullRules', fullRules],
+        ['lightRules', lightRules],
+        ['silentSys', silentSys]
+    ]) {
+        assert.ok(text.includes('关键事件'), `${label} 应明确强调只记关键事件`);
+        assert.ok(text.includes('0~2 条'), `${label} 应明确常规单楼 0~2 条的粒度约束`);
+    }
+
+    // 20b. backfill_decode：普通在场事实若全部授权均未通过核验，不写入矩阵；幕后/秘密/公告/未提授权待补缺项保持不受影响
+    const orphanProse = '洛玉衡立在昆仑内殿窗前看着风雪，萧既白靠在云榻上闭目养神。北港即日起全面停航。远在魔教总坛的血玲珑暗中下令封锁山门。';
+    const orphanChat = [{ is_user: false, name: '旁白', mes: orphanProse, swipe_id: 0 }];
+    const gOrphan = new LongTermEpistemicGraph(null);
+    gOrphan.bindPersona({ name1: '萧既白', chat: orphanChat });
+    gOrphan.registerNpc('洛玉衡');
+    gOrphan.registerNpc('血玲珑');
+    const [unitOrphan] = planSources({ chat: orphanChat }, '', null);
+    const decOrphan = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['洛玉衡', '萧既白'],
+            trackedNpcs: ['洛玉衡', '萧既白', '血玲珑'],
+            facts: [
+                { id: 'f_dead', content: '洛玉衡在窗前看着风雪。', quote: '洛玉衡立在昆仑内殿窗前看着风雪' },
+                { id: 'f_notice', content: '北港即日起全面停航。', quote: '北港即日起全面停航。' },
+                { id: 'f_secret', content: '血玲珑暗中下令封锁山门。', quote: '远在魔教总坛的血玲珑暗中下令封锁山门。', isSecret: true },
+                { id: 'f_omit', content: '洛玉衡立在昆仑内殿窗前看着风雪。', quote: '洛玉衡立在昆仑内殿窗前看着风雪' }
+            ],
+            grants: [
+                // f_dead 尝试给不在场的血玲珑授 WITNESS -> 失败且 0 人持有 -> 普通在场孤立条必须被过滤不进矩阵
+                { npcId: '血玲珑', factId: 'f_dead', sourceType: 'WITNESS', quote: '洛玉衡立在昆仑内殿窗前看着风雪' },
+                // f_notice / f_secret 也给错误对象，但因分别是公开世界公告与秘密事实，仍须保留
+                { npcId: '血玲珑', factId: 'f_notice', sourceType: 'WITNESS', quote: '北港即日起全面停航。' },
+                { npcId: '萧既白', factId: 'f_secret', sourceType: 'WITNESS', quote: '远在魔教总坛的血玲珑暗中下令封锁山门。' }
+                // f_omit 故意未提任何授权 -> 保留供后续 HARO_GRANT_REVIEW 补缺
+            ]
+        }]
+    }), [unitOrphan], { chat: orphanChat, graph: gOrphan });
+    const keptContents = decOrphan[0].facts.map(f => f.content);
+    assert.equal(keptContents.includes('洛玉衡在窗前看着风雪。'), false, '普通在场事实在全部授权失败导致 0 知情人时不应再写入矩阵');
+    assert.equal(keptContents.includes('北港即日起全面停航。'), true, '公开世界公告（serviceNotice）即使无个人目击也应保留');
+    assert.equal(keptContents.includes('血玲珑暗中下令封锁山门。'), true, 'isSecret 秘密事实在旁观者误授被拒后仍应保留');
+    assert.equal(keptContents.includes('洛玉衡立在昆仑内殿窗前看着风雪。'), true, '未提授权（0 次尝试）的事实应保留供 HARO_GRANT_REVIEW 补齐');
+    assert.ok(
+        decOrphan[0].writeAudit.rows.some(r => r.stage === '事实筛选' && r.result === '未入图' && r.reason.includes('未写入矩阵')),
+        '写入明细应清楚记录 0 知情人在场孤立事实未写入矩阵'
+    );
+
+    // 20c. 第一人称主角“我”漏授本地补齐 + 非秘密在场主语代词句漏授检测（#0 f5 / #2 f8 模式）与完整名单补齐
+    const repairProse = '洛玉衡身着素白长裙站在内殿。随后她打开内殿东侧紫檀立柜，取出了半年前遗失的暖玉扳指。\n我自行脱下寝衣。';
+    const gRep = new LongTermEpistemicGraph(null);
+    gRep.bindPersona({ name1: '萧既白', chat: [{ is_user: false, name: '旁白', mes: repairProse }] });
+    gRep.registerNpc('洛玉衡');
+    gRep.registerNpc('血玲珑');
+    // 第一人称主角“我”在 completePlayerEvidence 中自动恢复
+    const completedFirst = completePlayerEvidence(gRep, {
+        participants: ['洛玉衡'],
+        facts: [{ id: 'p1', content: '萧既白自行脱下寝衣。', quote: '我自行脱下寝衣。' }],
+        grants: []
+    }, repairProse, 0, { backfill: true });
+    assert.equal(completedFirst.grants.length, 1, 'completePlayerEvidence 应支持第一人称主角“我”并补齐缺失授权');
+    assert.equal(completedFirst.grants[0].npcId, '萧既白');
+    assert.equal(completedFirst.grants[0].sourceType, 'ACTOR');
+
+    // 模型忘记给句首主语“洛玉衡”写 grant，且正文该句以“随后她……”开头 -> missingKnowledge 检出 + applyTurnPatch 传入完整名单与 sceneFacts 成功补齐
+    await gRep.ingestEvent({
+        event: { id: 'evt_msg_0', messageId: 0, participants: ['洛玉衡', '萧既白'], trackedNpcs: ['洛玉衡', '萧既白'] },
+        facts: [
+            { id: 'f_cab', content: '洛玉衡打开内殿东侧紫檀立柜，取出半年前遗失的暖玉扳指。', anchor: '随后她打开内殿东侧紫檀立柜，取出了半年前遗失的暖玉扳指。', entities: ['洛玉衡', '萧既白'] },
+            { id: 'f_hid', content: '洛玉衡私下把密信藏进袖袋。', isSecret: true, entities: ['洛玉衡'] }
+        ],
+        epistemicGrants: [
+            { npcId: '萧既白', factId: 'f_cab', sourceType: 'WITNESS', learnedAtMsg: 0 }
+        ]
+    }, { skipEmbedding: true });
+    const evRep = gRep.events.get('evt_msg_0');
+    const gaps = missingKnowledge(gRep, evRep, repairProse, [gRep.facts.get('f_cab'), gRep.facts.get('f_hid')]);
+    assert.equal(gaps.length, 1, 'missingKnowledge 应精准检出公开事实漏授主语洛玉衡，且不触发秘密事实 f_hid');
+    assert.equal(gaps[0].npcId, '洛玉衡');
+    assert.equal(gaps[0].factId, 'f_cab');
+    assert.equal(gaps[0].sourceType, 'ACTOR');
+
+    const patchRes = await applyTurnPatch(gRep, {
+        event: evRep,
+        floor: 0,
+        prose: repairProse,
+        gaps,
+        grantsOnly: true,
+        payload: {
+            present: ['洛玉衡', '萧既白'],
+            grants: [{ npcId: '洛玉衡', factId: 'f_cab', sourceType: 'ACTOR', quote: '随后她打开内殿东侧紫檀立柜，取出了半年前遗失的暖玉扳指。' }]
+        }
+    });
+    assert.equal(patchRes.addedGrants, 1, 'applyTurnPatch 携带完整名单与 sceneFacts 应成功补齐代词续句主语洛玉衡的 ACTOR 授权');
+    assert.equal(gRep.knowledgeAt('洛玉衡', 'f_cab')?.sourceType, 'ACTOR');
+    assert.equal(gRep.knowledgeAt('血玲珑', 'f_cab'), null, '安全底线：场外角色绝不获授');
+});
+
+
 
 
 

@@ -74,10 +74,14 @@ function supportsFact(scope, quote, content) {
 function explicitRole(graph, npc, quote, type) {
     if (!direct(type)) return true;
     const names = [npc, graph.npcs.get(npc)?.name, ...graph.getUniqueAliasesForNpc(npc)];
-    if (graph.isProtagonistId?.(npc) && !names.includes('你')) names.push('你');
+    if (graph.isProtagonistId?.(npc)) {
+        if (!names.includes('你')) names.push('你');
+        const narr = quote.replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu, ' ');
+        if (/我(?!们)/u.test(narr) && !/你(?!们)/u.test(narr) && !names.includes('我')) names.push('我');
+    }
     return names.some(name => {
         if (!name) return false;
-        const at = name === '你' ? quote.search(/你(?!们)/u) : quote.indexOf(name);
+        const at = name === '你' ? quote.search(/你(?!们)/u) : name === '我' ? quote.search(/我(?!们)/u) : quote.indexOf(name);
         if (at < 0) return false;
         const before = quote.slice(0, at);
         const after = quote.slice(at + name.length).trimStart();
@@ -94,10 +98,14 @@ function actualSpeaker(graph, scene, npcId, quote, edge) {
     if (!from || from === npcId || !present(from, scene) || !edge.distortedContent) return false;
     const lead = quote.slice(0, quote.indexOf(edge.distortedContent));
     const names = [from, graph.npcs.get(from)?.name, ...graph.getUniqueAliasesForNpc(from)];
-    if (graph.isProtagonistId?.(from) && !names.includes('你')) names.push('你');
+    if (graph.isProtagonistId?.(from)) {
+        if (!names.includes('你')) names.push('你');
+        const narr = quote.replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu, ' ');
+        if (/我(?!们)/u.test(narr) && !/你(?!们)/u.test(narr) && !names.includes('我')) names.push('我');
+    }
     return names.some(name => {
         if (!name) return false;
-        const at = name === '你' ? lead.search(/你(?!们)/u) : lead.indexOf(name);
+        const at = name === '你' ? lead.search(/你(?!们)/u) : name === '我' ? lead.search(/我(?!们)/u) : lead.indexOf(name);
         return at >= 0 && /^(?:对|向|给|跟|告诉|转告|通知|告知|提醒|警告|解释|说|骗|透露|told\b|informed\b)/iu
             .test(lead.slice(at + name.length).trimStart());
     });
@@ -266,7 +274,13 @@ export async function applyTurnPatch(graph, {
                 existing.manual ? '保留人工授权' : '该角色已有记录，不重复补授',!!existing.forgotten);
             continue;
         }
-        if (!verifiers.has(scene.id)) verifiers.set(scene.id, npcGrantVerifier(body, graph, scene.participants, { presentRoster: scene.participants }));
+        if (!verifiers.has(scene.id)) {
+            const sceneRoster = [...new Set([...list(scene.participants), ...list(scene.earlierParticipants)])];
+            verifiers.set(scene.id, npcGrantVerifier(body, graph, sceneRoster, {
+                presentRoster: sceneRoster,
+                sceneFacts: candidates
+            }));
+        }
         if (!forgotten.has(npcId)) forgotten.set(npcId, forgottenPassages(graph, npcId));
         const receipt = scene.backfill || { refs:[[floor, scene.floorStamp]], swipe:scene.swipe };
         const edge = edgeFor(claim, fact);
@@ -276,14 +290,18 @@ export async function applyTurnPatch(graph, {
         const isPublicFact = !fact.isSecret && !fact.subtle && !fact.requiresAbilities?.length &&
             !/(?:藏进|藏入|暗藏|内藏|藏好|藏起|藏到|藏在|藏着|藏有|锁进|封入|塞进|塞入|暗格|暗袋|暗中|偷偷|悄悄|独自|私下|背着|瞒着|避开|私密|秘密|密谋|趁人不备|\b(?:hid|hidden|secret|password|concealed)\b)/iu.test(fact.content || '');
         const npcForms = [npcId, graph.npcs.get(npcId)?.name, ...graph.getUniqueAliasesForNpc(npcId)].filter(Boolean);
-        if (graph.isProtagonistId?.(npcId) && !npcForms.includes('你')) npcForms.push('你');
-        const mentionsNpcInQuote = npcForms.some(n => n === '你' ? /你(?!们)/u.test(quote) : quote.includes(n));
-        const allowCoPresentPatchWitness = onStage && isPublicFact && claim.sourceType === 'WITNESS' && !mentionsNpcInQuote;
+        if (graph.isProtagonistId?.(npcId)) {
+            if (!npcForms.includes('你')) npcForms.push('你');
+            const narr = quote.replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu, ' ');
+            if (/我(?!们)/u.test(narr) && !/你(?!们)/u.test(narr) && !npcForms.includes('我')) npcForms.push('我');
+        }
+        const mentionsNpcInQuote = npcForms.some(n => n === '你' ? /你(?!们)/u.test(quote) : n === '我' ? /我(?!们)/u.test(quote) : quote.includes(n));
+        const allowCoPresentPatchDirect = onStage && isPublicFact && direct(claim.sourceType) && !mentionsNpcInQuote;
         const issue=fact.authorRevoked?.includes(npcId) ? '人工撤权，不自动恢复' :
             forgotten.get(npcId)(receipt, fact.content, floor) || forgotten.get(npcId)(receipt, edge.distortedContent, floor)
                 ? '同源记忆已遗忘，不自动恢复' :
             !onStage && (!namedHere || !direct(claim.sourceType)) ? '缺少当时在场证明' :
-            !allowCoPresentPatchWitness && !explicitRole(graph, npcId, quote, claim.sourceType) ? '未证实本人亲历或目击' :
+            !allowCoPresentPatchDirect && !explicitRole(graph, npcId, quote, claim.sourceType) ? '未证实本人亲历或目击' :
             !actualSpeaker(graph, scene, npcId, quote, edge) ? '传话者或实际听闻内容不符' :
             edge.noticedCue && !includesQuote(quote, edge.noticedCue) ? '观察线索不在引文中' :
             verifiers.get(scene.id)({ ...claim, npcId, quote }, fact);

@@ -9,11 +9,16 @@ const array = a => Array.isArray(a) ? a : [];
 const text = s => typeof s === 'string' ? s.trim() : '';
 const key = s => text(s).normalize('NFKC').replace(/[\s，,。.!！、：“”"「」『』]/gu,'');
 const doubtful = /如果|假如|假设|要是|设想|梦见|梦到|计划|准备|打算|假装|佯装|似乎|据说|听说|听闻|传言|怀疑|可能|以为|显然|回忆|曾经|心里|心想|差点|险些|没有|不曾|没能|未能|不知|并未|并非|无法|拒绝|否认|想象|[？?]/u;
-const acting = /^(?:已(?:经)?|亲手|亲自|刚刚|独自|主动|直接|随后|随即|终于|当场|正式|顺手|缓缓|轻轻|悄悄|偷偷)*(?:把|将(?!会|要)|打开|拉开|推开|关上|藏起|取出|拿出|收起|拿起|交给|递给|交还|收到|拿到|接过|收下|递出|签收|签署|签下|提交|完成|取走|捡起|握住|拉住|抱住|挂断|接听|拨通|发出|送出|找到|找回|来到|走到|到达|抵达|返回|走进|离开|加入|参加|辞去|辞职|买下|答应|同意|拒收|救下|写下|说出|取回|获得|赢得|翻开|放下|递交|保管|决定|付清|承诺|付了|受伤|扭伤|受邀|解开|敲响|点亮|换上|穿上|脱下|告诉|通知|宣布|出示|展示)/u;
+const acting = /^(?:已(?:经)?|亲手|亲自|自行|刚刚|独自|主动|直接|随后|随即|终于|当场|正式|顺手|缓缓|轻轻|悄悄|偷偷)*(?:把|将(?!会|要)|打开|拉开|推开|关上|藏起|取出|拿出|收起|拿起|交给|递给|交还|收到|拿到|接过|收下|递出|签收|签署|签下|提交|完成|取走|捡起|握住|拉住|抱住|抱起?|公主抱|挂断|接听|拨通|发出|送出|找到|找回|来到|走到|到达|抵达|返回|走进|离开|加入|参加|辞去|辞职|买下|答应|同意|拒收|救下|写下|说出|取回|获得|赢得|翻开|放下|递交|保管|决定|付清|承诺|付了|受伤|扭伤|受邀|解开|敲响|点亮|换上|穿上|脱下|褪下?|告诉|通知|宣布|出示|展示|掐动|穿过|扯开|按住|压住?|跨坐|游近?|靠|扶|牵|吻|亲吻?|舔吻?|揉|捏住?|追问|威胁|反压|回敬|带走?|领|请|迎|推|拉|拽|抓|扣住|抵在?|封住|称|宣称|要求|坚持|提出|承认|解释|回答|反问|询问)/u;
 const sight = /^(?:亲眼|亲耳|清楚地?|恰好|刚好|终于|意外|当场)*(?:看见|看到|看清|目睹|听到|听见|听清|认出|读到|发现了?)/u;
 const say = /^[^“「『"\n]{1,44}[“「『"]/u;
 const hidden = /故意骗|隐瞒|背着|秘密|暗中|私下|隐藏|不为人知|其实|心声|动机|真正原因/u;
 const quoted = /“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|‘[^’]*(?:’|$)|"[^"]*(?:"|$)/gu;
+const leadConnective = /^(?:随后|随即|接着|于是|然后|此时|此刻|见状|闻言|说罢|话音刚落|片刻后|下一刻|与此同时)[，,]?/u;
+const protagFirstPersonInProse = prose => {
+    const narr = String(prose || '').replace(quoted, ' ');
+    return /我(?!们)/u.test(narr) && !/你(?!们)/u.test(narr);
+};
 const unavailable = f => !f?.content || f.manual || f.authorOriginalContent || f.sourceDeleted ||
     f.narratorChoice || f.narratorBackground || f.worldVerified || f.sheetProof || f.supersededBy ||
     f.isEpisode || f.isFalseRumor || f.inferenceTarget || f.subtle || f.requiresAbilities?.length || sceneOnly(f);
@@ -22,14 +27,17 @@ export const secondPersonId = s => /^(?:你|您|you|<user>)$/iu.test(text(s));
 
 // Only the assistant's narration can identify the current floor's protagonist.
 // Never add the pronoun as a permanent alias or rewrite stored prose.
-function subjects(graph,id,floor) {
+function subjects(graph,id,floor,prose='') {
     const npc=graph.npcs.get(id);
     if (!npc || graph.isNpcArchived?.(id) || graph.findExcludedNpc?.(id) || secondPersonId(id)) return [];
     const isPlayer = graph.isProtagonistId?.(id);
     if (isPlayer && graph.personaIdAtFloor(floor)!==id) return [];
     const names=[npc.name,...(graph.getUniqueAliasesForNpc?.(id)||[])].filter(n=>
         n?.length>=2 && !graph.isContextualAlias?.(n) && graph.resolveNpcId(n,{floor})===id);
-    if (isPlayer) names.push('你');
+    if (isPlayer) {
+        names.push('你');
+        if (prose && protagFirstPersonInProse(prose)) names.push('我');
+    }
     return [...new Set(names)].sort((a,b)=>b.length-a.length);
 }
 
@@ -52,8 +60,9 @@ function lines(prose) {
     return out;
 }
 
-function matchSubject(line,names) {
-    return names.find(n=>line.plain.startsWith(n) && !/^[们的]/u.test(line.plain.slice(n.length)));
+function matchSubject(line,names,allowLeadIn=false) {
+    const plain = allowLeadIn ? line.plain.replace(leadConnective, '') : line.plain;
+    return names.find(n=>plain.startsWith(n) && !/^[们的]/u.test(plain.slice(n.length)));
 }
 function exactVersion(fact,who,names) {
     const content=text(fact.content);
@@ -72,7 +81,7 @@ export function unclaimedAction(graph,event,fact) {
     for (const id of new Set([...array(event.participants),...array(event.earlierParticipants),...array(event.trackedNpcs),player])) {
         const person=graph.npcs.get(id);
         if (!person || graph.archivedNpcs?.has(id) || graph.excludedNpcs?.has(id)) continue;
-        const head=fact.content.startsWith(person.name) ? person.name : id===player && /^你(?!们)/u.test(fact.content) ? '你' : '';
+        const head=fact.content.startsWith(person.name) ? person.name : id===player && /^[你我](?!们)/u.test(fact.content) ? fact.content[0] : '';
         if (!head) continue;
         const tail=fact.content.slice(head.length);
         if (acting.test(tail) || sight.test(tail) || /^(?:低声|轻声|小声|笑着|当面)?(?:说|表示|提议|邀请|回应|询问|回答|承认|解释)/u.test(tail)) return true;
@@ -90,23 +99,24 @@ function literalClaim(fact,line,names) {
         (key(rest.slice(observed[0].length))===key(fact.content) || (own && key(own)===key(line.text)))) return 'WITNESS';
 }
 
-// Accept a name substituted for the leading 你 only when the entire rest of
+// Accept a name substituted for the leading 你/我 only when the entire rest of
 // the supplied sentence is literal, unique, and outside all dialogue.
 export function completePlayerEvidence(graph, payload, prose, floor, {backfill=false}={}) {
     const id=graph?.personaIdAtFloor?.(floor);
     if (!id || !Number.isInteger(floor) || !prose || !payload?.facts?.length || payload.partialDelta ||
         payload.incompleteExtraction || payload._rejectedFactCount || payload.unboundThreads ||
         (payload.grants!=null && !Array.isArray(payload.grants))) return payload;
-    const names=subjects(graph,id,floor);
+    const names=subjects(graph,id,floor,prose);
     if (!names.some(n=>prose.includes(n))) return payload;
     const evidence=lines(prose).filter(s=>matchSubject(s,names));
     if (!evidence.length) return payload;
     const asPlayer=n=>secondPersonId(n) || graph.resolvePersonaId?.(n,floor)===id;
+    const pronouns = names.filter(n => n === '你' || n === '我');
     const restore=q=>{
         if (typeof q!=='string' || prose.includes(q)) return q;
-        const head=names.find(n=>n!=='你' && q.startsWith(n));
+        const head=names.find(n=>n!=='你' && n!=='我' && q.startsWith(n));
         if (!head) return q;
-        const found=evidence.filter(s=>s.text.startsWith('你') && key(s.text)===key('你'+q.slice(head.length)));
+        const found=evidence.filter(s=>pronouns.some(pr=>s.text.startsWith(pr) && key(s.text)===key(pr+q.slice(head.length))));
         return found.length===1 ? found[0].text : q;
     };
     const grants=array(payload.grants).map(g=>g && asPlayer(g.npcId) && g.quote ?
@@ -162,11 +172,12 @@ export function missingKnowledge(graph,event,prose,facts) {
     for (const fact of facts) for (const name of array(fact?.entities)) {
         if (typeof name==='string' && graph.npcs.has(name) && prose.includes(name)) ids.add(name);
     }
-    const people=new Map([...ids].map(id=>[id,subjects(graph,id,floor)]).filter(([,names])=>names.length));
+    const people=new Map([...ids].map(id=>[id,subjects(graph,id,floor,prose)]).filter(([,names])=>names.length));
     if (!people.size) return [];
     const labels=[...people.values()].flat();
     const candidates=facts.filter(f=>!unavailable(f) && f.eventId===event.id && f.messageId===floor);
     if (!candidates.length) return [];
+    const proseLines=lines(prose);
     const result=[], seen=new Set();
     const target=(fact,id,line,sourceType)=>{
         const k=JSON.stringify([fact.id,id]);
@@ -174,13 +185,15 @@ export function missingKnowledge(graph,event,prose,facts) {
         seen.add(k);
         result.push({kind:'grant',factId:fact.id,npcId:id,sceneId:event.id,text:line.text,start:line.start,sourceType});
     };
-    for (const line of lines(prose)) {
-        const speakers=[...people].filter(([,names])=>matchSubject(line,names));
+    for (const line of proseLines) {
+        const speakers=[...people].filter(([,names])=>matchSubject(line,names,true));
         if (speakers.length!==1) continue;
         const [id,names]=speakers[0];
-        const name=matchSubject(line,names);
-        const tail=line.text.slice(name.length);
-        const speaking=say.test(tail) && /说|问|回答|宣布|提醒|通知|道|告诉|喊|回应|解释|答应|表示|承诺/u.test(tail.split(/[“「『"]/u)[0]);
+        const name=matchSubject(line,names,true);
+        const leadStripped = line.plain.replace(leadConnective, '');
+        const leadLen = line.plain.length - leadStripped.length;
+        const tail=line.text.slice(leadLen + name.length);
+        const speaking=say.test(tail) && /说|问|回答|宣布|提醒|通知|道|告诉|喊|回应|解释|答应|表示|承诺|笑|称|斥|冷笑/u.test(tail.split(/[“「『"]/u)[0]);
         const observing=!speaking && sight.test(tail);
         const refused=event.rejectedPairs?.some(p=>p.npcId===id);
         if (!speaking && !acting.test(tail) && !observing && !refused) continue;
@@ -205,6 +218,30 @@ export function missingKnowledge(graph,event,prose,facts) {
             for(const [listener,forms] of people) if(listener!==id && forms.some(n=>
                 ['对','向','跟','告诉','通知','提醒'].some(pre=>lead.includes(pre+n)) &&
                 /(?:说|讲|道|告诉|通知|提醒)/u.test(lead))) target(fact,listener,line,'HEARSAY');
+        }
+    }
+    // Catch omitted primary-actor grants on public on-scene facts even when the
+    // narration sentence starts with a pronoun ("她/他") instead of the full name.
+    const onStageIds = new Set([...array(event.participants), ...array(event.earlierParticipants)]);
+    for (const fact of candidates) {
+        if (fact.isSecret || hidden.test(fact.content)) continue;
+        for (const [id, names] of people) {
+            if (!onStageIds.has(id) || blocked(graph, id, fact)) continue;
+            const properNames = names.filter(n => n.length >= 2);
+            if (!properNames.some(n => fact.content.startsWith(n))) continue;
+            const k = JSON.stringify([fact.id, id]);
+            if (seen.has(k)) continue;
+            const anchorClean = text(fact.anchor);
+            const anchorHits = anchorClean
+                ? proseLines.filter(l => l.text.includes(anchorClean) || anchorClean.includes(l.text))
+                : [];
+            const matchedLine = anchorHits.length === 1
+                ? anchorHits[0]
+                : (() => {
+                    const overlapHits = proseLines.filter(l => topicOverlap(l.text, fact.content, labels));
+                    return overlapHits.length === 1 ? overlapHits[0] : null;
+                })();
+            if (matchedLine) target(fact, id, matchedLine, 'ACTOR');
         }
     }
     return result;

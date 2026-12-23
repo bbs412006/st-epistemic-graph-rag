@@ -17,9 +17,9 @@ function makeExtractionRules(presetCalendar) {
 ${characterRules({archive:true})}
 规则：
 1. 每条编号来源返回一项（source 从 0 计，无事实时留空数组）；同源 facts 严格按发生先后排序。${timeRule} 整段复核后确无新增才填 "noNewFacts":true 配空 facts/grants，存疑或未审完省略。
-2. 略过纯景物与重复动作；单纯离场仅更新 participants；持续公共变化的 facts[].content 照录原文完整句子；保留重要幕后事件，勿虚构目击或旁白标记。isSecret:true 仅限刻意隐瞒的秘密/阴谋/藏匿物/隐情，日常公开言行填 false；core:true 仅限关系/态度持久转折点（每条来源 0~1 条，日常言行禁标）；location/state 仅记当前物理场景，对话提及的远方地点不算当前位置，勿把随手走动记作 state。
+2. 只记影响后续剧情的关键事件（决策/规矩/约定、秘密或隐藏物揭露、重要旧账/信息披露、物品/地点/关系/状态实质变化）；略过纯景物、重复动作与无新进展的调情/斗嘴/逐帧肢体描写，同场连续互动合为 1 条概要（常规每源 0~2 条，无实质进展填 noNewFacts:true）。单纯离场仅更新 participants；持续公共变化的 facts[].content 照录完整原句；重要幕后可无知情人，勿虚构目击或旁白标记。isSecret:true 仅限刻意隐瞒的秘密/暗藏，公开言行或当场展示给在场者填 false；core:true 仅限关系/态度持久转折点（0~1 条）；location/state 仅记当前物理场景，对话提及的远方地点不算当前位置，勿把随手走动记作 state。
 3. trackedNpcs 收录剧情相关具名/常驻角色（含幕后提及），无名路人/泛称卫兵不建档；aliases 禁填大叔/老板/先生等泛称。绝不编造姓名、能力、观察或归属，叙述者不自动目击，看见不等于说出；绝不把计划、传闻或世界书概览升格为全员共知。
-4. 强制授权与在场名单：participants 必须列出本段实际在场的全部具名角色真名（含主角，严禁留空数组；单段切场较早到场者填 earlierPresent），每个 ACTOR/WITNESS 授权的 npcId 须出现在 participants 或 earlierPresent 中（明确远程通讯参与的 ACTOR 可标 remote:true）。facts 非空时勿把 grants 留空——每条事实的亲历者（ACTOR，含独自行动者与主角）与明确目击者（WITNESS）须逐条用原文/中文真名（禁拼音代号）写入 grants；quote 直接逐字摘录原文连续片段（勿用省略号跳字或改写），在场不自动知情。grants 仅授 ACTOR/WITNESS/HEARSAY/INFERRED/RUMOR_FALSE，无确证不授；仅在对应类型时才加可选字段：HEARSAY/RUMOR_FALSE 的 quote 须含说者与听者，sourceNpc 填说者、distortedContent 照录所闻原话；隐蔽或能力观察在 grant 的 noticedCue 照录观察凭据；INFERRED 须列本人已知 basisFactIds 并将本人推测照录到 distortedContent（普通 ACTOR/WITNESS 勿填这些字段）。
+4. 强制授权与在场名单：participants 须列本段实际在场的全部具名角色真名（含主角，严禁留空数组；切场较早到场填 earlierPresent），ACTOR/WITNESS 的 npcId 须在 participants/earlierPresent 中（远程通讯 ACTOR 标 remote:true）。facts 非空时勿把 grants 留空——每条在场事实须为全部在场当事人（主动方、被动方/主角、目击者）各写一条 grant（勿只写一人，勿产出无人知晓的在场事实），npcId 用原文真名（禁拼音代号）；quote 摘原文连续片段，在场不自动知情。grants 仅授 ACTOR/WITNESS/HEARSAY/INFERRED/RUMOR_FALSE，无确证不授；可选字段仅对应类型填：HEARSAY/RUMOR_FALSE 的 quote 含说者与听者，填 sourceNpc 与所闻原话 distortedContent；隐蔽/能力观察填 noticedCue；INFERRED 填已知 basisFactIds 与推测 distortedContent（普通 ACTOR/WITNESS 勿填）。
 5. profilePatches 逐句摘录原始对话中首次明确或变化的身份/外貌/处境/性格（含带动作的句子，禁取自摘要或标题，禁把动作/自述当特质，禁编造能力，无新事实亦可建档）。
 6. ${factRankingRule} narrative 仅用于具体伏笔或实质进展（沿用线索键，勿编答案或与约定重复）。commitments 仅记已成立约定或明确变动（引本段来源 factId 与去除索引前缀的原句，列出所有确知变动者含主角，沿用已有 ID；inform 指向新传达事实，收讯者仅目击传达而非原事件；提议、计划、重提与时间流逝不算成立、履约或失约）。`;
 }
