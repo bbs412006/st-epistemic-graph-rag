@@ -31,7 +31,7 @@ export function retireBackfillEvents(staged, ids) {
     staged.invalidateChaptersByFactIds(removed);
 }
 
-export async function stageBackfill(staged, decoded, {rows,sources,obsolete,approved,autoCommitments,signal,active,onNewNpcs=null,candidateNames,writeAudit}) {
+export async function stageBackfill(staged, decoded, {rows,sources,obsolete,approved,autoCommitments,signal,active,onNewNpcs=null,candidateNames,writeAudit,proofChecked}) {
     const vectorIds = new Set();
     const preservedCoreIds = new Set();
     const preservedCoreByContent = new Set();
@@ -118,7 +118,10 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             const prior = staged.events.get(id)?.backfill;
             // Store only the receipt. A second empty answer must
             // never replace a real fact or its author edits.
-            if (!source.book && (!prior || prior.attemptOnly || prior.sourceDeleted)) {
+            if (source.recheckQuiet && prior?.noNewFacts && item.event.backfill.quietReviewed) {
+                prior.quietReviewed=true;
+                quiet++;
+            } else if (!source.book && (!prior || prior.attemptOnly || prior.sourceDeleted)) {
                 if (prior?.sourceDeleted) retireBackfillEvents(staged, new Set([id]));
                 const receipt = item.event.backfill;
                 if (!item.skippedCount && (receipt.noNewFacts || item.profilePatches?.length)) {
@@ -187,10 +190,15 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             remap,onSkip:(pair,reason,kept)=>skipped.push({pair,reason,kept,stage:'回填合并'})
         });
         const decisions=createWriteAudit(audit.origin);
+        const decision=grantDecisionLogger(decisions,staged,item.event.messageId);
+        const corrected=grantDecisionLogger(decisions,staged,item.event.messageId,'原文补核',true);
         let seededInIngest = 0;
         const refused = await staged.ingestEvent(merged,{
             signal,skipEmbedding:true,identityProse:sourceProse(source,item.event),
-            onGrantDecision:grantDecisionLogger(decisions,staged,item.event.messageId),
+            onGrantDecision:(grant,reason,info)=>{
+                const checked=item.rechecked?.some(({pair})=>pair.npcId===grant.npcId && remap.get(pair.factId)===grant.factId);
+                (checked ? corrected : decision)(grant,reason,info);
+            },
             onNewNpcs: onNewNpcs ? ((ids, ev) => { seededInIngest += Number(onNewNpcs(ids, ev.messageId, ev.id)) || 0; }) : null
         });
         if (!active()) return null;
@@ -229,12 +237,17 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         projectRoles(merged,source,staged.events.get(id));
         // Resolve incoming references only after the merge has decided which
         // earlier fact (if any) owns this occurrence.
-        for (const row of [...(item.rejected || []),...skipped]) {
+        for (const row of [...(item.rechecked || []),...(item.rejected || []),...skipped]) {
             const factId=remap.get(row.pair.factId);
             const floor=row.pair.learnedAtMsg ?? staged.facts.get(factId)?.messageId ?? item.event.messageId;
             auditWrite(audit,staged,floor,{...row.pair,factId:factId || row.pair.factId},
                 row.stage || '引文核验',
                 row.kept?'已保留':'未写入',row.reason,!row.kept,{local:!factId});
+            if (row.reviewIssue) {
+                if (factId) proofChecked?.add(JSON.stringify([factId,row.pair.npcId,row.pair.sourceType]));
+                auditWrite(audit,staged,floor,{...row.pair,factId:factId || row.pair.factId},
+                    '原文补核','未补齐',row.reviewIssue,true,{local:!factId});
+            }
         }
         appendWriteAudit(audit,decisions);
         auditFactOwners(audit,staged,remap.values(),item.event.messageId);

@@ -13,6 +13,7 @@ import { embedder, graph } from './runtime_session.js';
 import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
 import { boundedTurnWait } from './turn_lifecycle.js';
 import { grantReviewSources } from './backfill_grants.js';
+import { needsQuietReview } from './backfill_requests.js';
 
 export function findRealtimeGapFloorsSync(floors, rawChat, targetGraph, storyFilter = null) {
     return assessFloorsRealtimeCoverage(floors, rawChat, targetGraph, {
@@ -68,7 +69,14 @@ export function inspectBackfillSources(ctx, bookName, book, mode, snapshot, atte
         // A summary can cite both sides of a turn. Keep the full refs on
         // the source for validation, but count only extraction targets.
         const targets = onlyBook ? source.refs : source.refs.filter(([floor]) => !chat[floor]?.is_user);
-        const status = backfillUnitStatus(snapshot, source, index);
+        let status = backfillUnitStatus(snapshot, source, index);
+        if (mode==='gap' && status==='noFacts' && !source.book) {
+            const receipt=snapshot.events.get(source.key)?.backfill;
+            if (receipt?.noNewFacts && !receipt.quietReviewed && !receipt.confirmedBody && needsQuietReview(source)) {
+                source.recheckQuiet=true;
+                status='partial';
+            }
+        }
         if (!source.book) {
             const floor = targets[0]?.[0];
             if (!pieces.has(floor)) pieces.set(floor, []);

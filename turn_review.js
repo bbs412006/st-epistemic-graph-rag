@@ -354,7 +354,7 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
     for (const gap of missingKnowledge(graph,event,prose,facts.map(row=>row.fact))) {
         const existing=gaps.find(g=>g.kind==='grant' && g.factId===gap.factId && g.npcId===gap.npcId);
         if (!existing) gaps.push(gap);
-        else if (gap.sourceType==='HEARSAY') Object.assign(existing,gap);
+        else if (gap.sourceType==='HEARSAY' || (!existing.sourceType && !existing.actorOnly)) Object.assign(existing,gap);
     }
     return { gaps };
 }

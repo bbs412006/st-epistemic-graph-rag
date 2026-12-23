@@ -162,6 +162,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
         }
     };
     let profileReview,grantReview,grantFloors=new Set();
+    const proofChecked=new Set();
     const sharedLore = { promise: null, books: [] };
     let skippedRefusedCount = 0, profileUpdatedCount = 0, restoredGrants = 0, writtenGrantsCount = 0;
     const collectBackfillCandidateNpcs = items => {
@@ -178,7 +179,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
         }
         return [...new Set(names)];
     };
-    const requests = createBackfillRequests(ctx,s,{controller,active,abortErr,setProgress,approved,sharedLore});
+    const requests = createBackfillRequests(ctx,s,{controller,active,abortErr,setProgress,approved,sharedLore,smart});
     const job = beginManualJob('backfill',{ stop: false, chatId, controller });
     try {
         traceFlow('backfill',-1);
@@ -251,6 +252,10 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 }
                 if (attemptRes?.aborted || !active()) break;
                 decoded = attemptRes.decoded;
+                if (smart) {
+                    await requests.review(decoded,activeBatch,checkpoint.check);
+                    if (!active()) break;
+                }
                 recordDecodeWarnings(decoded);
                 const decodedKeys = new Set(decoded.map(item => item.event.id));
                 if (!decodedKeys.has(activeBatch[0].key)) {
@@ -292,7 +297,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             const changes = await stageBackfill(staged,decoded,{
                 rows, sources:regroup ? replacementSources : new Map(activeBatch.map(src=>[src.key,src])),
                 obsolete,approved,autoCommitments:s.autoCommitments !== false,signal:controller?.signal,active,onNewNpcs,
-                candidateNames:collectBackfillCandidateNpcs,writeAudit:pendingAudit
+                candidateNames:collectBackfillCandidateNpcs,writeAudit:pendingAudit,proofChecked
             });
             if (!changes) break;
             const {vectorIds,confirmed,partial,empty,quiet}=changes;
@@ -341,7 +346,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             pendingAudit=createWriteAudit('智能补缺');
             const repaired=repairSelectedRoles(copy,getContext(),null,grantDecisionLogger(pendingAudit,copy,null,'本地复核',true));
             grantReview=await supplementBackfillKnowledge(copy,getContext(),grantFloors,{
-                signal:controller?.signal,check:checkpoint.check,setProgress,audit:pendingAudit
+                signal:controller?.signal,check:checkpoint.check,setProgress,audit:pendingAudit,proofChecked
             });
             let updated=repaired.profiles;
             if (enabled && active()) {

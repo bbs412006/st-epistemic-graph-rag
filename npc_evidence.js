@@ -338,6 +338,23 @@ const CO_PRESENT_BREAK_RE = /次日|翌日|第二天|几天后|数日后|与此�
 // The end-of-turn roster is not an attendance record for an earlier
 // announcement. Require a physical action before it, outside quoted speech.
 const physicalPresence = /^(?:也|还|就|已|已经|正|正在|一直|仍|仍然|始终|默默|静静地?|安静地?|一起|并肩|刚刚|早已)*(?:坐在|坐到|站在|站到|靠在|靠着|倚在|倚着|蹲在|围坐|在座|入座|落座|就座|走进|走入|进入|赶到|抵达|到场|留在|推门|出席|参加|正在听|侧耳|抬头|望向|看向|望着|看着|听着|盯着|在.{1,18}(?:坐着|站着|看着|翻着|等待|等候|听讲|旁听|发言))/u;
+// A named participant can already be taking part in the scene without
+// sitting down or entering it. Require an affirmative, physical action.
+const localAction = /^(?:(?:在|从|当着)[^,.;!?"\n]{1,16}?(?:前|旁|边|里|中|上|面|处|下|内))?(?:也|还|正(?:在)?|已(?:经)?|亲手|亲自|当场|随即|随后|接着|顺手|慢慢|缓缓|伸手|轻轻|低头|抬手|弯腰|俯身|转身|默默|笑着|一边|一把|刚刚|又){0,5}(?:点了?点头|摇了?摇头|点头|摇头|抬起|端起|拿起|捡起|拾起|递给|递出|接过|接住|收起|收下|放下|合上|翻开|翻了翻|翻看|推开|打开|拉开|关上|抽出|取出|拿出|掏出|签下|签收|签署|写下|握住|握紧|拍了拍|拦住|走到|走上|走近|走向|走了过来|停下|停在|转过身|回过头|系好|解开|侧过身|举起|举着|挽着|靠近|拉住|敲了敲|端着|翻着|捏着|抱着|指着|伸出|伸手|弯腰|低下头|(?:把|将)[^,.;!?"\n]{1,24}?(?:拿|捡|递|接|收|交|放|合|摊|翻|握|推|拉|打开|关上))/u;
+const remoteContext = /电话|听筒|短信|屏幕|视频|通话|微信|传音|邮件|远程|隔着|另一端|另一头/u;
+const nonEvent = /不曾|没(?:有|能)?|尚未|并未|不肯|拒绝|差点|险些|未能|无法|决定要|准备|将要|将会|希望|以为|曾经|从前|回忆|记得|想起|梦见|想象|假装|假如|假设|如果|据说|听说|提到|或许|也许|可能|打算|计划|命令|要求|试图|[?]/u;
+const continuity = /^(?:随后|接着|紧接着|随即|继而|然后|旋即|又|再|顺手|趁势|说完|说罢|做完这些|转身|低头|抬手|伸手|俯身|弯腰|便|就)[, ]*/u;
+
+// A card's first-person narrator is normally the card character. Only
+// an explicit, local POV heading can change that interpretation. Dialogue
+// does not declare the narrator, and a later section cannot rebind it.
+function viewpointAt(narration,offset) {
+    const context=narration.slice(Math.max(0,offset-1400),offset);
+    const heading=/(?:^|[\n:>])\s*(?:【|\[|#{1,5}\s*)(?:视角[:：]\s*([\p{L}·]{2,32})|([\p{L}·]{2,32})视角)(?:】|\]|(?=\s|$))/gu;
+    const label=[...context.matchAll(heading)].at(-1);
+    if (!label || /(?:^|\n)\s*(?:【|\[|#{1,5})|镜头一转|转场|另一边|与此同时/u.test(context.slice(label.index+label[0].length))) return '';
+    return label[1] || label[2] || '';
+}
 const perceptionBlocked = /(?:没(?:有|能)?|未(?:曾|能)?|无法|不能|不曾|并未|并不)(?:能|够|亲眼|亲耳)?(?:听|看|目睹|察觉|注意|得知|知道)|[听看](?:不见|不到|不清)|隔音|降噪耳机|捂住.{0,3}耳|塞着耳塞|毫不知情|浑然不觉|毫无察觉|睡得正熟/u;
 
 // Old automatic edges have no excerpt. Revoke only an unambiguous match:
@@ -375,7 +392,10 @@ export function contradictedAnnouncement(prose,names,content) {
 // One verifier per filtered scene/source. Never use approximate n-gram quote
 // matching here: losing a single 没 can reverse the entire observation.
 export function npcGrantVerifier(prose, graph = null, knownRoster = [], options = {}) {
-    const body = clean(prose);
+    // Raw greetings can still contain the unexpanded ST persona macro.
+    // Normalize the matching view only; speech remains masked below.
+    const view = s=>clean(s).replace(/\{\{\s*user\s*\}\}|\{\s*user\s*\}|您(?!们)/gu,'你');
+    const body = view(prose);
     const narrativeBody = body.replace(/"[^"]*(?:"|$)/gu, m => ' '.repeat(m.length));
     const opts = options && typeof options === 'object' ? options : {};
     const speakerNpcClean = clean(opts.speakerNpc || '');
@@ -671,6 +691,30 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
             expandedQuote: body.slice(contextStart, start + quote.length)
         };
     };
+    // An omitted subject is recoverable only for a unique, connected action
+    // in the same paragraph. Never step across another speaker, a request,
+    // a negative condition, a scene break or a private action.
+    const continuedActor = (quote,start,names,type,fact,isProtag,isCardSpeaker) => {
+        if (type!=='ACTOR' || !quote || fact?.isSecret || fact?.subtle || fact?.requiresAbilities?.length ||
+            concealed.test(fact?.content) || SOLO_OR_PRIVATE_RE.test(quote) || body.indexOf(quote)!==body.lastIndexOf(quote)) return null;
+        const left=body.slice(Math.max(0,start-200),start);
+        const match=left.match(/(?:^|[.!?;\n])([^.!?;\n"]{2,90})[.!;]\s*([^.!?;\n"]{0,22})$/u);
+        if (!match || match[0].trim().includes('\n')) return null;
+        const previous=match[1].trim(), next=(match[2]+quote).trim();
+        const forms=[...names,...(isProtag?['你']:[]),...(isCardSpeaker?['我']:[])];
+        const subject=forms.find(n=>previous.startsWith(n) && !previous.startsWith(n+'们'));
+        if (!subject || !continuity.test(next) || !localAction.test(next.replace(continuity,'')) ||
+            !(localAction.test(previous.slice(subject.length)) || physicalPresence.test(previous.slice(subject.length)))) return null;
+        const passage=previous+'.'+next;
+        if (nonEvent.test(passage) || CO_PRESENT_BREAK_RE.test(passage) || perceptionBlocked.test(passage) ||
+            remoteContext.test(passage) || /["他她它]|对方|别人|两人|双方|大家|众人/u.test(passage) ||
+            (!isProtag && passage.includes('你')) || (!isCardSpeaker && passage.includes('我')) ||
+            otherNamesFor(forms).some(n=>passage.includes(n)) ||
+            !overlaps(quote,clean(fact?.content))) return null;
+        const contextStart=start-left.length+left.lastIndexOf(previous);
+        if (!narrativeBody.startsWith(subject,contextStart)) return null;
+        return {sameSentence:true,contextStart,pronounNames:forms,expandedQuote:body.slice(contextStart,start+quote.length)};
+    };
     // Public, non-concealed scene events (spoken dialogue / open actions) witnessed
     // by a verified co-present participant whose physical presence is anchored in the
     // same unbroken scene without any denial, departure, sleep, or scene switch.
@@ -702,7 +746,12 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
             const beforeAnchor = narrativeBody.slice(Math.max(0, absPos - 64), absPos).split(/[.!?;\n,]/u).pop().trim();
             if (hypothetical.test(beforeAnchor) || /听说|据说|以为|梦见|提到|说起|提起|想到|想起|转述|希望|邀请|要求|让|通知|告诉/u.test(beforeAnchor)) return;
             const anchorPred = narrativeBody.slice(absPos + len, start).split(/[,.!?\n;]/u)[0].trim();
-            if (onlyPresence.test(anchorPred) || !physicalPresence.test(anchorPred)) return;
+            if (onlyPresence.test(anchorPred)) return;
+            if (!physicalPresence.test(anchorPred)) {
+                if (!localAction.test(anchorPred) || nonEvent.test(beforeAnchor+anchorPred) ||
+                    /(?:对着?|向|朝着?|叫|请|命令|提起|等着|跟着|看见|看着|望着|以为|如果|听说|的)$/u.test(beforeAnchor) ||
+                    remoteContext.test(beforeAnchor+narrativeBody.slice(absPos,start))) return;
+            }
             candidates.push({ pos: absPos, len, kind, dist: absPos <= start ? (start - (absPos + len)) : (absPos - (start + quote.length)) });
         };
         const sliceBody = narrativeBody.slice(winStart, winEnd);
@@ -842,7 +891,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
     };
     return (grant, fact, owner = null) => {
         if (grant.quote != null && typeof grant.quote !== 'string') return '引文格式无效';
-        const rawQuote = clean(grant.quote);
+        const rawQuote = view(grant.quote);
         const span = rawQuote
             ? (findQuoteSpan(body, rawQuote) || findPunctFlexibleSpan(rawQuote) || findEllipsisSpan(rawQuote))
             : { start: 0, matched: '' };
@@ -853,11 +902,14 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
         const ownerId = owner?.id || graph?.resolveNpcId?.(grant.npcId) || '';
         const isProtag = Boolean(ownerId && graph?.isProtagonistId?.(ownerId));
         const names = namesFor(grant.npcId, owner);
-        const isCardSpeaker = Boolean(speakerNpcClean && !isProtag && (
+        const pov=quote && /我(?!们)|\bi\b/iu.test(narrativeBody.slice(Math.max(0,start-1400),start+quote.length))
+            ? viewpointAt(narrativeBody,start) : '';
+        const speakerMatches=Boolean(speakerNpcClean && !isProtag && (
             speakerNpcClean === clean(grant.npcId) ||
             (ownerId && speakerNpcClean === clean(ownerId)) ||
             names.includes(speakerNpcClean)
         ));
+        const isCardSpeaker=pov ? !!ownerId && (pov===clean(ownerId) || graph?.resolveNpcId?.(pov)===ownerId) : speakerMatches;
         const protagRefs = isProtag ? protagSecondPerson(narrativeQuote) : [];
         const cardSpeakerRefs = isCardSpeaker ? speakerFirstPerson(narrativeQuote) : [];
         const type = grant.sourceType ?? 'WITNESS';
@@ -889,6 +941,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
                 let witnessIssue='';
                 pronounInfo = resolvePronounAntecedent(quote, start, names, type)
                     || resolveSameSentenceSubject(quote, start, names, type, fact, isProtag, isCardSpeaker)
+                    || continuedActor(quote,start,names,type,fact,isProtag,isCardSpeaker)
                     || resolveQuotedSpeakerActor(quote, start, names, isProtag, isCardSpeaker, type, fact)
                     || resolveCoPresentWitness(quote, start, names, grant.npcId, ownerId, isProtag, isCardSpeaker, type, fact,
                         reason=>{witnessIssue=reason;return null;});

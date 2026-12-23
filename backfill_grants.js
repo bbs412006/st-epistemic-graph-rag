@@ -41,7 +41,7 @@ const GRANT_REVIEW_RULES='[HARO_GRANT_REVIEW]\n只核对给出的原文和指定
     'quote 必须逐字引用所给完整原句，包含行为人或听者与说者，主角保留旁白的“你”。HEARSAY 只写听到的内容，必须附 sourceNpc 和原话 distortedContent。'+
     '只在场、提及、事后到达、未听到、猜想均不能证明知情。严格输出 {"items":[{"source":0,"grants":[{"factId":"原编号","npcId":"角色名","sourceType":"ACTOR","quote":"原句"}]}]}，无依据用空 grants。';
 
-export async function supplementBackfillKnowledge(target,ctx,allowedFloors,{signal,check,setProgress,audit}) {
+export async function supplementBackfillKnowledge(target,ctx,allowedFloors,{signal,check,setProgress,audit,proofChecked}) {
     const result={added:0,checked:0,pending:0,failed:0,settled:0};
     const sources=grantReviewSources(target,ctx,allowedFloors);
     if (!sources.length) return result;
@@ -52,6 +52,9 @@ export async function supplementBackfillKnowledge(target,ctx,allowedFloors,{sign
     let batch=[],size=0;
     for (const source of sources) {
         for(const gap of source.gaps) {
+            // Already checked this exact claim against the full source in
+            // this pass. Keep the gap open without requesting it twice.
+            if (proofChecked?.has(JSON.stringify([gap.factId,gap.npcId,gap.sourceType]))) continue;
             const fact=target.facts.get(gap.factId);
             if (!fact) continue;
             const input=JSON.stringify({floor:source.floor,factId:gap.factId,content:fact.content,npcId:gap.npcId,

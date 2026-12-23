@@ -136,7 +136,9 @@ export function backfillPersonaHint(graph, batch) {
     const owners = batch.map(source => sourcePersona(graph, source)?.name || null);
     if (!owners.some(Boolean)) return '';
     return '\nProtagonist name by SOURCE index (null means unknown): ' + JSON.stringify(owners) + '. ' +
-        'Treat the protagonist identically to every other character. 每条 SOURCE 单独核对主角的亲历和明确见闻。旁白中的“你”指本楼主角，授权 npcId 写数组对应真名，quote 保留原文“你”。不可把对话里的称呼当成主角在场。逐条核对参与者与 grants，勿只登记其他角色。\n';
+        'Treat the protagonist identically to every other character. 每条 SOURCE 单独核对主角的亲历和明确见闻。旁白中的“你”指本楼主角，授权 npcId 写数组对应真名，quote 保留原文“你”。不可把对话里的称呼当成主角在场。'+
+        '省略主语时，grants[].quote 必须向前连带主语所在的原句，不能只截动作或台词。遇到人称切换必须按上下文区分主角与说话人，不默认把“我”当主角。'+
+        '同一事实多人知情时分别给出对应证据；目击者引用其感知动作和对应事件，不能只摘发言者的话。逐条核对参与者与 grants，勿只登记其他角色。\n';
 }
 
 // Require a shared subject matter beyond the observer and the reporting

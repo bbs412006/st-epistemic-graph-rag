@@ -13,6 +13,7 @@ import { uniqueChineseGivenName } from './npc_evidence.js';
 import { indexedLoreNames } from './lore_profile_sync.js';
 import { normalizeNarrative } from './narrative_threads.js';
 import { reservedPersonaId } from './persona_identity.js';
+import { prepareProofReview } from './backfill_proof.js';
 import { appendWriteAudit, auditWrite, createWriteAudit, writeSourceLabel } from './write_audit.js';
 
 function parseItemSourceIndex(item) {
@@ -73,7 +74,7 @@ function decodeCommitmentChanges(item, evidenceFor, evidenceById, ids) {
     return out.sort((a,b) => a.floor - b.floor || posOf(a) - posOf(b));
 }
 
-export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, presetCalendar = false, chat = null, graph = null, storyFilter = null, approved = null, loreEntries } = {}) {
+export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, presetCalendar = false, chat = null, graph = null, storyFilter = null, approved = null, loreEntries, reviewPlans } = {}) {
     let json = extractJsonPayload(raw);
     if (Array.isArray(json)) {
         json = { items: json };
@@ -305,7 +306,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 const protagNames = [persona.name, ...(persona.aliases || [])].filter(Boolean);
                 if (protagNames.some(n => quoteMatches(haystack, n))) return true;
                 const nonDialogue = String(haystack || '').replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu, ' ');
-                if (/(?:你(?!们)|\byou\b)/iu.test(nonDialogue)) return true;
+                if (/(?:[你您](?!们)|\byou\b|\{\{\s*user\s*\}\}|\{\s*user\s*\})/iu.test(nonDialogue)) return true;
                 if (allowFirstPerson && rawRow?.is_user && /(?:我(?!们)|\bI\b)/u.test(nonDialogue)) return true;
             }
             return false;
@@ -327,18 +328,28 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const rejectedFactIds = new Set();
         const grants = [];
         const grantFacts = new Map(facts.map(f => [f.id, f]));
+        // Permit checking the scoped protagonist's physical presence even
+        // when the model listed only NPCs. Never add them to the stored
+        // roster until a grant has independently passed the evidence check.
+        const checkPlayer=personaId && rawBody && matchesSourceRole(rawBody,personaId) &&
+            !participants.includes(personaId) && !earlierParticipants.includes(personaId);
         const verifyGrant = npcGrantVerifier(s.text, graph, [...participants, ...earlierParticipants], {
-            presentRoster: participants,
+            presentRoster: checkPlayer ? [...participants,personaId] : participants,
             speakerNpc,
             extraAliases
         });
         let skippedGrants = 0;
+        const issues=[];
         const rejectGrant = (key,grant,reason) => {
             const pair={factId:ids.get(key) || key,npcId:normalizeRole(grant?.npcId) || grant?.npcId,
                 sourceType:grant?.sourceType,sourceNpc:grant?.sourceNpc};
             if (ids.has(key)) {
                 rejectedFactIds.add(ids.get(key));
-                rejected.push({pair,reason});
+                const row={pair,reason};
+                rejected.push(row);
+                if (reviewPlans && !grant?.distortedContent && !grant?.sourceNpc && !ambiguousIds.has(key)) {
+                    issues.push({rejected:row,quote:grant?.quote,warningIndex:warnings.length});
+                }
             } else auditWrite(audit,graph,sourceEnd,pair,'授权核验','未写入',reason,true,{local:true});
             skippedGrants++;
         };
@@ -457,7 +468,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             if (rows.length) roles[key]=rows;
         }
         const commitmentChanges = decodeCommitmentChanges(item, evidenceFor, tracking, ids);
-        return {
+        const decodedItem={
             event: {
                 id: s.key,
                 messageId: Math.max(...s.refs.map(([n]) => n)),
@@ -491,6 +502,11 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             rejected,
             warnings,
         };
+        if (reviewPlans && graph && rawBody && !confirmed && !rawRow?.is_hidden && !item.partialDelta && !item.incompleteExtraction) {
+            const plan=prepareProofReview({decoded:decodedItem,prose:rawBody,graph,personaId,forms:npcSurfaceForms,verify:verifyGrant,issues});
+            if (plan) reviewPlans.set(decodedItem,plan);
+        }
+        return decodedItem;
     });
     if (totalAttemptedFacts > 0 && totalValidFacts === 0) {
         const writeAudit=createWriteAudit();
