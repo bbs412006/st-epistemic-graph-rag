@@ -142,7 +142,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
     };
     let profileReview;
     const sharedLore = { promise: null, books: [] };
-    let skippedRefusedCount = 0, profileUpdatedCount = 0, restoredGrants = 0;
+    let skippedRefusedCount = 0, profileUpdatedCount = 0, restoredGrants = 0, writtenGrantsCount = 0;
     const collectBackfillCandidateNpcs = items => {
         const names = [];
         for (const item of items || []) {
@@ -284,6 +284,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             for (const { event } of decoded) attemptedKeys.add(backfillAttemptId(verifiedByKey.get(event.id)));
             completed += confirmed;
             profileUpdatedCount+=changes.profiles;
+            writtenGrantsCount += Number(changes.writtenGrants) || 0;
             noFactsCount += quiet;
             emptyCount += empty;
             partialCount += partial;
@@ -353,6 +354,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             : '';
         const summary = `已核验 ${completed + noFactsCount} 个来源` +
             (noFactsCount ? `，其中 ${noFactsCount} 个确认无新增事实` : '') +
+            (writtenGrantsCount ? ' · 写入角色记忆 '+writtenGrantsCount+' 条' : '') +
             (restoredGrants ? ' · 补回知情 '+restoredGrants+' 条' : '') +
             (profileUpdatedCount ? ' · 档案更新 '+profileUpdatedCount+' 项' : '') +
             profileNote +
@@ -363,18 +365,18 @@ export async function startBackfill(mode = 'gap', approved = null) {
             (profileReview?.incomplete ? ' · 部分世界书未能读取' : '') +
             (details.length ? '，' + details.join('，') + warningNote + '，可再次补缺' : '');
         setProgress(onlyBook && !bookName ? '当前聊天没有绑定大总结世界书，可选择智能补缺' : '回填结束，' + summary);
-        if (completed || noFactsCount || details.length || profileUpdatedCount || restoredGrants || profileReview?.checked || profileReview?.unmatched) {
-            traceFlow('backfillDone',approved?.floor ?? -1,{sources:completed+noFactsCount,profiles:profileUpdatedCount,grants:restoredGrants,gaps:partialCount+skippedRefusedCount+emptyCount},
+        if (completed || noFactsCount || details.length || profileUpdatedCount || restoredGrants || writtenGrantsCount || profileReview?.checked || profileReview?.unmatched) {
+            traceFlow('backfillDone',approved?.floor ?? -1,{sources:completed+noFactsCount,profiles:profileUpdatedCount,grants:writtenGrantsCount+restoredGrants,gaps:partialCount+skippedRefusedCount+emptyCount},
                 !!(partialCount+skippedRefusedCount+emptyCount),chatId);
             recordMemoryOp(chatId, {
                 opType: 'backfill',
                 title: approved ? '候选正文补提完成' : `老存档回填完成（${mode}）`,
                 ...(approved && {floor:approved.floor}),
                 summary: summary + finalSkipSuffix,
-                stats: { mode, completed, profileUpdatedCount, restoredGrants, profileReview, noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), aborted: false }
+                stats: { mode, completed, ...(writtenGrantsCount ? { writtenGrantsCount } : {}), profileUpdatedCount, restoredGrants, profileReview, noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), aborted: false }
             });
         }
-        return { succeeded: true, aborted: false, completed, ...(profileReview?.checked && {profileReview}), ...(profileUpdatedCount && {profileUpdatedCount}), ...(restoredGrants && {restoredGrants}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), remainingSources: lastPlannedCount };
+        return { succeeded: true, aborted: false, completed, ...(writtenGrantsCount ? { writtenGrantsCount } : {}), ...(profileReview?.checked && {profileReview}), ...(profileUpdatedCount && {profileUpdatedCount}), ...(restoredGrants && {restoredGrants}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), remainingSources: lastPlannedCount };
     } catch (e) {
         if (job.stop) {
             setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');

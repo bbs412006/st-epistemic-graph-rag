@@ -1,7 +1,7 @@
 {
   "private": true,
   "type": "module",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "scripts": {
     "test:304": "node --test test/verify_304_*.mjs",
     "test:303": "node --test test/verify_303_*.mjs",

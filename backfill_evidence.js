@@ -270,9 +270,9 @@ export function supportedPersonaGrant(persona, grant, prose, fact) {
     return false;
 }
 
-export function npcGrantVerifier(prose, graph, knownRoster = []) {
+export function npcGrantVerifier(prose, graph, knownRoster = [], options = undefined) {
     const body = /[<\[【]/u.test(prose) ? stripTagBlocks(prose, DEFAULT_ASSISTANT_NOISE_TAGS) : prose;
-    return verifyNpcEvidence(body.replace(/<!--[\s\S]*?(?:-->|$)/g, ''), graph, knownRoster);
+    return verifyNpcEvidence(body.replace(/<!--[\s\S]*?(?:-->|$)/g, ''), graph, knownRoster, options);
 }
 
 // Reject a literal denial of hearing the reported words, not a negative

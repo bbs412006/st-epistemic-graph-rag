@@ -167,7 +167,16 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
                 ...(Array.isArray(part.payload?.earlierPresent) ? part.payload.earlierPresent : []),
                 ...(Array.isArray(part.payload?.earlierParticipants) ? part.payload.earlierParticipants : [])
             ].map(normalizeRoleName).filter(Boolean);
-            verifyGrant[i] = npcGrantVerifier(prose, targetGraph, partRoster);
+            const presentRoster = [
+                ...(Array.isArray(part.payload?.present) ? part.payload.present : (Array.isArray(payload.present) ? payload.present : [])),
+                ...(Array.isArray(part.payload?.participants) ? part.payload.participants : (Array.isArray(payload.participants) ? payload.participants : []))
+            ].map(normalizeRoleName).filter(Boolean);
+            const rawSpeaker = row && !row.is_user && !row.is_system && typeof row.name === 'string'
+                ? normalizeRoleName(row.name)
+                : '';
+            const speakerNpc = rawSpeaker && rawSpeaker !== protagonistId &&
+                !/^(?:旁白|assistant|system|narrator)$/iu.test(rawSpeaker) ? rawSpeaker : '';
+            verifyGrant[i] = npcGrantVerifier(prose, targetGraph, partRoster, { presentRoster, speakerNpc });
         }
     }
     const factByRef = new Map(usableFacts.map(f => [String(f.id ?? '').trim(), f]));

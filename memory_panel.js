@@ -9,7 +9,7 @@ import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 import { showSource, storySource } from './ui_profile_source.js';
 
-const PANEL_VERSION = '3.1.0';
+const PANEL_VERSION = '3.1.1';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;

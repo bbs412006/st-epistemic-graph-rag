@@ -993,7 +993,150 @@ test('14. 回填重试新增有效角色记忆时不再被整体回滚清零，�
     const second = await h.wandActions.start('gap');
     assert.equal(second.partialCount, 1, '二次仍有 1 条坏引文时保持未完整验证状态以便继续补缺');
     assert.ok((h.graph.knowledgeEdges.get('林澈')?.size || 0) >= 1, '重试已核验出有效角色记忆时绝不可被旧 0 边快照回滚清零');
+    assert.ok(second.writtenGrantsCount >= 1, '新增写入的角色记忆条数应计入 writtenGrantsCount');
     assert.ok(Array.isArray(second.grantWarnings) && second.grantWarnings.some(w => w.includes('本段正文没有这句引文')), '二次返回值应精确暴露剩余拒因');
+    const secondLogs = h.wandActions.getLogs().entries || [];
+    assert.ok(secondLogs.some(l => String(l.summary || '').includes('写入角色记忆 1 条')), '日志摘要应清晰展示实际写入角色记忆条数');
 });
+
+// ----------------------------------------------------------------------------
+// 15. 「引文未包含获知者」全场景修复：同场公开目击、中文名简称/别名、第一人称角色卡、对话归属与安全底线
+// ----------------------------------------------------------------------------
+test('15. 同场公开目击、唯一简称/同楼别名、第一人称角色卡与对话说话人归属均精准通过且守住全部隐私底线', () => {
+    // 15a. 同场公开事件 WITNESS（引文是发言者原句，未重复点名旁听者）
+    const g = new LongTermEpistemicGraph(null);
+    const roomProse = '客厅里灯火通明，苏晴靠在沙发上翻着杂志，你坐在茶几对面。\n陈墨推门走了进来：“刚收到通知，明天下午两点在市政厅开会。”';
+    const chat = [{ is_user: false, name: '旁白', mes: roomProse, swipe_id: 0 }];
+    g.bindPersona({ name1: '沈岚', chat });
+    g.registerNpc('陈墨');
+    g.registerNpc('苏晴');
+    const [unit] = planSources({ chat }, '', null);
+    const decodedRoom = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['陈墨', '苏晴', '沈岚'],
+            trackedNpcs: ['陈墨', '苏晴', '沈岚'],
+            facts: [{ id: 'a', content: '陈墨通知明天下午两点在市政厅开会。', quote: '陈墨推门走了进来：“刚收到通知，明天下午两点在市政厅开会。”' }],
+            grants: [
+                { npcId: '陈墨', factId: 'a', sourceType: 'ACTOR', quote: '陈墨推门走了进来：“刚收到通知，明天下午两点在市政厅开会。”' },
+                { npcId: '苏晴', factId: 'a', sourceType: 'WITNESS', quote: '陈墨推门走了进来：“刚收到通知，明天下午两点在市政厅开会。”' },
+                { npcId: '沈岚', factId: 'a', sourceType: 'WITNESS', quote: '陈墨推门走了进来：“刚收到通知，明天下午两点在市政厅开会。”' }
+            ]
+        }]
+    }), [unit], { chat, graph: g });
+    assert.equal(decodedRoom[0].epistemicGrants.length, 3, '同场公开宣布应同时通过发言者 ACTOR 与在场旁听者 WITNESS');
+
+    // 安全底线：隐秘/藏匿、离场、熟睡、否定听见、不在场者均严禁借同场规则获知
+    const badCases = [
+        ['秘密事件不可同场自动目击', roomProse, { content: '陈墨把仓库钥匙藏进蓝色信封。', isSecret: true }, '陈墨推门走了进来：“刚收到通知，明天下午两点在市政厅开会。”'],
+        ['离开现场后不可同场目击', '苏晴喝完咖啡离开了客厅。陈墨推门进来：“明天下午两点在市政厅开会。”', { content: '陈墨通知明天下午两点在市政厅开会。', isSecret: false }, '陈墨推门进来：“明天下午两点在市政厅开会。”'],
+        ['熟睡中不可同场目击', '苏晴靠在沙发上熟睡着。陈墨推门进来：“明天下午两点在市政厅开会。”', { content: '陈墨通知明天下午两点在市政厅开会。', isSecret: false }, '陈墨推门进来：“明天下午两点在市政厅开会。”'],
+        ['次日切场后不可同场目击', '苏晴靠在沙发上翻着杂志。\n\n次日清晨，陈墨宣布明天下午两点在市政厅开会。', { content: '陈墨宣布明天下午两点在市政厅开会。', isSecret: false }, '陈墨宣布明天下午两点在市政厅开会。'],
+        ['明确没听见不可同场目击', '苏晴靠在沙发上翻着杂志，却没有听见陈墨说开会。陈墨宣布明天下午两点在市政厅开会。', { content: '陈墨宣布明天下午两点在市政厅开会。', isSecret: false }, '陈墨宣布明天下午两点在市政厅开会。']
+    ];
+    for (const [label, body, fact, quote] of badCases) {
+        const v = npcGrantVerifier(body, g, ['陈墨', '苏晴'], { presentRoster: ['陈墨', '苏晴'] });
+        assert.notEqual(v({ npcId: '苏晴', sourceType: 'WITNESS', quote }, fact), '', label);
+    }
+
+    // 15b. 唯一三字中文名简称（林清婉 -> 清婉）与安全同楼别名（小婉），且防同名冲突与冒充他人别名
+    const aliasProse = '清婉把邀请函递给小宁，林清婉随后转身离开。';
+    const aliasChat = [{ is_user: false, name: '旁白', mes: aliasProse, swipe_id: 0 }];
+    const [aliasUnit] = planSources({ chat: aliasChat }, '', null);
+    const decodedAlias = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['林清婉', '唐宁'],
+            trackedNpcs: ['林清婉', '唐宁'],
+            aliases: { '唐宁': ['小宁'], '顾河': ['清婉'] },
+            facts: [{ id: 'a', content: '林清婉把邀请函递给唐宁。', quote: '清婉把邀请函递给小宁' }],
+            grants: [
+                { npcId: '林清婉', factId: 'a', sourceType: 'ACTOR', quote: '清婉把邀请函递给小宁' },
+                { npcId: '唐宁', factId: 'a', sourceType: 'ACTOR', quote: '清婉把邀请函递给小宁' },
+                { npcId: '顾河', factId: 'a', sourceType: 'ACTOR', quote: '清婉把邀请函递给小宁' }
+            ]
+        }]
+    }), [aliasUnit], { chat: aliasChat, graph: new LongTermEpistemicGraph(null) });
+    assert.deepEqual(
+        decodedAlias[0].epistemicGrants.map(x => x.npcId),
+        ['林清婉', '唐宁'],
+        '唯一简称与安全同楼别名应通过，企图冒充他人别名的顾河必须被拦截'
+    );
+    // 重名后缀冲突（林清婉 + 苏清婉）绝不可盲目用“清婉”归属任意一方
+    const vCollide = npcGrantVerifier('清婉在走廊点亮了油灯。', null, ['林清婉', '苏清婉']);
+    assert.notEqual(vCollide({ npcId: '林清婉', sourceType: 'ACTOR', quote: '清婉在走廊点亮了油灯。' }, { content: '林清婉在走廊点亮了油灯。' }), '', '两人共享相同名字后缀时禁止自动简称归属');
+
+    // 15c. 第一人称 1v1 角色卡（非对话“我”归属当前角色卡说话人）
+    const cardProse = '“你回来啦？”我放下手里的咖啡杯，把热汤端到了茶几上。';
+    const cardChat = [{ is_user: false, name: '苏晴', mes: cardProse, swipe_id: 0 }];
+    const [cardUnit] = planSources({ chat: cardChat }, '', null);
+    const decodedCard = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['苏晴'],
+            trackedNpcs: ['苏晴'],
+            facts: [{ id: 'a', content: '苏晴把热汤端到了茶几上。', quote: '我放下手里的咖啡杯，把热汤端到了茶几上。' }],
+            grants: [{ npcId: '苏晴', factId: 'a', sourceType: 'ACTOR', quote: '我放下手里的咖啡杯，把热汤端到了茶几上。' }]
+        }]
+    }), [cardUnit], { chat: cardChat, graph: new LongTermEpistemicGraph(null) });
+    assert.equal(decodedCard[0].epistemicGrants.length, 1, '第一人称角色卡回复中的非对话“我”应正确核验给该角色');
+
+    // 15d. 纯对话引文的前置/后置说话人归属（ACTOR 放行，听话对象与秘密拒绝）
+    const speechProse = '陈墨冷笑一声：“明天下午两点，市政厅见。”\n“我会准时到场。”苏晴低声说道。\n沈星对陆离说：“今晚把旧档案整理好。”';
+    const vSpeech = npcGrantVerifier(speechProse, null, ['陈墨', '苏晴', '沈星', '陆离']);
+    assert.equal(vSpeech({ npcId: '陈墨', sourceType: 'ACTOR', quote: '“明天下午两点，市政厅见。”' }, { content: '陈墨约明天下午两点在市政厅见面。' }), '', '前置说话人标注的纯对话应归属说话人 ACTOR');
+    assert.equal(vSpeech({ npcId: '苏晴', sourceType: 'ACTOR', quote: '“我会准时到场。”' }, { content: '苏晴表示会准时到场。' }), '', '后置说话人标注的纯对话应归属说话人 ACTOR');
+    assert.notEqual(vSpeech({ npcId: '陆离', sourceType: 'ACTOR', quote: '“今晚把旧档案整理好。”' }, { content: '陆离说今晚把旧档案整理好。' }), '', '安全底线：“沈星对陆离说”的听话对象绝不可误判为说话人 ACTOR');
+});
+
+// ----------------------------------------------------------------------------
+// 16. 「本段正文没有这句引文」容错匹配：去内引号/标点差异/良性HTML/去中间描写/说话人冒号压缩与安全底线
+// ----------------------------------------------------------------------------
+test('16. 授权引文支持无损标点/内引号/良性HTML/去中间描写与冒号压缩定位，同时严拒否定省略与隐藏标签', () => {
+    // 16a. 省略内引号、顿号换逗号、良性 HTML 标签
+    const styledProse = '林澈<br>推开<i>沉重的</i>木门，把钥匙、账本和火漆放到桌上，低声说：“明天去北码头。”';
+    const vStyled = npcGrantVerifier(styledProse, null, ['林澈']);
+    assert.equal(
+        vStyled({ npcId: '林澈', sourceType: 'ACTOR', quote: '林澈推开沉重的木门，把钥匙，账本和火漆放到桌上，低声说：明天去北码头。' }, { content: '林澈把钥匙和账本放到桌上并说明天去北码头。' }),
+        '',
+        '良性 HTML、顿号与省略内引号的逐字引文应精准回溯正文原句'
+    );
+    // 隐藏标签 <ta_record> 绝不可被良性 HTML 清洗误剥离
+    const vHiddenTag = npcGrantVerifier('林澈在客厅喝茶。<ta_record>林澈把仓库钥匙藏进暗格。</ta_record>', null, ['林澈']);
+    assert.notEqual(
+        vHiddenTag({ npcId: '林澈', sourceType: 'ACTOR', quote: '<ta_record>林澈把仓库钥匙藏进暗格。</ta_record>' }, { content: '林澈把仓库钥匙藏进暗格。', isSecret: true }),
+        '',
+        '安全底线：含 <ta_record> 尖括号的引文必须继续严格拒绝'
+    );
+
+    // 16b. 逗号分句略去中间描写（正常放行；略去否定词拦截）
+    const clauseProse = '林澈皱着眉头沉默了半晌，抬头看了看阴沉的天色，把铜钥匙放进木盒里。';
+    assert.equal(
+        npcGrantVerifier(clauseProse, null, ['林澈'])({ npcId: '林澈', sourceType: 'ACTOR', quote: '林澈皱着眉头，把铜钥匙放进木盒里。' }, { content: '林澈把铜钥匙放进木盒里。' }),
+        '',
+        '逗号分句略去中间无害描写应展开原文核验并通过'
+    );
+    const negClauseProse = '林澈皱着眉头沉默了半晌，最终没有把铜钥匙放进木盒里。';
+    assert.notEqual(
+        npcGrantVerifier(negClauseProse, null, ['林澈'])({ npcId: '林澈', sourceType: 'ACTOR', quote: '林澈皱着眉头，把铜钥匙放进木盒里。' }, { content: '林澈把铜钥匙放进木盒里。' }),
+        '',
+        '安全底线：逗号分句跳过“没有”等否定词必须被拒绝'
+    );
+
+    // 16c. 说话人冒号压缩引文（正常放行；中间含否认词拦截）
+    const colonProse = '陈墨推门走了进来：“明天下午两点在市政厅开会。”';
+    assert.equal(
+        npcGrantVerifier(colonProse, null, ['陈墨'])({ npcId: '陈墨', sourceType: 'ACTOR', quote: '陈墨：明天下午两点在市政厅开会。' }, { content: '陈墨说明天下午两点在市政厅开会。' }),
+        '',
+        '说话人冒号压缩引文应安全展开到原文真实跨度'
+    );
+    const denyColonProse = '陈墨否认道：“明天下午两点在市政厅开会。”';
+    assert.notEqual(
+        npcGrantVerifier(denyColonProse, null, ['陈墨'])({ npcId: '陈墨', sourceType: 'ACTOR', quote: '陈墨：明天下午两点在市政厅开会。' }, { content: '陈墨说明天下午两点在市政厅开会。' }),
+        '',
+        '安全底线：冒号压缩跳过“否认”等词必须被拦截'
+    );
+});
+
 
 

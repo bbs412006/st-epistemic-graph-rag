@@ -41,7 +41,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         preservedCoreByContent.add(`${fact.eventId}::${String(fact.content || '').trim()}`);
     }
     retireBackfillEvents(staged, obsolete);
-    let confirmed = 0, partial = 0, empty = 0, quiet = 0, profiles = 0;
+    let confirmed = 0, partial = 0, empty = 0, quiet = 0, profiles = 0, writtenGrants = 0;
     // Prove fields against the selected raw source, never a recap or a
     // neighbouring chunk. A profile-only item is valid without new facts.
     const passages = new Map(), wholeSources = new Set();
@@ -247,12 +247,16 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
                 }
             }
             confirmed++;
+            writtenGrants += Math.max(0, countEventKnowledgeEdges() - prevEdgeCount);
         } else {
             partial++;
-            const nextEdgeCount = previous ? countEventKnowledgeEdges() : 0;
+            const nextEdgeCount = countEventKnowledgeEdges();
             if (previous && nextEdgeCount <= prevEdgeCount) { staged.deserialize(previous); profiles-=(changes+seededInIngest); }
-            else if (retrySpans) Object.assign(receipt,{retrySpans,retryTextStamp});
+            else {
+                writtenGrants += Math.max(0, nextEdgeCount - prevEdgeCount);
+                if (retrySpans) Object.assign(receipt,{retrySpans,retryTextStamp});
+            }
         }
     }
-    return {vectorIds,confirmed,partial,empty,quiet,profiles};
+    return {vectorIds,confirmed,partial,empty,quiet,profiles,writtenGrants};
 }

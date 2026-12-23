@@ -6,8 +6,9 @@ import { includesQuote, findQuoteSpan } from './quote_match.js';
 import { hasManualHideMark, missingFoldedOriginal, floorStamp, rowData } from './floor_source.js';
 import { extractAssistantStoryText, stripTagBlocks, DEFAULT_ASSISTANT_NOISE_TAGS, readTransAmCalendar, commitmentAnchor } from './story_filter.js';
 import { extractJsonPayload } from './model_json.js';
-import { normalizeStoryTime } from './graph_primitives.js';
+import { GROUP_TERMS, normalizeStoryTime } from './graph_primitives.js';
 import { rawPartProse, archiveEvidenceLocator, quoteMatches, sourcePersona, npcGrantVerifier, explicitlyUnheard } from './backfill_evidence.js';
+import { uniqueChineseGivenName } from './npc_evidence.js';
 import { normalizeNarrative } from './narrative_threads.js';
 import { reservedPersonaId } from './persona_identity.js';
 
@@ -209,6 +210,37 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             if (npcId && graph?.npcs?.has(npcId)) return npcId;
             return trimmed;
         };
+        const allBatchPeople = [
+            ...(graph?.npcs ? [...graph.npcs.values()].flatMap(n => [n.id, n.name, ...(n.aliases || [])]) : []),
+            ...rawParticipants,
+            ...(Array.isArray(item.earlierPresent || item.earlierParticipants) ? (item.earlierPresent || item.earlierParticipants) : []),
+            ...(Array.isArray(item.trackedNpcs) ? item.trackedNpcs : [])
+        ].filter(n => typeof n === 'string' && n.trim());
+        const extraAliases = new Map();
+        if (item.aliases && typeof item.aliases === 'object' && !Array.isArray(item.aliases)) {
+            const otherPool = new Set(allBatchPeople.map(n => normalizeRole(n).toLowerCase()).filter(Boolean));
+            for (const [rawOwner, rawList] of Object.entries(item.aliases)) {
+                const owner = normalizeRole(rawOwner);
+                if (!owner || reservedPersonaId(graph, owner)) continue;
+                const ownerNpc = graph?.npcs?.get(owner);
+                const ownerForms = new Set([owner, ownerNpc?.name, rawOwner].filter(Boolean).map(v => String(v).trim().toLowerCase()));
+                const ownerInText = [...ownerForms].some(v => quoteMatches(s.text, v));
+                const list = Array.isArray(rawList) ? rawList : (typeof rawList === 'string' ? [rawList] : []);
+                const safeList = [];
+                for (const rawAl of list) {
+                    const al = String(rawAl || '').trim();
+                    const alLower = al.toLowerCase();
+                    if (al.length < 2 || al.length > 40 || ownerForms.has(alLower)) continue;
+                    if (reservedPersonaId(graph, al) || GROUP_TERMS.has(alLower) || graph?.isContextualAlias?.(al)) continue;
+                    if (!quoteMatches(s.text, al)) continue;
+                    if ([...otherPool].some(other => !ownerForms.has(other) && (other === alLower || other.includes(alLower) || alLower.includes(other)))) continue;
+                    const sharesChar = [...al].some(ch => /[\p{L}\p{N}]/u.test(ch) && [...ownerForms].some(o => o.includes(ch.toLowerCase())));
+                    if (!ownerInText && !sharesChar) continue;
+                    safeList.push(al);
+                }
+                if (safeList.length) extraAliases.set(owner, safeList);
+            }
+        }
         const npcSurfaceForms = (name) => {
             const forms = [name];
             const npc = graph?.npcs?.get(name);
@@ -220,12 +252,16 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                     }
                 }
             }
+            for (const al of extraAliases.get(name) || []) forms.push(al);
             // Allow matching the primary given-name prefix of separator-joined full names (e.g. "艾莉丝·温莎" -> "艾莉丝")
-            // only when it is >= 2 chars and not a generic title.
-            const primary = String(npc?.name || name || '').trim().split(/[·•・\s]+/)[0];
-            if (primary && primary.length >= 2 && primary !== name && !graph?.isContextualAlias?.(primary)) {
+            // or a unique 2-char Chinese given name (e.g. "林清婉" -> "清婉") when unambiguous.
+            const baseName = String(npc?.name || name || '').trim();
+            const primary = baseName.split(/[·•・\s]+/)[0];
+            if (primary && primary.length >= 2 && primary !== baseName && !graph?.isContextualAlias?.(primary)) {
                 forms.push(primary);
             }
+            const given = uniqueChineseGivenName(baseName, allBatchPeople, n => graph?.isContextualAlias?.(n));
+            if (given) forms.push(given);
             return [...new Set(forms.filter(Boolean))];
         };
         const matchesSourceRole = (haystack, name, allowFirstPerson = false) => {
@@ -246,6 +282,11 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             : [];
         const participants = [...new Set(rawParticipants.map(normalizeRole).filter(n => n && matchesSourceRole(s.text, n, true)))];
         const earlierParticipants = [...new Set(rawEarlier.map(normalizeRole).filter(n => n && !participants.includes(n) && matchesSourceRole(s.text, n, true)))];
+        const rawSpeaker = rawRow && !rawRow.is_user && !rawRow.is_system && typeof rawRow.name === 'string'
+            ? normalizeRole(rawRow.name)
+            : '';
+        const speakerNpc = rawSpeaker && rawSpeaker !== personaId &&
+            !/^(?:旁白|assistant|system|narrator)$/iu.test(rawSpeaker) ? rawSpeaker : '';
         const legacyPersonaGrants = Array.isArray(item.personaGrants) && personaId
             ? item.personaGrants.filter(g => g && typeof g === 'object').map(g => ({ ...g, npcId: g.npcId || personaId, _fromPersonaGrants: true }))
             : [];
@@ -253,7 +294,11 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const rejectedFactIds = new Set();
         const grants = [];
         const grantFacts = new Map(facts.map(f => [f.id, f]));
-        const verifyGrant = npcGrantVerifier(s.text, graph, [...participants, ...earlierParticipants]);
+        const verifyGrant = npcGrantVerifier(s.text, graph, [...participants, ...earlierParticipants], {
+            presentRoster: participants,
+            speakerNpc,
+            extraAliases
+        });
         let skippedGrants = 0;
         const rejectGrant = key => {
             if (ids.has(key)) rejectedFactIds.add(ids.get(key));
@@ -281,7 +326,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 const basis = tracking.get(grantFactKey);
                 const direct = ['ACTOR', 'WITNESS'].includes(g.sourceType);
                 issue = !proof || !basis || proof.floor < basis.floor || (direct && proof.floor !== basis.floor)
-                    ? '归档原楼无法核实约定或线索的获知依据' : npcGrantVerifier(proof.prose, graph)(g, fact);
+                    ? '归档原楼无法核实约定或线索的获知依据' : npcGrantVerifier(proof.prose, graph, participants, { presentRoster: participants, extraAliases })(g, fact);
             }
             if (issue) {
                 rejectGrant(grantFactKey);
