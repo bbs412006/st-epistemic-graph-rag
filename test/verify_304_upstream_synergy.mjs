@@ -799,3 +799,201 @@ test('12. 约定履约核验同时校对 origin.content 与 withNpcs 接收对�
     assert.equal(runCase('苏晴', '苏晴'), 'fulfilled', '原约对象、引文与实际交付对象一致时应正常核销');
 });
 
+// ----------------------------------------------------------------------------
+// 13. 老存档回填“矩阵有角色却无角色记忆”全链路修复与反泄漏安全回归
+// ----------------------------------------------------------------------------
+test('13. 回填模板 participants 占位、NPC 别名/简称、主角统一授权、省略号/跨段代词/无损目击与安全底线', () => {
+    // 13a. 回填模板不得再留 participants:[] 空数组陷阱，且长度保持紧凑
+    for (const rules of [extractionRules, calendarExtractionRules]) {
+        assert.ok(rules.includes('"participants":["本段在场角色真名"]'), '回填模板应给出明确 participants 占位');
+        assert.equal(rules.includes('"participants":[]'), false, '回填模板禁止留空数组 participants:[] 误导模型');
+        assert.ok(rules.includes('严禁留空数组'), '规则 4 应明确禁止 participants 留空');
+        assert.ok(rules.length < 3600, `回填规则长度应保持 < 3600，实际=${rules.length}`);
+    }
+
+    // 13b. NPC 别名、分隔符全名简称与统一主角 grants[] 自动补入在场名单
+    const g = new LongTermEpistemicGraph(null);
+    const prose = '清婉在长廊拦住了艾莉丝，你听见她们提起了旧塔楼的钟声。';
+    const chat = [{ is_user: false, name: '旁白', mes: prose, swipe_id: 0 }];
+    g.bindPersona({ name1: '沈岚', chat });
+    g.registerNpc('林清婉', '林清婉', ['清婉']);
+    g.registerNpc('艾莉丝·温莎', '艾莉丝·温莎', []);
+    const [unit] = planSources({ chat }, '', null);
+    const decoded = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['清婉', '艾莉丝·温莎'],
+            trackedNpcs: ['林清婉', '艾莉丝·温莎', '沈岚'],
+            facts: [
+                { id: 'a', content: '林清婉在长廊拦住了艾莉丝·温莎。', quote: '清婉在长廊拦住了艾莉丝' },
+                { id: 'b', content: '沈岚听见她们提起了旧塔楼的钟声。', quote: '你听见她们提起了旧塔楼的钟声。' }
+            ],
+            grants: [
+                { npcId: '清婉', factId: 'a', sourceType: 'ACTOR', quote: '清婉在长廊拦住了艾莉丝' },
+                { npcId: '艾莉丝·温莎', factId: 'a', sourceType: 'ACTOR', quote: '清婉在长廊拦住了艾莉丝' },
+                { npcId: '沈岚', factId: 'b', sourceType: 'WITNESS', quote: '你听见她们提起了旧塔楼的钟声。' }
+            ]
+        }]
+    }), [unit], { chat, graph: g });
+
+    assert.equal(decoded[0].epistemicGrants.length, 3, 'NPC 别名、分隔符全名简称与统一主角授权均应全部通过');
+    assert.deepEqual(
+        decoded[0].epistemicGrants.map(x => x.npcId),
+        ['林清婉', '艾莉丝·温莎', '沈岚'],
+        '别名应归一到规范 NPC ID，主角在 unified grants[] 中应自动补入 participants'
+    );
+    assert.ok(decoded[0].event.participants.includes('沈岚'), '主角验证通过后应自动补入 participants');
+
+    // 非主角 NPC 在 participants:[] 显式为空时仍必须保持拒绝（守住 verify_240_scope 契约）
+    const emptyPart = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            participants: [],
+            trackedNpcs: ['林清婉'],
+            facts: [{ id: 'a', content: '林清婉在长廊拦住了艾莉丝·温莎。', quote: '清婉在长廊拦住了艾莉丝' }],
+            grants: [{ npcId: '林清婉', factId: 'a', sourceType: 'ACTOR', quote: '清婉在长廊拦住了艾莉丝' }]
+        }]
+    }), [unit], { chat, graph: g });
+    assert.equal(emptyPart[0].epistemicGrants.length, 0, '非主角在 participants:[] 时仍须被拒绝');
+    assert.ok(emptyPart[0].warnings.some(w => w.includes('not in participants')), '应记录清晰的 not in participants 诊断告警');
+
+    // 13c. 省略号引文自动展开回原文真实跨度：正常放行，企图省略否定词仍被拦截
+    const ellProse = '林澈沉默片刻，借着廊灯昏暗的影子，把铜钥匙放进第三块砖后。';
+    const vEll = npcGrantVerifier(ellProse, null, ['林澈']);
+    assert.equal(
+        vEll({ npcId: '林澈', sourceType: 'ACTOR', quote: '林澈沉默片刻……把铜钥匙放进第三块砖后' }, { content: '林澈把铜钥匙放进第三块砖后。', isSecret: true }),
+        '',
+        '省略中间描写但未改变语义的引文应展开核验并放行'
+    );
+    const negEllProse = '林澈沉默片刻，最终并没有把铜钥匙放进第三块砖后。';
+    const vNegEll = npcGrantVerifier(negEllProse, null, ['林澈']);
+    assert.notEqual(
+        vNegEll({ npcId: '林澈', sourceType: 'ACTOR', quote: '林澈沉默片刻……把铜钥匙放进第三块砖后' }, { content: '林澈把铜钥匙放进第三块砖后。', isSecret: true }),
+        '',
+        '安全底线：用省略号跳过“并没有”等否定词必须展开原文后被 contradiction 拦截'
+    );
+
+    // 13d. 单主体跨段代词安全放行；遇换人/切场/离场仍严格拦截
+    const multiPara = '苏晴推开沉重的木门走了进来，掸掉肩上的雪。\n\n她走到窗边，把那封旧信放到了桌角。';
+    const vMulti = npcGrantVerifier(multiPara, null, ['苏晴']);
+    assert.equal(
+        vMulti({ npcId: '苏晴', sourceType: 'ACTOR', quote: '她走到窗边，把那封旧信放到了桌角。' }, { content: '苏晴把旧信放到桌角。' }),
+        '',
+        '同场景单主体跨段代词应正确追溯前段主语'
+    );
+    const multiOther = '苏晴推开门走了进来。林澈随后跟上。\n\n她把那封旧信放到了桌角。';
+    const vMultiOther = npcGrantVerifier(multiOther, null, ['苏晴', '林澈']);
+    assert.notEqual(
+        vMultiOther({ npcId: '苏晴', sourceType: 'ACTOR', quote: '她把那封旧信放到了桌角。' }, { content: '苏晴把旧信放到桌角。' }),
+        '',
+        '安全底线：中间出现其他角色名时跨段代词禁止猜测归属'
+    );
+    const multiTimeSkip = '苏晴推开门走了进来。\n\n次日清晨，她把那封旧信放到了桌角。';
+    const vMultiSkip = npcGrantVerifier(multiTimeSkip, null, ['苏晴']);
+    assert.notEqual(
+        vMultiSkip({ npcId: '苏晴', sourceType: 'ACTOR', quote: '她把那封旧信放到了桌角。' }, { content: '苏晴把旧信放到桌角。' }),
+        '',
+        '安全底线：跨段经过切场/次日时间跳跃时禁止跨段绑定代词'
+    );
+
+    // 13e. 隐秘事实目击的无损修饰语压缩 + 瞥见直觉动词放行；错位物件与否定仍拒绝
+    const obsProse = '苏晴从门缝瞥见林澈悄悄把那封泛黄的旧信塞进了外套内袋。';
+    const vObs = npcGrantVerifier(obsProse, null, ['苏晴', '林澈']);
+    assert.equal(
+        vObs({ npcId: '苏晴', sourceType: 'WITNESS', quote: obsProse }, { content: '林澈悄悄把旧信塞进外套内袋。', isSecret: true }),
+        '',
+        '省略“那封泛黄的”修饰语且使用“瞥见”的真实目击应通过 witnessed 校验'
+    );
+    assert.notEqual(
+        vObs({ npcId: '苏晴', sourceType: 'WITNESS', quote: obsProse }, { content: '林澈悄悄把仓库钥匙塞进外套内袋。', isSecret: true }),
+        '',
+        '安全底线：核心物件不一致的目击必须继续拒绝'
+    );
+
+    // 13f. 主角同句第二人称分句承接（正常放行，否定拦截）
+    const pProse = '你推开木门，看见桌上放着一封没有署名的火漆信。';
+    const vProtag = npcGrantVerifier(pProse, g, ['沈岚']);
+    assert.equal(
+        vProtag({ npcId: '沈岚', sourceType: 'WITNESS', quote: '看见桌上放着一封没有署名的火漆信。' }, { content: '桌上放着一封没有署名的火漆信。' }),
+        '',
+        '主角同句第二人称分句应可正常承接主语“你”'
+    );
+    const pNegProse = '你推开木门，没有看见桌上放着一封没有署名的火漆信。';
+    const vProtagNeg = npcGrantVerifier(pNegProse, g, ['沈岚']);
+    assert.notEqual(
+        vProtagNeg({ npcId: '沈岚', sourceType: 'WITNESS', quote: '看见桌上放着一封没有署名的火漆信。' }, { content: '桌上放着一封没有署名的火漆信。' }),
+        '',
+        '安全底线：主角前序分句含“没有”否定词时绝不可误授'
+    );
+});
+
+// ----------------------------------------------------------------------------
+// 14. 回填部分成功重试保留新增知情边 + 进度文案暴露可读中文拒因（主因）
+// ----------------------------------------------------------------------------
+test('14. 回填重试新增有效角色记忆时不再被整体回滚清零，且汇总清晰报告被拒主因', async () => {
+    const prose = '林澈推开书房门，把青铜徽章交给苏晴，随后在窗台放下一张纸条。';
+    const h = await bootHarness({
+        chatId: 'chat-backfill-partial-retain',
+        withBridge: false,
+        chat: [
+            { is_user: false, name: '旁白', mes: prose, swipe_id: 0, extra: {} }
+        ]
+    });
+    const env = h.idxSandbox;
+    const s = env.getSettings();
+    s.recentWindowSize = 0;
+    s.autoHideCoveredFloors = false;
+    s.autoSeedProfileFromLore = false;
+    s.summaryApi = { mode: 'tavern' };
+    s.vectorApi = { mode: 'disabled' };
+
+    let callNum = 0;
+    Object.assign(env, {
+        refreshMemoryPanel() {},
+        async generateSummary() {
+            callNum++;
+            if (callNum === 1) {
+                // 首次回填：模拟旧版模型漏填 participants:[] -> 事实进入矩阵但所有授权被拒（0 角色记忆）
+                return JSON.stringify({
+                    items: [{
+                        source: 0,
+                        participants: [],
+                        trackedNpcs: ['林澈', '苏晴'],
+                        facts: [{ id: 'a', content: '林澈把青铜徽章交给苏晴。', quote: '林澈推开书房门，把青铜徽章交给苏晴' }],
+                        grants: [{ npcId: '林澈', factId: 'a', sourceType: 'ACTOR', quote: '林澈推开书房门，把青铜徽章交给苏晴' }]
+                    }]
+                });
+            }
+            // 第二次回填（重跑同一部分失败楼层）：1 条授权核验通过，另 1 条引文错误被跳过 -> 仍为 partial，但必须保留已新增的 1 条角色记忆
+            return JSON.stringify({
+                items: [{
+                    source: 0,
+                    participants: ['林澈', '苏晴'],
+                    trackedNpcs: ['林澈', '苏晴'],
+                    facts: [
+                        { id: 'a', content: '林澈把青铜徽章交给苏晴。', quote: '林澈推开书房门，把青铜徽章交给苏晴' },
+                        { id: 'b', content: '林澈在窗台放下一张纸条。', quote: '随后在窗台放下一张纸条。' }
+                    ],
+                    grants: [
+                        { npcId: '林澈', factId: 'a', sourceType: 'ACTOR', quote: '林澈推开书房门，把青铜徽章交给苏晴' },
+                        { npcId: '苏晴', factId: 'b', sourceType: 'WITNESS', quote: '苏晴亲眼盯着窗台上的纸条' }
+                    ]
+                }]
+            });
+        }
+    });
+
+    const first = await h.wandActions.start('gap');
+    const firstLogs = h.wandActions.getLogs().entries || [];
+    assert.equal(first.partialCount, 1, '首次因 participants 为空应记为 1 个未完整验证');
+    assert.ok(Array.isArray(first.grantWarnings) && first.grantWarnings.some(w => w.includes('角色不在 participants 在场名单')), '首次返回值应携带可读中文主因');
+    assert.ok(firstLogs.some(l => String(l.summary || '').includes('主因：') && String(l.summary || '').includes('角色不在 participants 在场名单')), '运行日志汇总应向用户展示可读中文主因');
+    assert.equal(h.graph.knowledgeEdges.get('林澈')?.size || 0, 0, '首次未通过核验时林澈应为 0 条记忆');
+
+    const second = await h.wandActions.start('gap');
+    assert.equal(second.partialCount, 1, '二次仍有 1 条坏引文时保持未完整验证状态以便继续补缺');
+    assert.ok((h.graph.knowledgeEdges.get('林澈')?.size || 0) >= 1, '重试已核验出有效角色记忆时绝不可被旧 0 边快照回滚清零');
+    assert.ok(Array.isArray(second.grantWarnings) && second.grantWarnings.some(w => w.includes('本段正文没有这句引文')), '二次返回值应精确暴露剩余拒因');
+});
+
+

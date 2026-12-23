@@ -198,15 +198,40 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         }
         const persona = sourcePersona(graph, s);
         const personaId = persona?.id || '';
+        const sourceFloor = s.refs?.[0]?.[0] ?? null;
         const normalizeRole = name => {
             if (typeof name !== 'string' || !name.trim()) return '';
             const trimmed = name.trim();
-            const pId = graph?.resolvePersonaId?.(trimmed, s.refs[0][0]);
+            const pId = graph?.resolvePersonaId?.(trimmed, sourceFloor);
             if (pId) return pId;
-            return reservedPersonaId(graph, trimmed) ? '' : trimmed;
+            if (reservedPersonaId(graph, trimmed)) return '';
+            const npcId = graph?.resolveNpcId?.(trimmed, { floor: sourceFloor });
+            if (npcId && graph?.npcs?.has(npcId)) return npcId;
+            return trimmed;
+        };
+        const npcSurfaceForms = (name) => {
+            const forms = [name];
+            const npc = graph?.npcs?.get(name);
+            if (npc) {
+                if (npc.name) forms.push(npc.name);
+                for (const al of npc.aliases || []) {
+                    if (typeof al === 'string' && al.trim() && (!graph?.resolveNpcId || graph.resolveNpcId(al) === name)) {
+                        forms.push(al.trim());
+                    }
+                }
+            }
+            // Allow matching the primary given-name prefix of separator-joined full names (e.g. "艾莉丝·温莎" -> "艾莉丝")
+            // only when it is >= 2 chars and not a generic title.
+            const primary = String(npc?.name || name || '').trim().split(/[·•・\s]+/)[0];
+            if (primary && primary.length >= 2 && primary !== name && !graph?.isContextualAlias?.(primary)) {
+                forms.push(primary);
+            }
+            return [...new Set(forms.filter(Boolean))];
         };
         const matchesSourceRole = (haystack, name, allowFirstPerson = false) => {
             if (quoteMatches(haystack, name)) return true;
+            const forms = npcSurfaceForms(name);
+            if (forms.some(n => n !== name && quoteMatches(haystack, n))) return true;
             if (persona && name === personaId) {
                 const protagNames = [persona.name, ...(persona.aliases || [])].filter(Boolean);
                 if (protagNames.some(n => quoteMatches(haystack, n))) return true;
@@ -268,7 +293,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 warnings.push(`source ${i}: skipped grant with unsupported sourceType ${g.sourceType}`);
                 continue;
             }
-            const listenerNames = persona && g.npcId === personaId ? [g.npcId, persona.name, ...(persona.aliases || []), '你'] : [g.npcId];
+            const listenerNames = persona && g.npcId === personaId ? [g.npcId, persona.name, ...(persona.aliases || []), '你'] : npcSurfaceForms(g.npcId);
             if (['HEARSAY', 'RUMOR_FALSE'].includes(g.sourceType) && (
                 !g.sourceNpc || !matchesSourceRole(g.quote, g.sourceNpc, false) ||
                 !g.distortedContent?.trim() || !quoteMatches(g.quote, g.distortedContent) ||
@@ -281,7 +306,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             const inPresence = participants.includes(g.npcId) || earlierParticipants.includes(g.npcId);
             const isRemoteActor = g.sourceType === 'ACTOR' && (g.remote === true || REMOTE_COMM_RE.test(fact?.content || '') || REMOTE_COMM_RE.test(g.quote || ''));
             if (['WITNESS', 'ACTOR'].includes(g.sourceType) && !inPresence && !isRemoteActor) {
-                if (rawGrant._fromPersonaGrants && g.npcId === personaId && matchesSourceRole(s.text, personaId, true)) {
+                if (g.npcId === personaId && matchesSourceRole(s.text, personaId, true)) {
                     participants.push(personaId);
                 } else {
                     rejectGrant(grantFactKey);

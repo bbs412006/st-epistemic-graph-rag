@@ -14,7 +14,7 @@ const denied = /^(?:没(?:有|能)?|未(?:能|曾)?|无法|不曾|不能|并非|
 const untold = /^(?:没(?:有|能)?|未(?:能|曾)?|无法|不曾|并不|不)(?:告诉|转告|告知|通知|提及|说给|对|向|跟)|^(?:did not|didn't|never) (?:tell|inform)\b/u;
 const hypothetical = /(?:如果|假如|倘若|假设|要是|若是|设想|想象|梦见|并非|并不是|\bif |\bimagine )[^,.;!?\n]{0,10}$/u;
 const unreal = /^(?:如果|假如|假设|若是?|要是|倘若|假装|佯装|梦见|想象|本以为|差点(?:儿)?|pretended\b|imagined\b|dreamed\b)/u;
-const perceived = /(?:看见|看到|看清|见到|目击|目睹|察觉|发现|认出|听见|听清|听到|得知|知道|获悉|推断|猜到|推测|\b(?:saw|heard|noticed|learned)\b)/u;
+const perceived = /(?:看见|看到|看清|见到|瞥见|瞟见|撞见|目击|目睹|察觉|发现|认出|听见|听清|听到|得知|知道|获悉|推断|猜到|推测|\b(?:saw|heard|noticed|learned)\b)/u;
 const noInference = /^(?:没(?:有|能)?|未(?:能|曾)?|无法|不曾|不能)(?:推断|推测|猜到|判断|想到|意识到)/u;
 const onlyPresence = /^(?:只是|仅仅?|恰好|刚好|也)?(?:在场|在旁|在一旁|站在一旁|在附近|在屋里|在屋内|路过|在场旁观)$/u;
 const modifiers = /^(?:也|却|并|竟|都|仍|从|还|尚|完全|根本就?|压根|一直|始终|全程|从头到尾|自始至终|全然|其实|当时|似乎|亲眼|亲耳|虽然)*/u;
@@ -72,7 +72,7 @@ function overlaps(text, topic) {
 // Sharing a noun (the envelope) proves neither its contents nor who hid
 // them. Compare the proposition within the observer's own perceptual scope.
 const concealed = /藏进|藏入|暗藏|内藏|藏好|藏起|藏到|藏在|藏着|藏有|锁进|封入|塞进|塞入|装有|装着|内有|里面有|里有|暗格|暗袋|暗中|偷偷|悄悄|真实身份|化名|假名|内心|动机|故意骗|密令|密码|暗号|秘密|隐私|隐情|私密|\b(?:hid|hidden|secret|password|concealed)\b/iu;
-const observation = /亲眼看见|亲眼看到|看见|看到|看清|瞧见|望见|目击|目睹|见到|注意到|察觉|发现|认出|听见|听清|听到|读到|读出|读完|翻阅|查明|\b(?:saw|witnessed|noticed|observed|heard|read|discovered)\b/u;
+const observation = /亲眼看见|亲眼看到|看见|看到|看清|瞧见|望见|瞥见|瞟见|撞见|目击|目睹|见到|注意到|察觉|发现|认出|听见|听清|听到|读到|读出|读完|翻阅|查明|\b(?:saw|witnessed|noticed|observed|heard|read|discovered)\b/u;
 const uncertainObservation = /怀疑|猜|认为|以为|据说|听说|传言|传闻|仿佛|似乎|好像|可能|假装|假设|设想|想象|梦见|如果|假如|倘若|并非|声称|据称|并未|否认|不曾|未曾|没有|不知|不会|无法|没能|没看|没听|未看|未听|看不|听不|\b(?:if|not|never|pretend\w*|thought|perhaps|maybe)\b/u;
 const reported = /说|声称|宣称|转述|声言|提到|提起|告诉|转告|据称|\b(?:said|say|told)\b/u;
 const containing = /^([^,.;!?]{2,28}?)(?:里面|里|内|中)(?:装着|装有|藏着|藏有|放着|有|是)([^,.;!?]{2,50})$/u;
@@ -98,6 +98,48 @@ function provesContent(prefix, seen, target) {
     if (visible) return visible[1] === container && sameItem(visible[2], item);
     return opening.test(prefix) && !uncertainObservation.test(prefix) && !delegated.test(prefix) &&
         prefix.endsWith(container) && contents.test(seen) && sameItem(seen.replace(contents, ''), item);
+}
+
+const NEG_POLARITY_RE = /(?:没(?:有|能)?|未(?:能|曾)?|并非|并不|不曾|不能|无)/gu;
+function seenCoversTarget(seen, target) {
+    if (!seen || !target || uncertainObservation.test(seen)) return false;
+    const seenNeg = (seen.match(NEG_POLARITY_RE) || []).length;
+    const targetNeg = (target.match(NEG_POLARITY_RE) || []).length;
+    if (seenNeg !== targetNeg) return false;
+    const hiding = hiddenAction.exec(target);
+    if (hiding) {
+        const [, actor, item, container] = hiding;
+        if (!seen.includes(actor) || !/[藏塞锁封]/u.test(seen)) return false;
+        for (const part of [item, container]) {
+            const core = part.replace(/^一[个张枚把本条封只份]|的/gu, '');
+            if (core.length >= 2 && !seen.includes(core)) {
+                for (let i = 0; i + 2 <= core.length; i++) {
+                    if (!seen.includes(core.slice(i, i + 2))) return false;
+                }
+            }
+        }
+    }
+    const stripped = target.replace(/[的了着过把将在给进到里中内,.;!?"']/gu, ' ');
+    let units = 0;
+    for (const [run] of stripped.matchAll(/[\p{L}\p{N}_-]+/gu)) {
+        if (!run) continue;
+        if (/\p{Script=Han}/u.test(run)) {
+            if (run.length === 1) continue;
+            if (run.length === 2) {
+                if (!seen.includes(run)) return false;
+                units++;
+            } else {
+                for (let i = 0; i + 2 <= run.length; i++) {
+                    if (!seen.includes(run.slice(i, i + 2))) return false;
+                    units++;
+                }
+            }
+        } else if (run.length >= 2) {
+            if (!seen.includes(run)) return false;
+            units++;
+        }
+    }
+    return units >= 2;
 }
 
 function witnessed(prose, names, content, others) {
@@ -127,7 +169,7 @@ function witnessed(prose, names, content, others) {
                     if (uncertainObservation.test(prefix) || others.some(n => prefix.includes(n))) continue;
                     const seen = proposition(clause.slice(sense.index + sense[0].length).replace(/^了/u,''));
                     if (!seen || reported.test(seen)) continue;
-                    if (seen === target) return true;
+                    if (seen === target || seenCoversTarget(seen, target)) return true;
                     if (uncertainObservation.test(seen)) continue;
                     if (provesContent(proposition(k ? clauses[0] : prefix), seen, target)) return true;
                     // A fact may itself name the observer. Do not include
@@ -195,6 +237,11 @@ function contradiction(body, start, quote, names, topic, { speaker = false, type
                 const omitted = next.replace(modifiers, '');
                 if (!speaker && type !== 'INFERRED' && tail[first.length] === ',' &&
                     noObservation(omitted) && overlaps(omitted, topic)) return true;
+                if (type === 'ACTOR' && tail[first.length] === ',') {
+                    const nextAct = next.replace(/^(?:最终|最后|终究|还是|始终|依然|仍然|也|却|并|竟|都|仍|根本就?|压根|其实|当时)*/u, '')
+                        .match(/^(?:没有|并未|未曾|没|未|不曾)(.{2,})$/u);
+                    if (nextAct && topic.includes(nextAct[1]) && !topic.includes(nextAct[0])) return true;
+                }
                 continue;
             }
             // “甲没听清前半句，但听到了乙说的地址。” The later receipt
@@ -234,6 +281,37 @@ const indexOfRef = (text, ref) => {
 export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
     const body = clean(prose);
     const narrativeBody = body.replace(/"[^"]*(?:"|$)/gu, m => ' '.repeat(m.length));
+    const ELLIPSIS_UNSAFE_GAP_RE = /(?:没(?:有|能)?|未(?:能|曾)?|并非|并不|不曾|不能|无法|否[认决]|拒绝|如果|假如|假设|要是|若是|假装|梦见|想象|本以为|以为|怀疑|听说|据说|传言|传闻|离开|离场|缺席|不在场|熟睡|沉睡|睡着|昏睡|昏迷|不省人事|失去意识|\b(?:not|never|didn't|did not|couldn't|if|pretend\w*|imagined|dreamed)\b)/iu;
+    const findEllipsisSpan = (rawQuote) => {
+        if (!rawQuote || !rawQuote.includes('…')) return null;
+        const segs = rawQuote.split('…').map(s => s.trim()).filter(Boolean);
+        if (segs.length < 2 || segs.length > 4) return null;
+        if (segs.some(s => s.length < 2 || !/[\p{L}\p{N}]/u.test(s))) return null;
+        if (segs.reduce((sum, s) => sum + s.length, 0) < 6) return null;
+        let searchFrom = 0;
+        for (let tries = 0; tries < 8 && searchFrom < body.length; tries++) {
+            const firstHit = findQuoteSpan(body.slice(searchFrom), segs[0]);
+            if (!firstHit) break;
+            const firstStart = searchFrom + firstHit.start;
+            let cursor = searchFrom + firstHit.end;
+            let matchedAll = true;
+            for (let k = 1; k < segs.length; k++) {
+                const winEnd = Math.min(body.length, cursor + 240);
+                const nextHit = findQuoteSpan(body.slice(cursor, winEnd), segs[k]);
+                if (!nextHit) { matchedAll = false; break; }
+                const gap = body.slice(cursor, cursor + nextHit.start);
+                if (gap.includes('\n\n') || ELLIPSIS_UNSAFE_GAP_RE.test(gap)) { matchedAll = false; break; }
+                cursor = cursor + nextHit.end;
+            }
+            if (matchedAll && cursor - firstStart <= 1800) {
+                // Always expand to the literal prose span so any elided negation/denial
+                // in the middle is exposed to downstream contradiction and witness checks.
+                return { start: firstStart, end: cursor, exact: false, matched: body.slice(firstStart, cursor) };
+            }
+            searchFrom = firstStart + 1;
+        }
+        return null;
+    };
     const people = new Map();
     const namesFor = (raw, known) => {
         if (people.has(raw)) return people.get(raw);
@@ -242,7 +320,10 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
         const aliases = [npc?.name, ...(npc?.aliases || [])].filter(n => n && (!graph || graph.resolveNpcId?.(n) === id));
         const rawClean = clean(raw);
         const includeRaw = rawClean && !(id && id !== raw && PROTAG_TOKENS.has(rawClean));
-        const names = [...new Set([includeRaw ? raw : '', id, ...aliases].map(clean).filter(Boolean))];
+        const primary = String(npc?.name || raw || '').trim().split(/[·•・\s]+/)[0];
+        const includePrimary = primary && primary.length >= 2 && primary !== (npc?.name || raw) &&
+            !PROTAG_TOKENS.has(clean(primary)) && !graph?.isContextualAlias?.(primary);
+        const names = [...new Set([includeRaw ? raw : '', id, ...aliases, includePrimary ? primary : ''].map(clean).filter(Boolean))];
         people.set(raw, names);
         return names;
     };
@@ -276,29 +357,44 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
         const beforePronInQuote = quote.slice(0, pronMatch.index);
         if (otherNames.some(other => beforePronInQuote.includes(other))) return null;
         if (/(?:趁着?|瞒着|背着|避开|绕过|躲着|为了不让|没有让|没让|没有告诉|没告诉|不让|以为)$/u.test(body.slice(Math.max(0, start + pronMatch.index - 8), start + pronMatch.index))) return null;
-        const windowStart = Math.max(0, start - 260);
-        const beforeFull = body.slice(windowStart, start);
-        const paraBreak = beforeFull.lastIndexOf('\n\n');
-        const sliceOffset = paraBreak >= 0 ? paraBreak + 2 : 0;
-        const before = beforeFull.slice(sliceOffset);
-        let lastStart = -1;
-        let lastEnd = -1;
-        for (const n of names) {
-            if (!n) continue;
-            const pos = before.lastIndexOf(n);
-            if (pos > lastStart) {
-                lastStart = pos;
-                lastEnd = pos + n.length;
-            }
-        }
-        if (lastStart < 0) return null;
-        const between = before.slice(lastEnd);
-        if (otherNames.some(other => between.includes(other))) return null;
-        const contextStart = windowStart + sliceOffset + lastStart;
         const pronounNames = ['她', '他', '对方'].filter(p => quote.includes(p));
-        return { contextStart, pronounNames };
+        const findInSlice = (winStart, sliceOffset, sliceText, crossPara) => {
+            let lastStart = -1;
+            let lastEnd = -1;
+            for (const n of names) {
+                if (!n) continue;
+                const pos = sliceText.lastIndexOf(n);
+                if (pos > lastStart) {
+                    lastStart = pos;
+                    lastEnd = pos + n.length;
+                }
+            }
+            if (lastStart < 0) return null;
+            const between = sliceText.slice(lastEnd);
+            if (otherNames.some(other => between.includes(other))) return null;
+            if (crossPara) {
+                if (/次日|翌日|第二天|几天后|数日后|与此同时|另一边|镜头一转|另一处|---/u.test(between)) return null;
+                if (/离开|离场|走远|退场|缺席|不在场|熟睡|沉睡|睡着|昏睡|昏迷|不省人事|失去意识/u.test(between)) return null;
+            }
+            return { contextStart: winStart + sliceOffset + lastStart, pronounNames };
+        };
+        // 1. Prefer same paragraph (up to 600 chars back).
+        const sameParaWin = Math.max(0, start - 600);
+        const beforeSame = body.slice(sameParaWin, start);
+        const paraBreak = beforeSame.lastIndexOf('\n\n');
+        const sliceOffset = paraBreak >= 0 ? paraBreak + 2 : 0;
+        const sameParaHit = findInSlice(sameParaWin, sliceOffset, beforeSame.slice(sliceOffset), false);
+        if (sameParaHit) return sameParaHit;
+        // 2. Fallback across paragraph breaks (up to 1000 chars back) only when
+        //    no other character, scene/time skip, or departure/sleep intervened.
+        if (paraBreak >= 0 || start > 600) {
+            const wideWin = Math.max(0, start - 1000);
+            const wideBefore = body.slice(wideWin, start);
+            return findInSlice(wideWin, 0, wideBefore, true);
+        }
+        return null;
     };
-    const resolveSameSentenceSubject = (quote, start, names, type, fact) => {
+    const resolveSameSentenceSubject = (quote, start, names, type, fact, isProtag = false) => {
         if (type !== 'ACTOR' && type !== 'WITNESS') return null;
         if (!quote || /^(?:我|你|i\b|you\b)/iu.test(quote)) return null;
         const beforeBody = body.slice(0, start);
@@ -316,12 +412,24 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
         if (!sameSentBefore) return null;
         let lastStart = -1;
         let lastEnd = -1;
+        let matchedSecondPerson = '';
         for (const n of names) {
             if (!n) continue;
             const pos = sameSentBefore.lastIndexOf(n);
             if (pos > lastStart) {
                 lastStart = pos;
                 lastEnd = pos + n.length;
+                matchedSecondPerson = '';
+            }
+        }
+        if (isProtag) {
+            const narrBefore = narrativeBody.slice(sentStart, start);
+            for (const m of narrBefore.matchAll(/你(?!们)|\byou\b/giu)) {
+                if (m.index > lastStart) {
+                    lastStart = m.index;
+                    lastEnd = m.index + m[0].length;
+                    matchedSecondPerson = m[0].toLowerCase();
+                }
             }
         }
         if (lastStart < 0) return null;
@@ -347,15 +455,16 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
         const contextStart = sentStart + lastStart;
         return {
             contextStart,
-            pronounNames: names,
+            pronounNames: matchedSecondPerson ? [...names, matchedSecondPerson] : names,
             sameSentence: true,
+            ...(matchedSecondPerson ? { secondPerson: true, secondPersonRefs: [matchedSecondPerson] } : {}),
             expandedQuote: body.slice(contextStart, start + quote.length)
         };
     };
     return (grant, fact, owner = null) => {
         if (grant.quote != null && typeof grant.quote !== 'string') return '引文格式无效';
         const rawQuote = clean(grant.quote);
-        const span = rawQuote ? findQuoteSpan(body, rawQuote) : { start: 0, matched: '' };
+        const span = rawQuote ? (findQuoteSpan(body, rawQuote) || findEllipsisSpan(rawQuote)) : { start: 0, matched: '' };
         if (!span || rawQuote.length > 1800 || /[<>]/u.test(rawQuote)) return '本段正文没有这句引文';
         const start = span.start;
         const quote = span.matched;
@@ -371,7 +480,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
                 pronounInfo = { contextStart: start, pronounNames: protagRefs, secondPerson: true };
             } else {
                 pronounInfo = resolvePronounAntecedent(quote, start, names, type)
-                    || resolveSameSentenceSubject(quote, start, names, type, fact);
+                    || resolveSameSentenceSubject(quote, start, names, type, fact, isProtag);
                 if (!pronounInfo) return '引文未包含获知者';
             }
         }
@@ -483,7 +592,8 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
         // itself explicitly contradicts the proposed acquisition.
         if (pronounInfo) {
             if (pronounInfo.sameSentence) {
-                if (contradiction(body, evalStart, evalQuote, names, topic, {type, heard})) {
+                if (contradiction(body, evalStart, evalQuote, names, topic, {type, heard}) ||
+                    (pronounInfo.secondPersonRefs?.length && contradiction(narrativeBody, evalStart, evalNarrativeQuote, pronounInfo.secondPersonRefs, topic, {type, heard}))) {
                     return '正文与获知方式冲突';
                 }
                 return '';

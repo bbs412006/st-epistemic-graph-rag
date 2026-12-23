@@ -145,7 +145,23 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         // resurrected by a new response. Live partials are additive.
         const priorReceipt = staged.events.get(id)?.backfill;
         if (priorReceipt?.sourceDeleted || priorReceipt?.attemptOnly) retireBackfillEvents(staged, new Set([id]));
+        const countEventKnowledgeEdges = () => {
+            const eventFactIds = new Set();
+            for (const [fid, f] of staged.facts) {
+                if (f?.eventId === id && !f.sourceDeleted) eventFactIds.add(fid);
+            }
+            if (!eventFactIds.size) return 0;
+            let n = 0;
+            for (const edges of staged.knowledgeEdges.values()) {
+                for (const fid of eventFactIds) {
+                    const edge = edges?.get?.(fid);
+                    if (edge && !edge.forgotten) n++;
+                }
+            }
+            return n;
+        };
         const previous = staged.events.has(id) ? staged.serialize({ binaryEmbeddings: true }) : null;
+        const prevEdgeCount = previous ? countEventKnowledgeEdges() : 0;
         item.event.backfill.usable = true;
         const merged = mergeBackfillItem(staged, item, rows, source.text);
         let seededInIngest = 0;
@@ -233,7 +249,8 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             confirmed++;
         } else {
             partial++;
-            if (previous) { staged.deserialize(previous); profiles-=changes; }
+            const nextEdgeCount = previous ? countEventKnowledgeEdges() : 0;
+            if (previous && nextEdgeCount <= prevEdgeCount) { staged.deserialize(previous); profiles-=(changes+seededInIngest); }
             else if (retrySpans) Object.assign(receipt,{retrySpans,retryTextStamp});
         }
     }

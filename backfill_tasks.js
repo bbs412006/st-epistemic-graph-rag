@@ -122,6 +122,24 @@ export async function startBackfill(mode = 'gap', approved = null) {
     let replacementPlan, replacementBatch;
     const bookSignature = sources => JSON.stringify(sources.filter(s => s.book).map(s => [s.key, s.stamp]));
     let emptyCount = 0, partialCount = 0, noFactsCount = 0;
+    const warningReasonCounts = new Map();
+    const recordDecodeWarnings = items => {
+        const reasonLabels = {
+            'not in participants': '角色不在 participants 在场名单',
+            'unmatched quote or npcId': '授权缺少引文或角色名不匹配',
+            'missing or unmatched quote': '事实缺少原文引文',
+            'missing teller or distortedContent': '转述缺少传话者或听闻内容',
+            'missing or invalid basis': '推断缺少已知依据'
+        };
+        for (const item of items || []) {
+            for (const w of item?.warnings || []) {
+                const m = /\(([^()]+)\)\s*$/.exec(String(w || ''));
+                const rawReason = m ? m[1].trim() : String(w || '').trim();
+                const label = reasonLabels[rawReason] || rawReason;
+                if (label) warningReasonCounts.set(label, (warningReasonCounts.get(label) || 0) + 1);
+            }
+        }
+    };
     let profileReview;
     const sharedLore = { promise: null, books: [] };
     let skippedRefusedCount = 0, profileUpdatedCount = 0, restoredGrants = 0;
@@ -192,6 +210,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 }
                 if (attemptRes?.aborted || !active()) break;
                 decoded = attemptRes.decoded;
+                recordDecodeWarnings(decoded);
                 const decodedKeys = new Set(decoded.map(item => item.event.id));
                 if (!decodedKeys.has(activeBatch[0].key)) {
                     stagnantHeadCount = lastHeadKey === activeBatch[0].key ? stagnantHeadCount + 1 : 1;
@@ -325,6 +344,13 @@ export async function startBackfill(mode = 'gap', approved = null) {
         const profileNote=!smart ? '' : getSettings().autoSeedProfileFromLore===false
             ? ' · 世界书档案对齐已关闭' : !graph.npcs.size ? ' · 暂无已登记角色'
             : profileReview?.unmatched ? ' · 缺少可核验的出场原文 '+profileReview.unmatched+' 人' : '';
+        const topWarningReasons = [...warningReasonCounts.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 3)
+            .map(([reason, cnt]) => `${reason}×${cnt}`);
+        const warningNote = partialCount && topWarningReasons.length
+            ? `（主因：${topWarningReasons.join('、')}）`
+            : '';
         const summary = `已核验 ${completed + noFactsCount} 个来源` +
             (noFactsCount ? `，其中 ${noFactsCount} 个确认无新增事实` : '') +
             (restoredGrants ? ' · 补回知情 '+restoredGrants+' 条' : '') +
@@ -335,7 +361,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             (profileReview?.refused ? ' · 证据不符 '+profileReview.refused+' 项' : '') +
             (profileReview?.empty ? ' · 仍无可靠档案资料 '+profileReview.empty+' 人' : '') +
             (profileReview?.incomplete ? ' · 部分世界书未能读取' : '') +
-            (details.length ? '，' + details.join('，') + '，可再次补缺' : '');
+            (details.length ? '，' + details.join('，') + warningNote + '，可再次补缺' : '');
         setProgress(onlyBook && !bookName ? '当前聊天没有绑定大总结世界书，可选择智能补缺' : '回填结束，' + summary);
         if (completed || noFactsCount || details.length || profileUpdatedCount || restoredGrants || profileReview?.checked || profileReview?.unmatched) {
             traceFlow('backfillDone',approved?.floor ?? -1,{sources:completed+noFactsCount,profiles:profileUpdatedCount,grants:restoredGrants,gaps:partialCount+skippedRefusedCount+emptyCount},
@@ -345,10 +371,10 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 title: approved ? '候选正文补提完成' : `老存档回填完成（${mode}）`,
                 ...(approved && {floor:approved.floor}),
                 summary: summary + finalSkipSuffix,
-                stats: { mode, completed, profileUpdatedCount, restoredGrants, profileReview, noFactsCount, emptyCount, partialCount, skippedRefusedCount, aborted: false }
+                stats: { mode, completed, profileUpdatedCount, restoredGrants, profileReview, noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), aborted: false }
             });
         }
-        return { succeeded: true, aborted: false, completed, ...(profileReview?.checked && {profileReview}), ...(profileUpdatedCount && {profileUpdatedCount}), ...(restoredGrants && {restoredGrants}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, remainingSources: lastPlannedCount };
+        return { succeeded: true, aborted: false, completed, ...(profileReview?.checked && {profileReview}), ...(profileUpdatedCount && {profileUpdatedCount}), ...(restoredGrants && {restoredGrants}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), remainingSources: lastPlannedCount };
     } catch (e) {
         if (job.stop) {
             setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');
