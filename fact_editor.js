@@ -80,6 +80,7 @@ export function updateFact(graph, factId, patch = {}) {
     }
     if (changed) {
         if (contentChanged) graph.invalidateChaptersByFactIds(new Set([fact.id]));
+        if (contentChanged || fact.isCore) graph.unconsolidateEpisodesTouching?.({ factIds: [fact.id] });
         graph.rebuildDerivedIndexes();
     }
     return changed;
@@ -90,10 +91,11 @@ export function updateFact(graph, factId, patch = {}) {
  */
 export function setFactCore(graph, factId, isCore) {
     const fact = graph.resolveFactRef(factId);
-    if (!fact) return false;
+    if (!fact || fact.isEpisode) return false;
     const next = Boolean(isCore);
     if (Boolean(fact.isCore) !== next) {
         fact.isCore = next;
+        if (next) graph.unconsolidateEpisodesTouching?.({ factIds: [fact.id] });
         graph.graphVersion++;
         graph._episodeCache?.clear?.();
     }

@@ -1,5 +1,5 @@
 import { RECALL_V2_WEIGHTS, buildRecallStrengthIndex, buildSelfNameSet, computeRoleSalience, computeRrfScores } from './recall_signals.js';
-import { validEmbedding, words } from './graph_primitives.js';
+import { formatRelativeTimeOffset, parseStoryDayKey, validEmbedding, words } from './graph_primitives.js';
 import { containsLabel } from './recall_paths.js';
 
 // Score the authorized account while the query vector is in flight.
@@ -9,6 +9,7 @@ export function scoreLocalEvidence(view, evidence, vector) {
     const { space, canRankByVector } = vector;
     const vectorRows = [];
     const candidateMap = new Map();
+    const foldedCandidates = [];
 
     // 阶段 2 - ③ 记忆强度索引（仅看 <= currentMsgId 且 >= 当前认知边 learnedAtMsg 的历史提及）+ ④ 自指名字集
     const strengthIndex = rOpts.strength
@@ -89,6 +90,15 @@ export function scoreLocalEvidence(view, evidence, vector) {
         : (typeof querySignals.turnInput === 'string' && querySignals.turnInput.trim() ? querySignals.turnInput.trim().toLowerCase() : query);
     const currentTurnTerms = querySignals.currentTerms || null;
 
+    // 相对时间词定向加权（昨天/昨晚/前天/今天）
+    const currentStoryTime = graph.timeAnchor?.currentLabel || graph.timeAnchor?.baseLabel || '';
+    const currentFloor = Number.isInteger(graph.timeAnchor?.currentFloor) ? graph.timeAnchor.currentFloor : null;
+    const asksYesterday = !querySignals.isChitchat && /昨天|昨日|昨晚|昨夜|前一晚|昨天晚上/.test(currentTurnTextLower);
+    const asksNight = asksYesterday && /晚|夜/.test(currentTurnTextLower);
+    const asksDayBeforeYesterday = !querySignals.isChitchat && /前天|前晚|前日/.test(currentTurnTextLower);
+    const asksToday = !querySignals.isChitchat && /今天|今早|今晚|刚才|刚刚/.test(currentTurnTextLower);
+    const hasRelativeTimeCue = Boolean(currentStoryTime && (asksYesterday || asksDayBeforeYesterday || asksToday));
+
     function combine(similarity, lexicalScore, conceptScore, base, salience, multiplier, adjustment) {
         const directRel = Math.max(0, similarity, lexicalScore, conceptScore * 0.65);
         const gate = 0.25 + 0.75 * Math.min(1, directRel / 0.25);
@@ -104,7 +114,7 @@ export function scoreLocalEvidence(view, evidence, vector) {
         for (const term of terms) {
             const weight = weightedTerms.get(term);
             if (weight) {
-                // P0 #4 + P2 #11: 结构化字段加权（焦点主实体/学习词 ×1.75、普通实体 ×1.55、关键词 ×1.30、次要实体 ×1.10、正文分词 ×1.0）
+                // P0 #4 + P2 #11: 结构化字段加权（焦点主实体/学习词 ×1.75、普通实体 ×1.55、关键词 ×1.30、次要实体/复合尾词 ×1.10、正文分词 ×1.0）
                 const fieldMult = focalFieldTerms?.has(term)
                     ? 1.75
                     : (strongFieldTerms?.has(term)
@@ -165,6 +175,28 @@ export function scoreLocalEvidence(view, evidence, vector) {
             }
         }
 
+        let timeBoost = 0;
+        if (hasRelativeTimeCue && fact.timestamp && !edge.distortedContent && !fact.isEpisode) {
+            const rel = formatRelativeTimeOffset(fact.timestamp, currentStoryTime, {
+                factFloor: fact.messageId,
+                currentFloor
+            });
+            if (asksYesterday && rel === '昨天') {
+                timeBoost += 0.22;
+                if (asksNight) {
+                    const parsed = parseStoryDayKey(fact.timestamp);
+                    if ((parsed?.periodRank != null && (parsed.periodRank >= 1080 || parsed.periodRank <= 240)) ||
+                        /(?:夜|晚|黄昏|傍晚|凌晨|午夜|子夜)/.test(fact.timestamp)) {
+                        timeBoost += 0.12;
+                    }
+                }
+            } else if (asksDayBeforeYesterday && rel === '前天') {
+                timeBoost += 0.25;
+            } else if (asksToday && rel.startsWith('今天')) {
+                timeBoost += 0.15;
+            }
+        }
+
         const conceptWeight = (!canRankByVector && lexicalScore < 0.15) ? 0.16 : 0.06;
         const conceptBoost = conceptScore * conceptWeight;
 
@@ -184,8 +216,8 @@ export function scoreLocalEvidence(view, evidence, vector) {
         const feedbackBoost = learnedTriggerHit ? 0.12 : 0;
         const turnBoost = querySignals.turnBoost?.get(factId) || 0;
         const referenceBoost = querySignals.referenceBoost?.get(factId) || 0;
-        const base = wLexical * lexicalScore + wRecency * recencyScore + turnBoost + referenceBoost + conceptBoost + coordBonus;
-        const baseNoLex = wRecency * recencyScore + turnBoost + referenceBoost + conceptBoost + coordBonus;
+        const base = wLexical * lexicalScore + wRecency * recencyScore + turnBoost + referenceBoost + conceptBoost + coordBonus + timeBoost;
+        const baseNoLex = wRecency * recencyScore + turnBoost + referenceBoost + conceptBoost + coordBonus + timeBoost;
         const salience = wSalience * salienceScore + wStrength * strengthNorm;
         const adjustment = priority * statusMultiplier + feedbackBoost * statusMultiplier - noisePenalty;
         const finalScore = combine(lexicalScore, lexicalScore, conceptScore, base, salience, statusMultiplier, adjustment);
@@ -204,6 +236,8 @@ export function scoreLocalEvidence(view, evidence, vector) {
             confidence: edge.confidence,
             ...(edge.conflictRumor && { conflictRumor: edge.conflictRumor }),
             isCore: Boolean(fact.isCore),
+            ...(fact.isEpisode ? { isEpisode: true } : {}),
+            ...(Array.isArray(fact.floorRange) ? { floorRange: fact.floorRange } : {}),
             isSupersededInNpcMind,
             globallyOutdatedButNpcUnaware: Boolean(fact.supersededBy && !isSupersededInNpcMind),
             isHopExpanded: false,
@@ -221,6 +255,7 @@ export function scoreLocalEvidence(view, evidence, vector) {
                 expanded: querySignals.expandedTerms.length > 0,
                 isAnaphora: querySignals.isAnaphora,
                 ...(isTemporalRetrospective ? { isTemporal: true } : {}),
+                ...(timeBoost > 0 ? { timeBoost: Math.round(timeBoost * 1000) / 1000 } : {}),
                 ...(conceptScore > 0 ? { concept: Math.round(conceptScore * 1000) / 1000 } : {}),
                 ...(coordBonus > 0 ? { coordBonus: Math.round(coordBonus * 1000) / 1000 } : {}),
                 ...(turnBoost && { turnBoost }),
@@ -230,25 +265,46 @@ export function scoreLocalEvidence(view, evidence, vector) {
                 ...(noisePenalty > 0 ? { noisePenalty: Math.round(noisePenalty * 1000) / 1000 } : {})
             }
         };
-        candidateMap.set(factId, candObj);
-        scorePartsByFact?.set(factId, {
-            candidate: candObj,
-            lexicalScore,
-            conceptScore,
-            base,
-            baseNoLex,
-            salience,
-            statusMultiplier,
-            adjustment
-        });
-        if (canRankByVector) {
-            const stored = edge.distortedContent
-                ? (edge.distortedEmbeddingSpace === space && edge.distortedEmbedding)
-                : (fact.embeddingSpace === space && fact.embedding);
-            if (stored) vectorRows.push({ candidate: candObj, stored, lexicalScore, conceptScore, base, salience, statusMultiplier, adjustment });
+
+        const parentEntry = fact.consolidatedInto ? visible.get(fact.consolidatedInto) : null;
+        if (parentEntry?.fact?.isEpisode && !isSupersededInNpcMind && !supersededIds.has(fact.consolidatedInto)) {
+            const folded = {
+                ...candObj,
+                fact,
+                edge,
+                terms,
+                text,
+                parentEpisodeId: fact.consolidatedInto,
+                vectorSim: 0
+            };
+            foldedCandidates.push(folded);
+            if (canRankByVector) {
+                const stored = edge.distortedContent
+                    ? (edge.distortedEmbeddingSpace === space && edge.distortedEmbedding)
+                    : (fact.embeddingSpace === space && fact.embedding);
+                if (stored) vectorRows.push({ folded, stored });
+            }
+        } else {
+            candidateMap.set(factId, candObj);
+            scorePartsByFact?.set(factId, {
+                candidate: candObj,
+                lexicalScore,
+                conceptScore,
+                base,
+                baseNoLex,
+                salience,
+                statusMultiplier,
+                adjustment
+            });
+            if (canRankByVector) {
+                const stored = edge.distortedContent
+                    ? (edge.distortedEmbeddingSpace === space && edge.distortedEmbedding)
+                    : (fact.embeddingSpace === space && fact.embedding);
+                if (stored) vectorRows.push({ candidate: candObj, stored, lexicalScore, conceptScore, base, salience, statusMultiplier, adjustment });
+            }
         }
     }
-    return { vectorRows, candidateMap, selfNames, wVector, wLexical, isTemporalRetrospective, rarity,
+    return { vectorRows, candidateMap, foldedCandidates, selfNames, wVector, wLexical, isTemporalRetrospective, rarity,
         queryConcepts, combine, scorePartsByFact };
 }
 
@@ -268,6 +324,10 @@ export function fuseVectorScores(view, evidence, vector, local, rawVector) {
             if (row.stored.length !== queryVec.length) { dimensionMismatch = true; continue; }
             const score = provider.cosineSimilarity(queryVec, row.stored);
             if (!Number.isFinite(score)) continue;
+            if (row.folded) {
+                row.folded.vectorSim = score;
+                continue;
+            }
             realVecMap.set(row.candidate.factId, score);
             row.candidate.score = combine(score, row.lexicalScore, row.conceptScore, row.base, row.salience, row.statusMultiplier, row.adjustment);
             row.candidate.scoreBreakdown.vector = Math.round(score * 1000) / 1000;

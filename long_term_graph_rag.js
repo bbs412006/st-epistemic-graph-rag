@@ -34,6 +34,7 @@ import * as recallEngine from './recall_engine.js';
 import * as knowledgeCorrection from './knowledge_correction.js';
 import * as memoryPrompt from './memory_prompt.js';
 import * as graphSnapshot from './graph_snapshot.js';
+import * as episodeConsolidation from './episode_consolidation.js';
 export { GENERIC_TITLE_ALIASES, isGenericTitleAlias, PROFILE_FIELDS, compileDictionary, words, splitBalancedSentences, isGenericFloorLabel, normalizeStoryTime, extractTimeAnchorFromOpeningText, parseStoryDayKey, formatRelativeTimeOffset, compareFactsChronologically, formatChronologicalLabel, normalizeFactImportance, parseEntityRoleAnnotations } from './graph_primitives.js';
 
 // Public compatibility surface. Domain operations receive this graph explicitly.
@@ -67,6 +68,9 @@ export class LongTermEpistemicGraph {
         this.recallLog = new Map();        // Map<floorIndex, Map<npcId, Set<factId>>> (按楼层索引的记忆提及记录)
         this.graphVersion = 0;             // 图谱变更版本号（用于派生事件段缓存失效）
         this._episodeCache = new Map();    // npcId -> { cacheKey, episodes }
+        this.consolidationCooldownKeys = new Set(); // 连续被主模型忽略的待合并大事件桶冷却集合
+        this.consolidationAttempts = new Map();     // groupKey -> 连续未响应轮次计数
+        this._lastPromptedConsolidationKey = null;
         this.timeAnchor = null;            // { baseLabel, baseFloor, currentLabel, currentFloor, autoCreated }
         this.commitments = new Map();      // commitmentId -> { id, content, knowers[], withNpcs[], triggerLocation, triggerTime, triggerItems[], status, createdAtMsg, resolvedAtMsg, factId }
         this.commitmentSeq = 0;            // 单调递增承诺序号（防模型复用短 ID 覆盖旧约定）
@@ -520,6 +524,16 @@ export class LongTermEpistemicGraph {
     invalidateChaptersFromFloor(minFloor) { return memoryLearning.invalidateChaptersFromFloor(this, minFloor); }
     invalidateChaptersByFactIds(...args) { return memoryLearning.invalidateChaptersByFactIds(this, ...args); }
     shiftChaptersAfterDelete(deletedIndex) { return memoryLearning.shiftChaptersAfterDelete(this, deletedIndex); }
+
+    // Same-scene same-knower episode consolidation (reversible).
+    computeFactKnowersSignature(...args) { return episodeConsolidation.computeFactKnowersSignature(this, ...args); }
+    findPendingConsolidationGroups(...args) { return episodeConsolidation.findPendingConsolidationGroups(this, ...args); }
+    summarizePendingConsolidationGroups(...args) { return episodeConsolidation.summarizePendingConsolidationGroups(...args); }
+    clearConsolidationCooldown(...args) { return episodeConsolidation.clearConsolidationCooldown(this, ...args); }
+    applyEpisodeConsolidation(...args) { return episodeConsolidation.applyEpisodeConsolidation(this, ...args); }
+    unconsolidateEpisode(...args) { return episodeConsolidation.unconsolidateEpisode(this, ...args); }
+    unconsolidateEpisodesTouching(...args) { return episodeConsolidation.unconsolidateEpisodesTouching(this, ...args); }
+    buildInlineConsolidationPrompt(group) { return episodeConsolidation.buildInlineConsolidationPrompt(group); }
 
     // Scene membership and original text visibility.
     perspectiveFor(npcId) { return sceneVisibility.perspectiveFor(this, npcId); }

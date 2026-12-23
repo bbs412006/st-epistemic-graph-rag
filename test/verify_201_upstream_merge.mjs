@@ -347,9 +347,9 @@ test('P0-B + Rule #11: decodeBatch 截断 JSON 抢救、外层别名包装、数
     assert.equal(decodedWrapped[1].epistemicGrants.length, 1);
 
     // 3. Rule #11 校验
-    assert.match(extractionRules, /"isSecret":true ONLY for deliberate secrets/);
-    assert.match(extractionRules, /never treat a place merely mentioned in dialogue as current/);
-    assert.match(extractionRules, /Optional "core":true on a fact ONLY for lasting turning points/);
+    assert.match(extractionRules, /isSecret:true 仅限刻意隐瞒的秘密/);
+    assert.match(extractionRules, /对话提及的远方地点不算当前位置/);
+    assert.match(extractionRules, /core:true 仅限关系\/态度持久转折点/);
 });
 
 test('P0-B: startBackfill 502/EMPTY_OUTPUT 自动切换直通重试 + 429 退避 + TIMEOUT 拆批单条恢复', async () => {
@@ -396,7 +396,7 @@ test('P0-B: startBackfill 502/EMPTY_OUTPUT 自动切换直通重试 + 429 退避
     assert.ok(sleptMs.includes(1200), '429 respects retryAfterMs backoff');
     assert.equal(h.graph.facts.size, 2, 'split-to-single recovers both floors');
     assert.equal([...h.graph.facts.values()].some(f => f.isCore), true, 'backfill core flag persisted');
-    assert.match(h.idxSandbox.buildGraphRulesText(h.idxSandbox.getSettings(), false), /Set "isSecret":true ONLY/);
+    assert.match(h.idxSandbox.buildGraphRulesText(h.idxSandbox.getSettings(), false), /isSecret:true 仅限刻意隐瞒/);
 });
 
 // ============================================================================

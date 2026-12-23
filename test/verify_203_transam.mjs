@@ -162,7 +162,7 @@ test('四个档位的联动约束、无固定规则的回退和纯后台模式�
             assert.match(build,/HARO TURN CONSTRAINTS/);
             assert.match(build,/纯景物.*重复动作.*facts\[\]\.content.*完整原句.*勿虚构/);
             assert.doesNotMatch(build,/<ta_graph_delta>[^]*<\/ta_graph_delta>/);
-        } else assert.match(build,/complete original sentence verbatim into facts\[\]\.content/);
+        } else assert.match(build,/持续公共变化的 facts\[\]\.content 照录正文完整原句/);
     }
 });
 

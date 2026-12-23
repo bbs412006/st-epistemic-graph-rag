@@ -44,6 +44,7 @@ const defaultSettings = {
     autoJudgeRecall: false,
     autoApplyJudgeFeedback: true,
     realtimeBuildMode: 'hybrid',
+    inlineConsolidateEnabled: true,
     autoSeedProfileFromLore: true,
     memorySort: 'frequent',
     uiTheme: 'auto',

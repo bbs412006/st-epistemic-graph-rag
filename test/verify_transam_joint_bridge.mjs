@@ -2799,7 +2799,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         const buildPrompt = prompts.get('epistemic_graph_rag_build') || '';
         assert.ok(buildPrompt.includes('Slot 8'), 'v1.4.1.2: [HARO TURN CONSTRAINTS] 必须使用 Slot 8 位置描述');
         assert.ok(buildPrompt.includes('未说出口的心理活动'), 'v1.4.1.2: [HARO TURN CONSTRAINTS] 必须声明玩家未说出口心声 0% 可见');
-        assert.ok(sandbox.buildGraphRulesText().includes('Unvoiced user thoughts'), 'v1.4.1.2: 完整建图规则必须声明 Unvoiced user thoughts 0% 可见');
+        assert.ok(sandbox.buildGraphRulesText().includes('未说出口的心理活动') && sandbox.buildGraphRulesText().includes('0% 可见'), 'v1.4.1.2: 完整建图规则必须声明玩家未说出口的心理活动 0% 可见');
 
         // 单人场出站保留无前缀 <ta_inner>
         const outSolo = {

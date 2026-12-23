@@ -11,7 +11,7 @@ import {pairedPlayer,matchesTurn,realtimeEventAt} from './turn_identity.js';
 import {extractTransAmTimeFromText,restoreTransAmLabels,normalizeGraphMarkup,GRAPH_BLOCKS_RE} from './transam_bridge.js';
 import {findRealtimeCoveredFloors} from './ghost_hide.js';
 import { commitmentAnchor, readTransAmCalendar, extractQueryFloorText } from './story_filter.js';
-import { extractJsonPayload, extractLastJsonPayload } from './model_json.js';
+import { extractJsonPayload, extractLastJsonPayload, salvageTruncatedDeltaJson } from './model_json.js';
 import { npcGrantVerifier } from './backfill_evidence.js';
 import { floorStamp, rowData } from './floor_source.js';
 import { includesQuote } from './quote_match.js';
@@ -149,6 +149,8 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     const turnRoster = [
         ...(Array.isArray(payload.present) ? payload.present : []),
         ...(Array.isArray(payload.participants) ? payload.participants : []),
+        ...(Array.isArray(payload.earlierPresent) ? payload.earlierPresent : []),
+        ...(Array.isArray(payload.earlierParticipants) ? payload.earlierParticipants : []),
         ...(Array.isArray(payload.trackedNpcs) ? payload.trackedNpcs : [])
     ].map(normalizeRoleName).filter(Boolean);
     for (const [i,part] of (options.personaParts || [{payload,prose:sourceText}]).entries()) {
@@ -161,7 +163,9 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             const partRoster = [
                 ...turnRoster,
                 ...(Array.isArray(part.payload?.present) ? part.payload.present : []),
-                ...(Array.isArray(part.payload?.participants) ? part.payload.participants : [])
+                ...(Array.isArray(part.payload?.participants) ? part.payload.participants : []),
+                ...(Array.isArray(part.payload?.earlierPresent) ? part.payload.earlierPresent : []),
+                ...(Array.isArray(part.payload?.earlierParticipants) ? part.payload.earlierParticipants : [])
             ].map(normalizeRoleName).filter(Boolean);
             verifyGrant[i] = npcGrantVerifier(prose, targetGraph, partRoster);
         }
@@ -335,10 +339,15 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     const rawUserPresent = Array.isArray(payload.userPresent || payload.userMsgPresent)
         ? (payload.userPresent || payload.userMsgPresent)
         : null;
+    const rawEarlierPresent = Array.isArray(payload.earlierPresent || payload.earlierParticipants)
+        ? (payload.earlierPresent || payload.earlierParticipants)
+        : [];
     const keepNpc = name => Boolean(normalizeRoleName(name));
     const hasRealOtherNpc = rawParticipants.some(p => keepNpc(p) && !isFilteredCardTitle(p))
+        || rawEarlierPresent.some(p => keepNpc(p) && !isFilteredCardTitle(p))
         || normalizedGrants.some(g => keepNpc(g?.npcId) && !isFilteredCardTitle(g.npcId));
     const cleanedParticipants = [...new Set(rawParticipants.map(normalizeRoleName).filter(p => p && (!hasRealOtherNpc || !isFilteredCardTitle(p))))];
+    const cleanedEarlierPresent = [...new Set(rawEarlierPresent.map(normalizeRoleName).filter(p => p && !cleanedParticipants.includes(p) && (!hasRealOtherNpc || !isFilteredCardTitle(p))))];
     const cleanedUserPresent = rawUserPresent
         ? [...new Set(rawUserPresent.map(normalizeRoleName).filter(p => p && (!hasRealOtherNpc || !isFilteredCardTitle(p))))]
         : null;
@@ -383,6 +392,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             ...(presetCalendar && { presetCalendar: true }),
             location: payload.location || '',
             participants: cleanedParticipants,
+            ...(cleanedEarlierPresent.length && { earlierPresent: cleanedEarlierPresent }),
             ...(Array.isArray(payload.trackedNpcs) && {trackedNpcs:[...new Set(payload.trackedNpcs.map(normalizeRoleName).filter(n=>n && !isFilteredCardTitle(n)))]}),
             summary: payload.summary || '',
             floorStamp: options.stamp ?? null,
@@ -448,7 +458,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             if (m) targetGraph.coveredFloors.set(idx, floorStamp(m));
         }
     }
-    const deltaContext = cleanedParticipants.map(p => targetGraph.resolveNpcId(p)).filter(Boolean);
+    const deltaContext = [...new Set([...cleanedParticipants, ...cleanedEarlierPresent].map(p => targetGraph.resolveNpcId(p)).filter(Boolean))];
     const promotedAliases = [];
     if (payload.aliases && typeof payload.aliases === 'object' && !Array.isArray(payload.aliases) && typeof targetGraph.recordAliasCandidate === 'function') {
         for (const [rawNpc, rawAliasVal] of Object.entries(payload.aliases)) {
@@ -530,6 +540,40 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     }
     if (conflicts.size) log('正文证据冲突，跳过授权', [...conflicts.values()]);
     if (refused.length) log('能力或证据不足，跳过授权', refused.map(g => [g.npcId, g.factId]));
+
+    let appliedConsolidation = false;
+    if (Array.isArray(payload.consolidations) && payload.consolidations.length > 0 && typeof targetGraph.applyEpisodeConsolidation === 'function') {
+        for (const item of payload.consolidations) {
+            if (!item || typeof item !== 'object') continue;
+            const ep = targetGraph.applyEpisodeConsolidation({
+                ...item,
+                createdAtMsgId: messageId,
+                skipEmbedding: Boolean(skipEmbedding)
+            });
+            if (ep) {
+                appliedConsolidation = true;
+                if (options.report && typeof options.report === 'object') {
+                    options.report.consolidatedEpisodes = (options.report.consolidatedEpisodes || 0) + 1;
+                }
+                log('随正文合并大事件成功', ep.id, '折叠子事实=', ep.childFactIds?.length || 0);
+            }
+        }
+    }
+    if (!options.silent && targetGraph._lastPromptedConsolidationKey) {
+        const promptedKey = targetGraph._lastPromptedConsolidationKey;
+        if (appliedConsolidation) {
+            targetGraph.consolidationAttempts?.delete(promptedKey);
+        } else {
+            const nextAttempt = (targetGraph.consolidationAttempts?.get(promptedKey) || 0) + 1;
+            targetGraph.consolidationAttempts?.set(promptedKey, nextAttempt);
+            if (nextAttempt >= 2) {
+                targetGraph.consolidationCooldownKeys?.add(promptedKey);
+                log('待合并大事件桶连续 2 轮未被主模型响应，已暂入冷却:', promptedKey);
+            }
+        }
+        targetGraph._lastPromptedConsolidationKey = null;
+    }
+
     log('建图成功', eventId, '事实=', normalizedFacts.length);
     return true;
 }
@@ -567,8 +611,10 @@ export function joinTurnDeltas(parts,segments,presence,presetCalendar) {
         }
         // A later arrival cannot retroactively hear the player's earlier line.
         if (i === 0) combined.userPresent = p.userPresent || p.userMsgPresent || participants;
-        for (const [field, values] of [['present', participants],
-            ['trackedNpcs', p.trackedNpcs], ['relations', p.relations], ['commitments', p.commitments]]) {
+        const earlierRoster = p.earlierPresent || p.earlierParticipants;
+        for (const [field, values] of [['present', participants], ['earlierPresent', earlierRoster],
+            ['trackedNpcs', p.trackedNpcs], ['relations', p.relations], ['commitments', p.commitments],
+            ['consolidations', p.consolidations]]) {
             if (Array.isArray(values)) combined[field] = [...new Set([...(combined[field] || []), ...values])];
         }
         for (const [name, value] of Object.entries(p.aliases || {})) {
@@ -630,19 +676,37 @@ export function readTurnDeltas(cleanedText) {
         const closed = match[0].endsWith('</ta_graph_delta>');
         const json = match[0].slice('<ta_graph_delta>'.length,closed ? -'</ta_graph_delta>'.length : undefined);
         try {
-            const payload = closed ? extractLastJsonPayload(json) : extractJsonPayload(json);
+            let payload = null;
+            let salvaged = false;
+            if (closed) {
+                try {
+                    payload = extractLastJsonPayload(json);
+                } catch {
+                    payload = salvageTruncatedDeltaJson(json);
+                    if (payload) salvaged = true;
+                }
+            } else {
+                // Unclosed block: prefer outer-object bracket-stack salvage over
+                // inner balanced objects so complete prefix arrays stay intact.
+                payload = salvageTruncatedDeltaJson(json);
+                if (payload) {
+                    salvaged = true;
+                } else {
+                    payload = extractJsonPayload(json);
+                }
+            }
             // A prompt-filtered prefix retains JSON punctuation but replaces
             // the original keys with "". Its suffix is not a reliable delta.
             const valid = payload && typeof payload === 'object' && !Array.isArray(payload) &&
                 !Object.keys(payload).some(key => !key.trim()) &&
                 typeof payload.type !== 'string' && (payload.facts === undefined || Array.isArray(payload.facts)) &&
-                (['facts','present','participants','grants','trackedNpcs','profilePatches','relations','commitments']
+                (['facts','present','participants','earlierPresent','earlierParticipants','grants','trackedNpcs','profilePatches','relations','commitments','consolidations']
                     .some(key => Array.isArray(payload[key])) || (payload.profilePatches && typeof payload.profilePatches === 'object'));
             if (!valid) { partial = true; continue; }
-            if (!closed) partial = true;
+            if (!closed || salvaged) partial = true;
             const end = match.index + match[0].length;
             const prose = restoreTransAmLabels(cleanedText.slice(parts.at(-1)?.end || 0, match.index));
-            parts.push({ payload, end, prose });
+            parts.push({ payload, end, prose, ...(salvaged ? { salvaged: true } : {}) });
         } catch { partial = true; }
     }
     if (parts.length) {

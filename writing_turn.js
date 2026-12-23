@@ -448,6 +448,9 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
             isSceneMode ? sceneAudience : [resolvedNpc,...usedPresentNpcs],20).join(', ');
         const excludedNames = [...graph.excludedNpcs.values()].map(n => n.name).slice(0, 50);
         const hasArchivedNpcs = graph.archivedNpcs?.size > 0;
+        const protagonistName = graph.activePersonaId
+            ? (graph.npcs.get(graph.activePersonaId)?.name || graph.activePersonaId)
+            : '';
         const calendarRule = taPresence.timelineEnabled
             ? 'storyTime 只照录本轮正文最后一个有效 <ta_time>，缺失则省略。保留原历法，不补写时间标签。回忆和计划不改变现场时间。'
             : 'storyTime 只照录正文明确的现场时间，保留原历法。时间不明则省略，不补写时间标签。回忆和计划不改变现场时间。';
@@ -458,12 +461,33 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
             autoCommitments:s.autoCommitments !== false, outRows:buildRows, promiseFacts
         });
 
+        let consolidatePrompt = '';
+        graph._lastPromptedConsolidationKey = null;
+        if (s.inlineConsolidateEnabled !== false && !replacing && typeof graph.findPendingConsolidationGroups === 'function') {
+            const requiredAudience = isSceneMode
+                ? (sceneAudience || []).filter(Boolean)
+                : (resolvedNpc && graph.npcs.has(resolvedNpc) ? [resolvedNpc] : []);
+            if (requiredAudience.length) {
+                const pendingGroups = graph.findPendingConsolidationGroups({
+                    visibleFullFloors,
+                    currentMsgId: retrievalMsgId
+                });
+                const safeGroup = pendingGroups.find(g =>
+                    requiredAudience.every(npc => Array.isArray(g.knowers) && g.knowers.includes(npc))
+                );
+                if (safeGroup) {
+                    consolidatePrompt = graph.buildInlineConsolidationPrompt?.(safeGroup) || '';
+                    if (consolidatePrompt) graph._lastPromptedConsolidationKey = safeGroup.key;
+                }
+            }
+        }
+
         if (taPresence.patched && taPresence.haroRuleEnabled) {
             // H3: 固定建图规则已在三红 ta-haro-memory（depth 4 system）缓存，本轮仅注入轻量动态约束（<100 token，user role depth 1 位于执行锁后）
             const compactLines = [
                 `[HARO TURN CONSTRAINTS]`,
                 `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；输出位置：Slot 8（正文、所有已启用三红侧栏/尾部块及 UpdateVariable/tableEdit 之后）。`,
-                `- 摘要分工：<ta_record>仅提示查漏，<ta_graph_delta>逐场核对正文尤其结尾，核实持久变化、获知原句及对应事实编号，勿重复流水账。`,
+                `- 摘要分工：<ta_record>仅提示查漏，<ta_graph_delta>逐场核对正文尤其结尾，核实持久变化、获知原句及对应事实编号，勿重复流水账。单回合切场把较早同场者填入 earlierPresent，明确远程通讯参与的 ACTOR 可标 remote:true。`,
                 `- 略过纯景物和重复动作。单纯离场只更新在场名单，未见、未闻、不知情只限制授权，不单列事实。持续公共变化的 facts[].content 照录正文完整原句。重要幕后事件可无知情人，勿虚构目击或设置旁白开关。`,
                 `- 认知红线：玩家发言中未说出口的心理活动、动机、计划、回忆或感受对所有 NPC 0% 可见，严禁写入 facts 或授给任何在场人物。`,
                 presetCalendar ? '- ' + calendarRule : taPresence.timelineEnabled
@@ -475,7 +499,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
             }
             compactLines.push(characterRules({allowBeliefs:s.recallV2?.theoryOfMind!==false}));
             compactLines.push('- 伤势痊愈、职务或物品位置变化用 facts[].state 沿用实体和字段，填新值及 supersedesFactId。profilePatches 填首次明确或有变化的身份、外貌、处境、性格，附具名 quote 原句，值摘原词，未知略。逐人核对亲历、接收和目击，确知者各给 grants，旁人不知情勿合写。回忆、传言、假设勿改现状。');
-            if (graph.activePersonaId) compactLines.push(`- 主角「${graph.npcs.get(graph.activePersonaId)?.name || graph.activePersonaId}」（可用真名或 user）与其他角色同等建图与授权，持久变化写 profilePatches / facts[].state 并附 quote，主角主动关系据正文或用户原话。`);
+            if (protagonistName) compactLines.push(`- 主角「${protagonistName}」（可用真名或 user）与其他角色同等建图与授权，持久变化写 profilePatches / facts[].state 并附 quote，主角主动关系据正文或用户原话。`);
             if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}（若出现稳定公开昵称可在可选字段 aliases:{"真名":["昵称"]} 中记录，勿填大叔/老板/先生等通用称谓）。`);
             if (hasArchivedNpcs) compactLines.push('- 非必要勿输出花名册；已移入背景的角色除非本轮明确重新登场，否则不要写入 present/grants。');
             if (excludedNames.length) compactLines.push(`- 排除记录名单（勿建档/授权）：${excludedNames.join('、')}`);
@@ -485,36 +509,34 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                 compactLines.push(`- 正文范围：${describeAssistantStoryBody(filter)}`);
             }
             if (continuity) compactLines.push(continuity);
-            injectedBuildText = compactLines.join('\n');
+            injectedBuildText = compactLines.join('\n') + consolidatePrompt;
             setExtensionPrompt(BUILD_PROMPT_TAG, injectedBuildText, extension_prompt_types.IN_CHAT, 1, false, ROLE_USER);
         } else {
+            const hybridLight = realtimeBuildMode === 'hybrid' && hasSubApiForBuild;
             const timelineConstraint = presetCalendar ? calendarRule : `[当前剧情时间基准] 起始锚点：${anchor.baseLabel} | 最新已知时间：${anchor.currentLabel}（第${anchor.currentFloor}楼）。请延续该时间线在 storyTime 中写出本回合事件发生的具体时间。`;
             const extraConstraints = [
-                `- Prefix every fact ID with this assistant turn's stable identifier: turn_${targetFloor}_${turnTag}; add a per-turn sequence number. Use actual in-story character names as npcId/present (never a card pack/title label). Reuse the same stable NPC name already present in this graph; do not create alternate names for the same person.`
+                `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；仅使用剧情真实角色名（禁写角色卡/版本标题），同一人物复用图中原名。`
             ];
             if (activeNpc && !context.groupId && s.speakerMode === 'follow' && looksLikeCardTitleLabel(activeNpc)) {
-                extraConstraints.push(`- Note: "${activeNpc}" is a card/edition title, NOT a character name. NEVER output "${activeNpc}" in "present", "userPresent", or "grants[].npcId"; always use each character's actual in-story name.`);
+                extraConstraints.push(`- 注意：「${activeNpc}」是角色卡/版本标题而非人物名，严禁写入 present、earlierPresent、userPresent 或 grants[].npcId，请使用真实角色名。`);
+            }
+            if (protagonistName) {
+                extraConstraints.push(`- 当前主角「${protagonistName}」（可用真名或 user）与其他角色同等建图与授权。`);
             }
             if (knownNames) {
-                extraConstraints.push(`- Known NPCs already in this graph: ${knownNames}. Reuse these exact names for returning characters instead of inventing aliases or using card titles. If a stable public nickname explicitly appears, optionally record it in "aliases":{"CanonicalName":["Nickname"]} (NEVER generic titles like 大叔/老板/先生/uncle/boss).`);
+                extraConstraints.push(`- 已有角色名（请优先复用）：${knownNames}。`);
             }
             if (hasArchivedNpcs) {
-                extraConstraints.push('- Do not generate or inject a cast/roster list. Only name characters who are actually present in this turn; archived/background characters must stay out unless the scene explicitly brings them back.');
+                extraConstraints.push('- 勿输出全员花名册；已移入背景的角色除非本轮明确重新登场，否则不要写入 present/grants。');
             }
-            if (excludedNames.length) extraConstraints.push(`- Author excluded these memory owners: ${JSON.stringify(excludedNames)}. Do not register or grant them memory. Their narrative actions and physical presence may still be recorded.`);
-            extraConstraints.push('- Omit incidental scenery and repeated gestures. For lasting public changes copy the complete original sentence verbatim into facts[].content. Keep important off-screen facts without inventing witnesses. Background selection is local.');
-            extraConstraints.push('- Check each scene through its last line for transfers, identity or health changes, promises and outcomes, disclosures, changed relationships and revealed clues. Use only this turn’s actual prose as evidence. Tie each change to its own ID and to exactly who learned which version. If the entire turn has no new facts, include noNewFacts:true, facts:[] and grants:[].');
+            if (excludedNames.length) extraConstraints.push(`- 排除记录名单（勿建档或授权记忆，物理在场与动作可记）：${excludedNames.join('、')}`);
             if (continuity) extraConstraints.push(continuity);
-            extraConstraints.push(
-                `- Grant each fact only to named characters who directly experienced it or learned it through an explicit in-story source. A card or world name is not itself evidence that everyone knows its contents.`,
-                `- Keep fact visibility scoped to each NPC's actual knowledge; do not grant world-level facts to all characters by default.`
-            );
             if (taPresence.live) {
                 extraConstraints.push(
-                    `- TRANS-AM SLOT 8: Place the single closed <ta_graph_delta>...</ta_graph_delta> block at Slot 8 AFTER </ta_record>/</ta_choices>/<UpdateVariable>/<!-- <tableEdit> -->. Inner monologue (<ta_npc_inner>/<ta_inner>) may ONLY be granted to its own thinker.`
+                    `- 三红 Slot 8：将唯一闭合的 <ta_graph_delta>...</ta_graph_delta> 放在 </ta_record>/</ta_choices>/<UpdateVariable>/<!-- <tableEdit> --> 之后的 Slot 8；<ta_npc_inner>/<ta_inner> 仅可授给本人。`
                 );
             }
-            injectedBuildText = `${buildGraphRulesText(s, presetCalendar)}\n\n${timelineConstraint}\n\nAdditional constraints:\n${extraConstraints.join('\n')}`;
+            injectedBuildText = `${buildGraphRulesText(s, presetCalendar, { hybridLight, protagonistName })}\n\n${timelineConstraint}\n\n[本轮附加约束]\n${extraConstraints.join('\n')}${consolidatePrompt}`;
             if (taPresence.live) {
                 setExtensionPrompt(BUILD_PROMPT_TAG, injectedBuildText, extension_prompt_types.IN_CHAT, 1, false, ROLE_USER);
             } else {

@@ -1,0 +1,621 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
+import { EmbeddingService } from '../embedding_service.js';
+import { salvageTruncatedDeltaJson } from '../model_json.js';
+import { readTurnDeltas, ingestGraphDelta } from '../graph_ingest.js';
+import { exportGraphJson, importGraphJson } from '../graph_io.js';
+import { decodeBatch, planSources, extractionRules, calendarExtractionRules } from '../backfill.js';
+import { extractCompoundTail } from '../recall_candidates.js';
+import { buildInlineConsolidationPrompt, parseEpisodeConsolidationResponse } from '../episode_consolidation.js';
+import { bootHarness } from './host_fixture.mjs';
+
+function makeFact(id, content, messageId, extra = {}) {
+    return {
+        id,
+        content,
+        messageId,
+        entities: [],
+        keywords: [],
+        timestamp: extra.timestamp ?? `第1天·夜`,
+        isSecret: false,
+        subtle: false,
+        requiresAbilities: [],
+        ...extra
+    };
+}
+
+function makeIngestAdapter() {
+    return {
+        taPresence: { live: false, patched: false },
+        presetCalendar: false,
+        autoCommitments: true,
+        currentStoryFilter: () => null,
+        turnEvidence: (text) => ({ prose: String(text || '') }),
+        inlineSignature: () => '',
+        proseSignature: () => '',
+        canReadRealtimeReply: () => true,
+        looksLikeCardTitleLabel: () => false,
+        skipEmbedding: true,
+        log: () => {}
+    };
+}
+
+// ----------------------------------------------------------------------------
+// 1. 未闭合 <ta_graph_delta> 括号栈截断抢救
+// ----------------------------------------------------------------------------
+test('1. salvageTruncatedDeltaJson 与 readTurnDeltas 精准抢救被 max_tokens 截断的未闭合 delta', () => {
+    const truncated = `她合上木盒，抬头看了沈星一眼。
+<ta_graph_delta>
+{"present":["沈星","陈默"],"earlierPresent":["林晚"],"storyTime":"第2天·雨夜","location":"钟楼二层","facts":[{"id":"f1","content":"沈星把铜钥匙藏进了钟楼二层的砖缝里。","entities":["沈星","铜钥匙","钟楼"],"keywords":["铜钥匙","砖缝"],"isSecret":true},{"id":"f2","content":"陈默递给沈星一张残缺的海图。","entities":["陈默","沈星","海图"],"keywords":["海图"]}],"grants":[{"npcId":"沈星","factId":"f1","sourceType":"ACTOR","quote":"沈星把铜钥匙藏进了钟楼二层的砖缝里"},{"npcId":"陈默","factId":"f2","sourceType":"ACTOR","quote":"陈默递给沈星一张残缺的海`;
+
+    const salvaged = salvageTruncatedDeltaJson(truncated.slice(truncated.indexOf('{')));
+    assert.ok(salvaged, '应通过括号栈抢救出结构化对象');
+    assert.deepEqual(salvaged.present, ['沈星', '陈默']);
+    assert.deepEqual(salvaged.earlierPresent, ['林晚']);
+    assert.equal(salvaged.location, '钟楼二层');
+    assert.equal(salvaged.facts.length, 2, '两条完整 fact 必须全部保留');
+    assert.equal(salvaged.grants.length, 1, '已闭合的 grant 保留，截断的半条自动舍弃');
+    assert.equal(salvaged.grants[0].npcId, '沈星');
+
+    const read = readTurnDeltas(truncated);
+    assert.equal(read.partial, true, '截断抢救必须标记 partial=true');
+    assert.equal(read.parts.length, 1);
+    assert.equal(read.parts[0].salvaged, true);
+    assert.equal(read.parts[0].payload.facts.length, 2);
+    assert.equal(read.parts[0].payload.grants.length, 1);
+
+    // 闭合但内部截断损坏的 delta 同样支持兜底抢救
+    const brokenClosed = `正文。<ta_graph_delta>{"present":["沈星"],"facts":[{"id":"f1","content":"沈星点燃了油灯。"}],"grants":[{"npcId":"沈星","factId":"f1","sourceType":"ACT</ta_graph_delta>`;
+    const readBroken = readTurnDeltas(brokenClosed);
+    assert.equal(readBroken.partial, true);
+    assert.equal(readBroken.parts.length, 1);
+    assert.equal(readBroken.parts[0].payload.facts.length, 1);
+
+    // 毫无建图字段的残片不得误救
+    assert.equal(salvageTruncatedDeltaJson('{"foo":"bar"'), null);
+});
+
+// ----------------------------------------------------------------------------
+// 2. 单回合多场景切换（earlierPresent）与远程通讯 ACTOR 放行
+// ----------------------------------------------------------------------------
+test('2. earlierPresent 切场放行、远程通讯 ACTOR 放行与严格缺席拦截、导入导出保真', async () => {
+    const graph = new LongTermEpistemicGraph(null);
+    graph.registerNpc('沈星');
+    graph.registerNpc('林晚');
+    graph.registerNpc('陈默');
+    graph.registerNpc('陆离');
+    graph.registerNpc('路人甲');
+
+    const prose = '上半场在码头，林晚把加密电报交给了沈星。随后沈星独自赶到旧书店与陈默会合，陆离打来加密电话告知沈星仓库已被封锁。';
+    const payload = {
+        present: ['沈星', '陈默'],
+        earlierPresent: ['林晚'],
+        storyTime: '第2天·夜',
+        location: '旧书店',
+        facts: [
+            { id: 't1_1', content: '林晚在码头把加密电报交给了沈星。', entities: ['林晚', '沈星', '加密电报'], quote: '林晚把加密电报交给了沈星。' },
+            { id: 't1_2', content: '陆离致电沈星告知仓库已被封锁。', entities: ['陆离', '沈星', '仓库'], quote: '陆离打来加密电话告知沈星仓库已被封锁。' }
+        ],
+        grants: [
+            { npcId: '林晚', factId: 't1_1', sourceType: 'ACTOR', quote: '林晚把加密电报交给了沈星。' },
+            { npcId: '沈星', factId: 't1_1', sourceType: 'ACTOR', quote: '林晚把加密电报交给了沈星。' },
+            // 路人甲既不在 present 也不在 earlierPresent，也无远程通讯 -> 必须拦截
+            { npcId: '路人甲', factId: 't1_1', sourceType: 'WITNESS', quote: '林晚把加密电报交给了沈星。' },
+            // 陆离不在物理现场，但通过电话远程通讯参与 ACTOR -> 必须放行
+            { npcId: '陆离', factId: 't1_2', sourceType: 'ACTOR', remote: true, quote: '陆离打来加密电话告知沈星仓库已被封锁。' },
+            { npcId: '沈星', factId: 't1_2', sourceType: 'ACTOR', quote: '陆离打来加密电话告知沈星仓库已被封锁。' },
+            // 路人甲远程标 WITNESS 且非通讯方 -> 依然拦截
+            { npcId: '路人甲', factId: 't1_2', sourceType: 'WITNESS', remote: true, quote: '陆离打来加密电话告知沈星仓库已被封锁。' }
+        ]
+    };
+
+    const ok = await ingestGraphDelta(payload, 3, graph, { sourceText: prose }, makeIngestAdapter());
+    assert.equal(ok, true);
+    const ev = graph.events.get('evt_msg_3');
+    assert.ok(ev.participants.includes('沈星') && ev.participants.includes('陈默'));
+    assert.deepEqual(ev.earlierParticipants, ['林晚'], 'earlierParticipants 应独立落盘，不污染本轮结尾 participants');
+    assert.equal(ev.participants.includes('林晚'), false);
+
+    const f1 = [...graph.facts.values()].find(f => f.content.includes('加密电报'));
+    const f2 = [...graph.facts.values()].find(f => f.content.includes('仓库已被封锁'));
+    assert.ok(graph.knowledgeEdges.get('林晚')?.has(f1.id), 'earlierPresent 角色林晚应获得切场前 ACTOR 授权');
+    assert.ok(graph.knowledgeEdges.get('陆离')?.has(f2.id), '远程通讯方陆离应获得 remote ACTOR 授权');
+    assert.equal(graph.knowledgeEdges.get('路人甲')?.has(f1.id) || false, false, '不在场且非切场人物严禁误授');
+    assert.equal(graph.knowledgeEdges.get('路人甲')?.has(f2.id) || false, false, '非当事人的远程 WITNESS 严禁误授');
+
+    // 导入导出保真 earlierParticipants
+    const exported = exportGraphJson(graph);
+    const restored = new LongTermEpistemicGraph(null);
+    await importGraphJson(exported, restored);
+    assert.deepEqual(restored.events.get('evt_msg_3')?.earlierParticipants, ['林晚']);
+
+    // 回填解码也支持 earlierPresent 与 remote ACTOR
+    const chat = [{ is_user: false, name: 'Narrator', mes: prose }];
+    const [unit] = planSources({ chat }, '', null);
+    const [decoded] = decodeBatch(JSON.stringify({ items: [{ source: 0, participants: ['沈星', '陈默'], earlierPresent: ['林晚'], facts: payload.facts, grants: payload.grants }] }), [unit], { chat, graph });
+    assert.deepEqual(decoded.event.earlierParticipants, ['林晚']);
+    const bfF1 = decoded.facts.find(f => f.content.includes('加密电报'));
+    const bfF2 = decoded.facts.find(f => f.content.includes('仓库已被封锁'));
+    assert.ok(decoded.epistemicGrants.some(g => g.npcId === '林晚' && g.factId === bfF1.id));
+    assert.ok(decoded.epistemicGrants.some(g => g.npcId === '陆离' && g.factId === bfF2.id && g.remote === true));
+});
+
+// ----------------------------------------------------------------------------
+// 3. 同场景同知情组“大事件折叠（Episode Consolidation）”及全生命周期保护
+// ----------------------------------------------------------------------------
+test('3. 大事件折叠筛选禁区、可逆拆回、全生命周期自动拆回与 2 次未响应冷却', async () => {
+    const graph = new LongTermEpistemicGraph(null);
+    graph.registerNpc('沈星');
+    graph.registerNpc('陈默');
+
+    // 第 1~5 楼：旧仓库同场景同知情组 5 条普通原子事实
+    for (let fl = 1; fl <= 5; fl++) {
+        await graph.ingestEvent({
+            event: { id: `e_${fl}`, messageId: fl, participants: ['沈星', '陈默'], location: '旧仓库' },
+            facts: [makeFact(`f_${fl}`, `沈星和陈默在旧仓库清点第${fl}排货架并记下箱号 B-0${fl}。`, fl, {
+                timestamp: '第1天·夜',
+                entities: ['沈星', '陈默', '旧仓库', `B-0${fl}`],
+                keywords: [`货架${fl}`, `B-0${fl}`]
+            })],
+            epistemicGrants: [
+                { npcId: '沈星', factId: `f_${fl}`, sourceType: 'ACTOR' },
+                { npcId: '陈默', factId: `f_${fl}`, sourceType: 'WITNESS' }
+            ]
+        }, { skipEmbedding: true });
+    }
+    // 插入禁区事实：核心记忆 / 未结伏笔 / 失真转述 -> 绝不可纳入折叠候选
+    await graph.ingestEvent({
+        event: { id: 'e_guard', messageId: 6, participants: ['沈星', '陈默'], location: '旧仓库' },
+        facts: [
+            makeFact('f_core', '沈星在旧仓库向陈默立誓共进退。', 6, { isCore: true, timestamp: '第1天·夜' }),
+            makeFact('f_clue', '旧仓库地板下发现刻着鹰徽的铁环。', 6, { timestamp: '第1天·夜', narrative: { key: '鹰徽铁环', status: 'open', importance: 2 } }),
+            makeFact('f_rumor', '有人传说旧仓库半夜有黑影。', 6, { timestamp: '第1天·夜' })
+        ],
+        epistemicGrants: [
+            { npcId: '沈星', factId: 'f_core', sourceType: 'ACTOR' },
+            { npcId: '陈默', factId: 'f_core', sourceType: 'WITNESS' },
+            { npcId: '沈星', factId: 'f_clue', sourceType: 'ACTOR' },
+            { npcId: '陈默', factId: 'f_clue', sourceType: 'WITNESS' },
+            { npcId: '沈星', factId: 'f_rumor', sourceType: 'HEARSAY', sourceNpc: '陈默', distortedContent: '半夜黑影' },
+            { npcId: '陈默', factId: 'f_rumor', sourceType: 'ACTOR' }
+        ]
+    }, { skipEmbedding: true });
+
+    const groups = graph.findPendingConsolidationGroups({ visibleFullFloors: new Set([10, 11, 12]), currentMsgId: 12 });
+    assert.equal(groups.length, 1);
+    assert.deepEqual(groups[0].facts.map(f => f.id), ['f_1', 'f_2', 'f_3', 'f_4', 'f_5'], '核心/未结伏笔/失真转述不得进入折叠组');
+
+    const promptXml = buildInlineConsolidationPrompt(groups[0]);
+    assert.match(promptXml, /<ta_consolidate_task>/);
+    assert.ok(parseEpisodeConsolidationResponse('{"summary":"第1天夜晚两人在旧仓库清点五排货架并登记箱号。","timeRange":"第1天·夜","location":"旧仓库"}'));
+
+    // 执行折叠
+    const ep = graph.applyEpisodeConsolidation({
+        childIds: ['f_1', 'f_2', 'f_3', 'f_4', 'f_5'],
+        summary: '第1天夜晚沈星和陈默在旧仓库系统清点了五排货架并登记了全部箱号。',
+        timeRange: '第1天·夜',
+        location: '旧仓库',
+        createdAtMsgId: 12
+    });
+    assert.ok(ep?.isEpisode);
+    assert.equal(ep.isCore, false, '折叠大事件不可为 core');
+    assert.equal(graph.setFactCore(ep.id, true), false, '禁止把折叠大事件置顶为核心记忆');
+    for (let fl = 1; fl <= 5; fl++) {
+        assert.equal(graph.facts.get(`f_${fl}`).consolidatedInto, ep.id);
+    }
+
+    // 导出导入保真折叠状态
+    const portable = exportGraphJson(graph);
+    const cloned = new LongTermEpistemicGraph(null);
+    await importGraphJson(portable, cloned);
+    assert.ok(cloned.facts.get(ep.id)?.isEpisode);
+    assert.equal(cloned.facts.get('f_1')?.consolidatedInto, ep.id);
+
+    // 撤销其中一条子事实权限 -> 自动拆回大事件，剩余子事实全部恢复独立可见
+    cloned.revokeKnowledge('陈默', 'f_3');
+    assert.equal(cloned.facts.has(ep.id), false, '子事实权限变动必须自动拆回父大事件');
+    assert.ok(!cloned.facts.get('f_1')?.consolidatedInto);
+
+    // 遗忘 / 编辑 / 回滚 均自动拆回
+    const cloned2 = new LongTermEpistemicGraph(null);
+    await importGraphJson(portable, cloned2);
+    cloned2.updateFact('f_2', { content: '沈星在旧仓库修改了第二排货架记录。' });
+    assert.equal(cloned2.facts.has(ep.id), false, '编辑子事实正文必须自动拆回');
+
+    const cloned3 = new LongTermEpistemicGraph(null);
+    await importGraphJson(portable, cloned3);
+    cloned3.rollbackFloor(5);
+    assert.equal(cloned3.facts.has(ep.id), false, '回滚子楼层必须自动拆回');
+    assert.ok(!cloned3.facts.get('f_1')?.consolidatedInto);
+
+    // 2 次未响应触发冷却并随快照持久化
+    const gCool = new LongTermEpistemicGraph(null);
+    gCool.deserialize(graph.serialize());
+    gCool.unconsolidateEpisode(ep.id);
+    const pendingBefore = gCool.findPendingConsolidationGroups({ visibleFullFloors: new Set([12]), currentMsgId: 12 });
+    assert.equal(pendingBefore.length, 1);
+    const groupKey = pendingBefore[0].key;
+    for (const fl of [13, 14]) {
+        gCool._lastPromptedConsolidationKey = groupKey;
+        await ingestGraphDelta({ present: ['沈星'], facts: [], grants: [], noNewFacts: true }, fl, gCool, { sourceText: '平静无事。' }, makeIngestAdapter());
+    }
+    assert.ok(gCool.consolidationCooldownKeys.has(groupKey), '连续 2 轮忽略折叠任务后应自动进入冷却');
+    assert.equal(gCool.findPendingConsolidationGroups({ visibleFullFloors: new Set([14]), currentMsgId: 14 }).length, 0);
+    const snapGraph = new LongTermEpistemicGraph(null);
+    snapGraph.deserialize(gCool.serialize());
+    assert.ok(snapGraph.consolidationCooldownKeys.has(groupKey), '冷却集合应随快照持久化');
+});
+
+// ----------------------------------------------------------------------------
+// 4. 相对时间词定向加权（timeBoost）
+// ----------------------------------------------------------------------------
+test('4. 相对时间词定向加权（昨天/昨晚/前天/今天）生效且不污染闲聊与失真', async () => {
+    const graph = new LongTermEpistemicGraph(null);
+    graph.registerNpc('沈星');
+    graph.timeAnchor = { baseLabel: '第1天·早', baseFloor: 1, currentLabel: '第5天·晚', currentFloor: 20 };
+
+    const entries = [
+        ['f_old', '第1天·早', 1, '沈星清点了门廊的油灯。'],
+        ['f_2ago', '第3天·午', 6, '沈星修好了书房的挂钟。'],
+        ['f_yest', '第4天·夜', 11, '沈星整理了港口的货单。'],
+        ['f_today', '第5天·清晨', 16, '沈星泡了一壶红茶。']
+    ];
+    for (const [id, ts, fl, content] of entries) {
+        await graph.ingestEvent({
+            event: { id: `ev_${fl}`, messageId: fl, participants: ['沈星'], storyTime: ts },
+            facts: [makeFact(id, content, fl, { timestamp: ts, entities: ['沈星'] })],
+            epistemicGrants: [{ npcId: '沈星', factId: id, sourceType: 'ACTOR' }]
+        }, { skipEmbedding: true });
+    }
+
+    // 查询“昨天晚上到底发生了什么事？”：无字面实体重合，纯靠相对时间定向加权命中第4天·夜！
+    const resYest = await graph.retrieveContextForNpc({
+        npcId: '沈星',
+        queryText: '昨天晚上到底发生了什么事？',
+        currentMsgId: 20,
+        topK: 4
+    });
+    const yestHit = resYest.activeFacts.find(f => f.factId === 'f_yest');
+    assert.ok(yestHit, '“昨天晚上”应定向召回第4天·夜事实');
+    assert.ok((yestHit.scoreBreakdown?.timeBoost || 0) >= 0.30, `昨天+昨晚应叠加定向时间加权（实际 ${yestHit.scoreBreakdown?.timeBoost}）`);
+
+    // 查询“前天”命中第3天
+    const res2Ago = await graph.retrieveContextForNpc({
+        npcId: '沈星',
+        queryText: '前天下午你做了什么？',
+        currentMsgId: 20,
+        topK: 4
+    });
+    const twoAgoHit = res2Ago.activeFacts.find(f => f.factId === 'f_2ago');
+    assert.ok(twoAgoHit && (twoAgoHit.scoreBreakdown?.timeBoost || 0) >= 0.24, '“前天”应定向加权第3天事实');
+
+    // 查询“今天”命中第5天
+    const resToday = await graph.retrieveContextForNpc({
+        npcId: '沈星',
+        queryText: '今天早些时候你忙了些什么？',
+        currentMsgId: 20,
+        topK: 4
+    });
+    const todayHit = resToday.activeFacts.find(f => f.factId === 'f_today');
+    assert.ok(todayHit && (todayHit.scoreBreakdown?.timeBoost || 0) >= 0.14, '“今天”应定向加权第5天事实');
+});
+
+// ----------------------------------------------------------------------------
+// 5. 大事件折叠后的按需精准下钻（单人 + 群像隐私隔离）
+// ----------------------------------------------------------------------------
+test('5. 折叠大事件按需精准下钻（Drilled Details）兼顾单人渲染、topK 守恒与群像隐私分权', async () => {
+    const graph = new LongTermEpistemicGraph(null);
+    graph.registerNpc('沈星');
+    graph.registerNpc('陈默');
+
+    const childTexts = [
+        ['c1', 1, '沈星和陈默在灯塔底层翻查旧木箱。', ['沈星', '陈默', '灯塔', '木箱'], ['木箱']],
+        ['c2', 2, '沈星在夹层里找到一枚刻着 K-8842 编号的青铜怀表。', ['沈星', '陈默', 'K-8842', '青铜怀表'], ['K-8842', '青铜怀表']],
+        ['c3', 3, '两人在灯塔记下了潮汐时刻表。', ['沈星', '陈默', '灯塔', '潮汐时刻表'], ['潮汐']],
+        ['c4', 4, '两人锁上灯塔铁门离开了现场。', ['沈星', '陈默', '灯塔'], ['铁门']]
+    ];
+    for (const [id, fl, content, entities, keywords] of childTexts) {
+        await graph.ingestEvent({
+            event: { id: `ev_${fl}`, messageId: fl, participants: ['沈星', '陈默'], location: '灯塔' },
+            facts: [makeFact(id, content, fl, { timestamp: '第1天·夜', entities, keywords })],
+            epistemicGrants: [
+                { npcId: '沈星', factId: id, sourceType: 'ACTOR' },
+                { npcId: '陈默', factId: id, sourceType: 'WITNESS' }
+            ]
+        }, { skipEmbedding: true });
+    }
+
+    const ep = graph.applyEpisodeConsolidation({
+        childIds: ['c1', 'c2', 'c3', 'c4'],
+        summary: '第1天夜晚沈星和陈默在灯塔底层搜查旧木箱并核对记录后离开。',
+        timeRange: '第1天·夜',
+        location: '灯塔',
+        createdAtMsgId: 10
+    });
+    assert.ok(ep);
+
+    // 泛查询：仅召回大事件父总览，不触发无谓下钻
+    const broadRes = await graph.retrieveContextForNpc({
+        npcId: '沈星',
+        queryText: '灯塔那晚搜查顺利吗？',
+        currentMsgId: 12,
+        topK: 4
+    });
+    const broadEp = broadRes.activeFacts.find(f => f.factId === ep.id);
+    assert.ok(broadEp, '大事件父总览应被召回');
+    assert.equal(broadRes.activeFacts.some(f => ['c1', 'c2', 'c3', 'c4'].includes(f.factId)), false, '已折叠子事实不应重复挤占主列表');
+    assert.equal(broadEp.drilledDetails?.length || 0, 0, '未追问子细节时不盲目下钻');
+
+    // 精准细节查询：命中父总览未提的编号 K-8842 / 青铜怀表 -> 自动挂载 drilledDetails 且非核心总数 <= topK
+    const drillRes = await graph.retrieveContextForNpc({
+        npcId: '沈星',
+        queryText: '那个刻着 K-8842 的青铜怀表是在哪找到的？',
+        currentMsgId: 12,
+        topK: 2
+    });
+    assert.ok(drillRes.activeFacts.filter(f => !f.isCore).length <= 2, '下钻挂接绝不可突破 topK 上限');
+    const drillEp = drillRes.activeFacts.find(f => f.factId === ep.id);
+    assert.ok(drillEp?.drilledDetails?.some(d => d.factId === 'c2'), '应精准下钻挂接 c2 子事实');
+
+    const singlePrompt = graph.buildEpistemicPrompt({
+        npcId: '沈星',
+        activeFacts: drillRes.activeFacts,
+        coreFacts: drillRes.coreFacts,
+        historicalFacts: drillRes.historicalFacts,
+        maxPromptChars: 2400,
+        queryContext: { queryText: '那个刻着 K-8842 的青铜怀表是在哪找到的？', currentMsgId: 12 }
+    });
+    assert.match(singlePrompt, /↳ \[细节补充 · 第2楼 \| id=f\d+\] .*青铜怀表/);
+
+    // 群像安全校验：人为把陈默对 c2 的边改为失真传闻后，共享大事件绝不可把精确原文泄漏到共知块
+    const chenEdge = graph.knowledgeEdges.get('陈默').get('c2');
+    chenEdge.sourceType = 'HEARSAY';
+    chenEdge.sourceNpc = '路人';
+    chenEdge.distortedContent = '听说里面只有一块生锈铁片';
+    const scenePrompt = await graph.buildSceneEpistemicPrompt(
+        ['沈星', '陈默'],
+        12,
+        '那个刻着 K-8842 的青铜怀表是在哪找到的？',
+        { presentNpcs: ['沈星', '陈默'], topK: 4, maxPromptChars: 3200 }
+    );
+    assert.ok(scenePrompt.includes('青铜怀表'), '沈星仍应看到青铜怀表细节');
+    const sharedIdx = scenePrompt.indexOf('【同场角色共有事实');
+    const privShenIdx = scenePrompt.indexOf('<private_memory of="沈星">');
+    assert.ok(privShenIdx > -1, '失真分歧的下钻细节必须回落到沈星私有块');
+    const sharedSlice = scenePrompt.slice(sharedIdx, privShenIdx > sharedIdx ? privShenIdx : undefined);
+    assert.equal(sharedSlice.includes('↳ [细节补充'), false, '陈默存在失真时，共享大事件下严禁渲染该条未对齐细节');
+});
+
+// ----------------------------------------------------------------------------
+// 6. 复合实体尾词提取（extractCompoundTail）
+// ----------------------------------------------------------------------------
+test('6. extractCompoundTail 提取复合实体尾词并在词法与 1-Hop 召回中生效', async () => {
+    assert.equal(extractCompoundTail('北城区废弃灯塔'), '灯塔');
+    assert.equal(extractCompoundTail('林家老宅阁楼'), '阁楼');
+    assert.equal(extractCompoundTail('陌生的大叔'), null, '常见停用泛称尾词必须过滤');
+    assert.equal(extractCompoundTail('灯塔'), null, '短词不拆尾词');
+
+    const graph = new LongTermEpistemicGraph(null);
+    graph.registerNpc('沈星');
+    await graph.ingestEvent({
+        event: { id: 'ev_1', messageId: 1, participants: ['沈星'] },
+        facts: [makeFact('f_tower', '沈星在北城区废弃灯塔藏了信号弹。', 1, {
+            entities: ['沈星', '北城区废弃灯塔', '信号弹'],
+            keywords: ['信号弹']
+        })],
+        epistemicGrants: [{ npcId: '沈星', factId: 'f_tower', sourceType: 'ACTOR' }]
+    }, { skipEmbedding: true });
+
+    const res = await graph.retrieveContextForNpc({
+        npcId: '沈星',
+        queryText: '那座灯塔里是不是藏过什么东西？',
+        currentMsgId: 10,
+        topK: 4
+    });
+    assert.ok(res.activeFacts.some(f => f.factId === 'f_tower'), '仅提及尾词“灯塔”应能召回实体为“北城区废弃灯塔”的事实');
+});
+
+// ----------------------------------------------------------------------------
+// 7. EmbeddingService 429 自适应降速节流与平滑衰减
+// ----------------------------------------------------------------------------
+test('7. EmbeddingService 429 保持即时熔断同时启用自适应分片节流，4 批无错后衰减并支持配置重置', async () => {
+    const slept = [];
+    let callIdx = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+        callIdx++;
+        if (callIdx === 1) {
+            return { ok: false, status: 429, headers: new Headers({ 'retry-after': '1' }), text: async () => 'rate limit' };
+        }
+        const body = JSON.parse(init.body);
+        return {
+            ok: true,
+            status: 200,
+            json: async () => ({ data: body.input.map((_, i) => ({ index: i, embedding: [1, 0, i * 0.01] })) })
+        };
+    };
+    try {
+        const svc = new EmbeddingService({
+            config: {
+                mode: 'openai-compatible',
+                baseUrl: 'https://example.test/v1',
+                apiKey: 'test-key',
+                model: 'text-embedding-3-small'
+            },
+            sleep: async (ms) => { slept.push(ms); }
+        });
+
+        // 第 1 次遇到 429：即时熔断返回 [null]，同时开启 1200ms 节流步频
+        const first = await svc.embedTexts(['第一条']);
+        assert.deepEqual(first, [null]);
+        assert.equal(svc.rateLimitPaceMs, 1200);
+
+        // 等待冷却到期后执行 2 个分片（18 条 > 16），中间必须触发节流等待
+        svc._retryAt = 0;
+        svc._lastRequestAt = Date.now();
+        const batch1 = await svc.embedTexts(Array.from({ length: 18 }, (_, i) => `文本${i}`));
+        assert.equal(batch1?.length, 18);
+        assert.ok(slept.some(ms => ms > 0), '429 后跨分片请求应自动降速等待');
+
+        // 累计 4 批连续成功 -> 1200ms 衰减为 600ms
+        await svc.embedTexts(['批2']);
+        await svc.embedTexts(['批3']);
+        await svc.embedTexts(['批4']);
+        assert.equal(svc.rateLimitPaceMs, 600, '连续 4 批无 429 应减半节流步频');
+
+        // 再成功 4 批 -> 彻底归零
+        for (let i = 0; i < 4; i++) await svc.embedTexts([`恢复${i}`]);
+        assert.equal(svc.rateLimitPaceMs, 0, '持续稳定后应自动恢复 0ms 无节流');
+
+        // 再次触发 429 后切换配置 -> 立即清零
+        callIdx = 0;
+        await svc.embedTexts(['触发429']);
+        assert.equal(svc.rateLimitPaceMs, 1200);
+        svc.invalidateConfig();
+        assert.equal(svc.rateLimitPaceMs, 0, '切换配置必须重置 429 节流状态');
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+// ----------------------------------------------------------------------------
+// 8. 召回提示词去重 + 群像超预算行合并（隐私与回执保真）
+// ----------------------------------------------------------------------------
+test('8. 单人 perspectiveFor/Footer 去重 & 群像超预算同日同地行合并保真回执且不混并异权', async () => {
+    const graph = new LongTermEpistemicGraph(null);
+    graph.registerNpc('沈星');
+    graph.registerNpc('陈默');
+
+    // perspectiveFor 不再重复长篇认知边界铁律
+    const persp = graph.perspectiveFor('沈星');
+    assert.ok(persp.includes('沈星'));
+    assert.equal(persp.includes('双界认知边界铁律'), false);
+
+    // 写入 6 条同日同地点共知事实 + 1 条沈星独知事实
+    for (let fl = 1; fl <= 6; fl++) {
+        await graph.ingestEvent({
+            event: { id: `e_s_${fl}`, messageId: fl, participants: ['沈星', '陈默'], location: '海港酒馆', storyTime: '第2天·夜' },
+            facts: [makeFact(`sf_${fl}`, `第${fl}轮他们在海港酒馆核对了船运清单第${fl}页并记下编号 S0${fl}。`, fl, {
+                timestamp: '第2天·夜',
+                entities: ['沈星', '陈默', '海港酒馆', '船运清单']
+            })],
+            epistemicGrants: [
+                { npcId: '沈星', factId: `sf_${fl}`, sourceType: 'ACTOR' },
+                { npcId: '陈默', factId: `sf_${fl}`, sourceType: 'WITNESS' }
+            ]
+        }, { skipEmbedding: true });
+    }
+    await graph.ingestEvent({
+        event: { id: 'e_priv', messageId: 7, participants: ['沈星'], location: '海港酒馆', storyTime: '第2天·夜' },
+        facts: [makeFact('pf_1', '沈星暗中把假印章藏进靴筒。', 7, { timestamp: '第2天·夜', isSecret: true, entities: ['沈星', '假印章'] })],
+        epistemicGrants: [{ npcId: '沈星', factId: 'pf_1', sourceType: 'ACTOR' }]
+    }, { skipEmbedding: true });
+
+    // 紧预算（760 字符，严格小于原始未合并总长，触发超预算行合并）
+    const outInjected = new Map();
+    const outMerged = [];
+    const prompt = await graph.buildSceneEpistemicPrompt(
+        ['沈星', '陈默'],
+        10,
+        '海港酒馆的船运清单和假印章',
+        {
+            presentNpcs: ['沈星', '陈默'],
+            topK: 8,
+            maxPromptChars: 760,
+            outInjectedByNpc: outInjected,
+            outSceneMerged: outMerged
+        }
+    );
+    assert.ok(prompt.length <= 760, `超预算合并后应严格控制在 maxPromptChars 内（实际 ${prompt.length}）`);
+    assert.match(prompt, /海港酒馆 \| 沈星、陈默 共知\].*（id=f\d+）；.*（id=f\d+）/, '超预算时同日同地同权限事实应紧凑合并为单行');
+    assert.ok(prompt.includes('<private_memory of="沈星">'), '沈星私有秘密不得混入共知合并行');
+    // 合并后的所有成员事实均必须完整记录在 outInjectedByNpc 回执中
+    const shenIds = new Set((outInjected.get('沈星') || []).map(x => x.factId));
+    assert.ok(shenIds.size >= 3, '合并行内的每一条成员事实都应写入 outInjectedByNpc 回执');
+    assert.ok(outMerged.filter(x => x.emitted).length >= 3, 'outSceneMerged 必须把合并行的所有成员标记为 emitted=true');
+});
+
+// ----------------------------------------------------------------------------
+// 9. 建图提示词统一纯中文、大幅瘦身、hybridLight 轻量模式、主角真名注入与隐私安全的随正文整理任务
+// ----------------------------------------------------------------------------
+test('9. 建图提示词纯中文瘦身、hybridLight 双轨减负、主角真名注入及观众安全的 <ta_consolidate_task>', async () => {
+    const h = await bootHarness({
+        chatId: 'synergy-prompt-chat',
+        name1: '林舟',
+        chat: [
+            { is_user: false, name: '沈星', mes: '开场。' },
+            { is_user: true, name: '林舟', mes: '我们继续调查吧。' }
+        ]
+    });
+    const env = h.idxSandbox;
+    const s = env.getSettings();
+
+    // 1. 完整建图规则：纯中文、相比旧版 ~8,332 字砍掉 >43%（纯规则体砍掉 ~49%）、收进高频字段、支持主角真名、支持关闭 beliefs
+    const fullRules = env.buildGraphRulesText(s, false, { protagonistName: '林舟' });
+    assert.ok(fullRules.length < 4800, `统一纯中文建图规则（含正文范围说明）应较旧版 ~8332 字砍掉 >43%（实际 ${fullRules.length} 字）`);
+    assert.equal(fullRules.includes('After the narrative prose'), false, '不再残留英文长段落混拼');
+    for (const key of ['earlierPresent', 'remote', 'profilePatches', 'commitments', 'relations', 'aliases', 'state', '林舟']) {
+        assert.ok(fullRules.includes(key), `顶部 Schema 与规则应包含高频字段/主角名: ${key}`);
+    }
+    assert.equal(env.buildGraphRulesText({ ...s, recallV2: { theoryOfMind: false } }, false).includes('beliefs:['), false);
+
+    // 2. hybridLight 轻量模式：极度精简（纯规则 ~1520 字，含正文范围说明 < 2600 字，较旧版砍掉 ~70%），卸下档案/关系/约定规则负担
+    const lightRules = env.buildGraphRulesText(s, false, { hybridLight: true, protagonistName: '林舟' });
+    assert.ok(lightRules.length < 2600, `hybridLight 应大幅减负（实际 ${lightRules.length} 字）`);
+    assert.ok(lightRules.length < fullRules.length * 0.65);
+    assert.equal(lightRules.includes('profilePatches'), false, 'hybridLight 不应让主模型背负 profilePatches 规则');
+    assert.equal(lightRules.includes('commitments'), false, 'hybridLight 不应让主模型背负 commitments 规则');
+    assert.ok(lightRules.includes('林舟'), 'hybridLight 同样注入主角真名');
+
+    // 3. extractionRules / calendarExtractionRules 纯中文统一瘦身（相比旧版 ~7254 字砍掉 >50%）
+    assert.ok(extractionRules.length < 3600, `extractionRules 应大幅精简（实际 ${extractionRules.length} 字）`);
+    assert.equal(extractionRules.includes('Extract retrospective memories'), false);
+    assert.ok(calendarExtractionRules.includes('earlierPresent'));
+
+    // 4. writing_turn.js 标准分支：关闭三红固定规则缓存以验证标准伴随分支的主角真名、hybridLight 与观众安全 <ta_consolidate_task>
+    if (h.taBridgeObj?.modules) h.taBridgeObj.modules.haroMemory = false;
+    const prompts = new Map();
+    env.setExtensionPrompt = (tag, text) => prompts.set(tag, text);
+    h.graph.registerNpc('沈星');
+    h.graph.registerNpc('陈默');
+    h.graph.registerNpc('林舟');
+    h.ctx.name1 = '林舟';
+    h.graph.activePersonaId = '林舟';
+
+    // 给陈默独自造 4 条远离窗口的同地事实（沈星不知情） -> 沈星回合严禁泄漏 <ta_consolidate_task>！
+    for (let fl = 1; fl <= 4; fl++) {
+        await h.graph.ingestEvent({
+            event: { id: `ec_${fl}`, messageId: fl, participants: ['陈默'], location: '地下室', storyTime: '第1天·夜' },
+            facts: [makeFact(`cf_${fl}`, `陈默在地下室秘密烧毁了第${fl}份密信。`, fl, { timestamp: '第1天·夜', isSecret: true })],
+            epistemicGrants: [{ npcId: '陈默', factId: `cf_${fl}`, sourceType: 'ACTOR' }]
+        }, { skipEmbedding: true });
+    }
+    const longChat = Array.from({ length: 26 }, (_, i) => ({
+        is_user: i % 2 === 1,
+        is_system: i >= 1 && i <= 4,
+        name: i % 2 === 1 ? '林舟' : '沈星',
+        mes: i === 25 ? '我们走吧。' : `第${i}轮对话。`
+    }));
+    h.ctx.chat = longChat;
+    Object.assign(s, {
+        enabled: true,
+        speakerMode: 'manual',
+        activeSpeaker: '沈星',
+        realtimeBuildMode: 'hybrid',
+        summaryApi: { mode: 'profile', profileId: 'sub-api' },
+        inlineConsolidateEnabled: true
+    });
+    await env.epistemicGraphInterceptor(structuredClone(longChat), 8192, () => {}, 'normal');
+    const buildForShen = prompts.get('epistemic_graph_rag_build') || '';
+    assert.ok(buildForShen.includes('当前主角「林舟」'), '标准伴随模式必须注入当前主角真名');
+    assert.ok(buildForShen.includes('本回合已启用后台双轨深度补抽'), 'hybrid + 可用副 API 时自动启用 hybridLight 轻量化伴随规则');
+    assert.equal(buildForShen.includes('<ta_consolidate_task>'), false, '陈默独知的秘密整理组严禁泄漏到沈星的回合提示词');
+
+    // 切换到陈默作为发言者 -> 陈默是该组知情者，安全附加 <ta_consolidate_task>
+    s.activeSpeaker = '陈默';
+    await env.epistemicGraphInterceptor(structuredClone(longChat), 8192, () => {}, 'normal');
+    const buildForChen = prompts.get('epistemic_graph_rag_build') || '';
+    assert.ok(buildForChen.includes('<ta_consolidate_task>'), '知情者本人的回合应安全下发 <ta_consolidate_task>');
+    assert.ok(buildForChen.includes('地下室秘密烧毁'), '整理任务应列出陈默本人已知的待折叠子事实');
+});

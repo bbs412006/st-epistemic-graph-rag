@@ -159,5 +159,5 @@ assert.doesNotMatch(disabled, staleClock);
 assert.doesNotMatch(disabled, /<ta_time>/, 'timeline switch off must not ask for tags');
 delete sandbox.__taBridge__;
 cfg.realtimeBuildMode = 'inline';
-assert.match(await turn(), /Always fill concrete/, 'standalone rules restored after switching presets');
+assert.match(await turn(), /storyTime 须写含明确天数或日期的时间/, 'standalone rules restored after switching presets');
 console.log('[PASS] TRANS-AM calendar, legacy handoff, single/scene prompts, inline + background, flashbacks, backfill and rollback');

@@ -741,6 +741,7 @@ export async function importGraphJson(text, targetGraph) {
                 timestamp: ev.timestamp || '',
                 location: ev.location || '',
                 participants,
+                ...(Array.isArray(ev.earlierParticipants) && ev.earlierParticipants.length && { earlierParticipants: [...ev.earlierParticipants] }),
                 ...(Array.isArray(ev.trackedNpcs) && {trackedNpcs:ev.trackedNpcs}),
                 summary: ev.summary || '',
                 ...(ev.floorStamp !== undefined && { floorStamp: ev.floorStamp }),
@@ -750,7 +751,7 @@ export async function importGraphJson(text, targetGraph) {
                 ...(ev.npcRepair && {npcRepair:ev.npcRepair})
             },
             facts: cleanFacts
-        });
+        }, { allowConsolidationFields: payload.haroFormat === PORTABLE_FORMAT });
 
         // 作者操作只由备份导入恢复，不能放开模型共用的 ingestEvent 写入这些字段。
         for (const [id, edit] of edits) {
@@ -906,6 +907,9 @@ export async function importGraphJson(text, targetGraph) {
     if (pendingArchived.size && typeof targetGraph.archiveNpc === 'function') {
         for (const id of pendingArchived) targetGraph.archiveNpc(id);
     }
+    if ([...(targetGraph.facts?.values() || [])].some(f => f?.isEpisode || f?.consolidatedInto)) {
+        targetGraph.rebuildDerivedIndexes?.();
+    }
 
     return {
         npcs: npcs.length,
@@ -977,6 +981,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
             timestamp: ev.timestamp,
             location: ev.location,
             participants: ev.participants,
+            ...(Array.isArray(ev.earlierParticipants) && ev.earlierParticipants.length && { earlierParticipants: ev.earlierParticipants }),
             ...(Array.isArray(ev.trackedNpcs) && {trackedNpcs:ev.trackedNpcs}),
             summary: ev.summary,
             ...(ev.floorStamp != null && { floorStamp: ev.floorStamp }),
@@ -1013,6 +1018,12 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                 ...(f.subtle && { subtle: true }),
                 ...(f.inferenceTarget && { inferenceTarget: true }),
                 ...(f.requiresAbilities?.length && { requiresAbilities: f.requiresAbilities }),
+                ...(f.isEpisode && { isEpisode: true }),
+                ...(Array.isArray(f.childFactIds) && f.childFactIds.length && { childFactIds: f.childFactIds }),
+                ...(Array.isArray(f.floorRange) && f.floorRange.length >= 2 && { floorRange: f.floorRange }),
+                ...(typeof f.timeRangeLabel === 'string' && f.timeRangeLabel && { timeRangeLabel: f.timeRangeLabel }),
+                ...(typeof f.consolidatedInto === 'string' && f.consolidatedInto && { consolidatedInto: f.consolidatedInto }),
+                ...(Number.isInteger(f.createdAtMsgId) && { createdAtMsgId: f.createdAtMsgId }),
                 ...(includeEmbeddings && f.embedding && {
                     embedding: f.embedding,
                     embeddingSpace: f.embeddingSpace || null

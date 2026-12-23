@@ -68,6 +68,7 @@ export function serialize(graph, { binaryEmbeddings = false, includeEmbeddings =
             ])
         } : {}),
         ...(graph.timeAnchor ? { timeAnchor: { ...graph.timeAnchor } } : {}),
+        ...(graph.consolidationCooldownKeys?.size ? { consolidationCooldownKeys: Array.from(graph.consolidationCooldownKeys) } : {}),
         ...(graph.commitments.size ? { commitments: Array.from(graph.commitments.entries()) } : {}),
         swipeBranches: Array.from(graph.swipeBranches.entries()).map(([floor, branchMap]) => [
             floor,
@@ -233,6 +234,13 @@ export function deserialize(graph, data) {
     graph.timeAnchor = data.timeAnchor && typeof data.timeAnchor === 'object'
         ? { ...data.timeAnchor }
         : null;
+    graph.consolidationCooldownKeys = new Set(
+        Array.isArray(data.consolidationCooldownKeys)
+            ? data.consolidationCooldownKeys.filter(k => typeof k === 'string' && k.trim())
+            : []
+    );
+    graph.consolidationAttempts = new Map();
+    graph._lastPromptedConsolidationKey = null;
     graph.commitments = new Map();
     for (const [id,raw] of (Array.isArray(data.commitments) ? data.commitments : [])) {
         const c = normalizeCommitment({...raw,id});

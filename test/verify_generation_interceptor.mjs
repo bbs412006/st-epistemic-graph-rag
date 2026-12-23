@@ -255,7 +255,7 @@ assert.equal(unknownAudience[0].mes, lastAssistant.mes, 'unspecified attendance 
     assert.equal(prompts.get('epistemic_graph_perspective'), '', 'Turn 1 on unregistered follow-mode card title must not inject misleading perspective prompt');
     assert.match(prompts.get('epistemic_graph_rag_build'), /<ta_graph_delta>/, 'Turn 1 must still inject build prompt');
     assert.match(prompts.get('epistemic_graph_rag_build'), /turn_2_scene/, 'Turn 1 with card pack title must use scene turnTag instead of encoding card title');
-    assert.match(prompts.get('epistemic_graph_rag_build'), /NEVER output "CardPack · 单人版"/, 'Turn 1 build prompt must explicitly warn against outputting card pack title as npcId/present');
+    assert.match(prompts.get('epistemic_graph_rag_build'), /「CardPack · 单人版」是角色卡\/版本标题而非人物名，严禁写入/, 'Turn 1 build prompt must explicitly warn against outputting card pack title as npcId/present');
 
     // Turn 1 reply arrives with real in-story characters (沈星 + 陆离 + User) AND LLM mistakenly also emits card title in present/grants
     context.chat.push({

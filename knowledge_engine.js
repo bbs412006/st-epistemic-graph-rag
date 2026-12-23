@@ -71,6 +71,7 @@ export function forgetKnowledge(graph, npcId, factId, floor) {
     edges.set(fact.id, addEvidence(edges.get(fact.id), {
         factId: fact.id, learnedAtMsg: floor, forgotten: true, confidence: 0, manual: true
     }));
+    graph.unconsolidateEpisodesTouching?.({ factIds: [fact.id] });
     graph.invalidateChaptersByFactIds(new Set([fact.id]), id);
     graph.graphVersion++;
     graph._episodeCache?.clear?.();
@@ -87,8 +88,10 @@ export function applyGrants(graph, grants) {
     return pending;
 }
 
+const REMOTE_COMM_RE = /电话|致电|通话|来电|接听|拨打|拨通|挂断|听筒|那头|语音|短讯|短信|私信|微信|消息|发信|发函|邮件|传音|连线|视频通话/;
+
 /**
- * 授予某个 NPC 对某条原子事实的认知边（含 ACTOR 豁免、防穿透拆层门控与单调边优先级）
+ * 授予某个 NPC 对某条原子事实的认知边（含 ACTOR 豁免、单回合多场景/远程通讯放行、防穿透拆层门控与单调边优先级）
  */
 export function grantKnowledge(graph, {
     npcId,
@@ -102,7 +105,8 @@ export function grantKnowledge(graph, {
     basisFactIds = [],
     sceneId = null,
     segmentIndex = null,
-    conflictRumor = null
+    conflictRumor = null,
+    remote = false
 }, expectedSource = null) {
     const fact = graph.resolveFactRef(factId);
     const resolvedFactId = fact?.id;
@@ -112,6 +116,7 @@ export function grantKnowledge(graph, {
     const presenceAtLearn = Number.isFinite(learnedAtMsg) ? graph.messagePresence.get(learnedAtMsg) : null;
     const grantContextNpcs = scene?.participants || [
         ...(Array.isArray(ev?.participants) ? ev.participants : []),
+        ...(Array.isArray(ev?.earlierParticipants) ? ev.earlierParticipants : []),
         ...(presenceAtLearn ? [...presenceAtLearn] : [])
     ];
     const resolvedNpc = graph.resolveNpcId(npcId, { contextNpcs: grantContextNpcs, floor: learnedAtMsg });
@@ -138,27 +143,64 @@ export function grantKnowledge(graph, {
     const resolvedBasisIds = Array.isArray(basisFactIds)
         ? basisFactIds.map(id => graph.resolveFactRef(id)?.id ?? id)
         : [];
+    const inEarlierParticipants = Array.isArray(ev?.earlierParticipants) && ev.earlierParticipants.includes(resolvedNpc);
 
     let verifiedSource;
     if (sourceType === 'ACTOR') {
         if (!isBackfill) {
-            if (!ev?.participants?.includes(resolvedNpc) || learnedAtMsg !== fact.messageId) return false;
+            if (learnedAtMsg !== fact.messageId) return false;
+            if (!ev?.participants?.includes(resolvedNpc) && !inEarlierParticipants) {
+                const npcEntry = graph.npcs.get(resolvedNpc);
+                const surfaceForms = [
+                    resolvedNpc,
+                    npcEntry?.name,
+                    ...(Array.isArray(npcEntry?.aliases) ? npcEntry.aliases : [])
+                ].filter(v => typeof v === 'string' && v.trim()).map(v => v.trim().toLowerCase());
+                const entityHit = Array.isArray(fact.entities) && fact.entities.some(e => {
+                    if (typeof e !== 'string') return false;
+                    const lower = e.trim().toLowerCase();
+                    return graph.resolveNpcId(e, { contextNpcs: grantContextNpcs, floor: learnedAtMsg }) === resolvedNpc || surfaceForms.includes(lower);
+                });
+                const contentLower = typeof fact.content === 'string' ? fact.content.toLowerCase() : '';
+                const contentHit = surfaceForms.some(form => contentLower.includes(form));
+                const isRemoteComm = remote === true || REMOTE_COMM_RE.test(fact.content || '') || REMOTE_COMM_RE.test(ev?.summary || '');
+
+                let isMultiSceneActor = false;
+                if (!fact.isSecret && !fact.inferenceTarget && !required.length && entityHit && contentHit) {
+                    const inUserMsgPresent = Array.isArray(ev?.userMsgPresent) && ev.userMsgPresent.includes(resolvedNpc);
+                    const evFacts = [...(graph.factsByFloor?.get(fact.messageId) || [])]
+                        .map(id => graph.facts.get(id))
+                        .filter(f => f && f.eventId === ev?.id);
+                    const hasCoPresentOther = evFacts.length >= 2 && Array.isArray(fact.entities) && fact.entities.some(e => {
+                        if (typeof e !== 'string' || !e.trim()) return false;
+                        const otherId = graph.resolveNpcId(e.trim(), { contextNpcs: grantContextNpcs, floor: learnedAtMsg });
+                        if (!otherId || otherId === resolvedNpc || ev?.participants?.includes(otherId)) return false;
+                        return (Array.isArray(ev?.userMsgPresent) && ev.userMsgPresent.includes(otherId)) ||
+                            (Array.isArray(ev?.earlierParticipants) && ev.earlierParticipants.includes(otherId));
+                    });
+                    if (inUserMsgPresent || hasCoPresentOther) isMultiSceneActor = true;
+                }
+
+                if (!((entityHit || contentHit) && isRemoteComm) && !isMultiSceneActor) return false;
+            }
         }
         if (fact.inferenceTarget && !required.every(a => availableSkills(graph.npcs.get(resolvedNpc),learnedAtMsg).includes(a))) {
             return false;
         }
     } else if (sourceType === 'WITNESS') {
+        const isPresentInTurn = Boolean(ev?.participants?.includes(resolvedNpc) || inEarlierParticipants);
         // Tracking a person in an inline or background response never
         // proves attendance. Backfill validates each original independently.
         if (!isBackfill && (ev?.deltaStamp || Array.isArray(ev?.trackedNpcs)) &&
-            learnedAtMsg === fact.messageId && !ev.participants?.includes(resolvedNpc)) return false;
+            learnedAtMsg === fact.messageId && !isPresentInTurn) return false;
         if (!required.every(a => availableSkills(graph.npcs.get(resolvedNpc),learnedAtMsg).includes(a))) return false;
         if (needsPresenceOrSource && !isBackfill) {
             if (learnedAtMsg === fact.messageId) {
-                if (!ev?.participants?.includes(resolvedNpc)) return false;
+                if (!isPresentInTurn) return false;
             } else {
                 const floorEv = Array.from(graph.events.values()).find(
-                    e => !e.npcRepair && e.messageId === learnedAtMsg && e.participants?.includes(resolvedNpc)
+                    e => !e.npcRepair && e.messageId === learnedAtMsg &&
+                        (e.participants?.includes(resolvedNpc) || e.earlierParticipants?.includes(resolvedNpc))
                 );
                 if (!floorEv || typeof noticedCue !== 'string' || !noticedCue.trim()) return false;
             }

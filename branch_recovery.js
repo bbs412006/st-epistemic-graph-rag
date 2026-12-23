@@ -8,6 +8,7 @@ import { readRelation } from './relation_history.js';
 import { copyBeliefs, updateAllBeliefs } from './perspective_beliefs.js';
 import { receiptSnapshot } from './recall_counts.js';
 import { appendCommitment, normalizeCommitment, rebaseCommitment, snapshotCommitments } from './commitment_history.js';
+import { reconcileConsolidatedEpisodes, unconsolidateEpisodesTouching } from './episode_consolidation.js';
 
 
 /**
@@ -62,6 +63,7 @@ export function markTransamBatchInvalidated(graph, batchId, restoredFloors = [],
             if (invalidatedEventIds.has(fact.eventId)) invalidatedFactIds.add(fact.id);
         }
         if (invalidatedFactIds.size > 0) {
+            unconsolidateEpisodesTouching(graph, { factIds: invalidatedFactIds });
             graph.pruneRecallLog({ factIds: invalidatedFactIds });
             graph.removeCommitmentEvidence(v=>invalidatedFactIds.has(v.factId));
             graph.invalidateChaptersByFactIds(invalidatedFactIds);
@@ -86,6 +88,7 @@ export function markTransamBatchInvalidated(graph, batchId, restoredFloors = [],
 }
 
 export function rebuildDerivedIndexes(graph) {
+    reconcileConsolidatedEpisodes(graph);
     graph.entities = new Map();
     graph.factsByFloor = new Map();
     graph.factsByStateKey = new Map();
@@ -111,6 +114,7 @@ export function rebuildDerivedIndexes(graph) {
 }
 
 export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, keepVerifiedRecalls = false } = {}) {
+    unconsolidateEpisodesTouching(graph, { floorIndex });
     const removedEventIds = new Set();
     const pairedFloorsToClear = new Set();
     for (const [evId, ev] of graph.events) {
@@ -205,6 +209,7 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
                 {
                     ...ev,
                     participants: Array.isArray(ev.participants) ? [...ev.participants] : ev.participants,
+                    ...(Array.isArray(ev.earlierParticipants) ? { earlierParticipants: [...ev.earlierParticipants] } : {}),
                     ...(Array.isArray(ev.coveredPairFloors) ? { coveredPairFloors: [...ev.coveredPairFloors] } : {})
                 }
             ]);
@@ -446,6 +451,7 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
         }
     }
 
+    unconsolidateEpisodesTouching(graph, { floorIndex: deletedIndex });
     const removedFactIds = new Set();
     for (const [fId, fact] of graph.facts) {
         if (orphanedEventIds.has(fact.eventId)) {
@@ -459,6 +465,17 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
             const ev = graph.events.get(fact.eventId);
             if (ev?.backfill?.refs?.length) {
                 fact.messageId = Math.max(...ev.backfill.refs.map(([idx]) => idx));
+            }
+        }
+        if (fact.isEpisode) {
+            if (Array.isArray(fact.floorRange) && fact.floorRange.length >= 2) {
+                fact.floorRange = [
+                    fact.floorRange[0] > deletedIndex ? fact.floorRange[0] - 1 : fact.floorRange[0],
+                    fact.floorRange[1] > deletedIndex ? fact.floorRange[1] - 1 : fact.floorRange[1]
+                ];
+            }
+            if (Number.isInteger(fact.createdAtMsgId) && fact.createdAtMsgId > deletedIndex) {
+                fact.createdAtMsgId -= 1;
             }
         }
     }
@@ -590,6 +607,7 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
 }
 
 export function truncateFromFloor(graph, minFloor) {
+    unconsolidateEpisodesTouching(graph, { minFloor });
     const removedEventIds = new Set();
     const pairedFloorsToClear = new Set();
     for (const [evId, ev] of graph.events) {

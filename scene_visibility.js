@@ -9,9 +9,8 @@ export function perspectiveFor(graph, npcId) {
     return [
         `[HARO CHARACTER KNOWLEDGE · 视角边界]`,
         `当前发言角色：${resolved}。已登记的专长：${abilities.join('、') || '暂无'}。`,
-        '从本人上次接触的人和事接续。观察受位置、感官和注意方向限制，细微迹象需要察觉机会，专业判断需要相应专长。',
-        '只凭眼前端倪和已有经验推测。证据不足时可以试探、追问或暂不表态。别把转述说成亲见，也别用楼层或记录编号作答。',
-        '角色卡、世界书和全局概要里的他人私事不算本人证据。遇到冲突，按本角色最后所知行动，让记忆自然体现在言行里。'
+        '从本人上次接触的人和事接续；观察受位置、感官与注意力限制，细微迹象需察觉机会，专业判断需相应专长。',
+        '证据不足时可试探、追问或暂不表态；日常常识与自身公开设定照常延续，不必强演失忆。'
     ].join('\n');
 }
 
@@ -26,6 +25,7 @@ export function sceneFloorVisibility(graph, floor, audience, row) {
     let restricted = false, stamp;
     for (const id of graph.factsByFloor.get(floor) || []) {
         const fact = graph.facts.get(id);
+        if (fact?.isEpisode) continue;
         const event = graph.events.get(fact?.eventId);
         if (!event || fact.messageId !== floor || event.npcRepair || graph.isEventSourceDeleted(event) ||
             fact.isSecret || fact.subtle || fact.inferenceTarget || fact.requiresAbilities?.length ||
@@ -62,7 +62,7 @@ export function getFloorVisibilityForNpc(graph, floor, npcId) {
     if (floorFactIds && floorFactIds.size) {
         for (const fid of floorFactIds) {
             const fact = graph.facts.get(fid);
-            if (!fact || fact.messageId !== floor) continue;
+            if (!fact || fact.isEpisode || fact.messageId !== floor) continue;
             if (graph.events.get(fact.eventId)?.npcRepair) continue;
             if (graph.isFactSourceDeleted(fact)) continue;
             const edge = graph._evidenceAt(resolved, fact.id);
@@ -249,6 +249,7 @@ export function restrictSceneDetails(graph, chat, npcId, optionsOrOriginal = [],
     const unauthorizedByFloor = new Map();
 
     for (const fact of graph.facts.values()) {
+        if (fact.isEpisode) continue;
         if (graph.events.get(fact.eventId)?.npcRepair) continue; // personal repair must not change global masking
         if (graph.isFactSourceDeleted(fact)) continue;
         const stored = edges?.get(fact.id);
@@ -265,6 +266,7 @@ export function restrictSceneDetails(graph, chat, npcId, optionsOrOriginal = [],
 
     const visible = new Map();
     for (const fact of graph.facts.values()) {
+        if (fact.isEpisode) continue;
         if (graph.isFactSourceDeleted(fact)) continue;
         const edge = graph._evidenceAt(resolvedNpc, fact.id);
         if ((!restricted.has(fact.messageId) && !graph.coveredFloors.has(fact.messageId)) ||

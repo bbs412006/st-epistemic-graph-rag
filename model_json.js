@@ -357,3 +357,71 @@ export function extractLastJsonPayload(raw) {
     if (!candidates.length) throw buildJsonExtractionError(raw);
     return candidates[candidates.length - 1];
 }
+
+/**
+ * 截断 JSON 括号栈抢救：用于未闭合或输出被 max_tokens 截断的 <ta_graph_delta> JSON 对象。
+ * 从首个 `{` 起按引号与括号栈追踪，每次闭合 `}`/`]` 时补全外层括号形成候选，从最长完整前缀逆序解析。
+ */
+export function salvageTruncatedDeltaJson(rawText) {
+    if (!rawText || typeof rawText !== 'string') return null;
+    let text = stripThinkingBlocks(rawText);
+    if (!text) return null;
+
+    const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+    if (fenceMatch) {
+        text = fenceMatch[1].trim();
+    } else {
+        const unclosedFence = /```(?:json)?\s*([\s\S]+)$/i.exec(text);
+        if (unclosedFence) text = unclosedFence[1].trim();
+    }
+
+    const isPlainDelta = (val) => Boolean(
+        val && typeof val === 'object' && !Array.isArray(val) &&
+        !Object.keys(val).some(key => !key.trim())
+    );
+
+    const direct = tryParseJson(text);
+    if (direct.ok && isPlainDelta(direct.value)) return direct.value;
+
+    const firstBrace = text.indexOf('{');
+    if (firstBrace < 0) return null;
+
+    const subText = text.slice(firstBrace);
+    const subDirect = tryParseJson(subText);
+    if (subDirect.ok && isPlainDelta(subDirect.value)) return subDirect.value;
+
+    const candidates = [];
+    let inString = false;
+    let escaped = false;
+    const stack = [];
+
+    for (let i = 0; i < subText.length; i++) {
+        const ch = subText[i];
+        if (inString) {
+            if (escaped) escaped = false;
+            else if (ch === '\\') escaped = true;
+            else if (ch === '"') inString = false;
+            continue;
+        }
+        if (ch === '"') {
+            inString = true;
+            continue;
+        }
+        if (ch === '{' || ch === '[') {
+            stack.push(ch);
+        } else if (ch === '}' || ch === ']') {
+            const expected = ch === '}' ? '{' : '[';
+            if (stack.length && stack[stack.length - 1] === expected) {
+                stack.pop();
+                const closing = stack.slice().reverse().map(c => (c === '{' ? '}' : ']')).join('');
+                candidates.push(subText.slice(0, i + 1) + closing);
+            }
+        }
+    }
+
+    for (let c = candidates.length - 1; c >= 0; c--) {
+        const parsed = tryParseJson(candidates[c]);
+        if (parsed.ok && isPlainDelta(parsed.value)) return parsed.value;
+    }
+    return null;
+}

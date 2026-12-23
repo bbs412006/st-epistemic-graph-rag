@@ -161,7 +161,8 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
     }
 
     const { activeFacts, links } = expandEvidenceLinks(view, evidence, local, selection, {
-        effectiveIsChitchat, sortedSeeds, usedLlmRerank, rerankRejectedIds
+        effectiveIsChitchat, sortedSeeds, usedLlmRerank, rerankRejectedIds,
+        queryVec: fused.queryVec, space: vector.space
     });
 
     // 仅对最终选中的少量活跃事实提取前 6 个稀有词项供回复落定检测复用，避免在万级主循环内排序

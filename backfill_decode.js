@@ -216,7 +216,11 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             }
             return false;
         };
+        const rawEarlier = Array.isArray(item.earlierPresent || item.earlierParticipants)
+            ? (item.earlierPresent || item.earlierParticipants)
+            : [];
         const participants = [...new Set(rawParticipants.map(normalizeRole).filter(n => n && matchesSourceRole(s.text, n, true)))];
+        const earlierParticipants = [...new Set(rawEarlier.map(normalizeRole).filter(n => n && !participants.includes(n) && matchesSourceRole(s.text, n, true)))];
         const legacyPersonaGrants = Array.isArray(item.personaGrants) && personaId
             ? item.personaGrants.filter(g => g && typeof g === 'object').map(g => ({ ...g, npcId: g.npcId || personaId, _fromPersonaGrants: true }))
             : [];
@@ -224,12 +228,13 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const rejectedFactIds = new Set();
         const grants = [];
         const grantFacts = new Map(facts.map(f => [f.id, f]));
-        const verifyGrant = npcGrantVerifier(s.text, graph, participants);
+        const verifyGrant = npcGrantVerifier(s.text, graph, [...participants, ...earlierParticipants]);
         let skippedGrants = 0;
         const rejectGrant = key => {
             if (ids.has(key)) rejectedFactIds.add(ids.get(key));
             skippedGrants++;
         };
+        const REMOTE_COMM_RE = /电话|致电|通话|来电|接听|拨打|拨通|挂断|听筒|那头|语音|短讯|短信|私信|微信|消息|发信|发函|邮件|传音|连线|视频通话/;
         for (const rawGrant of allGrants) {
             const grantFactKey = normalizeLocalFactId(rawGrant?.factId);
             const grantNpc = normalizeRole(rawGrant?.npcId);
@@ -273,7 +278,9 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 warnings.push(`source ${i}: skipped ${g.sourceType} grant for ${g.npcId} (missing teller or distortedContent)`);
                 continue;
             }
-            if (['WITNESS', 'ACTOR'].includes(g.sourceType) && !participants.includes(g.npcId)) {
+            const inPresence = participants.includes(g.npcId) || earlierParticipants.includes(g.npcId);
+            const isRemoteActor = g.sourceType === 'ACTOR' && (g.remote === true || REMOTE_COMM_RE.test(fact?.content || '') || REMOTE_COMM_RE.test(g.quote || ''));
+            if (['WITNESS', 'ACTOR'].includes(g.sourceType) && !inPresence && !isRemoteActor) {
                 if (rawGrant._fromPersonaGrants && g.npcId === personaId && matchesSourceRole(s.text, personaId, true)) {
                     participants.push(personaId);
                 } else {
@@ -300,6 +307,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 ...(learnedAtMsg >= factFloors.get(grantFactKey) && { learnedAtMsg }),
                 sourceType: g.sourceType,
                 sourceNpc: g.sourceNpc,
+                ...(g.remote === true ? { remote: true } : {}),
                 distortedContent: ['HEARSAY', 'RUMOR_FALSE', 'INFERRED'].includes(g.sourceType) ? g.distortedContent : null,
                 noticedCue: g.noticedCue && quoteMatches(g.quote, g.noticedCue) ? g.noticedCue : '',
                 basisFactIds: basisFactIds.filter(Boolean),
@@ -335,6 +343,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 ...(itemTime ? { timestamp: itemTime } : {}),
                 ...(presetCalendar && { presetCalendar: true }),
                 participants,
+                ...(earlierParticipants.length ? { earlierParticipants } : {}),
                 ...(Array.isArray(item.trackedNpcs) && {trackedNpcs:[...new Set(item.trackedNpcs.map(normalizeRole).filter(n=>n && matchesSourceRole(s.text, n, true)))]}),
                 backfill: {
                     stamp: s.stamp,

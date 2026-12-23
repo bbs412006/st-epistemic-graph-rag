@@ -78,7 +78,7 @@ const decoded = decodeBatch(raw, batch)[0];
 assert.equal(decoded.epistemicGrants.length, 2, 'only quote-backed participant and hearsay grants survive');
 assert.equal(decoded.skipped, 3, 'unsupported attribution, missing source attribution and unsupported types are counted');
 assert.throws(() => decodeBatch(JSON.stringify({ items: [{ source: 0, participants: [], grants: [], facts: [{ id: 'bad', content: 'invented', quote: 'not present' }] }] }), batch), /引文/);
-assert.match(extractionRules, /Never invent abilities, observations or attribution/);
+assert.match(extractionRules, /绝不编造姓名、能力、观察或归属/);
 
 const coverage = makeGraph();
 addVerifiedReceipt(coverage, batch[0]);
@@ -168,7 +168,7 @@ assert.throws(() => decodeBatch(JSON.stringify({
 
 // v0.8.3: JSON tolerance, refusal detection, and Unicode escape helpers
 {
-    assert.ok(extractionRules.includes('STRUCTURED CONTINUITY ARCHIVE TASK'));
+    assert.ok(extractionRules.includes('[结构化剧情记忆归档任务]'));
 
     // 1. sanitizeJsonStringControls handles raw newlines/tabs inside JSON strings
     const rawNewlineJson = '{\n  "items": [{"source": 0, "facts": [{"id": "a", "content": "第一行\n第二行\t缩进", "quote": "q"}], "participants": [], "grants": []}]\n}';

@@ -149,7 +149,7 @@ export function selectRecallSeeds(view, evidence, vector, local, fused) {
         const b = c.scoreBreakdown || {};
         if (b.focusedPath || b.identityBoost || b.reunionBoost || b.learnedTriggerHit || (b.turnBoost || 0) > 0 || (b.referenceBoost || 0) > 0 ||
             (b.threadBoost || 0) > 0 || (b.anchorBoost || 0) > 0 || (b.pathBoost || 0) > 0 ||
-            (b.episodeBoost || 0) > 0) return true;
+            (b.episodeBoost || 0) > 0 || (b.timeBoost || 0) > 0) return true;
         const vEntry = visible.get(c.factId);
         const lexRel = (b.topicLexical || 0) > 0 ? b.topicLexical : (b.lexical || 0);
         const vecRel = (vectorComparisons > 0 && b.hasRealVector === true) ? Math.max(0, b.vector || 0) : 0;

@@ -65,18 +65,26 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
         ? graph.expandParticipants(rawParticipants, knownContextNpcs.length ? knownContextNpcs : null)
         : event.participants;
 
+    const rawEarlier = event.earlierPresent || event.earlierParticipants;
+    const expandedEarlier = Array.isArray(rawEarlier)
+        ? graph.expandParticipants(rawEarlier, knownContextNpcs.length ? knownContextNpcs : null)
+            .filter(p => typeof p === 'string' && p.trim() && !graph.findExcludedNpc?.(p))
+        : [];
+
     const coveredPairFloors = Array.isArray(event.coveredPairFloors)
         ? [...new Set(event.coveredPairFloors.filter(idx => Number.isInteger(idx) && idx >= 0))].sort((a, b) => a - b)
         : null;
     const eventRecord = {
         ...event,
         participants: expandedParticipants,
+        ...(expandedEarlier.length ? { earlierParticipants: [...new Set(expandedEarlier)] } : {}),
         floorStamp: event.floorStamp ?? null,
         userMsgPresent: Array.isArray(event.userMsgPresent)
             ? graph.expandParticipants(event.userMsgPresent, expandedParticipants)
             : null,
         ...(coveredPairFloors ? { coveredPairFloors } : {})
     };
+    delete eventRecord.earlierPresent;
     // One atomic write and one floor receipt, but each completed Continue
     // scene retains its own time, location and witnesses. The final scene
     // owns the receipt and is the starting point for the next reply.
@@ -181,6 +189,8 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
         // Never take author fields from the inline model payload.
         const edit = options.retainedAuthorEdits?.get(f.id);
         const parsedRoles = parseEntityRoleAnnotations(f.entities, f.focalEntities, f.secondaryEntities);
+        const allowConsolidation = options?.allowConsolidationFields === true;
+        const isEpisode = allowConsolidation ? Boolean(f.isEpisode) : false;
         const factRecord = {
             id: f.id,
             shortId,
@@ -200,13 +210,19 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
             supersededBy: f.supersededBy || null,
             supersedesFactId,
             isSecret: Boolean(f.isSecret),
-            isCore: Boolean(f.isCore || f.core || f.importance === 'core'),
+            isCore: isEpisode ? false : Boolean(f.isCore || f.core || f.importance === 'core'),
             ...narratorFields(edit),
             ...(f.authorTags === true ? { authorTags: true } : {}),
             subtle: f.subtle === true,
             inferenceTarget: f.inferenceTarget === true,
             requiresAbilities: reqAbilities,
             ...normalizeNarrativeFields(f),
+            ...(allowConsolidation && isEpisode ? { isEpisode: true } : {}),
+            ...(allowConsolidation && Array.isArray(f.childFactIds) ? { childFactIds: [...f.childFactIds] } : {}),
+            ...(allowConsolidation && Array.isArray(f.floorRange) && f.floorRange.length >= 2 ? { floorRange: [Number(f.floorRange[0]), Number(f.floorRange[1])] } : {}),
+            ...(allowConsolidation && typeof f.timeRangeLabel === 'string' && f.timeRangeLabel ? { timeRangeLabel: f.timeRangeLabel } : {}),
+            ...(allowConsolidation && typeof f.consolidatedInto === 'string' && f.consolidatedInto.trim() ? { consolidatedInto: f.consolidatedInto.trim() } : {}),
+            ...(allowConsolidation && Number.isInteger(f.createdAtMsgId) ? { createdAtMsgId: f.createdAtMsgId } : {}),
             embedding: vec,
             embeddingSpace: vec ? embeddingSpace : null
         };

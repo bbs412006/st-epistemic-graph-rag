@@ -19,11 +19,39 @@ export class EmbeddingService {
         this._shapeRevision = 0;
         this._retryAt = 0;
         this.rateRevision = 0;
+        this._rateLimitPaceMs = 0;
+        this._lastRequestAt = 0;
+        this._cleanBatchesAfter429 = 0;
+        this._sleep = typeof options.sleep === 'function' ? options.sleep : null;
         this._queries = new Map();
         this._latencies = [];
         this._foreground = new Set();
         this._requests = new Set();
         this.lastFailure = null;
+    }
+
+    get rateLimitPaceMs() { return this._rateLimitPaceMs; }
+
+    async _paceWait(ms, signal) {
+        if (ms <= 0) return;
+        if (signal?.aborted) throw Object.assign(new Error('已停止向量请求'), { name: 'AbortError' });
+        if (this._sleep) {
+            await this._sleep(ms, signal);
+            if (signal?.aborted) throw Object.assign(new Error('已停止向量请求'), { name: 'AbortError' });
+            return;
+        }
+        await new Promise((resolve, reject) => {
+            const onAbort = () => {
+                clearTimeout(timer);
+                reject(Object.assign(new Error('已停止向量请求'), { name: 'AbortError' }));
+            };
+            const timer = setTimeout(() => {
+                signal?.removeEventListener('abort', onAbort);
+                resolve();
+            }, ms);
+            timer.unref?.();
+            signal?.addEventListener('abort', onAbort, { once: true });
+        });
     }
 
     // Also invalidate A → B → A saves while the first A request is in flight.
@@ -32,6 +60,9 @@ export class EmbeddingService {
         this.revision++;
         this.dimension = 0;
         this._retryAt = 0;
+        this._rateLimitPaceMs = 0;
+        this._lastRequestAt = 0;
+        this._cleanBatchesAfter429 = 0;
         this.lastFailure = null;
         this._queries.clear();
         this._latencies.length = 0;
@@ -247,8 +278,23 @@ export class EmbeddingService {
         const request = async chunk => {
             if (maintenance && this.foregroundBusy) await this.yieldToQueries(controller.signal);
             check();
+            if (this._rateLimitPaceMs > 0 && this._lastRequestAt > 0) {
+                const gap = this._rateLimitPaceMs - (Date.now() - this._lastRequestAt);
+                if (gap > 0) {
+                    await this._paceWait(gap, controller.signal);
+                    check();
+                }
+            }
+            this._lastRequestAt = Date.now();
             const rows = await requestEmbeddings(config,chunk,undefined,controller.signal);
             check();
+            if (this._rateLimitPaceMs > 0) {
+                this._cleanBatchesAfter429++;
+                if (this._cleanBatchesAfter429 >= 4) {
+                    this._cleanBatchesAfter429 = 0;
+                    this._rateLimitPaceMs = this._rateLimitPaceMs <= 600 ? 0 : Math.floor(this._rateLimitPaceMs / 2);
+                }
+            }
             return rows;
         };
         try {
@@ -296,6 +342,9 @@ export class EmbeddingService {
             if (err?.status === 429) {
                 this.rateRevision++;
                 if (err.retryAfterMs > 0) this._retryAt = Date.now() + err.retryAfterMs;
+                this._rateLimitPaceMs = Math.min(5000, Math.max(1200, (this._rateLimitPaceMs || 600) * 2));
+                this._cleanBatchesAfter429 = 0;
+                this._lastRequestAt = Date.now();
             }
             const status = Number.isInteger(err?.status) ? err.status : 0;
             const kind = status === 429

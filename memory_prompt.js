@@ -4,7 +4,7 @@ import { filterSceneEvidence, groupSceneEvidence } from './recall_scene.js';
 import { selectSpeakerBudget, selectSceneBudget } from './memory_budget.js';
 import { queryForRecipient } from './recall_pipeline.js';
 import { normalizeRecallV2Options } from './recall_signals.js';
-import { addMemoryReminder, compareFactsChronologically, escapeXmlCloseTags, focusFact, focusPromise, formatChronologicalLabel, questionGuard } from './graph_primitives.js';
+import { addMemoryReminder, compareFactsChronologically, escapeXmlCloseTags, focusFact, focusPromise, formatChronologicalLabel, formatRelativeTimeOffset, parseStoryDayKey, questionGuard } from './graph_primitives.js';
 import { threadHint } from './narrative_threads.js';
 import { selectSubjectiveRelations } from './epistemic_feedback.js';
 import { selectRelevantNpcChapters } from './chapter_consolidation.js';
@@ -145,15 +145,15 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     const guard = !tightBudget && questionGuard(queryContext?.queryText, sortedActive);
     const footer = (compactRules || tightBudget
         ? [
-            `【知情锚定】：${escapeXmlCloseTags(resolvedNpc)} 从亲历和最后所知接着行动。传闻保留出处，推测只凭本人可见的端倪。离场期间的变化要有新证据。自然回应，不背诵记录、编号或规则。`,
+            `【知情锚定】：${escapeXmlCloseTags(resolvedNpc)} 按最后所知接戏；传闻留出处、离场变化需新证据，自然回应不报编号或规则。`,
             ...(guard ? [guard] : []),
             `</epistemic_long_term_memory>`
         ]
         : [
             `【双界认知边界铁律】：`,
-            `1. 延续刚才的动作、物件去向和未了约定。熟悉的日常细节可以自然带过，无需复述记忆。`,
-            `2. 凡未出现在上述认知子图及本人亲历上下文中的他人私密行动、暗格口令或不在场事件，${escapeXmlCloseTags(resolvedNpc)} 一律不知情；严禁凭世界书、全局归档或他人视角脑补泄密；若全局概要与本块冲突，以本块为准。`,
-            `3. 重逢时从上次亲历和最后所知接起。传闻保留出处，猜测只凭本人可见的端倪，有新证据再改口。让记忆落在言行中，勿报出楼层、编号或解释规则。`,
+            `1. 延续刚才的动作、物件去向与未了约定；常规细节自然带过。`,
+            `2. 凡未出现在上述子图及本人亲历上下文中的他人私事、暗格口令或不在场事件，${escapeXmlCloseTags(resolvedNpc)} 一律不知情；严禁凭世界书、全局概要或他人视角泄密（冲突时以本块为准）。`,
+            `3. 按最后所知接戏，传闻保留出处、猜测只凭眼前线索，有新证据再改口；让记忆自然落在言行中，勿报楼层、编号或解释规则。`,
             ...(guard ? [guard] : []),
             `</epistemic_long_term_memory>`
         ]).join('\n');
@@ -203,6 +203,8 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
         }
     }
     let lastEmittedEpId = '';
+    let drillBudgetUsed = 0;
+    const MAX_DRILL_BUDGET = 320;
     for (const [i, entry] of picked.entries()) {
         const {item} = entry;
         if (epCounts.get(item.episodeId) >= 2 && item.episodeId !== lastEmittedEpId) {
@@ -218,6 +220,17 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
         outFocusLines?.push(focusFact(graph, line, [resolvedNpc], item, threadHint(item)));
         if (Array.isArray(outEmittedFacts)) {
             outEmittedFacts.push({factId: item.factId, entities: item.entities, rareTerms: item.rareTerms});
+        }
+        if (Array.isArray(item.drilledDetails) && item.drilledDetails.length > 0) {
+            for (const dc of item.drilledDetails) {
+                const dShortId = dc.shortId || dc.factId;
+                const dLine = escapeXmlCloseTags(`  ↳ [细节补充 · 第${dc.messageId}楼 | id=${dShortId}] ${dc.effectiveText}`);
+                if (drillBudgetUsed + dLine.length <= MAX_DRILL_BUDGET && used + dLine.length + 1 <= budget) {
+                    selectedActive.push(dLine);
+                    used += dLine.length + 1;
+                    drillBudgetUsed += dLine.length + 1;
+                }
+            }
         }
     }
 
@@ -418,15 +431,23 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
     const currentFloor = Number.isInteger(graph.timeAnchor?.currentFloor) ? graph.timeAnchor.currentFloor : null;
     const rOpts = normalizeRecallV2Options(recallOptions ?? graph.recallOptions);
 
-    const formatSharedLine = ({ factId, holders, sample, isCore, fact, edge, threadLabel }) => {
+    const isSharedLimited = ({ holders, fact }) => holders.size < npcs.length || observedPresent.some(id => !holders.has(id)) ||
+        Boolean(fact?.isSecret || fact?.subtle || fact?.requiresAbilities?.length || fact?.inferenceTarget);
+    const formatSharedLine = (se) => {
+        const { factId, holders, sample, isCore, fact, edge, threadLabel } = se;
         const shortId = sample.shortId || fact?.shortId || factId;
         const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor, presetCalendar);
         const names = [...holders].join('、');
         const coreMark = isCore ? '⭐ ' : '';
         const line = escapeXmlCloseTags(`- ${coreMark}[${timeLabel} | ${names} 共知${threadLabel} | id=${shortId}] ${sample.effectiveText}`);
-        const limited = holders.size < npcs.length || observedPresent.some(id => !holders.has(id)) ||
-            fact.isSecret || fact.subtle || fact.requiresAbilities?.length || fact.inferenceTarget;
+        const limited = isSharedLimited(se);
         return limited ? `<private_memory of="${escapeXmlCloseTags(names)}">\n${line}\n</private_memory>` : line;
+    };
+    const formatPrivateAttribution = (item, edge) => {
+        const source = { HEARSAY: '转述', RUMOR_FALSE: '未经证实的传闻', INFERRED: '推测',
+            ACTOR: item.conflictRumor && '亲身经历', WITNESS: item.conflictRumor && '亲眼目击' }[item.sourceType];
+        const from = ['HEARSAY', 'RUMOR_FALSE'].includes(item.sourceType) && edge?.sourceNpc;
+        return source ? ' | ' + source + (from ? '（来自' + from + '）' : '') : '';
     };
     const formatPrivateLine = ({ factId, item, isCore, fact, edge }) => {
         const shortId = item.shortId || fact?.shortId || factId;
@@ -435,10 +456,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         const tomNote = (rOpts.theoryOfMind && item.injectSecondOrder && Array.isArray(item.secondOrderAware) && item.secondOrderAware.length)
             ? `（${item.secondOrderAware.slice(0, 2).map(a => a.label).join('；')}）`
             : '';
-        const source = { HEARSAY: '转述', RUMOR_FALSE: '未经证实的传闻', INFERRED: '推测',
-            ACTOR: item.conflictRumor && '亲身经历', WITNESS: item.conflictRumor && '亲眼目击' }[item.sourceType];
-        const from = ['HEARSAY', 'RUMOR_FALSE'].includes(item.sourceType) && edge?.sourceNpc;
-        const attribution = source ? ' | ' + source + (from ? '（来自' + from + '）' : '') : '';
+        const attribution = formatPrivateAttribution(item, edge);
         const rumor = item.conflictRumor;
         const conflict = rumor?.distortedContent
             ? `（另有来自${rumor.sourceNpc || '他人'}的冲突传言：“${rumor.distortedContent}”，未核实）` : '';
@@ -470,11 +488,146 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
     ].join('\n');
     let budget = Math.max(0, maxPromptChars - header.length - footer.length - 16);
 
-    // 阶段 A：共知事实 + 私有事实 + 私有补充区块（内在底细/约定/关系/结晶）全部在同一 budget 池内按优先级竞争
+    // 群像超预算行合并：仅当原始候选总字符超出 budget 时，将同日同地点且权限完全一致的相邻原子事实紧凑合并
     const SHARED_HEADER = '【同场角色共有事实（按发生先后从早到晚排列）】：';
+    const compareSceneEntries = (a, b) => (Number(Boolean(b.isCore)) - Number(Boolean(a.isCore))) || compareFactsChronologically(a, b);
+    const estimateRawCost = () => {
+        let total = 0;
+        const opened = new Set();
+        const add = (key, overhead, len) => {
+            if (!opened.has(key)) { opened.add(key); total += overhead; }
+            total += len + 1;
+        };
+        for (const se of sharedEntries) add('__shared__', SHARED_HEADER.length + 2, formatSharedLine(se).length);
+        for (const [npc, entries] of privateEntriesByNpc) {
+            const ov = `<private_memory of="${escapeXmlCloseTags(npc)}">`.length + `</private_memory>`.length + 3;
+            for (const pe of entries) add(npc, ov, formatPrivateLine(pe).length);
+        }
+        for (const [npc, suppItems] of rawPrivateSuppByNpc) {
+            const ov = `<private_memory of="${escapeXmlCloseTags(npc)}">`.length + `</private_memory>`.length + 3;
+            for (const si of suppItems) add(npc, ov, si.line.length);
+        }
+        return total;
+    };
+    const sceneLocFor = (fact) => (fact?.eventId && graph.events.get(fact.eventId)?.location || '').trim();
+    const clusterDayKey = (fact) => {
+        const rawTs = typeof fact?.timestamp === 'string' ? fact.timestamp.trim() : '';
+        const cur = parseStoryDayKey(currentStoryTime);
+        const dk = parseStoryDayKey(rawTs, cur?.kind === 'gregorian' ? cur.year : null);
+        if (dk) return dk.kind === 'day' ? `d:${dk.day}` : (dk.epochDays != null ? `e:${dk.epochDays}` : '');
+        return rawTs && !/^第\d+楼$/.test(rawTs) ? `t:${rawTs}` : '';
+    };
+    const formatClusterTime = (members) => {
+        const first = members[0];
+        const last = members[members.length - 1];
+        const minFloor = Number.isInteger(first.fact?.messageId) ? first.fact.messageId : null;
+        const maxFloor = Number.isInteger(last.fact?.messageId) ? last.fact.messageId : minFloor;
+        let label = first.item?.sourceType === 'RUMOR_FALSE'
+            ? '未经核实'
+            : formatChronologicalLabel(first.fact, first.edge, currentStoryTime, currentFloor, presetCalendar);
+        if (minFloor !== null && maxFloor !== null && maxFloor > minFloor) {
+            label = label.replace(`第${minFloor}楼`, `第${minFloor}-${maxFloor}楼`);
+        }
+        return label;
+    };
+    const clusterSceneGroup = (entries, mode, maxClusterLineLen) => {
+        if (!Array.isArray(entries) || entries.length < 2 || maxClusterLineLen < 80) return entries.map(e => ({ entry: e, line: mode === 'shared' ? formatSharedLine(e) : formatPrivateLine(e) }));
+        const sorted = [...entries].sort(compareSceneEntries);
+        const clusterMeta = (e) => {
+            const fact = e.fact;
+            if (!fact || e.isCore || fact.isEpisode || e.drilledDetails?.length) return null;
+            const loc = sceneLocFor(fact);
+            const placeKey = loc || (fact.eventId ? `ev:${fact.eventId}` : '');
+            if (!placeKey) return null;
+            const dayKey = clusterDayKey(fact);
+            if (mode === 'shared') {
+                if (e.threadLabel || fact.isSecret || fact.subtle || fact.requiresAbilities?.length || fact.inferenceTarget) return null;
+                return {
+                    key: `${dayKey}|${placeKey}|${[...e.holders].sort().join('\x00')}|${isSharedLimited(e) ? 1 : 0}`,
+                    dayKey, loc, eventId: fact.eventId || '', floor: Number.isInteger(fact.messageId) ? fact.messageId : null
+                };
+            }
+            const item = e.item;
+            if (!item || item.conflictRumor || threadHint(item) ||
+                (rOpts.theoryOfMind && item.injectSecondOrder && Array.isArray(item.secondOrderAware) && item.secondOrderAware.length)) return null;
+            const learnedAt = e.edge?.learnedAtMsg ?? fact.messageId;
+            if (Number.isInteger(learnedAt) && Number.isInteger(fact.messageId) && learnedAt !== fact.messageId) return null;
+            return {
+                key: `${dayKey}|${placeKey}|${item.sourceType || ''}|${e.edge?.sourceNpc || item.sourceNpc || ''}`,
+                dayKey, loc, eventId: fact.eventId || '', floor: Number.isInteger(fact.messageId) ? fact.messageId : null
+            };
+        };
+        const buildClusterLine = (members, loc) => {
+            const first = members[0];
+            const timeLabel = formatClusterTime(members);
+            const locTag = loc ? ` · ${loc}` : '';
+            if (mode === 'shared') {
+                const names = [...first.holders].join('、');
+                const body = members.map(m => `${m.sample.effectiveText}（id=${m.sample.shortId || m.fact?.shortId || m.factId}）`).join('；');
+                const line = escapeXmlCloseTags(`- [${timeLabel}${locTag} | ${names} 共知] ${body}`);
+                return isSharedLimited(first)
+                    ? `<private_memory of="${escapeXmlCloseTags(names)}">\n${line}\n</private_memory>`
+                    : line;
+            }
+            const attribution = formatPrivateAttribution(first.item, first.edge);
+            const body = members.map(m => `${m.item.effectiveText}（id=${m.item.shortId || m.fact?.shortId || m.factId}）`).join('；');
+            return escapeXmlCloseTags(`- [${timeLabel}${locTag}${attribution}] ${body}`);
+        };
+        const out = [];
+        let i = 0;
+        while (i < sorted.length) {
+            const first = sorted[i];
+            const m0 = clusterMeta(first);
+            if (!m0) {
+                out.push({ entry: first, line: mode === 'shared' ? formatSharedLine(first) : formatPrivateLine(first) });
+                i++;
+                continue;
+            }
+            const members = [first];
+            let lastFloor = m0.floor;
+            let j = i + 1;
+            while (j < sorted.length && members.length < 4) {
+                const nxt = sorted[j];
+                const mj = clusterMeta(nxt);
+                if (!mj || mj.key !== m0.key) break;
+                if (!m0.dayKey && (!m0.eventId || mj.eventId !== m0.eventId)) break;
+                if (lastFloor !== null && mj.floor !== null && Math.abs(mj.floor - lastFloor) > 8) break;
+                const candidateMembers = [...members, nxt];
+                if (buildClusterLine(candidateMembers, m0.loc).length > maxClusterLineLen) break;
+                members.push(nxt);
+                lastFloor = mj.floor ?? lastFloor;
+                j++;
+            }
+            if (members.length >= 2) {
+                const clusteredLine = buildClusterLine(members, m0.loc);
+                const maxScore = Math.max(...members.map(m => Number(m.score) || 0));
+                const hasFocus = members.some(m => m.hasFocus);
+                out.push({
+                    entry: {
+                        ...first,
+                        score: maxScore,
+                        hasFocus,
+                        members
+                    },
+                    line: clusteredLine
+                });
+            } else {
+                out.push({ entry: first, line: mode === 'shared' ? formatSharedLine(first) : formatPrivateLine(first) });
+            }
+            i = j;
+        }
+        return out;
+    };
+
+    const shouldCluster = estimateRawCost() > budget && budget >= 180;
+    const maxClusterLineLen = Math.min(360, Math.max(120, Math.floor(budget * 0.45)));
+    const formattedShared = shouldCluster
+        ? clusterSceneGroup(sharedEntries, 'shared', maxClusterLineLen)
+        : sharedEntries.map(se => ({ entry: se, line: formatSharedLine(se) }));
+
+    // 阶段 A：共知事实 + 私有事实 + 私有补充区块（内在底细/约定/关系/结晶）全部在同一 budget 池内按优先级竞争
     const budgetCandidates = [];
-    for (const se of sharedEntries) {
-        const line = formatSharedLine(se);
+    for (const { entry: se, line } of formattedShared) {
         budgetCandidates.push({
             kind: 'shared',
             sectionKey: '__shared__',
@@ -488,8 +641,10 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         const tagOpen = `<private_memory of="${escapeXmlCloseTags(npc)}">`;
         const tagClose = `</private_memory>`;
         const wrapperOverhead = tagOpen.length + tagClose.length + 3;
-        for (const pe of entries) {
-            const line = formatPrivateLine(pe);
+        const formattedPriv = shouldCluster
+            ? clusterSceneGroup(entries, 'private', maxClusterLineLen)
+            : entries.map(pe => ({ entry: pe, line: formatPrivateLine(pe) }));
+        for (const { entry: pe, line } of formattedPriv) {
             budgetCandidates.push({
                 kind: 'private',
                 sectionKey: npc,
@@ -531,7 +686,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
     for (const cand of pickedCandidates) {
         if (cand.kind === 'shared') {
             selectedShared.push({ ...cand.entry, line: cand.line });
-            selectedSharedSet.add(cand.entry);
+            for (const m of (cand.entry.members || [cand.entry])) selectedSharedSet.add(m);
         } else if (cand.kind === 'private_supp') {
             if (cand.reminder) {
                 options.outCommitmentReminders?.push(cand.reminder);
@@ -542,12 +697,11 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         } else {
             if (!selectedPrivateByNpc.has(cand.npc)) selectedPrivateByNpc.set(cand.npc, []);
             selectedPrivateByNpc.get(cand.npc).push({ ...cand.entry, line: cand.line });
-            selectedPrivateSet.add(cand.entry);
+            for (const m of (cand.entry.members || [cand.entry])) selectedPrivateSet.add(m);
         }
     }
 
-    // 阶段 B：对最终入选的共知与私有记忆分别按「核心置顶 → 时间从早到晚」排版输出
-    const compareSceneEntries = (a, b) => (Number(Boolean(b.isCore)) - Number(Boolean(a.isCore))) || compareFactsChronologically(a, b);
+    // 阶段 B：对最终入选的共知与私有记忆分别按「核心置顶 → 时间从早到晚」排版输出，并按需附加折叠大事件的精准下钻细节
     const bodyParts = [];
     const emittedTracker = outInjectedByNpc instanceof Map ? new Map() : null;
     const recordEmitted = (npcId, item) => {
@@ -558,18 +712,52 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             m.set(item.factId, { factId: item.factId, entities: item.entities, rareTerms: item.rareTerms });
         }
     };
+    const MAX_SCENE_DRILL_BUDGET = 320;
+    let sceneDrillUsed = 0;
+    const collectDrillLines = (details) => {
+        if (!Array.isArray(details) || !details.length) return [];
+        const lines = [];
+        for (const dc of details) {
+            const dShortId = dc.shortId || dc.factId;
+            const dLine = escapeXmlCloseTags(`  ↳ [细节补充 · 第${dc.messageId}楼 | id=${dShortId}] ${dc.effectiveText}`);
+            if (sceneDrillUsed + dLine.length + 1 <= MAX_SCENE_DRILL_BUDGET && budget >= dLine.length + 1) {
+                lines.push(dLine);
+                sceneDrillUsed += dLine.length + 1;
+                budget -= dLine.length + 1;
+            }
+        }
+        return lines;
+    };
 
     if (selectedShared.length) {
         selectedShared.sort(compareSceneEntries);
-        bodyParts.push([SHARED_HEADER, ...selectedShared.map(s => s.line)].join('\n'));
+        const sharedLines = [];
+        for (const se of selectedShared) {
+            const dLines = collectDrillLines(se.drilledDetails);
+            if (dLines.length) {
+                if (se.line.endsWith('\n</private_memory>')) {
+                    const idx = se.line.lastIndexOf('\n</private_memory>');
+                    sharedLines.push(`${se.line.slice(0, idx)}\n${dLines.join('\n')}${se.line.slice(idx)}`);
+                } else {
+                    sharedLines.push(`${se.line}\n${dLines.join('\n')}`);
+                }
+            } else {
+                sharedLines.push(se.line);
+            }
+        }
+        bodyParts.push([SHARED_HEADER, ...sharedLines].join('\n'));
         if (options.outFocusLines) for (const se of selectedShared) {
-            const line = se.line.startsWith('<private_memory ') ? se.line.slice(se.line.indexOf('\n') + 1, se.line.lastIndexOf('\n')) : se.line;
-            options.outFocusLines.push(focusFact(graph, line, [...se.holders], se.sample, se.threadLabel));
+            const innerLine = se.line.startsWith('<private_memory ') ? se.line.slice(se.line.indexOf('\n') + 1, se.line.lastIndexOf('\n')) : se.line;
+            for (const m of (se.members || [se])) {
+                options.outFocusLines.push(focusFact(graph, se.members ? formatSharedLine(m).replace(/^<private_memory [^>]*>\n|\n<\/private_memory>$/g, '') : innerLine, [...m.holders], m.sample, m.threadLabel));
+            }
         }
         if (emittedTracker) {
             for (const se of selectedShared) {
-                const holderItems = factHolders.get(se.factId)?.items;
-                for (const h of se.holders) recordEmitted(h, holderItems?.get(h) || se.sample);
+                for (const m of (se.members || [se])) {
+                    const holderItems = factHolders.get(m.factId)?.items;
+                    for (const h of m.holders) recordEmitted(h, holderItems?.get(h) || m.sample);
+                }
             }
         }
     }
@@ -585,16 +773,22 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         picked.sort(compareSceneEntries);
         const tagOpen = `<private_memory of="${escapeXmlCloseTags(npc)}">`;
         const tagClose = `</private_memory>`;
-        const lines = [
-            ...pickedSupp.map(s => s.line),
-            ...picked.map(p => p.line)
-        ];
+        const lines = [...pickedSupp.map(s => s.line)];
+        for (const p of picked) {
+            lines.push(p.line);
+            const dLines = collectDrillLines(p.drilledDetails);
+            if (dLines.length) lines.push(...dLines);
+        }
         bodyParts.push(`${tagOpen}\n${lines.join('\n')}\n${tagClose}`);
         if (options.outFocusLines) for (const p of picked) {
-            options.outFocusLines.push(focusFact(graph, p.line, [npc], p.item, threadHint(p.item)));
+            for (const m of (p.members || [p])) {
+                options.outFocusLines.push(focusFact(graph, p.members ? formatPrivateLine(m) : p.line, [npc], m.item, threadHint(m.item)));
+            }
         }
         if (emittedTracker) {
-            for (const p of picked) recordEmitted(npc, p.item);
+            for (const p of picked) {
+                for (const m of (p.members || [p])) recordEmitted(npc, m.item);
+            }
         }
     }
 

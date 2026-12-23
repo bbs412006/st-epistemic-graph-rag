@@ -66,11 +66,11 @@ export function filterSceneEvidence({ graph, rawByNpc, queries, currentMsgId, np
         };
 
         for (const it of list) {
-            if (!it?.scoreBreakdown || it.isCore || it.isRecentSpine) {
+            if (!it?.scoreBreakdown || it.isCore || it.isRecentSpine || it.isEpisodeAnchor || it.isParentPulled || it.drilledDetails?.length) {
                 registerKept(it);
                 continue;
             }
-            if (it.scoreBreakdown.focusedPath || it.scoreBreakdown.identityBoost || it.scoreBreakdown.reunionBoost) {
+            if (it.scoreBreakdown.focusedPath || it.scoreBreakdown.identityBoost || it.scoreBreakdown.reunionBoost || (it.scoreBreakdown.timeBoost || 0) > 0) {
                 registerKept(it);
                 continue;
             }
@@ -267,11 +267,63 @@ export function groupSceneEvidence({ graph, filteredByNpc, currentMsgId, focusSe
                 const maxScore = Math.max(...group.map(n => Number(items.get(n)?.score) || 0));
                 const hasFocus = group.some(n => focusSet.has(n));
                 const isCore = group.some(n => Boolean(items.get(n)?.isCore));
+                const sharedDetails = [];
+                const seenDetailIds = new Set();
+                for (const hNpc of group) {
+                    const it = items.get(hNpc);
+                    if (!Array.isArray(it?.drilledDetails)) continue;
+                    for (const dc of it.drilledDetails) {
+                        if (!dc?.factId || seenDetailIds.has(dc.factId)) continue;
+                        seenDetailIds.add(dc.factId);
+                        const childFact = graph.facts.get(dc.factId);
+                        let allHoldersSafe = Boolean(childFact && !graph.isFactSourceDeleted?.(childFact));
+                        if (allHoldersSafe) {
+                            for (const checkNpc of group) {
+                                const hEdge = graph._evidenceAt(checkNpc, dc.factId, currentMsgId);
+                                if (!hEdge || hEdge.distortedContent || hEdge.conflictRumor ||
+                                    !['ACTOR', 'WITNESS'].includes(hEdge.sourceType) ||
+                                    (hEdge.learnedAtMsg ?? childFact.messageId ?? 0) > currentMsgId) {
+                                    allHoldersSafe = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (allHoldersSafe) {
+                            sharedDetails.push(dc);
+                        } else if (childFact && !graph.isFactSourceDeleted?.(childFact)) {
+                            for (const checkNpc of group) {
+                                const hEdge = graph._evidenceAt(checkNpc, dc.factId, currentMsgId);
+                                if (!hEdge || (hEdge.learnedAtMsg ?? childFact.messageId ?? 0) > currentMsgId) continue;
+                                const list = privateEntriesByNpc.get(checkNpc) || [];
+                                if (!list.some(pe => pe.factId === dc.factId)) {
+                                    pushPrivate(checkNpc, {
+                                        factId: dc.factId,
+                                        item: {
+                                            ...dc,
+                                            effectiveText: hEdge.distortedContent || childFact.content || dc.effectiveText,
+                                            sourceType: hEdge.sourceType,
+                                            sourceNpc: hEdge.sourceNpc,
+                                            confidence: hEdge.confidence,
+                                            ...(hEdge.conflictRumor && { conflictRumor: hEdge.conflictRumor })
+                                        },
+                                        fact: childFact,
+                                        edge: hEdge,
+                                        score: Number(it?.score) || 0,
+                                        isCore: Boolean(childFact.isCore),
+                                        hasFocus: focusSet.has(checkNpc)
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                sharedDetails.sort((a, b) => (a.messageId - b.messageId) || ((a.orderIndex ?? 0) - (b.orderIndex ?? 0)));
                 sharedEntries.push({
                     factId,
                     holders: new Set(group), // 保留 npcs 出现顺序（保证如 甲、丙 共知 顺序稳定）
                     threadLabel: group.every(n => threadHint(items.get(n)) === threadHint(sample)) ? threadHint(sample) : '',
                     sample,
+                    ...(sharedDetails.length ? { drilledDetails: sharedDetails } : {}),
                     fact: chronologicalFact,
                     edge: null,
                     score: maxScore,
@@ -285,6 +337,7 @@ export function groupSceneEvidence({ graph, filteredByNpc, currentMsgId, focusSe
                 pushPrivate(npc, {
                     factId,
                     item,
+                    ...(Array.isArray(item?.drilledDetails) && item.drilledDetails.length ? { drilledDetails: item.drilledDetails } : {}),
                     fact: chronologicalFact,
                     edge,
                     score: Number(item?.score) || 0,
@@ -304,6 +357,7 @@ export function groupSceneEvidence({ graph, filteredByNpc, currentMsgId, focusSe
             pushPrivate(npc, {
                 factId,
                 item,
+                ...(Array.isArray(item?.drilledDetails) && item.drilledDetails.length ? { drilledDetails: item.drilledDetails } : {}),
                 fact: chronologicalFact,
                 edge: edge || { learnedAtMsg: item.learnedAtMsg },
                 score: Number(item?.score) || 0,

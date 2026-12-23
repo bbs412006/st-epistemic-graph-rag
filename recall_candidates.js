@@ -1,8 +1,34 @@
 import { buildRecallQuerySignals, detectAnaphoraQuery, extractConceptSlots } from './recall_signals.js';
 import { visibleLexicon } from './recall_lexicon.js';
-import { words } from './graph_primitives.js';
+import { wordSegmenter, words } from './graph_primitives.js';
 import { containsLabel } from './recall_paths.js';
 import { wakeNpcThreads } from './narrative_threads.js';
+
+const SHORT_DIGIT_NOISE_RE = /^\d{1,2}$/;
+const COMPOUND_TAIL_STOPWORDS = new Set([
+    '助理', '经理', '人员', '时候', '地方', '东西', '事情', '问题',
+    '方面', '情况', '房间', '走廊', '大厅', '中心', '系统', '部门',
+    '公司', '手机', '终端', '大叔', '老板', '先生', '小姐', '女士',
+    '男人', '女人', '男孩', '女孩'
+]);
+
+export function extractCompoundTail(graphOrLabel, maybeLabel) {
+    const graph = typeof graphOrLabel === 'string' ? null : graphOrLabel;
+    const label = typeof graphOrLabel === 'string' ? graphOrLabel : maybeLabel;
+    if (typeof label !== 'string') return null;
+    const trimmed = label.trim();
+    if (trimmed.length < 4) return null;
+    const resolvedEnt = graph?.resolveNpcId?.(trimmed);
+    if (graph?.npcs?.has(trimmed) || (resolvedEnt && graph?.npcs?.has(resolvedEnt))) return null;
+    let lastSeg = null;
+    for (const part of wordSegmenter.segment(trimmed.toLowerCase())) {
+        if (!part.isWordLike) continue;
+        if (part.segment.length >= 2) lastSeg = part.segment;
+    }
+    if (!lastSeg || lastSeg === trimmed.toLowerCase()) return null;
+    if (COMPOUND_TAIL_STOPWORDS.has(lastSeg) || SHORT_DIGIT_NOISE_RE.test(lastSeg)) return null;
+    return lastSeg;
+}
 
 export function collectVisibleEvidence({
     graph, queryText, currentMsgId, queryContext, resolvedNpc, npcEdges, rOpts
@@ -14,10 +40,22 @@ export function collectVisibleEvidence({
 
     // 仅收集当前角色可见词典，防止未获知实体的词频/分词影响已知子图排序
     const visibleDictTerms = [];
+    const npcNameBlacklist = new Set();
     for (const npc of graph.npcs.values()) {
-        if (npc.id) visibleDictTerms.push(npc.id);
-        if (npc.name) visibleDictTerms.push(npc.name);
-        if (Array.isArray(npc.aliases)) visibleDictTerms.push(...npc.aliases);
+        if (npc.id) {
+            visibleDictTerms.push(npc.id);
+            npcNameBlacklist.add(npc.id.trim().toLowerCase());
+        }
+        if (npc.name) {
+            visibleDictTerms.push(npc.name);
+            npcNameBlacklist.add(npc.name.trim().toLowerCase());
+        }
+        if (Array.isArray(npc.aliases)) {
+            visibleDictTerms.push(...npc.aliases);
+            for (const al of npc.aliases) {
+                if (typeof al === 'string' && al.trim()) npcNameBlacklist.add(al.trim().toLowerCase());
+            }
+        }
     }
     for (const factId of npcEdges.keys()) {
         const fact = graph.facts.get(factId);
@@ -52,6 +90,7 @@ export function collectVisibleEvidence({
         }
 
         const entities = [];
+        const compoundTails = new Set();
         const focalFieldTerms = new Set();
         const strongFieldTerms = new Set();
         const keywordFieldTerms = new Set();
@@ -82,6 +121,17 @@ export function collectVisibleEvidence({
                 } else if (keywordSet.has(label)) {
                     keywordFieldTerms.add(term);
                 }
+                if (namedEntities.has(label) || focalSet.has(term)) {
+                    const tail = extractCompoundTail(graph, label);
+                    if (tail) {
+                        terms.add(tail);
+                        compoundTails.add(tail);
+                        if (!strongFieldTerms.has(tail) && !keywordFieldTerms.has(tail)) {
+                            secondaryFieldTerms.add(tail);
+                        }
+                        if (containsLabel(query, tail)) queryTerms.add(tail);
+                    }
+                }
             }
         }
         if (Array.isArray(edge.learnedTriggers) && edge.learnedTriggers.length) {
@@ -98,7 +148,7 @@ export function collectVisibleEvidence({
         for (const cId of concepts) {
             conceptDf.set(cId, (conceptDf.get(cId) || 0) + 1);
         }
-        visible.set(factId, { fact, edge, text, terms, entities, focalFieldTerms, strongFieldTerms, keywordFieldTerms, secondaryFieldTerms, concepts });
+        visible.set(factId, { fact, edge, text, terms, entities, compoundTails, focalFieldTerms, strongFieldTerms, keywordFieldTerms, secondaryFieldTerms, concepts });
         for (const term of terms) {
             const bucket = byTerm.get(term);
             if (bucket) bucket.push(factId);
@@ -145,6 +195,6 @@ export function collectVisibleEvidence({
     });
     const weightedTerms = querySignals.weightedTerms;
     const topicQuery = querySignals.focusText?.toLowerCase() || query;
-    return { visible, byTerm, conceptDf, query, queryTerms, supersededIds, querySignals, weightedTerms,
+    return { visible, byTerm, conceptDf, dictionary, npcNameBlacklist, query, queryTerms, supersededIds, querySignals, weightedTerms,
         topicQuery };
 }

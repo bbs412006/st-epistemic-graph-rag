@@ -338,7 +338,7 @@ function testRemainingContracts() {
     const silentMsgs = buildSilentTurnExtractionMessages({ floor: 5, assistantText: '测试正文' });
     assert.ok(silentMsgs[0].content.includes('basisFactIds') && silentMsgs[0].content.includes('noticedCue'), '#11: 静默建图提示词必须含证据字段');
     const indexSrc = runtimeSource();
-    assert.ok(indexSrc.includes('profilePatches:') && indexSrc.includes('commitments:'), '#11: 内联规则必须同步引导 v1.0 字段');
+    assert.ok(/"?profilePatches"?:/.test(indexSrc) && /"?commitments"?:/.test(indexSrc), '#11: 内联规则必须同步引导 v1.0 字段');
 
     // #7, #8, #9, #10, #12, #16, #17, #18, #27 in index.js
     assert.ok(indexSrc.includes('!markupReport.hadDelta && (bMode === \'background\' || bMode === \'hybrid\')'), '#7: background 模式有内联 delta 时不再重复后台抽取');

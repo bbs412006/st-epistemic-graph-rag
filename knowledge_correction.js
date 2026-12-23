@@ -10,6 +10,11 @@ import { reconcileRejectedPairs } from './floor_evidence.js';
 export function removeFact(graph, factId) {
     const fact = graph.resolveFactRef(factId);
     if (!fact) return false;
+    if (fact.isEpisode) {
+        graph.unconsolidateEpisode?.(fact.id);
+        return true;
+    }
+    graph.unconsolidateEpisodesTouching?.({ factIds: [fact.id] });
     updateAllBeliefs(graph, row => row.factId === fact.id ? null : row);
     forgetFeedback(graph,null,fact.id);
     retractLoreStage(graph, fact);
@@ -141,6 +146,7 @@ export function revokeKnowledge(graph, npcId, factId) {
     const fact = graph.resolveFactRef(factId);
     const id = fact?.id ?? factId;
     if (!graph.knowledgeEdges.get(npc)?.has(id)) return false;
+    graph.unconsolidateEpisodesTouching?.({ factIds: [id] });
     retractLoreStage(graph, fact, npc);
     forgetFeedback(graph,npc,id);
     const changes = graph._correctionPlan(npc, id, graph._knowledgeEntries());
