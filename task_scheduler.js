@@ -1,6 +1,6 @@
 // Dependencies are checked before admission. Do not hold a graph write lock
 // while waiting for an external stage or for a subsequent model request.
-const priorities = {graph:0,profiles:1,judge:2,chapter:2,vector:3};
+const priorities = {graph:0,profiles:1,judge:2,chapter:2,quality:2,vector:3};
 export async function dispatchTurns(batch,onIdle) {
     let picked=0;
     while (batch.queue.length) {

@@ -57,7 +57,7 @@ function roleMemoryCounts(chatId) {
         let count = 0;
         for (const [factId, edge] of edges) {
             if (!edge || edge.forgotten) continue;
-            if (graph._evidenceAt(npcId, factId)) count++;
+            if (!graph.compactedMemory(graph.facts.get(factId)) && graph._evidenceAt(npcId, factId)) count++;
         }
         counts.set(npcId, count);
     }

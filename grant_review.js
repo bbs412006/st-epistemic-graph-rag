@@ -172,7 +172,7 @@ export function missingKnowledge(graph,event,prose,facts) {
     const people=new Map([...ids].map(id=>[id,subjects(graph,id,floor)]).filter(([,names])=>names.length));
     if (!people.size) return [];
     const labels=[...people.values()].flat();
-    const candidates=facts.filter(f=>!unavailable(f) && f.eventId===event.id && f.messageId===floor);
+    const candidates=facts.filter(f=>!unavailable(f) && !graph.compactedMemory?.(f) && f.eventId===event.id && f.messageId===floor);
     if (!candidates.length) return [];
     const result=[], seen=new Set();
     const target=(fact,id,line,sourceType)=>{
@@ -224,7 +224,7 @@ export function restorePlayerKnowledge(graph,event,prose,facts,onRepair,inferred
     const floor=event.messageId,id=graph.personaIdAtFloor?.(floor);
     if (!id || !prose || !facts.length || event.backfill?.book || event.segmentIds?.length ||
         event.segmentOf || event.manual || event.partialDelta || event.sourceDeleted) return 0;
-    const eligible=facts.filter(f=>f && !blocked(graph,id,f) && !unavailable(f) &&
+    const eligible=facts.filter(f=>f && !blocked(graph,id,f) && !unavailable(f) && !graph.compactedMemory?.(f) &&
         f.eventId===event.id && f.messageId===floor && !f.evidenceIssue &&
         !event.backfill?.rejectedFactIds?.includes(f.id) && !event.rejectedPairs?.some(p=>p.factId===f.id && p.npcId===id));
     if (!eligible.length) return 0;

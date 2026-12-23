@@ -17,7 +17,7 @@ export function characterActivity(graph,id,floor) {
     const latest=new Map();
     for (const [fid] of graph.knowledgeEdges.get(id) || []) {
         const fact=graph.facts.get(fid);
-        if (!fact || fact.evidenceIssue || fact.sourceDeleted || fact.messageId>floor) continue;
+        if (!fact || graph.compactedMemory?.(fact) || fact.evidenceIssue || fact.sourceDeleted || fact.messageId>floor) continue;
         const edge=graph._evidenceAt(id,fid,floor);
         const value=knownText(fact,edge);
         if (!value || edge.conflictRumor || knowledgeStatus(graph,id,fact,edge,floor)==='historical') continue;

@@ -1,4 +1,5 @@
 // Haro runtime · Subscribe to host events once and translate them into domain commands.
+import { queueMemoryQuality } from './quality_tasks.js';
 import { ASSISTANT_GENERATION_TYPES, MODULE, bindTurnConfig, clearGenerationPrompts, currentChatId, currentStoryFilter, getSettings, log, toast } from './runtime_config.js';
 import { ensureDisplayHideRegex } from './display_regex.js';
 import { getContext } from '../../../extensions.js';
@@ -446,6 +447,7 @@ export async function registerHostEvents() {
                     else enqueueNpcLoreProfileSync(chatId, appearingUnseededNpcs, messageIndex, options);
                 }
                 if (needSilentFallback) enqueueSilentTurnExtraction(chatId, messageIndex, msgStamp, source);
+                else if (postRec.ok && !msg.is_system) queueMemoryQuality(chatId,messageIndex);
                 if (batch && !opening) {
                     const openRec = reconcileLiveTurnSource(getContext(), batch.source, { allowArchived: true });
                     if (openRec.ok) {

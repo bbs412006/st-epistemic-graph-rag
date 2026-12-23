@@ -519,14 +519,16 @@ export const wandActions = {
         const npcObj = graph.npcs.get(resolved);
         const edges = graph.knowledgeEdges.get(resolved) || new Map();
         const counts = graph.getRecallCounts(resolved);
-        const items = [];
+        const items = [], compacted=[];
         for (const [fid, stored] of edges) {
             const fact = graph.facts.get(fid);
             if (!fact) continue;
             const event = graph.events.get(fact.eventId);
             const eligible = graph._evidenceAt(resolved, fid);
             const edge = eligible || stored;
-            items.push({
+            const compact=graph.compactedMemory(fact);
+            (compact ? compacted : items).push({
+                ...(compact && {compact}),
                 factId: fact.id,
                 recallCount: counts.get(fid) || 0,
                 shortId: fact.shortId || fact.id,
@@ -563,7 +565,9 @@ export const wandActions = {
             }
         }
         let emptyReason='';
-        if (!items.length && resolved) {
+        if (!items.length && compacted.length) {
+            emptyReason='已精简 '+compacted.length+' 条，点「已精简」可查看和恢复。';
+        } else if (!items.length && resolved) {
             let seen=false, mentioned=false, rejected=false;
             for (const e of graph.events.values()) {
                 if (e.sourceDeleted || e.backfill?.sourceDeleted || e.npcRepair?.sourceDeleted) continue;
@@ -590,7 +594,7 @@ export const wandActions = {
             threads: listNpcThreads(graph,resolved,Math.max(0,(getContext()?.chat?.length || 0)-1)),
             commitments: typeof graph.listCommitments === 'function' ? graph.listCommitments({ npcId: resolved }) : [],
             chapters: typeof graph.getNpcChapters === 'function' ? graph.getNpcChapters(resolved) : [],
-            items,
+            items,compacted,
             ...(emptyReason && {emptyReason}),
             ...(!forMemoryList && { unauthorizedSecretCount })
         };
@@ -902,6 +906,32 @@ export const wandActions = {
                 uiHooks.updateStatus();
             }
             return ok;
+        });
+    },
+    async restoreCompacted(factId,expected) {
+        const chatId=currentChatId();
+        if (!chatId || chatId!==storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId,async()=>{
+            const fact=graph.facts.get(factId);
+            if (!fact || chatId!==currentChatId() || chatId!==expected?.chatId || fact.content!==expected.content ||
+                fact.messageId!==expected.floor || graph.graphVersion!==expected.version)return false;
+            const mark=fact.qualityMark;
+            if (!graph.keepMemory(fact))return false;
+            let saved=false;
+            try {
+                saved=await persistCurrentGraph(chatId);
+                if(!saved)return false;
+            } finally {
+                if (!saved && graph.facts.get(factId)===fact && fact.qualityKeep) {
+                    delete fact.qualityKeep;
+                    fact.qualityMark=mark;
+                    graph.graphVersion++;
+                }
+            }
+            recordMemoryOp(chatId,{opType:'fact_edit',floor:fact.messageId,title:'已恢复精简记忆 · '+fact.shortId,
+                summary:'已保留原记忆和原知情范围，后续不再自动精简此条。'});
+            uiHooks.updateStatus();
+            return true;
         });
     },
     async toggleFactCore(factId, isCore) {

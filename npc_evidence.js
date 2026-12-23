@@ -2,6 +2,32 @@ import { handoverRefused } from './encounter_action.js';
 import {roleNarration} from './role_pov.js';
 import { findQuoteSpan, includesQuote, normalizeQuoteText } from './quote_match.js';
 
+// Seeing an envelope is different from reading the message. A quoted
+// announcement or an explicitly shared reading still goes through all
+// ordinary speaker, timing and evidence checks.
+export function privateReading(content,quote) {
+    const medium=/(?:读|看|翻|拆|打开)(?:了|到|过|完|开)?(?:这|那|一)?(?:封|条|张)?(?:来信|信件|信纸|信|短信|私信|纸条|邮件|日记|微信)|(?:信中|信上|纸条上|日记里|短信里|邮件中|屏幕上)(?:写着|写道|显示)/u;
+    const knowledge=/得知|获悉|知道了|读到|了解到|发现|确认|写着|写道|信中|信上|内容|显示|通知|消息/u;
+    if (!medium.test(quote) && !medium.test(content)) return false;
+    if (!knowledge.test(content) && !(knowledge.test(quote) && !medium.test(content)))return false;
+    return !/一起读|一起看|一同|共同阅读|凑过来|读给|拿给|递给|展示|念出|读出|念给|朗读|宣读|宣告|宣布|告诉|转告|告知|大声|公开|广播|投影/u.test(quote);
+}
+
+// A bystander's name may share the reader's sentence. Require evidence
+// of reading or receiving the words, not just watching the reader.
+export function watchingReader(content,quote,names) {
+    if (!privateReading(content,quote))return false;
+    let spectator=false;
+    for (const n of names) {
+        if (!n || !quote.includes(n))continue;
+        for (const tail of quote.split(n).slice(1)) {
+            if (/^(?:也|随后|亲眼|凑近|偷偷|又|终于|直接|同样|从旁){0,3}(?:读|阅|看清|看懂|听到|听见|看(?:见|到|了)?(?:这封|那封)?信|得知|获悉)/u.test(tail))return false;
+            if (/^(?:只|也|就|在旁|默默|静静地?){0,3}(?:站在|坐在|在旁|在场|看着|望着|目送|盯着|注视着?|旁观)/u.test(tail))spectator=true;
+        }
+    }
+    return spectator;
+}
+
 const BENIGN_BLOCK_HTML_RE = /<\/?(?:br|p|div|hr|blockquote|h[1-6])\b[^>]*>/giu;
 const BENIGN_INLINE_HTML_RE = /<\/?(?:span|font|b|strong|i|em|u|s|del|ins|small|big|sub|sup|ruby|rt|rp)\b[^>]*>/giu;
 
@@ -730,6 +756,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
         if (!isInActiveRoster(rawNpc, ownerId, names)) return deny('引文未包含获知者，且不在本场名单中');
         const content = clean(fact?.content);
         if (!content) return deny('目击授权缺少可核对的事实内容');
+        if (privateReading(content,quote))return deny('同场只能看到阅读动作，不能证明读到具体内容');
         if (fact?.isSecret || fact?.subtle || fact?.requiresAbilities?.length)
             return deny('秘密、隐蔽或需专长的事实不能仅凭同场授予');
         if (concealed.test(content) || SOLO_OR_PRIVATE_RE.test(content) || SOLO_OR_PRIVATE_RE.test(quote))
@@ -931,6 +958,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
             // A provider can include the listener's *later* arrival or a
             // quoted mention in the excerpt itself. Neither proves perception.
             const refs = [...names,...protagRefs,...cardSpeakerRefs];
+            if (watchingReader(clean(fact?.content),quote,refs))return '仅见阅读动作，原文未证实读到信中内容';
             if (refs.some(n=>quote.includes(n)) && !refs.some(n=>narrativeQuote.includes(n)))
                 return '仅在对白中提及，无法证实目击';
             for (const n of refs) {

@@ -1,3 +1,4 @@
+import * as quality from './memory_quality.js';
 import { editSkills } from './ability_history.js';
 import { evidenceAtFloor } from './floor_evidence.js';
 import { abilityNames, isGenericTitleAlias, normalizeStoryTime, parseStoryDayKey, sourceStamp, splitBalancedSentences, words } from './graph_primitives.js';
@@ -567,6 +568,18 @@ export class LongTermEpistemicGraph {
     recomputeCurrentStoryTime() { return storyCalendar.recomputeCurrentStoryTime(this); }
 
 
+    compactedMemory(f) { return f?.qualityMark ? quality.compactedMemory(this,f) : null; }
+    planMemoryQuality(read,options) { return quality.planMemoryQuality(this,read,options); }
+    applyQualityReview(...args) { return quality.applyQualityReview(this,...args); }
+    needsMemoryReview(floor) { return quality.needsMemoryReview(this,floor); }
+    qualityRequest(items) { return {system:quality.qualityPrompt,prompt:quality.qualityPacket(items)}; }
+    keepMemory(fact) {
+        if (!this.compactedMemory(fact) || this.facts.get(fact.id)!==fact) return false;
+        delete fact.qualityMark;
+        fact.qualityKeep=true;
+        this.graphVersion++;
+        return true;
+    }
     knowledgeView(options) {
         return knowledgeView(this, options);
     }

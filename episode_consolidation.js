@@ -36,6 +36,7 @@ function hasActiveCommitmentOnFact(graph, factId) {
 export function computeFactKnowersSignature(graph, factId, asOfFloor = Infinity) {
     const fact = graph?.facts?.get(factId);
     if (!fact) return null;
+    if (graph.compactedMemory?.(fact)) return null;
     if (fact.isEpisode || fact.consolidatedInto || fact.isCore || fact.supersededBy) return null;
     if (fact.identityQuote === false || graph.isFactSourceDeleted?.(fact)) return null;
     if (fact.narrative?.status === 'open') return null;

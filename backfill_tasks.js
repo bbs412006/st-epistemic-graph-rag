@@ -1,4 +1,5 @@
 // Haro runtime · Backfill planning, controlled requests and author repair.
+import { reviewMemoryQuality } from './quality_tasks.js';
 import { backfillUnitStatus, buildFloorCoverageIndex, settledUnit, updateCoverage } from './floor_coverage.js';
 import { backfillAttemptId, formatBackfillSkipSummary, formatEmptySmartBackfillMessage, planSources } from './backfill_sources.js';
 import { summaryBook } from './floor_source.js';
@@ -163,6 +164,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
     };
     let profileReview,grantReview,grantFloors=new Set();
     const proofChecked=new Set();
+    let qualityReview;
     const sharedLore = { promise: null, books: [] };
     let skippedRefusedCount = 0, profileUpdatedCount = 0, restoredGrants = 0, writtenGrantsCount = 0;
     const collectBackfillCandidateNpcs = items => {
@@ -363,7 +365,11 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 });
                 updated+=profileReview.local+profileReview.fields;
             }
-            if ((updated || repaired.grants || grantReview.added || grantReview.settled) && active()) {
+            if (active()) qualityReview=await reviewMemoryQuality(copy,getContext(),{
+                signal:controller?.signal,check:checkpoint.check,route:profileRoute,audit:pendingAudit,setProgress,
+                allowModel:!sharedLore.loreAlignment?.blocked && !profileReview?.failed && !grantReview?.failed
+            });
+            if ((updated || repaired.grants || grantReview.added || grantReview.settled || qualityReview?.changed) && active()) {
                 if (repaired.grants || grantReview.added) {
                     updateCoverage(copy,[],{chat:getContext().chat,storyFilter:currentStoryFilter()});
                 }
@@ -421,6 +427,8 @@ export async function startBackfill(mode = 'gap', approved = null) {
             (grantReview?.checked ? ' · 逐条核对知情 '+grantReview.checked+' 项' : '') +
             (profileUpdatedCount ? ' · 档案更新 '+profileUpdatedCount+' 项' : '') +
             profileNote +
+            (qualityReview?.hidden ? ' · 已精简 '+qualityReview.hidden+' 条，可恢复' : '') +
+            (qualityReview?.failed ? ' · 精简复核未完成 '+qualityReview.failed+' 条，已保留' : '') +
             (profileReview?.loreRead ? ' · 世界书可用条目 '+profileReview.loreEntries+' 条，匹配 '+profileReview.loreMatched+' 人' :
                 profileReview && !profileReview.incomplete ? ' · 未找到可读的设定世界书' : '') +
             (profileReview?.loreAligned ? ' · 世界书逐人对齐 '+profileReview.loreAligned+' 人' : '') +
@@ -432,7 +440,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             (profileReview?.incomplete ? ' · 部分世界书未能读取' : '') +
             (details.length ? '，' + details.join('，') + warningNote + '，可再次补缺' : '');
         setProgress(onlyBook && !bookName ? '当前聊天没有绑定大总结世界书，可选择智能补缺' : '回填结束，' + summary);
-        if (completed || noFactsCount || details.length || profileUpdatedCount || restoredGrants || writtenGrantsCount || profileReview?.checked || profileReview?.unmatched || writeAudit.rows.length || pendingAudit?.rows.length) {
+        if (qualityReview?.changed || qualityReview?.failed || completed || noFactsCount || details.length || profileUpdatedCount || restoredGrants || writtenGrantsCount || profileReview?.checked || profileReview?.unmatched || writeAudit.rows.length || pendingAudit?.rows.length) {
             traceFlow('backfillDone',approved?.floor ?? -1,{sources:completed+noFactsCount,profiles:profileUpdatedCount,grants:writtenGrantsCount+restoredGrants,gaps:partialCount+skippedRefusedCount+emptyCount},
                 !!(partialCount+skippedRefusedCount+emptyCount),chatId);
             recordMemoryOp(chatId, {
@@ -440,7 +448,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 title: operation+'完成',
                 ...(approved && {floor:approved.floor}),
                 summary: summary + finalSkipSuffix,
-                stats: { mode, completed, ...(writtenGrantsCount ? { writtenGrantsCount } : {}), profileUpdatedCount, restoredGrants, profileReview, ...(grantReview?.checked && {grantReview}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), aborted: false,...auditStats('本批未提交') }
+                stats: { mode, completed, ...(writtenGrantsCount ? { writtenGrantsCount } : {}), profileUpdatedCount, restoredGrants, profileReview, qualityReview, ...(grantReview?.checked && {grantReview}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), aborted: false,...auditStats('本批未提交') }
             });
         }
         return { succeeded: true, aborted: false, completed, ...(writtenGrantsCount ? { writtenGrantsCount } : {}), ...(profileReview?.checked && {profileReview}), ...(profileUpdatedCount && {profileUpdatedCount}), ...(restoredGrants && {restoredGrants}), ...(grantReview?.checked && {grantReview}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), remainingSources: lastPlannedCount };

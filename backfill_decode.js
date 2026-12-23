@@ -1,3 +1,4 @@
+import {filterReason} from './fact_value.js';
 import {combineSourceItems,completeRoleActions,expandRoleEvents} from './role_events.js';
 import {roleNarration,sourceNarration} from './role_pov.js';
 import { remapRoleReferences } from './perspective_beliefs.js';
@@ -146,8 +147,8 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             item=completePlayerEvidence(graph,item,rawBody,s.refs[0][0],{backfill:true,mode});
             item=completeEncounter(graph,item,rawBody,{backfill:true});
         }
-        const initialFacts=item.facts;
-        item = routeSceneFacts(item,s.text,{archive:true});
+        const initialFacts=item.facts, decisionsByFact=new Map();
+        item = routeSceneFacts(item,s.text,{archive:true,source:rawBody || s.text,decisions:decisionsByFact,previous:rawRow && chat?.[s.refs[0][0]-1]});
         const audit=createWriteAudit(writeSourceLabel(s)), rejected=[];
         const sourceEnd=Math.max(...s.refs.map(([n])=>n));
         if (pieces.length>1) auditWrite(audit,graph,sourceEnd,null,'来源归并','已合并',
@@ -158,7 +159,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             const kept=new Set(item.facts);
             for (const f of initialFacts) if (!kept.has(f)) {
                 auditWrite(audit,graph,sourceEnd,{factId:f?.id},'事实筛选','已略过',
-                    '仅作场景或在场约束，不单独建记忆',false,{local:true});
+                    filterReason(decisionsByFact.get(f)),false,{local:true});
             }
         }
         // Some compatible extractors reuse the inline "present" field. An

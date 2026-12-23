@@ -27,7 +27,9 @@ const payload = (content, npcId = '沈星') => ({
 const delta = (content, npc) => '<ta_graph_delta>' + JSON.stringify(payload(content, npc)) + '</ta_graph_delta>';
 const body = text => '<ta_zh>' + text + '</ta_zh>';
 const blue = '沈星把蓝钥匙放在窗边。', red = '沈星把红钥匙扔进河里。', clue = '陆离看见窗下的符号。';
-const code = '暗号是白桦七号。', nod = '沈星点点头。';
+// The replacement must carry information so the test still distinguishes a
+// correctly replayed branch from a lost fact after routine filtering.
+const code = '暗号是白桦七号。', nod = '沈星点头同意走北门。';
 const chat = (chatId, rows) => ({ chatId, chat: rows, chatMetadata: {}, name2: '沈星', characters: [{ name: '沈星' }], async saveMetadata() {} });
 
 async function boot() {

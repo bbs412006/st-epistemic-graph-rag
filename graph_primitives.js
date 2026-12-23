@@ -634,6 +634,7 @@ export function formatChronologicalLabel(fact, edge, currentStoryTime = '', curr
 }
 
 const FACT_IMPORTANCE_ALIASES = Object.freeze({
+    s:'milestone', a:'high', b:'normal', c:'low',
     milestone: 'milestone', critical: 'milestone', major: 'milestone',
     '里程碑': 'milestone', '转折': 'milestone', '关键转折': 'milestone', '核心': 'milestone',
     high: 'high', important: 'high', '重要': 'high', '高': 'high',

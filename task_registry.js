@@ -1,7 +1,7 @@
 // Haro runtime · Admission and recovery markers for this tab's task queue.
 // Markers are diagnostics, never permission to issue a second paid call.
 // No prompt, model name, source quote, identity, endpoint or credential is stored.
-const kinds = new Set(['graph','profiles','judge','chapter','vector','backfill','repair','reindex']);
+const kinds = new Set(['graph','profiles','quality','judge','chapter','vector','backfill','repair','reindex']);
 const maxAge = 86400000;
 function journalKey(chatId) {
     return 'haro:inflight:1:' + encodeURIComponent(chatId);

@@ -3,7 +3,7 @@ import { characterRules } from './character_contract.js';
 
 // Shared by inline extraction and archive repair. Never grant access or pin
 // a fact from a retrieval hint. Clue progress uses its own numeric scale.
-export const factRankingRule = '事实可选检索提示：importance 取 milestone（重大转折）/high/normal/low；focalEntities（核心实体）与 secondaryEntities（次要实体）为 entities 互斥子集，不确定省略。仅用于检索排序，不授权、不置顶，不替代 narrative.importance（1~3）。';
+export const factRankingRule = '仅记新知、后果、重要经历，过程合为结果。读信得知开会只记通知，旁人不知。普通抬手喝水略，表决下药保留。importance 取 milestone/high/normal/low。focalEntities、secondaryEntities 为 entities 互斥子集。仅排序，不授权或置顶，区别于 narrative.importance（1~3）。';
 
 function makeExtractionRules(presetCalendar) {
     const timeExample = presetCalendar ? '' : '具体剧情时间(如 第1天·夜 / 2026年5月3日 21:30)';

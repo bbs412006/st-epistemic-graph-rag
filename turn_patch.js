@@ -1,3 +1,4 @@
+import { valueFilter, filterReason } from './fact_value.js';
 import { applyCommitmentChanges } from './commitment_extraction.js';
 import { evidenceKey, forgottenPassages } from './memory_equivalence.js';
 import { normalizeNarrative } from './narrative_threads.js';
@@ -127,7 +128,7 @@ function newFact(input, id, floor, scene, orderIndex, quote) {
 // Called on a detached graph. The caller rechecks the chat, source and branch
 // before publishing it, and decides coverage after another pass of reviewTurn.
 export async function applyTurnPatch(graph, {
-    event, floor, prose, payload, gaps, canCommit, autoCommitments = true, segmentTexts, supportedPersonaGrant, grantsOnly=false, audit
+    event, floor, prose, payload, gaps, canCommit, autoCommitments = true, segmentTexts, supportedPersonaGrant, grantsOnly=false, audit, previous
 }) {
     const main = graph.events.get(event?.id);
     if (!sameReply(main, event) || main.messageId !== floor || main.sourceDeleted || main.segmentOf ||
@@ -147,6 +148,12 @@ export async function applyTurnPatch(graph, {
         for (const gap of list(gaps)) auditWrite(audit,graph,floor,gap,stage,'未补齐',
             !payload ? '接口未返回有效结果' : '原文、分段或受保护的旧记录不满足补缺条件');
         return result;
+    }
+    if (!grantsOnly && !main.segmentIds?.length) {
+        const decisions=new Map();
+        payload=valueFilter(payload,prose,{decisions,previous});
+        for (const [f,why] of decisions) auditWrite(audit,graph,floor,{factId:f.id},
+            '事实筛选','已略过',filterReason(why),false,{local:true});
     }
     const known = new Map();
     const addRef = (id, row) => {

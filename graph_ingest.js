@@ -1,3 +1,4 @@
+import {filterReason} from './fact_value.js';
 import { hasIdentityEvidence } from './character_identity.js';
 import { appendWriteAudit, auditFactOwners, auditWrite, createWriteAudit, grantDecisionLogger } from './write_audit.js';
 import { completeEncounter } from './story_roles.js';
@@ -80,10 +81,10 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             if (single) options={...options,personaParts:[{...single,payload}]};
         }
     }
-    const original=payload;
+    const original=payload, decisionsByFact=new Map();
     if (!options.segments && !options.operations?.length && !options.truncated && !options.partialDelta &&
         payload.facts?.length && options.sourceText) {
-        payload=routeSceneFacts(payload,options.personaParts?.[0]?.evidence ?? turnEvidence(options.sourceText,messageId).prose);
+        payload=routeSceneFacts(payload,options.personaParts?.[0]?.evidence ?? turnEvidence(options.sourceText,messageId).prose,{decisions:decisionsByFact,previous:rawChat?.[messageId-1]});
     }
     // Replayed notifications for an older save should reproduce its old
     // delta hash. Reclassifying it here would roll back author edits.
@@ -291,7 +292,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         const previous = priorFacts[seq - 1];
         const retained = previous && (previous.content === f.content || previous.authorOriginalContent === f.content) &&
             (previous.segmentIndex ?? 0) === f.segmentIndex && ![...idMap.values()].includes(previous.id);
-        if (retained && (previous.authorOriginalContent || previous.authorRevoked?.length || previous.narratorChoice || previous.narratorBackground)) {
+        if (retained && (previous.qualityKeep || previous.qualityMark || previous.authorOriginalContent || previous.authorRevoked?.length || previous.narratorChoice || previous.narratorBackground)) {
             retainedAuthorEdits.set(previous.id, previous);
         }
         const hasUniquePrefix = /^(?:fact_turn_|turn_|eg-backfill:)/.test(rawId);
@@ -544,7 +545,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             const kept=new Set(rawFacts);
             for (const f of original.facts) if (!kept.has(f)) {
                 auditWrite(audit,targetGraph,messageId,{factId:f?.id},'事实筛选','已略过',
-                    '仅作场景或在场约束，不单独建记忆',false,{local:true});
+                    filterReason(decisionsByFact.get(f)),false,{local:true});
             }
         }
         for (const [i,g] of rawGrants.entries()) {

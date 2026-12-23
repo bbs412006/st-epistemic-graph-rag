@@ -154,7 +154,7 @@ export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时�
     }
 }
 const generationStages = {
-    prepare:'发送准备', graph:'建图', profiles:'角色建档', judge:'召回评分',
+    prepare:'发送准备', graph:'建图', profiles:'角色建档', quality:'记忆精简', judge:'召回评分',
     recall:'记忆检索', compose:'组装提示词', check:'请求校验', after:'校验后等待'
 };
 
@@ -301,7 +301,7 @@ export async function traceApiCall(task, ctx, run, floor = null, probe = false) 
         throw err;
     } finally {
         if (chatId && chatId===currentChatId() && failure?.name!=='AbortError' && !probe) {
-            const stage=({'智能补档':'profileReviewApi','世界书建档':'loreApi','召回评分':'judgeApi','阶段结晶':'episodeApi'})[task] || 'backfillApi';
+            const stage=({'记忆精简':'qualityApi','智能补档':'profileReviewApi','世界书建档':'loreApi','召回评分':'judgeApi','阶段结晶':'episodeApi'})[task] || 'backfillApi';
             info.elapsed=Math.round(nowMs()-start);
             traceFlow(stage,floor,apiFlowFields(info,failure),!!failure,chatId);
         }

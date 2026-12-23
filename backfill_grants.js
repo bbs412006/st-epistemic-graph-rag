@@ -1,6 +1,6 @@
 // Haro runtime · Explicit smart backfill can revisit a verified fact without
 // replacing the event, its identifiers, or a different character's account.
-import { selectedRoleReader } from './branch_sync.js';
+import { selectedRoleReader } from './turn_source.js';
 import { reviewTurn } from './turn_review.js';
 import { applyTurnPatch } from './turn_patch.js';
 import { settlePendingFloor } from './graph_extraction.js';

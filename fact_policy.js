@@ -1,3 +1,4 @@
+import {valueFilter} from './fact_value.js';
 // Scene constraints can affect evidence without becoming a second event.
 // Match the whole statement, never the negative clause of a larger event.
 const absence = /^([\p{L}·、]{2,32}?)(?:当时|此时|早就|早已|已经|已)?(?:都|均|还|仍)?(?:离场|离开|不在场|在外地|不在现场)(?:了)?(?:[，,](?:也?没人告诉|无人告知)(?:他|她|对方)们?)?$/u;
@@ -33,7 +34,8 @@ export function sceneOnly(fact) {
         s.split(/[，,]/u).every(part=>scenery.test(part) || landscape.test(part));
 }
 
-export function routeSceneFacts(payload,prose,{archive=false}={}) {
+export function routeSceneFacts(payload,prose,{archive=false,decisions,source=prose,previous}={}) {
+    payload=valueFilter(payload,source,{archive,decisions,previous});
     const facts=payload?.facts;
     if (!Array.isArray(facts) || !facts.length || typeof prose!=='string' || !prose ||
         payload.partialDelta || payload.incompleteExtraction || payload._rejectedFactCount || payload.unboundThreads) return payload;

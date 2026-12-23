@@ -35,6 +35,7 @@ export function evidenceKey(floor, text, structured = true) {
 // A missing historical projection is meaningful. Never fall back to today's
 // account after knowledgeAt has rejected a future or forgotten disclosure.
 export function visibleKnowledge(graph, npcId, factId, floor = Infinity) {
+    if (graph.compactedMemory?.(graph.facts?.get(factId))) return null;
     const edge = typeof graph.knowledgeAt === 'function'
         ? graph.knowledgeAt(npcId, factId, floor)
         : graph.knowledgeEdges?.get(npcId)?.get(factId);

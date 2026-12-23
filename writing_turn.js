@@ -11,8 +11,8 @@ import { awaitingOpeningReply, browsingOpening, deferOpening } from './opening_t
 import { boundedTurnWait, rubyBusy, turnBusy } from './turn_lifecycle.js';
 import { activeNarration, perspectiveHint } from './role_pov.js';
 import { detectTransAmPresence, estimateTokens, mergeConsecutiveAbsentPlaceholders, stripPrivatePanels } from './transam_bridge.js';
-import { reconcileFloors, selectedRoleReader } from './branch_sync.js';
-import { bindCurrentPersona, looksLikeCardTitleLabel, personaStamp, usesTransAmCalendar } from './turn_source.js';
+import { reconcileFloors } from './branch_sync.js';
+import { selectedRoleReader, bindCurrentPersona, looksLikeCardTitleLabel, personaStamp, usesTransAmCalendar } from './turn_source.js';
 import { graphForSend } from './graph_commit.js';
 import { checkLegacyFollowups } from './followup_tasks.js';
 import { computeVisibleFullFloors, currentQueryTurn, inferLatestSceneLocation, narrativeText, perspectiveChanged, resolveHostExtensionPrompt, resolveHostMacroLine, resolveLatestObservedPresence, resolveSceneNpcs, resolveVisiblePresentNpcsForNpc, samePerspective, transamWindowCoordinated, writingPerspective } from './writing_context.js';
@@ -502,6 +502,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                 `[HARO TURN CONSTRAINTS]`,
                 `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；输出位置：Slot 8（正文、所有已启用三红侧栏/尾部块及 UpdateVariable/tableEdit 之后）。`,
                 `- 强制授权：只要 facts 非空，严禁把 grants 留空；每条事实的亲历者（ACTOR，含当前发言角色、独自行动者与主角）和明确目击者（WITNESS）须逐条写入 grants，npcId 须用剧情原文/中文真名（禁用拼音代号如 su_qing），quote 摘含本人动作、称谓或代词的正文原句；普通 ACTOR/WITNESS 勿填 distortedContent/sourceNpc/noticedCue，present 不会自动授权。`,
+                '- 合并过程，优先记录新知、决定、状态、关系和重要共同经历。读信得知开会只记通知。略过随手动作，表决、下药等有后果的例外。',
                 `- 摘要分工：<ta_record>仅提示查漏，<ta_graph_delta>逐场核对正文尤其结尾，核实持久变化、获知原句及对应事实编号，勿重复流水账。单回合切场把较早同场者填入 earlierPresent，明确远程通讯参与的 ACTOR 可标 remote:true。`,
                 `- 略过纯景物和重复动作。单纯离场只更新在场名单，未见、未闻、不知情只限制授权，不单列事实。持续公共变化的 facts[].content 照录正文完整原句。逐条核对发起人和实际接收者，无确知者略过，勿虚构目击或设置旁白开关。`,
                 `- 认知红线：玩家发言中未说出口的心理活动、动机、计划、回忆或感受对所有 NPC 0% 可见，严禁写入 facts 或授给任何在场人物。`,

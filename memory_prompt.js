@@ -14,6 +14,7 @@ import { selectRelevantNpcChapters } from './chapter_consolidation.js';
 // Validate the actual visible account before rendering cached text.
 export function _liveRecall(graph, npc, item, floor) {
     const fact = graph.facts.get(item?.factId);
+    if (graph.compactedMemory?.(fact)) return false;
     if (!fact) return !item?.scoreBreakdown; // detached formatting input
     const edge = graph._evidenceAt(npc, fact.id, floor);
     if (!edge || (edge.distortedContent || fact.content) !== item.effectiveText ||

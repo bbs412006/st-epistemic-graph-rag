@@ -59,6 +59,7 @@ export function collectVisibleEvidence({
     }
     for (const factId of npcEdges.keys()) {
         const fact = graph.facts.get(factId);
+        if (fact?.qualityMark && graph.compactedMemory?.(fact)) continue;
         const edge = graph._evidenceAt(resolvedNpc, factId, currentMsgId ?? Infinity);
         if (!edge) continue;
         visible.set(factId, { fact, edge });

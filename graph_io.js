@@ -1,3 +1,4 @@
+import {qualityFields} from './memory_quality.js';
 /**
  * 图谱导入 / 导出（与 SillyTavern 无关的纯逻辑，便于离线测试）
  */
@@ -702,8 +703,9 @@ export async function importGraphJson(text, targetGraph) {
             const sameFact = previous && previous.eventId === ev.id &&
                 previous.messageId === (f.messageId ?? Number(ev.messageId ?? 0));
             const segmented = Number.isInteger(ev.segmentIndex) && Number.isInteger(f.segmentIndex) && f.segmentIndex >= 0;
-            if (f.identityQuote === false || f.authorRevoked || f.authorOriginalContent || sameFact || segmented || f.manual || f.narratorBackground === true || f.narratorChoice || f.evidenceIssue === true) {
+            if (f.qualityKeep || f.qualityMark || f.identityQuote === false || f.authorRevoked || f.authorOriginalContent || sameFact || segmented || f.manual || f.narratorBackground === true || f.narratorChoice || f.evidenceIssue === true) {
                 edits.set(f.id, {
+                    ...qualityFields(sameFact && previous.qualityKeep ? previous : f),
                     ...authorFields(f, sameFact ? previous : null),
                     ...narratorFields(sameFact && f.narratorBackground == null && !f.narratorChoice ? previous : f),
                     ...(f.manual === true && {manual: true}),
@@ -763,6 +765,7 @@ export async function importGraphJson(text, targetGraph) {
                 fact.identityQuote = false;
                 fact.evidenceIssue = true;
             }
+            Object.assign(fact,qualityFields(edit));
             if (edit.manual) fact.manual = true;
             if (edit.authorOriginalContent) fact.authorOriginalContent = edit.authorOriginalContent;
             if (edit.authorRevoked) {
@@ -1012,6 +1015,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                 isSecret: f.isSecret,
                 ...(f.isCore && { isCore: true }),
                 ...((f.narratorBackground || f.narratorChoice || f.evidenceIssue) && narratorFields(f)),
+                ...qualityFields(f),
                 ...(f.authorTags && { authorTags: true }),
                 ...(f.anchor && { anchor: f.anchor }),
                 ...(f.supersedesFactId && { supersedesFactId: f.supersedesFactId }),

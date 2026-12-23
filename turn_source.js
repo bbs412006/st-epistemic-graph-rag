@@ -217,3 +217,28 @@ export function staleRevision(prior, msg, source, text) {
     return !(sameUser && before && (floorStamp({ ...msg, mes: before }) === prior.floorStamp ||
         (prior.proseStamp && proseSignature(before) === prior.proseStamp && readTurnDeltas(text).partial)));
 }
+
+// Profiles and compaction share the same branch and privacy boundary on load and
+// manual smart backfill. Never use the unfiltered text as a fallback.
+export function selectedRoleReader(chat, filter=currentStoryFilter()) {
+    // A short-lived cache shared by speakers on one pass. Recheck the
+    // branch and player pair even when several events point at one floor.
+    const cache = new Map();
+    return event => {
+        const at=event.messageId, row=chat?.[at];
+        if (!row || row.is_user || row.is_system || event.sourceDeleted || event.backfill?.book ||
+            (event.swipe??event.backfill?.swipe??0)!==(row.swipe_id??0)) return '';
+        const stamp=event.floorStamp || event.backfill?.refs?.find(([idx])=>idx===at)?.[1];
+        if (!stamp || stamp!==floorStamp(row)) return '';
+        if (event.userStamp!=null) {
+            const prev=pairedPlayer(chat[at-1]);
+            if (event.userStamp!==prev.userStamp || (event.userSwipe!=null && event.userSwipe!==prev.userSwipe)) return '';
+        }
+        const hit=cache.get(at);
+        if (hit?.stamp===stamp) return hit.prose;
+        const prose=turnEvidence(rowData(row).text,at,filter).prose;
+        if (cache.size>=32) cache.delete(cache.keys().next().value);
+        cache.set(at,{stamp,prose});
+        return prose;
+    };
+}

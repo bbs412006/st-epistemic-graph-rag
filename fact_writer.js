@@ -1,3 +1,4 @@
+import {qualityFields} from './memory_quality.js';
 // Validate and index events and their associated evidence.
 import { identityProof, identityNotes, isDisguise, canObserveIdentity } from './character_identity.js';
 import { GROUP_TERMS, normalizeFactAbilities, normalizeNarrativeFields, parseEntityRoleAnnotations } from './graph_primitives.js';
@@ -212,6 +213,7 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
             isSecret: Boolean(f.isSecret),
             isCore: isEpisode ? false : Boolean(f.isCore || f.core || f.importance === 'core'),
             ...narratorFields(edit),
+            ...qualityFields(edit),
             ...(f.authorTags === true ? { authorTags: true } : {}),
             subtle: f.subtle === true,
             inferenceTarget: f.inferenceTarget === true,

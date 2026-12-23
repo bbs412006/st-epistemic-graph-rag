@@ -6,7 +6,7 @@ import { extractQueryFloorText } from './story_filter.js';
 import { floorStamp, rowData } from './floor_source.js';
 import { buildState, floorState, panelState, promptState, storeState, uiHooks } from './runtime_state.js';
 import { GRAPH_OPEN_RE, computeDeletedFloorIndices, detectTransAmPresence, dispatchBridgeEvent } from './transam_bridge.js';
-import { activeCardTitleForFilter, bindCurrentPersona, canReadRealtimeReply, inlineSignature, pendingSilentTurn, realtimeGuard, silentFailureMatches, silentSource, turnEvidence } from './turn_source.js';
+import { activeCardTitleForFilter, bindCurrentPersona, canReadRealtimeReply, inlineSignature, pendingSilentTurn, realtimeGuard, silentFailureMatches, silentSource, selectedRoleReader, turnEvidence } from './turn_source.js';
 import { forgetPendingTurn, loadFailures, reconcileSilentJobs, recordSilentFailure, rejectInline, remapRealtimeSources, retryLabels, stageSilentRecovery } from './task_recovery.js';
 import { matchesTurn, pairedPlayer, realtimeEventAt } from './turn_identity.js';
 import { graph } from './runtime_session.js';
@@ -269,31 +269,6 @@ function restoredDeletionPlan(stamps, current) {
     return null;
 }
 
-// A profile check has the same branch and privacy boundary on load and
-// manual smart backfill. Never use the unfiltered text as a fallback.
-export function selectedRoleReader(chat, filter=currentStoryFilter()) {
-    // A short-lived cache shared by speakers on one pass. Recheck the
-    // branch and player pair even when several events point at one floor.
-    const cache = new Map();
-    return event => {
-        const at=event.messageId, row=chat?.[at];
-        if (!row || row.is_user || row.is_system || event.sourceDeleted || event.backfill?.book ||
-            (event.swipe??event.backfill?.swipe??0)!==(row.swipe_id??0)) return '';
-        const stamp=event.floorStamp || event.backfill?.refs?.find(([idx])=>idx===at)?.[1];
-        if (!stamp || stamp!==floorStamp(row)) return '';
-        if (event.userStamp!=null) {
-            const prev=pairedPlayer(chat[at-1]);
-            if (event.userStamp!==prev.userStamp || (event.userSwipe!=null && event.userSwipe!==prev.userSwipe)) return '';
-        }
-        const hit=cache.get(at);
-        if (hit?.stamp===stamp) return hit.prose;
-        const prose=turnEvidence(rowData(row).text,at,filter).prose;
-        if (cache.size>=32) cache.delete(cache.keys().next().value);
-        cache.set(at,{stamp,prose});
-        return prose;
-    };
-}
-
 export function repairSelectedRoles(target,ctx,floor=null,onRepair) {
     const deleted=new Set();
     if (target._checkLegacyEncounters) {
@@ -353,6 +328,10 @@ export function reconcileAttributionInChat(ctx, floor = null) {
     }, { floor, disabled,onRepair,onCorrection:(claim,why)=>
         auditWrite(writeAudit,graph,claim.learnedAtMsg,claim,'旧档核验','已撤销目击',why) });
     const roles=repairSelectedRoles(graph,ctx,floor,onRepair);
+    const quality=graph.planMemoryQuality(selectedRoleReader(ctx.chat),{floor,chat:ctx.chat,report:(f,kind,to)=>
+        auditWrite(writeAudit,graph,f.messageId,{factId:f.id},'旧档精简',to?'已合并':'已收起',
+            to?'重复信息已合并至 '+to.shortId:'琐碎动作已过滤，可从角色记忆的已精简列表恢复',false)});
+    if (quality.changed) result.compacted=quality.changed;
     if (roles.pending) result.pending=roles.pending;
     if (roles.profiles) result.profiles=roles.profiles;
     result.repaired+=roles.grants;
@@ -369,6 +348,7 @@ export function reconcileAttributionInChat(ctx, floor = null) {
         opType: 'narrator_bg', title: '本地核验事实归属',
         ...(writeAudit.rows.length && {stats:{writeAudit}}),
         summary: '纠正目击 ' + result.corrected + ' 条 · 补回亲历 ' + result.repaired + ' 条' +
+            (result.compacted ? ' · 精简旧记忆 '+result.compacted+' 条' : '') +
             (result.profiles ? ' · 补齐人物档案 ' + result.profiles + ' 项' : '') +
             (result.pending ? ' · 旧档漏记关键动作 ' + result.pending + ' 楼，保留原文待补缺' : '') +
             (result.verified ? ' · 核实公共状态 ' + result.verified + ' 条' : '') +

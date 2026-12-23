@@ -10,7 +10,7 @@ import { playPanelMotion } from './ui_motion.js';
 import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
 
-const PANEL_VERSION = '3.2.0';
+const PANEL_VERSION = '3.2.1';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -51,7 +51,7 @@ const apiKinds = ['summary', 'analysis', 'vector'];
 const apiExpandedState = { summary: false, analysis: false, vector: false };
 const apiScopes = {
     summary: '后台建图、局部补抽、失败重试、历史回填、三红归档补缺、单人物补缺',
-    analysis: '智能补缺时的角色补档、世界书建档与同步、角色阶段结晶、回复后的召回 AI 评分、可选的正文前精排（仅副接口）',
+    analysis: '智能补缺时的角色补档、回复后和补缺时的记忆精简复核（仅副接口）、世界书建档与同步、角色阶段结晶、回复后的召回 AI 评分、可选的正文前精排（仅副接口）',
     vector: '记忆和查询向量化、语义召回、补齐及校验旧向量'
 };
 const thinkingLevels = {default:'跟随模型', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'极高'};
@@ -1052,6 +1052,7 @@ function memoriesTabHtml() {
             <button type="button" class="egm-pill-btn ${memoryFilter === 'core' ? 'is-active' : ''}" data-action="setFilter" data-filter="core" data-memory-kind="core">${egIcon('star')}仅核心</button>
             <button type="button" class="egm-pill-btn ${memoryFilter === 'secret' ? 'is-active' : ''}" data-action="setFilter" data-filter="secret" data-memory-kind="secret">${egIcon('lock')}仅秘密</button>
             <button type="button" class="egm-pill-btn ${memoryFilter === 'rumor' ? 'is-active' : ''}" data-action="setFilter" data-filter="rumor" data-memory-kind="conflict">传闻 / 存疑</button>
+            <button type="button" class="egm-pill-btn" data-action="setFilter" data-filter="compacted" hidden>已精简</button>
             <button type="button" class="egm-pill-btn egm-add-fact-toggle" data-action="toggleAddFact" title="为当前角色手动补记一条记忆">${egIcon('plus')}记一条</button>
           </div>
         </div>
@@ -2182,7 +2183,7 @@ function updateApiVisibility(section, preferred) {
     const apiFormat = section.querySelector('[data-field="apiFormat"]')?.value || 'auto';
     const defaults = section.querySelector('[data-state="outputDefault"]');
     if (defaults) defaults.textContent = analysis
-        ? '默认建档和阶段结晶为 512，召回评分为 1024。思考可能占用输出额度。'
+        ? '默认建档和阶段结晶为 512，精简复核为 768，召回评分为 1024。思考可能占用输出额度。'
         : mode === 'tavern'
         ? '留空时回填与单人物补缺沿用酒馆预设。'
         : mode === 'profile' || apiFormat === 'google'
@@ -2924,7 +2925,14 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         if (mergeBtn) mergeBtn.disabled = !state.hasChat || Boolean(state.running) || otherNpcs.length === 0;
     }
 
+    const compacted=inspected?.compacted || [];
+    if (!compacted.length && memoryFilter==='compacted') memoryFilter='all';
+    if (jumpFactId && compacted.some(item=>item.factId===jumpFactId))memoryFilter='compacted';
     panel.querySelectorAll('[data-action="setFilter"]').forEach(btn => {
+        if (btn.dataset.filter==='compacted') {
+            btn.hidden=!compacted.length;
+            btn.textContent='已精简 '+compacted.length;
+        }
         btn.classList.toggle('is-active', btn.dataset.filter === memoryFilter);
         btn.setAttribute('aria-pressed', String(btn.dataset.filter === memoryFilter));
     });
@@ -2932,7 +2940,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const order = memorySortOf(state);
     const sortControl = panel.querySelector('[data-wb="memorySort"]');
     if (sortControl && sortControl.value !== order) sortControl.value = order;
-    const rawItems = Array.isArray(inspected?.items) ? inspected.items : [];
+    const rawItems = memoryFilter==='compacted' ? compacted : Array.isArray(inspected?.items) ? inspected.items : [];
     const q = memorySearchQuery.trim().toLowerCase();
     const filterKey = JSON.stringify([q, memoryFilter, order, persona?.id, persona?.name]);
     const sameList = lastList && lastList.items === rawItems && lastList.filterKey === filterKey;
@@ -2989,6 +2997,15 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     let editItem;
     const markup = pageItems.map(item => {
         const shortId = item.shortId || item.factId;
+        if (item.compact) return `<article class="egm-memory-card" data-memory-kind="${memoryKind(item)}" data-fact-card="${escapeHtml(item.factId)}">
+          <div class="egm-memory-main">
+            ${memoryCardHead(item,inspector.persona)}
+            <div class="egm-source-extra">${item.compact.into?'已合并至 '+escapeHtml(item.compact.into):'琐碎动作'} · 不参与召回</div>
+            <div class="egm-memory-text">${escapeHtml(item.content)}</div>
+          </div>
+          <div class="egm-memory-actions">
+            <button type="button" class="menu_button egm-btn-sm" data-action="restoreCompacted" data-fact-id="${escapeHtml(item.factId)}" data-version="${inspector.graphVersion}" title="恢复所有原知情角色的这条记忆">恢复记忆</button>
+          </div></article>`;
         const repair=item.repairSource;
         const range=repair?.floorRange;
         const repairLabel=repair?(repair.approximate&&Array.isArray(range)?'总结补缺 · 来源第 '+range[0]+'–'+range[1]+' 楼（获知时间为保守估计）':repair.sourceKind==='summary'?'总结补缺':'原文补缺'):'';
@@ -4990,6 +5007,17 @@ async function handleClick(event) {
             }
         } else if (action === 'saveNpcMeta') {
             await saveNpcMetaFromPanel();
+        } else if (action === 'restoreCompacted') {
+            const id=button.dataset.factId;
+            const item=lastList?.items.find(row=>row.factId===id && row.compact);
+            if (!item || !actions.restoreCompacted) return;
+            const ok=await actions.restoreCompacted(id,{chatId:roleChat,floor:item.messageId,content:item.content,
+                version:Number(button.dataset.version)});
+            roleDetails.clear();
+            if (ok) { memoryFilter='all'; jumpFactId=id; }
+            refreshMemoryPanel();
+            setNotice(ok?'已恢复原知情角色的记忆，后续不再精简此条':'恢复未保存，请检查存档状态或等待回填结束',ok?'ok':'warn');
+            jumpFactId='';
         } else if (action === 'toggleFactCore') {
             const factId = button.dataset.factId;
             const cur = button.dataset.isCore === '1';
@@ -5499,7 +5527,7 @@ function renderBridgeBanner(panel, inspector) {
         const saved=({failed:'本地保存未确认',session:'仅本次会话',synced:'已同步',error:'后端同步异常',too_large:'备份超限',pending:'待同步'})[flow.saved] || (flow.revision?'已存本机':'');
         const tasks=flow.tasks || [];
         const active=tasks.find(t=>t.status==='running' && !['ingest','write'].includes(t.phase));
-        const names={profiles:'角色建档',graph:'建图',judge:'召回评分',vector:'向量补齐',chapter:'阶段结晶',repair:'人物补缺',backfill:'回填',reindex:'向量索引'};
+        const names={profiles:'角色建档',graph:'建图',quality:'记忆精简',judge:'召回评分',vector:'向量补齐',chapter:'阶段结晶',repair:'人物补缺',backfill:'回填',reindex:'向量索引'};
         const phase=names[active?.phase || flow.phase];
         const waiting=tasks.filter(t=>t.status==='queued').length;
         const status=[flow.paused?'自动后台已暂停':phase?phase+'中'+(active?.floor>=0?' #'+active.floor:''):'',waiting?'排队 '+waiting+' 项':flow.pending?'待处理 '+flow.pending+' 楼':'',saved].filter(Boolean);
