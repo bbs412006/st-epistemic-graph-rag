@@ -9,7 +9,7 @@ import { reconcileRejectedPairs } from './floor_evidence.js';
 import { rowData, hasManualHideMark, missingFoldedOriginal } from './floor_source.js';
 import { traceApiCall } from './diagnostics.js';
 import { boundedTurnWait } from './turn_lifecycle.js';
-import { buildBackfillSystemPrompt, generateSummary } from './provider_api.js';
+import { buildBackfillSystemPrompt, generateSummary, STRUCTURED_EXTRACTION_OPTIONS } from './provider_api.js';
 import { extractJsonPayload } from './model_json.js';
 import { auditWrite } from './write_audit.js';
 import { DEFAULT_GRANT_REVIEW_RULES, resolveCustomPrompt } from './prompt_registry.js';
@@ -74,7 +74,7 @@ export async function supplementBackfillKnowledge(target,ctx,allowedFloors,{sign
         let items;
         try {
             items=await traceApiCall('智能补缺 · 知情核对',ctx,async diagnostics=>{
-                const raw=await boundedTurnWait(generateSummary(cfg,{systemPrompt,prompt,signal:controller?.signal || signal,diagnostics,
+                const raw=await boundedTurnWait(generateSummary(cfg,{...STRUCTURED_EXTRACTION_OPTIONS,systemPrompt,prompt,signal:controller?.signal || signal,diagnostics,
                     graphBuild:true,requireComplete:true,timeoutMs:90000},ctx),90000,signal,cancel);
                 diagnostics.responseChars=raw?.length;
                 const parsed=extractJsonPayload(raw);

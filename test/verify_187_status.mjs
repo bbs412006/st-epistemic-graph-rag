@@ -34,9 +34,12 @@ async function fixture(chat, answer = () => quiet) {
     Object.assign(host, { LongTermEpistemicGraph, structuredClone, refreshMemoryPanel() {},
         async generateSummary(_, { prompt }) {
             const items = prompt.split(/\nSOURCE \d+\n/).slice(1).map((text, source) => {
-                sent.push(text.trim());
+                const plain = text.replace(/\n本段原文已命中已知角色句号[\s\S]*$/u, '')
+                    .replace(/^\[S\d+\]\s*/gmu, '')
+                    .trim();
+                sent.push(plain);
                 assert.ok(sent.length < 10, '不得循环发送同一来源');
-                return { source, participants: [], ...answer(text) };
+                return { source, participants: [], ...answer(plain) };
             });
             return JSON.stringify({ items });
         }

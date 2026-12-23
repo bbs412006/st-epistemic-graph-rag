@@ -7,11 +7,13 @@ import { decodeBatch } from './backfill_decode.js';
 import { estimateBackfillTokens, estimateBatchTokens, nextBatch, resolveBackfillBudget } from './backfill_budget.js';
 import { getSettings, currentStoryFilter } from './runtime_config.js';
 import { traceApiCall } from './diagnostics.js';
-import { usesTransAmCalendar } from './turn_source.js';
+import { looksLikeCardTitleLabel, usesTransAmCalendar } from './turn_source.js';
 import { getContext } from '../../../extensions.js';
 import { graph } from './runtime_session.js';
-import { buildBackfillSystemPrompt, detectProviderModelInfo, detectTransAmKernel, generateSummary } from './provider_api.js';
+import { buildBackfillSystemPrompt, detectProviderModelInfo, detectTransAmKernel, generateSummary, STRUCTURED_EXTRACTION_OPTIONS } from './provider_api.js';
 import { resolveCustomPrompt } from './prompt_registry.js';
+import { indexedLoreCatalog } from './lore_profile_sync.js';
+import { formatNumberedProse, formatRosterHints, indexSentences, scanFloorRosterHints } from './sentence_anchor.js';
 
 export function createBackfillRequests(ctx,settings,{controller,active,abortErr,setProgress,approved,sharedLore}) {
     const presetCalendar = usesTransAmCalendar();
@@ -57,21 +59,40 @@ export function createBackfillRequests(ctx,settings,{controller,active,abortErr,
             customSystemPrefix: apiCfg.customSystemPrefix
         });
         const attemptSysPrompt = escaped
-            ? `${baseSys}\n\nRETRY NOTE: Previous attempt was refused or malformed. Use strictly neutral, concise, non-graphic archival summaries in "content" and shortest clean anchor substrings in "quote". Output ONLY valid JSON.`
+            ? `${baseSys}\n\nRETRY NOTE: Previous attempt was refused or malformed. Use strictly neutral, concise, non-graphic archival summaries in "content" and prefer numeric sentence IDs in "quoteIds" (e.g. [1,2]) referencing the [S#] tags instead of repeating sensitive text in "quote". Output ONLY valid JSON.`
             : baseSys;
-        const rawPrompt = useInternalEscape
-            ? buildEscapedBackfillPrompt(targetBatch)
-            : targetBatch.map((s, i) => 'SOURCE ' + i + '\n' + s.text).join('\n\n');
         const liveAnchor = graph.timeAnchor || timeAnchor;
         const anchorHeader = presetCalendar ? 'Use the time of each source only.' : `TIMELINE ANCHOR: baseline="${liveAnchor.baseLabel}", latest="${liveAnchor.currentLabel}"`;
         const roster = characterRoster(graph, targetBatch.map(row=>row.text).join('\n'),
             Math.min(...targetBatch.flatMap(row=>row.refs.map(([floor])=>floor))), [], 50);
         const excluded = [...graph.excludedNpcs.values()].map(n=>n.name).slice(0,50);
+        const loreCatalog = Array.isArray(sharedLore?.entries) && sharedLore.entries.length
+            ? indexedLoreCatalog(sharedLore.entries) : null;
+        const rawCardName = String(ctx?.name2 || '').trim();
+        const cardCharName = rawCardName && !looksLikeCardTitleLabel(rawCardName) ? rawCardName : '';
+        const numberedBatch = targetBatch.map(s => {
+            const sIdx = indexSentences(s.text);
+            const floor = Math.min(...s.refs.map(([f]) => f));
+            const personaName = graph.npcs?.get(graph.personaIdAtFloor?.(floor))?.name || '';
+            const hints = formatRosterHints(scanFloorRosterHints(sIdx, {
+                graph, floor, personaName, knownNpcs: roster, excludedNpcs: excluded,
+                loreCatalog, cardCharName
+            }));
+            return {
+                source: s,
+                numberedText: formatNumberedProse(sIdx),
+                hints
+            };
+        });
+        const rawPrompt = useInternalEscape
+            ? buildEscapedBackfillPrompt(numberedBatch.map(b => ({ ...b.source, text: b.numberedText })))
+            : numberedBatch.map((b, i) => `SOURCE ${i}\n${b.numberedText}${b.hints ? '\n' + b.hints : ''}`).join('\n\n');
         const trackingHint = settings.autoCommitments !== false && (graph.commitments?.size || graph.facts?.size)
             ? backfillTrackingHint(graph,targetBatch) : '';
         const prompt = `${anchorHeader}${trackingHint}${graph.activePersonaId ? backfillPersonaHint(graph,targetBatch) : ''}\nKnown memory owners (reuse names, do not invent knowledge): ${JSON.stringify(roster)}\nAuthor-excluded memory owners (do not register or grant): ${JSON.stringify(excluded)}\n\n${rawPrompt}`;
         return traceApiCall(escaped ? '回填重试' : '回填提取', ctx, async diagnostics => {
             const raw = await generateSummary(apiCfg, {
+                ...STRUCTURED_EXTRACTION_OPTIONS,
                 systemPrompt: settings.recallV2?.theoryOfMind===false ? attemptSysPrompt.replace(beliefRule,'') : attemptSysPrompt, prompt, diagnostics, graphBuild:true, requireComplete:true,
                 signal: controller?.signal, timeoutMs: 300000,
                 ...(bypassTransAmFetch !== undefined ? { bypassTransAmFetch } : {})
@@ -139,12 +160,12 @@ export function createBackfillRequests(ctx,settings,{controller,active,abortErr,
     };
     function select(eligible,index) {
         return nextBatch(eligible,graph,{maxTokens:effectiveInputTokens,overheadTokens,
-            perSourceOverheadTokens:32,maxCount:effectiveMaxCount,index});
+            perSourceOverheadTokens:64,maxCount:effectiveMaxCount,index});
     }
 
     async function extract(batch,completed,remaining,check) {
         let activeBatch = batch;
-        const estTokens = estimateBatchTokens(batch, { overheadTokens, perSourceOverheadTokens: 32 });
+        const estTokens = estimateBatchTokens(batch, { overheadTokens, perSourceOverheadTokens: 64 });
         setProgress(`提取中：已核验 ${completed} 个来源，待处理 ${remaining} 个，本批 ${batch.length} 个（约 ${estTokens} tokens）…`);
         let attemptRes = null;
         let lastErr = null;

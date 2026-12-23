@@ -10,7 +10,7 @@ import { reconcileFloors } from './branch_sync.js';
 import { graph } from './runtime_session.js';
 import { beginManualJob, finishManualJob, rubyBusy } from './turn_lifecycle.js';
 import { syncHaroBridgeState } from './integration_bridge.js';
-import { buildBackfillSystemPrompt, generateSummary } from './provider_api.js';
+import { buildBackfillSystemPrompt, generateSummary, STRUCTURED_EXTRACTION_OPTIONS } from './provider_api.js';
 import { captureBackfillBatch, detachedBackfillGraph, saveBackfill } from './backfill_commit.js';
 import { drainDeferredSilentJobs } from './task_recovery.js';
 import { refreshMemoryPanel } from './memory_panel.js';
@@ -116,6 +116,7 @@ export async function startNpcRepair(npcId, mode='smart') {
             try {
                 decoded=await traceApiCall('单人物补缺',ctx,async diagnostics=>{
                     const raw=await generateSummary(config,{
+                        ...STRUCTURED_EXTRACTION_OPTIONS,
                         systemPrompt:sys,prompt:buildNpcRepairPrompt(graph,target,batch,{legacyKernelHeader}),
                         diagnostics,graphBuild:true,requireComplete:true,signal:controller?.signal,timeoutMs:300000
                     },ctx);

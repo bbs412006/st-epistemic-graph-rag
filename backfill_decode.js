@@ -15,6 +15,7 @@ import { normalizeNarrative } from './narrative_threads.js';
 import { reservedPersonaId } from './persona_identity.js';
 import { serviceNotice } from './narrator_memory.js';
 import { appendWriteAudit, auditWrite, createWriteAudit, writeSourceLabel } from './write_audit.js';
+import { hydrateSentenceAnchors, indexSentences } from './sentence_anchor.js';
 
 function parseItemSourceIndex(item) {
     const rawIdx = item?.source ?? item?.sourceIndex ?? item?.index;
@@ -121,6 +122,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         if (!item || typeof item !== 'object' || !Array.isArray(item.facts)) throw Error('来源格式错误，当前批未保存');
         if (item.grants != null && !Array.isArray(item.grants)) throw Error('来源格式错误，当前批未保存');
         if (item.participants != null && !Array.isArray(item.participants)) throw Error('来源格式错误，当前批未保存');
+        item = hydrateSentenceAnchors(item, indexSentences(s.text));
         const rawRow=!s.book && s.refs?.length===1 ? chat?.[s.refs[0][0]] : null;
         // An explicitly approved unclosed-plan candidate is already bound
         // to one stamped floor and swipe by planSources.
@@ -203,6 +205,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 ...(factFloor !== undefined && { messageId: factFloor }),
                 ...(factTime ? { timestamp: factTime } : {}),
                 content: f.content,
+                ...(f.category ? { category: f.category } : {}),
                 ...(narrative && tracking.has(localId) && { narrative }),
                 ...(f.state && { state: f.state }),
                 ...(f.quote && { quote:f.quote }),

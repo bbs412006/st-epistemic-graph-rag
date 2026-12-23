@@ -9,6 +9,7 @@ import { personSection, profileOwner, isProfileHeading, staticProfileFields, pla
 import { characterRules } from './character_contract.js';
 import { isGenericTitleAlias } from './graph_primitives.js';
 import { DEFAULT_LORE_PROFILE_RULES, interpolatePromptTemplate } from './prompt_registry.js';
+import { formatNumberedProse } from './sentence_anchor.js';
 
 const MECHANISM_ZH_TITLE_RE = /(?:思维链|状态栏|变量(?:表|规则|初始化)?|大总结|阶段摘要|事件｜|未决定事项|抽签池|立绘(?:展示|触发)?|插图规则|前端美化|正则规则|格式规范|输出格式|系统指令|行动选项|合理性审查)/;
 const MECHANISM_EN_TITLE_RE = /(?:^|[\s·_\/\-【\[])(?:cot|mvu|initvar|system|prompt|rule|format|schema|script|style|css|html|ui|summary)(?:$|[\s·_\/\-】\]])/i;
@@ -178,24 +179,34 @@ export async function collectCharacterLoreEntries(ctx, { excludeBooks = [], watc
 // A book can disambiguate a name in an actual excerpt; it is never
 // itself evidence that the character witnessed the event. Only explicit,
 // unique alias fields on a single named profile are eligible.
-export function indexedLoreNames(entries) {
-    const owners=new Map(), people=new Set();
+export function indexedLoreCatalog(entries) {
+    const owners = new Map(), people = new Set();
     for (const entry of entries || []) {
         if (!entry?.content || STAGE_GATED_HEADING_RE.test(entry.comment || '')) continue;
-        const clean=partitionLore(entry.content).text;
-        const headers=[...new Set(clean.split(/\r?\n/u).map(line=>profileOwner(line)).filter(Boolean))];
-        const owner=headers.length===1 ? headers[0] :
+        const clean = partitionLore(entry.content).text;
+        const headers = [...new Set(clean.split(/\r?\n/u).map(line => profileOwner(line)).filter(Boolean))];
+        if (headers.length > 1 && headers.length <= 8) {
+            for (const h of headers) {
+                if (h && /^[\p{L}·]{2,32}$/u.test(h) && !isGenericTitleAlias(h)) people.add(h);
+            }
+        }
+        const owner = headers.length === 1 ? headers[0] :
             !headers.length && entry.keys?.includes(entry.comment) ? entry.comment : '';
         if (!owner || !/^[\p{L}·]{2,32}$/u.test(owner) || isGenericTitleAlias(owner)) continue;
         people.add(owner);
-        const aliases=heuristicExtractProfileFromLore(owner,personSection(clean,owner,entry.keys)).aliases;
+        const aliases = heuristicExtractProfileFromLore(owner, personSection(clean, owner, entry.keys)).aliases;
         for (const a of aliases) {
-            if (a.length<2 || !/^[\p{L}·]{2,24}$/u.test(a) || a===owner || /^(?:自己|主角|玩家|user|you)$/iu.test(a)) continue;
-            if (!owners.has(a)) owners.set(a,owner);
-            else if (owners.get(a)!==owner) owners.set(a,null);
+            if (a.length < 2 || !/^[\p{L}·]{2,24}$/u.test(a) || a === owner || /^(?:自己|主角|玩家|user|you)$/iu.test(a)) continue;
+            if (!owners.has(a)) owners.set(a, owner);
+            else if (owners.get(a) !== owner) owners.set(a, null);
         }
     }
-    return new Map([...owners].filter(([alias,id])=>id && !people.has(alias)));
+    const aliases = new Map([...owners].filter(([alias, id]) => id && !people.has(alias)));
+    return { people, aliases };
+}
+
+export function indexedLoreNames(entries) {
+    return indexedLoreCatalog(entries).aliases;
 }
 
 /**
@@ -372,7 +383,7 @@ export function heuristicExtractProfileFromLore(npcName, combinedText) {
     }
     if (structured.affiliation) out.affiliation=structured.affiliation;
     // Alias and ability evidence keeps the stricter single-line syntax.
-    const rawAliases = findField('别名|外号|小名|称呼|昵称|代号|Alias|Nickname');
+    const rawAliases = findField('别名|别称|外号|小名|称呼|昵称|代号|Alias|Nickname');
     if (rawAliases) {
         out.aliases = rawAliases
             .split(/[,，、/／;；\s]+/)
@@ -583,6 +594,8 @@ export function buildSilentTurnExtractionMessages({
     floor = 0,
     userText = '',
     assistantText = '',
+    sentenceIndex = null,
+    rosterHints = '',
     knownNpcs = [],
     excludedNpcs = [],
     storyTimeHint = '',
@@ -595,23 +608,27 @@ export function buildSilentTurnExtractionMessages({
 } = {}) {
     const defaultSys = [
         '你是多角色知情边界图谱抽取器（Epistemic GraphRAG）。请阅读本轮「玩家输入」与「助手剧情正文」，仅提取影响后续剧情的关键原子事件、精确知情权限边以及角色固有属性变化。',
+        '若正文已按 [S1] [S2] ... 分句编号，请优先用 "quoteIds":[1]（跨句代词指代可连标前句如 [1,2]）锚定原句，系统会自动无损回填原文；如手写 quote 请勿带 [S#] 前缀。',
         '铁律：',
         '1. 玩家发言中未说出口的心理活动、计划、动机、感受对其他角色 0% 可见，严禁授权给任何未获知的角色。',
-        '2. 只记影响后续剧情的关键事件（决策/规矩/约定、秘密或隐藏物揭露、重要旧账/信息披露、物品/地点/关系/状态实质变化）；行动选项、状态面板、思考块、单纯路过/提及不算「发生」，略过无新进展的调情/斗嘴/逐帧肢体描写，同一场连续互动合并为 1 条概要（常规每轮 0~2 条，无实质进展填 noNewFacts:true）。',
+        '2. 事件分类白名单与粒度红线：只记影响后续剧情的关键事件，每条 fact 须归入 6 类 category 之一——decision（决策/规矩/约定）、reveal（秘密/线索/隐藏物/旧账揭露）、transfer（物品/地点/权力易手）、state（伤势/身份/修为/处境实质变化）、relation（关系实质转折）、plot（其他关键剧情推进）。行动选项、状态面板、思考块、单纯路过/提及不算「发生」，塞不进这 6 类的调情/斗嘴/逐帧肢体描写一律略过，同一场连续互动合并为 1 条概要（常规每轮 0~2 条，无实质进展填 noNewFacts:true）。',
         '即使没有新增事实，仍按实填 present、单回合切场前较早同场者 earlierPresent（无切场省略）和直接听到上条玩家发言的 userPresent。在场不自动知情。分开记录可见迹象与隐情，转述记 sourceNpc 和实际听到的版本 distortedContent，重提约定不算兑现。',
-        '3. 严禁把卡名/标题当作角色名；尽量复用已知角色名。trackedNpcs 须列出本轮出场或被提及的重要具名/常驻角色（含主角，不含无名路人，不可留空数组屏蔽已授权角色）；若出现稳定专属昵称可填 aliases:{"真名":["昵称"]}（绝不填大叔/老板/先生等通用泛称）。',
-        '4. 强制授权：只要 facts 非空，严禁把 grants 留空——每条在场事实须把全部在场当事人（主动方、被动方/主角与明确目击者）各自写一条 grant（切勿只写一人，也勿产出无人知晓的在场孤立事实）；npcId 须用剧情原文/中文真名（严禁留空或写成拼音/英文代号如 su_qing）。isSecret:true 仅限刻意隐瞒的秘密/暗藏，当场公开说出口或翻开展示给在场者的内容填 false。quote 逐人照录含角色名的完整原句（主角正文可用「你」「我」或第三人称「他/她」；若紧接前句以代词指代，可连同含角色名的前句一起照录），排除否定、假设、离场和听不见的情况。仅授权 ACTOR(亲历，明确电话/传音/书信等远程通讯参与可标 remote:true) / WITNESS(目击) / HEARSAY(听闻) / INFERRED(推断，附该角色已知线索的 basisFactIds) / RUMOR_FALSE(谣言)。听闻、推断、谣言须填本人版本 distortedContent（普通 ACTOR/WITNESS 勿填 distortedContent/sourceNpc/noticedCue）。若事实标记 subtle:true 或 requiresAbilities 非空，直接目击的 grant 须填观察机会 noticedCue；替代旧状态时填 supersedesFactId。',
-        '5. 首次明确的身份、外貌、处境、性格也要建档。profilePatches 按人附具名 quote 原句（主角可用「你」），字段值摘录原词，未知省略。无新增事实也可建档。逐人检查亲历、接收和明确目击，按同一事实分别给出 grants，不把在场当知情。康复、调职和易手同步写入事实的 state，回忆和假设不能改写现状（勿给角色私自编造 abilities）。',
-        '6. 可选字段：若本轮出现明确的单向主观态度变化，可填 relations:[{"from":"角色A","to":"目标B","stance":"警戒/信任/敌视/暗恋","trust":"低/中/高","note":"一句话印象"}]。',
+        '3. 严禁把卡名/标题当作角色名；尽量复用已知角色名。若下文附带「已命中已知角色句号」提示，请据此核对在场者与仅对白提及者，新出场具名角色仍照常按原文真名提取。trackedNpcs 须列出本轮出场或被提及的重要具名/常驻角色（含主角，不含无名路人，不可留空数组屏蔽已授权角色）；若出现稳定专属昵称可填 aliases:{"真名":["昵称"]}（绝不填大叔/老板/先生等通用泛称）。',
+        '4. 强制授权：只要 facts 非空，严禁把 grants 留空——每条在场事实须把全部在场当事人（主动方、被动方/主角与明确目击者）各自写一条 grant（切勿只写一人，也勿产出无人知晓的在场孤立事实）；npcId 须用剧情原文/中文真名（严禁留空或写成拼音/英文代号如 su_qing）。isSecret:true 仅限刻意隐瞒的秘密/暗藏，当场公开说出口或翻开展示给在场者的内容填 false。优先用 quoteIds 标明含获知者与依据的句号（跨句代词指代连标前句如 [1,2]），或用 quote 逐人照录含角色名的完整原句（主角正文可用「你」「我」或第三人称「他/她」），排除否定、假设、离场和听不见的情况。仅授权 ACTOR(亲历，明确电话/传音/书信等远程通讯参与可标 remote:true) / WITNESS(目击) / HEARSAY(听闻) / INFERRED(推断，附该角色已知线索的 basisFactIds) / RUMOR_FALSE(谣言)。听闻、推断、谣言须填本人版本 distortedContent（普通 ACTOR/WITNESS 勿填 distortedContent/sourceNpc/noticedCue）。若事实标记 subtle:true 或 requiresAbilities 非空，直接目击的 grant 须填观察机会 noticedCue；替代旧状态时填 supersedesFactId。',
+        '5. 首次明确的身份、外貌、处境、性格也要建档。profilePatches 按人附 quoteIds 或具名 quote 原句（主角可用「你」），字段值摘录原词，未知省略。无新增事实也可建档。逐人检查亲历、接收和明确目击，按同一事实分别给出 grants，不把在场当知情。康复、调职和易手同步写入事实的 state，回忆和假设不能改写现状（勿给角色私自编造 abilities）。',
+        '6. 可选字段：若本轮出现明确的单向主观态度变化，可填 relations:[{"from":"角色A","to":"目标B","stance":"警戒/信任/敌视/暗恋","trust":"低/中/高","note":"一句话印象","evidenceIds":[1]}]。',
         '每条事实可附 importance（milestone 仅重大转折，其次 high、normal、low），focalEntities 和 secondaryEntities 数组填 entities 中的主次实体，互斥，不确定省略。仅用于检索，不授权、不置顶，勿与伏笔重要度混用。',
         '7. 只给实际出现或进展的伏笔在对应 facts 项内加 narrative:{"key":"同一线索沿用稳定名称","status":"open|progress|partial|resolved","importance":1}。重要度1至3。线索和真相分开，未证实的推测不能算揭晓。',
-        '8. 明确成立或有变化的约定写 commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"沿用原编号，不明留空","content":"具体事由","knowers":["仅本次实际获知者"],"withNpcs":["约定对象"],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"含知情者和具体事项的完整原句","factId":"本轮来源事实编号"}]。已有约定勿重建，保留当事人和事由。改期或更改条件用 reschedule，向他人告知已有进展用 inform。提议未必成立，重提、计划、到期不算履约或失约。无获知依据时不登记。',
-        ...(personaName ? [`主角「${personaName}」与其他角色完全一致：正文中的第一人称「我」、第二人称「你」或第三人称「他/她」（以及玩家输入中的「我」）均可指主角「${personaName}」，请统一用真名「${personaName}」记录 present、earlierPresent、trackedNpcs、grants、profilePatches、relations、commitments 与 aliases。主角身份、职业、伤势和重要物品变化同步写入 facts[].state 与 profilePatches，附正文 quote，分清物主与持有人；relations 中主角态度可据上条用户原话或正文明确描写并附 evidence 原句。`] : []),
+        '8. 明确成立或有变化的约定写 commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"沿用原编号，不明留空","content":"具体事由","knowers":["仅本次实际获知者"],"withNpcs":["约定对象"],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quoteIds":[1],"quote":"含知情者和具体事项的完整原句","factId":"本轮来源事实编号"}]。已有约定勿重建，保留当事人和事由。改期或更改条件用 reschedule，向他人告知已有进展用 inform。提议未必成立，重提、计划、到期不算履约或失约。无获知依据时不登记。',
+        ...(personaName ? [`主角「${personaName}」与其他角色完全一致：正文中的第一人称「我」、第二人称「你」或第三人称「他/她」（以及玩家输入中的「我」）均可指主角「${personaName}」，请统一用真名「${personaName}」记录 present、earlierPresent、trackedNpcs、grants、profilePatches、relations、commitments 与 aliases。主角身份、职业、伤势和重要物品变化同步写入 facts[].state 与 profilePatches，附 quoteIds/正文 quote，分清物主与持有人；relations 中主角态度可据上条用户原话或正文明确描写并附 evidenceIds/evidence 原句。`] : []),
         '略过纯景物、重复动作与无新进展的逐帧互动流水账。单纯离场只更新在场名单，未见、未闻、不知情只限制授权，不单列事实。持续公共变化的 facts[].content 照录正文完整原句。重要幕后事实可以没有知情人，逐人核对谁真的看到、听到或参与，禁止填旁白开关。',
-        '逐场复核直到最后一句，检查物品易手、身份伤势、约定变更与结果、信息传递、关系变化和伏笔揭晓。转述只记当事人实际收到的版本。每条事实附 quote 原文，逐项核对编号。核对完确实无新增时填 noNewFacts:true、facts:[] 和 grants:[]。',
+        '逐场复核直到最后一句，检查物品易手、身份伤势、约定变更与结果、信息传递、关系变化和伏笔揭晓。转述只记当事人实际收到的版本。每条事实附 quoteIds 或 quote 原文，逐项核对编号。核对完确实无新增时填 noNewFacts:true、facts:[] 和 grants:[]。',
         characterRules({allowBeliefs}),
+        '正反范例（校准提取粒度）：',
+        '- [该记] [S1] 洛玉衡打开紫檀立柜，柜中竟放着萧既白半年前丢失的暖玉扳指。 -> 记 1 条 category:"reveal"、isSecret:false、quoteIds:[1]，同时为洛玉衡(ACTOR)与在场的萧既白(WITNESS)各写一条 grant(quoteIds:[1])。',
+        '- [勿拆琐事] 连续数段亲吻、斗嘴、挑逗或重复肢体动作但无新约定/新秘密/物品或位置变化 -> 不逐句拆成多条事实；若整场仅促成一项结果（如决定改期或转场），合并为 1 条；无实质变化则 facts:[]、grants:[]、noNewFacts:true。',
         '9. 仅输出一个严格合法的 JSON 对象，不要代码块或额外说明：',
-        '{"storyTime":"","location":"","present":[],"earlierPresent":[],"trackedNpcs":["本轮重要具名角色"],"userPresent":[],"facts":[{"id":"f1","content":"","quote":"正文原句","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"角色真名","factId":"f1","sourceType":"ACTOR","quote":"含角色名的本人获知原句"}],"aliases":{},"profilePatches":[{"npc":"角色真名","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quote":"具名原句"}],"relations":[],"commitments":[]}'
+        '{"storyTime":"","location":"","present":[],"earlierPresent":[],"trackedNpcs":["本轮重要具名角色"],"userPresent":[],"facts":[{"id":"f1","category":"decision|reveal|transfer|state|relation|plot","content":"","quoteIds":[1],"quote":"正文原句","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"角色真名","factId":"f1","sourceType":"ACTOR","quoteIds":[1],"quote":"含角色名的本人获知原句"}],"aliases":{},"profilePatches":[{"npc":"角色真名","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quoteIds":[1],"quote":"具名原句"}],"relations":[],"commitments":[]}'
     ].join('\n');
     const sys = typeof customSystemRules === 'string' && customSystemRules.trim()
         ? interpolatePromptTemplate(customSystemRules.trim(), { personaName: personaName || '' })
@@ -628,10 +645,15 @@ export function buildSilentTurnExtractionMessages({
         storyScopeDesc ? `正文提取范围：${storyScopeDesc}` : ''
     ].filter(Boolean).join('\n');
 
+    const bodySection = sentenceIndex?.sentences?.length
+        ? `\n【本轮助手正文（已按句编号，优先用 quoteIds 引用句号）】：\n${formatNumberedProse(sentenceIndex).slice(0, 5200)}`
+        : `\n【本轮助手正文】：\n${String(assistantText).slice(0, 4200)}`;
+
     const user = [
         metaLines,
+        rosterHints ? `\n${rosterHints}` : '',
         userText ? `\n【本轮玩家输入】：\n${String(userText).slice(0, 1400)}` : '',
-        `\n【本轮助手正文】：\n${String(assistantText).slice(0, 4200)}`
+        bodySection
     ].filter(Boolean).join('\n');
 
     return [

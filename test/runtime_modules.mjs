@@ -10,11 +10,12 @@ export {identityTimeline} from '../character_identity.js';
 export {applyStoryBeliefs} from '../perspective_beliefs.js';
 export {applyNpcRelations} from '../role_turn.js';
 export * from '../profile_review.js';
-export {collectCharacterLoreEntries,matchLoreEntriesForNpc,localBackfillProfile,profileSettingSources,extractLocalLoreSeed} from '../lore_profile_sync.js';
+export {collectCharacterLoreEntries,matchLoreEntriesForNpc,localBackfillProfile,profileSettingSources,extractLocalLoreSeed,indexedLoreCatalog} from '../lore_profile_sync.js';
 export {GROUP_TERMS,isGenericTitleAlias} from '../graph_primitives.js';
 export {reconcileRejectedPairs} from '../floor_evidence.js';
 export {currentRelations} from '../persona_link.js';
 export {buildInlineConsolidationPrompt} from '../episode_consolidation.js';
 export {quoteMatches} from '../backfill_evidence.js';
 export * from '../prompt_registry.js';
-
+export * from '../sentence_anchor.js';
+export {STRUCTURED_EXTRACTION_OPTIONS} from '../provider_api.js';

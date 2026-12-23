@@ -589,6 +589,8 @@ async function runWithAbortAndTimeout(fn, { signal, timeoutMs, timeoutMessage })
 
 // The diagnostic object is local to one call. Do not store server messages,
 // request headers, prompts, reasoning or the raw response in it.
+const REJECTED_CONSTRAINTS = Symbol('rejectedStructuredConstraints');
+
 function noteProviderError(info, error) {
     if (!info || !error) return;
     const codes = ['context_length_exceeded','invalid_request_error','unsupported_parameter','invalid_api_key',
@@ -597,9 +599,29 @@ function noteProviderError(info, error) {
     const code = [error.code, error.status, error.type].find(value => codes.includes(value));
     if (code) info.providerCode = code;
     if (['max_tokens','max_completion_tokens','maxOutputTokens','model','messages','thinking','thinking.type',
-        'enable_thinking','thinking_budget','reasoning_effort','reasoning','reasoning.effort','chat_template_kwargs','thinkingConfig','thinkingBudget','thinkingLevel'].includes(error.param)) {
+        'enable_thinking','thinking_budget','reasoning_effort','reasoning','reasoning.effort','chat_template_kwargs',
+        'thinkingConfig','thinkingBudget','thinkingLevel','temperature','response_format','response_format.type',
+        'responseMimeType','response_mime_type'].includes(error.param)) {
         info.parameter = error.param;
     }
+}
+
+function classifyStructuredConstraintRejection(error, rawText = '') {
+    const param = String(error?.param || '').toLowerCase();
+    const msg = String(error?.message || rawText || '');
+    const code = String(error?.code || error?.type || error?.status || '').toLowerCase();
+    if (/context_length|model_not_found|invalid_api_key|insufficient_quota|rate_limit|unauthenticated|permission_denied/i.test(code)) {
+        return null;
+    }
+    const jsonMode = param.includes('response_format') || param.includes('responsemimetype') || param.includes('response_mime_type') ||
+        /\b(?:response_format|responseMimeType|response_mime_type|json_object|structured\s*output)\b/i.test(msg);
+    const temperature = param === 'temperature' || /\btemperature\b/i.test(msg);
+    const knownOtherParam = Boolean(param) && !jsonMode && !temperature;
+    const mentionsThinking = /\b(?:thinking|enable_thinking|thinking_budget|reasoning_effort|reasoning|chat_template_kwargs|thinkingConfig|thinkingBudget|thinkingLevel|max_tokens|max_completion_tokens|maxOutputTokens)\b/i.test(msg);
+    const genericParam = !jsonMode && !temperature && !knownOtherParam && !mentionsThinking &&
+        (/unsupported_parameter|invalid_argument/i.test(code) || /unknown\s+(?:field|name|parameter)|unsupported\s+(?:parameter|field)|extra\s+inputs/i.test(msg));
+    if (!jsonMode && !temperature && !genericParam) return null;
+    return { jsonMode, temperature, genericParam };
 }
 
 function noteProviderReply(info, data) {
@@ -631,21 +653,23 @@ function noteProviderReply(info, data) {
 async function extractSafeErrorStatus(response, info) {
     try {
         const text = await response.text();
-        if (!text || text.length > 16384) return '';
-        const parsed = JSON.parse(text);
-        noteProviderError(info, parsed?.error);
+        if (!text || text.length > 16384) return { tag: '', rejected: null };
+        let parsed = null;
+        try { parsed = JSON.parse(text); } catch { /* plain text error body */ }
+        if (parsed?.error) noteProviderError(info, parsed.error);
+        const rejected = classifyStructuredConstraintRejection(parsed?.error, parsed ? '' : text);
         const status = parsed?.error?.status ?? parsed?.error?.code;
-        if (typeof status === 'string' && /^[A-Z][A-Z0-9_]{1,40}$/.test(status)) {
-            return status;
-        }
+        const tag = typeof status === 'string' && /^[A-Z][A-Z0-9_]{1,40}$/.test(status) ? status : '';
+        return { tag, rejected };
     } catch { /* ignore non-JSON or read errors */ }
-    return '';
+    return { tag: '', rejected: null };
 }
 
 async function buildHttpError(prefix, response, info) {
-    const tag = await extractSafeErrorStatus(response, info);
+    const { tag, rejected } = await extractSafeErrorStatus(response, info);
     const error = new Error(`${prefix} (HTTP ${response.status}${tag ? ' ' + tag : ''})`);
     error.status = response.status;
+    if (rejected) error[REJECTED_CONSTRAINTS] = rejected;
     if (error.status === 429) {
         const retry = response.headers?.get?.('Retry-After')?.trim() || '';
         const delay = /^\d+(?:\.\d+)?$/.test(retry) ? Math.ceil(Number(retry) * 1000)
@@ -1343,9 +1367,42 @@ function normalizeEmptyGenerationError(err, label = '酒馆主接口') {
     return wrapped;
 }
 
+export const STRUCTURED_EXTRACTION_OPTIONS = Object.freeze({ temperature: 0.1, jsonMode: true });
+
+const structuredConstraintCaps = new Map();
+
+export function clearStructuredConstraintCache() {
+    structuredConstraintCaps.clear();
+}
+
+function structuredConstraintKey(format, config) {
+    return `${format}|${String(config?.baseUrl || '').trim().toLowerCase()}|${String(config?.model || '').trim().toLowerCase()}`;
+}
+
+function setStructuredConstraintCap(key, patch) {
+    const prev = structuredConstraintCaps.get(key) || {};
+    if (!structuredConstraintCaps.has(key) && structuredConstraintCaps.size >= 128) {
+        const oldest = structuredConstraintCaps.keys().next().value;
+        if (oldest !== undefined) structuredConstraintCaps.delete(oldest);
+    }
+    structuredConstraintCaps.set(key, { ...prev, ...patch });
+}
+
+function supportsSamplingTemperature(model, thinking) {
+    const clean = String(model || '').trim().toLowerCase().replace(/^models\//, '');
+    const leaf = clean.includes('/') ? clean.slice(clean.lastIndexOf('/') + 1) : clean;
+    if (/^(?:o1|o3|o4)(?:[-.]|$)/.test(leaf)) return false;
+    if (/deepseek-reasoner/.test(leaf)) return false;
+    // OpenAI GPT-5 reasoning models disallow custom temperature unless reasoning_effort is 'none'.
+    if (/^gpt-5(?:[-.]|$)/.test(leaf) && thinking?.params?.reasoning_effort !== 'none') return false;
+    // Anthropic extended thinking rejects temperature != 1.
+    if (/claude/.test(leaf) && thinking?.params?.thinking?.type === 'enabled') return false;
+    return true;
+}
+
 export async function generateSummary(config, {
     systemPrompt = '', prompt = '', responseLength, signal, timeoutMs = 300000, requireComplete = false,
-    graphBuild = false, kind, diagnostics, bypassTransAmFetch
+    graphBuild = false, kind, diagnostics, bypassTransAmFetch, temperature, jsonMode = false
 } = {}, ctx = {}, keyOverride) {
     // Only explicitly scoped calls use thinking overrides. A shared analysis
     // connection uses the summary key namespace with its own generation options.
@@ -1430,41 +1487,95 @@ export async function generateSummary(config, {
     const format = resolveProviderApiFormat(normalized);
     const thinking = override ? graphThinkingPlan({...normalized,maxOutputTokens:responseLength}) : null;
     if (thinking) noteThinking(diagnostics, thinking);
-    if (format === 'google') {
-        const cleanModel = stripGoogleModelPrefix(normalized.model);
-        if (!cleanModel) throw new Error('请填写模型名称');
+
+    const reqTemp = typeof temperature === 'number' && Number.isFinite(temperature) && temperature >= 0 && temperature <= 2
+        ? temperature : undefined;
+    const capKey = structuredConstraintKey(format, normalized);
+    const cap = structuredConstraintCaps.get(capKey) || {};
+    let applyTemp = reqTemp !== undefined && !cap.noTemperature && supportsSamplingTemperature(normalized.model, thinking);
+    let applyJson = jsonMode === true && !cap.noJsonMode;
+
+    const sendDirect = async () => {
+        if (diagnostics) {
+            if (applyTemp) diagnostics.temperature = reqTemp;
+            else delete diagnostics.temperature;
+            if (applyJson) diagnostics.jsonMode = true;
+            else delete diagnostics.jsonMode;
+        }
+        if (format === 'google') {
+            const cleanModel = stripGoogleModelPrefix(normalized.model);
+            if (!cleanModel) throw new Error('请填写模型名称');
+            const payload = {
+                ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
+                contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                generationConfig: {
+                    ...(hasExplicitLength ? { maxOutputTokens: responseLength } : {}),
+                    ...(applyTemp ? { temperature: reqTemp } : {}),
+                    ...(applyJson ? { responseMimeType: 'application/json' } : {}),
+                    ...(thinking ? { thinkingConfig: thinking.params } : {}),
+                },
+                safetySettings: GOOGLE_SAFETY_SETTINGS,
+            };
+            const endpointPath = `/models/${encodeURIComponent(cleanModel)}:${useStream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`;
+            const data = await runWithAbortAndTimeout(
+                effectiveSignal => googleRequest(account, normalized, endpointPath, payload, keyOverride, effectiveSignal, diagnostics, useStream),
+                { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
+            );
+            if (requireComplete) checkOutputLimit(data);
+            return extractGoogleText(data);
+        }
+
         const payload = {
-            ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
-            contents: [{ role: 'user', parts: [{ text: prompt }] }],
-            generationConfig: {
-                ...(hasExplicitLength ? { maxOutputTokens: responseLength } : {}),
-                ...(thinking ? { thinkingConfig:thinking.params } : {}),
-            },
-            safetySettings: GOOGLE_SAFETY_SETTINGS,
+            model: normalized.model,
+            messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
+            ...(applyTemp ? { temperature: reqTemp } : {}),
+            ...(applyJson ? { response_format: { type: 'json_object' } } : {}),
+            ...thinking?.params,
+            stream: useStream
         };
-        const endpointPath = `/models/${encodeURIComponent(cleanModel)}:${useStream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`;
+        if (hasExplicitLength) payload.max_tokens = responseLength;
         const data = await runWithAbortAndTimeout(
-            effectiveSignal => googleRequest(account, normalized, endpointPath, payload, keyOverride, effectiveSignal, diagnostics, useStream),
+            effectiveSignal => compatibleRequest(account, normalized, payload, keyOverride, effectiveSignal, diagnostics, useStream),
             { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
         );
-        if (requireComplete) checkOutputLimit(data);
-        return extractGoogleText(data);
-    }
-
-    const payload = {
-        model: normalized.model,
-        messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
-        ...thinking?.params,
-        stream: useStream
+        const text = extractChoiceText(data, requireComplete);
+        if (typeof text !== 'string' || !text.trim()) throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
+        return text;
     };
-    if (hasExplicitLength) payload.max_tokens = responseLength;
-    const data = await runWithAbortAndTimeout(
-        effectiveSignal => compatibleRequest(account, normalized, payload, keyOverride, effectiveSignal, diagnostics, useStream),
-        { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
-    );
-    const text = extractChoiceText(data, requireComplete);
-    if (typeof text !== 'string' || !text.trim()) throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
-    return text;
+
+    const fallbacks = [];
+    for (let retry = 0; retry < 3; retry++) {
+        try {
+            return await sendDirect();
+        } catch (err) {
+            const rejected = err?.[REJECTED_CONSTRAINTS];
+            const status = Number(err?.status);
+            if (!(applyTemp || applyJson) || ![400, 422].includes(status) || !rejected || err?.name === 'AbortError') {
+                throw err;
+            }
+            let nextTemp = applyTemp;
+            let nextJson = applyJson;
+            if (rejected.jsonMode && applyJson) nextJson = false;
+            if (rejected.temperature && applyTemp) nextTemp = false;
+            if (nextJson === applyJson && nextTemp === applyTemp && rejected.genericParam && !thinking) {
+                if (applyJson) nextJson = false;
+                else if (applyTemp) nextTemp = false;
+            }
+            if (nextJson === applyJson && nextTemp === applyTemp) throw err;
+            const patch = {};
+            if (applyJson && !nextJson) { patch.noJsonMode = true; fallbacks.push('json_mode'); }
+            if (applyTemp && !nextTemp) { patch.noTemperature = true; fallbacks.push('temperature'); }
+            setStructuredConstraintCap(capKey, patch);
+            applyJson = nextJson;
+            applyTemp = nextTemp;
+            if (diagnostics) {
+                delete diagnostics.parameter;
+                delete diagnostics.providerCode;
+                diagnostics.constraintFallback = fallbacks.join(',');
+            }
+        }
+    }
+    throw new Error('自定义接口参数降级重试失败');
 }
 
 // A provider can omit every index and use input order. Once an index is
