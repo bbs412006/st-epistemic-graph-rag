@@ -528,8 +528,8 @@ function detectProfileGender(npc) {
     if (!profile || typeof profile !== 'object') return '';
     const joined = Object.values(profile).filter(v => typeof v === 'string').join(' ');
     if (!joined) return '';
-    const female = /(?:^|[^\p{L}])她(?!们)|少女|女子|女性|姑娘|师姐|师妹|姐姐|妹妹|小姐|夫人|公主|女王|魔女|妖女|圣女|仙子|女修|长裙/u.test(joined);
-    const male = /(?:^|[^\p{L}])他(?!们)|少年|男子|男性|公子|师兄|师弟|哥哥|弟弟|先生|少爷|皇子|王爷|男修|男子常服/u.test(joined);
+    const female = /(?<![\p{L}其])她(?!们)|少女|女子(?![常衣寝服鞋袍衫裤])|女性|姑娘|师姐|师妹|姐姐|妹妹|小姐|夫人|公主|女王|魔女|妖女|圣女|仙子|女修|长裙/u.test(joined);
+    const male = /(?<![\p{L}其无别])他(?![们人日处方乡辈])|少年|男子(?![常衣寝服鞋袍衫裤])|男性|公子|师兄|师弟|哥哥|弟弟|先生|少爷|皇子|王爷|男修|帮主|老祖宗/u.test(joined);
     if (female && !male) return '她';
     if (male && !female) return '他';
     return '';
@@ -702,13 +702,8 @@ export function scanFloorRosterHints(sentenceIndex, {
 
     const fullNonDialogue = splitSentences.map(s => s.nonDialogue).join('\n');
     const floorHasYou = /(?:你(?!们)|\byou\b)/iu.test(fullNonDialogue);
-    const floorHasHe = /他(?!们)/u.test(fullNonDialogue);
-    const floorHasShe = /她(?!们)/u.test(fullNonDialogue);
-    const cardFirstPerson = Boolean(
-        !isUserMessage && cardCharName && validCandidateName(cardCharName) &&
-        !matchSurfaceForm(fullNonDialogue, cardCharName) &&
-        /(?:我(?!们)|\bI\b)/u.test(fullNonDialogue) && !floorHasYou
-    );
+    const floorHasHe = /(?<![其无别])他(?![们人日处方乡辈])/u.test(fullNonDialogue);
+    const floorHasShe = /(?<![其])她(?!们)/u.test(fullNonDialogue);
 
     const hits = [];
     let otherNarrationCount = 0;
@@ -739,6 +734,20 @@ export function scanFloorRosterHints(sentenceIndex, {
         }
     }
 
+    const cardExcludedOrTitle = Boolean(
+        cardCharName && (
+            excluded.has(cardCharName.toLowerCase()) ||
+            /(?:模拟器|世界|物语|剧本|群像|故事|传记|合集|后宫|篇章|系统|助手|旁白|narrator|scenario|world|simulator)/iu.test(cardCharName) ||
+            /[《》【】\[\]()（）/|]/u.test(cardCharName)
+        )
+    );
+    const cardFirstPerson = Boolean(
+        !isUserMessage && cardCharName && validCandidateName(cardCharName) && !cardExcludedOrTitle &&
+        !matchSurfaceForm(fullNonDialogue, cardCharName) &&
+        otherNarrationCount === 0 &&
+        /(?:我(?!们)|\bI\b)/u.test(fullNonDialogue) && !floorHasYou
+    );
+
     // Second pass: protagonist pronoun hints (1st/2nd/3rd person).
     const protagHit = hits.find(h => h.isProtagonist);
     if (protagHit) {
@@ -748,9 +757,9 @@ export function scanFloorRosterHints(sentenceIndex, {
             const nd = s.nonDialogue;
             const has2nd = /(?:你(?!们)|\byou\b)/iu.test(nd);
             const has1st = !cardFirstPerson && (isUserMessage || !floorHasYou) && /(?:我(?!们)|\bI\b)/u.test(nd);
-            const has3rd = (protagGender === '他' && /他(?!们)/u.test(nd)) ||
-                (protagGender === '她' && /她(?!们)/u.test(nd)) ||
-                (mixedGender2P && /(?:他(?!们)|她(?!们))/u.test(nd));
+            const has3rd = (protagGender === '他' && /(?<![其无别])他(?![们人日处方乡辈])/u.test(nd)) ||
+                (protagGender === '她' && /(?<![其])她(?!们)/u.test(nd)) ||
+                (mixedGender2P && /(?:(?<![其无别])他(?![们人日处方乡辈])|(?<![其])她(?!们))/u.test(nd));
             if (has2nd || has1st || has3rd) {
                 protagHit.pronounIds.push(s.id);
             }

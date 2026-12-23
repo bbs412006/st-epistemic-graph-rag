@@ -59,6 +59,13 @@ export function copyWriteAudit(value,limit=WRITE_AUDIT_LIMIT) {
     return out.rows.length ? {rows:out.rows,omitted:out.omitted} : undefined;
 }
 
+function formatLocalFactId(raw) {
+    if (!raw) return '未编号';
+    const bf = raw.match(/^eg-backfill:.*\/(\d+)$/);
+    if (bf) return '候选 #' + (Number(bf[1]) + 1);
+    return '候选 ' + raw;
+}
+
 export function auditWrite(audit,graph,floor,claim,stage,result,reason,issue=true,{local=false,origin}={}) {
     if (!audit) return;
     const id=claim?.factId;
@@ -73,7 +80,7 @@ export function auditWrite(audit,graph,floor,claim,stage,result,reason,issue=tru
         shortId:fact?.shortId,factId:writeAuditText(id,72),
         excerpt:writeAuditText(fact?.content,88)};
     if (local) {
-        row.factId=row.factId ? '候选 '+row.factId : '未编号';
+        row.factId=formatLocalFactId(row.factId);
     }
     pushWriteRow(audit,row);
 }

@@ -269,6 +269,106 @@ function contradiction(body, start, quote, names, topic, { speaker = false, type
 }
 
 const PROTAG_TOKENS = new Set(['user', '{{user}}', '{user}', '主角', '玩家']);
+const SHE_RE = /(?<![其])她(?!们)/u;
+const SHE_RE_G = /(?<![其])她(?!们)/gu;
+const HE_RE = /(?<![其无别])他(?![们人日处方乡辈])/u;
+const HE_RE_G = /(?<![其无别])他(?![们人日处方乡辈])/gu;
+const CARD_TITLE_NOISE_RE = /(?:模拟器|世界|物语|剧本|群像|故事|传记|合集|后宫|篇章|系统|助手|旁白|narrator|scenario|world|simulator)/iu;
+
+// Keep 1:1 character alignment with clean(prose) while distinguishing quote kinds
+// so nested “...「照顾」...” and unclosed multi-paragraph dialogue never invert narration.
+const cleanWithQuoteKinds = value => typeof value === 'string' ? value.normalize('NFKC').toLowerCase()
+    .replace(BENIGN_BLOCK_HTML_RE, '\n')
+    .replace(BENIGN_INLINE_HTML_RE, '')
+    .replace(/\*\*|__|~~|\*|`/gu, '')
+    .replace(/“/gu, '\uE001').replace(/”/gu, '\uE002')
+    .replace(/「/gu, '\uE003').replace(/」/gu, '\uE004')
+    .replace(/『/gu, '\uE005').replace(/』/gu, '\uE006')
+    .replace(/[‘’]/gu, "'").replace(/。/gu, '.')
+    .replace(/……|…|\.{3,}/gu, '…').replace(/——|--/gu, '—')
+    .replace(/[ \t]+/g, ' ').replace(/ ?([,.!?:;"\uE001-\uE006]) ?/gu, '$1').trim() : '';
+
+function buildNarrativeDialogueMask(prose, body) {
+    const typed = cleanWithQuoteKinds(prose);
+    const len = body.length;
+    const mask = new Uint8Array(len);
+    const depthBefore = new Uint8Array(len);
+    if (typed.length !== len) {
+        // Fallback: line-safe ASCII quote masking preserving exact length.
+        let out = '';
+        let inQ = false;
+        for (let i = 0; i < len; i++) {
+            const ch = body[i];
+            if (ch === '\n') {
+                if (inQ && (body[i + 1] === '\n' || body[i + 1] === '"')) inQ = false;
+                depthBefore[i] = inQ ? 1 : 0;
+                mask[i] = inQ ? 1 : 0;
+                out += ch;
+                continue;
+            }
+            depthBefore[i] = inQ ? 1 : 0;
+            if (ch === '"') {
+                mask[i] = 1;
+                out += ' ';
+                inQ = !inQ;
+            } else if (inQ) {
+                mask[i] = 1;
+                out += ' ';
+            } else {
+                out += ch;
+            }
+        }
+        return { narrativeBody: out, dialogueMask: mask, depthBefore };
+    }
+    const OPEN_TO_CLOSE = { '\uE001': '\uE002', '\uE003': '\uE004', '\uE005': '\uE006', '"': '"' };
+    const CLOSE_CHARS = new Set(['\uE002', '\uE004', '\uE006']);
+    const stack = [];
+    const chars = new Array(len);
+    for (let i = 0; i < len; i++) {
+        const ch = typed[i];
+        if (ch === '\n') {
+            if (stack.length) {
+                let nextIdx = i + 1;
+                while (nextIdx < len && typed[nextIdx] === ' ') nextIdx++;
+                const nextCh = typed[nextIdx] || '';
+                if (nextCh === '\n' || Object.hasOwn(OPEN_TO_CLOSE, nextCh)) {
+                    stack.length = 0;
+                }
+            }
+            depthBefore[i] = stack.length;
+            mask[i] = stack.length ? 1 : 0;
+            chars[i] = '\n';
+            continue;
+        }
+        depthBefore[i] = stack.length;
+        if (ch === '"') {
+            mask[i] = 1;
+            chars[i] = ' ';
+            if (stack.length && stack[stack.length - 1] === '"') stack.pop();
+            else stack.push('"');
+        } else if (Object.hasOwn(OPEN_TO_CLOSE, ch)) {
+            mask[i] = 1;
+            chars[i] = ' ';
+            stack.push(OPEN_TO_CLOSE[ch]);
+        } else if (CLOSE_CHARS.has(ch)) {
+            const idx = stack.lastIndexOf(ch);
+            if (idx >= 0) {
+                stack.length = idx;
+                mask[i] = 1;
+                chars[i] = ' ';
+            } else {
+                chars[i] = body[i];
+            }
+        } else if (stack.length) {
+            mask[i] = 1;
+            chars[i] = ' ';
+        } else {
+            chars[i] = body[i];
+        }
+    }
+    return { narrativeBody: chars.join(''), dialogueMask: mask, depthBefore };
+}
+
 const protagSecondPerson = (slice) => {
     const out = [];
     if (/你(?!们)/u.test(slice)) out.push('你');
@@ -286,13 +386,13 @@ const indexOfRef = (text, ref) => {
     if (ref === 'you') return text.search(/\byou\b/i);
     if (ref === '我') return text.search(/我(?!们)/u);
     if (ref === 'i') return text.search(/\bi\b/i);
-    if (ref === '他') return text.search(/他(?!们)/u);
-    if (ref === '她') return text.search(/她(?!们)/u);
+    if (ref === '他') return text.search(HE_RE);
+    if (ref === '她') return text.search(SHE_RE);
     return text.indexOf(ref);
 };
-const FEMALE_CUE_RE = /(?:^|[^\p{L}])她(?!们)|少女|女子|女性|姑娘|佳人|美人|绝色|师姐|师妹|姐姐|妹妹|小姐|夫人|公主|女王|魔女|妖女|圣女|仙子|女修|长裙|红裙|白裙|裙摆|襦裙|素裙|旗袍|嫁衣|发钗|发簪|凤钗|红唇|纤腰|娇躯|玉腿|玉足|乳头|乳尖|酥胸|胸乳|束胸|阴蒂|春水|穴口|花穴/u;
-const MALE_CUE_RE = /(?:^|[^\p{L}])他(?!们)|少年|男子|男性|公子|师兄|师弟|哥哥|弟弟|先生|少爷|皇子|王爷|男修|帮主|老祖宗|男子常服|喉结|胡茬|柱身|阳物|男根|宽肩/u;
-const OBJECT_PRON_VERB_RE = /(?:将|把|对|向|给|跟|朝|冲|替|为|帮|带|扶|抱|压|吻|推|拉|拽|按住|游近|跨坐在|坐在|叫|让|问|告诉|通知|提醒|望着|看着|盯着|不等|剥|脱|解开|抵在)[^.!?\n;,]{0,8}(她|他)(?!们)/gu;
+const FEMALE_CUE_RE = /(?<![\p{L}其])她(?!们)|少女|女子(?![常衣寝服鞋袍衫裤])|女性|姑娘|佳人|美人|绝色|师姐|师妹|姐姐|妹妹|小姐|夫人|公主|女王|魔女|妖女|圣女|仙子|女修|女(?=[掌宗帝侠魔仙师长徒主配神冠])|长裙|红裙|白裙|裙摆|襦裙|素裙|旗袍|嫁衣|发钗|发簪|凤钗|红唇|纤腰|娇躯|玉腿|玉足|乳头|乳尖|酥胸|胸乳|束胸|阴蒂|春水|穴口|花穴/u;
+const MALE_CUE_RE = /(?<![\p{L}其无别])他(?![们人日处方乡辈])|少年|男子(?![常衣寝服鞋袍衫裤])|男性|公子|师兄|师弟|哥哥|弟弟|先生|少爷|皇子|王爷|男修|男(?=[掌宗帝侠魔仙师长徒主配神])|帮主|老祖宗|喉结|胡茬|柱身|阳物|男根|宽肩/u;
+const OBJECT_PRON_VERB_RE = /(?:将|把|对|向|给|跟|朝|冲|替|为|帮|带|扶|抱|压着?|吻|亲吻|轻吻|深吻|舔吻?|推|拉住?|拽|按住?|按压|反压|捏住?|握住?|封住|扯开|搂住?|揽住?|牵住?|捧住?|托起|扶起|游近|跨坐在|坐在|贴近|靠近|逼近|抵在?|顶着?|叫|让|问|告诉|通知|提醒|望着|看着|盯着|看向|望向|瞥向|转向|不等|剥|脱|解开|邀|回敬|反驳|打断|回应|逗弄)[^.!?\n;,]{0,8}(她|他)(?!们)/gu;
 const EXCLUDED_PRON_PREFIX_RE = /(?:趁着?|瞒着|背着|避开|绕过|躲着|为了不让|没有让|没让|没有告诉|没告诉|不让|以为)$/u;
 const HEARSAY_POLARITY_RE = /(?:没(?:有|能)?|未(?:能|曾)?|并非|并不|不曾|不能|无法|否[认决]|拒绝|并非|假装|谎称|无|\b(?:not|never|didn't|did not|couldn't|no|none|denied)\b)/giu;
 const oppositePronoun = (g) => (g === '她' ? '他' : (g === '他' ? '她' : ''));
@@ -362,6 +462,7 @@ const projectLettersDigits = (text) => {
 };
 
 const SOLO_OR_PRIVATE_RE = /独自|一个人|私下|暗自|心想|内心|暗想|心中|心里|悄悄|偷偷|背着|瞒着|避开|私密|秘密|密谋|只身|单独|趁着?|趁人不备/u;
+const SOLO_OR_PRIVATE_NARR_RE = /独自|一个人|私下|悄悄|偷偷|背着|瞒着|避开|私密|秘密|密谋|只身|单独|趁着?|趁人不备|(?:心想|内心|暗想|心中|心里|暗自)(?:想|暗想|默念|盘算|打算|决定|怀疑|猜测|觉得|认为|思忖|念头)/u;
 const CO_PRESENT_BREAK_RE = /次日|翌日|第二天|几天后|数日后|与此同时|另一边|镜头一转|另一处|转场|---|离开|离场|离席|走出|出门|走远|退场|缺席|不在场|熟睡|沉睡|睡着|昏睡|昏迷|不省人事|失去意识|反锁|门外|隔壁|独自|分别后|分开后|各自回/u;
 const REMOTE_MENTION_RE = /(?:听说|据说|以为|梦见|提到|说起|提起|想到|想起|转述|希望|邀请|要求|联系|写信给|寄给|想念|担心|思念|关于|询问|打听|问起|谈到|谈起|聊起|聊到)$/u;
 const POSSESSIVE_OTHER_RE = /^的(?:哥哥|姐姐|弟弟|妹妹|父亲|母亲|上司|同事|朋友|亲属|妻子|丈夫|女儿|儿子|同学|助手|手下|消息|来信|去向|下落|照片|名字|信)/u;
@@ -378,7 +479,7 @@ export function contradictedAnnouncement(prose,names,content) {
         .filter(m=>topic.includes(m[1].replace(/[.!?]$/u,'')));
     if (matches.length!==1) return false;
     const hit=matches[0], after=hit.index+hit[0].length;
-    const narration=body.replace(/"[^"]*(?:"|$)/gu,m=>' '.repeat(m.length));
+    const { narrativeBody: narration } = buildNarrativeDialogueMask(prose, body);
     const refs=[...new Set(names.map(clean).filter(n=>n.length>=2))];
     const positions=new Set();
     for (const name of refs) {
@@ -404,7 +505,22 @@ export function contradictedAnnouncement(prose,names,content) {
 // matching here: losing a single 没 can reverse the entire observation.
 export function npcGrantVerifier(prose, graph = null, knownRoster = [], options = {}) {
     const body = clean(prose);
-    const narrativeBody = body.replace(/"[^"]*(?:"|$)/gu, m => ' '.repeat(m.length));
+    const { narrativeBody, dialogueMask, depthBefore } = buildNarrativeDialogueMask(prose, body);
+    const inDialogueBefore = (pos) => pos > 0 && pos < depthBefore.length && depthBefore[pos] > 0;
+    const findOuterOpenQuotePos = (pos) => {
+        for (let p = Math.min(pos, body.length - 1); p >= 0; p--) {
+            if (dialogueMask[p] === 1 && depthBefore[p] === 0) return p;
+            if (dialogueMask[p] === 0 && p < pos) return -1;
+        }
+        return -1;
+    };
+    const spokenTextInSpan = (spanStart, spanEnd) => {
+        let out = '';
+        for (let p = Math.max(0, spanStart); p < Math.min(body.length, spanEnd); p++) {
+            out += dialogueMask[p] === 1 ? body[p] : ' ';
+        }
+        return out;
+    };
     const opts = options && typeof options === 'object' ? options : {};
     const speakerNpcClean = clean(opts.speakerNpc || '');
     const extraAliasesMap = opts.extraAliases instanceof Map ? opts.extraAliases : null;
@@ -594,7 +710,11 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
         if (people.has(raw)) return people.get(raw);
         const id = graph?.resolveNpcId?.(raw);
         const npc = known || graph?.npcs?.get(id);
-        const aliases = [npc?.name, ...(npc?.aliases || [])].filter(n => n && (!graph || graph.resolveNpcId?.(n) === id));
+        const isProtagNpc = Boolean(id && graph?.isProtagonistId?.(id));
+        const aliases = [
+            ...(npc?.name && (isProtagNpc || !graph || graph.resolveNpcId?.(npc.name) === id) ? [npc.name] : []),
+            ...(npc?.aliases || []).filter(n => n && (!graph || graph.resolveNpcId?.(n) === id))
+        ];
         const extraAl = extraAliasesMap ? [
             ...(extraAliasesMap.get(id) || []),
             ...(extraAliasesMap.get(raw) || []),
@@ -656,20 +776,50 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
     const bodyAfterSpeakerHeader = speakerNpcClean
         ? narrativeBody.replace(/^[^:\n]{1,24}:/u, '')
         : narrativeBody;
-    const hasNarrFirstPerson = /(?:我(?!们)|\bi\b)/iu.test(bodyAfterSpeakerHeader);
-    const hasNarrSecondPerson = /(?:你(?!们)|\byou\b)/iu.test(bodyAfterSpeakerHeader);
+    const narrFirstMatches = [...bodyAfterSpeakerHeader.matchAll(/(?:我(?!们)|\bi\b)/giu)];
+    const narrSecondMatches = [...bodyAfterSpeakerHeader.matchAll(/(?:你(?!们)|\byou\b)/giu)];
+    const hasNarrFirstPerson = narrFirstMatches.length > 0;
+    const hasNarrSecondPerson = narrSecondMatches.length > 0;
     const speakerNpcForms = speakerNpcClean ? namesFor(speakerNpcClean) : [];
     const speakerNamedInNarr = speakerNpcForms.some(n => bodyAfterSpeakerHeader.includes(n));
-    const cardUsesFirstPerson = Boolean(speakerNpcClean && hasNarrFirstPerson && !speakerNamedInNarr && !opts.isUserMessage);
-    const protagUsesFirstPerson = Boolean(hasNarrFirstPerson && !cardUsesFirstPerson && !hasNarrSecondPerson);
 
     const canonicalKeyFor = (raw) => {
         const id = graph?.resolveNpcId?.(raw);
         return clean(id || raw);
     };
+    const speakerKey = speakerNpcClean ? canonicalKeyFor(speakerNpcClean) : '';
+    const rosterCanonical = (activeRosterRaw || []).map(canonicalKeyFor).filter(Boolean);
+    const speakerInRoster = Boolean(
+        speakerKey && (
+            rosterCanonical.includes(speakerKey) ||
+            (knownRoster || []).some(r => canonicalKeyFor(r) === speakerKey)
+        )
+    );
+    const speakerExcludedOrTitle = Boolean(
+        speakerNpcClean && (
+            graph?.findExcludedNpc?.(opts.speakerNpc) ||
+            CARD_TITLE_NOISE_RE.test(speakerNpcClean) ||
+            /[《》【】\[\]()（）/|]/u.test(opts.speakerNpc || '')
+        )
+    );
+    // Only treat the card name as a 1st-person speaking NPC when it is not an excluded/scenario
+    // title AND either participates in this floor's roster or no roster was supplied at all.
+    const cardUsesFirstPerson = Boolean(
+        speakerNpcClean &&
+        !speakerExcludedOrTitle &&
+        hasNarrFirstPerson &&
+        !speakerNamedInNarr &&
+        !opts.isUserMessage &&
+        (speakerInRoster || rosterCanonical.length === 0)
+    );
+    const protagUsesFirstPerson = Boolean(
+        hasNarrFirstPerson &&
+        !cardUsesFirstPerson &&
+        (!hasNarrSecondPerson || (narrFirstMatches.length >= 3 && narrFirstMatches.length >= narrSecondMatches.length * 3))
+    );
     const hasSafePronounInSlice = (sliceNarr, sliceAbsStart, pron) => {
         if (!pron || !sliceNarr) return false;
-        const re = pron === '她' ? /她(?!们)/gu : (pron === '他' ? /他(?!们)/gu : null);
+        const re = pron === '她' ? SHE_RE_G : (pron === '他' ? HE_RE_G : null);
         if (!re) return false;
         for (const m of sliceNarr.matchAll(re)) {
             const absIdx = sliceAbsStart + m.index;
@@ -718,18 +868,51 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
                 if (activeKeySet.has(key) || forms.some(n => narrativeBody.includes(n))) {
                     registerPerson(id, false);
                 }
+            }
+            const stripOtherNpcClauses = (text, selfKey) => {
+                const otherTokens = [];
+                for (const [k, fs] of keyToNames) {
+                    if (k === selfKey) continue;
+                    for (const f of fs) if (f && f.length >= 2) otherTokens.push(f);
+                }
+                if (!otherTokens.length) return text;
+                return String(text || '').split(/[，,。；;！？!\n]+/u)
+                    .filter(clause => !otherTokens.some(o => clean(clause).includes(o)))
+                    .join(' ');
+            };
+            for (const [id, npc] of graph.npcs) {
+                const key = clean(id);
+                if (!key) continue;
                 const profile = npc?.profile || {};
-                const profileText = [profile.identity, profile.role, profile.appearance, profile.publicTraits, profile.privateTraits, profile.status]
-                    .filter(v => typeof v === 'string' && v.trim()).join(' ');
-                if (profileText) {
-                    const hasF = FEMALE_CUE_RE.test(profileText);
-                    const hasM = MALE_CUE_RE.test(profileText);
-                    if (hasF && !hasM) vote(key, '她', 2);
-                    else if (hasM && !hasF) vote(key, '他', 2);
+                const selfProfileText = stripOtherNpcClauses(
+                    [profile.identity, profile.role, profile.appearance]
+                        .filter(v => typeof v === 'string' && v.trim()).join('，'),
+                    key
+                );
+                let votedFromProfile = false;
+                if (selfProfileText) {
+                    const hasF = FEMALE_CUE_RE.test(selfProfileText);
+                    const hasM = MALE_CUE_RE.test(selfProfileText);
+                    if (hasF && !hasM) { vote(key, '她', 3); votedFromProfile = true; }
+                    else if (hasM && !hasF) { vote(key, '他', 3); votedFromProfile = true; }
+                }
+                if (!votedFromProfile) {
+                    const extProfileText = stripOtherNpcClauses(
+                        [profile.publicTraits, profile.privateTraits, profile.status]
+                            .filter(v => typeof v === 'string' && v.trim()).join('，'),
+                        key
+                    );
+                    if (extProfileText) {
+                        const hasF = FEMALE_CUE_RE.test(extProfileText);
+                        const hasM = MALE_CUE_RE.test(extProfileText);
+                        if (hasF && !hasM) vote(key, '她', 2);
+                        else if (hasM && !hasF) vote(key, '他', 2);
+                    }
                 }
             }
         }
         // Scan narrative sentences for objective subject/object pronoun cues.
+        const OTHER_BODY_PHRASE_RE = /(?:(?:他|她|其|对方)的?|(?:露出|放着|挂着|存着|收着|供着|藏着|摆着|挠|捏住?|含吮|舔吻?|摸|握住?|按压?|推开|涂抹|揉扯|解开|扯开)[^,.!?\n;"]{0,8})(?:长裙|裙摆|素裙|襦裙|发钗|酥胸|胸乳|束胸|阴蒂|乳头|乳尖|春水|穴口|花穴|男子常服|男装|女装|喉结|胡茬|柱身|阳物|男根)/gu;
         const sents = narrativeBody.split(/[.!?\n;]+/u).map(s => s.trim()).filter(Boolean);
         let prevSoloKey = '';
         let prevHadObjPron = false;
@@ -738,24 +921,36 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
             for (const [key, forms] of keyToNames) {
                 if (forms.some(n => n && sent.includes(n))) presentInSent.push(key);
             }
-            if (presentInSent.length === 1) {
-                const key = presentInSent[0];
+            const activeInSent = presentInSent.filter(k => activeKeySet.has(k));
+            const soloKey = presentInSent.length === 1
+                ? presentInSent[0]
+                : (activeInSent.length === 1 ? activeInSent[0] : '');
+            if (soloKey) {
+                const key = soloKey;
                 const forms = keyToNames.get(key) || [];
                 const hitPos = Math.min(...forms.map(n => sent.indexOf(n)).filter(i => i >= 0));
-                const tail = hitPos >= 0 ? sent.slice(hitPos) : sent;
+                const rawTail = hitPos >= 0 ? sent.slice(hitPos) : sent;
+                const otherSentForms = presentInSent
+                    .filter(k => k !== key)
+                    .flatMap(k => keyToNames.get(k) || [])
+                    .filter(n => n && n.length >= 2);
+                const tail = otherSentForms.length
+                    ? rawTail.split(',').filter(cl => !otherSentForms.some(o => cl.includes(o))).join(',')
+                    : rawTail;
                 const objHits = [...tail.matchAll(OBJECT_PRON_VERB_RE)];
                 for (const om of objHits) recordObj(key, om[1]);
-                const subjMatch = tail.match(/,(?:随后|随即|缓缓|轻轻|低声|轻声|又|却|也|便|仍)?(她|他)(?!们)/u)
-                    || tail.match(/(?:说|称|道|自称|说明|觉得|认为|以为|知道|记得|想|决定|发现|坚持|表示)[^,.!?\n;"]{0,14}(她|他)(?!们)/u);
+                const subjMatch = tail.match(/,(?:随后|随即|缓缓|轻轻|低声|轻声|又|却|也|便|仍)?(她|(?<![其无别])他(?![们人日处方乡辈]))(?!们)/u)
+                    || tail.match(/(?:说|称|道|自称|说明|觉得|认为|以为|知道|记得|想|决定|发现|坚持|表示)[^,.!?\n;"]{0,14}(她|(?<![其无别])他(?![们人日处方乡辈]))(?!们)/u);
                 if (subjMatch) vote(key, subjMatch[1], 2);
-                const hasFBody = /长裙|裙摆|素裙|襦裙|发钗|酥胸|胸乳|束胸|阴蒂/u.test(tail);
-                const hasMBody = /男子常服|喉结|胡茬/u.test(tail);
+                const cleanTail = tail.replace(OTHER_BODY_PHRASE_RE, ' ');
+                const hasFBody = /长裙|裙摆|素裙|襦裙|发钗|酥胸|胸乳|束胸|阴蒂/u.test(cleanTail);
+                const hasMBody = /喉结|胡茬|柱身|阳物|男根/u.test(cleanTail);
                 if (hasFBody && !hasMBody) vote(key, '她', 2);
                 else if (hasMBody && !hasFBody) vote(key, '他', 2);
-                prevSoloKey = key;
+                prevSoloKey = presentInSent.length === 1 ? key : '';
                 prevHadObjPron = objHits.length > 0;
             } else if (presentInSent.length === 0 && prevSoloKey && !prevHadObjPron) {
-                const startPron = sent.match(/^(?:随后|随即|接着|于是|然后)?(她|他)(?!们)/u);
+                const startPron = sent.match(/^(?:随后|随即|接着|于是|然后)?(她|他)(?![们人日处方乡辈])/u);
                 if (startPron) vote(prevSoloKey, startPron[1], 1);
                 prevSoloKey = '';
                 prevHadObjPron = false;
@@ -764,17 +959,24 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
                 prevHadObjPron = false;
             }
         }
-        // Optional floor-level fact summaries (from the same batch/turn) can supply objective
-        // gender cues when a continuation floor uses only pronouns without repeating full names.
-        const OBJ_BEFORE_PRON_RE = /(?:带|替|为|帮|将|把|对着?|向着?|给|跟|陪|抱|压着?|吻|推|拉|拽|按住?|逼|叫|让|问|告诉|照顾|服侍|绑|抵在?|剥|玩弄|磨蹭|套弄|挑逗|涂抹|夹着?|磨伤|推开)$/u;
-        const OTHER_BODY_PHRASE_RE = /(?:(?:他|她|其|对方)的?|(?:挠|捏住?|含吮|舔吻?|摸|握住?|按压?|推开|涂抹|揉扯|解开|扯开)[^,.!?\n;"]{0,4})(?:长裙|裙摆|素裙|襦裙|发钗|酥胸|胸乳|束胸|阴蒂|乳头|乳尖|春水|穴口|花穴|男子常服|喉结|胡茬|柱身|阳物|男根)/gu;
-        if (Array.isArray(opts.sceneFacts) && opts.sceneFacts.length) {
-            for (const sf of opts.sceneFacts) {
-                const fc = clean(sf?.content);
-                if (!fc) continue;
-                for (const [key, forms] of keyToNames) {
-                    const hitPos = Math.min(...forms.map(n => fc.indexOf(n)).filter(i => i >= 0));
-                    if (!Number.isFinite(hitPos) || hitPos < 0) continue;
+        // Optional floor-level fact summaries (from the same batch/turn) and prior non-secret graph
+        // facts supply objective grammatical gender cues when a continuation floor uses only pronouns.
+        const OBJ_BEFORE_PRON_RE = /(?:带|替|为|帮|将|把|对着?|向着?|给|跟|陪|抱|压着?|吻|推|拉|拽|按住?|逼|叫|让|问|告诉|照顾|服侍|绑|抵在?|剥|玩弄|磨蹭|套弄|挑逗|涂抹|夹着?|磨伤|推开|要求|邀)$/u;
+        const voteFromFactContent = (rawContent, targetKeys = null) => {
+            const fc = clean(rawContent);
+            if (!fc) return;
+            for (const [key, forms] of keyToNames) {
+                if (targetKeys && !targetKeys.has(key)) continue;
+                const hitPositions = [];
+                for (const n of forms) {
+                    if (!n) continue;
+                    for (let idx = fc.indexOf(n); idx >= 0 && hitPositions.length < 3; idx = fc.indexOf(n, idx + n.length)) {
+                        hitPositions.push(idx);
+                    }
+                }
+                if (!hitPositions.length) continue;
+                hitPositions.sort((a, b) => a - b);
+                for (const hitPos of hitPositions) {
                     const tail = fc.slice(hitPos);
                     const nextOtherPos = [...keyToNames.entries()]
                         .filter(([k]) => k !== key)
@@ -782,36 +984,64 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
                         .reduce((m, i) => Math.min(m, i), tail.length);
                     const ownSpan = tail.slice(0, Math.min(nextOtherPos, 32));
                     const ownBodySpan = ownSpan.replace(OTHER_BODY_PHRASE_RE, ' ');
-                    const hasF = /长裙|裙摆|素裙|襦裙|发钗|酥胸|胸乳|束胸|阴蒂|乳头|乳尖|春水|穴口|花穴|妖女|圣女|仙子/u.test(ownBodySpan);
-                    const hasM = /男子常服|喉结|胡茬|柱身|阳物|男根|帮主|老祖宗/u.test(ownBodySpan);
+                    const hasF = /长裙|裙摆|素裙|襦裙|发钗|酥胸|胸乳|束胸|阴蒂|乳头|乳尖|春水|穴口|花穴|妖女|圣女|仙子|女修/u.test(ownBodySpan);
+                    const hasM = /喉结|胡茬|柱身|阳物|男根|帮主|老祖宗|男修/u.test(ownBodySpan);
                     if (hasF && !hasM) vote(key, '她', 2);
                     else if (hasM && !hasF) vote(key, '他', 2);
-                    const selfPron = ownSpan.match(/^[^,.!?\n;"]{0,16}(?:说|称|道|自称|说明|表示|认为|以为|要求|坚持)[^,.!?\n;"]{0,16}?(她|他)(?!们)/u);
+                    const selfPron = ownSpan.match(/^[^,.!?\n;"]{0,16}(?:说|称|道|自称|说明|表示|认为|以为|要求|坚持)[^,.!?\n;"]{0,16}?(她|(?<![其无别])他(?![们人日处方乡辈]))(?!们)/u);
                     if (selfPron && !OBJ_BEFORE_PRON_RE.test(selfPron[0].slice(0, -1))) vote(key, selfPron[1], 1);
+                }
+            }
+        };
+        if (Array.isArray(opts.sceneFacts) && opts.sceneFacts.length) {
+            for (const sf of opts.sceneFacts) voteFromFactContent(sf?.content);
+        }
+        // Fallback to already-committed non-secret graph facts for active participants still missing
+        // grammatical gender votes (e.g. continuation floors where an established NPC is only "她").
+        const unvotedActive = new Set(activeKeys.filter(k => !votes.has(k)));
+        if (unvotedActive.size && graph?.facts?.size) {
+            let scanned = 0;
+            const allFacts = [...graph.facts.values()];
+            for (let idx = allFacts.length - 1; idx >= 0 && scanned < 24 && unvotedActive.size; idx--) {
+                const gf = allFacts[idx];
+                if (!gf || gf.isSecret || gf.sourceDeleted || !gf.content) continue;
+                voteFromFactContent(gf.content, unvotedActive);
+                scanned++;
+                for (const k of [...unvotedActive]) {
+                    const v = votes.get(k);
+                    if (v && (v.f >= 2 || v.m >= 2)) unvotedActive.delete(k);
                 }
             }
         }
         const resolved = new Map();
         for (const [key, v] of votes) {
-            if (v.f > 0 && v.m === 0) resolved.set(key, '她');
-            else if (v.m > 0 && v.f === 0) resolved.set(key, '他');
+            if (v.f > 0 && (v.m === 0 || v.f >= v.m * 3)) resolved.set(key, '她');
+            else if (v.m > 0 && (v.f === 0 || v.m >= v.f * 3)) resolved.set(key, '他');
         }
-        // In a 2-person active scene [A, B], use strict gender complement,
-        // subject-acts-on-object ("洛玉衡将他抱起" => 他 is B), or sole 3rd-person pronoun
-        // when the other participant is the protagonist written in 1st/2nd person.
+        const hasF = SHE_RE.test(narrativeBody);
+        const hasM = HE_RE.test(narrativeBody);
+        // General complement: when N >= 2 active participants have exactly 1 unresolved key and all
+        // other N-1 keys share the same resolved gender g, deduce the opposite pronoun when present.
+        if (activeKeys.length >= 2) {
+            const unresolvedKeys = activeKeys.filter(k => !resolved.has(k));
+            if (unresolvedKeys.length === 1) {
+                const resolvedGenders = new Set(activeKeys.filter(k => resolved.has(k)).map(k => resolved.get(k)));
+                if (resolvedGenders.size === 1) {
+                    const knownG = [...resolvedGenders][0];
+                    const opp = oppositePronoun(knownG);
+                    if ((opp === '他' && hasM) || (opp === '她' && hasF)) {
+                        resolved.set(unresolvedKeys[0], opp);
+                    }
+                }
+            }
+        }
+        // In a 2-person active scene [A, B] where neither is resolved yet, use subject-acts-on-object
+        // ("洛玉衡将他抱起" => 他 is B) or sole 3rd-person pronoun with 1st/2nd-person protagonist.
         if (activeKeys.length === 2) {
             const [kA, kB] = activeKeys;
             const gA = resolved.get(kA) || '';
             const gB = resolved.get(kB) || '';
-            const hasF = /她(?!们)/u.test(narrativeBody);
-            const hasM = /他(?!们)/u.test(narrativeBody);
-            if (gA && !gB) {
-                const opp = oppositePronoun(gA);
-                if ((opp === '他' && hasM) || (opp === '她' && hasF)) resolved.set(kB, opp);
-            } else if (gB && !gA) {
-                const opp = oppositePronoun(gB);
-                if ((opp === '他' && hasM) || (opp === '她' && hasF)) resolved.set(kA, opp);
-            } else if (!gA && !gB) {
+            if (!gA && !gB) {
                 const objA = objectPron.get(kA);
                 const objB = objectPron.get(kB);
                 if (objA?.size === 1 && !objB?.size) {
@@ -847,17 +1077,17 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
         if (cached) return cached;
         const fc = clean(fact?.content);
         if (fc && names?.length) {
-            const OBJ_BEFORE_PRON_RE = /(?:带|替|为|帮|将|把|对着?|向着?|给|跟|陪|抱|压着?|吻|推|拉|拽|按住?|逼|叫|让|问|告诉|照顾|服侍|绑|抵在?|剥|玩弄|磨蹭|套弄|挑逗|涂抹|夹着?|磨伤|推开)$/u;
-            const OTHER_BODY_PHRASE_RE = /(?:(?:他|她|其|对方)的?|(?:挠|捏住?|含吮|舔吻?|摸|握住?|按压?|推开|涂抹|揉扯|解开|扯开)[^,.!?\n;"]{0,4})(?:长裙|裙摆|束胸|阴蒂|乳头|乳尖|春水|穴口|花穴|男子常服|喉结|胡茬|柱身|阳物|男根)/gu;
+            const OBJ_BEFORE_PRON_RE = /(?:带|替|为|帮|将|把|对着?|向着?|给|跟|陪|抱|压着?|吻|推|拉|拽|按住?|逼|叫|让|问|告诉|照顾|服侍|绑|抵在?|剥|玩弄|磨蹭|套弄|挑逗|涂抹|夹着?|磨伤|推开|要求|邀)$/u;
+            const OTHER_BODY_PHRASE_RE = /(?:(?:他|她|其|对方)的?|(?:露出|放着|挂着|存着|收着|供着|藏着|摆着|挠|捏住?|含吮|舔吻?|摸|握住?|按压?|推开|涂抹|揉扯|解开|扯开)[^,.!?\n;"]{0,8})(?:长裙|裙摆|束胸|阴蒂|乳头|乳尖|春水|穴口|花穴|男子常服|男装|女装|喉结|胡茬|柱身|阳物|男根)/gu;
             for (const n of names) {
                 const at = fc.indexOf(n);
                 if (at < 0) continue;
                 const tail = fc.slice(at + n.length);
-                const m = tail.match(/^[^,.!?\n;"]{0,14}(?:说|称|道|自称|说明|表示|认为|以为|要求|坚持)[^,.!?\n;"]{0,16}?(她|他)(?!们)/u);
+                const m = tail.match(/^[^,.!?\n;"]{0,14}(?:说|称|道|自称|说明|表示|认为|以为|要求|坚持)[^,.!?\n;"]{0,16}?(她|(?<![其无别])他(?![们人日处方乡辈]))(?!们)/u);
                 if (m && !OBJ_BEFORE_PRON_RE.test(m[0].slice(0, -1))) return m[1];
                 const shortSpan = tail.slice(0, 18).replace(OTHER_BODY_PHRASE_RE, ' ');
-                if (/长裙|裙摆|束胸|阴蒂|乳头|乳尖|春水|穴口|花穴/u.test(shortSpan)) return '她';
-                if (/男子常服|喉结|胡茬|柱身|阳物|男根/u.test(shortSpan)) return '他';
+                if (/长裙|裙摆|束胸|阴蒂|乳头|乳尖|春水|穴口|花穴|女修/u.test(shortSpan)) return '她';
+                if (/喉结|胡茬|柱身|阳物|男根|男修/u.test(shortSpan)) return '他';
             }
         }
         return '';
@@ -893,10 +1123,11 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
         });
     };
     const dialogueAddressesProtag = (quote, start, names, sliceNarr, fact) => {
-        const spokenSegments = quote.match(/"[^"]*(?:"|$)/gu) || [];
-        const addressesProtag = spokenSegments.some(seg => /你(?!们)|\byou\b/iu.test(seg));
+        const spokenText = spokenTextInSpan(start, start + quote.length);
+        const addressesProtag = /你(?!们)|\byou\b/iu.test(spokenText);
         if (!addressesProtag || contradictedAnnouncement(prose, names, fact?.content)) return false;
-        const openQuoteAt = quote.includes('"') ? start + quote.indexOf('"') : start;
+        const outerOpen = findOuterOpenQuotePos(start);
+        const openQuoteAt = outerOpen >= 0 ? outerOpen : (quote.includes('"') ? start + quote.indexOf('"') : start);
         const leadNarr = narrativeBody.slice(Math.max(0, openQuoteAt - 80), openQuoteAt).split(/[.!?;\n]/u).pop() || '';
         const selfTalkOrUnreal = /(?:自言自语|喃喃|默念|心想|心里|对着空气|对着空|对着照片|回忆|梦里|梦见|如果|假如|假设)/u.test(leadNarr);
         if (selfTalkOrUnreal) return false;
@@ -934,18 +1165,43 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
                     if (pos > lastStart) { lastStart = pos; lastEnd = pos + n.length; }
                 }
                 if (lastStart >= 0) {
-                    const between = body.slice(winStart + lastEnd, start);
-                    if (!sameGenderOthers.some(o => between.includes(o)) && !CO_PRESENT_BREAK_RE.test(between)) {
+                    const betweenNarr = narrativeBody.slice(winStart + lastEnd, start);
+                    if (!sameGenderOthers.some(o => betweenNarr.includes(o)) && !CO_PRESENT_BREAK_RE.test(betweenNarr)) {
                         return { contextStart: winStart + lastStart, pronounNames: [...names, uniquePron] };
                     }
-                } else if (isInActiveRoster(rawNpc, ownerId, names) && !CO_PRESENT_BREAK_RE.test(body.slice(Math.max(0, start - 1400), start))) {
+                } else if (isInActiveRoster(rawNpc, ownerId, names) && !CO_PRESENT_BREAK_RE.test(narrativeBody.slice(Math.max(0, start - 1400), start))) {
                     // Continuous 3rd-person floor where this character is only referred to by their unique pronoun.
                     return { contextStart: start, pronounNames: [...names, uniquePron] };
                 }
             }
         }
         if (type !== 'ACTOR' && type !== 'WITNESS') return null;
-        const pronMatch = /(?:她(?!们)|他(?!们)|对方)/u.exec(quote);
+        // Cold-start 2-person object-pronoun path: in [A, B], when named A acts directly on
+        // object pronoun 他/她 ("洛玉衡抱着他" / "洛玉衡邀他一同"), that pronoun cannot be A.
+        if (!uniquePron) {
+            const state = getScenePronounState();
+            const selfKey = clean(ownerId) || canonicalKeyFor(rawNpc);
+            if (state.activeKeys.length === 2 && state.activeKeys.includes(selfKey)) {
+                const otherKey = state.activeKeys.find(k => k !== selfKey);
+                const otherForms = state.keyToNames.get(otherKey) || [];
+                const otherHitPos = Math.min(...otherForms.map(n => narrQuote.indexOf(n)).filter(i => i >= 0));
+                if (Number.isFinite(otherHitPos) && otherHitPos >= 0) {
+                    const tailAfterOther = narrQuote.slice(otherHitPos);
+                    const nonActiveOthers = otherNamesFor([...names, ...otherForms]);
+                    for (const om of tailAfterOther.matchAll(OBJECT_PRON_VERB_RE)) {
+                        const pron = om[1];
+                        const pronRel = otherHitPos + om.index + om[0].lastIndexOf(pron);
+                        const between = narrQuote.slice(otherHitPos, pronRel);
+                        const absIdx = start + pronRel;
+                        if (!nonActiveOthers.some(o => between.includes(o)) &&
+                            !EXCLUDED_PRON_PREFIX_RE.test(body.slice(Math.max(0, absIdx - 10), absIdx))) {
+                            return { contextStart: start, pronounNames: [...names, pron] };
+                        }
+                    }
+                }
+            }
+        }
+        const pronMatch = /(?:(?<![其])她(?!们)|(?<![其无别])他(?![们人日处方乡辈])|对方)/u.exec(quote);
         if (!pronMatch) return null;
         const matchedPron = pronMatch[0];
         const blockingOthers = (matchedPron === '她' || matchedPron === '他')
@@ -994,8 +1250,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
     const resolveSameSentenceSubject = (quote, start, names, type, fact, isProtag = false, isCardSpeaker = false, uniquePron = '') => {
         if (type !== 'ACTOR' && type !== 'WITNESS') return null;
         if (!quote || /^(?:我|你|i\b|you\b)/iu.test(quote)) return null;
-        const beforeBody = body.slice(0, start);
-        if ((beforeBody.match(/"/g)?.length || 0) % 2) return null;
+        if (inDialogueBefore(start)) return null;
         const sentStart = Math.max(
             0,
             body.lastIndexOf('.', start - 1) + 1,
@@ -1047,7 +1302,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
             }
         }
         if (uniquePron) {
-            const pRe = uniquePron === '她' ? /她(?!们)/gu : /他(?!们)/gu;
+            const pRe = uniquePron === '她' ? SHE_RE_G : HE_RE_G;
             for (const m of narrBefore.matchAll(pRe)) {
                 if (m.index > lastStart) {
                     lastStart = m.index;
@@ -1138,20 +1393,20 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
         if (!content) return reportDeny('目击授权缺少可核对的事实内容');
         if (fact?.isSecret || fact?.subtle || fact?.requiresAbilities?.length)
             return reportDeny('秘密、隐蔽或需专长的事实不能仅凭同场授予');
-        if (concealed.test(content) || SOLO_OR_PRIVATE_RE.test(content) || SOLO_OR_PRIVATE_RE.test(quote))
+        const narrQuoteSlice = narrativeBody.slice(start, start + quote.length);
+        if (concealed.test(content) || SOLO_OR_PRIVATE_RE.test(content) || SOLO_OR_PRIVATE_NARR_RE.test(narrQuoteSlice))
             return reportDeny('隐瞒、独处或私下行为缺少直接目击证据');
         if (type === 'ACTOR') {
             // Public co-present ACTOR fallback requires the fact itself to involve this participant
             // and must NEVER steal another character's direct speech or solo pronoun/pro-drop action.
             const involvedInFact = names.some(n => content.includes(n))
-                || (isProtag && /(?:你(?!们)|我(?!们)|他(?!们)|她(?!们)|\byou\b)/iu.test(content));
+                || (isProtag && /(?:你(?!们)|我(?!们)|(?<![其无别])他(?![们人日处方乡辈])|(?<![其])她(?!们)|\byou\b)/iu.test(content));
             if (!involvedInFact) return null;
             const otherNames = otherNamesFor(names);
             // Guard A: do not attribute another character's quoted speech to a non-speaker ACTOR.
-            const beforeStart = body.slice(0, start);
-            const isQuotedSpeech = quote.startsWith('"') || ((beforeStart.match(/"/g)?.length || 0) % 2 === 1);
+            const isQuotedSpeech = quote.startsWith('"') || inDialogueBefore(start);
             if (isQuotedSpeech) {
-                const openPos = quote.startsWith('"') ? start : body.lastIndexOf('"', start - 1);
+                const openPos = inDialogueBefore(start) ? findOuterOpenQuotePos(start) : start;
                 if (openPos > 0) {
                     const lead = body.slice(Math.max(0, openPos - 70), openPos).split(/[.!?;\n"]/u).pop() || '';
                     const ADDR_PREP = /(?:对着?|向着?|跟|给|朝|冲|望着|看着|盯着|问|听)$/u;
@@ -1163,7 +1418,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
                 }
             }
             // Guard B1: pronoun-led sentence right after a same/unknown-gender OTHER character not in fact.content.
-            if (/^(?:她(?!们)|他(?!们))/u.test(quote)) {
+            if (/^(?:她(?!们)|他(?![们人日处方乡辈]))/u.test(quote)) {
                 const sameGenderOthers = otherNamesSameOrUnknownGender(names, quote[0]);
                 const recentBefore = narrativeBody.slice(Math.max(0, start - 180), start);
                 const lastSelfPos = Math.max(-1, ...names.map(n => recentBefore.lastIndexOf(n)));
@@ -1193,7 +1448,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
         const factQuoteClean = clean(fact?.quote);
         const quoteMatchesFact = Boolean(factQuoteClean && (includesQuote(quote, factQuoteClean) || includesQuote(factQuoteClean, quote)));
         if (!quoteMatchesFact && !overlaps(quote, topicCheck || content)) return reportDeny('同场引文未覆盖该事实的内容');
-        const preClause = body.slice(Math.max(0, start - 60), start).split(/[.!?;\n]/u).pop() || '';
+        const preClause = narrativeBody.slice(Math.max(0, start - 60), start).split(/[.!?;\n]/u).pop() || '';
         if (hypothetical.test(preClause) || /(?:回忆|梦里|梦见|听说|据说|传闻|传言|想象|假设|如果|假如|假装|谎称)/u.test(preClause))
             return reportDeny('引文处于回忆、假设或转述语境，不能证明现场目击');
         const quoteEnd = start + quote.length;
@@ -1243,7 +1498,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
             }
         }
         if (uniquePron) {
-            const pRe = uniquePron === '她' ? /她(?!们)/gu : /他(?!们)/gu;
+            const pRe = uniquePron === '她' ? SHE_RE_G : HE_RE_G;
             for (const m of sliceNarr.matchAll(pRe)) {
                 pushCandidate(winStart + m.index, m[0].length, 'thirdPerson');
             }
@@ -1268,10 +1523,10 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
         candidates.sort((a, b) => Number(a.isAfter) - Number(b.isAfter) || a.dist - b.dist);
         let blocked = false;
         for (const cand of candidates) {
-            const between = cand.pos + cand.len <= start
-                ? body.slice(cand.pos + cand.len, start)
-                : (cand.pos >= quoteEnd ? body.slice(quoteEnd, cand.pos) : '');
-            if (CO_PRESENT_BREAK_RE.test(between)) continue;
+            const betweenNarr = cand.pos + cand.len <= start
+                ? narrativeBody.slice(cand.pos + cand.len, start)
+                : (cand.pos >= quoteEnd ? narrativeBody.slice(quoteEnd, cand.pos) : '');
+            if (CO_PRESENT_BREAK_RE.test(betweenNarr)) continue;
             const checkSlice = cand.pos < start
                 ? narrativeBody.slice(cand.pos, start)
                 : narrativeBody.slice(quoteEnd, Math.min(body.length, cand.pos + cand.len + 60));
@@ -1305,9 +1560,8 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
         for (const n of names) topicCheck = topicCheck.replaceAll(n, ' ');
         topicCheck = topicCheck.replace(/[.,;!?"]/gu, ' ').trim();
         if (topicCheck && !overlaps(quote, topicCheck)) return null;
-        const beforeStart = body.slice(0, start);
-        const insideOpenQuote = (beforeStart.match(/"/g)?.length || 0) % 2 === 1;
-        const openQuotePos = quote.startsWith('"') ? start : (insideOpenQuote ? body.lastIndexOf('"', start - 1) : -1);
+        const insideOpenQuote = inDialogueBefore(start);
+        const openQuotePos = insideOpenQuote ? findOuterOpenQuotePos(start) : (quote.startsWith('"') ? start : -1);
         if (openQuotePos < 0) return null;
         const otherNames = otherNamesFor(names);
         const blockingOthers = uniquePron ? otherNamesSameOrUnknownGender(names, uniquePron) : otherNames;
@@ -1359,7 +1613,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
                     }
                 }
                 if (uniquePron) {
-                    const pRe = uniquePron === '她' ? /她(?!们)/gu : /他(?!们)/gu;
+                    const pRe = uniquePron === '她' ? SHE_RE_G : HE_RE_G;
                     for (const m of trimmedLead.matchAll(pRe)) {
                         if (m.index > bestPos) { bestPos = m.index; bestLen = m[0].length; thirdRef = uniquePron; secondRef = ''; firstRef = ''; }
                     }
@@ -1392,10 +1646,16 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
                 }
             }
         }
-        // 2. Check immediate trailing speaker tag right after closing quote: "……"陈墨低声说道。 / "……"她轻笑道。
-        const closeQuotePos = quote.endsWith('"') ? (start + quote.length) : (() => {
-            const c = body.indexOf('"', start + quote.length);
-            return c >= 0 && c - (start + quote.length) <= 80 ? c + 1 : -1;
+        // 2. Check immediate trailing speaker tag right after outer closing quote: "……"陈墨低声说道。 / "……"她轻笑道。
+        const closeQuotePos = (() => {
+            const qEnd = start + quote.length;
+            if (qEnd > 0 && dialogueMask[qEnd - 1] === 1 && (qEnd >= body.length || dialogueMask[qEnd] === 0)) return qEnd;
+            const limit = Math.min(body.length, qEnd + 120);
+            for (let p = qEnd; p < limit; p++) {
+                if (dialogueMask[p] === 0) return p;
+            }
+            const c = body.indexOf('"', qEnd);
+            return c >= 0 && c - qEnd <= 80 ? c + 1 : -1;
         })();
         if (closeQuotePos > 0 && closeQuotePos < body.length) {
             const trail = body.slice(closeQuotePos, Math.min(body.length, closeQuotePos + 48)).split(/[.!?;\n"]/u, 1)[0];
@@ -1405,7 +1665,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
                 const hit = names.find(n => n && leadTrail.startsWith(n))
                     || (isProtag && /^(?:你(?!们)|you\b)/iu.test(leadTrail) ? leadTrail.match(/^(?:你|you)/iu)[0].toLowerCase() : '')
                     || (allowFirst && /^(?:我(?!们)|i\b)/iu.test(leadTrail) ? leadTrail.match(/^(?:我|i)/iu)[0].toLowerCase() : '')
-                    || (uniquePron && (uniquePron === '她' ? /^她(?!们)/u.test(leadTrail) : /^他(?!们)/u.test(leadTrail)) ? uniquePron : '');
+                    || (uniquePron && (uniquePron === '她' ? /^她(?!们)/u.test(leadTrail) : /^他(?![们人日处方乡辈])/u.test(leadTrail)) ? uniquePron : '');
                 if (hit) {
                     const isSec = isProtag && (hit === '你' || hit === 'you');
                     const isFirst = allowFirst && (hit === '我' || hit === 'i');
@@ -1427,7 +1687,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
     // often drops both the character name and "他/她" (e.g. "苏晴推开门。放下伞后把请柬放到了桌角。").
     const resolveZeroSubjectContinuation = (quote, start, names, rawNpc, ownerId, isProtag, isCardSpeaker, type, fact, uniquePron = '') => {
         if (type !== 'ACTOR' || !quote || quote.startsWith('"') || /^(?:我|你|i\b|you\b)/iu.test(quote)) return null;
-        if ((body.slice(0, start).match(/"/g)?.length || 0) % 2 === 1) return null;
+        if (inDialogueBefore(start)) return null;
         const otherNames = otherNamesFor(names);
         if (otherNames.some(o => quote.startsWith(o))) return null;
         const allowFirst = (isCardSpeaker && cardUsesFirstPerson) || (isProtag && protagUsesFirstPerson);
@@ -1460,7 +1720,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
             }
         }
         if (uniquePron) {
-            const pRe = uniquePron === '她' ? /她(?!们)/gu : /他(?!们)/gu;
+            const pRe = uniquePron === '她' ? SHE_RE_G : HE_RE_G;
             for (const m of paraBefore.matchAll(pRe)) {
                 if (m.index > lastPos) { lastPos = m.index; lastLen = m[0].length; thirdRef = uniquePron; secondRef = ''; firstRef = ''; }
             }
@@ -1470,9 +1730,9 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
         if (absPos === 0 && body[lastLen] === ':' && !isCardSpeaker) return null;
         const beforeHit = paraBefore.slice(Math.max(0, lastPos - 40), lastPos);
         if (hypothetical.test(beforeHit) || REMOTE_MENTION_RE.test(beforeHit.trim())) return null;
-        const between = body.slice(absPos + lastLen, start);
-        if (otherNames.some(o => between.includes(o))) return null;
-        if (CO_PRESENT_BREAK_RE.test(between)) return null;
+        const betweenNarr = narrativeBody.slice(absPos + lastLen, start);
+        if (otherNames.some(o => betweenNarr.includes(o))) return null;
+        if (CO_PRESENT_BREAK_RE.test(betweenNarr)) return null;
         return {
             sameSentence: true,
             contextStart: absPos,
@@ -1643,7 +1903,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
                 otherNamesFor(names).some(n => content.includes(n))) return '未在原文找到该行为的亲历者';
             if (restricted && type === 'WITNESS') {
                 const prefix = body.slice(0, evalStart);
-                if (evalQuote && ((prefix.match(/"/g)?.length || 0) % 2 ||
+                if (evalQuote && (inDialogueBefore(evalStart) ||
                     uncertainObservation.test(prefix.split(/[.!?;,\n]/u).at(-1)))) return '引文位于对话或非实述语境';
                 if (!witnessed(evalQuote || body, subjectNames, content, otherNamesFor(names))) return '目击原句未证实完整事实';
             }

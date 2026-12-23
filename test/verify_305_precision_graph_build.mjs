@@ -28,6 +28,8 @@ import { decodeBatch, planSources, mergeBackfillItem } from '../backfill.js';
 import { buildNpcRepairPrompt, decodeNpcRepair } from '../npc_repair.js';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 import { floorStamp } from '../floor_source.js';
+import { npcGrantVerifier } from '../npc_evidence.js';
+import { createWriteAudit, auditWrite } from '../write_audit.js';
 import { bootHarness } from './host_fixture.mjs';
 
 test('1. sentence_anchor: 确定性分句、引号完整保留、quoteIds 解析与大跨度防误并', () => {
@@ -460,3 +462,136 @@ test('4. 端到端集成：回填、单人物补缺与静默建图均支持纯 q
     }
     assert.match(h.idxSandbox.apiDiagnosticLines({ protocol: 'openai', jsonMode: true, temperature: 0.1, model: 'm', elapsed: 20 }), /JSON 模式 · 温度 0\.1/);
 });
+
+test('5. 线上实测回归：多角色卡第一人称「我」、嵌套/跨段引号、男子常服防污染、续场跨楼性别与候选编号格式化', async () => {
+    // 5a. 多角色/剧情卡（rawRow.name 非「旁白」）下的第一人称主角「我」+ 嵌套「照顾」+ 跨段未闭合引号
+    const multiCardProse = [
+        '洛玉衡冷笑道：“今日轮到我「照顾」你了。',
+        '',
+        '“别以为离开昆仑就能躲开，门口早有禁制。”',
+        '',
+        '她抱着我穿过禁制阵法进入昆仑掌门洞府内殿，将我放到寒玉云榻上。',
+        '我自行脱下寝衣，心中暗骂却无力反抗。'
+    ].join('\n');
+    const multiCardChat = [{ is_user: false, name: '落难老祖宗', mes: multiCardProse, swipe_id: 0 }];
+    const gMulti = new LongTermEpistemicGraph(null);
+    const protagMulti = gMulti.bindPersona({ name1: '萧既白', chat: multiCardChat });
+    gMulti.registerNpc('洛玉衡');
+    const [unitMulti] = planSources({ chat: multiCardChat }, '', null);
+    const [decMulti] = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['洛玉衡'], // 故意省略主角，验证自动预补齐
+            trackedNpcs: ['洛玉衡', '萧既白'],
+            facts: [
+                { id: 'a', category: 'location', content: '洛玉衡抱着萧既白穿过禁制阵法进入昆仑掌门洞府内殿，将其放到寒玉云榻上。', quoteIds: [3] },
+                { id: 'b', category: 'state', content: '萧既白自行脱下寝衣。', quoteIds: [4] }
+            ],
+            grants: [
+                { npcId: '洛玉衡', factId: 'a', sourceType: 'ACTOR', quoteIds: [3] },
+                { npcId: '萧既白', factId: 'a', sourceType: 'WITNESS', quoteIds: [3] },
+                { npcId: '萧既白', factId: 'b', sourceType: 'ACTOR', quoteIds: [4] },
+                { npcId: '洛玉衡', factId: 'b', sourceType: 'WITNESS', quoteIds: [4] }
+            ]
+        }]
+    }), [unitMulti], { chat: multiCardChat, graph: gMulti });
+    assert.equal(decMulti.epistemicGrants.length, 4, '多角色卡下第一人称主角「我」与嵌套/跨段引号后的双方授权应全部写入，且对白中的「离开」不应误判为场景中断');
+    assert.ok(decMulti.event.participants.includes(protagMulti.id), '遗漏在 participants 里的已核验主角应预补齐');
+    // 预扫描器同样不应把多角色卡名误判为第一人称 NPC
+    const multiHints = scanFloorRosterHints(indexSentences(multiCardProse), {
+        graph: gMulti, floor: 0, personaName: '萧既白', cardCharName: '落难老祖宗', isUserMessage: false
+    });
+    const protagMultiHint = multiHints.find(h => h.isProtagonist);
+    assert.ok(protagMultiHint && protagMultiHint.pronounIds.length >= 2, '多角色卡下预扫描应识别主角第一人称「我」所在句号');
+
+    // 5b. 复现 #2 f3/f4/f5：洛玉衡打开立柜露出「男子常服」、叙事提及「血玲珑」但未到场、主角全程仅用第三人称「他」、正文含「心中醋意」
+    const floor2Prose = [
+        '洛玉衡抱着他穿过禁制阵法，进入无剑侍伺候的昆仑掌门洞府内殿，将其放到寒玉云榻上。',
+        '洛玉衡解封内殿东侧紫檀木立柜，柜中露出十几套男子常服与寝衣，以及他半年前丢失的暖玉扳指。',
+        '洛玉衡心中醋意大发，扯开他的寝衣看到血玲珑留下的暗红印记，随后褪下素白长裙邀他一同入后殿灵泉。'
+    ].join('\n');
+    const floor2Chat = [{ is_user: false, name: '宗门群芳录', mes: floor2Prose, swipe_id: 0 }];
+    const g2 = new LongTermEpistemicGraph(null);
+    g2.bindPersona({ name1: '萧既白', chat: floor2Chat });
+    g2.registerNpc('洛玉衡', { profile: { identity: '昆仑剑门女掌门', status: '照顾落难的萧既白（他）' } });
+    g2.registerNpc('血玲珑', { profile: { identity: '魔教妖女' } });
+    const [unit2] = planSources({ chat: floor2Chat }, '', null);
+    const [dec2] = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['洛玉衡', '萧既白'],
+            trackedNpcs: ['洛玉衡', '萧既白', '血玲珑'],
+            facts: [
+                { id: 'f3', category: 'location', content: '洛玉衡抱着萧既白进入昆仑掌门洞府内殿并将其放到寒玉云榻上。', quoteIds: [1] },
+                { id: 'f4', category: 'reveal', content: '洛玉衡解封内殿东侧紫檀木立柜，露出十几套男子常服与寝衣及萧既白的暖玉扳指。', quoteIds: [2] },
+                { id: 'f5', category: 'relation', content: '洛玉衡扯开萧既白寝衣看到血玲珑留下的印记，随后褪下素白长裙邀他入灵泉。', quoteIds: [3] }
+            ],
+            grants: [
+                { npcId: '洛玉衡', factId: 'f3', sourceType: 'ACTOR', quoteIds: [1] },
+                { npcId: '萧既白', factId: 'f3', sourceType: 'WITNESS', quoteIds: [1] },
+                { npcId: '洛玉衡', factId: 'f4', sourceType: 'ACTOR', quoteIds: [2] },
+                { npcId: '萧既白', factId: 'f4', sourceType: 'WITNESS', quoteIds: [2] },
+                { npcId: '洛玉衡', factId: 'f5', sourceType: 'ACTOR', quoteIds: [3] },
+                { npcId: '萧既白', factId: 'f5', sourceType: 'WITNESS', quoteIds: [3] },
+                // 安全底线：仅在正文被提及「血玲珑留下的印记」绝不可获得现场目击
+                { npcId: '血玲珑', factId: 'f5', sourceType: 'WITNESS', quoteIds: [3] }
+            ]
+        }]
+    }), [unit2], { chat: floor2Chat, graph: g2 });
+    assert.equal(dec2.epistemicGrants.length, 6, '「男子常服」与「心中醋意」不应污染性别投票或阻断公开同场，f3/f4/f5 双方 6 条授权应全部写入');
+    assert.ok(!dec2.epistemicGrants.some(g => g.npcId === '血玲珑'), '安全底线：仅被提及的血玲珑绝不可获授现场记忆');
+
+    // 5c. 复现 #10 f7：续场正文仅有「她」与对白「好玉衡」，且正文出现复合词「其他」，依赖历史非秘密事实解析洛玉衡为「她」
+    const floor10Prose = '萧既白指出她是自己养大的，其他闲话一概不提。她冷笑顶回称当年曾被拿灵丹吊着，坚持道：“今日必须叫一声「好玉衡」。”';
+    const floor10Chat = [{ is_user: false, name: '宗门群芳录', mes: floor10Prose, swipe_id: 0 }];
+    const g10 = new LongTermEpistemicGraph(null);
+    g10.bindPersona({ name1: '萧既白', chat: floor10Chat });
+    await g10.ingestEvent({
+        event: { id: 'e2', messageId: 2, participants: ['洛玉衡', '萧既白'] },
+        facts: [{ id: 'hist_f', content: '洛玉衡褪下素白长裙，萧既白乃炸天帮帮主。', isSecret: false }],
+        epistemicGrants: [
+            { npcId: '洛玉衡', factId: 'hist_f', sourceType: 'ACTOR' },
+            { npcId: '萧既白', factId: 'hist_f', sourceType: 'WITNESS' }
+        ]
+    }, { skipEmbedding: true });
+    const [unit10] = planSources({ chat: floor10Chat }, '', null);
+    const [dec10] = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['洛玉衡', '萧既白'],
+            trackedNpcs: ['洛玉衡', '萧既白'],
+            facts: [{
+                id: 'f7',
+                category: 'conflict',
+                content: '萧既白指出洛玉衡是自己养大的；洛玉衡翻旧账并坚持要求他叫一声“好玉衡”。',
+                quoteIds: [1, 2]
+            }],
+            grants: [
+                { npcId: '萧既白', factId: 'f7', sourceType: 'ACTOR', quoteIds: [1, 2] },
+                { npcId: '洛玉衡', factId: 'f7', sourceType: 'ACTOR', quoteIds: [1, 2] }
+            ]
+        }]
+    }), [unit10], { chat: floor10Chat, graph: g10 });
+    assert.equal(dec10.epistemicGrants.length, 2, '续场无全名且正文含「其他」时，应通过历史非秘密事实稳定识别「她」并同时写入双方');
+
+    // 5d. 安全底线验证：纯内心独白「心里想着」与叙事真实「离开」必须仍然拦截；落选回填候选编号格式化为「候选 #N」
+    const mindReadVerify = npcGrantVerifier('林舟站在桌旁。苏晴心里想着今晚偷偷辞职。', null, ['林舟', '苏晴']);
+    assert.notEqual(
+        mindReadVerify({ npcId: '林舟', sourceType: 'WITNESS', quote: '苏晴心里想着今晚偷偷辞职。' }, { content: '苏晴打算今晚辞职。' }),
+        '',
+        '安全底线：纯内心想法「心里想着」绝不可凭同场授给旁人'
+    );
+    const leftVerify = npcGrantVerifier('林舟坐在桌边，随后离开了房间。苏晴把蓝信封放到桌上。', null, ['林舟', '苏晴']);
+    assert.notEqual(
+        leftVerify({ npcId: '林舟', sourceType: 'WITNESS', quote: '苏晴把蓝信封放到桌上。' }, { content: '苏晴把蓝信封放到桌上。' }),
+        '',
+        '安全底线：叙事中的真实离场必须继续阻断目击'
+    );
+    const audit = createWriteAudit('原楼 第1段');
+    auditWrite(audit, null, 0, { factId: 'eg-backfill:["chat",0]:0/1' }, '事实筛选', '未入图', '本场事实无任何角色通过知情核验，未写入矩阵', true, { local: true });
+    auditWrite(audit, null, 0, { factId: 'eg-backfill:["chat",0]:0/1', npcId: '萧既白', sourceType: 'ACTOR' }, '引文核验', '未写入', '引文未包含获知者', true, { local: true });
+    assert.equal(audit.rows[0].factId, '候选 #2', '落选回填候选编号应格式化为可读的「候选 #2」');
+    assert.equal(audit.rows[1].factId, '候选 #2', '同条落选候选的事实筛选与引文核验应保持一致编号以便分组');
+    assert.doesNotMatch(JSON.stringify(audit), /eg-backfill:/, '审计日志不应暴露原始内部存储键 eg-backfill:');
+});
+

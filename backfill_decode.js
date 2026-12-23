@@ -309,9 +309,17 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const personaProfileText = personaId && graph?.npcs?.get(personaId)?.profile
             ? Object.values(graph.npcs.get(personaId).profile).filter(v => typeof v === 'string').join(' ')
             : '';
-        const protagFemaleCue = /(?:^|[^\p{L}])她(?!们)|少女|女子|女性|姑娘|师姐|师妹|姐姐|妹妹|小姐|夫人|公主|女王|魔女|妖女|圣女|仙子|女修|长裙/u.test(personaProfileText);
-        const protagMaleCue = /(?:^|[^\p{L}])他(?!们)|少年|男子|男性|公子|师兄|师弟|哥哥|弟弟|先生|少爷|皇子|王爷|男修|男子常服/u.test(personaProfileText);
+        const protagFemaleCue = /(?<![\p{L}其])她(?!们)|少女|女子(?![常衣寝服鞋袍衫裤])|女性|姑娘|师姐|师妹|姐姐|妹妹|小姐|夫人|公主|女王|魔女|妖女|圣女|仙子|女修|长裙/u.test(personaProfileText);
+        const protagMaleCue = /(?<![\p{L}其无别])他(?![们人日处方乡辈])|少年|男子(?![常衣寝服鞋袍衫裤])|男性|公子|师兄|师弟|哥哥|弟弟|先生|少爷|皇子|王爷|男修|帮主|老祖宗/u.test(personaProfileText);
         const protagProfileGender = protagFemaleCue && !protagMaleCue ? '她' : (protagMaleCue && !protagFemaleCue ? '他' : '');
+        const rawPartNorm = rawParticipants.map(normalizeRole).filter(Boolean);
+        const speakerInRawParts = Boolean(
+            speakerNpc &&
+            !graph?.findExcludedNpc?.(speakerNpc) &&
+            !/(?:模拟器|世界|物语|剧本|群像|故事|传记|合集|后宫|篇章|系统|助手|旁白|narrator|scenario|world|simulator)/iu.test(speakerNpc) &&
+            !/[《》【】\[\]()（）/|]/u.test(rawRow?.name || '') &&
+            (rawPartNorm.includes(speakerNpc) || rawPartNorm.length === 0)
+        );
         const matchesSourceRole = (haystack, name, allowFirstPerson = false) => {
             if (quoteMatches(haystack, name)) return true;
             const forms = npcSurfaceForms(name);
@@ -319,7 +327,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             if (persona && name === personaId) {
                 const protagNames = [persona.name, ...(persona.aliases || [])].filter(Boolean);
                 if (protagNames.some(n => quoteMatches(haystack, n))) return true;
-                const nonDialogue = String(haystack || '').replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu, ' ');
+                const nonDialogue = String(haystack || '').replace(/“[^”\n]*(?:”|$)|「[^」\n]*(?:」|$)|『[^』\n]*(?:』|$)|"[^"\n]*(?:"|$)/gmu, ' ');
                 // 2nd person ("你" / "you")
                 if (/(?:你(?!们)|\byou\b)/iu.test(nonDialogue)) return true;
                 // 1st person ("我" / "I"): user messages OR 1st-person protagonist assistant narration
@@ -327,8 +335,10 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 if (allowFirstPerson && /(?:我(?!们)|\bI\b)/u.test(nonDialogue)) {
                     if (rawRow?.is_user) return true;
                     const bodyAfterHeader = nonDialogue.replace(/^[^：:\n]{1,24}[：:]/u, '');
-                    const cardFirstPerson = Boolean(speakerNpc && !quoteMatches(bodyAfterHeader, speakerNpc));
-                    if (!cardFirstPerson && !/(?:你(?!们)|\byou\b)/iu.test(bodyAfterHeader)) return true;
+                    const cardFirstPerson = Boolean(speakerInRawParts && !quoteMatches(bodyAfterHeader, speakerNpc));
+                    const firstCount = (bodyAfterHeader.match(/(?:我(?!们)|\bI\b)/gu) || []).length;
+                    const secondCount = (bodyAfterHeader.match(/(?:你(?!们)|\byou\b)/giu) || []).length;
+                    if (!cardFirstPerson && (secondCount === 0 || (firstCount >= 3 && firstCount >= secondCount * 3))) return true;
                 }
                 // 1v1 / dialogue-heavy 2nd person ("你" inside spoken dialogue when no other NPC addressed)
                 if (allowFirstPerson && /(?:你(?!们)|\byou\b)/iu.test(String(haystack || ''))) {
@@ -339,9 +349,9 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 // 3rd person ("他" / "她") for protagonist in continuous 3rd-person RP floors
                 // (e.g., mixed-gender 2-person scene with both 她 & 他, or known protagonist gender,
                 // or sole other participant acting directly on 他/她).
-                if (allowFirstPerson && /(?:他(?!们)|她(?!们))/u.test(nonDialogue)) {
-                    const hasHe = /他(?!们)/u.test(nonDialogue);
-                    const hasShe = /她(?!们)/u.test(nonDialogue);
+                if (allowFirstPerson && /(?:(?<![其无别])他(?![们人日处方乡辈])|(?<![其])她(?!们))/u.test(nonDialogue)) {
+                    const hasHe = /(?<![其无别])他(?![们人日处方乡辈])/u.test(nonDialogue);
+                    const hasShe = /(?<![其])她(?!们)/u.test(nonDialogue);
                     const namedOthersInFloor = [...new Set(rawParticipants.map(normalizeRole).filter(n => n && n !== personaId && quoteMatches(nonDialogue, n)))];
                     if (protagProfileGender === '他' && hasHe) return true;
                     if (protagProfileGender === '她' && hasShe) return true;
@@ -354,8 +364,8 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             } else if (allowFirstPerson && personaId && name !== personaId && rawParticipants.length <= 2 && graph?.npcs?.has(name)) {
                 // Continuous 1v1 floor where an already-established partner is referred to solely by 她/他
                 // alongside the protagonist (e.g. bath/dialogue continuation without repeating full name).
-                const nonDialogue = String(haystack || '').replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu, ' ');
-                const hasPron = /(?:她(?!们)|他(?!们))/u.test(nonDialogue);
+                const nonDialogue = String(haystack || '').replace(/“[^”\n]*(?:”|$)|「[^」\n]*(?:」|$)|『[^』\n]*(?:』|$)|"[^"\n]*(?:"|$)/gmu, ' ');
+                const hasPron = /(?:(?<![其])她(?!们)|(?<![其无别])他(?![们人日处方乡辈]))/u.test(nonDialogue);
                 const otherNamedNpc = [...(graph.npcs.keys())].some(id => id !== name && id !== personaId && quoteMatches(nonDialogue, id));
                 if (hasPron && !otherNamedNpc) return true;
             }
@@ -370,6 +380,13 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             ? item.personaGrants.filter(g => g && typeof g === 'object').map(g => ({ ...g, npcId: g.npcId || personaId, _fromPersonaGrants: true }))
             : [];
         const allGrants = [...rawGrants, ...legacyPersonaGrants];
+        // Pre-include the verified protagonist when omitted from item.participants but claimed
+        // in direct ACTOR/WITNESS grants, so npcGrantVerifier sees the full active roster.
+        if (personaId && !participants.includes(personaId) && !earlierParticipants.includes(personaId) &&
+            allGrants.some(g => normalizeRole(g?.npcId) === personaId && ['ACTOR', 'WITNESS'].includes(g?.sourceType)) &&
+            matchesSourceRole(s.text, personaId, true)) {
+            participants.push(personaId);
+        }
         const rejectedFactIds = new Set();
         const grants = [];
         const grantFacts = new Map(facts.map(f => [f.id, f]));

@@ -175,6 +175,12 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
                 ...(Array.isArray(part.payload?.present) ? part.payload.present : (Array.isArray(payload.present) ? payload.present : [])),
                 ...(Array.isArray(part.payload?.participants) ? part.payload.participants : (Array.isArray(payload.participants) ? payload.participants : []))
             ].map(normalizeRoleName).filter(Boolean);
+            if (protagonistId && !presentRoster.includes(protagonistId) &&
+                part.payload.grants.some(g => normalizeRoleName(g?.npcId) === protagonistId && ['ACTOR', 'WITNESS'].includes(g?.sourceType)) &&
+                (includesQuote(prose, protagonistId) || /(?:你(?!们)|我(?!们)|(?<![其无别])他(?![们人日处方乡辈])|(?<![其])她(?!们)|\byou\b|\bI\b)/iu.test(prose))) {
+                presentRoster.push(protagonistId);
+                if (!partRoster.includes(protagonistId)) partRoster.push(protagonistId);
+            }
             const rawSpeaker = row && !row.is_user && !row.is_system && typeof row.name === 'string'
                 ? normalizeRoleName(row.name)
                 : '';
