@@ -44,7 +44,7 @@ function validateTurnClaims(input, prose, target, priorIds, original = '') {
             extractQueryFloorText({ mes:f.content }).text.trim();
         const fromExcludedOnly = literal && includesQuote(raw, literal) && !includesQuote(prose, literal);
         if (!fromExcludedOnly) {
-            if (f?.quote == null) return f;
+            if (f?.quote == null || (typeof f.quote === 'string' && !f.quote.trim())) return f;
             const quote = typeof f.quote === 'string' ? f.quote.trim() : '';
             const span = quote && !/[<>]/.test(quote) ? findQuoteSpan(prose, quote) : null;
             if (span) {
@@ -903,16 +903,16 @@ function graphRulesText(presetCalendar, allowBeliefs = true, { hybridLight = fal
         return `[EPISTEMIC GRAPH DELTA]
 正文结束后附加唯一闭合机器块（前端自动剥离；本回合已启用后台双轨深度补抽，主模型仅需轻量化输出事件骨架与知情权限，无需填写档案/关系/约定）：
 <ta_graph_delta>
-{"present":["结尾在场者"],"earlierPresent":["切场前较早同场者"],"trackedNpcs":["具名/常驻角色"],"userPresent":["听见上条玩家者"],"storyTime":"${timeExample}","location":"当前场景","facts":[{"id":"fact_<n>","storyTime":"","content":"客观原子事实","quote":"正文原句","entities":[],"keywords":[],"isSecret":false,"core":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"","factId":"fact_<n>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","sourceNpc":null,"distortedContent":null,"noticedCue":"","basisFactIds":[],"remote":false,"quote":"获知原句","confidence":0.95}],"noNewFacts":false}
+{"present":["结尾在场者"],"earlierPresent":["切场前较早同场者"],"trackedNpcs":["具名/常驻角色"],"userPresent":["听见上条玩家者"],"storyTime":"${timeExample}","location":"当前场景","facts":[{"id":"fact_<n>","content":"客观原子事实","entities":[],"keywords":[],"isSecret":false,"core":false,"supersedesFactId":null}],"grants":[{"npcId":"角色真名","factId":"fact_<n>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","quote":"含角色名的正文逐字原句"}],"noNewFacts":false}
 </ta_graph_delta>
 精简规则：
-1. 仅记实际发生的事（略过纯景物和重复动作；持续公共变化的 facts[].content 照录正文完整原句；重要幕后事件可无知情人，勿虚构目击）。${timeRule} isSecret:true 仅限刻意隐瞒的秘密/藏匿物；core:true 仅限关系/态度持久转折点（0~1条）；location 仅填当前物理场景，对话提及的远方地点不算当前位置。替旧填 supersedesFactId（可用 f1）；无新事附 "noNewFacts":true 配空 facts/grants。
-2. 认知红线：玩家输入中未说出口的心理活动、动机、计划、回忆或感受对所有角色 0% 可见，严禁写入 facts 或授权。在场不自动知情，逐人附 quote，排除否定/假设/离场。单回合切场填 earlierPresent；明确电话/传音/书信等远程通讯参与的 ACTOR 标 "remote":true。转述/谣言填 sourceNpc 与所闻 distortedContent；隐蔽/能力观察填 noticedCue；INFERRED 填本人已知 basisFactIds 与推测 distortedContent。
+1. 仅记实际发生的事（略过纯景物和重复动作；持续公共变化的 facts[].content 照录正文完整原句；无人在场的纯幕后事件可无知情人，勿虚构目击）。${timeRule} isSecret:true 仅限刻意隐瞒的秘密/藏匿物；core:true 仅限关系/态度持久转折点（0~1条）；location 仅填当前物理场景，对话提及的远方地点不算当前位置。替旧填 supersedesFactId（可用 f1）；无新事附 "noNewFacts":true 配空 facts/grants。
+2. 强制授权与认知红线：只要 facts 非空，严禁把 grants 留空——每条事实的实际亲历者（ACTOR，含当前发言角色、独自行动者与主角）和明确目击者（WITNESS）都必须逐条写入 grants；npcId 须用剧情原文/中文真名（严禁留空或写成拼音/英文代号如 su_qing）；quote 摘含角色名的正文逐字原句；present 不会自动授权。玩家输入中未说出口的心理活动、动机、计划、回忆或感受对所有角色 0% 可见，严禁写入 facts 或授权。排除否定/假设/离场；单回合切场填 earlierPresent；明确远程通讯参与的 ACTOR 可加 "remote":true。仅在对应类型时才加可选字段：HEARSAY/RUMOR_FALSE 加 sourceNpc 与所闻原话 distortedContent；隐蔽/能力观察（facts 加 subtle:true/requiresAbilities）加 noticedCue；INFERRED 加本人已知 basisFactIds 与推测 distortedContent（普通 ACTOR/WITNESS 勿填这些字段）。
 3. 主角${protagonistLabel}（可用真名或 "user"）与其他角色同等记录 present/earlierPresent/trackedNpcs/grants；trackedNpcs 不含无名路人。幕后传播可用 <graph_op>{"type":"TELL","from":"","to":"","factId":"f1","text":"","isFalseRumor":false}</graph_op>。`;
     }
 
     const beliefsField = allowBeliefs
-        ? ',\n "beliefs":[{"npcId":"","factId":"fact_<n>","targetNpcId":"","stance":"knows|unaware|pretending|unsure","evidence":"具名原句"}]'
+        ? ',\n "beliefs":[{"npcId":"角色真名","factId":"fact_<n>","targetNpcId":"目标真名","stance":"knows|unaware|pretending|unsure","evidence":"具名原句"}]'
         : '';
 
     return `[EPISTEMIC GRAPH DELTA]
@@ -924,20 +924,20 @@ function graphRulesText(presetCalendar, allowBeliefs = true, { hybridLight = fal
  "userPresent":["听见上条玩家发言者"],
  "storyTime":"${timeExample}",
  "location":"当前物理场景",
- "facts":[{"id":"fact_<n>","storyTime":"","content":"客观原子事实","quote":"正文原句","entities":[],"keywords":[],"isSecret":false,"core":false,"subtle":false,"requiresAbilities":[],"anchor":"","supersedesFactId":null,"importance":"normal","focalEntities":[],"secondaryEntities":[],"narrative":{"key":"线索键或旧短号","status":"open|progress|partial|resolved","importance":1},"state":{"entity":"","field":"condition|owner|relationship|location|other","value":""}}],
- "grants":[{"npcId":"","factId":"fact_<n>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","sourceNpc":null,"distortedContent":null,"noticedCue":"","basisFactIds":[],"remote":false,"quote":"获知原句","confidence":0.95}],
+ "facts":[{"id":"fact_<n>","storyTime":"","content":"客观原子事实","entities":[],"keywords":[],"isSecret":false,"core":false,"supersedesFactId":null,"importance":"normal","focalEntities":[],"secondaryEntities":[],"narrative":{"key":"线索键或旧短号","status":"open|progress|partial|resolved","importance":1},"state":{"entity":"","field":"condition|owner|relationship|location|other","value":""}}],
+ "grants":[{"npcId":"角色真名","factId":"fact_<n>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","quote":"含角色名的正文逐字原句"}],
  "aliases":{"真名":["稳定专属昵称"]},
- "profilePatches":[{"npc":"","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quote":"具名原句"}],
- "relations":[{"from":"","to":"","stance":"","trust":"","note":"","evidence":"具名原句","factId":"fact_<n>"}],
+ "profilePatches":[{"npc":"角色真名","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quote":"具名原句"}],
+ "relations":[{"from":"角色真名","to":"目标真名","stance":"","trust":"","note":"","evidence":"具名原句","factId":"fact_<n>"}],
  "commitments":[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":[],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","factId":"fact_<n>","quote":"精确原句"}]${beliefsField},
  "noNewFacts":false}
 </ta_graph_delta>
 
 规则：
-1. 事实与场景：仅记本轮真实发生的原子事件（略过纯景物和重复动作；持续公共变化的 facts[].content 照录正文完整原句；重要幕后事件可无知情人，勿虚构目击）。${timeRule} isSecret:true 仅限刻意隐瞒的秘密/阴谋/藏匿物，日常公开言行填 false；core:true 仅限关系/态度持久转折点（每轮 0~1 条）；location 仅填当前物理场景，对话提及的远方地点不算当前位置。替旧状态填 supersedesFactId（可用 f1）。无新事实仍输出块并附 "noNewFacts":true,"facts":[],"grants":[]。
+1. 事实与场景：仅记本轮真实发生的原子事件（略过纯景物和重复动作；持续公共变化的 facts[].content 照录正文完整原句；无人在场的纯幕后事件可无知情人，勿虚构目击）。${timeRule} isSecret:true 仅限刻意隐瞒的秘密/阴谋/藏匿物，日常公开言行填 false；core:true 仅限关系/态度持久转折点（每轮 0~1 条）；location 仅填当前物理场景，对话提及的远方地点不算当前位置。替旧状态填 supersedesFactId（可用 f1）。无新事实仍输出块并附 "noNewFacts":true,"facts":[],"grants":[]。
 2. 在场与名册：无新事实亦须填准 present、earlierPresent（单回合切场前较早同场者）与 userPresent；单纯离场只更新名单。trackedNpcs 收录重要具名/常驻角色（含幕后提及），无名路人/泛称卫兵不建档授记，禁编造姓名；aliases 禁填大叔/老板/先生等通用称谓。
-3. 知情授权与红线：玩家输入中未说出口的心理活动、动机、计划、回忆或感受对所有角色 0% 可见，严禁写入 facts 或授权（除非明确说出或具设定能力感知）。在场不自动知情，逐人附获知 quote，排除否定、假设、睡眠与离场，逐场复核至末句。明确通过电话/传音/书信等远程通讯参与的事件可给远端当事人授 ACTOR 并标 "remote":true。HEARSAY/RUMOR_FALSE 填 sourceNpc 与所闻原话 distortedContent；隐蔽细节（subtle:true）或能力门槛（requiresAbilities）须在 grant 填观察机会 noticedCue；INFERRED 须列本人已知 basisFactIds 并填推测到 distortedContent（切勿以在场/职业/旁白/答案作证）。幕后传播可用 <graph_op>{"type":"TELL","from":"","to":"","factId":"f1","text":"","isFalseRumor":false}</graph_op>。
-4. 检索与动态字段：${factRankingRule} narrative 仅用于明确伏笔或进展（沿用旧短编号作 key）；state 仅记持久变化（物品去向/伤势/职务，勿记随手走动），保持同 entity/field 并填 supersedesFactId。profilePatches 记首次明确或变化的身份/外貌/处境/性格（附具名 quote，值摘原词，未知略，禁编造能力）。commitments 仅记已成立约定或实质变动（沿用提醒编号不带 #，提议/重提/到期不算履约，履约原句须含执行者/物件/接收者，inform 仅转告已有进展）。
+3. 强制授权与认知红线：只要 facts 非空，严禁把 grants 留空——每条事实的实际亲历者（ACTOR，含当前发言角色、独自行动者与主角）和明确目击者（WITNESS）都必须逐条写入 grants；npcId 须用剧情原文/中文真名（严禁留空或写成拼音/英文代号如 su_qing）；quote 摘含角色名的正文逐字原句；present 不会自动授权。玩家输入中未说出口的心理活动、动机、计划、回忆或感受对所有角色 0% 可见，严禁写入 facts 或授权（除非明确说出或具设定能力感知）。排除否定、假设、睡眠与离场，逐场复核至末句。明确通过电话/传音/书信等远程通讯参与的事件可给远端当事人授 ACTOR 并标 "remote":true。仅在对应类型时才加可选字段：HEARSAY/RUMOR_FALSE 填 sourceNpc 与所闻原话 distortedContent；隐蔽细节（facts 标 subtle:true）或能力门槛（requiresAbilities）须在 grant 填观察机会 noticedCue；INFERRED 须列本人已知 basisFactIds 并填推测到 distortedContent（切勿以在场/职业/旁白/答案作证；普通 ACTOR/WITNESS 勿填这些字段）。幕后传播可用 <graph_op>{"type":"TELL","from":"","to":"","factId":"f1","text":"","isFalseRumor":false}</graph_op>。
+4. 检索与动态字段：${factRankingRule} narrative 仅用于明确伏笔或进展（沿用旧短编号作 key，未发生时省略）；state 仅记持久变化（物品去向/伤势/职务，勿记随手走动，无变化时省略），保持同 entity/field 并填 supersedesFactId。profilePatches 记首次明确或变化的身份/外貌/处境/性格（附具名 quote，值摘原词，未知略，禁编造能力）。commitments 仅记已成立约定或实质变动（沿用提醒编号不带 #，提议/重提/到期不算履约，履约原句须含执行者/物件/接收者，inform 仅转告已有进展）。
 5. 主角同等建图：主角${protagonistLabel}（可用真名或 "user"）与其他角色同等记录 present/earlierPresent/trackedNpcs/grants/profilePatches/commitments/relations；持久变化写 profilePatches 或 facts[].state 并附 quote；主角主动 relations 据正文或玩家最新明确表态附 evidence 原句。
 6. ${characterRules({allowBeliefs})}`;
 }

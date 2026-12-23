@@ -203,7 +203,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             const trimmed = name.trim();
             const pId = graph?.resolvePersonaId?.(trimmed, s.refs[0][0]);
             if (pId) return pId;
-            return reservedPersonaId(trimmed) ? '' : trimmed;
+            return reservedPersonaId(graph, trimmed) ? '' : trimmed;
         };
         const matchesSourceRole = (haystack, name, allowFirstPerson = false) => {
             if (quoteMatches(haystack, name)) return true;
@@ -321,7 +321,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 const list = Array.isArray(rawList) ? rawList : (typeof rawList === 'string' ? [rawList] : []);
                 for (const rawAlias of list) {
                     const cleanAlias = String(rawAlias || '').trim();
-                    if (cleanAlias.length >= 2 && cleanAlias.length <= 40 && !reservedPersonaId(cleanAlias) && quoteMatches(s.text, cleanAlias)) {
+                    if (cleanAlias.length >= 2 && cleanAlias.length <= 40 && !reservedPersonaId(graph, cleanAlias) && quoteMatches(s.text, cleanAlias)) {
                         aliasSuggestions.push({ npcId: cleanNpc, alias: cleanAlias });
                     }
                 }

@@ -226,6 +226,156 @@ export function summarizePendingConsolidationGroups(allGroups = [], { targetNpcs
     };
 }
 
+const LATIN_CODE_RE = /[a-z]{1,8}[-_]?\d{2,}/gi;
+const HAN_CODE_RE = /\p{Script=Han}{2}\d{2,}/gu;
+const LONG_NUM_RE = /(?<![a-z0-9])\d{3,}(?![a-z0-9])/gi;
+const UNIT_SUFFIX_RE = /[天日楼层月年时分秒点刻次轮回排批份张枚把本条封只个位名元块米斤克升岁]/u;
+const TIME_PREFIX_HAN_RE = /^(?:第|共|约|近|逾|满|超|前|后|过|隔|持续|共计|一共|大约|历时|上午|下午|中午|晚上|夜里|清晨|凌晨|傍晚|夜晚|白昼|夜间|公元|纪元|新历|旧历|农历)/u;
+const QUOTED_PHRASE_RE = /[“「『"]([^”」』"\n]{2,40})[”」』"]/gu;
+const SECRET_VALUE_RE = /(?:暗号|口令|密码|密令|凭证|编号|代号|暗语|通行证|密匙|密钥)(?:是|为|叫|写着|写有|刻着|标着|乃)?[：:"“「『]?([\p{L}\p{N}_-]{2,20})/gu;
+
+function normLeakText(text) {
+    return String(text || '').normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+function extractCodeTokens(text) {
+    const norm = normLeakText(text);
+    const out = new Set();
+    for (const m of norm.matchAll(LATIN_CODE_RE)) {
+        out.add(m[0]);
+    }
+    for (const m of norm.matchAll(HAN_CODE_RE)) {
+        const tok = m[0];
+        const nextChar = norm[(m.index ?? 0) + tok.length] || '';
+        if (UNIT_SUFFIX_RE.test(nextChar) || TIME_PREFIX_HAN_RE.test(tok)) continue;
+        out.add(tok);
+    }
+    for (const m of norm.matchAll(LONG_NUM_RE)) {
+        const tok = m[0];
+        const prevChar = norm[(m.index ?? 0) - 1] || '';
+        const nextChar = norm[(m.index ?? 0) + tok.length] || '';
+        if (/^(?:19|20)\d{2}$/.test(tok) && nextChar === '年') continue;
+        if (prevChar === '第' || UNIT_SUFFIX_RE.test(nextChar)) continue;
+        out.add(tok);
+    }
+    return out;
+}
+
+function extractDistinctiveWords(text) {
+    const out = new Set();
+    for (const w of words(text)) {
+        const cleanW = normLeakText(w);
+        if (cleanW.length < 2 || SHORT_DIGIT_NOISE_RE.test(cleanW) || DRILL_GENERIC_BLACKLIST.has(cleanW)) continue;
+        out.add(cleanW);
+    }
+    return out;
+}
+
+function buildAllowedConsolidationCorpus(graph, validChildren, knowers) {
+    const allowedChunks = [];
+    for (const c of validChildren) {
+        allowedChunks.push(c.content || '', c.anchor || '', c.timestamp || '');
+        if (Array.isArray(c.entities)) allowedChunks.push(...c.entities);
+        if (Array.isArray(c.keywords)) allowedChunks.push(...c.keywords);
+        const evLoc = graph.events?.get(c.eventId)?.location;
+        if (evLoc) allowedChunks.push(evLoc);
+    }
+    for (const npcId of knowers) {
+        allowedChunks.push(npcId);
+        const npc = graph.npcs?.get(npcId);
+        if (npc?.name) allowedChunks.push(npc.name);
+        if (Array.isArray(npc?.aliases)) allowedChunks.push(...npc.aliases);
+    }
+    return normLeakText(allowedChunks.join(' '));
+}
+
+function hasPrivateSummaryLeak(graph, cleanSummary, validChildren, knowers, allowedNorm, { location = '', timeRange = '' } = {}) {
+    const summaryText = [cleanSummary, location, timeRange].filter(Boolean).join(' ');
+    const summaryNorm = normLeakText(summaryText);
+    if (!summaryNorm) return false;
+
+    const validChildIds = new Set(validChildren.map(c => c.id));
+    const knowerSet = new Set(knowers);
+    const allowedWords = extractDistinctiveWords(allowedNorm);
+    const allowedCodes = extractCodeTokens(allowedNorm);
+    const summaryWords = extractDistinctiveWords(summaryNorm);
+    const summaryCodes = extractCodeTokens(summaryNorm);
+
+    // 1. Any high-entropy code/serial token in summary not grounded in validChildren is rejected.
+    for (const code of summaryCodes) {
+        if (!allowedCodes.has(code) && !allowedNorm.includes(code)) return true;
+    }
+
+    // 2. Reject introducing any other registered NPC not grounded in validChildren/knowers.
+    for (const [npcId, npc] of graph.npcs || []) {
+        if (knowerSet.has(npcId)) continue;
+        const labels = [npcId, npc?.name, ...(Array.isArray(npc?.aliases) ? npc.aliases : [])]
+            .map(normLeakText)
+            .filter(l => l.length >= 2 && !allowedNorm.includes(l));
+        if (labels.some(l => summaryNorm.includes(l))) return true;
+    }
+
+    // 3. Scan every non-deleted, non-episode fact NOT shared by every knower in this episode group.
+    const knowerKnowsFact = (npcId, factId) => {
+        if (typeof graph.knowledgeAt === 'function') return Boolean(graph.knowledgeAt(npcId, factId));
+        const edge = graph.knowledgeEdges?.get(npcId)?.get(factId);
+        return Boolean(edge && !edge.forgotten);
+    };
+    const isSharedWithAllKnowers = (factId) => knowers.every(npcId => knowerKnowsFact(npcId, factId));
+
+    for (const other of graph.facts?.values() || []) {
+        if (!other || other.isEpisode || validChildIds.has(other.id)) continue;
+        if (other.identityQuote === false || graph.isFactSourceDeleted?.(other)) continue;
+        if (isSharedWithAllKnowers(other.id)) continue;
+
+        const privateMeta = [
+            ...(Array.isArray(other.entities) ? other.entities : []),
+            ...(Array.isArray(other.keywords) ? other.keywords : []),
+            other.anchor || ''
+        ].map(normLeakText).filter(tok =>
+            tok.length >= 2 &&
+            !SHORT_DIGIT_NOISE_RE.test(tok) &&
+            !DRILL_GENERIC_BLACKLIST.has(tok) &&
+            !allowedNorm.includes(tok)
+        );
+        if (privateMeta.some(tok => summaryNorm.includes(tok))) return true;
+
+        const otherNorm = normLeakText(other.content);
+        if (!otherNorm) continue;
+
+        for (const code of extractCodeTokens(otherNorm)) {
+            if (!allowedNorm.includes(code) && summaryNorm.includes(code)) return true;
+        }
+        for (const m of otherNorm.matchAll(QUOTED_PHRASE_RE)) {
+            const q = normLeakText(m[1]);
+            if (q.length >= 2 && !allowedNorm.includes(q) && summaryNorm.includes(q)) return true;
+        }
+        for (const m of otherNorm.matchAll(SECRET_VALUE_RE)) {
+            const v = normLeakText(m[1]);
+            if (v.length >= 2 && !allowedNorm.includes(v) && summaryNorm.includes(v)) return true;
+        }
+
+        let novelHits = 0;
+        for (const w of extractDistinctiveWords(otherNorm)) {
+            if (!allowedWords.has(w) && !allowedNorm.includes(w) && summaryWords.has(w)) {
+                novelHits++;
+                if (novelHits >= 2) return true;
+            }
+        }
+    }
+
+    // 4. Reject private profile secrets (codes) not grounded in validChildren.
+    for (const npc of graph.npcs?.values() || []) {
+        const pt = normLeakText(npc?.profile?.privateTraits);
+        if (!pt) continue;
+        for (const code of extractCodeTokens(pt)) {
+            if (!allowedNorm.includes(code) && summaryNorm.includes(code)) return true;
+        }
+    }
+
+    return false;
+}
+
 export function applyEpisodeConsolidation(graph, {
     childIds = [],
     summary = '',
@@ -235,40 +385,45 @@ export function applyEpisodeConsolidation(graph, {
     keywords = [],
     entities = [],
     createdAtMsgId = null,
-    skipEmbedding = false
+    skipEmbedding = false,
+    expectedKnowersSig = '',
+    allowedChildIds = null
 } = {}) {
     const cleanSummary = typeof summary === 'string' ? summary.trim() : '';
     if (cleanSummary.length < 10) return null;
+    if (!Array.isArray(childIds) || childIds.length < 2) return null;
 
+    const allowedSet = allowedChildIds instanceof Set
+        ? allowedChildIds
+        : (Array.isArray(allowedChildIds) ? new Set(allowedChildIds) : null);
+
+    // Atomic verification: NEVER silently drop an unresolved, ineligible,
+    // out-of-scope, or mismatched-knower child whose private text may still live in summary.
     const seenIds = new Set();
-    const candidates = [];
-    for (const cid of (Array.isArray(childIds) ? childIds : [])) {
+    const validChildren = [];
+    let commonSig = '';
+    for (const cid of childIds) {
         const f = graph.resolveFactRef(cid);
-        if (!f || seenIds.has(f.id)) continue;
+        if (!f) return null;
+        if (seenIds.has(f.id)) continue;
         seenIds.add(f.id);
+        if (allowedSet && !allowedSet.has(f.id)) return null;
         const sig = computeFactKnowersSignature(graph, f.id);
-        if (!sig) continue;
-        candidates.push({ fact: f, sig });
+        if (!sig) return null;
+        if (expectedKnowersSig && sig !== expectedKnowersSig) return null;
+        if (!commonSig) commonSig = sig;
+        else if (sig !== commonSig) return null;
+        validChildren.push(f);
     }
-    if (candidates.length < 2) return null;
+    if (!commonSig || validChildren.length < 2) return null;
 
-    const bySig = new Map();
-    for (const item of candidates) {
-        if (!bySig.has(item.sig)) bySig.set(item.sig, []);
-        bySig.get(item.sig).push(item.fact);
+    const knowers = commonSig.split('|').map(p => p.split(':')[0]).filter(Boolean);
+    if (!knowers.length) return null;
+
+    const allowedNorm = buildAllowedConsolidationCorpus(graph, validChildren, knowers);
+    if (hasPrivateSummaryLeak(graph, cleanSummary, validChildren, knowers, allowedNorm, { location, timeRange })) {
+        return null;
     }
-    let bestSig = null;
-    let validChildren = [];
-    let bestMaxFloor = -Infinity;
-    for (const [sig, list] of bySig) {
-        const maxF = Math.max(...list.map(f => f.messageId ?? 0));
-        if (list.length > validChildren.length || (list.length === validChildren.length && maxF > bestMaxFloor)) {
-            bestSig = sig;
-            validChildren = list;
-            bestMaxFloor = maxF;
-        }
-    }
-    if (!bestSig || validChildren.length < 2) return null;
 
     validChildren.sort((a, b) => (a.messageId - b.messageId) || ((a.orderIndex ?? 0) - (b.orderIndex ?? 0)));
     const firstChild = validChildren[0];
@@ -287,8 +442,16 @@ export function applyEpisodeConsolidation(graph, {
     const timeRangeLabel = rawTimeRange || rawTs || derivedTimeRange || `第${minFloor}~${maxFloor}楼`;
     const epTimestamp = timeRangeLabel || lastChild.timestamp || `第${maxFloor}楼`;
 
+    // Model-supplied entities/keywords are accepted only if grounded in validChildren.
+    const groundedExtraEntities = (Array.isArray(entities) ? entities : []).filter(ent =>
+        typeof ent === 'string' && ent.trim() && allowedNorm.includes(normLeakText(ent))
+    );
+    const groundedExtraKeywords = (Array.isArray(keywords) ? keywords : []).filter(k =>
+        typeof k === 'string' && k.trim() && allowedNorm.includes(normLeakText(k))
+    );
+
     const mergedEntities = [...new Set([
-        ...(Array.isArray(entities) ? entities : []),
+        ...groundedExtraEntities,
         ...validChildren.flatMap(c => Array.isArray(c.entities) ? c.entities : [])
     ].map(ent => {
         if (typeof ent !== 'string') return '';
@@ -299,7 +462,7 @@ export function applyEpisodeConsolidation(graph, {
     }).filter(Boolean))];
 
     const mergedKeywords = [...new Set([
-        ...(Array.isArray(keywords) ? keywords : []),
+        ...groundedExtraKeywords,
         ...validChildren.flatMap(c => Array.isArray(c.keywords) ? c.keywords : [])
     ].filter(k => typeof k === 'string' && k.trim()).map(k => k.trim()))];
 
@@ -343,7 +506,6 @@ export function applyEpisodeConsolidation(graph, {
         graph.entities.get(ent).add(epId);
     }
 
-    const knowers = bestSig.split('|').map(p => p.split(':')[0]).filter(Boolean);
     for (const npcId of knowers) {
         const npcEdges = graph.knowledgeEdges.get(npcId);
         if (!npcEdges) continue;

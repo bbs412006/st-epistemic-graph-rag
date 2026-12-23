@@ -8,6 +8,8 @@ import { exportGraphJson, importGraphJson } from '../graph_io.js';
 import { decodeBatch, planSources, extractionRules, calendarExtractionRules } from '../backfill.js';
 import { extractCompoundTail } from '../recall_candidates.js';
 import { buildInlineConsolidationPrompt, parseEpisodeConsolidationResponse } from '../episode_consolidation.js';
+import { npcGrantVerifier } from '../npc_evidence.js';
+import { applyCommitmentChanges } from '../commitment_extraction.js';
 import { bootHarness } from './host_fixture.mjs';
 
 function makeFact(id, content, messageId, extra = {}) {
@@ -619,3 +621,181 @@ test('9. 建图提示词纯中文瘦身、hybridLight 双轨减负、主角真�
     assert.ok(buildForChen.includes('<ta_consolidate_task>'), '知情者本人的回合应安全下发 <ta_consolidate_task>');
     assert.ok(buildForChen.includes('地下室秘密烧毁'), '整理任务应列出陈默本人已知的待折叠子事实');
 });
+
+// ----------------------------------------------------------------------------
+// 10. 大事件折叠防泄漏加固：拒绝未下发任务、混合知情组、生成中途撤权与脏摘要夹带私密暗号
+// ----------------------------------------------------------------------------
+test('10. 大事件折叠加固：严拒未下发折叠、混合知情组、生成中途撤权与脏摘要夹带私密暗号', async () => {
+    const seed = async ({ shareSecret = false } = {}) => {
+        const g = new LongTermEpistemicGraph(null);
+        g.registerNpc('林澈');
+        g.registerNpc('苏晴');
+        const rows = [
+            ['a1', '林澈和苏晴一起走进北港仓库。', false, ['林澈', '苏晴', '北港仓库']],
+            ['a2', '林澈和苏晴在木箱夹层发现一枚编号为 H-2836 的珐琅胸针。', false, ['林澈', '苏晴', 'H-2836', '珐琅胸针']],
+            ['a3', '两人核对仓库的装运清单。', false, ['林澈', '苏晴', '北港仓库']],
+            ['a4', '林澈与苏晴一同从仓库返回渡口。', false, ['林澈', '苏晴', '北港仓库']],
+            ['a5', '林澈独自在仓库读到暗号紫鹭731。', true, ['林澈', '北港仓库', '紫鹭731']]
+        ];
+        for (let i = 0; i < rows.length; i++) {
+            const [id, content, isSecret, entities] = rows[i];
+            const members = (i === 4 && !shareSecret) ? ['林澈'] : ['林澈', '苏晴'];
+            await g.ingestEvent({
+                event: { id: `ev_${i + 1}`, messageId: i + 1, participants: members, location: '北港仓库' },
+                facts: [makeFact(id, content, i + 1, { entities, keywords: isSecret ? ['紫鹭731'] : ['仓库'], isSecret })],
+                epistemicGrants: members.map((npcId, j) => ({ npcId, factId: id, sourceType: j ? 'WITNESS' : 'ACTOR' }))
+            }, { skipEmbedding: true });
+        }
+        return g;
+    };
+
+    const cleanSummary = '第1天夜里，林澈和苏晴在北港仓库木箱夹层发现了编号 H-2836 的珐琅胸针，核对装运清单后一同返回渡口。';
+    const dirtySummary = cleanSummary + '林澈又独自读到了暗号紫鹭731。';
+
+    // 10a. 未下发 <ta_consolidate_task>（未设置 _lastPromptedConsolidation*）时，主动塞入 consolidations 必须被拒绝
+    const gUnsolicited = await seed();
+    await ingestGraphDelta({
+        present: ['林澈', '苏晴'], facts: [], grants: [], noNewFacts: true,
+        consolidations: [{ childIds: ['f1', 'f2', 'f3', 'f4'], summary: cleanSummary, location: '北港仓库', timeRange: '第1天·夜' }]
+    }, 15, gUnsolicited, { sourceText: '渡口风平浪静。' }, makeIngestAdapter());
+    assert.equal([...gUnsolicited.facts.values()].some(f => f.isEpisode), false, '未下发折叠任务时绝不能接受模型主动塞入的 consolidations');
+
+    // 10b. 混合知情编号（f1..f4 共同 + f5 独知）必须整组原子拒绝，不可静默踢掉 f5 却保留含私密暗号的摘要
+    const gMixed = await seed();
+    const [mixedGroup] = gMixed.findPendingConsolidationGroups({ currentMsgId: 15 });
+    gMixed._lastPromptedConsolidationKey = mixedGroup.key;
+    await ingestGraphDelta({
+        present: ['林澈', '苏晴'], facts: [], grants: [], noNewFacts: true,
+        consolidations: [{ childIds: ['f1', 'f2', 'f3', 'f4', 'f5'], summary: dirtySummary, location: '北港仓库', timeRange: '第1天·夜' }]
+    }, 15, gMixed, { sourceText: '渡口风平浪静。' }, makeIngestAdapter());
+    assert.equal([...gMixed.facts.values()].some(f => f.isEpisode), false, '混合知情组的折叠请求必须整组原子拒绝');
+
+    // 10c. 即使 childIds 完全干净（仅 f1..f4），摘要夹带私密暗号（紫鹭731）也必须被摘要防泄漏门控拦截
+    const gDirtyCleanIds = await seed();
+    const [cleanGroup] = gDirtyCleanIds.findPendingConsolidationGroups({ currentMsgId: 15 });
+    gDirtyCleanIds._lastPromptedConsolidationKey = cleanGroup.key;
+    await ingestGraphDelta({
+        present: ['林澈', '苏晴'], facts: [], grants: [], noNewFacts: true,
+        consolidations: [{ childIds: ['f1', 'f2', 'f3', 'f4'], summary: dirtySummary, location: '北港仓库', timeRange: '第1天·夜' }]
+    }, 15, gDirtyCleanIds, { sourceText: '渡口风平浪静。' }, makeIngestAdapter());
+    assert.equal([...gDirtyCleanIds.facts.values()].some(f => f.isEpisode), false, '子项编号干净但摘要夹带未共享私密暗号时必须拦截');
+
+    // 10d. 生成中途撤权（stale）：任务发出时 5 条同组，写入前撤销苏晴对 a5 的知情 -> 必须拒绝写入
+    const gStale = await seed({ shareSecret: true });
+    const [allGroup] = gStale.findPendingConsolidationGroups({ currentMsgId: 15 });
+    gStale._lastPromptedConsolidationKey = allGroup.key;
+    gStale.revokeKnowledge('苏晴', 'a5');
+    await ingestGraphDelta({
+        present: ['林澈', '苏晴'], facts: [], grants: [], noNewFacts: true,
+        consolidations: [{ childIds: ['f1', 'f2', 'f3', 'f4', 'f5'], summary: dirtySummary, location: '北港仓库', timeRange: '第1天·夜' }]
+    }, 15, gStale, { sourceText: '渡口风平浪静。' }, makeIngestAdapter());
+    assert.equal([...gStale.facts.values()].some(f => f.isEpisode), false, '生成途中发生撤权时必须拒绝过期的折叠任务');
+
+    // 10e. 合法同组 + 干净摘要（含所有子项共同知晓的编号 H-2836）正常落库
+    const gOk = await seed();
+    const [okGroup] = gOk.findPendingConsolidationGroups({ currentMsgId: 15 });
+    gOk._lastPromptedConsolidationKey = okGroup.key;
+    await ingestGraphDelta({
+        present: ['林澈', '苏晴'], facts: [], grants: [], noNewFacts: true,
+        consolidations: [{ childIds: ['f1', 'f2', 'f3', 'f4'], summary: cleanSummary, location: '北港仓库', timeRange: '第1天·夜' }]
+    }, 15, gOk, { sourceText: '渡口风平浪静。' }, makeIngestAdapter());
+    const savedEp = [...gOk.facts.values()].find(f => f.isEpisode);
+    assert.ok(savedEp, '合法同组且干净的摘要应正常折叠');
+    assert.deepEqual(savedEp.childFactIds, ['a1', 'a2', 'a3', 'a4']);
+});
+
+// ----------------------------------------------------------------------------
+// 11. 授权提示词去陷阱 + 同句缺名截句安全核验 + 空 facts[].quote 兼容
+// ----------------------------------------------------------------------------
+test('11. 同句缺名截句安全核验（T03/T08 模式）、拒绝越权截句、授权提示词模板防空授权与空 facts[].quote 容错', async () => {
+    const g = new LongTermEpistemicGraph(null);
+    g.registerNpc('顾河');
+    g.registerNpc('苏晴');
+    g.registerNpc('林澈');
+
+    // 11a. 同句无冲突主语截句应安全通过（T08 / T03）
+    const t08Prose = '顾河独自在仓库发现一张写着“七号柜”的纸条，纸条的来历尚未查明。';
+    assert.equal(
+        npcGrantVerifier(t08Prose, g)({ npcId: '顾河', sourceType: 'ACTOR', quote: '一张写着“七号柜”的纸条' }, { content: '纸条上写着的字样为“七号柜”。', isSecret: false }),
+        '',
+        '同句唯一主语顾河的 ACTOR 截句应安全通过核验'
+    );
+    const t03Prose = '顾河把银色罗盘交给苏晴保管。苏晴接过银色罗盘，所有权仍归顾河。';
+    assert.equal(
+        npcGrantVerifier(t03Prose, g)({ npcId: '苏晴', sourceType: 'WITNESS', quote: '所有权仍归顾河' }, { content: '银色罗盘所有权仍归顾河。', isSecret: false }),
+        '',
+        '同句无冲突主语苏晴的非私密续句应安全通过核验'
+    );
+
+    // 11b. 越权边界必须继续严格拒绝：跨句、否定/未看见、睡着、他人在中间、跨逗号私密动作、对话内
+    assert.ok(npcGrantVerifier('苏晴在客厅喝茶，林澈独自把铜钥匙藏进蓝色花盆。', g)({ npcId: '苏晴', sourceType: 'WITNESS', quote: '林澈独自把铜钥匙藏进蓝色花盆' }, { content: '林澈把铜钥匙藏进蓝色花盆。', isSecret: true }));
+    assert.ok(npcGrantVerifier('苏晴没看见林澈把账本递给顾河。', g)({ npcId: '苏晴', sourceType: 'WITNESS', quote: '林澈把账本递给顾河' }, { content: '林澈把账本递给顾河。', isSecret: false }));
+    assert.ok(npcGrantVerifier('苏晴进了门。账本放在桌上。', g)({ npcId: '苏晴', sourceType: 'WITNESS', quote: '账本放在桌上' }, { content: '账本放在桌上。', isSecret: false }));
+    assert.ok(npcGrantVerifier('林澈说：“去查七号柜的纸条。”', g)({ npcId: '林澈', sourceType: 'WITNESS', quote: '去查七号柜的纸条' }, { content: '去查七号柜的纸条。', isSecret: false }));
+    assert.ok(npcGrantVerifier('林澈：我看见苏晴藏起信封。', g)({ npcId: '林澈', sourceType: 'WITNESS', quote: '我看见苏晴藏起信封。' }, { content: '苏晴藏起信封。', isSecret: false }));
+
+    // 11c. 提示词契约：内联 facts[] 不再塞 quote 陷阱；grants[] 使用“角色真名”且不含空可选字段污染；强制授权规则在标准与三红紧凑分支均存在
+    const h = await bootHarness({
+        chatId: 'grant-prompt-check',
+        name1: '沈岚',
+        chat: [{ is_user: false, name: '林澈', mes: '开场。' }, { is_user: true, name: '沈岚', mes: '继续。' }]
+    });
+    const env = h.idxSandbox;
+    const s = env.getSettings();
+    const fullRules = env.buildGraphRulesText(s, false, { protagonistName: '沈岚' });
+    const lightRules = env.buildGraphRulesText(s, false, { hybridLight: true, protagonistName: '沈岚' });
+    for (const rules of [fullRules, lightRules]) {
+        assert.equal(rules.includes('"quote":"正文原句"'), false, '内联 facts[] 模板不应塞入 quote 陷阱导致改写丢事实');
+        assert.ok(rules.includes('"npcId":"角色真名"'), 'grants[] 模板必须给出清晰的“角色真名”占位而非空串');
+        assert.equal(rules.includes('"distortedContent":null'), false, 'grants[] 默认模板不应塞入 null 可选字段诱发模型误填');
+        assert.ok(rules.includes('严禁把 grants 留空'), '规则必须明确禁止 facts 非空时把 grants 留空');
+    }
+
+    // 11d. validateTurnClaims 遇到模型留空的 facts[].quote:"" 时不应误杀事实与授权
+    const rawMsg = '林澈在渡口买了一张船票。<ta_graph_delta>{"present":["林澈"],"trackedNpcs":["林澈"],"facts":[{"id":"f1","content":"林澈在渡口买了一张船票。","quote":""}],"grants":[{"npcId":"林澈","factId":"f1","sourceType":"ACTOR","quote":"林澈在渡口买了一张船票。"}]}</ta_graph_delta>';
+    const chat = [{ is_user: false, name: '林澈', mes: rawMsg, swipe_id: 0 }];
+    const ok = await env.parseAndApplyGraphMarkup(rawMsg, 0, h.graph, { rawChat: chat, report: {} });
+    assert.equal(ok, true);
+    assert.equal(h.graph.facts.size, 1, '空字符串 facts[].quote 不应误杀事实');
+    assert.ok(h.graph.knowledgeAt('林澈', [...h.graph.facts.keys()][0]), '空字符串 facts[].quote 不应连带清空有效授权');
+});
+
+// ----------------------------------------------------------------------------
+// 12. 约定履约交付对象核验：交付给错误接收者不可核销指向他人的约定
+// ----------------------------------------------------------------------------
+test('12. 约定履约核验同时校对 origin.content 与 withNpcs 接收对象，交付给他人绝不误核销', async () => {
+    const runCase = (targetName, deliverTo) => {
+        const g = new LongTermEpistemicGraph(null);
+        for (const n of ['林澈', '苏晴', '顾河', '沈岚']) g.registerNpc(n);
+        const resolvePerson = name => (g.npcs.has(name) ? name : '');
+        const addQuote = '林澈当着苏晴的面向她承诺明天正午在北码头交付白色账本。';
+        const added = applyCommitmentChanges(g, [{
+            action: 'add',
+            content: `林澈承诺明天正午在北码头向${targetName}交付白色账本`,
+            knowers: ['林澈', '苏晴'],
+            withNpcs: [targetName],
+            triggerLocation: '北码头',
+            triggerTime: '明天正午',
+            triggerItems: ['白色账本'],
+            quote: addQuote
+        }], { floor: 7, storyTime: '第1天·夜晚', contextNpcs: ['林澈', '苏晴', '沈岚'], resolvePerson, prose: addQuote });
+        assert.equal(added, 1);
+        const cid = g.listCommitments()[0].id;
+        const fulfillQuote = `正午，林澈在北码头把白色账本交给${deliverTo}。${deliverTo}接过白色账本，确认林澈已经履约。`;
+        applyCommitmentChanges(g, [{
+            action: 'fulfill',
+            id: cid,
+            content: `林澈在北码头把白色账本交给${deliverTo}`,
+            knowers: ['林澈', deliverTo],
+            withNpcs: ['林澈', deliverTo],
+            triggerItems: ['白色账本'],
+            quote: fulfillQuote
+        }], { floor: 19, storyTime: '第2天·正午', contextNpcs: ['林澈', deliverTo], resolvePerson, prose: fulfillQuote });
+        return g.listCommitments()[0].status;
+    };
+
+    assert.equal(runCase('沈岚', '苏晴'), 'open', '原约写明向沈岚交付时，交给苏晴绝不可核销');
+    assert.equal(runCase('顾河', '苏晴'), 'open', '原约写明向顾河交付时，交给苏晴绝不可核销');
+    assert.equal(runCase('苏晴', '苏晴'), 'fulfilled', '原约对象、引文与实际交付对象一致时应正常核销');
+});
+

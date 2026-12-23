@@ -68,6 +68,7 @@ async function main() {
       '8654be8a5d0536d59ccd2a49d4ef614b42a392e650f890f361f9cf3f1db6f0a4', // 1.6.0.18-haro prior to tier fix
       '1a9b7d4f06135e25ef0ca066627f49c5d4b7be151475d2116c32e2e24d216c4c', // 1.6.0.18-haro P36
       '9546991589b4a41982e89abd89326d91fc465b9d4d6258d9e519de9a61fe7916', // 1.6.0.18-haro with scoped task checks
+      '82d7e898edcc404b617fe3571a85b3b072bc05cc0b1712985a6befa119c4cdef', // P36 with unified protagonist (3.0.3 / 3.1.0)
       '74a5daabd37eb393134f016e82169f4a3cb15244b21920c704ce7093373a6de1', // P36 with per-character evidence (3.0.0)
       '89c25a836189709514f65dc8c054d9f3fdf63387b322bbeda56e4f1f28790223', // P36 automatic fact routing (2.6.0)
       '2f389a880b516c9ffba544ca469a6c083c4e4ce9abc8882b6648b7a5ffbc04d9', // P36 with fact importance and entity roles (2.4.0)

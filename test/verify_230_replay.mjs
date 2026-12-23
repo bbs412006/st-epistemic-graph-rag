@@ -107,7 +107,7 @@ test('P36 逐字获知与事实内伏笔规则只升级原厂内容',()=>{
     assert.equal(sha(rule),'b86c91ae7d2dc72b50d91d77fdb3b670196896a830151e705c356710c12a7702');
     if (process.env.HARO_16018_PRESET) {
         const file=readFileSync(process.env.HARO_16018_PRESET);
-        assert.equal(sha(file),'74a5daabd37eb393134f016e82169f4a3cb15244b21920c704ce7093373a6de1');
+        assert.equal(sha(file),'82d7e898edcc404b617fe3571a85b3b072bc05cc0b1712985a6befa119c4cdef');
         assert.equal(JSON.parse(file).prompts.find(r=>r.identifier==='ta-haro-memory').content,rule);
     }
     assert.ok(rule.length<=1559);

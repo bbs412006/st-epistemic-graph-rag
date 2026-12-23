@@ -440,6 +440,8 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
     const skipInlineBuildRules = realtimeBuildMode === 'background' && hasSubApiForBuild;
     if (realtimeBuildMode==='background' && !hasSubApiForBuild && type!=='continue') traceFlow('inlineFallback',targetFloor);
 
+    graph._lastPromptedConsolidationKey = null;
+    graph._lastPromptedConsolidation = null;
     if (type !== 'continue' && !skipInlineBuildRules) {
         const useSceneTurnTag = isSceneMode || !graph.npcs.has(resolvedNpc) || looksLikeCardTitleLabel(activeNpc);
         const turnTag = useSceneTurnTag ? 'scene' : Array.from(activeNpc, char => /[A-Za-z0-9_-]/.test(char) ? char : `u${char.codePointAt(0).toString(16)}`).join('_');
@@ -462,7 +464,6 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
         });
 
         let consolidatePrompt = '';
-        graph._lastPromptedConsolidationKey = null;
         if (s.inlineConsolidateEnabled !== false && !replacing && typeof graph.findPendingConsolidationGroups === 'function') {
             const requiredAudience = isSceneMode
                 ? (sceneAudience || []).filter(Boolean)
@@ -477,7 +478,19 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                 );
                 if (safeGroup) {
                     consolidatePrompt = graph.buildInlineConsolidationPrompt?.(safeGroup) || '';
-                    if (consolidatePrompt) graph._lastPromptedConsolidationKey = safeGroup.key;
+                    if (consolidatePrompt) {
+                        const knowersSig = safeGroup.facts?.[0]
+                            ? graph.computeFactKnowersSignature?.(safeGroup.facts[0].id, retrievalMsgId) || ''
+                            : '';
+                        graph._lastPromptedConsolidationKey = safeGroup.key;
+                        graph._lastPromptedConsolidation = knowersSig ? {
+                            key: safeGroup.key,
+                            knowersSig,
+                            childFactIds: safeGroup.facts.map(f => f.id),
+                            knowers: Array.isArray(safeGroup.knowers) ? [...safeGroup.knowers] : [],
+                            floor: targetFloor
+                        } : null;
+                    }
                 }
             }
         }
@@ -487,8 +500,9 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
             const compactLines = [
                 `[HARO TURN CONSTRAINTS]`,
                 `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；输出位置：Slot 8（正文、所有已启用三红侧栏/尾部块及 UpdateVariable/tableEdit 之后）。`,
+                `- 强制授权：只要 facts 非空，严禁把 grants 留空；每条事实的亲历者（ACTOR，含当前发言角色、独自行动者与主角）和明确目击者（WITNESS）须逐条写入 grants，npcId 须用剧情原文/中文真名（禁用拼音代号如 su_qing），quote 摘含角色名的正文逐字原句；普通 ACTOR/WITNESS 勿填 distortedContent/sourceNpc/noticedCue，present 不会自动授权。`,
                 `- 摘要分工：<ta_record>仅提示查漏，<ta_graph_delta>逐场核对正文尤其结尾，核实持久变化、获知原句及对应事实编号，勿重复流水账。单回合切场把较早同场者填入 earlierPresent，明确远程通讯参与的 ACTOR 可标 remote:true。`,
-                `- 略过纯景物和重复动作。单纯离场只更新在场名单，未见、未闻、不知情只限制授权，不单列事实。持续公共变化的 facts[].content 照录正文完整原句。重要幕后事件可无知情人，勿虚构目击或设置旁白开关。`,
+                `- 略过纯景物和重复动作。单纯离场只更新在场名单，未见、未闻、不知情只限制授权，不单列事实。持续公共变化的 facts[].content 照录正文完整原句。无人在场的纯幕后事件可无知情人，勿虚构目击或设置旁白开关。`,
                 `- 认知红线：玩家发言中未说出口的心理活动、动机、计划、回忆或感受对所有 NPC 0% 可见，严禁写入 facts 或授给任何在场人物。`,
                 presetCalendar ? '- ' + calendarRule : taPresence.timelineEnabled
                     ? `- storyTime：照抄本轮 <ta_time>（若省略将自动读取 <ta_time>）。`
@@ -515,7 +529,8 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
             const hybridLight = realtimeBuildMode === 'hybrid' && hasSubApiForBuild;
             const timelineConstraint = presetCalendar ? calendarRule : `[当前剧情时间基准] 起始锚点：${anchor.baseLabel} | 最新已知时间：${anchor.currentLabel}（第${anchor.currentFloor}楼）。请延续该时间线在 storyTime 中写出本回合事件发生的具体时间。`;
             const extraConstraints = [
-                `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；仅使用剧情真实角色名（禁写角色卡/版本标题），同一人物复用图中原名。`
+                `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；仅使用剧情真实角色名（禁写角色卡/版本标题），同一人物复用图中原名。`,
+                `- 强制授权：只要 facts 非空，grants 不可留空；每条事实的亲历者（ACTOR，含当前发言角色、独自行动者与主角）和明确目击者（WITNESS）须逐条用剧情原文/中文真名（禁用拼音代号如 su_qing）写入 grants 并附具名逐字原句，present 不会自动授权。`
             ];
             if (activeNpc && !context.groupId && s.speakerMode === 'follow' && looksLikeCardTitleLabel(activeNpc)) {
                 extraConstraints.push(`- 注意：「${activeNpc}」是角色卡/版本标题而非人物名，严禁写入 present、earlierPresent、userPresent 或 grants[].npcId，请使用真实角色名。`);

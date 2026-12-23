@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {LongTermEpistemicGraph} from '../long_term_graph_rag.js';
 import {buildBackendBackupEnvelopeAsync,decodeBackendBackupEnvelope} from '../backend_sync.js';
 const graph=new LongTermEpistemicGraph();
+graph.bindPersona({ name1: '沈岚', user_avatar: 'hero.png' });
 const total=10000, chunk=100, started=performance.now();
 for(let offset=0;offset<total;offset+=chunk){
     const facts=[],epistemicGrants=[];
@@ -13,6 +14,8 @@ for(let offset=0;offset<total;offset+=chunk){
     await graph.ingestEvent({event:{id:'batch_'+offset,messageId:offset,participants:['主角',...Array.from({length:100},(_,i)=>'配角'+i)]},facts,epistemicGrants},{skipEmbedding:true});
 }
 const ingestionMs=performance.now()-started;
+assert.equal(graph.npcs.size,101,'protagonist and 100 NPCs must be registered');
+assert.ok(graph.knowledgeAt('主角','stress_9999'),'protagonist must hold grant for stress_9999');
 const queryStarted=performance.now();
 const result=await graph.retrieveContextForNpc({npcId:'主角',queryText:'遗失信物编号9999',currentMsgId:total,topK:8});
 const retrievalMs=performance.now()-queryStarted;

@@ -53,7 +53,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         if (typeof name !== 'string' || !name.trim()) return '';
         const persona = asPersona(name);
         if (persona) return persona;
-        return reservedPersonaId(name) ? '' : name.trim();
+        return reservedPersonaId(targetGraph, name) ? '' : name.trim();
     };
     // Filter only after resolving all local IDs and checking the selected
     // prose. Continue and legacy operations may refer back across segments.
@@ -466,7 +466,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             if (!targetGraph.npcs.has(resolvedOwner)) continue;
             const list = Array.isArray(rawAliasVal) ? rawAliasVal : (typeof rawAliasVal === 'string' ? [rawAliasVal] : []);
             for (const rawAlias of list) {
-                if (typeof rawAlias !== 'string' || !rawAlias.trim() || isFilteredCardTitle(rawAlias) || reservedPersonaId(rawAlias)) continue;
+                if (typeof rawAlias !== 'string' || !rawAlias.trim() || isFilteredCardTitle(rawAlias) || reservedPersonaId(targetGraph, rawAlias)) continue;
                 const res = targetGraph.recordAliasCandidate(resolvedOwner, rawAlias.trim(), messageId, { prose:identityProse });
                 if (res?.status === 'promoted') promotedAliases.push({ npcId: resolvedOwner, alias: res.alias });
             }
@@ -542,25 +542,48 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     if (refused.length) log('能力或证据不足，跳过授权', refused.map(g => [g.npcId, g.factId]));
 
     let appliedConsolidation = false;
+    const promptedTask = targetGraph._lastPromptedConsolidation || null;
+    const promptedKey = promptedTask?.key || targetGraph._lastPromptedConsolidationKey || null;
     if (Array.isArray(payload.consolidations) && payload.consolidations.length > 0 && typeof targetGraph.applyEpisodeConsolidation === 'function') {
-        for (const item of payload.consolidations) {
-            if (!item || typeof item !== 'object') continue;
-            const ep = targetGraph.applyEpisodeConsolidation({
-                ...item,
-                createdAtMsgId: messageId,
-                skipEmbedding: Boolean(skipEmbedding)
-            });
-            if (ep) {
-                appliedConsolidation = true;
-                if (options.report && typeof options.report === 'object') {
-                    options.report.consolidatedEpisodes = (options.report.consolidatedEpisodes || 0) + 1;
+        const allowConsolidations = Boolean(options.allowConsolidations || (!options.silent && (promptedTask || promptedKey)));
+        if (!allowConsolidations) {
+            log('本轮未下发大事件折叠任务，已忽略未授权的 consolidations');
+        } else {
+            const keySep = typeof promptedKey === 'string' ? promptedKey.lastIndexOf('::') : -1;
+            const expectedKnowersSig = promptedTask?.knowersSig
+                || (keySep > 0 ? promptedKey.slice(0, keySep) : '');
+            const allowedChildIds = Array.isArray(promptedTask?.childFactIds) && promptedTask.childFactIds.length
+                ? new Set(promptedTask.childFactIds)
+                : null;
+            // If any prompted child's live knower signature changed mid-turn (e.g. revocation),
+            // the entire prompted consolidation task is stale and must be rejected.
+            const promptedStillFresh = !allowedChildIds || [...allowedChildIds].every(cid =>
+                targetGraph.computeFactKnowersSignature?.(cid) === expectedKnowersSig
+            );
+            if (!promptedStillFresh) {
+                log('待折叠事实组在生成期间发生知情权变动，已放弃本轮 consolidations');
+            } else {
+                for (const item of payload.consolidations) {
+                    if (!item || typeof item !== 'object') continue;
+                    const ep = targetGraph.applyEpisodeConsolidation({
+                        ...item,
+                        createdAtMsgId: messageId,
+                        skipEmbedding: Boolean(skipEmbedding),
+                        expectedKnowersSig,
+                        allowedChildIds
+                    });
+                    if (ep) {
+                        appliedConsolidation = true;
+                        if (options.report && typeof options.report === 'object') {
+                            options.report.consolidatedEpisodes = (options.report.consolidatedEpisodes || 0) + 1;
+                        }
+                        log('随正文合并大事件成功', ep.id, '折叠子事实=', ep.childFactIds?.length || 0);
+                    }
                 }
-                log('随正文合并大事件成功', ep.id, '折叠子事实=', ep.childFactIds?.length || 0);
             }
         }
     }
-    if (!options.silent && targetGraph._lastPromptedConsolidationKey) {
-        const promptedKey = targetGraph._lastPromptedConsolidationKey;
+    if (!options.silent && promptedKey) {
         if (appliedConsolidation) {
             targetGraph.consolidationAttempts?.delete(promptedKey);
         } else {
@@ -572,6 +595,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             }
         }
         targetGraph._lastPromptedConsolidationKey = null;
+        targetGraph._lastPromptedConsolidation = null;
     }
 
     log('建图成功', eventId, '事实=', normalizedFacts.length);

@@ -149,13 +149,33 @@ function matchesPerformance(graph, commitment, quote, context, action) {
     }
     if (!object && origin.triggerItems?.length && !origin.triggerItems.some(item=>handedOver(item,quote))) return false;
     const hand = quote.slice(0,position+1) + quote.slice(position+1).split(/[，。！？\n]/u)[0];
-    const intended = named.filter(n=> !actors.includes(n) &&
-        (terms.includes('向'+n) || terms.includes('交给'+n) || terms.includes('还给'+n) ||
-        (terms.includes('当着'+n+'的面') && /向[他她]/u.test(terms))));
-    const intendedChecks = dialogue && intended.some(n => graph.resolvePersonaId?.(n) === graph.activePersonaId)
-        ? [...intended, '你'] : intended;
-    if (intendedChecks.length && /给|向/.test(hand) &&
-        !intendedChecks.some(n=>['给','给了','向'].some(prefix=>hand.includes(prefix+n)))) return false;
+    const allRecipientLabels = unique([
+        ...named,
+        ...[...graph.npcs.keys()].flatMap(id => names(graph, id))
+    ]);
+    const expandAliasForms = list => unique(list.flatMap(n => {
+        const id = graph.resolveNpcId?.(n);
+        return id && graph.npcs.has(id) ? names(graph, id) : [n];
+    }));
+    const explicitRecipientsIn = text => expandAliasForms(allRecipientLabels.filter(n => n && !actors.includes(n) &&
+        (text.includes('向' + n) || text.includes('交给' + n) || text.includes('还给' + n) ||
+         text.includes('递给' + n) || text.includes('送给' + n) || text.includes('交予' + n) ||
+         text.includes('交于' + n) || text.includes('转交' + n) || text.includes('给' + n) ||
+         (text.includes('当着' + n + '的面') && /向[他她]/u.test(text)))));
+    const handMatches = list => {
+        const checks = dialogue && list.some(n => graph.resolvePersonaId?.(n) === graph.activePersonaId)
+            ? [...list, '你'] : list;
+        return checks.some(n => ['给', '给了', '向', '交予', '交于', '转交', '递与'].some(prefix => hand.includes(prefix + n)));
+    };
+    const quoteIntended = explicitRecipientsIn(terms);
+    const contentText = typeof origin.content === 'string' ? origin.content : '';
+    const contentIntended = contentText ? explicitRecipientsIn(contentText) : [];
+    const withRecipients = expandAliasForms(array(origin.withNpcs).flatMap(id => names(graph, id)).filter(n => n && !actors.includes(n)));
+    if (/给|向|交予|交于|转交|递与/.test(hand)) {
+        if (quoteIntended.length && !handMatches(quoteIntended)) return false;
+        if (contentIntended.length && !handMatches(contentIntended)) return false;
+        if (withRecipients.length && (quoteIntended.length || contentIntended.length) && !handMatches(withRecipients)) return false;
+    }
     const recipient = prior.match(/(?:交给|还给|给|递给|送给)了?([\p{L}·]{1,12}?)(?:了)?[。！？.!?]?$/u)?.[1];
     if (recipient && !quote.includes('给'+recipient) && !quote.includes('给了'+recipient)) return false;
     return true;

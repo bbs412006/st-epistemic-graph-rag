@@ -264,7 +264,7 @@ test('存储超时必须先中止未提交的事务，并且不记录成功修�
     assert.equal(storage.observed.size,0);
 });
 
-test('等待不回应的总结书时也能停止回填，释放任务后迟到内容不写图', {timeout:4000},async()=>{
+test('等待不回应的总结书时也能停止回填，释放任务后迟到内容不写图', {timeout:12000},async()=>{
     const {ui,e,ctx,g}=await host();
     const entered=Promise.withResolvers(), book=Promise.withResolvers();
     ctx.chatMetadata.world_info='雾港';

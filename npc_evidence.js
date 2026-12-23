@@ -298,6 +298,60 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
         const pronounNames = ['她', '他', '对方'].filter(p => quote.includes(p));
         return { contextStart, pronounNames };
     };
+    const resolveSameSentenceSubject = (quote, start, names, type, fact) => {
+        if (type !== 'ACTOR' && type !== 'WITNESS') return null;
+        if (!quote || /^(?:我|你|i\b|you\b)/iu.test(quote)) return null;
+        const beforeBody = body.slice(0, start);
+        if ((beforeBody.match(/"/g)?.length || 0) % 2) return null;
+        const sentStart = Math.max(
+            0,
+            body.lastIndexOf('.', start - 1) + 1,
+            body.lastIndexOf('!', start - 1) + 1,
+            body.lastIndexOf('?', start - 1) + 1,
+            body.lastIndexOf('\n', start - 1) + 1,
+            body.lastIndexOf(';', start - 1) + 1,
+            body.lastIndexOf(':', start - 1) + 1
+        );
+        const sameSentBefore = body.slice(sentStart, start);
+        if (!sameSentBefore) return null;
+        let lastStart = -1;
+        let lastEnd = -1;
+        for (const n of names) {
+            if (!n) continue;
+            const pos = sameSentBefore.lastIndexOf(n);
+            if (pos > lastStart) {
+                lastStart = pos;
+                lastEnd = pos + n.length;
+            }
+        }
+        if (lastStart < 0) return null;
+        const otherNames = otherNamesFor(names);
+        const beforeName = sameSentBefore.slice(0, lastStart);
+        const between = sameSentBefore.slice(lastEnd);
+        if (beforeName.includes('"') || between.includes('"') || beforeName.includes(':') || between.includes(':')) return null;
+        if (otherNames.some(other => beforeName.includes(other) || between.includes(other))) return null;
+        if (hypothetical.test(beforeName) || uncertainObservation.test(beforeName) || reported.test(beforeName) ||
+            /(?:趁着?|瞒着|背着|避开|绕过|躲着|为了不让|没[有能]?让|没[有能]?告诉|不让)$/u.test(beforeName)) {
+            return null;
+        }
+        if (/(?:趁着?|瞒着|背着|避开|绕过|躲着|为了不让|没[有能]?|未[曾能]?|不曾|不能|无法|不让|不在场|离场|离开|缺席|不知|不知道|不知情|毫无察觉|浑然不觉|看[不见不到不清]|听[不见不到不清]|如果|假如|假设|要是|若是|以为|误以为|听说|据说|传言|传闻|怀疑|猜测|否认|拒绝|假装|梦见|想象|熟睡|沉睡|睡着|昏睡|昏迷|不省人事|失去意识|让|请|叫|命令|托|打算|准备|计划|想要)/u.test(between)) {
+            return null;
+        }
+        const content = clean(fact?.content);
+        const restricted = Boolean(fact?.isSecret || (content && concealed.test(content)));
+        if (between.includes(',')) {
+            if (restricted) return null;
+            if (otherNames.some(other => quote.startsWith(other))) return null;
+            if (onlyPresence.test(between.replace(/,+$/u, '').trim())) return null;
+        }
+        const contextStart = sentStart + lastStart;
+        return {
+            contextStart,
+            pronounNames: names,
+            sameSentence: true,
+            expandedQuote: body.slice(contextStart, start + quote.length)
+        };
+    };
     return (grant, fact, owner = null) => {
         if (grant.quote != null && typeof grant.quote !== 'string') return '引文格式无效';
         const rawQuote = clean(grant.quote);
@@ -316,10 +370,14 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
             if (protagRefs.length) {
                 pronounInfo = { contextStart: start, pronounNames: protagRefs, secondPerson: true };
             } else {
-                pronounInfo = resolvePronounAntecedent(quote, start, names, type);
+                pronounInfo = resolvePronounAntecedent(quote, start, names, type)
+                    || resolveSameSentenceSubject(quote, start, names, type, fact);
                 if (!pronounInfo) return '引文未包含获知者';
             }
         }
+        const evalQuote = pronounInfo?.sameSentence ? pronounInfo.expandedQuote : quote;
+        const evalStart = pronounInfo?.sameSentence ? pronounInfo.contextStart : start;
+        const evalNarrativeQuote = pronounInfo?.sameSentence ? narrativeBody.slice(evalStart, start + quote.length) : narrativeQuote;
         const told = type === 'HEARSAY' || type === 'RUMOR_FALSE';
         const version = clean(grant.distortedContent);
         const heard = told ? version : '';
@@ -353,7 +411,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
         if (type === 'WITNESS' || type === 'ACTOR') {
             const content = clean(fact?.content);
             const restricted = content && (fact?.isSecret || concealed.test(content));
-            if (version && (!quote || !includesQuote(quote, version))) {
+            if (version && (!evalQuote || !includesQuote(evalQuote, version))) {
                 // Older models sometimes quote the listener's reaction to
                 // the immediately preceding direct speech, not the speech.
                 const received = type === 'WITNESS' && !restricted &&
@@ -372,12 +430,12 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
             if (restricted && type === 'ACTOR' && !quote && !names.some(n => content.includes(n)) &&
                 otherNamesFor(names).some(n => content.includes(n))) return '未在原文找到该行为的亲历者';
             if (restricted && type === 'WITNESS') {
-                const prefix = body.slice(0, start);
-                if (quote && ((prefix.match(/"/g)?.length || 0) % 2 ||
+                const prefix = body.slice(0, evalStart);
+                if (evalQuote && ((prefix.match(/"/g)?.length || 0) % 2 ||
                     uncertainObservation.test(prefix.split(/[.!?;,\n]/u).at(-1)))) return '引文位于对话或非实述语境';
-                if (!witnessed(quote || body, subjectNames, content, otherNamesFor(names))) return '目击原句未证实完整事实';
+                if (!witnessed(evalQuote || body, subjectNames, content, otherNamesFor(names))) return '目击原句未证实完整事实';
             }
-            if (type === 'ACTOR' && quote && subjectNames.some(n => handoverRefused(body, quote, n))) {
+            if (type === 'ACTOR' && evalQuote && subjectNames.some(n => handoverRefused(body, evalQuote, n))) {
                 return '原文明确拒收，不能记为已收到';
             }
             if (restricted && type === 'ACTOR') {
@@ -387,25 +445,25 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
                 })) return '收到容器不能证明知道隐藏内容';
                 const hiding = hiddenAction.exec(content.replace(/[.!]$/u, ''));
                 if (hiding && ![...names, ...subjectNames].some(n => hiding[1].includes(n))) return '不能把他人隐藏的动作记作本人亲历';
-                if (quote && ![...names, ...subjectNames].some(n => content.includes(n))) {
+                if (evalQuote && ![...names, ...subjectNames].some(n => content.includes(n))) {
                     if (containing.test(proposition(content))) {
-                        if (!witnessed(quote, subjectNames, content, otherNamesFor(names))) return '原文未证实本人获知容器内的物件';
-                    } else if (!includesQuote(quote, content.replace(/[.!]$/u, '')) && perceived.test(quote)) {
+                        if (!witnessed(evalQuote, subjectNames, content, otherNamesFor(names))) return '原文未证实本人获知容器内的物件';
+                    } else if (!includesQuote(evalQuote, content.replace(/[.!]$/u, '')) && perceived.test(evalQuote)) {
                         return '不能据观察线索认定本人做过此事';
                     }
                 }
             }
         }
-        if (quote && (type === 'WITNESS' || type === 'ACTOR')) {
+        if (evalQuote && (type === 'WITNESS' || type === 'ACTOR')) {
             const cue = clean(grant.noticedCue);
-            if (type === 'WITNESS' && (fact?.subtle || fact?.requiresAbilities?.length) && (!cue || !includesQuote(quote, cue))) {
+            if (type === 'WITNESS' && (fact?.subtle || fact?.requiresAbilities?.length) && (!cue || !includesQuote(evalQuote, cue))) {
                 return '引文缺少观察线索';
             }
-            if (fact?.isSecret && !overlaps(quote, topic)) return '引文没有对应的秘密';
-            if (!perceived.test(quote) && subjectNames.some(n => {
-                const hay = protagRefs.includes(n) ? narrativeQuote : quote;
+            if (fact?.isSecret && !overlaps(evalQuote, topic)) return '引文没有对应的秘密';
+            if (!perceived.test(evalQuote) && subjectNames.some(n => {
+                const hay = protagRefs.includes(n) ? evalNarrativeQuote : evalQuote;
                 const at = indexOfRef(hay, n);
-                return at >= 0 && onlyPresence.test(quote.slice(at + n.length).split(/[,.!?\n;]/u)[0]);
+                return at >= 0 && onlyPresence.test(evalQuote.slice(at + n.length).split(/[,.!?\n;]/u)[0]);
             })) return '仅在场不能证明亲历或目击';
         }
         // A quote may include both the named antecedent and the negative
@@ -424,6 +482,12 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = []) {
         // Older realtime deltas have no quote. Keep them unless the narrative
         // itself explicitly contradicts the proposed acquisition.
         if (pronounInfo) {
+            if (pronounInfo.sameSentence) {
+                if (contradiction(body, evalStart, evalQuote, names, topic, {type, heard})) {
+                    return '正文与获知方式冲突';
+                }
+                return '';
+            }
             if (pronounInfo.secondPerson) {
                 if (contradiction(narrativeBody, start, narrativeQuote, pronounInfo.pronounNames, topic, {type, heard}) ||
                     contradiction(body, start, quote, names, topic, {type, heard}) ||
