@@ -11,7 +11,7 @@ import { mergeTurnResponses, splitTurnSources } from './turn_chunks.js';
 import { repairTurnReferences, turnContinuityHint } from './turn_local.js';
 import { reviewTurn } from './turn_review.js';
 import { reconcileRejectedPairs } from './floor_evidence.js';
-import { supportedPersonaGrant } from './backfill_evidence.js';
+import { quoteMatches, supportedPersonaGrant } from './backfill_evidence.js';
 import { GRAPH_BLOCKS_RE, GRAPH_OPEN_RE, detectTransAmPresence, restoreTransAmLabels } from './transam_bridge.js';
 import { activeCardTitleForFilter, bindCurrentPersona, canReadRealtimeReply, inlineSignature, looksLikeCardTitleLabel, pendingSilentTurn, proseSignature, reconcileLiveTurnSource, silentSource, turnEvidence, usesTransAmCalendar } from './turn_source.js';
 import { MODULE, bindTurnConfig, buildRoute, changedTurnConfig, currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';
@@ -50,6 +50,10 @@ function validateTurnClaims(input, prose, target, priorIds, original = '', audit
             const span = quote && !/[<>]/.test(quote) ? findQuoteSpan(prose, quote) : null;
             if (span) {
                 return span.exact ? f : { ...f, quote: span.matched };
+            }
+            const quoteFromExcludedOnly = raw && quote && includesQuote(raw, quote) && !includesQuote(prose, quote);
+            if (quote && !/[<>]/.test(quote) && !quoteFromExcludedOnly && typeof quoteMatches === 'function' && quoteMatches(prose, quote)) {
+                return f;
             }
         }
         rejected.add(String(f.id ?? ''));

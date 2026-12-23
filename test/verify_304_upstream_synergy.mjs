@@ -9,6 +9,7 @@ import { decodeBatch, planSources, extractionRules, calendarExtractionRules } fr
 import { extractCompoundTail } from '../recall_candidates.js';
 import { buildInlineConsolidationPrompt, parseEpisodeConsolidationResponse } from '../episode_consolidation.js';
 import { npcGrantVerifier } from '../npc_evidence.js';
+import { mergeTurnResponses } from '../turn_chunks.js';
 import { applyCommitmentChanges } from '../commitment_extraction.js';
 import { bootHarness } from './host_fixture.mjs';
 
@@ -1136,6 +1137,195 @@ test('16. 授权引文支持无损标点/内引号/良性HTML/去中间描写与
         '',
         '安全底线：冒号压缩跳过“否认”等词必须被拦截'
     );
+});
+
+// ----------------------------------------------------------------------------
+// 17. 分层核验（Stratified Epistemic Verification）：Tier-1 公开剧情全面贯通 + Tier-2 隐私/反泄密 100% 严守
+// ----------------------------------------------------------------------------
+test('17. 分层核验：常规动作/后置反应/绑定主语感知阻断/在场称呼/轻度改写/零主语续句/1v1主角对话/分片实时全面贯通且守住全部隐私底线', async () => {
+    // 17a. 非白名单日常文学动作 + 发言后即时反应（迟到仍严拒）
+    const actionProse = '苏晴笑着端起咖啡抿了一口，你接过茶杯轻轻吹气。陈墨宣布：“明天下午两点在市政厅开会。”';
+    const gA = new LongTermEpistemicGraph(null);
+    gA.bindPersona({ name1: '林澈', chat: [{ is_user: false, name: '旁白', mes: actionProse }] });
+    gA.registerNpc('苏晴');
+    gA.registerNpc('陈墨');
+    const vAction = npcGrantVerifier(actionProse, gA, ['陈墨', '苏晴', '林澈'], { presentRoster: ['陈墨', '苏晴', '林澈'] });
+    assert.equal(
+        vAction({ npcId: '苏晴', sourceType: 'WITNESS', quote: '陈墨宣布：“明天下午两点在市政厅开会。”' }, { content: '陈墨宣布明天下午两点在市政厅开会。' }),
+        '',
+        '常规文学动作（笑着端起咖啡）应被认定为有效在场证据，不再被死板动词白名单误杀'
+    );
+    assert.equal(
+        vAction({ npcId: '林澈', sourceType: 'WITNESS', quote: '陈墨宣布：“明天下午两点在市政厅开会。”' }, { content: '陈墨宣布明天下午两点在市政厅开会。' }),
+        '',
+        '主角常规动作（你接过茶杯）应正常通过同场目击'
+    );
+
+    const reactProse = '陈墨宣布：“明天下午两点在市政厅开会。”\n苏晴合上账本问：“怎么临时改时间了？”';
+    const vReact = npcGrantVerifier(reactProse, null, ['陈墨', '苏晴'], { presentRoster: ['陈墨', '苏晴'] });
+    assert.equal(
+        vReact({ npcId: '苏晴', sourceType: 'WITNESS', quote: '陈墨宣布：“明天下午两点在市政厅开会。”' }, { content: '陈墨宣布明天下午两点在市政厅开会。' }),
+        '',
+        '紧随发言后的即时现场反应应证明同场目击'
+    );
+    const lateProse = '陈墨宣布：“明天下午两点在市政厅开会。”\n十分钟后苏晴才赶到会议室。';
+    const vLate = npcGrantVerifier(lateProse, null, ['陈墨', '苏晴'], { presentRoster: ['陈墨', '苏晴'] });
+    assert.notEqual(
+        vLate({ npcId: '苏晴', sourceType: 'WITNESS', quote: '陈墨宣布：“明天下午两点在市政厅开会。”' }, { content: '陈墨宣布明天下午两点在市政厅开会。' }),
+        '',
+        '安全底线：事后才赶到的迟到者绝不可借后置窗口越权目击'
+    );
+
+    // 17b. 主语绑定感知受阻：景物/他人“看不清/不知道”不得误杀在场者，本人戴耳机听不见仍精确定位
+    const sceneryProse = '苏晴靠在窗边整理卷宗。窗外夜雾浓得看不清远处的钟楼，陆离也不知道今晚的安排。陈墨宣布：“明天下午两点在市政厅开会。”';
+    const vScenery = npcGrantVerifier(sceneryProse, null, ['陈墨', '苏晴', '陆离'], { presentRoster: ['陈墨', '苏晴', '陆离'] });
+    assert.equal(
+        vScenery({ npcId: '苏晴', sourceType: 'WITNESS', quote: '陈墨宣布：“明天下午两点在市政厅开会。”' }, { content: '陈墨宣布明天下午两点在市政厅开会。' }),
+        '',
+        '景物描写“看不清”与他人“不知道”绝不可错误阻断苏晴的同场目击'
+    );
+    const blockedProse = '苏晴坐在第一排，戴着降噪耳机什么都听不见。陈墨宣布：“明天下午两点在市政厅开会。”';
+    const vBlocked = npcGrantVerifier(blockedProse, null, ['陈墨', '苏晴'], { presentRoster: ['陈墨', '苏晴'] });
+    assert.match(
+        vBlocked({ npcId: '苏晴', sourceType: 'WITNESS', quote: '陈墨宣布：“明天下午两点在市政厅开会。”' }, { content: '陈墨宣布明天下午两点在市政厅开会。' }),
+        /感知受阻/,
+        '安全底线：本人戴降噪耳机听不见必须继续精确拦截并定位感知受阻'
+    );
+
+    // 17c. 当面对话点名（在场者放行；场外提及仍精确拒回“仅在对白中提及”）
+    const vocativeProse = '苏晴笑着端起咖啡。陈墨对她说：“苏晴，明天下午两点在市政厅开会。”';
+    const vVoc = npcGrantVerifier(vocativeProse, null, ['陈墨', '苏晴'], { presentRoster: ['陈墨', '苏晴'] });
+    assert.equal(
+        vVoc({ npcId: '苏晴', sourceType: 'WITNESS', quote: '陈墨对她说：“苏晴，明天下午两点在市政厅开会。”' }, { content: '陈墨通知苏晴明天下午两点在市政厅开会。' }),
+        '',
+        '同场当面对话点名应结合在场锚点放行，不再被早期对白一票否决误杀'
+    );
+    const offscreenProse = '“谁知道苏晴去哪了？”有人问。';
+    const vOff = npcGrantVerifier(offscreenProse, null, ['陈墨', '苏晴'], { presentRoster: ['陈墨', '苏晴'] });
+    assert.equal(
+        vOff({ npcId: '苏晴', sourceType: 'WITNESS', quote: '“谁知道苏晴去哪了？”有人问。' }, { content: '有人打听苏晴去了哪里。' }),
+        '仅在对白中提及，无法证实目击',
+        '安全底线：不在场仅在对白中被提及仍须拒绝并返回精确原因'
+    );
+
+    // 17d. Tier-1 公开事件引文轻度改写定位 + 严格拦截否定省略、捏造感知、伪造句号与秘密改写
+    const paraProse = '陈墨把那份沾满灰尘的旧档案推到了苏晴面前的木桌上。';
+    const vPara = npcGrantVerifier(paraProse, null, ['陈墨', '苏晴'], { presentRoster: ['陈墨', '苏晴'] });
+    assert.equal(
+        vPara({ npcId: '陈墨', sourceType: 'ACTOR', quote: '陈墨把旧档案推到苏晴面前' }, { content: '陈墨把旧档案推到苏晴面前。' }),
+        '',
+        'Tier-1 公开事件允许模型轻度精简修饰词的引文回溯到真实原句'
+    );
+    const negParaProse = '陈墨最终并没有把那份沾满灰尘的旧档案推到苏晴面前的木桌上。';
+    assert.notEqual(
+        npcGrantVerifier(negParaProse, null, ['陈墨', '苏晴'])({ npcId: '陈墨', sourceType: 'ACTOR', quote: '陈墨把旧档案推到苏晴面前' }, { content: '陈墨把旧档案推到苏晴面前。' }),
+        '',
+        '安全底线：改写引文略去否定词必须被拦截'
+    );
+    assert.notEqual(
+        vPara({ npcId: '苏晴', sourceType: 'WITNESS', quote: '苏晴亲眼盯着那份旧档案' }, { content: '陈墨把旧档案推到苏晴面前。' }),
+        '',
+        '安全底线：改写引文凭空捏造“亲眼盯着”等感知动词必须被拦截'
+    );
+    assert.notEqual(
+        npcGrantVerifier('陈墨把那份沾满灰尘的旧档案推到了苏晴面前的木桌上，随即锁进暗格。', null, ['陈墨'])({ npcId: '陈墨', sourceType: 'ACTOR', quote: '陈墨把那份沾满灰尘的旧档案推到了苏晴面前的木桌上。' }, { content: '陈墨把旧档案推到木桌上。' }),
+        '',
+        '安全底线：将原文续接逗号篡改为句号以截断后半句必须继续拦截'
+    );
+    assert.notEqual(
+        npcGrantVerifier('陈墨趁人不备把沾满灰尘的密信塞进了壁炉后的暗格。', null, ['陈墨'])({ npcId: '陈墨', sourceType: 'ACTOR', quote: '陈墨把密信塞进暗格' }, { content: '陈墨把密信塞进壁炉后的暗格。', isSecret: true }),
+        '',
+        '安全底线：Tier-2 秘密/暗藏事件严禁放宽为模糊改写匹配'
+    );
+
+    // 17e. 中文零主语（pro-drop）同段续句 ACTOR 归属（中间插入他人必须拦截）
+    const proDropProse = '苏晴推开茶室的门，掸掉肩上的雪。放下伞后，顺手把那封请柬放到了桌角。';
+    const vDrop = npcGrantVerifier(proDropProse, null, ['苏晴', '陈墨'], { presentRoster: ['苏晴', '陈墨'] });
+    assert.equal(
+        vDrop({ npcId: '苏晴', sourceType: 'ACTOR', quote: '放下伞后，顺手把那封请柬放到了桌角。' }, { content: '苏晴把那封请柬放到了桌角。' }),
+        '',
+        '单主语同段零主语续句应正确归属行为人 ACTOR'
+    );
+    const interleaveProse = '苏晴推开茶室的门，陈墨迎了上来。放下伞后，顺手把那封请柬放到了桌角。';
+    assert.notEqual(
+        npcGrantVerifier(interleaveProse, null, ['苏晴', '陈墨'], { presentRoster: ['苏晴', '陈墨'] })({ npcId: '苏晴', sourceType: 'ACTOR', quote: '放下伞后，顺手把那封请柬放到了桌角。' }, { content: '苏晴把那封请柬放到了桌角。' }),
+        '',
+        '安全底线：两句之间穿插其他角色时禁止零主语跨人归属'
+    );
+
+    // 17f. 1v1 纯对话称呼主角“你” + 公开直接授权省略 grant.quote 自动继承已核验 fact.quote（秘密/藏匿绝不继承）
+    const oneOnOneProse = '苏晴推开门，把手里的外卖放在桌上：“你终于下班啦，我顺便把水电费结清了。”';
+    const oneOnOneChat = [{ is_user: false, name: '苏晴', mes: oneOnOneProse, swipe_id: 0 }];
+    const g1v1 = new LongTermEpistemicGraph(null);
+    g1v1.bindPersona({ name1: '林澈', chat: oneOnOneChat });
+    g1v1.registerNpc('苏晴');
+    const [unit1v1] = planSources({ chat: oneOnOneChat }, '', null);
+    const dec1v1 = decodeBatch(JSON.stringify({
+        items: [{
+            source: 0,
+            participants: ['苏晴', '林澈'],
+            trackedNpcs: ['苏晴', '林澈'],
+            facts: [{ id: 'a', content: '苏晴把水电费结清了。', quote: oneOnOneProse }],
+            grants: [
+                { npcId: '苏晴', factId: 'a', sourceType: 'ACTOR', quote: '' },
+                { npcId: '林澈', factId: 'a', sourceType: 'WITNESS', quote: '' }
+            ]
+        }]
+    }), [unit1v1], { chat: oneOnOneChat, graph: g1v1 });
+    assert.deepEqual(
+        dec1v1[0].epistemicGrants.map(x => x.npcId),
+        ['苏晴', '林澈'],
+        '1v1 纯对话称呼“你”且省略公开 grant.quote 时，双方均应成功写入角色记忆'
+    );
+    // 安全底线：对他人说“你”绝不可泄露给主角；秘密事件省略 grant.quote 绝不可自动放行
+    const toOtherProse = '苏晴对陈墨说：“你帮我把水电费结清了。”';
+    const gToOther = new LongTermEpistemicGraph(null);
+    gToOther.bindPersona({ name1: '林澈', chat: [{ is_user: false, name: '旁白', mes: toOtherProse }] });
+    gToOther.registerNpc('苏晴');
+    gToOther.registerNpc('陈墨');
+    const vToOther = npcGrantVerifier(toOtherProse, gToOther, ['苏晴', '陈墨', '林澈'], { presentRoster: ['苏晴', '陈墨', '林澈'] });
+    assert.notEqual(
+        vToOther({ npcId: '林澈', sourceType: 'WITNESS', quote: toOtherProse }, { content: '陈墨帮苏晴结清了水电费。' }),
+        '',
+        '安全底线：“苏晴对陈墨说：你…”的对话对象是陈墨，不可误授给未出镜的主角'
+    );
+
+    // 17g. 分片合并 turn_chunks 同样传递 presentRoster 支持同场公开 WITNESS + 实时 validateTurnClaims 放行公开改写事实引文但严拒排除面板
+    const chunkMerged = mergeTurnResponses([
+        {
+            partIndex: 0, partCount: 2,
+            assistantText: '苏晴笑着端起咖啡。陈墨宣布：“明天下午两点在市政厅开会。”',
+            payload: {
+                present: ['陈墨', '苏晴'], userPresent: [],
+                facts: [{ id: 'f1', content: '陈墨宣布明天下午两点在市政厅开会。', quote: '陈墨宣布：“明天下午两点在市政厅开会。”' }],
+                grants: [
+                    { npcId: '陈墨', factId: 'f1', sourceType: 'ACTOR', quote: '陈墨宣布：“明天下午两点在市政厅开会。”' },
+                    { npcId: '苏晴', factId: 'f1', sourceType: 'WITNESS', quote: '陈墨宣布：“明天下午两点在市政厅开会。”' }
+                ]
+            }
+        },
+        {
+            partIndex: 1, partCount: 2,
+            assistantText: '窗外雨停了。',
+            payload: { present: ['陈墨', '苏晴'], userPresent: [], facts: [], grants: [] }
+        }
+    ]);
+    assert.equal(chunkMerged.incompleteExtraction, undefined, '分片合并的同场公开 WITNESS 应通过且不标 incompleteExtraction');
+    assert.deepEqual(chunkMerged.grants.map(g => g.npcId), ['陈墨', '苏晴'], '分片后台建图应保留同场公开目击者授权');
+
+    // 实时管线 validateTurnClaims：允许事实引文省略内引号/轻度改写，但严拒仅存在于被排除面板中的内容
+    const liveMsg = '<ta_record>陈墨把密室密码改成了9527。</ta_record>陈墨把那份沾满灰尘的旧档案推到了苏晴面前的木桌上。\n<ta_graph_delta>{"present":["陈墨","苏晴"],"trackedNpcs":["陈墨","苏晴"],"facts":[{"id":"f1","content":"陈墨把旧档案推到苏晴面前。","quote":"陈墨把旧档案推到了苏晴面前的木桌上"},{"id":"f2","content":"陈墨把密室密码改成了9527。","quote":"陈墨把密室密码改成了9527。","isSecret":true}],"grants":[{"npcId":"陈墨","factId":"f1","sourceType":"ACTOR","quote":"陈墨把旧档案推到苏晴面前"},{"npcId":"苏晴","factId":"f1","sourceType":"WITNESS","quote":"陈墨把旧档案推到苏晴面前"},{"npcId":"陈墨","factId":"f2","sourceType":"ACTOR","quote":"陈墨把密室密码改成了9527。"}]}</ta_graph_delta>';
+    const hLive = await bootHarness({
+        chatId: 'chat-stratified-live',
+        withBridge: false,
+        chat: [{ is_user: false, name: '旁白', mes: liveMsg, swipe_id: 0, extra: {} }]
+    });
+    await hLive.idxSandbox.parseAndApplyGraphMarkup(liveMsg, 0, hLive.graph, { rawChat: hLive.chat });
+    const liveFacts = [...hLive.graph.facts.values()].map(f => f.content);
+    assert.ok(liveFacts.includes('陈墨把旧档案推到苏晴面前。'), '实时管线应对轻度精简的公开事实引文正常放行并落库');
+    assert.ok(!liveFacts.some(c => c.includes('9527')), '安全底线：仅存在于被排除 <ta_record> 面板中的事实必须继续被彻底拦截');
+    assert.ok((hLive.graph.knowledgeEdges.get('陈墨')?.size || 0) >= 1, '实时建图应写入陈墨的角色记忆');
+    assert.ok((hLive.graph.knowledgeEdges.get('苏晴')?.size || 0) >= 1, '实时建图应写入同场苏晴的角色记忆');
 });
 
 

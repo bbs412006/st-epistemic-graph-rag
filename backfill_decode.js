@@ -307,6 +307,14 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 const nonDialogue = String(haystack || '').replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu, ' ');
                 if (/(?:你(?!们)|\byou\b)/iu.test(nonDialogue)) return true;
                 if (allowFirstPerson && rawRow?.is_user && /(?:我(?!们)|\bI\b)/u.test(nonDialogue)) return true;
+                // In 1-on-1 / dialogue-heavy assistant replies, the protagonist is often
+                // addressed as "你" only inside spoken dialogue (e.g. "苏晴笑道：‘你回来了？’").
+                // Accept as floor-level presence when no other NPC is explicitly addressed before speech.
+                if (allowFirstPerson && /(?:你(?!们)|\byou\b)/iu.test(String(haystack || ''))) {
+                    const otherNpcs = allBatchPeople.map(normalizeRole).filter(n => n && n !== personaId && n.length >= 2);
+                    const addressedOther = otherNpcs.some(o => new RegExp(`(?:对|向|跟|给|朝|问)${o.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'u').test(nonDialogue));
+                    if (!addressedOther) return true;
+                }
             }
             return false;
         };
@@ -343,20 +351,26 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             skippedGrants++;
         };
         const REMOTE_COMM_RE = /电话|致电|通话|来电|接听|拨打|拨通|挂断|听筒|那头|语音|短讯|短信|私信|微信|消息|发信|发函|邮件|传音|连线|视频通话/;
+        const trackedNormalized = new Set((Array.isArray(item.trackedNpcs) ? item.trackedNpcs : []).map(normalizeRole).filter(Boolean));
         for (const rawGrant of allGrants) {
             const grantFactKey = normalizeLocalFactId(rawGrant?.factId);
             const grantNpc = normalizeRole(rawGrant?.npcId);
-            if (!ids.has(grantFactKey) || !grantNpc ||
-                typeof rawGrant?.quote !== 'string' || !rawGrant.quote.trim() ||
-                (!['ACTOR', 'WITNESS'].includes(rawGrant.sourceType) && !matchesSourceRole(rawGrant.quote, grantNpc, false))) {
+            const fact = ids.has(grantFactKey) ? grantFacts.get(ids.get(grantFactKey)) : null;
+            const isPublicDirect = Boolean(fact && ['ACTOR', 'WITNESS'].includes(rawGrant?.sourceType) &&
+                !fact.isSecret && !fact.subtle && !(Array.isArray(fact.requiresAbilities) && fact.requiresAbilities.length) &&
+                !/(?:藏进|藏入|暗藏|内藏|藏好|藏起|藏到|藏在|藏着|藏有|锁进|封入|塞进|塞入|暗格|暗袋|暗中|偷偷|悄悄|独自|私下|背着|瞒着|避开|私密|秘密|密谋|趁人不备|\b(?:hid|hidden|secret|password|concealed)\b)/iu.test(fact.content || ''));
+            const rawGrantQuote = typeof rawGrant?.quote === 'string' && rawGrant.quote.trim()
+                ? rawGrant.quote
+                : (isPublicDirect && typeof fact?.quote === 'string' && fact.quote.trim() ? fact.quote : '');
+            if (!ids.has(grantFactKey) || !grantNpc || !rawGrantQuote ||
+                (!['ACTOR', 'WITNESS'].includes(rawGrant.sourceType) && !matchesSourceRole(rawGrantQuote, grantNpc, false))) {
                 rejectGrant(grantFactKey,rawGrant,!ids.has(grantFactKey) ? '引用的事实未通过核验或编号不存在' :
-                    !grantNpc ? '未识别获知角色' : typeof rawGrant?.quote!=='string' || !rawGrant.quote.trim() ? '缺少授权引文' : '引文中未找到获知者');
+                    !grantNpc ? '未识别获知角色' : !rawGrantQuote ? '缺少授权引文' : '引文中未找到获知者');
                 warnings.push(`source ${i}: skipped grant for ${rawGrant?.npcId || '?'} (unmatched quote or npcId)`);
                 continue;
             }
             const grantSourceNpc = rawGrant.sourceNpc ? (normalizeRole(rawGrant.sourceNpc) || rawGrant.sourceNpc) : rawGrant.sourceNpc;
-            const g = { ...rawGrant, npcId: grantNpc, sourceNpc: grantSourceNpc };
-            const fact = grantFacts.get(ids.get(grantFactKey));
+            const g = { ...rawGrant, npcId: grantNpc, sourceNpc: grantSourceNpc, quote: rawGrantQuote };
             let issue = verifyGrant(g, fact);
             // A summary may reproduce the promise but embellish who saw it.
             // Check its claimed witness against the actual row, too.
@@ -394,6 +408,10 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             if (['WITNESS', 'ACTOR'].includes(g.sourceType) && !inPresence && !isRemoteActor) {
                 if (g.npcId === personaId && matchesSourceRole(s.text, personaId, true)) {
                     participants.push(personaId);
+                } else if (rawParticipants.length > 0 && g.sourceType === 'ACTOR' &&
+                    (trackedNormalized.has(g.npcId) || graph?.npcs?.has(g.npcId)) &&
+                    matchesSourceRole(s.text, g.npcId, false)) {
+                    participants.push(g.npcId);
                 } else {
                     rejectGrant(grantFactKey,g,'不在经原文核验的参与者名单中');
                     warnings.push(`source ${i}: skipped ${g.sourceType} grant for ${g.npcId} (not in participants)`);

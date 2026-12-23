@@ -266,18 +266,24 @@ export async function applyTurnPatch(graph, {
                 existing.manual ? '保留人工授权' : '该角色已有记录，不重复补授',!!existing.forgotten);
             continue;
         }
-        if (!verifiers.has(scene.id)) verifiers.set(scene.id, npcGrantVerifier(body, graph));
+        if (!verifiers.has(scene.id)) verifiers.set(scene.id, npcGrantVerifier(body, graph, scene.participants, { presentRoster: scene.participants }));
         if (!forgotten.has(npcId)) forgotten.set(npcId, forgottenPassages(graph, npcId));
         const receipt = scene.backfill || { refs:[[floor, scene.floorStamp]], swipe:scene.swipe };
         const edge = edgeFor(claim, fact);
         const onStage = present(npcId, scene);
         const namedHere = list(payload.present || payload.participants).some(name =>
             (graph.resolvePersonaId(text(name), floor) || graph.resolveNpcId(text(name), {contextNpcs:scene.participants})) === npcId);
+        const isPublicFact = !fact.isSecret && !fact.subtle && !fact.requiresAbilities?.length &&
+            !/(?:藏进|藏入|暗藏|内藏|藏好|藏起|藏到|藏在|藏着|藏有|锁进|封入|塞进|塞入|暗格|暗袋|暗中|偷偷|悄悄|独自|私下|背着|瞒着|避开|私密|秘密|密谋|趁人不备|\b(?:hid|hidden|secret|password|concealed)\b)/iu.test(fact.content || '');
+        const npcForms = [npcId, graph.npcs.get(npcId)?.name, ...graph.getUniqueAliasesForNpc(npcId)].filter(Boolean);
+        if (graph.isProtagonistId?.(npcId) && !npcForms.includes('你')) npcForms.push('你');
+        const mentionsNpcInQuote = npcForms.some(n => n === '你' ? /你(?!们)/u.test(quote) : quote.includes(n));
+        const allowCoPresentPatchWitness = onStage && isPublicFact && claim.sourceType === 'WITNESS' && !mentionsNpcInQuote;
         const issue=fact.authorRevoked?.includes(npcId) ? '人工撤权，不自动恢复' :
             forgotten.get(npcId)(receipt, fact.content, floor) || forgotten.get(npcId)(receipt, edge.distortedContent, floor)
                 ? '同源记忆已遗忘，不自动恢复' :
             !onStage && (!namedHere || !direct(claim.sourceType)) ? '缺少当时在场证明' :
-            !explicitRole(graph, npcId, quote, claim.sourceType) ? '未证实本人亲历或目击' :
+            !allowCoPresentPatchWitness && !explicitRole(graph, npcId, quote, claim.sourceType) ? '未证实本人亲历或目击' :
             !actualSpeaker(graph, scene, npcId, quote, edge) ? '传话者或实际听闻内容不符' :
             edge.noticedCue && !includesQuote(quote, edge.noticedCue) ? '观察线索不在引文中' :
             verifiers.get(scene.id)({ ...claim, npcId, quote }, fact);

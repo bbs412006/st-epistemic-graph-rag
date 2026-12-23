@@ -1,5 +1,5 @@
 import { remapRoleReferences } from './perspective_beliefs.js';
-import { wholeRolePassage } from './backfill_evidence.js';
+import { quoteMatches, wholeRolePassage } from './backfill_evidence.js';
 import { npcGrantVerifier } from './npc_evidence.js';
 import { findQuoteSpan, includesQuote } from './quote_match.js';
 
@@ -260,15 +260,21 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, rol
             const span = text(g?.quote).trim() && findQuoteSpan(prose, g.quote);
             if (span) quotes.set(ref(g.factId), span.matched);
         }
+        const isPublicFact = (f) => Boolean(f && !f.isSecret && !f.subtle &&
+            !(Array.isArray(f.requiresAbilities) && f.requiresAbilities.length) &&
+            !/(?:藏进|藏入|暗藏|内藏|藏好|藏起|藏到|藏在|藏着|藏有|锁进|封入|塞进|塞入|暗格|暗袋|暗中|偷偷|悄悄|独自|私下|背着|瞒着|避开|私密|秘密|密谋|趁人不备|\b(?:hid|hidden|secret|password|concealed)\b)/iu.test(text(f.content)));
         for (const [seq, source] of facts.entries()) {
             if (!text(source?.content).trim()) { fail(); continue; }
             const id = ref(source.id);
-            const sourceQuoteSpan = source.quote ? findQuoteSpan(prose, text(source.quote)) : null;
-            if (source.quote && !sourceQuoteSpan) { fail(); continue; }
+            const rawFactQuote = text(source.quote).trim();
+            const sourceQuoteSpan = rawFactQuote ? findQuoteSpan(prose, rawFactQuote) : null;
+            const sourceQuoteGrounded = !sourceQuoteSpan && rawFactQuote && !/[<>]/u.test(rawFactQuote) &&
+                isPublicFact(source) && quoteMatches(prose, rawFactQuote);
+            if (rawFactQuote && !sourceQuoteSpan && !sourceQuoteGrounded) { fail(); continue; }
             const literalSpan = sourceQuoteSpan || [source.anchor, source.content, quotes.get(id)]
                 .map(s => text(s).trim() && findQuoteSpan(prose, s)).find(Boolean);
-            if (!literalSpan) { fail(); continue; }
-            const literal = literalSpan.matched;
+            if (!literalSpan && !sourceQuoteGrounded) { fail(); continue; }
+            const literal = literalSpan ? literalSpan.matched : rawFactQuote;
             const fact = { ...source };
             if (sourceQuoteSpan) fact.quote = sourceQuoteSpan.matched;
             const anchorSpan = text(fact.anchor).trim() && findQuoteSpan(prose, fact.anchor);
@@ -320,16 +326,21 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, rol
         previousMetadata = metadata;
         if (roles.beliefs || roles.relations)
             roleParts?.push({ payload:roles, evidence, segment:i });
-        const verify = npcGrantVerifier(prose, graph);
+        const verify = npcGrantVerifier(prose, graph, present, { presentRoster: present });
         for (const key of ['grants','commitments']) {
             for (const item of (key==='grants'?grants:list(p[key]))) {
                 const factId = resolve(item?.factId);
                 const fact = local.get(factId);
                 if (!factId || (!fact && !part.targeted && key === 'commitments')) { fail(); continue; }
-                const rawQuote = item.quote == null ? text(fact?.content) : text(item.quote).trim();
+                const fallbackFactQuote = text(fact?.quote).trim() || text(fact?.content).trim();
+                const allowEmptyFallback = key === 'grants' && ['ACTOR', 'WITNESS'].includes(item?.sourceType) && isPublicFact(fact);
+                const rawQuote = item.quote == null
+                    ? fallbackFactQuote
+                    : (text(item.quote).trim() || (allowEmptyFallback ? fallbackFactQuote : ''));
                 const quoteSpan = rawQuote ? findQuoteSpan(prose, rawQuote) : null;
-                if (!quoteSpan) { fail(); continue; }
-                const quote = quoteSpan.matched;
+                if (key !== 'grants' && !quoteSpan) { fail(); continue; }
+                if (key === 'grants' && !rawQuote) { fail(); continue; }
+                const quote = quoteSpan ? quoteSpan.matched : rawQuote;
                 const grant = { ...item, factId, quote };
                 delete grant.segmentIndex;
                 delete grant.sceneId;

@@ -180,7 +180,29 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
                 : '';
             const speakerNpc = rawSpeaker && rawSpeaker !== protagonistId &&
                 !/^(?:旁白|assistant|system|narrator)$/iu.test(rawSpeaker) ? rawSpeaker : '';
-            verifyGrant[i] = npcGrantVerifier(prose, targetGraph, partRoster, { presentRoster, speakerNpc });
+            const extraAliases = new Map();
+            const rawAliasObj = part.payload?.aliases || payload.aliases;
+            if (rawAliasObj && typeof rawAliasObj === 'object' && !Array.isArray(rawAliasObj)) {
+                const knownLower = new Set([
+                    ...partRoster,
+                    ...(targetGraph?.npcs ? [...targetGraph.npcs.keys()] : [])
+                ].map(n => String(n || '').trim().toLowerCase()).filter(Boolean));
+                for (const [ownerRaw, listVal] of Object.entries(rawAliasObj)) {
+                    const owner = normalizeRoleName(ownerRaw);
+                    if (!owner || (!partRoster.includes(owner) && !targetGraph?.npcs?.has(owner))) continue;
+                    const ownerLower = owner.toLowerCase();
+                    const candidates = (Array.isArray(listVal) ? listVal : (typeof listVal === 'string' ? [listVal] : []))
+                        .map(v => (typeof v === 'string' ? v.trim() : ''))
+                        .filter(al => al.length >= 2 && al.length <= 20 &&
+                            !reservedPersonaId(targetGraph, al) &&
+                            !targetGraph?.isContextualAlias?.(al) &&
+                            al.toLowerCase() !== ownerLower &&
+                            !knownLower.has(al.toLowerCase()) &&
+                            includesQuote(prose, al));
+                    if (candidates.length) extraAliases.set(owner, [...new Set(candidates)]);
+                }
+            }
+            verifyGrant[i] = npcGrantVerifier(prose, targetGraph, partRoster, { presentRoster, speakerNpc, extraAliases });
         }
     }
     const factByRef = new Map(usableFacts.map(f => [String(f.id ?? '').trim(), f]));
