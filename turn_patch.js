@@ -3,6 +3,8 @@ import { evidenceKey, forgottenPassages } from './memory_equivalence.js';
 import { normalizeNarrative } from './narrative_threads.js';
 import { npcGrantVerifier } from './npc_evidence.js';
 import { findQuoteSpan, includesQuote } from './quote_match.js';
+import { secondPersonId } from './grant_review.js';
+import { auditFactOwners, auditWrite, grantDecisionLogger } from './write_audit.js';
 
 const list = v => Array.isArray(v) ? v : [];
 const text = v => typeof v === 'string' ? v.trim() : '';
@@ -120,15 +122,27 @@ function newFact(input, id, floor, scene, orderIndex, quote) {
 // Called on a detached graph. The caller rechecks the chat, source and branch
 // before publishing it, and decides coverage after another pass of reviewTurn.
 export async function applyTurnPatch(graph, {
-    event, floor, prose, payload, gaps, canCommit, autoCommitments = true, segmentTexts, supportedPersonaGrant
+    event, floor, prose, payload, gaps, canCommit, autoCommitments = true, segmentTexts, supportedPersonaGrant, grantsOnly=false, audit
 }) {
     const main = graph.events.get(event?.id);
     if (!sameReply(main, event) || main.messageId !== floor || main.sourceDeleted || main.segmentOf ||
-        main.backfill || main.npcRepair || canCommit?.() === false) return null;
+        (main.backfill && (!grantsOnly || main.backfill.book || main.backfill.sourceDeleted ||
+            main.backfill.refs?.length!==1 || main.backfill.refs[0][0]!==floor)) ||
+        main.npcRepair || canCommit?.() === false) return null;
+    if (grantsOnly) {
+        gaps=list(gaps).filter(g=>g.kind==='grant' && g.factId && g.npcId);
+        payload={grants:payload?.grants,present:payload?.present || payload?.participants};
+    }
     const result = { addedFacts:0, addedFactIds:[], addedGrants:0, commitmentUpdatedCount:0, refusedGrants:0,
         narrativeUpdatedCount:0, grantedPairs:[] };
     const scopes = reviewScope(graph, main, text(prose), gaps, segmentTexts);
-    if (!scopes.length || !payload) return result;
+    const stage=grantsOnly ? '旧档补缺' : '后台补缺';
+    const decision=grantDecisionLogger(audit,graph,floor,stage,true);
+    if (!scopes.length || !payload) {
+        for (const gap of list(gaps)) auditWrite(audit,graph,floor,gap,stage,'未补齐',
+            !payload ? '接口未返回有效结果' : '原文、分段或受保护的旧记录不满足补缺条件');
+        return result;
+    }
     const known = new Map();
     const addRef = (id, row) => {
         if (id) known.set(id, known.has(id) && known.get(id)?.fact?.id !== row.fact.id ? null : row);
@@ -143,6 +157,7 @@ export async function applyTurnPatch(graph, {
     const proposals = [...list(payload.grants), ...list(payload.commitments)];
     let order = candidates.reduce((n, f) => Math.max(n, f.orderIndex ?? 0), -1);
     let seq = 0;
+    const grantRepair=scopes.every(s=>s.gap.kind==='grant');
     for (const raw of list(payload.facts)) {
         const local = ref(raw?.id), content = text(raw?.content);
         if (!local || !content || /[<>]/.test(content)) continue;
@@ -170,7 +185,7 @@ export async function applyTurnPatch(graph, {
         const row = { fact, scene };
         addRef(local, row);
         const narrative = normalizeNarrative(raw.narrative);
-        if (narrative && !fact.narrative && same(fact.content, content)) narratives.set(fact.id, narrative);
+        if (!grantRepair && narrative && !fact.narrative && same(fact.content, content)) narratives.set(fact.id, narrative);
     }
 
     const presence = graph.messagePresence.get(floor);
@@ -204,6 +219,7 @@ export async function applyTurnPatch(graph, {
                 !present(who,s.scene) || fact.authorRevoked?.length || fact.evidenceIssue || fact.subtle ||
                 fact.inferenceTarget || fact.requiresAbilities?.length || graph.hasFactHolderAtFloor(fact.id))) return false;
             if (who && s.gap.npcId && s.gap.npcId !== who) return false;
+            if (s.gap.sourceType && s.gap.sourceType!==claim.sourceType) return false;
             const ok = s.known ? s.known.id === fact.id :
                 (includesQuote(s.passage, fact.anchor || fact.content) && (includesQuote(span.matched, clean(fact.content)) ||
                 same(span.matched, fact.anchor) || same(span.matched, fact.content)));
@@ -222,31 +238,51 @@ export async function applyTurnPatch(graph, {
     });
     const verifiers = new Map(), forgotten = new Map();
     const grants = list(payload.grants).slice().sort((a, b) => Number(direct(b?.sourceType)) - Number(direct(a?.sourceType)));
+    const answered=new Set();
     for (const claim of grants) {
         const row = known.get(ref(claim?.factId));
-        if (!row) continue;
-        const npcId = graph.resolvePersonaId(text(claim.npcId), floor) || graph.resolveNpcId(text(claim.npcId), {contextNpcs:row.scene.participants});
+        if (!row) {
+            auditWrite(audit,graph,floor,claim,stage,'未写入','返回的事实编号不在可补范围内',true,{local:true});
+            continue;
+        }
+        const npcId = secondPersonId(claim.npcId) ? graph.personaIdAtFloor(floor) :
+            graph.resolvePersonaId(text(claim.npcId), floor) || graph.resolveNpcId(text(claim.npcId), {contextNpcs:row.scene.participants});
         const t = npcId && target(claim, npcId);
+        const pair={factId:row.fact.id,npcId:npcId || claim.npcId,sourceType:claim.sourceType};
+        if (audit) answered.add(JSON.stringify([pair.factId,npcId]));
         if (!t || graph.findExcludedNpc(npcId)) {
+            const why=!npcId ? '角色无法识别' : t ? '角色已被排除' :
+                !scopes.some(s=>quoted(s,text(claim.quote))) ? '引文未命中本次核对的原句' :
+                !scopes.some(s=>!s.gap.npcId || s.gap.npcId===npcId) ? '不属于本次指定的知情人' :
+                '事实、分段或获知方式与本次缺项不符';
+            decision?.(pair,why);
             result.refusedGrants++;
             continue;
         }
         const { fact, quote, scene, body } = t;
-        if (graph.knowledgeEdges.get(npcId)?.has(fact.id)) continue;
+        if (graph.knowledgeEdges.get(npcId)?.has(fact.id)) {
+            const existing=graph.knowledgeEdges.get(npcId).get(fact.id);
+            auditWrite(audit,graph,floor,pair,stage,'已保留',existing.forgotten ? '已遗忘，不自动恢复' :
+                existing.manual ? '保留人工授权' : '该角色已有记录，不重复补授',!!existing.forgotten);
+            continue;
+        }
         if (!verifiers.has(scene.id)) verifiers.set(scene.id, npcGrantVerifier(body, graph));
         if (!forgotten.has(npcId)) forgotten.set(npcId, forgottenPassages(graph, npcId));
-        const receipt = { refs:[[floor, scene.floorStamp]], swipe:scene.swipe };
+        const receipt = scene.backfill || { refs:[[floor, scene.floorStamp]], swipe:scene.swipe };
         const edge = edgeFor(claim, fact);
         const onStage = present(npcId, scene);
         const namedHere = list(payload.present || payload.participants).some(name =>
             (graph.resolvePersonaId(text(name), floor) || graph.resolveNpcId(text(name), {contextNpcs:scene.participants})) === npcId);
-        if (fact.authorRevoked?.includes(npcId) || forgotten.get(npcId)(receipt, fact.content, floor) ||
-            forgotten.get(npcId)(receipt, edge.distortedContent, floor) ||
-            (!onStage && (!namedHere || !direct(claim.sourceType))) ||
-            !explicitRole(graph, npcId, quote, claim.sourceType) ||
-            !actualSpeaker(graph, scene, npcId, quote, edge) ||
-            (edge.noticedCue && !includesQuote(quote, edge.noticedCue)) ||
-            verifiers.get(scene.id)({ ...claim, npcId, quote }, fact)) {
+        const issue=fact.authorRevoked?.includes(npcId) ? '人工撤权，不自动恢复' :
+            forgotten.get(npcId)(receipt, fact.content, floor) || forgotten.get(npcId)(receipt, edge.distortedContent, floor)
+                ? '同源记忆已遗忘，不自动恢复' :
+            !onStage && (!namedHere || !direct(claim.sourceType)) ? '缺少当时在场证明' :
+            !explicitRole(graph, npcId, quote, claim.sourceType) ? '未证实本人亲历或目击' :
+            !actualSpeaker(graph, scene, npcId, quote, edge) ? '传话者或实际听闻内容不符' :
+            edge.noticedCue && !includesQuote(quote, edge.noticedCue) ? '观察线索不在引文中' :
+            verifiers.get(scene.id)({ ...claim, npcId, quote }, fact);
+        if (issue) {
+            decision?.(pair,issue);
             result.refusedGrants++;
             continue;
         }
@@ -254,17 +290,23 @@ export async function applyTurnPatch(graph, {
         // observation or action. Merely being listed in present is insufficient.
         const before = scene.participants;
         if (!onStage) scene.participants = [...list(before), npcId];
-        const refused = graph.applyGrants([{ ...edge, npcId, sceneId:scene.id, segmentIndex:scene.segmentIndex }]);
+        const refused = graph.applyGrants([{ ...edge, npcId, sceneId:scene.id, segmentIndex:scene.segmentIndex }],decision);
         if (refused.length) {
             if (!onStage) scene.participants = before;
             result.refusedGrants++;
             continue;
         }
-        if (!onStage && scene.id === main.id) graph.messagePresence.set(floor, new Set(scene.participants));
+        if (!onStage && scene.id === main.id && !scene.backfill) graph.messagePresence.set(floor, new Set(scene.participants));
         result.addedGrants++;
         result.grantedPairs.push({ npcId, factId:fact.id });
     }
 
+    if (audit) for (const gap of list(gaps)) {
+        if (gap.kind==='grant' && gap.npcId && gap.factId && !answered.has(JSON.stringify([gap.factId,gap.npcId]))) {
+            auditWrite(audit,graph,floor,gap,stage,'未补齐','模型未返回该事实与角色对应的授权');
+        }
+    }
+    auditFactOwners(audit,graph,result.addedFactIds,floor);
     const personaId = graph.personaIdAtFloor(floor);
     if (canCommit?.() === false) return null;
     for (const [id, narrative] of narratives) {
@@ -274,7 +316,7 @@ export async function applyTurnPatch(graph, {
         graph.graphVersion++;
         result.narrativeUpdatedCount++;
     }
-    if (autoCommitments) for (const change of list(payload.commitments)) {
+    if (autoCommitments && !grantRepair) for (const change of list(payload.commitments)) {
         const t = target(change);
         if (!t) continue;
         const contextNpcs = list(t.scene.participants);

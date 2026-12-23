@@ -12,7 +12,7 @@ import { getContext } from '../../../extensions.js';
 import { graph } from './runtime_session.js';
 import { buildBackfillSystemPrompt, detectProviderModelInfo, detectTransAmKernel, generateSummary } from './provider_api.js';
 
-export function createBackfillRequests(ctx,settings,{controller,active,abortErr,setProgress,approved}) {
+export function createBackfillRequests(ctx,settings,{controller,active,abortErr,setProgress,approved,sharedLore}) {
     const presetCalendar = usesTransAmCalendar();
     const timeAnchor = graph.ensureBaselineTimeAnchor(getContext()?.chat || [], presetCalendar);
     const initialApiCfg = {...(getSettings().summaryApi || { mode: 'tavern' })};
@@ -34,6 +34,7 @@ export function createBackfillRequests(ctx,settings,{controller,active,abortErr,
         const liveAnchor = graph.timeAnchor || timeAnchor;
         return decodeBatch(rawOut, targetBatch, {
             graph, presetCalendar, storyFilter: currentStoryFilter(settings), approved,
+            loreEntries:sharedLore?.entries,
             chat: getContext()?.chat,
             fallbackStoryTime: liveAnchor?.currentLabel || liveAnchor?.baseLabel || '',
             hasKnownFact: (npc, id) => {

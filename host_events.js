@@ -11,6 +11,7 @@ import { findRealtimeGapFloorsSync } from './backfill_inspection.js';
 import { graph, storage } from './runtime_session.js';
 import { generationStats, memoryLogStore, recordMarkupReport, recordMemoryOp, reportCounts, startGenerationTrace, stopBeforeRecall, traceFlow } from './diagnostics.js';
 import { refreshMemoryPanel } from './memory_panel.js';
+import { createWriteAudit } from './write_audit.js';
 import { syncHaroFab, tryMount, updateStatus } from './sidebar.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { eventSource, event_types } from '../../../../script.js';
@@ -312,7 +313,8 @@ export async function registerHostEvents() {
                         traceFlow('rebound', messageIndex);
                     }
                     storeState.activeWriteContext.floor=messageIndex;
-                    const markupReport = {};
+                    const markupReport = {writeAudit:createWriteAudit('实时建图'+
+                        (msg.swipe_id>0 ? ' 第'+(msg.swipe_id+1)+'个回复' : ''))};
                     let changed = archiveGeneratedSwipe(capturedRecall);
                     const prior = realtimeEventAt(graph, messageIndex);
                     if (opening) {
@@ -354,7 +356,6 @@ export async function registerHostEvents() {
                         if (currentChatId() === chatId && storeState.activeGraphChatId === chatId && getSettings().enabled) traceFlow('rejected', messageIndex);
                         return;
                     }
-                    recordMarkupReport(chatId, messageIndex, markupReport, '实时建图');
                     const evidence = graph.floorEvidence?.(messageIndex);
                     if (evidence?.gap) traceFlow(evidence.reason,messageIndex,{facts:evidence.facts,grants:evidence.held},true);
                     const liveSettings = getSettings();
@@ -413,10 +414,16 @@ export async function registerHostEvents() {
                             }
                         }
                     }
-                    if (changed) {
-                        await persistCurrentGraph(chatId);
-                        await syncGhostHiddenFloors(getContext());
+                    markupReport.followUp=needSilentFallback;
+                    try {
+                        if (changed) {
+                            markupReport.saved=false;
+                            markupReport.saved=await persistCurrentGraph(chatId);
+                        }
+                    } finally {
+                        recordMarkupReport(chatId, messageIndex, markupReport, '实时建图');
                     }
+                    if (changed) await syncGhostHiddenFloors(getContext());
                     if (panelState.mounted && currentChatId() === chatId) updateStatus();
                 });
                 // Resolve ability-based refusals from the character book before

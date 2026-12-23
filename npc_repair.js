@@ -1,4 +1,5 @@
 import { availableSkills } from './ability_history.js';
+import { auditWrite, writeSourceLabel } from './write_audit.js';
 import { rowData } from './floor_source.js';
 import { extractAssistantStoryText } from './story_filter.js';
 import { rawPartProse, archiveEvidenceLocator, explicitlyUnheard, npcGrantVerifier } from './backfill_evidence.js';
@@ -108,7 +109,7 @@ function directExcerpt(source,quote,names,graph,type,isProtag=false) {
     return action.test(quote) ? before+quote : quote;
 }
 
-export function decodeNpcRepair(raw,batch,npc,chat=null,graph=null,storyFilter=null) {
+export function decodeNpcRepair(raw,batch,npc,chat=null,graph=null,storyFilter=null,audit) {
     const payload=extractJsonPayload(raw);
     if(!Array.isArray(payload?.items)||payload.items.length!==batch.length) throw Error('人物补缺结果缺少来源，请重试');
     const seen=new Set(), names=namesFor(npc), isProtag=Boolean(npc?.isProtagonist || graph?.isProtagonistId?.(npc?.id)), results=[];
@@ -120,25 +121,40 @@ export function decodeNpcRepair(raw,batch,npc,chat=null,graph=null,storyFilter=n
         const locate=archiveEvidenceLocator(source,chat);
         const verifyGrant=npcGrantVerifier(source.text,graph);
         let rejected=0;
-        for(const m of item.memories.slice(0,50)) {
+        const origin=writeSourceLabel(source);
+        if (!item.memories.length) auditWrite(audit,graph,floorOf(source),{npcId:npc.id},'人物补缺','无新增',
+            '模型未为该角色提出记忆',false,{origin});
+        if (item.memories.length>50) auditWrite(audit,graph,floorOf(source),{npcId:npc.id},'人物补缺','已略过',
+            '单个来源只核对前 50 条，超出 '+(item.memories.length-50)+' 条',true,{origin});
+        for(const [index,m] of item.memories.slice(0,50).entries()) {
             const excerpt=typeof m?.quote==='string'?m.quote.trim():'';
             const content=typeof m?.content==='string'?m.content.trim():'';
             const type=m?.sourceType;
             const quote=directExcerpt(source,excerpt,names,graph,type,isProtag);
             // Literal evidence is required; no fuzzy matching or invented quote.
-            if(!content||content.length>1200||quote.length<5||quote.length>1800||!includesQuote(source.text,quote)||!hasTarget(quote,names,isProtag)||(!isDirect(type)&&type!=='HEARSAY')) {rejected++;continue;}
+            const reject=reason=>{
+                rejected++;
+                auditWrite(audit,graph,floorOf(source),{npcId:npc.id,factId:index+1,sourceType:type},
+                    '人物补缺','未写入',reason,true,{local:true,origin});
+            };
+            if(!content||content.length>1200) {reject('内容为空或超出长度限制');continue;}
+            if(quote.length<5||quote.length>1800||!includesQuote(source.text,quote)) {reject('引文长度不符或未命中来源');continue;}
+            if(!hasTarget(quote,names,isProtag)) {reject('引文中缺少目标角色');continue;}
+            if(!isDirect(type)&&type!=='HEARSAY') {reject('人物补缺不支持该获知方式');continue;}
             const required=Array.isArray(m.requiresAbilities)?m.requiresAbilities.filter(a=>typeof a==='string'&&a.trim()).map(a=>a.trim()):[];
             const cue=typeof m.noticedCue==='string'?m.noticedCue.trim():'';
             const messageId=locate(quote);
             const skills=required.length && repairSkills(npc,messageId==null ? source.refs.map(([i])=>i) : [messageId]);
-            if(required.some(a=>!skills.includes(a))||((m.subtle===true||required.length)&&(!cue||!quote.includes(cue)))) {rejected++;continue;}
+            if(required.some(a=>!skills.includes(a))) {reject('事发时不具备所需能力');continue;}
+            if((m.subtle===true||required.length)&&(!cue||!quote.includes(cue))) {reject('未找到必要的观察线索');continue;}
             const teller=typeof m.sourceNpc==='string'?m.sourceNpc.trim():'';
             const heard=typeof m.heard==='string'?m.heard.trim():'';
             const tellerId=teller && graph?.resolveNpcId?.(teller);
             const tellerIsProtag=Boolean(tellerId && graph?.isProtagonistId?.(tellerId));
             const tellerNames=tellerIsProtag ? namesFor(graph.npcs.get(tellerId)) : [teller];
-            if(type==='HEARSAY'&&(!teller||hasName(teller,names)||!hasTarget(quote,tellerNames,tellerIsProtag)||heard.length<2||!quote.includes(heard)||heard===quote||explicitlyUnheard(quote,isProtag?[...names,'你']:names,heard))) {rejected++;continue;}
-            if(verifyGrant({npcId:npc.id,quote,sourceType:type,sourceNpc:teller,distortedContent:heard,noticedCue:cue},m,npc)) {rejected++;continue;}
+            if(type==='HEARSAY'&&(!teller||hasName(teller,names)||!hasTarget(quote,tellerNames,tellerIsProtag)||heard.length<2||!quote.includes(heard)||heard===quote||explicitlyUnheard(quote,isProtag?[...names,'你']:names,heard))) {reject('无法核实传话者和实际听闻内容');continue;}
+            const issue=verifyGrant({npcId:npc.id,quote,sourceType:type,sourceNpc:teller,distortedContent:heard,noticedCue:cue},m,npc);
+            if(issue) {reject(issue);continue;}
             candidates.push({...(messageId!==undefined&&{messageId}),content:type==='HEARSAY'?heard:content,quote,sourceType:type,sourceNpc:type==='HEARSAY'?teller:null,heard:type==='HEARSAY'?heard:null,subtle:m.subtle===true,requiresAbilities:required,noticedCue:cue,isSecret:m.isSecret===true});
         }
         const patches=source.book || source.refs.length!==1 ? [] : profileRows(item.profilePatches)
@@ -160,25 +176,25 @@ export function decodeNpcRepair(raw,batch,npc,chat=null,graph=null,storyFilter=n
 }
 
 // Append-only. Never replace an existing grant/fact or change another character's knowledge.
-export async function applyNpcRepair(graph,npcId,decoded,initialProfile=graph.getNpcProfile(npcId)) {
+export async function applyNpcRepair(graph,npcId,decoded,initialProfile=graph.getNpcProfile(npcId),audit) {
     if(!graph.npcs.has(npcId)||graph.findExcludedNpc(npcId)) throw Error('人物已删除或不在当前图谱');
     const result={added:0,reused:0,duplicates:0,rejected:0};
     const known=graph.knowledgeEdges.get(npcId);
     const forgotten=forgottenPassages(graph,npcId);
     const sameFloorKnown=new Map();
-    const addKnown=(floor,content)=>{if(!sameFloorKnown.has(floor))sameFloorKnown.set(floor,new Set());sameFloorKnown.get(floor).add(canonical(content));};
+    const addKnown=(floor,content,id)=>{if(!sameFloorKnown.has(floor))sameFloorKnown.set(floor,new Map());sameFloorKnown.get(floor).set(canonical(content),id);};
     for(const [id,edge] of known) {
         const f=graph.facts.get(id);
         if (edge.forgotten||retired(graph,f)) continue;
-        addKnown(edge.learnedAtMsg,edge.distortedContent||f.content);
-        if (f.authorOriginalContent) addKnown(f.messageId,f.authorOriginalContent);
+        addKnown(edge.learnedAtMsg,edge.distortedContent||f.content,id);
+        if (f.authorOriginalContent) addKnown(f.messageId,f.authorOriginalContent,id);
     }
     const existingByFloor=new Map();
     for(const fact of graph.facts.values()) {
         if (retired(graph,fact)) continue;
         if (fact.authorRevoked?.includes(npcId) || known.get(fact.id)?.forgotten) {
-            addKnown(fact.messageId,fact.content);
-            if (fact.authorOriginalContent) addKnown(fact.messageId,fact.authorOriginalContent);
+            addKnown(fact.messageId,fact.content,fact.id);
+            if (fact.authorOriginalContent) addKnown(fact.messageId,fact.authorOriginalContent,fact.id);
             continue;
         }
         if(graph.events.get(fact.eventId)?.npcRepair)continue;
@@ -197,21 +213,39 @@ export async function applyNpcRepair(graph,npcId,decoded,initialProfile=graph.ge
         let seq=0;
         for(const m of candidates) {
             const sig=canonical(m.content);
-            if(!sig){result.rejected++;continue;}
             const floor=m.messageId??lastFloor, sourceFloors=m.messageId==null?allFloors:[floor];
-            if(forgotten(source,m.content,m.messageId)||sourceFloors.some(i=>sameFloorKnown.get(i)?.has(sig))) {result.duplicates++;continue;}
+            const note=(factId,status,reason,issue=true)=>auditWrite(audit,graph,floor,{npcId,factId,sourceType:m.sourceType},
+                '人物补缺',status,reason,issue,{origin:writeSourceLabel(source)});
+            if(!sig){note(null,'未写入','规范化后无有效内容');result.rejected++;continue;}
+            const lost=forgotten(source,m.content,m.messageId);
+            const previous=sourceFloors.find(i=>sameFloorKnown.get(i)?.has(sig));
+            if(lost || previous!==undefined) {
+                const id=sameFloorKnown.get(previous)?.get(sig);
+                const revoked=graph.facts.get(id)?.authorRevoked?.includes(npcId);
+                const forgottenHere=lost || known.get(id)?.forgotten;
+                note(id,revoked || forgottenHere ? '未写入':'已保留',revoked ? '人工撤权，不自动恢复' :
+                    forgottenHere ? '已遗忘，不自动恢复' : '同楼已有相同记忆，不重复写入',!!(revoked || forgottenHere));
+                result.duplicates++;
+                continue;
+            }
             // Only reuse an exact, directly evidenced fact on the same single floor.
             const matches=isDirect(m.sourceType)?sourceFloors.flatMap(i=>(existingByFloor.get(i)||[]).filter(f=>canonical(f.content)===sig)):[];
             const existing=sourceFloors.length===1&&matches.find(f=>graph.events.get(f.eventId)?.participants?.includes(npcId));
             if(matches.some(f=>Number.isInteger(graph.events.get(f.eventId)?.segmentIndex))&&(!existing||matches.length>1)) {
+                note(null,'未写入','匹配多个分段或无法确定参与者');
                 result.rejected++;continue;
             }
             if(existing) {
-                if(known.has(existing.id)){result.duplicates++;continue;}
+                if(known.has(existing.id)){note(existing.id,'已保留','已有该条记忆',false);result.duplicates++;continue;}
                 const required=existing.requiresAbilities||[];
-                if(required.some(a=>!availableSkills(graph.npcs.get(npcId),floor).includes(a))||((existing.subtle||required.length)&&!m.noticedCue)){result.rejected++;continue;}
-                if(graph.grantKnowledge({npcId,factId:existing.id,sourceType:m.sourceType,learnedAtMsg:floor,noticedCue:m.noticedCue})) {result.reused++;addKnown(floor,m.content);}
-                else result.rejected++;
+                if(required.some(a=>!availableSkills(graph.npcs.get(npcId),floor).includes(a))||((existing.subtle||required.length)&&!m.noticedCue)){
+                    note(existing.id,'未写入','未满足原事实的能力或观察线索要求');result.rejected++;continue;
+                }
+                const outcome={};
+                if(graph.grantKnowledge({npcId,factId:existing.id,sourceType:m.sourceType,learnedAtMsg:floor,noticedCue:m.noticedCue},null,outcome)) {
+                    note(existing.id,'已补齐','已为原事实补授知情',false);
+                    result.reused++;addKnown(floor,m.content,existing.id);
+                } else {note(existing.id,'未写入',outcome.reason);result.rejected++;}
                 continue;
             }
             let id;
@@ -219,13 +253,17 @@ export async function applyNpcRepair(graph,npcId,decoded,initialProfile=graph.ge
 
             const fact={id,messageId:floor,content:m.content,entities:[npcId],keywords:[],anchor:m.quote,subtle:m.sourceType==='HEARSAY'?false:m.subtle,requiresAbilities:m.sourceType==='HEARSAY'?[]:m.requiresAbilities,isSecret:m.sourceType==='HEARSAY'?false:m.isSecret};
             const grant={npcId,factId:id,sourceType:m.sourceType,sourceNpc:m.sourceNpc,distortedContent:m.heard,learnedAtMsg:floor,noticedCue:m.noticedCue,confidence:m.sourceType==='HEARSAY'?0.65:(source.refs.length>1?0.75:1)};
-            const refused=await graph.ingestEvent({event,facts:[fact],epistemicGrants:[grant]},{skipEmbedding:true});
+            let denial;
+            const refused=await graph.ingestEvent({event,facts:[fact],epistemicGrants:[grant]},
+                {skipEmbedding:true,onGrantDecision:(_,reason)=>{denial=reason;}});
             if(refused.length||!known.has(id)) {
+                note(null,'未写入',denial || '未形成有效授权，已丢弃本次候选');
                 graph.removeFact(id);
                 if(![...graph.facts.values()].some(f=>f.eventId===eventId))graph.events.delete(eventId);
                 result.rejected++;continue;
             }
-            addKnown(floor,m.content);result.added++;
+            note(id,'已写入','新增事实和角色记忆',false);
+            addKnown(floor,m.content,id);result.added++;
         }
         if (prose && !source.book && source.refs.length===1) {
             const updated=graph.applyStoryProfiles({

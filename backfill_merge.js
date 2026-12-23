@@ -68,7 +68,7 @@ function sameRetryClaim(prior,next,passage,source,unassigned) {
 // Retry IDs reflect response order, not fact identity. Prefer an exact
 // fact on the same source/branch, and never replace previous facts or edges
 // simply because the extractor omitted them on a later pass.
-export function mergeBackfillItem(graph, item, chat = null, sourceText = '') {
+export function mergeBackfillItem(graph, item, chat = null, sourceText = '', {remap=new Map(),onSkip}={}) {
     let { event } = item;
     const receipt = event.backfill;
     const prior = graph.events.get(event.id);
@@ -119,7 +119,7 @@ export function mergeBackfillItem(graph, item, chat = null, sourceText = '') {
                 priorRanges.set(id,[start,end]);
         }
     }
-    const remap = new Map(), facts = [], reserved = new Set(), blocked = new Set();
+    const facts = [], reserved = new Set(), blocked = new Set();
     for (const [index,incoming] of item.facts.entries()) {
         const content = text(incoming.content);
         const candidates = candidatesFor(incoming.messageId ?? event.messageId);
@@ -154,6 +154,7 @@ export function mergeBackfillItem(graph, item, chat = null, sourceText = '') {
             // times or locations. The summary cannot choose a witness for us.
             for (const f of matches) if (f.eventId !== event.id) event = shareBackfillFact(event, f.id);
             blocked.add(incoming.id);
+            onSkip?.({factId:incoming.id},'多楼或多个分段重复，无法定位唯一事件');
             continue;
         }
         const compatible = matches.find(fact => {
@@ -200,7 +201,10 @@ export function mergeBackfillItem(graph, item, chat = null, sourceText = '') {
     const forgottenByNpc = new Map();
     const incomingById = new Map(item.facts.map(f => [f.id, f]));
     for (const grant of item.epistemicGrants) {
-        if (blocked.has(grant.factId) || grant.basisFactIds?.some(id => blocked.has(id))) continue;
+        if (blocked.has(grant.factId) || grant.basisFactIds?.some(id => blocked.has(id))) {
+            onSkip?.(grant,'原事实或推断依据存在冲突、保护或多处匹配');
+            continue;
+        }
         const factId = remap.get(grant.factId);
         const existingFact = graph.facts.get(factId);
         const owner = graph.events.get(existingFact?.eventId);
@@ -210,12 +214,20 @@ export function mergeBackfillItem(graph, item, chat = null, sourceText = '') {
             ...(graph.messagePresence?.get(grant.learnedAtMsg ?? event.messageId) || []),
         ] });
         const existing = graph.knowledgeEdges.get(npcId)?.get(factId);
-        if (existingFact?.authorRevoked?.includes(npcId) || (existing && (existing.forgotten || existing.manual || existing.confidence !== 0))) continue;
+        if (existingFact?.authorRevoked?.includes(npcId) || (existing && (existing.forgotten || existing.manual || existing.confidence !== 0))) {
+            const revoked=existingFact?.authorRevoked?.includes(npcId);
+            onSkip?.({...grant,npcId},revoked ? '人工撤权，不自动恢复' : existing.forgotten ?
+                '已遗忘，不自动恢复' : existing.manual ? '保留人工授权' : '已有同一条记忆，不重复写入',!revoked && !existing?.forgotten);
+            continue;
+        }
         if (!forgottenByNpc.has(npcId)) forgottenByNpc.set(npcId, forgottenPassages(graph, npcId));
         const forgotten = forgottenByNpc.get(npcId);
         const incoming = incomingById.get(grant.factId);
         if (forgotten(receipt, incoming.content, incoming.messageId) ||
-            forgotten(receipt, grant.distortedContent, grant.learnedAtMsg)) continue;
+            forgotten(receipt, grant.distortedContent, grant.learnedAtMsg)) {
+            onSkip?.({...grant,npcId},'同源记忆已遗忘，不自动恢复');
+            continue;
+        }
         epistemicGrants.push({ ...grant, factId,
             ...(directScene && { sceneId: owner.id, segmentIndex: existingFact.segmentIndex ?? owner.segmentIndex }),
             basisFactIds: (grant.basisFactIds || []).map(id => remap.get(id) || id) });

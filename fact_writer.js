@@ -298,9 +298,17 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
     // An explicit tracked roster separates scene extras from memory owners.
     const refused = [];
     const grants = epistemicGrants.filter(g => {
-        if (!g || graph.findExcludedNpc(g.npcId) ||
-            (explicitTracking && !graph.npcs.has(graph.resolveNpcId(g.npcId,{contextNpcs:expandedParticipants})))) return false;
+        if (!g) return false;
+        if (graph.findExcludedNpc(g.npcId)) {
+            options.onGrantDecision?.(g,'角色已被排除');
+            return false;
+        }
+        if (explicitTracking && !graph.npcs.has(graph.resolveNpcId(g.npcId,{contextNpcs:expandedParticipants}))) {
+            options.onGrantDecision?.(g,'按追踪名单建档后仍未识别该角色');
+            return false;
+        }
         if (options.identityProse != null && !canObserveIdentity(graph,g,eventRecord.id)) {
+            options.onGrantDecision?.(g,'身份信息缺少该角色可见的依据');
             refused.push(g);
             return false;
         }
@@ -319,12 +327,12 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
     if (scenes.length) {
         for (const [index, scene] of scenes.entries()) {
             const local = grants.filter(g => g.segmentIndex === index);
-            refused.push(...graph.applyGrants(local.map(g => ({ ...g, learnedAtMsg: event.messageId, sceneId: scene.id }))));
+            refused.push(...graph.applyGrants(local.map(g => ({ ...g, learnedAtMsg: event.messageId, sceneId: scene.id })),options.onGrantDecision));
             // A later observation cannot authorize an earlier TELL, but a
             // successful TELL can supply evidence for the next segment.
             options.afterSegment?.(index, scene);
         }
         return refused;
     }
-    return refused.concat(graph.applyGrants(grants.map(g => ({ learnedAtMsg: eventRecord.messageId, ...g }))));
+    return refused.concat(graph.applyGrants(grants.map(g => ({ learnedAtMsg: eventRecord.messageId, ...g })),options.onGrantDecision));
 }

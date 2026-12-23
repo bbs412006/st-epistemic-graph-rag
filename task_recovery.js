@@ -9,6 +9,7 @@ import { backgroundSuspended, rubyBusy } from './turn_lifecycle.js';
 import { floorStamp, rowData } from './floor_source.js';
 import { GRAPH_BLOCKS_RE, detectTransAmPresence } from './transam_bridge.js';
 import { refreshMemoryPanel } from './memory_panel.js';
+import { appendWriteAudit, createWriteAudit } from './write_audit.js';
 
 export function cachePart(key,value) {
     if (buildState.fragmentCache.size>=48) buildState.fragmentCache.delete(buildState.fragmentCache.keys().next().value);
@@ -233,9 +234,11 @@ export function recordSilentFailure(source, reason, diagnostics, job={}, error={
         code==='saveFailed'?'优先重试本地保存':'自动重试已停止，请按需手动处理';
     diagnostics=[diagnostics || reason,action].join('\n');
     scheduleRecovery();
+    const writeAudit=createWriteAudit();
+    appendWriteAudit(writeAudit,job.writeAudit,'本次建图未确认保存');
     if (!job.partial) recordMemoryOp(chatId, {
         opType:'ingest_failed', floor, title:floor === 0 ? '开场白建图失败' : '后台建图失败',
-        summary:reason, stats:{diagnostics:diagnostics || reason}
+        summary:reason, stats:{diagnostics:diagnostics || reason,...(writeAudit.rows.length && {writeAudit})}
     });
 
     refreshMemoryPanel();

@@ -1,4 +1,5 @@
 // Haro runtime · Source-checked lore and NPC chapter tasks.
+import { createWriteAudit, grantDecisionLogger } from './write_audit.js';
 import { analysisRoute, currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';
 import { archiveState, buildState, storeState, uiHooks } from './runtime_state.js';
 import { graph } from './runtime_session.js';
@@ -716,11 +717,12 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
         }
         if (upd.preservedFields?.length) traceFlow('protected',floorIndex,{fields:upd.preservedFields.length});
         let retriedGranted = 0;
+        const writeAudit=createWriteAudit('世界书建档');
         // 修复 #18：若世界书为首秀角色补入了新专长，且登场楼指纹未变（或仅脚本元信息改写），立即重审首秀楼因缺少专长而被拒的授权
         if (upd.addedAbilities?.length > 0 && Array.isArray(pendingRefusedGrants) && pendingRefusedGrants.length > 0) {
             const forThisNpc = pendingRefusedGrants.filter(g => g && graph.resolveNpcId(g.npcId) === resolved);
             if (forThisNpc.length > 0) {
-                const stillRefused = graph.applyGrants(forThisNpc);
+                const stillRefused = graph.applyGrants(forThisNpc,grantDecisionLogger(writeAudit,graph,floorIndex,'专长复核',true));
                 retriedGranted = Math.max(0, forThisNpc.length - stillRefused.length);
                 const turn = realtimeEventAt(graph, floorIndex);
                 if (turn && (turn.refusedGrantCount || turn.rejectedPairs?.length || turn.reviewPending) &&
@@ -766,6 +768,7 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
                 opType: 'npc_profile',
                 floor: Number.isInteger(floorIndex) ? floorIndex : undefined,
                 title: `世界书角色建档 · ${resolved}`,
+                ...(writeAudit.rows.length && {stats:{writeAudit}}),
                 summary: fromCardOnly
                     ? `已从角色卡设定对齐「${resolved}」的基础档案（本地提取）`
                     : `已从 ${match.matched.length} 条角色世界书对齐「${resolved}」的固有属性骨架${canUseSubApi ? '' : '（本地提取）'}${retriedGranted > 0 ? ` · 补授首秀专长记忆 ${retriedGranted} 条` : ''}`
@@ -867,6 +870,9 @@ export async function supplementBackfillProfiles(target,ctx,{signal,check,setPro
     if (signal?.aborted) return stats;
     check();
     stats.incomplete=Boolean(entries.incomplete);
+    stats.loreRead=Boolean(entries.bookRead);
+    stats.loreEntries=entries.length;
+    const matchedLore=new Set();
     const loreUserName = String(ctx?.name1 || '').trim();
     const loreCharName = loreCharNameFor(ctx);
     const inRoster=new Set(roster.map(p=>p.id));
@@ -877,12 +883,14 @@ export async function supplementBackfillProfiles(target,ctx,{signal,check,setPro
         const added=applyLocalLoreToNpc(target,ctx,id,entries,{floor:null,originEvent:null,recordRevision:false,allowAbilities:true});
         stats.local+=added;
         const match=matchLoreEntriesForNpc(entries,npc.name,npc.aliases||[],{matchNames:true,userName:loreUserName,charName:loreCharName});
+        if (match.matched.length) matchedLore.add(id);
         const settings=profileSettingSources(ctx,npc.name,match);
         if (settings.length) {
             settingOnly.push({id,name:npc.name,first:null,originEvent:null,samples:[],settings});
         }
     }
     const allPeople=[...roster,...settingOnly];
+    stats.loreMatched=matchedLore.size;
     stats.checked=allPeople.length;
     stats.unmatched=Math.max(0,(roster.unmatched||0)-settingOnly.length);
     if (!allPeople.length || signal?.aborted) return stats;
@@ -891,6 +899,7 @@ export async function supplementBackfillProfiles(target,ctx,{signal,check,setPro
         const {id,name,first:floor,originEvent}=person;
         const npc=target.npcs.get(id);
         const match=matchLoreEntriesForNpc(entries,name,npc?.aliases||[],{matchNames:true,userName:loreUserName,charName:loreCharName});
+        if (match.matched.length) matchedLore.add(id);
         if (inRoster.has(id)) {
             stats.local+=applyLocalLoreToNpc(target,ctx,id,entries,{floor,originEvent,allowAbilities:true});
         }
@@ -898,6 +907,7 @@ export async function supplementBackfillProfiles(target,ctx,{signal,check,setPro
         const plan=profileReviewPlan(target,person,settings,route);
         if (plan) plans.push(plan);
     }
+    stats.loreMatched=matchedLore.size;
     const batches=profileBatches(plans);
     const s=getSettings();
     const {kind,config}=analysisProvider(s);

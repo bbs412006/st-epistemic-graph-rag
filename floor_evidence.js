@@ -1,6 +1,7 @@
 // A matching source stamp proves identity, never that a memory is usable.
 // Read live evidence so withdrawal, forgetting, edits and swipe changes are immediate.
 import { sceneOnly } from './fact_policy.js';
+import { unclaimedAction } from './grant_review.js';
 import { deniedWitnessInSource, surfaceWitnessInSource } from './npc_evidence.js';
 
 export function validHolder(graph, id, owner, edge) {
@@ -90,7 +91,7 @@ function knownFact(graph, id, holders) {
 }
 
 export function evidenceAtFloor(graph, floor, known = null, details = false) {
-    let facts=0, held=0, profiles=0, world=0, unresolved=0, secret=0, refused=0;
+    let facts=0, held=0, profiles=0, world=0, unresolved=0, secret=0, refused=0, missingActor=false;
     const seen=new Set(), owners=new Set();
     for (const id of graph.factsByFloor?.get(floor) || []) {
         const f=graph.facts.get(id), e=graph.events.get(f?.eventId);
@@ -115,12 +116,13 @@ export function evidenceAtFloor(graph, floor, known = null, details = false) {
         else {
             unresolved++;
             if (f.isSecret || f.narrative || f.evidenceIssue) secret++;
+            else if (!missingActor && unclaimedAction(graph,e,f)) missingActor=true;
         }
     }
     // Negative evidence ("X wasn't there") and atmospheric details in a
     // mixed scene need no invented holder. A missing secret cannot be masked
     // by a separate public fact with a valid grant.
-    const gap = !!(refused || secret || (unresolved && !held));
+    const gap = !!(refused || secret || missingActor || (unresolved && !held));
     return {facts,held,profiles,world,unresolved,refused,gap,...(details && {owners:[...owners]}),
         preserve:gap || !!(facts && !held), reason:refused?'grantRejected':secret?'missingEvidence':gap?'noHolder':''};
 }

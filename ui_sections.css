@@ -398,6 +398,24 @@
     font:400 12px/1.65 var(--egm-sans); font-variant-numeric:tabular-nums;
 }
 #eg-memory-panel [data-stage="diagnostic"] > pre::first-line { color:var(--egm-ink); font-weight:600 }
+#eg-memory-panel .egm-write-details {
+    min-width:0; margin-top:6px; overflow-wrap:anywhere; font:400 12px/1.55 var(--egm-sans);
+    font-variant-numeric:tabular-nums; color:var(--egm-sub);
+}
+#eg-memory-panel .egm-write-tools { display:flex; gap:6px; flex-wrap:wrap; padding-block:4px }
+#eg-memory-panel .egm-write-tools button { margin:0 }
+#eg-memory-panel .egm-write-help { color:var(--egm-muted); font-size:11.5px }
+#eg-memory-panel .egm-write-list { -webkit-user-select:text; user-select:text }
+#eg-memory-panel .egm-write-item { padding:7px 0; color:var(--egm-ink) }
+#eg-memory-panel .egm-write-item + .egm-write-item { border-top:1px solid var(--egm-line) }
+#eg-memory-panel .egm-write-item strong { color:var(--egm-accent); font-weight:600 }
+#eg-memory-panel .egm-write-line {
+    --result-color:var(--egm-accent); margin-top:5px; padding-inline-start:8px;
+    border-inline-start:2px solid var(--result-color); color:var(--egm-sub);
+}
+#eg-memory-panel .egm-write-line.is-warn { --result-color:var(--egm-warn) }
+#eg-memory-panel .egm-write-line b { color:var(--result-color); font-weight:600; margin-inline-end:3px }
+#eg-memory-panel .egm-write-line > span { display:block; color:var(--egm-muted); font-size:11.5px }
 
 /* Backfill */
 #eg-memory-panel [data-tabpanel="backfill"] .egm-tab-title { margin:0 }

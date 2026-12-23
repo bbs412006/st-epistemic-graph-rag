@@ -1,5 +1,7 @@
 import { hasIdentityEvidence } from './character_identity.js';
+import { appendWriteAudit, auditFactOwners, auditWrite, createWriteAudit, grantDecisionLogger } from './write_audit.js';
 import { completeEncounter } from './story_roles.js';
+import { completePlayerEvidence, secondPersonId } from './grant_review.js';
 import { routeSceneFacts } from './fact_policy.js';
 import { previousStorage } from './turn_proofs.js';
 import { explicitLie, soloAction } from './action_evidence.js';
@@ -51,6 +53,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     const asPersona = name => targetGraph.resolvePersonaId?.(name, messageId);
     const normalizeRoleName = name => {
         if (typeof name !== 'string' || !name.trim()) return '';
+        if (secondPersonId(name)) return protagonistId || '';
         const persona = asPersona(name);
         if (persona) return persona;
         return reservedPersonaId(targetGraph, name) ? '' : name.trim();
@@ -63,9 +66,10 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     if (!options.segments && !options.operations?.length && !options.truncated && !options.partialDelta &&
         options.sourceText && Array.isArray(payload.facts)) {
         const body=single?.evidence ?? turnEvidence(options.sourceText,messageId).prose;
-        const completed=completeEncounter(targetGraph,payload,body,{cardTitle:looksLikeCardTitleLabel(options.cardTitle)?options.cardTitle:''});
+        const withPlayer=completePlayerEvidence(targetGraph,payload,body,messageId);
+        const completed=completeEncounter(targetGraph,withPlayer,body,{cardTitle:looksLikeCardTitleLabel(options.cardTitle)?options.cardTitle:''});
         if (completed!==payload) {
-            localSupplement=completed.facts.length>payload.facts.length || completed.grants.length>originalGrants;
+            localSupplement=withPlayer!==payload || completed.facts.length>payload.facts.length || completed.grants.length>originalGrants;
             payload=completed;
             if (single) options={...options,personaParts:[{...single,payload}]};
         }
@@ -391,6 +395,14 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     }
 
     const beforeNpcs = new Set(targetGraph.npcs.keys());
+    const audit=options.report && (options.report.writeAudit ??= createWriteAudit());
+    const localPairs=new Set((Array.isArray(payload.grants) ? payload.grants.slice(originalGrants) : []).map(g=>
+        JSON.stringify([idMap.get(String(g?.factId)) || g?.factId,normalizeRoleName(g?.npcId)])));
+    // Short ids become available only after ingest. Buffer graph decisions
+    // so the earlier quote checks still appear before any local recovery.
+    const decisions=audit && createWriteAudit(audit.origin);
+    const logGrant=grantDecisionLogger(decisions,targetGraph,messageId);
+    const logLocal=grantDecisionLogger(decisions,targetGraph,messageId,'本地补认',true);
     const identityProse = options.personaParts?.length > 1
         ? options.personaParts.map(part=>part.evidence || '') : single?.evidence ?? turnEvidence(sourceText,messageId).prose;
     const refused = await targetGraph.ingestEvent({
@@ -423,6 +435,10 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         epistemicGrants: cleanedGrants
     }, {
         identityProse,
+        onGrantDecision:audit ? (g,reason,info)=>{
+            const handle=localPairs.has(JSON.stringify([g.factId,g.npcId])) ? logLocal : logGrant;
+            handle(g,reason,info);
+        } : undefined,
         segments: segments?.map(s => ({
             ...s,
             participants: [...new Set(s.participants.map(normalizeRoleName).filter(p => p && !isFilteredCardTitle(p)))]
@@ -512,10 +528,31 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         });
     }
     if (profileProse && normalizedFacts.length && !options.partialDelta && !segments?.length) {
-        const local=targetGraph.reconcileAttribution(() => profileProse, { floor: messageId, audit: false });
+        const local=targetGraph.reconcileAttribution(() => profileProse, { floor: messageId, audit: false, onRepair:logLocal });
         if (local.repaired && options.report) options.report.addedGrants=(options.report.addedGrants||0)+local.repaired;
     }
     if (options.report && typeof options.report === 'object') {
+        if (routed) {
+            const kept=new Set(rawFacts);
+            for (const f of original.facts) if (!kept.has(f)) {
+                auditWrite(audit,targetGraph,messageId,{factId:f?.id},'事实筛选','已略过',
+                    '仅作场景或在场约束，不单独建记忆',false,{local:true});
+            }
+        }
+        for (const [i,g] of rawGrants.entries()) {
+            const ref=String(g?.factId ?? '').trim();
+            const issue=conflicts.get(i)?.issue || (!normalizeRoleName(g?.npcId) ? '获知者缺失或无法绑定本楼角色' :
+                hasRealOtherNpc && isFilteredCardTitle(g.npcId) ? '群像卡标题不作为角色' : '');
+            if (!issue) continue;
+            const factId=idMap.get(ref) || targetGraph.resolveFactRef(ref)?.id;
+            auditWrite(audit,targetGraph,messageId,{factId:factId || ref,npcId:g?.npcId,sourceType:g?.sourceType,sourceNpc:g?.sourceNpc},
+                '引文核验','未写入',issue,true,{local:!factId});
+        }
+        if (payload.grants !== undefined && !Array.isArray(payload.grants)) {
+            auditWrite(audit,targetGraph,messageId,null,'授权解析','未写入','返回的 grants 不是数组');
+        }
+        appendWriteAudit(audit,decisions);
+        auditFactOwners(audit,targetGraph,normalizedFacts.map(f=>f.id),messageId);
         const unbound=(options.personaParts || [{payload}]).reduce((sum,p)=>sum+(Number.isSafeInteger(p.payload?.unboundThreads)?p.payload.unboundThreads:0),0);
         if (unbound>0) options.report.unboundThreads=unbound;
         if (payload.grants?.length>originalGrants) options.report.directProofs=payload.grants.length-originalGrants;

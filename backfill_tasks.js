@@ -22,6 +22,8 @@ import { readBackfillBook, inspectBackfillSources } from './backfill_inspection.
 import { stageBackfill } from './backfill_stage.js';
 import { applyLocalLoreToNpc, loadSharedLoreEntries, supplementBackfillProfiles } from './profile_tasks.js';
 import { createBackfillRequests } from './backfill_requests.js';
+import { supplementBackfillKnowledge } from './backfill_grants.js';
+import { appendWriteAudit, auditWrite, createWriteAudit, grantDecisionLogger, writeSourceLabel } from './write_audit.js';
 
 export function stopMemoryJob() {
     if (!archiveState.backfillJob) return;
@@ -64,6 +66,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
     const expectedBinding = bindingSnapshot(ctx);
     const bookName = summaryBook(ctx);
     const onlyBook = mode === 'book';
+    const operation=approved ? '候选正文补提' : onlyBook ? '总结世界书回填' : smart ? '智能补缺' : '三红联动回填';
     const s = getSettings();
     if (!approved && mode !== 'transam_gaps') {
         s.backfillMode = onlyBook ? 'book' : 'gap';
@@ -108,10 +111,28 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 index,obsolete:new Set(),regroup:false,storyFilter};
         }
         const state = inspectBackfillSources(liveCtx, bookName, book, mode, graph, attemptedKeys);
+        grantFloors=state.grantFloors;
         archiveState.lastBackfillDiagnostics = state.diagnostics;
         return state;
     }
     let completed = 0;
+    const writeAudit=createWriteAudit();
+    let pendingAudit=null;
+    // A detached batch is provisional until saveBackfill returns. Do not
+    // mark a rejected snapshot as saved, or lose previous successful batches.
+    function auditStats(rollback='') {
+        if (pendingAudit) appendWriteAudit(writeAudit,pendingAudit,rollback);
+        pendingAudit=null;
+        return writeAudit.rows.length ? {writeAudit} : {};
+    }
+    function auditSkipped(diagnostics) {
+        const labels={unclosed_plan:'计划标签未闭合，已保留原文',include_miss:'未命中正文包含规则',
+            include_empty:'命中包含规则但正文为空',exclude_empty:'排除后为空',excluded_empty:'排除后为空',
+            empty_after_default_strip:'清理后为空'};
+        for (const {floor,status} of diagnostics?.skippedFloors || []) {
+            auditWrite(writeAudit,null,floor,null,'正文提取','已跳过',labels[status] || '未找到有效正文');
+        }
+    }
     let lastPlannedCount = 0;
     let lastHeadKey = '';
     let stagnantHeadCount = 0;
@@ -140,13 +161,14 @@ export async function startBackfill(mode = 'gap', approved = null) {
             }
         }
     };
-    let profileReview;
+    let profileReview,grantReview,grantFloors=new Set();
     const sharedLore = { promise: null, books: [] };
     let skippedRefusedCount = 0, profileUpdatedCount = 0, restoredGrants = 0, writtenGrantsCount = 0;
     const collectBackfillCandidateNpcs = items => {
         const names = [];
         for (const item of items || []) {
             for (const n of item?.event?.participants || []) if (typeof n === 'string' && n.trim()) names.push(n.trim());
+            for (const n of item?.event?.earlierParticipants || []) if (typeof n === 'string' && n.trim()) names.push(n.trim());
             for (const n of item?.event?.trackedNpcs || []) if (typeof n === 'string' && n.trim()) names.push(n.trim());
             for (const g of item?.epistemicGrants || []) if (typeof g?.npcId === 'string' && g.npcId.trim()) names.push(g.npcId.trim());
             for (const p of Array.isArray(item?.profilePatches) ? item.profilePatches : []) {
@@ -156,7 +178,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
         }
         return [...new Set(names)];
     };
-    const requests = createBackfillRequests(ctx,s,{controller,active,abortErr,setProgress,approved});
+    const requests = createBackfillRequests(ctx,s,{controller,active,abortErr,setProgress,approved,sharedLore});
     const job = beginManualJob('backfill',{ stop: false, chatId, controller });
     try {
         traceFlow('backfill',-1);
@@ -174,7 +196,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
                     throw Error('来源已变化，请重新回填');
                 }
                 replacementPlan = signature;
-                replacementBatch ||= captureBackfillBatch(getContext(),active);
+                replacementBatch ||= captureBackfillBatch(getContext(),active,{profiles:getSettings().autoSeedProfileFromLore!==false});
             }
             const eligible = sources.filter(s =>
                 !skippedKeys.has(backfillAttemptId(s)) &&
@@ -187,19 +209,38 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 if (!approved && !sources.length && completed === 0 && !graph.facts.size && !hasOtherNpc && !onlyBook && archiveState.lastBackfillDiagnostics?.skippedFloors?.length) {
                     const liveSettings = getSettings();
                     const tailReserve = Number(liveSettings.recentWindowSize) || 16;
-                    setProgress(formatEmptySmartBackfillMessage({ tailReserve, diagnostics: archiveState.lastBackfillDiagnostics }));
+                    const summary=formatEmptySmartBackfillMessage({ tailReserve, diagnostics: archiveState.lastBackfillDiagnostics });
+                    setProgress(summary);
+                    auditSkipped(archiveState.lastBackfillDiagnostics);
+                    recordMemoryOp(chatId,{opType:'backfill',title:'回填无可用正文',summary,stats:{mode,completed,...auditStats()}});
                     return { succeeded: true, aborted: false, completed: 0, noFactsCount: 0, emptyCount: 0, partialCount: 0, skippedRefusedCount: 0, remainingSources: 0 };
                 }
                 break;
             }
-            const checkpoint = replacementBatch || captureBackfillBatch(getContext(),active);
+            const seedLore=getSettings().autoSeedProfileFromLore!==false;
+            const checkpoint = replacementBatch || captureBackfillBatch(getContext(),active,{profiles:seedLore});
             let decoded = [];
             let activeBatch = batch;
             if (batch.length) {
+                // Resolve bound character books before validating aliases or
+                // abilities. No lore text is sent to the extraction model.
+                if (seedLore) {
+                    sharedLore.entries=await loadSharedLoreEntries(getContext(), {
+                        shared:sharedLore,watchLore:checkpoint.watchLore,signal:controller?.signal
+                    });
+                    if (!active()) break;
+                    checkpoint.check();
+                }
                 const result = await requests.extract(batch,completed,eligible.length,checkpoint.check);
                 activeBatch = result.activeBatch;
                 const {attemptRes,lastErr} = result;
                 if (lastErr) {
+                    if (lastErr.writeAudit) appendWriteAudit(writeAudit,lastErr.writeAudit);
+                    else for (const src of activeBatch) {
+                        const why=lastErr.code==='MODEL_REFUSAL' ? '建图模型拒答' :
+                            Number.isInteger(lastErr.status) ? '接口返回 HTTP '+lastErr.status : '提取请求或解码失败，见接口诊断';
+                        auditWrite(writeAudit,null,src.refs[0][0],null,'回填提取','未保存',why,true,{origin:writeSourceLabel(src)});
+                    }
                     if (!regroup && lastErr?.code === 'MODEL_REFUSAL' && getSettings().skipRefusedSources === true) {
                         for (const item of activeBatch) skippedKeys.add(backfillAttemptId(item));
                         skippedRefusedCount += activeBatch.length;
@@ -236,32 +277,22 @@ export async function startBackfill(mode = 'gap', approved = null) {
             if (!active()) break;
             const staged = await detachedBackfillGraph(checkpoint);
             let onNewNpcs = null;
-            if (getSettings().autoSeedProfileFromLore !== false) {
-                const candidates = collectBackfillCandidateNpcs(decoded);
-                const hasNew = candidates.some(name => {
-                    const resolved = staged.resolveNpcId(name);
-                    return !staged.npcs.has(resolved) &&
-                        !staged.findExcludedNpc(name) && !staged.isContextualAlias(name);
-                });
-                if (hasNew) {
-                    const loreEntries = await loadSharedLoreEntries(getContext(), {
-                        shared: sharedLore, watchLore: checkpoint.watchLore, signal: controller?.signal
-                    });
-                    if (!active()) break;
-                    onNewNpcs = (ids, floor, originEvent) => {
-                        let count = 0;
-                        for (const id of ids) {
-                            count += applyLocalLoreToNpc(staged, getContext(), id, loreEntries, {
-                                floor, originEvent, allowAbilities: true
-                            });
-                        }
-                        return count;
-                    };
-                }
+            if (seedLore && sharedLore.entries) {
+                onNewNpcs = (ids, floor, originEvent) => {
+                    let count = 0;
+                    for (const id of ids) {
+                        count += applyLocalLoreToNpc(staged, getContext(), id, sharedLore.entries, {
+                            floor, originEvent, allowAbilities: true
+                        });
+                    }
+                    return count;
+                };
             }
+            pendingAudit=createWriteAudit();
             const changes = await stageBackfill(staged,decoded,{
                 rows, sources:regroup ? replacementSources : new Map(activeBatch.map(src=>[src.key,src])),
-                obsolete,approved,autoCommitments:s.autoCommitments !== false,signal:controller?.signal,active,onNewNpcs
+                obsolete,approved,autoCommitments:s.autoCommitments !== false,signal:controller?.signal,active,onNewNpcs,
+                candidateNames:collectBackfillCandidateNpcs,writeAudit:pendingAudit
             });
             if (!changes) break;
             const {vectorIds,confirmed,partial,empty,quiet}=changes;
@@ -280,6 +311,8 @@ export async function startBackfill(mode = 'gap', approved = null) {
             staged.rebuildDerivedIndexes();
             updateCoverage(staged, verified, { chat: getContext().chat, storyFilter });
             await saveBackfill(checkpoint, staged);
+            appendWriteAudit(writeAudit,pendingAudit);
+            pendingAudit=null;
             if (pruneCoveredSilentFailures(graph, getContext(), chatId)) scheduleRecovery();
             for (const { event } of decoded) attemptedKeys.add(backfillAttemptId(verifiedByKey.get(event.id)));
             completed += confirmed;
@@ -305,18 +338,31 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 (getSettings().autoSeedProfileFromLore!==false && analysisRoute()===profileRoute));
             const checkpoint=captureBackfillBatch(getContext(),current,{profiles:enabled});
             const copy=await detachedBackfillGraph(checkpoint);
-            const repaired=repairSelectedRoles(copy,getContext());
+            pendingAudit=createWriteAudit('智能补缺');
+            const repaired=repairSelectedRoles(copy,getContext(),null,grantDecisionLogger(pendingAudit,copy,null,'本地复核',true));
+            grantReview=await supplementBackfillKnowledge(copy,getContext(),grantFloors,{
+                signal:controller?.signal,check:checkpoint.check,setProgress,audit:pendingAudit
+            });
             let updated=repaired.profiles;
-            if (enabled) {
+            if (enabled && active()) {
                 profileReview=await supplementBackfillProfiles(copy,getContext(),{
                     check:checkpoint.check,watchLore:checkpoint.watchLore,signal:controller?.signal,setProgress,route:profileRoute,shared:sharedLore
                 });
                 updated+=profileReview.local+profileReview.fields;
             }
-            if ((updated || repaired.grants) && active()) {
+            if ((updated || repaired.grants || grantReview.added || grantReview.settled) && active()) {
+                if (repaired.grants || grantReview.added) {
+                    updateCoverage(copy,[],{chat:getContext().chat,storyFilter:currentStoryFilter()});
+                }
                 await saveBackfill(checkpoint,copy);
+                appendWriteAudit(writeAudit,pendingAudit);
+                pendingAudit=null;
                 profileUpdatedCount+=updated;
-                restoredGrants+=repaired.grants;
+                restoredGrants+=repaired.grants+grantReview.added;
+                if (grantReview.settled) {
+                    completed+=grantReview.settled;
+                    partialCount=Math.max(0,partialCount-grantReview.settled);
+                }
             }
         }
         if (!job.stop && (!active() || epoch !== storeState.sessionEpoch) && samePreview() && route===buildRoute())
@@ -324,21 +370,24 @@ export async function startBackfill(mode = 'gap', approved = null) {
         if (!job.stop && !samePreview()) throw Error('预览来源已变化，已停止补提');
         if (!job.stop && route!==buildRoute()) throw Error('回填连接已变化，未继续发送或写入，请核对后重试');
         const finalSkipSummary = approved ? '' : formatBackfillSkipSummary(archiveState.lastBackfillDiagnostics);
+        if (finalSkipSummary) auditSkipped(archiveState.lastBackfillDiagnostics);
         const finalSkipSuffix = finalSkipSummary ? `（跳过：${finalSkipSummary}）` : '';
         if (job.stop) {
             setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');
             toast('已停止提取；已保存 ' + completed + ' 个来源，可恢复', 'info');
             recordMemoryOp(chatId, {
                 opType: 'backfill',
-                title: `老存档回填已停止（${mode}）`,
+                title: operation+'已停止',
                 summary: `已保存 ${completed} 个来源${skippedRefusedCount ? ` · 跳过拒答 ${skippedRefusedCount} 条` : ''}${finalSkipSuffix}`,
-                stats: { mode, completed, skippedRefusedCount, aborted: true }
+                stats: { mode, completed, skippedRefusedCount, aborted: true,...auditStats('回填已停止，本批未保存') }
             });
             return { succeeded: false, aborted: true, completed };
         }
         const details = [
             emptyCount && `无事实 ${emptyCount} 个`,
             partialCount && `未完整验证 ${partialCount} 个`,
+            grantReview?.failed && '知情核对未完成 '+grantReview.failed+' 批',
+            grantReview?.pending && '仍缺获知依据 '+grantReview.pending+' 条',
             profileReview?.failed && '角色档案分析未完成 '+profileReview.failed+' 批',
             skippedRefusedCount && `跳过拒答 ${skippedRefusedCount} 个`,
         ].filter(Boolean);
@@ -349,15 +398,18 @@ export async function startBackfill(mode = 'gap', approved = null) {
             .sort((a, b) => b[1] - a[1])
             .slice(0, 3)
             .map(([reason, cnt]) => `${reason}×${cnt}`);
-        const warningNote = partialCount && topWarningReasons.length
+        const warningNote = (partialCount || grantReview?.pending) && topWarningReasons.length
             ? `（主因：${topWarningReasons.join('、')}）`
             : '';
-        const summary = `已核验 ${completed + noFactsCount} 个来源` +
+        const summary = `完整核验 ${completed + noFactsCount} 个来源` +
             (noFactsCount ? `，其中 ${noFactsCount} 个确认无新增事实` : '') +
             (writtenGrantsCount ? ' · 写入角色记忆 '+writtenGrantsCount+' 条' : '') +
             (restoredGrants ? ' · 补回知情 '+restoredGrants+' 条' : '') +
+            (grantReview?.checked ? ' · 逐条核对知情 '+grantReview.checked+' 项' : '') +
             (profileUpdatedCount ? ' · 档案更新 '+profileUpdatedCount+' 项' : '') +
             profileNote +
+            (profileReview?.loreRead ? ' · 世界书可用条目 '+profileReview.loreEntries+' 条，匹配 '+profileReview.loreMatched+' 人' :
+                profileReview && !profileReview.incomplete ? ' · 未找到可读的设定世界书' : '') +
             (profileReview?.checked ? ' · 核对角色 '+profileReview.checked+' 人' : '') +
             (profileReview?.batches ? ' · 分析补档 '+profileReview.fields+' 项' : '') +
             (profileReview?.refused ? ' · 证据不符 '+profileReview.refused+' 项' : '') +
@@ -365,19 +417,22 @@ export async function startBackfill(mode = 'gap', approved = null) {
             (profileReview?.incomplete ? ' · 部分世界书未能读取' : '') +
             (details.length ? '，' + details.join('，') + warningNote + '，可再次补缺' : '');
         setProgress(onlyBook && !bookName ? '当前聊天没有绑定大总结世界书，可选择智能补缺' : '回填结束，' + summary);
-        if (completed || noFactsCount || details.length || profileUpdatedCount || restoredGrants || writtenGrantsCount || profileReview?.checked || profileReview?.unmatched) {
+        if (completed || noFactsCount || details.length || profileUpdatedCount || restoredGrants || writtenGrantsCount || profileReview?.checked || profileReview?.unmatched || writeAudit.rows.length || pendingAudit?.rows.length) {
             traceFlow('backfillDone',approved?.floor ?? -1,{sources:completed+noFactsCount,profiles:profileUpdatedCount,grants:writtenGrantsCount+restoredGrants,gaps:partialCount+skippedRefusedCount+emptyCount},
                 !!(partialCount+skippedRefusedCount+emptyCount),chatId);
             recordMemoryOp(chatId, {
                 opType: 'backfill',
-                title: approved ? '候选正文补提完成' : `老存档回填完成（${mode}）`,
+                title: operation+'完成',
                 ...(approved && {floor:approved.floor}),
                 summary: summary + finalSkipSuffix,
-                stats: { mode, completed, ...(writtenGrantsCount ? { writtenGrantsCount } : {}), profileUpdatedCount, restoredGrants, profileReview, noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), aborted: false }
+                stats: { mode, completed, ...(writtenGrantsCount ? { writtenGrantsCount } : {}), profileUpdatedCount, restoredGrants, profileReview, ...(grantReview?.checked && {grantReview}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), aborted: false,...auditStats('本批未提交') }
             });
         }
-        return { succeeded: true, aborted: false, completed, ...(writtenGrantsCount ? { writtenGrantsCount } : {}), ...(profileReview?.checked && {profileReview}), ...(profileUpdatedCount && {profileUpdatedCount}), ...(restoredGrants && {restoredGrants}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), remainingSources: lastPlannedCount };
+        return { succeeded: true, aborted: false, completed, ...(writtenGrantsCount ? { writtenGrantsCount } : {}), ...(profileReview?.checked && {profileReview}), ...(profileUpdatedCount && {profileUpdatedCount}), ...(restoredGrants && {restoredGrants}), ...(grantReview?.checked && {grantReview}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), remainingSources: lastPlannedCount };
     } catch (e) {
+        const why=job.stop ? '回填已停止，本批未保存' : '本批未确认保存，请核对来源和接口诊断';
+        recordMemoryOp(chatId,{opType:'backfill',title:operation+(job.stop ? '已停止' : '暂停'),
+            summary:'已核验 '+completed+' 个来源 · '+why,stats:{mode,completed,aborted:true,...auditStats(why)}});
         if (job.stop) {
             setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');
             toast('已停止提取；已保存 ' + completed + ' 个来源，可恢复', 'info');

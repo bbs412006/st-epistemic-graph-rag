@@ -1,5 +1,6 @@
 // Haro runtime · Reconcile edits, removed messages and selected swipes with graph history.
 import { reviseSelectedTurn } from './branch_revision.js';
+import { createWriteAudit, auditWrite, grantDecisionLogger } from './write_audit.js';
 import { extractQueryFloorText } from './story_filter.js';
 import { floorStamp, rowData } from './floor_source.js';
 import { buildState, floorState, panelState, promptState, storeState, uiHooks } from './runtime_state.js';
@@ -292,7 +293,7 @@ export function selectedRoleReader(chat, filter=currentStoryFilter()) {
     };
 }
 
-export function repairSelectedRoles(target,ctx,floor=null) {
+export function repairSelectedRoles(target,ctx,floor=null,onRepair) {
     const deleted=new Set();
     if (target._checkLegacyEncounters) {
         for (const op of memoryLogStore?.getLogs?.(ctx.chatId) || []) {
@@ -312,7 +313,7 @@ export function repairSelectedRoles(target,ctx,floor=null) {
         const kept=new Set(Array.from(target.factsByFloor.get(event.messageId)||[],id=>target.facts.get(id)?.content));
         return original.some(f=>!kept.has(f?.content));
     }
-    return target.repairStoryRoles(selectedRoleReader(ctx.chat),floor,removedClaim);
+    return target.repairStoryRoles(selectedRoleReader(ctx.chat),floor,removedClaim,onRepair);
 }
 
 export function reconcileAttributionInChat(ctx, floor = null) {
@@ -326,14 +327,17 @@ export function reconcileAttributionInChat(ctx, floor = null) {
         const id = op.title.slice('取消旁白背景 · '.length);
         if (!disabled.has(id)) disabled.set(id, op.summary);
     }
+    const writeAudit=createWriteAudit('旧档核验');
+    const onRepair=grantDecisionLogger(writeAudit,graph,floor,'本地补认',true);
     const result = graph.reconcileAttribution((idx, event) => {
         const row = ctx.chat[idx];
         if (!row || row.is_system || row.is_user || (event.swipe != null && event.swipe !== (row.swipe_id ?? 0))) return '';
         const expected = event.floorStamp || event.backfill?.refs?.find(ref => ref[0] === idx)?.[1];
         if (expected && expected !== floorStamp(row)) return '';
         return turnEvidence(rowData(row).text, idx, filter).prose;
-    }, { floor, disabled });
-    const roles=repairSelectedRoles(graph,ctx,floor);
+    }, { floor, disabled,onRepair,onCorrection:(claim,why)=>
+        auditWrite(writeAudit,graph,claim.learnedAtMsg,claim,'旧档核验','已撤销目击',why) });
+    const roles=repairSelectedRoles(graph,ctx,floor,onRepair);
     if (roles.pending) result.pending=roles.pending;
     if (roles.profiles) result.profiles=roles.profiles;
     result.repaired+=roles.grants;
@@ -348,6 +352,7 @@ export function reconcileAttributionInChat(ctx, floor = null) {
     if (!Object.values(result).some(Boolean)) return false;
     recordMemoryOp(ctx.chatId, {
         opType: 'narrator_bg', title: '本地核验事实归属',
+        ...(writeAudit.rows.length && {stats:{writeAudit}}),
         summary: '纠正目击 ' + result.corrected + ' 条 · 补回亲历 ' + result.repaired + ' 条 · 启用世界背景 ' + result.activated + ' 条' +
             (result.profiles ? ' · 补齐人物档案 ' + result.profiles + ' 项' : '') +
             (result.pending ? ' · 旧档漏记关键动作 ' + result.pending + ' 楼，保留原文待补缺' : '') +

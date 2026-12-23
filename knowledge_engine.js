@@ -78,13 +78,22 @@ export function forgetKnowledge(graph, npcId, factId, floor) {
     return true;
 }
 
-export function applyGrants(graph, grants) {
+export function applyGrants(graph, grants, onDecision) {
+    // A teller or inference basis may be accepted later in the same batch.
+    // Report only the final attempt, keeping the original boolean contract.
+    const outcomes=onDecision ? new Map() : null;
     let pending = grants;
     while (pending.length) {
-        const unresolved = pending.filter(grant => !graph.grantKnowledge(grant));
+        const unresolved = pending.filter(grant => {
+            if (!outcomes) return !graph.grantKnowledge(grant);
+            const outcome={};
+            outcomes.set(grant,outcome);
+            return !graph.grantKnowledge(grant,null,outcome);
+        });
         if (unresolved.length === pending.length) break;
         pending = unresolved;
     }
+    if (outcomes) for (const [grant,outcome] of outcomes) onDecision(grant,outcome.reason,outcome);
     return pending;
 }
 
@@ -107,7 +116,7 @@ export function grantKnowledge(graph, {
     segmentIndex = null,
     conflictRumor = null,
     remote = false
-}, expectedSource = null) {
+}, expectedSource = null, outcome = null) {
     const fact = graph.resolveFactRef(factId);
     const resolvedFactId = fact?.id;
     learnedAtMsg ??= fact?.messageId;
@@ -122,19 +131,24 @@ export function grantKnowledge(graph, {
     const resolvedNpc = graph.resolveNpcId(npcId, { contextNpcs: grantContextNpcs, floor: learnedAtMsg });
     const resolvedSourceNpc = sourceNpc ? graph.resolveNpcId(sourceNpc, { contextNpcs: grantContextNpcs, floor: learnedAtMsg }) : null;
 
-    if (!fact || !resolvedNpc || !Number.isFinite(learnedAtMsg) || fact.messageId > learnedAtMsg) return false;
-    if (graph.archivedNpcs.has(resolvedNpc)) return false;
+    if (outcome) Object.assign(outcome,{npcId:resolvedNpc,factId:resolvedFactId,sourceType});
+    function deny(reason) {
+        if (outcome) outcome.reason=reason;
+        return false;
+    }
+    if (!fact || !resolvedNpc || !Number.isFinite(learnedAtMsg) || fact.messageId > learnedAtMsg) return deny(!fact ? '引用的事实不存在' : !resolvedNpc ? '角色无法识别' : '知情楼层无效或早于事实');
+    if (graph.archivedNpcs.has(resolvedNpc)) return deny('角色已归档');
     // An author correction remains in force across replays and later TELLs.
-    if (fact.authorRevoked?.includes(resolvedNpc) || fact.identityQuote === false) return false;
+    if (fact.authorRevoked?.includes(resolvedNpc) || fact.identityQuote === false) return deny(fact.identityQuote===false ? '身份缺少原文证明' : '已人工撤销该角色的知情权');
     if (scene && Number.isInteger(scene.segmentIndex)) {
-        if (scene.messageId !== learnedAtMsg || !scene.participants.includes(resolvedNpc)) return false;
-        if (ev?.messageId === learnedAtMsg && fact.segmentIndex > segmentIndex) return false;
-        if (['ACTOR', 'WITNESS'].includes(sourceType) && fact.messageId === learnedAtMsg && ev !== scene) return false;
-        if (['HEARSAY','RUMOR_FALSE'].includes(sourceType) && !scene.participants.includes(resolvedSourceNpc)) return false;
+        if (scene.messageId !== learnedAtMsg || !scene.participants.includes(resolvedNpc)) return deny('获知楼层或所在分段不符');
+        if (ev?.messageId === learnedAtMsg && fact.segmentIndex > segmentIndex) return deny('不能提前知道后段的事实');
+        if (['ACTOR', 'WITNESS'].includes(sourceType) && fact.messageId === learnedAtMsg && ev !== scene) return deny('亲历或目击与事件不在同一分段');
+        if (['HEARSAY','RUMOR_FALSE'].includes(sourceType) && !scene.participants.includes(resolvedSourceNpc)) return deny('传话者未在该分段出场');
     }
     // 泛称或多人冲突别名在当前语境下无法唯一消歧时，拒绝建出「大叔」这类幽灵角色或错授他人
-    if (!graph.npcs.has(resolvedNpc) && graph.isContextualAlias(resolvedNpc)) return false;
-    if (!graph.ensureNpc(resolvedNpc)) return false;
+    if (!graph.npcs.has(resolvedNpc) && graph.isContextualAlias(resolvedNpc)) return deny('称谓无法唯一对应角色');
+    if (!graph.ensureNpc(resolvedNpc)) return deny('角色被排除或无法建档');
 
     const required = fact.requiresAbilities || [];
     const needsCue = Boolean(fact.subtle) || required.length > 0;
@@ -148,7 +162,7 @@ export function grantKnowledge(graph, {
     let verifiedSource;
     if (sourceType === 'ACTOR') {
         if (!isBackfill) {
-            if (learnedAtMsg !== fact.messageId) return false;
+            if (learnedAtMsg !== fact.messageId) return deny('亲历时间与事件楼层不符');
             if (!ev?.participants?.includes(resolvedNpc) && !inEarlierParticipants) {
                 const npcEntry = graph.npcs.get(resolvedNpc);
                 const surfaceForms = [
@@ -181,44 +195,44 @@ export function grantKnowledge(graph, {
                     if (inUserMsgPresent || hasCoPresentOther) isMultiSceneActor = true;
                 }
 
-                if (!((entityHit || contentHit) && isRemoteComm) && !isMultiSceneActor) return false;
+                if (!((entityHit || contentHit) && isRemoteComm) && !isMultiSceneActor) return deny('未核实当时在场或远程参与');
             }
         }
         if (fact.inferenceTarget && !required.every(a => availableSkills(graph.npcs.get(resolvedNpc),learnedAtMsg).includes(a))) {
-            return false;
+            return deny('事发时不具备所需能力');
         }
     } else if (sourceType === 'WITNESS') {
         const isPresentInTurn = Boolean(ev?.participants?.includes(resolvedNpc) || inEarlierParticipants);
         // Tracking a person in an inline or background response never
         // proves attendance. Backfill validates each original independently.
         if (!isBackfill && (ev?.deltaStamp || Array.isArray(ev?.trackedNpcs)) &&
-            learnedAtMsg === fact.messageId && !isPresentInTurn) return false;
-        if (!required.every(a => availableSkills(graph.npcs.get(resolvedNpc),learnedAtMsg).includes(a))) return false;
+            learnedAtMsg === fact.messageId && !isPresentInTurn) return deny('事件发生时不在场');
+        if (!required.every(a => availableSkills(graph.npcs.get(resolvedNpc),learnedAtMsg).includes(a))) return deny('事发时不具备所需能力');
         if (needsPresenceOrSource && !isBackfill) {
             if (learnedAtMsg === fact.messageId) {
-                if (!isPresentInTurn) return false;
+                if (!isPresentInTurn) return deny('缺少当时在场证明');
             } else {
                 const floorEv = Array.from(graph.events.values()).find(
                     e => !e.npcRepair && e.messageId === learnedAtMsg &&
                         (e.participants?.includes(resolvedNpc) || e.earlierParticipants?.includes(resolvedNpc))
                 );
-                if (!floorEv || typeof noticedCue !== 'string' || !noticedCue.trim()) return false;
+                if (!floorEv || typeof noticedCue !== 'string' || !noticedCue.trim()) return deny(!floorEv ? '获知时没有在场证明' : '获知时缺少观察线索');
             }
         }
-        if (needsCue && (typeof noticedCue !== 'string' || !noticedCue.trim())) return false;
+        if (needsCue && (typeof noticedCue !== 'string' || !noticedCue.trim())) return deny('隐蔽事实缺少观察线索');
     } else if (sourceType === 'HEARSAY' || sourceType === 'RUMOR_FALSE') {
         const source = graph.knowledgeEdges.get(resolvedSourceNpc)?.get(resolvedFactId);
         const srcEdge = graph._evidenceAt(resolvedSourceNpc, resolvedFactId, learnedAtMsg, expectedSource);
-        if (expectedSource && !srcEdge) return false;
+        if (expectedSource && !srcEdge) return deny('无法核实传话者当时掌握的版本');
         if (srcEdge && resolvedSourceNpc !== resolvedNpc) verifiedSource = sourceStamp(srcEdge);
         // A retelling can use only the version available at its own floor.
-        if (source && !srcEdge) return false;
+        if (source && !srcEdge) return deny('传话者当时未掌握该事实');
         if (srcEdge?.distortedContent && (typeof distortedContent !== 'string' ||
             !distortedContent.trim() || distortedContent.trim() === fact.content.trim())) {
             distortedContent = srcEdge.distortedContent;
         }
         if (needsPresenceOrSource) {
-            if (!resolvedSourceNpc || resolvedSourceNpc === resolvedNpc) return false;
+            if (!resolvedSourceNpc || resolvedSourceNpc === resolvedNpc) return deny('私密事实缺少独立传话者');
             const srcHasFact = srcEdge && (srcEdge.learnedAtMsg ?? fact.messageId) <= learnedAtMsg;
             if (!srcHasFact) {
                 if (sourceType === 'RUMOR_FALSE') {
@@ -234,21 +248,21 @@ export function grantKnowledge(graph, {
                         Array.from(graph.events.values()).some(
                             e => !e.npcRepair && e.messageId === learnedAtMsg && e.participants?.includes(resolvedSourceNpc)
                         );
-                    if (hasOriginalHolder || !srcPresent) return false;
+                    if (hasOriginalHolder || !srcPresent) return deny('无法核实谣言来源或在场情况');
                 } else {
-                    return false;
+                    return deny('传话者当时未掌握该私密事实');
                 }
             }
         }
     } else if (sourceType === 'INFERRED') {
-        if (!required.every(a => availableSkills(graph.npcs.get(resolvedNpc),learnedAtMsg).includes(a))) return false;
+        if (!required.every(a => availableSkills(graph.npcs.get(resolvedNpc),learnedAtMsg).includes(a))) return deny('推断时不具备所需能力');
         if (!resolvedBasisIds.length ||
             !resolvedBasisIds.every(id => id !== resolvedFactId && graph._evidenceAt(resolvedNpc, id, learnedAtMsg))) {
-            return false;
+            return deny('推断依据为空、自指或当时未知');
         }
         fact.inferenceTarget = true;
     } else {
-        return false;
+        return deny('不支持的获知方式');
     }
 
     const npcEdges = graph.knowledgeEdges.get(resolvedNpc);
@@ -266,6 +280,7 @@ export function grantKnowledge(graph, {
         ...(noticedCue && { noticedCue })
     });
     npcEdges.set(resolvedFactId, next);
+    if (outcome) outcome.existing=!!existing;
     if (existing && (existing.distortedContent !== next.distortedContent || existing.sourceType !== next.sourceType)) {
         graph.invalidateChaptersByFactIds(new Set([resolvedFactId]), resolvedNpc);
     }
@@ -290,7 +305,7 @@ export function propagateFact(graph, {
     currentMsgId = null,
     scene = null,
     remote = false
-}) {
+}, outcome=null) {
     const context = scene ? { contextNpcs: scene.participants } : null;
     const from = graph.resolveNpcId(fromNpcId, context);
     const to = graph.resolveNpcId(toNpcId, context);
@@ -298,16 +313,22 @@ export function propagateFact(graph, {
     const resolvedFactId = fact?.id ?? factId;
 
     const senderEdges = graph.knowledgeEdges.get(from);
+    if (outcome) Object.assign(outcome,{npcId:to,factId:resolvedFactId});
     if (!senderEdges || !senderEdges.has(resolvedFactId)) {
+        if (outcome) outcome.reason='传话者自身没有该条记忆';
         throw new Error(`违规传递：角色 [${from}] 自身并不知道事实 [${resolvedFactId}]，无法向 [${to}] 传递`);
     }
 
     const sender = graph._evidenceAt(from, resolvedFactId, learnedAtMsg ?? currentMsgId ?? Infinity);
-    if (!sender) return false;
+    if (!sender) {
+        if (outcome) outcome.reason='传话时没有可用的来源记忆';
+        return false;
+    }
     if (requireCoPresence && !remote) {
         const msgId = currentMsgId ?? learnedAtMsg;
         const present = scene ? new Set(scene.participants) : graph.messagePresence.get(msgId);
         if (!present || !present.has(from) || !present.has(to)) {
+            if (outcome) outcome.reason='传话双方未在同一场景中出现，且未指定远程传递';
             return false;
         }
     }
@@ -320,7 +341,7 @@ export function propagateFact(graph, {
         learnedAtMsg: learnedAtMsg ?? currentMsgId ?? sender.learnedAtMsg,
         confidence,
         distortedContent: partialOrDistortedText || sender.distortedContent
-    });
+    },null,outcome);
 }
 
 export function tell(graph, {

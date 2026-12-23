@@ -1,16 +1,19 @@
 import { remapRoleReferences } from './perspective_beliefs.js';
 import { completeEncounter, profileRows } from './story_roles.js';
+import { completePlayerEvidence, secondPersonId } from './grant_review.js';
 import { routeSceneFacts } from './fact_policy.js';
 // Decode one batch against its supplied evidence without publishing graph changes.
 import { includesQuote, findQuoteSpan } from './quote_match.js';
 import { hasManualHideMark, missingFoldedOriginal, floorStamp, rowData } from './floor_source.js';
 import { extractAssistantStoryText, stripTagBlocks, DEFAULT_ASSISTANT_NOISE_TAGS, readTransAmCalendar, commitmentAnchor } from './story_filter.js';
 import { extractJsonPayload } from './model_json.js';
-import { GROUP_TERMS, normalizeStoryTime } from './graph_primitives.js';
+import { GROUP_TERMS, isGenericTitleAlias, normalizeStoryTime } from './graph_primitives.js';
 import { rawPartProse, archiveEvidenceLocator, quoteMatches, sourcePersona, npcGrantVerifier, explicitlyUnheard } from './backfill_evidence.js';
 import { uniqueChineseGivenName } from './npc_evidence.js';
+import { indexedLoreNames } from './lore_profile_sync.js';
 import { normalizeNarrative } from './narrative_threads.js';
 import { reservedPersonaId } from './persona_identity.js';
+import { appendWriteAudit, auditWrite, createWriteAudit, writeSourceLabel } from './write_audit.js';
 
 function parseItemSourceIndex(item) {
     const rawIdx = item?.source ?? item?.sourceIndex ?? item?.index;
@@ -70,7 +73,7 @@ function decodeCommitmentChanges(item, evidenceFor, evidenceById, ids) {
     return out.sort((a,b) => a.floor - b.floor || posOf(a) - posOf(b));
 }
 
-export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, presetCalendar = false, chat = null, graph = null, storyFilter = null, approved = null } = {}) {
+export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, presetCalendar = false, chat = null, graph = null, storyFilter = null, approved = null, loreEntries } = {}) {
     let json = extractJsonPayload(raw);
     if (Array.isArray(json)) {
         json = { items: json };
@@ -112,6 +115,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
 
     let totalAttemptedFacts = 0;
     let totalValidFacts = 0;
+    const loreNames=indexedLoreNames(loreEntries);
     const decoded = targets.map(([s, i, item]) => {
         if (!item || typeof item !== 'object' || !Array.isArray(item.facts)) throw Error('来源格式错误，当前批未保存');
         if (item.grants != null && !Array.isArray(item.grants)) throw Error('来源格式错误，当前批未保存');
@@ -126,8 +130,21 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const rawBody=whole ? rawPartProse(s,rawRow,whole) : '';
         const profiles=rawBody ? profileRows(item.profilePatches)
             .filter(p=>typeof p.quote==='string' && p.quote.trim() && includesQuote(rawBody,p.quote)) : [];
-        if (graph && rawBody) item=completeEncounter(graph,item,rawBody,{backfill:true});
+        if (graph && rawBody) {
+            item=completePlayerEvidence(graph,item,rawBody,s.refs[0][0],{backfill:true});
+            item=completeEncounter(graph,item,rawBody,{backfill:true});
+        }
+        const initialFacts=item.facts;
         item = routeSceneFacts(item,s.text,{archive:true});
+        const audit=createWriteAudit(writeSourceLabel(s)), rejected=[];
+        const sourceEnd=Math.max(...s.refs.map(([n])=>n));
+        if (item.facts!==initialFacts) {
+            const kept=new Set(item.facts);
+            for (const f of initialFacts) if (!kept.has(f)) {
+                auditWrite(audit,graph,sourceEnd,{factId:f?.id},'事实筛选','已略过',
+                    '仅作场景或在场约束，不单独建记忆',false,{local:true});
+            }
+        }
         // Some compatible extractors reuse the inline "present" field. An
         // explicit archive roster (even []) wins. Both paths still require
         // a named participant and independently verified grant evidence.
@@ -157,6 +174,9 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             if (ids.has(localId)) ambiguousIds.add(localId);
             if (!localId || ids.has(localId) || !f.content?.trim() || !f.quote?.trim() || !quoteMatches(s.text, f.quote)) {
                 skippedFacts++;
+                const reason=!localId ? '事实缺少编号' : ids.has(localId) ? '来源内事实编号重复' :
+                    !f.content?.trim() ? '事实内容为空' : !f.quote?.trim() ? '缺少事实引文' : '引文与本次回填来源不符';
+                auditWrite(audit,graph,sourceEnd,{factId:localId},'事实核验','未入图',reason,true,{local:true});
                 warnings.push(`source ${i}: skipped fact ${localId || '(unnamed)'} (missing or unmatched quote)`);
                 continue;
             }
@@ -200,15 +220,24 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const persona = sourcePersona(graph, s);
         const personaId = persona?.id || '';
         const sourceFloor = s.refs?.[0]?.[0] ?? null;
+        const aliasesHere=new Map();
+        if (rawBody) for (const [alias,owner] of loreNames) {
+            if (!rawBody.includes(alias) || graph?.findExcludedNpc?.(owner) || graph?.findExcludedNpc?.(alias) ||
+                graph?.isContextualAlias?.(alias) || graph?.isContextualAlias?.(owner) ||
+                graph?.getAliasOwners?.(alias).some(id=>id!==owner) ||
+                (graph?.resolvePersonaId?.(owner,sourceFloor) && owner!==personaId)) continue;
+            aliasesHere.set(alias,owner);
+        }
         const normalizeRole = name => {
             if (typeof name !== 'string' || !name.trim()) return '';
             const trimmed = name.trim();
+            if (secondPersonId(trimmed)) return personaId;
             const pId = graph?.resolvePersonaId?.(trimmed, sourceFloor);
             if (pId) return pId;
             if (reservedPersonaId(graph, trimmed)) return '';
             const npcId = graph?.resolveNpcId?.(trimmed, { floor: sourceFloor });
             if (npcId && graph?.npcs?.has(npcId)) return npcId;
-            return trimmed;
+            return aliasesHere.get(trimmed) || trimmed;
         };
         const allBatchPeople = [
             ...(graph?.npcs ? [...graph.npcs.values()].flatMap(n => [n.id, n.name, ...(n.aliases || [])]) : []),
@@ -217,6 +246,10 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             ...(Array.isArray(item.trackedNpcs) ? item.trackedNpcs : [])
         ].filter(n => typeof n === 'string' && n.trim());
         const extraAliases = new Map();
+        for (const [alias,owner] of aliasesHere) {
+            if (!extraAliases.has(owner)) extraAliases.set(owner,[]);
+            extraAliases.get(owner).push(alias);
+        }
         if (item.aliases && typeof item.aliases === 'object' && !Array.isArray(item.aliases)) {
             const otherPool = new Set(allBatchPeople.map(n => normalizeRole(n).toLowerCase()).filter(Boolean));
             for (const [rawOwner, rawList] of Object.entries(item.aliases)) {
@@ -238,7 +271,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                     if (!ownerInText && !sharesChar) continue;
                     safeList.push(al);
                 }
-                if (safeList.length) extraAliases.set(owner, safeList);
+                if (safeList.length) extraAliases.set(owner, [...new Set([...(extraAliases.get(owner)||[]),...safeList])]);
             }
         }
         const npcSurfaceForms = (name) => {
@@ -273,7 +306,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 if (protagNames.some(n => quoteMatches(haystack, n))) return true;
                 const nonDialogue = String(haystack || '').replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu, ' ');
                 if (/(?:你(?!们)|\byou\b)/iu.test(nonDialogue)) return true;
-                if (allowFirstPerson && /(?:我(?!们)|\bI\b)/u.test(haystack)) return true;
+                if (allowFirstPerson && rawRow?.is_user && /(?:我(?!们)|\bI\b)/u.test(nonDialogue)) return true;
             }
             return false;
         };
@@ -300,8 +333,13 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             extraAliases
         });
         let skippedGrants = 0;
-        const rejectGrant = key => {
-            if (ids.has(key)) rejectedFactIds.add(ids.get(key));
+        const rejectGrant = (key,grant,reason) => {
+            const pair={factId:ids.get(key) || key,npcId:normalizeRole(grant?.npcId) || grant?.npcId,
+                sourceType:grant?.sourceType,sourceNpc:grant?.sourceNpc};
+            if (ids.has(key)) {
+                rejectedFactIds.add(ids.get(key));
+                rejected.push({pair,reason});
+            } else auditWrite(audit,graph,sourceEnd,pair,'授权核验','未写入',reason,true,{local:true});
             skippedGrants++;
         };
         const REMOTE_COMM_RE = /电话|致电|通话|来电|接听|拨打|拨通|挂断|听筒|那头|语音|短讯|短信|私信|微信|消息|发信|发函|邮件|传音|连线|视频通话/;
@@ -311,7 +349,8 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             if (!ids.has(grantFactKey) || !grantNpc ||
                 typeof rawGrant?.quote !== 'string' || !rawGrant.quote.trim() ||
                 (!['ACTOR', 'WITNESS'].includes(rawGrant.sourceType) && !matchesSourceRole(rawGrant.quote, grantNpc, false))) {
-                rejectGrant(grantFactKey);
+                rejectGrant(grantFactKey,rawGrant,!ids.has(grantFactKey) ? '引用的事实未通过核验或编号不存在' :
+                    !grantNpc ? '未识别获知角色' : typeof rawGrant?.quote!=='string' || !rawGrant.quote.trim() ? '缺少授权引文' : '引文中未找到获知者');
                 warnings.push(`source ${i}: skipped grant for ${rawGrant?.npcId || '?'} (unmatched quote or npcId)`);
                 continue;
             }
@@ -329,12 +368,12 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                     ? '归档原楼无法核实约定或线索的获知依据' : npcGrantVerifier(proof.prose, graph, participants, { presentRoster: participants, extraAliases })(g, fact);
             }
             if (issue) {
-                rejectGrant(grantFactKey);
+                rejectGrant(grantFactKey,g,issue);
                 warnings.push('source ' + i + ': skipped grant for ' + g.npcId + ' (' + issue + ')');
                 continue;
             }
             if (!['ACTOR', 'WITNESS', 'HEARSAY', 'INFERRED', 'RUMOR_FALSE'].includes(g.sourceType)) {
-                rejectGrant(grantFactKey);
+                rejectGrant(grantFactKey,g,'不支持的获知方式');
                 warnings.push(`source ${i}: skipped grant with unsupported sourceType ${g.sourceType}`);
                 continue;
             }
@@ -344,7 +383,9 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 !g.distortedContent?.trim() || !quoteMatches(g.quote, g.distortedContent) ||
                 explicitlyUnheard(g.quote, listenerNames, g.distortedContent)
             )) {
-                rejectGrant(grantFactKey);
+                rejectGrant(grantFactKey,g,!g.sourceNpc || !matchesSourceRole(g.quote,g.sourceNpc,false) ?
+                    '未找到传话者' : !g.distortedContent?.trim() || !quoteMatches(g.quote,g.distortedContent) ?
+                        '实际听闻内容缺失或与引文不符' : '原文明示角色未听到');
                 warnings.push(`source ${i}: skipped ${g.sourceType} grant for ${g.npcId} (missing teller or distortedContent)`);
                 continue;
             }
@@ -354,7 +395,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 if (g.npcId === personaId && matchesSourceRole(s.text, personaId, true)) {
                     participants.push(personaId);
                 } else {
-                    rejectGrant(grantFactKey);
+                    rejectGrant(grantFactKey,g,'不在经原文核验的参与者名单中');
                     warnings.push(`source ${i}: skipped ${g.sourceType} grant for ${g.npcId} (not in participants)`);
                     continue;
                 }
@@ -366,7 +407,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 return undefined;
             });
             if (g.sourceType === 'INFERRED' && (!basisFactIds.length || basisFactIds.some(id => !id || id === ids.get(grantFactKey)))) {
-                rejectGrant(grantFactKey);
+                rejectGrant(grantFactKey,g,'缺少有效推断依据或引用自身');
                 warnings.push('source ' + i + ': skipped inference for ' + g.npcId + ' (missing or invalid basis)');
                 continue;
             }
@@ -398,6 +439,16 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             }
         }
         const skippedCount = skippedFacts + skippedGrants;
+        const tracked=Array.isArray(item.trackedNpcs) ? new Set(item.trackedNpcs.map(normalizeRole)
+            .filter(n=>n && matchesSourceRole(s.text,n,true))) : null;
+        // A partial tracking list can otherwise suppress the first verified
+        // grant before the lore hook ever sees the new owner.
+        if (tracked && rawBody) for (const {npcId,sourceType} of grants) {
+            if (!['ACTOR','WITNESS'].includes(sourceType) || npcId.length<2 || isGenericTitleAlias(npcId) ||
+                GROUP_TERMS.has(npcId.toLowerCase()) || graph?.findExcludedNpc?.(npcId) ||
+                graph?.isContextualAlias?.(npcId) || !matchesSourceRole(rawBody,npcId)) continue;
+            if (participants.includes(npcId) || earlierParticipants.includes(npcId)) tracked.add(npcId);
+        }
         // Only accept role metadata from a scoped assistant passage.
         // A summary, a user row or an adjacent piece never supplies proof.
         const roles = {};
@@ -414,7 +465,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 ...(presetCalendar && { presetCalendar: true }),
                 participants,
                 ...(earlierParticipants.length ? { earlierParticipants } : {}),
-                ...(Array.isArray(item.trackedNpcs) && {trackedNpcs:[...new Set(item.trackedNpcs.map(normalizeRole).filter(n=>n && matchesSourceRole(s.text, n, true)))]}),
+                ...(tracked && {trackedNpcs:[...tracked]}),
                 backfill: {
                     stamp: s.stamp,
                     ...(rejectedFactIds.size && { rejectedFactIds: [...rejectedFactIds] }),
@@ -436,9 +487,15 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             ...(aliasSuggestions.length ? { aliasSuggestions } : {}),
             skipped: skippedCount,
             skippedCount,
+            writeAudit:audit,
+            rejected,
             warnings,
         };
     });
-    if (totalAttemptedFacts > 0 && totalValidFacts === 0) throw Error('事实缺少可核对的来源引文，当前批未保存');
+    if (totalAttemptedFacts > 0 && totalValidFacts === 0) {
+        const writeAudit=createWriteAudit();
+        for (const item of decoded) appendWriteAudit(writeAudit,item.writeAudit);
+        throw Object.assign(Error('事实缺少可核对的来源引文，当前批未保存'),{writeAudit});
+    }
     return decoded;
 }

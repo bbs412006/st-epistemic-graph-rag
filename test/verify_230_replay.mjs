@@ -188,7 +188,11 @@ test('混合模式只补确有缺口的原楼，接受新的逐字引文后才�
 for (const hybrid of [false,true]) test('2.4 真实回包 · 18 轮知情、账本、停航、换藏及回退 · '+(hybrid?'混合':'内联'),async()=>{
     const answers=JSON.parse(readFileSync(new URL('./fixtures/qa-240-responses.json',import.meta.url)));
     const {chat,g,calls,received,handlers,drain}=await replay({hybrid,answers});
-    assert.deepEqual(calls,['T16','T17','T18']);
+    // T14 gives only the listener a grant. Hybrid now checks the missing
+    // speaker once. The empty patch must not fabricate her knowledge.
+    assert.deepEqual(calls,hybrid?['T14','T16','T17','T18']:['T16','T17','T18']);
+    assert.equal(g.knowledgeAt('苏晴','turn_27_u82cf_u6674_1'),null);
+    assert.ok(g.knowledgeAt('顾河','turn_27_u82cf_u6674_1'));
     assert.deepEqual(g.listCommitments().map(c=>[c.id,c.status]),[['c1','fulfilled']]);
     assert.match(received.get('T10').memory,/待兑现约定/);
     assert.doesNotMatch(received.get('T15').memory,/待兑现约定/);

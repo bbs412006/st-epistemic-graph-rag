@@ -5,7 +5,7 @@
  * 2. 结合登场楼层的实时语境提取当前阶段的静态固有属性骨架（非事件记忆），自动过滤 MVU/COT/状态栏机制条目；
  * 3. 后台静默建图复用同一套知情边界契约，输出可直接交给图谱引擎落库的标准增量对象。
  */
-import { personSection, isProfileHeading, staticProfileFields, plainProfileField } from './profile_fields.js';
+import { personSection, profileOwner, isProfileHeading, staticProfileFields, plainProfileField } from './profile_fields.js';
 import { characterRules } from './character_contract.js';
 import { isGenericTitleAlias } from './graph_primitives.js';
 
@@ -34,6 +34,7 @@ function normalizeEntryList(book) {
 function getEntryKeys(entry) {
     const out = [];
     const pushArr = (arr) => {
+        if (typeof arr === 'string') arr=arr.split(/[,，]/u);
         if (!Array.isArray(arr)) return;
         for (const item of arr) {
             if (typeof item === 'string' && item.trim()) out.push(item.trim());
@@ -86,19 +87,28 @@ export async function collectCharacterLoreEntries(ctx, { excludeBooks = [], watc
     if (metaSummaryBook) excluded.add(metaSummaryBook);
 
     const chid = ctx.characterId;
-    const charObj = (chid !== undefined && chid !== null && Array.isArray(ctx.characters))
-        ? ctx.characters[chid]
-        : null;
+    const charObj = chid != null ? ctx.characters?.[chid] : null;
+    const embeddedBook = charObj?.data?.character_book;
+    // ST keeps additional character links in world-info.js, not necessarily
+    // on getContext(). Older WebViews can still use their context loader.
+    let host;
+    if (typeof window!=='undefined' && window.SillyTavern &&
+        ((!ctx.world_info?.charLore && !ctx.extensionSettings?.world_info?.charLore && charObj?.avatar) ||
+         typeof ctx.loadWorldInfo!=='function')) {
+        try { host=await import('../../../world-info.js'); } catch { /* optional host module */ }
+    }
 
     const bookNames = new Set();
     const addBook = (name) => {
         const bn = String(name || '').trim();
         if (bn && !excluded.has(bn)) bookNames.add(bn);
     };
-    addBook(charObj?.data?.extensions?.world);
+    const primary=String(charObj?.data?.extensions?.world || charObj?.extensions?.world || '').trim();
+    addBook(primary);
+    if (!primary && !normalizeEntryList(embeddedBook).length) addBook(embeddedBook?.name);
 
     const charAvatar = String(charObj?.avatar || '').trim();
-    const charLoreList = ctx.world_info?.charLore || ctx.extensionSettings?.world_info?.charLore || [];
+    const charLoreList = ctx.world_info?.charLore || ctx.extensionSettings?.world_info?.charLore || host?.world_info?.charLore || [];
     if (charAvatar && Array.isArray(charLoreList)) {
         for (const item of charLoreList) {
             if (!item || (item.name !== charAvatar && item.name !== charAvatar.replace(/\.[^.]+$/u,''))) continue;
@@ -137,10 +147,11 @@ export async function collectCharacterLoreEntries(ctx, { excludeBooks = [], watc
         }
     };
 
-    if (typeof ctx.loadWorldInfo === 'function') {
+    const loadBook=typeof ctx.loadWorldInfo==='function' ? ctx.loadWorldInfo.bind(ctx) : host?.loadWorldInfo;
+    if (typeof loadBook === 'function') {
         for (const name of bookNames) {
             try {
-                const book = await ctx.loadWorldInfo(name);
+                const book = await loadBook(name);
                 if (Array.isArray(book) || (book?.entries && typeof book.entries==='object')) {
                     watchLore?.(book);
                     pushEntries(name,Array.isArray(book) ? book : normalizeEntryList(book));
@@ -152,15 +163,38 @@ export async function collectCharacterLoreEntries(ctx, { excludeBooks = [], watc
         }
     }
 
-    if (bookNames.size && typeof ctx.loadWorldInfo !== 'function') collected.incomplete = true;
+    if (bookNames.size && typeof loadBook !== 'function') collected.incomplete = true;
     // V2 角色卡内嵌 character_book 兜底（当尚未导出为独立世界书或未命中时）
-    const embeddedBook = charObj?.data?.character_book;
     if (embeddedBook && !excluded.has(embeddedBook.name)) {
+        watchLore?.(embeddedBook);
         pushEntries(embeddedBook.name || '(embedded)', normalizeEntryList(embeddedBook));
         if (embeddedBook.entries && typeof embeddedBook.entries==='object') collected.bookRead=true;
     }
 
     return collected;
+}
+
+// A book can disambiguate a name in an actual excerpt; it is never
+// itself evidence that the character witnessed the event. Only explicit,
+// unique alias fields on a single named profile are eligible.
+export function indexedLoreNames(entries) {
+    const owners=new Map(), people=new Set();
+    for (const entry of entries || []) {
+        if (!entry?.content || STAGE_GATED_HEADING_RE.test(entry.comment || '')) continue;
+        const clean=partitionLore(entry.content).text;
+        const headers=[...new Set(clean.split(/\r?\n/u).map(line=>profileOwner(line)).filter(Boolean))];
+        const owner=headers.length===1 ? headers[0] :
+            !headers.length && entry.keys?.includes(entry.comment) ? entry.comment : '';
+        if (!owner || !/^[\p{L}·]{2,32}$/u.test(owner) || isGenericTitleAlias(owner)) continue;
+        people.add(owner);
+        const aliases=heuristicExtractProfileFromLore(owner,personSection(clean,owner,entry.keys)).aliases;
+        for (const a of aliases) {
+            if (a.length<2 || !/^[\p{L}·]{2,24}$/u.test(a) || a===owner || /^(?:自己|主角|玩家|user|you)$/iu.test(a)) continue;
+            if (!owners.has(a)) owners.set(a,owner);
+            else if (owners.get(a)!==owner) owners.set(a,null);
+        }
+    }
+    return new Map([...owners].filter(([alias,id])=>id && !people.has(alias)));
 }
 
 /**
@@ -207,8 +241,7 @@ export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [],
         // keys. Admit the matching section for profile backfill only.
         const named=matchNames && contentLower.includes(nameLower) &&
             partitionLore(resolvedContent).text.split(/\r?\n/u).some(line=>
-                line.replace(/[*_\x60]/gu,'').trim().replace(/^[-•]\s*/u,'')
-                    .replace(/^(?:姓名|角色名|人物姓名|名字|name)[：:]\s*/iu,'')===cleanName);
+                profileOwner(line,new Set([cleanName]))===cleanName);
         if (named) score=Math.max(score,80);
         if (score > 0) {
             scored.push({ entry, resolvedComment, resolvedKeys, resolvedContent, score, named });

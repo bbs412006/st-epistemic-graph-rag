@@ -1,5 +1,6 @@
 // Haro runtime · Per-generation traces, redacted diagnostics and bounded display logs.
 import { createMemoryLogStore } from './memory_logs.js';
+import { appendWriteAudit, auditWrite, createWriteAudit } from './write_audit.js';
 import { currentChatId, getSettings } from './runtime_config.js';
 import { getContext } from '../../../extensions.js';
 import { floorStamp, rowData } from './floor_source.js';
@@ -88,15 +89,23 @@ export function recordRecallLog(chatId, payload) {
 
 export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时建图') {
     if (!memoryLogStore || !report) return;
-    if (report.unboundThreads || report.diagnostics || report.ingestedFacts || report.refusedGrants || report.rejectedFacts || report.commitmentUpdatedCount || report.noNewFacts || report.addedGrants || report.reviewGaps || report.profileUpdatedCount || report.relationUpdatedCount || report.beliefChanges) {
+    if (report.writeAudit?.rows.length || report.unboundThreads || report.diagnostics || report.ingestedFacts || report.refusedGrants || report.rejectedFacts || report.commitmentUpdatedCount || report.noNewFacts || report.addedGrants || report.reviewGaps || report.profileUpdatedCount || report.relationUpdatedCount || report.beliefChanges) {
         const parts = [report.noNewFacts ? '无新增事实' : `写入 ${report.ingestedFacts || 0} 条事实`];
-        const evidence = graph.floorEvidence?.(floor, null, true);
+        const writeAudit=createWriteAudit();
+        appendWriteAudit(writeAudit,report.writeAudit,report.saved===false ? '未确认本地保存' : '');
+        if (report.noNewFacts && !writeAudit.rows.length) {
+            auditWrite(writeAudit,graph,floor,null,'事实提取','无新增','本次提取明确返回无新增事实',false,{origin:sourceLabel});
+        }
+        if (report.saved===false) parts[0]='本地保存未确认';
+        else if (report.followUp) parts.push('已安排后台核对，结果见后续日志');
+        else if (report.reviewGaps) parts.push('本次未再安排补抽');
+        const evidence = report.saved!==false && graph.floorEvidence?.(floor, null, true);
         if (evidence?.facts) {
             const names = evidence.owners.slice(0, 5).join('、') + (evidence.owners.length > 5 ? '等' : '');
-            parts.push(`知情人 ${evidence.owners.length}${names ? '（'+names+'）' : ''}，有可用授权 ${evidence.held}/${evidence.facts} 条`);
+            parts.push(`知情人 ${evidence.owners.length}${names ? '（'+names+'）' : ''}，${evidence.held}/${evidence.facts} 条事实至少有一人知情`);
             if (evidence.world) parts.push('已核验背景 '+evidence.world+' 条');
             if (evidence.profiles) parts.push('主角档案 '+evidence.profiles+' 条');
-            if (evidence.gap) parts.push('获知证据不足，保留原楼');
+            if (evidence.gap && !report.reviewGaps) parts.push('获知证据不足，保留原楼');
         }
         if (report.directProofs) parts.push('按原句补核知情 '+report.directProofs+' 条');
         if (report.sceneFiltered) parts.push('已略过场景描述 '+report.sceneFiltered+' 条');
@@ -109,15 +118,15 @@ export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时�
         if (report.beliefChanges) parts.push('知情判断 '+report.beliefChanges+' 项');
         if (report.profileUpdatedCount) parts.push('档案变化 '+report.profileUpdatedCount+' 项');
         if (report.relationUpdatedCount) parts.push('单向关系变化 '+report.relationUpdatedCount+' 项');
-        if (report.addedGrants) parts.push(`补齐 ${report.addedGrants} 条知情记录`);
+        if (report.addedGrants && report.saved!==false) parts.push(`补齐 ${report.addedGrants} 条知情记录`);
         if (report.reviewGaps) parts.push(`${report.reviewGaps} 项证据不足，保留原文`);
         if (report.commitmentUpdatedCount) parts.push('更新约定 ' + report.commitmentUpdatedCount + ' 条');
         if (report.refusedGrants > 0) parts.push(`未通过知情核验 ${report.refusedGrants} 条`);
-        if (report.refusedEvidence?.length) {
+        if (!writeAudit.rows.length && report.refusedEvidence?.length) {
             const example = report.refusedEvidence[0];
             parts.push(String(example.npcId || '角色') + ' · ' + example.issue);
         }
-        if (Array.isArray(report.factSamples) && report.factSamples.length) {
+        if (!writeAudit.rows.length && Array.isArray(report.factSamples) && report.factSamples.length) {
             parts.push(`示例：${report.factSamples[0]}`);
         }
         recordMemoryOp(chatId, {
@@ -127,6 +136,7 @@ export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时�
             summary: parts.join(' · '),
             stats: {
                 ingestedFacts: report.ingestedFacts || 0,
+                ...(writeAudit.rows.length && {writeAudit}),
                 ...(report.diagnostics && {diagnostics:report.diagnostics}),
                 ...(report.noNewFacts && { noNewFacts: true }),
                 refusedGrants: report.refusedGrants || 0

@@ -19,6 +19,7 @@ import { applyNpcRepair, buildNpcRepairPrompt, chooseNpcRepairSources, decodeNpc
 import { changedMemorySource, readBackfillBook } from './backfill_inspection.js';
 import { retireBackfillEvents } from './backfill_stage.js';
 import { seedBackfillNpcsLocally } from './profile_tasks.js';
+import { appendWriteAudit, createWriteAudit } from './write_audit.js';
 
 export async function startNpcRepair(npcId, mode='smart') {
     if (archiveState.backfillJob || jobState.turnTasks.size || rubyBusy(currentChatId()) || scoreState.recallJudgeJob) throw Error('请先结束当前记忆任务或分析');
@@ -38,6 +39,7 @@ export async function startNpcRepair(npcId, mode='smart') {
         currentChatId()===chatId && storeState.activeGraphChatId===chatId;
     const progress=message=>{if(archiveState.backfillJob===job&&currentChatId()===chatId)setMemoryProgress(message);};
     const total={added:0,reused:0,duplicates:0,rejected:0,scanned:0,sources:0};
+    const writeAudit=createWriteAudit();
     async function readSources(checkpoint) {
         const live=getContext();
         if(!active()||summaryBook(live)!==bookName) throw Error('聊天或总结书已切换');
@@ -108,6 +110,7 @@ export async function startNpcRepair(npcId, mode='smart') {
             const legacyKernelHeader = taInfo.kernel.active && !taInfo.patched && (config.mode === 'tavern' || config.mode === 'profile');
             const checkpoint=captureBackfillBatch(ctx,active);
             let decoded;
+            const batchAudit=createWriteAudit();
             try {
                 decoded=await traceApiCall('单人物补缺',ctx,async diagnostics=>{
                     const raw=await generateSummary(config,{
@@ -117,7 +120,7 @@ export async function startNpcRepair(npcId, mode='smart') {
                     if(!active())return null;
                     diagnostics.responseChars=raw.length;
                     diagnostics.decoding=true;
-                    return decodeNpcRepair(raw,batch,graph.npcs.get(target),getContext()?.chat,graph,filter);
+                    return decodeNpcRepair(raw,batch,graph.npcs.get(target),getContext()?.chat,graph,filter,batchAudit);
                 },batch[0]?.refs?.[0]?.[0]);
             } catch (err) {
                 if (active() && batch.length>1 && err?.code==='MODEL_OUTPUT_LIMIT') {
@@ -138,10 +141,11 @@ export async function startNpcRepair(npcId, mode='smart') {
                     JSON.stringify(cur.refs)!==JSON.stringify(source.refs);
             })) throw Error('剧情来源已编辑、删楼或换页，请重新补缺');
             const staged=await detachedBackfillGraph(checkpoint);
-            const applied=await applyNpcRepair(staged,target,decoded,initialProfile);
+            const applied=await applyNpcRepair(staged,target,decoded,initialProfile,batchAudit);
             if(!active())break;
             checkpoint.check();
             if(applied.added || applied.reused || applied.profiles) await saveBackfill(checkpoint,staged);
+            appendWriteAudit(writeAudit,batchAudit);
             if (applied.profiles) total.profiles=(total.profiles||0)+applied.profiles;
             for(const key of ['added','reused','duplicates','rejected'])total[key]+=applied[key];
             total.scanned+=batch.length;
@@ -154,11 +158,13 @@ export async function startNpcRepair(npcId, mode='smart') {
                 opType: 'npc_repair',
                 title: `单人物补缺 · ${target}${job.stop ? '（已停止）' : ''}`,
                 summary: `扫描 ${total.scanned}/${total.sources} 来源 · 新增 ${total.added} · 补授 ${total.reused}${total.profiles?' · 档案补充 '+total.profiles+' 项':''} · 跳过重复 ${total.duplicates} · 依据不足 ${total.rejected}`,
-                stats: { ...total, target, mode }
+                stats: { ...total, target, mode,writeAudit }
             });
         }
         return total;
     }catch(err){
+        if (writeAudit.rows.length) recordMemoryOp(chatId,{opType:'npc_repair',title:'单人物补缺已暂停',
+            summary:'已核验 '+total.scanned+' 个来源，未完成的批次未计入',stats:{...total,target,mode,writeAudit}});
         if (!job.stop && currentChatId()===chatId && route!==buildRoute()) {
             progress('「'+target+'」补缺暂停，接口已变化 · 已保存 '+(total.added+total.reused)+' 条');
             throw Error('人物补缺接口已变化，请重新核对后再执行');

@@ -62,6 +62,20 @@ export function staticProfileFields(text,{structured=false}={}) {
     return result;
 }
 
+// Headings in cast books can be the only place that identifies a person.
+// The next person's heading is also an ownership boundary, even when they
+// are absent from the activation keys.
+export function profileOwner(raw, known=null) {
+    const line=raw.replace(/[*_\x60]/gu,'').trim().replace(/^[-•]\s*/u,'');
+    const head=line.replace(/^[#＃]{1,6}\s*/u,'').replace(/^[【\[]\s*|[\]】：:]+$/gu,'').trim();
+    const named=head.match(/^(?:姓名|角色名|人物姓名|名字|角色|人物|name)\s*[：:]\s*["“']?([^，,；;【】\n"”']{1,40})["”']?$/iu);
+    if (named) return named[1].trim();
+    if (known?.has(head)) return head;
+    if (/^[#＃【\[]/u.test(line) && /^[\p{L}·]{2,12}$/u.test(head) && !isProfileHeading(head) &&
+        !/资料|能力|专长|设定|阶段|经历|背景|性格|关系|介绍|别名|昵称|基本|喜好|概述|简介|档案|信息|技能|外貌|特征|行为|秘密|内心|爱好|习惯|隐藏|详情/u.test(head)) return head;
+    return '';
+}
+
 // Entries for several people often have all their names as activation keys.
 // A key identifies a candidate document, not the owner of every field in it.
 export function personSection(text, person, known=[], aliases=[]) {
@@ -70,10 +84,7 @@ export function personSection(text, person, known=[], aliases=[]) {
     const parts=[];
     let selected=true, foundOwner=false;
     for (const raw of text.split(/\r?\n/u)) {
-        const line=raw.replace(/[*_\x60]/gu,'').trim().replace(/^[-•]\s*/u,'');
-        const named=line.match(/^(?:姓名|角色名|人物姓名|名字|name)[：:]\s*([^，,；;【】\n]{1,40})$/iu);
-        const head=line.replace(/^[#＃【\[]+\s*/u,'').replace(/[\]】：:]+$/u,'').trim();
-        const owner=named?.[1].trim() || (people.has(head) ? head : '');
+        const owner=profileOwner(raw,people);
         if (owner) {
             if (!foundOwner) parts.length=0;
             foundOwner=true;

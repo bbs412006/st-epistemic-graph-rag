@@ -3,6 +3,7 @@ import { sceneOnly } from './fact_policy.js';
 import { literalSentences, attributionKey } from './narrator_memory.js';
 import { ownChange } from './turn_proofs.js';
 import { paraphraseKey } from './memory_equivalence.js';
+import { missingKnowledge } from './grant_review.js';
 
 // Review only the selected reply. A match here is a reason to ask for a
 // second reading, never evidence for writing a fact or granting knowledge.
@@ -291,9 +292,14 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
         }
         const terms = topicWords(s.norm, names);
         const key = paraphraseKey(s.text);
-        const eventAction=identify(s.text);
+        const eventAction=identify(s.text) || (owner && /^你(?!们)/u.test(s.text) && identify(owner.name+s.text.slice(1)));
         if (eventAction?.to && handoverRefused(prose,s.text,eventAction.to)) continue;
+        // The extractor writes the name in content while narration retains
+        // 你. Keep a handover separate from a later receipt of the same item.
+        const namedProse=owner && /^你(?!们)/u.test(s.text) && !/[“「『"]/u.test(s.text)
+            ? canonical(owner.name+s.text.slice(1)) : '';
         const exact = facts.filter(row => {
+            if (namedProse && namedProse===row.norm) return true;
             if (eventAction && row.exactAction) return row.exactAction.key===eventAction.key;
             return (key && key === row.key) || row.quotes.some(q => s.norm.includes(q)) ||
                 (s.norm.length>=6 && row.norm.includes(s.norm) && prose.includes(row.fact.content));
@@ -332,6 +338,11 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
                 fact.requiresAbilities?.length) continue;
             for (const id of candidates.get(fact.eventId) || candidates.get(event.id)) {
                 if (witnessed?.npcId===id || fact.authorRevoked?.includes(id) || graph.knowledgeEdges?.get(id)?.has(fact.id)) continue;
+                // A separately documented receipt already accounts for the
+                // named recipient of this exact handover, not a second item.
+                if (eventAction?.to===id && facts.some(({fact:other,exactAction:a})=>
+                    a?.from===id && a.item===eventAction.item && /^(?:接过|收下)$/u.test(a.verb) &&
+                    other.eventId===fact.eventId && graph.knowledgeAt(id,other.id,floor)?.sourceType==='ACTOR')) continue;
                 if (people.get(id)?.some(name => (matches.length === 1 || norm.includes(canonical(name))) &&
                     namedAction(s.text, name, s.type))) add('grant', s, fact, id);
             }
@@ -339,6 +350,11 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
                 add('commitment', s, fact);
             }
         }
+    }
+    for (const gap of missingKnowledge(graph,event,prose,facts.map(row=>row.fact))) {
+        const existing=gaps.find(g=>g.kind==='grant' && g.factId===gap.factId && g.npcId===gap.npcId);
+        if (!existing) gaps.push(gap);
+        else if (gap.sourceType==='HEARSAY') Object.assign(existing,gap);
     }
     return { gaps };
 }

@@ -1,5 +1,6 @@
 import { evidenceKey } from './memory_equivalence.js';
 import { judgeWindow } from './recall_judge.js';
+import { copyWriteAudit, matchesWriteRow } from './write_audit.js';
 export const MEMORY_LOG_STORAGE_PREFIX = 'eg_memory_logs_v1:';
 export const MAX_LOGS_PER_CHAT = 120;
 export const MAX_REPLY_EXCERPT_CHARS = 6000;
@@ -311,6 +312,11 @@ export function filterLogEntries(entries = [], { filter = 'all', query = '' } = 
         if (filter === 'unrated' && (entry.kind !== 'recall' || isRecallEntryRated(entry))) return false;
         if (filter === 'low' && !isRecallEntryLowRated(entry)) return false;
         if (!q) return true;
+        if (entry.stats?.writeAudit?.rows?.length) {
+            if (entry.stats.writeAudit.rows.some(row=>matchesWriteRow(row,q))) return true;
+            if (/^#\d+$/.test(q)) return entry.floor===Number(q.slice(1));
+            if (/^f\d+$/.test(q)) return false;
+        }
         const parts = [
             entry.title,
             entry.summary,
@@ -462,6 +468,9 @@ const MAX_SESSION_CHARS = 2400000;
 const WRITING_TYPES = new Set(['normal', 'continue', 'regenerate', 'swipe']);
 
 function reducedTrace(entry) {
+    if (entry.kind==='op' && entry.stats?.writeAudit?.rows?.length>12) {
+        return {...entry,stats:{...entry.stats,writeAudit:copyWriteAudit(entry.stats.writeAudit,12)}};
+    }
     if (entry.kind !== 'recall' || entry.traceVersion !== 2 || entry.traceReduced) return entry;
     const {replyFull, judgeEvidence, queryStart, ...rest} = entry;
     const clipItems = rows => rows.slice(0, 24).map(item => ({...item, effectiveText: clipText(item.effectiveText, 280)}));
@@ -784,6 +793,7 @@ export function createMemoryLogStore({
             } else {
                 out.push({
                     ...item,
+                    ...(item.stats?.writeAudit && {stats:{...item.stats,writeAudit:copyWriteAudit(item.stats.writeAudit)}}),
                     kind: 'op'
                 });
             }
@@ -891,7 +901,9 @@ export function createMemoryLogStore({
         return {
             ...entry,
             ...(entry.autoJudgeStatus && {autoJudgeNote: flowLabels[entry.autoJudgeStatus] || ''}),
-            ...(entry.stats && {stats:{...entry.stats}}),
+            ...(entry.stats && {stats:{...entry.stats,...(entry.stats.writeAudit && {
+                writeAudit:{...entry.stats.writeAudit,rows:entry.stats.writeAudit.rows.map(r=>({...r}))}
+            })}}),
             // 1.7.0/1.7.1 formatted names into these operation titles. Keep
             // the stored record, quotations and actual request snapshots intact.
             ...(entry.kind === 'op' && ['relation','commitment'].includes(entry.opType) &&
@@ -968,7 +980,8 @@ export function createMemoryLogStore({
                 floor: Number.isInteger(floor) ? floor : null,
                 title: clipText(title || opType, 100),
                 summary: clipText(summary, 320),
-                ...(stats && typeof stats === 'object' ? { stats } : {})
+                ...(stats && typeof stats === 'object' ? {stats:stats.writeAudit ?
+                    {...stats,writeAudit:copyWriteAudit(stats.writeAudit)} : stats} : {})
             };
             return appendEntry(cid, entry);
         },

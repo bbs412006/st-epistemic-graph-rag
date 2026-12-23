@@ -70,7 +70,7 @@ export function captureBackfillBatch(ctx, active, {profiles=false}={}) {
         const card=c?.characters?.[c.characterId], data=card?.data;
         return [c?.characterId,c?.name2,card?.avatar,card?.name,data?.name,
             data?.description || card?.description,data?.personality || card?.personality,
-            data?.extensions?.world,data?.character_book,data?.character_book?.name,
+            data?.extensions?.world,card?.extensions?.world,data?.character_book,data?.character_book?.name,
             c?.chatMetadata?.world_info,
             JSON.stringify(c?.world_info?.charLore || c?.extensionSettings?.world_info?.charLore),
             JSON.stringify(c?.world_info?.selected_world_info || c?.extensionSettings?.world_info?.selected_world_info || (Array.isArray(globalThis.selected_world_info) ? globalThis.selected_world_info : []))];

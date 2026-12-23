@@ -6,6 +6,7 @@ import { PROFILE_FIELDS, isGenericTitleAlias } from './graph_primitives.js';
 import { uncertainRoleEvidence } from './role_engine.js';
 import { findQuoteSpan, includesQuote } from './quote_match.js';
 import { reviewTurn } from './turn_review.js';
+import { restorePlayerKnowledge } from './grant_review.js';
 
 const text=v=>typeof v==='string'?v.trim():'';
 const rows=v=>Array.isArray(v)?v:[];
@@ -493,7 +494,7 @@ function legacyActionGap(graph,event,roster,prose) {
 
 // Re-read only receipts proven to belong to the selected story. Keep the
 // original fact and never promote a summary or a user turn into NPC history.
-export function repairStoryRoles(graph, read, floor=null, removedClaim) {
+export function repairStoryRoles(graph, read, floor=null, removedClaim, onRepair) {
     let profiles=0, grants=0, pending=0;
     const legacy=graph._checkLegacyEncounters && floor==null;
     if (floor==null) graph._checkLegacyEncounters=false;
@@ -503,15 +504,21 @@ export function repairStoryRoles(graph, read, floor=null, removedClaim) {
         if (['role','appearance','publicTraits','status','identity','affiliation'].some(k=>!p[k] && !p.protectedFields.includes(k))) wanted.set(id,p);
     }
     const events=[...graph.events.values()].filter(e=>e && (floor==null || floor===e.messageId) &&
-        e.participants?.length && !e.sourceDeleted && !e.npcRepair && !e.manual && !e.backfill?.book &&
+        (e.participants?.length || graph.personaIdAtFloor?.(e.messageId)) && !e.sourceDeleted && !e.npcRepair && !e.manual && !e.backfill?.book &&
         !e.backfill?.sourceDeleted && !e.backfill?.attemptOnly && !e.backfill?.confirmedBody && !e.segmentOf &&
         !e.segmentIds?.length && !Number.isInteger(e.segmentIndex) && !e.partialDelta && !e.incompleteExtraction &&
         (e.floorStamp || e.backfill?.refs?.length===1));
     events.sort((a,b)=>a.messageId-b.messageId);
     for (const e of events) {
         const unsettled=Boolean(e.refusedGrantCount || e.reviewPending);
-        const roster=e.participants.filter(id=>graph.npcs.has(id) && validName(graph,id) &&
+        const roster=rows(e.participants).filter(id=>graph.npcs.has(id) && validName(graph,id) &&
             (!e.trackedNpcs?.length || e.trackedNpcs.includes(id)));
+        const player=graph.personaIdAtFloor?.(e.messageId);
+        if (player) {
+            const candidates=[...(graph.factsByFloor.get(e.messageId)||[])].map(id=>graph.facts.get(id))
+                .filter(f=>f?.eventId===e.id && !graph.knowledgeEdges.get(player)?.has(f.id));
+            if (candidates.length) grants+=restorePlayerKnowledge(graph,e,read(e),candidates,onRepair);
+        }
         if (!roster.length) continue;
         const facts=[];
         if (!unsettled) {
@@ -558,7 +565,10 @@ export function repairStoryRoles(graph, read, floor=null, removedClaim) {
         for (const claim of patch.grants) {
             const f=graph.facts.get(claim.factId);
             if (!f || graph.knowledgeEdges.get(claim.npcId)?.has(f.id) || f.authorRevoked?.length || verify(claim,f)) continue;
-            if (graph.grantKnowledge({...claim,learnedAtMsg:e.messageId,sceneId:e.id})) grants++;
+            if (graph.grantKnowledge({...claim,learnedAtMsg:e.messageId,sceneId:e.id})) {
+                grants++;
+                onRepair?.({...claim,learnedAtMsg:e.messageId});
+            }
         }
     }
     if (pending) graph.graphVersion++;

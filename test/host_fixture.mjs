@@ -17,6 +17,7 @@ import * as graphIo from '../graph_io.js';
 import * as memoryAudit from '../memory_audit.js';
 import * as recallJudge from '../recall_judge.js';
 import { createMemoryLogStore } from '../memory_logs.js';
+import { matchesWriteRow } from '../write_audit.js';
 import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from '../haro_assets.js';
 
 const VOID_TAGS = new Set(['input', 'img', 'br', 'hr', 'meta', 'link']);
@@ -175,6 +176,7 @@ export async function bootHarness({ chatId = 'chat-A', bookName = '', bookData =
         createElement: tag => new MiniElement(tag)
     };
     const uiSandbox = {
+        matchesWriteRow,
         HARO_CLOSED_DATA_URL,
         HARO_OPEN_DATA_URL,
         POPUP_TYPE: { DISPLAY: 'display' },

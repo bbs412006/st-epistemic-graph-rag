@@ -335,6 +335,42 @@ const projectLettersDigits = (text) => {
 
 const SOLO_OR_PRIVATE_RE = /独自|一个人|私下|暗自|心想|内心|暗想|心中|心里|悄悄|偷偷|背着|瞒着|避开|私密|秘密|密谋|只身|单独|趁着?|趁人不备/u;
 const CO_PRESENT_BREAK_RE = /次日|翌日|第二天|几天后|数日后|与此同时|另一边|镜头一转|另一处|转场|---|离开|离场|离席|走出|出门|走远|退场|缺席|不在场|熟睡|沉睡|睡着|昏睡|昏迷|不省人事|失去意识|反锁|门外|隔壁|独自|分别后|分开后|各自回/u;
+// The end-of-turn roster is not an attendance record for an earlier
+// announcement. Require a physical action before it, outside quoted speech.
+const physicalPresence = /^(?:也|还|就|已|已经|正|正在|一直|仍|仍然|始终|默默|静静地?|安静地?|一起|并肩|刚刚|早已)*(?:坐在|坐到|站在|站到|靠在|靠着|倚在|倚着|蹲在|围坐|在座|入座|落座|就座|走进|走入|进入|赶到|抵达|到场|留在|推门|出席|参加|正在听|侧耳|抬头|望向|看向|望着|看着|听着|盯着|在.{1,18}(?:坐着|站着|看着|翻着|等待|等候|听讲|旁听|发言))/u;
+const perceptionBlocked = /(?:没(?:有|能)?|未(?:曾|能)?|无法|不能|不曾|并未|并不)(?:能|够|亲眼|亲耳)?(?:听|看|目睹|察觉|注意|得知|知道)|[听看](?:不见|不到|不清)|隔音|降噪耳机|捂住.{0,3}耳|塞着耳塞|毫不知情|浑然不觉|毫无察觉|睡得正熟/u;
+
+// Old automatic edges have no excerpt. Revoke only an unambiguous match:
+// a single literal announcement, one named listener, and an explicit
+// statement that they arrived too late or could not hear that announcement.
+export function contradictedAnnouncement(prose,names,content) {
+    if (!/才|听不见|没听|没有听|未听/.test(prose)) return false;
+    const body=clean(prose), topic=clean(content);
+    const matches=[...body.matchAll(/(?:宣布|通知|喊道|说道|说):?"([^"\n]{6,140})"/gu)]
+        .filter(m=>topic.includes(m[1].replace(/[.!?]$/u,'')));
+    if (matches.length!==1) return false;
+    const hit=matches[0], after=hit.index+hit[0].length;
+    const narration=body.replace(/"[^"]*(?:"|$)/gu,m=>' '.repeat(m.length));
+    const refs=[...new Set(names.map(clean).filter(n=>n.length>=2))];
+    const positions=new Set();
+    for (const name of refs) {
+        const at=narration.indexOf(name);
+        if (at<0) continue;
+        if (at!==narration.lastIndexOf(name)) return false;
+        positions.add(at+name.length);
+    }
+    if (positions.size!==1) return false;
+    const [end]=positions;
+    if (end>=after && end-after<=80) {
+        const tail=narration.slice(end,end+75).split(/[.!?;\n]/u)[0];
+        return /^(?:这时|随后|在散会后|直到.{1,12})?才(?:第一次)?(?:走进|抵达|赶到|到达|进场|到场|回到|返回)/u.test(tail)
+            && /(?:第一|散会后|没听到|没有听见|没听见|未听到|未听见)/u.test(tail);
+    }
+    if (end>=hit.index || hit.index-end>100) return false;
+    const before=narration.slice(end,hit.index);
+    return /(?:降噪耳机|捂住.{0,3}耳|塞着耳塞)[^.!?;\n]{0,28}(?:听不见|听不到)/u.test(before)
+        && !/摘下|取下|松开|后来|随后|听见|听到/u.test(before);
+}
 
 // One verifier per filtered scene/source. Never use approximate n-gram quote
 // matching here: losing a single 没 can reverse the entire observation.
@@ -638,33 +674,38 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
     // Public, non-concealed scene events (spoken dialogue / open actions) witnessed
     // by a verified co-present participant whose physical presence is anchored in the
     // same unbroken scene without any denial, departure, sleep, or scene switch.
-    const resolveCoPresentWitness = (quote, start, names, rawNpc, ownerId, isProtag, isCardSpeaker, type, fact) => {
+    const resolveCoPresentWitness = (quote, start, names, rawNpc, ownerId, isProtag, isCardSpeaker, type, fact,deny) => {
         if (type !== 'WITNESS' || !quote) return null;
-        if (!isInActiveRoster(rawNpc, ownerId, names)) return null;
+        if (!isInActiveRoster(rawNpc, ownerId, names)) return deny('引文未包含获知者，且不在本场名单中');
         const content = clean(fact?.content);
-        if (!content || fact?.isSecret || fact?.subtle || fact?.requiresAbilities?.length) return null;
-        if (concealed.test(content) || SOLO_OR_PRIVATE_RE.test(content) || SOLO_OR_PRIVATE_RE.test(quote)) return null;
+        if (!content) return deny('目击授权缺少可核对的事实内容');
+        if (fact?.isSecret || fact?.subtle || fact?.requiresAbilities?.length)
+            return deny('秘密、隐蔽或需专长的事实不能仅凭同场授予');
+        if (concealed.test(content) || SOLO_OR_PRIVATE_RE.test(content) || SOLO_OR_PRIVATE_RE.test(quote))
+            return deny('隐瞒、独处或私下行为缺少直接目击证据');
         let topicCheck = content;
         for (const n of names) topicCheck = topicCheck.replaceAll(n, ' ');
         topicCheck = topicCheck.replace(/[.,;!?"]/gu, ' ').trim();
-        if (!overlaps(quote, topicCheck || content)) return null;
+        if (!overlaps(quote, topicCheck || content)) return deny('同场引文未覆盖该事实的内容');
         const preClause = body.slice(Math.max(0, start - 60), start).split(/[.!?;\n]/u).pop() || '';
-        if (hypothetical.test(preClause) || /(?:回忆|梦里|梦见|听说|据说|传闻|传言|想象|假设|如果|假如|假装|谎称)/u.test(preClause)) return null;
-        // Locate nearest physical presence anchor of this character within ±1400 chars.
+        if (hypothetical.test(preClause) || /(?:回忆|梦里|梦见|听说|据说|传闻|传言|想象|假设|如果|假如|假装|谎称)/u.test(preClause))
+            return deny('引文处于回忆、假设或转述语境，不能证明现场目击');
+        // Never use a later arrival or a mere mention (including a name in
+        // dialogue) as the anchor. A new arrival can support subsequent events.
         const winStart = Math.max(0, start - 1400);
-        const winEnd = Math.min(body.length, start + quote.length + 1400);
+        const winEnd = start;
         const candidates = [];
         const pushCandidate = (absPos, len, kind) => {
             if (absPos < 0) return;
             // Skip bare "Name:" speaker header prefix unless this is the speaking card character.
             if (absPos === 0 && body[len] === ':' && !isCardSpeaker) return;
-            const beforeAnchor = body.slice(Math.max(0, absPos - 30), absPos);
-            if (hypothetical.test(beforeAnchor)) return;
-            const anchorPred = body.slice(absPos + len, absPos + len + 40).split(/[,.!?\n;]/u)[0].trim();
-            if (onlyPresence.test(anchorPred)) return;
+            const beforeAnchor = narrativeBody.slice(Math.max(0, absPos - 64), absPos).split(/[.!?;\n,]/u).pop().trim();
+            if (hypothetical.test(beforeAnchor) || /听说|据说|以为|梦见|提到|说起|提起|想到|想起|转述|希望|邀请|要求|让|通知|告诉/u.test(beforeAnchor)) return;
+            const anchorPred = narrativeBody.slice(absPos + len, start).split(/[,.!?\n;]/u)[0].trim();
+            if (onlyPresence.test(anchorPred) || !physicalPresence.test(anchorPred)) return;
             candidates.push({ pos: absPos, len, kind, dist: absPos <= start ? (start - (absPos + len)) : (absPos - (start + quote.length)) });
         };
-        const sliceBody = body.slice(winStart, winEnd);
+        const sliceBody = narrativeBody.slice(winStart, winEnd);
         for (const n of names) {
             if (!n) continue;
             for (let idx = sliceBody.indexOf(n); idx >= 0; idx = sliceBody.indexOf(n, idx + n.length)) {
@@ -682,14 +723,17 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
                 pushCandidate(winStart + m.index, m[0].length, 'firstPerson');
             }
         }
-        if (!candidates.length) return null;
+        if (!candidates.length) return deny(contradictedAnnouncement(prose,names,fact?.content)
+            ? '原文显示事后才到或当时未听到发言' : '引文未包含获知者，事发前未找到实际在场的证据');
         candidates.sort((a, b) => a.dist - b.dist);
         const quoteEnd = start + quote.length;
+        let blocked=false;
         for (const cand of candidates) {
             const between = cand.pos + cand.len <= start
                 ? body.slice(cand.pos + cand.len, start)
                 : (cand.pos >= quoteEnd ? body.slice(quoteEnd, cand.pos) : '');
             if (CO_PRESENT_BREAK_RE.test(between)) continue;
+            if (perceptionBlocked.test(narrativeBody.slice(cand.pos, start))) { blocked=true;continue; }
             const spanStart = Math.min(cand.pos, start);
             const spanEnd = Math.max(cand.pos + cand.len, quoteEnd);
             return {
@@ -702,7 +746,8 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
                 ...(isCardSpeaker ? { firstPersonRefs: ['我', 'i'] } : {})
             };
         }
-        return null;
+        return deny(blocked ? '在场至事发之间出现听不见、看不到或感知受阻的描述' :
+            '在场至事发之间出现离场、失去意识或转场等中断');
     };
     const resolveQuotedSpeakerActor = (quote, start, names, isProtag, isCardSpeaker, type, fact) => {
         if (type !== 'ACTOR' || !quote) return null;
@@ -816,6 +861,24 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
         const protagRefs = isProtag ? protagSecondPerson(narrativeQuote) : [];
         const cardSpeakerRefs = isCardSpeaker ? speakerFirstPerson(narrativeQuote) : [];
         const type = grant.sourceType ?? 'WITNESS';
+        if (type === 'WITNESS' && quote) {
+            // A provider can include the listener's *later* arrival or a
+            // quoted mention in the excerpt itself. Neither proves perception.
+            const refs = [...names,...protagRefs,...cardSpeakerRefs];
+            if (refs.some(n=>quote.includes(n)) && !refs.some(n=>narrativeQuote.includes(n)))
+                return '仅在对白中提及，无法证实目击';
+            for (const n of refs) {
+                const at = indexOfRef(narrativeQuote,n);
+                if (at < 0) continue;
+                const after = narrativeQuote.slice(at+n.length).split(/[.!?;\n]/u)[0];
+                // Explicit observations have their own subject-aware checks
+                // below. A denial in another person's clause cannot veto one.
+                if ((perceptionBlocked.test(after.split(',',1)[0]) && !observation.test(after)) ||
+                    (at > 0 && /^(?:这时|这才|才|刚刚|刚|随后|此时|直到.{0,12}才)*(?:第一次)?(?:走进|抵达|赶到|到达|进场|到场|回到|返回)/u.test(after) &&
+                    !observation.test(after) && overlaps(quote.slice(0,at),clean(fact?.content))))
+                    return '事件发生时未能目击';
+            }
+        }
         let pronounInfo = null;
         if (quote && !names.some(n => quote.includes(n))) {
             if (protagRefs.length) {
@@ -823,11 +886,13 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
             } else if (cardSpeakerRefs.length) {
                 pronounInfo = { contextStart: start, pronounNames: cardSpeakerRefs, firstPerson: true };
             } else {
+                let witnessIssue='';
                 pronounInfo = resolvePronounAntecedent(quote, start, names, type)
                     || resolveSameSentenceSubject(quote, start, names, type, fact, isProtag, isCardSpeaker)
                     || resolveQuotedSpeakerActor(quote, start, names, isProtag, isCardSpeaker, type, fact)
-                    || resolveCoPresentWitness(quote, start, names, grant.npcId, ownerId, isProtag, isCardSpeaker, type, fact);
-                if (!pronounInfo) return '引文未包含获知者';
+                    || resolveCoPresentWitness(quote, start, names, grant.npcId, ownerId, isProtag, isCardSpeaker, type, fact,
+                        reason=>{witnessIssue=reason;return null;});
+                if (!pronounInfo) return witnessIssue || '引文未包含获知者';
             }
         }
         const evalQuote = pronounInfo?.sameSentence ? pronounInfo.expandedQuote : quote;

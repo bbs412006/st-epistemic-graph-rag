@@ -3,7 +3,7 @@ import { acceptedPromise, soloAction, explicitLie } from './action_evidence.js';
 // Narrator classification and verified public background.
 import { attributionKey, attributionRows, literalActor, literalSentences, serviceNotice } from './narrator_memory.js';
 import { historyOf, rebuildKnowledge } from './knowledge_history.js';
-import { deniedWitnessInSource, npcGrantVerifier, surfaceWitnessInSource } from './npc_evidence.js';
+import { contradictedAnnouncement, deniedWitnessInSource, npcGrantVerifier, surfaceWitnessInSource } from './npc_evidence.js';
 import { compareFactsChronologically, escapeXmlCloseTags, formatChronologicalLabel, words } from './graph_primitives.js';
 
 
@@ -55,7 +55,7 @@ export function setNarratorBackground(graph, id, enabled, secretConfirmed = fals
 // Revisit earlier versions' unambiguous omissions only when the host can
 // still verify the original selected row. Never rewrite fact text, IDs,
 // manually curated edges or a forgotten account.
-function reconcileKnownChanges(graph,fact,event,source) {
+function reconcileKnownChanges(graph,fact,event,source,onRepair) {
     if (!event?.floorStamp || event.backfill || event.npcRepair || event.partialDelta ||
         event.incompleteExtraction || event.segmentIds?.length || Number.isInteger(event.segmentIndex) ||
         !fact.state || fact.manual || fact.authorOriginalContent || fact.narratorChoice ||
@@ -72,7 +72,11 @@ function reconcileKnownChanges(graph,fact,event,source) {
         if (!own) return false;
         const grant={npcId:owner,sourceType:'ACTOR',factId:fact.id,sceneId:event.id,learnedAtMsg:fact.messageId,quote:own,
             ...(own!==fact.content && {distortedContent:own})};
-        if (!npcGrantVerifier(prose,graph)(grant,fact)) return graph.grantKnowledge(grant);
+        if (!npcGrantVerifier(prose,graph)(grant,fact)) {
+            const applied=graph.grantKnowledge(grant);
+            if (applied) onRepair?.(grant);
+            return applied;
+        }
     }
     if (!fact.supersedesFactId && /改藏|转移|改放/u.test(fact.content)) {
         const prose=source(fact)?.text;
@@ -96,7 +100,7 @@ function reconcileKnownChanges(graph,fact,event,source) {
 
 // The caller supplies only the current branch's filtered prose, after
 // reconciling changed/deleted floors. No API, embedding or history replay.
-export function reconcileAttribution(graph, sourceFor, { floor = null, audit = true, disabled = null } = {}) {
+export function reconcileAttribution(graph, sourceFor, { floor = null, audit = true, disabled = null, onRepair, onCorrection } = {}) {
     const result = { corrected: 0, repaired: 0, activated: 0 };
     const sources = new Map();
     const source = fact => {
@@ -134,15 +138,19 @@ export function reconcileAttribution(graph, sourceFor, { floor = null, audit = t
                 const event = graph.events.get(fact.eventId);
                 const surfaceOnly = fact.isSecret && event?.floorStamp && !event.segmentOf && !event.segmentIds?.length &&
                     surfaceWitnessInSource(basis.text, names, fact.content);
-                if (!basis.mayDeny && !surfaceOnly) continue;
+                const late=!!(event && !event.manual && !event.segmentOf && !event.segmentIds?.length &&
+                    (event.floorStamp || event.backfill?.refs?.length===1) && contradictedAnnouncement(basis.text,names,fact.content));
+                if (!basis.mayDeny && !surfaceOnly && !late) continue;
                 const history = historyOf(edge);
                 const keep = history.filter(r => r.sourceType !== 'WITNESS' || r.learnedAtMsg !== fact.messageId ||
                     r.forgotten || r.manual || r.distortedContent);
-                if (keep.length === history.length || !(surfaceOnly || deniedWitnessInSource(basis.text, names, fact.content, roster))) continue;
+                if (keep.length === history.length || !(late || surfaceOnly || deniedWitnessInSource(basis.text, names, fact.content, roster))) continue;
                 const changes = graph._correctionPlan(npcId, id, graph._knowledgeEntries(), [],
                     keep.length ? rebuildKnowledge(keep) : null);
                 graph._applyKnowledgeCorrection(changes);
                 fact.evidenceIssue = true;
+                onCorrection?.({factId:id,npcId,sourceType:'WITNESS',learnedAtMsg:fact.messageId},
+                    late ? '原文明示事后到场或未听到发言' : surfaceOnly ? '只能观察到表象，无法得知隐情' : '原文明确否定了该角色的目击');
                 result.corrected++;
             }
         }
@@ -166,7 +174,7 @@ export function reconcileAttribution(graph, sourceFor, { floor = null, audit = t
                 }
             }
         }
-        if (audit && fact?.state && reconcileKnownChanges(graph,fact,graph.events.get(fact.eventId),source)) {
+        if (audit && fact?.state && reconcileKnownChanges(graph,fact,graph.events.get(fact.eventId),source,onRepair)) {
             result.repaired++;
             continue;
         }
@@ -206,6 +214,7 @@ export function reconcileAttribution(graph, sourceFor, { floor = null, audit = t
             if (recoverPresence) event.participants=present;
             continue;
         }
+        onRepair?.({...grant,learnedAtMsg:fact.messageId});
         if (recoverPresence) graph.messagePresence.set(fact.messageId,new Set(event.participants));
         if (rejected.length) {
             event.rejectedPairs=event.rejectedPairs.filter(p=>p.factId!==fact.id || p.npcId!==grant.npcId);
@@ -236,7 +245,10 @@ export function reconcileAttribution(graph, sourceFor, { floor = null, audit = t
         if (!npcId) continue;
         const grant = { npcId, factId: fact.id, sourceType: 'ACTOR', sceneId: event.id,
             learnedAtMsg: fact.messageId, quote: fact.content };
-        if (!npcGrantVerifier(basis.text, graph)(grant, fact) && graph.grantKnowledge(grant)) result.repaired++;
+        if (!npcGrantVerifier(basis.text, graph)(grant, fact) && graph.grantKnowledge(grant)) {
+            result.repaired++;
+            onRepair?.(grant);
+        }
     }
     if (result.activated || result.preserved || result.verified) graph.graphVersion++;
     return result;

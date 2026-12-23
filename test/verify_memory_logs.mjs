@@ -24,6 +24,7 @@ import * as memoryAudit from '../memory_audit.js';
 import * as recallJudge from '../recall_judge.js';
 import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from '../haro_assets.js';
 import { runEvalSuite } from './verify_recall_quality.mjs';
+import { matchesWriteRow } from '../write_audit.js';
 
 function makeMockStorage({ quotaLimitBytes = Infinity } = {}) {
     const map = new Map();
@@ -600,6 +601,7 @@ let capturedWandActions = null;
     let blobSeq = 0;
 
     const uiSandbox = {
+        matchesWriteRow,
         HARO_CLOSED_DATA_URL,
         HARO_OPEN_DATA_URL,
         POPUP_TYPE: { DISPLAY: 'display' },

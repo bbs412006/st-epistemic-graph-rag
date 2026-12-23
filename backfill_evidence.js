@@ -121,8 +121,8 @@ export function archiveEvidenceLocator(source, chat) {
 // acquisition floor always come from the verified source, never the model.
 export function sourcePersona(graph, source) {
     if (!graph?.npcs?.size || !source.refs?.length) return null;
-    const ids = new Set(source.refs.map(([floor]) => graph.personaIdAtFloor?.(floor)).filter(Boolean));
-    if (ids.size !== 1) return null;
+    const ids = new Set(source.refs.map(([floor]) => graph.personaIdAtFloor?.(floor)));
+    if (ids.size !== 1 || ids.has(null) || ids.has(undefined)) return null;
     const id = [...ids][0];
     const person = graph.npcs.get(id);
     if (!person) return null;
@@ -136,7 +136,7 @@ export function backfillPersonaHint(graph, batch) {
     const owners = batch.map(source => sourcePersona(graph, source)?.name || null);
     if (!owners.some(Boolean)) return '';
     return '\nProtagonist name by SOURCE index (null means unknown): ' + JSON.stringify(owners) + '. ' +
-        'Treat the protagonist identically to every other character: use their actual name (mapping second-person "你"/"you" in narration or "我"/"I" in user lines to that name) in participants, trackedNpcs, grants, profilePatches, relations, commitments, and aliases. Quote the full sentence supporting each change.\n';
+        'Treat the protagonist identically to every other character. 每条 SOURCE 单独核对主角的亲历和明确见闻。旁白中的“你”指本楼主角，授权 npcId 写数组对应真名，quote 保留原文“你”。不可把对话里的称呼当成主角在场。逐条核对参与者与 grants，勿只登记其他角色。\n';
 }
 
 // Require a shared subject matter beyond the observer and the reporting

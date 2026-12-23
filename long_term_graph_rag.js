@@ -367,7 +367,7 @@ export class LongTermEpistemicGraph {
     formatNpcProfileText(...args) { return roleProfiles.formatNpcProfileText(this, ...args); }
     updateNpcProfile(...args) { return roleProfiles.updateNpcProfile(this, ...args); }
     retractProfileSources(events) { return roleProfiles.retractProfileSources(this,events); }
-    repairStoryRoles(read, floor, removedClaim) { return repairStoryRoles(this,read,floor,removedClaim); }
+    repairStoryRoles(read, floor, removedClaim, onRepair) { return repairStoryRoles(this,read,floor,removedClaim,onRepair); }
     applyStoryProfiles(options) { return applyStoryProfiles(this,options); }
     projectProfileChanges(...args) { return roleProfiles.projectProfileChanges(this, ...args); }
     rollbackProfileAtFloor(floorIndex) { return roleProfiles.rollbackProfileAtFloor(this, floorIndex); }
@@ -588,7 +588,7 @@ export class LongTermEpistemicGraph {
     // Per-NPC evidence, propagation and testimony.
     _evidenceAt(...args) { return knowledgeEngine._evidenceAt(this, ...args); }
     forgetKnowledge(npcId, factId, floor) { return knowledgeEngine.forgetKnowledge(this, npcId, factId, floor); }
-    applyGrants(grants) { return knowledgeEngine.applyGrants(this, grants); }
+    applyGrants(grants, onDecision) { return knowledgeEngine.applyGrants(this, grants, onDecision); }
     grantKnowledge(...args) { return knowledgeEngine.grantKnowledge(this, ...args); }
     propagateFact(...args) { return knowledgeEngine.propagateFact(this, ...args); }
     tell(...args) { return knowledgeEngine.tell(this, ...args); }

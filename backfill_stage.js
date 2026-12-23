@@ -11,6 +11,7 @@ import { extractAssistantStoryText } from './story_filter.js';
 import { rawPartProse } from './backfill_evidence.js';
 import { applyStoryBeliefs } from './perspective_beliefs.js';
 import { applyNpcRelations } from './role_turn.js';
+import { appendWriteAudit, auditFactOwners, auditReviewGaps, auditWrite, createWriteAudit, grantDecisionLogger, writeSourceLabel } from './write_audit.js';
 
 export function retireBackfillEvents(staged, ids) {
     if (!ids.size) return;
@@ -30,7 +31,7 @@ export function retireBackfillEvents(staged, ids) {
     staged.invalidateChaptersByFactIds(removed);
 }
 
-export async function stageBackfill(staged, decoded, {rows,sources,obsolete,approved,autoCommitments,signal,active,onNewNpcs=null}) {
+export async function stageBackfill(staged, decoded, {rows,sources,obsolete,approved,autoCommitments,signal,active,onNewNpcs=null,candidateNames,writeAudit}) {
     const vectorIds = new Set();
     const preservedCoreIds = new Set();
     const preservedCoreByContent = new Set();
@@ -59,7 +60,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
     // Use the same per-action audit after merging raw evidence. An
     // incomplete source can keep its confirmed facts without certifying
     // the original for hiding. A recap can never prove what a person saw.
-    function pendingEvidence(source,id) {
+    function pendingEvidence(source,id,audit) {
         const event=staged.events.get(id);
         if (!event || source.book) return false;
         const prose=sourceProse(source,event);
@@ -67,6 +68,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         const {gaps}=reviewTurn({graph:staged,event,prose,floor:event.messageId,
             autoCommitments,rawBackfill:true});
         if (!gaps.length) return false;
+        auditReviewGaps(audit,staged,event.messageId,gaps);
         event.reviewPending=true;
         event.backfill.archiveComplete=false;
         return true;
@@ -96,11 +98,22 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         const count=facts.length ? staged.projectProfileChanges(facts,floor,prose,explicit,event.id) : 0;
         return seeded+explicit.length+count;
     }
+    const examined=new Set();
     for (const item of decoded) {
         const id = item.event.id;
         const source = sources.get(id);
         if (!source) throw Error('来源已变化，请重新回填');
+        const audit=createWriteAudit(writeSourceLabel(source));
+        appendWriteAudit(audit,item.writeAudit);
         if (!source.book) item.event.backfill.swipe = source.swipe;
+        // A protagonist and roles created by an earlier roster already exist
+        // by their first real encounter. The creation hook alone misses them.
+        if (onNewNpcs && candidateNames) {
+            const ids=candidateNames([item]).map(n=>staged.resolveNpcId(n,{floor:item.event.messageId}))
+                .filter(n=>staged.npcs.has(n) && !examined.has(n));
+            for (const n of ids) examined.add(n);
+            if (ids.length) profiles+=onNewNpcs([...new Set(ids)],item.event.messageId,id);
+        }
         if (!item.facts.length) {
             const prior = staged.events.get(id)?.backfill;
             // Store only the receipt. A second empty answer must
@@ -127,13 +140,19 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
                     ...(item.event.identityNotes?.length && {identityNotes:item.event.identityNotes}),
                     participants:item.event.participants.filter(name=>staged.npcs.has(name)) });
                 if (receipt.noNewFacts && !item.skippedCount) projectRoles(item,source,staged.events.get(id));
-                if (receipt.noNewFacts && pendingEvidence(source,id)) {
+                if (receipt.noNewFacts && pendingEvidence(source,id,audit)) {
                     delete receipt.noNewFacts;
                     receipt.attemptOnly=true;
                     partial++;
                 } else if (receipt.noNewFacts) quiet++;
                 else { receipt.attemptOnly = true; empty++; }
             } else empty++;
+            if (!audit.rows.length) {
+                const quiet=item.event.backfill.noNewFacts;
+                auditWrite(audit,staged,item.event.messageId,null,'事实提取',quiet?'无新增':'未入图',
+                    quiet ? '模型确认无新增事实' : '本来源没有返回可用事实，保留原有记录',!quiet);
+            }
+            appendWriteAudit(writeAudit,audit);
             continue;
         }
         for (const f of item.facts) {
@@ -163,10 +182,15 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         const previous = staged.events.has(id) ? staged.serialize({ binaryEmbeddings: true }) : null;
         const prevEdgeCount = previous ? countEventKnowledgeEdges() : 0;
         item.event.backfill.usable = true;
-        const merged = mergeBackfillItem(staged, item, rows, source.text);
+        const remap=new Map(), skipped=[];
+        const merged = mergeBackfillItem(staged, item, rows, source.text,{
+            remap,onSkip:(pair,reason,kept)=>skipped.push({pair,reason,kept,stage:'回填合并'})
+        });
+        const decisions=createWriteAudit(audit.origin);
         let seededInIngest = 0;
         const refused = await staged.ingestEvent(merged,{
             signal,skipEmbedding:true,identityProse:sourceProse(source,item.event),
+            onGrantDecision:grantDecisionLogger(decisions,staged,item.event.messageId),
             onNewNpcs: onNewNpcs ? ((ids, ev) => { seededInIngest += Number(onNewNpcs(ids, ev.messageId, ev.id)) || 0; }) : null
         });
         if (!active()) return null;
@@ -197,17 +221,30 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             const floor = merged.event.messageId;
             const row = rows[floor];
             if (row && !row.is_user && !row.is_system) local = staged.reconcileAttribution(
-                () => approved?.text || turnEvidence(rowData(row).text, floor).prose, { floor, audit: false });
+                () => approved?.text || turnEvidence(rowData(row).text, floor).prose,
+                { floor, audit: false, onRepair:grantDecisionLogger(decisions,staged,floor,'本地补认',true) });
         }
         const changes=project(item,source,merged.event,!refusedCount && !item.skippedCount ? merged.facts : []);
         profiles+=changes;
         projectRoles(merged,source,staged.events.get(id));
-        const pending=!refusedCount && !item.skippedCount && pendingEvidence(source,id);
+        // Resolve incoming references only after the merge has decided which
+        // earlier fact (if any) owns this occurrence.
+        for (const row of [...(item.rejected || []),...skipped]) {
+            const factId=remap.get(row.pair.factId);
+            const floor=row.pair.learnedAtMsg ?? staged.facts.get(factId)?.messageId ?? item.event.messageId;
+            auditWrite(audit,staged,floor,{...row.pair,factId:factId || row.pair.factId},
+                row.stage || '引文核验',
+                row.kept?'已保留':'未写入',row.reason,!row.kept,{local:!factId});
+        }
+        appendWriteAudit(audit,decisions);
+        auditFactOwners(audit,staged,remap.values(),item.event.messageId);
+        const pending=!refusedCount && !item.skippedCount && pendingEvidence(source,id,audit);
         if (!pending && !receipt.book && !refusedCount && !item.skippedCount) {
             if (buildFloorCoverageIndex(staged).profileEvents.has(id)) {
                 receipt.profileOnly=true;
                 receipt.archiveComplete=false;
                 confirmed++;
+                appendWriteAudit(writeAudit,audit);
                 continue;
             }
         }
@@ -215,6 +252,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             receipt.worldOnly = true;
             receipt.archiveComplete = false;
             confirmed++;
+            appendWriteAudit(writeAudit,audit);
             continue;
         }
         receipt.archiveComplete = !pending && item.skippedCount === 0 && refusedCount === 0 && (item.epistemicGrants.length > 0 || local?.repaired > 0) &&
@@ -248,11 +286,19 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             }
             confirmed++;
             writtenGrants += Math.max(0, countEventKnowledgeEdges() - prevEdgeCount);
+            appendWriteAudit(writeAudit,audit);
         } else {
             partial++;
             const nextEdgeCount = countEventKnowledgeEdges();
-            if (previous && nextEdgeCount <= prevEdgeCount) { staged.deserialize(previous); profiles-=(changes+seededInIngest); }
+            if (previous && nextEdgeCount <= prevEdgeCount) {
+                staged.deserialize(previous);
+                profiles-=(changes+seededInIngest);
+                const reason='复提不完整且未增加知情记录，已恢复原存档';
+                auditWrite(audit,staged,item.event.messageId,null,'回填合并','已回退',reason);
+                appendWriteAudit(writeAudit,audit,reason);
+            }
             else {
+                appendWriteAudit(writeAudit,audit);
                 writtenGrants += Math.max(0, nextEdgeCount - prevEdgeCount);
                 if (retrySpans) Object.assign(receipt,{retrySpans,retryTextStamp});
             }

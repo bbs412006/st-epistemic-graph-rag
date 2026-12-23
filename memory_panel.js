@@ -8,8 +8,9 @@ import { mountScroll } from './ui_scroll.js';
 import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 import { showSource, storySource } from './ui_profile_source.js';
+import { matchesWriteRow } from './write_audit.js';
 
-const PANEL_VERSION = '3.1.1';
+const PANEL_VERSION = '3.1.2';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -1910,7 +1911,7 @@ function logsTabHtml(state = {}) {
           <div class="egm-logs-search-row">
             <label class="egm-lookup">
               ${egIcon('search')}
-              <input class="text_pole egm-search-input egm-logs-search" type="search" data-logs="search" aria-label="搜索日志" placeholder="搜角色、#楼号或状态码" value="">
+              <input class="text_pole egm-search-input egm-logs-search" type="search" data-logs="search" aria-label="搜索日志" placeholder="搜角色、#楼号、f编号或原因" value="">
             </label>
             <div class="egm-logs-more-wrap">
               <button class="menu_button egm-btn-sm" type="button" data-action="toggleLogMore" aria-label="更多日志操作" aria-expanded="${logMoreOpen}">更多${egIcon('down')}</button>
@@ -4413,6 +4414,19 @@ async function handleClick(event) {
             }
             return;
         }
+        if (action === 'copyWriteAudit') {
+            const list=button.closest('[data-state="logsList"]');
+            const data=actions.getLogs();
+            const entry=data.chatId===logMarkup.get(list)?.chatId &&
+                data.entries.find(r=>r.id===button.dataset.logId);
+            if (!entry?.stats?.writeAudit) {setNotice('该条日志已失效，请重新打开日志','warn');return;}
+            const anonymous=button.dataset.anonymous==='true';
+            try {
+                await navigator.clipboard.writeText(writeLogText(entry,anonymous));
+                setNotice(anonymous ? '已复制匿名诊断，已移除姓名和事实摘要' : '已复制明细，分享前请检查角色名和剧情','ok');
+            } catch {setNotice('剪贴板不可用，可以长按明细选择文字','warn');}
+            return;
+        }
         if (action === 'logPage') {
             syncExpandedLogDetailsFromDom();
             logPage = Number(button.dataset.page) || 0;
@@ -6437,6 +6451,85 @@ function renderLogStages(entry) {
     return sections.join('');
 }
 
+// Keep all decisions about one fact together, including an initial
+// rejection followed by a successful grant in the same smart backfill.
+function writeLogGroups(entry) {
+    const groups=new Map();
+    const q=logSearchQuery.trim().toLowerCase();
+    for (const row of entry.stats.writeAudit.rows) {
+        const key=JSON.stringify([row.floor,row.shortId || row.factId,row.shortId ? '' : row.origin]);
+        if (!groups.has(key)) groups.set(key,{head:row,rows:[],match:false,issue:false});
+        const group=groups.get(key);
+        group.rows.push(row);
+        group.issue ||= row.issue;
+        group.match ||= matchesWriteRow(row,q);
+    }
+    const all=[...groups.values()].sort((a,b)=>Number(b.issue)-Number(a.issue));
+    const matches=all.filter(g=>g.match);
+    return matches.length ? matches : all;
+}
+
+function writeLogText(entry,anonymous) {
+    const names=new Map(), ids=new Map();
+    const audit=entry.stats.writeAudit;
+    const lines=['哈罗 v'+PANEL_VERSION+' · '+(anonymous?'匿名诊断':'记忆写入明细')+' · '+formatLogTime(entry.ts)];
+    for (const {head,rows} of writeLogGroups(entry)) {
+        const id=head.shortId || head.factId;
+        if (id && !ids.has(id)) ids.set(id,'候选 '+(ids.size+1));
+        const label=anonymous && !/^f\d+$/i.test(id) ? ids.get(id) : id;
+        lines.push(['#'+head.floor,label,!anonymous && head.excerpt].filter(Boolean).join(' · '));
+        for (const row of rows) {
+            const who=[row.via,row.character].filter(Boolean).map(name=>{
+                if (!names.has(name)) names.set(name,'角色 '+(names.size+1));
+                return anonymous ? names.get(name) : name;
+            }).join(' → ');
+            const type=Object.hasOwn(sourceKinds,row.sourceType) && sourceTypeLabel(row.sourceType);
+            lines.push([row.origin!==row.stage && row.origin,row.stage,who,type,row.result,row.reason].filter(Boolean).join(' · '));
+        }
+    }
+    if (audit.omitted) lines.push('日志容量限制，另有 '+audit.omitted+' 项未保留');
+    return lines.join('\n');
+}
+
+function writeLogBody(entry,groups) {
+    const audit=entry.stats.writeAudit;
+    const id=escapeHtml(entry.id);
+    const cards=groups.map(({head,rows})=>{
+        const ref=[Number.isInteger(head.floor) && '#'+head.floor,head.shortId || head.factId].filter(Boolean).join(' · ');
+        const lines=rows.map(r=>{
+            const source=[r.origin!==r.stage && r.origin,r.stage].filter(Boolean).join(' · ');
+            const who=[[r.via,r.character].filter(Boolean).join(' → '),r.sourceType && sourceTypeLabel(r.sourceType)].filter(Boolean).join(' · ');
+            return `<div class="egm-write-line${r.issue?' is-warn':''}">
+              <span>${escapeHtml(source)}</span>
+              <div><b>${escapeHtml(r.result)}</b> ${escapeHtml(who)}</div>
+              ${r.reason && r.reason!=='通过知情核验' ? '<div>'+escapeHtml(r.reason)+'</div>' : ''}
+            </div>`;
+        }).join('');
+        return `<section class="egm-write-item"><div><strong>${escapeHtml(ref)}</strong> ${escapeHtml(head.excerpt || '')}</div>${lines}</section>`;
+    }).join('');
+    return `<div class="egm-write-tools">
+        <button type="button" class="menu_button egm-btn-sm" data-action="copyWriteAudit" data-log-id="${id}" data-anonymous="true">复制匿名诊断</button>
+        <button type="button" class="menu_button egm-btn-sm" data-action="copyWriteAudit" data-log-id="${id}">复制明细（含剧情）</button>
+        </div><div class="egm-write-help">每条事实按处理顺序展示，获知以最后一次核验为准。</div>
+        ${audit.omitted ? '<div class="egm-write-help">日志容量限制，优先保留问题记录，另有 '+audit.omitted+' 项未保留。</div>' : ''}
+        <div class="egm-write-list">${cards}</div>`;
+}
+
+function writeLogDetails(entry,deferred) {
+    const audit=entry.stats?.writeAudit;
+    if (!audit?.rows?.length) return '';
+    const key=entry.id+'-writes';
+    const groups=writeLogGroups(entry);
+    const count=groups.reduce((n,g)=>n+g.rows.length,0);
+    const issues=groups.reduce((n,g)=>n+g.rows.filter(r=>r.issue).length,0);
+    const open=logPromptOpenState.get(key);
+    const lazy=!open && count>8;
+    if (lazy) deferred.set(key,entry);
+    return `<details class="egm-log-prompt-details egm-write-details" data-stage="writes" data-log-prompt="${escapeHtml(key)}" ${open?'open':''}>
+      <summary>记忆写入明细 · ${count<audit.rows.length?'匹配 ':''}${count} 项${issues?' · 受阻 '+issues+' 次':''}${audit.omitted?'（节选）':''}</summary>
+      ${lazy?'':writeLogBody(entry,groups)}</details>`;
+}
+
 // A list retains at most one page of folded traces. Replace the backing
 // entries even when the visible summaries are unchanged.
 const logMarkup = new WeakMap();
@@ -6448,13 +6541,14 @@ function showLogList(node, chatId, html, deferred = null, judgeBusy = false) {
 
 function openLogDetails(event) {
     const details = event.target;
-    const id = details.dataset?.logDetails;
+    const writes=details.dataset?.stage==='writes';
+    const id = writes ? details.dataset.logPrompt : details.dataset?.logDetails;
     if (!id || !details.open) return;
     const list = details.closest('[data-state="logsList"]');
     const page = logMarkup.get(list);
     const entry = page?.deferred?.get(id);
     if (!entry) return;
-    details.insertAdjacentHTML('beforeend', renderLogBody(entry, page.judgeBusy));
+    details.insertAdjacentHTML('beforeend', writes ? writeLogBody(entry,writeLogGroups(entry)) : renderLogBody(entry, page.judgeBusy));
     page.deferred.delete(id);
     // Content has been added to the cached skeleton.
     page.html = null;
@@ -6778,6 +6872,11 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
         if (logFilter === 'unrated' && (entry.kind !== 'recall' || entry.recallSkipped || isLogRated(entry))) return false;
         if (logFilter === 'low' && !isLogLowRated(entry)) return false;
         if (!q) return true;
+        if (entry.stats?.writeAudit?.rows?.length) {
+            if (entry.stats.writeAudit.rows.some(row=>matchesWriteRow(row,q))) return true;
+            if (/^#\d+$/.test(q)) return entry.floor===Number(q.slice(1));
+            if (/^f\d+$/.test(q)) return false;
+        }
         const haystack = [
             entry.title,
             entry.summary,
@@ -6825,11 +6924,12 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
                 <div class="egm-log-head-left">
                   <span class="egm-ta-pill ${meta.cls}">${egIcon(meta.icon)} ${escapeHtml(meta.label)}</span>
                   ${entry.title && entry.title !== meta.label ? `<strong class="egm-log-title">${escapeHtml(entry.title)}</strong>` : ''}
-                  ${floorBadge}
+                  ${entry.title?.includes('第 '+entry.floor+' 楼') ? '' : floorBadge}
                 </div>
                 <span class="egm-log-time">${escapeHtml(timeStr)}</span>
               </div>
               ${entry.summary && entry.summary !== (entry.title || meta.label) ? `<div class="egm-log-op-summary">${escapeHtml(entry.summary)}</div>` : ''}
+              ${writeLogDetails(entry,deferred)}
               ${entry.stats?.diagnostics ? logStage(entry, 'diagnostic', entry.stats.diagnostics, entry.opType === 'generation_stop' ? '生成诊断' : '接口诊断') : ''}
             </article>`;
         }

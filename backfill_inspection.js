@@ -12,6 +12,7 @@ import { unreportedDeletion } from './branch_sync.js';
 import { embedder, graph } from './runtime_session.js';
 import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
 import { boundedTurnWait } from './turn_lifecycle.js';
+import { grantReviewSources } from './backfill_grants.js';
 
 export function findRealtimeGapFloorsSync(floors, rawChat, targetGraph, storyFilter = null) {
     return assessFloorsRealtimeCoverage(floors, rawChat, targetGraph, {
@@ -38,7 +39,7 @@ export function changedMemorySource(source, chat) {
 
 // Plan against the selected chat, independently of the writer's history window.
 // Both preview and extraction call this, including the final check before commit.
-export function inspectBackfillSources(ctx, bookName, book, mode, snapshot, attemptedKeys = new Set()) {
+export function inspectBackfillSources(ctx, bookName, book, mode, snapshot, attemptedKeys = null) {
     const { chat } = ctx;
     const storyFilter = currentStoryFilter();
     const diagnostics = {};
@@ -46,7 +47,7 @@ export function inspectBackfillSources(ctx, bookName, book, mode, snapshot, atte
     const onlyBook = mode === 'book';
     const books = bookName ? planSources(ctx, bookName, book, true) : [];
     const units = onlyBook ? books : mode === 'transam_gaps'
-        ? planTransamGapSources(ctx, bookName, book, snapshot, { storyFilter, requireKnowledge: true, diagnostics, index, attemptedKeys })
+        ? planTransamGapSources(ctx, bookName, book, snapshot, { storyFilter, requireKnowledge: true, diagnostics, index, attemptedKeys:attemptedKeys || new Set() })
         : planSources(ctx, bookName, book, false, { rawFirst: true, storyFilter, diagnostics });
     const branch = onlyBook ? null : reviewRealtime(snapshot, chat, index, storyFilter);
     const realtime = branch?.floors || new Set();
@@ -146,6 +147,29 @@ export function inspectBackfillSources(ctx, bookName, book, mode, snapshot, atte
             }
         }
     }
+    // A completed receipt for one owner does not settle a different owner.
+    // Do not re-extract a whole verified reply to repair a single pair.
+    const grantFloors=new Set();
+    if (mode==='gap') {
+        const inspect=new Set();
+        for (const [floor,parts] of pieces) {
+            if (parts.length!==1 || stale.has(floor) || hidden.has(floor) || quarantined.has(floor)) continue;
+            grantFloors.add(floor);
+            if (!attemptedKeys || states.get(floor)==='partial') inspect.add(floor);
+        }
+        if (inspect.size) for (const row of grantReviewSources(snapshot,ctx,inspect)) {
+            const {floor,event,only}=row;
+            if (states.get(floor)==='completed' || (only && (event.reviewPending || event.coverageComplete))) {
+                missing.add(floor);
+                covered.delete(floor);
+                states.set(floor,'partial');
+                if (only && (event.reviewPending || event.coverageComplete)) {
+                    const i=planned.findIndex(src=>!src.book && src.refs.length===1 && src.refs[0][0]===floor);
+                    if (i>=0) planned.splice(i,1);
+                }
+            }
+        }
+    }
     const obsoleteBooks = [...obsolete].filter(id => snapshot.events.get(id)?.backfill?.book === bookName);
     const regroup = Boolean(bookName && obsoleteBooks.length > 0 && books.some(s => !settledUnit(backfillUnitStatus(snapshot, s, index))));
     const preview = {
@@ -156,7 +180,7 @@ export function inspectBackfillSources(ctx, bookName, book, mode, snapshot, atte
         ...(confirmedBodyFloors.length && {confirmedBodyFloors}),
         hiddenFloors: sorted(hidden), userFloors, emptyFloors: empty, archiveUnits: planned.filter(s => s.book).length
     };
-    return { planned, index, obsolete, preview, diagnostics, storyFilter, regroup };
+    return { planned, index, obsolete, preview, diagnostics, storyFilter, regroup, grantFloors };
 }
 
 export async function previewBackfill() {
