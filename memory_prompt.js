@@ -8,6 +8,7 @@ import { addMemoryReminder, compareFactsChronologically, escapeXmlCloseTags, foc
 import { threadHint } from './narrative_threads.js';
 import { selectSubjectiveRelations } from './epistemic_feedback.js';
 import { selectRelevantNpcChapters } from './chapter_consolidation.js';
+import { DEFAULT_RECALL_SINGLE_RULES, DEFAULT_RECALL_SCENE_RULES, interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
 
 
 // An async retrieval may have completed before an edit, swipe or lapse.
@@ -28,7 +29,7 @@ export function _liveRecall(graph, npc, item, floor) {
 /**
  * 将检索结果格式化为注入模型的双界认知边界 XML 提示词块
  */
-export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=false, activeFacts = [], coreFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, outEmittedFacts = null, outHistoricalFactIds = null, outEmittedHistorical = null, outCommitmentReminders = null, outFocusLines = null, compactRules = false, queryContext = null, presetCalendar = false, visibleFullFloors = null, hiddenFloorCeiling = null, queryText = '' }) {
+export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=false, activeFacts = [], coreFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, customPrompts = null, outEmittedFacts = null, outHistoricalFactIds = null, outEmittedHistorical = null, outCommitmentReminders = null, outFocusLines = null, compactRules = false, queryContext = null, presetCalendar = false, visibleFullFloors = null, hiddenFloorCeiling = null, queryText = '' }) {
     const rOpts = normalizeRecallV2Options(recallOptions ?? graph.recallOptions);
     const resolvedNpc = graph.resolveNpcId(npcId);
     if (graph.archivedNpcs.has(resolvedNpc)) return '';
@@ -143,17 +144,20 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     }
 
     const guard = !tightBudget && questionGuard(queryContext?.queryText, sortedActive);
-    const footer = (compactRules || tightBudget
+    const effectiveCustomPrompts = customPrompts || recallOptions?.customPrompts || null;
+    const customSingleRules = resolveCustomPrompt(effectiveCustomPrompts, 'recallSingleRules', '');
+    const resolvedNpcEsc = escapeXmlCloseTags(resolvedNpc);
+    const singleRulesBody = customSingleRules
+        ? interpolatePromptTemplate(customSingleRules, { npcName: resolvedNpcEsc }).replace(/<\/epistemic_long_term_memory\s*>/gi, '')
+        : interpolatePromptTemplate(DEFAULT_RECALL_SINGLE_RULES, { npcName: resolvedNpcEsc });
+    const footer = (!customSingleRules && (compactRules || tightBudget)
         ? [
-            `【知情锚定】：${escapeXmlCloseTags(resolvedNpc)} 按最后所知接戏；传闻留出处、离场变化需新证据，自然回应不报编号或规则。`,
+            `【知情锚定】：${resolvedNpcEsc} 按最后所知接戏；传闻留出处、离场变化需新证据，自然回应不报编号或规则。`,
             ...(guard ? [guard] : []),
             `</epistemic_long_term_memory>`
         ]
         : [
-            `【双界认知边界铁律】：`,
-            `1. 延续刚才的动作、物件去向与未了约定；常规细节自然带过。`,
-            `2. 凡未出现在上述子图及本人亲历上下文中的他人私事、暗格口令或不在场事件，${escapeXmlCloseTags(resolvedNpc)} 一律不知情；严禁凭世界书、全局概要或他人视角泄密（冲突时以本块为准）。`,
-            `3. 按最后所知接戏，传闻保留出处、猜测只凭眼前线索，有新证据再改口；让记忆自然落在言行中，勿报楼层、编号或解释规则。`,
+            singleRulesBody,
             ...(guard ? [guard] : []),
             `</epistemic_long_term_memory>`
         ]).join('\n');
@@ -468,15 +472,18 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
     const timelineHeader = !presetCalendar && graph.timeAnchor?.baseLabel && !tightBudget
         ? `[剧情时间轴] 当前时间（今天）：${escapeXmlCloseTags(currentStoryTime)} | 起始锚点：${escapeXmlCloseTags(graph.timeAnchor.baseLabel)}（以下记忆均已自动换算今天/昨天/几天前，按发生先后从早到晚排列）`
         : '';
-    const footer = (compactRules || tightBudget
+    const effectiveCustomPrompts = options.customPrompts || recallOptions?.customPrompts || null;
+    const customSceneRules = resolveCustomPrompt(effectiveCustomPrompts, 'recallSceneRules', '');
+    const sceneRulesBody = customSceneRules
+        ? customSceneRules.replace(/<\/epistemic_long_term_memory\s*>/gi, '')
+        : DEFAULT_RECALL_SCENE_RULES;
+    const footer = (!customSceneRules && (compactRules || tightBudget)
         ? [
             `【群像知情锚定】：各人按最后所知接戏。共知只限署名者，<private_memory> 仅属本人。听说非亲见，只凭可见线索猜测，不解释规则。`,
             `</epistemic_long_term_memory>`
         ]
         : [
-            `【多角色群像知情边界】：`,
-            `1. 仅上方标注的共知事实可由同场知情角色自然呼应；<private_memory> 内事实仅限对应角色本人知晓，其余角色严禁借用。传闻、推测不得说成亲见，缺乏证据时自然保留疑问，勿把楼层或编号当作答案。`,
-            `2. 离场者按最后所知接续，回来后只凭自己看到、听到的端倪修正判断。同一件事可以各有说法。让记忆体现在动作与措辞中，不逐条复述或解释规则。`,
+            sceneRulesBody,
             `</epistemic_long_term_memory>`
         ]).join('\n');
 

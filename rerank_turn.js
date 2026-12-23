@@ -66,6 +66,7 @@ export function createRerankTurn({ chatId, epoch, settings, context, background,
                 ...input, chatId, summaryApi: config, ctx: context,
                 cache: promptState.rerankLruCache, signal: worker.signal,
                 minScore: settings.llmRerankMinScore, cacheScope: route,
+                customSystemRules: settings.customPrompts?.llmRerank || '',
                 buildSystemPromptFn: typeof buildBackfillSystemPrompt === 'function' ? buildBackfillSystemPrompt : null,
                 isCurrent: () => valid() && remaining() > 0,
                 generateSummaryFn: (api, request, ctx) => {

@@ -16,3 +16,5 @@ export {reconcileRejectedPairs} from '../floor_evidence.js';
 export {currentRelations} from '../persona_link.js';
 export {buildInlineConsolidationPrompt} from '../episode_consolidation.js';
 export {quoteMatches} from '../backfill_evidence.js';
+export * from '../prompt_registry.js';
+

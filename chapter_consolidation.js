@@ -8,6 +8,7 @@
  */
 
 import { visibleKnowledge } from './memory_equivalence.js';
+import { DEFAULT_CHAPTER_CONSOLIDATION_TEMPLATE, interpolatePromptTemplate } from './prompt_registry.js';
 
 const wordSeg = new Intl.Segmenter('zh', { granularity: 'word' });
 
@@ -281,14 +282,17 @@ export function heuristicConsolidateChapter(npcId, candidate) {
     };
 }
 
-export function buildChapterConsolidationMessages(npcId, candidate) {
+export function buildChapterConsolidationMessages(npcId, candidate, customSystemTemplate = '') {
     const [startFloor = 0, endFloor = 0] = Array.isArray(candidate?.floorRange) ? candidate.floorRange : [0, 0];
     const items = Array.isArray(candidate?.items) ? candidate.items : [];
-    const sys = [
-        `从「${npcId}」本人的视角，在 #${startFloor}-${endFloor} 楼已知记忆中挑选 1 至 6 条关键记录。`,
-        '优先保留情节转折、关系变化和未决线索，避免重复，所选原文合计尽量不超过 240 字。',
-        '只输出 JSON 对象 {"picks":[1,3]}。数字是每行开头的序号，从 1 开始。不要使用楼号，不要生成标题或摘要。'
-    ].join('\n');
+    const template = typeof customSystemTemplate === 'string' && customSystemTemplate.trim()
+        ? customSystemTemplate.trim()
+        : DEFAULT_CHAPTER_CONSOLIDATION_TEMPLATE;
+    const sys = interpolatePromptTemplate(template, {
+        npcName: npcId,
+        startFloor,
+        endFloor
+    });
 
     const lines = items.map((it, i) => {
         const tag = it.sourceType === 'INFERRED' ? '推测' : it.distorted ? '失真传闻'

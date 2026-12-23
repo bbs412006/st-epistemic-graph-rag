@@ -20,6 +20,7 @@ import { changedMemorySource, readBackfillBook } from './backfill_inspection.js'
 import { retireBackfillEvents } from './backfill_stage.js';
 import { seedBackfillNpcsLocally } from './profile_tasks.js';
 import { appendWriteAudit, createWriteAudit } from './write_audit.js';
+import { resolveCustomPrompt } from './prompt_registry.js';
 
 export async function startNpcRepair(npcId, mode='smart') {
     if (archiveState.backfillJob || jobState.turnTasks.size || rubyBusy(currentChatId()) || scoreState.recallJudgeJob) throw Error('请先结束当前记忆任务或分析');
@@ -104,7 +105,8 @@ export async function startNpcRepair(npcId, mode='smart') {
             if(!single&&offset<sources.length&&batch[0].text.length+sources[offset].text.length<=7000)batch.push(sources[offset++]);
             progress('「'+target+'」智能补缺 '+total.scanned+'/'+sources.length+' · 新增 '+total.added+' · 补授 '+total.reused);
             const taInfo = detectTransAmPresence(ctx, globalThis);
-            const sys = buildBackfillSystemPrompt(npcRepairRules, {
+            const repairRules = resolveCustomPrompt(getSettings().customPrompts, 'npcRepair', npcRepairRules);
+            const sys = buildBackfillSystemPrompt(repairRules, {
                 mode: config.mode, customSystemPrefix: config.customSystemPrefix, kernelDetected: taInfo.kernel.active
             });
             const legacyKernelHeader = taInfo.kernel.active && !taInfo.patched && (config.mode === 'tavern' || config.mode === 'profile');

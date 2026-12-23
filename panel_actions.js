@@ -25,7 +25,7 @@ import { syncHaroBridgeState } from './integration_bridge.js';
 import { refreshMemoryPanel } from './memory_panel.js';
 import { matchesTurn, realtimeEventAt } from './turn_identity.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
-import { enqueueSilentTurnExtraction, settlePendingFloor } from './graph_extraction.js';
+import { enqueueSilentTurnExtraction, settlePendingFloor, defaultGraphRulesText } from './graph_extraction.js';
 import { confirmedCandidate } from './floor_coverage.js';
 import { hasManualHideMark, floorStamp, summaryBook } from './floor_source.js';
 import { formatBackfillSkipSummary, previewBackfillFloor } from './backfill_sources.js';
@@ -48,6 +48,25 @@ import { exportGraphJson, importGraphJson } from './graph_commands.js';
 import { receiptKey } from './opening_turn.js';
 import { checkLegacyFollowups } from './followup_tasks.js';
 import { enqueueProviderSave } from './provider_settings_save.js';
+import { calendarExtractionRules, extractionRules } from './extraction_rules.js';
+import { buildSilentTurnExtractionMessages } from './lore_profile_sync.js';
+import { RERANK_SYSTEM_RULES } from './recall_reranker.js';
+import { RECALL_JUDGE_RULES } from './recall_judge.js';
+import { PROFILE_REVIEW_RULES } from './profile_review.js';
+import { npcRepairRules } from './npc_repair.js';
+import {
+    DEFAULT_CHAPTER_CONSOLIDATION_TEMPLATE,
+    DEFAULT_GRANT_REVIEW_RULES,
+    DEFAULT_INLINE_CONSOLIDATION_TEMPLATE,
+    DEFAULT_LORE_PROFILE_RULES,
+    DEFAULT_PERSPECTIVE_TEMPLATE,
+    DEFAULT_RECALL_SCENE_RULES,
+    DEFAULT_RECALL_SINGLE_RULES,
+    MAX_CUSTOM_PROMPT_CHARS,
+    PROMPT_DEFINITIONS,
+    PROMPT_KEYS,
+    normalizeCustomPrompts
+} from './prompt_registry.js';
 
 let extensionUpdater;
 
@@ -143,6 +162,8 @@ export const wandActions = {
             providerProfiles: (Array.isArray(s.providerProfiles) ? s.providerProfiles : []).map(({name,kind})=>({name,kind})),
             keyStatus: Object.fromEntries(['summary','analysis','vector'].map(kind=>{ const c=s[kind+'Api']; return [kind,c?.mode==='openai-compatible' ? (c.savedApiKey ? '已永久保存' : (getSessionApiKey(kind,c) ? '已保存（当前会话）' : (validVault(c.vault) ? '旧加密密钥，需解锁或重新输入' : '未保存密钥'))) : '由酒馆管理或未启用']; })),
             settings: { ...s },
+            customPrompts: { ...(s.customPrompts || {}) },
+            prompts: wandActions.getPromptCatalog(),
             skipSummary,
             diagnostics: hasChat ? archiveState.lastBackfillDiagnostics : null,
             summaryKey: s.summaryApi?.mode || 'tavern',
@@ -1700,6 +1721,86 @@ export const wandActions = {
     },
     stopRecallJudge() {
         return stopRecallJudgeJob();
+    },
+    getPromptCatalog() {
+        const s = getSettings();
+        const presetCalendar = usesTransAmCalendar();
+        const allowBeliefs = s.recallV2?.theoryOfMind !== false;
+        const protagonistName = graph?.activePersonaId
+            ? (graph.npcs?.get(graph.activePersonaId)?.name || graph.activePersonaId)
+            : '';
+        const defaults = {
+            inlineGraph: typeof defaultGraphRulesText === 'function'
+                ? defaultGraphRulesText(presetCalendar, allowBeliefs, { hybridLight: false, protagonistName })
+                : '',
+            inlineGraphLight: typeof defaultGraphRulesText === 'function'
+                ? defaultGraphRulesText(presetCalendar, allowBeliefs, { hybridLight: true, protagonistName })
+                : '',
+            silentExtract: typeof buildSilentTurnExtractionMessages === 'function'
+                ? (buildSilentTurnExtractionMessages({ personaName: protagonistName, allowBeliefs, presetCalendar })?.[0]?.content || '')
+                : '',
+            perspectiveGuard: DEFAULT_PERSPECTIVE_TEMPLATE,
+            recallSingleRules: DEFAULT_RECALL_SINGLE_RULES,
+            recallSceneRules: DEFAULT_RECALL_SCENE_RULES,
+            episodeConsolidate: DEFAULT_INLINE_CONSOLIDATION_TEMPLATE,
+            llmRerank: typeof RERANK_SYSTEM_RULES === 'string' ? RERANK_SYSTEM_RULES : '',
+            backfillExtract: presetCalendar
+                ? (typeof calendarExtractionRules === 'string' ? calendarExtractionRules : '')
+                : (typeof extractionRules === 'string' ? extractionRules : ''),
+            grantReview: DEFAULT_GRANT_REVIEW_RULES,
+            profileReview: typeof PROFILE_REVIEW_RULES === 'string' ? PROFILE_REVIEW_RULES : '',
+            loreProfileSync: DEFAULT_LORE_PROFILE_RULES,
+            chapterConsolidate: DEFAULT_CHAPTER_CONSOLIDATION_TEMPLATE,
+            npcRepair: typeof npcRepairRules === 'string' ? npcRepairRules : '',
+            recallJudge: typeof RECALL_JUDGE_RULES === 'string' ? RECALL_JUDGE_RULES : ''
+        };
+        const customMap = normalizeCustomPrompts(s.customPrompts);
+        return PROMPT_DEFINITIONS.map(def => {
+            const defaultText = String(defaults[def.key] || '');
+            const customText = customMap[def.key] || '';
+            return {
+                key: def.key,
+                label: def.label,
+                group: def.group,
+                description: def.description,
+                placeholders: [...def.placeholders],
+                defaultText,
+                customText,
+                value: customText || defaultText,
+                isCustom: Boolean(customText)
+            };
+        });
+    },
+    async savePrompt(key, text) {
+        if (!PROMPT_KEYS.has(key)) throw Error('无效的提示词标识');
+        const s = getSettings();
+        const catalogBefore = wandActions.getPromptCatalog();
+        const entry = catalogBefore.find(item => item.key === key);
+        const defaultNorm = String(entry?.defaultText || '').replace(/\r\n/g, '\n').trim();
+        const cleaned = String(text ?? '').replace(/\r\n/g, '\n').trim().slice(0, MAX_CUSTOM_PROMPT_CHARS);
+        const next = normalizeCustomPrompts(s.customPrompts);
+        if (!cleaned || (defaultNorm && cleaned === defaultNorm)) {
+            delete next[key];
+        } else {
+            next[key] = cleaned;
+        }
+        s.customPrompts = next;
+        if (key === 'llmRerank') promptState.rerankLruCache?.clear();
+        if (key === 'recallJudge') scoreState.judgeLruCache?.clear();
+        if (typeof saveSettings === 'function') {
+            try { await saveSettings(); } catch { persistSettings(); }
+        } else {
+            persistSettings();
+        }
+        refreshMemoryPanel();
+        return {
+            key,
+            isCustom: Boolean(next[key]),
+            catalog: wandActions.getPromptCatalog()
+        };
+    },
+    resetPrompt(key) {
+        return wandActions.savePrompt(key, '');
     },
     getTransAmSummaryApi() {
         return typeof readTransAmSummaryApiConfig === 'function' ? readTransAmSummaryApiConfig(globalThis) : null;

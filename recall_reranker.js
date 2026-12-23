@@ -126,6 +126,7 @@ export async function rerankCandidatesWithLlm({
     fineTopK = 16,
     timeoutMs = 12000,
     cacheScope = '',
+    customSystemRules = '',
     isCurrent = () => true,
     onStage = null,
     signal = null
@@ -142,13 +143,16 @@ export async function rerankCandidatesWithLlm({
     const fineLim = Math.max(4, Math.min(coarseLim, Math.max(Number(topK) || 8, Number(fineTopK) || 16)));
     const maxTimeout = Math.min(60000, Math.max(2000, Number(timeoutMs) || 12000));
 
+    const baseRules = typeof customSystemRules === 'string' && customSystemRules.trim()
+        ? customSystemRules.trim()
+        : RERANK_SYSTEM_RULES;
     // Codex #13 修复：将实际生效的系统提示词（含 customSystemPrefix）一并纳入缓存摘要，避免改前缀后命中旧缓存
     const effectiveSystemPrompt = typeof buildSystemPromptFn === 'function'
-        ? buildSystemPromptFn(RERANK_SYSTEM_RULES, {
+        ? buildSystemPromptFn(baseRules, {
             mode: summaryApi.mode,
             customSystemPrefix: summaryApi.customSystemPrefix
         })
-        : RERANK_SYSTEM_RULES;
+        : baseRules;
 
     const digest = await stableDigestHex({
         v: 3, cacheScope,

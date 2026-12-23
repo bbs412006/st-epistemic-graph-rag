@@ -11,6 +11,7 @@ import { usesTransAmCalendar } from './turn_source.js';
 import { getContext } from '../../../extensions.js';
 import { graph } from './runtime_session.js';
 import { buildBackfillSystemPrompt, detectProviderModelInfo, detectTransAmKernel, generateSummary } from './provider_api.js';
+import { resolveCustomPrompt } from './prompt_registry.js';
 
 export function createBackfillRequests(ctx,settings,{controller,active,abortErr,setProgress,approved,sharedLore}) {
     const presetCalendar = usesTransAmCalendar();
@@ -22,7 +23,8 @@ export function createBackfillRequests(ctx,settings,{controller,active,abortErr,
         model: modelInfo.model,
         maxContext: modelInfo.maxContext
     });
-    const baseSysForEstimate = buildBackfillSystemPrompt(presetCalendar ? calendarExtractionRules : extractionRules, {
+    const baseRules = resolveCustomPrompt(settings?.customPrompts || getSettings().customPrompts, 'backfillExtract', presetCalendar ? calendarExtractionRules : extractionRules);
+    const baseSysForEstimate = buildBackfillSystemPrompt(baseRules, {
         mode: initialApiCfg.mode,
         customSystemPrefix: initialApiCfg.customSystemPrefix
     });
@@ -49,7 +51,7 @@ export function createBackfillRequests(ctx,settings,{controller,active,abortErr,
         const apiCfg = initialApiCfg;
         const transAmActive = detectTransAmKernel() && (apiCfg.mode === 'tavern' || apiCfg.mode === 'profile');
         const useInternalEscape = escaped && !transAmActive;
-        const baseSys = buildBackfillSystemPrompt(presetCalendar ? calendarExtractionRules : extractionRules, {
+        const baseSys = buildBackfillSystemPrompt(baseRules, {
             mode: apiCfg.mode,
             kernelDetected: transAmActive,
             customSystemPrefix: apiCfg.customSystemPrefix

@@ -8,6 +8,7 @@
 import { personSection, profileOwner, isProfileHeading, staticProfileFields, plainProfileField } from './profile_fields.js';
 import { characterRules } from './character_contract.js';
 import { isGenericTitleAlias } from './graph_primitives.js';
+import { DEFAULT_LORE_PROFILE_RULES, interpolatePromptTemplate } from './prompt_registry.js';
 
 const MECHANISM_ZH_TITLE_RE = /(?:思维链|状态栏|变量(?:表|规则|初始化)?|大总结|阶段摘要|事件｜|未决定事项|抽签池|立绘(?:展示|触发)?|插图规则|前端美化|正则规则|格式规范|输出格式|系统指令|行动选项|合理性审查)/;
 const MECHANISM_EN_TITLE_RE = /(?:^|[\s·_\/\-【\[])(?:cot|mvu|initvar|system|prompt|rule|format|schema|script|style|css|html|ui|summary)(?:$|[\s·_\/\-】\]])/i;
@@ -481,17 +482,10 @@ export function profileSettingSources(ctx,name,match) {
     return samples.filter(s=>{if(s.text.length>budget)return false;budget-=s.text.length;return true;});
 }
 
-export function buildLoreProfileMessages(npcName, aliases = [], encounterText = '', combinedLoreText = '') {
-    const sys = [
-        '你是角色固有属性骨架整理器。任务：根据角色设定世界书，结合该角色「首次登场这一楼」的实时语境，提取该角色此刻的固有静态属性档案（不是事件记忆）。',
-        '严格规则：',
-        '1. 必须以登场语境为当前阶段锚点！凡是属于未来阶段、高好感条件分支、尚未触发的黑化/结局路线或具体往事流水账，一律禁止写入。',
-        '2. 严格区分公开表征（同场他人可见）与内在底细（仅该角色本人视角可见，防泄密）。',
-        '3. aliases 仅填稳定的专属昵称/小名/代号，绝不填「大叔/老板/学姐/警官/先生」等通用泛称。',
-        '4. 每个文本字段保持精炼（<= 60 字），没明确依据的留空字符串 ""，绝不脑补。同一内容只填最合适的一个字段。',
-        '5. 仅输出一个纯 JSON 对象，不要 Markdown 代码块或多余解释：',
-        '{"identity":"","role":"","affiliation":"","appearance":"","status":"","publicTraits":"","privateTraits":"","aliases":[],"abilities":[]}'
-    ].join('\n');
+export function buildLoreProfileMessages(npcName, aliases = [], encounterText = '', combinedLoreText = '', customSystemRules = '') {
+    const sys = typeof customSystemRules === 'string' && customSystemRules.trim()
+        ? customSystemRules.trim()
+        : DEFAULT_LORE_PROFILE_RULES;
 
     const user = [
         `目标角色：${npcName}${aliases.length ? `（已知别名：${aliases.join('、')}）` : ''}`,
@@ -596,9 +590,10 @@ export function buildSilentTurnExtractionMessages({
     cardTitle = '',
     personaName = '',
     allowBeliefs = true,
-    storyScopeDesc = ''
+    storyScopeDesc = '',
+    customSystemRules = ''
 } = {}) {
-    const sys = [
+    const defaultSys = [
         '你是多角色知情边界图谱抽取器（Epistemic GraphRAG）。请阅读本轮「玩家输入」与「助手剧情正文」，仅提取影响后续剧情的关键原子事件、精确知情权限边以及角色固有属性变化。',
         '铁律：',
         '1. 玩家发言中未说出口的心理活动、计划、动机、感受对其他角色 0% 可见，严禁授权给任何未获知的角色。',
@@ -618,6 +613,9 @@ export function buildSilentTurnExtractionMessages({
         '9. 仅输出一个严格合法的 JSON 对象，不要代码块或额外说明：',
         '{"storyTime":"","location":"","present":[],"earlierPresent":[],"trackedNpcs":["本轮重要具名角色"],"userPresent":[],"facts":[{"id":"f1","content":"","quote":"正文原句","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"角色真名","factId":"f1","sourceType":"ACTOR","quote":"含角色名的本人获知原句"}],"aliases":{},"profilePatches":[{"npc":"角色真名","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quote":"具名原句"}],"relations":[],"commitments":[]}'
     ].join('\n');
+    const sys = typeof customSystemRules === 'string' && customSystemRules.trim()
+        ? interpolatePromptTemplate(customSystemRules.trim(), { personaName: personaName || '' })
+        : defaultSys;
 
     const metaLines = [
         `当前楼层：第 ${floor} 楼`,

@@ -267,7 +267,7 @@ export function apiDiagnosticLines(info) {
     const route = {openai:'OpenAI 兼容',google:'Google 原生',profile:'酒馆连接档',tavern:'酒馆主模型'}[info.protocol];
     const usage = [['输入',info.input],['输出',info.output],[info.reasoningIncluded?'其中思考':'思考',info.reasoning],['总计',info.total]]
         .filter(([,n])=>Number.isSafeInteger(n)).map(([label,n])=>label+' '+n);
-    const fields = [route, info.model, info.limit ? '上限 '+info.limit+' tokens（'+(info.custom?'自定义':'任务默认')+'）'
+    const fields = [route, info.stream ? '流式传输' : null, info.model, info.limit ? '上限 '+info.limit+' tokens（'+(info.custom?'自定义':'任务默认')+'）'
         : info.limit === null ? '输出上限由接口决定' : null];
     const request = [info.promptChars != null && '提示 '+info.promptChars+' 字符',
         info.responseChars != null && '返回文本 '+info.responseChars+' 字符',

@@ -3,6 +3,7 @@ import { analysisProvider, destination } from './judge_tasks.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 import { floorStamp } from './floor_source.js';
 import { panelState, promptState } from './runtime_state.js';
+import { normalizeCustomPrompts } from './prompt_registry.js';
 import { extension_prompt_types, getRequestHeaders, saveSettingsDebounced, setExtensionPrompt } from '../../../../script.js';
 
 export const MODULE = '[EpistemicGraphRAG]';
@@ -60,7 +61,8 @@ const defaultSettings = {
     summaryApi: { mode: 'tavern' },
     analysisApi: { mode: 'inherit' },
     vectorApi: { mode: 'disabled' },
-    providerProfiles: []
+    providerProfiles: [],
+    customPrompts: {}
 };
 // Only in-memory tickets hold routing identity. Never persist provider URLs or credentials.
 export function analysisRoute(s=getSettings()) {
@@ -165,6 +167,7 @@ export function getSettings() {
     }
     settings.backfillBatchTokens = normalizeBackfillBatchTokens(settings.backfillBatchTokens);
     settings.vectorTimeoutMs = normalizeVectorTimeoutMs(settings.vectorTimeoutMs);
+    settings.customPrompts = normalizeCustomPrompts(settings.customPrompts);
     return settings;
 }
 

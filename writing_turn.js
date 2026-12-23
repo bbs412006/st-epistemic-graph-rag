@@ -267,6 +267,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                     outSceneMerged: sceneMergedItems,
                     presetCalendar,
                     compactRules,
+                    customPrompts: s.customPrompts,
                     visibleFullFloors,
                     fallbackToVisible: true,
                     hiddenFloorCeiling
@@ -425,7 +426,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
             }
         }
         const shouldInjectPerspective = s.speakerMode === 'manual' || Boolean(context.groupId) || graph.npcs.has(resolvedNpc);
-        if (shouldInjectPerspective) perspective = graph.perspectiveFor(resolvedNpc);
+        if (shouldInjectPerspective) perspective = graph.perspectiveFor(resolvedNpc, s.customPrompts);
     }
     const perspectiveText = resolveHostExtensionPrompt([perspective, recentNarrativeFloors.size
         ? writerBoundary(recentRows, sceneAudience || [], isSceneMode ? '' : resolvedNpc) : ''].filter(Boolean).join('\n'), context);
@@ -477,7 +478,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                     requiredAudience.every(npc => Array.isArray(g.knowers) && g.knowers.includes(npc))
                 );
                 if (safeGroup) {
-                    consolidatePrompt = graph.buildInlineConsolidationPrompt?.(safeGroup) || '';
+                    consolidatePrompt = graph.buildInlineConsolidationPrompt?.(safeGroup, s.customPrompts?.episodeConsolidate) || '';
                     if (consolidatePrompt) {
                         const knowersSig = safeGroup.facts?.[0]
                             ? graph.computeFactKnowersSignature?.(safeGroup.facts[0].id, retrievalMsgId) || ''
@@ -582,6 +583,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
             outFocusLines: focusLines,
             presetCalendar,
             compactRules,
+            customPrompts: s.customPrompts,
             visibleFullFloors,
             hiddenFloorCeiling,
             queryText,

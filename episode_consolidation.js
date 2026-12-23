@@ -4,6 +4,7 @@
 // and never isCore) may be folded into a reversible episode overview.
 import { normalizeStoryTime, parseStoryDayKey, words } from './graph_primitives.js';
 import { extractLastJsonPayload } from './model_json.js';
+import { DEFAULT_INLINE_CONSOLIDATION_TEMPLATE, interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
 
 const SHORT_DIGIT_NOISE_RE = /^\d{1,2}$/;
 
@@ -634,12 +635,25 @@ export function reconcileConsolidatedEpisodes(graph) {
     return broken.length;
 }
 
-export function buildInlineConsolidationPrompt(group) {
+export function buildInlineConsolidationPrompt(group, customTemplate = '') {
     if (!group || !Array.isArray(group.facts) || group.facts.length < 2) return '';
     const childLines = group.facts
         .map(f => `- id=${f.shortId || f.id} [第${f.messageId}楼]: ${f.content}`)
         .join('\n');
-    return `\n\n<ta_consolidate_task>\n[可选记忆整理] 以下已离开近期窗口的同场景同知情组事实可合并为 1 条 120~180 字大事件总览（保留时间、地点、核心起因与结果；勿包含 ⭐ 核心记忆）。如本回合方便，请在 <ta_graph_delta> JSON 中额外附带：\n"consolidations": [{ "childIds": [...], "summary": "...", "timeRange": "...", "location": "..." }]\n待整理事实（知情者：${group.knowers.join('、')} | 建议范围：${group.timeRangeLabel}）：\n${childLines}\n</ta_consolidate_task>`;
+    const knowers = group.knowers.join('、');
+    const timeRange = group.timeRangeLabel || '';
+    const rawTemplate = typeof customTemplate === 'string' && customTemplate.trim()
+        ? customTemplate.trim().replace(/<\/?ta_consolidate_task\s*>/gi, '')
+        : DEFAULT_INLINE_CONSOLIDATION_TEMPLATE;
+    let body = interpolatePromptTemplate(rawTemplate, {
+        knowers,
+        timeRange,
+        facts: childLines
+    });
+    if (!rawTemplate.includes('{{facts}}')) {
+        body = `${body}\n待整理事实（知情者：${knowers} | 建议范围：${timeRange}）：\n${childLines}`;
+    }
+    return `\n\n<ta_consolidate_task>\n${body}\n</ta_consolidate_task>`;
 }
 
 export const EPISODE_CONSOLIDATION_SYSTEM_PROMPT = [

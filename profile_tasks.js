@@ -23,6 +23,7 @@ import { selectedRoleReader } from './branch_sync.js';
 import { reconcileRejectedPairs } from './floor_evidence.js';
 import { reviewTurn } from './turn_review.js';
 import { profileCandidates, profileReviewPlan, profileBatches, profilePacket, PROFILE_REVIEW_RULES, decodeProfileReview, applyProfileReview } from './profile_review.js';
+import { resolveCustomPrompt } from './prompt_registry.js';
 
 export async function consolidateChapters(npcId,{useLlm,minFactsPerChapter,keepRecentFloors},signal,valid) {
         const chatId = currentChatId();
@@ -69,7 +70,7 @@ export async function consolidateChapters(npcId,{useLlm,minFactsPerChapter,keepR
             let chapter = null;
             if (canUseLlm) {
                 try {
-                    const msgs = buildChapterConsolidationMessages(resolved, cand);
+                    const msgs = buildChapterConsolidationMessages(resolved, cand, getSettings().customPrompts?.chapterConsolidate || '');
                     const chapSys = buildBackfillSystemPrompt(msgs[0].content, {
                         mode: apiCfg.mode || 'tavern',
                         customSystemPrefix: apiCfg.customSystemPrefix || ''
@@ -295,7 +296,7 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
         if (allowLlm && !fromCardOnly && match.combinedText && canUseSubApi && !inheritPaused(s)) {
             llmAttempted = true;
             try {
-                const msgs = buildLoreProfileMessages(cand.raw, cand.aliases, encounterText, resolvedLoreText);
+                const msgs = buildLoreProfileMessages(cand.raw, cand.aliases, encounterText, resolvedLoreText, s?.customPrompts?.loreProfileSync || '');
                 const loreSys = buildBackfillSystemPrompt(msgs[0].content, {
                     mode: config.mode,
                     customSystemPrefix: config.customSystemPrefix || ''
@@ -618,7 +619,7 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
     if (!localOnly && canUseSubApi && (force || !inheritPaused(s))) {
         if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
         try {
-            const msgs = buildLoreProfileMessages(npc.name || resolved, npc.aliases || [], encounterText, resolvedLoreText);
+            const msgs = buildLoreProfileMessages(npc.name || resolved, npc.aliases || [], encounterText, resolvedLoreText, s?.customPrompts?.loreProfileSync || '');
             const loreSys = buildBackfillSystemPrompt(msgs[0].content, {
                 mode: config.mode,
                 customSystemPrefix: config.customSystemPrefix || ''
@@ -917,7 +918,8 @@ export async function supplementBackfillProfiles(target,ctx,{signal,check,setPro
         check();
         setProgress('正在补齐角色档案 · 第 '+(i+1)+' / '+batches.length+' 批 · '+batch.length+' 人');
         const packet=profilePacket(batch);
-        const systemPrompt=buildBackfillSystemPrompt(PROFILE_REVIEW_RULES,{
+        const reviewRules=resolveCustomPrompt(s?.customPrompts,'profileReview',PROFILE_REVIEW_RULES);
+        const systemPrompt=buildBackfillSystemPrompt(reviewRules,{
             mode:config.mode,customSystemPrefix:config.customSystemPrefix
         });
         stats.batches++;

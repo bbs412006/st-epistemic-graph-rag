@@ -7,7 +7,7 @@ import {stableDigestHex} from './scoring_cache.js';
 export function analysisProvider(settings, analysis = settings.analysisApi) {
     if (analysis?.mode && analysis.mode !== 'inherit') return {kind:'analysis', config:{...analysis}};
     const config = {...(settings.summaryApi || {mode:'tavern'})};
-    for (const key of ['disableThinking','thinkingLevel','thinkingParam','maxOutputTokens','customSystemPrefix']) {
+    for (const key of ['disableThinking','thinkingLevel','thinkingParam','maxOutputTokens','customSystemPrefix','stream']) {
         if (analysis?.[key] === undefined) delete config[key];
         else config[key] = analysis[key];
     }
@@ -29,8 +29,9 @@ export function destination(api,ctx) {
         profile?.['api-url'],profile?.apiUrl,profile?.baseUrl,profile?.proxy,profile?.preset];
 }
 
-export async function evaluateRecall({entry,replyText,config,kind,model,signal,diagnostics,send,chatId='',cache=null,forceRefresh=false}) {
-    const systemPrompt=buildBackfillSystemPrompt(RECALL_JUDGE_RULES,{
+export async function evaluateRecall({entry,replyText,config,kind,model,signal,diagnostics,send,chatId='',cache=null,forceRefresh=false,customSystemRules=''}) {
+    const baseRules=typeof customSystemRules==='string' && customSystemRules.trim() ? customSystemRules.trim() : RECALL_JUDGE_RULES;
+    const systemPrompt=buildBackfillSystemPrompt(baseRules,{
         mode:config.mode, customSystemPrefix:config.customSystemPrefix
     });
     const prompt=buildRecallJudgePrompt(entry,{replyText});

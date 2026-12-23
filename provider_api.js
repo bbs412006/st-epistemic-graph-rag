@@ -252,6 +252,7 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
     if (text && typeof config.customSystemPrefix === 'string' && config.customSystemPrefix.trim()) {
         out.customSystemPrefix = config.customSystemPrefix.trim();
     }
+    if (text && config.stream === true) out.stream = true;
     return out;
 }
 
@@ -794,6 +795,329 @@ async function readProviderResponse(response, info) {
     return data;
 }
 
+async function readSseEvents(response, signal, onData) {
+    let sawDataField = false;
+    const rawFallbackParts = [];
+    let rawFallbackLen = 0;
+    let eventData = [];
+    let stopped = false;
+
+    const flushEvent = () => {
+        if (!eventData.length || stopped) {
+            eventData = [];
+            return;
+        }
+        const payload = eventData.join('\n').trim();
+        eventData = [];
+        if (!payload) return;
+        if (onData(payload) === 'DONE') stopped = true;
+    };
+
+    const looksCompleteJson = lines => {
+        const joined = lines.join('\n').trim();
+        if (!joined) return false;
+        if (joined === '[DONE]') return true;
+        if (!(joined.startsWith('{') || joined.startsWith('['))) return false;
+        try { JSON.parse(joined); return true; } catch { return false; }
+    };
+
+    const handleLine = rawLine => {
+        if (stopped) return;
+        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+        if (!line) {
+            flushEvent();
+            return;
+        }
+        if (line.startsWith(':')) return;
+        if (line.startsWith('data:')) {
+            sawDataField = true;
+            // Some gateways omit blank lines between consecutive JSON data events.
+            if (eventData.length && looksCompleteJson(eventData)) {
+                flushEvent();
+                if (stopped) return;
+            }
+            const value = line.slice(5);
+            eventData.push(value.startsWith(' ') ? value.slice(1) : value);
+            return;
+        }
+        if (!sawDataField && rawFallbackLen < 2097152) {
+            rawFallbackParts.push(line);
+            rawFallbackLen += line.length + 1;
+        }
+    };
+
+    if (!response.body || typeof response.body.getReader !== 'function') {
+        if (signal?.aborted) throw createAbortError('已停止生成');
+        const text = await response.text();
+        if (signal?.aborted) throw createAbortError('已停止生成');
+        for (const line of text.split('\n')) handleLine(line);
+        flushEvent();
+        return { sawDataField, rawFallback: sawDataField ? '' : text };
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    const onAbort = () => { reader.cancel().catch(() => {}); };
+    if (signal) {
+        if (signal.aborted) {
+            onAbort();
+            throw createAbortError('已停止生成');
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+    }
+    let buffer = '';
+    try {
+        while (!stopped) {
+            if (signal?.aborted) throw createAbortError('已停止生成');
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let idx;
+            while ((idx = buffer.indexOf('\n')) !== -1) {
+                handleLine(buffer.slice(0, idx));
+                buffer = buffer.slice(idx + 1);
+                if (stopped) break;
+            }
+        }
+        if (!stopped) {
+            buffer += decoder.decode();
+            if (buffer) {
+                for (const line of buffer.split('\n')) handleLine(line);
+            }
+            flushEvent();
+        } else {
+            reader.cancel().catch(() => {});
+        }
+    } finally {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+    if (signal?.aborted) throw createAbortError('已停止生成');
+    return { sawDataField, rawFallback: sawDataField ? '' : rawFallbackParts.join('\n') };
+}
+
+async function readOpenAiStreamResponse(response, info, signal) {
+    if (info && Number.isInteger(response.status)) info.http = response.status;
+    if (!response.ok) throw await buildHttpError('API 请求失败', response, info);
+    const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+    if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
+        let data;
+        try { data = await response.json(); }
+        catch { throw new Error('API 返回了无效 JSON，请核对基础地址'); }
+        noteProviderReply(info, data);
+        return data;
+    }
+
+    const contentParts = [];
+    const textParts = [];
+    const reasoningParts = [];
+    const refusalParts = [];
+    const toolArgsParts = [];
+    let hasReasoningPart = false;
+    let finishReason = null;
+    let usage = null;
+    let streamError = null;
+    let eventCount = 0;
+
+    const { rawFallback } = await readSseEvents(response, signal, payload => {
+        if (payload === '[DONE]') return 'DONE';
+        let chunk;
+        try { chunk = JSON.parse(payload); }
+        catch { return; }
+        if (!chunk || typeof chunk !== 'object') return;
+        eventCount++;
+        if (chunk.error) streamError = chunk.error;
+        if (chunk.usage && typeof chunk.usage === 'object') usage = chunk.usage;
+        const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : null;
+        if (!choice || typeof choice !== 'object') return;
+        if (choice.finish_reason != null) finishReason = choice.finish_reason;
+        if (typeof choice.text === 'string' && choice.text) textParts.push(choice.text);
+        if (typeof choice.reasoning_content === 'string' && choice.reasoning_content) reasoningParts.push(choice.reasoning_content);
+        if (typeof choice.reasoning === 'string' && choice.reasoning) reasoningParts.push(choice.reasoning);
+
+        const delta = choice.delta && typeof choice.delta === 'object' ? choice.delta : null;
+        const src = delta || (choice.message && typeof choice.message === 'object' ? choice.message : null);
+        if (!src) return;
+        if (typeof src.content === 'string') {
+            if (src.content) contentParts.push(src.content);
+        } else if (Array.isArray(src.content)) {
+            for (const part of src.content) {
+                if (['reasoning', 'thinking', 'reasoning_text'].includes(part?.type)) {
+                    hasReasoningPart = true;
+                    const t = extractTextFromParts([part]);
+                    if (t) reasoningParts.push(t);
+                } else {
+                    const t = extractTextFromParts([part]);
+                    if (t) contentParts.push(t);
+                }
+            }
+        }
+        const r = extractTextFromParts(src.reasoning_content) || extractTextFromParts(src.reasoning) || extractTextFromParts(src.thinking);
+        if (r) reasoningParts.push(r);
+        if (typeof src.refusal === 'string' && src.refusal) refusalParts.push(src.refusal);
+        if (Array.isArray(src.tool_calls)) {
+            for (const tc of src.tool_calls) {
+                if (typeof tc?.function?.arguments === 'string' && tc.function.arguments) {
+                    toolArgsParts.push(tc.function.arguments);
+                }
+            }
+        }
+        if (typeof src.function_call?.arguments === 'string' && src.function_call.arguments) {
+            toolArgsParts.push(src.function_call.arguments);
+        }
+    });
+
+    if (eventCount === 0 && rawFallback.trim()) {
+        try {
+            const parsed = JSON.parse(rawFallback.trim());
+            if (parsed && typeof parsed === 'object') {
+                noteProviderReply(info, parsed);
+                return parsed;
+            }
+        } catch {
+            throw new Error('API 流式返回了无效数据，请核对接口是否支持流式传输');
+        }
+    }
+
+    const message = {
+        role: 'assistant',
+        content: contentParts.join(''),
+    };
+    if (reasoningParts.length || hasReasoningPart) {
+        message.reasoning_content = reasoningParts.join('') || '[thought]';
+    }
+    if (refusalParts.length) message.refusal = refusalParts.join('');
+    if (toolArgsParts.length) {
+        message.tool_calls = [{ function: { arguments: toolArgsParts.join('') } }];
+    }
+    const data = {
+        choices: [{
+            message,
+            ...(textParts.length ? { text: textParts.join('') } : {}),
+            ...(finishReason != null ? { finish_reason: finishReason } : {}),
+        }],
+        ...(usage ? { usage } : {}),
+        ...(streamError ? { error: streamError } : {}),
+    };
+    noteProviderReply(info, data);
+    return data;
+}
+
+async function readGoogleStreamResponse(response, info, signal) {
+    if (info && Number.isInteger(response.status)) info.http = response.status;
+    if (!response.ok) throw await buildHttpError('API 请求失败', response, info);
+
+    const mergedParts = [];
+    let finishReason = null;
+    let promptFeedback = null;
+    let usageMetadata = null;
+    let streamError = null;
+    let eventCount = 0;
+
+    const mergeGoogleChunk = chunk => {
+        if (!chunk || typeof chunk !== 'object') return;
+        eventCount++;
+        if (chunk.error) streamError = chunk.error;
+        if (chunk.promptFeedback && typeof chunk.promptFeedback === 'object') promptFeedback = chunk.promptFeedback;
+        if (chunk.usageMetadata && typeof chunk.usageMetadata === 'object') usageMetadata = chunk.usageMetadata;
+        const cand = Array.isArray(chunk.candidates) ? chunk.candidates[0] : null;
+        if (!cand || typeof cand !== 'object') return;
+        if (Array.isArray(cand.content?.parts)) {
+            for (const part of cand.content.parts) {
+                if (part && typeof part === 'object') mergedParts.push(part);
+            }
+        }
+        if (cand.finishReason != null) finishReason = cand.finishReason;
+    };
+
+    const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+    if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
+        let parsed;
+        try { parsed = await response.json(); }
+        catch { throw new Error('API 返回了无效 JSON，请核对基础地址'); }
+        if (Array.isArray(parsed)) {
+            for (const item of parsed) mergeGoogleChunk(item);
+        } else {
+            mergeGoogleChunk(parsed);
+        }
+    } else {
+        const { rawFallback } = await readSseEvents(response, signal, payload => {
+            if (payload === '[DONE]') return 'DONE';
+            let chunk;
+            try { chunk = JSON.parse(payload); }
+            catch { return; }
+            if (Array.isArray(chunk)) {
+                for (const item of chunk) mergeGoogleChunk(item);
+            } else {
+                mergeGoogleChunk(chunk);
+            }
+        });
+        if (eventCount === 0 && rawFallback.trim()) {
+            try {
+                const parsed = JSON.parse(rawFallback.trim());
+                if (Array.isArray(parsed)) {
+                    for (const item of parsed) mergeGoogleChunk(item);
+                } else {
+                    mergeGoogleChunk(parsed);
+                }
+            } catch {
+                throw new Error('API 流式返回了无效数据，请核对接口是否支持流式传输');
+            }
+        }
+    }
+
+    const data = {
+        candidates: [{
+            content: { role: 'model', parts: mergedParts },
+            ...(finishReason != null ? { finishReason } : {}),
+        }],
+        ...(promptFeedback ? { promptFeedback } : {}),
+        ...(usageMetadata ? { usageMetadata } : {}),
+        ...(streamError ? { error: streamError } : {}),
+    };
+    noteProviderReply(info, data);
+    const hasVisibleText = mergedParts.some(p => !p.thought && typeof p.text === 'string' && p.text.trim());
+    if (streamError && !hasVisibleText) {
+        const status = Number(streamError.status ?? streamError.code);
+        throw Object.assign(Error('副接口返回错误'), { code: 'PROVIDER_ERROR', ...(Number.isFinite(status) ? { status } : {}) });
+    }
+    return data;
+}
+
+async function consumeProfileStreamResult(rawResult, signal) {
+    const iterable = typeof rawResult === 'function' ? rawResult() : rawResult;
+    if (!iterable || typeof iterable[Symbol.asyncIterator] !== 'function') return rawResult;
+    let accumulated = '';
+    const meta = {};
+    for await (const chunk of iterable) {
+        if (signal?.aborted) throw createAbortError('已停止生成');
+        if (typeof chunk === 'string') {
+            if (accumulated && chunk.startsWith(accumulated)) accumulated = chunk;
+            else accumulated += chunk;
+            continue;
+        }
+        if (!chunk || typeof chunk !== 'object') continue;
+        for (const key of ['usage', 'usageMetadata', 'finish_reason', 'finishReason', 'stop_reason', 'error', 'promptFeedback']) {
+            if (chunk[key] != null) meta[key] = chunk[key];
+        }
+        const deltaObj = chunk.delta && typeof chunk.delta === 'object'
+            ? chunk.delta
+            : (chunk.choices?.[0]?.delta && typeof chunk.choices[0].delta === 'object' ? chunk.choices[0].delta : null);
+        if (chunk.choices?.[0]?.finish_reason != null) meta.finish_reason = chunk.choices[0].finish_reason;
+        if (deltaObj) {
+            const deltaText = extractTextFromParts(deltaObj.content) || (typeof deltaObj.text === 'string' ? deltaObj.text : '');
+            if (deltaText) accumulated += deltaText;
+            continue;
+        }
+        const next = typeof chunk.content === 'string' ? chunk.content : (typeof chunk.text === 'string' ? chunk.text : '');
+        if (next) {
+            if (accumulated && next.startsWith(accumulated)) accumulated = next;
+            else accumulated += next;
+        }
+    }
+    return { ...meta, content: accumulated };
+}
+
 function noteModel(info, model, key) {
     if (info && model && /^[\p{L}\p{N}._/@:+-]{1,96}$/u.test(model) &&
         !/:\/\/|sk-|bearer|api[_-]?key/i.test(model) && !(key && model.includes(key))) {
@@ -801,7 +1125,7 @@ function noteModel(info, model, key) {
     }
 }
 
-async function compatibleRequest(kind, config, payload, keyOverride, signal, info) {
+async function compatibleRequest(kind, config, payload, keyOverride, signal, info, stream = false) {
     const key = resolveApiKey(kind, config, keyOverride);
     noteModel(info, config.model, key);
     const apiRoot = buildApiRootUrl(config.baseUrl, 'openai');
@@ -810,13 +1134,17 @@ async function compatibleRequest(kind, config, payload, keyOverride, signal, inf
     const response = await directFetch(url, {
         method: 'POST', credentials: 'omit', redirect: 'error',
         ...(signal ? { signal } : {}),
-        headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) },
+        headers: {
+            'Content-Type': 'application/json',
+            ...(stream ? { Accept: 'text/event-stream, application/json' } : {}),
+            ...(key ? { Authorization: 'Bearer ' + key } : {})
+        },
         body: JSON.stringify(payload)
     });
-    return readProviderResponse(response, info);
+    return stream ? readOpenAiStreamResponse(response, info, signal) : readProviderResponse(response, info);
 }
 
-async function googleRequest(kind, config, endpointPath, payload, keyOverride, signal, info) {
+async function googleRequest(kind, config, endpointPath, payload, keyOverride, signal, info, stream = false) {
     const key = resolveApiKey(kind, config, keyOverride);
     noteModel(info, config.model, key);
     const apiRoot = buildApiRootUrl(config.baseUrl, 'google');
@@ -825,10 +1153,14 @@ async function googleRequest(kind, config, endpointPath, payload, keyOverride, s
     const response = await directFetch(url, {
         method: 'POST', credentials: 'omit', redirect: 'error',
         ...(signal ? { signal } : {}),
-        headers: { 'Content-Type': 'application/json', ...(key ? { 'x-goog-api-key': key } : {}) },
+        headers: {
+            'Content-Type': 'application/json',
+            ...(stream ? { Accept: 'text/event-stream, application/json' } : {}),
+            ...(key ? { 'x-goog-api-key': key } : {})
+        },
         body: JSON.stringify(payload)
     });
-    return readProviderResponse(response, info);
+    return stream ? readGoogleStreamResponse(response, info, signal) : readProviderResponse(response, info);
 }
 
 export async function fetchProviderModels(kind, config, keyOverride, signal) {
@@ -1029,8 +1361,10 @@ export async function generateSummary(config, {
     const timeoutSec = Math.max(1, Math.round((Number(timeoutMs) || 300000) / 1000));
     const shouldBypassFetch = bypassTransAmFetch === true || (bypassTransAmFetch !== false && isTransAmPluginToolDisabled());
     const runMaybeBypass = fn => (shouldBypassFetch ? withTransAmFetchBypass(fn) : fn());
+    const useStream = normalized.stream === true && normalized.mode !== 'tavern';
     if (diagnostics) {
         diagnostics.protocol = normalized.mode === 'openai-compatible' ? resolveProviderApiFormat(normalized) : normalized.mode;
+        diagnostics.stream = useStream;
         diagnostics.limit = hasExplicitLength ? responseLength : null;
         diagnostics.custom = normalized.maxOutputTokens != null;
         diagnostics.promptChars = systemPrompt.length + prompt.length;
@@ -1071,13 +1405,16 @@ export async function generateSummary(config, {
         let result;
         try {
             result = await runWithAbortAndTimeout(
-                effectiveSignal => runMaybeBypass(() => service.sendRequest(
-                    normalized.profileId,
-                    [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
-                    maxTokens,
-                    { includePreset: false, includeInstruct: false, stream: false, signal:effectiveSignal },
-                    overrides ?? effectiveSignal
-                )),
+                async effectiveSignal => {
+                    const raw = await runMaybeBypass(() => service.sendRequest(
+                        normalized.profileId,
+                        [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
+                        maxTokens,
+                        { includePreset: false, includeInstruct: false, stream: useStream, signal: effectiveSignal },
+                        overrides ?? effectiveSignal
+                    ));
+                    return useStream ? consumeProfileStreamResult(raw, effectiveSignal) : raw;
+                },
                 { signal, timeoutMs, timeoutMessage: `连接档请求等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度` }
             );
         } catch (err) {
@@ -1105,9 +1442,9 @@ export async function generateSummary(config, {
             },
             safetySettings: GOOGLE_SAFETY_SETTINGS,
         };
-        const endpointPath = `/models/${encodeURIComponent(cleanModel)}:generateContent`;
+        const endpointPath = `/models/${encodeURIComponent(cleanModel)}:${useStream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`;
         const data = await runWithAbortAndTimeout(
-            effectiveSignal => googleRequest(account, normalized, endpointPath, payload, keyOverride, effectiveSignal, diagnostics),
+            effectiveSignal => googleRequest(account, normalized, endpointPath, payload, keyOverride, effectiveSignal, diagnostics, useStream),
             { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
         );
         if (requireComplete) checkOutputLimit(data);
@@ -1118,11 +1455,11 @@ export async function generateSummary(config, {
         model: normalized.model,
         messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
         ...thinking?.params,
-        stream: false
+        stream: useStream
     };
     if (hasExplicitLength) payload.max_tokens = responseLength;
     const data = await runWithAbortAndTimeout(
-        effectiveSignal => compatibleRequest(account, normalized, payload, keyOverride, effectiveSignal, diagnostics),
+        effectiveSignal => compatibleRequest(account, normalized, payload, keyOverride, effectiveSignal, diagnostics, useStream),
         { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
     );
     const text = extractChoiceText(data, requireComplete);
@@ -1276,15 +1613,17 @@ async function runProviderTest(kind, config, ctx = {}, keyOverride, diagnostics)
     const normalized = normalizeProviderConfig(kind, config);
     if (kind === 'summary' || kind === 'analysis') {
         const override = Boolean(normalized.disableThinking || normalized.thinkingLevel);
+        const streamSuffix = normalized.stream === true && normalized.mode !== 'tavern' ? ' · 流式传输' : '';
         await generateSummary(normalized, {
             systemPrompt:'Return only the supplied token.', prompt:'SYNTHETIC_LOCAL_TEST', kind,
             requireComplete:override, responseLength:1024, timeoutMs:90000, diagnostics
         }, ctx, keyOverride);
         if (override && diagnostics?.thinking) {
             const tokens = diagnostics.reasoning;
-            return '连接成功 · ' + diagnostics.thinking + (Number.isSafeInteger(tokens)
+            return '连接成功' + streamSuffix + ' · ' + diagnostics.thinking + (Number.isSafeInteger(tokens)
                 ? ' · 本次思考 ' + tokens + ' tokens' : ' · 接口未报告思考用量');
         }
+        return '连接成功' + streamSuffix;
     } else {
         // Same adapter and one input as real retrieval. Never transmit chat
         // data, use the embedding cache, or train the foreground budget here.
@@ -1301,5 +1640,4 @@ async function runProviderTest(kind, config, ctx = {}, keyOverride, diagnostics)
         }
         return '连接成功（向量维数 ' + vector.length + '）';
     }
-    return '连接成功';
 }

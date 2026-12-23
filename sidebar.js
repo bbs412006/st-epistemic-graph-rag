@@ -391,11 +391,11 @@ function bindPanel() {
                 });
                 refreshMemoryPanel();
             }
-            $('#eg_output').text(graph.perspectiveFor(resolvedNpc) + '\n当前没有可召回的事实。');
+            $('#eg_output').text(graph.perspectiveFor(resolvedNpc, s.customPrompts) + '\n当前没有可召回的事实。');
             return;
         }
         const emittedFacts = [];
-        const prompt = graph.buildEpistemicPrompt({ queryContext: previewContext, queryText: query, visibleFullFloors: previewVisibleFullFloors, presetCalendar: usesTransAmCalendar(), npcId: resolvedNpc, activeFacts: res.activeFacts, coreFacts: res.coreFacts, historicalFacts: res.historicalFacts, maxPromptChars: Number(s.maxPromptChars) || 3200, recallOptions: recallOpts, outEmittedFacts: emittedFacts });
+        const prompt = graph.buildEpistemicPrompt({ queryContext: previewContext, queryText: query, visibleFullFloors: previewVisibleFullFloors, presetCalendar: usesTransAmCalendar(), npcId: resolvedNpc, activeFacts: res.activeFacts, coreFacts: res.coreFacts, historicalFacts: res.historicalFacts, maxPromptChars: Number(s.maxPromptChars) || 3200, recallOptions: recallOpts, customPrompts: s.customPrompts, outEmittedFacts: emittedFacts });
         if (memoryLogStore && ctx?.chatId) {
             const emittedSet = new Set(emittedFacts.map(f => f.factId));
             recordRecallLog(ctx.chatId, {
@@ -435,7 +435,7 @@ function bindPanel() {
             return `  #${idx + 1} [${f.shortId || f.factId}] 总=${(f.score || 0).toFixed(3)} (向=${b.vector ?? '-'} 词=${b.lexical ?? '-'} 时=${b.recency ?? '-'} 重=${b.salience ?? '-'} 强=${b.strength ?? '-'}${flags ? ` | ${flags}` : ''})`;
         });
         $('#eg_output').text(
-            `${graph.perspectiveFor(resolvedNpc)}\n【召回】${res.activeFacts.length} 条有效 / ${res.historicalFacts.length} 条旧状态\n【得分构成】\n${breakdownLines.join('\n')}\n──────────────\n${prompt}`
+            `${graph.perspectiveFor(resolvedNpc, s.customPrompts)}\n【召回】${res.activeFacts.length} 条有效 / ${res.historicalFacts.length} 条旧状态\n【得分构成】\n${breakdownLines.join('\n')}\n──────────────\n${prompt}`
         );
     });
 

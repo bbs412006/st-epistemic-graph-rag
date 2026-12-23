@@ -1,17 +1,17 @@
 // Scene membership and original text visibility.
 import { floorStamp } from './floor_source.js';
 import { splitBalancedSentences } from './graph_primitives.js';
+import { DEFAULT_PERSPECTIVE_TEMPLATE, interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
 
 
-export function perspectiveFor(graph, npcId) {
+export function perspectiveFor(graph, npcId, customPrompts = null) {
     const resolved = graph.resolveNpcId(npcId);
     const abilities = graph.npcs.get(resolved)?.abilities || [];
-    return [
-        `[HARO CHARACTER KNOWLEDGE · 视角边界]`,
-        `当前发言角色：${resolved}。已登记的专长：${abilities.join('、') || '暂无'}。`,
-        '从本人上次接触的人和事接续；观察受位置、感官与注意力限制，细微迹象需察觉机会，专业判断需相应专长。',
-        '证据不足时可试探、追问或暂不表态；日常常识与自身公开设定照常延续，不必强演失忆。'
-    ].join('\n');
+    const template = resolveCustomPrompt(customPrompts, 'perspectiveGuard', DEFAULT_PERSPECTIVE_TEMPLATE);
+    return interpolatePromptTemplate(template, {
+        npcName: resolved,
+        abilities: abilities.join('、') || '暂无'
+    });
 }
 
 // History is a shared channel. Intersect grants on the same fact, never on

@@ -533,10 +533,10 @@ export class LongTermEpistemicGraph {
     applyEpisodeConsolidation(...args) { return episodeConsolidation.applyEpisodeConsolidation(this, ...args); }
     unconsolidateEpisode(...args) { return episodeConsolidation.unconsolidateEpisode(this, ...args); }
     unconsolidateEpisodesTouching(...args) { return episodeConsolidation.unconsolidateEpisodesTouching(this, ...args); }
-    buildInlineConsolidationPrompt(group) { return episodeConsolidation.buildInlineConsolidationPrompt(group); }
+    buildInlineConsolidationPrompt(group, customTemplate = '') { return episodeConsolidation.buildInlineConsolidationPrompt(group, customTemplate); }
 
     // Scene membership and original text visibility.
-    perspectiveFor(npcId) { return sceneVisibility.perspectiveFor(this, npcId); }
+    perspectiveFor(npcId, customPrompts = null) { return sceneVisibility.perspectiveFor(this, npcId, customPrompts); }
 
 
     isEventSourceDeleted(ev) {

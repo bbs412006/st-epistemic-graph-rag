@@ -72,9 +72,12 @@ function themeLabelById(id) {
 function apiBriefText(kind, config = {}, state = {}) {
     const vector = kind === 'vector';
     const level = thinkingLevels[config.thinkingLevel];
-    const limit = (!vector && config.maxOutputTokens ? ` · 上限 ${config.maxOutputTokens}` : '') +
-        (vector ? '' : config.disableThinking ? ' · 请求关闭思考' : level ? ' · 思考等级 ' + level : '');
     const mode = config?.mode || (vector ? 'disabled' : kind === 'analysis' ? 'inherit' : 'tavern');
+    const effectiveMode = mode === 'inherit' && kind === 'analysis' ? (state.summaryApi?.mode || 'tavern') : mode;
+    const streamLabel = !vector && config.stream === true && effectiveMode !== 'tavern' ? ' · 流式传输' : '';
+    const limit = (!vector && config.maxOutputTokens ? ` · 上限 ${config.maxOutputTokens}` : '') +
+        (vector ? '' : config.disableThinking ? ' · 请求关闭思考' : level ? ' · 思考等级 ' + level : '') +
+        streamLabel;
     if (mode === 'inherit' && kind === 'analysis') {
         const {mode:source, model, profileId} = state.summaryApi || {};
         const label = source === 'profile' ? state.profiles?.find(p=>p.id===profileId)?.name || '酒馆连接档'
@@ -91,6 +94,132 @@ function apiBriefText(kind, config = {}, state = {}) {
     const model = String(config?.model || '').trim();
     const fmt = config?.apiFormat === 'google' ? 'Google 原生' : (config?.apiFormat === 'openai' ? 'OpenAI 兼容' : '自定义副 API');
     return model ? `${fmt} · ${model}${limit}` : `${fmt}（待填模型）`;
+}
+
+const promptDrafts = new Map();
+const PROMPT_GROUP_META = {
+    build: { title: '建图提示词', keys: ['inlineGraph', 'inlineGraphLight', 'silentExtract'] },
+    recall: { title: '视角与召回提示词', keys: ['perspectiveGuard', 'recallSingleRules', 'recallSceneRules'] },
+    recallAdvanced: { title: '大事件折叠提示词', keys: ['episodeConsolidate'] },
+    rerank: { title: '副 API 精排提示词', keys: ['llmRerank'] },
+    backfill: { title: '回填与补缺提示词', keys: ['backfillExtract', 'grantReview', 'profileReview'] },
+    loreProfile: { title: '世界书建档提示词', keys: ['loreProfileSync'] },
+    chapter: { title: '主观阶段结晶提示词', keys: ['chapterConsolidate'] },
+    npcRepair: { title: '单人物智能补缺提示词', keys: ['npcRepair'] },
+    judge: { title: '召回 AI 评分提示词', keys: ['recallJudge'] }
+};
+
+function getPromptEntryMap(state) {
+    const list = Array.isArray(state?.prompts) && state.prompts.length
+        ? state.prompts
+        : (typeof actions?.getPromptCatalog === 'function' ? actions.getPromptCatalog() : []);
+    return new Map((Array.isArray(list) ? list : []).filter(item => item && item.key).map(item => [item.key, item]));
+}
+
+function promptItemBodyHtml(entry) {
+    const isDirty = promptDrafts.has(entry.key);
+    const value = isDirty ? promptDrafts.get(entry.key) : String(entry.value ?? '');
+    const varsHtml = Array.isArray(entry.placeholders) && entry.placeholders.length
+        ? `<div class="egm-prompt-vars">可用变量：${entry.placeholders.map(v => `<code>${escapeHtml(v)}</code>`).join(' ')}</div>`
+        : '';
+    return `<div class="egm-prompt-body">
+      ${entry.description ? `<p class="egm-hint-text egm-prompt-desc">${escapeHtml(entry.description)}</p>` : ''}
+      ${varsHtml}
+      <textarea class="text_pole egm-prompt-textarea" rows="6" spellcheck="false" data-prompt-editor="${escapeHtml(entry.key)}" aria-label="${escapeHtml(entry.label)}">${escapeHtml(value)}</textarea>
+      <div class="egm-prompt-foot">
+        <span class="egm-prompt-chars" data-prompt-chars="${escapeHtml(entry.key)}">${value.length} 字</span>
+        <div class="egm-actions egm-prompt-actions">
+          <button class="menu_button egm-btn-sm" type="button" data-action="copyPrompt" data-prompt-key="${escapeHtml(entry.key)}">复制</button>
+          <button class="menu_button egm-btn-sm" type="button" data-action="resetPrompt" data-prompt-key="${escapeHtml(entry.key)}" ${(!entry.isCustom && !isDirty) ? 'disabled' : ''}>恢复默认</button>
+          <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="savePrompt" data-prompt-key="${escapeHtml(entry.key)}">保存提示词</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+function promptGroupFoldHtml(group, state, { card = false } = {}) {
+    const meta = PROMPT_GROUP_META[group];
+    if (!meta) return '';
+    const map = getPromptEntryMap(state);
+    const entries = meta.keys.map(key => map.get(key)).filter(Boolean);
+    if (!entries.length) return '';
+    const single = entries.length === 1;
+    const customCount = entries.filter(e => e.isCustom).length;
+    const dirtyCount = entries.filter(e => promptDrafts.has(e.key)).length;
+    const badgeText = single
+        ? (dirtyCount ? '未保存' : (customCount ? '已自定义' : '默认'))
+        : (dirtyCount ? `${entries.length} 项 · 未保存` : (customCount ? `${entries.length} 项 · ${customCount} 项已改` : `${entries.length} 项 · 默认`));
+    const badgeClass = dirtyCount ? 'is-warn' : (customCount ? 'is-accent' : '');
+
+    const content = single
+        ? `<div class="egm-prompt-item is-single" data-prompt-item="${escapeHtml(entries[0].key)}">${promptItemBodyHtml(entries[0])}</div>`
+        : `<div class="egm-prompt-list">${entries.map(entry => {
+            const isDirty = promptDrafts.has(entry.key);
+            const stText = isDirty ? '未保存' : (entry.isCustom ? '已自定义' : '默认');
+            const stCls = isDirty ? 'is-warn' : (entry.isCustom ? 'is-accent' : '');
+            return `<details class="egm-prompt-item" data-prompt-item="${escapeHtml(entry.key)}">
+              <summary class="egm-prompt-item-summary">
+                <span class="egm-prompt-item-title">${escapeHtml(entry.label)}</span>
+                <span class="egm-ta-pill ${stCls}" data-prompt-status="${escapeHtml(entry.key)}">${stText}</span>
+              </summary>
+              ${promptItemBodyHtml(entry)}
+            </details>`;
+        }).join('')}</div>`;
+
+    if (card) {
+        return `<details class="egm-settings-card egm-fold-card egm-prompt-fold" data-fold="promptGroup_${group}" data-prompt-group="${group}">
+          <summary class="egm-fold-summary">
+            <span class="egm-section-title">${egIcon('edit')}${escapeHtml(meta.title)}</span>
+            <span class="egm-ta-pill ${badgeClass}" data-prompt-group-badge="${group}">${badgeText}</span>
+          </summary>
+          <div class="egm-fold-body">${content}</div>
+        </details>`;
+    }
+    return `<details class="egm-pref-fold egm-prompt-fold" data-fold="promptGroup_${group}" data-prompt-group="${group}">
+      <summary class="egm-prompt-fold-summary">
+        <span>${escapeHtml(meta.title)}</span>
+        <span class="egm-ta-pill ${badgeClass}" data-prompt-group-badge="${group}" ${single ? `data-prompt-status="${escapeHtml(entries[0].key)}"` : ''}>${badgeText}</span>
+      </summary>
+      ${content}
+    </details>`;
+}
+
+function syncPromptEditors(panel, state) {
+    if (!panel) return;
+    const map = getPromptEntryMap(state);
+    if (!map.size) return;
+    for (const [key, entry] of map) {
+        const isDirty = promptDrafts.has(key);
+        const expected = isDirty ? promptDrafts.get(key) : String(entry.value ?? '');
+        const textarea = panel.querySelector(`[data-prompt-editor="${key}"]`);
+        if (textarea && !isDirty && document.activeElement !== textarea && textarea.value !== expected) {
+            textarea.value = expected;
+        }
+        const liveLen = textarea ? textarea.value.length : expected.length;
+        const charsNode = panel.querySelector(`[data-prompt-chars="${key}"]`);
+        if (charsNode) charsNode.textContent = `${liveLen} 字`;
+        const statusText = isDirty ? '未保存' : (entry.isCustom ? '已自定义' : '默认');
+        const statusCls = `egm-ta-pill ${isDirty ? 'is-warn' : (entry.isCustom ? 'is-accent' : '')}`.trim();
+        for (const badge of panel.querySelectorAll(`[data-prompt-status="${key}"]`)) {
+            badge.textContent = statusText;
+            badge.className = statusCls;
+        }
+        const resetBtn = panel.querySelector(`[data-action="resetPrompt"][data-prompt-key="${key}"]`);
+        if (resetBtn) resetBtn.disabled = !entry.isCustom && !isDirty;
+    }
+    for (const [group, meta] of Object.entries(PROMPT_GROUP_META)) {
+        const entries = meta.keys.map(key => map.get(key)).filter(Boolean);
+        if (!entries.length) continue;
+        const badge = panel.querySelector(`[data-prompt-group-badge="${group}"]`);
+        if (!badge) continue;
+        const customCount = entries.filter(e => e.isCustom).length;
+        const dirtyCount = entries.filter(e => promptDrafts.has(e.key)).length;
+        const single = entries.length === 1;
+        badge.textContent = single
+            ? (dirtyCount ? '未保存' : (customCount ? '已自定义' : '默认'))
+            : (dirtyCount ? `${entries.length} 项 · 未保存` : (customCount ? `${entries.length} 项 · ${customCount} 项已改` : `${entries.length} 项 · 默认`));
+        badge.className = `egm-ta-pill ${dirtyCount ? 'is-warn' : (customCount ? 'is-accent' : '')}`.trim();
+    }
 }
 
 let actions = null;
@@ -370,6 +499,10 @@ function apiFields(kind, title, config = {}, snap = {}) {
         <input class="text_pole" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off"
             data-field="maxOutputTokens" placeholder="留空使用各任务默认值" value="${escapeHtml(String(config.maxOutputTokens ?? ''))}">
         <small data-state="outputDefault"></small>
+      </label>
+      <label class="egm-pref-row egm-api-stream-row" data-state="streamRow">
+        <span>流式传输<small data-state="streamHint">流式接收接口输出，可避免长请求反代超时</small></span>
+        <input type="checkbox" data-field="stream" ${config.stream === true ? 'checked' : ''}>
       </label>` : ''}
       ${!vector ? `<label class="egm-field"><span>${analysis ? '记忆分析' : '建图与回填'}前置提示词（可选）</span><textarea class="text_pole" rows="2" data-field="customSystemPrefix" placeholder="留空使用默认提示词">${escapeHtml(config.customSystemPrefix || '')}</textarea></label>
       <div class="egm-actions egm-api-actions" data-config="shared">
@@ -883,7 +1016,7 @@ function recallCountLabel(item) {
     return `<span class="egm-recall-count" title="${hint}">${egIcon('history')}召回 <b>${count}</b> 次</span>`;
 }
 
-function memoriesTabHtml() {
+function memoriesTabHtml(state = {}) {
     return `<section class="egm-tabpanel" data-tabpanel="memories" role="tabpanel">
       <div class="egm-settings-card egm-add-npc-card" data-wb="npcManagement" data-open="${addNpcOpen ? 'true' : 'false'}">
         <div class="egm-actions"><input class="text_pole" type="text" maxlength="120" data-wb="newNpcName" placeholder="输入重要角色名（可重新登记已删除角色）"><button type="button" class="menu_button" data-action="addNpc">添加人物</button><button type="button" class="menu_button egm-btn-sm" data-action="toggleAddNpc" title="收起新增人物栏">收起</button></div>
@@ -1010,6 +1143,7 @@ function memoriesTabHtml() {
               <ol data-wb="profileHistory"></ol>
               <button type="button" class="menu_button egm-btn-sm" data-wb="profileHistoryMore" hidden>再显示 20 条</button>
             </details>
+            ${promptGroupFoldHtml('loreProfile', state)}
           </div>
 
           <div class="egm-settings-card egm-profile-card" data-wb="npcRelationsBox">
@@ -1031,12 +1165,14 @@ function memoriesTabHtml() {
               <button class="menu_button egm-btn-sm" type="button" data-action="consolidateNpcChapters" title="通过记忆分析接口整理角色已知的早期记忆，未配置副模型时在本地处理">${egIcon('star')}结晶旧记忆</button>
             </div>
             <div class="egm-cmt-list" data-wb="npcChaptersList"></div>
+            ${promptGroupFoldHtml('chapter', state)}
           </div>
 
           <div class="egm-settings-card" data-wb="npcRepair">
             <div class="egm-actions"><select class="text_pole" data-wb="npcRepairMode" aria-label="人物补缺范围"><option value="smart">智能筛选（原文优先）</option><option value="full">完整扫描（更耗 API）</option></select><button class="menu_button egm-btn-primary" type="button" data-action="repairNpc">当前人物智能补缺</button><button class="menu_button" type="button" data-action="stopNpcRepair" hidden>停止补缺</button></div>
             <p class="egm-hint-text">通过建图与回填接口补充当前人物缺失的记忆，可能消耗 API 额度。已知事实不覆盖，其他人物不补写。</p>
             <div data-wb="npcRepairProgress" aria-live="polite"></div>
+            ${promptGroupFoldHtml('npcRepair', state)}
           </div>
         </div>
         <div class="egm-filter-bar">
@@ -1202,6 +1338,8 @@ function backfillTabHtml(state = {}) {
           </div>
         </div>
       </details>
+
+      ${promptGroupFoldHtml('backfill', state, { card: true })}
 
       <details class="egm-settings-card egm-fold-card" data-fold="floorPreview">
         <summary class="egm-fold-summary">
@@ -1635,6 +1773,7 @@ function settingsTabHtml(state = {}) {
           <span>提醒间隔<small>间隔楼数，0 不限</small></span>
           ${configStepper('commitmentCooldown', '提醒间隔', s.commitmentCooldown ?? 5, 0, 100)}
         </div>
+        ${promptGroupFoldHtml('build', state)}
       </section>
 
       ${settingsHeading('召回与预算', 'stack')}
@@ -1653,6 +1792,7 @@ function settingsTabHtml(state = {}) {
           <span>注入字数上限</span>
           ${configStepper('maxPromptChars', '注入字数上限', maxPromptChars, 400, 32000, 100)}
         </div>
+        ${promptGroupFoldHtml('recall', state)}
         <details class="egm-pref-fold" data-fold="precision">
           <summary>长篇精准召回<small>检索与精排</small></summary>
           <div class="egm-settings-toggles">
@@ -1686,6 +1826,7 @@ function settingsTabHtml(state = {}) {
               <span>二阶认知标注<small>仅对在场角色标注“你告诉过、对方告诉过、共同亲历”</small></span>
               <input type="checkbox" data-config-field="recallV2.theoryOfMind" ${s.recallV2?.theoryOfMind !== false ? 'checked' : ''}>
             </label>
+            ${promptGroupFoldHtml('recallAdvanced', state)}
             <h4 class="egm-pref-caption">向量与模型</h4>
             <label class="egm-pref-row">
               <span>RRF 排名融合（可选）<small>按名次合并向量与词法结果，默认关闭</small></span>
@@ -1707,6 +1848,7 @@ function settingsTabHtml(state = {}) {
               <span>精排入选阈值（0.1–3.0）<small>默认 1.5，修改可复用已缓存的评分</small></span>
               <input class="text_pole" type="number" min="0.1" max="3" step="0.1" data-config-field="llmRerankMinScore" value="${escapeHtml(String(Number(s.llmRerankMinScore) || 1.5))}" style="max-width:86px;">
             </label>
+            ${promptGroupFoldHtml('rerank', state)}
           </div>
         </details>
       </section>
@@ -1963,6 +2105,7 @@ function logsTabHtml(state = {}) {
                 <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="unrated">未评分</button>
                 <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="low">低分待改进</button>
               </div>
+              ${promptGroupFoldHtml('judge', state)}
             </div>
           </details>
           <details class="egm-playground-card" data-fold="recallPlayground" name="egm-log-tool">
@@ -2058,7 +2201,7 @@ function panelHtml(state = {}) {
         <button type="button" class="menu_button egm-pair-banner" data-state="conflictBanner" data-action="reviewSnapshots" hidden>存档冲突 · 核对两份记忆</button>
         <div class="egm-bridge-banner" data-state="bridgeBanner" hidden></div>
         ${overviewTabHtml()}
-        ${memoriesTabHtml()}
+        ${memoriesTabHtml(state)}
         ${matrixTabHtml()}
         ${logsTabHtml(state)}
         ${backfillTabHtml(state)}
@@ -2096,6 +2239,7 @@ function draft(kind) {
         if (limit) config.maxOutputTokens = limit;
         const prefix = value('customSystemPrefix').trim();
         if (prefix) config.customSystemPrefix = prefix;
+        if (section.querySelector('[data-field="stream"]')?.checked) config.stream = true;
     }
     if (config.mode === 'openai-compatible') {
         config.apiFormat = value('apiFormat') || 'auto';
@@ -2172,12 +2316,19 @@ function updateApiVisibility(section, preferred) {
     if (profile) profile.hidden = mode !== 'profile';
     if (shared) shared.hidden = mode !== 'tavern' && mode !== 'inherit';
     const analysis = section.dataset.api === 'analysis';
+    const isTavernMain = mode === 'inherit' ? actions.graphConnection?.()?.mode === 'tavern' : mode === 'tavern';
     if (modeHint) {
-        const main = mode === 'inherit' ? actions.graphConnection?.()?.mode === 'tavern' : mode === 'tavern';
-        const note = analysis ? (mode === 'inherit' ? '沿用已保存的建图连接和模型。思考、输出上限与提示词独立设置。' : '') +
-            (main ? '当前使用酒馆主模型，建档与结晶由本地处理，评分仅限手动。' : '自动评分需在日志页开启。')
-            : (main ? '酒馆主模型可用于手动回填和单人物补缺。后台建图需要副接口。' : '后台建图用于混合兜底和纯后台静默模式。');
+        const note = analysis ? (mode === 'inherit' ? '沿用已保存的建图连接和模型。思考、输出上限、流式传输与提示词独立设置。' : '') +
+            (isTavernMain ? '当前使用酒馆主模型，建档与结晶由本地处理，评分仅限手动。' : '自动评分需在日志页开启。')
+            : (isTavernMain ? '酒馆主模型可用于手动回填和单人物补缺。后台建图需要副接口。' : '后台建图用于混合兜底和纯后台静默模式。');
         if (modeHint.textContent !== note) modeHint.textContent = note;
+    }
+    const streamHint = section.querySelector('[data-state="streamHint"]');
+    if (streamHint) {
+        const nextHint = isTavernMain
+            ? '酒馆主模型接口不支持流式覆盖，切至自定义副 API 或酒馆连接档后生效'
+            : '流式接收接口输出，可避免长请求反代超时';
+        if (streamHint.textContent !== nextHint) streamHint.textContent = nextHint;
     }
     const apiFormat = section.querySelector('[data-field="apiFormat"]')?.value || 'auto';
     const defaults = section.querySelector('[data-state="outputDefault"]');
@@ -4192,6 +4343,7 @@ async function handleClick(event) {
                             field('disableThinking').checked = cfg.disableThinking === true;
                             field('thinkingLevel').value = cfg.thinkingLevel || 'default';
                         }
+                        if (field('stream')) field('stream').checked = cfg.stream === true;
                         for(const [key,val] of [['rememberDirect', rememberDirectChecked(cfg)],['clearKey',false]]) if(field(key)) field(key).checked=Boolean(val);
                         if(field('apiKey')) field('apiKey').value='';
                         updateApiVisibility(section, cfg.thinkingParam || 'auto');
@@ -4954,6 +5106,40 @@ async function handleClick(event) {
             }
             refreshMemoryPanel();
             return;
+        } else if (action === 'savePrompt' || action === 'resetPrompt' || action === 'copyPrompt') {
+            const key = button.dataset.promptKey;
+            if (!key) return;
+            const textarea = root()?.querySelector(`[data-prompt-editor="${key}"]`);
+            if (action === 'copyPrompt') {
+                const text = textarea ? textarea.value : '';
+                if (!text) return setNotice('提示词为空', 'warn');
+                try {
+                    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+                    else throw Error('当前环境不支持剪贴板 API');
+                    setNotice('✓ 提示词已复制', 'ok');
+                } catch (err) {
+                    setNotice(err?.message || '复制失败，请手动全选复制', 'warn');
+                }
+                return;
+            }
+            if (!actions?.savePrompt) return setNotice('当前版本不支持保存自定义提示词', 'warn');
+            button.disabled = true;
+            try {
+                if (action === 'resetPrompt') {
+                    await actions.resetPrompt(key);
+                    promptDrafts.delete(key);
+                    setNotice('✓ 已恢复默认提示词', 'ok');
+                } else {
+                    const value = textarea ? textarea.value : '';
+                    const res = await actions.savePrompt(key, value);
+                    promptDrafts.delete(key);
+                    setNotice(res?.isCustom ? '✓ 自定义提示词已保存并生效' : '✓ 内容与默认一致，已切回默认提示词', 'ok');
+                }
+                refreshMemoryPanel();
+            } finally {
+                if (button.isConnected) button.disabled = false;
+            }
+            return;
         } else if (action === 'test' || action==='vectorLoad') {
             const kind = button.dataset.kind;
             const resultNode = root()?.querySelector(`[data-api-result="${kind}"]`);
@@ -5314,6 +5500,18 @@ function bindPanel() {
 
     panel.addEventListener('input', event => {
         const target = event.target;
+        if (target.matches('[data-prompt-editor]')) {
+            const key = target.dataset.promptEditor;
+            if (key) {
+                const nextVal = target.value || '';
+                const map = getPromptEntryMap(actions?.getState?.());
+                const savedVal = String(map.get(key)?.value ?? '');
+                if (nextVal === savedVal) promptDrafts.delete(key);
+                else promptDrafts.set(key, nextVal);
+                syncPromptEditors(panel, { prompts: [...map.values()] });
+            }
+            return;
+        }
         if (target.matches('[data-state="topKRange"]')) {
             panel.querySelector('[data-config-field="topK"]').value = target.value;
             target.setAttribute('aria-valuetext', target.value + ' 条');
@@ -7304,6 +7502,8 @@ function refreshPanel(panel, state) {
             }
             const thinking = section.querySelector('[data-field="disableThinking"]');
             if (thinking && document.activeElement !== thinking) thinking.checked = apiCfg?.disableThinking === true;
+            const streamBox = section.querySelector('[data-field="stream"]');
+            if (streamBox && document.activeElement !== streamBox) streamBox.checked = apiCfg?.stream === true;
             updateApiVisibility(section, apiCfg?.thinkingParam || 'auto');
         }
         const fmtSelect = section?.querySelector('[data-field="apiFormat"]');
@@ -7315,6 +7515,7 @@ function refreshPanel(panel, state) {
             }
         }
     }
+    syncPromptEditors(panel, state);
 
     const unhideBtn = panel.querySelector('[data-action="unhidePluginFloors"]');
     if (unhideBtn) unhideBtn.disabled = !state.hasChat || pluginHiddenCount === 0;
@@ -7429,6 +7630,7 @@ export function openMemoryCenter(initialTab = 'memories') {
         return true;
     }
     apiDirty = { summary: false, analysis: false, vector: false };
+    promptDrafts.clear();
     pendingMetaSave = null;
     selectedNpcId = '';
     matrixViewMode = 'cards';

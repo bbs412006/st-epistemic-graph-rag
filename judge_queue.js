@@ -179,6 +179,7 @@ export async function runRecallJudgeSingle(chatId, logId, { signal = null, isAut
         const parsed=await traceApiCall('召回评分',ctx,diagnostics=>evaluateRecall({
             entry,replyText:liveReplyText,config:cfg,kind,model:modelLbl,signal,diagnostics,
             chatId:cid,cache:scoreState.judgeLruCache,forceRefresh:Boolean(force),
+            customSystemRules:liveSettings?.customPrompts?.recallJudge || '',
             send:(config,opts)=>boundedTurnWait(generateSummary(config,opts,ctx),120000,opts?.signal || signal,()=>{
                 timedOut = true;
                 ownedJob?.controller?.abort();

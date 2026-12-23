@@ -23,6 +23,7 @@ import { getContext } from '../../../extensions.js';
 import { buildBackfillSystemPrompt, generateSummary, resolveProviderApiFormat } from './provider_api.js';
 import { resolveLatestObservedPresence, writingPerspective } from './writing_context.js';
 import { buildSilentTurnExtractionMessages, parseSilentTurnDeltaResponse } from './lore_profile_sync.js';
+import { interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
 import { archiveState, buildState, panelState, profileHooks, recoveryHooks, scoreState, storeState, uiHooks } from './runtime_state.js';
 import { apiDiagnosticLines, apiFlowFields, noteTurnTimeout, nowMs, recordMarkupReport, reportCounts, silentFailureReason, traceFlow, turnDiagnostics } from './diagnostics.js';
 import { backgroundSuspended, boundedTurnWait, notifyTurnWaiters, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
@@ -259,7 +260,8 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
             allowBeliefs:settings.recallV2?.theoryOfMind!==false, excludedNpcs: [...graph.excludedNpcs.values()].map(n => n.name),
             storyTimeHint: presetCalendar ? readTransAmCalendar(raw) : anchor?.currentLabel || anchor?.baseLabel || '',
             presetCalendar, cardTitle: activeCardTitleForFilter(ctx),
-            storyScopeDesc: '下方正文已清理，直接以本段为证据。只返回纯 JSON，不要输出标签。'
+            storyScopeDesc: '下方正文已清理，直接以本段为证据。只返回纯 JSON，不要输出标签。',
+            customSystemRules: settings?.customPrompts?.silentExtract || ''
         });
         const rules = [msgs[0].content];
         if (floor === 0) rules.push('这是角色卡开场白，没有上一条用户输入。userPresent 填 []，仅提取正文已发生的变化，不补写主角发言。省略空的可选字段，保留事实、授权和原句。');
@@ -978,6 +980,15 @@ function graphRulesText(presetCalendar, allowBeliefs = true, { hybridLight = fal
 6. ${characterRules({allowBeliefs})}`;
 }
 
+export function defaultGraphRulesText(presetCalendar, allowBeliefs = true, options = {}) {
+    return graphRulesText(presetCalendar, allowBeliefs, options);
+}
+
 export function buildGraphRulesText(settings = getSettings(), presetCalendar = usesTransAmCalendar(), options = {}) {
-    return `${graphRulesText(presetCalendar, settings.recallV2?.theoryOfMind !== false, options)}\n\n${describeAssistantStoryBody(currentStoryFilter(settings))}`;
+    const promptKey = options?.hybridLight ? 'inlineGraphLight' : 'inlineGraph';
+    const custom = resolveCustomPrompt(settings?.customPrompts, promptKey, '');
+    const rulesBody = custom
+        ? interpolatePromptTemplate(custom, { protagonistName: options?.protagonistName || '' })
+        : graphRulesText(presetCalendar, settings.recallV2?.theoryOfMind !== false, options);
+    return `${rulesBody}\n\n${describeAssistantStoryBody(currentStoryFilter(settings))}`;
 }
