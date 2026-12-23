@@ -225,7 +225,16 @@ export function patchHistoryHandoff(preset, sha256) {
             tierGateChanged = gate.source !== withMigration;
             consoleScript.content = gate.source;
             if (gate.ready && ext.transam_console.presetVersion==='1.6.0.18') {
-                const scoped=patchScopedWorkflow(gate.source);
+                let scoped=patchScopedWorkflow(gate.source);
+                const head=scoped.indexOf('function readTaBridgeSnapshot() {');
+                const marker='    historyFloors: floors,';
+                const pos=scoped.indexOf(marker,head);
+                if (head>=0 && pos>head && pos-head<2000 && !scoped.slice(head,pos).includes('narrationPov:') &&
+                    scoped.slice(head,pos).includes('const isOn =')) {
+                    scoped=scoped.slice(0,pos)+
+                        "    narrationPov: ['first','second','third'].filter(p=>isOn('ta-pov-'+p)).join(''),\n"+
+                        scoped.slice(pos);
+                }
                 scopeChanged=scoped!==gate.source;
                 scopeReady=scoped.includes('/* Haro scoped archive v1 */') && scoped.includes('/* Haro scoped analysis v1 */');
                 consoleScript.content=scoped;

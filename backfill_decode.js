@@ -1,3 +1,5 @@
+import {combineSourceItems,completeRoleActions,expandRoleEvents} from './role_events.js';
+import {roleNarration,sourceNarration} from './role_pov.js';
 import { remapRoleReferences } from './perspective_beliefs.js';
 import { completeEncounter, profileRows } from './story_roles.js';
 import { completePlayerEvidence, secondPersonId } from './grant_review.js';
@@ -80,11 +82,12 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         json = { items: json };
     }
     if (!Array.isArray(json?.items) && json && typeof json === 'object') {
-        const alt = ['results', 'result', 'events', 'data'].find(k => Array.isArray(json[k]));
+        const alt = ['results', 'result', 'events', 'data'].find(k => Array.isArray(json[k]) &&
+            (k!=='events' || json.events.some(e=>Array.isArray(e?.facts)||Array.isArray(e?.events))));
         if (alt) json = { items: json[alt] };
     }
     if (!Array.isArray(json?.items) && batch.length === 1 && json && typeof json === 'object' &&
-        (Array.isArray(json.facts) || Array.isArray(json.grants) || Array.isArray(json.participants))) {
+        (Array.isArray(json.events) || Array.isArray(json.facts) || Array.isArray(json.grants) || Array.isArray(json.participants))) {
         json = { items: [json] };
     }
     if (!Array.isArray(json?.items) || json.items.length === 0) throw Error('补记忆结果缺少来源，当前批未保存');
@@ -95,8 +98,9 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const idx = parseItemSourceIndex(item);
         if (idx !== null) {
             hasExplicitIndex = true;
-            if (idx >= 0 && idx < batch.length && !indexedItems.has(idx)) {
-                indexedItems.set(idx, item);
+            if (idx >= 0 && idx < batch.length) {
+                if (!indexedItems.has(idx)) indexedItems.set(idx, []);
+                indexedItems.get(idx).push(item);
             }
         }
     }
@@ -110,17 +114,14 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
     } else {
         if (json.items.length !== batch.length) throw Error('补记忆结果缺少来源，当前批未保存');
         for (let i = 0; i < batch.length; i++) {
-            targets.push([batch[i], i, json.items[i]]);
+            targets.push([batch[i], i, [json.items[i]]]);
         }
     }
 
     let totalAttemptedFacts = 0;
     let totalValidFacts = 0;
     const loreNames=indexedLoreNames(loreEntries);
-    const decoded = targets.map(([s, i, item]) => {
-        if (!item || typeof item !== 'object' || !Array.isArray(item.facts)) throw Error('来源格式错误，当前批未保存');
-        if (item.grants != null && !Array.isArray(item.grants)) throw Error('来源格式错误，当前批未保存');
-        if (item.participants != null && !Array.isArray(item.participants)) throw Error('来源格式错误，当前批未保存');
+    const decoded = targets.map(([s, i, group]) => {
         const rawRow=!s.book && s.refs?.length===1 ? chat?.[s.refs[0][0]] : null;
         // An explicitly approved unclosed-plan candidate is already bound
         // to one stamped floor and swipe by planSources.
@@ -129,16 +130,30 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const whole=rawRow && !rawRow.is_user && !rawRow.is_system
             ? (confirmed ? approved.text : extractAssistantStoryText(rowData(rawRow).text,storyFilter,s.refs[0][0]).text) : '';
         const rawBody=whole ? rawPartProse(s,rawRow,whole) : '';
+        const persona = sourcePersona(graph, s);
+        const personaId = persona?.id || '';
+        const mode=sourceNarration({graph,floor:s.refs[0][0],row:rawRow,text:rawBody,mode:s.narrationPov,
+            linked:presetCalendar,existing:graph?.events?.get(s.key),stamp:s.refs[0][1]});
+        const pieces=group.map(row=>expandRoleEvents(row,rawBody,{graph,persona,mode,archive:true}));
+        let item=combineSourceItems(pieces);
+        if (!item || typeof item !== 'object' || !Array.isArray(item.facts)) throw Error('来源格式错误，当前批未保存');
+        if (item.grants != null && !Array.isArray(item.grants)) throw Error('来源格式错误，当前批未保存');
+        if (item.participants != null && !Array.isArray(item.participants)) throw Error('来源格式错误，当前批未保存');
         const profiles=rawBody ? profileRows(item.profilePatches)
             .filter(p=>typeof p.quote==='string' && p.quote.trim() && includesQuote(rawBody,p.quote)) : [];
         if (graph && rawBody) {
-            item=completePlayerEvidence(graph,item,rawBody,s.refs[0][0],{backfill:true});
+            if (group.some(r=>!Array.isArray(r?.events))) item=completeRoleActions(item,rawBody,{graph,persona,mode,archive:true});
+            item=completePlayerEvidence(graph,item,rawBody,s.refs[0][0],{backfill:true,mode});
             item=completeEncounter(graph,item,rawBody,{backfill:true});
         }
         const initialFacts=item.facts;
         item = routeSceneFacts(item,s.text,{archive:true});
         const audit=createWriteAudit(writeSourceLabel(s)), rejected=[];
         const sourceEnd=Math.max(...s.refs.map(([n])=>n));
+        if (pieces.length>1) auditWrite(audit,graph,sourceEnd,null,'来源归并','已合并',
+            '同一来源返回 '+pieces.length+' 个分项，已分别核对编号和原句',false);
+        for (const p of pieces) for(const r of Array.isArray(p?._roleSkipped)?p._roleSkipped:[]) auditWrite(audit,graph,sourceEnd,{factId:r.id,npcId:r.npcId,sourceType:r.sourceType},
+            '角色归属',r.incomplete?'未写入':'已略过',r.reason,!!r.incomplete,{local:true});
         if (item.facts!==initialFacts) {
             const kept=new Set(item.facts);
             for (const f of initialFacts) if (!kept.has(f)) {
@@ -168,7 +183,8 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const factFloors = new Map();
         const facts = [];
         const warnings = [];
-        let skippedFacts = 0;
+        let skippedFacts = pieces.reduce((n,p)=>n+(Array.isArray(p?._roleSkipped) ?
+            p._roleSkipped.filter(r=>r.incomplete).length : 0),0);
         for (const f of item.facts) {
             totalAttemptedFacts++;
             const localId = normalizeLocalFactId(f?.id);
@@ -218,8 +234,6 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 anchor: typeof f.anchor === 'string' ? f.anchor.trim() : '',
             });
         }
-        const persona = sourcePersona(graph, s);
-        const personaId = persona?.id || '';
         const sourceFloor = s.refs?.[0]?.[0] ?? null;
         const aliasesHere=new Map();
         if (rawBody) for (const [alias,owner] of loreNames) {
@@ -232,7 +246,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const normalizeRole = name => {
             if (typeof name !== 'string' || !name.trim()) return '';
             const trimmed = name.trim();
-            if (secondPersonId(trimmed)) return personaId;
+            if (secondPersonId(trimmed) || mode==='first' && trimmed==='我') return personaId;
             const pId = graph?.resolvePersonaId?.(trimmed, sourceFloor);
             if (pId) return pId;
             if (reservedPersonaId(graph, trimmed)) return '';
@@ -298,6 +312,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             if (given) forms.push(given);
             return [...new Set(forms.filter(Boolean))];
         };
+        const narratorView=mode && persona && rawBody ? roleNarration(rawBody,mode,[persona.name,...persona.aliases],allBatchPeople) : '';
         const matchesSourceRole = (haystack, name, allowFirstPerson = false) => {
             if (quoteMatches(haystack, name)) return true;
             const forms = npcSurfaceForms(name);
@@ -305,6 +320,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             if (persona && name === personaId) {
                 const protagNames = [persona.name, ...(persona.aliases || [])].filter(Boolean);
                 if (protagNames.some(n => quoteMatches(haystack, n))) return true;
+                if (narratorView && (haystack===s.text||haystack===rawBody))return /[你您](?!们)|\{\{?user\}?\}/iu.test(narratorView);
                 const nonDialogue = String(haystack || '').replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu, ' ');
                 if (/(?:[你您](?!们)|\byou\b|\{\{\s*user\s*\}\}|\{\s*user\s*\})/iu.test(nonDialogue)) return true;
                 if (allowFirstPerson && rawRow?.is_user && /(?:我(?!们)|\bI\b)/u.test(nonDialogue)) return true;
@@ -334,6 +350,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         const checkPlayer=personaId && rawBody && matchesSourceRole(rawBody,personaId) &&
             !participants.includes(personaId) && !earlierParticipants.includes(personaId);
         const verifyGrant = npcGrantVerifier(s.text, graph, [...participants, ...earlierParticipants], {
+            personaId,narrationPov:mode,
             presentRoster: checkPlayer ? [...participants,personaId] : participants,
             speakerNpc,
             extraAliases
@@ -479,6 +496,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 ...(tracked && {trackedNpcs:[...tracked]}),
                 backfill: {
                     stamp: s.stamp,
+                    ...(mode&&{narrationPov:mode}),
                     ...(rejectedFactIds.size && { rejectedFactIds: [...rejectedFactIds] }),
                     refs: s.refs,
                     book: s.book,
@@ -503,7 +521,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             warnings,
         };
         if (reviewPlans && graph && rawBody && !confirmed && !rawRow?.is_hidden && !item.partialDelta && !item.incompleteExtraction) {
-            const plan=prepareProofReview({decoded:decodedItem,prose:rawBody,graph,personaId,forms:npcSurfaceForms,verify:verifyGrant,issues});
+            const plan=prepareProofReview({decoded:decodedItem,prose:rawBody,graph,personaId,forms:npcSurfaceForms,verify:verifyGrant,issues,mode});
             if (plan) reviewPlans.set(decodedItem,plan);
         }
         return decodedItem;

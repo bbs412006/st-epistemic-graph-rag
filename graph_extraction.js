@@ -1,4 +1,6 @@
 // Haro runtime · Real-time extraction, evidence checks, repair and inline ingestion.
+import { activeNarration, perspectiveHint, sourceNarration } from './role_pov.js';
+import { eventInstructions, numberedEvidence, expandRoleEvents } from './role_events.js';
 import { characterRules, characterRoster } from './character_contract.js';
 import { factRankingRule, backfillTrackingHint } from './extraction_rules.js';
 import { applyTurnPatch } from './turn_patch.js';
@@ -226,6 +228,11 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
     // Keep one request per part and the same cumulative turn deadline.
     const responseLength = settings.summaryApi?.mode === 'openai-compatible' &&
         resolveProviderApiFormat(settings.summaryApi) === 'openai' ? 4096 : 1400;
+    const ta=detectTransAmPresence(ctx,globalThis);
+    const row=ctx.chat[floor];
+    const mode=sourceNarration({graph,floor,row,text:assistantText,mode:activeNarration(ctx,ta),linked:ta.live,
+        existing:realtimeEventAt(graph,floor),stamp:floorStamp(row)});
+    const persona=graph.npcs.get(graph.personaIdAtFloor(floor));
     const parts = splitTurnSources({assistantText, userText, gaps,smaller:job.smaller});
     const presetCalendar = usesTransAmCalendar();
     const anchor = graph.ensureBaselineTimeAnchor(ctx.chat || [], presetCalendar);
@@ -257,10 +264,19 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
             presetCalendar, cardTitle: activeCardTitleForFilter(ctx),
             storyScopeDesc: '下方正文已清理，直接以本段为证据。只返回纯 JSON，不要输出标签。'
         });
-        const rules = [msgs[0].content];
+        const useLines=!!part.assistantText && !gaps.length;
+        const rules = [useLines?eventInstructions({calendar:presetCalendar,beliefs:settings.recallV2?.theoryOfMind!==false,
+            commitments:settings.autoCommitments!==false}):msgs[0].content];
+        if (persona) rules.push(perspectiveHint(mode,persona.name));
+        if (useLines) {
+            const source=msgs[1].content;
+            if(source.endsWith(part.assistantText)){
+                msgs[1].content=source.slice(0,-part.assistantText.length)+numberedEvidence(part.assistantText);
+            }
+        }
         if (floor === 0) rules.push('这是角色卡开场白，没有上一条用户输入。userPresent 填 []，仅提取正文已发生的变化，不补写主角发言。省略空的可选字段，保留事实、授权和原句。');
         if (gaps.length) rules.push('仅补指定缺项。秘密仅可补具名当事人 ACTOR，须有完整原句。已有事实沿用给出的 factId，只补 grants 或 commitments，勿重建。漏掉的事实 content 与 quote 均逐字照录本段简短完整原句。present 列真实在场者，所有授权及约定逐项附原句。无原文依据时留空。');
-        if (parts.length > 1) rules.push(`本轮第 ${part.partIndex + 1}/${parts.length} 段，前后可能重叠。仅据当前段提取，每条事实附 quote 照录原句，使用段内唯一编号。`);
+        if (parts.length > 1) rules.push(`本轮第 ${part.partIndex + 1}/${parts.length} 段，前后可能重叠。仅据当前段提取，${useLines?'每项 line 只用本段行号':'每条事实附 quote 照录原句'}，使用段内唯一编号。`);
         if (!part.assistantText) rules.push('本段仅为前置用户输入。不得推断在场和知情，不得生成事实或授权。仍须返回 facts:[] 和 grants:[]，可摘录已公开说出的带引号原句到 spoken 数组，禁止提取旁白、动机或心理活动。');
         const systemPrompt = buildBackfillSystemPrompt(rules.join('\n'), {
             mode:settings.summaryApi?.mode || 'tavern',customSystemPrefix:settings.summaryApi?.customSystemPrefix || ''
@@ -278,7 +294,7 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
         const timeoutMs = Math.min(90000,left);
         const fragment = parts.length>1 && !gaps.length && part.assistantText ?
             JSON.stringify([job.chatId,job.floor,job.swipe,job.stamp,job.userStamp,job.userSwipe,job.personaStamp,
-                job.rule,job.route,part.assistantStart,part.assistantText.length]) : '';
+                job.rule,job.route,mode,part.assistantStart,part.assistantText.length]) : '';
         if (fragment && buildState.fragmentCache.has(fragment)) {
             (job.pieces ??= new Set()).add(fragment);
             answered.push({...part,payload:JSON.parse(buildState.fragmentCache.get(fragment))});
@@ -299,6 +315,12 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
             job.stage = 'validate';
             diagnostics.responseChars = typeof output === 'string' ? output.length : 0;
             parsed = parseSilentTurnDeltaResponse(output, { targeted:part.targeted });
+            if(useLines && Array.isArray(parsed?.events)){
+                parsed=expandRoleEvents(parsed,part.assistantText,{graph,persona,mode});
+                for(const r of parsed._roleSkipped || [])auditWrite(job.writeAudit,graph,floor,{factId:r.id,npcId:r.npcId,sourceType:r.sourceType},
+                    '角色归属',r.incomplete?'未写入':'已略过',r.reason,!!r.incomplete,{local:true});
+                delete parsed._roleSkipped;
+            }
             if (!parsed || (parsed.facts !== undefined &&
                 (!Array.isArray(parsed.facts) || !parsed.facts.every(validSilentFact)))) {
                 diagnostics.result = parsed ? '事实字段不合规，请核对内容和能力列表'
@@ -364,7 +386,7 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
         throw lastError || Object.assign(Error('无有效增量'),{code:'SILENT_INVALID'});
     }
     job.stage = 'validate';
-    return mergeTurnResponses(answered,{knownFactIds,graph,roleParts,fullProse:assistantText});
+    return mergeTurnResponses(answered,{knownFactIds,graph,roleParts,fullProse:assistantText,narrationPov:mode,personaId:persona?.id});
 }
 
 export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source = silentSource(getContext(), messageIndex), manualRetry = false) {
@@ -728,7 +750,7 @@ async function applyDeltaPayloadToGraph(payload,messageId,targetGraph=graph,opti
     if (targetGraph===graph && ctx?.chatId===storeState.activeGraphChatId) bindCurrentPersona(ctx);
     const taPresence=detectTransAmPresence(ctx,globalThis);
     return ingestGraphDelta(payload,messageId,targetGraph,options,{
-        taPresence,presetCalendar:usesTransAmCalendar(taPresence),autoCommitments:getSettings().autoCommitments!==false,
+        narrationPov:activeNarration(ctx,taPresence),taPresence,presetCalendar:usesTransAmCalendar(taPresence),autoCommitments:getSettings().autoCommitments!==false,
         allowBeliefs:getSettings().recallV2?.theoryOfMind !== false,
         currentStoryFilter,turnEvidence,inlineSignature,proseSignature,canReadRealtimeReply,looksLikeCardTitleLabel,
         skipEmbedding:targetGraph===graph && !!options.rawChat && targetGraph.embedder===embedder,log
@@ -938,8 +960,8 @@ function graphRulesText(presetCalendar, allowBeliefs = true, { hybridLight = fal
 {"present":["结尾在场者"],"earlierPresent":["切场前较早同场者"],"trackedNpcs":["具名/常驻角色"],"userPresent":["听见上条玩家者"],"storyTime":"${timeExample}","location":"当前场景","facts":[{"id":"fact_<n>","content":"客观原子事实","entities":[],"keywords":[],"isSecret":false,"core":false,"supersedesFactId":null}],"grants":[{"npcId":"角色真名","factId":"fact_<n>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","quote":"含角色名的正文逐字原句"}],"noNewFacts":false}
 </ta_graph_delta>
 精简规则：
-1. 仅记实际发生的事（略过纯景物和重复动作；持续公共变化的 facts[].content 照录正文完整原句；无人在场的纯幕后事件可无知情人，勿虚构目击）。${timeRule} isSecret:true 仅限刻意隐瞒的秘密/藏匿物；core:true 仅限关系/态度持久转折点（0~1条）；location 仅填当前物理场景，对话提及的远方地点不算当前位置。替旧填 supersedesFactId（可用 f1）；无新事附 "noNewFacts":true 配空 facts/grants。
-2. 强制授权与认知红线：只要 facts 非空，严禁把 grants 留空——每条事实的实际亲历者（ACTOR，含当前发言角色、独自行动者与主角）和明确目击者（WITNESS）都必须逐条写入 grants；npcId 须用剧情原文/中文真名（严禁留空或写成拼音/英文代号如 su_qing）；quote 摘含角色名的正文逐字原句；present 不会自动授权。玩家输入中未说出口的心理活动、动机、计划、回忆或感受对所有角色 0% 可见，严禁写入 facts 或授权。排除否定/假设/离场；单回合切场填 earlierPresent；明确远程通讯参与的 ACTOR 可加 "remote":true。仅在对应类型时才加可选字段：HEARSAY/RUMOR_FALSE 加 sourceNpc 与所闻原话 distortedContent；隐蔽/能力观察（facts 加 subtle:true/requiresAbilities）加 noticedCue；INFERRED 加本人已知 basisFactIds 与推测 distortedContent（普通 ACTOR/WITNESS 勿填这些字段）。
+1. 仅记实际发生的事（略过纯景物和重复动作；持续公共变化的 facts[].content 照录正文完整原句；逐条核对发起人和实际接收者，无确知者略过，勿虚构目击）。${timeRule} isSecret:true 仅限刻意隐瞒的秘密/藏匿物；core:true 仅限关系/态度持久转折点（0~1条）；location 仅填当前物理场景，对话提及的远方地点不算当前位置。替旧填 supersedesFactId（可用 f1）；无新事附 "noNewFacts":true 配空 facts/grants。
+2. 强制授权与认知红线：只要 facts 非空，严禁把 grants 留空——每条事实的实际亲历者（ACTOR，含当前发言角色、独自行动者与主角）和明确目击者（WITNESS）都必须逐条写入 grants；npcId 须用剧情原文/中文真名（严禁留空或写成拼音/英文代号如 su_qing）；quote 摘含本人动作、称谓或代词的正文原句；present 不会自动授权。玩家输入中未说出口的心理活动、动机、计划、回忆或感受对所有角色 0% 可见，严禁写入 facts 或授权。排除否定/假设/离场；单回合切场填 earlierPresent；明确远程通讯参与的 ACTOR 可加 "remote":true。仅在对应类型时才加可选字段：HEARSAY/RUMOR_FALSE 加 sourceNpc 与所闻原话 distortedContent；隐蔽/能力观察（facts 加 subtle:true/requiresAbilities）加 noticedCue；INFERRED 加本人已知 basisFactIds 与推测 distortedContent（普通 ACTOR/WITNESS 勿填这些字段）。
 3. 主角${protagonistLabel}（可用真名或 "user"）与其他角色同等记录 present/earlierPresent/trackedNpcs/grants；trackedNpcs 不含无名路人。幕后传播可用 <graph_op>{"type":"TELL","from":"","to":"","factId":"f1","text":"","isFalseRumor":false}</graph_op>。`;
     }
 
@@ -966,9 +988,9 @@ function graphRulesText(presetCalendar, allowBeliefs = true, { hybridLight = fal
 </ta_graph_delta>
 
 规则：
-1. 事实与场景：仅记本轮真实发生的原子事件（略过纯景物和重复动作；持续公共变化的 facts[].content 照录正文完整原句；无人在场的纯幕后事件可无知情人，勿虚构目击）。${timeRule} isSecret:true 仅限刻意隐瞒的秘密/阴谋/藏匿物，日常公开言行填 false；core:true 仅限关系/态度持久转折点（每轮 0~1 条）；location 仅填当前物理场景，对话提及的远方地点不算当前位置。替旧状态填 supersedesFactId（可用 f1）。无新事实仍输出块并附 "noNewFacts":true,"facts":[],"grants":[]。
+1. 事实与场景：仅记本轮真实发生的原子事件（略过纯景物和重复动作；持续公共变化的 facts[].content 照录正文完整原句；逐条核对发起人和实际接收者，无确知者略过，勿虚构目击）。${timeRule} isSecret:true 仅限刻意隐瞒的秘密/阴谋/藏匿物，日常公开言行填 false；core:true 仅限关系/态度持久转折点（每轮 0~1 条）；location 仅填当前物理场景，对话提及的远方地点不算当前位置。替旧状态填 supersedesFactId（可用 f1）。无新事实仍输出块并附 "noNewFacts":true,"facts":[],"grants":[]。
 2. 在场与名册：无新事实亦须填准 present、earlierPresent（单回合切场前较早同场者）与 userPresent；单纯离场只更新名单。trackedNpcs 收录重要具名/常驻角色（含幕后提及），无名路人/泛称卫兵不建档授记，禁编造姓名；aliases 禁填大叔/老板/先生等通用称谓。
-3. 强制授权与认知红线：只要 facts 非空，严禁把 grants 留空——每条事实的实际亲历者（ACTOR，含当前发言角色、独自行动者与主角）和明确目击者（WITNESS）都必须逐条写入 grants；npcId 须用剧情原文/中文真名（严禁留空或写成拼音/英文代号如 su_qing）；quote 摘含角色名的正文逐字原句；present 不会自动授权。玩家输入中未说出口的心理活动、动机、计划、回忆或感受对所有角色 0% 可见，严禁写入 facts 或授权（除非明确说出或具设定能力感知）。排除否定、假设、睡眠与离场，逐场复核至末句。明确通过电话/传音/书信等远程通讯参与的事件可给远端当事人授 ACTOR 并标 "remote":true。仅在对应类型时才加可选字段：HEARSAY/RUMOR_FALSE 填 sourceNpc 与所闻原话 distortedContent；隐蔽细节（facts 标 subtle:true）或能力门槛（requiresAbilities）须在 grant 填观察机会 noticedCue；INFERRED 须列本人已知 basisFactIds 并填推测到 distortedContent（切勿以在场/职业/旁白/答案作证；普通 ACTOR/WITNESS 勿填这些字段）。幕后传播可用 <graph_op>{"type":"TELL","from":"","to":"","factId":"f1","text":"","isFalseRumor":false}</graph_op>。
+3. 强制授权与认知红线：只要 facts 非空，严禁把 grants 留空——每条事实的实际亲历者（ACTOR，含当前发言角色、独自行动者与主角）和明确目击者（WITNESS）都必须逐条写入 grants；npcId 须用剧情原文/中文真名（严禁留空或写成拼音/英文代号如 su_qing）；quote 摘含本人动作、称谓或代词的正文原句；present 不会自动授权。玩家输入中未说出口的心理活动、动机、计划、回忆或感受对所有角色 0% 可见，严禁写入 facts 或授权（除非明确说出或具设定能力感知）。排除否定、假设、睡眠与离场，逐场复核至末句。明确通过电话/传音/书信等远程通讯参与的事件可给远端当事人授 ACTOR 并标 "remote":true。仅在对应类型时才加可选字段：HEARSAY/RUMOR_FALSE 填 sourceNpc 与所闻原话 distortedContent；隐蔽细节（facts 标 subtle:true）或能力门槛（requiresAbilities）须在 grant 填观察机会 noticedCue；INFERRED 须列本人已知 basisFactIds 并填推测到 distortedContent（切勿以在场/职业/旁白/答案作证；普通 ACTOR/WITNESS 勿填这些字段）。幕后传播可用 <graph_op>{"type":"TELL","from":"","to":"","factId":"f1","text":"","isFalseRumor":false}</graph_op>。
 4. 检索与动态字段：${factRankingRule} narrative 仅用于明确伏笔或进展（沿用旧短编号作 key，未发生时省略）；state 仅记持久变化（物品去向/伤势/职务，勿记随手走动，无变化时省略），保持同 entity/field 并填 supersedesFactId。profilePatches 记首次明确或变化的身份/外貌/处境/性格（附具名 quote，值摘原词，未知略，禁编造能力）。commitments 仅记已成立约定或实质变动（沿用提醒编号不带 #，提议/重提/到期不算履约，履约原句须含执行者/物件/接收者，inform 仅转告已有进展）。
 5. 主角同等建图：主角${protagonistLabel}（可用真名或 "user"）与其他角色同等记录 present/earlierPresent/trackedNpcs/grants/profilePatches/commitments/relations；持久变化写 profilePatches 或 facts[].state 并附 quote；主角主动 relations 据正文或玩家最新明确表态附 evidence 原句。
 6. ${characterRules({allowBeliefs})}`;

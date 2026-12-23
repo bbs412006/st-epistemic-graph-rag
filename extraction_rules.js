@@ -17,7 +17,7 @@ function makeExtractionRules(presetCalendar) {
 ${characterRules({archive:true})}
 规则：
 1. 每条编号来源返回一项（source 从 0 计，无事实时留空数组）；同源 facts 严格按发生先后排序。${timeRule} 整段复核后确无新增才填 "noNewFacts":true 配空 facts/grants，存疑或未审完省略。
-2. 略过纯景物与重复动作；单纯离场仅更新 participants；持续公共变化的 facts[].content 照录原文完整句子；保留重要幕后事件，勿虚构目击或旁白标记。isSecret:true 仅限刻意隐瞒的秘密/阴谋/藏匿物/隐情，日常公开言行填 false；core:true 仅限关系/态度持久转折点（每条来源 0~1 条，日常言行禁标）；location/state 仅记当前物理场景，对话提及的远方地点不算当前位置，勿把随手走动记作 state。
+2. 略过纯景物与重复动作；单纯离场仅更新 participants；持续公共变化的 facts[].content 照录原文完整句子；只记实际知情人的经历，无确知者略过，勿虚构目击或旁白标记。isSecret:true 仅限刻意隐瞒的秘密/阴谋/藏匿物/隐情，日常公开言行填 false；core:true 仅限关系/态度持久转折点（每条来源 0~1 条，日常言行禁标）；location/state 仅记当前物理场景，对话提及的远方地点不算当前位置，勿把随手走动记作 state。
 3. trackedNpcs 收录剧情相关具名/常驻角色（含幕后提及），无名路人/泛称卫兵不建档；aliases 禁填大叔/老板/先生等泛称。绝不编造姓名、能力、观察或归属，叙述者不自动目击，看见不等于说出；绝不把计划、传闻或世界书概览升格为全员共知。
 4. 强制授权与在场名单：participants 必须列出本段实际在场的全部具名角色真名（含主角，严禁留空数组；单段切场较早到场者填 earlierPresent），每个 ACTOR/WITNESS 授权的 npcId 须出现在 participants 或 earlierPresent 中（明确远程通讯参与的 ACTOR 可标 remote:true）。facts 非空时勿把 grants 留空——每条事实的亲历者（ACTOR，含独自行动者与主角）与明确目击者（WITNESS）须逐条用原文/中文真名（禁拼音代号）写入 grants；quote 直接逐字摘录原文连续片段（勿用省略号跳字或改写），在场不自动知情。grants 仅授 ACTOR/WITNESS/HEARSAY/INFERRED/RUMOR_FALSE，无确证不授；仅在对应类型时才加可选字段：HEARSAY/RUMOR_FALSE 的 quote 须含说者与听者，sourceNpc 填说者、distortedContent 照录所闻原话；隐蔽或能力观察在 grant 的 noticedCue 照录观察凭据；INFERRED 须列本人已知 basisFactIds 并将本人推测照录到 distortedContent（普通 ACTOR/WITNESS 勿填这些字段）。
 5. profilePatches 逐句摘录原始对话中首次明确或变化的身份/外貌/处境/性格（含带动作的句子，禁取自摘要或标题，禁把动作/自述当特质，禁编造能力，无新事实亦可建档）。

@@ -1,4 +1,5 @@
 import { handoverRefused } from './encounter_action.js';
+import {roleNarration} from './role_pov.js';
 import { findQuoteSpan, includesQuote, normalizeQuoteText } from './quote_match.js';
 
 const BENIGN_BLOCK_HTML_RE = /<\/?(?:br|p|div|hr|blockquote|h[1-6])\b[^>]*>/giu;
@@ -396,8 +397,12 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
     // Normalize the matching view only; speech remains masked below.
     const view = s=>clean(s).replace(/\{\{\s*user\s*\}\}|\{\s*user\s*\}|您(?!们)/gu,'你');
     const body = view(prose);
-    const narrativeBody = body.replace(/"[^"]*(?:"|$)/gu, m => ' '.repeat(m.length));
     const opts = options && typeof options === 'object' ? options : {};
+    const narrator=graph?.npcs?.get(opts.personaId || graph.activePersonaId);
+    const playerNames=[narrator?.name,narrator?.id,...(narrator?.aliases || [])].filter(Boolean).map(clean);
+    const rivals=[...knownRoster||[],...(opts.narrationPov==='third' && graph?.npcs ? graph.npcs.keys():[])]
+        .filter(n=>typeof n==='string').map(clean);
+    const narrativeBody=roleNarration(body,opts.narrationPov,playerNames,rivals);
     const speakerNpcClean = clean(opts.speakerNpc || '');
     const extraAliasesMap = opts.extraAliases instanceof Map ? opts.extraAliases : null;
     const activeRosterRaw = Array.isArray(opts.presentRoster) ? opts.presentRoster : knownRoster;
@@ -585,6 +590,8 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
                 }
             }
             if (lastStart < 0) return null;
+            const lead=sliceText.slice(0,lastStart).split(/[.!?;\n]/u).pop();
+            if (/(?:与|和|同|、|及|跟|带着|抱着|牵着|扶着)$/u.test(lead) && otherNames.some(n=>lead.includes(n))) return null;
             const between = sliceText.slice(lastEnd);
             if (otherNames.some(other => between.includes(other))) return null;
             if (crossPara) {
@@ -900,7 +907,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
         const quote = span.matched;
         const narrativeQuote = quote ? narrativeBody.slice(start, start + quote.length) : narrativeBody;
         const ownerId = owner?.id || graph?.resolveNpcId?.(grant.npcId) || '';
-        const isProtag = Boolean(ownerId && graph?.isProtagonistId?.(ownerId));
+        const isProtag = Boolean(ownerId && graph?.isProtagonistId?.(ownerId) && (!opts.personaId || opts.personaId===ownerId));
         const names = namesFor(grant.npcId, owner);
         const pov=quote && /我(?!们)|\bi\b/iu.test(narrativeBody.slice(Math.max(0,start-1400),start+quote.length))
             ? viewpointAt(narrativeBody,start) : '';
@@ -909,9 +916,16 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
             (ownerId && speakerNpcClean === clean(ownerId)) ||
             names.includes(speakerNpcClean)
         ));
-        const isCardSpeaker=pov ? !!ownerId && (pov===clean(ownerId) || graph?.resolveNpcId?.(pov)===ownerId) : speakerMatches;
+        const isCardSpeaker=pov ? !!ownerId && (pov===clean(ownerId) || graph?.resolveNpcId?.(pov)===ownerId) :
+            speakerMatches && opts.narrationPov!=='first';
         const protagRefs = isProtag ? protagSecondPerson(narrativeQuote) : [];
+        if (opts.narrationPov==='third' && isProtag && !protagRefs.length &&
+            !names.some(n=>narrativeQuote.includes(n)) && /^(?:随后|接着|然后|这时|于是)?[，,]?[他她](?!们)/u.test(narrativeQuote) &&
+            grant.sourceType==='ACTOR') return '第三人称主语不唯一，不能确定本人亲历';
         const cardSpeakerRefs = isCardSpeaker ? speakerFirstPerson(narrativeQuote) : [];
+        if (grant.sourceType==='ACTOR' && !protagRefs.length && !cardSpeakerRefs.length &&
+            names.some(n=>quote.includes(n)) && !names.some(n=>narrativeQuote.includes(n)) &&
+            !grant.remote) return '角色仅在引语中被提及，无法证实本人行动';
         const type = grant.sourceType ?? 'WITNESS';
         if (type === 'WITNESS' && quote) {
             // A provider can include the listener's *later* arrival or a

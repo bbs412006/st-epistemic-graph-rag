@@ -225,6 +225,7 @@ export function detectTransAmPresence(ctx = null, env = globalThis) {
         hasWindowMark,
         presetVersion: typeof live?.presetVersion === 'string' ? live.presetVersion : '',
         activeTier: typeof live?.activeTier === 'string' ? live.activeTier : '',
+        narrationPov: ['first','second','third'].includes(live?.narrationPov) ? live.narrationPov : '',
         tierColor: typeof live?.tierColor === 'string' ? live.tierColor : '',
         mvuMode: typeof live?.mvuMode === 'string' ? live.mvuMode : '',
         historyFloors,

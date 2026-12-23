@@ -68,13 +68,16 @@ test('P36 原厂部件仅针对 1.6.0.18 升级一次，兼容 CRLF、手改和�
     assert.equal(patchNarrativePrompts(preset),false);
 });
 
-if (process.env.HARO_16018_PRESET) test('已分发 2.6 预设原位升级仅改变一项固定提示，面板与工具输出一致', async () => {
+if (process.env.HARO_16018_PRESET) test('已分发 2.6 预设原位升级仅改变一项固定提示和桥接人称，面板与工具输出一致', async () => {
     const file=readFileSync(process.env.HARO_16018_PRESET,'utf8');
     const preset=JSON.parse(file);
     const rows=preset.prompts.filter(x=>x.identifier===id);
     assert.equal(rows.length,1);
     assert.equal(rows[0].content,next);
     rows[0].content=previous;
+    const consoleEntry=preset.extensions.tavern_helper.scripts.find(x=>x.content?.includes('function readTaBridgeSnapshot() {'));
+    assert.match(consoleEntry.content,/narrationPov: .*ta-pov-/u);
+    consoleEntry.content=consoleEntry.content.replace(/^    narrationPov: .*ta-pov-.*\n/mu,'');
     const before=JSON.stringify(preset,null,2);
     assert.equal(sha(before),'89c25a836189709514f65dc8c054d9f3fdf63387b322bbeda56e4f1f28790223');
     const panel=await upgradeHistoryFile(before);

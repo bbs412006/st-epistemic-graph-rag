@@ -163,7 +163,7 @@ function appendUnique(target, key, items, seen, prior) {
 // Reuse the ordinary ingestion path after a *single* merge. No facts are
 // committed between calls. Local IDs restart in each answer and may collide
 // with persistent short IDs, so never fall through to a different part's map.
-export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, roleParts, fullProse } = {}) {
+export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, roleParts, fullProse, narrationPov,personaId } = {}) {
     const ordered = Array.from(parts, (part,index) => part ?? { partIndex:index })
         .sort((a,b) => (a.partIndex ?? 0) - (b.partIndex ?? 0));
     if (ordered.length === 1 && ordered[0]?.payload && (ordered[0].partCount ?? 1) === 1 &&
@@ -320,7 +320,7 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, rol
         previousMetadata = metadata;
         if (roles.beliefs || roles.relations)
             roleParts?.push({ payload:roles, evidence, segment:i });
-        const verify = npcGrantVerifier(prose, graph);
+        const verify = npcGrantVerifier(prose, graph,present,{narrationPov,personaId});
         for (const key of ['grants','commitments']) {
             for (const item of (key==='grants'?grants:list(p[key]))) {
                 const factId = resolve(item?.factId);

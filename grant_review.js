@@ -1,6 +1,8 @@
 // Evidence for missing knowledge, shared by real-time and smart backfill.
 // Finding a candidate never grants knowledge. Only a literal personal action
 // can take the local shortcut, and it still goes through the grant verifier.
+import { roleNarration } from './role_pov.js';
+import { completeRoleActions } from './role_events.js';
 import { sceneOnly } from './fact_policy.js';
 import { npcGrantVerifier } from './npc_evidence.js';
 import { handoverRefused } from './encounter_action.js';
@@ -33,7 +35,9 @@ function subjects(graph,id,floor) {
     return [...new Set(names)].sort((a,b)=>b.length-a.length);
 }
 
-function lines(prose) {
+function lines(prose,mode,graph,player) {
+    const who=graph?.npcs?.get(player);
+    const view=mode && who ? roleNarration(prose,mode,[who.name,...(who.aliases||[])],[...graph.npcs.keys()]) : '';
     const narration=prose.replace(quoted,m=>'~'.repeat(m.length));
     const out=[];
     for (const m of narration.matchAll(/[^。！？!?\n；;]+[。！？!?；;]?/gu)) {
@@ -45,7 +49,10 @@ function lines(prose) {
         let offset=0;
         for (const part of line.split(/(?<=~)(?=[^~])/u)) {
             const value=raw.slice(offset,offset+part.length);
-            if (!doubtful.test(part) && !part.startsWith('~')) out.push({text:value,start:start+offset,plain:part});
+            if (!doubtful.test(part) && !part.startsWith('~')) {
+                const head=view?.[start+offset]==='你' ? '你' : part[0];
+                out.push({text:value,start:start+offset,plain:head+part.slice(1)});
+            }
             offset+=part.length;
         }
     }
@@ -84,29 +91,29 @@ function literalClaim(fact,line,names) {
     if (!name || /[~，,：:]/u.test(line.plain) || line.text.length<5 || line.text.length>180) return;
     const rest=line.text.slice(name.length);
     const own=exactVersion(fact,name,names);
-    if (own && key(own)===key(line.text) && acting.test(rest)) return 'ACTOR';
+    if (own && key(own)===key(line.plain) && acting.test(rest)) return 'ACTOR';
     const observed=sight.exec(rest);
     if (observed && (!fact.isSecret || !hidden.test(rest)) &&
-        (key(rest.slice(observed[0].length))===key(fact.content) || (own && key(own)===key(line.text)))) return 'WITNESS';
+        (key(rest.slice(observed[0].length))===key(fact.content) || (own && key(own)===key(line.plain)))) return 'WITNESS';
 }
 
 // Accept a name substituted for the leading 你 only when the entire rest of
 // the supplied sentence is literal, unique, and outside all dialogue.
-export function completePlayerEvidence(graph, payload, prose, floor, {backfill=false}={}) {
+export function completePlayerEvidence(graph, payload, prose, floor, {backfill=false,mode=''}={}) {
     const id=graph?.personaIdAtFloor?.(floor);
     if (!id || !Number.isInteger(floor) || !prose || !payload?.facts?.length || payload.partialDelta ||
         payload.incompleteExtraction || payload._rejectedFactCount || payload.unboundThreads ||
         (payload.grants!=null && !Array.isArray(payload.grants))) return payload;
     const names=subjects(graph,id,floor);
-    if (!names.some(n=>prose.includes(n))) return payload;
-    const evidence=lines(prose).filter(s=>matchSubject(s,names));
+    if (!mode && !names.some(n=>prose.includes(n))) return payload;
+    const evidence=lines(prose,mode,graph,id).filter(s=>matchSubject(s,names));
     if (!evidence.length) return payload;
-    const asPlayer=n=>secondPersonId(n) || graph.resolvePersonaId?.(n,floor)===id;
+    const asPlayer=n=>secondPersonId(n) || mode==='first' && n==='我' || graph.resolvePersonaId?.(n,floor)===id;
     const restore=q=>{
         if (typeof q!=='string' || prose.includes(q)) return q;
         const head=names.find(n=>n!=='你' && q.startsWith(n));
         if (!head) return q;
-        const found=evidence.filter(s=>s.text.startsWith('你') && key(s.text)===key('你'+q.slice(head.length)));
+        const found=evidence.filter(s=>s.plain.startsWith('你') && key(s.plain)===key('你'+q.slice(head.length)));
         return found.length===1 ? found[0].text : q;
     };
     const grants=array(payload.grants).map(g=>g && asPlayer(g.npcId) && g.quote ?
@@ -174,7 +181,7 @@ export function missingKnowledge(graph,event,prose,facts) {
         seen.add(k);
         result.push({kind:'grant',factId:fact.id,npcId:id,sceneId:event.id,text:line.text,start:line.start,sourceType});
     };
-    for (const line of lines(prose)) {
+    for (const line of lines(prose,event.backfill?.narrationPov || event.narrationPov,graph,player)) {
         const speakers=[...people].filter(([,names])=>matchSubject(line,names));
         if (speakers.length!==1) continue;
         const [id,names]=speakers[0];
@@ -213,7 +220,7 @@ export function missingKnowledge(graph,event,prose,facts) {
 // An old receipt can be "complete" even though its protagonist was omitted.
 // Re-read the selected raw evidence only. Never create a fact or change an
 // existing edge, including an explicit zero-confidence or forgotten one.
-export function restorePlayerKnowledge(graph,event,prose,facts,onRepair) {
+export function restorePlayerKnowledge(graph,event,prose,facts,onRepair,inferred) {
     const floor=event.messageId,id=graph.personaIdAtFloor?.(floor);
     if (!id || !prose || !facts.length || event.backfill?.book || event.segmentIds?.length ||
         event.segmentOf || event.manual || event.partialDelta || event.sourceDeleted) return 0;
@@ -221,9 +228,12 @@ export function restorePlayerKnowledge(graph,event,prose,facts,onRepair) {
         f.eventId===event.id && f.messageId===floor && !f.evidenceIssue &&
         !event.backfill?.rejectedFactIds?.includes(f.id) && !event.rejectedPairs?.some(p=>p.factId===f.id && p.npcId===id));
     if (!eligible.length) return 0;
-    const claims=completePlayerEvidence(graph,{facts:eligible,grants:[],present:event.participants},prose,floor).grants;
+    const mode=event.backfill?.narrationPov || event.narrationPov || inferred;
+    const original={facts:eligible,grants:[],present:event.participants,earlierPresent:event.earlierParticipants};
+    const actions=mode ? completeRoleActions(original,prose,{graph,mode,persona:graph.npcs.get(id)}) : original;
+    const claims=completePlayerEvidence(graph,actions,prose,floor,{mode}).grants.filter(g=>g.npcId===id);
     if (!claims.length) return 0;
-    const verify=npcGrantVerifier(prose,graph,event.participants);
+    const verify=npcGrantVerifier(prose,graph,event.participants,{personaId:id,narrationPov:mode});
     let count=0;
     for (const claim of claims) {
         const f=graph.facts.get(claim.factId);

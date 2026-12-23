@@ -83,13 +83,13 @@ function supportsRole(prose,lines,start,end,entry) {
 
 // The plan lives in a WeakMap for one extraction. Never persist source
 // paragraphs, untrusted answers or raw grant objects on an event/receipt.
-export function prepareProofReview({decoded,prose,graph,personaId,forms,verify,issues}) {
+export function prepareProofReview({decoded,prose,graph,personaId,forms,verify,issues,mode}) {
     if (!prose || !issues.length) return null;
     const {event,facts,epistemicGrants}=decoded;
     const floor=event.messageId;
     const lines=numbered(prose), entries=[], narration=clean(bare(prose));
     const roster=new Set([...event.participants,...(event.earlierParticipants || []),...(event.trackedNpcs || []),personaId].filter(Boolean));
-    const labels=id=>[...new Set([...forms(id),...(id===personaId?['你']:[])])].filter(Boolean);
+    const labels=id=>[...new Set([...forms(id),...(id===personaId?(mode==='first'?['我']:['你']):[])])].filter(Boolean);
     for (const {rejected,quote,warningIndex} of issues) {
         const {pair,reason}=rejected;
         const fact=facts.find(f=>f.id===pair.factId);
@@ -109,7 +109,7 @@ export function prepareProofReview({decoded,prose,graph,personaId,forms,verify,i
         entries.push({pair,fact,anchor,names,others,line:line+1,rejected,warningIndex});
     }
     if (!entries.length) return null;
-    const request={floor,protagonist:graph.npcs.get(personaId)?.name,
+    const request={floor,narrationPov:mode||undefined,protagonist:graph.npcs.get(personaId)?.name,
         lines:lines.map((s,i)=>[i+1,s.text]),
         candidates:entries.map(({pair,fact,line},i)=>({candidate:i+1,character:graph.npcs.get(pair.npcId)?.name || pair.npcId,
             sourceType:pair.sourceType,content:fact.content,eventLine:line}))};

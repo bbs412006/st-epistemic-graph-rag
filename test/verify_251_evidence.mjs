@@ -119,11 +119,11 @@ test('公共变化与线索可并存，猜测、传闻、秘密、手动停用�
     const g=fresh();
     const text='南港即日起全面停航。', extra={narrative:{key:'航线谜案',status:'open'}};
     await add(g,'policy',1,text,[],extra);
-    const check=(n,body)=>g.reconcileAttribution(()=>body,{floor:n,audit:false}).activated;
+    const check=(n,body)=>g.reconcileAttribution(()=>body,{floor:n,audit:false}).verified || 0;
     assert.equal(check(1,text),1);
     assert.equal(g.hasFactHolderAtFloor('policy'),false);
     assert.doesNotMatch(g.buildNarratorBlock('南港',1,400),/航线谜案/);
-    assert.match(g.buildNarratorBlock('港口最近有什么变化？',1,400),/停航/);
+    assert.equal(g.buildNarratorBlock('港口最近有什么变化？',1,400),'');
     assert.doesNotMatch(g.buildNarratorBlock('东港还能通航吗？',1,400),/南港/);
     assert.equal(g.buildNarratorBlock('港口有什么变化？',1,400,{visibleFullFloors:new Set([1])}),'');
     await add(g,'second',7,'北港即日起全面停航。',[],extra);

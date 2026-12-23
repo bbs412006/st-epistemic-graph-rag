@@ -1,5 +1,6 @@
 // VM fixtures strip static imports from the host adapter. Load the same pure modules as the extension.
 export * from '../task_scheduler.js';
+export * from '../role_pov.js';
 export * from '../turn_identity.js';
 export * from '../graph_ingest.js';
 export * from '../recall_pipeline.js';
@@ -15,3 +16,5 @@ export {GROUP_TERMS,isGenericTitleAlias} from '../graph_primitives.js';
 export {reconcileRejectedPairs} from '../floor_evidence.js';
 export {currentRelations} from '../persona_link.js';
 export {buildInlineConsolidationPrompt} from '../episode_consolidation.js';
+export * from '../role_events.js';
+export {sourcePersona} from '../backfill_evidence.js';

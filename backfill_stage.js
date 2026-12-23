@@ -261,7 +261,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
                 continue;
             }
         }
-        if (!pending && local?.activated && buildFloorCoverageIndex(staged).worldEvents.has(id)) {
+        if (!pending && local?.verified && buildFloorCoverageIndex(staged).worldEvents.has(id)) {
             receipt.worldOnly = true;
             receipt.archiveComplete = false;
             confirmed++;

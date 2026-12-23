@@ -1,4 +1,5 @@
 // Haro runtime · Reconcile edits, removed messages and selected swipes with graph history.
+import { activeNarration, sourceNarration } from './role_pov.js';
 import { reviseSelectedTurn } from './branch_revision.js';
 import { createWriteAudit, auditWrite, grantDecisionLogger } from './write_audit.js';
 import { extractQueryFloorText } from './story_filter.js';
@@ -313,7 +314,21 @@ export function repairSelectedRoles(target,ctx,floor=null,onRepair) {
         const kept=new Set(Array.from(target.factsByFloor.get(event.messageId)||[],id=>target.facts.get(id)?.content));
         return original.some(f=>!kept.has(f?.content));
     }
-    return target.repairStoryRoles(selectedRoleReader(ctx.chat),floor,removedClaim,onRepair);
+    const read=selectedRoleReader(ctx.chat);
+    const ta=detectTransAmPresence(ctx,globalThis);
+    const mode=activeNarration(ctx,ta);
+    const inferred=new Map();
+    const result=target.repairStoryRoles(event=>{
+        const prose=read(event);
+        const receipt=event.backfill || event;
+        if (prose && !receipt.narrationPov) {
+            const idx=event.messageId,row=ctx.chat[idx];
+            const pov=sourceNarration({graph:target,floor:idx,row,text:prose,mode,linked:ta.live});
+            if (pov) inferred.set(event.id,pov);
+        }
+        return prose;
+    },floor,removedClaim,onRepair,inferred);
+    return result;
 }
 
 export function reconcileAttributionInChat(ctx, floor = null) {
@@ -353,7 +368,7 @@ export function reconcileAttributionInChat(ctx, floor = null) {
     recordMemoryOp(ctx.chatId, {
         opType: 'narrator_bg', title: '本地核验事实归属',
         ...(writeAudit.rows.length && {stats:{writeAudit}}),
-        summary: '纠正目击 ' + result.corrected + ' 条 · 补回亲历 ' + result.repaired + ' 条 · 启用世界背景 ' + result.activated + ' 条' +
+        summary: '纠正目击 ' + result.corrected + ' 条 · 补回亲历 ' + result.repaired + ' 条' +
             (result.profiles ? ' · 补齐人物档案 ' + result.profiles + ' 项' : '') +
             (result.pending ? ' · 旧档漏记关键动作 ' + result.pending + ' 楼，保留原文待补缺' : '') +
             (result.verified ? ' · 核实公共状态 ' + result.verified + ' 条' : '') +

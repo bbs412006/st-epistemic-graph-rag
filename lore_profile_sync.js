@@ -488,7 +488,7 @@ export function buildLoreProfileMessages(npcName, aliases = [], encounterText = 
         '1. 必须以登场语境为当前阶段锚点！凡是属于未来阶段、高好感条件分支、尚未触发的黑化/结局路线或具体往事流水账，一律禁止写入。',
         '2. 严格区分公开表征（同场他人可见）与内在底细（仅该角色本人视角可见，防泄密）。',
         '3. aliases 仅填稳定的专属昵称/小名/代号，绝不填「大叔/老板/学姐/警官/先生」等通用泛称。',
-        '4. 每个文本字段保持精炼（<= 60 字），没明确依据的留空字符串 ""，绝不脑补。同一内容只填最合适的一个字段。',
+        '4. 每个文本字段保持精炼（<= 60 字），没明确依据的留空字符串 ""，绝不脑补。同一内容只填最合适的一个字段。identity 写公开身份，不能填姓名或别名。职业写 role。没有明确近况时 status 留空，勿填“正常”。',
         '5. 仅输出一个纯 JSON 对象，不要 Markdown 代码块或多余解释：',
         '{"identity":"","role":"","affiliation":"","appearance":"","status":"","publicTraits":"","privateTraits":"","aliases":[],"abilities":[]}'
     ].join('\n');
@@ -564,7 +564,14 @@ export function parseLoreProfileResponse(rawText, npcName = '') {
         .some(k => Object.hasOwn(obj, k));
     const parsed = extractBestJsonObject(rawText, isProfileObj);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const cleanStr = (v) => (typeof v === 'string' && !isProfileHeading(v) ? v.replace(/\s+/g, ' ').trim().slice(0, 140) : '');
+    const cleanStr = value => {
+        if (typeof value !== 'string' || isProfileHeading(value)) return '';
+        const field=value.replace(/\s+/g,' ').trim().slice(0,140);
+        if (field.toLowerCase()===String(npcName || '').trim().toLowerCase() ||
+            /^(?:未知|未提及|暂无|不详|无|未说明|待定|未设定|null|none|n\/a)$/iu.test(field)) return '';
+        return field;
+    };
+    const status=cleanStr(parsed.status);
     const cleanList = (arr, filterGeneric = false) => (Array.isArray(arr) ? arr : [])
         .map(v => (typeof v === 'string' ? v.trim() : ''))
         .filter(v => v && v.length <= 24 && v.toLowerCase() !== String(npcName || '').trim().toLowerCase() && (!filterGeneric || !isGenericTitleAlias(v)))
@@ -574,7 +581,7 @@ export function parseLoreProfileResponse(rawText, npcName = '') {
         role: cleanStr(parsed.role),
         affiliation: cleanStr(parsed.affiliation),
         appearance: cleanStr(parsed.appearance),
-        status: cleanStr(parsed.status),
+        status: /^(?:状态)?正常[。.]?$/u.test(status) ? '' : status,
         publicTraits: cleanStr(parsed.publicTraits),
         privateTraits: cleanStr(parsed.privateTraits),
         aliases: cleanList(parsed.aliases, true),
@@ -612,7 +619,7 @@ export function buildSilentTurnExtractionMessages({
         '7. 只给实际出现或进展的伏笔在对应 facts 项内加 narrative:{"key":"同一线索沿用稳定名称","status":"open|progress|partial|resolved","importance":1}。重要度1至3。线索和真相分开，未证实的推测不能算揭晓。',
         '8. 明确成立或有变化的约定写 commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"沿用原编号，不明留空","content":"具体事由","knowers":["仅本次实际获知者"],"withNpcs":["约定对象"],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quote":"含知情者和具体事项的完整原句","factId":"本轮来源事实编号"}]。已有约定勿重建，保留当事人和事由。改期或更改条件用 reschedule，向他人告知已有进展用 inform。提议未必成立，重提、计划、到期不算履约或失约。无获知依据时不登记。',
         ...(personaName ? [`主角「${personaName}」与其他角色完全一致：正文中的第二人称「你」或玩家输入中的第一人称「我」均指主角「${personaName}」，请统一用真名「${personaName}」记录 present、earlierPresent、trackedNpcs、grants、profilePatches、relations、commitments 与 aliases。主角身份、职业、伤势和重要物品变化同步写入 facts[].state 与 profilePatches，附正文 quote，分清物主与持有人；relations 中主角态度可据上条用户原话或正文明确描写并附 evidence 原句。`] : []),
-        '略过纯景物与重复动作。单纯离场只更新在场名单，未见、未闻、不知情只限制授权，不单列事实。持续公共变化的 facts[].content 照录正文完整原句。重要幕后事实可以没有知情人，逐人核对谁真的看到、听到或参与，禁止填旁白开关。',
+        '略过纯景物与重复动作。单纯离场只更新在场名单，未见、未闻、不知情只限制授权，不单列事实。持续公共变化的 facts[].content 照录正文完整原句。无确知者略过，逐人核对谁真的看到、听到或参与，禁止填旁白开关。',
         '逐场复核直到最后一句，检查物品易手、身份伤势、约定变更与结果、信息传递、关系变化和伏笔揭晓。转述只记当事人实际收到的版本。每条事实附 quote 原文，逐项核对编号。核对完确实无新增时填 noNewFacts:true、facts:[] 和 grants:[]。',
         characterRules({allowBeliefs}),
         '9. 仅输出一个严格合法的 JSON 对象，不要代码块或额外说明：',
@@ -643,7 +650,7 @@ export function buildSilentTurnExtractionMessages({
 }
 
 export function parseSilentTurnDeltaResponse(rawText, { targeted = false } = {}) {
-    const hasDeltaShape = (parsed) => (targeted && Array.isArray(parsed.grants) && parsed.grants.length > 0)
+    const hasDeltaShape = (parsed) => (!targeted && Array.isArray(parsed.events)) || (targeted && Array.isArray(parsed.grants) && parsed.grants.length > 0)
         || (Array.isArray(parsed.facts) && parsed.facts.length > 0)
         || (Array.isArray(parsed.present) && parsed.present.length > 0)
         || (Array.isArray(parsed.participants) && parsed.participants.length > 0)

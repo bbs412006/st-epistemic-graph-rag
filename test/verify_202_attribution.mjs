@@ -109,10 +109,12 @@ test('世界背景、待核实和未归属动态分开，原楼补亲历和公�
     const groups = () => Object.fromEntries(g.listNarratorCandidates().map(x=>[x.id,x.kind]));
     assert.deepEqual(groups(),{gate:'world',book:'review',key:'review',rainCopy:'ordinary',future:'ordinary',proposal:'review'});
     const source = () => facts.map(f=>f.content).join('\n');
-    assert.deepEqual(g.reconcileAttribution(source),{corrected:0,repaired:1,activated:1});
+    assert.deepEqual(g.reconcileAttribution(source),{corrected:0,repaired:1,activated:0,verified:1});
     assert.equal(g.knowledgeAt(witness,'book').sourceType,'ACTOR');
     assert.equal(groups().book,undefined);
     assert.equal(g.reconcileAttribution(source).repaired,0);
+    assert.equal(g.buildNarratorBlock('北港停航',3,900),'');
+    g.setNarratorBackground('gate',true);
     assert.match(g.buildNarratorBlock('北港停航',3,900), /北港即日起全面停航/);
     assert.equal(g.buildNarratorBlock('北港',3,900,{visibleFullFloors:new Set([2])}), '');
     assert.equal(await g.buildSceneEpistemicPrompt([],3,'北港',{visibleFullFloors:new Set([2])}), '');
@@ -169,7 +171,7 @@ test('宿主只核对当前选中楼层，手动停用在切回和删除楼层�
     assert.equal(h.idxSandbox.reconcileAttributionInChat(h.ctx),true);
     assert.equal(h.idxSandbox.reconcileAttributionInChat(h.ctx),false);
     assert.ok(!g.knowledgeAt(witness,'key'));
-    assert.match(g.buildNarratorBlock('北港',3,900),/北港/);
+    assert.equal(g.buildNarratorBlock('北港',3,900),'');
     g.setNarratorBackground('gate',false);
     g.switchSwipeBranch(2,0,1);
     assert.equal(g.listNarratorCandidates().length,0);
@@ -194,7 +196,7 @@ test('旧档有手动停用日志时只认同编号且同内容的记录，主�
     assert.equal(copy.reconcileAttribution(source,{disabled}).preserved,undefined);
     assert.equal(copy.listNarratorCandidates()[0].enabled,true);
     const another = await scene(new LongTermEpistemicGraph(),[world]);
-    assert.equal(another.reconcileAttribution(source,{disabled:new Map([[id,'旧内容']])}).activated,1);
+    assert.equal(another.reconcileAttribution(source,{disabled:new Map([[id,'旧内容']])}).verified,1);
 });
 
 test('同一条内联实时写入后只处理证据充足的未归属事实，重播不会恢复手动停用项', async () => {
@@ -209,10 +211,10 @@ test('同一条内联实时写入后只处理证据充足的未归属事实，�
     const commit = () => env.parseAndApplyGraphMarkup(reply.mes,2,g,{rawChat,stamp:floorStamp(reply)});
     await commit();
     const rows = g.listNarratorCandidates();
-    assert.deepEqual(rows.filter(f=>f.enabled).map(f=>f.content),[world.content]);
+    assert.deepEqual(rows.filter(f=>f.enabled).map(f=>f.content),[]);
     const book = [...g.facts.values()].find(f=>f.content===action.content);
     assert.equal(g.knowledgeAt(witness,book.id).sourceType,'ACTOR');
-    const gate = rows.find(r=>r.enabled);
+    const gate = rows.find(r=>r.content===world.content);
     g.setNarratorBackground(gate.id,false);
     await commit();
     assert.equal(g.facts.get(gate.id).narratorChoice,'off');
@@ -300,7 +302,7 @@ test('智能回填仅世界背景时不重复请求，也不覆盖普通正文',
     assert.deepEqual([...preview.plannedFloors],[]);
     await ui.start('gap');
     assert.equal(calls,1);
-    assert.match(graph.buildNarratorBlock('北港',2,800),/停航/);
+    assert.equal(graph.buildNarratorBlock('北港',2,800),'');
 });
 
 test('同文秘密不能由普通副本绕过确认，失效与已被取代的背景不再注入',async()=>{
@@ -311,6 +313,7 @@ test('同文秘密不能由普通副本绕过确认，失效与已被取代的�
     assert.deepEqual(g.listNarratorCandidates().map(f=>f.id),['private']);
     const fresh = await scene(new LongTermEpistemicGraph(), [world]);
     fresh.reconcileAttribution(()=>world.content);
+    fresh.setNarratorBackground('gate',true);
     await fresh.ingestEvent({event:{id:'reopen',messageId:4,participants:[]},facts:[
         {id:'open',content:'北港正式恢复通航。',supersedesFactId:'gate'}
     ],epistemicGrants:[]},{skipEmbedding:true});

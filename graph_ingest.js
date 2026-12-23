@@ -1,6 +1,8 @@
 import { hasIdentityEvidence } from './character_identity.js';
 import { appendWriteAudit, auditFactOwners, auditWrite, createWriteAudit, grantDecisionLogger } from './write_audit.js';
 import { completeEncounter } from './story_roles.js';
+import {sourceNarration} from './role_pov.js';
+import {completeRoleActions} from './role_events.js';
 import { completePlayerEvidence, secondPersonId } from './grant_review.js';
 import { routeSceneFacts } from './fact_policy.js';
 import { previousStorage } from './turn_proofs.js';
@@ -50,10 +52,13 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     if (row?.is_user || (options.canCommit && !options.canCommit())) return false;
     const protagonistId = targetGraph.personaIdAtFloor?.(messageId);
     const protagonist = protagonistId ? targetGraph.npcs?.get(protagonistId) : null;
+    const mode=sourceNarration({graph:targetGraph,floor:messageId,row,existing,stamp:options.stamp,
+        text:options.personaParts?.[0]?.evidence ?? turnEvidence(options.sourceText||'',messageId).prose,
+        mode:adapter.narrationPov,linked:taPresence?.live});
     const asPersona = name => targetGraph.resolvePersonaId?.(name, messageId);
     const normalizeRoleName = name => {
         if (typeof name !== 'string' || !name.trim()) return '';
-        if (secondPersonId(name)) return protagonistId || '';
+        if (secondPersonId(name) || mode==='first' && name.trim()==='我') return protagonistId || '';
         const persona = asPersona(name);
         if (persona) return persona;
         return reservedPersonaId(targetGraph, name) ? '' : name.trim();
@@ -66,7 +71,8 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     if (!options.segments && !options.operations?.length && !options.truncated && !options.partialDelta &&
         options.sourceText && Array.isArray(payload.facts)) {
         const body=single?.evidence ?? turnEvidence(options.sourceText,messageId).prose;
-        const withPlayer=completePlayerEvidence(targetGraph,payload,body,messageId);
+        const owners=completeRoleActions(payload,body,{graph:targetGraph,persona:protagonist,mode});
+        const withPlayer=completePlayerEvidence(targetGraph,owners,body,messageId,{mode});
         const completed=completeEncounter(targetGraph,withPlayer,body,{cardTitle:looksLikeCardTitleLabel(options.cardTitle)?options.cardTitle:''});
         if (completed!==payload) {
             localSupplement=withPlayer!==payload || completed.facts.length>payload.facts.length || completed.grants.length>originalGrants;
@@ -180,7 +186,8 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
                 : '';
             const speakerNpc = rawSpeaker && rawSpeaker !== protagonistId &&
                 !/^(?:旁白|assistant|system|narrator)$/iu.test(rawSpeaker) ? rawSpeaker : '';
-            verifyGrant[i] = npcGrantVerifier(prose, targetGraph, partRoster, { presentRoster, speakerNpc });
+            verifyGrant[i] = npcGrantVerifier(prose, targetGraph, partRoster, { presentRoster, speakerNpc,
+                personaId:protagonistId,narrationPov:mode });
         }
     }
     const factByRef = new Map(usableFacts.map(f => [String(f.id ?? '').trim(), f]));
@@ -409,6 +416,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         event: {
             id: eventId,
             messageId,
+            ...(mode && {narrationPov:mode}),
             timestamp: eventStoryTime || `第${messageId}楼`,
             ...(presetCalendar && { presetCalendar: true }),
             location: payload.location || '',

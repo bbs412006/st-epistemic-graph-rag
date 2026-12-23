@@ -88,6 +88,8 @@ test('公共状态按地点和服务更新，关闭新公告不会复活旧公�
         await g.ingestEvent({event:{id:'e'+floor,messageId:floor,participants:[]},
             facts:[{...line(content),id:'n'+floor,...extra}]});
         g.reconcileAttribution(()=>content,{floor});
+        assert.equal(g.listNarratorCandidates().find(r=>r.id==='n'+floor)?.enabled,false);
+        if ([1,2,5].includes(floor)) g.setNarratorBackground('n'+floor,true);
     };
     const query=(at=Infinity,text='北港')=>g.buildNarratorBlock(text,at,1000);
     await add(1,'北港即日起全面停航。');
@@ -204,6 +206,7 @@ test('有目击者的复航也能结束旧停航，正文未证实的恢复消�
     const closed='北港即日起全面停航。', opened='北港正式恢复通航。';
     await g.ingestEvent({event:{id:'start',messageId:1,participants:[]},facts:[line(closed)]});
     g.reconcileAttribution(()=>closed,{floor:1});
+    g.setNarratorBackground('x',true);
     await g.ingestEvent({event:{id:'end',messageId:2,participants:[name]},
         facts:[{...line(opened),id:'end'}],epistemicGrants:[{npcId:name,factId:'end',sourceType:'WITNESS'}]});
     const query=()=>g.buildNarratorBlock('北港',3,1200);

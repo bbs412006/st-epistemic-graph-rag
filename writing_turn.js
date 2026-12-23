@@ -9,6 +9,7 @@ import { latestStoryForTurn, openingChanged, recapOnly, recentNarrativeStart, re
 import { ensureChatGraphSynced } from './graph_sync.js';
 import { awaitingOpeningReply, browsingOpening, deferOpening } from './opening_turn.js';
 import { boundedTurnWait, rubyBusy, turnBusy } from './turn_lifecycle.js';
+import { activeNarration, perspectiveHint } from './role_pov.js';
 import { detectTransAmPresence, estimateTokens, mergeConsecutiveAbsentPlaceholders, stripPrivatePanels } from './transam_bridge.js';
 import { reconcileFloors, selectedRoleReader } from './branch_sync.js';
 import { bindCurrentPersona, looksLikeCardTitleLabel, personaStamp, usesTransAmCalendar } from './turn_source.js';
@@ -500,9 +501,9 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
             const compactLines = [
                 `[HARO TURN CONSTRAINTS]`,
                 `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；输出位置：Slot 8（正文、所有已启用三红侧栏/尾部块及 UpdateVariable/tableEdit 之后）。`,
-                `- 强制授权：只要 facts 非空，严禁把 grants 留空；每条事实的亲历者（ACTOR，含当前发言角色、独自行动者与主角）和明确目击者（WITNESS）须逐条写入 grants，npcId 须用剧情原文/中文真名（禁用拼音代号如 su_qing），quote 摘含角色名的正文逐字原句；普通 ACTOR/WITNESS 勿填 distortedContent/sourceNpc/noticedCue，present 不会自动授权。`,
+                `- 强制授权：只要 facts 非空，严禁把 grants 留空；每条事实的亲历者（ACTOR，含当前发言角色、独自行动者与主角）和明确目击者（WITNESS）须逐条写入 grants，npcId 须用剧情原文/中文真名（禁用拼音代号如 su_qing），quote 摘含本人动作、称谓或代词的正文原句；普通 ACTOR/WITNESS 勿填 distortedContent/sourceNpc/noticedCue，present 不会自动授权。`,
                 `- 摘要分工：<ta_record>仅提示查漏，<ta_graph_delta>逐场核对正文尤其结尾，核实持久变化、获知原句及对应事实编号，勿重复流水账。单回合切场把较早同场者填入 earlierPresent，明确远程通讯参与的 ACTOR 可标 remote:true。`,
-                `- 略过纯景物和重复动作。单纯离场只更新在场名单，未见、未闻、不知情只限制授权，不单列事实。持续公共变化的 facts[].content 照录正文完整原句。无人在场的纯幕后事件可无知情人，勿虚构目击或设置旁白开关。`,
+                `- 略过纯景物和重复动作。单纯离场只更新在场名单，未见、未闻、不知情只限制授权，不单列事实。持续公共变化的 facts[].content 照录正文完整原句。逐条核对发起人和实际接收者，无确知者略过，勿虚构目击或设置旁白开关。`,
                 `- 认知红线：玩家发言中未说出口的心理活动、动机、计划、回忆或感受对所有 NPC 0% 可见，严禁写入 facts 或授给任何在场人物。`,
                 presetCalendar ? '- ' + calendarRule : taPresence.timelineEnabled
                     ? `- storyTime：照抄本轮 <ta_time>（若省略将自动读取 <ta_time>）。`
@@ -513,7 +514,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
             }
             compactLines.push(characterRules({allowBeliefs:s.recallV2?.theoryOfMind!==false}));
             compactLines.push('- 伤势痊愈、职务或物品位置变化用 facts[].state 沿用实体和字段，填新值及 supersedesFactId。profilePatches 填首次明确或有变化的身份、外貌、处境、性格，附具名 quote 原句，值摘原词，未知略。逐人核对亲历、接收和目击，确知者各给 grants，旁人不知情勿合写。回忆、传言、假设勿改现状。');
-            if (protagonistName) compactLines.push(`- 主角「${protagonistName}」（可用真名或 user）与其他角色同等建图与授权，持久变化写 profilePatches / facts[].state 并附 quote，主角主动关系据正文或用户原话。`);
+            if (protagonistName) compactLines.push(perspectiveHint(activeNarration(context,taPresence),protagonistName),`- 主角「${protagonistName}」（可用真名或 user）与其他角色同等建图与授权，持久变化写 profilePatches / facts[].state 并附 quote，主角主动关系据正文或用户原话。`);
             if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}（若出现稳定公开昵称可在可选字段 aliases:{"真名":["昵称"]} 中记录，勿填大叔/老板/先生等通用称谓）。`);
             if (hasArchivedNpcs) compactLines.push('- 非必要勿输出花名册；已移入背景的角色除非本轮明确重新登场，否则不要写入 present/grants。');
             if (excludedNames.length) compactLines.push(`- 排除记录名单（勿建档/授权）：${excludedNames.join('、')}`);
@@ -530,12 +531,13 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
             const timelineConstraint = presetCalendar ? calendarRule : `[当前剧情时间基准] 起始锚点：${anchor.baseLabel} | 最新已知时间：${anchor.currentLabel}（第${anchor.currentFloor}楼）。请延续该时间线在 storyTime 中写出本回合事件发生的具体时间。`;
             const extraConstraints = [
                 `- 事实ID前缀：turn_${targetFloor}_${turnTag}_<序号>；仅使用剧情真实角色名（禁写角色卡/版本标题），同一人物复用图中原名。`,
-                `- 强制授权：只要 facts 非空，grants 不可留空；每条事实的亲历者（ACTOR，含当前发言角色、独自行动者与主角）和明确目击者（WITNESS）须逐条用剧情原文/中文真名（禁用拼音代号如 su_qing）写入 grants 并附具名逐字原句，present 不会自动授权。`
+                `- 强制授权：只要 facts 非空，grants 不可留空；每条事实的亲历者（ACTOR，含当前发言角色、独自行动者与主角）和明确目击者（WITNESS）须逐条用剧情原文/中文真名（禁用拼音代号如 su_qing）写入 grants 并附含主语或人称的逐字原句，present 不会自动授权。`
             ];
             if (activeNpc && !context.groupId && s.speakerMode === 'follow' && looksLikeCardTitleLabel(activeNpc)) {
                 extraConstraints.push(`- 注意：「${activeNpc}」是角色卡/版本标题而非人物名，严禁写入 present、earlierPresent、userPresent 或 grants[].npcId，请使用真实角色名。`);
             }
             if (protagonistName) {
+                extraConstraints.push(perspectiveHint(activeNarration(context,taPresence),protagonistName));
                 extraConstraints.push(`- 当前主角「${protagonistName}」（可用真名或 user）与其他角色同等建图与授权。`);
             }
             if (knownNames) {

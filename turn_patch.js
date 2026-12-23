@@ -1,6 +1,7 @@
 import { applyCommitmentChanges } from './commitment_extraction.js';
 import { evidenceKey, forgottenPassages } from './memory_equivalence.js';
 import { normalizeNarrative } from './narrative_threads.js';
+import { roleNarration } from './role_pov.js';
 import { npcGrantVerifier } from './npc_evidence.js';
 import { findQuoteSpan, includesQuote } from './quote_match.js';
 import { secondPersonId } from './grant_review.js';
@@ -71,10 +72,14 @@ function supportsFact(scope, quote, content) {
 
 // A proposed future recipient is not automatically a participant or a
 // witness to the promise. Require the corresponding action in the excerpt.
-function explicitRole(graph, npc, quote, type) {
+function explicitRole(graph, npc, quote, type, scene) {
     if (!direct(type)) return true;
     const names = [npc, graph.npcs.get(npc)?.name, ...graph.getUniqueAliasesForNpc(npc)];
-    if (graph.isProtagonistId?.(npc) && !names.includes('你')) names.push('你');
+    if (graph.isProtagonistId?.(npc)) {
+        const mode=scene?.backfill?.narrationPov || scene?.narrationPov;
+        if (mode) quote=roleNarration(quote,mode,names,list(scene.participants));
+        if (!names.includes('你')) names.push('你');
+    }
     return names.some(name => {
         if (!name) return false;
         const at = name === '你' ? quote.search(/你(?!们)/u) : quote.indexOf(name);
@@ -245,7 +250,7 @@ export async function applyTurnPatch(graph, {
             auditWrite(audit,graph,floor,claim,stage,'未写入','返回的事实编号不在可补范围内',true,{local:true});
             continue;
         }
-        const npcId = secondPersonId(claim.npcId) ? graph.personaIdAtFloor(floor) :
+        const npcId = secondPersonId(claim.npcId) || (claim.npcId==='我' && (row.scene.backfill?.narrationPov || row.scene.narrationPov)==='first') ? graph.personaIdAtFloor(floor) :
             graph.resolvePersonaId(text(claim.npcId), floor) || graph.resolveNpcId(text(claim.npcId), {contextNpcs:row.scene.participants});
         const t = npcId && target(claim, npcId);
         const pair={factId:row.fact.id,npcId:npcId || claim.npcId,sourceType:claim.sourceType};
@@ -266,7 +271,9 @@ export async function applyTurnPatch(graph, {
                 existing.manual ? '保留人工授权' : '该角色已有记录，不重复补授',!!existing.forgotten);
             continue;
         }
-        if (!verifiers.has(scene.id)) verifiers.set(scene.id, npcGrantVerifier(body, graph));
+        if (!verifiers.has(scene.id)) verifiers.set(scene.id, npcGrantVerifier(body,graph,[...list(scene.participants),...list(scene.earlierParticipants)],{
+            personaId:graph.personaIdAtFloor?.(floor),narrationPov:scene.backfill?.narrationPov || scene.narrationPov
+        }));
         if (!forgotten.has(npcId)) forgotten.set(npcId, forgottenPassages(graph, npcId));
         const receipt = scene.backfill || { refs:[[floor, scene.floorStamp]], swipe:scene.swipe };
         const edge = edgeFor(claim, fact);
@@ -277,7 +284,7 @@ export async function applyTurnPatch(graph, {
             forgotten.get(npcId)(receipt, fact.content, floor) || forgotten.get(npcId)(receipt, edge.distortedContent, floor)
                 ? '同源记忆已遗忘，不自动恢复' :
             !onStage && (!namedHere || !direct(claim.sourceType)) ? '缺少当时在场证明' :
-            !explicitRole(graph, npcId, quote, claim.sourceType) ? '未证实本人亲历或目击' :
+            !explicitRole(graph, npcId, quote, claim.sourceType, scene) ? '未证实本人亲历或目击' :
             !actualSpeaker(graph, scene, npcId, quote, edge) ? '传话者或实际听闻内容不符' :
             edge.noticedCue && !includesQuote(quote, edge.noticedCue) ? '观察线索不在引文中' :
             verifiers.get(scene.id)({ ...claim, npcId, quote }, fact);

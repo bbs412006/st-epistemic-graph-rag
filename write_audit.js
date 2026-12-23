@@ -135,7 +135,7 @@ export function auditFactOwners(audit,graph,ids,floor) {
             noted.set(name,false);
         }
         if (found || noted.size) continue;
-        const reason=fact.sheetProof ? '已计入档案' : fact.worldVerified ? '已核验为背景' : '';
+        const reason=fact.sheetProof ? '已计入档案' : fact.worldVerified ? '无角色知情，未加入召回' : '';
         auditWrite(audit,graph,fact.messageId ?? floor,{factId:id},'归属复核',reason?'未分配':'未写入',
             reason || '事实已入图，未收到可用的知情人授权',!reason);
     }

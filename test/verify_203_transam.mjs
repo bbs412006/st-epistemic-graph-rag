@@ -114,7 +114,7 @@ test('混合标签入图、续写判断与删楼重建只处理当前分支，�
             const apply = () => h.idxSandbox.parseAndApplyGraphMarkup(row.mes,2,g,{rawChat,stamp});
             await apply(); await apply();
             assert.deepEqual([...g.facts.values()].map(f=>f.content),[content]);
-            assert.ok(g.listNarratorCandidates()[0].automatic);
+            assert.equal(g.listNarratorCandidates()[0].enabled,false);
             assert.equal(g.buildNarratorBlock('北港',2,900).includes(secret),false);
             assert.equal(g.hasFactHolderAtFloor([...g.facts.keys()][0]),false);
             assert.equal(floorStamp(row),stamp);

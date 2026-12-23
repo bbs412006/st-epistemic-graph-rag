@@ -20,7 +20,7 @@ import { refreshMemoryPanel } from './memory_panel.js';
 import { drainDeferredAutoJudge } from './judge_queue.js';
 import { readBackfillBook, inspectBackfillSources } from './backfill_inspection.js';
 import { stageBackfill } from './backfill_stage.js';
-import { applyLocalLoreToNpc, loadSharedLoreEntries, supplementBackfillProfiles } from './profile_tasks.js';
+import { alignBackfillLore, applyLocalLoreToNpc, loadSharedLoreEntries, supplementBackfillProfiles } from './profile_tasks.js';
 import { createBackfillRequests } from './backfill_requests.js';
 import { supplementBackfillKnowledge } from './backfill_grants.js';
 import { appendWriteAudit, auditWrite, createWriteAudit, grantDecisionLogger, writeSourceLabel } from './write_audit.js';
@@ -281,11 +281,13 @@ export async function startBackfill(mode = 'gap', approved = null) {
             if (regroup) decoded = [...replacementItems.values()];
             if (!active()) break;
             const staged = await detachedBackfillGraph(checkpoint);
+            const encountered=new Map();
             let onNewNpcs = null;
             if (seedLore && sharedLore.entries) {
                 onNewNpcs = (ids, floor, originEvent) => {
                     let count = 0;
                     for (const id of ids) {
+                        if (!encountered.has(id)) encountered.set(id,{id,first:floor,originEvent});
                         count += applyLocalLoreToNpc(staged, getContext(), id, sharedLore.entries, {
                             floor, originEvent, allowAbilities: true
                         });
@@ -300,6 +302,12 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 candidateNames:collectBackfillCandidateNpcs,writeAudit:pendingAudit,proofChecked
             });
             if (!changes) break;
+            if (smart && encountered.size && active()) {
+                changes.profiles+=await alignBackfillLore(staged,getContext(),encountered.values(),sharedLore.entries,{
+                    shared:sharedLore,check:checkpoint.check,route:profileRoute,signal:controller?.signal,setProgress
+                });
+                if (!active()) break;
+            }
             const {vectorIds,confirmed,partial,empty,quiet}=changes;
             await prepareBackfillVectors(staged, vectorIds, {chatId,signal:controller?.signal,active,canEmbed});
             if (!active()) break;
@@ -415,6 +423,8 @@ export async function startBackfill(mode = 'gap', approved = null) {
             profileNote +
             (profileReview?.loreRead ? ' · 世界书可用条目 '+profileReview.loreEntries+' 条，匹配 '+profileReview.loreMatched+' 人' :
                 profileReview && !profileReview.incomplete ? ' · 未找到可读的设定世界书' : '') +
+            (profileReview?.loreAligned ? ' · 世界书逐人对齐 '+profileReview.loreAligned+' 人' : '') +
+            (profileReview?.loreFailed ? ' · 世界书逐人提取未完成 '+profileReview.loreFailed+' 人，可再次补缺' : '') +
             (profileReview?.checked ? ' · 核对角色 '+profileReview.checked+' 人' : '') +
             (profileReview?.batches ? ' · 分析补档 '+profileReview.fields+' 项' : '') +
             (profileReview?.refused ? ' · 证据不符 '+profileReview.refused+' 项' : '') +

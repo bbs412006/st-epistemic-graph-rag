@@ -63,17 +63,18 @@ export function narratorChoice(fact) {
     // Old versions saved false on every fact. A literal true on a non-secret
     // is the only recoverable legacy opt-in. Reconfirm old secrets once.
     if (fact?.narratorChoice === 'off') return 'off';
+    if (fact?.narratorChoice === 'auto') return ''; // retain the fact, retire automatic narrator access
     if (fact?.narratorChoice === 'pending' && fact.isSecret) return 'pending';
     if (fact?.narratorBackground !== true) return '';
     if (fact.narratorChoice === 'secret' && fact.isSecret) return 'secret';
     if (fact.isSecret) return 'pending';
-    return fact.narratorChoice === 'auto' ? 'auto' : 'on';
+    return 'on';
 }
 
 export function narratorFields(fact) {
     const choice = narratorChoice(fact);
     return {
-        narratorBackground: ['on','secret','auto'].includes(choice),
+        narratorBackground: ['on','secret'].includes(choice),
         ...(choice && { narratorChoice: choice }),
         ...(fact?.worldVerified === true && { worldVerified: true }),
         ...(fact?.evidenceIssue === true && { evidenceIssue: true })
@@ -130,12 +131,11 @@ export function attributionRows(graph, floor = Infinity, { enabledOnly = false, 
         if (fact.narrative && named) continue;
         let [kind, reason] = classify(fact, event, named);
         const choice = narratorChoice(fact);
-        const auto = choice === 'auto' && fact.worldVerified === true && kind === 'world' && ongoing.test(text) && region.test(text) && !fact.authorOriginalContent;
-        const enabled = auto || choice === 'on' || choice === 'secret';
+        const enabled = choice === 'on' || choice === 'secret';
         if (enabledOnly && !enabled) continue;
         if (enabled) {
             kind = 'world';
-            reason = auto ? '原楼已核实的持续公共变化' : '手动启用，仅供旁白参考';
+            reason = '手动启用，仅供旁白参考';
         } else if (choice === 'pending') reason = '旧档秘密背景，重新确认后可用';
         else if (kind === 'world' && choice === 'off') reason = '已手动停用';
         const previous = rows.get(text);
@@ -145,12 +145,13 @@ export function attributionRows(graph, floor = Infinity, { enabledOnly = false, 
             id: fact.id, shortId: fact.shortId || fact.id, messageId: fact.messageId,
             orderIndex: fact.orderIndex ?? 0, timestamp: fact.timestamp || '',
             content: fact.content, isSecret: Boolean(fact.isSecret), kind, reason, enabled,
-            automatic:auto, manualOff:choice==='off', canActivate: !fact.manual && !fact.authorOriginalContent && kind === 'world' && !choice && ongoing.test(text) && region.test(text)
+            automatic:false, manualOff:choice==='off', canVerify: !fact.worldVerified && !fact.manual && !fact.authorOriginalContent &&
+                kind==='world' && !choice && ongoing.test(text) && region.test(text)
         });
     }
     for (const text of coveredText) rows.delete(text);
     for (const [text,row] of rows) {
-        if (!row.automatic) continue;
+        if (!row.enabled) continue;
         const current=latest.get(service(text));
         if (current && current.id !== row.id) {
             if (enabledOnly) rows.delete(text);

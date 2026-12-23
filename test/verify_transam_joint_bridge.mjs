@@ -3920,7 +3920,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         // 11h) v1.0.0 三个副 API 任务必须通过 buildBackfillSystemPrompt 携带 [TRANS-AM GRAPH RAG MEMORY REQUEST] 与 customSystemPrefix
         {
             const idxSrc = runtimeSource();
-            const loreSlice = idxSrc.slice(idxSrc.indexOf('const msgs = buildLoreProfileMessages('), idxSrc.indexOf('extracted = parseLoreProfileResponse('));
+            const loreSlice = idxSrc.slice(idxSrc.indexOf('async function readLorePerson('), idxSrc.indexOf('return parseLoreProfileResponse('));
             assert.ok(loreSlice.includes('buildBackfillSystemPrompt('), 'v1.0.0: 世界书遇人建档必须经 buildBackfillSystemPrompt 注入三红内核路由标记');
             const silentSlice = idxSrc.slice(idxSrc.indexOf('const msgs = buildSilentTurnExtractionMessages('), idxSrc.indexOf('parsed = parseSilentTurnDeltaResponse('));
             assert.ok(silentSlice.includes('buildBackfillSystemPrompt('), 'v1.0.0: 后台静默建图必须经 buildBackfillSystemPrompt 注入三红内核路由标记');

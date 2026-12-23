@@ -4,6 +4,7 @@ import { literalSentences, attributionKey } from './narrator_memory.js';
 import { ownChange } from './turn_proofs.js';
 import { paraphraseKey } from './memory_equivalence.js';
 import { missingKnowledge } from './grant_review.js';
+import { roleNarration } from './role_pov.js';
 
 // Review only the selected reply. A match here is a reason to ask for a
 // second reading, never evidence for writing a fact or granting knowledge.
@@ -274,6 +275,8 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
         literals ??= literalSentences(prose);
         if (literals.has(attributionKey(text))) add('grant',{text,start},fact,actors[0],true);
     }
+    const mode=event.backfill?.narrationPov || event.narrationPov;
+    const view=owner && mode ? roleNarration(prose,mode,[owner.name,...(owner.aliases||[])],roster) : '';
     for (const s of sentences(prose)) {
         if (sceneOnly({content:s.text}) && !facts.some(row=>row.norm===s.norm)) continue;
         // A rewritten quote may have been rejected on the resolution
@@ -296,12 +299,16 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
         if (eventAction?.to && handoverRefused(prose,s.text,eventAction.to)) continue;
         // The extractor writes the name in content while narration retains
         // 你. Keep a handover separate from a later receipt of the same item.
-        const namedProse=owner && /^你(?!们)/u.test(s.text) && !/[“「『"]/u.test(s.text)
-            ? canonical(owner.name+s.text.slice(1)) : '';
+        // A sentence can contain both someone's action and the protagonist's
+        // own observation. Match both clauses before testing for omissions.
+        // Preserve the source and offsets for any subsequent review request.
+        const narrative=view ? view.slice(s.start,s.start+s.text.length) : s.text;
+        const namedProse=owner && /你(?!们)/u.test(narrative) && !/[“「『"]/u.test(s.text)
+            ? canonical(narrative.replace(/你(?!们)/gu,owner.name)) : '';
         const exact = facts.filter(row => {
             if (namedProse && namedProse===row.norm) return true;
             if (eventAction && row.exactAction) return row.exactAction.key===eventAction.key;
-            return (key && key === row.key) || row.quotes.some(q => s.norm.includes(q)) ||
+            return (key && key === row.key) || row.quotes.some(q => s.norm.includes(q) || namedProse.includes(q)) ||
                 (s.norm.length>=6 && row.norm.includes(s.norm) && prose.includes(row.fact.content));
         });
         const matches = exact.length ? exact : facts.filter(row => {

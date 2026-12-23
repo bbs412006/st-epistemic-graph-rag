@@ -26,10 +26,14 @@ async function scenario({text=body,people=[a],rawData=[data(people)],book=[],mod
     Object.assign(settings,{includeTags:'ta_zh',enabled:true,autoSeedProfileFromLore:true,autoJudgeRecall:false,
         autoHideCoveredFloors:false,summaryApi:{mode:'profile',profileId:'graph'},
         analysisApi:{mode,profileId:'review',thinkingLevel:'low'},vectorApi:{mode:'disabled'}});
-    const requests=[],extractions=[];
+    const requests=[],extractions=[],alignments=[];
     let model=({characters})=>({profilePatches:answer(characters[0])});
     Object.assign(e,lore,{LongTermEpistemicGraph:Graph,structuredClone,clearTimeout,refreshMemoryPanel(){},
         async generateSummary(cfg,req){
+            if (req.prompt.startsWith('目标角色：')) {
+                alignments.push(req);
+                return '{}'; // force fallback to the separate evidence review
+            }
             if(req.systemPrompt.includes('HARO_PROFILE_REVIEW')){
                 const packet=JSON.parse(req.prompt);
                 requests.push({cfg,req,packet});
@@ -39,7 +43,7 @@ async function scenario({text=body,people=[a],rawData=[data(people)],book=[],mod
             if(extractions.length>2)throw Error('重复建图');
             return JSON.stringify({items:rawData.map((item,source)=>({source,...item}))});
         }});
-    return {ctx,g,e,ui,settings,requests,extractions,reply(fn){model=fn;},run:()=>ui.start('gap')};
+    return {ctx,g,e,ui,settings,requests,extractions,alignments,reply(fn){model=fn;},run:()=>ui.start('gap')};
 }
 
 test('只有在场和无新增回执也可通过独立分析填入五个编辑字段，空近况不妨碍建档，重开不重复',async()=>{
@@ -189,6 +193,9 @@ test('无在场名单的旧楼仍可用本人亲历核对，按姓名分段，�
     await h.run();
     assert.equal(h.extractions.length,0);
     assert.equal(h.requests.length,1);
+    assert.equal(h.alignments.length,1);
+    assert.match(h.alignments[0].prompt,/黑色卷发/);
+    assert.doesNotMatch(h.alignments[0].prompt,/使者|白发/);
     assert.doesNotMatch(h.requests[0].req.prompt,/使者|密探|白发/);
     const p=h.g.getNpcProfile(a);
     assert.deepEqual([p.identity,p.role,p.affiliation,p.appearance],['巡逻组成员','巡检员','北港公会','黑色卷发']);

@@ -220,6 +220,37 @@ export async function loadSharedLoreEntries(ctx, { shared = null, watchLore = nu
     return entries;
 }
 
+// The button, live creation and detached backfill all ask the same
+// single-person question. Only their write transactions differ.
+async function readLorePerson(ctx, {kind,config}, name, aliases, encounter, text, floor, signal) {
+    const [system,user]=buildLoreProfileMessages(name,aliases,encounter,text);
+    const systemPrompt=buildBackfillSystemPrompt(system.content,{
+        mode:config.mode,customSystemPrefix:config.customSystemPrefix || ''
+    });
+    const raw=await traceApiCall('世界书建档',ctx,diagnostics=>boundedTurnWait(generateSummary(config,{
+        kind,systemPrompt,requireComplete:true,prompt:user.content,diagnostics,
+        responseLength:512,timeoutMs:60000,signal
+    },ctx),60000,signal),floor);
+    return parseLoreProfileResponse(raw,name);
+}
+
+function mergeLorePerson(ctx, seed, reply) {
+    const local=seed.extracted;
+    const extracted={...(reply || local),abilities:seed.match.abilities || []};
+    if (reply) {
+        if (local.identity && extracted.role===local.identity) extracted.role=local.role;
+        for (const key of ['role','identity','affiliation','appearance','publicTraits']) {
+            if (!extracted[key] && local[key]) extracted[key]=local[key];
+        }
+        if (!extracted.aliases?.length && local.aliases?.length) extracted.aliases=[...local.aliases];
+    }
+    const userName=String(ctx?.name1 || '').trim(),charName=loreCharNameFor(ctx);
+    for (const key of LORE_PROFILE_FIELDS) {
+        if (extracted[key] && (userName || charName)) extracted[key]=resolveLorePlaceholders(extracted[key],{userName,charName});
+    }
+    return extracted;
+}
+
 export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
     floorIndex = null,
     encounterText = '',
@@ -263,7 +294,6 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
     const entries = await loadSharedLoreEntries(ctx, { shared: cache, signal });
     if (signal?.aborted || (canCommit && !canCommit()) || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) return null;
 
-    const loreUserName = String(ctx?.name1 || '').trim();
     const loreCharName = loreCharNameFor(ctx);
     const seeds = new Map();
     const hasCard = Boolean(ctx.characters?.[ctx.characterId]);
@@ -295,24 +325,9 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
         if (allowLlm && !fromCardOnly && match.combinedText && canUseSubApi && !inheritPaused(s)) {
             llmAttempted = true;
             try {
-                const msgs = buildLoreProfileMessages(cand.raw, cand.aliases, encounterText, resolvedLoreText);
-                const loreSys = buildBackfillSystemPrompt(msgs[0].content, {
-                    mode: config.mode,
-                    customSystemPrefix: config.customSystemPrefix || ''
-                });
-                const raw = await traceApiCall('世界书建档', ctx, diagnostics => boundedTurnWait(generateSummary(config, {
-                    kind,
-                    systemPrompt: loreSys,
-                    requireComplete: true,
-                    prompt: msgs[1].content,
-                    diagnostics,
-                    responseLength: 512,
-                    timeoutMs: 60000,
-                    signal
-                }, ctx), 60000, signal), floorIndex);
+                extracted=await readLorePerson(ctx,{kind,config},cand.raw,cand.aliases,encounterText,resolvedLoreText,floorIndex,signal);
                 if (signal?.aborted || (canCommit && !canCommit()) || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId) return null;
                 if (!getSettings().enabled) return null;
-                extracted = parseLoreProfileResponse(raw, cand.raw);
             } catch (err) {
                 if (signal?.aborted) return null;
                 log('副 API 对齐世界书档案失败，回退本地启发式提取:', err?.message || err);
@@ -321,25 +336,8 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
         const emptyReply = Boolean(extracted && !LORE_PROFILE_FIELDS.some(key => extracted[key]));
         const deferredLlm = Boolean(!allowLlm && !fromCardOnly && canUseSubApi && match.combinedText && !inheritPaused(s));
         const partial = Boolean(entries.incomplete || (allowLlm && !fromCardOnly && canUseSubApi && !extracted && match.combinedText));
-        const local = localSeed.extracted;
-        if (!extracted) {
-            if (partial && match.combinedText) traceFlow('fallback', floorIndex, {}, true);
-            extracted = local;
-        } else {
-            if (local.identity && extracted.role === local.identity) extracted.role = local.role;
-            for (const k of ['role', 'identity', 'affiliation', 'appearance', 'publicTraits']) {
-                if (!extracted[k] && local[k]) extracted[k] = local[k];
-            }
-            if (!extracted.aliases?.length && local.aliases?.length) extracted.aliases = [...local.aliases];
-        }
-        extracted.abilities = match.abilities || [];
-        if (loreUserName || loreCharName) {
-            for (const field of LORE_PROFILE_FIELDS) {
-                if (typeof extracted[field] === 'string' && extracted[field]) {
-                    extracted[field] = resolveLorePlaceholders(extracted[field], { userName: loreUserName, charName: loreCharName });
-                }
-            }
-        }
+        if (!extracted && partial && match.combinedText) traceFlow('fallback',floorIndex,{},true);
+        extracted=mergeLorePerson(ctx,localSeed,extracted);
         const hasProfile = LORE_PROFILE_FIELDS.some(k => extracted?.[k]) || extracted.aliases?.length > 0 || extracted.abilities.length > 0;
         const record = {
             matched: true,
@@ -559,7 +557,6 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
     // removed. Avoid publishing a spurious empty profile during generation.
     if (!entries.length && !entries.bookRead && !entries.incomplete && !ctx.characters?.[ctx.characterId])
         return {ok:false,reason:'no_lore_match'};
-    const loreUserName = String(ctx?.name1 || '').trim();
     const loreCharName = loreCharNameFor(ctx);
     const localSeed = extractLocalLoreSeed(ctx, npc.name || resolved, npc.aliases || [], entries, { allowAbilities: true, charName: loreCharName });
     const { match, resolvedLoreText, fromCardOnly } = localSeed;
@@ -618,22 +615,9 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
     if (!localOnly && canUseSubApi && (force || !inheritPaused(s))) {
         if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
         try {
-            const msgs = buildLoreProfileMessages(npc.name || resolved, npc.aliases || [], encounterText, resolvedLoreText);
-            const loreSys = buildBackfillSystemPrompt(msgs[0].content, {
-                mode: config.mode,
-                customSystemPrefix: config.customSystemPrefix || ''
-            });
-            const raw = await traceApiCall('世界书建档', ctx, diagnostics => boundedTurnWait(generateSummary(config, {
-                kind,
-                systemPrompt: loreSys, requireComplete:true,
-                prompt: msgs[1].content,
-                diagnostics,
-                responseLength: 512,
-                timeoutMs: 60000, signal
-            }, ctx), 60000, signal), floorIndex);
+            extracted=await readLorePerson(ctx,{kind,config},npc.name || resolved,npc.aliases || [],encounterText,resolvedLoreText,floorIndex,signal);
             if (signal?.aborted || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId) return { ok: false, reason: 'chat_changed' };
             if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
-            extracted = parseLoreProfileResponse(raw, npc.name || resolved);
         } catch (err) {
             if (signal?.aborted) return {ok:false,reason:'chat_changed'};
             log('副 API 对齐世界书档案失败，回退本地启发式提取:', err?.message || err);
@@ -644,29 +628,9 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
     const fields=LORE_PROFILE_FIELDS;
     const emptyReply=extracted && !fields.some(key=>extracted[key]);
     const partial = entries.incomplete || (canUseSubApi && !extracted && !localOnly);
-    const local=localSeed.extracted;
-    if (!extracted) {
-        if (partial && !localOnly) traceFlow('fallback',floorIndex,{},true);
-        extracted = local;
-    } else {
-        if (local.identity && extracted.role===local.identity) extracted.role=local.role;
-        for (const k of ['role','identity','affiliation','appearance','publicTraits']) if (!extracted[k] && local[k]) extracted[k]=local[k];
-        if (!extracted.aliases?.length && local.aliases?.length) extracted.aliases = [...local.aliases];
-    }
-    // A profile response cannot introduce powers from the encounter, a
-    // later route or unsupported free text. Use only labeled book entries.
-    extracted.abilities=match.abilities || [];
-    const hasProfile=fields.some(k=>extracted?.[k]) || extracted.aliases?.length>0 || extracted.abilities.length>0;
-    if (extracted && (loreUserName || loreCharName)) {
-        for (const field of fields) {
-            if (typeof extracted[field] === 'string' && extracted[field]) {
-                extracted[field] = resolveLorePlaceholders(extracted[field], {
-                    userName: loreUserName,
-                    charName: loreCharName
-                });
-            }
-        }
-    }
+    if (!extracted && partial && !localOnly) traceFlow('fallback',floorIndex,{},true);
+    extracted=mergeLorePerson(ctx,localSeed,extracted);
+    const hasProfile=fields.some(k=>extracted[k]) || extracted.aliases?.length>0 || extracted.abilities.length>0;
 
     const res = await enqueueGraphWrite(chatId, async () => {
         if (signal?.aborted || expectedRoute!==analysisRoute() || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId || !graph.npcs.has(resolved)) {
@@ -863,6 +827,61 @@ export function enqueueNpcLoreProfileSync(chatId, npcIds = [], floorIndex = null
 // Executed only by the user's smart backfill, never by opening a chat,
 // writing a reply or the automatic TRANS-AM summary handoff. Analyze a
 // detached graph while the writer stays available to other operations.
+// Operate on the detached transaction. Invoking the UI action here would
+// enqueue another graph write and could commit to a different branch.
+export async function alignBackfillLore(target,ctx,people,entries,{shared,check,route,signal,setProgress}) {
+    const cache=shared.loreAlignment ??= {seen:new Set(),aligned:0,failed:0,blocked:false};
+    const read=selectedRoleReader(ctx.chat);
+    let changes=0;
+    for (const {id,first:floor,originEvent} of people) {
+        if (signal?.aborted || cache.blocked || !route) break;
+        check();
+        const s=getSettings();
+        if (!s.enabled || s.autoSeedProfileFromLore===false || route!==analysisRoute(s) || inheritPaused(s)) break;
+        const provider=analysisProvider(s);
+        if (provider.config.mode==='tavern') break;
+        const npc=target.npcs.get(id);
+        if (!npc || target.isNpcArchived(id) || target.findExcludedNpc(id) || cache.seen.has(id)) continue;
+        const seed=extractLocalLoreSeed(ctx,npc.name,npc.aliases || [],entries,{allowAbilities:true,charName:loreCharNameFor(ctx)});
+        const {match,fromCardOnly,resolvedLoreText}=seed;
+        if (fromCardOnly || !match.matched.length || !match.combinedText || !resolvedLoreText) continue;
+        const p=target.getNpcProfile(id);
+        if (!entries.incomplete && p.loreSeeded && p.loreStatus==='ready' && match.hash && p.loreEntryHash===match.hash &&
+            LORE_PROFILE_FIELDS.some(k=>p[k])) continue;
+        cache.seen.add(id);
+        const event=target.events.get(originEvent) || (Number.isInteger(floor) && realtimeEventAt(target,floor));
+        const prose=event ? read(event) : '';
+        setProgress('正在从世界书核对角色档案 · 第 '+cache.seen.size+' 人');
+        let reply=null;
+        try {
+            reply=await readLorePerson(ctx,provider,npc.name,npc.aliases || [],prose,resolvedLoreText,floor,signal);
+        } catch (err) {
+            if (signal?.aborted) break;
+            if (err?.code==='TURN_TIMEOUT' || err?.name==='AbortError' || [401,403,429].includes(err?.status)) cache.blocked=true;
+        }
+        if (signal?.aborted) break;
+        check();
+        if (route!==analysisRoute() || getSettings().autoSeedProfileFromLore===false) break;
+        if (!reply || !LORE_PROFILE_FIELDS.some(k=>reply[k])) {
+            cache.failed++;
+            continue;
+        }
+        const fields=mergeLorePerson(ctx,seed,reply);
+        // updateNpcProfile enforces manual clears and story provenance.
+        // A book-derived heuristic may be refined by the actual book read.
+        for (const k of p.protectedFields) delete fields[k];
+        const result=target.updateNpcProfile(id,fields,{
+            floor,originEvent,source:'lorebook',recordRevision:Number.isInteger(floor),
+            allowAbilities:true,addAliases:fields.aliases || [],addAbilities:fields.abilities,
+            loreSeeded:!entries.incomplete,loreStatus:entries.incomplete?'partial':'ready',
+            ...(!entries.incomplete && match.hash && {loreEntryHash:match.hash})
+        });
+        cache.aligned++;
+        if (result.changed) changes+=Math.max(1,LORE_PROFILE_FIELDS.filter(k=>result.profile[k]!==p[k]).length);
+    }
+    return changes;
+}
+
 export async function supplementBackfillProfiles(target,ctx,{signal,check,setProgress,route,watchLore,shared=null}) {
     const stats={checked:0,local:0,fields:0,batches:0,failed:0,refused:0,empty:0};
     const roster=profileCandidates(target,ctx,selectedRoleReader(ctx.chat));
@@ -885,7 +904,7 @@ export async function supplementBackfillProfiles(target,ctx,{signal,check,setPro
         const match=matchLoreEntriesForNpc(entries,npc.name,npc.aliases||[],{matchNames:true,userName:loreUserName,charName:loreCharName});
         if (match.matched.length) matchedLore.add(id);
         const settings=profileSettingSources(ctx,npc.name,match);
-        if (settings.length) {
+        if (settings.length || match.matched.length) {
             settingOnly.push({id,name:npc.name,first:null,originEvent:null,samples:[],settings});
         }
     }
@@ -894,6 +913,11 @@ export async function supplementBackfillProfiles(target,ctx,{signal,check,setPro
     stats.checked=allPeople.length;
     stats.unmatched=Math.max(0,(roster.unmatched||0)-settingOnly.length);
     if (!allPeople.length || signal?.aborted) return stats;
+    shared ??= {};
+    stats.local+=await alignBackfillLore(target,ctx,allPeople,entries,{shared,check,route,signal,setProgress});
+    const {aligned,failed,blocked}=shared.loreAlignment;
+    stats.loreAligned=aligned;
+    stats.loreFailed=failed;
     const plans=[];
     for(const person of allPeople) {
         const {id,name,first:floor,originEvent}=person;
@@ -903,7 +927,8 @@ export async function supplementBackfillProfiles(target,ctx,{signal,check,setPro
         if (inRoster.has(id)) {
             stats.local+=applyLocalLoreToNpc(target,ctx,id,entries,{floor,originEvent,allowAbilities:true});
         }
-        const settings=person.settings || profileSettingSources(ctx,name,match);
+        const ready=npc?.profile?.loreStatus==='ready' && npc.profile.loreSeeded && match.hash===npc.profile.loreEntryHash;
+        const settings=ready ? [] : person.settings || profileSettingSources(ctx,name,match);
         const plan=profileReviewPlan(target,person,settings,route);
         if (plan) plans.push(plan);
     }
@@ -911,7 +936,7 @@ export async function supplementBackfillProfiles(target,ctx,{signal,check,setPro
     const batches=profileBatches(plans);
     const s=getSettings();
     const {kind,config}=analysisProvider(s);
-    if (batches.length && (!route || inheritPaused(s))) stats.failed=batches.length;
+    if (batches.length && (blocked || !route || inheritPaused(s))) stats.failed=batches.length;
     else for (const [i,batch] of batches.entries()) {
         if (signal?.aborted) break;
         check();

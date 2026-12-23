@@ -328,9 +328,10 @@ export class LongTermEpistemicGraph {
 
 
     hasEnabledNarration() {
-        for (const fact of this.facts.values()) if (fact.narratorBackground === true) return true;
+        for (const fact of this.facts.values()) if (fact.narratorBackground === true && fact.narratorChoice!=='auto') return true;
         return false;
-    }    listNarratorCandidates() { return worldVisibility.listNarratorCandidates(this); }
+    }
+    listNarratorCandidates() { return worldVisibility.listNarratorCandidates(this); }
     setNarratorBackground(...args) { return worldVisibility.setNarratorBackground(this, ...args); }
     reconcileAttribution(...args) { return worldVisibility.reconcileAttribution(this, ...args); }
     buildNarratorBlock(...args) { return worldVisibility.buildNarratorBlock(this, ...args); }
@@ -367,7 +368,7 @@ export class LongTermEpistemicGraph {
     formatNpcProfileText(...args) { return roleProfiles.formatNpcProfileText(this, ...args); }
     updateNpcProfile(...args) { return roleProfiles.updateNpcProfile(this, ...args); }
     retractProfileSources(events) { return roleProfiles.retractProfileSources(this,events); }
-    repairStoryRoles(read, floor, removedClaim, onRepair) { return repairStoryRoles(this,read,floor,removedClaim,onRepair); }
+    repairStoryRoles(...args) { return repairStoryRoles(this,...args); }
     applyStoryProfiles(options) { return applyStoryProfiles(this,options); }
     projectProfileChanges(...args) { return roleProfiles.projectProfileChanges(this, ...args); }
     rollbackProfileAtFloor(floorIndex) { return roleProfiles.rollbackProfileAtFloor(this, floorIndex); }

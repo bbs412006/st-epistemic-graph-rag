@@ -226,7 +226,7 @@ export function reconcileAttribution(graph, sourceFor, { floor = null, audit = t
         result.repaired++;
     }
     for (const row of attributionRows(graph, Infinity, { localFloor: floor })) {
-        if (!row.canActivate && (row.kind !== 'review' || row.isSecret)) continue;
+        if (!row.canVerify && (row.kind !== 'review' || row.isSecret)) continue;
         const fact = graph.facts.get(row.id);
         const event = graph.events.get(fact.eventId);
         if (!event || event.partialDelta || event.incompleteExtraction || event.segmentOf ||
@@ -234,11 +234,11 @@ export function reconcileAttribution(graph, sourceFor, { floor = null, audit = t
         const basis = source(fact);
         if (!basis) continue;
         basis.sentences ??= literalSentences(basis.text);
-        if (row.canActivate && basis.sentences.has(attributionKey(fact.content))) {
+        if (row.canVerify && basis.sentences.has(attributionKey(fact.content))) {
             fact.worldVerified = true;
-            fact.narratorChoice = 'auto';
-            fact.narratorBackground = true;
-            result.activated++;
+            // A receipt prevents retrying the same public notice. It does
+            // not confer knowledge or authorize a narrator prompt.
+            result.verified=(result.verified||0)+1;
             continue;
         }
         const npcId = literalActor(graph, fact, event, basis.sentences);
@@ -254,16 +254,6 @@ export function reconcileAttribution(graph, sourceFor, { floor = null, audit = t
     return result;
 }
 
-// A generic facility question can identify one verified public notice,
-// never a secret, a thread title, or a character's individual observation.
-function facilityQuestion(query) {
-    const focus=query.trim().split('\n').at(-1).trim();
-    const noun=focus.match(/^(?:请问|现在|目前|最近|当地|这边的|这里的|咱们的|那边的|这个|那个|本地的)*(港口|航线|车站|铁路|公路|大桥|机场|渡口|码头|地铁|隧道)(?:现在|目前|最近)?(?:有何|有什[么麼]|怎么|如何|还能|能否|是否|可以|还在|还通|发生了|开了|封了)/u)?.[1];
-    if (!noun) return null;
-    if (noun==='港口' || noun==='航线') return /(?:[东西南北]港|港口|航线).*(?:停航|通航|封港|复航|封闭)/u;
-    return {test: text=>text.includes(noun)};
-}
-
 export function buildNarratorBlock(graph, query, currentMsgId = Infinity, budget = 0, { presetCalendar = false, visibleFullFloors = null } = {}) {
     const opening = '<narrator_memory>\nNarration only. NPCs need independent knowledge.';
     const closing = '</narrator_memory>';
@@ -275,10 +265,8 @@ export function buildNarratorBlock(graph, query, currentMsgId = Infinity, budget
     const lowerQuery = query.toLowerCase();
     const currentFacts = [];
     if (!graph.hasEnabledNarration()) return '';
-    const facility=facilityQuestion(query);
-    const localNotices=[];
     for (const row of attributionRows(graph, currentMsgId, { enabledOnly: true })) {
-        if (row.automatic && visibleFullFloors?.has?.(row.messageId)) continue;
+        if (visibleFullFloors?.has?.(row.messageId)) continue;
         const fact = graph.facts.get(row.id);
         const metadata = [...new Set([...(fact.entities || []), ...(fact.keywords || [])]
             .filter(term => typeof term === 'string' && term.trim())
@@ -293,9 +281,7 @@ export function buildNarratorBlock(graph, query, currentMsgId = Infinity, budget
             if (term.length >= 2 && lowerQuery.includes(term) && words(term).size && fact.content.toLowerCase().includes(term)) score += 0.5;
         }
         if (score > 0) currentFacts.push({ fact, score });
-        else if (facility && row.automatic && fact.worldVerified && !fact.isSecret && facility.test(fact.content)) localNotices.push(fact);
     }
-    if (!currentFacts.length && localNotices.length===1) currentFacts.push({fact:localNotices[0],score:1});
     if (!currentFacts.length) return '';
 
     currentFacts.sort((a, b) => b.score - a.score || compareFactsChronologically(a, b));

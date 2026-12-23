@@ -494,7 +494,7 @@ function legacyActionGap(graph,event,roster,prose) {
 
 // Re-read only receipts proven to belong to the selected story. Keep the
 // original fact and never promote a summary or a user turn into NPC history.
-export function repairStoryRoles(graph, read, floor=null, removedClaim, onRepair) {
+export function repairStoryRoles(graph, read, floor=null, removedClaim, onRepair, inferred=null) {
     let profiles=0, grants=0, pending=0;
     const legacy=graph._checkLegacyEncounters && floor==null;
     if (floor==null) graph._checkLegacyEncounters=false;
@@ -517,7 +517,13 @@ export function repairStoryRoles(graph, read, floor=null, removedClaim, onRepair
         if (player) {
             const candidates=[...(graph.factsByFloor.get(e.messageId)||[])].map(id=>graph.facts.get(id))
                 .filter(f=>f?.eventId===e.id && !graph.knowledgeEdges.get(player)?.has(f.id));
-            if (candidates.length) grants+=restorePlayerKnowledge(graph,e,read(e),candidates,onRepair);
+            if (candidates.length) {
+                const prose=read(e);
+                const mode=inferred?.get(e.id);
+                const count=restorePlayerKnowledge(graph,e,prose,candidates,onRepair,mode);
+                if (count && mode) (e.backfill || e).narrationPov=mode;
+                grants+=count;
+            }
         }
         if (!roster.length) continue;
         const facts=[];

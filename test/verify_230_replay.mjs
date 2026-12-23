@@ -104,10 +104,10 @@ async function replay({hybrid=false,correctQuote=false,answers=null}={}) {
 
 test('P36 逐字获知与事实内伏笔规则只升级原厂内容',()=>{
     const sha = s => createHash('sha256').update(s).digest('hex');
-    assert.equal(sha(rule),'b86c91ae7d2dc72b50d91d77fdb3b670196896a830151e705c356710c12a7702');
+    assert.equal(sha(rule),'71ab6530f8620977ab6f0313d39dd31afa53d382298218a91a7db42ff64dcc1b');
     if (process.env.HARO_16018_PRESET) {
         const file=readFileSync(process.env.HARO_16018_PRESET);
-        assert.equal(sha(file),'82d7e898edcc404b617fe3571a85b3b072bc05cc0b1712985a6befa119c4cdef');
+        assert.equal(sha(file),'23e54c09702f790992bb2483f0a87a02df9e21f9bf25d21b917edee53380c566');
         assert.equal(JSON.parse(file).prompts.find(r=>r.identifier==='ta-haro-memory').content,rule);
     }
     assert.ok(rule.length<=1559);
@@ -203,7 +203,7 @@ for (const hybrid of [false,true]) test('2.4 真实回包 · 18 轮知情、账�
     assert.equal(wound.supersededBy,healed.id);
     assert.equal(g.floorEvidence(21).gap,false);
     assert.equal(g.facts.size,20);
-    assert.deepEqual(g.listNarratorCandidates().map(r=>[r.messageId,r.enabled]),[[23,true],[9,false]]);
+    assert.deepEqual(g.listNarratorCandidates().map(r=>[r.messageId,r.enabled]),[[23,false],[9,false]]);
     assert.equal(g.knowledgeAt('林澈',healed.id)?.sourceType,'ACTOR');
     assert.ok(!healed.content.includes('不知情'));
     assert.equal(g.knowledgeAt('苏晴',healed.id),null);
@@ -211,12 +211,12 @@ for (const hybrid of [false,true]) test('2.4 真实回包 · 18 轮知情、账�
     const [world]=factsAt(g,23);
     assert.equal(world.worldVerified,true);
     assert.equal(g.hasFactHolderAtFloor(world.id),false);
-    assert.match(g.buildNarratorBlock('北港还能坐船吗？',24,800),/北港即日起全面停航/);
+    assert.equal(g.buildNarratorBlock('北港还能坐船吗？',24,800),'');
     const [old]=factsAt(g,1), [moved]=factsAt(g,29);
     assert.equal(old.supersededBy,moved.id);
     const final=received.get('T18').log.finalMemory;
     assert.match(final,/痊愈/);
-    assert.match(final,/旁白背景[^\n]*北港即日起全面停航/);
+    assert.doesNotMatch(final,/旁白背景[^\n]*北港即日起全面停航/);
     assert.match(final,/铁盒/);
     for (const f of [wound,old]) assert.ok(!final.includes('id='+f.shortId+']'));
     for (const f of [healed,moved]) assert.ok(final.includes('id='+f.shortId+']'));
