@@ -45,9 +45,9 @@ export function cleanProseText(value) {
         .trim();
 }
 
-export function stripEndPunct(value, { all = true, stripMarkdown = false } = {}) {
+export function stripEndPunct(value, { all = true, stripMarkdown = false, nfkc = false } = {}) {
     if (typeof value !== 'string') return '';
-    let out = value.normalize('NFKC');
+    let out = nfkc ? value.normalize('NFKC') : value;
     if (stripMarkdown) out = out.replace(MARKDOWN_EMPHASIS_RE, '');
     out = out.replace(/\s+/g, ' ').trim();
     return out.replace(all ? END_PUNCT_ALL_RE : END_PUNCT_ONE_RE, '').trim();

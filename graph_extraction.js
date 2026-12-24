@@ -25,7 +25,7 @@ import { resolveLatestObservedPresence, writingPerspective } from './writing_con
 import { buildSilentTurnExtractionMessages, collectCharacterLoreEntries, indexedLoreCatalog, parseSilentTurnDeltaResponse } from './lore_profile_sync.js';
 import { interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
 import { formatRosterHints, hydrateSentenceAnchors, indexSentences, scanFloorRosterHints } from './sentence_anchor.js';
-import { archiveState, buildState, panelState, profileHooks, recoveryHooks, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { archiveState, buildState, panelState, profileHooks, promptState, recoveryHooks, scoreState, storeState, uiHooks } from './runtime_state.js';
 import { apiDiagnosticLines, apiFlowFields, noteTurnTimeout, nowMs, recordMarkupReport, reportCounts, silentFailureReason, traceFlow, turnDiagnostics } from './diagnostics.js';
 import { backgroundSuspended, boundedTurnWait, notifyTurnWaiters, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
 import { abortSilentJobsForChat, buildConnectionPaused, cachePart, recordSilentFailure, retryLabels } from './task_recovery.js';

@@ -611,5 +611,6 @@ export function tryMount(times = 0) {
         console.error(MODULE, '设置面板挂载失败：未找到 #extensions_settings2 / #extensions_settings');
         return;
     }
-    setTimeout(() => tryMount(times + 1), 500);
+    const timer = setTimeout(() => tryMount(times + 1), 500);
+    timer?.unref?.();
 }

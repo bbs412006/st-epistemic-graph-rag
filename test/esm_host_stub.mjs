@@ -38,6 +38,17 @@ export function saveSettings() { return Promise.resolve(); }
 export function saveSettingsDebounced() {}
 export function setExtensionPrompt() {}
 export const user_avatar = '';
+export class Popup {
+    constructor(html, type, inputValue, opts) {
+        this.html = html;
+        this.type = type;
+        this.inputValue = inputValue;
+        this.opts = opts;
+    }
+    show() { return Promise.resolve(1); }
+    complete() {}
+    completeCancelled() {}
+}
 export async function callGenericPopup() { return 1; }
-export const POPUP_TYPE = { CONFIRM: 1, TEXT: 2 };
+export const POPUP_TYPE = { CONFIRM: 1, TEXT: 2, DISPLAY: 'display' };
 export const POPUP_RESULT = { AFFIRMATIVE: 1 };

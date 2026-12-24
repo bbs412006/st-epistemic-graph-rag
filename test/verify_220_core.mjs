@@ -47,7 +47,7 @@ test('运行时入口只做组装，适配模块无循环或反向入口依赖',
     assert.ok(seen.has('host_events.js') && seen.has('graph_commit.js') && seen.has('task_registry.js'));
     assert.doesNotMatch(read('index.js'),/\.ingestEvent\(|\bgenerateSummary\(|eventSource\.on\(|\.saveGraphWithUid\(/);
     for(const f of ['recall_engine','memory_prompt','branch_recovery','role_profiles','knowledge_engine','graph_snapshot']){
-        assert.doesNotMatch(read(f+'.js'),/from ['"].*(?:index|runtime_session|host_events|memory_panel|long_term_graph_rag)\.js/);
+        assert.doesNotMatch(read(f+'.js'),/from ['"][^'"]*\/(?:index|runtime_session|host_events|memory_panel|long_term_graph_rag)\.js/);
     }
 });
 

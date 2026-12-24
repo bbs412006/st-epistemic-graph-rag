@@ -538,8 +538,19 @@ export async function registerHostEvents() {
                 const source=silentSource(ctx,floor,true);
                 if (!source) return;
                 const receipt=saveReceipt(ctx,source);
-                void receiveTurn(index).then(()=>forgetReceipt(ctx,receipt),()=>{
-                    if (silentFailureMatches(getContext(),source)) recordSilentFailure(source,'本地写入未完成',null,{stage:'save'});
+                void receiveTurn(index).then(()=>forgetReceipt(ctx,receipt),err=>{
+                    console.error(MODULE, '实时建图处理异常:', err);
+                    if (silentFailureMatches(getContext(),source)) {
+                        const saveStage = storeState.unsavedGraph === source.chatId ||
+                            err?.code === 'GRAPH_STORAGE_TIMEOUT' || err?.code === 'GRAPH_STORAGE_BLOCKED';
+                        recordSilentFailure(
+                            source,
+                            saveStage ? '本地写入未完成' : '实时建图写入异常',
+                            null,
+                            { stage: saveStage ? 'save' : 'write' },
+                            err
+                        );
+                    }
                 });
             });
         }

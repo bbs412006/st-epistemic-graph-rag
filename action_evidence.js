@@ -3,7 +3,7 @@ import { stripEndPunct } from './text_norm.js';
 // inference from entity tags, a roster, an ambiguous alias or a paraphrase.
 const uncertain = /[<>「」『』“”"'？?：:；;、]|如果|哪怕|假[设如装]|要是|以为|据说|听说|可能|推测|似乎|也许|梦|想象|打算|计划|准备|试图|明天|将要|并非|未|没|不|否认|差点|声称|让|要求|曾经|回忆|旁观|目击|目睹|看到|看见|观察|发现|听到|得知|报道|说过|看着|看别人|请求|命令|委托|谎称|别人|有人|同伴|怀疑|仿佛|希望|记得|想起|转述|被|若|请|想要|企图|险些|嘱咐/u;
 const solo = /^(?:夜里|夜间|清晨|中午|下午|傍晚|晚上)?(?:独自一人|独自|亲手|亲自)(?:(?:上到|走到|来到|到达|抵达|进入)[^，,。！？\n]{1,24}[，,])?(?:(?:在|到|去|从)[^，,。！？\n]{1,28}?)?(?:(?:把|将)[^，,。！？\n]{1,24}?)?(?:买了|买下|购买了|寄出|寄走|取出|取回|取走|拿出|放入|放进|放回|藏进|藏入|藏在|藏到|藏好|锁进|存入|收起|装进|掀开|打开|归还|交付|签署)[^，,。！？\n]{1,64}(?:[，,](?:改藏|藏|放|塞|收入|锁|装|取出|从[^，,。！？\n]{1,12}取回|(?:随后|再|又)?(?:扣回|关上|合上|盖好|盖回|掩上)|(?:以|用)[^，,。！？\n]{1,6}擦(?:过|去|掉|净))[^，,。！？\n]{1,40}){0,3}$/u;
-const clean = s => stripEndPunct(String(s || ''), { all: true });
+const clean = s => stripEndPunct(String(s || ''), { all: true, nfkc: true });
 export function soloAction(graph, fact, name, prose) {
     if (typeof name!=='string' || name.length<2 || !fact?.content || !prose || fact.manual ||
         fact.authorRevoked?.length || fact.authorOriginalContent || fact.narratorChoice || fact.narratorBackground ||
