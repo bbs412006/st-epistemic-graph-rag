@@ -62,7 +62,12 @@ export function selectRecallSeeds(view, evidence, vector, local, fused) {
     // 阶段 3 - ⑤ 角色视角事件段两阶段召回（仅在当前角色可见事实 > 400 时启用，同时保留全局直接路径兜底）
     const rankSpace = vectorComparisons && !dimensionMismatch ? space : '';
     if (rOpts.episodes && visible.size > 400) {
-        const epCacheKey = `${resolvedNpc}|${visible.size}|${graph.factSeq}|${graph.graphVersion}|${rankSpace}|${currentMsgId ?? 'inf'}`;
+        let maxVisibleFloor = -1;
+        for (const entry of visible.values()) {
+            const fl = Number(entry?.fact?.messageId);
+            if (Number.isFinite(fl) && fl > maxVisibleFloor) maxVisibleFloor = fl;
+        }
+        const epCacheKey = `${resolvedNpc}|${visible.size}|${supersededIds.size}|${maxVisibleFloor}|${graph.factSeq}|${graph.graphVersion}|${rankSpace}`;
         let episodes = graph._episodeCache.get(epCacheKey);
         if (!episodes) {
             episodes = buildNpcEpisodes({
@@ -134,7 +139,7 @@ export function selectRecallSeeds(view, evidence, vector, local, fused) {
     const focusedPath = rankEvidencePaths({ query: topicQuery, visible, candidateMap, selfNames, options: rOpts });
     const ranked = Array.from(candidateMap.values())
         .filter(c => !c.isSupersededInNpcMind)
-        .sort((a, b) => b.score - a.score || a.factId.localeCompare(b.factId));
+        .sort((a, b) => b.score - a.score || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0));
 
     const redundant = rOpts.mmr ? redundantEvidence(ranked, visible, graph.knowledgeEdges) : new Set();
     let activePoolSorted = redundant.size ? ranked.filter(c => !redundant.has(c.factId)) : ranked;

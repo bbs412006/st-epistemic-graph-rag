@@ -1,6 +1,31 @@
 // Haro runtime · Live state is grouped by lifetime. Higher-layer callbacks are bound only at startup.
 import { createTaskRegistry } from './task_registry.js';
 import { createDeduplicatedLruCache } from './scoring_cache.js';
+import { createChatSession } from './turn_lease.js';
+import { createEventBus, createSnapshotRegistry } from './runtime_bus.js';
+
+export const runtimeBus = typeof createEventBus === 'function' ? createEventBus() : null;
+export const snapshotContributors = typeof createSnapshotRegistry === 'function' ? createSnapshotRegistry() : null;
+
+let _activeChatSession = null;
+export function getActiveSession(chatId = '', { isCurrentChat = null } = {}) {
+    if (_activeChatSession && !_activeChatSession.disposed && (!chatId || _activeChatSession.chatId === chatId)) {
+        return _activeChatSession;
+    }
+    if (typeof createChatSession !== 'function') return null;
+    _activeChatSession = createChatSession(chatId, { epoch: storeState.sessionEpoch, isCurrentChat });
+    return _activeChatSession;
+}
+
+export function rotateChatSession(nextChatId = '', { isCurrentChat = null } = {}) {
+    if (_activeChatSession) {
+        try { _activeChatSession.dispose(); } catch { /* ignore */ }
+    }
+    _activeChatSession = typeof createChatSession === 'function'
+        ? createChatSession(nextChatId, { epoch: storeState.sessionEpoch, isCurrentChat })
+        : null;
+    return _activeChatSession;
+}
 
 export const storeState = {
     activeGraphChatId: '',
@@ -75,6 +100,7 @@ export const promptState = {
     lastInterceptorSnapshot: null,
     regenerationSource: null,
     pendingRecallContext: null,
+    promptedConsolidation: null,
     storyPlans: new WeakMap(),
     activeRerankController: null,
     rerankLruCache: typeof createDeduplicatedLruCache === 'function' ? createDeduplicatedLruCache({ maxEntries: 16 }) : null,

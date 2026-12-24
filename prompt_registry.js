@@ -1,6 +1,13 @@
 // Central registry for all customizable prompt templates across Haro.
 // Pure leaf module with zero runtime imports so it can be shared safely by
 // both pure library modules and host runtime adapters.
+import {
+    auditSchemaConsistency,
+    ensurePromptHasSchemaContract,
+    renderPipelineSchema,
+} from './schema_registry.js';
+
+export { auditSchemaConsistency, ensurePromptHasSchemaContract, renderPipelineSchema };
 
 export const MAX_CUSTOM_PROMPT_CHARS = 32000;
 
@@ -186,6 +193,12 @@ export function resolveCustomPrompt(customPrompts, key, defaultText = '') {
         return custom.replace(/\r\n/g, '\n').trim().slice(0, MAX_CUSTOM_PROMPT_CHARS);
     }
     return String(defaultText ?? '');
+}
+
+export function resolvePromptWithSchema(customPrompts, key, defaultText = '', pipeline = '', schemaOptions = {}) {
+    const resolved = resolveCustomPrompt(customPrompts, key, defaultText);
+    if (!pipeline) return resolved;
+    return ensurePromptHasSchemaContract(resolved, pipeline, schemaOptions);
 }
 
 export function interpolatePromptTemplate(template, vars = {}) {

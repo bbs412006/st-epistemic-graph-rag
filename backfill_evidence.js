@@ -1,5 +1,6 @@
 // Require literal source evidence for grants, persona accounts and archive references.
 import { includesQuote, findQuoteSpan } from './quote_match.js';
+import { stripBenignHtml } from './text_norm.js';
 import { floorStamp, hasManualHideMark, missingFoldedOriginal, rowData } from './floor_source.js';
 import { extractAssistantStoryText, escapeRegExpLiteral, stripTagBlocks, DEFAULT_ASSISTANT_NOISE_TAGS } from './story_filter.js';
 import { npcGrantVerifier as verifyNpcEvidence } from './npc_evidence.js';
@@ -73,6 +74,13 @@ function normalizeBackfillQuote(str) {
         .trim();
 }
 
+const FUZZY_POLARITY_RE = /(?:没(?:有|能)?|未(?:能|曾)?|并非|并不|不是|不会|不能|不可|不曾|不再|从未|决不|绝不|尚未|还未|否[认决]|否定|驳斥|拒绝|推翻|反对|假装|谎称|编造|怀疑|如果|假如|假设|要是|若是|梦见|想象|本以为|以为|听说|据说|传言|传闻|险些|差点|无|\b(?:not|never|didn't|did not|doesn't|does not|won't|will not|couldn't|could not|cannot|can't|without|denied|deny|refuse|refused|pretend\w*|imagined|dreamed|if)\b)/giu;
+
+function polaritySignature(str) {
+    const hits = String(str || '').match(FUZZY_POLARITY_RE) || [];
+    return hits.map(m => m.toLowerCase());
+}
+
 export function quoteMatches(haystack, needle) {
     if (typeof haystack !== 'string' || typeof needle !== 'string' || !needle.trim()) return false;
     if (includesQuote(haystack, needle)) return true;
@@ -85,11 +93,60 @@ export function quoteMatches(haystack, needle) {
     if (compactNeedle.length < 3) return compactHay.includes(compactNeedle);
     const grams = new Set();
     for (let i = 0; i <= compactNeedle.length - 3; i++) grams.add(compactNeedle.slice(i, i + 3));
-    let hits = 0;
+    if (!grams.size) return false;
+
+    // Collect candidate hit anchors in compactHay so 3-grams must concentrate in
+    // one local span and preserve negation/irrealis polarity (never turn
+    // "交给了他" into "没有交给他" or vice versa).
+    const anchors = [];
+    const seenAnchor = new Set();
     for (const g of grams) {
-        if (compactHay.includes(g)) hits++;
+        let pos = compactHay.indexOf(g);
+        while (pos >= 0) {
+            const bucket = pos >> 2;
+            if (!seenAnchor.has(bucket)) {
+                seenAnchor.add(bucket);
+                anchors.push(pos);
+            }
+            pos = compactHay.indexOf(g, pos + 1);
+            if (anchors.length >= 64) break;
+        }
+        if (anchors.length >= 64) break;
     }
-    return grams.size > 0 && (hits / grams.size) >= 0.70;
+    if (!anchors.length) return false;
+
+    const winLen = Math.min(compactHay.length, compactNeedle.length + 12);
+    const minHits = Math.ceil(grams.size * 0.70);
+    const needleNeg = polaritySignature(compactNeedle);
+    const evaluated = new Set();
+    for (const pos of anchors) {
+        const start = Math.max(0, Math.min(compactHay.length - winLen, pos - 6));
+        const end = Math.min(compactHay.length, start + winLen);
+        const key = `${start}:${end}`;
+        if (evaluated.has(key)) continue;
+        evaluated.add(key);
+        const win = compactHay.slice(start, end);
+        let hits = 0;
+        for (const g of grams) {
+            if (win.includes(g)) hits++;
+        }
+        if (hits < minHits) continue;
+        // Narrow to the matched core inside this window before comparing polarity,
+        // avoiding stray negation tokens from adjacent clauses outside the quote.
+        let coreStart = win.length;
+        let coreEnd = 0;
+        for (const g of grams) {
+            const idx = win.indexOf(g);
+            if (idx >= 0) {
+                if (idx < coreStart) coreStart = idx;
+                if (idx + 3 > coreEnd) coreEnd = idx + 3;
+            }
+        }
+        const core = coreEnd > coreStart ? win.slice(Math.max(0, coreStart - 3), Math.min(win.length, coreEnd + 3)) : win;
+        const coreNeg = polaritySignature(core);
+        if (coreNeg.length === needleNeg.length) return true;
+    }
+    return false;
 }
 
 // A multi-row receipt is committed at the end of the archive, but a verbatim
@@ -192,12 +249,12 @@ export function supportedPersonaGrant(persona, grant, prose, fact) {
     if (!persona || !quote || quote.length < 4 || quote.length > 1200 ||
         typeof prose !== 'string' || typeof fact?.content !== 'string' || !fact.content.trim()) return false;
     const text = /[<\[【]/.test(prose) ? stripTagBlocks(prose, DEFAULT_ASSISTANT_NOISE_TAGS) : prose;
-    const body = text.replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+    const body = stripBenignHtml(text);
     const span = findQuoteSpan(body, quote);
     if (!span || /[<>]/.test(quote)) return false;
     const at = span.start;
-    if (grant.noticedCue && (typeof grant.noticedCue !== 'string' || !quote.includes(grant.noticedCue))) return false;
-    if (grant.distortedContent && (typeof grant.distortedContent !== 'string' || !quote.includes(grant.distortedContent.trim()))) return false;
+    if (grant.noticedCue && (typeof grant.noticedCue !== 'string' || !includesQuote(quote, grant.noticedCue))) return false;
+    if (grant.distortedContent && (typeof grant.distortedContent !== 'string' || !includesQuote(quote, grant.distortedContent.trim()))) return false;
     const prefix = body.slice(0, at).split(/[。！？；.!?;\n]/u).pop();
     if (/["「『“‘]|如果|假如|假设|要是|以为|梦见|想象|并非|假装|(?:\bif|imagined)\b/iu.test(prefix)) return false;
     const names = [persona.name, ...(Array.isArray(persona.aliases) ? persona.aliases : [])].filter(n => typeof n === 'string' && n.trim());
@@ -211,13 +268,14 @@ export function supportedPersonaGrant(persona, grant, prose, fact) {
     const version = typeof grant.distortedContent === 'string' && grant.distortedContent.trim();
     const heard = type === 'HEARSAY' || type === 'RUMOR_FALSE';
     if (heard || type === 'INFERRED') {
-        if (!version || version.length < 2 || version === quote || !quote.includes(version) ||
+        if (!version || version.length < 2 || version === quote || !includesQuote(quote, version) ||
             !matchesPersonaFact(fact.content, version, names)) return false;
     }
     if (heard) {
         const source = typeof grant.sourceNpc === 'string' && grant.sourceNpc.trim();
         if (!source || names.includes(source) || /^(?:我|你|自己|主角|玩家|user)$/i.test(source)) return false;
-        const lead = quote.slice(0, quote.indexOf(version));
+        const vSpan = findQuoteSpan(quote, version);
+        const lead = quote.slice(0, vSpan ? vSpan.start : quote.indexOf(version));
         const speaker = escapeRegExpLiteral(source);
         const told = new RegExp('^' + speaker + '\\s*(?:(?:向|对|跟|给)\\s*' + subject +
             '\\s*(?:说|讲|透露|提|解释|转述)|(?:告诉|转告|告知|提醒|通知|警告|叮嘱|骗|told|informed)了?\\s*' + subject +
@@ -239,7 +297,7 @@ export function supportedPersonaGrant(persona, grant, prose, fact) {
     if (type === 'WITNESS') {
         if (!observed.test(predicate) || /(?:听到|听见|听清).{0,16}(?:讲|说|转述|告诉|提及)/u.test(predicate)) return false;
         if ((fact.subtle || fact.requiresAbilities?.length) &&
-            !(typeof grant.noticedCue === 'string' && grant.noticedCue.trim() && quote.includes(grant.noticedCue))) return false;
+            !(typeof grant.noticedCue === 'string' && grant.noticedCue.trim() && includesQuote(quote, grant.noticedCue))) return false;
     } else if (type === 'ACTOR') {
         if (observed.test(predicate) || !acted.test(predicate)) return false;
     } else return false;
@@ -271,8 +329,7 @@ export function supportedPersonaGrant(persona, grant, prose, fact) {
 }
 
 export function npcGrantVerifier(prose, graph, knownRoster = [], options = undefined) {
-    const body = /[<\[【]/u.test(prose) ? stripTagBlocks(prose, DEFAULT_ASSISTANT_NOISE_TAGS) : prose;
-    return verifyNpcEvidence(body.replace(/<!--[\s\S]*?(?:-->|$)/g, ''), graph, knownRoster, options);
+    return verifyNpcEvidence(prose, graph, knownRoster, options);
 }
 
 // Reject a literal denial of hearing the reported words, not a negative

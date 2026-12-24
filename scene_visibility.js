@@ -1,5 +1,6 @@
 // Scene membership and original text visibility.
 import { floorStamp } from './floor_source.js';
+import { getReadIndex } from './graph_read_index.js';
 import { splitBalancedSentences } from './graph_primitives.js';
 import { DEFAULT_PERSPECTIVE_TEMPLATE, interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
 
@@ -199,8 +200,8 @@ export function effectivePresenceForFloor(graph, floorIdx, chat = [], floors = [
             if (chat[j]?.is_system || chat[j]?.is_user) continue;
             const nextFloor = floors[j];
             if (!Number.isInteger(nextFloor)) continue;
-            for (const ev of graph.events.values()) {
-                if (ev.messageId === nextFloor && Array.isArray(ev.userMsgPresent) && ev.userMsgPresent.length) {
+            for (const ev of getReadIndex(graph).getEventsAtFloor(nextFloor)) {
+                if (Array.isArray(ev.userMsgPresent) && ev.userMsgPresent.length) {
                     return new Set(ev.userMsgPresent.map(p => graph.resolveNpcId(p)));
                 }
             }

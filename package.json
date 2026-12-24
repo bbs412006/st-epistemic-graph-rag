@@ -11,6 +11,8 @@
     "test:301": "node --test test/verify_301_*.mjs",
     "test:300": "node --test --test-concurrency=2 test/verify_300_*.mjs",
     "eval:characters": "node test/verify_300_character_gate.mjs --gate",
+    "test:arch": "node --test test/verify_arch_*.mjs",
+    "test:fast": "node tools/run_tests_parallel.mjs",
     "test:262": "node --test test/verify_262_*.mjs",
     "test:261": "node --test test/verify_261_*.mjs test/verify_smart_backfill.mjs test/verify_230_replay.mjs",
     "test:260": "node --test test/verify_260_*.mjs test/verify_230_replay.mjs",

@@ -47,6 +47,9 @@ let addNpcOpen = false;
 let addFactOpen = false;
 let logMoreOpen = false;
 let quickThemeOpen = false;
+let imeComposing = false;
+const ACTION_HANDLED = Symbol('handled');
+const ACTION_NEEDS_REFRESH = Symbol('needsRefresh');
 const apiKinds = ['summary', 'analysis', 'vector'];
 const apiExpandedState = { summary: false, analysis: false, vector: false };
 const apiScopes = {
@@ -348,6 +351,7 @@ function releasePanel() {
     choices?.destroy();
     scrollUI?.destroy();
     choices = scrollUI = mountedPanel = null;
+    imeComposing = false;
     if (noticeTimer) clearTimeout(noticeTimer);
     noticeTimer = null;
 }
@@ -970,7 +974,7 @@ function memoryOrder(order) {
     const timeDirection = order === 'oldest' ? 1 : -1;
     return (a,b) => countDirection * ((a.recallCount || 0) - (b.recallCount || 0)) ||
         timeDirection * (a.messageId - b.messageId || (a.orderIndex || 0) - (b.orderIndex || 0)) ||
-        String(a.factId).localeCompare(String(b.factId));
+        (String(a.factId) < String(b.factId) ? -1 : String(a.factId) > String(b.factId) ? 1 : 0);
 }
 
 const sourceKinds = { ACTOR:'actor', WITNESS:'witness', HEARSAY:'hearsay', INFERRED:'inferred', RUMOR_FALSE:'rumor' };
@@ -3808,6 +3812,1571 @@ async function updateVersion(panel, manual = false) {
     setNotice(result.message || updateLabels[result.status][1], warn ? 'warn' : 'ok');
 }
 
+async function handleSystemAndBackupAction({ action, button, panel, memoryState }) {
+    if (action === 'storySource') {
+        const inspector=memoryState?.inspector;
+        const card=button.closest('[data-wb="npcProfileCard"]');
+        const editor=card && profileEditors.get(card);
+        if (!inspector || (card && (editor?.npcId!==selectedNpcId ||
+            editor?.timeline?.revision!==inspector.graphVersion))) {
+            refreshMemoryPanel();
+            setNotice('当前人物或楼层已变化，请重新查看。','warn');
+        } else showSource(button,actions);
+        return ACTION_HANDLED;
+    }
+    if (action === 'extensionUpdate') {
+        await updateVersion(panel, true);
+        return ACTION_HANDLED;
+    }
+    if (action==='reviewSnapshots') {
+        switchTab('settings');
+        panel.querySelector('[data-state="snapshotReview"]')?.scrollIntoView?.({block:'start'});
+        return ACTION_HANDLED;
+    }
+    if (action==='compareSnapshots') {
+        const samples=panel.querySelector('[data-state="snapshotSamples"]');
+        if (!samples) return ACTION_HANDLED;
+        const open=samples.hidden;
+        samples.innerHTML=open ? actions.snapshotExamples(button.dataset.token).map(row=>
+            `<div><b>${escapeHtml(row.path)}</b><p>本机 · ${escapeHtml(row.local)}</p><p>酒馆 · ${escapeHtml(row.backend)}</p></div>`
+        ).join('')+'<small>此处只预览前 6 处差异，每项最多 160 字。完整记录请分别导出。</small>' : '';
+        samples.hidden=!open;
+        button.textContent=open?'收起差异':'查看差异 · 含私密信息';
+        return ACTION_HANDLED;
+    }
+    if (action==='exportSnapshot') {
+        const {side,token,revision}=button.dataset;
+        const file=await actions.exportSnapshotSide(side,token,revision==null?null:Number(revision));
+        triggerJsonDownload(file.filename,file.json);
+        setNotice('已请求导出'+(side==='local'?'本机':'酒馆')+'副本，请妥善保管。','ok');
+        return ACTION_HANDLED;
+    }
+    if (action==='restoreSnapshot') {
+        const {side,token}=button.dataset;
+        const label=side==='local'?'本机':'酒馆';
+        if (!await confirmChange('采用'+label+'版记忆？','将保留两份修复前副本，再用'+label+'版更新当前聊天的记忆。另一份中的独有改动不会合并。','确认采用'+label+'版')) return ACTION_HANDLED;
+        button.disabled=true;
+        try {
+            await actions.restoreSnapshotSide(side,token);
+            setNotice('已采用'+label+'版，原件可在「数据备份与重置」导出。','ok');
+        } finally {
+            if (button.isConnected) button.disabled=false;
+            refreshMemoryPanel();
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'stepConfig') {
+        const stepper = button.closest('.egm-stepper');
+        const input = stepper?.querySelector('input');
+        if (!input || button.disabled || input.disabled) return ACTION_HANDLED;
+        const delta = Number(button.dataset.step) * Number(input.getAttribute('step'));
+        const next = Math.round(Number(input.value)) + delta;
+        input.value = String(Math.max(Number(input.getAttribute('min')), Math.min(Number(input.getAttribute('max')), next)));
+        syncConfigStepper(stepper);
+        await saveSettingsFromPanel(input);
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'savePreferences') {
+        await saveSettingsFromPanel();
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'openTransamHistory') {
+        if (isApiDirty()) {
+            setNotice('请先保存接口设置，再前往三红。', 'warn');
+            return ACTION_HANDLED;
+        }
+        const opened = await actions.openTransamHistory?.();
+        if (opened) popup?.complete(0);
+        else {
+            refreshMemoryPanel();
+            setNotice('未能打开三红。请在三红控制台的「前端与模块」中找到「本轮存档」。', 'warn');
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'toggleQuickTheme' || action === 'closeQuickTheme') {
+        showThemePicker(panel,action === 'toggleQuickTheme' && !quickThemeOpen);
+        return ACTION_HANDLED;
+    }
+    if (action === 'setUiTheme') {
+        const nextTheme = button.dataset.uiTheme || 'auto';
+        if (!VALID_UI_THEMES.has(nextTheme)) return ACTION_HANDLED;
+        fallbackUiTheme = nextTheme;
+        showThemePicker(panel,false);
+        if (panel) panel.dataset.uiTheme = nextTheme;
+        await actions?.saveConfig?.({ uiTheme: nextTheme });
+        setNotice(`✓ 已切换主题：${themeLabelById(nextTheme)}`, 'ok');
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'toggleBackground') {
+        const paused=actions.toggleBackground();
+        setNotice(paused?'暂停新后台请求，继续保存本地内联结果':'后台已恢复，正在核对待办','info');
+        return ACTION_HANDLED;
+    }
+    if (action==='checkRegex' || action==='repairRegex') {
+        if (action==='repairRegex') {
+            if (!await confirmChange('启用图谱隐藏？','只启用哈啰的显示规则并停用相同标准副本，保留自定义规则和三红预设。','启用',{danger:false})) return ACTION_HANDLED;
+            actions.repairDisplayRegex();
+        }
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'exportUpgradeCopy') {
+        const res=await actions.exportUpgradeCopy();
+        triggerJsonDownload(res.filename,res.json);
+        setNotice('已导出升级前图谱，不含向量。','ok');
+        return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'exportCompact') {
+        if (!actions?.exportGraphFile) throw new Error('当前版本暂不支持导出备份');
+        const res = await actions.exportGraphFile({ includeEmbeddings: false });
+        if (!res?.json) throw new Error('导出结果为空');
+        triggerJsonDownload(res.filename, res.json);
+        setNotice(`✓ 已导出：${res.filename || 'epistemic-graph-backup.json'}`, 'ok');
+        return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'importFile') {
+        root()?.querySelector('[data-wb="importFileInput"]')?.click();
+        return ACTION_HANDLED;
+    }
+    if (action === 'unhidePluginFloors') {
+        if (!actions?.unhidePluginFloors) throw new Error('当前版本暂不支持恢复插件隐藏楼层');
+        const res = await actions.unhidePluginFloors();
+        setNotice(res?.message || '✓ 已恢复插件隐藏的楼层', 'ok');
+        return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'clearChat') {
+        if (!await confirmChange('清空本聊记忆？','将移除当前聊天的记忆图谱、本机升级副本和修复前双份备份。建议先导出备份。','清空记忆')) return ACTION_HANDLED;
+        if (!actions?.clearGraph) throw new Error('当前版本暂不支持清空记忆');
+        await actions.clearGraph();
+        clearAuditOutputs(root());
+        auditReportChatId = '';
+        setNotice('✓ 已清空本聊记忆', 'ok');
+        return ACTION_NEEDS_REFRESH;
+    }
+    return null;
+}
+
+async function handleNpcProfileAndRoleAction({ action, button, panel, memoryState }) {
+    if (action === 'toggleAddNpc') {
+        addNpcOpen = !addNpcOpen;
+        const mgmt = panel?.querySelector('[data-wb="npcManagement"]');
+        if (mgmt) mgmt.dataset.open = addNpcOpen ? 'true' : 'false';
+        if (addNpcOpen) panel?.querySelector('[data-wb="newNpcName"]')?.focus?.();
+        return ACTION_HANDLED;
+    }
+    if (action === 'toggleAddFact') {
+        addFactOpen = !addFactOpen;
+        const drawer = panel?.querySelector('[data-wb="addFactDrawer"]');
+        if (drawer) drawer.hidden = !addFactOpen;
+        if (addFactOpen) drawer?.querySelector('[data-add-fact="content"]')?.focus?.();
+        return ACTION_HANDLED;
+    }
+    if (action === 'saveNpcProfile') {
+        if (!selectedNpcId || typeof actions?.saveNpcProfile !== 'function') return ACTION_HANDLED;
+        const targetNpc = selectedNpcId;
+        const card = panel.querySelector('[data-wb="npcProfileCard"]');
+        const editor = profileEditors.get(card);
+        if (!editor) return ACTION_HANDLED;
+        const key = editor.key;
+        const patch = readProfileEdits(card, editor);
+        const fields = Object.keys(patch);
+        const metaFields = Object.keys(editor.metaPatch || {});
+        if (!fields.length && !metaFields.length) {
+            setNotice('档案没有变化', 'muted');
+            return ACTION_HANDLED;
+        }
+        const all = editor.scope.value === 'all';
+        if (fields.length && all && !await confirmChange('修正全部历史？', `将「${targetNpc}」的${fields.map(f => profileLabels[f]).join('、')}修正到全部历史？这些字段原来的分楼记录将被移除。`, '修正历史')) return ACTION_HANDLED;
+        const draft = editor.drafts.get(key);
+        if (fields.length) {
+            const model = editor.timeline;
+            if (model) patch.__profileEdit = {
+                chatId: model.chatId, npcId: targetNpc, floor: model.floor, stamp: model.stamp, swipe: model.swipe,
+                scope: all ? 'all' : 'current', structured:editor.structured,
+                before: Object.fromEntries(fields.map(f => [f, editor.profile[f] || '']))
+            };
+            const ok = await actions.saveNpcProfile(targetNpc, patch);
+            if (!ok) {
+                setNotice('档案、聊天或楼层已变化，或记忆任务正在运行。草稿已保留，请核对后再保存。', 'warn');
+                return ACTION_HANDLED;
+            }
+            if (editor.drafts.get(key) === draft && draft?.patch) {
+                draft.patch = {};
+                if (!metaFields.length) editor.drafts.delete(key);
+            }
+        }
+        if (metaFields.length) {
+            const metaOk = typeof actions?.saveNpcMeta === 'function' ? await saveNpcMetaFromPanel({ silent: true }) : false;
+            if (!metaOk) {
+                setNotice(fields.length
+                    ? '档案字段已保存，但小名/外号或角色专长未能保存。草稿已保留，请核对后再保存。'
+                    : '档案、聊天或楼层已变化，或记忆任务正在运行。草稿已保留，请核对后再保存。', 'warn');
+                if (fields.length) refreshMemoryPanel();
+                return ACTION_HANDLED;
+            }
+            if (editor.drafts.get(key) === draft) editor.drafts.delete(key);
+        }
+        setNotice(fields.length
+            ? `✓ 已保存「${targetNpc}」的档案 · ${all ? '已修正全部历史' : '从本楼起生效'}`
+            : `✓ 已保存「${targetNpc}」的档案`, 'ok');
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'unlockField') {
+        if (await actions.allowProfileUpdate?.(selectedNpcId,button.dataset.field)) {
+            setNotice('已恢复该字段的自动更新，当前值保留','ok');
+            refreshMemoryPanel();
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'seedNpcProfileFromLore') {
+        if (!selectedNpcId || typeof actions?.seedNpcProfileFromLore !== 'function') return ACTION_HANDLED;
+        const targetNpc = selectedNpcId;
+        button.disabled = true;
+        const prevText = button.textContent;
+        button.textContent = '对齐中…';
+        try {
+            const res = await actions.seedNpcProfileFromLore(targetNpc);
+            if (!res?.ok) {
+                setNotice(res?.reason === 'no_lore_match' ? `未在角色附带世界书中找到「${targetNpc}」的对应条目` : '未能对齐世界书档案', 'warn');
+            } else if (res.preservedFields?.length) {
+                const fields = res.preservedFields.map(key => profileLabels[key]).join('、');
+                setNotice(`「${targetNpc}」已核对世界书，保留了档案中的${fields}`, 'ok');
+            } else if (res.changed) {
+                setNotice(`✓ 已从 ${res.matchedCount || 1} 条世界书同步「${targetNpc}」的档案`, 'ok');
+            } else {
+                setNotice(`「${targetNpc}」的固有档案已是最新`, 'muted');
+            }
+        } finally {
+            if (button.isConnected) {
+                button.disabled = false;
+                button.textContent = prevText;
+            }
+        }
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action==='selectPersona') {
+        const state=memoryState || actions.getState();
+        const id=state?.inspector?.persona?.id;
+        if (!id) return ACTION_HANDLED;
+        const changed=id!==selectedNpcId;
+        selectPanelRole(id);
+        renderWorkbench(state);
+        if (changed && typeof playPanelMotion==='function') playPanelMotion(panel,'role');
+        return ACTION_HANDLED;
+    }
+    if (action === 'editRelation' || action === 'addRelation') {
+        const from = button.dataset.from;
+        if (from && from === selectedNpcId) openRelationEditor(from, button.dataset.target);
+        return ACTION_HANDLED;
+    }
+    if (action === 'saveNpcRelation' || action === 'deleteNpcRelation') {
+        await submitRelation(action === 'deleteNpcRelation');
+        return ACTION_HANDLED;
+    }
+    if (action === 'cancelRelation') {
+        closeRelationEditor();
+        return ACTION_HANDLED;
+    }
+    if (action === 'addCommitment' || action === 'editCommitment') {
+        if (action === 'addCommitment' || button.dataset.owner === selectedNpcId) {
+            openCommitmentEditor(button.dataset.cmtId);
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'cancelCommitment') {
+        closeCommitmentEditor();
+        return ACTION_HANDLED;
+    }
+    if (action === 'saveCommitment') {
+        await submitCommitment();
+        return ACTION_HANDLED;
+    }
+    if (action === 'resolveCommitment') {
+        const {cmtId, status, owner} = button.dataset;
+        if (!cmtId || button.disabled || owner !== selectedNpcId) return ACTION_HANDLED;
+        const chatId = roleChat;
+        button.disabled = true;
+        try {
+            const saved = await actions.resolveCommitment(cmtId, status, {}, owner);
+            if (chatId !== roleChat || owner !== selectedNpcId) return ACTION_HANDLED;
+            if (!saved) { setNotice('约定未更新，请检查聊天和当前楼层。', 'warn'); return ACTION_HANDLED; }
+            roleDetails.clear();
+            refreshMemoryPanel();
+            if (status === 'fulfilled') showFulfilledCommitment(cmtId, owner);
+            setNotice(status === 'fulfilled' ? '已标记兑现。' : '已重新打开约定。', 'ok');
+        } finally {
+            button.disabled = false;
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'consolidateNpcChapters') {
+        if (!selectedNpcId || typeof actions?.consolidateNpcChapters !== 'function') return ACTION_HANDLED;
+        button.disabled = true;
+        const prevText = button.textContent;
+        button.textContent = '结晶中…';
+        try {
+            const res = await actions.consolidateNpcChapters(selectedNpcId);
+            if (res?.createdCount > 0) {
+                setNotice(`✓ 已为「${selectedNpcId}」凝聚 ${res.createdCount} 个主观阶段章节`, 'ok');
+            } else {
+                setNotice(res?.message || `「${selectedNpcId}」暂无需结晶的早期记忆`, 'muted');
+            }
+        } finally {
+            if (button.isConnected) {
+                button.disabled = false;
+                button.textContent = prevText;
+            }
+        }
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'deleteNpcChapter') {
+        const chapterId = button.dataset.chapterId || '';
+        if (!selectedNpcId || !chapterId || typeof actions?.deleteNpcChapter !== 'function') return ACTION_HANDLED;
+        const owner = selectedNpcId;
+        const quote = button.closest('.egm-cmt-row')?.querySelector('.egm-cmt-main')?.textContent?.trim();
+        if (!await confirmChange('删除阶段结晶？', `删除「${owner}」的这条阶段结晶？原始记忆和其他角色的章节都会保留。`, '删除结晶', {quote})) return ACTION_HANDLED;
+        const deleted = await actions.deleteNpcChapter(owner, chapterId);
+        setNotice(deleted ? '已删除该阶段结晶' : '未删除，请核对当前聊天和章节。', deleted ? 'muted' : 'warn');
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'addManualFact') {
+        if (!selectedNpcId || typeof actions?.addManualFact !== 'function') return ACTION_HANDLED;
+        const drawer = panel?.querySelector('[data-wb="addFactDrawer"]');
+        const contentEl = drawer?.querySelector('[data-add-fact="content"]');
+        const floorEl = drawer?.querySelector('[data-add-fact="floor"]');
+        const srcEl = drawer?.querySelector('[data-add-fact="sourceType"]');
+        const secretEl = drawer?.querySelector('[data-add-fact="isSecret"]');
+        const distEl = drawer?.querySelector('[data-add-fact="distortedContent"]');
+        const content = String(contentEl?.value || '').trim();
+        if (!content) {
+            setNotice('请先填写记忆内容', 'warn');
+            return ACTION_HANDLED;
+        }
+        const floorRaw = String(floorEl?.value || '').trim();
+        const owner = shownRole;
+        const values = [contentEl, distEl, floorEl, srcEl].map(el => el?.value);
+        const marked = Boolean(secretEl?.checked);
+        await actions.addManualFact({
+            content,
+            ...(floorRaw !== '' && Number.isInteger(Number(floorRaw)) ? { messageId: Number(floorRaw) } : {}),
+            npcIds: [selectedNpcId],
+            sourceType: srcEl?.value || 'ACTOR',
+            isSecret: Boolean(secretEl?.checked),
+            distortedContent: String(distEl?.value || '').trim() || null
+        });
+        if (owner !== shownRole || [contentEl, distEl, floorEl, srcEl].some((el, i) => el?.value !== values[i]) ||
+            marked !== Boolean(secretEl?.checked)) return ACTION_HANDLED;
+        if (contentEl) contentEl.value = '';
+        if (distEl) distEl.value = '';
+        if (secretEl) secretEl.checked = false;
+        addFactOpen = false;
+        setNotice(`✓ 已为「${selectedNpcId}」补记一条记忆`, 'ok');
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'memoryPage') {
+        memoryPage += Number(button.dataset.step) || 0;
+        renderWorkbench(actions?.getState?.(), { listOnly: true });
+        panel.querySelector('[data-wb="memoryPaging"]')?.scrollIntoView?.({ block: 'start' });
+        return ACTION_HANDLED;
+    }
+    if (action === 'editFact') {
+        const id = button.dataset.factId;
+        const item = lastList?.items.find(it => it.factId === id);
+        if (!item || !shownRole) return ACTION_HANDLED;
+        shownRole.editId = id;
+        shownRole.edit = editKey(item);
+        renderWorkbench(actions?.getState?.(), { listOnly: true });
+        visibleEditor?.box?.focus?.({preventScroll:true});
+        return ACTION_HANDLED;
+    }
+    if (action === 'cancelEditFact' || action === 'collapseEditFact') {
+        hideFactEditor(panel, action === 'cancelEditFact');
+        return ACTION_HANDLED;
+    }
+    if (action === 'saveEditFact') {
+        const factId = button.dataset.factId || '';
+        const card = button.closest('[data-fact-card]');
+        if (!factId || !card) return ACTION_HANDLED;
+        const editNpcId = selectedNpcId;
+        const editor = visibleEditor;
+        const liveChat = actions?.getState?.()?.inspector?.chatId || '';
+        const live = actions?.inspectNpc?.(editNpcId)?.items?.find(it => it.factId === factId);
+        if (!editor || editor.role !== shownRole || editor.role.chatId !== liveChat ||
+            editor.role.npcId !== editNpcId || !live || editKey(live) !== editor.key) {
+            roleDetails.clear();
+            refreshMemoryPanel();
+            setNotice('聊天、分支或记忆版本已变更，未覆盖当前记忆。', 'warn');
+            return ACTION_HANDLED;
+        }
+        const content = String(card.querySelector('[data-edit-field="content"]')?.value || '').trim();
+        const isSecret = Boolean(card.querySelector('[data-edit-field="isSecret"]')?.checked);
+        const distorted = String(card.querySelector('[data-edit-field="distortedContent"]')?.value || '').trim();
+        const entInput = card.querySelector('[data-edit-field="entities"]');
+        const kwInput = card.querySelector('[data-edit-field="keywords"]');
+        const entities = entInput ? parseTagList(entInput.value) : undefined;
+        const keywords = kwInput ? parseTagList(kwInput.value) : undefined;
+        if (!content) {
+            setNotice('记忆正文不能为空', 'warn');
+            return ACTION_HANDLED;
+        }
+        let savedOk = false;
+        if (typeof actions?.editFactAndNpcEdge === 'function') {
+            const res = await actions.editFactAndNpcEdge(factId, editNpcId, {
+                content,
+                isSecret,
+                distortedContent: distorted || null,
+                ...(entities !== undefined ? { entities } : {}),
+                ...(keywords !== undefined ? { keywords } : {})
+            });
+            savedOk = Boolean(res?.ok);
+        } else if (typeof actions?.updateFact === 'function') {
+            savedOk = Boolean(await actions.updateFact(factId, {
+                content,
+                isSecret,
+                ...(entities !== undefined ? { entities } : {}),
+                ...(keywords !== undefined ? { keywords } : {})
+            }));
+        }
+        if (!savedOk) {
+            setNotice('未能保存记忆修改：记忆任务运行中或聊天已切换', 'warn');
+            return ACTION_HANDLED;
+        }
+        if (shownRole === editor.role && editor.key === shownRole.edit) endEdit();
+        else editor.role.edits.delete(editor.key);
+        setNotice('✓ 已保存记忆修改', 'ok');
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'openFollowups' || action === 'backFromFollowups') {
+        setFollowupView(panel, action === 'openFollowups');
+        return ACTION_HANDLED;
+    }
+    if (action === 'toggleNpcManage') {
+        npcManageOpen = !npcManageOpen;
+        const drawer = panel?.querySelector('[data-wb="npcManageDrawer"]');
+        if (drawer) drawer.dataset.open = npcManageOpen ? 'true' : 'false';
+        if (npcManageOpen) {
+            const card=panel?.querySelector('[data-wb="npcProfileCard"]');
+            const editor=profileEditors.get(card);
+            if (editor) renderProfileEditor(panel,editor.original,roleChat,selectedNpcId);
+            editor?.fit?.();
+        }
+        syncManageControl(panel, npcManageOpen);
+        return ACTION_HANDLED;
+    }
+    if (action === 'addNpc') {
+        const input=root()?.querySelector('[data-wb="newNpcName"]');
+        const id=await actions.addNpc(input?.value||'');
+        if(!id) throw Error('添加失败，聊天可能已经切换');
+        selectPanelRole(id);
+        addNpcOpen=false;
+        if(input) input.value='';
+        setNotice('✓ 已登记人物「'+id+'」','ok');
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'archiveNpc') {
+        const id=selectedNpcId;
+        if(!id || typeof actions?.archiveNpc !== 'function') return ACTION_HANDLED;
+        const res = await actions.archiveNpc(id);
+        if(!res?.ok) throw Error('归档失败，聊天可能已经切换');
+        selectedNpcId='';
+        setNotice('✓ 已将「'+(res.npcId || id)+'」移入背景角色（保留历史，随时可在底部恢复）','ok');
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'restoreNpc') {
+        const id=button.dataset.npcId||'';
+        if(!id || typeof actions?.restoreNpc !== 'function') return ACTION_HANDLED;
+        const res = await actions.restoreNpc(id);
+        if(!res?.ok) throw Error('恢复失败，聊天可能已经切换');
+        selectPanelRole(res.npcId || id);
+        setNotice('✓ 已将「'+(res.npcId || id)+'」恢复为活跃角色','ok');
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'deleteNpc') {
+        const id=selectedNpcId;
+        if(!id) return ACTION_HANDLED;
+        if(!await confirmChange('删除人物？', '删除人物「'+id+'」及其个人记忆？其他角色记忆和剧情事实保留，后续不会自动重新登记。此操作不会恢复旧个人记忆。', '删除人物')) return ACTION_HANDLED;
+        if(!await actions.deleteNpc(id)) throw Error('删除失败，聊天可能已经切换');
+        roleDrafts.delete(roleKey(roleChat, id));
+        selectedNpcId='';
+        setNotice('✓ 已删除人物「'+id+'」并阻止自动重新登记','ok');
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'selectNpc') {
+        const changed = button.dataset.npcId !== selectedNpcId;
+        selectPanelRole(button.dataset.npcId || '');
+        renderWorkbench(memoryState || actions?.getState?.());
+        if (changed && typeof playPanelMotion === 'function') playPanelMotion(panel, 'role');
+        return ACTION_HANDLED;
+    }
+    if (action === 'acceptAliasCandidate') {
+        const alias = button.dataset.alias || '';
+        if (!selectedNpcId || !alias || typeof actions?.acceptAliasCandidate !== 'function') return ACTION_HANDLED;
+        const ok = await actions.acceptAliasCandidate(selectedNpcId, alias);
+        if (ok) setNotice(`✓ 已将「${alias}」采纳为「${selectedNpcId}」的正式别名`, 'ok');
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'rejectAliasCandidate') {
+        const alias = button.dataset.alias || '';
+        if (!selectedNpcId || !alias || typeof actions?.rejectAliasCandidate !== 'function') return ACTION_HANDLED;
+        const ok = await actions.rejectAliasCandidate(selectedNpcId, alias);
+        if (ok) setNotice(`已忽略候选别名「${alias}」`, 'muted');
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'mergeNpc') {
+        const srcId = selectedNpcId;
+        const targetId = root()?.querySelector('[data-wb="mergeTarget"]')?.value || '';
+        if (!srcId || !targetId) {
+            setNotice('请先在下拉框中选择要并入的目标角色', 'warn');
+            return ACTION_HANDLED;
+        }
+        if (srcId === targetId) {
+            setNotice('源角色与目标角色不能相同', 'warn');
+            return ACTION_HANDLED;
+        }
+        const plan = actions.mergeImpact?.(srcId,targetId);
+        const conflicts = plan?.conflicts || [];
+        const warning = conflicts.length ? '\n有 '+conflicts.length+' 条知情与作者撤销记录冲突，保留撤销决定。\n'+
+            conflicts.slice(0,5).map(c=>c.shortId+' '+c.content.slice(0,45)).join('\n') : '';
+        if (!await confirmChange('合并角色？', `将「${srcId}」并入「${targetId}」？非泛称原名将作为别名保留。${warning}`, '合并角色')) return ACTION_HANDLED;
+        const res = await actions.mergeNpcs(srcId, targetId, { keepSourceAsAlias: true });
+        roleDrafts.delete(roleKey(roleChat, srcId));
+        selectedNpcId = res?.mergedInto || targetId;
+        setNotice(`✓ 已将「${srcId}」合并至「${selectedNpcId}」${res?.addedAlias ? `（已收编别名「${res.addedAlias}」）` : ''}`, 'ok');
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'clearMemorySearch') {
+        const input = panel.querySelector('[data-wb="search"]');
+        input.value = memorySearchQuery = '';
+        renderWorkbench(actions.getState(), {listOnly:true});
+        input.focus();
+        return ACTION_HANDLED;
+    }
+    if (action === 'setFilter') {
+        memoryFilter = button.dataset.filter || 'all';
+        renderWorkbench(actions?.getState?.(), { listOnly: true });
+        return ACTION_HANDLED;
+    }
+    if (action === 'saveNpcMeta') {
+        await saveNpcMetaFromPanel();
+        return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'toggleFactCore') {
+        const factId = button.dataset.factId;
+        const cur = button.dataset.isCore === '1';
+        if (!factId || !actions?.toggleFactCore) return ACTION_HANDLED;
+        const res = await actions.toggleFactCore(factId, !cur);
+        if (res?.ok) {
+            roleDetails.clear();
+            refreshMemoryPanel();
+            setNotice(res.isCore ? '⭐ 已标为核心记忆（常驻提示词顶部）' : '已取消核心记忆标记', 'ok');
+        } else {
+            setNotice('未能切换核心标记：记忆任务运行中或聊天已切换', 'warn');
+        }
+        return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'revokeFact') {
+        const factId = button.dataset.factId;
+        if (!selectedNpcId || !factId || !actions?.revokeNpcFact) return ACTION_HANDLED;
+        if (!await confirmChange('撤销知情？', correctionWarning(selectedNpcId,factId), '撤销知情')) return ACTION_HANDLED;
+        if (!await actions.revokeNpcFact(selectedNpcId, factId)) { setNotice('撤销失败，记录已变化。', 'warn'); return ACTION_HANDLED; }
+        setNotice(`✓ 已更正「${selectedNpcId}」的知情记录`, 'ok');
+        return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'deleteFact') {
+        const factId = button.dataset.factId;
+        if (!selectedNpcId || !factId || !actions?.deleteFact) return ACTION_HANDLED;
+        // A card can show hearsay or a forgotten placeholder. Deletion
+        // removes the shared fact, so confirm the actual current record.
+        const shown = lastList?.items.find(item => item.factId === factId);
+        const live = actions.inspectNpc(selectedNpcId)?.items?.find(item => item.factId === factId);
+        if (!shown || !live || editKey(live) !== editKey(shown)) {
+            roleDetails.clear();
+            refreshMemoryPanel();
+            setNotice('记录已变更，请核对后再删除。', 'warn');
+            return ACTION_HANDLED;
+        }
+        const quote = `客观事实 · 第 ${live.messageId} 楼 · ${live.shortId || factId}\n${live.content}`;
+        if (!await confirmChange('删除这条事实？','所有知情角色都会失去这条记录。仅想更正一个角色时，请使用「撤知情」。','删除事实',{quote})) return ACTION_HANDLED;
+        if (!await actions.deleteFact(factId)) { setNotice('记录已变更或正在回填，未删除事实。', 'warn'); return ACTION_HANDLED; }
+        setNotice('✓ 已删除该条记忆', 'ok');
+        return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'repairNpc') {
+        const id=selectedNpcId;
+        if(!id) throw Error('请选择要补缺的人物');
+        const mode=root()?.querySelector('[data-wb="npcRepairMode"]')?.value||'smart';
+        if(!await confirmChange('为角色补缺？', '为「'+id+'」进行'+(mode==='full'?'完整扫描':'智能筛选')+'补缺？将调用建图与回填接口，可能产生 API 费用。已保存记忆不会覆盖。','开始补缺',{danger:false})) return ACTION_HANDLED;
+        await actions.repairNpc(id,mode);
+        return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'stopNpcRepair') {
+        await actions.stop();
+        return ACTION_NEEDS_REFRESH;
+    }
+    return null;
+}
+
+async function handleMatrixPanelAction({ action, button, panel }) {
+    if (action === 'openRoleChart' || action === 'showRelations' || action === 'showKnowledge') {
+        matrixSection = action === 'showKnowledge' ? 'knowledge' : 'relations';
+        closeMatrixDetail({keepEditor: true});
+        if (action === 'openRoleChart') {
+            relationFocusId = button.dataset.focusId || actions.getState().inspector?.persona?.id || '';
+            relationFloor = null;
+            switchTab('matrix');
+        } else {
+            renderMatrixTab();
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'gotoMatrix') {
+        matrixSection = 'knowledge';
+        switchTab('matrix');
+        renderMatrixTab();
+        return ACTION_HANDLED;
+    }
+    if (action === 'refreshMatrix') {
+        renderMatrixTab();
+        setNotice('✓ 知情矩阵已刷新', 'ok');
+        return ACTION_HANDLED;
+    }
+    if (action === 'setMatrixView') {
+        const nextView = button.dataset.matrixView === 'table' ? 'table' : 'cards';
+        closeMatrixDetail({ keepEditor: true });
+        matrixViewMode = nextView;
+        renderMatrixTab();
+        return ACTION_HANDLED;
+    }
+    if (action === 'closeMatrixDetail') {
+        closeMatrixDetail();
+        return ACTION_HANDLED;
+    }
+    if (action === 'toggleNarratorBackground') {
+        const chatId = button.dataset.chatId || '';
+        const factId = button.dataset.factId || '';
+        const enable = button.dataset.enabled !== 'true';
+        const isSecret = button.dataset.secret === 'true';
+        if (!factId || typeof actions?.setNarratorBackground !== 'function') return ACTION_HANDLED;
+        let secretConfirmed = false;
+        if (enable && isSecret) {
+            secretConfirmed = await confirmChange(
+                '启用秘密旁白背景？',
+                '将这条秘密事实设为旁白背景后，相关场景的旁白可能会在 <narrator_memory> 中引用它（角色本身仍须独立获知）。确认启用？',
+                '确认启用'
+            );
+            if (!secretConfirmed) return ACTION_HANDLED;
+        }
+        button.disabled = true;
+        try {
+            const detail=panel.querySelector('[data-state="matrixDetail"]');
+            const edit=matrixEdits.get(detail);
+            const current=actions.inspectKnowledge?.('',factId);
+            if (matrixFilters.asOf!==null || edit?.factId!==factId || current?.chatId!==chatId ||
+                edit.stamp!==knowledgeStamp(current)) throw Error('记录或分支已变化，请重新打开详情。');
+            await actions.setNarratorBackground(chatId, factId, enable, secretConfirmed, current.fact);
+            closeMatrixDetail();
+            renderMatrixTab();
+            setNotice(enable ? '✓ 已设为旁白背景（仅限旁白按需召回）' : '已撤销旁白背景标记', 'ok');
+        } finally {
+            if (button.isConnected) button.disabled = false;
+        }
+        return ACTION_HANDLED;
+    }
+    if (action?.startsWith('matrix') && matrixAction(action, button)) return ACTION_HANDLED;
+    if (['matrixFactInfo','matrixCell','openMatrixGrant','matrixGrant','matrixRevoke','matrixForget','saveMatrixBelief'].includes(action)) {
+        const factId = button.dataset.factId;
+        const curState = actions.getState();
+        const liveChatId = curState?.inspector?.chatId || '';
+        const targetChatId = button.dataset.chatId;
+        const detail = panel?.querySelector('[data-state="matrixDetail"]');
+        if (!factId || !detail) return ACTION_HANDLED;
+        if (targetChatId && liveChatId !== targetChatId) {
+            closeMatrixDetail({ detail });
+            setNotice('聊天已切换，请重新选择。', 'warn');
+            renderMatrixTab();
+            return ACTION_HANDLED;
+        }
+        const npcId = button.dataset.npcId || '';
+        const fallback = {messageId:Number(button.dataset.floor || 0), content:button.dataset.factText || ''};
+        const historical = matrixFilters.asOf !== null;
+        const readOnly = historical;
+        if (action==='matrixFactInfo') {
+            const item=actions.inspectKnowledge?.('',factId,matrixFilters.asOf);
+            if (item?.fact && item.chatId===liveChatId) matrixFactInfo(detail,curState,item);
+            return ACTION_HANDLED;
+        }
+        if (readOnly && action !== 'matrixCell') return ACTION_HANDLED;
+        const item = actions.inspectKnowledge?.(npcId, factId, matrixFilters.asOf);
+        if (action === 'matrixCell') {
+            if (!npcId || (actions.inspectKnowledge && !item?.cell)) return ACTION_HANDLED;
+            const f = item?.fact ?? fallback, c = item?.cell;
+            matrixDetailChatId = liveChatId;
+            detail.hidden = false;
+            detail.scrollTop = 0;
+            const evidence = matrixEvidenceHtml(f,npcId,c || {sourceType:button.dataset.sourceLabel,learnedAtMsg:f.messageId},item || {});
+            const known = c && !['revoked','forgotten','invalid','unknown'].includes(c.status);
+            const keys = `data-chat-id="${escapeHtml(liveChatId)}" data-npc-id="${escapeHtml(npcId)}" data-fact-id="${escapeHtml(factId)}"`;
+            detail.innerHTML = `<div class="egm-mx-detail-inner">
+                ${evidence}
+                ${known && item ? beliefPanel(npcId,factId,matrixFilters.asOf,curState,keys,item) : ''}
+                <div class="egm-actions">
+                ${!readOnly && !f.sourceDeleted ? `<button class="menu_button egm-btn-sm" type="button" data-action="openMatrixGrant" ${keys}>${known?'编辑知情':'重新授权'}</button>` : ''}
+                ${!readOnly && !f.sourceDeleted && known ? `<button class="menu_button egm-btn-sm" type="button" data-action="matrixForget" ${keys}>从当前楼忘记</button>
+                <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="matrixRevoke" ${keys}>更正为从未知晓</button>` : ''}
+                </div></div>`;
+            matrixEdits.set(detail,{stamp:knowledgeStamp(item),selected:npcId,factId});
+            detail.scrollIntoView?.({block:'nearest'});
+            return ACTION_HANDLED;
+        }
+        if (curState?.running) { setNotice('记忆任务进行中，暂时无法修改。','warn'); return ACTION_HANDLED; }
+        if (action === 'openMatrixGrant') { matrixGrantForm(detail,curState,factId,npcId,fallback); return ACTION_HANDLED; }
+        const edit = matrixEdits.get(detail);
+        const stale = () => { setNotice('该记录或分支已经发生变化，请重新打开详情。','warn'); return ACTION_HANDLED; };
+        if (!edit || edit.factId !== factId) return stale();
+        if (action === 'saveMatrixBelief') {
+            if (!npcId || edit.selected !== npcId || knowledgeStamp(item)!==edit.stamp) return stale();
+            const field = k => String(detail.querySelector('[data-belief-field="'+k+'"]')?.value ?? '').trim();
+            const targetNpcId=field('targetNpcId'), stance=field('stance'), evidence=field('evidence');
+            const observedAtMsg=Number(field('observedAtMsg'));
+            if (!targetNpcId || !Object.hasOwn(beliefLabels,stance) || (stance!=='clear' && !evidence))
+                { setNotice('请选择对方并填写判断依据。','warn'); return ACTION_HANDLED; }
+            if (!field('observedAtMsg') || !Number.isInteger(observedAtMsg) || observedAtMsg < item.cell.learnedAtMsg || observedAtMsg>item.maxFloor)
+                { setNotice('判断形成时间应在本人获知与当前楼之间。','warn'); return ACTION_HANDLED; }
+            const ok = await actions.setBelief(npcId,factId,{targetNpcId,stance,evidence,observedAtMsg});
+            if (!ok) { setNotice('记录未写入，请核对分支和依据。','warn'); return ACTION_HANDLED; }
+            setNotice(stance==='clear'?'已清除此判断。':'已保存主观判断，对方知情权不变。','ok');
+        } else if (action === 'matrixGrant') {
+            const value = key => String(detail.querySelector('[data-grant-field="'+key+'"]')?.value || '').trim();
+            const dest = value('npcId');
+            if (!dest) { setNotice('请选择目标角色。','warn'); return ACTION_HANDLED; }
+            const now = actions.inspectKnowledge?.(dest,factId);
+            if (actions.inspectKnowledge && (edit.selected !== dest || !now || knowledgeStamp(now) !== edit.stamp)) return stale();
+            const learnedAtMsg = Number(value('learnedAtMsg'));
+            const sourceType = value('sourceType') || 'WITNESS';
+            const byWord = ['HEARSAY','RUMOR_FALSE'].includes(sourceType);
+            const confidence = value('confidence') ? Number(value('confidence')) : null;
+            if (value('learnedAtMsg') && (!Number.isInteger(learnedAtMsg) || learnedAtMsg < edit.floor || learnedAtMsg > edit.current))
+                { setNotice('获知时间应在事实发生楼与当前楼之间。','warn'); return ACTION_HANDLED; }
+            if (confidence !== null && !(confidence>=0 && confidence<=1)) { setNotice('可信度应在 0 到 1 之间。','warn'); return ACTION_HANDLED; }
+            const opts = {sourceType, replace: value('mode')!=='append', distortedContent:value('distortedContent') || null,
+                sourceNpc:byWord ? value('sourceNpc') || null : null,
+                learnedAtMsg:value('learnedAtMsg') ? learnedAtMsg : edit.current,confidence};
+            const ok = await actions.grantManualKnowledge?.(dest,factId,opts);
+            if (!ok) { setNotice('未能授权，请核对角色、来源和获知楼层。','warn'); return ACTION_HANDLED; }
+            setNotice(`✓ 已授予「${dest}」知情权`, 'ok');
+        } else {
+            if (!npcId || edit.selected !== npcId || knowledgeStamp(item) !== edit.stamp) return stale();
+            if (action === 'matrixForget') {
+                if (!await confirmChange('从当前楼忘记？',`从第 ${item.maxFloor} 楼起让「${npcId}」忘记此事？之前的认知和已传出的消息仍保留。`, '确认忘记')) return ACTION_HANDLED;
+                const ok = await actions.revokeNpcFact?.(npcId, factId, {mode:'forget'});
+                if (!ok) { setNotice('未能写入遗忘记录。','warn'); return ACTION_HANDLED; }
+                setNotice('已从当前楼起忘记。', 'ok');
+            } else {
+                if (!await confirmChange('撤销知情？', correctionWarning(npcId,factId), '撤销知情')) return ACTION_HANDLED;
+                const revoked = await actions.revokeNpcFact?.(npcId, factId);
+                if (!revoked) { setNotice('未能撤销，记录可能已经变化。','warn'); return ACTION_HANDLED; }
+                setNotice(`✓ 已更正「${npcId}」的知情记录`, 'ok');
+            }
+        }
+        closeMatrixDetail({ detail });
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    return null;
+}
+
+async function handleLogsAndJudgeAction({ action, button, panel }) {
+    if (action === 'applyLogFeedback') {
+        const logId = button.dataset.logId || '';
+        if (!logId || typeof actions?.applyJudgeFeedbackForLog !== 'function') return ACTION_HANDLED;
+        const res = await actions.applyJudgeFeedbackForLog(logId);
+        if (res?.changed) {
+            setNotice(`✓ 闭环反哺完成（学词 +${res.triggersAdded || 0} · 降噪 ${res.noiseUpdated || 0} · 恢复 ${res.hitsReset || 0}）`, 'ok');
+        } else {
+            setNotice('本条日志无可写回的新增触发词或噪声标记', 'muted');
+        }
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'runPlayground') {
+        if (typeof actions?.runRecallPlayground !== 'function') return ACTION_HANDLED;
+        const pgMode = panel?.querySelector('[data-pg="mode"]')?.value || 'single';
+        const pgSpeaker = panel?.querySelector('[data-pg="speaker"]')?.value || '';
+        const pgLocation = String(panel?.querySelector('[data-pg="location"]')?.value || '').trim();
+        const pgQuery = String(panel?.querySelector('[data-pg="query"]')?.value || '').trim();
+        const resBox = panel?.querySelector('[data-pg="result"]');
+        if (!resBox) return ACTION_HANDLED;
+        const res = await actions.runRecallPlayground({
+            isSceneMode: pgMode === 'scene',
+            speaker: pgSpeaker,
+            currentLocation: pgLocation,
+            queryText: pgQuery
+        });
+        const items = Array.isArray(res?.items) ? res.items : [];
+        const woken = Array.isArray(res?.wokenCommitments) ? res.wokenCommitments : [];
+        const summaryHtml = `<div class="egm-ta-pills" style="margin-bottom:6px;">
+          <span class="egm-ta-pill is-accent">${res.isSceneMode ? `群像：${escapeHtml((res.sceneNpcs || []).join('、') || '空')}` : `单角色：${escapeHtml(res.speaker || '')}`}</span>
+          <span class="egm-ta-pill is-ok">命中 ${items.length} 条 · 预算选入 ${items.filter(it => it.emitted).length} 条</span>
+          ${woken.length ? `<span class="egm-ta-pill is-warn">${egIcon('mark')}唤醒约定 ${woken.length} 条</span>` : ''}
+          <span class="egm-ta-pill">${res.elapsedMs ?? 0} ms</span>
+        </div>`;
+        const wokenHtml = woken.length
+            ? `<div class="egm-pg-woken" data-memory-kind="promise">${woken.map(w => `<div>${egIcon('mark')}[${escapeHtml(w.npcId)}] ${escapeHtml(w.content)} <span style="opacity:.75;">（${escapeHtml((w.reasons || []).join(' / '))}）</span></div>`).join('')}</div>`
+            : '';
+        const listHtml = items.length
+            ? items.slice(0, 10).map((it, i) => {
+                const b = it.scoreBreakdown || {};
+                const extra = queryBoostLabels(b);
+                if (b.learnedTriggerHit) extra.push('学词+0.12');
+                if (b.noisePenalty > 0) extra.push(`降噪-${b.noisePenalty}`);
+                return `<div class="egm-pg-item" data-memory-kind="${memoryKind(it)}">${recallKindBadge(it)} <span>#${i + 1} [第${it.messageId}楼 · 分${(Number(it.score) || 0).toFixed(3)}${extra.length ? ` · ${extra.join('/')}` : ''}] ${escapeHtml(it.effectiveText || '')}</span></div>`;
+            }).join('')
+            : '<div class="egm-hint-text" style="margin:4px 0;">未召回相关活跃事实。</div>';
+        resBox.hidden = false;
+        resBox.innerHTML = `${summaryHtml}${wokenHtml}<div class="egm-pg-items">${listHtml}</div><details class="egm-log-prompt-details" style="margin-top:6px;"><summary>查看实际生成的注入提示词（${(res.prompt || '').length} 字）</summary><pre class="egm-pg-pre">${escapeHtml(res.prompt || '（空，不注入）')}</pre></details>`;
+        setNotice(`✓ 沙盒模拟完成（${res.elapsedMs ?? 0} ms）`, 'ok');
+        return ACTION_HANDLED;
+    }
+    if (action === 'toggleLogMore') {
+        setLogMoreOpen(panel, !logMoreOpen);
+        return ACTION_HANDLED;
+    }
+    if (action === 'showFlow') {
+        switchTab('logs');
+        const section=root()?.querySelector('[data-fold="flow"]');
+        if (section) {
+            section.open = true;
+            section.querySelector('summary')?.scrollIntoView?.({ block: 'nearest' });
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'retrySilentFailures' || action === 'retryFilteredFloor') {
+        if (graphApiDirty()) return ACTION_HANDLED;
+        const one=action==='retryFilteredFloor';
+        const q=logSearchQuery.trim();
+        if (one && !/^#\d+$/.test(q)) return ACTION_HANDLED;
+        const count = actions.retrySilentFailures(one ? Number(q.slice(1)) : null);
+        setNotice(count ? `已安排重试 ${count} 楼` : '没有可重试的原始楼层', count ? 'info' : 'warn');
+        return ACTION_HANDLED;
+    }
+    if (action === 'filterFlow') {
+        button.setAttribute('aria-pressed',String(button.getAttribute('aria-pressed')!=='true'));
+        renderLogsTab();
+        return ACTION_HANDLED;
+    }
+    if (action === 'copyFlow') {
+        const info=actions.getLogs();
+        const rows=flowRows(root(),info);
+        if (!rows.length) {setNotice('没有符合条件的处理记录','muted');return ACTION_HANDLED;}
+        const status=actions.getState()?.inspector?.workflow;
+        const header='哈罗 v'+PANEL_VERSION+' · 处理时间线 · '+(status?.paused?'已暂停':'运行中')+
+            ' · 待处理 '+(status?.pending||0)+' · 版本 '+(status?.revision||0);
+        const report=[header,...rows.slice().reverse().map(r=>[r.when,r.source,r.label,r.detail].filter(Boolean).join(' · '))].join('\n');
+        try {
+            await navigator.clipboard.writeText(report);
+            setNotice('已复制 '+rows.length+' 步脱敏诊断','ok');
+        } catch {setNotice('剪贴板不可用，可直接长按时间线复制','warn');}
+        return ACTION_HANDLED;
+    }
+    if (action === 'copyApiDiagnostic') {
+        const text = button.closest('[data-stage="diagnostic"]')?.querySelector('pre')?.textContent;
+        if (!text) return ACTION_HANDLED;
+        try {
+            await navigator.clipboard.writeText(text);
+            setNotice('已复制诊断', 'ok');
+        } catch {
+            setNotice('剪贴板不可用，请长按诊断内容复制。', 'warn');
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'copyWriteAudit') {
+        const list=button.closest('[data-state="logsList"]');
+        const data=actions.getLogs();
+        const entry=data.chatId===logMarkup.get(list)?.chatId &&
+            data.entries.find(r=>r.id===button.dataset.logId);
+        if (!entry?.stats?.writeAudit) {setNotice('该条日志已失效，请重新打开日志','warn');return ACTION_HANDLED;}
+        const anonymous=button.dataset.anonymous==='true';
+        try {
+            await navigator.clipboard.writeText(writeLogText(entry,anonymous));
+            setNotice(anonymous ? '已复制匿名诊断，已移除姓名和事实摘要' : '已复制明细，分享前请检查角色名和剧情','ok');
+        } catch {setNotice('剪贴板不可用，可以长按明细选择文字','warn');}
+        return ACTION_HANDLED;
+    }
+    if (action === 'logPage') {
+        syncExpandedLogDetailsFromDom();
+        logPage = Number(button.dataset.page) || 0;
+        renderLogsTab();
+        root()?.querySelector('[data-state="logsList"]')?.scrollIntoView?.({block:'start'});
+        return ACTION_HANDLED;
+    }
+    if (action === 'setLogFilter') {
+        logPage = 0;
+        logFilter = button.dataset.logFilter || 'all';
+        renderLogsTab();
+        return ACTION_HANDLED;
+    }
+    if (action === 'judgeLog') {
+        const logId = button.dataset.logId || '';
+        if (!logId || typeof actions?.judgeRecallLog !== 'function') return ACTION_HANDLED;
+        syncExpandedLogDetailsFromDom();
+        button.disabled = true;
+        try {
+            const res = await actions.judgeRecallLog(logId);
+            renderLogsTab();
+            if (res?.aiEval?.status === 'done') {
+                setNotice('✓ AI 召回评分完成', 'ok');
+            } else {
+                setNotice('AI 召回评分已取消', 'warn');
+            }
+        } catch (err) {
+            renderLogsTab();
+            setNotice('AI 评分失败：' + (err?.message || String(err)), 'error', 0);
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'judgePendingLogs') {
+        if (typeof actions?.judgePendingRecalls !== 'function') return ACTION_HANDLED;
+        syncExpandedLogDetailsFromDom();
+        try {
+            const res = await actions.judgePendingRecalls({ limit: 10 });
+            renderLogsTab();
+            if (!res?.total) {
+                setNotice('当前没有待评分的召回记录', 'muted');
+            } else if (res.aborted) {
+                setNotice(`已停止批量评分（成功 ${res.succeeded}/${res.total}）`, 'warn');
+            } else {
+                setNotice(`✓ 批量 AI 评分完成：成功 ${res.succeeded}/${res.total}${res.failed ? `，失败 ${res.failed}` : ''}`, res.failed ? 'warn' : 'ok');
+            }
+        } catch (err) {
+            renderLogsTab();
+            setNotice('批量 AI 评分失败：' + (err?.message || String(err)), 'error', 0);
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'stopJudgeLogs') {
+        actions?.stopRecallJudge?.();
+        setNotice('正在停止批量 AI 评分…', 'warn');
+        return ACTION_HANDLED;
+    }
+    if (action === 'refreshLogs') {
+        setLogMoreOpen(panel, false);
+        renderLogsTab();
+        setNotice('✓ 日志已刷新', 'ok');
+        return ACTION_HANDLED;
+    }
+    if (action === 'clearLogs') {
+        setLogMoreOpen(panel, false);
+        if (!await confirmChange('清空日志？','将清空当前聊天的记忆操作与召回评分日志。已记录的记忆和召回次数会保留。','清空日志')) return ACTION_HANDLED;
+        actions?.clearLogs?.();
+        logDetailOpenState.clear();
+        logPromptOpenState.clear();
+        renderLogsTab();
+        setNotice('✓ 已清空当前聊天日志', 'ok');
+        return ACTION_HANDLED;
+    }
+    if (action === 'exportRatedLogs' || action === 'exportAllLogs') {
+        setLogMoreOpen(panel, false);
+        const onlyRated = action === 'exportRatedLogs';
+        if (!actions?.exportRecallLogs) throw new Error('当前版本暂不支持导出日志');
+        const exported = actions.exportRecallLogs({ onlyRated });
+        const qCount = Array.isArray(exported?.payload?.queries) ? exported.payload.queries.length : 0;
+        if (onlyRated && qCount === 0) {
+            setNotice('当前还没有已 AI 评分的召回记录', 'warn');
+            return ACTION_HANDLED;
+        }
+        triggerJsonDownload(exported.filename, exported.json);
+        setNotice(onlyRated ? `✓ 已导出 ${qCount} 条评分召回用例` : `✓ 已导出日志（含 ${qCount} 条召回记录）`, 'ok');
+        return ACTION_HANDLED;
+    }
+    return null;
+}
+
+async function handleTransamAndAuditAction({ action, button }) {
+    if (action === 'upgradeTransamHistory') {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = '.json,application/json';
+        input.onchange = async () => {
+            const file = input.files?.[0];
+            if (!file) return;
+            try {
+                const { upgradeHistoryFile } = await import('./transam_history.js');
+                const result = await upgradeHistoryFile(await file.text());
+                const kept = result.regex === 'preserved';
+                const changed = result.historyChanged || result.historyUiChanged || result.promptsChanged || result.regex === 'updated';
+                if (changed) triggerJsonDownload(result.filename, result.json);
+                if (result.followupReady === false) {
+                    setNotice((changed ? '已导出其他更新。' : '') + '控制台与配套版本不一致，三红未决事项仍会运行。请使用配套 P34 预设。', 'warn', 10000);
+                    return;
+                }
+                if (result.reviewReady === false) {
+                    setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义大总结。要启用约定与伏笔查漏，请使用配套 P34 预设。', 'warn', 10000);
+                    return;
+                }
+                if (result.nativeDiceReady===false) {
+                    setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义盲抽脚本，未确认哈啰请求隔离。请核对 1.5.1.16-haro / 1.6.0.9-haro / 1.6.0.18-haro 预设。','warn',10000);
+                    return;
+                }
+                if (result.tierGateReady === false) {
+                    setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义分档开关，防全知设置需在切档后核对。', 'warn', 9000);
+                    return;
+                }
+                if (result.safetyMissing?.length) {
+                    setNotice((changed ? '已导出可升级的部分。' : '') + '未完整升级至 P33 的组件有' + result.safetyMissing.join('、') + '。已保留自定义内容，分享前请检查凭据。', 'warn', 10000);
+                    return;
+                }
+                if (result.workflowReady===false) {
+                    setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义调度。要按新版顺序执行归档、写作分析和评分，请使用配套 P34 预设。', 'warn', 10000);
+                    return;
+                }
+                if (result.scopeReady === false) {
+                    setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义联动脚本。要按楼层核对归档和写作分析，请使用配套的 1.6.0.18-haro 修订稿。', 'warn', 10000);
+                    return;
+                }
+                if (!changed) {
+                    setNotice(kept ? '历史脚本已经更新。正则未匹配或浏览器无法验证，已保留原设置。' : '历史脚本和正则均为新版，无需更新。', kept ? 'warn' : 'ok', 7000);
+                    return;
+                }
+                setNotice(kept ? '已导出联动预设，请重新导入。正则未匹配或浏览器无法验证，已保留原设置。'
+                    : '已导出新版预设。请在酒馆中导入并启用预设脚本和内置正则。', kept ? 'warn' : 'ok', 9000);
+            } catch (err) {
+                setNotice(err instanceof SyntaxError ? '无法解析 JSON，请选择三红 Haro 预设文件。' : String(err.message || err), 'warn', 7000);
+            }
+        };
+        input.click();
+        return ACTION_HANDLED;
+    }
+    if (action === 'inspectTransam' || action === 'syncTransam') {
+        if (action === 'syncTransam' && (graphApiDirty() || !await confirmChange('同步三红归档？', '检查三红归档，补齐提取不完整或未建图的回复。已完整处理或无新增事实的回复将自动跳过。', '开始同步', {danger:false}))) return ACTION_HANDLED;
+        const report = await (action === 'inspectTransam' ? actions.inspectTransam() : actions.syncTransam());
+        const curPanel = root();
+        curPanel?.querySelectorAll('[data-state="transamReport"]').forEach(el => {
+            el.hidden = false;
+            el.textContent = JSON.stringify(report, null, 2);
+        });
+        curPanel?.querySelectorAll('[data-state="transamRawWrap"]').forEach(el => {
+            el.hidden = false;
+        });
+        if (report?.syncOutcome === 'input_only' || (action === 'inspectTransam' && !report?.units && report?.inputOnlyUnits && !report?.stale)) {
+            setNotice('归档仅含用户输入，无需单独回填', 'muted');
+        } else if (report?.syncOutcome === 'no_new_facts' || (action === 'inspectTransam' && report?.noFactsUnits && transamFullyCovered(report))) {
+            setNotice(`✓ ${transamArchiveSummary(report)}${transamRetainedSummary(report)}，无需重复提取`, 'ok');
+        } else if (action === 'inspectTransam') {
+            if (report?.noBook) {
+                setNotice('✓ 基础联动诊断完成（当前聊天尚未绑定三红总结书）', 'ok');
+            } else if (!Number(report?.units)) {
+                setNotice('✓ 联动诊断完成：当前总结书中尚无有效归档单元（0 条）', 'muted');
+            } else if (!transamFullyCovered(report)) {
+                setNotice(`${transamArchiveSummary(report)} · ${transamOutstanding(report)}${transamGapBreakdown(report)}`, 'warn');
+            } else {
+                setNotice(`✓ 联动诊断完成：归档已全覆盖（${report.converted || 0}/${report.units}）`, 'ok');
+            }
+        } else if (report?.gapFloors?.length && !['busy', 'aborted'].includes(report.syncOutcome)) {
+            const gaps = report.gapFloors;
+            setNotice(`仍有 ${gaps.length} 条回复待补（#${gaps.slice(0,6).join('、#')}${gaps.length > 6 ? '…' : ''}）${transamGapBreakdown(report)}`, 'warn');
+        } else if (report?.syncOutcome === 'already_covered') {
+            setNotice('✓ 实时图谱已全覆盖，无需重复抽取', 'ok');
+        } else if (report?.syncOutcome === 'synced') {
+            setNotice(report.noFactsUnits
+                ? `✓ 三红缺口已补齐${transamRetainedSummary(report)}`
+                : '✓ 三红缺口已补齐并完成交接', 'ok');
+        } else if (report?.syncOutcome === 'unverified') {
+            setNotice(report.units ? '归档尚未全部核验，请检查待补或过期的来源' : '总结书暂无可核验的归档，未完成交接', 'warn');
+        } else if (report?.syncOutcome === 'busy') {
+            setNotice('三红大总结正在运行，本次未同步', 'warn');
+        } else if (report?.syncOutcome === 'aborted') {
+            setNotice('三红大总结同步已停止', 'warn');
+        } else {
+            setNotice('三红大总结未执行同步', 'warn');
+        }
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'releaseBlockingFloors') {
+        if (!await confirmChange('释放隐藏楼层？', '释放由哈罗隐藏但阻塞三红大总结的楼层？不会影响已被三红归档隐藏的楼层。', '释放楼层', {danger:false})) return ACTION_HANDLED;
+        const res = await actions.releaseBlockingHaroHiddenFloors?.();
+        setNotice(res?.message || '✓ 已释放阻塞楼层', 'ok');
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'dismissPendingSync') {
+        actions.dismissPendingSync?.();
+        return ACTION_HANDLED;
+    }
+    if (action === 'dismissInvalidated') {
+        actions.dismissInvalidatedBatches?.();
+        return ACTION_HANDLED;
+    }
+    if (action === 'auditMemory') {
+        const report = actions.auditMemory();
+        const curPanel = root();
+        auditReportChatId = actions?.getState?.()?.inspector?.chatId || '';
+        syncAuditOutputs(curPanel, report);
+        const conflicts = Array.isArray(report?.conflicts) ? report.conflicts.length : 0;
+        const evolutions = Array.isArray(report?.stateEvolutions) ? report.stateEvolutions.length : 0;
+        const dupes = Array.isArray(report?.duplicates) ? report.duplicates.length : 0;
+        const { suspected, structural } = auditIssueCounts(report);
+        const noticeParts = [`冲突 ${conflicts} 项`, `重复 ${dupes} 项`];
+        if (suspected > 0) noticeParts.push(`疑似重复 ${suspected} 项`);
+        if (evolutions > 0) noticeParts.push(`演进未串链 ${evolutions} 项`);
+        if (structural > 0) noticeParts.push(`结构异常 ${structural} 项`);
+        const hasWarn = Boolean(conflicts || dupes || evolutions || structural || suspected);
+        const ovCard = curPanel?.querySelector('[data-state="overviewAuditCard"]');
+        if (activeTab === 'overview' && ovCard) {
+            ovCard.hidden = false;
+            setNotice(`✓ 体检完成：${noticeParts.join(' · ')}`, hasWarn ? 'warn' : 'ok');
+            try { ovCard.scrollIntoView?.({ block: 'nearest' }); } catch { /* ignore */ }
+            return ACTION_HANDLED;
+        }
+        // 第三轮#11 兜底：若当前页面无原地体检容器（或从非总览页触发），切到设置页报告处并滚动可见
+        if (activeTab !== 'settings') switchTab('settings');
+        setNotice(`✓ 体检完成：${noticeParts.join(' · ')}`, hasWarn ? 'warn' : 'ok');
+        const scrollTarget = curPanel?.querySelector('[data-tabpanel="settings"] [data-state="auditVisual"]')
+            || curPanel?.querySelector('[data-state="auditVisual"]')
+            || curPanel?.querySelector('[data-state="auditReport"]');
+        try { scrollTarget?.scrollIntoView?.({ block: 'nearest' }); } catch { /* ignore */ }
+        return ACTION_HANDLED;
+    }
+    if (action === 'closeOverviewAudit') {
+        const ovCard = root()?.querySelector('[data-state="overviewAuditCard"]');
+        if (ovCard) ovCard.hidden = true;
+        return ACTION_HANDLED;
+    }
+    if (action === 'resolveAuditDup') {
+        const keepId = button.dataset.keepId || '';
+        const dropId = button.dataset.dropId || '';
+        if (keepId && dropId && typeof actions?.resolveAuditDuplicate === 'function') {
+            const ok = await actions.resolveAuditDuplicate(keepId, dropId);
+            if (!ok) {
+                setNotice('未能执行去重：记忆任务运行中、聊天已切换或该条目已处理', 'warn');
+                return ACTION_HANDLED;
+            }
+            const curPanel = root();
+            const report = actions.auditMemory?.();
+            if (report) syncAuditOutputs(curPanel, report);
+            setNotice('✓ 已去重合并重复记忆', 'ok');
+            refreshMemoryPanel();
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'resolveAuditConflict') {
+        const newerId = button.dataset.newerId || '';
+        const olderId = button.dataset.olderId || '';
+        if (newerId && olderId && typeof actions?.resolveAuditConflict === 'function') {
+            const ok = await actions.resolveAuditConflict(newerId, olderId);
+            if (!ok) {
+                setNotice('未能消解冲突：记忆任务运行中、聊天已切换或已存在覆盖关系', 'warn');
+                return ACTION_HANDLED;
+            }
+            const curPanel = root();
+            const report = actions.auditMemory?.();
+            if (report) syncAuditOutputs(curPanel, report);
+            setNotice('✓ 已消解状态冲突（保留较新状态覆盖旧状态）', 'ok');
+            refreshMemoryPanel();
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'chainAuditEvolution') {
+        let factIds = [];
+        try { factIds = JSON.parse(button.dataset.factIds || '[]'); } catch { factIds = []; }
+        if (factIds.length >= 2 && typeof actions?.chainStateEvolution === 'function') {
+            const res = await actions.chainStateEvolution(factIds);
+            if (!res?.ok) {
+                setNotice('未能串链：记忆任务运行中、聊天已切换或该组状态已串链', 'warn');
+                return ACTION_HANDLED;
+            }
+            const curPanel = root();
+            const report = actions.auditMemory?.();
+            if (report) syncAuditOutputs(curPanel, report);
+            setNotice(`✓ 已按时间顺序串链 ${res.linkedCount} 处历史状态（各角色知情时间差保留）`, 'ok');
+            refreshMemoryPanel();
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'chainAllAuditEvolutions') {
+        if (typeof actions?.chainAllStateEvolutions === 'function') {
+            const res = await actions.chainAllStateEvolutions();
+            if (!res?.ok) {
+                setNotice('未能串链：记忆任务运行中、聊天已切换或当前无待串链演进', 'warn');
+                return ACTION_HANDLED;
+            }
+            const curPanel = root();
+            const report = actions.auditMemory?.();
+            if (report) syncAuditOutputs(curPanel, report);
+            setNotice(`✓ 已一键串链 ${res.groupCount || 0} 组共 ${res.linkedCount} 处历史状态演进`, 'ok');
+            refreshMemoryPanel();
+        }
+        return ACTION_HANDLED;
+    }
+    return null;
+}
+
+async function handleApiAndBackfillAction({ action, button, panel }) {
+    if (action === 'toggleApiCard') {
+        const kind = button.dataset.kind;
+        if (apiKinds.includes(kind)) {
+            apiExpandedState[kind] = !apiExpandedState[kind];
+            const sec = panel?.querySelector(`[data-api="${kind}"]`);
+            if (sec) setApiCardExpanded(sec, apiExpandedState[kind]);
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'vault-unlock' || action.startsWith('provider-')) {
+        const kind=button.dataset.kind, section=root()?.querySelector(`[data-api="${kind}"]`);
+        if(!section) return ACTION_HANDLED;
+        const field=k=>section.querySelector(`[data-field="${k}"]`);
+        if(apiDirty[kind]) throw Error('请先保存当前接口设置');
+        button.disabled=true;
+        try {
+            if(action==='vault-unlock') {
+                await actions.unlockProviderKey(kind,field('vaultPassphrase')?.value || '');
+                setNotice('✓ 密钥已解锁','ok');
+            } else {
+                const op=action.slice('provider-'.length);
+                const name=op==='save' ? (field('providerName')?.value || '') : (field('savedProvider')?.value || '');
+                if (op === 'delete' && name) {
+                    const label = kind === 'vector' ? '向量' : kind === 'analysis' ? '记忆分析' : '建图与回填';
+                    if (!await confirmChange('删除配置档？', `将删除${label}配置档「${name}」及其密钥副本。当前使用的接口和其他配置档会保留。`, '删除配置档')) return ACTION_HANDLED;
+                    if (field('savedProvider')?.value !== name || apiDirty[kind]) throw Error('接口选择已变化，请重新核对。');
+                }
+                const state=await actions.manageProviderProfile(kind,op,name);
+                const select=field('savedProvider');
+                if(select) select.innerHTML='<option value="">选择配置档</option>'+state.providerProfiles.filter(p=>p.kind===kind).map(p=>`<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)}</option>`).join('');
+                if(op==='load') {
+                    const cfg=state[kind+'Api'];
+                    for(const key of ['mode','baseUrl','model','apiFormat','customSystemPrefix','maxOutputTokens']) if(field(key)) field(key).value=cfg[key] || (key==='apiFormat'?'auto':'');
+                    if (field('disableThinking')) {
+                        field('twinTailMode').value = cfg.twinTailMode || 'auto';
+                        field('disableThinking').checked = cfg.disableThinking === true;
+                        field('thinkingLevel').value = cfg.thinkingLevel || 'default';
+                    }
+                    if (field('stream')) field('stream').checked = cfg.stream === true;
+                    for(const [key,val] of [['rememberDirect', rememberDirectChecked(cfg)],['clearKey',false]]) if(field(key)) field(key).checked=Boolean(val);
+                    if(field('apiKey')) field('apiKey').value='';
+                    updateApiVisibility(section, cfg.thinkingParam || 'auto');
+                }
+                setNotice('✓ 配置档操作成功','ok');
+            }
+        } finally { if(field('vaultPassphrase')) field('vaultPassphrase').value=''; button.disabled=false; }
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'importTransamSubApi') {
+        const cfg = actions?.getTransAmSummaryApi?.() || actions?.getState?.()?.transamSubApi || null;
+        if (!cfg) {
+            setNotice('未检测到三红大总结副 API 配置', 'warn');
+            return ACTION_HANDLED;
+        }
+        const kind = button.dataset.kind;
+        const section = button.closest('.egm-api');
+        if (!section) return ACTION_HANDLED;
+        const field = k => section.querySelector(`[data-field="${k}"]`);
+        if (field('mode')) field('mode').value = 'openai-compatible';
+        if (field('apiFormat')) field('apiFormat').value = cfg.apiFormat || 'auto';
+        if (field('baseUrl')) field('baseUrl').value = cfg.baseUrl || '';
+        if (field('model')) field('model').value = cfg.model || '';
+        // An imported endpoint may use a different provider dialect.
+        updateThinkingOptions(section, 'auto');
+        // 无论导入配置是否带 Key，都必须覆写表单输入框，避免残留上一服务商草稿凭证
+        if (field('apiKey')) field('apiKey').value = cfg.apiKey || '';
+        // Respect the user's persistence choice. A keyless import must
+        // not inherit the current or older session key for the same URL.
+        if (field('clearKey')) field('clearKey').checked = !cfg.apiKey;
+        if (cfg.apiKey) importedApiBindings.set(section, {baseUrl:cfg.baseUrl, apiFormat:cfg.apiFormat || 'auto'});
+        else importedApiBindings.delete(section);
+        updateApiVisibility(section);
+        apiExpandedState[kind] = true;
+        setApiCardExpanded(section, true);
+        apiDirty[kind] = true;
+        const keyHint = !cfg.apiKey ? '未提供密钥，已勾选清除当前密钥' :
+            (field('rememberDirect')?.checked ? '密钥将以明文永久保存' : '密钥仅在当前会话使用');
+        setNotice(`✓ 已读取三红副 API。${keyHint}，请核对后点击「保存接口设置」。`, 'ok', 5000);
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'openExtractRules') {
+        switchTab('backfill');
+        const rules = panel.querySelector('[data-fold="extractRules"]');
+        if (rules) {
+            rules.open = true;
+            rules.querySelector('summary')?.focus?.({ preventScroll: true });
+            rules.scrollIntoView?.({ block: 'start' });
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'gotoBackfill') {
+        switchTab('backfill');
+        return ACTION_HANDLED;
+    }
+    if (action === 'previewBackfill') {
+        await previewBackfill(panel);
+        return ACTION_HANDLED;
+    }
+    if (action === 'start') {
+        syncBackfillPreview(panel, actions.getState(), true);
+        await actions.start(root().querySelector('[name="egm-mode"]:checked')?.value || 'gap');
+        return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'stop') {
+        await actions.stop();
+        return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'reindex') {
+        await actions.reindex();
+        return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'save') {
+        button.disabled = true;
+        const prevLabel = button.textContent;
+        button.textContent = '保存中…';
+        try {
+            await saveApisFromPanel('✓ 接口设置已保存', button.dataset.kind || null);
+        } finally {
+            if (button.isConnected) {
+                button.disabled = false;
+                button.textContent = prevLabel;
+            }
+        }
+        return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'fetch-models') {
+        const kind = button.dataset.kind;
+        const section = root()?.querySelector(`[data-api="${kind}"]`);
+        const statusNode = section?.querySelector('[data-state="models-status"]');
+        const selectNode = section?.querySelector('[data-field="fetchedModel"]');
+        const modelInput = section?.querySelector('[data-field="model"]');
+        if (!actions?.fetchModels) throw new Error('当前版本暂不支持拉取模型列表');
+        button.disabled = true;
+        const prevLabel = button.textContent;
+        button.textContent = '拉取中…';
+        if (statusNode) {
+            statusNode.textContent = '正在拉取模型列表…';
+            statusNode.dataset.kind = 'muted';
+        }
+        try {
+            const res = await actions.fetchModels(kind, draft(kind));
+            const models = Array.isArray(res?.models)
+                ? res.models
+                : (Array.isArray(res?.ids) ? res.ids.map(id => ({ id, label: id })) : []);
+            const fmtLabel = res?.format === 'google' ? 'Google 原生' : 'OpenAI 兼容';
+            if (selectNode?.isConnected) {
+                if (models.length) {
+                    const currentVal = String(modelInput?.value || '').trim();
+                    const placeholderOpt = `<option value="">选择已拉取的模型（共 ${models.length} 个）…</option>`;
+                    const opts = models.map(m => `<option value="${escapeHtml(m.id)}" ${m.id === currentVal ? 'selected' : ''}>${escapeHtml(m.label || m.id)}</option>`).join('');
+                    selectNode.innerHTML = placeholderOpt + opts;
+                    selectNode.hidden = false;
+                } else {
+                    selectNode.innerHTML = '';
+                    selectNode.hidden = true;
+                }
+            }
+            if (statusNode?.isConnected) {
+                statusNode.textContent = models.length
+                    ? `✓ 已拉取 ${models.length} 个模型（${fmtLabel}）`
+                    : `未返回可用模型（${fmtLabel}），请手动填写模型名`;
+                statusNode.dataset.kind = models.length ? 'ok' : 'warn';
+            }
+        } catch (error) {
+            if (statusNode?.isConnected) {
+                statusNode.textContent = error?.message || String(error);
+                statusNode.dataset.kind = 'error';
+            }
+        } finally {
+            if (button.isConnected) {
+                button.disabled = false;
+                button.textContent = prevLabel;
+            }
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'savePrompt' || action === 'resetPrompt' || action === 'copyPrompt') {
+        const key = button.dataset.promptKey;
+        if (!key) return ACTION_HANDLED;
+        const textarea = root()?.querySelector(`[data-prompt-editor="${key}"]`);
+        if (action === 'copyPrompt') {
+            const text = textarea ? textarea.value : '';
+            if (!text) { setNotice('提示词为空', 'warn'); return ACTION_HANDLED; }
+            try {
+                if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+                else throw Error('当前环境不支持剪贴板 API');
+                setNotice('✓ 提示词已复制', 'ok');
+            } catch (err) {
+                setNotice(err?.message || '复制失败，请手动全选复制', 'warn');
+            }
+            return ACTION_HANDLED;
+        }
+        if (!actions?.savePrompt) { setNotice('当前版本不支持保存自定义提示词', 'warn'); return ACTION_HANDLED; }
+        button.disabled = true;
+        try {
+            if (action === 'resetPrompt') {
+                await actions.resetPrompt(key);
+                promptDrafts.delete(key);
+                setNotice('✓ 已恢复默认提示词', 'ok');
+            } else {
+                const value = textarea ? textarea.value : '';
+                const res = await actions.savePrompt(key, value);
+                promptDrafts.delete(key);
+                setNotice(res?.isCustom ? '✓ 自定义提示词已保存并生效' : '✓ 内容与默认一致，已切回默认提示词', 'ok');
+            }
+            refreshMemoryPanel();
+        } finally {
+            if (button.isConnected) button.disabled = false;
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'test' || action==='vectorLoad') {
+        const kind = button.dataset.kind;
+        const resultNode = root()?.querySelector(`[data-api-result="${kind}"]`);
+        button.disabled = true;
+        button.textContent = '测试中…';
+        if (resultNode) resultNode.textContent = '';
+        try {
+            const result = await actions.testApi(kind, draft(kind), action==='vectorLoad');
+            if (resultNode?.isConnected) resultNode.textContent = typeof result === 'string' ? result : (result?.message || '连接成功');
+        } catch (error) {
+            if (resultNode?.isConnected) resultNode.textContent = error?.message || String(error);
+        } finally {
+            if (button.isConnected) {
+                button.disabled = false;
+                button.textContent = action==='vectorLoad'?'模拟召回':'测试连接';
+                updateApiVisibility(button.closest('.egm-api'));
+            }
+        }
+        return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'bindLegacyProbe' || action === 'bindLegacyForce') {
+        if (!actions?.bindLegacyVectors) throw new Error('当前版本暂不支持旧向量认领');
+        const force = action === 'bindLegacyForce';
+        if (apiDirty.vector) { setNotice('请先保存向量接口设置。','warn'); return ACTION_HANDLED; }
+        const state = actions.getState();
+        if (force && !await confirmChange('直接沿用旧向量？',
+            `将为当前聊天中维度匹配的旧向量绑定「${state.vectorApi?.model || '当前模型'}」。维度未知时会发送固定测试文本。跳过相似度校验可能导致召回错位，请仅在确认原模型相同时沿用。`,
+            '确认沿用',{danger:true})) return ACTION_HANDLED;
+        button.disabled = true;
+        try {
+            const res = await actions.bindLegacyVectors({force,confirmed:force,revision:state.vectorRevision});
+            const kind = res?.noticeKind || (res?.ok ? 'ok' : (res?.status === 'mismatch' ? 'warn' : (res?.status === 'error' ? 'error' : 'muted')));
+            setNotice(res?.message || (force ? '已直接沿用当前向量空间。' : '已完成旧向量探针校验。'), kind);
+        } finally {
+            if (button.isConnected) button.disabled = false;
+        }
+        return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'recoverPreview') {
+        const preview=confirmedPreviewActions.get(button);
+        if (!preview?.recover || preview.floor!==root()?.querySelector('[data-preview-field="floor"]')?.value) return ACTION_HANDLED;
+        if (!await confirmChange('仅补提这段候选正文？','确认候选不含计划或私密内容后，将通过建图接口补提本楼。原聊天不变。','补提此楼',{quote:preview.candidate,danger:false})) return ACTION_HANDLED;
+        if (!button.isConnected || confirmedPreviewActions.get(button)!==preview) return ACTION_HANDLED;
+        const result=await preview.recover();
+        if (button.isConnected && confirmedPreviewActions.get(button)===preview && result?.succeeded) {
+            updateFloorPreviewDom(root(),await actions.previewFloor(Number(preview.floor)));
+        }
+        if (result?.succeeded) setNotice(result.completed?'本楼已补提，请核对知情记录':'没有新增可核实记录','info');
+        else setNotice('未完成补提，请查看回填进度','warn');
+        return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'previewFloor') {
+        const panelNode = root();
+        const floorInput = panelNode?.querySelector('[data-preview-field="floor"]');
+        const floorNum = Number(floorInput?.value) || 0;
+        const currentFilter = {
+            includeTags: (panelNode?.querySelector('[data-tabpanel="backfill"] [data-config-field="includeTags"]') || panelNode?.querySelector('[data-config-field="includeTags"]'))?.value || '',
+            includeRegex: panelNode?.querySelector('[data-config-field="includeRegex"]')?.value || '',
+            excludeTags: (panelNode?.querySelector('[data-tabpanel="backfill"] [data-config-field="excludeTags"]') || panelNode?.querySelector('[data-config-field="excludeTags"]'))?.value || '',
+            excludeRegex: panelNode?.querySelector('[data-config-field="excludeRegex"]')?.value || '',
+        };
+        if (actions?.previewFloor) {
+            button.disabled = true;
+            const prevLabel = button.textContent;
+            button.textContent = '预览中…';
+            try {
+                const res = await actions.previewFloor(floorNum, currentFilter);
+                updateFloorPreviewDom(panelNode, res);
+            } finally {
+                if (button.isConnected) {
+                    button.disabled = false;
+                    button.textContent = prevLabel;
+                }
+            }
+        }
+        return ACTION_NEEDS_REFRESH;
+    }
+    return null;
+}
+
+const PANEL_ACTION_GROUPS = [
+    ['system', handleSystemAndBackupAction, [
+        'storySource', 'extensionUpdate', 'reviewSnapshots', 'compareSnapshots', 'exportSnapshot',
+        'restoreSnapshot', 'stepConfig', 'savePreferences', 'openTransamHistory', 'toggleQuickTheme',
+        'closeQuickTheme', 'setUiTheme', 'toggleBackground', 'checkRegex', 'repairRegex',
+        'exportUpgradeCopy', 'exportCompact', 'importFile', 'unhidePluginFloors', 'clearChat'
+    ]],
+    ['memories', handleNpcProfileAndRoleAction, [
+        'toggleAddNpc', 'toggleAddFact', 'saveNpcProfile', 'unlockField', 'seedNpcProfileFromLore',
+        'selectPersona', 'editRelation', 'addRelation', 'saveNpcRelation', 'deleteNpcRelation',
+        'cancelRelation', 'addCommitment', 'editCommitment', 'cancelCommitment', 'saveCommitment',
+        'resolveCommitment', 'consolidateNpcChapters', 'deleteNpcChapter', 'addManualFact',
+        'memoryPage', 'editFact', 'cancelEditFact', 'collapseEditFact', 'saveEditFact',
+        'openFollowups', 'backFromFollowups', 'toggleNpcManage', 'addNpc', 'archiveNpc', 'restoreNpc',
+        'deleteNpc', 'selectNpc', 'acceptAliasCandidate', 'rejectAliasCandidate', 'mergeNpc',
+        'clearMemorySearch', 'setFilter', 'saveNpcMeta', 'toggleFactCore', 'revokeFact',
+        'deleteFact', 'repairNpc', 'stopNpcRepair'
+    ]],
+    ['matrix', handleMatrixPanelAction, [
+        'openRoleChart', 'showRelations', 'showKnowledge', 'gotoMatrix', 'refreshMatrix',
+        'setMatrixView', 'closeMatrixDetail', 'toggleNarratorBackground', 'matrixFactInfo',
+        'matrixCell', 'openMatrixGrant', 'matrixGrant', 'matrixRevoke', 'matrixForget',
+        'saveMatrixBelief'
+    ]],
+    ['logs', handleLogsAndJudgeAction, [
+        'applyLogFeedback', 'runPlayground', 'toggleLogMore', 'showFlow', 'retrySilentFailures',
+        'retryFilteredFloor', 'filterFlow', 'copyFlow', 'copyApiDiagnostic', 'copyWriteAudit',
+        'logPage', 'setLogFilter', 'judgeLog', 'judgePendingLogs', 'stopJudgeLogs', 'refreshLogs',
+        'clearLogs', 'exportRatedLogs', 'exportAllLogs'
+    ]],
+    ['transamAudit', handleTransamAndAuditAction, [
+        'upgradeTransamHistory', 'inspectTransam', 'syncTransam', 'releaseBlockingFloors',
+        'dismissPendingSync', 'dismissInvalidated', 'auditMemory', 'closeOverviewAudit',
+        'resolveAuditDup', 'resolveAuditConflict', 'chainAuditEvolution', 'chainAllAuditEvolutions'
+    ]],
+    ['apiBackfill', handleApiAndBackfillAction, [
+        'toggleApiCard', 'vault-unlock', 'importTransamSubApi', 'openExtractRules', 'gotoBackfill',
+        'previewBackfill', 'start', 'stop', 'reindex', 'save', 'fetch-models', 'savePrompt',
+        'resetPrompt', 'copyPrompt', 'test', 'vectorLoad', 'bindLegacyProbe', 'bindLegacyForce',
+        'recoverPreview', 'previewFloor'
+    ]],
+];
+
+const PANEL_ACTION_REGISTRY = new Map();
+for (const [, handler, names] of PANEL_ACTION_GROUPS) {
+    for (const name of names) PANEL_ACTION_REGISTRY.set(name, handler);
+}
+
+function resolvePanelActionHandler(action) {
+    if (!action) return null;
+    if (PANEL_ACTION_REGISTRY.has(action)) return PANEL_ACTION_REGISTRY.get(action);
+    if (action.startsWith('matrix')) return handleMatrixPanelAction;
+    if (action.startsWith('provider-')) return handleApiAndBackfillAction;
+    return null;
+}
+
 async function handleClick(event) {
     const panel = root();
     if (panel) {
@@ -3840,1197 +5409,8 @@ async function handleClick(event) {
         return;
     }
     try {
-        if (action === 'storySource') {
-            const inspector=memoryState?.inspector;
-            const card=button.closest('[data-wb="npcProfileCard"]');
-            const editor=card && profileEditors.get(card);
-            if (!inspector || (card && (editor?.npcId!==selectedNpcId ||
-                editor?.timeline?.revision!==inspector.graphVersion))) {
-                refreshMemoryPanel();
-                setNotice('当前人物或楼层已变化，请重新查看。','warn');
-            } else showSource(button,actions);
-            return;
-        }
-        if (action === 'extensionUpdate') {
-            await updateVersion(panel, true);
-            return;
-        }
-        if (action==='reviewSnapshots') {
-            switchTab('settings');
-            panel.querySelector('[data-state="snapshotReview"]')?.scrollIntoView?.({block:'start'});
-            return;
-        }
-        if (action==='compareSnapshots') {
-            const samples=panel.querySelector('[data-state="snapshotSamples"]');
-            if (!samples) return;
-            const open=samples.hidden;
-            samples.innerHTML=open ? actions.snapshotExamples(button.dataset.token).map(row=>
-                `<div><b>${escapeHtml(row.path)}</b><p>本机 · ${escapeHtml(row.local)}</p><p>酒馆 · ${escapeHtml(row.backend)}</p></div>`
-            ).join('')+'<small>此处只预览前 6 处差异，每项最多 160 字。完整记录请分别导出。</small>' : '';
-            samples.hidden=!open;
-            button.textContent=open?'收起差异':'查看差异 · 含私密信息';
-            return;
-        }
-        if (action==='exportSnapshot') {
-            const {side,token,revision}=button.dataset;
-            const file=await actions.exportSnapshotSide(side,token,revision==null?null:Number(revision));
-            triggerJsonDownload(file.filename,file.json);
-            setNotice('已请求导出'+(side==='local'?'本机':'酒馆')+'副本，请妥善保管。','ok');
-            return;
-        }
-        if (action==='restoreSnapshot') {
-            const {side,token}=button.dataset;
-            const label=side==='local'?'本机':'酒馆';
-            if (!await confirmChange('采用'+label+'版记忆？','将保留两份修复前副本，再用'+label+'版更新当前聊天的记忆。另一份中的独有改动不会合并。','确认采用'+label+'版')) return;
-            button.disabled=true;
-            try {
-                await actions.restoreSnapshotSide(side,token);
-                setNotice('已采用'+label+'版，原件可在「数据备份与重置」导出。','ok');
-            } finally {
-                if (button.isConnected) button.disabled=false;
-                refreshMemoryPanel();
-            }
-            return;
-        }
-        if (action === 'stepConfig') {
-            const stepper = button.closest('.egm-stepper');
-            const input = stepper?.querySelector('input');
-            if (!input || button.disabled || input.disabled) return;
-            const delta = Number(button.dataset.step) * Number(input.getAttribute('step'));
-            const next = Math.round(Number(input.value)) + delta;
-            input.value = String(Math.max(Number(input.getAttribute('min')), Math.min(Number(input.getAttribute('max')), next)));
-            syncConfigStepper(stepper);
-            await saveSettingsFromPanel(input);
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'savePreferences') {
-            await saveSettingsFromPanel();
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'openTransamHistory') {
-            if (isApiDirty()) {
-                setNotice('请先保存接口设置，再前往三红。', 'warn');
-                return;
-            }
-            const opened = await actions.openTransamHistory?.();
-            if (opened) popup?.complete(0);
-            else {
-                refreshMemoryPanel();
-                setNotice('未能打开三红。请在三红控制台的「前端与模块」中找到「本轮存档」。', 'warn');
-            }
-            return;
-        }
-        if (action === 'toggleQuickTheme' || action === 'closeQuickTheme') {
-            showThemePicker(panel,action === 'toggleQuickTheme' && !quickThemeOpen);
-            return;
-        }
-        if (action === 'setUiTheme') {
-            const nextTheme = button.dataset.uiTheme || 'auto';
-            if (!VALID_UI_THEMES.has(nextTheme)) return;
-            fallbackUiTheme = nextTheme;
-            showThemePicker(panel,false);
-            if (panel) panel.dataset.uiTheme = nextTheme;
-            await actions?.saveConfig?.({ uiTheme: nextTheme });
-            setNotice(`✓ 已切换主题：${themeLabelById(nextTheme)}`, 'ok');
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'toggleAddNpc') {
-            addNpcOpen = !addNpcOpen;
-            const mgmt = panel?.querySelector('[data-wb="npcManagement"]');
-            if (mgmt) mgmt.dataset.open = addNpcOpen ? 'true' : 'false';
-            if (addNpcOpen) panel?.querySelector('[data-wb="newNpcName"]')?.focus?.();
-            return;
-        }
-        if (action === 'toggleAddFact') {
-            addFactOpen = !addFactOpen;
-            const drawer = panel?.querySelector('[data-wb="addFactDrawer"]');
-            if (drawer) drawer.hidden = !addFactOpen;
-            if (addFactOpen) drawer?.querySelector('[data-add-fact="content"]')?.focus?.();
-            return;
-        }
-        if (action === 'saveNpcProfile') {
-            if (!selectedNpcId || typeof actions?.saveNpcProfile !== 'function') return;
-            const targetNpc = selectedNpcId;
-            const card = panel.querySelector('[data-wb="npcProfileCard"]');
-            const editor = profileEditors.get(card);
-            if (!editor) return;
-            const key = editor.key;
-            const patch = readProfileEdits(card, editor);
-            const fields = Object.keys(patch);
-            const metaFields = Object.keys(editor.metaPatch || {});
-            if (!fields.length && !metaFields.length) {
-                setNotice('档案没有变化', 'muted');
-                return;
-            }
-            const all = editor.scope.value === 'all';
-            if (fields.length && all && !await confirmChange('修正全部历史？', `将「${targetNpc}」的${fields.map(f => profileLabels[f]).join('、')}修正到全部历史？这些字段原来的分楼记录将被移除。`, '修正历史')) return;
-            const draft = editor.drafts.get(key);
-            if (fields.length) {
-                const model = editor.timeline;
-                if (model) patch.__profileEdit = {
-                    chatId: model.chatId, npcId: targetNpc, floor: model.floor, stamp: model.stamp, swipe: model.swipe,
-                    scope: all ? 'all' : 'current', structured:editor.structured,
-                    before: Object.fromEntries(fields.map(f => [f, editor.profile[f] || '']))
-                };
-                const ok = await actions.saveNpcProfile(targetNpc, patch);
-                if (!ok) {
-                    setNotice('档案、聊天或楼层已变化，或记忆任务正在运行。草稿已保留，请核对后再保存。', 'warn');
-                    return;
-                }
-                if (editor.drafts.get(key) === draft && draft?.patch) {
-                    draft.patch = {};
-                    if (!metaFields.length) editor.drafts.delete(key);
-                }
-            }
-            if (metaFields.length) {
-                const metaOk = typeof actions?.saveNpcMeta === 'function' ? await saveNpcMetaFromPanel({ silent: true }) : false;
-                if (!metaOk) {
-                    setNotice(fields.length
-                        ? '档案字段已保存，但小名/外号或角色专长未能保存。草稿已保留，请核对后再保存。'
-                        : '档案、聊天或楼层已变化，或记忆任务正在运行。草稿已保留，请核对后再保存。', 'warn');
-                    if (fields.length) refreshMemoryPanel();
-                    return;
-                }
-                if (editor.drafts.get(key) === draft) editor.drafts.delete(key);
-            }
-            setNotice(fields.length
-                ? `✓ 已保存「${targetNpc}」的档案 · ${all ? '已修正全部历史' : '从本楼起生效'}`
-                : `✓ 已保存「${targetNpc}」的档案`, 'ok');
-            refreshMemoryPanel();
-            return;
-        }
         if (['seedNpcProfileFromLore','consolidateNpcChapters','judgeLog','judgePendingLogs'].includes(action) && analysisApiDirty()) {
             setNotice('请先保存记忆分析所用的接口设置', 'warn');
-            return;
-        }
-        if (action === 'unlockField') {
-            if (await actions.allowProfileUpdate?.(selectedNpcId,button.dataset.field)) {
-                setNotice('已恢复该字段的自动更新，当前值保留','ok');
-                refreshMemoryPanel();
-            }
-            return;
-        }
-        if (action === 'seedNpcProfileFromLore') {
-            if (!selectedNpcId || typeof actions?.seedNpcProfileFromLore !== 'function') return;
-            const targetNpc = selectedNpcId;
-            button.disabled = true;
-            const prevText = button.textContent;
-            button.textContent = '对齐中…';
-            try {
-                const res = await actions.seedNpcProfileFromLore(targetNpc);
-                if (!res?.ok) {
-                    setNotice(res?.reason === 'no_lore_match' ? `未在角色附带世界书中找到「${targetNpc}」的对应条目` : '未能对齐世界书档案', 'warn');
-                } else if (res.preservedFields?.length) {
-                    const fields = res.preservedFields.map(key => profileLabels[key]).join('、');
-                    setNotice(`「${targetNpc}」已核对世界书，保留了档案中的${fields}`, 'ok');
-                } else if (res.changed) {
-                    setNotice(`✓ 已从 ${res.matchedCount || 1} 条世界书同步「${targetNpc}」的档案`, 'ok');
-                } else {
-                    setNotice(`「${targetNpc}」的固有档案已是最新`, 'muted');
-                }
-            } finally {
-                if (button.isConnected) {
-                    button.disabled = false;
-                    button.textContent = prevText;
-                }
-            }
-            refreshMemoryPanel();
-            return;
-        }
-        if (action==='selectPersona') {
-            const state=memoryState || actions.getState();
-            const id=state?.inspector?.persona?.id;
-            if (!id) return;
-            const changed=id!==selectedNpcId;
-            selectPanelRole(id);
-            renderWorkbench(state);
-            if (changed && typeof playPanelMotion==='function') playPanelMotion(panel,'role');
-            return;
-        }
-        if (action === 'editRelation' || action === 'addRelation') {
-            const from = button.dataset.from;
-            if (from && from === selectedNpcId) openRelationEditor(from, button.dataset.target);
-            return;
-        }
-        if (action === 'saveNpcRelation' || action === 'deleteNpcRelation') {
-            await submitRelation(action === 'deleteNpcRelation');
-            return;
-        }
-        if (action === 'cancelRelation') {
-            closeRelationEditor();
-            return;
-        }
-        if (action === 'openRoleChart' || action === 'showRelations' || action === 'showKnowledge') {
-            matrixSection = action === 'showKnowledge' ? 'knowledge' : 'relations';
-            closeMatrixDetail({keepEditor: true});
-            if (action === 'openRoleChart') {
-                relationFocusId = button.dataset.focusId || actions.getState().inspector?.persona?.id || '';
-                relationFloor = null;
-                switchTab('matrix');
-            } else {
-                renderMatrixTab();
-            }
-            return;
-        }
-        if (action === 'addCommitment' || action === 'editCommitment') {
-            if (action === 'addCommitment' || button.dataset.owner === selectedNpcId) {
-                openCommitmentEditor(button.dataset.cmtId);
-            }
-            return;
-        }
-        if (action === 'cancelCommitment') {
-            closeCommitmentEditor();
-            return;
-        }
-        if (action === 'saveCommitment') {
-            await submitCommitment();
-            return;
-        }
-        if (action === 'resolveCommitment') {
-            const {cmtId, status, owner} = button.dataset;
-            if (!cmtId || button.disabled || owner !== selectedNpcId) return;
-            const chatId = roleChat;
-            button.disabled = true;
-            try {
-                const saved = await actions.resolveCommitment(cmtId, status, {}, owner);
-                if (chatId !== roleChat || owner !== selectedNpcId) return;
-                if (!saved) return setNotice('约定未更新，请检查聊天和当前楼层。', 'warn');
-                roleDetails.clear();
-                refreshMemoryPanel();
-                if (status === 'fulfilled') showFulfilledCommitment(cmtId, owner);
-                setNotice(status === 'fulfilled' ? '已标记兑现。' : '已重新打开约定。', 'ok');
-            } finally {
-                button.disabled = false;
-            }
-            return;
-        }
-        if (action === 'consolidateNpcChapters') {
-            if (!selectedNpcId || typeof actions?.consolidateNpcChapters !== 'function') return;
-            button.disabled = true;
-            const prevText = button.textContent;
-            button.textContent = '结晶中…';
-            try {
-                const res = await actions.consolidateNpcChapters(selectedNpcId);
-                if (res?.createdCount > 0) {
-                    setNotice(`✓ 已为「${selectedNpcId}」凝聚 ${res.createdCount} 个主观阶段章节`, 'ok');
-                } else {
-                    setNotice(res?.message || `「${selectedNpcId}」暂无需结晶的早期记忆`, 'muted');
-                }
-            } finally {
-                if (button.isConnected) {
-                    button.disabled = false;
-                    button.textContent = prevText;
-                }
-            }
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'deleteNpcChapter') {
-            const chapterId = button.dataset.chapterId || '';
-            if (!selectedNpcId || !chapterId || typeof actions?.deleteNpcChapter !== 'function') return;
-            const owner = selectedNpcId;
-            const quote = button.closest('.egm-cmt-row')?.querySelector('.egm-cmt-main')?.textContent?.trim();
-            if (!await confirmChange('删除阶段结晶？', `删除「${owner}」的这条阶段结晶？原始记忆和其他角色的章节都会保留。`, '删除结晶', {quote})) return;
-            const deleted = await actions.deleteNpcChapter(owner, chapterId);
-            setNotice(deleted ? '已删除该阶段结晶' : '未删除，请核对当前聊天和章节。', deleted ? 'muted' : 'warn');
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'applyLogFeedback') {
-            const logId = button.dataset.logId || '';
-            if (!logId || typeof actions?.applyJudgeFeedbackForLog !== 'function') return;
-            const res = await actions.applyJudgeFeedbackForLog(logId);
-            if (res?.changed) {
-                setNotice(`✓ 闭环反哺完成（学词 +${res.triggersAdded || 0} · 降噪 ${res.noiseUpdated || 0} · 恢复 ${res.hitsReset || 0}）`, 'ok');
-            } else {
-                setNotice('本条日志无可写回的新增触发词或噪声标记', 'muted');
-            }
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'runPlayground') {
-            if (typeof actions?.runRecallPlayground !== 'function') return;
-            const pgMode = panel?.querySelector('[data-pg="mode"]')?.value || 'single';
-            const pgSpeaker = panel?.querySelector('[data-pg="speaker"]')?.value || '';
-            const pgLocation = String(panel?.querySelector('[data-pg="location"]')?.value || '').trim();
-            const pgQuery = String(panel?.querySelector('[data-pg="query"]')?.value || '').trim();
-            const resBox = panel?.querySelector('[data-pg="result"]');
-            if (!resBox) return;
-            const res = await actions.runRecallPlayground({
-                isSceneMode: pgMode === 'scene',
-                speaker: pgSpeaker,
-                currentLocation: pgLocation,
-                queryText: pgQuery
-            });
-            const items = Array.isArray(res?.items) ? res.items : [];
-            const woken = Array.isArray(res?.wokenCommitments) ? res.wokenCommitments : [];
-            const summaryHtml = `<div class="egm-ta-pills" style="margin-bottom:6px;">
-              <span class="egm-ta-pill is-accent">${res.isSceneMode ? `群像：${escapeHtml((res.sceneNpcs || []).join('、') || '空')}` : `单角色：${escapeHtml(res.speaker || '')}`}</span>
-              <span class="egm-ta-pill is-ok">命中 ${items.length} 条 · 预算选入 ${items.filter(it => it.emitted).length} 条</span>
-              ${woken.length ? `<span class="egm-ta-pill is-warn">${egIcon('mark')}唤醒约定 ${woken.length} 条</span>` : ''}
-              <span class="egm-ta-pill">${res.elapsedMs ?? 0} ms</span>
-            </div>`;
-            const wokenHtml = woken.length
-                ? `<div class="egm-pg-woken" data-memory-kind="promise">${woken.map(w => `<div>${egIcon('mark')}[${escapeHtml(w.npcId)}] ${escapeHtml(w.content)} <span style="opacity:.75;">（${escapeHtml((w.reasons || []).join(' / '))}）</span></div>`).join('')}</div>`
-                : '';
-            const listHtml = items.length
-                ? items.slice(0, 10).map((it, i) => {
-                    const b = it.scoreBreakdown || {};
-                    const extra = queryBoostLabels(b);
-                    if (b.learnedTriggerHit) extra.push('学词+0.12');
-                    if (b.noisePenalty > 0) extra.push(`降噪-${b.noisePenalty}`);
-                    return `<div class="egm-pg-item" data-memory-kind="${memoryKind(it)}">${recallKindBadge(it)} <span>#${i + 1} [第${it.messageId}楼 · 分${(Number(it.score) || 0).toFixed(3)}${extra.length ? ` · ${extra.join('/')}` : ''}] ${escapeHtml(it.effectiveText || '')}</span></div>`;
-                }).join('')
-                : '<div class="egm-hint-text" style="margin:4px 0;">未召回相关活跃事实。</div>';
-            resBox.hidden = false;
-            resBox.innerHTML = `${summaryHtml}${wokenHtml}<div class="egm-pg-items">${listHtml}</div><details class="egm-log-prompt-details" style="margin-top:6px;"><summary>查看实际生成的注入提示词（${(res.prompt || '').length} 字）</summary><pre class="egm-pg-pre">${escapeHtml(res.prompt || '（空，不注入）')}</pre></details>`;
-            setNotice(`✓ 沙盒模拟完成（${res.elapsedMs ?? 0} ms）`, 'ok');
-            return;
-        }
-        if (action === 'addManualFact') {
-            if (!selectedNpcId || typeof actions?.addManualFact !== 'function') return;
-            const drawer = panel?.querySelector('[data-wb="addFactDrawer"]');
-            const contentEl = drawer?.querySelector('[data-add-fact="content"]');
-            const floorEl = drawer?.querySelector('[data-add-fact="floor"]');
-            const srcEl = drawer?.querySelector('[data-add-fact="sourceType"]');
-            const secretEl = drawer?.querySelector('[data-add-fact="isSecret"]');
-            const distEl = drawer?.querySelector('[data-add-fact="distortedContent"]');
-            const content = String(contentEl?.value || '').trim();
-            if (!content) {
-                setNotice('请先填写记忆内容', 'warn');
-                return;
-            }
-            const floorRaw = String(floorEl?.value || '').trim();
-            const owner = shownRole;
-            const values = [contentEl, distEl, floorEl, srcEl].map(el => el?.value);
-            const marked = Boolean(secretEl?.checked);
-            await actions.addManualFact({
-                content,
-                ...(floorRaw !== '' && Number.isInteger(Number(floorRaw)) ? { messageId: Number(floorRaw) } : {}),
-                npcIds: [selectedNpcId],
-                sourceType: srcEl?.value || 'ACTOR',
-                isSecret: Boolean(secretEl?.checked),
-                distortedContent: String(distEl?.value || '').trim() || null
-            });
-            if (owner !== shownRole || [contentEl, distEl, floorEl, srcEl].some((el, i) => el?.value !== values[i]) ||
-                marked !== Boolean(secretEl?.checked)) return;
-            if (contentEl) contentEl.value = '';
-            if (distEl) distEl.value = '';
-            if (secretEl) secretEl.checked = false;
-            addFactOpen = false;
-            setNotice(`✓ 已为「${selectedNpcId}」补记一条记忆`, 'ok');
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'memoryPage') {
-            memoryPage += Number(button.dataset.step) || 0;
-            renderWorkbench(actions?.getState?.(), { listOnly: true });
-            panel.querySelector('[data-wb="memoryPaging"]')?.scrollIntoView?.({ block: 'start' });
-            return;
-        }
-        if (action === 'editFact') {
-            const id = button.dataset.factId;
-            const item = lastList?.items.find(it => it.factId === id);
-            if (!item || !shownRole) return;
-            shownRole.editId = id;
-            shownRole.edit = editKey(item);
-            renderWorkbench(actions?.getState?.(), { listOnly: true });
-            visibleEditor?.box?.focus?.({preventScroll:true});
-            return;
-        }
-        if (action === 'cancelEditFact' || action === 'collapseEditFact') {
-            hideFactEditor(panel, action === 'cancelEditFact');
-            return;
-        }
-        if (action === 'saveEditFact') {
-            const factId = button.dataset.factId || '';
-            const card = button.closest('[data-fact-card]');
-            if (!factId || !card) return;
-            const editNpcId = selectedNpcId;
-            const editor = visibleEditor;
-            const liveChat = actions?.getState?.()?.inspector?.chatId || '';
-            const live = actions?.inspectNpc?.(editNpcId)?.items?.find(it => it.factId === factId);
-            if (!editor || editor.role !== shownRole || editor.role.chatId !== liveChat ||
-                editor.role.npcId !== editNpcId || !live || editKey(live) !== editor.key) {
-                roleDetails.clear();
-                refreshMemoryPanel();
-                setNotice('聊天、分支或记忆版本已变更，未覆盖当前记忆。', 'warn');
-                return;
-            }
-            const content = String(card.querySelector('[data-edit-field="content"]')?.value || '').trim();
-            const isSecret = Boolean(card.querySelector('[data-edit-field="isSecret"]')?.checked);
-            const distorted = String(card.querySelector('[data-edit-field="distortedContent"]')?.value || '').trim();
-            const entInput = card.querySelector('[data-edit-field="entities"]');
-            const kwInput = card.querySelector('[data-edit-field="keywords"]');
-            const entities = entInput ? parseTagList(entInput.value) : undefined;
-            const keywords = kwInput ? parseTagList(kwInput.value) : undefined;
-            if (!content) {
-                setNotice('记忆正文不能为空', 'warn');
-                return;
-            }
-            let savedOk = false;
-            if (typeof actions?.editFactAndNpcEdge === 'function') {
-                const res = await actions.editFactAndNpcEdge(factId, editNpcId, {
-                    content,
-                    isSecret,
-                    distortedContent: distorted || null,
-                    ...(entities !== undefined ? { entities } : {}),
-                    ...(keywords !== undefined ? { keywords } : {})
-                });
-                savedOk = Boolean(res?.ok);
-            } else if (typeof actions?.updateFact === 'function') {
-                savedOk = Boolean(await actions.updateFact(factId, {
-                    content,
-                    isSecret,
-                    ...(entities !== undefined ? { entities } : {}),
-                    ...(keywords !== undefined ? { keywords } : {})
-                }));
-            }
-            if (!savedOk) {
-                setNotice('未能保存记忆修改：记忆任务运行中或聊天已切换', 'warn');
-                return;
-            }
-            if (shownRole === editor.role && editor.key === shownRole.edit) endEdit();
-            else editor.role.edits.delete(editor.key);
-            setNotice('✓ 已保存记忆修改', 'ok');
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'openFollowups' || action === 'backFromFollowups') {
-            setFollowupView(panel, action === 'openFollowups');
-            return;
-        }
-        if (action === 'toggleNpcManage') {
-            npcManageOpen = !npcManageOpen;
-            const drawer = panel?.querySelector('[data-wb="npcManageDrawer"]');
-            if (drawer) drawer.dataset.open = npcManageOpen ? 'true' : 'false';
-            if (npcManageOpen) {
-                const card=panel?.querySelector('[data-wb="npcProfileCard"]');
-                const editor=profileEditors.get(card);
-                if (editor) renderProfileEditor(panel,editor.original,roleChat,selectedNpcId);
-                editor?.fit?.();
-            }
-            syncManageControl(panel, npcManageOpen);
-            return;
-        }
-        if (action === 'toggleApiCard') {
-            const kind = button.dataset.kind;
-            if (apiKinds.includes(kind)) {
-                apiExpandedState[kind] = !apiExpandedState[kind];
-                const sec = panel?.querySelector(`[data-api="${kind}"]`);
-                if (sec) setApiCardExpanded(sec, apiExpandedState[kind]);
-            }
-            return;
-        }
-        if (action?.startsWith('matrix') && matrixAction(action, button)) return;
-        if (action === 'setMatrixView') {
-            const nextView = button.dataset.matrixView === 'table' ? 'table' : 'cards';
-            closeMatrixDetail({ keepEditor: true });
-            matrixViewMode = nextView;
-            renderMatrixTab();
-            return;
-        }
-        if (action === 'toggleLogMore') {
-            setLogMoreOpen(panel, !logMoreOpen);
-            return;
-        }
-        if (action === 'vault-unlock' || action.startsWith('provider-')) {
-            const kind=button.dataset.kind, section=root()?.querySelector(`[data-api="${kind}"]`);
-            if(!section) return;
-            const field=k=>section.querySelector(`[data-field="${k}"]`);
-            if(apiDirty[kind]) throw Error('请先保存当前接口设置');
-            button.disabled=true;
-            try {
-                if(action==='vault-unlock') {
-                    await actions.unlockProviderKey(kind,field('vaultPassphrase')?.value || '');
-                    setNotice('✓ 密钥已解锁','ok');
-                } else {
-                    const op=action.slice('provider-'.length);
-                    const name=op==='save' ? (field('providerName')?.value || '') : (field('savedProvider')?.value || '');
-                    if (op === 'delete' && name) {
-                        const label = kind === 'vector' ? '向量' : kind === 'analysis' ? '记忆分析' : '建图与回填';
-                        if (!await confirmChange('删除配置档？', `将删除${label}配置档「${name}」及其密钥副本。当前使用的接口和其他配置档会保留。`, '删除配置档')) return;
-                        if (field('savedProvider')?.value !== name || apiDirty[kind]) throw Error('接口选择已变化，请重新核对。');
-                    }
-                    const state=await actions.manageProviderProfile(kind,op,name);
-                    const select=field('savedProvider');
-                    if(select) select.innerHTML='<option value="">选择配置档</option>'+state.providerProfiles.filter(p=>p.kind===kind).map(p=>`<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)}</option>`).join('');
-                    if(op==='load') {
-                        const cfg=state[kind+'Api'];
-                        for(const key of ['mode','baseUrl','model','apiFormat','customSystemPrefix','maxOutputTokens']) if(field(key)) field(key).value=cfg[key] || (key==='apiFormat'?'auto':'');
-                        if (field('disableThinking')) {
-                            field('twinTailMode').value = cfg.twinTailMode || 'auto';
-                            field('disableThinking').checked = cfg.disableThinking === true;
-                            field('thinkingLevel').value = cfg.thinkingLevel || 'default';
-                        }
-                        if (field('stream')) field('stream').checked = cfg.stream === true;
-                        for(const [key,val] of [['rememberDirect', rememberDirectChecked(cfg)],['clearKey',false]]) if(field(key)) field(key).checked=Boolean(val);
-                        if(field('apiKey')) field('apiKey').value='';
-                        updateApiVisibility(section, cfg.thinkingParam || 'auto');
-                    }
-                    setNotice('✓ 配置档操作成功','ok');
-                }
-            } finally { if(field('vaultPassphrase')) field('vaultPassphrase').value=''; button.disabled=false; }
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'importTransamSubApi') {
-            const cfg = actions?.getTransAmSummaryApi?.() || actions?.getState?.()?.transamSubApi || null;
-            if (!cfg) {
-                setNotice('未检测到三红大总结副 API 配置', 'warn');
-                return;
-            }
-            const kind = button.dataset.kind;
-            const section = button.closest('.egm-api');
-            if (!section) return;
-            const field = k => section.querySelector(`[data-field="${k}"]`);
-            if (field('mode')) field('mode').value = 'openai-compatible';
-            if (field('apiFormat')) field('apiFormat').value = cfg.apiFormat || 'auto';
-            if (field('baseUrl')) field('baseUrl').value = cfg.baseUrl || '';
-            if (field('model')) field('model').value = cfg.model || '';
-            // An imported endpoint may use a different provider dialect.
-            updateThinkingOptions(section, 'auto');
-            // 无论导入配置是否带 Key，都必须覆写表单输入框，避免残留上一服务商草稿凭证
-            if (field('apiKey')) field('apiKey').value = cfg.apiKey || '';
-            // Respect the user's persistence choice. A keyless import must
-            // not inherit the current or older session key for the same URL.
-            if (field('clearKey')) field('clearKey').checked = !cfg.apiKey;
-            if (cfg.apiKey) importedApiBindings.set(section, {baseUrl:cfg.baseUrl, apiFormat:cfg.apiFormat || 'auto'});
-            else importedApiBindings.delete(section);
-            updateApiVisibility(section);
-            apiExpandedState[kind] = true;
-            setApiCardExpanded(section, true);
-            apiDirty[kind] = true;
-            const keyHint = !cfg.apiKey ? '未提供密钥，已勾选清除当前密钥' :
-                (field('rememberDirect')?.checked ? '密钥将以明文永久保存' : '密钥仅在当前会话使用');
-            setNotice(`✓ 已读取三红副 API。${keyHint}，请核对后点击「保存接口设置」。`, 'ok', 5000);
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'showFlow') {
-            switchTab('logs');
-            const section=root()?.querySelector('[data-fold="flow"]');
-            if (section) {
-                section.open = true;
-                section.querySelector('summary')?.scrollIntoView?.({ block: 'nearest' });
-            }
-            return;
-        }
-        if (action === 'retrySilentFailures' || action === 'retryFilteredFloor') {
-            if (graphApiDirty()) return;
-            const one=action==='retryFilteredFloor';
-            const q=logSearchQuery.trim();
-            if (one && !/^#\d+$/.test(q)) return;
-            const count = actions.retrySilentFailures(one ? Number(q.slice(1)) : null);
-            setNotice(count ? `已安排重试 ${count} 楼` : '没有可重试的原始楼层', count ? 'info' : 'warn');
-            return;
-        }
-        if (action === 'upgradeTransamHistory') {
-            const input = document.createElement('input');
-            input.type = 'file';
-            input.accept = '.json,application/json';
-            input.onchange = async () => {
-                const file = input.files?.[0];
-                if (!file) return;
-                try {
-                    const { upgradeHistoryFile } = await import('./transam_history.js');
-                    const result = await upgradeHistoryFile(await file.text());
-                    const kept = result.regex === 'preserved';
-                    const changed = result.historyChanged || result.historyUiChanged || result.promptsChanged || result.regex === 'updated';
-                    if (changed) triggerJsonDownload(result.filename, result.json);
-                    if (result.followupReady === false) {
-                        setNotice((changed ? '已导出其他更新。' : '') + '控制台与配套版本不一致，三红未决事项仍会运行。请使用配套 P34 预设。', 'warn', 10000);
-                        return;
-                    }
-                    if (result.reviewReady === false) {
-                        setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义大总结。要启用约定与伏笔查漏，请使用配套 P34 预设。', 'warn', 10000);
-                        return;
-                    }
-                    if (result.nativeDiceReady===false) {
-                        setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义盲抽脚本，未确认哈啰请求隔离。请核对 1.5.1.16-haro / 1.6.0.9-haro / 1.6.0.18-haro 预设。','warn',10000);
-                        return;
-                    }
-                    if (result.tierGateReady === false) {
-                        setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义分档开关，防全知设置需在切档后核对。', 'warn', 9000);
-                        return;
-                    }
-                    if (result.safetyMissing?.length) {
-                        setNotice((changed ? '已导出可升级的部分。' : '') + '未完整升级至 P33 的组件有' + result.safetyMissing.join('、') + '。已保留自定义内容，分享前请检查凭据。', 'warn', 10000);
-                        return;
-                    }
-                    if (result.workflowReady===false) {
-                        setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义调度。要按新版顺序执行归档、写作分析和评分，请使用配套 P34 预设。', 'warn', 10000);
-                        return;
-                    }
-                    if (result.scopeReady === false) {
-                        setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义联动脚本。要按楼层核对归档和写作分析，请使用配套的 1.6.0.18-haro 修订稿。', 'warn', 10000);
-                        return;
-                    }
-                    if (!changed) {
-                        setNotice(kept ? '历史脚本已经更新。正则未匹配或浏览器无法验证，已保留原设置。' : '历史脚本和正则均为新版，无需更新。', kept ? 'warn' : 'ok', 7000);
-                        return;
-                    }
-                    setNotice(kept ? '已导出联动预设，请重新导入。正则未匹配或浏览器无法验证，已保留原设置。'
-                        : '已导出新版预设。请在酒馆中导入并启用预设脚本和内置正则。', kept ? 'warn' : 'ok', 9000);
-                } catch (err) {
-                    setNotice(err instanceof SyntaxError ? '无法解析 JSON，请选择三红 Haro 预设文件。' : String(err.message || err), 'warn', 7000);
-                }
-            };
-            input.click();
-            return;
-        }
-        if (action === 'inspectTransam' || action === 'syncTransam') {
-            if (action === 'syncTransam' && (graphApiDirty() || !await confirmChange('同步三红归档？', '检查三红归档，补齐提取不完整或未建图的回复。已完整处理或无新增事实的回复将自动跳过。', '开始同步', {danger:false}))) return;
-            const report = await (action === 'inspectTransam' ? actions.inspectTransam() : actions.syncTransam());
-            const curPanel = root();
-            curPanel?.querySelectorAll('[data-state="transamReport"]').forEach(el => {
-                el.hidden = false;
-                el.textContent = JSON.stringify(report, null, 2);
-            });
-            curPanel?.querySelectorAll('[data-state="transamRawWrap"]').forEach(el => {
-                el.hidden = false;
-            });
-            if (report?.syncOutcome === 'input_only' || (action === 'inspectTransam' && !report?.units && report?.inputOnlyUnits && !report?.stale)) {
-                setNotice('归档仅含用户输入，无需单独回填', 'muted');
-            } else if (report?.syncOutcome === 'no_new_facts' || (action === 'inspectTransam' && report?.noFactsUnits && transamFullyCovered(report))) {
-                setNotice(`✓ ${transamArchiveSummary(report)}${transamRetainedSummary(report)}，无需重复提取`, 'ok');
-            } else if (action === 'inspectTransam') {
-                if (report?.noBook) {
-                    setNotice('✓ 基础联动诊断完成（当前聊天尚未绑定三红总结书）', 'ok');
-                } else if (!Number(report?.units)) {
-                    setNotice('✓ 联动诊断完成：当前总结书中尚无有效归档单元（0 条）', 'muted');
-                } else if (!transamFullyCovered(report)) {
-                    setNotice(`${transamArchiveSummary(report)} · ${transamOutstanding(report)}${transamGapBreakdown(report)}`, 'warn');
-                } else {
-                    setNotice(`✓ 联动诊断完成：归档已全覆盖（${report.converted || 0}/${report.units}）`, 'ok');
-                }
-            } else if (report?.gapFloors?.length && !['busy', 'aborted'].includes(report.syncOutcome)) {
-                const gaps = report.gapFloors;
-                setNotice(`仍有 ${gaps.length} 条回复待补（#${gaps.slice(0,6).join('、#')}${gaps.length > 6 ? '…' : ''}）${transamGapBreakdown(report)}`, 'warn');
-            } else if (report?.syncOutcome === 'already_covered') {
-                setNotice('✓ 实时图谱已全覆盖，无需重复抽取', 'ok');
-            } else if (report?.syncOutcome === 'synced') {
-                setNotice(report.noFactsUnits
-                    ? `✓ 三红缺口已补齐${transamRetainedSummary(report)}`
-                    : '✓ 三红缺口已补齐并完成交接', 'ok');
-            } else if (report?.syncOutcome === 'unverified') {
-                setNotice(report.units ? '归档尚未全部核验，请检查待补或过期的来源' : '总结书暂无可核验的归档，未完成交接', 'warn');
-            } else if (report?.syncOutcome === 'busy') {
-                setNotice('三红大总结正在运行，本次未同步', 'warn');
-            } else if (report?.syncOutcome === 'aborted') {
-                setNotice('三红大总结同步已停止', 'warn');
-            } else {
-                setNotice('三红大总结未执行同步', 'warn');
-            }
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'releaseBlockingFloors') {
-            if (!await confirmChange('释放隐藏楼层？', '释放由哈罗隐藏但阻塞三红大总结的楼层？不会影响已被三红归档隐藏的楼层。', '释放楼层', {danger:false})) return;
-            const res = await actions.releaseBlockingHaroHiddenFloors?.();
-            setNotice(res?.message || '✓ 已释放阻塞楼层', 'ok');
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'dismissPendingSync') {
-            actions.dismissPendingSync?.();
-            return;
-        }
-        if (action === 'dismissInvalidated') {
-            actions.dismissInvalidatedBatches?.();
-            return;
-        }
-        if (action === 'gotoMatrix') {
-            matrixSection = 'knowledge';
-            switchTab('matrix');
-            renderMatrixTab();
-            return;
-        }
-        if (action === 'refreshMatrix') {
-            renderMatrixTab();
-            setNotice('✓ 知情矩阵已刷新', 'ok');
-            return;
-        }
-        if (action === 'toggleBackground') {
-            const paused=actions.toggleBackground();
-            setNotice(paused?'暂停新后台请求，继续保存本地内联结果':'后台已恢复，正在核对待办','info');
-            return;
-        }
-        if (action === 'filterFlow') {
-            button.setAttribute('aria-pressed',String(button.getAttribute('aria-pressed')!=='true'));
-            renderLogsTab();
-            return;
-        }
-        if (action === 'copyFlow') {
-            const info=actions.getLogs();
-            const rows=flowRows(root(),info);
-            if (!rows.length) {setNotice('没有符合条件的处理记录','muted');return;}
-            const status=actions.getState()?.inspector?.workflow;
-            const header='哈罗 v'+PANEL_VERSION+' · 处理时间线 · '+(status?.paused?'已暂停':'运行中')+
-                ' · 待处理 '+(status?.pending||0)+' · 版本 '+(status?.revision||0);
-            const report=[header,...rows.slice().reverse().map(r=>[r.when,r.source,r.label,r.detail].filter(Boolean).join(' · '))].join('\n');
-            try {
-                await navigator.clipboard.writeText(report);
-                setNotice('已复制 '+rows.length+' 步脱敏诊断','ok');
-            } catch {setNotice('剪贴板不可用，可直接长按时间线复制','warn');}
-            return;
-        }
-        if (action === 'copyApiDiagnostic') {
-            const text = button.closest('[data-stage="diagnostic"]')?.querySelector('pre')?.textContent;
-            if (!text) return;
-            try {
-                await navigator.clipboard.writeText(text);
-                setNotice('已复制诊断', 'ok');
-            } catch {
-                setNotice('剪贴板不可用，请长按诊断内容复制。', 'warn');
-            }
-            return;
-        }
-        if (action === 'copyWriteAudit') {
-            const list=button.closest('[data-state="logsList"]');
-            const data=actions.getLogs();
-            const entry=data.chatId===logMarkup.get(list)?.chatId &&
-                data.entries.find(r=>r.id===button.dataset.logId);
-            if (!entry?.stats?.writeAudit) {setNotice('该条日志已失效，请重新打开日志','warn');return;}
-            const anonymous=button.dataset.anonymous==='true';
-            try {
-                await navigator.clipboard.writeText(writeLogText(entry,anonymous));
-                setNotice(anonymous ? '已复制匿名诊断，已移除姓名和事实摘要' : '已复制明细，分享前请检查角色名和剧情','ok');
-            } catch {setNotice('剪贴板不可用，可以长按明细选择文字','warn');}
-            return;
-        }
-        if (action === 'logPage') {
-            syncExpandedLogDetailsFromDom();
-            logPage = Number(button.dataset.page) || 0;
-            renderLogsTab();
-            root()?.querySelector('[data-state="logsList"]')?.scrollIntoView?.({block:'start'});
-            return;
-        }
-        if (action === 'setLogFilter') {
-            logPage = 0;
-            logFilter = button.dataset.logFilter || 'all';
-            renderLogsTab();
-            return;
-        }
-        if (action === 'judgeLog') {
-            const logId = button.dataset.logId || '';
-            if (!logId || typeof actions?.judgeRecallLog !== 'function') return;
-            syncExpandedLogDetailsFromDom();
-            button.disabled = true;
-            try {
-                const res = await actions.judgeRecallLog(logId);
-                renderLogsTab();
-                if (res?.aiEval?.status === 'done') {
-                    setNotice('✓ AI 召回评分完成', 'ok');
-                } else {
-                    setNotice('AI 召回评分已取消', 'warn');
-                }
-            } catch (err) {
-                renderLogsTab();
-                setNotice('AI 评分失败：' + (err?.message || String(err)), 'error', 0);
-            }
-            return;
-        }
-        if (action === 'judgePendingLogs') {
-            if (typeof actions?.judgePendingRecalls !== 'function') return;
-            syncExpandedLogDetailsFromDom();
-            try {
-                const res = await actions.judgePendingRecalls({ limit: 10 });
-                renderLogsTab();
-                if (!res?.total) {
-                    setNotice('当前没有待评分的召回记录', 'muted');
-                } else if (res.aborted) {
-                    setNotice(`已停止批量评分（成功 ${res.succeeded}/${res.total}）`, 'warn');
-                } else {
-                    setNotice(`✓ 批量 AI 评分完成：成功 ${res.succeeded}/${res.total}${res.failed ? `，失败 ${res.failed}` : ''}`, res.failed ? 'warn' : 'ok');
-                }
-            } catch (err) {
-                renderLogsTab();
-                setNotice('批量 AI 评分失败：' + (err?.message || String(err)), 'error', 0);
-            }
-            return;
-        }
-        if (action === 'stopJudgeLogs') {
-            actions?.stopRecallJudge?.();
-            setNotice('正在停止批量 AI 评分…', 'warn');
-            return;
-        }
-        if (action === 'refreshLogs') {
-            setLogMoreOpen(panel, false);
-            renderLogsTab();
-            setNotice('✓ 日志已刷新', 'ok');
-            return;
-        }
-        if (action === 'clearLogs') {
-            setLogMoreOpen(panel, false);
-            if (!await confirmChange('清空日志？','将清空当前聊天的记忆操作与召回评分日志。已记录的记忆和召回次数会保留。','清空日志')) return;
-            actions?.clearLogs?.();
-            logDetailOpenState.clear();
-            logPromptOpenState.clear();
-            renderLogsTab();
-            setNotice('✓ 已清空当前聊天日志', 'ok');
-            return;
-        }
-        if (action === 'exportRatedLogs' || action === 'exportAllLogs') {
-            setLogMoreOpen(panel, false);
-            const onlyRated = action === 'exportRatedLogs';
-            if (!actions?.exportRecallLogs) throw new Error('当前版本暂不支持导出日志');
-            const exported = actions.exportRecallLogs({ onlyRated });
-            const qCount = Array.isArray(exported?.payload?.queries) ? exported.payload.queries.length : 0;
-            if (onlyRated && qCount === 0) {
-                setNotice('当前还没有已 AI 评分的召回记录', 'warn');
-                return;
-            }
-            triggerJsonDownload(exported.filename, exported.json);
-            setNotice(onlyRated ? `✓ 已导出 ${qCount} 条评分召回用例` : `✓ 已导出日志（含 ${qCount} 条召回记录）`, 'ok');
-            return;
-        }
-        if (['matrixFactInfo','matrixCell','openMatrixGrant','matrixGrant','matrixRevoke','matrixForget','saveMatrixBelief'].includes(action)) {
-            const factId = button.dataset.factId;
-            const curState = actions.getState();
-            const liveChatId = curState?.inspector?.chatId || '';
-            const targetChatId = button.dataset.chatId;
-            const detail = panel?.querySelector('[data-state="matrixDetail"]');
-            if (!factId || !detail) return;
-            if (targetChatId && liveChatId !== targetChatId) {
-                closeMatrixDetail({ detail });
-                setNotice('聊天已切换，请重新选择。', 'warn');
-                renderMatrixTab();
-                return;
-            }
-            const npcId = button.dataset.npcId || '';
-            const fallback = {messageId:Number(button.dataset.floor || 0), content:button.dataset.factText || ''};
-            const historical = matrixFilters.asOf !== null;
-            const readOnly = historical;
-            if (action==='matrixFactInfo') {
-                const item=actions.inspectKnowledge?.('',factId,matrixFilters.asOf);
-                if (item?.fact && item.chatId===liveChatId) matrixFactInfo(detail,curState,item);
-                return;
-            }
-            if (readOnly && action !== 'matrixCell') return;
-            const item = actions.inspectKnowledge?.(npcId, factId, matrixFilters.asOf);
-            if (action === 'matrixCell') {
-                if (!npcId || (actions.inspectKnowledge && !item?.cell)) return;
-                const f = item?.fact ?? fallback, c = item?.cell;
-                matrixDetailChatId = liveChatId;
-                detail.hidden = false;
-                detail.scrollTop = 0;
-                const evidence = matrixEvidenceHtml(f,npcId,c || {sourceType:button.dataset.sourceLabel,learnedAtMsg:f.messageId},item || {});
-                const known = c && !['revoked','forgotten','invalid','unknown'].includes(c.status);
-                const keys = `data-chat-id="${escapeHtml(liveChatId)}" data-npc-id="${escapeHtml(npcId)}" data-fact-id="${escapeHtml(factId)}"`;
-                detail.innerHTML = `<div class="egm-mx-detail-inner">
-                    ${evidence}
-                    ${known && item ? beliefPanel(npcId,factId,matrixFilters.asOf,curState,keys,item) : ''}
-                    <div class="egm-actions">
-                    ${!readOnly && !f.sourceDeleted ? `<button class="menu_button egm-btn-sm" type="button" data-action="openMatrixGrant" ${keys}>${known?'编辑知情':'重新授权'}</button>` : ''}
-                    ${!readOnly && !f.sourceDeleted && known ? `<button class="menu_button egm-btn-sm" type="button" data-action="matrixForget" ${keys}>从当前楼忘记</button>
-                    <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="matrixRevoke" ${keys}>更正为从未知晓</button>` : ''}
-                    </div></div>`;
-                matrixEdits.set(detail,{stamp:knowledgeStamp(item),selected:npcId,factId});
-                detail.scrollIntoView?.({block:'nearest'});
-                return;
-            }
-            if (curState?.running) return setNotice('记忆任务进行中，暂时无法修改。','warn');
-            if (action === 'openMatrixGrant') return matrixGrantForm(detail,curState,factId,npcId,fallback);
-            const edit = matrixEdits.get(detail);
-            const stale = () => setNotice('该记录或分支已经发生变化，请重新打开详情。','warn');
-            if (!edit || edit.factId !== factId) return stale();
-            if (action === 'saveMatrixBelief') {
-                if (!npcId || edit.selected !== npcId || knowledgeStamp(item)!==edit.stamp) return stale();
-                const field = k => String(detail.querySelector('[data-belief-field="'+k+'"]')?.value ?? '').trim();
-                const targetNpcId=field('targetNpcId'), stance=field('stance'), evidence=field('evidence');
-                const observedAtMsg=Number(field('observedAtMsg'));
-                if (!targetNpcId || !Object.hasOwn(beliefLabels,stance) || (stance!=='clear' && !evidence))
-                    return setNotice('请选择对方并填写判断依据。','warn');
-                if (!field('observedAtMsg') || !Number.isInteger(observedAtMsg) || observedAtMsg < item.cell.learnedAtMsg || observedAtMsg>item.maxFloor)
-                    return setNotice('判断形成时间应在本人获知与当前楼之间。','warn');
-                const ok = await actions.setBelief(npcId,factId,{targetNpcId,stance,evidence,observedAtMsg});
-                if (!ok) return setNotice('记录未写入，请核对分支和依据。','warn');
-                setNotice(stance==='clear'?'已清除此判断。':'已保存主观判断，对方知情权不变。','ok');
-            } else if (action === 'matrixGrant') {
-                const value = key => String(detail.querySelector('[data-grant-field="'+key+'"]')?.value || '').trim();
-                const dest = value('npcId');
-                if (!dest) return setNotice('请选择目标角色。','warn');
-                const now = actions.inspectKnowledge?.(dest,factId);
-                if (actions.inspectKnowledge && (edit.selected !== dest || !now || knowledgeStamp(now) !== edit.stamp)) return stale();
-                const learnedAtMsg = Number(value('learnedAtMsg'));
-                const sourceType = value('sourceType') || 'WITNESS';
-                const byWord = ['HEARSAY','RUMOR_FALSE'].includes(sourceType);
-                const confidence = value('confidence') ? Number(value('confidence')) : null;
-                if (value('learnedAtMsg') && (!Number.isInteger(learnedAtMsg) || learnedAtMsg < edit.floor || learnedAtMsg > edit.current))
-                    return setNotice('获知时间应在事实发生楼与当前楼之间。','warn');
-                if (confidence !== null && !(confidence>=0 && confidence<=1)) return setNotice('可信度应在 0 到 1 之间。','warn');
-                const opts = {sourceType, replace: value('mode')!=='append', distortedContent:value('distortedContent') || null,
-                    sourceNpc:byWord ? value('sourceNpc') || null : null,
-                    learnedAtMsg:value('learnedAtMsg') ? learnedAtMsg : edit.current,confidence};
-                const ok = await actions.grantManualKnowledge?.(dest,factId,opts);
-                if (!ok) return setNotice('未能授权，请核对角色、来源和获知楼层。','warn');
-                setNotice(`✓ 已授予「${dest}」知情权`, 'ok');
-            } else {
-                if (!npcId || edit.selected !== npcId || knowledgeStamp(item) !== edit.stamp) return stale();
-                if (action === 'matrixForget') {
-                    if (!await confirmChange('从当前楼忘记？',`从第 ${item.maxFloor} 楼起让「${npcId}」忘记此事？之前的认知和已传出的消息仍保留。`, '确认忘记')) return;
-                    const ok = await actions.revokeNpcFact?.(npcId, factId, {mode:'forget'});
-                    if (!ok) return setNotice('未能写入遗忘记录。','warn');
-                    setNotice('已从当前楼起忘记。', 'ok');
-                } else {
-                    if (!await confirmChange('撤销知情？', correctionWarning(npcId,factId), '撤销知情')) return;
-                    const revoked = await actions.revokeNpcFact?.(npcId, factId);
-                    if (!revoked) return setNotice('未能撤销，记录可能已经变化。','warn');
-                    setNotice(`✓ 已更正「${npcId}」的知情记录`, 'ok');
-                }
-            }
-            closeMatrixDetail({ detail });
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'closeMatrixDetail') {
-            closeMatrixDetail();
-            return;
-        }
-        if (action === 'auditMemory') {
-            const report = actions.auditMemory();
-            const curPanel = root();
-            auditReportChatId = actions?.getState?.()?.inspector?.chatId || '';
-            syncAuditOutputs(curPanel, report);
-            const conflicts = Array.isArray(report?.conflicts) ? report.conflicts.length : 0;
-            const evolutions = Array.isArray(report?.stateEvolutions) ? report.stateEvolutions.length : 0;
-            const dupes = Array.isArray(report?.duplicates) ? report.duplicates.length : 0;
-            const { suspected, structural } = auditIssueCounts(report);
-            const noticeParts = [`冲突 ${conflicts} 项`, `重复 ${dupes} 项`];
-            if (suspected > 0) noticeParts.push(`疑似重复 ${suspected} 项`);
-            if (evolutions > 0) noticeParts.push(`演进未串链 ${evolutions} 项`);
-            if (structural > 0) noticeParts.push(`结构异常 ${structural} 项`);
-            const hasWarn = Boolean(conflicts || dupes || evolutions || structural || suspected);
-            const ovCard = curPanel?.querySelector('[data-state="overviewAuditCard"]');
-            if (activeTab === 'overview' && ovCard) {
-                ovCard.hidden = false;
-                setNotice(`✓ 体检完成：${noticeParts.join(' · ')}`, hasWarn ? 'warn' : 'ok');
-                try { ovCard.scrollIntoView?.({ block: 'nearest' }); } catch { /* ignore */ }
-                return;
-            }
-            // 第三轮#11 兜底：若当前页面无原地体检容器（或从非总览页触发），切到设置页报告处并滚动可见
-            if (activeTab !== 'settings') switchTab('settings');
-            setNotice(`✓ 体检完成：${noticeParts.join(' · ')}`, hasWarn ? 'warn' : 'ok');
-            const scrollTarget = curPanel?.querySelector('[data-tabpanel="settings"] [data-state="auditVisual"]')
-                || curPanel?.querySelector('[data-state="auditVisual"]')
-                || curPanel?.querySelector('[data-state="auditReport"]');
-            try { scrollTarget?.scrollIntoView?.({ block: 'nearest' }); } catch { /* ignore */ }
-            return;
-        }
-        if (action === 'closeOverviewAudit') {
-            const ovCard = root()?.querySelector('[data-state="overviewAuditCard"]');
-            if (ovCard) ovCard.hidden = true;
-            return;
-        }
-        if (action === 'resolveAuditDup') {
-            const keepId = button.dataset.keepId || '';
-            const dropId = button.dataset.dropId || '';
-            if (keepId && dropId && typeof actions?.resolveAuditDuplicate === 'function') {
-                const ok = await actions.resolveAuditDuplicate(keepId, dropId);
-                if (!ok) {
-                    setNotice('未能执行去重：记忆任务运行中、聊天已切换或该条目已处理', 'warn');
-                    return;
-                }
-                const curPanel = root();
-                const report = actions.auditMemory?.();
-                if (report) syncAuditOutputs(curPanel, report);
-                setNotice('✓ 已去重合并重复记忆', 'ok');
-                refreshMemoryPanel();
-            }
-            return;
-        }
-        if (action === 'resolveAuditConflict') {
-            const newerId = button.dataset.newerId || '';
-            const olderId = button.dataset.olderId || '';
-            if (newerId && olderId && typeof actions?.resolveAuditConflict === 'function') {
-                const ok = await actions.resolveAuditConflict(newerId, olderId);
-                if (!ok) {
-                    setNotice('未能消解冲突：记忆任务运行中、聊天已切换或已存在覆盖关系', 'warn');
-                    return;
-                }
-                const curPanel = root();
-                const report = actions.auditMemory?.();
-                if (report) syncAuditOutputs(curPanel, report);
-                setNotice('✓ 已消解状态冲突（保留较新状态覆盖旧状态）', 'ok');
-                refreshMemoryPanel();
-            }
-            return;
-        }
-        if (action === 'chainAuditEvolution') {
-            let factIds = [];
-            try { factIds = JSON.parse(button.dataset.factIds || '[]'); } catch { factIds = []; }
-            if (factIds.length >= 2 && typeof actions?.chainStateEvolution === 'function') {
-                const res = await actions.chainStateEvolution(factIds);
-                if (!res?.ok) {
-                    setNotice('未能串链：记忆任务运行中、聊天已切换或该组状态已串链', 'warn');
-                    return;
-                }
-                const curPanel = root();
-                const report = actions.auditMemory?.();
-                if (report) syncAuditOutputs(curPanel, report);
-                setNotice(`✓ 已按时间顺序串链 ${res.linkedCount} 处历史状态（各角色知情时间差保留）`, 'ok');
-                refreshMemoryPanel();
-            }
-            return;
-        }
-        if (action === 'chainAllAuditEvolutions') {
-            if (typeof actions?.chainAllStateEvolutions === 'function') {
-                const res = await actions.chainAllStateEvolutions();
-                if (!res?.ok) {
-                    setNotice('未能串链：记忆任务运行中、聊天已切换或当前无待串链演进', 'warn');
-                    return;
-                }
-                const curPanel = root();
-                const report = actions.auditMemory?.();
-                if (report) syncAuditOutputs(curPanel, report);
-                setNotice(`✓ 已一键串链 ${res.groupCount || 0} 组共 ${res.linkedCount} 处历史状态演进`, 'ok');
-                refreshMemoryPanel();
-            }
-            return;
-        }
-        if (action === 'openExtractRules') {
-            switchTab('backfill');
-            const rules = panel.querySelector('[data-fold="extractRules"]');
-            if (rules) {
-                rules.open = true;
-                rules.querySelector('summary')?.focus?.({ preventScroll: true });
-                rules.scrollIntoView?.({ block: 'start' });
-            }
-            return;
-        }
-        if (action === 'gotoBackfill') {
-            switchTab('backfill');
-            return;
-        }
-        if(action==='addNpc') {
-            const input=root()?.querySelector('[data-wb="newNpcName"]');
-            const id=await actions.addNpc(input?.value||'');
-            if(!id) throw Error('添加失败，聊天可能已经切换');
-            selectPanelRole(id);
-            addNpcOpen=false;
-            if(input) input.value='';
-            setNotice('✓ 已登记人物「'+id+'」','ok');
-            refreshMemoryPanel(); return;
-        }
-        if(action==='archiveNpc') {
-            const id=selectedNpcId;
-            if(!id || typeof actions?.archiveNpc !== 'function') return;
-            const res = await actions.archiveNpc(id);
-            if(!res?.ok) throw Error('归档失败，聊天可能已经切换');
-            selectedNpcId='';
-            setNotice('✓ 已将「'+(res.npcId || id)+'」移入背景角色（保留历史，随时可在底部恢复）','ok');
-            refreshMemoryPanel(); return;
-        }
-        if(action==='restoreNpc') {
-            const id=button.dataset.npcId||'';
-            if(!id || typeof actions?.restoreNpc !== 'function') return;
-            const res = await actions.restoreNpc(id);
-            if(!res?.ok) throw Error('恢复失败，聊天可能已经切换');
-            selectPanelRole(res.npcId || id);
-            setNotice('✓ 已将「'+(res.npcId || id)+'」恢复为活跃角色','ok');
-            refreshMemoryPanel(); return;
-        }
-        if(action==='toggleNarratorBackground') {
-            const chatId = button.dataset.chatId || '';
-            const factId = button.dataset.factId || '';
-            const enable = button.dataset.enabled !== 'true';
-            const isSecret = button.dataset.secret === 'true';
-            if (!factId || typeof actions?.setNarratorBackground !== 'function') return;
-            let secretConfirmed = false;
-            if (enable && isSecret) {
-                secretConfirmed = await confirmChange(
-                    '启用秘密旁白背景？',
-                    '将这条秘密事实设为旁白背景后，相关场景的旁白可能会在 <narrator_memory> 中引用它（角色本身仍须独立获知）。确认启用？',
-                    '确认启用'
-                );
-                if (!secretConfirmed) return;
-            }
-            button.disabled = true;
-            try {
-                const detail=panel.querySelector('[data-state="matrixDetail"]');
-                const edit=matrixEdits.get(detail);
-                const current=actions.inspectKnowledge?.('',factId);
-                if (matrixFilters.asOf!==null || edit?.factId!==factId || current?.chatId!==chatId ||
-                    edit.stamp!==knowledgeStamp(current)) throw Error('记录或分支已变化，请重新打开详情。');
-                await actions.setNarratorBackground(chatId, factId, enable, secretConfirmed, current.fact);
-                closeMatrixDetail();
-                renderMatrixTab();
-                setNotice(enable ? '✓ 已设为旁白背景（仅限旁白按需召回）' : '已撤销旁白背景标记', 'ok');
-            } finally {
-                if (button.isConnected) button.disabled = false;
-            }
-            return;
-        }
-        if(action==='deleteNpc') {
-            const id=selectedNpcId;
-            if(!id) return;
-            if(!await confirmChange('删除人物？', '删除人物「'+id+'」及其个人记忆？其他角色记忆和剧情事实保留，后续不会自动重新登记。此操作不会恢复旧个人记忆。', '删除人物')) return;
-            if(!await actions.deleteNpc(id)) throw Error('删除失败，聊天可能已经切换');
-            roleDrafts.delete(roleKey(roleChat, id));
-            selectedNpcId='';
-            setNotice('✓ 已删除人物「'+id+'」并阻止自动重新登记','ok');
-            refreshMemoryPanel(); return;
-        }
-        if (action === 'selectNpc') {
-            const changed = button.dataset.npcId !== selectedNpcId;
-            selectPanelRole(button.dataset.npcId || '');
-            renderWorkbench(memoryState || actions?.getState?.());
-            if (changed && typeof playPanelMotion === 'function') playPanelMotion(panel, 'role');
-            return;
-        }
-        if (action === 'acceptAliasCandidate') {
-            const alias = button.dataset.alias || '';
-            if (!selectedNpcId || !alias || typeof actions?.acceptAliasCandidate !== 'function') return;
-            const ok = await actions.acceptAliasCandidate(selectedNpcId, alias);
-            if (ok) setNotice(`✓ 已将「${alias}」采纳为「${selectedNpcId}」的正式别名`, 'ok');
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'rejectAliasCandidate') {
-            const alias = button.dataset.alias || '';
-            if (!selectedNpcId || !alias || typeof actions?.rejectAliasCandidate !== 'function') return;
-            const ok = await actions.rejectAliasCandidate(selectedNpcId, alias);
-            if (ok) setNotice(`已忽略候选别名「${alias}」`, 'muted');
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'mergeNpc') {
-            const srcId = selectedNpcId;
-            const targetId = root()?.querySelector('[data-wb="mergeTarget"]')?.value || '';
-            if (!srcId || !targetId) {
-                setNotice('请先在下拉框中选择要并入的目标角色', 'warn');
-                return;
-            }
-            if (srcId === targetId) {
-                setNotice('源角色与目标角色不能相同', 'warn');
-                return;
-            }
-            const plan = actions.mergeImpact?.(srcId,targetId);
-            const conflicts = plan?.conflicts || [];
-            const warning = conflicts.length ? '\n有 '+conflicts.length+' 条知情与作者撤销记录冲突，保留撤销决定。\n'+
-                conflicts.slice(0,5).map(c=>c.shortId+' '+c.content.slice(0,45)).join('\n') : '';
-            if (!await confirmChange('合并角色？', `将「${srcId}」并入「${targetId}」？非泛称原名将作为别名保留。${warning}`, '合并角色')) return;
-            const res = await actions.mergeNpcs(srcId, targetId, { keepSourceAsAlias: true });
-            roleDrafts.delete(roleKey(roleChat, srcId));
-            selectedNpcId = res?.mergedInto || targetId;
-            setNotice(`✓ 已将「${srcId}」合并至「${selectedNpcId}」${res?.addedAlias ? `（已收编别名「${res.addedAlias}」）` : ''}`, 'ok');
-            refreshMemoryPanel();
-            return;
-        }
-        if (action === 'clearMemorySearch') {
-            const input = panel.querySelector('[data-wb="search"]');
-            input.value = memorySearchQuery = '';
-            renderWorkbench(actions.getState(), {listOnly:true});
-            input.focus();
-            return;
-        }
-        if (action === 'setFilter') {
-            memoryFilter = button.dataset.filter || 'all';
-            renderWorkbench(actions?.getState?.(), { listOnly: true });
             return;
         }
         if (action==='start' && root().querySelector('[name="egm-mode"]:checked')?.value!=='book' &&
@@ -5042,257 +5422,9 @@ async function handleClick(event) {
             setNotice('请先保存自定义接口设置再运行', 'error', 0);
             return;
         }
-        if (action==='repairNpc') {
-            const id=selectedNpcId;
-            if(!id)throw Error('请选择要补缺的人物');
-            const mode=root()?.querySelector('[data-wb="npcRepairMode"]')?.value||'smart';
-            if(!await confirmChange('为角色补缺？', '为「'+id+'」进行'+(mode==='full'?'完整扫描':'智能筛选')+'补缺？将调用建图与回填接口，可能产生 API 费用。已保存记忆不会覆盖。','开始补缺',{danger:false}))return;
-            await actions.repairNpc(id,mode);
-        } else if(action==='stopNpcRepair') {
-            await actions.stop();
-        } else if (action === 'previewBackfill') {
-            await previewBackfill(panel);
-            return;
-        } else if (action === 'start') {
-            syncBackfillPreview(panel, actions.getState(), true);
-            await actions.start(root().querySelector('[name="egm-mode"]:checked')?.value || 'gap');
-        } else if (action === 'stop') {
-            await actions.stop();
-        } else if (action === 'reindex') {
-            await actions.reindex();
-        } else if (action === 'save') {
-            button.disabled = true;
-            const prevLabel = button.textContent;
-            button.textContent = '保存中…';
-            try {
-                await saveApisFromPanel('✓ 接口设置已保存', button.dataset.kind || null);
-            } finally {
-                if (button.isConnected) {
-                    button.disabled = false;
-                    button.textContent = prevLabel;
-                }
-            }
-        } else if (action === 'fetch-models') {
-            const kind = button.dataset.kind;
-            const section = root()?.querySelector(`[data-api="${kind}"]`);
-            const statusNode = section?.querySelector('[data-state="models-status"]');
-            const selectNode = section?.querySelector('[data-field="fetchedModel"]');
-            const modelInput = section?.querySelector('[data-field="model"]');
-            if (!actions?.fetchModels) throw new Error('当前版本暂不支持拉取模型列表');
-            button.disabled = true;
-            const prevLabel = button.textContent;
-            button.textContent = '拉取中…';
-            if (statusNode) {
-                statusNode.textContent = '正在拉取模型列表…';
-                statusNode.dataset.kind = 'muted';
-            }
-            try {
-                const res = await actions.fetchModels(kind, draft(kind));
-                const models = Array.isArray(res?.models)
-                    ? res.models
-                    : (Array.isArray(res?.ids) ? res.ids.map(id => ({ id, label: id })) : []);
-                const fmtLabel = res?.format === 'google' ? 'Google 原生' : 'OpenAI 兼容';
-                if (selectNode?.isConnected) {
-                    if (models.length) {
-                        const currentVal = String(modelInput?.value || '').trim();
-                        const placeholderOpt = `<option value="">选择已拉取的模型（共 ${models.length} 个）…</option>`;
-                        const opts = models.map(m => `<option value="${escapeHtml(m.id)}" ${m.id === currentVal ? 'selected' : ''}>${escapeHtml(m.label || m.id)}</option>`).join('');
-                        selectNode.innerHTML = placeholderOpt + opts;
-                        selectNode.hidden = false;
-                    } else {
-                        selectNode.innerHTML = '';
-                        selectNode.hidden = true;
-                    }
-                }
-                if (statusNode?.isConnected) {
-                    statusNode.textContent = models.length
-                        ? `✓ 已拉取 ${models.length} 个模型（${fmtLabel}）`
-                        : `未返回可用模型（${fmtLabel}），请手动填写模型名`;
-                    statusNode.dataset.kind = models.length ? 'ok' : 'warn';
-                }
-            } catch (error) {
-                if (statusNode?.isConnected) {
-                    statusNode.textContent = error?.message || String(error);
-                    statusNode.dataset.kind = 'error';
-                }
-            } finally {
-                if (button.isConnected) {
-                    button.disabled = false;
-                    button.textContent = prevLabel;
-                }
-            }
-            return;
-        } else if (action==='checkRegex' || action==='repairRegex') {
-            if (action==='repairRegex') {
-                if (!await confirmChange('启用图谱隐藏？','只启用哈啰的显示规则并停用相同标准副本，保留自定义规则和三红预设。','启用',{danger:false})) return;
-                actions.repairDisplayRegex();
-            }
-            refreshMemoryPanel();
-            return;
-        } else if (action === 'savePrompt' || action === 'resetPrompt' || action === 'copyPrompt') {
-            const key = button.dataset.promptKey;
-            if (!key) return;
-            const textarea = root()?.querySelector(`[data-prompt-editor="${key}"]`);
-            if (action === 'copyPrompt') {
-                const text = textarea ? textarea.value : '';
-                if (!text) return setNotice('提示词为空', 'warn');
-                try {
-                    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
-                    else throw Error('当前环境不支持剪贴板 API');
-                    setNotice('✓ 提示词已复制', 'ok');
-                } catch (err) {
-                    setNotice(err?.message || '复制失败，请手动全选复制', 'warn');
-                }
-                return;
-            }
-            if (!actions?.savePrompt) return setNotice('当前版本不支持保存自定义提示词', 'warn');
-            button.disabled = true;
-            try {
-                if (action === 'resetPrompt') {
-                    await actions.resetPrompt(key);
-                    promptDrafts.delete(key);
-                    setNotice('✓ 已恢复默认提示词', 'ok');
-                } else {
-                    const value = textarea ? textarea.value : '';
-                    const res = await actions.savePrompt(key, value);
-                    promptDrafts.delete(key);
-                    setNotice(res?.isCustom ? '✓ 自定义提示词已保存并生效' : '✓ 内容与默认一致，已切回默认提示词', 'ok');
-                }
-                refreshMemoryPanel();
-            } finally {
-                if (button.isConnected) button.disabled = false;
-            }
-            return;
-        } else if (action === 'test' || action==='vectorLoad') {
-            const kind = button.dataset.kind;
-            const resultNode = root()?.querySelector(`[data-api-result="${kind}"]`);
-            button.disabled = true;
-            button.textContent = '测试中…';
-            if (resultNode) resultNode.textContent = '';
-            try {
-                const result = await actions.testApi(kind, draft(kind), action==='vectorLoad');
-                if (resultNode?.isConnected) resultNode.textContent = typeof result === 'string' ? result : (result?.message || '连接成功');
-            } catch (error) {
-                if (resultNode?.isConnected) resultNode.textContent = error?.message || String(error);
-            } finally {
-                if (button.isConnected) {
-                    button.disabled = false;
-                    button.textContent = action==='vectorLoad'?'模拟召回':'测试连接';
-                    updateApiVisibility(button.closest('.egm-api'));
-                }
-            }
-        } else if (action === 'bindLegacyProbe' || action === 'bindLegacyForce') {
-            if (!actions?.bindLegacyVectors) throw new Error('当前版本暂不支持旧向量认领');
-            const force = action === 'bindLegacyForce';
-            if (apiDirty.vector) return setNotice('请先保存向量接口设置。','warn');
-            const state = actions.getState();
-            if (force && !await confirmChange('直接沿用旧向量？',
-                `将为当前聊天中维度匹配的旧向量绑定「${state.vectorApi?.model || '当前模型'}」。维度未知时会发送固定测试文本。跳过相似度校验可能导致召回错位，请仅在确认原模型相同时沿用。`,
-                '确认沿用',{danger:true})) return;
-            button.disabled = true;
-            try {
-                const res = await actions.bindLegacyVectors({force,confirmed:force,revision:state.vectorRevision});
-                const kind = res?.noticeKind || (res?.ok ? 'ok' : (res?.status === 'mismatch' ? 'warn' : (res?.status === 'error' ? 'error' : 'muted')));
-                setNotice(res?.message || (force ? '已直接沿用当前向量空间。' : '已完成旧向量探针校验。'), kind);
-            } finally {
-                if (button.isConnected) button.disabled = false;
-            }
-        } else if (action === 'saveNpcMeta') {
-            await saveNpcMetaFromPanel();
-        } else if (action === 'toggleFactCore') {
-            const factId = button.dataset.factId;
-            const cur = button.dataset.isCore === '1';
-            if (!factId || !actions?.toggleFactCore) return;
-            const res = await actions.toggleFactCore(factId, !cur);
-            if (res?.ok) {
-                roleDetails.clear();
-                refreshMemoryPanel();
-                setNotice(res.isCore ? '⭐ 已标为核心记忆（常驻提示词顶部）' : '已取消核心记忆标记', 'ok');
-            } else {
-                setNotice('未能切换核心标记：记忆任务运行中或聊天已切换', 'warn');
-            }
-        } else if (action === 'revokeFact') {
-            const factId = button.dataset.factId;
-            if (!selectedNpcId || !factId || !actions?.revokeNpcFact) return;
-            if (!await confirmChange('撤销知情？', correctionWarning(selectedNpcId,factId), '撤销知情')) return;
-            if (!await actions.revokeNpcFact(selectedNpcId, factId)) return setNotice('撤销失败，记录已变化。', 'warn');
-            setNotice(`✓ 已更正「${selectedNpcId}」的知情记录`, 'ok');
-        } else if (action === 'deleteFact') {
-            const factId = button.dataset.factId;
-            if (!selectedNpcId || !factId || !actions?.deleteFact) return;
-            // A card can show hearsay or a forgotten placeholder. Deletion
-            // removes the shared fact, so confirm the actual current record.
-            const shown = lastList?.items.find(item => item.factId === factId);
-            const live = actions.inspectNpc(selectedNpcId)?.items?.find(item => item.factId === factId);
-            if (!shown || !live || editKey(live) !== editKey(shown)) {
-                roleDetails.clear();
-                refreshMemoryPanel();
-                return setNotice('记录已变更，请核对后再删除。', 'warn');
-            }
-            const quote = `客观事实 · 第 ${live.messageId} 楼 · ${live.shortId || factId}\n${live.content}`;
-            if (!await confirmChange('删除这条事实？','所有知情角色都会失去这条记录。仅想更正一个角色时，请使用「撤知情」。','删除事实',{quote})) return;
-            if (!await actions.deleteFact(factId)) return setNotice('记录已变更或正在回填，未删除事实。', 'warn');
-            setNotice('✓ 已删除该条记忆', 'ok');
-        } else if (action === 'recoverPreview') {
-            const preview=confirmedPreviewActions.get(button);
-            if (!preview?.recover || preview.floor!==root()?.querySelector('[data-preview-field="floor"]')?.value) return;
-            if (!await confirmChange('仅补提这段候选正文？','确认候选不含计划或私密内容后，将通过建图接口补提本楼。原聊天不变。','补提此楼',{quote:preview.candidate,danger:false})) return;
-            if (!button.isConnected || confirmedPreviewActions.get(button)!==preview) return;
-            const result=await preview.recover();
-            if (button.isConnected && confirmedPreviewActions.get(button)===preview && result?.succeeded) {
-                updateFloorPreviewDom(root(),await actions.previewFloor(Number(preview.floor)));
-            }
-            if (result?.succeeded) setNotice(result.completed?'本楼已补提，请核对知情记录':'没有新增可核实记录','info');
-            else setNotice('未完成补提，请查看回填进度','warn');
-        } else if (action === 'previewFloor') {
-            const panelNode = root();
-            const floorInput = panelNode?.querySelector('[data-preview-field="floor"]');
-            const floorNum = Number(floorInput?.value) || 0;
-            const currentFilter = {
-                includeTags: (panelNode?.querySelector('[data-tabpanel="backfill"] [data-config-field="includeTags"]') || panelNode?.querySelector('[data-config-field="includeTags"]'))?.value || '',
-                includeRegex: panelNode?.querySelector('[data-config-field="includeRegex"]')?.value || '',
-                excludeTags: (panelNode?.querySelector('[data-tabpanel="backfill"] [data-config-field="excludeTags"]') || panelNode?.querySelector('[data-config-field="excludeTags"]'))?.value || '',
-                excludeRegex: panelNode?.querySelector('[data-config-field="excludeRegex"]')?.value || '',
-            };
-            if (actions?.previewFloor) {
-                button.disabled = true;
-                const prevLabel = button.textContent;
-                button.textContent = '预览中…';
-                try {
-                    const res = await actions.previewFloor(floorNum, currentFilter);
-                    updateFloorPreviewDom(panelNode, res);
-                } finally {
-                    if (button.isConnected) {
-                        button.disabled = false;
-                        button.textContent = prevLabel;
-                    }
-                }
-            }
-        } else if (action === 'exportUpgradeCopy') {
-            const res=await actions.exportUpgradeCopy();
-            triggerJsonDownload(res.filename,res.json);
-            setNotice('已导出升级前图谱，不含向量。','ok');
-        } else if (action === 'exportCompact') {
-            if (!actions?.exportGraphFile) throw new Error('当前版本暂不支持导出备份');
-            const res = await actions.exportGraphFile({ includeEmbeddings: false });
-            if (!res?.json) throw new Error('导出结果为空');
-            triggerJsonDownload(res.filename, res.json);
-            setNotice(`✓ 已导出：${res.filename || 'epistemic-graph-backup.json'}`, 'ok');
-        } else if (action === 'importFile') {
-            root()?.querySelector('[data-wb="importFileInput"]')?.click();
-            return;
-        } else if (action === 'unhidePluginFloors') {
-            if (!actions?.unhidePluginFloors) throw new Error('当前版本暂不支持恢复插件隐藏楼层');
-            const res = await actions.unhidePluginFloors();
-            setNotice(res?.message || '✓ 已恢复插件隐藏的楼层', 'ok');
-        } else if (action === 'clearChat') {
-            if (!await confirmChange('清空本聊记忆？','将移除当前聊天的记忆图谱、本机升级副本和修复前双份备份。建议先导出备份。','清空记忆')) return;
-            if (!actions?.clearGraph) throw new Error('当前版本暂不支持清空记忆');
-            await actions.clearGraph();
-            clearAuditOutputs(root());
-            auditReportChatId = '';
-            setNotice('✓ 已清空本聊记忆', 'ok');
-        }
+        const handler = resolvePanelActionHandler(action);
+        const outcome = handler ? await handler({ action, button, panel, memoryState }) : null;
+        if (outcome === ACTION_HANDLED) return;
     } catch (error) {
         const msg = error?.message || String(error);
         setNotice(action === 'start' ? `记忆提取失败：${msg}` : msg, 'error', 0);
@@ -5331,6 +5463,8 @@ function bindPanel() {
     });
     if (typeof mountChoices === 'function') choices = mountChoices(panel);
     if (typeof mountScroll === 'function') scrollUI = mountScroll(panel);
+    panel.addEventListener('compositionstart', () => { imeComposing = true; }, true);
+    panel.addEventListener('compositionend', () => { imeComposing = false; }, true);
     panel.addEventListener('click', handleClick);
     panel.addEventListener('toggle', openLogDetails, true);
     panel.querySelector('[data-state="relationEditor"]')?.addEventListener?.('cancel', event => {
@@ -7211,126 +7345,22 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
     showLogList(listNode, chatId, html, deferred, judgeBusy);
 }
 
-export function refreshMemoryPanel() {
-    const panel = root();
-    if (panel && actions?.getState) refreshPanel(panel, actions.getState());
+function isPanelInputProtected(panel, slice) {
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    if (!activeEl || !panel?.contains?.(activeEl)) return false;
+    const isTextControl = typeof activeEl.matches === 'function' && activeEl.matches('input, textarea, [contenteditable="true"]');
+    if (!isTextControl) return false;
+    if (imeComposing) return true;
+    if (slice && slice !== 'all') {
+        if (visibleEditor?.box?.contains?.(activeEl)) return true;
+        if (typeof activeEl.closest === 'function' && activeEl.closest('[data-wb="npcProfileCard"], [data-wb="addFactDrawer"], [data-state="relationEditor"], [data-state="commitmentEditor"]')) {
+            return true;
+        }
+    }
+    return false;
 }
 
-function refreshPanel(panel, state) {
-    const inspector = state.inspector || {};
-    renderSnapshotReview(panel,state);
-    const upgradeCopyBtn=panel.querySelector('[data-action="exportUpgradeCopy"]');
-    if (upgradeCopyBtn) upgradeCopyBtn.hidden=!inspector.upgradeCopy;
-
-    const factCount = Number(inspector.factCount ?? state.factCount) || 0;
-    const npcCount = Array.isArray(inspector.npcs) ? inspector.npcs.length : 0;
-    const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
-    const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
-    const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
-    // Persona changes can occur without a chat switch. Drop the private
-    // selection, chart, and edit snapshot before exposing another identity.
-    const identity = JSON.stringify([inspector.persona?.id, inspector.persona?.name]);
-    const changedIdentity = Boolean(panelPersonaKey && identity !== panelPersonaKey);
-    panelPersonaKey = identity;
-    if (changedIdentity || (roleChat && roleChat !== inspector.chatId)) {
-        choices?.close();
-        if (typeof dismissConfirmation === 'function') dismissConfirmation(panel);
-    }
-    if (changedIdentity) {
-        closeRelationEditor();
-        closeCommitmentEditor();
-        updatePersonaPill(panel, null);
-        if (selectedNpcId && (!Array.isArray(inspector.npcs) || !inspector.npcs.some(n => n.id === selectedNpcId))) {
-            selectPanelRole(inspector.persona?.id || '');
-        }
-        renderWorkbench(state);
-    }
-    // 第二轮#12: 面板已打开时若发生聊天切换，自动隐藏并清空旧聊天的矩阵详情与体检报告 DOM
-    if (changedIdentity || (matrixDetailChatId && inspector.chatId !== matrixDetailChatId)) {
-        closeMatrixDetail();
-    }
-    if (changedIdentity || matrixChatId !== (inspector.chatId || '')) {
-        const previousSection = matrixChatId === inspector.chatId ? matrixSection : 'knowledge';
-        resetMatrixSession(inspector.chatId);
-        matrixSection = previousSection;
-        // Do not retain the previous conversation's results behind an inactive tab.
-        const section = panel.querySelector('[data-tabpanel="matrix"]');
-        if (section) section.innerHTML = matrixWorkspaceHtml();
-    }
-    if (auditReportChatId && inspector.chatId !== auditReportChatId) {
-        clearAuditOutputs(panel);
-        auditReportChatId = '';
-    }
-
-    const ta = inspector.transam;
-    panel.dataset.transam = ta?.detected ? 'on' : 'off';
-    const uiTheme = resolveUiTheme(state);
-    panel.dataset.uiTheme = uiTheme;
-    if (typeof syncHostTone === 'function') syncHostTone(panel);
-    const activeThemePill = panel.querySelector('[data-state="activeThemePill"]');
-    if (activeThemePill) activeThemePill.textContent = themeLabelById(uiTheme);
-    panel.querySelectorAll('[data-action="setUiTheme"]').forEach(btn => {
-        btn.classList.toggle('is-active', btn.dataset.uiTheme === uiTheme);
-        btn.setAttribute('aria-pressed',String(btn.dataset.uiTheme === uiTheme));
-    });
-    const headerTaBadge = panel.querySelector('[data-state="headerTaBadge"]');
-    if (headerTaBadge) {
-        headerTaBadge.hidden = !ta?.detected;
-        if (ta?.detected) {
-            headerTaBadge.textContent = `TRANS-AM ${ta.activeTier || ta.presetVersion || ''}`.trim();
-            if (ta.tierColor) {
-                headerTaBadge.style.borderColor = ta.tierColor;
-                headerTaBadge.style.color = ta.tierColor;
-            }
-        }
-    }
-    // Drop deferred traces as soon as the host changes conversations,
-    // even with the log page hidden or its search box still focused.
-    const changedLogChat = logsRenderedChatId && logsRenderedChatId !== (inspector.chatId || '');
-    if (changedLogChat) {
-        const list = panel.querySelector('[data-state="logsList"]');
-        if (list) {
-            logMarkup.delete(list);
-            list.innerHTML = '';
-        }
-        logDetailOpenState.clear();
-        logPromptOpenState.clear();
-        logsRenderedChatId = '';
-        logPage = 0;
-    }
-    const logs = activeTab === 'logs' ? actions.getLogs?.() : null;
-    const logSummarySnap = logs?.summary || actions.getLogSummary?.() || actions.getLogs?.()?.summary || {};
-    const ovDot = panel.querySelector('[data-tab-dot="overview"]');
-    if (ovDot) ovDot.hidden = !(ta?.pendingSync || (ta?.detected && !ta?.patched && ta?.blockingHiddenFloors?.length) || (ta?.report?.stale > 0) || (ta?.report?.pending > 0) || (ta?.report?.partial > 0) || ta?.report?.gapFloors?.length || (ta?.report?.graphAudit?.totals?.issues > 0));
-    const logsDot = panel.querySelector('[data-tab-dot="logs"]');
-    if (logsDot) logsDot.hidden = !((logSummarySnap.unratedRecallCount || 0) > 0);
-    const memDot = panel.querySelector('[data-tab-dot="memories"]');
-    if (memDot) {
-        const hasPendingCand = Array.isArray(inspector.npcs) && inspector.npcs.some(n => {
-            if (typeof n.hasAliasCandidates === 'boolean') return n.hasAliasCandidates;
-            return Boolean(actions?.inspectNpc?.(n.id)?.aliasCandidates?.length);
-        });
-        memDot.hidden = !hasPendingCand;
-    }
-    renderBridgeBanner(panel, inspector);
-
-    const chatNode = panel.querySelector('[data-state="chat"]');
-    if (chatNode) {
-        chatNode.textContent = chatLabel;
-        chatNode.title = chatLabel;
-    }
-    const floorNode = panel.querySelector('[data-state="headerFloor"]');
-    if (floorNode) floorNode.textContent = currentFloorLabel(state);
-    const countsNode = panel.querySelector('[data-state="counts"]');
-    const timelineSuffix = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${inspector.timeAnchor.currentLabel}` : '';
-    if (countsNode) countsNode.textContent = `${npcCount} 位角色 · ${factCount} 条记忆 · 历史裁剪标记 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼${timelineSuffix}`;
-    const coverageNode = panel.querySelector('[data-state="coverageCounts"]');
-    if (coverageNode) coverageNode.textContent = `历史裁剪标记 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼`;
-    const backendSyncNode = panel.querySelector('[data-state="backendSync"]');
-    if (backendSyncNode) backendSyncNode.textContent = `酒馆后端同步状态：${formatBackendSyncText(inspector)}`;
-
-    const s = state.settings || {};
-
+function syncPanelConfigFields(panel, state, ta, s) {
     const syncField = (name, value, isCheckbox = false) => {
         const nodes = panel.querySelectorAll(`[data-config-field="${name}"]`);
         if (!nodes.length) return;
@@ -7492,6 +7522,9 @@ function refreshPanel(panel, state) {
         const row = panel.querySelector(`[data-config="${key}"]`);
         if (row) row.hidden = s.llmRerank !== true;
     }
+}
+
+function syncPanelApiCards(panel, state) {
     for (const kind of apiKinds) {
         const status = panel.querySelector(`[data-api="${kind}"] [data-state="keyStatus"]`);
         if(status) status.textContent = state.keyStatus?.[kind] || '';
@@ -7539,7 +7572,9 @@ function refreshPanel(panel, state) {
         }
     }
     syncPromptEditors(panel, state);
+}
 
+function syncPanelBackfillControls(panel, state, inspector, coveredFloorCount, pluginHiddenCount) {
     const unhideBtn = panel.querySelector('[data-action="unhidePluginFloors"]');
     if (unhideBtn) unhideBtn.disabled = !state.hasChat || pluginHiddenCount === 0;
 
@@ -7601,17 +7636,156 @@ function refreshPanel(panel, state) {
             legacyText.textContent = `共 ${legacyCount} 条未绑定空间向量${probeStatus}`;
         }
     }
+}
 
-    renderOverviewTab(panel, state);
+export function refreshMemoryPanel(slice = 'all') {
+    const panel = root();
+    if (panel && actions?.getState) refreshPanel(panel, actions.getState(), slice);
+}
+
+function refreshPanel(panel, state, slice = 'all') {
+    const inspector = state.inspector || {};
+    renderSnapshotReview(panel,state);
+    const upgradeCopyBtn=panel.querySelector('[data-action="exportUpgradeCopy"]');
+    if (upgradeCopyBtn) upgradeCopyBtn.hidden=!inspector.upgradeCopy;
+
+    const factCount = Number(inspector.factCount ?? state.factCount) || 0;
+    const npcCount = Array.isArray(inspector.npcs) ? inspector.npcs.length : 0;
+    const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
+    const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
+    const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
+    // Persona changes can occur without a chat switch. Drop the private
+    // selection, chart, and edit snapshot before exposing another identity.
+    const identity = JSON.stringify([inspector.persona?.id, inspector.persona?.name]);
+    const changedIdentity = Boolean(panelPersonaKey && identity !== panelPersonaKey);
+    const changedChat = Boolean(roleChat && roleChat !== inspector.chatId);
+    panelPersonaKey = identity;
+    if (changedIdentity || changedChat) {
+        choices?.close();
+        if (typeof dismissConfirmation === 'function') dismissConfirmation(panel);
+    }
+    if (changedIdentity) {
+        closeRelationEditor();
+        closeCommitmentEditor();
+        updatePersonaPill(panel, null);
+        if (selectedNpcId && (!Array.isArray(inspector.npcs) || !inspector.npcs.some(n => n.id === selectedNpcId))) {
+            selectPanelRole(inspector.persona?.id || '');
+        }
+        renderWorkbench(state);
+    }
+    // 第二轮#12: 面板已打开时若发生聊天切换，自动隐藏并清空旧聊天的矩阵详情与体检报告 DOM
+    if (changedIdentity || (matrixDetailChatId && inspector.chatId !== matrixDetailChatId)) {
+        closeMatrixDetail();
+    }
+    if (changedIdentity || matrixChatId !== (inspector.chatId || '')) {
+        const previousSection = matrixChatId === inspector.chatId ? matrixSection : 'knowledge';
+        resetMatrixSession(inspector.chatId);
+        matrixSection = previousSection;
+        // Do not retain the previous conversation's results behind an inactive tab.
+        const section = panel.querySelector('[data-tabpanel="matrix"]');
+        if (section) section.innerHTML = matrixWorkspaceHtml();
+    }
+    if (auditReportChatId && inspector.chatId !== auditReportChatId) {
+        clearAuditOutputs(panel);
+        auditReportChatId = '';
+    }
+
+    const ta = inspector.transam;
+    panel.dataset.transam = ta?.detected ? 'on' : 'off';
+    const uiTheme = resolveUiTheme(state);
+    panel.dataset.uiTheme = uiTheme;
+    if (typeof syncHostTone === 'function') syncHostTone(panel);
+    const activeThemePill = panel.querySelector('[data-state="activeThemePill"]');
+    if (activeThemePill) activeThemePill.textContent = themeLabelById(uiTheme);
+    panel.querySelectorAll('[data-action="setUiTheme"]').forEach(btn => {
+        btn.classList.toggle('is-active', btn.dataset.uiTheme === uiTheme);
+        btn.setAttribute('aria-pressed',String(btn.dataset.uiTheme === uiTheme));
+    });
+    const headerTaBadge = panel.querySelector('[data-state="headerTaBadge"]');
+    if (headerTaBadge) {
+        headerTaBadge.hidden = !ta?.detected;
+        if (ta?.detected) {
+            headerTaBadge.textContent = `TRANS-AM ${ta.activeTier || ta.presetVersion || ''}`.trim();
+            if (ta.tierColor) {
+                headerTaBadge.style.borderColor = ta.tierColor;
+                headerTaBadge.style.color = ta.tierColor;
+            }
+        }
+    }
+    // Drop deferred traces as soon as the host changes conversations,
+    // even with the log page hidden or its search box still focused.
+    const changedLogChat = logsRenderedChatId && logsRenderedChatId !== (inspector.chatId || '');
+    if (changedLogChat) {
+        const list = panel.querySelector('[data-state="logsList"]');
+        if (list) {
+            logMarkup.delete(list);
+            list.innerHTML = '';
+        }
+        logDetailOpenState.clear();
+        logPromptOpenState.clear();
+        logsRenderedChatId = '';
+        logPage = 0;
+    }
+    const logs = activeTab === 'logs' ? actions.getLogs?.() : null;
+    const logSummarySnap = logs?.summary || actions.getLogSummary?.() || actions.getLogs?.()?.summary || {};
+    const ovDot = panel.querySelector('[data-tab-dot="overview"]');
+    if (ovDot) ovDot.hidden = !(ta?.pendingSync || (ta?.detected && !ta?.patched && ta?.blockingHiddenFloors?.length) || (ta?.report?.stale > 0) || (ta?.report?.pending > 0) || (ta?.report?.partial > 0) || ta?.report?.gapFloors?.length || (ta?.report?.graphAudit?.totals?.issues > 0));
+    const logsDot = panel.querySelector('[data-tab-dot="logs"]');
+    if (logsDot) logsDot.hidden = !((logSummarySnap.unratedRecallCount || 0) > 0);
+    const memDot = panel.querySelector('[data-tab-dot="memories"]');
+    if (memDot) {
+        const hasPendingCand = Array.isArray(inspector.npcs) && inspector.npcs.some(n => {
+            if (typeof n.hasAliasCandidates === 'boolean') return n.hasAliasCandidates;
+            return Boolean(actions?.inspectNpc?.(n.id)?.aliasCandidates?.length);
+        });
+        memDot.hidden = !hasPendingCand;
+    }
+    renderBridgeBanner(panel, inspector);
+
+    const chatNode = panel.querySelector('[data-state="chat"]');
+    if (chatNode) {
+        chatNode.textContent = chatLabel;
+        chatNode.title = chatLabel;
+    }
+    const floorNode = panel.querySelector('[data-state="headerFloor"]');
+    if (floorNode) floorNode.textContent = currentFloorLabel(state);
+    const countsNode = panel.querySelector('[data-state="counts"]');
+    const timelineSuffix = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${inspector.timeAnchor.currentLabel}` : '';
+    if (countsNode) countsNode.textContent = `${npcCount} 位角色 · ${factCount} 条记忆 · 历史裁剪标记 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼${timelineSuffix}`;
+    const coverageNode = panel.querySelector('[data-state="coverageCounts"]');
+    if (coverageNode) coverageNode.textContent = `历史裁剪标记 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼`;
+    const backendSyncNode = panel.querySelector('[data-state="backendSync"]');
+    if (backendSyncNode) backendSyncNode.textContent = `酒馆后端同步状态：${formatBackendSyncText(inspector)}`;
+
+    const s = state.settings || {};
+    const syncAll = !slice || slice === 'all';
+    if (syncAll || slice === 'settings' || slice === 'graph' || slice === 'overview') {
+        syncPanelConfigFields(panel, state, ta, s);
+    }
+    if (syncAll || slice === 'settings') {
+        syncPanelApiCards(panel, state);
+    }
+    if (syncAll || slice === 'backfill' || slice === 'graph' || slice === 'overview') {
+        syncPanelBackfillControls(panel, state, inspector, coveredFloorCount, pluginHiddenCount);
+    }
+
+    if (syncAll || slice === 'overview' || slice === 'graph') {
+        renderOverviewTab(panel, state);
+    }
     syncRoleChat(panel, inspector);
-    if (activeTab === 'memories') renderWorkbench(state);
+    const protectActiveInput = !changedIdentity && !changedChat && isPanelInputProtected(panel, slice);
+    if (activeTab === 'memories' && (syncAll || slice === 'memories' || slice === 'graph') && !protectActiveInput) {
+        renderWorkbench(state);
+    }
     const matrixRevokeBtn = panel.querySelector('[data-action="matrixRevoke"]');
     if (matrixRevokeBtn) matrixRevokeBtn.disabled = Boolean(state.running);
-    if (activeTab === 'matrix') renderMatrixTab();
-    if (activeTab === 'logs') {
+    if (activeTab === 'matrix' && (syncAll || slice === 'matrix' || slice === 'graph')) {
+        renderMatrixTab();
+    }
+    if (activeTab === 'logs' && (syncAll || slice === 'logs' || slice === 'graph')) {
         const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
         const editingLogInput = Boolean(activeEl && typeof activeEl.matches === 'function' && activeEl.matches('[data-logs-note], [data-logs="search"]'));
-        if (!editingLogInput || changedLogChat) {
+        if ((!editingLogInput && !imeComposing) || changedLogChat) {
             syncExpandedLogDetailsFromDom();
             renderLogsTab(state, logs);
         }

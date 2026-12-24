@@ -778,7 +778,7 @@ export function scanFloorRosterHints(sentenceIndex, {
         if (a.dialogueOnly !== b.dialogueOnly) return a.dialogueOnly ? 1 : -1;
         const aTotal = a.narrationIds.length + a.pronounIds.length;
         const bTotal = b.narrationIds.length + b.pronounIds.length;
-        return bTotal - aTotal || b.tier - a.tier || a.name.localeCompare(b.name);
+        return bTotal - aTotal || b.tier - a.tier || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     });
 
     return activeHits.slice(0, 16);

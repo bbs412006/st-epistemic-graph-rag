@@ -1278,7 +1278,7 @@ export async function fetchProviderModels(kind, config, keyOverride, signal) {
                 seen.set(id, { id, label });
             }
         }
-        const models = [...seen.values()].sort((a, b) => a.id.localeCompare(b.id));
+        const models = [...seen.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
         return { format, models, ids: models.map(m => m.id) };
     }, {
         signal: effSignal,

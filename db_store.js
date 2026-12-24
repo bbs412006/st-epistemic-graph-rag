@@ -28,6 +28,13 @@ function pairPrefix(chatId,uid) {
 function pairRange(prefix) {
     return IDBKeyRange.bound(prefix,prefix+'\uffff');
 }
+function deltaPrefix(uid) {
+    return 'haro:delta:'+JSON.stringify(String(uid))+':';
+}
+function deltaRange(uid) {
+    const p = deltaPrefix(uid);
+    return IDBKeyRange.bound(p, p + '\uffff');
+}
 
 export class GraphStorage {
     constructor() {
@@ -337,6 +344,100 @@ export class GraphStorage {
         });
     }
 
+    // Incremental delta journal stored under `haro:delta:<uid>:<seq>` inside the
+    // existing chat_graphs object store (zero DB_VERSION upgrade / onblocked risk).
+    async appendGraphDelta(chatId, uid, deltaRecord, { compactAfter = 12 } = {}) {
+        if (!chatId || !uid || !deltaRecord || typeof deltaRecord !== 'object') {
+            return { ok: false, seq: 0, pendingCount: 0, needsCompaction: false };
+        }
+        const prefix = deltaPrefix(uid);
+        const now = Date.now();
+        const db = await this.init();
+        if (!db) {
+            const existingKeys = [...this.memoryFallback.keys()].filter(k => k.startsWith(prefix)).sort();
+            const lastSeq = existingKeys.length ? Number(existingKeys.at(-1).slice(prefix.length)) || 0 : 0;
+            const seq = lastSeq + 1;
+            const key = prefix + String(seq).padStart(16, '0');
+            this.memoryFallback.set(key, structuredClone({
+                chatId: key,
+                ownerChatId: chatId,
+                uid,
+                seq,
+                updatedAt: now,
+                delta: deltaRecord,
+            }));
+            const pendingCount = existingKeys.length + 1;
+            return { ok: true, seq, pendingCount, needsCompaction: pendingCount >= compactAfter };
+        }
+        return new Promise((resolve, reject) => {
+            const tx = guardedTransaction(db, 'readwrite', reject);
+            const store = tx.objectStore(STORE_NAME);
+            let out = { ok: false, seq: 0, pendingCount: 0, needsCompaction: false };
+            const keysReq = store.getAllKeys(deltaRange(uid));
+            keysReq.onsuccess = () => {
+                const keys = Array.isArray(keysReq.result) ? keysReq.result.slice().sort() : [];
+                const lastSeq = keys.length ? Number(String(keys.at(-1)).slice(prefix.length)) || 0 : 0;
+                const seq = lastSeq + 1;
+                const key = prefix + String(seq).padStart(16, '0');
+                store.put({
+                    chatId: key,
+                    ownerChatId: chatId,
+                    uid,
+                    seq,
+                    updatedAt: now,
+                    delta: deltaRecord,
+                });
+                const pendingCount = keys.length + 1;
+                out = { ok: true, seq, pendingCount, needsCompaction: pendingCount >= compactAfter };
+            };
+            tx.oncomplete = () => resolve(out);
+            tx.onerror = (e) => reject(e.target.error);
+            tx.onabort = () => reject(tx.error || new Error('增量帧写入已中止'));
+        });
+    }
+
+    async readGraphDeltas(uid) {
+        if (!uid) return [];
+        const prefix = deltaPrefix(uid);
+        const db = await this.init();
+        if (!db) {
+            const keys = [...this.memoryFallback.keys()].filter(k => k.startsWith(prefix)).sort();
+            return keys.map(k => structuredClone(this.memoryFallback.get(k))).filter(Boolean);
+        }
+        return new Promise((resolve, reject) => {
+            const tx = guardedTransaction(db, 'readonly', reject);
+            const req = tx.objectStore(STORE_NAME).getAll(deltaRange(uid));
+            tx.oncomplete = () => {
+                const rows = Array.isArray(req.result) ? req.result : [];
+                rows.sort((a, b) => (a.seq || 0) - (b.seq || 0));
+                resolve(rows);
+            };
+            tx.onerror = (e) => reject(e.target.error);
+            tx.onabort = () => reject(tx.error || new Error('读取增量帧失败'));
+        });
+    }
+
+    async compactGraphDeltas(chatId, uid, fullGraphData, { guard = false, valid } = {}) {
+        if (!chatId || !uid || !fullGraphData) return false;
+        const ok = await this.saveGraphWithUid(chatId, uid, fullGraphData, { guard, valid });
+        if (!ok) return false;
+        const prefix = deltaPrefix(uid);
+        const db = await this.init();
+        if (!db) {
+            for (const key of [...this.memoryFallback.keys()]) {
+                if (key.startsWith(prefix)) this.memoryFallback.delete(key);
+            }
+            return true;
+        }
+        return new Promise((resolve, reject) => {
+            const tx = guardedTransaction(db, 'readwrite', reject);
+            tx.objectStore(STORE_NAME).delete(deltaRange(uid));
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = (e) => reject(e.target.error);
+            tx.onabort = () => reject(tx.error || new Error('增量帧压实清理失败'));
+        });
+    }
+
     async deleteGraph(chatId) {
         if (!chatId) return false;
         const db = await this.init();
@@ -346,6 +447,10 @@ export class GraphStorage {
                 const uidRec = this.memoryFallback.get('uid:' + aliasRec.targetUid);
                 if (uidRec?.ownerChatId === chatId) {
                     this.memoryFallback.delete('uid:' + aliasRec.targetUid);
+                    const dPrefix = deltaPrefix(aliasRec.targetUid);
+                    for (const key of [...this.memoryFallback.keys()]) {
+                        if (key.startsWith(dPrefix)) this.memoryFallback.delete(key);
+                    }
                 }
             }
             this.memoryFallback.delete('haro:upgrade:210:'+chatId);
@@ -368,6 +473,7 @@ export class GraphStorage {
                     uidReq.onsuccess = () => {
                         if (uidReq.result?.ownerChatId === chatId) {
                             store.delete(uidKey);
+                            store.delete(deltaRange(aliasRec.targetUid));
                         }
                     };
                 }

@@ -3,6 +3,7 @@ import { refreshSkills } from './ability_history.js';
 import {noteAlias, protectAlias, provenCount, mergeAliasProofs, mergeObservations} from './alias_sources.js';
 import {isDisguise} from './character_identity.js';
 import { GROUP_TERMS, MAX_REJECTED_ALIASES, PROFILE_FIELDS, cloneNpcProfile, createNullDict, emptyNpcProfile, hasOwn, isGenericTitleAlias, sanitizeProfileText } from './graph_primitives.js';
+import { getReadIndex } from './graph_read_index.js';
 import { mergeRelationHistory } from './relation_history.js';
 import { remapCommitmentBranch, remapCommitmentPeople } from './commitment_history.js';
 import { addEvidence, cloneEvidence } from './knowledge_history.js';
@@ -104,36 +105,62 @@ export function resolveNpcId(graph, nameOrAlias, options = null) {
     };
 
     // 2. 匹配精确展示名（区分大小写 -> 忽略大小写）
-    const exactNameMatches = [];
-    const ciNameMatches = [];
-    for (const npc of graph.npcs.values()) {
-        if (npc.id.toLowerCase() === lower) return npc.id;
-        if (npc.name === trimmed) exactNameMatches.push(npc.id);
-        else if (typeof npc.name === 'string' && npc.name.trim().toLowerCase() === lower) ciNameMatches.push(npc.id);
-    }
-    if (exactNameMatches.length === 1) return exactNameMatches[0];
-    if (exactNameMatches.length > 1) {
-        const narrowed = narrowByContext(exactNameMatches);
-        return narrowed.length === 1 ? narrowed[0] : trimmed;
-    }
-    if (ciNameMatches.length === 1) return ciNameMatches[0];
-    if (ciNameMatches.length > 1) {
-        const narrowed = narrowByContext(ciNameMatches);
-        return narrowed.length === 1 ? narrowed[0] : trimmed;
-    }
+    let exactNameMatches;
+    let ciNameMatches;
+    let aliasOwners;
+    if (graph.npcs.size >= 16) {
+        const lookup = getReadIndex(graph).getNpcLookup();
+        const idHit = lookup.idLower.get(lower);
+        if (idHit) return idHit;
+        exactNameMatches = lookup.exactName.get(trimmed) || [];
+        const allCi = lookup.ciName.get(lower) || [];
+        ciNameMatches = exactNameMatches.length ? allCi.filter(id => !exactNameMatches.includes(id)) : allCi;
+        aliasOwners = lookup.aliasLower.get(lower) || [];
+        if (exactNameMatches.length === 1) return exactNameMatches[0];
+        if (exactNameMatches.length > 1) {
+            const narrowed = narrowByContext(exactNameMatches);
+            return narrowed.length === 1 ? narrowed[0] : trimmed;
+        }
+        if (ciNameMatches.length === 1) return ciNameMatches[0];
+        if (ciNameMatches.length > 1) {
+            const narrowed = narrowByContext(ciNameMatches);
+            return narrowed.length === 1 ? narrowed[0] : trimmed;
+        }
+        if (!aliasOwners.length) {
+            return lookup.archivedLower.get(lower) || trimmed;
+        }
+    } else {
+        exactNameMatches = [];
+        ciNameMatches = [];
+        for (const npc of graph.npcs.values()) {
+            if (npc.id.toLowerCase() === lower) return npc.id;
+            if (npc.name === trimmed) exactNameMatches.push(npc.id);
+            else if (typeof npc.name === 'string' && npc.name.trim().toLowerCase() === lower) ciNameMatches.push(npc.id);
+        }
+        if (exactNameMatches.length === 1) return exactNameMatches[0];
+        if (exactNameMatches.length > 1) {
+            const narrowed = narrowByContext(exactNameMatches);
+            return narrowed.length === 1 ? narrowed[0] : trimmed;
+        }
+        if (ciNameMatches.length === 1) return ciNameMatches[0];
+        if (ciNameMatches.length > 1) {
+            const narrowed = narrowByContext(ciNameMatches);
+            return narrowed.length === 1 ? narrowed[0] : trimmed;
+        }
 
-    // 3. 匹配别名：严格区分「唯一专属别名」与「泛称/多角色共享歧义称呼」
-    const aliasOwners = [];
-    for (const npc of graph.npcs.values()) {
-        if (Array.isArray(npc.aliases) && npc.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lower)) {
-            aliasOwners.push(npc.id);
+        // 3. 匹配别名：严格区分「唯一专属别名」与「泛称/多角色共享歧义称呼」
+        aliasOwners = [];
+        for (const npc of graph.npcs.values()) {
+            if (Array.isArray(npc.aliases) && npc.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lower)) {
+                aliasOwners.push(npc.id);
+            }
         }
-    }
-    if (!aliasOwners.length) {
-        for (const archivedId of graph.archivedNpcs) {
-            if (typeof archivedId === 'string' && archivedId.toLowerCase() === lower) return archivedId;
+        if (!aliasOwners.length) {
+            for (const archivedId of graph.archivedNpcs) {
+                if (typeof archivedId === 'string' && archivedId.toLowerCase() === lower) return archivedId;
+            }
+            return trimmed;
         }
-        return trimmed;
     }
 
     const generic = isGenericTitleAlias(trimmed);

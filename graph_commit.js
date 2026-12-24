@@ -1,6 +1,6 @@
 // Haro runtime · Serialized writes, published readers, local revision checks and backup.
-import { MODULE, currentChatId, log, toast } from './runtime_config.js';
-import { taskRegistry, buildState, floorState, promptState, storeState, syncHooks } from './runtime_state.js';
+import { MODULE, currentChatId, getSettings, log, toast } from './runtime_config.js';
+import { taskRegistry, buildState, floorState, promptState, runtimeBus, snapshotContributors, storeState, syncHooks } from './runtime_state.js';
 import { graph, storage } from './runtime_session.js';
 import { getContext } from '../../../extensions.js';
 import { boundedTurnWait, notifyTurnWaiters } from './turn_lifecycle.js';
@@ -8,11 +8,17 @@ import { nowMs, traceFlow } from './diagnostics.js';
 import { BACKEND_BACKUP_KEY, buildBackendBackupEnvelopeAsync, graphSnapshotCounts, resolveBestGraphSnapshot } from './backend_sync.js';
 import { floorStamp } from './floor_source.js';
 
-export function publishLocal(chatId, data) {
+export function addSnapshotContributor(name, fn) {
+    return snapshotContributors?.add?.(name, fn) || (() => {});
+}
+
+export function publishLocal(chatId, data, { owned = false } = {}) {
     if (!chatId || currentChatId() !== chatId) return;
-    storeState.published = {chatId, data:typeof structuredClone === 'function' ? structuredClone(data) : JSON.parse(JSON.stringify(data))};
+    const snapshot = owned ? data : (typeof structuredClone === 'function' ? structuredClone(data) : JSON.parse(JSON.stringify(data)));
+    storeState.published = { chatId, data: snapshot };
     storeState.unsavedGraph = '';
     promptState.rerankLruCache?.clear(`${chatId}::`);
+    runtimeBus?.emit?.('graph:published', { chatId, revision: storeState.activeGraphRevision });
 }
 export function graphForSend(chatId) {
     if (!chatId || (storeState.activeWriteContext?.chatId !== chatId && storeState.unsavedGraph !== chatId)) return graph;
@@ -26,11 +32,15 @@ export function generateGraphUid() {
     return 'eg_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
 }
 
-export function enqueueGraphWrite(expectedChatId, taskFn) {
+export function enqueueGraphWrite(expectedChatIdOrLease, taskFn, { requireEnabled = false } = {}) {
+    const lease = expectedChatIdOrLease && typeof expectedChatIdOrLease === 'object' ? expectedChatIdOrLease : null;
+    const expectedChatId = lease ? lease.chatId : expectedChatIdOrLease;
     const owner = storeState.sessionEpoch;
     const run = async () => {
         // A → B → A can reuse a chat name. An old queued write never follows it.
         if (owner !== storeState.sessionEpoch) return false;
+        if (lease && !lease.isValid()) return false;
+        if (requireEnabled && getSettings?.().enabled === false) return false;
         if (!expectedChatId || expectedChatId !== currentChatId() || storeState.activeGraphChatId !== expectedChatId) {
             return false;
         }
@@ -148,7 +158,7 @@ async function drainHostBackup(queue) {
     }
 }
 
-export async function persistSerializedData(chatId, serialized, { syncBackend = true, preserveMeta = false, targetGraph = graph, stagedGuard = null } = {}) {
+export async function persistSerializedData(chatId, serialized, { syncBackend = true, preserveMeta = false, targetGraph = graph, stagedGuard = null, ownedSnapshot = false } = {}) {
     if (!chatId || storeState.blockedGraphChat === chatId) return false;
     const ctx = getContext();
     if (ctx?.chatId !== chatId && storeState.activeWriteContext?.chatId !== chatId) return false;
@@ -156,21 +166,22 @@ export async function persistSerializedData(chatId, serialized, { syncBackend = 
     if (hasMetaContext && graphSourceChanged(ctx, storeState.graphSyncBase))
         return freezeGraphSync(chatId, '保存前发现聊天标识或快照已变化');
     if (storeState.activeGraphChatId === chatId) {
-        // Backfill can be the first observer of a silent edit. Retain its verified
-        // snapshot on the next save (e.g. a manual grant or content correction).
-        const stamps = serialized._floorStamps;
-        if (ctx?.chatId === chatId && Array.isArray(stamps) && stamps.length === ctx.chat?.length &&
-            (stamps.length !== floorState.lastChatFloorStamps.length || stamps.some((s, i) => s !== floorState.lastChatFloorStamps[i]?.split('#', 1)[0])) &&
-            stamps.every((s, i) => s === floorStamp(ctx.chat[i]))) syncHooks.initFloorSwipeMap(ctx.chat);
-        serialized._failedRealtime = syncHooks.failureRows(chatId, targetGraph);
-        serialized._pendingRealtime = [...buildState.interruptedTurns.values()].filter(item => item.chatId === chatId);
-        // If the app closes during extraction, the reply is already in chat
-        // but has not reached its inline parser. Save only its source stamps.
-        if (buildState.openingWork?.source.chatId === chatId) {
-            const i = serialized._pendingRealtime.findIndex(item => item.floor === 0);
-            if (i >= 0) serialized._pendingRealtime[i] = { ...serialized._pendingRealtime[i], afterOpening:buildState.openingWork.reply };
+        if (snapshotContributors?.size?.() > 0) {
+            snapshotContributors.apply({ chatId, serialized, ctx, targetGraph });
+        } else {
+            // Fallback for isolated unit harnesses that boot graph_commit without index.js.
+            const stamps = serialized._floorStamps;
+            if (ctx?.chatId === chatId && Array.isArray(stamps) && stamps.length === ctx.chat?.length &&
+                (stamps.length !== floorState.lastChatFloorStamps.length || stamps.some((s, i) => s !== floorState.lastChatFloorStamps[i]?.split('#', 1)[0])) &&
+                stamps.every((s, i) => s === floorStamp(ctx.chat[i]))) syncHooks.initFloorSwipeMap(ctx.chat);
+            serialized._failedRealtime = syncHooks.failureRows(chatId, targetGraph);
+            serialized._pendingRealtime = [...buildState.interruptedTurns.values()].filter(item => item.chatId === chatId);
+            if (buildState.openingWork?.source.chatId === chatId) {
+                const i = serialized._pendingRealtime.findIndex(item => item.floor === 0);
+                if (i >= 0) serialized._pendingRealtime[i] = { ...serialized._pendingRealtime[i], afterOpening: buildState.openingWork.reply };
+            }
+            serialized._staleInline = [...buildState.staleInline].map(([floor, hashes]) => [floor, [...hashes]]);
         }
-        serialized._staleInline = [...buildState.staleInline].map(([floor, hashes]) => [floor, [...hashes]]);
     }
 
     const write = storeState.activeWriteContext?.chatId === chatId ? storeState.activeWriteContext : null;
@@ -215,7 +226,10 @@ export async function persistSerializedData(chatId, serialized, { syncBackend = 
     if (currentChatId()===chatId) {
         storeState.activeGraphRevision=revision;
         storeState.activeGraphUpdatedAt=updatedAt;
-        if (!stagedGuard && storeState.activeGraphChatId===chatId) publishLocal(chatId,serialized);
+        if (!stagedGuard && storeState.activeGraphChatId===chatId) publishLocal(chatId, serialized, { owned: ownedSnapshot });
+        targetGraph?._dirtyDelta?.clear?.();
+        runtimeBus?.emit?.('graph:committed', { chatId, revision, updatedAt });
+        runtimeBus?.emit?.('ui:dirty', { slice: 'graph', chatId, revision });
     }
     traceFlow(storage.memoryOnly?'memory':'stored',write?.floor ?? -1,
         {revision,ms:Math.round(nowMs()-savedAt)},!!storage.memoryOnly,chatId);
@@ -295,5 +309,5 @@ export async function persistCurrentGraph(targetChatId = currentChatId(), option
     if (targetChatId === storeState.activeGraphChatId && floorState.lastChatFloorStamps.length) {
         data._floorStamps = floorState.lastChatFloorStamps.map(key => key.split('#', 1)[0]);
     }
-    return persistSerializedData(targetChatId, data, options);
+    return persistSerializedData(targetChatId, data, { ...options, ownedSnapshot: true });
 }

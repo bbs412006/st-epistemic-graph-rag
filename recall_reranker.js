@@ -257,7 +257,7 @@ export async function rerankCandidatesWithLlm({
         picked.sort((a, b) =>
             (b.llmRerankScore - a.llmRerankScore) ||
             ((b.score || 0) - (a.score || 0)) ||
-            String(a.factId).localeCompare(String(b.factId))
+            (String(a.factId) < String(b.factId) ? -1 : String(a.factId) > String(b.factId) ? 1 : 0)
         );
         return {
             ok: true,

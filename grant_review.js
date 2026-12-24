@@ -4,10 +4,11 @@
 import { sceneOnly } from './fact_policy.js';
 import { npcGrantVerifier } from './npc_evidence.js';
 import { handoverRefused } from './encounter_action.js';
+import { normalizeComparisonKey } from './text_norm.js';
 
 const array = a => Array.isArray(a) ? a : [];
 const text = s => typeof s === 'string' ? s.trim() : '';
-const key = s => text(s).normalize('NFKC').replace(/[\s，,。.!！、：“”"「」『』]/gu,'');
+const key = s => normalizeComparisonKey(s, { stripSymbols: true });
 const doubtful = /如果|假如|假设|要是|设想|梦见|梦到|计划|准备|打算|假装|佯装|似乎|据说|听说|听闻|传言|怀疑|可能|以为|显然|回忆|曾经|心里|心想|差点|险些|没有|不曾|没能|未能|不知|并未|并非|无法|拒绝|否认|想象|[？?]/u;
 const acting = /^(?:已(?:经)?|亲手|亲自|自行|刚刚|独自|主动|直接|随后|随即|终于|当场|正式|顺手|缓缓|轻轻|悄悄|偷偷)*(?:把|将(?!会|要)|打开|拉开|推开|关上|藏起|取出|拿出|收起|拿起|交给|递给|交还|收到|拿到|接过|收下|递出|签收|签署|签下|提交|完成|取走|捡起|握住|拉住|抱住|抱起?|公主抱|挂断|接听|拨通|发出|送出|找到|找回|来到|走到|到达|抵达|返回|走进|离开|加入|参加|辞去|辞职|买下|答应|同意|拒收|救下|写下|说出|取回|获得|赢得|翻开|放下|递交|保管|决定|付清|承诺|付了|受伤|扭伤|受邀|解开|敲响|点亮|换上|穿上|脱下|褪下?|告诉|通知|宣布|出示|展示|掐动|穿过|扯开|按住|压住?|跨坐|游近?|靠|扶|牵|吻|亲吻?|舔吻?|揉|捏住?|追问|威胁|反压|回敬|带走?|领|请|迎|推|拉|拽|抓|扣住|抵在?|封住|称|宣称|要求|坚持|提出|承认|解释|回答|反问|询问)/u;
 const sight = /^(?:亲眼|亲耳|清楚地?|恰好|刚好|终于|意外|当场)*(?:看见|看到|看清|目睹|听到|听见|听清|认出|读到|发现了?)/u;

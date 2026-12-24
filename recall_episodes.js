@@ -82,7 +82,7 @@ export function buildNpcEpisodes({
         ordered.push({ factId, floor, orderIndex, daySig, visEnts, terms, sourceType: edge.sourceType || 'WITNESS', vec });
     }
 
-    ordered.sort((a, b) => a.floor - b.floor || a.orderIndex - b.orderIndex || a.factId.localeCompare(b.factId));
+    ordered.sort((a, b) => a.floor - b.floor || a.orderIndex - b.orderIndex || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0));
     if (!ordered.length) return [];
 
     const rawSegments = [];
@@ -279,7 +279,7 @@ export function scoreNpcEpisodes({
             if (sal < 0.58 && dRel < 0.25) continue;
             companions.push({ fId, evId, sal, dRel, priority: sal * 0.65 + dRel * 0.35 });
         }
-        companions.sort((a, b) => b.priority - a.priority || a.fId.localeCompare(b.fId));
+        companions.sort((a, b) => b.priority - a.priority || (a.fId < b.fId ? -1 : a.fId > b.fId ? 1 : 0));
 
         const boostedEvents = new Set();
         let boostedCount = 0;

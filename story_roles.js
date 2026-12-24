@@ -7,10 +7,11 @@ import { uncertainRoleEvidence } from './role_engine.js';
 import { findQuoteSpan, includesQuote } from './quote_match.js';
 import { reviewTurn } from './turn_review.js';
 import { restorePlayerKnowledge } from './grant_review.js';
+import { stripEndPunct } from './text_norm.js';
 
 const text=v=>typeof v==='string'?v.trim():'';
 const rows=v=>Array.isArray(v)?v:[];
-const clean=s=>text(s).replace(/[。！!.]$/u,'');
+const clean=s=>stripEndPunct(text(s), { all: false });
 const generic=/^(?:主角|玩家|user|assistant|system|旁白|你|我|他|她|他们|她们|路人[甲乙丙丁]?|围观群众|守卫|群众|其他人|众人|围观者|陌生人|服务员|NPC\d*)$/iu;
 const doubtful=/[<>“”「」『』"'?？]|猜测|假设|想象|假装|谎称|冒充|传闻|声称|自称|未曾|昔日|以前|当初|设想|准备|似乎|疑似|传言|原本|曾任|如果|假如|不再|不是|并不|未能|尚未|没能|没有|否认|他人称|据传|可能|差点|险些|打算|计划|明天|想要|将要|即将|误以为|听说|据说/u;
 const hidden=/暗中|隐藏|秘密|偷偷|私下|悄悄|无人知|不知情|瞒着|内心|暗恋|真实身份|心想|隐瞒|隐秘|暗藏|藏有|装有|内藏|暗号|带毒|下毒|伪造|私密|未公开|不为人知/u;

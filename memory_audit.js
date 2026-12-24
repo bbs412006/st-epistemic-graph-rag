@@ -15,9 +15,9 @@ export function auditMemory(graph, { maxItems = 100 } = {}) {
 
     const cmpChrono = typeof graph?._compareStateChronology === 'function'
         ? (a, b) => graph._compareStateChronology(a, b)
-        : (a, b) => (a.messageId - b.messageId) || ((a.orderIndex || 0) - (b.orderIndex || 0)) || String(a.id).localeCompare(String(b.id));
+        : (a, b) => (a.messageId - b.messageId) || ((a.orderIndex || 0) - (b.orderIndex || 0)) || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
 
-    const facts = [...graph.facts.values()].sort((a, b) => (a.messageId - b.messageId) || ((a.orderIndex || 0) - (b.orderIndex || 0)) || String(a.id).localeCompare(String(b.id)));
+    const facts = [...graph.facts.values()].sort((a, b) => (a.messageId - b.messageId) || ((a.orderIndex || 0) - (b.orderIndex || 0)) || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0));
     const add = (kind, factId, detail) => issues.push({ kind, factId, detail });
     const isSourceDeleted = (fact) => {
         if (!fact) return false;

@@ -674,7 +674,7 @@ export function buildRecallQuerySignals({
     }
 
     const rankedExpanded = [...expansionPool.entries()]
-        .sort((a, b) => b[1].score - a[1].score || a[0].localeCompare(b[0]))
+        .sort((a, b) => b[1].score - a[1].score || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
         .slice(0, 14);
 
     const expandedTerms = [];

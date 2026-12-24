@@ -160,7 +160,7 @@ export function expandEvidenceLinks(view, evidence, local, selection, ranked) {
         const rankedHop1 = [...neighbors.entries()].sort((a, b) =>
             pathWeight(b[1]) - pathWeight(a[1]) ||
             candidateMap.get(b[0]).score - candidateMap.get(a[0]).score ||
-            a[0].localeCompare(b[0])).slice(0, 4);
+            (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).slice(0, 4);
         for (const [h1Id, info] of rankedHop1) {
             const h1Entry = visible.get(h1Id);
             if (!h1Entry) continue;
@@ -187,7 +187,7 @@ export function expandEvidenceLinks(view, evidence, local, selection, ranked) {
             });
         }
         links.sort((a, b) => b.weight - a.weight || b.fact.score - a.fact.score ||
-            a.fact.factId.localeCompare(b.fact.factId));
+            (a.fact.factId < b.fact.factId ? -1 : a.fact.factId > b.fact.factId ? 1 : 0));
         for (const link of links.slice(0, 4)) {
             if (!selectedIds.has(link.fact.factId)) {
                 selectedIds.add(link.fact.factId);

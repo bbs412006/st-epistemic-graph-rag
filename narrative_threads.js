@@ -55,7 +55,7 @@ export function projectThreads(graph, entries, owner = null) {
             content: fact.content, learnedAtMsg: edge?.learnedAtMsg ?? fact.messageId
         });
     }
-    rows.sort((a,b) => a.floor - b.floor || a.orderIndex - b.orderIndex || a.factId.localeCompare(b.factId));
+    rows.sort((a,b) => a.floor - b.floor || a.orderIndex - b.orderIndex || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0));
     const heads = new Map(), keys = new Map(), byShortId = new Map();
     for (const row of rows) {
         const shortId = graph.facts.get(row.factId)?.shortId;

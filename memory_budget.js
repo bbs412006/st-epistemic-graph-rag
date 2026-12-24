@@ -155,7 +155,7 @@ export function selectSceneBudget(candidates, available, visibleFullFloors, hidd
         (b.priority - a.priority) ||
         ((b.entry.score || 0) - (a.entry.score || 0)) ||
         ((b.entry.fact?.messageId ?? 0) - (a.entry.fact?.messageId ?? 0)) ||
-        String(a.entry.factId || '').localeCompare(String(b.entry.factId || ''))
+        (String(a.entry.factId || '') < String(b.entry.factId || '') ? -1 : String(a.entry.factId || '') > String(b.entry.factId || '') ? 1 : 0)
     );
 
     budgetCandidates = diversifyOverview(budgetCandidates, row => row.entry);

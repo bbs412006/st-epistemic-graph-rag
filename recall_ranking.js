@@ -22,7 +22,7 @@ export function computeNarrativeArcPRF({
         if (!c.isSupersededInNpcMind) activeCands.push(c);
     }
     if (activeCands.length < 4) return boosts;
-    activeCands.sort((a, b) => b.score - a.score || a.factId.localeCompare(b.factId));
+    activeCands.sort((a, b) => b.score - a.score || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0));
 
     const seeds = activeCands.slice(0, 3).filter(s => {
         const b = s.scoreBreakdown || {};
@@ -131,10 +131,10 @@ export function computeRrfScores(entries, { k = 60 } = {}) {
     if (!Array.isArray(entries) || entries.length === 0) return out;
     const vecRanked = entries
         .filter(e => (e.hasRealVector !== undefined ? e.hasRealVector : true) && Number(e.rawVectorSimilarity ?? e.similarity) > 0)
-        .sort((a, b) => ((Number(b.rawVectorSimilarity ?? b.similarity) - Number(a.rawVectorSimilarity ?? a.similarity)) || a.factId.localeCompare(b.factId)));
+        .sort((a, b) => ((Number(b.rawVectorSimilarity ?? b.similarity) - Number(a.rawVectorSimilarity ?? a.similarity)) || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0)));
     const lexRanked = entries
         .filter(e => Number(e.lexicalScore) > 0)
-        .sort((a, b) => (b.lexicalScore - a.lexicalScore) || a.factId.localeCompare(b.factId));
+        .sort((a, b) => (b.lexicalScore - a.lexicalScore) || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0));
 
     const vecRank = new Map();
     for (let i = 0; i < vecRanked.length; i++) vecRank.set(vecRanked[i].factId, i + 1);

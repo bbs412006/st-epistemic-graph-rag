@@ -32,6 +32,392 @@ import { enqueueSilentTurnExtraction, parseAndApplyGraphMarkup, peekInlineCandid
 import { applyLoreSeedToNpc, collectUnseededParticipants, enqueueNpcLoreProfileSync, prepareTurnLoreSeeds, recheckRecentProfiles } from './profile_tasks.js';
 import { syncGhostHiddenFloors } from './ghost_tasks.js';
 
+function _heBindTransAmEvents() {
+    globalThis.addEventListener?.('transam:ruby-settled', ({detail}) => {
+        if (detail?.chatId !== currentChatId()) return;
+        drainDeferredSilentJobs();
+        drainDeferredAutoJudge();
+    });
+    subscribeTransAmEvents({
+        'transam:big-summary-batch': (detail) => {
+            const cid = currentChatId();
+            if (!cid || cid !== storeState.activeGraphChatId) return;
+            if (detail?.chatId && detail.chatId !== cid) return;
+            const ctx = getContext();
+            const floors = Array.isArray(detail?.floors) ? detail.floors : [];
+            const count = floors.length || Number(detail?.count) || 1;
+            const batchName = detail?.batch || '';
+            const covCheck = floors.length > 0
+                ? findRealtimeGapFloorsSync(floors, ctx?.chat, graph, currentStoryFilter(getSettings()))
+                : { covered: false, gapFloors: [] };
+            if (covCheck.inputOnly || covCheck.filteredOnly) return;
+            if (covCheck.covered || covCheck.reviewed) {
+                const retained = covCheck.reviewed;
+                recordMemoryOp(cid, {
+                    opType: 'transam_batch',
+                    title: `三红大总结归档 · 批次 ${batchName || '?'}（${retained ? '已核验' : '已自动交接'}）`,
+                    summary: retained ? `新增 ${count} 楼归档，含已确认无新增的内容，保留摘要，无需重复同步` :
+                        `新增 ${count} 楼归档，哈罗实时图谱已全覆盖，出站自动滤除，无需重复同步`,
+                    stats: { batch: batchName, count, autoCovered: !retained, noFactsCount: covCheck.noFactsFloors?.length || 0 }
+                });
+                syncHaroBridgeState();
+                refreshMemoryPanel();
+                syncHaroFab();
+                return;
+            }
+            archiveState.pendingTransamSync = {
+                chatId: cid,
+                batch: batchName,
+                count,
+                floors,
+                ...covCheck,
+                at: Date.now()
+            };
+            const gaps = covCheck.gapFloors;
+            const gapHint = gaps.length
+                ? `${gaps.length} 条回复待补（#${gaps.slice(0,6).join('、#')}${gaps.length > 6 ? '…' : ''}）`
+                : '';
+            recordMemoryOp(cid, {
+                opType: 'transam_batch',
+                title: `三红大总结归档 · 批次 ${archiveState.pendingTransamSync.batch || '?'}`,
+                summary: `新增 ${count} 条归档消息，${gapHint || '等待同步到哈罗图谱'}`,
+                stats: { batch: archiveState.pendingTransamSync.batch, count: archiveState.pendingTransamSync.count, gapCount: archiveState.pendingTransamSync.gapFloors?.length || 0 }
+            });
+            syncHaroBridgeState();
+            refreshMemoryPanel();
+            syncHaroFab();
+            toast(
+                gapHint
+                    ? `三红新增归档，${gapHint}，可在哈罗记忆中心一键补缺`
+                    : `三红新增 ${count} 条归档消息，可在哈罗记忆中心一键同步`,
+                'info'
+            );
+        },
+        'transam:summary-invalidated': async (detail) => {
+            const cid = currentChatId();
+            if (!cid || cid !== storeState.activeGraphChatId) return;
+            // 第二轮#2: 强绑定源聊天 ID，杜绝切聊竞态下把聊天 A 的失效楼层应用到聊天 B
+            if (detail?.chatId && detail.chatId !== cid) return;
+            const batch = detail?.batch || '';
+            const restoredFloors = Array.isArray(detail?.restoredFloors) ? detail.restoredFloors : [];
+            await enqueueGraphWrite(cid, async () => {
+                if (currentChatId() !== cid || storeState.activeGraphChatId !== cid) return;
+                const res = graph.markTransamBatchInvalidated(batch, restoredFloors);
+                if (res.markedEvents > 0 || res.releasedCoverage > 0) {
+                    await persistCurrentGraph(cid);
+                }
+                archiveState.invalidatedTransamBatches.push({
+                    chatId: cid,
+                    batch,
+                    restoredFloors,
+                    markedEvents: res.markedEvents,
+                    at: Date.now()
+                });
+                if (archiveState.invalidatedTransamBatches.length > 20) archiveState.invalidatedTransamBatches = archiveState.invalidatedTransamBatches.slice(-20);
+                recordMemoryOp(cid, {
+                    opType: 'transam_invalidated',
+                    title: `三红归档失效 · 批次 ${batch || '?'}`,
+                    summary: `因来源变化恢复 ${restoredFloors.length} 楼原文，标记 ${res.markedEvents} 个归档事件失效并停用召回`,
+                    stats: { batch, restoredFloors: restoredFloors.length, markedEvents: res.markedEvents }
+                });
+                syncHaroBridgeState();
+                updateStatus();
+                toast(`三红第 ${batch || '?'} 批归档来源变化，已恢复 ${restoredFloors.length} 楼原文，对应记忆已停用`, 'warning');
+            });
+        },
+        'transam:history-change': () => refreshMemoryPanel(),
+        'transam:history-fold-change': () => refreshMemoryPanel(),
+        'transam:tier-change': () => {
+            syncHaroBridgeState();
+            refreshMemoryPanel();
+            syncHaroFab();
+        },
+        'transam:busy-change': () => {
+            syncHaroBridgeState();
+            refreshMemoryPanel();
+            if (!detectTransAmPresence(getContext(), globalThis).busy) {
+                drainDeferredSilentJobs();
+                drainDeferredAutoJudge();
+            }
+        }
+    }, globalThis);
+}
+
+function _heBindGenerationLifecycle(getReceiveTurn) {
+    const finishGeneratedTurn = (name, index = null) => {
+        const receiveTurn = getReceiveTurn();
+        const floor = resolvePendingRecallTarget(getContext(), promptState.pendingRecallContext, index, { requireChangedStamp:true });
+        if (floor !== null && receiveTurn) return receiveTurn(floor);
+        settlePendingRecallFallback(name, index);
+        return persistFallbackRecall(promptState.pendingRecallContext);
+    };
+    if (event_types.GENERATION_STARTED) {
+        eventSource.on(event_types.GENERATION_STARTED,(type,options,dry)=>{
+            if (dry || options?.quiet_prompt || !ASSISTANT_GENERATION_TYPES.has(type||'normal') || !getSettings().enabled) return;
+            jobState.foregroundChat=currentChatId();
+            if (jobState.foregroundExpiry!=null && typeof clearTimeout==='function') clearTimeout(jobState.foregroundExpiry);
+            jobState.foregroundExpiry=setTimeout(releaseForeground,300000);
+            jobState.foregroundExpiry?.unref?.();
+        });
+    }
+    if (event_types.GENERATION_ENDED) {
+        eventSource.on(event_types.GENERATION_ENDED, () => {
+            releaseForeground();
+            promptState.regenerationSource = null;
+            clearGenerationPrompts();
+            return finishGeneratedTurn('generation_ended');
+        });
+    }
+    if (event_types.CHARACTER_MESSAGE_RENDERED) {
+        eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (messageIndex) => {
+            if (!event_types.GENERATION_ENDED) return finishGeneratedTurn('character_message_rendered', messageIndex);
+        });
+    }
+    if (event_types.GENERATION_STOPPED) {
+        eventSource.on(event_types.GENERATION_STOPPED, () => {
+            abortActiveRerank();
+            releaseForeground();
+            const reason = '收到酒馆停止事件，宿主未提供发起方或具体原因。';
+            const preparing = jobState.preparingGeneration;
+            const stopped = promptState.pendingRecallContext || promptState.lastInterceptorSnapshot;
+            if (preparing && preparing.chatId === currentChatId() && !browsingOpening(getContext()?.chat)) {
+                // Retire only the waiting writer. The graph queue must
+                // still be able to finish and serve a subsequent retry.
+                jobState.preparingGeneration = null;
+                promptState.generationEpoch++;
+                notifyTurnWaiters();
+                stopBeforeRecall(preparing, 'host', reason);
+            } else if (stopped?.recallLogId && stopped.epoch === promptState.generationEpoch) {
+                traceFlow('stopped',stopped.trace?.floor,{},true);
+                memoryLogStore?.recordOutgoing?.(stopped.chatId, stopped.recallLogId, {
+                    failed:true, unlessSettled:!promptState.pendingRecallContext, stats:generationStats(stopped.trace, 'host', reason)
+                });
+                refreshMemoryPanel();
+            }
+            promptState.regenerationSource = null;
+            promptState.pendingRecallContext = null;
+            clearGenerationPrompts();
+        });
+    }
+}
+
+function _heRecordRecallUsageOnReply(ctx, chatId, messageIndex, msg, capturedRecall, reply, liveSettings) {
+    if (!liveSettings.enabled || !capturedRecall || capturedRecall.chatId !== chatId) return false;
+    let changed = false;
+    const prose = reply?.prose ?? extractQueryFloorText(msg,currentStoryFilter(liveSettings),messageIndex).text;
+    const delivered = !memoryLogStore || capturedRecall.replyVerified;
+    if (reply?.bound && recordCompletedRecall(ctx,capturedRecall,messageIndex,delivered)) changed = true;
+    if (delivered && prose && capturedRecall.injectedFactsByNpc?.size && typeof graph.detectMentionedFactIds === 'function' && typeof graph.recordRecallUsage === 'function') {
+        let targetNpc = '';
+        if (!capturedRecall.isSceneMode) {
+            targetNpc = capturedRecall.speakerNpc || '';
+        } else {
+            // 群像模式下仅当消息名明确解析为单个已注入角色（非群像卡标题）时归因，避免给旁听角色误记提及
+            const rawName = typeof msg?.name === 'string' ? msg.name.trim() : '';
+            if (rawName && !looksLikeCardTitleLabel(rawName)) {
+                const resolvedSpeaker = graph.resolveNpcId(rawName);
+                if (resolvedSpeaker && capturedRecall.injectedFactsByNpc.has(resolvedSpeaker)) {
+                    targetNpc = resolvedSpeaker;
+                }
+            }
+        }
+        if (targetNpc) {
+            const items = capturedRecall.injectedFactsByNpc.get(targetNpc) || [];
+            const mentioned = graph.detectMentionedFactIds(prose, items);
+            if (mentioned.length && graph.recordRecallUsage(messageIndex, targetNpc, mentioned) > 0) {
+                changed = true;
+                recordMemoryOp(chatId, {
+                    opType: 'recall_usage',
+                    floor: messageIndex,
+                    title: `记忆强化 · 第 ${messageIndex} 楼`,
+                    summary: `「${targetNpc}」正文提及了 ${mentioned.length} 条已召回记忆，已增强持久权重`,
+                    stats: { npcId: targetNpc, mentionedCount: mentioned.length }
+                });
+            }
+        }
+    }
+    return changed;
+}
+
+async function _heIngestTurnGraph(ctx, messageIndex, capturedRecall, batch, reply) {
+    const opening = batch && messageIndex === 0;
+    const chatId = ctx.chatId;
+    const msg = ctx.chat[messageIndex];
+    const messageText = rowData(msg).text;
+    if (!messageText) return;
+    const replacing = floorState.floorSwipeMap.has(messageIndex);
+    captureGeneratedSwipe(capturedRecall, messageIndex, msg.swipe_id ?? 0);
+    initFloorSwipeMap(ctx.chat);
+    let needSilentFallback = false;
+    let appearingUnseededNpcs = [];
+    let refusedGrantObjects = [];
+    let msgStamp = floorStamp(msg);
+    let source = silentSource(ctx, messageIndex, true);
+    if (source) Object.assign(source,bindTurnConfig(source));
+    const filter = currentStoryFilter();
+    const receipt = turnEvidence(messageText,messageIndex,filter);
+    traceFlow('reply',messageIndex,{body:receipt.prose.length,input:ctx.chat[messageIndex-1]?.is_user ? ctx.chat[messageIndex-1].mes?.length : 0});
+    if (!source) return;
+    const failed=buildState.failedSilentJobs.get(chatId+':'+messageIndex);
+    if (!capturedRecall && silentFailureMatches(ctx,failed,true)) {
+        traceFlow('duplicate',messageIndex);
+        return;
+    }
+    const canCommit = realtimeGuard(chatId, messageIndex, msgStamp, msg.swipe_id ?? 0, { filter, expectedProse: receipt.prose });
+    const pending = pendingSilentTurn(ctx, messageIndex);
+    if (!pending) forgetPendingTurn(messageIndex);
+    buildState.failedSilentJobs.delete(`${chatId}:${messageIndex}`);
+    const sharedLore = {};
+    const seededDone = new Set();
+    let preloadedLore = null;
+    if (!pending && !msg.is_system && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
+        const inlineCandidates = peekInlineCandidateNpcs(messageText, messageIndex, ctx.chat);
+        const protag = graph.activePersonaId ? graph.npcs.get(graph.activePersonaId) : null;
+        if (protag && !protag.profile?.loreSeeded && !protag.profile?.loreEntryHash && !protag.profile?.loreStatus) {
+            if (!inlineCandidates.includes(protag.id)) inlineCandidates.unshift(protag.id);
+        }
+        if (inlineCandidates.length) {
+            try {
+                preloadedLore = await prepareTurnLoreSeeds(ctx, chatId, inlineCandidates, {
+                    floorIndex: messageIndex,
+                    encounterText: receipt.prose,
+                    shared: sharedLore,
+                    allowLlm: !opening,
+                    targetGraph: graph,
+                    canCommit,
+                    cardTitle: activeCardTitleForFilter(ctx)
+                });
+            } catch (err) {
+                log('新角色建图前世界书预拉取失败，继续建图:', err?.message || err);
+            }
+        }
+    }
+    await enqueueGraphWrite(chatId, async () => {
+        if (!canCommit()) {
+            if (currentChatId() === chatId && storeState.activeGraphChatId === chatId && getSettings().enabled) traceFlow('rejected', messageIndex);
+            return;
+        }
+        const liveCtx = getContext();
+        const liveRec = reconcileLiveTurnSource(liveCtx, source, { allowArchived: true, filter, expectedProse: receipt.prose });
+        if (liveRec.ok && liveRec.rebound) {
+            source = bindTurnConfig({ ...source, ...liveRec.live });
+            msgStamp = source.stamp;
+            traceFlow('rebound', messageIndex);
+        }
+        storeState.activeWriteContext.floor=messageIndex;
+        const markupReport = {writeAudit:createWriteAudit('实时建图'+
+            (msg.swipe_id>0 ? ' 第'+(msg.swipe_id+1)+'个回复' : ''))};
+        let changed = archiveGeneratedSwipe(capturedRecall);
+        const prior = realtimeEventAt(graph, messageIndex);
+        if (opening) {
+            // Older versions could save a different greeting before
+            // play. Its calendar and archive must not follow a swipe.
+            if (graph.timeAnchor?.baseFloor === 0 && graph.timeAnchor.currentFloor === 0) graph.timeAnchor = null;
+            graph.ensureBaselineTimeAnchor(liveCtx?.chat || ctx.chat, usesTransAmCalendar());
+        }
+        const continuing = capturedRecall?.triggerType === 'continue' && capturedRecall.expectedFloor === messageIndex;
+        // Some hosts replace the tail via MESSAGE_RECEIVED alone. Do not let a
+        // missing delta on that branch leave the discarded reply in memory.
+        if (pending || ((prior?.silent || prior?.independentReply) && matchesTurn(prior, source))) {
+            markupReport.hadDelta = true;
+        } else {
+            const revision = reviseSelectedTurn(liveCtx,messageIndex,'received',source,{
+                continuing, replacing:replacing || opening
+            });
+            changed ||= revision.changed;
+            const applySeed = id => {
+                const r = applyLoreSeedToNpc(graph, id, preloadedLore, {
+                    floor: messageIndex, recordRevision: true, chatId
+                });
+                if (r?.changed) changed = true;
+                if (r?.applied && !r.hasStages && !r.needsLlm && (!r.partial || r.llmAttempted)) seededDone.add(id);
+            };
+            if (preloadedLore && graph.activePersonaId) {
+                const protag = graph.npcs.get(graph.activePersonaId);
+                if (protag && !protag.profile?.loreSeeded && !protag.profile?.loreEntryHash && !protag.profile?.loreStatus) {
+                    applySeed(protag.id);
+                }
+            }
+            const onNewNpcs = preloadedLore ? (ids => { for (const id of ids) applySeed(id); }) : null;
+            changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, {
+                canCommit, stamp: msgStamp, rawChat: liveCtx?.chat || ctx.chat, cardTitle: activeCardTitleForFilter(liveCtx || ctx),
+                keepVerifiedRecalls:continuing, report: markupReport, onNewNpcs
+            }) || changed;
+        }
+        if (!canCommit()) {
+            if (currentChatId() === chatId && storeState.activeGraphChatId === chatId && getSettings().enabled) traceFlow('rejected', messageIndex);
+            return;
+        }
+        const evidence = graph.floorEvidence?.(messageIndex);
+        if (evidence?.gap) traceFlow(evidence.reason,messageIndex,{facts:evidence.facts,grants:evidence.held},true);
+        const liveSettings = getSettings();
+        refusedGrantObjects = Array.isArray(markupReport.refusedGrantObjects) ? markupReport.refusedGrantObjects : [];
+        const refusedIds = new Set(refusedGrantObjects.map(g => graph.resolveNpcId(g?.npcId)).filter(Boolean));
+        const touchedNpcs = [...(markupReport.participants || []), ...(markupReport.createdNpcs || [])];
+        appearingUnseededNpcs = collectUnseededParticipants(touchedNpcs, graph)
+            .filter(id => !seededDone.has(id) || refusedIds.has(id));
+        const hasSubApi = (liveSettings.summaryApi?.mode || 'tavern') !== 'tavern';
+        const bMode = ['hybrid', 'background', 'inline'].includes(liveSettings.realtimeBuildMode) ? liveSettings.realtimeBuildMode : 'hybrid';
+        // 修复 #7：若回复已含合法内联 <ta_graph_delta>（如三红输出），background 模式下也不再重复触发后台静默抽取
+        if (!msg.is_system && liveSettings.enabled && hasSubApi && receipt.status!=='unclosed_plan' && !markupReport.hadDelta && (bMode === 'background' || bMode === 'hybrid')) {
+            needSilentFallback = stageSilentRecovery(source);
+            changed ||= needSilentFallback;
+        }
+        const noBody={unclosed_plan:'planOpen',invalid_rule_fallback:'rules',excluded_empty:'excluded',include_miss:'missing',
+            empty_after_default_strip:'emptyBody',compact_only:'compact'};
+        const code = pending ? 'duplicate' : markupReport.noNewFacts ? 'empty' :
+            !receipt.prose ? (noBody[receipt.status] || 'emptyBody') :
+            markupReport.hadDelta ? 'inline' : needSilentFallback ? (markupReport.reviewGaps?'partial':'pending') : 'unavailable';
+        traceFlow(code,messageIndex,reportCounts(markupReport),['planOpen','missing','rules','unavailable','partial','emptyBody','compact'].includes(code));
+        // Codex #8/#9/#10/#11 修复：仅在哈罗开启、匹配生成回合预期楼层、使用正文提取规则（排除 <ta_choices>/侧栏），且发言人明确时记录 recallLog
+        if (_heRecordRecallUsageOnReply(ctx, chatId, messageIndex, msg, capturedRecall, reply, liveSettings)) {
+            changed = true;
+        }
+        markupReport.followUp=needSilentFallback;
+        try {
+            if (changed) {
+                markupReport.saved=false;
+                markupReport.saved=await persistCurrentGraph(chatId);
+            }
+        } finally {
+            recordMarkupReport(chatId, messageIndex, markupReport, '实时建图');
+        }
+        if (changed) await syncGhostHiddenFloors(getContext());
+        if (panelState.mounted && currentChatId() === chatId) updateStatus();
+    });
+    // Resolve ability-based refusals from the character book before
+    // asking for missing evidence. Other profiles follow extraction.
+    const postCtx = getContext();
+    const postRec = reconcileLiveTurnSource(postCtx, source, { allowArchived: true, filter, expectedProse: receipt.prose });
+    if (postRec.ok && postRec.rebound) {
+        source = bindTurnConfig({ ...source, ...postRec.live });
+        msgStamp = source.stamp;
+        traceFlow('rebound', messageIndex);
+    } else if (postRec.reason === 'prose_changed' && needSilentFallback && postRec.live && !pending) {
+        source = bindTurnConfig({ ...source, ...postRec.live });
+        msgStamp = source.stamp;
+        traceFlow('rebound', messageIndex);
+    }
+    const seedFirst = refusedGrantObjects.length > 0;
+    if (!msg.is_system && (seedFirst || !needSilentFallback) && appearingUnseededNpcs.length && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
+        const options = {expectedStamp:msgStamp, source, expectedProse:receipt.prose, filter, refusedGrants:refusedGrantObjects, shared:sharedLore};
+        if (opening) batch.profiles.push({ids:appearingUnseededNpcs, options});
+        else enqueueNpcLoreProfileSync(chatId, appearingUnseededNpcs, messageIndex, options);
+    }
+    if (needSilentFallback) enqueueSilentTurnExtraction(chatId, messageIndex, msgStamp, source);
+    if (batch && !opening) {
+        const openRec = reconcileLiveTurnSource(getContext(), batch.source, { allowArchived: true });
+        if (openRec.ok) {
+            for (const {ids,options} of batch.profiles) {
+                enqueueNpcLoreProfileSync(chatId, ids, 0, openRec.rebound
+                    ? { ...options, expectedStamp: openRec.live.stamp, source: openRec.live }
+                    : options);
+            }
+        }
+    }
+    if (!opening && postRec.ok) jobState.lastSettledReply = postRec.live;
+}
+
 export async function registerHostEvents() {
     try {
         console.log(MODULE, 'jQuery ready，开始初始化');
@@ -39,114 +425,7 @@ export async function registerHostEvents() {
         if (bootSettings.autoSeedProfileFromLore === false) bootSettings.autoSeedProfileFromLore = true;
         try { ensureDisplayHideRegex(getContext()); } catch (err) { log('自动注册显示正则失败:', err); }
         syncHaroBridgeState();
-        globalThis.addEventListener?.('transam:ruby-settled', ({detail}) => {
-            if (detail?.chatId !== currentChatId()) return;
-            drainDeferredSilentJobs();
-            drainDeferredAutoJudge();
-        });
-        subscribeTransAmEvents({
-            'transam:big-summary-batch': (detail) => {
-                const cid = currentChatId();
-                if (!cid || cid !== storeState.activeGraphChatId) return;
-                if (detail?.chatId && detail.chatId !== cid) return;
-                const ctx = getContext();
-                const floors = Array.isArray(detail?.floors) ? detail.floors : [];
-                const count = floors.length || Number(detail?.count) || 1;
-                const batchName = detail?.batch || '';
-                const covCheck = floors.length > 0
-                    ? findRealtimeGapFloorsSync(floors, ctx?.chat, graph, currentStoryFilter(getSettings()))
-                    : { covered: false, gapFloors: [] };
-                if (covCheck.inputOnly || covCheck.filteredOnly) return;
-                if (covCheck.covered || covCheck.reviewed) {
-                    const retained = covCheck.reviewed;
-                    recordMemoryOp(cid, {
-                        opType: 'transam_batch',
-                        title: `三红大总结归档 · 批次 ${batchName || '?'}（${retained ? '已核验' : '已自动交接'}）`,
-                        summary: retained ? `新增 ${count} 楼归档，含已确认无新增的内容，保留摘要，无需重复同步` :
-                            `新增 ${count} 楼归档，哈罗实时图谱已全覆盖，出站自动滤除，无需重复同步`,
-                        stats: { batch: batchName, count, autoCovered: !retained, noFactsCount: covCheck.noFactsFloors?.length || 0 }
-                    });
-                    syncHaroBridgeState();
-                    refreshMemoryPanel();
-                    syncHaroFab();
-                    return;
-                }
-                archiveState.pendingTransamSync = {
-                    chatId: cid,
-                    batch: batchName,
-                    count,
-                    floors,
-                    ...covCheck,
-                    at: Date.now()
-                };
-                const gaps = covCheck.gapFloors;
-                const gapHint = gaps.length
-                    ? `${gaps.length} 条回复待补（#${gaps.slice(0,6).join('、#')}${gaps.length > 6 ? '…' : ''}）`
-                    : '';
-                recordMemoryOp(cid, {
-                    opType: 'transam_batch',
-                    title: `三红大总结归档 · 批次 ${archiveState.pendingTransamSync.batch || '?'}`,
-                    summary: `新增 ${count} 条归档消息，${gapHint || '等待同步到哈罗图谱'}`,
-                    stats: { batch: archiveState.pendingTransamSync.batch, count: archiveState.pendingTransamSync.count, gapCount: archiveState.pendingTransamSync.gapFloors?.length || 0 }
-                });
-                syncHaroBridgeState();
-                refreshMemoryPanel();
-                syncHaroFab();
-                toast(
-                    gapHint
-                        ? `三红新增归档，${gapHint}，可在哈罗记忆中心一键补缺`
-                        : `三红新增 ${count} 条归档消息，可在哈罗记忆中心一键同步`,
-                    'info'
-                );
-            },
-            'transam:summary-invalidated': async (detail) => {
-                const cid = currentChatId();
-                if (!cid || cid !== storeState.activeGraphChatId) return;
-                // 第二轮#2: 强绑定源聊天 ID，杜绝切聊竞态下把聊天 A 的失效楼层应用到聊天 B
-                if (detail?.chatId && detail.chatId !== cid) return;
-                const batch = detail?.batch || '';
-                const restoredFloors = Array.isArray(detail?.restoredFloors) ? detail.restoredFloors : [];
-                await enqueueGraphWrite(cid, async () => {
-                    if (currentChatId() !== cid || storeState.activeGraphChatId !== cid) return;
-                    const res = graph.markTransamBatchInvalidated(batch, restoredFloors);
-                    if (res.markedEvents > 0 || res.releasedCoverage > 0) {
-                        await persistCurrentGraph(cid);
-                    }
-                    archiveState.invalidatedTransamBatches.push({
-                        chatId: cid,
-                        batch,
-                        restoredFloors,
-                        markedEvents: res.markedEvents,
-                        at: Date.now()
-                    });
-                    if (archiveState.invalidatedTransamBatches.length > 20) archiveState.invalidatedTransamBatches = archiveState.invalidatedTransamBatches.slice(-20);
-                    recordMemoryOp(cid, {
-                        opType: 'transam_invalidated',
-                        title: `三红归档失效 · 批次 ${batch || '?'}`,
-                        summary: `因来源变化恢复 ${restoredFloors.length} 楼原文，标记 ${res.markedEvents} 个归档事件失效并停用召回`,
-                        stats: { batch, restoredFloors: restoredFloors.length, markedEvents: res.markedEvents }
-                    });
-                    syncHaroBridgeState();
-                    updateStatus();
-                    toast(`三红第 ${batch || '?'} 批归档来源变化，已恢复 ${restoredFloors.length} 楼原文，对应记忆已停用`, 'warning');
-                });
-            },
-            'transam:history-change': () => refreshMemoryPanel(),
-            'transam:history-fold-change': () => refreshMemoryPanel(),
-            'transam:tier-change': () => {
-                syncHaroBridgeState();
-                refreshMemoryPanel();
-                syncHaroFab();
-            },
-            'transam:busy-change': () => {
-                syncHaroBridgeState();
-                refreshMemoryPanel();
-                if (!detectTransAmPresence(getContext(), globalThis).busy) {
-                    drainDeferredSilentJobs();
-                    drainDeferredAutoJudge();
-                }
-            }
-        }, globalThis);
+        _heBindTransAmEvents();
 
         // Before SillyTavern filters is_system messages out of coreChat.
         if (event_types.GENERATION_AFTER_COMMANDS) {
@@ -182,281 +461,17 @@ export async function registerHostEvents() {
 
         const trackHandler = handler => (...args) => watchTurnTask(currentChatId(), () => handler(...args));
         let receiveTurn;
-        const finishGeneratedTurn = (name, index = null) => {
-            const floor = resolvePendingRecallTarget(getContext(), promptState.pendingRecallContext, index, { requireChangedStamp:true });
-            if (floor !== null && receiveTurn) return receiveTurn(floor);
-            settlePendingRecallFallback(name, index);
-            return persistFallbackRecall(promptState.pendingRecallContext);
-        };
-        if (event_types.GENERATION_STARTED) {
-            eventSource.on(event_types.GENERATION_STARTED,(type,options,dry)=>{
-                if (dry || options?.quiet_prompt || !ASSISTANT_GENERATION_TYPES.has(type||'normal') || !getSettings().enabled) return;
-                jobState.foregroundChat=currentChatId();
-                if (jobState.foregroundExpiry!=null && typeof clearTimeout==='function') clearTimeout(jobState.foregroundExpiry);
-                jobState.foregroundExpiry=setTimeout(releaseForeground,300000);
-                jobState.foregroundExpiry?.unref?.();
-            });
-        }
-        if (event_types.GENERATION_ENDED) {
-            eventSource.on(event_types.GENERATION_ENDED, () => {
-                releaseForeground();
-                promptState.regenerationSource = null;
-                clearGenerationPrompts();
-                return finishGeneratedTurn('generation_ended');
-            });
-        }
-        if (event_types.CHARACTER_MESSAGE_RENDERED) {
-            eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (messageIndex) => {
-                if (!event_types.GENERATION_ENDED) return finishGeneratedTurn('character_message_rendered', messageIndex);
-            });
-        }
-        if (event_types.GENERATION_STOPPED) {
-            eventSource.on(event_types.GENERATION_STOPPED, () => {
-                abortActiveRerank();
-                releaseForeground();
-                const reason = '收到酒馆停止事件，宿主未提供发起方或具体原因。';
-                const preparing = jobState.preparingGeneration;
-                const stopped = promptState.pendingRecallContext || promptState.lastInterceptorSnapshot;
-                if (preparing && preparing.chatId === currentChatId() && !browsingOpening(getContext()?.chat)) {
-                    // Retire only the waiting writer. The graph queue must
-                    // still be able to finish and serve a subsequent retry.
-                    jobState.preparingGeneration = null;
-                    promptState.generationEpoch++;
-                    notifyTurnWaiters();
-                    stopBeforeRecall(preparing, 'host', reason);
-                } else if (stopped?.recallLogId && stopped.epoch === promptState.generationEpoch) {
-                    traceFlow('stopped',stopped.trace?.floor,{},true);
-                    memoryLogStore?.recordOutgoing?.(stopped.chatId, stopped.recallLogId, {
-                        failed:true, unlessSettled:!promptState.pendingRecallContext, stats:generationStats(stopped.trace, 'host', reason)
-                    });
-                    refreshMemoryPanel();
-                }
-                promptState.regenerationSource = null;
-                promptState.pendingRecallContext = null;
-                clearGenerationPrompts();
-            });
-        }
+        _heBindGenerationLifecycle(() => receiveTurn);
 
         if (event_types.MESSAGE_RECEIVED) {
             buildState.ingestReply = async (ctx, messageIndex, capturedRecall, batch = null) => {
                 const epoch = jobState.turnQueueEpoch;
                 const reply = bindRecallReply(ctx,capturedRecall,messageIndex);
                 try {
-                    await ingestTurnGraph(ctx, messageIndex, capturedRecall, batch, reply);
+                    await _heIngestTurnGraph(ctx, messageIndex, capturedRecall, batch, reply);
                 } finally {
                     if (epoch === jobState.turnQueueEpoch) finishRecallReply(capturedRecall);
                 }
-            };
-            const ingestTurnGraph = async (ctx, messageIndex, capturedRecall, batch, reply) => {
-                const opening = batch && messageIndex === 0;
-                const chatId = ctx.chatId;
-                const msg = ctx.chat[messageIndex];
-                const messageText = rowData(msg).text;
-                if (!messageText) return;
-                const replacing = floorState.floorSwipeMap.has(messageIndex);
-                captureGeneratedSwipe(capturedRecall, messageIndex, msg.swipe_id ?? 0);
-                initFloorSwipeMap(ctx.chat);
-                let needSilentFallback = false;
-                let appearingUnseededNpcs = [];
-                let refusedGrantObjects = [];
-                let msgStamp = floorStamp(msg);
-                let source = silentSource(ctx, messageIndex, true);
-                if (source) Object.assign(source,bindTurnConfig(source));
-                const filter = currentStoryFilter();
-                const receipt = turnEvidence(messageText,messageIndex,filter);
-                traceFlow('reply',messageIndex,{body:receipt.prose.length,input:ctx.chat[messageIndex-1]?.is_user ? ctx.chat[messageIndex-1].mes?.length : 0});
-                if (!source) return;
-                const failed=buildState.failedSilentJobs.get(chatId+':'+messageIndex);
-                if (!capturedRecall && silentFailureMatches(ctx,failed,true)) {
-                    traceFlow('duplicate',messageIndex);
-                    return;
-                }
-                const canCommit = realtimeGuard(chatId, messageIndex, msgStamp, msg.swipe_id ?? 0, { filter, expectedProse: receipt.prose });
-                const pending = pendingSilentTurn(ctx, messageIndex);
-                if (!pending) forgetPendingTurn(messageIndex);
-                buildState.failedSilentJobs.delete(`${chatId}:${messageIndex}`);
-                const sharedLore = {};
-                const seededDone = new Set();
-                let preloadedLore = null;
-                if (!pending && !msg.is_system && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
-                    const inlineCandidates = peekInlineCandidateNpcs(messageText, messageIndex, ctx.chat);
-                    const protag = graph.activePersonaId ? graph.npcs.get(graph.activePersonaId) : null;
-                    if (protag && !protag.profile?.loreSeeded && !protag.profile?.loreEntryHash && !protag.profile?.loreStatus) {
-                        if (!inlineCandidates.includes(protag.id)) inlineCandidates.unshift(protag.id);
-                    }
-                    if (inlineCandidates.length) {
-                        try {
-                            preloadedLore = await prepareTurnLoreSeeds(ctx, chatId, inlineCandidates, {
-                                floorIndex: messageIndex,
-                                encounterText: receipt.prose,
-                                shared: sharedLore,
-                                allowLlm: !opening,
-                                targetGraph: graph,
-                                canCommit,
-                                cardTitle: activeCardTitleForFilter(ctx)
-                            });
-                        } catch (err) {
-                            log('新角色建图前世界书预拉取失败，继续建图:', err?.message || err);
-                        }
-                    }
-                }
-                await enqueueGraphWrite(chatId, async () => {
-                    if (!canCommit()) {
-                        if (currentChatId() === chatId && storeState.activeGraphChatId === chatId && getSettings().enabled) traceFlow('rejected', messageIndex);
-                        return;
-                    }
-                    const liveCtx = getContext();
-                    const liveRec = reconcileLiveTurnSource(liveCtx, source, { allowArchived: true, filter, expectedProse: receipt.prose });
-                    if (liveRec.ok && liveRec.rebound) {
-                        source = bindTurnConfig({ ...source, ...liveRec.live });
-                        msgStamp = source.stamp;
-                        traceFlow('rebound', messageIndex);
-                    }
-                    storeState.activeWriteContext.floor=messageIndex;
-                    const markupReport = {writeAudit:createWriteAudit('实时建图'+
-                        (msg.swipe_id>0 ? ' 第'+(msg.swipe_id+1)+'个回复' : ''))};
-                    let changed = archiveGeneratedSwipe(capturedRecall);
-                    const prior = realtimeEventAt(graph, messageIndex);
-                    if (opening) {
-                        // Older versions could save a different greeting before
-                        // play. Its calendar and archive must not follow a swipe.
-                        if (graph.timeAnchor?.baseFloor === 0 && graph.timeAnchor.currentFloor === 0) graph.timeAnchor = null;
-                        graph.ensureBaselineTimeAnchor(liveCtx?.chat || ctx.chat, usesTransAmCalendar());
-                    }
-                    const continuing = capturedRecall?.triggerType === 'continue' && capturedRecall.expectedFloor === messageIndex;
-                    // Some hosts replace the tail via MESSAGE_RECEIVED alone. Do not let a
-                    // missing delta on that branch leave the discarded reply in memory.
-                    if (pending || ((prior?.silent || prior?.independentReply) && matchesTurn(prior, source))) {
-                        markupReport.hadDelta = true;
-                    } else {
-                        const revision = reviseSelectedTurn(liveCtx,messageIndex,'received',source,{
-                            continuing, replacing:replacing || opening
-                        });
-                        changed ||= revision.changed;
-                        const applySeed = id => {
-                            const r = applyLoreSeedToNpc(graph, id, preloadedLore, {
-                                floor: messageIndex, recordRevision: true, chatId
-                            });
-                            if (r?.changed) changed = true;
-                            if (r?.applied && !r.hasStages && !r.needsLlm && (!r.partial || r.llmAttempted)) seededDone.add(id);
-                        };
-                        if (preloadedLore && graph.activePersonaId) {
-                            const protag = graph.npcs.get(graph.activePersonaId);
-                            if (protag && !protag.profile?.loreSeeded && !protag.profile?.loreEntryHash && !protag.profile?.loreStatus) {
-                                applySeed(protag.id);
-                            }
-                        }
-                        const onNewNpcs = preloadedLore ? (ids => { for (const id of ids) applySeed(id); }) : null;
-                        changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, {
-                            canCommit, stamp: msgStamp, rawChat: liveCtx?.chat || ctx.chat, cardTitle: activeCardTitleForFilter(liveCtx || ctx),
-                            keepVerifiedRecalls:continuing, report: markupReport, onNewNpcs
-                        }) || changed;
-                    }
-                    if (!canCommit()) {
-                        if (currentChatId() === chatId && storeState.activeGraphChatId === chatId && getSettings().enabled) traceFlow('rejected', messageIndex);
-                        return;
-                    }
-                    const evidence = graph.floorEvidence?.(messageIndex);
-                    if (evidence?.gap) traceFlow(evidence.reason,messageIndex,{facts:evidence.facts,grants:evidence.held},true);
-                    const liveSettings = getSettings();
-                    refusedGrantObjects = Array.isArray(markupReport.refusedGrantObjects) ? markupReport.refusedGrantObjects : [];
-                    const refusedIds = new Set(refusedGrantObjects.map(g => graph.resolveNpcId(g?.npcId)).filter(Boolean));
-                    const touchedNpcs = [...(markupReport.participants || []), ...(markupReport.createdNpcs || [])];
-                    appearingUnseededNpcs = collectUnseededParticipants(touchedNpcs, graph)
-                        .filter(id => !seededDone.has(id) || refusedIds.has(id));
-                    const hasSubApi = (liveSettings.summaryApi?.mode || 'tavern') !== 'tavern';
-                    const bMode = ['hybrid', 'background', 'inline'].includes(liveSettings.realtimeBuildMode) ? liveSettings.realtimeBuildMode : 'hybrid';
-                    // 修复 #7：若回复已含合法内联 <ta_graph_delta>（如三红输出），background 模式下也不再重复触发后台静默抽取
-                    if (!msg.is_system && liveSettings.enabled && hasSubApi && receipt.status!=='unclosed_plan' && !markupReport.hadDelta && (bMode === 'background' || bMode === 'hybrid')) {
-                        needSilentFallback = stageSilentRecovery(source);
-                        changed ||= needSilentFallback;
-                    }
-                    const noBody={unclosed_plan:'planOpen',invalid_rule_fallback:'rules',excluded_empty:'excluded',include_miss:'missing',
-                        empty_after_default_strip:'emptyBody',compact_only:'compact'};
-                    const code = pending ? 'duplicate' : markupReport.noNewFacts ? 'empty' :
-                        !receipt.prose ? (noBody[receipt.status] || 'emptyBody') :
-                        markupReport.hadDelta ? 'inline' : needSilentFallback ? (markupReport.reviewGaps?'partial':'pending') : 'unavailable';
-                    traceFlow(code,messageIndex,reportCounts(markupReport),['planOpen','missing','rules','unavailable','partial','emptyBody','compact'].includes(code));
-                    // Codex #8/#9/#10/#11 修复：仅在哈罗开启、匹配生成回合预期楼层、使用正文提取规则（排除 <ta_choices>/侧栏），且发言人明确时记录 recallLog
-                    if (liveSettings.enabled &&
-                        capturedRecall &&
-                        capturedRecall.chatId === chatId) {
-                        const prose = reply?.prose ?? extractQueryFloorText(msg,currentStoryFilter(liveSettings),messageIndex).text;
-                        const delivered = !memoryLogStore || capturedRecall.replyVerified;
-                        if (reply?.bound && recordCompletedRecall(ctx,capturedRecall,messageIndex,delivered)) changed = true;
-                        if (delivered && prose && capturedRecall.injectedFactsByNpc?.size && typeof graph.detectMentionedFactIds === 'function' && typeof graph.recordRecallUsage === 'function') {
-                            let targetNpc = '';
-                            if (!capturedRecall.isSceneMode) {
-                                targetNpc = capturedRecall.speakerNpc || '';
-                            } else {
-                                // 群像模式下仅当消息名明确解析为单个已注入角色（非群像卡标题）时归因，避免给旁听角色误记提及
-                                const rawName = typeof msg?.name === 'string' ? msg.name.trim() : '';
-                                if (rawName && !looksLikeCardTitleLabel(rawName)) {
-                                    const resolvedSpeaker = graph.resolveNpcId(rawName);
-                                    if (resolvedSpeaker && capturedRecall.injectedFactsByNpc.has(resolvedSpeaker)) {
-                                        targetNpc = resolvedSpeaker;
-                                    }
-                                }
-                            }
-                            if (targetNpc) {
-                                const items = capturedRecall.injectedFactsByNpc.get(targetNpc) || [];
-                                const mentioned = graph.detectMentionedFactIds(prose, items);
-                                if (mentioned.length && graph.recordRecallUsage(messageIndex, targetNpc, mentioned) > 0) {
-                                    changed = true;
-                                    recordMemoryOp(chatId, {
-                                        opType: 'recall_usage',
-                                        floor: messageIndex,
-                                        title: `记忆强化 · 第 ${messageIndex} 楼`,
-                                        summary: `「${targetNpc}」正文提及了 ${mentioned.length} 条已召回记忆，已增强持久权重`,
-                                        stats: { npcId: targetNpc, mentionedCount: mentioned.length }
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    markupReport.followUp=needSilentFallback;
-                    try {
-                        if (changed) {
-                            markupReport.saved=false;
-                            markupReport.saved=await persistCurrentGraph(chatId);
-                        }
-                    } finally {
-                        recordMarkupReport(chatId, messageIndex, markupReport, '实时建图');
-                    }
-                    if (changed) await syncGhostHiddenFloors(getContext());
-                    if (panelState.mounted && currentChatId() === chatId) updateStatus();
-                });
-                // Resolve ability-based refusals from the character book before
-                // asking for missing evidence. Other profiles follow extraction.
-                const postCtx = getContext();
-                const postRec = reconcileLiveTurnSource(postCtx, source, { allowArchived: true, filter, expectedProse: receipt.prose });
-                if (postRec.ok && postRec.rebound) {
-                    source = bindTurnConfig({ ...source, ...postRec.live });
-                    msgStamp = source.stamp;
-                    traceFlow('rebound', messageIndex);
-                } else if (postRec.reason === 'prose_changed' && needSilentFallback && postRec.live && !pending) {
-                    source = bindTurnConfig({ ...source, ...postRec.live });
-                    msgStamp = source.stamp;
-                    traceFlow('rebound', messageIndex);
-                }
-                const seedFirst = refusedGrantObjects.length > 0;
-                if (!msg.is_system && (seedFirst || !needSilentFallback) && appearingUnseededNpcs.length && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
-                    const options = {expectedStamp:msgStamp, source, expectedProse:receipt.prose, filter, refusedGrants:refusedGrantObjects, shared:sharedLore};
-                    if (opening) batch.profiles.push({ids:appearingUnseededNpcs, options});
-                    else enqueueNpcLoreProfileSync(chatId, appearingUnseededNpcs, messageIndex, options);
-                }
-                if (needSilentFallback) enqueueSilentTurnExtraction(chatId, messageIndex, msgStamp, source);
-                if (batch && !opening) {
-                    const openRec = reconcileLiveTurnSource(getContext(), batch.source, { allowArchived: true });
-                    if (openRec.ok) {
-                        for (const {ids,options} of batch.profiles) {
-                            enqueueNpcLoreProfileSync(chatId, ids, 0, openRec.rebound
-                                ? { ...options, expectedStamp: openRec.live.stamp, source: openRec.live }
-                                : options);
-                        }
-                    }
-                }
-                if (!opening && postRec.ok) jobState.lastSettledReply = postRec.live;
             };
             if (event_types.MESSAGE_SENT) {
                 eventSource.on(event_types.MESSAGE_SENT, index => {

@@ -1,11 +1,12 @@
+import { stripEndPunct } from './text_norm.js';
 // Scene constraints can affect evidence without becoming a second event.
 // Match the whole statement, never the negative clause of a larger event.
 const absence = /^([\p{L}·、]{2,32}?)(?:当时|此时|早就|早已|已经|已)?(?:都|均|还|仍)?(?:离场|离开|不在场|在外地|不在现场)(?:了)?(?:[，,](?:也?没人告诉|无人告知)(?:他|她|对方)们?)?$/u;
 const ignorance = /^([\p{L}·、]{2,28}?)(?:对此事?|当时|仍然|至今)?(?:都|均|仍|尚|还|毫|并)?(?:不知情|一无所知|没有[看听]到(?:这(?:一切|句话)|那句话|[\p{L}·]{2,20}说的[这那]句话)?|未曾在场)$/u;
-const denial = /^([\p{L}·]{2,8}?)(?:摇头|摇了摇头)?(?:说|回答|答道)[：:]?“我(?:不清楚|不知道)[\p{L}]{0,25}(?:在哪里|在哪儿|在哪|是谁|何处)[。.]?”$/u;
+const denial = /^([\p{L}·]{2,8}?)(?:摇头|摇了摇头)?(?:说|回答|答道)[：:]?[“"「]我(?:不清楚|不知道)[\p{L}]{0,25}(?:在哪里|在哪儿|在哪|是谁|何处)[。.][”"」]$/u;
 const scenery = /^(?:窗外|窗边|街上|路边|夜空|天边|海面|远处|河面|湖面|水面|山间|岸边)?(?:微风|晚风|灯光|月光|阳光|夜色|小雨|雨丝|落日|浪花|海浪|树影|余晖|白云|夕阳|薄雾|星光|风声|雨声|潮水|雾气|霓虹|几滴小雨)(?:轻轻|缓缓|静静|微微|渐渐)?(?:吹过|拂过|映在|洒在|落在|吹拂|飘过|闪烁|摇曳|闪动|泛起|摇动|亮起|升起|拍打|散去|渐深|笼罩)(?:了)?(?:水面上?|河面上?|海面上?|湖面上?|窗台上?|窗外|窗前|树梢|街道|街角|屋顶|路面|礁石|岸边|港口|码头|天空|四周|远山|大地|夜空|微光|涟漪|波纹|树叶|一阵|几下)?$/u;
 const repeatedGesture = /^([\p{L}·]{2,8}?)(?:又|再次|再度|反复)(?:轻轻|微微)?(?:摇了摇头|笑了笑|眨了眨眼|点了点头|叹了口气)$/u;
-const text = value => typeof value==='string' ? value.trim().replace(/[。.!！]$/u,'') : '';
+const text = value => typeof value === 'string' ? stripEndPunct(value, { all: false }) : '';
 const list = xs => Array.isArray(xs) ? xs : [];
 const protectedRow = f => f.isSecret || f.isCore || f.core || f.manual || f.authorOriginalContent ||
     f.authorRevoked?.length || f.subtle || f.requiresAbilities?.length || f.inferenceTarget ||

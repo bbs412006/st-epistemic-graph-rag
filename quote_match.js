@@ -1,87 +1,10 @@
 // Single source of truth for locating model-submitted quotes in story prose.
-// Preserves every word, negation, clause punctuation and tag delimiter while
-// normalizing harmless visual Markdown emphasis and typographic punctuation
-// variants, and maps every match back to exact offsets in the original prose.
+// Delegates character projection to text_norm.js while preserving exact offsets
+// back to the original prose.
+import { projectQuote } from './text_norm.js';
 
 function project(text) {
-    const src = String(text || '');
-    let norm = '';
-    const starts = [];
-    const ends = [];
-    let i = 0;
-    while (i < src.length) {
-        const ch = src[i];
-        const next = src[i + 1];
-        if ((ch === '*' && next === '*') || (ch === '_' && next === '_') || (ch === '~' && next === '~')) {
-            i += 2;
-            continue;
-        }
-        if (ch === '*' || ch === '`') {
-            i += 1;
-            continue;
-        }
-        if (/\s/u.test(ch)) {
-            i += 1;
-            continue;
-        }
-        if (ch === '。') {
-            norm += '.';
-            starts.push(i);
-            ends.push(i + 1);
-            i += 1;
-            continue;
-        }
-        if (ch === '…') {
-            const start = i;
-            while (i < src.length && src[i] === '…') i++;
-            norm += '…';
-            starts.push(start);
-            ends.push(i);
-            continue;
-        }
-        if (ch === '.' && next === '.' && src[i + 2] === '.') {
-            const start = i;
-            while (i < src.length && src[i] === '.') i++;
-            norm += '…';
-            starts.push(start);
-            ends.push(i);
-            continue;
-        }
-        if (ch === '—' || (ch === '-' && next === '-')) {
-            const start = i;
-            if (ch === '—') while (i < src.length && src[i] === '—') i++;
-            else while (i < src.length && src[i] === '-') i++;
-            norm += '—';
-            starts.push(start);
-            ends.push(i);
-            continue;
-        }
-        if (ch === '“' || ch === '”' || ch === '「' || ch === '」' || ch === '『' || ch === '』' || ch === '"') {
-            norm += '"';
-            starts.push(i);
-            ends.push(i + 1);
-            i += 1;
-            continue;
-        }
-        if (ch === '‘' || ch === '’' || ch === "'") {
-            norm += "'";
-            starts.push(i);
-            ends.push(i + 1);
-            i += 1;
-            continue;
-        }
-        const cp = src.codePointAt(i);
-        const step = cp > 0xffff ? 2 : 1;
-        const folded = src.slice(i, i + step).normalize('NFKC').toLowerCase();
-        for (const out of folded) {
-            if (/\s/u.test(out)) continue;
-            norm += out;
-            starts.push(i);
-            ends.push(i + step);
-        }
-        i += step;
-    }
-    return { norm, starts, ends };
+    return projectQuote(text, { stripHtml: false });
 }
 
 export function normalizeQuoteText(text) {

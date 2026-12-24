@@ -11,9 +11,12 @@ import { applyLoreSeedToNpc, collectUnseededParticipants, drainProfileBacklog, e
 import { abortSilentJobsForChat, failureRows, forgetPendingTurn, recordSilentFailure, resumeRecovery, retryLabels } from './task_recovery.js';
 import { syncHaroFab, syncSidebarAppearance, updateStatus } from './sidebar.js';
 import { initFloorSwipeMap } from './branch_sync.js';
+import { addSnapshotContributor } from './graph_commit.js';
+import { floorStamp } from './floor_source.js';
 import { syncHaroBridgeState } from './integration_bridge.js';
 import { wandActions } from './panel_actions.js';
-import { profileHooks, recoveryHooks, scoreHooks, syncHooks, uiHooks } from './runtime_state.js';
+import { isOpen as isMemoryPanelOpen, refreshMemoryPanel } from './memory_panel.js';
+import { buildState, floorState, profileHooks, recoveryHooks, runtimeBus, scoreHooks, syncHooks, uiHooks } from './runtime_state.js';
 
 export { graph, seedMvpWarehouseScenario, importGraphJson, looksLikeCardTitleLabel, parseAndApplyGraphMarkup };
 
@@ -22,6 +25,28 @@ Object.assign(recoveryHooks, { abortSilentJobsForChat, enqueueSilentTurnExtracti
 Object.assign(profileHooks, { applyLoreSeedToNpc, collectUnseededParticipants, drainProfileBacklog, enqueueNpcLoreProfileSync, prepareTurnLoreSeeds, runTurnProfiles });
 Object.assign(uiHooks, { syncHaroFab, syncSidebarAppearance, updateStatus, wandActions });
 Object.assign(syncHooks, { failureRows, initFloorSwipeMap, syncHaroBridgeState });
+
+// Register snapshot metadata contributor at composition root so graph_commit
+// stays decoupled from task-recovery internals.
+addSnapshotContributor('runtime-recovery', ({ chatId, serialized, ctx, targetGraph }) => {
+    const stamps = serialized._floorStamps;
+    if (ctx?.chatId === chatId && Array.isArray(stamps) && stamps.length === ctx.chat?.length &&
+        (stamps.length !== floorState.lastChatFloorStamps.length || stamps.some((s, i) => s !== floorState.lastChatFloorStamps[i]?.split('#', 1)[0])) &&
+        stamps.every((s, i) => s === floorStamp(ctx.chat[i]))) {
+        initFloorSwipeMap(ctx.chat);
+    }
+    serialized._failedRealtime = failureRows(chatId, targetGraph);
+    serialized._pendingRealtime = [...buildState.interruptedTurns.values()].filter(item => item.chatId === chatId);
+    if (buildState.openingWork?.source.chatId === chatId) {
+        const i = serialized._pendingRealtime.findIndex(item => item.floor === 0);
+        if (i >= 0) serialized._pendingRealtime[i] = { ...serialized._pendingRealtime[i], afterOpening: buildState.openingWork.reply };
+    }
+    serialized._staleInline = [...buildState.staleInline].map(([floor, hashes]) => [floor, [...hashes]]);
+});
+
+runtimeBus.on('ui:dirty', ({ slice } = {}) => {
+    if (isMemoryPanelOpen()) refreshMemoryPanel(slice || 'all');
+});
 
 globalThis.epistemicGraphInterceptor = interceptGeneration;
 jQuery(registerHostEvents);

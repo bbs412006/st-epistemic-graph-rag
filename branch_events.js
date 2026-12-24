@@ -1,6 +1,6 @@
 // Haro runtime · One entry for explicit edits, swipes, deletions and chat resets.
 import { getContext } from '../../../extensions.js';
-import { abortActiveRerank, archiveState, buildState, floorState, panelState, promptState, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { abortActiveRerank, archiveState, buildState, floorState, panelState, promptState, rotateChatSession, runtimeBus, scoreState, storeState, uiHooks } from './runtime_state.js';
 import { currentChatId, getSettings, clearGenerationPrompts } from './runtime_config.js';
 import { ensureChatGraphSynced, syncCurrentChatGraph } from './graph_sync.js';
 import { resetTurnQueue } from './turn_lifecycle.js';
@@ -110,6 +110,8 @@ export async function handleChatChange() {
     storeState.recoveryHistory = null;
     storeState.blockedGraphChat = '';
     const epoch = ++storeState.sessionEpoch;
+    rotateChatSession(currentChatId());
+    runtimeBus?.emit?.('chat:changed', { epoch, chatId: currentChatId() });
     pendingRevisions.clear();
     promptState.regenerationSource = null;
     promptState.generationEpoch++;
@@ -148,6 +150,7 @@ export async function handleChatChange() {
     promptState.lastTokenBreakdown = null;
     promptState.lastInterceptorSnapshot = null;
     promptState.pendingRecallContext = null;
+    promptState.promptedConsolidation = null;
     floorState.floorSwipeMap.clear();
     floorState.lastChatFloorStamps = [];
     floorState.trackedFloors = [];

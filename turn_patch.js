@@ -5,12 +5,13 @@ import { npcGrantVerifier } from './npc_evidence.js';
 import { findQuoteSpan, includesQuote } from './quote_match.js';
 import { secondPersonId } from './grant_review.js';
 import { auditFactOwners, auditWrite, grantDecisionLogger } from './write_audit.js';
+import { stripEndPunct } from './text_norm.js';
 
 const list = v => Array.isArray(v) ? v : [];
 const text = v => typeof v === 'string' ? v.trim() : '';
 const ref = v => Number.isSafeInteger(v) ? String(v) : text(v);
 const stripMd = v => text(v).replace(/\*\*|__|~~|\*|`/gu, '');
-const clean = v => stripMd(v).replace(/[\s。！？.!?]+$/u, '');
+const clean = v => stripEndPunct(v, { all: true, stripMarkdown: true });
 const same = (a, b) => !!clean(a) && evidenceKey(0, clean(a)) === evidenceKey(0, clean(b));
 const direct = type => type === 'ACTOR' || type === 'WITNESS';
 const relay = type => type === 'HEARSAY' || type === 'RUMOR_FALSE';

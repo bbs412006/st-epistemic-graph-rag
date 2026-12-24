@@ -5,10 +5,11 @@ export { deliveryObject };
 import { pendingCommitment } from './commitment_history.js';
 import { extractFeedbackTriggerTerms } from './epistemic_feedback.js';
 import { projectThreads } from './narrative_threads.js';
+import { normalizeComparisonKey, stripEndPunct } from './text_norm.js';
 
 const text = value => typeof value === 'string' ? value.trim() : '';
-const literal = value => text(value).replace(/[。！.!]$/u, '').trim();
-const normalized = value => literal(value).toLowerCase().replace(/[\s\p{P}]/gu, '');
+const literal = value => stripEndPunct(text(value), { all: false });
+const normalized = value => normalizeComparisonKey(literal(value), { stripSymbols: true });
 const terms = value => literal(value).replace(/约好|商定/g, '约定').replace(/交还/g, '归还');
 const claims = new Set(['add','progress','partial','reschedule','fulfill','cancel','breach']);
 const uncertain = /[?？]|假如|如果|倘若|假设|想象|要是|万一|可能|或许|似乎|猜测|也许|以为|打算|计划|谎称|谎报|虚构|梦见|梦到|回忆|想起|据说|听说|传闻|据传|重提|提醒|复述|提议|假装|差点|险些|并非|\b(?:if|might|rumou?red|alleged|imagined|suggested|recalled)\b/iu;

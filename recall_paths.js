@@ -24,7 +24,7 @@ export function containsLabel(text, label) {
 
 const round = n => Math.round(n * 1000) / 1000;
 const order = (a, b) => b.weight - a.weight || b.cand.score - a.cand.score ||
-    a.cand.factId.localeCompare(b.cand.factId);
+    (a.cand.factId < b.cand.factId ? -1 : a.cand.factId > b.cand.factId ? 1 : 0);
 
 export function rankEvidencePaths({ query, visible, candidateMap, selfNames, options }) {
     if ((!options.queryExpansion && !options.episodes) || !query.trim()) return;

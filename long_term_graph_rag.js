@@ -1,4 +1,6 @@
 import { editSkills } from './ability_history.js';
+import { getReadIndex } from './graph_read_index.js';
+import { createDirtyDeltaTracker, runGraphTransaction, touchGraph } from './graph_tx.js';
 import { evidenceAtFloor } from './floor_evidence.js';
 import { abilityNames, isGenericTitleAlias, normalizeStoryTime, parseStoryDayKey, sourceStamp, splitBalancedSentences, words } from './graph_primitives.js';
 import { bindPersona, isPersonaReference, isProtagonistId, personaIdAtFloor, resolvePersonaId } from './persona_identity.js';
@@ -68,6 +70,7 @@ export class LongTermEpistemicGraph {
         this.recallLog = new Map();        // Map<floorIndex, Map<npcId, Set<factId>>> (按楼层索引的记忆提及记录)
         this.graphVersion = 0;             // 图谱变更版本号（用于派生事件段缓存失效）
         this._episodeCache = new Map();    // npcId -> { cacheKey, episodes }
+        this._dirtyDelta = createDirtyDeltaTracker(); // 增量脏实体追踪器（配合 graph.touch / graph.transact）
         this.consolidationCooldownKeys = new Set(); // 连续被主模型忽略的待合并大事件桶冷却集合
         this.consolidationAttempts = new Map();     // groupKey -> 连续未响应轮次计数
         this._lastPromptedConsolidationKey = null;
@@ -328,9 +331,15 @@ export class LongTermEpistemicGraph {
 
 
     hasEnabledNarration() {
-        for (const fact of this.facts.values()) if (fact.narratorBackground === true) return true;
-        return false;
-    }    listNarratorCandidates() { return worldVisibility.listNarratorCandidates(this); }
+        return getReadIndex(this).hasEnabledNarration();
+    }
+    touch(changes = null) {
+        return touchGraph(this, changes);
+    }
+    transact(fn, opts = {}) {
+        return runGraphTransaction(this, fn, opts);
+    }
+    listNarratorCandidates() { return worldVisibility.listNarratorCandidates(this); }
     setNarratorBackground(...args) { return worldVisibility.setNarratorBackground(this, ...args); }
     reconcileAttribution(...args) { return worldVisibility.reconcileAttribution(this, ...args); }
     buildNarratorBlock(...args) { return worldVisibility.buildNarratorBlock(this, ...args); }
@@ -407,7 +416,7 @@ export class LongTermEpistemicGraph {
     _factOrderCmp(a, b) {
         return (Number(a?.messageId) - Number(b?.messageId))
             || ((Number(a?.orderIndex) || 0) - (Number(b?.orderIndex) || 0))
-            || String(a?.id || '').localeCompare(String(b?.id || ''));
+            || (String(a?.id || '') < String(b?.id || '') ? -1 : String(a?.id || '') > String(b?.id || '') ? 1 : 0);
     }
 
     _hasExplicitFlashbackTag(fact) {
@@ -651,5 +660,11 @@ export class LongTermEpistemicGraph {
 
     // Serialize and restore compatible graph snapshots.
     serialize(...args) { return graphSnapshot.serialize(this, ...args); }
-    deserialize(data) { return graphSnapshot.deserialize(this, data); }
+    deserialize(data) {
+        const res = graphSnapshot.deserialize(this, data);
+        this._dirtyDelta?.clear?.();
+        return res;
+    }
+    getDirtyDelta() { return this._dirtyDelta?.snapshot?.() || null; }
+    drainDirtyDelta() { return this._dirtyDelta?.drain?.() || null; }
 }

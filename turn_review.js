@@ -4,10 +4,11 @@ import { literalSentences, attributionKey } from './narrator_memory.js';
 import { ownChange } from './turn_proofs.js';
 import { paraphraseKey } from './memory_equivalence.js';
 import { missingKnowledge } from './grant_review.js';
+import { normalizeComparisonKey } from './text_norm.js';
 
 // Review only the selected reply. A match here is a reason to ask for a
 // second reading, never evidence for writing a fact or granting knowledge.
-const canonical = text => String(text || '').normalize('NFKC').toLowerCase().replace(/[\p{P}\p{S}\s]/gu, '');
+const canonical = text => normalizeComparisonKey(text, { stripSymbols: true });
 const hidden = /^(?:(?:ta|tw)_(?:user_record|inner|npc_inner|source|status|choices|plan|hub|resolve|graph_delta)|think|thinking|thought|graph_op|style|script|updatevariable|jsonpatch)$/i;
 const record = /^(?:ta|tw)_record$/i;
 

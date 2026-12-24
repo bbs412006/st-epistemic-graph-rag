@@ -143,26 +143,39 @@ export function stripEmbeddingsFromSerialized(serialized) {
     return out;
 }
 
+const _oversizedBackupCache = new Map();
+const MAX_OVERSIZED_CACHE = 16;
+
+export function resetOversizedBackupCache(scopeKey = '') {
+    if (!scopeKey) {
+        _oversizedBackupCache.clear();
+        return;
+    }
+    _oversizedBackupCache.delete(String(scopeKey));
+}
+
 /**
  * 打包用于写入酒馆 chatMetadata 的轻量备份信封，并校验体积上限。
  */
 export function buildBackendBackupEnvelope(
     serialized,
-    { uid = '', ownerChatId = '', revision = 1, updatedAt = Date.now(), maxBytes = BACKEND_BACKUP_MAX_BYTES } = {}
+    { uid = '', ownerChatId = '', revision = 1, updatedAt = Date.now(), maxBytes = BACKEND_BACKUP_MAX_BYTES, _returnStripped = false } = {}
 ) {
     if (!validGraph(serialized,{})) return {ok:false,reason:'invalid_graph'};
+    const stripped = stripEmbeddingsFromSerialized(serialized);
+    const counts = graphSnapshotCounts(serialized);
     const envelope = {
         schema: BACKEND_BACKUP_SCHEMA,
         uid: String(uid || ''),
         ...(ownerChatId ? { ownerChatId: String(ownerChatId) } : {}),
         revision: Number.isFinite(Number(revision)) ? Number(revision) : 1,
         updatedAt: Number.isFinite(Number(updatedAt)) ? Number(updatedAt) : Date.now(),
-        counts: graphSnapshotCounts(serialized),
-        graph: stripEmbeddingsFromSerialized(serialized)
+        counts,
+        graph: stripped
     };
     const bytes = utf8ByteLength(JSON.stringify(envelope));
     if (bytes > maxBytes) {
-        return { ok: false, reason: 'too_large', bytes, maxBytes };
+        return { ok: false, reason: 'too_large', bytes, maxBytes, ...(_returnStripped ? { _stripped: stripped, _counts: counts } : {}) };
     }
     return { ok: true, envelope, bytes };
 }
@@ -511,23 +524,63 @@ async function readBounded(stream, limit) {
     return bytes;
 }
 export async function buildBackendBackupEnvelopeAsync(serialized, opts={}) {
-    const plain=buildBackendBackupEnvelope(serialized,opts);
-    if(plain.reason!=='too_large' || typeof CompressionStream!=='function' || typeof btoa!=='function') return plain;
-    if(plain.bytes>MAX_UNCOMPRESSED_BYTES) return plain;
-    const graph=stripEmbeddingsFromSerialized(serialized);
-    const raw=new TextEncoder().encode(JSON.stringify(graph));
-    const maxBytes=opts.maxBytes??BACKEND_BACKUP_MAX_BYTES;
-    if(raw.length>MAX_UNCOMPRESSED_BYTES) return plain;
-    try{
-        const stream=new Blob([raw]).stream().pipeThrough(new CompressionStream('gzip'));
-        const compressed=await readBounded(stream,maxBytes);
-        const envelope={schema:2,encoding:'gzip-base64',uid:String(opts.uid||''),
-            ...(opts.ownerChatId?{ownerChatId:String(opts.ownerChatId)}:{}),
-            revision:Number(opts.revision??1),updatedAt:Number(opts.updatedAt??Date.now()),
-            counts:graphSnapshotCounts(serialized),uncompressedBytes:raw.length,graphGzip:toBase64(compressed)};
-        const bytes=utf8ByteLength(JSON.stringify(envelope));
-        return bytes<=maxBytes?{ok:true,envelope,bytes,compressed:true}:plain;
-    }catch{return plain;}
+    const maxBytes = opts.maxBytes ?? BACKEND_BACKUP_MAX_BYTES;
+    const scopeKey = String(opts.uid || opts.ownerChatId || '').trim();
+    if (scopeKey && _oversizedBackupCache.has(scopeKey)) {
+        const prev = _oversizedBackupCache.get(scopeKey);
+        const curCounts = graphSnapshotCounts(serialized);
+        const curFacts = curCounts[0] || 0;
+        const curEdges = curCounts[3] || 0;
+        if (curFacts >= prev.facts && curEdges >= prev.edges && maxBytes <= prev.maxBytes) {
+            return { ok: false, reason: 'too_large', bytes: prev.bytes, maxBytes, cached: true };
+        }
+        _oversizedBackupCache.delete(scopeKey);
+    }
+    const plain = buildBackendBackupEnvelope(serialized, { ...opts, _returnStripped: true });
+    const stripped = plain._stripped;
+    const counts = plain._counts;
+    delete plain._stripped;
+    delete plain._counts;
+    const rememberOversized = (bytes) => {
+        if (!scopeKey) return;
+        const c = counts || graphSnapshotCounts(serialized);
+        _oversizedBackupCache.set(scopeKey, { facts: c[0] || 0, edges: c[3] || 0, bytes, maxBytes });
+        if (_oversizedBackupCache.size > MAX_OVERSIZED_CACHE) {
+            const oldest = _oversizedBackupCache.keys().next().value;
+            if (oldest !== undefined) _oversizedBackupCache.delete(oldest);
+        }
+    };
+    if (plain.reason !== 'too_large' || typeof CompressionStream !== 'function' || typeof btoa !== 'function') {
+        if (plain.reason === 'too_large') rememberOversized(plain.bytes || 0);
+        return plain;
+    }
+    if (plain.bytes > MAX_UNCOMPRESSED_BYTES) {
+        rememberOversized(plain.bytes);
+        return plain;
+    }
+    const graph = stripped || stripEmbeddingsFromSerialized(serialized);
+    const raw = new TextEncoder().encode(JSON.stringify(graph));
+    if (raw.length > MAX_UNCOMPRESSED_BYTES) {
+        rememberOversized(raw.length);
+        return plain;
+    }
+    try {
+        const stream = new Blob([raw]).stream().pipeThrough(new CompressionStream('gzip'));
+        const compressed = await readBounded(stream, maxBytes);
+        const envelope = {
+            schema: 2, encoding: 'gzip-base64', uid: String(opts.uid || ''),
+            ...(opts.ownerChatId ? { ownerChatId: String(opts.ownerChatId) } : {}),
+            revision: Number(opts.revision ?? 1), updatedAt: Number(opts.updatedAt ?? Date.now()),
+            counts: counts || graphSnapshotCounts(serialized), uncompressedBytes: raw.length, graphGzip: toBase64(compressed)
+        };
+        const bytes = utf8ByteLength(JSON.stringify(envelope));
+        if (bytes <= maxBytes) return { ok: true, envelope, bytes, compressed: true };
+        rememberOversized(bytes);
+        return plain;
+    } catch {
+        rememberOversized(plain.bytes || raw.length);
+        return plain;
+    }
 }
 export async function decodeBackendBackupEnvelope(envelope) {
     if(envelope == null || envelope.schema === BACKEND_BACKUP_SCHEMA) return envelope;

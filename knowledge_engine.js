@@ -1,4 +1,5 @@
 import { availableSkills } from './ability_history.js';
+import { getReadIndex } from './graph_read_index.js';
 // Per-NPC evidence, propagation and testimony.
 import { addEvidence, historyOf, knowledgeAsOf, rebuildKnowledge } from './knowledge_history.js';
 import { dependsOnEvidence, sourceStamp } from './graph_primitives.js';
@@ -212,8 +213,8 @@ export function grantKnowledge(graph, {
             if (learnedAtMsg === fact.messageId) {
                 if (!isPresentInTurn) return deny('缺少当时在场证明');
             } else {
-                const floorEv = Array.from(graph.events.values()).find(
-                    e => !e.npcRepair && e.messageId === learnedAtMsg &&
+                const floorEv = getReadIndex(graph).getEventsAtFloor(learnedAtMsg).find(
+                    e => !e.npcRepair &&
                         (e.participants?.includes(resolvedNpc) || e.earlierParticipants?.includes(resolvedNpc))
                 );
                 if (!floorEv || typeof noticedCue !== 'string' || !noticedCue.trim()) return deny(!floorEv ? '获知时没有在场证明' : '获知时缺少观察线索');

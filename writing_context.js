@@ -12,12 +12,17 @@ import { generationStats, memoryLogStore } from './diagnostics.js';
 import { refreshMemoryPanel } from './memory_panel.js';
 import * as hostScript from '../../../../script.js';
 import { clipQueryRow, queryFromWindow, querySegmentsFromWindow, visibleFullFloors } from './recall_pipeline.js';
+import { getReadIndex } from './graph_read_index.js';
 
-export function inferLatestSceneLocation(rawChat, maxFloor = Infinity) {
+export function inferLatestSceneLocation(rawChat, maxFloor = Infinity, targetGraph = graph) {
+    const g = targetGraph || graph;
+    if (typeof getReadIndex === 'function') {
+        return getReadIndex(g).getLatestLocation(maxFloor);
+    }
     let bestFloor = -1;
     let bestLoc = '';
-    for (const ev of graph.events.values()) {
-        if (!ev || ev.npcRepair || graph.isEventSourceDeleted(ev)) continue;
+    for (const ev of g.events.values()) {
+        if (!ev || ev.npcRepair || g.isEventSourceDeleted(ev)) continue;
         const fl = Number(ev.messageId);
         if (!Number.isFinite(fl) || fl > maxFloor) continue;
         const loc = typeof ev.location === 'string' ? ev.location.trim() : '';
@@ -527,7 +532,7 @@ function extractMentionedNpcsFromText(text, targetGraph = graph, { presentNpcs =
     }
 
     return [...hits.entries()]
-        .sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0]))
+        .sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
         .map(([id]) => id);
 }
 

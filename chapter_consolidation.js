@@ -159,7 +159,7 @@ export function planNpcChapterCandidates(graph, npcId, {
     visibleItems.sort((a, b) =>
         (a.floor - b.floor) ||
         (a.orderIndex - b.orderIndex) ||
-        String(a.factId).localeCompare(String(b.factId))
+        (String(a.factId) < String(b.factId) ? -1 : String(a.factId) > String(b.factId) ? 1 : 0)
     );
 
     const minSize = Math.max(4, Number(minFactsPerChapter) || 20);

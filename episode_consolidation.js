@@ -61,7 +61,7 @@ export function computeFactKnowersSignature(graph, factId, asOfFloor = Infinity)
         });
     }
     if (parts.length === 0) return null;
-    parts.sort((a, b) => a.npcId.localeCompare(b.npcId));
+    parts.sort((a, b) => (a.npcId < b.npcId ? -1 : a.npcId > b.npcId ? 1 : 0));
     return parts.map(p => p.part).join('|');
 }
 

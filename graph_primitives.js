@@ -559,6 +559,12 @@ export function formatRelativeTimeOffset(factTime, currentTime, { factFloor = nu
     return `${Math.abs(diff)}天后`;
 }
 
+export function compareIds(a, b) {
+    const sa = String(a ?? '');
+    const sb = String(b ?? '');
+    return sa < sb ? -1 : (sa > sb ? 1 : 0);
+}
+
 export function compareFactsChronologically(a, b) {
     const aFact = a?.fact || a || {};
     const bFact = b?.fact || b || {};
@@ -577,7 +583,7 @@ export function compareFactsChronologically(a, b) {
     const learnedB = Number.isFinite(bEdge.learnedAtMsg) ? bEdge.learnedAtMsg : msgB;
     if (learnedA !== learnedB) return learnedA - learnedB;
 
-    return String(aFact.id ?? aFact.factId ?? '').localeCompare(String(bFact.id ?? bFact.factId ?? ''));
+    return compareIds(aFact.id ?? aFact.factId ?? '', bFact.id ?? bFact.factId ?? '');
 }
 
 // Optional reminders are cheaper to drop than the underlying evidence.

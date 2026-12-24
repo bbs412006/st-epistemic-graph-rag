@@ -33,6 +33,263 @@ function confirmsNoNewFacts(payload, silent = false) {
     return silent || (roster(payload.present) && roster(payload.userPresent));
 }
 
+function _giBindSegmentEvidence({
+    payload, messageId, targetGraph, options, row, protagonistId, normalizeRoleName,
+    sourceText, usableFacts, rawGrants, segments, autoCommitments, turnEvidence
+}) {
+    const verifyGrant = [], commitments = [];
+    const collectCommitments = autoCommitments && payload.commitments?.length;
+    const turnRoster = [
+        ...(Array.isArray(payload.present) ? payload.present : []),
+        ...(Array.isArray(payload.participants) ? payload.participants : []),
+        ...(Array.isArray(payload.earlierPresent) ? payload.earlierPresent : []),
+        ...(Array.isArray(payload.earlierParticipants) ? payload.earlierParticipants : []),
+        ...(Array.isArray(payload.trackedNpcs) ? payload.trackedNpcs : [])
+    ].map(normalizeRoleName).filter(Boolean);
+    for (const [i, part] of (options.personaParts || [{ payload, prose: sourceText }]).entries()) {
+        const changes = collectCommitments && part.payload?.commitments;
+        const hasChanges = Array.isArray(changes) && changes.length;
+        if (!part.payload?.grants?.length && !hasChanges) continue;
+        const prose = part.evidence ?? turnEvidence(part.prose, messageId).prose;
+        if (hasChanges && prose) commitments.push({ i, changes, prose, ids: part.ids });
+        if (part.payload?.grants?.length) {
+            const partRoster = [
+                ...turnRoster,
+                ...(Array.isArray(part.payload?.present) ? part.payload.present : []),
+                ...(Array.isArray(part.payload?.participants) ? part.payload.participants : []),
+                ...(Array.isArray(part.payload?.earlierPresent) ? part.payload.earlierPresent : []),
+                ...(Array.isArray(part.payload?.earlierParticipants) ? part.payload.earlierParticipants : [])
+            ].map(normalizeRoleName).filter(Boolean);
+            const presentRoster = [
+                ...(Array.isArray(part.payload?.present) ? part.payload.present : (Array.isArray(payload.present) ? payload.present : [])),
+                ...(Array.isArray(part.payload?.participants) ? part.payload.participants : (Array.isArray(payload.participants) ? payload.participants : []))
+            ].map(normalizeRoleName).filter(Boolean);
+            if (protagonistId && !presentRoster.includes(protagonistId) &&
+                part.payload.grants.some(g => normalizeRoleName(g?.npcId) === protagonistId && ['ACTOR', 'WITNESS'].includes(g?.sourceType)) &&
+                (includesQuote(prose, protagonistId) || /(?:你(?!们)|我(?!们)|(?<![其无别])他(?![们人日处方乡辈])|(?<![其])她(?!们)|\byou\b|\bI\b)/iu.test(prose))) {
+                presentRoster.push(protagonistId);
+                if (!partRoster.includes(protagonistId)) partRoster.push(protagonistId);
+            }
+            const rawSpeaker = row && !row.is_user && !row.is_system && typeof row.name === 'string'
+                ? normalizeRoleName(row.name)
+                : '';
+            const speakerNpc = rawSpeaker && rawSpeaker !== protagonistId &&
+                !/^(?:旁白|assistant|system|narrator)$/iu.test(rawSpeaker) ? rawSpeaker : '';
+            const extraAliases = new Map();
+            const rawAliasObj = part.payload?.aliases || payload.aliases;
+            if (rawAliasObj && typeof rawAliasObj === 'object' && !Array.isArray(rawAliasObj)) {
+                const knownLower = new Set([
+                    ...partRoster,
+                    ...(targetGraph?.npcs ? [...targetGraph.npcs.keys()] : [])
+                ].map(n => String(n || '').trim().toLowerCase()).filter(Boolean));
+                for (const [ownerRaw, listVal] of Object.entries(rawAliasObj)) {
+                    const owner = normalizeRoleName(ownerRaw);
+                    if (!owner || (!partRoster.includes(owner) && !targetGraph?.npcs?.has(owner))) continue;
+                    const ownerLower = owner.toLowerCase();
+                    const candidates = (Array.isArray(listVal) ? listVal : (typeof listVal === 'string' ? [listVal] : []))
+                        .map(v => (typeof v === 'string' ? v.trim() : ''))
+                        .filter(al => al.length >= 2 && al.length <= 20 &&
+                            !reservedPersonaId(targetGraph, al) &&
+                            !targetGraph?.isContextualAlias?.(al) &&
+                            al.toLowerCase() !== ownerLower &&
+                            !knownLower.has(al.toLowerCase()) &&
+                            includesQuote(prose, al));
+                    if (candidates.length) extraAliases.set(owner, [...new Set(candidates)]);
+                }
+            }
+            verifyGrant[i] = npcGrantVerifier(prose, targetGraph, partRoster, {
+                presentRoster,
+                speakerNpc,
+                extraAliases,
+                isUserMessage: Boolean(row?.is_user),
+                sceneFacts: usableFacts
+            });
+        }
+    }
+    const factByRef = new Map(usableFacts.map(f => [String(f.id ?? '').trim(), f]));
+    const conflicts = new Map();
+    for (const [i, g] of rawGrants.entries()) {
+        if (!g || typeof g !== 'object') continue;
+        if (!normalizeRoleName(g.npcId)) continue;
+        const ref = String(g.factId ?? '').trim();
+        const fact = factByRef.get(ref) || targetGraph.resolveFactRef(ref);
+        const issue = verifyGrant[segments ? g.segmentIndex : 0]?.(g, fact);
+        if (issue) conflicts.set(i, { npcId: g.npcId, factId: ref, issue });
+    }
+    return { commitments, conflicts };
+}
+
+function _giApplySupplementalAndReport({
+    payload, original, rawFacts, rawGrants, normalizedFacts, cleanedGrants, cleanedParticipants, cleanedEarlierPresent,
+    routed, noNewFacts, invalidGrants, originalGrants, beforeNpcs, messageId, eventId, eventStoryTime,
+    targetGraph, options, adapter, player, rawChat, sourceText, identityProse, segments, silentParts,
+    commitments, conflicts, refused, idMap, retainedBeliefs, audit, decisions, logLocal,
+    asPersona, normalizeRoleName, isFilteredCardTitle, hasRealOtherNpc
+}) {
+    const { turnEvidence } = adapter;
+    const events = targetGraph.events;
+    const deltaContext = [...new Set([...cleanedParticipants, ...cleanedEarlierPresent].map(p => targetGraph.resolveNpcId(p)).filter(Boolean))];
+    const promotedAliases = [];
+    if (payload.aliases && typeof payload.aliases === 'object' && !Array.isArray(payload.aliases) && typeof targetGraph.recordAliasCandidate === 'function') {
+        for (const [rawNpc, rawAliasVal] of Object.entries(payload.aliases)) {
+            const resolvedOwner = targetGraph.resolveNpcId(rawNpc, { contextNpcs: deltaContext });
+            if (!targetGraph.npcs.has(resolvedOwner)) continue;
+            const list = Array.isArray(rawAliasVal) ? rawAliasVal : (typeof rawAliasVal === 'string' ? [rawAliasVal] : []);
+            for (const rawAlias of list) {
+                if (typeof rawAlias !== 'string' || !rawAlias.trim() || isFilteredCardTitle(rawAlias) || reservedPersonaId(targetGraph, rawAlias)) continue;
+                const res = targetGraph.recordAliasCandidate(resolvedOwner, rawAlias.trim(), messageId, { prose: identityProse });
+                if (res?.status === 'promoted') promotedAliases.push({ npcId: resolvedOwner, alias: res.alias });
+            }
+        }
+    }
+    for (const row of retainedBeliefs || []) targetGraph.recordBelief(row);
+    if (adapter.allowBeliefs) for (const part of silentParts) {
+        if (!part.payload.beliefs?.length) continue;
+        const present = part.payload.present || part.payload.participants;
+        const participants = Array.isArray(present) ? present.map(normalizeRoleName).filter(name => cleanedParticipants.includes(name))
+            .map(name => targetGraph.resolveNpcId(name, { contextNpcs: deltaContext })) : [];
+        const beliefs = applyStoryBeliefs(targetGraph, part.payload.beliefs, {
+            floor: messageId, participants, prose: part.evidence, idMap, sceneId: eventId
+        });
+        if (beliefs && options.report) options.report.beliefChanges = (options.report.beliefChanges || 0) + beliefs;
+    }
+    const { profileUpdatedCount, relationUpdatedCount, profileProse } = applyTurnRoles(targetGraph, messageId, {
+        payload, normalizedFacts, sourceText, turnEvidence, player, rawChat, deltaContext, isFilteredCardTitle,
+        idMap, eventId, parts: options.roleParts || options.personaParts,
+        onNewNpc: options.onNewNpcs ? (id => options.onNewNpcs([id], events.get(eventId))) : null
+    });
+    let commitmentUpdatedCount = 0;
+    for (const { i, changes, prose, ids } of commitments) {
+        const contextNpcs = segments?.[i]?.participants || deltaContext;
+        const resolvePerson = name => {
+            if (!name || isFilteredCardTitle(name)) return '';
+            const key = asPersona(name) || targetGraph.resolveNpcId(name, { contextNpcs });
+            return key && targetGraph.npcs.has(key) ? key : '';
+        };
+        const factIds = ids ? new Map([...ids].map(([k, v]) => [k, idMap.get(v) || v])) : idMap;
+        commitmentUpdatedCount += applyCommitmentChanges(targetGraph, changes, {
+            floor: messageId, storyTime: segments?.[i]?.timestamp || eventStoryTime || commitmentAnchor(options.personaParts?.[i]?.prose || sourceText),
+            contextNpcs, resolvePerson, prose, factIds, source: 'realtime', report: options.report
+        });
+    }
+    if (profileProse && normalizedFacts.length && !options.partialDelta && !segments?.length) {
+        const local = targetGraph.reconcileAttribution(() => profileProse, { floor: messageId, audit: false, onRepair: logLocal });
+        if (local.repaired && options.report) options.report.addedGrants = (options.report.addedGrants || 0) + local.repaired;
+    }
+    if (options.report && typeof options.report === 'object') {
+        if (routed) {
+            const kept = new Set(rawFacts);
+            for (const f of original.facts) if (!kept.has(f)) {
+                auditWrite(audit, targetGraph, messageId, { factId: f?.id }, '事实筛选', '已略过',
+                    '仅作场景或在场约束，不单独建记忆', false, { local: true });
+            }
+        }
+        for (const [i, g] of rawGrants.entries()) {
+            const ref = String(g?.factId ?? '').trim();
+            const issue = conflicts.get(i)?.issue || (!normalizeRoleName(g?.npcId) ? '获知者缺失或无法绑定本楼角色' :
+                hasRealOtherNpc && isFilteredCardTitle(g.npcId) ? '群像卡标题不作为角色' : '');
+            if (!issue) continue;
+            const factId = idMap.get(ref) || targetGraph.resolveFactRef(ref)?.id;
+            auditWrite(audit, targetGraph, messageId, { factId: factId || ref, npcId: g?.npcId, sourceType: g?.sourceType, sourceNpc: g?.sourceNpc },
+                '引文核验', '未写入', issue, true, { local: !factId });
+        }
+        if (payload.grants !== undefined && !Array.isArray(payload.grants)) {
+            auditWrite(audit, targetGraph, messageId, null, '授权解析', '未写入', '返回的 grants 不是数组');
+        }
+        appendWriteAudit(audit, decisions);
+        auditFactOwners(audit, targetGraph, normalizedFacts.map(f => f.id), messageId);
+        const unbound = (options.personaParts || [{ payload }]).reduce((sum, p) => sum + (Number.isSafeInteger(p.payload?.unboundThreads) ? p.payload.unboundThreads : 0), 0);
+        if (unbound > 0) options.report.unboundThreads = unbound;
+        if (payload.grants?.length > originalGrants) options.report.directProofs = payload.grants.length - originalGrants;
+        if (routed) options.report.sceneFiltered = original.facts.length - rawFacts.length;
+        options.report.noNewFacts = noNewFacts;
+        // A rejected sibling does not license replacing already verified
+        // claims. The review below can still request the specific omission.
+        options.report.hadDelta = (!options.partialDelta && normalizedFacts.length > 0) || noNewFacts ||
+            (!rawFacts.length && cleanedGrants.length > 0 && !invalidGrants && !refused.length && !options.partialDelta);
+        options.report.ingestedFacts = (options.report.ingestedFacts || 0) + normalizedFacts.length;
+        if (payload._rejectedFactCount) options.report.rejectedFacts = Math.max(options.report.rejectedFacts || 0, payload._rejectedFactCount);
+        options.report.refusedGrants = (options.report.refusedGrants || 0) + refused.length + conflicts.size;
+        // Only ability-based refusals can be retried after lorebook sync.
+        if (conflicts.size) options.report.refusedEvidence = [...conflicts.values()];
+        // One-turn review evidence only. Never persist the quoted text.
+        options.report.witnessEvidence = cleanedGrants.filter(g => g.sourceType === 'WITNESS' &&
+            typeof g.quote === 'string' && !g.distortedContent && !refused.includes(g) &&
+            targetGraph.knowledgeAt(g.npcId, g.factId, messageId)?.sourceType === 'WITNESS')
+            .map(({ npcId, factId, quote }) => ({ npcId, factId, quote }));
+        options.report.acceptedGrants = Math.max(0, cleanedGrants.length - refused.length);
+        options.report.refusedGrantObjects = refused;
+        options.report.eventId = eventId;
+        options.report.storyTime = eventStoryTime;
+        options.report.participants = cleanedParticipants.filter(p => typeof p === 'string' && p.trim());
+        options.report.createdNpcs = [...targetGraph.npcs.keys()].filter(id => !beforeNpcs.has(id));
+        options.report.factSamples = normalizedFacts.slice(0, 3).map(f => f?.content).filter(Boolean);
+        if (promotedAliases.length) options.report.promotedAliases = promotedAliases;
+        if (profileUpdatedCount > 0) options.report.profileUpdatedCount = (options.report.profileUpdatedCount || 0) + profileUpdatedCount;
+        if (relationUpdatedCount > 0) options.report.relationUpdatedCount = (options.report.relationUpdatedCount || 0) + relationUpdatedCount;
+        if (commitmentUpdatedCount > 0) options.report.commitmentUpdatedCount = (options.report.commitmentUpdatedCount || 0) + commitmentUpdatedCount;
+    }
+}
+
+function _giApplyEpisodeConsolidations({ payload, messageId, targetGraph, options, skipEmbedding, log }) {
+    let appliedConsolidation = false;
+    const promptedTask = options.promptedConsolidation || targetGraph._lastPromptedConsolidation || null;
+    const promptedKey = promptedTask?.key || targetGraph._lastPromptedConsolidationKey || null;
+    if (Array.isArray(payload.consolidations) && payload.consolidations.length > 0 && typeof targetGraph.applyEpisodeConsolidation === 'function') {
+        const allowConsolidations = Boolean(options.allowConsolidations || (!options.silent && (promptedTask || promptedKey)));
+        if (!allowConsolidations) {
+            log('本轮未下发大事件折叠任务，已忽略未授权的 consolidations');
+        } else {
+            const keySep = typeof promptedKey === 'string' ? promptedKey.lastIndexOf('::') : -1;
+            const expectedKnowersSig = promptedTask?.knowersSig
+                || (keySep > 0 ? promptedKey.slice(0, keySep) : '');
+            const allowedChildIds = Array.isArray(promptedTask?.childFactIds) && promptedTask.childFactIds.length
+                ? new Set(promptedTask.childFactIds)
+                : null;
+            // If any prompted child's live knower signature changed mid-turn (e.g. revocation),
+            // the entire prompted consolidation task is stale and must be rejected.
+            const promptedStillFresh = !allowedChildIds || [...allowedChildIds].every(cid =>
+                targetGraph.computeFactKnowersSignature?.(cid) === expectedKnowersSig
+            );
+            if (!promptedStillFresh) {
+                log('待折叠事实组在生成期间发生知情权变动，已放弃本轮 consolidations');
+            } else {
+                for (const item of payload.consolidations) {
+                    if (!item || typeof item !== 'object') continue;
+                    const ep = targetGraph.applyEpisodeConsolidation({
+                        ...item,
+                        createdAtMsgId: messageId,
+                        skipEmbedding: Boolean(skipEmbedding),
+                        expectedKnowersSig,
+                        allowedChildIds
+                    });
+                    if (ep) {
+                        appliedConsolidation = true;
+                        if (options.report && typeof options.report === 'object') {
+                            options.report.consolidatedEpisodes = (options.report.consolidatedEpisodes || 0) + 1;
+                        }
+                        log('随正文合并大事件成功', ep.id, '折叠子事实=', ep.childFactIds?.length || 0);
+                    }
+                }
+            }
+        }
+    }
+    if (!options.silent && promptedKey) {
+        if (appliedConsolidation) {
+            targetGraph.consolidationAttempts?.delete(promptedKey);
+        } else {
+            const nextAttempt = (targetGraph.consolidationAttempts?.get(promptedKey) || 0) + 1;
+            targetGraph.consolidationAttempts?.set(promptedKey, nextAttempt);
+            if (nextAttempt >= 2) {
+                targetGraph.consolidationCooldownKeys?.add(promptedKey);
+                log('待合并大事件桶连续 2 轮未被主模型响应，已暂入冷却:', promptedKey);
+            }
+        }
+        targetGraph._lastPromptedConsolidationKey = null;
+        targetGraph._lastPromptedConsolidation = null;
+    }
+}
+
 export async function ingestGraphDelta(payload,messageId,targetGraph,options,adapter) {
     const {taPresence,presetCalendar,autoCommitments,currentStoryFilter,turnEvidence,inlineSignature,
         proseSignature,canReadRealtimeReply,looksLikeCardTitleLabel,skipEmbedding,log}=adapter;
@@ -148,85 +405,10 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
     const silentParts = options.roleParts || [];
     // Bind each claim to the body of its own continuation segment. A quote in an
     // embedded JSON block, summary, private panel or neighbouring scene is not proof.
-    const verifyGrant = [], commitments = [];
-    const collectCommitments = autoCommitments && payload.commitments?.length;
-    const turnRoster = [
-        ...(Array.isArray(payload.present) ? payload.present : []),
-        ...(Array.isArray(payload.participants) ? payload.participants : []),
-        ...(Array.isArray(payload.earlierPresent) ? payload.earlierPresent : []),
-        ...(Array.isArray(payload.earlierParticipants) ? payload.earlierParticipants : []),
-        ...(Array.isArray(payload.trackedNpcs) ? payload.trackedNpcs : [])
-    ].map(normalizeRoleName).filter(Boolean);
-    for (const [i,part] of (options.personaParts || [{payload,prose:sourceText}]).entries()) {
-        const changes = collectCommitments && part.payload?.commitments;
-        const hasChanges = Array.isArray(changes) && changes.length;
-        if (!part.payload?.grants?.length && !hasChanges) continue;
-        const prose = part.evidence ?? turnEvidence(part.prose, messageId).prose;
-        if (hasChanges && prose) commitments.push({i,changes,prose,ids:part.ids});
-        if (part.payload?.grants?.length) {
-            const partRoster = [
-                ...turnRoster,
-                ...(Array.isArray(part.payload?.present) ? part.payload.present : []),
-                ...(Array.isArray(part.payload?.participants) ? part.payload.participants : []),
-                ...(Array.isArray(part.payload?.earlierPresent) ? part.payload.earlierPresent : []),
-                ...(Array.isArray(part.payload?.earlierParticipants) ? part.payload.earlierParticipants : [])
-            ].map(normalizeRoleName).filter(Boolean);
-            const presentRoster = [
-                ...(Array.isArray(part.payload?.present) ? part.payload.present : (Array.isArray(payload.present) ? payload.present : [])),
-                ...(Array.isArray(part.payload?.participants) ? part.payload.participants : (Array.isArray(payload.participants) ? payload.participants : []))
-            ].map(normalizeRoleName).filter(Boolean);
-            if (protagonistId && !presentRoster.includes(protagonistId) &&
-                part.payload.grants.some(g => normalizeRoleName(g?.npcId) === protagonistId && ['ACTOR', 'WITNESS'].includes(g?.sourceType)) &&
-                (includesQuote(prose, protagonistId) || /(?:你(?!们)|我(?!们)|(?<![其无别])他(?![们人日处方乡辈])|(?<![其])她(?!们)|\byou\b|\bI\b)/iu.test(prose))) {
-                presentRoster.push(protagonistId);
-                if (!partRoster.includes(protagonistId)) partRoster.push(protagonistId);
-            }
-            const rawSpeaker = row && !row.is_user && !row.is_system && typeof row.name === 'string'
-                ? normalizeRoleName(row.name)
-                : '';
-            const speakerNpc = rawSpeaker && rawSpeaker !== protagonistId &&
-                !/^(?:旁白|assistant|system|narrator)$/iu.test(rawSpeaker) ? rawSpeaker : '';
-            const extraAliases = new Map();
-            const rawAliasObj = part.payload?.aliases || payload.aliases;
-            if (rawAliasObj && typeof rawAliasObj === 'object' && !Array.isArray(rawAliasObj)) {
-                const knownLower = new Set([
-                    ...partRoster,
-                    ...(targetGraph?.npcs ? [...targetGraph.npcs.keys()] : [])
-                ].map(n => String(n || '').trim().toLowerCase()).filter(Boolean));
-                for (const [ownerRaw, listVal] of Object.entries(rawAliasObj)) {
-                    const owner = normalizeRoleName(ownerRaw);
-                    if (!owner || (!partRoster.includes(owner) && !targetGraph?.npcs?.has(owner))) continue;
-                    const ownerLower = owner.toLowerCase();
-                    const candidates = (Array.isArray(listVal) ? listVal : (typeof listVal === 'string' ? [listVal] : []))
-                        .map(v => (typeof v === 'string' ? v.trim() : ''))
-                        .filter(al => al.length >= 2 && al.length <= 20 &&
-                            !reservedPersonaId(targetGraph, al) &&
-                            !targetGraph?.isContextualAlias?.(al) &&
-                            al.toLowerCase() !== ownerLower &&
-                            !knownLower.has(al.toLowerCase()) &&
-                            includesQuote(prose, al));
-                    if (candidates.length) extraAliases.set(owner, [...new Set(candidates)]);
-                }
-            }
-            verifyGrant[i] = npcGrantVerifier(prose, targetGraph, partRoster, {
-                presentRoster,
-                speakerNpc,
-                extraAliases,
-                isUserMessage: Boolean(row?.is_user),
-                sceneFacts: usableFacts
-            });
-        }
-    }
-    const factByRef = new Map(usableFacts.map(f => [String(f.id ?? '').trim(), f]));
-    const conflicts = new Map();
-    for (const [i, g] of rawGrants.entries()) {
-        if (!g || typeof g !== 'object') continue;
-        if (!normalizeRoleName(g.npcId)) continue;
-        const ref = String(g.factId ?? '').trim();
-        const fact = factByRef.get(ref) || targetGraph.resolveFactRef(ref);
-        const issue = verifyGrant[segments ? g.segmentIndex : 0]?.(g, fact);
-        if (issue) conflicts.set(i, {npcId:g.npcId, factId:ref, issue});
-    }
+    const { commitments, conflicts } = _giBindSegmentEvidence({
+        payload, messageId, targetGraph, options, row, protagonistId, normalizeRoleName,
+        sourceText, usableFacts, rawGrants, segments, autoCommitments, turnEvidence
+    });
     const player = pairedPlayer(rawChat?.[messageId - 1]);
     const personalStamps = protagonist ? [protagonistId,player.userStamp] : [];
     if (payload.relations?.length) {
@@ -517,166 +699,17 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             if (m) targetGraph.coveredFloors.set(idx, floorStamp(m));
         }
     }
-    const deltaContext = [...new Set([...cleanedParticipants, ...cleanedEarlierPresent].map(p => targetGraph.resolveNpcId(p)).filter(Boolean))];
-    const promotedAliases = [];
-    if (payload.aliases && typeof payload.aliases === 'object' && !Array.isArray(payload.aliases) && typeof targetGraph.recordAliasCandidate === 'function') {
-        for (const [rawNpc, rawAliasVal] of Object.entries(payload.aliases)) {
-            const resolvedOwner = targetGraph.resolveNpcId(rawNpc, { contextNpcs: deltaContext });
-            if (!targetGraph.npcs.has(resolvedOwner)) continue;
-            const list = Array.isArray(rawAliasVal) ? rawAliasVal : (typeof rawAliasVal === 'string' ? [rawAliasVal] : []);
-            for (const rawAlias of list) {
-                if (typeof rawAlias !== 'string' || !rawAlias.trim() || isFilteredCardTitle(rawAlias) || reservedPersonaId(targetGraph, rawAlias)) continue;
-                const res = targetGraph.recordAliasCandidate(resolvedOwner, rawAlias.trim(), messageId, { prose:identityProse });
-                if (res?.status === 'promoted') promotedAliases.push({ npcId: resolvedOwner, alias: res.alias });
-            }
-        }
-    }
-    for (const row of retainedBeliefs || []) targetGraph.recordBelief(row);
-    if (adapter.allowBeliefs) for (const part of silentParts) {
-        if (!part.payload.beliefs?.length) continue;
-        const present=part.payload.present || part.payload.participants;
-        const participants=Array.isArray(present) ? present.map(normalizeRoleName).filter(name=>cleanedParticipants.includes(name))
-            .map(name=>targetGraph.resolveNpcId(name,{contextNpcs:deltaContext})) : [];
-        const beliefs=applyStoryBeliefs(targetGraph,part.payload.beliefs,{
-            floor:messageId,participants,prose:part.evidence,idMap,sceneId:eventId
-        });
-        if (beliefs && options.report) options.report.beliefChanges=(options.report.beliefChanges||0)+beliefs;
-    }
-    const {profileUpdatedCount,relationUpdatedCount,profileProse}=applyTurnRoles(targetGraph,messageId,{
-        payload, normalizedFacts, sourceText, turnEvidence, player, rawChat, deltaContext, isFilteredCardTitle,
-        idMap, eventId, parts:options.roleParts || options.personaParts,
-        onNewNpc: options.onNewNpcs ? (id => options.onNewNpcs([id], events.get(eventId))) : null
+    _giApplySupplementalAndReport({
+        payload, original, rawFacts, rawGrants, normalizedFacts, cleanedGrants, cleanedParticipants, cleanedEarlierPresent,
+        routed, noNewFacts, invalidGrants, originalGrants, beforeNpcs, messageId, eventId, eventStoryTime,
+        targetGraph, options, adapter, player, rawChat, sourceText, identityProse, segments, silentParts,
+        commitments, conflicts, refused, idMap, retainedBeliefs, audit, decisions, logLocal,
+        asPersona, normalizeRoleName, isFilteredCardTitle, hasRealOtherNpc
     });
-    let commitmentUpdatedCount = 0;
-    for (const {i,changes,prose,ids} of commitments) {
-        const contextNpcs = segments?.[i]?.participants || deltaContext;
-        const resolvePerson = name => {
-            if (!name || isFilteredCardTitle(name)) return '';
-            const key = asPersona(name) || targetGraph.resolveNpcId(name,{contextNpcs});
-            return key && targetGraph.npcs.has(key) ? key : '';
-        };
-        const factIds = ids ? new Map([...ids].map(([k,v])=>[k,idMap.get(v) || v])) : idMap;
-        commitmentUpdatedCount += applyCommitmentChanges(targetGraph,changes,{
-            floor:messageId,storyTime:segments?.[i]?.timestamp || eventStoryTime || commitmentAnchor(options.personaParts?.[i]?.prose || sourceText),
-            contextNpcs,resolvePerson,prose,factIds,source:'realtime',report:options.report
-        });
-    }
-    if (profileProse && normalizedFacts.length && !options.partialDelta && !segments?.length) {
-        const local=targetGraph.reconcileAttribution(() => profileProse, { floor: messageId, audit: false, onRepair:logLocal });
-        if (local.repaired && options.report) options.report.addedGrants=(options.report.addedGrants||0)+local.repaired;
-    }
-    if (options.report && typeof options.report === 'object') {
-        if (routed) {
-            const kept=new Set(rawFacts);
-            for (const f of original.facts) if (!kept.has(f)) {
-                auditWrite(audit,targetGraph,messageId,{factId:f?.id},'事实筛选','已略过',
-                    '仅作场景或在场约束，不单独建记忆',false,{local:true});
-            }
-        }
-        for (const [i,g] of rawGrants.entries()) {
-            const ref=String(g?.factId ?? '').trim();
-            const issue=conflicts.get(i)?.issue || (!normalizeRoleName(g?.npcId) ? '获知者缺失或无法绑定本楼角色' :
-                hasRealOtherNpc && isFilteredCardTitle(g.npcId) ? '群像卡标题不作为角色' : '');
-            if (!issue) continue;
-            const factId=idMap.get(ref) || targetGraph.resolveFactRef(ref)?.id;
-            auditWrite(audit,targetGraph,messageId,{factId:factId || ref,npcId:g?.npcId,sourceType:g?.sourceType,sourceNpc:g?.sourceNpc},
-                '引文核验','未写入',issue,true,{local:!factId});
-        }
-        if (payload.grants !== undefined && !Array.isArray(payload.grants)) {
-            auditWrite(audit,targetGraph,messageId,null,'授权解析','未写入','返回的 grants 不是数组');
-        }
-        appendWriteAudit(audit,decisions);
-        auditFactOwners(audit,targetGraph,normalizedFacts.map(f=>f.id),messageId);
-        const unbound=(options.personaParts || [{payload}]).reduce((sum,p)=>sum+(Number.isSafeInteger(p.payload?.unboundThreads)?p.payload.unboundThreads:0),0);
-        if (unbound>0) options.report.unboundThreads=unbound;
-        if (payload.grants?.length>originalGrants) options.report.directProofs=payload.grants.length-originalGrants;
-        if (routed) options.report.sceneFiltered=original.facts.length-rawFacts.length;
-        options.report.noNewFacts = noNewFacts;
-        // A rejected sibling does not license replacing already verified
-        // claims. The review below can still request the specific omission.
-        options.report.hadDelta = (!options.partialDelta && normalizedFacts.length > 0) || noNewFacts ||
-            (!rawFacts.length && cleanedGrants.length > 0 && !invalidGrants && !refused.length && !options.partialDelta);
-        options.report.ingestedFacts = (options.report.ingestedFacts || 0) + normalizedFacts.length;
-        if (payload._rejectedFactCount) options.report.rejectedFacts = Math.max(options.report.rejectedFacts || 0, payload._rejectedFactCount);
-        options.report.refusedGrants = (options.report.refusedGrants || 0) + refused.length + conflicts.size;
-        // Only ability-based refusals can be retried after lorebook sync.
-        if (conflicts.size) options.report.refusedEvidence = [...conflicts.values()];
-        // One-turn review evidence only. Never persist the quoted text.
-        options.report.witnessEvidence=cleanedGrants.filter(g=>g.sourceType==='WITNESS' &&
-            typeof g.quote==='string' && !g.distortedContent && !refused.includes(g) &&
-            targetGraph.knowledgeAt(g.npcId,g.factId,messageId)?.sourceType==='WITNESS')
-            .map(({npcId,factId,quote})=>({npcId,factId,quote}));
-        options.report.acceptedGrants = Math.max(0,cleanedGrants.length-refused.length);
-        options.report.refusedGrantObjects = refused;
-        options.report.eventId = eventId;
-        options.report.storyTime = eventStoryTime;
-        options.report.participants = cleanedParticipants.filter(p => typeof p === 'string' && p.trim());
-        options.report.createdNpcs = [...targetGraph.npcs.keys()].filter(id => !beforeNpcs.has(id));
-        options.report.factSamples = normalizedFacts.slice(0, 3).map(f => f?.content).filter(Boolean);
-        if (promotedAliases.length) options.report.promotedAliases = promotedAliases;
-        if (profileUpdatedCount > 0) options.report.profileUpdatedCount = (options.report.profileUpdatedCount || 0) + profileUpdatedCount;
-        if (relationUpdatedCount > 0) options.report.relationUpdatedCount = (options.report.relationUpdatedCount || 0) + relationUpdatedCount;
-        if (commitmentUpdatedCount > 0) options.report.commitmentUpdatedCount = (options.report.commitmentUpdatedCount || 0) + commitmentUpdatedCount;
-    }
     if (conflicts.size) log('正文证据冲突，跳过授权', [...conflicts.values()]);
     if (refused.length) log('能力或证据不足，跳过授权', refused.map(g => [g.npcId, g.factId]));
 
-    let appliedConsolidation = false;
-    const promptedTask = targetGraph._lastPromptedConsolidation || null;
-    const promptedKey = promptedTask?.key || targetGraph._lastPromptedConsolidationKey || null;
-    if (Array.isArray(payload.consolidations) && payload.consolidations.length > 0 && typeof targetGraph.applyEpisodeConsolidation === 'function') {
-        const allowConsolidations = Boolean(options.allowConsolidations || (!options.silent && (promptedTask || promptedKey)));
-        if (!allowConsolidations) {
-            log('本轮未下发大事件折叠任务，已忽略未授权的 consolidations');
-        } else {
-            const keySep = typeof promptedKey === 'string' ? promptedKey.lastIndexOf('::') : -1;
-            const expectedKnowersSig = promptedTask?.knowersSig
-                || (keySep > 0 ? promptedKey.slice(0, keySep) : '');
-            const allowedChildIds = Array.isArray(promptedTask?.childFactIds) && promptedTask.childFactIds.length
-                ? new Set(promptedTask.childFactIds)
-                : null;
-            // If any prompted child's live knower signature changed mid-turn (e.g. revocation),
-            // the entire prompted consolidation task is stale and must be rejected.
-            const promptedStillFresh = !allowedChildIds || [...allowedChildIds].every(cid =>
-                targetGraph.computeFactKnowersSignature?.(cid) === expectedKnowersSig
-            );
-            if (!promptedStillFresh) {
-                log('待折叠事实组在生成期间发生知情权变动，已放弃本轮 consolidations');
-            } else {
-                for (const item of payload.consolidations) {
-                    if (!item || typeof item !== 'object') continue;
-                    const ep = targetGraph.applyEpisodeConsolidation({
-                        ...item,
-                        createdAtMsgId: messageId,
-                        skipEmbedding: Boolean(skipEmbedding),
-                        expectedKnowersSig,
-                        allowedChildIds
-                    });
-                    if (ep) {
-                        appliedConsolidation = true;
-                        if (options.report && typeof options.report === 'object') {
-                            options.report.consolidatedEpisodes = (options.report.consolidatedEpisodes || 0) + 1;
-                        }
-                        log('随正文合并大事件成功', ep.id, '折叠子事实=', ep.childFactIds?.length || 0);
-                    }
-                }
-            }
-        }
-    }
-    if (!options.silent && promptedKey) {
-        if (appliedConsolidation) {
-            targetGraph.consolidationAttempts?.delete(promptedKey);
-        } else {
-            const nextAttempt = (targetGraph.consolidationAttempts?.get(promptedKey) || 0) + 1;
-            targetGraph.consolidationAttempts?.set(promptedKey, nextAttempt);
-            if (nextAttempt >= 2) {
-                targetGraph.consolidationCooldownKeys?.add(promptedKey);
-                log('待合并大事件桶连续 2 轮未被主模型响应，已暂入冷却:', promptedKey);
-            }
-        }
-        targetGraph._lastPromptedConsolidationKey = null;
-        targetGraph._lastPromptedConsolidation = null;
-    }
+    _giApplyEpisodeConsolidations({ payload, messageId, targetGraph, options, skipEmbedding, log });
 
     log('建图成功', eventId, '事实=', normalizedFacts.length);
     return true;

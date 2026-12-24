@@ -401,6 +401,182 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
     return mergeTurnResponses(answered,{knownFactIds,graph,roleParts,fullProse:assistantText});
 }
 
+async function _gePreloadTurnLore({ chatId, messageIndex, parsed, rawAssistant, assistantProse, sharedLore, signal, active, controller, job }) {
+    if (!active() || getContext()?.chat?.[messageIndex]?.is_system ||
+        !getSettings().enabled || getSettings().autoSeedProfileFromLore === false ||
+        !profileHooks.prepareTurnLoreSeeds) {
+        return { preloadedLore: null, aborted: false };
+    }
+    const activeProtag = graph.activePersonaId;
+    const candidates = [...new Set([
+        ...(activeProtag && graph.npcs.has(activeProtag) ? [activeProtag] : []),
+        ...collectPayloadNpcNames(parsed),
+        ...peekInlineCandidateNpcs(rawAssistant, messageIndex, getContext()?.chat)
+    ])];
+    if (!candidates.length) return { preloadedLore: null, aborted: false };
+    const hasQueuedReply = messageIndex === 0 && [...buildState.silentExtractJobs.values()]
+        .some(other => other !== job && other.chatId === chatId);
+    let preloadedLore = null;
+    try {
+        preloadedLore = await profileHooks.prepareTurnLoreSeeds(getContext(), chatId, candidates, {
+            floorIndex: messageIndex,
+            encounterText: assistantProse,
+            shared: sharedLore,
+            allowLlm: !hasQueuedReply,
+            signal,
+            targetGraph: graph,
+            canCommit: active,
+            cardTitle: activeCardTitleForFilter(getContext())
+        });
+    } catch (err) {
+        if (signal?.aborted) return { preloadedLore: null, aborted: true };
+        log('新角色建图前世界书预拉取失败，继续建图:', err?.message || err);
+    }
+    if (!active()) {
+        if (!controller?.signal?.aborted && !signal?.aborted &&
+            currentChatId() === chatId && storeState.activeGraphChatId === chatId && getSettings().enabled) {
+            traceFlow('rejected', messageIndex);
+        }
+        return { preloadedLore: null, aborted: true };
+    }
+    return { preloadedLore, aborted: false };
+}
+
+async function _geCommitSilentExtractResult({
+    chatId, messageIndex, job, state, rawAssistant, assistantProse, signature, prevUserFloor, prevUserStamp,
+    gaps, patching, parsed, roleParts, preloadedLore, active, controller, reconcileActive, noteStaleProse,
+    appearingUnseeded, refusedGrantObjects
+}) {
+    return enqueueGraphWrite(chatId, async () => {
+        job.stage = 'write';
+        storeState.activeWriteContext.floor=messageIndex;
+        const liveCtx = getContext();
+        const liveMsg = liveCtx?.chat?.[messageIndex];
+        const commitRec = reconcileActive(liveCtx);
+        if (!liveMsg || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId || !commitRec.ok) {
+            if (currentChatId() === chatId && storeState.activeGraphChatId === chatId && getSettings().enabled && !controller?.signal?.aborted) {
+                if (!noteStaleProse(liveCtx)) traceFlow('rejected', messageIndex);
+            }
+            return;
+        }
+        if (commitRec.rebound) {
+            state.expectedStamp = commitRec.live.stamp;
+            state.source = { ...state.source, ...commitRec.live };
+            job.stamp = state.expectedStamp;
+            if (buildState.interruptedTurns.has(messageIndex)) buildState.interruptedTurns.set(messageIndex, state.source);
+            traceFlow('rebound', messageIndex);
+        }
+        // 修复 #9：仅把实际完整送审且指纹未变的楼层记为已覆盖，绝不遮盖被截断或未送入/已编辑的历史楼层
+        const livePrevUserOk = prevUserFloor !== null &&
+            liveCtx.chat?.[prevUserFloor] &&
+            floorStamp(liveCtx.chat[prevUserFloor]) === prevUserStamp;
+        if (prevUserFloor !== null && !livePrevUserOk) return;
+        const exactCoveredFloors = parsed.incompleteExtraction ? [] : [messageIndex];
+        if (!parsed.incompleteExtraction && prevUserFloor !== null && livePrevUserOk) exactCoveredFloors.push(prevUserFloor);
+        const report = {writeAudit:job.writeAudit};
+        if (job.rejectedFacts) report.rejectedFacts = job.rejectedFacts;
+        const previous = realtimeEventAt(graph, messageIndex);
+        const supplement = previous?.partialDelta && matchesTurn(previous, state.source);
+        const apply = supplement ? parseAndApplyGraphMarkup : applyDeltaPayloadToGraph;
+        const seededDone = new Set();
+        const activeProtag = graph.activePersonaId;
+        if (preloadedLore && activeProtag && graph.npcs.has(activeProtag) && !graph.npcs.get(activeProtag)?.profile?.loreSeeded) {
+            const r = profileHooks.applyLoreSeedToNpc?.(graph, activeProtag, preloadedLore, {
+                floor: messageIndex, recordRevision: true, chatId
+            });
+            if (r?.applied && !r.hasStages && !r.needsLlm && (!r.partial || r.llmAttempted)) seededDone.add(activeProtag);
+        }
+        const onNewNpcs = preloadedLore ? (ids => {
+            for (const id of ids) {
+                const r = profileHooks.applyLoreSeedToNpc?.(graph, id, preloadedLore, {
+                    floor: messageIndex, recordRevision: true, chatId
+                });
+                if (r?.applied && !r.hasStages && !r.needsLlm && (!r.partial || r.llmAttempted)) seededDone.add(id);
+            }
+        }) : null;
+        const ok = patching ? await commitTurnRepair({
+            source: state.source,raw:rawAssistant,prose:assistantProse,gaps,parsed,report,canCommit:active,covered:exactCoveredFloors
+        }) : await apply(supplement ? rawAssistant : parsed, messageIndex, graph, {
+            supplemental: supplement ? parsed : null,
+            roleParts: supplement ? undefined : (roleParts.length ? roleParts : [{payload:parsed,evidence:assistantProse}]),
+            stamp: state.expectedStamp, rawChat: liveCtx.chat,
+            overrideCoveredFloors: exactCoveredFloors, reviewFilter:signature,
+            truncated: Boolean(parsed.incompleteExtraction), silent: true, source: state.source,
+            cardTitle: activeCardTitleForFilter(liveCtx), sourceText: rawAssistant, report, canCommit:active,
+            onNewNpcs
+        });
+        if (!ok) return;
+        let missing = [];
+        if (ok !== 'duplicate' && !patching && !supplement) {
+            const event = realtimeEventAt(graph,messageIndex);
+            if (event) missing = inspectRealtimeResult(graph,event,rawAssistant,report,assistantProse);
+        }
+        // Never infer the remainder of an incomplete batch from a
+        // second model answer. A raw retry still needs all its parts.
+        const followUp = !patching && missing.length && !parsed.incompleteExtraction &&
+            (missing.some(g=>g.kind==='grant' && g.sourceType) || parsed.noNewFacts === true || parsed.facts?.some(f =>
+                (f?.quote || f?.anchor || f?.content) && includesQuote(assistantProse, f.quote || f.anchor || f.content)));
+        if (!followUp) buildState.interruptedTurns.delete(messageIndex);
+        if (parsed.incompleteExtraction && job.partError) {
+            job.partial=true;
+            recordSilentFailure(state.source,'分片提取不完整',turnDiagnostics(job,'分片提取不完整'),job,job.partError);
+        }
+        job.stage = 'save';
+        if (!await persistCurrentGraph(chatId)) {
+            report.saved=false;
+            recordMarkupReport(chatId,messageIndex,report,patching?'本轮局部补缺':'后台静默建图');
+            return;
+        }
+        if (!parsed.incompleteExtraction) for (const id of job.pieces||[]) buildState.fragmentCache.delete(id);
+        if (ok === 'duplicate') return;
+        recoveryHooks.scheduleTurnVectors(messageIndex);
+        report.partial = Boolean(parsed.incompleteExtraction);
+        report.followUp = !!followUp;
+        traceFlow(report.partial ? 'partial' : patching ? (report.reviewGaps || report.refusedGrants ? 'preserved' : 'repaired'):'built',messageIndex,
+            {...reportCounts(report),...apiFlowFields(job.lastInfo),ms:Math.round(nowMs()-job.start),calls:job.callCount},report.partial);
+        report.diagnostics = turnDiagnostics(job,null,report);
+        const refusedIds = new Set((report.refusedGrantObjects || []).map(g => graph.resolveNpcId(g?.npcId)).filter(Boolean));
+        const touched = [...(report.participants || []), ...(report.createdNpcs || [])];
+        appearingUnseeded.push(...profileHooks.collectUnseededParticipants(touched, graph)
+            .filter(id => !seededDone.has(id) || refusedIds.has(id)));
+        if (Array.isArray(report.refusedGrantObjects)) refusedGrantObjects.push(...report.refusedGrantObjects);
+        recordMarkupReport(chatId, messageIndex, report, patching ? '本轮局部补缺' : '后台静默建图');
+        // A display error must not request a second extraction of a saved turn.
+        try {
+            await syncGhostHiddenFloors(getContext());
+            if (panelState.mounted && currentChatId() === chatId) uiHooks.updateStatus();
+        } catch (err) { log('建图已保存，界面刷新失败', err?.name); }
+        return followUp ? missing : [];
+    });
+}
+
+async function _geHandleSilentJobError({ err, chatId, messageIndex, key, job, state, controller, reconcileActive, retireChangedConfig }) {
+    if (changedTurnConfig(job) && job.stage!=='save' && job.stage!=='write') {
+        await retireChangedConfig();
+        return;
+    }
+    const errRec = reconcileActive(getContext());
+    if (buildState.silentExtractJobs.get(key) === job && (!controller?.signal?.aborted || err?.code === 'TURN_TIMEOUT') &&
+        getSettings().enabled && errRec.ok) {
+        if (errRec.rebound) {
+            state.source = { ...state.source, ...errRec.live };
+            state.expectedStamp = state.source.stamp;
+            job.stamp = state.expectedStamp;
+        }
+        const failure = silentFailureReason(err, job.stage);
+        if (failure.endsWith('超时')) noteTurnTimeout(chatId, '建图', messageIndex);
+        const reason = (job.patching ? '局部补缺 · ' : '') + failure;
+        buildState.interruptedTurns.delete(messageIndex);
+        recordSilentFailure(state.source, reason, turnDiagnostics(job,reason),job,err);
+        // Clear the interrupted-turn marker without masking the original
+        // error or saving a partially written graph after a local exception.
+        if (job.stage !== 'write' && job.stage !== 'save') {
+            try { await enqueueGraphWrite(chatId, () => persistCurrentGraph(chatId)); }
+            catch (saveError) { log('未能清除后台建图中断标记', saveError?.name); }
+        }
+    }
+}
+
 export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp, source = silentSource(getContext(), messageIndex), manualRetry = false) {
     if (!chatId || !Number.isInteger(messageIndex) || messageIndex < 0 ||
         !source || source.chatId !== chatId || source.floor !== messageIndex || source.stamp !== expectedStamp) return;
@@ -521,6 +697,7 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
         const deadline = Date.now() + 105000;
         let appearingUnseeded = [], refusedGrantObjects = [];
         const sharedLore = {};
+        const state = { source, expectedStamp };
         const extract = async (gaps) => {
             const patching = gaps.length > 0;
             job.start = nowMs();
@@ -548,143 +725,21 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
                 return;
             }
             let preloadedLore = null;
-            if (!patching && active() && !getContext()?.chat?.[messageIndex]?.is_system &&
-                getSettings().enabled && getSettings().autoSeedProfileFromLore !== false &&
-                profileHooks.prepareTurnLoreSeeds) {
-                const activeProtag = graph.activePersonaId;
-                const candidates = [...new Set([
-                    ...(activeProtag && graph.npcs.has(activeProtag) ? [activeProtag] : []),
-                    ...collectPayloadNpcNames(parsed),
-                    ...peekInlineCandidateNpcs(rawAssistant, messageIndex, getContext()?.chat)
-                ])];
-                if (candidates.length) {
-                    const hasQueuedReply = messageIndex === 0 && [...buildState.silentExtractJobs.values()]
-                        .some(other => other !== job && other.chatId === chatId);
-                    try {
-                        preloadedLore = await profileHooks.prepareTurnLoreSeeds(getContext(), chatId, candidates, {
-                            floorIndex: messageIndex,
-                            encounterText: assistantProse,
-                            shared: sharedLore,
-                            allowLlm: !hasQueuedReply,
-                            signal,
-                            targetGraph: graph,
-                            canCommit: active,
-                            cardTitle: activeCardTitleForFilter(getContext())
-                        });
-                    } catch (err) {
-                        if (signal?.aborted) return;
-                        log('新角色建图前世界书预拉取失败，继续建图:', err?.message || err);
-                    }
-                    if (!active()) {
-                        if (!controller?.signal?.aborted && !signal?.aborted &&
-                            currentChatId() === chatId && storeState.activeGraphChatId === chatId && getSettings().enabled) {
-                            traceFlow('rejected', messageIndex);
-                        }
-                        return;
-                    }
-                }
-            }
-            return enqueueGraphWrite(chatId, async () => {
-                job.stage = 'write';
-                storeState.activeWriteContext.floor=messageIndex;
-                const liveCtx = getContext();
-                const liveMsg = liveCtx?.chat?.[messageIndex];
-                const commitRec = reconcileActive(liveCtx);
-                if (!liveMsg || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId || !commitRec.ok) {
-                    if (currentChatId() === chatId && storeState.activeGraphChatId === chatId && getSettings().enabled && !controller?.signal?.aborted) {
-                        if (!noteStaleProse(liveCtx)) traceFlow('rejected', messageIndex);
-                    }
-                    return;
-                }
-                if (commitRec.rebound) {
-                    expectedStamp = commitRec.live.stamp;
-                    source = { ...source, ...commitRec.live };
-                    job.stamp = expectedStamp;
-                    if (buildState.interruptedTurns.has(messageIndex)) buildState.interruptedTurns.set(messageIndex, source);
-                    traceFlow('rebound', messageIndex);
-                }
-                // 修复 #9：仅把实际完整送审且指纹未变的楼层记为已覆盖，绝不遮盖被截断或未送入/已编辑的历史楼层
-                const livePrevUserOk = prevUserFloor !== null &&
-                    liveCtx.chat?.[prevUserFloor] &&
-                    floorStamp(liveCtx.chat[prevUserFloor]) === prevUserStamp;
-                if (prevUserFloor !== null && !livePrevUserOk) return;
-                const exactCoveredFloors = parsed.incompleteExtraction ? [] : [messageIndex];
-                if (!parsed.incompleteExtraction && prevUserFloor !== null && livePrevUserOk) exactCoveredFloors.push(prevUserFloor);
-                const report = {writeAudit:job.writeAudit};
-                if (job.rejectedFacts) report.rejectedFacts = job.rejectedFacts;
-                const previous = realtimeEventAt(graph, messageIndex);
-                const supplement = previous?.partialDelta && matchesTurn(previous, source);
-                const apply = supplement ? parseAndApplyGraphMarkup : applyDeltaPayloadToGraph;
-                const seededDone = new Set();
-                const activeProtag = graph.activePersonaId;
-                if (preloadedLore && activeProtag && graph.npcs.has(activeProtag) && !graph.npcs.get(activeProtag)?.profile?.loreSeeded) {
-                    const r = profileHooks.applyLoreSeedToNpc?.(graph, activeProtag, preloadedLore, {
-                        floor: messageIndex, recordRevision: true, chatId
-                    });
-                    if (r?.applied && !r.hasStages && !r.needsLlm && (!r.partial || r.llmAttempted)) seededDone.add(activeProtag);
-                }
-                const onNewNpcs = preloadedLore ? (ids => {
-                    for (const id of ids) {
-                        const r = profileHooks.applyLoreSeedToNpc?.(graph, id, preloadedLore, {
-                            floor: messageIndex, recordRevision: true, chatId
-                        });
-                        if (r?.applied && !r.hasStages && !r.needsLlm && (!r.partial || r.llmAttempted)) seededDone.add(id);
-                    }
-                }) : null;
-                const ok = patching ? await commitTurnRepair({
-                    source,raw:rawAssistant,prose:assistantProse,gaps,parsed,report,canCommit:active,covered:exactCoveredFloors
-                }) : await apply(supplement ? rawAssistant : parsed, messageIndex, graph, {
-                    supplemental: supplement ? parsed : null,
-                    roleParts: supplement ? undefined : (roleParts.length ? roleParts : [{payload:parsed,evidence:assistantProse}]),
-                    stamp: expectedStamp, rawChat: liveCtx.chat,
-                    overrideCoveredFloors: exactCoveredFloors, reviewFilter:signature,
-                    truncated: Boolean(parsed.incompleteExtraction), silent: true, source,
-                    cardTitle: activeCardTitleForFilter(liveCtx), sourceText: rawAssistant, report, canCommit:active,
-                    onNewNpcs
+            if (!patching) {
+                const loaded = await _gePreloadTurnLore({
+                    chatId, messageIndex, parsed, rawAssistant, assistantProse, sharedLore, signal, active, controller, job
                 });
-                if (!ok) return;
-                let missing = [];
-                if (ok !== 'duplicate' && !patching && !supplement) {
-                    const event = realtimeEventAt(graph,messageIndex);
-                    if (event) missing = inspectRealtimeResult(graph,event,rawAssistant,report,assistantProse);
-                }
-                // Never infer the remainder of an incomplete batch from a
-                // second model answer. A raw retry still needs all its parts.
-                const followUp = !patching && missing.length && !parsed.incompleteExtraction &&
-                    (missing.some(g=>g.kind==='grant' && g.sourceType) || parsed.noNewFacts === true || parsed.facts?.some(f =>
-                        (f?.quote || f?.anchor || f?.content) && includesQuote(assistantProse, f.quote || f.anchor || f.content)));
-                if (!followUp) buildState.interruptedTurns.delete(messageIndex);
-                if (parsed.incompleteExtraction && job.partError) {
-                    job.partial=true;
-                    recordSilentFailure(source,'分片提取不完整',turnDiagnostics(job,'分片提取不完整'),job,job.partError);
-                }
-                job.stage = 'save';
-                if (!await persistCurrentGraph(chatId)) {
-                    report.saved=false;
-                    recordMarkupReport(chatId,messageIndex,report,patching?'本轮局部补缺':'后台静默建图');
-                    return;
-                }
-                if (!parsed.incompleteExtraction) for (const id of job.pieces||[]) buildState.fragmentCache.delete(id);
-                if (ok === 'duplicate') return;
-                recoveryHooks.scheduleTurnVectors(messageIndex);
-                report.partial = Boolean(parsed.incompleteExtraction);
-                report.followUp = !!followUp;
-                traceFlow(report.partial ? 'partial' : patching ? (report.reviewGaps || report.refusedGrants ? 'preserved' : 'repaired'):'built',messageIndex,
-                    {...reportCounts(report),...apiFlowFields(job.lastInfo),ms:Math.round(nowMs()-job.start),calls:job.callCount},report.partial);
-                report.diagnostics = turnDiagnostics(job,null,report);
-                const refusedIds = new Set((report.refusedGrantObjects || []).map(g => graph.resolveNpcId(g?.npcId)).filter(Boolean));
-                const touched = [...(report.participants || []), ...(report.createdNpcs || [])];
-                appearingUnseeded.push(...profileHooks.collectUnseededParticipants(touched, graph)
-                    .filter(id => !seededDone.has(id) || refusedIds.has(id)));
-                if (Array.isArray(report.refusedGrantObjects)) refusedGrantObjects.push(...report.refusedGrantObjects);
-                recordMarkupReport(chatId, messageIndex, report, patching ? '本轮局部补缺' : '后台静默建图');
-                // A display error must not request a second extraction of a saved turn.
-                try {
-                    await syncGhostHiddenFloors(getContext());
-                    if (panelState.mounted && currentChatId() === chatId) uiHooks.updateStatus();
-                } catch (err) { log('建图已保存，界面刷新失败', err?.name); }
-                return followUp ? missing : [];
+                if (loaded.aborted) return;
+                preloadedLore = loaded.preloadedLore;
+            }
+            const res = await _geCommitSilentExtractResult({
+                chatId, messageIndex, job, state, rawAssistant, assistantProse, signature, prevUserFloor, prevUserStamp,
+                gaps, patching, parsed, roleParts, preloadedLore, active, controller, reconcileActive, noteStaleProse,
+                appearingUnseeded, refusedGrantObjects
             });
+            source = state.source;
+            expectedStamp = state.expectedStamp;
+            return res;
         };
         try {
             const current = realtimeEventAt(graph,messageIndex);
@@ -717,30 +772,9 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
                 } else await profileHooks.runTurnProfiles(chatId, appearingUnseeded, messageIndex, options, signal);
             }
         } catch (err) {
-            if (changedTurnConfig(job) && job.stage!=='save' && job.stage!=='write') {
-                await retireChangedConfig();
-                return;
-            }
-            const errRec = reconcileActive(getContext());
-            if (buildState.silentExtractJobs.get(key) === job && (!controller?.signal?.aborted || err?.code === 'TURN_TIMEOUT') &&
-                getSettings().enabled && errRec.ok) {
-                if (errRec.rebound) {
-                    source = { ...source, ...errRec.live };
-                    expectedStamp = source.stamp;
-                    job.stamp = expectedStamp;
-                }
-                const failure = silentFailureReason(err, job.stage);
-                if (failure.endsWith('超时')) noteTurnTimeout(chatId, '建图', messageIndex);
-                const reason = (job.patching ? '局部补缺 · ' : '') + failure;
-                buildState.interruptedTurns.delete(messageIndex);
-                recordSilentFailure(source, reason, turnDiagnostics(job,reason),job,err);
-                // Clear the interrupted-turn marker without masking the original
-                // error or saving a partially written graph after a local exception.
-                if (job.stage !== 'write' && job.stage !== 'save') {
-                    try { await enqueueGraphWrite(chatId, () => persistCurrentGraph(chatId)); }
-                    catch (saveError) { log('未能清除后台建图中断标记', saveError?.name); }
-                }
-            }
+            await _geHandleSilentJobError({ err, chatId, messageIndex, key, job, state, controller, reconcileActive, retireChangedConfig });
+            source = state.source;
+            expectedStamp = state.expectedStamp;
         }
     },0,()=>{
         if (buildState.silentExtractJobs.get(key) === job) buildState.silentExtractJobs.delete(key);
@@ -761,12 +795,22 @@ async function applyDeltaPayloadToGraph(payload,messageId,targetGraph=graph,opti
     const ctx=getContext();
     if (targetGraph===graph && ctx?.chatId===storeState.activeGraphChatId) bindCurrentPersona(ctx);
     const taPresence=detectTransAmPresence(ctx,globalThis);
-    return ingestGraphDelta(payload,messageId,targetGraph,options,{
-        taPresence,presetCalendar:usesTransAmCalendar(taPresence),autoCommitments:getSettings().autoCommitments!==false,
-        allowBeliefs:getSettings().recallV2?.theoryOfMind !== false,
-        currentStoryFilter,turnEvidence,inlineSignature,proseSignature,canReadRealtimeReply,looksLikeCardTitleLabel,
-        skipEmbedding:targetGraph===graph && !!options.rawChat && targetGraph.embedder===embedder,log
-    });
+    const activeChatId = currentChatId();
+    const promptedFromState = !options.promptedConsolidation && !options.silent && targetGraph === graph &&
+        promptState.promptedConsolidation?.chatId === activeChatId ? promptState.promptedConsolidation : null;
+    const effectiveOptions = promptedFromState ? { ...options, promptedConsolidation: promptedFromState } : options;
+    try {
+        return await ingestGraphDelta(payload,messageId,targetGraph,effectiveOptions,{
+            taPresence,presetCalendar:usesTransAmCalendar(taPresence),autoCommitments:getSettings().autoCommitments!==false,
+            allowBeliefs:getSettings().recallV2?.theoryOfMind !== false,
+            currentStoryFilter,turnEvidence,inlineSignature,proseSignature,canReadRealtimeReply,looksLikeCardTitleLabel,
+            skipEmbedding:targetGraph===graph && !!options.rawChat && targetGraph.embedder===embedder,log
+        });
+    } finally {
+        if (promptedFromState && promptState.promptedConsolidation === promptedFromState) {
+            promptState.promptedConsolidation = null;
+        }
+    }
 }
 
 function collectPayloadNpcNames(payload) {

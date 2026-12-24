@@ -133,7 +133,7 @@ export function listCommitments(graph, {status = 'all', npcId = '', atFloor = In
         const row = visibleCommitmentAt(graph,c,owner,atFloor);
         if (row && (status === 'all' || row.status === status)) rows.push(row);
     }
-    return rows.sort((a,b)=>b.updatedAtMsg-a.updatedAtMsg || a.id.localeCompare(b.id));
+    return rows.sort((a,b)=>b.updatedAtMsg-a.updatedAtMsg || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
 export function getProactiveCommitmentsForNpc(graph, npcId, context = {}) {

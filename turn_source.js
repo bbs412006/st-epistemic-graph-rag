@@ -146,11 +146,16 @@ export function personaStamp(ctx, row = null) {
     return floorStamp({mes:JSON.stringify([p.personaId,p.user_avatar,p.name1,row?.force_avatar,row?.personaId])});
 }
 
+export function bindPersonaOnTarget(targetGraph, ctx, refresh = false) {
+    if (!targetGraph || !ctx?.chatId || !ctx.name1) return null;
+    const person = targetGraph.bindPersona(personaContext(ctx), { refresh });
+    if (person) targetGraph.restoreRoleSources?.(ctx, (row, floor) => turnEvidence(rowData(row).text, floor).prose);
+    return person;
+}
+
 export function bindCurrentPersona(ctx, refresh = false) {
     if (!ctx?.chatId || ctx.chatId !== storeState.activeGraphChatId || !ctx.name1) return null;
-    const person=graph.bindPersona(personaContext(ctx), {refresh});
-    if (person) graph.restoreRoleSources?.(ctx,(row,floor)=>turnEvidence(rowData(row).text,floor).prose);
-    return person;
+    return bindPersonaOnTarget(graph, ctx, refresh);
 }
 
 export function relationStamp(ctx) {
