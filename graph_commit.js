@@ -227,7 +227,6 @@ export async function persistSerializedData(chatId, serialized, { syncBackend = 
         storeState.activeGraphRevision=revision;
         storeState.activeGraphUpdatedAt=updatedAt;
         if (!stagedGuard && storeState.activeGraphChatId===chatId) publishLocal(chatId, serialized, { owned: ownedSnapshot });
-        targetGraph?._dirtyDelta?.clear?.();
         runtimeBus?.emit?.('graph:committed', { chatId, revision, updatedAt });
         runtimeBus?.emit?.('ui:dirty', { slice: 'graph', chatId, revision });
     }

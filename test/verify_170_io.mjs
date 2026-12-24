@@ -180,7 +180,7 @@ test('主角单独备份可恢复，错绑、跨候选覆盖和提前获知不�
     assert.equal(warnings.length,2);
     assert.ok(warnings.some(w => w.includes('missing')));
     assert.ok(warnings.some(w => w.startsWith('林舟 → letter')));
-    assert.equal(g.personaKnowledgeAt(self.id).size,0);
+    assert.equal([...(g.knowledgeEdges.get(self.id)?.keys() || [])].filter(fid => g.personaEvidenceAt(self.id, fid)).length, 0);
     data.events[0].swipe=1;
     await assert.rejects(importGraphJson(data,g),/候选回复/);
     assert.equal(g.events.get('arrival').swipe,0);

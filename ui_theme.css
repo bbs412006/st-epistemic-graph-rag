@@ -194,8 +194,7 @@
     background:var(--egm-selected) !important; color:var(--egm-accent) !important;
     border-color:color-mix(in srgb,var(--egm-accent) 48%,var(--egm-line)) !important;
 }
-#eg-memory-panel .egm-btn-primary, #eg_panel_root .eg-primary-btn,
-#eg-memory-panel .egm-toggle input:checked+span {
+#eg-memory-panel .egm-btn-primary, #eg_panel_root .eg-primary-btn {
     background:var(--egm-action) !important; color:var(--egm-on) !important; border-color:transparent !important;
     font-weight:700; box-shadow:inset 0 1px 0 #ffffff30,0 4px 13px color-mix(in srgb,var(--egm-finish) 14%,transparent);
 }

@@ -108,6 +108,8 @@ test('同源复用实时事实，旧 NPC 授权、别名和出场为主角复用
     assert.equal(completeBackfillUnit(graph,sources[0]),true);
 });
 
+const activeKnownCount = (graph, id = graph.activePersonaId) => [...(graph.knowledgeEdges.get(id)?.keys() || [])].filter(fid => graph.personaEvidenceAt(id, fid)).length;
+
 test('主角知情回填同样建立有效覆盖，未授权时保持未知', async()=>{
     const {graph, persona, sources, fill, decode}=setup([row(witness)]);
     const old = batchItem({personaGrants:undefined, userPresent:['林舟'], participants:['林舟']});
@@ -115,7 +117,7 @@ test('主角知情回填同样建立有效覆盖，未授权时保持未知', as
     assert.equal(decode(batchItem(),{...sources[0],swipe:1}).personaGrants,undefined);
     const merged=await fill(batchItem());
     assert.equal(merged.facts.length,1);
-    assert.equal(graph.personaKnowledgeAt(persona.id).size,1);
+    assert.equal(activeKnownCount(graph, persona.id),1);
     assert.equal(completeBackfillUnit(graph,sources[0]),true);
     const withNpc=batchItem({participants:['沈星'],grants:[{sourceType:'ACTOR',npcId:'沈星',factId:'a',quote:action}]});
     await fill(withNpc);
@@ -151,11 +153,11 @@ test('严格按来源楼的 Persona 绑定，跨身份归档、提交前切换�
     const legacy={key:'eg-backfill:["chat",0]:0',partIndex:0,text:'林舟：'+chat[0].mes,
         refs:[[0,floorStamp(chat[0])]],stamp:'legacy',book:''};
     const merged=await fill(raw,legacy);
-    assert.equal(graph.personaKnowledgeAt(first).size,0);
-    assert.equal(graph.personaKnowledgeAt(persona.id).size,0);
+    assert.equal(activeKnownCount(graph, first),0);
+    assert.equal(activeKnownCount(graph, persona.id),0);
     graph.personaFloors.set(0,persona.id);
     assert.equal(applyBackfillPersonaGrants(graph,merged),0);
-    assert.equal(graph.personaKnowledgeAt(persona.id).size,0);
+    assert.equal(activeKnownCount(graph, persona.id),0);
     graph.personaFloors.set(0,null);
     assert.equal(decode(raw,legacy).personaGrants,undefined);
 });
@@ -192,12 +194,12 @@ test('正式回填动作复用同次提取并在中途切换 Persona 时放弃�
         }});
     await assert.rejects(idxSandbox.startBackfill('gap'), /主角身份已变化/);
     assert.equal(graph.facts.size,0);
-    assert.equal(graph.personaKnowledgeAt().size,0);
+    assert.equal(activeKnownCount(graph),0);
     ctx.user_avatar='lin.png';
     assert.equal((await idxSandbox.startBackfill('gap')).completed,1);
     assert.equal(prompts.length,2);
     assert.match(prompts[1],/林舟/);
     assert.equal(graph.facts.size,1);
-    assert.equal(graph.personaKnowledgeAt().size,1);
+    assert.equal(activeKnownCount(graph),1);
     assert.ok(graph.npcs.has('林舟') && graph.npcs.has('沈星'));
 });

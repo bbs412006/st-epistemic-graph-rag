@@ -54,7 +54,7 @@ function outcomeLead(pool,query) {
 }
 
 export function selectRecallSeeds(view, evidence, vector, local, fused) {
-    const { graph, queryText, currentMsgId, topK, visibleFullFloors, hiddenFloorCeiling, fallbackToVisible, resolvedNpc, rOpts } = view;
+    const { graph, queryText, topK, visibleFullFloors, hiddenFloorCeiling, fallbackToVisible, resolvedNpc, rOpts } = view;
     const { visible, byTerm, supersededIds, querySignals, weightedTerms, topicQuery } = evidence;
     const { space } = vector;
     const { candidateMap, selfNames, isTemporalRetrospective, rarity, queryConcepts } = local;

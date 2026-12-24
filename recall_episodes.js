@@ -41,7 +41,7 @@ export function buildNpcEpisodes({
     const ordered = [];
     for (const [factId, entry] of visible) {
         if (supersededIds?.has(factId)) continue;
-        const { fact, edge, text, terms, entities } = entry;
+        const { fact, edge, terms, entities } = entry;
         const floor = Number.isFinite(fact.messageId) ? fact.messageId : (edge.learnedAtMsg ?? 0);
         const orderIndex = Number.isInteger(fact.orderIndex) ? fact.orderIndex : 0;
         const ts = edge.distortedContent ? '' : (fact.timestamp || '');

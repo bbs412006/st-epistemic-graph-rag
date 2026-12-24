@@ -1,5 +1,5 @@
 import { handoverRefused } from './encounter_action.js';
-import { findQuoteSpan, includesQuote, normalizeQuoteText } from './quote_match.js';
+import { includesQuote, normalizeQuoteText } from './quote_match.js';
 import { DEFAULT_ASSISTANT_NOISE_TAGS, stripTagBlocks } from './story_filter.js';
 import { BENIGN_BLOCK_HTML_RE, BENIGN_INLINE_HTML_RE, cleanProseText } from './text_norm.js';
 import { createEvidenceLocators } from './evidence_locators.js';
@@ -518,7 +518,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
         overlaps,
         clean,
     });
-    const { findPunctFlexibleSpan, findEllipsisSpan, findPublicGroundedSpan, locateGrantSpan } = locators;
+    const { locateGrantSpan } = locators;
     const allKnownPeopleNames = () => {
         const out = [];
         if (graph?.npcs?.size) {
@@ -655,7 +655,7 @@ export function npcGrantVerifier(prose, graph = null, knownRoster = [], options 
         }
         return false;
     };
-    const { getScenePronounState, genderFor, uniquePronounFor } = createScenePronounResolver({
+    const { getScenePronounState, uniquePronounFor } = createScenePronounResolver({
         narrativeBody,
         graph,
         activeRosterRaw,

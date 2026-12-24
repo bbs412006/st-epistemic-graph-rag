@@ -8,7 +8,11 @@ function story() {
     const g=new Graph();
     g.registerNpc(npc);
     const {id}=g.bindPersona({name1:user,user_avatar:'owner.png',chat:[{name:user,is_user:true,mes:'走吧。'}]});
-    const read=key=>g.personaProfile(id).entries.find(e=>e.key===key).value;
+    const read=key=>{
+        const s=g.getStructuredNpcProfile(id);
+        if (key==='items') return (s.inventory||[]).flatMap(it=>[it.held&&`${it.name}（持有）`,it.owned&&`${it.name}（所有）`].filter(Boolean)).join('；');
+        return s.fields?.[key] ?? g.getNpcProfile(id)[key] ?? '';
+    };
     const put=async(floor,quote,entity,field,value,extra={})=>{
         const row={id:'s'+floor,content:quote,quote,entities:[entity],...(field&&{state:{entity,field,value}}),...extra};
         await g.ingestEvent({event:{id:'e'+floor,messageId:floor,participants:[npc]},facts:[row],epistemicGrants:[]},{skipEmbedding:true});
@@ -28,13 +32,13 @@ test('C4 主角在时间前缀后接任，辞任解绑本职，手改及撤楼�
     assert.equal(read('role'),'渡口主管');
     await put(3,'林舟辞去渡口主管一职。','user','职业','渡口主管');
     assert.equal(read('role'),'');
-    assert.ok(g.personaProfile(id).history.some(r=>r.floor===3&&r.quote==='林舟辞去渡口主管一职。'));
+    assert.ok(g.getNpcProfileHistory(id).changes.some(r=>r.floor===3&&r.quote==='林舟辞去渡口主管一职。'));
     g.rollbackFloor(3);
     assert.equal(read('role'),'渡口主管');
-    g.editPersonaProfile(id,'role','自定',3);
+    g.updateNpcProfile(id,{role:'自定'},{floor:3,source:'manual',recordRevision:true});
     await put(4,'林舟卸任渡口主管。','user','职务','渡口主管');
     assert.equal(read('role'),'自定');
-    g.editPersonaProfile(id,'role',null,5);
+    g.updateNpcProfile(id,{},{floor:5,source:'manual',unlockFields:['role'],recordRevision:false});
     assert.equal(read('role'),'');
     assert.equal(g.knowledgeEdges.get(id)?.size || 0,0);
 });

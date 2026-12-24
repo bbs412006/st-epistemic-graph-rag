@@ -25,9 +25,9 @@ test('主角仅在宿主有身份时启用，旧标签、约定统一归一到�
     const version = g.graphVersion;
     assert.equal(g.bindPersona(context).id, p.id);
     assert.equal(g.graphVersion, version);
-    assert.equal(g.personaLabel(), '林舟');
+    assert.equal(g.npcs.get(g.activePersonaId)?.name, '林舟');
     assert.equal(g.bindPersona({...context, name1:'林舟（user）'}).id, p.id);
-    assert.equal(g.personaLabel(), '林舟');
+    assert.equal(g.npcs.get(g.activePersonaId)?.name, '林舟');
     assert.equal(g._safeRelationText('林舟(user)和林舟（User）'), '林舟和林舟');
     assert.deepEqual(g.commitments.get('c').withNpcs, [p.id]);
     assert.deepEqual(g.commitments.get('c').knowers, [npc]);
@@ -50,7 +50,7 @@ test('同头像改名保留私有记录，切换同名 Persona、历史发言、
     g.updateNpcRelation(a.id, npc, { stance: '信赖' }, { floor: 1 });
     const renamed = g.bindPersona(ctx('舟舟', 'user a.png', chat));
     assert.equal(renamed.id, a.id);
-    assert.equal(g.personaLabel(), '舟舟');
+    assert.equal(g.npcs.get(g.activePersonaId)?.name, '舟舟');
     assert.equal(g.resolvePersonaId(title), a.id);
     const b = g.bindPersona(ctx('舟舟', 'user b.png', chat));
     assert.notEqual(a.id, b.id);
@@ -105,6 +105,7 @@ async function fixture() {
     return [g, p.id];
 }
 const hearsay = (learnedAtMsg, distortedContent) => ({ learnedAtMsg, sourceType: 'HEARSAY', sourceNpc: npc, distortedContent });
+const activeKnownCount = (g, who) => [...(g.knowledgeEdges.get(who)?.keys() || [])].filter(fid => g.personaEvidenceAt(who, fid)).length;
 
 test('主角知情存储在统一 knowledgeEdges 中，按获知楼回看与传播版本并尊重作者撤权', async () => {
     const [g, id] = await fixture();
@@ -155,7 +156,7 @@ test('主角的候选消息、获知楼层、删楼平移与回退不会串线',
     h.rollbackFloor(1);
     assert.equal(h.personaEvidenceAt(id, 'f'), null);
     g.switchSwipeBranch(1,0,1);
-    assert.equal(g.personaKnowledgeAt(id).size, 0);
+    assert.equal(activeKnownCount(g, id), 0);
     assert.equal(g.switchSwipeBranch(1,1,0), true);
     assert.equal(g.personaEvidenceAt(id, 'f').sourceType, 'WITNESS');
     g.removeFact('f');
@@ -183,7 +184,7 @@ test('同楼重试保留后来修正的版本，切换身份后过期任务不�
     assert.equal(g.personaEvidenceAt(id, 'f').distortedContent, '沈星藏起了那封信。');
     const other = g.bindPersona(ctx('乙', 'user b.png', [voice(title, 'user a.png'), {}, {}, voice('乙', 'user b.png')]));
     assert.equal(g.grantPersonaKnowledge(other.id, 'f', initial), false);
-    assert.equal(g.personaKnowledgeAt(other.id).size, 0);
+    assert.equal(activeKnownCount(g, other.id), 0);
     assert.equal(g.grantPersonaKnowledge(id, 'f', hearsay(3, '一封信。')), false);
 });
 

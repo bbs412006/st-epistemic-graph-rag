@@ -883,11 +883,6 @@
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
 }
-.eg-memory-panel [data-tabpanel="memories"] .egm-rel-form button {
-    grid-column: 1 / -1;
-    justify-self: start;
-    min-width: var(--egm-memory-submit);
-}
 .egm-memories-workspace .egm-filter-pills {
     display: grid;
     grid-template-columns: repeat(4, var(--egm-memory-button));
@@ -1181,12 +1176,6 @@
     width: auto;
     min-width: 200px;
     max-width: 100%;
-}
-
-.egm-ok-hint {
-    margin: 0;
-    font-size: 12px;
-    color: var(--egm-ok);
 }
 
 .egm-api-profile,
@@ -1664,18 +1653,6 @@
     margin-bottom: 10px;
 }
 
-.egm-stat-box {
-    padding: 8px 10px;
-    border-radius: 8px;
-    border: 1px solid var(--egm-border);
-    background: rgba(255, 255, 255, 0.03);
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-}
-.egm-stat-k { font-size: 11px; opacity: 0.72; }
-.egm-stat-v { font-size: 13.5px; }
-
 .egm-token-bar {
     display: flex;
     height: 10px;
@@ -1834,13 +1811,6 @@
 .egm-logs-toolbar-card {
     display: grid;
     gap: 10px;
-}
-.egm-logs-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
 }
 .egm-logs-summary {
     margin-bottom: 0;
@@ -2164,8 +2134,7 @@
 @media (max-width: 720px) {
     .eg-memory-panel .egm-settings-grid,
     .eg-memory-panel .egm-overview-grid,
-    .eg-memory-panel .egm-api-grid,
-    .eg-memory-panel .egm-workbench-grid {
+    .eg-memory-panel .egm-api-grid {
         grid-template-columns: 1fr !important;
     }
 }
@@ -2606,10 +2575,6 @@
 }
 
 /* 矩阵页：按事实卡片 + 固定首列矩阵表 */
-.egm-matrix-controls {
-    gap: 6px;
-}
-
 .egm-mx-view-switch {
     display: inline-flex;
     align-items: center;
@@ -2810,13 +2775,6 @@
     gap: 8px;
 }
 
-.egm-api-compact-meta {
-    display: grid;
-    gap: 2px;
-    min-width: 0;
-    flex: 1 1 auto;
-}
-
 .egm-api-compact-title {
     font-size: 13px;
     font-weight: 600;
@@ -2867,9 +2825,6 @@
     .eg-memory-panel .egm-radio-card {
         padding: 9px 10px;
         gap: 7px;
-    }
-    .eg-memory-panel .egm-logs-head > div:first-child .egm-hint-text {
-        display: none;
     }
     .eg-memory-panel .egm-matrix-table th:first-child,
     .eg-memory-panel .egm-matrix-table td.egm-mx-fact {
@@ -3078,17 +3033,6 @@
     gap: 6px;
     flex-wrap: wrap;
     flex: 1 1 200px;
-}
-
-.egm-rel-form {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-    gap: 6px;
-    align-items: center;
-}
-
-.egm-rel-note-input {
-    grid-column: 1 / -1;
 }
 
 .egm-playground-card {
@@ -3441,7 +3385,6 @@
         gap: 7px 4px;
     }
     .egm-mx-toggle { grid-column: 2; grid-row: 1; }
-    .egm-mx-workspace .egm-matrix-controls { grid-column: 1 / -1; grid-row: 2; justify-content: space-between; }
     .egm-mx-query { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .egm-mx-query [data-mx="query"] { grid-column: 1 / -1; }
     .egm-mx-workspace .text_pole { min-height: 36px; }
@@ -3474,7 +3417,6 @@
     .egm-mx-workspace .egm-section-title span { display: none; }
     .egm-mx-workspace .egm-mx-dot { padding-inline: 4px; }
     .egm-mx-workspace .egm-mx-view-switch .egm-pill-btn { padding-inline: 6px; }
-    .egm-mx-workspace .egm-matrix-controls { gap: 4px; }
 }
 /* Keep mobile browsing bounded even on very long chats. */
 .eg-memory-panel .egm-memory-paging {

@@ -300,7 +300,7 @@ test('回填同一楼的主角与 NPC 时只核对一次档案，重跑不追加
             grants:[{npcId:speaker,factId:'b',sourceType:'ACTOR',quote:other}]
         }]});}});
     await ui.start('gap');
-    assert.equal(ui.inspectPersona().profile.role,'渡口主管');
+    assert.equal(g.getStructuredNpcProfile(g.activePersonaId).fields.role,'渡口主管');
     assert.equal(g.getNpcProfile(speaker).health,'右手腕扭伤');
     assert.equal(projections,1);
     await ui.start('gap');

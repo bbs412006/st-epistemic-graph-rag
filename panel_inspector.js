@@ -3,12 +3,10 @@ import { recentNarrativeStart } from './history_window.js';
 import { graph, storage } from './runtime_session.js';
 import { getContext } from '../../../extensions.js';
 import { taskRegistry, archiveState, buildState, jobState, panelState, promptState, storeState, uiHooks } from './runtime_state.js';
-import { bindCurrentPersona, canReadRealtimeReply, relationStamp, silentFailureMatches } from './turn_source.js';
+import { bindCurrentPersona, relationStamp, silentFailureMatches } from './turn_source.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { recordMemoryOp } from './diagnostics.js';
-import { browsingOpening } from './opening_turn.js';
-import { currentChatId, currentStoryFilter, getSettings } from './runtime_config.js';
-import { assessFloorsRealtimeCoverage } from './archive_coverage.js';
+import { currentChatId, getSettings } from './runtime_config.js';
 import { followupScope } from './followup_review.js';
 import { ownedLegacyBook } from './followup_legacy.js';
 import { summaryBook } from './floor_source.js';
@@ -88,34 +86,6 @@ export async function writeRelation(from, to, patch, stamp) {
         uiHooks.updateStatus();
         return true;
     });
-}
-export function currentPersonaProfile(persona) {
-    if (panelState.profileCache?.persona !== persona || panelState.profileCache?.version !== graph.graphVersion) {
-        panelState.profileCache = {persona, version:graph.graphVersion, data:graph.personaProfile(persona.id)};
-    }
-    return panelState.profileCache.data;
-}
-
-// This is a read-only check requested by the open profile. Use the same
-// branch, per-part and body checks as gap preview, never a maximum floor ID.
-export function profileProgress(ctx,stamp,pending) {
-    const chat=ctx.chat;
-    if (!chat?.length || browsingOpening(chat)) return {};
-    const storyFilter=currentStoryFilter();
-    const key=JSON.stringify([stamp,storyFilter,pending]);
-    if (panelState.profileCache.progressKey===key) return panelState.profileCache.progress;
-    const floors=[];
-    for (let i=0;i<chat.length;i++) if (canReadRealtimeReply(chat[i],true)) floors.push(i);
-    const report=assessFloorsRealtimeCoverage(floors,chat,graph,{storyFilter});
-    const checked=new Set([...(report.completedFloors||[]),...(report.noFactsFloors||[]),
-        ...(report.worldOnlyFloors||[]),...(report.profileOnlyFloors||[])]);
-    let through=null, gap=null;
-    for (const floor of floors) {
-        if (!checked.has(floor) || pending.includes(floor)) { gap=floor; break; }
-        through=floor;
-    }
-    panelState.profileCache.progressKey=key;
-    return panelState.profileCache.progress={through,gap};
 }
 
 export function buildInspectorState(legacyVectorCount) {

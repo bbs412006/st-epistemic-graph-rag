@@ -137,7 +137,6 @@ export async function handleChatChange() {
     buildState.staleInline.clear();
     scoreState.settledRecallLogIds.clear();
     storeState.activeGraphChatId = '';
-    panelState.profileCache = null;
     storeState.activeGraphRevision = 0;
     storeState.activeGraphUpdatedAt = 0;
     storeState.backendSyncStatus = 'idle';

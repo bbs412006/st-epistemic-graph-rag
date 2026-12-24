@@ -140,7 +140,7 @@ test('18 轮原回包回放，核对独自行动、误信、换藏、伤势、�
     assert.equal(g.getNpcProfile('林澈').health,'右臂已痊愈');
     assert.equal(g.facts.get(factsAt(g,11)[0].id).supersededBy,factsAt(g,21)[0].id);
     assert.equal(g.knowledgeAt('苏晴',factsAt(g,21)[0].id),null);
-    assert.equal(ui.inspectPersona({profileOnly:true}).profile.role,'渡口主管');
+    assert.equal(g.getStructuredNpcProfile(g.activePersonaId).fields.role,'渡口主管');
     for(const p of g.personas.values()) assert.equal(p.knowledge.size,0);
     assert.equal(g.getNpcRelations('苏晴')[0].target,'顾河');
     assert.equal(g.getNpcRelations('顾河').length,0);

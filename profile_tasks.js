@@ -13,7 +13,7 @@ import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { looksLikeCardTitleLabel, reconcileLiveTurnSource, silentSource, turnEvidence } from './turn_source.js';
 import { extractQueryFloorText } from './story_filter.js';
 import { floorStamp, rowData } from './floor_source.js';
-import { applyLoreRelationsToNpc, profileSettingSources, localBackfillProfile, extractLocalLoreSeed, buildLoreProfileMessages, collectCharacterLoreEntries, heuristicExtractProfileFromLore, matchLoreEntriesForNpc, parseLoreProfileResponse, resolveLorePlaceholders } from './lore_profile_sync.js';
+import { applyLoreRelationsToNpc, profileSettingSources, extractLocalLoreSeed, buildLoreProfileMessages, collectCharacterLoreEntries, matchLoreEntriesForNpc, parseLoreProfileResponse, resolveLorePlaceholders } from './lore_profile_sync.js';
 import { GROUP_TERMS, isGenericTitleAlias } from './graph_primitives.js';
 import { inheritPaused } from './task_recovery.js';
 import { matchesTurn, realtimeEventAt } from './turn_identity.js';

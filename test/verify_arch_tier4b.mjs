@@ -1,36 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 import { GraphStorage } from '../db_store.js';
 
-test('Tier 4B.1: LongTermEpistemicGraph 脏实体追踪器跟随 touch/transact 记录并在 deserialize 后清空', () => {
-    const graph = new LongTermEpistemicGraph(null);
-    assert.equal(graph._dirtyDelta.hasDirty(), false);
-
-    graph.transact(tx => {
-        graph.ensureNpc('苏晴', { floor: 1 });
-        tx.mark('npcs', '苏晴');
-        tx.mark('facts', 'f_1');
-    });
-
-    const snap = graph.getDirtyDelta();
-    assert.equal(snap.full, false);
-    assert.deepEqual(snap.npcs, ['苏晴']);
-    assert.deepEqual(snap.facts, ['f_1']);
-    assert.equal(graph._dirtyDelta.count(), 2);
-
-    const drained = graph.drainDirtyDelta();
-    assert.deepEqual(drained.npcs, ['苏晴']);
-    assert.equal(graph._dirtyDelta.hasDirty(), false);
-
-    graph.touch();
-    assert.equal(graph._dirtyDelta.isFull(), true);
-
-    graph.deserialize(graph.serialize());
-    assert.equal(graph._dirtyDelta.hasDirty(), false);
-    assert.equal(graph._dirtyDelta.isFull(), false);
-});
 
 test('Tier 4B.2: db_store 增量帧追加、读取、原子压实与删聊清理闭环', async () => {
     const storage = new GraphStorage();

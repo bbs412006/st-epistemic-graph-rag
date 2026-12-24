@@ -11,7 +11,7 @@ import { promptState } from './runtime_state.js';
 import { generationStats, memoryLogStore } from './diagnostics.js';
 import { refreshMemoryPanel } from './memory_panel.js';
 import * as hostScript from '../../../../script.js';
-import { clipQueryRow, queryFromWindow, querySegmentsFromWindow, visibleFullFloors } from './recall_pipeline.js';
+import { clipQueryRow, queryFromWindow, visibleFullFloors } from './recall_pipeline.js';
 import { getReadIndex } from './graph_read_index.js';
 
 export function inferLatestSceneLocation(rawChat, maxFloor = Infinity, targetGraph = graph) {
@@ -406,10 +406,6 @@ export function narrativeText(message, continuing = false) {
 
 export function buildCleanQuery(chat,floors,npc,isSceneMode=false,storyFilter=null) {
     return queryFromWindow(chat,floors,npc,isSceneMode,storyFilter||currentStoryFilter(),isKnownAbsent);
-}
-
-export function buildQuerySegments(chat,floors,npc,isSceneMode=false,storyFilter=null) {
-    return querySegmentsFromWindow(chat,floors,npc,isSceneMode,storyFilter||currentStoryFilter(),isKnownAbsent);
 }
 
 export function computeVisibleFullFloors(chat,floors,raw,cutoff,npc,scene,settings,target=graph,start=null) {

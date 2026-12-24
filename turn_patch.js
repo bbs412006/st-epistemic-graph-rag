@@ -10,7 +10,6 @@ import { stripEndPunct } from './text_norm.js';
 const list = v => Array.isArray(v) ? v : [];
 const text = v => typeof v === 'string' ? v.trim() : '';
 const ref = v => Number.isSafeInteger(v) ? String(v) : text(v);
-const stripMd = v => text(v).replace(/\*\*|__|~~|\*|`/gu, '');
 const clean = v => stripEndPunct(v, { all: true, stripMarkdown: true });
 const same = (a, b) => !!clean(a) && evidenceKey(0, clean(a)) === evidenceKey(0, clean(b));
 const direct = type => type === 'ACTOR' || type === 'WITNESS';

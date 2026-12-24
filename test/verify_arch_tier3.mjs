@@ -49,38 +49,18 @@ test('Tier 3.2: EventBus 与 SnapshotContributor 解耦存储层与恢复层', (
     assert.deepEqual(payload._pendingRealtime, [{ floor: 3 }]);
 });
 
-test('Tier 3.3: graph.transact 单写入口支持原子版本递增、索引失效与异常回滚', () => {
+test('Tier 3.3: getReadIndex 随 graphVersion 与集合变更自动失效重建', () => {
     const g = new LongTermEpistemicGraph();
     g.registerNpc('沈星');
     const idxBefore = getReadIndex(g);
-    const vBefore = g.graphVersion;
-    const commits = [];
+    assert.equal(getReadIndex(g), idxBefore, '未变更时复用缓存读索引');
 
-    // 正常事务：统一 bump graphVersion + 失效读索引 + 产出变更集
-    const txOk = g.transact(tx => {
-        g.facts.set('tx_f1', { id: 'tx_f1', content: '事务写入测试', messageId: 1 });
-        tx.mark('facts', 'tx_f1');
-        return 'ok';
-    }, { onCommit: meta => commits.push(meta) });
-    assert.equal(txOk.committed, true);
-    assert.equal(txOk.result, 'ok');
-    assert.equal(g.graphVersion, vBefore + 1);
-    assert.notEqual(getReadIndex(g), idxBefore, '事务提交后读索引必须失效重建');
-    assert.equal(commits.length, 1);
-    assert.ok(commits[0].changes.facts.has('tx_f1'));
+    g.facts.set('tx_f1', { id: 'tx_f1', content: '版本失效测试', messageId: 1 });
+    const idxAfterFact = getReadIndex(g);
+    assert.notEqual(idxAfterFact, idxBefore, 'facts 变更后读索引必须自动重建');
 
-    // 异常事务：自动执行回滚栈且不推进版本
-    const vMid = g.graphVersion;
-    assert.throws(() => {
-        g.transact(tx => {
-            g.facts.set('tx_bad', { id: 'tx_bad', content: '半成品', messageId: 2 });
-            tx.onRollback(() => g.facts.delete('tx_bad'));
-            tx.mark('facts', 'tx_bad');
-            throw new Error('simulated mid-tx failure');
-        });
-    }, /simulated mid-tx failure/);
-    assert.equal(g.facts.has('tx_bad'), false, '事务异常必须回滚半成品修改');
-    assert.equal(g.graphVersion, vMid, '回滚事务不得推进 graphVersion');
+    g.graphVersion++;
+    assert.notEqual(getReadIndex(g), idxAfterFact, 'graphVersion 递增后读索引必须自动重建');
 });
 
 test('Tier 3.4: 原生 ESM Host Loader 可直接加载运行时适配器模块（无 VM 源码拼接）', async () => {

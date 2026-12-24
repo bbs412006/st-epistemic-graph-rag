@@ -1,7 +1,7 @@
 import { profileEdits } from './role_engine.js';
 // Protagonists live directly in graph.npcs like every other character.
 // The host's avatar key survives a rename; never store raw avatar URLs or base64.
-import { addEvidence, cloneEvidence } from './knowledge_history.js';
+import { addEvidence } from './knowledge_history.js';
 import { readRelation } from './relation_history.js';
 import { readPersonaEdge } from './persona_knowledge.js';
 import { createNullDict, hasOwn } from './graph_primitives.js';

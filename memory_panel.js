@@ -4400,10 +4400,6 @@ async function handleNpcProfileAndRoleAction({ action, button, panel, memoryStat
         renderWorkbench(actions?.getState?.(), { listOnly: true });
         return ACTION_HANDLED;
     }
-    if (action === 'saveNpcMeta') {
-        await saveNpcMetaFromPanel();
-        return ACTION_NEEDS_REFRESH;
-    }
     if (action === 'toggleFactCore') {
         const factId = button.dataset.factId;
         const cur = button.dataset.isCore === '1';
@@ -5364,7 +5360,7 @@ const PANEL_ACTION_GROUPS = [
         'memoryPage', 'editFact', 'cancelEditFact', 'collapseEditFact', 'saveEditFact',
         'openFollowups', 'backFromFollowups', 'toggleNpcManage', 'addNpc', 'archiveNpc', 'restoreNpc',
         'deleteNpc', 'selectNpc', 'acceptAliasCandidate', 'rejectAliasCandidate', 'mergeNpc',
-        'clearMemorySearch', 'setFilter', 'saveNpcMeta', 'toggleFactCore', 'revokeFact',
+        'clearMemorySearch', 'setFilter', 'toggleFactCore', 'revokeFact',
         'deleteFact', 'repairNpc', 'stopNpcRepair'
     ]],
     ['matrix', handleMatrixPanelAction, [

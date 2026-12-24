@@ -5,7 +5,6 @@ import { supportedPersonaGrant } from '../backfill_evidence.js';
 import { sceneOnly } from '../fact_policy.js';
 import { auditSchemaConsistency, ensurePromptHasSchemaContract, renderPipelineSchema } from '../schema_registry.js';
 import { clearPatchDiagnostics, fingerprint, getPatchDiagnostics, patchStockFunctions, patchStockFunctionsDetailed } from '../transam_patch_utils.js';
-import { describePresetCapabilities, inspectPresetPatchHealth } from '../transam_patch_manifest.js';
 
 test('Tier 2A.1: text_norm 统一投影与清洗规则 + 主角授权行内 HTML/中英文引号一致', () => {
     assert.equal(normalizeByProfile('**苏晴**说：“好的！”', NORM_PROFILES.QUOTE), '苏晴说:"好的!"');
@@ -51,7 +50,7 @@ test('Tier 2A.2: schema_registry 跨通道字段一致性与自定义提示词�
     assert.equal(untouched, '自定义规则 {"facts":[],"grants":[]}');
 });
 
-test('Tier 2A.3: transam_patch_utils & manifest 失配不再静默，明确产出诊断报告', () => {
+test('Tier 2A.3: transam_patch_utils 失配不再静默，明确产出诊断报告', () => {
     clearPatchDiagnostics();
     const origFn = 'function demoPatchTarget(x) {\n  return x + 1;\n}';
     const fp = fingerprint(origFn);
@@ -73,11 +72,5 @@ test('Tier 2A.3: transam_patch_utils & manifest 失配不再静默，明确产�
     assert.equal(diags[0].name, 'demoPatchTarget');
     assert.equal(diags[0].status, 'fingerprint_mismatch');
     assert.equal(diags[0].group, 'demo-group');
-
-    assert.equal(describePresetCapabilities('2.1.0.2').supported, true);
-    assert.equal(describePresetCapabilities('9.9.9.9').supported, false);
-    const health = inspectPresetPatchHealth({ extensions: { transam_console: { presetVersion: '2.1.0.2', haroBridgeVersion: 1 } } });
-    assert.equal(health.healthy, false, '存在未清空的指纹失配诊断时健康状态应为 false');
-    assert.ok(health.warnings.some(w => w.includes('demoPatchTarget')));
     clearPatchDiagnostics();
 });

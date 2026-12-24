@@ -15,7 +15,7 @@ import { embedder, graph, saveProviderChanges, storage } from './runtime_session
 import { decryptProviderKey, encryptProviderKey, sameVaultBinding, validVault } from './provider_vault.js';
 import { analysisProvider } from './judge_tasks.js';
 import { applyFeedbackFromRecallEntry, clearDeferredAutoJudge, drainDeferredAutoJudge, isRecallEntryAlreadyRated, judgeModelLabel, runRecallJudgeBatch, runRecallJudgeSingle, stopRecallJudgeJob, waitBeforeManualJudge } from './judge_queue.js';
-import { buildInspectorState, currentPersonaProfile, historyInspector, profileProgress, writeRelation } from './panel_inspector.js';
+import { buildInspectorState, historyInspector, writeRelation } from './panel_inspector.js';
 import { bindCurrentPersona, pauseRealtimeBuild, relationStamp, silentFailureMatches, usesTransAmCalendar } from './turn_source.js';
 import { abortSilentJobsForChat, drainDeferredSilentJobs, recordSilentFailure, resumeRecovery } from './task_recovery.js';
 import { saveSettings, saveSettingsDebounced } from '../../../../script.js';
@@ -37,8 +37,8 @@ import { inferLatestSceneLocation, resolveActiveNpc, resolveLatestObservedPresen
 import { previewBackfill } from './backfill_inspection.js';
 import { startBackfill, stopMemoryJob } from './backfill_tasks.js';
 import { startNpcRepair } from './npc_repair_task.js';
-import { currentRelations, inspectRelationPair, listNpcThreads, personaDetails, relationView } from './persona_link.js';
-import { beginManualJob, finishManualJob, manualTask, notifyTurnWaiters, resetTurnQueue, rubyBusy } from './turn_lifecycle.js';
+import { currentRelations, inspectRelationPair, listNpcThreads, relationView } from './persona_link.js';
+import { beginManualJob, finishManualJob, manualTask, resetTurnQueue, rubyBusy } from './turn_lifecycle.js';
 import { applyLoreSeedToNpc, consolidateChapters, prepareTurnLoreSeeds, syncNpcProfileFromLore } from './profile_tasks.js';
 import { floorIdentity } from './branch_sync.js';
 import { bindLegacyVectors, reindexVectors } from './vector_tasks.js';
@@ -473,41 +473,6 @@ export const wandActions = {
         });
         uiHooks.updateStatus();
         return { releasedCount: released.length, floors: released, message: `已释放 ${released.length} 个阻塞三红大总结的哈罗隐藏楼层。` };
-    },
-    inspectPersona({specialOnly = false, profileOnly = false} = {}) {
-        const ctx = getContext();
-        const persona = bindCurrentPersona(ctx);
-        if (!persona) return null;
-        const desc = ctx.powerUserSettings?.persona_description ?? ctx.personaDescription;
-        const description = typeof desc === 'string' ? desc : '';
-        const card = currentPersonaProfile(persona);
-        const profile = Object.fromEntries((card?.entries || []).map(item => [item.key, item.value]));
-        const lastFloor = (ctx.chat?.length || 0) - 1;
-        const pending = [...buildState.failedSilentJobs.values(), ...buildState.silentExtractJobs.values(), ...buildState.deferredSilentJobs.values()]
-            .filter(r => r.chatId === ctx.chatId && Number.isInteger(r.floor)).map(r => r.floor);
-        const stamp = relationStamp(ctx);
-        const edgeCount = graph.knowledgeEdges.get(persona.id)?.size || 0;
-        return {
-            ...(profileOnly ? { id: persona.id, name: persona.name, description, relations: currentRelations(graph, persona.id) }
-                : personaDetails(graph, description, { specialOnly })),
-            stamp, profile, fields: card?.entries || [], changes: card?.history || [],
-            ...(profileOnly && profileProgress(ctx, stamp, pending)),
-            unsaved: storeState.unsavedGraph === ctx.chatId,
-            legacyCount: edgeCount, pending: pending.length ? Math.min(...pending) : null, lastFloor
-        };
-    },
-    async editPersonaField(id, key, value, stamp) {
-        const cid = currentChatId();
-        if (!cid || cid !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
-        return enqueueGraphWrite(cid, async () => {
-            const ctx = getContext();
-            if (ctx?.chatId !== cid || !id || bindCurrentPersona(ctx)?.id !== id || archiveState.backfillJob || relationStamp(ctx) !== stamp) return false;
-            const floor = Math.max(0, (ctx.chat?.length || 1) - 1);
-            if (!graph.editPersonaProfile(id, key, value, floor)) return false;
-            await persistCurrentGraph(cid);
-            recordMemoryOp(cid, { opType: 'profile', floor, title: value === null ? '档案已恢复自动更新' : '档案字段已锁定' });
-            return true;
-        });
     },
     inspectRelations({asOf = null} = {}) {
         const ctx = getContext();
@@ -1602,12 +1567,6 @@ export const wandActions = {
             : (draft?.apiKey === null ? null : (sameVaultBinding(saved, config) ? getSessionApiKey(kind,saved) || undefined : undefined));
         if (key === undefined && sameVaultBinding(saved,config) && validVault(saved.vault)) throw Error('旧加密密钥尚未解锁，请先填写 API Key 或解锁旧密钥');
         return fetchProviderModels(kind, config, key);
-    },
-    testSummary(draft) {
-        return wandActions.testApi('summary', draft);
-    },
-    testVector(draft) {
-        return wandActions.testApi('vector', draft);
     },
     previewFloor(floorIndex, storyFilter = null) {
         const ctx = getContext();

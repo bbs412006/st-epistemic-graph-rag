@@ -1018,13 +1018,13 @@ test('长开场同一次提取只写一份诊断，保留各段用量与部分�
 test('连接测试记录本次草稿上限，错误诊断不保存服务商返回的私有内容，测试不覆盖当前配置',async t=>{
     const h=await setup(t,(_,n)=>n===1?Response.json({error:{message:secret}},{status:401}):ok('ok'));
     const config={...h.env.getSettings().summaryApi,maxOutputTokens:'7168'};
-    await assert.rejects(h.wandActions.testSummary(config),/401/);
+    await assert.rejects(h.wandActions.testApi('summary', config),/401/);
     const failure=h.wandActions.getLogs().entries[0];
     assert.equal(failure.opType,'api_failed');
     assert.match(failure.summary,/401.*密钥/);
     assert.match(failure.stats.diagnostics,/上限 7168/);
     assert.doesNotMatch(JSON.stringify(failure),/private-response|private-test-key|provider\.invalid/);
-    await h.wandActions.testSummary(config);
+    await h.wandActions.testApi('summary', config);
     const success=h.wandActions.getLogs().entries[0];
     assert.equal(success.opType,'api_request');
     assert.equal(success.title,'建图与回填接口测试');
@@ -1053,7 +1053,7 @@ test('开场、手动重试、后续后台建图和连接测试使用各自的�
     h.ctx.chat.push(row('<ta_zh>'+reply+'</ta_zh>'));
     await h.receive(4);
     assert.deepEqual(h.requests[2].thinking,{type:'disabled'});
-    await h.wandActions.testSummary({...api,thinkingParam:'reasoning_effort'});
+    await h.wandActions.testApi('summary', {...api,thinkingParam:'reasoning_effort'});
     assert.equal(h.requests[3].reasoning_effort,'none');
     assert.equal(h.requests[3].thinking,undefined);
     assert.equal(h.requests.length,4);

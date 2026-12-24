@@ -1,7 +1,7 @@
 // Private, author-only projections on existing facts. These maps must never
 // join NPC recall, the RUBY public intersection or the backfill coverage set.
 import {
-    EDGE_PRIORITY, addEvidence, cloneEvidence, historyOf, rebuildKnowledge, removeEvidence, sameAccount, shiftEvidence
+    EDGE_PRIORITY, addEvidence, historyOf, rebuildKnowledge, sameAccount
 } from './knowledge_history.js';
 
 const text = value => typeof value === 'string' ? value.trim() : '';
@@ -75,67 +75,4 @@ export function grantPersonaKnowledge(graph, id, ref, data, sourceStamp) {
     graph.graphVersion++;
     graph._episodeCache?.clear?.();
     return true;
-}
-
-export function removePersonaEvidence(graph, removed, predicate) {
-    for (const {knowledge} of graph.personas.values()) {
-        for (const [fid, edge] of knowledge) {
-            const kept = removed.has(fid) ? null : removeEvidence(edge, predicate);
-            if (!kept) knowledge.delete(fid);
-            else if (kept !== edge) knowledge.set(fid, kept);
-        }
-    }
-}
-
-export function snapshotPersonaEvidence(graph, floor, owned) {
-    const entries = [];
-    for (const [id, {knowledge}] of graph.personas) {
-        for (const [fid, edge] of knowledge) {
-            if (graph.events.get(graph.facts.get(fid)?.eventId)?.npcRepair) continue;
-            const row = owned.has(fid) ? edge : removeEvidence(edge, at => at !== floor);
-            if (row) entries.push([id, fid, cloneEvidence(row)]);
-        }
-    }
-    return entries;
-}
-
-export function restorePersonaEvidence(graph, rows) {
-    for (const [id, fid, edge] of rows || []) {
-        const owner = graph.personas.get(id);
-        const fact = graph.facts.get(fid);
-        if (!owner || !fact || fact.authorRevoked?.includes(id)) continue;
-        owner.knowledge.set(fid, addEvidence(owner.knowledge.get(fid), edge));
-    }
-}
-
-export function shiftPersonaEvidence(graph, deletedIndex, removed) {
-    for (const {knowledge} of graph.personas.values()) {
-        for (const [fid, edge] of knowledge) {
-            const shifted = removed.has(fid) ? null : shiftEvidence(edge, deletedIndex);
-            if (shifted) knowledge.set(fid, shifted);
-            else knowledge.delete(fid);
-        }
-    }
-    for (const branches of graph.swipeBranches.values()) {
-        for (const snap of branches.values()) {
-            if (snap.personaEdges) snap.personaEdges = snap.personaEdges.map(([id, fid, edge]) =>
-                [id, fid, shiftEvidence(edge, deletedIndex)]).filter(([, , edge]) => edge);
-        }
-    }
-}
-
-export function redirectPersonaEvidence(graph, from, to) {
-    for (const {knowledge} of graph.personas.values()) {
-        for (const [fid, edge] of knowledge) {
-            const records = historyOf(edge);
-            if (fid !== from && !records.some(r => r.basisFactIds?.includes(from))) continue;
-            const next = fid === from ? to : fid;
-            for (const row of records) {
-                row.factId = next;
-                if (row.basisFactIds) row.basisFactIds = row.basisFactIds.map(id => id === from ? to : id);
-            }
-            knowledge.delete(fid);
-            knowledge.set(next, addEvidence(knowledge.get(next), rebuildKnowledge(records)));
-        }
-    }
 }

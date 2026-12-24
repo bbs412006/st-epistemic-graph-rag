@@ -28,10 +28,6 @@ export function queryFromWindow(...args) {
     return recallWindow(...args).queryText;
 }
 
-export function querySegmentsFromWindow(...args) {
-    return recallWindow(...args).querySegments;
-}
-
 function formatRecallWindow(rows) {
     const lines = rows.map(row => row.text);
     const querySegments = {

@@ -8,14 +8,6 @@ export const runtimeBus = typeof createEventBus === 'function' ? createEventBus(
 export const snapshotContributors = typeof createSnapshotRegistry === 'function' ? createSnapshotRegistry() : null;
 
 let _activeChatSession = null;
-export function getActiveSession(chatId = '', { isCurrentChat = null } = {}) {
-    if (_activeChatSession && !_activeChatSession.disposed && (!chatId || _activeChatSession.chatId === chatId)) {
-        return _activeChatSession;
-    }
-    if (typeof createChatSession !== 'function') return null;
-    _activeChatSession = createChatSession(chatId, { epoch: storeState.sessionEpoch, isCurrentChat });
-    return _activeChatSession;
-}
 
 export function rotateChatSession(nextChatId = '', { isCurrentChat = null } = {}) {
     if (_activeChatSession) {
@@ -132,7 +124,6 @@ export const panelState = {
     activeDuringProviderSave: null,
     memoryProgress: '可开始或继续当前聊天的回填',
     lastProbeStatus: 'idle',
-    profileCache: undefined,
     sidebarChoices: null,
     mounted: false,
 };

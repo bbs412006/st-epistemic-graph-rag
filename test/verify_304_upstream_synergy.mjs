@@ -7,7 +7,7 @@ import { readTurnDeltas, ingestGraphDelta } from '../graph_ingest.js';
 import { exportGraphJson, importGraphJson } from '../graph_io.js';
 import { decodeBatch, planSources, extractionRules, calendarExtractionRules } from '../backfill.js';
 import { extractCompoundTail } from '../recall_candidates.js';
-import { buildInlineConsolidationPrompt, parseEpisodeConsolidationResponse } from '../episode_consolidation.js';
+import { buildInlineConsolidationPrompt } from '../episode_consolidation.js';
 import { npcGrantVerifier } from '../npc_evidence.js';
 import { mergeTurnResponses } from '../turn_chunks.js';
 import { applyCommitmentChanges } from '../commitment_extraction.js';
@@ -194,7 +194,6 @@ test('3. 大事件折叠筛选禁区、可逆拆回、全生命周期自动拆�
 
     const promptXml = buildInlineConsolidationPrompt(groups[0]);
     assert.match(promptXml, /<ta_consolidate_task>/);
-    assert.ok(parseEpisodeConsolidationResponse('{"summary":"第1天夜晚两人在旧仓库清点五排货架并登记箱号。","timeRange":"第1天·夜","location":"旧仓库"}'));
 
     // 执行折叠
     const ep = graph.applyEpisodeConsolidation({

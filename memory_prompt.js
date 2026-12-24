@@ -4,7 +4,7 @@ import { filterSceneEvidence, groupSceneEvidence } from './recall_scene.js';
 import { selectSpeakerBudget, selectSceneBudget } from './memory_budget.js';
 import { queryForRecipient } from './recall_pipeline.js';
 import { normalizeRecallV2Options } from './recall_signals.js';
-import { addMemoryReminder, compareFactsChronologically, escapeXmlCloseTags, focusFact, focusPromise, formatChronologicalLabel, formatRelativeTimeOffset, parseStoryDayKey, questionGuard } from './graph_primitives.js';
+import { addMemoryReminder, compareFactsChronologically, escapeXmlCloseTags, focusFact, focusPromise, formatChronologicalLabel, parseStoryDayKey, questionGuard } from './graph_primitives.js';
 import { threadHint } from './narrative_threads.js';
 import { selectSubjectiveRelations } from './epistemic_feedback.js';
 import { selectRelevantNpcChapters } from './chapter_consolidation.js';

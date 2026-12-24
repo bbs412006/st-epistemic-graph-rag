@@ -16,7 +16,7 @@ async function world(){
     Object.assign(ctx,{name1:user,user_avatar:'a.png',async saveMetadata(){},powerUserSettings:{persona_description:'旧档介绍'}});
     Object.assign(env.getSettings(),{includeTags:'ta_zh',autoSeedProfileFromLore:false,realtimeBuildMode:'inline'});
     env.generateSummary=assert.fail;
-    const id=ui.inspectPersona().id;
+    const id=ui.getState().inspector.persona.id;
     const put=async (text,state,options={})=>{
         if (!chat.at(-1).is_user) chat.push(player(ctx.name1,ctx.user_avatar));
         const fact={id:'one',content:text,quote:text,entities:['user'],state,...options};
@@ -27,11 +27,15 @@ async function world(){
         await env.parseAndApplyGraphMarkup(markup,floor,g,{rawChat:chat,stamp:floorStamp(chat[floor]),report});
         return [...g.facts.values()].find(f=>f.messageId===floor);
     };
-    const card=()=>ui.inspectPersona({profileOnly:true});
+    const card=()=>{
+        const pid=ui.getState().inspector.persona?.id || g.activePersonaId;
+        const structured=g.getStructuredNpcProfile(pid);
+        return {id:pid,profile:{...g.getNpcProfile(pid),...structured.fields},hist:ui.inspectNpcProfileHistory(pid)};
+    };
     return {g,ui,put,ctx,chat,id,card};
 }
 test('无 NPC 也能确认状态，矩阵可查原事实，支持主角亲历、编辑锁与恢复自动',async()=>{
-    const {g,put,card,ui,id,chat}=await world();
+    const {g,put,card,ui,id,chat,ctx}=await world();
     await put('林舟左手腕扭伤。',actor());
     assert.equal(card().profile.health,'左手腕扭伤');
     assert.equal(g.npcs.size,1);
@@ -44,17 +48,17 @@ test('无 NPC 也能确认状态，矩阵可查原事实，支持主角亲历、
     assert.equal(g.isCoveredFloor(1,chat[1],chat),true);
     const branch=reviewRealtime(g,chat,buildFloorCoverageIndex(g),{includeTags:'ta_zh'});
     assert.equal(replyStatus(branch,1),'completed');
-    assert.equal(await ui.editPersonaField(id,'health','已包扎',card().stamp),true);
+    const h1=card().hist;
+    assert.equal(await ui.saveNpcProfile(id,{health:'已包扎',__profileEdit:{chatId:ctx.chatId,npcId:id,floor:h1.floor,stamp:h1.stamp,swipe:h1.swipe,structured:true,before:{health:'左手腕扭伤'}}}),true);
     assert.equal(card().profile.health,'已包扎');
-    const before=card().stamp;
+    const before=card().hist;
     await put('林舟左手腕已经痊愈。',actor(user,'左手腕已经痊愈'));
-    assert.equal(await ui.editPersonaField(id,'health','过期编辑',before),false);
+    assert.equal(await ui.saveNpcProfile(id,{health:'过期编辑',__profileEdit:{chatId:ctx.chatId,npcId:id,floor:before.floor,stamp:before.stamp,swipe:before.swipe,structured:true,before:{health:'已包扎'}}}),false);
     assert.equal(card().profile.health,'已包扎');
     g.deserialize(JSON.parse(JSON.stringify(g.serialize())));
     assert.equal(card().profile.health,'已包扎');
-    assert.equal(await ui.editPersonaField(id,'health',null,card().stamp),true);
+    assert.equal(Boolean(g.updateNpcProfile(id,{},{floor:chat.length-1,source:'manual',unlockFields:['health'],recordRevision:false})?.changed),true);
     assert.equal(card().profile.health,'左手腕已痊愈');
-    assert.equal(card().description,'旧档介绍');
 });
 test('分开身份及身体部位，拒绝跨人显式覆盖，删除康复楼恢复旧伤', async()=>{
     const {put,ctx,g,card}=await world();
@@ -85,7 +89,6 @@ test('原句核验、原始设定独立和物品持有人变化',async()=>{
     await put('林舟把铜钥匙交给沈星。',actor('铜钥匙',npc,'持有人'));
     assert.equal(card().profile.items,'');
     ctx.powerUserSettings.persona_description='改名片';
-    assert.equal(card().description,'改名片');
     assert.equal(card().profile.role,'渡口主管');
 });
 test('当事人独自履约，后续告知、导入、重载及两次撤楼都不越权',async()=>{
@@ -151,14 +154,14 @@ test('回填纯主角变化一次即可，重复预览不再请求，导出导�
         ]});}});
     await env.startBackfill('gap');
     assert.equal(requests,1);
-    assert.equal(ui.inspectPersona().profile.role,'渡口主管');
+    assert.equal(g.getStructuredNpcProfile(g.activePersonaId).fields.role,'渡口主管');
     assert.equal(g.isCoveredFloor(1,chat[1],chat),false);
     const preview=await ui.previewBackfill('gap');
     assert.deepEqual([...preview.profileOnlyFloors],[1]);
     assert.equal(requests,1);
     const copy=new Graph();
     await importGraphJson(exportGraphJson(g),copy);
-    assert.equal(copy.personaProfile().entries.find(r=>r.key==='role').value,'渡口主管');
+    assert.equal(copy.getStructuredNpcProfile(copy.activePersonaId).fields.role,'渡口主管');
     assert.equal(copy.knowledgeEdges.get(copy.activePersonaId)?.size||0,0);
 });
 
@@ -186,7 +189,7 @@ test('旧档同楼身份明确时修复错链，主角记录迁入统一矩阵�
 test('同一主角切换候选恢复人工字段和事实，已编辑的证据不可重用',async()=>{
     const {put,g,id,card}=await world();
     await put('林舟左手腕扭伤。',actor());
-    assert.ok(g.editPersonaProfile(id,'role','站长',1));
+    assert.ok(g.updateNpcProfile(id,{role:'站长'},{floor:1,source:'manual',recordRevision:true})?.changed);
     g.switchSwipeBranch(1,0,1);
     assert.equal(card().profile.role,'');
     assert.equal(card().profile.health,'');
@@ -231,14 +234,15 @@ test('不采用计划、误称、拜访对象及交接方向相反的状态',asy
 });
 
 test('档案连续核对进度不能跳过缺楼，最近的字段变化仍可查',async()=>{
-    const {chat,put,card}=await world();
+    const {g,chat,put,card}=await world();
     await put('林舟左手腕扭伤。',actor());
-    assert.equal(card().through,1);
+    assert.equal(replyStatus(reviewRealtime(g,chat,buildFloorCoverageIndex(g),{includeTags:'ta_zh'}),1),'completed');
     chat.push(player(),reply('<ta_zh>渡船尚未抵达。</ta_zh>'));
     await put('林舟正式接任渡口主管。',actor('user','渡口主管','职业'));
-    assert.equal(card().through,1);
-    assert.equal(card().gap,3);
-    assert.equal(card().changes[0].floor,5);
+    const branch=reviewRealtime(g,chat,buildFloorCoverageIndex(g),{includeTags:'ta_zh'});
+    assert.equal(replyStatus(branch,1),'completed');
+    assert.notEqual(replyStatus(branch,3),'completed');
+    assert.equal(card().hist.changes[0].floor,5);
     assert.equal(card().profile.role,'渡口主管');
 });
 

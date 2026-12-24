@@ -1,4 +1,4 @@
-import { TRANSAM_GRAPH_RAG_MARKER, TRANSAM_BIG_SUMMARY_MARKER, getTransAmBridge, readTransAmKernelState } from './transam_bridge.js';
+import { TRANSAM_GRAPH_RAG_MARKER, TRANSAM_BIG_SUMMARY_MARKER, readTransAmKernelState } from './transam_bridge.js';
 import { rejectedPluginTool, twinTailActive, twinTailMessages, twinTailResult } from './twintail_compat.js';
 
 const sessionKeys = new Map();
@@ -259,10 +259,6 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
 }
 
 export { TRANSAM_GRAPH_RAG_MARKER, TRANSAM_BIG_SUMMARY_MARKER };
-
-export function detectTransAmBridge(env = globalThis) {
-    return getTransAmBridge(env);
-}
 
 export function detectTransAmKernel(env = globalThis) {
     return readTransAmKernelState(env).active;

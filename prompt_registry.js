@@ -185,7 +185,6 @@ export const PROMPT_DEFINITIONS = Object.freeze([
 ]);
 
 export const PROMPT_KEYS = new Set(PROMPT_DEFINITIONS.map(def => def.key));
-export const PROMPT_DEFINITION_MAP = new Map(PROMPT_DEFINITIONS.map(def => [def.key, def]));
 
 export function normalizeCustomPrompts(raw) {
     const out = {};

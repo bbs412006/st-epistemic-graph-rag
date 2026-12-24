@@ -3,8 +3,7 @@
 // (no distorted content, no rumors, no inferences, no active open clues/promises,
 // and never isCore) may be folded into a reversible episode overview.
 import { normalizeStoryTime, parseStoryDayKey, words } from './graph_primitives.js';
-import { extractLastJsonPayload } from './model_json.js';
-import { DEFAULT_INLINE_CONSOLIDATION_TEMPLATE, interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
+import { DEFAULT_INLINE_CONSOLIDATION_TEMPLATE, interpolatePromptTemplate } from './prompt_registry.js';
 
 const SHORT_DIGIT_NOISE_RE = /^\d{1,2}$/;
 
@@ -654,45 +653,6 @@ export function buildInlineConsolidationPrompt(group, customTemplate = '') {
         body = `${body}\n待整理事实（知情者：${knowers} | 建议范围：${timeRange}）：\n${childLines}`;
     }
     return `\n\n<ta_consolidate_task>\n${body}\n</ta_consolidate_task>`;
-}
-
-export const EPISODE_CONSOLIDATION_SYSTEM_PROMPT = [
-    '你是严格忠实于原文事实的记忆整理助手。',
-    '将同一场景、同一知情组的多条细碎事实合并蒸馏为 1 条 120~180 字的高密度大事件总览。',
-    '保留时间、地点、在场人物、核心起因、关键转折与最终结果；严禁编造未出现的细节或遗漏关键人物与地点。',
-    '仅输出一个合法 JSON 对象：',
-    '{ "summary": "120~180字大事件总览", "timeRange": "时间范围", "location": "核心地点", "keywords": ["关键词1", "关键词2"] }'
-].join('\n');
-
-export function buildEpisodeConsolidationMessages(group) {
-    const childLines = (group?.facts || [])
-        .map((f, idx) => `${idx + 1}. [第${f.messageId}楼 | ${f.timestamp || ''}] ${f.content}`)
-        .join('\n');
-    const userPrompt = [
-        `同知情者：${(group?.knowers || []).join('、')}`,
-        `楼层范围：第${group?.floorRange?.[0] ?? 0}~${group?.floorRange?.[1] ?? 0}楼`,
-        `建议时间范围：${group?.timeRangeLabel || ''}`,
-        ...(group?.location ? [`场景地点：${group.location}`] : []),
-        '',
-        '待合并事实列表：',
-        childLines
-    ].join('\n');
-    return [
-        { role: 'system', content: EPISODE_CONSOLIDATION_SYSTEM_PROMPT },
-        { role: 'user', content: userPrompt }
-    ];
-}
-
-export function parseEpisodeConsolidationResponse(rawText) {
-    const parsed = extractLastJsonPayload(rawText);
-    const summary = typeof parsed?.summary === 'string' ? parsed.summary.trim() : '';
-    if (summary.length < 10) return null;
-    return {
-        summary,
-        timeRange: typeof parsed.timeRange === 'string' ? parsed.timeRange.trim() : '',
-        location: typeof parsed.location === 'string' ? parsed.location.trim() : '',
-        keywords: Array.isArray(parsed.keywords) ? parsed.keywords : []
-    };
 }
 
 /**

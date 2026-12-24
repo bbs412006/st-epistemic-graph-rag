@@ -6,7 +6,6 @@ export const FACT_CATEGORIES = Object.freeze(['decision', 'reveal', 'transfer', 
 export const FACT_IMPORTANCE_LEVELS = Object.freeze(['milestone', 'high', 'normal', 'low']);
 export const GRANT_SOURCE_TYPES = Object.freeze(['ACTOR', 'WITNESS', 'HEARSAY', 'INFERRED', 'RUMOR_FALSE']);
 export const COMMITMENT_ACTIONS = Object.freeze(['add', 'progress', 'partial', 'reschedule', 'fulfill', 'cancel', 'breach', 'inform']);
-export const NARRATIVE_STATUSES = Object.freeze(['open', 'progress', 'partial', 'resolved']);
 export const RELATION_POLARITIES = Object.freeze(['positive', 'neutral', 'tense', 'hostile']);
 export const BELIEF_STANCES = Object.freeze(['knows', 'unaware', 'pretending', 'unsure', 'clear']);
 

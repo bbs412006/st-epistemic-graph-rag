@@ -19,59 +19,6 @@ export function currentRelations(graph,id) {
         });
 }
 
-// The profile is a filtered view. A routine observation still belongs in the
-// knowledge matrix, and must remain available as a basis for later inferences.
-function specialKind(fact, edge, importantThreads) {
-    if (edge.conflictRumor) return '存疑';
-    if (edge.sourceType === 'RUMOR_FALSE') return '误信';
-    if (edge.sourceType === 'INFERRED') return '推断';
-    if (edge.sourceType === 'HEARSAY') return '听传';
-    if (edge.distortedContent) return '部分知情';
-    if (fact.isSecret) return '秘密';
-    if ((edge.noticedCue && (fact.subtle || fact.requiresAbilities?.length)) ||
-        importantThreads.has(fact.id)) return '重要线索';
-    return '';
-}
-
-export function personaDetails(graph, description = '', {specialOnly = false} = {}) {
-    const id = graph.activePersonaId;
-    const persona = id ? graph.npcs.get(id) : null;
-    if (!persona) return null;
-    const known = graph.listCommitments({npcId:id});
-    const commitments = [], closedCommitments = [];
-    for (const c of known) {
-        if (specialOnly && !['open','partial','progress'].includes(c.status)) closedCommitments.push(c);
-        else commitments.push(c);
-    }
-    const promiseFacts = new Set(known.map(c=>c.factId).filter(Boolean));
-    const promiseTexts = new Set(known.map(c => c.content.trim()));
-    const threads = listNpcThreads(graph,id).filter(t=>t.status!=='resolved' && t.importance>=2);
-    const importantThreads = new Set(threads.map(t=>t.factId));
-    const memories = [];
-    const edges = graph.knowledgeEdges.get(id) || new Map();
-    for (const [factId, stored] of edges) {
-        const fact = graph.facts.get(factId);
-        if (!fact || graph.isFactSourceDeleted(fact)) continue;
-        if (specialOnly && !stored.history?.length && !specialKind(fact, stored, importantThreads)) continue;
-        const edge = graph._evidenceAt(id, factId);
-        if (!edge || edge.forgotten) continue;
-        const status = graph.knowledgeStatus(id, fact, edge);
-        const kind = specialKind(fact, edge, importantThreads);
-        const content = edge.distortedContent || fact.content;
-        if (specialOnly && (!kind || ['historical','invalid','revoked','forgotten'].includes(status) ||
-            (kind === '重要线索' && promiseFacts.has(factId)) || promiseTexts.has(content.trim()))) continue;
-        memories.push({
-            factId, shortId: fact.shortId || factId, messageId: fact.messageId,
-            learnedAtMsg: edge.learnedAtMsg, orderIndex: fact.orderIndex || 0,
-            sourceType: edge.sourceType, sourceNpc: edge.sourceNpc || null,
-            content, distortedContent: edge.distortedContent || null, isSecret: !!fact.isSecret,
-            status, kind
-        });
-    }
-    memories.sort((a,b) => b.learnedAtMsg - a.learnedAtMsg || b.messageId - a.messageId || b.orderIndex - a.orderIndex);
-    return { id, name: persona.name || id, description, memories, commitments, ...(specialOnly && {closedCommitments}), threads, relations: currentRelations(graph,id) };
-}
-
 // Connectivity is derived on demand. Never manufacture a reciprocal record or register an NPC
 // merely because somebody typed a free-form target name into the profile editor.
 export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {

@@ -5,7 +5,7 @@ import { refreshSkills, skillChanges } from './ability_history.js';
 import {updateAliasSources, protectAlias} from './alias_sources.js';
 import { PROFILE_FIELDS, profileProofs, computeProfileStateFromRevisions, emptyNpcProfile, hasOwn, resolveProfileRevisionNext, sanitizeProfileText } from './graph_primitives.js';
 import { sheetEvidence, injuryPart } from './character_sheet.js';
-import { projectPersonaChanges, repairStateLinks, uncertainRoleEvidence, sheetSlot } from './role_engine.js';
+import { repairStateLinks, uncertainRoleEvidence, sheetSlot } from './role_engine.js';
 
 
 export function getNpcProfile(graph, npcId) {
@@ -344,7 +344,7 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
 // unambiguous observations may supplement the optional profile patch.
 export function projectProfileChanges(graph, facts, floor, prose, explicit = [], originEvent = null) {
     if (!Number.isInteger(floor) || floor<0 || !prose || !Array.isArray(facts)) return 0;
-    let count=projectPersonaChanges(graph,facts,floor,prose);
+    let count = 0;
     let addedEvidence=false;
     const projected={role:'role',identity:'identity',affiliation:'affiliation',appearance:'appearance',health:'health',status:'status'};
     const seen=new Map();

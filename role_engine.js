@@ -170,65 +170,16 @@ export function characterChange(g,f,floor,prose,raw,npcId='') {
     return {id,field,detail,value,quote,at};
 }
 
-export function projectPersonaChanges() {
-    return 0;
-}
-
 export function profileEdits(raw) {
     return (Array.isArray(raw)?raw:[]).filter(x=>Object.hasOwn(labels,x?.key) && Number.isSafeInteger(x.floor) &&
         x.floor>=0 && (x.value===null || typeof x.value==='string')).map(({floor,key,value})=>
         ({floor,key,value:value===null?null:value.trim().slice(0,500)}));
-}
-export function editProfile(g,id,key,value,floor) {
-    const resolved=g.resolveNpcId(id);
-    if (!resolved || !g.npcs.has(resolved) || !Object.hasOwn(labels,key)) return false;
-    if (key==='ability') {
-        const list=value===null ? [] : String(value).split(/[；;、,，]/u).map(s=>s.trim()).filter(Boolean);
-        g.setAbilities?.(resolved,list);
-        return true;
-    }
-    if (value===null) {
-        return Boolean(g.updateNpcProfile?.(resolved,{},{floor,source:'manual',unlockFields:[key],recordRevision:false})?.changed);
-    }
-    return Boolean(g.updateNpcProfile?.(resolved,{[key]:value},{floor,source:'manual',recordRevision:true})?.changed);
 }
 
 export function asItemHolder(change) {
     return change?.field==='items'
         ? {...change,field:'holder',item:change.value,value:change.id,detail:''}
         : change;
-}
-
-export function readProfile(g,id,asOf=Infinity) {
-    const resolved=g.resolveNpcId(id);
-    if (!resolved || !g.npcs.has(resolved)) {
-        return {entries:Object.entries(labels).map(([key,label])=>({key,label,value:'',locked:false,waiting:false,floor:null})),history:[]};
-    }
-    const structured=g.getStructuredNpcProfile?.(resolved,asOf);
-    const base=g.getNpcProfileAtFloor?.(resolved,asOf) || {};
-    const hist=g.getNpcProfileHistory?.(resolved)?.changes || [];
-    const entries=Object.entries(labels).map(([key,label])=>{
-        if (key==='ability') {
-            const val=(g.npcs.get(resolved)?.abilities || []).join('；');
-            return {key,label,value:val,locked:false,waiting:false,floor:null};
-        }
-        const locked=Boolean(base.protectedFields?.includes(key));
-        const latest=hist.find(r=>r.key===key && (r.floor??-1)<=asOf);
-        if (key==='items' && !locked && Array.isArray(structured?.inventory)) {
-            const parts=[];
-            for (const item of structured.inventory) {
-                if (item.held) parts.push(`${item.name}（持有）`);
-                if (item.owned) parts.push(`${item.name}（所有）`);
-            }
-            return {key,label,value:parts.join('；'),locked,waiting:false,floor:latest?.floor ?? null};
-        }
-        const val=structured?.fields?.[key] ?? base[key] ?? '';
-        return {key,label,value:val,locked,waiting:false,floor:latest?.floor ?? null};
-    });
-    const history=hist.filter(r=>(r.floor??-1)<=asOf).map(r=>({
-        id:resolved,field:r.key,value:r.value,floor:r.floor,quote:r.quote||'',ref:r.factId||''
-    }));
-    return {entries,history};
 }
 
 // Rebuild only links supported by a stable subject and an unambiguous chronology.

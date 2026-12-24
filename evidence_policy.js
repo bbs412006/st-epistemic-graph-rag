@@ -1,7 +1,5 @@
-// Declarative L5 Evidence Policy Table & structured machine-code classifier.
+// Declarative L5 Evidence structured machine-code classifier.
 // Pure leaf module shared across live, silent, backfill, and audit pipelines.
-
-export const ANCHOR_TIERS = Object.freeze(['exact', 'normalized', 'punct_flex', 'ellipsis', 'grounded', 'fuzzy']);
 
 export const EVIDENCE_CODES = Object.freeze({
     OK: 'OK',
@@ -54,30 +52,6 @@ const REASON_TO_CODE = new Map([
     ['仅在场不能证明亲历或目击', EVIDENCE_CODES.PRESENCE_ONLY],
     ['正文与获知方式冲突', EVIDENCE_CODES.CONTRADICTED],
 ]);
-
-export const EVIDENCE_POLICY_TABLE = Object.freeze({
-    fact: Object.freeze({
-        public: Object.freeze({ maxAnchorTier: 'fuzzy', minQuoteLen: 3, maxQuoteLen: 1800, requireUnique: false, requirePolarityMatch: true }),
-        restricted: Object.freeze({ maxAnchorTier: 'normalized', minQuoteLen: 4, maxQuoteLen: 1800, requireUnique: false, requirePolarityMatch: true }),
-    }),
-    grant: Object.freeze({
-        public: Object.freeze({ maxAnchorTier: 'grounded', minQuoteLen: 4, maxQuoteLen: 1800, requireUnique: false, requirePolarityMatch: true }),
-        restricted: Object.freeze({ maxAnchorTier: 'ellipsis', minQuoteLen: 4, maxQuoteLen: 1800, requireUnique: false, requirePolarityMatch: true }),
-    }),
-    profile: Object.freeze({
-        public: Object.freeze({ maxAnchorTier: 'normalized', minQuoteLen: 4, maxQuoteLen: 320, requireUnique: true, requirePolarityMatch: true }),
-        restricted: Object.freeze({ maxAnchorTier: 'exact', minQuoteLen: 4, maxQuoteLen: 320, requireUnique: true, requirePolarityMatch: true }),
-    }),
-    commitment: Object.freeze({
-        public: Object.freeze({ maxAnchorTier: 'normalized', minQuoteLen: 4, maxQuoteLen: 1200, requireUnique: false, requirePolarityMatch: true }),
-        restricted: Object.freeze({ maxAnchorTier: 'normalized', minQuoteLen: 4, maxQuoteLen: 1200, requireUnique: false, requirePolarityMatch: true }),
-    }),
-});
-
-export function resolveEvidencePolicy(recordKind = 'grant', restricted = false) {
-    const group = EVIDENCE_POLICY_TABLE[recordKind] || EVIDENCE_POLICY_TABLE.grant;
-    return restricted ? group.restricted : group.public;
-}
 
 export function classifyEvidenceDecision(reason, { tier = 'none', span = null } = {}) {
     const text = typeof reason === 'string' ? reason : '';

@@ -142,12 +142,6 @@ function validObserver(graph,row,edge) {
     return event?.messageId===row.observedAtMsg && !graph.isEventSourceDeleted(event);
 }
 
-export function verifiedObservation(graph,row) {
-    const fact=graph.facts.get(row.factId);
-    const edge=known(graph,row.npcId,fact,row.observedAtMsg);
-    return !!edge && validObserver(graph,row,edge) && row.viewStamp===viewStamp(fact,edge);
-}
-
 export function beliefsFor(graph, npc, factRef, maxFloor = Infinity) {
     if (!graph.beliefObservations.length) return [];
     const npcId = graph.resolveNpcId(npc);

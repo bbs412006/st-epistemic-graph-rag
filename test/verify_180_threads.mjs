@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { LongTermEpistemicGraph as Graph } from '../long_term_graph_rag.js';
-import { listNpcThreads, personaDetails } from '../persona_link.js';
+import { listNpcThreads } from '../persona_link.js';
 import { auditMemory } from '../memory_audit.js';
 import { analysisSnapshot } from '../analysis_snapshot.js';
 import { floorStamp, inspectTransamArchive } from '../backfill.js';
@@ -107,16 +107,16 @@ test('主角特殊认知按本人所知更新，解决后保留历史、撤回�
     const g = new Graph();
     const p = g.bindPersona({name1:'林舟',user_avatar:'main.png',chat:[]});
     for (const [i,status] of ['open','progress','resolved'].entries()) await event(g,i,status,status);
-    const profile = () => personaDetails(g,'',{specialOnly:true}).memories.map(m=>m.factId);
-    assert.deepEqual(profile(),[]);
+    const activeThreads = () => listNpcThreads(g,p.id).filter(t=>t.status!=='resolved').map(t=>t.factId);
+    assert.deepEqual(activeThreads(),[]);
     for (const [i,status] of ['open','progress','resolved'].entries()) {
         assert.ok(g.grantPersonaKnowledge(p.id,status,{sourceType:'WITNESS',learnedAtMsg:i}));
-        assert.deepEqual(profile(),status==='resolved'?[]:[status]);
+        assert.deepEqual(activeThreads(),status==='resolved'?[]:[status]);
     }
     assert.equal(listNpcThreads(g,p.id,1)[0].status,'progress');
-    assert.equal(personaDetails(g).memories.length,3);
+    assert.equal(g.knowledgeEdges.get(p.id).size,3);
     g.rollbackFloor(2);
-    assert.deepEqual(profile(),['progress']);
+    assert.deepEqual(activeThreads(),['progress']);
 });
 
 test('不相关的旧线索休眠，直接提及旧物或同一人看到新证据时唤醒当前进展', async () => {

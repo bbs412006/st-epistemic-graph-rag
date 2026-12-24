@@ -1,8 +1,7 @@
 import { editSkills } from './ability_history.js';
 import { getReadIndex } from './graph_read_index.js';
-import { createDirtyDeltaTracker, runGraphTransaction, touchGraph } from './graph_tx.js';
 import { evidenceAtFloor } from './floor_evidence.js';
-import { abilityNames, isGenericTitleAlias, normalizeStoryTime, parseStoryDayKey, sourceStamp, splitBalancedSentences, words } from './graph_primitives.js';
+import { abilityNames, isGenericTitleAlias, normalizeStoryTime, parseStoryDayKey, sourceStamp, words } from './graph_primitives.js';
 import { bindPersona, isPersonaReference, isProtagonistId, personaIdAtFloor, resolvePersonaId } from './persona_identity.js';
 import { grantPersonaKnowledge as grantUnifiedPersonaKnowledge } from './persona_knowledge.js';
 import { cloneEvidence, historyOf } from './knowledge_history.js';
@@ -10,7 +9,7 @@ import { mapReceipts, recallCounts, recordVerifiedRecalls, updateReceipts } from
 import { removeFeedback, stageFeedback } from './recall_feedback.js';
 import { detectMentionedFactIds } from './recall_signals.js';
 import { beliefsFor, recordBelief, updateAllBeliefs } from './perspective_beliefs.js';
-import { editProfile, personaFact, projectPersonaChanges, readProfile, stateKey } from './role_engine.js';
+import { personaFact, stateKey } from './role_engine.js';
 import { mergeRelationHistory } from './relation_history.js';
 import { knowledgeStatus, knowledgeView } from './knowledge_view.js';
 import { floorStamp } from './floor_source.js';
@@ -70,7 +69,6 @@ export class LongTermEpistemicGraph {
         this.recallLog = new Map();        // Map<floorIndex, Map<npcId, Set<factId>>> (按楼层索引的记忆提及记录)
         this.graphVersion = 0;             // 图谱变更版本号（用于派生事件段缓存失效）
         this._episodeCache = new Map();    // npcId -> { cacheKey, episodes }
-        this._dirtyDelta = createDirtyDeltaTracker(); // 增量脏实体追踪器（配合 graph.touch / graph.transact）
         this.consolidationCooldownKeys = new Set(); // 连续被主模型忽略的待合并大事件桶冷却集合
         this.consolidationAttempts = new Map();     // groupKey -> 连续未响应轮次计数
         this._lastPromptedConsolidationKey = null;
@@ -85,10 +83,6 @@ export class LongTermEpistemicGraph {
     resolvePersonaId(raw, floor = null) { return resolvePersonaId(this, raw, floor); }
     personaIdAtFloor(floor) { return personaIdAtFloor(this, floor); }
 
-    personaLabel(id = this.activePersonaId) {
-        return this.npcs.get(id)?.name || '';
-    }
-
     grantPersonaKnowledge(id, factId, edge) {
         return grantUnifiedPersonaKnowledge(this, id, factId, edge, sourceStamp);
     }
@@ -98,16 +92,6 @@ export class LongTermEpistemicGraph {
         if (!resolved || !this.npcs.has(resolved)) return null;
         const fid = this.resolveFactRef(factId)?.id;
         return fid ? cloneEvidence(this._evidenceAt(resolved, fid, floor)) : null;
-    }
-
-    personaKnowledgeAt(id = this.activePersonaId, floor = Infinity) {
-        const resolved = this.resolveNpcId(id);
-        const out = new Map();
-        for (const fid of this.knowledgeEdges.get(resolved)?.keys() || []) {
-            const edge = this.personaEvidenceAt(resolved, fid, floor);
-            if (edge) out.set(fid, edge);
-        }
-        return out;
     }
 
     // A sent memory need not be mentioned in the reply. These UI totals do
@@ -333,12 +317,6 @@ export class LongTermEpistemicGraph {
     hasEnabledNarration() {
         return getReadIndex(this).hasEnabledNarration();
     }
-    touch(changes = null) {
-        return touchGraph(this, changes);
-    }
-    transact(fn, opts = {}) {
-        return runGraphTransaction(this, fn, opts);
-    }
     listNarratorCandidates() { return worldVisibility.listNarratorCandidates(this); }
     setNarratorBackground(...args) { return worldVisibility.setNarratorBackground(this, ...args); }
     reconcileAttribution(...args) { return worldVisibility.reconcileAttribution(this, ...args); }
@@ -367,11 +345,6 @@ export class LongTermEpistemicGraph {
     getNpcProfileHistory(npcId) { return roleProfiles.getNpcProfileHistory(this, npcId); }
 
 
-    hasPublicProfileContent(npcId) {
-        const p = this.getNpcProfile(npcId);
-        return Boolean(p.role || p.appearance || p.status || p.publicTraits);
-    }
-
     getNpcProfileAtFloor(...args) { return roleProfiles.getNpcProfileAtFloor(this, ...args); }
     formatNpcProfileText(...args) { return roleProfiles.formatNpcProfileText(this, ...args); }
     updateNpcProfile(...args) { return roleProfiles.updateNpcProfile(this, ...args); }
@@ -398,9 +371,7 @@ export class LongTermEpistemicGraph {
     // NPC profile projection, lore/author precedence and reversible field history.
     needsPersonaProse(floor) { return roleProfiles.needsPersonaProse(this, floor); }
 
-    personaProfile(id=this.activePersonaId,at) { return readProfile(this,id,at); }
-    editPersonaProfile(id,key,value,floor) { return editProfile(this,id,key,value,floor); }
-    projectPersonaChanges(facts,floor,prose) { return projectPersonaChanges(this,facts,floor,prose); }    restoreRoleSources(ctx, extract) { return roleProfiles.restoreRoleSources(this, ctx, extract); }
+    restoreRoleSources(ctx, extract) { return roleProfiles.restoreRoleSources(this, ctx, extract); }
 
     // State chronology, supersession and conflict resolution.
     _indexFactState(fact) { return stateHistory._indexFactState(this, fact); }
@@ -665,11 +636,5 @@ export class LongTermEpistemicGraph {
 
     // Serialize and restore compatible graph snapshots.
     serialize(...args) { return graphSnapshot.serialize(this, ...args); }
-    deserialize(data) {
-        const res = graphSnapshot.deserialize(this, data);
-        this._dirtyDelta?.clear?.();
-        return res;
-    }
-    getDirtyDelta() { return this._dirtyDelta?.snapshot?.() || null; }
-    drainDirtyDelta() { return this._dirtyDelta?.drain?.() || null; }
+    deserialize(data) { return graphSnapshot.deserialize(this, data); }
 }

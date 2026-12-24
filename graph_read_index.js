@@ -9,10 +9,6 @@ function stampFor(graph) {
     return `${graph.graphVersion || 0}|${graph.events?.size || 0}|${graph.facts?.size || 0}|${graph.npcs?.size || 0}|${graph.archivedNpcs?.size || 0}`;
 }
 
-export function invalidateReadIndex(graph) {
-    if (graph && typeof graph === 'object') _indexCache.delete(graph);
-}
-
 export function getReadIndex(graph) {
     if (!graph || typeof graph !== 'object') return null;
     const stamp = stampFor(graph);
