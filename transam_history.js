@@ -152,7 +152,7 @@ function patchHistoryScript(source) {
 // digest of the unescaped stock findRegex so user edits remain untouched.
 export function patchHistoryHandoff(preset, sha256) {
     const ext = preset?.extensions;
-    if (ext?.transam_console?.presetVersion !== '1.5.0.4' && !isModernPreset(ext?.transam_console?.presetVersion)) throw new Error('仅支持 TRANS-AM 1.5.0.4、1.5.0.9、1.5.1.16、1.6.0.9、1.6.0.18 和 2.1.0.2 的 Haro 版。');
+    if (ext?.transam_console?.presetVersion !== '1.5.0.4' && !isModernPreset(ext?.transam_console?.presetVersion)) throw new Error('仅支持 TRANS-AM 1.5.0.4、1.5.0.9、1.5.1.16、1.6.0.9、1.6.0.18、2.1.0.2 和 2.1.1.0 的 Haro 版。');
     const nativeDice = usesNativeDice(ext.transam_console.presetVersion);
     const modern = nativeDice || ext.transam_console.presetVersion === '1.5.0.9';
     const entries = ext.tavern_helper?.scripts;

@@ -4,12 +4,12 @@ import { fingerprint, patchStockFunctions, isModernPreset } from './transam_patc
 // scope and ID. The user can independently rename, reorder and toggle them.
 // 3 already only matches the opening line. 19 remains the shared P19 rule.
 const stock = [
-    '3119:fbcc957f', '583:49a4352d', null, '377:d3bd5211', '707:41c64b02',
+    '3119:fbcc957f', ['583:49a4352d', '4697:aae5e5dd'], null, '377:d3bd5211', '707:41c64b02',
     '308:f2bc8757', '292:ccc1e821', '1164:7b6e7f76', '1528:607ee104',
     '989:71d0193', '2057:52dfaeab', '1957:436e5e1c', '1522:8155c6d5',
     '1529:bb390706', '580:ed7ce92c', '648:c371a52f', '1539:ebf2241b',
     '2634:9a01adfb', null, '153:60513456', '17491:7f14e85c',
-    '486:360fd27d', '214:a320aa64', '380:6e56556e',
+    ['486:360fd27d', '578:d9a9a91f'], '214:a320aa64', '380:6e56556e',
 ];
 function templateId(r) {
     return fingerprint(JSON.stringify([r.id, r.findRegex, r.replaceString,
@@ -71,8 +71,23 @@ function revise(rule, number) {
     let prefix = raw`<${ta}${({10:'time', 11:'plan', 12:'plan', 13:'status', 14:'npc_inner',
         15:'inner', 16:'inner', 17:'hub', 18:'record', 21:'choices'})[number]}\b`;
     switch (number) {
-        case 1:
         case 2:
+            // 2.1.1.0 extends #2 to thought blocks. Keep nested/second thought openings
+            // unescaped so a broken <thinking> before prose cannot pair with a later block
+            // or escape an inner <think> opening and leak the trailing tail.
+            if (original.includes('<thinking\\b')) {
+                for (const name of ['thinking', 'think', 'thought', 'cot', '[a-z0-9_]+_cot']) {
+                    source = source
+                        .replaceAll('<(?!\\/' + name + '\\s*>)', '<(?!\\/?' + name + '\\b)')
+                        .replaceAll('(?!\\/' + name + '\\s*>)', '(?!\\/?' + name + '\\b)');
+                }
+                source = source.replace(
+                    '(?=[\\s\\S]*<\\/[a-z0-9_]+_cot\\s*>)',
+                    '(?=[^<]*(?:<(?!\\/?[a-z0-9_]+_cot\\b)[^<]*)*<\\/[a-z0-9_]+_cot\\s*>)'
+                );
+            }
+            return new RegExp('(?:' + source + ')' + outside, flags).toString();
+        case 1:
         case 10:
         case 20:
             // Short non-spanning tags: check the end, only on an actual hit.
@@ -135,7 +150,8 @@ export function patchSafeRegex(preset) {
     let changed = false;
     for (const rule of rules) {
         if (!rule?.id || counts.get(rule.id) !== 1) continue;
-        const number = stock.indexOf(templateId(rule)) + 1;
+        const tid = templateId(rule);
+        const number = stock.findIndex(expected => Array.isArray(expected) ? expected.includes(tid) : expected === tid) + 1;
         if (!number) continue;
         const next = revise(rule, number);
         if (next === rule.findRegex) continue;

@@ -1,4 +1,4 @@
-import { fingerprint, isModernPreset as modernVersion, usesNativeDice as nativeVersion, usesScopedWorkflow, usesTierSwitches } from './transam_patch_utils.js';
+import { fingerprint, isModernPreset as modernVersion, usesNativeDice as nativeVersion, usesScopedWorkflow, usesStratifiedGraph, usesTierSwitches } from './transam_patch_utils.js';
 
 // Patch existing entries in place. The console compares the live
 // row with its factory text on a tier change and saves differences as overrides.
@@ -28,10 +28,10 @@ const mainline = {
 // 1.5.1.16+ uses its own blind draw. Keep its pool, wrapper and fallback
 // instructions intact. 4N/HE now carry independent tier overrides.
 const nativeMainline = {
-    [continuity]: mainline[continuity],
-    [history]: {...mainline[history], '3279:89f2330c':'4C'},
-    'ta-writing-brief': {'2275:605acb24':'4H'},
-    'ta-cot-brief': {'2187:1be72d11':'shared', '2333:f9d90d32':'4N'},
+    [continuity]: {...mainline[continuity], '4392:24044325':'4C'},
+    [history]: {...mainline[history], '3279:89f2330c':'4C', '1646:e7748329':'4H-literal', '1779:e06e79f9':'4H-literal', '3465:99d2342a':'4C'},
+    'ta-writing-brief': {'2275:605acb24':'4H', '2285:8e36f3a5':'4H'},
+    'ta-cot-brief': {'2187:1be72d11':'shared', '2333:f9d90d32':'4N', '2341:73cf818':'shared', '2531:2a4d828d':'4N'},
 };
 
 // The host expands these four slots in the original turn. Keep the whole
@@ -92,6 +92,14 @@ const compactHistory = `<ta_rule_history_window>
 Slot 5: <ta_record> after prose/side blocks.
 每轮与连续性记录共用一份存档，150–300字，OOC省略。沿用故事历法记起止、地点，如“10月14日 14:00—14:20”。新设时标注“本轮补设时间基准”，不推算旧事日期。
 据实记动作、结果、筹码、物品归属和身体状态。约定记日期、条件及进度。哈啰联动只记本楼变化，勿抄待办。提议未必接受，帮忙未必落实，计划不算结果。
+必要时记谁看见什么、谁向谁说了哪个版本、谁缺席或在猜，勿编见证。记关系变化的事因与边界，符合相识时长、个人门槛、分数和阶段。缓和未必长久，勿把摩擦写成痴迷或复述规则。
+内嵌<ta_user_record>仅记上条玩家输入的动作、话语、选择和限制，50–120字可延长。勿补心理或决定，AI扩写不入此项。无上条输入则省略。未摘要保留原文，不臆补。
+</ta_rule_history_window>`;
+// 2.1.1.0 removes leverage/accounting triggers and translates banter/metaphors into plain acts.
+const compactHistoryLiteral = `<ta_rule_history_window>
+Slot 5: <ta_record> after prose/side blocks.
+每轮与连续性记录共用一份存档，150–300字，OOC省略。沿用故事历法记起止、地点，如“10月14日 14:00—14:20”。新设时标注“本轮补设时间基准”，不推算旧事日期。
+直述实发动作、结果、口头理由、物品归属与身体状态，把玩笑与比喻落回实事，不加道德评注。约定记日期、条件及进度。哈啰联动只记本楼变化，勿抄待办。提议未必接受，帮忙未必落实，计划不算结果。
 必要时记谁看见什么、谁向谁说了哪个版本、谁缺席或在猜，勿编见证。记关系变化的事因与边界，符合相识时长、个人门槛、分数和阶段。缓和未必长久，勿把摩擦写成痴迷或复述规则。
 内嵌<ta_user_record>仅记上条玩家输入的动作、话语、选择和限制，50–120字可延长。勿补心理或决定，AI扩写不入此项。无上条输入则省略。未摘要保留原文，不臆补。
 </ta_rule_history_window>`;
@@ -199,13 +207,14 @@ export function reviseHaroRule(content, version = '1.5.0.4') {
     const priorP36 = signature==='1550:ed717e1d' || signature==='1559:504a9c7c';
     if (signature !== '2278:756defb0' && !(modernVersion(version) && stock.includes(signature)) &&
         !(usesScopedWorkflow(version) && (priorP36 || [compactGraph(true),compactGraph(true,true),previousScopedGraphRule(),previousP36GraphRule(),scopedGraphRule()].includes(lf))) && !(tiered && lf === compactGraph(false))) return content;
-    const next = version === '2.1.0.2' ? stratifiedGraphRule() : usesScopedWorkflow(version) ? scopedGraphRule() : modernVersion(version) ? compactGraph(tiered) : lf
+    const next = usesStratifiedGraph(version) ? stratifiedGraphRule() : usesScopedWorkflow(version) ? scopedGraphRule() : modernVersion(version) ? compactGraph(tiered) : lf
         .replace(/4\. 严格知情授权：[^\n]+/, '4. 逐条授权：present 只说明在场，trackedNpcs 只供登记。只给确实亲历、看见、听见或有明确传递渠道的具名者 grants。可见迹象与隐情分开，看到手抖不代表知道原因。subtle:true 填实际察觉机会 noticedCue。INFERRED 用 basisFactIds 引用本人已有线索，保留不确定性。转述写 sourceNpc，distortedContent 只写听者收到的版本。玩家未说出口的内容不入图。')
         .replace(/5\. 状态演进与无事处理：[^\n]+/, '5. 物品易手、伤势变化等记录最新状态，有可核对的旧事实才填 supersedesFactId（如 f1）。重提约定不算履行。没有新事实时 facts 和 grants 为空数组，仍按实填 present 和 userPresent，别把被提及者算作在场。');
     return content.includes('\r\n') ? next.replaceAll('\n', '\r\n') : next;
 }
 
 function reviseMainline(id, lf, layout, trailer) {
+    if (layout === '4H-literal') return compactHistoryLiteral;
     if (layout === '4H') {
         if (id === history) return compactHistory;
         if (!trailer) return compactCharacter;
@@ -229,9 +238,9 @@ function reviseMainline(id, lf, layout, trailer) {
 // Match the 4N/4C wording for the optional MVU tail position in 4H.
 const followupTrailers = {
     [history]: { '430:1cb8344': '4H', '3292:34066951': '4C' },
-    'ta-output-contract': { '2873:9c267379': '4H', '5092:32ea0d31': '4C' },
+    'ta-output-contract': { '2873:9c267379': '4H', '5092:32ea0d31': '4C', '2683:c73198c7': '4H', '5095:a943fd39': '4C' },
     'ta-4h-deep-execution': { '1550:d365b421': '4H', '1571:9ff0f613': '4H' },
-    'ta-mvu-payload': { '1148:c0511f4b': '4H' },
+    'ta-mvu-payload': { '1148:c0511f4b': '4H', '1073:89961520': '4H' },
 };
 
 // A short recap remains evidence of what happened on that floor. Repeating
@@ -258,7 +267,7 @@ export function patchFollowupContract(source) {
     const original = matches[0];
     const signature = fingerprint(original.replace(/\r\n/g, '\n'));
     if (signature === '2355:bb9af961') return source.replace(original, () => reviseHaroTrailers(original));
-    if (signature !== '6406:898f2fcd') return source;
+    if (signature !== '6406:898f2fcd' && signature !== '7099:18f4c32e') return source;
     return source.replace(original, () => original.replace(' cleanly before <ta_resolve>;', ' cleanly;')
         .replace(', and before <ta_resolve>, emit', ', emit')
         .replace(', before <ta_resolve>; supersedes', '; supersedes'));

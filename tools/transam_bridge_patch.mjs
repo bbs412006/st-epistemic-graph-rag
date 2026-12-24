@@ -13,7 +13,7 @@
  */
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { usesNativeDice } from '../transam_patch_utils.js';
+import { usesNativeDice, usesStratifiedGraph } from '../transam_patch_utils.js';
 import { patchHistoryHandoff } from '../transam_history.js';
 import { reviseHaroRule, patchFollowupTrailers } from '../transam_prompts.js';
 import { mountRubyWriting } from './transam_ruby.mjs';
@@ -370,11 +370,16 @@ export function patchTransAmPreset(rawPreset) {
         // The 1.5.1.16 kernel already checks graph traffic first (also
         // native contents). Its system-marker fix is paired with safe routing.
         if (nativeDice) {
-            for (const guard of [
-                'const isTaGraphRagReq = isTransAmGraphRagMemoryRequest(body);',
-                'const isTaBigSummaryReq = !isGoogleNative && !isTaGraphRagReq && isTransAmBigSummaryRequest(body);',
-                ': (!isTaGraphRag && isTransAmBigSummaryRequest(body));'
-            ]) if (!k.includes(guard)) throw Error(`无法确认 ${tc.presetVersion} 的记忆请求优先级`);
+            const hasGraphPriority =
+                k.includes('const isTaGraphRagReq = isTransAmGraphRagMemoryRequest(body);') ||
+                k.includes('const isTaGraphRagReq = !isHardBypassReq && (isHaroTagged || isTransAmGraphRagMemoryRequest(body));');
+            const hasBigSummaryAfterGraph =
+                k.includes('const isTaBigSummaryReq = !isGoogleNative && !isTaGraphRagReq && isTransAmBigSummaryRequest(body);') ||
+                k.includes("const isTaBigSummaryReq = !isHardBypassReq && !isGoogleNative && !isTaGraphRagReq && (\n            requestMeta?.pluginTag === 'ta_big_summary' || isTransAmBigSummaryRequest(body)\n        );");
+            const hasSynthAfterGraph = k.includes(': (!isTaGraphRag && isTransAmBigSummaryRequest(body));');
+            if (!hasGraphPriority || !hasBigSummaryAfterGraph || !hasSynthAfterGraph) {
+                throw Error(`无法确认 ${tc.presetVersion} 的记忆请求优先级`);
+            }
         } else {
             const r10a = replaceOnce(
                 k,
@@ -675,7 +680,7 @@ export function patchTransAmPreset(rawPreset) {
             const p13cModern = `  // 16. Ensure brief is never hidden on DOM\n  try {\n    doc?.documentElement?.removeAttribute?.('data-ta-hide-brief');\n    if (typeof root !== 'undefined' && root) root.removeAttribute?.('data-ta-hide-brief');\n  } catch {}\n\n  if (TA_REGULAR_TIERS.includes(activeTier)) {\n    seedUninitializedRegularTiers(ext, readManagedEnabledMap(targetPreset, ext));\n  }\n  return targetPreset;\n}`;
             // 2.1 restores the custom XP slot before seeding the remaining
             // tiers. Insert after the seed, keeping both author operations.
-            const p13cAnchor = tc.presetVersion === '2.1.0.2'
+            const p13cAnchor = usesStratifiedGraph(tc.presetVersion)
                 ? '    seedUninitializedRegularTiers(ext, readManagedEnabledMap(targetPreset, ext), activeTier);\n  }\n  return targetPreset;\n}'
                 : c.includes(p13cModern) ? p13cModern : p13cLegacy;
             const r13c = replaceOnce(
@@ -1261,7 +1266,7 @@ try {
                 c = replaceOnce(c, anchor, replacement, marker, 'P16:ruby-console').text;
             };
             patch('const tabButtons = [];', 'let rubyWriting = null;\nconst tabButtons = [];', 'let rubyWriting = null;');
-            const tabs = tc.presetVersion === '2.1.0.2'
+            const tabs = usesStratifiedGraph(tc.presetVersion)
                 ? "'quick', 'intimate', 'frontend', 'armor', 'summary'"
                 : "'quick', 'frontend', 'armor', 'summary'";
             patch("if (['quick', 'frontend', 'armor', 'summary'].includes(savedTab))",
@@ -1269,7 +1274,7 @@ try {
             patch("const nextVal = [" + tabs + "].includes(value) ? value : 'quick';",
                 "const nextVal = (value === 'ruby' && rubyWriting?.available()) || [" + tabs + "].includes(value) ? value : 'quick';",
                 'rubyWriting?.available()');
-            if (tc.presetVersion === '2.1.0.2') {
+            if (usesStratifiedGraph(tc.presetVersion)) {
                 // Five built-in tabs, six only while RUBY is mounted.
                 const anchor = '.ta-console-shell .ta-tabs {\n  display: grid !important;';
                 patch(anchor, [

@@ -99,8 +99,8 @@ function patchNative(fn) {
 export function patchArchiveOwner(raw) {
     if (raw.includes('/* P31-haro-archive-owner */')) return raw;
     const specs = {
-        injectBigSummary: [['7497:d157f1e'], patchInjection],
-        generateHandoverPreviewText: [['3845:4cb6125c', '3816:9099a52b'], patchHandover],
+        injectBigSummary: [['7497:d157f1e', '7501:1a2814d6'], patchInjection],
+        generateHandoverPreviewText: [['3845:4cb6125c', '3816:9099a52b', '3816:2a543917'], patchHandover],
         excludeNativeSummaryEntries: [['1488:f8737346'], patchNative]
     };
     return patchStockFunctions(raw, specs);

@@ -79,10 +79,11 @@ export function patchNativeDice(source) {
     const samplers = [...source.matchAll(/^    function parseAndSampleDiceDecisions\([^\n]*\) \{[\s\S]*?^    \}/gm)];
     if (samplers.length!==1) return source;
     const sampler=samplers[0][0];
-    if (fingerprint(sampler.replaceAll('\r\n','\n'))!=='9116:7aab9bce') return source;
+    const samplerSig = fingerprint(sampler.replaceAll('\r\n','\n'));
+    if (samplerSig!=='9116:7aab9bce' && samplerSig!=='9121:a2a9346a') return source;
     const fn = matches[0][0], lf=fn.replaceAll('\r\n','\n');
     const signature = fingerprint(lf);
-    const sharedRunner = signature === '31583:a7b7046'; // 2.1.0.2
+    const sharedRunner = signature === '31583:a7b7046' || signature === '33190:57bebe8e'; // 2.1.0.2 / 2.1.1.0
     if (!sharedRunner && signature !== '27143:818a883f') return source;
     let changed = lf
         .replace('        if (parsedBody.dry_run || parsedBody.dryRun) return rawBodyText;',

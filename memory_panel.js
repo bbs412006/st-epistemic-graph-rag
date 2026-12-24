@@ -2014,7 +2014,7 @@ function settingsTabHtml(state = {}) {
         </label>
         <details class="egm-pref-fold">
           <summary>联动与升级说明</summary>
-          <p class="egm-hint-text">支持三红 Haro 版 1.5.0.4、1.5.0.9、1.5.1.16、1.6.0.9、1.6.0.18 和 2.1.0.2。升级会在本机生成 JSON 副本。导入后请启用新版历史脚本。</p>
+          <p class="egm-hint-text">支持三红 Haro 版 1.5.0.4、1.5.0.9、1.5.1.16、1.6.0.9、1.6.0.18、2.1.0.2 和 2.1.1.0。升级会在本机生成 JSON 副本。导入后请启用新版历史脚本。</p>
           <p class="egm-hint-text">近期正文供写作接续，旧摘要与记忆按角色知情筛选。同步只补未建图或提取不完整的楼层。已交接的归档会从请求滤除，三红世界书保持不变。</p>
         </details>
       </section>

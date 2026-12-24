@@ -11,7 +11,7 @@ import {bootHarness} from './host_fixture.mjs';
 
 const read=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
 const raw=process.env.HARO_AUTHOR_PRESET && read(process.env.HARO_AUTHOR_PRESET);
-const file=process.env.HARO_2102_PRESET || process.env.HARO_16018_PRESET || process.env.HARO_15116_PRESET;
+const file=process.env.HARO_2110_PRESET || process.env.HARO_2102_PRESET || process.env.HARO_16018_PRESET || process.env.HARO_15116_PRESET;
 const merged=raw ? patchTransAmPreset(raw).preset : file && read(file);
 const scripts=merged?.extensions.tavern_helper.scripts.map(s=>s.content);
 const story='沈星收好船票。';
@@ -54,7 +54,7 @@ test('动态前缀、相邻正文、盲抽和图谱的读取边界一致，不�
 
 only('作者版升级和二次升级，原生抽签、历史窗口、归档、调度、正则和自定义脚本共存',async()=>{
     const ver=merged.extensions.transam_console.presetVersion;
-    assert.ok(['1.5.1.16','1.6.0.9','1.6.0.18','2.1.0.2'].includes(ver),ver);
+    assert.ok(['1.5.1.16','1.6.0.9','1.6.0.18','2.1.0.2','2.1.1.0'].includes(ver),ver);
     assert.equal(scripts.length,6);
     for(const source of scripts)new vm.Script(source);
     assert.ok(scripts[0].includes('P26-public-recaps'));
@@ -68,7 +68,7 @@ only('作者版升级和二次升级，原生抽签、历史窗口、归档、�
     assert.equal(factory.length,1);
     assert.ok(factory[0].content.length<=1559);
     assert.match(factory[0].content,/profilePatches/);
-    if (ver==='2.1.0.2') {
+    if (ver==='2.1.0.2' || ver==='2.1.1.0') {
         assert.match(factory[0].content,/decision\|reveal\|transfer\|state\|relation\|plot/);
         assert.ok(scripts[4].includes("['quick', 'intimate', 'frontend', 'armor', 'summary', 'ruby'].includes(savedTab)"));
         assert.match(scripts[4],/Haro 2\.1 RUBY tabs/);
@@ -107,7 +107,7 @@ only('作者版升级和二次升级，原生抽签、历史窗口、归档、�
     const safe=await upgradeHistoryFile(JSON.stringify(derived));
     assert.equal(safe.nativeDiceReady,false);
     assert.equal(JSON.parse(safe.json).extensions.tavern_helper.scripts[5].content,derived.extensions.tavern_helper.scripts[5].content);
-    if (ver === '1.6.0.9' || ver === '1.6.0.18' || ver === '2.1.0.2') {
+    if (ver === '1.6.0.9' || ver === '1.6.0.18' || ver === '2.1.0.2' || ver === '2.1.1.0') {
         const tc = merged.extensions.transam_console;
         const tp = tc.tierPacks;
         assert.ok(tp.commonHE, `${ver} must retain commonHE tierPack`);
@@ -124,7 +124,7 @@ only('作者版升级和二次升级，原生抽签、历史窗口、归档、�
         assert.ok(!tp.common4H4N['ta-4h-deep-execution'].includes('before <ta_resolve>'));
         assert.ok(scripts[4].includes('P13a-norm-conflict'));
         assert.ok(scripts[4].includes('P13k-managed-skip-haro'));
-        if (ver === '1.6.0.18' || ver === '2.1.0.2') {
+        if (ver === '1.6.0.18' || ver === '2.1.0.2' || ver === '2.1.1.0') {
             assert.ok(tp.override4N['ta-output-contract'].includes('HARO SLOT 8:'), 'override4N ta-output-contract must include HARO SLOT 8');
             assert.ok(!tp.override4N['ta-output-contract'].includes('before <ta_resolve>'));
             assert.ok(scripts[4].includes('isOfficialFactoryPromptContent'));
@@ -217,6 +217,8 @@ function diceFixture(){
         DOMException,settingsStorage:()=>null,isRequestLike:()=>false,random10000ForDice:()=>100,
         extractModelFromRequest:()=>'',buildSubApiHeaderSnapshot:()=>({}),extractSubApiRoutingFieldsFromBody:()=>({}),
         resolveDiceSubApiTarget:()=>({ok:true}),setDiceOrbBusyHint:v=>busy.push(v),
+        resolveSelfPluginArmorEffective:()=>({takeover:false,applyMask:false,applyWireEscape:false,label:'关闭'}),
+        applyPluginArmorToSubApi:(messages)=>({messages,takeoverActive:false,applyMask:false,applyWireEscape:false,armorLabel:'关闭'}),
         async sendSubApiRequest(_,messages,options){calls.push({messages,options});return respond();}
     });
     return {ctx,win,cfg,calls,busy,result,respond:f=>respond=f,check:api.check,
@@ -279,7 +281,7 @@ only('换页、删楼、切聊均使在途盲抽失效，不能把旧结果交�
     }
 });
 
-if (merged?.extensions.transam_console.presetVersion==='2.1.0.2') {
+if (merged?.extensions.transam_console.presetVersion==='2.1.0.2' || merged?.extensions.transam_console.presetVersion==='2.1.1.0') {
     test('2.1 盲抽读取场景指令，私密提示不得影响指令，两条重试路径均核对原分支',async()=>{
         for(const retryOnBlock of [true,false]){
             const h=diceFixture();
@@ -304,5 +306,62 @@ if (merged?.extensions.transam_console.presetVersion==='2.1.0.2') {
             assert.equal(h.win.__TA_DICE_LAST_ROLL__,undefined);
             assert.equal(h.busy.at(-1),false);
         }
+    });
+}
+
+if (merged?.extensions.transam_console.presetVersion==='2.1.1.0') {
+    test('2.1.1.0 三红全家桶硬放行与标记检查防正文伪造，且保留文风与去账本升级',()=>{
+        const tp = merged.extensions.transam_console.tierPacks;
+        assert.match(tp.common4H4N['ta-history-window'],/把玩笑与比喻落回实事/);
+        assert.doesNotMatch(tp.common4H4N['ta-history-window'],/筹码/);
+        assert.match(tp.override4N['ta-history-window'],/哈啰联动/);
+        assert.match(tp.common4A4C['ta-history-window'],/strictly literal, non-figurative language/);
+        assert.match(tp.common4A4C['ta-history-window'],/With Haro/);
+        assert.match(tp.common4A4C['ta-character-continuity'],/easy warmth/);
+        assert.doesNotMatch(fn(5,'buildNearFieldFormatAnchor'),/before <ta_resolve>/);
+        const helpers=['isTinyProbeRequest','isTransAmBigSummaryRequest','isTransAmGraphRagMemoryRequest',
+            'isTransAmUtilityRequest','isHardBypassEndpointOrBody','bodyContainsMarkerText',
+            'stripMarkerPrefixFromText','stripHaroMemoryMarkerInPlace'];
+        const api=compile(helpers.map(n=>fn(5,n)).join('')+
+            '({hard:isHardBypassEndpointOrBody,has:bodyContainsMarkerText,strip:stripHaroMemoryMarkerInPlace,graph:isTransAmGraphRagMemoryRequest})',{
+            getMsgText:m=>typeof m?.content==='string'?m.content:Array.isArray(m?.content)?m.content.map(p=>p?.text||'').join('\n'):'',
+            normalizedMessageRole:m=>String(m?.role||'').toLowerCase(),
+            isRequestLike:()=>false,
+            SELF_HEAL_SCANNER_MARKER:'[TA_SELF_HEAL_SCANNER_V1]',
+            TA_HARO_MEMORY_MARKER:'[TRANS-AM HARO MEMORY REQUEST]',
+        });
+        assert.equal(api.hard('https://api.invalid/v1/embeddings',null,''),true);
+        assert.equal(api.hard('https://api.invalid/v1/models',[null,{method:'GET'}],''),true);
+        assert.equal(api.hard('https://api.invalid/v1/chat/completions',null,JSON.stringify({messages:[sys('Return only the supplied token.'),user('SYNTHETIC_LOCAL_TEST')]})),true);
+        assert.equal(api.hard('https://api.invalid/v1/chat/completions',null,JSON.stringify({messages:[user('[[TA-COT-SLOT-CHECK]]')]})),true);
+        assert.equal(api.hard('https://api.invalid/v1/chat/completions',null,JSON.stringify({messages:[sys('[TA_SELF_HEAL_SCANNER_V1] Health check'),user('ping')]})),true);
+        // Story dialogue or Haro extraction quoting test tokens must NEVER trigger hard bypass
+        assert.equal(api.hard('https://api.invalid/v1/chat/completions',null,JSON.stringify({messages:[sys('故事'),user('她念出 SYNTHETIC_LOCAL_TEST')]})),false);
+        assert.equal(api.hard('https://api.invalid/v1/chat/completions',null,JSON.stringify({messages:[sys('故事'),user('纸条上写着 [[TA-COT-SLOT-CHECK]] 和 [TA_SELF_HEAL_SCANNER_V1]')]})),false);
+        assert.equal(api.hard('https://api.invalid/v1/chat/completions',null,JSON.stringify({messages:[sys(marker+'\n规则'),user('SYNTHETIC_LOCAL_TEST')]})),false);
+        // Marker detection & stripping must only honor system/developer/systemInstruction headers
+        const haroTag='[TRANS-AM HARO MEMORY REQUEST]';
+        assert.equal(api.has({messages:[sys(haroTag+'\n规则'),user('正文')]},haroTag),true);
+        assert.equal(api.has({systemInstruction:{parts:[{text:haroTag+'\n规则'}]},contents:[{role:'user',parts:[{text:'材料'}]}]},haroTag),true);
+        assert.equal(api.has({messages:[sys('正文'),user(haroTag)]},haroTag),false);
+        assert.equal(api.has({messages:[sys('引用 '+haroTag)],contents:[]},haroTag),false);
+        assert.equal(api.graph({messages:[sys(haroTag+'\n规则'),user('材料')]}),true);
+        const mixed={messages:[sys(haroTag+'\n规则'),user('原文提及 '+haroTag)],contents:[{role:'user',parts:[{text:'保留 '+haroTag}]}]};
+        assert.equal(api.strip(mixed),true);
+        assert.equal(mixed.messages[0].content,'规则');
+        assert.equal(mixed.messages[1].content,'原文提及 '+haroTag);
+        assert.equal(mixed.contents[0].parts[0].text,'保留 '+haroTag);
+        // 2.1.1.0 Regex #2 escapes Chinese/empty tags inside <ta_plan>/<thinking> without swallowing story on broken/nested thinking
+        const rx = merged.extensions.regex_scripts;
+        const applyDisplay = text => rx.reduce((s, r) => {
+            if (!r.markdownOnly || r.disabled) return s;
+            const k = r.findRegex.lastIndexOf('/');
+            return s.replace(new RegExp(r.findRegex.slice(1, k), r.findRegex.slice(k + 1)), (...a) =>
+                r.replaceString.replace(/\$(\d+)/g, (_, n) => a[n] || ''));
+        }, text);
+        assert.equal(applyDisplay('<thinking>未闭合<ta_zh>信笺</ta_zh><thinking>隐</thinking>').trim(), '信笺');
+        assert.equal(applyDisplay('<think>外<think>里</think>尾</think><ta_zh>信笺</ta_zh>').trim(), '信笺');
+        assert.equal(applyDisplay('<thinking>分析<角色名>和<>问题</thinking><ta_zh>信笺</ta_zh>').trim(), '信笺');
+        assert.match(applyDisplay('<ta_plan>分析<角色名>和<>问题</ta_plan><ta_zh>信笺</ta_zh>'), /&lt;角色名&gt;.*&lt;&gt;.*信笺/s);
     });
 }

@@ -95,8 +95,11 @@ test('2.1.0.2 内联规则使用六类事实与逐字证据，保留对话视角
     assert.match(rule,/主角与NPC同等建图授权.*台词里的我归说话者/);
     assert.match(rule,/仅在场或被提及不授权/);
     assert.equal(reviseHaroRule(next,'2.1.0.2'),rule);
+    assert.equal(reviseHaroRule(next,'2.1.1.0'),rule);
     assert.equal(reviseHaroRule(next+'定制','2.1.0.2'),next+'定制');
+    assert.equal(reviseHaroRule(next+'定制','2.1.1.0'),next+'定制');
     assert.equal(reviseHaroRule(rule,'2.1.0.2'),rule);
+    assert.equal(reviseHaroRule(rule,'2.1.1.0'),rule);
     assert.equal(reviseHaroRule(next,version),next);
 });
 
@@ -111,7 +114,7 @@ test('1.6 与 2.1 四档最终请求只含一份 Slot 8，角色状态与可选�
     const settings=env.getSettings();
     Object.assign(settings,{enabled:true,includeTags:'ta_zh',realtimeBuildMode:'inline',
         autoSeedProfileFromLore:false,autoJudgeRecall:false});
-    for(const [presetVersion,rule] of [[version,previous],[version,next],['2.1.0.2',stratifiedGraphRule()]]) for(const activeTier of ['4H','HE','4N','4C']) {
+    for(const [presetVersion,rule] of [[version,previous],[version,next],['2.1.0.2',stratifiedGraphRule()],['2.1.1.0',stratifiedGraphRule()]]) for(const activeTier of ['4H','HE','4N','4C']) {
         bridge.presetVersion=presetVersion;
         bridge.activeTier=activeTier;
         const allow=activeTier==='4H'||activeTier==='4C';

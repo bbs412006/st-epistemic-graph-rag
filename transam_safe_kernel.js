@@ -31,7 +31,7 @@ function patchRouting(fn) {
 function nativeGraphRequest(body) {
     if (!body || typeof body !== 'object') return false;
     /* haro-bridge v1 P10-marker */
-    const header = /^\[TRANS-AM GRAPH RAG MEMORY REQUEST\][ \t]*(?:\r?\n|$)/;
+    const header = /^\[TRANS-AM (?:GRAPH RAG|HARO) MEMORY REQUEST\][ \t]*(?:\r?\n|$)/;
     const schema = /STRUCTURED CONTINUITY ARCHIVE TASK|Extract retrospective memories|"items"\s*:\s*\[[\s\S]*?"source"\s*:\s*0[\s\S]*?"facts"/;
     const nativeText = obj => typeof obj === 'string' ? obj : Array.isArray(obj?.parts)
         ? obj.parts.map(part => typeof part === 'string' ? part : part?.text || '').join('\n') : obj?.text || '';
@@ -201,16 +201,72 @@ function patchObservedStream(fn) {
         .replace('if (run.stats.recoveredChars > 0) {', 'if (run.terminalEnded && !run.stats.error) {');
 }
 
+// 2.1.1.0 adds self-owned plugin takeover helpers. Keep /embeddings and GET /models
+// bypassed, but never allow quoted tokens in story dialogue or memory jobs to trigger
+// a hard bypass or hijack Haro request routing.
+function patchHardBypass(fn) {
+    return fn.replace(
+        "        if (rawText && (rawText.includes('SYNTHETIC_LOCAL_TEST') || rawText.includes('[[TA-COT-SLOT-CHECK]]') || rawText.includes(SELF_HEAL_SCANNER_MARKER))) {\n            return true;\n        }",
+        `        if (rawText && (rawText.includes('SYNTHETIC_LOCAL_TEST') || rawText.includes('[[TA-COT-SLOT-CHECK]]') || rawText.includes(SELF_HEAL_SCANNER_MARKER))) {
+            try {
+                const parsed = JSON.parse(rawText);
+                if (parsed && typeof parsed === 'object') {
+                    if (isTransAmUtilityRequest(parsed)) return true;
+                    if (Array.isArray(parsed.messages) && parsed.messages.some(m => normalizedMessageRole(m) === 'system' && getMsgText(m).trimStart().startsWith(SELF_HEAL_SCANNER_MARKER))) return true;
+                }
+            } catch (_) {}
+        }`
+    );
+}
+
+function patchMarkerCheck() {
+    return `    function bodyContainsMarkerText(body, marker) {
+        if (!body || !marker) return false;
+        const escaped = marker.replace(/[.*+?^$\{}()|[\\]\\\\]/g, '\\\\$&');
+        const headRx = new RegExp('^' + escaped + '[ \\t]*(?:\\r?\\n|$)');
+        const hasHead = txt => typeof txt === 'string' && headRx.test(txt.trimStart());
+        if (Array.isArray(body.messages)) {
+            for (const m of body.messages) {
+                const role = normalizedMessageRole(m);
+                if ((role === 'system' || role === 'developer') && hasHead(getMsgText(m))) return true;
+            }
+        }
+        const sysObj = body.systemInstruction || body.system_instruction;
+        if (sysObj) {
+            if (typeof sysObj === 'string' && hasHead(sysObj)) return true;
+            if (Array.isArray(sysObj.parts) && sysObj.parts.some(p => hasHead(typeof p === 'string' ? p : (p?.text || '')))) return true;
+            if (typeof sysObj.text === 'string' && hasHead(sysObj.text)) return true;
+        }
+        return false;
+    }`;
+}
+
+function patchStripHaroMarker(fn) {
+    return fn.replace(
+        '            for (const m of body.messages) {\n                if (!m) continue;',
+        "            for (const m of body.messages) {\n                if (!m) continue;\n                const role = normalizedMessageRole(m);\n                if (role !== 'system' && role !== 'developer') continue;"
+    ).replace(
+        /\n        if \(Array\.isArray\(body\.contents\)\) \{[\s\S]*?\n        \}/,
+        ''
+    );
+}
+
+const v2110Changes = {
+    isHardBypassEndpointOrBody: ['663:585f4096', patchHardBypass],
+    bodyContainsMarkerText: ['1088:c8fd8515', patchMarkerCheck],
+    stripHaroMemoryMarkerInPlace: ['2468:6844e400', patchStripHaroMarker],
+};
+
 // All routing and transport edits target the same P32 kernel. Verify each
 // affected function with its original indentation, leaving unrelated edits
 // and line endings untouched. A partial update should not signal readiness.
 const changes = {
-    isTransAmBigSummaryRequest: ['317:e7642d29', patchRouting],
+    isTransAmBigSummaryRequest: [['317:e7642d29', '306:2c3b4a13'], patchRouting],
     isTransAmGraphRagMemoryRequest: ['1650:8d060239', patchGraphRequest],
     classifyBaiBaiBookRequest: ['2789:143e16fd', fn => fn.replace(/        \/\/ v4\.6\.6[^\n]*大总结请求[^\n]*\n        if \(headText\.includes\([^\n]*\n            return 'baibai_memory';\n        \}\n/, '')],
     isTransAmUtilityRequest: ['205:4051565e', patchUtility],
     isBaiBaiBookOrExplicitBypassPluginRequest: ['1660:e129d21e', fn => fn.replace(/        if \(Array\.isArray\(body\.messages\)[^\n]*SYNTHETIC_LOCAL_TEST[^\n]*/, '        if (isTransAmUtilityRequest(body)) return true;')],
-    buildStreamTypesettingSpec: ['14643:8197a5bc', fn => fn.replace(' && !/\\[\\[TA-COT-SLOT-CHECK\\]\\]/.test(sanitizedControlText)', '')],
+    buildStreamTypesettingSpec: [['14643:8197a5bc', '16126:e9989661'], fn => fn.replace(' && !/\\[\\[TA-COT-SLOT-CHECK\\]\\]/.test(sanitizedControlText)', '')],
     handleYieldSettingsReady: ['6773:b80ab5b7', fn => fn.replace(" || t.includes('SYNTHETIC_LOCAL_TEST')", '')],
     transformStreamResponse: ['13779:5d3e4e4c', patchToolStream],
     createResilientPlainSseResponse: ['52843:3c56dce3', patchPlainStream],
@@ -227,19 +283,26 @@ const changes = {
 
 export function patchSafeKernel(source) {
     if (!source || source.includes('/* P33-haro-safe-kernel */')) return source;
+    const allSpecs = { ...changes, ...v2110Changes };
     const pattern = new RegExp('^    (?:async )?function (' + Object.keys(changes).join('|') + ')\\([^\\n]*\\) \\{[\\s\\S]*?^    \\}', 'gm');
     const matches = [...source.matchAll(pattern)];
     if (matches.length !== Object.keys(changes).length) return source;
+    const optPattern = new RegExp('^    (?:async )?function (' + Object.keys(v2110Changes).join('|') + ')\\([^\\n]*\\) \\{[\\s\\S]*?^    \\}', 'gm');
+    const optMatches = [...source.matchAll(optPattern)];
+    if (optMatches.length !== 0 && optMatches.length !== Object.keys(v2110Changes).length) return source;
     const edits = new Map();
-    for (const [fn, name] of matches) {
-        const [expected, apply] = changes[name];
+    for (const [fn, name] of [...matches, ...optMatches]) {
+        const [expected, apply] = allSpecs[name];
+        const allowed = Array.isArray(expected) ? expected : [expected];
         const lf = fn.replaceAll('\r\n', '\n');
-        const native = name === 'isTransAmGraphRagMemoryRequest' && fingerprint(lf)==='3567:6f391508';
-        if (edits.has(name) || (!native && fingerprint(lf) !== expected)) return source;
+        const sig = fingerprint(lf);
+        const native = name === 'isTransAmGraphRagMemoryRequest' && sig === '3567:6f391508';
+        if (edits.has(name) || (!native && !allowed.includes(sig))) return source;
         const replacement = native ? nativeGraphRequest.toString()
             .replace('function nativeGraphRequest(', 'function isTransAmGraphRagMemoryRequest(').replace(/^/gm, '    ') : apply(lf);
         if (replacement === lf) return source;
         edits.set(name, fn.includes('\r\n') ? replacement.replaceAll('\n', '\r\n') : replacement);
     }
-    return source.replace(pattern, (_,name) => edits.get(name));
+    const combinedPattern = new RegExp('^    (?:async )?function (' + [...edits.keys()].join('|') + ')\\([^\\n]*\\) \\{[\\s\\S]*?^    \\}', 'gm');
+    return source.replace(combinedPattern, (_, name) => edits.get(name));
 }
