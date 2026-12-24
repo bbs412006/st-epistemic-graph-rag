@@ -1,5 +1,6 @@
 import { plainPersonaName } from './persona_identity.js';
 import { listNpcThreads } from './narrative_threads.js';
+import { inferRelationPolarity, normalizeRelationPolarity } from './relation_history.js';
 export { listNpcThreads };
 
 // Author views. Never use the whole graph, private Persona notes or real names as NPC prompts.
@@ -86,15 +87,137 @@ export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {
     const relations = [];
     for (const from of [...people.keys()]) {
         if (!centerNpc && from === center) continue;
+        const ownerObj = graph.npcs.get(from);
         const edges = graph.getNpcRelationsAtFloor(from, floor ?? Infinity);
         for (const [to,r] of Object.entries(edges)) {
             const toNpc = graph.npcs.get(to);
             if (!to || to === from || to.startsWith('@user:') || (toNpc?.isProtagonist && to !== center) || graph.excludedNpcs.has(to) || graph.isNpcArchived?.(to)) continue;
             if (!people.has(to)) people.set(to,{id:to,name:plainPersonaName(to) || '待核对',kind:'unresolved'});
-            relations.push({from,to,stance:r.stance,trust:r.trust,note:r.note,updatedAtMsg:r.updatedAtMsg});
+            const rawRel = ownerObj?.relations?.[to];
+            const activeRev = rawRel?.revisions?.findLast?.(rev => rev.floor <= (floor ?? Infinity));
+            const polarity = inferRelationPolarity(r);
+            relations.push({
+                from,
+                to,
+                stance: r.stance,
+                trust: r.trust,
+                note: r.note,
+                updatedAtMsg: r.updatedAtMsg,
+                ...(r.kind && { kind: r.kind }),
+                ...(polarity && { polarity }),
+                ...(r.keyFactIds?.length && { keyFactIds: [...r.keyFactIds] }),
+                ...(activeRev?.source && { source: activeRev.source })
+            });
         }
     }
     return {chatId,centerId:center,people:[...people.values()],relations,maxFloor,asOf:floor,stamp};
+}
+
+function activeKnowledgeSet(graph, npcId, cutoff) {
+    const out = new Map();
+    if (!npcId || !graph?.npcs?.has(npcId)) return out;
+    const edges = graph.knowledgeEdges?.get(npcId);
+    if (!edges) return out;
+    for (const [factId] of edges) {
+        const fact = graph.facts?.get(factId);
+        if (!fact || fact.sourceDeleted || graph.isFactSourceDeleted?.(fact) || fact.messageId > cutoff) continue;
+        const edge = graph._evidenceAt?.(npcId, factId, cutoff);
+        if (!edge || edge.forgotten || edge.confidence === 0) continue;
+        out.set(factId, { fact, edge });
+    }
+    return out;
+}
+
+/**
+ * Inspect memory linkage and bidirectional epistemic info-gap for a pair of characters.
+ * Read-only author projection for the Relation Chart detail panel.
+ */
+export function inspectRelationPair(graph, idA, idB, asOf = null) {
+    if (!graph || !idA || !idB || idA === idB) return null;
+    const cutoff = asOf == null || asOf === '' ? Infinity : Math.max(0, Math.floor(Number(asOf) || 0));
+    const mapA = activeKnowledgeSet(graph, idA, cutoff);
+    const mapB = activeKnowledgeSet(graph, idB, cutoff);
+    const nameA = graph.npcs.get(idA)?.name || plainPersonaName(idA) || idA;
+    const nameB = graph.npcs.get(idB)?.name || plainPersonaName(idB) || idB;
+
+    const boundIds = new Set();
+    for (const [from, to] of [[idA, idB], [idB, idA]]) {
+        const rel = graph.getNpcRelationsAtFloor?.(from, cutoff)?.[to];
+        for (const fid of rel?.keyFactIds || []) boundIds.add(fid);
+        const raw = graph.npcs.get(from)?.relations?.[to];
+        for (const rev of raw?.revisions || []) {
+            if (rev.floor <= cutoff && rev.next?.evidenceFactId) boundIds.add(rev.next.evidenceFactId);
+        }
+    }
+
+    const formatRow = (factId, fact, entryA, entryB) => ({
+        factId,
+        shortId: fact.shortId || factId,
+        floor: fact.messageId,
+        content: fact.content,
+        isSecret: Boolean(fact.isSecret),
+        category: fact.category || '',
+        aKnows: Boolean(entryA),
+        bKnows: Boolean(entryB)
+    });
+
+    const keyFacts = [];
+    for (const fid of boundIds) {
+        const fact = graph.facts?.get(fid);
+        if (!fact || fact.sourceDeleted || graph.isFactSourceDeleted?.(fact) || fact.messageId > cutoff) continue;
+        const eA = mapA.get(fid), eB = mapB.get(fid);
+        if (!eA && !eB) continue;
+        keyFacts.push(formatRow(fid, fact, eA, eB));
+    }
+    keyFacts.sort((x, y) => (y.floor - x.floor) || String(y.factId).localeCompare(String(x.factId)));
+
+    const sharedAll = [];
+    const aOnlyAll = [];
+    const bOnlyAll = [];
+    const mentionsEither = f => {
+        const c = String(f?.content || '');
+        return c.includes(nameA) || c.includes(nameB) || c.includes(idA) || c.includes(idB);
+    };
+
+    for (const [fid, eA] of mapA) {
+        const eB = mapB.get(fid);
+        if (eB) {
+            sharedAll.push({ row: formatRow(fid, eA.fact, eA, eB), rel: mentionsEither(eA.fact) || boundIds.has(fid) });
+        } else {
+            aOnlyAll.push({ row: formatRow(fid, eA.fact, eA, null), rel: Boolean(eA.fact.isSecret) || mentionsEither(eA.fact) });
+        }
+    }
+    for (const [fid, eB] of mapB) {
+        if (!mapA.has(fid)) {
+            bOnlyAll.push({ row: formatRow(fid, eB.fact, null, eB), rel: Boolean(eB.fact.isSecret) || mentionsEither(eB.fact) });
+        }
+    }
+
+    const rankRows = arr => arr
+        .sort((x, y) => Number(y.rel) - Number(x.rel) || Number(y.row.isSecret) - Number(x.row.isSecret) || (y.row.floor - x.row.floor))
+        .map(x => x.row);
+
+    const sharedRanked = rankRows(sharedAll);
+    const aOnlyRanked = rankRows(aOnlyAll);
+    const bOnlyRanked = rankRows(bOnlyAll);
+
+    return {
+        idA,
+        idB,
+        nameA,
+        nameB,
+        keyFacts: keyFacts.slice(0, 5),
+        sharedTotal: sharedRanked.length,
+        sharedFacts: sharedRanked.slice(0, 4),
+        infoGap: {
+            aOnlyCount: aOnlyRanked.length,
+            aOnlySecretCount: aOnlyRanked.filter(r => r.isSecret).length,
+            aOnlySamples: aOnlyRanked.slice(0, 2),
+            bOnlyCount: bOnlyRanked.length,
+            bOnlySecretCount: bOnlyRanked.filter(r => r.isSecret).length,
+            bOnlySamples: bOnlyRanked.slice(0, 2)
+        }
+    };
 }
 
 // The model may suggest a change, but only the player's own explicit statement is evidence.
@@ -102,6 +225,7 @@ export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {
 export function explicitUserAttitude(rel, target, persona, userText) {
     const evidence = typeof rel.evidence === 'string' ? rel.evidence.trim() : '';
     const stance = typeof rel.stance === 'string' ? rel.stance.trim() : '';
+    const kind = typeof rel.kind === 'string' ? rel.kind.trim().slice(0, 24) : '';
     if (!evidence || evidence.length > 140 || !stance || stance.length > 48 ||
         !target || !evidence.includes(target) || !evidence.includes(stance) || !userText) return null;
     if (!userText.includes(evidence) || /[？?<>]/.test(evidence)) return null;
@@ -121,5 +245,11 @@ export function explicitUserAttitude(rel, target, persona, userText) {
     const lead = statement.slice(0,statement.indexOf(stance));
     if (!((prefix.test(lead) && (suffix===target || suffix===target+'了')) ||
         (lead.startsWith('对'+target) && prefix.test(lead.slice(1+target.length)) && !suffix))) return null;
-    return {stance,note:evidence};
+    const pol = normalizeRelationPolarity(rel.polarity) || inferRelationPolarity({ kind, stance });
+    return {
+        stance,
+        note: evidence,
+        ...(kind && !/[<>]/.test(kind) && { kind }),
+        ...(pol && { polarity: pol })
+    };
 }

@@ -6,6 +6,7 @@
 import { icon } from './ui_art.js';
 import { marks, glyph, medal, backdrop } from './relation_art.js';
 import { captionY, layout, pageSize, route } from './relation_geometry.js';
+import { inferRelationPolarity } from './relation_history.js';
 
 const charts = new WeakMap();
 let chartId = 0;
@@ -16,13 +17,15 @@ const button = (action, content, label, attrs = '') =>
     `<button type="button" data-rc="${action}" aria-label="${esc(label)}" title="${esc(label)}" ${attrs}>${content}</button>`;
 const pairAttrs = (a, b) => `data-from="${esc(a)}" data-to="${esc(b)}"`;
 const personAttrs = id => `data-id="${esc(id)}"`;
+const edgePolarity = r => (r && (r.polarity || inferRelationPolarity(r))) || 'neutral';
+const SOURCE_LABELS = Object.freeze({ lorebook: '世界书', story: '剧情', manual: '手动' });
 
 function model(data) {
-    const center = String(data.centerId ?? '');
+    const dataCenter = String(data.centerId ?? '');
     const people = new Map();
     for (const person of data.people || []) {
         const id = String(person.id ?? '');
-        if (id && (person.kind !== 'persona' || id === center)) {
+        if (id && (person.kind !== 'persona' || id === dataCenter)) {
             people.set(id, { id, name: String(person.name || id), pending: person.kind === 'unresolved' });
         }
     }
@@ -54,32 +57,55 @@ function model(data) {
     for (const [id, ids] of adjacent) {
         if (ids.size > 1) adjacent.set(id, new Set([...ids].sort((a,b) => rank.get(a) - rank.get(b))));
     }
-    const seen = new Set();
-    const parent = new Map();
-    function visit(start) {
-        if (!adjacent.has(start)) return [];
-        const list = [start];
-        seen.add(start);
-        for (const id of list) {
-            for (const next of adjacent.get(id)) {
-                if (seen.has(next)) continue;
-                seen.add(next);
-                parent.set(next,id);
-                list.push(next);
+    const buildTree = (rootCenter) => {
+        const seen = new Set();
+        const parent = new Map();
+        function visit(start) {
+            if (!adjacent.has(start)) return [];
+            const list = [start];
+            seen.add(start);
+            for (const id of list) {
+                for (const next of adjacent.get(id)) {
+                    if (seen.has(next)) continue;
+                    seen.add(next);
+                    parent.set(next,id);
+                    list.push(next);
+                }
             }
+            return list;
         }
-        return list;
+        const group = visit(rootCenter);
+        const islands = [];
+        for (const [id,person] of people) {
+            if (!seen.has(id) && !person.pending) islands.push(visit(id));
+        }
+        return { group, parent, islands };
+    };
+    let center = dataCenter;
+    let promoted = false;
+    let { group, parent, islands } = buildTree(center);
+    // Smart promotion: when the protagonist currently has 0 edges but NPCs
+    // have an active relation cluster, promote the largest NPC cluster to the
+    // main constellation plot instead of leaving it nearly empty.
+    if (group.length <= 1 && islands.some(g => g.length >= 2)) {
+        const bestIsland = [...islands]
+            .filter(g => g.length >= 2)
+            .sort((a, b) => b.length - a.length)[0];
+        if (bestIsland?.length >= 2) {
+            const hub = [...bestIsland].sort((a, b) =>
+                (adjacent.get(b)?.size || 0) - (adjacent.get(a)?.size || 0) ||
+                (rank.get(a) - rank.get(b))
+            )[0];
+            center = hub;
+            promoted = true;
+            ({ group, parent, islands } = buildTree(center));
+        }
     }
-    const group = visit(center);
     const linked = new Set(group);
-    const islands = [];
-    for (const [id,person] of people) {
-        if (!seen.has(id) && !person.pending) islands.push(visit(id));
-    }
     const edge = (a,b) => edges.get(a)?.get(b);
     const name = id => people.get(id)?.name || '';
     const captions = chartCaptions(group, name);
-    return { center, people, adjacent, parent, edge, name, captions, group, linked, islands, pending, links };
+    return { dataCenter, center, promoted, people, adjacent, parent, edge, name, captions, group, linked, islands, pending, links };
 }
 
 // Keep the full spelling in the accessible title, lookup and inspector.
@@ -153,9 +179,9 @@ function node(uid, m, id, point, mark, selected, indirect) {
     </g>`;
 }
 
-function arc(a, b, coords, mark, label) {
+function arc(a, b, coords, mark, label, polarity = 'neutral') {
     const { d, end, angle } = coords;
-    return `<g class="egm-rc-arc" data-star="${mark}" data-rc="edge" ${pairAttrs(a,b)} role="button" tabindex="0" aria-label="${esc(label)}">
+    return `<g class="egm-rc-arc" data-star="${mark}" data-polarity="${esc(polarity)}" data-rc="edge" ${pairAttrs(a,b)} role="button" tabindex="0" aria-label="${esc(label)}">
         <title>${esc(label)}</title>
         <path class="egm-rc-hit" d="${d}" stroke="transparent" stroke-width="14" fill="none"/>
         <path class="egm-rc-wire" d="${d}" pathLength="1"/>
@@ -168,8 +194,10 @@ function arc(a, b, coords, mark, label) {
 function highlight(el, coords, stance, outgoing) {
     const { d, title }=coords;
     const layers=[[5,.105,.14],[2.4,.072,.5],[1.6,.028,1]];
-    const text=stance && title && Array.from(stance).length<=2 ? `<g transform="translate(${title})">
-        <rect x="-18" y="-9" width="36" height="18" rx="5.5"/>
+    const len = stance ? Array.from(stance).length : 0;
+    const boxW = len <= 2 ? 36 : len === 3 ? 48 : 60;
+    const text=stance && title && len>=1 && len<=4 ? `<g transform="translate(${title})">
+        <rect x="${-boxW/2}" y="-9" width="${boxW}" height="18" rx="5.5"/>
         <text class="egm-rc-callout" y="4.15">${esc(stance)}</text></g>`:'';
     const light=el.ownerDocument.createElementNS(SVG,'g');
     light.setAttribute('class','egm-rc-highlight');
@@ -180,13 +208,19 @@ function highlight(el, coords, stance, outgoing) {
 
 function record(m, a, b, editable, mark) {
     const r=m.edge(a,b), pair=`${m.name(a)} → ${m.name(b)}`;
-    const canEdit=editable && !(a===m.center && a==='玩家') && !m.people.get(a).pending && (r || !m.people.get(b).pending);
+    const canEdit=editable && !(a===m.dataCenter && a==='玩家') && !m.people.get(a).pending && (r || !m.people.get(b).pending);
     const edit=canEdit ? button('edit',icon(r?'edit':'plus'),(r?'编辑':'添加')+pair,pairAttrs(a,b)):'';
-    const floor=Number.isInteger(r?.updatedAtMsg) ? `第 ${r.updatedAtMsg} 楼` : '';
+    const srcTag=r?.source==='lorebook' ? SOURCE_LABELS.lorebook : '';
+    const floorPart=Number.isInteger(r?.updatedAtMsg) ? `第 ${r.updatedAtMsg} 楼` : '';
+    const floor=[srcTag,floorPart].filter(Boolean).join(' · ');
     const caption=`<span class="egm-rc-direction"><b>${esc(m.name(a))}</b> ${icon('forward')} <b>${esc(m.name(b))}</b></span>`;
-    const state=r?`<span class="egm-rc-stance">${esc(r.stance||'未填态度')}</span>`:'<small>暂无记录</small>';
-    return `<div class="egm-rc-record" data-star="${mark}" ${pairAttrs(a,b)}>
-      <div class="egm-rc-row">${medal(mark)}${caption}${state}<small class="egm-rc-floor">${floor}</small>${edit}</div>
+    const pol=r ? edgePolarity(r) : '';
+    const kindBadge=r?.kind ? `<span class="egm-rc-kind" data-polarity="${esc(pol)}">${esc(r.kind)}</span>` : '';
+    const state=r
+        ? (r.stance || !r.kind ? `<span class="egm-rc-stance">${esc(r.stance||'未填态度')}</span>` : '')
+        : '<small>暂无记录</small>';
+    return `<div class="egm-rc-record" data-star="${mark}"${pol ? ` data-polarity="${esc(pol)}"` : ''} ${pairAttrs(a,b)}>
+      <div class="egm-rc-row">${medal(mark)}${caption}${kindBadge}${state}<small class="egm-rc-floor">${esc(floor)}</small>${edit}</div>
       ${r?`<p>${r.trust?`<span>信任${esc(r.trust)}</span>`:''}${esc(r.note || '')}</p>`:''}
     </div>`;
 }
@@ -439,6 +473,9 @@ class Chart {
             case 'profile':
                 if (this.asOf===null) this.actions.onProfile?.(id);
                 return;
+            case 'filterMatrix':
+                if (from && to) this.actions.onFilterMatrix?.(from, to, this.asOf);
+                return;
             case 'compare':
             case 'edge':
             case 'choose':
@@ -465,7 +502,9 @@ class Chart {
     updateBar() {
         const m=this.m;
         const direct=m.adjacent.get(m.center).size;
-        const count=`直接 ${direct}  ·  间接 ${m.group.length-direct-1}`;
+        const count=m.promoted
+            ? `核心 ${m.name(m.center)} · 直接 ${direct} · 间接 ${m.group.length-direct-1}`
+            : `直接 ${direct}  ·  间接 ${m.group.length-direct-1}`;
         if (this.q('count').textContent!==count) this.q('count').textContent=count;
         const history=this.control('history');
         const value=String(this.asOf);
@@ -485,7 +524,7 @@ class Chart {
         const m=this.m;
         const [a=m.center,b]=this.selection;
         const name=esc(m.name(a)), unlocked=this.asOf===null;
-        const known=!m.people.get(a).pending && !(a===m.center && a==='玩家');
+        const known=!m.people.get(a).pending && !(a===m.dataCenter && a==='玩家');
         const profile=unlocked && known && this.actions.onProfile
             ? button('profile',name+'的档案'+icon('right'),m.name(a)+'的档案',personAttrs(a)):'';
         const editable=unlocked && typeof this.actions.onEdit==='function';
@@ -505,6 +544,54 @@ class Chart {
         const more = other.length ? button('more','其他关系 · '+other.length+icon('down'),'查看'+m.name(a)+'的其他关系',
             `class="egm-rc-more" aria-expanded="${this.moreOpen}"`) : '';
         const actions = more || add || compare ? `<div class="egm-rc-actions">${more}${compare}${add}</div>` : '';
+
+        // Pair memory linkage & epistemic info-gap summary card
+        let linkage = '';
+        if (!m.people.get(a)?.pending && !m.people.get(b)?.pending &&
+            !(a===m.dataCenter && a==='玩家') && !(b===m.dataCenter && b==='玩家') &&
+            typeof this.actions.onInspectPair === 'function') {
+            const info = this.actions.onInspectPair(a, b, this.asOf);
+            if (info) {
+                const gap = info.infoGap || {};
+                const hasAnyData = (info.keyFacts?.length || 0) > 0 || (info.sharedTotal || 0) > 0 ||
+                    (gap.aOnlyCount || 0) > 0 || (gap.bOnlyCount || 0) > 0;
+                const jumpBtn = typeof this.actions.onFilterMatrix === 'function'
+                    ? button('filterMatrix', '在记忆矩阵中查看两人记忆', `在记忆矩阵中筛选 ${info.nameA} 与 ${info.nameB} 的记忆`, `class="egm-rc-filter-btn" ${pairAttrs(a, b)}`)
+                    : '';
+                if (hasAnyData || jumpBtn) {
+                    const fmtFact = (f) => `<div class="egm-rc-mem-item"><span class="egm-rc-mem-id">${esc(f.shortId || f.factId)}${Number.isInteger(f.messageId) ? `·#${f.messageId}` : ''}</span>${f.isSecret ? '🔒 ' : ''}${esc(String(f.content || '').slice(0, 80))}</div>`;
+                    const pills = [
+                        `<span class="egm-rc-gap-pill">共知 ${info.sharedTotal || 0} 条</span>`,
+                        `<span class="egm-rc-gap-pill${gap.aOnlySecretCount ? ' is-secret' : ''}">${esc(info.nameA)} 独知 ${gap.aOnlyCount || 0} 条${gap.aOnlySecretCount ? `（${gap.aOnlySecretCount}秘密）` : ''}</span>`,
+                        `<span class="egm-rc-gap-pill${gap.bOnlySecretCount ? ' is-secret' : ''}">${esc(info.nameB)} 独知 ${gap.bOnlyCount || 0} 条${gap.bOnlySecretCount ? `（${gap.bOnlySecretCount}秘密）` : ''}</span>`
+                    ].join('');
+                    const keySection = info.keyFacts?.length
+                        ? `<div class="egm-rc-mem-group"><div class="egm-rc-mem-label">关系关键依据</div>${info.keyFacts.slice(0, 3).map(fmtFact).join('')}</div>`
+                        : '';
+                    const sharedSection = info.sharedFacts?.length
+                        ? `<div class="egm-rc-mem-group"><div class="egm-rc-mem-label">近期共知记忆</div>${info.sharedFacts.slice(0, 2).map(fmtFact).join('')}</div>`
+                        : '';
+                    const gapSamples = [];
+                    if (gap.aOnlySamples?.length) {
+                        const s = gap.aOnlySamples[0];
+                        gapSamples.push(`<div class="egm-rc-mem-item"><span class="egm-rc-mem-id">仅${esc(info.nameA)}知</span>${s.isSecret ? '🔒 ' : ''}${esc(String(s.content || '').slice(0, 72))}</div>`);
+                    }
+                    if (gap.bOnlySamples?.length) {
+                        const s = gap.bOnlySamples[0];
+                        gapSamples.push(`<div class="egm-rc-mem-item"><span class="egm-rc-mem-id">仅${esc(info.nameB)}知</span>${s.isSecret ? '🔒 ' : ''}${esc(String(s.content || '').slice(0, 72))}</div>`);
+                    }
+                    const gapSection = gapSamples.length
+                        ? `<div class="egm-rc-mem-group"><div class="egm-rc-mem-label">信息差速览</div>${gapSamples.join('')}</div>`
+                        : '';
+                    linkage = `<div class="egm-rc-linkage" ${pairAttrs(a, b)}>
+                        <div class="egm-rc-linkage-head"><span class="egm-rc-linkage-title">记忆联动与信息差</span>${jumpBtn}</div>
+                        <div class="egm-rc-gap-bar">${pills}</div>
+                        ${keySection}${sharedSection}${gapSection}
+                    </div>`;
+                }
+            }
+        }
+
         // Defer building the rest of the roster until explicitly expanded.
         let extra='';
         if (this.moreOpen && other.length) {
@@ -515,7 +602,7 @@ class Chart {
             }
             extra=`<div class="egm-rc-list">${rows.join('')}</div>`;
         }
-        return heading+`<div class="egm-rc-list">${pair.join('')}</div>`+actions+extra;
+        return heading+`<div class="egm-rc-list">${pair.join('')}</div>`+actions+linkage+extra;
     }
 
     showDetails() {
@@ -664,22 +751,25 @@ class Chart {
             const coords=previous && both===previous.both && positions===this.positions
                 ? previous.coords : route(a,b,both,positions);
             const lit=selected.includes(a) && selected.includes(b);
-            const stance=m.edge(a,b).stance;
-            const label=m.name(a)+' 对 '+m.name(b)+(stance?' · '+stance:'');
+            const edgeObj=m.edge(a,b);
+            const callout=edgeObj.stance || edgeObj.kind || '';
+            const pol=edgePolarity(edgeObj);
+            const desc=[edgeObj.kind, edgeObj.stance].filter((v,i,arr)=>v && arr.indexOf(v)===i).join(' · ');
+            const label=m.name(a)+' 对 '+m.name(b)+(desc?' · '+desc:'');
             let el=previous?.el;
-            if (!previous || previous.coords!==coords || previous.label!==label) {
+            if (!previous || previous.coords!==coords || previous.label!==label || previous.pol!==pol) {
                 el?.remove();
-                fragment.innerHTML=arc(a,b,coords,this.marks.get(a),label);
+                fragment.innerHTML=arc(a,b,coords,this.marks.get(a),label,pol);
                 el=fragment.firstElementChild;
                 wires.append(el);
             }
             if (lit!==el.classList.contains('is-lit')) {
                 el.classList.toggle('is-lit',lit);
-                if (lit) highlight(el,coords,stance,selected[0]===a);
+                if (lit) highlight(el,coords,callout,selected[0]===a);
                 else el.querySelector('.egm-rc-highlight')?.remove();
             }
             if (lit) foreground.push(el);
-            newEdges.set(key,{el,coords,both,label});
+            newEdges.set(key,{el,coords,both,label,pol});
         }
         for (const [key,edge] of this.edges) if (!newEdges.has(key)) edge.el.remove();
         // Keep labels above crossing paths without moving an active
@@ -697,7 +787,7 @@ class Chart {
 export function renderRelationChart(root, data, actions={}) {
     if (!root || !data) return;
     let chart=charts.get(root);
-    if (chart && (chart.chatId!==data.chatId || chart.m.center!==String(data.centerId??'') || chart.el.parentElement!==root)) {
+    if (chart && (chart.chatId!==data.chatId || chart.m.dataCenter!==String(data.centerId??'') || chart.el.parentElement!==root)) {
         destroyRelationChart(root);
         chart=null;
     }

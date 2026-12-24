@@ -3,6 +3,7 @@
 import {splitBalancedSentences} from './graph_primitives.js';
 import {findQuoteSpan, normalizeQuoteText} from './quote_match.js';
 import {isDisguise} from './character_identity.js';
+import {inferRelationPolarity, normalizeRelationPolarity} from './relation_history.js';
 
 const text = value => typeof value === 'string' ? value.trim() : '';
 const clean = value => normalizeQuoteText(value).replace(/[.!]+$/u, '');
@@ -11,13 +12,22 @@ const prefix = /^(?:(?:现在|依旧|已经|再次|仍然|仍|终于|开始|渐�
 const reject = /[?<>"'“”「」『』]|倘若|如果|即使|假如|假设|要是|或许|似乎|可能|也许|未必|以为|假装|假意|佯装|演戏|装作|据说|听说|据传|传言|传闻|声称|口头|只是说|骗|被迫|开玩笑|否认|梦见|想象|从前|曾经|回忆|原本|过去|当年|其实不|并非|并不是|实际上|只是表面|未曾|压根没|谎称|转述|转告|听闻|转达|要求|希望|猜测|谎言|假话|撒谎|敷衍|反话|复述|威胁/u;
 const trust = /^(?:很高|极高|较高|偏高|高|很低|极低|较低|偏低|低|中|中等|一般|有限|不足|尚可|增强|增加|降低|下降|上升|不变|提升|有所下降|有所提升|完全丧失|荡然无存)$/u;
 
+// Broad natural-prose signals covering both stable bonds and dynamic attitudes/tension.
+const NATURAL_HARD_REJECT_RE = /倘若|如果|即使|假如|假设|要是|或许|未必|假装|假意|佯装|演戏|装作|据说|听说|据传|传言|传闻|只是说|骗[他她你我人]|开玩笑|否认|梦见|想象|其实不|并非|并不是|只是表面|压根没|谎称|转述|转告|听闻|转达|猜测|谎言|假话|撒谎|敷衍|反话|复述|是假的/u;
+const RELATIONAL_SIGNAL_RE = /师父|师尊|师徒|徒弟|弟子|同门|师兄|师姐|师弟|师妹|主仆|旧主|主人|属下|部下|上司|下属|搭档|同伴|伙伴|同盟|盟友|战友|仇敌|宿敌|死敌|敌人|对手|情敌|冤家|旧识|故人|故交|挚友|好友|闺蜜|兄弟|姐妹|兄妹|姐弟|父子|父女|母子|母女|夫妻|道侣|未婚[夫妻]|恋人|情人|旧爱|前任|恩人|救命之恩|债主|报恩|养大|抚养|结盟|联手|合作|效忠|追随|庇护|保护|照顾|收留|囚禁|软禁|挟制|控制|利用|背叛|出卖|决裂|绝交|断交|和解|冰释|订婚|婚约|退婚|成亲|拜师|逐出师门|信任|信赖|信得过|信服|依赖|依恋|亲近|温柔|宠溺|纵容|偏爱|护短|心疼|怜惜|动容|心动|倾心|爱慕|迷恋|痴迷|深爱|爱上|喜欢|在乎|在意|关心|牵挂|思念|敬重|尊敬|敬佩|崇拜|仰慕|敬畏|感激|感谢|感恩|愧疚|亏欠|怜悯|同情|欣赏|认可|认同|好奇|玩味|戏谑|暧昧|撩拨|占有欲|执念|偏执|醋意|吃醋|嫉妒|忌惮|戒备|警惕|警觉|提防|防备|怀疑|猜忌|多疑|疑虑|冷淡|疏远|疏离|嫌弃|轻蔑|鄙夷|不屑|嘲讽|冷笑|讥讽|恼怒|愤怒|憎恨|怨恨|怨毒|痛恨|敌视|杀意|仇恨|仇怨|恨意|厌恶|讨厌|反感|失望|寒心|畏惧|惧怕|恐惧|害怕|屈服|妥协|讨饶|讨好|顺从|违抗|反抗|挑衅|威胁|强迫|羞辱|报复|清算|算账|旧账|纠缠|纠葛|托付|信任度|好感|怨念|仇|爱|恨/u;
+const POSSESSIVE_OTHER_RE = /^的(?:哥哥|姐姐|弟弟|妹妹|父亲|母亲|爸爸|妈妈|儿子|女儿|丈夫|妻子|师父|师尊|师兄|师姐|师弟|师妹|徒弟|弟子|朋友|同伴|部下|手下|属下|上司|下属|家人|亲人|管家|侍女|随从|主子|兄长|故友|同门|未婚[夫妻]|恋人|道侣|盟友|搭档)/u;
+const NEGATION_RE = /(?:并不|不再|并未|未曾|绝不|毫不|不|没(?:有)?)(?:再|太|算|会|能)?$/u;
+const POSITIVE_STANCE_RE = /^(?:信任|信赖|信得过|信服|相信|喜欢|爱慕|爱上|敬重|尊重|感激|感谢|欣赏|亲近|友好|友善|认同|依赖|满意)$/u;
+
 // A generic title or a shared nickname cannot identify either endpoint.
 export function relationLabels(graph,id) {
     const npc=graph.npcs.get(id);
     const name=npc?.name;
     const labels=[...new Set([name,id,...(graph.getUniqueAliasesForNpc(id)||[])])]
         .filter(n=>text(n) && graph.resolveNpcId(n)===id && (!graph.isContextualAlias(n) || (n===id && isDisguise(n))));
-    if (graph.isProtagonistId?.(id) && !labels.includes('你')) labels.push('你');
+    if (graph.isProtagonistId?.(id)) {
+        if (!labels.includes('你')) labels.push('你');
+    }
     return labels;
 }
 
@@ -78,6 +88,10 @@ function clauseChanges({line,normalized}, rel, owners, targets) {
         if (!evidence) continue;
         const note = text(rel.note);
         if (note && note.length<=140 && evidence.includes(note) && clean(note)===clause) patch.note=note;
+        const kind = text(rel.kind);
+        if (kind && kind.length<=24 && !/[<>\r\n]/u.test(kind) && evidence.includes(kind)) patch.kind = kind;
+        const pol = normalizeRelationPolarity(rel.polarity);
+        if (pol) patch.polarity = pol;
         changes.push({patch,evidence});
     }
     return changes;
@@ -106,4 +120,209 @@ export function verifiedAttitude(lines, rel, owners, targets) {
         result=changes;
     }
     return result;
+}
+
+function findLabelPositions(haystack, labels) {
+    const hits = [];
+    for (const lbl of labels) {
+        if (!lbl) continue;
+        for (let pos = haystack.indexOf(lbl); pos >= 0; pos = haystack.indexOf(lbl, pos + lbl.length)) {
+            if (lbl === '你' && haystack[pos + 1] === '们') continue;
+            if (/^[a-z0-9_]+$/i.test(lbl) && (/[\p{L}\p{N}_]/u.test(haystack[pos - 1] || '') || /[\p{L}\p{N}_]/u.test(haystack[pos + lbl.length] || ''))) continue;
+            hits.push({ label: lbl, start: pos, end: pos + lbl.length });
+        }
+    }
+    hits.sort((a, b) => a.start - b.start);
+    return hits;
+}
+
+function hasDirectTargetMention(haystack, targets, prose = '', matchStart = 0) {
+    const hits = findLabelPositions(haystack, targets);
+    if (!hits.length) return false;
+    return hits.some(h => {
+        const tail = prose ? prose.slice(matchStart + h.end, matchStart + h.end + 10) : haystack.slice(h.end, h.end + 10);
+        return !POSSESSIVE_OTHER_RE.test(tail);
+    });
+}
+
+function isThirdPartyAttributed(sentence, quoteStartInSentence, owners) {
+    const lead = sentence.slice(0, Math.max(0, quoteStartInSentence)).trim();
+    const fullCheck = (lead || sentence).trim();
+    const frameRe = /(?:据)?([\p{L}\p{N}·]{1,20}?)(?:以为|觉得|推断|认为|猜想|推测|听说|转述|声称|宣称|说(?:道)?|表示|称|笑道|冷笑道|低声道|问道)[：:，,、\s]*[“「『"]?/gu;
+    let m;
+    while ((m = frameRe.exec(fullCheck)) !== null) {
+        const speaker = m[1];
+        if (!speaker) continue;
+        if (owners.some(o => o === speaker || speaker.startsWith(o) || speaker.endsWith(o))) continue;
+        // Reject when a third party frames the quoted sentence or precedes the quote.
+        if (m.index <= quoteStartInSentence + 4) return true;
+    }
+    return false;
+}
+
+function isReversedDirectionOnly(quote, owners, targets) {
+    const norm = clean(quote);
+    const clauses = norm.split(/[,;]/u).filter(Boolean);
+    const ownerNorms = owners.map(clean).filter(Boolean);
+    const targetNorms = targets.map(clean).filter(Boolean);
+    let sawOwnerForward = false;
+    let sawTargetReverse = false;
+    for (const c of clauses) {
+        const oHits = findLabelPositions(c, ownerNorms);
+        const tHits = findLabelPositions(c, targetNorms);
+        if (!oHits.length || !tHits.length) continue;
+        if (oHits[0].start < tHits[0].start) {
+            // Check passive ("被") or reverse ("陆离信任沈星" has tHits first)
+            const between = c.slice(oHits[0].end, tHits[0].start);
+            if (!/^被/u.test(between)) sawOwnerForward = true;
+        } else if (tHits[0].start < oHits[0].start) {
+            const between = c.slice(tHits[0].end, oHits[0].start);
+            if (RELATIONAL_SIGNAL_RE.test(between) && !/^被/u.test(between)) sawTargetReverse = true;
+            else sawOwnerForward = true;
+        }
+    }
+    return sawTargetReverse && !sawOwnerForward;
+}
+
+function hasPolarityContradiction(quote, stance) {
+    if (!stance || !POSITIVE_STANCE_RE.test(stance)) return false;
+    const normQuote = clean(quote);
+    const normStance = clean(stance);
+    const idx = normQuote.indexOf(normStance);
+    if (idx < 0) return false;
+    const before = normQuote.slice(Math.max(0, idx - 8), idx);
+    return NEGATION_RE.test(before);
+}
+
+function extractHanBigrams(str) {
+    const out = new Set();
+    for (const [run] of String(str || '').matchAll(/\p{Script=Han}{2,}/gu)) {
+        if (run.length === 2) out.add(run);
+        else {
+            for (let i = 0; i + 2 <= run.length; i++) out.add(run.slice(i, i + 2));
+        }
+    }
+    return out;
+}
+
+function safeRelationNote(note, matchedQuote, fullProse, causeContent = '', otherNpcNames = []) {
+    if (!note || note.length > 140 || /[<>\r\n]/u.test(note)) return '';
+    const allowed = `${matchedQuote || ''}\n${causeContent || ''}`;
+    // Never leak another registered NPC not mentioned in the relation quote or its cause fact.
+    for (const other of otherNpcNames) {
+        if (other && other.length >= 2 && note.includes(other) && !allowed.includes(other)) return '';
+    }
+    // Never copy details exclusively from other sentences of the prose (prevents cross-clause secret leaks).
+    const span = matchedQuote && fullProse ? findQuoteSpan(fullProse, matchedQuote) : null;
+    if (span) {
+        const outside = fullProse.slice(0, span.start) + '\n' + fullProse.slice(span.start + span.matched.length);
+        const allowedBigrams = extractHanBigrams(allowed);
+        const outsideBigrams = extractHanBigrams(outside);
+        let foreignHits = 0;
+        for (const bg of extractHanBigrams(note)) {
+            if (!allowedBigrams.has(bg) && outsideBigrams.has(bg)) foreignHits++;
+            if (foreignHits >= 2) return '';
+        }
+    }
+    return note;
+}
+
+function enclosingSentence(prose, start, length) {
+    let paraStart = start;
+    while (paraStart > 0 && prose[paraStart - 1] !== '\n') paraStart--;
+    const prefix = prose.slice(paraStart, start);
+    let insideQuoteStart = -1;
+    for (const [open, close] of [['“', '”'], ['「', '」'], ['『', '』']]) {
+        const lastOpen = prefix.lastIndexOf(open);
+        const lastClose = prefix.lastIndexOf(close);
+        if (lastOpen > lastClose) {
+            const absOpen = paraStart + lastOpen;
+            if (insideQuoteStart < 0 || absOpen < insideQuoteStart) insideQuoteStart = absOpen;
+        }
+    }
+    if (((prefix.match(/"/g) || []).length % 2) === 1) {
+        const absOpen = paraStart + prefix.lastIndexOf('"');
+        if (insideQuoteStart < 0 || absOpen < insideQuoteStart) insideQuoteStart = absOpen;
+    }
+    let left = insideQuoteStart >= 0 ? insideQuoteStart : start;
+    while (left > paraStart && !/[。！？!?;\n]/u.test(prose[left - 1])) left--;
+    let right = start + length;
+    while (right < prose.length && !/[。！？!?;\n]/u.test(prose[right])) right++;
+    if (right < prose.length && /[。！？!?;]/u.test(prose[right])) right++;
+    return { text: prose.slice(left, right).trim(), offset: start - left };
+}
+
+/**
+ * Unified relation claim verifier:
+ * 1) Path A: strict clause/self-report match (100% backward-compatible with legacy & no-evidence rows)
+ * 2) Path B: grounded natural-prose anchor verification (requires explicit quote in prose,
+ *    both parties grounded, relational/bond/attitude cue or verified relation fact, zero redlines,
+ *    and anti-secret-leak note check).
+ */
+export function verifyRelationClaimDetailed(prose, lines, rel, owners, targets, { cause = null, otherNpcNames = [] } = {}) {
+    const strict = verifiedAttitude(lines, rel, owners, targets);
+    if (strict?.length) return { ok: true, changes: strict, mode: 'strict', reason: '' };
+
+    const quote = text(rel.evidence ?? rel.quote);
+    if (!quote) return { ok: false, changes: null, reason: '缺少可核验的关系原文依据' };
+    if (quote.length > 240 || /[<>\r\n]/u.test(quote)) return { ok: false, changes: null, reason: '关系引文格式无效' };
+    if (rel.quote != null && rel.evidence != null && clean(text(rel.quote)) !== clean(quote)) {
+        return { ok: false, changes: null, reason: '关系引文字段不一致' };
+    }
+    const span = findQuoteSpan(prose, quote);
+    if (!span) return { ok: false, changes: null, reason: '本段正文未找到关系引文' };
+
+    const matched = span.matched.trim();
+    const { text: sentence, offset } = enclosingSentence(prose, span.start, span.matched.length);
+    if (/[?？]/u.test(matched) || (/[?？]/u.test(sentence) && sentence.length <= matched.length + 18)) {
+        return { ok: false, changes: null, reason: '疑问语境不能确立关系变化' };
+    }
+    if (NATURAL_HARD_REJECT_RE.test(matched) || NATURAL_HARD_REJECT_RE.test(sentence)) {
+        return { ok: false, changes: null, reason: '假设、伪装或转述语境不能确立关系' };
+    }
+    if (isThirdPartyAttributed(sentence, offset, owners)) {
+        return { ok: false, changes: null, reason: '他人转述或揣测不能代表本人态度' };
+    }
+
+    const ownerHits = findLabelPositions(matched, owners);
+    const ownerInSentence = ownerHits.length > 0 || findLabelPositions(sentence, owners).some(h => h.start <= offset + matched.length);
+    if (!ownerInSentence) return { ok: false, changes: null, reason: '关系引文未包含持有态度的一方' };
+    const matchStart = span.start + (span.matched.length - span.matched.trimStart().length);
+    if (!hasDirectTargetMention(matched, targets, prose, matchStart)) return { ok: false, changes: null, reason: '关系引文未直接指向目标角色' };
+
+    if (isReversedDirectionOnly(matched, owners, targets)) {
+        return { ok: false, changes: null, reason: '正文态度方向与申报方向相反' };
+    }
+
+    const kindVal = text(rel.kind).slice(0, 24);
+    const stanceVal = text(rel.stance).slice(0, 48);
+    const trustVal = text(rel.trust).slice(0, 48);
+    const rawNote = text(rel.note).slice(0, 140);
+    if (!kindVal && !stanceVal && !trustVal && !rawNote) {
+        return { ok: false, changes: null, reason: '关系变更内容为空' };
+    }
+    if (/[<>\r\n]/u.test(kindVal) || /[<>\r\n]/u.test(stanceVal) || /[<>\r\n]/u.test(trustVal)) {
+        return { ok: false, changes: null, reason: '关系字段包含非法字符' };
+    }
+    if (hasPolarityContradiction(matched, stanceVal)) {
+        return { ok: false, changes: null, reason: '申报态度与正文否定极性冲突' };
+    }
+
+    const hasVerifiedRelationFact = Boolean(cause && (cause.category === 'relation' || RELATIONAL_SIGNAL_RE.test(cause.content || '')));
+    if (!RELATIONAL_SIGNAL_RE.test(matched) && !hasVerifiedRelationFact) {
+        return { ok: false, changes: null, reason: '引文仅为中性动作，缺少明确关系或态度依据' };
+    }
+
+    const patch = {};
+    if (kindVal) patch.kind = kindVal;
+    if (stanceVal) patch.stance = stanceVal;
+    if (trustVal && (trust.test(trustVal) || /信任|信赖|信得过|信服/u.test(matched))) patch.trust = trustVal;
+    const pol = normalizeRelationPolarity(rel.polarity) || inferRelationPolarity({ kind: kindVal, stance: stanceVal, trust: patch.trust || '' });
+    if (pol) patch.polarity = pol;
+    const safeNote = safeRelationNote(rawNote, matched, prose, cause?.content || '', otherNpcNames);
+    if (safeNote) patch.note = safeNote;
+    if (!patch.kind && !patch.stance && !patch.trust && !patch.note) {
+        return { ok: false, changes: null, reason: '关系字段未通过正文核验' };
+    }
+    return { ok: true, changes: [{ patch, evidence: matched }], mode: 'natural', reason: '' };
 }

@@ -6,7 +6,7 @@ export function characterRules({archive=false,allowBeliefs=true}={}) {
         archive ? '以下人物变化仅从各自的原始助手正文提取，按来源单列，禁用归档摘要、其他片段和索引前缀作证。' : '',
         '逐场核对每个动作和实际接收者。同一交接共用事实，逐人引用。看到容器不等于目睹藏入或知道内容。自述只证明说过，面具揭晓用独立秘密事实附原句和双方称呼，仅授实际获知者，假名不写进全局 aliases。',
         '人物变化只记一次。身份、职业、势力、伤势等持久变化附 facts[].state={entity,field,value} 和具名原句。物品以物名为 entity，持有人、所有者和存放位置分别更新。',
-        '可选 relations:[{from,to,stance,trust,note,evidence,factId}]。各角色单向态度、信任和备注只填 evidence 具名原句中明示的短语，factId 可引本人已知依据。无据省略。',
+        '可选 relations:[{from,to,kind,stance,polarity,trust,note,evidence,factId}]。单向定位(kind)、态度(stance)、倾向(polarity:positive|neutral|tense|hostile)与心结须据 evidence 原句，禁脑补泄密，factId 引已知依据，无据省略。',
         allowBeliefs ? beliefRule : '',
     ].filter(Boolean).join('\n');
 }

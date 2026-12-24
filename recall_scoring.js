@@ -1,6 +1,14 @@
 import { RECALL_V2_WEIGHTS, buildRecallStrengthIndex, buildSelfNameSet, computeRoleSalience, computeRrfScores } from './recall_signals.js';
 import { formatRelativeTimeOffset, parseStoryDayKey, validEmbedding, words } from './graph_primitives.js';
 import { containsLabel } from './recall_paths.js';
+import { inferRelationPolarity } from './relation_history.js';
+
+const RELATION_POLARITY_WEIGHT = Object.freeze({
+    hostile: 1.0,
+    tense: 0.85,
+    positive: 0.70,
+    neutral: 0.45
+});
 
 // Score the authorized account while the query vector is in flight.
 export function scoreLocalEvidence(view, evidence, vector) {
@@ -89,6 +97,64 @@ export function scoreLocalEvidence(view, evidence, vector) {
         ? queryContext.querySegments.currentText.trim().toLowerCase()
         : (typeof querySignals.turnInput === 'string' && querySignals.turnInput.trim() ? querySignals.turnInput.trim().toLowerCase() : query);
     const currentTurnTerms = querySignals.currentTerms || null;
+
+    // 阶段 2: 关系感知召回索引（严格限定在 resolvedNpc 本人当前有效关系与已授权 visible 事实池内）
+    const activeRelationTargets = new Map();
+    const relationAnchorFacts = new Map();
+    if (!querySignals.isChitchat && typeof graph.getNpcRelationsAtFloor === 'function') {
+        const npcRels = graph.getNpcRelationsAtFloor(resolvedNpc, currentMsgId, false) || {};
+        const presentSet = new Set();
+        for (const rawP of (Array.isArray(queryContext?.presentNpcs) ? queryContext.presentNpcs : [])) {
+            const p = typeof rawP === 'string' ? rawP.trim() : '';
+            if (!p) continue;
+            presentSet.add(p);
+            const resP = graph.resolveNpcId?.(p);
+            if (resP) presentSet.add(resP);
+        }
+        const ownerObj = graph.npcs?.get?.(resolvedNpc);
+        for (const [targetId, rel] of Object.entries(npcRels)) {
+            if (!targetId || targetId === resolvedNpc || !rel || typeof rel !== 'object') continue;
+            if (!rel.kind && !rel.stance && !rel.trust && !rel.note && !rel.keyFactIds?.length) continue;
+            const targetNpc = graph.npcs?.get?.(targetId);
+            const targetName = targetNpc?.name || targetId;
+            const rawLabels = [
+                targetId,
+                targetName,
+                ...(typeof graph.getUniqueAliasesForNpc === 'function' ? (graph.getUniqueAliasesForNpc(targetId) || []) : [])
+            ];
+            const labels = [...new Set(rawLabels
+                .map(l => (typeof l === 'string' ? l.trim().toLowerCase() : ''))
+                .filter(l => l.length >= 2))];
+            const isPresent = presentSet.has(targetId) || presentSet.has(targetName);
+            const isMentioned = labels.some(lbl => containsLabel(currentTurnTextLower, lbl) || containsLabel(topicQuery, lbl));
+            if (!isPresent && !isMentioned) continue;
+
+            const pol = rel.polarity || inferRelationPolarity(rel);
+            const basePolWeight = RELATION_POLARITY_WEIGHT[pol] ?? 0.45;
+            const weight = Math.min(1.0, basePolWeight + (isMentioned ? 0.10 : 0));
+            activeRelationTargets.set(targetId, { targetId, targetName, weight, labels });
+
+            const anchorIds = new Set(Array.isArray(rel.keyFactIds) ? rel.keyFactIds : []);
+            const storedRec = ownerObj?.relations?.[targetId];
+            if (Array.isArray(storedRec?.revisions)) {
+                for (const rev of storedRec.revisions) {
+                    if (!rev || rev.revoked) continue;
+                    if (Number.isFinite(currentMsgId) && Number.isInteger(rev.floor) && rev.floor > currentMsgId) continue;
+                    if (rev.evidenceFactId) anchorIds.add(rev.evidenceFactId);
+                    if (Array.isArray(rev.keyFactIds)) {
+                        for (const fid of rev.keyFactIds) anchorIds.add(fid);
+                    }
+                }
+            }
+            for (const fid of anchorIds) {
+                if (!fid || !visible.has(fid) || supersededIds.has(fid)) continue;
+                const prev = relationAnchorFacts.get(fid);
+                if (!prev || prev.weight < weight) {
+                    relationAnchorFacts.set(fid, { weight, targetId, targetName });
+                }
+            }
+        }
+    }
 
     // 相对时间词定向加权（昨天/昨晚/前天/今天）
     const currentStoryTime = graph.timeAnchor?.currentLabel || graph.timeAnchor?.baseLabel || '';
@@ -216,8 +282,31 @@ export function scoreLocalEvidence(view, evidence, vector) {
         const feedbackBoost = learnedTriggerHit ? 0.12 : 0;
         const turnBoost = querySignals.turnBoost?.get(factId) || 0;
         const referenceBoost = querySignals.referenceBoost?.get(factId) || 0;
-        const base = wLexical * lexicalScore + wRecency * recencyScore + turnBoost + referenceBoost + conceptBoost + coordBonus + timeBoost;
-        const baseNoLex = wRecency * recencyScore + turnBoost + referenceBoost + conceptBoost + coordBonus + timeBoost;
+        let relationBoost = 0;
+        if (!querySignals.isChitchat && !isSupersededInNpcMind) {
+            const directAnchor = relationAnchorFacts.get(factId);
+            if (directAnchor) {
+                relationBoost = 0.14 * directAnchor.weight;
+            } else if (activeRelationTargets.size > 0 && (fact.category === 'relation' || concepts?.has('relationship_emotion'))) {
+                const textLower = text.toLowerCase();
+                let maxTargetWeight = 0;
+                for (const info of activeRelationTargets.values()) {
+                    const hit = info.labels.some(lbl =>
+                        strongFieldTerms?.has(lbl) ||
+                        entities.some(e => e.toLowerCase() === lbl) ||
+                        containsLabel(textLower, lbl)
+                    );
+                    if (hit && info.weight > maxTargetWeight) maxTargetWeight = info.weight;
+                }
+                if (maxTargetWeight > 0) relationBoost = 0.08 * maxTargetWeight;
+            }
+            if (relationBoost > 0) {
+                relationBoost = Math.min(0.18, relationBoost);
+                if (noisePenalty > 0) relationBoost *= Math.max(0.25, 1 - noisePenalty * 4);
+            }
+        }
+        const base = wLexical * lexicalScore + wRecency * recencyScore + turnBoost + referenceBoost + conceptBoost + coordBonus + timeBoost + relationBoost;
+        const baseNoLex = wRecency * recencyScore + turnBoost + referenceBoost + conceptBoost + coordBonus + timeBoost + relationBoost;
         const salience = wSalience * salienceScore + wStrength * strengthNorm;
         const adjustment = priority * statusMultiplier + feedbackBoost * statusMultiplier - noisePenalty;
         const finalScore = combine(lexicalScore, lexicalScore, conceptScore, base, salience, statusMultiplier, adjustment);
@@ -256,6 +345,7 @@ export function scoreLocalEvidence(view, evidence, vector) {
                 isAnaphora: querySignals.isAnaphora,
                 ...(isTemporalRetrospective ? { isTemporal: true } : {}),
                 ...(timeBoost > 0 ? { timeBoost: Math.round(timeBoost * 1000) / 1000 } : {}),
+                ...(relationBoost > 0 ? { relationBoost: Math.round(relationBoost * 1000) / 1000 } : {}),
                 ...(conceptScore > 0 ? { concept: Math.round(conceptScore * 1000) / 1000 } : {}),
                 ...(coordBonus > 0 ? { coordBonus: Math.round(coordBonus * 1000) / 1000 } : {}),
                 ...(turnBoost && { turnBoost }),
@@ -305,7 +395,7 @@ export function scoreLocalEvidence(view, evidence, vector) {
         }
     }
     return { vectorRows, candidateMap, foldedCandidates, selfNames, wVector, wLexical, isTemporalRetrospective, rarity,
-        queryConcepts, combine, scorePartsByFact };
+        queryConcepts, combine, scorePartsByFact, relationAnchorFacts };
 }
 
 // Only candidates with a comparable embedding participate in vector ranks.

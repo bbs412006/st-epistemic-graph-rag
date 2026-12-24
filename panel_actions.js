@@ -37,7 +37,7 @@ import { inferLatestSceneLocation, resolveActiveNpc, resolveLatestObservedPresen
 import { previewBackfill } from './backfill_inspection.js';
 import { startBackfill, stopMemoryJob } from './backfill_tasks.js';
 import { startNpcRepair } from './npc_repair_task.js';
-import { currentRelations, listNpcThreads, personaDetails, relationView } from './persona_link.js';
+import { currentRelations, inspectRelationPair, listNpcThreads, personaDetails, relationView } from './persona_link.js';
 import { beginManualJob, finishManualJob, manualTask, notifyTurnWaiters, resetTurnQueue, rubyBusy } from './turn_lifecycle.js';
 import { applyLoreSeedToNpc, consolidateChapters, prepareTurnLoreSeeds, syncNpcProfileFromLore } from './profile_tasks.js';
 import { floorIdentity } from './branch_sync.js';
@@ -62,6 +62,7 @@ import {
     DEFAULT_PERSPECTIVE_TEMPLATE,
     DEFAULT_RECALL_SCENE_RULES,
     DEFAULT_RECALL_SINGLE_RULES,
+    DEFAULT_RELATION_REVIEW_RULES,
     MAX_CUSTOM_PROMPT_CHARS,
     PROMPT_DEFINITIONS,
     PROMPT_KEYS,
@@ -514,6 +515,14 @@ export const wandActions = {
         bindCurrentPersona(ctx);
         return relationView(graph,{chatId:ctx.chatId, maxFloor:Math.max(0,(ctx.chat?.length || 0)-1),
             asOf, stamp:relationStamp(ctx)});
+    },
+    inspectRelationPair(idA, idB, {asOf = null} = {}) {
+        const ctx = getContext();
+        if (!ctx?.chatId || ctx.chatId !== storeState.activeGraphChatId || !idA || !idB) return null;
+        bindCurrentPersona(ctx);
+        const maxFloor = Math.max(0, (ctx.chat?.length || 0) - 1);
+        const floor = asOf == null || asOf === '' ? null : Math.min(maxFloor, Math.max(0, Math.floor(Number(asOf) || 0)));
+        return inspectRelationPair(graph, idA, idB, floor);
     },
     inspectMatrix(limit = 40, options = {}) {
         const chatId = currentChatId();
@@ -1748,6 +1757,7 @@ export const wandActions = {
                 ? (typeof calendarExtractionRules === 'string' ? calendarExtractionRules : '')
                 : (typeof extractionRules === 'string' ? extractionRules : ''),
             grantReview: DEFAULT_GRANT_REVIEW_RULES,
+            relationReview: DEFAULT_RELATION_REVIEW_RULES,
             profileReview: typeof PROFILE_REVIEW_RULES === 'string' ? PROFILE_REVIEW_RULES : '',
             loreProfileSync: DEFAULT_LORE_PROFILE_RULES,
             chapterConsolidate: DEFAULT_CHAPTER_CONSOLIDATION_TEMPLATE,

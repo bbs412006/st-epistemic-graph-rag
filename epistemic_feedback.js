@@ -188,11 +188,14 @@ export function selectSubjectiveRelations(relationsObj, { presentNpcs = [], quer
     const list = [];
     for (const [target, rel] of Object.entries(relationsObj)) {
         if (!target || target.startsWith('@user:') || !rel || typeof rel !== 'object') continue;
-        if (!rel.stance && !rel.note && !rel.trust) continue;
+        if (!rel.kind && !rel.stance && !rel.note && !rel.trust) continue;
         let priority = 0;
         if (presentSet.has(target)) priority += 3;
         if (target.length >= 2 && qLower.includes(target.toLowerCase())) priority += 2;
         if (prioritySet.has(target) || /^(?:玩家|主角|\{\{user\}\}|\{user\}|user)$/i.test(target)) priority += 1.5;
+        if (rel.polarity === 'hostile' || rel.polarity === 'tense') priority += 0.6;
+        else if (rel.kind) priority += 0.3;
+        if (Array.isArray(rel.keyFactIds) && rel.keyFactIds.length) priority += 0.3;
         list.push({ target, ...rel, priority });
     }
     list.sort((a, b) => (b.priority - a.priority) || ((b.updatedAtMsg ?? -1) - (a.updatedAtMsg ?? -1)));

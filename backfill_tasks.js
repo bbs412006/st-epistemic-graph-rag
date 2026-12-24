@@ -23,6 +23,7 @@ import { stageBackfill } from './backfill_stage.js';
 import { applyLocalLoreToNpc, loadSharedLoreEntries, supplementBackfillProfiles } from './profile_tasks.js';
 import { createBackfillRequests } from './backfill_requests.js';
 import { supplementBackfillKnowledge } from './backfill_grants.js';
+import { supplementBackfillRelations } from './backfill_relations.js';
 import { appendWriteAudit, auditWrite, createWriteAudit, grantDecisionLogger, writeSourceLabel } from './write_audit.js';
 
 export function stopMemoryJob() {
@@ -161,7 +162,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             }
         }
     };
-    let profileReview,grantReview,grantFloors=new Set();
+    let profileReview,grantReview,relationReview,grantFloors=new Set();
     const sharedLore = { promise: null, books: [] };
     let skippedRefusedCount = 0, profileUpdatedCount = 0, restoredGrants = 0, writtenGrantsCount = 0;
     const collectBackfillCandidateNpcs = items => {
@@ -350,7 +351,13 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 });
                 updated+=profileReview.local+profileReview.fields;
             }
-            if ((updated || repaired.grants || grantReview.added || grantReview.settled) && active()) {
+            if (active()) {
+                relationReview=await supplementBackfillRelations(copy,getContext(),grantFloors,{
+                    shared:sharedLore,watchLore:checkpoint.watchLore,signal:controller?.signal,check:checkpoint.check,setProgress,audit:pendingAudit
+                });
+            }
+            const relationChanges=(relationReview?.added || 0)+(relationReview?.loreAdded || 0)+(relationReview?.linked || 0);
+            if ((updated || repaired.grants || grantReview.added || grantReview.settled || relationChanges || relationReview?.stamped) && active()) {
                 if (repaired.grants || grantReview.added) {
                     updateCoverage(copy,[],{chat:getContext().chat,storyFilter:currentStoryFilter()});
                 }
@@ -388,6 +395,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             partialCount && `未完整验证 ${partialCount} 个`,
             grantReview?.failed && '知情核对未完成 '+grantReview.failed+' 批',
             grantReview?.pending && '仍缺获知依据 '+grantReview.pending+' 条',
+            relationReview?.failed && '关系补抽未完成 '+relationReview.failed+' 批',
             profileReview?.failed && '角色档案分析未完成 '+profileReview.failed+' 批',
             skippedRefusedCount && `跳过拒答 ${skippedRefusedCount} 个`,
         ].filter(Boolean);
@@ -401,11 +409,16 @@ export async function startBackfill(mode = 'gap', approved = null) {
         const warningNote = (partialCount || grantReview?.pending) && topWarningReasons.length
             ? `（主因：${topWarningReasons.join('、')}）`
             : '';
+        const relationChangesTotal = (relationReview?.added || 0) + (relationReview?.loreAdded || 0) + (relationReview?.linked || 0);
+        const hasRelationSummary = Boolean(relationReview && (relationReview.checked || relationChangesTotal || relationReview.failed));
         const summary = `完整核验 ${completed + noFactsCount} 个来源` +
             (noFactsCount ? `，其中 ${noFactsCount} 个确认无新增事实` : '') +
             (writtenGrantsCount ? ' · 写入角色记忆 '+writtenGrantsCount+' 条' : '') +
             (restoredGrants ? ' · 补回知情 '+restoredGrants+' 条' : '') +
             (grantReview?.checked ? ' · 逐条核对知情 '+grantReview.checked+' 项' : '') +
+            (relationReview?.added ? ' · 补抽剧情关系 '+relationReview.added+' 条' : '') +
+            (relationReview?.loreAdded ? ' · 补齐世界书关系 '+relationReview.loreAdded+' 条' : '') +
+            (relationReview?.linked ? ' · 关联关键记忆 '+relationReview.linked+' 条' : '') +
             (profileUpdatedCount ? ' · 档案更新 '+profileUpdatedCount+' 项' : '') +
             profileNote +
             (profileReview?.loreRead ? ' · 世界书可用条目 '+profileReview.loreEntries+' 条，匹配 '+profileReview.loreMatched+' 人' :
@@ -417,7 +430,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             (profileReview?.incomplete ? ' · 部分世界书未能读取' : '') +
             (details.length ? '，' + details.join('，') + warningNote + '，可再次补缺' : '');
         setProgress(onlyBook && !bookName ? '当前聊天没有绑定大总结世界书，可选择智能补缺' : '回填结束，' + summary);
-        if (completed || noFactsCount || details.length || profileUpdatedCount || restoredGrants || writtenGrantsCount || profileReview?.checked || profileReview?.unmatched || writeAudit.rows.length || pendingAudit?.rows.length) {
+        if (completed || noFactsCount || details.length || profileUpdatedCount || restoredGrants || writtenGrantsCount || relationChangesTotal || profileReview?.checked || profileReview?.unmatched || writeAudit.rows.length || pendingAudit?.rows.length) {
             traceFlow('backfillDone',approved?.floor ?? -1,{sources:completed+noFactsCount,profiles:profileUpdatedCount,grants:writtenGrantsCount+restoredGrants,gaps:partialCount+skippedRefusedCount+emptyCount},
                 !!(partialCount+skippedRefusedCount+emptyCount),chatId);
             recordMemoryOp(chatId, {
@@ -425,10 +438,10 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 title: operation+'完成',
                 ...(approved && {floor:approved.floor}),
                 summary: summary + finalSkipSuffix,
-                stats: { mode, completed, ...(writtenGrantsCount ? { writtenGrantsCount } : {}), profileUpdatedCount, restoredGrants, profileReview, ...(grantReview?.checked && {grantReview}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), aborted: false,...auditStats('本批未提交') }
+                stats: { mode, completed, ...(writtenGrantsCount ? { writtenGrantsCount } : {}), profileUpdatedCount, restoredGrants, profileReview, ...(grantReview?.checked && {grantReview}), ...(hasRelationSummary && {relationReview}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), aborted: false,...auditStats('本批未提交') }
             });
         }
-        return { succeeded: true, aborted: false, completed, ...(writtenGrantsCount ? { writtenGrantsCount } : {}), ...(profileReview?.checked && {profileReview}), ...(profileUpdatedCount && {profileUpdatedCount}), ...(restoredGrants && {restoredGrants}), ...(grantReview?.checked && {grantReview}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), remainingSources: lastPlannedCount };
+        return { succeeded: true, aborted: false, completed, ...(writtenGrantsCount ? { writtenGrantsCount } : {}), ...(profileReview?.checked && {profileReview}), ...(profileUpdatedCount && {profileUpdatedCount}), ...(restoredGrants && {restoredGrants}), ...(grantReview?.checked && {grantReview}), ...(hasRelationSummary && {relationReview}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), remainingSources: lastPlannedCount };
     } catch (e) {
         const why=job.stop ? '回填已停止，本批未保存' : '本批未确认保存，请核对来源和接口诊断';
         recordMemoryOp(chatId,{opType:'backfill',title:operation+(job.stop ? '已停止' : '暂停'),

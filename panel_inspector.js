@@ -84,7 +84,7 @@ export async function writeRelation(from, to, patch, stamp) {
         await persistCurrentGraph(chatId);
         const label = id => graph.npcs.get(id)?.name || id;
         recordMemoryOp(chatId, {opType:'relation',title:'主观关系 · '+label(from)+' → '+label(result.target || to),
-            summary:patch == null ? '已删除单向关系' : [patch.stance,patch.trust,patch.note].filter(Boolean).join(' / ') || '已更新单向关系'});
+            summary:patch == null ? '已删除单向关系' : [patch.kind,patch.stance,patch.trust,patch.note].filter(Boolean).join(' / ') || '已更新单向关系'});
         uiHooks.updateStatus();
         return true;
     });

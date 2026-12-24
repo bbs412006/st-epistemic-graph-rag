@@ -2,7 +2,7 @@
 import { createNullDict, hasOwn } from './graph_primitives.js';
 import { relationLabels, relationSentences, verifiedAttitude } from './relation_evidence.js';
 import { isPersonaReference } from './persona_identity.js';
-import { readRelation, rebaseRelation, relationAt, writeRelation } from './relation_history.js';
+import { readRelation, rebaseRelation, relationAt, writeRelation, pruneRelationFactIds } from './relation_history.js';
 
 
 export function resolveRelationTarget(graph, name, floor = null, { legacy = false } = {}) {
@@ -72,7 +72,7 @@ export function _writeRelation(graph, fromNpcId, targetName, patch, options) {
 // to old relationships restored from a swipe snapshot or merged backup.
 export function validRelationRevision(graph,ownerId,rev,maxFloor=Infinity) {
     if (!rev || rev.floor>maxFloor) return false;
-    if (rev.source==='manual') return true;
+    if (rev.source==='manual' || rev.source==='lorebook') return true;
     if (rev.originEvent) {
         const ev=graph.events.get(rev.originEvent);
         if (!ev || ev.messageId!==rev.floor || ev.sourceDeleted || graph.isEventSourceDeleted(ev)) return false;
@@ -117,7 +117,7 @@ export function getNpcRelationsAtFloor(graph, npcId, maxFloor = Infinity, forPro
         if (graph.findExcludedNpc(target)) continue;
         const state = relationAt(rel, maxFloor, rev => {
             if (!validRelationRevision(graph,id,rev,maxFloor)) return null;
-            if (!forPrompt || rev.evidence || rev.source==='manual') return rev.next;
+            if (!forPrompt || rev.evidence || rev.source==='manual' || rev.source==='lorebook') return rev.next;
             legacy ??= legacyProjection(graph,id,readSource);
             return legacy(rev,target);
         });
@@ -134,12 +134,24 @@ export function getPromptRelationsAtFloor(graph, npcId, maxFloor = Infinity, rea
     for (const [target, row] of Object.entries(relations)) {
         if (/^@user:/i.test(target)) continue;
         const display = graph.npcs.get(target)?.name || target;
-        out[display] = {
-            ...row,
+        const verifiedKeyIds = Array.isArray(row.keyFactIds)
+            ? row.keyFactIds.filter(fid => {
+                const f = graph.facts?.get(fid);
+                if (!f || f.sourceDeleted || graph.isFactSourceDeleted?.(f)) return false;
+                const edge = graph._evidenceAt?.(npcId, fid, maxFloor);
+                return Boolean(edge && !edge.forgotten && edge.confidence !== 0);
+            })
+            : [];
+        const entry = {
             stance: graph._safeRelationText(row.stance),
             trust: graph._safeRelationText(row.trust),
-            note: graph._safeRelationText(row.note)
+            note: graph._safeRelationText(row.note),
+            updatedAtMsg: row.updatedAtMsg,
+            ...(row.kind && { kind: graph._safeRelationText(row.kind) }),
+            ...(row.polarity && { polarity: row.polarity }),
+            ...(verifiedKeyIds.length && { keyFactIds: verifiedKeyIds })
         };
+        out[display] = entry;
     }
     return out;
 }
@@ -162,3 +174,16 @@ export function _rebaseRelations(graph, keep, shiftAfter = Infinity) {
         }
     }
 }
+
+export function _pruneRelationFactIds(graph, factIds) {
+    if (!factIds?.size) return;
+    for (const [, owner] of graph._relationOwners()) {
+        for (const [target, rel] of Object.entries(owner?.relations || {})) {
+            const pruned = pruneRelationFactIds(rel, factIds);
+            if (pruned === rel) continue;
+            if (pruned) owner.relations[target] = pruned;
+            else delete owner.relations[target];
+        }
+    }
+}
+

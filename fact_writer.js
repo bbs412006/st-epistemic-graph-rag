@@ -191,10 +191,13 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
         const parsedRoles = parseEntityRoleAnnotations(f.entities, f.focalEntities, f.secondaryEntities);
         const allowConsolidation = options?.allowConsolidationFields === true;
         const isEpisode = allowConsolidation ? Boolean(f.isEpisode) : false;
+        const rawCat = typeof f.category === 'string' ? f.category.trim().toLowerCase() : '';
+        const factCategory = /^(?:decision|reveal|transfer|state|relation|plot)$/.test(rawCat) ? rawCat : '';
         const factRecord = {
             id: f.id,
             shortId,
             eventId: scene.id,
+            ...(factCategory ? { category: factCategory } : {}),
             ...(edit?.authorRevoked?.length && { authorRevoked: [...edit.authorRevoked] }),
             ...(edit?.authorOriginalContent && { authorOriginalContent: edit.authorOriginalContent }),
             ...(scenes.length && { segmentIndex: f.segmentIndex }),

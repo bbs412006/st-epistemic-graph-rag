@@ -251,6 +251,34 @@ export function expandEvidenceLinks(view, evidence, local, selection, ranked) {
             }
         }
 
+        // 阶段 2: 关系锚点 1 槽扩展（严格限定在 resolvedNpc 已授权 visible/candidateMap 子图内）
+        if (!usedLlmRerank && local.relationAnchorFacts?.size > 0) {
+            let bestRelCand = null;
+            let bestRelAnchor = null;
+            let bestRelRank = -1;
+            for (const [fid, anchor] of local.relationAnchorFacts) {
+                const cand = candidateMap.get(fid);
+                if (!cand || selectedIds.has(fid) || rerankRejectedIds.has(fid) || redundant.has(fid) || cand.isSupersededInNpcMind) continue;
+                if (hasVisibleFilter && visibleFullFloors.has(cand.messageId) && !isVisibleFloorExempt(cand)) continue;
+                const rank = (anchor.weight || 0.5) * 0.5 + (cand.score || 0);
+                if (rank > bestRelRank) {
+                    bestRelRank = rank;
+                    bestRelCand = cand;
+                    bestRelAnchor = anchor;
+                }
+            }
+            if (bestRelCand && bestRelAnchor) {
+                selectedIds.add(bestRelCand.factId);
+                activeFacts.push({
+                    ...bestRelCand,
+                    isHopExpanded: true,
+                    isRelationLink: true,
+                    viaEntity: `${bestRelAnchor.targetName}·关系`,
+                    score: Math.max(bestRelCand.score || 0, 0.28)
+                });
+            }
+        }
+
         if (hasVisibleFilter && fallbackToVisible && !usedLlmRerank) {
             if (nonVisibleCandidates.length === 0 && activeFacts.length === 0 && visibleCandidates.length > 0) {
                 for (const vc of visibleCandidates.slice(0, topK)) {
@@ -292,7 +320,8 @@ export function expandEvidenceLinks(view, evidence, local, selection, ranked) {
         }
         const sibling = extras.find(f => f.isSiblingPulled);
         const bridge = extras.find(f => f.fromVisibleBridge);
-        for (const f of [bridge, sibling, ...extras, ...primary]) {
+        const relLink = extras.find(f => f.isRelationLink);
+        for (const f of [bridge, relLink, sibling, ...extras, ...primary]) {
             if (f && keep.size < topK) keep.add(f);
         }
         const kept = activeFacts.filter(f => pins.has(f.factId) || keep.has(f));

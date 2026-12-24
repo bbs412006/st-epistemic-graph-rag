@@ -1038,7 +1038,7 @@ function graphRulesText(presetCalendar, allowBeliefs = true, { hybridLight = fal
  "grants":[{"npcId":"角色真名","factId":"fact_<n>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","quote":"含角色名的正文逐字原句"}],
  "aliases":{"真名":["稳定专属昵称"]},
  "profilePatches":[{"npc":"角色真名","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quote":"具名原句"}],
- "relations":[{"from":"角色真名","to":"目标真名","stance":"","trust":"","note":"","evidence":"具名原句","factId":"fact_<n>"}],
+ "relations":[{"from":"角色真名","to":"目标真名","kind":"师徒/仇敌/盟友等","stance":"当下态度","polarity":"positive|neutral|tense|hostile","trust":"","note":"一句话心结","evidence":"具名原句","factId":"fact_<n>"}],
  "commitments":[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":[],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","factId":"fact_<n>","quote":"精确原句"}]${beliefsField},
  "noNewFacts":false}
 </ta_graph_delta>

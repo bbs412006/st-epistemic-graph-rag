@@ -7,7 +7,7 @@ import { previousStorage } from './turn_proofs.js';
 import { explicitLie, soloAction } from './action_evidence.js';
 // One evidence-checked writer for inline, continued and silent replies.
 // Host-dependent operations are supplied by the adapter for this turn.
-import {applyTurnRoles} from './role_turn.js';
+import {applyTurnRoles, floorRelationStamp} from './role_turn.js';
 import { applyStoryBeliefs } from './perspective_beliefs.js';
 import {pairedPlayer,matchesTurn,realtimeEventAt} from './turn_identity.js';
 import {extractTransAmTimeFromText,restoreTransAmLabels,normalizeGraphMarkup,GRAPH_BLOCKS_RE} from './transam_bridge.js';
@@ -155,9 +155,15 @@ function _giApplySupplementalAndReport({
     }
     const { profileUpdatedCount, relationUpdatedCount, profileProse } = applyTurnRoles(targetGraph, messageId, {
         payload, normalizedFacts, sourceText, turnEvidence, player, rawChat, deltaContext, isFilteredCardTitle,
-        idMap, eventId, parts: options.roleParts || options.personaParts,
+        idMap, eventId, parts: options.roleParts || options.personaParts, audit,
         onNewNpc: options.onNewNpcs ? (id => options.onNewNpcs([id], events.get(eventId))) : null
     });
+    const mainEvent = events.get(eventId);
+    const floorRow = Array.isArray(rawChat) ? rawChat[messageId] : null;
+    if (mainEvent && floorRow && !floorRow.is_user && !floorRow.is_system &&
+        !options.partialDelta && !options.incompleteExtraction && !options.hybridLight) {
+        mainEvent.relationReviewStamp = floorRelationStamp(targetGraph, mainEvent, floorRow, profileProse);
+    }
     let commitmentUpdatedCount = 0;
     for (const { i, changes, prose, ids } of commitments) {
         const contextNpcs = segments?.[i]?.participants || deltaContext;

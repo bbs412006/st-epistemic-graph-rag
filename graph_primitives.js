@@ -115,6 +115,8 @@ export function cloneNpcProfile(raw) {
     out.loreSeeded = Boolean(raw.loreSeeded);
     if (typeof raw.reviewStamp==='string' && /^\d+:[0-9a-f]{1,8}$/u.test(raw.reviewStamp))
         out.reviewStamp=raw.reviewStamp;
+    if (typeof raw.loreRelationStamp==='string' && /^\d+:[0-9a-f]{1,8}$/u.test(raw.loreRelationStamp))
+        out.loreRelationStamp=raw.loreRelationStamp;
     for (const field of ['abilityBase','blockedAbilities']) if (Array.isArray(raw[field])) {
         out[field]=raw[field].filter(v=>typeof v==='string' && v.trim());
     }

@@ -2,10 +2,43 @@
 // never award knowledge, enable a private viewpoint or modify the host card.
 import {explicitUserAttitude} from './persona_link.js';
 import {stripPrivatePanels} from './transam_bridge.js';
-import { rowData } from './floor_source.js';
-import {relationLabels, relationSentences, verifiedAttitude} from './relation_evidence.js';
+import { floorStamp, rowData } from './floor_source.js';
+import {relationLabels, relationSentences, verifyRelationClaimDetailed} from './relation_evidence.js';
+import {auditWrite} from './write_audit.js';
 
 const label=value=>typeof value==='string'?value.trim():'';
+export const RELATION_REVIEW_VERSION = 'v1';
+
+const REL_STAMP_QUOTED_RE = /“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|‘[^’]*(?:’|$)|"[^"]*(?:"|$)/gu;
+
+export function computeRelationReviewStamp(row, rosterIds = []) {
+    if (!row) return '';
+    const roster = [...new Set((Array.isArray(rosterIds) ? rosterIds : []).map(label).filter(Boolean))].sort();
+    return floorStamp({ mes: JSON.stringify([RELATION_REVIEW_VERSION, floorStamp(row), row.swipe_id ?? 0, roster]) });
+}
+
+export function floorRelationStamp(graph, event, row, prose = '') {
+    if (!graph || !event || !row) return '';
+    const floor = event.messageId;
+    const roster = new Set();
+    for (const rawId of [...(event.participants || []), ...(event.earlierParticipants || [])]) {
+        const resolved = graph.resolvePersonaId?.(rawId, floor) || graph.resolveNpcId?.(rawId, { floor });
+        if (resolved && graph.npcs.has(resolved) && !graph.isNpcArchived?.(resolved) && !graph.findExcludedNpc?.(resolved)) {
+            roster.add(resolved);
+        }
+    }
+    const protagId = graph.personaIdAtFloor?.(floor);
+    const cleanProse = typeof prose === 'string' ? prose : '';
+    const narrProse = cleanProse ? cleanProse.replace(REL_STAMP_QUOTED_RE, ' ') : '';
+    for (const [id, npc] of graph.npcs) {
+        if (roster.has(id) || !npc?.name || npc.name.length < 2) continue;
+        if (graph.isNpcArchived?.(id) || graph.findExcludedNpc?.(id)) continue;
+        const names = [npc.name, ...(graph.getUniqueAliasesForNpc?.(id) || [])].filter(n => n && n.length >= 2);
+        if (cleanProse && names.some(n => cleanProse.includes(n))) roster.add(id);
+        else if (id === protagId && narrProse && /你(?!们)|我(?!们)/u.test(narrProse)) roster.add(id);
+    }
+    return computeRelationReviewStamp(row, [...roster]);
+}
 
 // A referenced cause must be visible to this owner, in their own account
 // of the event. A known fact about an unrelated person is not sufficient.
@@ -32,53 +65,115 @@ function exactBasis(graph,originEvent,floor,evidence) {
 // A relation is an observation by one named person, not global truth. No
 // registration, grant or automatic mirror edge is permitted on this path.
 export function applyNpcRelations(graph, {
-    relations, floor, prose, contextNpcs=[], originEvent, idMap, localIds, skip=()=>false
+    relations, floor, prose, contextNpcs=[], originEvent, idMap, localIds, skip=()=>false, audit=null
 }) {
     if (!Array.isArray(relations) || !relations.length || !Array.isArray(contextNpcs) || !prose || !Number.isInteger(floor) || floor<0) return 0;
     const scene=originEvent && graph.events.get(originEvent);
     if (originEvent && (!scene || scene.messageId!==floor || scene.backfill?.book || scene.sourceDeleted ||
         graph.isEventSourceDeleted(scene))) return 0;
     const lines=relationSentences(prose);
-    if (!lines.length) return 0;
     const context={contextNpcs};
     const roster=new Set(contextNpcs.filter(label).map(name=>graph.resolvePersonaId(name,floor) || graph.resolveNpcId(name,context)));
+    const allNpcNames = [...graph.npcs.values()].map(n => n?.name || n?.id).filter(Boolean);
     let count=0;
     for (const row of relations) {
         const sender=label(row?.from ?? row?.npc ?? row?.npcId), target=label(row?.to ?? row?.target);
         if (!sender || !target || skip(sender) || skip(target)) continue;
         const from=graph.resolvePersonaId(sender,floor) || graph.resolveNpcId(sender,context);
         const to=graph.resolvePersonaId(target,floor) || graph.resolveNpcId(target,context);
-        if (from===to || !graph.npcs.has(from) || !roster.has(from) || !graph.npcs.has(to)) continue;
-        if (scene?.participants?.length && !scene.participants.includes(from)) continue;
+        if (from===to || !graph.npcs.has(from) || !roster.has(from) || !graph.npcs.has(to)) {
+            if (audit) auditWrite(audit, graph, floor, { npcId: `${sender}→${target}` }, '关系核验', '未写入',
+                from===to ? '主体与目标相同' : !roster.has(from) ? '持有态度方本场未在场' : '关系双方尚未入图', true, { local: true });
+            continue;
+        }
+        if (scene?.participants?.length && !scene.participants.includes(from) && !scene.earlierParticipants?.includes(from)) {
+            if (audit) auditWrite(audit, graph, floor, { npcId: `${from}→${to}` }, '关系核验', '未写入', '持有态度方不在当前场景', true, { local: true });
+            continue;
+        }
         const targets=relationLabels(graph,to);
-        const changes=verifiedAttitude(lines,row,relationLabels(graph,from),targets);
-        if (!changes) continue;
+        const owners=relationLabels(graph,from);
         const raw=String(row.factId ?? row.evidenceFactId ?? '').trim();
         let cause;
         if (raw) {
             const id=localIds?.get(raw) ?? raw;
             if (localIds && !localIds.has(raw) && idMap?.has(raw)) continue;
             cause=graph.resolveFactRef(idMap?.get(id) ?? id);
-            if (!relatedFact(graph,from,targets,cause,floor)) continue;
+            if (!relatedFact(graph,from,targets,cause,floor)) {
+                if (audit) auditWrite(audit, graph, floor, { factId: cause?.id || raw, npcId: `${from}→${to}` },
+                    '关系核验', '未写入', '关联事实未被持有方获知或未涉及目标', true, { local: !cause });
+                continue;
+            }
+        }
+        const otherNpcNames = allNpcNames.filter(n => !owners.includes(n) && !targets.includes(n));
+        const verdict = verifyRelationClaimDetailed(prose, lines, row, owners, targets, { cause, otherNpcNames });
+        if (!verdict.ok || !verdict.changes?.length) {
+            if (audit) auditWrite(audit, graph, floor, { factId: cause?.id || raw || undefined, npcId: `${from}→${to}` },
+                '关系核验', '未写入', verdict.reason || '正文缺少有效关系依据', true, { local: !cause });
+            continue;
         }
         let changed=false;
-        for (const {patch,evidence} of changes) {
+        let wrotePatch=null;
+        for (const {patch,evidence} of verdict.changes) {
             const fact=cause || exactBasis(graph,originEvent,floor,evidence);
             if (fact) {
                 if (!cause && !relatedFact(graph,from,targets,fact,floor)) continue;
                 patch.evidenceFactId=fact.id;
+                if (verdict.mode === 'natural' || fact.category === 'relation') {
+                    patch.keyFactIds = [fact.id];
+                }
             }
             const result=graph._writeRelation(from,to,patch,{source:'story',floor,evidence,originEvent});
-            if (result.changed) changed=true;
+            if (result.changed) {
+                changed=true;
+                wrotePatch = patch;
+            }
         }
-        if (changed) count++;
+        if (changed) {
+            count++;
+            if (audit && wrotePatch) {
+                const tag = [wrotePatch.kind, wrotePatch.stance, wrotePatch.trust].filter(Boolean).join('·') || '关系更新';
+                auditWrite(audit, graph, floor, { factId: wrotePatch.evidenceFactId || undefined, npcId: `${from}→${to}` },
+                    '关系更新', '已写入', `${tag}`, false, { local: !wrotePatch.evidenceFactId });
+            }
+        }
     }
     return count;
 }
 
+// Automatically attach verified category="relation" facts on this floor to
+// existing relations between co-present/named parties so recall & chart stay anchored.
+export function bindRelationTurnFacts(targetGraph, normalizedFacts, floor, originEvent) {
+    if (!Array.isArray(normalizedFacts) || !normalizedFacts.length) return 0;
+    let bound = 0;
+    for (const f of normalizedFacts) {
+        if (!f || f.category !== 'relation' || !f.id) continue;
+        const fact = targetGraph.facts.get(f.id);
+        if (!fact || fact.sourceDeleted || fact.evidenceIssue) continue;
+        const holders = [];
+        for (const [npcId] of targetGraph.npcs) {
+            const edge = targetGraph._evidenceAt?.(npcId, fact.id, floor);
+            if (edge && !edge.forgotten && edge.confidence !== 0 && ['ACTOR', 'WITNESS'].includes(edge.sourceType)) {
+                holders.push(npcId);
+            }
+        }
+        for (const from of holders) {
+            const rels = targetGraph.getNpcRelationsAtFloor?.(from, floor) || {};
+            for (const target of Object.keys(rels)) {
+                if (target === from || !targetGraph.npcs.has(target)) continue;
+                const labels = relationLabels(targetGraph, target);
+                if (!labels.some(lbl => lbl && String(fact.content || '').includes(lbl))) continue;
+                const res = targetGraph._writeRelation(from, target, { keyFactIds: [fact.id], evidenceFactId: fact.id }, {
+                    source: 'story', floor, evidence: fact.content, originEvent
+                });
+                if (res.changed) bound++;
+            }
+        }
+    }
+    return bound;
+}
 
 export function applyTurnRoles(targetGraph,messageId,{
-    payload,normalizedFacts,sourceText,turnEvidence,player,rawChat,deltaContext,isFilteredCardTitle=()=>false,parts,idMap,eventId,onNewNpc=null
+    payload,normalizedFacts,sourceText,turnEvidence,player,rawChat,deltaContext,isFilteredCardTitle=()=>false,parts,idMap,eventId,onNewNpc=null,audit=null
 }) {
     const protagonistId=targetGraph.personaIdAtFloor?.(messageId);
     const protagonist=protagonistId ? targetGraph.npcs?.get(protagonistId) : null;
@@ -110,7 +205,7 @@ export function applyTurnRoles(targetGraph,messageId,{
         relationUpdatedCount+=applyNpcRelations(targetGraph,{
             floor:messageId,prose:part.evidence ?? turnEvidence(part.prose || '', messageId).prose,
             relations:changes,contextNpcs:Array.isArray(local)?local:(parts?.length>1?[]:deltaContext),
-            localIds:part.ids,idMap,originEvent,skip:isFilteredCardTitle
+            localIds:part.ids,idMap,originEvent,skip:isFilteredCardTitle,audit
         });
     }
     // User-message declarations remain an additional source for protagonist attitudes.
@@ -125,5 +220,6 @@ export function applyTurnRoles(targetGraph,messageId,{
                 relationUpdatedCount++;
         }
     }
+    relationUpdatedCount += bindRelationTurnFacts(targetGraph, normalizedFacts, messageId, eventId);
     return {profileUpdatedCount,relationUpdatedCount,profileProse};
 }

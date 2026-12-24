@@ -253,12 +253,33 @@
 }
 .egm-rc-empty {padding:12px;color:var(--egm-sub)}
 .egm-rc-record {position:relative;padding:10px 12px 12px;background:linear-gradient(110deg,color-mix(in srgb,var(--rc-hue) 5%,transparent),transparent 75%)}
+.egm-rc-record[data-polarity="positive"] {--rc-pol:#5eead4;box-shadow:inset 2.5px 0 0 var(--rc-pol)}
+.egm-rc-record[data-polarity="tense"] {--rc-pol:#fbbf24;box-shadow:inset 2.5px 0 0 var(--rc-pol)}
+.egm-rc-record[data-polarity="hostile"] {--rc-pol:#fb7185;box-shadow:inset 2.5px 0 0 var(--rc-pol)}
+.egm-rc-record[data-polarity="neutral"] {--rc-pol:var(--egm-sub)}
+#eg-memory-panel:is([data-ui-theme="paper-light"],[data-ui-theme="auto"][data-host-light="true"]) .egm-rc-record[data-polarity="positive"] {--rc-pol:#0d7a6f}
+#eg-memory-panel:is([data-ui-theme="paper-light"],[data-ui-theme="auto"][data-host-light="true"]) .egm-rc-record[data-polarity="tense"] {--rc-pol:#b45309}
+#eg-memory-panel:is([data-ui-theme="paper-light"],[data-ui-theme="auto"][data-host-light="true"]) .egm-rc-record[data-polarity="hostile"] {--rc-pol:#be123c}
+.egm-rc-arc[data-polarity="hostile"] .egm-rc-wire {stroke-dasharray:5 3}
+.egm-rc-arc[data-polarity="tense"] .egm-rc-wire {stroke-dasharray:8 2.5}
 .egm-rc-record+.egm-rc-record::before {content:"";height:1px;position:absolute;top:0;inset-inline:12px;background:var(--egm-line)}
 .egm-rc-row,.egm-rc-direction {display:flex;align-items:center;gap:7px;line-height:1.45;min-width:0}
 .egm-rc-row {flex-wrap:wrap}
 .egm-rc-direction {flex:0 1 auto;color:var(--egm-ink)}
 .egm-rc-direction b {font-size:13.5px;font-weight:600;letter-spacing:.015em;min-width:0}
 .egm-rc-direction .egm-ico {font-size:17px;color:var(--rc-hue);flex:none}
+.egm-rc-kind {
+    display:inline-flex;
+    align-items:center;
+    font-size:11.5px;
+    line-height:1.35;
+    padding:1px 6px;
+    border-radius:6px;
+    font-weight:600;
+    color:var(--rc-pol,var(--egm-accent));
+    border:1px solid color-mix(in srgb,var(--rc-pol,var(--egm-accent)) 36%,transparent);
+    background:color-mix(in srgb,var(--rc-pol,var(--egm-accent)) 12%,transparent);
+}
 .egm-rc-stance {
     font-size:11.8px;
     padding:2px 7px;
@@ -272,6 +293,80 @@
 #eg-memory-panel .egm-rc-record p {margin:6px 0 0;white-space:pre-wrap;color:var(--egm-sub);font-size:12.5px;line-height:1.74;text-wrap:pretty}
 .egm-rc-record p:empty {display:none}
 .egm-rc-record p span {display:inline-block;line-height:1.2;color:var(--rc-hue);font-size:12px;border-right:1px solid var(--egm-outline);padding-right:8px;margin-right:8px}
+.egm-rc-linkage {
+    display:grid;
+    gap:7px;
+    padding:9px 11px;
+    border-radius:11px;
+    border:1px solid var(--egm-line);
+    background:var(--egm-glass);
+    min-width:0;
+}
+.egm-rc-linkage-head {
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    flex-wrap:wrap;
+    gap:6px;
+    min-width:0;
+}
+.egm-rc-linkage-title {font-size:12px;font-weight:600;color:var(--egm-ink);line-height:1.4}
+#eg-memory-panel .egm-rc .egm-rc-filter-btn {
+    padding:2px 8px;
+    min-height:26px;
+    font-size:11.5px;
+    color:var(--egm-accent);
+    border-color:color-mix(in srgb,var(--egm-accent) 34%,var(--egm-line));
+}
+.egm-rc-gap-bar {
+    display:flex;
+    flex-wrap:wrap;
+    align-items:center;
+    gap:5px;
+    min-width:0;
+}
+.egm-rc-gap-pill {
+    display:inline-flex;
+    align-items:center;
+    padding:2px 7px;
+    border-radius:6px;
+    font-size:11.5px;
+    line-height:1.4;
+    color:var(--egm-sub);
+    background:var(--egm-field);
+    border:1px solid var(--egm-line);
+}
+.egm-rc-gap-pill.is-secret {
+    color:var(--egm-warn);
+    border-color:color-mix(in srgb,var(--egm-warn) 35%,var(--egm-line));
+}
+.egm-rc-mem-group {
+    display:grid;
+    gap:4px;
+    min-width:0;
+}
+.egm-rc-mem-label {
+    font-size:11px;
+    font-weight:600;
+    color:var(--egm-muted);
+    line-height:1.3;
+}
+.egm-rc-mem-item {
+    font-size:12px;
+    line-height:1.5;
+    color:var(--egm-sub);
+    padding:3px 7px;
+    border-radius:6px;
+    background:color-mix(in srgb,var(--egm-field) 72%,transparent);
+    overflow-wrap:anywhere;
+}
+.egm-rc-mem-id {
+    font-size:11px;
+    font-weight:600;
+    color:var(--egm-accent);
+    margin-right:4px;
+    font-variant-numeric:tabular-nums;
+}
 .egm-rc-actions {justify-content:flex-end;flex-wrap:wrap}
 .egm-rc-actions .egm-rc-more {margin-right:auto}
 .egm-rc-more[aria-expanded=true] .egm-ico {transform:rotate(180deg)}

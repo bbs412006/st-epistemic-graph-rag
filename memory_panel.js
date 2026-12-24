@@ -10,7 +10,7 @@ import { playPanelMotion } from './ui_motion.js';
 import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
 
-const PANEL_VERSION = '3.1.4';
+const PANEL_VERSION = '3.1.5';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -105,7 +105,7 @@ const PROMPT_GROUP_META = {
     recall: { title: '视角与召回提示词', keys: ['perspectiveGuard', 'recallSingleRules', 'recallSceneRules'] },
     recallAdvanced: { title: '大事件折叠提示词', keys: ['episodeConsolidate'] },
     rerank: { title: '副 API 精排提示词', keys: ['llmRerank'] },
-    backfill: { title: '回填与补缺提示词', keys: ['backfillExtract', 'grantReview', 'profileReview'] },
+    backfill: { title: '回填与补缺提示词', keys: ['backfillExtract', 'grantReview', 'relationReview', 'profileReview'] },
     loreProfile: { title: '世界书建档提示词', keys: ['loreProfileSync'] },
     chapter: { title: '主观阶段结晶提示词', keys: ['chapterConsolidate'] },
     npcRepair: { title: '单人物智能补缺提示词', keys: ['npcRepair'] },
@@ -603,6 +603,20 @@ function relationEditorHtml() {
           <select class="text_pole" data-rel-field="target"></select>
         </label>
         <div class="egm-rel-pair">
+          <label class="egm-meta-field"><span>关系定位</span>
+            <input class="text_pole" type="text" data-rel-field="kind" placeholder="如，师徒 / 旧主 / 仇敌" maxlength="24">
+          </label>
+          <label class="egm-meta-field"><span>情感倾向</span>
+            <select class="text_pole" data-rel-field="polarity">
+              <option value="">自动判断</option>
+              <option value="positive">亲近正念</option>
+              <option value="neutral">中立平淡</option>
+              <option value="tense">复杂紧张</option>
+              <option value="hostile">敌对冲突</option>
+            </select>
+          </label>
+        </div>
+        <div class="egm-rel-pair">
           <label class="egm-meta-field"><span>态度</span>
             <input class="text_pole" type="text" data-rel-field="stance" placeholder="如，暗中戒备" maxlength="48">
           </label>
@@ -639,8 +653,9 @@ function fillRelationEditor() {
     const { dlg, from, data } = relationEdit;
     const target = dlg.querySelector('[data-rel-field="target"]').value;
     const old = data.relations.find(r => r.from === from && r.to === target);
-    for (const field of ['stance', 'trust', 'note']) {
-        dlg.querySelector(`[data-rel-field="${field}"]`).value = old?.[field] || '';
+    for (const field of ['kind', 'polarity', 'stance', 'trust', 'note']) {
+        const input = dlg.querySelector(`[data-rel-field="${field}"]`);
+        if (input) input.value = old?.[field] || '';
     }
     dlg.querySelector('[data-action="deleteNpcRelation"]').hidden = !old;
     const name = id => data.people.find(n => n.id === id)?.name || id;
@@ -682,7 +697,7 @@ async function submitRelation(remove) {
     const editing = relationEdit;
     if (!editing || editing.pending) return;
     const {dlg, from, data} = editing;
-    const value = field => String(dlg.querySelector(`[data-rel-field="${field}"]`).value || '').trim();
+    const value = field => String(dlg.querySelector(`[data-rel-field="${field}"]`)?.value || '').trim();
     const target = value('target');
     const message = dlg.querySelector('[data-rel="message"]');
     const current = actions.inspectRelations({asOf: null});
@@ -694,9 +709,15 @@ async function submitRelation(remove) {
         refreshMemoryPanel();
         return setNotice('关系、身份或分支已变化，请重新打开编辑。', 'warn');
     }
-    const patch = {stance: value('stance'), trust: value('trust'), note: value('note')};
-    if (!remove && !Object.values(patch).some(Boolean)) {
-        message.textContent = '请至少填写一项。';
+    const patch = {
+        kind: value('kind'),
+        polarity: value('polarity'),
+        stance: value('stance'),
+        trust: value('trust'),
+        note: value('note')
+    };
+    if (!remove && ![patch.kind, patch.stance, patch.trust, patch.note].some(Boolean)) {
+        message.textContent = '请至少填写关系定位、态度、信任程度或备注中的一项。';
         return;
     }
     if (!target || (remove && !edge(data))) return;
@@ -725,12 +746,19 @@ function roleRelationsHtml(inspector, from, relations, locked) {
     if (inspector.persona) labels.set(inspector.persona.id, inspector.persona.name);
     const label = id => escapeHtml(labels.get(id) || personLabel(id));
     const noTargets = (inspector.npcs?.length || 0) <= 1;
-    const rows = (relations || []).map(r => `<div class="egm-rel-row">
-        <span><strong>${label(from)} → ${r.targetLabel ? escapeHtml(r.targetLabel) : label(r.target)}</strong>${r.stance ? ` · <span class="egm-badge">${escapeHtml(r.stance)}</span>` : ''}
+    const rows = (relations || []).map(r => {
+        const keyCount = Array.isArray(r.keyFactIds) ? r.keyFactIds.length : 0;
+        const metaParts = [];
+        if (r.source === 'lorebook') metaParts.push('世界书');
+        if (keyCount) metaParts.push(`关联 ${keyCount} 条事实`);
+        if (Number.isInteger(r.updatedAtMsg)) metaParts.push(`第 ${r.updatedAtMsg} 楼`);
+        return `<div class="egm-rel-row"${r.polarity ? ` data-polarity="${escapeHtml(r.polarity)}"` : ''}>
+        <span><strong>${label(from)} → ${r.targetLabel ? escapeHtml(r.targetLabel) : label(r.target)}</strong>${r.kind ? ` · <span class="egm-badge">${escapeHtml(r.kind)}</span>` : ''}${r.stance ? ` · <span class="egm-badge">${escapeHtml(r.stance)}</span>` : ''}
             ${r.trust ? ` · 信任 ${escapeHtml(r.trust)}` : ''}${r.note ? `<span class="egm-rel-note">${escapeHtml(r.note)}</span>` : ''}
-            ${Number.isInteger(r.updatedAtMsg) ? `<small>第 ${r.updatedAtMsg} 楼</small>` : ''}</span>
+            ${metaParts.length ? `<small>${escapeHtml(metaParts.join(' · '))}</small>` : ''}</span>
         <button type="button" class="menu_button egm-btn-sm" data-action="editRelation" data-from="${escapeHtml(from)}" data-target="${escapeHtml(r.target)}" ${locked ? 'disabled' : ''}>编辑</button>
-      </div>`).join('');
+      </div>`;
+    }).join('');
     return `<div class="egm-profile-head">
       <strong class="egm-section-title">${egIcon('chain')} 单向关系</strong>
       <div class="egm-actions">
@@ -6301,6 +6329,17 @@ function renderMatrixSection(panel) {
             npcManageOpen = true;
             switchTab('memories');
             panel.querySelector('[data-wb="npcRelationsBox"]')?.scrollIntoView?.({block:'nearest'});
+        },
+        onInspectPair(a, b, asOf) {
+            if (!current() || typeof actions?.inspectRelationPair !== 'function') return null;
+            return actions.inspectRelationPair(a, b, { asOf });
+        },
+        onFilterMatrix(a, b, asOf) {
+            if (!current()) return;
+            const ids = [...new Set([a, b].filter(Boolean))];
+            matrixSection = 'knowledge';
+            matrixFilters = { ...emptyMatrixFilters(), npcIds: ids, asOf: asOf ?? null };
+            renderMatrixTab();
         }
     });
     relationFocusId = '';

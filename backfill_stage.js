@@ -10,7 +10,7 @@ import { currentStoryFilter, getSettings } from './runtime_config.js';
 import { extractAssistantStoryText } from './story_filter.js';
 import { rawPartProse } from './backfill_evidence.js';
 import { applyStoryBeliefs } from './perspective_beliefs.js';
-import { applyNpcRelations } from './role_turn.js';
+import { applyNpcRelations, bindRelationTurnFacts, floorRelationStamp } from './role_turn.js';
 import { appendWriteAudit, auditFactOwners, auditReviewGaps, auditWrite, createWriteAudit, grantDecisionLogger, writeSourceLabel } from './write_audit.js';
 
 export function retireBackfillEvents(staged, ids) {
@@ -28,6 +28,7 @@ export function retireBackfillEvents(staged, ids) {
     for (const id of ids) staged.events.delete(id);
     staged.pruneRecallLog({ factIds: removed });
     staged.removeCommitmentEvidence(v=>removed.has(v.factId));
+    staged.pruneRelationFactIds?.(removed);
     staged.invalidateChaptersByFactIds(removed);
 }
 
@@ -73,17 +74,24 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         event.backfill.archiveComplete=false;
         return true;
     }
-    function projectRoles(roles,source,event) {
-        if (!event || source.book || (!roles.beliefs && !roles.relations)) return;
+    function projectRoles(roles,source,event,{idMap=null,audit=null,normalizedFacts=null}={}) {
+        if (!event || source.book) return;
         const floor=event.messageId, prose=sourceProse(source,event);
         if (!prose) return;
-        const participants=event.participants || [];
+        const participants=[...new Set([...(event.participants || []), ...(event.earlierParticipants || [])])];
         if (roles.beliefs && getSettings().recallV2?.theoryOfMind!==false) {
             applyStoryBeliefs(staged,roles.beliefs,{floor,prose,participants,sceneId:event.id});
         }
         if (roles.relations) applyNpcRelations(staged,{
-            floor,prose,contextNpcs:participants,relations:roles.relations,originEvent:event.id
+            floor,prose,contextNpcs:participants,relations:roles.relations,originEvent:event.id,idMap,audit
         });
+        if (Array.isArray(normalizedFacts) && normalizedFacts.length) {
+            bindRelationTurnFacts(staged,normalizedFacts,floor,event.id);
+        }
+        const row=rows[floor];
+        if (row && !row.is_user && !row.is_system) {
+            event.relationReviewStamp=floorRelationStamp(staged,event,row,prose);
+        }
     }
     function project(item,source,event,facts) {
         const floor=event.messageId;
@@ -139,7 +147,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
                 staged.events.set(id, { id, messageId: item.event.messageId, backfill: receipt,
                     ...(item.event.identityNotes?.length && {identityNotes:item.event.identityNotes}),
                     participants:item.event.participants.filter(name=>staged.npcs.has(name)) });
-                if (receipt.noNewFacts && !item.skippedCount) projectRoles(item,source,staged.events.get(id));
+                if (receipt.noNewFacts && !item.skippedCount) projectRoles(item,source,staged.events.get(id),{audit});
                 if (receipt.noNewFacts && pendingEvidence(source,id,audit)) {
                     delete receipt.noNewFacts;
                     receipt.attemptOnly=true;
@@ -226,7 +234,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         }
         const changes=project(item,source,merged.event,!refusedCount && !item.skippedCount ? merged.facts : []);
         profiles+=changes;
-        projectRoles(merged,source,staged.events.get(id));
+        projectRoles(merged,source,staged.events.get(id),{idMap:remap,audit,normalizedFacts:merged.facts});
         // Resolve incoming references only after the merge has decided which
         // earlier fact (if any) owns this occurrence.
         for (const row of [...(item.rejected || []),...skipped]) {

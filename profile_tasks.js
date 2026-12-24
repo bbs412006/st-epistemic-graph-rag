@@ -13,7 +13,7 @@ import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { looksLikeCardTitleLabel, reconcileLiveTurnSource, silentSource, turnEvidence } from './turn_source.js';
 import { extractQueryFloorText } from './story_filter.js';
 import { floorStamp, rowData } from './floor_source.js';
-import { profileSettingSources, localBackfillProfile, extractLocalLoreSeed, buildLoreProfileMessages, collectCharacterLoreEntries, heuristicExtractProfileFromLore, matchLoreEntriesForNpc, parseLoreProfileResponse, resolveLorePlaceholders } from './lore_profile_sync.js';
+import { applyLoreRelationsToNpc, profileSettingSources, localBackfillProfile, extractLocalLoreSeed, buildLoreProfileMessages, collectCharacterLoreEntries, heuristicExtractProfileFromLore, matchLoreEntriesForNpc, parseLoreProfileResponse, resolveLorePlaceholders } from './lore_profile_sync.js';
 import { GROUP_TERMS, isGenericTitleAlias } from './graph_primitives.js';
 import { inheritPaused } from './task_recovery.js';
 import { matchesTurn, realtimeEventAt } from './turn_identity.js';
@@ -189,7 +189,9 @@ function verifiedLoreStage(graph, id, stages, floor, row, filter) {
 
 const LORE_PROFILE_FIELDS = ['identity', 'role', 'affiliation', 'appearance', 'status', 'publicTraits', 'privateTraits'];
 
-function loreCharNameFor(ctx) {
+export { applyLoreRelationsToNpc };
+
+export function loreCharNameFor(ctx) {
     const raw = String(ctx?.name2 || '').trim();
     return raw && !looksLikeCardTitleLabel(raw) ? raw : '';
 }
@@ -334,6 +336,7 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
                 if (!extracted[k] && local[k]) extracted[k] = local[k];
             }
             if (!extracted.aliases?.length && local.aliases?.length) extracted.aliases = [...local.aliases];
+            if (!extracted.relations?.length && local.relations?.length) extracted.relations = local.relations.map(r => ({ ...r }));
         }
         extracted.abilities = match.abilities || [];
         if (loreUserName || loreCharName) {
@@ -341,6 +344,15 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
                 if (typeof extracted[field] === 'string' && extracted[field]) {
                     extracted[field] = resolveLorePlaceholders(extracted[field], { userName: loreUserName, charName: loreCharName });
                 }
+            }
+            if (Array.isArray(extracted.relations)) {
+                extracted.relations = extracted.relations.map(r => ({
+                    ...r,
+                    target: resolveLorePlaceholders(r.target, { userName: loreUserName, charName: loreCharName }),
+                    kind: resolveLorePlaceholders(r.kind, { userName: loreUserName, charName: loreCharName }),
+                    stance: resolveLorePlaceholders(r.stance, { userName: loreUserName, charName: loreCharName }),
+                    note: resolveLorePlaceholders(r.note, { userName: loreUserName, charName: loreCharName })
+                }));
             }
         }
         const hasProfile = LORE_PROFILE_FIELDS.some(k => extracted?.[k]) || extracted.aliases?.length > 0 || extracted.abilities.length > 0;
@@ -412,20 +424,22 @@ export function applyLoreSeedToNpc(targetGraph, npcId, loreResult, {
         loreStatus,
         ...(seed.match?.hash && !needsLlm ? { loreEntryHash: seed.match.hash } : {})
     });
-    if (chatId && upd.changed) {
+    const relCount = applyLoreRelationsToNpc(targetGraph, resolved, seed.extracted?.relations, { floor, originEvent });
+    const changed = Boolean(upd.changed || relCount > 0);
+    if (chatId && changed) {
         traceFlow('profile', floor, { profiles: 1, grants: 0 });
         recordMemoryOp(chatId, {
             opType: 'npc_profile',
             floor: Number.isInteger(floor) ? floor : undefined,
             title: `世界书角色建档 · ${resolved}`,
             summary: seed.fromCardOnly
-                ? `已从角色卡设定对齐「${resolved}」的基础档案（本地提取）`
-                : `已从 ${seed.match.matched.length} 条角色世界书对齐「${resolved}」的固有属性骨架${seed.canUseSubApi ? '' : '（本地提取）'}`
+                ? `已从角色卡设定对齐「${resolved}」的基础档案（本地提取）${relCount ? ` · 初始关系 ${relCount} 项` : ''}`
+                : `已从 ${seed.match.matched.length} 条角色世界书对齐「${resolved}」的固有属性骨架${seed.canUseSubApi ? '' : '（本地提取）'}${relCount ? ` · 初始关系 ${relCount} 项` : ''}`
         });
     }
     return {
         applied: true,
-        changed: Boolean(upd.changed),
+        changed,
         matched: true,
         hasStages: Boolean(seed.stages?.length),
         partial: Boolean(seed.partial),
@@ -452,6 +466,7 @@ export function applyLocalLoreToNpc(targetGraph, ctx, npcId, entries, {
         entries,
         { allowAbilities, charName: loreCharNameFor(ctx) }
     );
+    const relCount = applyLoreRelationsToNpc(targetGraph, resolved, extracted?.relations, { floor, originEvent });
     const p = targetGraph.getNpcProfile(resolved);
     if (!hasProfile) {
         if (updateMissingStatus && !match.matched.length && entries.bookRead && !entries.incomplete && !p.loreSeeded && !p.loreEntryHash) {
@@ -464,7 +479,7 @@ export function applyLocalLoreToNpc(targetGraph, ctx, npcId, entries, {
                 loreSeeded: false
             });
         }
-        return 0;
+        return relCount;
     }
     const patch = {};
     const existingVals = LORE_PROFILE_FIELDS.map(k => p[k]).filter(Boolean);
@@ -478,7 +493,7 @@ export function applyLocalLoreToNpc(targetGraph, ctx, npcId, entries, {
     const newAbilities = allowAbilities ? (extracted.abilities || []) : [];
     const needsAbilitySync = allowAbilities && newAbilities.some(a => !(npc.abilities || []).includes(a));
     const needsHashUpdate = Boolean(match.hash && npc.profile?.loreEntryHash !== match.hash);
-    if (!Object.keys(patch).length && !newAliases.length && !needsAbilitySync && !needsHashUpdate && p.loreStatus) return 0;
+    if (!Object.keys(patch).length && !newAliases.length && !needsAbilitySync && !needsHashUpdate && p.loreStatus) return relCount;
     const upd = targetGraph.updateNpcProfile(resolved, patch, {
         floor: Number.isInteger(floor) ? floor : null,
         originEvent,
@@ -492,8 +507,8 @@ export function applyLocalLoreToNpc(targetGraph, ctx, npcId, entries, {
         ...(!p.loreSeeded && { loreStatus: entries.incomplete ? 'partial' : 'local' }),
         ...(match.hash && !entries.incomplete && !fromCardOnly && !p.loreSeeded ? { loreEntryHash: match.hash } : {})
     });
-    if (!upd.changed) return 0;
-    return Object.keys(patch).length + (upd.addedAbilities?.length ? 1 : 0) + (newAliases.length ? 1 : 0);
+    if (!upd.changed) return relCount;
+    return Object.keys(patch).length + (upd.addedAbilities?.length ? 1 : 0) + (newAliases.length ? 1 : 0) + relCount;
 }
 
 export async function seedBackfillNpcsLocally(targetGraph, ctx, npcIds, {
@@ -656,6 +671,7 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
         if (local.identity && extracted.role===local.identity) extracted.role=local.role;
         for (const k of ['role','identity','affiliation','appearance','publicTraits']) if (!extracted[k] && local[k]) extracted[k]=local[k];
         if (!extracted.aliases?.length && local.aliases?.length) extracted.aliases = [...local.aliases];
+        if (!extracted.relations?.length && local.relations?.length) extracted.relations = local.relations.map(r => ({ ...r }));
     }
     // A profile response cannot introduce powers from the encounter, a
     // later route or unsupported free text. Use only labeled book entries.
@@ -669,6 +685,15 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
                     charName: loreCharName
                 });
             }
+        }
+        if (Array.isArray(extracted.relations)) {
+            extracted.relations = extracted.relations.map(r => ({
+                ...r,
+                target: resolveLorePlaceholders(r.target, { userName: loreUserName, charName: loreCharName }),
+                kind: resolveLorePlaceholders(r.kind, { userName: loreUserName, charName: loreCharName }),
+                stance: resolveLorePlaceholders(r.stance, { userName: loreUserName, charName: loreCharName }),
+                note: resolveLorePlaceholders(r.note, { userName: loreUserName, charName: loreCharName })
+            }));
         }
     }
 
@@ -708,6 +733,8 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
             loreStatus: fromCardOnly ? (entries.incomplete ? 'partial' : 'local') : (partial || !hasProfile?'partial':canUseSubApi && !emptyReply?'ready':'local'),
             ...(match.hash ? { loreEntryHash: match.hash } : {})
         });
+        const relCount = unchanged ? 0 : applyLoreRelationsToNpc(graph, resolved, extracted?.relations, { floor: floorIndex });
+        if (relCount > 0) upd.changed = true;
         const stage=verifiedLoreStage(graph,resolved,match.stages,floorIndex,liveCtx.chat?.[floorIndex],profileFilter);
         if (stage) {
             const change=graph.updateNpcProfile(resolved,stage.fields,{
@@ -774,8 +801,8 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
                 title: `世界书角色建档 · ${resolved}`,
                 ...(writeAudit.rows.length && {stats:{writeAudit}}),
                 summary: fromCardOnly
-                    ? `已从角色卡设定对齐「${resolved}」的基础档案（本地提取）`
-                    : `已从 ${match.matched.length} 条角色世界书对齐「${resolved}」的固有属性骨架${canUseSubApi ? '' : '（本地提取）'}${retriedGranted > 0 ? ` · 补授首秀专长记忆 ${retriedGranted} 条` : ''}`
+                    ? `已从角色卡设定对齐「${resolved}」的基础档案（本地提取）${relCount ? ` · 初始关系 ${relCount} 项` : ''}`
+                    : `已从 ${match.matched.length} 条角色世界书对齐「${resolved}」的固有属性骨架${canUseSubApi ? '' : '（本地提取）'}${relCount ? ` · 初始关系 ${relCount} 项` : ''}${retriedGranted > 0 ? ` · 补授首秀专长记忆 ${retriedGranted} 条` : ''}`
             });
             uiHooks.updateStatus();
         }

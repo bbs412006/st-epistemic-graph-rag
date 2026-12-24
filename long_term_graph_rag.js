@@ -474,20 +474,25 @@ export class LongTermEpistemicGraph {
     getPromptRelationsAtFloor(...args) { return roleRelations.getPromptRelationsAtFloor(this, ...args); }
     _safeRelationText(raw) { return roleRelations._safeRelationText(this, raw); }
     _rebaseRelations(...args) { return roleRelations._rebaseRelations(this, ...args); }
+    pruneRelationFactIds(factIds) { return roleRelations._pruneRelationFactIds(this, factIds); }
 
 
     rollbackRelationsAtFloor(floorIndex, keepManual = false) {
         if (Number.isInteger(floorIndex)) {
-            this._rebaseRelations(r => r.floor !== floorIndex || (keepManual && r.source === 'manual'));
+            this._rebaseRelations(r => r.floor !== floorIndex || r.source === 'lorebook' || (keepManual && r.source === 'manual'));
         }
     }
 
     rollbackRelationsFromFloor(minFloor) {
-        if (Number.isInteger(minFloor)) this._rebaseRelations(r => r.floor < minFloor);
+        if (Number.isInteger(minFloor)) {
+            this._rebaseRelations(r => r.floor < minFloor || (minFloor > 0 && r.source === 'lorebook'));
+        }
     }
 
     shiftRelationsAfterDelete(deletedIndex) {
-        if (Number.isInteger(deletedIndex)) this._rebaseRelations(r => r.floor !== deletedIndex, deletedIndex);
+        if (Number.isInteger(deletedIndex)) {
+            this._rebaseRelations(r => r.floor !== deletedIndex || r.source === 'lorebook', deletedIndex);
+        }
     }
     // Global commitment history and independent per-witness progress.
     addCommitment(...args) { return commitmentLedger.addCommitment(this, ...args); }

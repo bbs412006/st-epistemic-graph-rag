@@ -66,6 +66,7 @@ export function markTransamBatchInvalidated(graph, batchId, restoredFloors = [],
             unconsolidateEpisodesTouching(graph, { factIds: invalidatedFactIds });
             graph.pruneRecallLog({ factIds: invalidatedFactIds });
             graph.removeCommitmentEvidence(v=>invalidatedFactIds.has(v.factId));
+            graph.pruneRelationFactIds(invalidatedFactIds);
             graph.invalidateChaptersByFactIds(invalidatedFactIds);
         }
     }
@@ -113,7 +114,7 @@ export function rebuildDerivedIndexes(graph) {
     graph._episodeCache?.clear?.();
 }
 
-export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, keepVerifiedRecalls = false } = {}) {
+export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, keepVerifiedRecalls = false, pruneRelationFacts = false } = {}) {
     unconsolidateEpisodesTouching(graph, { floorIndex });
     const removedEventIds = new Set();
     const pairedFloorsToClear = new Set();
@@ -179,6 +180,7 @@ export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, 
     if (removedFactIds.size > 0 || removedPairs.size > 0) {
         graph.pruneRecallLog({ factIds: removedFactIds, removedPairs });
         graph.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
+        if (pruneRelationFacts && removedFactIds.size > 0) graph.pruneRelationFactIds(removedFactIds);
     }
     for (const row of retainedReceipts) graph.verifiedRecalls.set(row.id, row);
     graph.rollbackProfileAtFloor(floorIndex);
@@ -272,9 +274,11 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
         for (const [target, rel] of Object.entries(person?.relations || {})) {
             const history = rel?.historyVersion === 2 ? rel : readRelation(rel);
             for (const rev of history?.revisions || []) {
-                if (rev.floor !== floorIndex) continue;
+                if (rev.floor !== floorIndex || rev.source === 'lorebook') continue;
                 // A later relation state never belongs to an older swipe.
-                snapRelationOps.push([owner, target, { ...rev, next: { ...rev.next } }]);
+                const next = { ...rev.next };
+                if (Array.isArray(next.keyFactIds)) next.keyFactIds = [...next.keyFactIds];
+                snapRelationOps.push([owner, target, { ...rev, next }]);
             }
         }
     }
@@ -402,7 +406,7 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
     // the affected receipts while refs still identify the deleted row,
     // even when no TRANS-AM invalidation event follows the splice.
     graph.markTransamBatchInvalidated('', [deletedIndex]);
-    graph.rollbackFloor(deletedIndex);
+    graph.rollbackFloor(deletedIndex, { pruneRelationFacts: true });
     graph.swipeBranches.delete(deletedIndex);
 
     updateAllBeliefs(graph, row => {
@@ -509,6 +513,7 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
     if (removedFactIds.size > 0) {
         graph.pruneRecallLog({ factIds: removedFactIds });
         graph.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
+        graph.pruneRelationFactIds(removedFactIds);
     }
     graph.shiftProfileRevisionsAfterDelete(deletedIndex);
     graph.shiftRelationsAfterDelete(deletedIndex);
@@ -681,6 +686,7 @@ export function truncateFromFloor(graph, minFloor) {
     if (removedFactIds.size > 0 || removedPairs.size > 0) {
         graph.pruneRecallLog({ factIds: removedFactIds, removedPairs });
         graph.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
+        if (removedFactIds.size > 0) graph.pruneRelationFactIds(removedFactIds);
     }
     updateAliasSources(graph,at=>at>=minFloor?null:at);
     graph.rollbackProfileFromFloor(minFloor);

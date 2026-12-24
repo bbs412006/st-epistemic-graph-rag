@@ -19,7 +19,7 @@ function revisionFields(ev) {
     for (const key of ['swipe', 'userSwipe', 'segmentIndex', 'refusedGrantCount']) {
         if (Number.isInteger(ev[key]) && ev[key] >= 0) result[key] = ev[key];
     }
-    for (const key of ['userStamp', 'deltaStamp', 'inlineStamp', 'proseStamp', 'segmentOf', 'reviewFilter']) {
+    for (const key of ['userStamp', 'deltaStamp', 'inlineStamp', 'proseStamp', 'segmentOf', 'reviewFilter', 'relationReviewStamp']) {
         if (typeof ev[key] === 'string') result[key] = ev[key];
     }
     for (const key of ['coverageComplete', 'silent', 'partialDelta', 'metadataOnly', 'presetCalendar', 'manual', 'noNewFacts', 'incompleteExtraction', 'reviewPending', 'reviewAttempted']) {
@@ -320,6 +320,7 @@ function prepareImport(payload, graph, incomingShortIds) {
         if (!row) return;
         if (row.factId) row.factId = factId(row.factId);
         if (row.evidenceFactId) row.evidenceFactId = factId(row.evidenceFactId);
+        if (Array.isArray(row.keyFactIds)) row.keyFactIds = row.keyFactIds.map(factId);
         if (Array.isArray(row.basisFactIds)) row.basisFactIds = row.basisFactIds.map(factId);
         if (row.sceneId) row.sceneId = eventId(row.sceneId);
         if (row.npcId) row.npcId = personaId(row.npcId);

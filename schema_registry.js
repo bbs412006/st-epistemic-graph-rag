@@ -7,6 +7,7 @@ export const FACT_IMPORTANCE_LEVELS = Object.freeze(['milestone', 'high', 'norma
 export const GRANT_SOURCE_TYPES = Object.freeze(['ACTOR', 'WITNESS', 'HEARSAY', 'INFERRED', 'RUMOR_FALSE']);
 export const COMMITMENT_ACTIONS = Object.freeze(['add', 'progress', 'partial', 'reschedule', 'fulfill', 'cancel', 'breach', 'inform']);
 export const NARRATIVE_STATUSES = Object.freeze(['open', 'progress', 'partial', 'resolved']);
+export const RELATION_POLARITIES = Object.freeze(['positive', 'neutral', 'tense', 'hostile']);
 export const BELIEF_STANCES = Object.freeze(['knows', 'unaware', 'pretending', 'unsure', 'clear']);
 
 export const EXTRACTION_PIPELINES = Object.freeze([
@@ -16,6 +17,7 @@ export const EXTRACTION_PIPELINES = Object.freeze([
     'backfill',
     'transam',
     'grantReview',
+    'relationReview',
     'npcRepair',
     'loreProfile',
 ]);
@@ -62,13 +64,15 @@ export const EXTRACTION_SCHEMA_FIELDS = Object.freeze({
         Object.freeze({ key: 'quote', type: 'string', required: true, pipelines: ['inline', 'silent', 'backfill', 'transam'], example: '正文逐字原句' }),
     ]),
     relation: Object.freeze([
-        Object.freeze({ key: 'from', type: 'string', required: true, pipelines: ['inline', 'silent', 'backfill', 'transam'], example: 'A' }),
-        Object.freeze({ key: 'to', type: 'string', required: true, pipelines: ['inline', 'silent', 'backfill', 'transam'], example: 'B' }),
-        Object.freeze({ key: 'stance', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam'], example: '' }),
-        Object.freeze({ key: 'trust', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam'], example: '' }),
-        Object.freeze({ key: 'note', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam'], example: '' }),
-        Object.freeze({ key: 'evidence', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam'], example: '' }),
-        Object.freeze({ key: 'factId', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam'], example: 'a' }),
+        Object.freeze({ key: 'from', type: 'string', required: true, pipelines: ['inline', 'silent', 'backfill', 'transam', 'relationReview'], example: 'A' }),
+        Object.freeze({ key: 'to', type: 'string', required: true, pipelines: ['inline', 'silent', 'backfill', 'transam', 'relationReview'], example: 'B' }),
+        Object.freeze({ key: 'kind', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'loreProfile', 'relationReview'], example: '' }),
+        Object.freeze({ key: 'stance', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'loreProfile', 'relationReview'], example: '' }),
+        Object.freeze({ key: 'polarity', type: 'enum', enum: RELATION_POLARITIES, required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'loreProfile', 'relationReview'], example: 'positive|neutral|tense|hostile' }),
+        Object.freeze({ key: 'trust', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'relationReview'], example: '' }),
+        Object.freeze({ key: 'note', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'loreProfile', 'relationReview'], example: '' }),
+        Object.freeze({ key: 'evidence', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'relationReview'], example: '' }),
+        Object.freeze({ key: 'factId', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'relationReview'], example: 'a' }),
     ]),
     commitment: Object.freeze([
         Object.freeze({ key: 'action', type: 'enum', enum: COMMITMENT_ACTIONS, required: true, pipelines: ['inline', 'silent', 'backfill', 'transam'], example: 'add' }),
@@ -100,12 +104,15 @@ export function fieldsForPipeline(section, pipeline) {
 
 export function renderPipelineSchema(pipeline, { allowBeliefs = false, includeQuoteIds = false, compact = false } = {}) {
     if (pipeline === 'loreProfile') {
-        return '{"identity":"","role":"","affiliation":"","appearance":"","status":"","publicTraits":"","privateTraits":"","aliases":[],"abilities":[]}';
+        return '{"identity":"","role":"","affiliation":"","appearance":"","status":"","publicTraits":"","privateTraits":"","aliases":[],"abilities":[],"relations":[]}';
     }
     if (pipeline === 'grantReview') {
         return includeQuoteIds
             ? '{"items":[{"source":0,"grants":[{"factId":"原编号","npcId":"角色名","sourceType":"ACTOR","quoteIds":["s1"],"quote":"原句"}]}]}'
             : '{"items":[{"source":0,"grants":[{"factId":"原编号","npcId":"角色名","sourceType":"ACTOR","quote":"原句"}]}]}';
+    }
+    if (pipeline === 'relationReview') {
+        return '{"items":[{"source":0,"relations":[{"from":"A","to":"B","kind":"","stance":"","polarity":"positive|neutral|tense|hostile","trust":"","note":"","evidence":"原文完整句","factId":""}]}]}';
     }
     const factSample = {
         id: 'a',
@@ -136,7 +143,7 @@ export function renderPipelineSchema(pipeline, { allowBeliefs = false, includeQu
     };
     if (!compact && pipeline !== 'inlineLight') {
         item.profilePatches = [{ npc: '真名', role: '', appearance: '', status: '', publicTraits: '', privateTraits: '', quote: '原句' }];
-        item.relations = [{ from: 'A', to: 'B', stance: '', trust: '', note: '', evidence: '', factId: 'a' }];
+        item.relations = [{ from: 'A', to: 'B', kind: '', stance: '', polarity: RELATION_POLARITIES.join('|'), trust: '', note: '', evidence: '', factId: 'a' }];
         item.commitments = [{ action: COMMITMENT_ACTIONS.join('|'), id: '', content: '', knowers: [], withNpcs: [], quote: '', factId: 'a' }];
         if (allowBeliefs && (pipeline === 'inline' || pipeline === 'silent')) {
             item.beliefs = [{ npcId: 'A', targetNpcId: 'B', factId: 'a', stance: BELIEF_STANCES.join('|'), evidence: '原句' }];
@@ -155,6 +162,9 @@ export function ensurePromptHasSchemaContract(promptText, pipeline, options = {}
     if (!text) return text;
     if (pipeline === 'grantReview') {
         return /"grants"/.test(text) ? text : `${text}\n严格输出 JSON：${renderPipelineSchema('grantReview', options)}`;
+    }
+    if (pipeline === 'relationReview') {
+        return /"relations"/.test(text) ? text : `${text}\n严格输出 JSON：${renderPipelineSchema('relationReview', options)}`;
     }
     if (pipeline === 'loreProfile') {
         return /"publicTraits"/.test(text) ? text : `${text}\n严格输出 JSON：${renderPipelineSchema('loreProfile', options)}`;

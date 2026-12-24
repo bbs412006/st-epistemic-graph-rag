@@ -207,12 +207,12 @@ test('酒馆连接档 stream=true：兼容累计文本块与增量 delta 块，�
     assert.equal(resolvedInheritOn.config.stream, true);
 });
 
-test('全部 15 个提示词模板注册完整，自定义覆盖与变量插值正确生效且缓存自动隔离', async () => {
+test('全部 16 个提示词模板注册完整，自定义覆盖与变量插值正确生效且缓存自动隔离', async () => {
     const expectedKeys = [
         'inlineGraph', 'inlineGraphLight', 'silentExtract',
         'perspectiveGuard', 'recallSingleRules', 'recallSceneRules',
         'episodeConsolidate', 'llmRerank',
-        'backfillExtract', 'grantReview', 'profileReview',
+        'backfillExtract', 'grantReview', 'relationReview', 'profileReview',
         'loreProfileSync', 'chapterConsolidate', 'npcRepair', 'recallJudge'
     ];
     assert.deepEqual(PROMPT_DEFINITIONS.map(d => d.key), expectedKeys);
@@ -318,7 +318,7 @@ test('全部 15 个提示词模板注册完整，自定义覆盖与变量插值�
     assert.ok(judgeSysSeen[1].includes('评分规则B'));
 });
 
-test('面板集成：15 处提示词编辑器全量挂载且可编辑/保存/重置，API 流式传输勾选框可持久化', async () => {
+test('面板集成：16 处提示词编辑器全量挂载且可编辑/保存/重置，API 流式传输勾选框可持久化', async () => {
     const h = await bootHarness({
         chat: [{ name: '林舟', is_user: true, mes: '你好' }, { name: '沈星', is_user: false, mes: '我在港口。' }]
     });
@@ -330,10 +330,10 @@ test('面板集成：15 处提示词编辑器全量挂载且可编辑/保存/重
         throw Error('unexpected fetch ' + url);
     };
     const catalog = h.wandActions.getPromptCatalog();
-    assert.equal(catalog.length, 15);
+    assert.equal(catalog.length, 16);
     assert.ok(catalog.every(item => item.key && item.label && typeof item.defaultText === 'string'));
 
-    // Verify all 15 prompt editors and both API stream checkboxes exist in h.panel
+    // Verify all 16 prompt editors and both API stream checkboxes exist in h.panel
     const panel = h.panel;
     assert.ok(panel, '应挂载记忆中心面板');
 

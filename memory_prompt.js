@@ -10,6 +10,26 @@ import { selectSubjectiveRelations } from './epistemic_feedback.js';
 import { selectRelevantNpcChapters } from './chapter_consolidation.js';
 import { DEFAULT_RECALL_SINGLE_RULES, DEFAULT_RECALL_SCENE_RULES, interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
 
+function formatRelationBrief(graph, r) {
+    const kind = typeof r?.kind === 'string' ? r.kind.trim() : '';
+    const stance = typeof r?.stance === 'string' ? r.stance.trim() : '';
+    const trust = typeof r?.trust === 'string' ? r.trust.trim() : '';
+    const note = typeof r?.note === 'string' ? r.note.trim() : '';
+    const headParts = [];
+    if (kind) headParts.push(kind);
+    if (stance && stance !== kind) headParts.push(stance);
+    const labelHead = headParts.join('·');
+    const summary = [labelHead, trust].filter(Boolean).join('/') || '关注';
+    const refIds = Array.isArray(r?.keyFactIds)
+        ? r.keyFactIds
+            .map(fid => graph?.facts?.get?.(fid))
+            .filter(Boolean)
+            .map(f => f.shortId || f.id)
+            .slice(0, 3)
+        : [];
+    const refTag = refIds.length ? ` [关联 ${refIds.join(', ')}]` : '';
+    return `${r.target}（${summary}${note ? `：${note}` : ''}）${refTag}`;
+}
 
 // An async retrieval may have completed before an edit, swipe or lapse.
 // Validate the actual visible account before rendering cached text.
@@ -124,7 +144,7 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     });
     if (pickedRelations.length) {
         const relText = pickedRelations
-            .map(r => `${r.target}（${[r.stance, r.trust].filter(Boolean).join('/') || '关注'}${r.note ? `：${r.note}` : ''}）`)
+            .map(r => formatRelationBrief(graph, r))
             .join('；');
         rawSupplemental.push(`【${escapeXmlCloseTags(resolvedNpc)} 的单向主观关系印象（仅本人视角）】：${escapeXmlCloseTags(relText)}`);
     }
@@ -411,7 +431,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         });
         if (npcRelPicked.length) {
             const relSummary = npcRelPicked
-                .map(r => `${r.target}（${[r.stance, r.trust].filter(Boolean).join('/') || '关注'}${r.note ? `：${r.note}` : ''}）`)
+                .map(r => formatRelationBrief(graph, r))
                 .join('；');
             suppItems.push({ line: escapeXmlCloseTags(`- [单向主观关系印象（仅本人视角）] ${relSummary}`), priority: 0.95 });
         }
