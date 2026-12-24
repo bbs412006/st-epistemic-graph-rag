@@ -21,7 +21,7 @@ function patchExport(source) {
                 '  }',
                 '  for (const pk of Object.keys(nextNode)) {',
             ].join('\n'))],
-        extractFullUserStateSnapshot: [native ? ['9581:7b5e31f7', '9945:b6215b8'] : ['9553:acdafa25'], fn => fn.replace(
+        extractFullUserStateSnapshot: [native ? ['9581:7b5e31f7', '9945:b6215b8', '10095:db723e18'] : ['9553:acdafa25'], fn => fn.replace(
             "        if (redactSecrets && val && typeof val === 'object') {",
             [
                 '        /* P33-haro-export-privacy */',

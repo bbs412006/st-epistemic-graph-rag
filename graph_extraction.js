@@ -325,7 +325,7 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
         try {
             job.stage = 'request';
             const output = await boundedTurnWait(generateSummary(settings.summaryApi, {
-                ...STRUCTURED_EXTRACTION_OPTIONS,
+                ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
                 systemPrompt,prompt,responseLength,graphBuild:true,requireComplete:true,signal:controller?.signal,timeoutMs,diagnostics
             },ctx), timeoutMs,controller?.signal,() => controller?.abort());
             if (!active()) return null;

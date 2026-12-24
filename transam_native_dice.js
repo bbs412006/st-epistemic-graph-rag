@@ -81,18 +81,38 @@ export function patchNativeDice(source) {
     const sampler=samplers[0][0];
     if (fingerprint(sampler.replaceAll('\r\n','\n'))!=='9116:7aab9bce') return source;
     const fn = matches[0][0], lf=fn.replaceAll('\r\n','\n');
-    if (fingerprint(lf)!=='27143:818a883f') return source;
-    const changed = lf
+    const signature = fingerprint(lf);
+    const sharedRunner = signature === '31583:a7b7046'; // 2.1.0.2
+    if (!sharedRunner && signature !== '27143:818a883f') return source;
+    let changed = lf
         .replace('        if (parsedBody.dry_run || parsedBody.dryRun) return rawBodyText;',
             '        const view = haroDiceView(parsedBody);\n        if (!view) return rawBodyText;')
         .replace('const allMsgs = extractMessagesFromRequest(parsedBody);','const allMsgs = view.messages;')
         .replace('if (stChat.length > 0) {','if (!view.linked && stChat.length > 0) {')
         .replace(/        const buildRerollCacheKey = \(\) => \{[\s\S]*?        const rerollCacheKey = buildRerollCacheKey\(\);/,
             "        const rerollCacheKey = JSON.stringify([chatId,view.key,allowPlayerDraw]);")
-        .replace('Analyze the story context and produce', 'Use only what each named actor has witnessed or learned. Never use another character’s private knowledge, hidden plans or author notes to weight a reaction. Analyze the story context and produce')
-        .replace(/^( +)(const (?:res|retryRes) = await sendSubApiRequest\([^\n]+\n)/gm, '$1$2$1view.check();\n')
         .replace("            if (err && (err.name === 'AbortError'", "            view.check();\n            if (err && (err.name === 'AbortError'");
-    if (changed.split('view.check();').length!==4 || !changed.includes('view.key')) return source;
+    const boundary = 'Use only what each named actor has witnessed or learned. Never use another character’s private knowledge, hidden plans or author notes to weight a reaction. ';
+    if (sharedRunner) {
+        // All transports and retries use runDiceSubApi. Check before dispatch,
+        // after each await and at handoff so stale results never reach the cache.
+        changed = changed
+            .replace('const allowPlayerDraw = rawBodyText.includes', [
+                "const directiveText = view.linked ? view.messages.map(m => m.text).join('\\n') : rawBodyText;",
+                '        const allowPlayerDraw = directiveText.includes'
+            ].join('\n'))
+            .replaceAll("!rawBodyText.includes('<ta_rule_ta_player_guard>')", "!directiveText.includes('<ta_rule_ta_player_guard>')")
+            .replaceAll("!rawBodyText.includes('<ta_rule_player_semi>')", "!directiveText.includes('<ta_rule_player_semi>')")
+            .replace('extractActiveDirectivesForDiceSubApi(rawBodyText)', 'extractActiveDirectivesForDiceSubApi(directiveText)')
+            .replace('content: systemPrompt }', 'content: ' + JSON.stringify(boundary) + ' + systemPrompt }')
+            .replace(/^( +)(res = await sendSubApiRequest\([^\n]+\n)/m, '$1view.check();\n$1$2$1view.check();\n')
+            .replace(/^( +)(const (?:initialRun|retryRun) = await runDiceSubApi\([^\n]+\n)/gm, '$1$2$1view.check();\n');
+    } else {
+        changed = changed.replace('Analyze the story context and produce', boundary + 'Analyze the story context and produce')
+            .replace(/^( +)(const (?:res|retryRes) = await sendSubApiRequest\([^\n]+\n)/gm, '$1$2$1view.check();\n');
+    }
+    if (changed.split('view.check();').length !== (sharedRunner ? 7 : 4) ||
+        !changed.includes('view.key') || !changed.includes(boundary)) return source;
     const helper = haroDiceView.toString().replaceAll('\r\n','\n').replace(/^/gm,'    ');
     const result = '    '+marker+'\n'+helper+'\n\n'+changed;
     // The retired Haro tool protected the player even if an upstream
@@ -125,7 +145,7 @@ const migration = '/* P35-haro-dice-migration */';
 export function patchDiceMigration(source) {
     if (source.includes(migration)) return source;
     return patchStockFunctions(source,{
-        applyFullUserStateSnapshot:[['23389:ae106cd7','23239:54e86d13'], fn => fn.replace(
+        applyFullUserStateSnapshot:[['23389:ae106cd7','23239:54e86d13','24203:ae476283'], fn => fn.replace(
             /    const snapDiceCfgKey = [\s\S]*?(?=    if \(map\['ta-cot-brief'\])/,
             [
                 '    '+migration,
@@ -133,7 +153,7 @@ export function patchDiceMigration(source) {
                 "    if (snapshot.promptOrderEnabled['ta-decision-tool'] === true) map['ta-reaction-dice-pool'] = true;",
                 ''
             ].join('\n'))],
-        ensurePresetUserPrefsMigrated:[['24243:ca940ee','25176:640b0b70','24963:2ddd9778'],fn => fn.replace(
+        ensurePresetUserPrefsMigrated:[['24243:ca940ee','25176:640b0b70','24963:2ddd9778','26001:ca3f4af7'],fn => fn.replace(
             /    let hasDiceSubApiStore = false;[\s\S]*?(?=    if \(newOrder\) \{)/,
             [
                 '    if (oldDecisionToolEnabled) {',

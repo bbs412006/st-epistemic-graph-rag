@@ -1,4 +1,4 @@
-// HARO_AUTHOR_PRESET=/path/to/TRANS-AM-v1.5.1.16.json node --test test/verify_201_transam.mjs
+// HARO_AUTHOR_PRESET=/path/to/TRANS-AM-v2.1.0.2.json node --test test/verify_201_transam.mjs
 // No external calls. Use a generated release when the author input is unavailable.
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
@@ -11,7 +11,7 @@ import {bootHarness} from './host_fixture.mjs';
 
 const read=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
 const raw=process.env.HARO_AUTHOR_PRESET && read(process.env.HARO_AUTHOR_PRESET);
-const file=process.env.HARO_16018_PRESET || process.env.HARO_15116_PRESET;
+const file=process.env.HARO_2102_PRESET || process.env.HARO_16018_PRESET || process.env.HARO_15116_PRESET;
 const merged=raw ? patchTransAmPreset(raw).preset : file && read(file);
 const scripts=merged?.extensions.tavern_helper.scripts.map(s=>s.content);
 const story='沈星收好船票。';
@@ -54,7 +54,7 @@ test('动态前缀、相邻正文、盲抽和图谱的读取边界一致，不�
 
 only('作者版升级和二次升级，原生抽签、历史窗口、归档、调度、正则和自定义脚本共存',async()=>{
     const ver=merged.extensions.transam_console.presetVersion;
-    assert.ok(['1.5.1.16','1.6.0.9','1.6.0.18'].includes(ver),ver);
+    assert.ok(['1.5.1.16','1.6.0.9','1.6.0.18','2.1.0.2'].includes(ver),ver);
     assert.equal(scripts.length,6);
     for(const source of scripts)new vm.Script(source);
     assert.ok(scripts[0].includes('P26-public-recaps'));
@@ -68,6 +68,22 @@ only('作者版升级和二次升级，原生抽签、历史窗口、归档、�
     assert.equal(factory.length,1);
     assert.ok(factory[0].content.length<=1559);
     assert.match(factory[0].content,/profilePatches/);
+    if (ver==='2.1.0.2') {
+        assert.match(factory[0].content,/decision\|reveal\|transfer\|state\|relation\|plot/);
+        assert.ok(scripts[4].includes("['quick', 'intimate', 'frontend', 'armor', 'summary', 'ruby'].includes(savedTab)"));
+        assert.match(scripts[4],/Haro 2\.1 RUBY tabs/);
+        assert.match(scripts[5],/is4NRelaxedLength/);
+        if (raw) {
+            const inherited = new Map(merged.prompts.map(row=>[row.identifier,row]));
+            assert.equal(merged.prompts.length,raw.prompts.length+1);
+            for (const row of raw.prompts) {
+                if (!/^ta-(?:xp-|contrast-|tone-|power-|difficulty-|intimate-|char-climax|nsfw-)/.test(row.identifier)) continue;
+                assert.deepEqual(inherited.get(row.identifier),row);
+            }
+            assert.equal(fn(4,'syncCustomXpPromptForTier').trim(),
+                raw.extensions.tavern_helper.scripts[4].content.match(/^function syncCustomXpPromptForTier\([^\n]*\) \{[\s\S]*?^\}/m)[0]);
+        }
+    }
     for(const {order} of merged.prompt_order)assert.equal(order.filter(p=>p.identifier==='ta-haro-memory').length,1);
     if (raw) {
         if(file && read(file).extensions?.transam_console?.presetVersion===ver)assert.deepEqual(read(file),merged);
@@ -91,7 +107,7 @@ only('作者版升级和二次升级，原生抽签、历史窗口、归档、�
     const safe=await upgradeHistoryFile(JSON.stringify(derived));
     assert.equal(safe.nativeDiceReady,false);
     assert.equal(JSON.parse(safe.json).extensions.tavern_helper.scripts[5].content,derived.extensions.tavern_helper.scripts[5].content);
-    if (ver === '1.6.0.9' || ver === '1.6.0.18') {
+    if (ver === '1.6.0.9' || ver === '1.6.0.18' || ver === '2.1.0.2') {
         const tc = merged.extensions.transam_console;
         const tp = tc.tierPacks;
         assert.ok(tp.commonHE, `${ver} must retain commonHE tierPack`);
@@ -108,8 +124,8 @@ only('作者版升级和二次升级，原生抽签、历史窗口、归档、�
         assert.ok(!tp.common4H4N['ta-4h-deep-execution'].includes('before <ta_resolve>'));
         assert.ok(scripts[4].includes('P13a-norm-conflict'));
         assert.ok(scripts[4].includes('P13k-managed-skip-haro'));
-        if (ver === '1.6.0.18') {
-            assert.ok(tp.override4N['ta-output-contract'].includes('HARO SLOT 8:'), '1.6.0.18 override4N ta-output-contract must include HARO SLOT 8');
+        if (ver === '1.6.0.18' || ver === '2.1.0.2') {
+            assert.ok(tp.override4N['ta-output-contract'].includes('HARO SLOT 8:'), 'override4N ta-output-contract must include HARO SLOT 8');
             assert.ok(!tp.override4N['ta-output-contract'].includes('before <ta_resolve>'));
             assert.ok(scripts[4].includes('isOfficialFactoryPromptContent'));
             assert.ok(scripts[5].includes('ta_kernel_turn_strict_channels_v1'));
@@ -190,6 +206,7 @@ function diceFixture(){
         'extractLatestCardStatusForDice','buildDiceCurrentStateSection','repairLooseDiceJsonText','tryParseDiceJsonObject',
         'rescueTruncatedDecisionsFromText','parseAndSampleDiceDecisions','formatSettledDiceBlock',
         'replaceDicePoolInString','replaceDicePoolInBody','maybeRunDiceSubApiBeforePrepare'];
+    if(scripts[5].includes('function extractActiveDirectivesForDiceSubApi(')) helpers.push('extractActiveDirectivesForDiceSubApi');
     const code=scripts[5].match(/^    const DICE_POOL_WRAPPER_RX = .+$/m)[0]+'\n'+helpers.map(n=>fn(5,n)).join('');
     const api=compile(code+'({check:isTransAmGraphRagMemoryRequest,run:maybeRunDiceSubApiBeforePrepare})',{
         window:win,rootWindow:()=>win,resolveStContext:()=>ctx, getDiceSubApiConfig:()=>cfg,
@@ -261,3 +278,31 @@ only('换页、删楼、切聊均使在途盲抽失效，不能把旧结果交�
         assert.deepEqual(h.busy,[true,false]);
     }
 });
+
+if (merged?.extensions.transam_console.presetVersion==='2.1.0.2') {
+    test('2.1 盲抽读取场景指令，私密提示不得影响指令，两条重试路径均核对原分支',async()=>{
+        for(const retryOnBlock of [true,false]){
+            const h=diceFixture();
+            h.cfg.armorMode='off';
+            h.cfg.retryOnBlock=retryOnBlock;
+            const data=packet();
+            data.messages[0].content+='<ta_rule_difficulty_hard>难度</ta_rule_difficulty_hard>';
+            data.messages[2].content+='<ta_rule_difficulty_flatter>私密示例</ta_rule_difficulty_flatter>';
+            h.respond(async()=>{
+                if(h.calls.length===1)return {ok:true,text:'{"decisions":[]}'};
+                h.ctx.chat[0].swipe_id++;
+                return h.result;
+            });
+            await assert.rejects(h.send(data),{name:'AbortError'});
+            assert.equal(h.calls.length,2);
+            for(const {messages} of h.calls){
+                const text=JSON.stringify(messages);
+                assert.match(text,/Difficulty: High-Friction/);
+                assert.match(text,/each named actor has witnessed/);
+                assert.doesNotMatch(text,/High-Receptivity \(generous|私密示例|秘密档案/);
+            }
+            assert.equal(h.win.__TA_DICE_LAST_ROLL__,undefined);
+            assert.equal(h.busy.at(-1),false);
+        }
+    });
+}

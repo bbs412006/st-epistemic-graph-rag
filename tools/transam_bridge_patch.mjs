@@ -13,6 +13,7 @@
  */
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import { usesNativeDice } from '../transam_patch_utils.js';
 import { patchHistoryHandoff } from '../transam_history.js';
 import { reviseHaroRule, patchFollowupTrailers } from '../transam_prompts.js';
 import { mountRubyWriting } from './transam_ruby.mjs';
@@ -136,7 +137,7 @@ export function patchTransAmPreset(rawPreset) {
     const tp = tc.tierPacks || {};
 
     // ---------- P1: 新增 ta-haro-memory 条目（不进 tierPacks，默认关，检测到 __haroMemory__ 自动开） ----------
-    const nativeDice = ['1.5.1.16', '1.6.0.9', '1.6.0.18'].includes(tc.presetVersion);
+    const nativeDice = usesNativeDice(tc.presetVersion);
     const modern = nativeDice || tc.presetVersion === '1.5.0.9';
     const joint = modern || tc.presetVersion === '1.5.0.4';
     if (tc.presetVariant === 'archive-4a') throw Error('此文件为独立 4A 停更归档，请使用三合一主线预设。');
@@ -672,7 +673,11 @@ export function patchTransAmPreset(rawPreset) {
 
             const p13cLegacy = `  // 16. Ensure brief is never hidden on DOM\n  try {\n    doc?.documentElement?.removeAttribute?.('data-ta-hide-brief');\n    if (typeof root !== 'undefined' && root) root.removeAttribute?.('data-ta-hide-brief');\n  } catch {}\n\n  return targetPreset;\n}`;
             const p13cModern = `  // 16. Ensure brief is never hidden on DOM\n  try {\n    doc?.documentElement?.removeAttribute?.('data-ta-hide-brief');\n    if (typeof root !== 'undefined' && root) root.removeAttribute?.('data-ta-hide-brief');\n  } catch {}\n\n  if (TA_REGULAR_TIERS.includes(activeTier)) {\n    seedUninitializedRegularTiers(ext, readManagedEnabledMap(targetPreset, ext));\n  }\n  return targetPreset;\n}`;
-            const p13cAnchor = c.includes(p13cModern) ? p13cModern : p13cLegacy;
+            // 2.1 restores the custom XP slot before seeding the remaining
+            // tiers. Insert after the seed, keeping both author operations.
+            const p13cAnchor = tc.presetVersion === '2.1.0.2'
+                ? '    seedUninitializedRegularTiers(ext, readManagedEnabledMap(targetPreset, ext), activeTier);\n  }\n  return targetPreset;\n}'
+                : c.includes(p13cModern) ? p13cModern : p13cLegacy;
             const r13c = replaceOnce(
                 c,
                 p13cAnchor,
@@ -1256,11 +1261,24 @@ try {
                 c = replaceOnce(c, anchor, replacement, marker, 'P16:ruby-console').text;
             };
             patch('const tabButtons = [];', 'let rubyWriting = null;\nconst tabButtons = [];', 'let rubyWriting = null;');
+            const tabs = tc.presetVersion === '2.1.0.2'
+                ? "'quick', 'intimate', 'frontend', 'armor', 'summary'"
+                : "'quick', 'frontend', 'armor', 'summary'";
             patch("if (['quick', 'frontend', 'armor', 'summary'].includes(savedTab))",
-                "if (['quick', 'frontend', 'armor', 'summary', 'ruby'].includes(savedTab))", "'ruby'].includes(savedTab)");
-            patch("const nextVal = ['quick', 'frontend', 'armor', 'summary'].includes(value) ? value : 'quick';",
-                "const nextVal = (value === 'ruby' && rubyWriting?.available()) || ['quick', 'frontend', 'armor', 'summary'].includes(value) ? value : 'quick';",
+                "if ([" + tabs + ", 'ruby'].includes(savedTab))", "'ruby'].includes(savedTab)");
+            patch("const nextVal = [" + tabs + "].includes(value) ? value : 'quick';",
+                "const nextVal = (value === 'ruby' && rubyWriting?.available()) || [" + tabs + "].includes(value) ? value : 'quick';",
                 'rubyWriting?.available()');
+            if (tc.presetVersion === '2.1.0.2') {
+                // Five built-in tabs, six only while RUBY is mounted.
+                const anchor = '.ta-console-shell .ta-tabs {\n  display: grid !important;';
+                patch(anchor, [
+                    '/* Haro 2.1 RUBY tabs */',
+                    '.ta-console-shell .ta-tabs.ta-with-ruby { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }',
+                    '.ta-console-shell .ta-tabs.ta-with-ruby > .ta-tab-btn:nth-child(n) { grid-column: auto !important; white-space: normal !important; min-width: 0 !important; }',
+                    anchor
+                ].join('\n'), '/* Haro 2.1 RUBY tabs */');
+            }
             patch("summaryPage.hidden = nextVal !== 'summary';",
                 "summaryPage.hidden = nextVal !== 'summary';\n  rubyWriting?.select(nextVal);", 'rubyWriting?.select(nextVal)');
             patch("safe(()=>{doc.removeEventListener('change',onHaroExtensionChange);});",

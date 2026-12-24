@@ -279,6 +279,15 @@ export function apiDiagnosticLines(info) {
         Number.isSafeInteger(info.retryAfterMs) && '建议等待 '+Math.ceil(info.retryAfterMs/1000)+' 秒'];
     const lines = [fields,request,response].map(row=>row.filter(Boolean).join(' · ')).filter(Boolean);
     if (info.thinking) lines.push(info.thinking);
+    const twinTail = {
+        plugin:'已提交插件通道，接管或放行以双马尾白名单和日志为准',
+        inactive:'未检测到启用的外置插件模块，沿用原通道',
+        direct:'按设置使用自定义副 API 直连',
+        host:'沿用酒馆原通道，由宿主转发',
+        probe:'连接测试不触发接管，请用实际回填或分析检查白名单',
+        retry:'接口拒绝工具参数' + ([400,422].includes(info.twinTailStatus) ? '（HTTP '+info.twinTailStatus+'）' : '') + '，已用原请求直连重试一次'
+    }[info.twinTail];
+    if (typeof twinTail === 'string') lines.push('双马尾 · ' + twinTail);
     lines.push(usage.length ? '用量（tokens） '+usage.join(' · ') : '未取得 token 用量');
     if (info.result) lines.push(info.result);
     if (info.finish === 'length' || info.finish === 'MAX_TOKENS' || info.finish === 'max_tokens' || info.finish === 'max_output_tokens') {

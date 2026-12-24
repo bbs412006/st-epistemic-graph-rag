@@ -76,7 +76,7 @@ export async function consolidateChapters(npcId,{useLlm,minFactsPerChapter,keepR
                         customSystemPrefix: apiCfg.customSystemPrefix || ''
                     });
                     const raw = await traceApiCall('阶段结晶',ctx,diagnostics=>boundedTurnWait(generateSummary(apiCfg, {
-                        ...STRUCTURED_EXTRACTION_OPTIONS,
+                        ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
                         kind,
                         systemPrompt: chapSys, requireComplete:true,
                         prompt: msgs[1].content,
@@ -303,7 +303,7 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
                     customSystemPrefix: config.customSystemPrefix || ''
                 });
                 const raw = await traceApiCall('世界书建档', ctx, diagnostics => boundedTurnWait(generateSummary(config, {
-                    ...STRUCTURED_EXTRACTION_OPTIONS,
+                    ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
                     kind,
                     systemPrompt: loreSys,
                     requireComplete: true,
@@ -627,7 +627,7 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
                 customSystemPrefix: config.customSystemPrefix || ''
             });
             const raw = await traceApiCall('世界书建档', ctx, diagnostics => boundedTurnWait(generateSummary(config, {
-                ...STRUCTURED_EXTRACTION_OPTIONS,
+                ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
                 kind,
                 systemPrompt: loreSys, requireComplete:true,
                 prompt: msgs[1].content,
@@ -929,7 +929,7 @@ export async function supplementBackfillProfiles(target,ctx,{signal,check,setPro
         try {
             const answers=await traceApiCall('智能补档',ctx,async diagnostics=>{
                 const raw=await boundedTurnWait(generateSummary(config,{
-                    ...STRUCTURED_EXTRACTION_OPTIONS,
+                    ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
                     kind,systemPrompt,prompt:packet.prompt,requireComplete:true,signal,diagnostics,
                     responseLength:Math.max(1536,batch.length*1300),timeoutMs:90000
                 },ctx),90000,signal);

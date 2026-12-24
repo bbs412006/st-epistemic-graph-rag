@@ -1,8 +1,8 @@
 # 哈罗记忆库设计文档
 
-[插件使用说明](../../README.md)　·　**v3.0.2**　·　[代码基线 dev 6a8d503](https://github.com/bbs412006/st-epistemic-graph-rag/commit/6a8d50339d5892cbd7022ff7b1f1b7c9147c2148)　·　三红 **1.6.0.18-haro（P36）**
+[插件使用说明](../../README.md)　·　**v3.1.4**　·　[双马尾联动](workflow.md#314-双马尾联动)　·　三红 **2.1.0.2-haro**
 
-这套文档说明当前版本如何展示、记录和使用记忆。示例沿用虚构聊天「雾港来信」。下图依次是角色记忆、双向关系和已兑现约定，点击可看原图。
+这套文档说明如何展示、记录和使用记忆。截图沿用 [v3.0.2](https://github.com/bbs412006/st-epistemic-graph-rag/commit/6a8d50339d5892cbd7022ff7b1f1b7c9147c2148) 的虚构聊天「雾港来信」。下图依次是角色记忆、双向关系和已兑现约定，点击可看原图。
 
 <p>
   <a href="images/memories.webp"><img src="images/memories.webp" width="228" alt="沈星的记忆列表"></a>

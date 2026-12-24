@@ -11,6 +11,7 @@ import { looksLikeCardTitleLabel, usesTransAmCalendar } from './turn_source.js';
 import { getContext } from '../../../extensions.js';
 import { graph } from './runtime_session.js';
 import { buildBackfillSystemPrompt, detectProviderModelInfo, detectTransAmKernel, generateSummary, STRUCTURED_EXTRACTION_OPTIONS } from './provider_api.js';
+import { twinTailActive } from './twintail_compat.js';
 import { resolveCustomPrompt } from './prompt_registry.js';
 import { indexedLoreCatalog } from './lore_profile_sync.js';
 import { formatNumberedProse, formatRosterHints, indexSentences, scanFloorRosterHints } from './sentence_anchor.js';
@@ -127,7 +128,9 @@ export function createBackfillRequests(ctx,settings,{controller,active,abortErr,
     });
     const runAttemptWithBackoff = async (targetBatch, { escaped = false, check }) => {
         const apiCfg = getSettings().summaryApi || { mode: 'tavern' };
-        const hostMode = apiCfg.mode === 'tavern' || apiCfg.mode === 'profile';
+        // Keep the external plugin in charge on transient host errors.
+        // The old TRANS-AM bypass retries change the global fetch chain.
+        const hostMode = (apiCfg.mode === 'tavern' || apiCfg.mode === 'profile') && !twinTailActive();
         let bypassFlag = undefined;
         let retriedBypass = false;
         for (let attempt = 0; ; attempt++) {

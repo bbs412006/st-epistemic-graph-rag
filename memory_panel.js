@@ -10,7 +10,7 @@ import { playPanelMotion } from './ui_motion.js';
 import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
 
-const PANEL_VERSION = '3.1.3';
+const PANEL_VERSION = '3.1.4';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -477,6 +477,15 @@ function apiFields(kind, title, config = {}, snap = {}) {
         </div>
       </div>
       ${!vector ? `<small class="egm-hint-text" data-state="apiModeHint"></small>
+      <label class="egm-field">
+        <span>双马尾 · 插件接管</span>
+        <select class="text_pole" aria-label="${title}双马尾接管" data-field="twinTailMode">
+          <option value="auto" ${!config.twinTailMode ? 'selected' : ''}>自动兼容（推荐）</option>
+          <option value="plugin" ${config.twinTailMode === 'plugin' ? 'selected' : ''}>允许双马尾接管</option>
+          <option value="direct" ${config.twinTailMode === 'direct' ? 'selected' : ''}>原通道（自定义接口直连）</option>
+        </select>
+        <small class="egm-hint-text" data-state="twinTailHint"></small>
+      </label>
       <div class="egm-thinking-options">
         <label class="egm-pref-row">
           <span>${analysis ? '分析时关闭思考' : '建图时关闭思考'}</span>
@@ -1973,7 +1982,7 @@ function settingsTabHtml(state = {}) {
         </label>
         <details class="egm-pref-fold">
           <summary>联动与升级说明</summary>
-          <p class="egm-hint-text">支持三红 Haro 版 1.5.0.4、1.5.0.9、1.5.1.16、1.6.0.9 和 1.6.0.18。升级会在本机生成 JSON 副本。导入后请启用新版历史脚本。</p>
+          <p class="egm-hint-text">支持三红 Haro 版 1.5.0.4、1.5.0.9、1.5.1.16、1.6.0.9、1.6.0.18 和 2.1.0.2。升级会在本机生成 JSON 副本。导入后请启用新版历史脚本。</p>
           <p class="egm-hint-text">近期正文供写作接续，旧摘要与记忆按角色知情筛选。同步只补未建图或提取不完整的楼层。已交接的归档会从请求滤除，三红世界书保持不变。</p>
         </details>
       </section>
@@ -2226,6 +2235,7 @@ function draft(kind) {
     const config = { mode: value('mode') };
     if (kind !== 'vector') {
         config.profileId = value('profileId');
+        if (['plugin','direct'].includes(value('twinTailMode'))) config.twinTailMode = value('twinTailMode');
         if (section.querySelector('[data-field="disableThinking"]')?.checked) {
             config.disableThinking = true;
         } else if (value('thinkingLevel') && value('thinkingLevel') !== 'default') {
@@ -2315,6 +2325,18 @@ function updateApiVisibility(section, preferred) {
     if (custom) custom.hidden = mode !== 'openai-compatible';
     if (profile) profile.hidden = mode !== 'profile';
     if (shared) shared.hidden = mode !== 'tavern' && mode !== 'inherit';
+    const twinHint = section.querySelector('[data-state="twinTailHint"]');
+    if (twinHint) {
+        const route = section.querySelector('[data-field="twinTailMode"]')?.value;
+        const inherit = mode === 'inherit' && route === 'auto';
+        const custom = (mode === 'inherit' ? actions.graphConnection?.()?.mode : mode) === 'openai-compatible';
+        const note = inherit ? '跟随建图的双马尾设置，也可在此单独选择。'
+            : route === 'direct' ? (custom ? '自定义副 API 使用原直连通道。' : '保留酒馆原通道，其他脚本仍可处理宿主请求。')
+            : (custom && route === 'auto' ? '接口明确拒绝工具参数时，直连重试一次。' : '') +
+              '在双马尾开启「对正文外插件生效」。实际回填或分析后，在白名单将「哈罗记忆库」设为「接管」。' +
+              (custom ? '仅使用可信脚本，插件可读取请求和密钥。' : '');
+        if (twinHint.textContent !== note) twinHint.textContent = note;
+    }
     const analysis = section.dataset.api === 'analysis';
     const isTavernMain = mode === 'inherit' ? actions.graphConnection?.()?.mode === 'tavern' : mode === 'tavern';
     if (modeHint) {
@@ -4340,6 +4362,7 @@ async function handleClick(event) {
                         const cfg=state[kind+'Api'];
                         for(const key of ['mode','baseUrl','model','apiFormat','customSystemPrefix','maxOutputTokens']) if(field(key)) field(key).value=cfg[key] || (key==='apiFormat'?'auto':'');
                         if (field('disableThinking')) {
+                            field('twinTailMode').value = cfg.twinTailMode || 'auto';
                             field('disableThinking').checked = cfg.disableThinking === true;
                             field('thinkingLevel').value = cfg.thinkingLevel || 'default';
                         }
@@ -7495,9 +7518,9 @@ function refreshPanel(panel, state) {
             continue;
         }
         if (kind !== 'vector') {
-            for (const key of ['customSystemPrefix','maxOutputTokens','thinkingLevel']) {
+            for (const key of ['customSystemPrefix','maxOutputTokens','thinkingLevel','twinTailMode']) {
                 const input = section.querySelector(`[data-field="${key}"]`);
-                const value = String(apiCfg?.[key] ?? (key === 'thinkingLevel' ? 'default' : ''));
+                const value = String(apiCfg?.[key] ?? (key === 'thinkingLevel' ? 'default' : key === 'twinTailMode' ? 'auto' : ''));
                 if (input && document.activeElement !== input && input.value !== value) input.value = value;
             }
             const thinking = section.querySelector('[data-field="disableThinking"]');

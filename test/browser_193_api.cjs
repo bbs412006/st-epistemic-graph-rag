@@ -63,9 +63,15 @@ async function check(browser,width) {
         await panel.locator('[data-api=analysis] .egm-api-scope').waitFor();
         assert.equal(await panel.locator('.egm-api-scope:visible').count(),3);
         assert.equal(await panel.locator('[data-api=vector] [data-field=thinkingLevel]').count(),0);
+        assert.equal(await panel.locator('[data-api=vector] [data-field=twinTailMode]').count(),0);
         await capture('scopes',panel.locator('.egm-apis'));
         await act(review,'toggleApiCard');
         assert.equal(await field(review,'mode').inputValue(),'inherit');
+        assert.equal(await field(review,'twinTailMode').inputValue(),'auto');
+        assert.match(await review.locator('[data-state=twinTailHint]').textContent(),/跟随建图/);
+        await pick(review,'twinTailMode','plugin');
+        assert.match(await review.locator('[data-state=twinTailHint]').textContent(),/白名单/);
+        await field(review,'stream').check();
         assert.equal(await field(review,'disableThinking').isChecked(),false);
         await pick(review,'thinkingLevel','medium');
         assert.match(await review.locator('[data-state=thinkingHint]').textContent(),/reasoning_effort = medium/);
@@ -80,6 +86,8 @@ async function check(browser,width) {
         await pick(review,'thinkingParam','reasoning');
         await capture('custom',review.locator('.egm-api-custom'));
         await act(graph,'toggleApiCard');
+        await pick(graph,'twinTailMode','direct');
+        assert.match(await graph.locator('[data-state=twinTailHint]').textContent(),/直连/);
         assert.equal(await graph.locator('[data-choice=thinkingLevel]').isVisible(),false);
         await field(graph,'disableThinking').uncheck();
         await pick(graph,'thinkingLevel','low');
@@ -100,6 +108,10 @@ async function check(browser,width) {
         });
         await act(review,'toggleApiCard');
         assert.equal(await field(review,'model').inputValue(),'analyst');
+        assert.equal(await field(review,'twinTailMode').inputValue(),'plugin');
+        assert.equal(await field(graph,'twinTailMode').inputValue(),'direct');
+        assert.equal(await field(review,'stream').isChecked(),true);
+        assert.equal(await field(graph,'stream').isChecked(),false);
         assert.equal(await field(review,'thinkingLevel').inputValue(),'medium');
         assert.equal(await field(review,'thinkingParam').inputValue(),'reasoning');
         assert.equal(await field(review,'apiKey').inputValue(),'');

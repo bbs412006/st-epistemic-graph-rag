@@ -91,11 +91,12 @@ class Element extends EventEmitter {
 }
 
 const rubyDir=process.env.RUBY_SCOPE_DIR;
-if (rubyDir && process.env.HARO_16018_PRESET) test('新三红、哈啰与 RUBY 使用真实联动入口，保持限权和顺序，过期建议不进入下一轮',async()=>{
+const linkedPreset=process.env.HARO_2102_PRESET || process.env.HARO_16018_PRESET;
+if (rubyDir && linkedPreset) test('新三红、哈啰与 RUBY 使用真实联动入口，保持限权和顺序，过期建议不进入下一轮',async()=>{
     const {registerHooks}=await import('node:module');
     assert.equal(typeof registerHooks,'function','RUBY 联测需要 node:module.registerHooks，请使用 Node 22.15+ 或 24 LTS');
     const {ctx,chat,api,env}=await session();
-    const {scripts}=JSON.parse(readFileSync(process.env.HARO_16018_PRESET,'utf8')).extensions.tavern_helper;
+    const {scripts}=JSON.parse(readFileSync(linkedPreset,'utf8')).extensions.tavern_helper;
     const mount=await checkedWriter(scripts.find(s=>s.content?.includes('function mountRubyWriting(')).content,local);
     const host=new Element(), events=new EventEmitter(), body=new Element(),tabs=new Element();
     const stage=[],calls=[];

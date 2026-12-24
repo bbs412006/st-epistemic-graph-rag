@@ -7,6 +7,7 @@ import {stableDigestHex} from './scoring_cache.js';
 export function analysisProvider(settings, analysis = settings.analysisApi) {
     if (analysis?.mode && analysis.mode !== 'inherit') return {kind:'analysis', config:{...analysis}};
     const config = {...(settings.summaryApi || {mode:'tavern'})};
+    if (analysis?.twinTailMode) config.twinTailMode = analysis.twinTailMode;
     for (const key of ['disableThinking','thinkingLevel','thinkingParam','maxOutputTokens','customSystemPrefix','stream']) {
         if (analysis?.[key] === undefined) delete config[key];
         else config[key] = analysis[key];
@@ -26,7 +27,8 @@ export function destination(api,ctx) {
         } catch { return null; }
     }
     return [api.mode,api.baseUrl,id,api.model,api.apiFormat,profile?.api,profile?.model,
-        profile?.['api-url'],profile?.apiUrl,profile?.baseUrl,profile?.proxy,profile?.preset];
+        profile?.['api-url'],profile?.apiUrl,profile?.baseUrl,profile?.proxy,profile?.preset,
+        ...(api.twinTailMode ? [api.twinTailMode] : [])];
 }
 
 export async function evaluateRecall({entry,replyText,config,kind,model,signal,diagnostics,send,chatId='',cache=null,forceRefresh=false,customSystemRules=''}) {
@@ -37,7 +39,7 @@ export async function evaluateRecall({entry,replyText,config,kind,model,signal,d
     const prompt=buildRecallJudgePrompt(entry,{replyText});
     // Codex #4 修复：在缓存任务内部完成 parseRecallJudgeResponse 校验，确保畸形 JSON 绝不写入缓存毒化后续重试
     const fetchAndValidateRaw=async (runSignal)=>{
-        const rawText=await send(config,{kind,systemPrompt,prompt,diagnostics,requireComplete:true,
+        const rawText=await send(config,{kind,systemPrompt,prompt,diagnostics,singleResult:true,requireComplete:true,
             responseLength:1024,signal:runSignal,timeoutMs:120000});
         if (diagnostics) {
             diagnostics.responseChars=rawText?.length;
@@ -57,6 +59,7 @@ export async function evaluateRecall({entry,replyText,config,kind,model,signal,d
             model:config.model||'',
             apiFormat:config.apiFormat||'auto',
             profileId:config.profileId||'',
+            twinTailMode:config.twinTailMode||'auto',
             systemPrompt,
             prompt
         });

@@ -1,3 +1,10 @@
+// Opt in only reviewed versions. The CLI and the in-panel updater must
+// agree on the kernel, tier switching and archive contract of a release.
+export const usesScopedWorkflow = v => v === '1.6.0.18' || v === '2.1.0.2';
+export const usesTierSwitches = v => v === '1.6.0.9' || usesScopedWorkflow(v);
+export const usesNativeDice = v => v === '1.5.1.16' || usesTierSwitches(v);
+export const isModernPreset = v => v === '1.5.0.9' || usesNativeDice(v);
+
 // Match the shipped functions as LF-normalized UTF-16 without running imported code.
 export function fingerprint(text) {
     let h = 2166136261;

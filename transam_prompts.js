@@ -1,4 +1,4 @@
-import { fingerprint } from './transam_patch_utils.js';
+import { fingerprint, isModernPreset as modernVersion, usesNativeDice as nativeVersion, usesScopedWorkflow, usesTierSwitches } from './transam_patch_utils.js';
 
 // Patch existing entries in place. The console compares the live
 // row with its factory text on a tier change and saves differences as overrides.
@@ -33,8 +33,6 @@ const nativeMainline = {
     'ta-writing-brief': {'2275:605acb24':'4H'},
     'ta-cot-brief': {'2187:1be72d11':'shared', '2333:f9d90d32':'4N'},
 };
-const nativeVersion = version => ['1.5.1.16','1.6.0.9','1.6.0.18'].includes(version);
-const modernVersion = version => version === '1.5.0.9' || nativeVersion(version);
 
 // The host expands these four slots in the original turn. Keep the whole
 // instruction inside the existing gate so the blind tool can replace it.
@@ -170,20 +168,38 @@ commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|in
 </ta_rule_haro_memory>`;
 }
 
+// Inline generation has no numbered evidence packet. Reserve sentence IDs
+// for the plugin's later extraction calls and keep verbatim evidence here.
+export function stratifiedGraphRule() {
+    return `<ta_rule_haro_memory>
+<!-- haro-bridge v1 -->
+Slot 8 只输出一次 <ta_graph_delta>纯 JSON 对象</ta_graph_delta>。storyTime 照抄本轮 ta_time，缺则略。
+逐场核到末句，小总结只查漏。只记影响后续的决定或约定、揭晓、易手、状态变化、关系转折、剧情推进。合并同一事件的过程，按知情范围拆开隐情和迹象。例：拿信、拆封、读信后得知开会，只记通知和实际读者。
+{"present":["结尾在场者"],"earlierPresent":["切场前在场者"],"trackedNpcs":["具名要角"],"userPresent":["上条发言听者"],"storyTime":"","location":"","aliases":{"真名":["专属别名"]},"facts":[{"id":"按前缀","category":"decision|reveal|transfer|state|relation|plot","content":"事实短句","entities":[],"keywords":[],"isSecret":false,"supersedesFactId":null}],"grants":[{"npcId":"真名","factId":"对应id","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","quote":"正文逐字原句"}]}
+主角与NPC同等建图授权。旁白我、你、真名按视角识别，台词里的我归说话者。npcId 用真名，主角也可用 user。引文带姓名，原文只有代词时保留原称呼和相邻指代依据，禁止改写。
+逐事给亲历双方和确有见闻者各写 grant。仅在场或被提及不授权，按事发时的视听范围核对。转述填 sourceNpc 和所闻 distortedContent，推断填 basisFactIds 和本人推测。隐蔽细节填 noticedCue。身份揭晓单记秘密，不把面具身份写进 aliases。
+选项、假设、落选分支、玩家未说出口的心思不入图。无新增才填 noNewFacts:true 和空 facts、grants，仍记在场及听者。
+facts 可附 importance=milestone|high|normal|low、focalEntities、secondaryEntities。持久变化附 state{entity,field,value} 和 quote，物品持有、所有、存放分记。伏笔附 narrative{key,status,importance}，状态 open|progress|partial|resolved，沿用旧编号。
+profilePatches:[{npc,role,appearance,status,publicTraits,privateTraits,quote}]
+relations:[{from,to,stance,trust,note,evidence,factId}]。逐人单向照录。
+commitments:[{action,id,content,knowers,withNpcs,triggerLocation,triggerTime,triggerItems,condition,quote,factId}]。action 取 add|progress|partial|reschedule|fulfill|cancel|breach|inform。更新沿用编号，提议、重提、到期不算履约。
+</ta_rule_haro_memory>`;
+}
+
 export function reviseHaroRule(content, version = '1.5.0.4') {
     if (typeof content !== 'string' || version !== '1.5.0.4' && !modernVersion(version)) return content;
     const lf = content.replace(/\r\n/g, '\n');
     const signature = fingerprint(lf);
     // Only upgrade a recognized factory rule. Do not rewrite customized
     // content or silently migrate the previous 1.5 branch to a new contract.
-    const tiered = version === '1.6.0.9' || version === '1.6.0.18';
+    const tiered = usesTierSwitches(version);
     const stock = ['1544:4691383b', '1557:c49e980a', '1559:6760603d', '1559:b9a1ba78', '1559:f6d2c995'];
-    // Haro 2.6's P36 is specific to TRANS-AM 1.6.0.18. Do not add this
+    // The scoped contract was introduced with TRANS-AM 1.6.0.18. Do not add this
     // fingerprint to stock: earlier releases use a different contract.
     const priorP36 = signature==='1550:ed717e1d' || signature==='1559:504a9c7c';
     if (signature !== '2278:756defb0' && !(modernVersion(version) && stock.includes(signature)) &&
-        !(version==='1.6.0.18' && (priorP36 || [compactGraph(true),compactGraph(true,true),previousScopedGraphRule(),previousP36GraphRule(),scopedGraphRule()].includes(lf))) && !(tiered && lf === compactGraph(false))) return content;
-    const next = version==='1.6.0.18' ? scopedGraphRule() : modernVersion(version) ? compactGraph(tiered) : lf
+        !(usesScopedWorkflow(version) && (priorP36 || [compactGraph(true),compactGraph(true,true),previousScopedGraphRule(),previousP36GraphRule(),scopedGraphRule()].includes(lf))) && !(tiered && lf === compactGraph(false))) return content;
+    const next = version === '2.1.0.2' ? stratifiedGraphRule() : usesScopedWorkflow(version) ? scopedGraphRule() : modernVersion(version) ? compactGraph(tiered) : lf
         .replace(/4\. 严格知情授权：[^\n]+/, '4. 逐条授权：present 只说明在场，trackedNpcs 只供登记。只给确实亲历、看见、听见或有明确传递渠道的具名者 grants。可见迹象与隐情分开，看到手抖不代表知道原因。subtle:true 填实际察觉机会 noticedCue。INFERRED 用 basisFactIds 引用本人已有线索，保留不确定性。转述写 sourceNpc，distortedContent 只写听者收到的版本。玩家未说出口的内容不入图。')
         .replace(/5\. 状态演进与无事处理：[^\n]+/, '5. 物品易手、伤势变化等记录最新状态，有可核对的旧事实才填 supersedesFactId（如 f1）。重提约定不算履行。没有新事实时 facts 和 grants 为空数组，仍按实填 present 和 userPresent，别把被提及者算作在场。');
     return content.includes('\r\n') ? next.replaceAll('\n', '\r\n') : next;

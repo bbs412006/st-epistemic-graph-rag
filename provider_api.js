@@ -1,4 +1,5 @@
 import { TRANSAM_GRAPH_RAG_MARKER, TRANSAM_BIG_SUMMARY_MARKER, getTransAmBridge, readTransAmKernelState } from './transam_bridge.js';
+import { rejectedPluginTool, twinTailActive, twinTailMessages, twinTailResult } from './twintail_compat.js';
 
 const sessionKeys = new Map();
 
@@ -193,6 +194,7 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
     const mode = config.mode ?? modes[0];
     if (!modes.includes(mode)) throw new Error('请选择有效的 API 连接方式');
     const out = { mode };
+    if (text && ['direct','plugin'].includes(config.twinTailMode)) out.twinTailMode = config.twinTailMode;
     if (mode === 'profile') {
         out.profileId = String(config.profileId || '').trim();
         if (!out.profileId) throw new Error('请选择一个连接档');
@@ -657,7 +659,10 @@ async function extractSafeErrorStatus(response, info) {
         let parsed = null;
         try { parsed = JSON.parse(text); } catch { /* plain text error body */ }
         if (parsed?.error) noteProviderError(info, parsed.error);
-        const rejected = classifyStructuredConstraintRejection(parsed?.error, parsed ? '' : text);
+        // Plugin tools can be rejected with the same INVALID_ARGUMENT code
+        // as structured output. Never mistake this for a JSON/temperature cap.
+        const rejected = rejectedPluginTool(response.status, parsed?.error ?? parsed ?? text)
+            ? {pluginTool:true} : classifyStructuredConstraintRejection(parsed?.error, parsed ? '' : text);
         const status = parsed?.error?.status ?? parsed?.error?.code;
         const tag = typeof status === 'string' && /^[A-Z][A-Z0-9_]{1,40}$/.test(status) ? status : '';
         return { tag, rejected };
@@ -1149,13 +1154,12 @@ function noteModel(info, model, key) {
     }
 }
 
-async function compatibleRequest(kind, config, payload, keyOverride, signal, info, stream = false) {
+async function compatibleRequest(kind, config, payload, keyOverride, signal, info, stream = false, send = resolveDirectFetch()) {
     const key = resolveApiKey(kind, config, keyOverride);
     noteModel(info, config.model, key);
     const apiRoot = buildApiRootUrl(config.baseUrl, 'openai');
     const url = apiRoot + (kind === 'vector' ? '/embeddings' : '/chat/completions');
-    const directFetch = resolveDirectFetch();
-    const response = await directFetch(url, {
+    const response = await send.call(globalThis, url, {
         method: 'POST', credentials: 'omit', redirect: 'error',
         ...(signal ? { signal } : {}),
         headers: {
@@ -1168,13 +1172,12 @@ async function compatibleRequest(kind, config, payload, keyOverride, signal, inf
     return stream ? readOpenAiStreamResponse(response, info, signal) : readProviderResponse(response, info);
 }
 
-async function googleRequest(kind, config, endpointPath, payload, keyOverride, signal, info, stream = false) {
+async function googleRequest(kind, config, endpointPath, payload, keyOverride, signal, info, stream = false, send = resolveDirectFetch()) {
     const key = resolveApiKey(kind, config, keyOverride);
     noteModel(info, config.model, key);
     const apiRoot = buildApiRootUrl(config.baseUrl, 'google');
     const url = apiRoot + endpointPath;
-    const directFetch = resolveDirectFetch();
-    const response = await directFetch(url, {
+    const response = await send.call(globalThis, url, {
         method: 'POST', credentials: 'omit', redirect: 'error',
         ...(signal ? { signal } : {}),
         headers: {
@@ -1402,7 +1405,8 @@ function supportsSamplingTemperature(model, thinking) {
 
 export async function generateSummary(config, {
     systemPrompt = '', prompt = '', responseLength, signal, timeoutMs = 300000, requireComplete = false,
-    graphBuild = false, kind, diagnostics, bypassTransAmFetch, temperature, jsonMode = false
+    graphBuild = false, kind, diagnostics, bypassTransAmFetch, temperature, jsonMode = false,
+    probe = false, singleResult = false
 } = {}, ctx = {}, keyOverride) {
     // Only explicitly scoped calls use thinking overrides. A shared analysis
     // connection uses the summary key namespace with its own generation options.
@@ -1416,10 +1420,21 @@ export async function generateSummary(config, {
     responseLength = normalized.maxOutputTokens ?? responseLength;
     const hasExplicitLength = hasExplicitResponseLength(responseLength);
     const timeoutSec = Math.max(1, Math.round((Number(timeoutMs) || 300000) / 1000));
-    const shouldBypassFetch = bypassTransAmFetch === true || (bypassTransAmFetch !== false && isTransAmPluginToolDisabled());
+    const custom = normalized.mode === 'openai-compatible';
+    const external = twinTailActive();
+    const usePlugin = external && !probe && normalized.twinTailMode !== 'direct' && bypassTransAmFetch !== true;
+    const original = {systemPrompt,prompt};
+    if (usePlugin) ({systemPrompt,prompt} = twinTailMessages(systemPrompt,prompt,singleResult));
+    const decode = text => usePlugin && singleResult ? twinTailResult(text) : text;
+    // The external plugin tab is independent of TRANS-AM's tool setting.
+    // A single request must not disable an active interceptor for other jobs.
+    const shouldBypassFetch = !custom && !external && (bypassTransAmFetch === true ||
+        (bypassTransAmFetch !== false && isTransAmPluginToolDisabled()));
     const runMaybeBypass = fn => (shouldBypassFetch ? withTransAmFetchBypass(fn) : fn());
     const useStream = normalized.stream === true && normalized.mode !== 'tavern';
     if (diagnostics) {
+        if (external || normalized.twinTailMode) diagnostics.twinTail =
+            probe ? 'probe' : usePlugin ? 'plugin' : !external ? 'inactive' : custom ? 'direct' : 'host';
         diagnostics.protocol = normalized.mode === 'openai-compatible' ? resolveProviderApiFormat(normalized) : normalized.mode;
         diagnostics.stream = useStream;
         diagnostics.limit = hasExplicitLength ? responseLength : null;
@@ -1445,7 +1460,7 @@ export async function generateSummary(config, {
         if (typeof content !== 'string' || !content.trim()) {
             throw Object.assign(new Error('酒馆主接口返回为空（可能上游超时或思考链占满输出）'), { code: 'EMPTY_OUTPUT' });
         }
-        return finalText(content);
+        return decode(finalText(content));
     }
 
     if (normalized.mode === 'profile') {
@@ -1481,7 +1496,7 @@ export async function generateSummary(config, {
         noteProviderReply(diagnostics, result);
         if (requireComplete) checkOutputLimit(result);
         if (typeof content !== 'string' || !content.trim()) throw Object.assign(new Error('连接档未返回文本'), { code: 'EMPTY_OUTPUT' });
-        return finalText(content);
+        return decode(finalText(content));
     }
 
     const format = resolveProviderApiFormat(normalized);
@@ -1490,12 +1505,16 @@ export async function generateSummary(config, {
 
     const reqTemp = typeof temperature === 'number' && Number.isFinite(temperature) && temperature >= 0 && temperature <= 2
         ? temperature : undefined;
-    const capKey = structuredConstraintKey(format, normalized);
+    const liveFetch = globalThis.fetch;
+    const directFetch = resolveDirectFetch(liveFetch);
+    const directKey = structuredConstraintKey(format, normalized);
+    const capKey = usePlugin ? 'twintail|' + directKey : directKey;
     const cap = structuredConstraintCaps.get(capKey) || {};
-    let applyTemp = reqTemp !== undefined && !cap.noTemperature && supportsSamplingTemperature(normalized.model, thinking);
+    const wantsTemp = reqTemp !== undefined && supportsSamplingTemperature(normalized.model, thinking);
+    let applyTemp = wantsTemp && !cap.noTemperature;
     let applyJson = jsonMode === true && !cap.noJsonMode;
 
-    const sendDirect = async () => {
+    const sendText = async (send, active, input) => {
         if (diagnostics) {
             if (applyTemp) diagnostics.temperature = reqTemp;
             else delete diagnostics.temperature;
@@ -1506,8 +1525,8 @@ export async function generateSummary(config, {
             const cleanModel = stripGoogleModelPrefix(normalized.model);
             if (!cleanModel) throw new Error('请填写模型名称');
             const payload = {
-                ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
-                contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                ...(input.systemPrompt ? { systemInstruction: { parts: [{ text: input.systemPrompt }] } } : {}),
+                contents: [{ role: 'user', parts: [{ text: input.prompt }] }],
                 generationConfig: {
                     ...(hasExplicitLength ? { maxOutputTokens: responseLength } : {}),
                     ...(applyTemp ? { temperature: reqTemp } : {}),
@@ -1517,65 +1536,83 @@ export async function generateSummary(config, {
                 safetySettings: GOOGLE_SAFETY_SETTINGS,
             };
             const endpointPath = `/models/${encodeURIComponent(cleanModel)}:${useStream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`;
-            const data = await runWithAbortAndTimeout(
-                effectiveSignal => googleRequest(account, normalized, endpointPath, payload, keyOverride, effectiveSignal, diagnostics, useStream),
-                { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
-            );
+            const data = await googleRequest(account, normalized, endpointPath, payload, keyOverride, active, diagnostics, useStream, send);
             if (requireComplete) checkOutputLimit(data);
             return extractGoogleText(data);
         }
 
         const payload = {
             model: normalized.model,
-            messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
+            messages: [{ role: 'system', content: input.systemPrompt }, { role: 'user', content: input.prompt }],
             ...(applyTemp ? { temperature: reqTemp } : {}),
             ...(applyJson ? { response_format: { type: 'json_object' } } : {}),
             ...thinking?.params,
             stream: useStream
         };
         if (hasExplicitLength) payload.max_tokens = responseLength;
-        const data = await runWithAbortAndTimeout(
-            effectiveSignal => compatibleRequest(account, normalized, payload, keyOverride, effectiveSignal, diagnostics, useStream),
-            { signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址` }
-        );
+        const data = await compatibleRequest(account, normalized, payload, keyOverride, active, diagnostics, useStream, send);
         const text = extractChoiceText(data, requireComplete);
         if (typeof text !== 'string' || !text.trim()) throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
         return text;
     };
 
-    const fallbacks = [];
-    for (let retry = 0; retry < 3; retry++) {
-        try {
-            return await sendDirect();
-        } catch (err) {
-            const rejected = err?.[REJECTED_CONSTRAINTS];
-            const status = Number(err?.status);
-            if (!(applyTemp || applyJson) || ![400, 422].includes(status) || !rejected || err?.name === 'AbortError') {
-                throw err;
-            }
-            let nextTemp = applyTemp;
-            let nextJson = applyJson;
-            if (rejected.jsonMode && applyJson) nextJson = false;
-            if (rejected.temperature && applyTemp) nextTemp = false;
-            if (nextJson === applyJson && nextTemp === applyTemp && rejected.genericParam && !thinking) {
-                if (applyJson) nextJson = false;
-                else if (applyTemp) nextTemp = false;
-            }
-            if (nextJson === applyJson && nextTemp === applyTemp) throw err;
-            const patch = {};
-            if (applyJson && !nextJson) { patch.noJsonMode = true; fallbacks.push('json_mode'); }
-            if (applyTemp && !nextTemp) { patch.noTemperature = true; fallbacks.push('temperature'); }
-            setStructuredConstraintCap(capKey, patch);
-            applyJson = nextJson;
-            applyTemp = nextTemp;
-            if (diagnostics) {
-                delete diagnostics.parameter;
-                delete diagnostics.providerCode;
-                diagnostics.constraintFallback = fallbacks.join(',');
+    // A single deadline covers the stream, the existing constraint retries
+    // and any one-off retry of the original request without plugin tools.
+    const runText = async active => {
+        const fallbacks = [];
+        for (let retry = 0; retry < 3; retry++) {
+            try {
+                if (active?.aborted) throw createAbortError();
+                return decode(await sendText(usePlugin ? liveFetch : directFetch, active, {systemPrompt,prompt}));
+            } catch (err) {
+                const rejected = err?.[REJECTED_CONSTRAINTS];
+                const status = Number(err?.status);
+                if (active?.aborted || err?.name === 'AbortError' || ![400,422].includes(status) || !rejected) throw err;
+                if (rejected.pluginTool) {
+                    if (!usePlugin || normalized.twinTailMode === 'plugin' || liveFetch === directFetch) throw err;
+                    const directCaps = structuredConstraintCaps.get(directKey);
+                    applyTemp = wantsTemp && !directCaps?.noTemperature;
+                    applyJson = jsonMode === true && !directCaps?.noJsonMode;
+                    if (diagnostics) {
+                        diagnostics.twinTail = 'retry';
+                        diagnostics.twinTailStatus = status;
+                        diagnostics.promptChars = original.systemPrompt.length + original.prompt.length;
+                        delete diagnostics.http;
+                        delete diagnostics.parameter;
+                        delete diagnostics.providerCode;
+                    }
+                    return sendText(directFetch, active, original);
+                }
+                if (!(applyTemp || applyJson)) {
+                    throw err;
+                }
+                let nextTemp = applyTemp;
+                let nextJson = applyJson;
+                if (rejected.jsonMode && applyJson) nextJson = false;
+                if (rejected.temperature && applyTemp) nextTemp = false;
+                if (nextJson === applyJson && nextTemp === applyTemp && rejected.genericParam && !thinking) {
+                    if (applyJson) nextJson = false;
+                    else if (applyTemp) nextTemp = false;
+                }
+                if (nextJson === applyJson && nextTemp === applyTemp) throw err;
+                const patch = {};
+                if (applyJson && !nextJson) { patch.noJsonMode = true; fallbacks.push('json_mode'); }
+                if (applyTemp && !nextTemp) { patch.noTemperature = true; fallbacks.push('temperature'); }
+                setStructuredConstraintCap(capKey, patch);
+                applyJson = nextJson;
+                applyTemp = nextTemp;
+                if (diagnostics) {
+                    delete diagnostics.parameter;
+                    delete diagnostics.providerCode;
+                    diagnostics.constraintFallback = fallbacks.join(',');
+                }
             }
         }
-    }
-    throw new Error('自定义接口参数降级重试失败');
+        throw new Error('自定义接口参数降级重试失败');
+    };
+    return runWithAbortAndTimeout(runText, {
+        signal, timeoutMs, timeoutMessage: `自定义接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址`
+    });
 }
 
 // A provider can omit every index and use input order. Once an index is
@@ -1726,7 +1763,7 @@ async function runProviderTest(kind, config, ctx = {}, keyOverride, diagnostics)
         const override = Boolean(normalized.disableThinking || normalized.thinkingLevel);
         const streamSuffix = normalized.stream === true && normalized.mode !== 'tavern' ? ' · 流式传输' : '';
         await generateSummary(normalized, {
-            systemPrompt:'Return only the supplied token.', prompt:'SYNTHETIC_LOCAL_TEST', kind,
+            systemPrompt:'Return only the supplied token.', prompt:'SYNTHETIC_LOCAL_TEST', kind, probe:true,
             requireComplete:override, responseLength:1024, timeoutMs:90000, diagnostics
         }, ctx, keyOverride);
         if (override && diagnostics?.thinking) {

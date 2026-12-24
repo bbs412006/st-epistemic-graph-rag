@@ -1,4 +1,4 @@
-import { fingerprint, patchStockFunctions } from './transam_patch_utils.js';
+import { fingerprint, patchStockFunctions, isModernPreset } from './transam_patch_utils.js';
 
 // Identical stock 1.5.0.9 and 1.5.1.16 expressions and replacement templates, including route,
 // scope and ID. The user can independently rename, reorder and toggle them.
@@ -129,7 +129,7 @@ function revise(rule, number) {
 
 export function patchSafeRegex(preset) {
     const rules = preset?.extensions?.regex_scripts;
-    if (!['1.5.0.9','1.5.1.16','1.6.0.9','1.6.0.18'].includes(preset?.extensions?.transam_console?.presetVersion) || !Array.isArray(rules)) return false;
+    if (!isModernPreset(preset?.extensions?.transam_console?.presetVersion) || !Array.isArray(rules)) return false;
     const counts = new Map();
     for (const rule of rules) if (rule?.id) counts.set(rule.id, (counts.get(rule.id) || 0) + 1);
     let changed = false;

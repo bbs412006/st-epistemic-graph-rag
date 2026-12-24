@@ -3,7 +3,7 @@ import {pathToFileURL} from 'node:url';
 import {resolve} from 'node:path';
 const haroPath = file => resolve(process.env.HARO_DIR,file);
 const modules = Object.assign({}, ...await Promise.all(
-    ['task_scheduler','turn_identity','graph_ingest','recall_pipeline','judge_tasks','profile_review','lore_profile_sync']
+    ['task_scheduler','turn_identity','graph_ingest','recall_pipeline','judge_tasks','twintail_compat','prompt_registry','sentence_anchor','backfill_evidence','profile_review','lore_profile_sync']
         .map(file => import(pathToFileURL(haroPath(file+'.js'))))));
 const { auditMemory } = await import(pathToFileURL(haroPath('memory_audit.js')));
 import assert from 'node:assert/strict';

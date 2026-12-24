@@ -19,3 +19,4 @@ export {quoteMatches} from '../backfill_evidence.js';
 export * from '../prompt_registry.js';
 export * from '../sentence_anchor.js';
 export {STRUCTURED_EXTRACTION_OPTIONS} from '../provider_api.js';
+export {twinTailActive} from '../twintail_compat.js';
