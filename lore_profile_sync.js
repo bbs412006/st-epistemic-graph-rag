@@ -269,13 +269,17 @@ export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [],
         // Do not even expose gated text as a title, prompt or cache key.
         const title=resolvedComment || resolvedKeys?.slice(0, 3).join('/') || '未命名';
         const gated=STAGE_GATED_HEADING_RE.test(title);
-        const own=resolvedComment===cleanName || resolvedKeys?.includes(cleanName);
+        const own = resolvedComment.toLowerCase() === nameLower ||
+            (Array.isArray(resolvedKeys) && resolvedKeys.some(k => String(k || '').trim().toLowerCase() === nameLower));
         const clean=partitionLore(resolvedContent,gated);
         // Scope both the heuristic and the optional model's input. A single
         // named character entry may still include the name as its first line.
         const scoped=personSection(clean.text,cleanName,resolvedKeys,aliases);
         if (own && stages.length<16) stages.push(...clean.stages.slice(0,16-stages.length));
-        const snippet = scoped.slice(0, Math.max(300, maxChars - used));
+        const headerOverhead = `【世界书条目：${title}】\n`.length + (picked.length ? 2 : 0);
+        const avail = maxChars - used - headerOverhead;
+        if (avail < 80) break;
+        const snippet = scoped.slice(0, avail);
         if (!snippet) continue;
         // Mention count and aliases can help find context but cannot give
         // the target a different character’s labeled ability.
@@ -287,7 +291,7 @@ export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [],
         const uid=entry.uid===entry.comment+'|'+fnv1aHex(entry.content)
             ? entry.comment+'|'+fnv1aHex(clean.text) : entry.uid;
         picked.push({ ...entry, comment: resolvedComment || entry.comment, keys: resolvedKeys, uid, content:snippet, snippet, own, ...(named && {named:true}) });
-        used += snippet.length + 32;
+        used += headerOverhead + snippet.length;
         if (used >= maxChars) break;
     }
 
@@ -535,8 +539,9 @@ export function heuristicExtractProfileFromLore(npcName, combinedText) {
 export function localBackfillProfile(ctx,npcName,match) {
     const card=ctx.characters?.[ctx.characterId];
     const out={};
+    const npcLower = String(npcName || '').toLowerCase();
     for (const entry of match.matched) {
-        if (!entry.own && !entry.named && !entry.comment?.includes(npcName)) continue;
+        if (!entry.own && !entry.named && !(npcLower && String(entry.comment || '').toLowerCase().includes(npcLower))) continue;
         const snippet=resolveLorePlaceholders(entry.snippet,{userName:ctx.name1,charName:npcName});
         const fields=staticProfileFields(snippet,{structured:true});
         for (const [key,value] of Object.entries(fields)) out[key] ??= value;
@@ -680,8 +685,9 @@ export function profileSettingSources(ctx,name,match) {
         }
         if (current && !samples.some(s=>s.text===current)) samples.push({text:current,card});
     };
+    const nameLower = String(name || '').toLowerCase();
     for (const entry of match.matched) {
-        if (entry.own || entry.named || entry.comment?.includes(name)) add(entry.snippet);
+        if (entry.own || entry.named || (nameLower && String(entry.comment || '').toLowerCase().includes(nameLower))) add(entry.snippet);
     }
     const card=ctx.characters?.[ctx.characterId];
     if (String(card?.data?.name || card?.name || '').trim()===name) {
@@ -763,14 +769,20 @@ function extractBestJsonObject(raw, predicate = null) {
     return candidates[candidates.length - 1];
 }
 
-export function parseLoreProfileResponse(rawText, npcName = '') {
+export function parseLoreProfileResponse(rawText, npcName = '', { userName = '', charName = '' } = {}) {
     const isProfileObj = (obj) => ['identity', 'role', 'affiliation', 'appearance', 'status', 'publicTraits', 'privateTraits', 'aliases', 'abilities', 'relations']
         .some(k => Object.hasOwn(obj, k));
     const parsed = extractBestJsonObject(rawText, isProfileObj);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const cleanStr = (v) => (typeof v === 'string' && !isProfileHeading(v) ? v.replace(/\s+/g, ' ').trim().slice(0, 140) : '');
+    const resolveText = (v) => (typeof v === 'string' && (userName || charName))
+        ? resolveLorePlaceholders(v, { userName, charName })
+        : v;
+    const cleanStr = (v) => {
+        const resolved = resolveText(v);
+        return (typeof resolved === 'string' && !isProfileHeading(resolved) ? resolved.replace(/\s+/g, ' ').trim().slice(0, 140) : '');
+    };
     const cleanList = (arr, filterGeneric = false) => (Array.isArray(arr) ? arr : [])
-        .map(v => (typeof v === 'string' ? v.trim() : ''))
+        .map(v => (typeof v === 'string' ? resolveText(v).trim() : ''))
         .filter(v => v && v.length <= 24 && v.toLowerCase() !== String(npcName || '').trim().toLowerCase() && (!filterGeneric || !isGenericTitleAlias(v)))
         .slice(0, 8);
     const relations = [];
@@ -778,7 +790,7 @@ export function parseLoreProfileResponse(rawText, npcName = '') {
     if (Array.isArray(parsed.relations)) {
         for (const raw of parsed.relations) {
             if (!raw || typeof raw !== 'object' || relations.length >= 6) continue;
-            const target = cleanLoreRelationTarget(raw.target || raw.to || '', npcName);
+            const target = cleanLoreRelationTarget(resolveText(raw.target || raw.to || ''), npcName);
             if (!target) continue;
             const tKey = target.toLowerCase();
             if (seenRel.has(tKey)) continue;
@@ -850,8 +862,9 @@ export function buildSilentTurnExtractionMessages({
         '9. 仅输出一个严格合法的 JSON 对象，不要代码块或额外说明：',
         '{"storyTime":"","location":"","present":[],"earlierPresent":[],"trackedNpcs":["本轮重要具名角色"],"userPresent":[],"facts":[{"id":"f1","category":"decision|reveal|transfer|state|relation|plot","content":"","quoteIds":[1],"quote":"正文原句","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"角色真名","factId":"f1","sourceType":"ACTOR","quoteIds":[1],"quote":"含角色名的本人获知原句"}],"aliases":{},"profilePatches":[{"npc":"角色真名","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quoteIds":[1],"quote":"具名原句"}],"relations":[{"from":"角色A","to":"目标B","kind":"","stance":"","polarity":"positive|neutral|tense|hostile","trust":"","note":"","evidenceIds":[1],"factId":"f1"}],"commitments":[]}'
     ].join('\n');
+    const pName = personaName || '';
     const sys = typeof customSystemRules === 'string' && customSystemRules.trim()
-        ? interpolatePromptTemplate(customSystemRules.trim(), { personaName: personaName || '' })
+        ? interpolatePromptTemplate(customSystemRules.trim(), { personaName: pName }).replace(pName ? /(?!)/ : /「\s*」/g, '')
         : defaultSys;
 
     const metaLines = [

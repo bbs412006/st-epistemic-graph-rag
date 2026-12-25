@@ -626,7 +626,10 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
     const structure = reconcileFloors(context);
     if (structure) {
         try { await boundedTurnWait(structure, 300, jobState.turnController?.signal); }
-        catch { return pause('楼层刚有删改，尚未确认当前分支。请在重排完成后重试。'); }
+        catch (err) {
+            if (err?.code === 'TURN_TIMEOUT') trace.waitTimeout = true;
+            return pause('楼层刚有删改，尚未确认当前分支。请在重排完成后重试。');
+        }
     }
     if (myEpoch !== promptState.generationEpoch || startChatId !== currentChatId()) return;
     const writeActive = Boolean(startChatId && (storeState.activeWriteContext?.chatId === startChatId || storeState.unsavedGraph === startChatId));
@@ -750,7 +753,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
     const sourceStamps = s.llmRerank === true ? queryRows.filter(row => rawChat[row.floor]).map(({ floor }) => [floor, floorStamp(rawChat[floor])]) : [];
     const sourcesCurrent = () => sourceStamps.every(([floor, stamp]) => getContext()?.chat?.[floor] && floorStamp(getContext().chat[floor]) === stamp);
     const reranking = createRerankTurn({
-        chatId: startChatId, epoch: myEpoch, settings: s, context, background: background || localRetry, maxPromptChars,
+        chatId: startChatId, epoch: myEpoch, floor: trace?.floor, settings: s, context, background: background || localRetry, maxPromptChars,
         isCurrent: () => viewCurrent() && sourcesCurrent() &&
             samePerspective({ activeNpc: resolvedNpc, isSceneMode, personaStamp: expectedPersona }, getContext())
     });
@@ -838,7 +841,6 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
         reranking.release();
     }
 
-    lookup.finish(isSceneMode ? sceneRecallDetails.some(detail=>detail.meta?.usedVector) : singleMeta?.usedVector);
     // Retrieval is asynchronous; never apply a result after the user switched chats or speakers.
     if (!isGenerationStillActive() || !sourcesCurrent()) return;
     if (!samePerspective({ activeNpc: resolvedNpc, isSceneMode, personaStamp:expectedPersona }, getContext())) {
@@ -853,6 +855,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
         trace.precisionNote = '图谱或知情权变化，本轮已按最新权限在本地重算';
         return prepareWritingTurn(chat, abort, type, getSettings(), prior, trace, true);
     }
+    lookup.finish(isSceneMode ? sceneRecallDetails.some(detail=>detail.meta?.usedVector) : singleMeta?.usedVector);
 
     const firstNarrative = recentNarrativeStart(detectTransAmPresence(context, globalThis), rawChat, historyType, s);
     if (switchedOpening(trace, getContext()?.chat)) return pause(openingChanged);

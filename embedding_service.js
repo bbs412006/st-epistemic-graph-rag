@@ -347,9 +347,10 @@ export class EmbeddingService {
                 this._lastRequestAt = Date.now();
             }
             const status = Number.isInteger(err?.status) ? err.status : 0;
+            const timedOut = err?.code === 'TIMEOUT' || err?.code === 'TURN_TIMEOUT' || err?.name === 'TimeoutError' || /timeout|timed out|超时/i.test(String(err?.message || ''));
             const kind = status === 429
                 ? 'rate_limit'
-                : (status >= 400 ? 'http' : (String(err?.message || '').includes('维度') ? 'dimension' : 'network'));
+                : (status >= 400 ? 'http' : (timedOut ? 'deadline' : (String(err?.message || '').includes('维度') ? 'dimension' : 'network')));
             this.lastFailure = { at: Date.now(), status, kind };
             if (diagnostics) diagnostics.failure = this.lastFailure;
             if (strict) throw this._formatError(err);

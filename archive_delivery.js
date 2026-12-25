@@ -55,13 +55,27 @@ export async function filterConvertedArchive(data, ctx, graph, { haroFollowups =
     if (name && typeof ctx.loadWorldInfo === 'function') {
         const chatId = ctx.chatId;
         try {
-            book = await ctx.loadWorldInfo(name);
+            let timer;
+            try {
+                const load = Promise.resolve(ctx.loadWorldInfo(name));
+                load.catch(() => {});
+                book = typeof setTimeout === 'function'
+                    ? await Promise.race([
+                        load,
+                        new Promise((_, reject) => {
+                            timer = setTimeout(() => reject(Object.assign(Error('读取归档世界书超时'), { code: 'TURN_TIMEOUT' })), 4000);
+                        })
+                    ])
+                    : await load;
+            } finally {
+                if (timer !== undefined && typeof clearTimeout === 'function') clearTimeout(timer);
+            }
             if (book && (!book.entries || typeof book.entries !== 'object' ||
                 Object.values(book.entries).some(entry => !entry || typeof entry !== 'object'))) {
                 book = null;
             }
         } catch {
-            // 请求失败等同于没有可核验的回执，继续执行严格隔离和待决过滤。
+            // 请求失败或超时等同于没有可核验的回执，继续执行严格隔离和待决过滤。
             book = null;
         }
         // 切聊或解绑时丢弃读到的数据，仍需完成原请求的过滤。

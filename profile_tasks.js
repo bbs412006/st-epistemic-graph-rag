@@ -8,7 +8,7 @@ import { buildChapterConsolidationMessages, heuristicConsolidateChapter, parseCh
 import { analysisProvider } from './judge_tasks.js';
 import { buildBackfillSystemPrompt, generateSummary, STRUCTURED_EXTRACTION_OPTIONS } from './provider_api.js';
 import { recordMemoryOp, setTurnActivity, traceApiCall, traceFlow } from './diagnostics.js';
-import { backgroundSuspended, boundedTurnWait, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
+import { backgroundSuspended, boundedTurnWait, createLinkedAbort, isTimeoutError, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { looksLikeCardTitleLabel, reconcileLiveTurnSource, silentSource, turnEvidence } from './turn_source.js';
 import { extractQueryFloorText } from './story_filter.js';
@@ -69,26 +69,36 @@ export async function consolidateChapters(npcId,{useLlm,minFactsPerChapter,keepR
             }));
             let chapter = null;
             if (canUseLlm) {
+                const call = createLinkedAbort(signal);
                 try {
                     const msgs = buildChapterConsolidationMessages(resolved, cand, getSettings().customPrompts?.chapterConsolidate || '');
                     const chapSys = buildBackfillSystemPrompt(msgs[0].content, {
                         mode: apiCfg.mode || 'tavern',
                         customSystemPrefix: apiCfg.customSystemPrefix || ''
                     });
-                    const raw = await traceApiCall('阶段结晶',ctx,diagnostics=>boundedTurnWait(generateSummary(apiCfg, {
-                        ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
-                        kind,
-                        systemPrompt: chapSys, requireComplete:true,
-                        prompt: msgs[1].content,
-                        diagnostics,
-                        responseLength: 512, signal,
-                        timeoutMs: 60000
-                    }, ctx),60000,signal));
-                    chapter = parseChapterConsolidationResponse(raw, cand);
+                    chapter = await traceApiCall('阶段结晶',ctx,async diagnostics=>{
+                        const raw = await boundedTurnWait(generateSummary(apiCfg, {
+                            ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
+                            kind,
+                            systemPrompt: chapSys, requireComplete:true,
+                            prompt: msgs[1].content,
+                            diagnostics,
+                            responseLength: 1536, signal: call.signal,
+                            timeoutMs: 60000
+                        }, ctx),60000,signal,call.abort);
+                        diagnostics.responseChars = raw?.length;
+                        diagnostics.decoding = true;
+                        const parsed = parseChapterConsolidationResponse(raw, cand);
+                        if (!parsed) throw Object.assign(Error('阶段结晶返回格式不完整'), { code: 'INVALID_JSON' });
+                        return parsed;
+                    });
                     if (chapter) usedLlmCount++;
                 } catch (err) {
-                    if (signal?.aborted || err?.code==='TURN_TIMEOUT') throw err;
+                    if (signal?.aborted || isTimeoutError(err)) throw err;
+                    traceFlow('fallback', -1, {}, true, chatId);
                     log('阶段结晶 LLM 失败，降级本地启发式凝聚:', err?.message || err);
+                } finally {
+                    call.cleanup();
                 }
             }
             if (!chapter) chapter = heuristicConsolidateChapter(resolved, cand);
@@ -271,6 +281,7 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
     const loreCharName = loreCharNameFor(ctx);
     const seeds = new Map();
     const hasCard = Boolean(ctx.characters?.[ctx.characterId]);
+    let llmStopped = false;
     for (const cand of candidates) {
         const s = getSettings();
         if (signal?.aborted || !s.enabled || s.autoSeedProfileFromLore === false ||
@@ -296,33 +307,44 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
         const { kind, config } = analysisProvider(s);
         const canUseSubApi = config.mode !== 'tavern';
         if (!expectedRoute || expectedRoute !== analysisRoute(s)) return null;
-        if (allowLlm && !fromCardOnly && match.combinedText && canUseSubApi && !inheritPaused(s)) {
+        if (allowLlm && !llmStopped && !fromCardOnly && match.combinedText && canUseSubApi && !inheritPaused(s)) {
             llmAttempted = true;
+            const call = createLinkedAbort(signal);
             try {
                 const msgs = buildLoreProfileMessages(cand.raw, cand.aliases, encounterText, resolvedLoreText, s?.customPrompts?.loreProfileSync || '');
                 const loreSys = buildBackfillSystemPrompt(msgs[0].content, {
                     mode: config.mode,
                     customSystemPrefix: config.customSystemPrefix || ''
                 });
-                const raw = await traceApiCall('世界书建档', ctx, diagnostics => boundedTurnWait(generateSummary(config, {
-                    ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
-                    kind,
-                    systemPrompt: loreSys,
-                    requireComplete: true,
-                    prompt: msgs[1].content,
-                    diagnostics,
-                    responseLength: 512,
-                    timeoutMs: 60000,
-                    signal
-                }, ctx), 60000, signal), floorIndex);
+                extracted = await traceApiCall('世界书建档', ctx, async diagnostics => {
+                    const raw = await boundedTurnWait(generateSummary(config, {
+                        ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
+                        kind,
+                        systemPrompt: loreSys,
+                        requireComplete: true,
+                        prompt: msgs[1].content,
+                        diagnostics,
+                        responseLength: 1536,
+                        timeoutMs: 60000,
+                        signal: call.signal
+                    }, ctx), 60000, signal, call.abort);
+                    diagnostics.responseChars = raw?.length;
+                    diagnostics.decoding = true;
+                    const parsed = parseLoreProfileResponse(raw, cand.raw, { userName: loreUserName, charName: loreCharName });
+                    if (!parsed) throw Object.assign(Error('世界书建档返回格式不完整'), { code: 'INVALID_JSON' });
+                    return parsed;
+                }, floorIndex);
                 if (signal?.aborted || (canCommit && !canCommit()) || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId) return null;
                 if (!getSettings().enabled) return null;
-                extracted = parseLoreProfileResponse(raw, cand.raw);
             } catch (err) {
                 if (signal?.aborted) return null;
+                if (isTimeoutError(err) || [401, 403, 429].includes(err?.status)) llmStopped = true;
                 log('副 API 对齐世界书档案失败，回退本地启发式提取:', err?.message || err);
+            } finally {
+                call.cleanup();
             }
         }
+        const llmResponded = Boolean(extracted);
         const emptyReply = Boolean(extracted && !LORE_PROFILE_FIELDS.some(key => extracted[key]));
         const deferredLlm = Boolean(!allowLlm && !fromCardOnly && canUseSubApi && match.combinedText && !inheritPaused(s));
         const partial = Boolean(entries.incomplete || (allowLlm && !fromCardOnly && canUseSubApi && !extracted && match.combinedText));
@@ -364,6 +386,7 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
             partial,
             deferredLlm,
             llmAttempted,
+            llmResponded,
             canUseSubApi: Boolean(allowLlm && canUseSubApi && !fromCardOnly),
             emptyReply,
             incomplete: Boolean(entries.incomplete),
@@ -422,7 +445,8 @@ export function applyLoreSeedToNpc(targetGraph, npcId, loreResult, {
         addAbilities: seed.extracted.abilities || [],
         loreSeeded: !seed.partial && !needsLlm && seed.hasProfile && !seed.fromCardOnly,
         loreStatus,
-        ...(seed.match?.hash && !needsLlm ? { loreEntryHash: seed.match.hash } : {})
+        ...(seed.match?.hash && !needsLlm ? { loreEntryHash: seed.match.hash } : {}),
+        ...(seed.match?.hash && !needsLlm && seed.llmResponded && !seed.partial ? { loreLlmTriedHash: seed.match.hash } : {})
     });
     const relCount = applyLoreRelationsToNpc(targetGraph, resolved, seed.extracted?.relations, { floor, originEvent });
     const changed = Boolean(upd.changed || relCount > 0);
@@ -611,7 +635,12 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
         });
         return {ok:false,reason:entries.incomplete?'lore_unavailable':'no_lore_match'};
     }
+    const s = getSettings();
+    if (!force && !s.enabled) return { ok: false, reason: 'disabled' };
+    const {kind, config} = analysisProvider(s);
+    const canUseSubApi = config.mode !== 'tavern';
     const unchanged=!force && !entries.incomplete && !fromCardOnly && npc.profile?.loreSeeded && npc.profile?.loreEntryHash === match.hash &&
+        (!canUseSubApi || npc.profile?.loreStatus === 'ready' || npc.profile?.loreLlmTriedHash === match.hash) &&
         (graph.formatNpcProfileText(resolved).hasAny || npc.profile?.abilityBase);
     const localOnly=unchanged || fromCardOnly || !match.combinedText;
     if (unchanged && !verifiedLoreStage(graph,resolved,match.stages,floorIndex,ctx.chat?.[floorIndex],profileFilter)) {
@@ -619,8 +648,6 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
         return { ok: true, skipped: true, reason: 'already_seeded' };
     }
 
-    const s = getSettings();
-    if (!force && !s.enabled) return { ok: false, reason: 'disabled' };
     const rawMsg = Number.isInteger(floorIndex) && ctx.chat?.[floorIndex]
         ? rowData(ctx.chat[floorIndex]).text
         : '';
@@ -630,37 +657,45 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
         : '';
 
     let extracted = null;
-    const {kind, config} = analysisProvider(s);
-    const canUseSubApi = config.mode !== 'tavern';
     if (!expectedRoute || expectedRoute!==analysisRoute(s)) return {ok:false,reason:'route_changed'};
     if (!localOnly && canUseSubApi && (force || !inheritPaused(s))) {
         if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
+        const call = createLinkedAbort(signal);
         try {
             const msgs = buildLoreProfileMessages(npc.name || resolved, npc.aliases || [], encounterText, resolvedLoreText, s?.customPrompts?.loreProfileSync || '');
             const loreSys = buildBackfillSystemPrompt(msgs[0].content, {
                 mode: config.mode,
                 customSystemPrefix: config.customSystemPrefix || ''
             });
-            const raw = await traceApiCall('世界书建档', ctx, diagnostics => boundedTurnWait(generateSummary(config, {
-                ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
-                kind,
-                systemPrompt: loreSys, requireComplete:true,
-                prompt: msgs[1].content,
-                diagnostics,
-                responseLength: 512,
-                timeoutMs: 60000, signal
-            }, ctx), 60000, signal), floorIndex);
+            extracted = await traceApiCall('世界书建档', ctx, async diagnostics => {
+                const raw = await boundedTurnWait(generateSummary(config, {
+                    ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
+                    kind,
+                    systemPrompt: loreSys, requireComplete:true,
+                    prompt: msgs[1].content,
+                    diagnostics,
+                    responseLength: 1536,
+                    timeoutMs: 60000, signal: call.signal
+                }, ctx), 60000, signal, call.abort);
+                diagnostics.responseChars = raw?.length;
+                diagnostics.decoding = true;
+                const parsed = parseLoreProfileResponse(raw, npc.name || resolved, { userName: loreUserName, charName: loreCharName });
+                if (!parsed) throw Object.assign(Error('世界书建档返回格式不完整'), { code: 'INVALID_JSON' });
+                return parsed;
+            }, floorIndex);
             if (signal?.aborted || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId) return { ok: false, reason: 'chat_changed' };
             if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
-            extracted = parseLoreProfileResponse(raw, npc.name || resolved);
         } catch (err) {
             if (signal?.aborted) return {ok:false,reason:'chat_changed'};
             log('副 API 对齐世界书档案失败，回退本地启发式提取:', err?.message || err);
+        } finally {
+            call.cleanup();
         }
     }
     // Empty strings are a valid model response shape but cannot complete
     // an NPC file. Keep real fields and salvage labeled book values locally.
     const fields=LORE_PROFILE_FIELDS;
+    const llmResponded = Boolean(extracted);
     const emptyReply=extracted && !fields.some(key=>extracted[key]);
     const partial = entries.incomplete || (canUseSubApi && !extracted && !localOnly);
     const local=localSeed.extracted;
@@ -731,7 +766,8 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
             addAbilities: extracted.abilities || [],
             loreSeeded: !partial && hasProfile && !fromCardOnly,
             loreStatus: fromCardOnly ? (entries.incomplete ? 'partial' : 'local') : (partial || !hasProfile?'partial':canUseSubApi && !emptyReply?'ready':'local'),
-            ...(match.hash ? { loreEntryHash: match.hash } : {})
+            ...(match.hash ? { loreEntryHash: match.hash } : {}),
+            ...(match.hash && llmResponded && !partial ? { loreLlmTriedHash: match.hash } : {})
         });
         const relCount = unchanged ? 0 : applyLoreRelationsToNpc(graph, resolved, extracted?.relations, { floor: floorIndex });
         if (relCount > 0) upd.changed = true;
@@ -812,12 +848,35 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
         profile: res?.profile, preservedFields: res?.preservedFields || [], stamp: res?.stamp || liveStamp, source: res?.source || sourceRef };
 }
 
+function queueProfileBacklogEntry(key, entry) {
+    const prev = buildState.profileBacklog.get(key);
+    if (!prev) {
+        buildState.profileBacklog.set(key, entry);
+        return;
+    }
+    const mergedIds = [...new Set([...(prev.ids || []), ...(entry.ids || [])].filter(Boolean))];
+    const mergedRefused = [...(prev.options?.refusedGrants || []), ...(entry.options?.refusedGrants || [])];
+    buildState.profileBacklog.set(key, {
+        source: entry.source || prev.source || null,
+        ids: mergedIds,
+        options: {
+            ...(prev.options || {}),
+            ...(entry.options || {}),
+            ...(mergedRefused.length ? { refusedGrants: mergedRefused } : {})
+        }
+    });
+}
+
 export function drainProfileBacklog() {
     const ctx=getContext();
     if (!ctx?.chatId || storeState.activeGraphChatId!==ctx.chatId || backgroundSuspended() || archiveState.backfillJob ||
         detectTransAmPresence(ctx,globalThis).busy || rubyBusy(ctx.chatId)) return;
     for (const [floor,pending] of buildState.profileBacklog) {
         buildState.profileBacklog.delete(floor);
+        if (!Number.isInteger(floor) || !pending.source) {
+            enqueueNpcLoreProfileSync(ctx.chatId, pending.ids, null, pending.options || {});
+            continue;
+        }
         const rec = reconcileLiveTurnSource(ctx, pending.source, {
             allowArchived: false, filter: pending.options?.filter, expectedProse: pending.options?.expectedProse ?? null
         });
@@ -843,7 +902,7 @@ export function recheckRecentProfiles() {
         if (!ids.length) continue;
         for (const id of ids) seen.add(id);
         const expectedProse = turnEvidence(rowData(ctx.chat[i]).text, i, filter).prose;
-        buildState.profileBacklog.set(i,{source,ids,options:{expectedStamp:source.stamp,source,expectedProse,filter,refusedGrants:[]}});
+        queueProfileBacklogEntry(i,{source,ids,options:{expectedStamp:source.stamp,source,expectedProse,filter,refusedGrants:[]}});
     }
     if (graph.activePersonaId && graph.npcs.has(graph.activePersonaId) && !seen.has(graph.activePersonaId)) {
         enqueueNpcLoreProfileSync(ctx.chatId, [graph.activePersonaId], null);
@@ -856,7 +915,9 @@ export async function runTurnProfiles(chatId, npcIds, floorIndex, {route=analysi
     const sharedCache = shared || {};
     let liveStamp = expectedStamp;
     let liveSource = source;
-    for (const nid of new Set(npcIds.filter(Boolean))) {
+    const uniqueIds = [...new Set(npcIds.filter(Boolean))];
+    for (let idx = 0; idx < uniqueIds.length; idx++) {
+        const nid = uniqueIds[idx];
         const settings = getSettings();
         if (!route || route!==analysisRoute(settings)) {
             traceFlow('profileRoute',floorIndex,{},true,chatId);
@@ -865,12 +926,17 @@ export async function runTurnProfiles(chatId, npcIds, floorIndex, {route=analysi
         if (signal?.aborted || !settings.enabled || settings.autoSeedProfileFromLore === false ||
             currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) return;
         if (backgroundSuspended() || archiveState.backfillJob || rubyBusy(chatId) || detectTransAmPresence(getContext(),globalThis).busy) {
+            const remainingIds = uniqueIds.slice(idx);
+            if (!Number.isInteger(floorIndex)) {
+                queueProfileBacklogEntry(null, { source: null, ids: remainingIds, options: { route, filter, refusedGrants } });
+                return;
+            }
             const liveCtx = getContext();
-            const ref = liveSource || (Number.isInteger(floorIndex) && liveCtx?.chat?.[floorIndex]
+            const ref = liveSource || (liveCtx?.chat?.[floorIndex]
                 ? { ...silentSource(liveCtx, floorIndex, true), ...(liveStamp ? { stamp: liveStamp } : {}) } : null);
             const rec = ref ? reconcileLiveTurnSource(liveCtx, ref, { allowArchived: false, filter, expectedProse }) : { ok: false };
             if (rec.ok) {
-                buildState.profileBacklog.set(floorIndex,{source:rec.live,ids:npcIds,options:{route,expectedStamp:rec.live.stamp,source:rec.live,expectedProse,filter,refusedGrants}});
+                queueProfileBacklogEntry(floorIndex,{source:rec.live,ids:remainingIds,options:{route,expectedStamp:rec.live.stamp,source:rec.live,expectedProse,filter,refusedGrants}});
             }
             return;
         }
@@ -953,13 +1019,14 @@ export async function supplementBackfillProfiles(target,ctx,{signal,check,setPro
             mode:config.mode,customSystemPrefix:config.customSystemPrefix
         });
         stats.batches++;
+        const call = createLinkedAbort(signal);
         try {
             const answers=await traceApiCall('智能补档',ctx,async diagnostics=>{
                 const raw=await boundedTurnWait(generateSummary(config,{
                     ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
-                    kind,systemPrompt,prompt:packet.prompt,requireComplete:true,signal,diagnostics,
+                    kind,systemPrompt,prompt:packet.prompt,requireComplete:true,signal:call.signal,diagnostics,
                     responseLength:Math.max(1536,batch.length*1300),timeoutMs:90000
-                },ctx),90000,signal);
+                },ctx),90000,signal,call.abort);
                 diagnostics.responseChars=raw?.length;
                 diagnostics.decoding=true;
                 return decodeProfileReview(raw);
@@ -975,10 +1042,12 @@ export async function supplementBackfillProfiles(target,ctx,{signal,check,setPro
             stats.failed++;
             // Never start a second request while an unresponsive host may
             // still be running the previous batch.
-            if (err?.code==='TURN_TIMEOUT'||err?.name==='AbortError'||[401,403,429].includes(err?.status)) {
+            if (isTimeoutError(err)||err?.name==='AbortError'||[401,403,429].includes(err?.status)) {
                 stats.failed+=batches.length-i-1;
                 break;
             }
+        } finally {
+            call.cleanup();
         }
     }
     for (const {id} of allPeople) if (!target.formatNpcProfileText(id).hasAny && !target.getNpcProfile(id).items) stats.empty++;

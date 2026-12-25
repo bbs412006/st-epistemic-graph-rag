@@ -279,7 +279,8 @@ function bindPanel() {
                 outRecallDetails: previewDetails,
                 outSceneMerged: previewMerged,
                 visibleFullFloors: previewVisibleFullFloors,
-                fallbackToVisible: true
+                fallbackToVisible: true,
+                customPrompts: s.customPrompts
             });
             const elapsedMs = Math.max(0, nowMs() - t0);
             if (memoryLogStore && ctx?.chatId) {

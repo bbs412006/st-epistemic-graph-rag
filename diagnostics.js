@@ -1,7 +1,7 @@
 // Haro runtime · Per-generation traces, redacted diagnostics and bounded display logs.
 import { createMemoryLogStore } from './memory_logs.js';
 import { appendWriteAudit, auditWrite, createWriteAudit } from './write_audit.js';
-import { currentChatId, getSettings } from './runtime_config.js';
+import { currentChatId, formatSeconds, getSettings } from './runtime_config.js';
 import { getContext } from '../../../extensions.js';
 import { floorStamp, rowData } from './floor_source.js';
 import { graph } from './runtime_session.js';
@@ -194,7 +194,7 @@ export function generationStats(trace, source = '', reason = '') {
     const now = nowMs();
     const times = {...trace.times};
     times[trace.phase] = (times[trace.phase] || 0) + Math.max(0, now - trace.since);
-    const duration = ms => ms >= 1000 ? (ms / 1000).toFixed(2) + ' 秒' : Math.round(ms * 10) / 10 + ' ms';
+    const duration = ms => formatSeconds(ms);
     const label = {haro:'哈啰主动拦截', host:'酒馆停止事件', wait_timeout:'哈啰等待超时'}[source];
     const stop = label ? label + ' · ' + generationStages[trace.phase] : '';
     const lines = [
@@ -236,9 +236,9 @@ export function silentFailureReason(err, stage, http) {
     if (stage === 'write') return '本地图谱写入失败';
     if (err?.code === 'SILENT_INVALID') return '返回内容无法解析';
     const message = String(err?.message || '');
-    if (err?.code === 'TURN_TIMEOUT' || err?.name === 'TimeoutError' || /timeout|timed out|超时/i.test(message)) return '请求超时';
+    if (err?.code === 'TIMEOUT' || err?.code === 'TURN_TIMEOUT' || err?.name === 'TimeoutError' || /timeout|timed out|超时/i.test(message)) return '请求超时';
     if (stage === 'validate') return '建图数据校验失败';
-    if (stage === 'decode') return err?.code === 'MODEL_REFUSAL' ? '模型拒答' : '返回内容无法解析或校验';
+    if (stage === 'decode' || err?.code === 'INVALID_JSON') return err?.code === 'MODEL_REFUSAL' ? '模型拒答' : '返回内容无法解析或校验';
     if (stage !== 'request') return '建图准备失败';
     const status = err?.status ?? http;
     if (Number.isInteger(status) && status >= 400 && status < 600) {
@@ -273,7 +273,7 @@ export function apiDiagnosticLines(info) {
         : info.limit === null ? '输出上限由接口决定' : null];
     const request = [info.promptChars != null && '提示 '+info.promptChars+' 字符',
         info.responseChars != null && '返回文本 '+info.responseChars+' 字符',
-        '耗时 '+info.elapsed+' ms', info.timeoutMs && '时限 '+Math.ceil(info.timeoutMs/1000)+' 秒'];
+        '耗时 '+formatSeconds(info.elapsed), info.timeoutMs && '时限 '+formatSeconds(info.timeoutMs)];
     const response = [info.http && 'HTTP '+info.http, info.finish && '结束原因 '+info.finish,
         info.providerCode, info.parameter && '参数 '+info.parameter,
         Number.isSafeInteger(info.retryAfterMs) && '建议等待 '+Math.ceil(info.retryAfterMs/1000)+' 秒'];
@@ -283,6 +283,7 @@ export function apiDiagnosticLines(info) {
         plugin:'已提交插件通道，接管或放行以双马尾白名单和日志为准',
         inactive:'未检测到启用的外置插件模块，沿用原通道',
         direct:'按设置使用自定义副 API 直连',
+        bypass:'前台短时精排默认跳过双马尾插件注入，直连分析接口',
         host:'沿用酒馆原通道，由宿主转发',
         probe:'连接测试不触发接管，请用实际回填或分析检查白名单',
         retry:'接口拒绝工具参数' + ([400,422].includes(info.twinTailStatus) ? '（HTTP '+info.twinTailStatus+'）' : '') + '，已用原请求直连重试一次'
@@ -337,8 +338,8 @@ export function turnDiagnostics(job, reason, report) {
     const swipe = Number.isSafeInteger(job.swipe) && job.swipe >= 0 ? ' · 第 '+(job.swipe+1)+' 个回复' : '';
     const heading = ['T'+traceId(job.floor,job.swipe,job.stamp).toString(36).toUpperCase(),'第 '+job.floor+' 楼'+swipe,job.mode,job.manualRetry?'手动重试':'自动建图',action];
     const lines = [heading.join(' · '),
-        '正文 '+job.bodyChars+' 字符 · 用户输入 '+job.userChars+' 字符 · 合计 '+Math.round(nowMs()-job.start)+' ms'];
-    lines.push('排队 '+(job.queueMs || 0)+' ms · 尝试 '+(job.attempt || 1)+' · 远程请求 '+(job.callCount || 0)+' 次');
+        '正文 '+job.bodyChars+' 字符 · 用户输入 '+job.userChars+' 字符 · 合计 '+formatSeconds(nowMs()-job.start)];
+    lines.push('排队 '+formatSeconds(job.queueMs || 0)+' · 尝试 '+(job.attempt || 1)+' · 远程请求 '+(job.callCount || 0)+' 次');
     if (reason) {
         const at = job.stage === 'request' && job.received ? '接口响应' : stage[job.stage];
         lines.push('失败阶段 '+at+' · '+reason);

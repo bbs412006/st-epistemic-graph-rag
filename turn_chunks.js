@@ -179,8 +179,8 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, rol
     }
     const result = { facts: [], grants: [], present: [], userPresent: [] };
     const known = new Set([...knownFactIds].map(ref).filter(Boolean));
-    const aliases = new Map(), seen = new Set(), tracked = [];
-    let explicitTracking = false, previous, previousFacts = new Map(), previousMetadata;
+    const aliases = new Map(), seen = new Set(), tracked = [], allSeenPresent = [];
+    let explicitTracking = false, previous, previousFacts = new Map(), previousMetadata, lastPresent = null;
     const fail = () => { result.incompleteExtraction = true; };
     let lastIndex = -1;
     for (const [i, part] of ordered.entries()) {
@@ -203,7 +203,7 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, rol
         if (p.incompleteExtraction || p.partialDelta ||
             (!Array.isArray(p.facts) && !(referencesOnly && p.facts === undefined)) ||
             (!Array.isArray(p.grants) && !(referencesOnly && p.grants === undefined))) fail();
-        for (const name of ['present','participants','trackedNpcs','userPresent','userMsgPresent']) {
+        for (const name of ['present','participants','earlierPresent','earlierParticipants','trackedNpcs','userPresent','userMsgPresent']) {
             if (p[name] !== undefined && (!Array.isArray(p[name]) || p[name].some(person => !text(person).trim()))) fail();
         }
         for (const name of ['commitments']) {
@@ -218,10 +218,13 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, rol
             continue;
         }
         const present = unique(list(p.present ?? p.participants));
+        const earlier = unique(list(p.earlierPresent ?? p.earlierParticipants));
+        const roster = unique([...present, ...earlier]);
         if (!previous && !part.targeted && !part.assistantStart) result.userPresent = unique(list(p.userPresent ?? p.userMsgPresent));
-        result.present.push(...present);
+        allSeenPresent.push(...roster);
+        if (Array.isArray(p.present) || Array.isArray(p.participants)) lastPresent = present;
         explicitTracking ||= Array.isArray(p.trackedNpcs);
-        tracked.push(...(Array.isArray(p.trackedNpcs) ? p.trackedNpcs : present));
+        tracked.push(...(Array.isArray(p.trackedNpcs) ? p.trackedNpcs : roster));
         if (clock(p)) result.storyTime = clock(p);
         for (const key of ['summary','location']) if (p[key]) result[key] = p[key];
         for (const [name, names] of Object.entries(p.aliases || {})) {
@@ -312,9 +315,9 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, rol
         }
         // Keep role evidence in its own numbered passage. A later scene
         // may repeat a local ID, name or quote without sharing the evidence.
-        const owns = row => present.includes(row?.npcId) ||
-            present.includes(graph?.resolveNpcId?.(row?.npcId,{contextNpcs:present}));
-        const roles = { present };
+        const owns = row => roster.includes(row?.npcId) ||
+            roster.includes(graph?.resolveNpcId?.(row?.npcId,{contextNpcs:roster}));
+        const roles = { present, ...(earlier.length ? { earlierPresent: earlier } : {}) };
         for (const key of ['relations','beliefs']) {
             let rows = remapRoleReferences(p[key],resolve);
             if (key === 'beliefs') rows = rows.filter(row=>owns(row) &&
@@ -326,7 +329,7 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, rol
         previousMetadata = metadata;
         if (roles.beliefs || roles.relations)
             roleParts?.push({ payload:roles, evidence, segment:i });
-        const verify = npcGrantVerifier(prose, graph, present, { presentRoster: present });
+        const verify = npcGrantVerifier(prose, graph, roster, { presentRoster: roster });
         for (const key of ['grants','commitments']) {
             for (const item of (key==='grants'?grants:list(p[key]))) {
                 const factId = resolve(item?.factId);
@@ -349,10 +352,11 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, rol
                     if (grant.basisFactIds.some(id => !id || id === factId)) { fail(); continue; }
                 }
                 const patch = part.targeted && !fact;
-                const presentMatch = present.includes(grant.npcId) || (graph && present.some(n =>
+                const presentMatch = roster.includes(grant.npcId) || (graph && roster.some(n =>
                     graph.resolveNpcId?.(n) === graph.resolveNpcId?.(grant.npcId)));
+                const allowRemoteActor = grant.sourceType === 'ACTOR' && grant.remote === true;
                 if (key === 'grants' && (!text(grant.npcId).trim() || !grant.sourceType || verify(grant, fact) ||
-                    (!patch && ['ACTOR','WITNESS'].includes(grant.sourceType) && !presentMatch))) {
+                    (!patch && ['ACTOR','WITNESS'].includes(grant.sourceType) && !presentMatch && !allowRemoteActor))) {
                     fail();
                     continue;
                 }
@@ -362,7 +366,11 @@ export function mergeTurnResponses(parts, { knownFactIds = [], graph = null, rol
         previousFacts = currentFacts;
         previous = part;
     }
-    result.present = unique(result.present);
+    const finalPresent = lastPresent !== null ? unique(lastPresent) : unique(allSeenPresent);
+    const finalPresentSet = new Set(finalPresent);
+    const finalEarlier = unique(allSeenPresent).filter(name => !finalPresentSet.has(name));
+    result.present = finalPresent;
+    if (finalEarlier.length) result.earlierPresent = finalEarlier;
     if (explicitTracking) result.trackedNpcs = unique(tracked);
     if (aliases.size) result.aliases = Object.fromEntries(aliases);
     if (!previous) fail();

@@ -130,7 +130,7 @@ async function drainHostBackup(queue) {
             }
             throw Error('宿主未提供可用的聊天元数据保存方法');
         }
-        if (await save.call(ctx)===false) throw Error('宿主未确认保存');
+        if (await boundedTurnWait(Promise.resolve(save.call(ctx)), 30000, null) === false) throw Error('宿主未确认保存');
         if (backupIsCurrent(item)) {
             storeState.backendSyncStatus='synced';
             storeState.backendSyncError='';
@@ -142,7 +142,7 @@ async function drainHostBackup(queue) {
         storeState.backendSyncError='后端同步失败，保留本机图谱';
         const retry=item.attempt<3 && typeof setTimeout==='function' && (ctx.saveMetadata || ctx.saveChat);
         const seconds=retry ? item.attempt===1?10:60 : 0;
-        traceFlow('backup',floor,{revision,attempt:item.attempt,seconds},true,chatId);
+        traceFlow('backup',floor,{revision,attempt:item.attempt,...(retry ? { seconds } : {})},true,chatId);
         if (retry) {
             queue.timer=setTimeout(()=>{
                 queue.timer=null;

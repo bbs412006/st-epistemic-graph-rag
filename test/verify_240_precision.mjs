@@ -134,7 +134,7 @@ test('智能模式、沙盒与主接口不增加调用，命中缓存复用，�
         return score(opts.prompt);
     };
     await h.wandActions.saveConfig({llmRerankSmart:true, llmRerankTimeoutMs: 80000});
-    assert.equal(h.settings.llmRerankTimeoutMs, 5000);
+    assert.equal(h.settings.llmRerankTimeoutMs, 15000);
     await h.run();
     assert.match(h.log().stats.diagnostics, /候选可全部容纳/);
     await h.wandActions.saveConfig({llmRerankSmart:false});
@@ -152,7 +152,7 @@ test('智能模式、沙盒与主接口不增加调用，命中缓存复用，�
     assert.equal(calls.length, 1);
 });
 
-test('前台等待有上限，模拟接口忽略取消时仍回到本地排序', async () => {
+test('前台等待有上限，模拟接口忽略取消时仍回到本地排序并记录时间线', async () => {
     const h = await host();
     h.settings.llmRerankTimeoutMs = 300;
     let signal;
@@ -162,6 +162,40 @@ test('前台等待有上限，模拟接口忽略取消时仍回到本地排序',
     assert.ok(performance.now() - start < 1400);
     assert.ok(signal?.aborted && h.log().items.length);
     assert.match(h.log().stats.diagnostics, /精排超时/);
+    const timeoutRow = h.wandActions.getLogs().timeline.find(r => r.code === 'rerankTimeout');
+    assert.equal(timeoutRow?.issue, true);
+    assert.match(timeoutRow?.detail || '', /等待上限 0\.3 秒/);
+    assert.match(timeoutRow?.detail || '', /耗时 [\d.]+ 秒/);
+});
+
+test('精排接口失败写入时间线，宿主主动停止不误记精排异常', async () => {
+    const h = await host();
+    h.settings.llmRerankTimeoutMs = 1500;
+    h.e.generateSummary = async () => {
+        throw Object.assign(new Error('upstream 502'), { status: 502 });
+    };
+    await h.run();
+    assert.match(h.log().stats.diagnostics, /精排接口失败/);
+    const failedRow = h.wandActions.getLogs().timeline.find(r => r.code === 'rerankFailed');
+    assert.equal(failedRow?.issue, true);
+    assert.match(failedRow?.detail || '', /HTTP 502/);
+    assert.match(failedRow?.detail || '', /等待上限 1\.5 秒/);
+
+    const h2 = await host();
+    h2.settings.llmRerankTimeoutMs = 1500;
+    const started = Promise.withResolvers();
+    h2.e.generateSummary = async (_, opts) => {
+        started.resolve();
+        return new Promise((_, reject) => {
+            opts.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+        });
+    };
+    const job = h2.run();
+    await started.promise;
+    h2.handlers.get('generation_stopped')();
+    await job;
+    const issues = h2.wandActions.getLogs().timeline.filter(r => r.code === 'rerankTimeout' || r.code === 'rerankFailed');
+    assert.equal(issues.length, 0);
 });
 
 test('多角色共用两个并发名额，最后一个角色不会重置等待额度', async () => {

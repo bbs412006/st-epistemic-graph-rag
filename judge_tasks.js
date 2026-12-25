@@ -1,4 +1,4 @@
-import {buildBackfillSystemPrompt} from './provider_api.js';
+import {buildBackfillSystemPrompt, STRUCTURED_EXTRACTION_OPTIONS} from './provider_api.js';
 import {RECALL_JUDGE_RULES,buildRecallJudgePrompt,parseRecallJudgeResponse} from './recall_judge.js';
 import {stableDigestHex} from './scoring_cache.js';
 
@@ -39,8 +39,8 @@ export async function evaluateRecall({entry,replyText,config,kind,model,signal,d
     const prompt=buildRecallJudgePrompt(entry,{replyText});
     // Codex #4 修复：在缓存任务内部完成 parseRecallJudgeResponse 校验，确保畸形 JSON 绝不写入缓存毒化后续重试
     const fetchAndValidateRaw=async (runSignal)=>{
-        const rawText=await send(config,{kind,systemPrompt,prompt,diagnostics,singleResult:true,requireComplete:true,
-            responseLength:1024,signal:runSignal,timeoutMs:120000});
+        const rawText=await send(config,{...STRUCTURED_EXTRACTION_OPTIONS,kind,systemPrompt,prompt,diagnostics,singleResult:true,requireComplete:true,
+            responseLength:3072,signal:runSignal,timeoutMs:120000});
         if (diagnostics) {
             diagnostics.responseChars=rawText?.length;
             diagnostics.decoding=true;

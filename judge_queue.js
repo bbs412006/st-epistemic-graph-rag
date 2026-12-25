@@ -6,7 +6,7 @@ import { analysisRoute, currentChatId, currentStoryFilter, getSettings, log } fr
 import { canReadRealtimeReply } from './turn_source.js';
 import { extractQueryFloorText } from './story_filter.js';
 import { judgePrefix } from './turn_identity.js';
-import { beginManualJob, finishManualJob, backgroundSuspended, boundedTurnWait, judgeDeferred, notifyTurnWaiters, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
+import { beginManualJob, finishManualJob, backgroundSuspended, boundedTurnWait, createLinkedAbort, judgeDeferred, notifyTurnWaiters, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
 import { drainDeferredSilentJobs, inheritPaused } from './task_recovery.js';
 import { getContext } from '../../../extensions.js';
 import { detectTransAmPresence } from './transam_bridge.js';
@@ -180,10 +180,19 @@ export async function runRecallJudgeSingle(chatId, logId, { signal = null, isAut
             entry,replyText:liveReplyText,config:cfg,kind,model:modelLbl,signal,diagnostics,
             chatId:cid,cache:scoreState.judgeLruCache,forceRefresh:Boolean(force),
             customSystemRules:liveSettings?.customPrompts?.recallJudge || '',
-            send:(config,opts)=>boundedTurnWait(generateSummary(config,opts,ctx),120000,opts?.signal || signal,()=>{
-                timedOut = true;
-                ownedJob?.controller?.abort();
-            })
+            send:async (config,opts)=>{
+                const call = createLinkedAbort(opts?.signal || signal);
+                try {
+                    return await boundedTurnWait(
+                        generateSummary(config, { ...opts, signal: call.signal }, ctx),
+                        120000,
+                        opts?.signal || signal,
+                        () => { timedOut = true; call.abort(); }
+                    );
+                } finally {
+                    call.cleanup();
+                }
+            }
         }),entry.floor);
         if (expectedRoute!==analysisRoute()) {
             memoryLogStore.saveAiEval(cid,logId,null);
@@ -248,9 +257,13 @@ export function enqueueAutoRecallJudge(chatId, logId) {
     const ticket = {chatId,logId};
     scoreState.queuedAutoJudgeLogs.set(key,ticket);
     markAutoJudge(chatId, logId, 'judgeQueued');
-    queueTurnTask(chatId, 'judge', async () => {
+    queueTurnTask(chatId, 'judge', async (taskSignal) => {
         if (scoreState.queuedAutoJudgeLogs.get(key) !== ticket) return;
         scoreState.queuedAutoJudgeLogs.delete(key);
+        if (taskSignal?.aborted) {
+            markAutoJudge(chatId, logId, 'judgeInterrupted');
+            return;
+        }
         if (judgeDeferred(chatId)) {
             queueDeferredAutoJudge(chatId,logId,backgroundSuspended() ? 'judgePaused' : 'judgeLinked');
             return;
@@ -281,6 +294,8 @@ export function enqueueAutoRecallJudge(chatId, logId) {
         scoreState.deferredAutoJudgeLogs.delete(key);
         scoreState.lastAutoJudgeNote = '';
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const abortOnQueueReset = () => controller?.abort();
+        taskSignal?.addEventListener?.('abort', abortOnQueueReset, { once: true });
         const job = scoreState.recallJudgeJob = { chatId, stop: false, controller, total: 1, done: 0, currentLogId: logId, progress: '正在后台 AI 评分…', isAuto: true };
         refreshMemoryPanel();
         try {
@@ -289,6 +304,7 @@ export function enqueueAutoRecallJudge(chatId, logId) {
                 traceFlow(judged?'rated':'judgeFailed',existing.floor,{},!judged);
             }
         } finally {
+            taskSignal?.removeEventListener?.('abort', abortOnQueueReset);
             if (scoreState.recallJudgeJob === job) { scoreState.recallJudgeJob = null; notifyTurnWaiters(); drainDeferredSilentJobs(); }
             refreshMemoryPanel();
             drainDeferredAutoJudge();

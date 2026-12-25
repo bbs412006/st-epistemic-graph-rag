@@ -129,6 +129,9 @@ function thinkingParameter(formats, value) {
     return typeof value === 'string' && Object.hasOwn(formats, value) ? value : 'auto';
 }
 
+const openAiReasoningOnly = /(?:^|\/)(?:o1|o3|o4)(?:[-.]|$)/i;
+const openAiMaxCompletionModel = /(?:^|\/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)/i;
+
 // Never invent a numeric grade for a provider that only accepts a switch.
 function levelPlan(key, level, config) {
     const model = String(config.model || '').toLowerCase();
@@ -161,7 +164,16 @@ function levelPlan(key, level, config) {
             notice:level !== effort ? '已按渠道调整等级' : ''};
     }
     if (key === 'reasoning') return {params:{reasoning:{effort:level}}, field:'reasoning.effort = ' + level};
-    if (key === 'reasoning_effort') return {params:{reasoning_effort:level}, field:'reasoning_effort = ' + level};
+    if (key === 'reasoning_effort') {
+        const lowOnly = level === 'minimal' && (openAiReasoningOnly.test(model) || /gemini-2\.5-pro/.test(model) || geminiLowMinModel.test(model));
+        const noXhigh = level === 'xhigh' && openAiReasoningOnly.test(model);
+        const effort = lowOnly ? 'low' : noXhigh ? 'high' : level;
+        return {
+            params: { reasoning_effort: effort },
+            field: 'reasoning_effort = ' + effort,
+            ...(effort !== level ? { notice: '已按型号调整等级' } : {})
+        };
+    }
     const notice = '此参数仅支持开启思考，无法指定等级';
     if (key === 'enable_thinking') return {params:{enable_thinking:true}, field:'enable_thinking = true', notice};
     if (key === 'chat_template_kwargs') return {params:{chat_template_kwargs:{enable_thinking:true}},
@@ -178,12 +190,16 @@ export function graphThinkingPlan(config = {}) {
     const options = Object.entries(formats).map(([value,[name,parameter]]) => ({value,name,parameter}));
     const key = selected !== 'auto' ? selected : automaticThinking(config.model, config.baseUrl, native, level);
     if (level) return {native, level, selected, options, ...levelPlan(key, level, config)};
-    // Older GPT-5 models only accept minimal, newer versions accept none.
-    const minimal = selected === 'auto' && key === 'reasoning_effort' &&
-        /(?:^|\/)gpt-5(?:-mini|-nano)?(?:-\d{4}-\d\d-\d\d)?$/i.test(String(config.model || '').trim());
+    const rawModel = String(config.model || '').trim();
+    const lowEffort = selected === 'auto' && key === 'reasoning_effort' &&
+        (openAiReasoningOnly.test(rawModel) || /gemini-2\.5-pro/i.test(rawModel) || geminiLowMinModel.test(rawModel.toLowerCase()));
+    // Older GPT-5 models and Gemini 3 Flash only accept minimal, newer versions accept none.
+    const minimal = !lowEffort && selected === 'auto' && key === 'reasoning_effort' &&
+        (/(?:^|\/)gpt-5(?:-mini|-nano)?(?:-\d{4}-\d\d-\d\d)?$/i.test(rawModel) || /gemini-3(?:\.\d+)?-flash/i.test(rawModel));
     const [, field, params] = key === 'proBudget' ? ['', 'thinkingBudget = 128', { thinkingBudget:128 }]
+        : lowEffort ? ['', 'reasoning_effort = low', { reasoning_effort:'low' }]
         : minimal ? ['', 'reasoning_effort = minimal', { reasoning_effort:'minimal' }] : formats[key];
-    const minimum = minimal || (native && key !== 'budget');
+    const minimum = lowEffort || minimal || (native && key !== 'budget');
     return { native, params, field, minimum, selected, options };
 }
 
@@ -606,20 +622,24 @@ function noteProviderError(info, error) {
 
 function classifyStructuredConstraintRejection(error, rawText = '') {
     const param = String(error?.param || '').toLowerCase();
-    const msg = String(error?.message || rawText || '');
+    const msg = String(error?.message || error?.detail || rawText || '');
     const code = String(error?.code || error?.type || error?.status || '').toLowerCase();
     if (/context_length|model_not_found|invalid_api_key|insufficient_quota|rate_limit|unauthenticated|permission_denied/i.test(code)) {
         return null;
     }
+    const wantsMaxCompletionTokens = (param === 'max_tokens' && /\bmax_completion_tokens\b/i.test(msg)) ||
+        (/\bmax_tokens\b[^.\n]{0,80}\b(?:unsupported|not supported|use)\b[^.\n]{0,80}\bmax_completion_tokens\b/i.test(msg));
+    const wantsMaxTokens = (param === 'max_completion_tokens' && /\bmax_tokens\b/i.test(msg)) ||
+        (param === 'max_completion_tokens' && /unsupported|unknown|not allowed|unrecognized/i.test(msg));
     const jsonMode = param.includes('response_format') || param.includes('responsemimetype') || param.includes('response_mime_type') ||
         /\b(?:response_format|responseMimeType|response_mime_type|json_object|structured\s*output)\b/i.test(msg);
     const temperature = param === 'temperature' || /\btemperature\b/i.test(msg);
-    const knownOtherParam = Boolean(param) && !jsonMode && !temperature;
+    const knownOtherParam = Boolean(param) && !jsonMode && !temperature && !wantsMaxCompletionTokens && !wantsMaxTokens;
     const mentionsThinking = /\b(?:thinking|enable_thinking|thinking_budget|reasoning_effort|reasoning|chat_template_kwargs|thinkingConfig|thinkingBudget|thinkingLevel|max_tokens|max_completion_tokens|maxOutputTokens)\b/i.test(msg);
-    const genericParam = !jsonMode && !temperature && !knownOtherParam && !mentionsThinking &&
+    const genericParam = !jsonMode && !temperature && !wantsMaxCompletionTokens && !wantsMaxTokens && !knownOtherParam && !mentionsThinking &&
         (/unsupported_parameter|invalid_argument/i.test(code) || /unknown\s+(?:field|name|parameter)|unsupported\s+(?:parameter|field)|extra\s+inputs/i.test(msg));
-    if (!jsonMode && !temperature && !genericParam) return null;
-    return { jsonMode, temperature, genericParam };
+    if (!jsonMode && !temperature && !wantsMaxCompletionTokens && !wantsMaxTokens && !genericParam) return null;
+    return { jsonMode, temperature, wantsMaxCompletionTokens, wantsMaxTokens, genericParam };
 }
 
 function noteProviderReply(info, data) {
@@ -654,12 +674,14 @@ async function extractSafeErrorStatus(response, info) {
         if (!text || text.length > 16384) return { tag: '', rejected: null };
         let parsed = null;
         try { parsed = JSON.parse(text); } catch { /* plain text error body */ }
-        if (parsed?.error) noteProviderError(info, parsed.error);
+        const root = Array.isArray(parsed) ? parsed[0] : parsed;
+        const errObj = root?.error ?? (root && typeof root === 'object' ? root : null);
+        if (errObj) noteProviderError(info, errObj);
         // Plugin tools can be rejected with the same INVALID_ARGUMENT code
         // as structured output. Never mistake this for a JSON/temperature cap.
-        const rejected = rejectedPluginTool(response.status, parsed?.error ?? parsed ?? text)
-            ? {pluginTool:true} : classifyStructuredConstraintRejection(parsed?.error, parsed ? '' : text);
-        const status = parsed?.error?.status ?? parsed?.error?.code;
+        const rejected = rejectedPluginTool(response.status, errObj ?? text)
+            ? {pluginTool:true} : classifyStructuredConstraintRejection(errObj, errObj?.message || errObj?.detail ? '' : text);
+        const status = errObj?.status ?? errObj?.code;
         const tag = typeof status === 'string' && /^[A-Z][A-Z0-9_]{1,40}$/.test(status) ? status : '';
         return { tag, rejected };
     } catch { /* ignore non-JSON or read errors */ }
@@ -731,7 +753,7 @@ function extractChoiceText(data, requireComplete = false) {
         checkOutputLimit(data);
         if (data?.error) {
             const status = Number(data.error.status ?? data.error.code);
-            throw Object.assign(Error('副接口返回错误'), { code:'PROVIDER_ERROR', status });
+            throw Object.assign(Error('副接口返回错误'), { code:'PROVIDER_ERROR', ...(Number.isFinite(status) ? { status } : {}) });
         }
     }
     // Some compatible gateways put drafts in the content array or prepend
@@ -767,8 +789,25 @@ function extractChoiceText(data, requireComplete = false) {
     return finalText('', Boolean(reasoning) || visible?.length !== msg?.content?.length);
 }
 
-function extractGoogleText(data) {
+function extractGoogleText(data, requireComplete = false) {
     const candidate = Array.isArray(data?.candidates) ? data.candidates[0] : null;
+    const blockReason = data?.promptFeedback?.blockReason;
+    const finishReason = candidate?.finishReason;
+
+    if (requireComplete) {
+        if (data?.error) {
+            const status = Number(data.error.status ?? data.error.code);
+            throw Object.assign(Error('副接口返回错误'), { code: 'PROVIDER_ERROR', ...(Number.isFinite(status) ? { status } : {}) });
+        }
+        if (blockReason && blockReason !== 'BLOCK_REASON_UNSPECIFIED') {
+            throw Object.assign(new Error(`Google 原生接口拦截了输入 (${blockReason})`), { code: 'MODEL_REFUSAL' });
+        }
+        if (typeof finishReason === 'string' && GOOGLE_REFUSAL_REASONS.has(finishReason)) {
+            throw Object.assign(new Error(`Google 原生接口安全拦截 (${finishReason})`), { code: 'MODEL_REFUSAL' });
+        }
+        checkOutputLimit(data);
+    }
+
     const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
     let thoughtCount = 0;
     const textParts = [];
@@ -785,7 +824,11 @@ function extractGoogleText(data) {
     const text = textParts.join('').trim();
     if (text) return finalText(text);
 
-    const blockReason = data?.promptFeedback?.blockReason;
+    if (data?.error) {
+        const status = Number(data.error.status ?? data.error.code);
+        throw Object.assign(Error('副接口返回错误'), { code: 'PROVIDER_ERROR', ...(Number.isFinite(status) ? { status } : {}) });
+    }
+
     if (blockReason && blockReason !== 'BLOCK_REASON_UNSPECIFIED') {
         const err = new Error(`Google 原生接口拦截了输入 (${blockReason})`);
         err.code = 'MODEL_REFUSAL';
@@ -793,10 +836,9 @@ function extractGoogleText(data) {
     }
 
     if (thoughtCount > 0) {
-        throw new Error('模型仅返回思考过程，未输出正文 JSON，请提高单次最大输出长度或切换为非思考模型后重试');
+        throw Object.assign(new Error('模型仅返回思考过程，未输出正文 JSON，请提高单次最大输出长度或切换为非思考模型后重试'), { code: 'MODEL_REASONING_ONLY' });
     }
 
-    const finishReason = candidate?.finishReason;
     if (typeof finishReason === 'string' && GOOGLE_REFUSAL_REASONS.has(finishReason)) {
         const err = new Error(`Google 原生接口安全拦截 (${finishReason})`);
         err.code = 'MODEL_REFUSAL';
@@ -937,7 +979,7 @@ async function readOpenAiStreamResponse(response, info, signal) {
     const textParts = [];
     const reasoningParts = [];
     const refusalParts = [];
-    const toolArgsParts = [];
+    const toolArgsByIndex = new Map();
     let hasReasoningPart = false;
     let finishReason = null;
     let usage = null;
@@ -955,7 +997,7 @@ async function readOpenAiStreamResponse(response, info, signal) {
         if (chunk.usage && typeof chunk.usage === 'object') usage = chunk.usage;
         const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : null;
         if (!choice || typeof choice !== 'object') return;
-        if (choice.finish_reason != null) finishReason = choice.finish_reason;
+        if (typeof choice.finish_reason === 'string' && choice.finish_reason) finishReason = choice.finish_reason;
         if (typeof choice.text === 'string' && choice.text) textParts.push(choice.text);
         if (typeof choice.reasoning_content === 'string' && choice.reasoning_content) reasoningParts.push(choice.reasoning_content);
         if (typeof choice.reasoning === 'string' && choice.reasoning) reasoningParts.push(choice.reasoning);
@@ -983,12 +1025,17 @@ async function readOpenAiStreamResponse(response, info, signal) {
         if (Array.isArray(src.tool_calls)) {
             for (const tc of src.tool_calls) {
                 if (typeof tc?.function?.arguments === 'string' && tc.function.arguments) {
-                    toolArgsParts.push(tc.function.arguments);
+                    const idx = Number.isInteger(tc.index) ? tc.index : 0;
+                    const bucket = toolArgsByIndex.get(idx) || [];
+                    bucket.push(tc.function.arguments);
+                    toolArgsByIndex.set(idx, bucket);
                 }
             }
         }
         if (typeof src.function_call?.arguments === 'string' && src.function_call.arguments) {
-            toolArgsParts.push(src.function_call.arguments);
+            const bucket = toolArgsByIndex.get(0) || [];
+            bucket.push(src.function_call.arguments);
+            toolArgsByIndex.set(0, bucket);
         }
     });
 
@@ -1012,8 +1059,9 @@ async function readOpenAiStreamResponse(response, info, signal) {
         message.reasoning_content = reasoningParts.join('') || '[thought]';
     }
     if (refusalParts.length) message.refusal = refusalParts.join('');
-    if (toolArgsParts.length) {
-        message.tool_calls = [{ function: { arguments: toolArgsParts.join('') } }];
+    if (toolArgsByIndex.size) {
+        const ordered = [...toolArgsByIndex.entries()].sort((a, b) => a[0] - b[0]);
+        message.tool_calls = ordered.map(([, parts]) => ({ function: { arguments: parts.join('') } }));
     }
     const data = {
         choices: [{
@@ -1052,7 +1100,9 @@ async function readGoogleStreamResponse(response, info, signal) {
                 if (part && typeof part === 'object') mergedParts.push(part);
             }
         }
-        if (cand.finishReason != null) finishReason = cand.finishReason;
+        if (typeof cand.finishReason === 'string' && cand.finishReason && cand.finishReason !== 'FINISH_REASON_UNSPECIFIED') {
+            finishReason = cand.finishReason;
+        }
     };
 
     const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
@@ -1113,32 +1163,65 @@ async function consumeProfileStreamResult(rawResult, signal) {
     const iterable = typeof rawResult === 'function' ? rawResult() : rawResult;
     if (!iterable || typeof iterable[Symbol.asyncIterator] !== 'function') return rawResult;
     let accumulated = '';
+    const reasoningParts = [];
+    const toolArgsByIndex = new Map();
     const meta = {};
+    let cumulativeMode = false;
+    const mergeChunkText = next => {
+        if (!next) return;
+        if (!accumulated) {
+            accumulated = next;
+            return;
+        }
+        if (next.length > accumulated.length && next.startsWith(accumulated)) {
+            cumulativeMode = true;
+            accumulated = next;
+            return;
+        }
+        if (cumulativeMode && next === accumulated) return;
+        accumulated += next;
+    };
     for await (const chunk of iterable) {
         if (signal?.aborted) throw createAbortError('已停止生成');
         if (typeof chunk === 'string') {
-            if (accumulated && chunk.startsWith(accumulated)) accumulated = chunk;
-            else accumulated += chunk;
+            mergeChunkText(chunk);
             continue;
         }
         if (!chunk || typeof chunk !== 'object') continue;
         for (const key of ['usage', 'usageMetadata', 'finish_reason', 'finishReason', 'stop_reason', 'error', 'promptFeedback']) {
-            if (chunk[key] != null) meta[key] = chunk[key];
+            if (chunk[key] != null && chunk[key] !== '' && chunk[key] !== 'FINISH_REASON_UNSPECIFIED') meta[key] = chunk[key];
         }
+        const choiceFinish = chunk.choices?.[0]?.finish_reason;
+        if (typeof choiceFinish === 'string' && choiceFinish) meta.finish_reason = choiceFinish;
         const deltaObj = chunk.delta && typeof chunk.delta === 'object'
             ? chunk.delta
             : (chunk.choices?.[0]?.delta && typeof chunk.choices[0].delta === 'object' ? chunk.choices[0].delta : null);
-        if (chunk.choices?.[0]?.finish_reason != null) meta.finish_reason = chunk.choices[0].finish_reason;
         if (deltaObj) {
+            const deltaReasoning = extractTextFromParts(deltaObj.reasoning_content) || extractTextFromParts(deltaObj.reasoning) || extractTextFromParts(deltaObj.thinking);
+            if (deltaReasoning) reasoningParts.push(deltaReasoning);
+            if (Array.isArray(deltaObj.tool_calls)) {
+                for (const tc of deltaObj.tool_calls) {
+                    if (typeof tc?.function?.arguments === 'string' && tc.function.arguments) {
+                        const idx = Number.isInteger(tc.index) ? tc.index : 0;
+                        const bucket = toolArgsByIndex.get(idx) || [];
+                        bucket.push(tc.function.arguments);
+                        toolArgsByIndex.set(idx, bucket);
+                    }
+                }
+            }
             const deltaText = extractTextFromParts(deltaObj.content) || (typeof deltaObj.text === 'string' ? deltaObj.text : '');
             if (deltaText) accumulated += deltaText;
             continue;
         }
+        const chunkReasoning = extractTextFromParts(chunk.reasoning_content) || extractTextFromParts(chunk.reasoning) || extractTextFromParts(chunk.thinking);
+        if (chunkReasoning) reasoningParts.push(chunkReasoning);
         const next = typeof chunk.content === 'string' ? chunk.content : (typeof chunk.text === 'string' ? chunk.text : '');
-        if (next) {
-            if (accumulated && next.startsWith(accumulated)) accumulated = next;
-            else accumulated += next;
-        }
+        if (next) mergeChunkText(next);
+    }
+    if (reasoningParts.length) meta.reasoning_content = reasoningParts.join('');
+    if (toolArgsByIndex.size) {
+        const ordered = [...toolArgsByIndex.entries()].sort((a, b) => a[0] - b[0]);
+        meta.tool_calls = ordered.map(([, parts]) => ({ function: { arguments: parts.join('') } }));
     }
     return { ...meta, content: accumulated };
 }
@@ -1402,7 +1485,7 @@ function supportsSamplingTemperature(model, thinking) {
 export async function generateSummary(config, {
     systemPrompt = '', prompt = '', responseLength, signal, timeoutMs = 300000, requireComplete = false,
     graphBuild = false, kind, diagnostics, bypassTransAmFetch, temperature, jsonMode = false,
-    probe = false, singleResult = false
+    probe = false, singleResult = false, allowTwinTail = true
 } = {}, ctx = {}, keyOverride) {
     // Only explicitly scoped calls use thinking overrides. A shared analysis
     // connection uses the summary key namespace with its own generation options.
@@ -1418,10 +1501,9 @@ export async function generateSummary(config, {
     const timeoutSec = Math.max(1, Math.round((Number(timeoutMs) || 300000) / 1000));
     const custom = normalized.mode === 'openai-compatible';
     const external = twinTailActive();
-    const usePlugin = external && !probe && normalized.twinTailMode !== 'direct' && bypassTransAmFetch !== true;
+    const usePlugin = allowTwinTail !== false && external && !probe && normalized.twinTailMode !== 'direct' && bypassTransAmFetch !== true;
     const original = {systemPrompt,prompt};
     if (usePlugin) ({systemPrompt,prompt} = twinTailMessages(systemPrompt,prompt,singleResult));
-    const decode = text => usePlugin && singleResult ? twinTailResult(text) : text;
     // The external plugin tab is independent of TRANS-AM's tool setting.
     // A single request must not disable an active interceptor for other jobs.
     const shouldBypassFetch = !custom && !external && (bypassTransAmFetch === true ||
@@ -1429,8 +1511,8 @@ export async function generateSummary(config, {
     const runMaybeBypass = fn => (shouldBypassFetch ? withTransAmFetchBypass(fn) : fn());
     const useStream = normalized.stream === true && normalized.mode !== 'tavern';
     if (diagnostics) {
-        if (external || normalized.twinTailMode) diagnostics.twinTail =
-            probe ? 'probe' : usePlugin ? 'plugin' : !external ? 'inactive' : custom ? 'direct' : 'host';
+        if (external || normalized.twinTailMode || allowTwinTail === false) diagnostics.twinTail =
+            probe ? 'probe' : (allowTwinTail === false && external) ? 'bypass' : usePlugin ? 'plugin' : !external ? 'inactive' : custom ? 'direct' : 'host';
         diagnostics.protocol = normalized.mode === 'openai-compatible' ? resolveProviderApiFormat(normalized) : normalized.mode;
         diagnostics.stream = useStream;
         diagnostics.limit = hasExplicitLength ? responseLength : null;
@@ -1456,7 +1538,8 @@ export async function generateSummary(config, {
         if (typeof content !== 'string' || !content.trim()) {
             throw Object.assign(new Error('酒馆主接口返回为空（可能上游超时或思考链占满输出）'), { code: 'EMPTY_OUTPUT' });
         }
-        return decode(finalText(content));
+        const final = finalText(content);
+        return usePlugin && singleResult ? twinTailResult(final) : final;
     }
 
     if (normalized.mode === 'profile') {
@@ -1488,27 +1571,60 @@ export async function generateSummary(config, {
         } catch (err) {
             throw normalizeEmptyGenerationError(err, '连接档');
         }
-        const content = typeof result === 'string' ? result : result?.content;
         noteProviderReply(diagnostics, result);
-        if (requireComplete) checkOutputLimit(result);
-        if (typeof content !== 'string' || !content.trim()) throw Object.assign(new Error('连接档未返回文本'), { code: 'EMPTY_OUTPUT' });
-        return decode(finalText(content));
+        if (requireComplete) {
+            checkOutputLimit(result);
+            if (result?.error) {
+                const status = Number(result.error.status ?? result.error.code);
+                throw Object.assign(Error('副接口返回错误'), { code: 'PROVIDER_ERROR', ...(Number.isFinite(status) ? { status } : {}) });
+            }
+        }
+        let content = typeof result === 'string' ? result : result?.content;
+        if ((typeof content !== 'string' || !content.trim()) && result?.tool_calls?.[0]?.function?.arguments) {
+            content = result.tool_calls[0].function.arguments;
+        }
+        if (typeof content !== 'string' || !content.trim()) {
+            if (typeof result?.reasoning_content === 'string' && result.reasoning_content.trim()) {
+                finalText('', true);
+            }
+            if (result?.error) {
+                const status = Number(result.error.status ?? result.error.code);
+                throw Object.assign(Error('副接口返回错误'), { code: 'PROVIDER_ERROR', ...(Number.isFinite(status) ? { status } : {}) });
+            }
+            throw Object.assign(new Error('连接档未返回文本'), { code: 'EMPTY_OUTPUT' });
+        }
+        const final = finalText(content);
+        return usePlugin && singleResult ? twinTailResult(final) : final;
     }
 
     const format = resolveProviderApiFormat(normalized);
     const thinking = override ? graphThinkingPlan({...normalized,maxOutputTokens:responseLength}) : null;
     if (thinking) noteThinking(diagnostics, thinking);
+    if (format === 'google' && normalized.maxOutputTokens == null && hasExplicitLength &&
+        Number(thinking?.params?.thinkingBudget) > 0 && thinking.params.thinkingBudget >= responseLength) {
+        responseLength = Math.min(32768, thinking.params.thinkingBudget + Math.min(1024, responseLength));
+        if (diagnostics) diagnostics.limit = responseLength;
+    }
 
     const reqTemp = typeof temperature === 'number' && Number.isFinite(temperature) && temperature >= 0 && temperature <= 2
         ? temperature : undefined;
     const liveFetch = globalThis.fetch;
     const directFetch = resolveDirectFetch(liveFetch);
     const directKey = structuredConstraintKey(format, normalized);
-    const capKey = usePlugin ? 'twintail|' + directKey : directKey;
-    const cap = structuredConstraintCaps.get(capKey) || {};
+    const pluginCapKey = 'twintail|' + directKey;
+    const resolveCaps = (key) => {
+        const c = structuredConstraintCaps.get(key) || {};
+        return {
+            applyTemp: wantsTemp && !c.noTemperature,
+            applyJson: jsonMode === true && !c.noJsonMode,
+            useMaxCompletionTokens: c.useMaxCompletionTokens === true || (!c.useMaxTokens && openAiMaxCompletionModel.test(normalized.model))
+        };
+    };
     const wantsTemp = reqTemp !== undefined && supportsSamplingTemperature(normalized.model, thinking);
-    let applyTemp = wantsTemp && !cap.noTemperature;
-    let applyJson = jsonMode === true && !cap.noJsonMode;
+    let activePlugin = usePlugin;
+    let activeCapKey = activePlugin ? pluginCapKey : directKey;
+    let activeInput = { systemPrompt, prompt };
+    let { applyTemp, applyJson, useMaxCompletionTokens } = resolveCaps(activeCapKey);
 
     const sendText = async (send, active, input) => {
         if (diagnostics) {
@@ -1534,7 +1650,7 @@ export async function generateSummary(config, {
             const endpointPath = `/models/${encodeURIComponent(cleanModel)}:${useStream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`;
             const data = await googleRequest(account, normalized, endpointPath, payload, keyOverride, active, diagnostics, useStream, send);
             if (requireComplete) checkOutputLimit(data);
-            return extractGoogleText(data);
+            return extractGoogleText(data, requireComplete);
         }
 
         const payload = {
@@ -1545,7 +1661,10 @@ export async function generateSummary(config, {
             ...thinking?.params,
             stream: useStream
         };
-        if (hasExplicitLength) payload.max_tokens = responseLength;
+        if (hasExplicitLength) {
+            if (useMaxCompletionTokens) payload.max_completion_tokens = responseLength;
+            else payload.max_tokens = responseLength;
+        }
         const data = await compatibleRequest(account, normalized, payload, keyOverride, active, diagnostics, useStream, send);
         const text = extractChoiceText(data, requireComplete);
         if (typeof text !== 'string' || !text.trim()) throw Object.assign(new Error('API 未返回文本'), { code: 'EMPTY_OUTPUT' });
@@ -1556,19 +1675,21 @@ export async function generateSummary(config, {
     // and any one-off retry of the original request without plugin tools.
     const runText = async active => {
         const fallbacks = [];
-        for (let retry = 0; retry < 3; retry++) {
+        for (let retry = 0; retry < 4; retry++) {
             try {
                 if (active?.aborted) throw createAbortError();
-                return decode(await sendText(usePlugin ? liveFetch : directFetch, active, {systemPrompt,prompt}));
+                const out = await sendText(activePlugin ? liveFetch : directFetch, active, activeInput);
+                return activePlugin && singleResult ? twinTailResult(out) : out;
             } catch (err) {
                 const rejected = err?.[REJECTED_CONSTRAINTS];
                 const status = Number(err?.status);
                 if (active?.aborted || err?.name === 'AbortError' || ![400,422].includes(status) || !rejected) throw err;
                 if (rejected.pluginTool) {
-                    if (!usePlugin || normalized.twinTailMode === 'plugin' || liveFetch === directFetch) throw err;
-                    const directCaps = structuredConstraintCaps.get(directKey);
-                    applyTemp = wantsTemp && !directCaps?.noTemperature;
-                    applyJson = jsonMode === true && !directCaps?.noJsonMode;
+                    if (!activePlugin || normalized.twinTailMode === 'plugin' || liveFetch === directFetch) throw err;
+                    activePlugin = false;
+                    activeCapKey = directKey;
+                    activeInput = original;
+                    ({ applyTemp, applyJson, useMaxCompletionTokens } = resolveCaps(activeCapKey));
                     if (diagnostics) {
                         diagnostics.twinTail = 'retry';
                         diagnostics.twinTailStatus = status;
@@ -1577,24 +1698,32 @@ export async function generateSummary(config, {
                         delete diagnostics.parameter;
                         delete diagnostics.providerCode;
                     }
-                    return sendText(directFetch, active, original);
-                }
-                if (!(applyTemp || applyJson)) {
-                    throw err;
+                    continue;
                 }
                 let nextTemp = applyTemp;
                 let nextJson = applyJson;
+                let nextMaxComp = useMaxCompletionTokens;
+                if (format === 'openai' && hasExplicitLength) {
+                    if (rejected.wantsMaxCompletionTokens && !useMaxCompletionTokens) nextMaxComp = true;
+                    else if (rejected.wantsMaxTokens && useMaxCompletionTokens) nextMaxComp = false;
+                }
                 if (rejected.jsonMode && applyJson) nextJson = false;
                 if (rejected.temperature && applyTemp) nextTemp = false;
-                if (nextJson === applyJson && nextTemp === applyTemp && rejected.genericParam && !thinking) {
+                if (nextMaxComp === useMaxCompletionTokens && nextJson === applyJson && nextTemp === applyTemp && rejected.genericParam && !thinking) {
                     if (applyJson) nextJson = false;
                     else if (applyTemp) nextTemp = false;
                 }
-                if (nextJson === applyJson && nextTemp === applyTemp) throw err;
+                if (nextMaxComp === useMaxCompletionTokens && nextJson === applyJson && nextTemp === applyTemp) throw err;
                 const patch = {};
+                if (nextMaxComp !== useMaxCompletionTokens) {
+                    patch.useMaxCompletionTokens = nextMaxComp;
+                    patch.useMaxTokens = !nextMaxComp;
+                    fallbacks.push(nextMaxComp ? 'max_completion_tokens' : 'max_tokens');
+                }
                 if (applyJson && !nextJson) { patch.noJsonMode = true; fallbacks.push('json_mode'); }
                 if (applyTemp && !nextTemp) { patch.noTemperature = true; fallbacks.push('temperature'); }
-                setStructuredConstraintCap(capKey, patch);
+                setStructuredConstraintCap(activeCapKey, patch);
+                useMaxCompletionTokens = nextMaxComp;
                 applyJson = nextJson;
                 applyTemp = nextTemp;
                 if (diagnostics) {

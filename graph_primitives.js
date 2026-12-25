@@ -123,6 +123,7 @@ export function cloneNpcProfile(raw) {
     if (['ready','missing','waiting','partial','local'].includes(raw.loreStatus)) out.loreStatus=raw.loreStatus;
     if (Array.isArray(raw.allowUpdates)) out.allowUpdates=raw.allowUpdates.filter(k=>PROFILE_FIELDS.includes(k));
     out.loreEntryHash = typeof raw.loreEntryHash === 'string' ? raw.loreEntryHash : '';
+    if (typeof raw.loreLlmTriedHash === 'string' && raw.loreLlmTriedHash) out.loreLlmTriedHash = raw.loreLlmTriedHash;
     out.updatedAtMsg = Number.isInteger(raw.updatedAtMsg) ? raw.updatedAtMsg : null;
     out.source = typeof raw.source === 'string' ? raw.source : '';
     if (raw.baselineSources) {

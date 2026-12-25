@@ -196,7 +196,7 @@ export async function rerankCandidatesWithLlm({
         const raw = await generateSummaryFn(summaryApi, {
             systemPrompt: effectiveSystemPrompt,
             prompt,
-            responseLength: Math.min(1024, Math.max(256, stageCandidates.length * 36)),
+            responseLength: Math.min(3072, Math.max(1024, stageCandidates.length * 40)),
             signal: runSignal,
             timeoutMs: maxTimeout
         }, ctx);
@@ -270,11 +270,14 @@ export async function rerankCandidatesWithLlm({
         if (err?.name === 'AbortError' || signal?.aborted) {
             throw err;
         }
+        const isTimeout = err?.code === 'TIMEOUT' || err?.name === 'TimeoutError' || err?.code === 'TURN_TIMEOUT' || /timeout|timed out|超时/i.test(String(err?.message || ''));
         return {
             ok: false,
             fallback: true,
-            reason: err?.reason || 'provider',
-            error: err?.message || String(err)
+            reason: err?.reason || (isTimeout ? 'timeout' : 'provider'),
+            error: err?.message || String(err),
+            ...(typeof err?.code === 'string' && err.code ? { code: err.code } : {}),
+            ...(Number.isSafeInteger(err?.status) ? { http: err.status } : {})
         };
     }
 }

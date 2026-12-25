@@ -8,7 +8,7 @@ import { getSettings } from './runtime_config.js';
 import { reconcileRejectedPairs } from './floor_evidence.js';
 import { rowData, hasManualHideMark, missingFoldedOriginal } from './floor_source.js';
 import { traceApiCall } from './diagnostics.js';
-import { boundedTurnWait } from './turn_lifecycle.js';
+import { boundedTurnWait, isTimeoutError } from './turn_lifecycle.js';
 import { buildBackfillSystemPrompt, generateSummary, STRUCTURED_EXTRACTION_OPTIONS } from './provider_api.js';
 import { extractJsonPayload } from './model_json.js';
 import { auditWrite } from './write_audit.js';
@@ -77,19 +77,21 @@ export async function supplementBackfillKnowledge(target,ctx,allowedFloors,{sign
                 const raw=await boundedTurnWait(generateSummary(cfg,{...STRUCTURED_EXTRACTION_OPTIONS,systemPrompt,prompt,signal:controller?.signal || signal,diagnostics,
                     graphBuild:true,requireComplete:true,timeoutMs:90000},ctx),90000,signal,cancel);
                 diagnostics.responseChars=raw?.length;
+                diagnostics.decoding=true;
                 const parsed=extractJsonPayload(raw);
-                if (!Array.isArray(parsed?.items)) throw Error('缺少知情核对结果');
+                if (!Array.isArray(parsed?.items)) throw Object.assign(Error('缺少知情核对结果'), { code: 'INVALID_JSON' });
                 return parsed.items;
             });
         } catch (err) {
             if (signal?.aborted) return result;
             check();
             result.failed++;
-            const stop=err?.code==='TURN_TIMEOUT'||err?.name==='AbortError'||[401,403,429].includes(err?.status);
+            const stop=isTimeoutError(err)||err?.name==='AbortError'||[401,403,429].includes(err?.status);
             const why=Number.isInteger(err?.status) ? '接口返回 HTTP '+err.status :
                 stop ? '知情核对超时或中止' : '知情核对请求失败或返回格式错误';
             for (const {source,gap} of group) auditWrite(audit,target,source.floor,gap,'旧档补缺','未补齐',why);
             if (stop) {
+                result.failed += batches.length - index - 1;
                 for (const remaining of batches.slice(index+1)) for (const {source,gap} of remaining) {
                     auditWrite(audit,target,source.floor,gap,'旧档补缺','未核对','前一批核对中止，未发送此项');
                 }

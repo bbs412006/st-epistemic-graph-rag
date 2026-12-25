@@ -356,7 +356,7 @@ test('零召回后收到酒馆事件，区分校验之前和之后，不猜测�
     assert.equal(entry.deliveryStatus,'failed');
     assert.equal(entry.recalledCount,0);
     assert.equal(entry.elapsedMs,0);
-    assert.match(entry.stats.diagnostics,/组装提示词 750 ms\n请求校验 0 ms\n校验后等待 120.00 秒/);
+    assert.match(entry.stats.diagnostics,/组装提示词 0\.75 秒\n请求校验 0 秒\n校验后等待 120 秒/);
     assert.doesNotMatch(entry.stats.diagnostics,/超时|手动|主动拦截/);
     assert.equal(h.warnings.length,0);
     assert.equal(preRecallStops(h).length,0);
@@ -437,7 +437,7 @@ test('两次发送都不等待 118 秒后台作业，建档仍按顺序完成',a
     const entry=latestRecall(h);
     assert.equal(entry.elapsedMs,0);
     assert.match(entry.stats.diagnostics,/未等待副接口/);
-    assert.match(entry.stats.diagnostics,/已观察耗时 0 ms/);
+    assert.match(entry.stats.diagnostics,/已观察耗时 0 秒/);
     assert.doesNotMatch(entry.stats.diagnostics,/船长|铜钥匙|渡口|private-test-key/);
     await advance(118000);
     assert.deepEqual(calls,[0,45000,79000]);

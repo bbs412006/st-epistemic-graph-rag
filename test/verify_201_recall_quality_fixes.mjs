@@ -141,8 +141,8 @@ test('1. 远程向量预算（默认自动模式，3000ms 上限）支持真实�
     const timeoutLogs = wandActions.getLogs().entries.filter(e => e.kind === 'recall');
     const latestLog = timeoutLogs[0];
     assert.equal(latestLog.usedVector, false, '超过 vectorTimeoutMs 后应降级为本地检索');
-    assert.match(String(latestLog.stats?.diagnostics), />90ms/);
-    const noteMatches = String(latestLog.stats?.diagnostics || '').match(/向量未及时返回（>\d+ms），使用本地检索/g) || [];
+    assert.match(String(latestLog.stats?.diagnostics), />0\.09 秒/);
+    const noteMatches = String(latestLog.stats?.diagnostics || '').match(/向量未及时返回（>[\d.]+ 秒），使用本地检索/g) || [];
     assert.equal(noteMatches.length, 1, '群像多角色共享超时时，降级提示仅记录 1 次且显示实际超时上限');
 });
 

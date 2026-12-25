@@ -20,14 +20,14 @@ import { ingestGraphDelta, joinTurnDeltas, readTurnDeltas } from './graph_ingest
 import { matchesTurn, realtimeEventAt } from './turn_identity.js';
 import { embedder, graph } from './runtime_session.js';
 import { getContext } from '../../../extensions.js';
-import { buildBackfillSystemPrompt, generateSummary, resolveProviderApiFormat, STRUCTURED_EXTRACTION_OPTIONS } from './provider_api.js';
+import { buildBackfillSystemPrompt, generateSummary, STRUCTURED_EXTRACTION_OPTIONS } from './provider_api.js';
 import { resolveLatestObservedPresence, writingPerspective } from './writing_context.js';
 import { buildSilentTurnExtractionMessages, collectCharacterLoreEntries, indexedLoreCatalog, parseSilentTurnDeltaResponse } from './lore_profile_sync.js';
 import { interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
 import { formatRosterHints, hydrateSentenceAnchors, indexSentences, scanFloorRosterHints } from './sentence_anchor.js';
 import { archiveState, buildState, panelState, profileHooks, promptState, recoveryHooks, scoreState, storeState, uiHooks } from './runtime_state.js';
 import { apiDiagnosticLines, apiFlowFields, noteTurnTimeout, nowMs, recordMarkupReport, reportCounts, silentFailureReason, traceFlow, turnDiagnostics } from './diagnostics.js';
-import { backgroundSuspended, boundedTurnWait, notifyTurnWaiters, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
+import { backgroundSuspended, boundedTurnWait, createLinkedAbort, notifyTurnWaiters, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
 import { abortSilentJobsForChat, buildConnectionPaused, cachePart, recordSilentFailure, retryLabels } from './task_recovery.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { syncGhostHiddenFloors } from './ghost_tasks.js';
@@ -229,10 +229,9 @@ function validSilentFact(fact) {
 
 async function extractTurnParts({floor, assistantText, userText, gaps, raw, settings, ctx, job, active, deadline, roleParts}) {
     const { controller } = job;
-    // Reasoning and visible JSON share the OpenAI-compatible output budget.
-    // Keep one request per part and the same cumulative turn deadline.
-    const responseLength = settings.summaryApi?.mode === 'openai-compatible' &&
-        resolveProviderApiFormat(settings.summaryApi) === 'openai' ? 4096 : 1400;
+    // Reasoning and visible JSON share the output budget on both OpenAI-compatible
+    // and Google Gemini / profile providers. Keep one request per part and the same deadline.
+    const responseLength = 4096;
     const parts = splitTurnSources({assistantText, userText, gaps,smaller:job.smaller});
     const presetCalendar = usesTransAmCalendar();
     const anchor = graph.ensureBaselineTimeAnchor(ctx.chat || [], presetCalendar);
@@ -322,12 +321,13 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
         let parsed = null;
         const diagnostics = {};
         const start = nowMs();
+        const partAbort = createLinkedAbort(controller?.signal);
         try {
             job.stage = 'request';
             const output = await boundedTurnWait(generateSummary(settings.summaryApi, {
                 ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
-                systemPrompt,prompt,responseLength,graphBuild:true,requireComplete:true,signal:controller?.signal,timeoutMs,diagnostics
-            },ctx), timeoutMs,controller?.signal,() => controller?.abort());
+                systemPrompt,prompt,responseLength,graphBuild:true,requireComplete:true,signal:partAbort.signal,timeoutMs,diagnostics
+            },ctx), timeoutMs,controller?.signal,partAbort.abort);
             if (!active()) return null;
             job.stage = 'validate';
             diagnostics.responseChars = typeof output === 'string' ? output.length : 0;
@@ -379,6 +379,7 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
             lastError = err;
             parsed = null;
         } finally {
+            partAbort.cleanup();
             diagnostics.elapsed = Math.round(nowMs()-start);
             job.http = diagnostics.http;
             job.retryAfterMs = diagnostics.retryAfterMs;
@@ -753,6 +754,7 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
                         const settled = settlePendingFloor(graph, messageIndex, getContext());
                         buildState.interruptedTurns.delete(messageIndex);
                         if (!settled) return;
+                        job.stage = 'save';
                         await persistCurrentGraph(chatId);
                         try {
                             await syncGhostHiddenFloors(getContext());
@@ -1059,8 +1061,9 @@ export function defaultGraphRulesText(presetCalendar, allowBeliefs = true, optio
 export function buildGraphRulesText(settings = getSettings(), presetCalendar = usesTransAmCalendar(), options = {}) {
     const promptKey = options?.hybridLight ? 'inlineGraphLight' : 'inlineGraph';
     const custom = resolveCustomPrompt(settings?.customPrompts, promptKey, '');
+    const pName = options?.protagonistName || '';
     const rulesBody = custom
-        ? interpolatePromptTemplate(custom, { protagonistName: options?.protagonistName || '' })
+        ? interpolatePromptTemplate(custom, { protagonistName: pName }).replace(pName ? /(?!)/ : /「\s*」/g, '')
         : graphRulesText(presetCalendar, settings.recallV2?.theoryOfMind !== false, options);
     return `${rulesBody}\n\n${describeAssistantStoryBody(currentStoryFilter(settings))}`;
 }

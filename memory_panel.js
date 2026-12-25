@@ -10,7 +10,7 @@ import { playPanelMotion } from './ui_motion.js';
 import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
 
-const PANEL_VERSION = '3.1.5';
+const PANEL_VERSION = '3.1.6';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -410,12 +410,29 @@ function rememberDirectChecked(config) {
     return Boolean(config.savedApiKey || config.rememberDirect === true || config.mode !== 'openai-compatible');
 }
 
+function formatSeconds(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return '0 秒';
+    const sec = n / 1000;
+    const rounded = sec >= 10
+        ? Math.round(sec * 10) / 10
+        : sec >= 0.01
+            ? Math.round(sec * 100) / 100
+            : Math.max(0.001, Math.round(sec * 1000) / 1000);
+    return `${rounded} 秒`;
+}
+function msToSecondsInput(ms, fallbackMs = 0) {
+    const n = Number(ms);
+    const effective = Number.isFinite(n) && n > 0 ? n : fallbackMs;
+    return String(Math.round((effective / 1000) * 100) / 100);
+}
+
 function vectorPolicyNote(s, state) {
-    const old = s.vectorPreviousLimit ? `原默认值 ${s.vectorPreviousLimit} ms 已迁移，可重新指定。` : '';
+    const old = s.vectorPreviousLimit ? `原默认值 ${formatSeconds(s.vectorPreviousLimit)} 已迁移，可重新指定。` : '';
     if (s.vectorWaitMode==='fast') return '只读已有缓存，未命中时立即使用本地检索。'+old;
     const limit=s.vectorTimeoutMs || 3000;
-    if (s.vectorWaitMode==='fixed') return `每轮最多等 ${limit} ms，提前返回即继续。多位角色共用这个上限。`+old;
-    return `设置上限 ${limit} ms，当前最多等 ${state.vectorBudget ?? limit} ms。前 3 次查询按设置上限等待，之后自动调整。希望每轮都按设置上限等待，可选「固定上限」。`+old;
+    if (s.vectorWaitMode==='fixed') return `每轮最多等 ${formatSeconds(limit)}，提前返回即继续。多位角色共用这个上限。`+old;
+    return `设置上限 ${formatSeconds(limit)}，当前最多等 ${formatSeconds(state.vectorBudget ?? limit)}。前 3 次查询按设置上限等待，之后自动调整。希望每轮都按设置上限等待，可选「固定上限」。`+old;
 }
 function vectorControls(state) {
     const s=state.settings || {};
@@ -426,9 +443,9 @@ function vectorControls(state) {
                 `<option value="${v}" ${(s.vectorWaitMode || 'auto')===v?'selected':''}>${t}</option>`).join('')}
           </select>
         </label>
-        <label class="egm-field"><span>等待上限（毫秒）</span>
-          <input class="text_pole" data-config-field="vectorTimeoutMs" inputmode="numeric" type="number" min="80" max="10000" step="1"
-            value="${escapeHtml(String(s.vectorTimeoutMs || 3000))}" ${s.vectorWaitMode==='fast'?'disabled':''}>
+        <label class="egm-field"><span>等待上限（秒）</span>
+          <input class="text_pole" data-config-field="vectorTimeoutMs" data-unit="sec" inputmode="decimal" type="number" min="0.08" max="10" step="any"
+            value="${escapeHtml(msToSecondsInput(s.vectorTimeoutMs, 3000))}" ${s.vectorWaitMode==='fast'?'disabled':''}>
         </label>
       </div>
       <p class="egm-hint-text" data-state="vectorPolicy">${escapeHtml(vectorPolicyNote(s,state))}</p>
@@ -1340,12 +1357,12 @@ function backfillTabHtml(state = {}) {
       <details class="egm-settings-card egm-fold-card" data-fold="backfillBatch">
         <summary class="egm-fold-summary">
           <span class="egm-section-title">${egIcon('stack')}批量与 Token 预算</span>
-          <span class="egm-fold-sub" data-state="backfillBatchLabel">${escapeHtml(batchBudgetLabel)} · 遇截断/限流自动二分拆批</span>
+          <span class="egm-fold-sub" data-state="backfillBatchLabel">${escapeHtml(batchBudgetLabel)} · 遇截断/超时自动二分拆批</span>
         </summary>
         <div class="egm-fold-body">
           <label class="egm-field">
             <span>单批输入 Token 预算（0 = 自动）</span>
-            <input class="text_pole" type="number" min="0" max="200000" step="1000" data-config-field="backfillBatchTokens" value="${escapeHtml(backfillBatchTokens)}" placeholder="0 = 自动（主流大模型最高 100000）">
+            <input class="text_pole" type="number" min="0" max="200000" step="500" data-config-field="backfillBatchTokens" value="${escapeHtml(backfillBatchTokens)}" placeholder="0 = 自动（主流大模型最高 100000）">
           </label>
           <p class="egm-hint-text" style="margin-top:6px;">填 0 按模型自动分批（主流大模型最高 10 万 tokens），也可手动输入 1500～200000；超时、截断或拒答会自动二分拆小并退避重试。</p>
         </div>
@@ -1882,8 +1899,8 @@ function settingsTabHtml(state = {}) {
               <input type="checkbox" data-config-field="llmRerankSmart" ${s.llmRerankSmart !== false ? 'checked' : ''}>
             </label>
             <label class="egm-pref-row" data-config="llmRerankTimeoutMs" ${s.llmRerank === true ? '' : 'hidden'}>
-              <span>精排等待上限（毫秒）<small>200–5000，默认 1500。所有角色共享，含本轮检索用时。</small></span>
-              <input class="text_pole" type="number" min="200" max="5000" step="50" data-config-field="llmRerankTimeoutMs" value="${escapeHtml(String(Number(s.llmRerankTimeoutMs) || 1500))}" style="max-width:86px;">
+              <span>精排等待上限（秒）<small>0.2–15 秒，默认 1.5 秒。所有角色共享，含本轮检索用时（思考模型建议关闭思考）。</small></span>
+              <input class="text_pole" type="number" min="0.2" max="15" step="any" inputmode="decimal" data-unit="sec" data-config-field="llmRerankTimeoutMs" value="${escapeHtml(msToSecondsInput(s.llmRerankTimeoutMs, 1500))}" style="max-width:86px;">
             </label>
             <label class="egm-pref-row" data-config="llmRerankMinScore" ${s.llmRerank === true ? '' : 'hidden'}>
               <span>精排入选阈值（0.1–3.0）<small>默认 1.5，修改可复用已缓存的评分</small></span>
@@ -2387,14 +2404,10 @@ function updateApiVisibility(section, preferred) {
     const apiFormat = section.querySelector('[data-field="apiFormat"]')?.value || 'auto';
     const defaults = section.querySelector('[data-state="outputDefault"]');
     if (defaults) defaults.textContent = analysis
-        ? '默认建档和阶段结晶为 512，召回评分为 1024。思考可能占用输出额度。'
+        ? '默认世界书建档和阶段结晶为 1536、召回评分为 3072、精排为 1024–3072。思考可能占用输出额度。'
         : mode === 'tavern'
         ? '留空时回填与单人物补缺沿用酒馆预设。'
-        : mode === 'profile' || apiFormat === 'google'
-            ? '默认后台建图上限为 1400，回填沿用接口默认值。'
-            : apiFormat === 'openai'
-                ? '默认后台建图上限为 4096，回填沿用接口默认值。'
-                : '默认后台建图上限为 OpenAI 兼容 4096、Google 原生 1400。';
+        : '默认后台建图上限为 4096，回填沿用接口默认值。';
     const baseUrlInput = section.querySelector('[data-field="baseUrl"]');
     if (baseUrlInput) baseUrlInput.placeholder = baseUrlPlaceholder(apiFormat);
     if (section.dataset.api === 'vector') {
@@ -3325,9 +3338,14 @@ async function saveSettingsFromPanel(sourceEl = null) {
     if (!panel || !actions?.saveConfig || sourceEl?.disabled) return;
     const field=sourceEl?.dataset?.configField;
     if (field==='vectorTimeoutMs' || field==='vectorWaitMode') {
-        const value=field==='vectorWaitMode'?sourceEl.value:Math.max(80,Math.min(10000,Math.round(Number(sourceEl.value)||3000)));
-        sourceEl.value=String(value);
-        await actions.saveConfig({[field]:value});
+        if (field==='vectorWaitMode') {
+            await actions.saveConfig({ vectorWaitMode: sourceEl.value });
+        } else {
+            const sec = Number(sourceEl.value);
+            const value = Math.max(80, Math.min(10000, Math.round((Number.isFinite(sec) && sec > 0 ? sec : 3) * 1000)));
+            sourceEl.value = msToSecondsInput(value, 3000);
+            await actions.saveConfig({ vectorTimeoutMs: value });
+        }
         setNotice('✓ 已保存召回等待设置','ok');
         return;
     }
@@ -3380,7 +3398,9 @@ async function saveSettingsFromPanel(sourceEl = null) {
     const backfillBatchEl = panel.querySelector('[data-config-field="backfillBatchTokens"]');
     if (backfillBatchEl) {
         const rawBatch = Number(backfillBatchEl.value);
-        const backfillBatchTokens = Number.isFinite(rawBatch) && rawBatch > 0
+        const steppingDownFromMin = sourceEl === backfillBatchEl && Number.isFinite(rawBatch) && rawBatch > 0 && rawBatch < 1500 &&
+            Number(actions.getState?.()?.settings?.backfillBatchTokens) === 1500;
+        const backfillBatchTokens = !steppingDownFromMin && Number.isFinite(rawBatch) && rawBatch > 0
             ? Math.min(200000, Math.max(1500, Math.round(rawBatch)))
             : 0;
         backfillBatchEl.value = String(backfillBatchTokens);
@@ -3417,11 +3437,22 @@ async function saveSettingsFromPanel(sourceEl = null) {
     const smart = panel.querySelector('[data-config-field="llmRerankSmart"]');
     if (smart) patch.llmRerankSmart = smart.checked;
     const timeout = panel.querySelector('[data-config-field="llmRerankTimeoutMs"]');
-    if (timeout?.value && Number.isFinite(Number(timeout.value))) patch.llmRerankTimeoutMs = Number(timeout.value);
+    if (timeout) {
+        const rawVal = String(timeout.value ?? '').trim();
+        const sec = rawVal === '' ? NaN : Number(rawVal);
+        const ms = Number.isFinite(sec) && sec > 0 ? Math.max(200, Math.min(15000, Math.round(sec * 1000))) : 1500;
+        timeout.value = msToSecondsInput(ms, 1500);
+        patch.llmRerankTimeoutMs = ms;
+    }
     const llmMinScoreEl = panel.querySelector('[data-config-field="llmRerankMinScore"]');
     if (llmMinScoreEl) {
-        const minNum = Number(llmMinScoreEl.value);
-        if (Number.isFinite(minNum)) patch.llmRerankMinScore = Math.min(3, Math.max(0.1, Math.round(minNum * 10) / 10));
+        const rawMin = String(llmMinScoreEl.value ?? '').trim();
+        const minNum = rawMin === '' ? NaN : Number(rawMin);
+        const normalizedMin = Number.isFinite(minNum) && minNum > 0
+            ? Math.min(3, Math.max(0.1, Math.round(minNum * 10) / 10))
+            : 1.5;
+        llmMinScoreEl.value = String(normalizedMin);
+        patch.llmRerankMinScore = normalizedMin;
     }
     const autoCommit = panel.querySelector('[data-config-field="autoCommitments"]');
     if (!sourceEl && autoCommit) patch.autoCommitments = autoCommit.checked;
@@ -3435,9 +3466,9 @@ async function saveSettingsFromPanel(sourceEl = null) {
 
     // Do not save a hidden, stale fallback when the user edits another field.
     for (const key of ['transamWindowOwner', 'recentWindowSize', 'autoHideCoveredFloors']) {
-        if (sourceEl?.dataset?.configField !== key) delete patch[key];
+        const el = panel.querySelector(`[data-config-field="${key}"]`);
+        if (sourceEl ? sourceEl.dataset?.configField !== key : !(el && !el.disabled)) delete patch[key];
     }
-    if (!sourceEl && recentWindowInput && !recentWindowInput.disabled) patch.recentWindowSize = recentWindowSize;
     await actions.saveConfig(patch);
     setNotice(sourceEl ? '✓ 已自动保存' : '已保存常用设置', 'ok');
 }
@@ -4658,7 +4689,7 @@ async function handleLogsAndJudgeAction({ action, button, panel }) {
           <span class="egm-ta-pill is-accent">${res.isSceneMode ? `群像：${escapeHtml((res.sceneNpcs || []).join('、') || '空')}` : `单角色：${escapeHtml(res.speaker || '')}`}</span>
           <span class="egm-ta-pill is-ok">命中 ${items.length} 条 · 预算选入 ${items.filter(it => it.emitted).length} 条</span>
           ${woken.length ? `<span class="egm-ta-pill is-warn">${egIcon('mark')}唤醒约定 ${woken.length} 条</span>` : ''}
-          <span class="egm-ta-pill">${res.elapsedMs ?? 0} ms</span>
+          <span class="egm-ta-pill">${formatSeconds(res.elapsedMs ?? 0)}</span>
         </div>`;
         const wokenHtml = woken.length
             ? `<div class="egm-pg-woken" data-memory-kind="promise">${woken.map(w => `<div>${egIcon('mark')}[${escapeHtml(w.npcId)}] ${escapeHtml(w.content)} <span style="opacity:.75;">（${escapeHtml((w.reasons || []).join(' / '))}）</span></div>`).join('')}</div>`
@@ -4674,7 +4705,7 @@ async function handleLogsAndJudgeAction({ action, button, panel }) {
             : '<div class="egm-hint-text" style="margin:4px 0;">未召回相关活跃事实。</div>';
         resBox.hidden = false;
         resBox.innerHTML = `${summaryHtml}${wokenHtml}<div class="egm-pg-items">${listHtml}</div><details class="egm-log-prompt-details" style="margin-top:6px;"><summary>查看实际生成的注入提示词（${(res.prompt || '').length} 字）</summary><pre class="egm-pg-pre">${escapeHtml(res.prompt || '（空，不注入）')}</pre></details>`;
-        setNotice(`✓ 沙盒模拟完成（${res.elapsedMs ?? 0} ms）`, 'ok');
+        setNotice(`✓ 沙盒模拟完成（${formatSeconds(res.elapsedMs ?? 0)}）`, 'ok');
         return ACTION_HANDLED;
     }
     if (action === 'toggleLogMore') {
@@ -5731,7 +5762,7 @@ function bindPanel() {
             }, 180);
             return;
         }
-        if(target.matches('[data-field="savedProvider"], [data-field="providerName"], [data-field="vaultPassphrase"]')) return;
+        if(target.matches('[data-config-field], [data-field="savedProvider"], [data-field="providerName"], [data-field="vaultPassphrase"], [data-field="fetchedModel"]')) return;
         const api = target.closest('.egm-api');
         if (!api) return;
         if (target.matches('[data-field="apiKey"]')) {
@@ -7348,7 +7379,7 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
             ? `<span>待回复后补建开场</span><span class="egm-log-time">${escapeHtml(timeStr)}</span>`
             : `<span>召回 ${entry.recalledCount || 0} 条</span>
                 <span>预算选入 ${entry.emittedCount || 0} 条</span>
-                <span>${entry.elapsedMs ?? 0} ms</span>
+                <span>${formatSeconds(entry.elapsedMs ?? 0)}</span>
                 <span class="egm-log-time">${escapeHtml(timeStr)}</span>`;
 
         // Only build full traces for open cards. Search, counts, export
@@ -7421,7 +7452,7 @@ function syncPanelConfigFields(panel, state, ta, s) {
         }
     }
     syncField('vectorWaitMode',s.vectorWaitMode || 'auto');
-    syncField('vectorTimeoutMs',s.vectorTimeoutMs || 3000);
+    syncField('vectorTimeoutMs', msToSecondsInput(s.vectorTimeoutMs, 3000));
     const waitInput=panel.querySelector('[data-config-field="vectorTimeoutMs"]');
     if (waitInput) waitInput.disabled=s.vectorWaitMode==='fast';
     const policyNote=panel.querySelector('[data-state="vectorPolicy"]');
@@ -7439,7 +7470,7 @@ function syncPanelConfigFields(panel, state, ta, s) {
     syncField('backfillBatchTokens', syncBatchVal);
     const batchLabelEl = panel.querySelector('[data-state="backfillBatchLabel"]');
     if (batchLabelEl) {
-        batchLabelEl.textContent = `${syncBatchVal > 0 ? `手动 ${syncBatchVal} tokens` : '自动（大模型最高 100k）'} · 遇截断/限流自动二分拆批`;
+        batchLabelEl.textContent = `${syncBatchVal > 0 ? `手动 ${syncBatchVal} tokens` : '自动（大模型最高 100k）'} · 遇截断/超时自动二分拆批`;
     }
     syncField('maskAbsentHistory', s.maskAbsentHistory !== false, true);
     syncField('mergeAbsentPlaceholders', s.mergeAbsentPlaceholders !== false, true);
@@ -7552,7 +7583,7 @@ function syncPanelConfigFields(panel, state, ta, s) {
     syncField('llmRerank', s.llmRerank === true, true);
     syncField('llmRerankMinScore', String(Number(s.llmRerankMinScore) || 1.5));
     syncField('llmRerankSmart', s.llmRerankSmart !== false, true);
-    syncField('llmRerankTimeoutMs', String(Number(s.llmRerankTimeoutMs) || 1500));
+    syncField('llmRerankTimeoutMs', msToSecondsInput(s.llmRerankTimeoutMs, 1500));
     for (const key of ['llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore']) {
         const row = panel.querySelector(`[data-config="${key}"]`);
         if (row) row.hidden = s.llmRerank !== true;
@@ -7567,6 +7598,8 @@ function syncPanelApiCards(panel, state) {
         if (legacy) legacy.hidden = !state[kind+'Api']?.vault;
         const apiCfg = state[kind+'Api'];
         const section = panel.querySelector(`[data-api="${kind}"]`);
+        const defaultMode = kind === 'vector' ? 'disabled' : (kind === 'analysis' ? 'inherit' : 'tavern');
+        const mode = apiCfg?.mode || defaultMode;
         if (section) {
             const expanded = Boolean(apiExpandedState[kind] || apiDirty[kind]);
             setApiCardExpanded(section, expanded);
@@ -7574,7 +7607,6 @@ function syncPanelApiCards(panel, state) {
             if (briefNode) briefNode.textContent = apiBriefText(kind, apiCfg, state);
             const pillNode = section.querySelector('[data-state="apiPill"]');
             if (pillNode) {
-                const mode = apiCfg?.mode || (kind === 'vector' ? 'disabled' : 'tavern');
                 const ok = mode !== 'disabled' && (mode !== 'openai-compatible' || Boolean(apiCfg?.model || apiCfg?.baseUrl));
                 pillNode.textContent = apiDirty[kind] ? '未保存' : (mode === 'disabled' ? '已关闭' : (ok ? '就绪' : '待配'));
                 pillNode.className = `egm-ta-pill ${apiDirty[kind] ? 'is-warn' : (ok ? 'is-ok' : '')}`;
@@ -7585,7 +7617,24 @@ function syncPanelApiCards(panel, state) {
             if (kind === 'analysis' && section.querySelector('[data-field="mode"]')?.value === 'inherit') updateApiVisibility(section);
             continue;
         }
+        const modeEl = section.querySelector('[data-field="mode"]');
+        if (modeEl && document.activeElement !== modeEl && modeEl.value !== mode) modeEl.value = mode;
+        for (const key of ['baseUrl', 'model']) {
+            const input = section.querySelector(`[data-field="${key}"]`);
+            const value = String(apiCfg?.[key] ?? '');
+            if (input && document.activeElement !== input && input.value !== value) input.value = value;
+        }
+        const rememberBox = section.querySelector('[data-field="rememberDirect"]');
+        if (rememberBox && document.activeElement !== rememberBox) rememberBox.checked = rememberDirectChecked(apiCfg || {});
+        const fmtSelect = section.querySelector('[data-field="apiFormat"]');
+        if (fmtSelect && document.activeElement !== fmtSelect) {
+            const nextFmt = ['auto', 'openai', 'google'].includes(apiCfg?.apiFormat) ? apiCfg.apiFormat : 'auto';
+            if (fmtSelect.value !== nextFmt) fmtSelect.value = nextFmt;
+        }
         if (kind !== 'vector') {
+            const profileEl = section.querySelector('[data-field="profileId"]');
+            const profileVal = String(apiCfg?.profileId || '');
+            if (profileEl && document.activeElement !== profileEl && profileEl.value !== profileVal) profileEl.value = profileVal;
             for (const key of ['customSystemPrefix','maxOutputTokens','thinkingLevel','twinTailMode']) {
                 const input = section.querySelector(`[data-field="${key}"]`);
                 const value = String(apiCfg?.[key] ?? (key === 'thinkingLevel' ? 'default' : key === 'twinTailMode' ? 'auto' : ''));
@@ -7596,14 +7645,8 @@ function syncPanelApiCards(panel, state) {
             const streamBox = section.querySelector('[data-field="stream"]');
             if (streamBox && document.activeElement !== streamBox) streamBox.checked = apiCfg?.stream === true;
             updateApiVisibility(section, apiCfg?.thinkingParam || 'auto');
-        }
-        const fmtSelect = section?.querySelector('[data-field="apiFormat"]');
-        if (fmtSelect && document.activeElement !== fmtSelect) {
-            const nextFmt = ['auto', 'openai', 'google'].includes(apiCfg?.apiFormat) ? apiCfg.apiFormat : 'auto';
-            if (fmtSelect.value !== nextFmt) {
-                fmtSelect.value = nextFmt;
-                updateApiVisibility(section);
-            }
+        } else {
+            updateApiVisibility(section);
         }
     }
     syncPromptEditors(panel, state);

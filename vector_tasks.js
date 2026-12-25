@@ -4,9 +4,9 @@ import { embedder, graph, storage } from './runtime_session.js';
 import { archiveState, floorState, jobState, panelState, scoreState, storeState, uiHooks } from './runtime_state.js';
 import { currentChatId, getSettings, log } from './runtime_config.js';
 import { enqueueGraphWrite, commitStagedGraph, freezeGraphSync, graphSourceChanged } from './graph_commit.js';
-import { beginManualJob, finishManualJob, backgroundSuspended, boundedTurnWait, judgeDeferred, queueTurnTask, rubyBusy, turnBusy } from './turn_lifecycle.js';
+import { beginManualJob, finishManualJob, backgroundSuspended, boundedTurnWait, createLinkedAbort, judgeDeferred, queueTurnTask, rubyBusy, turnBusy } from './turn_lifecycle.js';
 import { detectTransAmPresence } from './transam_bridge.js';
-import { recordMemoryOp, setMemoryProgress, traceFlow } from './diagnostics.js';
+import { recordMemoryOp, setMemoryProgress, silentFailureReason, traceFlow } from './diagnostics.js';
 import { syncHaroBridgeState } from './integration_bridge.js';
 import { refreshMemoryPanel } from './memory_panel.js';
 import { drainDeferredSilentJobs } from './task_recovery.js';
@@ -126,12 +126,28 @@ export function scheduleTurnVectors(floor) {
                     return;
                 }
                 const targets=batch.slice(i,i+12);
-                const vectors=await boundedTurnWait(embedder.embedTexts(targets.map(t=>t.text),{signal,maintenance:true}),20000,signal);
+                const call=createLinkedAbort(signal);
+                let vectors;
+                try {
+                    vectors=await boundedTurnWait(embedder.embedTexts(targets.map(t=>t.text),{signal:call.signal,maintenance:true,strict:true}),20000,signal,call.abort);
+                } finally {
+                    call.cleanup();
+                }
                 if (!vectors?.length || !active()) return;
                 await enqueueGraphWrite(cid,()=>saveVectorUpdates(cid,
                     graph.embeddingUpdates(targets,vectors,space,embedder.dimension),active));
             }
-        }).catch(()=>traceFlow('vectorMaintenance',floor,{},true,cid));
+        }).catch(err=>{
+            if (err?.name==='AbortError') return;
+            const http=Number.isSafeInteger(err?.status) ? err.status : undefined;
+            traceFlow('vectorMaintenance',floor,{...(http?{http}:{})},true,cid);
+            if (cid===currentChatId()) {
+                recordMemoryOp(cid,{
+                    opType:'api_failed', floor, title:'后台向量补齐',
+                    summary:silentFailureReason(err,'request',http)
+                });
+            }
+        });
     },900);
     jobState.vectorTimer?.unref?.();
 }
@@ -144,7 +160,7 @@ export async function reindexVectors() {
     if (!space) { setMemoryProgress('先在向量 API 中选择连接并保存'); return; }
     const controller = new AbortController();
     const job = beginManualJob('reindex',{chatId,stop:false,controller});
-    let done = 0, rumors = 0, dimension = embedder.dimension;
+    let done = 0, rumors = 0, dimension = embedder.dimension, failure = null;
     const active = () => archiveState.backfillJob === job && !job.stop && current() &&
         (!dimension || !embedder.dimension || dimension === embedder.dimension);
     const options = {strict:true,batchSize:12,signal:controller.signal,maintenance:true};
@@ -181,16 +197,25 @@ export async function reindexVectors() {
             setMemoryProgress(`${job.stop ? '已停止' : '补向量完成'} · 已保存 ${done} 条（含传闻 ${rumors} 条）`);
         }
     } catch (err) {
+        if (!job.stop && err?.name !== 'AbortError') {
+            failure = err;
+            const http = Number.isSafeInteger(err?.status) ? err.status : undefined;
+            traceFlow('vectorMaintenance', -1, { ...(http ? { http } : {}) }, true, chatId);
+        }
         if (archiveState.backfillJob === job && currentChatId() === chatId) {
             setMemoryProgress(`${job.stop ? '已停止' : '补向量暂停 · ' + err.message} · 已保存 ${done} 条（含传闻 ${rumors} 条）`);
         }
     } finally {
         finishManualJob(job);
-        if (done > 0 && currentChatId() === chatId) {
+        if ((done > 0 || failure) && currentChatId() === chatId) {
+            const failSummary = failure ? silentFailureReason(failure, 'request', failure?.status) : '';
             recordMemoryOp(chatId, {
-                opType:'reindex', title:job.stop ? '补向量已停止' : '向量索引更新',
-                summary:`已保存 ${done - rumors} 条事实和 ${rumors} 条传闻的向量`,
-                stats:{done,rumors,aborted:Boolean(job.stop)}
+                opType: failure ? 'api_failed' : 'reindex',
+                title: job.stop ? '补向量已停止' : failure ? '补向量失败' : '向量索引更新',
+                summary: failure
+                    ? `${failSummary}${done > 0 ? `（已保存 ${done - rumors} 条事实和 ${rumors} 条传闻）` : ''}`
+                    : `已保存 ${done - rumors} 条事实和 ${rumors} 条传闻的向量`,
+                stats: { done, rumors, aborted: Boolean(job.stop), ...(failure ? { failed: true } : {}) }
             });
         }
         syncHaroBridgeState();
@@ -255,18 +280,24 @@ export async function bindLegacyVectors({force = false, confirmed = false, revis
     return skip('未执行旧向量认领。');
 }
 
+const probingChatIds = new Set();
+
 export function scheduleLegacyProbeIfNeeded(chatId) {
-    if (!chatId || chatId !== currentChatId() || !embedder.enabled || probedChatIds.has(chatId)) return;
+    if (!chatId || chatId !== currentChatId() || !embedder.enabled || probedChatIds.has(chatId) || probingChatIds.has(chatId)) return;
     if (!graph.getLegacyUnboundVectors().length) return;
-    probedChatIds.add(chatId);
+    probingChatIds.add(chatId);
     panelState.lastProbeStatus = 'probing';
     void bindLegacyVectors().then(result => {
-        if (result.status === 'skipped' && chatId === currentChatId() && panelState.lastProbeStatus === 'probing') {
+        if (result?.ok || result?.status === 'mismatch' || !graph.getLegacyUnboundVectors().length) {
+            probedChatIds.add(chatId);
+        } else if (result?.status === 'skipped' && chatId === currentChatId() && panelState.lastProbeStatus === 'probing') {
             panelState.lastProbeStatus = 'idle';
             refreshMemoryPanel();
         }
     }).catch(err => {
         if (chatId === currentChatId()) panelState.lastProbeStatus = 'error';
         log('旧向量探针失败:', err);
+    }).finally(() => {
+        probingChatIds.delete(chatId);
     });
 }

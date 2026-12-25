@@ -88,9 +88,9 @@ export function scheduleRecovery() {
     }
 }
 export function resumeRecovery(configChanged=false) {
+    if (configChanged) buildState.connectionHold=null;
     const ctx=getContext(),s=getSettings();
     if (!s.enabled || !ctx?.chatId || ctx.chatId!==storeState.activeGraphChatId || backgroundSuspended()) return;
-    if (configChanged) buildState.connectionHold=null;
     if (jobState.vectorFloors.size) recoveryHooks.scheduleTurnVectors(jobState.vectorFloors.values().next().value);
     profileHooks.drainProfileBacklog();
     drainDeferredSilentJobs();
@@ -209,13 +209,13 @@ export function drainDeferredSilentJobs() {
 export function recordSilentFailure(source, reason, diagnostics, job={}, error={}) {
     const {chatId, floor} = source;
     const http=Number(error?.status || job.http);
-    const timeout=/超时/.test(reason) || error?.name==='TimeoutError' || error?.code==='TURN_TIMEOUT';
+    const timeout=/超时/.test(reason) || error?.name==='TimeoutError' || error?.code==='TURN_TIMEOUT' || error?.code==='TIMEOUT';
     const code = job.stage==='scope' ? 'missing' : job.stage==='config' ? 'switched' : job.stage==='save' ? 'saveFailed' :
         [400,401,403,404].includes(http) || reason.includes('配置无效') ? 'setup' :
         job.lastInfo?.providerCode==='insufficient_quota' || error?.code==='insufficient_quota' ? 'quota' :
         http===429 ? 'limited' : timeout ? 'timeout' :
         http>=500 || /网络|跨域/.test(reason) ? 'network' :
-        error?.code==='MODEL_OUTPUT_LIMIT' ? 'length' : job.partial ? 'partial' :
+        error?.code==='MODEL_OUTPUT_LIMIT' || error?.code==='MODEL_REASONING_ONLY' ? 'length' : job.partial ? 'partial' :
         job.stage==='validate'||job.stage==='decode' ? 'invalid':'failed';
     const attempt=job.attempt || 1;
     const retryable= ['network','limited'].includes(code) || (code==='length' && attempt===1 && job.bodyChars>700);

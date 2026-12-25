@@ -124,7 +124,10 @@ export function grantKnowledge(graph, {
     const ev = fact ? graph.events.get(fact.eventId) : null;
     const scene = sceneId ? graph.events.get(sceneId) : null;
     const presenceAtLearn = Number.isFinite(learnedAtMsg) ? graph.messagePresence.get(learnedAtMsg) : null;
-    const grantContextNpcs = scene?.participants || [
+    const sceneRoster = scene
+        ? [...new Set([...(Array.isArray(scene.participants) ? scene.participants : []), ...(Array.isArray(scene.earlierParticipants) ? scene.earlierParticipants : [])])]
+        : null;
+    const grantContextNpcs = sceneRoster || [
         ...(Array.isArray(ev?.participants) ? ev.participants : []),
         ...(Array.isArray(ev?.earlierParticipants) ? ev.earlierParticipants : []),
         ...(presenceAtLearn ? [...presenceAtLearn] : [])
@@ -142,10 +145,10 @@ export function grantKnowledge(graph, {
     // An author correction remains in force across replays and later TELLs.
     if (fact.authorRevoked?.includes(resolvedNpc) || fact.identityQuote === false) return deny(fact.identityQuote===false ? '身份缺少原文证明' : '已人工撤销该角色的知情权');
     if (scene && Number.isInteger(scene.segmentIndex)) {
-        if (scene.messageId !== learnedAtMsg || !scene.participants.includes(resolvedNpc)) return deny('获知楼层或所在分段不符');
+        if (scene.messageId !== learnedAtMsg || !sceneRoster.includes(resolvedNpc)) return deny('获知楼层或所在分段不符');
         if (ev?.messageId === learnedAtMsg && fact.segmentIndex > segmentIndex) return deny('不能提前知道后段的事实');
         if (['ACTOR', 'WITNESS'].includes(sourceType) && fact.messageId === learnedAtMsg && ev !== scene) return deny('亲历或目击与事件不在同一分段');
-        if (['HEARSAY','RUMOR_FALSE'].includes(sourceType) && !scene.participants.includes(resolvedSourceNpc)) return deny('传话者未在该分段出场');
+        if (['HEARSAY','RUMOR_FALSE'].includes(sourceType) && !sceneRoster.includes(resolvedSourceNpc)) return deny('传话者未在该分段出场');
     }
     // 泛称或多人冲突别名在当前语境下无法唯一消歧时，拒绝建出「大叔」这类幽灵角色或错授他人
     if (!graph.npcs.has(resolvedNpc) && graph.isContextualAlias(resolvedNpc)) return deny('称谓无法唯一对应角色');

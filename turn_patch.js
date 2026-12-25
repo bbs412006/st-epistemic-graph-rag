@@ -18,6 +18,8 @@ const protectedFact = f => f.manual || f.authorOriginalContent || f.supersededBy
 const sameReply = (a, b) => a && b && ['messageId', 'floorStamp', 'swipe', 'userStamp', 'userSwipe']
     .every(k => a[k] === b[k]);
 const present = (who, scene) => list(scene.participants).includes(who);
+const sceneRosterOf = (scene) => [...new Set([...list(scene.participants), ...list(scene.earlierParticipants)])];
+const wasInScene = (who, scene) => present(who, scene) || list(scene.earlierParticipants).includes(who);
 
 // The prompt also contains context and candidate IDs. Neither is permission
 // to repair a different claim, floor or Continue scene.
@@ -94,8 +96,8 @@ function explicitRole(graph, npc, quote, type) {
 
 function actualSpeaker(graph, scene, npcId, quote, edge) {
     if (!relay(edge.sourceType)) return true;
-    const from = graph.resolveNpcId(edge.sourceNpc, { contextNpcs:scene.participants });
-    if (!from || from === npcId || !present(from, scene) || !edge.distortedContent) return false;
+    const from = graph.resolveNpcId(edge.sourceNpc, { contextNpcs: sceneRosterOf(scene) });
+    if (!from || from === npcId || !wasInScene(from, scene) || !edge.distortedContent) return false;
     const lead = quote.slice(0, quote.indexOf(edge.distortedContent));
     const names = [from, graph.npcs.get(from)?.name, ...graph.getUniqueAliasesForNpc(from)];
     if (graph.isProtagonistId?.(from)) {
@@ -139,7 +141,11 @@ export async function applyTurnPatch(graph, {
         main.npcRepair || canCommit?.() === false) return null;
     if (grantsOnly) {
         gaps=list(gaps).filter(g=>g.kind==='grant' && g.factId && g.npcId);
-        payload={grants:payload?.grants,present:payload?.present || payload?.participants};
+        payload={
+            grants:payload?.grants,
+            present:payload?.present || payload?.participants,
+            earlierPresent:payload?.earlierPresent || payload?.earlierParticipants
+        };
     }
     const result = { addedFacts:0, addedFactIds:[], addedGrants:0, commitmentUpdatedCount:0, refusedGrants:0,
         narrativeUpdatedCount:0, grantedPairs:[] };
@@ -224,7 +230,7 @@ export async function applyTurnPatch(graph, {
             const span = quoteSpan(s, rawQuote);
             if (!span) return false;
             if (s.gap.actorOnly && (!who || claim.sourceType!=='ACTOR' || !same(span.matched, fact.content) ||
-                !present(who,s.scene) || fact.authorRevoked?.length || fact.evidenceIssue || fact.subtle ||
+                !wasInScene(who, s.scene) || fact.authorRevoked?.length || fact.evidenceIssue || fact.subtle ||
                 fact.inferenceTarget || fact.requiresAbilities?.length || graph.hasFactHolderAtFloor(fact.id))) return false;
             if (who && s.gap.npcId && s.gap.npcId !== who) return false;
             if (s.gap.sourceType && s.gap.sourceType!==claim.sourceType) return false;
@@ -254,7 +260,7 @@ export async function applyTurnPatch(graph, {
             continue;
         }
         const npcId = secondPersonId(claim.npcId) ? graph.personaIdAtFloor(floor) :
-            graph.resolvePersonaId(text(claim.npcId), floor) || graph.resolveNpcId(text(claim.npcId), {contextNpcs:row.scene.participants});
+            graph.resolvePersonaId(text(claim.npcId), floor) || graph.resolveNpcId(text(claim.npcId), {contextNpcs:sceneRosterOf(row.scene)});
         const t = npcId && target(claim, npcId);
         const pair={factId:row.fact.id,npcId:npcId || claim.npcId,sourceType:claim.sourceType};
         if (audit) answered.add(JSON.stringify([pair.factId,npcId]));
@@ -274,8 +280,8 @@ export async function applyTurnPatch(graph, {
                 existing.manual ? '保留人工授权' : '该角色已有记录，不重复补授',!!existing.forgotten);
             continue;
         }
+        const sceneRoster = sceneRosterOf(scene);
         if (!verifiers.has(scene.id)) {
-            const sceneRoster = [...new Set([...list(scene.participants), ...list(scene.earlierParticipants)])];
             verifiers.set(scene.id, npcGrantVerifier(body, graph, sceneRoster, {
                 presentRoster: sceneRoster,
                 sceneFacts: candidates
@@ -284,9 +290,9 @@ export async function applyTurnPatch(graph, {
         if (!forgotten.has(npcId)) forgotten.set(npcId, forgottenPassages(graph, npcId));
         const receipt = scene.backfill || { refs:[[floor, scene.floorStamp]], swipe:scene.swipe };
         const edge = edgeFor(claim, fact);
-        const onStage = present(npcId, scene);
-        const namedHere = list(payload.present || payload.participants).some(name =>
-            (graph.resolvePersonaId(text(name), floor) || graph.resolveNpcId(text(name), {contextNpcs:scene.participants})) === npcId);
+        const onStage = wasInScene(npcId, scene);
+        const namedHere = [...list(payload.present || payload.participants), ...list(payload.earlierPresent || payload.earlierParticipants)].some(name =>
+            (graph.resolvePersonaId(text(name), floor) || graph.resolveNpcId(text(name), {contextNpcs:sceneRoster})) === npcId);
         const isPublicFact = !fact.isSecret && !fact.subtle && !fact.requiresAbilities?.length &&
             !/(?:藏进|藏入|暗藏|内藏|藏好|藏起|藏到|藏在|藏着|藏有|锁进|封入|塞进|塞入|暗格|暗袋|暗中|偷偷|悄悄|独自|私下|背着|瞒着|避开|私密|秘密|密谋|趁人不备|\b(?:hid|hidden|secret|password|concealed)\b)/iu.test(fact.content || '');
         const npcForms = [npcId, graph.npcs.get(npcId)?.name, ...graph.getUniqueAliasesForNpc(npcId)].filter(Boolean);
@@ -343,7 +349,7 @@ export async function applyTurnPatch(graph, {
     if (autoCommitments && !grantRepair) for (const change of list(payload.commitments)) {
         const t = target(change);
         if (!t) continue;
-        const contextNpcs = list(t.scene.participants);
+        const contextNpcs = sceneRosterOf(t.scene);
         const resolvePerson = value => {
             const person = graph.resolvePersonaId(value, floor);
             if (person) return person === personaId && graph.npcs.has(person) ? person : '';

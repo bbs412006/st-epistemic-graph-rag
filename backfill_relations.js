@@ -3,7 +3,7 @@ import { selectedRoleReader } from './branch_sync.js';
 import { floorStamp, hasManualHideMark, missingFoldedOriginal } from './floor_source.js';
 import { buildRoute, getSettings } from './runtime_config.js';
 import { traceApiCall } from './diagnostics.js';
-import { boundedTurnWait } from './turn_lifecycle.js';
+import { boundedTurnWait, isTimeoutError } from './turn_lifecycle.js';
 import { buildBackfillSystemPrompt, generateSummary, STRUCTURED_EXTRACTION_OPTIONS } from './provider_api.js';
 import { extractJsonPayload } from './model_json.js';
 import { auditWrite } from './write_audit.js';
@@ -128,7 +128,9 @@ export function retroBindRelationKeyFacts(targetGraph, { audit = null } = {}) {
             candidates.sort((a, b) => b.score - a.score || b.fact.messageId - a.fact.messageId);
             const limit = Math.max(0, REL_REVIEW_MAX_KEY_FACTS - existingKeys.size);
             for (const { fact, visibleText } of candidates.slice(0, limit)) {
-                const bindFloor = Math.max(fact.messageId, edgeFirstFloor);
+                const liveEdge = targetGraph._evidenceAt?.(ownerId, fact.id, Infinity);
+                const learnedFloor = Number.isInteger(liveEdge?.learnedAtMsg) ? liveEdge.learnedAtMsg : 0;
+                const bindFloor = Math.max(fact.messageId, learnedFloor, edgeFirstFloor);
                 const res = targetGraph._writeRelation?.(ownerId, targetId, {
                     keyFactIds: [fact.id],
                     evidenceFactId: fact.id
@@ -390,16 +392,38 @@ export async function supplementBackfillRelations(targetGraph, ctx, allowedFloor
                     timeoutMs: 90000
                 }, ctx), 90000, signal, cancel);
                 diagnostics.responseChars = raw?.length;
+                diagnostics.decoding = true;
                 const parsed = extractJsonPayload(raw);
-                if (!Array.isArray(parsed?.items)) throw Error('缺少关系补抽结果');
+                if (!Array.isArray(parsed?.items)) throw Object.assign(Error('缺少关系补抽结果'), { code: 'INVALID_JSON' });
                 return parsed.items;
             });
         } catch (err) {
             if (signal?.aborted) return stats;
             check();
             stats.failed++;
-            const stop = err?.code === 'TURN_TIMEOUT' || err?.name === 'AbortError' || [401, 403, 429].includes(err?.status);
-            if (stop) break;
+            const stop = isTimeoutError(err) || err?.name === 'AbortError' || [401, 403, 429].includes(err?.status);
+            if (audit) {
+                const why = Number.isInteger(err?.status) ? '接口返回 HTTP ' + err.status
+                    : stop ? '关系补抽超时或中止' : '关系补抽请求失败或返回格式错误';
+                for (const { src } of group) {
+                    const floor = src.kind === 'story' ? src.floor : -1;
+                    const npcId = src.kind === 'lore' ? src.ownerId : (src.roster?.[0] || '');
+                    auditWrite(audit, targetGraph, floor, { npcId }, '关系补抽', '未补齐', why);
+                }
+            }
+            if (stop) {
+                stats.failed += batches.length - index - 1;
+                if (audit) {
+                    for (const remaining of batches.slice(index + 1)) {
+                        for (const { src } of remaining) {
+                            const floor = src.kind === 'story' ? src.floor : -1;
+                            const npcId = src.kind === 'lore' ? src.ownerId : (src.roster?.[0] || '');
+                            auditWrite(audit, targetGraph, floor, { npcId }, '关系补抽', '未核对', '前一批关系补抽中止，未发送此项');
+                        }
+                    }
+                }
+                break;
+            }
             continue;
         } finally {
             signal?.removeEventListener?.('abort', cancel);

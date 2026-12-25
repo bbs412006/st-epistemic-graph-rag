@@ -73,13 +73,15 @@ export function _writeRelation(graph, fromNpcId, targetName, patch, options) {
 export function validRelationRevision(graph,ownerId,rev,maxFloor=Infinity) {
     if (!rev || rev.floor>maxFloor) return false;
     if (rev.source==='manual' || rev.source==='lorebook') return true;
+    const id=rev.next?.evidenceFactId;
+    const f=id ? graph.facts.get(id) : null;
     if (rev.originEvent) {
         const ev=graph.events.get(rev.originEvent);
-        if (!ev || ev.messageId!==rev.floor || ev.sourceDeleted || graph.isEventSourceDeleted(ev)) return false;
+        if (!ev || ev.sourceDeleted || graph.isEventSourceDeleted(ev)) return false;
+        const factBacked = Boolean(id && f && f.eventId === rev.originEvent && Number.isInteger(f.messageId) && rev.floor >= f.messageId);
+        if (!factBacked && ev.messageId !== rev.floor) return false;
     }
-    const id=rev.next?.evidenceFactId;
     if (!rev.evidence || !id) return true;
-    const f=graph.facts.get(id);
     if (!f || f.authorOriginalContent || f.evidenceIssue || f.sourceDeleted) return false;
     const edge=graph._evidenceAt(ownerId,id,rev.floor);
     if (!edge || edge.forgotten || edge.confidence===0) return false;

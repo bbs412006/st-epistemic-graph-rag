@@ -53,10 +53,20 @@ export function twinTailMessages(systemPrompt, prompt, singleResult) {
 // a single complete object on explicitly single-result calls. Multi-source
 // jobs (including one-floor backfills) retain their numbering and envelope.
 export function twinTailResult(text) {
-    if (!/^\s*\{\s*"items"\s*:\s*\[\s*\{/.test(text)) return text;
+    if (typeof text !== 'string') return text;
+    let body = text.trim();
+    const fenced = body.match(/^```(?:json)?\s*\r?\n?([\s\S]*?)\r?\n?```$/i);
+    if (fenced) body = fenced[1].trim();
+    if (!/^\{\s*"items"\s*:\s*\[\s*\{/.test(body)) return text;
     try {
-        const parsed = JSON.parse(text);
-        if (Object.keys(parsed).length === 1 && parsed.items.length === 1) return JSON.stringify(parsed.items[0]);
+        const parsed = JSON.parse(body);
+        if (Object.keys(parsed).length === 1 && Array.isArray(parsed.items) && parsed.items.length === 1) {
+            const inner = parsed.items[0];
+            if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return text;
+            // Do not unwrap a single rerank score row {"items":[{"id":"c1","score":3}]}.
+            if (typeof inner.id === 'string' && inner.score != null && !Array.isArray(inner.scores)) return text;
+            return JSON.stringify(inner);
+        }
     } catch { /* Original decoder owns invalid or truncated payloads. */ }
     return text;
 }

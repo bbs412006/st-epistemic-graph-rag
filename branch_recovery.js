@@ -406,7 +406,12 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
     // the affected receipts while refs still identify the deleted row,
     // even when no TRANS-AM invalidation event follows the splice.
     graph.markTransamBatchInvalidated('', [deletedIndex]);
+    const preRollbackFactIds = new Set(graph.facts.keys());
     graph.rollbackFloor(deletedIndex, { pruneRelationFacts: true });
+    const deletedFactIds = new Set();
+    for (const fId of preRollbackFactIds) {
+        if (!graph.facts.has(fId)) deletedFactIds.add(fId);
+    }
     graph.swipeBranches.delete(deletedIndex);
 
     updateAllBeliefs(graph, row => {
@@ -520,7 +525,11 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
     graph.shiftCommitmentsAfterDelete(deletedIndex);
     if (removedFactIds.size > 0) graph.invalidateChaptersByFactIds(removedFactIds);
     graph.shiftChaptersAfterDelete(deletedIndex);
-    // 第三轮#2: 删楼后不仅平移 swipeBranches 键，还必须同步重算快照内部的 event/fact/edge/coveredPairs 楼层坐标
+    // 第三轮#2: 删楼后不仅平移 swipeBranches 键，还必须同步重算快照内部的 event/fact/edge/coveredPairs/beliefObservations 楼层坐标
+    const allDeletedFactIds = new Set([...deletedFactIds, ...removedFactIds]);
+    if (allDeletedFactIds.size > 0) {
+        updateAllBeliefs(graph, row => allDeletedFactIds.has(row.factId) ? null : row);
+    }
     const shiftIdx = (idx) => (typeof idx === 'number' && idx > deletedIndex ? idx - 1 : idx);
     const rebaseSwipeSnap = (snap) => {
         if (!snap || typeof snap !== 'object') return snap;
@@ -560,8 +569,10 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
                 ...(typeof fact?.messageId === 'number' ? { messageId: shiftIdx(fact.messageId) } : {})
             }
         ]);
-        const nextEdges = (snap.edges || []).map(([npcId, fId, edge]) =>
-            [npcId, fId, shiftEvidence(edge, deletedIndex)]).filter(([, , edge]) => edge);
+        const nextEdges = (snap.edges || [])
+            .filter(([, fId]) => !allDeletedFactIds.has(fId))
+            .map(([npcId, fId, edge]) => [npcId, fId, shiftEvidence(edge, deletedIndex)])
+            .filter(([, , edge]) => edge);
         const nextCoveredPairs = Array.isArray(snap.coveredPairs)
             ? snap.coveredPairs
                 .filter(([pIdx]) => pIdx !== deletedIndex)
@@ -617,8 +628,12 @@ export function truncateFromFloor(graph, minFloor) {
     const pairedFloorsToClear = new Set();
     for (const [evId, ev] of graph.events) {
         if (ev.backfill && Array.isArray(ev.backfill.refs)) {
-            ev.backfill.refs = ev.backfill.refs.filter(([idx]) => idx < minFloor);
-            if (!ev.backfill.refs.length || ev.messageId >= minFloor) {
+            const keptRefs = ev.backfill.refs.filter(([idx]) => idx < minFloor);
+            ev.backfill.refs = keptRefs;
+            if (!keptRefs.length || ev.messageId >= minFloor) {
+                for (const [pIdx] of keptRefs) {
+                    if (Number.isInteger(pIdx)) pairedFloorsToClear.add(pIdx);
+                }
                 removedEventIds.add(evId);
                 graph.events.delete(evId);
             }
@@ -632,6 +647,17 @@ export function truncateFromFloor(graph, minFloor) {
             graph.events.delete(evId);
         } else if (Array.isArray(ev.coveredPairFloors)) {
             ev.coveredPairFloors = ev.coveredPairFloors.filter(idx => idx < minFloor);
+        }
+        if (ev.npcRepair && Array.isArray(ev.npcRepair.refs) && !removedEventIds.has(evId)) {
+            const keptRefs = ev.npcRepair.refs.filter(([idx]) => idx < minFloor);
+            if (!keptRefs.length) {
+                removedEventIds.add(evId);
+                graph.events.delete(evId);
+            } else if (keptRefs.length !== ev.npcRepair.refs.length) {
+                ev.npcRepair.refs = keptRefs;
+                const floors = keptRefs.map(([idx]) => idx);
+                ev.npcRepair.floorRange = [Math.min(...floors), Math.max(...floors)];
+            }
         }
     }
     const removedFactIds = new Set();
@@ -673,8 +699,14 @@ export function truncateFromFloor(graph, minFloor) {
             graph.swipeBranches.delete(floor);
         } else {
             for (const branch of branches.values()) {
-                branch.edges = (branch.edges || []).map(([npcId, id, edge]) =>
-                    [npcId, id, removeEvidence(edge, at => at >= minFloor)]).filter(([, , edge]) => edge);
+                branch.edges = (branch.edges || [])
+                    .filter(([, id]) => !removedFactIds.has(id))
+                    .map(([npcId, id, edge]) => [npcId, id, removeEvidence(edge, at => at >= minFloor)])
+                    .filter(([, , edge]) => edge);
+                if (Array.isArray(branch.beliefObservations)) {
+                    branch.beliefObservations = branch.beliefObservations.filter(row =>
+                        row && row.observedAtMsg < minFloor && !removedFactIds.has(row.factId));
+                }
             }
         }
     }
@@ -689,6 +721,7 @@ export function truncateFromFloor(graph, minFloor) {
         if (removedFactIds.size > 0) graph.pruneRelationFactIds(removedFactIds);
     }
     updateAliasSources(graph,at=>at>=minFloor?null:at);
+    if (removedEventIds.size > 0) retractProfileSources(graph, removedEventIds);
     graph.rollbackProfileFromFloor(minFloor);
     updateAllBeliefs(graph, row => row.observedAtMsg >= minFloor || removedFactIds.has(row.factId) ? null : row);
     graph.rollbackRelationsFromFloor(minFloor);

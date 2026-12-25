@@ -1192,7 +1192,7 @@ async function logScenario(browser) {
         await trace.locator('[data-action="copyApiDiagnostic"]').tap();
         const copied=await page.evaluate(()=>window.copiedGeneration);
         assert.match(copied,/酒馆停止事件 · 校验后等待/);
-        assert.match(copied,/记忆检索 .*ms/);
+        assert.match(copied,/记忆检索 .*秒/);
         assert.doesNotMatch(copied,/沈星|匿名信|旧船票/);
         assert.equal(await stopped.evaluate(el=>el.scrollWidth>el.clientWidth+1),false);
         console.log('PASS mobile generation diagnostics, source, timing and copy without chat content');

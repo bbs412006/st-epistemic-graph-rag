@@ -9,7 +9,7 @@ import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
 import { floorStamp, hasManualHideMark, rowData, summaryBook } from './floor_source.js';
 import { detectTransAmPresence, TRANSAM_BIG_SUMMARY_KEY } from './transam_bridge.js';
 import { boundedTurnWait } from './turn_lifecycle.js';
-import { traceFlow } from './diagnostics.js';
+import { recordMemoryOp, silentFailureReason, traceFlow } from './diagnostics.js';
 
 // Hold only immutable strings and primitive metadata during this batch. Repeated
 // validation need not rehash every long reply. Persist only standard floor stamps.
@@ -149,13 +149,19 @@ export async function prepareBackfillVectors(staged, ids, {chatId, signal, activ
         signal?.addEventListener('abort',cancel,{once:true});
         try {
             const vectors = await boundedTurnWait(embedder.embedTexts(rows.map(t=>t.text), {
-                signal:controller?.signal ?? signal, maintenance:true
+                signal:controller?.signal ?? signal, maintenance:true, strict:true
             }), 20000, signal, cancel);
             if (!active() || !canEmbed() || !vectors?.length) return;
             staged.commitEmbeddingUpdates(staged.embeddingUpdates(rows,vectors,space,embedder.dimension));
         } catch (error) {
             if (signal?.aborted) throw error;
-            traceFlow('vectorMaintenance',-1,{},true,chatId);
+            const http = Number.isSafeInteger(error?.status) ? error.status : undefined;
+            traceFlow('vectorMaintenance',-1,{ ...(http ? { http } : {}) },true,chatId);
+            recordMemoryOp(chatId, {
+                opType: 'api_failed',
+                title: '回填向量补齐',
+                summary: silentFailureReason(error, 'request', http)
+            });
             return;
         } finally {
             signal?.removeEventListener('abort',cancel);

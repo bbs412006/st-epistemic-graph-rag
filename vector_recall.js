@@ -1,6 +1,6 @@
 // Haro runtime · One short foreground wait per turn. Provider work has its own lifetime.
 import { nowMs, traceFlow } from './diagnostics.js';
-import { normalizeVectorTimeoutMs } from './runtime_config.js';
+import { formatSeconds, normalizeVectorTimeoutMs } from './runtime_config.js';
 import { boundedTurnWait } from './turn_lifecycle.js';
 
 // Older local providers only expose embedText. Keep the same bounded wait
@@ -139,8 +139,8 @@ export function turnVectorLookup(settings, trace, scope, current, signal = null)
         if (cached) notes.push('缓存命中 '+cached);
         if (joined) notes.push('合并或复用 '+joined);
         if (stats.local) notes.push('极速模式未命中缓存');
-        if (remote) notes.push('接口返回 '+remote+' ms');
-        if (timed) notes.push(`向量未及时返回（>${budget}ms），${usedVector?'部分角色使用本地检索':'使用本地检索'}`);
+        if (remote) notes.push('接口返回 '+formatSeconds(remote));
+        if (timed) notes.push(`向量未及时返回（>${formatSeconds(budget)}），${usedVector?'部分角色使用本地检索':'使用本地检索'}`);
         const reasons={changed:'来源或连接已变化',network:'向量请求失败',disabled:'连接未启用',
             rate_limit:'向量接口限流',dimension:'向量维度不匹配',http:'向量接口错误',deadline:'向量请求超时',budget:'本轮等待额度已用完'};
         for (const kind of new Set(failures.map(f=>f.kind))) if (reasons[kind]) notes.push(reasons[kind]);
@@ -149,7 +149,7 @@ export function turnVectorLookup(settings, trace, scope, current, signal = null)
         if (usedVector) notes.push('向量已参与排序');
         if (timed && mode==='auto' && budget<limit) notes.push('本轮自动缩短了等待，可改用固定上限');
         const policyName={auto:'自动调节',fixed:'固定上限',fast:'极速 · 仅缓存'}[mode];
-        const line=`向量查询 · ${policyName} · 设置上限 ${limit} ms · 本轮共同上限 ${budget} ms · 本地准备 ${prepare} ms · 等待 ${ms} ms（含并行评分）· 新发起 ${calls} 批`;
+        const line=`向量查询 · ${policyName} · 设置上限 ${formatSeconds(limit)} · 本轮共同上限 ${formatSeconds(budget)} · 本地准备 ${formatSeconds(prepare)} · 等待 ${formatSeconds(ms)}（含并行评分）· 新发起 ${calls} 批`;
         trace.flowNote=[trace.flowNote,line,...notes].filter(Boolean).join(' · ');
         traceFlow(timed?'vectorBudget':failures.length?'vectorFailure':usedVector?'vectorReady':'vectorLocal',
             trace.floor,{prepare,ms,batches:calls,cached,joined,budget,remote,http},!!failures.length);

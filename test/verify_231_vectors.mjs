@@ -98,7 +98,7 @@ test('自动模式初次等满配置额度前可用的向量立即参与排序�
     assert.ok(result?.length);
     lookup.finish(true);
     assert.equal(calls.length,1);
-    assert.match(trace.flowNote,/自动调节.*设置上限 3000 ms.*本轮共同上限 3000 ms.*等待 1900 ms.*向量已参与排序/);
+    assert.match(trace.flowNote,/自动调节.*设置上限 3 秒.*本轮共同上限 3 秒.*等待 1\.9 秒.*向量已参与排序/);
     assert.doesNotMatch(trace.flowNote,/未及时返回|第八楼测试内容/);
 });
 
@@ -124,7 +124,7 @@ test('自动调节、固定和仅缓存使用同一套策略，自动缩短时�
     timeout.fn();
     assert.equal(await pending,null);
     lookup.finish(false);
-    assert.match(trace.flowNote,/自动调节.*设置上限 3000 ms.*本轮共同上限 600 ms.*使用本地检索.*固定上限/);
+    assert.match(trace.flowNote,/自动调节.*设置上限 3 秒.*本轮共同上限 0\.6 秒.*使用本地检索.*固定上限/);
     gate.resolve();
     await provider.yieldToQueries();
 });
@@ -175,7 +175,7 @@ test('超时后同一聊天复用在途请求，后台补齐让行，未发出�
     assert.ok((await work)[0]);
     const late=wandActions.getLogs('vector-test').timeline.filter(r=>r.code==='vectorLate');
     assert.equal(late.length,1);
-    assert.match(late[0].detail,/耗时毫秒/);
+    assert.match(late[0].detail,/耗时 [\d.]+ 秒/);
     assert.equal(trace.flowNote,frozen);
     assert.deepEqual(calls,[['等候'],['维护']]);
     assert.equal(provider.foregroundBusy,false);
@@ -263,7 +263,7 @@ test('前置准备即使用去 1550 毫秒也会发起请求，本地评分在�
     assert.equal(inFlight,true);
     const rec=ui.getLogs().entries.find(e=>e.kind==='recall');
     assert.equal(rec.usedVector,true);
-    assert.match(rec.stats.diagnostics,/本地准备 1550 ms/);
+    assert.match(rec.stats.diagnostics,/本地准备 1\.55 秒/);
     assert.doesNotMatch(rec.stats.diagnostics,/未及时返回/);
 });
 

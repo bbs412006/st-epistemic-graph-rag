@@ -120,7 +120,8 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
         addAliases = null,
         loreSeeded = null,
         loreStatus = null,
-        loreEntryHash = null
+        loreEntryHash = null,
+        loreLlmTriedHash = null
     } = options;
     const resolved = graph.ensureNpc(npcId);
     if (!resolved) return { changed: false, npcId: '', addedAbilities: [] };
@@ -218,7 +219,17 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
     }
     if (typeof loreEntryHash === 'string' && prof.loreEntryHash !== loreEntryHash) {
         prof.loreEntryHash = loreEntryHash;
+        if (!loreEntryHash && prof.loreLlmTriedHash) delete prof.loreLlmTriedHash;
         changed = true;
+    }
+    if (typeof loreLlmTriedHash === 'string') {
+        if (loreLlmTriedHash && prof.loreLlmTriedHash !== loreLlmTriedHash) {
+            prof.loreLlmTriedHash = loreLlmTriedHash;
+            changed = true;
+        } else if (!loreLlmTriedHash && prof.loreLlmTriedHash) {
+            delete prof.loreLlmTriedHash;
+            changed = true;
+        }
     }
 
     const unlocked = Array.isArray(options.unlockFields)

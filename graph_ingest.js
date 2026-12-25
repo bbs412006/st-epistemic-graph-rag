@@ -62,7 +62,9 @@ function _giBindSegmentEvidence({
             ].map(normalizeRoleName).filter(Boolean);
             const presentRoster = [
                 ...(Array.isArray(part.payload?.present) ? part.payload.present : (Array.isArray(payload.present) ? payload.present : [])),
-                ...(Array.isArray(part.payload?.participants) ? part.payload.participants : (Array.isArray(payload.participants) ? payload.participants : []))
+                ...(Array.isArray(part.payload?.participants) ? part.payload.participants : (Array.isArray(payload.participants) ? payload.participants : [])),
+                ...(Array.isArray(part.payload?.earlierPresent) ? part.payload.earlierPresent : (Array.isArray(payload.earlierPresent) ? payload.earlierPresent : [])),
+                ...(Array.isArray(part.payload?.earlierParticipants) ? part.payload.earlierParticipants : (Array.isArray(payload.earlierParticipants) ? payload.earlierParticipants : []))
             ].map(normalizeRoleName).filter(Boolean);
             if (protagonistId && !presentRoster.includes(protagonistId) &&
                 part.payload.grants.some(g => normalizeRoleName(g?.npcId) === protagonistId && ['ACTOR', 'WITNESS'].includes(g?.sourceType)) &&
@@ -145,9 +147,13 @@ function _giApplySupplementalAndReport({
     for (const row of retainedBeliefs || []) targetGraph.recordBelief(row);
     if (adapter.allowBeliefs) for (const part of silentParts) {
         if (!part.payload.beliefs?.length) continue;
-        const present = part.payload.present || part.payload.participants;
-        const participants = Array.isArray(present) ? present.map(normalizeRoleName).filter(name => cleanedParticipants.includes(name))
-            .map(name => targetGraph.resolveNpcId(name, { contextNpcs: deltaContext })) : [];
+        const partPresent = [
+            ...(Array.isArray(part.payload.present || part.payload.participants) ? (part.payload.present || part.payload.participants) : []),
+            ...(Array.isArray(part.payload.earlierPresent || part.payload.earlierParticipants) ? (part.payload.earlierPresent || part.payload.earlierParticipants) : [])
+        ];
+        const participants = partPresent.map(normalizeRoleName)
+            .filter(name => cleanedParticipants.includes(name) || cleanedEarlierPresent.includes(name))
+            .map(name => targetGraph.resolveNpcId(name, { contextNpcs: deltaContext }));
         const beliefs = applyStoryBeliefs(targetGraph, part.payload.beliefs, {
             floor: messageId, participants, prose: part.evidence, idMap, sceneId: eventId
         });

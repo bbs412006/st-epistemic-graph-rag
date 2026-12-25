@@ -174,6 +174,7 @@ export class GraphStorage {
             const tx = guardedTransaction(db, 'readwrite', reject);
             const store = tx.objectStore(STORE_NAME);
             let written=false;
+            let cancelled=false;
             const put=record=>{
                 try {
                     if (!prepare(record)) return;
@@ -185,7 +186,10 @@ export class GraphStorage {
                     // A switch or cancellation while IndexedDB was preparing
                     // the record can still abort before the commit boundary.
                     if (valid) writtenGraph.onsuccess=()=>{
-                        if (!valid()) { try { tx.abort(); } catch { /* already closed */ } }
+                        if (!valid()) {
+                            cancelled=true;
+                            try { tx.abort(); } catch { /* already closed */ }
+                        }
                     };
                     written=true;
                 } catch (err) {
@@ -204,7 +208,10 @@ export class GraphStorage {
                 resolve(written);
             };
             tx.onerror = (e) => reject(e.target.error);
-            tx.onabort = () => reject(tx.error || new Error('IndexedDB 事务已中止'));
+            tx.onabort = () => {
+                if (cancelled && !tx.error) { resolve(false); return; }
+                reject(tx.error || new Error('IndexedDB 事务已中止'));
+            };
         });
     }
 

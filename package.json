@@ -1,7 +1,7 @@
 {
   "private": true,
   "type": "module",
-  "version": "3.1.5",
+  "version": "3.1.6",
   "scripts": {
     "test:315": "node --test test/verify_315_*.mjs",
     "test:314": "node --test test/verify_314_*.mjs",

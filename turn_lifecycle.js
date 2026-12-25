@@ -154,6 +154,24 @@ export function turnBusy(chatId) {
             .some(job => job.chatId === chatId)));
 }
 
+export function isTimeoutError(err) {
+    return Boolean(err && (err.code === 'TIMEOUT' || err.code === 'TURN_TIMEOUT' || err.name === 'TimeoutError'));
+}
+
+export function createLinkedAbort(parentSignal) {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const abort = () => controller?.abort();
+    if (parentSignal) {
+        if (parentSignal.aborted) abort();
+        else parentSignal.addEventListener?.('abort', abort, { once: true });
+    }
+    return {
+        signal: controller?.signal || parentSignal,
+        abort,
+        cleanup: () => parentSignal?.removeEventListener?.('abort', abort)
+    };
+}
+
 // The host may ignore AbortSignal. Retire the awaiter as well, and remove
 // listeners/timers on every path, including a successful chunk.
 export async function boundedTurnWait(promise, ms, signal, onTimeout) {

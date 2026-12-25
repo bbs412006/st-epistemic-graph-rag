@@ -49,7 +49,7 @@ test('旧档只迁移一次输出上限和前置词，复用已保存的建图�
     await api.testApi('analysis',saved().analysisApi);
     await api.testApi('summary',saved().summaryApi);
     assert.deepEqual(calls.map(c=>c.key),Array(3).fill('Bearer only-graph'));
-    assert.deepEqual(calls.map(c=>c.body.max_tokens),[2048,900,2048]);
+    assert.deepEqual(calls.map(c=>c.body.max_completion_tokens),[2048,900,2048]);
     assert.deepEqual(calls.map(c=>c.body.reasoning_effort),[undefined,'medium',undefined]);
     assert.deepEqual(calls.map(c=>c.body.thinking),[undefined,undefined,{type:'disabled'}]);
     assert.equal(saved().analysisApi.customSystemPrefix,undefined);
@@ -128,8 +128,9 @@ test('分析、建图和两张卡的连接测试共用参数适配，未选等�
                 assert.match(url,google?/:generateContent$/:/\/chat\/completions$/);
                 if (google) assert.deepEqual(body.generationConfig,{maxOutputTokens:2048,thinkingConfig:expected},model);
                 else {
-                    const {model:sent, messages,max_tokens,stream, ...params}=body;
+                    const {model:sent, messages, max_tokens, max_completion_tokens, stream, ...params}=body;
                     assert.equal(sent,model);
+                    assert.equal(/^gpt-5(?:\b|[.-])/i.test(model) ? max_completion_tokens : max_tokens, 2048, model);
                     assert.deepEqual(params,expected,model);
                 }
             }
@@ -197,11 +198,11 @@ test('实际世界书建档与角色阶段结晶使用分析模型，切换酒�
     const built=await api.consolidateNpcChapters(npc,{minFactsPerChapter:4,keepRecentFloors:0});
     assert.equal(built.usedLlm,true);
     assert.equal(calls.length,2);
-    for(const {key,body} of calls){
+    for(const [idx,{key,body}] of calls.entries()){
         assert.equal(key,'Bearer sample-A');
         assert.equal(body.model,'review');
         assert.equal(body.reasoning_effort,'high');
-        assert.equal(body.max_tokens,512);
+        assert.equal(body.max_tokens,1536);
         assert.match(body.messages[0].content,/analysis-prefix/);
     }
     await api.saveApis({analysis:{mode:'tavern'},summary:{...direct,model:'graph'}});

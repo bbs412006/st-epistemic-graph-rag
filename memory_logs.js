@@ -688,6 +688,7 @@ const flowLabels = {
     vectorLate:'向量稍后返回 · 未改写本轮召回', vectorLateFailure:'转用本地后向量请求失败',
     vectorExpired:'转用本地后向量请求仍无响应 · 已停止等待',
     vectorFailure:'向量请求异常 · 详见召回记录', vectorMaintenance:'后台向量补齐中断',
+    rerankTimeout:'精排超时 · 沿用本地排序', rerankFailed:'精排异常 · 沿用本地排序',
     checked:'插件已核对请求', stopped:'宿主中止', blocked:'旧请求已拦截',
     reply:'收到有效回复', inline:'内联已核验', empty:'核验后无新增事实', missing:'未命中正文范围 · 请检查标签或正则',
     rules:'正文规则无效 · 已跳过副接口', unavailable:'当前模式无自动补抽接口', duplicate:'已处理 · 忽略重复通知', reused:'已复用核验通过的分片',
@@ -721,11 +722,24 @@ const flowLabels = {
     deleted:'删楼已重算', edited:'编辑后重核', swipe:'更换候选', repaired:'补缺完成', backfill:'历史补缺',
     resumeSave:'已恢复本机保存', restored:'重载后恢复待办', rebound:'脚本改写后自动续接', failed:'本轮未完成 · 查看操作记录',
 };
-const flowFields = {batches:'请求批数',prepare:'准备毫秒',cached:'缓存命中',joined:'合并复用',budget:'等待上限毫秒',remote:'接口返回毫秒',swipe:'候选',input:'用户字数',body:'正文字数',segment:'分片',parts:'共',facts:'事实',grants:'授权',
+const flowFields = {batches:'请求批数',prepare:'准备',cached:'缓存命中',joined:'合并复用',budget:'等待上限',remote:'接口返回',swipe:'候选',input:'用户字数',body:'正文字数',segment:'分片',parts:'共',facts:'事实',grants:'授权',
     prompt:'提示字数',output:'返回字数',thought:'思考 token',persona:'主角记忆',commitments:'约定变化',
     promiseMatch:'原约或时间地点不符',promiseEvidence:'约定知情依据不足',promiseQuote:'约定引文或行动不符',
     fields:'字段数',visible:'可见',recalled:'召回',sources:'核验来源',profiles:'档案变化',beliefs:'知情判断',people:'在场',relations:'关系变化',refused:'拒绝授权',rejectedFacts:'过滤事实',sceneFiltered:'略过场景描述',gaps:'缺项',tasks:'队列',attempt:'尝试次数',
-    http:'HTTP',seconds:'等待秒数',ms:'耗时毫秒',wait:'排队毫秒',revision:'版本',selected:'选入',calls:'接口次数',tokens:'输出token',limit:'上限'};
+    http:'HTTP',seconds:'等待',ms:'耗时',wait:'排队',revision:'版本',selected:'选入',calls:'接口次数',tokens:'输出token',limit:'上限'};
+const FLOW_MS_FIELDS = new Set(['prepare', 'budget', 'remote', 'ms', 'wait']);
+const FLOW_SEC_FIELDS = new Set(['seconds']);
+function formatFlowSeconds(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return '0 秒';
+    const sec = n / 1000;
+    const rounded = sec >= 10
+        ? Math.round(sec * 10) / 10
+        : sec >= 0.01
+            ? Math.round(sec * 100) / 100
+            : Math.max(0.001, Math.round(sec * 1000) / 1000);
+    return `${rounded} 秒`;
+}
 const finishLabels={
     stop:'正常',STOP:'正常',length:'输出截断',max_output_tokens:'输出截断',MAX_TOKENS:'输出截断',max_tokens:'输出截断',
     content_filter:'内容限制',SAFETY:'安全拦截',RECITATION:'内容限制',error:'错误',
@@ -945,7 +959,7 @@ export function createMemoryLogStore({
                 time:e.time, floor:e.floor, issue:e.issue, code:e.code, label:flowLabels[e.code],
                 ref:e.id ? 'T'+e.id.toString(36).toUpperCase() : '',
                 detail:Object.keys(flowFields).filter(key=>Number.isSafeInteger(e[key]))
-                    .map(key=>flowFields[key]+' '+e[key])
+                    .map(key=>flowFields[key]+' '+(FLOW_MS_FIELDS.has(key) ? formatFlowSeconds(e[key]) : FLOW_SEC_FIELDS.has(key) ? `${e[key]} 秒` : e[key]))
                     .concat(e.finish ? ['结束原因 '+finishLabels[e.finish]]:[]).join(' · ')
             }));
         },

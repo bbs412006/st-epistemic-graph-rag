@@ -3,7 +3,7 @@ import { turnVectorLookup, vectorWaitPlan } from './vector_recall.js';
 import { snapshotReviewState, snapshotExamples, exportSnapshotSide } from './sync_recovery.js';
 import { displayRegexHealth, ensureDisplayHideRegex } from './display_regex.js';
 import { fetchProviderModels, getSessionApiKey, graphThinkingPlan, normalizeProviderConfig, readTransAmSummaryApiConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
-import { EXTENSION_NAME, normalizeRerankTimeoutMs, buildRoute, currentChatId, currentStoryFilter, getSettings, log, normalizeBackfillBatchTokens, normalizeTopK, normalizeVectorTimeoutMs, persistSettings } from './runtime_config.js';
+import { EXTENSION_NAME, formatSeconds, normalizeCommitmentCooldown, normalizeMaxPromptChars, normalizeRecentWindowSize, normalizeRerankMinScore, normalizeRerankTimeoutMs, buildRoute, currentChatId, currentStoryFilter, getSettings, log, normalizeBackfillBatchTokens, normalizeTopK, normalizeVectorTimeoutMs, persistSettings } from './runtime_config.js';
 import { detectTransAmPresence } from './transam_bridge.js';
 import { getContext } from '../../../extensions.js';
 import * as extensionHost from '../../../extensions.js';
@@ -246,17 +246,22 @@ export const wandActions = {
                     continue;
                 }
                 if (key === 'llmRerankMinScore') {
-                    const n = Number(patch[key]);
-                    if (Number.isFinite(n)) s.llmRerankMinScore = Math.min(3, Math.max(0.1, Math.round(n * 10) / 10));
+                    s.llmRerankMinScore = normalizeRerankMinScore(patch[key]);
                     continue;
                 }
                 s[key] = key === 'topK'
                     ? normalizeTopK(patch[key])
-                    : key === 'backfillBatchTokens'
-                        ? normalizeBackfillBatchTokens(patch[key])
-                        : key === 'vectorTimeoutMs'
-                            ? normalizeVectorTimeoutMs(patch[key])
-                            : patch[key];
+                    : key === 'recentWindowSize'
+                        ? normalizeRecentWindowSize(patch[key])
+                        : key === 'maxPromptChars'
+                            ? normalizeMaxPromptChars(patch[key])
+                            : key === 'commitmentCooldown'
+                                ? normalizeCommitmentCooldown(patch[key])
+                                : key === 'backfillBatchTokens'
+                                    ? normalizeBackfillBatchTokens(patch[key])
+                                    : key === 'vectorTimeoutMs'
+                                        ? normalizeVectorTimeoutMs(patch[key])
+                                        : patch[key];
             }
         }
         if (typeof saveSettings === 'function') {
@@ -697,7 +702,7 @@ export const wandActions = {
         const queryText = String(opts.queryText || '').trim();
         const currentLocation = String(opts.currentLocation || '').trim() || inferLatestSceneLocation(rawChat, rawChat.length);
         const topK = normalizeTopK(Number(opts.topK) || s.topK);
-        const maxPromptChars = Math.max(400, Math.min(20000, Number(opts.maxPromptChars) || Number(s.maxPromptChars) || 3200));
+        const maxPromptChars = normalizeMaxPromptChars(Number(opts.maxPromptChars) || Number(s.maxPromptChars) || 3200);
         // A sandbox query can use the configured vector policy, but never a
         // paid language-model rerank or an actual turn's logs and counters.
         const version = graph.graphVersion;
@@ -735,7 +740,8 @@ export const wandActions = {
                 outInjectedByNpc: outInjected,
                 outCommitmentReminders:wokenCommitments,
                 outRecallDetails: outDetails,
-                outSceneMerged: outMerged
+                outSceneMerged: outMerged,
+                customPrompts: s.customPrompts
             });
             checkView();
             return {
@@ -785,7 +791,8 @@ export const wandActions = {
             outEmittedFacts: emitted,
             presetCalendar: usesTransAmCalendar(),
             queryText,
-            queryContext: { presentNpcs, queryText, currentLocation, currentMsgId: rawChat.length }
+            queryContext: { presentNpcs, queryText, currentLocation, currentMsgId: rawChat.length },
+            customPrompts: s.customPrompts
         });
         const emittedSet = new Set(emitted.map(f => f.factId));
         const items = (res.activeFacts || []).map(it => ({ ...it, npcId: resolvedNpc, emitted: emittedSet.has(it.factId) }));
@@ -1398,6 +1405,7 @@ export const wandActions = {
         await enqueueGraphWrite(chatId, async () => {
             clearedFacts = graph.facts.size;
             resetTurnQueue();
+            stopRecallJudgeJob();
             abortSilentJobsForChat(chatId);
             buildState.interruptedTurns.clear();
             buildState.staleInline.clear();
@@ -1529,6 +1537,7 @@ export const wandActions = {
                 if (action === 'load') setSessionApiKey(kind, updates[kind+'Api'], null);
             });
         });
+        if (kind === 'summary' && action === 'load') resumeRecovery(true);
         syncHaroBridgeState();
         return wandActions.getState();
     },
@@ -1551,9 +1560,9 @@ export const wandActions = {
                 const outcome=loadTest ? '模拟召回' : '短文本';
                 const {mode,budget,limit}=vectorWaitPlan(settings,embedder);
                 const suffix=mode==='fast'?' · 极速模式只读缓存':
-                    info.elapsedMs>limit?' · 超出设置上限 '+limit+' ms':
-                    info.elapsedMs>budget?' · 超出当前自动等待 '+budget+' ms，可改用固定上限':'';
-                return `${result} · ${outcome} ${info.inputChars} 字 · ${info.elapsedMs} ms${suffix}`;
+                    info.elapsedMs>limit?' · 超出设置上限 '+formatSeconds(limit):
+                    info.elapsedMs>budget?' · 超出当前自动等待 '+formatSeconds(budget)+'，可改用固定上限':'';
+                return `${result} · ${outcome} ${info.inputChars} 字 · ${formatSeconds(info.elapsedMs)}${suffix}`;
             });
         }
         const label = kind === 'analysis' ? '记忆分析接口测试' : '建图与回填接口测试';
@@ -1694,18 +1703,15 @@ export const wandActions = {
         const s = getSettings();
         const presetCalendar = usesTransAmCalendar();
         const allowBeliefs = s.recallV2?.theoryOfMind !== false;
-        const protagonistName = graph?.activePersonaId
-            ? (graph.npcs?.get(graph.activePersonaId)?.name || graph.activePersonaId)
-            : '';
         const defaults = {
             inlineGraph: typeof defaultGraphRulesText === 'function'
-                ? defaultGraphRulesText(presetCalendar, allowBeliefs, { hybridLight: false, protagonistName })
+                ? defaultGraphRulesText(presetCalendar, allowBeliefs, { hybridLight: false, protagonistName: '{{protagonistName}}' })
                 : '',
             inlineGraphLight: typeof defaultGraphRulesText === 'function'
-                ? defaultGraphRulesText(presetCalendar, allowBeliefs, { hybridLight: true, protagonistName })
+                ? defaultGraphRulesText(presetCalendar, allowBeliefs, { hybridLight: true, protagonistName: '{{protagonistName}}' })
                 : '',
             silentExtract: typeof buildSilentTurnExtractionMessages === 'function'
-                ? (buildSilentTurnExtractionMessages({ personaName: protagonistName, allowBeliefs, presetCalendar })?.[0]?.content || '')
+                ? (buildSilentTurnExtractionMessages({ personaName: '{{personaName}}', allowBeliefs, presetCalendar })?.[0]?.content || '')
                 : '',
             perspectiveGuard: DEFAULT_PERSPECTIVE_TEMPLATE,
             recallSingleRules: DEFAULT_RECALL_SINGLE_RULES,

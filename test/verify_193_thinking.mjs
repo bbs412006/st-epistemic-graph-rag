@@ -59,8 +59,9 @@ test('自定义接口按服务商和模型选择一种参数，测试连接与�
         await generateSummary(cfg,{...task,diagnostics});
         await testProviderApi('summary',cfg);
         for (const body of calls.slice(-2)) {
-            assert.deepEqual(Object.keys(body).sort(),['model','messages','stream','max_tokens',key].sort());
-            assert.equal(body.max_tokens,3100);
+            const limitKey = /^gpt-5(?:\b|[.-])/i.test(model) ? 'max_completion_tokens' : 'max_tokens';
+            assert.deepEqual(Object.keys(body).sort(),['model','messages','stream',limitKey,key].sort());
+            assert.equal(body[limitKey],3100);
             assert.deepEqual(body[key],expected,model);
         }
         assert.match(diagnostics.thinking,new RegExp(key));

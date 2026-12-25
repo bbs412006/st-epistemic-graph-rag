@@ -323,27 +323,38 @@ export function pruneRelationFactIds(raw, factIds) {
     if (!rel) return null;
     let changed = false;
     const baseKeyIds = Array.isArray(rel.baseline?.keyFactIds) ? rel.baseline.keyFactIds : null;
+    const baseEvDeleted = Boolean(rel.baseline?.evidenceFactId && factIds.has(rel.baseline.evidenceFactId));
     let baseline = rel.baseline;
-    if (baseKeyIds?.some(id => factIds.has(id))) {
+    if (baseKeyIds?.some(id => factIds.has(id)) || baseEvDeleted) {
         changed = true;
-        const filtered = baseKeyIds.filter(id => !factIds.has(id));
         baseline = { ...rel.baseline };
-        if (filtered.length) baseline.keyFactIds = filtered;
-        else delete baseline.keyFactIds;
+        if (baseKeyIds) {
+            const filtered = baseKeyIds.filter(id => !factIds.has(id));
+            if (filtered.length) baseline.keyFactIds = filtered;
+            else delete baseline.keyFactIds;
+        }
+        if (baseEvDeleted) delete baseline.evidenceFactId;
     }
     const rows = [];
     for (const row of rel.revisions) {
         const list = Array.isArray(row.next?.keyFactIds) ? row.next.keyFactIds : null;
-        if (!list || !list.some(id => factIds.has(id))) {
+        const hasDeadKey = Boolean(list?.some(id => factIds.has(id)));
+        const hasDeadEv = Boolean(row.next?.evidenceFactId && factIds.has(row.next.evidenceFactId));
+        if (!hasDeadKey && !hasDeadEv) {
             rows.push(row);
             continue;
         }
         changed = true;
         const next = { ...row.next };
-        const filtered = list.filter(id => !factIds.has(id));
-        if (filtered.length) next.keyFactIds = filtered;
-        else delete next.keyFactIds;
-        if (row.remove || filled(next)) rows.push({ ...row, next });
+        if (hasDeadKey) {
+            const filtered = list.filter(id => !factIds.has(id));
+            if (filtered.length) next.keyFactIds = filtered;
+            else delete next.keyFactIds;
+        }
+        if (hasDeadEv) delete next.evidenceFactId;
+        if (row.remove || meaningful(next) || next.polarity || next.keyFactIds?.length) {
+            rows.push({ ...row, next });
+        }
     }
     if (!changed) return raw;
     return materialize(baseline, rows, rel.incompleteHistory);

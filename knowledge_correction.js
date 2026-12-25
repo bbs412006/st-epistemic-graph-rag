@@ -29,6 +29,7 @@ export function removeFact(graph, factId) {
     }
     graph.pruneRecallLog({ factIds: new Set([fact.id]) });
     graph.removeCommitmentEvidence(v=>v.factId===fact.id);
+    graph.pruneRelationFactIds?.(new Set([fact.id]));
     graph.invalidateChaptersByFactIds(new Set([fact.id]));
     graph.rebuildDerivedIndexes();
     return true;

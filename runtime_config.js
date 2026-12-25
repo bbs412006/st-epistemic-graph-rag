@@ -120,9 +120,51 @@ export function normalizeBackfillBatchTokens(value) {
     return Math.min(200000, Math.max(1500, Math.round(num)));
 }
 
+export function formatSeconds(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return '0 秒';
+    const sec = n / 1000;
+    const rounded = sec >= 10
+        ? Math.round(sec * 10) / 10
+        : sec >= 0.01
+            ? Math.round(sec * 100) / 100
+            : Math.max(0.001, Math.round(sec * 1000) / 1000);
+    return `${rounded} 秒`;
+}
+
+export function msToSecondsInput(ms, fallbackMs = 0) {
+    const n = Number(ms);
+    const effective = Number.isFinite(n) && n > 0 ? n : fallbackMs;
+    return String(Math.round((effective / 1000) * 100) / 100);
+}
+
 export function normalizeRerankTimeoutMs(value) {
     const n = Number(value);
-    return Number.isFinite(n) && n > 0 ? Math.max(200, Math.min(5000, Math.round(n))) : 1500;
+    return Number.isFinite(n) && n > 0 ? Math.max(200, Math.min(15000, Math.round(n))) : 1500;
+}
+
+export function normalizeRerankMinScore(value) {
+    if (value === '' || value === null || value === undefined) return 1.5;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return 1.5;
+    return Math.min(3, Math.max(0.1, Math.round(n * 10) / 10));
+}
+
+export function normalizeRecentWindowSize(value) {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? Math.min(64, Math.max(4, Math.round(n))) : 16;
+}
+
+export function normalizeMaxPromptChars(value) {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? Math.min(32000, Math.max(400, Math.round(n))) : 3200;
+}
+
+export function normalizeCommitmentCooldown(value) {
+    if (value === '' || value === null || value === undefined) return 5;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0) return 5;
+    return Math.min(100, Math.round(n));
 }
 
 export function normalizeVectorTimeoutMs(value) {
@@ -162,9 +204,13 @@ export function getSettings() {
     // An existing explicit opt-in keeps its original small-pool behavior.
     if (settings.llmRerankSmart === undefined) settings.llmRerankSmart = settings.llmRerank !== true;
     settings.llmRerankTimeoutMs = normalizeRerankTimeoutMs(settings.llmRerankTimeoutMs);
+    settings.llmRerankMinScore = normalizeRerankMinScore(settings.llmRerankMinScore);
     for (const k of Object.keys(defaultSettings)) {
         if (settings[k] === undefined) settings[k] = defaultSettings[k];
     }
+    settings.recentWindowSize = normalizeRecentWindowSize(settings.recentWindowSize);
+    settings.maxPromptChars = normalizeMaxPromptChars(settings.maxPromptChars);
+    settings.commitmentCooldown = normalizeCommitmentCooldown(settings.commitmentCooldown);
     settings.backfillBatchTokens = normalizeBackfillBatchTokens(settings.backfillBatchTokens);
     settings.vectorTimeoutMs = normalizeVectorTimeoutMs(settings.vectorTimeoutMs);
     settings.customPrompts = normalizeCustomPrompts(settings.customPrompts);
