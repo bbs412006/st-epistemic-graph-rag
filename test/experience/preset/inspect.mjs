@@ -8,7 +8,7 @@ const P=process.env.TRANSAM_FILE,repo=path.resolve(process.env.HARO_DIR)
 const {rowData,missingFoldedOriginal}=await import(pathToFileURL(repo+'/backfill.js'))
 const read=f=>JSON.parse(fs.readFileSync(f,'utf8').replace(/^\uFEFF/,''));
 const p=read(P),scripts=p.extensions.tavern_helper.scripts.map(s=>s.content)
-const nativeDice=['1.5.1.16','1.6.0.9','1.6.0.18','2.1.0.2','2.1.1.0'].includes(p.extensions.transam_console.presetVersion);
+const nativeDice=['1.5.1.16','1.6.0.9','1.6.0.18','2.1.0.2','2.1.1.0','2.1.2.2'].includes(p.extensions.transam_console.presetVersion);
 const hasHE=Boolean(p.extensions.transam_console.tierPacks?.commonHE);
 const allTiers=hasHE?['4H','HE','4N','4C','4H']:['4H','4N','4C','4H'];
 for (const [i,tag] of [[0,'P24-folded-history'],nativeDice?[5,'P35-haro-native-dice']:[2,'P24-draw-feedback'],[4,'P24-history-console'],[5,'preserve-continued-segments']]) assert.ok(scripts[i].includes(tag),tag+' 补丁未加载');
@@ -119,7 +119,7 @@ for(const s of [story+graph,'<think>遗留思考'+story,'<think>遗留思考'+st
  const display=regex(s,'markdownOnly');log('D6 只跑三红正则',{source:s,displayBody:display.includes(content),graphShown:display.includes('私密内容'),promptDepth0:regex(s,'promptOnly'),promptDepth3:regex(s,'promptOnly',3)})
 }
 delete view.__haroMemory__
-Object.assign(env,{getMainPromptOrder:p=>p.prompt_order.find(o=>o.character_id===100001),quickPrompt:(p,id)=>find(id,p),shouldEnablePilotForGear:()=>true,parseChoicesCustomBlock:()=>null,isDefaultChoicesConfig:()=>true,extractChoiceWordLimit:()=>'',writeChoiceWordLimit:t=>t,stripChoicesCustomBlock:t=>t,applyChoicesCustomBlock:t=>t,normalizeChoicesConfig:x=>x})
+Object.assign(env,{getMainPromptOrder:p=>p.prompt_order.find(o=>o.character_id===100001),quickPrompt:(p,id)=>find(id,p),shouldEnablePilotForGear:()=>true,hasChoicesCustomBlock:()=>false,resolveChoicesForTier:()=>null,parseChoicesCustomBlock:()=>null,isDefaultChoicesConfig:()=>true,extractChoiceWordLimit:()=>'',writeChoiceWordLimit:t=>t,stripChoicesCustomBlock:t=>t,applyChoicesCustomBlock:t=>t,normalizeChoicesConfig:x=>x})
 const setDraw=!nativeDice && run(fn('setHaroDrawMode')+'\n;setHaroDrawMode')
 if (hasHE) {
   run(range(4,'const TA_NATIVE_MARKER_SET =','const inferActiveTierFromPrompts =') +

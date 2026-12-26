@@ -93,7 +93,7 @@ check('P33 R001–R024 单独启用，正反例、路由及行内与围栏示例
         ['<ta_record>2026年10月15日 12:30 档案</ta_record>', '<ta_records>留</ta_records>', /data-ta-view="record"/],
         ['手里（自纠：换词）钥匙', '手里（红色）钥匙', '手里钥匙'],
         [story, '<ta_zhong>留</ta_zhong>', '信笺'],
-        [choices, choices.replace('<ta_bond>', '<ta_nobond>'), /ta-grid/],
+        [choices, '<ta_choices><ta_nobond>交谈。</ta_nobond></ta_choices>', /ta-grid/],
         ['<ta_plan>隐</ta_plan>' + inner + story, '<ta_inners>留</ta_inners>', story],
         [choices, '<ta_choicess>留</ta_choicess>', ''],
         ['<ta_noise_pad>隐</ta_noise_pad>' + story + '<ta_resolve>旧</ta_resolve>', '<ta_resolved>留</ta_resolved>', story],

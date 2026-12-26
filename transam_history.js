@@ -72,10 +72,22 @@ export function patchTierGate(source) {
     const anchor = "  if (id.startsWith('ta-group-')) return false;";
     const plain = lf.replace(anchor + '\n' + guard, anchor);
     if (fingerprint(plain) !== '349:9a4504ed') return { source, ready:false };
-    if (plain !== lf) return { source, ready:true };
     const newline = original.includes('\r\n') ? '\r\n' : '\n';
-    const next = original.replace(anchor, anchor + newline + guard);
-    return { source:source.replace(original, () => next), ready:true };
+    let result = source;
+    if (plain === lf) {
+        const next = original.replace(anchor, anchor + newline + guard);
+        result = result.replace(original, () => next);
+    }
+    const snapOld = "      if (prevTier && typeof prevSnap['ta-4a-epistemic-gate'] === 'boolean') {" + newline +
+        "        ext.epistemicGateByTier[prevTier] = prevSnap['ta-4a-epistemic-gate'];" + newline + '      }';
+    if (result.includes(snapOld)) {
+        const snapNew = '      /* P36-haro-tier-gate-save */' + newline +
+            "      const prevGate = prevSnap['ta-4a-epistemic-gate'] ?? readPromptEnabledState(preset, 'ta-4a-epistemic-gate');" + newline +
+            "      if (prevTier && typeof prevGate === 'boolean') {" + newline +
+            '        ext.epistemicGateByTier[prevTier] = prevGate;' + newline + '      }';
+        result = result.replace(snapOld, () => snapNew);
+    }
+    return { source:result, ready:true };
 }
 
 // The console embeds its own copy of the old bracket rule. Fingerprint only
@@ -152,7 +164,7 @@ function patchHistoryScript(source) {
 // digest of the unescaped stock findRegex so user edits remain untouched.
 export function patchHistoryHandoff(preset, sha256) {
     const ext = preset?.extensions;
-    if (ext?.transam_console?.presetVersion !== '1.5.0.4' && !isModernPreset(ext?.transam_console?.presetVersion)) throw new Error('仅支持 TRANS-AM 1.5.0.4、1.5.0.9、1.5.1.16、1.6.0.9、1.6.0.18、2.1.0.2 和 2.1.1.0 的 Haro 版。');
+    if (ext?.transam_console?.presetVersion !== '1.5.0.4' && !isModernPreset(ext?.transam_console?.presetVersion)) throw new Error('仅支持 TRANS-AM 1.5.0.4、1.5.0.9、1.5.1.16、1.6.0.9、1.6.0.18、2.1.0.2、2.1.1.0 和 2.1.2.2 的 Haro 版。');
     const nativeDice = usesNativeDice(ext.transam_console.presetVersion);
     const modern = nativeDice || ext.transam_console.presetVersion === '1.5.0.9';
     const entries = ext.tavern_helper?.scripts;

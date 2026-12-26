@@ -1,6 +1,6 @@
 // Opt in only reviewed versions. The CLI and the in-panel updater must
 // agree on the kernel, tier switching and archive contract of a release.
-export const usesStratifiedGraph = v => v === '2.1.0.2' || v === '2.1.1.0';
+export const usesStratifiedGraph = v => v === '2.1.0.2' || v === '2.1.1.0' || v === '2.1.2.2';
 export const usesScopedWorkflow = v => v === '1.6.0.18' || usesStratifiedGraph(v);
 export const usesTierSwitches = v => v === '1.6.0.9' || usesScopedWorkflow(v);
 export const usesNativeDice = v => v === '1.5.1.16' || usesTierSwitches(v);

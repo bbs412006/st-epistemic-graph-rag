@@ -11,7 +11,7 @@ import {bootHarness} from './host_fixture.mjs';
 
 const read=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
 const raw=process.env.HARO_AUTHOR_PRESET && read(process.env.HARO_AUTHOR_PRESET);
-const file=process.env.HARO_2110_PRESET || process.env.HARO_2102_PRESET || process.env.HARO_16018_PRESET || process.env.HARO_15116_PRESET;
+const file=process.env.HARO_2122_PRESET || process.env.HARO_2110_PRESET || process.env.HARO_2102_PRESET || process.env.HARO_16018_PRESET || process.env.HARO_15116_PRESET;
 const merged=raw ? patchTransAmPreset(raw).preset : file && read(file);
 const scripts=merged?.extensions.tavern_helper.scripts.map(s=>s.content);
 const story='沈星收好船票。';
@@ -54,7 +54,7 @@ test('动态前缀、相邻正文、盲抽和图谱的读取边界一致，不�
 
 only('作者版升级和二次升级，原生抽签、历史窗口、归档、调度、正则和自定义脚本共存',async()=>{
     const ver=merged.extensions.transam_console.presetVersion;
-    assert.ok(['1.5.1.16','1.6.0.9','1.6.0.18','2.1.0.2','2.1.1.0'].includes(ver),ver);
+    assert.ok(['1.5.1.16','1.6.0.9','1.6.0.18','2.1.0.2','2.1.1.0','2.1.2.2'].includes(ver),ver);
     assert.equal(scripts.length,6);
     for(const source of scripts)new vm.Script(source);
     assert.ok(scripts[0].includes('P26-public-recaps'));
@@ -68,7 +68,7 @@ only('作者版升级和二次升级，原生抽签、历史窗口、归档、�
     assert.equal(factory.length,1);
     assert.ok(factory[0].content.length<=1559);
     assert.match(factory[0].content,/profilePatches/);
-    if (ver==='2.1.0.2' || ver==='2.1.1.0') {
+    if (ver==='2.1.0.2' || ver==='2.1.1.0' || ver==='2.1.2.2') {
         assert.match(factory[0].content,/decision\|reveal\|transfer\|state\|relation\|plot/);
         assert.ok(scripts[4].includes("['quick', 'intimate', 'frontend', 'armor', 'summary', 'ruby'].includes(savedTab)"));
         assert.match(scripts[4],/Haro 2\.1 RUBY tabs/);
@@ -107,7 +107,7 @@ only('作者版升级和二次升级，原生抽签、历史窗口、归档、�
     const safe=await upgradeHistoryFile(JSON.stringify(derived));
     assert.equal(safe.nativeDiceReady,false);
     assert.equal(JSON.parse(safe.json).extensions.tavern_helper.scripts[5].content,derived.extensions.tavern_helper.scripts[5].content);
-    if (ver === '1.6.0.9' || ver === '1.6.0.18' || ver === '2.1.0.2' || ver === '2.1.1.0') {
+    if (ver === '1.6.0.9' || ver === '1.6.0.18' || ver === '2.1.0.2' || ver === '2.1.1.0' || ver === '2.1.2.2') {
         const tc = merged.extensions.transam_console;
         const tp = tc.tierPacks;
         assert.ok(tp.commonHE, `${ver} must retain commonHE tierPack`);
@@ -124,7 +124,7 @@ only('作者版升级和二次升级，原生抽签、历史窗口、归档、�
         assert.ok(!tp.common4H4N['ta-4h-deep-execution'].includes('before <ta_resolve>'));
         assert.ok(scripts[4].includes('P13a-norm-conflict'));
         assert.ok(scripts[4].includes('P13k-managed-skip-haro'));
-        if (ver === '1.6.0.18' || ver === '2.1.0.2' || ver === '2.1.1.0') {
+        if (ver === '1.6.0.18' || ver === '2.1.0.2' || ver === '2.1.1.0' || ver === '2.1.2.2') {
             assert.ok(tp.override4N['ta-output-contract'].includes('HARO SLOT 8:'), 'override4N ta-output-contract must include HARO SLOT 8');
             assert.ok(!tp.override4N['ta-output-contract'].includes('before <ta_resolve>'));
             assert.ok(scripts[4].includes('isOfficialFactoryPromptContent'));
@@ -281,7 +281,7 @@ only('换页、删楼、切聊均使在途盲抽失效，不能把旧结果交�
     }
 });
 
-if (merged?.extensions.transam_console.presetVersion==='2.1.0.2' || merged?.extensions.transam_console.presetVersion==='2.1.1.0') {
+if (['2.1.0.2','2.1.1.0','2.1.2.2'].includes(merged?.extensions.transam_console.presetVersion)) {
     test('2.1 盲抽读取场景指令，私密提示不得影响指令，两条重试路径均核对原分支',async()=>{
         for(const retryOnBlock of [true,false]){
             const h=diceFixture();
@@ -309,8 +309,8 @@ if (merged?.extensions.transam_console.presetVersion==='2.1.0.2' || merged?.exte
     });
 }
 
-if (merged?.extensions.transam_console.presetVersion==='2.1.1.0') {
-    test('2.1.1.0 三红全家桶硬放行与标记检查防正文伪造，且保留文风与去账本升级',()=>{
+if (['2.1.1.0','2.1.2.2'].includes(merged?.extensions.transam_console.presetVersion)) {
+    test('2.1.1.0+ 三红全家桶硬放行与标记检查防正文伪造，且保留文风与去账本升级',()=>{
         const tp = merged.extensions.transam_console.tierPacks;
         assert.match(tp.common4H4N['ta-history-window'],/把玩笑与比喻落回实事/);
         assert.doesNotMatch(tp.common4H4N['ta-history-window'],/筹码/);
@@ -363,5 +363,12 @@ if (merged?.extensions.transam_console.presetVersion==='2.1.1.0') {
         assert.equal(applyDisplay('<think>外<think>里</think>尾</think><ta_zh>信笺</ta_zh>').trim(), '信笺');
         assert.equal(applyDisplay('<thinking>分析<角色名>和<>问题</thinking><ta_zh>信笺</ta_zh>').trim(), '信笺');
         assert.match(applyDisplay('<ta_plan>分析<角色名>和<>问题</ta_plan><ta_zh>信笺</ta_zh>'), /&lt;角色名&gt;.*&lt;&gt;.*信笺/s);
+        if (merged.extensions.transam_console.presetVersion === '2.1.2.2') {
+            assert.ok(scripts[4].includes('P36-haro-tier-gate-save'));
+            assert.match(applyDisplay('<ta_choices><ta_choice>推门进屋。</ta_choice></ta_choices>'), /ta-grid/);
+            assert.match(applyDisplay('<ta_choices><ta_choice>一</ta_choice><ta_choice>二</ta_choice><ta_choice>三</ta_choice><ta_choice>四</ta_choice><ta_choice>五</ta_choice></ta_choices>'), /ta-grid/);
+            assert.equal(applyDisplay('`<ta_choices><ta_choice>示例</ta_choice></ta_choices>`'), '`<ta_choices><ta_choice>示例</ta_choice></ta_choices>`');
+            assert.equal(applyDisplay('<ta_choices><ta_nobond>无效</ta_nobond></ta_choices>'), '<ta_choices><ta_nobond>无效</ta_nobond></ta_choices>');
+        }
     });
 }
