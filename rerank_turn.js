@@ -29,8 +29,8 @@ export function createRerankTurn({ chatId, epoch, floor = null, settings, contex
     }
 
     const budget = normalizeRerankTimeoutMs(settings.llmRerankTimeoutMs);
-    const deadline = nowMs() + budget;
-    const remaining = () => Math.max(0, Math.floor(deadline - nowMs()));
+    let deadline = null;
+    const remaining = () => (deadline === null ? budget : Math.max(0, Math.floor(deadline - nowMs())));
     const worker = new AbortController();
     const cancel = () => worker.abort();
     let deadlineHit = false;
@@ -77,15 +77,17 @@ export function createRerankTurn({ chatId, epoch, floor = null, settings, contex
             outcomes.add('候选可全部容纳，跳过精排');
             return { skipped: true };
         }
-        // The vector wait and local scoring already spent part of the foreground
-        // allowance. Do not add a second full window, even for the last role.
-        if (remaining() < 40 || worker.signal.aborted) {
+        // Start the foreground rerank allowance when the first actual scoring
+        // request begins, so prior vector wait and local scoring do not consume it.
+        // All characters in the same turn still share this single deadline.
+        if (worker.signal.aborted || (deadline !== null && remaining() < 40)) {
             if (!signal?.aborted) traceIssue('rerankTimeout');
             return fallback('等待额度已用完');
         }
         if (started === null) {
             started = nowMs();
-            timer = setTimeout(onTimeout, remaining());
+            deadline = started + budget;
+            timer = setTimeout(onTimeout, budget);
         }
         if (running >= 2) await new Promise(resolve => waiting.push(resolve));
         else running++;

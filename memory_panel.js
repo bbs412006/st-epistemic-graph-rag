@@ -1899,8 +1899,8 @@ function settingsTabHtml(state = {}) {
               <input type="checkbox" data-config-field="llmRerankSmart" ${s.llmRerankSmart !== false ? 'checked' : ''}>
             </label>
             <label class="egm-pref-row" data-config="llmRerankTimeoutMs" ${s.llmRerank === true ? '' : 'hidden'}>
-              <span>精排等待上限（秒）<small>0.2–15 秒，默认 1.5 秒。所有角色共享，含本轮检索用时（思考模型建议关闭思考）。</small></span>
-              <input class="text_pole" type="number" min="0.2" max="15" step="any" inputmode="decimal" data-unit="sec" data-config-field="llmRerankTimeoutMs" value="${escapeHtml(msToSecondsInput(s.llmRerankTimeoutMs, 1500))}" style="max-width:86px;">
+              <span>精排等待上限（秒）<small>0.2–15 秒，默认 5 秒。所有角色共享，从发起精排请求开始计时（思考模型建议关闭或降低思考）。</small></span>
+              <input class="text_pole" type="number" min="0.2" max="15" step="any" inputmode="decimal" data-unit="sec" data-config-field="llmRerankTimeoutMs" value="${escapeHtml(msToSecondsInput(s.llmRerankTimeoutMs, 5000))}" style="max-width:86px;">
             </label>
             <label class="egm-pref-row" data-config="llmRerankMinScore" ${s.llmRerank === true ? '' : 'hidden'}>
               <span>精排入选阈值（0.1–3.0）<small>默认 1.5，修改可复用已缓存的评分</small></span>
@@ -3440,8 +3440,8 @@ async function saveSettingsFromPanel(sourceEl = null) {
     if (timeout) {
         const rawVal = String(timeout.value ?? '').trim();
         const sec = rawVal === '' ? NaN : Number(rawVal);
-        const ms = Number.isFinite(sec) && sec > 0 ? Math.max(200, Math.min(15000, Math.round(sec * 1000))) : 1500;
-        timeout.value = msToSecondsInput(ms, 1500);
+        const ms = Number.isFinite(sec) && sec > 0 ? Math.max(200, Math.min(15000, Math.round(sec * 1000))) : 5000;
+        timeout.value = msToSecondsInput(ms, 5000);
         patch.llmRerankTimeoutMs = ms;
     }
     const llmMinScoreEl = panel.querySelector('[data-config-field="llmRerankMinScore"]');
@@ -7583,7 +7583,7 @@ function syncPanelConfigFields(panel, state, ta, s) {
     syncField('llmRerank', s.llmRerank === true, true);
     syncField('llmRerankMinScore', String(Number(s.llmRerankMinScore) || 1.5));
     syncField('llmRerankSmart', s.llmRerankSmart !== false, true);
-    syncField('llmRerankTimeoutMs', msToSecondsInput(s.llmRerankTimeoutMs, 1500));
+    syncField('llmRerankTimeoutMs', msToSecondsInput(s.llmRerankTimeoutMs, 5000));
     for (const key of ['llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore']) {
         const row = panel.querySelector(`[data-config="${key}"]`);
         if (row) row.hidden = s.llmRerank !== true;

@@ -56,7 +56,7 @@ const defaultSettings = {
     recallV2: {},
     llmRerank: false,
     llmRerankSmart: true,
-    llmRerankTimeoutMs: 1500,
+    llmRerankTimeoutMs: 5000,
     llmRerankMinScore: 1.5,
     summaryApi: { mode: 'tavern' },
     analysisApi: { mode: 'inherit' },
@@ -140,7 +140,7 @@ export function msToSecondsInput(ms, fallbackMs = 0) {
 
 export function normalizeRerankTimeoutMs(value) {
     const n = Number(value);
-    return Number.isFinite(n) && n > 0 ? Math.max(200, Math.min(15000, Math.round(n))) : 1500;
+    return Number.isFinite(n) && n > 0 ? Math.max(200, Math.min(15000, Math.round(n))) : 5000;
 }
 
 export function normalizeRerankMinScore(value) {

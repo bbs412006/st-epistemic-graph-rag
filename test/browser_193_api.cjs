@@ -162,7 +162,7 @@ async function check(browser,width) {
         await precision.check();
         await smart.waitFor();
         assert.ok(await smart.isChecked());
-        assert.equal(await deadline.inputValue(),'1.5');
+        assert.equal(await deadline.inputValue(),'5');
         await deadline.fill('0.9');
         await deadline.blur();
         await page.waitForFunction(()=>host.extension_settings['st-epistemic-graph-rag'].llmRerankTimeoutMs===900);

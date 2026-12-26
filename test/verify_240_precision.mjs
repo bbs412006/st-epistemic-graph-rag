@@ -198,11 +198,15 @@ test('精排接口失败写入时间线，宿主主动停止不误记精排异�
     assert.equal(issues.length, 0);
 });
 
-test('多角色共用两个并发名额，最后一个角色不会重置等待额度', async () => {
+test('多角色共用两个并发名额，最后一个角色不会重置等待额度，且前置检索耗时不扣除精排时限', async () => {
     const h = await host();
+    assert.equal(h.e.normalizeRerankTimeoutMs(''), 5000);
+    h.settings.llmRerankTimeoutMs = 300;
     const opts = { settings:h.settings, context:h.ctx, chatId:h.ctx.chatId, epoch:0,
         isCurrent:()=>true, maxPromptChars:3200 };
     const controller = h.e.createRerankTurn(opts);
+    // 模拟前置向量查询和本地召回耗时 220ms：不应吞掉 300ms 的精排时限
+    await wait(220);
     const limits = [];
     let active = 0, peak = 0;
     h.e.generateSummary = async (_, req) => {
@@ -220,6 +224,7 @@ test('多角色共用两个并发名额，最后一个角色不会重置等待�
         assert.equal(peak,2);
         assert.ok(results.every(r => r.ok));
         assert.equal(limits.length,4);
+        assert.ok(limits[0] >= 250, `前置检索耗时不应扣减精排首请求时限，实际 ${limits[0]}ms`);
         assert.ok(limits[2] < limits[0]);
     } finally { controller.release(); }
 });
