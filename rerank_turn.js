@@ -1,9 +1,9 @@
 // Haro runtime · One optional precision pass per writing turn, never a background job.
-import { analysisRoute, formatSeconds, getSettings, currentChatId, normalizeRerankTimeoutMs } from './runtime_config.js';
+import { formatSeconds, getSettings, currentChatId, normalizeRerankTimeoutMs, rerankRoute } from './runtime_config.js';
 import { archiveState, promptState, storeState } from './runtime_state.js';
 import { apiDiagnosticLines, nowMs, recordMemoryOp, silentFailureReason, traceFlow } from './diagnostics.js';
-import { analysisProvider } from './judge_tasks.js';
-import { buildBackfillSystemPrompt, generateSummary, STRUCTURED_EXTRACTION_OPTIONS } from './provider_api.js';
+import { rerankProvider } from './judge_tasks.js';
+import { buildBackfillSystemPrompt, generateSummary, rerankDocuments, STRUCTURED_EXTRACTION_OPTIONS } from './provider_api.js';
 import { rerankCandidatesWithLlm } from './recall_reranker.js';
 import { inheritPaused } from './task_recovery.js';
 
@@ -21,11 +21,11 @@ export function createRerankTurn({ chatId, epoch, floor = null, settings, contex
     const off = reason => ({ signal, active, release, callback: null, note: () => reason });
     if (settings.llmRerank !== true) return off('');
     if (background || archiveState.backfillJob) return off('后台任务进行中，跳过精排');
-    if (inheritPaused(settings)) return off('共用的建图接口暂不可用，跳过精排');
-    const route = analysisRoute(settings);
-    const { kind, config } = analysisProvider(settings);
+    const { kind, config, dedicated } = rerankProvider(settings);
+    if (!dedicated && inheritPaused(settings)) return off('共用的建图接口暂不可用，跳过精排');
+    const route = rerankRoute(settings);
     if (!route || (config?.mode || 'tavern') === 'tavern' || !controller || !promptState.rerankLruCache) {
-        return off('精排未启用可用的分析副接口，沿用本地排序');
+        return off('请先在「召回精排接口」配置精排模型，当前沿用本地排序');
     }
 
     const budget = normalizeRerankTimeoutMs(settings.llmRerankTimeoutMs);
@@ -92,7 +92,7 @@ export function createRerankTurn({ chatId, epoch, floor = null, settings, contex
         if (running >= 2) await new Promise(resolve => waiting.push(resolve));
         else running++;
         const valid = () => active() && isAuthorized() && isCurrent() && !archiveState.backfillJob &&
-            getSettings().llmRerank === true && !inheritPaused(getSettings()) && analysisRoute() === route;
+            getSettings().llmRerank === true && (dedicated || !inheritPaused(getSettings())) && rerankRoute() === route;
         let lastDiag = null;
         try {
             if (!valid()) return fallback('来源、权限或配置变化');
@@ -103,10 +103,21 @@ export function createRerankTurn({ chatId, epoch, floor = null, settings, contex
             const result = await rerankCandidatesWithLlm({
                 ...input, chatId, summaryApi: config, ctx: context,
                 cache: promptState.rerankLruCache, signal: worker.signal,
-                minScore: settings.llmRerankMinScore, cacheScope: route,
+                minScore: settings.llmRerankMinScore, timeoutMs: budget, cacheScope: route,
                 customSystemRules: settings.customPrompts?.llmRerank || '',
                 buildSystemPromptFn: typeof buildBackfillSystemPrompt === 'function' ? buildBackfillSystemPrompt : null,
                 isCurrent: () => valid() && remaining() > 0,
+                rerankDocumentsFn: (api, request) => {
+                    const timeoutMs = remaining();
+                    if (!valid() || request.signal?.aborted || !timeoutMs) throw Error('stale');
+                    const diagnostics = {};
+                    lastDiag = diagnostics;
+                    return rerankDocuments(api, {
+                        ...request,
+                        timeoutMs,
+                        diagnostics
+                    });
+                },
                 generateSummaryFn: (api, request, ctx) => {
                     const timeoutMs = remaining();
                     if (!valid() || request.signal?.aborted || !timeoutMs) throw Error('stale');
@@ -119,7 +130,7 @@ export function createRerankTurn({ chatId, epoch, floor = null, settings, contex
                         timeoutMs,
                         singleResult: true,
                         requireComplete: true,
-                        allowTwinTail: false,
+                        allowTwinTail: dedicated && config.twinTailMode === 'plugin',
                         diagnostics
                     }, ctx);
                 },
@@ -179,7 +190,11 @@ export function createRerankTurn({ chatId, epoch, floor = null, settings, contex
         note() {
             const notes = [];
             if (started !== null) {
-                notes.push(`精排 ${formatSeconds(elapsed)}，粗排 ${coarse} 次，细排 ${fine} 次，提交 ${submitted} 条次，缓存 ${cached} 次`);
+                if (config.mode === 'rerank-api') {
+                    notes.push(`专业精排 ${formatSeconds(elapsed)}，请求 ${fine} 次，提交 ${submitted} 条次，缓存 ${cached} 次`);
+                } else {
+                    notes.push(`精排 ${formatSeconds(elapsed)}，粗排 ${coarse} 次，细排 ${fine} 次，提交 ${submitted} 条次，缓存 ${cached} 次`);
+                }
                 if (localCount) notes.push(`本地 ${localCount} 条，精排保留 ${kept} 条，重合 ${overlap} 条`);
             }
             for (const reason of outcomes) notes.push(reason + '，沿用本地排序');

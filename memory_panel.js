@@ -10,7 +10,7 @@ import { playPanelMotion } from './ui_motion.js';
 import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
 
-const PANEL_VERSION = '3.1.6';
+const PANEL_VERSION = '3.1.7';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -50,12 +50,13 @@ let quickThemeOpen = false;
 let imeComposing = false;
 const ACTION_HANDLED = Symbol('handled');
 const ACTION_NEEDS_REFRESH = Symbol('needsRefresh');
-const apiKinds = ['summary', 'analysis', 'vector'];
-const apiExpandedState = { summary: false, analysis: false, vector: false };
+const apiKinds = ['summary', 'analysis', 'vector', 'rerank'];
+const apiExpandedState = { summary: false, analysis: false, vector: false, rerank: false };
 const apiScopes = {
     summary: '后台建图、局部补抽、失败重试、历史回填、三红归档补缺、单人物补缺',
-    analysis: '智能补缺时的角色补档、世界书建档与同步、角色阶段结晶、回复后的召回 AI 评分、可选的正文前精排（仅副接口）',
-    vector: '记忆和查询向量化、语义召回、补齐及校验旧向量'
+    analysis: '智能补缺时的角色补档、世界书建档与同步、角色阶段结晶、回复后的召回 AI 评分（未单配精排接口时兼任精排）',
+    vector: '记忆和查询向量化、语义召回、补齐及校验旧向量',
+    rerank: '正文生成前的召回候选精排，支持专业精排模型（/v1/rerank）或独立快速 LLM；未配置时沿用记忆分析接口'
 };
 const thinkingLevels = {default:'跟随模型', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'极高'};
 
@@ -74,12 +75,15 @@ function themeLabelById(id) {
 
 function apiBriefText(kind, config = {}, state = {}) {
     const vector = kind === 'vector';
+    const rerank = kind === 'rerank';
     const level = thinkingLevels[config.thinkingLevel];
-    const mode = config?.mode || (vector ? 'disabled' : kind === 'analysis' ? 'inherit' : 'tavern');
+    const mode = config?.mode || (vector ? 'disabled' : kind === 'analysis' ? 'inherit' : rerank ? 'rerank-api' : 'tavern');
+    const isRerankApi = mode === 'rerank-api';
+    const isLlm = !vector && !isRerankApi;
     const effectiveMode = mode === 'inherit' && kind === 'analysis' ? (state.summaryApi?.mode || 'tavern') : mode;
-    const streamLabel = !vector && config.stream === true && effectiveMode !== 'tavern' ? ' · 流式传输' : '';
-    const limit = (!vector && config.maxOutputTokens ? ` · 上限 ${config.maxOutputTokens}` : '') +
-        (vector ? '' : config.disableThinking ? ' · 请求关闭思考' : level ? ' · 思考等级 ' + level : '') +
+    const streamLabel = isLlm && config.stream === true && effectiveMode !== 'tavern' ? ' · 流式传输' : '';
+    const limit = (isLlm && config.maxOutputTokens ? ` · 上限 ${config.maxOutputTokens}` : '') +
+        (!isLlm ? '' : config.disableThinking ? ' · 请求关闭思考' : level ? ' · 思考等级 ' + level : '') +
         streamLabel;
     if (mode === 'inherit' && kind === 'analysis') {
         const {mode:source, model, profileId} = state.summaryApi || {};
@@ -94,7 +98,10 @@ function apiBriefText(kind, config = {}, state = {}) {
         const matched = profiles.find(p => p.id === config?.profileId);
         return matched ? `连接档 · ${matched.name}${limit}` : '酒馆连接档（未选择）';
     }
+    const baseUrl = String(config?.baseUrl || '').trim();
     const model = String(config?.model || '').trim();
+    if (rerank && !baseUrl && !model) return '未配置（沿用记忆分析接口）';
+    if (isRerankApi) return model ? `专业精排 · ${model}` : '专业精排（待填模型）';
     const fmt = config?.apiFormat === 'google' ? 'Google 原生' : (config?.apiFormat === 'openai' ? 'OpenAI 兼容' : '自定义副 API');
     return model ? `${fmt} · ${model}${limit}` : `${fmt}（待填模型）`;
 }
@@ -227,7 +234,7 @@ function syncPromptEditors(panel, state) {
 
 let actions = null;
 let popup = null;
-let apiDirty = { summary: false, analysis: false, vector: false };
+let apiDirty = { summary: false, analysis: false, vector: false, rerank: false };
 let pendingMetaSave = null;
 let activeTab = 'memories';
 let selectedNpcId = '';
@@ -466,14 +473,20 @@ function regexHealthText(info) {
 function apiFields(kind, title, config = {}, snap = {}) {
     const vector = kind === 'vector';
     const analysis = kind === 'analysis';
-    const mode = config.mode || (vector ? 'disabled' : analysis ? 'inherit' : 'tavern');
+    const rerank = kind === 'rerank';
+    const mode = config.mode || (vector ? 'disabled' : analysis ? 'inherit' : rerank ? 'rerank-api' : 'tavern');
+    const isRerankApi = mode === 'rerank-api';
     const apiFormat = ['auto', 'openai', 'google'].includes(config.apiFormat) ? config.apiFormat : 'auto';
     const profiles = snap.profiles || [];
     const transamSubApi = snap.transamSubApi;
     const savedProfiles = (snap.providerProfiles || []).filter(p=>p.kind===kind);
     const expanded = Boolean(apiExpandedState[kind] || apiDirty[kind]);
     const brief = apiBriefText(kind, config, snap);
-    const statusOk = mode !== 'disabled' && (mode !== 'openai-compatible' || Boolean(config.model || config.baseUrl));
+    const statusOk = mode !== 'disabled' && (rerank
+        ? Boolean(String(config.model || '').trim() && String(config.baseUrl || '').trim())
+        : (mode !== 'openai-compatible' || Boolean(config.model || config.baseUrl)));
+    const urlPlaceholder = isRerankApi ? 'https://api.siliconflow.cn/v1' : baseUrlPlaceholder(apiFormat);
+    const modelPlaceholder = isRerankApi ? '如 BAAI/bge-reranker-v2-m3 或 Qwen/Qwen3-Reranker-8B' : '手动输入或拉取模型名称';
     return `<section class="egm-api" data-api="${kind}" data-expanded="${expanded ? 'true' : 'false'}">
       <div class="egm-api-compact-summary">
         <strong class="egm-api-compact-title">${title}</strong>
@@ -487,17 +500,18 @@ function apiFields(kind, title, config = {}, snap = {}) {
       <div class="egm-api-body">
       <div class="egm-api-head">
         <div class="egm-actions">
-          ${!vector ? `<button class="menu_button egm-btn-sm" type="button" data-action="importTransamSubApi" data-kind="${kind}" data-state="importTransamSubApi" ${transamSubApi ? '' : 'hidden'} title="读取三红控制台已保存的大总结副 API 地址、模型与密钥，填入后点击保存即可生效">从三红大总结读取副 API</button>` : ''}
+          ${!vector ? `<button class="menu_button egm-btn-sm" type="button" data-action="importTransamSubApi" data-kind="${kind}" data-state="importTransamSubApi" ${transamSubApi && !isRerankApi ? '' : 'hidden'} title="读取三红控制台已保存的大总结副 API 地址、模型与密钥，填入后点击保存即可生效">从三红大总结读取副 API</button>` : ''}
           <select class="text_pole egm-api-mode" data-field="mode" aria-label="${title}">
-          ${analysis ? `<option value="inherit" ${mode === 'inherit' ? 'selected' : ''}>复用建图连接（默认）</option>` : ''}
-          ${vector
-              ? `<option value="disabled" ${mode === 'disabled' ? 'selected' : ''}>关闭（默认免配置）</option>`
-              : `<option value="tavern" ${mode === 'tavern' ? 'selected' : ''}>直接用当前酒馆模型（免配置）</option><option value="profile" ${mode === 'profile' ? 'selected' : ''}>使用酒馆已保存连接档</option>`}
-          <option value="openai-compatible" ${mode === 'openai-compatible' ? 'selected' : ''}>自定义副 API（OpenAI / Google 原生）</option>
+          ${rerank
+              ? `<option value="rerank-api" ${mode === 'rerank-api' ? 'selected' : ''}>专业精排模型（/v1/rerank，推荐）</option><option value="openai-compatible" ${mode === 'openai-compatible' ? 'selected' : ''}>自定义 LLM 精排（OpenAI / Google 原生）</option>`
+              : `${analysis ? `<option value="inherit" ${mode === 'inherit' ? 'selected' : ''}>复用建图连接（默认）</option>` : ''}${vector
+                  ? `<option value="disabled" ${mode === 'disabled' ? 'selected' : ''}>关闭（默认免配置）</option>`
+                  : `<option value="tavern" ${mode === 'tavern' ? 'selected' : ''}>直接用当前酒馆模型（免配置）</option><option value="profile" ${mode === 'profile' ? 'selected' : ''}>使用酒馆已保存连接档</option>`}<option value="openai-compatible" ${mode === 'openai-compatible' ? 'selected' : ''}>自定义副 API（OpenAI / Google 原生）</option>`}
         </select>
         </div>
       </div>
       ${!vector ? `<small class="egm-hint-text" data-state="apiModeHint"></small>
+      <div class="egm-api-llm-options" data-state="rerankLlmControls" ${isRerankApi ? 'hidden' : ''}>
       <label class="egm-field">
         <span>双马尾 · 插件接管</span>
         <select class="text_pole" aria-label="${title}双马尾接管" data-field="twinTailMode">
@@ -509,7 +523,7 @@ function apiFields(kind, title, config = {}, snap = {}) {
       </label>
       <div class="egm-thinking-options">
         <label class="egm-pref-row">
-          <span>${analysis ? '分析时关闭思考' : '建图时关闭思考'}</span>
+          <span>${analysis ? '分析时关闭思考' : rerank ? '精排时关闭思考' : '建图时关闭思考'}</span>
           <input type="checkbox" data-field="disableThinking" ${config.disableThinking === true ? 'checked' : ''}>
         </label>
         <label class="egm-field" data-state="levelSelector" ${config.disableThinking ? 'hidden' : ''}>
@@ -533,9 +547,10 @@ function apiFields(kind, title, config = {}, snap = {}) {
       <label class="egm-pref-row egm-api-stream-row" data-state="streamRow">
         <span>流式传输<small data-state="streamHint">流式接收接口输出，可避免长请求反代超时</small></span>
         <input type="checkbox" data-field="stream" ${config.stream === true ? 'checked' : ''}>
-      </label>` : ''}
-      ${!vector ? `<label class="egm-field"><span>${analysis ? '记忆分析' : '建图与回填'}前置提示词（可选）</span><textarea class="text_pole" rows="2" data-field="customSystemPrefix" placeholder="留空使用默认提示词">${escapeHtml(config.customSystemPrefix || '')}</textarea></label>
-      <div class="egm-actions egm-api-actions" data-config="shared">
+      </label>
+      <label class="egm-field"><span>${analysis ? '记忆分析' : rerank ? 'LLM 精排' : '建图与回填'}前置提示词（可选）</span><textarea class="text_pole" rows="2" data-field="customSystemPrefix" placeholder="留空使用默认提示词">${escapeHtml(config.customSystemPrefix || '')}</textarea></label>
+      </div>` : ''}
+      ${!vector && !rerank ? `<div class="egm-actions egm-api-actions" data-config="shared">
         <button class="menu_button egm-btn-sm" type="button" data-action="test" data-kind="${kind}">测试连接</button>
         <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="save" data-kind="${kind}">保存接口设置</button>
       </div>
@@ -556,8 +571,8 @@ function apiFields(kind, title, config = {}, snap = {}) {
             <button class="menu_button egm-btn-danger" type="button" data-action="provider-delete" data-kind="${kind}">删除配置档</button>
           </div>
         </div>
-        <div class="egm-api-grid">
-          <label class="egm-field">
+        <div class="egm-api-grid ${isRerankApi ? 'is-single-col' : ''}" data-state="apiGrid">
+          <label class="egm-field" data-state="apiFormatWrap" ${isRerankApi ? 'hidden' : ''}>
             <span>接口协议</span>
             <select class="text_pole" data-field="apiFormat">
               <option value="auto" ${apiFormat === 'auto' ? 'selected' : ''}>自动识别（推荐）</option>
@@ -565,12 +580,12 @@ function apiFields(kind, title, config = {}, snap = {}) {
               <option value="google" ${apiFormat === 'google' ? 'selected' : ''}>Google Gemini 原生 (/v1beta)</option>
             </select>
           </label>
-          <label class="egm-field"><span>接口地址</span><input class="text_pole" data-field="baseUrl" type="url" value="${escapeHtml(config.baseUrl)}" placeholder="${escapeHtml(baseUrlPlaceholder(apiFormat))}"></label>
+          <label class="egm-field"><span>接口地址</span><input class="text_pole" data-field="baseUrl" type="url" value="${escapeHtml(config.baseUrl)}" placeholder="${escapeHtml(urlPlaceholder)}"></label>
         </div>
         <div class="egm-field">
           <span>模型名</span>
           <div class="egm-model-row">
-            <input class="text_pole" data-field="model" type="text" value="${escapeHtml(config.model)}" placeholder="手动输入或拉取模型名称">
+            <input class="text_pole" data-field="model" type="text" value="${escapeHtml(config.model)}" placeholder="${escapeHtml(modelPlaceholder)}">
             <button class="menu_button egm-btn-sm egm-fetch-models-btn" type="button" data-action="fetch-models" data-kind="${kind}">拉取模型</button>
           </div>
           <select class="text_pole egm-fetched-models" data-field="fetchedModel" aria-label="选择已拉取的模型" hidden></select>
@@ -582,7 +597,7 @@ function apiFields(kind, title, config = {}, snap = {}) {
           <label class="egm-pref-row"><span>清除已保存密钥</span><input type="checkbox" data-field="clearKey"></label>
         </div>
         <p class="egm-hint-text">永久保存会将密钥明文写入酒馆设置。另存配置档会保留独立副本，清除当前密钥不会删除副本。</p>
-        <p class="egm-hint-text">${vector ? '自定义接口由浏览器直连，需接口服务端支持 CORS 跨域访问。' : '自定义接口由浏览器直连，若遇 CORS 跨域限制，可改用酒馆已保存连接档。'}</p>
+        <p class="egm-hint-text">${vector || rerank ? '自定义接口由浏览器直连，需接口服务端支持 CORS 跨域访问。' : '自定义接口由浏览器直连，若遇 CORS 跨域限制，可改用酒馆已保存连接档。'}</p>
         ${vector ? vectorControls(snap) : ''}
         <div class="egm-actions" data-state="legacyVault" ${config.vault ? '' : 'hidden'}><label class="egm-field"><span>旧加密密钥密码（仅用于迁移）</span><input class="text_pole" data-field="vaultPassphrase" type="password" autocomplete="new-password" value=""></label><button class="menu_button" type="button" data-action="vault-unlock" data-kind="${kind}">解锁旧密钥</button></div>
         <div class="egm-actions"><span data-state="keyStatus">${escapeHtml(snap.keyStatus?.[kind] || '')}</span></div>
@@ -1891,7 +1906,7 @@ function settingsTabHtml(state = {}) {
               <input type="checkbox" data-config-field="recallV2.rrfFusion" ${s.recallV2?.rrfFusion === true ? 'checked' : ''}>
             </label>
             <label class="egm-pref-row">
-              <span>精准模式 · 副 API 精排<small>默认关闭。分析副接口按每个在场角色的可见候选评分。超过 24 条分两次请求，最多两人并行。超时用本地结果。</small></span>
+              <span>精准模式 · 副 API 精排<small>默认关闭。优先使用下方「召回精排接口」（未配置时沿用记忆分析接口），按每个在场角色的可见候选评分（LLM 模式超过 24 条分两次请求，最多两人并行）。超时自动回退本地排序。</small></span>
               <input type="checkbox" data-config-field="llmRerank" ${s.llmRerank === true ? 'checked' : ''}>
             </label>
             <label class="egm-pref-row" data-config="llmRerankSmart" ${s.llmRerank === true ? '' : 'hidden'}>
@@ -1899,11 +1914,11 @@ function settingsTabHtml(state = {}) {
               <input type="checkbox" data-config-field="llmRerankSmart" ${s.llmRerankSmart !== false ? 'checked' : ''}>
             </label>
             <label class="egm-pref-row" data-config="llmRerankTimeoutMs" ${s.llmRerank === true ? '' : 'hidden'}>
-              <span>精排等待上限（秒）<small>0.2–15 秒，默认 5 秒。所有角色共享，从发起精排请求开始计时（思考模型建议关闭或降低思考）。</small></span>
-              <input class="text_pole" type="number" min="0.2" max="15" step="any" inputmode="decimal" data-unit="sec" data-config-field="llmRerankTimeoutMs" value="${escapeHtml(msToSecondsInput(s.llmRerankTimeoutMs, 5000))}" style="max-width:86px;">
+              <span>精排等待上限（秒）<small>0.2–120 秒，默认 5 秒。所有角色共享，从发起精排请求开始计时（专业精排通常 &lt;1 秒；思考 LLM 可按需调大或关闭思考）。</small></span>
+              <input class="text_pole" type="number" min="0.2" max="120" step="any" inputmode="decimal" data-unit="sec" data-config-field="llmRerankTimeoutMs" value="${escapeHtml(msToSecondsInput(s.llmRerankTimeoutMs, 5000))}" style="max-width:86px;">
             </label>
             <label class="egm-pref-row" data-config="llmRerankMinScore" ${s.llmRerank === true ? '' : 'hidden'}>
-              <span>精排入选阈值（0.1–3.0）<small>默认 1.5，修改可复用已缓存的评分</small></span>
+              <span>精排入选阈值（0.1–3.0）<small>默认 1.5；专业精排 0–1 分按 ×3 映射到此阈值（如 0.5 ≈ 1.5），修改可复用已缓存评分</small></span>
               <input class="text_pole" type="number" min="0.1" max="3" step="0.1" data-config-field="llmRerankMinScore" value="${escapeHtml(String(Number(s.llmRerankMinScore) || 1.5))}" style="max-width:86px;">
             </label>
             ${promptGroupFoldHtml('rerank', state)}
@@ -1918,6 +1933,7 @@ function settingsTabHtml(state = {}) {
           ${apiFields('summary', '建图与回填接口', state.summaryApi, state)}
           ${apiFields('analysis', '记忆分析接口', state.analysisApi, state)}
           ${apiFields('vector', '向量增强（可选）', state.vectorApi, state)}
+          ${apiFields('rerank', '召回精排接口（可选）', state.rerankApi, state)}
         </div>
       </div>
 
@@ -2282,8 +2298,10 @@ function draft(kind) {
     const section = root()?.querySelector(`[data-api="${kind}"]`);
     const value = field => section?.querySelector(`[data-field="${field}"]`)?.value || '';
     const config = { mode: value('mode') };
-    if (kind !== 'vector') {
-        config.profileId = value('profileId');
+    const isDirect = config.mode === 'openai-compatible' || config.mode === 'rerank-api';
+    const isLlm = kind !== 'vector' && config.mode !== 'rerank-api';
+    if (isLlm) {
+        if (kind !== 'rerank') config.profileId = value('profileId');
         if (['plugin','direct'].includes(value('twinTailMode'))) config.twinTailMode = value('twinTailMode');
         if (section.querySelector('[data-field="disableThinking"]')?.checked) {
             config.disableThinking = true;
@@ -2300,12 +2318,12 @@ function draft(kind) {
         if (prefix) config.customSystemPrefix = prefix;
         if (section.querySelector('[data-field="stream"]')?.checked) config.stream = true;
     }
-    if (config.mode === 'openai-compatible') {
-        config.apiFormat = value('apiFormat') || 'auto';
+    if (isDirect) {
+        if (config.mode === 'openai-compatible') config.apiFormat = value('apiFormat') || 'auto';
         config.baseUrl = value('baseUrl').trim();
         config.model = value('model').trim();
         const binding = importedApiBindings.get(section);
-        if (binding && (binding.baseUrl !== config.baseUrl || binding.apiFormat !== config.apiFormat)) {
+        if (binding && (binding.baseUrl !== config.baseUrl || (config.mode === 'openai-compatible' && binding.apiFormat !== config.apiFormat))) {
             section.querySelector('[data-field="apiKey"]').value = '';
             section.querySelector('[data-field="clearKey"]').checked = true;
             importedApiBindings.delete(section);
@@ -2324,6 +2342,11 @@ function updateThinkingOptions(section, preferred) {
     if (!toggle) return;
     const selector = section.querySelector('[data-state="thinkingSelector"]');
     const hint = section.querySelector('[data-state="thinkingHint"]');
+    if (field('mode')?.value === 'rerank-api') {
+        if (selector) selector.hidden = true;
+        if (hint) hint.hidden = true;
+        return;
+    }
     const select = field('thinkingParam');
     const levelField = field('thinkingLevel');
     const level = !toggle.checked && levelField.value && levelField.value !== 'default' ? levelField.value : null;
@@ -2366,30 +2389,52 @@ function updateThinkingOptions(section, preferred) {
 function updateApiVisibility(section, preferred) {
     if (!section) return;
     updateThinkingOptions(section, preferred);
+    const kind = section.dataset.api;
+    const analysis = kind === 'analysis';
+    const rerank = kind === 'rerank';
     const mode = section.querySelector('[data-field="mode"]')?.value;
+    const isRerankApi = mode === 'rerank-api';
     const custom = section.querySelector('[data-config="custom"]');
     const profile = section.querySelector('[data-config="profile"]');
     const shared = section.querySelector('[data-config="shared"]');
     const modeHint = section.querySelector('[data-state="apiModeHint"]');
-    if (custom) custom.hidden = mode !== 'openai-compatible';
+    if (custom) custom.hidden = mode !== 'openai-compatible' && mode !== 'rerank-api';
     if (profile) profile.hidden = mode !== 'profile';
     if (shared) shared.hidden = mode !== 'tavern' && mode !== 'inherit';
+    const llmControls = section.querySelector('[data-state="rerankLlmControls"]');
+    if (llmControls) llmControls.hidden = isRerankApi;
+    const apiFormatWrap = section.querySelector('[data-state="apiFormatWrap"]');
+    if (apiFormatWrap) apiFormatWrap.hidden = isRerankApi;
+    const apiGrid = section.querySelector('[data-state="apiGrid"]');
+    if (apiGrid) apiGrid.classList.toggle('is-single-col', isRerankApi);
+    const importBtn = section.querySelector('[data-state="importTransamSubApi"]');
+    if (importBtn && rerank) {
+        const hasTransam = Boolean(actions?.getState?.()?.transamSubApi);
+        importBtn.hidden = isRerankApi || !hasTransam;
+    }
     const twinHint = section.querySelector('[data-state="twinTailHint"]');
     if (twinHint) {
         const route = section.querySelector('[data-field="twinTailMode"]')?.value;
         const inherit = mode === 'inherit' && route === 'auto';
-        const custom = (mode === 'inherit' ? actions.graphConnection?.()?.mode : mode) === 'openai-compatible';
-        const note = inherit ? '跟随建图的双马尾设置，也可在此单独选择。'
-            : route === 'direct' ? (custom ? '自定义副 API 使用原直连通道。' : '保留酒馆原通道，其他脚本仍可处理宿主请求。')
-            : (custom && route === 'auto' ? '接口明确拒绝工具参数时，直连重试一次。' : '') +
+        const isCustom = (mode === 'inherit' ? actions.graphConnection?.()?.mode : mode) === 'openai-compatible';
+        const note = rerank
+            ? (route === 'plugin'
+                ? '已允许双马尾接管前台 LLM 精排请求；请在白名单确认「哈罗记忆库」状态。'
+                : '前台精排默认跳过双马尾插件注入，直连精排接口以避免额外延迟或超时。')
+            : inherit ? '跟随建图的双马尾设置，也可在此单独选择。'
+            : route === 'direct' ? (isCustom ? '自定义副 API 使用原直连通道。' : '保留酒馆原通道，其他脚本仍可处理宿主请求。')
+            : (isCustom && route === 'auto' ? '接口明确拒绝工具参数时，直连重试一次。' : '') +
               '在双马尾开启「对正文外插件生效」。实际回填或分析后，在白名单将「哈罗记忆库」设为「接管」。' +
-              (custom ? '仅使用可信脚本，插件可读取请求和密钥。' : '');
+              (isCustom ? '仅使用可信脚本，插件可读取请求和密钥。' : '');
         if (twinHint.textContent !== note) twinHint.textContent = note;
     }
-    const analysis = section.dataset.api === 'analysis';
     const isTavernMain = mode === 'inherit' ? actions.graphConnection?.()?.mode === 'tavern' : mode === 'tavern';
     if (modeHint) {
-        const note = analysis ? (mode === 'inherit' ? '沿用已保存的建图连接和模型。思考、输出上限、流式传输与提示词独立设置。' : '') +
+        const note = rerank
+            ? (isRerankApi
+                ? '使用标准 /v1/rerank 专业精排协议（如硅基流动 bge-reranker-v2-m3、Qwen3-Reranker、Jina、Cohere、NewAPI 等），单次直接打分，耗时通常在 1 秒内。清空地址与模型并保存可恢复沿用记忆分析接口。'
+                : '使用独立 LLM 进行 0–3 分精排（支持 OpenAI 兼容或 Google 原生协议）。建议关闭思考或选用轻量快速模型。清空地址与模型并保存可恢复沿用记忆分析接口。')
+            : analysis ? (mode === 'inherit' ? '沿用已保存的建图连接和模型。思考、输出上限、流式传输与提示词独立设置。' : '') +
             (isTavernMain ? '当前使用酒馆主模型，建档与结晶由本地处理，评分仅限手动。' : '自动评分需在日志页开启。')
             : (isTavernMain ? '酒馆主模型可用于手动回填和单人物补缺。后台建图需要副接口。' : '后台建图用于混合兜底和纯后台静默模式。');
         if (modeHint.textContent !== note) modeHint.textContent = note;
@@ -2403,14 +2448,18 @@ function updateApiVisibility(section, preferred) {
     }
     const apiFormat = section.querySelector('[data-field="apiFormat"]')?.value || 'auto';
     const defaults = section.querySelector('[data-state="outputDefault"]');
-    if (defaults) defaults.textContent = analysis
+    if (defaults) defaults.textContent = rerank
+        ? '默认精排上限为 1024–3072（按候选数自动分配）。思考可能占用输出额度。'
+        : analysis
         ? '默认世界书建档和阶段结晶为 1536、召回评分为 3072、精排为 1024–3072。思考可能占用输出额度。'
         : mode === 'tavern'
         ? '留空时回填与单人物补缺沿用酒馆预设。'
         : '默认后台建图上限为 4096，回填沿用接口默认值。';
     const baseUrlInput = section.querySelector('[data-field="baseUrl"]');
-    if (baseUrlInput) baseUrlInput.placeholder = baseUrlPlaceholder(apiFormat);
-    if (section.dataset.api === 'vector') {
+    if (baseUrlInput) baseUrlInput.placeholder = isRerankApi ? 'https://api.siliconflow.cn/v1' : baseUrlPlaceholder(apiFormat);
+    const modelInput = section.querySelector('[data-field="model"]');
+    if (modelInput) modelInput.placeholder = isRerankApi ? '如 BAAI/bge-reranker-v2-m3 或 Qwen/Qwen3-Reranker-8B' : '手动输入或拉取模型名称';
+    if (kind === 'vector') {
         const test = section.querySelector('[data-action="test"]');
         if (test) test.disabled = mode === 'disabled';
     }
@@ -3440,7 +3489,7 @@ async function saveSettingsFromPanel(sourceEl = null) {
     if (timeout) {
         const rawVal = String(timeout.value ?? '').trim();
         const sec = rawVal === '' ? NaN : Number(rawVal);
-        const ms = Number.isFinite(sec) && sec > 0 ? Math.max(200, Math.min(15000, Math.round(sec * 1000))) : 5000;
+        const ms = Number.isFinite(sec) && sec > 0 ? Math.max(200, Math.min(120000, Math.round(sec * 1000))) : 5000;
         timeout.value = msToSecondsInput(ms, 5000);
         patch.llmRerankTimeoutMs = ms;
     }
@@ -5106,7 +5155,7 @@ async function handleApiAndBackfillAction({ action, button, panel }) {
                 const op=action.slice('provider-'.length);
                 const name=op==='save' ? (field('providerName')?.value || '') : (field('savedProvider')?.value || '');
                 if (op === 'delete' && name) {
-                    const label = kind === 'vector' ? '向量' : kind === 'analysis' ? '记忆分析' : '建图与回填';
+                    const label = kind === 'vector' ? '向量' : kind === 'analysis' ? '记忆分析' : kind === 'rerank' ? '召回精排' : '建图与回填';
                     if (!await confirmChange('删除配置档？', `将删除${label}配置档「${name}」及其密钥副本。当前使用的接口和其他配置档会保留。`, '删除配置档')) return ACTION_HANDLED;
                     if (field('savedProvider')?.value !== name || apiDirty[kind]) throw Error('接口选择已变化，请重新核对。');
                 }
@@ -7511,7 +7560,11 @@ function syncPanelConfigFields(panel, state, ta, s) {
     renderTransamProgress(panel, 'transamProgress', ta?.report);
     syncHistoryControls(panel, ta, s);
     syncBackfillPreview(panel, state);
-    panel.querySelectorAll('[data-state="importTransamSubApi"]').forEach(button => { button.hidden = !state.transamSubApi; });
+    panel.querySelectorAll('[data-state="importTransamSubApi"]').forEach(button => {
+        const sec = button.closest('[data-api]');
+        const isRerankProtocol = sec?.dataset?.api === 'rerank' && sec.querySelector('[data-field="mode"]')?.value === 'rerank-api';
+        button.hidden = !state.transamSubApi || isRerankProtocol;
+    });
     syncField('autoCommitments', s.autoCommitments !== false, true);
     syncField('commitmentCooldown', s.commitmentCooldown ?? 5);
     const delay = panel.querySelector('[data-state="commitmentDelay"]');
@@ -7598,7 +7651,7 @@ function syncPanelApiCards(panel, state) {
         if (legacy) legacy.hidden = !state[kind+'Api']?.vault;
         const apiCfg = state[kind+'Api'];
         const section = panel.querySelector(`[data-api="${kind}"]`);
-        const defaultMode = kind === 'vector' ? 'disabled' : (kind === 'analysis' ? 'inherit' : 'tavern');
+        const defaultMode = kind === 'vector' ? 'disabled' : (kind === 'analysis' ? 'inherit' : (kind === 'rerank' ? 'rerank-api' : 'tavern'));
         const mode = apiCfg?.mode || defaultMode;
         if (section) {
             const expanded = Boolean(apiExpandedState[kind] || apiDirty[kind]);
@@ -7607,7 +7660,9 @@ function syncPanelApiCards(panel, state) {
             if (briefNode) briefNode.textContent = apiBriefText(kind, apiCfg, state);
             const pillNode = section.querySelector('[data-state="apiPill"]');
             if (pillNode) {
-                const ok = mode !== 'disabled' && (mode !== 'openai-compatible' || Boolean(apiCfg?.model || apiCfg?.baseUrl));
+                const ok = mode !== 'disabled' && (kind === 'rerank'
+                    ? Boolean(String(apiCfg?.model || '').trim() && String(apiCfg?.baseUrl || '').trim())
+                    : (mode !== 'openai-compatible' || Boolean(apiCfg?.model || apiCfg?.baseUrl)));
                 pillNode.textContent = apiDirty[kind] ? '未保存' : (mode === 'disabled' ? '已关闭' : (ok ? '就绪' : '待配'));
                 pillNode.className = `egm-ta-pill ${apiDirty[kind] ? 'is-warn' : (ok ? 'is-ok' : '')}`;
             }
@@ -7904,7 +7959,7 @@ export function openMemoryCenter(initialTab = 'memories') {
         actions?.onPanelStateChange?.(true);
         return true;
     }
-    apiDirty = { summary: false, analysis: false, vector: false };
+    apiDirty = { summary: false, analysis: false, vector: false, rerank: false };
     promptDrafts.clear();
     pendingMetaSave = null;
     selectedNpcId = '';

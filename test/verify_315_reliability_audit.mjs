@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+    buildRerankEndpointUrl,
+    fetchProviderModels,
     generateSummary,
+    rerankDocuments,
+    testProviderApi,
     clearStructuredConstraintCache,
     STRUCTURED_EXTRACTION_OPTIONS
 } from '../provider_api.js';
@@ -669,3 +673,142 @@ test('Batch 4 (D3): 本地世界书建档在启用外部副 API 后自动升级�
     assert.equal(rSkip.skipped, true);
     assert.equal(llmCalls, 1);
 });
+
+test('rerank-api 协议：端点拼接、标准分数与原始 logit sigmoid 归一化、模型拉取与连接测试', async t => {
+    assert.equal(buildRerankEndpointUrl('https://api.siliconflow.cn/v1'), 'https://api.siliconflow.cn/v1/rerank');
+    assert.equal(buildRerankEndpointUrl('https://api.siliconflow.cn/v1/rerank'), 'https://api.siliconflow.cn/v1/rerank');
+    assert.equal(buildRerankEndpointUrl('https://api.siliconflow.cn'), 'https://api.siliconflow.cn/v1/rerank');
+    assert.equal(buildRerankEndpointUrl('https://dashscope.aliyuncs.com/compatible-api/v1/reranks'), 'https://dashscope.aliyuncs.com/compatible-api/v1/reranks');
+
+    const origFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = origFetch; });
+
+    const seen = [];
+    globalThis.fetch = async (url, init) => {
+        seen.push({ url, method: init.method, auth: init.headers?.Authorization, body: init.body ? JSON.parse(init.body) : null });
+        if (url === 'https://rerank.invalid/v1/models') {
+            return Response.json({ data: [{ id: 'BAAI/bge-reranker-v2-m3' }, { id: 'Qwen/Qwen3-Reranker-8B' }] });
+        }
+        if (url === 'https://rerank.invalid/v1/rerank') {
+            return Response.json({
+                results: [
+                    { index: 1, relevance_score: 0.14 },
+                    { index: 0, relevance_score: 0.91 }
+                ],
+                usage: { prompt_tokens: 42, total_tokens: 42 }
+            });
+        }
+        if (url === 'https://logits.invalid/v1/rerank') {
+            return Response.json({
+                output: {
+                    results: [
+                        { index: 0, score: 3.5 },
+                        { index: 1, score: -2.0 }
+                    ]
+                }
+            });
+        }
+        throw new Error('unexpected url: ' + url);
+    };
+
+    const cfg = {
+        mode: 'rerank-api',
+        baseUrl: 'https://rerank.invalid/v1/rerank',
+        model: 'BAAI/bge-reranker-v2-m3',
+        savedApiKey: 'rk-secret'
+    };
+
+    // 1. 拉取模型自动剥离 /rerank 后缀
+    const modelsRes = await fetchProviderModels('rerank', cfg);
+    assert.equal(modelsRes.format, 'openai');
+    assert.deepEqual(modelsRes.ids, ['BAAI/bge-reranker-v2-m3', 'Qwen/Qwen3-Reranker-8B']);
+
+    // 2. 标准 [0, 1] 精排响应与诊断字段
+    const diag = {};
+    const rows = await rerankDocuments(cfg, {
+        query: '港口渡船钥匙',
+        documents: ['沈星藏起了渡船铜钥匙。', '今天晴朗。'],
+        diagnostics: diag
+    });
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].index, 0);
+    assert.equal(rows[0].score, 0.91);
+    assert.equal(diag.protocol, 'rerank-api');
+    assert.equal(diag.rerankDocs, 2);
+    assert.equal(diag.http, 200);
+    assert.equal(diag.input, 42);
+
+    // 3. 原始无界 logit 分数自动 sigmoid 归一化到 [0, 1]
+    const logitRows = await rerankDocuments({
+        mode: 'rerank-api',
+        baseUrl: 'https://logits.invalid/v1',
+        model: 'local-bge'
+    }, {
+        query: '测试',
+        documents: ['高相关文档', '低相关文档']
+    });
+    assert.equal(logitRows[0].index, 0);
+    assert.ok(logitRows[0].score > 0.95 && logitRows[0].score < 1);
+    assert.ok(logitRows[1].score > 0 && logitRows[1].score < 0.2);
+
+    // 4. testProviderApi('rerank') 走真实 /v1/rerank 探针
+    const testMsg = await testProviderApi('rerank', cfg, {}, undefined, {});
+    assert.match(testMsg, /连接成功（专业精排 · 返回 2 条）/);
+});
+
+test('SSE 流式超时保留已收帧数/思考字数诊断，且缺少 [DONE] 但已 finish_reason 时优雅完成', async t => {
+    const origFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = origFetch; });
+
+    const encoder = new TextEncoder();
+    const apiCfg = {
+        mode: 'openai-compatible',
+        apiFormat: 'openai',
+        baseUrl: 'https://sse-diag.invalid/v1',
+        model: 'thinking-model',
+        stream: true,
+        savedApiKey: 'sk-sse'
+    };
+
+    // 1. 流式仅输出思考链后挂起直到超时：diagnostics 必须记录 streamEvents / streamReasoningChars / streamContentChars
+    globalThis.fetch = async (_url, init) => {
+        const stream = new ReadableStream({
+            start(controller) {
+                controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"reasoning_content":"思考片段一"}}]}\n\n'));
+                controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"reasoning_content":"思考片段二"}}]}\n\n'));
+                init.signal?.addEventListener('abort', () => {
+                    try { controller.error(new DOMException('Aborted', 'AbortError')); } catch { /* ignore */ }
+                }, { once: true });
+            }
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } });
+    };
+    const timeoutDiag = {};
+    await assert.rejects(
+        generateSummary(apiCfg, { systemPrompt: 's', prompt: 'p', timeoutMs: 180, diagnostics: timeoutDiag }),
+        err => err?.code === 'TIMEOUT'
+    );
+    assert.equal(timeoutDiag.http, 200);
+    assert.equal(timeoutDiag.stream, true);
+    assert.equal(timeoutDiag.streamEvents, 2);
+    assert.equal(timeoutDiag.streamReasoningChars, '思考片段一思考片段二'.length);
+    assert.equal(timeoutDiag.streamContentChars, 0);
+    assert.equal(timeoutDiag.responseChars, undefined);
+
+    // 2. 反代发送完正文与 finish_reason:"stop" 后遗漏 data:[DONE] 且不断开连接：1.5s 空闲后优雅收尾而非卡死超时
+    globalThis.fetch = async () => {
+        const stream = new ReadableStream({
+            start(controller) {
+                controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"{\\"scores\\":[{\\"id\\":\\"c1\\",\\"score\\":3}]}"}}]}\n\n'));
+                controller.enqueue(encoder.encode('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'));
+                // 故意不 close 也不发 [DONE]
+            }
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } });
+    };
+    const idleDiag = {};
+    const out = await generateSummary(apiCfg, { systemPrompt: 's', prompt: 'p', timeoutMs: 8000, diagnostics: idleDiag });
+    assert.deepEqual(JSON.parse(out), { scores: [{ id: 'c1', score: 3 }] });
+    assert.equal(idleDiag.finish, 'stop');
+});
+

@@ -133,8 +133,10 @@ test('智能模式、沙盒与主接口不增加调用，命中缓存复用，�
         calls.push(cfg.model);
         return score(opts.prompt);
     };
-    await h.wandActions.saveConfig({llmRerankSmart:true, llmRerankTimeoutMs: 80000});
-    assert.equal(h.settings.llmRerankTimeoutMs, 15000);
+    await h.wandActions.saveConfig({llmRerankSmart:true, llmRerankTimeoutMs: 60000});
+    assert.equal(h.settings.llmRerankTimeoutMs, 60000);
+    await h.wandActions.saveConfig({llmRerankSmart:true, llmRerankTimeoutMs: 200000});
+    assert.equal(h.settings.llmRerankTimeoutMs, 120000);
     await h.run();
     assert.match(h.log().stats.diagnostics, /候选可全部容纳/);
     await h.wandActions.saveConfig({llmRerankSmart:false});
@@ -306,3 +308,91 @@ test('沙盒沿用极速向量策略，切换聊天后丢弃迟到的预演结�
     await assert.rejects(job,/聊天或图谱/);
     assert.equal(h.log(),undefined);
 });
+
+test('独立专业精排接口（rerank-api）单阶段打分、×3 标尺映射、缓存复用且不受主模型分析接口阻断', async () => {
+    const h = await host(2);
+    // 分析接口切回 tavern（若无独立精排接口则无法精排）
+    h.settings.analysisApi = { mode: 'inherit' };
+    h.settings.summaryApi = { mode: 'tavern' };
+    h.settings.rerankApi = {
+        mode: 'rerank-api',
+        baseUrl: 'https://rerank.invalid/v1',
+        model: 'BAAI/bge-reranker-v2-m3',
+        rememberDirect: true,
+        savedApiKey: 'rk-cross'
+    };
+    let llmCalls = 0;
+    const rerankCalls = [];
+    h.e.generateSummary = async () => { llmCalls++; return '{}'; };
+    h.e.rerankDocuments = async (cfg, req) => {
+        rerankCalls.push({ cfg, req });
+        assert.equal(req.documents.length, 2);
+        return [
+            { index: 1, score: 0.9, rawScore: 0.9 },
+            { index: 0, score: 0.2, rawScore: 0.2 }
+        ];
+    };
+    await h.run();
+    assert.equal(llmCalls, 0);
+    assert.equal(rerankCalls.length, 1);
+    assert.equal(rerankCalls[0].cfg.model, 'BAAI/bge-reranker-v2-m3');
+    const log1 = h.log();
+    assert.match(log1.stats.diagnostics, /专业精排/);
+    assert.equal(log1.items.length, 1);
+    assert.equal(log1.items[0].scoreBreakdown.llmScore, 2.7);
+    assert.equal(log1.items[0].scoreBreakdown.rerankScore, 0.9);
+
+    // 降低阈值到 0.5（对应 0.2 * 3 = 0.6）：零请求命中缓存并放出第 2 条
+    await h.wandActions.saveConfig({ llmRerankMinScore: 0.5 });
+    await h.run();
+    assert.equal(rerankCalls.length, 1);
+    const log2 = h.log();
+    assert.match(log2.stats.diagnostics, /缓存 1 次/);
+    assert.equal(log2.items.length, 2);
+});
+
+test('独立自定义 LLM 精排覆盖记忆分析接口，清空地址与模型后恢复沿用分析接口', async () => {
+    const h = await host(2);
+    let disk;
+    h.e.saveSettings = async () => {
+        disk = structuredClone(h.e.extension_settings);
+        h.handlers.get('settings_updated')?.();
+    };
+    h.e.AbortSignal = AbortSignal;
+    h.e.fetch = async () => Response.json({ settings: { extension_settings: disk } });
+    // 首次空配置直接保存应拦截提示
+    await assert.rejects(
+        h.wandActions.saveApis({ onlyKind: 'rerank', rerank: { mode: 'rerank-api', baseUrl: '', model: '' } }),
+        /API 地址无效/
+    );
+    await h.wandActions.saveApis({
+        onlyKind: 'rerank',
+        rerank: {
+            mode: 'openai-compatible',
+            apiFormat: 'openai',
+            baseUrl: 'https://fast-rerank.invalid/v1',
+            model: 'gemini-flash-lite',
+            disableThinking: true,
+            rememberDirect: true,
+            apiKey: 'rk-llm-key'
+        }
+    });
+    const seen = [];
+    h.e.generateSummary = async (cfg, opts) => {
+        seen.push({ model: cfg.model, kind: opts.kind, allowTwinTail: opts.allowTwinTail });
+        return score(opts.prompt);
+    };
+    await h.run();
+    assert.equal(seen.length, 1);
+    assert.deepEqual(seen[0], { model: 'gemini-flash-lite', kind: 'rerank', allowTwinTail: false });
+
+    // 清空已配置的独立精排接口并保存 -> 恢复沿用 analysisApi
+    await h.wandActions.saveApis({ onlyKind: 'rerank', rerank: { mode: 'rerank-api', baseUrl: '', model: '' } });
+    assert.equal(h.settings.rerankApi.baseUrl, '');
+    assert.equal(h.settings.rerankApi.model, '');
+    await h.run();
+    assert.equal(seen.length, 2);
+    assert.equal(seen[1].model, api.model);
+    assert.equal(seen[1].kind, 'analysis');
+});
+

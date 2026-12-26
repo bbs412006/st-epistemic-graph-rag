@@ -264,7 +264,7 @@ export function silentFailureReason(err, stage, http) {
 // Only these diagnostic lines are copied by the panel. Never concatenate an
 // upstream message, connection config, prompt, generated text or chat ID.
 export function apiDiagnosticLines(info) {
-    const route = {openai:'OpenAI 兼容',google:'Google 原生',profile:'酒馆连接档',tavern:'酒馆主模型'}[info.protocol];
+    const route = {openai:'OpenAI 兼容',google:'Google 原生','rerank-api':'专业精排 (/v1/rerank)',profile:'酒馆连接档',tavern:'酒馆主模型'}[info.protocol];
     const usage = [['输入',info.input],['输出',info.output],[info.reasoningIncluded?'其中思考':'思考',info.reasoning],['总计',info.total]]
         .filter(([,n])=>Number.isSafeInteger(n)).map(([label,n])=>label+' '+n);
     const fields = [route, info.stream ? '流式传输' : null, info.jsonMode ? 'JSON 模式' : null,
@@ -273,23 +273,28 @@ export function apiDiagnosticLines(info) {
         : info.limit === null ? '输出上限由接口决定' : null];
     const request = [info.promptChars != null && '提示 '+info.promptChars+' 字符',
         info.responseChars != null && '返回文本 '+info.responseChars+' 字符',
+        Number.isSafeInteger(info.rerankDocs) && '精排候选 '+info.rerankDocs+' 条',
         '耗时 '+formatSeconds(info.elapsed), info.timeoutMs && '时限 '+formatSeconds(info.timeoutMs)];
     const response = [info.http && 'HTTP '+info.http, info.finish && '结束原因 '+info.finish,
         info.providerCode, info.parameter && '参数 '+info.parameter,
         Number.isSafeInteger(info.retryAfterMs) && '建议等待 '+Math.ceil(info.retryAfterMs/1000)+' 秒'];
     const lines = [fields,request,response].map(row=>row.filter(Boolean).join(' · ')).filter(Boolean);
     if (info.thinking) lines.push(info.thinking);
+    if (info.stream && Number.isSafeInteger(info.streamEvents) && info.responseChars == null) {
+        lines.push(`流式进度 · 已收 ${info.streamEvents} 帧 · 思考 ${info.streamReasoningChars || 0} 字 · 正文 ${info.streamContentChars || 0} 字`);
+    }
     const twinTail = {
         plugin:'已提交插件通道，接管或放行以双马尾白名单和日志为准',
         inactive:'未检测到启用的外置插件模块，沿用原通道',
         direct:'按设置使用自定义副 API 直连',
-        bypass:'前台短时精排默认跳过双马尾插件注入，直连分析接口',
+        bypass:'前台精排默认跳过双马尾插件注入，直连精排接口',
         host:'沿用酒馆原通道，由宿主转发',
         probe:'连接测试不触发接管，请用实际回填或分析检查白名单',
         retry:'接口拒绝工具参数' + ([400,422].includes(info.twinTailStatus) ? '（HTTP '+info.twinTailStatus+'）' : '') + '，已用原请求直连重试一次'
     }[info.twinTail];
     if (typeof twinTail === 'string') lines.push('双马尾 · ' + twinTail);
-    lines.push(usage.length ? '用量（tokens） '+usage.join(' · ') : '未取得 token 用量');
+    if (usage.length) lines.push('用量（tokens） '+usage.join(' · '));
+    else if (info.protocol !== 'rerank-api') lines.push('未取得 token 用量');
     if (info.result) lines.push(info.result);
     if (info.finish === 'length' || info.finish === 'MAX_TOKENS' || info.finish === 'max_tokens' || info.finish === 'max_output_tokens') {
         lines.push('检查单次最大输出与模型上限，思考也可能占用额度。');

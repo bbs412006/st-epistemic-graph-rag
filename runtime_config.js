@@ -1,5 +1,5 @@
 // Haro runtime · Settings, connection identity and host context.
-import { analysisProvider, destination } from './judge_tasks.js';
+import { analysisProvider, destination, rerankProvider } from './judge_tasks.js';
 import { extension_settings, getContext } from '../../../extensions.js';
 import { floorStamp } from './floor_source.js';
 import { panelState, promptState } from './runtime_state.js';
@@ -61,12 +61,18 @@ const defaultSettings = {
     summaryApi: { mode: 'tavern' },
     analysisApi: { mode: 'inherit' },
     vectorApi: { mode: 'disabled' },
+    rerankApi: { mode: 'rerank-api', baseUrl: '', model: '' },
     providerProfiles: [],
     customPrompts: {}
 };
 // Only in-memory tickets hold routing identity. Never persist provider URLs or credentials.
 export function analysisRoute(s=getSettings()) {
     const {kind,config}=analysisProvider(s);
+    const route=destination(config,getContext());
+    return route && JSON.stringify([kind,...route]);
+}
+export function rerankRoute(s=getSettings()) {
+    const {kind,config}=rerankProvider(s);
     const route=destination(config,getContext());
     return route && JSON.stringify([kind,...route]);
 }
@@ -140,7 +146,7 @@ export function msToSecondsInput(ms, fallbackMs = 0) {
 
 export function normalizeRerankTimeoutMs(value) {
     const n = Number(value);
-    return Number.isFinite(n) && n > 0 ? Math.max(200, Math.min(15000, Math.round(n))) : 5000;
+    return Number.isFinite(n) && n > 0 ? Math.max(200, Math.min(120000, Math.round(n))) : 5000;
 }
 
 export function normalizeRerankMinScore(value) {
@@ -190,6 +196,9 @@ export function getSettings() {
         for (const key of ['maxOutputTokens','customSystemPrefix']) {
             if (settings.summaryApi?.[key] != null) settings.analysisApi[key] = settings.summaryApi[key];
         }
+    }
+    if (!settings.rerankApi || typeof settings.rerankApi !== 'object') {
+        settings.rerankApi = { mode: 'rerank-api', baseUrl: '', model: '' };
     }
     settings.topK = normalizeTopK(settings.topK);
     // 1500 and 2500 were shipped defaults with no visible editor. Upgrade

@@ -15,6 +15,23 @@ export function analysisProvider(settings, analysis = settings.analysisApi) {
     return {kind:'summary', config};
 }
 
+export function hasDedicatedRerankApi(rerank) {
+    return Boolean(
+        rerank &&
+        (rerank.mode === 'rerank-api' || rerank.mode === 'openai-compatible') &&
+        String(rerank.baseUrl || '').trim() &&
+        String(rerank.model || '').trim()
+    );
+}
+
+export function rerankProvider(settings, rerank = settings.rerankApi) {
+    if (hasDedicatedRerankApi(rerank)) {
+        return { kind: 'rerank', config: { ...rerank }, dedicated: true };
+    }
+    const fallback = analysisProvider(settings);
+    return { ...fallback, dedicated: false };
+}
+
 export function destination(api,ctx) {
     const id=api.profileId;
     let profile=null;

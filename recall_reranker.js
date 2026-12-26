@@ -103,10 +103,23 @@ export function parseRerankScoresResponse(rawText, validIds) {
     return scoreMap;
 }
 
+function buildRerankApiQuery({ npcId, queryText, querySegments }) {
+    const current = clipText(querySegments?.currentText || queryText || '', 800);
+    const recent = Array.isArray(querySegments?.recentTexts)
+        ? querySegments.recentTexts.slice(-1).map(t => clipText(t, 360)).filter(Boolean)[0] || ''
+        : '';
+    const parts = [];
+    if (npcId) parts.push(`当前角色：${npcId}`);
+    if (current) parts.push(current);
+    if (recent && recent !== current) parts.push(`上文：${recent}`);
+    return parts.join('\n') || clipText(queryText || '', 800);
+}
+
 /**
- * 决策模型式两阶段 LLM 精排：
- * - 候选数 > coarseThreshold 时先做粗筛取前 fineTopK，再做细排；
- * - 缓存 raw 0–3 打分表（排除 minScore 与 apiKey），调阈值零消耗复用；
+ * 召回精排（支持专业精排模型 /v1/rerank 单阶段直接打分，以及决策模型式两阶段 LLM 精排）：
+ * - 专业精排模式：将 0–1 相关性得分按 ×3 映射到统一 0–3 标尺，并保留原始 rerankScore；
+ * - LLM 模式：候选数 > coarseThreshold 时先做粗筛取前 fineTopK，再做细排；
+ * - 缓存 raw 打分表（排除 minScore 与 apiKey），调阈值零消耗复用；
  * - 失败/超时/非法输出自动返回 { ok: false, fallback: true }，绝不阻断正常对话。
  */
 export async function rerankCandidatesWithLlm({
@@ -118,6 +131,7 @@ export async function rerankCandidatesWithLlm({
     topK = 8,
     summaryApi = null,
     generateSummaryFn = null,
+    rerankDocumentsFn = null,
     buildSystemPromptFn = null,
     ctx = null,
     cache = null,
@@ -131,7 +145,11 @@ export async function rerankCandidatesWithLlm({
     onStage = null,
     signal = null
 } = {}) {
-    if (!summaryApi || (summaryApi.mode || 'tavern') === 'tavern' || typeof generateSummaryFn !== 'function') {
+    const isRerankApi = summaryApi?.mode === 'rerank-api';
+    if (!summaryApi || (summaryApi.mode || 'tavern') === 'tavern') {
+        return { ok: false, fallback: true, reason: 'no_sub_api' };
+    }
+    if (isRerankApi ? typeof rerankDocumentsFn !== 'function' : typeof generateSummaryFn !== 'function') {
         return { ok: false, fallback: true, reason: 'no_sub_api' };
     }
     if (!Array.isArray(candidates) || candidates.length === 0) {
@@ -141,35 +159,37 @@ export async function rerankCandidatesWithLlm({
     const threshold = Math.min(3, Math.max(0.1, Number(minScore) || 1.5));
     const coarseLim = Math.max(8, Number(coarseThreshold) || 24);
     const fineLim = Math.max(4, Math.min(coarseLim, Math.max(Number(topK) || 8, Number(fineTopK) || 16)));
-    const maxTimeout = Math.min(60000, Math.max(2000, Number(timeoutMs) || 12000));
+    const maxTimeout = Math.min(120000, Math.max(200, Number(timeoutMs) || 12000));
 
     const baseRules = typeof customSystemRules === 'string' && customSystemRules.trim()
         ? customSystemRules.trim()
         : RERANK_SYSTEM_RULES;
     // Codex #13 修复：将实际生效的系统提示词（含 customSystemPrefix）一并纳入缓存摘要，避免改前缀后命中旧缓存
-    const effectiveSystemPrompt = typeof buildSystemPromptFn === 'function'
-        ? buildSystemPromptFn(baseRules, {
-            mode: summaryApi.mode,
-            customSystemPrefix: summaryApi.customSystemPrefix
-        })
-        : baseRules;
+    const effectiveSystemPrompt = isRerankApi
+        ? ''
+        : (typeof buildSystemPromptFn === 'function'
+            ? buildSystemPromptFn(baseRules, {
+                mode: summaryApi.mode,
+                customSystemPrefix: summaryApi.customSystemPrefix
+            })
+            : baseRules);
 
     const digest = await stableDigestHex({
         v: 3, cacheScope,
-        thinking: [summaryApi.disableThinking, summaryApi.thinkingLevel, summaryApi.thinkingParam, summaryApi.maxOutputTokens],
+        thinking: isRerankApi ? null : [summaryApi.disableThinking, summaryApi.thinkingLevel, summaryApi.thinkingParam, summaryApi.maxOutputTokens],
         mode: summaryApi.mode,
         baseUrl: summaryApi.baseUrl || '',
         model: summaryApi.model || '',
-        apiFormat: summaryApi.apiFormat || 'auto',
+        apiFormat: isRerankApi ? 'rerank-api' : (summaryApi.apiFormat || 'auto'),
         profileId: summaryApi.profileId || '',
         systemPrompt: effectiveSystemPrompt,
-        coarseThreshold: coarseLim,
-        fineTopK: fineLim,
+        coarseThreshold: isRerankApi ? 0 : coarseLim,
+        fineTopK: isRerankApi ? 0 : fineLim,
         npcId,
         queryText,
         currentText: querySegments?.currentText || '',
         recentTexts: Array.isArray(querySegments?.recentTexts) ? querySegments.recentTexts.slice(-1) : [],
-        candidates: candidates.map(c => [c.factId, c.messageId, c.effectiveText || '', c.importance || '', candidates.length > coarseLim ? c.score : null])
+        candidates: candidates.map(c => [c.factId, c.messageId, c.effectiveText || '', c.importance || '', !isRerankApi && candidates.length > coarseLim ? c.score : null])
     });
     const cacheKey = `${chatId || 'global'}::${npcId || 'npc'}::${digest}`;
 
@@ -213,6 +233,39 @@ export async function rerankCandidatesWithLlm({
     };
 
     const runPipeline = async (runSignal) => {
+        if (isRerankApi) {
+            checkCurrent(runSignal);
+            onStage?.('fine', candidates.length);
+            const query = buildRerankApiQuery({ npcId, queryText, querySegments });
+            const documents = candidates.map(c => clipText(c.effectiveText || '', 600));
+            const rows = await rerankDocumentsFn(summaryApi, {
+                query,
+                documents,
+                topN: candidates.length,
+                signal: runSignal,
+                timeoutMs: maxTimeout
+            }, ctx);
+            checkCurrent(runSignal);
+            if (!Array.isArray(rows) || rows.length === 0) {
+                throw Object.assign(new Error('精排接口未返回有效排序结果'), { reason: 'invalid_output' });
+            }
+            const mapped = new Map();
+            for (const row of rows) {
+                const idx = Number(row?.index);
+                const score01 = Number(row?.score);
+                if (!Number.isInteger(idx) || idx < 0 || idx >= candidates.length) continue;
+                if (!Number.isFinite(score01)) continue;
+                const clamped01 = Math.max(0, Math.min(1, score01));
+                mapped.set(candidates[idx].factId, {
+                    score: Math.round(clamped01 * 300) / 100,
+                    rerankScore: Math.round(clamped01 * 1000) / 1000
+                });
+            }
+            if (!mapped.size) {
+                throw Object.assign(new Error('精排接口返回索引无效'), { reason: 'invalid_output' });
+            }
+            return mapped;
+        }
         let finePool = candidates;
         if (candidates.length > coarseLim) {
             const coarseScores = await scoreStage(candidates, 'coarse', runSignal);
@@ -241,7 +294,9 @@ export async function rerankCandidatesWithLlm({
         checkCurrent();
         const picked = [];
         for (const cand of candidates) {
-            const s = scoreMap.get(cand.factId);
+            const entry = scoreMap.get(cand.factId);
+            const s = typeof entry === 'number' ? entry : entry?.score;
+            const rawRerank = typeof entry === 'object' && entry !== null ? entry.rerankScore : undefined;
             if (typeof s !== 'number' || !Number.isFinite(s)) continue;
             if (s > 0 && s >= threshold) {
                 picked.push({
@@ -249,7 +304,8 @@ export async function rerankCandidatesWithLlm({
                     llmRerankScore: s,
                     scoreBreakdown: {
                         ...(cand.scoreBreakdown || {}),
-                        llmScore: Math.round(s * 100) / 100
+                        llmScore: Math.round(s * 100) / 100,
+                        ...(Number.isFinite(rawRerank) ? { rerankScore: rawRerank } : {})
                     }
                 });
             }

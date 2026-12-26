@@ -3,6 +3,7 @@ import { turnVectorLookup, vectorWaitPlan } from './vector_recall.js';
 import { snapshotReviewState, snapshotExamples, exportSnapshotSide } from './sync_recovery.js';
 import { displayRegexHealth, ensureDisplayHideRegex } from './display_regex.js';
 import { fetchProviderModels, getSessionApiKey, graphThinkingPlan, normalizeProviderConfig, readTransAmSummaryApiConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
+const isDirectProviderMode = mode => mode === 'openai-compatible' || mode === 'rerank-api';
 import { EXTENSION_NAME, formatSeconds, normalizeCommitmentCooldown, normalizeMaxPromptChars, normalizeRecentWindowSize, normalizeRerankMinScore, normalizeRerankTimeoutMs, buildRoute, currentChatId, currentStoryFilter, getSettings, log, normalizeBackfillBatchTokens, normalizeTopK, normalizeVectorTimeoutMs, persistSettings } from './runtime_config.js';
 import { detectTransAmPresence } from './transam_bridge.js';
 import { getContext } from '../../../extensions.js';
@@ -159,9 +160,13 @@ export const wandActions = {
             displayRegex:typeof displayRegexHealth==='function' ? displayRegexHealth(ctx) : null,
             vectorBudget:vectorWaitPlan(s,embedder).budget,
             vectorCount, vectorMismatchCount, vectorRevision:embedder.revision,
-            summaryApi: { ...s.summaryApi }, analysisApi: { ...s.analysisApi }, vectorApi: { ...s.vectorApi },
+            summaryApi: { ...s.summaryApi }, analysisApi: { ...s.analysisApi }, vectorApi: { ...s.vectorApi }, rerankApi: { ...s.rerankApi },
             providerProfiles: (Array.isArray(s.providerProfiles) ? s.providerProfiles : []).map(({name,kind})=>({name,kind})),
-            keyStatus: Object.fromEntries(['summary','analysis','vector'].map(kind=>{ const c=s[kind+'Api']; return [kind,c?.mode==='openai-compatible' ? (c.savedApiKey ? '已永久保存' : (getSessionApiKey(kind,c) ? '已保存（当前会话）' : (validVault(c.vault) ? '旧加密密钥，需解锁或重新输入' : '未保存密钥'))) : '由酒馆管理或未启用']; })),
+            keyStatus: Object.fromEntries(['summary','analysis','vector','rerank'].map(kind=>{
+                const c=s[kind+'Api'];
+                if (kind==='rerank' && (!String(c?.baseUrl||'').trim() || !String(c?.model||'').trim())) return [kind,'未配置（沿用记忆分析接口）'];
+                return [kind,isDirectProviderMode(c?.mode) ? (c.savedApiKey ? '已永久保存' : (getSessionApiKey(kind,c) ? '已保存（当前会话）' : (validVault(c.vault) ? '旧加密密钥，需解锁或重新输入' : '未保存密钥'))) : '由酒馆管理或未启用'];
+            })),
             settings: { ...s },
             customPrompts: { ...(s.customPrompts || {}) },
             prompts: wandActions.getPromptCatalog(),
@@ -170,6 +175,7 @@ export const wandActions = {
             summaryKey: s.summaryApi?.mode || 'tavern',
             analysisKey: s.analysisApi?.mode || 'inherit',
             vectorKey: s.vectorApi?.mode || 'disabled',
+            rerankKey: s.rerankApi?.mode || 'rerank-api',
             transamSubApi: typeof readTransAmSummaryApiConfig === 'function' ? readTransAmSummaryApiConfig(globalThis) : null,
             recallJudge: (() => {
                 const {config} = analysisProvider(s);
@@ -1442,12 +1448,25 @@ export const wandActions = {
         uiHooks.syncHaroFab();
         if (open) void checkLegacyFollowups();
     },
-    async saveApis({ summary, analysis, vector, onlyKind = null }) {
+    async saveApis({ summary, analysis, vector, rerank, onlyKind = null }) {
         if (archiveState.backfillJob) throw Error('请在当前记忆任务结束后保存连接');
         const updates = {};
         const drafts = [];
-        for (const [kind, draft] of [['summary', summary], ['analysis', analysis], ['vector', vector]]) {
+        const currentSettings = getSettings();
+        for (const [kind, draft] of [['summary', summary], ['analysis', analysis], ['vector', vector], ['rerank', rerank]]) {
             if (!draft || (onlyKind && onlyKind !== kind)) continue;
+            const prev = currentSettings[kind + 'Api'];
+            const isBlankRerank = kind === 'rerank' && !String(draft.baseUrl || '').trim() && !String(draft.model || '').trim();
+            if (isBlankRerank) {
+                if (onlyKind === 'rerank' && !String(prev?.baseUrl || '').trim() && !String(prev?.model || '').trim()) {
+                    normalizeProviderConfig(kind, draft);
+                }
+                const clearedMode = ['rerank-api', 'openai-compatible'].includes(draft.mode) ? draft.mode : 'rerank-api';
+                const config = { mode: clearedMode, baseUrl: '', model: '' };
+                updates.rerankApi = config;
+                drafts.push([kind, config, { ...draft, apiKey: null, _prev: prev }]);
+                continue;
+            }
             const config = normalizeProviderConfig(kind, draft);
             // A caller may submit a copy of the current persisted config.
             // A clear, replacement or session-only request overrides its old key.
@@ -1459,7 +1478,7 @@ export const wandActions = {
         await enqueueProviderSave(async () => {
             const settings = getSettings();
             for (const [kind, config, draft] of drafts) {
-                if (config.mode !== 'openai-compatible') continue;
+                if (!isDirectProviderMode(config.mode) || !config.baseUrl) continue;
                 const previous = settings[kind + 'Api'];
                 if (draft.rememberDirect === false && draft.apiKey === undefined && sameVaultBinding(previous, config) && previous.savedApiKey) {
                     draft.apiKey = previous.savedApiKey;
@@ -1488,18 +1507,22 @@ export const wandActions = {
             }
             await saveProviderChanges(settings, updates, () => {
                 for (const [kind, config, draft] of drafts) {
-                    if (config.mode === 'openai-compatible') setSessionApiKey(kind, config, draft.apiKey);
+                    if (isDirectProviderMode(config.mode)) {
+                        if (config.baseUrl) setSessionApiKey(kind, config, draft.apiKey);
+                        else if (draft._prev?.baseUrl) setSessionApiKey(kind, draft._prev, null);
+                    }
                 }
             });
         });
+        if (updates.rerankApi || updates.analysisApi) promptState.rerankLruCache?.clear();
         if (summary && (!onlyKind || onlyKind==='summary')) resumeRecovery(true);
         syncHaroBridgeState();
         refreshMemoryPanel();
     },
     async unlockProviderKey(kind, passphrase) {
-        if (!['summary','analysis','vector'].includes(kind)) throw Error('无效接口类型');
+        if (!['summary','analysis','vector','rerank'].includes(kind)) throw Error('无效接口类型');
         const c = getSettings()[kind+'Api'];
-        if (c?.mode !== 'openai-compatible') throw Error('请先保存自定义接口');
+        if (!isDirectProviderMode(c?.mode) || !c?.baseUrl) throw Error('请先保存自定义接口');
         const key = await decryptProviderKey(kind,c,c.vault,passphrase);
         if (getSettings()[kind+'Api'] !== c) throw Error('接口配置已变化，请重新选择要解锁的密钥。');
         setSessionApiKey(kind,c,key);
@@ -1507,7 +1530,7 @@ export const wandActions = {
         refreshMemoryPanel();
     },
     async manageProviderProfile(kind, action, name) {
-        if (!['summary','analysis','vector'].includes(kind) || !['save','load','delete'].includes(action)) throw Error('无效配置操作');
+        if (!['summary','analysis','vector','rerank'].includes(kind) || !['save','load','delete'].includes(action)) throw Error('无效配置操作');
         if (archiveState.backfillJob) throw Error('记忆任务运行中，无法切换配置');
         name = String(name || '').trim().slice(0,80);
         if (!name) throw Error('请输入或选择配置名称');
@@ -1519,7 +1542,7 @@ export const wandActions = {
             if(action==='save') {
                 const current=s[kind+'Api'];
                 const config=normalizeProviderConfig(kind,current);
-                if (config.mode !== 'openai-compatible') throw Error('仅自定义接口支持本地配置档');
+                if (!isDirectProviderMode(config.mode)) throw Error('仅自定义接口支持本地配置档');
                 if(validVault(current.vault)) config.vault=current.vault;
                 const rest=list.filter(p=>p.kind!==kind||p.name!==name);
                 if(rest.length>=40) throw Error('最多保存 40 个配置档');
@@ -1537,6 +1560,7 @@ export const wandActions = {
                 if (action === 'load') setSessionApiKey(kind, updates[kind+'Api'], null);
             });
         });
+        if ((kind === 'rerank' || kind === 'analysis') && action === 'load') promptState.rerankLruCache?.clear();
         if (kind === 'summary' && action === 'load') resumeRecovery(true);
         syncHaroBridgeState();
         return wandActions.getState();
@@ -1565,7 +1589,7 @@ export const wandActions = {
                 return `${result} · ${outcome} ${info.inputChars} 字 · ${formatSeconds(info.elapsedMs)}${suffix}`;
             });
         }
-        const label = kind === 'analysis' ? '记忆分析接口测试' : '建图与回填接口测试';
+        const label = kind === 'analysis' ? '记忆分析接口测试' : (kind === 'rerank' ? '召回精排接口测试' : '建图与回填接口测试');
         return traceApiCall(label,ctx,diagnostics=>testProviderApi(account,config,ctx,key,diagnostics),null,true);
     },
     fetchModels(kind, draft) {

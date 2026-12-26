@@ -57,6 +57,7 @@ function normalizeScoreBreakdown(b) {
             llmRank: b.llmRank, localRank: Number.isInteger(b.localRank) && b.localRank >= 0 && b.localRank <= 24 ? b.localRank : 0
         } : {}),
         ...(b.llmScore != null && Number.isFinite(Number(b.llmScore)) ? { llmScore: Number(b.llmScore) } : {}),
+        ...(b.rerankScore != null && Number.isFinite(Number(b.rerankScore)) ? { rerankScore: Number(b.rerankScore) } : {}),
         ...(b.isTemporal ? { isTemporal: true } : {}),
         fromEpisode: Boolean(b.fromEpisode),
         mmrSelected: Boolean(b.mmrSelected),

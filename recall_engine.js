@@ -131,6 +131,7 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
                     if (!Number.isFinite(llmScoreNum)) return it;
                     const llmNorm = Math.max(0, Math.min(1, llmScoreNum / 3));
                     const calibrated = Math.round((0.25 + 0.70 * llmNorm + Math.min(0.05, Math.max(0, rawLocal) * 0.05)) * 10000) / 10000;
+                    const rawRerank = Number(ranked.scoreBreakdown?.rerankScore);
                     return {
                         ...it,
                         score: calibrated, llmRerankScore: llmScoreNum,
@@ -139,7 +140,8 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
                             localRank: localIds.indexOf(it.factId) + 1,
                             llmRank: index + 1,
                             localScore: Math.round(rawLocal * 1000) / 1000,
-                            llmScore: Math.round(llmScoreNum * 100) / 100
+                            llmScore: Math.round(llmScoreNum * 100) / 100,
+                            ...(Number.isFinite(rawRerank) ? { rerankScore: Math.round(rawRerank * 1000) / 1000 } : {})
                         }
                     };
                 });

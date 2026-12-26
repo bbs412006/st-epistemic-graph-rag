@@ -203,19 +203,27 @@ export function graphThinkingPlan(config = {}) {
     return { native, params, field, minimum, selected, options };
 }
 
+export function isDirectProviderMode(mode) {
+    return mode === 'openai-compatible' || mode === 'rerank-api';
+}
+
 export function normalizeProviderConfig(kind, config = {}, options = {}) {
-    const text = kind === 'summary' || kind === 'analysis';
-    const modes = text ? ['tavern', 'profile', 'openai-compatible'] : ['disabled', 'openai-compatible'];
+    const isRerank = kind === 'rerank';
+    const text = kind === 'summary' || kind === 'analysis' || isRerank;
+    const modes = isRerank
+        ? ['rerank-api', 'openai-compatible']
+        : (text ? ['tavern', 'profile', 'openai-compatible'] : ['disabled', 'openai-compatible']);
     if (kind === 'analysis') modes.unshift('inherit');
     const mode = config.mode ?? modes[0];
     if (!modes.includes(mode)) throw new Error('请选择有效的 API 连接方式');
     const out = { mode };
-    if (text && ['direct','plugin'].includes(config.twinTailMode)) out.twinTailMode = config.twinTailMode;
+    const isLlm = text && mode !== 'rerank-api';
+    if (isLlm && ['direct','plugin'].includes(config.twinTailMode)) out.twinTailMode = config.twinTailMode;
     if (mode === 'profile') {
         out.profileId = String(config.profileId || '').trim();
         if (!out.profileId) throw new Error('请选择一个连接档');
     }
-    if (mode === 'openai-compatible') {
+    if (isDirectProviderMode(mode)) {
         let url;
         try { url = new URL(String(config.baseUrl || '').trim()); } catch { throw new Error('API 地址无效'); }
         if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('API 地址必须为无凭证、无查询参数的 HTTP(S) 地址');
@@ -229,12 +237,17 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
         if (/:(?:generateContent|streamGenerateContent|embedContent|batchEmbedContents)$/i.test(url.pathname)) {
             throw new Error('API 地址填写 base URL，请移除 /models/...:generateContent 等接口动作后缀');
         }
+        if (mode === 'openai-compatible' && /\/rerank$/i.test(url.pathname)) {
+            throw new Error('自定义 LLM 接口请填写 base URL，请移除末尾的 /rerank');
+        }
         out.baseUrl = url.toString().replace(/\/$/, '');
-        const rawFormat = config.apiFormat === undefined || config.apiFormat === ''
-            ? 'auto'
-            : String(config.apiFormat).trim().toLowerCase();
-        if (!VALID_API_FORMATS.has(rawFormat)) throw new Error('请选择有效的接口协议格式');
-        out.apiFormat = rawFormat;
+        if (mode === 'openai-compatible') {
+            const rawFormat = config.apiFormat === undefined || config.apiFormat === ''
+                ? 'auto'
+                : String(config.apiFormat).trim().toLowerCase();
+            if (!VALID_API_FORMATS.has(rawFormat)) throw new Error('请选择有效的接口协议格式');
+            out.apiFormat = rawFormat;
+        }
         out.model = String(config.model || '').trim();
         if (!out.model && !options?.allowEmptyModel) throw new Error('请填写模型名称');
         // Keep the opt-out on both active connections and named profiles, even
@@ -246,7 +259,7 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
     }
     if (config.rememberSession === true) out.rememberSession = true;
     const level = selectedLevel(config);
-    if (text && (config.disableThinking === true || level)) {
+    if (isLlm && (config.disableThinking === true || level)) {
         if (level) out.thinkingLevel = level;
         else out.disableThinking = true;
         if (mode === 'openai-compatible' || mode === 'inherit') {
@@ -256,7 +269,7 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
             out.thinkingParam = thinkingParameter(fields, config.thinkingParam);
         }
     }
-    if (text && config.maxOutputTokens != null) {
+    if (isLlm && config.maxOutputTokens != null) {
         const value = config.maxOutputTokens;
         const digits = typeof value === 'string' ? value.trim() : value;
         if (digits !== '') {
@@ -267,10 +280,10 @@ export function normalizeProviderConfig(kind, config = {}, options = {}) {
             out.maxOutputTokens = Number(digits);
         }
     }
-    if (text && typeof config.customSystemPrefix === 'string' && config.customSystemPrefix.trim()) {
+    if (isLlm && typeof config.customSystemPrefix === 'string' && config.customSystemPrefix.trim()) {
         out.customSystemPrefix = config.customSystemPrefix.trim();
     }
-    if (text && config.stream === true) out.stream = true;
+    if (isLlm && config.stream === true) out.stream = true;
     return out;
 }
 
@@ -499,7 +512,7 @@ function resolveApiKey(kind, config, keyOverride) {
 }
 
 export function getSessionApiKey(kind, config) {
-    if (config?.mode !== 'openai-compatible') return undefined;
+    if (!isDirectProviderMode(config?.mode)) return undefined;
     return resolveApiKey(kind, config);
 }
 
@@ -862,7 +875,9 @@ async function readProviderResponse(response, info) {
     return data;
 }
 
-async function readSseEvents(response, signal, onData) {
+async function readSseEvents(response, signal, onData, options = {}) {
+    const shouldFinishOnIdle = typeof options?.shouldFinishOnIdle === 'function' ? options.shouldFinishOnIdle : null;
+    const idleTimeoutMs = Number.isFinite(options?.idleTimeoutMs) && options.idleTimeoutMs > 0 ? options.idleTimeoutMs : 1500;
     let sawDataField = false;
     const rawFallbackParts = [];
     let rawFallbackLen = 0;
@@ -936,7 +951,27 @@ async function readSseEvents(response, signal, onData) {
     try {
         while (!stopped) {
             if (signal?.aborted) throw createAbortError('已停止生成');
-            const { value, done } = await reader.read();
+            let readResult;
+            if (shouldFinishOnIdle && shouldFinishOnIdle()) {
+                let idleTimer = null;
+                try {
+                    const idlePromise = new Promise(resolve => {
+                        idleTimer = setTimeout(() => resolve({ idleDone: true }), idleTimeoutMs);
+                    });
+                    const readPromise = reader.read();
+                    readPromise.catch(() => {});
+                    readResult = await Promise.race([readPromise, idlePromise]);
+                } finally {
+                    if (idleTimer !== null) clearTimeout(idleTimer);
+                }
+                if (readResult?.idleDone) {
+                    stopped = true;
+                    break;
+                }
+            } else {
+                readResult = await reader.read();
+            }
+            const { value, done } = readResult;
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
             let idx;
@@ -986,58 +1021,73 @@ async function readOpenAiStreamResponse(response, info, signal) {
     let streamError = null;
     let eventCount = 0;
 
-    const { rawFallback } = await readSseEvents(response, signal, payload => {
-        if (payload === '[DONE]') return 'DONE';
-        let chunk;
-        try { chunk = JSON.parse(payload); }
-        catch { return; }
-        if (!chunk || typeof chunk !== 'object') return;
-        eventCount++;
-        if (chunk.error) streamError = chunk.error;
-        if (chunk.usage && typeof chunk.usage === 'object') usage = chunk.usage;
-        const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : null;
-        if (!choice || typeof choice !== 'object') return;
-        if (typeof choice.finish_reason === 'string' && choice.finish_reason) finishReason = choice.finish_reason;
-        if (typeof choice.text === 'string' && choice.text) textParts.push(choice.text);
-        if (typeof choice.reasoning_content === 'string' && choice.reasoning_content) reasoningParts.push(choice.reasoning_content);
-        if (typeof choice.reasoning === 'string' && choice.reasoning) reasoningParts.push(choice.reasoning);
+    const totalLen = parts => parts.reduce((sum, part) => sum + part.length, 0);
+    let rawFallback = '';
+    try {
+        ({ rawFallback } = await readSseEvents(response, signal, payload => {
+            if (payload === '[DONE]') return 'DONE';
+            let chunk;
+            try { chunk = JSON.parse(payload); }
+            catch { return; }
+            if (!chunk || typeof chunk !== 'object') return;
+            eventCount++;
+            if (chunk.error) streamError = chunk.error;
+            if (chunk.usage && typeof chunk.usage === 'object') usage = chunk.usage;
+            const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : null;
+            if (!choice || typeof choice !== 'object') return;
+            if (typeof choice.finish_reason === 'string' && choice.finish_reason) finishReason = choice.finish_reason;
+            if (typeof choice.text === 'string' && choice.text) textParts.push(choice.text);
+            if (typeof choice.reasoning_content === 'string' && choice.reasoning_content) reasoningParts.push(choice.reasoning_content);
+            if (typeof choice.reasoning === 'string' && choice.reasoning) reasoningParts.push(choice.reasoning);
 
-        const delta = choice.delta && typeof choice.delta === 'object' ? choice.delta : null;
-        const src = delta || (choice.message && typeof choice.message === 'object' ? choice.message : null);
-        if (!src) return;
-        if (typeof src.content === 'string') {
-            if (src.content) contentParts.push(src.content);
-        } else if (Array.isArray(src.content)) {
-            for (const part of src.content) {
-                if (['reasoning', 'thinking', 'reasoning_text'].includes(part?.type)) {
-                    hasReasoningPart = true;
-                    const t = extractTextFromParts([part]);
-                    if (t) reasoningParts.push(t);
-                } else {
-                    const t = extractTextFromParts([part]);
-                    if (t) contentParts.push(t);
+            const delta = choice.delta && typeof choice.delta === 'object' ? choice.delta : null;
+            const src = delta || (choice.message && typeof choice.message === 'object' ? choice.message : null);
+            if (!src) return;
+            if (typeof src.content === 'string') {
+                if (src.content) contentParts.push(src.content);
+            } else if (Array.isArray(src.content)) {
+                for (const part of src.content) {
+                    if (['reasoning', 'thinking', 'reasoning_text'].includes(part?.type)) {
+                        hasReasoningPart = true;
+                        const t = extractTextFromParts([part]);
+                        if (t) reasoningParts.push(t);
+                    } else {
+                        const t = extractTextFromParts([part]);
+                        if (t) contentParts.push(t);
+                    }
                 }
             }
-        }
-        const r = extractTextFromParts(src.reasoning_content) || extractTextFromParts(src.reasoning) || extractTextFromParts(src.thinking);
-        if (r) reasoningParts.push(r);
-        if (typeof src.refusal === 'string' && src.refusal) refusalParts.push(src.refusal);
-        if (Array.isArray(src.tool_calls)) {
-            for (const tc of src.tool_calls) {
-                if (typeof tc?.function?.arguments === 'string' && tc.function.arguments) {
-                    const idx = Number.isInteger(tc.index) ? tc.index : 0;
-                    const bucket = toolArgsByIndex.get(idx) || [];
-                    bucket.push(tc.function.arguments);
-                    toolArgsByIndex.set(idx, bucket);
+            const r = extractTextFromParts(src.reasoning_content) || extractTextFromParts(src.reasoning) || extractTextFromParts(src.thinking);
+            if (r) reasoningParts.push(r);
+            if (typeof src.refusal === 'string' && src.refusal) refusalParts.push(src.refusal);
+            if (Array.isArray(src.tool_calls)) {
+                for (const tc of src.tool_calls) {
+                    if (typeof tc?.function?.arguments === 'string' && tc.function.arguments) {
+                        const idx = Number.isInteger(tc.index) ? tc.index : 0;
+                        const bucket = toolArgsByIndex.get(idx) || [];
+                        bucket.push(tc.function.arguments);
+                        toolArgsByIndex.set(idx, bucket);
+                    }
                 }
             }
+            if (typeof src.function_call?.arguments === 'string' && src.function_call.arguments) {
+                const bucket = toolArgsByIndex.get(0) || [];
+                bucket.push(src.function_call.arguments);
+                toolArgsByIndex.set(0, bucket);
+            }
+        }, {
+            shouldFinishOnIdle: () => Boolean(
+                finishReason && (contentParts.length || textParts.length || toolArgsByIndex.size || refusalParts.length)
+            ),
+        }));
+    } finally {
+        if (info && eventCount > 0) {
+            info.streamEvents = eventCount;
+            info.streamReasoningChars = totalLen(reasoningParts);
+            info.streamContentChars = totalLen(contentParts) + totalLen(textParts);
+            if (finishReason && !info.finish) info.finish = finishReason;
         }
-        if (typeof src.function_call?.arguments === 'string' && src.function_call.arguments) {
-            const bucket = toolArgsByIndex.get(0) || [];
-            bucket.push(src.function_call.arguments);
-            toolArgsByIndex.set(0, bucket);
-        }
-    });
+    }
 
     if (eventCount === 0 && rawFallback.trim()) {
         try {
@@ -1105,6 +1155,17 @@ async function readGoogleStreamResponse(response, info, signal) {
         }
     };
 
+    const countGoogleChars = () => {
+        let reasoningChars = 0;
+        let contentChars = 0;
+        for (const part of mergedParts) {
+            if (typeof part?.text !== 'string' || !part.text) continue;
+            if (part.thought === true) reasoningChars += part.text.length;
+            else contentChars += part.text.length;
+        }
+        return { reasoningChars, contentChars };
+    };
+
     const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
     if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
         let parsed;
@@ -1116,17 +1177,32 @@ async function readGoogleStreamResponse(response, info, signal) {
             mergeGoogleChunk(parsed);
         }
     } else {
-        const { rawFallback } = await readSseEvents(response, signal, payload => {
-            if (payload === '[DONE]') return 'DONE';
-            let chunk;
-            try { chunk = JSON.parse(payload); }
-            catch { return; }
-            if (Array.isArray(chunk)) {
-                for (const item of chunk) mergeGoogleChunk(item);
-            } else {
-                mergeGoogleChunk(chunk);
+        let rawFallback = '';
+        try {
+            ({ rawFallback } = await readSseEvents(response, signal, payload => {
+                if (payload === '[DONE]') return 'DONE';
+                let chunk;
+                try { chunk = JSON.parse(payload); }
+                catch { return; }
+                if (Array.isArray(chunk)) {
+                    for (const item of chunk) mergeGoogleChunk(item);
+                } else {
+                    mergeGoogleChunk(chunk);
+                }
+            }, {
+                shouldFinishOnIdle: () => Boolean(
+                    finishReason && mergedParts.some(p => p?.thought !== true && typeof p?.text === 'string' && p.text.length > 0)
+                ),
+            }));
+        } finally {
+            if (info && eventCount > 0) {
+                const { reasoningChars, contentChars } = countGoogleChars();
+                info.streamEvents = eventCount;
+                info.streamReasoningChars = reasoningChars;
+                info.streamContentChars = contentChars;
+                if (finishReason && !info.finish) info.finish = finishReason;
             }
-        });
+        }
         if (eventCount === 0 && rawFallback.trim()) {
             try {
                 const parsed = JSON.parse(rawFallback.trim());
@@ -1151,7 +1227,9 @@ async function readGoogleStreamResponse(response, info, signal) {
         ...(streamError ? { error: streamError } : {}),
     };
     noteProviderReply(info, data);
-    const hasVisibleText = mergedParts.some(p => !p.thought && typeof p.text === 'string' && p.text.trim());
+    const { contentChars } = countGoogleChars();
+    if (info && info.responseChars == null && contentChars > 0) info.responseChars = contentChars;
+    const hasVisibleText = contentChars > 0 && mergedParts.some(p => !p.thought && typeof p.text === 'string' && p.text.trim());
     if (streamError && !hasVisibleText) {
         const status = Number(streamError.status ?? streamError.code);
         throw Object.assign(Error('副接口返回错误'), { code: 'PROVIDER_ERROR', ...(Number.isFinite(status) ? { status } : {}) });
@@ -1271,11 +1349,14 @@ async function googleRequest(kind, config, endpointPath, payload, keyOverride, s
 
 export async function fetchProviderModels(kind, config, keyOverride, signal) {
     const normalized = normalizeProviderConfig(kind, config, { allowEmptyModel: true });
-    if (normalized.mode !== 'openai-compatible') {
+    if (!isDirectProviderMode(normalized.mode)) {
         throw new Error('仅自定义副 API 支持拉取模型列表');
     }
-    const format = resolveProviderApiFormat(normalized);
-    const apiRoot = buildApiRootUrl(normalized.baseUrl, format);
+    const format = normalized.mode === 'rerank-api' ? 'openai' : resolveProviderApiFormat(normalized);
+    const rootBase = normalized.mode === 'rerank-api'
+        ? normalized.baseUrl.replace(/\/reranks?$/i, '')
+        : normalized.baseUrl;
+    const apiRoot = buildApiRootUrl(rootBase, format);
     const key = resolveApiKey(kind, normalized, keyOverride);
     const isOpts = signal && typeof signal === 'object' && !('aborted' in signal);
     const effSignal = isOpts ? signal.signal : signal;
@@ -1489,10 +1570,11 @@ export async function generateSummary(config, {
 } = {}, ctx = {}, keyOverride) {
     // Only explicitly scoped calls use thinking overrides. A shared analysis
     // connection uses the summary key namespace with its own generation options.
-    const account = kind === 'analysis' ? 'analysis' : 'summary';
+    const account = kind === 'analysis' ? 'analysis' : (kind === 'rerank' ? 'rerank' : 'summary');
     const normalized = normalizeProviderConfig(account, config);
     if (normalized.mode === 'inherit') throw Error('请先解析复用的建图连接');
-    const override = (graphBuild || kind === 'analysis' || kind === 'summary') &&
+    if (normalized.mode === 'rerank-api') throw Error('专业精排模型请通过 rerankDocuments 调用');
+    const override = (graphBuild || kind === 'analysis' || kind === 'summary' || kind === 'rerank') &&
         (normalized.disableThinking || normalized.thinkingLevel);
     // An explicit connection setting overrides the task default, including
     // "inherit from host" for backfill. Never change the writer's preset.
@@ -1802,10 +1884,130 @@ export async function embedText(config, text, keyOverride, signal, timeoutMs) {
     return vectors ? vectors[0] : null;
 }
 
+export function buildRerankEndpointUrl(baseUrl) {
+    const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
+    const url = new URL(clean);
+    const pathname = url.pathname.replace(/\/+$/, '');
+    if (/\/reranks?$/i.test(pathname)) return clean;
+    return buildApiRootUrl(clean, 'openai') + '/rerank';
+}
+
+function decodeRerankRows(data, docCount) {
+    const rawRows = Array.isArray(data?.results)
+        ? data.results
+        : (Array.isArray(data?.data)
+            ? data.data
+            : (Array.isArray(data?.output?.results) ? data.output.results : null));
+    if (!Array.isArray(rawRows)) {
+        throw Object.assign(new Error('精排接口未返回有效结果列表'), { code: 'INVALID_RERANK' });
+    }
+    const byIndex = new Map();
+    for (const row of rawRows) {
+        if (!row || typeof row !== 'object') continue;
+        const index = Number(row.index);
+        if (!Number.isInteger(index) || index < 0 || index >= docCount) continue;
+        const raw = Number(row.relevance_score ?? row.score ?? row.relevanceScore);
+        if (!Number.isFinite(raw)) continue;
+        const prev = byIndex.get(index);
+        if (prev === undefined || raw > prev) byIndex.set(index, raw);
+    }
+    const entries = [...byIndex.entries()];
+    const needsSigmoid = entries.some(([, raw]) => raw < 0 || raw > 1);
+    const results = entries.map(([index, raw]) => {
+        const score = needsSigmoid
+            ? (1 / (1 + Math.exp(-Math.max(-30, Math.min(30, raw)))))
+            : Math.max(0, Math.min(1, raw));
+        return { index, score, rawScore: raw };
+    });
+    results.sort((a, b) => (b.score - a.score) || (a.index - b.index));
+    return results;
+}
+
+export async function rerankDocuments(config, {
+    query = '', documents = [], topN, signal, timeoutMs = 30000, diagnostics
+} = {}, keyOverride) {
+    const normalized = normalizeProviderConfig('rerank', config);
+    if (normalized.mode !== 'rerank-api') {
+        throw new Error('当前精排接口不是专业精排协议（/v1/rerank）');
+    }
+    const cleanQuery = String(query || '').trim();
+    const cleanDocs = Array.isArray(documents) ? documents.map(d => String(d ?? '')) : [];
+    if (!cleanDocs.length) return [];
+
+    const key = resolveApiKey('rerank', normalized, keyOverride);
+    const url = buildRerankEndpointUrl(normalized.baseUrl);
+    const effTopN = Math.min(cleanDocs.length, Math.max(1, Math.floor(Number(topN) || cleanDocs.length)));
+    const timeoutSec = Math.max(1, Math.round((Number(timeoutMs) || 30000) / 1000));
+    const docChars = cleanDocs.reduce((sum, text) => sum + text.length, 0);
+
+    if (diagnostics) {
+        diagnostics.protocol = 'rerank-api';
+        diagnostics.stream = false;
+        diagnostics.promptChars = cleanQuery.length + docChars;
+        diagnostics.rerankDocs = cleanDocs.length;
+        diagnostics.timeoutMs = timeoutMs;
+        noteModel(diagnostics, normalized.model, key);
+    }
+
+    const payload = {
+        model: normalized.model,
+        query: cleanQuery,
+        documents: cleanDocs,
+        top_n: effTopN,
+    };
+
+    const data = await runWithAbortAndTimeout(async activeSignal => {
+        if (activeSignal?.aborted) throw createAbortError('已停止生成');
+        const directFetch = resolveDirectFetch();
+        const response = await directFetch.call(globalThis, url, {
+            method: 'POST',
+            credentials: 'omit',
+            redirect: 'error',
+            ...(activeSignal ? { signal: activeSignal } : {}),
+            headers: {
+                'Content-Type': 'application/json',
+                ...(key ? { Authorization: 'Bearer ' + key } : {})
+            },
+            body: JSON.stringify(payload)
+        });
+        if (diagnostics && Number.isInteger(response.status)) diagnostics.http = response.status;
+        if (!response.ok) throw await buildHttpError('精排请求失败', response, diagnostics);
+        let parsed;
+        try { parsed = await response.json(); }
+        catch { throw new Error('精排接口返回了无效 JSON，请核对基础地址'); }
+        if (diagnostics && parsed && typeof parsed === 'object') {
+            noteProviderError(diagnostics, parsed.error);
+            const usage = parsed.usage || parsed.meta?.tokens || null;
+            if (usage && typeof usage === 'object') {
+                const input = usage.prompt_tokens ?? usage.input_tokens;
+                const output = usage.completion_tokens ?? usage.output_tokens;
+                const total = usage.total_tokens;
+                if (Number.isSafeInteger(input) && input >= 0) diagnostics.input = input;
+                if (Number.isSafeInteger(output) && output >= 0) diagnostics.output = output;
+                if (Number.isSafeInteger(total) && total >= 0) diagnostics.total = total;
+            }
+        }
+        return parsed;
+    }, {
+        signal,
+        timeoutMs,
+        timeoutMessage: `精排接口等待超时（已超过 ${timeoutSec} 秒），请检查模型响应速度或接口地址`
+    });
+
+    if (data?.error) {
+        const status = Number(data.error.status ?? data.error.code);
+        throw Object.assign(new Error('精排接口返回错误'), {
+            code: 'PROVIDER_ERROR',
+            ...(Number.isFinite(status) ? { status } : {})
+        });
+    }
+    return decodeRerankRows(data, cleanDocs.length);
+}
+
 export function detectProviderModelInfo(config = {}, ctx = {}) {
     try {
         const mode = config?.mode || 'tavern';
-        if (mode === 'openai-compatible') {
+        if (isDirectProviderMode(mode)) {
             return {
                 model: String(config?.model || '').trim(),
                 maxContext: 0,
@@ -1875,7 +2077,7 @@ export async function testProviderApi(kind, config, ctx = {}, keyOverride, diagn
         if (/HTTP 403\b/.test(msg)) throw new Error(msg+'：请核对模型权限、服务商地区限制或网关鉴权');
         if (/HTTP 404\b/.test(msg)) throw new Error(msg+'：请核对基础地址、接口协议及模型 ID');
         if (/HTTP 429\b/.test(msg)) throw new Error(msg+'：请检查账户额度、限流及余额');
-        if (/HTTP 400\b/.test(msg)) throw new Error(msg + (kind !== 'vector' && (config?.disableThinking || selectedLevel(config))
+        if (/HTTP 400\b/.test(msg)) throw new Error(msg + (kind !== 'vector' && config?.mode !== 'rerank-api' && (config?.disableThinking || selectedLevel(config))
             ? '。请核对模型与接口协议，或更换思考参数后测试。' : '：请核对模型及接口协议、服务商请求参数要求'));
         if (/仅返回思考|输出达到上限|未返回文本|返回为空/.test(msg)) throw new Error('API 已响应，但模型未生成有效正文：'+msg);
         throw error;
@@ -1884,7 +2086,21 @@ export async function testProviderApi(kind, config, ctx = {}, keyOverride, diagn
 
 async function runProviderTest(kind, config, ctx = {}, keyOverride, diagnostics) {
     const normalized = normalizeProviderConfig(kind, config);
-    if (kind === 'summary' || kind === 'analysis') {
+    if (kind === 'rerank' && normalized.mode === 'rerank-api') {
+        const rows = await rerankDocuments(normalized, {
+            query: '港口渡船钥匙',
+            documents: [
+                '沈星把港口渡船的铜钥匙收进了口袋。',
+                '今天天气晴朗微风。',
+            ],
+            topN: 2,
+            timeoutMs: 90000,
+            diagnostics,
+        }, keyOverride);
+        if (!rows.length) throw new Error('精排接口未返回有效排序结果');
+        return `连接成功（专业精排 · 返回 ${rows.length} 条）`;
+    }
+    if (kind === 'summary' || kind === 'analysis' || kind === 'rerank') {
         const override = Boolean(normalized.disableThinking || normalized.thinkingLevel);
         const streamSuffix = normalized.stream === true && normalized.mode !== 'tavern' ? ' · 流式传输' : '';
         await generateSummary(normalized, {

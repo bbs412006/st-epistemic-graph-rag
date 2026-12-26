@@ -19,6 +19,7 @@ async function check(browser,width) {
             host.eventSource.removeListener=()=>{};
             window.calls=[];
             window.vectorCalls=[];
+            window.rerankCalls=[];
             const cfg=host.extension_settings['st-epistemic-graph-rag'];
             Object.assign(cfg,{vectorApi:{mode:'openai-compatible',baseUrl:'https://adapter.invalid/v1',
                 model:'test-vector',apiFormat:'openai'}});
@@ -28,6 +29,10 @@ async function check(browser,width) {
                 if (url==='https://adapter.invalid/v1/embeddings') {
                     window.vectorCalls.push(JSON.parse(opts.body).input);
                     return Response.json({data:[{index:0,embedding:[1,2,3]}]});
+                }
+                if (url==='https://adapter.invalid/v1/rerank') {
+                    window.rerankCalls.push({body:JSON.parse(opts.body),key:new Headers(opts.headers).get('Authorization')});
+                    return Response.json({results:[{index:0,relevance_score:0.93},{index:1,relevance_score:0.11}]});
                 }
                 if (url!=='https://adapter.invalid/v1/chat/completions') throw Error('unexpected request');
                 window.calls.push({body:JSON.parse(opts.body),key:new Headers(opts.headers).get('Authorization')});
@@ -61,7 +66,11 @@ async function check(browser,width) {
             }
         };
         await panel.locator('[data-api=analysis] .egm-api-scope').waitFor();
-        assert.equal(await panel.locator('.egm-api-scope:visible').count(),3);
+        assert.equal(await panel.locator('.egm-api-scope:visible').count(),4);
+        assert.deepEqual(
+            await panel.locator('.egm-apis > [data-api]').evaluateAll(nodes => nodes.map(n => n.dataset.api)),
+            ['summary', 'analysis', 'vector', 'rerank']
+        );
         assert.equal(await panel.locator('[data-api=vector] [data-field=thinkingLevel]').count(),0);
         assert.equal(await panel.locator('[data-api=vector] [data-field=twinTailMode]').count(),0);
         await capture('scopes',panel.locator('.egm-apis'));
@@ -102,6 +111,33 @@ async function check(browser,width) {
             ['Bearer mock-review','analyst',3072,undefined,'medium'],
             ['Bearer mock-graph','builder',1024,'low',undefined]
         ]);
+        const rerank=panel.locator('[data-api=rerank]');
+        await act(rerank,'toggleApiCard');
+        assert.deepEqual(
+            await field(rerank,'mode').locator('option').evaluateAll(nodes => nodes.map(o => o.value)),
+            ['rerank-api', 'openai-compatible']
+        );
+        assert.equal(await field(rerank,'mode').inputValue(),'rerank-api');
+        assert.equal(await rerank.locator('[data-state=rerankLlmControls]').isVisible(),false);
+        assert.equal(await rerank.locator('[data-state=apiFormatWrap]').isVisible(),false);
+        await field(rerank,'baseUrl').fill('https://adapter.invalid/v1');
+        await field(rerank,'model').fill('BAAI/bge-reranker-v2-m3');
+        await field(rerank,'apiKey').fill('mock-rerank');
+        await capture('rerank-api',rerank);
+        await act(rerank,'test');
+        await rerank.locator('[data-api-result=rerank]').getByText(/专业精排/).waitFor();
+        const rCalls=await page.evaluate(()=>window.rerankCalls);
+        assert.equal(rCalls.length,1);
+        assert.equal(rCalls[0].key,'Bearer mock-rerank');
+        assert.equal(rCalls[0].body.model,'BAAI/bge-reranker-v2-m3');
+        await save(rerank);
+        await pick(rerank,'mode','openai-compatible');
+        assert.equal(await rerank.locator('[data-state=rerankLlmControls]').isVisible(),true);
+        assert.equal(await rerank.locator('[data-state=apiFormatWrap]').isVisible(),true);
+        await capture('rerank-llm',rerank);
+        await pick(rerank,'mode','rerank-api');
+        assert.equal(await rerank.locator('[data-state=rerankLlmControls]').isVisible(),false);
+        await save(rerank);
         await page.evaluate(()=>{
             window.story.ui.toggleMemoryCenter();
             window.story.ui.openMemoryCenter('settings');
@@ -115,6 +151,10 @@ async function check(browser,width) {
         assert.equal(await field(review,'thinkingLevel').inputValue(),'medium');
         assert.equal(await field(review,'thinkingParam').inputValue(),'reasoning');
         assert.equal(await field(review,'apiKey').inputValue(),'');
+        await act(rerank,'toggleApiCard');
+        assert.equal(await field(rerank,'mode').inputValue(),'rerank-api');
+        assert.equal(await field(rerank,'model').inputValue(),'BAAI/bge-reranker-v2-m3');
+        assert.equal(await field(rerank,'apiKey').inputValue(),'');
         await field(review,'disableThinking').check();
         assert.equal(await review.locator('[data-choice=thinkingLevel]').isVisible(),false);
         await save(review);
@@ -163,6 +203,9 @@ async function check(browser,width) {
         await smart.waitFor();
         assert.ok(await smart.isChecked());
         assert.equal(await deadline.inputValue(),'5');
+        await deadline.fill('45');
+        await deadline.blur();
+        await page.waitForFunction(()=>host.extension_settings['st-epistemic-graph-rag'].llmRerankTimeoutMs===45000);
         await deadline.fill('0.9');
         await deadline.blur();
         await page.waitForFunction(()=>host.extension_settings['st-epistemic-graph-rag'].llmRerankTimeoutMs===900);

@@ -39,6 +39,7 @@ export async function decryptProviderKey(kind, config, vault, passphrase) {
     } catch { throw Error('保险库密码错误、接口地址已变化或密文损坏'); }
 }
 export function sameVaultBinding(a,b) {
-    return a?.mode === 'openai-compatible' && b?.mode === 'openai-compatible' &&
+    const direct = mode => mode === 'openai-compatible' || mode === 'rerank-api';
+    return direct(a?.mode) && a?.mode === b?.mode &&
         a.baseUrl === b.baseUrl && (a.apiFormat || 'auto') === (b.apiFormat || 'auto');
 }

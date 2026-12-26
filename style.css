@@ -1191,6 +1191,19 @@
     gap: 8px 10px;
 }
 
+.egm-api-grid.is-single-col {
+    grid-template-columns: minmax(0, 1fr);
+}
+
+.egm-api-llm-options {
+    display: grid;
+    gap: 8px;
+}
+
+.egm-api-llm-options[hidden] {
+    display: none;
+}
+
 .egm-model-row {
     display: flex;
     align-items: stretch;
