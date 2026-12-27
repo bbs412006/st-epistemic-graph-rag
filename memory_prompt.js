@@ -454,6 +454,21 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         for (const ch of npcChapters) {
             suppItems.push({ line: escapeXmlCloseTags(`- [主观阶段结晶 · ${ch.title}] ${ch.summary}`), priority: 0.72 });
         }
+        if (maxPromptChars >= 512) {
+            const npcRow = filteredByNpc.find(r => r.rec?.npc === npc);
+            const npcActive = Array.isArray(npcRow?.filteredActive) ? npcRow.filteredActive : [];
+            if (npcActive.length) {
+                const sharedFactIds = new Set(sharedEntries.filter(se => se.holders?.has?.(npc)).map(se => se.factId));
+                const sharedEvo = npcActive.find(item => sharedFactIds.has(item.factId) && item.epistemicNote);
+                if (sharedEvo?.epistemicNote) {
+                    suppItems.push({ line: escapeXmlCloseTags(`- [个人认知演变（仅本人视角）] ${sharedEvo.epistemicNote}`), priority: 0.78 });
+                }
+                const doubts = collectOpenEpistemicQuestions(graph, npc, npcActive, sceneCutoff, { maxItems: 1 });
+                if (doubts.length) {
+                    suppItems.push({ line: escapeXmlCloseTags(`- [未解疑问与信息差] ${doubts[0]}`), priority: 0.76 });
+                }
+            }
+        }
         if (suppItems.length) rawPrivateSuppByNpc.set(npc, suppItems);
     }
     const hasAnySceneProfile = rawPrivateSuppByNpc.size > 0;

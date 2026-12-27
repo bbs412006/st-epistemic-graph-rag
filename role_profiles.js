@@ -379,7 +379,7 @@ export function projectProfileChanges(graph, facts, floor, prose, explicit = [],
         const at=prose.indexOf(literal);
         if (at<0 || prose.indexOf(literal,at+1)!==-1 || literal.length>200) continue;
         const start=Math.max(...['。','！','？','\n'].map(s=>prose.lastIndexOf(s,at-1)))+1;
-        const line=prose.slice(start,at+literal.length);
+        const line=prose.slice(start,at+literal.length).replace(/^[”’」』"'）)]+\s*/u,'');
         if (uncertainRoleEvidence(line)) continue;
         const stored=graph.facts.get(fact.id);
         const claim=sheetEvidence(graph,stored||{...fact,messageId:floor},literal,prose);

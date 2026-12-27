@@ -95,8 +95,13 @@ export function rebuildDerivedIndexes(graph) {
     graph.entities = new Map();
     graph.factsByFloor = new Map();
     graph.factsByStateKey = new Map();
+    const isLiveFact = (id) => {
+        if (!id) return false;
+        const f = graph.facts.get(id);
+        return Boolean(f && !graph.isFactSourceDeleted?.(f));
+    };
     for (const fact of graph.facts.values()) {
-        if (fact.supersededBy && !graph.facts.has(fact.supersededBy)) {
+        if (fact.supersededBy && !isLiveFact(fact.supersededBy)) {
             fact.supersededBy = null;
         }
         if (!graph.factsByFloor.has(fact.messageId)) graph.factsByFloor.set(fact.messageId, new Set());
@@ -108,8 +113,25 @@ export function rebuildDerivedIndexes(graph) {
         }
     }
     for (const fact of graph.facts.values()) {
-        if (fact.supersedesFactId && graph.facts.has(fact.supersedesFactId)) {
+        if (fact.supersedesFactId && graph.facts.has(fact.supersedesFactId) && isLiveFact(fact.id)) {
             graph.facts.get(fact.supersedesFactId).supersededBy = fact.id;
+        }
+    }
+    for (const npcEdges of graph.knowledgeEdges.values()) {
+        for (const edge of npcEdges.values()) {
+            if (edge?.mergedInto && !isLiveFact(edge.mergedInto)) {
+                delete edge.mergedInto;
+            }
+        }
+    }
+    if (graph.autoLeakCorrections instanceof Map && graph.autoLeakCorrections.size) {
+        for (const [k, rec] of [...graph.autoLeakCorrections.entries()]) {
+            if (!rec) { graph.autoLeakCorrections.delete(k); continue; }
+            if (rec.kind === 'stale_link' || rec.kind === 'noise_merge') {
+                if (!isLiveFact(rec.factId) || (rec.targetFactId && !isLiveFact(rec.targetFactId))) {
+                    graph.autoLeakCorrections.delete(k);
+                }
+            }
         }
     }
     graph.graphVersion++;

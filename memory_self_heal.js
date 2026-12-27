@@ -20,12 +20,24 @@ const HEAL_STOPWORDS = new Set([
 function tokenizeContent(text, excludeSet = new Set()) {
     const out = new Set();
     if (!text) return out;
-    for (const part of wordSegmenter.segment(String(text).toLowerCase())) {
+    const low = String(text).toLowerCase();
+    for (const part of wordSegmenter.segment(low)) {
         if (!part.isWordLike) continue;
         const seg = part.segment.trim();
         if (seg.length < 2 || seg.length > 16 || /^\d+$/.test(seg)) continue;
         if (HEAL_STOPWORDS.has(seg) || excludeSet.has(seg)) continue;
         out.add(seg);
+    }
+    // Intl.Segmenter often splits domain/fiction Chinese compound words (e.g. 偏殿北门, 旧缆绳, 落锁)
+    // into 1-char segments. Add CJK bigrams per contiguous Han span so Chinese subsumption & stale
+    // detection stay dictionary-independent.
+    for (const m of low.matchAll(/\p{Script=Han}{2,}/gu)) {
+        const span = m[0];
+        for (let i = 0; i <= span.length - 2; i++) {
+            const bi = span.slice(i, i + 2);
+            if (HEAL_STOPWORDS.has(bi) || excludeSet.has(bi)) continue;
+            out.add(bi);
+        }
     }
     return out;
 }

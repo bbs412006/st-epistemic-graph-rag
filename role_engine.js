@@ -72,7 +72,7 @@ export const roleClause = quote => clean(quote).replace(timeLead,'');
 const office=/接任|卸任|辞去|辞任|就任|出任|担任|现任|升任|被任命为|被提拔为/u;
 const outfit=/穿着|身穿|戴着|披着|换上|外套|西装|长袍|衬衫|制服|衣裙|手套|帽子|礼服|靴子|大褂|眼镜|毛衣|短裙|长裙|长裤|衣裳|裙子|长衫|旗袍|披风|斗篷|风衣|夹克|卫衣|牛仔裤|短裤|洋装|寝衣|道袍|劲装|铠甲|襦裙|汉服|校服/u;
 const moodKey=/^(?:情绪|当下情绪|心情|心境|mood|emotion)$/iu;
-const moodPhrase=/(?:情绪低落|心情低落|心情愉悦|心情复杂|怒不可遏|勃然大怒|愤怒|震怒|悲痛|悲伤|焦虑|不安|紧张|戒备|警惕|松了口气|如释重负|欣喜|欢喜|愧疚|羞恼|心事重重|心神不宁|惊魂未定|失魂落魄|疲惫不堪|冷漠|平静|烦躁|委屈|欣慰)/u;
+const moodPhrase=/(?:情绪低落|心情低落|心情愉悦|心情复杂|怒不可遏|勃然大怒|愤怒|震怒|悲痛|悲伤|焦虑|不安|紧张|戒备|警惕|警觉|防备|松了口气|如释重负|欣喜|欢喜|喜悦|愉悦|愧疚|羞恼|心事重重|心神不宁|惊魂未定|失魂落魄|疲惫不堪|冷漠|冷静|镇定|平静|烦躁|委屈|欣慰|慌乱|沮丧|郁闷|得意|嫉妒|吃醋|迟疑|茫然|震惊|惊愕|沉重)/u;
 const nonMoodStatus=/受伤|骨折|扭伤|痊愈|愈合|康复|被囚|关押|通缉|失踪|昏迷|中毒|潜伏|流亡|在逃|停职|被捕|软禁|重伤|闭关/u;
 const whereaboutsKey=/^(?:当前所在|当前所在地|所在地|所在位置|所在地点|行踪|whereabouts)$/iu;
 export function sheetSlot(field,value,quote='',key='') {
@@ -100,7 +100,7 @@ export function characterChange(g,f,floor,prose,raw,npcId='') {
     const at=prose.indexOf(quote);
     if (at<0 || prose.indexOf(quote,at+1)>=0) return;
     const q=roleClause(quote);
-    const before=prose.slice(0,at).split(/[。！？\n]/u).at(-1);
+    const before=prose.slice(0,at).split(/[。！？\n]/u).at(-1).replace(/^[”’」』"'）)]+\s*/u,'');
     const rest=/[。！？\n]$/u.test(quote)?'':prose.slice(at+quote.length).split(/[。！\n]/u)[0];
     const sentence=before+quote+rest;
     if (uncertainRoleEvidence(sentence) ||

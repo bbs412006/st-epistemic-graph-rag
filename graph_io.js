@@ -347,8 +347,10 @@ function prepareImport(payload, graph, incomingShortIds) {
         if (!row) return;
         if (row.factId) row.factId = factId(row.factId);
         if (row.evidenceFactId) row.evidenceFactId = factId(row.evidenceFactId);
+        if (typeof row.mergedInto === 'string' && row.mergedInto) row.mergedInto = factId(row.mergedInto);
         if (Array.isArray(row.keyFactIds)) row.keyFactIds = row.keyFactIds.map(factId);
         if (Array.isArray(row.basisFactIds)) row.basisFactIds = row.basisFactIds.map(factId);
+        if (Array.isArray(row.linkedFactIds)) row.linkedFactIds = row.linkedFactIds.map(factId);
         if (row.sceneId) row.sceneId = eventId(row.sceneId);
         if (row.npcId) row.npcId = personaId(row.npcId);
         if (row.sourceNpc) row.sourceNpc = personaId(row.sourceNpc);
@@ -543,6 +545,7 @@ function sharesCommitmentHistory(a, b) {
     const key = row => JSON.stringify([
         row.floor, row.content, row.status, row.actorId, row.factId, row.condition, row.createdStoryTime, row.changed, row.inform, row.keepStatus,
         row.triggerLocation, row.triggerTime, [...row.triggerItems].sort(),
+        [...(row.prerequisites || [])].sort(), [...(row.dependsOnIds || [])].sort(), [...(row.linkedFactIds || [])].sort(),
         [...row.knowers].sort(), [...row.withNpcs].sort()
     ]);
     for (let i = 0; i < Math.min(a.history.length, b.history.length); i++) {
@@ -553,6 +556,8 @@ function sharesCommitmentHistory(a, b) {
 
 function restoreCommitments(graph, records, warnings, idMap = null) {
     const reserved = new Set(records.map(c => typeof c?.id === 'string' && c.id.trim()));
+    const commitmentIdMap = new Map();
+    const importedIds = [];
     for (const raw of records) {
         if (!raw || typeof raw !== 'object') continue;
         // Stable fallback makes repeated imports of an ID-less file idempotent.
@@ -567,6 +572,7 @@ function restoreCommitments(graph, records, warnings, idMap = null) {
             const local = normalizeCommitment(graph.commitments.get(key));
             return local && !sharesCommitmentHistory(local, incoming);
         });
+        if (rawId !== id) commitmentIdMap.set(rawId, id);
         const previous = normalizeCommitment(graph.commitments.get(id));
         const merged = previous?.history.length >= incoming.history.length ? previous : incoming;
         if (previous) {
@@ -576,7 +582,27 @@ function restoreCommitments(graph, records, warnings, idMap = null) {
         merged.id = id;
         if (rawId !== id && raw.id) merged.externalRef ||= rawId;
         graph.commitments.set(id, merged);
+        importedIds.push(id);
         graph.graphVersion++;
+    }
+    if (commitmentIdMap.size) {
+        const remapDep = dep => commitmentIdMap.get(dep) || dep;
+        for (const cid of importedIds) {
+            const c = graph.commitments.get(cid);
+            if (!c) continue;
+            let dirty = false;
+            if (Array.isArray(c.dependsOnIds) && c.dependsOnIds.some(d => commitmentIdMap.has(d))) {
+                c.dependsOnIds = [...new Set(c.dependsOnIds.map(remapDep))];
+                dirty = true;
+            }
+            for (const row of c.history || []) {
+                if (Array.isArray(row?.dependsOnIds) && row.dependsOnIds.some(d => commitmentIdMap.has(d))) {
+                    row.dependsOnIds = [...new Set(row.dependsOnIds.map(remapDep))];
+                    dirty = true;
+                }
+            }
+            if (dirty) graph.commitments.set(cid, normalizeCommitment(c));
+        }
     }
 }
 

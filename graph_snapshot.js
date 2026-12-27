@@ -224,7 +224,16 @@ export function deserialize(graph, data) {
     const legacyUnscopedCandidates = [];
     if (Array.isArray(data.learnedAliases)) {
         for (const row of data.learnedAliases.slice(0, 128)) {
-            if (!Array.isArray(row) || typeof row[0] !== 'string' || !row[1] || typeof row[1] !== 'object') continue;
+            if (!Array.isArray(row) || typeof row[0] !== 'string') continue;
+            if (typeof row[1] === 'string') {
+                const term = row[0].trim().slice(0, 24);
+                const canonical = row[1].trim().slice(0, 32);
+                if (term.length >= 2 && canonical.length >= 2) {
+                    legacyUnscopedCandidates.push({ term, canonical, count: 1, floor: 0, lastFloor: 0 });
+                }
+                continue;
+            }
+            if (!row[1] || typeof row[1] !== 'object') continue;
             const term = typeof row[1].term === 'string' ? row[1].term.trim().slice(0, 24) : '';
             const canonical = typeof row[1].canonical === 'string' ? row[1].canonical.trim().slice(0, 32) : '';
             if (term.length < 2 || canonical.length < 2) continue;

@@ -10,6 +10,8 @@ import { addEvidence, cloneEvidence } from './knowledge_history.js';
 import { mapReceipts, updateReceipts } from './recall_counts.js';
 import { updateAllBeliefs } from './perspective_beliefs.js';
 import { reservedPersonaId, resolvePersonaId } from './persona_identity.js';
+import { aliasKey } from './recall_feedback.js';
+import { leakPairKey } from './leak_review.js';
 
 
 export function getAliasOwners(graph, nameOrAlias) {
@@ -637,6 +639,40 @@ export function mergeNpcs(graph, sourceNpcId, targetNpcId, { keepSourceAsAlias =
             if (pid === srcId) graph.personaFloors.set(fl, dstId);
         }
     }
+    if (graph.learnedAliases instanceof Map && graph.learnedAliases.size) {
+        for (const [k, entry] of [...graph.learnedAliases.entries()]) {
+            if (entry?.npcId !== srcId) continue;
+            graph.learnedAliases.delete(k);
+            const term = entry.term || entry.alias || k.split('\x00').slice(1).join('\x00');
+            if (!term) continue;
+            const nextKey = aliasKey(dstId, term);
+            const existing = graph.learnedAliases.get(nextKey);
+            if (!existing || ((entry.floor ?? Infinity) < (existing.floor ?? Infinity))) {
+                graph.learnedAliases.set(nextKey, { ...entry, npcId: dstId, term });
+            }
+        }
+    }
+    if (graph.autoLeakCorrections instanceof Map && graph.autoLeakCorrections.size) {
+        for (const [k, rec] of [...graph.autoLeakCorrections.entries()]) {
+            if (!rec) continue;
+            const remappedEdges = Array.isArray(rec.restorableEdges)
+                ? rec.restorableEdges.map(item => item ? ({
+                    ...item,
+                    npcId: item.npcId === srcId ? dstId : item.npcId,
+                    edge: item.edge?.sourceNpc === srcId ? { ...item.edge, sourceNpc: dstId } : item.edge
+                }) : item)
+                : [];
+            if (rec.npcId === srcId) {
+                graph.autoLeakCorrections.delete(k);
+                const nextKey = leakPairKey(dstId, rec.factId);
+                if (!graph.autoLeakCorrections.has(nextKey)) {
+                    graph.autoLeakCorrections.set(nextKey, { ...rec, npcId: dstId, restorableEdges: remappedEdges });
+                }
+            } else if (remappedEdges.some((item, idx) => item !== rec.restorableEdges?.[idx])) {
+                rec.restorableEdges = remappedEdges;
+            }
+        }
+    }
     graph.npcs.delete(srcId);
     graph.rebuildDerivedIndexes();
     return {
@@ -731,6 +767,16 @@ export function excludeNpcRecord(graph, record) {
     }
     for (const npcId of [...graph.knowledgeEdges.keys()]) {
         if (isSelectedNpc(npcId, null)) graph.knowledgeEdges.delete(npcId);
+    }
+    if (graph.learnedAliases instanceof Map && graph.learnedAliases.size) {
+        for (const [k, entry] of [...graph.learnedAliases.entries()]) {
+            if (entry?.npcId && isSelectedNpc(entry.npcId, null)) graph.learnedAliases.delete(k);
+        }
+    }
+    if (graph.autoLeakCorrections instanceof Map && graph.autoLeakCorrections.size) {
+        for (const [k, rec] of [...graph.autoLeakCorrections.entries()]) {
+            if (rec?.npcId && isSelectedNpc(rec.npcId, null)) graph.autoLeakCorrections.delete(k);
+        }
     }
     const keepPerson = id=>isSelectedNpc(id,null) ? null : id;
     for (const [cid,cmt] of graph.commitments) {

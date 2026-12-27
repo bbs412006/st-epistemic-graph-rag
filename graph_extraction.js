@@ -522,6 +522,9 @@ async function _geCommitSilentExtractResult({
             job.partial=true;
             recordSilentFailure(state.source,'分片提取不完整',turnDiagnostics(job,'分片提取不完整'),job,job.partError);
         }
+        if (!parsed.incompleteExtraction && ok !== 'duplicate' && !patching && messageIndex >= 30 && graph.facts.size >= 60 && typeof graph.compactTransientMemories === 'function') {
+            graph.compactTransientMemories({ currentFloor: messageIndex, minAgeFloors: 24, minFactsThreshold: 60, maxCompactPerRun: 8 });
+        }
         job.stage = 'save';
         if (!await persistCurrentGraph(chatId)) {
             report.saved=false;
@@ -998,6 +1001,9 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
         const event = realtimeEventAt(targetGraph, messageId);
         if (event && !event.partialDelta && !event.sourceDeleted && (!event.metadataOnly || event.noNewFacts)) {
             inspectRealtimeResult(targetGraph, event, messageText, options.report);
+            if (!event.reviewPending && messageId >= 30 && targetGraph.facts.size >= 60 && typeof targetGraph.compactTransientMemories === 'function') {
+                targetGraph.compactTransientMemories({ currentFloor: messageId, minAgeFloors: 24, minFactsThreshold: 60, maxCompactPerRun: 8 });
+            }
         }
     }
     return updated;

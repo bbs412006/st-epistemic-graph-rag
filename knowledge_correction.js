@@ -29,7 +29,9 @@ export function removeFact(graph, factId) {
     }
     if (graph.autoLeakCorrections instanceof Map) {
         for (const [k, rec] of [...graph.autoLeakCorrections.entries()]) {
-            if (rec?.factId === fact.id) graph.autoLeakCorrections.delete(k);
+            if (rec?.factId === fact.id || rec?.targetFactId === fact.id) {
+                graph.autoLeakCorrections.delete(k);
+            }
         }
     }
     graph.pruneRecallLog({ factIds: new Set([fact.id]) });

@@ -320,7 +320,9 @@ function fieldsFor(change, resolve) {
     return {
         content:text(change.content), withNpcs:resolve(change.withNpcs),
         triggerLocation:text(change.triggerLocation), triggerTime:text(change.triggerTime),
-        condition:text(change.condition), triggerItems:unique(array(change.triggerItems).map(text))
+        condition:text(change.condition), triggerItems:unique(array(change.triggerItems).map(text)),
+        prerequisites:unique(array(change.prerequisites).map(s => text(s).slice(0, 80)).filter(Boolean)).slice(0, 6),
+        dependsOnIds:unique(array(change.dependsOnIds).map(s => text(s).slice(0, 120)).filter(Boolean)).slice(0, 4)
     };
 }
 
@@ -414,7 +416,13 @@ export function applyCommitmentChanges(graph, changes, {
                 for (const key of ['triggerTime','triggerLocation','condition']) {
                     if (!quote.includes(fields[key])) fields[key] = '';
                 }
+                fields.prerequisites = fields.prerequisites.filter(p => quote.includes(p) || sharedSubject({ content: p }, quote, omit));
             }
+            const visibleOwners = unique([...knowers, ...(actorId ? [actorId] : [])]);
+            fields.dependsOnIds = fields.dependsOnIds.filter(depId => {
+                const dep = rows.find(r => r.id === depId);
+                return Boolean(dep && visibleOwners.some(o => dep.knowers?.includes(o)));
+            });
             if (rows.some(c => {
                 if (!live(c) && c.createdAtMsg !== floor) return false;
                 // A second extraction may replay the same add after another
