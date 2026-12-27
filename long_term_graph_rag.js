@@ -18,12 +18,17 @@ import {identityLinks, identityTimeline, isDisguise, recordIntroductions} from '
 import * as worldVisibility from './world_visibility.js';
 import { applyStoryProfiles, repairStoryRoles } from './story_roles.js';
 import { characterActivity } from './character_activity.js';
-import { characterProfile } from './character_sheet.js';
+import * as leakReview from './leak_review.js';
+import * as memorySelfHeal from './memory_self_heal.js';
+import * as memoryTiers from './memory_tiers.js';
+import { summarizeEpistemicArc } from './epistemic_evolution.js';
+import { characterContinuityState, characterProfile } from './character_sheet.js';
 import * as roleProfiles from './role_profiles.js';
 import * as factEditor from './fact_editor.js';
 import * as stateHistory from './state_history.js';
 import * as roleRelations from './role_relations.js';
 import * as commitmentLedger from './commitment_ledger.js';
+import { evaluateCommitmentCausality } from './commitment_causal.js';
 import * as memoryLearning from './memory_learning.js';
 import * as sceneVisibility from './scene_visibility.js';
 import * as branchRecovery from './branch_recovery.js';
@@ -66,7 +71,8 @@ export class LongTermEpistemicGraph {
         this.swipeBranches = new Map();    // Map<floorIndex, Map<swipeId, Snapshot>> (最多保留最近 3 个楼层)
         this.verifiedRecalls = new Map();  // request ID -> selected reply floor and authorized NPC/fact pairs
         this.judgeFeedback = new Map();    // Branch-bound, applied verdicts travel with the edge weights.
-        this.learnedAliases = new Map();   // termLower -> { term, canonical, count, floor }
+        this.learnedAliases = new Map();   // aliasKey(npcId, term) -> { npcId, term, canonical, count, floor, lastFloor }
+        this.autoLeakCorrections = new Map(); // leakPairKey(npcId, factId) -> reversible auto-revocation record
         this.recallLog = new Map();        // Map<floorIndex, Map<npcId, Set<factId>>> (按楼层索引的记忆提及记录)
         this.graphVersion = 0;             // 图谱变更版本号（用于派生事件段缓存失效）
         this._episodeCache = new Map();    // npcId -> { cacheKey, episodes }
@@ -342,6 +348,7 @@ export class LongTermEpistemicGraph {
     // NPC profile projection, lore/author precedence and reversible field history.
     getNpcProfile(npcId) { return roleProfiles.getNpcProfile(this, npcId); }
     getStructuredNpcProfile(npcId,floor=Infinity) { return characterProfile(this,npcId,floor); }
+    getCharacterContinuity(npcId, floor=Infinity) { return characterContinuityState(this, npcId, floor); }
     getNpcActivity(npcId, floor=Infinity) { return characterActivity(this,npcId,floor); }
     getNpcProfileHistory(npcId) { return roleProfiles.getNpcProfileHistory(this, npcId); }
 
@@ -471,6 +478,10 @@ export class LongTermEpistemicGraph {
     resolveCommitment(...args) { return commitmentLedger.resolveCommitment(this, ...args); }
     listCommitments(...args) { return commitmentLedger.listCommitments(this, ...args); }
     getProactiveCommitmentsForNpc(...args) { return commitmentLedger.getProactiveCommitmentsForNpc(this, ...args); }
+    evaluateCommitmentCausality(commitmentId, npcId, atFloor = Infinity) {
+        const c = this.commitments.get(commitmentId);
+        return c ? evaluateCommitmentCausality(this, c, npcId, atFloor) : null;
+    }
     _isSupersededForViewer(fact, npc, atFloor) { return commitmentLedger._isSupersededForViewer(this, fact, npc, atFloor); }
     _commitmentHint(...args) { return commitmentLedger._commitmentHint(this, ...args); }
     recordCommitmentReminders(floor, sent) { return commitmentLedger.recordCommitmentReminders(this, floor, sent); }
@@ -504,7 +515,55 @@ export class LongTermEpistemicGraph {
     applyJudgeFeedback(...args) { return memoryLearning.applyJudgeFeedback(this, ...args); }
     clearEdgeFeedback(npcId, factId) { return memoryLearning.clearEdgeFeedback(this, npcId, factId); }
     dismissEdgeLeakFlag(npcId, factId) { return memoryLearning.dismissEdgeLeakFlag(this, npcId, factId); }
-    removeLearnedAlias(term) { return memoryLearning.removeLearnedAlias(this, term); }
+    reviewFlaggedLeaks(targets, options = {}) { return leakReview.reviewFlaggedLeaks(this, targets, options); }
+    autoHealStaleMemories(targets, options = {}) { return memorySelfHeal.autoHealStaleMemories(this, targets, options); }
+    autoHealNoiseDuplicates(targets, options = {}) { return memorySelfHeal.autoHealNoiseDuplicates(this, targets, options); }
+    diagnoseMissedRecall(entry, replyText = '') { return memorySelfHeal.diagnoseMissedRecall(this, entry, replyText); }
+    getEpistemicEvolution(npcId, factId, maxFloor = Infinity) { return summarizeEpistemicArc(this, npcId, factId, maxFloor); }
+    classifyMemoryTier(factOrId, edge = null, options = {}) {
+        const fact = typeof factOrId === 'string' ? this.resolveFactRef(factOrId) : factOrId;
+        return memoryTiers.classifyMemoryTier(this, fact, edge, options);
+    }
+    compactTransientMemories(options = {}) { return memoryTiers.compactTransientMemories(this, options); }
+    restoreCompactedMemory(factId) { return memoryTiers.restoreCompactedMemory(this, factId); }
+    restoreAllCompactedMemories() { return memoryTiers.restoreAllCompactedMemories(this); }
+    setFactMemoryTier(factId, tier) { return memoryTiers.setFactMemoryTier(this, factId, tier); }
+    listCompactedMemories(npcId = '') { return memoryTiers.listCompactedMemories(this, npcId); }
+    undoAutoLeakCorrection(npcId, factId) { return leakReview.undoAutoLeakCorrection(this, npcId, factId); }
+    confirmAutoLeakCorrection(npcId, factId) { return leakReview.confirmAutoLeakCorrection(this, npcId, factId); }
+    listAutoLeakCorrections(npcId = '') {
+        if (!(this.autoLeakCorrections instanceof Map) || !this.autoLeakCorrections.size) return [];
+        const resolved = npcId ? (this.npcs.has(npcId) ? npcId : this.resolveNpcId(npcId)) : '';
+        return Array.from(this.autoLeakCorrections.values())
+            .filter(r => r && (!resolved || r.npcId === resolved))
+            .sort((a, b) => (b.ts - a.ts))
+            .map(r => ({
+                id: r.id,
+                kind: r.kind || 'leak',
+                npcId: r.npcId,
+                factId: r.factId,
+                ...(r.targetFactId ? { targetFactId: r.targetFactId } : {}),
+                ...(r.targetShortId ? { targetShortId: r.targetShortId } : {}),
+                shortId: r.shortId,
+                content: r.content,
+                factFloor: r.factFloor,
+                flagFloor: r.flagFloor,
+                reason: r.reason,
+                reviewReason: r.reviewReason,
+                logId: r.logId || '',
+                ts: r.ts,
+                cascadedCount: r.cascadedCount || 0
+            }));
+    }
+    removeLearnedAlias(term, npcId = '') { return memoryLearning.removeLearnedAlias(this, term, npcId); }
+    getLearnedAliasesForNpc(npcId, atFloor = Infinity) {
+        const resolved = this.npcs.has(npcId) ? npcId : this.resolveNpcId(npcId);
+        if (!resolved || !(this.learnedAliases instanceof Map)) return [];
+        const cutoff = Number.isFinite(atFloor) ? atFloor : Infinity;
+        return Array.from(this.learnedAliases.values())
+            .filter(a => a && !a.legacyUnscoped && a.npcId === resolved && Number.isInteger(a.floor) && a.floor <= cutoff)
+            .map(a => ({ ...a }));
+    }
     getNpcChapters(npcId) { return memoryLearning.getNpcChapters(this, npcId); }
     upsertNpcChapter(...args) { return memoryLearning.upsertNpcChapter(this, ...args); }
     deleteNpcChapter(npcId, chapterId) { return memoryLearning.deleteNpcChapter(this, npcId, chapterId); }

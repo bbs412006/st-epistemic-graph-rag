@@ -555,6 +555,8 @@ export const wandActions = {
                 distortedContent: edge.distortedContent || null,
                 isSecret: Boolean(fact.isSecret),
                 isCore: Boolean(fact.isCore),
+                memoryTier: typeof graph.classifyMemoryTier === 'function' ? graph.classifyMemoryTier(fact, edge) : (fact.isCore ? 'core' : 'episodic'),
+                compacted: fact.compacted && typeof fact.compacted === 'object' ? { ...fact.compacted } : null,
                 entities: Array.isArray(fact.entities) ? [...fact.entities] : [],
                 keywords: Array.isArray(fact.keywords) ? [...fact.keywords] : [],
                 sourceType: edge.sourceType,
@@ -570,16 +572,26 @@ export const wandActions = {
             });
         }
         const leakAlerts = items
-            .filter(it => it.leakFlag && !['forgotten', 'revoked', 'invalid'].includes(it.status))
+            .filter(it => it.leakFlag && (!it.leakFlag.status || it.leakFlag.status === 'quarantined') && !['forgotten', 'revoked', 'invalid'].includes(it.status))
             .map(it => ({
                 factId: it.factId,
                 shortId: it.shortId,
                 messageId: it.messageId,
                 content: it.distortedContent || it.content || '',
                 floor: it.leakFlag.floor,
+                status: it.leakFlag.status || 'quarantined',
                 reason: it.leakFlag.reason || '裁判标记越界知识',
+                reviewStatus: it.leakFlag.reviewStatus || '',
+                reviewReason: it.leakFlag.reviewReason || '',
                 logId: it.leakFlag.logId || ''
             }));
+        const autoLeakCorrections = typeof graph.listAutoLeakCorrections === 'function'
+            ? graph.listAutoLeakCorrections(resolved)
+            : [];
+        const npcLearnedAliases = typeof graph.getLearnedAliasesForNpc === 'function'
+            ? graph.getLearnedAliasesForNpc(resolved)
+            : [];
+        const compactedCount = items.filter(it => Boolean(it.compacted)).length;
         // The list applies its own ordering after filtering. Only the full
         // inspector needs a count of secrets outside this person's evidence.
         let unauthorizedSecretCount;
@@ -616,12 +628,16 @@ export const wandActions = {
             aliasCandidates: aliasInfo.aliasCandidates,
             abilities: npcObj?.abilities || [],
             profile: typeof graph.getNpcProfile === 'function' ? graph.getNpcProfile(resolved) : null,
+            continuity: typeof graph.getCharacterContinuity === 'function' ? graph.getCharacterContinuity(resolved, Math.max(0, (getContext()?.chat?.length || 0) - 1)) : null,
             relations: currentRelations(graph,resolved),
             threads: listNpcThreads(graph,resolved,Math.max(0,(getContext()?.chat?.length || 0)-1)),
             commitments: typeof graph.listCommitments === 'function' ? graph.listCommitments({ npcId: resolved }) : [],
             chapters: typeof graph.getNpcChapters === 'function' ? graph.getNpcChapters(resolved) : [],
             items,
             leakAlerts,
+            autoLeakCorrections,
+            learnedAliases: npcLearnedAliases,
+            compactedCount,
             ...(emptyReason && {emptyReason}),
             ...(!forMemoryList && { unauthorizedSecretCount })
         };
@@ -736,11 +752,98 @@ export const wandActions = {
             return ok;
         });
     },
-    async removeLearnedAlias(term) {
+    async removeLearnedAlias(term, npcId = '') {
         const chatId = currentChatId();
         if (!term || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
         return enqueueGraphWrite(chatId, async () => {
-            const ok = graph.removeLearnedAlias(term);
+            const ok = graph.removeLearnedAlias(term, npcId);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                uiHooks.updateStatus();
+            }
+            return ok;
+        });
+    },
+    async undoAutoLeakCorrection(npcId, factId) {
+        const chatId = currentChatId();
+        if (!npcId || !factId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return { ok: false, restoredCount: 0 };
+        return enqueueGraphWrite(chatId, async () => {
+            const res = graph.undoAutoLeakCorrection(npcId, factId);
+            if (res?.ok) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'leak_review_undo',
+                    floor: Number.isInteger(res.record?.factFloor) ? res.record.factFloor : null,
+                    title: `撤销越界自动纠正 · ${res.record?.shortId || factId}`,
+                    summary: `已还原「${npcId}」等共 ${res.restoredCount} 条记忆授权，后续同轮评分不再重复撤销`,
+                    stats: { npcId, factId, restoredCount: res.restoredCount }
+                });
+                uiHooks.updateStatus();
+            }
+            return res || { ok: false, restoredCount: 0 };
+        });
+    },
+    async confirmAutoLeakCorrection(npcId, factId) {
+        const chatId = currentChatId();
+        if (!npcId || !factId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.confirmAutoLeakCorrection(npcId, factId);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                uiHooks.updateStatus();
+            }
+            return ok;
+        });
+    },
+    async compactLowValueMemories(options = {}) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return { compacted: 0, changed: false };
+        return enqueueGraphWrite(chatId, async () => {
+            const maxFloor = Math.max(0, (getContext()?.chat?.length || 0) - 1);
+            const res = graph.compactTransientMemories({ currentFloor: maxFloor, ...options });
+            if (res?.changed) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'memory_compact',
+                    floor: maxFloor,
+                    title: '长期记忆可逆精简',
+                    summary: `已将 ${res.compacted} 条老化低价值临时记忆移出常规召回（原记录完整保留，可随时一键恢复）`,
+                    stats: { compacted: res.compacted, checked: res.checked }
+                });
+                uiHooks.updateStatus();
+            }
+            return res || { compacted: 0, changed: false };
+        });
+    },
+    async restoreCompactedFact(factId) {
+        const chatId = currentChatId();
+        if (!factId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.restoreCompactedMemory(factId);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                uiHooks.updateStatus();
+            }
+            return ok;
+        });
+    },
+    async restoreAllCompactedFacts() {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return 0;
+        return enqueueGraphWrite(chatId, async () => {
+            const count = graph.restoreAllCompactedMemories();
+            if (count > 0) {
+                await persistCurrentGraph(chatId);
+                uiHooks.updateStatus();
+            }
+            return count;
+        });
+    },
+    async setFactMemoryTier(factId, tier) {
+        const chatId = currentChatId();
+        if (!factId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.setFactMemoryTier(factId, tier);
             if (ok) {
                 await persistCurrentGraph(chatId);
                 uiHooks.updateStatus();
@@ -961,8 +1064,13 @@ export const wandActions = {
     inspectNpcDetails(npcId) {
         const ctx=getContext();
         if (!ctx?.chatId || ctx.chatId!==storeState.activeGraphChatId || !graph.npcs.has(npcId)) return null;
-        const floor=(ctx.chat?.length || 0)-1;
-        return graph.getStructuredNpcProfile(npcId,floor);
+        const floor=Math.max(0,(ctx.chat?.length || 0)-1);
+        const structured = graph.getStructuredNpcProfile(npcId,floor);
+        if (!structured) return null;
+        return {
+            ...structured,
+            continuity: typeof graph.getCharacterContinuity === 'function' ? graph.getCharacterContinuity(npcId, floor) : null
+        };
     },
     inspectNpcProfileHistory(npcId) {
         const ctx = getContext();
@@ -1822,6 +1930,7 @@ export const wandActions = {
         let learnedTriggerTotal = 0;
         let avoidTriggerTotal = 0;
         let leakAlertCount = 0;
+        let autoLeakCorrectionCount = 0;
         let learnedAliases = [];
         if (cid === storeState.activeGraphChatId && graph?.knowledgeEdges) {
             for (const edges of graph.knowledgeEdges.values()) {
@@ -1829,13 +1938,14 @@ export const wandActions = {
                     if (!edge || edge.forgotten) continue;
                     if (Array.isArray(edge.learnedTriggers)) learnedTriggerTotal += edge.learnedTriggers.length;
                     if (Array.isArray(edge.negativeTriggers)) avoidTriggerTotal += edge.negativeTriggers.length;
-                    if (edge.leakFlag) leakAlertCount++;
+                    if (edge.leakFlag && (!edge.leakFlag.status || edge.leakFlag.status === 'quarantined')) leakAlertCount++;
                 }
             }
+            autoLeakCorrectionCount = graph.autoLeakCorrections instanceof Map ? graph.autoLeakCorrections.size : 0;
             if (graph.learnedAliases instanceof Map && graph.learnedAliases.size > 0) {
                 learnedAliases = Array.from(graph.learnedAliases.values())
-                    .sort((a, b) => (b.count - a.count) || (b.floor - a.floor))
-                    .slice(0, 24)
+                    .sort((a, b) => (Number(Boolean(a.legacyUnscoped)) - Number(Boolean(b.legacyUnscoped))) || (b.count - a.count) || (b.floor - a.floor))
+                    .slice(0, 32)
                     .map(a => ({ ...a }));
             }
         }
@@ -1894,6 +2004,7 @@ export const wandActions = {
                 learnedAliasCount: learnedAliases.length,
                 learnedAliases,
                 leakAlertCount,
+                autoLeakCorrectionCount,
                 hitRate,
                 noiseRate,
                 tuningTips

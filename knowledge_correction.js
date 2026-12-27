@@ -27,6 +27,11 @@ export function removeFact(graph, factId) {
     for (const npcEdges of graph.knowledgeEdges.values()) {
         npcEdges.delete(fact.id);
     }
+    if (graph.autoLeakCorrections instanceof Map) {
+        for (const [k, rec] of [...graph.autoLeakCorrections.entries()]) {
+            if (rec?.factId === fact.id) graph.autoLeakCorrections.delete(k);
+        }
+    }
     graph.pruneRecallLog({ factIds: new Set([fact.id]) });
     graph.removeCommitmentEvidence(v=>v.factId===fact.id);
     graph.pruneRelationFactIds?.(new Set([fact.id]));

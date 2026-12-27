@@ -1,5 +1,6 @@
 // Read-only, per-observer continuity. Never merge NPC IDs, grants or the
 // speaker's vector query just because the author knows somebody's identity.
+import { effectiveProfileProjection } from './character_sheet.js';
 import { identityLinks, isDisguise } from './character_identity.js';
 import { atLabelBoundary, containsLabel } from './recall_paths.js';
 
@@ -69,12 +70,25 @@ export function profileForSpeaker(graph, npc, floor) {
     if (!isDisguise(npc)) return graph.formatNpcProfileText(npc,{includePrivate:true,maxFloor:floor});
     // A mask is its own stage identity. A profession or personal secret on an
     // old imported mask card may itself disclose the person behind the mask.
-    const {appearance} = graph.getNpcProfileAtFloor(npc,floor);
-    if (!appearance || /真实|其实|原来|身份|就是|竟是|真名|假名|化名|伪装|假扮|自称|名叫|冒充/u.test(appearance)) return {};
-    for (const name of graph.npcs.keys()) {
-        if (name!==npc && containsLabel(appearance,name)) return {};
+    const safeLook = text => {
+        if (!text || /真实|其实|原来|身份|就是|竟是|真名|假名|化名|伪装|假扮|自称|名叫|冒充/u.test(text)) return '';
+        for (const name of graph.npcs.keys()) {
+            if (name !== npc && containsLabel(text, name)) return '';
+        }
+        return text;
+    };
+    const { appearance, outfit } = effectiveProfileProjection(graph, npc, floor);
+    const look = safeLook(appearance);
+    const worn = safeLook(outfit);
+    const parts = [];
+    if (look && worn && look !== worn) {
+        parts.push('固有外貌：' + look, '当前穿戴：' + worn);
+    } else if (look) {
+        parts.push('外貌：' + look);
+    } else if (worn) {
+        parts.push('当前穿戴：' + worn);
     }
-    return { publicText:'外显：' + appearance, privateText:'' };
+    return parts.length ? { publicText: parts.join(' ｜ '), privateText: '' } : {};
 }
 
 function reunionPartners(graph, observer, floor, turn, present) {

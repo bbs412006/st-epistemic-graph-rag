@@ -203,10 +203,14 @@ export function normalizeAiEval(raw = null, fallbackNow = Date.now()) {
         }).filter(m => m.factId)
         : [];
     const aliasHints = Array.isArray(raw.aliasHints)
-        ? raw.aliasHints.slice(0, 4).map(a => ({
-            term: clipText(String(a?.term || '').trim(), 24),
-            canonical: clipText(String(a?.canonical || '').trim(), 32)
-        })).filter(a => a.term.length >= 2 && a.canonical.length >= 2 && a.term.toLowerCase() !== a.canonical.toLowerCase())
+        ? raw.aliasHints.slice(0, 4).map(a => {
+            const npcId = clipText(String(a?.npcId || '').trim(), 40);
+            return {
+                term: clipText(String(a?.term || '').trim(), 24),
+                canonical: clipText(String(a?.canonical || '').trim(), 32),
+                ...(npcId ? { npcId } : {})
+            };
+        }).filter(a => a.term.length >= 2 && a.canonical.length >= 2 && a.term.toLowerCase() !== a.canonical.toLowerCase())
         : [];
     return {
         status: 'done',

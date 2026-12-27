@@ -4,13 +4,14 @@ import {repairStateLinks} from './role_engine.js';
 import { cloneEvidence } from './knowledge_history.js';
 import { copyBeliefs } from './perspective_beliefs.js';
 import { mergePersonas, serializePersonas } from './persona_identity.js';
-import { feedbackSnapshot, readContribution } from './recall_feedback.js';
+import { aliasKey, feedbackSnapshot, readContribution, replayAliases } from './recall_feedback.js';
 import { receiptSnapshot, recordVerifiedRecalls } from './recall_counts.js';
 import { cloneNpcProfile, createNullDict } from './graph_primitives.js';
 import { readRelation } from './relation_history.js';
 import { narratorFields } from './narrator_memory.js';
 import { normalizeCommitment } from './commitment_history.js';
 import { readPersonaEdge } from './persona_knowledge.js';
+import { serializeAutoLeakCorrections, deserializeAutoLeakCorrections } from './leak_review.js';
 
 
 export function serialize(graph, { binaryEmbeddings = false, includeEmbeddings = true, vectorUpdates } = {}) {
@@ -62,6 +63,7 @@ export function serialize(graph, { binaryEmbeddings = false, includeEmbeddings =
         ...(graph.judgeFeedback.size && {judgeFeedback:Array.from(graph.judgeFeedback, ([key, state]) =>
             [key, {marks:{...state.marks}, missedKeys:[...(state.missedKeys||[])], ...readContribution(state)}])}),
         ...(graph.learnedAliases?.size && {learnedAliases:Array.from(graph.learnedAliases.entries()).map(([k, v]) => [k, { ...v }])}),
+        ...(graph.autoLeakCorrections?.size && {autoLeakCorrections:serializeAutoLeakCorrections(graph)}),
         ...(graph.recallLog.size ? {
             recallLog: Array.from(graph.recallLog.entries()).map(([floor, npcMap]) => [
                 floor,
@@ -219,21 +221,60 @@ export function deserialize(graph, data) {
         }
     }
     graph.learnedAliases = new Map();
+    const legacyUnscopedCandidates = [];
     if (Array.isArray(data.learnedAliases)) {
-        for (const row of data.learnedAliases.slice(0, 64)) {
+        for (const row of data.learnedAliases.slice(0, 128)) {
             if (!Array.isArray(row) || typeof row[0] !== 'string' || !row[1] || typeof row[1] !== 'object') continue;
             const term = typeof row[1].term === 'string' ? row[1].term.trim().slice(0, 24) : '';
             const canonical = typeof row[1].canonical === 'string' ? row[1].canonical.trim().slice(0, 32) : '';
             if (term.length < 2 || canonical.length < 2) continue;
-            graph.learnedAliases.set(term.toLowerCase(), {
-                term,
-                canonical,
-                count: Math.max(1, Number(row[1].count) || 1),
-                floor: Number.isInteger(row[1].floor) ? row[1].floor : 0,
-                ...(row[1].manual ? { manual: true } : {})
-            });
+            const rawNpc = typeof row[1].npcId === 'string' ? row[1].npcId.trim().slice(0, 64) : '';
+            const resolvedNpc = rawNpc ? (graph.npcs.has(rawNpc) ? rawNpc : graph.resolveNpcId(rawNpc)) : '';
+            const validNpc = resolvedNpc && graph.npcs.has(resolvedNpc) ? resolvedNpc : '';
+            const floor = Number.isInteger(row[1].floor) ? row[1].floor : 0;
+            const lastFloor = Number.isInteger(row[1].lastFloor) ? row[1].lastFloor : floor;
+            const count = Math.max(1, Number(row[1].count) || 1);
+            if (validNpc && !row[1].legacyUnscoped) {
+                graph.learnedAliases.set(aliasKey(validNpc, term), {
+                    npcId: validNpc,
+                    term,
+                    canonical,
+                    count,
+                    floor,
+                    lastFloor,
+                    ...(row[1].manual ? { manual: true } : {}),
+                    ...(row[1].direct ? { direct: true } : {})
+                });
+            } else {
+                legacyUnscopedCandidates.push({ term, canonical, count, floor, lastFloor, ...(row[1].manual ? { manual: true } : {}) });
+            }
         }
     }
+    if (graph.judgeFeedback.size > 0) {
+        // Recover unambiguous single-speaker legacy aliases from judgeFeedback contributions.
+        const manualPreserved = new Map();
+        for (const [k, v] of graph.learnedAliases) {
+            if (v?.npcId && !v.manual) manualPreserved.set(k, v);
+        }
+        replayAliases(graph);
+        for (const [k, v] of manualPreserved) {
+            if (!graph.learnedAliases.has(k)) graph.learnedAliases.set(k, v);
+        }
+    }
+    if (legacyUnscopedCandidates.length) {
+        const recoveredTerms = new Set(
+            Array.from(graph.learnedAliases.values())
+                .filter(v => v?.npcId && !v.legacyUnscoped)
+                .map(v => v.term.toLowerCase())
+        );
+        for (const leg of legacyUnscopedCandidates) {
+            const low = leg.term.toLowerCase();
+            if (recoveredTerms.has(low)) continue;
+            // Cannot safely attribute to one NPC: retain visibly for manual cleanup but never activate in recall.
+            graph.learnedAliases.set(low, { ...leg, npcId: '', legacyUnscoped: true });
+        }
+    }
+    graph.autoLeakCorrections = deserializeAutoLeakCorrections(data.autoLeakCorrections);
     graph.recallLog = new Map();
     if (Array.isArray(data.recallLog)) {
         for (const [floorRaw, npcArr] of data.recallLog) {

@@ -2,7 +2,9 @@
 import {aliasSnapshot, updateAliasSources} from './alias_sources.js';
 import { retractProfileSources } from './role_profiles.js';
 import { addEvidence, cloneEvidence, removeEvidence, shiftEvidence } from './knowledge_history.js';
-import { feedbackSnapshot, removeFeedback, restoreFeedback } from './recall_feedback.js';
+import { feedbackSnapshot, removeFeedback, restoreFeedback, shiftAliasesAfterFloorDeletion } from './recall_feedback.js';
+import { rollbackAutoLeakCorrectionsAtFloor, shiftAutoLeakCorrectionsAfterDelete, truncateAutoLeakCorrectionsFromFloor } from './leak_review.js';
+import { rollbackCompactedAtFloor, shiftCompactedAfterDelete, truncateCompactedFromFloor } from './memory_tiers.js';
 import { hasOwn } from './graph_primitives.js';
 import { readRelation } from './relation_history.js';
 import { copyBeliefs, updateAllBeliefs } from './perspective_beliefs.js';
@@ -169,7 +171,11 @@ export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, 
     graph.recallLog.delete(floorIndex);
     // A continued reply can rebuild all earlier segments on this floor.
     // Temporarily detach their receipts before pruning the old facts.
-    if (!keepVerifiedRecalls) removeFeedback(graph,r=>r.floor===floorIndex);
+    if (!keepVerifiedRecalls) {
+        removeFeedback(graph,r=>r.floor===floorIndex);
+        rollbackAutoLeakCorrectionsAtFloor(graph, floorIndex);
+        rollbackCompactedAtFloor(graph, floorIndex);
+    }
     const retainedReceipts = [];
     for (const [id, row] of graph.verifiedRecalls) {
         if (row.floor !== floorIndex) continue;
@@ -513,6 +519,9 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
     graph.recallLog = shiftMapKeys(graph.recallLog);
     removeFeedback(graph,r=>r.floor===deletedIndex);
     for (const r of graph.judgeFeedback.values()) if (r.floor>deletedIndex) r.floor--;
+    shiftAliasesAfterFloorDeletion(graph, deletedIndex);
+    shiftAutoLeakCorrectionsAfterDelete(graph, deletedIndex);
+    shiftCompactedAfterDelete(graph, deletedIndex);
     for (const row of graph.verifiedRecalls.values()) if (row.floor > deletedIndex) row.floor--;
     updateAliasSources(graph,at=>at>deletedIndex?at-1:at);
     if (removedFactIds.size > 0) {
@@ -711,6 +720,8 @@ export function truncateFromFloor(graph, minFloor) {
         }
     }
     removeFeedback(graph,r=>r.floor>=minFloor);
+    truncateAutoLeakCorrectionsFromFloor(graph, minFloor);
+    truncateCompactedFromFloor(graph, minFloor);
     for (const [id,row] of graph.verifiedRecalls) if (row.floor >= minFloor) graph.verifiedRecalls.delete(id);
     for (const k of [...graph.recallLog.keys()]) {
         if (k >= minFloor) graph.recallLog.delete(k);

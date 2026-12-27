@@ -119,7 +119,10 @@ export function knowledgeView(graph, {chatId='',maxFloor=0,asOf=null,log=null} =
             edge=evidence(graph,id,f.id,edge.learnedAtMsg,edge.verifiedSource);
             if (!edge || seen.has(id)) chain.unshift({npcId:id,unknown:true});
         }
-        return {chatId,maxFloor,asOf:latest?null:floor,fact,cell:c,history,chain};
+        const evolution = typeof graph.getEpistemicEvolution === 'function'
+            ? graph.getEpistemicEvolution(npcId, factId, floor)
+            : null;
+        return {chatId,maxFloor,asOf:latest?null:floor,fact,cell:c,history,chain,...(evolution?.hasEvolution ? { evolution } : {})};
     }
     function page(limit, {onlySecret=false, offset=0, npcIds=[], query='', status='', sort='event'}={}) {
         const allNpcs=orderedActiveNpcs();

@@ -6,6 +6,8 @@ const fields = new Map(Object.entries({
     势力:'affiliation',所属势力:'affiliation',阵营:'affiliation',affiliation:'affiliation',
     外貌:'appearance',外观:'appearance',穿戴:'appearance',服饰:'appearance',衣着:'appearance',outfit:'appearance',appearance:'appearance',能力:'ability',能力变化:'ability',ability:'ability',
     身体状态:'health',伤势:'health',健康:'health',health:'health',处境:'status',当前处境:'status',状态:'status',
+    情绪:'status',当下情绪:'status',心情:'status',心境:'status',mood:'status',emotion:'status',
+    当前所在:'status',当前所在地:'status',所在地点:'status',行踪:'status',whereabouts:'status',
     condition:'status',status:'status',关键物品:'items',重要物品:'items',items:'items',
     保管人:'holder',当前持有人:'holder',持有人:'holder',持有者:'holder',holder:'holder',所有权:'owner',所有者:'owner',物主:'owner',owner:'owner',
     位置:'location',所在位置:'location',所在地:'location',存放位置:'location',存放地点:'location',location:'location'
@@ -68,11 +70,19 @@ export function personaFact(g,f) {
 const timeLead=/^(?:(?:当日|当天|当晚|翌日|次日|隔天|清晨|午后|下午|傍晚|晚上|夜里|深夜|凌晨|此时|这时|过了一会儿?|稍后|随后|不久后|片刻后|第?[一二三四五六七八九十百两\d]+[天日周年月](?:后)?)(?:清晨|上午|早上|一早|中午|下午|傍晚|晚上)?[，,]\s*)/u;
 export const roleClause = quote => clean(quote).replace(timeLead,'');
 const office=/接任|卸任|辞去|辞任|就任|出任|担任|现任|升任|被任命为|被提拔为/u;
-const outfit=/穿着|身穿|戴着|披着|换上|外套|西装|长袍|衬衫|制服|衣裙|手套|帽子|礼服|靴子|大褂|眼镜|毛衣|短裙|长裙|长裤/u;
+const outfit=/穿着|身穿|戴着|披着|换上|外套|西装|长袍|衬衫|制服|衣裙|手套|帽子|礼服|靴子|大褂|眼镜|毛衣|短裙|长裙|长裤|衣裳|裙子|长衫|旗袍|披风|斗篷|风衣|夹克|卫衣|牛仔裤|短裤|洋装|寝衣|道袍|劲装|铠甲|襦裙|汉服|校服/u;
+const moodKey=/^(?:情绪|当下情绪|心情|心境|mood|emotion)$/iu;
+const moodPhrase=/(?:情绪低落|心情低落|心情愉悦|心情复杂|怒不可遏|勃然大怒|愤怒|震怒|悲痛|悲伤|焦虑|不安|紧张|戒备|警惕|松了口气|如释重负|欣喜|欢喜|愧疚|羞恼|心事重重|心神不宁|惊魂未定|失魂落魄|疲惫不堪|冷漠|平静|烦躁|委屈|欣慰)/u;
+const nonMoodStatus=/受伤|骨折|扭伤|痊愈|愈合|康复|被囚|关押|通缉|失踪|昏迷|中毒|潜伏|流亡|在逃|停职|被捕|软禁|重伤|闭关/u;
+const whereaboutsKey=/^(?:当前所在|当前所在地|所在地|所在位置|所在地点|行踪|whereabouts)$/iu;
 export function sheetSlot(field,value,quote='',key='') {
     if (field==='role') return /^(职务|职位|office)$/iu.test(key) || office.test(quote) || /(?:主任|馆长|主管|局长|所长|会长|船长|站长|队长|店长|校长|院长|总裁|负责人)$/u.test(value) ? 'office':'role';
     if (field==='appearance') return /^(穿戴|服饰|衣着|outfit)$/iu.test(key) || outfit.test(value) ||
         ['穿着','身穿','戴着','披着','换上'].some(v=>quote.includes(v+value)) ? 'outfit':'appearance';
+    if (field==='status') {
+        if (whereaboutsKey.test(key)) return 'whereabouts';
+        if (moodKey.test(key) || (typeof value === 'string' && moodPhrase.test(value) && !nonMoodStatus.test(value))) return 'mood';
+    }
     return field;
 }
 function namedRoleEnd(tail) {
@@ -101,6 +111,9 @@ export function characterChange(g,f,floor,prose,raw,npcId='') {
     const self=npcId ? (isProtag ? [...names(g,id),'你'] : [g.npcs.get(npcId)?.name]) : [...names(g,id),'你'];
     const owners=self.filter(n=>n && q.startsWith(n) && !q.startsWith(n+'们'));
     let field=slot(s), value=clean(s?.value), detail='';
+    if (field==='location' && s && (g.npcs.has(clean(s.entity)) || subject(g,s.entity,floor))) {
+        field='status';
+    }
     if (objectFields.has(field) || field==='items') {
         if (/告诉|以为|听到|提及|要求|询问|怀疑|猜想|(?:两|二|三|多|几|另一|第二)(?:把|个|枚|本|件|张|串|只|份)|(?:未|不|没)(?:把|将|交|递|还|归|属于|持有|拥有|转让|放|存|赠)/u.test(sentence)) return;
     }
@@ -164,7 +177,7 @@ export function characterChange(g,f,floor,prose,raw,npcId='') {
             if (!/^(?:已|已经|亲手|正式)?(?:取得|获得|拿到|收到|接过|持有|保管|领取|收下|拾起|取走|领回)/u.test(tail)) return;
         }
         if (field==='items'||field==='ability') detail=value;
-        if (field==='role'||field==='appearance') detail=sheetSlot(field,value,quote,s?.field);
+        if (field==='role'||field==='appearance'||field==='status') detail=sheetSlot(field,value,quote,s?.field);
     }
     if (!Object.hasOwn(labels,field)) return;
     return {id,field,detail,value,quote,at};

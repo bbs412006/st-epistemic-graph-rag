@@ -1,4 +1,5 @@
 // Perspective-safe prompt composition for single speakers and ensembles.
+import { isEdgeLeakQuarantined } from './recall_feedback.js';
 import { profileForSpeaker, relationAudience } from './recall_character.js';
 import { filterSceneEvidence, groupSceneEvidence } from './recall_scene.js';
 import { selectSpeakerBudget, selectSceneBudget } from './memory_budget.js';
@@ -8,6 +9,7 @@ import { addMemoryReminder, compareFactsChronologically, escapeXmlCloseTags, foc
 import { threadHint } from './narrative_threads.js';
 import { selectSubjectiveRelations } from './epistemic_feedback.js';
 import { selectRelevantNpcChapters } from './chapter_consolidation.js';
+import { collectOpenEpistemicQuestions } from './epistemic_evolution.js';
 import { DEFAULT_RECALL_SINGLE_RULES, DEFAULT_RECALL_SCENE_RULES, interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
 
 function formatRelationBrief(graph, r) {
@@ -37,7 +39,7 @@ export function _liveRecall(graph, npc, item, floor) {
     const fact = graph.facts.get(item?.factId);
     if (!fact) return !item?.scoreBreakdown; // detached formatting input
     const edge = graph._evidenceAt(npc, fact.id, floor);
-    if (!edge || (edge.distortedContent || fact.content) !== item.effectiveText ||
+    if (!edge || isEdgeLeakQuarantined(edge) || (edge.distortedContent || fact.content) !== item.effectiveText ||
         edge.sourceType !== item.sourceType || (edge.sourceNpc || '') !== (item.sourceNpc || '') ||
         (item.learnedAtMsg != null && item.learnedAtMsg !== edge.learnedAtMsg) ||
         (item.confidence != null && item.confidence !== edge.confidence)) return false;
@@ -105,10 +107,11 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
         const tomNote = (rOpts.theoryOfMind && f.injectSecondOrder && Array.isArray(f.secondOrderAware) && f.secondOrderAware.length)
             ? `（${f.secondOrderAware.slice(0, 2).map(a => a.label).join('；')}）`
             : '';
+        const evoNote = f.epistemicNote ? `（${f.epistemicNote}）` : '';
         const account = f.sourceType === 'RUMOR_FALSE'
             ? `我只听${f.sourceNpc || '别人'}说过：“${f.effectiveText}”我没有亲眼见过，不能确定。`
             : f.effectiveText;
-        return escapeXmlCloseTags(`${prefix}${i + 1}. [${timeLabel} | ${formatSource(f)}${hopTag}${threadHint(f)} | id=${shortId}] ${account}${conflictNote}${tomNote}`);
+        return escapeXmlCloseTags(`${prefix}${i + 1}. [${timeLabel} | ${formatSource(f)}${hopTag}${threadHint(f)} | id=${shortId}] ${account}${conflictNote}${evoNote}${tomNote}`);
     };
 
     const tightBudget = maxPromptChars < 512;
@@ -161,6 +164,12 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
             .map(ch => `- [${ch.title}] ${ch.summary}`)
             .join('\n');
         rawSupplemental.push(`【${escapeXmlCloseTags(resolvedNpc)} 的主观阶段记忆结晶（仅本人视角）】：\n${escapeXmlCloseTags(chapLines)}`);
+    }
+    if (!tightBudget && sortedActive.length) {
+        const openDoubts = collectOpenEpistemicQuestions(graph, resolvedNpc, sortedActive.map(e => e.item), retrievalCutoff, { maxItems: 2 });
+        if (openDoubts.length) {
+            rawSupplemental.push(`【${escapeXmlCloseTags(resolvedNpc)} 当前未解疑问与信息差】：${escapeXmlCloseTags(openDoubts.join('；'))}`);
+        }
     }
 
     const guard = !tightBudget && questionGuard(queryContext?.queryText, sortedActive);
@@ -480,12 +489,13 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         const tomNote = (rOpts.theoryOfMind && item.injectSecondOrder && Array.isArray(item.secondOrderAware) && item.secondOrderAware.length)
             ? `（${item.secondOrderAware.slice(0, 2).map(a => a.label).join('；')}）`
             : '';
+        const evoNote = item.epistemicNote ? `（${item.epistemicNote}）` : '';
         const attribution = formatPrivateAttribution(item, edge);
         const rumor = item.conflictRumor;
         const conflict = rumor?.distortedContent
             ? `（另有来自${rumor.sourceNpc || '他人'}的冲突传言：“${rumor.distortedContent}”，未核实）` : '';
         const coreMark = isCore ? '⭐ ' : '';
-        return escapeXmlCloseTags(`- ${coreMark}[${timeLabel}${attribution}${threadHint(item)} | id=${shortId}] ${item.effectiveText}${conflict}${tomNote}`);
+        return escapeXmlCloseTags(`- ${coreMark}[${timeLabel}${attribution}${threadHint(item)} | id=${shortId}] ${item.effectiveText}${conflict}${evoNote}${tomNote}`);
     };
 
     const tightBudget = maxPromptChars < 512;
@@ -576,6 +586,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             }
             const item = e.item;
             if (!item || item.conflictRumor || threadHint(item) ||
+                item.epistemicNote ||
                 (rOpts.theoryOfMind && item.injectSecondOrder && Array.isArray(item.secondOrderAware) && item.secondOrderAware.length)) return null;
             const learnedAt = e.edge?.learnedAtMsg ?? fact.messageId;
             if (Number.isInteger(learnedAt) && Number.isInteger(fact.messageId) && learnedAt !== fact.messageId) return null;

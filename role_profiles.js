@@ -4,7 +4,7 @@ import { refreshSkills, skillChanges } from './ability_history.js';
 // NPC profile projection, lore/author precedence and reversible field history.
 import {updateAliasSources, protectAlias} from './alias_sources.js';
 import { PROFILE_FIELDS, profileProofs, computeProfileStateFromRevisions, emptyNpcProfile, hasOwn, resolveProfileRevisionNext, sanitizeProfileText } from './graph_primitives.js';
-import { sheetEvidence, injuryPart } from './character_sheet.js';
+import { sheetEvidence, injuryPart, effectiveProfileProjection } from './character_sheet.js';
 import { repairStateLinks, uncertainRoleEvidence, sheetSlot } from './role_engine.js';
 
 
@@ -80,21 +80,35 @@ export function getNpcProfileAtFloor(graph, npcId, maxFloor = Infinity) {
 }
 
 export function formatNpcProfileText(graph, npcId, { includePrivate = true, maxFloor = Infinity } = {}) {
-    const p = Number.isFinite(maxFloor) ? graph.getNpcProfileAtFloor(npcId, maxFloor) : graph.getNpcProfile(npcId);
+    const p = effectiveProfileProjection(graph, npcId, maxFloor);
     const pub = [];
-    if (p.identity && p.identity!==p.role) pub.push('身份：'+p.identity);
-    if (p.affiliation && ![p.identity,p.role].includes(p.affiliation)) pub.push('势力：'+p.affiliation);
-    if (p.identity && p.role && p.identity!==p.role) pub.push('职业：'+p.role);
-    else if (p.role) pub.push(`身份：${p.role}`);
-    if (p.appearance) pub.push(`外显：${p.appearance}`);
-    const overridden=p.protectedFields.includes('health');
-    const parts=new Set(p.health.split(/[；;]/u).map(injuryPart).filter(Boolean));
-    const status=p.status.split(/[；;]/u).filter(v=>{
-        const part=injuryPart(v);
-        return v && !(p.health && p.health.includes(v)) && !(part && (overridden || parts.has(part)));
-    }).join('；');
-    if (status) pub.push('处境：'+status);
-    if (p.health) pub.push('伤势：'+p.health);
+    if (p.identity && p.identity !== p.role) pub.push('身份：' + p.identity);
+    if (p.affiliation && ![p.identity, p.role, p.office].includes(p.affiliation)) pub.push('势力：' + p.affiliation);
+    if (p.role && p.office && p.role !== p.office) {
+        pub.push(`职业：${p.role}`);
+        pub.push(`职务：${p.office}`);
+    } else if (p.identity && (p.role || p.office) && (p.role || p.office) !== p.identity) {
+        pub.push(`${p.office && !p.role ? '职务' : '职业'}：${p.role || p.office}`);
+    } else if (p.role || p.office) {
+        pub.push(`身份：${p.role || p.office}`);
+    }
+    if (p.appearance && p.outfit && p.appearance !== p.outfit) {
+        pub.push(`固有外貌：${p.appearance}`);
+        pub.push(`当前穿戴：${p.outfit}`);
+    } else if (p.appearance) {
+        pub.push(`外貌：${p.appearance}`);
+    } else if (p.outfit) {
+        pub.push(`当前穿戴：${p.outfit}`);
+    }
+    if (p.location && (p.locationSource === 'explicit' || pub.length > 0)) {
+        pub.push(`当前所在：${p.location}`);
+    }
+    if (p.mood) pub.push(`当下情绪：${p.mood}`);
+    if (p.status) pub.push('处境：' + p.status);
+    if (p.health) pub.push('伤势：' + p.health);
+    if (Array.isArray(p.abilityChanges) && p.abilityChanges.length) {
+        pub.push(`能力变化：${p.abilityChanges.join('；')}`);
+    }
     // Inventory belongs to the evidence ledger. Its transfers and hidden
     // locations must never become free knowledge through the profile.
     if (p.publicTraits) pub.push(`公开印象：${p.publicTraits}`);

@@ -1,6 +1,7 @@
 // Global commitment history and independent per-witness progress.
 import { escapeXmlCloseTags, sanitizeProfileText } from './graph_primitives.js';
 import { appendCommitment, commitmentAt, normalizeCommitment, pendingCommitment, rebaseCommitment } from './commitment_history.js';
+import { collectCommitmentVisibleFacts, evaluateCommitmentCausality } from './commitment_causal.js';
 import { matchProactiveCommitments } from './epistemic_feedback.js';
 import { recognizedPresent } from './recall_character.js';
 
@@ -14,6 +15,9 @@ export function addCommitment(graph, {
     triggerLocation = '',
     triggerTime = '',
     triggerItems = [],
+    prerequisites = [],
+    dependsOnIds = [],
+    linkedFactIds = [],
     createdAtMsg = 0,
     factId = null,
     condition = '', createdStoryTime, quote = '', source = 'manual', actorId = null,
@@ -44,6 +48,18 @@ export function addCommitment(graph, {
             cmtId = `cmt_${floorNum}_${graph.commitmentSeq}_${Math.random().toString(36).slice(2, 5)}`;
         } while (graph.commitments.has(cmtId));
     }
+    const cleanPrereqs = (Array.isArray(prerequisites) ? prerequisites : [])
+        .map(x => sanitizeProfileText(x, 80))
+        .filter(Boolean)
+        .slice(0, 6);
+    const cleanDeps = (Array.isArray(dependsOnIds) ? dependsOnIds : [])
+        .map(x => String(x || '').trim())
+        .filter(Boolean)
+        .slice(0, 4);
+    const cleanLinked = (Array.isArray(linkedFactIds) ? linkedFactIds : [])
+        .map(x => String(x || '').trim())
+        .filter(Boolean)
+        .slice(0, 8);
     const record = {
         id: cmtId,
         ...(externalRef ? { externalRef } : {}),
@@ -56,6 +72,9 @@ export function addCommitment(graph, {
             .map(x => sanitizeProfileText(x, 32))
             .filter(Boolean)
             .slice(0, 6),
+        ...(cleanPrereqs.length ? { prerequisites: cleanPrereqs } : {}),
+        ...(cleanDeps.length ? { dependsOnIds: cleanDeps } : {}),
+        ...(cleanLinked.length ? { linkedFactIds: cleanLinked } : {}),
         status: 'open',
         createdAtMsg: floorNum,
         resolvedAtMsg: null,
@@ -86,7 +105,7 @@ export function resolveCommitment(graph, commitmentId, {status = 'fulfilled', fl
         : commitmentAt(c,at);
     if (!base) return false;
     const next = {...base, floor:at, status, knowers:audience, source, quote, factId, actorId, inform, keepStatus};
-    for (const field of ['content','triggerTime','triggerLocation','condition','triggerItems','createdStoryTime']) {
+    for (const field of ['content','triggerTime','triggerLocation','condition','triggerItems','createdStoryTime','prerequisites','dependsOnIds','linkedFactIds']) {
         if (patch?.[field] !== undefined) next[field] = patch[field];
     }
     if (Array.isArray(patch?.withNpcs)) {
@@ -153,6 +172,14 @@ export function getProactiveCommitmentsForNpc(graph, npcId, context = {}) {
             if (fact && !graph._isSupersededForViewer(fact,resolved,atFloor)) availableFacts.push(fact.content);
         }
     }
+    const visibleRows = collectCommitmentVisibleFacts(graph, resolved, atFloor);
+    const causalById = new Map();
+    for (const c of pending) {
+        const evalRes = evaluateCommitmentCausality(graph, c, resolved, atFloor, { visibleRows });
+        if (evalRes.readyByCausality || evalRes.progressChain.length || evalRes.metPrerequisites.length || evalRes.unmetPrerequisites.length) {
+            causalById.set(c.id, evalRes);
+        }
+    }
     const results = matchProactiveCommitments(pending, {
         resolvedNpc: resolved,
         activePersonaId: persona?.id,
@@ -162,7 +189,7 @@ export function getProactiveCommitmentsForNpc(graph, npcId, context = {}) {
         presentNpcs: recognizedPresent(graph,resolved,atFloor,context),
         currentLocation: context.currentLocation || '',
         currentStoryTime: context.currentStoryTime ?? graph.calendarAt(atFloor,false),
-        availableFacts, maxResults:pending.length
+        availableFacts, causalById, maxResults:pending.length
     });
     const cooldown = context.commitmentCooldown ?? 5;
     return results.filter(({commitment:c,signal}) => {
@@ -182,17 +209,21 @@ export function _isSupersededForViewer(graph, fact, npc, atFloor) {
     return false;
 }
 
-export function _commitmentHint(graph, npcId, {commitment:c,reasons,signal}, group=false) {
+export function _commitmentHint(graph, npcId, {commitment:c,reasons,signal,causal}, group=false) {
     const status = {progress:'进行中',partial:'部分履行'}[c.status] || '待兑现约定';
     const trigger = reasons[0] || '待核实';
     const id = /^[a-zA-Z0-9_:.~-]{1,96}$/.test(c.id) ? ' id=' + c.id : '';
     const anchor = c.createdStoryTime && /今天|今日|今晚|今早|明[天日早晚夜晨]|次日|翌日|后天|[日天](?:以|之)?后/.test(c.triggerTime || c.content)
         ? c.createdStoryTime + '原约「' + c.content + '」' : c.content;
     const detail = [c.triggerTime,c.triggerLocation,c.condition].filter(s=>s && !c.content.includes(s));
+    if (causal?.summary) {
+        detail.push(causal.summary);
+        detail.push('可依当下情境自然决定是否提及，勿为履约强行扭转剧情');
+    }
     const line = (group ? '- ' : '') + '【' + status + id + ' · ' + trigger + '】' +
         anchor + (detail.length ? '（' + detail.join('，') + '）' : '');
     return {npcId,id:c.id,signal,line:escapeXmlCloseTags(graph._safeRelationText(line)),
-        content:c.content,reasons};
+        content:c.content,reasons,...(causal ? { causal } : {})};
 }
 
 export function recordCommitmentReminders(graph, floor, sent) {

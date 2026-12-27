@@ -12,7 +12,7 @@ import { getContext } from '../../../extensions.js';
 import { detectTransAmPresence } from './transam_bridge.js';
 import { analysisProvider, evaluateRecall } from './judge_tasks.js';
 import { generateSummary } from './provider_api.js';
-import { enqueueGraphWrite, commitStagedGraph } from './graph_commit.js';
+import { enqueueGraphWrite, commitStagedGraph, persistCurrentGraph } from './graph_commit.js';
 import { graph } from './runtime_session.js';
 import { probeRetroMissedCandidates, shouldTriggerSmartAutoJudge } from './epistemic_feedback.js';
 
@@ -637,9 +637,17 @@ export async function applyFeedbackFromRecallEntry(chatId, entry, { source = 'ai
             if (res.avoidAdded > 0) parts.push(`避雷词 +${res.avoidAdded}`);
             if (res.noiseUpdated > 0) parts.push(`噪声降权 ${res.noiseUpdated}`);
             if (res.staleUpdated > 0) parts.push(`过时降沉 ${res.staleUpdated}`);
-            if (res.leaksFlagged > 0) parts.push(`越界告警 ${res.leaksFlagged}`);
+            if (res.leaksFlagged > 0) parts.push(`越界隔离 ${res.leaksFlagged}`);
             if (res.aliasesAdded > 0) parts.push(`学习代称 +${res.aliasesAdded}`);
             if (res.hitsReset > 0) parts.push(`命中/撤回恢复 ${res.hitsReset}`);
+            const replyProse = currentJudgeProse(getContext(), live);
+            const missDiag = typeof graph.diagnoseMissedRecall === 'function'
+                ? graph.diagnoseMissedRecall(live, replyProse)
+                : { retrievalMisses: [], extractionMisses: [] };
+            if (missDiag.retrievalMisses.length > 0 || missDiag.extractionMisses.length > 0) {
+                res.missDiagnosis = missDiag;
+                if (missDiag.extractionMisses.length > 0) parts.push(`建图/归属疑漏 ${missDiag.extractionMisses.length}`);
+            }
             recordMemoryOp(chatId, {
                 opType: 'judge_feedback',
                 floor: Number.isInteger(entry.floor) ? entry.floor : null,
@@ -647,6 +655,62 @@ export async function applyFeedbackFromRecallEntry(chatId, entry, { source = 'ai
                 summary: parts.join(' · ') || '已更新角色私有触发词与反馈权重',
                 stats: { ...res, source, logId: entry.id }
             });
+            const entryFloor = Number.isInteger(entry.floor) ? entry.floor : 0;
+            let selfHealChanged = false;
+            const healParts = [];
+            const healStats = { logId: entry.id };
+            if (Array.isArray(res.flaggedLeaks) && res.flaggedLeaks.length && typeof graph.reviewFlaggedLeaks === 'function') {
+                const reviewRes = graph.reviewFlaggedLeaks(res.flaggedLeaks, {
+                    chat: getContext()?.chat,
+                    storyFilter: currentStoryFilter()
+                });
+                res.leakReview = reviewRes;
+                if (reviewRes?.changed) {
+                    selfHealChanged = true;
+                    Object.assign(healStats, {
+                        reviewed: reviewRes.reviewed,
+                        verified: reviewRes.verified,
+                        manualProtected: reviewRes.manualProtected,
+                        quarantined: reviewRes.quarantined,
+                        revoked: reviewRes.revoked,
+                        cascaded: reviewRes.cascaded
+                    });
+                    if (reviewRes.verified > 0) healParts.push(`原文核验恢复 ${reviewRes.verified}`);
+                    if (reviewRes.manualProtected > 0) healParts.push(`人工修改受保护 ${reviewRes.manualProtected}`);
+                    if (reviewRes.quarantined > 0) healParts.push(`证据不足继续隔离 ${reviewRes.quarantined}`);
+                    if (reviewRes.revoked > 0) {
+                        healParts.push(`确认越界自动撤销 ${reviewRes.revoked}${reviewRes.cascaded > 0 ? `（联动修正 ${reviewRes.cascaded} 条衍生记忆）` : ''}`);
+                    }
+                }
+            }
+            if (Array.isArray(res.flaggedStale) && res.flaggedStale.length && typeof graph.autoHealStaleMemories === 'function') {
+                const staleRes = graph.autoHealStaleMemories(res.flaggedStale, { flagFloor: entryFloor, logId: entry.id });
+                res.staleHeal = staleRes;
+                if (staleRes?.changed) {
+                    selfHealChanged = true;
+                    healStats.staleLinked = staleRes.linked;
+                    healParts.push(`过时记忆关联替代 ${staleRes.linked}`);
+                }
+            }
+            if (Array.isArray(res.flaggedNoise) && res.flaggedNoise.length && typeof graph.autoHealNoiseDuplicates === 'function') {
+                const noiseRes = graph.autoHealNoiseDuplicates(res.flaggedNoise, { flagFloor: entryFloor, logId: entry.id });
+                res.noiseHeal = noiseRes;
+                if (noiseRes?.changed) {
+                    selfHealChanged = true;
+                    healStats.noiseMerged = noiseRes.merged;
+                    healParts.push(`冗余重复自动合并 ${noiseRes.merged}`);
+                }
+            }
+            if (selfHealChanged) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'leak_review',
+                    floor: Number.isInteger(entry.floor) ? entry.floor : null,
+                    title: '记忆自动复核与自愈',
+                    summary: healParts.join(' · ') || '已完成自动复核与自愈处理',
+                    stats: healStats
+                });
+            }
             uiHooks.updateStatus();
         }
         return res;

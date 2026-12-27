@@ -2,6 +2,7 @@ import { RECALL_V2_WEIGHTS, buildRecallStrengthIndex, buildSelfNameSet, computeR
 import { formatRelativeTimeOffset, parseStoryDayKey, validEmbedding, words } from './graph_primitives.js';
 import { containsLabel } from './recall_paths.js';
 import { inferRelationPolarity } from './relation_history.js';
+import { classifyMemoryTier, collectProtectedAnchorFactIds } from './memory_tiers.js';
 
 const RELATION_POLARITY_WEIGHT = Object.freeze({
     hostile: 1.0,
@@ -171,6 +172,7 @@ export function scoreLocalEvidence(view, evidence, vector) {
         return Math.max(0, (wVector * similarity + base + salience * gate) * multiplier + adjustment);
     }
 
+    const tierAnchors = collectProtectedAnchorFactIds(graph);
     const scorePartsByFact = rOpts.rrfFusion && canRankByVector ? new Map() : null;
     for (const [factId, { fact, edge, text, terms, entities, focalFieldTerms, strongFieldTerms, keywordFieldTerms, secondaryFieldTerms, concepts, thread }] of visible) {
         const isSupersededInNpcMind = supersededIds.has(factId);
@@ -273,7 +275,23 @@ export function scoreLocalEvidence(view, evidence, vector) {
         const NOISE_PENALTIES = [0, 0.05, 0.11, 0.18, 0.26, 0.35];
         const noisePenalty = NOISE_PENALTIES[Math.max(0, Math.min(5, Number(edge.noiseCount) || 0))];
         const hitCount = Math.max(0, Math.min(6, Number(edge.hitCount) || 0));
-        const hitBoost = !querySignals.isChitchat ? Math.min(0.14, hitCount * 0.035) : 0;
+        let hitBoost = 0;
+        if (!querySignals.isChitchat && hitCount > 0) {
+            if (edge.hitScope === 'scene') {
+                const factLoc = String(graph.events?.get(fact.eventId)?.location || '').trim().toLowerCase();
+                const curLoc = String(queryContext?.currentLocation || '').trim().toLowerCase();
+                const sameScene = Boolean(factLoc && curLoc && (curLoc.includes(factLoc) || factLoc.includes(curLoc)));
+                const entHit = entities.some(e => {
+                    const low = String(e || '').trim().toLowerCase();
+                    return low.length >= 2 && !selfNameTokens.has(low) && containsLabel(currentTurnTextLower, low);
+                });
+                hitBoost = (sameScene || entHit)
+                    ? Math.min(0.14, hitCount * 0.035)
+                    : Math.min(0.05, hitCount * 0.015);
+            } else {
+                hitBoost = Math.min(0.14, hitCount * 0.035);
+            }
+        }
         const learnedTriggerHit = Array.isArray(edge.learnedTriggers) && edge.learnedTriggers.some(lt => {
             const l = typeof lt === 'string' ? lt.trim().toLowerCase() : '';
             return Boolean(l && (containsLabel(topicQuery, l) || (!querySignals.focusText && weightedTerms.has(l))));
@@ -289,7 +307,7 @@ export function scoreLocalEvidence(view, evidence, vector) {
             return Boolean(n && (containsLabel(currentTurnTextLower, n) || containsLabel(topicQuery, n)));
         });
         const avoidPenalty = avoidTriggerHit ? 0.14 : 0;
-        const leakPenalty = edge.leakFlag ? 0.25 : 0;
+        if (edge.leakFlag && (!edge.leakFlag.status || edge.leakFlag.status === 'quarantined')) continue;
         const feedbackBoost = learnedTriggerHit ? 0.12 : 0;
         const turnBoost = querySignals.turnBoost?.get(factId) || 0;
         const referenceBoost = querySignals.referenceBoost?.get(factId) || 0;
@@ -316,11 +334,15 @@ export function scoreLocalEvidence(view, evidence, vector) {
                 if (noisePenalty > 0) relationBoost *= Math.max(0.25, 1 - noisePenalty * 4);
             }
         }
+        const memoryTier = classifyMemoryTier(graph, fact, edge, { anchors: tierAnchors });
+        const tierMultiplier = (visible.size >= 16 && !querySignals.isChitchat && memoryTier === 'transient' && !learnedTriggerHit) ? 0.88 : 1.0;
+        const tierSalienceBonus = (visible.size >= 16 && !querySignals.isChitchat && memoryTier === 'long_term') ? 0.02 : 0;
+        const effectiveStatusMultiplier = statusMultiplier * tierMultiplier;
         const base = wLexical * lexicalScore + wRecency * recencyScore + turnBoost + referenceBoost + conceptBoost + coordBonus + timeBoost + relationBoost;
         const baseNoLex = wRecency * recencyScore + turnBoost + referenceBoost + conceptBoost + coordBonus + timeBoost + relationBoost;
-        const salience = wSalience * salienceScore + wStrength * strengthNorm + hitBoost;
-        const adjustment = priority * statusMultiplier + feedbackBoost * statusMultiplier - noisePenalty - avoidPenalty - leakPenalty;
-        const finalScore = combine(lexicalScore, lexicalScore, conceptScore, base, salience, statusMultiplier, adjustment);
+        const salience = wSalience * salienceScore + wStrength * strengthNorm + hitBoost + tierSalienceBonus;
+        const adjustment = priority * effectiveStatusMultiplier + feedbackBoost * effectiveStatusMultiplier - noisePenalty - avoidPenalty;
+        const finalScore = combine(lexicalScore, lexicalScore, conceptScore, base, salience, effectiveStatusMultiplier, adjustment);
         const candObj = {
             factId,
             shortId: fact.shortId || factId,
@@ -336,6 +358,7 @@ export function scoreLocalEvidence(view, evidence, vector) {
             confidence: edge.confidence,
             ...(edge.conflictRumor && { conflictRumor: edge.conflictRumor }),
             isCore: Boolean(fact.isCore),
+            memoryTier,
             ...(fact.isEpisode ? { isEpisode: true } : {}),
             ...(Array.isArray(fact.floorRange) ? { floorRange: fact.floorRange } : {}),
             isSupersededInNpcMind,
@@ -348,6 +371,7 @@ export function scoreLocalEvidence(view, evidence, vector) {
                 topicLexical: Math.round(topicLexicalScore * 1000) / 1000,
                 recency: Math.round(recencyScore * 1000) / 1000,
                 salience: Math.round(salienceScore * 1000) / 1000,
+                memoryTier,
                 ...(thread && { threadStatus: thread.status, threadBoost: priority }),
                 strength: Math.round(strengthNorm * 1000) / 1000,
                 mentionCount: stInfo ? stInfo.mentionCount : 0,
@@ -366,8 +390,7 @@ export function scoreLocalEvidence(view, evidence, vector) {
                 ...(hitBoost > 0 ? { hitBoost: Math.round(hitBoost * 1000) / 1000 } : {}),
                 ...(noisePenalty > 0 ? { noisePenalty: Math.round(noisePenalty * 1000) / 1000 } : {}),
                 ...(avoidPenalty > 0 ? { avoidPenalty: Math.round(avoidPenalty * 1000) / 1000 } : {}),
-                ...(staleMultiplier < 1 ? { staleMultiplier } : {}),
-                ...(edge.leakFlag ? { leakFlag: true } : {})
+                ...(staleMultiplier < 1 ? { staleMultiplier } : {})
             }
         };
 

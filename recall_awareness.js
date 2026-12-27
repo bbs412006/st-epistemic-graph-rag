@@ -148,6 +148,27 @@ export function deriveSecondOrderAwareness({
                         floor: factFloor,
                         label: `${otherName}也知道：你们都在场，第${factFloor}楼`
                     });
+                    continue;
+                }
+            }
+
+            // 规则 4（严格零全知）：秘密事实且本人亲历/目击、对方事发时未在场、本人也未曾告知对方，
+            // 且该秘密提及了对方或与对方直接相关 -> 仅从本人所见提醒“尚未向对方透露”，绝不读取对方实际知情边
+            if (fact.isSecret &&
+                (aEdge.sourceType === 'ACTOR' || aEdge.sourceType === 'WITNESS') &&
+                !evParticipants.includes(otherId) &&
+                !floorPresence?.has(otherId)) {
+                const aText = String(aEdge.distortedContent || fact.content || '');
+                const mentionsOther = aText.includes(otherName) ||
+                    (Array.isArray(fact.entities) && fact.entities.includes(otherId));
+                if (mentionsOther) {
+                    awareOthers.push({
+                        npcId: otherId,
+                        npcName: otherName,
+                        relation: 'not_disclosed_by_self',
+                        floor: aLearned,
+                        label: `你尚未向${otherName}透露此事（对方是否另行得知尚不确定）`
+                    });
                 }
             }
         }

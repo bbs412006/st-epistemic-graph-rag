@@ -49,6 +49,7 @@ export function computeFactKnowersSignature(graph, factId, asOfFloor = Infinity)
             ? graph._evidenceAt(npcId, factId, asOfFloor)
             : npcEdges.get(factId);
         if (!edge || edge.forgotten) continue;
+        if (edge.leakFlag && (!edge.leakFlag.status || edge.leakFlag.status === 'quarantined')) return null;
         if (edge.distortedContent || edge.sourceType === 'RUMOR_FALSE' || edge.sourceType === 'INFERRED' || edge.conflictRumor) {
             return null;
         }

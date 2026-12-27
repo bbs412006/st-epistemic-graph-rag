@@ -10,7 +10,7 @@ import { playPanelMotion } from './ui_motion.js';
 import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
 
-const PANEL_VERSION = '3.1.8';
+const PANEL_VERSION = '3.2.0';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -2584,7 +2584,28 @@ function renderProfileDetails(card,editor) {
     const stamp=JSON.stringify([editor.key,editor.timeline?.revision,editor.timeline?.floor]);
     if (editor.detailsStamp===stamp) return editor.details;
     editor.details=actions.inspectNpcDetails(editor.npcId);
-    const rows=editor.details?.details || [];
+    const rows=[...(editor.details?.details || [])];
+    const dyn = editor.details?.continuity?.dynamic;
+    if (dyn?.location?.value && !rows.some(r => r.field === 'whereabouts')) {
+        rows.unshift({
+            field: 'whereabouts',
+            label: '当前所在',
+            value: dyn.location.value,
+            floor: dyn.location.floor,
+            quote: dyn.location.quote || '',
+            setting: false
+        });
+    }
+    if (dyn?.mood?.value && !rows.some(r => r.field === 'mood')) {
+        rows.push({
+            field: 'mood',
+            label: '当下情绪',
+            value: dyn.mood.value,
+            floor: dyn.mood.floor,
+            quote: dyn.mood.quote || '',
+            setting: false
+        });
+    }
     editor.detailsStamp=stamp;
     box.hidden=!rows.length;
     box.innerHTML=rows.map(row=>'<li><strong>'+escapeHtml(row.label)+'</strong>'+
@@ -3211,18 +3232,42 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     if (sortControl && sortControl.value !== order) sortControl.value = order;
     const leakBox = panel.querySelector('[data-wb="roleLeakAlerts"]');
     const leakAlerts = Array.isArray(inspected?.leakAlerts) ? inspected.leakAlerts : [];
+    const autoLeaks = Array.isArray(inspected?.autoLeakCorrections) ? inspected.autoLeakCorrections : [];
     if (leakBox) {
-        leakBox.hidden = !leakAlerts.length;
-        leakBox.innerHTML = leakAlerts.length
-            ? `<div class="egm-leak-alert-head">${egIcon('warning')}<strong>检测到 ${leakAlerts.length} 条疑似越界记忆</strong><span class="egm-hint-text" style="margin:0;">已临时降权止血，请确认是否撤回该角色知情权：</span></div>` +
-              leakAlerts.map(a => `<div class="egm-leak-alert-item">
-                <div class="egm-leak-alert-text"><span class="egm-badge egm-fb-leak">第${escapeHtml(String(a.messageId))}楼 · ${escapeHtml(a.shortId)}</span> ${escapeHtml(a.content)}<small>${escapeHtml(a.reason || '')}</small></div>
-                <div class="egm-actions">
-                  <button type="button" class="menu_button egm-btn-sm egm-btn-danger" data-action="revokeFact" data-fact-id="${escapeHtml(a.factId)}">一键撤回知情权</button>
-                  <button type="button" class="menu_button egm-btn-sm" data-action="dismissLeakFlag" data-npc-id="${escapeHtml(selectedNpcId)}" data-fact-id="${escapeHtml(a.factId)}">误报，解除标记</button>
-                </div>
-              </div>`).join('')
-            : '';
+        leakBox.hidden = !leakAlerts.length && !autoLeaks.length;
+        const blocks = [];
+        if (leakAlerts.length) {
+            blocks.push(
+                `<div class="egm-leak-alert-head">${egIcon('warning')}<strong>检测到 ${leakAlerts.length} 条疑似越界记忆</strong><span class="egm-hint-text" style="margin:0;">已自动隔离退出召回，请确认是否撤回该角色知情权：</span></div>` +
+                leakAlerts.map(a => `<div class="egm-leak-alert-item">
+                  <div class="egm-leak-alert-text"><span class="egm-badge egm-fb-leak">第${escapeHtml(String(a.messageId))}楼 · ${escapeHtml(a.shortId)} · 已隔离</span> ${escapeHtml(a.content)}<small>${escapeHtml(a.reason || '')}${a.reviewReason ? `（复核：${escapeHtml(a.reviewReason)}）` : ''}</small></div>
+                  <div class="egm-actions">
+                    <button type="button" class="menu_button egm-btn-sm egm-btn-danger" data-action="revokeFact" data-fact-id="${escapeHtml(a.factId)}">一键撤回知情权</button>
+                    <button type="button" class="menu_button egm-btn-sm" data-action="dismissLeakFlag" data-npc-id="${escapeHtml(selectedNpcId)}" data-fact-id="${escapeHtml(a.factId)}">误报，恢复召回</button>
+                  </div>
+                </div>`).join('')
+            );
+        }
+        if (autoLeaks.length) {
+            const allLeak = autoLeaks.every(r => !r.kind || r.kind === 'leak');
+            const headTitle = allLeak
+                ? `已自动纠正 ${autoLeaks.length} 条确认越界授权`
+                : `已自动自愈 ${autoLeaks.length} 条记忆问题`;
+            const kindLabel = k => (k === 'stale_link' ? '过时替代' : k === 'noise_merge' ? '冗余合并' : '越界撤销');
+            blocks.push(
+                `<div class="egm-leak-auto-section">
+                  <div class="egm-leak-auto-head">${egIcon('info')}<strong>${headTitle}</strong><span class="egm-hint-text" style="margin:0;">如属误判可随时一键还原（不影响人工修改）：</span></div>` +
+                  autoLeaks.map(r => `<div class="egm-leak-auto-item">
+                    <div class="egm-leak-alert-text"><span class="egm-badge egm-fb-auto-revoked">${escapeHtml(kindLabel(r.kind))} · 第${escapeHtml(String(r.factFloor))}楼 · ${escapeHtml(r.shortId)}${r.cascadedCount > 0 ? ` · 联动 ${r.cascadedCount} 条` : ''}</span> ${escapeHtml(r.content)}<small>${escapeHtml(r.reviewReason || r.reason || '')}</small></div>
+                    <div class="egm-actions">
+                      <button type="button" class="menu_button egm-btn-sm" data-action="undoAutoLeak" data-npc-id="${escapeHtml(selectedNpcId)}" data-fact-id="${escapeHtml(r.factId)}">撤销自动纠正</button>
+                      <button type="button" class="menu_button egm-btn-sm" data-action="confirmAutoLeak" data-npc-id="${escapeHtml(selectedNpcId)}" data-fact-id="${escapeHtml(r.factId)}">确认保留</button>
+                    </div>
+                  </div>`).join('') +
+                `</div>`
+            );
+        }
+        leakBox.innerHTML = blocks.join('');
     }
     const rawItems = Array.isArray(inspected?.items) ? inspected.items : [];
     const q = memorySearchQuery.trim().toLowerCase();
@@ -3296,7 +3341,10 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         if (item.hitCount > 0) fbBadges.push(`<span class="egm-badge egm-fb-hit" title="AI 裁判正向命中强化">命中 ×${item.hitCount}</span>`);
         if (item.noiseCount > 0) fbBadges.push(`<span class="egm-badge egm-fb-noise" title="AI 裁判冗余降权计数">噪声 ×${item.noiseCount}</span>`);
         if (item.staleCount > 0) fbBadges.push(`<span class="egm-badge egm-fb-stale" title="AI 裁判判定过时降沉">过时 ×${item.staleCount}</span>`);
-        if (item.leakFlag) fbBadges.push(`<span class="egm-badge egm-fb-leak" title="${escapeHtml(item.leakFlag.reason || '裁判标记越界知识')}">越界告警</span>`);
+        if (item.leakFlag && (!item.leakFlag.status || item.leakFlag.status === 'quarantined')) {
+            const tip = `${item.leakFlag.reason || '裁判标记越界知识'}${item.leakFlag.reviewReason ? `（${item.leakFlag.reviewReason}）` : ''}`;
+            fbBadges.push(`<span class="egm-badge egm-fb-leak" title="${escapeHtml(tip)}">越界已隔离</span>`);
+        }
         if (Array.isArray(item.learnedTriggers) && item.learnedTriggers.length) {
             fbBadges.push(`<span class="egm-badge egm-fb-trigger" title="AI 裁判学习的精准触发词">触发词：${escapeHtml(item.learnedTriggers.slice(0, 4).join('、'))}${item.learnedTriggers.length > 4 ? '…' : ''}</span>`);
         }
@@ -3342,6 +3390,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             </div>` : `
             ${memoryCardHead(item, inspector.persona)}
             ${repairLabel ? `<div class="egm-source-extra">${escapeHtml(repairLabel)}</div>` : ''}
+            ${item.compacted ? `<div class="egm-feedback-row"><span class="egm-badge egm-fb-stale" title="${escapeHtml(item.compacted.reason || '已退出常规召回')}">已精简休眠 · 退出常规召回</span><button type="button" class="egm-pill-btn" data-action="restoreCompactedFact" data-fact-id="${escapeHtml(item.factId)}" title="恢复此记忆回到常规召回">恢复常规召回</button></div>` : ''}
             ${showState ? `<span class="egm-badge egm-memory-state">${escapeHtml(matrixStatusLabel(item.status))}${['invalid','forgotten'].includes(item.status)?' · 不再召回':''}</span>` : ''}
             <div class="egm-memory-text">${escapeHtml(displayText)}</div>
             ${feedbackRowHtml}
@@ -4566,10 +4615,35 @@ async function handleNpcProfileAndRoleAction({ action, button, panel, memoryStat
         const ok = await actions.dismissEdgeLeakFlag(npcId, factId);
         if (ok) {
             roleDetails.clear();
-            setNotice('✓ 已解除该条越界告警并恢复正常召回权重', 'ok');
+            setNotice('✓ 已解除越界隔离并恢复正常召回', 'ok');
             return ACTION_NEEDS_REFRESH;
         }
-        setNotice('解除告警未生效，记录可能已变化', 'warn');
+        setNotice('解除隔离未生效，记录可能已变化', 'warn');
+        return ACTION_HANDLED;
+    }
+    if (action === 'undoAutoLeak') {
+        const npcId = button.dataset.npcId || selectedNpcId;
+        const factId = button.dataset.factId;
+        if (!npcId || !factId || typeof actions?.undoAutoLeakCorrection !== 'function') return ACTION_HANDLED;
+        const res = await actions.undoAutoLeakCorrection(npcId, factId);
+        if (res?.ok) {
+            roleDetails.clear();
+            setNotice(`✓ 已撤销自动越界纠正，还原 ${res.restoredCount || 1} 条授权`, 'ok');
+            return ACTION_NEEDS_REFRESH;
+        }
+        setNotice('撤销未生效，记录可能已变化', 'warn');
+        return ACTION_HANDLED;
+    }
+    if (action === 'confirmAutoLeak') {
+        const npcId = button.dataset.npcId || selectedNpcId;
+        const factId = button.dataset.factId;
+        if (!npcId || !factId || typeof actions?.confirmAutoLeakCorrection !== 'function') return ACTION_HANDLED;
+        const ok = await actions.confirmAutoLeakCorrection(npcId, factId);
+        if (ok) {
+            roleDetails.clear();
+            setNotice('✓ 已确认保留本次自动越界撤销', 'ok');
+            return ACTION_NEEDS_REFRESH;
+        }
         return ACTION_HANDLED;
     }
     if (action === 'deleteFact') {
@@ -4598,6 +4672,16 @@ async function handleNpcProfileAndRoleAction({ action, button, panel, memoryStat
         if(!await confirmChange('为角色补缺？', '为「'+id+'」进行'+(mode==='full'?'完整扫描':'智能筛选')+'补缺？将调用建图与回填接口，可能产生 API 费用。已保存记忆不会覆盖。','开始补缺',{danger:false})) return ACTION_HANDLED;
         await actions.repairNpc(id,mode);
         return ACTION_NEEDS_REFRESH;
+    }
+    if (action === 'restoreCompactedFact') {
+        const factId = button.dataset.factId || '';
+        if (!factId || typeof actions?.restoreCompactedFact !== 'function') return ACTION_HANDLED;
+        const ok = await actions.restoreCompactedFact(factId);
+        if (ok) {
+            setNotice('✓ 已恢复该记忆重新参与常规召回', 'ok');
+            return ACTION_NEEDS_REFRESH;
+        }
+        return ACTION_HANDLED;
     }
     if (action === 'stopNpcRepair') {
         await actions.stop();
@@ -4834,10 +4918,11 @@ async function handleLogsAndJudgeAction({ action, button, panel }) {
     }
     if (action === 'removeLearnedAlias') {
         const term = button.dataset.aliasTerm || '';
+        const npcId = button.dataset.aliasNpc || '';
         if (!term || typeof actions?.removeLearnedAlias !== 'function') return ACTION_HANDLED;
-        const ok = await actions.removeLearnedAlias(term);
+        const ok = await actions.removeLearnedAlias(term, npcId);
         if (ok) {
-            setNotice(`✓ 已移除学习代称「${term}」`, 'ok');
+            setNotice(`✓ 已移除${npcId ? `「${npcId}」的` : ''}学习代称「${term}」`, 'ok');
             refreshMemoryPanel();
         }
         return ACTION_HANDLED;
@@ -5565,7 +5650,7 @@ const PANEL_ACTION_GROUPS = [
         'openFollowups', 'backFromFollowups', 'toggleNpcManage', 'addNpc', 'archiveNpc', 'restoreNpc',
         'deleteNpc', 'selectNpc', 'acceptAliasCandidate', 'rejectAliasCandidate', 'mergeNpc',
         'clearMemorySearch', 'setFilter', 'toggleFactCore', 'revokeFact', 'clearEdgeFeedback', 'dismissLeakFlag',
-        'deleteFact', 'repairNpc', 'stopNpcRepair'
+        'undoAutoLeak', 'confirmAutoLeak', 'restoreCompactedFact', 'deleteFact', 'repairNpc', 'stopNpcRepair'
     ]],
     ['matrix', handleMatrixPanelAction, [
         'openRoleChart', 'showRelations', 'showKnowledge', 'gotoMatrix', 'refreshMatrix',
@@ -7271,7 +7356,7 @@ function renderLogBody(entry, judgeBusy) {
             if (b.noisePenalty > 0) breakdownChips.push(`降噪-${b.noisePenalty}`);
             if (b.avoidPenalty > 0) breakdownChips.push(`避雷-${b.avoidPenalty}`);
             if (b.staleMultiplier > 0 && b.staleMultiplier < 1) breakdownChips.push(`过时×${b.staleMultiplier}`);
-            if (b.leakFlag) breakdownChips.push('越界降权-0.25');
+            if (b.leakFlag) breakdownChips.push('越界已隔离');
             if (b.mmrSelected) breakdownChips.push('MMR');
             if (it.isHopExpanded) breakdownChips.push(`关联:${it.viaEntity || '多跳'}`);
             if (Array.isArray(it.secondOrderAware) && it.secondOrderAware.length) {
@@ -7484,7 +7569,10 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
             pills.push(`<span class="egm-ta-pill is-ok">闭环已学：${fbBits.join(' · ')}</span>`);
         }
         if ((summary.leakAlertCount || 0) > 0) {
-            pills.push(`<span class="egm-ta-pill is-warn">待核查越界告警：${summary.leakAlertCount} 条</span>`);
+            pills.push(`<span class="egm-ta-pill is-warn">已隔离越界：${summary.leakAlertCount} 条</span>`);
+        }
+        if ((summary.autoLeakCorrectionCount || 0) > 0) {
+            pills.push(`<span class="egm-ta-pill is-info">已自动纠错：${summary.autoLeakCorrectionCount} 条（可撤销）</span>`);
         }
         summaryNode.innerHTML = pills.join('');
     }
@@ -7502,8 +7590,14 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
         const aliases = Array.isArray(summary.learnedAliases) ? summary.learnedAliases : [];
         aliasesNode.hidden = !aliases.length;
         aliasesNode.innerHTML = aliases.length
-            ? `<div class="egm-hint-text" style="margin:0;">聊天级已学代称（查询命中自动扩展，点击 × 可移除）：</div>
-               <div class="egm-alias-chip-list">${aliases.map(a => `<span class="egm-alias-chip">${escapeHtml(a.term)} → ${escapeHtml(a.canonical)}<button type="button" class="egm-alias-chip-del" data-action="removeLearnedAlias" data-alias-term="${escapeHtml(a.term)}" title="移除此学习代称" aria-label="移除代称 ${escapeHtml(a.term)}">×</button></span>`).join('')}</div>`
+            ? `<div class="egm-hint-text" style="margin:0;">角色已学代称（按角色与首次习得楼层严格隔离，点击 × 可移除）：</div>
+               <div class="egm-alias-chip-list">${aliases.map(a => {
+                   const scope = a.legacyUnscoped || !a.npcId
+                       ? '旧档未归属(已停用)'
+                       : `${a.npcId} · #${Number.isInteger(a.floor) ? a.floor : 0}楼`;
+                   const cls = a.legacyUnscoped || !a.npcId ? 'egm-alias-chip is-legacy' : 'egm-alias-chip';
+                   return `<span class="${cls}" title="${escapeHtml(scope)}">${escapeHtml(scope)} · ${escapeHtml(a.term)} → ${escapeHtml(a.canonical)}<button type="button" class="egm-alias-chip-del" data-action="removeLearnedAlias" data-alias-term="${escapeHtml(a.term)}" data-alias-npc="${escapeHtml(a.npcId || '')}" title="移除此学习代称" aria-label="移除代称 ${escapeHtml(a.term)}">×</button></span>`;
+               }).join('')}</div>`
             : '';
     }
 

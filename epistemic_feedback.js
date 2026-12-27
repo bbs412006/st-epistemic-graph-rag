@@ -161,13 +161,14 @@ export function probeRetroMissedCandidates(graph, entry = {}, replyText = '', { 
         for (const [factId] of edges) {
             if (alreadyShown.has(`${npcId}::${factId}`)) continue;
             const fact = graph.facts.get(factId);
-            if (!fact || fact.messageId > floor) continue;
+            if (!fact || fact.compacted || fact.messageId > floor) continue;
             if (typeof graph.isFactSourceDeleted === 'function' && graph.isFactSourceDeleted(fact)) continue;
             if (Array.isArray(fact.authorRevoked) && fact.authorRevoked.includes(npcId)) continue;
             const edge = typeof graph._evidenceAt === 'function'
                 ? graph._evidenceAt(npcId, factId, floor)
                 : edges.get(factId);
-            if (!edge || edge.forgotten || (Number.isInteger(edge.learnedAtMsg) && edge.learnedAtMsg > floor)) continue;
+            if (!edge || edge.forgotten || edge.mergedInto || (edge.leakFlag && (!edge.leakFlag.status || edge.leakFlag.status === 'quarantined')) ||
+                (Number.isInteger(edge.learnedAtMsg) && edge.learnedAtMsg > floor)) continue;
 
             // Skip facts already superseded in this NPC's own mind as of floor
             if (fact.supersededBy) {
@@ -348,6 +349,7 @@ export function matchProactiveCommitments(commitmentsMap, {
     activePersonaId = null,
     personaNames = [],
     availableFacts = [],
+    causalById = null,
     maxResults = 2
 } = {}) {
     if (!resolvedNpc || typeof commitmentsMap?.values !== 'function') return [];
@@ -385,12 +387,19 @@ export function matchProactiveCommitments(commitmentsMap, {
         const condition = conditionText(cmt.condition);
         const meeting = /(?:下次|再次|再度|重新)(?:见面|相遇|碰面|见到|遇见)/.test(condition);
         if (condition && !meeting) evidence ??= conditionEvidence(availableFacts);
-        const ready = !condition || (meeting ? Boolean(party.name) : condition.length >= 2 && evidence.includes(condition));
+        const causal = causalById instanceof Map ? causalById.get(cmt.id) : null;
+        const hasUnsatisfiedPrereqs = Array.isArray(cmt.prerequisites) && cmt.prerequisites.length > 0 && causal && !causal.allPrerequisitesMet;
+        const ready = (!condition || (meeting ? Boolean(party.name) : condition.length >= 2 && evidence.includes(condition))) &&
+            (!hasUnsatisfiedPrereqs || Boolean(causal?.readyByCausality));
         if (asking && mentioned) cue('ask', 6, ready ? '本轮追问约定' : '本轮追问约定，前提待核实');
         if (ready && (cmt.updatedAtMsg ?? cmt.createdAtMsg) !== floor) {
             const stage = commitmentTimeStage(time, cmt.createdStoryTime, currentStoryTime);
             if (stage) cue(stage, ...timeSignals[stage]);
             if (condition && !meeting) cue('condition', 3, '本人所知线索符合约定条件');
+            if (causal?.readyByCausality && causal.signal) {
+                const w = causal.allPrerequisitesMet ? 4.2 : (causal.unlockedByCommitment ? 3.8 : 3.2);
+                cue(causal.signal, w, causal.reason || '因果线索推进旧约');
+            }
             const arrived = place.length >= 2 && (location.includes(place) || scene.some(part => {
                 const at = part.indexOf(place);
                 if (at < 0) return false;
@@ -402,7 +411,7 @@ export function matchProactiveCommitments(commitmentsMap, {
             const item = items.find(s => scene.some(part => part.includes(s)));
             if (item) cue('item', 2.4, '提及关联物「' + item + '」');
         }
-        if (score > 0) scored.push({ commitment: cmt, score, reasons, signal: signals.join('+') });
+        if (score > 0) scored.push({ commitment: cmt, score, reasons, signal: signals.join('+'), ...(causal?.summary ? { causal } : {}) });
         else if (aboutPromise && !subjectTerms.length && (!genericFollowup || genericFollowup.createdAtMsg < cmt.createdAtMsg)) {
             genericFollowup = cmt;
         }

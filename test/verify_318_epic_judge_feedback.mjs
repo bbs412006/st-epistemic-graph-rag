@@ -310,13 +310,15 @@ test('Step B2: 全四态反哺(hit/noise/stale/leak) + 裁判学词/避雷词 + 
     assert.equal(edges.get('f_noise').noiseCount, 1);
     assert.deepEqual(edges.get('f_noise').negativeTriggers, ['今天天气']);
     assert.equal(edges.get('f_stale').staleCount, 1);
-    assert.equal(edges.get('f_leak').leakFlag?.reason, '此设定疑似跨视角越界', 'leak 绝不静默删边，而是挂载可逆告警');
+    assert.equal(edges.get('f_leak').leakFlag?.reason, '此设定疑似跨视角越界', '证据不足时 leak 保持可逆隔离而非静默删边');
+    assert.equal(edges.get('f_leak').leakFlag?.status, 'quarantined');
     assert.ok(edges.get('f_miss').learnedTriggers.includes('暗扣机关'));
 
-    // Only valid graph-backed canonicals enter learnedAliases (hallucinated canonical rejected!)
-    assert.equal(h.graph.learnedAliases.has('小玩意儿'), true);
-    assert.equal(h.graph.learnedAliases.get('小玩意儿').canonical, '银怀表');
-    assert.equal(h.graph.learnedAliases.has('不存在的黑话'), false);
+    // Only valid graph-backed canonicals visible to npc enter per-NPC learnedAliases (hallucinated canonical rejected!)
+    const npcAliases = h.graph.getLearnedAliasesForNpc(npc);
+    assert.equal(npcAliases.some(a => a.term === '小玩意儿' && a.canonical === '银怀表' && a.npcId === npc), true);
+    assert.equal(npcAliases.some(a => a.term === '不存在的黑话'), false);
+    assert.equal(h.graph.getLearnedAliasesForNpc(other).length, 0);
 
     // Inspect NPC exposes feedback fields + leakAlerts
     const inspected = h.ui.inspectNpc(npc);
@@ -334,12 +336,12 @@ test('Step B2: 全四态反哺(hit/noise/stale/leak) + 裁判学词/避雷词 + 
         assert.deepEqual(e2.get('f_noise').negativeTriggers, ['今天天气']);
         assert.equal(e2.get('f_stale').staleCount, 1);
         assert.equal(e2.get('f_leak').leakFlag?.reason, '此设定疑似跨视角越界');
-        assert.equal(g2.learnedAliases.get('小玩意儿')?.canonical, '银怀表');
+        assert.equal(g2.getLearnedAliasesForNpc(npc).find(a => a.term === '小玩意儿')?.canonical, '银怀表');
     }
 
-    // Verify scoring boosts, avoidPenalty, staleMultiplier, leakPenalty, and learnedAliases query expansion
+    // Verify scoring boosts, avoidPenalty, staleMultiplier, leak quarantine, and per-NPC learnedAliases query expansion
     const resAlias = await h.graph.retrieveContextForNpc({
-        npcId: npc, queryText: '那个小玩意儿怎么用？', currentMsgId: 2, topK: 5
+        npcId: npc, queryText: '那个小玩意儿怎么用？酒窖密道地图在哪？', currentMsgId: 4, topK: 5
     });
     const hitScoreObj = resAlias.activeFacts.find(f => f.factId === 'f_hit');
     const missScoreObj = resAlias.activeFacts.find(f => f.factId === 'f_miss');
@@ -348,17 +350,17 @@ test('Step B2: 全四态反哺(hit/noise/stale/leak) + 裁判学词/避雷词 + 
     assert.ok(hitScoreObj.scoreBreakdown.hitBoost > 0, 'hitCount 必须产生正向 hitBoost');
     assert.ok(missScoreObj.scoreBreakdown.learnedTriggerHit, '裁判学词必须命中漏召回记忆');
     assert.equal(staleScoreObj.scoreBreakdown.staleMultiplier, 0.6, 'staleCount=1 必须应用 0.6 降沉乘子');
-    assert.equal(leakScoreObj.scoreBreakdown.leakFlag, true, 'leakFlag 必须临时降权止血');
+    assert.equal(leakScoreObj, undefined, '越界隔离中的记忆必须直接退出召回，绝不再进入候选结果');
 
     // Verify learnedAliases does NOT leak to another NPC who doesn't know 银怀表
     const resOther = await h.graph.retrieveContextForNpc({
-        npcId: other, queryText: '那个小玩意儿怎么用？', currentMsgId: 2, topK: 5
+        npcId: other, queryText: '那个小玩意儿怎么用？', currentMsgId: 4, topK: 5
     });
     assert.equal(resOther.activeFacts.length, 0, '学习代称绝不得跨角色泄漏未知事实');
 
     // Verify avoidPenalty triggers on noise context
     const resAvoid = await h.graph.retrieveContextForNpc({
-        npcId: npc, queryText: '今天天气真不错，去码头看看海鸥？', currentMsgId: 2, topK: 5
+        npcId: npc, queryText: '今天天气真不错，去码头看看海鸥？', currentMsgId: 4, topK: 5
     });
     const noiseObj = resAvoid.activeFacts.find(f => f.factId === 'f_noise');
     assert.equal(noiseObj.scoreBreakdown.avoidPenalty, 0.14, '命中避雷词必须施加 avoidPenalty');
@@ -368,15 +370,15 @@ test('Step B2: 全四态反哺(hit/noise/stale/leak) + 裁判学词/避雷词 + 
     assert.equal(cmp.ok, true);
     assert.ok(cmp.afterItems.some(i => i.factId === 'f_miss'), '反哺后重演对比中漏召回记忆 f_miss 应晋升前排');
 
-    // Verify dismissEdgeLeakFlag clears ONLY leakFlag and stays dismissed on re-apply
+    // Verify dismissEdgeLeakFlag clears ONLY leakFlag and restores recall cleanly
     assert.equal(await h.ui.dismissEdgeLeakFlag(npc, 'f_leak'), true);
     assert.equal(h.graph.knowledgeEdges.get(npc).get('f_leak').leakFlag, undefined);
     assert.equal((await h.ui.applyJudgeFeedbackForLog(logEntry.id)).changed, false);
     assert.equal(h.graph.knowledgeEdges.get(npc).get('f_leak').leakFlag, undefined);
 
     // Verify removeLearnedAlias removes alias and stays removed on re-apply
-    assert.equal(await h.ui.removeLearnedAlias('小玩意儿'), true);
-    assert.equal(h.graph.learnedAliases.has('小玩意儿'), false);
+    assert.equal(await h.ui.removeLearnedAlias('小玩意儿', npc), true);
+    assert.equal(h.graph.getLearnedAliasesForNpc(npc).length, 0);
     assert.equal((await h.ui.applyJudgeFeedbackForLog(logEntry.id)).changed, false);
 
     // Verify swipe rollback cleanly reverts all remaining edge feedback!

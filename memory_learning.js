@@ -1,7 +1,7 @@
 // Per-edge feedback and revocable chapter summaries.
 import { buildSelfNameSet } from './recall_signals.js';
 import { extractFeedbackTriggerTerms, sanitizeFeedbackTerms } from './epistemic_feedback.js';
-import { forgetFeedback, forgetLeakFlag, forgetLearnedAlias } from './recall_feedback.js';
+import { aliasKey, forgetFeedback, forgetLeakFlag, forgetLearnedAlias, isValidAliasCanonical, npcHasVisibleCanonical } from './recall_feedback.js';
 import { sanitizeProfileText } from './graph_primitives.js';
 import { buildChapterId } from './chapter_consolidation.js';
 
@@ -121,6 +121,7 @@ export function applyJudgeFeedback(graph, {
                 if (!pair.edge.leakFlag) leaksFlagged++;
                 pair.edge.leakFlag = {
                     floor: Number.isInteger(floor) ? floor : 0,
+                    status: 'quarantined',
                     reason: String(verdict?.reason || '裁判标记越界知识').slice(0, 120),
                     ...(logId ? { logId: String(logId).slice(0, 64) } : {})
                 };
@@ -128,24 +129,36 @@ export function applyJudgeFeedback(graph, {
         }
     }
 
-    // 3) 聊天级代称学习
+    // 3) 角色级代称学习（严格按角色与首次习得楼层隔离，仅允许指向该角色可见实体）
     if (Array.isArray(aliasHints) && aliasHints.length) {
         if (!(graph.learnedAliases instanceof Map)) graph.learnedAliases = new Map();
+        const learnedFloor = Number.isInteger(floor) ? floor : 0;
         for (const hint of aliasHints) {
             const term = typeof hint?.term === 'string' ? hint.term.trim().slice(0, 24) : '';
             const canonical = typeof hint?.canonical === 'string' ? hint.canonical.trim().slice(0, 32) : '';
             if (term.length < 2 || canonical.length < 2 || term.toLowerCase() === canonical.toLowerCase()) continue;
-            const k = term.toLowerCase();
+            const rawOwner = hint?.npcId || (!isSceneMode ? speaker : '');
+            const ownerNpc = rawOwner ? graph.resolveNpcId(rawOwner) : '';
+            if (!ownerNpc || !graph.npcs?.has(ownerNpc)) continue;
+            if (!isValidAliasCanonical(graph, canonical)) continue;
+            if (!npcHasVisibleCanonical(graph, ownerNpc, canonical, learnedFloor)) continue;
+            const k = aliasKey(ownerNpc, term);
             const cur = graph.learnedAliases.get(k);
             if (!cur) aliasesAdded++;
+            const firstFloor = cur && Number.isInteger(cur.floor) ? Math.min(cur.floor, learnedFloor) : learnedFloor;
+            const lastFloor = Math.max(cur && Number.isInteger(cur.lastFloor) ? cur.lastFloor : firstFloor, learnedFloor);
             graph.learnedAliases.set(k, {
+                npcId: ownerNpc,
                 term,
                 canonical,
                 count: (cur?.count || 0) + 1,
-                floor: Number.isInteger(floor) ? floor : (cur?.floor || 0)
+                floor: firstFloor,
+                lastFloor,
+                direct: true,
+                ...(cur?.manual ? { manual: true } : {})
             });
         }
-        while (graph.learnedAliases.size > 64) {
+        while (graph.learnedAliases.size > 128) {
             const first = graph.learnedAliases.keys().next().value;
             if (!first) break;
             graph.learnedAliases.delete(first);
@@ -190,8 +203,8 @@ export function dismissEdgeLeakFlag(graph, npcId, factId) {
     return true;
 }
 
-export function removeLearnedAlias(graph, term) {
-    return forgetLearnedAlias(graph, term);
+export function removeLearnedAlias(graph, term, npcId = '') {
+    return forgetLearnedAlias(graph, term, npcId);
 }
 
 // ==================== v1.0 Phase 3：千楼角色主观阶段结晶 ====================

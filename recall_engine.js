@@ -4,6 +4,7 @@ import { collectVisibleEvidence } from './recall_candidates.js';
 import { scoreLocalEvidence, fuseVectorScores } from './recall_scoring.js';
 import { selectRecallSeeds } from './recall_selection.js';
 import { expandEvidenceLinks } from './recall_expansion.js';
+import { summarizeEpistemicArc } from './epistemic_evolution.js';
 
 function hasMatchingVectors(visible, space) {
     for (const { fact, edge } of visible.values()) {
@@ -43,6 +44,7 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
     }
 
     const rOpts = normalizeRecallV2Options(recallOptions ?? graph.recallOptions);
+    if (recallOptions?.includeCompacted === true) rOpts.includeCompacted = true;
     const view = {
         graph, resolvedNpc, npcEdges, queryText, queryContext, currentMsgId, topK, rOpts,
         visibleFullFloors, hiddenFloorCeiling, fallbackToVisible
@@ -195,6 +197,14 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
                 item.injectSecondOrder = tom.inject;
             }
         }
+    }
+
+    // 方向三：人物认知演变摘要（仅对最终入选的少量活跃事实计算，严格限定 <= currentMsgId 本人视角）
+    const arcCutoff = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
+    for (const item of activeFacts) {
+        const arc = summarizeEpistemicArc(graph, resolvedNpc, item.factId, arcCutoff);
+        item.epistemicArc = arc;
+        if (arc.promptNote) item.epistemicNote = arc.promptNote;
     }
 
     const histLimit = isTemporalRetrospective ? 6 : 3;

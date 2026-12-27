@@ -2,13 +2,16 @@
 // a character must never fall back to it when a later update was private.
 const states = new Set(['open','progress','partial','fulfilled','cancelled','breached']);
 export const pendingCommitment = status => ['open','progress','partial'].includes(status);
-const termFields = ['content','withNpcs','triggerTime','triggerLocation','triggerItems','condition','createdStoryTime'];
+const termFields = ['content','withNpcs','triggerTime','triggerLocation','triggerItems','condition','createdStoryTime','prerequisites','dependsOnIds','linkedFactIds'];
 const validFloor = n => Number.isSafeInteger(n) && n >= 0;
 const text = (s, n) => typeof s === 'string' ? s.replace(/\s+/g, ' ').trim().slice(0,n) : '';
 const ids = a => [...new Set((Array.isArray(a) ? a : []).filter(v => typeof v === 'string' && v.trim()))];
 
 function readVersion(v) {
     if (!validFloor(v?.floor) || !states.has(v.status) || !text(v.content,180)) return null;
+    const prerequisites = ids(v.prerequisites).map(s => text(s, 80)).filter(Boolean).slice(0, 6);
+    const dependsOnIds = ids(v.dependsOnIds).map(s => text(s, 120)).filter(Boolean).slice(0, 4);
+    const linkedFactIds = ids(v.linkedFactIds).map(s => text(s, 300)).filter(Boolean).slice(0, 8);
     return {
         floor:v.floor, status:v.status, content:text(v.content,180),
         ...(text(v.actorId,120) && v.factId && text(v.quote,1200) && {actorId:text(v.actorId,120)}),
@@ -16,6 +19,9 @@ function readVersion(v) {
         condition:text(v.condition,120), triggerTime:text(v.triggerTime,48),
         triggerLocation:text(v.triggerLocation,48), createdStoryTime:text(v.createdStoryTime,100),
         triggerItems:ids(v.triggerItems).map(s => text(s,32)).slice(0,6),
+        ...(prerequisites.length ? { prerequisites } : {}),
+        ...(dependsOnIds.length ? { dependsOnIds } : {}),
+        ...(linkedFactIds.length ? { linkedFactIds } : {}),
         factId:text(v.factId,300) || null, quote:text(v.quote,1200),
         source: ['backfill','realtime','manual'].includes(v.source) ? v.source : 'legacy',
         ...(Array.isArray(v.changed) && {changed:termFields.filter(key=>v.changed.includes(key))}),
@@ -32,7 +38,12 @@ function applyTerms(previous, v) {
     if (!previous) return null;
     const next = {...v};
     if (v.keepStatus) next.status = previous.status;
-    for (const k of termFields) if (!v.changed.includes(k)) next[k] = previous[k];
+    for (const k of termFields) {
+        if (!v.changed.includes(k)) {
+            if (previous[k] !== undefined) next[k] = previous[k];
+            else delete next[k];
+        }
+    }
     if (!v.changed.includes('content')) {
         for (const k of ['triggerTime','triggerLocation','condition']) {
             if (v.changed.includes(k) && previous[k] && next[k] && previous[k] !== next[k]) {
@@ -48,6 +59,9 @@ function projected(c, v, knowers) {
     return {
         id:c.id, ...(c.externalRef ? {externalRef:c.externalRef} : {}),
         ...data, knowers, withNpcs:[...data.withNpcs], triggerItems:[...data.triggerItems],
+        ...(Array.isArray(data.prerequisites) && data.prerequisites.length ? { prerequisites: [...data.prerequisites] } : {}),
+        ...(Array.isArray(data.dependsOnIds) && data.dependsOnIds.length ? { dependsOnIds: [...data.dependsOnIds] } : {}),
+        ...(Array.isArray(data.linkedFactIds) && data.linkedFactIds.length ? { linkedFactIds: [...data.linkedFactIds] } : {}),
         createdAtMsg:c.createdAtMsg, updatedAtMsg:floor,
         resolvedAtMsg:pendingCommitment(v.status) ? null : floor
     };

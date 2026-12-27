@@ -3,6 +3,7 @@ import { visibleLexicon } from './recall_lexicon.js';
 import { wordSegmenter, words } from './graph_primitives.js';
 import { containsLabel } from './recall_paths.js';
 import { wakeNpcThreads } from './narrative_threads.js';
+import { isEdgeLeakQuarantined } from './recall_feedback.js';
 
 const SHORT_DIGIT_NOISE_RE = /^\d{1,2}$/;
 const COMPOUND_TAIL_STOPWORDS = new Set([
@@ -59,8 +60,16 @@ export function collectVisibleEvidence({
     }
     for (const factId of npcEdges.keys()) {
         const fact = graph.facts.get(factId);
+        if (!fact || (fact.compacted && !rOpts?.includeCompacted)) continue;
         const edge = graph._evidenceAt(resolvedNpc, factId, currentMsgId ?? Infinity);
-        if (!edge) continue;
+        if (!edge || isEdgeLeakQuarantined(edge)) continue;
+        if (edge.mergedInto) {
+            const masterFact = graph.facts.get(edge.mergedInto);
+            const masterEdge = masterFact && !graph.isFactSourceDeleted?.(masterFact)
+                ? graph._evidenceAt(resolvedNpc, edge.mergedInto, currentMsgId ?? Infinity)
+                : null;
+            if (masterEdge && !masterEdge.forgotten && !isEdgeLeakQuarantined(masterEdge)) continue;
+        }
         visible.set(factId, { fact, edge });
         if (!edge.distortedContent) {
             if (Array.isArray(fact.entities)) visibleDictTerms.push(...fact.entities);
@@ -156,14 +165,18 @@ export function collectVisibleEvidence({
         }
     }
 
-    // 聊天级学习代称扩展：仅当查询出现代称且规范词命中当前角色可见子图时扩展（绝不跨角色泄密）
+    // 角色级学习代称扩展：严格要求 (1) 属于当前角色、(2) 习得楼层 <= 当前检索楼层、(3) 规范词命中当前角色可见子图
     const aliasExpandedTerms = [];
     const aliasBoostedTerms = new Set();
+    const activeFloor = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
     if (graph.learnedAliases instanceof Map && graph.learnedAliases.size > 0) {
         const seenCanon = new Set();
         for (const entry of graph.learnedAliases.values()) {
-            const termLow = String(entry?.term || '').trim().toLowerCase();
-            const canonRaw = String(entry?.canonical || '').trim();
+            if (!entry || entry.legacyUnscoped || !entry.npcId || entry.npcId !== resolvedNpc) continue;
+            const learnedFloor = Number.isInteger(entry.floor) ? entry.floor : Infinity;
+            if (learnedFloor > activeFloor) continue;
+            const termLow = String(entry.term || '').trim().toLowerCase();
+            const canonRaw = String(entry.canonical || '').trim();
             const canonLow = canonRaw.toLowerCase();
             if (termLow.length < 2 || canonLow.length < 2 || seenCanon.has(canonLow)) continue;
             if (!containsLabel(query, termLow)) continue;

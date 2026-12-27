@@ -100,7 +100,9 @@ function exportEvidence(e) {
         ...(Array.isArray(e.negativeTriggers) && e.negativeTriggers.length ? { negativeTriggers: e.negativeTriggers } : {}),
         ...(Number.isInteger(e.noiseCount) && e.noiseCount > 0 ? { noiseCount: e.noiseCount } : {}),
         ...(Number.isInteger(e.hitCount) && e.hitCount > 0 ? { hitCount: e.hitCount } : {}),
+        ...(e.hitScope === 'scene' || e.hitScope === 'global' ? { hitScope: e.hitScope } : {}),
         ...(Number.isInteger(e.staleCount) && e.staleCount > 0 ? { staleCount: e.staleCount } : {}),
+        ...(typeof e.mergedInto === 'string' && e.mergedInto ? { mergedInto: e.mergedInto } : {}),
         ...(e.leakFlag && typeof e.leakFlag === 'object' ? { leakFlag: { ...e.leakFlag } } : {})
     };
 }
@@ -128,12 +130,21 @@ function restoreFeedback(edge, raw) {
     }
     if (Number.isInteger(raw.noiseCount) && raw.noiseCount > 0) edge.noiseCount = Math.min(5, raw.noiseCount);
     if (Number.isInteger(raw.hitCount) && raw.hitCount > 0) edge.hitCount = Math.min(6, raw.hitCount);
+    if (raw.hitScope === 'scene' || raw.hitScope === 'global') edge.hitScope = raw.hitScope;
     if (Number.isInteger(raw.staleCount) && raw.staleCount > 0) edge.staleCount = Math.min(3, raw.staleCount);
+    if (typeof raw.mergedInto === 'string' && raw.mergedInto.trim()) edge.mergedInto = raw.mergedInto.trim();
     if (raw.leakFlag && typeof raw.leakFlag === 'object' && Number.isInteger(raw.leakFlag.floor)) {
+        const status = ['quarantined', 'verified', 'manual_protected', 'revoked'].includes(raw.leakFlag.status)
+            ? raw.leakFlag.status
+            : 'quarantined';
         edge.leakFlag = {
             floor: raw.leakFlag.floor,
+            status,
             reason: String(raw.leakFlag.reason || '').slice(0, 120),
-            ...(raw.leakFlag.logId ? { logId: String(raw.leakFlag.logId).slice(0, 64) } : {})
+            ...(raw.leakFlag.logId ? { logId: String(raw.leakFlag.logId).slice(0, 64) } : {}),
+            ...(typeof raw.leakFlag.reviewStatus === 'string' && raw.leakFlag.reviewStatus ? { reviewStatus: raw.leakFlag.reviewStatus.slice(0, 32) } : {}),
+            ...(typeof raw.leakFlag.reviewReason === 'string' && raw.leakFlag.reviewReason ? { reviewReason: raw.leakFlag.reviewReason.slice(0, 140) } : {}),
+            ...(Number.isFinite(Number(raw.leakFlag.reviewedAt)) && Number(raw.leakFlag.reviewedAt) > 0 ? { reviewedAt: Number(raw.leakFlag.reviewedAt) } : {})
         };
     }
 }
@@ -719,12 +730,20 @@ export async function importGraphJson(text, targetGraph) {
             const sameFact = previous && previous.eventId === ev.id &&
                 previous.messageId === (f.messageId ?? Number(ev.messageId ?? 0));
             const segmented = Number.isInteger(ev.segmentIndex) && Number.isInteger(f.segmentIndex) && f.segmentIndex >= 0;
-            if (f.identityQuote === false || f.authorRevoked || f.authorOriginalContent || sameFact || segmented || f.manual || f.narratorBackground === true || f.narratorChoice || f.evidenceIssue === true) {
+            const hasTierMeta = ['core', 'long_term', 'episodic', 'transient'].includes(f.memoryTier) || (f.compacted && typeof f.compacted === 'object');
+            if (f.identityQuote === false || f.authorRevoked || f.authorOriginalContent || sameFact || segmented || f.manual || f.narratorBackground === true || f.narratorChoice || f.evidenceIssue === true || hasTierMeta) {
                 edits.set(f.id, {
                     ...authorFields(f, sameFact ? previous : null),
                     ...narratorFields(sameFact && f.narratorBackground == null && !f.narratorChoice ? previous : f),
                     ...(f.manual === true && {manual: true}),
-                    ...(segmented && { segmentIndex: f.segmentIndex })
+                    ...(segmented && { segmentIndex: f.segmentIndex }),
+                    ...(['core', 'long_term', 'episodic', 'transient'].includes(f.memoryTier) ? { memoryTier: f.memoryTier } : {}),
+                    ...(f.compacted && typeof f.compacted === 'object' ? { compacted: {
+                        atFloor: Number.isInteger(f.compacted.atFloor) ? f.compacted.atFloor : (Number(ev.messageId) || 0),
+                        tier: 'transient',
+                        reason: String(f.compacted.reason || '').slice(0, 120),
+                        ts: Number(f.compacted.ts) || 0
+                    } } : {})
                 });
             }
             cleanFacts.push({
@@ -775,6 +794,8 @@ export async function importGraphJson(text, targetGraph) {
             const fact = targetGraph.facts?.get(id);
             if (!fact) continue;
             if (edit.segmentIndex != null) fact.segmentIndex = edit.segmentIndex;
+            if (edit.memoryTier) fact.memoryTier = edit.memoryTier;
+            if (edit.compacted) fact.compacted = { ...edit.compacted };
             Object.assign(fact, narratorFields({ ...edit, isSecret: fact.isSecret }));
             if (edit.identityQuote === false) {
                 fact.identityQuote = false;
@@ -1025,6 +1046,8 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
                 ...(Array.isArray(f.focalEntities) && f.focalEntities.length ? { focalEntities: f.focalEntities } : {}),
                 ...(Array.isArray(f.secondaryEntities) && f.secondaryEntities.length ? { secondaryEntities: f.secondaryEntities } : {}),
                 ...(f.importance ? { importance: f.importance } : {}),
+                ...(f.memoryTier ? { memoryTier: f.memoryTier } : {}),
+                ...(f.compacted && typeof f.compacted === 'object' ? { compacted: { ...f.compacted } } : {}),
                 keywords: f.keywords,
                 isSecret: f.isSecret,
                 ...(f.isCore && { isCore: true }),

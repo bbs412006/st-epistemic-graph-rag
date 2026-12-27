@@ -56,7 +56,7 @@ Output ONLY a single valid JSON object with NO markdown fences or commentary:
     { "id": "仅限从落选候选池里原样复制真正漏召回的id（群像模式含角色前缀）", "reason": "为何应召回(<=40字)", "triggers": ["可选:1-3个能在下次提问精准唤醒该记忆的2-8字短词"] }
   ],
   "aliasHints": [
-    { "term": "可选:用户或正文里的代称/简称/黑话", "canonical": "图谱里对应的正式称呼或核心实体" }
+    { "term": "可选:用户或正文里的代称/简称/黑话", "canonical": "图谱里对应的正式称呼或核心实体", "npcId": "可选:群像模式填知晓该代称的具体角色名" }
   ]
 }
 Rules:
@@ -366,11 +366,12 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
             const canonical = String(row.canonical || '').trim()
                 .replace(/^[「」『』“”"'《》【】\[\]()（）]+|[「」『』“”"'《》【】\[\]()（）]+$/g, '')
                 .trim();
+            const npcId = clip(String(row.npcId ?? row.npc ?? '').trim(), 40);
             if (!term || canonical.length < 2 || canonical.length > 20 || /[{}:;\\/<>\n\r\t]/.test(canonical)) continue;
-            const key = term.toLowerCase();
-            if (key === canonical.toLowerCase() || seenAlias.has(key)) continue;
+            const key = `${npcId.toLowerCase()}::${term.toLowerCase()}`;
+            if (term.toLowerCase() === canonical.toLowerCase() || seenAlias.has(key)) continue;
             seenAlias.add(key);
-            aliasHints.push({ term, canonical });
+            aliasHints.push({ term, canonical, ...(npcId ? { npcId } : {}) });
             if (aliasHints.length >= 4) break;
         }
     }
