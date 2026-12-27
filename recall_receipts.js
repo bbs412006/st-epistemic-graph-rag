@@ -107,27 +107,32 @@ export function persistFallbackRecall(captured) {
 
 // Bind the actual reply independently of graph extraction or local storage
 // failures. Only the serial worker may send a score request, after ingest.
-export function bindRecallReply(ctx, captured, floor) {
+export function bindRecallReply(ctx, captured, floor, { allowEmpty = false } = {}) {
     if (!captured?.recallLogId || captured.chatId !== ctx.chatId || !getSettings().enabled) return;
     const msg = ctx.chat[floor];
     const prose = extractQueryFloorText(msg, currentStoryFilter(), floor).text.trim();
     const entry = prose && memoryLogStore?.attachReply(ctx.chatId, captured.recallLogId, prose, {
         chat:ctx.chat, floor, stamp:logFloorStamp
     });
-    captured.replySettled = true;
-    captured.replyVerified = entry?.deliveryStatus === 'sent';
-    return {prose, bound:Boolean(entry?.replyStamp)};
+    const bound = Boolean(entry?.replyStamp);
+    if (bound || allowEmpty) {
+        captured.replySettled = true;
+        captured.replyVerified = entry?.deliveryStatus === 'sent';
+    }
+    return {prose, bound};
 }
 
-export function finishRecallReply(captured) {
+export function finishRecallReply(captured, { allowEmpty = false } = {}) {
     const id = captured?.recallLogId;
     if (!id || !captured.replySettled || scoreState.settledRecallLogIds.has(id) ||
         captured.chatId !== currentChatId() || captured.chatId !== storeState.activeGraphChatId) return;
+    const entry = memoryLogStore.getEntry(captured.chatId, id);
+    if (!entry) return;
+    if (!allowEmpty && !entry.replyStamp) return;
     rememberSettledRecallLog(id);
     const settings = getSettings();
     if (settings.enabled && settings.autoJudgeRecall === true) {
-        const entry=memoryLogStore.getEntry(captured.chatId,id);
-        if (entry?.replyStamp && !entry.recallSkipped && !isRecallEntryAlreadyRated(entry)) {
+        if (!entry.recallSkipped && !isRecallEntryAlreadyRated(entry)) {
             memoryLogStore.retainJudge?.(captured.chatId,id);
             scoreState.judgeTickets.set(id,{chatId:captured.chatId,route:captured.analysisRoute,
                 prefix:judgePrefix(getContext(),entry.floor)});

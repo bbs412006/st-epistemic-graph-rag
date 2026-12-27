@@ -66,6 +66,7 @@ export class LongTermEpistemicGraph {
         this.swipeBranches = new Map();    // Map<floorIndex, Map<swipeId, Snapshot>> (最多保留最近 3 个楼层)
         this.verifiedRecalls = new Map();  // request ID -> selected reply floor and authorized NPC/fact pairs
         this.judgeFeedback = new Map();    // Branch-bound, applied verdicts travel with the edge weights.
+        this.learnedAliases = new Map();   // termLower -> { term, canonical, count, floor }
         this.recallLog = new Map();        // Map<floorIndex, Map<npcId, Set<factId>>> (按楼层索引的记忆提及记录)
         this.graphVersion = 0;             // 图谱变更版本号（用于派生事件段缓存失效）
         this._episodeCache = new Map();    // npcId -> { cacheKey, episodes }
@@ -502,6 +503,8 @@ export class LongTermEpistemicGraph {
     // Per-edge feedback and revocable chapter summaries.
     applyJudgeFeedback(...args) { return memoryLearning.applyJudgeFeedback(this, ...args); }
     clearEdgeFeedback(npcId, factId) { return memoryLearning.clearEdgeFeedback(this, npcId, factId); }
+    dismissEdgeLeakFlag(npcId, factId) { return memoryLearning.dismissEdgeLeakFlag(this, npcId, factId); }
+    removeLearnedAlias(term) { return memoryLearning.removeLearnedAlias(this, term); }
     getNpcChapters(npcId) { return memoryLearning.getNpcChapters(this, npcId); }
     upsertNpcChapter(...args) { return memoryLearning.upsertNpcChapter(this, ...args); }
     deleteNpcChapter(npcId, chapterId) { return memoryLearning.deleteNpcChapter(this, npcId, chapterId); }

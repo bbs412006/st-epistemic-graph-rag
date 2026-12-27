@@ -289,7 +289,11 @@ export function grantManualKnowledge(graph, npcId, factId, options = {}) {
         ...(validSrc === prior?.sourceType && prior.noticedCue && {noticedCue: prior.noticedCue}),
         ...(cleanDistorted ? { distortedContent: cleanDistorted } : {}),
         ...(Array.isArray(prior?.learnedTriggers) ? { learnedTriggers: [...prior.learnedTriggers] } : {}),
-        ...(Number.isInteger(prior?.noiseCount) && prior.noiseCount > 0 ? { noiseCount: prior.noiseCount } : {})
+        ...(Array.isArray(prior?.negativeTriggers) ? { negativeTriggers: [...prior.negativeTriggers] } : {}),
+        ...(Number.isInteger(prior?.noiseCount) && prior.noiseCount > 0 ? { noiseCount: prior.noiseCount } : {}),
+        ...(Number.isInteger(prior?.hitCount) && prior.hitCount > 0 ? { hitCount: prior.hitCount } : {}),
+        ...(Number.isInteger(prior?.staleCount) && prior.staleCount > 0 ? { staleCount: prior.staleCount } : {}),
+        ...(prior?.leakFlag && typeof prior.leakFlag === 'object' ? { leakFlag: { ...prior.leakFlag } } : {})
     };
     let updated;
     if (options.replace && prior) {

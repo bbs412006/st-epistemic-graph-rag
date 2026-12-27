@@ -97,7 +97,11 @@ function exportEvidence(e) {
         ...(e.basisFactIds && { basisFactIds: e.basisFactIds }),
         ...(e.conflictRumor && { conflictRumor: e.conflictRumor }),
         ...(Array.isArray(e.learnedTriggers) && e.learnedTriggers.length ? { learnedTriggers: e.learnedTriggers } : {}),
-        ...(Number.isInteger(e.noiseCount) && e.noiseCount > 0 ? { noiseCount: e.noiseCount } : {})
+        ...(Array.isArray(e.negativeTriggers) && e.negativeTriggers.length ? { negativeTriggers: e.negativeTriggers } : {}),
+        ...(Number.isInteger(e.noiseCount) && e.noiseCount > 0 ? { noiseCount: e.noiseCount } : {}),
+        ...(Number.isInteger(e.hitCount) && e.hitCount > 0 ? { hitCount: e.hitCount } : {}),
+        ...(Number.isInteger(e.staleCount) && e.staleCount > 0 ? { staleCount: e.staleCount } : {}),
+        ...(e.leakFlag && typeof e.leakFlag === 'object' ? { leakFlag: { ...e.leakFlag } } : {})
     };
 }
 
@@ -117,9 +121,21 @@ function exportAccount(npcId, edge, fact, excluded) {
 
 function restoreFeedback(edge, raw) {
     if (Array.isArray(raw.learnedTriggers) && raw.learnedTriggers.length) {
-        edge.learnedTriggers = [...new Set(raw.learnedTriggers.filter(t => typeof t === 'string' && t.trim()).map(t => t.trim()))].slice(-8);
+        edge.learnedTriggers = [...new Set(raw.learnedTriggers.filter(t => typeof t === 'string' && t.trim()).map(t => t.trim()))].slice(-10);
+    }
+    if (Array.isArray(raw.negativeTriggers) && raw.negativeTriggers.length) {
+        edge.negativeTriggers = [...new Set(raw.negativeTriggers.filter(t => typeof t === 'string' && t.trim()).map(t => t.trim()))].slice(-6);
     }
     if (Number.isInteger(raw.noiseCount) && raw.noiseCount > 0) edge.noiseCount = Math.min(5, raw.noiseCount);
+    if (Number.isInteger(raw.hitCount) && raw.hitCount > 0) edge.hitCount = Math.min(6, raw.hitCount);
+    if (Number.isInteger(raw.staleCount) && raw.staleCount > 0) edge.staleCount = Math.min(3, raw.staleCount);
+    if (raw.leakFlag && typeof raw.leakFlag === 'object' && Number.isInteger(raw.leakFlag.floor)) {
+        edge.leakFlag = {
+            floor: raw.leakFlag.floor,
+            reason: String(raw.leakFlag.reason || '').slice(0, 120),
+            ...(raw.leakFlag.logId ? { logId: String(raw.leakFlag.logId).slice(0, 64) } : {})
+        };
+    }
 }
 
 // A version belongs to the enclosing listener and fact. Neither can be

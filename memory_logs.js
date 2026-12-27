@@ -59,6 +59,10 @@ function normalizeScoreBreakdown(b) {
         ...(b.llmScore != null && Number.isFinite(Number(b.llmScore)) ? { llmScore: Number(b.llmScore) } : {}),
         ...(b.rerankScore != null && Number.isFinite(Number(b.rerankScore)) ? { rerankScore: Number(b.rerankScore) } : {}),
         ...(b.isTemporal ? { isTemporal: true } : {}),
+        ...(Number.isFinite(Number(b.hitBoost)) && Number(b.hitBoost) > 0 ? { hitBoost: Number(b.hitBoost) } : {}),
+        ...(Number.isFinite(Number(b.avoidPenalty)) && Number(b.avoidPenalty) > 0 ? { avoidPenalty: Number(b.avoidPenalty) } : {}),
+        ...(Number.isFinite(Number(b.staleMultiplier)) && Number(b.staleMultiplier) < 1 ? { staleMultiplier: Number(b.staleMultiplier) } : {}),
+        ...(b.leakFlag ? { leakFlag: true } : {}),
         fromEpisode: Boolean(b.fromEpisode),
         mmrSelected: Boolean(b.mmrSelected),
         expanded: Boolean(b.expanded),
@@ -110,10 +114,17 @@ function normalizeRunnerUpCandidate(item) {
             ? [...new Set(item.sharedNpcs.map(n => clipText(n, 60)).filter(Boolean))].slice(0, 8)
             : [],
         messageId: Number.isFinite(Number(item.messageId)) ? Number(item.messageId) : 0,
+        ...(Number.isFinite(Number(item.learnedAtMsg)) ? { learnedAtMsg: Number(item.learnedAtMsg) } : {}),
         effectiveText: clipText(item.effectiveText || '', 220),
         sourceType: clipText(item.sourceType || '', 24),
-        score: Number.isFinite(scoreNum) ? Math.round(scoreNum * 1000) / 1000 : 0
+        score: Number.isFinite(scoreNum) ? Math.round(scoreNum * 1000) / 1000 : 0,
+        ...(item.retroProbed ? { retroProbed: true } : {})
     };
+}
+
+function normalizeTermList(arr, maxCount = 4) {
+    if (!Array.isArray(arr)) return [];
+    return arr.map(t => clipText(String(t || '').trim(), 24)).filter(t => t.length >= 2).slice(0, maxCount);
 }
 
 export function normalizeAiEval(raw = null, fallbackNow = Date.now()) {
@@ -158,7 +169,14 @@ export function normalizeAiEval(raw = null, fallbackNow = Date.now()) {
             const mark = typeof v === 'string' ? v : v?.mark;
             if (!cleanKey || !VALID_ITEM_MARKS.has(mark)) continue;
             itemMarks[cleanKey] = mark;
-            itemVerdicts[cleanKey] = { mark, reason: clipText(typeof v === 'object' ? v.reason : '', 120) };
+            const triggers = typeof v === 'object' ? normalizeTermList(v.triggers, 3) : [];
+            const avoidTerms = typeof v === 'object' ? normalizeTermList(v.avoidTerms, 3) : [];
+            itemVerdicts[cleanKey] = {
+                mark,
+                reason: clipText(typeof v === 'object' ? v.reason : '', 120),
+                ...(triggers.length ? { triggers } : {}),
+                ...(avoidTerms.length ? { avoidTerms } : {})
+            };
         }
     }
     if (raw.itemMarks && typeof raw.itemMarks === 'object') {
@@ -170,14 +188,25 @@ export function normalizeAiEval(raw = null, fallbackNow = Date.now()) {
         }
     }
     const missedCandidates = Array.isArray(raw.missedCandidates)
-        ? raw.missedCandidates.slice(0, 8).map(m => ({
-            factId: String(m?.factId || '').trim(),
-            shortId: String(m?.shortId || m?.factId || '').trim(),
-            npcId: clipText(m?.npcId || '', 60),
-            messageId: Number.isFinite(Number(m?.messageId)) ? Number(m.messageId) : 0,
-            effectiveText: clipText(m?.effectiveText || '', 180),
-            reason: clipText(m?.reason || '', 140)
-        })).filter(m => m.factId)
+        ? raw.missedCandidates.slice(0, 8).map(m => {
+            const triggers = normalizeTermList(m?.triggers, 4);
+            return {
+                factId: String(m?.factId || '').trim(),
+                shortId: String(m?.shortId || m?.factId || '').trim(),
+                npcId: clipText(m?.npcId || '', 60),
+                messageId: Number.isFinite(Number(m?.messageId)) ? Number(m.messageId) : 0,
+                effectiveText: clipText(m?.effectiveText || '', 180),
+                reason: clipText(m?.reason || '', 140),
+                ...(m?.retroProbed ? { retroProbed: true } : {}),
+                ...(triggers.length ? { triggers } : {})
+            };
+        }).filter(m => m.factId)
+        : [];
+    const aliasHints = Array.isArray(raw.aliasHints)
+        ? raw.aliasHints.slice(0, 4).map(a => ({
+            term: clipText(String(a?.term || '').trim(), 24),
+            canonical: clipText(String(a?.canonical || '').trim(), 32)
+        })).filter(a => a.term.length >= 2 && a.canonical.length >= 2 && a.term.toLowerCase() !== a.canonical.toLowerCase())
         : [];
     return {
         status: 'done',
@@ -189,6 +218,7 @@ export function normalizeAiEval(raw = null, fallbackNow = Date.now()) {
         itemMarks,
         itemVerdicts,
         missedCandidates,
+        ...(aliasHints.length ? { aliasHints } : {}),
         model: clipText(raw.model || '', 80),
         evaluatedAt: Number(raw.evaluatedAt) || fallbackNow
     };
@@ -717,6 +747,7 @@ const flowLabels = {
     interrupted_backfill:'上次回填未确认 · 请查看智能补缺',
     interrupted_repair:'上次人物补缺未确认 · 请核对人物档案',
     judgeDropped:'待评队列已满 · 请手动评分', judgeInterrupted:'自动评分已中断 · 可手动评分',
+    judgeRetryWait:'接口限流 · 等待冷却后自动重试评分', judgeSmartSkip:'智能巡检正常 · 本轮已免评',
     judgeTimeout:'评分请求超时 · 结果未知，请核实后重试',
     archive:'三红归档开始', archived:'三红归档完成', skipped:'本轮无需归档', review:'约定与伏笔已核对',
     ruby:'RUBY 开始分析', rubyDone:'RUBY 分析完成', rubySkip:'未采用 RUBY 建议', archiveFailed:'三红归档未完成',
@@ -800,7 +831,7 @@ export function createMemoryLogStore({
                     items: Array.isArray(item.items) ? item.items.map(normalizeRecallItem).filter(Boolean) : [],
                     historicalItems: Array.isArray(item.historicalItems) ? item.historicalItems.map(normalizeRecallItem).filter(Boolean) : [],
                     runnerUpCandidates: Array.isArray(item.runnerUpCandidates)
-                        ? item.runnerUpCandidates.map(normalizeRunnerUpCandidate).filter(Boolean).slice(0, 12)
+                        ? item.runnerUpCandidates.map(normalizeRunnerUpCandidate).filter(Boolean).slice(0, 17)
                         : [],
                     replyExcerpt: clipHeadTail(item.replyExcerpt || '', MAX_REPLY_EXCERPT_CHARS),
                     aiEval: normalizeAiEval(item.aiEval, item.ts || now())
@@ -814,7 +845,7 @@ export function createMemoryLogStore({
             }
             const restored = out.at(-1);
             if (restored.kind === 'recall' && (restored.aiEval?.status === 'pending' ||
-                ['judgeQueued','judgeLinked','judgePaused','judgeBusy'].includes(restored.autoJudgeStatus))) {
+                ['judgeQueued','judgeLinked','judgePaused','judgeBusy','judgeRetryWait'].includes(restored.autoJudgeStatus))) {
                 // A reload cannot resume a live provider call. Do not charge
                 // for it twice or leave a permanent "running" indicator.
                 if (restored.aiEval?.status === 'pending') restored.aiEval = null;
@@ -935,8 +966,23 @@ export function createMemoryLogStore({
                         ...entry.aiEval,
                         ...(entry.aiEval.dimensions ? { dimensions: { ...entry.aiEval.dimensions } } : {}),
                         ...(entry.aiEval.itemMarks ? { itemMarks: { ...entry.aiEval.itemMarks } } : {}),
-                        ...(entry.aiEval.itemVerdicts ? { itemVerdicts: { ...entry.aiEval.itemVerdicts } } : {}),
-                        ...(Array.isArray(entry.aiEval.missedCandidates) ? { missedCandidates: entry.aiEval.missedCandidates.map(m => ({ ...m })) } : {})
+                        ...(entry.aiEval.itemVerdicts ? {
+                            itemVerdicts: Object.fromEntries(Object.entries(entry.aiEval.itemVerdicts).map(([k, v]) => [
+                                k,
+                                v && typeof v === 'object' ? {
+                                    ...v,
+                                    ...(Array.isArray(v.triggers) ? { triggers: [...v.triggers] } : {}),
+                                    ...(Array.isArray(v.avoidTerms) ? { avoidTerms: [...v.avoidTerms] } : {})
+                                } : v
+                            ]))
+                        } : {}),
+                        ...(Array.isArray(entry.aiEval.missedCandidates) ? {
+                            missedCandidates: entry.aiEval.missedCandidates.map(m => ({
+                                ...m,
+                                ...(Array.isArray(m.triggers) ? { triggers: [...m.triggers] } : {})
+                            }))
+                        } : {}),
+                        ...(Array.isArray(entry.aiEval.aliasHints) ? { aliasHints: entry.aiEval.aliasHints.map(a => ({ ...a })) } : {})
                     } : null
                 }
                 : {})
@@ -1204,6 +1250,40 @@ export function createMemoryLogStore({
             encoded.delete(target);
             persistChat(cid, list);
             return target;
+        },
+
+        attachRetroCandidates(chatId, logId, retroList = []) {
+            const cid = String(chatId || '').trim();
+            if (!cid || !logId || !Array.isArray(retroList) || !retroList.length) return null;
+            const list = loadChat(cid);
+            const target = receipt(list, cid, logId);
+            if (!target || target.kind !== 'recall' || target.traceReduced) return null;
+            const baseRunners = (Array.isArray(target.runnerUpCandidates) ? target.runnerUpCandidates : [])
+                .filter(c => c && !c.retroProbed);
+            const seen = new Set();
+            const addKey = (it) => {
+                if (!it?.factId) return;
+                const npc = it.npcId || (!target.isSceneMode ? target.speaker : '');
+                seen.add(`${npc || ''}::${it.factId}`);
+            };
+            for (const it of (Array.isArray(target.items) ? target.items : [])) addKey(it);
+            for (const it of baseRunners) addKey(it);
+            const added = [];
+            for (const raw of retroList) {
+                const norm = normalizeRunnerUpCandidate({ ...raw, retroProbed: true });
+                if (!norm) continue;
+                const npc = norm.npcId || (!target.isSceneMode ? target.speaker : '');
+                const k = `${npc || ''}::${norm.factId}`;
+                if (seen.has(k)) continue;
+                seen.add(k);
+                added.push(norm);
+                if (added.length >= 5) break;
+            }
+            if (!added.length) return this.getEntry(cid, logId);
+            target.runnerUpCandidates = [...baseRunners.slice(0, 12), ...added];
+            encoded.delete(target);
+            persistChat(cid, list);
+            return this.getEntry(cid, logId);
         },
 
         setAutoJudgeStatus(chatId, logId, code) {

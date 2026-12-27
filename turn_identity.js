@@ -15,15 +15,19 @@ export function matchesTurn(event, source) {
 // Cache the filtered fingerprint per host message. A long chat should not
 // allocate another full transcript every time a pending job revalidates.
 const storyKeys=new WeakMap();
+const NON_STORY_META_RE = /<(ta_record|ta_plan|ta_hub|ta_choices|ta_meta|ta_graph_delta|haro_graph_delta|eg_graph_delta)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 function sourceKey(row) {
     if (!row) return '';
     const {role,text}=rowData(row);
     const key=JSON.stringify([role,row.name,row.swipe_id??0,row.force_avatar,row.personaId]);
     const cached=storyKeys.get(row);
     if (cached && cached.text===text && cached.key===key) return cached.stamp;
-    const story=role==='assistant' && /<ta_zh\b/i.test(text) ?
-        String(text).replace(/(<\/ta_zh\s*>)([\s\S]*)/i,(_,end,suffix)=>
-            end+suffix.replace(/<ta_record\b[^>]*>[\s\S]*?<\/ta_record\s*>/gi,'')):text;
+    let story = String(text || '');
+    if (role === 'assistant') {
+        story = /<ta_zh\b/i.test(story)
+            ? story.replace(/(<\/ta_zh\s*>)([\s\S]*)/i, (_, end, suffix) => end + suffix.replace(NON_STORY_META_RE, ''))
+            : story.replace(NON_STORY_META_RE, '');
+    }
     const stamp=floorStamp({name:key,mes:story});
     storyKeys.set(row,{text,key,stamp});
     return stamp;

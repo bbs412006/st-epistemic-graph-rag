@@ -61,6 +61,7 @@ export function serialize(graph, { binaryEmbeddings = false, includeEmbeddings =
         })),
         ...(graph.judgeFeedback.size && {judgeFeedback:Array.from(graph.judgeFeedback, ([key, state]) =>
             [key, {marks:{...state.marks}, missedKeys:[...(state.missedKeys||[])], ...readContribution(state)}])}),
+        ...(graph.learnedAliases?.size && {learnedAliases:Array.from(graph.learnedAliases.entries()).map(([k, v]) => [k, { ...v }])}),
         ...(graph.recallLog.size ? {
             recallLog: Array.from(graph.recallLog.entries()).map(([floor, npcMap]) => [
                 floor,
@@ -212,9 +213,25 @@ export function deserialize(graph, data) {
             const [key, saved] = row;
             const marks = Object.create(null);
             for (const [id, mark] of Object.entries(saved.marks)) {
-                if (mark === 'noise' || mark === 'hit') marks[id] = mark;
+                if (['noise', 'hit', 'stale', 'leak'].includes(mark)) marks[id] = mark;
             }
             graph.judgeFeedback.set(key, {...readContribution(saved),marks, missedKeys:new Set(saved.missedKeys.filter(k => typeof k === 'string'))});
+        }
+    }
+    graph.learnedAliases = new Map();
+    if (Array.isArray(data.learnedAliases)) {
+        for (const row of data.learnedAliases.slice(0, 64)) {
+            if (!Array.isArray(row) || typeof row[0] !== 'string' || !row[1] || typeof row[1] !== 'object') continue;
+            const term = typeof row[1].term === 'string' ? row[1].term.trim().slice(0, 24) : '';
+            const canonical = typeof row[1].canonical === 'string' ? row[1].canonical.trim().slice(0, 32) : '';
+            if (term.length < 2 || canonical.length < 2) continue;
+            graph.learnedAliases.set(term.toLowerCase(), {
+                term,
+                canonical,
+                count: Math.max(1, Number(row[1].count) || 1),
+                floor: Number.isInteger(row[1].floor) ? row[1].floor : 0,
+                ...(row[1].manual ? { manual: true } : {})
+            });
         }
     }
     graph.recallLog = new Map();

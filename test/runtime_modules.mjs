@@ -27,3 +27,4 @@ export * from '../text_norm.js';
 export * from '../schema_registry.js';
 export * from '../turn_lease.js';
 export * from '../runtime_bus.js';
+export { probeRetroMissedCandidates, shouldTriggerSmartAutoJudge } from '../epistemic_feedback.js';

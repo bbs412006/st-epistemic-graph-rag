@@ -12,33 +12,273 @@ const FEEDBACK_STOPWORDS = new Set([
     '我们', '你们', '他们', '她们', '自己', '这里', '那里', '什么', '怎么', '为什么', '哪里', '哪个',
     '时候', '现在', '刚才', '今天', '昨天', '明天', '已经', '还是', '可以', '不能', '没有', '不是',
     '知道', '记得', '听说', '看到', '觉得', '认为', '真的', '到底', '一下', '那个', '这个', '事情',
-    '东西', '地方', '关于', '之前', '以后', '然后', '但是', '因为', '所以', '如果', '虽然'
+    '东西', '地方', '关于', '之前', '以后', '然后', '但是', '因为', '所以', '如果', '虽然', '就是',
+    '一个', '一些', '这种', '那种', '这样', '那样', '突然', '慢慢', '轻轻', '微微', '似乎', '好像'
 ]);
 
 const wordSeg = new Intl.Segmenter('zh', { granularity: 'word' });
 
-export function extractFeedbackTriggerTerms(queryText = '', existingText = '', selfNames = new Set(), maxTerms = 4) {
-    const q = String(queryText || '').trim();
-    if (!q) return [];
-    const selfSet = selfNames instanceof Set
-        ? new Set([...selfNames].map(s => String(s || '').trim().toLowerCase()))
-        : new Set((Array.isArray(selfNames) ? selfNames : []).map(s => String(s || '').trim().toLowerCase()));
+function toLowerSet(selfNames) {
+    if (selfNames instanceof Set) {
+        return new Set([...selfNames].map(s => String(s || '').trim().toLowerCase()).filter(Boolean));
+    }
+    return new Set((Array.isArray(selfNames) ? selfNames : []).map(s => String(s || '').trim().toLowerCase()).filter(Boolean));
+}
+
+export function sanitizeFeedbackTerms(rawTerms = [], existingText = '', selfNames = new Set(), maxTerms = 4, { skipExisting = true } = {}) {
+    if (!Array.isArray(rawTerms) || !rawTerms.length) return [];
+    const selfSet = toLowerSet(selfNames);
     const existingLower = String(existingText || '').toLowerCase();
     const out = [];
     const seen = new Set();
-    for (const part of wordSeg.segment(q.toLowerCase())) {
-        if (!part.isWordLike) continue;
-        const seg = part.segment.trim();
-        if (seg.length < 2 || seg.length > 10) continue;
-        if (FEEDBACK_STOPWORDS.has(seg)) continue;
-        if (selfSet.has(seg)) continue;
-        if (existingLower.includes(seg)) continue;
-        if (seen.has(seg)) continue;
-        seen.add(seg);
-        out.push(seg);
+    for (const raw of rawTerms) {
+        if (typeof raw !== 'string') continue;
+        const cleaned = raw.trim()
+            .replace(/^[「」『』“”"'《》【】\[\]()（）]+|[「」『』“”"'《》【】\[\]()（）]+$/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+        if (cleaned.length < 2 || cleaned.length > 12) continue;
+        if (/[{}:;\\/<>\n\r\t]/.test(cleaned) || /^[\d\s.,!?;:，。！？；：\-_+=~·…]+$/.test(cleaned)) continue;
+        const low = cleaned.toLowerCase();
+        if (FEEDBACK_STOPWORDS.has(low) || selfSet.has(low)) continue;
+        if (skipExisting && existingLower && existingLower.includes(low)) continue;
+        if (seen.has(low)) continue;
+        seen.add(low);
+        out.push(cleaned);
         if (out.length >= maxTerms) break;
     }
     return out;
+}
+
+export function extractFeedbackTriggerTerms(queryText = '', existingText = '', selfNames = new Set(), maxTerms = 4, queryStart = null) {
+    const raw = String(queryText || '').trim();
+    if (!raw) return [];
+    const selfSet = toLowerSet(selfNames);
+    const existingLower = String(existingText || '').toLowerCase();
+    const scan = (text, limit, out, seen) => {
+        for (const part of wordSeg.segment(text.toLowerCase())) {
+            if (!part.isWordLike) continue;
+            const seg = part.segment.trim();
+            if (seg.length < 2 || seg.length > 10) continue;
+            if (/^\d+$/.test(seg)) continue;
+            if (FEEDBACK_STOPWORDS.has(seg)) continue;
+            if (selfSet.has(seg)) continue;
+            if (existingLower.includes(seg)) continue;
+            if (seen.has(seg)) continue;
+            seen.add(seg);
+            out.push(seg);
+            if (out.length >= limit) break;
+        }
+    };
+    const out = [];
+    const seen = new Set();
+    const hasScopedStart = Number.isInteger(queryStart) && queryStart > 0 && queryStart < raw.length;
+    if (hasScopedStart) {
+        scan(raw.slice(queryStart), maxTerms, out, seen);
+        if (out.length > 0) return out;
+    }
+    scan(raw, maxTerms, out, seen);
+    return out;
+}
+
+function collectProbeTokens(text, selfSet) {
+    const tokens = new Set();
+    if (!text) return tokens;
+    for (const part of wordSeg.segment(String(text).toLowerCase())) {
+        if (!part.isWordLike) continue;
+        const seg = part.segment.trim();
+        if (seg.length < 2 || seg.length > 12 || /^\d+$/.test(seg)) continue;
+        if (FEEDBACK_STOPWORDS.has(seg) || selfSet.has(seg)) continue;
+        tokens.add(seg);
+    }
+    return tokens;
+}
+
+/**
+ * 回复后本地回扫（Post-Reply Retro-Probe）：
+ * 在绝对遵守角色知情隔离与楼层边界的前提下，用「当前轮查询 + 实际回复正文」
+ * 扫描主召回 Top-K 与原落选 Top-10 之外的深层已知记忆，捞出最多 maxResults 条
+ * 疑似漏召回候选供裁判模型审阅（零额外接口开销）。
+ */
+export function probeRetroMissedCandidates(graph, entry = {}, replyText = '', { maxResults = 5 } = {}) {
+    if (!graph?.knowledgeEdges || !graph?.facts || !entry) return [];
+    const reply = String(replyText || entry.replyFull || entry.replyExcerpt || '').trim();
+    const queryRaw = String(entry.queryText || '');
+    const currentQuery = (Number.isInteger(entry.queryStart) && entry.queryStart >= 0 && entry.queryStart < queryRaw.length)
+        ? queryRaw.slice(entry.queryStart)
+        : queryRaw;
+    if (!reply && !currentQuery.trim()) return [];
+    const clippedReply = reply.length > 3600 ? `${reply.slice(0, 2400)}\n${reply.slice(-1200)}` : reply;
+    const probeText = `${currentQuery}\n${clippedReply}`.trim();
+    const probeLower = probeText.toLowerCase();
+    if (!probeLower) return [];
+
+    const floor = Number.isInteger(entry.retrievalMsgId)
+        ? entry.retrievalMsgId
+        : (Number.isInteger(entry.floor) ? entry.floor : Infinity);
+
+    const targetNpcs = [];
+    const seenNpcs = new Set();
+    const pushNpc = (raw) => {
+        const resolved = typeof graph.resolveNpcId === 'function' ? graph.resolveNpcId(raw) : String(raw || '').trim();
+        if (resolved && graph.knowledgeEdges.has(resolved) && !seenNpcs.has(resolved)) {
+            seenNpcs.add(resolved);
+            targetNpcs.push(resolved);
+        }
+    };
+    if (entry.isSceneMode && Array.isArray(entry.sceneNpcs) && entry.sceneNpcs.length) {
+        for (const n of entry.sceneNpcs) pushNpc(n);
+    } else if (entry.speaker) {
+        pushNpc(entry.speaker);
+    }
+    if (!targetNpcs.length) return [];
+
+    const alreadyShown = new Set();
+    const markShown = (it) => {
+        if (!it?.factId) return;
+        const npc = it.npcId || (!entry.isSceneMode ? targetNpcs[0] : '');
+        if (npc) alreadyShown.add(`${npc}::${it.factId}`);
+        if (Array.isArray(it.sharedNpcs)) {
+            for (const sn of it.sharedNpcs) alreadyShown.add(`${sn}::${it.factId}`);
+        }
+    };
+    for (const it of (Array.isArray(entry.items) ? entry.items : [])) markShown(it);
+    for (const it of (Array.isArray(entry.historicalItems) ? entry.historicalItems : [])) markShown(it);
+    for (const it of (Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates : [])) {
+        if (!it?.retroProbed) markShown(it);
+    }
+
+    const candidates = [];
+    for (const npcId of targetNpcs) {
+        const edges = graph.knowledgeEdges.get(npcId);
+        if (!edges || !edges.size) continue;
+        const npcObj = graph.npcs?.get?.(npcId);
+        const selfNames = new Set([npcId, npcObj?.name, ...(Array.isArray(npcObj?.aliases) ? npcObj.aliases : [])]
+            .map(s => String(s || '').trim().toLowerCase()).filter(Boolean));
+        const probeTokens = collectProbeTokens(probeText, selfNames);
+        if (!probeTokens.size) continue;
+
+        for (const [factId] of edges) {
+            if (alreadyShown.has(`${npcId}::${factId}`)) continue;
+            const fact = graph.facts.get(factId);
+            if (!fact || fact.messageId > floor) continue;
+            if (typeof graph.isFactSourceDeleted === 'function' && graph.isFactSourceDeleted(fact)) continue;
+            if (Array.isArray(fact.authorRevoked) && fact.authorRevoked.includes(npcId)) continue;
+            const edge = typeof graph._evidenceAt === 'function'
+                ? graph._evidenceAt(npcId, factId, floor)
+                : edges.get(factId);
+            if (!edge || edge.forgotten || (Number.isInteger(edge.learnedAtMsg) && edge.learnedAtMsg > floor)) continue;
+
+            // Skip facts already superseded in this NPC's own mind as of floor
+            if (fact.supersededBy) {
+                const supEdge = typeof graph._evidenceAt === 'function'
+                    ? graph._evidenceAt(npcId, fact.supersededBy, floor)
+                    : edges.get(fact.supersededBy);
+                if (supEdge && !supEdge.forgotten) continue;
+            }
+
+            const visibleText = String(edge.distortedContent || fact.content || '').trim();
+            if (!visibleText) continue;
+
+            let matchScore = 0;
+            let strongHits = 0;
+            if (!edge.distortedContent) {
+                const ents = new Set([...(Array.isArray(fact.focalEntities) ? fact.focalEntities : []), ...(Array.isArray(fact.entities) ? fact.entities : [])]);
+                for (const ent of ents) {
+                    const cleanEnt = String(ent || '').trim().toLowerCase();
+                    if (cleanEnt.length < 2 || selfNames.has(cleanEnt) || FEEDBACK_STOPWORDS.has(cleanEnt)) continue;
+                    if (probeLower.includes(cleanEnt)) {
+                        matchScore += 2.2;
+                        strongHits++;
+                    }
+                }
+                for (const kw of (Array.isArray(fact.keywords) ? fact.keywords : [])) {
+                    const cleanKw = String(kw || '').trim().toLowerCase();
+                    if (cleanKw.length < 2 || selfNames.has(cleanKw) || FEEDBACK_STOPWORDS.has(cleanKw)) continue;
+                    if (probeLower.includes(cleanKw)) {
+                        matchScore += 1.4;
+                        strongHits++;
+                    }
+                }
+            }
+            if (Array.isArray(edge.learnedTriggers)) {
+                for (const lt of edge.learnedTriggers) {
+                    const cleanLt = String(lt || '').trim().toLowerCase();
+                    if (cleanLt.length >= 2 && probeLower.includes(cleanLt)) {
+                        matchScore += 2.0;
+                        strongHits++;
+                    }
+                }
+            }
+            const factTokens = collectProbeTokens(visibleText, selfNames);
+            let tokenHits = 0;
+            for (const tok of factTokens) {
+                if (probeTokens.has(tok)) {
+                    tokenHits++;
+                    matchScore += 1.0;
+                    if (tokenHits >= 4) break;
+                }
+            }
+            if (matchScore < 2.2 || (strongHits === 0 && tokenHits < 2)) continue;
+            candidates.push({
+                factId: fact.id,
+                shortId: fact.shortId || fact.id,
+                npcId,
+                messageId: Number.isFinite(Number(fact.messageId)) ? Number(fact.messageId) : 0,
+                learnedAtMsg: Number.isFinite(Number(edge.learnedAtMsg)) ? Number(edge.learnedAtMsg) : 0,
+                effectiveText: visibleText.length > 220 ? visibleText.slice(0, 219) + '…' : visibleText,
+                sourceType: edge.sourceType || '',
+                score: Math.round(Math.min(0.99, matchScore / 8) * 1000) / 1000,
+                retroProbed: true,
+                _rawMatch: matchScore
+            });
+        }
+    }
+
+    candidates.sort((a, b) => (b._rawMatch - a._rawMatch) || (b.messageId - a.messageId));
+    return candidates.slice(0, Math.max(0, maxResults)).map(({ _rawMatch, ...rest }) => rest);
+}
+
+/**
+ * 智能按需自动评分判定（autoJudgeMode === 'smart'）：
+ * 本地 0 成本分流，只在冷启动、精排回退、深层疑似漏召回、低召回利用率或定期抽检时触发裁判模型。
+ */
+export function shouldTriggerSmartAutoJudge(entry = {}, replyText = '', { turnsSinceLastRated = 0, retroCandidates = [], ratedCount = 0 } = {}) {
+    if (ratedCount < 3) {
+        return { shouldJudge: true, reason: '冷启动校准' };
+    }
+    const rerankStatus = String(entry.stats?.rerankStatus || entry.stats?.rerankState || '').toLowerCase();
+    if (entry.stats?.rerankFallback || entry.stats?.rerankTimeout || /timeout|fail|error|fallback/.test(rerankStatus)) {
+        return { shouldJudge: true, reason: '精排超时回退' };
+    }
+    if (Array.isArray(retroCandidates) && retroCandidates.some(c => Number(c?.score) >= 0.38)) {
+        return { shouldJudge: true, reason: '疑似漏召回深层记忆' };
+    }
+    const emitted = (Array.isArray(entry.items) ? entry.items : []).filter(it => it?.emitted);
+    if (emitted.length >= 3 && replyText) {
+        const replyLower = String(replyText).toLowerCase();
+        const selfSet = toLowerSet([entry.speaker, ...(Array.isArray(entry.sceneNpcs) ? entry.sceneNpcs : [])]);
+        const replyTokens = collectProbeTokens(replyLower, selfSet);
+        let utilized = 0;
+        for (const it of emitted) {
+            const toks = collectProbeTokens(it.effectiveText || '', selfSet);
+            let overlap = 0;
+            for (const t of toks) {
+                if (replyTokens.has(t)) {
+                    overlap++;
+                    if (overlap >= 2) break;
+                }
+            }
+            if (overlap >= 2) utilized++;
+        }
+        if (utilized === 0) {
+            return { shouldJudge: true, reason: '召回利用率偏低' };
+        }
+    }
+    if (turnsSinceLastRated >= 5) {
+        return { shouldJudge: true, reason: '定期抽检' };
+    }
+    return { shouldJudge: false, reason: '本轮召回平稳，智能跳过' };
 }
 
 const timeSignals = {

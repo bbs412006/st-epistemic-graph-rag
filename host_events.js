@@ -146,8 +146,12 @@ function _heBindTransAmEvents() {
 function _heBindGenerationLifecycle(getReceiveTurn) {
     const finishGeneratedTurn = (name, index = null) => {
         const receiveTurn = getReceiveTurn();
-        const floor = resolvePendingRecallTarget(getContext(), promptState.pendingRecallContext, index, { requireChangedStamp:true });
-        if (floor !== null && receiveTurn) return receiveTurn(floor);
+        const ctx = getContext();
+        const floor = resolvePendingRecallTarget(ctx, promptState.pendingRecallContext, index, { requireChangedStamp:true });
+        if (floor !== null && receiveTurn) {
+            if (!rowData(ctx?.chat?.[floor]).text.trim()) return;
+            return receiveTurn(floor, { allowEmptyRecall: false });
+        }
         settlePendingRecallFallback(name, index);
         return persistFallbackRecall(promptState.pendingRecallContext);
     };
@@ -466,11 +470,11 @@ export async function registerHostEvents() {
         if (event_types.MESSAGE_RECEIVED) {
             buildState.ingestReply = async (ctx, messageIndex, capturedRecall, batch = null) => {
                 const epoch = jobState.turnQueueEpoch;
-                const reply = bindRecallReply(ctx,capturedRecall,messageIndex);
+                const reply = bindRecallReply(ctx, capturedRecall, messageIndex, { allowEmpty: true });
                 try {
                     await _heIngestTurnGraph(ctx, messageIndex, capturedRecall, batch, reply);
                 } finally {
-                    if (epoch === jobState.turnQueueEpoch) finishRecallReply(capturedRecall);
+                    if (epoch === jobState.turnQueueEpoch) finishRecallReply(capturedRecall, { allowEmpty: true });
                 }
             };
             if (event_types.MESSAGE_SENT) {
@@ -483,7 +487,8 @@ export async function registerHostEvents() {
                     }
                 });
             }
-            receiveTurn = trackHandler(async rawMessageIndex => {
+            receiveTurn = trackHandler(async (rawMessageIndex, opts = {}) => {
+                const allowEmptyRecall = opts?.allowEmptyRecall !== false;
                 const messageIndex = Number(rawMessageIndex);
                 const initCtx = getContext();
                 const chatId = initCtx?.chatId;
@@ -494,8 +499,14 @@ export async function registerHostEvents() {
                 // Only a real reply can consume a pending generation receipt.
                 clearGenerationPrompts();
                 const matchedRecallFloor = resolvePendingRecallTarget(initCtx, promptState.pendingRecallContext, messageIndex);
-                const capturedRecall = matchedRecallFloor !== null ? promptState.pendingRecallContext : null;
-                if (capturedRecall) promptState.pendingRecallContext = null;
+                let capturedRecall = matchedRecallFloor !== null ? promptState.pendingRecallContext : null;
+                if (capturedRecall && !allowEmptyRecall) {
+                    const prose = extractQueryFloorText(initCtx.chat?.[messageIndex], currentStoryFilter(), messageIndex).text.trim();
+                    if (!prose) capturedRecall = null;
+                }
+                if (capturedRecall) {
+                    promptState.pendingRecallContext = null;
+                }
                 if (storeState.activeGraphChatId !== chatId && !await ensureChatGraphSynced(chatId)) return;
                 const ctx = getContext();
                 const msg = ctx?.chat?.[messageIndex];

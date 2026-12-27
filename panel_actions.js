@@ -183,14 +183,20 @@ export const wandActions = {
                 const autoJudgeNote = isTavernMain
                     ? (s.autoJudgeRecall ? '当前使用酒馆主模型，仅支持手动评分。自动评分请在记忆分析接口选择副模型。' : '')
                     : (scoreState.lastAutoJudgeNote.includes('酒馆主模型') ? '' : scoreState.lastAutoJudgeNote);
+                const activeJudge = scoreState.recallJudgeJob || scoreState.autoJudgeActive;
                 return {
-                    running: Boolean(scoreState.recallJudgeJob),
-                    progress: scoreState.recallJudgeJob?.progress || '',
+                    running: Boolean(activeJudge),
+                    manualRunning: Boolean(scoreState.recallJudgeJob),
+                    autoRunning: Boolean(scoreState.autoJudgeActive),
+                    progress: activeJudge?.progress || '',
                     note: autoJudgeNote,
                     deferredCount: scoreState.deferredAutoJudgeLogs.size,
+                    queuedCount: scoreState.queuedAutoJudgeLogs.size,
+                    cooldownUntil: scoreState.autoJudgeCooldownUntil > Date.now() ? scoreState.autoJudgeCooldownUntil : 0,
                     modelLabel: judgeModelLabel(config),
                     isTavernMain,
                     autoEnabled: Boolean(s.autoJudgeRecall),
+                    autoMode: s.autoJudgeMode === 'smart' ? 'smart' : 'always',
                     autoFeedbackEnabled: s.autoApplyJudgeFeedback !== false
                 };
             })(),
@@ -213,7 +219,7 @@ export const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'vectorWaitMode', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2', 'llmRerank', 'llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore'];
+        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'vectorWaitMode', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoJudgeMode', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2', 'llmRerank', 'llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore'];
         if (patch.enabled === false) abortActiveRerank();
         if (patch.llmRerank === false && s.llmRerank) promptState.rerankLruCache?.clear();
         if (patch.enabled === false) pauseRealtimeBuild();
@@ -225,6 +231,7 @@ export const wandActions = {
             if (patch[key] !== undefined) {
                 if (key==='vectorWaitMode' && !['auto','fixed','fast'].includes(patch[key])) continue;
                 if (key==='vectorTimeoutMs' || key==='vectorWaitMode') delete s.vectorPreviousLimit;
+                if (key === 'autoJudgeMode' && !['always', 'smart'].includes(patch[key])) continue;
                 if(key==='transamWindowOwner'&&!['auto','haro'].includes(patch[key]))continue;
                 if (key === 'analysisAccess' && !['off', 'public', 'npc', 'director'].includes(patch[key])) continue;
                 if(key==='transamArchivePolicy'&&!['compatible','annotated','strict'].includes(patch[key]))continue;
@@ -553,9 +560,26 @@ export const wandActions = {
                 sourceType: edge.sourceType,
                 sourceNpc: edge.sourceNpc || null,
                 learnedAtMsg: edge.learnedAtMsg,
-                conflictRumor: edge.conflictRumor || null
+                conflictRumor: edge.conflictRumor || null,
+                hitCount: Number(edge.hitCount) || 0,
+                noiseCount: Number(edge.noiseCount) || 0,
+                staleCount: Number(edge.staleCount) || 0,
+                learnedTriggers: Array.isArray(edge.learnedTriggers) ? [...edge.learnedTriggers] : [],
+                negativeTriggers: Array.isArray(edge.negativeTriggers) ? [...edge.negativeTriggers] : [],
+                leakFlag: edge.leakFlag && typeof edge.leakFlag === 'object' ? { ...edge.leakFlag } : null
             });
         }
+        const leakAlerts = items
+            .filter(it => it.leakFlag && !['forgotten', 'revoked', 'invalid'].includes(it.status))
+            .map(it => ({
+                factId: it.factId,
+                shortId: it.shortId,
+                messageId: it.messageId,
+                content: it.distortedContent || it.content || '',
+                floor: it.leakFlag.floor,
+                reason: it.leakFlag.reason || '裁判标记越界知识',
+                logId: it.leakFlag.logId || ''
+            }));
         // The list applies its own ordering after filtering. Only the full
         // inspector needs a count of secrets outside this person's evidence.
         let unauthorizedSecretCount;
@@ -597,6 +621,7 @@ export const wandActions = {
             commitments: typeof graph.listCommitments === 'function' ? graph.listCommitments({ npcId: resolved }) : [],
             chapters: typeof graph.getNpcChapters === 'function' ? graph.getNpcChapters(resolved) : [],
             items,
+            leakAlerts,
             ...(emptyReason && {emptyReason}),
             ...(!forMemoryList && { unauthorizedSecretCount })
         };
@@ -698,6 +723,123 @@ export const wandActions = {
             }
             return ok;
         });
+    },
+    async dismissEdgeLeakFlag(npcId, factId) {
+        const chatId = currentChatId();
+        if (!npcId || !factId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.dismissEdgeLeakFlag(npcId, factId);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                uiHooks.updateStatus();
+            }
+            return ok;
+        });
+    },
+    async removeLearnedAlias(term) {
+        const chatId = currentChatId();
+        if (!term || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        return enqueueGraphWrite(chatId, async () => {
+            const ok = graph.removeLearnedAlias(term);
+            if (ok) {
+                await persistCurrentGraph(chatId);
+                uiHooks.updateStatus();
+            }
+            return ok;
+        });
+    },
+    async compareRecallLog(logId) {
+        const cid = currentChatId();
+        if (!cid || cid !== storeState.activeGraphChatId || !memoryLogStore) throw Error('当前聊天图谱尚未载入');
+        const entry = memoryLogStore.getEntry(cid, logId);
+        if (!entry || entry.kind !== 'recall' || entry.recallSkipped) throw Error('未找到可对比的召回日志');
+        const s = getSettings();
+        const topK = normalizeTopK(s.topK);
+        const maxPromptChars = normalizeMaxPromptChars(Number(s.maxPromptChars) || 3200);
+        const floor = Number.isInteger(entry.retrievalMsgId)
+            ? entry.retrievalMsgId
+            : (Number.isInteger(entry.floor) ? entry.floor : 0);
+        const queryText = String(entry.queryText || '');
+        const scopedText = (Number.isInteger(entry.queryStart) && entry.queryStart >= 0 && entry.queryStart < queryText.length)
+            ? queryText.slice(entry.queryStart)
+            : queryText;
+        const querySegments = scopedText ? { currentText: scopedText, recentTexts: [] } : null;
+        const recallOpts = { ...s.recallV2, queryVector: null, autoCommitments: false };
+        const presentNpcs = Array.isArray(entry.presentNpcs) ? entry.presentNpcs : [];
+        let afterItems = [];
+        if (entry.isSceneMode) {
+            const requested = (Array.isArray(entry.sceneNpcs) ? entry.sceneNpcs : [])
+                .map(n => graph.resolveNpcId(n))
+                .filter(n => n && graph.npcs.has(n));
+            if (!requested.length) throw Error('该日志缺少群像角色列表');
+            const outMerged = [];
+            await graph.buildSceneEpistemicPrompt(requested, floor, queryText, {
+                presetCalendar: usesTransAmCalendar(),
+                topK,
+                maxPromptChars,
+                recallOptions: recallOpts,
+                presentNpcs,
+                turnText: scopedText,
+                ...(querySegments ? { querySegments } : {}),
+                outSceneMerged: outMerged,
+                customPrompts: s.customPrompts
+            });
+            afterItems = outMerged.map(recallDisplayItem);
+        } else {
+            const resolvedNpc = graph.resolveNpcId(entry.speaker);
+            if (!resolvedNpc || !graph.npcs.has(resolvedNpc)) throw Error('未找到日志对应的活跃角色');
+            const res = await graph.retrieveContextForNpc({
+                npcId: resolvedNpc,
+                queryText,
+                currentMsgId: floor,
+                topK,
+                queryContext: { presentNpcs, turnText: scopedText, ...(querySegments ? { querySegments } : {}) },
+                recallOptions: recallOpts
+            });
+            const emitted = [];
+            graph.buildEpistemicPrompt({
+                npcId: resolvedNpc,
+                activeFacts: res.activeFacts,
+                coreFacts: res.coreFacts,
+                historicalFacts: res.historicalFacts,
+                maxPromptChars,
+                recallOptions: recallOpts,
+                outEmittedFacts: emitted,
+                presetCalendar: usesTransAmCalendar(),
+                queryText,
+                queryContext: { presentNpcs, queryText, currentMsgId: floor },
+                customPrompts: s.customPrompts
+            });
+            const emittedSet = new Set(emitted.map(f => f.factId));
+            afterItems = (res.activeFacts || []).map(it => ({
+                factId: it.factId,
+                shortId: it.shortId || it.factId,
+                npcId: resolvedNpc,
+                messageId: it.messageId,
+                effectiveText: it.effectiveText || '',
+                score: Math.round((Number(it.score) || 0) * 1000) / 1000,
+                scoreBreakdown: it.scoreBreakdown || null,
+                emitted: emittedSet.has(it.factId)
+            }));
+        }
+        const keyOf = it => (entry.isSceneMode && it.npcId ? `${it.npcId}::${it.factId}` : String(it.factId));
+        const beforeEmitted = (Array.isArray(entry.items) ? entry.items : []).filter(it => it?.emitted);
+        const afterEmitted = afterItems.filter(it => it?.emitted);
+        const beforeMap = new Map(beforeEmitted.map(it => [keyOf(it), it]));
+        const afterMap = new Map(afterEmitted.map(it => [keyOf(it), it]));
+        const promoted = afterEmitted.filter(it => !beforeMap.has(keyOf(it)));
+        const demoted = beforeEmitted.filter(it => !afterMap.has(keyOf(it)));
+        const keptCount = afterEmitted.length - promoted.length;
+        return {
+            ok: true,
+            logId,
+            beforeCount: beforeEmitted.length,
+            afterCount: afterEmitted.length,
+            keptCount,
+            promoted: promoted.slice(0, 8),
+            demoted: demoted.slice(0, 8),
+            afterItems: afterEmitted.slice(0, 10)
+        };
     },
     async runRecallPlayground(opts = {}) {
         const cid = currentChatId();
@@ -1670,16 +1812,92 @@ export const wandActions = {
                 summary: {
                     total: 0, recallCount: 0, opCount: 0, ratedCount: 0, scoredCount: 0,
                     avgScore: null, lowScoreCount: 0, goodCount: 0, okCount: 0, badCount: 0,
-                    hitFactsCount: 0, noiseFactsCount: 0, leakFactsCount: 0
+                    hitFactsCount: 0, noiseFactsCount: 0, leakFactsCount: 0, staleFactsCount: 0,
+                    learnedTriggerTotal: 0, avoidTriggerTotal: 0, learnedAliasCount: 0,
+                    learnedAliases: [], leakAlertCount: 0, hitRate: null, noiseRate: null, tuningTips: []
                 }
             };
+        }
+        const baseSummary = memoryLogStore.getSummary(cid);
+        let learnedTriggerTotal = 0;
+        let avoidTriggerTotal = 0;
+        let leakAlertCount = 0;
+        let learnedAliases = [];
+        if (cid === storeState.activeGraphChatId && graph?.knowledgeEdges) {
+            for (const edges of graph.knowledgeEdges.values()) {
+                for (const edge of edges.values()) {
+                    if (!edge || edge.forgotten) continue;
+                    if (Array.isArray(edge.learnedTriggers)) learnedTriggerTotal += edge.learnedTriggers.length;
+                    if (Array.isArray(edge.negativeTriggers)) avoidTriggerTotal += edge.negativeTriggers.length;
+                    if (edge.leakFlag) leakAlertCount++;
+                }
+            }
+            if (graph.learnedAliases instanceof Map && graph.learnedAliases.size > 0) {
+                learnedAliases = Array.from(graph.learnedAliases.values())
+                    .sort((a, b) => (b.count - a.count) || (b.floor - a.floor))
+                    .slice(0, 24)
+                    .map(a => ({ ...a }));
+            }
+        }
+        const marksTotal = (baseSummary.hitFactsCount || 0) + (baseSummary.noiseFactsCount || 0) +
+            (baseSummary.leakFactsCount || 0) + (baseSummary.staleFactsCount || 0);
+        const hitRate = marksTotal >= 3 ? Math.round(((baseSummary.hitFactsCount || 0) / marksTotal) * 100) : null;
+        const noiseRate = marksTotal >= 3 ? Math.round(((baseSummary.noiseFactsCount || 0) / marksTotal) * 100) : null;
+        const s = getSettings();
+        const tuningTips = [];
+        if ((baseSummary.ratedCount || 0) >= 3) {
+            if (noiseRate != null && noiseRate >= 35 && Number(s.topK) > 5) {
+                const nextK = Math.max(5, Number(s.topK) - 2);
+                tuningTips.push({
+                    id: 'lower_topk',
+                    label: `下调 topK → ${nextK}`,
+                    text: `近期冗余率 ${noiseRate}%，可把默认召回条数 (topK) 从 ${s.topK} 下调至 ${nextK}`,
+                    patch: { topK: nextK }
+                });
+            }
+            if ((baseSummary.missedFactsCount || 0) >= 3 && Number(s.topK) < 12) {
+                const nextK = Math.min(12, Number(s.topK) + 2);
+                tuningTips.push({
+                    id: 'raise_topk',
+                    label: `上调 topK → ${nextK}`,
+                    text: `近期存在 ${baseSummary.missedFactsCount} 次漏召回，可把 topK 从 ${s.topK} 上调至 ${nextK}`,
+                    patch: { topK: nextK }
+                });
+            }
+            if ((baseSummary.missedFactsCount || 0) >= 2 && !s.llmRerank) {
+                tuningTips.push({
+                    id: 'enable_rerank',
+                    label: '开启召回精排',
+                    text: '存在多次排序漏召回，建议开启「召回精排」改善候选排序',
+                    patch: { llmRerank: true }
+                });
+            }
+            if ((baseSummary.ratedCount || 0) >= 5 && s.autoJudgeRecall && s.autoJudgeMode !== 'smart' &&
+                (baseSummary.avgScore ?? 0) >= 4.2 && (baseSummary.lowScoreCount || 0) === 0) {
+                tuningTips.push({
+                    id: 'smart_judge',
+                    label: '切到智能按需',
+                    text: `召回均分已达 ★${baseSummary.avgScore}，可切换「智能按需」评分节省接口调用`,
+                    patch: { autoJudgeMode: 'smart' }
+                });
+            }
         }
         return {
             chatId: cid,
             entries: memoryLogStore.getLogs(cid),
             timeline: memoryLogStore.timeline?.(cid) || [],
             sessionOnly: memoryLogStore.hasVolatileLogs?.(cid),
-            summary: memoryLogStore.getSummary(cid)
+            summary: {
+                ...baseSummary,
+                learnedTriggerTotal,
+                avoidTriggerTotal,
+                learnedAliasCount: learnedAliases.length,
+                learnedAliases,
+                leakAlertCount,
+                hitRate,
+                noiseRate,
+                tuningTips
+            }
         };
     },
     clearLogs() {

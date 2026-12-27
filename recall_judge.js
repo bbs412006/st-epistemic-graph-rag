@@ -1,4 +1,5 @@
 import { extractJsonPayload, extractLastJsonPayload } from './model_json.js';
+import { sanitizeFeedbackTerms } from './epistemic_feedback.js';
 
 const VALID_VERDICTS = new Set(['good', 'ok', 'bad']);
 const VALID_MARKS = new Set(['hit', 'noise', 'leak', 'stale']);
@@ -49,17 +50,21 @@ Output ONLY a single valid JSON object with NO markdown fences or commentary:
   "diagnosis": "一句简明中文诊断（说明召回好在哪或主要问题）",
   "suggestion": "一句可落地的中文改进建议（如词法/向量/指代/topK/去重等；表现很好时可写无需调整）",
   "itemVerdicts": [
-    { "id": "单人模式填shortId/factId；群像模式务必原样填写角色作用域id（如 角色名::f1）", "mark": "hit|noise|stale|leak", "reason": "简短原因(<=30字)" }
+    { "id": "单人模式填shortId/factId；群像模式务必原样填写角色作用域id（如 角色名::f1）", "mark": "hit|noise|stale|leak", "reason": "简短原因(<=30字)", "triggers": ["可选:仅mark=hit时给1-2个泛化检索短词"], "avoidTerms": ["可选:仅mark=noise时给1-2个易误触发的语境词"] }
   ],
   "missedCandidates": [
-    { "id": "仅限从落选候选池里原样复制真正漏召回的id（群像模式含角色前缀）", "reason": "为何应召回(<=40字)" }
+    { "id": "仅限从落选候选池里原样复制真正漏召回的id（群像模式含角色前缀）", "reason": "为何应召回(<=40字)", "triggers": ["可选:1-3个能在下次提问精准唤醒该记忆的2-8字短词"] }
+  ],
+  "aliasHints": [
+    { "term": "可选:用户或正文里的代称/简称/黑话", "canonical": "图谱里对应的正式称呼或核心实体" }
   ]
 }
 Rules:
 1. Use "leak" only for a violation of character knowledge boundaries. Use "stale" for outdated information presented as current to someone who already knows the update. Neither explicitly historical information nor a character's last known state is a leak. Irrelevant but known items are "noise".
 Assess relevance of the memory block separately from completeness of the supplied context. Explain both in diagnosis. Count verified reminders and recent evidence for completeness, never as new grants. Do not infer missing context from an unverified delivery, a limited window, or omitted text. The query and reply are not delivery receipts. Never penalize a character for ignorance of another character's private facts.
 2. Only list IDs in "missedCandidates" that literally appear in the supplied RUNNER_UP_CANDIDATES list and would clearly improve this turn; leave [] if none were missed.
-3. Keep all JSON strings single-line with no unescaped double quotes (use 「」 or 中文引号).`;
+3. Keep all JSON strings single-line with no unescaped double quotes (use 「」 or 中文引号).
+4. Optional fields "triggers", "avoidTerms", and "aliasHints" train future retrieval; omit them or leave [] when unnecessary. Keep each term concise (2-10 chars) with no generic stopwords.`;
 
 // The decoder and feedback writer must use exactly the displayed candidates.
 export function judgeWindow(entry) {
@@ -68,8 +73,13 @@ export function judgeWindow(entry) {
             !(item.messageId>entry.retrievalMsgId || item.learnedAtMsg>entry.retrievalMsgId)) &&
         (!item.npcId || (entry.isSceneMode ? !entry.sceneNpcs?.length || entry.sceneNpcs.includes(item.npcId)
             : !entry.speaker || entry.speaker===item.npcId));
-    return { items: Array.isArray(entry.items) ? entry.items.filter(visible).slice(0, 16) : [],
-        runnerUps: Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.filter(visible).slice(0, 10) : [] };
+    const allRunners = Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.filter(visible) : [];
+    const baseRunners = allRunners.filter(c => !c.retroProbed).slice(0, 10);
+    const retroRunners = allRunners.filter(c => c.retroProbed).slice(0, 5);
+    return {
+        items: Array.isArray(entry.items) ? entry.items.filter(visible).slice(0, 16) : [],
+        runnerUps: [...baseRunners, ...retroRunners]
+    };
 }
 
 export function buildRecallJudgePrompt(entry = {}, { replyText = '' } = {}) {
@@ -132,7 +142,8 @@ export function buildRecallJudgePrompt(entry = {}, { replyText = '' } = {}) {
             const baseId = cand.shortId || cand.factId;
             const promptId = (isScene && cand.npcId) ? `${cand.npcId}::${baseId}` : baseId;
             const npcTag = isScene && cand.npcId ? ` | npc=${cand.npcId}` : '';
-            lines.push(`- id=${promptId} (factId=${cand.factId}${npcTag} | floor=#${cand.messageId} | score=${(Number(cand.score) || 0).toFixed(3)}): ${clip(cand.effectiveText, 160)}`);
+            const retroTag = cand.retroProbed ? ' | retro_probed' : '';
+            lines.push(`- id=${promptId} (factId=${cand.factId}${npcTag} | floor=#${cand.messageId}${retroTag} | score=${(Number(cand.score) || 0).toFixed(3)}): ${clip(cand.effectiveText, 160)}`);
         }
     }
 
@@ -244,6 +255,15 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
         return lookupUnique(unscopedItemSets, unscopedItemSetsLower, refId);
     };
 
+    const itemTextByMarkKey = new Map();
+    for (const it of items) {
+        const factIdStr = String(it.factId || '').trim();
+        if (!factIdStr) continue;
+        const npcIdStr = it.npcId ? String(it.npcId).trim() : '';
+        const markKey = isScene && npcIdStr ? `${npcIdStr}::${factIdStr}` : factIdStr;
+        itemTextByMarkKey.set(markKey, it.effectiveText || '');
+    }
+
     const itemVerdicts = {};
     const itemMarks = {};
     const rawItemVerdicts = Array.isArray(parsed.itemVerdicts)
@@ -260,9 +280,17 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
         const mark = String(row.mark ?? row.label ?? '').trim().toLowerCase();
         if (!markKey || !VALID_MARKS.has(mark) || Object.hasOwn(itemMarks,markKey) || markKey==='__proto__') continue;
         itemMarks[markKey] = mark;
+        const triggers = mark === 'hit'
+            ? sanitizeFeedbackTerms(row.triggers, itemTextByMarkKey.get(markKey) || '', new Set(), 3)
+            : [];
+        const avoidTerms = mark === 'noise'
+            ? sanitizeFeedbackTerms(row.avoidTerms, '', new Set(), 3, { skipExisting: false })
+            : [];
         itemVerdicts[markKey] = {
             mark,
-            reason: clip(row.reason || '', 120)
+            reason: clip(row.reason || '', 120),
+            ...(triggers.length ? { triggers } : {}),
+            ...(avoidTerms.length ? { avoidTerms } : {})
         };
     }
 
@@ -314,14 +342,37 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
         if (!matched || seenMissed.has(dedupKey) ||
             (entry.deliveryStatus === 'sent' && entry.judgeEvidence?.covered?.includes?.(dedupKey))) continue;
         seenMissed.add(dedupKey);
+        const triggers = typeof row === 'object'
+            ? sanitizeFeedbackTerms(row.triggers, matched.effectiveText || '', new Set(), 4)
+            : [];
         missedCandidates.push({
             factId: matched.factId,
             shortId: matched.shortId || matched.factId,
             npcId: matched.npcId || '',
             messageId: Number.isFinite(Number(matched.messageId)) ? Number(matched.messageId) : 0,
             effectiveText: clip(matched.effectiveText || '', 180),
-            reason: clip(typeof row === 'object' ? (row.reason || '') : '', 140)
+            reason: clip(typeof row === 'object' ? (row.reason || '') : '', 140),
+            ...(matched.retroProbed ? { retroProbed: true } : {}),
+            ...(triggers.length ? { triggers } : {})
         });
+    }
+
+    const aliasHints = [];
+    const seenAlias = new Set();
+    if (Array.isArray(parsed.aliasHints)) {
+        for (const row of parsed.aliasHints) {
+            if (!row || typeof row !== 'object') continue;
+            const term = sanitizeFeedbackTerms([String(row.term || '')], '', new Set(), 1, { skipExisting: false })[0] || '';
+            const canonical = String(row.canonical || '').trim()
+                .replace(/^[「」『』“”"'《》【】\[\]()（）]+|[「」『』“”"'《》【】\[\]()（）]+$/g, '')
+                .trim();
+            if (!term || canonical.length < 2 || canonical.length > 20 || /[{}:;\\/<>\n\r\t]/.test(canonical)) continue;
+            const key = term.toLowerCase();
+            if (key === canonical.toLowerCase() || seenAlias.has(key)) continue;
+            seenAlias.add(key);
+            aliasHints.push({ term, canonical });
+            if (aliasHints.length >= 4) break;
+        }
     }
 
     return {
@@ -334,6 +385,7 @@ export function parseRecallJudgeResponse(rawText, entry = {}, { model = '' } = {
         itemVerdicts,
         itemMarks,
         missedCandidates,
+        ...(aliasHints.length ? { aliasHints } : {}),
         model: clip(model || '', 80),
         evaluatedAt: Date.now()
     };

@@ -6,6 +6,8 @@ function evidenceRecord(edge) {
     const { history, historyIndex, conflictRumor, distortedEmbedding, distortedEmbeddingSpace, _termsCache, ...item } = edge;
     if (item.basisFactIds) item.basisFactIds = [...item.basisFactIds];
     if (item.learnedTriggers) item.learnedTriggers = [...item.learnedTriggers];
+    if (item.negativeTriggers) item.negativeTriggers = [...item.negativeTriggers];
+    if (item.leakFlag && typeof item.leakFlag === 'object') item.leakFlag = { ...item.leakFlag };
     return item;
 }
 
@@ -116,6 +118,8 @@ export function cloneEvidence(edge) {
     if (edge.conflictRumor) result.conflictRumor = { ...edge.conflictRumor };
     if (edge.basisFactIds) result.basisFactIds = [...edge.basisFactIds];
     if (edge.learnedTriggers) result.learnedTriggers = [...edge.learnedTriggers];
+    if (edge.negativeTriggers) result.negativeTriggers = [...edge.negativeTriggers];
+    if (edge.leakFlag && typeof edge.leakFlag === 'object') result.leakFlag = { ...edge.leakFlag };
     return result;
 }
 

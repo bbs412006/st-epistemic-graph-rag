@@ -62,6 +62,8 @@ export function resetTurnQueue() {
     jobState.turnController?.abort();
     jobState.turnController = typeof AbortController === 'function' ? new AbortController() : null;
     jobState.silentExtractChain = Promise.resolve();
+    jobState.dispatchChain = Promise.resolve();
+    jobState.graphChain = Promise.resolve();
     jobState.dispatchBatch=null;
     jobState.foregroundChat='';
     if (jobState.foregroundExpiry!=null && typeof clearTimeout==='function') clearTimeout(jobState.foregroundExpiry);
@@ -121,12 +123,17 @@ export function queueTurnTask(chatId, phase, task, priority=taskPriority(phase),
     };
     if (!jobState.dispatchBatch) {
         const batch=jobState.dispatchBatch={queue:[]};
-        jobState.silentExtractChain=new Promise(resolve=>{batch.finish=resolve;});
+        const batchDone=new Promise(resolve=>{batch.finish=resolve;});
+        jobState.dispatchChain=batchDone;
+        jobState.silentExtractChain=Promise.all([batchDone, scoreState.autoJudgeChain]).then(()=>{});
         Promise.resolve().then(()=>dispatchTurns(batch,done=>{if (jobState.dispatchBatch===done) jobState.dispatchBatch=null;}));
     }
     const result=new Promise((resolve,reject)=>{
         jobState.dispatchBatch.queue.push({run,resolve,reject,priority,release});
     }).finally(()=>{ taskRegistry.finish(token); notifyTurnWaiters(); });
+    if (phase === 'graph' || priority === 0) {
+        jobState.graphChain = Promise.all([jobState.graphChain || Promise.resolve(), result.catch(() => {})]).then(() => {});
+    }
     result.catch(err=>log('本轮后台任务异常',err?.name));
     return result;
 }
@@ -149,7 +156,12 @@ export function rubyBusy(chatId) {
     try { return Boolean(globalThis.__taRubyAnalysisBusy?.(chatId)); } catch { return false; }
 }
 export function turnBusy(chatId) {
+    const autoJudgeBusy = Boolean(
+        scoreState.autoJudgeActive?.chatId === chatId ||
+        (!judgeDeferred(chatId) && [...scoreState.queuedAutoJudgeLogs.values()].some(job => job.chatId === chatId))
+    );
     return Boolean(chatId && (archiveState.backfillJob?.chatId === chatId || scoreState.recallJudgeJob?.chatId === chatId ||
+        autoJudgeBusy ||
         [...jobState.turnTasks, ...storeState.graphWrites, ...buildState.silentExtractJobs.values(), ...buildState.deferredSilentJobs.values()]
             .some(job => job.chatId === chatId)));
 }

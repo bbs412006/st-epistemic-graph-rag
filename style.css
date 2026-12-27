@@ -3579,3 +3579,175 @@
     -webkit-box-orient: vertical;
     overflow: hidden;
 }
+
+/* ==================== 召回反馈闭环 / 越界告警 / 重演对比 ==================== */
+.eg-memory-panel .egm-select-sm {
+    width: auto !important;
+    min-width: 112px;
+    max-width: 100%;
+    min-height: 28px;
+    padding: 3px 8px;
+    font-size: 12px;
+    line-height: 1.35;
+    margin: 0;
+}
+
+.egm-leak-alerts {
+    display: grid;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--egm-danger) 55%, var(--egm-border));
+    background: color-mix(in srgb, var(--egm-danger) 10%, var(--egm-card));
+}
+.egm-leak-alert-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    color: var(--egm-danger);
+    font-size: 12.5px;
+    line-height: 1.4;
+}
+.egm-leak-alert-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--egm-danger) 30%, var(--egm-border));
+    background: var(--egm-card);
+}
+.egm-leak-alert-text {
+    display: grid;
+    gap: 3px;
+    flex: 1 1 200px;
+    min-width: 0;
+    font-size: 12px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+.egm-leak-alert-text small {
+    opacity: .8;
+    font-size: 11.5px;
+}
+
+.egm-feedback-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 6px;
+}
+.egm-badge.egm-fb-hit {
+    color: var(--egm-ok);
+    border-color: color-mix(in srgb, var(--egm-ok) 42%, transparent);
+    background: color-mix(in srgb, var(--egm-ok) 12%, transparent);
+}
+.egm-badge.egm-fb-noise,
+.egm-badge.egm-fb-avoid {
+    color: var(--egm-warn);
+    border-color: color-mix(in srgb, var(--egm-warn) 42%, transparent);
+    background: color-mix(in srgb, var(--egm-warn) 12%, transparent);
+}
+.egm-badge.egm-fb-stale {
+    color: var(--egm-info);
+    border-color: color-mix(in srgb, var(--egm-info) 42%, transparent);
+    background: color-mix(in srgb, var(--egm-info) 11%, transparent);
+}
+.egm-badge.egm-fb-leak {
+    color: var(--egm-danger);
+    border-color: color-mix(in srgb, var(--egm-danger) 50%, transparent);
+    background: color-mix(in srgb, var(--egm-danger) 14%, transparent);
+}
+.egm-badge.egm-fb-trigger {
+    color: var(--egm-accent);
+    border-color: color-mix(in srgb, var(--egm-accent) 42%, transparent);
+    background: color-mix(in srgb, var(--egm-accent) 12%, transparent);
+}
+.eg-memory-panel .egm-fb-reset {
+    margin-left: auto;
+    font-size: 11px;
+    padding: 2px 7px;
+    min-height: 22px;
+    opacity: .85;
+}
+.eg-memory-panel .egm-fb-reset:hover {
+    opacity: 1;
+}
+
+.egm-tuning-tips,
+.egm-learned-aliases {
+    display: grid;
+    gap: 6px;
+    margin-top: 6px;
+}
+.egm-tuning-tip-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 9px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--egm-info) 38%, var(--egm-border));
+    background: color-mix(in srgb, var(--egm-info) 8%, var(--egm-card));
+    font-size: 12px;
+    line-height: 1.4;
+}
+.egm-alias-chip-list {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+.egm-alias-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--egm-border);
+    background: var(--egm-card);
+    font-size: 11.5px;
+    line-height: 1.4;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+.egm-alias-chip-del {
+    border: 0;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    padding: 0 2px;
+    font-size: 12px;
+    line-height: 1;
+    opacity: .7;
+}
+.egm-alias-chip-del:hover {
+    opacity: 1;
+    color: var(--egm-danger);
+}
+
+.egm-log-compare-box {
+    display: grid;
+    gap: 6px;
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--egm-accent) 36%, var(--egm-border));
+    background: color-mix(in srgb, var(--egm-accent) 7%, var(--egm-card));
+    font-size: 12px;
+    line-height: 1.45;
+}
+.egm-compare-row {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    overflow-wrap: anywhere;
+}
+.egm-compare-row.is-up { color: var(--egm-ok); }
+.egm-compare-row.is-down { color: var(--egm-warn); }
+

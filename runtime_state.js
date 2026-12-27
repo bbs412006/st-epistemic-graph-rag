@@ -49,6 +49,8 @@ export const jobState = {
     preparingGeneration: null,
     turnActivity: null,
     silentExtractChain: Promise.resolve(),
+    dispatchChain: Promise.resolve(),
+    graphChain: Promise.resolve(),
     foregroundChat: '',
     foregroundExpiry: null,
     turnTasks: taskRegistry.tasks,
@@ -77,6 +79,11 @@ export const buildState = {
 
 export const scoreState = {
     recallJudgeJob: null,
+    autoJudgeActive: null,
+    autoJudgeChain: Promise.resolve(),
+    autoJudgeRetryCounts: new Map(),
+    autoJudgeCooldownUntil: 0,
+    autoJudgeController: typeof AbortController === 'function' ? new AbortController() : null,
     deferredAutoJudgeLogs: new Map(),
     queuedAutoJudgeLogs: new Map(),
     settledRecallLogIds: new Set(),

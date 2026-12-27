@@ -1,21 +1,31 @@
 // Per-edge feedback and revocable chapter summaries.
 import { buildSelfNameSet } from './recall_signals.js';
-import { extractFeedbackTriggerTerms } from './epistemic_feedback.js';
-import { forgetFeedback } from './recall_feedback.js';
+import { extractFeedbackTriggerTerms, sanitizeFeedbackTerms } from './epistemic_feedback.js';
+import { forgetFeedback, forgetLeakFlag, forgetLearnedAlias } from './recall_feedback.js';
 import { sanitizeProfileText } from './graph_primitives.js';
 import { buildChapterId } from './chapter_consolidation.js';
 
 
 export function applyJudgeFeedback(graph, {
     queryText = '',
+    queryStart = null,
+    floor = 0,
+    logId = '',
     speaker = '',
     isSceneMode = false,
     missedCandidates = [],
-    itemMarks = {}
+    itemMarks = {},
+    itemVerdicts = {},
+    aliasHints = []
 } = {}) {
     let triggersAdded = 0;
+    let avoidAdded = 0;
     let noiseUpdated = 0;
     let hitsReset = 0;
+    let hitsBoosted = 0;
+    let staleUpdated = 0;
+    let leaksFlagged = 0;
+    let aliasesAdded = 0;
 
     const resolveTargetPair = (rawKey, fallbackNpc) => {
         const str = String(rawKey || '').trim();
@@ -31,51 +41,124 @@ export function applyJudgeFeedback(graph, {
         return { npcId, fact, edge };
     };
 
-    // 1) 漏召回候选自动学习触发词
+    const appendUnique = (targetArr, terms, cap) => {
+        const cur = Array.isArray(targetArr) ? [...targetArr] : [];
+        const curLower = new Set(cur.map(t => t.toLowerCase()));
+        let added = 0;
+        for (const t of terms) {
+            if (curLower.has(t.toLowerCase())) continue;
+            cur.push(t);
+            curLower.add(t.toLowerCase());
+            added++;
+        }
+        return { list: cur.slice(-cap), added };
+    };
+
+    // 1) 漏召回候选自动学习触发词（优先使用裁判提炼词，回退当前轮分词）
     for (const cand of (Array.isArray(missedCandidates) ? missedCandidates : [])) {
         const ownerNpc = cand?.npcId || (!isSceneMode ? speaker : '');
         const pair = resolveTargetPair(cand?.factId || cand?.shortId, ownerNpc);
         if (!pair) continue;
         const selfNames = buildSelfNameSet(graph, pair.npcId);
         const visibleText = pair.edge.distortedContent || pair.fact.content || '';
-        const newTerms = extractFeedbackTriggerTerms(queryText, visibleText, selfNames, 4);
+        const judgeTerms = sanitizeFeedbackTerms(cand?.triggers, visibleText, selfNames, 4);
+        const newTerms = judgeTerms.length
+            ? judgeTerms
+            : extractFeedbackTriggerTerms(queryText, visibleText, selfNames, 4, queryStart);
         if (!newTerms.length) continue;
-        const cur = Array.isArray(pair.edge.learnedTriggers) ? [...pair.edge.learnedTriggers] : [];
-        const curLower = new Set(cur.map(t => t.toLowerCase()));
-        for (const t of newTerms) {
-            if (curLower.has(t.toLowerCase())) continue;
-            cur.push(t);
-            curLower.add(t.toLowerCase());
-            triggersAdded++;
-        }
-        if (cur.length) {
-            pair.edge.learnedTriggers = cur.slice(-8);
+        const { list, added } = appendUnique(pair.edge.learnedTriggers, newTerms, 10);
+        if (list.length) {
+            pair.edge.learnedTriggers = list;
             pair.edge.noiseCount = 0;
+            triggersAdded += added;
         }
     }
 
-    // 2) 命中 / 噪声标记反馈
+    // 2) 四态判决（hit / noise / stale / leak）反馈
     if (itemMarks && typeof itemMarks === 'object') {
         for (const [key, mark] of Object.entries(itemMarks)) {
-            if (mark !== 'noise' && mark !== 'hit') continue;
+            if (!['noise', 'hit', 'stale', 'leak'].includes(mark)) continue;
             const pair = resolveTargetPair(key, !isSceneMode ? speaker : '');
             if (!pair) continue;
+            const verdict = itemVerdicts?.[key];
+            const selfNames = buildSelfNameSet(graph, pair.npcId);
+            const visibleText = pair.edge.distortedContent || pair.fact.content || '';
             if (mark === 'noise') {
                 pair.edge.noiseCount = Math.min(5, (Number(pair.edge.noiseCount) || 0) + 1);
                 noiseUpdated++;
-            } else if (mark === 'hit' && (Number(pair.edge.noiseCount) || 0) > 0) {
-                pair.edge.noiseCount = 0;
-                hitsReset++;
+                const avoidTerms = sanitizeFeedbackTerms(verdict?.avoidTerms, '', selfNames, 3, { skipExisting: false });
+                if (avoidTerms.length) {
+                    const { list, added } = appendUnique(pair.edge.negativeTriggers, avoidTerms, 6);
+                    if (list.length) pair.edge.negativeTriggers = list;
+                    avoidAdded += added;
+                }
+            } else if (mark === 'hit') {
+                if ((Number(pair.edge.noiseCount) || 0) > 0) {
+                    pair.edge.noiseCount = 0;
+                    hitsReset++;
+                }
+                delete pair.edge.staleCount;
+                const prevHit = Number(pair.edge.hitCount) || 0;
+                const nextHit = Math.min(6, prevHit + 1);
+                if (nextHit > prevHit) {
+                    pair.edge.hitCount = nextHit;
+                    hitsBoosted++;
+                }
+                const hitTriggers = sanitizeFeedbackTerms(verdict?.triggers, visibleText, selfNames, 3);
+                if (hitTriggers.length) {
+                    const { list, added } = appendUnique(pair.edge.learnedTriggers, hitTriggers, 10);
+                    if (list.length) pair.edge.learnedTriggers = list;
+                    triggersAdded += added;
+                }
+            } else if (mark === 'stale') {
+                const prevStale = Number(pair.edge.staleCount) || 0;
+                const nextStale = Math.min(3, prevStale + 1);
+                if (nextStale > prevStale) {
+                    pair.edge.staleCount = nextStale;
+                    staleUpdated++;
+                }
+            } else if (mark === 'leak') {
+                if (!pair.edge.leakFlag) leaksFlagged++;
+                pair.edge.leakFlag = {
+                    floor: Number.isInteger(floor) ? floor : 0,
+                    reason: String(verdict?.reason || '裁判标记越界知识').slice(0, 120),
+                    ...(logId ? { logId: String(logId).slice(0, 64) } : {})
+                };
             }
         }
     }
 
-    const changed = triggersAdded > 0 || noiseUpdated > 0 || hitsReset > 0;
+    // 3) 聊天级代称学习
+    if (Array.isArray(aliasHints) && aliasHints.length) {
+        if (!(graph.learnedAliases instanceof Map)) graph.learnedAliases = new Map();
+        for (const hint of aliasHints) {
+            const term = typeof hint?.term === 'string' ? hint.term.trim().slice(0, 24) : '';
+            const canonical = typeof hint?.canonical === 'string' ? hint.canonical.trim().slice(0, 32) : '';
+            if (term.length < 2 || canonical.length < 2 || term.toLowerCase() === canonical.toLowerCase()) continue;
+            const k = term.toLowerCase();
+            const cur = graph.learnedAliases.get(k);
+            if (!cur) aliasesAdded++;
+            graph.learnedAliases.set(k, {
+                term,
+                canonical,
+                count: (cur?.count || 0) + 1,
+                floor: Number.isInteger(floor) ? floor : (cur?.floor || 0)
+            });
+        }
+        while (graph.learnedAliases.size > 64) {
+            const first = graph.learnedAliases.keys().next().value;
+            if (!first) break;
+            graph.learnedAliases.delete(first);
+        }
+    }
+
+    const changed = triggersAdded > 0 || avoidAdded > 0 || noiseUpdated > 0 || hitsReset > 0 ||
+        hitsBoosted > 0 || staleUpdated > 0 || leaksFlagged > 0 || aliasesAdded > 0;
     if (changed) {
         graph.graphVersion++;
         graph._episodeCache?.clear?.();
     }
-    return { changed, triggersAdded, noiseUpdated, hitsReset };
+    return { changed, triggersAdded, avoidAdded, noiseUpdated, hitsReset, hitsBoosted, staleUpdated, leaksFlagged, aliasesAdded };
 }
 
 export function clearEdgeFeedback(graph, npcId, factId) {
@@ -85,9 +168,30 @@ export function clearEdgeFeedback(graph, npcId, factId) {
     if (!edge) return false;
     forgetFeedback(graph,resolved,fact.id);
     delete edge.learnedTriggers;
+    delete edge.negativeTriggers;
     delete edge.noiseCount;
+    delete edge.hitCount;
+    delete edge.staleCount;
+    delete edge.leakFlag;
     graph.graphVersion++;
+    graph._episodeCache?.clear?.();
     return true;
+}
+
+export function dismissEdgeLeakFlag(graph, npcId, factId) {
+    const resolved = graph.resolveNpcId(npcId);
+    const fact = graph.resolveFactRef(factId);
+    const edge = resolved && fact ? graph.knowledgeEdges.get(resolved)?.get(fact.id) : null;
+    if (!edge || !edge.leakFlag) return false;
+    forgetLeakFlag(graph, resolved, fact.id);
+    delete edge.leakFlag;
+    graph.graphVersion++;
+    graph._episodeCache?.clear?.();
+    return true;
+}
+
+export function removeLearnedAlias(graph, term) {
+    return forgetLearnedAlias(graph, term);
 }
 
 // ==================== v1.0 Phase 3：千楼角色主观阶段结晶 ====================

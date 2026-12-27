@@ -1,12 +1,12 @@
 // Haro runtime · Automatic and manual grades, delivery checks and transactional feedback.
-import { archiveState, floorState, jobState, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { archiveState, buildState, floorState, jobState, scoreState, storeState, uiHooks } from './runtime_state.js';
 import { refreshMemoryPanel } from './memory_panel.js';
 import { logFloorStamp, memoryLogStore, recordMemoryOp, traceApiCall, traceFlow } from './diagnostics.js';
 import { analysisRoute, currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';
 import { canReadRealtimeReply } from './turn_source.js';
 import { extractQueryFloorText } from './story_filter.js';
 import { judgePrefix } from './turn_identity.js';
-import { beginManualJob, finishManualJob, backgroundSuspended, boundedTurnWait, createLinkedAbort, judgeDeferred, notifyTurnWaiters, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
+import { beginManualJob, finishManualJob, backgroundSuspended, boundedTurnWait, createLinkedAbort, judgeDeferred, notifyTurnWaiters, rubyBusy } from './turn_lifecycle.js';
 import { drainDeferredSilentJobs, inheritPaused } from './task_recovery.js';
 import { getContext } from '../../../extensions.js';
 import { detectTransAmPresence } from './transam_bridge.js';
@@ -14,6 +14,7 @@ import { analysisProvider, evaluateRecall } from './judge_tasks.js';
 import { generateSummary } from './provider_api.js';
 import { enqueueGraphWrite, commitStagedGraph } from './graph_commit.js';
 import { graph } from './runtime_session.js';
+import { probeRetroMissedCandidates, shouldTriggerSmartAutoJudge } from './epistemic_feedback.js';
 
 export function judgeModelLabel(cfg = {}) {
     const mode = cfg?.mode || 'tavern';
@@ -22,12 +23,32 @@ export function judgeModelLabel(cfg = {}) {
     return '酒馆主模型';
 }
 
-export function stopRecallJudgeJob() {
-    if (!scoreState.recallJudgeJob) return false;
-    scoreState.recallJudgeJob.stop = true;
-    try { scoreState.recallJudgeJob.controller?.abort(); } catch { /* ignore */ }
-    refreshMemoryPanel();
+function sharesGraphOrigin(s = getSettings()) {
+    if (!s?.analysisApi?.mode || s.analysisApi.mode === 'inherit') return true;
+    const a = s.analysisApi;
+    const b = s.summaryApi || {};
+    if (a.mode !== b.mode) return false;
+    if (a.mode === 'profile') return Boolean(a.profileId && a.profileId === b.profileId);
+    if (a.mode === 'openai-compatible') {
+        return String(a.baseUrl || '').trim().toLowerCase() === String(b.baseUrl || '').trim().toLowerCase();
+    }
     return true;
+}
+
+export function stopRecallJudgeJob() {
+    let stopped = false;
+    if (scoreState.recallJudgeJob) {
+        scoreState.recallJudgeJob.stop = true;
+        try { scoreState.recallJudgeJob.controller?.abort(); } catch { /* ignore */ }
+        stopped = true;
+    }
+    if (scoreState.autoJudgeActive) {
+        scoreState.autoJudgeActive.stop = true;
+        try { scoreState.autoJudgeActive.controller?.abort(); } catch { /* ignore */ }
+        stopped = true;
+    }
+    if (stopped) refreshMemoryPanel();
+    return stopped;
 }
 
 export function isRecallEntryAlreadyRated(entry) {
@@ -78,42 +99,63 @@ function cancelJudgeWake() {
 
 export function clearDeferredAutoJudge() {
     cancelJudgeWake();
+    try { scoreState.autoJudgeController?.abort(); } catch { /* ignore */ }
+    scoreState.autoJudgeController = typeof AbortController === 'function' ? new AbortController() : null;
+    if (scoreState.autoJudgeActive) {
+        scoreState.autoJudgeActive.stop = true;
+        try { scoreState.autoJudgeActive.controller?.abort(); } catch { /* ignore */ }
+    }
+    scoreState.autoJudgeCooldownUntil = 0;
+    scoreState.autoJudgeRetryCounts.clear();
     for (const [id,t] of scoreState.judgeTickets) releaseJudgeTicket(t.chatId,id);
     for (const queue of [scoreState.deferredAutoJudgeLogs,scoreState.queuedAutoJudgeLogs]) {
         for (const {chatId,logId} of queue.values()) markAutoJudge(chatId,logId,'judgeInterrupted');
         queue.clear();
     }
     scoreState.lastAutoJudgeNote = '';
+    notifyTurnWaiters();
 }
 
 // A host can drop a busy-change event. Recheck locally, never resend a
 // provider request. A hidden/paused client is woken by resumeRecovery.
-function scheduleJudgeWake() {
-    if (scoreState.judgeWakeTimer != null || !scoreState.deferredAutoJudgeLogs.size || backgroundSuspended() || jobState.linkedStages.size ||
-        typeof setTimeout !== 'function') return;
+function scheduleJudgeWake(delayMs = 1000) {
+    if (!scoreState.deferredAutoJudgeLogs.size || typeof setTimeout !== 'function') return;
+    if (backgroundSuspended() || jobState.linkedStages.size) return;
+    const now = Date.now();
+    let effectiveDelay = Math.max(100, Number(delayMs) || 1000);
+    if (scoreState.autoJudgeCooldownUntil > now) {
+        effectiveDelay = Math.max(effectiveDelay, Math.min(60000, scoreState.autoJudgeCooldownUntil - now + 80));
+    } else if (inheritPaused(getSettings()) && buildState.connectionHold?.until > now) {
+        effectiveDelay = Math.max(effectiveDelay, Math.min(60000, buildState.connectionHold.until - now + 80));
+    }
+    if (scoreState.judgeWakeTimer != null) return;
     scoreState.judgeWakeTimer = setTimeout(() => {
         scoreState.judgeWakeTimer = null;
         if (!scoreState.deferredAutoJudgeLogs.size || backgroundSuspended()) return;
         drainDeferredSilentJobs();
         drainDeferredAutoJudge();
-    }, 1000);
+    }, effectiveDelay);
     scoreState.judgeWakeTimer?.unref?.();
 }
 
-function queueDeferredAutoJudge(chatId, logId, code = 'judgeBusy') {
+function queueDeferredAutoJudge(chatId, logId, code = 'judgeBusy', delayMs = 1000) {
     if (!chatId || !logId) return;
     const key = `${chatId}:${logId}`;
     scoreState.deferredAutoJudgeLogs.set(key, { chatId, logId });
     if (scoreState.deferredAutoJudgeLogs.size > 12) {
         const [oldest, item] = scoreState.deferredAutoJudgeLogs.entries().next().value;
         scoreState.deferredAutoJudgeLogs.delete(oldest);
+        scoreState.autoJudgeRetryCounts.delete(oldest);
         markAutoJudge(item.chatId, item.logId, 'judgeDropped', true);
         releaseJudgeTicket(item.chatId,item.logId);
     }
-    const reason = code === 'judgeLinked' ? '等待归档或写作分析' : code === 'judgePaused' ? '后台暂缓' : '其他任务运行中';
+    const reason = code === 'judgeLinked' ? '等待归档或写作分析'
+        : code === 'judgePaused' ? '后台暂缓'
+        : code === 'judgeRetryWait' ? '接口限流冷却中'
+        : '其他任务运行中';
     scoreState.lastAutoJudgeNote = `${reason}，已排队等待空闲后自动 AI 评分（队列 ${scoreState.deferredAutoJudgeLogs.size} 条）…`;
     markAutoJudge(chatId, logId, code);
-    scheduleJudgeWake();
+    scheduleJudgeWake(delayMs);
 }
 
 export function drainDeferredAutoJudge() {
@@ -125,12 +167,20 @@ export function drainDeferredAutoJudge() {
     }
     const ctx = getContext();
     const cid = currentChatId();
-    if (!cid || judgeDeferred(cid) || archiveState.backfillJob || scoreState.recallJudgeJob || rubyBusy(cid) || detectTransAmPresence(ctx, globalThis).busy) {
+    const now = Date.now();
+    if (scoreState.autoJudgeCooldownUntil > now) {
+        scheduleJudgeWake(scoreState.autoJudgeCooldownUntil - now + 80);
+        return;
+    }
+    if (inheritPaused(s) && buildState.connectionHold?.until > now) {
+        scheduleJudgeWake(buildState.connectionHold.until - now + 80);
+        return;
+    }
+    if (!cid || judgeDeferred(cid) || archiveState.backfillJob || scoreState.recallJudgeJob || scoreState.autoJudgeActive || rubyBusy(cid) || detectTransAmPresence(ctx, globalThis).busy) {
         scheduleJudgeWake();
         return;
     }
-    // Hand the whole batch to the serial worker. A stale or manually rated
-    // first item must not strand every later turn.
+    // Hand the whole batch to the independent single-concurrency worker.
     cancelJudgeWake();
     const pending = [...scoreState.deferredAutoJudgeLogs.values()];
     scoreState.deferredAutoJudgeLogs.clear();
@@ -138,6 +188,36 @@ export function drainDeferredAutoJudge() {
     for (const item of pending) {
         if (item.chatId === cid) enqueueAutoRecallJudge(cid, item.logId);
     }
+}
+
+export function sweepUnratedRecentRecalls(chatId = currentChatId()) {
+    const cid = String(chatId || '').trim();
+    if (!cid || cid !== currentChatId() || cid !== storeState.activeGraphChatId || !memoryLogStore) return 0;
+    const s = getSettings();
+    if (!s.enabled || s.autoJudgeRecall !== true || backgroundSuspended() || judgeDeferred(cid)) return 0;
+    if (archiveState.backfillJob || scoreState.recallJudgeJob || scoreState.autoJudgeActive) return 0;
+    if (analysisProvider(s).config.mode === 'tavern' || inheritPaused(s)) return 0;
+    const ctx = getContext();
+    if (!ctx || detectTransAmPresence(ctx, globalThis).busy || rubyBusy(cid)) return 0;
+    const logs = memoryLogStore.getLogs(cid);
+    const route = analysisRoute(s);
+    if (!route) return 0;
+    let queued = 0;
+    for (const entry of logs) {
+        if (queued >= 3) break;
+        if (!entry || entry.kind !== 'recall' || entry.recallSkipped || !entry.replyStamp) continue;
+        if (isRecallEntryAlreadyRated(entry) || entry.aiEval || entry.autoJudgeStatus) continue;
+        const key = `${cid}:${entry.id}`;
+        if (scoreState.queuedAutoJudgeLogs.has(key) || scoreState.deferredAutoJudgeLogs.has(key)) continue;
+        if (!currentJudgeProse(ctx, entry, s)) continue;
+        memoryLogStore.retainJudge?.(cid, entry.id);
+        if (!scoreState.judgeTickets.has(entry.id)) {
+            scoreState.judgeTickets.set(entry.id, { chatId: cid, route, prefix: judgePrefix(ctx, entry.floor) });
+        }
+        enqueueAutoRecallJudge(cid, entry.id);
+        queued++;
+    }
+    return queued;
 }
 
 export async function runRecallJudgeSingle(chatId, logId, { signal = null, isAuto = false, ownedJob = null, force = false } = {}) {
@@ -149,8 +229,8 @@ export async function runRecallJudgeSingle(chatId, logId, { signal = null, isAut
     const entry = memoryLogStore.getEntry(cid, logId);
     if (!entry || entry.kind !== 'recall') throw Error('未找到对应的召回日志条目');
     const ctx = getContext();
-    const otherJudgeRunning = Boolean(scoreState.recallJudgeJob && (!ownedJob || scoreState.recallJudgeJob !== ownedJob));
-    if (isAuto && (archiveState.backfillJob || otherJudgeRunning || detectTransAmPresence(ctx, globalThis).busy || currentChatId() !== cid)) {
+    const otherManualRunning = Boolean(scoreState.recallJudgeJob && (!ownedJob || scoreState.recallJudgeJob !== ownedJob));
+    if (isAuto && (archiveState.backfillJob || otherManualRunning || detectTransAmPresence(ctx, globalThis).busy || currentChatId() !== cid)) {
         if (currentChatId() === cid) queueDeferredAutoJudge(cid, logId);
         return null;
     }
@@ -171,13 +251,46 @@ export async function runRecallJudgeSingle(chatId, logId, { signal = null, isAut
     if (liveReplyText && (!entry.replyExcerpt || liveReplyText.length > entry.replyExcerpt.length)) {
         memoryLogStore.attachReply(cid, logId, liveReplyText);
     }
-    if (isAuto) traceFlow('judge',entry.floor);
+    let effectiveEntry = entry;
+    let retroCandidates = [];
+    if (cid === storeState.activeGraphChatId && !entry.traceReduced && graph?.knowledgeEdges?.size && typeof probeRetroMissedCandidates === 'function') {
+        try {
+            retroCandidates = probeRetroMissedCandidates(graph, entry, liveReplyText, { maxResults: 5 });
+            if (retroCandidates.length) {
+                const updated = memoryLogStore.attachRetroCandidates?.(cid, logId, retroCandidates);
+                if (updated) effectiveEntry = updated;
+                else effectiveEntry = { ...entry, runnerUpCandidates: [...(entry.runnerUpCandidates || []), ...retroCandidates] };
+            }
+        } catch (probeErr) {
+            log('回复后深层漏召回回扫异常（忽略继续评分）:', probeErr?.message || probeErr);
+        }
+    }
+    if (isAuto && !force && liveSettings.autoJudgeMode === 'smart' && typeof shouldTriggerSmartAutoJudge === 'function') {
+        const recallLogs = memoryLogStore.getLogs(cid).filter(e => e.kind === 'recall' && !e.recallSkipped);
+        const ratedCount = recallLogs.filter(e => isRecallEntryAlreadyRated(e)).length;
+        let turnsSinceLastRated = 0;
+        for (const r of recallLogs) {
+            if (r.id === logId) continue;
+            if (isRecallEntryAlreadyRated(r)) break;
+            turnsSinceLastRated++;
+        }
+        const triage = shouldTriggerSmartAutoJudge(effectiveEntry, liveReplyText, {
+            turnsSinceLastRated,
+            retroCandidates,
+            ratedCount
+        });
+        if (!triage.shouldJudge) {
+            markAutoJudge(cid, logId, 'judgeSmartSkip');
+            return { smartSkipped: true, reason: triage.reason };
+        }
+    }
+    if (isAuto) traceFlow('judge',effectiveEntry.floor);
     memoryLogStore.saveAiEval(cid, logId, { status: 'pending', model: modelLbl });
     refreshMemoryPanel();
     let timedOut = false;
     try {
         const parsed=await traceApiCall('召回评分',ctx,diagnostics=>evaluateRecall({
-            entry,replyText:liveReplyText,config:cfg,kind,model:modelLbl,signal,diagnostics,
+            entry:effectiveEntry,replyText:liveReplyText,config:cfg,kind,model:modelLbl,signal,diagnostics,
             chatId:cid,cache:scoreState.judgeLruCache,forceRefresh:Boolean(force),
             customSystemRules:liveSettings?.customPrompts?.recallJudge || '',
             send:async (config,opts)=>{
@@ -193,21 +306,22 @@ export async function runRecallJudgeSingle(chatId, logId, { signal = null, isAut
                     call.cleanup();
                 }
             }
-        }),entry.floor);
+        }),effectiveEntry.floor);
         if (expectedRoute!==analysisRoute()) {
             memoryLogStore.saveAiEval(cid,logId,null);
             markAutoJudge(cid,logId,'judgeRoute',true);
             return null;
         }
-        if (signal?.aborted || (isAuto && !currentJudgeProse(getContext(),entry))) {
+        if (signal?.aborted || (isAuto && !currentJudgeProse(getContext(),effectiveEntry))) {
             memoryLogStore.saveAiEval(cid,logId,null);
             if (isAuto) markAutoJudge(cid, logId, signal?.aborted ? 'judgeInterrupted' : 'judgeStale', true);
             return null;
         }
+        scoreState.autoJudgeRetryCounts.delete(`${cid}:${logId}`);
         const saved = memoryLogStore.saveAiEval(cid, logId, parsed);
         if (saved && getSettings().autoApplyJudgeFeedback !== false) {
             try {
-                await applyFeedbackFromRecallEntry(cid, saved, { source: 'ai_judge', previous:entry, signal });
+                await applyFeedbackFromRecallEntry(cid, saved, { source: 'ai_judge', previous:effectiveEntry, signal });
             } catch (fbErr) {
                 log('自动应用 AI 裁判闭环反哺失败:', fbErr?.message || fbErr);
             }
@@ -222,6 +336,21 @@ export async function runRecallJudgeSingle(chatId, logId, { signal = null, isAut
             if (isAuto) markAutoJudge(cid,logId,'judgeInterrupted');
             refreshMemoryPanel();
             return null;
+        }
+        const status = Number(err?.status);
+        const retryKey = `${cid}:${logId}`;
+        const retries = scoreState.autoJudgeRetryCounts.get(retryKey) || 0;
+        const transientRetryable = isAuto && !timeout && (status === 429 || status === 502 || status === 503 || status === 504) && retries < 2;
+        if (transientRetryable) {
+            scoreState.autoJudgeRetryCounts.set(retryKey, retries + 1);
+            const delay = Number.isFinite(err?.retryAfterMs) && err.retryAfterMs > 0
+                ? Math.min(60000, Math.max(1000, err.retryAfterMs))
+                : (retries === 0 ? 5000 : 15000);
+            scoreState.autoJudgeCooldownUntil = Date.now() + delay;
+            memoryLogStore.saveAiEval(cid, logId, null);
+            queueDeferredAutoJudge(cid, logId, 'judgeRetryWait', delay);
+            refreshMemoryPanel();
+            return { retryDeferred: true };
         }
         const reason = timeout ? '评分请求超时，结果未知，请核实后重试' : err?.message || String(err);
         memoryLogStore.saveAiEval(cid, logId, {
@@ -243,7 +372,7 @@ export async function runRecallJudgeSingle(chatId, logId, { signal = null, isAut
 export function enqueueAutoRecallJudge(chatId, logId) {
     if (!chatId || !logId) return;
     const key = chatId + ':' + logId;
-    if (scoreState.queuedAutoJudgeLogs.has(key) || scoreState.recallJudgeJob?.currentLogId === logId) return;
+    if (scoreState.queuedAutoJudgeLogs.has(key) || scoreState.recallJudgeJob?.currentLogId === logId || scoreState.autoJudgeActive?.currentLogId === logId) return;
     const entry = memoryLogStore?.getEntry?.(chatId, logId);
     if (!entry || entry.recallSkipped || isRecallEntryAlreadyRated(entry)) { releaseJudgeTicket(chatId,logId); return; }
     if (!entry.replyStamp) {
@@ -254,77 +383,163 @@ export function enqueueAutoRecallJudge(chatId, logId) {
         queueDeferredAutoJudge(chatId,logId,backgroundSuspended() ? 'judgePaused' : 'judgeLinked');
         return;
     }
+    const now = Date.now();
+    if (scoreState.autoJudgeCooldownUntil > now) {
+        queueDeferredAutoJudge(chatId, logId, 'judgeRetryWait', scoreState.autoJudgeCooldownUntil - now + 80);
+        return;
+    }
     const ticket = {chatId,logId};
+    const epoch = jobState.turnQueueEpoch;
+    const workerSignal = scoreState.autoJudgeController?.signal;
     scoreState.queuedAutoJudgeLogs.set(key,ticket);
     markAutoJudge(chatId, logId, 'judgeQueued');
-    queueTurnTask(chatId, 'judge', async (taskSignal) => {
+
+    const runStep = async () => {
         if (scoreState.queuedAutoJudgeLogs.get(key) !== ticket) return;
-        scoreState.queuedAutoJudgeLogs.delete(key);
-        if (taskSignal?.aborted) {
-            markAutoJudge(chatId, logId, 'judgeInterrupted');
-            return;
-        }
-        if (judgeDeferred(chatId)) {
-            queueDeferredAutoJudge(chatId,logId,backgroundSuspended() ? 'judgePaused' : 'judgeLinked');
-            return;
-        }
-        const s = getSettings();
-        if (!s.enabled || !s.autoJudgeRecall) {
-            scoreState.lastAutoJudgeNote = '';
-            markAutoJudge(chatId, logId, 'judgeInterrupted');
-            return;
-        }
-        if (analysisProvider(s).config.mode === 'tavern' || inheritPaused(s)) {
-            scoreState.lastAutoJudgeNote = inheritPaused(s) ? '共用的建图接口暂不可用，已跳过自动评分。' :
-                '当前使用酒馆主模型，仅支持手动评分。自动评分请在记忆分析接口选择副模型。';
-            markAutoJudge(chatId, logId, inheritPaused(s) ? 'judgeHeld' : 'judgeMain', true);
-            return;
-        }
-        const ctx = getContext();
-        if (currentChatId() !== chatId) return;
-        const existing = memoryLogStore?.getEntry?.(chatId, logId);
-        // The judge uses the pre-generation recall snapshot and the selected
-        // reply, not newly extracted facts. A graph failure cannot veto it.
-        if (!existing || existing.kind !== 'recall' || existing.recallSkipped || isRecallEntryAlreadyRated(existing)) return;
-        const taBusy = detectTransAmPresence(ctx, globalThis).busy || rubyBusy(chatId);
-        if (archiveState.backfillJob || scoreState.recallJudgeJob || taBusy) {
-            queueDeferredAutoJudge(chatId, logId, taBusy ? 'judgeLinked' : 'judgeBusy');
-            return;
-        }
-        scoreState.deferredAutoJudgeLogs.delete(key);
-        scoreState.lastAutoJudgeNote = '';
-        const controller = typeof AbortController === 'function' ? new AbortController() : null;
-        const abortOnQueueReset = () => controller?.abort();
-        taskSignal?.addEventListener?.('abort', abortOnQueueReset, { once: true });
-        const job = scoreState.recallJudgeJob = { chatId, stop: false, controller, total: 1, done: 0, currentLogId: logId, progress: '正在后台 AI 评分…', isAuto: true };
-        refreshMemoryPanel();
+        const releaseQueued = () => {
+            if (scoreState.queuedAutoJudgeLogs.get(key) === ticket) {
+                scoreState.queuedAutoJudgeLogs.delete(key);
+            }
+        };
         try {
-            const judged = await runRecallJudgeSingle(chatId, logId, { signal: controller?.signal, isAuto: true, ownedJob: job });
-            if (currentChatId()===chatId && (judged || memoryLogStore.getEntry(chatId,logId)?.aiEval?.status === 'error')) {
-                traceFlow(judged?'rated':'judgeFailed',existing.floor,{},!judged);
+            if (workerSignal?.aborted || jobState.turnQueueEpoch !== epoch) {
+                markAutoJudge(chatId, logId, 'judgeInterrupted');
+                return;
+            }
+            if (judgeDeferred(chatId)) {
+                queueDeferredAutoJudge(chatId,logId,backgroundSuspended() ? 'judgePaused' : 'judgeLinked');
+                return;
+            }
+            const s = getSettings();
+            if (!s.enabled || !s.autoJudgeRecall) {
+                scoreState.lastAutoJudgeNote = '';
+                markAutoJudge(chatId, logId, 'judgeInterrupted');
+                return;
+            }
+            // Route-aware concurrency gate:
+            // - If analysis shares the same provider/host as graph extraction, wait for
+            //   the active dispatch batch so same-host concurrency stays <= 1.
+            // - If analysis uses an independent provider, wait only for active graph
+            //   extraction (priority 0) so graph gets first turn, then run in parallel
+            //   with profiles / chapter / vector jobs.
+            const hasPendingGraph = Boolean(
+                jobState.dispatchBatch?.queue?.some(item => item.priority === 0) ||
+                buildState.silentExtractJobs.size > 0
+            );
+            const hasSameOriginWork = sharesGraphOrigin(s) && Boolean(
+                hasPendingGraph || jobState.dispatchBatch || jobState.turnTasks.size > 0
+            );
+            if (hasPendingGraph || hasSameOriginWork) {
+                const targetChain = hasSameOriginWork
+                    ? (jobState.dispatchChain || Promise.resolve())
+                    : (jobState.graphChain || Promise.resolve());
+                await new Promise(resolve => {
+                    if (workerSignal?.aborted) { resolve(); return; }
+                    const done = () => {
+                        workerSignal?.removeEventListener?.('abort', done);
+                        resolve();
+                    };
+                    workerSignal?.addEventListener?.('abort', done, { once: true });
+                    Promise.resolve(targetChain).then(done, done);
+                });
+                if (scoreState.queuedAutoJudgeLogs.get(key) !== ticket) return;
+                if (workerSignal?.aborted || jobState.turnQueueEpoch !== epoch) {
+                    markAutoJudge(chatId, logId, 'judgeInterrupted');
+                    return;
+                }
+                if (judgeDeferred(chatId)) {
+                    queueDeferredAutoJudge(chatId, logId, backgroundSuspended() ? 'judgePaused' : 'judgeLinked');
+                    return;
+                }
+            }
+            const liveSettings = getSettings();
+            if (!liveSettings.enabled || !liveSettings.autoJudgeRecall) {
+                scoreState.lastAutoJudgeNote = '';
+                markAutoJudge(chatId, logId, 'judgeInterrupted');
+                return;
+            }
+            if (analysisProvider(liveSettings).config.mode === 'tavern') {
+                scoreState.lastAutoJudgeNote = '当前使用酒馆主模型，仅支持手动评分。自动评分请在记忆分析接口选择副模型。';
+                markAutoJudge(chatId, logId, 'judgeMain', true);
+                return;
+            }
+            if (inheritPaused(liveSettings)) {
+                const until = buildState.connectionHold?.until;
+                if (Number.isFinite(until) && until > Date.now()) {
+                    queueDeferredAutoJudge(chatId, logId, 'judgeRetryWait', until - Date.now() + 80);
+                    return;
+                }
+                scoreState.lastAutoJudgeNote = '共用的建图接口暂不可用，已跳过自动评分。';
+                markAutoJudge(chatId, logId, 'judgeHeld', true);
+                return;
+            }
+            const ctx = getContext();
+            if (currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) return;
+            const existing = memoryLogStore?.getEntry?.(chatId, logId);
+            // The judge uses the pre-generation recall snapshot and the selected
+            // reply, not newly extracted facts. A graph failure cannot veto it.
+            if (!existing || existing.kind !== 'recall' || existing.recallSkipped || isRecallEntryAlreadyRated(existing)) return;
+            const taBusy = detectTransAmPresence(ctx, globalThis).busy || rubyBusy(chatId);
+            if (archiveState.backfillJob || scoreState.recallJudgeJob || taBusy) {
+                queueDeferredAutoJudge(chatId, logId, taBusy ? 'judgeLinked' : 'judgeBusy');
+                return;
+            }
+            scoreState.deferredAutoJudgeLogs.delete(key);
+            scoreState.lastAutoJudgeNote = '';
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            const abortOnReset = () => controller?.abort();
+            workerSignal?.addEventListener?.('abort', abortOnReset, { once: true });
+            const job = scoreState.autoJudgeActive = { chatId, stop: false, controller, total: 1, done: 0, currentLogId: logId, progress: '正在后台 AI 评分…', isAuto: true };
+            releaseQueued();
+            refreshMemoryPanel();
+            try {
+                const judged = await runRecallJudgeSingle(chatId, logId, { signal: controller?.signal, isAuto: true, ownedJob: job });
+                if (judged?.retryDeferred || judged?.smartSkipped) return;
+                if (currentChatId()===chatId && (judged || memoryLogStore.getEntry(chatId,logId)?.aiEval?.status === 'error')) {
+                    traceFlow(judged?'rated':'judgeFailed',existing.floor,{},!judged);
+                }
+            } finally {
+                workerSignal?.removeEventListener?.('abort', abortOnReset);
+                if (scoreState.autoJudgeActive === job) {
+                    scoreState.autoJudgeActive = null;
+                    notifyTurnWaiters();
+                }
+                refreshMemoryPanel();
+                drainDeferredAutoJudge();
             }
         } finally {
-            taskSignal?.removeEventListener?.('abort', abortOnQueueReset);
-            if (scoreState.recallJudgeJob === job) { scoreState.recallJudgeJob = null; notifyTurnWaiters(); drainDeferredSilentJobs(); }
-            refreshMemoryPanel();
-            drainDeferredAutoJudge();
+            releaseQueued();
+            notifyTurnWaiters();
         }
-    },undefined,null,entry.floor).catch((err) => {
+    };
+
+    const nextJudge = scoreState.autoJudgeChain.then(runStep, runStep).catch((err) => {
         log('自动召回评分队列异常:', err?.message || err);
         markAutoJudge(chatId,logId,'judgeInterrupted',true);
         if (currentChatId() !== chatId) return;
         scoreState.lastAutoJudgeNote = `自动 AI 评分队列异常：${err?.message || String(err)}`;
         refreshMemoryPanel();
-    }).finally(()=>{
-        if (!scoreState.deferredAutoJudgeLogs.has(key) && !scoreState.queuedAutoJudgeLogs.has(key) && scoreState.recallJudgeJob?.currentLogId!==logId)
-            releaseJudgeTicket(chatId,logId);
+    }).finally(() => {
+        if (scoreState.queuedAutoJudgeLogs.get(key) === ticket) scoreState.queuedAutoJudgeLogs.delete(key);
+        notifyTurnWaiters();
+        if (!scoreState.deferredAutoJudgeLogs.has(key) && !scoreState.queuedAutoJudgeLogs.has(key) && scoreState.autoJudgeActive?.currentLogId !== logId) {
+            releaseJudgeTicket(chatId, logId);
+        }
     });
+    scoreState.autoJudgeChain = nextJudge;
+    jobState.silentExtractChain = Promise.all([jobState.dispatchChain || Promise.resolve(), nextJudge]).then(() => {});
 }
 
 export async function waitBeforeManualJudge() {
     const id = currentChatId(), route = analysisRoute();
-    if (jobState.turnTasks.size) await boundedTurnWait(jobState.silentExtractChain, 120000, jobState.turnController?.signal);
-    if (id !== currentChatId() || jobState.turnTasks.size || archiveState.backfillJob || scoreState.recallJudgeJob ||
+    if (jobState.turnTasks.size || scoreState.autoJudgeActive || scoreState.queuedAutoJudgeLogs.size) {
+        await boundedTurnWait(
+            Promise.all([jobState.dispatchChain || Promise.resolve(), scoreState.autoJudgeChain]),
+            120000,
+            jobState.turnController?.signal
+        );
+    }
+    if (id !== currentChatId() || jobState.turnTasks.size || archiveState.backfillJob || scoreState.recallJudgeJob || scoreState.autoJudgeActive ||
         rubyBusy(id) || detectTransAmPresence(getContext(),globalThis).busy) throw Error('请等待本轮建图和分析结束');
     if (!route || route!==analysisRoute()) throw Error('无法核验原分析连接，请确认连接后重新评分');
     return route;
@@ -411,19 +626,25 @@ export async function applyFeedbackFromRecallEntry(chatId, entry, { source = 'ai
         if (floorState.lastChatFloorStamps.length) data._floorStamps = floorState.lastChatFloorStamps.map(k => k.split('#', 1)[0]);
         if (!await commitStagedGraph(chatId,data,{version,valid:current,targetGraph:staged})) return unchanged;
         graph.judgeFeedback = staged.judgeFeedback;
+        graph.learnedAliases = staged.learnedAliases;
         graph.graphVersion=staged.graphVersion;
         if (anyChanged) {
             graph.knowledgeEdges = staged.knowledgeEdges;
             graph._episodeCache.clear();
             const parts = [];
+            if (res.hitsBoosted > 0) parts.push(`命中强化 ${res.hitsBoosted}`);
             if (res.triggersAdded > 0) parts.push(`学习触发词 +${res.triggersAdded}`);
+            if (res.avoidAdded > 0) parts.push(`避雷词 +${res.avoidAdded}`);
             if (res.noiseUpdated > 0) parts.push(`噪声降权 ${res.noiseUpdated}`);
+            if (res.staleUpdated > 0) parts.push(`过时降沉 ${res.staleUpdated}`);
+            if (res.leaksFlagged > 0) parts.push(`越界告警 ${res.leaksFlagged}`);
+            if (res.aliasesAdded > 0) parts.push(`学习代称 +${res.aliasesAdded}`);
             if (res.hitsReset > 0) parts.push(`命中/撤回恢复 ${res.hitsReset}`);
             recordMemoryOp(chatId, {
                 opType: 'judge_feedback',
                 floor: Number.isInteger(entry.floor) ? entry.floor : null,
                 title: source === 'manual' ? '手动写回召回闭环' : '召回裁判自动反哺',
-                summary: parts.join(' · ') || '已更新角色私有触发词与噪声权重',
+                summary: parts.join(' · ') || '已更新角色私有触发词与反馈权重',
                 stats: { ...res, source, logId: entry.id }
             });
             uiHooks.updateStatus();

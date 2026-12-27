@@ -87,6 +87,7 @@ export function stripEmbeddingsFromSerialized(serialized) {
         // empty array so loading a cleared graph won't replay older logs.
         ...(Array.isArray(serialized.verifiedRecalls) && { verifiedRecalls: structuredClone(serialized.verifiedRecalls) }),
         ...(Array.isArray(serialized.judgeFeedback) && { judgeFeedback: structuredClone(serialized.judgeFeedback) }),
+        ...(Array.isArray(serialized.learnedAliases) && { learnedAliases: structuredClone(serialized.learnedAliases) }),
         ...(Array.isArray(serialized.recallLog) && serialized.recallLog.length ? {
             recallLog: serialized.recallLog.map(([floor, npcArr]) => [
                 floor,

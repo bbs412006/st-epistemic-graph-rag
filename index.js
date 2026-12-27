@@ -5,7 +5,7 @@ import { graph } from './runtime_session.js';
 import { importGraphJson, seedMvpWarehouseScenario } from './graph_commands.js';
 import { looksLikeCardTitleLabel } from './turn_source.js';
 import { enqueueSilentTurnExtraction, parseAndApplyGraphMarkup } from './graph_extraction.js';
-import { clearDeferredAutoJudge, drainDeferredAutoJudge, stopRecallJudgeJob } from './judge_queue.js';
+import { clearDeferredAutoJudge, drainDeferredAutoJudge, stopRecallJudgeJob, sweepUnratedRecentRecalls } from './judge_queue.js';
 import { scheduleTurnVectors } from './vector_tasks.js';
 import { applyLoreSeedToNpc, collectUnseededParticipants, drainProfileBacklog, enqueueNpcLoreProfileSync, prepareTurnLoreSeeds, runTurnProfiles } from './profile_tasks.js';
 import { abortSilentJobsForChat, failureRows, forgetPendingTurn, recordSilentFailure, resumeRecovery, retryLabels } from './task_recovery.js';
@@ -20,7 +20,7 @@ import { buildState, floorState, profileHooks, recoveryHooks, runtimeBus, scoreH
 
 export { graph, seedMvpWarehouseScenario, importGraphJson, looksLikeCardTitleLabel, parseAndApplyGraphMarkup };
 
-Object.assign(scoreHooks, { clearDeferredAutoJudge, drainDeferredAutoJudge, stopRecallJudgeJob });
+Object.assign(scoreHooks, { clearDeferredAutoJudge, drainDeferredAutoJudge, stopRecallJudgeJob, sweepUnratedRecentRecalls });
 Object.assign(recoveryHooks, { abortSilentJobsForChat, enqueueSilentTurnExtraction, forgetPendingTurn, recordSilentFailure, resumeRecovery, retryLabels, scheduleTurnVectors });
 Object.assign(profileHooks, { applyLoreSeedToNpc, collectUnseededParticipants, drainProfileBacklog, enqueueNpcLoreProfileSync, prepareTurnLoreSeeds, runTurnProfiles });
 Object.assign(uiHooks, { syncHaroFab, syncSidebarAppearance, updateStatus, wandActions });

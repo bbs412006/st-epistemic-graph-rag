@@ -156,6 +156,32 @@ export function collectVisibleEvidence({
         }
     }
 
+    // 聊天级学习代称扩展：仅当查询出现代称且规范词命中当前角色可见子图时扩展（绝不跨角色泄密）
+    const aliasExpandedTerms = [];
+    const aliasBoostedTerms = new Set();
+    if (graph.learnedAliases instanceof Map && graph.learnedAliases.size > 0) {
+        const seenCanon = new Set();
+        for (const entry of graph.learnedAliases.values()) {
+            const termLow = String(entry?.term || '').trim().toLowerCase();
+            const canonRaw = String(entry?.canonical || '').trim();
+            const canonLow = canonRaw.toLowerCase();
+            if (termLow.length < 2 || canonLow.length < 2 || seenCanon.has(canonLow)) continue;
+            if (!containsLabel(query, termLow)) continue;
+            const subTokens = [...words(canonLow, dictionary)].filter(t => t.length >= 2);
+            const candidateTokens = [...new Set([canonLow, ...subTokens])];
+            const hitsVisible = candidateTokens.some(tok => (byTerm.get(tok)?.length || 0) > 0);
+            if (!hitsVisible) continue;
+            seenCanon.add(canonLow);
+            aliasExpandedTerms.push(canonRaw);
+            for (const tok of candidateTokens) {
+                if ((byTerm.get(tok)?.length || 0) > 0) {
+                    queryTerms.add(tok);
+                    aliasBoostedTerms.add(tok);
+                }
+            }
+        }
+    }
+
     // 先判定角色视角下已被新事实覆盖的旧事实，供查询扩展与后续打分共用
     // P1 修复：若角色对新事实仅拿到部分披露/失真转述，需验证可见文本确实传达了状态变更才退化旧认知
     const supersededIds = new Set();
@@ -194,6 +220,17 @@ export function collectVisibleEvidence({
         enabled: rOpts.queryExpansion
     });
     const weightedTerms = querySignals.weightedTerms;
+    if (aliasBoostedTerms.size > 0) {
+        for (const tok of aliasBoostedTerms) {
+            if ((weightedTerms.get(tok) || 0) < 0.9) weightedTerms.set(tok, 0.9);
+        }
+        if (Array.isArray(querySignals.expandedTerms)) {
+            for (const canon of aliasExpandedTerms) {
+                if (!querySignals.expandedTerms.includes(canon)) querySignals.expandedTerms.push(canon);
+            }
+        }
+        if (querySignals.isChitchat) querySignals.isChitchat = false;
+    }
     const topicQuery = querySignals.focusText?.toLowerCase() || query;
     return { visible, byTerm, conceptDf, dictionary, npcNameBlacklist, query, queryTerms, supersededIds, querySignals, weightedTerms,
         topicQuery };

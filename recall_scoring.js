@@ -266,9 +266,14 @@ export function scoreLocalEvidence(view, evidence, vector) {
         const conceptWeight = (!canRankByVector && lexicalScore < 0.15) ? 0.16 : 0.06;
         const conceptBoost = conceptScore * conceptWeight;
 
-        const statusMultiplier = isSupersededInNpcMind ? 0.35 : 1.0;
+        const staleCount = Math.max(0, Math.min(3, Number(edge.staleCount) || 0));
+        const staleMultiplier = staleCount >= 2 ? 0.40 : (staleCount === 1 ? 0.60 : 1.0);
+        const statusMultiplier = (isSupersededInNpcMind ? 0.35 : 1.0) * staleMultiplier;
         const priority = thread ? 0.05 * thread.importance : 0;
-        const noisePenalty = Math.min(0.18, (Number(edge.noiseCount) || 0) * 0.045);
+        const NOISE_PENALTIES = [0, 0.05, 0.11, 0.18, 0.26, 0.35];
+        const noisePenalty = NOISE_PENALTIES[Math.max(0, Math.min(5, Number(edge.noiseCount) || 0))];
+        const hitCount = Math.max(0, Math.min(6, Number(edge.hitCount) || 0));
+        const hitBoost = !querySignals.isChitchat ? Math.min(0.14, hitCount * 0.035) : 0;
         const learnedTriggerHit = Array.isArray(edge.learnedTriggers) && edge.learnedTriggers.some(lt => {
             const l = typeof lt === 'string' ? lt.trim().toLowerCase() : '';
             return Boolean(l && (containsLabel(topicQuery, l) || (!querySignals.focusText && weightedTerms.has(l))));
@@ -279,6 +284,12 @@ export function scoreLocalEvidence(view, evidence, vector) {
             if (!l) return false;
             return Boolean((currentTurnTerms ? currentTurnTerms.has(l) : false) || containsLabel(currentTurnTextLower, l));
         });
+        const avoidTriggerHit = !learnedTriggerHit && Array.isArray(edge.negativeTriggers) && edge.negativeTriggers.some(nt => {
+            const n = typeof nt === 'string' ? nt.trim().toLowerCase() : '';
+            return Boolean(n && (containsLabel(currentTurnTextLower, n) || containsLabel(topicQuery, n)));
+        });
+        const avoidPenalty = avoidTriggerHit ? 0.14 : 0;
+        const leakPenalty = edge.leakFlag ? 0.25 : 0;
         const feedbackBoost = learnedTriggerHit ? 0.12 : 0;
         const turnBoost = querySignals.turnBoost?.get(factId) || 0;
         const referenceBoost = querySignals.referenceBoost?.get(factId) || 0;
@@ -307,8 +318,8 @@ export function scoreLocalEvidence(view, evidence, vector) {
         }
         const base = wLexical * lexicalScore + wRecency * recencyScore + turnBoost + referenceBoost + conceptBoost + coordBonus + timeBoost + relationBoost;
         const baseNoLex = wRecency * recencyScore + turnBoost + referenceBoost + conceptBoost + coordBonus + timeBoost + relationBoost;
-        const salience = wSalience * salienceScore + wStrength * strengthNorm;
-        const adjustment = priority * statusMultiplier + feedbackBoost * statusMultiplier - noisePenalty;
+        const salience = wSalience * salienceScore + wStrength * strengthNorm + hitBoost;
+        const adjustment = priority * statusMultiplier + feedbackBoost * statusMultiplier - noisePenalty - avoidPenalty - leakPenalty;
         const finalScore = combine(lexicalScore, lexicalScore, conceptScore, base, salience, statusMultiplier, adjustment);
         const candObj = {
             factId,
@@ -352,7 +363,11 @@ export function scoreLocalEvidence(view, evidence, vector) {
                 ...(referenceBoost && { referenceBoost: Math.round(referenceBoost * 1000) / 1000 }),
                 ...(learnedTriggerHit ? { learnedTriggerHit: true } : {}),
                 ...(currentTurnLearnedTriggerHit ? { currentTurnLearnedTriggerHit: true } : {}),
-                ...(noisePenalty > 0 ? { noisePenalty: Math.round(noisePenalty * 1000) / 1000 } : {})
+                ...(hitBoost > 0 ? { hitBoost: Math.round(hitBoost * 1000) / 1000 } : {}),
+                ...(noisePenalty > 0 ? { noisePenalty: Math.round(noisePenalty * 1000) / 1000 } : {}),
+                ...(avoidPenalty > 0 ? { avoidPenalty: Math.round(avoidPenalty * 1000) / 1000 } : {}),
+                ...(staleMultiplier < 1 ? { staleMultiplier } : {}),
+                ...(edge.leakFlag ? { leakFlag: true } : {})
             }
         };
 

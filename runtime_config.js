@@ -43,6 +43,7 @@ const defaultSettings = {
     commitmentCooldown: 5,
     pauseBackground:false,
     autoJudgeRecall: false,
+    autoJudgeMode: 'always',
     autoApplyJudgeFeedback: true,
     realtimeBuildMode: 'hybrid',
     inlineConsolidateEnabled: true,
@@ -186,6 +187,9 @@ export function getSettings() {
     // when an older host serialized this flag as a string.
     if (typeof settings.autoJudgeRecall !== 'boolean') {
         settings.autoJudgeRecall = [1,'1','true'].includes(settings.autoJudgeRecall);
+    }
+    if (!['always', 'smart'].includes(settings.autoJudgeMode)) {
+        settings.autoJudgeMode = 'always';
     }
     // The next settings save persists this cleanup without writing on startup.
     if (Object.hasOwn(settings, 'uiLayout')) delete settings.uiLayout;

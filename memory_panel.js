@@ -10,7 +10,7 @@ import { playPanelMotion } from './ui_motion.js';
 import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
 
-const PANEL_VERSION = '3.1.7';
+const PANEL_VERSION = '3.1.8';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -1297,6 +1297,7 @@ function memoriesTabHtml(state = {}) {
           </div>
         </div>
 
+        <div class="egm-leak-alerts" data-wb="roleLeakAlerts" hidden></div>
         <div class="egm-memory-paging" data-wb="memoryPaging" hidden></div>
         <div class="egm-memory-list" data-wb="memoryList"></div>
         <div class="egm-memory-paging" data-wb="memoryPaging" hidden></div>
@@ -2169,11 +2170,20 @@ function logsTabHtml(state = {}) {
                   <input type="checkbox" data-config-field="autoJudgeRecall" ${s.autoJudgeRecall ? 'checked' : ''}>
                 </label>
                 <label class="egm-judge-option">
-                  <span>自动应用评分反馈<small>按角色补充触发词，给冗余记忆降权</small></span>
+                  <span>自动评分策略<small>智能按需仅在冷启动、精排回退、深层漏召回或抽检时调用</small></span>
+                  <select class="text_pole egm-select-sm" data-config-field="autoJudgeMode" aria-label="自动评分策略">
+                    <option value="always" ${s.autoJudgeMode !== 'smart' ? 'selected' : ''}>每轮都评</option>
+                    <option value="smart" ${s.autoJudgeMode === 'smart' ? 'selected' : ''}>智能按需（省流）</option>
+                  </select>
+                </label>
+                <label class="egm-judge-option">
+                  <span>自动应用评分反馈<small>命中强化、漏召回学词、冗余/过时降权、越界告警与代称学习</small></span>
                   <input type="checkbox" data-config-field="autoApplyJudgeFeedback" ${s.autoApplyJudgeFeedback !== false ? 'checked' : ''}>
                 </label>
               </div>
               <div class="egm-ta-pills egm-logs-summary" data-state="logsSummary"></div>
+              <div class="egm-tuning-tips" data-state="logsTuningTips" hidden></div>
+              <div class="egm-learned-aliases" data-state="logsLearnedAliases" hidden></div>
               <div class="egm-filter-pills" role="group" aria-label="评分筛选">
                 <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="rated">已评分</button>
                 <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="unrated">未评分</button>
@@ -3199,6 +3209,21 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
     const order = memorySortOf(state);
     const sortControl = panel.querySelector('[data-wb="memorySort"]');
     if (sortControl && sortControl.value !== order) sortControl.value = order;
+    const leakBox = panel.querySelector('[data-wb="roleLeakAlerts"]');
+    const leakAlerts = Array.isArray(inspected?.leakAlerts) ? inspected.leakAlerts : [];
+    if (leakBox) {
+        leakBox.hidden = !leakAlerts.length;
+        leakBox.innerHTML = leakAlerts.length
+            ? `<div class="egm-leak-alert-head">${egIcon('warning')}<strong>检测到 ${leakAlerts.length} 条疑似越界记忆</strong><span class="egm-hint-text" style="margin:0;">已临时降权止血，请确认是否撤回该角色知情权：</span></div>` +
+              leakAlerts.map(a => `<div class="egm-leak-alert-item">
+                <div class="egm-leak-alert-text"><span class="egm-badge egm-fb-leak">第${escapeHtml(String(a.messageId))}楼 · ${escapeHtml(a.shortId)}</span> ${escapeHtml(a.content)}<small>${escapeHtml(a.reason || '')}</small></div>
+                <div class="egm-actions">
+                  <button type="button" class="menu_button egm-btn-sm egm-btn-danger" data-action="revokeFact" data-fact-id="${escapeHtml(a.factId)}">一键撤回知情权</button>
+                  <button type="button" class="menu_button egm-btn-sm" data-action="dismissLeakFlag" data-npc-id="${escapeHtml(selectedNpcId)}" data-fact-id="${escapeHtml(a.factId)}">误报，解除标记</button>
+                </div>
+              </div>`).join('')
+            : '';
+    }
     const rawItems = Array.isArray(inspected?.items) ? inspected.items : [];
     const q = memorySearchQuery.trim().toLowerCase();
     const filterKey = JSON.stringify([q, memoryFilter, order, persona?.id, persona?.name]);
@@ -3226,6 +3251,8 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             item.storyTime,
             ...(Array.isArray(item.entities) ? item.entities : []),
             ...(Array.isArray(item.keywords) ? item.keywords : []),
+            ...(Array.isArray(item.learnedTriggers) ? item.learnedTriggers : []),
+            ...(Array.isArray(item.negativeTriggers) ? item.negativeTriggers : []),
             sourceTypeLabel(item.sourceType, item.sourceNpc, inspector.persona)
         ].filter(Boolean).join(' ').toLowerCase();
         return haystack.includes(q);
@@ -3265,6 +3292,20 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         // The source chip and the local/conflicting account are already labelled.
         const showState = ['historical','revoked','invalid','forgotten'].includes(item.status) ||
             (item.status === 'partial' && !isDistorted) || (item.status === 'disputed' && !conflict);
+        const fbBadges = [];
+        if (item.hitCount > 0) fbBadges.push(`<span class="egm-badge egm-fb-hit" title="AI 裁判正向命中强化">命中 ×${item.hitCount}</span>`);
+        if (item.noiseCount > 0) fbBadges.push(`<span class="egm-badge egm-fb-noise" title="AI 裁判冗余降权计数">噪声 ×${item.noiseCount}</span>`);
+        if (item.staleCount > 0) fbBadges.push(`<span class="egm-badge egm-fb-stale" title="AI 裁判判定过时降沉">过时 ×${item.staleCount}</span>`);
+        if (item.leakFlag) fbBadges.push(`<span class="egm-badge egm-fb-leak" title="${escapeHtml(item.leakFlag.reason || '裁判标记越界知识')}">越界告警</span>`);
+        if (Array.isArray(item.learnedTriggers) && item.learnedTriggers.length) {
+            fbBadges.push(`<span class="egm-badge egm-fb-trigger" title="AI 裁判学习的精准触发词">触发词：${escapeHtml(item.learnedTriggers.slice(0, 4).join('、'))}${item.learnedTriggers.length > 4 ? '…' : ''}</span>`);
+        }
+        if (Array.isArray(item.negativeTriggers) && item.negativeTriggers.length) {
+            fbBadges.push(`<span class="egm-badge egm-fb-avoid" title="命中这些语境词时温和降权">避雷：${escapeHtml(item.negativeTriggers.slice(0, 3).join('、'))}${item.negativeTriggers.length > 3 ? '…' : ''}</span>`);
+        }
+        const feedbackRowHtml = fbBadges.length
+            ? `<div class="egm-feedback-row">${fbBadges.join('')}<button type="button" class="egm-pill-btn egm-fb-reset" data-action="clearEdgeFeedback" data-npc-id="${escapeHtml(selectedNpcId)}" data-fact-id="${escapeHtml(item.factId)}" title="清空此记忆的 AI 裁判反馈权重与学习词">重置反馈</button></div>`
+            : '';
         const isEditing = shownRole.editId === item.factId && shownRole.edit === editKey(item);
         if (isEditing) editItem = item;
         return `<article class="egm-memory-card ${isEditing ? 'is-editing' : ''}${item.isCore ? ' is-core' : ''}" data-memory-kind="${memoryKind(item)}" data-fact-card="${escapeHtml(item.factId)}">
@@ -3303,6 +3344,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             ${repairLabel ? `<div class="egm-source-extra">${escapeHtml(repairLabel)}</div>` : ''}
             ${showState ? `<span class="egm-badge egm-memory-state">${escapeHtml(matrixStatusLabel(item.status))}${['invalid','forgotten'].includes(item.status)?' · 不再召回':''}</span>` : ''}
             <div class="egm-memory-text">${escapeHtml(displayText)}</div>
+            ${feedbackRowHtml}
             ${isDistorted ? `<div class="egm-rumor-box"><span class="egm-badge egm-badge-distorted">失真传闻</span> 该角色记住的是局部或失真版本</div>` : ''}
             ${conflict ? `<div class="egm-rumor-box egm-conflict-rumor"><span class="egm-badge egm-badge-conflict">冲突传言存疑</span> 来自 ${escapeHtml(personLabel(conflict.sourceNpc, inspector.persona) || '他人')}：${escapeHtml(conflict.distortedContent || '')}</div>` : ''}`}
           </div>
@@ -3420,6 +3462,7 @@ async function saveSettingsFromPanel(sourceEl = null) {
     const autoHideFabWithTransam = Boolean(panel.querySelector('[data-config-field="autoHideFabWithTransam"]')?.checked);
     const skipRefusedSources = Boolean(panel.querySelector('[data-config-field="skipRefusedSources"]')?.checked);
     const autoJudgeRecallEl = panel.querySelector('[data-config-field="autoJudgeRecall"]');
+    const autoJudgeModeEl = panel.querySelector('[data-config-field="autoJudgeMode"]');
     const autoApplyJudgeFeedbackEl = panel.querySelector('[data-config-field="autoApplyJudgeFeedback"]');
     const realtimeBuildModeEl = panel.querySelector('[data-config-field="realtimeBuildMode"]');
 
@@ -3441,6 +3484,7 @@ async function saveSettingsFromPanel(sourceEl = null) {
         autoHideFabWithTransam,
         skipRefusedSources,
         ...(autoJudgeRecallEl ? { autoJudgeRecall: Boolean(autoJudgeRecallEl.checked) } : {}),
+        ...(autoJudgeModeEl ? { autoJudgeMode: autoJudgeModeEl.value === 'smart' ? 'smart' : 'always' } : {}),
         ...(autoApplyJudgeFeedbackEl ? { autoApplyJudgeFeedback: Boolean(autoApplyJudgeFeedbackEl.checked) } : {}),
         ...(realtimeBuildModeEl ? { realtimeBuildMode: realtimeBuildModeEl.value || 'hybrid' } : {})
     };
@@ -4502,6 +4546,32 @@ async function handleNpcProfileAndRoleAction({ action, button, panel, memoryStat
         setNotice(`✓ 已更正「${selectedNpcId}」的知情记录`, 'ok');
         return ACTION_NEEDS_REFRESH;
     }
+    if (action === 'clearEdgeFeedback') {
+        const npcId = button.dataset.npcId || selectedNpcId;
+        const factId = button.dataset.factId;
+        if (!npcId || !factId || typeof actions?.clearEdgeFeedback !== 'function') return ACTION_HANDLED;
+        const ok = await actions.clearEdgeFeedback(npcId, factId);
+        if (ok) {
+            roleDetails.clear();
+            setNotice('✓ 已清空此记忆的 AI 裁判反馈权重与学习词', 'ok');
+            return ACTION_NEEDS_REFRESH;
+        }
+        setNotice('反馈重置未生效，记录可能已变化', 'warn');
+        return ACTION_HANDLED;
+    }
+    if (action === 'dismissLeakFlag') {
+        const npcId = button.dataset.npcId || selectedNpcId;
+        const factId = button.dataset.factId;
+        if (!npcId || !factId || typeof actions?.dismissEdgeLeakFlag !== 'function') return ACTION_HANDLED;
+        const ok = await actions.dismissEdgeLeakFlag(npcId, factId);
+        if (ok) {
+            roleDetails.clear();
+            setNotice('✓ 已解除该条越界告警并恢复正常召回权重', 'ok');
+            return ACTION_NEEDS_REFRESH;
+        }
+        setNotice('解除告警未生效，记录可能已变化', 'warn');
+        return ACTION_HANDLED;
+    }
     if (action === 'deleteFact') {
         const factId = button.dataset.factId;
         if (!selectedNpcId || !factId || !actions?.deleteFact) return ACTION_HANDLED;
@@ -4711,11 +4781,65 @@ async function handleLogsAndJudgeAction({ action, button, panel }) {
         if (!logId || typeof actions?.applyJudgeFeedbackForLog !== 'function') return ACTION_HANDLED;
         const res = await actions.applyJudgeFeedbackForLog(logId);
         if (res?.changed) {
-            setNotice(`✓ 闭环反哺完成（学词 +${res.triggersAdded || 0} · 降噪 ${res.noiseUpdated || 0} · 恢复 ${res.hitsReset || 0}）`, 'ok');
+            const bits = [];
+            if (res.hitsBoosted) bits.push(`命中强化 ${res.hitsBoosted}`);
+            if (res.triggersAdded) bits.push(`学词 +${res.triggersAdded}`);
+            if (res.avoidAdded) bits.push(`避雷 +${res.avoidAdded}`);
+            if (res.noiseUpdated) bits.push(`降噪 ${res.noiseUpdated}`);
+            if (res.staleUpdated) bits.push(`过时 ${res.staleUpdated}`);
+            if (res.leaksFlagged) bits.push(`越界告警 ${res.leaksFlagged}`);
+            if (res.aliasesAdded) bits.push(`代称 +${res.aliasesAdded}`);
+            if (res.hitsReset) bits.push(`恢复 ${res.hitsReset}`);
+            setNotice(`✓ 闭环反哺完成（${bits.join(' · ') || '已更新权重'}）`, 'ok');
         } else {
-            setNotice('本条日志无可写回的新增触发词或噪声标记', 'muted');
+            setNotice('本条日志无可写回的新增触发词或反馈权重', 'muted');
         }
         refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'compareLogRecall') {
+        const logId = button.dataset.logId || '';
+        if (!logId || typeof actions?.compareRecallLog !== 'function') return ACTION_HANDLED;
+        const res = await actions.compareRecallLog(logId);
+        const box = panel?.querySelector(`[data-log-compare="${CSS?.escape ? CSS.escape(logId) : logId}"]`);
+        if (box && res) {
+            const promoted = Array.isArray(res.promoted) ? res.promoted : [];
+            const demoted = Array.isArray(res.demoted) ? res.demoted : [];
+            const head = `<div><strong>反哺后本地重演对比</strong>（原选入 ${res.beforeCount} 条 → 现选入 ${res.afterCount} 条 · 保留 ${res.keptCount} 条）</div>`;
+            const upHtml = promoted.length
+                ? promoted.map(it => `<div class="egm-compare-row is-up"><span>+ 新进前排</span><span>#${escapeHtml(String(it.messageId))} [${escapeHtml(it.shortId || it.factId)}] (${(Number(it.score) || 0).toFixed(3)}) ${escapeHtml(it.effectiveText || '')}</span></div>`).join('')
+                : '';
+            const downHtml = demoted.length
+                ? demoted.map(it => `<div class="egm-compare-row is-down"><span>− 降出前排</span><span>#${escapeHtml(String(it.messageId))} [${escapeHtml(it.shortId || it.factId)}] ${escapeHtml(it.effectiveText || '')}</span></div>`).join('')
+                : '';
+            const sameHtml = (!promoted.length && !demoted.length)
+                ? '<div class="egm-hint-text" style="margin:0;">当前权重下选入集合未变化（得分已按最新反馈重算）。</div>'
+                : '';
+            box.innerHTML = `${head}${upHtml}${downHtml}${sameHtml}`;
+            box.hidden = false;
+        }
+        setNotice(`✓ 重演对比完成（新进 ${res?.promoted?.length || 0} · 降出 ${res?.demoted?.length || 0}）`, 'ok');
+        return ACTION_HANDLED;
+    }
+    if (action === 'applyTuningTip') {
+        const rawPatch = button.dataset.tipPatch || '';
+        if (!rawPatch || typeof actions?.saveConfig !== 'function') return ACTION_HANDLED;
+        let patch = null;
+        try { patch = JSON.parse(rawPatch); } catch { patch = null; }
+        if (!patch || typeof patch !== 'object') return ACTION_HANDLED;
+        await actions.saveConfig(patch);
+        setNotice(`✓ 已应用调优建议：${button.textContent.trim()}`, 'ok');
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
+    if (action === 'removeLearnedAlias') {
+        const term = button.dataset.aliasTerm || '';
+        if (!term || typeof actions?.removeLearnedAlias !== 'function') return ACTION_HANDLED;
+        const ok = await actions.removeLearnedAlias(term);
+        if (ok) {
+            setNotice(`✓ 已移除学习代称「${term}」`, 'ok');
+            refreshMemoryPanel();
+        }
         return ACTION_HANDLED;
     }
     if (action === 'runPlayground') {
@@ -5440,7 +5564,7 @@ const PANEL_ACTION_GROUPS = [
         'memoryPage', 'editFact', 'cancelEditFact', 'collapseEditFact', 'saveEditFact',
         'openFollowups', 'backFromFollowups', 'toggleNpcManage', 'addNpc', 'archiveNpc', 'restoreNpc',
         'deleteNpc', 'selectNpc', 'acceptAliasCandidate', 'rejectAliasCandidate', 'mergeNpc',
-        'clearMemorySearch', 'setFilter', 'toggleFactCore', 'revokeFact',
+        'clearMemorySearch', 'setFilter', 'toggleFactCore', 'revokeFact', 'clearEdgeFeedback', 'dismissLeakFlag',
         'deleteFact', 'repairNpc', 'stopNpcRepair'
     ]],
     ['matrix', handleMatrixPanelAction, [
@@ -5450,7 +5574,8 @@ const PANEL_ACTION_GROUPS = [
         'saveMatrixBelief'
     ]],
     ['logs', handleLogsAndJudgeAction, [
-        'applyLogFeedback', 'runPlayground', 'toggleLogMore', 'showFlow', 'retrySilentFailures',
+        'applyLogFeedback', 'compareLogRecall', 'applyTuningTip', 'removeLearnedAlias',
+        'runPlayground', 'toggleLogMore', 'showFlow', 'retrySilentFailures',
         'retryFilteredFloor', 'filterFlow', 'copyFlow', 'copyApiDiagnostic', 'copyWriteAudit',
         'logPage', 'setLogFilter', 'judgeLog', 'judgePendingLogs', 'stopJudgeLogs', 'refreshLogs',
         'clearLogs', 'exportRatedLogs', 'exportAllLogs'
@@ -7075,22 +7200,27 @@ function renderLogBody(entry, judgeBusy) {
             </div>
             <div class="egm-actions">
               ${entry.deliveryStatus==='sent' && !entry.traceReduced && entry.branch && entry.replyStamp
-                  ? `<button class="menu_button egm-btn-sm" type="button" data-action="applyLogFeedback" data-log-id="${escapeHtml(entry.id)}" title="把本条裁判的漏召回学习词与冗余降噪写回角色记忆图谱">${egIcon('history')}写回闭环</button>`
+                  ? `<button class="menu_button egm-btn-sm" type="button" data-action="applyLogFeedback" data-log-id="${escapeHtml(entry.id)}" title="把本条裁判的命中强化、漏召回学习词、冗余/过时降权、越界告警与代称映射写回图谱">${egIcon('history')}写回闭环</button>`
                   : '<span class="egm-hint-text">仅评检索 · 请求或来源未完整核验，不调整记忆权重</span>'}
+              ${!entry.traceReduced ? `<button class="menu_button egm-btn-sm" type="button" data-action="compareLogRecall" data-log-id="${escapeHtml(entry.id)}" title="用当前最新反馈权重本地重演本轮召回并对比前排变化">反哺对比</button>` : ''}
               <button class="menu_button egm-btn-sm" type="button" data-action="judgeLog" data-log-id="${escapeHtml(entry.id)}" ${judgeBusy ? 'disabled' : ''}>重新评分</button>
             </div>
           </div>
           ${aiEval.diagnosis ? `<div class="egm-ai-eval-line"><strong>诊断：</strong>${escapeHtml(aiEval.diagnosis)}</div>` : ''}
           ${aiEval.suggestion ? `<div class="egm-ai-eval-line"><strong>改进建议：</strong>${escapeHtml(aiEval.suggestion)}</div>` : ''}
+          ${Array.isArray(aiEval.aliasHints) && aiEval.aliasHints.length ? `<div class="egm-ai-eval-line"><strong>识别代称：</strong>${aiEval.aliasHints.map(a => `<span class="egm-badge egm-fb-trigger">${escapeHtml(a.term)} → ${escapeHtml(a.canonical)}</span>`).join(' ')}</div>` : ''}
           ${missed.length ? `<div class="egm-ai-missed-box">
             <div class="egm-ai-missed-title">${egIcon('warning')}疑似漏召回（来自同角色落选候选池，共 ${missed.length} 条）：</div>
             ${missed.map(m => {
                 const dispId = String(m.shortId || m.factId || '');
                 const shortDisp = dispId.length > 36 ? dispId.slice(0, 35) + '…' : dispId;
                 const npcPrefix = entry.isSceneMode && m.npcId ? `[${escapeHtml(m.npcId)}] ` : '';
-                return `<div class="egm-ai-missed-item"><span>#${m.messageId} ${npcPrefix}<span title="${escapeHtml(m.factId || dispId)}">[${escapeHtml(shortDisp)}]</span> ${escapeHtml(m.effectiveText)}</span>${m.reason ? `<span class="egm-ai-missed-reason"> — ${escapeHtml(m.reason)}</span>` : ''}</div>`;
+                const retroTag = m.retroProbed ? '<span class="egm-badge egm-fb-trigger">深层回扫</span> ' : '';
+                const trigTag = Array.isArray(m.triggers) && m.triggers.length ? ` <span class="egm-badge egm-fb-trigger">学词：${escapeHtml(m.triggers.join('、'))}</span>` : '';
+                return `<div class="egm-ai-missed-item"><span>${retroTag}#${m.messageId} ${npcPrefix}<span title="${escapeHtml(m.factId || dispId)}">[${escapeHtml(shortDisp)}]</span> ${escapeHtml(m.effectiveText)}</span>${m.reason ? `<span class="egm-ai-missed-reason"> — ${escapeHtml(m.reason)}</span>` : ''}${trigTag}</div>`;
             }).join('')}
           </div>` : ''}
+          <div class="egm-log-compare-box" data-log-compare="${escapeHtml(entry.id)}" hidden></div>
         </div>`;
     } else if (!entry.recallSkipped) {
         aiBoxHtml = `<div class="egm-ai-eval-box is-idle">
@@ -7137,7 +7267,11 @@ function renderLogBody(entry, judgeBusy) {
                 if (via) breakdownChips.push(via + '+' + b.pathBoost);
             }
             if (b.learnedTriggerHit) breakdownChips.push('学词+0.12');
+            if (b.hitBoost > 0) breakdownChips.push(`命中+${b.hitBoost}`);
             if (b.noisePenalty > 0) breakdownChips.push(`降噪-${b.noisePenalty}`);
+            if (b.avoidPenalty > 0) breakdownChips.push(`避雷-${b.avoidPenalty}`);
+            if (b.staleMultiplier > 0 && b.staleMultiplier < 1) breakdownChips.push(`过时×${b.staleMultiplier}`);
+            if (b.leakFlag) breakdownChips.push('越界降权-0.25');
             if (b.mmrSelected) breakdownChips.push('MMR');
             if (it.isHopExpanded) breakdownChips.push(`关联:${it.viaEntity || '多跳'}`);
             if (Array.isArray(it.secondOrderAware) && it.secondOrderAware.length) {
@@ -7155,6 +7289,13 @@ function renderLogBody(entry, judgeBusy) {
 
             const score = `相关度 ${(Number(it.score) || 0).toFixed(3)}`;
             const scoreKey = entry.id + '-score-' + idx;
+            const verdictTags = [];
+            if (Array.isArray(aiItemVerdict?.triggers) && aiItemVerdict.triggers.length) {
+                verdictTags.push(`<span class="egm-badge egm-fb-trigger">强化词：${escapeHtml(aiItemVerdict.triggers.join('、'))}</span>`);
+            }
+            if (Array.isArray(aiItemVerdict?.avoidTerms) && aiItemVerdict.avoidTerms.length) {
+                verdictTags.push(`<span class="egm-badge egm-fb-avoid">避雷词：${escapeHtml(aiItemVerdict.avoidTerms.join('、'))}</span>`);
+            }
             return `<div class="egm-log-fact ${it.emitted ? 'is-emitted' : 'is-dropped'} ${currentMark ? `is-marked-${currentMark}` : ''}" data-memory-kind="${memoryKind(it)}">
               <div class="egm-log-fact-top">
                 <div class="egm-log-fact-meta">
@@ -7177,7 +7318,7 @@ function renderLogBody(entry, judgeBusy) {
                 </details>` : `<span class="egm-log-score">${score}</span>`}
                 ${matrixLinks(it)}
               </div>
-              ${aiItemVerdict?.reason ? `<div class="egm-ai-item-reason">${escapeHtml(aiItemVerdict.reason)}</div>` : ''}
+              ${(aiItemVerdict?.reason || verdictTags.length) ? `<div class="egm-ai-item-reason">${escapeHtml(aiItemVerdict?.reason || '')} ${verdictTags.join(' ')}</div>` : ''}
             </div>`;
         }).join('');
 
@@ -7315,6 +7456,15 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
         const pills = [
             `<span class="egm-ta-pill ${summary.ratedCount ? 'is-ok' : ''}">AI 已评分：${summary.ratedCount || 0}${summary.avgScore != null ? ` · 均分 ★${summary.avgScore}` : ''}</span>`
         ];
+        if (judgeState.autoRunning) {
+            pills.push('<span class="egm-ta-pill is-info">独立评分运行中</span>');
+        } else if ((judgeState.queuedCount || 0) > 0) {
+            pills.push(`<span class="egm-ta-pill is-info">待评队列：${judgeState.queuedCount}</span>`);
+        }
+        if (judgeState.cooldownUntil > Date.now()) {
+            const sec = Math.max(1, Math.ceil((judgeState.cooldownUntil - Date.now()) / 1000));
+            pills.push(`<span class="egm-ta-pill is-warn">限流冷却 ${sec} 秒</span>`);
+        }
         if ((summary.lowScoreCount || 0) > 0) {
             pills.push(`<span class="egm-ta-pill is-warn">待改进：${summary.lowScoreCount} 条</span>`);
         }
@@ -7323,9 +7473,38 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
         }
         const marksTotal = (summary.hitFactsCount || 0) + (summary.noiseFactsCount || 0) + (summary.leakFactsCount || 0) + (summary.staleFactsCount || 0);
         if (marksTotal > 0) {
-            pills.push(`<span class="egm-ta-pill is-info">事实判定：✓命中 ${summary.hitFactsCount || 0} · ○冗余 ${summary.noiseFactsCount || 0}${summary.staleFactsCount ? ` · ◷过期 ${summary.staleFactsCount}` : ''}${summary.leakFactsCount ? ` · ✕越权 ${summary.leakFactsCount}` : ''}</span>`);
+            const rateStr = summary.hitRate != null ? `（命中 ${summary.hitRate}% · 冗余 ${summary.noiseRate ?? 0}%）` : '';
+            pills.push(`<span class="egm-ta-pill is-info">事实判定：✓命中 ${summary.hitFactsCount || 0} · ○冗余 ${summary.noiseFactsCount || 0}${summary.staleFactsCount ? ` · ◷过期 ${summary.staleFactsCount}` : ''}${summary.leakFactsCount ? ` · ✕越权 ${summary.leakFactsCount}` : ''}${rateStr}</span>`);
+        }
+        if ((summary.learnedTriggerTotal || 0) > 0 || (summary.avoidTriggerTotal || 0) > 0 || (summary.learnedAliasCount || 0) > 0) {
+            const fbBits = [];
+            if (summary.learnedTriggerTotal > 0) fbBits.push(`触发词 ${summary.learnedTriggerTotal}`);
+            if (summary.avoidTriggerTotal > 0) fbBits.push(`避雷词 ${summary.avoidTriggerTotal}`);
+            if (summary.learnedAliasCount > 0) fbBits.push(`代称 ${summary.learnedAliasCount}`);
+            pills.push(`<span class="egm-ta-pill is-ok">闭环已学：${fbBits.join(' · ')}</span>`);
+        }
+        if ((summary.leakAlertCount || 0) > 0) {
+            pills.push(`<span class="egm-ta-pill is-warn">待核查越界告警：${summary.leakAlertCount} 条</span>`);
         }
         summaryNode.innerHTML = pills.join('');
+    }
+    const tipsNode = panel.querySelector('[data-state="logsTuningTips"]');
+    if (tipsNode) {
+        const tips = Array.isArray(summary.tuningTips) ? summary.tuningTips : [];
+        tipsNode.hidden = !tips.length;
+        tipsNode.innerHTML = tips.map(tip => `<div class="egm-tuning-tip-row">
+          <span>${escapeHtml(tip.text || '')}</span>
+          <button type="button" class="menu_button egm-btn-sm" data-action="applyTuningTip" data-tip-patch="${escapeHtml(JSON.stringify(tip.patch || {}))}">${escapeHtml(tip.label || '应用')}</button>
+        </div>`).join('');
+    }
+    const aliasesNode = panel.querySelector('[data-state="logsLearnedAliases"]');
+    if (aliasesNode) {
+        const aliases = Array.isArray(summary.learnedAliases) ? summary.learnedAliases : [];
+        aliasesNode.hidden = !aliases.length;
+        aliasesNode.innerHTML = aliases.length
+            ? `<div class="egm-hint-text" style="margin:0;">聊天级已学代称（查询命中自动扩展，点击 × 可移除）：</div>
+               <div class="egm-alias-chip-list">${aliases.map(a => `<span class="egm-alias-chip">${escapeHtml(a.term)} → ${escapeHtml(a.canonical)}<button type="button" class="egm-alias-chip-del" data-action="removeLearnedAlias" data-alias-term="${escapeHtml(a.term)}" title="移除此学习代称" aria-label="移除代称 ${escapeHtml(a.term)}">×</button></span>`).join('')}</div>`
+            : '';
     }
 
     if (!entries.length) {
@@ -7571,6 +7750,7 @@ function syncPanelConfigFields(panel, state, ta, s) {
     if (delay) delay.hidden = s.autoCommitments === false;
     panel.querySelectorAll('.egm-stepper').forEach(syncConfigStepper);
     syncField('autoJudgeRecall', Boolean(s.autoJudgeRecall), true);
+    syncField('autoJudgeMode', s.autoJudgeMode === 'smart' ? 'smart' : 'always');
     syncField('autoApplyJudgeFeedback', s.autoApplyJudgeFeedback !== false, true);
     const taConflictAlert = panel.querySelector('[data-state="transamConflictAlert"]');
     const blockingCount = Array.isArray(ta?.blockingHiddenFloors) ? ta.blockingHiddenFloors.length : 0;

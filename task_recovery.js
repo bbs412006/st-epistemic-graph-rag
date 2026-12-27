@@ -95,6 +95,7 @@ export function resumeRecovery(configChanged=false) {
     profileHooks.drainProfileBacklog();
     drainDeferredSilentJobs();
     scoreHooks.drainDeferredAutoJudge();
+    scoreHooks.sweepUnratedRecentRecalls?.(ctx.chatId);
     if (s.realtimeBuildMode==='inline'|| (s.summaryApi?.mode||'tavern')==='tavern') return;
     const route=buildRoute(s);
     for (const [key,item] of [...buildState.failedSilentJobs]) {
