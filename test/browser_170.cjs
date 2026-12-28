@@ -1212,13 +1212,15 @@ async function logScenario(browser) {
         assert.equal(await more.getAttribute('aria-expanded'),'false');
         assert.equal(await page.locator('[data-state="logMoreMenu"]').isVisible(),false);
 
-        await page.locator('[data-tab="settings"]').tap();
-        await page.locator('[data-action="openExtractRules"]').tap();
+        await page.locator('[data-tab="backfill"]').tap();
         const rules=page.locator('[data-tabpanel="backfill"] [data-fold="extractRules"]');
+        await rules.locator('> summary').tap();
         await rules.locator('[data-config-field="includeTags"]').waitFor();
         assert.equal(await rules.evaluate(el=>el.open),true);
-        assert.equal(await rules.locator('summary').evaluate(el=>el===document.activeElement),true);
-        console.log('PASS log menu disclosure and direct navigation to extraction rules');
+        const batchFold=page.locator('[data-tabpanel="backfill"] [data-fold="backfillBatch"]');
+        await batchFold.locator('> summary').tap();
+        await batchFold.locator('[data-config-field="skipRefusedSources"]').waitFor();
+        console.log('PASS log menu disclosure and backfill extraction/fault-tolerance controls');
         await page.locator('[data-tab="memories"]').tap();
         await page.locator('[data-action="selectNpc"][data-npc-id="沈星"]').tap();
         const list=page.locator('[data-wb="memoryList"]');

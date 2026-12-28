@@ -570,6 +570,58 @@ async function verifyViewport(browser, width) {
 
         await checkNoOverflow(page, `settings@${width}px`);
 
+        // 5F. Settings declutter (no 正文与回填 / no upgradeTransamHistory), Trans-Am card layout integrity,
+        // and moved skipRefusedSources toggle inside Backfill tab
+        assert.equal(await settingsTab.locator('[data-action="openExtractRules"]').count(), 0, 'openExtractRules must be removed from Settings');
+        assert.equal(await settingsTab.locator('[data-action="upgradeTransamHistory"]').count(), 0, 'upgradeTransamHistory must be removed from Settings');
+        assert.equal(await settingsTab.locator('[data-config-field="skipRefusedSources"]').count(), 0, 'skipRefusedSources must be moved out of Settings');
+        const taLayout = await page.evaluate(() => {
+            const card = document.querySelector('#eg-memory-panel [data-tabpanel="settings"] .egm-ta-card');
+            const link = card.querySelector('.egm-pref-link');
+            const grid = card.querySelector('.egm-settings-grid');
+            const legacy = card.querySelector('[data-state="legacyLedgerOption"]');
+            const gridCs = getComputedStyle(grid);
+            const cardRect = card.getBoundingClientRect();
+            const linkRect = link.getBoundingClientRect();
+            const gridRect = grid.getBoundingClientRect();
+            const legacyRect = legacy.getBoundingClientRect();
+            return {
+                gridPaddingTop: parseFloat(gridCs.paddingTop),
+                gridPaddingBottom: parseFloat(gridCs.paddingBottom),
+                gridHasDivider: parseFloat(gridCs.borderTopWidth) > 0,
+                noOverlapLinkGrid: gridRect.top >= linkRect.bottom - 0.5,
+                noOverlapGridLegacy: legacyRect.top >= gridRect.bottom - 0.5,
+                bottomBreathingRoom: cardRect.bottom - legacyRect.bottom
+            };
+        });
+        assert.ok(taLayout.gridPaddingTop >= 8 && taLayout.gridPaddingBottom >= 8, `ta-card grid padding too tight: ${JSON.stringify(taLayout)}`);
+        assert.equal(taLayout.gridHasDivider, true, 'ta-card grid must have top divider');
+        assert.equal(taLayout.noOverlapLinkGrid, true, 'ta-card link and grid must not overlap');
+        assert.equal(taLayout.noOverlapGridLegacy, true, 'ta-card grid and legacy option must not overlap');
+        assert.ok(taLayout.bottomBreathingRoom >= 3, `ta-card bottom padding missing: ${JSON.stringify(taLayout)}`);
+
+        // Verify moved skipRefusedSources inside Backfill tab -> backfillBatch fold
+        await root.locator('[data-tab="backfill"]').click();
+        const backfillTab = root.locator('[data-tabpanel="backfill"]');
+        await backfillTab.waitFor({ state: 'visible' });
+        const batchFold = backfillTab.locator('[data-fold="backfillBatch"]');
+        await batchFold.locator('> summary').click();
+        const skipRefusedBox = batchFold.locator('[data-config-field="skipRefusedSources"]');
+        await skipRefusedBox.waitFor({ state: 'visible' });
+        assert.equal(await skipRefusedBox.isChecked(), false);
+        // Clicking the ! help dot inside the label must open help popover without toggling checkbox
+        await batchFold.locator('.egm-backfill-toggle-row .egm-help-dot').click();
+        await popover.waitFor({ state: 'visible' });
+        assert.equal(await skipRefusedBox.isChecked(), false, 'clicking ! help dot must not toggle skipRefusedSources');
+        await page.keyboard.press('Escape');
+        await popover.waitFor({ state: 'hidden' });
+        // Checking the toggle must persist and update fold subtitle
+        await skipRefusedBox.check();
+        assert.equal(await page.evaluate(() => Boolean(window.host.extension_settings['st-epistemic-graph-rag']?.skipRefusedSources)), true);
+        assert.match(await batchFold.locator('[data-state="backfillBatchLabel"]').innerText(), /拒答自动跳过/);
+        await skipRefusedBox.uncheck();
+        await checkNoOverflow(page, `backfill@${width}px`);
+
         // Final XSS & error checks
         const xssCount = await page.evaluate(() => window.__xssTriggered);
         assert.equal(xssCount, 0, `XSS triggered ${xssCount} times at ${width}px`);

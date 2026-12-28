@@ -1519,6 +1519,8 @@ function backfillTabHtml(state = {}) {
         ? Math.min(200000, Math.max(1500, Math.round(rawBatchTokens)))
         : 0;
     const batchBudgetLabel = backfillBatchTokens > 0 ? `手动 ${backfillBatchTokens} tokens` : '自动（大模型最高 100k）';
+    const skipRefusedSources = Boolean(s.skipRefusedSources);
+    const batchFaultLabel = skipRefusedSources ? '拒答自动跳过' : '遇截断/超时自动二分拆批';
     const vectorEnabled = (state.vectorApi?.mode || 'disabled') !== 'disabled';
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
@@ -1569,15 +1571,18 @@ function backfillTabHtml(state = {}) {
 
       <details class="egm-settings-card egm-fold-card" data-fold="backfillBatch">
         <summary class="egm-fold-summary">
-          <span class="egm-section-title">${egIcon('stack')}批量与 Token 预算</span>
-          <span class="egm-fold-sub" data-state="backfillBatchLabel">${escapeHtml(batchBudgetLabel)} · 遇截断/超时自动二分拆批</span>
+          <span class="egm-section-title">${egIcon('stack')}批量与容错设置</span>
+          <span class="egm-fold-sub" data-state="backfillBatchLabel">${escapeHtml(batchBudgetLabel)} · ${escapeHtml(batchFaultLabel)}</span>
         </summary>
         <div class="egm-fold-body">
           <label class="egm-field">
-            <span>单批输入 Token 预算（0 = 自动）</span>
+            <span>单批输入 Token 预算（0 = 自动）${helpDotHtml('填 0 按模型自动分批（主流大模型最高 10 万 tokens），也可手动输入 1500～200000；超时、截断或拒答会自动二分拆小并退避重试。', '单批输入 Token 预算')}</span>
             <input class="text_pole" type="number" min="0" max="200000" step="500" data-config-field="backfillBatchTokens" value="${escapeHtml(backfillBatchTokens)}" placeholder="0 = 自动（主流大模型最高 100000）">
           </label>
-          <p class="egm-hint-text" style="margin-top:6px;">填 0 按模型自动分批（主流大模型最高 10 万 tokens），也可手动输入 1500～200000；超时、截断或拒答会自动二分拆小并退避重试。</p>
+          <label class="egm-backfill-toggle-row">
+            <span>回填时自动跳过拒答来源${helpDotHtml('遇到模型拒答的楼层时自动跳过并继续后续回填，同时保留跳过项记录供核对。', '自动跳过拒答来源')}</span>
+            <input type="checkbox" data-config-field="skipRefusedSources" ${skipRefusedSources ? 'checked' : ''}>
+          </label>
         </div>
       </details>
 
@@ -2015,7 +2020,6 @@ function settingsTabHtml(state = {}) {
     const showHaroFab = s.showHaroFab !== false;
     const mergeAbsentPlaceholders = s.mergeAbsentPlaceholders !== false;
     const autoHideFabWithTransam = s.autoHideFabWithTransam !== false;
-    const skipRefusedSources = Boolean(s.skipRefusedSources);
     const pluginHiddenCount = Number(state.inspector?.pluginHiddenCount) || 0;
 
     return `<section class="egm-tabpanel" data-tabpanel="settings" role="tabpanel" hidden>
@@ -2197,19 +2201,7 @@ function settingsTabHtml(state = {}) {
         </label>
       </section>
 
-      ${settingsHeading('正文与回填', 'book')}
-      <section class="egm-settings-card egm-pref-list">
-        <button class="egm-pref-row egm-pref-link" type="button" data-action="openExtractRules">
-          <span>正文提取规则${helpDotHtml('与回填共用标签和正则，用于精确提取正文并排除侧栏/状态栏干扰。', '正文提取规则')}</span>
-          <span>去编辑 ${egIcon('forward')}</span>
-        </button>
-        <label class="egm-pref-row">
-          <span>回填时自动跳过拒答来源${helpDotHtml('遇到模型拒答的楼层时自动跳过并继续后续回填，同时保留跳过项记录供核对。', '自动跳过拒答来源')}</span>
-          <input type="checkbox" data-config-field="skipRefusedSources" ${skipRefusedSources ? 'checked' : ''}>
-        </label>
-      </section>
-
-      ${settingsHeading('三红与分析插件', 'chain', `<span class="egm-ta-tier-pill" data-state="transamTierBadge" hidden></span>${helpDotHtml('支持三红 Haro 版 1.5.0.4 至 2.1.2.2。升级会在本机生成 JSON 副本，导入后请启用新版历史脚本。近期正文供写作接续，旧摘要与记忆按角色知情筛选；同步与状态检测已统一归口至「总览」页。', '三红联动与升级说明')}`)}
+      ${settingsHeading('三红与分析插件', 'chain', `<span class="egm-ta-tier-pill" data-state="transamTierBadge" hidden></span>${helpDotHtml('近期正文供写作接续，旧摘要与记忆按角色知情筛选；三红联动状态、归档进度与同步已统一归口至「总览」页。', '三红与分析插件说明')}`)}
       <section class="egm-settings-card egm-ta-card egm-pref-list">
         <button class="egm-pref-row egm-pref-link" type="button" data-action="gotoOverview" data-focus="transam">
           <span>三红联动状态、归档进度与同步</span>
@@ -2239,9 +2231,6 @@ function settingsTabHtml(state = {}) {
           <span>隐藏旧版三红未决事项${helpDotHtml('仅用于尚未接入联动协议的旧版三红历史归档。', '隐藏旧版三红未决事项')}</span>
           <input type="checkbox" data-config-field="hideUnresolvedLedger" ${hideUnresolvedLedger ? 'checked' : ''}>
         </label>
-        <div class="egm-actions">
-          <button class="menu_button egm-btn-sm" type="button" data-action="upgradeTransamHistory">升级三红预设文件</button>
-        </div>
       </section>
 
       ${settingsHeading('界面与显示', 'palette')}
@@ -5555,60 +5544,6 @@ async function handleLogsAndJudgeAction({ action, button, panel }) {
 }
 
 async function handleTransamAndAuditAction({ action, button }) {
-    if (action === 'upgradeTransamHistory') {
-        const input = document.createElement('input');
-        input.type = 'file';
-        input.accept = '.json,application/json';
-        input.onchange = async () => {
-            const file = input.files?.[0];
-            if (!file) return;
-            try {
-                const { upgradeHistoryFile } = await import('./transam_history.js');
-                const result = await upgradeHistoryFile(await file.text());
-                const kept = result.regex === 'preserved';
-                const changed = result.historyChanged || result.historyUiChanged || result.promptsChanged || result.regex === 'updated';
-                if (changed) triggerJsonDownload(result.filename, result.json);
-                if (result.followupReady === false) {
-                    setNotice((changed ? '已导出其他更新。' : '') + '控制台与配套版本不一致，三红未决事项仍会运行。请使用配套 P34 预设。', 'warn', 10000);
-                    return;
-                }
-                if (result.reviewReady === false) {
-                    setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义大总结。要启用约定与伏笔查漏，请使用配套 P34 预设。', 'warn', 10000);
-                    return;
-                }
-                if (result.nativeDiceReady===false) {
-                    setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义盲抽脚本，未确认哈啰请求隔离。请核对 1.5.1.16-haro / 1.6.0.9-haro / 1.6.0.18-haro 预设。','warn',10000);
-                    return;
-                }
-                if (result.tierGateReady === false) {
-                    setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义分档开关，防全知设置需在切档后核对。', 'warn', 9000);
-                    return;
-                }
-                if (result.safetyMissing?.length) {
-                    setNotice((changed ? '已导出可升级的部分。' : '') + '未完整升级至 P33 的组件有' + result.safetyMissing.join('、') + '。已保留自定义内容，分享前请检查凭据。', 'warn', 10000);
-                    return;
-                }
-                if (result.workflowReady===false) {
-                    setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义调度。要按新版顺序执行归档、写作分析和评分，请使用配套 P34 预设。', 'warn', 10000);
-                    return;
-                }
-                if (result.scopeReady === false) {
-                    setNotice((changed ? '已导出其他更新。' : '') + '已保留自定义联动脚本。要按楼层核对归档和写作分析，请使用配套的 1.6.0.18-haro 修订稿。', 'warn', 10000);
-                    return;
-                }
-                if (!changed) {
-                    setNotice(kept ? '历史脚本已经更新。正则未匹配或浏览器无法验证，已保留原设置。' : '历史脚本和正则均为新版，无需更新。', kept ? 'warn' : 'ok', 7000);
-                    return;
-                }
-                setNotice(kept ? '已导出联动预设，请重新导入。正则未匹配或浏览器无法验证，已保留原设置。'
-                    : '已导出新版预设。请在酒馆中导入并启用预设脚本和内置正则。', kept ? 'warn' : 'ok', 9000);
-            } catch (err) {
-                setNotice(err instanceof SyntaxError ? '无法解析 JSON，请选择三红 Haro 预设文件。' : String(err.message || err), 'warn', 7000);
-            }
-        };
-        input.click();
-        return ACTION_HANDLED;
-    }
     if (action === 'inspectTransam' || action === 'syncTransam') {
         if (action === 'syncTransam' && (graphApiDirty() || !await confirmChange('同步三红归档？', '检查三红归档，补齐提取不完整或未建图的回复。已完整处理或无新增事实的回复将自动跳过。', '开始同步', {danger:false}))) return ACTION_HANDLED;
         const report = await (action === 'inspectTransam' ? actions.inspectTransam() : actions.syncTransam());
@@ -5881,16 +5816,6 @@ async function handleApiAndBackfillAction({ action, button, panel }) {
         refreshMemoryPanel();
         return ACTION_HANDLED;
     }
-    if (action === 'openExtractRules') {
-        switchTab('backfill');
-        const rules = panel.querySelector('[data-fold="extractRules"]');
-        if (rules) {
-            rules.open = true;
-            rules.querySelector('summary')?.focus?.({ preventScroll: true });
-            rules.scrollIntoView?.({ block: 'start' });
-        }
-        return ACTION_HANDLED;
-    }
     if (action === 'gotoBackfill') {
         switchTab('backfill');
         return ACTION_HANDLED;
@@ -6128,12 +6053,12 @@ const PANEL_ACTION_GROUPS = [
         'clearLogs', 'exportRatedLogs', 'exportAllLogs'
     ]],
     ['transamAudit', handleTransamAndAuditAction, [
-        'gotoOverview', 'upgradeTransamHistory', 'inspectTransam', 'syncTransam', 'releaseBlockingFloors',
+        'gotoOverview', 'inspectTransam', 'syncTransam', 'releaseBlockingFloors',
         'dismissPendingSync', 'dismissInvalidated', 'auditMemory', 'closeOverviewAudit',
         'resolveAuditDup', 'resolveAuditConflict', 'chainAuditEvolution', 'chainAllAuditEvolutions'
     ]],
     ['apiBackfill', handleApiAndBackfillAction, [
-        'toggleApiCard', 'vault-unlock', 'importTransamSubApi', 'openExtractRules', 'gotoBackfill',
+        'toggleApiCard', 'vault-unlock', 'importTransamSubApi', 'gotoBackfill',
         'previewBackfill', 'start', 'stop', 'reindex', 'save', 'fetch-models', 'savePrompt',
         'resetPrompt', 'copyPrompt', 'test', 'vectorLoad', 'bindLegacyProbe', 'bindLegacyForce',
         'recoverPreview', 'previewFloor'
@@ -8332,7 +8257,8 @@ function syncPanelConfigFields(panel, state, ta, s) {
     syncField('backfillBatchTokens', syncBatchVal);
     const batchLabelEl = panel.querySelector('[data-state="backfillBatchLabel"]');
     if (batchLabelEl) {
-        batchLabelEl.textContent = `${syncBatchVal > 0 ? `手动 ${syncBatchVal} tokens` : '自动（大模型最高 100k）'} · 遇截断/超时自动二分拆批`;
+        const faultText = s.skipRefusedSources ? '拒答自动跳过' : '遇截断/超时自动二分拆批';
+        batchLabelEl.textContent = `${syncBatchVal > 0 ? `手动 ${syncBatchVal} tokens` : '自动（大模型最高 100k）'} · ${faultText}`;
     }
     syncField('maskAbsentHistory', s.maskAbsentHistory !== false, true);
     syncField('mergeAbsentPlaceholders', s.mergeAbsentPlaceholders !== false, true);

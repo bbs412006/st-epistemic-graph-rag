@@ -1150,6 +1150,23 @@
     cursor: pointer;
 }
 
+#eg-memory-panel .egm-backfill-toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--egm-line, var(--egm-border));
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--egm-ink, inherit);
+    cursor: pointer;
+}
+#eg-memory-panel .egm-backfill-toggle-row > span:first-child {
+    min-width: 0;
+}
+
 .egm-apis {
     display: grid;
     gap: 10px;
