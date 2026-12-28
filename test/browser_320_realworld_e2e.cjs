@@ -121,9 +121,9 @@ async function verify(browser, width) {
         const root = page.locator('#eg-memory-panel');
         await root.locator('[data-action="selectNpc"][data-npc-id="沈星"]').click();
 
-        // 1) Verify XSS NEVER executed across profile details, auto-heal banner, and memory list
+        // 1) Verify XSS NEVER executed across unified profile showcase, auto-heal banner, and memory list
         await root.locator('[data-action="toggleNpcManage"]').click();
-        await root.locator('[data-wb="profileDetails"]').waitFor({ state: 'visible' });
+        await root.locator('[data-wb="profileContinuity"]').waitFor({ state: 'visible' });
         const xssCount = await page.evaluate(() => window.__xssTriggered);
         assert.equal(xssCount, 0, 'XSS 载荷绝不可在面板中执行');
 

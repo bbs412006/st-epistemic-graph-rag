@@ -92,6 +92,7 @@ async function verify(browser,width){
         assert.deepEqual(again,[['graph','profile'],0,0,...values]);
         if (!await panel.isVisible()) await page.evaluate(()=>story.ui.openMemoryCenter('memories'));
         if (!await card.isVisible()) await act('toggleNpcManage');
+        await act('toggleProfileEdit');
         await card.locator('[data-profile-field=affiliation]').fill('海港联合会');
         await card.locator('[data-profile-field=health]').fill('');
         await card.locator('[data-profile-field=items]').fill('铜钥匙、旧船票');

@@ -70,6 +70,7 @@ async function inspect(browser, width) {
         assert.equal(await page.evaluate(()=>story.g.graphVersion),version);
         await assertFits();
         if(opts.screenshots)await page.screenshot({path:path.join(opts.screenshots,width+'-character.png')});
+        await act('toggleProfileEdit');
         await role.fill('代班馆长');
         await click('[data-wb=profileHistoryBox] summary');
         const source=()=>click('[data-wb=profileHistory] [data-action=storySource][data-floor="75"]');

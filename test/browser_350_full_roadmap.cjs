@@ -101,13 +101,13 @@ async function verify(browser, width) {
         const root = page.locator('#eg-memory-panel');
         await root.locator('[data-action="selectNpc"][data-npc-id="沈星"]').click();
 
-        // 1) Direction 1: Open profile drawer and verify continuity details (当前所在 + 当下情绪)
+        // 1) Direction 1: Open profile drawer and verify continuity details (所在 + 情绪) in unified showcase
         await root.locator('[data-action="toggleNpcManage"]').click();
-        const detailsBox = root.locator('[data-wb="profileDetails"]');
-        await detailsBox.waitFor({ state: 'visible' });
-        const detailsText = await detailsBox.innerText();
-        assert.match(detailsText, /当前所在[\s\S]*雾港茶馆/);
-        assert.match(detailsText, /当下情绪[\s\S]*紧张戒备/);
+        const showcaseBox = root.locator('[data-wb="profileContinuity"]');
+        await showcaseBox.waitFor({ state: 'visible' });
+        const detailsText = await showcaseBox.innerText();
+        assert.match(detailsText, /所在[\s\S]*雾港茶馆/);
+        assert.match(detailsText, /情绪[\s\S]*紧张戒备/);
 
         // 2) Direction 2: Multi-kind auto-heal banner renders 过时替代 & 冗余合并 and supports one-click undo
         const leakBox = root.locator('[data-wb="roleLeakAlerts"]');

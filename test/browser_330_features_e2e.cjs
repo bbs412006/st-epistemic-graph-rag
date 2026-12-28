@@ -254,11 +254,12 @@ async function verifyViewport(browser, width) {
         // =====================================================================
         await root.locator('[data-action="selectNpc"][data-npc-id="沈星"]').click();
 
-        // 1A. 2-column Continuity Strip
+        // 1A. Unified read-first 2-column profile showcase + on-demand edit mode toggle
         await root.locator('[data-action="toggleNpcManage"]').click();
         const contBox = root.locator('[data-wb="profileContinuity"]');
+        const editWrap = root.locator('[data-wb="profileEditorWrap"]');
         await contBox.waitFor({ state: 'visible' });
-        await contBox.locator('summary').click();
+        assert.equal(await editWrap.isHidden(), true, 'Edit form must stay collapsed in read-first profile view');
         const contText = await contBox.innerText();
         assert.match(contText, /稳定设定/);
         assert.match(contText, /天生银发、灰瞳/);
@@ -266,6 +267,13 @@ async function verifyViewport(browser, width) {
         assert.match(contText, /动态状态/);
         assert.match(contText, /白衬衫/);
         assert.match(contText, /北闸铜钥匙/);
+        // Toggle edit mode -> form appears & showcase hides; Cancel -> showcase returns
+        await root.locator('[data-action="toggleProfileEdit"]').click();
+        await editWrap.waitFor({ state: 'visible' });
+        assert.equal(await contBox.isHidden(), true, 'Showcase should hide while editing profile');
+        await root.locator('[data-action="cancelProfileEdit"]').click();
+        await contBox.waitFor({ state: 'visible' });
+        assert.equal(await editWrap.isHidden(), true, 'Edit form should collapse after cancel');
 
         // 1B. Role relation badge (称「阿离」) + addressAs-only relation creation (沈星 -> 陈墨)
         const roleRelBox = root.locator('[data-wb="npcRelationsList"]');

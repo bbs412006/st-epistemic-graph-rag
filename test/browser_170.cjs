@@ -675,10 +675,12 @@ async function scenario(browser, width) {
         assert.match(await relBox.innerText(), /单向关系/);
         assert.match(await relBox.innerText(), /信赖/);
         assert.doesNotMatch(await relBox.innerText(), /警惕/);
+        await tap(profileCard.locator(act('toggleProfileEdit')));
         await profileCard.locator('[data-profile-field="role"]').fill('渡口代理站长');
         await tap(profileCard.locator(act('saveNpcProfile')));
         await page.waitForFunction(() => story.g.getNpcProfile(story.u).role === '渡口代理站长');
         assert.equal(await profileCard.locator('[data-profile-field="role"]').inputValue(), '渡口代理站长');
+        assert.match(await profileCard.locator(wb('profileContinuity')).innerText(), /渡口代理站长/);
         assert.match(await profileCard.locator(wb('profileLocks')).innerText(), /职业/);
         await check('profile');
 

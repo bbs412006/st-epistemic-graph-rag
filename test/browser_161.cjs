@@ -238,6 +238,7 @@ async function scenario(browser,width) {
         if (!opts.baseline) assert.equal(await el(wb('npcManageDrawer')).isVisible(),false);
         await act('toggleNpcManage');
         await check('profile');
+        await act('toggleProfileEdit');
         await el(field('profile','status')).fill('借住旅店');
         if(testing('profileScope')){
             assert.equal(await el(wb('profileScope')).inputValue(),'current');
@@ -281,6 +282,7 @@ async function scenario(browser,width) {
             await page.evaluate(p=>demo.g.updateNpcProfile('陆离',p,{floor:59}),loaded);
             await selectNpc('陆离');
             await act('toggleNpcManage');
+            await act('toggleProfileEdit');
             await expectProfile(loaded,'loaded');
             const info=el(wb('npcCompactSub'));
             assert.ok((await info.textContent()).includes(loaded.role));
@@ -306,9 +308,11 @@ async function scenario(browser,width) {
             await expectProfile(draft,'size restored');
             await act('saveNpcProfile');
             await page.waitForFunction(s=>demo.g.getNpcProfile('陆离').status===s,draft.status);
+            await act('toggleProfileEdit');
             await expectProfile(draft,'saved');
             assert.equal(await page.evaluate(()=>demo.g.getNpcProfileAtFloor('陆离',81).status),loaded.status);
             await selectNpc('沈星');
+            await act('toggleProfileEdit');
             assert.ok(await el(field('profile','role')).evaluate(n=>n.clientHeight<50),'short profile shrinks again');
         }
         await tab('matrix');

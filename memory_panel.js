@@ -43,6 +43,7 @@ const logPromptOpenState = new Map();
 let logsRenderedChatId = '';
 let fallbackUiTheme = 'auto';
 let npcManageOpen = false;
+let profileEditOpen = false;
 let addNpcOpen = false;
 let addFactOpen = false;
 let logMoreOpen = false;
@@ -1318,97 +1319,122 @@ function memoriesTabHtml(state = {}) {
         <div class="egm-alias-insights" data-wb="aliasInsights" hidden></div>
 
         <div class="egm-npc-manage-drawer" data-wb="npcManageDrawer" data-open="${npcManageOpen ? 'true' : 'false'}">
-          <div class="egm-settings-card egm-profile-card" data-wb="npcProfileCard">
+          <div class="egm-settings-card egm-profile-card" data-wb="npcProfileCard" data-editing="${profileEditOpen ? 'true' : 'false'}">
             <div class="egm-profile-head">
-              <strong class="egm-section-title">角色档案</strong>
-              <span class="egm-hint-text" data-wb="npcProfileMeta" style="margin:0;font-size:11.5px;"></span>
+              <div class="egm-profile-title-wrap">
+                <strong class="egm-section-title">角色档案</strong>
+                <span class="egm-profile-meta" data-wb="npcProfileMeta"></span>
+              </div>
+              <div class="egm-profile-head-actions">
+                <button class="egm-pill-btn" type="button" data-action="seedNpcProfileFromLore" title="通过记忆分析接口读取角色世界书，未配置副模型时在本地处理。保留手动修订和剧情变化">${egIcon('book')}<span>同步世界书</span></button>
+                <button class="egm-pill-btn" type="button" data-action="toggleProfileEdit" data-wb="profileEditBtn" aria-expanded="${profileEditOpen ? 'true' : 'false'}">${egIcon('edit')}<span data-wb="profileEditLabel">${profileEditOpen ? '收起编辑' : '编辑'}</span></button>
+              </div>
             </div>
             <div class="egm-profile-activity" data-wb="profileActivity" hidden></div>
-            <div class="egm-continuity-box" data-wb="profileContinuity" hidden></div>
-            <div class="egm-profile-grid">
-              <label class="egm-meta-field">
-                <span>身份</span>
-                <textarea class="text_pole" rows="1" data-profile-field="identity" maxlength="160"></textarea>
-                <small class="egm-profile-origin" data-profile-origin="identity"></small>
-              </label>
-              <label class="egm-meta-field">
-                <span>职业与职务</span>
-                <textarea class="text_pole" rows="1" data-profile-field="role" maxlength="160"></textarea>
-                <small class="egm-profile-origin" data-profile-origin="role"></small>
-              </label>
-              <label class="egm-meta-field">
-                <span>所属势力</span>
-                <textarea class="text_pole" rows="1" data-profile-field="affiliation" maxlength="160"></textarea>
-                <small class="egm-profile-origin" data-profile-origin="affiliation"></small>
-              </label>
-              <label class="egm-meta-field">
-                <span>外貌与穿戴</span>
-                <textarea class="text_pole" rows="1" data-profile-field="appearance" maxlength="160"></textarea>
-                <small class="egm-profile-origin" data-profile-origin="appearance"></small>
-              </label>
-              <label class="egm-meta-field">
-                <span>当前处境</span>
-                <textarea class="text_pole" rows="1" data-profile-field="status" maxlength="160"></textarea>
-                <small class="egm-profile-origin" data-profile-origin="status"></small>
-              </label>
-              <label class="egm-meta-field">
-                <span>伤势与健康</span>
-                <textarea class="text_pole" rows="1" data-profile-field="health" maxlength="160"></textarea>
-                <small class="egm-profile-origin" data-profile-origin="health"></small>
-              </label>
-              <label class="egm-meta-field">
-                <span>持有物品</span>
-                <textarea class="text_pole" rows="1" data-profile-field="items" maxlength="160"></textarea>
-                <small class="egm-profile-origin" data-profile-origin="items"></small>
-              </label>
-              <label class="egm-meta-field">
-                <span>公开印象</span>
-                <textarea class="text_pole" rows="1" data-profile-field="publicTraits" maxlength="160"></textarea>
-                <small class="egm-profile-origin" data-profile-origin="publicTraits"></small>
-              </label>
-              <label class="egm-meta-field">
-                <span>小名/外号</span>
-                <input class="text_pole" type="text" data-wb="aliases">
-              </label>
-              <label class="egm-meta-field">
-                <span>角色专长</span>
-                <input class="text_pole" type="text" data-wb="abilities">
-              </label>
-              <label class="egm-meta-field egm-profile-private">
-                <span>${egIcon('lock')} 内在底细 · 仅本人视角</span>
-                <textarea class="text_pole" rows="1" data-profile-field="privateTraits" maxlength="160"></textarea>
-                <small class="egm-profile-origin" data-profile-origin="privateTraits"></small>
-              </label>
-            </div>
+            <div class="egm-continuity-box" data-wb="profileContinuity" ${profileEditOpen ? 'hidden' : 'hidden'}></div>
             <ul data-wb="profileDetails" class="egm-profile-details" hidden></ul>
-            <label class="egm-meta-field egm-profile-scope">
-              <span>生效范围</span>
-              <select class="text_pole" data-wb="profileScope">
-                <option value="current" selected>从本楼起</option>
-                <option value="all">修正全部历史</option>
-              </select>
-              <small data-wb="profileScopeNote"></small>
-            </label>
-            <div class="egm-hint-text" data-wb="loreState"></div>
-            <div class="egm-actions" data-wb="profileLocks"></div>
-            <div class="egm-profile-preview" data-wb="profilePreview" aria-live="polite" hidden></div>
-            <div class="egm-actions egm-profile-actions">
-              <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="saveNpcProfile">保存档案</button>
-              <button class="menu_button egm-btn-sm" type="button" data-action="seedNpcProfileFromLore" title="通过记忆分析接口读取角色世界书，未配置副模型时在本地处理。保留手动修订和剧情变化">从世界书同步</button>
-              <button class="menu_button egm-btn-sm" type="button" data-action="archiveNpc" title="移入背景区：不占活跃列表、不参与召回，保留历史随时可恢复">移入背景</button>
-              <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteNpc" title="删除当前角色及个人记忆，保留其他角色记忆">删除人物</button>
+            <div class="egm-profile-editor-wrap" data-wb="profileEditorWrap" ${profileEditOpen ? '' : 'hidden'}>
+              <div class="egm-edit-group-label">基础设定</div>
+              <div class="egm-profile-grid">
+                <label class="egm-meta-field">
+                  <span>身份</span>
+                  <textarea class="text_pole" rows="1" data-profile-field="identity" maxlength="160"></textarea>
+                  <small class="egm-profile-origin" data-profile-origin="identity"></small>
+                </label>
+                <label class="egm-meta-field">
+                  <span>职业与职务</span>
+                  <textarea class="text_pole" rows="1" data-profile-field="role" maxlength="160"></textarea>
+                  <small class="egm-profile-origin" data-profile-origin="role"></small>
+                </label>
+                <label class="egm-meta-field">
+                  <span>所属势力</span>
+                  <textarea class="text_pole" rows="1" data-profile-field="affiliation" maxlength="160"></textarea>
+                  <small class="egm-profile-origin" data-profile-origin="affiliation"></small>
+                </label>
+                <label class="egm-meta-field">
+                  <span>外貌与穿戴</span>
+                  <textarea class="text_pole" rows="1" data-profile-field="appearance" maxlength="160"></textarea>
+                  <small class="egm-profile-origin" data-profile-origin="appearance"></small>
+                </label>
+                <label class="egm-meta-field">
+                  <span>小名/外号</span>
+                  <input class="text_pole" type="text" data-wb="aliases">
+                </label>
+                <label class="egm-meta-field">
+                  <span>角色专长</span>
+                  <input class="text_pole" type="text" data-wb="abilities">
+                </label>
+                <label class="egm-meta-field egm-field-full">
+                  <span>公开印象</span>
+                  <textarea class="text_pole" rows="1" data-profile-field="publicTraits" maxlength="160"></textarea>
+                  <small class="egm-profile-origin" data-profile-origin="publicTraits"></small>
+                </label>
+              </div>
+              <div class="egm-edit-group-label">动态状态</div>
+              <div class="egm-profile-grid">
+                <label class="egm-meta-field">
+                  <span>当前处境</span>
+                  <textarea class="text_pole" rows="1" data-profile-field="status" maxlength="160"></textarea>
+                  <small class="egm-profile-origin" data-profile-origin="status"></small>
+                </label>
+                <label class="egm-meta-field">
+                  <span>伤势与健康</span>
+                  <textarea class="text_pole" rows="1" data-profile-field="health" maxlength="160"></textarea>
+                  <small class="egm-profile-origin" data-profile-origin="health"></small>
+                </label>
+                <label class="egm-meta-field egm-field-full">
+                  <span>持有物品</span>
+                  <textarea class="text_pole" rows="1" data-profile-field="items" maxlength="160"></textarea>
+                  <small class="egm-profile-origin" data-profile-origin="items"></small>
+                </label>
+              </div>
+              <div class="egm-profile-grid">
+                <label class="egm-meta-field egm-profile-private">
+                  <span>${egIcon('lock')} 内在底细 · 仅本人视角</span>
+                  <textarea class="text_pole" rows="1" data-profile-field="privateTraits" maxlength="160"></textarea>
+                  <small class="egm-profile-origin" data-profile-origin="privateTraits"></small>
+                </label>
+              </div>
+              <div class="egm-profile-preview" data-wb="profilePreview" aria-live="polite" hidden></div>
+              <div class="egm-profile-edit-bar">
+                <label class="egm-meta-field egm-profile-scope">
+                  <span>生效范围</span>
+                  <select class="text_pole" data-wb="profileScope">
+                    <option value="current" selected>从本楼起</option>
+                    <option value="all">修正全部历史</option>
+                  </select>
+                  <small data-wb="profileScopeNote"></small>
+                </label>
+                <div class="egm-profile-edit-actions">
+                  <button class="menu_button egm-btn-sm" type="button" data-action="cancelProfileEdit">取消</button>
+                  <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="saveNpcProfile">保存档案</button>
+                </div>
+              </div>
             </div>
-            <div class="egm-npc-merge-row" data-wb="mergeRow" hidden>
-              <span class="egm-merge-label">将当前角色无损并入：</span>
-              <select class="text_pole egm-merge-select" data-wb="mergeTarget" aria-label="合并目标角色"></select>
-              <button class="menu_button egm-btn-sm" type="button" data-action="mergeNpc" title="把当前角色的事件、事实与认知边无损并入目标角色，非泛称原名自动收为别名">合并角色</button>
+            <div class="egm-profile-locks" data-wb="profileLocks"></div>
+            <div class="egm-profile-disclosures">
+              <details class="egm-profile-history" data-wb="profileHistoryBox" hidden>
+                <summary>查看档案变更记录</summary>
+                <ol data-wb="profileHistory"></ol>
+                <button type="button" class="menu_button egm-btn-sm" data-wb="profileHistoryMore" hidden>再显示 20 条</button>
+              </details>
+              <details class="egm-profile-more" data-wb="profileMoreBox">
+                <summary>角色管理</summary>
+                <div class="egm-profile-more-body">
+                  <div class="egm-hint-text" data-wb="loreState"></div>
+                  <div class="egm-actions egm-profile-manage-actions">
+                    <button class="menu_button egm-btn-sm" type="button" data-action="archiveNpc" title="移入背景区：不占活跃列表、不参与召回，保留历史随时可恢复">移入背景</button>
+                    <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteNpc" title="删除当前角色及个人记忆，保留其他角色记忆">删除人物</button>
+                  </div>
+                  <div class="egm-npc-merge-row" data-wb="mergeRow" hidden>
+                    <span class="egm-merge-label">将当前角色无损并入：</span>
+                    <select class="text_pole egm-merge-select" data-wb="mergeTarget" aria-label="合并目标角色"></select>
+                    <button class="menu_button egm-btn-sm" type="button" data-action="mergeNpc" title="把当前角色的事件、事实与认知边无损并入目标角色，非泛称原名自动收为别名">合并角色</button>
+                  </div>
+                  ${promptGroupFoldHtml('loreProfile', state)}
+                </div>
+              </details>
             </div>
-            <details class="egm-profile-history" data-wb="profileHistoryBox" hidden>
-              <summary>查看档案变更记录</summary>
-              <ol data-wb="profileHistory"></ol>
-              <button type="button" class="menu_button egm-btn-sm" data-wb="profileHistoryMore" hidden>再显示 20 条</button>
-            </details>
-            ${promptGroupFoldHtml('loreProfile', state)}
           </div>
 
           <div class="egm-settings-card egm-profile-card" data-wb="npcRelationsBox">
@@ -2762,44 +2788,206 @@ function readProfileEdits(card, editor) {
     return patch;
 }
 
-// Render only evidence not already present in an editable field.
-// The projection scans the fact history, so keep it out of the closed drawer.
+// Fetch structured profile details on demand when the management drawer is open.
+// Verified source quotes feed directly into the unified dual-column showcase.
 function renderProfileDetails(card,editor) {
     const box=card?.querySelector('[data-wb="profileDetails"]');
     if (!box || !editor || !actions?.inspectNpcDetails || !npcManageOpen) return;
     const stamp=JSON.stringify([editor.key,editor.timeline?.revision,editor.timeline?.floor]);
     if (editor.detailsStamp===stamp) return editor.details;
     editor.details=actions.inspectNpcDetails(editor.npcId);
-    const rows=[...(editor.details?.details || [])];
-    const dyn = editor.details?.continuity?.dynamic;
-    if (dyn?.location?.value && !rows.some(r => r.field === 'whereabouts')) {
-        rows.unshift({
-            field: 'whereabouts',
-            label: '当前所在',
-            value: dyn.location.value,
-            floor: dyn.location.floor,
-            quote: dyn.location.quote || '',
-            setting: false
-        });
-    }
-    if (dyn?.mood?.value && !rows.some(r => r.field === 'mood')) {
-        rows.push({
-            field: 'mood',
-            label: '当下情绪',
-            value: dyn.mood.value,
-            floor: dyn.mood.floor,
-            quote: dyn.mood.quote || '',
-            setting: false
-        });
-    }
     editor.detailsStamp=stamp;
-    box.hidden=!rows.length;
-    box.innerHTML=rows.map(row=>'<li><strong>'+escapeHtml(row.label)+'</strong>'+
-        '<span class="egm-story-value">'+escapeHtml(row.value)+'</span>'+storySource(row)+'</li>').join('');
+    box.hidden=true;
+    box.innerHTML='';
     return editor.details;
 }
 
-function renderProfileEditor(panel, profile, chatId, npcId, meta = null) {
+function syncProfileEditUi(card, hasShowcase = null) {
+    if (!card) return;
+    const open = typeof profileEditOpen !== 'undefined' && Boolean(profileEditOpen);
+    if (card.dataset) card.dataset.editing = open ? 'true' : 'false';
+    const wrap = card.querySelector('[data-wb="profileEditorWrap"]');
+    if (wrap) wrap.hidden = !open;
+    const showcase = card.querySelector('[data-wb="profileContinuity"]');
+    if (showcase) {
+        const empty = hasShowcase === null ? !String(showcase.innerHTML || '').trim() : !hasShowcase;
+        showcase.hidden = open || empty;
+    }
+    const btn = card.querySelector('[data-wb="profileEditBtn"]');
+    const label = card.querySelector('[data-wb="profileEditLabel"]');
+    if (btn) {
+        btn.setAttribute?.('aria-expanded', String(open));
+        btn.classList?.toggle('is-active', open);
+    }
+    if (label) label.textContent = open ? '收起编辑' : '编辑';
+}
+
+function renderProfileShowcase(card, editor) {
+    const node = card?.querySelector('[data-wb="profileContinuity"]');
+    if (!node || !editor) return false;
+    const cont = editor.details?.continuity || editor.continuity || null;
+    const prof = editor.profile || {};
+    const meta = editor.meta || { aliases: [], abilities: [] };
+    const locks = new Set(editor.original?.protectedFields || []);
+    const detailRows = Array.isArray(editor.details?.details) ? editor.details.details : [];
+    const timelineFields = editor.timeline?.fields || {};
+    const lockSvg = typeof egIcon === 'function' ? egIcon('lock') : '';
+
+    const findDetail = (fields, value) => {
+        const list = Array.isArray(fields) ? fields : [fields];
+        return detailRows.find(r => list.includes(r.field) && r.value === value)
+            || detailRows.find(r => list.includes(r.field));
+    };
+
+    const originBadge = (slot, originKey, detailFields, val) => {
+        const matched = findDetail(detailFields, val);
+        const saved = originKey ? timelineFields[originKey] : null;
+        if (slot?.locked || (originKey && locks.has(originKey))) {
+            return `<span class="egm-sheet-tag is-lock" title="人工修改已锁定，不会被剧情自动覆盖">${lockSvg}手动</span>`;
+        }
+        const preferSaved = (originKey === 'publicTraits' || originKey === 'privateTraits') && saved;
+        const src = preferSaved ? saved.source : (slot?.source || saved?.source || '');
+        const floor = preferSaved && Number.isInteger(saved.floor) ? saved.floor
+            : (Number.isInteger(slot?.floor) ? slot.floor
+                : (Number.isInteger(matched?.floor) ? matched.floor
+                    : (Number.isInteger(saved?.floor) ? saved.floor : null)));
+        const isLore = src === 'lorebook' || matched?.setting;
+        if (isLore) {
+            return `<span class="egm-sheet-tag is-lore">设定${Number.isInteger(floor) ? ` · #${floor}` : ''}</span>`;
+        }
+        if (Number.isInteger(floor) && floor >= 0 && typeof storySource === 'function') {
+            return storySource({
+                floor,
+                quote: slot?.quote || matched?.quote || '',
+                value: val,
+                setting: false
+            });
+        }
+        return '';
+    };
+
+    const fmtRow = (label, slot, originKey, detailFields, extraCls = '') => {
+        const val = typeof slot === 'string' ? slot.trim() : String(slot?.value || '').trim();
+        if (!val) return '';
+        const badge = originBadge(typeof slot === 'object' ? slot : null, originKey, detailFields, val);
+        return `<li class="egm-sheet-row${extraCls ? ` ${extraCls}` : ''}">
+          <span class="egm-sheet-key">${escapeHtml(label)}</span>
+          <span class="egm-story-value">${escapeHtml(val)}</span>
+          ${badge}
+        </li>`;
+    };
+
+    const fmtChipRow = (label, items, extraCls = '') => {
+        const list = (Array.isArray(items) ? items : []).map(it => {
+            if (typeof it === 'string') return { text: it.trim(), title: '' };
+            const name = String(it?.name || it?.value || '').trim();
+            if (!name) return null;
+            const loc = it?.location ? `(${it.location})` : '';
+            const fl = Number.isInteger(it?.floor) ? `#${it.floor}` : '';
+            return { text: `${name}${loc}`, title: fl ? `更新于 ${fl}` : '' };
+        }).filter(x => x && x.text);
+        if (!list.length) return '';
+        return `<div class="egm-sheet-chip-row${extraCls ? ` ${extraCls}` : ''}">
+          <span class="egm-sheet-key">${escapeHtml(label)}</span>
+          <div class="egm-sheet-chips">${list.map(it =>
+            `<span class="egm-sheet-chip"${it.title ? ` title="${escapeHtml(it.title)}"` : ''}>${escapeHtml(it.text)}</span>`
+          ).join('')}</div>
+        </div>`;
+    };
+
+    const slotOrFallback = (slot, fallbackVal) => {
+        if (slot && (typeof slot === 'string' ? slot.trim() : String(slot.value || '').trim())) return slot;
+        const fb = String(fallbackVal || '').trim();
+        return fb ? { value: fb } : null;
+    };
+
+    const stableRows = [
+        fmtRow('身份', slotOrFallback(cont?.stable?.identity, prof.identity), 'identity', 'identity'),
+        fmtRow('职业', slotOrFallback(cont?.stable?.role, !cont?.dynamic?.office ? prof.role : ''), 'role', 'role'),
+        fmtRow('势力', slotOrFallback(cont?.stable?.affiliation, prof.affiliation), 'affiliation', 'affiliation'),
+        fmtRow('外貌', slotOrFallback(cont?.stable?.appearance, !cont?.dynamic?.outfit ? prof.appearance : ''), 'appearance', 'appearance'),
+        fmtRow('印象', slotOrFallback(cont?.stable?.publicTraits, prof.publicTraits), 'publicTraits', 'publicTraits')
+    ].filter(Boolean);
+
+    const stableChips = [
+        fmtChipRow('别名', meta.aliases),
+        fmtChipRow('专长', meta.abilities)
+    ].filter(Boolean);
+
+    const locSlot = cont?.dynamic?.location || null;
+    const outfitSlot = cont?.dynamic?.outfit || null;
+    const officeSlot = cont?.dynamic?.office || null;
+    const moodSlot = cont?.dynamic?.mood || null;
+    const rawStatusSlot = slotOrFallback(cont?.dynamic?.status, !moodSlot ? prof.status : '');
+    const statusVal = String(rawStatusSlot?.value || '').trim();
+    const dedupStatusSlot = statusVal && statusVal !== String(moodSlot?.value || '').trim() && statusVal !== String(locSlot?.value || '').trim()
+        ? rawStatusSlot : null;
+    const healthSlot = slotOrFallback(cont?.dynamic?.health, prof.health);
+
+    const dynamicRows = [
+        fmtRow('所在', locSlot, null, 'whereabouts'),
+        fmtRow('穿戴', outfitSlot, 'appearance', 'outfit'),
+        fmtRow('职务', officeSlot, 'role', 'office'),
+        fmtRow('情绪', moodSlot, 'status', 'mood'),
+        fmtRow('处境', dedupStatusSlot, 'status', 'status'),
+        fmtRow('伤势', healthSlot, 'health', 'health', 'is-health')
+    ].filter(Boolean);
+
+    const heldItems = Array.isArray(cont?.dynamic?.heldItems) && cont.dynamic.heldItems.length
+        ? cont.dynamic.heldItems
+        : (prof.items ? String(prof.items).split(/[；;、,，]/u).map(s => s.trim()).filter(Boolean) : []);
+    const abilityChanges = Array.isArray(cont?.dynamic?.abilityChanges) ? cont.dynamic.abilityChanges : [];
+
+    const dynamicChips = [
+        fmtChipRow('物品', heldItems, 'is-item'),
+        fmtChipRow('能力', abilityChanges)
+    ].filter(Boolean);
+
+    const privSlot = slotOrFallback(cont?.stable?.privateTraits, prof.privateTraits);
+    const privVal = String(privSlot?.value || '').trim();
+    const privBadge = privVal ? originBadge(privSlot, 'privateTraits', 'privateTraits', privVal) : '';
+
+    const hasStable = stableRows.length > 0 || stableChips.length > 0;
+    const hasDynamic = dynamicRows.length > 0 || dynamicChips.length > 0;
+    const hasPrivate = Boolean(privVal);
+    const hasAny = hasStable || hasDynamic || hasPrivate;
+
+    if (!hasAny) {
+        node.innerHTML = '';
+        syncProfileEditUi(card, false);
+        return false;
+    }
+
+    const cols = [];
+    if (hasStable) {
+        cols.push(`<div class="egm-sheet-col is-stable">
+          <div class="egm-sheet-col-head"><span>稳定设定</span></div>
+          ${stableRows.length ? `<ul class="egm-sheet-list">${stableRows.join('')}</ul>` : ''}
+          ${stableChips.join('')}
+        </div>`);
+    }
+    if (hasDynamic) {
+        cols.push(`<div class="egm-sheet-col is-dynamic">
+          <div class="egm-sheet-col-head"><span>动态状态</span><small>与正文一致</small></div>
+          ${dynamicRows.length ? `<ul class="egm-sheet-list">${dynamicRows.join('')}</ul>` : ''}
+          ${dynamicChips.join('')}
+        </div>`);
+    }
+
+    const privateHtml = hasPrivate ? `<ul class="egm-sheet-private-list"><li class="egm-sheet-private">
+      <div class="egm-sheet-private-head">
+        <span>${lockSvg} 内在底细 · 仅本人视角</span>
+        ${privBadge}
+      </div>
+      <span class="egm-story-value">${escapeHtml(privVal)}</span>
+    </li></ul>` : '';
+
+    node.innerHTML = `<div class="egm-sheet-grid${cols.length === 1 ? ' is-single' : ''}">${cols.join('')}</div>${privateHtml}`;
+    syncProfileEditUi(card, true);
+    return true;
+}
+
+function renderProfileEditor(panel, profile, chatId, npcId, meta = null, continuity = undefined) {
     const card = panel.querySelector('[data-wb="npcProfileCard"]');
     if (!card) return;
     let editor = profileEditors.get(card);
@@ -2840,12 +3028,16 @@ function renderProfileEditor(panel, profile, chatId, npcId, meta = null) {
     editor.key = key;
     editor.original = profile;
     editor.npcId=npcId;
+    if (continuity !== undefined) editor.continuity = continuity;
     const details=renderProfileDetails(card,editor);
     editor.structured=Boolean(details);
     editor.profile = {...profile,...details?.fields};
     const normList = list => [...new Set((Array.isArray(list) ? list : []).map(s => String(s || '').trim()).filter(Boolean))];
-    editor.meta = meta ? { aliases: normList(meta.aliases), abilities: normList(meta.abilities) } : null;
-    if (switched) editor.limit = 20;
+    if (meta !== null) editor.meta = { aliases: normList(meta.aliases), abilities: normList(meta.abilities) };
+    if (switched) {
+        editor.limit = 20;
+        profileEditOpen = Boolean(draft);
+    }
     editor.scope.value = draft?.scope || 'current';
     let changed = switched;
     const origins=[];
@@ -2872,7 +3064,8 @@ function renderProfileEditor(panel, profile, chatId, npcId, meta = null) {
             }
         }
     }
-    if (changed) editor.fit?.();
+    renderProfileShowcase(card, editor);
+    if (changed && profileEditOpen) editor.fit?.();
     const count = editor.timeline?.changes?.length || 0;
     const metaNode = card.querySelector('[data-wb="npcProfileMeta"]');
     const filled = Object.keys(profileLabels).filter(k => editor.profile[k]).length
@@ -2887,7 +3080,7 @@ function renderProfileEditor(panel, profile, chatId, npcId, meta = null) {
     if (activity) {
         activity.hidden=!recent;
         activity.innerHTML=recent ? '<strong>'+escapeHtml(recent.label)+' · #'+recent.floor+
-            '</strong>'+escapeHtml(recent.value) : '';
+            '</strong><span>'+escapeHtml(recent.value)+'</span>' : '';
     }
     const history = card.querySelector('[data-wb="profileHistoryBox"]');
     if (history) {
@@ -3320,7 +3513,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             if (abilities.length) pieces.push('专长 ' + abilities.join('、'));
             compactSub.textContent = pieces.join(' · ');
         }
-        renderProfileEditor(panel, profile, inspector.chatId || '', selectedNpcId, { aliases, abilities });
+        renderProfileEditor(panel, profile, inspector.chatId || '', selectedNpcId, { aliases, abilities }, inspected?.continuity || null);
         const loreState=panel.querySelector('[data-wb="loreState"]');
         if (loreState) loreState.textContent='世界书 · '+(({ready:'已核对',waiting:'待加载或复核',missing:'未匹配，下次登场复查',local:'本地核对',partial:'已补部分，待复核'})[profile.loreStatus]||'待核对');
         const locks=panel.querySelector('[data-wb="profileLocks"]');
@@ -3407,49 +3600,6 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             }
         }
         if (mergeBtn) mergeBtn.disabled = !state.hasChat || Boolean(state.running) || otherNpcs.length === 0;
-    }
-
-    const continuityNode = panel.querySelector('[data-wb="profileContinuity"]');
-    if (continuityNode && !listOnly) {
-        const cont = inspected?.continuity;
-        const fmtSlot = (label, slot) => {
-            const val = typeof slot === 'string' ? slot : slot?.value;
-            if (!val) return '';
-            const fl = Number.isInteger(slot?.floor) ? ` <small>#${slot.floor}</small>` : '';
-            return `<div><b>${escapeHtml(label)}：</b>${escapeHtml(val)}${fl}</div>`;
-        };
-        if (cont) {
-            const stableRows = [
-                fmtSlot('身份', cont.stable?.identity),
-                fmtSlot('固有外貌', cont.stable?.appearance),
-                fmtSlot('职业背景', cont.stable?.role),
-                fmtSlot('所属势力', cont.stable?.affiliation),
-                fmtSlot('公开性格', cont.stable?.publicTraits)
-            ].filter(Boolean);
-            const itemsText = Array.isArray(cont.dynamic?.heldItems) && cont.dynamic.heldItems.length
-                ? cont.dynamic.heldItems.map(it => it.location ? `${it.name}(${it.location})` : it.name).join('、')
-                : '';
-            const dynamicRows = [
-                fmtSlot('当前穿戴', cont.dynamic?.outfit),
-                fmtSlot('现任职务', cont.dynamic?.office),
-                fmtSlot('当前所在地', cont.dynamic?.location),
-                fmtSlot('当下情绪', cont.dynamic?.mood),
-                fmtSlot('伤势健康', cont.dynamic?.health),
-                fmtSlot('当前处境', cont.dynamic?.status),
-                itemsText ? fmtSlot('持有物品', itemsText) : ''
-            ].filter(Boolean);
-            continuityNode.hidden = !stableRows.length && !dynamicRows.length;
-            continuityNode.innerHTML = continuityNode.hidden ? '' : `<details class="egm-continuity-fold">
-              <summary>当前生效状态（与正文注入一致）</summary>
-              <div class="egm-continuity-grid">
-                <div class="egm-continuity-col"><div class="egm-continuity-title">稳定设定</div>${stableRows.join('') || '<div class="egm-muted">暂无</div>'}</div>
-                <div class="egm-continuity-col"><div class="egm-continuity-title">动态状态</div>${dynamicRows.join('') || '<div class="egm-muted">暂无</div>'}</div>
-              </div>
-            </details>`;
-        } else {
-            continuityNode.hidden = true;
-            continuityNode.innerHTML = '';
-        }
     }
 
     const tierBar = panel.querySelector('[data-wb="roleTierBar"]');
@@ -4490,6 +4640,26 @@ async function handleNpcProfileAndRoleAction({ action, button, panel, memoryStat
         if (addFactOpen) drawer?.querySelector('[data-add-fact="content"]')?.focus?.();
         return ACTION_HANDLED;
     }
+    if (action === 'toggleProfileEdit') {
+        const card = panel?.querySelector('[data-wb="npcProfileCard"]');
+        const editor = profileEditors.get(card);
+        profileEditOpen = !profileEditOpen;
+        syncProfileEditUi(card);
+        if (profileEditOpen) {
+            editor?.fit?.();
+            card?.querySelector('[data-profile-field="identity"]')?.focus?.();
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'cancelProfileEdit') {
+        const card = panel?.querySelector('[data-wb="npcProfileCard"]');
+        const editor = profileEditors.get(card);
+        if (editor?.key) editor.drafts.delete(editor.key);
+        profileEditOpen = false;
+        if (editor) renderProfileEditor(panel, editor.original, roleChat, selectedNpcId);
+        else syncProfileEditUi(card);
+        return ACTION_HANDLED;
+    }
     if (action === 'saveNpcProfile') {
         if (!selectedNpcId || typeof actions?.saveNpcProfile !== 'function') return ACTION_HANDLED;
         const targetNpc = selectedNpcId;
@@ -4535,6 +4705,7 @@ async function handleNpcProfileAndRoleAction({ action, button, panel, memoryStat
             }
             if (editor.drafts.get(key) === draft) editor.drafts.delete(key);
         }
+        profileEditOpen = false;
         setNotice(fields.length
             ? `✓ 已保存「${targetNpc}」的档案 · ${all ? '已修正全部历史' : '从本楼起生效'}`
             : `✓ 已保存「${targetNpc}」的档案`, 'ok');
@@ -4552,8 +4723,10 @@ async function handleNpcProfileAndRoleAction({ action, button, panel, memoryStat
         if (!selectedNpcId || typeof actions?.seedNpcProfileFromLore !== 'function') return ACTION_HANDLED;
         const targetNpc = selectedNpcId;
         button.disabled = true;
-        const prevText = button.textContent;
-        button.textContent = '对齐中…';
+        const labelSpan = button.querySelector('span');
+        const prevText = labelSpan ? labelSpan.textContent : button.textContent;
+        if (labelSpan) labelSpan.textContent = '对齐中…';
+        else button.textContent = '对齐中…';
         try {
             const res = await actions.seedNpcProfileFromLore(targetNpc);
             if (!res?.ok) {
@@ -4569,7 +4742,8 @@ async function handleNpcProfileAndRoleAction({ action, button, panel, memoryStat
         } finally {
             if (button.isConnected) {
                 button.disabled = false;
-                button.textContent = prevText;
+                if (labelSpan) labelSpan.textContent = prevText;
+                else button.textContent = prevText;
             }
         }
         refreshMemoryPanel();
@@ -4782,11 +4956,17 @@ async function handleNpcProfileAndRoleAction({ action, button, panel, memoryStat
         npcManageOpen = !npcManageOpen;
         const drawer = panel?.querySelector('[data-wb="npcManageDrawer"]');
         if (drawer) drawer.dataset.open = npcManageOpen ? 'true' : 'false';
+        const card = panel?.querySelector('[data-wb="npcProfileCard"]');
+        const editor = profileEditors.get(card);
         if (npcManageOpen) {
-            const card=panel?.querySelector('[data-wb="npcProfileCard"]');
-            const editor=profileEditors.get(card);
-            if (editor) renderProfileEditor(panel,editor.original,roleChat,selectedNpcId);
-            editor?.fit?.();
+            if (editor) {
+                if (editor.drafts.has(editor.key)) profileEditOpen = true;
+                renderProfileEditor(panel, editor.original, roleChat, selectedNpcId);
+            }
+            if (profileEditOpen) editor?.fit?.();
+        } else if (!editor?.drafts?.has(editor?.key)) {
+            profileEditOpen = false;
+            syncProfileEditUi(card);
         }
         syncManageControl(panel, npcManageOpen);
         return ACTION_HANDLED;
@@ -6026,7 +6206,7 @@ const PANEL_ACTION_GROUPS = [
         'exportUpgradeCopy', 'exportCompact', 'importFile', 'unhidePluginFloors', 'clearChat'
     ]],
     ['memories', handleNpcProfileAndRoleAction, [
-        'toggleAddNpc', 'toggleAddFact', 'saveNpcProfile', 'unlockField', 'seedNpcProfileFromLore',
+        'toggleAddNpc', 'toggleAddFact', 'toggleProfileEdit', 'cancelProfileEdit', 'saveNpcProfile', 'unlockField', 'seedNpcProfileFromLore',
         'selectPersona', 'editRelation', 'addRelation', 'saveNpcRelation', 'deleteNpcRelation',
         'cancelRelation', 'addCommitment', 'editCommitment', 'cancelCommitment', 'saveCommitment',
         'resolveCommitment', 'consolidateNpcChapters', 'deleteNpcChapter', 'addManualFact',
@@ -8712,6 +8892,7 @@ export function openMemoryCenter(initialTab = 'memories') {
     matrixDetailChatId = '';
     auditReportChatId = '';
     npcManageOpen = false;
+    profileEditOpen = false;
     addNpcOpen = false;
     addFactOpen = false;
     clearRoleWorkbench();
