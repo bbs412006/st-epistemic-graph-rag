@@ -245,7 +245,7 @@ test('物品区分持有、所有和位置，伤势按部位更新，旧档可�
         __profileEdit:{...view,structured:true,npcId:a,before:{items:'铜钥匙',affiliation:'',identity:''}}});
     assert.ok(ok);
     assert.equal(card().fields.items,'');
-    assert.ok(g.getNpcProfile(a).protectedFields.includes('items'));
+    assert.ok(g.getNpcProfile(a).manualFields.includes('items'));
     const {exportGraphJson,importGraphJson}=await import('../graph_io.js');
     const copy=new Graph();
     await importGraphJson(exportGraphJson(g),copy);
@@ -253,13 +253,13 @@ test('物品区分持有、所有和位置，伤势按部位更新，旧档可�
     assert.equal(saved.fields.items,'');
     assert.equal(saved.fields.identity,'常驻代表');
     assert.equal(saved.fields.affiliation,'航务局');
-    assert.ok(copy.getNpcProfile(a).protectedFields.includes('items'));
+    assert.ok(copy.getNpcProfile(a).manualFields.includes('items'));
     copy.rollbackProfileAtFloor(view.floor);
     assert.equal(copy.getStructuredNpcProfile(a).fields.items,'铜钥匙');
     assert.equal(copy.getStructuredNpcProfile(a).fields.affiliation,'');
 });
 
-test('角色资料变化自动更新、手改保护，只取当前值，不在提示里重放年表或物品明细',async()=>{
+test('角色资料变化自动增量演进、手改不锁死后续剧情，不在提示里重放年表或物品明细',async()=>{
     const g=new Graph();g.registerNpc(a);
     const apply=(floor,prose)=>g.applyStoryProfiles({floor,roster:[a],prose});
     apply(1,'陆青的公开身份为巡检代表。陆青正式加入北港公会。');
@@ -268,9 +268,11 @@ test('角色资料变化自动更新、手改保护，只取当前值，不在�
     assert.equal(g.getNpcProfile(a).affiliation,'南港公会');
     g.updateNpcProfile(a,{items:'保密钥匙',health:'右肩扭伤',identity:'北港代表'},{source:'manual',floor:3});
     apply(4,'陆青的公开身份为南港代表。');
-    assert.equal(g.getNpcProfile(a).identity,'北港代表');
+    assert.equal(g.getNpcProfile(a).identity,'南港代表');
     const current=g.formatNpcProfileText(a).publicText;
-    assert.doesNotMatch(current,/保密钥匙|北港公会|人物年表|口吻/);
+    assert.doesNotMatch(current,/保密钥匙|人物年表|口吻/);
+    assert.match(current,/北港公会；南港公会/);
+    assert.match(current,/北港代表；南港代表/);
     assert.equal(current.split('南港公会').length,2);
     g.rollbackFloor(4);g.rollbackFloor(3);g.rollbackFloor(2);reload(g);
     assert.equal(g.getNpcProfile(a).identity,'巡检代表');

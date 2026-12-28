@@ -58,9 +58,11 @@ test('否定、错指、伪装、自述与受保护事实不能因前置状语�
     }
     const g=graph(), prose='穿着白大褂的沈星是北港医生。';
     g.updateNpcProfile(a,{role:'旧值'},{source:'manual',floor:0});
-    g.updateNpcProfile(a,{role:''},{source:'manual',floor:1});
-    apply(g,prose,[claim(prose)]);
+    g.updateNpcProfile(a,{role:''},{source:'manual',floor:2});
+    apply(g,prose,[claim(prose)],2);
     assert.equal(g.getNpcProfile(a).role,'');
+    apply(g,prose,[claim(prose)],3);
+    assert.equal(g.getNpcProfile(a).role,'北港医生');
 });
 
 test('逐字段原句只在历史可见，支持保存、换页、撤楼、同楼多次变化和全局手改',()=>{

@@ -1290,7 +1290,8 @@ export const wandActions = {
         const cid=currentChatId();
         return enqueueGraphWrite(cid,async()=>{
             const profile=graph.npcs.get(id)?.profile;
-            if (!profile || !graph.getNpcProfile(id).protectedFields.includes(key)) return false;
+            const current=graph.getNpcProfile(id);
+            if (!profile || (!current.protectedFields.includes(key) && !current.manualFields?.includes(key))) return false;
             (profile.allowUpdates ??= []).push(key);
             profile.loreSeeded=false;
             profile.loreStatus='waiting';

@@ -178,7 +178,7 @@ test('原文限制、手改、同名主角和私密字段受到保护，摘要�
     apply('沈星暗中隐瞒了自己的真实身份。',{role:'真实身份',privateTraits:'隐瞒了自己的真实身份'});
     assert.equal(g.getNpcProfile(a).role,'');
     assert.equal(g.getNpcProfile(a).privateTraits,'隐瞒了自己的真实身份');
-    g.updateNpcProfile(a,{role:'手改身份'},{source:'manual',floor:1});
+    g.updateNpcProfile(a,{role:'手改身份'},{source:'manual',floor:2});
     apply(intro,{role:'北港医生',appearance:'不存在'});
     assert.equal(g.getNpcProfile(a).role,'手改身份');
     assert.equal(g.getNpcProfile(a).appearance,'黑色短发');
@@ -259,7 +259,7 @@ test('已主动清空、切换候选及传言不能被旧档核验恢复，纯�
     g.updateNpcProfile(a,{role:''},{floor:1,source:'manual'});
     h.env.reconcileAttributionInChat(h.ctx);
     assert.equal(g.getNpcProfile(a).role,'');
-    assert.ok(g.getNpcProfile(a).protectedFields.includes('role'));
+    assert.ok(g.getNpcProfile(a).manualFields.includes('role'));
     h.ctx.chat[1]=ai('沈星是船长。');
     h.ctx.chat[1].swipe_id=1;
     h.env.reconcileAttributionInChat(h.ctx);

@@ -350,7 +350,10 @@ function stripStageGatedLoreSections(rawText) {
     return partitionLore(rawText).text;
 }
 
-const LORE_REL_BOND_RE = /(师徒|师尊|师父|师兄|师姐|师弟|师妹|徒弟|弟子|仇敌|死敌|宿敌|死对头|情敌|盟友|挚友|好友|密友|恋人|道侣|未婚妻|未婚夫|主仆|旧主|恩人|青梅竹马|义兄|义妹|兄妹|姐弟|父子|母女|搭档|上司|下属|同门|故友|旧识|债主|对手|同伴|手下|宿怨)/u;
+const LORE_REL_BOND_LIST = '师徒|师尊|师父|师兄|师姐|师弟|师妹|徒弟|弟子|导师学生|导师|同门|同窗|同学|学长学姐|学长|学姐|学弟|学妹|室友|邻居|房东租客|房东|租客|上司下属|上司|下属|同事|合伙人|搭档|雇主雇员|雇主|医患|客户|保镖雇主|保镖|仇敌|死敌|宿敌|死对头|竞争对手|政敌|情敌|猎人与猎物|监视与被监视|看守与囚徒|挟制与被挟制|旧主叛徒|弑亲仇人|盟友|挚友|闺蜜|好友|密友|战友|队友|同伴|交易对象|金主|线人|情报贩子|共犯|帮凶|庇护者|债主债务人|债主|互相利用|恋人|夫妻|道侣|未婚夫妻|未婚妻|未婚夫|暗恋|单恋|暧昧对象|前任|旧爱|白月光|替身|契约伴侣|欢喜冤家|单向执念|主仆|旧主|救命恩人|恩人|青梅竹马|发小|家族世交|联姻|义兄妹|义兄|义妹|养父母|监护人|兄妹|姐弟|父子|母女|亲人|故友|故人|旧识|失散重逢|一面之缘|对手|手下|宿怨';
+const LORE_REL_BOND_RE = new RegExp(`(${LORE_REL_BOND_LIST})`, 'u');
+const LORE_REL_BOND_LINE_RE = new RegExp(`^(?:[•\\-*·]\\s*)?(${LORE_REL_BOND_LIST})\\s*[：:]\\s*([\\p{L}\\d·]{2,16})(?:[（(，,、：:\\s]+(.{1,100}))?$`, 'u');
+const LORE_REL_ROLE_PAIR_RE = new RegExp(`^(${LORE_REL_BOND_LIST})\\s*([\\p{L}\\d·]{2,16})(?:[（(，,\\s]+(.+))?$`, 'u');
 const LORE_REL_STANCE_RE = /(信任|信赖|依赖|倾慕|爱慕|暗恋|爱护|护短|敬重|敬畏|崇拜|亲近|友善|温和|客气|冷淡|疏离|戒备|警惕|提防|防备|忌惮|怀疑|嫌弃|厌恶|反感|憎恨|痛恨|敌视|仇视|敌对|矛盾|复杂|傲娇|口硬心软|忠诚|愧疚|偏执|占有欲|亲密|宠爱)/u;
 const LORE_REL_BAD_TARGET_RE = /^(?:众人|所有人|他人|外人|陌生人|大家|旁人|自己|本人|世界|人类|宗门|无|暂无|未知|其他|其余|同门|门人|弟子|百姓|世人|主角团|主角们|众女|众人皆)$/u;
 const LORE_REL_SECTION_HEAD_RE = /^(?:#{1,6}\s*|【|\[)?(?:人际关系|人物关系|关系网|主要关系|人际|关系)(?:】|\]|[：:])?$/u;
@@ -377,7 +380,7 @@ function parseLoreRelationDesc(rawDesc, presetKind = '') {
         .trim();
     if (!desc || STAGE_GATED_LINE_RE.test(desc)) return null;
     const bondMatch = LORE_REL_BOND_RE.exec(desc);
-    const kind = (presetKind || bondMatch?.[1] || '').trim().slice(0, 24);
+    const kind = (presetKind || bondMatch?.[1] || '').trim().slice(0, 32);
     const stanceMatch = LORE_REL_STANCE_RE.exec(desc);
     const stance = (stanceMatch?.[1] || '').trim().slice(0, 40);
     const stripped = desc
@@ -448,8 +451,8 @@ export function extractHeuristicRelationsFromLore(npcName, combinedText) {
             continue;
         }
 
-        // Pattern 2: Bond-role labeled line: 师尊：陆沉（敬畏） / 死敌：血玲珑，积怨已深
-        const bondLine = /^(?:[•\-*·]\s*)?(师徒|师尊|师父|师兄|师姐|师弟|师妹|徒弟|弟子|仇敌|死敌|宿敌|死对头|情敌|盟友|挚友|好友|密友|恋人|道侣|未婚妻|未婚夫|主仆|旧主|恩人|青梅竹马|义兄|义妹|兄妹|姐弟|父子|母女|搭档|上司|下属|同门|故友|旧识)\s*[：:]\s*([\p{L}\d·]{2,16})(?:[（(，,、：:\s]+(.{1,100}))?$/u.exec(line);
+        // Pattern 2: Bond-role labeled line: 师尊：陆沉（敬畏） / 室友：苏青（关系不错）
+        const bondLine = LORE_REL_BOND_LINE_RE.exec(line);
         if (bondLine) {
             pushRel(bondLine[2], bondLine[3] || bondLine[1], bondLine[1]);
             continue;
@@ -466,7 +469,7 @@ export function extractHeuristicRelationsFromLore(npcName, combinedText) {
                     pushRel(pair[1], pair[2] || pair[3]);
                     continue;
                 }
-                const rolePair = /^(师尊|师父|师兄|师姐|师弟|师妹|徒弟|弟子|仇敌|死敌|宿敌|情敌|盟友|挚友|好友|恋人|道侣|未婚妻|未婚夫|旧主|恩人|青梅竹马|搭档|上司|下属)\s*([\p{L}\d·]{2,16})(?:[（(，,\s]+(.+))?$/u.exec(s);
+                const rolePair = LORE_REL_ROLE_PAIR_RE.exec(s);
                 if (rolePair) pushRel(rolePair[2], rolePair[3] || rolePair[1], rolePair[1]);
             }
             continue;
@@ -867,8 +870,8 @@ export function buildSilentTurnExtractionMessages({
         '即使没有新增事实，仍按实填 present、单回合切场前较早同场者 earlierPresent（无切场省略）和直接听到上条玩家发言的 userPresent。在场不自动知情。分开记录可见迹象与隐情，转述记 sourceNpc 和实际听到的版本 distortedContent，重提约定不算兑现。',
         '3. 严禁把卡名/标题当作角色名；尽量复用已知角色名。若下文附带「已命中已知角色句号」提示，请据此核对在场者与仅对白提及者，新出场具名角色仍照常按原文真名提取。trackedNpcs 须列出本轮出场或被提及的重要具名/常驻角色（含主角，不含无名路人，不可留空数组屏蔽已授权角色）；若出现稳定专属昵称可填 aliases:{"真名":["昵称"]}（绝不填大叔/老板/先生等通用泛称）。',
         '4. 强制授权：只要 facts 非空，严禁把 grants 留空——每条在场事实须把全部在场当事人（主动方、被动方/主角与明确目击者）各自写一条 grant（切勿只写一人，也勿产出无人知晓的在场孤立事实）；npcId 须用剧情原文/中文真名（严禁留空或写成拼音/英文代号如 su_qing）。isSecret:true 仅限刻意隐瞒的秘密/暗藏，当场公开说出口或翻开展示给在场者的内容填 false。优先用 quoteIds 标明含获知者与依据的句号（跨句代词指代连标前句如 [1,2]），或用 quote 逐人照录含角色名的完整原句（主角正文可用「你」「我」或第三人称「他/她」），排除否定、假设、离场和听不见的情况。仅授权 ACTOR(亲历，明确电话/传音/书信等远程通讯参与可标 remote:true) / WITNESS(目击) / HEARSAY(听闻) / INFERRED(推断，附该角色已知线索的 basisFactIds) / RUMOR_FALSE(谣言)。听闻、推断、谣言须填本人版本 distortedContent（普通 ACTOR/WITNESS 勿填 distortedContent/sourceNpc/noticedCue）。若事实标记 subtle:true 或 requiresAbilities 非空，直接目击的 grant 须填观察机会 noticedCue；替代旧状态时填 supersedesFactId。',
-        '5. 首次明确的身份、外貌、处境、性格也要建档。profilePatches 按人附 quoteIds 或具名 quote 原句（主角可用「你」），字段值摘录原词，未知省略。无新增事实也可建档。逐人检查亲历、接收和明确目击，按同一事实分别给出 grants，不把在场当知情。康复、调职和易手同步写入事实的 state，回忆和假设不能改写现状（勿给角色私自编造 abilities）。',
-        '6. 可选字段：若本轮出现明确的单向关系定位或主观态度变化，可填 relations:[{"from":"角色A","to":"目标B","kind":"师徒/仇敌/情敌/盟友/旧主等","stance":"警戒/信任/敌视/口硬心软等","polarity":"positive|neutral|tense|hostile","trust":"低/中/高","note":"一句话心结或印象","evidenceIds":[1],"factId":"f1"}]。',
+        '5. 首次明确或增量变化的身份、势力、职业职务、外貌穿戴、处境情绪、性格也要建档。profilePatches 按人附 quoteIds 或具名 quote 原句（主角可用「你」），字段值摘录原词，未知省略。无新增事实也可建档。逐人检查亲历、接收和明确目击，按同一事实分别给出 grants，不把在场当知情。伤势变化/痊愈、调职任免、物品易手/消耗与跨地离场去向同步写入事实的 state，回忆和假设不能改写现状（勿给角色私自编造 abilities）。',
+        '6. 可选字段：若本轮出现明确的单向关系定位或主观态度变化，可填 relations:[{"from":"角色A","to":"目标B","kind":"师徒/同窗/同事/室友/亲属/恋人/暗恋/暧昧/前任/盟友/金主/线人/共犯/交易对象/竞争对手/旧主/仇敌等","stance":"警戒/信任/敌视/口硬心软等","polarity":"positive|neutral|tense|hostile","trust":"低/中/高","note":"一句话心结或印象","evidenceIds":[1],"factId":"f1"}]。',
         '每条事实可附 importance（milestone 仅重大转折，其次 high、normal、low），focalEntities 和 secondaryEntities 数组填 entities 中的主次实体，互斥，不确定省略。仅用于检索，不授权、不置顶，勿与伏笔重要度混用。',
         '7. 只给实际出现或进展的伏笔在对应 facts 项内加 narrative:{"key":"同一线索沿用稳定名称","status":"open|progress|partial|resolved","importance":1}。重要度1至3。线索和真相分开，未证实的推测不能算揭晓。',
         '8. 明确成立或有变化的约定写 commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"沿用原编号，不明留空","content":"具体事由","knowers":["仅本次实际获知者"],"withNpcs":["约定对象"],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quoteIds":[1],"quote":"含知情者和具体事项的完整原句","factId":"本轮来源事实编号"}]。已有约定勿重建，保留当事人和事由。改期或更改条件用 reschedule，向他人告知已有进展用 inform。提议未必成立，重提、计划、到期不算履约或失约。无获知依据时不登记。',
@@ -880,7 +883,7 @@ export function buildSilentTurnExtractionMessages({
         '- [该记] [S1] 洛玉衡打开紫檀立柜，柜中竟放着萧既白半年前丢失的暖玉扳指。 -> 记 1 条 category:"reveal"、isSecret:false、quoteIds:[1]，同时为洛玉衡(ACTOR)与在场的萧既白(WITNESS)各写一条 grant(quoteIds:[1])。',
         '- [勿拆琐事] 连续数段亲吻、斗嘴、挑逗或重复肢体动作但无新约定/新秘密/物品或位置变化 -> 不逐句拆成多条事实；若整场仅促成一项结果（如决定改期或转场），合并为 1 条；无实质变化则 facts:[]、grants:[]、noNewFacts:true。',
         '9. 仅输出一个严格合法的 JSON 对象，不要代码块或额外说明：',
-        '{"storyTime":"","location":"","present":[],"earlierPresent":[],"trackedNpcs":["本轮重要具名角色"],"userPresent":[],"facts":[{"id":"f1","category":"decision|reveal|transfer|state|relation|plot","content":"","quoteIds":[1],"quote":"正文原句","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null}],"grants":[{"npcId":"角色真名","factId":"f1","sourceType":"ACTOR","quoteIds":[1],"quote":"含角色名的本人获知原句"}],"aliases":{},"profilePatches":[{"npc":"角色真名","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quoteIds":[1],"quote":"具名原句"}],"relations":[{"from":"角色A","to":"目标B","kind":"","stance":"","polarity":"positive|neutral|tense|hostile","trust":"","note":"","evidenceIds":[1],"factId":"f1"}],"commitments":[]}'
+        '{"storyTime":"","location":"","present":[],"earlierPresent":[],"trackedNpcs":["本轮重要具名角色"],"userPresent":[],"facts":[{"id":"f1","category":"decision|reveal|transfer|state|relation|plot","content":"","quoteIds":[1],"quote":"正文原句","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null,"state":{"entity":"","field":"伤势|职务|穿戴|重要物品|持有人|去向","value":""}}],"grants":[{"npcId":"角色真名","factId":"f1","sourceType":"ACTOR","quoteIds":[1],"quote":"含角色名的本人获知原句"}],"aliases":{},"profilePatches":[{"npc":"角色真名","identity":"","affiliation":"","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quoteIds":[1],"quote":"具名原句"}],"relations":[{"from":"角色A","to":"目标B","kind":"师徒/同窗/同事/恋人/暗恋/盟友/仇敌/交易对象等","stance":"","polarity":"positive|neutral|tense|hostile","trust":"","note":"","evidenceIds":[1],"factId":"f1"}],"commitments":[]}'
     ].join('\n');
     const pName = personaName || '';
     const sys = typeof customSystemRules === 'string' && customSystemRules.trim()

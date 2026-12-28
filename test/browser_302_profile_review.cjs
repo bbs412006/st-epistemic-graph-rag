@@ -97,7 +97,7 @@ async function verify(browser,width){
         await card.locator('[data-profile-field=health]').fill('');
         await card.locator('[data-profile-field=items]').fill('铜钥匙、旧船票');
         await act('saveNpcProfile');
-        await page.waitForFunction(()=>story.g.getNpcProfile('陆青').protectedFields.includes('health'));
+        await page.waitForFunction(()=>story.g.getNpcProfile('陆青').manualFields.includes('health'));
         const manual=await page.evaluate(async()=>{
             await story.handlers.get('CHAT_CHANGED')();
             await wand.start('gap');

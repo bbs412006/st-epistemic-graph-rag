@@ -31,3 +31,4 @@ export { probeRetroMissedCandidates, shouldTriggerSmartAutoJudge } from '../epis
 export * from '../consistency_guard.js';
 export * from '../reunion_anchor.js';
 export * from '../recall_explain.js';
+export { buildDynamicStateAnchors } from '../turn_local.js';

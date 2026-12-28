@@ -9,8 +9,9 @@ import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
+import { RELATION_KIND_GROUPS } from './relation_history.js';
 
-const PANEL_VERSION = '3.3.1';
+const PANEL_VERSION = '3.3.2';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -735,6 +736,29 @@ function legacyVectorBarHtml(inspector = {}) {
     </section>`;
 }
 
+let activeRelKindGroup = 'kin';
+
+function renderRelationKindPickerBody(currentKind = '') {
+    const groups = typeof RELATION_KIND_GROUPS !== 'undefined' && Array.isArray(RELATION_KIND_GROUPS) ? RELATION_KIND_GROUPS : [];
+    if (!groups.length) return '';
+    const activeGroup = groups.find(g => g.id === activeRelKindGroup) || groups[0];
+    const selected = new Set(String(currentKind || '').split(/[·\/、，,；;]+/u).map(s => s.trim()).filter(Boolean));
+    const tabs = groups.map(g =>
+        `<button type="button" class="egm-rel-kind-tab${g.id === activeGroup.id ? ' is-active' : ''}" data-action="relKindGroup" data-group-id="${escapeHtml(g.id)}">${escapeHtml(g.label)}</button>`
+    ).join('');
+    const tags = activeGroup.kinds.map(k =>
+        `<button type="button" class="egm-rel-kind-tag${selected.has(k) ? ' is-selected' : ''}" data-action="pickRelKind" data-kind="${escapeHtml(k)}">${escapeHtml(k)}</button>`
+    ).join('');
+    return `<div class="egm-rel-kind-tabs">${tabs}</div><div class="egm-rel-kind-tags">${tags}</div>`;
+}
+
+function syncRelationKindPicker(dlg) {
+    const body = dlg?.querySelector('[data-rel="kindPickerBody"]');
+    if (!body) return;
+    const current = dlg.querySelector('[data-rel-field="kind"]')?.value || '';
+    body.innerHTML = renderRelationKindPickerBody(current);
+}
+
 function relationEditorHtml() {
     return `<dialog class="egm-rel-editor" data-state="relationEditor" aria-labelledby="egm-relation-title" hidden>
       <div class="egm-rel-editor-grid">
@@ -744,7 +768,7 @@ function relationEditorHtml() {
         </label>
         <div class="egm-rel-pair">
           <label class="egm-meta-field"><span>关系定位</span>
-            <input class="text_pole" type="text" data-rel-field="kind" placeholder="如，师徒 / 旧主 / 仇敌" maxlength="24">
+            <input class="text_pole" type="text" data-rel-field="kind" placeholder="可叠加如 同窗·暗恋，或自由输入" maxlength="32">
           </label>
           <label class="egm-meta-field"><span>情感倾向</span>
             <select class="text_pole" data-rel-field="polarity">
@@ -756,6 +780,10 @@ function relationEditorHtml() {
             </select>
           </label>
         </div>
+        <details class="egm-rel-kind-picker" data-rel="kindPicker">
+          <summary>快捷关系标签（6 大类，可点选叠加）</summary>
+          <div data-rel="kindPickerBody">${renderRelationKindPickerBody('')}</div>
+        </details>
         <div class="egm-rel-pair">
           <label class="egm-meta-field"><span>态度</span>
             <input class="text_pole" type="text" data-rel-field="stance" placeholder="如，暗中戒备" maxlength="48">
@@ -789,6 +817,8 @@ function closeRelationEditor() {
     dlg.querySelectorAll('[data-rel-field]').forEach(el => { el.value = ''; });
     dlg.querySelector('[data-rel-field="target"]').innerHTML = '';
     dlg.querySelector('[data-rel="title"]').textContent = '';
+    const picker = dlg.querySelector('[data-rel="kindPicker"]');
+    if (picker) picker.open = false;
 }
 
 function fillRelationEditor() {
@@ -800,10 +830,11 @@ function fillRelationEditor() {
         const input = dlg.querySelector(`[data-rel-field="${field}"]`);
         if (input) input.value = old?.[field] || '';
     }
+    syncRelationKindPicker(dlg);
     dlg.querySelector('[data-action="deleteNpcRelation"]').hidden = !old;
     const name = id => data.people.find(n => n.id === id)?.name || id;
     dlg.querySelector('[data-rel="title"]').textContent = name(from) + ' → ' + name(target);
-    dlg.querySelector('[data-rel="message"]').textContent = `仅修改此方向，从第 ${data.maxFloor} 楼起生效。`;
+    dlg.querySelector('[data-rel="message"]').textContent = `仅修改此方向，从第 ${data.maxFloor} 楼起生效，后续剧情仍会自动演进。`;
 }
 
 function openRelationEditor(from, target = '', data = actions?.inspectRelations?.({asOf: null})) {
@@ -2828,7 +2859,6 @@ function renderProfileShowcase(card, editor) {
     const cont = editor.details?.continuity || editor.continuity || null;
     const prof = editor.profile || {};
     const meta = editor.meta || { aliases: [], abilities: [] };
-    const locks = new Set(editor.original?.protectedFields || []);
     const detailRows = Array.isArray(editor.details?.details) ? editor.details.details : [];
     const timelineFields = editor.timeline?.fields || {};
     const lockSvg = typeof egIcon === 'function' ? egIcon('lock') : '';
@@ -2842,15 +2872,15 @@ function renderProfileShowcase(card, editor) {
     const originBadge = (slot, originKey, detailFields, val) => {
         const matched = findDetail(detailFields, val);
         const saved = originKey ? timelineFields[originKey] : null;
-        if (slot?.locked || (originKey && locks.has(originKey))) {
-            return `<span class="egm-sheet-tag is-lock" title="人工修改已锁定，不会被剧情自动覆盖">${lockSvg}手动</span>`;
-        }
         const preferSaved = (originKey === 'publicTraits' || originKey === 'privateTraits') && saved;
         const src = preferSaved ? saved.source : (slot?.source || saved?.source || '');
         const floor = preferSaved && Number.isInteger(saved.floor) ? saved.floor
             : (Number.isInteger(slot?.floor) ? slot.floor
                 : (Number.isInteger(matched?.floor) ? matched.floor
                     : (Number.isInteger(saved?.floor) ? saved.floor : null)));
+        if (src === 'manual') {
+            return `<span class="egm-sheet-tag is-manual" title="手工校正基准，后续剧情仍会自动演进">手改${Number.isInteger(floor) ? ` · #${floor}` : ''}</span>`;
+        }
         const isLore = src === 'lorebook' || matched?.setting;
         if (isLore) {
             return `<span class="egm-sheet-tag is-lore">设定${Number.isInteger(floor) ? ` · #${floor}` : ''}</span>`;
@@ -2914,15 +2944,20 @@ function renderProfileShowcase(card, editor) {
         fmtChipRow('专长', meta.abilities)
     ].filter(Boolean);
 
+    const hasCont = Boolean(cont && cont.dynamic);
     const locSlot = cont?.dynamic?.location || null;
     const outfitSlot = cont?.dynamic?.outfit || null;
     const officeSlot = cont?.dynamic?.office || null;
     const moodSlot = cont?.dynamic?.mood || null;
-    const rawStatusSlot = slotOrFallback(cont?.dynamic?.status, !moodSlot ? prof.status : '');
+    const rawStatusSlot = hasCont
+        ? (cont.dynamic.status || null)
+        : slotOrFallback(null, !moodSlot ? prof.status : '');
     const statusVal = String(rawStatusSlot?.value || '').trim();
     const dedupStatusSlot = statusVal && statusVal !== String(moodSlot?.value || '').trim() && statusVal !== String(locSlot?.value || '').trim()
         ? rawStatusSlot : null;
-    const healthSlot = slotOrFallback(cont?.dynamic?.health, prof.health);
+    const healthSlot = hasCont
+        ? (cont.dynamic.health || null)
+        : slotOrFallback(null, prof.health);
 
     const dynamicRows = [
         fmtRow('所在', locSlot, null, 'whereabouts'),
@@ -3518,9 +3553,8 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         if (loreState) loreState.textContent='世界书 · '+(({ready:'已核对',waiting:'待加载或复核',missing:'未匹配，下次登场复查',local:'本地核对',partial:'已补部分，待复核'})[profile.loreStatus]||'待核对');
         const locks=panel.querySelector('[data-wb="profileLocks"]');
         if (locks) {
-            locks.hidden=!profile.protectedFields?.length;
-            locks.innerHTML=(profile.protectedFields||[]).filter(k=>Object.hasOwn(profileLabels,k)).map(k=>
-                '<button type="button" class="menu_button egm-btn-sm" data-action="unlockField" data-field="'+k+'">'+egIcon('lock')+' 恢复自动更新 · '+escapeHtml(profileLabels[k])+'</button>').join('');
+            locks.hidden=true;
+            locks.innerHTML='';
         }
         const seedLoreBtn = panel.querySelector('[data-action="seedNpcProfileFromLore"]');
         if (seedLoreBtn) seedLoreBtn.disabled = !state.hasChat || Boolean(state.running) || !selectedNpcId;
@@ -4770,6 +4804,36 @@ async function handleNpcProfileAndRoleAction({ action, button, panel, memoryStat
     }
     if (action === 'cancelRelation') {
         closeRelationEditor();
+        return ACTION_HANDLED;
+    }
+    if (action === 'relKindGroup') {
+        const gid = button.dataset.groupId || '';
+        if (gid && relationEdit?.dlg) {
+            activeRelKindGroup = gid;
+            syncRelationKindPicker(relationEdit.dlg);
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'pickRelKind') {
+        const tag = String(button.dataset.kind || '').trim();
+        const input = relationEdit?.dlg?.querySelector('[data-rel-field="kind"]');
+        if (tag && input) {
+            const existing = String(input.value || '').split(/[·\/、，,；;]+/u).map(s => s.trim()).filter(Boolean);
+            const idx = existing.indexOf(tag);
+            if (idx >= 0) {
+                existing.splice(idx, 1);
+            } else {
+                existing.push(tag);
+            }
+            const next = existing.slice(-3);
+            let joined = next.join('·');
+            while (joined.length > 32 && next.length > 1) {
+                next.shift();
+                joined = next.join('·');
+            }
+            input.value = joined.slice(0, 32);
+            syncRelationKindPicker(relationEdit.dlg);
+        }
         return ACTION_HANDLED;
     }
     if (action === 'addCommitment' || action === 'editCommitment') {
@@ -6208,7 +6272,7 @@ const PANEL_ACTION_GROUPS = [
     ['memories', handleNpcProfileAndRoleAction, [
         'toggleAddNpc', 'toggleAddFact', 'toggleProfileEdit', 'cancelProfileEdit', 'saveNpcProfile', 'unlockField', 'seedNpcProfileFromLore',
         'selectPersona', 'editRelation', 'addRelation', 'saveNpcRelation', 'deleteNpcRelation',
-        'cancelRelation', 'addCommitment', 'editCommitment', 'cancelCommitment', 'saveCommitment',
+        'cancelRelation', 'relKindGroup', 'pickRelKind', 'addCommitment', 'editCommitment', 'cancelCommitment', 'saveCommitment',
         'resolveCommitment', 'consolidateNpcChapters', 'deleteNpcChapter', 'addManualFact',
         'memoryPage', 'editFact', 'cancelEditFact', 'collapseEditFact', 'saveEditFact',
         'openFollowups', 'backFromFollowups', 'toggleNpcManage', 'addNpc', 'archiveNpc', 'restoreNpc',

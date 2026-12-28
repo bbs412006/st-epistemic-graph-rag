@@ -1,6 +1,38 @@
 // A relationship has one owner and one target. Each revision records only
 // fields supplied by that change, never the inherited state of other floors.
 export const RELATION_POLARITIES = Object.freeze(['positive', 'neutral', 'tense', 'hostile']);
+export const RELATION_KIND_GROUPS = Object.freeze([
+    Object.freeze({
+        id: 'kin',
+        label: '亲缘成长',
+        kinds: Object.freeze(['亲人', '父子', '母女', '兄妹', '姐弟', '义兄妹', '养父母', '监护人', '青梅竹马', '发小', '家族世交', '联姻'])
+    }),
+    Object.freeze({
+        id: 'romance',
+        label: '情感纠葛',
+        kinds: Object.freeze(['恋人', '夫妻', '未婚夫妻', '道侣', '暗恋', '单恋', '暧昧对象', '前任', '旧爱', '白月光', '替身', '契约伴侣', '欢喜冤家', '情敌', '单向执念'])
+    }),
+    Object.freeze({
+        id: 'work',
+        label: '师承职场',
+        kinds: Object.freeze(['师徒', '同门', '导师学生', '同窗', '同学', '学长学姐', '室友', '邻居', '上司下属', '同事', '合伙人', '搭档', '雇主雇员', '医患', '客户', '保镖雇主', '房东租客'])
+    }),
+    Object.freeze({
+        id: 'alliance',
+        label: '合作利益',
+        kinds: Object.freeze(['挚友', '闺蜜', '好友', '盟友', '战友', '队友', '同伴', '交易对象', '金主', '线人', '情报贩子', '共犯', '帮凶', '庇护者', '债主债务人', '互相利用'])
+    }),
+    Object.freeze({
+        id: 'conflict',
+        label: '对立博弈',
+        kinds: Object.freeze(['竞争对手', '宿敌', '仇敌', '死对头', '政敌', '猎人与猎物', '监视与被监视', '看守与囚徒', '挟制与被挟制', '旧主叛徒', '弑亲仇人'])
+    }),
+    Object.freeze({
+        id: 'past',
+        label: '过往缘分',
+        kinds: Object.freeze(['救命恩人', '故人', '旧识', '失散重逢', '素昧平生', '一面之缘'])
+    })
+]);
 const POLARITY_SET = new Set(RELATION_POLARITIES);
 const fields = ['kind', 'stance', 'polarity', 'trust', 'addressAs', 'note', 'evidenceFactId', 'keyFactIds'];
 const validFloor = n => Number.isInteger(n) && n >= 0;
@@ -14,9 +46,54 @@ const filled = obj => Object.keys(obj).length > 0;
 const stored = raw => raw && typeof raw === 'object' && !Array.isArray(raw);
 const ADDRESS_PRONOUN_RE = /^(?:你|您|他|她|它|对方|你们|他们|她们|这人|那人|某人|别人|那位|这位)$/u;
 
-const HOSTILE_RE = /敌视|仇敌|宿敌|死敌|仇恨|怨恨|怨毒|憎恨|杀意|决裂|绝交|断交|背叛|痛恨|厌恶|讨厌|反感|恨意|仇人|仇怨|敌对|恨不得|不共戴天|\b(?:hostile|enemy|hatred|nemesis)\b/iu;
-const TENSE_RE = /警惕|提防|戒备|防备|怀疑|猜忌|多疑|忌惮|疑虑|冷淡|疏远|疏离|不满|愧疚|亏欠|挟制|控制|威胁|强迫|软禁|囚禁|羞辱|情敌|竞争|对手|试探|复杂|爱恨|纠葛|纠缠|占有|偏执|执念|吃醋|醋意|嫉妒|警觉|畏惧|惧怕|害怕|失望|寒心|轻蔑|鄙夷|不屑|嫌弃|嘲讽|不再信任|不信任|偏低|很低|极低|较低|完全丧失|荡然无存|\b(?:tense|wary|suspicious|rival|guarded)\b/iu;
-const POSITIVE_RE = /信任|信赖|信得过|信服|亲近|喜欢|爱慕|爱上|深爱|恋人|道侣|夫妻|未婚[夫妻]|挚友|好友|闺蜜|盟友|同盟|伙伴|搭档|战友|感激|感谢|感恩|欣赏|尊重|敬重|尊敬|依赖|依恋|敬佩|崇拜|仰慕|倾心|动心|心动|迷恋|好感|友善|友好|关心|牵挂|心疼|怜惜|温柔|宠溺|纵容|偏爱|护短|庇护|恩人|救命|亲人|挚爱|青梅竹马|师徒|师尊|师父|很高|极高|较高|偏高|\b(?:positive|ally|friend|trust|love|loyal)\b/iu;
+const HOSTILE_RE = /敌视|仇敌|宿敌|死敌|死对头|弑亲仇人|旧主叛徒|仇恨|怨恨|怨毒|憎恨|杀意|决裂|绝交|断交|背叛|痛恨|厌恶|讨厌|反感|恨意|仇人|仇怨|敌对|恨不得|不共戴天|\b(?:hostile|enemy|hatred|nemesis)\b/iu;
+const TENSE_RE = /警惕|提防|戒备|防备|怀疑|猜忌|多疑|忌惮|疑虑|冷淡|疏远|疏离|不满|愧疚|亏欠|挟制|控制|威胁|强迫|软禁|囚禁|羞辱|情敌|竞争对手|竞争|对手|政敌|猎人与猎物|监视与被监视|看守与囚徒|互相利用|替身|契约伴侣|单向执念|债主债务人|试探|复杂|爱恨|纠葛|纠缠|占有|偏执|执念|吃醋|醋意|嫉妒|警觉|畏惧|惧怕|害怕|失望|寒心|轻蔑|鄙夷|不屑|嫌弃|嘲讽|不再信任|不信任|偏低|很低|极低|较低|完全丧失|荡然无存|\b(?:tense|wary|suspicious|rival|guarded)\b/iu;
+const POSITIVE_RE = /信任|信赖|信得过|信服|亲近|喜欢|爱慕|暗恋|单恋|暧昧对象|暧昧|白月光|爱上|深爱|恋人|道侣|夫妻|未婚[夫妻]|挚友|好友|闺蜜|密友|盟友|同盟|伙伴|搭档|战友|队友|合伙人|感激|感谢|感恩|欣赏|尊重|敬重|尊敬|依赖|依恋|敬佩|崇拜|仰慕|倾心|动心|心动|迷恋|好感|友善|友好|关心|牵挂|心疼|怜惜|温柔|宠溺|纵容|偏爱|护短|庇护者|庇护|救命恩人|恩人|救命|亲人|挚爱|青梅竹马|发小|养父母|监护人|义兄妹|师徒|师尊|师父|欢喜冤家|很高|极高|较高|偏高|\b(?:positive|ally|friend|trust|love|loyal)\b/iu;
+
+const STRANGER_KIND_RE = /^(?:素昧平生|陌生人|一面之缘)$/u;
+const ROMANCE_EARLY_RE = /^(?:暗恋|单恋|暧昧|暧昧对象)$/u;
+const ROMANCE_COMMITTED_RE = /^(?:恋人|夫妻|未婚夫妻|未婚妻|未婚夫|道侣|契约伴侣)$/u;
+const ROMANCE_ENDED_RE = /^(?:前任|旧爱)$/u;
+const ALLIANCE_KIND_RE = /^(?:盟友|同盟|挚友|好友|闺蜜|密友|伙伴|搭档|战友|队友)$/u;
+const HOSTILE_KIND_RE = /^(?:仇敌|宿敌|死敌|死对头|弑亲仇人|旧主叛徒|敌人)$/u;
+
+function splitKinds(raw) {
+    return String(raw || '').split(/[·\/、，,；;]+/u).map(s => s.trim()).filter(Boolean);
+}
+
+function kindsConflict(prevTag, nextTag) {
+    if (STRANGER_KIND_RE.test(prevTag)) return true;
+    if (ROMANCE_EARLY_RE.test(prevTag) && (ROMANCE_COMMITTED_RE.test(nextTag) || ROMANCE_ENDED_RE.test(nextTag))) return true;
+    if (ROMANCE_COMMITTED_RE.test(prevTag) && (ROMANCE_ENDED_RE.test(nextTag) || HOSTILE_KIND_RE.test(nextTag) || (prevTag.startsWith('未婚') && /^(?:夫妻|道侣)$/u.test(nextTag)))) return true;
+    if (ALLIANCE_KIND_RE.test(prevTag) && HOSTILE_KIND_RE.test(nextTag)) return true;
+    if (HOSTILE_KIND_RE.test(prevTag) && ALLIANCE_KIND_RE.test(nextTag)) return true;
+    return false;
+}
+
+export function mergeRelationKind(prevKind, nextKind) {
+    const prevTags = splitKinds(prevKind);
+    const nextTags = splitKinds(nextKind);
+    if (!nextTags.length) return String(prevKind || '').trim();
+    if (!prevTags.length) return nextTags.slice(0, 3).join('·').slice(0, 32);
+    const out = [...prevTags];
+    for (const tag of nextTags) {
+        if (out.some(t => t === tag || t.includes(tag))) continue;
+        // Replace conflicting or subsumed shorter tags while keeping orthogonal layers (e.g. 同窗 + 暗恋 -> 同窗·暗恋)
+        for (let i = out.length - 1; i >= 0; i--) {
+            if (kindsConflict(out[i], tag) || (tag.includes(out[i]) && tag.length > out[i].length)) {
+                out.splice(i, 1);
+            }
+        }
+        out.push(tag);
+    }
+    const capped = out.slice(-3);
+    let joined = capped.join('·');
+    while (joined.length > 32 && capped.length > 1) {
+        capped.shift();
+        joined = capped.join('·');
+    }
+    return joined.slice(0, 32);
+}
 
 export function normalizeRelationPolarity(raw) {
     if (typeof raw !== 'string') return '';
@@ -115,7 +192,7 @@ function clean(raw, acceptBlank = true) {
         }
         if (v === null) out[k] = k === 'evidenceFactId' ? null : '';
         if (typeof v !== 'string') continue;
-        const limit = k === 'note' ? 140 : k === 'evidenceFactId' ? 256 : k === 'kind' ? 24 : 48;
+        const limit = k === 'note' ? 140 : k === 'evidenceFactId' ? 256 : k === 'kind' ? 32 : 48;
         const text = v.replace(/\s+/g, ' ').trim().slice(0, limit);
         if (text || acceptBlank) out[k] = text || (k === 'evidenceFactId' ? null : '');
     }
@@ -155,7 +232,11 @@ function replay(baseline, revisions, floor = Infinity, project = null) {
         }
         if (patch.note != null) noteField = rev.evidence ? (patch.stance ? 'stance' : 'trust') : null;
         const prevKeys = state.keyFactIds;
+        const prevKind = state.kind;
         Object.assign(state, patch);
+        if (patch.kind && prevKind && !manual(rev) && !rev.remove) {
+            state.kind = mergeRelationKind(prevKind, patch.kind);
+        }
         if (Array.isArray(patch.keyFactIds)) {
             state.keyFactIds = (manual(rev) || rev.remove) ? [...patch.keyFactIds] : mergeFactIds(prevKeys, patch.keyFactIds);
         } else {

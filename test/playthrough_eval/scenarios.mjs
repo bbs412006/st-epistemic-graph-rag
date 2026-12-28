@@ -380,12 +380,19 @@ export function createPlaythroughBenchmark() {
             { npcId: cast.gu, floor: 61, query: '接下来我们打算做什么？', expectCommitmentId: 'cmt_find_father', expectWoken: false }
         ],
         stateConsistencyChecks: [
-            // At floor 60, Shen's prompt profile MUST contain inherent appearance + current outfit + role + office + healed arm + current location, NEVER old injured arm or forbidden 总督
+            // At floor 18 (within 6-floor recovery grace window after floor 14), healed arm is still shown for continuity
+            {
+                npcId: cast.shen,
+                floor: 18,
+                mustContain: ['天生银发、灰瞳', '白衬衫、黑色长裙', '船匠', '船厂主任', '左臂已痊愈'],
+                mustNotContain: ['总督', '左臂受伤']
+            },
+            // At floor 60 (46 floors after healing & 56 floors after floor-4 mood), healed arm & stale mood cleanly retire from prompt
             {
                 npcId: cast.shen,
                 floor: 60,
-                mustContain: ['天生银发、灰瞳', '白衬衫、黑色长裙', '船匠', '船厂主任', '左臂已痊愈', '北港议事厅外院'],
-                mustNotContain: ['总督', '左臂受伤']
+                mustContain: ['天生银发、灰瞳', '白衬衫、黑色长裙', '船匠', '船厂主任', '北港议事厅外院'],
+                mustNotContain: ['总督', '左臂受伤', '左臂已痊愈', '紧张戒备']
             },
             // At floor 5 (historical replay), Shen MUST still show 左臂受伤 and NOT 左臂已痊愈
             {

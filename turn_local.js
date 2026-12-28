@@ -3,6 +3,8 @@ import { npcGrantVerifier } from './npc_evidence.js';
 import { knowledgeStatus } from './knowledge_view.js';
 import { listNpcThreads, normalizeNarrative } from './narrative_threads.js';
 import { containsLabel } from './recall_paths.js';
+import { effectiveProfileProjection } from './character_sheet.js';
+import { isDisguise } from './character_identity.js';
 
 const list = value => Array.isArray(value) ? value : [];
 const text = value => typeof value === 'string' ? value.trim() : '';
@@ -300,4 +302,53 @@ export function turnContinuityHint(graph, {
         if (used.size === 6) break;
     }
     return hint;
+}
+
+// Compact dynamic-state anchor (~20-45 chars/person, max 4 characters) so the
+// extractor recognizes incremental updates (outfit swap, healed injury,
+// resignation, consumed item, relocation) without extra API calls or leaking
+// privateTraits. Inventory items are included ONLY in post-turn extractors.
+export function buildDynamicStateAnchors(graph, {
+    floor, prose = '', candidateIds = [], includeItems = false, maxCharacters = 4
+} = {}) {
+    if (!graph?.npcs?.size || !Number.isSafeInteger(floor) || floor < 1) return '';
+    const atFloor = floor - 1;
+    const focus = text(prose).toLowerCase();
+    const seen = new Set();
+    const ordered = [];
+    const consider = raw => {
+        const id = graph.resolveNpcId?.(raw) || raw;
+        if (!id || seen.has(id) || !graph.npcs.has(id) || graph.findExcludedNpc?.(id) ||
+            graph.isNpcArchived?.(id) || isDisguise(id)) return;
+        seen.add(id);
+        ordered.push(id);
+    };
+    for (const raw of list(candidateIds)) consider(raw);
+    if (focus) {
+        for (const [id, npc] of graph.npcs) {
+            if (ordered.length >= maxCharacters * 2) break;
+            if (seen.has(id) || graph.findExcludedNpc?.(id) || graph.isNpcArchived?.(id) || isDisguise(id)) continue;
+            const labels = [npc.name || id, ...(graph.getUniqueAliasesForNpc?.(id) || [])].filter(Boolean);
+            if (labels.some(l => l.length >= 2 && containsLabel(focus, l.toLowerCase()))) consider(id);
+        }
+    }
+    const lines = [];
+    for (const id of ordered) {
+        if (lines.length >= maxCharacters) break;
+        const proj = effectiveProfileProjection(graph, id, atFloor);
+        const parts = [];
+        if (proj.outfit) parts.push('穿戴=' + proj.outfit.slice(0, 18));
+        if (proj.office) parts.push('职务=' + proj.office.slice(0, 16));
+        if (proj.health) parts.push('伤势=' + proj.health.slice(0, 18));
+        if (proj.status) parts.push('处境=' + proj.status.slice(0, 14));
+        if (includeItems) {
+            const held = (proj.continuity?.dynamic?.heldItems || []).filter(it => it.held).map(it => it.name).slice(0, 3);
+            if (held.length) parts.push('持有=' + held.join('、').slice(0, 20));
+        }
+        if (!parts.length) continue;
+        const name = graph.npcs.get(id)?.name || id;
+        lines.push(`- ${name}：${parts.join('｜')}`);
+    }
+    if (!lines.length) return '';
+    return `在场/相关角色上楼现状（仅用于对照识别换装/痊愈/卸任/物品消耗等增量变更，勿当作本轮新事实重复写入）：\n${lines.join('\n')}`;
 }

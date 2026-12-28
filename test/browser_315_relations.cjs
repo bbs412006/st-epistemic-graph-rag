@@ -127,7 +127,14 @@ async function verify(browser, width) {
         await graphBox.locator('[data-rc="edit"][data-from="萧既白"][data-to="洛玉衡"]').click();
         const editor = root.locator('[data-state="relationEditor"]');
         await editor.waitFor({ state: 'visible' });
-        await editor.locator('[data-rel-field="kind"]').fill('故人');
+        await editor.locator('[data-rel="kindPicker"] > summary').click();
+        await editor.locator('[data-action="relKindGroup"][data-group-id="past"]').click();
+        await editor.locator('[data-action="pickRelKind"][data-kind="故人"]').click();
+        await editor.locator('[data-action="relKindGroup"][data-group-id="romance"]').click();
+        await editor.locator('[data-action="pickRelKind"][data-kind="暗恋"]').click();
+        assert.equal(await editor.locator('[data-rel-field="kind"]').inputValue(), '故人·暗恋');
+        await editor.locator('[data-action="pickRelKind"][data-kind="暗恋"]').click();
+        assert.equal(await editor.locator('[data-rel-field="kind"]').inputValue(), '故人');
         await editor.locator('[data-rel-field="polarity"]').selectOption('positive');
         await editor.locator('[data-rel-field="stance"]').fill('暗自回护');
         await editor.locator('[data-rel-field="note"]').fill('念及昔日情分');

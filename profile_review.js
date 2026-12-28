@@ -26,7 +26,7 @@ const limit=360;
 const maxSamples=10;
 const skipName=(g,id)=>!id || g.isNpcArchived(id) || g.findExcludedNpc(id) ||
     isDisguise(id) || isGenericTitleAlias(id);
-const missing=p=>PROFILE_FIELDS.filter(k=>!p[k] && !p.protectedFields.includes(k));
+const missing=p=>PROFILE_FIELDS.filter(k=>!p[k] && !(p.manualFields?.includes(k)));
 
 // Collect a bounded set of whole sentences, not excerpts cropped through
 // a negative prefix, a quotation or a change of speaker.
@@ -147,7 +147,7 @@ export function profileCandidates(graph,ctx,read) {
 
 function signature(graph,person,route) {
     const p=graph.getNpcProfile(person.id);
-    return floorStamp({mes:JSON.stringify([1,route,person.name,person.basis,p.protectedFields,PROFILE_FIELDS.map(k=>p[k])])});
+    return floorStamp({mes:JSON.stringify([1,route,person.name,person.basis,p.manualFields || [],PROFILE_FIELDS.map(k=>p[k])])});
 }
 
 export function profileReviewPlan(graph,person,settings,route) {
@@ -256,7 +256,7 @@ export function applyProfileReview(graph,packet,entries,route) {
                 !includesQuote(row.quote,value) || (['status','items','health'].includes(k) && s.kind!=='story') ||
                 (labeled.length && !labeled.includes(k)) ||
                 (['identity','affiliation','items','health'].includes(k) && !hints[k].test(line)) ||
-                (k==='items' && /交给|归还|交还|交出|遗失|丢失|转交|卖给|借给|别人的|他人的/u.test(line)) ||
+                (k==='items' && /交给|归还|交还|交出|遗失|丢失|转交|卖给|借给|喝下|服下|用完|烧毁|撕毁|砸碎|扔掉|丢弃|被夺走|被没收|别人的|他人的/u.test(line)) ||
                 PROFILE_FIELDS.some(f=>f!==k && (existing[f]===value || choices.get(f)?.value===value)) ||
                 (k!=='privateTraits' && (s.privateOnly || hidden.test(line))) ||
                 (k==='privateTraits' && !hidden.test(line)) ||
@@ -271,8 +271,11 @@ export function applyProfileReview(graph,packet,entries,route) {
         const p=graph.getNpcProfile(plan.id);
         const changed=new Set();
         for(const {key,s,value,quote} of [...choices.values()].sort((a,b)=>a.s.floor-b.s.floor)) {
-            if (p[key] || p.protectedFields.includes(key)) continue;
             const source=s.kind==='story'?'story':'lorebook';
+            const manualFloor = p.manualFloors?.[key];
+            if (p[key]) continue;
+            if (source === 'lorebook' && p.manualFields?.includes(key)) continue;
+            if (source === 'story' && Number.isInteger(manualFloor) && s.floor <= manualFloor) continue;
             const result=graph.updateNpcProfile(plan.id,{[key]:value},{source,onlyEmpty:!changed.has(key),
                 floor:s.floor,originEvent:s.originEvent,allowAbilities:false,
                 ...(source==='story' && {proofs:{[key]:{quote}}})});

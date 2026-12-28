@@ -221,7 +221,8 @@ test('便携备份同一条修订中只有自动占位标题失效，手改、�
     await importGraphJson(JSON.stringify(file),copy);
     const current=copy.getNpcProfile(npc);
     assert.deepEqual(fields(current),['手改职业','','']);
-    assert.ok(current.protectedFields.includes('appearance'));
+    assert.ok(current.manualFields.includes('appearance'));
+    assert.deepEqual(current.protectedFields,[]);
     assert.doesNotMatch(JSON.stringify(copy.getStructuredNpcProfile(npc)),/核心性格|签收/);
     assert.deepEqual(copy.getNpcActivity(npc),[]);
     copy.rollbackFloor(2);

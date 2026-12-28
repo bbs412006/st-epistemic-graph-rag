@@ -72,8 +72,8 @@ test('空世界书晚到、已匹配条目改版与手动清空均有明确结�
     entries[0].content='沈星\n职业：调度员';
     await h.receive(inline('沈星走进屋里。'));
     assert.equal(profile().role,'');
-    assert.ok(profile().protectedFields.includes('role'));
-    await h.ui.allowProfileUpdate(name,'role');
+    assert.ok(profile().manualFields.includes('role'));
+    assert.deepEqual(profile().protectedFields,[]);
     await h.receive(inline('沈星接任了新职务。',{profilePatches:[{npc:name,role:'新职务'}]}));
     assert.equal(profile().role,'新职务');
     assert.equal(h.calls.length,0);
@@ -95,15 +95,20 @@ test('没有档案补丁也能更新痊愈状态，否定、回忆和假引文�
     assert.equal(p().health,'右臂骨折');
 });
 
-test('迟到变更按剧情顺序重算，手工字段受保护，恢复自动更新不覆盖其他字段',()=>{
+test('迟到变更按剧情顺序重算，手改保护同楼及之前基准且不锁死后续剧情',()=>{
     const g=new Graph();
     const update=(floor,status,source='story')=>g.updateNpcProfile(name,{status},{source,floor});
     update(8,'痊愈');update(6,'骨折');update(2,'登船');
     assert.equal(g.getNpcProfileAtFloor(name,1).status,'');
     assert.equal(g.getNpcProfileAtFloor(name,7).status,'骨折');
     assert.equal(g.getNpcProfile(name).status,'痊愈');
-    update(9,'已下船','manual');update(10,'在船上');
+    update(9,'已下船','manual');
+    update(7,'旧楼误抽');
+    assert.equal(g.getNpcProfileAtFloor(name,9).status,'已下船');
+    update(10,'在船上');
     const copy=new Graph();copy.deserialize(g.serialize());
+    assert.equal(copy.getNpcProfile(name).status,'在船上');
+    copy.rollbackProfileAtFloor(10);
     assert.equal(copy.getNpcProfile(name).status,'已下船');
     copy.rollbackProfileAtFloor(9);
     assert.equal(copy.getNpcProfile(name).status,'痊愈');

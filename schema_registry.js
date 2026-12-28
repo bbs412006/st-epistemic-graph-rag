@@ -141,7 +141,7 @@ export function renderPipelineSchema(pipeline, { allowBeliefs = false, includeQu
         grants: [grantSample],
     };
     if (!compact && pipeline !== 'inlineLight') {
-        item.profilePatches = [{ npc: '真名', role: '', appearance: '', status: '', publicTraits: '', privateTraits: '', quote: '原句' }];
+        item.profilePatches = [{ npc: '真名', identity: '', affiliation: '', role: '', appearance: '', status: '', publicTraits: '', privateTraits: '', quote: '原句' }];
         item.relations = [{ from: 'A', to: 'B', kind: '', stance: '', polarity: RELATION_POLARITIES.join('|'), trust: '', note: '', evidence: '', factId: 'a' }];
         item.commitments = [{ action: COMMITMENT_ACTIONS.join('|'), id: '', content: '', knowers: [], withNpcs: [], quote: '', factId: 'a' }];
         if (allowBeliefs && (pipeline === 'inline' || pipeline === 'silent')) {

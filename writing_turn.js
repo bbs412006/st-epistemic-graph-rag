@@ -20,7 +20,7 @@ import { eventSource, event_types, extension_prompt_types, setExtensionPrompt } 
 import { filterOutgoingArchive } from './request_delivery.js';
 import { describeAssistantStoryBody } from './story_filter.js';
 import { floorStamp, rowData } from './floor_source.js';
-import { turnContinuityHint } from './turn_local.js';
+import { turnContinuityHint, buildDynamicStateAnchors } from './turn_local.js';
 import { realtimeEventAt } from './turn_identity.js';
 import { buildConnectionPaused } from './task_recovery.js';
 import { characterRules, characterRoster } from './character_contract.js';
@@ -184,6 +184,16 @@ function _wtComposeBuildRulesAndConsolidation({
             contextNpcs:sceneAudience, factIds:activeFacts.map(row => row.factId),
             autoCommitments:s.autoCommitments !== false, outRows:buildRows, promiseFacts
         });
+        const stateAnchorAudience = isSceneMode
+            ? (sceneAudience || []).filter(Boolean)
+            : (resolvedNpc && graph.npcs.has(resolvedNpc) ? [resolvedNpc] : []);
+        const dynamicStateAnchor = stateAnchorAudience.length && typeof buildDynamicStateAnchors === 'function'
+            ? buildDynamicStateAnchors(graph, {
+                floor: targetFloor,
+                candidateIds: stateAnchorAudience,
+                includeItems: false
+            })
+            : '';
 
         let consolidatePrompt = '';
         if (s.inlineConsolidateEnabled !== false && !replacing && typeof graph.findPendingConsolidationGroups === 'function') {
@@ -237,7 +247,7 @@ function _wtComposeBuildRulesAndConsolidation({
                 compactLines.push(`- "${activeNpc}" 是卡名，禁止写入 present/grants。`);
             }
             compactLines.push(characterRules({allowBeliefs:s.recallV2?.theoryOfMind!==false}));
-            compactLines.push('- 伤势痊愈、职务或物品位置变化用 facts[].state 沿用实体和字段，填新值及 supersedesFactId。profilePatches 填首次明确或有变化的身份、外貌、处境、性格，附具名 quote 原句，值摘原词，未知略。逐人核对亲历、接收和目击，确知者各给 grants，旁人不知情勿合写。回忆、传言、假设勿改现状。');
+            compactLines.push('- 伤势变化/痊愈、职务任免、物品易手/消耗或跨地离场用 facts[].state 沿用实体和字段，填新值及 supersedesFactId。profilePatches 填首次明确或增量变化的身份、势力、职业职务、外貌穿戴、处境情绪、性格，附具名 quote 原句，值摘原词，未知略。逐人核对亲历、接收和目击，确知者各给 grants，旁人不知情勿合写。回忆、传言、假设勿改现状。');
             if (protagonistName) compactLines.push(`- 主角「${protagonistName}」（可用真名或 user）与其他角色同等建图与授权，持久变化写 profilePatches / facts[].state 并附 quote，主角主动关系据正文或用户原话。`);
             if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}（若出现稳定公开昵称可在可选字段 aliases:{"真名":["昵称"]} 中记录，勿填大叔/老板/先生等通用称谓）。`);
             if (hasArchivedNpcs) compactLines.push('- 非必要勿输出花名册；已移入背景的角色除非本轮明确重新登场，否则不要写入 present/grants。');
@@ -248,6 +258,7 @@ function _wtComposeBuildRulesAndConsolidation({
                 compactLines.push(`- 正文范围：${describeAssistantStoryBody(filter)}`);
             }
             if (continuity) compactLines.push(continuity);
+            if (dynamicStateAnchor) compactLines.push(dynamicStateAnchor);
             injectedBuildText = compactLines.join('\n') + consolidatePrompt;
             setExtensionPrompt(BUILD_PROMPT_TAG, injectedBuildText, extension_prompt_types.IN_CHAT, 1, false, ROLE_USER);
         } else {
@@ -271,6 +282,7 @@ function _wtComposeBuildRulesAndConsolidation({
             }
             if (excludedNames.length) extraConstraints.push(`- 排除记录名单（勿建档或授权记忆，物理在场与动作可记）：${excludedNames.join('、')}`);
             if (continuity) extraConstraints.push(continuity);
+            if (dynamicStateAnchor && !hybridLight) extraConstraints.push(dynamicStateAnchor);
             if (taPresence.live) {
                 extraConstraints.push(
                     `- 三红 Slot 8：将唯一闭合的 <ta_graph_delta>...</ta_graph_delta> 放在 </ta_record>/</ta_choices>/<UpdateVariable>/<!-- <tableEdit> --> 之后的 Slot 8；<ta_npc_inner>/<ta_inner> 仅可授给本人。`

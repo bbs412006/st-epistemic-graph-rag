@@ -518,7 +518,7 @@ export function mergePersonas(graph, data) {
             const field = c.field;
             if (!['identity', 'role', 'affiliation', 'appearance', 'health', 'status', 'items'].includes(field)) continue;
             const prof = graph.getNpcProfile(c.id);
-            if (prof.protectedFields?.includes(field)) continue;
+            if ((prof.manualFloors?.[field] ?? -Infinity) >= f.messageId) continue;
             if (c.ended) continue;
             graph.updateNpcProfile(c.id, { [field]: c.value }, {
                 floor: f.messageId,

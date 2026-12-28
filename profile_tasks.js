@@ -508,7 +508,7 @@ export function applyLocalLoreToNpc(targetGraph, ctx, npcId, entries, {
     const patch = {};
     const existingVals = LORE_PROFILE_FIELDS.map(k => p[k]).filter(Boolean);
     for (const k of ['role', 'identity', 'affiliation', 'appearance', 'publicTraits']) {
-        if (!extracted[k] || p.protectedFields.includes(k)) continue;
+        if (!extracted[k] || p.manualFields?.includes(k)) continue;
         if (p[k]) continue;
         if (existingVals.includes(extracted[k]) || Object.values(patch).includes(extracted[k])) continue;
         patch[k] = extracted[k];

@@ -8,6 +8,34 @@ import { sheetEvidence, injuryPart, effectiveProfileProjection } from './charact
 import { repairStateLinks, uncertainRoleEvidence, sheetSlot } from './role_engine.js';
 
 
+function latestManualFloor(prof, key, maxFloor = Infinity) {
+    if (!prof || prof.allowUpdates?.includes(key)) return null;
+    let best = prof.baselineSources?.[key] === 'manual' ? -1 : null;
+    for (const rev of prof.revisions || []) {
+        if (rev.floor > maxFloor) continue;
+        if (rev.source === 'manual' && (hasOwn(rev.prev, key) || hasOwn(rev.next, key))) {
+            best = best === null ? rev.floor : Math.max(best, rev.floor);
+        }
+    }
+    return best;
+}
+
+function manualBaselineFields(prof, revs) {
+    if (!prof) return [];
+    const list = Array.isArray(revs) ? revs : (prof.revisions || []);
+    return PROFILE_FIELDS.filter(key => !prof.allowUpdates?.includes(key) &&
+        (list.findLast(rev => hasOwn(rev.next, key) || hasOwn(rev.prev, key))?.source || prof.baselineSources?.[key]) === 'manual');
+}
+
+function manualFloorMap(prof, maxFloor = Infinity) {
+    const out = {};
+    for (const key of PROFILE_FIELDS) {
+        const fl = latestManualFloor(prof, key, maxFloor);
+        if (fl !== null) out[key] = fl;
+    }
+    return out;
+}
+
 export function getNpcProfile(graph, npcId) {
     const resolved = graph.npcs.has(npcId) ? npcId : graph.resolveNpcId(npcId);
     const npc = resolved ? graph.npcs.get(resolved) : null;
@@ -17,8 +45,9 @@ export function getNpcProfile(graph, npcId) {
         ...Object.fromEntries(PROFILE_FIELDS.map(key=>[key,sanitizeProfileText(p?.[key])])),
         loreSeeded: Boolean(p?.loreSeeded),
         loreStatus:p?.loreStatus || (p?.loreEntryHash ? 'ready':'waiting'),
-        protectedFields:PROFILE_FIELDS.filter(key=> !p?.allowUpdates?.includes(key) &&
-            (p?.revisions?.findLast(rev=>hasOwn(rev.next,key)||hasOwn(rev.prev,key))?.source || p?.baselineSources?.[key])==='manual'),
+        protectedFields: [],
+        manualFields: manualBaselineFields(p, p?.revisions),
+        manualFloors: manualFloorMap(p, Infinity),
         loreEntryHash: typeof p?.loreEntryHash === 'string' ? p.loreEntryHash : '',
         updatedAtMsg: Number.isInteger(p?.updatedAtMsg) ? p.updatedAtMsg : null,
         source: typeof p?.source === 'string' ? p.source : '',
@@ -70,9 +99,9 @@ export function getNpcProfileAtFloor(graph, npcId, maxFloor = Infinity) {
     return {
         ...graph.getNpcProfile(resolved),
         ...values,
-        protectedFields:PROFILE_FIELDS.filter(key=>!prof.allowUpdates?.includes(key) &&
-            (surviving.findLast(rev=>hasOwn(rev.next,key)||hasOwn(rev.prev,key))?.source ||
-                prof.baselineSources?.[key])==='manual'),
+        protectedFields: [],
+        manualFields: manualBaselineFields(prof, surviving),
+        manualFloors: manualFloorMap(prof, maxFloor),
         source: surviving.at(-1)?.source || '',
         updatedAtMsg: surviving.at(-1)?.floor ?? null,
         revisionCount: surviving.length
@@ -164,7 +193,9 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
             const oldVal = sanitizeProfileText(earlier ? earlier[key] : prof[key]);
             const originAtFloor=prof.revisions.findLast(rev=>(!late||rev.floor<=floor) &&
                 (hasOwn(rev.prev,key)||hasOwn(rev.next,key)))?.source || prof.baselineSources?.[key];
-            if (source==='story' && originAtFloor==='manual' && !prof.allowUpdates?.includes(key)) {
+            const manualFloor = latestManualFloor(prof, key);
+            if (source==='story' && manualFloor !== null &&
+                (!Number.isInteger(floor) || floor <= manualFloor)) {
                 preservedFields.push(key);
                 continue;
             }
@@ -411,23 +442,29 @@ export function projectProfileChanges(graph, facts, floor, prose, explicit = [],
             const prior=graph.getNpcProfileHistory(id).changes.find(r=>r.key==='role' && r.floor<=floor &&
                 r.value!==current && sheetSlot('role',r.value,r.quote)==='role');
             set('role',prior?.value||null);
-        } else if (attr && claim.value.length<=100 && (claim.field!=='health' || !claim.detail)) {
+        } else if (attr && !claim?.ended && !claim?.removed && claim.value.length<=100 && (claim.field!=='health' || !claim.detail)) {
             set(attr,claim.value);
         }
         const labelAt=subjectLabel==='你' ? literal.search(/你(?!们)/u) : literal.indexOf(subjectLabel);
         const after=labelAt>=0 ? literal.slice(labelAt+subjectLabel.length) : '';
-        const injury=after.match(/^(?:的)?((?:左|右)?(?:手臂|小臂|肩膀|大腿|小腿|手腕|手掌|脚踝|臂|肩|腿|膝|手|脚|腕|肘|眼|耳|伤口|伤势))(?:的)?(?:骨折|伤口|伤势)?(?:现已|已经|终于|完全|彻底|已|基本|都){0,3}(痊愈|康复|愈合|骨折|扭伤|受伤|脱臼)(?:了)?[。！,， ]?$/u);
-        if (injury && (!fact.state || claim?.id===id) && !/未|没|不|基本/.test(after)) {
-            const [,part,change]=injury;
+        const injury=after.match(/^(?:的)?((?:左|右)?(?:手臂|大臂|小臂|肩膀|大腿|小腿|手腕|手掌|脚踝|肋骨|锁骨|后背|腹部|腰部|胸口|额头|头部|颈部|脖颈|踝|臂|肩|腿|膝|手|脚|腕|肘|眼|耳|胸|背|腹|腰|头|颈|伤口|伤势))(?:的)?(?:骨折|伤口|伤势|毒伤|外伤|内伤)?(?:现已|已经|终于|完全|彻底|已|正在|仍在|都){0,3}(痊愈|康复|愈合|消肿|结痂|退烧|解毒|骨折|扭伤|受伤|脱臼|中刀|中枪|中箭|划伤|割伤|刺伤|擦伤|挫伤|拉伤|烧伤|烫伤|重伤|轻伤|负伤|出血|流血|中毒|发烧|高烧|缠着绷带|包扎|缝合|好转|恢复中)(?:了)?[。！,， ]?$/u);
+        const holisticHealth=!injury && after.match(/^(?:现已|已经|终于|完全|彻底|已|正在|突然)?(中毒|解毒|发烧|高烧|退烧|重伤|轻伤|负伤|内伤|痊愈|康复)(?:了)?[。！,， ]?$/u);
+        if ((injury || holisticHealth) && (!fact.state || claim?.id===id) && !/未|没|不|基本|险些|差点|似乎|可能/.test(after)) {
+            const part=injury ? injury[1] : '';
+            const change=injury ? injury[2] : holisticHealth[1];
             const profile=graph.getNpcProfileAtFloor(id,floor);
             // Migrate only recognized, automatic injury phrases when an
             // old save first gets a new injury. Preserve the raw old revision.
-            const previous=profile.protectedFields.includes('status') ? '' :
+            const previous=(profile.manualFloors?.status ?? -Infinity) >= floor ? '' :
                 profile.status.split(/[；;]/u).filter(injuryPart).join('；');
             const old=patch.health || profile.health || previous;
-            const next=part+(/痊愈|康复|愈合/.test(change)?'已':'')+change;
+            const healed=/痊愈|康复|愈合|退烧|解毒|消肿/.test(change);
+            const next=part + (healed && !change.startsWith('已') ? '已' : '') + change;
             const items=old.split(/[；;，,]/u).map(v=>v.trim()).filter(Boolean);
-            const n=items.findIndex(x=>x.startsWith(part) && /骨折|扭伤|受伤|脱臼|痊愈|康复|愈合/.test(x));
+            const healthStateRe=/骨折|扭伤|受伤|脱臼|中刀|中枪|中箭|划伤|割伤|刺伤|擦伤|挫伤|拉伤|烧伤|烫伤|重伤|轻伤|负伤|内伤|出血|流血|中毒|解毒|发烧|高烧|退烧|缠着绷带|包扎|缝合|好转|恢复中|痊愈|康复|愈合|消肿|结痂/;
+            const n=part
+                ? items.findIndex(x=>x.startsWith(part) && healthStateRe.test(x))
+                : items.findIndex(x=>/(中毒|解毒)/.test(change) ? /中毒|解毒/.test(x) : /(发烧|高烧|退烧)/.test(change) ? /发烧|高烧|退烧/.test(x) : x===next);
             if (n>=0) items[n]=next;
             else items.push(next);
             if (items.join('；').length<=160) set('health',items.join('；'));

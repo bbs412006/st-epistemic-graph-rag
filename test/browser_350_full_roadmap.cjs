@@ -51,15 +51,23 @@ async function verify(browser, width) {
             }, { source: 'lorebook', floor: 0, recordRevision: true });
             g.updateNpcProfile('沈星', {
                 appearance: '白衬衫、黑色长裙',
-                role: '船厂主任',
-                status: '紧张戒备'
+                role: '船厂主任'
             }, {
                 source: 'story',
                 floor: 2,
                 recordRevision: true,
                 proofs: {
                     appearance: { quote: '沈星换上了白衬衫、黑色长裙。' },
-                    role: { quote: '沈星正式接任船厂主任。' },
+                    role: { quote: '沈星正式接任船厂主任。' }
+                }
+            });
+            g.updateNpcProfile('沈星', {
+                status: '紧张戒备'
+            }, {
+                source: 'story',
+                floor: 20,
+                recordRevision: true,
+                proofs: {
                     status: { quote: '沈星当下情绪紧张戒备。' }
                 }
             });

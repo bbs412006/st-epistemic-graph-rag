@@ -681,7 +681,8 @@ async function scenario(browser, width) {
         await page.waitForFunction(() => story.g.getNpcProfile(story.u).role === '渡口代理站长');
         assert.equal(await profileCard.locator('[data-profile-field="role"]').inputValue(), '渡口代理站长');
         assert.match(await profileCard.locator(wb('profileContinuity')).innerText(), /渡口代理站长/);
-        assert.match(await profileCard.locator(wb('profileLocks')).innerText(), /职业/);
+        assert.match(await profileCard.locator(wb('profileContinuity')).innerText(), /手改/);
+        assert.equal(await profileCard.locator(wb('profileLocks')).isHidden(), true);
         await check('profile');
 
         await tab('matrix');

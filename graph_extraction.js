@@ -8,7 +8,7 @@ import { extractJsonPayload } from './model_json.js';
 import { findQuoteSpan, includesQuote } from './quote_match.js';
 import { floorStamp, isReadableChatRow, rowData } from './floor_source.js';
 import { mergeTurnResponses, splitTurnSources } from './turn_chunks.js';
-import { repairTurnReferences, turnContinuityHint } from './turn_local.js';
+import { repairTurnReferences, turnContinuityHint, buildDynamicStateAnchors } from './turn_local.js';
 import { reviewTurn } from './turn_review.js';
 import { reconcileRejectedPairs } from './floor_evidence.js';
 import { applyVerifiedAddressForms } from './relation_evidence.js';
@@ -299,14 +299,20 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
         const systemPrompt = buildBackfillSystemPrompt(rules.join('\n'), {
             mode:settings.summaryApi?.mode || 'tavern',customSystemPrefix:settings.summaryApi?.customSystemPrefix || ''
         });
+        const observedPrev = resolveLatestObservedPresence(ctx.chat, floor - 1);
         const hint = part.assistantText && turnContinuityHint(graph, {
             floor,prose:part.assistantText,activeNpc:resolvedNpc,isSceneMode,
-            contextNpcs:resolveLatestObservedPresence(ctx.chat, floor - 1),autoCommitments:settings.autoCommitments !== false
+            contextNpcs:observedPrev,autoCommitments:settings.autoCommitments !== false
+        });
+        const stateAnchors = part.assistantText && !gaps.length && typeof buildDynamicStateAnchors === 'function' && buildDynamicStateAnchors(graph, {
+            floor, prose: part.assistantText,
+            candidateIds: [resolvedNpc, ...observedPrev].filter(Boolean),
+            includeItems: true
         });
         if (hint) for (const m of hint.matchAll(/^\["(?:旧事实|已知状态|未结线索)","(f\d+)"/gm)) knownFactIds.add(m[1]);
         const context = part.assistantText && spoken.size && part.assistantStart === 0
             ? '上条输入较早的直接引语，仅供指代对照，不作为事实或知情依据。' + JSON.stringify([...spoken]) : '';
-        const prompt = [msgs[1].content, context, refs.length && '待核实的缺项（编号仅供对应）'+JSON.stringify(refs), hint,
+        const prompt = [msgs[1].content, context, refs.length && '待核实的缺项（编号仅供对应）'+JSON.stringify(refs), hint, stateAnchors,
             settings.autoCommitments !== false && graph.commitments?.size && part.assistantText &&
                 backfillTrackingHint(graph,[{text:part.assistantText,refs:[[floor]]}])].filter(Boolean).join('\n');
         const timeoutMs = Math.min(90000,left);
@@ -1086,18 +1092,18 @@ function graphRulesText(presetCalendar, allowBeliefs = true, { hybridLight = fal
  "facts":[{"id":"fact_<n>","category":"decision|reveal|transfer|state|relation|plot","storyTime":"","content":"客观原子事实","entities":[],"keywords":[],"isSecret":false,"core":false,"supersedesFactId":null,"importance":"normal","focalEntities":[],"secondaryEntities":[],"narrative":{"key":"线索键或旧短号","status":"open|progress|partial|resolved","importance":1},"state":{"entity":"","field":"condition|owner|relationship|location|other","value":""}}],
  "grants":[{"npcId":"角色真名","factId":"fact_<n>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","quote":"含角色名的正文逐字原句"}],
  "aliases":{"真名":["稳定专属昵称"]},
- "profilePatches":[{"npc":"角色真名","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quote":"具名原句"}],
- "relations":[{"from":"角色真名","to":"目标真名","kind":"师徒/仇敌/盟友等","stance":"当下态度","polarity":"positive|neutral|tense|hostile","trust":"","note":"一句话心结","evidence":"具名原句","factId":"fact_<n>"}],
+ "profilePatches":[{"npc":"角色真名","identity":"","affiliation":"","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quote":"具名原句"}],
+ "relations":[{"from":"角色真名","to":"目标真名","kind":"师徒/同窗/同事/恋人/暗恋/盟友/共犯/交易对象/仇敌等","stance":"当下态度","polarity":"positive|neutral|tense|hostile","trust":"","note":"一句话心结","evidence":"具名原句","factId":"fact_<n>"}],
  "commitments":[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":[],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","factId":"fact_<n>","quote":"精确原句"}]${beliefsField},
  "noNewFacts":false}
 </ta_graph_delta>
 
 规则：
-1. 分类白名单与粒度：只记影响后续剧情的关键事件，category 须取 decision(决策/约定)/reveal(秘密/旧账揭露)/transfer(物品/地点易手)/state(伤势/身份/状态变化)/relation(关系转折)/plot(关键推进)；其余景物/调情/斗嘴/逐帧动作略过，同场合 1 条（常规 0~2 条，无进展附 "noNewFacts":true,"facts":[],"grants":[]）。持续公共变化的 facts[].content 照录正文完整原句；幕后可无知情人。${timeRule} isSecret:true 仅限刻意隐瞒，当场公开填 false；core 仅关系持久转折(0~1条)；location 仅当前物理场景。替旧填 supersedesFactId。
-2. 在场与名册：无新事实仍填准 present、earlierPresent 与 userPresent；单纯离场只更新名单。trackedNpcs 收录重要具名/常驻角色，无名路人不建档，禁编姓名；aliases 禁填大叔/老板/先生等泛称。
-3. 强制授权与红线：facts 非空时严禁把 grants 留空——每条在场事实须为全部在场当事人（主动方、被动方/主角、目击者）各写 grant（勿只写一人）；npcId 用真名（禁拼音）；quote 摘含角色名逐字原句；present 不自动授权。玩家未说出口的心理活动/计划/回忆 0% 可见，禁写入或授权。排除否定/假设/睡眠/离场，复核至末句。远程通讯 ACTOR 加 "remote":true。HEARSAY/RUMOR_FALSE 填 sourceNpc 与所闻原话 distortedContent；隐蔽(subtle)/能力(requiresAbilities)填 noticedCue；INFERRED 填 basisFactIds 与 distortedContent（普通 ACTOR/WITNESS 勿填）。幕后传播用 <graph_op>{"type":"TELL","from":"","to":"","factId":"f1","text":"","isFalseRumor":false}</graph_op>。
-4. 检索与动态字段：${factRankingRule} narrative 仅用于明确伏笔或进展（沿用旧短号作 key）；state 仅记持久变化（物品/伤势/职务，勿记走动），同 entity/field 填 supersedesFactId。profilePatches 记首次明确或变化的身份/外貌/处境/性格（附具名 quote，禁编能力）。commitments 仅记已成立约定或实质变动（沿用原号不带 #，提议/重提/到期不算履约，履约原句须含执行者/物件/接收者，inform 仅转告进展）。
-5. 主角同等建图：主角${protagonistLabel}（真名或 "user"）与其他角色同等记录 present/earlierPresent/trackedNpcs/grants/profilePatches/commitments/relations；持久变化写 profilePatches/state 附 quote；主角主动 relations 据正文或玩家表态附 evidence 原句。
+1. 分类白名单与粒度：只记关键事件，category 取 decision(决策/约定)/reveal(秘密/旧账)/transfer(物品/地点易手)/state(伤势/身份/状态)/relation(关系转折)/plot(关键推进)；景物/调情/斗嘴/逐帧动作略过，同场合 1 条（0~2 条，无进展附 "noNewFacts":true,"facts":[],"grants":[]）。持续公共变化的 facts[].content 照录正文完整原句；幕后可无知情人。${timeRule} isSecret:true 仅限刻意隐瞒，当场公开填 false；core 仅关系持久转折(0~1条)；location 仅当前物理场景。替旧填 supersedesFactId。
+2. 在场与名册：无新事实仍填准 present、earlierPresent 与 userPresent；单纯离场只更新名单。trackedNpcs 收录具名/常驻角色，路人不建档，禁编姓名；aliases 禁填大叔/老板/先生等泛称。
+3. 强制授权与红线：facts 非空严禁把 grants 留空——每条在场事实须为全部在场当事人（主动方、被动方/主角、目击者）各写 grant；npcId 用真名（禁拼音）；quote 摘含角色名原句；present 不自动授权。玩家未说出口的心理活动/计划/回忆 0% 可见，禁写入或授权。排除否定/假设/睡眠/离场，复核至末句。远程通讯 ACTOR 加 "remote":true。HEARSAY/RUMOR_FALSE 填 sourceNpc 与所闻原话 distortedContent；隐蔽(subtle)/能力(requiresAbilities)填 noticedCue；INFERRED 填 basisFactIds 与 distortedContent（普通 ACTOR/WITNESS 勿填）。幕后传播用 <graph_op>{"type":"TELL","from":"","to":"","factId":"f1","text":"","isFalseRumor":false}</graph_op>。
+4. 检索与动态字段：${factRankingRule} narrative 仅记明确伏笔进展（沿用旧短号作 key）；state 记持久变化（物品易手/消耗、伤势/痊愈、职务任免、跨地去向，勿记室内走动），替旧填 supersedesFactId。profilePatches 记首次明确或增量变化的身份/势力/职业职务/外貌穿戴/处境情绪/性格（附 quote，禁编能力）。commitments 仅记已成立约定或变动（沿用原号不带 #，提议/重提/到期不算履约，履约原句含执行者/物件/接收者，inform 仅转告进展）。
+5. 主角同等建图：主角${protagonistLabel}（真名或 "user"）与其他角色同等记录在场/grants/profilePatches/commitments/relations；持久变化附 quote，主动 relations 据正文或玩家表态附 evidence。
 6. ${characterRules({allowBeliefs})}`;
 }
 

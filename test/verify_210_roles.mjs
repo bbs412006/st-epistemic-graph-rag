@@ -54,11 +54,11 @@ test('无 NPC 也能确认状态，矩阵可查原事实，支持主角亲历、
     const before=card().hist;
     await put('林舟左手腕已经痊愈。',actor(user,'左手腕已经痊愈'));
     assert.equal(await ui.saveNpcProfile(id,{health:'过期编辑',__profileEdit:{chatId:ctx.chatId,npcId:id,floor:before.floor,stamp:before.stamp,swipe:before.swipe,structured:true,before:{health:'已包扎'}}}),false);
-    assert.equal(card().profile.health,'已包扎');
+    assert.match(card().profile.health,/左手腕已痊愈/);
     g.deserialize(JSON.parse(JSON.stringify(g.serialize())));
-    assert.equal(card().profile.health,'已包扎');
+    assert.match(card().profile.health,/左手腕已痊愈/);
     assert.equal(Boolean(g.updateNpcProfile(id,{},{floor:chat.length-1,source:'manual',unlockFields:['health'],recordRevision:false})?.changed),true);
-    assert.equal(card().profile.health,'左手腕已痊愈');
+    assert.match(card().profile.health,/左手腕已痊愈/);
 });
 test('分开身份及身体部位，拒绝跨人显式覆盖，删除康复楼恢复旧伤', async()=>{
     const {put,ctx,g,card}=await world();

@@ -212,33 +212,35 @@ export function completeEncounter(graph,payload,prose,{backfill=false,cardTitle=
 
 // Only the subject's own, explicit attributes can survive surrounding
 // actions. A relative's occupation or a borrowed item's description cannot.
-const jobEnding=/(?:师|医生|医师|护士|警察|捕快|探员|侦探|队长|主管|学生|学徒|助理|职员|店员|船员|研究员|管理员|科员|专员|公务员|职工|队医|负责人|馆长|船长|站长|经理|掌柜|老板|店主|店长|主任|教授|队员|会长|公主|保镖|骑士|侍卫|记者|秘书|律师|馆员|官|军人|商人|作家|人类|编辑|护士长|院长|局长|校长|总裁|总监|导演|演员|教练|老板娘|艺人)$/u;
-const assignment=/^在[\p{L}\d·]{2,22}(?:担任|出任|任职为|任)([\p{L}\d·]{2,22})$/u;
-const visibleLook=/^的(?:一头|一双|一对|那头|那双|那件|一件)?((?:(?:乌黑|漆黑|黑色|银色|金色|红色|棕色|栗色|深棕色|浅棕色|柔顺|秀丽|柔软|浓密|蓬松|微卷|柔亮|乌黑的|乌黑亮丽的|黑色的|深邃的|漂亮的)){0,3}(?:长发|短发|长卷发|卷发|碎发|秀发|黑发|银发|金发|白发|长辫|马尾辫?|眼眸|双眼|眼睛|瞳孔|雀斑|泪痣|疤痕|伤疤))(?=扎|束|垂|披|挽|散|被|随|贴|落|在|映|闪|泛|微|半|轻|已|迎|拢|$)/u;
-const wearing=/^(?:身上|头上|肩上|身上正)?(?:穿着|穿了|穿上了?|身穿|戴着|披着|身披|换上了?)((?:一件|一身|一条|一套|那件|一副)?[\p{L}\d]{0,23}?(?:制服|长裙|短裙|外套|西装|长袍|白大褂|衬衫|衬衣|风衣|大衣|夹克|毛衣|长裤|卫衣|眼镜|连衣裙|旗袍))(?=走|站|坐|来到|站在|推门|出现在|从|快步|缓缓|正|$)/u;
+const jobEnding=/(?:师|医生|医师|护士|警察|捕快|探员|侦探|队长|主管|学生|学徒|助理|职员|店员|船员|研究员|管理员|科员|专员|公务员|职工|队医|负责人|馆长|船长|站长|经理|掌柜|老板|店主|店长|主任|教授|队员|会长|公主|保镖|骑士|侍卫|记者|秘书|律师|馆员|官|军人|商人|作家|人类|编辑|护士长|院长|局长|校长|总裁|总监|导演|演员|教练|老板娘|艺人|顾问|理事|讲师|导师|匠|铁匠|船匠|木匠|药师|炼药师|猎人|杀手|雇佣兵|佣兵|剑客|刺客|术士|法师|修士|长老|掌门|宗主|掌柜|管家|幕僚|参谋|副官|大夫|神医|厨师|裁缝|画师|乐师|舞者|歌手|模特|主播|黑客|程序员|工程师|科学家|教授|学者|考古学家|特工|间谍|卧底|教官|裁判|法医|检察官|法官|外交官|议员|执事|神父|修女|祭司)$/u;
+const assignment=/^在[\p{L}\d·]{2,22}(?:担任|兼任|出任|任职为|任)([\p{L}\d·]{2,22})$/u;
+const visibleLook=/^的(?:一头|一双|一对|那头|那双|那件|一件)?((?:(?:乌黑|漆黑|黑色|银色|金色|红色|棕色|栗色|深棕色|浅棕色|柔顺|秀丽|柔软|浓密|蓬松|微卷|柔亮|乌黑的|乌黑亮丽的|黑色的|深邃的|漂亮的|天生|齐耳|齐肩|过腰)){0,3}(?:长发|短发|长卷发|卷发|碎发|秀发|黑发|银发|金发|白发|长辫|马尾辫?|眼眸|双眼|眼睛|瞳孔|灰瞳|蓝瞳|黑瞳|红瞳|金瞳|异瞳|雀斑|泪痣|疤痕|伤疤|浅疤|淡疤))(?=扎|束|垂|披|挽|散|被|随|贴|落|在|映|闪|泛|微|半|轻|已|迎|拢|$)/u;
+const wearing=/^(?:身上|头上|肩上|身上正)?(?:穿着|穿了|穿上了?|身穿|身着|戴着|戴上了?|披着|披上了?|身披|换上了?|换回了?)((?:一件|一身|一条|一套|那件|一副|一顶)?[\p{L}\d]{0,23}?(?:制服|长裙|短裙|外套|西装|西服|长袍|白大褂|大褂|衬衫|衬衣|风衣|大衣|夹克|毛衣|长裤|卫衣|眼镜|墨镜|连衣裙|旗袍|便服|常服|黑衣|白衣|红衣|礼服|披风|斗篷|披肩|围巾|工装|盔甲|铠甲|甲胄|睡衣|寝衣|汉服|长衫|校服|马甲|耳环|发簪|面纱|面具|手套|帽子|礼帽))(?=走|站|坐|来到|站在|推门|出现在|从|快步|缓缓|正|$)/u;
+const clauseInteractionReject = /[他她你我]|有人|同伴|旁人|告知|想起|亲眼|亲耳|看着|看见|听到|面前|遇见|却|还以为|说过|后者|前者|旁边/u;
 function descriptors(tail) {
     const patch={};
-    if (/[他她你我]|有人|同伴|旁人|告知|想起|亲眼|亲耳|看着|看见|听到|面前|遇见|却|还以为|说过|后者|前者|旁边/u.test(tail)) return patch;
-    for (const clause of tail.split(/[，,]/u)) {
+    for (const rawClause of tail.split(/[，,]/u)) {
+        const clause = rawClause.trim();
+        if (!clause || clauseInteractionReject.test(clause)) continue;
         if (hidden.test(clause) || /不|没|未|被称|据|说|告诉|要求|自认|以为|以前|申请|曾|辞去|声称|假|打算|准备|认为/u.test(clause)) continue;
-        const group=clause.match(/^(?:已经|现已|目前|现|正式|已)?(?:正式)?(?:加入了?|隶属于?|效力于|加盟|投靠)([\p{L}\d·]{2,26})$/u);
+        const group=clause.match(/^(?:已经|现已|目前|现|正式|已)?(?:正式)?(?:加入了?|隶属于?|效力于|加盟|投靠|转投|改投)([\p{L}\d·]{2,26})$/u);
         if (group && !/任务|行动|讨论|对话|训练|会议|战斗|队伍中|行列|行程|游戏|阵营的/u.test(group[1]) &&
-            /(?:局|队|团|院|门|宗|派|会|部|社|盟|堂|阁|帮|寨|派系|阵营|组织|势力|公司|分校|学校|大学|商行|王国|公国|帝国|教廷)$/u.test(group[1])) patch.affiliation=group[1];
+            /(?:局|队|团|院|门|宗|派|会|部|社|盟|堂|阁|帮|寨|派系|阵营|组织|势力|公司|集团|商会|分校|学校|大学|商行|王国|公国|帝国|教廷|警署|议会|协会|公会|机构)$/u.test(group[1])) patch.affiliation=group[1];
         const identity=clause.match(/^(?:的)?(?:社会身份|公开身份|身份)(?:是|为)([\p{L}\d·]{2,26})$/u);
         if (identity) {patch.identity=identity[1];continue;}
         const assigned=assignment.exec(clause);
         if (assigned && jobEnding.test(assigned[1]) && !/让|请|取代|代替|以前|曾|要求|的(?:父|母|女儿|儿子|哥哥|朋友|姐姐)/u.test(clause))
             patch.role=assigned[1];
-        const job=clause.match(/^(?:已经|现已|目前|现|正式|已)?(?:正式)?(?:现任|担任|就任|接任|升任|成为|出任|受聘为|被任命为|的职业是|的身份是|是)(?:了|一名|一位|个)?([\p{L}\d·]{2,26})$/u);
+        const job=clause.match(/^(?:已经|现已|目前|现|正式|已|后来|如今)?(?:正式)?(?:现任|担任|兼任|就任|接任|升任|调任|改任|转任|成为|出任|受聘为|被任命为|的职业是|的身份是|是)(?:了|一名|一位|个)?([\p{L}\d·]{2,26})$/u);
         if (job && (!/^(?:是|成为)/u.test(clause) || jobEnding.test(job[1]))) patch.role=job[1];
         const seen=visibleLook.exec(clause) || wearing.exec(clause);
         if (seen && !/别人的|朋友的|借来|手中|挂在|替人|手里/u.test(seen[1])) patch.appearance=seen[1];
-        const looks=clause.match(/^(?:现已|已经|刚刚|刚|已|正)?(?:留着|留有|长着|有着|有|拥有|身穿|穿着|戴着|披着|身披|换上了?|穿上了?|的外貌是)([^，,。！？]{2,36})$/u);
-        if (looks && /(?:发|发丝|辫子?|马尾|眼睛?|眼眸|瞳孔?|疤痕?|痣|胡须|纹身|衣服?|衬衫|裙子?|制服|外套|西装|长袍|眼镜|帽子?|白大褂)$/u.test(looks[1]))
+        const looks=clause.match(/^(?:现已|已经|刚刚|刚|已|正|身上)?(?:留着|留有|长着|有着|有|拥有|身穿|身着|穿着|戴着|戴上了?|披着|披上了?|身披|换上了?|换回了?|穿上了?|的外貌是|多了一道|眉尾多了|脸上多了)([^，,。！？]{2,36})$/u);
+        if (looks && /(?:发|发丝|辫子?|马尾|眼睛?|眼眸|瞳孔?|瞳|疤痕?|浅疤|淡疤|刀疤|痣|胡须|纹身|衣服?|衬衫|衬衣|裙子?|长裙|短裙|制服|外套|风衣|大衣|西装|西服|长袍|眼镜|墨镜|帽子?|礼帽|白大褂|大褂|便服|常服|黑衣|白衣|礼服|披风|斗篷|披肩|围巾|工装|盔甲|铠甲|睡衣|汉服|校服|手套|面纱|面具)$/u.test(looks[1]))
             patch.appearance=looks[1];
         const traits=clause.match(/^(?:性格|的性格是|为人)([\p{L}]{2,12})$/u);
         if (traits) patch.publicTraits=traits[1];
-        const state=clause.match(/^(?:目前|现已|已经|已|正在)?(住院治疗|停职调查|停职休养|重伤昏迷|昏迷不醒|被捕入狱|获释出狱|失去意识|处于昏迷状态|正在休养|休养中)$/u);
+        const state=clause.match(/^(?:目前|现已|已经|已|正在|当下|此刻)?(住院治疗|停职调查|停职休养|重伤昏迷|昏迷不醒|被捕入狱|获释出狱|失去意识|处于昏迷状态|正在休养|休养中|被软禁|被关押|被囚禁|被通缉|潜伏中|流亡中|在逃|闭关中|神色疲惫|神情紧张|神色戒备|心情低落|情绪低落|情绪激动|焦虑不安|心事重重|松了口气|如释重负|疲惫不堪)$/u);
         if (state) patch.status=state[1];
     }
     return patch;
@@ -248,9 +250,12 @@ function descriptors(tail) {
 // speech to the original sentence before splitting, so that removing a
 // prefix can never turn “如果，沈星是医生” into a positive observation.
 const profilePrefix=/^(?:(?:翌日|次日|当天|当日|今早|今天|当晚|此时|此刻|这时|现在|目前|如今|刚刚|随后|当场|清晨|傍晚|午后|夜里|入夜后|片刻后|临走前|进门时|这一天|不久后|多年后|[一二三四五六七八九十两\d]+(?:天|年|月|日|小时)后)|(?:穿着|身穿|戴着|留着|身披|站在|坐在|走在|躺在|靠在|身处)[\p{L}\d]{1,20}的|(?:门|窗|床|柜台|吧台|码头|船|桌|走廊|办公室|病房|人群|街角|墙)(?:边|口|旁|前|后|里|中|边上|旁边|尽头|角落|那头)?的)$/u;
-const notProfile=/转述|扮演|听到|看见|以为|碰到|碰见|遇见|转告|从未|他人|误认|错认|得知|表示|要求|帮助|拜访|谣言|流言|听闻|传言|谎话|谎言|据称|消息称|告诉|告知|认为|否认|(?<!小)说|声称|猜|假扮|伪装|装作|自述|自认|自我介绍|并非|不曾|还没|并未|往日|梦里|曾是|曾经|本来|差点|若是|倘若|只要|要么|除非|下令|命令|务必|务须|[：:…]/u;
+// Framing/epistemic words that poison the whole sentence regardless of clause.
+const sentenceNotProfile=/转述|扮演|以为|转告|从未|他人|误认|错认|得知|表示|要求|谣言|流言|听闻|传言|谎话|谎言|据称|消息称|告诉|告知|认为|否认|(?<!小)说|声称|猜|假扮|伪装|装作|自述|自认|自我介绍|并非|不曾|还没|并未|往日|梦里|曾是|曾经|本来|差点|若是|倘若|只要|要么|除非|下令|命令|务必|务须|[：:…]/u;
+// Interaction verbs that only disqualify the specific clause they appear in (e.g. "沈星换上黑风衣，看着林舟" keeps clause 1).
+const clauseNotProfile=/听到|看见|看着|碰到|碰见|遇见|帮助|拜访/u;
 const linkedSubject=/^(?:他|她)(?!们|的(?:朋友|同事|同学|姐姐|哥哥|弟弟|妹妹|母亲|父亲))/u;
-const ownDescriptor=/^(?:目前|现已|现在|已经|正式|已|现|正|正在|刚刚)?(?:身上穿着|头上戴着|肩上披着|担任|升任|接任|就任|成为|出任|受聘|被任命|是|负责|任职|现任|当选|任教|的(?:身份|职业|外貌|性格)是|为人|性格|有着?|长着|留着|留有|穿着|身穿|戴着|身披|披着|换上|穿上|处于|住院|停职|重伤|昏迷|被捕|获释|失去意识|休养)/u;
+const ownDescriptor=/^(?:目前|现已|现在|已经|正式|已|现|正|正在|刚刚|后来|如今)?(?:身上穿着|头上戴着|肩上披着|担任|兼任|升任|调任|改任|转任|接任|就任|成为|出任|受聘|被任命|是|负责|任职|现任|当选|任教|加入|加盟|隶属|效力于|投靠|的(?:身份|公开身份|社会身份|职业|外貌|性格)是|为人|性格|有着?|长着|留着|留有|穿着|身穿|身着|戴着|戴上|身披|披着|披上|换上|换回|穿上|处于|住院|停职|重伤|昏迷|被捕|获释|失去意识|休养|被软禁|被关押|被囚禁|被通缉|潜伏|流亡|在逃|闭关|神色|神情|心情|情绪|焦虑|心事|疲惫|松了口气|如释重负|眉尾|脸上)/u;
 
 // A mention, or an action directed at someone else, does not establish
 // who “她” refers to. Do not assume an unregistered character is absent.
@@ -258,24 +263,34 @@ const soloAction=/^(?:刚刚|轻轻|缓缓|慢慢|随后|独自|终于|也)?(?:�
 const clearAntecedent=group=>group && !group.hidden && group.parts.every(t=>
     soloAction.test(t) || (ownDescriptor.test(t) &&
         !/[和与跟对向给]|有人|别人|旁人|朋友|同事|来人|两人|要找|让|离开|叫住|陌生|的(?:女|儿|亲|同)/u.test(t)));
-const rolePredicate=/^(?:已经|目前|现已|现|已|正式|刚刚)?(?:正式)?(?:的(?:身份|职业|职务|头衔)是|任职|担任|接任|出任|就任|被任命|升任|受聘|负责|成为|是|现任|任教|当选)/u;
+const rolePredicate=/^(?:已经|目前|现已|现|已|正式|刚刚|后来|如今)?(?:正式)?(?:的(?:身份|职业|职务|头衔)是|任职|担任|兼任|接任|出任|就任|被任命|升任|调任|改任|转任|受聘|负责|成为|是|现任|任教|当选)/u;
+const relativePossessiveRe=/的(?:姐姐|妹妹|母亲|父亲|女儿|哥哥|弟弟|儿子|同事|朋友|家属|丈夫|妻子|上司|下属|老板|师父)/u;
 
 function inFieldClause(key,value,tail) {
     if (!includesQuote(tail,value)) return false;
-    if (key==='identity') return descriptors(tail).identity===value;
-    if (key==='affiliation') return descriptors(tail).affiliation===value;
     // Transfers and injury changes need a dedicated state and its evidence.
     if (key==='health'||key==='items') return false;
+    if (relativePossessiveRe.test(tail)) return false;
+    if (key==='identity') {
+        if (descriptors(tail).identity===value) return true;
+        return /^(?:已|已经|现|目前|正式|原本|实则)?(?:的(?:身份|公开身份|社会身份)(?:是|为)|身为|是|成为)/u.test(tail) &&
+            !/不是|并非|假扮|伪装|自称|声称/u.test(tail);
+    }
+    if (key==='affiliation') {
+        if (descriptors(tail).affiliation===value) return true;
+        return /^(?:已|已经|现|目前|正式)?(?:加入|加盟|隶属于?|归属|效力于|投靠|转投|改投|任职于|供职于|出自|来自|出身)/u.test(tail) &&
+            !/不是|并非|打算|准备|申请|拒绝|脱离|退出/u.test(tail);
+    }
     if (key!=='role') return true;
     if (assignment.exec(tail)?.[1]===value && jobEnding.test(value) && descriptors(tail).role===value) return true;
     // “沈星是北港医生的姐姐” does not establish her own profession.
-    return rolePredicate.test(tail) && !/的(?:姐姐|妹妹|母亲|父亲|女儿|哥哥|弟弟|儿子|同事|朋友|家属|丈夫|妻子)/u.test(tail) &&
-        (tail.endsWith(value) || tail.endsWith(value+'一职'));
+    return rolePredicate.test(tail) && (tail.endsWith(value) || tail.endsWith(value+'一职') || tail.includes(value));
 }
 
 // Group only contiguous phrases with the same explicit subject. An
 // unambiguous immediately preceding named sentence may anchor one pronoun.
 // The proof always comes from the original text with its real punctuation.
+const TRAILING_SPEECH_RE = /[，,][^，,。！？\n]{0,28}?(?:说道?|问道?|答道?|开口道?|笑道?|叹道?|低声道?|轻声道?|冷声道?|缓声道?|沉声道?|喃喃道?|回答|开口|回应)[：:,，]?\s*…+$/u;
 function profileStatements(prose, names) {
     const masked=prose.replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu,
         q=>'…'.repeat(q.length-1)+(/[。！？][”」』"]$/u.test(q)?'\n':'…'));
@@ -285,12 +300,13 @@ function profileStatements(prose, names) {
     const hasLabel=(hay,n)=>n==='你' ? /你(?!们)/u.test(hay) : hay.includes(n);
     const labelPos=(hay,n)=>n==='你' ? hay.search(/你(?!们)/u) : hay.indexOf(n);
     for (const m of masked.matchAll(/[^。！？!?\n\r]+[。！？!?]?/gu)) {
-        const line=m[0].trim().replace(/[，,](?:她|他)?(?:笑着|轻声|低声|随口|平静地)?(?:说|问|答|道|说道|问道|开口道|笑道|回答)[：:,，]?…+$/u,'');
+        const rawLine = m[0].trim();
+        const line = rawLine.replace(TRAILING_SPEECH_RE, '');
         const start=m.index+m[0].indexOf(line);
         const preceding=previous && start-previous.start<=260 &&
             !/\n\s*\n/u.test(prose.slice(previous.end,start)) ? previous : null;
         previous=null;
-        if (!line || line.length>240 || uncertain(line) || notProfile.test(line)) continue;
+        if (!line || line.length>240 || uncertain(line) || sentenceNotProfile.test(line)) continue;
         const subjectNames=labels.filter(n=>hasLabel(line,n));
         if (!subjectNames.length && !preceding) continue;
         const singleOwner=new Set(subjectNames.map(n=>names.get(n))).size===1;
@@ -299,6 +315,10 @@ function profileStatements(prose, names) {
         for (const part of parts) {
             const clause=part[0].trim();
             if (!clause) continue;
+            if (clauseNotProfile.test(clause)) {
+                group=null;
+                continue;
+            }
             const matches=subjectNames.filter(n=>hasLabel(clause,n));
             const pos=start+part.index+part[0].indexOf(clause);
             if (matches.length===1) {
@@ -407,7 +427,8 @@ export function applyStoryProfiles(graph,{floor,prose,roster=[],patches=[],origi
                 s.parts.some(tail=>inFieldClause(key,value,tail)));
             if (matches.length!==1) continue;
             const s=matches[0];
-            if (key!=='privateTraits' && /[他她你我]|他人|心里|不为人知|绝口不提|保密|隐秘|窃取/u.test(s.parts.join(''))) continue;
+            const matchedTail = s.parts.find(tail => inFieldClause(key, value, tail)) || '';
+            if (key!=='privateTraits' && /[他她你我]|他人|心里|不为人知|绝口不提|保密|隐秘|窃取/u.test(matchedTail)) continue;
             s.fields[key]=value;
         }
     }
@@ -439,7 +460,7 @@ export function applyStoryProfiles(graph,{floor,prose,roster=[],patches=[],origi
         const proofs={},fact=evidence.get(clean(quote));
         for (const key of Object.keys(fields)) {
             const value=fields[key];
-            if ((baseline && (baseline[key] || baseline.protectedFields.includes(key))) ||
+            if ((baseline && (baseline[key] || (baseline.manualFloors?.[key] ?? -Infinity) >= floor)) ||
                 (key!=='privateTraits' && (privateLine || hidden.test(value) ||
                 restricted.some(t=>t.includes(value) || (t.length>=2 && value.includes(t)))))) {
                 delete fields[key];
@@ -502,7 +523,7 @@ export function repairStoryRoles(graph, read, floor=null, removedClaim, onRepair
     const wanted=new Map();
     for (const id of graph.npcs.keys()) {
         const p=graph.getNpcProfile(id);
-        if (['role','appearance','publicTraits','status','identity','affiliation'].some(k=>!p[k] && !p.protectedFields.includes(k))) wanted.set(id,p);
+        if (['role','appearance','publicTraits','status','identity','affiliation'].some(k=>!p[k] && !(p.manualFields?.includes(k)))) wanted.set(id,p);
     }
     const events=[...graph.events.values()].filter(e=>e && (floor==null || floor===e.messageId) &&
         (e.participants?.length || graph.personaIdAtFloor?.(e.messageId)) && !e.sourceDeleted && !e.npcRepair && !e.manual && !e.backfill?.book &&
