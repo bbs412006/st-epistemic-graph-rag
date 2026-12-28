@@ -1,6 +1,6 @@
 import { availableSkills } from './ability_history.js';
 import { auditWrite, writeSourceLabel } from './write_audit.js';
-import { rowData } from './floor_source.js';
+import { isReadableChatRow, rowData } from './floor_source.js';
 import { extractAssistantStoryText } from './story_filter.js';
 import { rawPartProse, archiveEvidenceLocator, explicitlyUnheard, npcGrantVerifier } from './backfill_evidence.js';
 import { extractJsonPayload } from './model_json.js';
@@ -169,7 +169,7 @@ export function decodeNpcRepair(raw,batch,npc,chat=null,graph=null,storyFilter=n
         // each fragment against exactly the filtered prose used for planning.
         const floor=source.refs[0][0];
         const original=!source.book && source.refs.length===1 && chat?.[floor];
-        const body=original && !original.is_user && !original.is_system &&
+        const body=original && isReadableChatRow(original) &&
             extractAssistantStoryText(rowData(original).text,storyFilter,floor);
         const prose=body?.ok ? rawPartProse(source,original,body.text) : '';
         results.push({source,candidates,...(prose && {prose,patches}),rejected:rejected+Math.max(0,item.memories.length-50)});

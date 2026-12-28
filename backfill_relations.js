@@ -1,6 +1,6 @@
 // Haro runtime · Smart backfill relation catch-up, lorebook prose relations & local key-fact binding.
 import { selectedRoleReader } from './branch_sync.js';
-import { floorStamp, hasManualHideMark, missingFoldedOriginal } from './floor_source.js';
+import { floorStamp, isReadableChatRow, missingFoldedOriginal } from './floor_source.js';
 import { buildRoute, getSettings } from './runtime_config.js';
 import { traceApiCall } from './diagnostics.js';
 import { boundedTurnWait, isTimeoutError } from './turn_lifecycle.js';
@@ -163,8 +163,8 @@ export function relationReviewSources(targetGraph, ctx, allowedFloors) {
         const floor = event.messageId;
         const row = ctx.chat?.[floor];
         const bf = event.backfill;
-        if ((allowedFloors?.size && !allowedFloors.has(floor)) || !row || row.is_user || row.is_system ||
-            hasManualHideMark(row) || missingFoldedOriginal(row) || event.manual || event.npcRepair ||
+        if ((allowedFloors?.size && !allowedFloors.has(floor)) || !isReadableChatRow(row) ||
+            missingFoldedOriginal(row) || event.manual || event.npcRepair ||
             event.segmentOf || event.segmentIds?.length || event.sourceDeleted || event.partialDelta ||
             event.incompleteExtraction || bf?.book || bf?.sourceDeleted || bf?.attemptOnly ||
             bf?.confirmedBody || (bf && bf.refs?.length !== 1)) continue;

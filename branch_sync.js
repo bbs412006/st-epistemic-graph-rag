@@ -2,7 +2,7 @@
 import { reviseSelectedTurn } from './branch_revision.js';
 import { createWriteAudit, auditWrite, grantDecisionLogger } from './write_audit.js';
 import { extractQueryFloorText } from './story_filter.js';
-import { floorStamp, rowData } from './floor_source.js';
+import { floorStamp, isReadableChatRow, rowData } from './floor_source.js';
 import { buildState, floorState, panelState, promptState, storeState, uiHooks } from './runtime_state.js';
 import { GRAPH_OPEN_RE, computeDeletedFloorIndices, detectTransAmPresence, dispatchBridgeEvent } from './transam_bridge.js';
 import { activeCardTitleForFilter, bindCurrentPersona, canReadRealtimeReply, inlineSignature, pendingSilentTurn, realtimeGuard, silentFailureMatches, silentSource, turnEvidence } from './turn_source.js';
@@ -16,6 +16,7 @@ import { readTurnDeltas } from './graph_ingest.js';
 import { awaitingOpeningReply, browsingOpening, deferOpening, finishOpeningWork, isCardOpening, isOpeningResponse } from './opening_turn.js';
 import { changedTurnConfig, currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';
 import { memoryLogStore, recordMemoryOp, traceFlow } from './diagnostics.js';
+import { reconcileTransamSyncState } from './transam_sync_state.js';
 import { getContext } from '../../../extensions.js';
 
 export function floorIdentity(m) {
@@ -276,12 +277,12 @@ export function selectedRoleReader(chat, filter=currentStoryFilter()) {
     const cache = new Map();
     return event => {
         const at=event.messageId, row=chat?.[at];
-        if (!row || row.is_user || row.is_system || event.sourceDeleted || event.backfill?.book ||
+        if (!isReadableChatRow(row) || event.sourceDeleted || event.backfill?.book ||
             (event.swipe??event.backfill?.swipe??0)!==(row.swipe_id??0)) return '';
         const stamp=event.floorStamp || event.backfill?.refs?.find(([idx])=>idx===at)?.[1];
         if (!stamp || stamp!==floorStamp(row)) return '';
         if (event.userStamp!=null) {
-            const prev=pairedPlayer(chat[at-1]);
+            const prev=pairedPlayer(chat[at-1], { allowArchived: true });
             if (event.userStamp!==prev.userStamp || (event.userSwipe!=null && event.userSwipe!==prev.userSwipe)) return '';
         }
         const hit=cache.get(at);
@@ -331,7 +332,7 @@ export function reconcileAttributionInChat(ctx, floor = null) {
     const onRepair=grantDecisionLogger(writeAudit,graph,floor,'本地补认',true);
     const result = graph.reconcileAttribution((idx, event) => {
         const row = ctx.chat[idx];
-        if (!row || row.is_system || row.is_user || (event.swipe != null && event.swipe !== (row.swipe_id ?? 0))) return '';
+        if (!isReadableChatRow(row) || (event.swipe != null && event.swipe !== (row.swipe_id ?? 0))) return '';
         const expected = event.floorStamp || event.backfill?.refs?.find(ref => ref[0] === idx)?.[1];
         if (expected && expected !== floorStamp(row)) return '';
         return turnEvidence(rowData(row).text, idx, filter).prose;
@@ -359,6 +360,7 @@ export function reconcileAttributionInChat(ctx, floor = null) {
             (result.verified ? ' · 核实公共状态 ' + result.verified + ' 条' : '') +
             (result.preserved ? ' · 保留手动停用 ' + result.preserved + ' 条' : '')
     });
+    reconcileTransamSyncState(ctx, { notify: false });
     return true;
 }
 

@@ -4,7 +4,7 @@ import { PROFILE_FIELDS, isGenericTitleAlias } from './graph_primitives.js';
 import { isDisguise } from './character_identity.js';
 import { injuryPart } from './character_sheet.js';
 import { isProfileHeading, staticProfileFields } from './profile_fields.js';
-import { floorStamp, hasManualHideMark } from './floor_source.js';
+import { floorStamp, isReadableChatRow } from './floor_source.js';
 import { findQuoteSpan, includesQuote } from './quote_match.js';
 import { extractJsonPayload } from './model_json.js';
 import { reviewTurn } from './turn_review.js';
@@ -69,7 +69,7 @@ export function profileCandidates(graph,ctx,read) {
     const cardName=clean(currentCard?.data?.name||currentCard?.name);
     for(const event of graph.events.values()){
         const floor=event.messageId, row=ctx.chat?.[floor], bf=event.backfill;
-        if (!row || row.is_user || row.is_system || hasManualHideMark(row) || event.sourceDeleted ||
+        if (!isReadableChatRow(row) || event.sourceDeleted ||
             event.npcRepair || event.manual || event.partialDelta || event.incompleteExtraction || event.segmentOf ||
             event.segmentIds?.length || Number.isInteger(event.segmentIndex) ||
             (event.refusedGrantCount && !event.rejectedPairs?.length && !bf?.rejectedFactIds?.length) ||

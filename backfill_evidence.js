@@ -1,7 +1,7 @@
 // Require literal source evidence for grants, persona accounts and archive references.
 import { includesQuote, findQuoteSpan } from './quote_match.js';
 import { stripBenignHtml } from './text_norm.js';
-import { floorStamp, hasManualHideMark, missingFoldedOriginal, rowData } from './floor_source.js';
+import { floorStamp, isReadableChatRow, missingFoldedOriginal, rowData } from './floor_source.js';
 import { extractAssistantStoryText, escapeRegExpLiteral, stripTagBlocks, DEFAULT_ASSISTANT_NOISE_TAGS } from './story_filter.js';
 import { npcGrantVerifier as verifyNpcEvidence } from './npc_evidence.js';
 
@@ -9,8 +9,8 @@ import { npcGrantVerifier as verifyNpcEvidence } from './npc_evidence.js';
 // floor. Never turn the tail of a denial, quote or condition into new proof.
 // Only the selected, filtered assistant body may provide role information.
 export function rawPartProse(source, row, full) {
-    if (!source || !row || row.is_user || row.is_system || source.book || source.refs?.length !== 1 ||
-        hasManualHideMark(row) || missingFoldedOriginal(row) || rowData(row).role !== 'assistant' ||
+    if (!source || !isReadableChatRow(row) || source.book || source.refs?.length !== 1 ||
+        missingFoldedOriginal(row) || rowData(row).role !== 'assistant' ||
         (source.refs[0][1] && source.refs[0][1] !== floorStamp(row)) ||
         !full || typeof source.text !== 'string' || (source.swipe != null && source.swipe !== (row.swipe_id ?? 0))) return '';
     const prefix = (row.name || 'assistant') + '：';

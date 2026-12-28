@@ -10,7 +10,7 @@ export { focusFollowups } from './followup_focus.js';
 export { followupSources, followupScope, stageFollowups } from './followup_review.js';
 export { ownedLegacyBook, legacyFollowups } from './followup_legacy.js';
 export { applyCommitmentChanges } from './commitment_extraction.js';
-export { hasManualHideMark, missingFoldedOriginal, rowData, floorStamp, summaryBook } from './floor_source.js';
+export { hasManualHideMark, isAutoArchivedRow, isReadableChatRow, missingFoldedOriginal, rowData, floorStamp, summaryBook } from './floor_source.js';
 export { NARRATIVE_STRIP_RE, QUERY_NOISE_TAG_RE, DEFAULT_BACKFILL_STORY_FILTER, DEFAULT_ASSISTANT_NOISE_TAGS,
     readTransAmCalendar, commitmentAnchor, normalizeBackfillStoryFilter, compileBackfillStoryFilter,
     extractQueryFloorText, describeAssistantStoryBody, visibleGraphMarkup, extractAssistantStoryText } from './story_filter.js';

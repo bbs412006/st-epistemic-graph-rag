@@ -6,7 +6,7 @@ import { applyTurnPatch } from './turn_patch.js';
 import { settlePendingFloor } from './graph_extraction.js';
 import { getSettings } from './runtime_config.js';
 import { reconcileRejectedPairs } from './floor_evidence.js';
-import { rowData, hasManualHideMark, missingFoldedOriginal } from './floor_source.js';
+import { rowData, isReadableChatRow, missingFoldedOriginal } from './floor_source.js';
 import { traceApiCall } from './diagnostics.js';
 import { boundedTurnWait, isTimeoutError } from './turn_lifecycle.js';
 import { buildBackfillSystemPrompt, generateSummary, STRUCTURED_EXTRACTION_OPTIONS } from './provider_api.js';
@@ -19,7 +19,7 @@ export function grantReviewSources(target,ctx,allowedFloors) {
     const result=[];
     for (const event of target.events.values()) {
         const floor=event.messageId,row=ctx.chat[floor],bf=event.backfill;
-        if (!allowedFloors.has(floor) || !row || row.is_user || row.is_system || hasManualHideMark(row) ||
+        if (!allowedFloors.has(floor) || !isReadableChatRow(row) ||
             missingFoldedOriginal(row) || event.manual || event.npcRepair || event.segmentOf || event.segmentIds?.length ||
             event.sourceDeleted || event.partialDelta || event.incompleteExtraction ||
             bf?.book || bf?.sourceDeleted || bf?.attemptOnly || bf?.confirmedBody || (bf && bf.refs?.length!==1) ||

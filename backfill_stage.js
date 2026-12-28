@@ -4,7 +4,7 @@ import { matchesTurn, pairedPlayer, realtimeEventAt } from './turn_identity.js';
 import { buildFloorCoverageIndex } from './floor_coverage.js';
 import { reconcileRejectedPairs } from './floor_evidence.js';
 import { applyBackfillCommitments, mergeBackfillItem } from './backfill_merge.js';
-import { rowData } from './floor_source.js';
+import { isReadableChatRow, rowData } from './floor_source.js';
 import { turnEvidence } from './turn_source.js';
 import { currentStoryFilter, getSettings } from './runtime_config.js';
 import { extractAssistantStoryText } from './story_filter.js';
@@ -50,7 +50,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
     function sourceProse(source,event) {
         if (passages.has(source)) return passages.get(source);
         const floor=event.messageId, row=rows[floor];
-        if (source.book || source.refs?.length!==1 || !row || row.is_user || row.is_system) return '';
+        if (source.book || source.refs?.length!==1 || !isReadableChatRow(row)) return '';
         const full=approved?.text || extractAssistantStoryText(rowData(row).text,currentStoryFilter(),floor).text;
         if (!approved && !source.partIndex && (source.text===full ||
             source.text===(row.name || 'assistant')+'：'+full)) wholeSources.add(source);
@@ -89,7 +89,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             bindRelationTurnFacts(staged,normalizedFacts,floor,event.id);
         }
         const row=rows[floor];
-        if (row && !row.is_user && !row.is_system) {
+        if (isReadableChatRow(row)) {
             event.relationReviewStamp=floorRelationStamp(staged,event,row,prose);
         }
     }
@@ -228,7 +228,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         if (!receipt.book && !previous && !refusedCount && !item.skippedCount) {
             const floor = merged.event.messageId;
             const row = rows[floor];
-            if (row && !row.is_user && !row.is_system) local = staged.reconcileAttribution(
+            if (isReadableChatRow(row)) local = staged.reconcileAttribution(
                 () => approved?.text || turnEvidence(rowData(row).text, floor).prose,
                 { floor, audit: false, onRepair:grantDecisionLogger(decisions,staged,floor,'本地补认',true) });
         }
@@ -275,7 +275,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             const live=wholeSources.has(source) && realtimeEventAt(staged,floor);
             if (live && !live.sourceDeleted && !live.partialDelta &&
                 !live.segmentIds?.length &&
-                matchesTurn(live,{stamp:source.refs[0][1],swipe:rows[floor].swipe_id??0,...pairedPlayer(rows[floor-1])})) {
+                matchesTurn(live,{stamp:source.refs[0][1],swipe:rows[floor].swipe_id??0,...pairedPlayer(rows[floor-1],{allowArchived:true})})) {
                 const liveProse=sourceProse(source,live);
                 reconcileRejectedPairs(staged,live,{prose:liveProse,floor,pruneDenied:true,clearIncomplete:true});
                 const liveGaps=reviewTurn({graph:staged,event:live,floor,prose:liveProse,autoCommitments,

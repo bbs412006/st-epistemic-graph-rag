@@ -15,7 +15,7 @@ import {findRealtimeCoveredFloors} from './ghost_hide.js';
 import { commitmentAnchor, readTransAmCalendar, extractQueryFloorText } from './story_filter.js';
 import { extractJsonPayload, extractLastJsonPayload, salvageTruncatedDeltaJson } from './model_json.js';
 import { npcGrantVerifier } from './backfill_evidence.js';
-import { floorStamp, rowData } from './floor_source.js';
+import { floorStamp, isReadableChatRow, rowData } from './floor_source.js';
 import { includesQuote } from './quote_match.js';
 import { applyCommitmentChanges } from './commitment_extraction.js';
 import { reservedPersonaId } from './persona_identity.js';
@@ -72,7 +72,7 @@ function _giBindSegmentEvidence({
                 presentRoster.push(protagonistId);
                 if (!partRoster.includes(protagonistId)) partRoster.push(protagonistId);
             }
-            const rawSpeaker = row && !row.is_user && !row.is_system && typeof row.name === 'string'
+            const rawSpeaker = isReadableChatRow(row) && typeof row.name === 'string'
                 ? normalizeRoleName(row.name)
                 : '';
             const speakerNpc = rawSpeaker && rawSpeaker !== protagonistId &&
@@ -166,7 +166,7 @@ function _giApplySupplementalAndReport({
     });
     const mainEvent = events.get(eventId);
     const floorRow = Array.isArray(rawChat) ? rawChat[messageId] : null;
-    if (mainEvent && floorRow && !floorRow.is_user && !floorRow.is_system &&
+    if (mainEvent && isReadableChatRow(floorRow) &&
         !options.partialDelta && !options.incompleteExtraction && !options.hybridLight) {
         mainEvent.relationReviewStamp = floorRelationStamp(targetGraph, mainEvent, floorRow, profileProse);
     }

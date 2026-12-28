@@ -4,7 +4,7 @@ import { completePlayerEvidence, secondPersonId } from './grant_review.js';
 import { routeSceneFacts } from './fact_policy.js';
 // Decode one batch against its supplied evidence without publishing graph changes.
 import { includesQuote, findQuoteSpan } from './quote_match.js';
-import { hasManualHideMark, missingFoldedOriginal, floorStamp, rowData } from './floor_source.js';
+import { hasManualHideMark, isReadableChatRow, missingFoldedOriginal, floorStamp, rowData } from './floor_source.js';
 import { extractAssistantStoryText, stripTagBlocks, DEFAULT_ASSISTANT_NOISE_TAGS, readTransAmCalendar, commitmentAnchor } from './story_filter.js';
 import { extractJsonPayload } from './model_json.js';
 import { GROUP_TERMS, isGenericTitleAlias, normalizeStoryTime } from './graph_primitives.js';
@@ -128,7 +128,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
         // to one stamped floor and swipe by planSources.
         const confirmed=rawRow && approved?.floor===s.refs[0][0] && approved.stamp===floorStamp(rawRow) &&
             approved.swipe===(rawRow.swipe_id??0);
-        const whole=rawRow && !rawRow.is_user && !rawRow.is_system
+        const whole=rawRow && isReadableChatRow(rawRow)
             ? (confirmed ? approved.text : extractAssistantStoryText(rowData(rawRow).text,storyFilter,s.refs[0][0]).text) : '';
         const rawBody=whole ? rawPartProse(s,rawRow,whole) : '';
         const profiles=rawBody ? profileRows(item.profilePatches)
@@ -301,7 +301,7 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             if (given) forms.push(given);
             return [...new Set(forms.filter(Boolean))];
         };
-        const rawSpeaker = rawRow && !rawRow.is_user && !rawRow.is_system && typeof rawRow.name === 'string'
+        const rawSpeaker = rawRow && isReadableChatRow(rawRow) && typeof rawRow.name === 'string'
             ? normalizeRole(rawRow.name)
             : '';
         const speakerNpc = rawSpeaker && rawSpeaker !== personaId &&

@@ -1,8 +1,7 @@
 // Haro runtime · Persona, message, selected response and story evidence identity.
 import { GRAPH_BLOCKS_RE, GRAPH_END_RE, detectTransAmPresence } from './transam_bridge.js';
 import { extractQueryFloorText } from './story_filter.js';
-import { floorStamp, hasManualHideMark, rowData } from './floor_source.js';
-import { GHOST_HIDE_META_KEY } from './ghost_hide.js';
+import { floorStamp, isReadableChatRow, rowData } from './floor_source.js';
 import { pairedPlayer } from './turn_identity.js';
 import { clearGenerationPrompts, currentStoryFilter, getSettings } from './runtime_config.js';
 import { buildState, promptState, recoveryHooks, scoreHooks, scoreState, storeState } from './runtime_state.js';
@@ -23,12 +22,7 @@ export function proseSignature(text) {
 // Automatic archival can complete between receipt and commit. Never start a new
 // provider request for a hidden reply, or treat manual /hide as automatic archival.
 export function canReadRealtimeReply(msg, allowArchived = false) {
-    if (!msg || msg.is_user || msg.extra?.type === 'narrator' || hasManualHideMark(msg)) return false;
-    if (!msg.is_system && !msg.is_hidden) return true;
-    if (!allowArchived) return false;
-    const swipe = msg.swipe_info?.[msg.swipe_id ?? 0];
-    const flags = [msg, msg.extra, swipe, swipe?.extra].filter(Boolean);
-    return flags.some(f => f[GHOST_HIDE_META_KEY] === true || f.transam_summary_hidden === true || f.ta_big_summary_v1?.batch);
+    return isReadableChatRow(msg, { allowArchived, allowUser: false });
 }
 
 // Capture the selected reply and its paired user before queueing, not after waiting for another job.
@@ -38,7 +32,7 @@ export function silentSource(ctx, floor, allowArchived = false) {
     return {
         chatId: ctx.chatId, floor, swipe: msg.swipe_id ?? 0, stamp: floorStamp(msg),
         personaStamp:personaStamp(ctx,ctx.chat[floor - 1]),
-        ...pairedPlayer(ctx.chat[floor - 1])
+        ...pairedPlayer(ctx.chat[floor - 1], { allowArchived })
     };
 }
 

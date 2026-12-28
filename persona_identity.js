@@ -5,6 +5,7 @@ import { addEvidence } from './knowledge_history.js';
 import { readRelation } from './relation_history.js';
 import { readPersonaEdge } from './persona_knowledge.js';
 import { createNullDict, hasOwn } from './graph_primitives.js';
+import { isReadableChatRow } from './floor_source.js';
 
 const idPattern = /^@user:[0-9a-f]{8}$/;
 const token = /^(?:玩家|主角|user|\{\s*user\s*\}|\{\{\s*user\s*\}\})$/i;
@@ -285,7 +286,7 @@ export function bindPersona(graph, ctx, { refresh = false } = {}) {
         const next = new Map();
         for (let i = 0; i < ctx.chat.length; i++) {
             const msg = ctx.chat[i];
-            if (!msg?.is_user || msg.is_system) continue;
+            if (!msg?.is_user || !isReadableChatRow(msg, { allowArchived: true, allowUser: true })) continue;
             const senderName = nameOf(msg.name);
             const senderKey = avatarKey(msg.force_avatar || msg.personaId);
             const previous = graph.npcs.get(graph.personaFloors.get(i));

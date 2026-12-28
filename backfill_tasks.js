@@ -8,7 +8,7 @@ import { recordMemoryOp, setMemoryProgress, traceFlow } from './diagnostics.js';
 import { bindCurrentPersona, personaStamp } from './turn_source.js';
 import { getContext } from '../../../extensions.js';
 import { detectTransAmPresence } from './transam_bridge.js';
-import { reconcileFloors, unreportedDeletion, repairSelectedRoles } from './branch_sync.js';
+import { reconcileFloors, unreportedDeletion, repairSelectedRoles, selectedRoleReader } from './branch_sync.js';
 import { embedder, graph } from './runtime_session.js';
 import { ensureChatGraphSynced } from './graph_sync.js';
 import { beginManualJob, finishManualJob, rubyBusy } from './turn_lifecycle.js';
@@ -24,6 +24,9 @@ import { applyLocalLoreToNpc, loadSharedLoreEntries, supplementBackfillProfiles 
 import { createBackfillRequests } from './backfill_requests.js';
 import { supplementBackfillKnowledge } from './backfill_grants.js';
 import { supplementBackfillRelations } from './backfill_relations.js';
+import { reviewTurn } from './turn_review.js';
+import { settlePendingFloor } from './graph_extraction.js';
+import { reconcileTransamSyncState } from './transam_sync_state.js';
 import { appendWriteAudit, auditWrite, createWriteAudit, grantDecisionLogger, writeSourceLabel } from './write_audit.js';
 
 export function stopMemoryJob() {
@@ -89,6 +92,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             storeState.activeGraphChatId===chatId && archiveState.backfillJob===job && samePreview() && route===buildRoute();
     };
     const abortErr = () => Object.assign(new Error('已停止生成'), { name: 'AbortError' });
+    let lastBook = null;
     async function readSourcesState(checkpoint) {
         const live = getContext();
         if (job.stop) throw abortErr();
@@ -97,6 +101,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
         if (job.stop) throw abortErr();
         if (!approved && bookName && !book) throw Error('无法读取当前聊天的总结书');
         if (!active() || summaryBook(getContext()) !== bookName) throw Error('聊天或总结书已切换');
+        if (book) lastBook = book;
         checkpoint?.watchBook(book);
         const liveCtx = getContext();
         if (expectedBinding !== bindingSnapshot(liveCtx)) throw Error('主角身份已变化，请重新回填');
@@ -322,6 +327,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             noFactsCount += quiet;
             emptyCount += empty;
             partialCount += partial;
+            reconcileTransamSyncState(getContext(), { book: lastBook, bookName, notify: false });
             if (panelState.mounted) uiHooks.updateStatus();
             if (regroup) {
                 replacementItems.clear();
@@ -331,6 +337,28 @@ export async function startBackfill(mode = 'gap', approved = null) {
             }
             if (!approved) await syncGhostHiddenFloors(getContext());
         }
+        const settleLocallyRepairedPending = (copy, liveCtx, floors = null) => {
+            const read = selectedRoleReader(liveCtx.chat);
+            const autoCommitments = getSettings().autoCommitments !== false;
+            let settled = 0;
+            for (const ev of copy.events.values()) {
+                if (!ev?.reviewPending || ev.sourceDeleted || ev.npcRepair || ev.segmentOf || ev.segmentIds?.length) continue;
+                if (floors && !floors.has(ev.messageId)) continue;
+                if (!ev.backfill) {
+                    if (settlePendingFloor(copy, ev.messageId, liveCtx)) settled++;
+                } else if (!ev.backfill.book && !ev.backfill.sourceDeleted && !ev.backfill.refusedGrantCount && !ev.backfill.rejectedFactIds?.length) {
+                    const prose = read(ev);
+                    if (!prose) continue;
+                    if (!reviewTurn({ graph: copy, event: ev, prose, floor: ev.messageId, rawBackfill: true, autoCommitments }).gaps.length) {
+                        delete ev.reviewPending;
+                        ev.backfill.archiveComplete = true;
+                        copy.graphVersion++;
+                        settled++;
+                    }
+                }
+            }
+            return settled;
+        };
         // Keep the verified extraction plan identical to the preview. Then
         // fill holes on settled old floors in one detached transaction.
         if (smart && active() && graph.npcs.size) {
@@ -341,6 +369,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             const copy=await detachedBackfillGraph(checkpoint);
             pendingAudit=createWriteAudit('智能补缺');
             const repaired=repairSelectedRoles(copy,getContext(),null,grantDecisionLogger(pendingAudit,copy,null,'本地复核',true));
+            const localSettled=repaired.grants ? settleLocallyRepairedPending(copy,getContext(),grantFloors) : 0;
             grantReview=await supplementBackfillKnowledge(copy,getContext(),grantFloors,{
                 signal:controller?.signal,check:checkpoint.check,setProgress,audit:pendingAudit
             });
@@ -357,8 +386,9 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 });
             }
             const relationChanges=(relationReview?.added || 0)+(relationReview?.loreAdded || 0)+(relationReview?.linked || 0);
-            if ((updated || repaired.grants || grantReview.added || grantReview.settled || relationChanges || relationReview?.stamped) && active()) {
-                if (repaired.grants || grantReview.added) {
+            const totalSettled=localSettled+(grantReview.settled || 0);
+            if ((updated || repaired.grants || grantReview.added || totalSettled || relationChanges || relationReview?.stamped) && active()) {
+                if (repaired.grants || grantReview.added || totalSettled) {
                     updateCoverage(copy,[],{chat:getContext().chat,storyFilter:currentStoryFilter()});
                 }
                 await saveBackfill(checkpoint,copy);
@@ -366,9 +396,38 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 pendingAudit=null;
                 profileUpdatedCount+=updated;
                 restoredGrants+=repaired.grants+grantReview.added;
-                if (grantReview.settled) {
-                    completed+=grantReview.settled;
-                    partialCount=Math.max(0,partialCount-grantReview.settled);
+                if (totalSettled) {
+                    completed+=totalSettled;
+                    partialCount=Math.max(0,partialCount-totalSettled);
+                }
+            }
+        } else if (mode === 'transam_gaps' && active() && graph.npcs.size && grantFloors.size) {
+            const checkpoint=captureBackfillBatch(getContext(),active,{profiles:false});
+            const copy=await detachedBackfillGraph(checkpoint);
+            pendingAudit=createWriteAudit('三红联动回填');
+            let repairedGrants=0, repairedProfiles=0;
+            for (const fl of grantFloors) {
+                const rep=repairSelectedRoles(copy,getContext(),fl,grantDecisionLogger(pendingAudit,copy,fl,'本地复核',true));
+                repairedGrants+=rep.grants;
+                repairedProfiles+=rep.profiles;
+            }
+            const localSettled=repairedGrants ? settleLocallyRepairedPending(copy,getContext(),grantFloors) : 0;
+            grantReview=await supplementBackfillKnowledge(copy,getContext(),grantFloors,{
+                signal:controller?.signal,check:checkpoint.check,setProgress,audit:pendingAudit
+            });
+            const totalSettled=localSettled+(grantReview.settled || 0);
+            if ((repairedProfiles || repairedGrants || grantReview.added || totalSettled) && active()) {
+                if (repairedGrants || grantReview.added || totalSettled) {
+                    updateCoverage(copy,[],{chat:getContext().chat,storyFilter:currentStoryFilter()});
+                }
+                await saveBackfill(checkpoint,copy);
+                appendWriteAudit(writeAudit,pendingAudit);
+                pendingAudit=null;
+                profileUpdatedCount+=repairedProfiles;
+                restoredGrants+=repairedGrants+grantReview.added;
+                if (totalSettled) {
+                    completed+=totalSettled;
+                    partialCount=Math.max(0,partialCount-totalSettled);
                 }
             }
         }
@@ -459,6 +518,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
         throw e;
     } finally {
         finishManualJob(job);
+        reconcileTransamSyncState(getContext(), { book: lastBook, bookName, notify: false });
         syncHaroBridgeState();
         refreshMemoryPanel();
         uiHooks.syncHaroFab();

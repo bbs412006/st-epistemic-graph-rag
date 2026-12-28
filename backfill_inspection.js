@@ -150,22 +150,54 @@ export function inspectBackfillSources(ctx, bookName, book, mode, snapshot, atte
     // A completed receipt for one owner does not settle a different owner.
     // Do not re-extract a whole verified reply to repair a single pair.
     const grantFloors=new Set();
-    if (mode==='gap') {
+    if (mode==='gap' || mode==='transam_gaps') {
         const inspect=new Set();
         for (const [floor,parts] of pieces) {
             if (parts.length!==1 || stale.has(floor) || hidden.has(floor) || quarantined.has(floor)) continue;
+            if (mode==='transam_gaps' && states.get(floor)!=='partial') continue;
             grantFloors.add(floor);
             if (!attemptedKeys || states.get(floor)==='partial') inspect.add(floor);
         }
-        if (inspect.size) for (const row of grantReviewSources(snapshot,ctx,inspect)) {
-            const {floor,event,only}=row;
-            if (states.get(floor)==='completed' || (only && (event.reviewPending || event.coverageComplete))) {
-                missing.add(floor);
-                covered.delete(floor);
-                states.set(floor,'partial');
-                if (only && (event.reviewPending || event.coverageComplete)) {
+        if (mode==='transam_gaps' && syncFloors) {
+            for (const floor of syncFloors) {
+                if (grantFloors.has(floor) || stale.has(floor) || hidden.has(floor) || quarantined.has(floor)) continue;
+                const row=chat[floor];
+                if (!row || row.is_user) continue;
+                const hasPending=[...snapshot.events.values()].some(ev =>
+                    ev?.messageId===floor && !ev.sourceDeleted && !ev.backfill?.sourceDeleted && ev.reviewPending);
+                if (hasPending) {
+                    grantFloors.add(floor);
+                    inspect.add(floor);
+                }
+            }
+        }
+        if (inspect.size) {
+            const grantOnlyFloors=new Set();
+            for (const row of grantReviewSources(snapshot,ctx,inspect)) {
+                const {floor,event,only}=row;
+                if (mode==='gap' && states.get(floor)==='completed') {
+                    missing.add(floor);
+                    covered.delete(floor);
+                    states.set(floor,'partial');
+                } else if (only && (event.reviewPending || (mode==='gap' && event.coverageComplete))) {
+                    missing.add(floor);
+                    covered.delete(floor);
+                    states.set(floor,'partial');
+                    grantOnlyFloors.add(floor);
                     const i=planned.findIndex(src=>!src.book && src.refs.length===1 && src.refs[0][0]===floor);
                     if (i>=0) planned.splice(i,1);
+                }
+            }
+            if (mode==='transam_gaps' && grantOnlyFloors.size) {
+                for (let i=planned.length-1; i>=0; i--) {
+                    const src=planned[i];
+                    if (!src.book) continue;
+                    const unresolved=src.refs
+                        .map(([fl])=>fl)
+                        .filter(fl=>!chat[fl]?.is_user && !settledUnit(states.get(fl)) && !covered.has(fl));
+                    if (unresolved.length && unresolved.every(fl=>grantOnlyFloors.has(fl))) {
+                        planned.splice(i,1);
+                    }
                 }
             }
         }

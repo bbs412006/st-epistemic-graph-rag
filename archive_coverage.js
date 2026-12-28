@@ -212,6 +212,7 @@ export function inspectTransamArchive(ctx, name, book, graph, { haroFollowups = 
     const states = new Map();
     let partial = 0;
     const gapFloorSet = new Set();
+    const filteredFloorSet = new Set();
     const emptyRealtimeSet = new Set();
 
     for (const source of valid) {
@@ -232,12 +233,14 @@ export function inspectTransamArchive(ctx, name, book, graph, { haroFollowups = 
             partial += cov.backfillPartialUnits;
         }
         for (const [fl] of cov.missingRefs) gapFloorSet.add(fl);
+        for (const fl of cov.filteredFloors || []) filteredFloorSet.add(fl);
         for (const fl of cov.emptyRealtimeFloors) emptyRealtimeSet.add(fl);
     }
 
     const converted = backfillConverted + realtimeCovered;
     const pending = Math.max(0, units.length - inputOnlyUnits - noFactsUnits - converted - partial);
     const gapFloors = [...gapFloorSet].sort((a, b) => a - b);
+    const filteredFloors = [...filteredFloorSet].sort((a, b) => a - b);
     const emptyRealtimeFloors = [...emptyRealtimeSet].sort((a, b) => a - b);
 
     // Retired records remain inspectable for audit, but are not work for the
@@ -263,6 +266,7 @@ export function inspectTransamArchive(ctx, name, book, graph, { haroFollowups = 
         realtimeCovered,
         pending,
         gapFloors,
+        ...(filteredFloors.length ? { filteredFloors } : {}),
         emptyRealtimeFloors,
         stale: stale.length,
         stalePersonalRepair: staleRepair.length,

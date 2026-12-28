@@ -10,7 +10,7 @@ import { playPanelMotion } from './ui_motion.js';
 import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
 
-const PANEL_VERSION = '3.3.0';
+const PANEL_VERSION = '3.3.1';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -6542,6 +6542,7 @@ function transamGapBreakdown(report) {
     const parts = [];
     if (report.partialFloors?.length) parts.push(`提取不完整 ${report.partialFloors.length} 楼`);
     if (report.unbuiltFloors?.length) parts.push(`未建图 ${report.unbuiltFloors.length} 楼`);
+    if (report.filteredFloors?.length) parts.push(`规则跳过 ${report.filteredFloors.length} 楼`);
     return parts.length ? ' · ' + parts.join(' · ') : '';
 }
 
@@ -6804,10 +6805,18 @@ function renderOverviewTab(panel, state) {
         if (ta.pendingSync) todos.push(`<li>${egIcon('stack')} 三红大总结新增 ${ta.pendingSync.count || 0} 楼，等待手动增量同步。</li>`);
         if (ta.report && (ta.report.pending > 0 || (Array.isArray(ta.report.gapFloors) && ta.report.gapFloors.length > 0))) {
             const gaps = Array.isArray(ta.report.gapFloors) ? ta.report.gapFloors : [];
-            const gapText = gaps.length
-                ? `（#${escapeHtml(gaps.slice(0, 6).join(', #'))}${gaps.length > 6 ? '…' : ''}）`
-                : '';
-            todos.push(`<li>${egIcon('book')} ${escapeHtml(transamOutstanding(ta.report))}${gapText}，可同步三红大总结补缺。</li>`);
+            const filtered = Array.isArray(ta.report.filteredFloors) ? ta.report.filteredFloors : [];
+            const filteredSet = new Set(filtered);
+            const actionable = gaps.filter(fl => !filteredSet.has(fl));
+            if (gaps.length > 0 && actionable.length === 0 && filtered.length > 0 && !ta.report.stale && !ta.report.partial) {
+                const skipText = `（#${escapeHtml(filtered.slice(0, 6).join(', #'))}${filtered.length > 6 ? '…' : ''}）`;
+                todos.push(`<li>${egIcon('book')} 有 ${filtered.length} 楼未命中正文筛选规则${skipText}，已按规则跳过；如需纳入记忆请检查正文提取规则。</li>`);
+            } else {
+                const gapText = gaps.length
+                    ? `（#${escapeHtml(gaps.slice(0, 6).join(', #'))}${gaps.length > 6 ? '…' : ''}）`
+                    : '';
+                todos.push(`<li>${egIcon('book')} ${escapeHtml(transamOutstanding(ta.report))}${gapText}，可同步三红大总结补缺。</li>`);
+            }
         }
         if (ta.report?.partial > 0) todos.push(`<li>${egIcon('grid')} 有 ${ta.report.partial} 个三红归档单元仅部分覆盖，建议同步补齐。</li>`);
         if (ta.detected && !ta.patched && ta.blockingHiddenFloors?.length) todos.push(`<li>${egIcon('warning')} 有 ${ta.blockingHiddenFloors.length} 个哈罗小幽灵楼可能阻塞原版三红大总结，可在设置或横幅一键释放。</li>`);
@@ -8403,11 +8412,16 @@ function syncPanelConfigFields(panel, state, ta, s) {
     const rep = ta?.report;
     const allCovered = transamFullyCovered(rep);
     const syncDisabled = !state.hasChat || !ta?.book || Boolean(state.running) || Boolean(ta?.busy) || graphApiDirty();
+    const repGaps = Array.isArray(rep?.gapFloors) ? rep.gapFloors : [];
+    const repFilteredSet = new Set(Array.isArray(rep?.filteredFloors) ? rep.filteredFloors : []);
+    const repActionableGaps = repGaps.filter(fl => !repFilteredSet.has(fl));
     const syncLabel = allCovered
         ? (rep.noFactsUnits ? '✓ 已核验，无需同步' : '✓ 实时图谱已全覆盖（无需同步）')
-        : (Array.isArray(rep?.gapFloors) && rep.gapFloors.length > 0
-            ? `补齐 ${rep.gapFloors.length} 个缺口楼层`
-            : '补齐缺口 / 同步三红');
+        : (repActionableGaps.length > 0
+            ? `补齐 ${repActionableGaps.length} 个缺口楼层`
+            : (repFilteredSet.size > 0 && !rep?.stale && !rep?.partial
+                ? `规则跳过 ${repFilteredSet.size} 楼（核对筛选）`
+                : '补齐缺口 / 同步三红'));
     panel.querySelectorAll('[data-action="syncTransam"]').forEach(btn => {
         btn.disabled = syncDisabled;
         if (!btn.closest('.egm-bridge-banner')) {

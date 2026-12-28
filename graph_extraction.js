@@ -6,7 +6,7 @@ import { auditWrite, auditReviewGaps, createWriteAudit, grantDecisionLogger } fr
 import { describeAssistantStoryBody, extractQueryFloorText, readTransAmCalendar, visibleGraphMarkup } from './story_filter.js';
 import { extractJsonPayload } from './model_json.js';
 import { findQuoteSpan, includesQuote } from './quote_match.js';
-import { floorStamp, rowData } from './floor_source.js';
+import { floorStamp, isReadableChatRow, rowData } from './floor_source.js';
 import { mergeTurnResponses, splitTurnSources } from './turn_chunks.js';
 import { repairTurnReferences, turnContinuityHint } from './turn_local.js';
 import { reviewTurn } from './turn_review.js';
@@ -33,6 +33,7 @@ import { backgroundSuspended, boundedTurnWait, createLinkedAbort, notifyTurnWait
 import { abortSilentJobsForChat, buildConnectionPaused, cachePart, recordSilentFailure, retryLabels } from './task_recovery.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { syncGhostHiddenFloors } from './ghost_tasks.js';
+import { reconcileTransamSyncState } from './transam_sync_state.js';
 
 // Legacy facts can omit an excerpt. A supplied excerpt must be in this
 // exact scene. Retain a rejected row's slot to preserve the partial result
@@ -202,7 +203,7 @@ export function settlePendingFloor(targetGraph, floor, ctx = getContext(), { all
     if (!event?.reviewPending || event.sourceDeleted || event.partialDelta || event.incompleteExtraction ||
         event.refusedGrantCount || event.rejectedPairs?.length || targetGraph.floorEvidence?.(floor).gap) return false;
     const row = ctx?.chat?.[floor];
-    if (!row || row.is_user || row.is_system) return false;
+    if (!isReadableChatRow(row)) return false;
     if (!matchesTurn(event, silentSource(ctx, floor, true))) return false;
     const raw = rowData(row).text;
     const prose = turnEvidence(raw, floor).prose;
@@ -579,7 +580,8 @@ async function _geCommitSilentExtractResult({
         // A display error must not request a second extraction of a saved turn.
         try {
             await syncGhostHiddenFloors(getContext());
-            if (panelState.mounted && currentChatId() === chatId) uiHooks.updateStatus();
+            const synced = reconcileTransamSyncState(getContext(), { notify: false });
+            if (synced.changed || (panelState.mounted && currentChatId() === chatId)) uiHooks.updateStatus();
         } catch (err) { log('建图已保存，界面刷新失败', err?.name); }
         return followUp ? missing : [];
     });
@@ -792,7 +794,8 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
                         await persistCurrentGraph(chatId);
                         try {
                             await syncGhostHiddenFloors(getContext());
-                            if (panelState.mounted && currentChatId() === chatId) uiHooks.updateStatus();
+                            const synced = reconcileTransamSyncState(getContext(), { notify: false });
+                            if (synced.changed || (panelState.mounted && currentChatId() === chatId)) uiHooks.updateStatus();
                         } catch (err) { log('建图已保存，界面刷新失败', err?.name); }
                     });
                 }

@@ -16,6 +16,7 @@ import { personaStamp } from './turn_source.js';
 import { analysisSnapshot } from './analysis_snapshot.js';
 import { recentEvidence, compactRecentMemory, finalizeStoryContext } from './story_context.js';
 import { isOpen as isMemoryCenterOpen, refreshMemoryPanel } from './memory_panel.js';
+import { reconcileTransamSyncState } from './transam_sync_state.js';
 
 // Reorder only known, unmodified blocks from this turn. ST can combine the
 // perspective and memory in one system message. Leave mixed prompts, provider
@@ -502,6 +503,7 @@ export async function filterOutgoingArchive(data) {
 
     if (report && currentChatId() === chatId && storeState.activeGraphChatId === chatId) {
         archiveState.transamReport = { ...report, chatId };
-        refreshMemoryPanel();
+        const synced = reconcileTransamSyncState(getContext(), { report, notify: true });
+        if (!synced.changed) refreshMemoryPanel();
     }
 }

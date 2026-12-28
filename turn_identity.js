@@ -1,8 +1,8 @@
 // Generation evidence is independent of UI log retention.
-import { floorStamp, rowData, hasManualHideMark } from './floor_source.js';
+import { floorStamp, rowData, isReadableChatRow } from './floor_source.js';
 
-export function pairedPlayer(prev) {
-    return prev?.is_user && !prev.is_system && !prev.is_hidden && !hasManualHideMark(prev)
+export function pairedPlayer(prev, { allowArchived = false } = {}) {
+    return prev?.is_user && isReadableChatRow(prev, { allowArchived, allowUser: true })
         ? { userStamp: floorStamp(prev), userSwipe: prev.swipe_id ?? 0 }
         : { userStamp: null, userSwipe: null };
 }

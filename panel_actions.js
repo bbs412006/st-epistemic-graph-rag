@@ -38,6 +38,7 @@ import { auditMemory } from './memory_audit.js';
 import { computeVisibleFullFloors, inferLatestSceneLocation, resolveActiveNpc, resolveLatestObservedPresence, resolveSceneNpcs, resolveVisiblePresentNpcsForNpc, transamWindowCoordinated } from './writing_context.js';
 import { previewBackfill } from './backfill_inspection.js';
 import { startBackfill, stopMemoryJob } from './backfill_tasks.js';
+import { reconcileTransamSyncState } from './transam_sync_state.js';
 import { startNpcRepair } from './npc_repair_task.js';
 import { currentRelations, inspectRelationPair, listNpcThreads, relationView } from './persona_link.js';
 import { beginManualJob, finishManualJob, manualTask, resetTurnQueue, rubyBusy } from './turn_lifecycle.js';
@@ -406,19 +407,8 @@ export const wandActions = {
         const postPresence = detectTransAmPresence(liveCtx, globalThis);
         report.kernel = postPresence.kernel;
         archiveState.transamReport = { ...report, chatId: id };
-        const verifiedBatches = Array.isArray(report.verifiedBatches) ? report.verifiedBatches : [];
-        const snapshotBatchVerified = !pendingSnapshot?.batch || verifiedBatches.includes(pendingSnapshot.batch);
-        if (
-            pendingSnapshot &&
-            archiveState.pendingTransamSync === pendingSnapshot &&
-            !postPresence.busy &&
-            report.units > 0 && report.converted + report.noFactsUnits === report.units && !report.gapFloors?.length &&
-            report.pending === 0 &&
-            report.stale === 0 &&
-            (report.partial || 0) === 0 &&
-            snapshotBatchVerified
-        ) {
-            archiveState.pendingTransamSync = null;
+        const synced = reconcileTransamSyncState(liveCtx, { report, pendingSnapshot, notify: false });
+        if (synced.changed) {
             syncHaroBridgeState();
             uiHooks.syncHaroFab();
         }
@@ -740,6 +730,7 @@ export const wandActions = {
             const settled = settlePendingFloor(graph, floor, ctx);
             await persistCurrentGraph(chatId);
             if (settled) await syncGhostHiddenFloors(getContext());
+            if (settled) reconcileTransamSyncState(getContext(), { notify: false });
             recordMemoryOp(chatId, {
                 opType: 'commitment',
                 floor,
@@ -1419,6 +1410,7 @@ export const wandActions = {
                 const settled = Number.isInteger(fact?.messageId) && settlePendingFloor(graph, fact.messageId, getContext());
                 await persistCurrentGraph(chatId);
                 if (settled) await syncGhostHiddenFloors(getContext());
+                reconcileTransamSyncState(getContext(), { notify: false });
                 recordMemoryOp(chatId, {
                     opType: 'tell',
                     floor: Number.isInteger(date) ? date : null,
