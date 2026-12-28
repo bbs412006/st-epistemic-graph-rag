@@ -9,7 +9,7 @@ import { mountChoices } from './ui_choices.js';
 import { playPanelMotion } from './ui_motion.js';
 import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
-import { RELATION_KIND_GROUPS } from './relation_history.js';
+import { relationPolarityLabel } from './relation_history.js';
 
 const PANEL_VERSION = '3.3.2';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
@@ -736,29 +736,6 @@ function legacyVectorBarHtml(inspector = {}) {
     </section>`;
 }
 
-let activeRelKindGroup = 'kin';
-
-function renderRelationKindPickerBody(currentKind = '') {
-    const groups = typeof RELATION_KIND_GROUPS !== 'undefined' && Array.isArray(RELATION_KIND_GROUPS) ? RELATION_KIND_GROUPS : [];
-    if (!groups.length) return '';
-    const activeGroup = groups.find(g => g.id === activeRelKindGroup) || groups[0];
-    const selected = new Set(String(currentKind || '').split(/[·\/、，,；;]+/u).map(s => s.trim()).filter(Boolean));
-    const tabs = groups.map(g =>
-        `<button type="button" class="egm-rel-kind-tab${g.id === activeGroup.id ? ' is-active' : ''}" data-action="relKindGroup" data-group-id="${escapeHtml(g.id)}">${escapeHtml(g.label)}</button>`
-    ).join('');
-    const tags = activeGroup.kinds.map(k =>
-        `<button type="button" class="egm-rel-kind-tag${selected.has(k) ? ' is-selected' : ''}" data-action="pickRelKind" data-kind="${escapeHtml(k)}">${escapeHtml(k)}</button>`
-    ).join('');
-    return `<div class="egm-rel-kind-tabs">${tabs}</div><div class="egm-rel-kind-tags">${tags}</div>`;
-}
-
-function syncRelationKindPicker(dlg) {
-    const body = dlg?.querySelector('[data-rel="kindPickerBody"]');
-    if (!body) return;
-    const current = dlg.querySelector('[data-rel-field="kind"]')?.value || '';
-    body.innerHTML = renderRelationKindPickerBody(current);
-}
-
 function relationEditorHtml() {
     return `<dialog class="egm-rel-editor" data-state="relationEditor" aria-labelledby="egm-relation-title" hidden>
       <div class="egm-rel-editor-grid">
@@ -768,22 +745,23 @@ function relationEditorHtml() {
         </label>
         <div class="egm-rel-pair">
           <label class="egm-meta-field"><span>关系定位</span>
-            <input class="text_pole" type="text" data-rel-field="kind" placeholder="可叠加如 同窗·暗恋，或自由输入" maxlength="32">
+            <input class="text_pole" type="text" data-rel-field="kind" placeholder="自由填写或由剧情自动概括（可·复合）" maxlength="32">
           </label>
           <label class="egm-meta-field"><span>情感倾向</span>
             <select class="text_pole" data-rel-field="polarity">
               <option value="">自动判断</option>
-              <option value="positive">亲近正念</option>
+              <option value="intimate">爱慕亲密</option>
+              <option value="positive">信赖友善</option>
+              <option value="reverent">敬重感恩</option>
               <option value="neutral">中立平淡</option>
-              <option value="tense">复杂紧张</option>
-              <option value="hostile">敌对冲突</option>
+              <option value="ambivalent">爱恨纠葛</option>
+              <option value="estranged">冷淡疏离</option>
+              <option value="tense">戒备紧张</option>
+              <option value="fearful">畏惧受制</option>
+              <option value="hostile">敌对仇恨</option>
             </select>
           </label>
         </div>
-        <details class="egm-rel-kind-picker" data-rel="kindPicker">
-          <summary>快捷关系标签（6 大类，可点选叠加）</summary>
-          <div data-rel="kindPickerBody">${renderRelationKindPickerBody('')}</div>
-        </details>
         <div class="egm-rel-pair">
           <label class="egm-meta-field"><span>态度</span>
             <input class="text_pole" type="text" data-rel-field="stance" placeholder="如，暗中戒备" maxlength="48">
@@ -817,8 +795,6 @@ function closeRelationEditor() {
     dlg.querySelectorAll('[data-rel-field]').forEach(el => { el.value = ''; });
     dlg.querySelector('[data-rel-field="target"]').innerHTML = '';
     dlg.querySelector('[data-rel="title"]').textContent = '';
-    const picker = dlg.querySelector('[data-rel="kindPicker"]');
-    if (picker) picker.open = false;
 }
 
 function fillRelationEditor() {
@@ -830,7 +806,6 @@ function fillRelationEditor() {
         const input = dlg.querySelector(`[data-rel-field="${field}"]`);
         if (input) input.value = old?.[field] || '';
     }
-    syncRelationKindPicker(dlg);
     dlg.querySelector('[data-action="deleteNpcRelation"]').hidden = !old;
     const name = id => data.people.find(n => n.id === id)?.name || id;
     dlg.querySelector('[data-rel="title"]').textContent = name(from) + ' → ' + name(target);
@@ -927,8 +902,10 @@ function roleRelationsHtml(inspector, from, relations, locked) {
         if (r.source === 'lorebook') metaParts.push('世界书');
         if (keyCount) metaParts.push(`关联 ${keyCount} 条事实`);
         if (Number.isInteger(r.updatedAtMsg)) metaParts.push(`第 ${r.updatedAtMsg} 楼`);
+        const polText = r.polarity && r.polarity !== 'neutral' && typeof relationPolarityLabel === 'function'
+            ? relationPolarityLabel(r.polarity) : '';
         return `<div class="egm-rel-row"${r.polarity ? ` data-polarity="${escapeHtml(r.polarity)}"` : ''}>
-        <span><strong>${label(from)} → ${r.targetLabel ? escapeHtml(r.targetLabel) : label(r.target)}</strong>${r.addressAs ? ` · <span class="egm-badge egm-rc-addr">称「${escapeHtml(r.addressAs)}」</span>` : ''}${r.kind ? ` · <span class="egm-badge">${escapeHtml(r.kind)}</span>` : ''}${r.stance ? ` · <span class="egm-badge">${escapeHtml(r.stance)}</span>` : ''}
+        <span><strong>${label(from)} → ${r.targetLabel ? escapeHtml(r.targetLabel) : label(r.target)}</strong>${r.addressAs ? ` · <span class="egm-badge egm-rc-addr">称「${escapeHtml(r.addressAs)}」</span>` : ''}${r.kind ? ` · <span class="egm-badge">${escapeHtml(r.kind)}</span>` : ''}${polText ? ` · <span class="egm-badge egm-rel-pol">${escapeHtml(polText)}</span>` : ''}${r.stance ? ` · <span class="egm-badge">${escapeHtml(r.stance)}</span>` : ''}
             ${r.trust ? ` · 信任 ${escapeHtml(r.trust)}` : ''}${r.note ? `<span class="egm-rel-note">${escapeHtml(r.note)}</span>` : ''}
             ${metaParts.length ? `<small>${escapeHtml(metaParts.join(' · '))}</small>` : ''}</span>
         <button type="button" class="menu_button egm-btn-sm" data-action="editRelation" data-from="${escapeHtml(from)}" data-target="${escapeHtml(r.target)}" ${locked ? 'disabled' : ''}>编辑</button>
@@ -4806,36 +4783,6 @@ async function handleNpcProfileAndRoleAction({ action, button, panel, memoryStat
         closeRelationEditor();
         return ACTION_HANDLED;
     }
-    if (action === 'relKindGroup') {
-        const gid = button.dataset.groupId || '';
-        if (gid && relationEdit?.dlg) {
-            activeRelKindGroup = gid;
-            syncRelationKindPicker(relationEdit.dlg);
-        }
-        return ACTION_HANDLED;
-    }
-    if (action === 'pickRelKind') {
-        const tag = String(button.dataset.kind || '').trim();
-        const input = relationEdit?.dlg?.querySelector('[data-rel-field="kind"]');
-        if (tag && input) {
-            const existing = String(input.value || '').split(/[·\/、，,；;]+/u).map(s => s.trim()).filter(Boolean);
-            const idx = existing.indexOf(tag);
-            if (idx >= 0) {
-                existing.splice(idx, 1);
-            } else {
-                existing.push(tag);
-            }
-            const next = existing.slice(-3);
-            let joined = next.join('·');
-            while (joined.length > 32 && next.length > 1) {
-                next.shift();
-                joined = next.join('·');
-            }
-            input.value = joined.slice(0, 32);
-            syncRelationKindPicker(relationEdit.dlg);
-        }
-        return ACTION_HANDLED;
-    }
     if (action === 'addCommitment' || action === 'editCommitment') {
         if (action === 'addCommitment' || button.dataset.owner === selectedNpcId) {
             openCommitmentEditor(button.dataset.cmtId);
@@ -6272,7 +6219,7 @@ const PANEL_ACTION_GROUPS = [
     ['memories', handleNpcProfileAndRoleAction, [
         'toggleAddNpc', 'toggleAddFact', 'toggleProfileEdit', 'cancelProfileEdit', 'saveNpcProfile', 'unlockField', 'seedNpcProfileFromLore',
         'selectPersona', 'editRelation', 'addRelation', 'saveNpcRelation', 'deleteNpcRelation',
-        'cancelRelation', 'relKindGroup', 'pickRelKind', 'addCommitment', 'editCommitment', 'cancelCommitment', 'saveCommitment',
+        'cancelRelation', 'addCommitment', 'editCommitment', 'cancelCommitment', 'saveCommitment',
         'resolveCommitment', 'consolidateNpcChapters', 'deleteNpcChapter', 'addManualFact',
         'memoryPage', 'editFact', 'cancelEditFact', 'collapseEditFact', 'saveEditFact',
         'openFollowups', 'backFromFollowups', 'toggleNpcManage', 'addNpc', 'archiveNpc', 'restoreNpc',

@@ -6,7 +6,7 @@
 import { icon } from './ui_art.js';
 import { marks, glyph, medal, backdrop } from './relation_art.js';
 import { captionY, layout, pageSize, route } from './relation_geometry.js';
-import { inferRelationPolarity } from './relation_history.js';
+import { inferRelationPolarity, relationPolarityLabel } from './relation_history.js';
 
 const charts = new WeakMap();
 let chartId = 0;
@@ -215,13 +215,15 @@ function record(m, a, b, editable, mark) {
     const floor=[srcTag,floorPart].filter(Boolean).join(' · ');
     const caption=`<span class="egm-rc-direction"><b>${esc(m.name(a))}</b> ${icon('forward')} <b>${esc(m.name(b))}</b></span>`;
     const pol=r ? edgePolarity(r) : '';
+    const polText=pol && pol!=='neutral' ? relationPolarityLabel(pol) : '';
+    const polBadge=polText ? `<span class="egm-rc-pol" data-polarity="${esc(pol)}">${esc(polText)}</span>` : '';
     const kindBadge=r?.kind ? `<span class="egm-rc-kind" data-polarity="${esc(pol)}">${esc(r.kind)}</span>` : '';
     const addrBadge=r?.addressAs ? `<span class="egm-rc-addr">称「${esc(r.addressAs)}」</span>` : '';
     const state=r
         ? (r.stance || (!r.kind && !r.addressAs) ? `<span class="egm-rc-stance">${esc(r.stance||'未填态度')}</span>` : '')
         : '<small>暂无记录</small>';
     return `<div class="egm-rc-record" data-star="${mark}"${pol ? ` data-polarity="${esc(pol)}"` : ''} ${pairAttrs(a,b)}>
-      <div class="egm-rc-row">${medal(mark)}${caption}${kindBadge}${addrBadge}${state}<small class="egm-rc-floor">${esc(floor)}</small>${edit}</div>
+      <div class="egm-rc-row">${medal(mark)}${caption}${kindBadge}${polBadge}${addrBadge}${state}<small class="egm-rc-floor">${esc(floor)}</small>${edit}</div>
       ${r?`<p>${r.trust?`<span>信任${esc(r.trust)}</span>`:''}${esc(r.note || '')}</p>`:''}
     </div>`;
 }

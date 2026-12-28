@@ -1093,7 +1093,7 @@ function graphRulesText(presetCalendar, allowBeliefs = true, { hybridLight = fal
  "grants":[{"npcId":"角色真名","factId":"fact_<n>","sourceType":"ACTOR|WITNESS|HEARSAY|INFERRED|RUMOR_FALSE","quote":"含角色名的正文逐字原句"}],
  "aliases":{"真名":["稳定专属昵称"]},
  "profilePatches":[{"npc":"角色真名","identity":"","affiliation":"","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quote":"具名原句"}],
- "relations":[{"from":"角色真名","to":"目标真名","kind":"师徒/同窗/同事/恋人/暗恋/盟友/共犯/交易对象/仇敌等","stance":"当下态度","polarity":"positive|neutral|tense|hostile","trust":"","note":"一句话心结","evidence":"具名原句","factId":"fact_<n>"}],
+ "relations":[{"from":"角色真名","to":"目标真名","kind":"据剧情自由概括(可·复合)","stance":"当下态度","polarity":"9类情感倾向","trust":"","note":"一句话心结","evidence":"具名原句","factId":"fact_<n>"}],
  "commitments":[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"","content":"","knowers":[],"withNpcs":[],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","factId":"fact_<n>","quote":"精确原句"}]${beliefsField},
  "noNewFacts":false}
 </ta_graph_delta>

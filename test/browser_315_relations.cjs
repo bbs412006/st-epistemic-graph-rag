@@ -121,29 +121,26 @@ async function verify(browser, width) {
         assert.match(filterNames, /萧既白/);
         assert.match(filterNames, /洛玉衡/);
 
-        // 3. Return to Relation Chart and edit 萧既白 -> 洛玉衡 with kind + polarity
+        // 3. Return to Relation Chart and edit 萧既白 -> 洛玉衡 with free-form kind + 9-way polarity
         await root.locator('[data-action="showRelations"]').click();
         await graphBox.locator('.egm-rc-record[data-from="洛玉衡"][data-to="萧既白"]').waitFor({ state: 'visible' });
         await graphBox.locator('[data-rc="edit"][data-from="萧既白"][data-to="洛玉衡"]').click();
         const editor = root.locator('[data-state="relationEditor"]');
         await editor.waitFor({ state: 'visible' });
-        await editor.locator('[data-rel="kindPicker"] > summary').click();
-        await editor.locator('[data-action="relKindGroup"][data-group-id="past"]').click();
-        await editor.locator('[data-action="pickRelKind"][data-kind="故人"]').click();
-        await editor.locator('[data-action="relKindGroup"][data-group-id="romance"]').click();
-        await editor.locator('[data-action="pickRelKind"][data-kind="暗恋"]').click();
-        assert.equal(await editor.locator('[data-rel-field="kind"]').inputValue(), '故人·暗恋');
-        await editor.locator('[data-action="pickRelKind"][data-kind="暗恋"]').click();
-        assert.equal(await editor.locator('[data-rel-field="kind"]').inputValue(), '故人');
-        await editor.locator('[data-rel-field="polarity"]').selectOption('positive');
+        assert.equal(await editor.locator('[data-rel="kindPicker"]').count(), 0, 'preset kind picker should be removed');
+        const polOptions = await editor.locator('[data-rel-field="polarity"] option').evaluateAll(els => els.map(e => e.value));
+        assert.deepEqual(polOptions, ['', 'intimate', 'positive', 'reverent', 'neutral', 'ambivalent', 'estranged', 'tense', 'fearful', 'hostile']);
+        await editor.locator('[data-rel-field="kind"]').fill('故人·暗恋');
+        await editor.locator('[data-rel-field="polarity"]').selectOption('intimate');
         await editor.locator('[data-rel-field="stance"]').fill('暗自回护');
         await editor.locator('[data-rel-field="note"]').fill('念及昔日情分');
         await editor.locator('[data-action="saveNpcRelation"]').click();
         await editor.waitFor({ state: 'hidden' });
 
         const recXiaoLuo = graphBox.locator('.egm-rc-record[data-from="萧既白"][data-to="洛玉衡"]');
-        assert.equal(await recXiaoLuo.getAttribute('data-polarity'), 'positive');
-        assert.equal(await recXiaoLuo.locator('.egm-rc-kind').textContent(), '故人');
+        assert.equal(await recXiaoLuo.getAttribute('data-polarity'), 'intimate');
+        assert.equal(await recXiaoLuo.locator('.egm-rc-kind').textContent(), '故人·暗恋');
+        assert.equal(await recXiaoLuo.locator('.egm-rc-pol').textContent(), '爱慕亲密');
         assert.match(await recXiaoLuo.innerText(), /暗自回护/);
         assert.equal(await graphBox.locator('.egm-rc-arc[data-from="萧既白"][data-to="洛玉衡"] .egm-rc-callout').textContent(), '暗自回护');
 

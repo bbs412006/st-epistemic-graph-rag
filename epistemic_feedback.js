@@ -442,8 +442,8 @@ export function selectSubjectiveRelations(relationsObj, { presentNpcs = [], quer
         if (presentSet.has(target)) priority += 3;
         if (target.length >= 2 && qLower.includes(target.toLowerCase())) priority += 2;
         if (prioritySet.has(target) || /^(?:玩家|主角|\{\{user\}\}|\{user\}|user)$/i.test(target)) priority += 1.5;
-        if (rel.polarity === 'hostile' || rel.polarity === 'tense') priority += 0.6;
-        else if (rel.kind) priority += 0.3;
+        if (['hostile', 'tense', 'ambivalent', 'intimate', 'fearful'].includes(rel.polarity)) priority += 0.6;
+        else if (rel.polarity === 'estranged' || rel.polarity === 'reverent' || rel.kind) priority += 0.35;
         if (Array.isArray(rel.keyFactIds) && rel.keyFactIds.length) priority += 0.3;
         list.push({ target, ...rel, priority });
     }

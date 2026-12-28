@@ -12,6 +12,7 @@ import { selectRelevantNpcChapters } from './chapter_consolidation.js';
 import { collectOpenEpistemicQuestions } from './epistemic_evolution.js';
 import { computeReunionAnchor } from './reunion_anchor.js';
 import { DEFAULT_RECALL_SINGLE_RULES, DEFAULT_RECALL_SCENE_RULES, interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
+import { relationPolarityLabel } from './relation_history.js';
 
 function formatRelationBrief(graph, r) {
     const kind = typeof r?.kind === 'string' ? r.kind.trim() : '';
@@ -19,9 +20,11 @@ function formatRelationBrief(graph, r) {
     const trust = typeof r?.trust === 'string' ? r.trust.trim() : '';
     const addressAs = typeof r?.addressAs === 'string' ? r.addressAs.trim() : '';
     const note = typeof r?.note === 'string' ? r.note.trim() : '';
+    const polLabel = !stance && r?.polarity && r.polarity !== 'neutral' ? relationPolarityLabel(r.polarity) : '';
     const headParts = [];
     if (kind) headParts.push(kind);
     if (stance && stance !== kind) headParts.push(stance);
+    else if (polLabel && polLabel !== kind) headParts.push(polLabel);
     const labelHead = headParts.join('·');
     const summaryBase = [labelHead, trust].filter(Boolean).join('/');
     const addrPart = addressAs && addressAs !== String(r?.target || '').trim() ? `称呼「${addressAs}」` : '';

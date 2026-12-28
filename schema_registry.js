@@ -67,7 +67,7 @@ export const EXTRACTION_SCHEMA_FIELDS = Object.freeze({
         Object.freeze({ key: 'to', type: 'string', required: true, pipelines: ['inline', 'silent', 'backfill', 'transam', 'relationReview'], example: 'B' }),
         Object.freeze({ key: 'kind', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'loreProfile', 'relationReview'], example: '' }),
         Object.freeze({ key: 'stance', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'loreProfile', 'relationReview'], example: '' }),
-        Object.freeze({ key: 'polarity', type: 'enum', enum: RELATION_POLARITIES, required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'loreProfile', 'relationReview'], example: 'positive|neutral|tense|hostile' }),
+        Object.freeze({ key: 'polarity', type: 'enum', enum: RELATION_POLARITIES, required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'loreProfile', 'relationReview'], example: RELATION_POLARITIES.join('|') }),
         Object.freeze({ key: 'trust', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'relationReview'], example: '' }),
         Object.freeze({ key: 'note', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'loreProfile', 'relationReview'], example: '' }),
         Object.freeze({ key: 'evidence', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'relationReview'], example: '' }),
@@ -111,7 +111,7 @@ export function renderPipelineSchema(pipeline, { allowBeliefs = false, includeQu
             : '{"items":[{"source":0,"grants":[{"factId":"原编号","npcId":"角色名","sourceType":"ACTOR","quote":"原句"}]}]}';
     }
     if (pipeline === 'relationReview') {
-        return '{"items":[{"source":0,"relations":[{"from":"A","to":"B","kind":"","stance":"","polarity":"positive|neutral|tense|hostile","trust":"","note":"","evidence":"原文完整句","factId":""}]}]}';
+        return `{"items":[{"source":0,"relations":[{"from":"A","to":"B","kind":"","stance":"","polarity":"${RELATION_POLARITIES.join('|')}","trust":"","note":"","evidence":"原文完整句","factId":""}]}]}`;
     }
     const factSample = {
         id: 'a',

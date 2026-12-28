@@ -19,7 +19,7 @@ import * as recallJudge from '../recall_judge.js';
 import { createMemoryLogStore } from '../memory_logs.js';
 import { matchesWriteRow } from '../write_audit.js';
 import { HARO_CLOSED_DATA_URL, HARO_OPEN_DATA_URL } from '../haro_assets.js';
-import { RELATION_KIND_GROUPS } from '../relation_history.js';
+import { relationPolarityLabel } from '../relation_history.js';
 
 const VOID_TAGS = new Set(['input', 'img', 'br', 'hr', 'meta', 'link']);
 const decodeEntities = str => String(str || '').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
@@ -180,7 +180,7 @@ export async function bootHarness({ chatId = 'chat-A', bookName = '', bookData =
         matchesWriteRow,
         HARO_CLOSED_DATA_URL,
         HARO_OPEN_DATA_URL,
-        RELATION_KIND_GROUPS,
+        relationPolarityLabel,
         POPUP_TYPE: { DISPLAY: 'display' },
         Popup: class {
             constructor(html, _t, _i, opts = {}) {

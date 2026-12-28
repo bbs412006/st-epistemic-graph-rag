@@ -1,15 +1,12 @@
 import { RECALL_V2_WEIGHTS, buildRecallStrengthIndex, buildSelfNameSet, computeRoleSalience, computeRrfScores } from './recall_signals.js';
 import { formatRelativeTimeOffset, parseStoryDayKey, validEmbedding, words } from './graph_primitives.js';
 import { containsLabel } from './recall_paths.js';
-import { inferRelationPolarity } from './relation_history.js';
+import { inferRelationPolarity, RELATION_POLARITY_META } from './relation_history.js';
 import { classifyMemoryTier, collectProtectedAnchorFactIds } from './memory_tiers.js';
 
-const RELATION_POLARITY_WEIGHT = Object.freeze({
-    hostile: 1.0,
-    tense: 0.85,
-    positive: 0.70,
-    neutral: 0.45
-});
+const RELATION_POLARITY_WEIGHT = Object.freeze(Object.fromEntries(
+    Object.entries(RELATION_POLARITY_META).map(([k, v]) => [k, v.weight])
+));
 
 // Score the authorized account while the query vector is in flight.
 export function scoreLocalEvidence(view, evidence, vector) {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { LongTermEpistemicGraph as Graph } from '../long_term_graph_rag.js';
 import { characterSheet } from '../character_sheet.js';
 import { buildDynamicStateAnchors } from '../turn_local.js';
-import { RELATION_KIND_GROUPS, mergeRelationKind, inferRelationPolarity } from '../relation_history.js';
+import { RELATION_POLARITIES, normalizeRelationPolarity, relationPolarityLabel, mergeRelationKind, inferRelationPolarity } from '../relation_history.js';
 import { verifyRelationClaimDetailed, relationSentences } from '../relation_evidence.js';
 import { extractHeuristicRelationsFromLore, buildSilentTurnExtractionMessages } from '../lore_profile_sync.js';
 import { extractionRules } from '../extraction_rules.js';
@@ -254,32 +254,66 @@ test('5. 极简在场现状锚点与完整建图模板校验（零私密泄漏�
     }
 });
 
-test('6. 六大类人物关系类型扩展、复合关系演进、冲突替换与世界书/正文双路核验', () => {
-    assert.equal(RELATION_KIND_GROUPS.length, 6);
-    const totalKinds = RELATION_KIND_GROUPS.reduce((sum, g) => sum + g.kinds.length, 0);
-    assert.ok(totalKinds >= 65, `关系预设应覆盖 >= 65 种类型，实际 ${totalKinds}`);
+test('6. 九类情感倾向体系、中英同义归一、自由概括复合关系演进与世界书/正文双路核验', () => {
+    assert.deepEqual(RELATION_POLARITIES, [
+        'intimate', 'positive', 'reverent', 'neutral', 'ambivalent', 'estranged', 'tense', 'fearful', 'hostile'
+    ]);
+    assert.equal(relationPolarityLabel('intimate'), '爱慕亲密');
+    assert.equal(relationPolarityLabel('ambivalent'), '爱恨纠葛');
+    assert.equal(relationPolarityLabel('fearful'), '畏惧受制');
+    assert.equal(relationPolarityLabel('estranged'), '冷淡疏离');
+    assert.equal(relationPolarityLabel('reverent'), '敬重感恩');
 
-    // 复合关系增量叠加与互斥转型替换
+    // 中英文同义词容错归一化
+    assert.equal(normalizeRelationPolarity('爱慕亲密'), 'intimate');
+    assert.equal(normalizeRelationPolarity('romantic'), 'intimate');
+    assert.equal(normalizeRelationPolarity('敬重'), 'reverent');
+    assert.equal(normalizeRelationPolarity('love-hate'), 'ambivalent');
+    assert.equal(normalizeRelationPolarity('冷淡疏离'), 'estranged');
+    assert.equal(normalizeRelationPolarity('害怕'), 'fearful');
+
+    // 九类情感倾向自动推断（当下态度优先于静态关系词）
+    assert.equal(inferRelationPolarity({ kind: '暗恋', stance: '倾心' }), 'intimate');
+    assert.equal(inferRelationPolarity({ kind: '旧爱', stance: '仍然深爱' }), 'intimate');
+    assert.equal(inferRelationPolarity({ kind: '青梅竹马' }), 'positive');
+    assert.equal(inferRelationPolarity({ kind: '救命恩人', stance: '十分感激' }), 'reverent');
+    assert.equal(inferRelationPolarity({ stance: '口硬心软' }), 'ambivalent');
+    assert.equal(inferRelationPolarity({ kind: '宿敌', stance: '又爱又恨' }), 'ambivalent');
+    assert.equal(inferRelationPolarity({ stance: '失望寒心' }), 'estranged');
+    assert.equal(inferRelationPolarity({ kind: '竞争对手' }), 'tense');
+    assert.equal(inferRelationPolarity({ stance: '畏惧屈服' }), 'fearful');
+    assert.equal(inferRelationPolarity({ kind: '弑亲仇人' }), 'hostile');
+    assert.equal(inferRelationPolarity({ stance: '平淡' }), 'neutral');
+
+    // 自由概括的复合关系自动叠加与冲突/阶段演进
     assert.equal(mergeRelationKind('同窗', '暗恋'), '同窗·暗恋');
     assert.equal(mergeRelationKind('同窗·暗恋', '恋人'), '同窗·恋人');
     assert.equal(mergeRelationKind('同窗·恋人', '前任'), '同窗·前任');
+    assert.equal(mergeRelationKind('地下线人', '救命恩人'), '地下线人·救命恩人');
     assert.equal(mergeRelationKind('盟友', '仇敌'), '仇敌');
     assert.equal(mergeRelationKind('素昧平生', '同事'), '同事');
 
-    // 极性自动推断覆盖新关系类型
-    assert.equal(inferRelationPolarity({ kind: '青梅竹马' }), 'positive');
-    assert.equal(inferRelationPolarity({ kind: '竞争对手' }), 'tense');
-    assert.equal(inferRelationPolarity({ kind: '弑亲仇人' }), 'hostile');
-
-    // 图谱回放中 story 关系自动复合演进，手改可任意校正，后续楼层仍可继续演进
+    // 图谱回放中 story 关系自动复合演进 + 9 类情感进入正文提示词（无 stance 时透出情感标签）
     const g = new Graph();
     g.registerNpc('沈星');
     g.registerNpc('林舟');
-    g.updateNpcRelation('沈星', '林舟', { kind: '室友', stance: '友善' }, { floor: 1, source: 'story' });
-    g.updateNpcRelation('沈星', '林舟', { kind: '暗恋', stance: '暗中在意' }, { floor: 4, source: 'story' });
+    g.updateNpcRelation('沈星', '林舟', { kind: '室友', stance: '友善', polarity: 'positive' }, { floor: 1, source: 'story' });
+    g.updateNpcRelation('沈星', '林舟', { kind: '暗恋', stance: '暗中倾心', polarity: 'intimate' }, { floor: 4, source: 'story' });
     assert.equal(g.getNpcRelationsAtFloor('沈星', 4)['林舟'].kind, '室友·暗恋');
-    g.updateNpcRelation('沈星', '林舟', { kind: '恋人', stance: '深爱' }, { floor: 8, source: 'story' });
+    assert.equal(g.getNpcRelationsAtFloor('沈星', 4)['林舟'].polarity, 'intimate');
+    g.updateNpcRelation('沈星', '林舟', { kind: '恋人', stance: '又爱又恨', polarity: 'ambivalent' }, { floor: 8, source: 'story' });
     assert.equal(g.getNpcRelationsAtFloor('沈星', 8)['林舟'].kind, '室友·恋人');
+    assert.equal(g.getNpcRelationsAtFloor('沈星', 8)['林舟'].polarity, 'ambivalent');
+
+    // 仅含 kind + 强情感倾向（未填 stance）时，buildEpistemicPrompt 仍把情感倾向带给模型
+    g.registerNpc('陆沉');
+    g.updateNpcRelation('沈星', '陆沉', { kind: '旧主', polarity: 'fearful' }, { floor: 8, source: 'story' });
+    const prompt = g.buildEpistemicPrompt({
+        npcId: '沈星',
+        queryText: '陆沉来了',
+        queryContext: { presentNpcs: ['陆沉'], currentMsgId: 9 }
+    });
+    assert.match(prompt, /陆沉（旧主·畏惧受制）/);
 
     // 正文现代关系证据核验通过（室友/合伙人/竞争对手/暗恋）
     for (const [prose, kind, stance] of [

@@ -1,39 +1,56 @@
 // A relationship has one owner and one target. Each revision records only
 // fields supplied by that change, never the inherited state of other floors.
-export const RELATION_POLARITIES = Object.freeze(['positive', 'neutral', 'tense', 'hostile']);
-export const RELATION_KIND_GROUPS = Object.freeze([
-    Object.freeze({
-        id: 'kin',
-        label: '亲缘成长',
-        kinds: Object.freeze(['亲人', '父子', '母女', '兄妹', '姐弟', '义兄妹', '养父母', '监护人', '青梅竹马', '发小', '家族世交', '联姻'])
-    }),
-    Object.freeze({
-        id: 'romance',
-        label: '情感纠葛',
-        kinds: Object.freeze(['恋人', '夫妻', '未婚夫妻', '道侣', '暗恋', '单恋', '暧昧对象', '前任', '旧爱', '白月光', '替身', '契约伴侣', '欢喜冤家', '情敌', '单向执念'])
-    }),
-    Object.freeze({
-        id: 'work',
-        label: '师承职场',
-        kinds: Object.freeze(['师徒', '同门', '导师学生', '同窗', '同学', '学长学姐', '室友', '邻居', '上司下属', '同事', '合伙人', '搭档', '雇主雇员', '医患', '客户', '保镖雇主', '房东租客'])
-    }),
-    Object.freeze({
-        id: 'alliance',
-        label: '合作利益',
-        kinds: Object.freeze(['挚友', '闺蜜', '好友', '盟友', '战友', '队友', '同伴', '交易对象', '金主', '线人', '情报贩子', '共犯', '帮凶', '庇护者', '债主债务人', '互相利用'])
-    }),
-    Object.freeze({
-        id: 'conflict',
-        label: '对立博弈',
-        kinds: Object.freeze(['竞争对手', '宿敌', '仇敌', '死对头', '政敌', '猎人与猎物', '监视与被监视', '看守与囚徒', '挟制与被挟制', '旧主叛徒', '弑亲仇人'])
-    }),
-    Object.freeze({
-        id: 'past',
-        label: '过往缘分',
-        kinds: Object.freeze(['救命恩人', '故人', '旧识', '失散重逢', '素昧平生', '一面之缘'])
-    })
+export const RELATION_POLARITIES = Object.freeze([
+    'intimate',
+    'positive',
+    'reverent',
+    'neutral',
+    'ambivalent',
+    'estranged',
+    'tense',
+    'fearful',
+    'hostile'
 ]);
+export const RELATION_POLARITY_META = Object.freeze({
+    intimate:   Object.freeze({ label: '爱慕亲密', short: '爱慕', weight: 0.90, highPriority: true }),
+    positive:   Object.freeze({ label: '信赖友善', short: '友善', weight: 0.70, highPriority: false }),
+    reverent:   Object.freeze({ label: '敬重感恩', short: '敬重', weight: 0.75, highPriority: false }),
+    neutral:    Object.freeze({ label: '中立平淡', short: '中立', weight: 0.45, highPriority: false }),
+    ambivalent: Object.freeze({ label: '爱恨纠葛', short: '纠葛', weight: 0.92, highPriority: true }),
+    estranged:  Object.freeze({ label: '冷淡疏离', short: '疏离', weight: 0.78, highPriority: false }),
+    tense:      Object.freeze({ label: '戒备紧张', short: '紧张', weight: 0.85, highPriority: true }),
+    fearful:    Object.freeze({ label: '畏惧受制', short: '畏惧', weight: 0.88, highPriority: true }),
+    hostile:    Object.freeze({ label: '敌对仇恨', short: '敌对', weight: 1.00, highPriority: true })
+});
 const POLARITY_SET = new Set(RELATION_POLARITIES);
+const POLARITY_ALIAS_MAP = new Map(Object.entries({
+    // intimate
+    '爱慕亲密': 'intimate', '爱慕': 'intimate', '亲密': 'intimate', '恋慕': 'intimate', '深爱': 'intimate', '暧昧': 'intimate', '倾心': 'intimate',
+    romantic: 'intimate', love: 'intimate', affectionate: 'intimate', crush: 'intimate', fond: 'intimate',
+    // positive
+    '信赖友善': 'positive', '亲近正念': 'positive', '友善': 'positive', '信赖': 'positive', '亲近': 'positive', '友好': 'positive', '信任': 'positive',
+    friendly: 'positive', warm: 'positive', trusting: 'positive', ally: 'positive',
+    // reverent
+    '敬重感恩': 'reverent', '敬重': 'reverent', '感恩': 'reverent', '崇拜': 'reverent', '仰慕': 'reverent', '尊敬': 'reverent', '效忠': 'reverent',
+    respectful: 'reverent', respect: 'reverent', grateful: 'reverent', devoted: 'reverent', loyal: 'reverent', admiring: 'reverent',
+    // neutral
+    '中立平淡': 'neutral', '中立': 'neutral', '平淡': 'neutral', '普通': 'neutral', '淡然': 'neutral',
+    // ambivalent
+    '爱恨纠葛': 'ambivalent', '纠葛': 'ambivalent', '复杂': 'ambivalent', '矛盾': 'ambivalent', '复杂矛盾': 'ambivalent', '又爱又恨': 'ambivalent', '执念': 'ambivalent',
+    conflicted: 'ambivalent', complicated: 'ambivalent', mixed: 'ambivalent', obsessive: 'ambivalent', guilty: 'ambivalent', 'love-hate': 'ambivalent',
+    // estranged
+    '冷淡疏离': 'estranged', '疏离': 'estranged', '冷淡': 'estranged', '冷漠': 'estranged', '疏远': 'estranged', '失望': 'estranged', '寒心': 'estranged',
+    cold: 'estranged', distant: 'estranged', alienated: 'estranged', indifferent: 'estranged', detached: 'estranged',
+    // tense
+    '戒备紧张': 'tense', '复杂紧张': 'tense', '紧张': 'tense', '戒备': 'tense', '警惕': 'tense', '防备': 'tense', '怀疑': 'tense', '敌对竞争': 'tense',
+    wary: 'tense', suspicious: 'tense', guarded: 'tense', rival: 'tense', competitive: 'tense',
+    // fearful
+    '畏惧受制': 'fearful', '畏惧': 'fearful', '恐惧': 'fearful', '受制': 'fearful', '害怕': 'fearful', '屈服': 'fearful',
+    afraid: 'fearful', scared: 'fearful', intimidated: 'fearful', terrified: 'fearful', submissive: 'fearful',
+    // hostile
+    '敌对仇恨': 'hostile', '敌对冲突': 'hostile', '敌对': 'hostile', '仇恨': 'hostile', '敌视': 'hostile', '厌恶': 'hostile',
+    enemy: 'hostile', hatred: 'hostile', antagonistic: 'hostile', nemesis: 'hostile', hateful: 'hostile'
+}));
 const fields = ['kind', 'stance', 'polarity', 'trust', 'addressAs', 'note', 'evidenceFactId', 'keyFactIds'];
 const validFloor = n => Number.isInteger(n) && n >= 0;
 const manual = rev => rev.source === 'manual';
@@ -46,9 +63,14 @@ const filled = obj => Object.keys(obj).length > 0;
 const stored = raw => raw && typeof raw === 'object' && !Array.isArray(raw);
 const ADDRESS_PRONOUN_RE = /^(?:你|您|他|她|它|对方|你们|他们|她们|这人|那人|某人|别人|那位|这位)$/u;
 
-const HOSTILE_RE = /敌视|仇敌|宿敌|死敌|死对头|弑亲仇人|旧主叛徒|仇恨|怨恨|怨毒|憎恨|杀意|决裂|绝交|断交|背叛|痛恨|厌恶|讨厌|反感|恨意|仇人|仇怨|敌对|恨不得|不共戴天|\b(?:hostile|enemy|hatred|nemesis)\b/iu;
-const TENSE_RE = /警惕|提防|戒备|防备|怀疑|猜忌|多疑|忌惮|疑虑|冷淡|疏远|疏离|不满|愧疚|亏欠|挟制|控制|威胁|强迫|软禁|囚禁|羞辱|情敌|竞争对手|竞争|对手|政敌|猎人与猎物|监视与被监视|看守与囚徒|互相利用|替身|契约伴侣|单向执念|债主债务人|试探|复杂|爱恨|纠葛|纠缠|占有|偏执|执念|吃醋|醋意|嫉妒|警觉|畏惧|惧怕|害怕|失望|寒心|轻蔑|鄙夷|不屑|嫌弃|嘲讽|不再信任|不信任|偏低|很低|极低|较低|完全丧失|荡然无存|\b(?:tense|wary|suspicious|rival|guarded)\b/iu;
-const POSITIVE_RE = /信任|信赖|信得过|信服|亲近|喜欢|爱慕|暗恋|单恋|暧昧对象|暧昧|白月光|爱上|深爱|恋人|道侣|夫妻|未婚[夫妻]|挚友|好友|闺蜜|密友|盟友|同盟|伙伴|搭档|战友|队友|合伙人|感激|感谢|感恩|欣赏|尊重|敬重|尊敬|依赖|依恋|敬佩|崇拜|仰慕|倾心|动心|心动|迷恋|好感|友善|友好|关心|牵挂|心疼|怜惜|温柔|宠溺|纵容|偏爱|护短|庇护者|庇护|救命恩人|恩人|救命|亲人|挚爱|青梅竹马|发小|养父母|监护人|义兄妹|师徒|师尊|师父|欢喜冤家|很高|极高|较高|偏高|\b(?:positive|ally|friend|trust|love|loyal)\b/iu;
+const HOSTILE_RE = /敌视|仇敌|宿敌|死敌|死对头|弑亲仇人|旧主叛徒|仇恨|怨恨|怨毒|憎恨|杀意|决裂|绝交|断交|背叛|痛恨|厌恶|讨厌|反感|恨意|仇人|仇怨|敌对|恨不得|不共戴天|\b(?:hostile|enemy|hatred|nemesis|hateful)\b/iu;
+const AMBIVALENT_RE = /爱恨|纠葛|纠缠|口硬心软|又爱又恨|愧疚|亏欠|占有欲?|偏执|执念|单向执念|吃醋|醋意|嫉妒|替身|复杂矛盾|既.{1,6}又|矛盾|难舍难分|拉扯|欢喜冤家|\b(?:ambivalent|conflicted|complicated|obsessive|love-hate)\b/iu;
+const FEARFUL_RE = /畏惧|惧怕|恐惧|害怕|战战兢兢|胆寒|发怵|受制|挟制|控制|威胁|强迫|软禁|囚禁|羞辱|屈服|讨饶|猎人与猎物|看守与囚徒|监视与被监视|\b(?:fearful|afraid|scared|intimidated|terrified|submissive)\b/iu;
+const TENSE_RE = /警惕|提防|戒备|防备|怀疑|猜忌|多疑|忌惮|疑虑|情敌|竞争对手|竞争|对手|政敌|互相利用|债主债务人|试探|警觉|不再信任|不信任|偏低|很低|极低|较低|完全丧失|荡然无存|\b(?:tense|wary|suspicious|rival|guarded)\b/iu;
+const ESTRANGED_RE = /冷淡|疏远|疏离|冷漠|失望|寒心|轻蔑|鄙夷|不屑|嫌弃|嘲讽|敷衍|形同陌路|渐行渐远|淡漠|绝情|不耐|前任|旧爱|\b(?:estranged|cold|distant|alienated|indifferent)\b/iu;
+const INTIMATE_RE = /恋人|道侣|夫妻|未婚[夫妻]|契约伴侣|暗恋|单恋|暧昧对象|暧昧|白月光|喜欢|爱慕|爱上|深爱|倾心|动心|心动|迷恋|痴迷|宠溺|纵容|偏爱|依恋|温柔|心疼|怜惜|好感|亲密|挚爱|\b(?:intimate|romantic|love|affectionate|crush)\b/iu;
+const REVERENT_RE = /敬重|尊敬|敬佩|崇拜|仰慕|敬畏|感激|感谢|感恩|报恩|救命恩人|恩人|救命|效忠|追随|仰仗|师尊|师父|恩师|庇护者|\b(?:reverent|respectful|grateful|devoted|loyal|admiring)\b/iu;
+const POSITIVE_RE = /信任|信赖|信得过|信服|亲近|挚友|好友|闺蜜|密友|盟友|同盟|伙伴|搭档|战友|队友|合伙人|欣赏|尊重|依赖|友善|友好|关心|牵挂|护短|庇护|亲人|青梅竹马|发小|养父母|监护人|义兄妹|师徒|很高|极高|较高|偏高|\b(?:positive|ally|friend|trust|friendly|warm)\b/iu;
 
 const STRANGER_KIND_RE = /^(?:素昧平生|陌生人|一面之缘)$/u;
 const ROMANCE_EARLY_RE = /^(?:暗恋|单恋|暧昧|暧昧对象)$/u;
@@ -98,22 +120,42 @@ export function mergeRelationKind(prevKind, nextKind) {
 export function normalizeRelationPolarity(raw) {
     if (typeof raw !== 'string') return '';
     const v = raw.trim().toLowerCase();
-    return POLARITY_SET.has(v) ? v : '';
+    if (!v) return '';
+    if (POLARITY_SET.has(v)) return v;
+    return POLARITY_ALIAS_MAP.get(v) || '';
+}
+
+export function relationPolarityLabel(pol, { short = false } = {}) {
+    const meta = RELATION_POLARITY_META[normalizeRelationPolarity(pol)];
+    if (!meta) return '';
+    return short ? meta.short : meta.label;
+}
+
+function classifyPolarityText(text) {
+    if (!text) return '';
+    if (HOSTILE_RE.test(text)) return 'hostile';
+    if (AMBIVALENT_RE.test(text)) return 'ambivalent';
+    if (FEARFUL_RE.test(text)) return 'fearful';
+    if (TENSE_RE.test(text)) return 'tense';
+    if (ESTRANGED_RE.test(text)) return 'estranged';
+    if (INTIMATE_RE.test(text)) return 'intimate';
+    if (REVERENT_RE.test(text)) return 'reverent';
+    if (POSITIVE_RE.test(text)) return 'positive';
+    return '';
 }
 
 export function inferRelationPolarity({ kind = '', stance = '', trust = '', polarity = '' } = {}) {
     const explicit = normalizeRelationPolarity(polarity);
     if (explicit) return explicit;
-    const primary = `${stance || ''} ${kind || ''}`.trim();
-    const combined = `${primary} ${trust || ''}`.trim();
-    if (!combined) return '';
-    if (HOSTILE_RE.test(primary)) return 'hostile';
-    if (TENSE_RE.test(primary)) return 'tense';
-    if (POSITIVE_RE.test(primary)) return 'positive';
-    if (HOSTILE_RE.test(combined)) return 'hostile';
-    if (TENSE_RE.test(combined)) return 'tense';
-    if (POSITIVE_RE.test(combined)) return 'positive';
-    return 'neutral';
+    const stanceText = typeof stance === 'string' ? stance.trim() : '';
+    const kindText = typeof kind === 'string' ? kind.trim() : '';
+    const trustText = typeof trust === 'string' ? trust.trim() : '';
+    if (!stanceText && !kindText && !trustText) return '';
+    // Prioritize current subjective stance over static social role kind, then fall back to kind and trust.
+    return classifyPolarityText(stanceText)
+        || classifyPolarityText(kindText)
+        || classifyPolarityText(trustText)
+        || 'neutral';
 }
 
 function cleanFactIdList(raw) {
