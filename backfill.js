@@ -29,6 +29,6 @@ export { shareBackfillFact, mergeBackfillItem, applyBackfillPersonaGrants, apply
 export { confirmedCandidate, buildFloorCoverageIndex, completeBackfillUnit, settledUnit, backfillUnitStatus,
     reviewRealtime, effectiveRealtimeFloors, updateCoverage, replyStatus, floorStatusLists } from './floor_coverage.js';
 export { assessTransamSourceCoverage, assessFloorsRealtimeCoverage, planTransamGapSources, openGraphThreads,
-    inspectTransamArchive } from './archive_coverage.js';
+    inspectTransamArchive, acceptTransamArchiveGaps } from './archive_coverage.js';
 export { outgoingText, isTransAmAuxiliaryMessage, replaceOutgoingText } from './outgoing_text.js';
 export { filterConvertedArchive } from './archive_delivery.js';

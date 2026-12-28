@@ -277,3 +277,112 @@ export function inspectTransamArchive(ctx, name, book, graph, { haroFollowups = 
         note: haroFollowups ? '约定与伏笔由哈啰管理，旧未决清单保留在原书。' : '作者视角诊断，未注入角色提示；伏笔匹配仅为字面线索，不自动改写三红数据。'
     };
 }
+
+export function acceptTransamArchiveGaps(ctx, bookName, book, graph, { storyFilter = null } = {}) {
+    if (!ctx || !bookName || !book || !graph) return { acceptedFloors: [], acceptedUnits: 0 };
+    const chat = Array.isArray(ctx.chat) ? ctx.chat : [];
+    const valid = bookSources(bookName, book, chat);
+    if (!valid.length) return { acceptedFloors: [], acceptedUnits: 0 };
+    const compiled = compileBackfillStoryFilter(storyFilter);
+    if (!compiled.valid) throw invalidStoryFilterError(compiled);
+
+    const before = inspectTransamArchive(ctx, bookName, book, graph, { requireKnowledge: true, storyFilter });
+    const filteredSet = new Set(before.filteredFloors || []);
+    const targetFloors = (before.gapFloors || []).filter(fl => !filteredSet.has(fl));
+    const idx = buildFloorCoverageIndex(graph, { requireKnowledge: true });
+    const acceptedFloors = [];
+    let acceptedUnits = 0;
+
+    for (const floor of targetFloors) {
+        const row = chat[floor];
+        if (!row || row.is_user) continue;
+        const stamp = floorStamp(row);
+        const swipe = row.swipe_id ?? 0;
+        let floorChanged = false;
+        for (const ev of graph.events?.values() || []) {
+            if (!ev || ev.backfill || ev.npcRepair || ev.sourceDeleted || ev.messageId !== floor) continue;
+            if (ev.floorStamp && ev.floorStamp !== stamp) continue;
+            if (ev.swipe != null && ev.swipe !== swipe) continue;
+            if (ev.reviewPending || ev.incompleteExtraction || ev.rejectedPairs?.length || ev.refusedGrantCount) {
+                delete ev.reviewPending;
+                delete ev.incompleteExtraction;
+                delete ev.rejectedPairs;
+                delete ev.refusedGrantCount;
+                ev.manualAccepted = true;
+                floorChanged = true;
+            }
+        }
+        const raw = buildRawFloorSource(floor, row, stamp, compiled);
+        if (raw.ok) {
+            for (const part of splitSource(raw.source, '')) {
+                const unit = resolveBackfillUnit(graph, { ...part, swipe }, idx);
+                const st = backfillUnitStatus(graph, unit, idx);
+                if (settledUnit(st)) continue;
+                const existing = graph.events.get(unit.key);
+                const matchesExisting = Boolean(
+                    existing && !existing.sourceDeleted && existing.backfill &&
+                    !existing.backfill.book && !existing.backfill.sourceDeleted &&
+                    existing.backfill.stamp === unit.stamp &&
+                    (existing.backfill.swipe == null || existing.backfill.swipe === swipe)
+                );
+                if (matchesExisting) {
+                    delete existing.reviewPending;
+                    delete existing.backfill.rejectedFactIds;
+                    delete existing.backfill.refusedGrantCount;
+                    existing.backfill.manualAccepted = true;
+                    if (idx.usableEvents.has(unit.key)) {
+                        existing.backfill.usable = true;
+                        existing.backfill.archiveComplete = true;
+                    } else {
+                        delete existing.backfill.archiveComplete;
+                        delete existing.backfill.attemptOnly;
+                        existing.backfill.usable = false;
+                        existing.backfill.noNewFacts = true;
+                    }
+                } else {
+                    graph.events.set(unit.key, {
+                        id: unit.key,
+                        messageId: floor,
+                        participants: [],
+                        backfill: {
+                            stamp: unit.stamp,
+                            swipe,
+                            refs: unit.refs,
+                            book: '',
+                            noNewFacts: true,
+                            manualAccepted: true
+                        }
+                    });
+                }
+                floorChanged = true;
+            }
+        }
+        if (floorChanged) acceptedFloors.push(floor);
+    }
+
+    const nextIdx = buildFloorCoverageIndex(graph, { requireKnowledge: true });
+    for (const source of valid) {
+        const cov = assessTransamSourceCoverage(source, bookName, graph, chat, { requireKnowledge: true, index: nextIdx, storyFilter });
+        if (cov.complete || cov.status === 'no_new_facts' || cov.status === 'input_only') continue;
+        for (const unit of splitSource(source, bookName)) {
+            const ev = graph.events.get(unit.key);
+            const r = ev?.backfill;
+            if (!r || r.sourceDeleted || ev.sourceDeleted || r.book !== bookName || r.stamp !== unit.stamp) continue;
+            if (r.archiveComplete === false && nextIdx.usableEvents.has(unit.key)) {
+                delete ev.reviewPending;
+                delete r.rejectedFactIds;
+                delete r.refusedGrantCount;
+                r.usable = true;
+                r.archiveComplete = true;
+                r.manualAccepted = true;
+                acceptedUnits++;
+            }
+        }
+    }
+
+    if (acceptedFloors.length || acceptedUnits) {
+        graph.graphVersion = (Number(graph.graphVersion) || 0) + 1;
+        graph.rebuildDerivedIndexes?.();
+    }
+    return { acceptedFloors, acceptedUnits };
+}

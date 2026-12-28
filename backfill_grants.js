@@ -20,9 +20,9 @@ export function grantReviewSources(target,ctx,allowedFloors) {
     for (const event of target.events.values()) {
         const floor=event.messageId,row=ctx.chat[floor],bf=event.backfill;
         if (!allowedFloors.has(floor) || !isReadableChatRow(row) ||
-            missingFoldedOriginal(row) || event.manual || event.npcRepair || event.segmentOf || event.segmentIds?.length ||
+            missingFoldedOriginal(row) || event.manual || event.manualAccepted || event.npcRepair || event.segmentOf || event.segmentIds?.length ||
             event.sourceDeleted || event.partialDelta || event.incompleteExtraction ||
-            bf?.book || bf?.sourceDeleted || bf?.attemptOnly || bf?.confirmedBody || (bf && bf.refs?.length!==1) ||
+            bf?.book || bf?.sourceDeleted || bf?.attemptOnly || bf?.confirmedBody || bf?.manualAccepted || (bf && bf.refs?.length!==1) ||
             !target.factsByFloor.get(floor)?.size) continue;
         const prose=read(event);
         if (!prose) continue;

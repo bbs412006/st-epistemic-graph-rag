@@ -1744,6 +1744,7 @@ function overviewTabHtml() {
         <div class="egm-actions">
           <button class="menu_button egm-btn-sm" type="button" data-action="inspectTransam">刷新联动诊断</button>
           <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="syncTransam">同步三红大总结</button>
+          <button class="menu_button egm-btn-sm" type="button" data-action="acceptTransamGaps" hidden>忽略当前缺口</button>
           <button class="menu_button egm-btn-sm egm-btn-warn" type="button" data-action="releaseBlockingFloors" hidden>一键释放阻塞楼层</button>
           <button class="menu_button egm-btn-sm" type="button" data-action="auditMemory">快速记忆体检</button>
         </div>
@@ -5781,6 +5782,34 @@ async function handleTransamAndAuditAction({ action, button }) {
         refreshMemoryPanel();
         return ACTION_HANDLED;
     }
+    if (action === 'acceptTransamGaps') {
+        const rep = actions.getState?.()?.inspector?.transam?.report;
+        const filteredSet = new Set(Array.isArray(rep?.filteredFloors) ? rep.filteredFloors : []);
+        const gaps = (Array.isArray(rep?.gapFloors) ? rep.gapFloors : []).filter(fl => !filteredSet.has(fl));
+        const targetDesc = gaps.length
+            ? `这 ${gaps.length} 个缺口楼层（#${gaps.slice(0, 6).join('、#')}${gaps.length > 6 ? '…' : ''}）`
+            : '当前残留的部分覆盖三红归档';
+        if (!await confirmChange(
+            '确认保留现有记忆并清除缺口提醒？',
+            `将直接按当前已提取的记忆收口${targetDesc}并消除提醒与红点。不会调用任何 API、不会向未核实角色补授记忆，也不会自动隐藏原文；若之后编辑或重摇楼层，仍会重新检测。`,
+            '确认忽略缺口',
+            { danger: false }
+        )) return ACTION_HANDLED;
+        const res = await actions.acceptTransamGaps?.();
+        const curPanel = root();
+        curPanel?.querySelectorAll('[data-state="transamReport"]').forEach(el => {
+            el.hidden = false;
+            el.textContent = JSON.stringify(res, null, 2);
+        });
+        setNotice(
+            res?.acceptedFloors?.length || res?.acceptedUnits
+                ? `✓ 已保留现有记忆并清除 ${res.acceptedFloors?.length || 0} 个旧缺口楼层提醒（零 API 消耗）`
+                : '✓ 当前已无需要忽略的残留缺口',
+            'ok'
+        );
+        refreshMemoryPanel();
+        return ACTION_HANDLED;
+    }
     if (action === 'releaseBlockingFloors') {
         if (!await confirmChange('释放隐藏楼层？', '释放由哈罗隐藏但阻塞三红大总结的楼层？不会影响已被三红归档隐藏的楼层。', '释放楼层', {danger:false})) return ACTION_HANDLED;
         const res = await actions.releaseBlockingHaroHiddenFloors?.();
@@ -6244,7 +6273,7 @@ const PANEL_ACTION_GROUPS = [
         'clearLogs', 'exportRatedLogs', 'exportAllLogs'
     ]],
     ['transamAudit', handleTransamAndAuditAction, [
-        'gotoOverview', 'inspectTransam', 'syncTransam', 'releaseBlockingFloors',
+        'gotoOverview', 'inspectTransam', 'syncTransam', 'acceptTransamGaps', 'releaseBlockingFloors',
         'dismissPendingSync', 'dismissInvalidated', 'auditMemory', 'closeOverviewAudit',
         'resolveAuditDup', 'resolveAuditConflict', 'chainAuditEvolution', 'chainAllAuditEvolutions'
     ]],
@@ -8544,6 +8573,11 @@ function syncPanelConfigFields(panel, state, ta, s) {
         if (!btn.closest('.egm-bridge-banner')) {
             btn.textContent = syncLabel;
         }
+    });
+    const showAcceptGaps = Boolean(rep && !allCovered && (repActionableGaps.length > 0 || rep.partial > 0 || rep.pending > 0));
+    panel.querySelectorAll('[data-action="acceptTransamGaps"]').forEach(btn => {
+        btn.hidden = !showAcceptGaps;
+        btn.disabled = !state.hasChat || !ta?.book || Boolean(state.running) || Boolean(ta?.busy);
     });
     panel.querySelectorAll('[data-action="inspectTransam"]').forEach(btn => {
         btn.disabled = !state.hasChat || Boolean(state.running);

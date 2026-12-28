@@ -183,9 +183,12 @@ export function inspectBackfillSources(ctx, bookName, book, mode, snapshot, atte
                     missing.add(floor);
                     covered.delete(floor);
                     states.set(floor,'partial');
-                    grantOnlyFloors.add(floor);
-                    const i=planned.findIndex(src=>!src.book && src.refs.length===1 && src.refs[0][0]===floor);
-                    if (i>=0) planned.splice(i,1);
+                    const hasPartialRawSibling = !event.backfill && pieces.get(floor)?.includes('partial');
+                    if (!hasPartialRawSibling) {
+                        grantOnlyFloors.add(floor);
+                        const i=planned.findIndex(src=>!src.book && src.refs.length===1 && src.refs[0][0]===floor);
+                        if (i>=0) planned.splice(i,1);
+                    }
                 }
             }
             if (mode==='transam_gaps' && grantOnlyFloors.size) {

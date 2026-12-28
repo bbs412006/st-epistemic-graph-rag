@@ -31,7 +31,7 @@ import { enqueueSilentTurnExtraction, settlePendingFloor, defaultGraphRulesText 
 import { confirmedCandidate } from './floor_coverage.js';
 import { hasManualHideMark, floorStamp, summaryBook } from './floor_source.js';
 import { formatBackfillSkipSummary, previewBackfillFloor } from './backfill_sources.js';
-import { inspectTransamArchive } from './archive_coverage.js';
+import { acceptTransamArchiveGaps, inspectTransamArchive } from './archive_coverage.js';
 import { shareBackfillFact } from './backfill_merge.js';
 import { findHaroHiddenBlockingTransAm, restoreGhostHiddenFloors } from './ghost_hide.js';
 import { auditMemory } from './memory_audit.js';
@@ -449,6 +449,54 @@ export const wandActions = {
         const syncOutcome = res?.skippedBusy ? 'busy' : res?.aborted ? 'aborted'
             : res?.succeeded && verified(report) ? (res.completed > 0 ? 'synced' : report.noFactsUnits ? 'no_new_facts' : 'already_covered') : 'unverified';
         return { ...report, syncOutcome, syncCompleted: Number(res?.completed) || 0 };
+    },
+    async acceptTransamGaps() {
+        if (archiveState.backfillJob) throw Error('请先停止当前记忆任务');
+        const ctx = getContext();
+        const chatId = ctx?.chatId;
+        const bookName = summaryBook(ctx || {});
+        if (!chatId || chatId !== storeState.activeGraphChatId) throw Error('请等待当前聊天载入');
+        if (!bookName) throw Error('未发现三红总结书');
+        if (detectTransAmPresence(ctx, globalThis).busy) throw Error('三红大总结运行中，请稍后再操作');
+        if (typeof ctx.loadWorldInfo !== 'function') throw Error('当前酒馆环境不支持读取总结世界书');
+        const book = await ctx.loadWorldInfo(bookName);
+        const liveCtx = getContext() || {};
+        if (!book || currentChatId() !== chatId || summaryBook(liveCtx) !== bookName) {
+            throw Error('总结书不可用或聊天已切换');
+        }
+        const storyFilter = currentStoryFilter(getSettings());
+        const outcome = await enqueueGraphWrite(chatId, async () => {
+            const current = getContext() || {};
+            if (currentChatId() !== chatId || summaryBook(current) !== bookName) {
+                throw Error('总结书不可用或聊天已切换');
+            }
+            const res = acceptTransamArchiveGaps(current, bookName, book, graph, { storyFilter });
+            if (res.acceptedFloors.length || res.acceptedUnits) {
+                await persistCurrentGraph(chatId);
+            }
+            return res;
+        });
+        const finalCtx = getContext() || {};
+        if (currentChatId() !== chatId || summaryBook(finalCtx) !== bookName) {
+            return { acceptedFloors: outcome.acceptedFloors, acceptedUnits: outcome.acceptedUnits };
+        }
+        reconcileTransamSyncState(finalCtx, { book, bookName, notify: false });
+        const report = await wandActions.inspectTransam();
+        if (outcome.acceptedFloors.length || outcome.acceptedUnits) {
+            const floorLabel = outcome.acceptedFloors.length
+                ? `楼层 #${outcome.acceptedFloors.slice(0, 8).join('、#')}${outcome.acceptedFloors.length > 8 ? '…' : ''}`
+                : `${outcome.acceptedUnits} 条部分覆盖归档`;
+            recordMemoryOp(chatId, {
+                opType: 'backfill',
+                title: '已确认保留现有记忆并清除缺口提醒',
+                summary: `零 API 消耗收口 ${outcome.acceptedFloors.length} 楼 / ${outcome.acceptedUnits} 条归档（${floorLabel}）`,
+                stats: { acceptedFloors: outcome.acceptedFloors, acceptedUnits: outcome.acceptedUnits }
+            });
+        }
+        syncHaroBridgeState();
+        refreshMemoryPanel();
+        uiHooks.syncHaroFab();
+        return { ...report, acceptedFloors: outcome.acceptedFloors, acceptedUnits: outcome.acceptedUnits };
     },
     dismissPendingSync() {
         archiveState.pendingTransamSync = null;

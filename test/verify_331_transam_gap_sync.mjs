@@ -762,3 +762,223 @@ test('11. 安全底线回归：编造引文、坏事实或整楼 0 有效授权�
     }
 });
 
+test('12. 旧存档残留多年/多次回填未消的缺口与部分覆盖，可通过 acceptTransamGaps 零 API 一键收口并消除红点，改文后仍自动复检', async () => {
+    const p1 = '沈星把北闸铜钥匙藏进花盆底。';
+    const p3 = '林舟在码头收下了旧海图。';
+    const p5 = '雾气笼罩了整片旧港区，灯塔忽明忽暗。';
+    const chat = [
+        { is_user: true, name: '林舟', mes: '第一轮', extra: {} },
+        { is_user: false, name: '旁白', mes: p1, extra: {} },
+        { is_user: true, name: '林舟', mes: '第二轮', extra: {} },
+        { is_user: false, name: '旁白', mes: p3, extra: {} },
+        { is_user: true, name: '林舟', mes: '第三轮', extra: {} },
+        { is_user: false, name: '旁白', mes: p5, extra: {} }
+    ];
+    const h = await bootHarness({ chatId: 'ta-gap-accept-legacy', bookName: BOOK, withBridge: true, chat });
+    const { ctx, graph, wandActions: actions, idxSandbox: host, listeners, panel } = h;
+    ctx.name1 = '林舟';
+    ctx.saveMetadata = async () => {};
+    Object.assign(host.extension_settings['st-epistemic-graph-rag'], {
+        realtimeBuildMode: 'inline',
+        autoHideCoveredFloors: true,
+        autoSeedProfileFromLore: false,
+        summaryApi: { mode: 'tavern' }
+    });
+    graph.bindPersona({ chatId: ctx.chatId, name1: '林舟', chat }, { refresh: true });
+    graph.registerNpc('沈星');
+    graph.registerNpc('苏晴');
+
+    const book = archiveChat(ctx, chat, [
+        { batch: 'b12a', floors: [0, 1, 2, 3], content: '沈星藏钥匙，林舟收海图。' },
+        { batch: 'b12b', floors: [4, 5], content: '雾气笼罩旧港区，沈星在码头等候。' }
+    ]);
+
+    // 模拟旧版 v3.3.2 留下的三类顽固缺口：
+    // #1: 已有有效记忆但被旧逻辑卡在 archiveComplete:false 的原文回填
+    const raw1Stamp = floorStamp(chat[1]);
+    const raw1Key = JSON.stringify(['chat', 1]);
+    await graph.ingestEvent({
+        event: {
+            id: raw1Key,
+            messageId: 1,
+            participants: ['沈星', '苏晴'],
+            backfill: { book: '', refs: [[1, raw1Stamp]], swipe: 0, stamp: raw1Stamp, usable: true, archiveComplete: false, rejectedFactIds: ['old_f1'] }
+        },
+        facts: [{ id: 'old_f1', content: p1, entities: ['沈星'], isSecret: true }],
+        epistemicGrants: [{ npcId: '沈星', factId: 'old_f1', sourceType: 'ACTOR' }]
+    }, { skipEmbedding: true });
+
+    // #3: 旧实时事件卡在 reviewPending:true
+    await graph.ingestEvent({
+        event: {
+            id: 'evt_msg_3',
+            messageId: 3,
+            participants: ['林舟'],
+            floorStamp: floorStamp(chat[3]),
+            swipe: 0,
+            userStamp: floorStamp(chat[2]),
+            userSwipe: 0,
+            reviewPending: true,
+            coverageComplete: false,
+            coveredPairFloors: []
+        },
+        facts: [{ id: 'old_f3', content: p3, entities: ['林舟'] }],
+        epistemicGrants: [{ npcId: '林舟', factId: 'old_f3', sourceType: 'ACTOR' }]
+    }, { skipEmbedding: true });
+
+    // #5: 原文提取 0 有效授权，但对应大总结条目已有有效事实且停在 partial
+    const sumKey = `${BOOK}::1`;
+    const sumRefs = [[4, floorStamp(chat[4])], [5, floorStamp(chat[5])]];
+    const sumStamp = book.entries[1].content;
+    // 借用 planSources 拿到准确大总结单元键与指纹
+    const sumUnits = (await import('../backfill.js')).planSources(ctx, BOOK, book, true);
+    const sum2 = sumUnits[1];
+    await graph.ingestEvent({
+        event: {
+            id: sum2.key,
+            messageId: 5,
+            participants: ['沈星'],
+            backfill: { book: BOOK, refs: sum2.refs, stamp: sum2.stamp, usable: true, archiveComplete: false }
+        },
+        facts: [{ id: 'old_sum5', content: '沈星在码头等候。', entities: ['沈星'] }],
+        epistemicGrants: [{ npcId: '沈星', factId: 'old_sum5', sourceType: 'ACTOR' }]
+    }, { skipEmbedding: true });
+    void sumKey; void sumRefs; void sumStamp;
+
+    Object.assign(host, {
+        LongTermEpistemicGraph,
+        structuredClone,
+        async generateSummary() {
+            throw Error('acceptTransamGaps 绝不得调用任何模型 API');
+        }
+    });
+
+    listeners.get('transam:big-summary-batch')({ detail: { chatId: ctx.chatId, batch: 'b12b', floors: [4, 5], count: 2 } });
+    await actions.inspectTransam();
+    const beforeRep = actions.getState().inspector.transam.report;
+    assert.deepEqual([...beforeRep.gapFloors], [1, 3, 5]);
+    assert.equal(beforeRep.partial, 1);
+    const acceptBtn = panel.querySelector('[data-action="acceptTransamGaps"]');
+    assert.ok(acceptBtn && acceptBtn.hidden === false, '存在残留缺口时总览页必须显示「忽略当前缺口」按钮');
+    assert.equal(panel.querySelector('[data-tab-dot="overview"]').hidden, false);
+
+    // 点击零 API 忽略当前缺口
+    const res = await actions.acceptTransamGaps();
+    assert.deepEqual([...res.acceptedFloors], [1, 3, 5]);
+    assert.deepEqual([...res.gapFloors], [], '缺口楼层应全部清零');
+    assert.equal(res.partial, 0, '部分覆盖条目应清零');
+    assert.equal(res.pending, 0);
+    assert.equal(actions.getState().inspector.transam.pendingSync, null, 'pendingSync 横幅必须清除');
+    assert.equal(panel.querySelector('[data-tab-dot="overview"]').hidden, true, '总览红点必须熄灭');
+    assert.equal(panel.querySelector('[data-action="acceptTransamGaps"]').hidden, true, '清零后「忽略当前缺口」按钮应自动隐藏');
+
+    // 安全守卫验证：已有记忆保留，未授权角色零泄漏，不触发小幽灵隐藏
+    assert.ok(graph.knowledgeAt('沈星', 'old_f1', 1));
+    assert.equal(graph.knowledgeAt('苏晴', 'old_f1', 1), null, '绝不可向未核实角色补授秘密');
+    assert.equal(chat[5].extra?.epistemic_graph_hidden, undefined, '忽略缺口绝不得触发小幽灵自动隐藏');
+
+    // 导出再导入后依然保持清零，且 previewBackfill / syncTransam 均不发请求
+    const restored = new LongTermEpistemicGraph();
+    await importGraphJson(exportGraphJson(graph), restored);
+    assert.deepEqual(inspectTransamArchive(ctx, BOOK, book, restored).gapFloors, []);
+    assert.deepEqual([...(await actions.previewBackfill()).plannedFloors], []);
+    const again = await actions.syncTransam();
+    assert.ok(['no_new_facts', 'already_covered'].includes(again.syncOutcome));
+
+    // 若日后重摇第 #5 楼（swipe 变化），仍会自动重新检测出缺口
+    chat[5].swipe_id = 1;
+    assert.deepEqual(inspectTransamArchive(ctx, BOOK, book, graph).gapFloors, [5]);
+});
+
+test('13. 同楼同时存在实时 reviewPending 事件与旧版 partial 原文回执时，syncTransam 可一次同步全部收口不死锁', async () => {
+    const line1 = '沈星轻声说：“我已经辞了职，下个月搬走。”';
+    const line2 = '林舟轻声说：“我想去南岛学医。”';
+    const lineBg = '与此同时，远在北境的周明已经整顿好商队。';
+    const prose = line1 + '\n' + line2 + '\n' + lineBg;
+    const chat = [
+        { is_user: true, name: '林舟', mes: '聊聊以后。', extra: {} },
+        { is_user: false, name: '旁白', mes: prose, extra: {} }
+    ];
+    const h = await bootHarness({ chatId: 'ta-gap-double-event-12', bookName: BOOK, withBridge: true, chat });
+    const { ctx, graph, wandActions: actions, idxSandbox: host, listeners } = h;
+    ctx.name1 = '林舟';
+    ctx.saveMetadata = async () => {};
+    Object.assign(host.extension_settings['st-epistemic-graph-rag'], {
+        realtimeBuildMode: 'inline',
+        autoHideCoveredFloors: false,
+        autoSeedProfileFromLore: false,
+        summaryApi: { mode: 'tavern' }
+    });
+    graph.bindPersona({ chatId: ctx.chatId, name1: '林舟', chat }, { refresh: true });
+    graph.registerNpc('沈星');
+    graph.registerNpc('周明');
+
+    // 同时放一个实时 reviewPending 事件 + 一个旧版 partial 原文回执（带 evidenceIssue）
+    const st1 = floorStamp(chat[1]);
+    await graph.ingestEvent({
+        event: {
+            id: 'evt_msg_1',
+            messageId: 1,
+            participants: ['林舟', '沈星'],
+            floorStamp: st1,
+            swipe: 0,
+            userStamp: floorStamp(chat[0]),
+            userSwipe: 0,
+            reviewPending: true,
+            coverageComplete: false,
+            coveredPairFloors: []
+        },
+        facts: [
+            { id: 'f32', content: '沈星说自己已经辞职，下个月搬走。', entities: ['沈星'], quote: line1 },
+            { id: 'f33', content: line2, entities: ['林舟'], quote: line2 }
+        ],
+        epistemicGrants: [{ npcId: '林舟', factId: 'f33', sourceType: 'ACTOR', quote: line2 }]
+    }, { skipEmbedding: true });
+    await graph.ingestEvent({
+        event: {
+            id: JSON.stringify(['chat', 1]),
+            messageId: 1,
+            participants: ['林舟', '沈星'],
+            backfill: { book: '', refs: [[1, st1]], swipe: 0, stamp: st1, usable: true, archiveComplete: false, rejectedFactIds: ['f147'] }
+        },
+        facts: [
+            { id: 'f147', content: '周明已在北境整顿好商队。', entities: ['周明'], state: { entity: '周明', field: '动向', value: '整顿商队' }, evidenceIssue: true },
+            { id: 'f148', content: line2, entities: ['林舟'] }
+        ],
+        epistemicGrants: [{ npcId: '林舟', factId: 'f148', sourceType: 'ACTOR' }]
+    }, { skipEmbedding: true });
+
+    archiveChat(ctx, chat, [{ batch: 'b13', floors: [0, 1], content: '总结：沈星辞职。' }]);
+    Object.assign(host, {
+        LongTermEpistemicGraph,
+        structuredClone,
+        async generateSummary(_, { systemPrompt }) {
+            if (systemPrompt.includes('HARO_GRANT_REVIEW')) {
+                return JSON.stringify({ items: [{ source: 0, grants: [] }] });
+            }
+            return JSON.stringify({
+                items: [{
+                    source: 0,
+                    participants: ['林舟', '沈星'],
+                    trackedNpcs: ['林舟', '沈星', '周明'],
+                    facts: [
+                        { id: 'a', content: '周明已在北境整顿好商队。', entities: ['周明'], state: { entity: '周明', field: '动向', value: '整顿商队' }, quote: lineBg },
+                        { id: 'b', content: line2, entities: ['林舟'], quote: line2 }
+                    ],
+                    grants: [
+                        { npcId: '林舟', factId: 'a', sourceType: 'ACTOR', quote: lineBg },
+                        { npcId: '林舟', factId: 'b', sourceType: 'ACTOR', quote: line2 }
+                    ]
+                }]
+            });
+        }
+    });
+
+    listeners.get('transam:big-summary-batch')({ detail: { chatId: ctx.chatId, batch: 'b13', floors: [0, 1], count: 2 } });
+    const res = await actions.syncTransam();
+    assert.deepEqual([...res.gapFloors], [], '双事件并存楼层应一次同步即彻底收口');
+    assert.equal(actions.getState().inspector.transam.pendingSync, null);
+    assert.equal(graph.events.get('evt_msg_1')?.reviewPending, undefined);
+});
+
+
